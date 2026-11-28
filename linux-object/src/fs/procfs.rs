@@ -79,10 +79,11 @@ use present::proc_present_content;
 use status::{proc_pid_status, proc_task_status};
 use zcore_drivers::wire::{IpAddress, IpCidr};
 
-const PROC_ROOT_STATIC: [&str; 62] = [
+const PROC_ROOT_STATIC: [&str; 63] = [
     "net",
     "hung",
     "gpuready",
+    "gpulink",
     "present",
     "oops",
     "memhogs",
@@ -821,6 +822,7 @@ impl INode for ProcRootINode {
             "gpustep9" => Ok(PROC_GPUSTEP9.clone()),
             "gpustep10" => Ok(PROC_GPUSTEP10.clone()),
             "gpuready" => Ok(PROC_GPUREADY.clone()),
+            "gpulink" => Ok(PROC_GPULINK.clone()),
             "gpustep14" => Ok(PROC_GPUSTEP14.clone()),
             "gpustep15" => Ok(PROC_GPUSTEP15.clone()),
             "gpustep16" => Ok(PROC_GPUSTEP16.clone()),
@@ -4256,6 +4258,11 @@ lazy_static! {
     static ref PROC_GPUREADY: Arc<dyn INode> = Arc::new(ProcSeqINode {
         inode: 145,
         generate: proc_gpuready_content,
+    });
+    /// `/proc/gpulink` -- what the trips to served nodes cost.
+    static ref PROC_GPULINK: Arc<dyn INode> = Arc::new(ProcSeqINode {
+        inode: 1000,
+        generate: || crate::fs::devfs::served::trips::report(kernel_hal::timer::timer_now().as_micros() as u64),
     });
 }
 

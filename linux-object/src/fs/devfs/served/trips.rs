@@ -1,0 +1,170 @@
+//! What the requests to served nodes cost: how many of each kind went, how
+//! long each took from the call to its answer, and how many turns its
+//! caller gave the CPU away waiting. `/proc/gpulink`, which says what went
+//! since it was last read.
+//!
+//! A GPU in a process makes every ioctl of its card a trip to the process
+//! and back. When frames got slower than with the driver in the kernel
+//! (es2gears 6000 FPS to 1000 on real hardware), nothing said whether the
+//! time was in the trips, in how many of them a frame takes, or in the
+//! driver: this does, from one `cat`.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt::Write;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// One kind of request: an op of the link, and for a card's ioctl
+/// ([`IOCTL`]) or an RM escape ([`RM_ESCAPE`]) its number besides.
+const KINDS: usize = 768;
+/// A served card's ioctl (`drm_remote::op::IOCTL`): counted by its number.
+const IOCTL: u32 = 83;
+/// An escape of `/dev/nvidiactl` and the GPUs' nodes, plain and lending
+/// (`nvctl::remote::op::RM_ESCAPE`, `RM_ESCAPE_LENDING`): by its number.
+const RM_ESCAPE: u32 = 128;
+const RM_ESCAPE_LENDING: u32 = 132;
+
+struct Kind {
+    count: AtomicU64,
+    us: AtomicU64,
+    max_us: AtomicU64,
+    turns: AtomicU64,
+}
+
+static KINDS_SEEN: [Kind; KINDS] = [const {
+    Kind {
+        count: AtomicU64::new(0),
+        us: AtomicU64::new(0),
+        max_us: AtomicU64::new(0),
+        turns: AtomicU64::new(0),
+    }
+}; KINDS];
+/// What each kind had at the last read, and when that was (µs).
+static LAST: lock::Mutex<Option<(u64, Vec<[u64; 3]>)>> = lock::Mutex::new(None);
+
+/// Where `op` (with `a`, its first word) is counted: ops below 256 as
+/// themselves, a card's ioctl at 256 and its number, an RM escape at 512
+/// and its.
+fn kind_of(op: u32, a: u64) -> Option<usize> {
+    if op == IOCTL {
+        Some(256 + (a & 0xff) as usize)
+    } else if op == RM_ESCAPE || op == RM_ESCAPE_LENDING {
+        Some(512 + (a & 0xff) as usize)
+    } else if op < 256 {
+        Some(op as usize)
+    } else {
+        None
+    }
+}
+
+/// A request of `op` (first word `a`) took `us` and `turns` turns.
+pub fn note(op: u32, a: u64, us: u64, turns: u64) {
+    let Some(k) = kind_of(op, a) else {
+        return;
+    };
+    let kind = &KINDS_SEEN[k];
+    kind.count.fetch_add(1, Ordering::Relaxed);
+    kind.us.fetch_add(us, Ordering::Relaxed);
+    kind.max_us.fetch_max(us, Ordering::Relaxed);
+    kind.turns.fetch_add(turns, Ordering::Relaxed);
+}
+
+fn name(k: usize) -> String {
+    if k >= 512 {
+        alloc::format!("rm {:#04x}", k - 512)
+    } else if k >= 256 {
+        alloc::format!("ioctl {:#04x}", k - 256)
+    } else {
+        alloc::format!("op {k}")
+    }
+}
+
+/// What went since the last read (since boot, the first time), the kinds
+/// that took longest in all first; the longest single trip since boot.
+pub fn report(now_us: u64) -> String {
+    let now: Vec<[u64; 3]> = KINDS_SEEN
+        .iter()
+        .map(|k| {
+            [
+                k.count.load(Ordering::Relaxed),
+                k.us.load(Ordering::Relaxed),
+                k.turns.load(Ordering::Relaxed),
+            ]
+        })
+        .collect();
+    let (since, before) = LAST
+        .lock()
+        .replace((now_us, now.clone()))
+        .unwrap_or((0, alloc::vec![[0; 3]; KINDS]));
+    report_of(now_us.saturating_sub(since), &before, &now)
+}
+
+fn report_of(window_us: u64, before: &[[u64; 3]], now: &[[u64; 3]]) -> String {
+    let mut rows: Vec<(usize, u64, u64, u64)> = now
+        .iter()
+        .zip(before)
+        .enumerate()
+        .map(|(k, (n, b))| (k, n[0] - b[0], n[1] - b[1], n[2] - b[2]))
+        .filter(|r| r.1 > 0)
+        .collect();
+    rows.sort_by_key(|r| core::cmp::Reverse(r.2));
+    let trips: u64 = rows.iter().map(|r| r.1).sum();
+    let spent: u64 = rows.iter().map(|r| r.2).sum();
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "{} trips in {} ms, {} us waiting in all",
+        trips,
+        window_us / 1000,
+        spent
+    );
+    let _ = writeln!(s, "kind          count  avg_us  max_us  turns/trip");
+    for (k, count, us, turns) in rows.iter().take(24) {
+        let _ = writeln!(
+            s,
+            "{:<12} {:>6} {:>7} {:>7} {:>11}",
+            name(*k),
+            count,
+            us / count,
+            KINDS_SEEN[*k].max_us.load(Ordering::Relaxed),
+            turns / count
+        );
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_card_s_ioctl_is_counted_by_its_number_and_other_ops_by_themselves() {
+        assert_eq!(kind_of(IOCTL, 0xc020_6452), Some(256 + 0x52));
+        assert_eq!(kind_of(96, 7), Some(96));
+        assert_eq!(kind_of(RM_ESCAPE, 0x2a), Some(512 + 0x2a));
+        assert_eq!(kind_of(RM_ESCAPE_LENDING, 0x2a), Some(512 + 0x2a));
+        assert_eq!(name(512 + 0x2a), "rm 0x2a");
+        assert_eq!(name(256 + 0x52), "ioctl 0x52");
+        assert_eq!(kind_of(300, 0), None);
+    }
+
+    #[test]
+    fn the_report_says_what_went_in_its_window_longest_first() {
+        let mut before = alloc::vec![[0u64; 3]; KINDS];
+        let mut now = before.clone();
+        before[83] = [5, 500, 5];
+        now[83] = [15, 1500, 25];
+        now[256 + 0x52] = [4, 4000, 40];
+        let s = report_of(5_000_000, &before, &now);
+        let lines: Vec<&str> = s.lines().collect();
+        assert_eq!(lines[0], "14 trips in 5000 ms, 5000 us waiting in all");
+        assert!(lines[2].starts_with("ioctl 0x52"), "{}", s);
+        assert!(lines[2].contains(" 1000 "), "{}", s);
+        assert!(lines[3].starts_with("op 83"), "{}", s);
+        assert_eq!(
+            lines.len(),
+            4,
+            "a kind with nothing in the window is not said"
+        );
+    }
+}
