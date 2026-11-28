@@ -563,25 +563,39 @@ fn pages_lent_to_a_served_rm_come_back_when_it_lets_them_go() {
         rm_escape_lending(0x2a, &mut payload, &a_caller(), None),
         0x2b
     );
-    // Pages the GPUs cannot be granted, and more than a message holds.
-    let refused = [vec![0x3000, 0], vec![0x3000; MESSAGE_MAX / 8]];
-    for phys in refused {
-        let pages = pinned(0x7200_0000, phys);
-        assert_eq!(
-            rm_escape_lending(0x2a, &mut payload, &a_caller(), Some(pages)),
-            NV_ERR_INSUFFICIENT_RESOURCES
-        );
-    }
-    assert_eq!(counts(), at((2, 2, 4)));
+    // Pages the GPUs cannot be granted.
+    let pages = pinned(0x7200_0000, vec![0x3000, 0]);
+    assert_eq!(
+        rm_escape_lending(0x2a, &mut payload, &a_caller(), Some(pages)),
+        NV_ERR_INSUFFICIENT_RESOURCES
+    );
+    assert_eq!(counts(), at((2, 2, 3)));
+
+    // More than a message holds (cuMemAllocHost of 64 MiB is 16384
+    // pages): the rest go ahead of the loan, and the RM gets them all, in
+    // order.
+    let many: Vec<u64> = (1..=2 * MESSAGE_MAX as u64 / 8 + 5)
+        .map(|i| i << 12)
+        .collect();
+    direct.0.keeps.store(false, Ordering::SeqCst);
+    let pages = pinned(0x7200_0000, many.clone());
+    assert_eq!(
+        rm_escape_lending(0x2a, &mut payload, &a_caller(), Some(pages)),
+        0x2c
+    );
+    assert_eq!(*direct.0.lent.lock(), Some((0x7200_0000, many, true)));
+    assert_eq!(counts(), at((3, 3, 4)));
+    assert!(AHEAD.lock().is_empty(), "nothing left waiting");
 
     // Kept when the process goes: unpinned by the kernel, never given back.
+    direct.0.keeps.store(true, Ordering::SeqCst);
     let pages = pinned(0x7300_0000, vec![0x4000]);
     rm_escape_lending(0x2a, &mut payload, &a_caller(), Some(pages));
     gone(&link);
-    assert_eq!(counts(), at((3, 2, 5)));
+    assert_eq!(counts(), at((4, 3, 5)));
     let kept = direct.0.kept.lock().take();
     drop(kept);
-    assert_eq!(counts(), at((3, 2, 5)), "nobody to give it back to");
+    assert_eq!(counts(), at((4, 3, 5)), "nobody to give it back to");
 }
 
 /// A loan on the link goes whole, and one that is not is refused.
@@ -594,7 +608,7 @@ fn a_loan_goes_whole() {
     let rm = Mirror::default();
     let pages = pinned(0x7000_0000, vec![0x1000, 0x5000]);
     let mut msg = encode_caller(&a_caller()).to_vec();
-    msg.extend_from_slice(&encode_loan(9, &pages));
+    msg.extend_from_slice(&encode_loan(9, &pages, 0));
     for p in &pages.phys {
         msg.extend_from_slice(&p.to_le_bytes());
     }
@@ -611,10 +625,44 @@ fn a_loan_goes_whole() {
         answer(&rm, op::RM_ESCAPE_LENDING, 1, short, &mut out),
         Err(EINVAL)
     );
-    let mut reserved = msg.clone();
-    reserved[CALLER_LEN + 24] = 1;
+    // One page said to have gone ahead that never came.
+    let mut ahead = msg.clone();
+    ahead[CALLER_LEN + 24] = 1;
     assert_eq!(
-        answer(&rm, op::RM_ESCAPE_LENDING, 1, &reserved, &mut out),
+        answer(&rm, op::RM_ESCAPE_LENDING, 1, &ahead, &mut out),
+        Err(EINVAL)
+    );
+    // It comes: the loan takes it first, and the one after it.
+    assert_eq!(
+        answer(&rm, op::LOAN_PAGES, 9, &0x9000u64.to_le_bytes(), &mut out),
+        Ok(0)
+    );
+    let mut whole = encode_caller(&a_caller()).to_vec();
+    whole.extend_from_slice(&encode_loan(9, &pages, 1));
+    whole.extend_from_slice(&0x5000u64.to_le_bytes());
+    whole.extend_from_slice(&[7, 8]);
+    assert_eq!(
+        answer(&rm, op::RM_ESCAPE_LENDING, 1, &whole, &mut out),
+        Ok(3)
+    );
+    assert_eq!(
+        *rm.lent.lock(),
+        Some((0x7000_0000, vec![0x9000, 0x5000], true))
+    );
+    // More went ahead than the loan says: refused, and forgotten.
+    for p in [0x1000u64, 0x2000] {
+        answer(&rm, op::LOAN_PAGES, 10, &p.to_le_bytes(), &mut out).unwrap();
+    }
+    let mut short = encode_caller(&a_caller()).to_vec();
+    short.extend_from_slice(&encode_loan(10, &pages, 1));
+    short.extend_from_slice(&0x5000u64.to_le_bytes());
+    assert_eq!(
+        answer(&rm, op::RM_ESCAPE_LENDING, 1, &short, &mut out),
+        Err(EINVAL)
+    );
+    assert!(!AHEAD.lock().contains_key(&10));
+    assert_eq!(
+        answer(&rm, op::LOAN_PAGES, 11, &[1, 2, 3], &mut out),
         Err(EINVAL)
     );
 }
@@ -783,7 +831,7 @@ fn uvm_calls_go_whole() {
     // Pool pages that are not one block.
     let pages = pinned(0, vec![0x1000, 0x5000]);
     let mut lent = encode_caller(&a_caller()).to_vec();
-    lent.extend_from_slice(&encode_loan(3, &pages));
+    lent.extend_from_slice(&encode_loan(3, &pages, 0));
     for p in &pages.phys {
         lent.extend_from_slice(&p.to_le_bytes());
     }

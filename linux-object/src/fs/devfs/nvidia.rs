@@ -616,10 +616,12 @@ impl NvidiaOpen {
                 // A VA space libcuda means to hand UVM goes to the RM as one
                 // the RM keeps the page tables of (nvidia_uvm.rs).
                 let uvm_flags = super::nvidia_uvm::rm_owned_va_space(payload);
-                let status = nvctl::rm_escape(nr, payload, &self.rm_caller(caller));
+                let rm_caller = self.rm_caller(caller);
+                let status = nvctl::rm_escape(nr, payload, &rm_caller);
                 if let Some(flags) = uvm_flags {
                     flags.restore();
                 }
+                refused::note(nr, payload, &rm_caller);
                 escape_result(nr, status)
             }
             esc::RM_ALLOC_MEMORY | esc::RM_VID_HEAP_CONTROL => {
@@ -631,7 +633,9 @@ impl NvidiaOpen {
                 // are pinned here, outside the RM gate, and lent to the RM,
                 // which takes them in `os_lock_user_pages`.
                 let pages = pin_os_descriptor(payload, self.is_ctl(), caller);
-                let status = nvctl::rm_escape_lending(nr, payload, &self.rm_caller(caller), pages);
+                let rm_caller = self.rm_caller(caller);
+                let status = nvctl::rm_escape_lending(nr, payload, &rm_caller, pages);
+                refused::note(nr, payload, &rm_caller);
                 if status == NV_OK && nr == esc::RM_ALLOC_MEMORY {
                     alloc_memory_refused(payload);
                 }
@@ -652,6 +656,7 @@ impl NvidiaOpen {
                 }
                 let rm_caller = self.rm_caller(caller);
                 let status = nvctl::rm_escape(nr, payload, &rm_caller);
+                refused::note(nr, payload, &rm_caller);
                 if nr == esc::RM_CONTROL {
                     note_process_query(payload, &rm_caller, status);
                 }
@@ -743,6 +748,7 @@ impl NvidiaOpen {
                 nvctl::map_unrecorded(payload, &rm_caller, why);
             }
         }
+        refused::note(esc::RM_MAP_MEMORY, payload, &rm_caller);
         escape_result(esc::RM_MAP_MEMORY, status)
     }
 
@@ -1610,6 +1616,7 @@ fn card_roster_line(card: &nvctl::Card) -> alloc::string::String {
 }
 
 mod pin;
+mod refused;
 pub use pin::{pin_user_pages, runs_of};
 
 #[cfg(test)]

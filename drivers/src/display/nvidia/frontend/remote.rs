@@ -125,6 +125,11 @@ pub mod op {
     /// it started (the console GPU, `nvidia.console_gpu`) has an RM
     /// instance, an id and a UUID only from then on.
     pub const HELLO: u32 = 144;
+    /// Pages of a loan sent ahead of it, for a loan bigger than a message
+    /// holds: `a` = the loan's id, the message their physical addresses
+    /// (`u64` each), in order. The answer's `a` is 0. The loan that follows
+    /// says how many went ahead ([`super::LOAN_LEN`]).
+    pub const LOAN_PAGES: u32 = 145;
 }
 
 /// The most bytes a message carries: a slot of the link.
@@ -437,28 +442,43 @@ impl Served {
         pages: UserPages,
         tail: &[u8],
     ) -> Result<(u64, Vec<u8>), NV_STATUS> {
-        let len = CALLER_LEN + LOAN_LEN + pages.phys.len() * 8 + tail.len();
-        if len > MESSAGE_MAX {
-            warn!(
-                "[nvidiactl] op {op}: {} pages are more than the RM's process can be lent at once",
-                pages.phys.len()
+        // What the message holds besides the pages; the pages that do not
+        // fit after it go ahead of it, a message of them at a time.
+        let fixed = CALLER_LEN + LOAN_LEN + tail.len();
+        let count = pages.phys.len();
+        if fixed > MESSAGE_MAX || count > LOAN_PAGES_MAX {
+            crate::klog_warn!(
+                "[nvidiactl] op {op}: {count} pages are more than the RM's process can be lent at once"
             );
             return Err(NV_ERR_INSUFFICIENT_RESOURCES);
         }
+        let ahead = count.saturating_sub((MESSAGE_MAX - fixed) / 8);
         let Some(loan) = (self.server.lend)(&pages) else {
-            warn!("[nvidiactl] op {op}: the pages could not be lent to the RM's GPUs");
+            crate::klog_warn!(
+                "[nvidiactl] op {op}: {count} pages could not be lent to the RM's GPUs"
+            );
             return Err(NV_ERR_INSUFFICIENT_RESOURCES);
         };
         let id = self.next_loan.fetch_add(1, Ordering::Relaxed);
-        let mut msg = Vec::with_capacity(len);
+        let mut msg = Vec::with_capacity(fixed + (count - ahead) * 8);
         msg.extend_from_slice(&encode_caller(caller));
-        msg.extend_from_slice(&encode_loan(id, &pages));
-        for phys in &pages.phys {
+        msg.extend_from_slice(&encode_loan(id, &pages, ahead));
+        for phys in &pages.phys[ahead..] {
             msg.extend_from_slice(&phys.to_le_bytes());
         }
         msg.extend_from_slice(tail);
+        let sent: Vec<Vec<u8>> = pages.phys[..ahead]
+            .chunks(AHEAD_PER_MESSAGE)
+            .map(|chunk| chunk.iter().flat_map(|p| p.to_le_bytes()).collect())
+            .collect();
         self.loans.lock().insert(id, (pages, loan));
-        self.link.call(op, a, &msg).map_err(|errno| {
+        let call = || -> Result<(u64, Vec<u8>), i32> {
+            for chunk in &sent {
+                self.link.call(op::LOAN_PAGES, id, chunk)?;
+            }
+            self.link.call(op, a, &msg)
+        };
+        call().map_err(|errno| {
             warn!("[nvidiactl] op {op}: the RM's process did not answer ({errno})");
             // A message it refused it never made pages of, and gives
             // nothing back: the loan is undone here. One it may have been
@@ -807,40 +827,88 @@ pub fn decode_nonstall(word: u64) -> Option<NonstallPoll> {
 }
 
 /// A loan on the link: its id, the user address of its first page,
-/// whether it is writable (`u32`), its page count (`u32`), and 8 bytes
-/// kept at zero.
+/// whether it is writable (`u32`), its page count (`u32`), and how many of
+/// its pages went ahead of it ([`op::LOAN_PAGES`], `u64`). The rest follow
+/// it in the message.
 pub const LOAN_LEN: usize = 32;
 
-fn encode_loan(id: u64, pages: &UserPages) -> [u8; LOAN_LEN] {
+/// The most pages one loan lends: 16 GiB, past anything a CUDA program
+/// pins at once, and short of a list the process could not hold.
+pub const LOAN_PAGES_MAX: usize = 1 << 22;
+
+/// The pages a message of [`op::LOAN_PAGES`] carries at most.
+const AHEAD_PER_MESSAGE: usize = MESSAGE_MAX / 8;
+
+fn encode_loan(id: u64, pages: &UserPages, ahead: usize) -> [u8; LOAN_LEN] {
     let mut b = [0u8; LOAN_LEN];
     b[0..8].copy_from_slice(&id.to_le_bytes());
     b[8..16].copy_from_slice(&(pages.va as u64).to_le_bytes());
     b[16..20].copy_from_slice(&(pages.writable as u32).to_le_bytes());
     b[20..24].copy_from_slice(&(pages.phys.len() as u32).to_le_bytes());
+    b[24..32].copy_from_slice(&(ahead as u64).to_le_bytes());
     b
+}
+
+/// Pages sent ahead of their loans ([`op::LOAN_PAGES`]), by loan id, in
+/// the process that serves the RM, until the loan comes.
+static AHEAD: Mutex<BTreeMap<u64, Vec<u64>>> = Mutex::new(BTreeMap::new());
+
+/// How far behind the newest loan one may be whose pages wait in
+/// [`AHEAD`]: the pages of a loan the kernel gave up on halfway are
+/// forgotten once this many loans came after it.
+const AHEAD_KEPT: u64 = 256;
+
+/// [`op::LOAN_PAGES`]: `data` is pages of loan `id`, after any sent before.
+fn pages_ahead(id: u64, data: &[u8]) -> Result<(), i32> {
+    if data.is_empty() || !data.len().is_multiple_of(8) {
+        return Err(EINVAL);
+    }
+    let mut ahead = AHEAD.lock();
+    ahead.retain(|&other, _| other.saturating_add(AHEAD_KEPT) > id);
+    let pages = ahead.entry(id).or_default();
+    if pages.len() + data.len() / 8 > LOAN_PAGES_MAX {
+        ahead.remove(&id);
+        return Err(EINVAL);
+    }
+    pages.extend(
+        data.as_chunks::<8>()
+            .0
+            .iter()
+            .map(|b| u64::from_le_bytes(*b)),
+    );
+    Ok(())
 }
 
 /// The pages of the loan at the start of `data`, as the process's RM takes
 /// them, and the bytes after them.
 fn decode_loan(data: &[u8]) -> Option<(UserPages, &[u8])> {
     let head = data.get(..LOAN_LEN)?;
-    if u64_at(head, 24) != 0 {
-        return None;
-    }
     let writable = match u32_at(head, 16) {
         0 => false,
         1 => true,
         _ => return None,
     };
+    let id = u64_at(head, 0);
     let count = u32_at(head, 20) as usize;
-    let end = LOAN_LEN.checked_add(count.checked_mul(8)?)?;
-    let phys = data
-        .get(LOAN_LEN..end)?
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|b| u64::from_le_bytes(*b))
-        .collect();
+    let ahead = usize::try_from(u64_at(head, 24)).ok()?;
+    let here = count.checked_sub(ahead)?;
+    let end = LOAN_LEN.checked_add(here.checked_mul(8)?)?;
+    let list = data.get(LOAN_LEN..end)?;
+    let mut phys = if ahead == 0 {
+        Vec::with_capacity(here)
+    } else {
+        let sent = AHEAD.lock().remove(&id)?;
+        if sent.len() != ahead {
+            return None;
+        }
+        sent
+    };
+    phys.extend(
+        list.as_chunks::<8>()
+            .0
+            .iter()
+            .map(|b| u64::from_le_bytes(*b)),
+    );
     let pages = UserPages {
         va: usize::try_from(u64_at(head, 8)).ok()?,
         phys,
@@ -1156,6 +1224,11 @@ pub fn answer(rm: &dyn Rm, op: u32, a: u64, data: &[u8], out: &mut Vec<u8>) -> R
         op::HELLO => {
             out.clear();
             out.extend_from_slice(&rm.hello());
+            Ok(0)
+        }
+        op::LOAN_PAGES => {
+            out.clear();
+            pages_ahead(a, data)?;
             Ok(0)
         }
         op::UVM_P2P_CAPS => {
