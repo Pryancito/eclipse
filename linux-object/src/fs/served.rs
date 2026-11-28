@@ -196,6 +196,11 @@ struct Node {
     /// The changes to its bytes: how many are with the server now, and how
     /// many there have been. See [`read_token`].
     changes: Mutex<(u32, u64)>,
+    /// The mount's [`ServedFs::stamp`] when the server last answered a
+    /// change to it (or, for a directory, to its entries): a `fsync` of it
+    /// asks for nothing when the last sync began after that. See
+    /// [`ServedFs::synced`].
+    dirtied: AtomicU64,
 }
 
 impl Node {
@@ -234,6 +239,17 @@ impl Drop for Changing<'_> {
         let mut changes = self.0.changes.lock();
         changes.0 -= 1;
         changes.1 += 1;
+    }
+}
+
+/// A change to a node that the server is being asked for: when it is
+/// dropped, the server has answered (or will not), and the node is one a
+/// `fsync` has to sync again ([`ServedFs::dirtied`]).
+struct Dirtying<'a>(&'a ServedFs, &'a Node);
+
+impl Drop for Dirtying<'_> {
+    fn drop(&mut self) {
+        self.0.dirtied(self.1);
     }
 }
 
@@ -334,6 +350,16 @@ pub struct ServedFs {
     /// the next change to a directory: a node is let go wherever its last
     /// holder is, and a request from there could wait under a lock.
     reap: Mutex<Vec<String>>,
+    /// One more for every change the server answered: [`OP_SYNC`] has
+    /// every change whose number was given before it was asked.
+    stamp: AtomicU64,
+    /// [`stamp`](Self::stamp) when the last sync that the server did was
+    /// asked for: a node changed no later is on the device.
+    synced: AtomicU64,
+    /// The last change that may have been any node's, which every node
+    /// counts as its own (an `ioctl`, a change to a node that is no
+    /// longer the one its path names).
+    dirtied_all: AtomicU64,
 }
 
 /// The start of the name a removed file that is still open has: listings
@@ -402,6 +428,7 @@ impl ServedFs {
                 unlinked: AtomicBool::new(false),
                 opens: AtomicU32::new(0),
                 changes: Mutex::new((0, 0)),
+                dirtied: AtomicU64::new(0),
             }),
             next_ino: AtomicU64::new(2),
             dirs: Mutex::new(Dirs {
@@ -418,6 +445,9 @@ impl ServedFs {
             nonce: MOUNT_NONCE.fetch_add(1, Ordering::Relaxed)
                 ^ kernel_hal::timer::timer_now().as_nanos() as u64,
             reap: Mutex::new(Vec::new()),
+            stamp: AtomicU64::new(0),
+            synced: AtomicU64::new(0),
+            dirtied_all: AtomicU64::new(0),
         })
     }
 
@@ -451,6 +481,9 @@ impl ServedFs {
             unlinked: AtomicBool::new(false),
             opens: AtomicU32::new(0),
             changes: Mutex::new((0, 0)),
+            // Whatever was changed before it was known as this node, by
+            // whichever node that was, is older than this.
+            dirtied: AtomicU64::new(self.stamp.load(Ordering::SeqCst)),
         })
     }
 
@@ -566,8 +599,25 @@ impl ServedFs {
         (answer.map_err(FsError::from), again)
     }
 
-    /// [`ask`](Self::ask), with the server's `errno` as it said it.
+    /// [`ask`](Self::ask), with the server's `errno` as it said it. A
+    /// request that may change the volume, answered or not, is a change
+    /// for [`sync`](FileSystem::sync) to make.
     fn ask_errno(
+        &self,
+        op: u32,
+        names: &[u8],
+        a: u64,
+        b: u32,
+        data: &[u8],
+    ) -> (core::result::Result<Answer, Fail>, bool) {
+        let answer = self.ask_errno_once(op, names, a, b, data);
+        if !matches!(op, OP_READ | OP_STAT | OP_LIST | OP_STATFS | OP_SYNC) {
+            self.stamp.fetch_add(1, Ordering::SeqCst);
+        }
+        answer
+    }
+
+    fn ask_errno_once(
         &self,
         op: u32,
         names: &[u8],
@@ -609,6 +659,33 @@ impl ServedFs {
             return Err(FsError::ReadOnly);
         }
         Ok(())
+    }
+
+    /// The server answered a change to `node`: a sync asked for from now
+    /// on is one that has it. A node that is gone may be one a new node
+    /// stands for now, which counts it as every node's.
+    fn dirtied(&self, node: &Node) {
+        let stamp = self.stamp.fetch_add(1, Ordering::SeqCst) + 1;
+        node.dirtied.fetch_max(stamp, Ordering::SeqCst);
+        if node.is_gone() {
+            self.dirtied_all.fetch_max(stamp, Ordering::SeqCst);
+        }
+    }
+
+    /// The server answered a change that may have been to any node.
+    fn dirtied_any(&self) {
+        let stamp = self.stamp.fetch_add(1, Ordering::SeqCst) + 1;
+        self.dirtied_all.fetch_max(stamp, Ordering::SeqCst);
+    }
+
+    /// Whether everything the server was told of `node` is on the device:
+    /// a sync began after the last change to it.
+    fn is_synced(&self, node: &Node) -> bool {
+        let last = node
+            .dirtied
+            .load(Ordering::SeqCst)
+            .max(self.dirtied_all.load(Ordering::SeqCst));
+        last <= self.synced.load(Ordering::SeqCst)
     }
 
     fn changing_dirs(&self) -> ChangingDirs<'_> {
@@ -834,7 +911,14 @@ impl FileSystem for ServedFs {
         if self.read_only || !self.mounted.load(Ordering::Acquire) || self.deserted(&self.link()) {
             return Ok(());
         }
-        self.call(OP_SYNC, "", 0, 0).map(|_| ())
+        // Every change the server has answered so far is in this sync.
+        let from = self.stamp.load(Ordering::SeqCst);
+        if from <= self.synced.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.call(OP_SYNC, "", 0, 0)?;
+        self.synced.fetch_max(from, Ordering::SeqCst);
+        Ok(())
     }
 
     fn root_inode(&self) -> Arc<dyn INode> {
@@ -987,6 +1071,7 @@ impl INode for ServedINode {
             return Ok(0);
         }
         let path = self.node.live_path()?;
+        let _dirtying = Dirtying(&self.fs, &self.node);
         let _changing = Changing::new(&self.node);
         let mut done = 0;
         let mut failed = None;
@@ -1070,6 +1155,7 @@ impl INode for ServedINode {
             {
                 let path = node.live_path()?;
                 let owner = (uid as u64) << 32 | gid as u64;
+                let _dirtying = Dirtying(&self.fs, node);
                 self.fs.call(OP_SETATTR, &path, owner, perms)?;
                 node.mode.store(mode & MODE_KIND | perms, Ordering::Relaxed);
                 node.uid.store(uid, Ordering::Relaxed);
@@ -1081,6 +1167,7 @@ impl INode for ServedINode {
         let before = node.mtime.swap(metadata.mtime.sec, Ordering::Relaxed);
         if before != metadata.mtime.sec && (self.fs.posix || !node.is_dir) && !node.is_gone() {
             let path = node.path();
+            let _dirtying = Dirtying(&self.fs, node);
             self.fs
                 .call(OP_SETTIME, &path, metadata.mtime.sec as u64, 0)?;
         }
@@ -1097,6 +1184,7 @@ impl INode for ServedINode {
         if self.node.size.load(Ordering::Relaxed) == len as u64 {
             return Ok(());
         }
+        let _dirtying = Dirtying(&self.fs, &self.node);
         let _changing = Changing::new(&self.node);
         self.fs.call(OP_TRUNCATE, &path, len as u64, 0)?;
         self.node.size.store(len as u64, Ordering::Relaxed);
@@ -1144,6 +1232,7 @@ impl INode for ServedINode {
             return Err(FsError::EntryExist);
         }
         self.fs.reap_unlinked();
+        let _dirtying = Dirtying(&self.fs, &self.node);
         let _changing = self.fs.changing_dirs();
         let path = join_path(&dir, name);
         let entry = match self.fs.ask(OP_CREATE, path.as_bytes(), mode as u64, 0, &[]) {
@@ -1158,6 +1247,7 @@ impl INode for ServedINode {
             return Err(FsError::DeviceError);
         }
         let node = self.fs.node_of(&dir, &entry);
+        self.fs.dirtied(&node);
         if let Some(listing) = self.fs.dirs.lock().listed.get_mut(&dir) {
             put_slot(
                 Arc::make_mut(listing),
@@ -1188,6 +1278,8 @@ impl INode for ServedINode {
         drop(listing);
         self.fs.reap_unlinked();
         let path = node.path();
+        // The directory's change: the file removed is nobody's to sync.
+        let _dirtying = Dirtying(&self.fs, &self.node);
         let _changing = self.fs.changing_dirs();
         // A file that is open is renamed out of sight instead, and removed
         // after its last close. Removed outright, the file was the server's
@@ -1275,6 +1367,11 @@ impl INode for ServedINode {
             return Err(FsError::InvalidParam);
         }
         let names = alloc::format!("{old_path}\0{new_path}");
+        let _dirtying = (
+            Dirtying(&self.fs, &self.node),
+            Dirtying(&self.fs, &dest.node),
+            Dirtying(&self.fs, &node),
+        );
         let _changing = self.fs.changing_dirs();
         let entry = match self.fs.ask(OP_RENAME, names.as_bytes(), 0, 0, &[]) {
             // The server that was asked first renamed it, and died.
@@ -1405,12 +1502,18 @@ impl INode for ServedINode {
         }
     }
 
+    /// A sync of the whole volume, which is how the server syncs: unless
+    /// one began after the last change to this node, which has it already.
+    /// Another file being written does not make this one's `fsync` wait.
     fn sync_all(&self) -> Result<()> {
+        if self.fs.is_synced(&self.node) {
+            return Ok(());
+        }
         self.fs.sync()
     }
 
     fn sync_data(&self) -> Result<()> {
-        self.fs.sync()
+        self.sync_all()
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
