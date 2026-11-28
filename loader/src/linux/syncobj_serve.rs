@@ -121,10 +121,17 @@ pub(super) fn served_fence(proc: &Arc<Process>, phys: u64, ctx: u32) -> Option<(
 
 /// [`ECLIPSE_SYNCOBJ`].
 pub(super) fn syncobj_call(proc: &Arc<Process>, args: &[usize; 6]) -> isize {
-    match op(proc, args) {
+    let start = kernel_hal::timer::timer_now().as_micros() as u64;
+    let r = match op(proc, args) {
         Ok(value) => value as isize,
         Err(e) => e as isize,
-    }
+    };
+    // `/proc/gpulink`: a driver's call of the table is a syscall now.
+    linux_object::fs::devfs::served::trips::note_sync(
+        args[0] as u32,
+        (kernel_hal::timer::timer_now().as_micros() as u64).saturating_sub(start),
+    );
+    r
 }
 
 /// The kernel's mapping of a landing zone at `phys`, if it is memory `proc`

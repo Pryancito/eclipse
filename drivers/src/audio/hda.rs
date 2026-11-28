@@ -3687,11 +3687,7 @@ impl PciDriver for HdaDriverPci {
         if gpu && dev.id.vendor_id != 0x10de {
             info!(
                 "[hda] {:02x}:{:02x}.{:x} ({:04x}:{:04x}) is a GPU's HDMI/DP audio",
-                dev.loc.bus,
-                dev.loc.device,
-                dev.loc.function,
-                dev.id.vendor_id,
-                dev.id.device_id
+                dev.loc.bus, dev.loc.device, dev.loc.function, dev.id.vendor_id, dev.id.device_id
             );
         }
         if crate::user::reserve_hda(
