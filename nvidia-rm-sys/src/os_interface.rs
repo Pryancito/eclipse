@@ -1107,8 +1107,11 @@ pub extern "C" fn os_schedule() -> NV_STATUS {
 // acquire-here / release-there across a bare `void*` handle, which does
 // not fit Rust's RAII guards -- these are minimal hand-rolled primitives
 // built for exactly that shape, not wrappers around `lock`'s guard-based
-// Mutex/RwLock. All of them busy-wait (no real thread blocking is wired
-// up yet), which is correct but potentially wasteful under contention.
+// Mutex/RwLock. All of them busy-wait, calling `lock::pump` every 512
+// turns: in the kernel that drains the CPU's shootdown queue, and in
+// `udrv-nvidia` (feature `user`) it gives the CPU back (`lock::set_relax`),
+// since there a holder can be preempted, and a waiter that only spins
+// would spend its whole slice waiting for a thread that cannot run.
 // ---------------------------------------------------------------------
 #[no_mangle]
 pub extern "C" fn os_alloc_spinlock(handle: *mut *mut c_void) -> NV_STATUS {
@@ -1260,6 +1263,7 @@ pub extern "C" fn os_free_rwlock(handle: *mut c_void) {
 #[no_mangle]
 pub extern "C" fn os_acquire_rwlock_read(handle: *mut c_void) -> NV_STATUS {
     let lock = unsafe { &*(handle as *const AtomicIsize) };
+    let mut spins: u64 = 0;
     loop {
         let cur = lock.load(Ordering::Acquire);
         if cur >= 0
@@ -1270,16 +1274,27 @@ pub extern "C" fn os_acquire_rwlock_read(handle: *mut c_void) -> NV_STATUS {
             return NV_OK;
         }
         core::hint::spin_loop();
+        // As the spinlock's: the kernel's shootdown queue, and in a process
+        // the CPU given back to a writer that may be off it.
+        spins += 1;
+        if spins & 511 == 0 {
+            lock::pump();
+        }
     }
 }
 #[no_mangle]
 pub extern "C" fn os_acquire_rwlock_write(handle: *mut c_void) -> NV_STATUS {
     let lock = unsafe { &*(handle as *const AtomicIsize) };
+    let mut spins: u64 = 0;
     while lock
         .compare_exchange_weak(0, -1, Ordering::AcqRel, Ordering::Relaxed)
         .is_err()
     {
         core::hint::spin_loop();
+        spins += 1;
+        if spins & 511 == 0 {
+            lock::pump();
+        }
     }
     NV_OK
 }

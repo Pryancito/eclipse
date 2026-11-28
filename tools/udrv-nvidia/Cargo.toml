@@ -14,6 +14,8 @@ udrivers = { package = "eclipse-udrivers", path = "../eclipse-udrivers" }
 nvidia-rm-sys = { path = "../../nvidia-rm-sys", features = ["user"] }
 libc = "0.2"
 log = "0.4"
+# The driver's locks (`lock::Mutex`, the RM's), told to yield when taken.
+lock = { git = "https://github.com/DeathWish5/kernel-sync", rev = "8486b8" }
 pci = { git = "https://github.com/elliott10/pci-rs", rev = "8f33774b" }
 
 
