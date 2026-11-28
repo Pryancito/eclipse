@@ -141,14 +141,24 @@ fn device_interrupt(device: &user::UserDevice) -> Option<Arc<Interrupt>> {
     // virtio-mmio raises a level that stays up until the driver acks it in
     // the device; an MSI is a message, and there is nothing to hold down.
     // A PCI function's line is an MSI on x86_64 and its INTx elsewhere,
-    // which is a level too.
+    // which is a level too; on x86_64 a number under 32 is no MSI vector
+    // but the legacy line of a card that has none (an 8254x e1000).
     let level = match device.transport {
         Transport::VirtioMmio => true,
         Transport::VirtioPci { .. } => false,
-        Transport::Pci => !cfg!(target_arch = "x86_64"),
+        Transport::Pci => !cfg!(target_arch = "x86_64") || irq < 32,
         // An ISA line, which the i8042 pulses.
         Transport::Ports => false,
     };
+    // A legacy PCI line is shared and held low until its card is answered:
+    // the I/O APIC entry must say so before the handler is in, as the
+    // kernel's own INTx cards have it, or it stays an edge that fires once.
+    if cfg!(target_arch = "x86_64") && matches!(device.transport, Transport::Pci) && irq < 32 {
+        use kernel_hal::drivers::prelude::{IrqPolarity, IrqTriggerMode};
+        if let Err(e) = controller.configure(irq, IrqTriggerMode::Level, IrqPolarity::ActiveLow) {
+            warn!("udriver: irq {irq} could not be made a level: {e:?}");
+        }
+    }
     let line = Box::new(ControllerLine { controller, irq });
     match Interrupt::new_line(line, level) {
         Ok(interrupt) => Some(interrupt),
