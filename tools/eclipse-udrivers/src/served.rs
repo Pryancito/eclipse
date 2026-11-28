@@ -658,6 +658,102 @@ impl Node {
             buf[..replies].copy_from_slice(&out[extra..]);
         }
     }
+
+    /// [`Node::run_with`] for a device that answers from several threads
+    /// at once, behind no lock of its own (a GPU's driver, which in the
+    /// kernel was called from every program's thread at the same time).
+    ///
+    /// A request `apart` says may wait (a GPU's submission, which waits for
+    /// the fences it is given) is answered on one of `workers` threads, its
+    /// reply written on its own when it is done; the rest are answered on
+    /// the thread that reads the FIFO, their replies batched as
+    /// [`Node::run_with`] does. So a request that waits holds back only
+    /// itself, and the requests behind it in the FIFO are answered meanwhile:
+    /// with one thread, one program's wait was every other's.
+    ///
+    /// What the kernel waits on no answer for (a close, a process gone) is
+    /// a request `apart` must not take: answered in the FIFO's order, it
+    /// comes after every request of the file or the process that made it,
+    /// which the kernel had answered before it could send it.
+    pub fn run_pool(
+        &self,
+        workers: usize,
+        apart: impl Fn(&Msg) -> bool,
+        answer: impl Fn(&Node, &Msg) -> Option<Msg> + Sync,
+    ) -> Status {
+        let queue = Pool::default();
+        std::thread::scope(|scope| {
+            for _ in 0..workers.clamp(1, SLOTS) {
+                scope.spawn(|| {
+                    while let Some(req) = queue.take() {
+                        if let Some(reply) = answer(self, &req) {
+                            self.write_apart(&reply);
+                        }
+                    }
+                });
+            }
+            let why = self.run_with(&std::sync::Mutex::new(()), |_, node, req| {
+                if apart(req) {
+                    queue.give(*req);
+                    None
+                } else {
+                    answer(node, req)
+                }
+            });
+            queue.close();
+            why
+        })
+    }
+
+    /// One reply written on its own, by a thread of [`Node::run_pool`]:
+    /// again while the FIFO is full (the kernel reads it as it waits), and
+    /// never for a FIFO the kernel no longer reads.
+    fn write_apart(&self, reply: &Msg) {
+        loop {
+            match self.fifo.write(core::slice::from_ref(reply)) {
+                Err(Status::SHOULD_WAIT) => std::thread::yield_now(),
+                _ => return,
+            }
+        }
+    }
+}
+
+/// The requests [`Node::run_pool`] gives its threads, in the order they
+/// came.
+#[derive(Default)]
+struct Pool {
+    queue: std::sync::Mutex<(std::collections::VecDeque<Msg>, bool)>,
+    more: std::sync::Condvar,
+}
+
+impl Pool {
+    fn give(&self, req: Msg) {
+        self.queue
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .0
+            .push_back(req);
+        self.more.notify_one();
+    }
+
+    /// The next request, waiting for one; none once the node is gone.
+    fn take(&self) -> Option<Msg> {
+        let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if let Some(req) = q.0.pop_front() {
+                return Some(req);
+            }
+            if q.1 {
+                return None;
+            }
+            q = self.more.wait(q).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
+    fn close(&self) {
+        self.queue.lock().unwrap_or_else(|p| p.into_inner()).1 = true;
+        self.more.notify_all();
+    }
 }
 
 #[cfg(test)]
@@ -680,6 +776,26 @@ mod tests {
             outs: vec![],
         };
         assert!(!big.fits());
+    }
+
+    #[test]
+    fn a_pool_gives_its_requests_in_order_and_lets_its_threads_go_once_closed() {
+        let pool = std::sync::Arc::new(Pool::default());
+        let msg = |reqid| Msg {
+            reqid,
+            ..Msg::default()
+        };
+        pool.give(msg(1));
+        pool.give(msg(2));
+        assert_eq!(pool.take().map(|m| m.reqid), Some(1));
+        assert_eq!(pool.take().map(|m| m.reqid), Some(2));
+        // A thread waiting for the next is let go by the close.
+        let waiting = {
+            let pool = pool.clone();
+            std::thread::spawn(move || pool.take())
+        };
+        pool.close();
+        assert_eq!(waiting.join().unwrap(), None);
     }
 
     #[test]

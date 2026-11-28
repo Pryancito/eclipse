@@ -7,7 +7,6 @@
 //! is lent (an OS descriptor) go back to the kernel when it lets them go,
 //! and what it posts to an OS event goes to the kernel's open.
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::Mutex;
 
 use udrivers::served::{caller_read, caller_write, Msg, Node, SLOT_LEN};
 use udrivers::zx::Status;
@@ -16,15 +15,31 @@ use zcore_drivers::display::nvctl::remote::{self, Rm, EINVAL};
 /// The `reqid` of a message the kernel waits on no answer for.
 const NO_REPLY: u32 = u32::MAX;
 
+/// The threads the RM's escapes are answered on.
+const WORKERS: usize = 4;
+
+/// Whether request `req` is an escape, which [`serve`] answers on a thread
+/// of the pool.
+fn escape(req: &Msg) -> bool {
+    req.reqid != NO_REPLY
+        && matches!(
+            req.op,
+            remote::op::RM_ESCAPE | remote::op::RM_ESCAPE_LENDING
+        )
+}
+
 /// Serve `rm`, saying `hello` of it, until the kernel lets go. Only
 /// returns then, with why; `Err` when it could not be served at all, with
 /// the kernel's status.
-pub fn serve(rm: &dyn Rm, hello: &[u8]) -> Result<String, (Status, String)> {
+pub fn serve(rm: &(dyn Rm + Sync), hello: &[u8]) -> Result<String, (Status, String)> {
     nvidia_rm_sys::frontend::set_user_copy(copy);
     remote::set_give_back(give_back);
     zcore_drivers::display::nvctl::set_event_sink(post_event);
     let node = Node::serve_nvctl(hello)?;
-    let why = node.run_with(&Mutex::new(()), |_, node, req| {
+    // An escape may wait in the RM (for the GPU, for GSP, for a lock
+    // another escape holds): each goes to a thread of the pool, so one
+    // program's wait is not every other's. A close stays in order.
+    let why = node.run_pool(WORKERS, escape, |node, req| {
         let answer = reply(rm, node, req);
         (req.reqid != NO_REPLY).then_some(answer)
     });
