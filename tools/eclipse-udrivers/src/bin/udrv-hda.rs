@@ -178,7 +178,9 @@ fn main() {
         }
         first_card(true, ctl.live, None)
     } else {
-        first_card(false, false, hdmi_word().as_deref())
+        // A second board controller after the first, and so on: the same
+        // card numbers at every boot, whichever driver starts first.
+        (first_card(false, false, hdmi_word().as_deref()) + index as u32).min(CARDS - 1)
     };
     let (card_no, [dsp_node, ctl_node, pcm_node]) = serve_card(first);
     let names = card_nodes(card_no).map(|(name, _, _)| format!("/dev/{name}"));
