@@ -41,6 +41,7 @@ mod link;
 pub mod nvctl;
 #[cfg(test)]
 mod tests;
+pub mod trips;
 pub mod wire;
 
 use alloc::collections::BTreeMap;

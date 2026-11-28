@@ -432,6 +432,7 @@ impl Link {
         if self.is_dead() {
             return Err(Fail::Gone);
         }
+        let mut trip = Trip::new(op, a);
         let since = now_ms();
         let Some(slot) = self.claim(since) else {
             return Err(Fail::Gone);
@@ -513,6 +514,7 @@ impl Link {
                 continue;
             }
             between_looks(&mut away);
+            trip.turns += 1;
         }
         let status = self.status[slot].load(Ordering::Relaxed);
         if status < 0 {
@@ -527,6 +529,33 @@ impl Link {
             fh: self.ret_fh[slot].load(Ordering::Relaxed),
             len: (self.ret_len[slot].load(Ordering::Relaxed) as usize).min(SLOT_LEN),
         })
+    }
+}
+
+/// One request as `/proc/gpulink` counts it ([`super::trips`]), noted
+/// however the request ends.
+struct Trip {
+    op: u32,
+    a: u64,
+    start_us: u64,
+    turns: u64,
+}
+
+impl Trip {
+    fn new(op: u32, a: u64) -> Self {
+        Self {
+            op,
+            a,
+            start_us: kernel_hal::timer::timer_now().as_micros() as u64,
+            turns: 0,
+        }
+    }
+}
+
+impl Drop for Trip {
+    fn drop(&mut self) {
+        let us = (kernel_hal::timer::timer_now().as_micros() as u64).saturating_sub(self.start_us);
+        super::trips::note(self.op, self.a, us, self.turns);
     }
 }
 
