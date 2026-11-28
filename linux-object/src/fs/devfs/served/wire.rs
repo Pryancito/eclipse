@@ -232,10 +232,18 @@ pub fn slots_of(len: usize) -> Option<usize> {
 /// all use: direction in bits 30-31 (1 write, 2 read), size in bits 16-29.
 /// A command with neither direction carries nothing, and its argument is
 /// a number the server is given as it is.
+///
+/// ALSA's control `HWDEP_NEXT_DEVICE`, `PCM_NEXT_DEVICE` and
+/// `RAWMIDI_NEXT_DEVICE` are declared `_IOR` but read the device number
+/// they are given too (Linux's `get_user` in `sound/core`): they carry it
+/// in as well. Without it a served card answered "no device after 0" to
+/// the first question, and `aplay -l` listed none of its devices.
 pub fn ioctl_carries(cmd: u32) -> (usize, usize) {
     let size = ((cmd >> 16) & 0x3fff) as usize;
     let dir = cmd >> 30;
-    let into = if dir & 1 != 0 { size } else { 0 };
+    let alsa_next =
+        dir == 2 && (cmd >> 8) & 0xff == b'U' as u32 && matches!(cmd & 0xff, 0x20 | 0x30 | 0x40);
+    let into = if dir & 1 != 0 || alsa_next { size } else { 0 };
     let out = if dir & 2 != 0 { size } else { 0 };
     (into, out)
 }
@@ -316,6 +324,17 @@ mod tests {
         assert_eq!(ioctl_carries(0xc010_4100), (16, 16));
         // TCGETS, which says nothing: a number, carried as it is.
         assert_eq!(ioctl_carries(0x5401), (0, 0));
+    }
+
+    #[test]
+    fn alsas_next_device_carries_its_number_in_though_it_is_ior() {
+        // SNDRV_CTL_IOCTL_PCM_NEXT_DEVICE, _IOR('U', 0x30, int).
+        assert_eq!(ioctl_carries(0x8004_5530), (4, 4));
+        // HWDEP and RAWMIDI's.
+        assert_eq!(ioctl_carries(0x8004_5520), (4, 4));
+        assert_eq!(ioctl_carries(0x8004_5540), (4, 4));
+        // Another 'U' _IOR is out only: CARD_INFO.
+        assert_eq!(ioctl_carries(0x8178_5501), (0, 0x178));
     }
 
     #[test]
