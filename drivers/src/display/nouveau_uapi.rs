@@ -1055,6 +1055,59 @@ pub unsafe fn exec_wait_list(arg: usize) -> (usize, u32) {
     (req.wait_ptr as usize, req.wait_count)
 }
 
+/// Every wait of an `EXEC`'s array (`wait_ptr`, `wait_count`), as the
+/// syncobj handles and points they name (a binary syncobj's point is 1, as
+/// the arm takes it); `None` when one is of a kind the arm refuses.
+///
+/// # Safety
+/// `wait_ptr` must point at `wait_count` readable entries.
+pub unsafe fn exec_waits(
+    wait_ptr: usize,
+    wait_count: u32,
+) -> Option<(alloc::vec::Vec<u32>, alloc::vec::Vec<u64>)> {
+    let waits = core::slice::from_raw_parts(wait_ptr as *const DrmNouveauSync, wait_count as usize);
+    syncs_as_waits(waits)
+}
+
+fn syncs_as_waits(
+    waits: &[DrmNouveauSync],
+) -> Option<(alloc::vec::Vec<u32>, alloc::vec::Vec<u64>)> {
+    let mut handles = alloc::vec::Vec::with_capacity(waits.len());
+    let mut points = alloc::vec::Vec::with_capacity(waits.len());
+    for s in waits {
+        match s.flags & SYNC_TYPE_MASK {
+            SYNC_SYNCOBJ => points.push(1),
+            SYNC_TIMELINE_SYNCOBJ => points.push(s.timeline_value),
+            _ => return None,
+        }
+        handles.push(s.handle);
+    }
+    Some((handles, points))
+}
+
+#[cfg(test)]
+mod exec_waits_tests {
+    use super::*;
+
+    #[test]
+    fn an_exec_s_waits_are_its_handles_with_the_points_the_arm_takes() {
+        let sync = |flags, handle, timeline_value| DrmNouveauSync {
+            flags,
+            handle,
+            timeline_value,
+        };
+        let waits = [sync(SYNC_SYNCOBJ, 3, 99), sync(SYNC_TIMELINE_SYNCOBJ, 4, 7)];
+        assert_eq!(
+            syncs_as_waits(&waits),
+            Some((alloc::vec![3, 4], alloc::vec![1, 7]))
+        );
+        assert_eq!(syncs_as_waits(&[sync(0x5, 3, 0)]), None);
+        // SAFETY: the array is right there, two entries long.
+        let read = unsafe { exec_waits(waits.as_ptr() as usize, 2) };
+        assert_eq!(read, syncs_as_waits(&waits));
+    }
+}
+
 /// How many bytes of a `GEM_CPU_PREP` request the pre-wait reads, so its
 /// caller can check that many are readable without naming the struct.
 pub const CPU_PREP_REQUEST_BYTES: usize = core::mem::size_of::<DrmNouveauGemCpuPrep>();
