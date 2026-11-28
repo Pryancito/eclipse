@@ -659,6 +659,7 @@ fn report_bootstrap_gaps(root: &Path, cache: &Path, report: &ExtractReport) -> u
 /// that call the generic name (`mpg123`, …) fail even though the real binary
 /// is on disk.
 fn fix_common_alternatives(root: &Path) {
+    link_bin_bash(root);
     // mpg123: the package ships mpg123.bin + output wrappers; `/usr/bin/mpg123`
     // is normally an alternative. Prefer the real binary so callers can pass
     // their own `-o` without fighting a wrapper's preset.
@@ -715,6 +716,40 @@ fn fix_common_alternatives(root: &Path) {
                     let _ = fs::remove_file(&path);
                 }
             }
+        }
+    }
+}
+
+/// `/bin/bash` for the apt rootfs.
+///
+/// Ubuntu's `bash` ships only `./usr/bin/bash`: on Ubuntu `/bin` is a symlink
+/// to `usr/bin` and that is what makes `#!/bin/bash` work. Here `/bin` is a
+/// real directory that busybox owns, [`merge_usrmerge_tree`] never puts a
+/// staged `bin/bash` there, and `copy_one_bin(.., "bin/bash")` therefore found
+/// nothing to copy. The image shipped `/usr/bin/bash` and no `/bin/bash`.
+///
+/// What it broke (28-nov, Moebius's NVMe machine): `apt` upgrading `locales`
+/// ran its postinst, which calls `locale-gen`, a `#!/bin/bash` script. The
+/// `execve` failed with ENOENT on the interpreter, busybox `sh` reported
+/// `locale-gen: not found` (127) with the script right there in `/usr/sbin`,
+/// and dpkg left `locales` unconfigured. Every maintainer script or tool
+/// written as `#!/bin/bash` failed the same way.
+///
+/// A relative symlink, so it follows whatever `/usr/bin/bash` dpkg later
+/// installs in the guest. A `/bin/bash` that is already there is left alone.
+fn link_bin_bash(root: &Path) {
+    for name in ["bash", "rbash"] {
+        let dst = root.join("bin").join(name);
+        if dst.exists() || dst.is_symlink() {
+            continue;
+        }
+        if !root.join("usr/bin").join(name).exists() {
+            continue;
+        }
+        let _ = fs::create_dir_all(root.join("bin"));
+        let target = format!("../usr/bin/{name}");
+        if std::os::unix::fs::symlink(&target, &dst).is_ok() {
+            println!("apt usrmerge: /bin/{name} -> {target}");
         }
     }
 }
@@ -2038,6 +2073,40 @@ mod tests {
             dir.join("usr/bin/seatd").exists(),
             "seatd -> sbin symlink missing"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Ubuntu's bash is `./usr/bin/bash` only; `#!/bin/bash` (locale-gen,
+    /// the `locales` postinst's helper) needs `/bin/bash` too.
+    #[test]
+    fn alternatives_give_bin_bash_when_ubuntu_ships_only_usr_bin_bash() {
+        let dir = tempfile_dir("apt-bin-bash");
+        fs::create_dir_all(dir.join("usr/bin")).unwrap();
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::write(dir.join("usr/bin/bash"), b"bash").unwrap();
+        fix_common_alternatives(&dir);
+        assert_eq!(
+            fs::read_link(dir.join("bin/bash")).unwrap(),
+            Path::new("../usr/bin/bash")
+        );
+        assert_eq!(fs::read(dir.join("bin/bash")).unwrap(), b"bash");
+        assert!(
+            !dir.join("bin/rbash").is_symlink(),
+            "no usr/bin/rbash, no link"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alternatives_keep_an_existing_bin_bash() {
+        let dir = tempfile_dir("apt-bin-bash-keep");
+        fs::create_dir_all(dir.join("usr/bin")).unwrap();
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::write(dir.join("usr/bin/bash"), b"ubuntu").unwrap();
+        fs::write(dir.join("bin/bash"), b"own").unwrap();
+        fix_common_alternatives(&dir);
+        assert!(!dir.join("bin/bash").is_symlink());
+        assert_eq!(fs::read(dir.join("bin/bash")).unwrap(), b"own");
         let _ = fs::remove_dir_all(&dir);
     }
 
