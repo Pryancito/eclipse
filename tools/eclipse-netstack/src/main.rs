@@ -462,6 +462,21 @@ fn borrow(index: usize) -> Result<(Link, Port), String> {
     lent_link(lent)
 }
 
+/// The devices of `kind` the boot left to userspace, by their number
+/// (`/proc/udrivers` lists them as `kind@N`).
+fn left_to_userspace(kind: &str) -> Vec<usize> {
+    let listed = std::fs::read_to_string("/proc/udrivers").unwrap_or_default();
+    numbers_in(&listed, kind)
+}
+
+/// The `N` of every `kind@N` in `listed`, in its order.
+fn numbers_in(listed: &str, kind: &str) -> Vec<usize> {
+    listed
+        .split_whitespace()
+        .filter_map(|word| word.strip_prefix(kind)?.strip_prefix('@')?.parse().ok())
+        .collect()
+}
+
 /// How far the kernel's cards are looked through for one to borrow: more
 /// than a machine has.
 const KERNEL_CARDS: usize = 32;
@@ -1571,17 +1586,52 @@ fn main() {
         take(index)
     };
     let (mut link, port) = taken.unwrap_or_else(|e| die(e));
-    lent.truncate(cards::MAX - 1);
+    // The boot's other e1000e's, when it left more than one: this
+    // process drives them too, each a stack of its own as a borrowed card
+    // is, before the kernel's cards.
+    let mut more: Vec<(usize, Link, Port)> = Vec::new();
+    if wired == Some("e1000e") {
+        for other in left_to_userspace("e1000e") {
+            if other == index || more.len() + 1 >= cards::MAX {
+                continue;
+            }
+            match take_e1000e(other) {
+                Ok((link, port)) => more.push((other, link, port)),
+                Err(e) => println!("{NAME}: e1000e {other} is not to be had: {e}"),
+            }
+        }
+    }
+    lent.truncate(cards::MAX - 1 - more.len());
     let mac = link.mac;
     let (host, how) = raise(0, index, (kernels, wired, apart), &link, port, how);
     let mut all = vec![(host.clone(), how)];
+    // The e1000e's besides the first ask for an address unless the
+    // machine's settings have one for them, as the borrowed ones do; the
+    // card's taking side goes to its thread.
+    let mut takers = Vec::new();
+    for (other, link, port) in more {
+        let (h, how) = raise(
+            all.len(),
+            other,
+            (false, Some("e1000e"), false),
+            &link,
+            port,
+            Addressing::Leased,
+        );
+        all.push((h, how));
+        let Taker::E1000e(card) = link.taker else {
+            unreachable!("an e1000e's link takes from an e1000e");
+        };
+        takers.push(card);
+    }
+    let owned = all.len();
     // The borrowed ones ask for an address unless the machine's settings
     // have one for them. They are kept in their hosts for as long as the
     // process lasts.
     for (place, (link, port)) in lent.into_iter().enumerate() {
         let index = index * kernels as usize + kernels as usize + place;
         let (other, how) = raise(
-            place + 1,
+            owned + place,
             index,
             (true, None, false),
             &link,
@@ -1622,8 +1672,21 @@ fn main() {
         std::thread::spawn(move || keep_time(host));
     }
     // A thread for the frames of each card that is not the first, which
-    // has this one.
-    for (other, _) in &all[1..] {
+    // has this one: the other e1000e's of this process's first.
+    for ((other, _), taker) in all[1..owned].iter().zip(takers) {
+        let other = other.clone();
+        std::thread::spawn(move || {
+            publish(&other);
+            let wire = locked(&other.shared).wire.clone();
+            let mut card = taker;
+            let Wire::Own(own) = wire else {
+                unreachable!("another e1000e's link is this process's own");
+            };
+            let why = serve_e1000e(&other, &own, &mut card);
+            die(format_args!("e1000e {} is gone ({why})", other.index));
+        });
+    }
+    for (other, _) in &all[owned..] {
         let other = other.clone();
         std::thread::spawn(move || {
             publish(&other);
@@ -1882,4 +1945,18 @@ fn publish(host: &Host) {
     }
     let fields: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
     status::publish(&format!("stack.{device}"), &fields);
+}
+
+#[cfg(test)]
+mod left_tests {
+    use super::numbers_in;
+
+    #[test]
+    fn the_devices_of_a_kind_are_found_by_their_numbers() {
+        let listed = "i8042@0\nxhci@0\ne1000e@0\ne1000e@2\nkernel-net@0\npcnet@1\n";
+        assert_eq!(numbers_in(listed, "e1000e"), [0, 2]);
+        assert_eq!(numbers_in(listed, "pcnet"), [1]);
+        assert!(numbers_in(listed, "virtio-net").is_empty());
+        assert!(numbers_in("e1000e@x e1000ef@1", "e1000e").is_empty());
+    }
 }
