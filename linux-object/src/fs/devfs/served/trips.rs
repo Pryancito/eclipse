@@ -15,8 +15,30 @@ use core::fmt::Write;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// One kind of request: an op of the link, and for a card's ioctl
-/// ([`IOCTL`]) or an RM escape ([`RM_ESCAPE`]) its number besides.
-const KINDS: usize = 768;
+/// ([`IOCTL`]) or an RM escape ([`RM_ESCAPE`]) its number besides; and
+/// the calls a driver in a process makes of the kernel's syncobj table
+/// ([`note_sync`]), which in the kernel were plain calls.
+const KINDS: usize = 1024;
+/// Where [`note_sync`] counts.
+const SYNC: usize = 768;
+/// The syncobj gateway's ops (`syncobj::wire`), by number.
+const SYNC_NAMES: [&str; 15] = [
+    "poll_pending",
+    "has_pending",
+    "attach",
+    "abandon",
+    "signal",
+    "pending_hw",
+    "without_fence",
+    "first_unusable",
+    "by_timeout",
+    "describe",
+    "wait_ready",
+    "timeouts",
+    "stats",
+    "resv_fences",
+    "resv_forget",
+];
 /// A served card's ioctl (`drm_remote::op::IOCTL`): counted by its number.
 const IOCTL: u32 = 83;
 /// An escape of `/dev/nvidiactl` and the GPUs' nodes, plain and lending
@@ -69,8 +91,22 @@ pub fn note(op: u32, a: u64, us: u64, turns: u64) {
     kind.turns.fetch_add(turns, Ordering::Relaxed);
 }
 
+/// A call of op `op` of the syncobj gateway (`ECLIPSE_SYNCOBJ`) took
+/// `us`: a driver in a process, asking the kernel's table.
+pub fn note_sync(op: u32, us: u64) {
+    let kind = &KINDS_SEEN[SYNC + (op & 0xff) as usize];
+    kind.count.fetch_add(1, Ordering::Relaxed);
+    kind.us.fetch_add(us, Ordering::Relaxed);
+    kind.max_us.fetch_max(us, Ordering::Relaxed);
+}
+
 fn name(k: usize) -> String {
-    if k >= 512 {
+    if k >= SYNC {
+        match SYNC_NAMES.get(k - SYNC) {
+            Some(n) => alloc::format!("sync {n}"),
+            None => alloc::format!("sync {}", k - SYNC),
+        }
+    } else if k >= 512 {
         alloc::format!("rm {:#04x}", k - 512)
     } else if k >= 256 {
         alloc::format!("ioctl {:#04x}", k - 256)
@@ -108,8 +144,9 @@ fn report_of(window_us: u64, before: &[[u64; 3]], now: &[[u64; 3]]) -> String {
         .filter(|r| r.1 > 0)
         .collect();
     rows.sort_by_key(|r| core::cmp::Reverse(r.2));
-    let trips: u64 = rows.iter().map(|r| r.1).sum();
-    let spent: u64 = rows.iter().map(|r| r.2).sum();
+    // The syncobj calls are the driver's of the kernel, not trips to it.
+    let trips: u64 = rows.iter().filter(|r| r.0 < SYNC).map(|r| r.1).sum();
+    let spent: u64 = rows.iter().filter(|r| r.0 < SYNC).map(|r| r.2).sum();
     let mut s = String::new();
     let _ = writeln!(
         s,
@@ -119,7 +156,7 @@ fn report_of(window_us: u64, before: &[[u64; 3]], now: &[[u64; 3]]) -> String {
         spent
     );
     let _ = writeln!(s, "kind          count  avg_us  max_us  turns/trip");
-    for (k, count, us, turns) in rows.iter().take(24) {
+    for (k, count, us, turns) in rows.iter().take(32) {
         let _ = writeln!(
             s,
             "{:<12} {:>6} {:>7} {:>7} {:>11}",
@@ -145,6 +182,8 @@ mod tests {
         assert_eq!(kind_of(RM_ESCAPE_LENDING, 0x2a), Some(512 + 0x2a));
         assert_eq!(name(512 + 0x2a), "rm 0x2a");
         assert_eq!(name(256 + 0x52), "ioctl 0x52");
+        assert_eq!(name(SYNC + 10), "sync wait_ready");
+        assert_eq!(name(SYNC + 99), "sync 99");
         assert_eq!(kind_of(300, 0), None);
     }
 
@@ -166,5 +205,18 @@ mod tests {
             4,
             "a kind with nothing in the window is not said"
         );
+    }
+
+    #[test]
+    fn a_driver_s_calls_of_the_syncobj_table_are_said_but_are_no_trips() {
+        let before = alloc::vec![[0u64; 3]; KINDS];
+        let mut now = before.clone();
+        now[256 + 0x52] = [2, 600, 10];
+        now[SYNC + 10] = [8, 4000, 0];
+        let s = report_of(1_000_000, &before, &now);
+        let lines: Vec<&str> = s.lines().collect();
+        assert_eq!(lines[0], "2 trips in 1000 ms, 600 us waiting in all");
+        assert!(lines[2].starts_with("sync wait_ready"), "{}", s);
+        assert!(lines[2].contains(" 500 "), "{}", s);
     }
 }
