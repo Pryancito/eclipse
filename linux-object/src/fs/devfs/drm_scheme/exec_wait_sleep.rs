@@ -90,7 +90,27 @@ impl DrmDev {
         {
             return Ok(());
         }
-        let Some((handles, points)) = drm::exec_cpu_waits(data, drm::current_pid()) else {
+        // Every wait landed already (the common case of a frame: its waits
+        // are the frames before it): nothing to sleep on, whichever of them
+        // the driver would wait for on the CPU, and no need to ask it which.
+        // That question is a trip to the driver's process when the GPU is
+        // served, a tenth of a frame.
+        // SAFETY: `ucheck` just said the array is readable.
+        if let Some((all, points)) =
+            unsafe { zcore_drivers::display::exec_waits(wait_ptr, wait_count) }
+        {
+            if let Some(Ok(_)) =
+                zcore_drivers::scheme::syncobj::wait_ready(&all, Some(&points), true, u64::MAX)
+            {
+                return Ok(());
+            }
+        }
+        // The card the `EXEC` goes to, and only it: asking every card made
+        // a trip to each served one that is not this file's.
+        let Some((handles, points)) = self
+            .driver()
+            .and_then(|d| d.exec_cpu_waits(data, drm::current_pid()))
+        else {
             return Ok(());
         };
         let deadline_us = kernel_hal::timer::timer_now().as_micros() as u64 + EXEC_WAIT_TIMEOUT_US;

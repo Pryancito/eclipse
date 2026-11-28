@@ -50,7 +50,7 @@ pub use nouveau_uapi::{enabled as nouveau_uapi_enabled, set_enabled as set_nouve
 /// the waits the GPU cannot take as an ACQUIRE are waited for on the CPU.
 #[cfg(target_arch = "x86_64")]
 pub use nouveau_uapi::{
-    exec_wait_list, is_exec_ioctl, EXEC_MAX_WAITS, EXEC_REQUEST_BYTES, EXEC_SYNC_BYTES,
+    exec_wait_list, exec_waits, is_exec_ioctl, EXEC_MAX_WAITS, EXEC_REQUEST_BYTES, EXEC_SYNC_BYTES,
 };
 /// `nvidia.nouveau_uapi` asked for at boot, for a card served later.
 #[cfg(target_arch = "x86_64")]
@@ -231,6 +231,18 @@ pub const EXEC_MAX_WAITS: u32 = 256;
 #[cfg(not(target_arch = "x86_64"))]
 pub unsafe fn exec_wait_list(_arg: usize) -> (usize, u32) {
     (0, 0)
+}
+
+/// Unreachable off x86_64 ([`is_exec_ioctl`] is false there).
+///
+/// # Safety
+/// Never called: there is no request to read.
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe fn exec_waits(
+    _wait_ptr: usize,
+    _wait_count: u32,
+) -> Option<(alloc::vec::Vec<u32>, alloc::vec::Vec<u64>)> {
+    None
 }
 
 /// The CE page-flip (`nvidia.hwflip`) and NVC57E surface-flip
