@@ -63,7 +63,7 @@ int main(void) {
     snprintf(path2, sizeof(path2), "%s/sub/wrapper", root);
     write_file(path2, "viejo\n", 0644);
     int changed = 0;
-    assert(refresh_one_file(path, path2, 0, 0, &changed) == 0);
+    assert(refresh_one_file(path, path2, 0, 0, 0, &changed) == 0);
     assert(changed == 1);
     assert(strcmp(slurp(path2), "#!/bin/sh\nnuevo\n") == 0);
     assert(mode_of(path2) == 0755);   /* el bit x del envoltorio viaja */
@@ -73,14 +73,14 @@ int main(void) {
     /* only_if_missing: no pisa lo que ya hay */
     snprintf(path, sizeof(path), "%s/wrapper", live);
     changed = 0;
-    assert(refresh_one_file(path, path2, 1, 0, &changed) == 0);
+    assert(refresh_one_file(path, path2, 1, 0, 0, &changed) == 0);
     assert(changed == 0);
 
     /* un origen que el medio no trae no es un error */
     snprintf(path, sizeof(path), "%s/no-existe", live);
     snprintf(path2, sizeof(path2), "%s/no-existe", root);
     changed = 0;
-    assert(refresh_one_file(path, path2, 0, 0, &changed) == 0);
+    assert(refresh_one_file(path, path2, 0, 0, 0, &changed) == 0);
     assert(changed == 0 && !exists(path2));
 
     /* un enlace simbólico se omite, no se copia su contenido */
@@ -88,7 +88,7 @@ int main(void) {
     assert(symlink("/bin/busybox", path) == 0);
     snprintf(path2, sizeof(path2), "%s/enlace", root);
     changed = 0;
-    assert(refresh_one_file(path, path2, 0, 0, &changed) == 0);
+    assert(refresh_one_file(path, path2, 0, 0, 0, &changed) == 0);
     assert(changed == 0 && !exists(path2));
 
     /* === 2. refresh_dir con sufijo: solo los .service === */
@@ -243,8 +243,86 @@ int main(void) {
     snprintf(path2, sizeof(path2), "%s/root3/sbin/eclipse-init", tmpl);
     assert(!exists(path2));
 
-    /* === 9. la tabla de rutas propias === */
-    assert(ECLIPSE_OWNED_COUNT == 5);
+    /* === 9. los drivers y servidores de /bin ===
+     * Raíces nuevas otra vez. En /bin vive también busybox: de ahí solo se
+     * tocan los programas con los prefijos de la tabla. */
+    char live4[512], root4[512];
+    snprintf(live4, sizeof(live4), "%s/live4", tmpl);
+    snprintf(root4, sizeof(root4), "%s/root4", tmpl);
+    snprintf(path, sizeof(path), "%s/bin/udrv-nvme", live4);
+    write_file(path, "nvme nuevo\n", 0755);
+    snprintf(path, sizeof(path), "%s/bin/udrv-xhci", live4);
+    write_file(path, "xhci nuevo\n", 0755);
+    snprintf(path, sizeof(path), "%s/bin/eclipse-netstack", live4);
+    write_file(path, "pila nueva\n", 0755);
+    snprintf(path, sizeof(path), "%s/bin/zx-virtio-blk", live4);
+    write_file(path, "zx nuevo\n", 0755);
+    snprintf(path, sizeof(path), "%s/bin/busybox", live4);
+    write_file(path, "busybox del medio\n", 0755);
+    /* la raíz instalada: drivers viejos, uno que el medio no trae, el `.new`
+     * de una pasada que se cortó y su propio busybox */
+    snprintf(path, sizeof(path), "%s/bin/udrv-nvme", root4);
+    write_file(path, "nvme viejo\n", 0755);
+    snprintf(path, sizeof(path), "%s/bin/udrv-nvidia", root4);
+    write_file(path, "nvidia instalado\n", 0755);
+    snprintf(path, sizeof(path), "%s/bin/udrv-xhci.new", root4);
+    write_file(path, "medio xhci", 0644);
+    snprintf(path, sizeof(path), "%s/bin/busybox", root4);
+    write_file(path, "busybox instalado\n", 0755);
+
+    /* El driver del disco "corriendo": un descriptor abierto sobre el viejo.
+     * Tras el renombrado sigue leyendo el binario viejo entero, y el nombre
+     * da el nuevo entero: nunca una mezcla. */
+    snprintf(path, sizeof(path), "%s/bin/udrv-nvme", root4);
+    int running = open(path, O_RDONLY);
+    assert(running >= 0);
+
+    assert(refresh_installed_root(live4, root4, 0) == 0);
+    assert(strcmp(slurp(path), "nvme nuevo\n") == 0 && mode_of(path) == 0755);
+    {
+        char old[64] = {0};
+        assert(pread(running, old, sizeof(old) - 1, 0) == (ssize_t)strlen("nvme viejo\n"));
+        assert(strcmp(old, "nvme viejo\n") == 0);
+        close(running);
+    }
+    snprintf(path, sizeof(path), "%s/bin/udrv-xhci", root4);
+    assert(strcmp(slurp(path), "xhci nuevo\n") == 0 && mode_of(path) == 0755);
+    snprintf(path, sizeof(path), "%s/bin/eclipse-netstack", root4);
+    assert(strcmp(slurp(path), "pila nueva\n") == 0);
+    snprintf(path, sizeof(path), "%s/bin/zx-virtio-blk", root4);
+    assert(strcmp(slurp(path), "zx nuevo\n") == 0);
+    /* ningún `.new` se queda, ni el de esta pasada ni el de la cortada */
+    snprintf(path, sizeof(path), "%s/bin/udrv-xhci.new", root4);
+    assert(!exists(path));
+    snprintf(path, sizeof(path), "%s/bin/udrv-nvme.new", root4);
+    assert(!exists(path));
+    /* lo que el medio no trae se queda como estaba */
+    snprintf(path, sizeof(path), "%s/bin/udrv-nvidia", root4);
+    assert(strcmp(slurp(path), "nvidia instalado\n") == 0);
+    /* y busybox, que no es un driver, no se toca */
+    snprintf(path, sizeof(path), "%s/bin/busybox", root4);
+    assert(strcmp(slurp(path), "busybox instalado\n") == 0);
+
+    /* Un renombrado que falla NO acaba en una copia encima: se queda el que
+     * había y es un error. (Un directorio en el sitio del driver hace fallar
+     * el `rename` sin hacer falta otro sistema de ficheros.) */
+    snprintf(path, sizeof(path), "%s/bin/udrv-ahci", live4);
+    write_file(path, "ahci nuevo\n", 0755);
+    snprintf(path, sizeof(path), "%s/bin/udrv-ahci/dentro", root4);
+    write_file(path, "intacto\n", 0644);
+    assert(refresh_installed_root(live4, root4, 0) != 0);
+    assert(strcmp(slurp(path), "intacto\n") == 0);
+    snprintf(path, sizeof(path), "%s/bin/udrv-ahci.new", root4);
+    assert(!exists(path));
+
+    /* en dry-run, ni un driver */
+    snprintf(path, sizeof(path), "%s/root5", tmpl);
+    assert(refresh_installed_root(live4, path, 1) == 0);
+    snprintf(path2, sizeof(path2), "%s/root5/bin/udrv-nvme", tmpl);
+    assert(!exists(path2));
+
+    /* === 10. la tabla de rutas propias === */
+    assert(ECLIPSE_OWNED_COUNT == 8);
     assert(ESP_LOADER_COUNT == 6);
 
     printf("TODO BIEN\n");

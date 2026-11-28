@@ -751,6 +751,28 @@ mounts() {\n\
 mounts &\n\
 exit 0\n";
 
+/// Every program [`LinuxRootfs::install_udrivers`] puts in the image's
+/// `/bin`, on any architecture. `install-eclipse --mode upgrade` renews them
+/// on an installed root by the start of their names (`REFRESH_PROGRAMS` in
+/// `tools/install-eclipse/upgrade.h`), and a test checks each one has such a
+/// prefix there.
+#[cfg(test)]
+pub(super) fn image_programs() -> Vec<&'static str> {
+    [
+        &TOOLS[..],
+        &DRIVERS,
+        &DEV_TESTS,
+        &INPUT_DRIVERS,
+        &AUDIO_DRIVERS,
+        &NETSTACK,
+        &FATFS,
+        &BTRFS,
+        &NFS,
+        &NVIDIA,
+    ]
+    .concat()
+}
+
 impl LinuxRootfs {
     /// Put the drivers and their tools in the image's `/bin`, built for its
     /// architecture.
