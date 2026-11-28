@@ -720,6 +720,8 @@ fn every_boot_service_names_its_program_and_how_it_is_supervised() {
         ("ublk4", "respawn", "/usr/local/bin/eclipse-ublk 4", ""),
         ("uhda", "respawn", "/usr/local/bin/eclipse-uhda 1", ""),
         ("uhda2", "respawn", "/usr/local/bin/eclipse-uhda 2", ""),
+        ("uhda3", "respawn", "/usr/local/bin/eclipse-uhda 3", ""),
+        ("uhda4", "respawn", "/usr/local/bin/eclipse-uhda 4", ""),
         ("uinput", "respawn", "/usr/local/bin/eclipse-uinput 1", ""),
         ("uinput2", "respawn", "/usr/local/bin/eclipse-uinput 2", ""),
         ("uinput3", "respawn", "/usr/local/bin/eclipse-uinput 3", ""),
@@ -733,6 +735,10 @@ fn every_boot_service_names_its_program_and_how_it_is_supervised() {
         ("uxhci2", "respawn", "/usr/local/bin/eclipse-uxhci 2", ""),
         ("uxhci3", "respawn", "/usr/local/bin/eclipse-uxhci 3", ""),
         ("uxhci4", "respawn", "/usr/local/bin/eclipse-uxhci 4", ""),
+        ("uxhci5", "respawn", "/usr/local/bin/eclipse-uxhci 5", ""),
+        ("uxhci6", "respawn", "/usr/local/bin/eclipse-uxhci 6", ""),
+        ("uxhci7", "respawn", "/usr/local/bin/eclipse-uxhci 7", ""),
+        ("uxhci8", "respawn", "/usr/local/bin/eclipse-uxhci 8", ""),
         (
             "xkbmap",
             "oneshot",
@@ -958,8 +964,9 @@ fn only_the_drivers_are_gated_on_a_device_left_to_userspace() {
         gated.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
         [
             "enet", "knet", "uahci", "uahci2", "ublk", "ublk2", "ublk3", "ublk4", "uhda", "uhda2",
-            "uinput", "uinput2", "uinput3", "uinput4", "unet", "unvidia", "unvme", "unvme2",
-            "ups2", "uxhci", "uxhci2", "uxhci3", "uxhci4"
+            "uhda3", "uhda4", "uinput", "uinput2", "uinput3", "uinput4", "unet", "unvidia",
+            "unvme", "unvme2", "ups2", "uxhci", "uxhci2", "uxhci3", "uxhci4", "uxhci5", "uxhci6",
+            "uxhci7", "uxhci8"
         ],
         "a boot service gated on `udriver=` does not run on an ordinary boot"
     );
@@ -981,7 +988,7 @@ fn only_the_drivers_are_gated_on_a_device_left_to_userspace() {
         field(&nvidia[0].1, "exec"),
         Some("/usr/local/bin/eclipse-unvidia")
     );
-    assert_eq!(xhci.len(), 4);
+    assert_eq!(xhci.len(), 8);
     assert_eq!(field(&xhci[0].1, "udriver"), Some("xhci"));
     assert_eq!(
         field(&xhci[0].1, "exec"),
@@ -992,7 +999,7 @@ fn only_the_drivers_are_gated_on_a_device_left_to_userspace() {
         field(&xhci[3].1, "exec"),
         Some("/usr/local/bin/eclipse-uxhci 4")
     );
-    assert_eq!(hda.len(), 2);
+    assert_eq!(hda.len(), 4);
     assert_eq!(field(&hda[0].1, "udriver"), Some("hda"));
     assert_eq!(
         field(&hda[0].1, "exec"),
@@ -1779,10 +1786,16 @@ fn the_two_sessions_never_start_each_others_clients() {
         "ups2",
         "uhda",
         "uhda2",
+        "uhda3",
+        "uhda4",
         "uxhci",
         "uxhci2",
         "uxhci3",
         "uxhci4",
+        "uxhci5",
+        "uxhci6",
+        "uxhci7",
+        "uxhci8",
         "unvidia",
     ];
     let rootfs = init_rootfs("desktops");

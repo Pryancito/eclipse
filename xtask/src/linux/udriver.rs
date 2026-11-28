@@ -162,12 +162,13 @@ const UBLK_DISKS: usize = 4;
 /// The same for NVMe and AHCI controllers (`unvme`, `unvme2`, `uahci`,
 /// `uahci2`).
 const CONTROLLERS_SERVED: usize = 2;
-/// And for xHCI controllers (`uxhci` to `uxhci4`): as many as the kernel
+/// And for xHCI controllers (`uxhci` to `uxhci8`): as many as the kernel
 /// leaves unasked (`zcore_drivers::user::XHCI_UNASKED_MAX`).
-const XHCI_CONTROLLERS: usize = 4;
-/// And for HD Audio controllers (`uhda`, `uhda2`): the board's and the
-/// HDMI audio of the GPU that drives the monitor.
-const HDA_CONTROLLERS: usize = 2;
+const XHCI_CONTROLLERS: usize = 8;
+/// And for HD Audio controllers (`uhda` to `uhda4`): the board's three
+/// first and the HDMI audio of the GPU that drives the monitor
+/// (`zcore_drivers::user::HDA_UNASKED_MAX` + 1).
+const HDA_CONTROLLERS: usize = 4;
 
 /// The btrfs and EclipseFS filesystems that run as processes:
 /// `eclipse-btrfs DEVICE DIR` and `eclipse-eclipsefs DEVICE DIR` mount a
@@ -470,8 +471,8 @@ pub(super) fn write_services(localbin: &Path, svc_dir: &Path) {
     .unwrap();
 
     // The HD Audio controllers the boot leaves to userspace (the board's
-    // first and the HDMI audio of the GPU driving the monitor, or those
-    // `udriver=hda@N` names): one service for each of the first two, the
+    // first three and the HDMI audio of the GPU driving the monitor, or those
+    // `udriver=hda@N` names): one service for each of the first four, the
     // Nth of the kernel's list, each serving a card of /dev/snd.
     for nth in 1..=HDA_CONTROLLERS {
         let (name, which) = match nth {
@@ -508,7 +509,7 @@ pub(super) fn write_services(localbin: &Path, svc_dir: &Path) {
     )
     .unwrap();
 
-    // The xHCI controllers the boot leaves to userspace (the first four,
+    // The xHCI controllers the boot leaves to userspace (the first eight,
     // unless `uxhci=kernel`, or `udriver=xhci@N`): one service for each,
     // the Nth of the kernel's list, serving its keyboards and pointers as
     // `/dev/input/eventK` and its disks as `sdX`.

@@ -22,8 +22,10 @@
 //! Every disk goes to userspace, named or not: the kernel has no driver for
 //! an NVMe or an AHCI controller ([`crate::pci_disks`]), and drives one
 //! virtio disk only, the root of an aarch64 machine with no initrd
-//! ([`keep_boot_disk`]). Everywhere else the root comes from the initrd. And the first HD Audio controller that is not a
-//! GPU's goes unasked ([`leave_first_hda`]), on every boot with a gateway. And
+//! ([`keep_boot_disk`]). Everywhere else the root comes from the initrd. And the first three HD Audio controllers that
+//! are not a GPU's, and the HDMI audio of the GPU driving the monitor, go
+//! unasked ([`leave_first_hda`]), on every boot with a gateway; the first
+//! eight xHCI controllers too ([`leave_xhci`]). And
 //! the first four virtio input devices and the PC's i8042 ([`leave_input`]),
 //! whose events reach the consoles and `/sys` from their drivers too: the
 //! kernel has no driver for either.
@@ -72,7 +74,7 @@ pub const I8042_AUX: &str = "i8042-aux";
 /// kernel drives itself unless `udriver=hda@N` asks for it: its driver in
 /// userspace serves it as `/dev/dsp`.
 pub const HDA: &str = "hda";
-/// An xHCI USB controller, with every device on its ports: the first four
+/// An xHCI USB controller, with every device on its ports: the first eight
 /// are userspace's unless the boot says `uxhci=kernel` ([`leave_xhci`]), or
 /// names `udriver=xhci@N` itself. Its driver in userspace serves the
 /// keyboards and pointers on it as `/dev/input/eventN`, its disks as `sdX`.
@@ -1025,24 +1027,30 @@ fn kind_unasked(spec: Option<&str>, kind: &str) -> bool {
         .any(|(k, _)| *k == kind)
 }
 
-/// Whether the first HD Audio controller that is not a GPU's is left to
-/// userspace without the boot naming it: see [`leave_first_hda`].
+/// Whether the HD Audio controllers that are not a GPU's are left to
+/// userspace without the boot naming them: see [`leave_first_hda`].
 static HDA_UNASKED: AtomicBool = AtomicBool::new(false);
+/// How many of those went so far.
+static HDA_LEFT: AtomicUsize = AtomicUsize::new(0);
+/// How many board controllers go unasked: init has a service for each of
+/// four `hda@` (`uhda` to `uhda4`), one of them for the GPU's.
+pub const HDA_UNASKED_MAX: usize = 3;
 /// The same for the first GPU's HDMI/DP audio function.
 static GPU_HDA_UNASKED: AtomicBool = AtomicBool::new(false);
 
-/// Leave the first HD Audio controller that is not on a GPU to its driver
-/// in userspace, which serves it as `/dev/dsp` and `/dev/snd`, unless the
-/// boot names an `hda@N` itself; and with `hdmi`, the HDMI/DP audio
-/// function of the first GPU too (the one driving the monitor: the bus
-/// does not offer the others), to the same driver, which asks the GPU's
-/// driver to send its audio to the display (`ECLIPSE_HDMI_KICK`). Init
-/// starts a driver for each of the first two `hda@` of `/proc/udrivers`.
+/// Leave the HD Audio controllers that are not on a GPU (the first
+/// [`HDA_UNASKED_MAX`]) to their driver in userspace, which serves each as
+/// a card of `/dev/snd`, unless the boot names an `hda@N` itself; and with
+/// `hdmi`, the HDMI/DP audio function of the first GPU too (the one
+/// driving the monitor: the bus does not offer the others), to the same
+/// driver, which asks the GPU's driver to send its audio to the display
+/// (`ECLIPSE_HDMI_KICK`). Init starts a driver for each of the first four
+/// `hda@` of `/proc/udrivers`.
 /// `uhdmi=kernel` keeps the GPU's with the kernel. Before the buses are
 /// probed.
 pub fn leave_first_hda(spec: Option<&str>, hdmi: bool) {
     if kind_unasked(spec, HDA) {
-        info!("udriver: the first HD Audio controller is for userspace");
+        info!("udriver: the HD Audio controllers are for userspace");
         HDA_UNASKED.store(true, Ordering::Release);
         if hdmi {
             info!("udriver: the first GPU's HDMI audio is for userspace");
@@ -1064,7 +1072,8 @@ pub fn reserve_hda(
     let unasked = if gpu {
         GPU_HDA_UNASKED.swap(false, Ordering::AcqRel)
     } else {
-        HDA_UNASKED.swap(false, Ordering::AcqRel)
+        HDA_UNASKED.load(Ordering::Acquire)
+            && HDA_LEFT.fetch_add(1, Ordering::AcqRel) < HDA_UNASKED_MAX
     };
     reserve_with(HDA, true, unasked, transport, 0, None, paddr, size, wiring)
 }
@@ -1099,11 +1108,11 @@ pub fn leave_input(gateway: bool) {
 /// naming them: see [`leave_xhci`].
 static XHCI_UNASKED: AtomicBool = AtomicBool::new(false);
 /// How many xHCI controllers go unasked: init has a service for each of the
-/// first four (`uxhci` to `uxhci4`). A fifth stays the kernel's, whose
+/// first eight (`uxhci` to `uxhci8`). A ninth stays the kernel's, whose
 /// driver would otherwise be nobody's.
-pub const XHCI_UNASKED_MAX: usize = 4;
+pub const XHCI_UNASKED_MAX: usize = 8;
 
-/// Leave the first four xHCI controllers, with every device on their ports
+/// Leave the first eight xHCI controllers, with every device on their ports
 /// (keyboards, pointers, disks, hubs), to `udrv-xhci` in userspace, which
 /// serves their keyboards and pointers as `/dev/input/event*` and their
 /// disks as `sdX`, unless the boot names an `xhci@N` itself (`spec`): then
