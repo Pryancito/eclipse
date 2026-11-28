@@ -41,13 +41,16 @@ enum refresh_kind {
     REFRESH_FILE,       /* un fichero: se pisa siempre */
     REFRESH_TREE,       /* un árbol entero: se pisa siempre */
     REFRESH_SUFFIX,     /* los ficheros de un directorio con ese sufijo */
-    REFRESH_IF_MISSING  /* los ficheros de un directorio, solo los que falten */
+    REFRESH_IF_MISSING, /* los ficheros de un directorio, solo los que falten */
+    REFRESH_PROGRAMS    /* los programas de un directorio cuyo nombre empieza
+                         * por el prefijo: solo por renombrado atómico */
 };
 
 struct refresh_entry {
     const char *rel;    /* ruta relativa a la raíz, sin barra inicial */
     enum refresh_kind kind;
-    const char *suffix; /* REFRESH_SUFFIX: el sufijo que exige */
+    const char *affix;  /* REFRESH_SUFFIX: el sufijo que exige;
+                         * REFRESH_PROGRAMS: el prefijo */
 };
 
 /* Los ficheros de Eclipse en la raíz instalada, los que el kernel nuevo
@@ -65,6 +68,16 @@ static const struct refresh_entry ECLIPSE_OWNED[] = {
     { "etc/eclipse", REFRESH_IF_MISSING, NULL },
     /* La versión del sistema, para que la próxima actualización sepa cuál es. */
     { "etc/os-release", REFRESH_FILE, NULL },
+    /* Los drivers y servidores que corren como procesos: la otra mitad del
+     * kernel que se acaba de copiar a la ESP. Un kernel nuevo con los
+     * `udrv-*` del día de la instalación habla con ellos un protocolo que
+     * puede no ser ya el suyo. Viven en /bin junto a busybox, así que se
+     * eligen por prefijo y no se toca nada más de ese directorio. El test
+     * `la_actualizacion_renueva_cada_driver_de_la_imagen` del xtask cruza
+     * estos prefijos con lo que `install_udrivers` pone en /bin. */
+    { "bin", REFRESH_PROGRAMS, "udrv-" },
+    { "bin", REFRESH_PROGRAMS, "eclipse-" },
+    { "bin", REFRESH_PROGRAMS, "zx-virtio-" },
 };
 #define ECLIPSE_OWNED_COUNT (sizeof(ECLIPSE_OWNED) / sizeof(ECLIPSE_OWNED[0]))
 
@@ -137,7 +150,8 @@ static int mkdir_parent_of(const char *path, int dry_run) {
  * y se renombra, que es atómico. Si el sistema de ficheros no trae `rename`
  * (los de Eclipse los sirve un proceso, y uno puede no implementarlo), se
  * copia encima y se dice. */
-static int copy_file_replace(const char *src, const char *dst, int dry_run) {
+static int copy_file_replace(const char *src, const char *dst, int atomic_only,
+                             int dry_run) {
     char tmp[700];
 
     snprintf(tmp, sizeof(tmp), "%s.new", dst);
@@ -150,7 +164,26 @@ static int copy_file_replace(const char *src, const char *dst, int dry_run) {
     if (dry_run) {
         return 0;
     }
+    /* El modo va en el temporal, ANTES del renombrado: si no, el programa
+     * nuevo pasa un instante en su sitio sin el bit x, y un driver que
+     * `eclipse-init` arranque justo entonces es un `EACCES`. (En la ESP, que
+     * es FAT, esto no hace nada y no importa.) */
+    {
+        struct stat st;
+        if (stat(src, &st) == 0) {
+            (void)chmod(tmp, (mode_t)(st.st_mode & 07777));
+        }
+    }
     if (rename(tmp, dst) != 0) {
+        if (atomic_only) {
+            /* Un driver no se copia encima: si `eclipse-init` lo vuelve a
+             * arrancar a mitad de la copia (se murió, o es el del disco y se
+             * le pidió otra vez) leería medio binario. Se queda el que había,
+             * entero, y se dice. */
+            log(TC(COLOR_RED COLOR_BOLD, S_ERR_PROGRAM_NO_RENAME), dst, strerror(errno));
+            unlink(tmp);
+            return -1;
+        }
         log(TC(COLOR_YELLOW, S_WARN_NO_RENAME), dst, strerror(errno));
         unlink(tmp);
         return shell_copy_file(src, dst, 0);
@@ -161,7 +194,7 @@ static int copy_file_replace(const char *src, const char *dst, int dry_run) {
 /* Renueva un fichero de la raíz instalada. Un origen que no está en el medio
  * no es un error: se dice y se sigue. */
 static int refresh_one_file(const char *src, const char *dst, int only_if_missing,
-                            int dry_run, int *changed) {
+                            int atomic_only, int dry_run, int *changed) {
     struct stat st;
 
     if (lstat(src, &st) != 0) {
@@ -180,7 +213,7 @@ static int refresh_one_file(const char *src, const char *dst, int only_if_missin
     if (mkdir_parent_of(dst, dry_run) != 0) {
         return -1;
     }
-    if (copy_file_replace(src, dst, dry_run) != 0) {
+    if (copy_file_replace(src, dst, atomic_only, dry_run) != 0) {
         log(TC(COLOR_RED COLOR_BOLD, S_ERR_COPY), src, dst);
         return -1;
     }
@@ -245,8 +278,90 @@ static int refresh_dir(const char *src_dir, const char *dst_dir, const char *suf
                 continue;
             }
         }
-        if (refresh_one_file(src, dst, only_if_missing, dry_run, changed) != 0) {
+        if (refresh_one_file(src, dst, only_if_missing, 0, dry_run, changed) != 0) {
             rc = -1;
+        }
+    }
+    closedir(d);
+    return rc;
+}
+
+static int has_prefix(const char *name, const char *prefix) {
+    return strncmp(name, prefix, strlen(prefix)) == 0;
+}
+
+/* Un temporal de `copy_file_replace` (`udrv-nvme.new`), de esta pasada o de
+ * una que se cortó: ni es un programa ni se compara con los del medio. */
+static int is_replace_temp(const char *name) {
+    size_t len = strlen(name);
+    return len > 4 && strcmp(name + len - 4, ".new") == 0;
+}
+
+/* Renueva los programas de `src_dir` cuyo nombre empieza por `prefix`: los
+ * drivers (`udrv-*`) y los servidores (`eclipse-*`) que corren como procesos.
+ *
+ * Varios de ellos están corriendo mientras se actualiza --el de la red, el de
+ * la raíz btrfs, el del disco si la raíz va por `udrv-nvme`--, y eso es seguro
+ * por cómo los carga el kernel: `execve` lee el binario entero a memoria
+ * (`read_as_vmo`), así que el proceso que corre no vuelve a mirar el fichero.
+ * Lo que NO es seguro es el instante de la copia: si `eclipse-init` arranca
+ * otra vez un driver que se murió, o el arranque siguiente se corta, tiene que
+ * encontrar el binario viejo entero o el nuevo entero. Por eso se escribe al
+ * lado y se renombra, y si el renombrado falla NO se copia encima (eso sí que
+ * deja medio driver a la vista): se queda el que había y es un error.
+ *
+ * Los que corren siguen siendo los viejos hasta que se reinicie: el kernel
+ * nuevo de la ESP tampoco corre hasta entonces, y los dos cambian a la vez.
+ *
+ * Un programa que la raíz instalada tiene y el medio no trae (un binario que
+ * no cupo en la raíz live, uno que esa arquitectura no lleva) se queda como
+ * está, y se dice: un driver viejo junto a un kernel nuevo no debe ser mudo. */
+static int refresh_programs(const char *src_dir, const char *dst_dir, const char *prefix,
+                            int dry_run, int *changed) {
+    DIR *d;
+    struct dirent *e;
+    int rc = 0;
+
+    d = opendir(src_dir);
+    if (d == NULL) {
+        return 0; /* el medio no lo trae: no hay nada que renovar */
+    }
+    while ((e = readdir(d)) != NULL) {
+        char src[640], dst[640];
+
+        if (!has_prefix(e->d_name, prefix) || is_replace_temp(e->d_name)) {
+            continue;
+        }
+        snprintf(src, sizeof(src), "%s/%s", src_dir, e->d_name);
+        snprintf(dst, sizeof(dst), "%s/%s", dst_dir, e->d_name);
+        if (refresh_one_file(src, dst, 0, 1, dry_run, changed) != 0) {
+            rc = -1;
+        }
+    }
+    closedir(d);
+
+    d = opendir(dst_dir);
+    if (d == NULL) {
+        return rc;
+    }
+    while ((e = readdir(d)) != NULL) {
+        char src[640], dst[640];
+        struct stat st;
+
+        if (!has_prefix(e->d_name, prefix)) {
+            continue;
+        }
+        snprintf(dst, sizeof(dst), "%s/%s", dst_dir, e->d_name);
+        if (is_replace_temp(e->d_name)) {
+            /* El `.new` de una pasada que se cortó: no es de nadie. */
+            if (!dry_run && lstat(dst, &st) == 0 && S_ISREG(st.st_mode)) {
+                unlink(dst);
+            }
+            continue;
+        }
+        snprintf(src, sizeof(src), "%s/%s", src_dir, e->d_name);
+        if (lstat(src, &st) != 0 && lstat(dst, &st) == 0 && S_ISREG(st.st_mode)) {
+            log(TC(COLOR_YELLOW, S_WARN_PROGRAM_NOT_IN_MEDIUM), dst);
         }
     }
     closedir(d);
@@ -348,13 +463,16 @@ static int refresh_installed_root(const char *src_root, const char *root_mnt, in
 
         switch (entry->kind) {
             case REFRESH_FILE:
-                step = refresh_one_file(src, dst, 0, dry_run, &changed);
+                step = refresh_one_file(src, dst, 0, 0, dry_run, &changed);
                 break;
             case REFRESH_TREE:
                 step = refresh_dir(src, dst, NULL, 0, 1, 0, dry_run, &changed);
                 break;
             case REFRESH_SUFFIX:
-                step = refresh_dir(src, dst, entry->suffix, 0, 0, 0, dry_run, &changed);
+                step = refresh_dir(src, dst, entry->affix, 0, 0, 0, dry_run, &changed);
+                break;
+            case REFRESH_PROGRAMS:
+                step = refresh_programs(src, dst, entry->affix, dry_run, &changed);
                 break;
             case REFRESH_IF_MISSING:
             default:
@@ -367,6 +485,7 @@ static int refresh_installed_root(const char *src_root, const char *root_mnt, in
     }
 
     log(T(S_REFRESH_ROOT_DONE), changed);
+    log(T(S_UPGRADE_REBOOT_DRIVERS));
     return rc;
 }
 

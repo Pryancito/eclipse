@@ -477,8 +477,8 @@
         "ERROR: the installed root has no room for the %" PRIu64 " MiB of the decompressed EFI image (free: %" PRIu64 " MiB).") \
     X(S_ROOT_ALREADY_MOUNTED, "La raíz %s ya está montada en %s: se usa ese montaje.", \
         "Root %s is already mounted at %s: that mount is used.") \
-    X(S_REFRESH_ROOT, "Renovando en la raíz instalada los ficheros de Eclipse (envoltorios, servicios, init)...", \
-        "Refreshing Eclipse's own files in the installed root (wrappers, services, init)...") \
+    X(S_REFRESH_ROOT, "Renovando en la raíz instalada los ficheros de Eclipse (envoltorios, servicios, init, drivers udrv-*)...", \
+        "Refreshing Eclipse's own files in the installed root (wrappers, services, init, udrv-* drivers)...") \
     X(S_REFRESH_ROOT_KEEPS, "  Se conservan /home, /root, los paquetes de apt y la configuración que ya haya.", \
         "  /home, /root, the apt packages and whatever configuration is there are kept.") \
     X(S_REFRESH_ROOT_DONE, "Raíz instalada: %d fichero(s) renovado(s).", \
@@ -489,6 +489,12 @@
         "Skipped (it is a symbolic link): %s") \
     X(S_WARN_NO_RENAME, "ADVERTENCIA: no se pudo renombrar sobre %s (%s): se copia encima.", \
         "WARNING: could not rename onto %s (%s): copying over it instead.") \
+    X(S_ERR_PROGRAM_NO_RENAME, "ERROR: no se pudo renombrar sobre %s (%s): un driver no se copia encima, se queda el que había.", \
+        "ERROR: could not rename onto %s (%s): a driver is never copied over, the old one is kept.") \
+    X(S_WARN_PROGRAM_NOT_IN_MEDIUM, "ADVERTENCIA: el medio no trae %s: se queda la versión instalada, que puede no casar con el kernel nuevo.", \
+        "WARNING: the medium does not carry %s: the installed version stays, and it may not match the new kernel.") \
+    X(S_UPGRADE_REBOOT_DRIVERS, "Los drivers que están corriendo siguen siendo los de antes hasta que se reinicie, igual que el kernel.", \
+        "The drivers now running stay the old ones until the next reboot, like the kernel.") \
     X(S_WARN_CHMOD, "ADVERTENCIA: chmod en %s: %s", \
         "WARNING: chmod on %s: %s") \
     X(S_FSTAB_PLACEHOLDERS_FOUND, "El %s de la raíz instalada tenía marcadores sin sustituir: se arreglan.", \
