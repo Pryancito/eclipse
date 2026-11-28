@@ -140,7 +140,7 @@ pub fn why(device: &str, bus: &[Pci]) -> Why {
             ids(&found)
         )),
         "xhci" => Why::KernelDrives(format!(
-            "the kernel drives USB itself ({}); 'udriver=xhci@0' on its cmdline hands it to userspace",
+            "the kernel drives USB itself ({}): the boot said 'uxhci=kernel', the root is on an sd disk, or it named another 'udriver=xhci@N'",
             ids(&found)
         )),
         _ => Why::Missed(format!(

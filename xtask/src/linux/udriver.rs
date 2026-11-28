@@ -162,6 +162,9 @@ const UBLK_DISKS: usize = 4;
 /// The same for NVMe and AHCI controllers (`unvme`, `unvme2`, `uahci`,
 /// `uahci2`).
 const CONTROLLERS_SERVED: usize = 2;
+/// And for xHCI controllers (`uxhci` to `uxhci4`): as many as the kernel
+/// leaves unasked (`zcore_drivers::user::XHCI_UNASKED_MAX`).
+const XHCI_CONTROLLERS: usize = 4;
 
 /// The btrfs and EclipseFS filesystems that run as processes:
 /// `eclipse-btrfs DEVICE DIR` and `eclipse-eclipsefs DEVICE DIR` mount a
@@ -489,28 +492,41 @@ pub(super) fn write_services(localbin: &Path, svc_dir: &Path) {
     )
     .unwrap();
 
-    // The xHCI controller the boot leaves to userspace (`udriver=xhci@N`):
-    // the first one, its keyboards and pointers served as
-    // `/dev/input/eventK`.
-    fs::write(
-        svc_dir.join("uxhci.service"),
-        "# Driver of the first xHCI USB controller the kernel left to\n\
-         # userspace (udriver=xhci@N): its keyboards and pointers, served\n\
-         # as /dev/input/event*. See /usr/local/bin/eclipse-uxhci.\n\
-         exec = /usr/local/bin/eclipse-uxhci\n\
-         type = respawn\n\
-         udriver = xhci\n",
-    )
-    .unwrap();
+    // The xHCI controllers the boot leaves to userspace (the first four,
+    // unless `uxhci=kernel`, or `udriver=xhci@N`): one service for each,
+    // the Nth of the kernel's list, serving its keyboards and pointers as
+    // `/dev/input/eventK` and its disks as `sdX`.
+    for nth in 1..=XHCI_CONTROLLERS {
+        let (name, which) = match nth {
+            1 => ("uxhci".to_string(), "xhci".to_string()),
+            n => (format!("uxhci{n}"), format!("xhci/{n}")),
+        };
+        fs::write(
+            svc_dir.join(format!("{name}.service")),
+            format!(
+                "# Driver of xHCI USB controller number {nth} of those the kernel\n\
+                 # left to userspace (udriver=xhci@N): its keyboards and pointers,\n\
+                 # served as /dev/input/event*, its hubs and its disks. See\n\
+                 # /usr/local/bin/eclipse-uxhci.\n\
+                 exec = /usr/local/bin/eclipse-uxhci {nth}\n\
+                 type = respawn\n\
+                 udriver = {which}\n"
+            ),
+        )
+        .unwrap();
+    }
     fs::write(
         localbin.join("eclipse-uxhci"),
         b"#!/bin/sh\n\
           # Eclipse OS: the userspace driver of an xHCI controller the\n\
           # kernel left alone (udriver=xhci@N), in the foreground for\n\
           # eclipse-init, which starts it again if it dies. It serves the\n\
-          # keyboards and pointers on it. See tools/eclipse-udrivers.\n\
-          n=$(sed -n 's/^xhci@//p' /proc/udrivers | sed -n 1p)\n\
-          [ -n \"$n\" ] || { echo 'eclipse-uxhci: the kernel left no xHCI controller to userspace' >&2; sleep 5; exit 1; }\n\
+          # keyboards, pointers, hubs and disks on it. See tools/eclipse-udrivers.\n\
+          # Which controller: the Nth xhci@K of /proc/udrivers (N is the\n\
+          # argument, 1 without one).\n\
+          nth=${1:-1}\n\
+          n=$(sed -n 's/^xhci@//p' /proc/udrivers | sed -n \"${nth}p\")\n\
+          [ -n \"$n\" ] || { echo \"eclipse-uxhci: the kernel left no xHCI controller number $nth to userspace\" >&2; sleep 5; exit 1; }\n\
           [ -x /bin/udrv-xhci ] || { echo 'eclipse-uxhci: /bin/udrv-xhci is not in this image (its build failed: see the image log)' >&2; sleep 5; exit 127; }\n\
           exec /bin/udrv-xhci \"$n\"\n",
     )

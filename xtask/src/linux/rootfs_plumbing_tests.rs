@@ -728,7 +728,10 @@ fn every_boot_service_names_its_program_and_how_it_is_supervised() {
         ("unvme", "respawn", "/usr/local/bin/eclipse-unvme 1", ""),
         ("unvme2", "respawn", "/usr/local/bin/eclipse-unvme 2", ""),
         ("ups2", "respawn", "/usr/local/bin/eclipse-ups2", ""),
-        ("uxhci", "respawn", "/usr/local/bin/eclipse-uxhci", ""),
+        ("uxhci", "respawn", "/usr/local/bin/eclipse-uxhci 1", ""),
+        ("uxhci2", "respawn", "/usr/local/bin/eclipse-uxhci 2", ""),
+        ("uxhci3", "respawn", "/usr/local/bin/eclipse-uxhci 3", ""),
+        ("uxhci4", "respawn", "/usr/local/bin/eclipse-uxhci 4", ""),
         (
             "xkbmap",
             "oneshot",
@@ -954,7 +957,8 @@ fn only_the_drivers_are_gated_on_a_device_left_to_userspace() {
         gated.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
         [
             "enet", "knet", "uahci", "uahci2", "ublk", "ublk2", "ublk3", "ublk4", "uhda", "uinput",
-            "uinput2", "uinput3", "uinput4", "unet", "unvidia", "unvme", "unvme2", "ups2", "uxhci"
+            "uinput2", "uinput3", "uinput4", "unet", "unvidia", "unvme", "unvme2", "ups2", "uxhci",
+            "uxhci2", "uxhci3", "uxhci4"
         ],
         "a boot service gated on `udriver=` does not run on an ordinary boot"
     );
@@ -964,8 +968,10 @@ fn only_the_drivers_are_gated_on_a_device_left_to_userspace() {
     // The HD Audio controller: the first one, served as /dev/dsp. Out of
     // the list after this, so what follows counts the others.
     let (hda, gated): (Vec<_>, Vec<_>) = gated.into_iter().partition(|(n, _)| n == "uhda");
-    // The xHCI controller: the first one, its keyboards and pointers.
-    let (xhci, gated): (Vec<_>, Vec<_>) = gated.into_iter().partition(|(n, _)| n == "uxhci");
+    // The xHCI controllers: the first four, each its keyboards, pointers,
+    // hubs and disks.
+    let (xhci, gated): (Vec<_>, Vec<_>) =
+        gated.into_iter().partition(|(n, _)| n.starts_with("uxhci"));
     // Every NVIDIA GPU, to one process.
     let (nvidia, gated): (Vec<_>, Vec<_>) = gated.into_iter().partition(|(n, _)| n == "unvidia");
     assert_eq!(field(&nvidia[0].1, "udriver"), Some("nvidia"));
@@ -973,10 +979,16 @@ fn only_the_drivers_are_gated_on_a_device_left_to_userspace() {
         field(&nvidia[0].1, "exec"),
         Some("/usr/local/bin/eclipse-unvidia")
     );
+    assert_eq!(xhci.len(), 4);
     assert_eq!(field(&xhci[0].1, "udriver"), Some("xhci"));
     assert_eq!(
         field(&xhci[0].1, "exec"),
-        Some("/usr/local/bin/eclipse-uxhci")
+        Some("/usr/local/bin/eclipse-uxhci 1")
+    );
+    assert_eq!(field(&xhci[3].1, "udriver"), Some("xhci/4"));
+    assert_eq!(
+        field(&xhci[3].1, "exec"),
+        Some("/usr/local/bin/eclipse-uxhci 4")
     );
     assert_eq!(field(&hda[0].1, "udriver"), Some("hda"));
     assert_eq!(
@@ -1763,6 +1775,9 @@ fn the_two_sessions_never_start_each_others_clients() {
         "ups2",
         "uhda",
         "uxhci",
+        "uxhci2",
+        "uxhci3",
+        "uxhci4",
         "unvidia",
     ];
     let rootfs = init_rootfs("desktops");
