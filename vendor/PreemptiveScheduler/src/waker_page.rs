@@ -515,6 +515,7 @@ impl WakerPage {
             dropped: dropped.clone(),
             lifecycle: Arc::new(spin::Mutex::new(())),
             affinity: None,
+            moved: Arc::new(spin::Once::new()),
         }
     }
 }
@@ -564,6 +565,10 @@ pub struct WakerRef {
     /// The task's affinity mask, shared with the task (so a later
     /// `sched_setaffinity` is seen here too). `None`: runs anywhere.
     affinity: Option<Arc<core::sync::atomic::AtomicU64>>,
+    /// Where the task went when it moved to another CPU's queue (see
+    /// `TaskCollection::move_task`): this slot is not its any more, and
+    /// whoever kept this waker wakes it there. Shared by every copy.
+    moved: Arc<spin::Once<Arc<WakerRef>>>,
 }
 
 impl WakerRef {
@@ -579,6 +584,9 @@ impl WakerRef {
     /// Runnable and checked out to nobody: a wake (or yield) is pending and no
     /// executor is polling it.
     pub(crate) fn waiting_for_cpu(&self) -> bool {
+        if let Some(to) = self.moved.get() {
+            return to.waiting_for_cpu();
+        }
         !self.dropped.load(Ordering::SeqCst)
             && self.page.has_pending_wake(self.idx)
             && !self.page.is_borrowed(self.idx)
@@ -609,7 +617,7 @@ impl WakerRef {
     /// one running a userspace spinner makes at its next tick. That hop is
     /// the ~20 ms `pipe RT pinned cross-CPU` row (0.9 ms same-CPU).
     #[inline]
-    fn forbidding_owner(&self) -> Option<u64> {
+    pub(crate) fn forbidding_owner(&self) -> Option<u64> {
         let mask = self.affinity.as_ref()?.load(Ordering::Relaxed);
         let owner = self.page.owner_cpu as usize;
         if owner < 64 && mask != 0 && (mask >> owner) & 1 == 0 {
@@ -657,7 +665,8 @@ impl WakerRef {
     /// executing is never in the sleeping mask.
     pub fn mark_borrowed(&self, borrowed: bool) {
         let _lifecycle = self.lifecycle.lock();
-        if self.dropped.load(Ordering::SeqCst) {
+        // A slot the task left may be another task's by now.
+        if self.dropped.load(Ordering::SeqCst) || self.moved.get().is_some() {
             return;
         }
         self.page.mark_borrowed(self.idx, borrowed);
@@ -667,6 +676,22 @@ impl WakerRef {
     }
 
     pub fn wake_by_ref(&self) {
+        if let Some(to) = self.moved.get() {
+            return to.wake_by_ref();
+        }
+        self.wake_here();
+        // The task moved while this wake was landing on the slot it left,
+        // which is nobody's now or another task's: it is woken where it is.
+        // The fence pairs with the one in `forward_to`: either this sees the
+        // move, or the move came after the notify and the task, put on its
+        // new queue runnable, is polled after it.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if let Some(to) = self.moved.get() {
+            to.wake_by_ref();
+        }
+    }
+
+    fn wake_here(&self) {
         if !self.dropped.load(Ordering::SeqCst) {
             // Sampled BEFORE the notify: a task already checked out to an
             // executor is running (or about to run) on a CPU of its own, so its
@@ -738,10 +763,33 @@ impl WakerRef {
     }
 
     pub fn drop_by_ref(&self) {
+        if let Some(to) = self.moved.get() {
+            return to.drop_by_ref();
+        }
         let _lifecycle = self.lifecycle.lock();
         if !self.dropped.swap(true, Ordering::SeqCst) {
             self.page.mark_dropped(self.idx);
         }
+    }
+
+    /// The task now lives at `to`: every copy of this waker wakes it there.
+    /// Its slot here is let go after this, by `FutureCollection::release`.
+    pub(crate) fn forward_to(&self, to: Arc<WakerRef>) {
+        self.moved.call_once(|| to);
+        core::sync::atomic::fence(Ordering::SeqCst);
+    }
+
+    /// Whether the task left this slot for another CPU's queue.
+    pub(crate) fn has_moved(&self) -> bool {
+        self.moved.get().is_some()
+    }
+
+    /// Let the slot go without finishing the task: it moved (see
+    /// [`forward_to`](Self::forward_to)), and `dropped` is its `finish`,
+    /// which its new waker shares.
+    pub(crate) fn clear_slot(&self) {
+        let _lifecycle = self.lifecycle.lock();
+        self.page.clear(self.idx);
     }
 
     /// Serializes final page cleanup against old checkout handles. A late
@@ -767,6 +815,7 @@ impl Clone for WakerRef {
             dropped: self.dropped.clone(),
             lifecycle: self.lifecycle.clone(),
             affinity: self.affinity.clone(),
+            moved: self.moved.clone(),
         }
     }
 }

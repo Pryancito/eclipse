@@ -2623,7 +2623,7 @@ impl Executor {
             if task_info.is_none() {
                 task_info = crate::runtime::steal_task_from_other_cpu();
             }
-            if let Some((_key, task, waker_ref)) = task_info {
+            if let Some((key, task, mut waker_ref)) = task_info {
                 if let Some(prev) = set_aside.take() {
                     if !alloc::sync::Arc::ptr_eq(&prev, &waker_ref) && prev.waiting_for_cpu() {
                         crate::runtime::kick_idle_for_set_aside(
@@ -2724,7 +2724,19 @@ impl Executor {
                         waker_ref.drop_by_ref();
                     }
                     Poll::Pending => {
-                        waker_ref.mark_borrowed(false);
+                        // A task pinned away from the CPU whose queue holds
+                        // it moves here, where it may run, instead of going
+                        // back to be forwarded on every wake. Its old slot,
+                        // borrow and all, is gone then.
+                        match crate::runtime::adopt_stranded(
+                            key,
+                            &task,
+                            &waker_ref,
+                            &self.task_collection,
+                        ) {
+                            Some(moved) => waker_ref = moved,
+                            None => waker_ref.mark_borrowed(false),
+                        }
                     }
                 };
                 // Still runnable: preempted or yielded rather than blocked.

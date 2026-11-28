@@ -543,6 +543,54 @@ pub(crate) fn rescue_stranded_task() -> Option<(Key, Arc<Task>, Arc<WakerRef>)> 
     task
 }
 
+/// Tasks moved for good to the queue of a CPU their mask allows: see
+/// [`adopt_stranded`].
+static TASKS_MOVED: AtomicU64 = AtomicU64::new(0);
+
+/// How many tasks have moved to the queue of a CPU they may run on.
+pub fn sched_tasks_moved() -> u64 {
+    TASKS_MOVED.load(Ordering::Relaxed)
+}
+
+/// A task this CPU just polled, at `key` on the queue of a CPU its mask
+/// forbids (it was born there and pinned after, as `taskset` does): it
+/// moves to this CPU's queue, `here`, and the waker it is polled with from
+/// now on comes back. `None` when it is not such a task, or its owner is
+/// busy; it is then handed back as any other.
+///
+/// Without the move every wake of it is forwarded from the owner's queue
+/// to a CPU that may run it, a rescue scan each time, and the owner's
+/// same-CPU hand-off never applies: a pipe ping-pong pinned with `taskset`
+/// took 367 us a round trip against 258 us for the same pair born pinned.
+pub(crate) fn adopt_stranded(
+    key: Key,
+    task: &Arc<Task>,
+    waker: &Arc<WakerRef>,
+    here: &TaskCollection,
+) -> Option<Arc<WakerRef>> {
+    let cpu = crate::arch::cpu_id() as usize;
+    let owner = waker.owner_cpu();
+    if owner == cpu
+        || owner >= MAX_CORE_NUM
+        || waker.forbidding_owner().is_none()
+        || !task.allowed_on(cpu)
+    {
+        return None;
+    }
+    let moved;
+    // The owner's runtime and queue are only `try_lock`ed, as a thief does,
+    // and with interrupts off: see `steal_task_inner`.
+    super::run_with_intr_saved_off! {
+        moved = GLOBAL_RUNTIME
+            .try_lock_cpu(owner)
+            .and_then(|runtime| runtime.task_collection.move_task(key, task, waker, here))
+    }
+    if moved.is_some() {
+        TASKS_MOVED.fetch_add(1, Ordering::Relaxed);
+    }
+    moved
+}
+
 /// Per-CPU "an owner forwarded you a task its mask forbids there" latch.
 ///
 /// [`kick_for_affinity`] used to be only a `request_resched`, and the kicked
