@@ -162,6 +162,12 @@ const UBLK_DISKS: usize = 4;
 /// The same for NVMe and AHCI controllers (`unvme`, `unvme2`, `uahci`,
 /// `uahci2`).
 const CONTROLLERS_SERVED: usize = 2;
+/// And for xHCI controllers (`uxhci` to `uxhci4`): as many as the kernel
+/// leaves unasked (`zcore_drivers::user::XHCI_UNASKED_MAX`).
+const XHCI_CONTROLLERS: usize = 4;
+/// And for HD Audio controllers (`uhda`, `uhda2`): the board's and the
+/// HDMI audio of the GPU that drives the monitor.
+const HDA_CONTROLLERS: usize = 2;
 
 /// The btrfs and EclipseFS filesystems that run as processes:
 /// `eclipse-btrfs DEVICE DIR` and `eclipse-eclipsefs DEVICE DIR` mount a
@@ -463,54 +469,80 @@ pub(super) fn write_services(localbin: &Path, svc_dir: &Path) {
     )
     .unwrap();
 
-    // The HD Audio controller the boot leaves to userspace (`udriver=hda@N`):
-    // the first one, served as `/dev/dsp`.
-    fs::write(
-        svc_dir.join("uhda.service"),
-        "# Driver of the first Intel HD Audio controller the kernel left to\n\
-         # userspace (udriver=hda@N), served as /dev/dsp. See\n\
-         # /usr/local/bin/eclipse-uhda.\n\
-         exec = /usr/local/bin/eclipse-uhda\n\
-         type = respawn\n\
-         udriver = hda\n",
-    )
-    .unwrap();
+    // The HD Audio controllers the boot leaves to userspace (the board's
+    // first and the HDMI audio of the GPU driving the monitor, or those
+    // `udriver=hda@N` names): one service for each of the first two, the
+    // Nth of the kernel's list, each serving a card of /dev/snd.
+    for nth in 1..=HDA_CONTROLLERS {
+        let (name, which) = match nth {
+            1 => ("uhda".to_string(), "hda".to_string()),
+            n => (format!("uhda{n}"), format!("hda/{n}")),
+        };
+        fs::write(
+            svc_dir.join(format!("{name}.service")),
+            format!(
+                "# Driver of Intel HD Audio controller number {nth} of those the kernel\n\
+                 # left to userspace (udriver=hda@N), served as a card of\n\
+                 # /dev/snd and /dev/dsp. See /usr/local/bin/eclipse-uhda.\n\
+                 exec = /usr/local/bin/eclipse-uhda {nth}\n\
+                 type = respawn\n\
+                 udriver = {which}\n"
+            ),
+        )
+        .unwrap();
+    }
     fs::write(
         localbin.join("eclipse-uhda"),
         b"#!/bin/sh\n\
           # Eclipse OS: the userspace driver of an HD Audio controller the\n\
           # kernel left alone (udriver=hda@N), in the foreground for\n\
           # eclipse-init, which starts it again if it dies. It serves the\n\
-          # controller as /dev/dsp. See tools/eclipse-udrivers.\n\
-          n=$(sed -n 's/^hda@//p' /proc/udrivers | sed -n 1p)\n\
-          [ -n \"$n\" ] || { echo 'eclipse-uhda: the kernel left no HD Audio controller to userspace' >&2; sleep 5; exit 1; }\n\
+          # controller as a card of /dev/snd and /dev/dsp. See tools/eclipse-udrivers.\n\
+          # Which controller: the Nth hda@K of /proc/udrivers (N is the\n\
+          # argument, 1 without one).\n\
+          nth=${1:-1}\n\
+          n=$(sed -n 's/^hda@//p' /proc/udrivers | sed -n \"${nth}p\")\n\
+          [ -n \"$n\" ] || { echo \"eclipse-uhda: the kernel left no HD Audio controller number $nth to userspace\" >&2; sleep 5; exit 1; }\n\
           [ -x /bin/udrv-hda ] || { echo 'eclipse-uhda: /bin/udrv-hda is not in this image (its build failed: see the image log)' >&2; sleep 5; exit 127; }\n\
           exec /bin/udrv-hda \"$n\"\n",
     )
     .unwrap();
 
-    // The xHCI controller the boot leaves to userspace (`udriver=xhci@N`):
-    // the first one, its keyboards and pointers served as
-    // `/dev/input/eventK`.
-    fs::write(
-        svc_dir.join("uxhci.service"),
-        "# Driver of the first xHCI USB controller the kernel left to\n\
-         # userspace (udriver=xhci@N): its keyboards and pointers, served\n\
-         # as /dev/input/event*. See /usr/local/bin/eclipse-uxhci.\n\
-         exec = /usr/local/bin/eclipse-uxhci\n\
-         type = respawn\n\
-         udriver = xhci\n",
-    )
-    .unwrap();
+    // The xHCI controllers the boot leaves to userspace (the first four,
+    // unless `uxhci=kernel`, or `udriver=xhci@N`): one service for each,
+    // the Nth of the kernel's list, serving its keyboards and pointers as
+    // `/dev/input/eventK` and its disks as `sdX`.
+    for nth in 1..=XHCI_CONTROLLERS {
+        let (name, which) = match nth {
+            1 => ("uxhci".to_string(), "xhci".to_string()),
+            n => (format!("uxhci{n}"), format!("xhci/{n}")),
+        };
+        fs::write(
+            svc_dir.join(format!("{name}.service")),
+            format!(
+                "# Driver of xHCI USB controller number {nth} of those the kernel\n\
+                 # left to userspace (udriver=xhci@N): its keyboards and pointers,\n\
+                 # served as /dev/input/event*, its hubs and its disks. See\n\
+                 # /usr/local/bin/eclipse-uxhci.\n\
+                 exec = /usr/local/bin/eclipse-uxhci {nth}\n\
+                 type = respawn\n\
+                 udriver = {which}\n"
+            ),
+        )
+        .unwrap();
+    }
     fs::write(
         localbin.join("eclipse-uxhci"),
         b"#!/bin/sh\n\
           # Eclipse OS: the userspace driver of an xHCI controller the\n\
           # kernel left alone (udriver=xhci@N), in the foreground for\n\
           # eclipse-init, which starts it again if it dies. It serves the\n\
-          # keyboards and pointers on it. See tools/eclipse-udrivers.\n\
-          n=$(sed -n 's/^xhci@//p' /proc/udrivers | sed -n 1p)\n\
-          [ -n \"$n\" ] || { echo 'eclipse-uxhci: the kernel left no xHCI controller to userspace' >&2; sleep 5; exit 1; }\n\
+          # keyboards, pointers, hubs and disks on it. See tools/eclipse-udrivers.\n\
+          # Which controller: the Nth xhci@K of /proc/udrivers (N is the\n\
+          # argument, 1 without one).\n\
+          nth=${1:-1}\n\
+          n=$(sed -n 's/^xhci@//p' /proc/udrivers | sed -n \"${nth}p\")\n\
+          [ -n \"$n\" ] || { echo \"eclipse-uxhci: the kernel left no xHCI controller number $nth to userspace\" >&2; sleep 5; exit 1; }\n\
           [ -x /bin/udrv-xhci ] || { echo 'eclipse-uxhci: /bin/udrv-xhci is not in this image (its build failed: see the image log)' >&2; sleep 5; exit 127; }\n\
           exec /bin/udrv-xhci \"$n\"\n",
     )
@@ -750,6 +782,28 @@ mounts() {\n\
 # mounted by, runs beside init too and never held the boot back.\n\
 mounts &\n\
 exit 0\n";
+
+/// Every program [`LinuxRootfs::install_udrivers`] puts in the image's
+/// `/bin`, on any architecture. `install-eclipse --mode upgrade` renews them
+/// on an installed root by the start of their names (`REFRESH_PROGRAMS` in
+/// `tools/install-eclipse/upgrade.h`), and a test checks each one has such a
+/// prefix there.
+#[cfg(test)]
+pub(super) fn image_programs() -> Vec<&'static str> {
+    [
+        &TOOLS[..],
+        &DRIVERS,
+        &DEV_TESTS,
+        &INPUT_DRIVERS,
+        &AUDIO_DRIVERS,
+        &NETSTACK,
+        &FATFS,
+        &BTRFS,
+        &NFS,
+        &NVIDIA,
+    ]
+    .concat()
+}
 
 impl LinuxRootfs {
     /// Put the drivers and their tools in the image's `/bin`, built for its

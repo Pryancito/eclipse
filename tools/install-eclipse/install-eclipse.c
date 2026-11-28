@@ -532,7 +532,7 @@ static int partition_dev_path(const char *disk_path, int part_num, char *out, si
 static int discover_partitions(const char *disk_path, struct discovered_partitions *out);
 static int shell_mkdir_p(const char *path, int dry_run);
 static int shell_copy_file(const char *src, const char *dst, int dry_run);
-static int copy_file_replace(const char *src, const char *dst, int dry_run);
+static int copy_file_replace(const char *src, const char *dst, int atomic_only, int dry_run);
 static int shell_mount(const char *source, const char *target, const char *fstype, int loop, int dry_run);
 static int shell_umount(const char *target, int dry_run);
 static int copy_upgrade_payload_if_exists(const char *src, const char *dst, int dry_run);
@@ -2852,7 +2852,7 @@ static int copy_upgrade_payload_if_exists(const char *src, const char *dst, int 
     /* Atómica: se escribe al lado y se renombra. El destino es el cargador o
      * el kernel de una máquina que ya funciona, y un fallo de escritura a
      * mitad de un `O_TRUNC` la deja sin arrancar. */
-    if (copy_file_replace(src, dst, dry_run) != 0) {
+    if (copy_file_replace(src, dst, 0, dry_run) != 0) {
         log(TC(COLOR_RED COLOR_BOLD, S_ERR_COPY), src, dst);
         return -1;
     }

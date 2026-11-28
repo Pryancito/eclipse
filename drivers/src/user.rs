@@ -72,10 +72,10 @@ pub const I8042_AUX: &str = "i8042-aux";
 /// kernel drives itself unless `udriver=hda@N` asks for it: its driver in
 /// userspace serves it as `/dev/dsp`.
 pub const HDA: &str = "hda";
-/// An xHCI USB controller, with every device on its ports, which the kernel
-/// drives itself unless `udriver=xhci@N` asks for it: its driver in
-/// userspace serves the keyboards and pointers on it as
-/// `/dev/input/eventN`.
+/// An xHCI USB controller, with every device on its ports: the first four
+/// are userspace's unless the boot says `uxhci=kernel` ([`leave_xhci`]), or
+/// names `udriver=xhci@N` itself. Its driver in userspace serves the
+/// keyboards and pointers on it as `/dev/input/eventN`, its disks as `sdX`.
 pub const XHCI: &str = "xhci";
 /// A PCI function named by its identity, `pci-VVVV-DDDD@N`: see
 /// [`parse_pci_spec`]. Not one of [`KINDS`]: it is counted per identity.
@@ -954,11 +954,13 @@ pub fn keep_boot_disk(boot_disk: bool) {
 static ROOT_ON_NVME: AtomicBool = AtomicBool::new(false);
 /// The same for the AHCI controllers (a root on a SATA disk).
 static ROOT_ON_AHCI: AtomicBool = AtomicBool::new(false);
+/// The same for the xHCI controllers (an `sd` root may be a USB disk).
+static ROOT_ON_XHCI: AtomicBool = AtomicBool::new(false);
 
 /// The kinds whose controllers the kernel keeps for the root device `root`
 /// (`ROOT=` on the command line, `/dev/nvme0n1p2`): NVMe for an `nvme`
-/// node, AHCI for an `sd` one, nothing for any other or for the
-/// installer's placeholder.
+/// node, AHCI and xHCI for an `sd` one (a SATA disk or a USB one), nothing
+/// for any other or for the installer's placeholder.
 pub fn root_kinds(root: Option<&str>) -> &'static [&'static str] {
     let Some(root) = root.map(str::trim).filter(|r| !r.contains("__ECLIPSE_")) else {
         return &[];
@@ -967,7 +969,7 @@ pub fn root_kinds(root: Option<&str>) -> &'static [&'static str] {
     if name.starts_with("nvme") {
         &[NVME]
     } else if name.starts_with("sd") {
-        &[AHCI]
+        &[AHCI, XHCI]
     } else {
         &[]
     }
@@ -997,6 +999,7 @@ pub fn keep_root_controllers(root: Option<&str>, driver: Option<&str>) {
         match *kind {
             NVME => ROOT_ON_NVME.store(true, Ordering::Release),
             AHCI => ROOT_ON_AHCI.store(true, Ordering::Release),
+            XHCI => ROOT_ON_XHCI.store(true, Ordering::Release),
             _ => {}
         }
     }
@@ -1008,6 +1011,7 @@ pub fn kernel_keeps_for_root(kind: &str) -> bool {
     match kind {
         NVME => ROOT_ON_NVME.load(Ordering::Acquire),
         AHCI => ROOT_ON_AHCI.load(Ordering::Acquire),
+        XHCI => ROOT_ON_XHCI.load(Ordering::Acquire),
         _ => false,
     }
 }
@@ -1024,22 +1028,32 @@ fn kind_unasked(spec: Option<&str>, kind: &str) -> bool {
 /// Whether the first HD Audio controller that is not a GPU's is left to
 /// userspace without the boot naming it: see [`leave_first_hda`].
 static HDA_UNASKED: AtomicBool = AtomicBool::new(false);
+/// The same for the first GPU's HDMI/DP audio function.
+static GPU_HDA_UNASKED: AtomicBool = AtomicBool::new(false);
 
 /// Leave the first HD Audio controller that is not on a GPU to its driver
 /// in userspace, which serves it as `/dev/dsp` and `/dev/snd`, unless the
-/// boot names an `hda@N` itself. One: init starts one driver, for the
-/// first `hda@` of `/proc/udrivers`. Not a GPU's HDMI function, which that
-/// driver has no output for. Before the buses are probed.
-pub fn leave_first_hda(spec: Option<&str>) {
+/// boot names an `hda@N` itself; and with `hdmi`, the HDMI/DP audio
+/// function of the first GPU too (the one driving the monitor: the bus
+/// does not offer the others), to the same driver, which asks the GPU's
+/// driver to send its audio to the display (`ECLIPSE_HDMI_KICK`). Init
+/// starts a driver for each of the first two `hda@` of `/proc/udrivers`.
+/// `uhdmi=kernel` keeps the GPU's with the kernel. Before the buses are
+/// probed.
+pub fn leave_first_hda(spec: Option<&str>, hdmi: bool) {
     if kind_unasked(spec, HDA) {
         info!("udriver: the first HD Audio controller is for userspace");
         HDA_UNASKED.store(true, Ordering::Release);
+        if hdmi {
+            info!("udriver: the first GPU's HDMI audio is for userspace");
+            GPU_HDA_UNASKED.store(true, Ordering::Release);
+        }
     }
 }
 
 /// An HD Audio controller was found (`gpu`: the HDMI function of a GPU):
 /// whether it is left to userspace, as [`reserve_if`] says, or unasked as
-/// the first that is not a GPU's ([`leave_first_hda`]).
+/// the first that is not a GPU's or the first GPU's ([`leave_first_hda`]).
 pub fn reserve_hda(
     gpu: bool,
     transport: Transport,
@@ -1047,7 +1061,11 @@ pub fn reserve_hda(
     size: usize,
     wiring: impl FnOnce() -> Wiring,
 ) -> bool {
-    let unasked = !gpu && HDA_UNASKED.swap(false, Ordering::AcqRel);
+    let unasked = if gpu {
+        GPU_HDA_UNASKED.swap(false, Ordering::AcqRel)
+    } else {
+        HDA_UNASKED.swap(false, Ordering::AcqRel)
+    };
     reserve_with(HDA, true, unasked, transport, 0, None, paddr, size, wiring)
 }
 
@@ -1074,6 +1092,28 @@ pub fn leave_input(gateway: bool) {
         I8042_UNASKED.store(true, Ordering::Release);
     } else {
         warn!("udriver: zircon.gateway=0: no driver claims a virtio input device or the i8042, and the kernel has none");
+    }
+}
+
+/// Whether the xHCI controllers are left to userspace without the boot
+/// naming them: see [`leave_xhci`].
+static XHCI_UNASKED: AtomicBool = AtomicBool::new(false);
+/// How many xHCI controllers go unasked: init has a service for each of the
+/// first four (`uxhci` to `uxhci4`). A fifth stays the kernel's, whose
+/// driver would otherwise be nobody's.
+pub const XHCI_UNASKED_MAX: usize = 4;
+
+/// Leave the first four xHCI controllers, with every device on their ports
+/// (keyboards, pointers, disks, hubs), to `udrv-xhci` in userspace, which
+/// serves their keyboards and pointers as `/dev/input/event*` and their
+/// disks as `sdX`, unless the boot names an `xhci@N` itself (`spec`): then
+/// that one is what it means. Not with `user` false (`uxhci=kernel`, or no
+/// gateway to claim them through). A root on a USB disk keeps them with the
+/// kernel ([`keep_root_controllers`]). Before the buses are probed.
+pub fn leave_xhci(spec: Option<&str>, user: bool) {
+    if user && kind_unasked(spec, XHCI) {
+        info!("udriver: the xHCI USB controllers are for userspace");
+        XHCI_UNASKED.store(true, Ordering::Release);
     }
 }
 
@@ -1339,7 +1379,13 @@ fn reserve_with(
         || (kind == AHCI && !kernel_keeps_for_root(AHCI))
         || (kind == VIRTIO_INPUT
             && index < INPUT_UNASKED_MAX
-            && INPUT_UNASKED.load(Ordering::Acquire));
+            && INPUT_UNASKED.load(Ordering::Acquire))
+        // The first xHCI controllers ([`leave_xhci`]), unless the root is
+        // on a disk one of them may have.
+        || (kind == XHCI
+            && index < XHCI_UNASKED_MAX
+            && XHCI_UNASKED.load(Ordering::Acquire)
+            && !kernel_keeps_for_root(XHCI));
     if !wanted {
         return false;
     }
@@ -1623,7 +1669,7 @@ mod tests {
     fn the_root_keeps_the_controllers_of_its_kind() {
         assert_eq!(root_kinds(Some("/dev/nvme0n1p2")), &[NVME]);
         assert_eq!(root_kinds(Some("/dev/nvme1n1p3")), &[NVME]);
-        assert_eq!(root_kinds(Some("/dev/sda2")), &[AHCI]);
+        assert_eq!(root_kinds(Some("/dev/sda2")), &[AHCI, XHCI]);
         assert!(root_kinds(Some("/dev/vda")).is_empty());
         assert!(root_kinds(Some("/dev/__ECLIPSE_CMDROOTDEV")).is_empty());
         assert!(root_kinds(Some("__ECLIPSE_CMDROOTDEV")).is_empty());

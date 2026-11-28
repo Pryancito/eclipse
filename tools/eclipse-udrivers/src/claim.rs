@@ -321,6 +321,16 @@ pub fn driver_flags(out: &mut [u8]) -> Result<usize, Status> {
     }
 }
 
+/// Have the driver of the GPU that drives the monitor send audio to it
+/// again (`ECLIPSE_HDMI_KICK`): its ELD pushed to the GPU's HDMI codec, the
+/// display's audio packets on. For the driver of that GPU's HDMI audio
+/// function, before it looks for a live pin and at each stream start.
+/// `ACCESS_DENIED` to a process that holds no HD Audio controller.
+pub fn hdmi_kick() -> Result<(), Status> {
+    // SAFETY: no pointers.
+    unsafe { zx::call(nr::ECLIPSE_HDMI_KICK, [0; 6]) }.map(|_| ())
+}
+
 /// DMA memory: contiguous, pinned, and mapped here.
 pub struct Dma {
     /// Where this process sees it.

@@ -23,6 +23,15 @@ fn upgrade_header() -> String {
 
 /// Las rutas de `ECLIPSE_OWNED`, con su `REFRESH_*`.
 fn owned_paths() -> Vec<(String, String)> {
+    owned_entries()
+        .into_iter()
+        .map(|(rel, kind, _)| (rel, kind))
+        .collect()
+}
+
+/// Las filas de `ECLIPSE_OWNED` enteras: ruta, `REFRESH_*` y el tercer campo
+/// (sufijo o prefijo), sin comillas, o `NULL`.
+fn owned_entries() -> Vec<(String, String, String)> {
     let header = upgrade_header();
     let table = header
         .split_once("static const struct refresh_entry ECLIPSE_OWNED[] = {")
@@ -38,7 +47,15 @@ fn owned_paths() -> Vec<(String, String)> {
         let mut parts = line.trim_start_matches('{').split(',');
         let rel = parts.next().unwrap().trim().trim_matches('"').to_string();
         let kind = parts.next().unwrap().trim().to_string();
-        out.push((rel, kind));
+        let affix = parts
+            .next()
+            .unwrap()
+            .trim()
+            .trim_end_matches('}')
+            .trim()
+            .trim_matches('"')
+            .to_string();
+        out.push((rel, kind, affix));
     }
     assert!(out.len() >= 4, "solo {} rutas", out.len());
     out
@@ -162,4 +179,45 @@ fn el_arnes_de_la_actualizacion_pasa() {
         run.status.success() && stdout.contains("TODO BIEN"),
         "el arnés del instalador falla:\n{stdout}\n{stderr}"
     );
+}
+
+/// Cada driver y servidor que la imagen pone en `/bin` lo renueva la
+/// actualización: su nombre empieza por uno de los prefijos de las filas
+/// `REFRESH_PROGRAMS` de `/bin`. Un programa nuevo con otro nombre (un
+/// `eclipse-` que pasara a llamarse de otra forma, un driver en C) se
+/// quedaría el del día de la instalación junto al kernel nuevo, y nada lo
+/// diría.
+#[test]
+fn la_actualizacion_renueva_cada_driver_de_la_imagen() {
+    let prefixes: Vec<String> = owned_entries()
+        .into_iter()
+        .filter(|(rel, kind, _)| rel == "bin" && kind == "REFRESH_PROGRAMS")
+        .map(|(_, _, prefix)| prefix)
+        .collect();
+    assert!(
+        prefixes.iter().any(|p| p == "udrv-"),
+        "los udrv-* no se renuevan: {prefixes:?}"
+    );
+    for name in udriver::image_programs() {
+        assert!(
+            prefixes.iter().any(|p| name.starts_with(p.as_str())),
+            "/bin/{name} no lo renueva la actualización (prefijos: {prefixes:?})"
+        );
+    }
+}
+
+/// `/bin` también es de busybox y sus applets, así que ahí solo se renueva
+/// por prefijo: una fila que pisara `/bin` entera (`REFRESH_TREE`) o con un
+/// prefijo vacío se llevaría lo que no es de Eclipse.
+#[test]
+fn de_bin_solo_se_renuevan_los_programas_de_eclipse() {
+    for (rel, kind, prefix) in owned_entries() {
+        if rel == "bin" || rel.starts_with("bin/") {
+            assert_eq!(kind, "REFRESH_PROGRAMS", "/{rel} se renovaría entera");
+            assert!(
+                prefix.len() >= 4 && prefix.ends_with('-'),
+                "prefijo {prefix:?}"
+            );
+        }
+    }
 }

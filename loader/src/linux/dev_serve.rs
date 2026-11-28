@@ -323,6 +323,24 @@ pub(super) fn driver_flags(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult<u
     Ok(flags.len())
 }
 
+/// `eclipse_hdmi_kick()`: have the driver of the GPU that drives the
+/// monitor send audio to it again (its ELD pushed to the HDMI codec, the
+/// display's audio on), as the kernel's HD Audio driver has it do at each
+/// stream start: firmware's modeset never turns it on. For `udrv-hda`,
+/// which drives that GPU's HDMI audio function from userspace while the
+/// GPU stays with the kernel (or with `udrv-nvidia`). The GPU's driver
+/// takes its own locks: nothing of this process's is held meanwhile.
+/// `ACCESS_DENIED` to a process that holds no HD Audio controller.
+pub const ECLIPSE_HDMI_KICK: u32 = super::ECLIPSE_GATEWAY_EXT + 31;
+
+pub(super) fn hdmi_kick(proc: &Arc<Process>) -> ZxResult {
+    if !super::device_claim::holds_hda(proc) {
+        return Err(ZxError::ACCESS_DENIED);
+    }
+    kernel_hal::drivers::display::kick_hdmi_audio();
+    Ok(())
+}
+
 #[cfg(not(target_arch = "x86_64"))]
 pub(super) fn driver_flags(_proc: &Arc<Process>, _args: &[usize; 6]) -> ZxResult<usize> {
     Err(ZxError::NOT_SUPPORTED)

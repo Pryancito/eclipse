@@ -617,12 +617,50 @@ fn build_live_rootfs(full: &Path, out: &Path) {
     for rel in LIVE_KEEP {
         copy_tree_capped(&full.join(rel), &out.join(rel));
     }
+    keep_drivers_uncapped(full, out);
     for d in [
         "proc", "sys", "dev", "tmp", "run", "home", "boot", "boot/efi",
         // Xorg fatally aborts if /var/log is missing when it opens Xorg.0.log.
         "var/log",
     ] {
         let _ = fs::create_dir_all(out.join(d));
+    }
+}
+
+/// The drivers that run as processes, in `/bin`, by the start of their name.
+const LIVE_DRIVER_PREFIX: &str = "udrv-";
+
+/// Put back in the live root the drivers [`copy_tree_capped`] left out for
+/// being over [`LIVE_FILE_CAP`] (`udrv-nvidia`, with NVIDIA's RM inside, is
+/// right at it).
+///
+/// `install-eclipse --mode upgrade` renews the installed root's drivers from
+/// its own `/bin` (`REFRESH_PROGRAMS` in `tools/install-eclipse/upgrade.h`):
+/// a driver the medium does not carry stays the one of the day the machine
+/// was installed, beside the new kernel the same upgrade put on the ESP. A
+/// driver is not a stray heavy file; like the GSP firmware, it is the one
+/// kind of big file that has to be here.
+fn keep_drivers_uncapped(full: &Path, out: &Path) {
+    let Ok(entries) = fs::read_dir(full.join("bin")) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let dst = out.join("bin").join(name);
+        let is_file = fs::symlink_metadata(entry.path()).is_ok_and(|m| m.is_file());
+        if !name.starts_with(LIVE_DRIVER_PREFIX) || !is_file || dst.exists() {
+            continue;
+        }
+        match fs::copy(entry.path(), &dst) {
+            Ok(n) => println!(
+                "  live-rootfs: kept driver {name} ({} MiB) over the cap, for upgrades",
+                n / (1024 * 1024)
+            ),
+            Err(e) => eprintln!("warning: could not copy {name} into the live root: {e}"),
+        }
     }
 }
 
@@ -1615,6 +1653,34 @@ mod image_size_tests {
             !out.join("bin/huge").exists(),
             "a file over the cap would be loaded into RAM at boot"
         );
+        let _ = fs::remove_dir_all(&full);
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    /// A driver over the cap still goes in: the installer's upgrade renews
+    /// the installed root's drivers from the live `/bin`, and one left out
+    /// would stay old beside the new kernel. Nothing else of `/bin` does.
+    #[test]
+    fn a_driver_over_the_cap_is_kept_for_upgrades() {
+        let full = scratch("cap-drv-full");
+        let out = scratch("cap-drv-out");
+        fs::create_dir_all(full.join("bin")).unwrap();
+        fs::write(
+            full.join("bin/udrv-big"),
+            vec![1u8; LIVE_FILE_CAP as usize + 1],
+        )
+        .unwrap();
+        fs::write(full.join("bin/udrv-small"), vec![2u8; 1024]).unwrap();
+        fs::write(full.join("bin/huge"), vec![0u8; LIVE_FILE_CAP as usize + 1]).unwrap();
+
+        build_live_rootfs(&full, &out);
+
+        assert_eq!(
+            fs::metadata(out.join("bin/udrv-big")).unwrap().len(),
+            LIVE_FILE_CAP + 1
+        );
+        assert!(out.join("bin/udrv-small").is_file());
+        assert!(!out.join("bin/huge").exists());
         let _ = fs::remove_dir_all(&full);
         let _ = fs::remove_dir_all(&out);
     }

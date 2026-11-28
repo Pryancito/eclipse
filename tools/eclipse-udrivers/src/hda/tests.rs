@@ -533,3 +533,54 @@ fn a_codec_that_stops_answering_is_given_up_on_after_a_few_verbs() {
     // Another codec is not tarred with it.
     assert_eq!(rings.missed[0], 0);
 }
+
+#[test]
+fn an_audio_infoframe_sums_to_zero_and_says_two_channels() {
+    let f = audio_infoframe(2);
+    assert_eq!(&f[..3], &[0x84, 0x01, 0x0a]);
+    assert_eq!(f[4], 1, "channel count minus one");
+    assert_eq!(f.iter().fold(0u8, |s, &b| s.wrapping_add(b)), 0);
+    assert_eq!(f[3], 0x70);
+}
+
+#[test]
+fn routing_an_hdmi_pin_maps_its_channels_and_sends_the_infoframe() {
+    let mut c = codec(qemu_output());
+    let hdmi = Path {
+        conv: 4,
+        pin: 5,
+        digital: true,
+        hdmi: true,
+        device: DEVICE_DIGITAL_OUT,
+        ..Path::default()
+    };
+    c.route(1, &hdmi).unwrap();
+    let sent = &c.verbs.sent;
+    assert!(sent.contains(&(4, VERB_SET_DIGI_CVT1, 1)));
+    assert!(sent.contains(&(4, VERB_SET_CVT_CHAN_COUNT, 1)));
+    assert!(sent.contains(&(4, VERB_SET_HDMI_CHAN_SLOT, 0x00)));
+    assert!(sent.contains(&(4, VERB_SET_HDMI_CHAN_SLOT, 0x11)));
+    // The DIP index is set at bytes 0 and 8, the 14 bytes go, then it is
+    // sent with every frame.
+    let dip: Vec<_> = sent
+        .iter()
+        .filter(|(n, v, _)| *n == 5 && (VERB_SET_DIP_INDEX..=VERB_SET_DIP_XMIT).contains(v))
+        .collect();
+    assert_eq!(dip.len(), 2 + 14 + 1);
+    assert_eq!(*dip[0], (5, VERB_SET_DIP_INDEX, 0));
+    assert_eq!(*dip[1], (5, VERB_SET_DIP_DATA, 0x84));
+    assert_eq!(*dip[9], (5, VERB_SET_DIP_INDEX, 8));
+    assert_eq!(*dip[16], (5, VERB_SET_DIP_XMIT, 0xc0));
+}
+
+#[test]
+fn an_analog_path_gets_no_infoframe() {
+    let mut c = codec(qemu_output());
+    let line = c.paths(1)[0];
+    c.route(1, &line).unwrap();
+    assert!(!c
+        .verbs
+        .sent
+        .iter()
+        .any(|(_, v, _)| (VERB_SET_DIP_INDEX..=VERB_SET_HDMI_CHAN_SLOT).contains(v)));
+}

@@ -151,6 +151,22 @@ pub fn user_input(cmdline: &str) -> bool {
     !is_off(cmdline, "zircon.gateway")
 }
 
+/// Whether a boot leaves its xHCI USB controllers to the driver in
+/// userspace without naming them (`zcore_drivers::user::leave_xhci`),
+/// which serves their keyboards, pointers and disks: every boot but one
+/// that says `uxhci=kernel`, where the kernel's own xHCI driver takes them,
+/// or has no gateway for that driver (`zircon.gateway=0`).
+pub fn user_xhci(cmdline: &str) -> bool {
+    value(cmdline, "uxhci") != Some("kernel") && !is_off(cmdline, "zircon.gateway")
+}
+
+/// Whether a boot leaves a GPU's HDMI/DP audio function to the driver in
+/// userspace with the first HD Audio controller ([`user_hda`]): unless it
+/// says `uhdmi=kernel`, where the kernel's HD Audio driver keeps it.
+pub fn user_hdmi(cmdline: &str) -> bool {
+    value(cmdline, "uhdmi") != Some("kernel")
+}
+
 /// The words of the command line that kept a device in the kernel, whose
 /// driver the kernel no longer has: still read, to tell whoever wrote one
 /// that it says nothing now.
@@ -914,6 +930,10 @@ mod tests {
             (Some("virtio-net@0"), false)
         );
         assert!(user_devices("unetcard=virtio").1);
+        assert!(user_xhci("LOG=warn"));
+        assert!(!user_xhci("LOG=warn:uxhci=kernel"));
+        assert!(!user_xhci("zircon.gateway=0"));
+        assert!(user_xhci("uxhci=user"));
     }
 
     #[test]
@@ -936,6 +956,8 @@ mod tests {
             "uhda=kernel says nothing now"
         );
         assert!(!user_hda("zircon.gateway=0"));
+        assert!(user_hdmi(""));
+        assert!(!user_hdmi("LOG=warn:uhdmi=kernel"));
         assert_eq!(retired("uhda=kernel").count(), 1);
     }
 
