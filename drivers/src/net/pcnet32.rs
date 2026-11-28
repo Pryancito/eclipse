@@ -8,7 +8,7 @@
 //!
 //! This is the one AMD NIC that can be exercised without AMD hardware: QEMU
 //! emulates it as `-device pcnet`. The 10GbE `xgbe` found on Ryzen/EPYC
-//! embedded parts is a different controller and gets its own driver.
+//! embedded parts is a different controller, which Eclipse does not drive.
 //!
 //! Three things make it unlike the Intel parts next door:
 //!
