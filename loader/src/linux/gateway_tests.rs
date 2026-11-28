@@ -816,7 +816,7 @@ fn a_bad_claim_pointer_does_not_cost_the_device() {
 fn a_claim_of_an_unknown_kind_or_a_device_not_reserved_is_refused() {
     let proc = a_process();
     let mut words = [0xaau64; CLAIM_WORDS];
-    for kind in [0, 13, usize::MAX] {
+    for kind in [0, 99, usize::MAX] {
         assert_eq!(
             claim(&proc, kind, 0, ptr(&mut words)),
             zx(ZxError::INVALID_ARGS)
