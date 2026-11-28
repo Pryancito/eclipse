@@ -160,6 +160,13 @@ pub fn user_xhci(cmdline: &str) -> bool {
     value(cmdline, "uxhci") != Some("kernel") && !is_off(cmdline, "zircon.gateway")
 }
 
+/// Whether a boot leaves a GPU's HDMI/DP audio function to the driver in
+/// userspace with the first HD Audio controller ([`user_hda`]): unless it
+/// says `uhdmi=kernel`, where the kernel's HD Audio driver keeps it.
+pub fn user_hdmi(cmdline: &str) -> bool {
+    value(cmdline, "uhdmi") != Some("kernel")
+}
+
 /// The words of the command line that kept a device in the kernel, whose
 /// driver the kernel no longer has: still read, to tell whoever wrote one
 /// that it says nothing now.
@@ -949,6 +956,8 @@ mod tests {
             "uhda=kernel says nothing now"
         );
         assert!(!user_hda("zircon.gateway=0"));
+        assert!(user_hdmi(""));
+        assert!(!user_hdmi("LOG=warn:uhdmi=kernel"));
         assert_eq!(retired("uhda=kernel").count(), 1);
     }
 

@@ -62,13 +62,58 @@ fn card_nodes(card: u32) -> [(String, u32, u32); 3] {
     ]
 }
 
-/// Serve the first card whose three nodes are free: card 0 unless the
+/// Where the driver of a GPU's HDMI audio says whether a display hears it
+/// (`live`) or not (`silent`), for the board's driver to number its card
+/// after: the display is card 0 when it is live, as on Linux with
+/// PulseAudio, and the board's jacks otherwise.
+const HDMI_SAYS: &str = "/run/eclipse-uhda.hdmi";
+/// How long the board's driver waits for that word when there is a GPU's
+/// HDMI audio to wait for.
+const HDMI_WAIT: Duration = Duration::from_secs(4);
+
+/// The first card number to try: for a GPU's HDMI audio, 0 when a display
+/// hears it and 1 when none does; for the board's controller, 1 when the
+/// display's is live (said in [`HDMI_SAYS`]) and 0 otherwise.
+pub fn first_card(hdmi_only: bool, live: bool, hdmi_says: Option<&str>) -> u32 {
+    match (hdmi_only, live, hdmi_says.map(str::trim)) {
+        (true, true, _) => 0,
+        (true, false, _) => 1,
+        (false, _, Some("live")) => 1,
+        (false, _, _) => 0,
+    }
+}
+
+/// What the driver of a GPU's HDMI audio said, waited for when the kernel
+/// left more than one HD Audio controller to userspace.
+fn hdmi_word() -> Option<String> {
+    let hdas = std::fs::read_to_string("/proc/udrivers")
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.starts_with("hda@"))
+        .count();
+    if hdas < 2 {
+        return None;
+    }
+    let start = std::time::Instant::now();
+    loop {
+        if let Ok(word) = std::fs::read_to_string(HDMI_SAYS) {
+            return Some(word);
+        }
+        if start.elapsed() >= HDMI_WAIT {
+            println!("{NAME}: no word from the HDMI audio's driver in {HDMI_WAIT:?}: numbering as if it were silent");
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Serve the first card from `first` on whose three nodes are free: card 0 unless the
 /// kernel drives a card that took it (it leaves card 0 to this driver,
 /// `first_kernel_audio_card`; a kernel without that numbered its GPU's
 /// HDMI card 0 and this driver died at every start with
 /// `dev_serve /dev/dsp: -26`), or another server holds it.
-fn serve_card() -> (u32, [Node; 3]) {
-    for card in 0..CARDS {
+fn serve_card(first: u32) -> (u32, [Node; 3]) {
+    for card in (first..CARDS).chain(0..first) {
         let mut made = Vec::new();
         for (name, major, minor) in card_nodes(card) {
             match Node::serve_status(&name, major, minor, 0o666) {
@@ -126,7 +171,16 @@ fn main() {
     };
     let ctl = Controller::start(&claim).unwrap_or_else(|e| die(format_args!("hda@{index}: {e}")));
     let path = ctl.path;
-    let (card_no, [dsp_node, ctl_node, pcm_node]) = serve_card();
+    let first = if ctl.hdmi_only {
+        let word = if ctl.live { "live" } else { "silent" };
+        if let Err(e) = std::fs::write(HDMI_SAYS, word) {
+            println!("{NAME}: {HDMI_SAYS}: {e}");
+        }
+        first_card(true, ctl.live, None)
+    } else {
+        first_card(false, false, hdmi_word().as_deref())
+    };
+    let (card_no, [dsp_node, ctl_node, pcm_node]) = serve_card(first);
     let names = card_nodes(card_no).map(|(name, _, _)| format!("/dev/{name}"));
     let place = format!("hda@{index}");
     status::publish(
@@ -215,7 +269,16 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::card_nodes;
+    use super::{card_nodes, first_card};
+
+    #[test]
+    fn a_live_display_is_card_zero_and_the_board_otherwise() {
+        assert_eq!(first_card(true, true, None), 0);
+        assert_eq!(first_card(true, false, None), 1);
+        assert_eq!(first_card(false, false, Some("live\n")), 1);
+        assert_eq!(first_card(false, false, Some("silent")), 0);
+        assert_eq!(first_card(false, false, None), 0);
+    }
 
     #[test]
     fn cards_are_named_and_numbered_as_linux_does() {
