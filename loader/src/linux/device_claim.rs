@@ -76,6 +76,13 @@ pub const ECLIPSE_DEVICE_PCI: usize = 11;
 /// `ECLIPSE_DEVICE_PCI_FN`.
 pub const ECLIPSE_DEVICE_NVIDIA: usize = 12;
 
+/// [`ECLIPSE_DEVICE_CLAIM`](super::ECLIPSE_DEVICE_CLAIM) kind: an AMD
+/// PCnet network card, its first left to userspace unasked as the first
+/// e1000e is. Its window is BAR 1, the memory one, the same registers as
+/// its I/O BAR ([`ECLIPSE_TRANSPORT_PCI`], word 4 its identity); its line
+/// is its slot's INTx.
+pub const ECLIPSE_DEVICE_PCNET: usize = 13;
+
 /// [`ECLIPSE_DEVICE_CLAIM`](super::ECLIPSE_DEVICE_CLAIM) transport: I/O
 /// ports. The window is `size` ports from port `offset` (words 2 and 3),
 /// which the driver reaches through `ECLIPSE_DEVICE_PORT`; there is no
@@ -141,14 +148,24 @@ fn device_interrupt(device: &user::UserDevice) -> Option<Arc<Interrupt>> {
     // virtio-mmio raises a level that stays up until the driver acks it in
     // the device; an MSI is a message, and there is nothing to hold down.
     // A PCI function's line is an MSI on x86_64 and its INTx elsewhere,
-    // which is a level too.
+    // which is a level too; on x86_64 a number under 32 is no MSI vector
+    // but the legacy line of a card that has none (an 8254x e1000).
     let level = match device.transport {
         Transport::VirtioMmio => true,
         Transport::VirtioPci { .. } => false,
-        Transport::Pci => !cfg!(target_arch = "x86_64"),
+        Transport::Pci => !cfg!(target_arch = "x86_64") || irq < 32,
         // An ISA line, which the i8042 pulses.
         Transport::Ports => false,
     };
+    // A legacy PCI line is shared and held low until its card is answered:
+    // the I/O APIC entry must say so before the handler is in, as the
+    // kernel's own INTx cards have it, or it stays an edge that fires once.
+    if cfg!(target_arch = "x86_64") && matches!(device.transport, Transport::Pci) && irq < 32 {
+        use kernel_hal::drivers::prelude::{IrqPolarity, IrqTriggerMode};
+        if let Err(e) = controller.configure(irq, IrqTriggerMode::Level, IrqPolarity::ActiveLow) {
+            warn!("udriver: irq {irq} could not be made a level: {e:?}");
+        }
+    }
     let line = Box::new(ControllerLine { controller, irq });
     match Interrupt::new_line(line, level) {
         Ok(interrupt) => Some(interrupt),
@@ -446,6 +463,7 @@ pub(super) fn kind_of(number: usize) -> Option<&'static str> {
         ECLIPSE_DEVICE_XHCI => user::XHCI,
         ECLIPSE_DEVICE_PCI => user::PCI,
         ECLIPSE_DEVICE_NVIDIA => user::NVIDIA,
+        ECLIPSE_DEVICE_PCNET => user::PCNET,
         _ => return None,
     })
 }

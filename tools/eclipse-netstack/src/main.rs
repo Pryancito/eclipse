@@ -110,17 +110,17 @@ use smoltcp::time::Instant;
 use smoltcp::wire::{EthernetAddress, IpCidr, Ipv4Address, Ipv4Cidr};
 use udrivers::channel::Channel;
 use udrivers::claim;
-use udrivers::e1000e;
 use udrivers::fifo::Fifo;
 use udrivers::lent::Lent;
 use udrivers::net::{self, Feeder, Msg, NoCard, Offer, BUF_SIZE};
 use udrivers::status;
 use udrivers::virtio::Device;
 use udrivers::zx::{self, nr, Handle, Status};
+use udrivers::{e1000e, pcnet};
 
 const NAME: &str = "eclipse-netstack";
 const USAGE: &str =
-    "usage: eclipse-netstack N ADDR/PREFIX[,GATEWAY]|dhcp [driver=process|card=kernel|card=e1000e]";
+    "usage: eclipse-netstack N ADDR/PREFIX[,GATEWAY]|dhcp [driver=process|card=kernel|card=e1000e|card=pcnet]";
 /// The word that asks for the card's driver in a process of its own.
 const APART: &str = "driver=process";
 /// The word for a card the kernel drives and lends, in place of a virtio
@@ -129,6 +129,9 @@ const KERNELS: &str = "card=kernel";
 /// The word for an e1000e the boot left to userspace, which this process
 /// drives, in place of a virtio card.
 const E1000E: &str = "card=e1000e";
+/// The word for an AMD PCnet the boot left to userspace, which this process
+/// drives as it does an e1000e.
+const PCNET: &str = "card=pcnet";
 /// The card's driver, when it is a process of its own, which this one
 /// starts.
 const DRIVER: &str = "/bin/udrv-virtio-net";
@@ -182,6 +185,8 @@ enum Rings {
     },
     /// An e1000e: the tails of its rings.
     E1000e { giver: Mutex<e1000e::Giver> },
+    /// A PCnet: its rings' giving side.
+    Pcnet { giver: Mutex<pcnet::Giver> },
 }
 
 impl Own {
@@ -213,6 +218,18 @@ impl Own {
                 }
             }
             Rings::E1000e { giver, .. } => {
+                let mut giver = locked(giver);
+                let n = Self::outgoing(host, msgs, when_due);
+                if n == 0 {
+                    return;
+                }
+                if let Err(m) = giver.give(&msgs[..n]) {
+                    die(format_args!(
+                        "a message for the card that means nothing: {m:?}"
+                    ))
+                }
+            }
+            Rings::Pcnet { giver } => {
                 let mut giver = locked(giver);
                 let n = Self::outgoing(host, msgs, when_due);
                 if n == 0 {
@@ -320,6 +337,8 @@ enum Taker {
     Own(net::Card),
     /// The taking ends of an e1000e's rings.
     E1000e(e1000e::Taker),
+    /// The taking ends of a PCnet's rings.
+    Pcnet(pcnet::Taker),
     /// Nothing: the kernel has the card, and the wire is the loan.
     Kernel,
 }
@@ -392,6 +411,40 @@ fn take_e1000e(index: usize) -> Result<(Link, Port), String> {
                 interrupt: driven.interrupt,
             })),
             taker: Taker::E1000e(driven.taker),
+            mac: driven.mac,
+        },
+        port,
+    ))
+}
+
+/// Take PCnet `index` for this process to drive, as [`take_e1000e`] does
+/// an e1000e.
+fn take_pcnet(index: usize) -> Result<(Link, Port), String> {
+    let driven = pcnet::drive(index).map_err(|e| match e {
+        NoCard::NoGateway => "the gateway is off (zircon.gateway=0 on the command line?)".into(),
+        NoCard::Other(e) => e,
+    })?;
+    if driven.interrupt.is_none() {
+        println!("{NAME}: the card has no interrupt; polling");
+    }
+    // SAFETY: as in `take_e1000e`.
+    let port = unsafe {
+        Port::new(
+            driven.dma.ptr.add(pcnet::WIN_AT),
+            net::RX_BUFS,
+            net::TX_BUFS,
+        )
+    }
+    .ok_or("a card with more slots than a port takes")?;
+    Ok((
+        Link {
+            wire: Wire::Own(Arc::new(Own {
+                rings: Rings::Pcnet {
+                    giver: Mutex::new(driven.giver),
+                },
+                interrupt: driven.interrupt,
+            })),
+            taker: Taker::Pcnet(driven.taker),
             mac: driven.mac,
         },
         port,
@@ -557,8 +610,10 @@ struct Host {
     index: usize,
     /// Whether the card is one the kernel drives and lends (`card=kernel`).
     kernels: bool,
-    /// Whether it is an e1000e this process drives (`card=e1000e`).
-    intel: bool,
+    /// The kind of card this process drives itself, when it is not a
+    /// virtio one (`card=e1000e`, `card=pcnet`): its name in the kernel's
+    /// list.
+    wired: Option<&'static str>,
     mac: [u8; 6],
     /// What the machine's network settings said for this card when the
     /// stack started, as they said it ([`governed`]).
@@ -936,6 +991,43 @@ fn serve_e1000e(host: &Arc<Host>, own: &Own, card: &mut e1000e::Taker) -> String
                 asked = want;
             }
             match e1000e::wait(interrupt, regs) {
+                Ok(causes) => card.saw(causes),
+                Err(e) => return format!("interrupt_wait: {e}"),
+            }
+        }
+        let mut any = false;
+        loop {
+            let n = card.collect(&mut got);
+            if n == 0 {
+                break;
+            }
+            any = true;
+            carried(host, &got[..n], &mut data);
+            own.give(host, &mut msgs, true);
+        }
+        if own.interrupt.is_none() && !any {
+            std::thread::sleep(LOOK);
+        }
+    }
+}
+
+/// [`serve_e1000e`] for a PCnet: the same turns, asleep on the card's
+/// interrupt between bursts, told before it sleeps what to wake for
+/// ([`pcnet::Taker::sleep_with`]).
+fn serve_pcnet(host: &Arc<Host>, own: &Own, card: &mut pcnet::Taker) -> String {
+    let regs = card.regs().clone();
+    let mut got = [Msg::default(); net::SLOTS];
+    let mut msgs = [Msg::default(); TURN];
+    let mut data = Vec::with_capacity(MESSAGE_MAX);
+    let mut asked = pcnet::MASK_WAKE;
+    loop {
+        if let Some(interrupt) = own.interrupt {
+            let want = card.sleep_with();
+            if want != asked {
+                regs.ask(want);
+                asked = want;
+            }
+            match pcnet::wait(interrupt, &regs) {
                 Ok(causes) => card.saw(causes),
                 Err(e) => return format!("interrupt_wait: {e}"),
             }
@@ -1445,11 +1537,12 @@ fn main() {
     // The card and its address, then at most one word on whose the card
     // is: a driver of its own is a virtio card's, and the kernel's card
     // has the kernel for its driver.
-    let (words, apart, kernels, intel) = match &args[1..] {
-        [words @ .., last] if last == APART => (words, true, false, false),
-        [words @ .., last] if last == KERNELS => (words, false, true, false),
-        [words @ .., last] if last == E1000E => (words, false, false, true),
-        words => (words, false, false, false),
+    let (words, apart, kernels, wired) = match &args[1..] {
+        [words @ .., last] if last == APART => (words, true, false, None),
+        [words @ .., last] if last == KERNELS => (words, false, true, None),
+        [words @ .., last] if last == E1000E => (words, false, false, Some("e1000e")),
+        [words @ .., last] if last == PCNET => (words, false, false, Some("pcnet")),
+        words => (words, false, false, None),
     };
     let parsed = match words {
         [index, how] => index.parse::<usize>().ok().zip(Addressing::parse(how)),
@@ -1468,8 +1561,10 @@ fn main() {
     } else if kernels {
         // For what the kernel says of it.
         borrow(index)
-    } else if intel {
+    } else if wired == Some("e1000e") {
         take_e1000e(index)
+    } else if wired == Some("pcnet") {
+        take_pcnet(index)
     } else if apart {
         start(index)
     } else {
@@ -1478,7 +1573,7 @@ fn main() {
     let (mut link, port) = taken.unwrap_or_else(|e| die(e));
     lent.truncate(cards::MAX - 1);
     let mac = link.mac;
-    let (host, how) = raise(0, index, (kernels, intel, apart), &link, port, how);
+    let (host, how) = raise(0, index, (kernels, wired, apart), &link, port, how);
     let mut all = vec![(host.clone(), how)];
     // The borrowed ones ask for an address unless the machine's settings
     // have one for them. They are kept in their hosts for as long as the
@@ -1488,7 +1583,7 @@ fn main() {
         let (other, how) = raise(
             place + 1,
             index,
-            (true, false, false),
+            (true, None, false),
             &link,
             port,
             Addressing::Leased,
@@ -1560,6 +1655,10 @@ fn main() {
                 let why = serve_e1000e(&host, own, card);
                 die(format_args!("e1000e {index} is gone ({why})"));
             }
+            (Wire::Own(own), Taker::Pcnet(card)) => {
+                let why = serve_pcnet(&host, own, card);
+                die(format_args!("pcnet {index} is gone ({why})"));
+            }
             // The kernel's, and the same goes: the loan ends with this
             // process and the next one borrows the card again.
             (Wire::Kernel(card), Taker::Kernel) => {
@@ -1623,12 +1722,12 @@ fn main() {
 fn raise(
     slot: usize,
     index: usize,
-    whose: (bool, bool, bool),
+    whose: (bool, Option<&'static str>, bool),
     link: &Link,
     port: Port,
     how: Addressing,
 ) -> (Arc<Host>, Addressing) {
-    let (kernels, intel, apart) = whose;
+    let (kernels, wired, apart) = whose;
     let mac = link.mac;
     // The machine's settings for this card, when they say any, and not
     // the command line.
@@ -1671,7 +1770,7 @@ fn raise(
         slot,
         index,
         kernels,
-        intel,
+        wired,
         mac,
         governed,
         shared: Mutex::new(Shared {
@@ -1686,7 +1785,7 @@ fn raise(
         named: Mutex::new(Named::default()),
         driver_pid: AtomicU32::new(match &link.taker {
             Taker::Driver { driver, .. } => driver.id(),
-            Taker::Own(_) | Taker::E1000e(_) | Taker::Kernel => 0,
+            Taker::Own(_) | Taker::E1000e(_) | Taker::Pcnet(_) | Taker::Kernel => 0,
         }),
         driver_starts: AtomicU32::new(apart as u32),
         teller: Mutex::new(Teller::default()),
@@ -1727,8 +1826,8 @@ fn publish(host: &Host) {
     let addr6: Vec<String> = sixes.addresses.iter().map(|a| a.to_string()).collect();
     let device = if host.kernels {
         format!("kernel-net@{}", host.index)
-    } else if host.intel {
-        format!("e1000e@{}", host.index)
+    } else if let Some(kind) = host.wired {
+        format!("{kind}@{}", host.index)
     } else {
         format!("virtio-net@{}", host.index)
     };

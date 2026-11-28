@@ -246,6 +246,17 @@ pub(super) fn write_services(localbin: &Path, svc_dir: &Path) {
           udriver = e1000e@0\n",
     )
     .unwrap();
+    // The first PCnet, the same: the stack claims it and drives it.
+    fs::write(
+        svc_dir.join("pnet.service"),
+        b"# The first AMD PCnet network card, left to userspace by the boot\n\
+          # (udriver=pcnet@0): the network stack that runs as a process, which\n\
+          # is its driver too. See /usr/local/bin/eclipse-unet.\n\
+          exec = /usr/local/bin/eclipse-unet pcnet\n\
+          type = respawn\n\
+          udriver = pcnet@0\n",
+    )
+    .unwrap();
     fs::write(
         localbin.join("eclipse-unet"),
         b"#!/bin/sh\n\
@@ -260,7 +271,8 @@ pub(super) fn write_services(localbin: &Path, svc_dir: &Path) {
           # No driver runs here then: the kernel's is the card's.\n\
           # eclipse-unet e1000e: the stack's card is the first e1000e, which\n\
           # the boot left to userspace (udriver=e1000e@0); the stack drives it.\n\
-          [ \"$1\" = kernel ] || [ \"$1\" = e1000e ] || [ -x /bin/udrv-virtio-net ] || { echo 'eclipse-unet: /bin/udrv-virtio-net is not in this image (its build failed: see the image log)' >&2; sleep 5; exit 127; }\n\
+          # eclipse-unet pcnet: the same for the first PCnet (udriver=pcnet@0).\n\
+          [ \"$1\" = kernel ] || [ \"$1\" = e1000e ] || [ \"$1\" = pcnet ] || [ -x /bin/udrv-virtio-net ] || { echo 'eclipse-unet: /bin/udrv-virtio-net is not in this image (its build failed: see the image log)' >&2; sleep 5; exit 127; }\n\
           # The card does not go to the kernel: the network stack that runs\n\
           # as a process takes it and is its driver too. See\n\
           # tools/eclipse-netstack. It asks a DHCP server for its address\n\
@@ -287,6 +299,7 @@ pub(super) fn write_services(localbin: &Path, svc_dir: &Path) {
           case $1:$(echo \"$words\" | sed -n 's/^unetdriver=//p' | head -n 1) in\n\
           \x20   kernel:*) set -- card=kernel ;;\n\
           \x20   e1000e:*) set -- card=e1000e ;;\n\
+          \x20   pcnet:*) set -- card=pcnet ;;\n\
           \x20   :process) set -- driver=process ;;\n\
           \x20   *) set -- ;;\n\
           esac\n\

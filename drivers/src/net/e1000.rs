@@ -761,15 +761,21 @@ impl PciDriver for E1000DriverPci {
         irq: Option<usize>,
     ) -> DeviceResult<Device> {
         if let Some(BAR::Memory(addr, len, _, _)) = dev.bars[0] {
-            // Through the base the mapper returns: see `bus::resolve_window`.
-            let vaddr = crate::bus::resolve_window(mapper, addr as usize, 4096 * 8, 0);
-            let name = crate::net::next_eth_ifname();
             // An 82540 has no MSI (QEMU's has none): it raises the legacy
             // line of its slot, or nothing tells this driver of a frame.
             let line = match irq {
                 Some(_) => None,
                 None => crate::net::pci_intx_line(dev.pic_interrupt_line, dev.interrupt_pin),
             };
+            // Left to the userspace e1000e driver, in the stack process, as
+            // an e1000e is (`e1000e@N`, counted with them): this driver is
+            // then only `unetcard=kernel`'s.
+            if crate::net::e1000e::user_card::left(dev, mapper, irq, line, addr as usize) {
+                return Err(crate::DeviceError::NotSupported);
+            }
+            // Through the base the mapper returns: see `bus::resolve_window`.
+            let vaddr = crate::bus::resolve_window(mapper, addr as usize, 4096 * 8, 0);
+            let name = crate::net::next_eth_ifname();
             let vector = irq.map(|idx| idx + 32).or(line).unwrap_or(0);
             let iface = Arc::new(init(name, vector, vaddr, len as usize, 0)?);
             if line.is_some() {

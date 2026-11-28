@@ -18,7 +18,15 @@ const E1000E_BAR0_LEN: usize = 128 * 1024;
 /// brings up as this driver does (ULP, LANPHYPC, K1, the PHY's LPLU bits,
 /// the NVM in the flash window).
 fn user_driver_takes(device_id: u16) -> bool {
-    super::e1000e_device_matched(device_id) || userspace_only(device_id)
+    super::e1000e_device_matched(device_id) || userspace_only(device_id) || e8254x(device_id)
+}
+
+/// The 82540EM and 82545EM, which the kernel's `e1000` drives
+/// (`crate::net::e1000`): QEMU's and VirtualBox's `e1000`, VMware's. The
+/// userspace driver takes them too, counted as e1000e's (`e1000e@N`), so
+/// that whichever card a virtual machine has, the stack process drives it.
+pub(crate) fn e8254x(device_id: u16) -> bool {
+    matches!(device_id, 0x100e | 0x100f)
 }
 
 /// The parts only the userspace driver drives, which this kernel's e1000e
@@ -63,14 +71,35 @@ fn virtio_net_on_the_bus() -> bool {
         .any(|dev| dev.id.vendor_id == 0x1af4 && matches!(dev.id.device_id, 0x1000 | 0x1041))
 }
 
+/// Whether the machine has a card the stack process takes before a PCnet:
+/// a virtio one, or an e1000e its userspace driver takes and the boot
+/// leaves it.
+pub(crate) fn stack_has_another() -> bool {
+    use crate::bus::pci::{PortOpsImpl, PCI_ACCESS};
+    if virtio_net_on_the_bus() {
+        return true;
+    }
+    if !crate::user::first_e1000e_unasked() {
+        return false;
+    }
+    // SAFETY: the configuration space the bus's own scan reads.
+    unsafe { pci::scan_bus(&PortOpsImpl, PCI_ACCESS) }
+        .any(|dev| dev.id.vendor_id == 0x8086 && user_driver_takes(dev.id.device_id))
+}
+
 /// Count this card among the e1000e's and answer whether the boot leaves
 /// it to userspace, in which case it is recorded and the caller must not
 /// touch it. Counted whether it can be handed over or not, so `@N` names
 /// the same card either way.
-pub(super) fn left(
+///
+/// `irq` is the bus's MSI index; `line`, for a card with no MSI (an 8254x),
+/// the legacy line it raises (`crate::net::pci_intx_line`), which its
+/// driver waits on as a level instead.
+pub(crate) fn left(
     dev: &PCIDevice,
     mapper: &Option<Arc<dyn IoMapper>>,
     irq: Option<usize>,
+    line: Option<usize>,
     bar0: usize,
 ) -> bool {
     // Unasked, the card goes to userspace only if its driver there takes
@@ -90,13 +119,15 @@ pub(super) fn left(
         || crate::user::Wiring {
             // The MSI that `bus::pci` armed; x86 MSI numbers sit 32 below
             // their vectors, which is what the APIC takes.
-            irq: irq.map(|irq| {
-                if cfg!(target_arch = "x86_64") {
-                    irq + 32
-                } else {
-                    irq
-                }
-            }),
+            irq: irq
+                .map(|irq| {
+                    if cfg!(target_arch = "x86_64") {
+                        irq + 32
+                    } else {
+                        irq
+                    }
+                })
+                .or(line),
             // The kernel's own view of the registers, for the one thing it
             // does to the card: reset it when its driver dies.
             vaddr: mapper

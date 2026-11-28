@@ -1,6 +1,8 @@
 //! An Intel e1000e network card, driven by the network stack that runs as
 //! a process (`tools/eclipse-netstack`): the copper parts of Linux's
-//! e1000e. The 82574 (QEMU's `e1000e`) and 82583; the 82571, 82572 and
+//! e1000e. The 82574 (QEMU's `e1000e`) and 82583; the 82540EM and 82545EM
+//! of Linux's older `e1000` (QEMU's and VirtualBox's `e1000`, VMware's),
+//! whose rings are the same ([`Part::E8254x`]); the 82571, 82572 and
 //! 82573 ([`legacy`]); the 80003ES2LAN ([`es2`]); the MACs of ICH8, ICH9
 //! and ICH10 ([`ich`]); and the PCH parts, from the 82577/82578 to every
 //! I219 ([`pch`]). All but the first need their PHY brought up. Which
@@ -56,6 +58,11 @@ pub mod pch;
 pub enum Part {
     /// A discrete part: the 82574L/LA (QEMU's) and the 82583V.
     Discrete,
+    /// An 82540EM or 82545EM (Linux's `e1000`): the same legacy rings and
+    /// registers, an internal PHY that needs nothing, but none of the
+    /// 82571's additions (`IAM`, `TARC0`, `RFCTL`, `MRQC`), no MSI, and its
+    /// EEPROM read through the older `EERD`.
+    E8254x,
     /// An 82571 or 82572, copper: an IGP PHY behind `SWSM` ([`legacy`]).
     E82571,
     /// An 82573: an M88 PHY whose MDIO the firmware hands over
@@ -96,6 +103,8 @@ impl Part {
         match pci_id as u16 {
             // 82574L, 82574LA, 82583V.
             0x10d3 | 0x10f6 | 0x150c => Some(Part::Discrete),
+            // 82540EM (QEMU's and VirtualBox's e1000), 82545EM (VMware's).
+            0x100e | 0x100f => Some(Part::E8254x),
             // 82571EB copper (dual, quad, quad low profile), 82571PT quad,
             // 82572PI and EI copper. Not the fiber or SerDes ones.
             0x105e | 0x10a4 | 0x10bc | 0x10d5 | 0x107d | 0x10b9 => Some(Part::E82571),
@@ -221,6 +230,10 @@ const CTRL_EXT_RO_DIS: u32 = 1 << 17;
 const CTRL_EXT_DRV_LOAD: u32 = 1 << 28;
 const EERD_START: u32 = 1 << 0;
 const EERD_DONE: u32 = 1 << 1;
+/// An 82540's and 82545's `EERD`: done in bit 4, the word's address from
+/// bit 8 (8254x manual §13.4.4).
+const EERD_DONE_8254X: u32 = 1 << 4;
+const EERD_ADDR_SHIFT_8254X: u32 = 8;
 const RAH_AV: u32 = 1 << 31;
 
 /// Interrupt causes (`ICR`, `IMS`, `IMC`).
@@ -762,7 +775,12 @@ fn pause_us(us: u64) {
 
 /// The card's address: what the reset loaded into the first receive
 /// address, or else the EEPROM's first three words.
-fn mac_of(regs: Regs) -> [u8; 6] {
+fn mac_of(regs: Regs, part: Part) -> [u8; 6] {
+    let (shift, done) = if part == Part::E8254x {
+        (EERD_ADDR_SHIFT_8254X, EERD_DONE_8254X)
+    } else {
+        (2, EERD_DONE)
+    };
     let (low, high) = (regs.read(RAL0), regs.read(RAH0));
     let mut mac = [
         low as u8,
@@ -774,11 +792,11 @@ fn mac_of(regs: Regs) -> [u8; 6] {
     ];
     if high & RAH_AV == 0 || mac == [0; 6] {
         for word in 0..3u32 {
-            regs.write(EERD, (word << 2) | EERD_START);
+            regs.write(EERD, (word << shift) | EERD_START);
             let mut got = 0;
             for _ in 0..1000 {
                 got = regs.read(EERD);
-                if got & EERD_DONE != 0 {
+                if got & done != 0 {
                     break;
                 }
                 pause_us(10);
@@ -791,9 +809,9 @@ fn mac_of(regs: Regs) -> [u8; 6] {
     mac
 }
 
-/// Reset a discrete part (82574, 82583): interrupts masked, receive and
-/// transmit off, a MAC reset, and the link asked for.
-fn reset_discrete(regs: Regs) -> Result<(), String> {
+/// Reset a discrete part (82574, 82583, and the 8254x): interrupts masked,
+/// receive and transmit off, a MAC reset, and the link asked for.
+fn reset_discrete(regs: Regs, part: Part) -> Result<(), String> {
     regs.write(IMC, u32::MAX);
     regs.write(RCTL, 0);
     regs.write(TCTL, TCTL_PSP);
@@ -813,10 +831,13 @@ fn reset_discrete(regs: Regs) -> Result<(), String> {
     let _ = regs.read(ICR);
 
     // Interrupts are not masked by their own delivery: the card's thread
-    // reads them (`ICR`) and asks again.
-    let ext = (regs.read(CTRL_EXT) | CTRL_EXT_RO_DIS | CTRL_EXT_DRV_LOAD) & !CTRL_EXT_IAME;
-    regs.write(CTRL_EXT, ext);
-    regs.write(IAM, 0);
+    // reads them (`ICR`) and asks again. An 8254x has neither the
+    // auto-mask nor these bits of `CTRL_EXT`.
+    if part != Part::E8254x {
+        let ext = (regs.read(CTRL_EXT) | CTRL_EXT_RO_DIS | CTRL_EXT_DRV_LOAD) & !CTRL_EXT_IAME;
+        regs.write(CTRL_EXT, ext);
+        regs.write(IAM, 0);
+    }
     let ctrl = (regs.read(CTRL) & !(CTRL_FRCSPD | CTRL_FRCDPX)) | CTRL_SLU | CTRL_ASDE;
     regs.write(CTRL, ctrl);
     Ok(())
@@ -872,14 +893,14 @@ pub unsafe fn bring_up(
     } else if part == Part::Es2 {
         let report = es2::reset(&regs)?;
         println!("e1000e: {report:?}");
-        mac_of(regs)
+        mac_of(regs, part)
     } else if part.is_legacy() {
         let report = legacy::reset(&regs, part)?;
         println!("e1000e: {report:?}");
-        mac_of(regs)
+        mac_of(regs, part)
     } else {
-        reset_discrete(regs)?;
-        mac_of(regs)
+        reset_discrete(regs, part)?;
+        mac_of(regs, part)
     };
     for i in 0..128 {
         regs.write(MTA + 4 * i, 0);
@@ -908,10 +929,13 @@ pub unsafe fn bring_up(
         }
         regs.write(pch::TXDCTL1, regs.read(pch::TXDCTL));
         regs.write(pch::IOSFPC, regs.read(pch::IOSFPC) | pch::IOSFPC_COMPLIANCE);
-    } else {
+    } else if part != Part::E8254x {
+        // An 8254x keeps its reset value, as Linux's `e1000` leaves it.
         regs.write(TXDCTL, TXDCTL_VALUE);
     }
-    regs.write(TARC0, regs.read(TARC0) | 1);
+    if part != Part::E8254x {
+        regs.write(TARC0, regs.read(TARC0) | 1);
+    }
     if part == Part::Es2 {
         // An erratum (Linux `FLAG_TARC_SET_BIT_ZERO`): bit 0 of both.
         regs.write(es2::TARC1, regs.read(es2::TARC1) | 1);
@@ -934,9 +958,11 @@ pub unsafe fn bring_up(
     regs.write(RDLEN, (RX_RING * DESC) as u32);
     regs.write(RDH, 0);
     regs.write(RDT, 0);
-    let rfctl = (regs.read(RFCTL) & !RFCTL_EXTEN) | RFCTL_NFSW_DIS | RFCTL_NFSR_DIS;
-    regs.write(RFCTL, rfctl);
-    regs.write(MRQC, 0);
+    if part != Part::E8254x {
+        let rfctl = (regs.read(RFCTL) & !RFCTL_EXTEN) | RFCTL_NFSW_DIS | RFCTL_NFSR_DIS;
+        regs.write(RFCTL, rfctl);
+        regs.write(MRQC, 0);
+    }
     if part.is_pch() {
         regs.write(pch::SRRCTL, pch::SRRCTL_VALUE);
     }

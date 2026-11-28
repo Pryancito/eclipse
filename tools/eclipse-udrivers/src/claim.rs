@@ -42,6 +42,9 @@ pub const KIND_PCI: usize = 11;
 /// An NVIDIA GPU (`udriver=nvidia@N`): its window is BAR 0; the rest of
 /// it is reached through [`PciFn`].
 pub const KIND_NVIDIA: usize = 12;
+/// An AMD PCnet network card (`udriver=pcnet@N`): its window is BAR 1,
+/// the memory one: see [`crate::pcnet`].
+pub const KIND_PCNET: usize = 13;
 
 /// The rest of a PCI function this process holds, beyond the window of its
 /// claim (`ECLIPSE_DEVICE_PCI_FN`): its other memory BARs, and its

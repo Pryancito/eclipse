@@ -3988,7 +3988,7 @@ pub fn init(
 
 pub struct E1000eDriverPci;
 
-mod user_card;
+pub(crate) mod user_card;
 impl PciDriver for E1000eDriverPci {
     fn name(&self) -> &str {
         "e1000e"
@@ -4017,7 +4017,7 @@ impl PciDriver for E1000eDriverPci {
             return Err(DeviceError::IoError);
         };
 
-        if user_card::left(dev, mapper, irq, bar0_addr) {
+        if user_card::left(dev, mapper, irq, None, bar0_addr) {
             return Err(DeviceError::NotSupported);
         }
         if user_card::userspace_only(dev.id.device_id) {

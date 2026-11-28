@@ -88,8 +88,14 @@ pub const PCI: &str = "pci";
 /// process, and reaches every memory BAR and the configuration space
 /// ([`UserDevice::pci`]).
 pub const NVIDIA: &str = "nvidia";
+/// An AMD PCnet network card (QEMU's `pcnet`, VirtualBox's default): the
+/// first one is userspace's on x86_64, as the first e1000e is, when the
+/// machine has neither a virtio card nor an e1000e for the stack process
+/// and the boot does not say `unetcard=kernel`; the others only if
+/// `udriver=pcnet@N` asks. Its window is its memory BAR (BAR 1).
+pub const PCNET: &str = "pcnet";
 /// The kinds that can be reserved.
-const KINDS: [&str; 11] = [
+const KINDS: [&str; 12] = [
     VIRTIO_BLK,
     VIRTIO_NET,
     E1000E,
@@ -101,6 +107,7 @@ const KINDS: [&str; 11] = [
     HDA,
     XHCI,
     NVIDIA,
+    PCNET,
 ];
 
 /// How the device is reached.
@@ -435,6 +442,13 @@ const E1000E_TCTL: usize = 0x0400;
 const E1000E_CTRL_RST: u32 = 1 << 26;
 /// How far into its window the registers above go.
 const E1000E_RESET_SPAN: usize = E1000E_TCTL + 4;
+/// A PCnet's ports in its memory window, 16-bit mode: data, address and
+/// reset; `CSR0` reads `STOP` alone after a reset.
+const PCNET_RDP: usize = 0x10;
+const PCNET_RAP: usize = 0x12;
+const PCNET_RESET: usize = 0x14;
+const PCNET_CSR0_STOP: u16 = 1 << 2;
+const PCNET_RESET_SPAN: usize = PCNET_RESET + 2;
 /// An NVMe controller's registers (NVMe 1.4 §3.1): `CC` and `CSTS`, by
 /// byte offset, and the bit of each that enables it and says it is ready.
 const NVME_CC: usize = 0x14;
@@ -688,6 +702,22 @@ impl UserDevice {
                 unsafe { reg(E1000E_IMC).write_volatile(u32::MAX) };
                 done
             }
+            Transport::Pci if self.kind == PCNET => {
+                if self.size < PCNET_RESET_SPAN {
+                    return false;
+                }
+                let reg = |off: usize| (vaddr + off) as *mut u16;
+                // SAFETY: as above. A read of the reset port is the reset
+                // (16-bit mode, which its driver keeps): the chip comes back
+                // stopped, touching none of the memory its rings named.
+                unsafe {
+                    let _ = reg(PCNET_RESET).read_volatile();
+                    reg(PCNET_RAP).write_volatile(0);
+                }
+                // SAFETY: as above.
+                (0..RESET_READS)
+                    .any(|_| unsafe { reg(PCNET_RDP).read_volatile() } == PCNET_CSR0_STOP)
+            }
             Transport::Pci if self.kind == NVME => {
                 if self.size < NVME_CSTS + 4 {
                     return false;
@@ -907,7 +937,7 @@ static E1000E_UNASKED: AtomicBool = AtomicBool::new(false);
 pub fn e1000e_unasked(spec: Option<&str>) -> bool {
     !parse_specs(spec.unwrap_or(""))
         .iter()
-        .any(|(kind, _)| [VIRTIO_NET, E1000E].contains(kind))
+        .any(|(kind, _)| [VIRTIO_NET, E1000E, PCNET].contains(kind))
 }
 
 /// Leave the first e1000e to userspace without a word, for the network
@@ -922,7 +952,23 @@ pub fn leave_first_e1000e(spec: Option<&str>) {
             "udriver: e1000e #0, if its userspace driver takes it and there is no virtio card, is for userspace"
         );
         E1000E_UNASKED.store(true, Ordering::Release);
+        PCNET_UNASKED.store(true, Ordering::Release);
     }
+}
+
+/// Whether the first PCnet is left to userspace without the boot naming
+/// it: set with the e1000e's ([`leave_first_e1000e`]).
+static PCNET_UNASKED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the first PCnet would be left to userspace unasked.
+pub fn first_pcnet_unasked() -> bool {
+    PCNET_UNASKED.load(Ordering::Acquire)
+}
+
+/// The kernel keeps the first PCnet after all: the machine has another
+/// card for the stack process (a virtio card, or an e1000e it takes).
+pub fn keep_first_pcnet() {
+    PCNET_UNASKED.store(false, Ordering::Release);
 }
 
 /// Whether the first e1000e would be left to userspace unasked.
@@ -1377,6 +1423,7 @@ fn reserve_with(
     let wanted = unasked
         || WANTED.get().is_some_and(|w| w.contains(&(kind, index)))
         || (kind == E1000E && index == 0 && first_e1000e_unasked())
+        || (kind == PCNET && index == 0 && first_pcnet_unasked())
         // The kernel has no disk driver but for the boot disk of an aarch64
         // machine with no initrd ([`keep_boot_disk`]): a virtio disk, an
         // NVMe or an AHCI controller (`crate::pci_disks`) is userspace's or
