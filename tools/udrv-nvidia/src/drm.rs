@@ -13,7 +13,16 @@ use zcore_drivers::scheme::DrmScheme;
 pub fn serve(card: Arc<dyn DrmScheme>) -> Result<String, String> {
     let node = Node::serve_drm(&drm_remote::hello(&*card))?;
     let why = node.run_pool(WORKERS, waits, |node, req| {
-        let answer = reply(&*card, node, req);
+        let answer = if matches!(
+            req.op,
+            drm_remote::op::CONSOLE_BRINGUP
+                | drm_remote::op::CONSOLE_GR_LADDER
+                | drm_remote::op::NVKMS_LOAD
+        ) {
+            crate::stderr_log::loud(|| reply(&*card, node, req))
+        } else {
+            reply(&*card, node, req)
+        };
         if req.op == drm_remote::op::NVKMS_LOAD {
             nvkms_timers(&card);
         }

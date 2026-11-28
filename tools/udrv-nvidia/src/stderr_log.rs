@@ -252,6 +252,31 @@ pub fn check() -> ! {
     std::process::exit(0)
 }
 
+/// From here on only warnings and errors: the bring-up is done, and what
+/// the driver says at `Info` while it serves (a line or more for every
+/// present) filled the disk and took CPU, where the kernel's own driver
+/// said it to a log level that dropped it.
+pub fn quiet() {
+    if log::max_level() == LevelFilter::Info {
+        log::set_max_level(LevelFilter::Warn);
+    }
+}
+
+/// `f` with the log at `Info` again: for a console GPU's bring-up and the
+/// load of nvidia-modeset, which happen while the cards are served and are
+/// what a boot with a black monitor has to say.
+pub fn loud<T>(f: impl FnOnce() -> T) -> T {
+    let was = log::max_level();
+    if was == LevelFilter::Warn {
+        log::set_max_level(LevelFilter::Info);
+    }
+    let r = f();
+    if was == LevelFilter::Warn && log::max_level() == LevelFilter::Info {
+        log::set_max_level(LevelFilter::Warn);
+    }
+    r
+}
+
 /// The driver turns its log off for good when the console GPU stops
 /// answering (`console_quiet_latch`): in the kernel the log is drawn on
 /// that GPU's framebuffer, and the next line would take the machine with

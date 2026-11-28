@@ -199,6 +199,7 @@ fn run(only: Option<usize>) {
         drv.name(),
         cards.len()
     );
+    stderr_log::quiet();
     // `/dev/nvidiactl`, on its own thread: its escapes wait in the RM, not
     // behind the cards' calls. One for every GPU: the RM's.
     std::thread::spawn(|| {
