@@ -21,9 +21,6 @@ pub mod mii;
 pub mod pcnet32;
 /// The card of a stack that runs outside the kernel, to be looked at.
 pub mod stack_card;
-/// AMD XGMAC 10GbE (`amd-xgbe`). MMIO, so it builds everywhere; see the
-/// module docs for what it does and does not do.
-pub mod xgbe;
 pub use isomorphic_drivers::provider::Provider;
 pub use loopback::ShownLoopback;
 
