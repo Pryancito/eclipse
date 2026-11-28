@@ -1180,6 +1180,64 @@ pub fn init(
     })
 }
 
+/// The memory window of a PCnet: BAR 1, the same registers as the I/O
+/// BAR, which is what its driver in userspace reaches (a process has no
+/// ports of its own).
+const USER_WINDOW: usize = 0x20;
+
+/// Count this card among the PCnets and answer whether the boot leaves it
+/// to userspace, in which case it is recorded and the caller must not
+/// touch it. The first one goes unasked unless the machine has another
+/// card for the stack process ([`crate::net::e1000e::user_card::stack_has_another`])
+/// or the boot says `unetcard=kernel`; `udriver=pcnet@N` names any.
+fn user_left(
+    dev: &PCIDevice,
+    mapper: &Option<Arc<dyn IoMapper>>,
+    irq: Option<usize>,
+    line: Option<usize>,
+) -> bool {
+    if crate::user::first_pcnet_unasked() && crate::net::e1000e::user_card::stack_has_another() {
+        crate::user::keep_first_pcnet();
+    }
+    let window = match dev.bars[1] {
+        // The `pci` crate decodes a BAR's length two short (32 reads 30):
+        // a BAR's size is a power of two, the next one up.
+        Some(BAR::Memory(addr, len, _, _))
+            if addr != 0 && (len as usize).next_power_of_two() >= USER_WINDOW =>
+        {
+            Some(addr as usize)
+        }
+        _ => None,
+    };
+    crate::user::reserve_pci_if(
+        crate::user::PCNET,
+        window.is_some(),
+        (dev.id.vendor_id as u32) << 16 | dev.id.device_id as u32,
+        window.unwrap_or(0),
+        USER_WINDOW,
+        || {
+            let at = window.unwrap_or(0);
+            crate::user::Wiring {
+                irq: irq
+                    .map(|irq| {
+                        if cfg!(target_arch = "x86_64") {
+                            irq + 32
+                        } else {
+                            irq
+                        }
+                    })
+                    .or(line),
+                // The kernel's own view of the registers, for the reset
+                // when its driver dies: the page, and the window in it.
+                vaddr: mapper
+                    .as_ref()
+                    .and_then(|m| m.query_or_map(at & !0xfff, 0x1000))
+                    .map(|page| page + (at & 0xfff)),
+            }
+        },
+    )
+}
+
 pub struct Pcnet32DriverPci;
 
 /// Does this driver handle `(vendor, device)`?
@@ -1205,7 +1263,7 @@ impl PciDriver for Pcnet32DriverPci {
     fn init(
         &self,
         dev: &PCIDevice,
-        _mapper: &Option<Arc<dyn IoMapper>>,
+        mapper: &Option<Arc<dyn IoMapper>>,
         irq: Option<usize>,
     ) -> DeviceResult<Device> {
         // The PCnet is driven through its I/O BAR. It has no memory BAR worth
@@ -1230,13 +1288,17 @@ impl PciDriver for Pcnet32DriverPci {
             return Err(DeviceError::NotSupported);
         };
 
-        let name = crate::net::next_eth_ifname();
         // A PCnet has no MSI: it raises the legacy line of its slot, or
         // nothing tells this driver of a frame.
         let line = match irq {
             Some(_) => None,
             None => crate::net::pci_intx_line(dev.pic_interrupt_line, dev.interrupt_pin),
         };
+        if user_left(dev, mapper, irq, line) {
+            return Err(DeviceError::NotSupported);
+        }
+
+        let name = crate::net::next_eth_ifname();
         let vector = irq.map(|idx| idx + 32).or(line).unwrap_or(0);
         let io = Box::new(unsafe { IoSpace::new(base) });
         let iface = Arc::new(init(name, vector, io, 0)?);

@@ -63,6 +63,9 @@ fn kind_of(kind: &str) -> Option<(&'static str, Is)> {
         "e1000e" => ("Intel Ethernet card", |p| {
             p.vendor == 0x8086 && p.class >> 8 == 0x0200
         }),
+        "pcnet" => ("AMD PCnet network card", |p| {
+            p.vendor == 0x1022 && matches!(p.device, 0x2000 | 0x2001)
+        }),
         "virtio-blk" => ("virtio disk", |p| {
             p.vendor == 0x1af4 && matches!(p.device, 0x1001 | 0x1042)
         }),
@@ -137,6 +140,10 @@ pub fn why(device: &str, bus: &[Pci]) -> Why {
     match kind {
         "e1000e" => Why::KernelDrives(format!(
             "the kernel drives the network card itself ({}): the userspace e1000e driver does not take it, or the boot said 'unetcard=kernel'",
+            ids(&found)
+        )),
+        "pcnet" => Why::KernelDrives(format!(
+            "the kernel drives the network card itself ({}): the machine has another card for the network stack, or the boot said 'unetcard=kernel'",
             ids(&found)
         )),
         "xhci" => Why::KernelDrives(format!(

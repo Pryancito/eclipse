@@ -76,6 +76,13 @@ pub const ECLIPSE_DEVICE_PCI: usize = 11;
 /// `ECLIPSE_DEVICE_PCI_FN`.
 pub const ECLIPSE_DEVICE_NVIDIA: usize = 12;
 
+/// [`ECLIPSE_DEVICE_CLAIM`](super::ECLIPSE_DEVICE_CLAIM) kind: an AMD
+/// PCnet network card, its first left to userspace unasked as the first
+/// e1000e is. Its window is BAR 1, the memory one, the same registers as
+/// its I/O BAR ([`ECLIPSE_TRANSPORT_PCI`], word 4 its identity); its line
+/// is its slot's INTx.
+pub const ECLIPSE_DEVICE_PCNET: usize = 13;
+
 /// [`ECLIPSE_DEVICE_CLAIM`](super::ECLIPSE_DEVICE_CLAIM) transport: I/O
 /// ports. The window is `size` ports from port `offset` (words 2 and 3),
 /// which the driver reaches through `ECLIPSE_DEVICE_PORT`; there is no
@@ -456,6 +463,7 @@ pub(super) fn kind_of(number: usize) -> Option<&'static str> {
         ECLIPSE_DEVICE_XHCI => user::XHCI,
         ECLIPSE_DEVICE_PCI => user::PCI,
         ECLIPSE_DEVICE_NVIDIA => user::NVIDIA,
+        ECLIPSE_DEVICE_PCNET => user::PCNET,
         _ => return None,
     })
 }

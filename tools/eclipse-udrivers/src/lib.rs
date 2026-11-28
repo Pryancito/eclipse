@@ -29,6 +29,7 @@ pub mod lent;
 pub mod net;
 pub mod nvme;
 pub mod oss;
+pub mod pcnet;
 pub mod ps2;
 pub mod queue;
 pub mod served;

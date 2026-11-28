@@ -71,6 +71,22 @@ fn virtio_net_on_the_bus() -> bool {
         .any(|dev| dev.id.vendor_id == 0x1af4 && matches!(dev.id.device_id, 0x1000 | 0x1041))
 }
 
+/// Whether the machine has a card the stack process takes before a PCnet:
+/// a virtio one, or an e1000e its userspace driver takes and the boot
+/// leaves it.
+pub(crate) fn stack_has_another() -> bool {
+    use crate::bus::pci::{PortOpsImpl, PCI_ACCESS};
+    if virtio_net_on_the_bus() {
+        return true;
+    }
+    if !crate::user::first_e1000e_unasked() {
+        return false;
+    }
+    // SAFETY: the configuration space the bus's own scan reads.
+    unsafe { pci::scan_bus(&PortOpsImpl, PCI_ACCESS) }
+        .any(|dev| dev.id.vendor_id == 0x8086 && user_driver_takes(dev.id.device_id))
+}
+
 /// Count this card among the e1000e's and answer whether the boot leaves
 /// it to userspace, in which case it is recorded and the caller must not
 /// touch it. Counted whether it can be handed over or not, so `@N` names
