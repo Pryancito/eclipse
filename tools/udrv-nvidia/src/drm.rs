@@ -12,7 +12,7 @@ use zcore_drivers::scheme::DrmScheme;
 /// why; `Err` when it could not be served at all.
 pub fn serve(card: Arc<dyn DrmScheme>) -> Result<String, String> {
     let node = Node::serve_drm(&drm_remote::hello(&*card))?;
-    let why = node.run_with(&Mutex::new(()), |_, node, req| {
+    let why = node.run_pool(WORKERS, waits, |node, req| {
         let answer = reply(&*card, node, req);
         if req.op == drm_remote::op::NVKMS_LOAD {
             nvkms_timers(&card);
@@ -21,6 +21,32 @@ pub fn serve(card: Arc<dyn DrmScheme>) -> Result<String, String> {
         (req.reqid != NO_REPLY).then_some(answer)
     });
     Ok(format!("{why}"))
+}
+
+/// The threads a card's requests that wait are answered on: as many as
+/// programs submitting to it at once, near enough. The kernel has 16 in
+/// flight at most.
+const WORKERS: usize = 4;
+
+/// Whether request `req` may wait in the driver, and goes to a thread of
+/// its own ([`Node::run_pool`]): a submission and a bind, which wait for
+/// the fences they are given; a wait for the buffer to be idle; a wait
+/// for the vertical blank. The rest answer at once, and a close or a
+/// process gone must stay in the FIFO's order.
+fn waits(req: &Msg) -> bool {
+    const DRM_TYPE: u64 = 0x64;
+    const WAIT_VBLANK_NR: u64 = 0x3a;
+    const NOUVEAU_GEM_CPU_PREP: u64 = 0x40 + 0x04;
+    const NOUVEAU_VM_BIND: u64 = 0x40 + 0x11;
+    const NOUVEAU_EXEC: u64 = 0x40 + 0x12;
+    match req.op {
+        drm_remote::op::WAIT_VBLANK => true,
+        drm_remote::op::IOCTL if (req.a >> 8) & 0xff == DRM_TYPE => matches!(
+            req.a & 0xff,
+            WAIT_VBLANK_NR | NOUVEAU_GEM_CPU_PREP | NOUVEAU_VM_BIND | NOUVEAU_EXEC
+        ),
+        _ => false,
+    }
 }
 
 /// The `reqid` of a message the kernel waits on no answer for
