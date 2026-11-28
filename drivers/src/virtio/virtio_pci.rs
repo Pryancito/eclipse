@@ -1,6 +1,5 @@
 use crate::builder::IoMapper;
 use crate::bus::pci_drivers::PciDriver;
-use crate::bus::resolve_window;
 use crate::{Device, DeviceError, DeviceResult};
 use alloc::sync::Arc;
 use pci::{PCIDevice, BAR};
@@ -199,16 +198,13 @@ pub fn cap_window(
     Some((addr, bar_len, cap.offset as usize))
 }
 
-pub struct VirtIoPciDriver;
-
 /// Leaves a virtio block disk or network card on PCI to a userspace driver
 /// when the command line asks for it (`udriver=virtio-blk@N`,
 /// `udriver=virtio-net@N`, see [`crate::user`]).
 ///
 /// It never drives anything: it counts the disk, records it when it is the
-/// one asked for, and declines it either way. [`VirtIoPciDriver`] is not in
-/// the PCI registry, so a virtio disk on PCI has never had a kernel driver,
-/// and declining keeps it that way.
+/// one asked for, and declines it either way: the kernel has no driver for a
+/// virtio device on PCI.
 pub struct UserVirtioBlkPci;
 
 impl PciDriver for UserVirtioBlkPci {
@@ -327,120 +323,6 @@ fn user_pci_window(
             notify_multiplier: caps.notify_multiplier,
         },
     ))
-}
-
-impl PciDriver for VirtIoPciDriver {
-    fn name(&self) -> &str {
-        "virtio-pci"
-    }
-
-    fn matched(&self, vendor_id: u16, _device_id: u16) -> bool {
-        vendor_id == 0x1af4
-    }
-
-    fn init(
-        &self,
-        dev: &PCIDevice,
-        mapper: &Option<Arc<dyn IoMapper>>,
-        _irq: Option<usize>,
-    ) -> DeviceResult<Device> {
-        let device_id = dev.id.device_id;
-
-        warn!("VirtIO device {:x} found!", device_id);
-
-        #[cfg(feature = "virtio")]
-        {
-            use crate::bus::pci::{PortOpsImpl, PCI_ACCESS};
-            let ops = &PortOpsImpl;
-            let am = PCI_ACCESS;
-
-            let caps = scan_virtio_caps(
-                |off| unsafe { am.read8(ops, dev.loc, off) },
-                |off| unsafe { am.read32(ops, dev.loc, off) },
-            );
-
-            let resolve = |pa: usize, len: usize, off: usize| -> usize {
-                resolve_window(mapper, pa, len, off)
-            };
-
-            let window = |cap: Option<CapWindow>, min_len: u32| -> usize {
-                cap.and_then(|c| cap_window(&dev.bars, c, min_len))
-                    .map(|(pa, len, off)| resolve(pa, len, off))
-                    .unwrap_or(0)
-            };
-
-            if let Some((addr, bar_len, offset)) = caps
-                .common
-                .and_then(|c| cap_window(&dev.bars, c, COMMON_CFG_LEN))
-            {
-                let common_vaddr = resolve(addr, bar_len, offset);
-                let device_vaddr = window(caps.device, DEVICE_CFG_MIN_LEN);
-                let notify_vaddr = window(caps.notify, NOTIFY_CFG_MIN_LEN);
-
-                let (fb_vaddr, fb_size) =
-                    if let Some(BAR::Memory(fb_addr, fb_len, _, _)) = dev.bars[0] {
-                        (
-                            resolve(fb_addr as usize, fb_len as usize, 0),
-                            fb_len as usize,
-                        )
-                    } else {
-                        (0, 0)
-                    };
-
-                if device_id == 0x1050 {
-                    match crate::virtio::VirtIoGpu::new_modern(
-                        common_vaddr,
-                        device_vaddr,
-                        notify_vaddr,
-                        fb_vaddr,
-                        fb_size,
-                    ) {
-                        Ok(gpu) => {
-                            warn!("VirtIO Modern GPU initialized successfully!");
-                            return Ok(Device::Drm(Arc::new(gpu)));
-                        }
-                        Err(e) => warn!("VirtIO Modern GPU init failed: {:?}", e),
-                    }
-                }
-            }
-
-            // Fallback to legacy if no modern caps found or failed
-            if let Some(BAR::Memory(addr, len, _, _)) = dev.bars[0] {
-                let header_len = core::mem::size_of::<crate::virtio::VirtIOHeader>();
-                if (len as usize) < header_len {
-                    warn!(
-                        "[virtio-pci] BAR0 is {:#x} bytes, short of the {:#x} a legacy header needs",
-                        len, header_len
-                    );
-                    return Err(DeviceError::NotSupported);
-                }
-                let vaddr = resolve(addr as usize, len as usize, 0);
-                let header = unsafe { &mut *(vaddr as *mut crate::virtio::VirtIOHeader) };
-
-                match device_id {
-                    0x1050 => {
-                        if let Ok(gpu) = crate::virtio::VirtIoGpu::new(header) {
-                            return Ok(Device::Drm(Arc::new(gpu)));
-                        }
-                    }
-                    0x1003 | 0x1043 => {
-                        if let Ok(console) = crate::virtio::VirtIoConsole::new(header) {
-                            return Ok(Device::Uart(Arc::new(console)));
-                        }
-                    }
-                    _ => {
-                        warn!("VirtIO legacy device {:x} is not yet supported", device_id);
-                    }
-                }
-            }
-
-            Err(DeviceError::NotSupported)
-        }
-        #[cfg(not(feature = "virtio"))]
-        {
-            Err(DeviceError::NotSupported)
-        }
-    }
 }
 
 #[cfg(test)]
