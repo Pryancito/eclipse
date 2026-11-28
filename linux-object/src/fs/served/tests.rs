@@ -1006,7 +1006,9 @@ fn a_read_only_mount_is_asked_for_no_change() {
 fn a_sync_is_the_servers_to_do_and_a_dead_server_has_nothing_to_sync() {
     let mount = Mount::new();
     let readme = mount.root().find("Readme.TXT").unwrap();
+    readme.write_at(0, b"x").unwrap();
     readme.sync_all().unwrap();
+    readme.write_at(0, b"y").unwrap();
     mount.fs.sync().unwrap();
     assert_eq!(mount.asked(OP_SYNC), 2);
     let fs = mount.fs.clone();
@@ -1402,7 +1404,7 @@ fn the_server_is_asked_with_the_open_files_lock_let_go() {
     *WATCHED.lock().unwrap() = None;
 
     assert!(mount.asked(OP_WRITE) >= 3 && mount.asked(OP_LIST) >= 2);
-    assert!(mount.asked(OP_SYNC) >= 2);
+    assert!(mount.asked(OP_SYNC) >= 1);
     assert_eq!(ANSWERED_UNDER_THE_LOCK.load(Ordering::SeqCst), 0);
 }
 
@@ -1506,4 +1508,143 @@ fn a_hidden_file_an_earlier_mount_left_is_removed() {
     assert!(Mount::names_from(&root, 2).iter().all(|n| *n != stale));
     root.create("other", FileType::File, 0o600).unwrap();
     assert_eq!(mount.on_server(&stale), None);
+}
+
+/// How many syncs the server did for a `fsync` of `inode`.
+fn syncs_for(mount: &Mount, inode: &Arc<dyn INode>) -> usize {
+    let before = mount.asked(OP_SYNC);
+    inode.sync_all().unwrap();
+    mount.asked(OP_SYNC) - before
+}
+
+/// Whether everything the server was told of `inode` is on the device.
+fn synced(mount: &Mount, inode: &Arc<dyn INode>) -> bool {
+    let served = inode.as_any_ref().downcast_ref::<ServedINode>().unwrap();
+    mount.fs.is_synced(&served.node)
+}
+
+#[test]
+fn a_file_not_changed_since_the_last_sync_asks_for_none() {
+    let mount = Mount::new();
+    let readme = mount.root().find("Readme.TXT").unwrap();
+    assert_eq!(syncs_for(&mount, &readme), 0);
+    mount.fs.sync().unwrap();
+    assert_eq!(mount.asked(OP_SYNC), 0);
+    readme.write_at(0, b"x").unwrap();
+    assert_eq!(syncs_for(&mount, &readme), 1);
+    assert_eq!(syncs_for(&mount, &readme), 0);
+    readme.sync_data().unwrap();
+    mount.fs.sync().unwrap();
+    assert_eq!(mount.asked(OP_SYNC), 1);
+    // A read is no change.
+    let mut buf = [0u8; 4];
+    readme.read_at(0, &mut buf).unwrap();
+    assert_eq!(syncs_for(&mount, &readme), 0);
+}
+
+#[test]
+fn another_file_being_written_does_not_make_this_ones_fsync_a_sync() {
+    let mount = Mount::new();
+    let root = mount.root();
+    let readme = root.find("Readme.TXT").unwrap();
+    let big = root.find("big.bin").unwrap();
+    readme.write_at(0, b"x").unwrap();
+    big.write_at(0, b"y").unwrap();
+    // One sync has both.
+    assert_eq!(syncs_for(&mount, &readme), 1);
+    assert_eq!(syncs_for(&mount, &big), 0);
+    big.write_at(1, b"y").unwrap();
+    assert_eq!(syncs_for(&mount, &readme), 0);
+    assert_eq!(syncs_for(&mount, &big), 1);
+}
+
+#[test]
+fn every_change_makes_what_it_changed_sync_again_and_nothing_else() {
+    let mount = Mount::new();
+    let root = mount.root();
+    let docs = root.find("docs").unwrap();
+    let readme = root.find("Readme.TXT").unwrap();
+    let big = root.find("big.bin").unwrap();
+    let all = || [&root, &docs, &readme, &big].map(|i| synced(&mount, i));
+    let sync = || {
+        mount.fs.sync().unwrap();
+        assert_eq!(all(), [true; 4]);
+    };
+    assert_eq!(all(), [true; 4]);
+
+    readme.resize(3).unwrap();
+    assert_eq!(all(), [true, true, false, true]);
+    sync();
+
+    let mut meta = readme.metadata().unwrap();
+    meta.mtime.sec += 100;
+    readme.set_metadata(&meta).unwrap();
+    assert_eq!(all(), [true, true, false, true]);
+    sync();
+
+    let made = docs.create("made", FileType::File, 0o644).unwrap();
+    assert_eq!(all(), [true, false, true, true]);
+    assert!(!synced(&mount, &made));
+    sync();
+    assert!(synced(&mount, &made));
+
+    docs.unlink("made").unwrap();
+    assert_eq!(all(), [true, false, true, true]);
+    sync();
+
+    root.move_("Readme.TXT", &docs, "moved").unwrap();
+    assert_eq!(all(), [false, false, false, true]);
+    sync();
+    assert_eq!(mount.asked(OP_SYNC), 5);
+}
+
+#[test]
+fn a_file_a_new_node_stands_for_is_synced_again() {
+    let mount = Mount::new();
+    let root = mount.root();
+    let docs = root.find("docs").unwrap();
+    let file = docs.find("file-007").unwrap();
+    file.write_at(0, b"x").unwrap();
+    // What was listed is forgotten: the next look makes another node of
+    // the same file, which has the write too.
+    mount.fs.dirs.lock().listed.clear();
+    let again = docs.find("file-007").unwrap();
+    assert_eq!(syncs_for(&mount, &again), 1);
+    // A node made when nothing was waiting is synced already.
+    mount.fs.dirs.lock().listed.clear();
+    let third = docs.find("file-007").unwrap();
+    assert_eq!(syncs_for(&mount, &third), 0);
+    // A change through a node that is gone may be any node's.
+    mount.fs.dirs.lock().listed.clear();
+    root.find("docs").unwrap();
+    let served = file.as_any_ref().downcast_ref::<ServedINode>().unwrap();
+    served.node.gone.store(true, Ordering::Release);
+    mount.fs.dirtied(&served.node);
+    assert_eq!(syncs_for(&mount, &third), 1);
+}
+
+/// Every request answered as [`serve`] does, but a sync, which fails.
+fn serve_failing_sync(
+    tree: &mut Tree,
+    op: u32,
+    names: &str,
+    a: u64,
+    b: usize,
+    data: &[u8],
+) -> (i64, u64, Vec<u8>) {
+    match op {
+        OP_SYNC => (-5, 0, Vec::new()),
+        _ => serve(tree, op, names, a, b, data),
+    }
+}
+
+#[test]
+fn a_sync_that_failed_is_asked_for_again() {
+    let mount = Mount::answering(serve_failing_sync);
+    let readme = mount.root().find("Readme.TXT").unwrap();
+    readme.write_at(0, b"x").unwrap();
+    assert!(readme.sync_all().is_err());
+    assert!(readme.sync_all().is_err());
+    assert!(mount.fs.sync().is_err());
+    assert_eq!(mount.asked(OP_SYNC), 3);
 }

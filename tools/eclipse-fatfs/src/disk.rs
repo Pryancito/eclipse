@@ -389,6 +389,11 @@ pub struct Disk<B> {
     /// How many times the device was read, and written.
     pub device_reads: u64,
     pub device_writes: u64,
+    /// [`device_writes`](Self::device_writes) when the device last said
+    /// what was written is on its medium: a flush with nothing written
+    /// since asks it nothing. Unknown for a new `Disk`, whose device may
+    /// have what a `Disk` before it wrote.
+    synced_writes: Option<u64>,
 }
 
 fn read_fully<B: Blocks>(blocks: &B, mut at: u64, mut buf: &mut [u8]) -> io::Result<()> {
@@ -485,6 +490,7 @@ impl<B: Blocks> Disk<B> {
             direct_min: DIRECT_MIN,
             device_reads: 0,
             device_writes: 0,
+            synced_writes: None,
         };
         // A group the last `Disk` was making: its sectors go back to what
         // they were, which changes nothing where it was done before.
@@ -740,7 +746,12 @@ impl<B: Blocks> Disk<B> {
             }
             at = next;
         }
-        self.blocks.sync()
+        if self.synced_writes == Some(self.device_writes) {
+            return Ok(());
+        }
+        self.blocks.sync()?;
+        self.synced_writes = Some(self.device_writes);
+        Ok(())
     }
 
     /// The place of the chunk `index` with the sectors `needed` of it held,
@@ -1025,6 +1036,48 @@ mod tests {
         }
         out.truncate(done);
         out
+    }
+
+    /// A device that counts how many times it was asked to sync.
+    struct Counting(Vec<u8>, usize);
+
+    impl Blocks for Counting {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read_at(offset, buf)
+        }
+
+        fn write_at(&mut self, offset: u64, buf: &[u8]) -> io::Result<usize> {
+            self.0.write_at(offset, buf)
+        }
+
+        fn sync(&mut self) -> io::Result<()> {
+            self.1 += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_flush_with_nothing_written_since_the_last_asks_the_device_nothing() {
+        let dev = device(4 * CHUNK);
+        let len = dev.len() as u64;
+        let mut disk = Disk::new(Counting(dev, 0), len);
+        // A new disk does not know what the one before it left unsynced.
+        disk.flush().unwrap();
+        assert_eq!(disk.blocks.1, 1);
+        disk.flush().unwrap();
+        assert_eq!(disk.blocks.1, 1);
+        disk.write_all_at(100, b"changed").unwrap();
+        disk.flush().unwrap();
+        assert_eq!(disk.blocks.1, 2);
+        disk.flush().unwrap();
+        assert_eq!(disk.blocks.1, 2);
+        assert_eq!(&disk.blocks.0[100..107], b"changed");
+        // A chunk let go writes the device too, which the next flush syncs.
+        disk.write_all_at(CHUNK as u64 + 5, b"x").unwrap();
+        let place = disk.place_of[&1];
+        disk.write_out(place).unwrap();
+        disk.flush().unwrap();
+        assert_eq!(disk.blocks.1, 3);
     }
 
     #[test]

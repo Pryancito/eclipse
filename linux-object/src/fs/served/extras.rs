@@ -142,11 +142,13 @@ impl ServedINode {
             data.extend_from_slice(&word.to_le_bytes());
         }
         data.extend_from_slice(buf);
+        // It may change any file it names, or none.
         let answer = self
             .fs
             .ask_errno(OP_IOCTL, names, 0, data.len() as u32, &data)
-            .0
-            .map_err(lx)?;
+            .0;
+        self.fs.dirtied_any();
+        let answer = answer.map_err(lx)?;
         let back = answer.len.min(buf.len());
         answer.data(0, &mut buf[..back])?;
         // An argument wiped of a raw key: the window is wiped of it too.
@@ -357,6 +359,8 @@ pub(crate) fn xattr(
             | ((flags & 0xff) as u64) << 8
             | (facts as u64 & 0xffff) << 16
             | (euid as u64) << 32;
+        let _dirtying = matches!(req, XattrRequest::Set { .. } | XattrRequest::Remove(_))
+            .then(|| Dirtying(&served.fs, &served.node));
         let answer = served
             .fs
             .ask_errno(OP_XATTR, &names, a, value.len() as u32, value)
@@ -383,6 +387,7 @@ pub(crate) fn fallocate(file: &File, mode: u32, offset: u64, len: u64) -> Option
         }
         let path = served.node.live_path()?;
         {
+            let _dirtying = Dirtying(&served.fs, &served.node);
             let _changing = Changing::new(&served.node);
             served
                 .fs
