@@ -65,6 +65,13 @@ fn fail(what: String) -> ! {
 
 fn main() {
     stderr_log::install();
+    // The driver's locks and the RM's spin, as they must in the kernel,
+    // where whoever holds one keeps its CPU. Here a holder can be
+    // preempted, and a waiter that only spins burns its slice while the
+    // holder cannot run: with a GPU's card, the RM and its interrupt on
+    // threads of their own, frames went at a sixth of the kernel's speed
+    // with this process on all its CPU. A wait gives the CPU back instead.
+    lock::set_relax(std::thread::yield_now);
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("check") => {

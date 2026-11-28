@@ -105,7 +105,24 @@ cfg_if::cfg_if! {
         // `::spin` — the external crate, not this crate's `spin` module, which
         // a `cargo test` build declares at crate root (see KERNEL_LOCKS_ON_HOST).
         pub use ::spin::*;
-        pub use ::spin::{Mutex as UnfairMutex, MutexGuard as UnfairMutexGuard};
+
+        mod yielding;
+        pub use yielding::{set_relax, Relax};
+
+        /// A hosted lock: `spin`'s, waiting as [`Relax`] says. In a process
+        /// a holder can lose its CPU, which a kernel lock's holder (with
+        /// interrupts off) never does, and a waiter that only spins then
+        /// burns its slice for nothing: one that yields gives it to the
+        /// holder. Not a ticket lock: a waiter whose turn it is would hold
+        /// every other back for as long as it is off its CPU.
+        pub type Mutex<T> = ::spin::mutex::SpinMutex<T, Relax>;
+        pub type MutexGuard<'a, T> = ::spin::mutex::SpinMutexGuard<'a, T>;
+        pub type UnfairMutex<T> = Mutex<T>;
+        pub type UnfairMutexGuard<'a, T> = MutexGuard<'a, T>;
+        pub type RwLock<T> = ::spin::rwlock::RwLock<T, Relax>;
+        pub type RwLockWriteGuard<'a, T> = ::spin::rwlock::RwLockWriteGuard<'a, T, Relax>;
+        pub type RwLockUpgradableGuard<'a, T> =
+            ::spin::rwlock::RwLockUpgradableGuard<'a, T, Relax>;
 
         /// Hosted (libos) no-op twin of the bare-metal stuck-lock reporter.
         /// The preemptive executor's diagnostics call it unconditionally, and
@@ -126,9 +143,13 @@ cfg_if::cfg_if! {
         /// Hosted no-op: no IRQs-off spins, so nothing to pump.
         pub fn set_spin_pump(_f: fn()) {}
 
-        /// Hosted no-op twin of the spin-loop pump. There is no interrupts-off
-        /// spin and no TLB-shootdown queue on a hosted target.
-        pub fn pump() {}
+        /// Hosted twin of the spin-loop pump: no interrupts-off spin and no
+        /// TLB-shootdown queue here, so what a spin does now and then is let
+        /// the CPU go, as [`set_relax`] says (the RM's own spinlocks call
+        /// this every few hundred turns).
+        pub fn pump() {
+            yielding::relax();
+        }
 
         /// Hosted twin of the bare-metal lock-nesting depth. There is no
         /// `push_off` bookkeeping on a hosted target, so report 0 ("no kernel
