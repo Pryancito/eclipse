@@ -221,6 +221,31 @@ impl Task {
         self.id
     }
 
+    /// The same task for another CPU's queue: its future, priority, mask
+    /// and `finish` (which every waker of it shares, so a waker of the old
+    /// slot still knows when it is over). `self` keeps a future that is
+    /// never ready. `None` when the future is being polled.
+    fn moved_out(&self) -> Option<Task> {
+        let mut future = self.future.try_lock()?;
+        let future = core::mem::replace(
+            &mut *future,
+            Box::pin(core::future::pending::<()>()) as Pin<Box<dyn Future<Output = ()> + Send>>,
+        );
+        let inner = crate::diag::diag_lock(&self.inner);
+        Some(Task {
+            id: self.id,
+            future: Mutex::new(future),
+            inner: Mutex::new(TaskInner {
+                priority: inner.priority,
+                state: TaskState::RUNNABLE,
+                intr_enable: inner.intr_enable,
+            }),
+            finish: self.finish.clone(),
+            affinity: self.affinity.clone(),
+            waker: spin::Once::new(),
+        })
+    }
+
     /// Deja el cerrojo del futuro tomado y sin dueño, que es el estado exacto
     /// que deja un panico dentro de [`Task::poll`].
     ///
@@ -286,10 +311,14 @@ impl FutureCollection {
         future: F,
         affinity: Option<Arc<AtomicU64>>,
     ) -> Key {
-        let affine = affinity.is_some();
-        let key = self
-            .slab
-            .insert(Arc::new(Task::new(future, self.priority, affinity)));
+        self.insert_task(Task::new(future, self.priority, affinity))
+    }
+
+    /// [`insert`](Self::insert) of a task that is made already: one that
+    /// moves here from another CPU's queue. It is runnable, as a new task is.
+    fn insert_task(&mut self, task: Task) -> Key {
+        let affine = task.affinity.is_some();
+        let key = self.slab.insert(Arc::new(task));
         if affine {
             self.affine += 1;
         }
@@ -317,6 +346,21 @@ impl FutureCollection {
         task.waker.call_once(|| waker);
         // self.vec.push_back(key);
         key
+    }
+
+    /// Let go of the slot of a task that moved to another CPU's queue,
+    /// without finishing it (see [`WakerRef::clear_slot`]).
+    fn release(&mut self, key: Key) -> bool {
+        let slab_key = unmask_priority(key);
+        let Some(task) = self.slab.get(slab_key) else {
+            return false;
+        };
+        task.waker().clear_slot();
+        if task.affinity.is_some() {
+            self.affine = self.affine.saturating_sub(1);
+        }
+        self.slab.remove(slab_key);
+        true
     }
 
     pub fn remove(&mut self, key: Key) -> bool {
@@ -496,6 +540,51 @@ impl TaskCollection {
         if inner.remove(unmask_priority(key)) {
             self.task_num.fetch_sub(1, Ordering::Relaxed);
         }
+    }
+
+    /// Move `task`, at `key` on this queue, to the queue `to`, for good: a
+    /// task pinned away from the CPU it was born on is woken on a CPU that
+    /// may not run it and forwarded every time, which costs each wake a
+    /// rescue across CPUs (see `runtime::kick_for_affinity`).
+    ///
+    /// The caller has the task checked out (it just polled it), so its slot
+    /// is still its own. `None`, and nothing changed, when this queue or the
+    /// task's future is busy: the task stays, and may move next time. The
+    /// task is put on `to` runnable, so a wake that landed on the slot it
+    /// left before the move is not lost: it is polled once more.
+    ///
+    /// Only `try_lock` here, which is what a thief may take on a victim; the
+    /// queue `to` is the caller's own, and nobody holding it waits for ours.
+    pub(crate) fn move_task(
+        &self,
+        key: Key,
+        task: &Arc<Task>,
+        waker: &Arc<WakerRef>,
+        to: &TaskCollection,
+    ) -> Option<Arc<WakerRef>> {
+        let (priority, _page_idx, _subpage_idx) = unpack_key(key);
+        let mut queue = self.queue(priority)?.try_lock()?;
+        let slab_key = unmask_priority(key);
+        if !queue
+            .slab
+            .get(slab_key)
+            .is_some_and(|t| Arc::ptr_eq(t, task))
+        {
+            return None;
+        }
+        let moved = task.moved_out()?;
+        let new_waker = {
+            let mut here = to.lock_queue(priority);
+            let new_key = here.insert_task(moved);
+            to.task_num.fetch_add(1, Ordering::Relaxed);
+            let task = here.slab.get(new_key).expect("the task just put there");
+            task.waker().clone()
+        };
+        waker.forward_to(new_waker.clone());
+        if queue.release(slab_key) {
+            self.task_num.fetch_sub(1, Ordering::Relaxed);
+        }
+        Some(new_waker)
     }
 
     fn priority_add_task<F: Future<Output = ()> + 'static + Send>(
@@ -4020,5 +4109,168 @@ mod collection_tests {
             let tc = queue_of(1024);
             b.iter(|| tc.debug_pending());
         }
+    }
+}
+
+/// A task pinned away from the queue it was born on moves to the queue of the
+/// CPU that ran it: `TaskCollection::move_task` and the waker it leaves behind.
+#[cfg(all(test, target_arch = "x86_64"))]
+mod move_tests {
+    use super::*;
+    use alloc::sync::Arc;
+    use core::sync::atomic::AtomicUsize;
+
+    /// A future that counts its polls and is over once `done` is set.
+    struct Counted {
+        polls: Arc<AtomicUsize>,
+        done: Arc<AtomicBool>,
+    }
+
+    impl Future for Counted {
+        type Output = ();
+        fn poll(self: Pin<&mut Self>, _: &mut Context) -> Poll<()> {
+            self.polls.fetch_add(1, Ordering::SeqCst);
+            if self.done.load(Ordering::SeqCst) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    fn poll(task: &Task, waker: &Arc<WakerRef>) -> Poll<()> {
+        let waker = woke::waker_ref(waker);
+        task.poll(&mut Context::from_waker(&waker))
+    }
+
+    /// The CPU the task is born on, and the one it is pinned to: ids no other
+    /// test builds a collection for, so the per-CPU marks are ours.
+    const BORN: u8 = 6;
+    const PINNED: u8 = 7;
+
+    struct Setup {
+        born: Arc<TaskCollection>,
+        pinned: Arc<TaskCollection>,
+        polls: Arc<AtomicUsize>,
+        done: Arc<AtomicBool>,
+        previous_cpu: u8,
+        ready: u64,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Setup {
+        /// A task pinned to `PINNED` on `BORN`'s queue, as `PINNED` would
+        /// see it: its waker kicks nobody real.
+        fn new() -> Self {
+            let lock = crate::runtime::resched_test_lock();
+            crate::runtime::set_resched_ipi_sender(|_| {});
+            let ready = crate::runtime::set_executor_ready_mask_for_test(1 << BORN | 1 << PINNED);
+            let previous_cpu = crate::arch::set_cpu_id_for_test(PINNED as _);
+            let born = TaskCollection::new(BORN);
+            let polls = Arc::new(AtomicUsize::new(0));
+            let done = Arc::new(AtomicBool::new(false));
+            born.add_task(
+                Counted {
+                    polls: polls.clone(),
+                    done: done.clone(),
+                },
+                Some(Arc::new(AtomicU64::new(1 << PINNED))),
+            );
+            Setup {
+                born,
+                pinned: TaskCollection::new(PINNED),
+                polls,
+                done,
+                previous_cpu,
+                ready,
+                _lock: lock,
+            }
+        }
+    }
+
+    impl Drop for Setup {
+        fn drop(&mut self) {
+            crate::runtime::clear_need_resched(BORN as usize);
+            crate::runtime::clear_need_resched(PINNED as usize);
+            crate::runtime::set_executor_ready_mask_for_test(self.ready);
+            crate::arch::set_cpu_id_for_test(self.previous_cpu);
+        }
+    }
+
+    #[test]
+    fn a_task_pinned_away_from_its_queue_moves_to_the_cpu_that_ran_it() {
+        let s = Setup::new();
+        let (key, task, old) = s.born.try_take_task().unwrap();
+        assert_eq!(old.forbidding_owner(), Some(1 << PINNED));
+        assert_eq!(poll(&task, &old), Poll::Pending);
+        let new = s.born.move_task(key, &task, &old, &s.pinned).unwrap();
+        assert!(old.has_moved());
+        assert_eq!(new.owner_cpu(), PINNED as usize);
+        assert_eq!(new.forbidding_owner(), None);
+        assert_eq!((s.born.task_num(), s.pinned.task_num()), (0, 1));
+        assert!(s.born.try_take_task().is_none());
+        assert!(!s.born.has_ready());
+        // Runnable where it is now, and it is the same future.
+        let (_, moved, waker) = s.pinned.take_task().unwrap();
+        assert!(Arc::ptr_eq(&waker, &new));
+        assert_eq!(moved.id(), task.id());
+        assert_eq!(poll(&moved, &waker), Poll::Pending);
+        assert_eq!(s.polls.load(Ordering::SeqCst), 2);
+        // The task it left behind is inert: never ready, never runs it.
+        assert_eq!(poll(&task, &old), Poll::Pending);
+        assert_eq!(s.polls.load(Ordering::SeqCst), 2);
+        waker.mark_borrowed(false);
+        assert!(s.pinned.take_task().is_none());
+    }
+
+    #[test]
+    fn a_waker_kept_from_before_the_move_wakes_the_task_where_it_is() {
+        let s = Setup::new();
+        let (key, task, old) = s.born.try_take_task().unwrap();
+        // What a wait queue keeps: a copy of the waker, as `Waker::clone`.
+        let kept = Arc::new((*old).clone());
+        let _ = poll(&task, &old);
+        let new = s.born.move_task(key, &task, &old, &s.pinned).unwrap();
+        let (_, moved, waker) = s.pinned.take_task().unwrap();
+        let _ = poll(&moved, &waker);
+        waker.mark_borrowed(false);
+        assert!(s.pinned.take_task().is_none());
+        // A borrow given back through the old copy changes nothing: its slot
+        // may be another task's by now.
+        kept.mark_borrowed(false);
+        kept.wake_by_ref();
+        assert!(!s.born.has_ready());
+        assert!(new.waiting_for_cpu() && kept.waiting_for_cpu());
+        let (_, again, waker) = s.pinned.take_task().unwrap();
+        assert!(Arc::ptr_eq(&again, &moved));
+        // Over: the old copy knows, as every waker of the task does.
+        s.done.store(true, Ordering::SeqCst);
+        assert_eq!(poll(&again, &waker), Poll::Ready(()));
+        waker.drop_by_ref();
+        kept.wake_by_ref();
+        assert!(!kept.waiting_for_cpu());
+        assert!(s.pinned.take_task().is_none());
+        assert_eq!(s.pinned.task_num(), 0, "the finished task is reaped");
+    }
+
+    #[test]
+    fn a_busy_queue_keeps_its_task_and_nothing_changes() {
+        let s = Setup::new();
+        let (key, task, old) = s.born.try_take_task().unwrap();
+        let _ = poll(&task, &old);
+        {
+            let _held = s.born.get_mut_inner(DEFAULT_PRIORITY);
+            assert!(s.born.move_task(key, &task, &old, &s.pinned).is_none());
+        }
+        assert!(!old.has_moved());
+        assert_eq!((s.born.task_num(), s.pinned.task_num()), (1, 0));
+        // Its future is where it was.
+        assert_eq!(poll(&task, &old), Poll::Pending);
+        assert_eq!(s.polls.load(Ordering::SeqCst), 2);
+        old.mark_borrowed(false);
+        // And a slot that is not this task's is not moved either.
+        let other = Arc::new(Task::new(core::future::pending::<()>(), 0, None));
+        assert!(s.born.move_task(key, &other, &old, &s.pinned).is_none());
+        assert_eq!(s.born.task_num(), 1);
     }
 }

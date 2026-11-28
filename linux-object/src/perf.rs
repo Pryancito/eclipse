@@ -955,11 +955,12 @@ pub fn kernel_report() -> String {
         let _ = writeln!(
             out,
             "sched rescue: {} kicks sent, {} taken by a pass, {} taken with nothing rescued, \
-             {} idle backlog kicks",
+             {} idle backlog kicks, {} tasks moved to a CPU they may run on",
             kicks,
             taken,
             empty,
-            kernel_hal::kstats::sched_idle_backlog_kicks()
+            kernel_hal::kstats::sched_idle_backlog_kicks(),
+            kernel_hal::kstats::sched_tasks_moved()
         );
         let (sync_taken, sync_missed, handoffs) = kernel_hal::kstats::sched_sync_wake_stats();
         let _ = writeln!(

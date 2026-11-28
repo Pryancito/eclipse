@@ -445,6 +445,18 @@ pub fn sched_rescue_kick_stats() -> (u64, u64, u64) {
     (0, 0, 0)
 }
 
+/// Tasks moved for good to the queue of a CPU their mask allows (pinned
+/// after they were born on another).
+#[cfg(target_os = "none")]
+pub fn sched_tasks_moved() -> u64 {
+    executor::sched_tasks_moved()
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn sched_tasks_moved() -> u64 {
+    0
+}
+
 /// IPIs sent to an idle CPU because the sender had a backlog it could take.
 #[cfg(target_os = "none")]
 pub fn sched_idle_backlog_kicks() -> u64 {
