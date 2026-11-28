@@ -315,11 +315,15 @@ pub(super) fn init() -> DeviceResult {
         crate::cmdline::value(cmdline, "ROOT"),
         crate::cmdline::value(cmdline, "rootdriver"),
     );
-    // The first HD Audio controller that is not a GPU's, for the driver in
-    // userspace that serves it as /dev/dsp and /dev/snd. A GPU's HDMI
-    // function and a second controller stay with the kernel's driver.
+    // The first HD Audio controller that is not a GPU's, and the HDMI
+    // function of the GPU driving the monitor, for the driver in userspace
+    // that serves each as a card of /dev/snd (`uhdmi=kernel` keeps the
+    // GPU's). A second board controller stays with the kernel's driver.
     if crate::cmdline::user_hda(crate::KCONFIG.cmdline) {
-        zcore_drivers::user::leave_first_hda(udriver);
+        zcore_drivers::user::leave_first_hda(
+            udriver,
+            crate::cmdline::user_hdmi(crate::KCONFIG.cmdline),
+        );
     }
     // The virtio input devices and the i8042, for their drivers in
     // userspace, which still reach the consoles: the kernel has none.

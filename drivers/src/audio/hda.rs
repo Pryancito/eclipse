@@ -3680,12 +3680,13 @@ impl PciDriver for HdaDriverPci {
         // controller whatever the command line says. The bus turned its
         // memory decoding and bus mastering on already (`bus::pci`).
         // With no `udriver=hda@N`, the first that is not a GPU's is left
-        // all the same (`user::leave_first_hda`). A GPU's HDMI function is
-        // the kernel's: its driver in userspace has no output for it.
+        // all the same, and the first GPU's HDMI function unless the boot
+        // says `uhdmi=kernel` (`user::leave_first_hda`): its driver there
+        // asks for the display's audio through `ECLIPSE_HDMI_KICK`.
         let gpu = dev.id.vendor_id == 0x10de || gpu_audio_function(dev);
         if gpu && dev.id.vendor_id != 0x10de {
             info!(
-                "[hda] {:02x}:{:02x}.{:x} ({:04x}:{:04x}) is a GPU's HDMI/DP audio: the kernel keeps it",
+                "[hda] {:02x}:{:02x}.{:x} ({:04x}:{:04x}) is a GPU's HDMI/DP audio",
                 dev.loc.bus,
                 dev.loc.device,
                 dev.loc.function,

@@ -245,6 +245,15 @@ static HOLDERS: lock::Mutex<Vec<(KoID, &'static str, usize, u32)>> = lock::Mutex
 static PINS: lock::Mutex<Vec<(KoID, alloc::sync::Weak<BusTransactionInitiator>)>> =
     lock::Mutex::new(Vec::new());
 
+/// Whether `proc` holds an HD Audio controller (`udrv-hda`).
+pub(super) fn holds_hda(proc: &Arc<Process>) -> bool {
+    let id = proc.id();
+    HOLDERS
+        .lock()
+        .iter()
+        .any(|&(holder, k, _, _)| holder == id && k == user::HDA)
+}
+
 /// Whether `proc` holds a GPU: a device of kind `nvidia`, or a PCI
 /// function by identity (what `udrv-nvidia check` claims).
 pub(super) fn holds_gpu(proc: &Arc<Process>) -> bool {

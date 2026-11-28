@@ -1028,22 +1028,32 @@ fn kind_unasked(spec: Option<&str>, kind: &str) -> bool {
 /// Whether the first HD Audio controller that is not a GPU's is left to
 /// userspace without the boot naming it: see [`leave_first_hda`].
 static HDA_UNASKED: AtomicBool = AtomicBool::new(false);
+/// The same for the first GPU's HDMI/DP audio function.
+static GPU_HDA_UNASKED: AtomicBool = AtomicBool::new(false);
 
 /// Leave the first HD Audio controller that is not on a GPU to its driver
 /// in userspace, which serves it as `/dev/dsp` and `/dev/snd`, unless the
-/// boot names an `hda@N` itself. One: init starts one driver, for the
-/// first `hda@` of `/proc/udrivers`. Not a GPU's HDMI function, which that
-/// driver has no output for. Before the buses are probed.
-pub fn leave_first_hda(spec: Option<&str>) {
+/// boot names an `hda@N` itself; and with `hdmi`, the HDMI/DP audio
+/// function of the first GPU too (the one driving the monitor: the bus
+/// does not offer the others), to the same driver, which asks the GPU's
+/// driver to send its audio to the display (`ECLIPSE_HDMI_KICK`). Init
+/// starts a driver for each of the first two `hda@` of `/proc/udrivers`.
+/// `uhdmi=kernel` keeps the GPU's with the kernel. Before the buses are
+/// probed.
+pub fn leave_first_hda(spec: Option<&str>, hdmi: bool) {
     if kind_unasked(spec, HDA) {
         info!("udriver: the first HD Audio controller is for userspace");
         HDA_UNASKED.store(true, Ordering::Release);
+        if hdmi {
+            info!("udriver: the first GPU's HDMI audio is for userspace");
+            GPU_HDA_UNASKED.store(true, Ordering::Release);
+        }
     }
 }
 
 /// An HD Audio controller was found (`gpu`: the HDMI function of a GPU):
 /// whether it is left to userspace, as [`reserve_if`] says, or unasked as
-/// the first that is not a GPU's ([`leave_first_hda`]).
+/// the first that is not a GPU's or the first GPU's ([`leave_first_hda`]).
 pub fn reserve_hda(
     gpu: bool,
     transport: Transport,
@@ -1051,7 +1061,11 @@ pub fn reserve_hda(
     size: usize,
     wiring: impl FnOnce() -> Wiring,
 ) -> bool {
-    let unasked = !gpu && HDA_UNASKED.swap(false, Ordering::AcqRel);
+    let unasked = if gpu {
+        GPU_HDA_UNASKED.swap(false, Ordering::AcqRel)
+    } else {
+        HDA_UNASKED.swap(false, Ordering::AcqRel)
+    };
     reserve_with(HDA, true, unasked, transport, 0, None, paddr, size, wiring)
 }
 

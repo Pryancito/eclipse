@@ -81,6 +81,16 @@ const VERB_SET_EAPD: u32 = 0x70c;
 const VERB_SET_DIGI_CVT1: u32 = 0x70d;
 const VERB_GET_CONFIG_DEFAULT: u32 = 0xf1c;
 const VERB_SET_CVT_CHAN_COUNT: u32 = 0x72d;
+// HDMI: a pin's Data Island Packet buffer, and a converter's channel map
+// (Linux's `hdmi_setup_stream`, the kernel's `setup_digital_converter`).
+const VERB_SET_DIP_INDEX: u32 = 0x730;
+const VERB_SET_DIP_DATA: u32 = 0x731;
+const VERB_SET_DIP_XMIT: u32 = 0x732;
+const VERB_SET_HDMI_CHAN_SLOT: u32 = 0x734;
+/// Transmit the DIP buffer best-effort, every frame.
+const DIP_XMIT_BEST_EFFORT: u32 = 0xc0;
+/// The channels played: two.
+const CHANNELS: u8 = 2;
 /// 4-bit verbs, with a 16-bit payload.
 const VERB16_SET_FORMAT: u32 = 0x2;
 const VERB16_SET_AMP: u32 = 0x3;
@@ -503,9 +513,32 @@ impl<V: Verbs> Codec<V> {
         self.open_amp(afg, path.pin, None);
         if path.digital {
             let _ = self.cmd(path.conv, VERB_SET_DIGI_CVT1, 1);
-            let _ = self.cmd(path.conv, VERB_SET_CVT_CHAN_COUNT, 1);
+            let _ = self.cmd(path.conv, VERB_SET_CVT_CHAN_COUNT, CHANNELS as u32 - 1);
+        }
+        if path.hdmi && path.digital {
+            // Each channel in its own slot, and the infoframe that tells
+            // the display what it gets: an HDMI sink renders nothing
+            // without one.
+            for slot in 0..CHANNELS as u32 {
+                let _ = self.cmd(path.conv, VERB_SET_HDMI_CHAN_SLOT, slot << 4 | slot);
+            }
+            self.infoframe(path);
         }
         Some(())
+    }
+
+    /// Fill an HDMI/DP pin's Data Island Packet buffer with a CEA audio
+    /// infoframe for [`CHANNELS`] channels and have it sent with every
+    /// frame. The buffer's index wraps every 8 bytes, so it is set again
+    /// at each 8th (Linux's `hdmi_fill_audio_infoframe`).
+    pub fn infoframe(&mut self, path: &Path) {
+        for (i, &b) in audio_infoframe(CHANNELS).iter().enumerate() {
+            if i % 8 == 0 {
+                let _ = self.cmd(path.pin, VERB_SET_DIP_INDEX, i as u32);
+            }
+            let _ = self.cmd(path.pin, VERB_SET_DIP_DATA, b as u32);
+        }
+        let _ = self.cmd(path.pin, VERB_SET_DIP_XMIT, DIP_XMIT_BEST_EFFORT);
     }
 
     /// Put `path`'s converter on stream `tag`, in `format`.
@@ -514,6 +547,21 @@ impl<V: Verbs> Codec<V> {
         self.cmd(path.conv, VERB_SET_STREAM_ID, tag << 4)?;
         Some(())
     }
+}
+
+/// A CEA-861 audio infoframe for `channels` channels: its header (type
+/// 0x84, version 1, 10 bytes), its checksum (every byte sums to 0 mod 256)
+/// and its payload: the channel count, coding and rate "as the stream
+/// says", speakers front left and right.
+pub fn audio_infoframe(channels: u8) -> [u8; 14] {
+    let mut frame = [0u8; 14];
+    frame[0] = 0x84;
+    frame[1] = 0x01;
+    frame[2] = 0x0a;
+    frame[4] = channels.saturating_sub(1) & 0x7;
+    let sum = frame.iter().fold(0u8, |s, &b| s.wrapping_add(b));
+    frame[3] = 0u8.wrapping_sub(sum);
+    frame
 }
 
 /// Whether a pin's default device is one sound goes out of.
@@ -887,8 +935,25 @@ pub struct Controller {
     bdl: u64,
     pub running: bool,
     pub rate: u32,
+    /// The codecs on the link (STATESTS), for a look again.
+    codecs: u16,
+    /// Whether this is a GPU's HDMI/DP audio: every path is HDMI/DP, and
+    /// the GPU's driver has to be asked for the display's audio.
+    pub hdmi_only: bool,
+    /// Whether the path played has a display on it, last it was looked.
+    pub live: bool,
+    /// When the GPU's driver was last asked ([`claim::hdmi_kick`]).
+    kicked_ns: u64,
     _dma: Dma,
 }
+
+/// How long the GPU's driver gets to push the display's ELD to the codec
+/// after a kick, before its pins are looked at again.
+const KICK_SETTLE: Duration = Duration::from_millis(300);
+/// The least time between two kicks at stream starts: each one walks the
+/// GPU's display path, and "no display" is the steady state of a GPU's
+/// HDMI codec with nothing on it.
+const KICK_EVERY_NS: u64 = 1_000_000_000;
 
 // SAFETY: as `Rings`.
 unsafe impl Send for Controller {}
@@ -985,7 +1050,25 @@ impl Controller {
             verbs: rings,
             cad: codecs.trailing_zeros(),
         };
-        let paths = survey(&mut codec, codecs);
+        let mut paths = survey(&mut codec, codecs);
+        // A GPU's HDMI codec senses no display until the GPU's driver has
+        // pushed the display's ELD to it: asked once here, before the
+        // choice (and the card number that follows from it) is made.
+        let hdmi_only = !paths.is_empty() && paths.iter().all(|(p, _)| p.hdmi);
+        let mut kicked_ns = 0;
+        if hdmi_only && !paths.iter().any(|(_, present)| *present) {
+            match claim::hdmi_kick() {
+                Ok(()) => {
+                    kicked_ns = now_ns();
+                    std::thread::sleep(KICK_SETTLE);
+                    println!(
+                        "udrv-hda: asked the GPU's driver for the display's audio; looking again"
+                    );
+                    paths = survey(&mut codec, codecs);
+                }
+                Err(e) => println!("udrv-hda: hdmi kick: {e}"),
+            }
+        }
         let path = choose(&paths).ok_or_else(|| {
             format!(
                 "no codec has an output path (STATESTS {codecs:#06x}, {} verbs unanswered)",
@@ -1018,8 +1101,50 @@ impl Controller {
             bdl,
             running: false,
             rate: 48000,
+            codecs,
+            hdmi_only,
+            live: present && path.hdmi,
+            kicked_ns,
             _dma: dma,
         })
+    }
+
+    /// Before a stream starts on a GPU's HDMI audio: a display that went
+    /// quiet (or was never heard) gets the GPU's driver asked again, at
+    /// most once a [`KICK_EVERY_NS`], and the pins are looked at again: a
+    /// display on another pin now is played on. The infoframe goes again
+    /// either way, as the kernel's driver sends it at each start.
+    fn wake_display(&mut self) {
+        if !self.path.hdmi {
+            return;
+        }
+        let path = self.path;
+        self.live = self.codec.present(&path);
+        if !self.live && self.hdmi_only && now_ns().saturating_sub(self.kicked_ns) >= KICK_EVERY_NS
+        {
+            self.kicked_ns = now_ns();
+            if claim::hdmi_kick().is_ok() {
+                std::thread::sleep(KICK_SETTLE);
+                let paths = survey(&mut self.codec, self.codecs);
+                if let Some(best) = choose(&paths) {
+                    let present = paths.iter().any(|(p, s)| *p == best && *s);
+                    if best != path && present {
+                        println!("udrv-hda: the display is on {} now", best.describe());
+                        self.codec.cad = best.cad;
+                        let _ = self.codec.cmd(path.conv, VERB_SET_STREAM_ID, 0);
+                        if self.codec.route(best.afg, &best).is_some() {
+                            self.afg = best.afg;
+                            self.path = best;
+                        } else {
+                            self.codec.cad = path.cad;
+                        }
+                    }
+                    self.live = present;
+                }
+            }
+        }
+        let path = self.path;
+        self.codec.infoframe(&path);
     }
 
     fn regs(&self) -> &Mapped {
@@ -1052,6 +1177,7 @@ impl Controller {
 
     /// Start the stream from the top of the ring, at `rate`.
     pub fn run(&mut self) -> Result<(), String> {
+        self.wake_display();
         self.reset_stream();
         let format = stream_format(self.rate, 2);
         let r = self.regs();
