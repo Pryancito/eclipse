@@ -2090,7 +2090,10 @@ mod tests {
             Path::new("../usr/bin/bash")
         );
         assert_eq!(fs::read(dir.join("bin/bash")).unwrap(), b"bash");
-        assert!(!dir.join("bin/rbash").is_symlink(), "no usr/bin/rbash, no link");
+        assert!(
+            !dir.join("bin/rbash").is_symlink(),
+            "no usr/bin/rbash, no link"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
