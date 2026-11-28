@@ -324,6 +324,9 @@ pub(super) fn init() -> DeviceResult {
     // The virtio input devices and the i8042, for their drivers in
     // userspace, which still reach the consoles: the kernel has none.
     zcore_drivers::user::leave_input(crate::cmdline::user_input(crate::KCONFIG.cmdline));
+    // The xHCI USB controllers, for udrv-xhci in userspace, which serves
+    // their keyboards, pointers, hubs and disks: `uxhci=kernel` keeps them.
+    zcore_drivers::user::leave_xhci(udriver, crate::cmdline::user_xhci(crate::KCONFIG.cmdline));
     crate::cmdline::warn_retired(crate::KCONFIG.cmdline);
     // The e1000e too, on this architecture, where its driver in userspace
     // has been run and measured: `unetcard=kernel` keeps it in the kernel.

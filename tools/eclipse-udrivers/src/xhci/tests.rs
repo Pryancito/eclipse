@@ -194,7 +194,30 @@ fn a_status_change_bitmap_names_ports_from_bit_one() {
 
 #[test]
 fn a_hub_port_says_its_speed() {
-    assert_eq!(hub_port_speed(0x0103), SPEED_FULL);
-    assert_eq!(hub_port_speed(0x0303), SPEED_LOW);
-    assert_eq!(hub_port_speed(0x0503), SPEED_HIGH);
+    assert_eq!(hub_port_speed(0x0103, SPEED_HIGH), SPEED_FULL);
+    assert_eq!(hub_port_speed(0x0303, SPEED_HIGH), SPEED_LOW);
+    assert_eq!(hub_port_speed(0x0503, SPEED_HIGH), SPEED_HIGH);
+}
+
+#[test]
+fn what_is_on_a_superspeed_hub_runs_at_its_speed() {
+    // Bit 9 is a SuperSpeed port's power, not low speed.
+    assert_eq!(hub_port_speed(0x0203, 4), 4);
+    assert_eq!(hub_port_speed(0x0203, 5), 5);
+}
+
+#[test]
+fn a_usb2_hub_port_clears_its_changes_by_their_bit() {
+    assert_eq!(hub_change_features(0b1, false), [16]);
+    assert_eq!(hub_change_features(0b1_0001, false), [16, 20]);
+    assert_eq!(hub_change_features(0b1_1111, false), [16, 17, 18, 19, 20]);
+}
+
+#[test]
+fn a_superspeed_hub_port_clears_its_own_changes() {
+    assert_eq!(hub_change_features(0b1, true), [16]);
+    // Over-current, reset, warm reset, link state, config error.
+    assert_eq!(hub_change_features(0b1111_1000, true), [19, 20, 29, 25, 26]);
+    // Bits 1 and 2 are not changes on a SuperSpeed hub.
+    assert_eq!(hub_change_features(0b110, true), Vec::<u16>::new());
 }

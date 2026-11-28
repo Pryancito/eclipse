@@ -13,11 +13,14 @@
 //! first LUN, through a bulk IN and a bulk OUT endpoint, which
 //! [`Xhci::disk_io`] reads and writes for whoever serves it to the kernel.
 //!
-//! A USB 2 hub is driven as well: its ports powered, reset and watched
-//! through its status change endpoint, and what is on them enumerated as
-//! on a root port, five tiers deep at most.
+//! Hubs are driven as well, USB 2 and USB 3 (SuperSpeed) ones: their ports
+//! powered, reset and watched through their status change endpoint, and
+//! what is on them enumerated as on a root port, five tiers deep at most.
+//! A USB 3 hub is two hubs to the controller: its SuperSpeed half on a
+//! USB 3 port, its USB 2 half on the USB 2 port beside it, each driven on
+//! its own.
 //!
-//! Not here yet: USB 3 hubs, isochronous endpoints, disks whose blocks are not
+//! Not here yet: isochronous endpoints, disks whose blocks are not
 //! 512 bytes, and an interface that is neither a boot keyboard, a pointer
 //! with an X nor a disk.
 
@@ -130,6 +133,10 @@ const HID_SET_PROTOCOL: u8 = 0x0b;
 const CLASS_HID: u8 = 3;
 const CLASS_HUB: u8 = 9;
 const DESC_HUB: u16 = 0x29;
+/// A SuperSpeed hub's descriptor (USB 3.2 §10.15.2.1).
+const DESC_SS_HUB: u16 = 0x2a;
+/// SET_HUB_DEPTH: a SuperSpeed hub's tier, for its route strings.
+const REQ_SET_HUB_DEPTH: u8 = 12;
 const REQ_GET_STATUS: u8 = 0;
 const REQ_CLEAR_FEATURE: u8 = 1;
 const REQ_SET_FEATURE: u8 = 3;
@@ -143,6 +150,17 @@ const HUB_STATUS_LOW_SPEED: u16 = 1 << 9;
 const HUB_STATUS_HIGH_SPEED: u16 = 1 << 10;
 const HUB_CHANGE_CONNECTION: u16 = 1;
 const HUB_CHANGE_RESET: u16 = 1 << 4;
+// A SuperSpeed hub's port changes and what clears each (USB 3.2
+// §10.16.2.6): connection, over-current, reset, warm reset, link state,
+// config error.
+const SS_HUB_PORT_CHANGES: [(u16, u16); 6] = [
+    (1, 16),
+    (1 << 3, 19),
+    (1 << 4, 20),
+    (1 << 5, 29),
+    (1 << 6, 25),
+    (1 << 7, 26),
+];
 /// How many tiers of hubs a route string names.
 const MAX_TIERS: u32 = 5;
 const CLASS_STORAGE: u8 = 8;
@@ -499,9 +517,13 @@ pub fn class_interrupt_in(config: &[u8], class: u8) -> Option<(u8, u16, u8)> {
     None
 }
 
-/// The speed of what is on a hub's port, from the port's status.
-pub fn hub_port_speed(status: u16) -> u32 {
-    if status & HUB_STATUS_LOW_SPEED != 0 {
+/// The speed of what is on a hub's port, from the port's status, on a hub
+/// whose own speed is `hub_speed`: whatever is on a SuperSpeed hub's port
+/// runs at the hub's speed.
+pub fn hub_port_speed(status: u16, hub_speed: u32) -> u32 {
+    if hub_speed > SPEED_HIGH {
+        hub_speed
+    } else if status & HUB_STATUS_LOW_SPEED != 0 {
         SPEED_LOW
     } else if status & HUB_STATUS_HIGH_SPEED != 0 {
         SPEED_HIGH
@@ -514,6 +536,24 @@ pub fn hub_port_speed(status: u16) -> u32 {
 /// `tier` hubs from the root: four bits a tier. `None` past the last tier.
 pub fn child_route(route: u32, tier: u32, port: u8) -> Option<u32> {
     (tier < MAX_TIERS).then(|| route | (port.min(15) as u32) << (4 * tier))
+}
+
+/// The features to clear for the changes `change` of a hub's port: a USB 2
+/// hub's as in USB 2.0 §11.24.2.7.2, a SuperSpeed hub's as in USB 3.2
+/// §10.16.2.6.
+pub fn hub_change_features(change: u16, super_speed: bool) -> Vec<u16> {
+    if super_speed {
+        SS_HUB_PORT_CHANGES
+            .iter()
+            .filter(|(bit, _)| change & bit != 0)
+            .map(|&(_, f)| f)
+            .collect()
+    } else {
+        HUB_PORT_CHANGES
+            .into_iter()
+            .filter(|f| change & 1 << (f - HUB_C_PORT_CONNECTION) != 0)
+            .collect()
+    }
 }
 
 /// The ports of a hub's status change bitmap that changed (bit 0 is the
@@ -740,6 +780,8 @@ pub struct Changes {
 struct Hub {
     slot: u8,
     ports: u8,
+    /// A USB 3 hub's SuperSpeed half.
+    super_speed: bool,
     ep: InEndpoint,
 }
 
@@ -1968,12 +2010,8 @@ impl Xhci {
     /// status change endpoint, and enumerate what is on its ports.
     fn hub_start(&mut self, dev: usize, config: &[u8], name: &str) -> Result<Vec<usize>, String> {
         let d = &self.devices[dev];
-        let (slot, port, speed, route, tt) = (d.slot, d.port, d.speed, d.route, d.tt);
-        if speed > SPEED_HIGH {
-            return Err(format!(
-                "\"{name}\" is a USB 3 hub, which this driver does not drive"
-            ));
-        }
+        let (slot, port, speed, route, tt, tier) = (d.slot, d.port, d.speed, d.route, d.tt, d.tier);
+        let super_speed = speed > SPEED_HIGH;
         let (addr, mps, b_interval) =
             class_interrupt_in(config, CLASS_HUB).ok_or("a hub with no status change endpoint")?;
         let value = config.get(5).copied().unwrap_or(1);
@@ -1988,13 +2026,33 @@ impl Xhci {
             },
             &[],
         )?;
+        let (kind, len) = if super_speed {
+            (DESC_SS_HUB, 12)
+        } else {
+            (DESC_HUB, 9)
+        };
         let hub = self.control_in(
             dev,
             Setup {
                 request_type: 0xa0,
-                ..Setup::get_descriptor(DESC_HUB, 0, 0, 9)
+                ..Setup::get_descriptor(kind, 0, 0, len)
             },
         )?;
+        if super_speed {
+            // Its tier, which it reads its part of each route string by
+            // (USB 3.2 §10.16.2.9): how many hubs it is behind. One on a
+            // root port is at 0, where it starts, so a refusal is only told.
+            let depth = Setup {
+                request_type: 0x20,
+                request: REQ_SET_HUB_DEPTH,
+                value: tier as u16,
+                index: 0,
+                length: 0,
+            };
+            if let Err(e) = self.control(dev, depth, &[]) {
+                println!("udrv-xhci: \"{name}\": set hub depth {tier}: {e}");
+            }
+        }
         if hub.len() < 7 {
             return Err("a hub descriptor cut short".into());
         }
@@ -2051,7 +2109,12 @@ impl Xhci {
             queue_in(&mut ep, buf.0, buf.1);
         }
         self.ring_doorbell(slot, dci);
-        self.hubs.push(Some(Hub { slot, ports, ep }));
+        self.hubs.push(Some(Hub {
+            slot,
+            ports,
+            super_speed,
+            ep,
+        }));
         let h = self.hubs.len() - 1;
 
         for p in 1..=ports {
@@ -2069,15 +2132,18 @@ impl Xhci {
     /// enumerated, what left it is forgotten.
     fn hub_port(&mut self, h: usize, p: u8) -> Result<Changes, String> {
         let mut out = Changes::default();
-        let Some(hub_slot) = self.hubs.get(h).and_then(|h| h.as_ref()).map(|h| h.slot) else {
+        let Some((hub_slot, super_speed)) = self
+            .hubs
+            .get(h)
+            .and_then(|h| h.as_ref())
+            .map(|h| (h.slot, h.super_speed))
+        else {
             return Ok(out);
         };
         let dev = self.device(hub_slot).ok_or("the hub is gone")?;
         let (status, change) = self.hub_port_status(dev, p)?;
-        for f in HUB_PORT_CHANGES {
-            if change & 1 << (f - HUB_C_PORT_CONNECTION) != 0 {
-                self.hub_request(dev, REQ_CLEAR_FEATURE, f, p)?;
-            }
+        for f in hub_change_features(change, super_speed) {
+            self.hub_request(dev, REQ_CLEAR_FEATURE, f, p)?;
         }
         let child = self
             .devices
@@ -2105,7 +2171,9 @@ impl Xhci {
         let status = loop {
             let (status, change) = self.hub_port_status(dev, p)?;
             if change & HUB_CHANGE_RESET != 0 {
-                self.hub_request(dev, REQ_CLEAR_FEATURE, HUB_C_PORT_CONNECTION + 4, p)?;
+                for f in hub_change_features(change & !HUB_CHANGE_CONNECTION, super_speed) {
+                    self.hub_request(dev, REQ_CLEAR_FEATURE, f, p)?;
+                }
                 break status;
             }
             if now_ns() - start > DEADLINE_NS {
@@ -2115,7 +2183,7 @@ impl Xhci {
         };
         // The device gets 10 ms to recover from its reset (USB 2.0 §9.2.6.2).
         std::thread::sleep(Duration::from_millis(10));
-        let child_speed = hub_port_speed(status);
+        let child_speed = hub_port_speed(status, speed);
         let child_tt = if speed == SPEED_HIGH && child_speed != SPEED_HIGH {
             hub_slot as u32 | (p as u32) << 8
         } else {

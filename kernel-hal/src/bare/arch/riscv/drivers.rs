@@ -87,6 +87,9 @@ pub(super) fn init() -> DeviceResult {
     // The first virtio input devices, for their drivers in userspace,
     // which still reach the consoles: the kernel has none.
     zcore_drivers::user::leave_input(crate::cmdline::user_input(&cmdline));
+    // The xHCI USB controllers, for udrv-xhci in userspace, which serves
+    // their keyboards, pointers, hubs and disks: `uxhci=kernel` keeps them.
+    zcore_drivers::user::leave_xhci(udriver, crate::cmdline::user_xhci(&cmdline));
     crate::cmdline::warn_retired(&cmdline);
     // prase DTB and probe devices
     let dev_list =

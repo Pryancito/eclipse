@@ -49,6 +49,9 @@ pub fn init() {
     // The virtio input devices, for their drivers in userspace, which
     // still reach the consoles: the kernel has none.
     zcore_drivers::user::leave_input(crate::cmdline::user_input(&cmdline));
+    // The xHCI USB controllers, for udrv-xhci in userspace, which serves
+    // their keyboards, pointers, hubs and disks: `uxhci=kernel` keeps them.
+    zcore_drivers::user::leave_xhci(udriver, crate::cmdline::user_xhci(&cmdline));
     crate::cmdline::warn_retired(&cmdline);
     let slot0 = unsafe { &mut *(phys_to_virt(VIRTIO_BASE) as *mut VirtIOHeader) };
     if !reserved_for_userspace(slot0, 0) {
