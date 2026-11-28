@@ -50,8 +50,9 @@ pub const VIRTIO_BLK: &str = "virtio-blk";
 /// A virtio network card.
 pub const VIRTIO_NET: &str = "virtio-net";
 /// An Intel e1000e network card (QEMU's 82574, an 82583, a PCH part such
-/// as an I219): the first one is userspace's on x86_64 unless the boot
-/// says `unetcard=kernel`, the others only if `udriver=e1000e@N` asks.
+/// as an I219): the first four are userspace's on x86_64
+/// ([`E1000E_UNASKED_MAX`]) unless the boot says `unetcard=kernel`, the
+/// others only if `udriver=e1000e@N` asks.
 pub const E1000E: &str = "e1000e";
 /// An NVMe controller, always left to userspace: the kernel has no
 /// driver for it.
@@ -949,12 +950,19 @@ pub fn e1000e_unasked(spec: Option<&str>) -> bool {
 pub fn leave_first_e1000e(spec: Option<&str>) {
     if e1000e_unasked(spec) {
         info!(
-            "udriver: e1000e #0, if its userspace driver takes it and there is no virtio card, is for userspace"
+            "udriver: e1000e #0 to #3, if their userspace driver takes them and there is no virtio card, are for userspace"
         );
         E1000E_UNASKED.store(true, Ordering::Release);
         PCNET_UNASKED.store(true, Ordering::Release);
     }
 }
+
+/// How many e1000e's go to userspace unasked with the first: the stack
+/// process drives every one it finds left (`eclipse-netstack`, `card=e1000e`),
+/// as many as it has stacks for, and the kernel the rest. A card the
+/// userspace driver does not take, or a virtio card on the machine, keeps
+/// them all in the kernel from there on ([`keep_first_e1000e`]).
+pub const E1000E_UNASKED_MAX: usize = 4;
 
 /// Whether the first PCnet is left to userspace without the boot naming
 /// it: set with the e1000e's ([`leave_first_e1000e`]).
@@ -1422,7 +1430,9 @@ fn reserve_with(
     let index = SEEN[slot].fetch_add(1, Ordering::AcqRel);
     let wanted = unasked
         || WANTED.get().is_some_and(|w| w.contains(&(kind, index)))
-        || (kind == E1000E && index == 0 && first_e1000e_unasked())
+        // The first e1000e's, for the stack process, which drives them all
+        // ([`E1000E_UNASKED_MAX`]).
+        || (kind == E1000E && index < E1000E_UNASKED_MAX && first_e1000e_unasked())
         || (kind == PCNET && index == 0 && first_pcnet_unasked())
         // The kernel has no disk driver but for the boot disk of an aarch64
         // machine with no initrd ([`keep_boot_disk`]): a virtio disk, an
