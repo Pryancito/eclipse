@@ -63,9 +63,9 @@ fn card_nodes(card: u32) -> [(String, u32, u32); 3] {
 }
 
 /// Where the driver of a GPU's HDMI audio says whether a display hears it
-/// (`live`) or not (`silent`), for the board's driver to number its card
-/// after: the display is card 0 when it is live, as on Linux with
-/// PulseAudio, and the board's jacks otherwise.
+/// (`live`) or not (`silent`), then its `hda@N`, for the board's driver to
+/// number its card after: the display is card 0 when it is live, as on
+/// Linux with PulseAudio, and the board's jacks otherwise.
 const HDMI_SAYS: &str = "/run/eclipse-uhda.hdmi";
 /// How long the board's driver waits for that word when there is a GPU's
 /// HDMI audio to wait for.
@@ -75,11 +75,26 @@ const HDMI_WAIT: Duration = Duration::from_secs(4);
 /// hears it and 1 when none does; for the board's controller, 1 when the
 /// display's is live (said in [`HDMI_SAYS`]) and 0 otherwise.
 pub fn first_card(hdmi_only: bool, live: bool, hdmi_says: Option<&str>) -> u32 {
-    match (hdmi_only, live, hdmi_says.map(str::trim)) {
+    let word = hdmi_says.and_then(|s| s.split_whitespace().next());
+    match (hdmi_only, live, word) {
         (true, true, _) => 0,
         (true, false, _) => 1,
         (false, _, Some("live")) => 1,
         (false, _, _) => 0,
+    }
+}
+
+/// Which board controller `hda@index` is, counted from 0: the GPU's HDMI
+/// audio, which the bus can list before the board's (a GPU behind a root
+/// port of bus 0 comes before the board's 00:1f.3), is not counted. Without
+/// a word from the HDMI driver, its index.
+pub fn board_rank(index: usize, hdmi_says: Option<&str>) -> u32 {
+    let hdmi_at = hdmi_says
+        .and_then(|s| s.split_whitespace().nth(1))
+        .and_then(|n| n.parse::<usize>().ok());
+    match hdmi_at {
+        Some(h) if h < index => (index - 1) as u32,
+        _ => index as u32,
     }
 }
 
@@ -173,14 +188,19 @@ fn main() {
     let path = ctl.path;
     let first = if ctl.hdmi_only {
         let word = if ctl.live { "live" } else { "silent" };
-        if let Err(e) = std::fs::write(HDMI_SAYS, word) {
+        if let Err(e) = std::fs::write(HDMI_SAYS, format!("{word} {index}")) {
             println!("{NAME}: {HDMI_SAYS}: {e}");
         }
         first_card(true, ctl.live, None)
     } else {
         // A second board controller after the first, and so on: the same
-        // card numbers at every boot, whichever driver starts first.
-        (first_card(false, false, hdmi_word().as_deref()) + index as u32).min(CARDS - 1)
+        // card numbers at every boot, whichever driver starts first. Only
+        // the board's are counted: the GPU's HDMI audio can be hda@0, and
+        // counting it put the board's jacks on card 2, which PulseAudio
+        // does not open (it opens hw:0 and hw:1), so there was no output.
+        let says = hdmi_word();
+        (first_card(false, false, says.as_deref()) + board_rank(index, says.as_deref()))
+            .min(CARDS - 1)
     };
     let (card_no, [dsp_node, ctl_node, pcm_node]) = serve_card(first);
     let names = card_nodes(card_no).map(|(name, _, _)| format!("/dev/{name}"));
@@ -271,7 +291,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{card_nodes, first_card};
+    use super::{board_rank, card_nodes, first_card};
 
     #[test]
     fn a_live_display_is_card_zero_and_the_board_otherwise() {
@@ -280,6 +300,28 @@ mod tests {
         assert_eq!(first_card(false, false, Some("live\n")), 1);
         assert_eq!(first_card(false, false, Some("silent")), 0);
         assert_eq!(first_card(false, false, None), 0);
+        assert_eq!(first_card(false, false, Some("live 0")), 1);
+        assert_eq!(first_card(false, false, Some("silent 0")), 0);
+    }
+
+    #[test]
+    fn the_gpus_hdmi_audio_listed_first_does_not_push_the_board_on() {
+        // NVIDIA's HDMI audio at hda@0, live: the board's jacks at hda@1
+        // are card 1, not 2.
+        let says = Some("live 0");
+        assert_eq!(first_card(false, false, says) + board_rank(1, says), 1);
+        // Silent: the board's is card 0.
+        assert_eq!(
+            first_card(false, false, Some("silent 0")) + board_rank(1, Some("silent 0")),
+            0
+        );
+        // The HDMI audio listed after the boards: they keep their order.
+        assert_eq!(board_rank(0, Some("live 2")), 0);
+        assert_eq!(board_rank(1, Some("live 2")), 1);
+        assert_eq!(board_rank(2, Some("live 1")), 1);
+        // No word (an older HDMI driver, or none): the index, as before.
+        assert_eq!(board_rank(1, Some("live")), 1);
+        assert_eq!(board_rank(1, None), 1);
     }
 
     #[test]
