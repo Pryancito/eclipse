@@ -460,6 +460,18 @@ impl<M: IoMapper> DevicetreeDriverBuilder<M> {
             );
             return Err(DeviceError::NotSupported);
         }
+        // A console goes to its driver in userspace unless the boot keeps it
+        // (`uconsole=kernel`): then it is one more serial line here.
+        if header.device_type() == DeviceType::Console
+            && crate::user::reserve_virtio_console(
+                crate::user::Transport::VirtioMmio,
+                paddr as usize,
+                size as usize,
+                wiring,
+            )
+        {
+            return Err(DeviceError::NotSupported);
+        }
         // A network card has no driver in the kernel: it is counted, and
         // recorded when the command line hands it to userspace.
         if header.device_type() == DeviceType::Network {

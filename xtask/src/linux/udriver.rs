@@ -59,11 +59,12 @@ const TOOLS: [&str; 2] = ["zx-virtio-net", "zx-virtio-blk"];
 
 /// The Rust drivers' package, under `tools/`, and its binaries.
 const DRIVERS_PACKAGE: &str = "eclipse-udrivers";
-const DRIVERS: [&str; 4] = [
+const DRIVERS: [&str; 5] = [
     "udrv-virtio-blk",
     "udrv-virtio-net",
     "udrv-nvme",
     "udrv-ahci",
+    "udrv-virtio-console",
 ];
 /// What tests a node in `/dev` that a process serves, from the same
 /// package: `udrv-dev-echo check NAME`; and what tests the rest of a PCI
@@ -455,6 +456,32 @@ pub(super) fn write_services(localbin: &Path, svc_dir: &Path) {
           [ -n \"$n\" ] || { echo \"eclipse-uinput: the kernel left no virtio input device number $nth to userspace\" >&2; sleep 5; exit 1; }\n\
           [ -x /bin/udrv-virtio-input ] || { echo 'eclipse-uinput: /bin/udrv-virtio-input is not in this image (its build failed: see the image log)' >&2; sleep 5; exit 127; }\n\
           exec /bin/udrv-virtio-input \"$n\"\n",
+    )
+    .unwrap();
+
+    // The virtio console the boot leaves to userspace (`uconsole=kernel`
+    // keeps it), served as /dev/hvc0.
+    fs::write(
+        svc_dir.join("vconsole.service"),
+        b"# Driver of the virtio console the kernel left to userspace\n\
+          # (uconsole=kernel keeps it), served as /dev/hvc0. See\n\
+          # /usr/local/bin/eclipse-uconsole.\n\
+          exec = /usr/local/bin/eclipse-uconsole\n\
+          type = respawn\n\
+          udriver = virtio-console\n",
+    )
+    .unwrap();
+    fs::write(
+        localbin.join("eclipse-uconsole"),
+        b"#!/bin/sh\n\
+          # Eclipse OS: the userspace driver of the virtio console the kernel\n\
+          # left alone (virtio-console@N in /proc/udrivers), in the foreground\n\
+          # for eclipse-init, which starts it again if it dies. It serves the\n\
+          # console as /dev/hvc0. See tools/eclipse-udrivers.\n\
+          n=$(sed -n 's/^virtio-console@//p' /proc/udrivers | head -n 1)\n\
+          [ -n \"$n\" ] || { echo 'eclipse-uconsole: the kernel left no virtio console to userspace' >&2; sleep 5; exit 1; }\n\
+          [ -x /bin/udrv-virtio-console ] || { echo 'eclipse-uconsole: /bin/udrv-virtio-console is not in this image (its build failed: see the image log)' >&2; sleep 5; exit 127; }\n\
+          exec /bin/udrv-virtio-console \"$n\"\n",
     )
     .unwrap();
 

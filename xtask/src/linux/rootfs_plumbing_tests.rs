@@ -740,6 +740,7 @@ fn every_boot_service_names_its_program_and_how_it_is_supervised() {
         ("uxhci6", "respawn", "/usr/local/bin/eclipse-uxhci 6", ""),
         ("uxhci7", "respawn", "/usr/local/bin/eclipse-uxhci 7", ""),
         ("uxhci8", "respawn", "/usr/local/bin/eclipse-uxhci 8", ""),
+        ("vconsole", "respawn", "/usr/local/bin/eclipse-uconsole", ""),
         (
             "xkbmap",
             "oneshot",
@@ -967,7 +968,7 @@ fn only_the_drivers_are_gated_on_a_device_left_to_userspace() {
             "enet", "knet", "pnet", "uahci", "uahci2", "ublk", "ublk2", "ublk3", "ublk4", "uhda",
             "uhda2", "uhda3", "uhda4", "uinput", "uinput2", "uinput3", "uinput4", "unet",
             "unvidia", "unvme", "unvme2", "ups2", "uxhci", "uxhci2", "uxhci3", "uxhci4", "uxhci5",
-            "uxhci6", "uxhci7", "uxhci8"
+            "uxhci6", "uxhci7", "uxhci8", "vconsole"
         ],
         "a boot service gated on `udriver=` does not run on an ordinary boot"
     );
@@ -1806,6 +1807,7 @@ fn the_two_sessions_never_start_each_others_clients() {
         "uxhci7",
         "uxhci8",
         "unvidia",
+        "vconsole",
     ];
     let rootfs = init_rootfs("desktops");
     for (name, body) in services(&rootfs) {

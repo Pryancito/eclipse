@@ -83,6 +83,10 @@ pub const ECLIPSE_DEVICE_NVIDIA: usize = 12;
 /// is its slot's INTx.
 pub const ECLIPSE_DEVICE_PCNET: usize = 13;
 
+/// [`ECLIPSE_DEVICE_CLAIM`](super::ECLIPSE_DEVICE_CLAIM) kind: a virtio
+/// console, left to userspace unless the boot says `uconsole=kernel`.
+pub const ECLIPSE_DEVICE_VIRTIO_CONSOLE: usize = 14;
+
 /// [`ECLIPSE_DEVICE_CLAIM`](super::ECLIPSE_DEVICE_CLAIM) transport: I/O
 /// ports. The window is `size` ports from port `offset` (words 2 and 3),
 /// which the driver reaches through `ECLIPSE_DEVICE_PORT`; there is no
@@ -464,6 +468,7 @@ pub(super) fn kind_of(number: usize) -> Option<&'static str> {
         ECLIPSE_DEVICE_PCI => user::PCI,
         ECLIPSE_DEVICE_NVIDIA => user::NVIDIA,
         ECLIPSE_DEVICE_PCNET => user::PCNET,
+        ECLIPSE_DEVICE_VIRTIO_CONSOLE => user::VIRTIO_CONSOLE,
         _ => return None,
     })
 }
