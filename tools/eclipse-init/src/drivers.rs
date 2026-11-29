@@ -391,6 +391,43 @@ pub(crate) fn services(
     out
 }
 
+/// What a change of the devices does to the services the manifests made:
+/// `current` is each such service's name, file text and what the log said
+/// of it, `wanted` what [`services`] makes of the devices now. A service
+/// whose device went is stopped and dropped (`gone`); one for a device that
+/// came is made and started (`new`); one whose text or devices are not what
+/// they were (an `instances = one` service that has a device more or less)
+/// is started again with the new text (`changed`), since its program finds
+/// its devices when it starts. The rest is left running.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Changes {
+    pub gone: Vec<String>,
+    pub new: Vec<(String, String, String)>,
+    pub changed: Vec<(String, String, String)>,
+}
+
+pub(crate) fn changes(
+    current: &[(String, String, String)],
+    wanted: &[(String, String, String, String)],
+) -> Changes {
+    let mut out = Changes::default();
+    for (name, ..) in current {
+        if !wanted.iter().any(|(n, ..)| n == name) {
+            out.gone.push(name.clone());
+        }
+    }
+    for (name, text, said, _) in wanted {
+        match current.iter().find(|(n, ..)| n == name) {
+            None => out.new.push((name.clone(), text.clone(), said.clone())),
+            Some((_, was, was_said)) if was != text || was_said != said => {
+                out.changed.push((name.clone(), text.clone(), said.clone()))
+            }
+            Some(_) => {}
+        }
+    }
+    out
+}
+
 /// `after =` names a manifest to mean every service it made: `fs-mounts`
 /// waits for `nvme` and gets `nvme-03:00.0` and `nvme-04:00.0`. `made` is
 /// each manifest's name with the names of its services.
@@ -444,6 +481,72 @@ pub(crate) fn retired(udriver: &str, manifests: &[Manifest]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_that_comes_gets_its_driver_and_one_that_goes_loses_it() {
+        let hda = manifest("hda", "exec = /bin/udrv-hda {index}\nmatch = kind hda\n");
+        let net = manifest(
+            "e1000e",
+            "exec = /usr/local/bin/eclipse-unet e1000e {index}\ninstances = one\nmatch = kind e1000e\n",
+        );
+        let ms = [net, hda];
+        let before = parse_devices(
+            "hda@0\tpci:0000:00:1f.3\tid=8086:a348 class=040300\n\
+             e1000e@0\tpci:0000:00:02.0\tid=8086:10d3 class=020000\n\
+             e1000e@1\tpci:0000:00:03.0\tid=8086:10d3 class=020000\n",
+        );
+        let current: Vec<(String, String, String)> = services(&ms, &before)
+            .into_iter()
+            .map(|(n, t, said, _)| (n, t, said))
+            .collect();
+        assert_eq!(
+            changes(&current, &services(&ms, &before)),
+            Changes::default(),
+            "nothing changed, nothing to do"
+        );
+        // A second HD Audio controller comes, and the first e1000e goes.
+        let after = parse_devices(
+            "hda@0\tpci:0000:00:1f.3\tid=8086:a348 class=040300\n\
+             e1000e@1\tpci:0000:00:03.0\tid=8086:10d3 class=020000\n\
+             hda@1\tpci:0000:05:00.0\tid=8086:2668 class=040300\n",
+        );
+        let c = changes(&current, &services(&ms, &after));
+        assert!(c.gone.is_empty(), "{c:?}");
+        assert_eq!(
+            c.new.iter().map(|(n, ..)| n.as_str()).collect::<Vec<_>>(),
+            ["hda-05:00.0"]
+        );
+        assert!(
+            c.new[0].1.contains("exec = /bin/udrv-hda 1\n"),
+            "{}",
+            c.new[0].1
+        );
+        // The e1000e's one process starts again on the card that is left.
+        assert_eq!(c.changed.len(), 1, "{c:?}");
+        assert_eq!(c.changed[0].0, "e1000e");
+        assert!(c.changed[0].1.contains("eclipse-unet e1000e 1\n"));
+        // A card more is a start again too: the process takes its cards
+        // when it starts.
+        let more = parse_devices(
+            "hda@0\tpci:0000:00:1f.3\tid=8086:a348 class=040300\n\
+             e1000e@0\tpci:0000:00:02.0\tid=8086:10d3 class=020000\n\
+             e1000e@1\tpci:0000:00:03.0\tid=8086:10d3 class=020000\n\
+             e1000e@2\tpci:0000:06:00.0\tid=8086:10d3 class=020000\n",
+        );
+        let c = changes(&current, &services(&ms, &more));
+        assert_eq!(
+            c.changed
+                .iter()
+                .map(|(n, ..)| n.as_str())
+                .collect::<Vec<_>>(),
+            ["e1000e"]
+        );
+        assert!(c.new.is_empty() && c.gone.is_empty());
+        // And every e1000e goes: its service goes with them.
+        let none = parse_devices("hda@0\tpci:0000:00:1f.3\tid=8086:a348 class=040300\n");
+        let c = changes(&current, &services(&ms, &none));
+        assert_eq!(c.gone, ["e1000e"]);
+    }
 
     fn manifest(name: &str, text: &str) -> Manifest {
         parse_manifest(name, text, &mut |w| panic!("{w}")).unwrap()

@@ -221,6 +221,17 @@ const NFS_USES: [&str; 4] = [
 /// device to the kernel -- as an interface, as a disk -- and serves it
 /// until it is killed.
 pub(super) fn write_services(localbin: &Path, svc_dir: &Path) {
+    // What tells init a device left to userspace came or went (a card
+    // plugged into a hot-plug slot): init then starts or stops its driver.
+    fs::write(
+        svc_dir.join("devwatch.service"),
+        b"# Devices plugged in and pulled out after the boot: the kernel's\n\
+          # events about the devices it leaves to userspace make init match\n\
+          # the drivers of /etc/eclipse/drivers to them again.\n\
+          exec = /sbin/eclipse-init --watch-devices\n\
+          type = respawn\n",
+    )
+    .unwrap();
     // The network cards are manifests too (below): the stack process that
     // drives them is the same as before, one per kind of card the boot left
     // or lent, and what it runs is this wrapper.

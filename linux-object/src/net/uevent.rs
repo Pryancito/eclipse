@@ -444,5 +444,51 @@ pub fn drm_hotplug(minor: u32, bdf: Option<(u8, u8, u8)>) -> u64 {
     })
 }
 
+/// The uevent of a device left to userspace that came or went after the
+/// boot (a card in a hot-plug slot): `line` is its `/proc/udevices` line.
+/// A PCI function's is the one Linux sends for it (`SUBSYSTEM=pci`,
+/// `PCI_ID`, `PCI_CLASS`, `PCI_SLOT_NAME`), and every one carries
+/// `ECLIPSE_UDEVICE=kind@N`, which is what init's watcher looks for.
+pub fn udevice_changed(action: &str, line: &str) -> u64 {
+    let (devpath, props) = udevice_event(line);
+    let props: Vec<(&str, &str)> = props.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    broadcast(&Uevent {
+        action,
+        devpath: &devpath,
+        props: &props,
+    })
+}
+
+/// The devpath and properties of [`udevice_changed`].
+pub fn udevice_event(line: &str) -> (String, Vec<(&'static str, String)>) {
+    let mut cols = line.split('\t');
+    let name = String::from(cols.next().unwrap_or(""));
+    let place = cols.next().unwrap_or("-");
+    let ids = cols.next().unwrap_or("");
+    let mut props = Vec::new();
+    let devpath = match place.strip_prefix("pci:") {
+        Some(slot) => {
+            props.push(("SUBSYSTEM", String::from("pci")));
+            for word in ids.split_whitespace() {
+                if let Some(id) = word.strip_prefix("id=") {
+                    props.push(("PCI_ID", id.to_uppercase()));
+                }
+                if let Some(class) = word.strip_prefix("class=") {
+                    let class = class.trim_start_matches('0');
+                    props.push(("PCI_CLASS", class.to_uppercase()));
+                }
+            }
+            props.push(("PCI_SLOT_NAME", String::from(slot)));
+            alloc::format!("/devices/pci0000:00/{slot}")
+        }
+        None => {
+            props.push(("SUBSYSTEM", String::from("platform")));
+            alloc::format!("/devices/platform/eclipse-udevice/{name}")
+        }
+    };
+    props.push(("ECLIPSE_UDEVICE", name));
+    (devpath, props)
+}
+
 #[cfg(test)]
 mod tests;

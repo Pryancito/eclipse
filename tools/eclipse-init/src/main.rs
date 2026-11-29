@@ -35,6 +35,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod boot_timeline;
 use boot_timeline::*;
 mod control;
+mod devwatch;
 mod drivers;
 mod skipped;
 mod switch_root;
@@ -765,6 +766,9 @@ fn main() {
     // mounts, no signal handlers.
     {
         let argv: Vec<String> = std::env::args().collect();
+        if argv.get(1).map(String::as_str) == Some("--watch-devices") {
+            devwatch::watch_devices();
+        }
         if argv.get(1).map(String::as_str) == Some("--exec-on-graphics-vt") {
             activate_graphics_vt();
             exec_argv(&argv[2..]);
@@ -1594,6 +1598,7 @@ fn driver_services(services: &mut BTreeMap<String, Service>) {
         }
         if let Some(svc) = parse_service(&name, &text) {
             log(&said);
+            devwatch::made(&name, &text, &said);
             if let Some((_, names)) = made.iter_mut().find(|(m, _)| *m == manifest) {
                 names.push(name.clone());
             }
@@ -3401,6 +3406,9 @@ fn supervise(services: &mut BTreeMap<String, Service>) {
         }
         if control::WANT_CONTROL.swap(false, Ordering::SeqCst) {
             control::take_requests(services);
+            if control::WANT_RESCAN.swap(false, Ordering::SeqCst) {
+                devwatch::rescan_devices(services);
+            }
             control::settle_restarts(services);
             restart_due(services);
         }

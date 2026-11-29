@@ -204,6 +204,9 @@ pub struct UserDevice {
     /// [`NVIDIA`] and the functions named by identity, `None` otherwise.
     pub pci: Option<PciPlace>,
     claimed: AtomicBool,
+    /// Pulled out with its card ([`gone_at`]): no claim is given and no
+    /// reset is done, since another card may have its addresses by then.
+    gone: AtomicBool,
 }
 
 /// A PCI function's place on the bus and its memory BARs.
@@ -704,6 +707,63 @@ pub fn record_pci_function(place: PciPlace) {
     }
 }
 
+/// What is told of a device left to userspace that comes or goes after the
+/// boot: the action (`add`, `remove`) and its line of `/proc/udevices`
+/// ([`described`]). The Linux side makes a uevent of it, which is how init
+/// learns to start or stop the device's driver.
+pub type OnChange = fn(&str, &str);
+
+static ON_CHANGE: Mutex<Option<OnChange>> = Mutex::new(None);
+
+/// Say every change to `f` from now on.
+pub fn set_on_change(f: OnChange) {
+    *ON_CHANGE.lock() = Some(f);
+}
+
+fn changed(action: &str, dev: &UserDevice) {
+    let Some(f) = *ON_CHANGE.lock() else {
+        return;
+    };
+    let functions = PCI_FUNCTIONS.lock().clone();
+    f(action, &describe(dev, &functions));
+}
+
+/// The PCI function at `bus:device.function` was pulled out: every device
+/// left to userspace that is it (or has its window in one of its BARs) is
+/// taken from the list, and can be claimed or reset no more. Their names,
+/// as `/proc/udrivers` gave them.
+pub fn gone_at(bus: u8, device: u8, function: u8) -> Vec<alloc::string::String> {
+    let functions = PCI_FUNCTIONS.lock().clone();
+    let here = |d: &UserDevice| {
+        let place = d.pci.or_else(|| match d.transport {
+            Transport::Pci | Transport::VirtioPci { .. } => function_with_bar(&functions, d.paddr),
+            _ => None,
+        });
+        place.is_some_and(|p| (p.bus, p.device, p.function) == (bus, device, function))
+    };
+    let mut gone = Vec::new();
+    RESERVED.lock().retain(|d| {
+        if here(d) {
+            d.gone.store(true, Ordering::Release);
+            gone.push(d.clone());
+            false
+        } else {
+            true
+        }
+    });
+    let names = gone
+        .iter()
+        .map(|d| spec_name(d.kind, d.pci_id, d.index))
+        .collect();
+    for d in &gone {
+        changed("remove", d);
+    }
+    PCI_FUNCTIONS
+        .lock()
+        .retain(|p| (p.bus, p.device, p.function) != (bus, device, function));
+    names
+}
+
 /// The buses on which the scan found a function, each once, in order.
 pub fn pci_buses() -> Vec<u8> {
     let mut buses: Vec<u8> = PCI_FUNCTIONS.lock().iter().map(|p| p.bus).collect();
@@ -742,6 +802,9 @@ impl UserDevice {
     /// Take the device. Only one caller gets `true` until it is
     /// [released](Self::release): the device has one driver at a time.
     pub fn claim(&self) -> bool {
+        if self.gone.load(Ordering::Acquire) {
+            return false;
+        }
         !self.claimed.swap(true, Ordering::AcqRel)
     }
 
@@ -837,6 +900,9 @@ impl UserDevice {
     /// never answered zero -- and then the device must be taken to be
     /// running still.
     pub fn reset(&self) -> bool {
+        if self.gone.load(Ordering::Acquire) {
+            return true;
+        }
         if self.transport == Transport::Ports {
             return self.reset_ports();
         }
@@ -1625,6 +1691,7 @@ pub fn reserve_i8042() -> bool {
             pci_id: 0,
             pci: None,
             claimed: AtomicBool::new(false),
+            gone: AtomicBool::new(false),
         }));
     }
     true
@@ -1771,7 +1838,7 @@ fn reserve_with(
     if vaddr.is_none() {
         warn!("udriver: {kind} #{index} is not mapped in the kernel: it cannot be reset, so it will have one driver and no second");
     }
-    RESERVED.lock().push(Arc::new(UserDevice {
+    let dev = Arc::new(UserDevice {
         kind,
         index,
         transport,
@@ -1782,7 +1849,10 @@ fn reserve_with(
         pci_id,
         pci,
         claimed: AtomicBool::new(false),
-    }));
+        gone: AtomicBool::new(false),
+    });
+    RESERVED.lock().push(dev.clone());
+    changed("add", &dev);
     true
 }
 
@@ -1854,6 +1924,7 @@ pub fn reserve_pci_by_id(
         pci_id,
         pci,
         claimed: AtomicBool::new(false),
+        gone: AtomicBool::new(false),
     }));
     true
 }
@@ -2179,6 +2250,7 @@ mod tests {
             pci_id: 0,
             pci: None,
             claimed: AtomicBool::new(false),
+            gone: AtomicBool::new(false),
         }
     }
 
@@ -2561,6 +2633,7 @@ mod tests {
             pci_id: 0,
             pci: None,
             claimed: AtomicBool::new(false),
+            gone: AtomicBool::new(false),
         };
         assert_eq!(ports.port(0, 1), Some(0x60));
         assert_eq!(ports.port(4, 1), Some(0x64));

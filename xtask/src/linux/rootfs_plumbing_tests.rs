@@ -655,6 +655,12 @@ fn every_boot_service_names_its_program_and_how_it_is_supervised() {
             "",
         ),
         (
+            "devwatch",
+            "respawn",
+            "/sbin/eclipse-init --watch-devices",
+            "",
+        ),
+        (
             "fs-mounts",
             "oneshot",
             "/usr/local/bin/eclipse-fs-mounts",
@@ -763,9 +769,11 @@ fn every_service_execs_a_wrapper_that_something_really_writes() {
         let exec = field(&body, "exec").unwrap();
         let program = exec.split(' ').next().unwrap();
         let Some(stem) = program.strip_prefix("/usr/local/bin/") else {
-            assert_eq!(
-                program, "/bin/eclipse-dbusd",
-                "{name} execs {program}, which is neither a wrapper nor the bus binary"
+            // The bus, and init itself as what watches the devices (the
+            // image always has it: it is PID 1).
+            assert!(
+                program == "/bin/eclipse-dbusd" || program == "/sbin/eclipse-init",
+                "{name} execs {program}, which is neither a wrapper, the bus binary nor init"
             );
             continue;
         };
@@ -1641,7 +1649,8 @@ fn the_two_sessions_never_start_each_others_clients() {
         "pulseaudio",
         "network",
         // A card's driver and a disk's, and the disk's mounts; no session
-        // needed.
+        // needed. Nor what starts the drivers of devices plugged in later.
+        "devwatch",
         "ublk",
         "ublk2",
         "ublk3",
