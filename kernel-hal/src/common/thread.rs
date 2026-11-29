@@ -282,6 +282,12 @@ impl SyncWait {
                 self.thread = crate::thread::get_current_thread();
                 if self.thread.is_some() {
                     crate::thread::set_current_thread(None);
+                    // Nothing here touches user memory until the thread is
+                    // taken up again, so a flush of its table need not
+                    // interrupt this CPU meanwhile. Only for a thread: a
+                    // kernel task that waits had put none down, and takes
+                    // none up when the wait is over.
+                    crate::vm::put_down_user_paging();
                 }
             }
             executor::sched_yield();

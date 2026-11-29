@@ -415,6 +415,14 @@ fn primary_main(config: kernel_hal::KernelConfig) {
             executor::set_handoff(true);
             klog_info!("Eclipse: direct hand-off ENABLED (HANDOFF=1)");
         }
+        // A flush of a process's page table is left to the CPUs that have it
+        // loaded and no thread running through it (see
+        // `kernel_hal::set_lazy_tlb`): on by default; `LAZYTLB=0` has them
+        // interrupted for each one, as they were.
+        if kernel_hal::cmdline::is_off(&options.cmdline, "LAZYTLB") {
+            kernel_hal::set_lazy_tlb(false);
+            klog_info!("Eclipse: every flush interrupts the CPUs with no thread too (LAZYTLB=0)");
+        }
         // The idle poll before a halt (see `executor::set_halt_poll_ns`): on by
         // default; `HALTPOLL=N` sets the window to N microseconds, 0 turns it
         // off.
