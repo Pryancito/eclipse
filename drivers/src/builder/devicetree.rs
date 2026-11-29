@@ -553,6 +553,20 @@ impl<M: IoMapper> DevicetreeDriverBuilder<M> {
                 // DENTRO de ella: un mapeo mas corto no se nota al escribir
                 // los registros, se nota al usar los anillos.
                 let base = base_vaddr?;
+                // Salvo `ugenet=kernel`, el GENET es de la pila que corre
+                // como proceso, que lo conduce ella (`card=genet`): aqui se
+                // cuenta, con lo que el arbol dice de el y su driver no
+                // puede leer en otro sitio, y el nucleo no lo toca.
+                let (paddr, size) = parse_reg(node, props)?;
+                let (mac, phy, id_mode_dis) = genet_dt_facts(node);
+                let facts = crate::user::genet_facts(mac, phy, id_mode_dis);
+                let wiring = crate::user::Wiring {
+                    irq: Some(irq_num as usize),
+                    vaddr: Some(base),
+                };
+                if crate::user::reserve_genet(paddr as usize, size as usize, facts, wiring) {
+                    return Err(DeviceError::NotSupported);
+                }
                 Arc::new(unsafe {
                     genet_from_dt(
                         alloc::string::String::from("eth0"),

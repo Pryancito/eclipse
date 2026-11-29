@@ -1277,8 +1277,11 @@ fn zircon_gateway_allows(zx_num: u32) -> bool {
         | 191 | 192 | 195 | 198 | 201 | 204
         // DMA memory for a claimed device (`eclipse_device_claim`): each
         // takes the BTI only that call hands out. bti_pin,
-        // bti_release_quarantine, pmt_unpin, vmo_create_contiguous
-        | 1 | 2 | 89 | 193
+        // bti_release_quarantine, pmt_unpin, vmo_create_contiguous, and
+        // vmo_set_cache_policy for that memory to be uncached where the
+        // device does not snoop the caches (a GENET's, a GEM's): only on an
+        // object of its own, before it is mapped or pinned.
+        | 1 | 2 | 89 | 193 | 200
         // Its interrupt: interrupt_ack, interrupt_bind, interrupt_destroy,
         // interrupt_wait
         | 49 | 50 | 52 | 54
@@ -3919,7 +3922,7 @@ mod zircon_gateway_tests {
     #[test]
     fn the_gateway_lets_through_dma_memory_but_not_a_bti_of_its_own() {
         // bti_pin, bti_release_quarantine, pmt_unpin, vmo_create_contiguous
-        for n in [1, 2, 89, 193] {
+        for n in [1, 2, 89, 193, 200] {
             assert!(zircon_gateway_allows(n), "{} should pass", n);
         }
         // bti_create, iommu_create, resource_create, vmo_create_physical

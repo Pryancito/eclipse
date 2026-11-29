@@ -91,6 +91,19 @@ pub const ECLIPSE_DEVICE_VIRTIO_CONSOLE: usize = 14;
 /// GPU, left to userspace unless the boot says `uvgpu=kernel`.
 pub const ECLIPSE_DEVICE_VIRTIO_GPU: usize = 15;
 
+/// [`ECLIPSE_DEVICE_CLAIM`](super::ECLIPSE_DEVICE_CLAIM) kind: a GENET v5
+/// (the Raspberry Pi 4's Ethernet), left to userspace unless the boot says
+/// `ugenet=kernel`. Its transport is [`ECLIPSE_TRANSPORT_MMIO`], and words
+/// 4 and 5 are `zcore_drivers::user::genet_facts`.
+pub const ECLIPSE_DEVICE_GENET: usize = 16;
+
+/// [`ECLIPSE_DEVICE_CLAIM`](super::ECLIPSE_DEVICE_CLAIM) transport: a
+/// devicetree device that is not virtio. The window is its `reg`, the
+/// registers as its datasheet lays them out; words 4 and 5 are what the
+/// tree says of it, in its kind's layout, word 6 is zero, and its line is
+/// a level.
+pub const ECLIPSE_TRANSPORT_MMIO: u64 = 5;
+
 /// [`ECLIPSE_DEVICE_CLAIM`](super::ECLIPSE_DEVICE_CLAIM) transport: I/O
 /// ports. The window is `size` ports from port `offset` (words 2 and 3),
 /// which the driver reaches through `ECLIPSE_DEVICE_PORT`; there is no
@@ -164,6 +177,8 @@ fn device_interrupt(device: &user::UserDevice) -> Option<Arc<Interrupt>> {
         Transport::Pci => !cfg!(target_arch = "x86_64") || irq < 32,
         // An ISA line, which the i8042 pulses.
         Transport::Ports => false,
+        // A devicetree device's SPI, held until the device is answered.
+        Transport::Mmio { .. } => true,
     };
     // A legacy PCI line is shared and held low until its card is answered:
     // the I/O APIC entry must say so before the handler is in, as the
@@ -483,6 +498,7 @@ pub(super) fn kind_of(number: usize) -> Option<&'static str> {
         ECLIPSE_DEVICE_PCNET => user::PCNET,
         ECLIPSE_DEVICE_VIRTIO_CONSOLE => user::VIRTIO_CONSOLE,
         ECLIPSE_DEVICE_VIRTIO_GPU => user::VIRTIO_GPU,
+        ECLIPSE_DEVICE_GENET => user::GENET,
         _ => return None,
     })
 }
@@ -675,6 +691,7 @@ pub(super) fn claim_device(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
         ),
         Transport::Pci => (ECLIPSE_TRANSPORT_PCI, [device.pci_id as u64, 0, 0]),
         Transport::Ports => (ECLIPSE_TRANSPORT_PORTS, [0; 3]),
+        Transport::Mmio { facts } => (ECLIPSE_TRANSPORT_MMIO, [facts[0], facts[1], 0]),
     };
     let irq = device.irq.map_or(u32::MAX, |irq| irq as u32);
     let words: [u64; CLAIM_WORDS] = [

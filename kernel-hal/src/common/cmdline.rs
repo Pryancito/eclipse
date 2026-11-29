@@ -174,6 +174,15 @@ pub fn user_virtio_gpu(cmdline: &str) -> bool {
     value(cmdline, "uvgpu") != Some("kernel") && !is_off(cmdline, "zircon.gateway")
 }
 
+/// Whether a boot leaves its GENET (the Raspberry Pi 4's Ethernet) to the
+/// network stack that runs as a process, which drives it
+/// (`zcore_drivers::user::leave_genet`): unless it says `ugenet=kernel` or
+/// has no gateway for that driver. Then the kernel's driver keeps it, and
+/// lends it to the stack as before.
+pub fn user_genet(cmdline: &str) -> bool {
+    value(cmdline, "ugenet") != Some("kernel") && !is_off(cmdline, "zircon.gateway")
+}
+
 /// Whether a boot leaves a GPU's HDMI/DP audio function to the driver in
 /// userspace with the first HD Audio controller ([`user_hda`]): unless it
 /// says `uhdmi=kernel`, where the kernel's HD Audio driver keeps it.
@@ -393,6 +402,14 @@ impl NvidiaParams {
 #[cfg(test)]
 mod tests {
     // ── NvidiaParams ────────────────────────────────────────────────────────
+
+    #[test]
+    fn the_genet_is_userspaces_unless_the_boot_keeps_it() {
+        assert!(user_genet(""));
+        assert!(user_genet("ugenet=user"));
+        assert!(!user_genet("ugenet=kernel"));
+        assert!(!user_genet("zircon.gateway=0"));
+    }
 
     #[test]
     fn nvidia_params_read_the_five_user_flags() {

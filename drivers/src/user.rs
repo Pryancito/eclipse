@@ -104,8 +104,15 @@ pub const VIRTIO_CONSOLE: &str = "virtio-console";
 /// ([`leave_virtio_gpu`]). Its driver there scans out a framebuffer the
 /// kernel lends it, which is the kernel's display.
 pub const VIRTIO_GPU: &str = "virtio-gpu";
+/// Broadcom's GENET v5, the Ethernet of the Raspberry Pi 4 (devicetree
+/// `brcm,bcm2711-genet-v5`): userspace's unless the boot says
+/// `ugenet=kernel` ([`leave_genet`]). The network stack that runs as a
+/// process drives it (`card=genet`). Its window is the node's `reg`
+/// ([`Transport::Mmio`]), what the devicetree says of it beside in
+/// [`genet_facts`].
+pub const GENET: &str = "genet";
 /// The kinds that can be reserved.
-const KINDS: [&str; 14] = [
+const KINDS: [&str; 15] = [
     VIRTIO_BLK,
     VIRTIO_NET,
     E1000E,
@@ -120,6 +127,7 @@ const KINDS: [&str; 14] = [
     PCNET,
     VIRTIO_CONSOLE,
     VIRTIO_GPU,
+    GENET,
 ];
 
 /// How the device is reached.
@@ -148,6 +156,11 @@ pub enum Transport {
     /// the kernel reads and writes for the driver ([`UserDevice::port_in`]),
     /// a process having no way of its own. No memory goes with it.
     Ports,
+    /// A devicetree device that is not virtio: the window is its `reg`, the
+    /// registers as its datasheet lays them out. `facts` are what the tree
+    /// says of it that its driver cannot read anywhere else, two words in
+    /// the kind's own layout ([`genet_facts`]); the claim hands them over.
+    Mmio { facts: [u64; 2] },
 }
 
 /// A device reserved for userspace.
@@ -517,6 +530,57 @@ const XHCI_CMD_RESET: u32 = 1 << 1;
 const XHCI_CMD_INTE: u32 = 1 << 2;
 const XHCI_STS_HALTED: u32 = 1;
 
+/// A GENET's registers (as `net::genet` has them): the control words of its
+/// receive and transmit DMA and their enable bit, the UMAC's command word
+/// and its two enable bits, and the two interrupt blocks with their mask
+/// and clear words.
+const GENET_RDMA_CTRL: usize = 0x2000 + 256 * 12 + 0x40 * 17 + 0x04;
+const GENET_TDMA_CTRL: usize = 0x4000 + 256 * 12 + 0x40 * 17 + 0x04;
+const GENET_DMA_EN: u32 = 1;
+const GENET_UMAC_CMD: usize = 0x0808;
+const GENET_CMD_RX_TX: u32 = 0b11;
+const GENET_INTRL2_0: usize = 0x0200;
+const GENET_INTRL2_1: usize = 0x0240;
+const GENET_INTRL2_CLEAR: usize = 0x08;
+const GENET_INTRL2_MASK_SET: usize = 0x10;
+const GENET_RESET_SPAN: usize = GENET_TDMA_CTRL + 4;
+
+/// What the devicetree says of a GENET, as its claim hands it over: the
+/// first word its address (`mac`, the six bytes from the most significant
+/// down, in bits 0 to 47) with bit 48 set when there is one; the second its
+/// PHY's address on the MDIO bus (bits 0 to 7, `0xff` when the tree names
+/// none and the driver is to look), and bit 8 set when the board, not the
+/// MAC, puts in the RGMII delay (`phy-mode` `rgmii` or `rgmii-rxid`).
+pub fn genet_facts(mac: Option<[u8; 6]>, phy: Option<u8>, id_mode_dis: bool) -> [u64; 2] {
+    let mac = mac.map_or(0, |m| {
+        m.iter().fold(0u64, |w, b| w << 8 | *b as u64) | 1 << 48
+    });
+    let phy = phy.map_or(0xff, |p| p as u64) | (id_mode_dis as u64) << 8;
+    [mac, phy]
+}
+
+/// Whether the GENET goes unasked: see [`leave_genet`].
+static GENET_UNASKED: AtomicBool = AtomicBool::new(false);
+
+/// Leave the first GENET to the network stack that runs as a process,
+/// which drives it, unless the boot says `ugenet=kernel` (`user` false),
+/// where the kernel's driver keeps it and lends it to the stack. Before the
+/// buses are probed.
+pub fn leave_genet(user: bool) {
+    if user {
+        info!("udriver: the first GENET is for userspace");
+        GENET_UNASKED.store(true, Ordering::Release);
+    }
+}
+
+/// A bus found a GENET: count it, and answer whether it is left to
+/// userspace, in which case the caller must not touch it.
+pub fn reserve_genet(paddr: usize, size: usize, facts: [u64; 2], wiring: Wiring) -> bool {
+    reserve_if(GENET, true, Transport::Mmio { facts }, paddr, size, || {
+        wiring
+    })
+}
+
 /// Every PCI function the bus found, with its memory BARs: what tells the
 /// IOMMU which requester a reserved device is, whichever bus driver
 /// reserved it (most record only a window, not where the function sits).
@@ -562,7 +626,7 @@ impl UserDevice {
             Transport::Pci | Transport::VirtioPci { .. } => {
                 function_with_bar(&PCI_FUNCTIONS.lock(), self.paddr)
             }
-            Transport::VirtioMmio | Transport::Ports => None,
+            Transport::VirtioMmio | Transport::Ports | Transport::Mmio { .. } => None,
         }
     }
 
@@ -830,6 +894,30 @@ impl UserDevice {
             // out of use, with what it was given, until the next boot.
             Transport::Pci => false,
             Transport::Ports => self.reset_ports(),
+            Transport::Mmio { .. } if self.kind == GENET => {
+                if self.size < GENET_RESET_SPAN {
+                    return false;
+                }
+                let reg = |off: usize| (vaddr + off) as *mut u32;
+                // SAFETY: `vaddr` is the bus's mapping of the `size` bytes
+                // of the window, and every register is inside it. The DMA
+                // stops first, the MAC then, the interrupts last: nothing
+                // the dead driver gave the MAC is read or written after.
+                unsafe {
+                    for ctrl in [GENET_RDMA_CTRL, GENET_TDMA_CTRL] {
+                        let v = reg(ctrl).read_volatile();
+                        reg(ctrl).write_volatile(v & !GENET_DMA_EN);
+                    }
+                    let cmd = reg(GENET_UMAC_CMD).read_volatile();
+                    reg(GENET_UMAC_CMD).write_volatile(cmd & !GENET_CMD_RX_TX);
+                    for block in [GENET_INTRL2_0, GENET_INTRL2_1] {
+                        reg(block + GENET_INTRL2_MASK_SET).write_volatile(u32::MAX);
+                        reg(block + GENET_INTRL2_CLEAR).write_volatile(u32::MAX);
+                    }
+                }
+                true
+            }
+            Transport::Mmio { .. } => false,
         }
     }
 
@@ -1503,6 +1591,7 @@ fn reserve_with(
             && index < CONSOLE_UNASKED_MAX
             && CONSOLE_UNASKED.load(Ordering::Acquire))
         || (kind == VIRTIO_GPU && index < GPU_UNASKED_MAX && GPU_UNASKED.load(Ordering::Acquire))
+        || (kind == GENET && index == 0 && GENET_UNASKED.load(Ordering::Acquire))
         // The kernel has no disk driver but for the boot disk of an aarch64
         // machine with no initrd ([`keep_boot_disk`]): a virtio disk, an
         // NVMe or an AHCI controller (`crate::pci_disks`) is userspace's or
@@ -1825,7 +1914,9 @@ mod tests {
         assert_eq!(parse_spec("xhci@0"), Some((XHCI, 0)));
         assert_eq!(parse_spec("virtio-input@0"), Some((VIRTIO_INPUT, 0)));
         assert_eq!(parse_spec("i8042@0"), Some((I8042, 0)));
-        assert_eq!(parse_spec("virtio-gpu@0"), None);
+        assert_eq!(parse_spec("virtio-gpu@0"), Some((VIRTIO_GPU, 0)));
+        assert_eq!(parse_spec("genet@0"), Some((GENET, 0)));
+        assert_eq!(parse_spec("virtio-sound@0"), None);
         assert_eq!(parse_spec(""), None);
     }
 
@@ -1882,6 +1973,48 @@ mod tests {
             pci: None,
             claimed: AtomicBool::new(false),
         }
+    }
+
+    #[test]
+    fn a_genets_facts_carry_its_address_its_phy_and_its_delay() {
+        let mac = [0xdc, 0xa6, 0x32, 0x01, 0x02, 0x03];
+        assert_eq!(
+            genet_facts(Some(mac), Some(1), true),
+            [0x1_dca6_3201_0203, 0x101]
+        );
+        // No address and no PHY: the driver reads the one and looks for the
+        // other.
+        assert_eq!(genet_facts(None, None, false), [0, 0xff]);
+    }
+
+    #[test]
+    fn a_dead_genets_dma_and_mac_stop_and_its_interrupts_are_masked() {
+        let mut window = alloc::vec![0u32; 0x1_0000 / 4];
+        let word = |w: &[u32], off: usize| w[off / 4];
+        window[GENET_RDMA_CTRL / 4] = 0x0002_0001;
+        window[GENET_TDMA_CTRL / 4] = 0x0002_0001;
+        window[GENET_UMAC_CMD / 4] = 0x0000_2003;
+        let bytes = unsafe {
+            core::slice::from_raw_parts_mut(window.as_mut_ptr() as *mut u8, window.len() * 4)
+        };
+        let dev = UserDevice {
+            kind: GENET,
+            ..device(Transport::Mmio { facts: [0; 2] }, bytes)
+        };
+        assert!(dev.reset());
+        assert_eq!(word(&window, GENET_RDMA_CTRL), 0x0002_0000);
+        assert_eq!(word(&window, GENET_TDMA_CTRL), 0x0002_0000);
+        assert_eq!(word(&window, GENET_UMAC_CMD), 0x0000_2000);
+        for block in [GENET_INTRL2_0, GENET_INTRL2_1] {
+            assert_eq!(word(&window, block + GENET_INTRL2_MASK_SET), u32::MAX);
+        }
+        // A window too short for the registers is not written.
+        let mut short = [0u8; 0x100];
+        let dev = UserDevice {
+            kind: GENET,
+            ..device(Transport::Mmio { facts: [0; 2] }, &mut short)
+        };
+        assert!(!dev.reset());
     }
 
     #[test]

@@ -49,6 +49,9 @@ pub const KIND_PCNET: usize = 13;
 pub const KIND_VIRTIO_CONSOLE: usize = 14;
 /// A virtio GPU (`virtio-gpu@N`): see [`crate::gpu`].
 pub const KIND_VIRTIO_GPU: usize = 15;
+/// A GENET v5, the Raspberry Pi 4's Ethernet (`genet@N`): see
+/// [`crate::genet`]. A devicetree device ([`Claim::mmio`]).
+pub const KIND_GENET: usize = 16;
 
 /// The rest of a PCI function this process holds, beyond the window of its
 /// claim (`ECLIPSE_DEVICE_PCI_FN`): its other memory BARs, and its
@@ -167,6 +170,9 @@ const TRANSPORT_VIRTIO_MMIO: u32 = 1;
 const TRANSPORT_VIRTIO_PCI: u32 = 2;
 const TRANSPORT_PCI: u32 = 3;
 const TRANSPORT_PORTS: u32 = 4;
+const TRANSPORT_MMIO: u32 = 5;
+/// `ZX_CACHE_POLICY_UNCACHED`.
+const CACHE_POLICY_UNCACHED: usize = 1;
 
 const BTI_PERM_READ: usize = 1 << 0;
 const BTI_PERM_WRITE: usize = 1 << 1;
@@ -196,6 +202,13 @@ pub struct Claim {
     pub size: u64,
     /// The device's interrupt object, `None` when there is none to wait on.
     pub interrupt: Option<Handle>,
+    /// Whether it is a devicetree device that is not virtio: its window is
+    /// the node's `reg`, registers as its datasheet lays them out, and
+    /// [`Claim::facts`] what the tree says of it.
+    pub mmio: bool,
+    /// A devicetree device's facts, in its kind's layout (a GENET's:
+    /// [`crate::genet::Facts`]); zero otherwise.
+    pub facts: [u64; 2],
     /// A plain PCI function's `vendor << 16 | device`, when the kernel says
     /// (it does for an e1000e); 0 otherwise, and from a kernel that did
     /// not yet.
@@ -225,6 +238,12 @@ impl Claim {
             transport,
             pci: low(w[1]) == TRANSPORT_PCI,
             ports: low(w[1]) == TRANSPORT_PORTS,
+            mmio: low(w[1]) == TRANSPORT_MMIO,
+            facts: if low(w[1]) == TRANSPORT_MMIO {
+                [w[4], w[5]]
+            } else {
+                [0; 2]
+            },
             irq: high(w[1]),
             offset: w[2],
             size: w[3],
@@ -443,6 +462,25 @@ impl Dma {
         len: usize,
         window: Option<(usize, usize)>,
     ) -> Result<Dma, String> {
+        Dma::made(btis, len, window, false)
+    }
+
+    /// [`Dma::new`] mapped uncached, here and in the kernel's view of it,
+    /// for a device that does not snoop the CPU's caches (a GENET's on the
+    /// BCM2711): what the driver writes is in memory when the device
+    /// reads it, and what the device wrote is what the driver reads, with
+    /// no cache to clean or invalidate in between. The kernel cleans the
+    /// pages out of the caches as it changes them.
+    pub fn new_uncached(bti: Handle, len: usize) -> Result<Dma, String> {
+        Dma::made(&[bti], len, None, true)
+    }
+
+    fn made(
+        btis: &[Handle],
+        len: usize,
+        window: Option<(usize, usize)>,
+        uncached: bool,
+    ) -> Result<Dma, String> {
         assert!(len.is_multiple_of(PAGE));
         let (&bti, others) = btis.split_first().expect("at least one device");
         let mut vmo: Handle = 0;
@@ -454,6 +492,20 @@ impl Dma {
             )
         }
         .map_err(|e| format!("vmo_create_contiguous: {e}"))?;
+        if uncached {
+            // Before it is pinned, cut or mapped: the kernel refuses it after.
+            // SAFETY: no pointers.
+            unsafe {
+                zx::call(
+                    nr::VMO_SET_CACHE_POLICY,
+                    [vmo as usize, CACHE_POLICY_UNCACHED, 0, 0, 0, 0],
+                )
+            }
+            .map_err(|e| {
+                zx::close(vmo);
+                format!("vmo_set_cache_policy: {e}")
+            })?;
+        }
         let pin = |bti: Handle| -> Result<(u64, Handle), String> {
             let mut daddr: u64 = 0;
             let mut pmt: Handle = 0;
@@ -684,6 +736,30 @@ mod tests {
         );
         assert!(!fits_below(DMA32_LIMIT, 4096, DMA32_LIMIT));
         assert!(!fits_below(u64::MAX - 10, 4096, u64::MAX), "no wrap");
+    }
+
+    #[test]
+    fn a_devicetree_claim_carries_what_the_tree_says() {
+        let c = Claim::from_words(&[
+            0x7_0006,
+            5 | 189 << 32,
+            0,
+            0x1_0000,
+            0x1_dca6_3201_0203,
+            0x101,
+            0,
+            9,
+        ]);
+        assert!(c.mmio && !c.pci && !c.ports);
+        assert_eq!(c.transport, None);
+        assert_eq!(c.irq, 189);
+        assert_eq!(c.facts, [0x1_dca6_3201_0203, 0x101]);
+        assert_eq!(c.pci_id, 0);
+        assert_eq!(c.interrupt, Some(9));
+        // Any other transport's words 4 and 5 are not facts.
+        let pci = Claim::from_words(&[0, 3, 0, 0x2_0000, 0x8086_15b8, 7, 0, 0]);
+        assert!(!pci.mmio);
+        assert_eq!(pci.facts, [0; 2]);
     }
 
     #[test]

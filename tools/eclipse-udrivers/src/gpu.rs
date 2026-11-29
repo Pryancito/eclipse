@@ -256,13 +256,22 @@ impl Gpu {
     pub fn mode(&mut self) -> Result<(u32, u32), String> {
         let answer = self.call(&command(GET_DISPLAY_INFO, &[]))?;
         if answer_kind(&answer) != OK_DISPLAY_INFO {
-            return Err(format!("display info: answered {:#x}", answer_kind(&answer)));
+            return Err(format!(
+                "display info: answered {:#x}",
+                answer_kind(&answer)
+            ));
         }
         Ok(first_mode(&answer).unwrap_or(FALLBACK_MODE))
     }
 
     /// The display shown: `len` bytes at `daddr` are its framebuffer.
-    pub fn scan_out(&mut self, width: u32, height: u32, daddr: u64, len: u32) -> Result<(), String> {
+    pub fn scan_out(
+        &mut self,
+        width: u32,
+        height: u32,
+        daddr: u64,
+        len: u32,
+    ) -> Result<(), String> {
         self.order(&create_2d(width, height))?;
         self.order(&attach_backing(daddr, len))?;
         self.order(&set_scanout(width, height))?;
