@@ -691,6 +691,8 @@ pub struct Pcm {
     pub said: u64,
     /// The card number it is (`/dev/snd/pcmC<card>D0p`).
     pub card: i32,
+    /// What the card is called ([`card_name`]).
+    pub name: &'static str,
     clock: fn() -> u64,
 }
 
@@ -723,6 +725,7 @@ impl Pcm {
             drain_waits: false,
             said: 0,
             card: 0,
+            name: NAME,
             clock,
         };
         p.fresh();
@@ -731,7 +734,8 @@ impl Pcm {
 
     /// As a new open finds it.
     fn fresh(&mut self) {
-        let (open, next_fh, clock, card) = (self.open, self.next_fh, self.clock, self.card);
+        let (open, next_fh, clock, card, name) =
+            (self.open, self.next_fh, self.clock, self.card, self.name);
         *self = Pcm {
             open,
             next_fh,
@@ -764,6 +768,7 @@ impl Pcm {
                 drain_waits: false,
                 said: 0,
                 card,
+                name,
                 clock,
             }
         };
@@ -1010,7 +1015,7 @@ impl Pcm {
         let mut info: SndPcmInfo = zeroed();
         info.card = self.card;
         fill_cstr(&mut info.id, "Eclipse HDA");
-        fill_cstr(&mut info.name, NAME);
+        fill_cstr(&mut info.name, self.name);
         fill_cstr(&mut info.subname, "subdevice #0");
         info.subdevices_count = 1;
         info.subdevices_avail = 1;
@@ -1321,6 +1326,22 @@ impl Pcm {
 
 /// The card's name, as the PCM and the control say it.
 pub const NAME: &str = "Eclipse HDA (udrv-hda)";
+/// A GPU's HDMI/DP audio, which a player (lunarbar's output picker,
+/// PulseAudio's description) names by what it is: the board's analog
+/// jacks and the HDMI are not two "analog outputs". The kernel's own
+/// driver said `(nvidia-hdmi)` for NVIDIA's, and this says it the same.
+pub const NAME_HDMI: &str = "Eclipse HDMI (udrv-hda)";
+pub const NAME_NVIDIA_HDMI: &str = "Eclipse HDMI (nvidia-hdmi) (udrv-hda)";
+
+/// What a card is called: an HDMI's as such, NVIDIA's said so (its PCI
+/// identity, `id=10de:` in `/proc/udevices`), and the board's [`NAME`].
+pub fn card_name(hdmi_only: bool, nvidia: bool) -> &'static str {
+    match (hdmi_only, nvidia) {
+        (true, true) => NAME_NVIDIA_HDMI,
+        (true, false) => NAME_HDMI,
+        _ => NAME,
+    }
+}
 
 /// The PCM node, over the card's stream.
 pub struct PcmNode<'a, O> {
@@ -1517,6 +1538,8 @@ pub struct Ctl {
     next_fh: u32,
     /// The card number it is (`/dev/snd/controlC<card>`).
     pub card: i32,
+    /// What the card is called ([`card_name`]); [`NAME`] when not said.
+    pub name: &'static str,
 }
 
 impl Ctl {
@@ -1539,8 +1562,9 @@ impl Ctl {
                 info.card = self.card;
                 fill_cstr(&mut info.id, &format!("EclipseHDA{}", self.card));
                 fill_cstr(&mut info.driver, "eclipse-hda");
-                fill_cstr(&mut info.name, NAME);
-                fill_cstr(&mut info.longname, NAME);
+                let name = if self.name.is_empty() { NAME } else { self.name };
+                fill_cstr(&mut info.name, name);
+                fill_cstr(&mut info.longname, name);
                 fill_cstr(&mut info.mixername, "Eclipse Mixer");
                 ok(put(data, &info)?)
             }
