@@ -88,6 +88,24 @@ fn pinned_pages_stay_until_the_rm_lets_them_go() {
         keep: Box::new(nvctl::remote::KernelPages(keep)),
     };
     assert!(runs_of(&short).is_none(), "the whole object or nothing");
+    // A managed range's: its object, whole, pinned by the kernel.
+    let range = VmObject::new_paged(3);
+    range.commit(0, 3 * PAGE_SIZE).unwrap();
+    range.pin(0, 3 * PAGE_SIZE).unwrap();
+    let pinned = Arc::new(PinnedObject::new(range.clone(), 3 * PAGE_SIZE));
+    let managed = |count: usize| nvctl::UserPages {
+        va: 0,
+        phys: alloc::vec![0x1000; count],
+        writable: true,
+        keep: Box::new(pinned.clone()),
+    };
+    let runs = runs_of(&managed(3)).unwrap();
+    assert!(Arc::ptr_eq(&runs[0].0, &range));
+    assert_eq!((runs.len(), runs[0].1, runs[0].2), (1, 0, 3 * PAGE_SIZE));
+    assert!(
+        runs_of(&managed(2)).is_none(),
+        "a managed range whole or nothing"
+    );
 
     drop(pages);
     vmo.decommit(0, 3 * PAGE_SIZE).unwrap();

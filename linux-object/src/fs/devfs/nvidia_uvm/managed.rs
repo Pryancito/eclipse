@@ -38,6 +38,8 @@ use super::*;
 use alloc::boxed::Box;
 use core::convert::TryFrom;
 
+use crate::fs::devfs::nvidia::PinnedObject;
+
 /// `UVM_MIGRATE_PARAMS`: `NvU64 base`, `NvU64 length`, `NvProcessorUuid
 /// destinationUuid`, `NvU32 flags`, `NvU64 semaphoreAddress`, `NvU32
 /// semaphorePayload`, `NvS32 cpuNumaNode`, `NvU64 userSpaceStart`, `NvU64
@@ -93,7 +95,7 @@ pub(super) struct ManagedRange {
     memory: Arc<VmObject>,
     /// What keeps them pinned, which every GPU's RM memory of them holds a
     /// clone of.
-    pinned: Arc<Pinned>,
+    pinned: Arc<PinnedObject>,
     /// Each page's physical address, in order.
     phys: Vec<u64>,
     /// Its mapping on each GPU with a GPU VA space.
@@ -113,19 +115,6 @@ pub(super) struct Policy {
     pub(super) range_group: u64,
 }
 
-/// The pin of a managed range's pages, undone when the last holder (the
-/// range, or the RM memory made of them on some GPU) lets go.
-struct Pinned {
-    memory: Arc<VmObject>,
-    len: usize,
-}
-
-impl Drop for Pinned {
-    fn drop(&mut self) {
-        let _ = self.memory.unpin(0, self.len);
-    }
-}
-
 impl ManagedRange {
     /// `[base, end)` of zeroed, pinned system memory. ENOMEM when there is
     /// not that much memory to pin.
@@ -135,10 +124,7 @@ impl ManagedRange {
         let memory = VmObject::new_paged(pages);
         memory.commit(0, len).map_err(|_| LxError::ENOMEM)?;
         memory.pin(0, len).map_err(|_| LxError::ENOMEM)?;
-        let pinned = Arc::new(Pinned {
-            memory: memory.clone(),
-            len,
-        });
+        let pinned = Arc::new(PinnedObject::new(memory.clone(), len));
         let phys = (0..pages)
             .map(|i| memory.committed_paddr(i).map(|p| p as u64))
             .collect::<Option<Vec<u64>>>()

@@ -42,6 +42,27 @@ impl Drop for Pins {
     }
 }
 
+/// A whole object's pages, pinned by the kernel itself (a managed range's,
+/// `/dev/nvidia-uvm`'s): unpinned when the last holder lets go, the range
+/// or the RM memory made of them on some GPU.
+pub struct PinnedObject {
+    memory: Arc<VmObject>,
+    len: usize,
+}
+
+impl PinnedObject {
+    /// The first `len` bytes of `memory`, which the caller pinned.
+    pub fn new(memory: Arc<VmObject>, len: usize) -> PinnedObject {
+        PinnedObject { memory, len }
+    }
+}
+
+impl Drop for PinnedObject {
+    fn drop(&mut self) {
+        let _ = self.memory.unpin(0, self.len);
+    }
+}
+
 /// `count` pages from user address `va` of `vmar`, pinned for writing as
 /// well as reading when `write`, for the RM to make memory of. EINVAL for an
 /// address that is not page aligned or no pages at all; EFAULT for a page
@@ -75,11 +96,16 @@ pub fn pin_user_pages(
 
 /// The runs of pages lent to the RM, in order, as `(object, offset,
 /// length)`: what the RM's process's GPUs are granted when the RM is a
-/// process's. Those [`pin_user_pages`] pinned, or a semaphore pool's (one
-/// object, whole: `/dev/nvidia-uvm`'s). `None` for pages of anything else.
+/// process's. Those [`pin_user_pages`] pinned, a managed range's (a
+/// [`PinnedObject`]), or a semaphore pool's (one object, whole:
+/// `/dev/nvidia-uvm`'s). `None` for pages of anything else.
 pub fn runs_of(pages: &nvctl::UserPages) -> Option<Vec<(Arc<VmObject>, usize, usize)>> {
     if let Some(pins) = pages.keep.downcast_ref::<Pins>() {
         return Some(pins.0.clone());
+    }
+    if let Some(whole) = pages.keep.downcast_ref::<Arc<PinnedObject>>() {
+        let len = pages.phys.len().checked_mul(PAGE_SIZE)?;
+        return (len == whole.len).then(|| alloc::vec![(whole.memory.clone(), 0, len)]);
     }
     let pool = pages.keep.downcast_ref::<nvctl::remote::KernelPages>()?;
     let vmo = pool.0.downcast_ref::<Arc<VmObject>>()?;

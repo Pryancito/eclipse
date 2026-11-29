@@ -1617,7 +1617,7 @@ fn card_roster_line(card: &nvctl::Card) -> alloc::string::String {
 
 mod pin;
 mod refused;
-pub use pin::{pin_user_pages, runs_of};
+pub use pin::{pin_user_pages, runs_of, PinnedObject};
 
 #[cfg(test)]
 mod tests;
