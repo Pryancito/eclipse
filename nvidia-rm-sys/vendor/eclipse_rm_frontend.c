@@ -1908,6 +1908,19 @@ NV_STATUS eclipse_rm_frontend_uvm_map(
                         NVOS32_ALLOC_FLAGS_FIXED_ADDRESS_ALLOCATE;
     allocParams.attr = bSmallPages ? DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _4KB)
                                    : DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _DEFAULT);
+    /*
+     * The RM aligns a virtual allocation to the compression page size too
+     * (64 KiB on Turing, gvaspaceApplyDefaultAlignment) unless told the
+     * alignment, and a fixed address below that alignment is then nowhere to
+     * be placed: NV_ERR_INSUFFICIENT_RESOURCES. Memory mapped here is never
+     * compressed, so 4 KiB pages need only 4 KiB alignment, as UVM asks
+     * (nvGpuOpsAllocVirtual): cuMemHostRegister of malloc'd memory is.
+     */
+    if (bSmallPages)
+    {
+        allocParams.flags |= NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE;
+        allocParams.alignment = RM_PAGE_SIZE;
+    }
     allocParams.offset = base;
     allocParams.size = length;
     allocParams.hVASpace = hVaSpace;
