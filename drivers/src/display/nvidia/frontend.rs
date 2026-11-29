@@ -24,8 +24,7 @@ pub mod remote;
 pub use nvidia_rm_sys::frontend::events::{set_event_sink, UnixEvent, NV_ERR_INVALID_EVENT};
 pub use nvidia_rm_sys::frontend::user_pages::UserPages;
 pub use nvidia_rm_sys::frontend::uvm::{
-    take_map_failure as uvm_take_map_failure, ExternalMapping, MapFailure, P2pCaps, Pages,
-    SkedRange, NV_ERR_INVALID_CLIENT,
+    ExternalMapping, MapFailure, P2pCaps, Pages, SkedRange, NV_ERR_INVALID_CLIENT,
 };
 pub use nvidia_rm_sys::frontend::{
     caching, copy_version, layout_mismatch, rm_version, set_user_range_validator, version_check,
@@ -221,6 +220,15 @@ pub fn uvm_va_space_device(
 
 /// `nvidia_rm_sys::frontend::uvm::map_external`, refused with
 /// `NV_ERR_NOT_READY` while there is no RM core to map in.
+/// Where the last refused [`uvm_map_external`] stopped, and the GPU VA
+/// space's ranges, once: the served RM's when a process serves it.
+pub fn uvm_take_map_failure() -> Option<MapFailure> {
+    if remote::served().is_some() {
+        return remote::take_map_failure();
+    }
+    nvidia_rm_sys::frontend::uvm::take_map_failure()
+}
+
 pub fn uvm_map_external(caller: &Caller, m: &ExternalMapping) -> Result<u32, NV_STATUS> {
     if let Some(served) = remote::served() {
         if !served.rm_up() {

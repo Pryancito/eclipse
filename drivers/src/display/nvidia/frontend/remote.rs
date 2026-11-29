@@ -48,8 +48,8 @@
 //! Everything the device files ask of the RM is carried.
 
 use super::{
-    Caller, Card, ExternalMapping, MmapContext, MmapMemory, NonstallPoll, P2pCaps, Pages,
-    RawMmapContext, SkedRange, UserPages, CALLER_NAME_LEN, GPU_UUID_LEN,
+    Caller, Card, ExternalMapping, MapFailure, MmapContext, MmapMemory, NonstallPoll, P2pCaps,
+    Pages, RawMmapContext, SkedRange, UserPages, CALLER_NAME_LEN, GPU_UUID_LEN,
 };
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -535,7 +535,13 @@ impl Served {
         caller: &Caller,
         m: &ExternalMapping,
     ) -> Result<u32, NV_STATUS> {
-        self.uvm_result(op::UVM_MAP_EXTERNAL, caller, &encode_external(m))
+        let (word, back) =
+            self.uvm_call(op::UVM_MAP_EXTERNAL, 0, Some(caller), &encode_external(m))?;
+        let result = decode_result(word).unwrap_or(Err(NV_ERR_OPERATING_SYSTEM));
+        if result.is_err() {
+            *MAP_FAILURE.lock() = decode_failure(&back);
+        }
+        result
     }
 
     pub(super) fn uvm_free(&self, caller: &Caller, h_client: u32, h_object: u32) -> NV_STATUS {
@@ -724,6 +730,60 @@ fn decode_external(b: &[u8]) -> Option<ExternalMapping> {
         length: u64_at(b, 32),
         read_only: flag(u32_at(b, 40))?,
     })
+}
+
+/// Where a failed mapping stopped and the GPU VA space's ranges
+/// (`MapFailure`), after a refused [`op::UVM_MAP_EXTERNAL`]: its four
+/// `u32` and nine `u64`, in order.
+pub const FAILURE_LEN: usize = 88;
+
+fn encode_failure(f: &MapFailure) -> Vec<u8> {
+    let mut b = words(&[f.stage, f.status, f.small_pages, f.ranges]);
+    for w in [
+        f.base,
+        f.length,
+        f.offset,
+        f.va_start,
+        f.va_limit,
+        f.internal_start,
+        f.internal_limit,
+        f.server_start,
+        f.server_limit,
+    ] {
+        b.extend_from_slice(&w.to_le_bytes());
+    }
+    b
+}
+
+fn decode_failure(b: &[u8]) -> Option<MapFailure> {
+    if b.len() != FAILURE_LEN {
+        return None;
+    }
+    let w = |i: usize| u64_at(b, 16 + 8 * i);
+    Some(MapFailure {
+        stage: u32_at(b, 0),
+        status: u32_at(b, 4),
+        small_pages: u32_at(b, 8),
+        ranges: u32_at(b, 12),
+        base: w(0),
+        length: w(1),
+        offset: w(2),
+        va_start: w(3),
+        va_limit: w(4),
+        internal_start: w(5),
+        internal_limit: w(6),
+        server_start: w(7),
+        server_limit: w(8),
+    })
+}
+
+/// What the served RM said of the last mapping it refused, until
+/// [`take_map_failure`].
+static MAP_FAILURE: Mutex<Option<MapFailure>> = Mutex::new(None);
+
+/// What the served RM said of the last mapping it refused, once.
+pub(super) fn take_map_failure() -> Option<MapFailure> {
+    MAP_FAILURE.lock().take()
 }
 
 /// A `SkedRange` on the link: the three handles, 4 bytes at zero, base
@@ -1015,6 +1075,10 @@ pub trait Rm {
     fn uvm_map_external(&self, _caller: &Caller, _m: &ExternalMapping) -> Result<u32, NV_STATUS> {
         Err(NV_ERR_NOT_SUPPORTED)
     }
+    /// Where the last refused [`Rm::uvm_map_external`] stopped, once.
+    fn uvm_take_map_failure(&self) -> Option<MapFailure> {
+        None
+    }
     fn uvm_free(&self, _caller: &Caller, _h_client: u32, _h_object: u32) -> NV_STATUS {
         NV_ERR_NOT_SUPPORTED
     }
@@ -1119,6 +1183,10 @@ impl Rm for ThisRm {
 
     fn uvm_map_external(&self, caller: &Caller, m: &ExternalMapping) -> Result<u32, NV_STATUS> {
         super::uvm_map_external(caller, m)
+    }
+
+    fn uvm_take_map_failure(&self) -> Option<MapFailure> {
+        nvidia_rm_sys::frontend::uvm::take_map_failure()
     }
 
     fn uvm_free(&self, caller: &Caller, h_client: u32, h_object: u32) -> NV_STATUS {
@@ -1277,7 +1345,13 @@ fn answer_uvm(
         }
         op::UVM_MAP_EXTERNAL => {
             let m = decode_external(msg).ok_or(EINVAL)?;
-            Ok(encode_result(rm.uvm_map_external(caller, &m)))
+            let result = rm.uvm_map_external(caller, &m);
+            if result.is_err() {
+                if let Some(f) = rm.uvm_take_map_failure() {
+                    out.extend_from_slice(&encode_failure(&f));
+                }
+            }
+            Ok(encode_result(result))
         }
         op::UVM_FREE => {
             if msg.len() != 8 {
