@@ -95,8 +95,12 @@ pub const NVIDIA: &str = "nvidia";
 /// and the boot does not say `unetcard=kernel`; the others only if
 /// `udriver=pcnet@N` asks. Its window is its memory BAR (BAR 1).
 pub const PCNET: &str = "pcnet";
+/// A virtio console (QEMU `virtconsole`, on the virtio-mmio bank of the
+/// `virt` machines): userspace's unless the boot says `uconsole=kernel`
+/// ([`leave_console`]). Its driver there serves it as `/dev/hvc0`.
+pub const VIRTIO_CONSOLE: &str = "virtio-console";
 /// The kinds that can be reserved.
-const KINDS: [&str; 12] = [
+const KINDS: [&str; 13] = [
     VIRTIO_BLK,
     VIRTIO_NET,
     E1000E,
@@ -109,6 +113,7 @@ const KINDS: [&str; 12] = [
     XHCI,
     NVIDIA,
     PCNET,
+    VIRTIO_CONSOLE,
 ];
 
 /// How the device is reached.
@@ -1158,6 +1163,37 @@ pub fn leave_input(gateway: bool) {
     }
 }
 
+/// Whether the virtio consoles are left to userspace without the boot
+/// naming them: see [`leave_console`].
+static CONSOLE_UNASKED: AtomicBool = AtomicBool::new(false);
+/// How many: one service serves the first ([`VIRTIO_CONSOLE`]); a machine
+/// has one.
+const CONSOLE_UNASKED_MAX: usize = 1;
+
+/// Leave the first virtio console to `udrv-virtio-console` in userspace,
+/// which serves it as `/dev/hvc0`, unless the boot says `uconsole=kernel`
+/// (`user` false), where the kernel's driver takes it as one more serial
+/// line. The kernel's console is its first serial line, which a virtio
+/// console never is on the machines that have one. Before the buses are
+/// probed.
+pub fn leave_console(user: bool) {
+    if user {
+        info!("udriver: the first virtio console is for userspace");
+        CONSOLE_UNASKED.store(true, Ordering::Release);
+    }
+}
+
+/// A bus found a virtio console: count it, and answer whether it is left
+/// to userspace, in which case the caller must not touch it.
+pub fn reserve_virtio_console(
+    transport: Transport,
+    paddr: usize,
+    size: usize,
+    wiring: Wiring,
+) -> bool {
+    reserve_if(VIRTIO_CONSOLE, true, transport, paddr, size, || wiring)
+}
+
 /// Whether the xHCI controllers are left to userspace without the boot
 /// naming them: see [`leave_xhci`].
 static XHCI_UNASKED: AtomicBool = AtomicBool::new(false);
@@ -1434,6 +1470,9 @@ fn reserve_with(
         // ([`E1000E_UNASKED_MAX`]).
         || (kind == E1000E && index < E1000E_UNASKED_MAX && first_e1000e_unasked())
         || (kind == PCNET && index == 0 && first_pcnet_unasked())
+        || (kind == VIRTIO_CONSOLE
+            && index < CONSOLE_UNASKED_MAX
+            && CONSOLE_UNASKED.load(Ordering::Acquire))
         // The kernel has no disk driver but for the boot disk of an aarch64
         // machine with no initrd ([`keep_boot_disk`]): a virtio disk, an
         // NVMe or an AHCI controller (`crate::pci_disks`) is userspace's or

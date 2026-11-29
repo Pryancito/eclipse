@@ -45,6 +45,8 @@ pub const KIND_NVIDIA: usize = 12;
 /// An AMD PCnet network card (`udriver=pcnet@N`): its window is BAR 1,
 /// the memory one: see [`crate::pcnet`].
 pub const KIND_PCNET: usize = 13;
+/// A virtio console (`virtio-console@N`): see [`crate::console`].
+pub const KIND_VIRTIO_CONSOLE: usize = 14;
 
 /// The rest of a PCI function this process holds, beyond the window of its
 /// claim (`ECLIPSE_DEVICE_PCI_FN`): its other memory BARs, and its
