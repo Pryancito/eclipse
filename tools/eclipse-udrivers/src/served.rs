@@ -51,6 +51,16 @@ pub const OP_IOCTL_IOV: u32 = 6;
 pub const OP_MMAP: u32 = 7;
 pub const OP_READY: u32 = 16;
 
+/// A reply's op is its low half; the high half is how long this process
+/// spent on it, in µs, which the kernel's `/proc/gpulink` shows.
+pub const OP_MASK: u32 = 0xffff;
+
+/// Say in `reply` how long it took since `since`, its request read.
+fn stamp(reply: &mut Msg, since: std::time::Instant) {
+    let us = since.elapsed().as_micros().clamp(1, 0xffff) as u32;
+    reply.op = (reply.op & OP_MASK) | (us << 16);
+}
+
 /// In an `ioctl`'s reply, in `a`: the slot holds an [`Iov`], what more of
 /// the program's memory it needs.
 pub const IOCTL_FETCH: u64 = 1;
@@ -637,11 +647,15 @@ impl Node {
                 Ok(n) => n,
                 Err(e) => return e,
             };
+            let read_at = std::time::Instant::now();
             let mut dev = lock.lock().unwrap_or_else(|p| p.into_inner());
             *self.held.lock().unwrap_or_else(|p| p.into_inner()) = Some(Vec::new());
             out.clear();
             for req in buf.iter().take(got) {
-                let reply = answer(&mut *dev, self, req);
+                let mut reply = answer(&mut *dev, self, req);
+                if let Some(r) = reply.as_mut() {
+                    stamp(r, read_at);
+                }
                 if let Some(held) = self.held.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
                     out.append(held);
                 }
@@ -685,8 +699,9 @@ impl Node {
         std::thread::scope(|scope| {
             for _ in 0..workers.clamp(1, SLOTS) {
                 scope.spawn(|| {
-                    while let Some(req) = queue.take() {
-                        if let Some(reply) = answer(self, &req) {
+                    while let Some((req, read_at)) = queue.take() {
+                        if let Some(mut reply) = answer(self, &req) {
+                            stamp(&mut reply, read_at);
                             self.write_apart(&reply);
                         }
                     }
@@ -694,7 +709,7 @@ impl Node {
             }
             let why = self.run_with(&std::sync::Mutex::new(()), |_, node, req| {
                 if apart(req) {
-                    queue.give(*req);
+                    queue.give(*req, std::time::Instant::now());
                     None
                 } else {
                     answer(node, req)
@@ -722,22 +737,24 @@ impl Node {
 /// came.
 #[derive(Default)]
 struct Pool {
-    queue: std::sync::Mutex<(std::collections::VecDeque<Msg>, bool)>,
+    /// Each request with when it was read, and whether the node is gone.
+    #[allow(clippy::type_complexity)]
+    queue: std::sync::Mutex<(std::collections::VecDeque<(Msg, std::time::Instant)>, bool)>,
     more: std::sync::Condvar,
 }
 
 impl Pool {
-    fn give(&self, req: Msg) {
+    fn give(&self, req: Msg, read_at: std::time::Instant) {
         self.queue
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .0
-            .push_back(req);
+            .push_back((req, read_at));
         self.more.notify_one();
     }
 
     /// The next request, waiting for one; none once the node is gone.
-    fn take(&self) -> Option<Msg> {
+    fn take(&self) -> Option<(Msg, std::time::Instant)> {
         let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
         loop {
             if let Some(req) = q.0.pop_front() {
@@ -785,17 +802,33 @@ mod tests {
             reqid,
             ..Msg::default()
         };
-        pool.give(msg(1));
-        pool.give(msg(2));
-        assert_eq!(pool.take().map(|m| m.reqid), Some(1));
-        assert_eq!(pool.take().map(|m| m.reqid), Some(2));
+        let now = std::time::Instant::now();
+        pool.give(msg(1), now);
+        pool.give(msg(2), now);
+        assert_eq!(pool.take().map(|m| m.0.reqid), Some(1));
+        assert_eq!(pool.take().map(|m| m.0.reqid), Some(2));
         // A thread waiting for the next is let go by the close.
         let waiting = {
             let pool = pool.clone();
             std::thread::spawn(move || pool.take())
         };
         pool.close();
-        assert_eq!(waiting.join().unwrap(), None);
+        assert!(waiting.join().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_reply_says_how_long_it_took_in_the_high_half_of_its_op() {
+        let mut reply = Msg {
+            op: OP_IOCTL,
+            ..Msg::default()
+        };
+        let since = std::time::Instant::now() - std::time::Duration::from_micros(300);
+        stamp(&mut reply, since);
+        assert_eq!(reply.op & OP_MASK, OP_IOCTL);
+        assert!(reply.op >> 16 >= 300);
+        // At most what the half holds.
+        stamp(&mut reply, since - std::time::Duration::from_secs(1));
+        assert_eq!(reply.op, OP_IOCTL | 0xffff << 16);
     }
 
     #[test]

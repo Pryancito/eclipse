@@ -51,6 +51,10 @@ struct Kind {
     us: AtomicU64,
     max_us: AtomicU64,
     turns: AtomicU64,
+    /// Of `us`: what the server said it spent, and from the answer heard
+    /// to the caller on its way again.
+    served_us: AtomicU64,
+    late_us: AtomicU64,
 }
 
 static KINDS_SEEN: [Kind; KINDS] = [const {
@@ -59,10 +63,15 @@ static KINDS_SEEN: [Kind; KINDS] = [const {
         us: AtomicU64::new(0),
         max_us: AtomicU64::new(0),
         turns: AtomicU64::new(0),
+        served_us: AtomicU64::new(0),
+        late_us: AtomicU64::new(0),
     }
 }; KINDS];
+/// count, us, turns, served_us, late_us.
+const COLS: usize = 5;
+
 /// What each kind had at the last read, and when that was (µs).
-static LAST: lock::Mutex<Option<(u64, Vec<[u64; 3]>)>> = lock::Mutex::new(None);
+static LAST: lock::Mutex<Option<(u64, Vec<[u64; COLS]>)>> = lock::Mutex::new(None);
 
 /// Where `op` (with `a`, its first word) is counted: ops below 256 as
 /// themselves, a card's ioctl at 256 and its number, an RM escape at 512
@@ -79,8 +88,10 @@ fn kind_of(op: u32, a: u64) -> Option<usize> {
     }
 }
 
-/// A request of `op` (first word `a`) took `us` and `turns` turns.
-pub fn note(op: u32, a: u64, us: u64, turns: u64) {
+/// A request of `op` (first word `a`) took `us` and `turns` turns; the
+/// server said it spent `served_us` of it, and the caller went on `late_us`
+/// after its answer was heard.
+pub fn note(op: u32, a: u64, us: u64, turns: u64, served_us: u64, late_us: u64) {
     let Some(k) = kind_of(op, a) else {
         return;
     };
@@ -89,6 +100,8 @@ pub fn note(op: u32, a: u64, us: u64, turns: u64) {
     kind.us.fetch_add(us, Ordering::Relaxed);
     kind.max_us.fetch_max(us, Ordering::Relaxed);
     kind.turns.fetch_add(turns, Ordering::Relaxed);
+    kind.served_us.fetch_add(served_us, Ordering::Relaxed);
+    kind.late_us.fetch_add(late_us, Ordering::Relaxed);
 }
 
 /// A call of op `op` of the syncobj gateway (`ECLIPSE_SYNCOBJ`) took
@@ -118,35 +131,37 @@ fn name(k: usize) -> String {
 /// What went since the last read (since boot, the first time), the kinds
 /// that took longest in all first; the longest single trip since boot.
 pub fn report(now_us: u64) -> String {
-    let now: Vec<[u64; 3]> = KINDS_SEEN
+    let now: Vec<[u64; COLS]> = KINDS_SEEN
         .iter()
         .map(|k| {
             [
                 k.count.load(Ordering::Relaxed),
                 k.us.load(Ordering::Relaxed),
                 k.turns.load(Ordering::Relaxed),
+                k.served_us.load(Ordering::Relaxed),
+                k.late_us.load(Ordering::Relaxed),
             ]
         })
         .collect();
     let (since, before) = LAST
         .lock()
         .replace((now_us, now.clone()))
-        .unwrap_or((0, alloc::vec![[0; 3]; KINDS]));
+        .unwrap_or((0, alloc::vec![[0; COLS]; KINDS]));
     report_of(now_us.saturating_sub(since), &before, &now)
 }
 
-fn report_of(window_us: u64, before: &[[u64; 3]], now: &[[u64; 3]]) -> String {
-    let mut rows: Vec<(usize, u64, u64, u64)> = now
+fn report_of(window_us: u64, before: &[[u64; COLS]], now: &[[u64; COLS]]) -> String {
+    let mut rows: Vec<(usize, [u64; COLS])> = now
         .iter()
         .zip(before)
         .enumerate()
-        .map(|(k, (n, b))| (k, n[0] - b[0], n[1] - b[1], n[2] - b[2]))
-        .filter(|r| r.1 > 0)
+        .map(|(k, (n, b))| (k, core::array::from_fn(|i| n[i] - b[i])))
+        .filter(|r: &(usize, [u64; COLS])| r.1[0] > 0)
         .collect();
-    rows.sort_by_key(|r| core::cmp::Reverse(r.2));
+    rows.sort_by_key(|r| core::cmp::Reverse(r.1[1]));
     // The syncobj calls are the driver's of the kernel, not trips to it.
-    let trips: u64 = rows.iter().filter(|r| r.0 < SYNC).map(|r| r.1).sum();
-    let spent: u64 = rows.iter().filter(|r| r.0 < SYNC).map(|r| r.2).sum();
+    let trips: u64 = rows.iter().filter(|r| r.0 < SYNC).map(|r| r.1[0]).sum();
+    let spent: u64 = rows.iter().filter(|r| r.0 < SYNC).map(|r| r.1[1]).sum();
     let mut s = String::new();
     let _ = writeln!(
         s,
@@ -155,15 +170,22 @@ fn report_of(window_us: u64, before: &[[u64; 3]], now: &[[u64; 3]]) -> String {
         window_us / 1000,
         spent
     );
-    let _ = writeln!(s, "kind          count  avg_us  max_us  turns/trip");
-    for (k, count, us, turns) in rows.iter().take(32) {
+    // srv: what the server said it spent; late: from its answer heard to
+    // the caller going on. The rest of avg is the way there and back.
+    let _ = writeln!(
+        s,
+        "kind          count  avg_us  max_us  srv_us late_us turns"
+    );
+    for (k, [count, us, turns, served, late]) in rows.iter().take(32) {
         let _ = writeln!(
             s,
-            "{:<12} {:>6} {:>7} {:>7} {:>11}",
+            "{:<12} {:>6} {:>7} {:>7} {:>7} {:>7} {:>5}",
             name(*k),
             count,
             us / count,
             KINDS_SEEN[*k].max_us.load(Ordering::Relaxed),
+            served / count,
+            late / count,
             turns / count
         );
     }
@@ -189,16 +211,18 @@ mod tests {
 
     #[test]
     fn the_report_says_what_went_in_its_window_longest_first() {
-        let mut before = alloc::vec![[0u64; 3]; KINDS];
+        let mut before = alloc::vec![[0u64; COLS]; KINDS];
         let mut now = before.clone();
-        before[83] = [5, 500, 5];
-        now[83] = [15, 1500, 25];
-        now[256 + 0x52] = [4, 4000, 40];
+        before[83] = [5, 500, 5, 0, 0];
+        now[83] = [15, 1500, 25, 0, 0];
+        now[256 + 0x52] = [4, 4000, 40, 3000, 200];
         let s = report_of(5_000_000, &before, &now);
         let lines: Vec<&str> = s.lines().collect();
         assert_eq!(lines[0], "14 trips in 5000 ms, 5000 us waiting in all");
         assert!(lines[2].starts_with("ioctl 0x52"), "{}", s);
         assert!(lines[2].contains(" 1000 "), "{}", s);
+        // What the server spent, and how late its caller went on.
+        assert!(lines[2].contains("    750      50 "), "{}", s);
         assert!(lines[3].starts_with("op 83"), "{}", s);
         assert_eq!(
             lines.len(),
@@ -209,10 +233,10 @@ mod tests {
 
     #[test]
     fn a_driver_s_calls_of_the_syncobj_table_are_said_but_are_no_trips() {
-        let before = alloc::vec![[0u64; 3]; KINDS];
+        let before = alloc::vec![[0u64; COLS]; KINDS];
         let mut now = before.clone();
-        now[256 + 0x52] = [2, 600, 10];
-        now[SYNC + 10] = [8, 4000, 0];
+        now[256 + 0x52] = [2, 600, 10, 0, 0];
+        now[SYNC + 10] = [8, 4000, 0, 0, 0];
         let s = report_of(1_000_000, &before, &now);
         let lines: Vec<&str> = s.lines().collect();
         assert_eq!(lines[0], "2 trips in 1000 ms, 600 us waiting in all");

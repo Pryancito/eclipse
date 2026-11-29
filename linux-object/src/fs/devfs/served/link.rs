@@ -22,7 +22,7 @@ use zircon_object::object::{KernelObject, KickOn, Signal};
 use zircon_object::vm::{VmAddressRegion, VmObject};
 use zircon_object::{ZxError, ZxResult};
 
-use super::wire::{self, Msg, MSG, OP_READY, SLOTS, SLOT_LEN};
+use super::wire::{self, Msg, MSG, OP_MASK, OP_READY, SLOTS, SLOT_LEN};
 use crate::fs::served::between_looks;
 
 const SLOT_BITS: u32 = SLOTS.trailing_zeros();
@@ -71,6 +71,11 @@ pub(super) struct Link {
     ret_a: [AtomicU64; SLOTS],
     ret_len: [AtomicU32; SLOTS],
     ret_fh: [AtomicU32; SLOTS],
+    /// How long the server says it spent on each answer (µs, the high
+    /// half of its reply's `op`), and when the answer was heard (µs):
+    /// what `/proc/gpulink` splits a trip by ([`super::trips`]).
+    ret_served: [AtomicU32; SLOTS],
+    ret_heard: [AtomicU64; SLOTS],
     /// The address space of the program whose `ioctl` is in each slot, for
     /// as long as it waits: what the server may read and write of it
     /// ([`Link::asker`]).
@@ -155,6 +160,8 @@ impl Link {
             ret_a: [const { AtomicU64::new(0) }; SLOTS],
             ret_len: [const { AtomicU32::new(0) }; SLOTS],
             ret_fh: [const { AtomicU32::new(0) }; SLOTS],
+            ret_served: [const { AtomicU32::new(0) }; SLOTS],
+            ret_heard: [const { AtomicU64::new(0) }; SLOTS],
             asker: [const { lock::Mutex::new(None) }; SLOTS],
             dead: AtomicBool::new(false),
             answered_at: AtomicU64::new(0),
@@ -265,7 +272,7 @@ impl Link {
             if reply.reqid == PING_REQID {
                 continue;
             }
-            if reply.op == OP_READY {
+            if reply.op & OP_MASK == OP_READY {
                 if let Some(ready) = &*self.ready.lock() {
                     ready(reply.fh, reply.a);
                 }
@@ -283,6 +290,8 @@ impl Link {
             self.ret_a[slot].store(reply.a, Ordering::Relaxed);
             self.ret_len[slot].store(reply.len, Ordering::Relaxed);
             self.ret_fh[slot].store(reply.fh, Ordering::Relaxed);
+            self.ret_served[slot].store(reply.op >> 16, Ordering::Relaxed);
+            self.ret_heard[slot].store(now_us(), Ordering::Relaxed);
             self.state[slot].store(ANSWERED, Ordering::Release);
         }
         n
@@ -516,6 +525,8 @@ impl Link {
             between_looks(&mut away);
             trip.turns += 1;
         }
+        trip.served_us = self.ret_served[slot].load(Ordering::Relaxed) as u64;
+        trip.heard_us = self.ret_heard[slot].load(Ordering::Relaxed);
         let status = self.status[slot].load(Ordering::Relaxed);
         if status < 0 {
             give_back(self);
@@ -532,6 +543,10 @@ impl Link {
     }
 }
 
+fn now_us() -> u64 {
+    kernel_hal::timer::timer_now().as_micros() as u64
+}
+
 /// One request as `/proc/gpulink` counts it ([`super::trips`]), noted
 /// however the request ends.
 struct Trip {
@@ -539,6 +554,10 @@ struct Trip {
     a: u64,
     start_us: u64,
     turns: u64,
+    /// What the server says it spent (µs; 0 from one that does not say).
+    served_us: u64,
+    /// When its answer was heard (µs; 0 for none).
+    heard_us: u64,
 }
 
 impl Trip {
@@ -546,16 +565,25 @@ impl Trip {
         Self {
             op,
             a,
-            start_us: kernel_hal::timer::timer_now().as_micros() as u64,
+            start_us: now_us(),
             turns: 0,
+            served_us: 0,
+            heard_us: 0,
         }
     }
 }
 
 impl Drop for Trip {
     fn drop(&mut self) {
-        let us = (kernel_hal::timer::timer_now().as_micros() as u64).saturating_sub(self.start_us);
-        super::trips::note(self.op, self.a, us, self.turns);
+        let now = now_us();
+        let us = now.saturating_sub(self.start_us);
+        // From the answer heard to the caller on its way again.
+        let late = if self.heard_us == 0 {
+            0
+        } else {
+            now.saturating_sub(self.heard_us)
+        };
+        super::trips::note(self.op, self.a, us, self.turns, self.served_us, late);
     }
 }
 
