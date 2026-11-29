@@ -9,7 +9,9 @@
 //! control directory ([`crate::sysmon::request`]), as lunarmon does.
 //!
 //! What a service is said to be is its file's first comment line; which
-//! ones the page will not turn off is the page's block (`esenciales`).
+//! ones the page will not turn off is the page's block (`esenciales`). The
+//! drivers init makes from `/etc/eclipse/drivers`, one per device, have no
+//! file: they come from init's state, and are never turned off here.
 
 use std::path::{Path, PathBuf};
 
@@ -162,6 +164,26 @@ pub fn lee(dir: &Path, svcs: &[Svc], esenciales: &[&str]) -> Vec<Servicio> {
         s.esencial = esenciales.contains(&nombre);
         s.ahora = svcs.iter().find(|x| x.name == nombre).cloned();
         out.push(s);
+    }
+    // The drivers init made from a manifest (`/etc/eclipse/drivers`) have
+    // no file here: one per device, named after where it sits. They are
+    // listed from what init says, and none is turned off here: a driver
+    // left off is a device left dead.
+    for x in svcs {
+        if x.udriver.is_some() && !out.iter().any(|s| s.nombre == x.name) && nombre_ok(&x.name) {
+            out.push(Servicio {
+                nombre: x.name.clone(),
+                que: String::new(),
+                exec: x.exec.clone(),
+                tipo: x.kind.clone(),
+                escritorio: false,
+                udriver: x.udriver.clone(),
+                log: x.log.clone(),
+                al_arrancar: true,
+                esencial: true,
+                ahora: Some(x.clone()),
+            });
+        }
     }
     out.sort_by(|a, b| a.nombre.cmp(&b.nombre));
     out
