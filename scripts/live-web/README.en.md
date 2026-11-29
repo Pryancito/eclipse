@@ -68,7 +68,7 @@ connection Eclipse opens goes out as a
 nginx and what it allows (only ports 80 and 443, no private IPs) are in
 `deploy/wisp/` of the website repository.
 
-Inside Eclipse the card is driven by `eclipse-netstack` (`unet.service`), which
+Inside Eclipse the card is driven by `eclipse-netstack` (the `virtio-net` driver in `/etc/eclipse/drivers`), which
 asks for its address over DHCP about half a minute after the shell prompt.
 With `?net=0` in the URL the machine boots without a network.
 

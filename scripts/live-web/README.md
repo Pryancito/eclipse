@@ -68,7 +68,7 @@ hasta un servidor que abre la conexión de verdad. Ese servidor, su nginx y lo
 que permite (solo los puertos 80 y 443, ninguna IP privada) están en
 `deploy/wisp/` del repositorio de la web.
 
-Dentro de Eclipse la tarjeta la lleva `eclipse-netstack` (`unet.service`), y
+Dentro de Eclipse la tarjeta la lleva `eclipse-netstack` (el driver `virtio-net` de `/etc/eclipse/drivers`), y
 pide su dirección por DHCP medio minuto después de que salga el intérprete. Con
 `?net=0` en la URL la máquina arranca sin red.
 

@@ -221,86 +221,9 @@ const NFS_USES: [&str; 4] = [
 /// device to the kernel -- as an interface, as a disk -- and serves it
 /// until it is killed.
 pub(super) fn write_services(localbin: &Path, svc_dir: &Path) {
-    // The card: the first one, which is what `network` is ordered after.
-    fs::write(
-        svc_dir.join("unet.service"),
-        b"# The virtio network card, which the kernel leaves to userspace\n\
-          # (it has no driver for it): the network stack that runs as a\n\
-          # process, or the card's driver alone. See\n\
-          # /usr/local/bin/eclipse-unet.\n\
-          exec = /usr/local/bin/eclipse-unet\n\
-          type = respawn\n\
-          udriver = virtio-net@0\n",
-    )
-    .unwrap();
-    // The kernel's own first card, on a boot that lends it (one with no
-    // virtio card): the kernel lists it beside what it left.
-    fs::write(
-        svc_dir.join("knet.service"),
-        b"# The first network card the kernel drives, lent to the network\n\
-          # stack that runs as a process (a machine with no virtio card). See\n\
-          # /usr/local/bin/eclipse-unet.\n\
-          exec = /usr/local/bin/eclipse-unet kernel\n\
-          type = respawn\n\
-          udriver = kernel-net@0\n",
-    )
-    .unwrap();
-    // The first e1000e, when the boot leaves it to userspace: the stack
-    // claims it and drives it itself.
-    fs::write(
-        svc_dir.join("enet.service"),
-        b"# The first e1000e network card, left to userspace by the boot\n\
-          # (udriver=e1000e@0): the network stack that runs as a process, which\n\
-          # is its driver too. See /usr/local/bin/eclipse-unet.\n\
-          exec = /usr/local/bin/eclipse-unet e1000e\n\
-          type = respawn\n\
-          udriver = e1000e@0\n",
-    )
-    .unwrap();
-    // The first PCnet, the same: the stack claims it and drives it.
-    fs::write(
-        svc_dir.join("pnet.service"),
-        b"# The first AMD PCnet network card, left to userspace by the boot\n\
-          # (udriver=pcnet@0): the network stack that runs as a process, which\n\
-          # is its driver too. See /usr/local/bin/eclipse-unet.\n\
-          exec = /usr/local/bin/eclipse-unet pcnet\n\
-          type = respawn\n\
-          udriver = pcnet@0\n",
-    )
-    .unwrap();
-    // The first GENET (the Raspberry Pi 4's), the same.
-    fs::write(
-        svc_dir.join("gnet.service"),
-        b"# The GENET Ethernet of a Raspberry Pi 4, left to userspace by the\n\
-          # boot (genet@0, unless ugenet=kernel): the network stack that runs\n\
-          # as a process, which is its driver too. See /usr/local/bin/eclipse-unet.\n\
-          exec = /usr/local/bin/eclipse-unet genet\n\
-          type = respawn\n\
-          udriver = genet@0\n",
-    )
-    .unwrap();
-    // The first GEM (the Raspberry Pi 5's, behind its RP1), the same.
-    fs::write(
-        svc_dir.join("mnet.service"),
-        b"# The Cadence GEM Ethernet of a Raspberry Pi 5, left to userspace by\n\
-          # the boot (macb@0, unless umacb=kernel): the network stack that runs\n\
-          # as a process, which is its driver too. See /usr/local/bin/eclipse-unet.\n\
-          exec = /usr/local/bin/eclipse-unet macb\n\
-          type = respawn\n\
-          udriver = macb@0\n",
-    )
-    .unwrap();
-    // The GMAC of an Allwinner D1, the same.
-    fs::write(
-        svc_dir.join("snet.service"),
-        b"# The GMAC Ethernet of an Allwinner D1, left to userspace by the boot\n\
-          # (sunxi-gmac@0, unless ugmac=kernel): the network stack that runs\n\
-          # as a process, which is its driver too. See /usr/local/bin/eclipse-unet.\n\
-          exec = /usr/local/bin/eclipse-unet sunxi-gmac\n\
-          type = respawn\n\
-          udriver = sunxi-gmac@0\n",
-    )
-    .unwrap();
+    // The network cards are manifests too (below): the stack process that
+    // drives them is the same as before, one per kind of card the boot left
+    // or lent, and what it runs is this wrapper.
     fs::write(
         localbin.join("eclipse-unet"),
         b"#!/bin/sh\n\
@@ -387,6 +310,7 @@ pub(super) fn write_services(localbin: &Path, svc_dir: &Path) {
         .chain(numbered("unvme", CONTROLLERS_SERVED))
         .chain(numbered("uahci", CONTROLLERS_SERVED))
         .chain(["vconsole", "vgpu", "ups2", "unvidia"].map(String::from))
+        .chain(["unet", "knet", "enet", "pnet", "gnet", "mnet", "snet"].map(String::from))
     {
         let _ = fs::remove_file(svc_dir.join(format!("{name}.service")));
     }
@@ -810,7 +734,72 @@ impl LinuxRootfs {
 
 /// The manifests of the drivers of devices the kernel leaves to userspace,
 /// in `/etc/eclipse/drivers`: what each takes and what runs for it.
-pub(super) const DRIVER_MANIFESTS: [(&str, &str); 10] = [
+pub(super) const DRIVER_MANIFESTS: [(&str, &str); 17] = [
+    // The network cards: the stack that runs as a process takes them, a
+    // stack per card in one process for every card of its kind, and is
+    // their driver too (the kernel's own cards it borrows). One process per
+    // kind, as the services were, so `instances = one`; the card it starts
+    // with is the first (`eclipse-netstack 0`). See /usr/local/bin/eclipse-unet.
+    (
+        "virtio-net",
+        "# The virtio network card, which the kernel leaves to userspace (it\n\
+         # has no driver for it): the network stack that runs as a process, or\n\
+         # the card's driver alone (unetdriver=process). See\n\
+         # /usr/local/bin/eclipse-unet.\n\
+         exec = /usr/local/bin/eclipse-unet\n\
+         instances = one\n\
+         match = kind virtio-net\n",
+    ),
+    (
+        "kernel-net",
+        "# The first network card the kernel drives, lent to the network stack\n\
+         # that runs as a process (a machine with no card the stack drives\n\
+         # itself). See /usr/local/bin/eclipse-unet.\n\
+         exec = /usr/local/bin/eclipse-unet kernel\n\
+         instances = one\n\
+         match = kind kernel-net\n",
+    ),
+    (
+        "e1000e",
+        "# The Intel e1000 and e1000e cards the boot left to userspace\n\
+         # (unetcard=kernel keeps them): the network stack that runs as a\n\
+         # process, which is their driver too. See /usr/local/bin/eclipse-unet.\n\
+         exec = /usr/local/bin/eclipse-unet e1000e\n\
+         instances = one\n\
+         match = kind e1000e\n",
+    ),
+    (
+        "pcnet",
+        "# The AMD PCnet card the boot left to userspace: the network stack\n\
+         # that runs as a process, which is its driver too.\n\
+         exec = /usr/local/bin/eclipse-unet pcnet\n\
+         instances = one\n\
+         match = kind pcnet\n",
+    ),
+    (
+        "genet",
+        "# The GENET Ethernet of a Raspberry Pi 4 (ugenet=kernel keeps it): the\n\
+         # network stack that runs as a process, which is its driver too.\n\
+         exec = /usr/local/bin/eclipse-unet genet\n\
+         instances = one\n\
+         match = kind genet\n",
+    ),
+    (
+        "macb",
+        "# The Cadence GEM Ethernet of a Raspberry Pi 5 (umacb=kernel keeps\n\
+         # it): the network stack that runs as a process, its driver too.\n\
+         exec = /usr/local/bin/eclipse-unet macb\n\
+         instances = one\n\
+         match = kind macb\n",
+    ),
+    (
+        "sunxi-gmac",
+        "# The GMAC Ethernet of an Allwinner D1 (ugmac=kernel keeps it): the\n\
+         # network stack that runs as a process, its driver too.\n\
+         exec = /usr/local/bin/eclipse-unet sunxi-gmac\n\
+         instances = one\n\
+         match = kind sunxi-gmac\n",
+    ),
     (
         "virtio-blk",
         "# Virtio disks the kernel left to userspace (all of them but an\n\
