@@ -115,36 +115,6 @@ pub(crate) fn idle_work_pending() -> bool {
     f()
 }
 
-/// Called right before the halt and right after it returns, interrupts off
-/// both times. The kernel's lazy-TLB marks (`kernel_hal::tlb_lazy_enter` and
-/// `kernel_hal::tlb_lazy_exit`): a CPU in between runs no thread, so a user
-/// page-table shootdown may skip it and leave it a flush to do on the way out.
-static HALT_ENTER_HOOK: AtomicUsize = AtomicUsize::new(0);
-static HALT_EXIT_HOOK: AtomicUsize = AtomicUsize::new(0);
-
-pub fn set_halt_hooks(enter: fn(), exit: fn()) {
-    HALT_ENTER_HOOK.store(enter as usize, Ordering::Release);
-    HALT_EXIT_HOOK.store(exit as usize, Ordering::Release);
-}
-
-#[inline]
-fn run_hook(slot: &AtomicUsize) {
-    let f = slot.load(Ordering::Acquire);
-    if f != 0 {
-        // SAFETY: the word came from `set_halt_hooks`, which only takes `fn()`.
-        let f: fn() = unsafe { core::mem::transmute(f) };
-        f()
-    }
-}
-
-pub(crate) fn run_halt_enter_hook() {
-    run_hook(&HALT_ENTER_HOOK)
-}
-
-pub(crate) fn run_halt_exit_hook() {
-    run_hook(&HALT_EXIT_HOOK)
-}
-
 pub(crate) fn run_idle_callback() -> bool {
     let f = IDLE_CALLBACK.load(Ordering::Acquire);
     if f != 0 {

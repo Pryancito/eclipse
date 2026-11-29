@@ -216,6 +216,11 @@ pub struct PciPlace {
     /// BAR, `(0, 0)` for an I/O BAR, the upper half of a 64-bit one, or
     /// none.
     pub bars: [(usize, usize); 6],
+    /// Its identity, `vendor << 16 | device`, as the bus read it; 0 when
+    /// not known.
+    pub id: u32,
+    /// Its class code, `class << 16 | subclass << 8 | prog_if`.
+    pub class: u32,
 }
 
 /// Whether `width` bytes at `offset` are an access the configuration space
@@ -1914,6 +1919,64 @@ pub fn find_pci(pci_id: u32, index: usize) -> Option<Arc<UserDevice>> {
         .cloned()
 }
 
+/// The devices left to userspace as `/proc/udevices` lists them: one to a
+/// line, its name as `/proc/udrivers` gives it (`hda@1`), a tab, where it
+/// is (`pci:0000:01:00.1`, `mmio:0xa003e00`, `ports:0x60`, `-` when the
+/// kernel does not know), and for a PCI function a tab and
+/// `id=VVVV:DDDD class=CCSSPP`. Where it is does not change from one boot
+/// to the next as the number of a kind can, and the identity and the
+/// class are what a driver is matched to it by.
+pub fn described() -> Vec<alloc::string::String> {
+    let functions = PCI_FUNCTIONS.lock().clone();
+    RESERVED
+        .lock()
+        .iter()
+        .map(|d| describe(d, &functions))
+        .collect()
+}
+
+/// One line of [`described`], with the bus's functions at hand: a place a
+/// claim carries may have no identity (the gateway's tests make one), and
+/// the bus's own record of the function then gives it.
+fn describe(d: &UserDevice, functions: &[PciPlace]) -> alloc::string::String {
+    let name = spec_name(d.kind, d.pci_id, d.index);
+    let place = d.pci.or_else(|| match d.transport {
+        Transport::Pci | Transport::VirtioPci { .. } => function_with_bar(functions, d.paddr),
+        _ => None,
+    });
+    match (place, d.transport) {
+        (Some(p), _) => {
+            let known = functions
+                .iter()
+                .find(|f| (f.bus, f.device, f.function) == (p.bus, p.device, p.function));
+            let id = if p.id != 0 {
+                p.id
+            } else {
+                known.map_or(d.pci_id, |f| f.id)
+            };
+            let class = if p.class != 0 {
+                p.class
+            } else {
+                known.map_or(0, |f| f.class)
+            };
+            alloc::format!(
+                "{name}\tpci:0000:{:02x}:{:02x}.{:x}\tid={:04x}:{:04x} class={:06x}",
+                p.bus,
+                p.device,
+                p.function,
+                id >> 16,
+                id & 0xffff,
+                class
+            )
+        }
+        (None, Transport::Ports) => alloc::format!("{name}\tports:{:#x}", d.paddr),
+        (None, Transport::VirtioMmio | Transport::Mmio { .. }) => {
+            alloc::format!("{name}\tmmio:{:#x}", d.paddr)
+        }
+        (None, _) => alloc::format!("{name}\t-"),
+    }
+}
+
 /// The reserved device of `kind` with this index, if there is one.
 pub fn find(kind: &str, index: usize) -> Option<Arc<UserDevice>> {
     RESERVED
@@ -1937,6 +2000,7 @@ mod tests {
             device,
             function: 0,
             bars,
+            ..PciPlace::default()
         };
         let nic = place(
             2,
@@ -2116,6 +2180,54 @@ mod tests {
             pci: None,
             claimed: AtomicBool::new(false),
         }
+    }
+
+    /// `/proc/udevices`: a PCI function says where it sits and what it is,
+    /// read off the bus's record when its claim carries no place; a
+    /// devicetree window and an i8042 say their address.
+    #[test]
+    fn a_device_is_described_by_where_it_sits_and_what_it_is() {
+        let mut regs = [0u8; 16];
+        let mut hda = device(Transport::Pci, &mut regs);
+        hda.kind = HDA;
+        hda.index = 1;
+        hda.paddr = 0xfe08_0000;
+        let mut bars = [(0, 0); 6];
+        bars[0] = (0xfe08_0000, 0x4000);
+        let on_bus = PciPlace {
+            bus: 1,
+            device: 0,
+            function: 1,
+            bars,
+            id: 0x10de_10f9,
+            class: 0x04_03_00,
+        };
+        assert_eq!(
+            describe(&hda, &[on_bus]),
+            "hda@1\tpci:0000:01:00.1\tid=10de:10f9 class=040300"
+        );
+        // A place the claim carries wins, and the bus fills in what it lacks.
+        hda.pci = Some(PciPlace {
+            id: 0,
+            class: 0,
+            ..on_bus
+        });
+        assert_eq!(
+            describe(&hda, &[on_bus]),
+            "hda@1\tpci:0000:01:00.1\tid=10de:10f9 class=040300"
+        );
+        // Nowhere on the bus: said so, not made up.
+        hda.pci = None;
+        assert_eq!(describe(&hda, &[]), "hda@1\t-");
+
+        let mut gmac = device(Transport::Mmio { facts: [0, 0] }, &mut regs);
+        gmac.kind = GENET;
+        gmac.paddr = 0xfd58_0000;
+        assert_eq!(describe(&gmac, &[on_bus]), "genet@0\tmmio:0xfd580000");
+        let mut kbd = device(Transport::Ports, &mut regs);
+        kbd.kind = I8042;
+        kbd.paddr = I8042_PORT;
+        assert_eq!(describe(&kbd, &[]), "i8042@0\tports:0x60");
     }
 
     #[test]

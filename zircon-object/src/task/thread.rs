@@ -2245,6 +2245,11 @@ pub(super) fn activate_user_paging(table: kernel_hal::PhysAddr) {
             kernel_hal::vm::activate_paging(table);
         }
     }
+    // The table may be the one this CPU has had loaded since it put a
+    // thread down, and a flush of it left for now: see
+    // `kernel_hal::vm::take_up_user_paging`.
+    #[cfg(target_os = "none")]
+    kernel_hal::vm::take_up_user_paging();
 }
 
 /// The page table each CPU has loaded for a user thread, and its root,
@@ -2401,6 +2406,13 @@ impl Future for ThreadSwitchFuture {
         // executor idle callback in `zCore::utils::wait_for_exit` — and
         // (b) on thread teardown in `CurrentThread::drop`, both of which run
         // before any process page table can be freed.
+        //
+        // Loaded, and no longer read through: until a poll loads a table
+        // again (`activate_user_paging`) nothing on this CPU touches user
+        // memory, so whoever changes this address space meanwhile leaves
+        // the flush to that poll instead of interrupting this CPU for it.
+        #[cfg(target_os = "none")]
+        kernel_hal::vm::put_down_user_paging();
         ret
     }
 }

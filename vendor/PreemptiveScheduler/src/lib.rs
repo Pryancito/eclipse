@@ -86,7 +86,7 @@ pub use runtime::{
     need_resched_pending, note_heap_smash_suspected, quota_passed_urgent, resched_ipis_sent,
     run_until_idle, runnable_task_count, sched_rescue_kick_stats, sched_steal_stats,
     sched_tasks_moved, sched_weak_stats, sched_yield, set_halt_poll_ns, set_handoff,
-    set_halt_hooks, set_idle_callback, set_idle_work_hook, set_now_ns_hook, set_resched_ipi_sender,
+    set_idle_callback, set_idle_work_hook, set_now_ns_hook, set_resched_ipi_sender,
     set_smt_siblings, set_wake_latency, set_wakeup_preempt, spawn, spawn_with_affinity,
     stack_high_water, take_need_resched, wake_entry_stats, wake_latency_enabled,
     wake_latency_stats, wakeup_preempt_enabled, wakeup_preempt_stats, warm_runtimes,

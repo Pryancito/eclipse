@@ -1597,10 +1597,10 @@ impl VmAddressRegion {
             return;
         }
         // Not under the page-table lock, for the reason `unmap_taken_mappings`
-        // gives: the ack-wait must not run with an IRQ-off lock held. The
-        // strict flush: halted CPUs are waited for as well (see
-        // `kernel_hal::remote_flush_tlb_tables`).
-        kernel_hal::remote_flush_tlb_tables(root);
+        // gives: the ack-wait must not run with an IRQ-off lock held.
+        // Table pages are freed next, so an idle CPU that keeps this table
+        // loaded is interrupted too, not left to flush when it wakes.
+        kernel_hal::remote_flush_tlb_aspace_tables_freed(None, Some(root));
         drop(tables);
     }
 

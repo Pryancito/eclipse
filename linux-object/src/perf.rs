@@ -780,15 +780,6 @@ pub fn kernel_report() -> String {
     );
     let suspect = busy.attribution();
     let _ = writeln!(out, "busy attribution: {}", suspect);
-    // User page-table shootdowns: rounds that had to IPI, the IPIs, and the
-    // halted CPUs that were spared one (they flush on their way out of the
-    // halt instead). Since boot.
-    let (tlb_rounds, tlb_ipis, tlb_lazy) = kernel_hal::tlb_shootdown_counts();
-    let _ = writeln!(
-        out,
-        "tlb shootdowns: {} rounds, {} IPIs, {} halted CPUs skipped",
-        tlb_rounds, tlb_ipis, tlb_lazy
-    );
     let _ = writeln!(
         out,
         "  (idle-cb work {:.0}%, weak-yield {:.0}/s, task-polls {:.0}/s, tick {:.0}% user, timer {:.0}/s{})",
@@ -1294,6 +1285,17 @@ pub fn kernel_report() -> String {
             misses
         );
     }
+    // A CPU that has a process's page table loaded and no thread running
+    // through it is not interrupted for a flush of it: each one left is an
+    // interrupt not sent and a wait the flusher did not make, and the
+    // second number is how many times a CPU found one to make when it took
+    // a thread up.
+    let (left, made) = kernel_hal::lazy_tlb_stats();
+    let _ = writeln!(
+        out,
+        "tlb flushes:  {} left to a CPU with no thread instead of interrupting it, {} made on taking one up",
+        left, made
+    );
     // How long a task that became runnable waited for a CPU. The one interval
     // no other line here can see: both ends of it are in the scheduler, on
     // (usually) different CPUs, and every mechanism between them has already

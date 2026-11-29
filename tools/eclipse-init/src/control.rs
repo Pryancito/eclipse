@@ -70,7 +70,7 @@ pub(crate) fn parse_request(file_name: &str) -> Option<(Verb, &str)> {
     let ok = !name.is_empty()
         && name
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b));
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.:".contains(&b));
     ok.then_some((verb, name))
 }
 

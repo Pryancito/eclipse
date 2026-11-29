@@ -322,7 +322,7 @@ int main(void) {
     assert(!exists(path2));
 
     /* === 10. la tabla de rutas propias === */
-    assert(ECLIPSE_OWNED_COUNT == 8);
+    assert(ECLIPSE_OWNED_COUNT == 9);
     assert(ESP_LOADER_COUNT == 6);
 
     printf("TODO BIEN\n");

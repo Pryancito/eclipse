@@ -1034,6 +1034,7 @@ fn an_nvidia_gpu_s_holder_reaches_its_bars_and_only_the_config_registers_a_drive
         device: 2,
         function: 1,
         bars,
+        ..udev::PciPlace::default()
     };
     assert!(udev::reserve_pci_fn(
         udev::NVIDIA,
