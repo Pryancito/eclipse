@@ -1193,6 +1193,10 @@ fn eclipse_gateway_call(proc: &Arc<Process>, num: u32, args: &[usize; 6]) -> isi
             Ok(()) => 0,
             Err(e) => status(e),
         },
+        display_lend::ECLIPSE_DISPLAY_LEND => match display_lend::display_lend(proc, args) {
+            Ok(()) => 0,
+            Err(e) => status(e),
+        },
         device_port::ECLIPSE_DEVICE_PORT => device_port::device_port(proc, args),
         device_pci::ECLIPSE_DEVICE_PCI_FN => device_pci::device_pci_fn(proc, args),
         gem_serve::ECLIPSE_GEM => gem_serve::gem(proc, args),
@@ -3348,6 +3352,8 @@ mod dev_serve;
 mod device_pci;
 #[cfg(feature = "zircon-gateway")]
 mod device_port;
+#[cfg(feature = "zircon-gateway")]
+mod display_lend;
 #[cfg(feature = "zircon-gateway")]
 mod fifo_turn;
 #[cfg(feature = "zircon-gateway")]

@@ -167,6 +167,13 @@ pub fn user_console(cmdline: &str) -> bool {
     value(cmdline, "uconsole") != Some("kernel") && !is_off(cmdline, "zircon.gateway")
 }
 
+/// Whether a boot leaves its virtio GPU to the driver in userspace
+/// (`zcore_drivers::user::leave_virtio_gpu`): unless it says
+/// `uvgpu=kernel` or has no gateway for that driver.
+pub fn user_virtio_gpu(cmdline: &str) -> bool {
+    value(cmdline, "uvgpu") != Some("kernel") && !is_off(cmdline, "zircon.gateway")
+}
+
 /// Whether a boot leaves a GPU's HDMI/DP audio function to the driver in
 /// userspace with the first HD Audio controller ([`user_hda`]): unless it
 /// says `uhdmi=kernel`, where the kernel's HD Audio driver keeps it.

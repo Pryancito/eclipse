@@ -159,6 +159,11 @@ cfg_if! {
             (info.width as usize).saturating_mul(info.height as usize)
         }
 
+        /// Whether the graphic console has its display already.
+        pub(crate) fn graphic_console_ready() -> bool {
+            GRAPHIC_DISPLAY.try_get().is_some()
+        }
+
         pub(crate) fn init_graphic_console(display: Arc<dyn DisplayScheme>) {
             let info = display.info();
             GRAPHIC_DISPLAY.init_once_by(display.clone());

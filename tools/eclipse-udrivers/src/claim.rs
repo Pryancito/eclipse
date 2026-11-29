@@ -47,6 +47,8 @@ pub const KIND_NVIDIA: usize = 12;
 pub const KIND_PCNET: usize = 13;
 /// A virtio console (`virtio-console@N`): see [`crate::console`].
 pub const KIND_VIRTIO_CONSOLE: usize = 14;
+/// A virtio GPU (`virtio-gpu@N`): see [`crate::gpu`].
+pub const KIND_VIRTIO_GPU: usize = 15;
 
 /// The rest of a PCI function this process holds, beyond the window of its
 /// claim (`ECLIPSE_DEVICE_PCI_FN`): its other memory BARs, and its
@@ -334,6 +336,33 @@ pub fn driver_flags(out: &mut [u8]) -> Result<usize, Status> {
 pub fn hdmi_kick() -> Result<(), Status> {
     // SAFETY: no pointers.
     unsafe { zx::call(nr::ECLIPSE_HDMI_KICK, [0; 6]) }.map(|_| ())
+}
+
+/// Pin `len` bytes of the contiguous VMO `vmo` (one this process was
+/// lent) for the device of `bti`: where the device sees them. The pin lasts
+/// as long as the process.
+pub fn pin_contiguous(bti: Handle, vmo: Handle, len: usize) -> Result<u64, String> {
+    let mut daddr: u64 = 0;
+    let mut pmt: Handle = 0;
+    // SAFETY: the kernel writes one address into `daddr` (a contiguous pin
+    // has one) and a handle into `pmt`.
+    unsafe {
+        zx::call8(
+            nr::BTI_PIN,
+            [
+                bti as usize,
+                BTI_PERM_READ | BTI_PERM_WRITE | BTI_CONTIGUOUS,
+                vmo as usize,
+                0,
+                len,
+                &mut daddr as *mut u64 as usize,
+                1,
+                &mut pmt as *mut Handle as usize,
+            ],
+        )
+    }
+    .map_err(|e| format!("bti_pin: {e}"))?;
+    Ok(daddr)
 }
 
 /// DMA memory: contiguous, pinned, and mapped here.

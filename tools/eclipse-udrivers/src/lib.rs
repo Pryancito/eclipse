@@ -20,6 +20,7 @@ pub mod blk;
 pub mod channel;
 pub mod claim;
 pub mod console;
+pub mod gpu;
 pub mod e1000e;
 pub mod evdev;
 pub mod fifo;

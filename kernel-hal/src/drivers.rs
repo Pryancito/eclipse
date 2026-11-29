@@ -283,6 +283,21 @@ pub fn install_hotplug_sink() {
     zcore_drivers::hotplug::set_sink(add_device_hotplug, remove_device_hotplug);
 }
 
+/// Register a display a driver in userspace scans out
+/// (`zcore_drivers::display::LentDisplay`), once: the kernel's console goes
+/// to it when the boot found no other display, and it is flushed 30 times
+/// a second, as a virtio GPU of the kernel's is. Never taken away: see
+/// [`add_device_hosted`].
+pub fn add_lent_display(display: Arc<dyn DisplayScheme>) {
+    DEVICES.add_device(Device::Display(display.clone()));
+    #[cfg(feature = "graphic")]
+    if !crate::console::graphic_console_ready() {
+        crate::console::init_graphic_console(display.clone());
+    }
+    #[cfg(not(feature = "libos"))]
+    crate::thread::spawn(crate::common::future::DisplayFlushFuture::new(display, 30));
+}
+
 /// Returns all devices which implement the [`BlockScheme`].
 pub fn all_block() -> &'static DeviceList<dyn BlockScheme> {
     &DEVICES.block

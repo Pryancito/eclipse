@@ -58,6 +58,7 @@ pub mod nr {
     pub const ECLIPSE_DRIVER_FLAGS: i64 = 0x401d;
     pub const ECLIPSE_INTERRUPT_WAIT_FOR: i64 = 0x401e;
     pub const ECLIPSE_HDMI_KICK: i64 = 0x401f;
+    pub const ECLIPSE_DISPLAY_LEND: i64 = 0x4020;
 }
 
 /// A `zx_status_t` that is not `ZX_OK`.
