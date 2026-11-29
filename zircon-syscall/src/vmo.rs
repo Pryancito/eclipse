@@ -351,21 +351,31 @@ impl Syscall<'_> {
                 }
                 vmo.zero(offset, len)
             }
-            // The caches these keep coherent are coherent on their own here,
-            // so the range is checked and nothing is done. Any of them used
-            // to be `unimplemented!()`: a kernel panic a driver could ask for
-            // with `ZX_VMO_OP_CACHE_SYNC` after a DMA transfer.
+            // Every committed page of the range is written back from the
+            // caches and dropped from them (`kernel_hal::mem::frame_flush`),
+            // whichever of the four is asked: what a driver needs of memory a
+            // device that does not snoop the caches reads or writes (an
+            // Allwinner D1's GMAC). Where the caches are coherent that does
+            // nothing a reader can tell. Invalidating without writing back
+            // is not offered: a line the process dirtied is written, not
+            // lost. Any of them used to be `unimplemented!()`: a kernel panic
+            // a driver could ask for with `ZX_VMO_OP_CACHE_SYNC` after a DMA
+            // transfer.
             VmoOpType::CacheSync | VmoOpType::CacheClean | VmoOpType::CacheCleanInvalidate => {
                 if !rights.contains(Rights::READ) {
                     return Err(ZxError::ACCESS_DENIED);
                 }
-                vmo_range_check(&vmo, offset, len)
+                vmo_range_check(&vmo, offset, len)?;
+                flush_committed(&vmo, offset, len);
+                Ok(())
             }
             VmoOpType::CacheInvalidate => {
                 if !rights.contains(Rights::WRITE) {
                     return Err(ZxError::ACCESS_DENIED);
                 }
-                vmo_range_check(&vmo, offset, len)
+                vmo_range_check(&vmo, offset, len)?;
+                flush_committed(&vmo, offset, len);
+                Ok(())
             }
             // Locking is for discardable objects, which do not exist here.
             VmoOpType::Lock | VmoOpType::Unlock => Err(ZxError::NOT_SUPPORTED),
@@ -378,6 +388,22 @@ impl Syscall<'_> {
         let vmo = proc.get_object_with_rights::<VmObject>(handle_value, Rights::MAP)?;
         let policy = CachePolicy::try_from(policy).or(Err(ZxError::INVALID_ARGS))?;
         (*vmo).set_cache_policy(policy)
+    }
+}
+
+/// Write back and drop from the caches every committed page that
+/// `[offset, offset + len)` touches. A page not committed has nothing in
+/// them to lose.
+fn flush_committed(vmo: &VmObject, offset: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let first = offset / PAGE_SIZE;
+    let end = (offset + len).div_ceil(PAGE_SIZE);
+    for page in first..end {
+        if let Some(paddr) = vmo.committed_paddr(page) {
+            kernel_hal::mem::frame_flush(paddr);
+        }
     }
 }
 

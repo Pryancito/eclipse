@@ -461,47 +461,11 @@ where
     }
 
     pub fn pinctrl_gpio_set_gmac(&mut self) {
-        // pctl->membase VA: 0xffffffd00405c000, name pinctrl@2000000 PA: 0x2000000
-
-        // PE_CFG0
-        self.pinctrl_gpio_set(0xc0, 0x88888888);
-
-        // PE_PULL0, Pull_up/down disable, u-boot
-        self.pinctrl_gpio_set(0xe4, 0x0);
-
-        // PE_DRV0, multi driving select level0
-        self.pinctrl_gpio_set(0xd4, 0x0);
-
-        // PE_CFG1
-        self.pinctrl_gpio_set(0xc4, 0x88888888);
-
-        // PE_PULL0, Pull_up/down disable, u-boot
-        self.pinctrl_gpio_set(0xe4, 0x0);
-
-        // PE_DRV1, multi driving select level0
-        self.pinctrl_gpio_set(0xd8, 0x0);
+        pins_to_gmac(self.pinctrl);
     }
 
     pub fn pinctrl_gpio_reset_gmac_phy(&mut self) {
-        // set GPIO direction to output
-
-        // PE Data Register
-        // index 16
-        self.pinctrl_gpio_set(0xd0, 0x0);
-
-        // PE_CFG2, PE16 select Output
-        self.pinctrl_gpio_set(0xc8, 0xf1);
-
-        // sleep 50 milliseconds
-
-        // PE Data Register
-        // index 16
-        self.pinctrl_gpio_set(0xd0, 0x10000); //第16位？
-
-        // PE_CFG2, PE16 select Output
-        self.pinctrl_gpio_set(0xc8, 0xf1);
-
-        // sleep 50 milliseconds
+        reset_phy(self.pinctrl);
     }
 
     pub fn set_rx_mode(&mut self) {
@@ -1209,62 +1173,21 @@ where
     }
 
     pub fn power_on(&mut self) {
-        let mut value: u32 = read_volatile((self.base_phy + EMAC_EPHY_CLK_REG0) as *mut u32);
-        value &= !(1 << 15); // select EXT_PHY
-
-        write_volatile((self.base_phy + EMAC_EPHY_CLK_REG0) as *mut u32, value);
+        power_on(self.base_phy);
     }
 
     pub fn clk_enable(&mut self) {
-        // reset_control_deassert()
-        // 注, clock未初始化好的话，mdio read phy无法读到有效数据
-        self.deassert_emac_reset();
-
-        // enable ephy clk
-        let mut value: u32 = read_volatile((self.base_ccu + EMAC_25M_CLK_REG) as *mut u32);
-        value |= 0b11 << 30;
-        write_volatile((self.base_ccu + EMAC_25M_CLK_REG) as *mut u32, value);
-
-        // clk_prepare_enable()
-
-        let mut clk_value: u32 = read_volatile((self.base_phy + EMAC_EPHY_CLK_REG0) as *mut u32);
-        info!("clk enable, Read PHY CLK: {:#x}", clk_value);
-        // RGMII接口，支持10/100/1000 Mbps速率
-        if self.phy_mode == RGMII {
-            clk_value |= 0x00000004; // set RGMII
-        } else {
-            clk_value &= !0x00000004;
-        }
-
-        clk_value &= !0x00002003; // clear RMII_EN, ETCS
-
-        if (self.phy_mode == RGMII) || (self.phy_mode == GMII) {
-            clk_value |= 0x00000002; // set ETCS=2
-
-        // RMII接口，支持10/100 Mbps速率
-        } else if self.phy_mode == RMII {
-            clk_value |= 0x00002001;
-        }
-
-        // Adjust Tx/Rx clock delay
-        clk_value &= !(0x07 << 10);
-        clk_value |= (self.tx_delay & 0x07) << 10;
-        clk_value &= !(0x1F << 5);
-        clk_value |= (self.rx_delay & 0x1F) << 5;
-
-        info!("clk enable, write clk value: {:#x}", clk_value);
-        write_volatile((self.base_phy + EMAC_EPHY_CLK_REG0) as *mut u32, clk_value);
+        clk_enable(
+            self.base_ccu,
+            self.base_phy,
+            self.phy_mode,
+            self.tx_delay,
+            self.rx_delay,
+        );
     }
 
     pub fn deassert_emac_reset(&mut self) {
-        let mut value: u32 = read_volatile((self.base_ccu + EMAC_BGR_REG) as *mut u32);
-        info!("Read CCU value: {:#x}", value);
-        value &= !(1 << 16); // assert reset
-        write_volatile((self.base_ccu + EMAC_BGR_REG) as *mut u32, value);
-
-        value |= 1 << 16; // deassert reset
-        value |= 1; // enable bus clock
-        write_volatile((self.base_ccu + EMAC_BGR_REG) as *mut u32, value);
+        deassert_emac_reset(self.base_ccu);
     }
 
     pub fn interrupt_status(&mut self) -> i32 {
@@ -1544,17 +1467,7 @@ where
     }
 
     pub fn pinctrl_gpio_set(&mut self, offset: u32, value: u32) {
-        // 0x0 <= offset <= 0x0350
-        assert!(
-            offset <= 0x0350,
-            "Invalid gpio register offset: {:#x}",
-            offset
-        );
-
-        let mut regval: u32 = read_volatile((self.pinctrl + offset) as *mut u32);
-        //regval |= value;
-        info!("GPIO offset: {:#x}, read regval: {:#x}", offset, regval);
-        write_volatile((self.pinctrl + offset) as *mut u32, value);
+        pinctrl_gpio_set(self.pinctrl, offset, value);
     }
 
     pub fn hash_filter(&mut self, low: u32, high: u32) {
@@ -1719,6 +1632,150 @@ where
     pub fn mdio_reset(&mut self) {
         write_volatile((self.base + GETH_MDIO_ADDR) as *mut u32, 4 << 2);
     }
+}
+
+/// The address the driver gives a GMAC whose own makes no sense:
+/// [`MAC_ADDR`]. The board has none of its own anywhere this driver reads.
+pub fn fallback_mac() -> [u8; 6] {
+    let mut mac = [0u8; 6];
+    for (b, s) in mac.iter_mut().zip(MAC_ADDR.split(':')) {
+        *b = u8::from_str_radix(s, 16).unwrap_or(0);
+    }
+    mac
+}
+
+/// What is around the D1's GMAC put in order, as [`RTL8211F::open`] does it
+/// before it touches the MAC: the pins of port E to the GMAC, the PHY
+/// selected and its RGMII clock and delays set, the EMAC out of reset with
+/// its clocks on, and the PHY's reset line pulsed. For a GMAC left to
+/// userspace (`zcore_drivers::user::reserve_sunxi_gmac`), whose driver has
+/// only the MAC's window: the pin controller, the CCU and the system
+/// configuration block are the board's, not the card's.
+///
+/// The caller has mapped [`PINCTRL_GPIO_BASE`] (with [`CCU_BASE`] in its
+/// second page) and [`SYS_CFG_BASE`], as `rtlx_init` does.
+pub fn board_up() {
+    pins_to_gmac(PINCTRL_GPIO_BASE);
+    power_on(SYS_CFG_BASE);
+    clk_enable(CCU_BASE, SYS_CFG_BASE, RGMII, TX_DELAY, RX_DELAY);
+    reset_phy(PINCTRL_GPIO_BASE);
+}
+
+fn pins_to_gmac(pinctrl: u32) {
+    // pctl->membase VA: 0xffffffd00405c000, name pinctrl@2000000 PA: 0x2000000
+
+    // PE_CFG0
+    pinctrl_gpio_set(pinctrl, 0xc0, 0x88888888);
+
+    // PE_PULL0, Pull_up/down disable, u-boot
+    pinctrl_gpio_set(pinctrl, 0xe4, 0x0);
+
+    // PE_DRV0, multi driving select level0
+    pinctrl_gpio_set(pinctrl, 0xd4, 0x0);
+
+    // PE_CFG1
+    pinctrl_gpio_set(pinctrl, 0xc4, 0x88888888);
+
+    // PE_PULL0, Pull_up/down disable, u-boot
+    pinctrl_gpio_set(pinctrl, 0xe4, 0x0);
+
+    // PE_DRV1, multi driving select level0
+    pinctrl_gpio_set(pinctrl, 0xd8, 0x0);
+}
+
+fn reset_phy(pinctrl: u32) {
+    // set GPIO direction to output
+
+    // PE Data Register
+    // index 16
+    pinctrl_gpio_set(pinctrl, 0xd0, 0x0);
+
+    // PE_CFG2, PE16 select Output
+    pinctrl_gpio_set(pinctrl, 0xc8, 0xf1);
+
+    // sleep 50 milliseconds
+
+    // PE Data Register
+    // index 16
+    pinctrl_gpio_set(pinctrl, 0xd0, 0x10000); //第16位？
+
+    // PE_CFG2, PE16 select Output
+    pinctrl_gpio_set(pinctrl, 0xc8, 0xf1);
+
+    // sleep 50 milliseconds
+}
+
+fn power_on(base_phy: u32) {
+    let mut value: u32 = read_volatile((base_phy + EMAC_EPHY_CLK_REG0) as *mut u32);
+    value &= !(1 << 15); // select EXT_PHY
+
+    write_volatile((base_phy + EMAC_EPHY_CLK_REG0) as *mut u32, value);
+}
+
+fn clk_enable(base_ccu: u32, base_phy: u32, phy_mode: usize, tx_delay: u32, rx_delay: u32) {
+    // reset_control_deassert()
+    // 注, clock未初始化好的话，mdio read phy无法读到有效数据
+    deassert_emac_reset(base_ccu);
+
+    // enable ephy clk
+    let mut value: u32 = read_volatile((base_ccu + EMAC_25M_CLK_REG) as *mut u32);
+    value |= 0b11 << 30;
+    write_volatile((base_ccu + EMAC_25M_CLK_REG) as *mut u32, value);
+
+    // clk_prepare_enable()
+
+    let mut clk_value: u32 = read_volatile((base_phy + EMAC_EPHY_CLK_REG0) as *mut u32);
+    info!("clk enable, Read PHY CLK: {:#x}", clk_value);
+    // RGMII接口，支持10/100/1000 Mbps速率
+    if phy_mode == RGMII {
+        clk_value |= 0x00000004; // set RGMII
+    } else {
+        clk_value &= !0x00000004;
+    }
+
+    clk_value &= !0x00002003; // clear RMII_EN, ETCS
+
+    if (phy_mode == RGMII) || (phy_mode == GMII) {
+        clk_value |= 0x00000002; // set ETCS=2
+
+    // RMII接口，支持10/100 Mbps速率
+    } else if phy_mode == RMII {
+        clk_value |= 0x00002001;
+    }
+
+    // Adjust Tx/Rx clock delay
+    clk_value &= !(0x07 << 10);
+    clk_value |= (tx_delay & 0x07) << 10;
+    clk_value &= !(0x1F << 5);
+    clk_value |= (rx_delay & 0x1F) << 5;
+
+    info!("clk enable, write clk value: {:#x}", clk_value);
+    write_volatile((base_phy + EMAC_EPHY_CLK_REG0) as *mut u32, clk_value);
+}
+
+fn deassert_emac_reset(base_ccu: u32) {
+    let mut value: u32 = read_volatile((base_ccu + EMAC_BGR_REG) as *mut u32);
+    info!("Read CCU value: {:#x}", value);
+    value &= !(1 << 16); // assert reset
+    write_volatile((base_ccu + EMAC_BGR_REG) as *mut u32, value);
+
+    value |= 1 << 16; // deassert reset
+    value |= 1; // enable bus clock
+    write_volatile((base_ccu + EMAC_BGR_REG) as *mut u32, value);
+}
+
+fn pinctrl_gpio_set(pinctrl: u32, offset: u32, value: u32) {
+    // 0x0 <= offset <= 0x0350
+    assert!(
+        offset <= 0x0350,
+        "Invalid gpio register offset: {:#x}",
+        offset
+    );
+
+    let mut regval: u32 = read_volatile((pinctrl + offset) as *mut u32);
+    //regval |= value;
+    info!("GPIO offset: {:#x}, read regval: {:#x}", offset, regval);
+    write_volatile((pinctrl + offset) as *mut u32, value);
 }
 
 pub fn desc_set_own(desc: &mut DmaDesc) {
@@ -3628,5 +3685,28 @@ mod tests {
                 mode
             );
         }
+    }
+
+    #[test]
+    fn the_board_is_put_in_order_without_touching_the_mac() {
+        let _dev = fake::with_phy(Phy::gigabit_partner());
+        fake::write(SYS_CFG_BASE + EMAC_EPHY_CLK_REG0, 1 << 15 | 0x2001);
+        board_up();
+        // Port E to the GMAC, and PE16 (the PHY's reset) high again.
+        assert_eq!(fake::read(PINCTRL_GPIO_BASE + 0xc0), 0x8888_8888);
+        assert_eq!(fake::read(PINCTRL_GPIO_BASE + 0xc4), 0x8888_8888);
+        assert_eq!(fake::read(PINCTRL_GPIO_BASE + 0xd0), 0x1_0000);
+        // The EMAC out of reset with its bus clock, the 25 MHz clock on.
+        assert_eq!(fake::read(CCU_BASE + EMAC_BGR_REG), 1 << 16 | 1);
+        assert_eq!(fake::read(CCU_BASE + EMAC_25M_CLK_REG), 0b11 << 30);
+        // The external PHY, RGMII, ETCS 2, the delays; no RMII.
+        assert_eq!(
+            fake::read(SYS_CFG_BASE + EMAC_EPHY_CLK_REG0),
+            0x4 | 0x2 | TX_DELAY << 10 | RX_DELAY << 5
+        );
+        // The MAC's own window is the userspace driver's.
+        assert!((0..0x100)
+            .step_by(4)
+            .all(|off| fake::read(GMAC_BASE + off) == 0));
     }
 }

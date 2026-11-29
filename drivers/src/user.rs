@@ -116,8 +116,14 @@ pub const GENET: &str = "genet";
 /// ([`leave_macb`]). The network stack that runs as a process drives it
 /// (`card=macb`); what the tree says of it is in [`macb_facts`].
 pub const MACB: &str = "macb";
+/// The GMAC of an Allwinner D1 (devicetree `allwinner,sunxi-gmac`), with
+/// its RTL8211F PHY: userspace's unless the boot says `ugmac=kernel`
+/// ([`leave_sunxi_gmac`]). The kernel puts the board's pins, clocks and PHY
+/// reset in order before it leaves it ([`reserve_sunxi_gmac`]); the network
+/// stack that runs as a process drives the MAC (`card=sunxi-gmac`).
+pub const SUNXI_GMAC: &str = "sunxi-gmac";
 /// The kinds that can be reserved.
-const KINDS: [&str; 16] = [
+const KINDS: [&str; 17] = [
     VIRTIO_BLK,
     VIRTIO_NET,
     E1000E,
@@ -134,6 +140,7 @@ const KINDS: [&str; 16] = [
     VIRTIO_GPU,
     GENET,
     MACB,
+    SUNXI_GMAC,
 ];
 
 /// How the device is reached.
@@ -600,6 +607,62 @@ pub fn reserve_macb(paddr: usize, size: usize, facts: [u64; 2], wiring: Wiring) 
     })
 }
 
+/// A D1 GMAC's transmit and receive control registers, their enable bits
+/// (`CTL0`: the MAC; `CTL1`: the DMA) and its interrupt enable register
+/// (as `net::realtek::rtl8211f` has them).
+const GMAC_INT_EN: usize = 0x0C;
+const GMAC_TX_CTL0: usize = 0x10;
+const GMAC_TX_CTL1: usize = 0x14;
+const GMAC_RX_CTL0: usize = 0x24;
+const GMAC_RX_CTL1: usize = 0x28;
+const GMAC_CTL0_EN: u32 = 1 << 31;
+const GMAC_CTL1_DMA_EN: u32 = 1 << 30;
+const GMAC_RESET_SPAN: usize = GMAC_RX_CTL1 + 4;
+
+/// What the kernel knows of a D1 GMAC, as its claim hands it over: its
+/// address, in the first word as in [`genet_facts`]. The second is zero.
+pub fn sunxi_gmac_facts(mac: [u8; 6]) -> [u64; 2] {
+    [genet_facts(Some(mac), None, false)[0], 0]
+}
+
+/// Whether the D1's GMAC goes unasked: see [`leave_sunxi_gmac`].
+static SUNXI_GMAC_UNASKED: AtomicBool = AtomicBool::new(false);
+
+/// Leave the D1's GMAC to the network stack that runs as a process, which
+/// drives it, unless the boot says `ugmac=kernel` (`user` false). Before
+/// the buses are probed.
+pub fn leave_sunxi_gmac(user: bool) {
+    if user {
+        info!("udriver: the GMAC (sunxi-gmac) is for userspace");
+        SUNXI_GMAC_UNASKED.store(true, Ordering::Release);
+    }
+}
+
+/// A bus found a D1 GMAC: count it, and answer whether it is left to
+/// userspace, in which case the caller must not drive it. `board_up` puts
+/// what is around the MAC in order (pins, clocks, the PHY's reset), which
+/// a process has no window on; it runs only when the GMAC is left.
+pub fn reserve_sunxi_gmac(
+    paddr: usize,
+    size: usize,
+    facts: [u64; 2],
+    wiring: Wiring,
+    board_up: impl FnOnce(),
+) -> bool {
+    let left = reserve_if(
+        SUNXI_GMAC,
+        true,
+        Transport::Mmio { facts },
+        paddr,
+        size,
+        || wiring,
+    );
+    if left {
+        board_up();
+    }
+    left
+}
+
 /// Whether the GENET goes unasked: see [`leave_genet`].
 static GENET_UNASKED: AtomicBool = AtomicBool::new(false);
 
@@ -969,6 +1032,27 @@ impl UserDevice {
                     let ncr = reg(MACB_NCR).read_volatile();
                     reg(MACB_NCR).write_volatile(ncr & !MACB_NCR_RE_TE);
                     reg(MACB_IDR).write_volatile(u32::MAX);
+                }
+                true
+            }
+            Transport::Mmio { .. } if self.kind == SUNXI_GMAC => {
+                if self.size < GMAC_RESET_SPAN {
+                    return false;
+                }
+                let reg = |off: usize| (vaddr + off) as *mut u32;
+                // SAFETY: as above. The DMA of both rings stops first, the
+                // MAC then, and no interrupt is left enabled.
+                unsafe {
+                    for (ctl, bit) in [
+                        (GMAC_TX_CTL1, GMAC_CTL1_DMA_EN),
+                        (GMAC_RX_CTL1, GMAC_CTL1_DMA_EN),
+                        (GMAC_TX_CTL0, GMAC_CTL0_EN),
+                        (GMAC_RX_CTL0, GMAC_CTL0_EN),
+                    ] {
+                        let v = reg(ctl).read_volatile();
+                        reg(ctl).write_volatile(v & !bit);
+                    }
+                    reg(GMAC_INT_EN).write_volatile(0);
                 }
                 true
             }
@@ -1648,6 +1732,7 @@ fn reserve_with(
         || (kind == VIRTIO_GPU && index < GPU_UNASKED_MAX && GPU_UNASKED.load(Ordering::Acquire))
         || (kind == GENET && index == 0 && GENET_UNASKED.load(Ordering::Acquire))
         || (kind == MACB && index == 0 && MACB_UNASKED.load(Ordering::Acquire))
+        || (kind == SUNXI_GMAC && index == 0 && SUNXI_GMAC_UNASKED.load(Ordering::Acquire))
         // The kernel has no disk driver but for the boot disk of an aarch64
         // machine with no initrd ([`keep_boot_disk`]): a virtio disk, an
         // NVMe or an AHCI controller (`crate::pci_disks`) is userspace's or
@@ -1973,6 +2058,7 @@ mod tests {
         assert_eq!(parse_spec("virtio-gpu@0"), Some((VIRTIO_GPU, 0)));
         assert_eq!(parse_spec("genet@0"), Some((GENET, 0)));
         assert_eq!(parse_spec("macb@0"), Some((MACB, 0)));
+        assert_eq!(parse_spec("sunxi-gmac@0"), Some((SUNXI_GMAC, 0)));
         assert_eq!(parse_spec("virtio-sound@0"), None);
         assert_eq!(parse_spec(""), None);
     }
@@ -2065,6 +2151,36 @@ mod tests {
         assert!(dev.reset());
         assert_eq!(window[MACB_NCR], 0b0010);
         assert_eq!(&window[MACB_IDR..MACB_IDR + 4], &[0xff; 4]);
+    }
+
+    #[test]
+    fn a_d1_gmacs_facts_carry_its_address() {
+        let mac = [0x3a, 0xc5, 0x31, 0xd5, 0xde, 0x88];
+        assert_eq!(sunxi_gmac_facts(mac), [0x1_3ac5_31d5_de88, 0]);
+    }
+
+    #[test]
+    fn a_dead_d1_gmacs_dma_and_mac_stop_and_raise_nothing() {
+        let mut window = alloc::vec![0u32; 0x100 / 4];
+        let word = |w: &[u32], off: usize| w[off / 4];
+        window[GMAC_INT_EN / 4] = 0x0000_0110;
+        window[GMAC_TX_CTL0 / 4] = 0xC000_0000;
+        window[GMAC_TX_CTL1 / 4] = 0x4000_0706;
+        window[GMAC_RX_CTL0 / 4] = 0xA000_0000;
+        window[GMAC_RX_CTL1 / 4] = 0x4000_003E;
+        let bytes = unsafe {
+            core::slice::from_raw_parts_mut(window.as_mut_ptr() as *mut u8, window.len() * 4)
+        };
+        let dev = UserDevice {
+            kind: SUNXI_GMAC,
+            ..device(Transport::Mmio { facts: [0; 2] }, bytes)
+        };
+        assert!(dev.reset());
+        assert_eq!(word(&window, GMAC_TX_CTL0), 0x4000_0000);
+        assert_eq!(word(&window, GMAC_TX_CTL1), 0x0000_0706);
+        assert_eq!(word(&window, GMAC_RX_CTL0), 0x2000_0000);
+        assert_eq!(word(&window, GMAC_RX_CTL1), 0x0000_003E);
+        assert_eq!(word(&window, GMAC_INT_EN), 0);
     }
 
     #[test]

@@ -190,6 +190,13 @@ pub fn user_macb(cmdline: &str) -> bool {
     value(cmdline, "umacb") != Some("kernel") && !is_off(cmdline, "zircon.gateway")
 }
 
+/// Whether a boot leaves the GMAC of an Allwinner D1 (`allwinner,sunxi-gmac`)
+/// to the network stack that runs as a process: unless it says
+/// `ugmac=kernel` or has no gateway for that driver.
+pub fn user_sunxi_gmac(cmdline: &str) -> bool {
+    value(cmdline, "ugmac") != Some("kernel") && !is_off(cmdline, "zircon.gateway")
+}
+
 /// Whether a boot leaves a GPU's HDMI/DP audio function to the driver in
 /// userspace with the first HD Audio controller ([`user_hda`]): unless it
 /// says `uhdmi=kernel`, where the kernel's HD Audio driver keeps it.
@@ -415,6 +422,13 @@ mod tests {
         assert!(user_macb(""));
         assert!(!user_macb("umacb=kernel"));
         assert!(!user_macb("zircon.gateway=0"));
+    }
+
+    #[test]
+    fn the_d1s_gmac_is_userspaces_unless_the_boot_keeps_it() {
+        assert!(user_sunxi_gmac(""));
+        assert!(!user_sunxi_gmac("ugmac=kernel"));
+        assert!(!user_sunxi_gmac("zircon.gateway=0"));
     }
 
     #[test]

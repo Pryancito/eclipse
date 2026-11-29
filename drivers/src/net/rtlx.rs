@@ -252,6 +252,30 @@ impl NetScheme for RTLxInterface {
     }
 }
 
+/// What is around the D1's GMAC put in order for a driver in userspace,
+/// which has only the MAC's window: the windows of the pin controller and
+/// the system configuration block mapped as [`rtlx_init`] maps them, then
+/// [`rtl8211f::board_up`]. The MAC itself is not touched.
+pub fn sunxi_board_up<F: Fn(usize, usize) -> Option<usize>>(mapper: F) -> DeviceResult {
+    mapper(rtl8211f::PINCTRL_GPIO_BASE as usize, PAGE_SIZE * 2).ok_or_else(|| {
+        warn!("rtlx: could not map the pin controller");
+        DeviceError::NoResources
+    })?;
+    mapper(rtl8211f::SYS_CFG_BASE as usize, PAGE_SIZE * 2).ok_or_else(|| {
+        warn!("rtlx: could not map the system configuration block");
+        DeviceError::NoResources
+    })?;
+    rtl8211f::board_up();
+    Ok(())
+}
+
+/// The address the kernel's driver gives the D1's GMAC, which no tree
+/// gives it: the userspace driver's too, so that an `ugmac=kernel` boot and
+/// an ordinary one are the same machine to a DHCP server.
+pub fn sunxi_gmac_mac() -> [u8; 6] {
+    rtl8211f::fallback_mac()
+}
+
 pub fn rtlx_init<F: Fn(usize, usize) -> Option<usize>>(
     irq: usize,
     mapper: F,

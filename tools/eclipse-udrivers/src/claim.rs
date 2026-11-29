@@ -55,6 +55,9 @@ pub const KIND_GENET: usize = 16;
 /// A Cadence GEM, the Raspberry Pi 5's Ethernet (`macb@N`): see
 /// [`crate::macb`]. A devicetree device ([`Claim::mmio`]).
 pub const KIND_MACB: usize = 17;
+/// The GMAC of an Allwinner D1 (`sunxi-gmac@N`): see [`crate::sunxi`]. A
+/// devicetree device ([`Claim::mmio`]).
+pub const KIND_SUNXI_GMAC: usize = 18;
 
 /// The rest of a PCI function this process holds, beyond the window of its
 /// claim (`ECLIPSE_DEVICE_PCI_FN`): its other memory BARs, and its
@@ -402,6 +405,20 @@ pub struct Dma {
     /// The pins that give the other devices of [`Dma::new_on`] the same
     /// address, for [`Dma::release_on`].
     pub also: Vec<Handle>,
+    /// A handle to the memory kept for its caches ([`Dma::new_synced`]),
+    /// for [`zx::cache_flush`].
+    pub caches: Option<Handle>,
+}
+
+/// What is done about the CPU's caches for memory a device reads and writes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Caches {
+    /// Nothing: the device snoops them.
+    Kept,
+    /// The memory is uncached ([`Dma::new_uncached`]).
+    Off,
+    /// The driver writes them back and drops them ([`Dma::new_synced`]).
+    Synced,
 }
 
 impl Dma {
@@ -465,7 +482,7 @@ impl Dma {
         len: usize,
         window: Option<(usize, usize)>,
     ) -> Result<Dma, String> {
-        Dma::made(btis, len, window, false)
+        Dma::made(btis, len, window, Caches::Kept)
     }
 
     /// [`Dma::new`] mapped uncached, here and in the kernel's view of it,
@@ -475,14 +492,30 @@ impl Dma {
     /// no cache to clean or invalidate in between. The kernel cleans the
     /// pages out of the caches as it changes them.
     pub fn new_uncached(bti: Handle, len: usize) -> Result<Dma, String> {
-        Dma::made(&[bti], len, None, true)
+        Dma::made(&[bti], len, None, Caches::Off)
+    }
+
+    /// [`Dma::new`] for a device that does not snoop the caches where
+    /// nothing makes memory uncached (an Allwinner D1's C906): the driver
+    /// writes the caches back and drops them ([`Dma::flush`]) before the
+    /// device reads what it wrote and before it reads what the device
+    /// wrote.
+    pub fn new_synced(bti: Handle, len: usize) -> Result<Dma, String> {
+        Dma::made(&[bti], len, None, Caches::Synced)
+    }
+
+    /// The caches of `len` bytes from `offset` written back and dropped:
+    /// see [`Dma::new_synced`]. Nothing for memory made otherwise.
+    pub fn flush(&self, offset: usize, len: usize) -> Result<(), Status> {
+        self.caches
+            .map_or(Ok(()), |vmo| zx::cache_flush(vmo, offset, len))
     }
 
     fn made(
         btis: &[Handle],
         len: usize,
         window: Option<(usize, usize)>,
-        uncached: bool,
+        caches: Caches,
     ) -> Result<Dma, String> {
         assert!(len.is_multiple_of(PAGE));
         let (&bti, others) = btis.split_first().expect("at least one device");
@@ -495,7 +528,7 @@ impl Dma {
             )
         }
         .map_err(|e| format!("vmo_create_contiguous: {e}"))?;
-        if uncached {
+        if caches == Caches::Off {
             // Before it is pinned, cut or mapped: the kernel refuses it after.
             // SAFETY: no pointers.
             unsafe {
@@ -561,6 +594,13 @@ impl Dma {
             }
             None => None,
         };
+        let kept = match caches {
+            Caches::Synced => Some(
+                zx::duplicate(vmo, zx::RIGHT_READ | zx::RIGHT_WRITE)
+                    .map_err(|e| format!("handle_duplicate: {e}"))?,
+            ),
+            _ => None,
+        };
         let ptr = zx::map(vmo, len)?;
         // SAFETY: `len` bytes just mapped, this process's alone so far.
         unsafe { ptr.write_bytes(0, len) };
@@ -571,6 +611,7 @@ impl Dma {
             window,
             pmt,
             also,
+            caches: kept,
         })
     }
 

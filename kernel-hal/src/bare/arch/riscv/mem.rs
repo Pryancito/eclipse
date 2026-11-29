@@ -69,6 +69,27 @@ pub fn free_pmem_regions() -> Vec<Range<PhysAddr>> {
 /// was a kernel panic that took the whole guest with it.
 pub fn frame_flush(target: PhysAddr) {
     let block = super::cpu::cbom_block_size();
+    // The Allwinner D1's C906 has no Zicbom and its DMA does not snoop the
+    // caches: its own instructions, by physical address, a 64-byte line at
+    // a time (`dcache.cipa`, clean and invalidate), then `sync.is` for them
+    // to be done. What the kernel's GMAC driver does for its rings
+    // (`net::realtek::utils`), here for a process's DMA memory
+    // (`zx_vmo_op_range`, the cache operations).
+    #[cfg(feature = "allwinner-drivers")]
+    if block == 0 {
+        const LINE: usize = 64;
+        for line in (target..target + PAGE_SIZE).step_by(LINE) {
+            // SAFETY: `dcache.cipa a0` writes back and drops the line of
+            // physical address `a0`, a frame the caller owns; the C906 has
+            // the instruction, which no assembler knows.
+            unsafe {
+                core::arch::asm!(".long 0x02b5000b", in("a0") line, options(nostack, preserves_flags))
+            };
+        }
+        // SAFETY: `sync.is` waits for the operations above; no operands.
+        unsafe { core::arch::asm!(".long 0x01b0000b", options(nostack, preserves_flags)) };
+        return;
+    }
     if block != 0 {
         let base = crate::mem::phys_to_virt(target);
         crate::common::cache_maint::for_each_line(base, PAGE_SIZE, block, |addr| {

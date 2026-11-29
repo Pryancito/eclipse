@@ -281,6 +281,17 @@ pub(super) fn write_services(localbin: &Path, svc_dir: &Path) {
           udriver = macb@0\n",
     )
     .unwrap();
+    // The GMAC of an Allwinner D1, the same.
+    fs::write(
+        svc_dir.join("snet.service"),
+        b"# The GMAC Ethernet of an Allwinner D1, left to userspace by the boot\n\
+          # (sunxi-gmac@0, unless ugmac=kernel): the network stack that runs\n\
+          # as a process, which is its driver too. See /usr/local/bin/eclipse-unet.\n\
+          exec = /usr/local/bin/eclipse-unet sunxi-gmac\n\
+          type = respawn\n\
+          udriver = sunxi-gmac@0\n",
+    )
+    .unwrap();
     fs::write(
         localbin.join("eclipse-unet"),
         b"#!/bin/sh\n\
@@ -298,7 +309,8 @@ pub(super) fn write_services(localbin: &Path, svc_dir: &Path) {
           # eclipse-unet pcnet: the same for the first PCnet (udriver=pcnet@0).\n\
           # eclipse-unet genet: the same for a Raspberry Pi 4's GENET (genet@0).\n\
           # eclipse-unet macb: the same for a Raspberry Pi 5's GEM (macb@0).\n\
-          [ \"$1\" = kernel ] || [ \"$1\" = e1000e ] || [ \"$1\" = pcnet ] || [ \"$1\" = genet ] || [ \"$1\" = macb ] || [ -x /bin/udrv-virtio-net ] || { echo 'eclipse-unet: /bin/udrv-virtio-net is not in this image (its build failed: see the image log)' >&2; sleep 5; exit 127; }\n\
+          # eclipse-unet sunxi-gmac: the same for a D1's GMAC (sunxi-gmac@0).\n\
+          [ \"$1\" = kernel ] || [ \"$1\" = e1000e ] || [ \"$1\" = pcnet ] || [ \"$1\" = genet ] || [ \"$1\" = macb ] || [ \"$1\" = sunxi-gmac ] || [ -x /bin/udrv-virtio-net ] || { echo 'eclipse-unet: /bin/udrv-virtio-net is not in this image (its build failed: see the image log)' >&2; sleep 5; exit 127; }\n\
           # The card does not go to the kernel: the network stack that runs\n\
           # as a process takes it and is its driver too. See\n\
           # tools/eclipse-netstack. It asks a DHCP server for its address\n\
@@ -328,6 +340,7 @@ pub(super) fn write_services(localbin: &Path, svc_dir: &Path) {
           \x20   pcnet:*) set -- card=pcnet ;;\n\
           \x20   genet:*) set -- card=genet ;;\n\
           \x20   macb:*) set -- card=macb ;;\n\
+          \x20   sunxi-gmac:*) set -- card=sunxi-gmac ;;\n\
           \x20   :process) set -- driver=process ;;\n\
           \x20   *) set -- ;;\n\
           esac\n\

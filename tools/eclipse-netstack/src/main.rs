@@ -116,11 +116,11 @@ use udrivers::net::{self, Feeder, Msg, NoCard, Offer, BUF_SIZE};
 use udrivers::status;
 use udrivers::virtio::Device;
 use udrivers::zx::{self, nr, Handle, Status};
-use udrivers::{e1000e, genet, macb, pcnet};
+use udrivers::{e1000e, genet, macb, pcnet, sunxi};
 
 const NAME: &str = "eclipse-netstack";
 const USAGE: &str =
-    "usage: eclipse-netstack N ADDR/PREFIX[,GATEWAY]|dhcp [driver=process|card=kernel|card=e1000e|card=pcnet|card=genet|card=macb]";
+    "usage: eclipse-netstack N ADDR/PREFIX[,GATEWAY]|dhcp [driver=process|card=kernel|card=e1000e|card=pcnet|card=genet|card=macb|card=sunxi-gmac]";
 /// The word that asks for the card's driver in a process of its own.
 const APART: &str = "driver=process";
 /// The word for a card the kernel drives and lends, in place of a virtio
@@ -134,6 +134,7 @@ const E1000E: &str = "card=e1000e";
 const PCNET: &str = "card=pcnet";
 const GENET: &str = "card=genet";
 const MACB: &str = "card=macb";
+const SUNXI_GMAC: &str = "card=sunxi-gmac";
 /// The card's driver, when it is a process of its own, which this one
 /// starts.
 const DRIVER: &str = "/bin/udrv-virtio-net";
@@ -193,6 +194,8 @@ enum Rings {
     Genet { giver: Mutex<genet::Giver> },
     /// A GEM: its rings' giving side.
     Macb { giver: Mutex<macb::Giver> },
+    /// A D1's GMAC: its rings' giving side.
+    SunxiGmac { giver: Mutex<sunxi::Giver> },
 }
 
 impl Own {
@@ -260,6 +263,18 @@ impl Own {
                 }
             }
             Rings::Macb { giver } => {
+                let mut giver = locked(giver);
+                let n = Self::outgoing(host, msgs, when_due);
+                if n == 0 {
+                    return;
+                }
+                if let Err(m) = giver.give(&msgs[..n]) {
+                    die(format_args!(
+                        "a message for the card that means nothing: {m:?}"
+                    ))
+                }
+            }
+            Rings::SunxiGmac { giver } => {
                 let mut giver = locked(giver);
                 let n = Self::outgoing(host, msgs, when_due);
                 if n == 0 {
@@ -373,6 +388,8 @@ enum Taker {
     Genet(genet::Taker),
     /// The taking ends of a GEM's rings, and its link.
     Macb(macb::Taker),
+    /// The taking ends of a D1 GMAC's rings, and its link.
+    SunxiGmac(sunxi::Taker),
     /// Nothing: the kernel has the card, and the wire is the loan.
     Kernel,
 }
@@ -541,6 +558,40 @@ fn take_macb(index: usize) -> Result<(Link, Port), String> {
                 interrupt: driven.interrupt,
             })),
             taker: Taker::Macb(driven.taker),
+            mac: driven.mac,
+        },
+        port,
+    ))
+}
+
+/// Take the D1's GMAC `index` for this process to drive, as [`take_macb`]
+/// does a GEM.
+fn take_sunxi_gmac(index: usize) -> Result<(Link, Port), String> {
+    let driven = sunxi::drive(index).map_err(|e| match e {
+        NoCard::NoGateway => "the gateway is off (zircon.gateway=0 on the command line?)".into(),
+        NoCard::Other(e) => e,
+    })?;
+    if driven.interrupt.is_none() {
+        println!("{NAME}: the card has no interrupt; polling");
+    }
+    // SAFETY: as in `take_e1000e`.
+    let port = unsafe {
+        Port::new(
+            driven.dma.ptr.add(sunxi::WIN_AT),
+            net::RX_BUFS,
+            net::TX_BUFS,
+        )
+    }
+    .ok_or("a card with more slots than a port takes")?;
+    Ok((
+        Link {
+            wire: Wire::Own(Arc::new(Own {
+                rings: Rings::SunxiGmac {
+                    giver: Mutex::new(driven.giver),
+                },
+                interrupt: driven.interrupt,
+            })),
+            taker: Taker::SunxiGmac(driven.taker),
             mac: driven.mac,
         },
         port,
@@ -1229,6 +1280,41 @@ fn serve_macb(host: &Arc<Host>, own: &Own, card: &mut macb::Taker) -> String {
     }
 }
 
+/// [`serve_macb`] for a D1's GMAC.
+fn serve_sunxi_gmac(host: &Arc<Host>, own: &Own, card: &mut sunxi::Taker) -> String {
+    let mut got = [Msg::default(); net::SLOTS];
+    let mut msgs = [Msg::default(); TURN];
+    let mut data = Vec::with_capacity(MESSAGE_MAX);
+    loop {
+        if let Some(interrupt) = own.interrupt {
+            match sunxi::wait(interrupt, card) {
+                Ok(0) => {
+                    card.refresh_link();
+                }
+                Ok(causes) => card.saw(causes),
+                Err(e) => return format!("interrupt_wait: {e}"),
+            }
+        } else {
+            let causes = card.regs().causes();
+            card.saw(causes);
+        }
+        let mut any = false;
+        loop {
+            let n = card.collect(&mut got);
+            if n == 0 {
+                break;
+            }
+            any = true;
+            carried(host, &got[..n], &mut data);
+            own.give(host, &mut msgs, true);
+        }
+        if own.interrupt.is_none() && !any {
+            card.look_at_link();
+            std::thread::sleep(LOOK);
+        }
+    }
+}
+
 /// Carry the frames of a card the kernel has lent through the stack, for
 /// as long as the loan lasts. Why it ended.
 ///
@@ -1725,6 +1811,7 @@ fn main() {
         [words @ .., last] if last == PCNET => (words, false, false, Some("pcnet")),
         [words @ .., last] if last == GENET => (words, false, false, Some("genet")),
         [words @ .., last] if last == MACB => (words, false, false, Some("macb")),
+        [words @ .., last] if last == SUNXI_GMAC => (words, false, false, Some("sunxi-gmac")),
         words => (words, false, false, None),
     };
     let parsed = match words {
@@ -1752,6 +1839,8 @@ fn main() {
         take_genet(index)
     } else if wired == Some("macb") {
         take_macb(index)
+    } else if wired == Some("sunxi-gmac") {
+        take_sunxi_gmac(index)
     } else if apart {
         start(index)
     } else {
@@ -1902,6 +1991,10 @@ fn main() {
                 let why = serve_macb(&host, own, card);
                 die(format_args!("macb {index} is gone ({why})"));
             }
+            (Wire::Own(own), Taker::SunxiGmac(card)) => {
+                let why = serve_sunxi_gmac(&host, own, card);
+                die(format_args!("sunxi-gmac {index} is gone ({why})"));
+            }
             // The kernel's, and the same goes: the loan ends with this
             // process and the next one borrows the card again.
             (Wire::Kernel(card), Taker::Kernel) => {
@@ -2033,6 +2126,7 @@ fn raise(
             | Taker::Pcnet(_)
             | Taker::Genet(_)
             | Taker::Macb(_)
+            | Taker::SunxiGmac(_)
             | Taker::Kernel => 0,
         }),
         driver_starts: AtomicU32::new(apart as u32),

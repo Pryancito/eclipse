@@ -985,6 +985,7 @@ fn the_gateway_lets_through_exactly_the_syscalls_its_comment_names() {
         "PMT_UNPIN",
         "VMO_CREATE_CONTIGUOUS",
         "VMO_SET_CACHE_POLICY",
+        "VMO_OP_RANGE",
         "INTERRUPT_ACK",
         "INTERRUPT_BIND",
         "INTERRUPT_DESTROY",

@@ -536,6 +536,32 @@ impl<M: IoMapper> DevicetreeDriverBuilder<M> {
         let dev = Device::Net(match comp {
             #[cfg(target_arch = "riscv64")]
             c if c.contains("allwinner,sunxi-gmac") => {
+                // Salvo `ugmac=kernel`, el GMAC es de la pila que corre como
+                // proceso (`card=sunxi-gmac`), que tiene solo la ventana del
+                // MAC: los pines, los relojes y el reset del PHY, que son de
+                // la placa, los pone en orden aqui `sunxi_board_up`, como
+                // los ponia `rtlx_init` antes de abrirlo.
+                let base = base_vaddr?;
+                let (paddr, size) = parse_reg(node, props)?;
+                let mac = crate::net::sunxi_gmac_mac();
+                let facts = crate::user::sunxi_gmac_facts(mac);
+                let wiring = crate::user::Wiring {
+                    irq: Some(irq_num as usize),
+                    vaddr: Some(base),
+                };
+                let mut up = Ok(());
+                if crate::user::reserve_sunxi_gmac(
+                    paddr as usize,
+                    size as usize,
+                    facts,
+                    wiring,
+                    || up = sunxi_board_up(|paddr, size| self.io_mapper.query_or_map(paddr, size)),
+                ) {
+                    if let Err(e) = up {
+                        warn!("{MODULE}: the GMAC's board could not be put in order: {e:?}");
+                    }
+                    return Err(DeviceError::NotSupported);
+                }
                 Arc::new(rtlx_init(irq_num as usize, |paddr, size| {
                     self.io_mapper.query_or_map(paddr, size)
                 })?)
