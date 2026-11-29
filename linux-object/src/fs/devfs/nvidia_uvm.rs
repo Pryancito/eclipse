@@ -2098,6 +2098,9 @@ const ALLOC_CLASS: usize = 12;
 const ALLOC_PARAMS: usize = 16;
 /// Where in `NV_VASPACE_ALLOCATION_PARAMETERS` the flags are.
 const VASPACE_FLAGS: usize = 4;
+/// Where in `NV_VASPACE_ALLOCATION_PARAMETERS` the size is (0: as large as
+/// the GPU's page tables reach).
+const VASPACE_SIZE: usize = 8;
 /// NV_VASPACE_ALLOCATION_FLAGS_IS_EXTERNALLY_OWNED and
 /// NV_VASPACE_ALLOCATION_FLAGS_ENABLE_PAGE_FAULTING.
 const VASPACE_EXTERNALLY_OWNED: u32 = 1 << 3;
@@ -2110,6 +2113,8 @@ pub struct UvmVaSpaceFlags {
     /// The user address of the flags.
     at: usize,
     flags: u32,
+    /// The size the caller asked for, when it was changed.
+    size: Option<u64>,
 }
 
 impl UvmVaSpaceFlags {
@@ -2118,6 +2123,10 @@ impl UvmVaSpaceFlags {
     /// its params meanwhile gets nothing back.
     pub fn restore(self) {
         let _ = UserOutPtr::<u8>::from(self.at).write_array(&self.flags.to_le_bytes());
+        if let Some(size) = self.size {
+            let size_at = self.at - VASPACE_FLAGS + VASPACE_SIZE;
+            let _ = UserOutPtr::<u8>::from(size_at).write_array(&size.to_le_bytes());
+        }
     }
 }
 
@@ -2149,15 +2158,34 @@ fn strip_va_space_flags(payload: &[u8]) -> Option<UvmVaSpaceFlags> {
     if flags & VASPACE_EXTERNALLY_OWNED == 0 {
         return None;
     }
+    // libcuda asks for the part of the VA space it places things in itself
+    // (2 TiB on Turing) and leaves the rest to UVM, which on Linux takes the
+    // page directory over and so reaches every address a CPU pointer can
+    // be. Here the RM keeps the page tables, so the RM's VA space has to
+    // reach them itself: a host buffer cuMemHostRegister maps at its own
+    // address (near 0x7fff...) was outside it, and the RM refused the
+    // mapping (NV_ERR_INSUFFICIENT_RESOURCES, CUDA_ERROR_OUT_OF_MEMORY). Size
+    // 0 is as large as the GPU's page tables go; the caller gets its own
+    // size back.
+    let size_at = params.checked_add(VASPACE_SIZE)?;
+    let size = u64_at(&UserInPtr::<u8>::from(size_at).read_array(8).ok()?, 0);
     let rm_owned = flags & !(VASPACE_EXTERNALLY_OWNED | VASPACE_PAGE_FAULTING);
     UserOutPtr::<u8>::from(at)
         .write_array(&rm_owned.to_le_bytes())
         .ok()?;
+    let size = if size != 0 {
+        UserOutPtr::<u8>::from(size_at)
+            .write_array(&0u64.to_le_bytes())
+            .ok()
+            .map(|()| size)
+    } else {
+        None
+    };
     first_time(
         &FIRST_RM_OWNED,
         "a GPU VA space for UVM goes to the RM as the RM's: IS_EXTERNALLY_OWNED and ENABLE_PAGE_FAULTING cleared",
     );
-    Some(UvmVaSpaceFlags { at, flags })
+    Some(UvmVaSpaceFlags { at, flags, size })
 }
 
 /// `/dev/nvidia-uvm`, with `nvidia.uvm` and once `/dev/nvidiactl` exists:
