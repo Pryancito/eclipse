@@ -608,6 +608,21 @@ impl<M: IoMapper> DevicetreeDriverBuilder<M> {
             #[cfg(target_arch = "aarch64")]
             c if c.contains("cdns,macb") => {
                 let base = base_vaddr?;
+                // Salvo `umacb=kernel`, el GEM es de la pila que corre como
+                // proceso (`card=macb`), como el GENET.
+                if !macb_phy_mode_is_supported(node) {
+                    return Err(DeviceError::NotSupported);
+                }
+                let (paddr, size) = parse_reg(node, props)?;
+                let (mac, pclk_hz) = macb_dt_facts(node);
+                let facts = crate::user::macb_facts(mac, pclk_hz);
+                let wiring = crate::user::Wiring {
+                    irq: Some(irq_num as usize),
+                    vaddr: Some(base),
+                };
+                if crate::user::reserve_macb(paddr as usize, size as usize, facts, wiring) {
+                    return Err(DeviceError::NotSupported);
+                }
                 Arc::new(unsafe {
                     macb_from_dt(
                         alloc::string::String::from("eth0"),

@@ -97,6 +97,12 @@ pub const ECLIPSE_DEVICE_VIRTIO_GPU: usize = 15;
 /// 4 and 5 are `zcore_drivers::user::genet_facts`.
 pub const ECLIPSE_DEVICE_GENET: usize = 16;
 
+/// [`ECLIPSE_DEVICE_CLAIM`](super::ECLIPSE_DEVICE_CLAIM) kind: a Cadence GEM
+/// (`cdns,macb`, the Raspberry Pi 5's Ethernet), left to userspace unless
+/// the boot says `umacb=kernel`. Its transport is [`ECLIPSE_TRANSPORT_MMIO`],
+/// and words 4 and 5 are `zcore_drivers::user::macb_facts`.
+pub const ECLIPSE_DEVICE_MACB: usize = 17;
+
 /// [`ECLIPSE_DEVICE_CLAIM`](super::ECLIPSE_DEVICE_CLAIM) transport: a
 /// devicetree device that is not virtio. The window is its `reg`, the
 /// registers as its datasheet lays them out; words 4 and 5 are what the
@@ -499,6 +505,7 @@ pub(super) fn kind_of(number: usize) -> Option<&'static str> {
         ECLIPSE_DEVICE_VIRTIO_CONSOLE => user::VIRTIO_CONSOLE,
         ECLIPSE_DEVICE_VIRTIO_GPU => user::VIRTIO_GPU,
         ECLIPSE_DEVICE_GENET => user::GENET,
+        ECLIPSE_DEVICE_MACB => user::MACB,
         _ => return None,
     })
 }

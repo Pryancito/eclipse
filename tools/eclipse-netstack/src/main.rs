@@ -116,11 +116,11 @@ use udrivers::net::{self, Feeder, Msg, NoCard, Offer, BUF_SIZE};
 use udrivers::status;
 use udrivers::virtio::Device;
 use udrivers::zx::{self, nr, Handle, Status};
-use udrivers::{e1000e, genet, pcnet};
+use udrivers::{e1000e, genet, macb, pcnet};
 
 const NAME: &str = "eclipse-netstack";
 const USAGE: &str =
-    "usage: eclipse-netstack N ADDR/PREFIX[,GATEWAY]|dhcp [driver=process|card=kernel|card=e1000e|card=pcnet|card=genet]";
+    "usage: eclipse-netstack N ADDR/PREFIX[,GATEWAY]|dhcp [driver=process|card=kernel|card=e1000e|card=pcnet|card=genet|card=macb]";
 /// The word that asks for the card's driver in a process of its own.
 const APART: &str = "driver=process";
 /// The word for a card the kernel drives and lends, in place of a virtio
@@ -133,6 +133,7 @@ const E1000E: &str = "card=e1000e";
 /// drives as it does an e1000e.
 const PCNET: &str = "card=pcnet";
 const GENET: &str = "card=genet";
+const MACB: &str = "card=macb";
 /// The card's driver, when it is a process of its own, which this one
 /// starts.
 const DRIVER: &str = "/bin/udrv-virtio-net";
@@ -190,6 +191,8 @@ enum Rings {
     Pcnet { giver: Mutex<pcnet::Giver> },
     /// A GENET: its rings' giving side.
     Genet { giver: Mutex<genet::Giver> },
+    /// A GEM: its rings' giving side.
+    Macb { giver: Mutex<macb::Giver> },
 }
 
 impl Own {
@@ -245,6 +248,18 @@ impl Own {
                 }
             }
             Rings::Genet { giver } => {
+                let mut giver = locked(giver);
+                let n = Self::outgoing(host, msgs, when_due);
+                if n == 0 {
+                    return;
+                }
+                if let Err(m) = giver.give(&msgs[..n]) {
+                    die(format_args!(
+                        "a message for the card that means nothing: {m:?}"
+                    ))
+                }
+            }
+            Rings::Macb { giver } => {
                 let mut giver = locked(giver);
                 let n = Self::outgoing(host, msgs, when_due);
                 if n == 0 {
@@ -356,6 +371,8 @@ enum Taker {
     Pcnet(pcnet::Taker),
     /// The taking ends of a GENET's rings, and its link.
     Genet(genet::Taker),
+    /// The taking ends of a GEM's rings, and its link.
+    Macb(macb::Taker),
     /// Nothing: the kernel has the card, and the wire is the loan.
     Kernel,
 }
@@ -496,6 +513,34 @@ fn take_genet(index: usize) -> Result<(Link, Port), String> {
                 interrupt: driven.interrupt,
             })),
             taker: Taker::Genet(driven.taker),
+            mac: driven.mac,
+        },
+        port,
+    ))
+}
+
+/// Take GEM `index` for this process to drive, as [`take_macb`] does a
+/// GENET.
+fn take_macb(index: usize) -> Result<(Link, Port), String> {
+    let driven = macb::drive(index).map_err(|e| match e {
+        NoCard::NoGateway => "the gateway is off (zircon.gateway=0 on the command line?)".into(),
+        NoCard::Other(e) => e,
+    })?;
+    if driven.interrupt.is_none() {
+        println!("{NAME}: the card has no interrupt; polling");
+    }
+    // SAFETY: as in `take_e1000e`.
+    let port = unsafe { Port::new(driven.dma.ptr.add(macb::WIN_AT), net::RX_BUFS, net::TX_BUFS) }
+        .ok_or("a card with more slots than a port takes")?;
+    Ok((
+        Link {
+            wire: Wire::Own(Arc::new(Own {
+                rings: Rings::Macb {
+                    giver: Mutex::new(driven.giver),
+                },
+                interrupt: driven.interrupt,
+            })),
+            taker: Taker::Macb(driven.taker),
             mac: driven.mac,
         },
         port,
@@ -1142,9 +1187,43 @@ fn serve_genet(host: &Arc<Host>, own: &Own, card: &mut genet::Taker) -> String {
             own.give(host, &mut msgs, true);
         }
         if own.interrupt.is_none() && !any {
-            if card.link.is_none() {
-                card.refresh_link();
+            card.look_at_link();
+            std::thread::sleep(LOOK);
+        }
+    }
+}
+
+/// [`serve_genet`] for a GEM, which on a Raspberry Pi 5 has no interrupt
+/// the kernel can reach: looked at, then.
+fn serve_macb(host: &Arc<Host>, own: &Own, card: &mut macb::Taker) -> String {
+    let mut got = [Msg::default(); net::SLOTS];
+    let mut msgs = [Msg::default(); TURN];
+    let mut data = Vec::with_capacity(MESSAGE_MAX);
+    loop {
+        if let Some(interrupt) = own.interrupt {
+            match macb::wait(interrupt, card) {
+                Ok(0) => {
+                    card.refresh_link();
+                }
+                Ok(causes) => card.saw(causes),
+                Err(e) => return format!("interrupt_wait: {e}"),
             }
+        } else {
+            let causes = card.regs().causes();
+            card.saw(causes);
+        }
+        let mut any = false;
+        loop {
+            let n = card.collect(&mut got);
+            if n == 0 {
+                break;
+            }
+            any = true;
+            carried(host, &got[..n], &mut data);
+            own.give(host, &mut msgs, true);
+        }
+        if own.interrupt.is_none() && !any {
+            card.look_at_link();
             std::thread::sleep(LOOK);
         }
     }
@@ -1645,6 +1724,7 @@ fn main() {
         [words @ .., last] if last == E1000E => (words, false, false, Some("e1000e")),
         [words @ .., last] if last == PCNET => (words, false, false, Some("pcnet")),
         [words @ .., last] if last == GENET => (words, false, false, Some("genet")),
+        [words @ .., last] if last == MACB => (words, false, false, Some("macb")),
         words => (words, false, false, None),
     };
     let parsed = match words {
@@ -1670,6 +1750,8 @@ fn main() {
         take_pcnet(index)
     } else if wired == Some("genet") {
         take_genet(index)
+    } else if wired == Some("macb") {
+        take_macb(index)
     } else if apart {
         start(index)
     } else {
@@ -1816,6 +1898,10 @@ fn main() {
                 let why = serve_genet(&host, own, card);
                 die(format_args!("genet {index} is gone ({why})"));
             }
+            (Wire::Own(own), Taker::Macb(card)) => {
+                let why = serve_macb(&host, own, card);
+                die(format_args!("macb {index} is gone ({why})"));
+            }
             // The kernel's, and the same goes: the loan ends with this
             // process and the next one borrows the card again.
             (Wire::Kernel(card), Taker::Kernel) => {
@@ -1946,6 +2032,7 @@ fn raise(
             | Taker::E1000e(_)
             | Taker::Pcnet(_)
             | Taker::Genet(_)
+            | Taker::Macb(_)
             | Taker::Kernel => 0,
         }),
         driver_starts: AtomicU32::new(apart as u32),

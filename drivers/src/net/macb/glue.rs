@@ -587,6 +587,18 @@ pub unsafe fn macb_init(
 /// # Safety
 ///
 /// Lo mismo que [`macb_init`]: `base` tiene que ser la ventana del GEM.
+/// Lo que el device tree dice de un GEM y su driver necesita: la MAC de la
+/// placa y el `pclk`, para el driver que corre como proceso y no puede leer
+/// el arbol (`crate::user::macb_facts`).
+pub fn macb_dt_facts(node: &Node) -> (Option<[u8; 6]>, u32) {
+    (dt::mac_addr(node), dt::config(node).pclk_hz)
+}
+
+/// Si el `phy-mode` del nodo es uno que este driver sabe llevar.
+pub fn macb_phy_mode_is_supported(node: &Node) -> bool {
+    dt::phy_mode_is_supported(node)
+}
+
 pub unsafe fn macb_from_dt(
     name: String,
     node: &Node,

@@ -52,6 +52,9 @@ pub const KIND_VIRTIO_GPU: usize = 15;
 /// A GENET v5, the Raspberry Pi 4's Ethernet (`genet@N`): see
 /// [`crate::genet`]. A devicetree device ([`Claim::mmio`]).
 pub const KIND_GENET: usize = 16;
+/// A Cadence GEM, the Raspberry Pi 5's Ethernet (`macb@N`): see
+/// [`crate::macb`]. A devicetree device ([`Claim::mmio`]).
+pub const KIND_MACB: usize = 17;
 
 /// The rest of a PCI function this process holds, beyond the window of its
 /// claim (`ECLIPSE_DEVICE_PCI_FN`): its other memory BARs, and its

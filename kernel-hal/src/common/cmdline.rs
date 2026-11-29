@@ -183,6 +183,13 @@ pub fn user_genet(cmdline: &str) -> bool {
     value(cmdline, "ugenet") != Some("kernel") && !is_off(cmdline, "zircon.gateway")
 }
 
+/// Whether a boot leaves its GEM (`cdns,macb`, the Raspberry Pi 5's
+/// Ethernet) to the network stack that runs as a process: unless it says
+/// `umacb=kernel` or has no gateway for that driver.
+pub fn user_macb(cmdline: &str) -> bool {
+    value(cmdline, "umacb") != Some("kernel") && !is_off(cmdline, "zircon.gateway")
+}
+
 /// Whether a boot leaves a GPU's HDMI/DP audio function to the driver in
 /// userspace with the first HD Audio controller ([`user_hda`]): unless it
 /// says `uhdmi=kernel`, where the kernel's HD Audio driver keeps it.
@@ -402,6 +409,13 @@ impl NvidiaParams {
 #[cfg(test)]
 mod tests {
     // ── NvidiaParams ────────────────────────────────────────────────────────
+
+    #[test]
+    fn the_gem_is_userspaces_unless_the_boot_keeps_it() {
+        assert!(user_macb(""));
+        assert!(!user_macb("umacb=kernel"));
+        assert!(!user_macb("zircon.gateway=0"));
+    }
 
     #[test]
     fn the_genet_is_userspaces_unless_the_boot_keeps_it() {

@@ -111,8 +111,13 @@ pub const VIRTIO_GPU: &str = "virtio-gpu";
 /// ([`Transport::Mmio`]), what the devicetree says of it beside in
 /// [`genet_facts`].
 pub const GENET: &str = "genet";
+/// A Cadence GEM (devicetree `cdns,macb`), the Ethernet in the Raspberry Pi
+/// 5's RP1: userspace's unless the boot says `umacb=kernel`
+/// ([`leave_macb`]). The network stack that runs as a process drives it
+/// (`card=macb`); what the tree says of it is in [`macb_facts`].
+pub const MACB: &str = "macb";
 /// The kinds that can be reserved.
-const KINDS: [&str; 15] = [
+const KINDS: [&str; 16] = [
     VIRTIO_BLK,
     VIRTIO_NET,
     E1000E,
@@ -128,6 +133,7 @@ const KINDS: [&str; 15] = [
     VIRTIO_CONSOLE,
     VIRTIO_GPU,
     GENET,
+    MACB,
 ];
 
 /// How the device is reached.
@@ -559,6 +565,41 @@ pub fn genet_facts(mac: Option<[u8; 6]>, phy: Option<u8>, id_mode_dis: bool) -> 
     [mac, phy]
 }
 
+/// A GEM's network control register and its receive and transmit enable
+/// bits, and its interrupt disable register (as `net::macb` has them).
+const MACB_NCR: usize = 0x000;
+const MACB_NCR_RE_TE: u32 = 0b1100;
+const MACB_IDR: usize = 0x02C;
+const MACB_RESET_SPAN: usize = MACB_IDR + 4;
+
+/// What the devicetree says of a GEM, as its claim hands it over: the first
+/// word its address, as in [`genet_facts`]; the second its `pclk` in hertz
+/// (`clock-frequency`), which sets the MDIO clock's divisor.
+pub fn macb_facts(mac: Option<[u8; 6]>, pclk_hz: u32) -> [u64; 2] {
+    [genet_facts(mac, None, false)[0], pclk_hz as u64]
+}
+
+/// Whether the GEM goes unasked: see [`leave_macb`].
+static MACB_UNASKED: AtomicBool = AtomicBool::new(false);
+
+/// Leave the first GEM to the network stack that runs as a process, which
+/// drives it, unless the boot says `umacb=kernel` (`user` false). Before
+/// the buses are probed.
+pub fn leave_macb(user: bool) {
+    if user {
+        info!("udriver: the first GEM (macb) is for userspace");
+        MACB_UNASKED.store(true, Ordering::Release);
+    }
+}
+
+/// A bus found a GEM: count it, and answer whether it is left to
+/// userspace, in which case the caller must not touch it.
+pub fn reserve_macb(paddr: usize, size: usize, facts: [u64; 2], wiring: Wiring) -> bool {
+    reserve_if(MACB, true, Transport::Mmio { facts }, paddr, size, || {
+        wiring
+    })
+}
+
 /// Whether the GENET goes unasked: see [`leave_genet`].
 static GENET_UNASKED: AtomicBool = AtomicBool::new(false);
 
@@ -914,6 +955,20 @@ impl UserDevice {
                         reg(block + GENET_INTRL2_MASK_SET).write_volatile(u32::MAX);
                         reg(block + GENET_INTRL2_CLEAR).write_volatile(u32::MAX);
                     }
+                }
+                true
+            }
+            Transport::Mmio { .. } if self.kind == MACB => {
+                if self.size < MACB_RESET_SPAN {
+                    return false;
+                }
+                let reg = |off: usize| (vaddr + off) as *mut u32;
+                // SAFETY: as above. Receiving and sending stop, which stops
+                // the DMA of both rings, and no interrupt is left enabled.
+                unsafe {
+                    let ncr = reg(MACB_NCR).read_volatile();
+                    reg(MACB_NCR).write_volatile(ncr & !MACB_NCR_RE_TE);
+                    reg(MACB_IDR).write_volatile(u32::MAX);
                 }
                 true
             }
@@ -1592,6 +1647,7 @@ fn reserve_with(
             && CONSOLE_UNASKED.load(Ordering::Acquire))
         || (kind == VIRTIO_GPU && index < GPU_UNASKED_MAX && GPU_UNASKED.load(Ordering::Acquire))
         || (kind == GENET && index == 0 && GENET_UNASKED.load(Ordering::Acquire))
+        || (kind == MACB && index == 0 && MACB_UNASKED.load(Ordering::Acquire))
         // The kernel has no disk driver but for the boot disk of an aarch64
         // machine with no initrd ([`keep_boot_disk`]): a virtio disk, an
         // NVMe or an AHCI controller (`crate::pci_disks`) is userspace's or
@@ -1916,6 +1972,7 @@ mod tests {
         assert_eq!(parse_spec("i8042@0"), Some((I8042, 0)));
         assert_eq!(parse_spec("virtio-gpu@0"), Some((VIRTIO_GPU, 0)));
         assert_eq!(parse_spec("genet@0"), Some((GENET, 0)));
+        assert_eq!(parse_spec("macb@0"), Some((MACB, 0)));
         assert_eq!(parse_spec("virtio-sound@0"), None);
         assert_eq!(parse_spec(""), None);
     }
@@ -1985,6 +2042,29 @@ mod tests {
         // No address and no PHY: the driver reads the one and looks for the
         // other.
         assert_eq!(genet_facts(None, None, false), [0, 0xff]);
+    }
+
+    #[test]
+    fn a_gems_facts_carry_its_address_and_its_clock() {
+        let mac = [0x2c, 0xcf, 0x67, 0x01, 0x02, 0x03];
+        assert_eq!(
+            macb_facts(Some(mac), 200_000_000),
+            [0x1_2ccf_6701_0203, 200_000_000]
+        );
+        assert_eq!(macb_facts(None, 0), [0, 0]);
+    }
+
+    #[test]
+    fn a_dead_gem_stops_receiving_and_sending_and_raises_nothing() {
+        let mut window = [0u8; 0x100];
+        window[MACB_NCR] = 0b1110;
+        let dev = UserDevice {
+            kind: MACB,
+            ..device(Transport::Mmio { facts: [0; 2] }, &mut window)
+        };
+        assert!(dev.reset());
+        assert_eq!(window[MACB_NCR], 0b0010);
+        assert_eq!(&window[MACB_IDR..MACB_IDR + 4], &[0xff; 4]);
     }
 
     #[test]

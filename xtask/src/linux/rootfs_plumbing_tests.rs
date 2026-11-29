@@ -694,12 +694,13 @@ fn every_boot_service_names_its_program_and_how_it_is_supervised() {
             "/usr/local/bin/eclipse-lunarclip",
             "labwc",
         ),
+        ("mnet", "respawn", "/usr/local/bin/eclipse-unet macb", ""),
         ("mountd", "respawn", "/usr/local/bin/eclipse-mountd", ""),
         (
             "network",
             "respawn",
             "/usr/local/bin/eclipse-network-up",
-            "unet knet enet pnet gnet",
+            "unet knet enet pnet gnet mnet",
         ),
         ("notify", "respawn", "/usr/local/bin/eclipse-notify", ""),
         ("ntpd", "respawn", "/usr/local/bin/eclipse-ntpd", "network"),
@@ -967,10 +968,10 @@ fn only_the_drivers_are_gated_on_a_device_left_to_userspace() {
     assert_eq!(
         gated.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
         [
-            "enet", "gnet", "knet", "pnet", "uahci", "uahci2", "ublk", "ublk2", "ublk3", "ublk4",
-            "uhda", "uhda2", "uhda3", "uhda4", "uinput", "uinput2", "uinput3", "uinput4", "unet",
-            "unvidia", "unvme", "unvme2", "ups2", "uxhci", "uxhci2", "uxhci3", "uxhci4", "uxhci5",
-            "uxhci6", "uxhci7", "uxhci8", "vconsole", "vgpu"
+            "enet", "gnet", "knet", "mnet", "pnet", "uahci", "uahci2", "ublk", "ublk2", "ublk3",
+            "ublk4", "uhda", "uhda2", "uhda3", "uhda4", "uinput", "uinput2", "uinput3", "uinput4",
+            "unet", "unvidia", "unvme", "unvme2", "ups2", "uxhci", "uxhci2", "uxhci3", "uxhci4",
+            "uxhci5", "uxhci6", "uxhci7", "uxhci8", "vconsole", "vgpu"
         ],
         "a boot service gated on `udriver=` does not run on an ordinary boot"
     );
@@ -1031,6 +1032,13 @@ fn only_the_drivers_are_gated_on_a_device_left_to_userspace() {
     assert_eq!(
         field(&gated[0].1, "exec"),
         Some("/usr/local/bin/eclipse-unet kernel")
+    );
+    let gated = &gated[1..];
+    // The Raspberry Pi 5's GEM, as the e1000e.
+    assert_eq!(field(&gated[0].1, "udriver"), Some("macb@0"));
+    assert_eq!(
+        field(&gated[0].1, "exec"),
+        Some("/usr/local/bin/eclipse-unet macb")
     );
     let gated = &gated[1..];
     // The PCnet the boot leaves, as the e1000e.
@@ -1131,7 +1139,10 @@ fn only_the_drivers_are_gated_on_a_device_left_to_userspace() {
         .find(|(n, _)| n == "network")
         .unwrap()
         .1;
-    assert_eq!(field(&network, "after"), Some("unet knet enet pnet gnet"));
+    assert_eq!(
+        field(&network, "after"),
+        Some("unet knet enet pnet gnet mnet")
+    );
 }
 
 /// Which disk the disk's wrapper drives: the Nth virtio disk of the
@@ -1786,6 +1797,7 @@ fn the_two_sessions_never_start_each_others_clients() {
         "enet",
         "pnet",
         "gnet",
+        "mnet",
         "ublk",
         "ublk2",
         "ublk3",

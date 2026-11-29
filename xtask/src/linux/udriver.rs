@@ -270,6 +270,17 @@ pub(super) fn write_services(localbin: &Path, svc_dir: &Path) {
           udriver = genet@0\n",
     )
     .unwrap();
+    // The first GEM (the Raspberry Pi 5's, behind its RP1), the same.
+    fs::write(
+        svc_dir.join("mnet.service"),
+        b"# The Cadence GEM Ethernet of a Raspberry Pi 5, left to userspace by\n\
+          # the boot (macb@0, unless umacb=kernel): the network stack that runs\n\
+          # as a process, which is its driver too. See /usr/local/bin/eclipse-unet.\n\
+          exec = /usr/local/bin/eclipse-unet macb\n\
+          type = respawn\n\
+          udriver = macb@0\n",
+    )
+    .unwrap();
     fs::write(
         localbin.join("eclipse-unet"),
         b"#!/bin/sh\n\
@@ -286,7 +297,8 @@ pub(super) fn write_services(localbin: &Path, svc_dir: &Path) {
           # the boot left to userspace (udriver=e1000e@0); the stack drives it.\n\
           # eclipse-unet pcnet: the same for the first PCnet (udriver=pcnet@0).\n\
           # eclipse-unet genet: the same for a Raspberry Pi 4's GENET (genet@0).\n\
-          [ \"$1\" = kernel ] || [ \"$1\" = e1000e ] || [ \"$1\" = pcnet ] || [ \"$1\" = genet ] || [ -x /bin/udrv-virtio-net ] || { echo 'eclipse-unet: /bin/udrv-virtio-net is not in this image (its build failed: see the image log)' >&2; sleep 5; exit 127; }\n\
+          # eclipse-unet macb: the same for a Raspberry Pi 5's GEM (macb@0).\n\
+          [ \"$1\" = kernel ] || [ \"$1\" = e1000e ] || [ \"$1\" = pcnet ] || [ \"$1\" = genet ] || [ \"$1\" = macb ] || [ -x /bin/udrv-virtio-net ] || { echo 'eclipse-unet: /bin/udrv-virtio-net is not in this image (its build failed: see the image log)' >&2; sleep 5; exit 127; }\n\
           # The card does not go to the kernel: the network stack that runs\n\
           # as a process takes it and is its driver too. See\n\
           # tools/eclipse-netstack. It asks a DHCP server for its address\n\
@@ -315,6 +327,7 @@ pub(super) fn write_services(localbin: &Path, svc_dir: &Path) {
           \x20   e1000e:*) set -- card=e1000e ;;\n\
           \x20   pcnet:*) set -- card=pcnet ;;\n\
           \x20   genet:*) set -- card=genet ;;\n\
+          \x20   macb:*) set -- card=macb ;;\n\
           \x20   :process) set -- driver=process ;;\n\
           \x20   *) set -- ;;\n\
           esac\n\
