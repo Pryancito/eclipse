@@ -9,7 +9,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// The phases, by number: what the kernel names them by.
-pub const PHASES: [&str; 8] = [
+pub const PHASES: [&str; 11] = [
     "exec answer",
     "exec flags",
     "exec checks",
@@ -18,6 +18,9 @@ pub const PHASES: [&str; 8] = [
     "exec reap",
     "exec submit",
     "exec legacy",
+    "exec partition",
+    "exec peer map",
+    "exec cpu wait",
 ];
 /// A card's whole answer to an EXEC, from its request to its reply.
 pub const EXEC_ANSWER: usize = 0;
@@ -35,6 +38,13 @@ pub const EXEC_REAP: usize = 5;
 pub const EXEC_SUBMIT: usize = 6;
 /// The RM's submit, when the direct one is not there.
 pub const EXEC_LEGACY: usize = 7;
+/// Inside [`EXEC_WAITS`]: sorting the waits into GPU ACQUIREs and CPU waits.
+pub const EXEC_PARTITION: usize = 8;
+/// Inside [`EXEC_PARTITION`]: each ask of the RM for another context's
+/// fence semaphore, which a mapping it gave is not asked again for.
+pub const EXEC_PEER_MAP: usize = 9;
+/// Inside [`EXEC_WAITS`]: the CPU wait for the waits left to it.
+pub const EXEC_CPU_WAIT: usize = 10;
 
 static COUNT: [AtomicU64; PHASES.len()] = [const { AtomicU64::new(0) }; PHASES.len()];
 static US: [AtomicU64; PHASES.len()] = [const { AtomicU64::new(0) }; PHASES.len()];
