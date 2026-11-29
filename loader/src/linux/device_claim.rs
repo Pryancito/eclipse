@@ -103,6 +103,13 @@ pub const ECLIPSE_DEVICE_GENET: usize = 16;
 /// and words 4 and 5 are `zcore_drivers::user::macb_facts`.
 pub const ECLIPSE_DEVICE_MACB: usize = 17;
 
+/// [`ECLIPSE_DEVICE_CLAIM`](super::ECLIPSE_DEVICE_CLAIM) kind: the GMAC of an
+/// Allwinner D1 (`allwinner,sunxi-gmac`), left to userspace unless the boot
+/// says `ugmac=kernel`, its board put in order by the kernel. Its transport
+/// is [`ECLIPSE_TRANSPORT_MMIO`], and words 4 and 5 are
+/// `zcore_drivers::user::sunxi_gmac_facts`.
+pub const ECLIPSE_DEVICE_SUNXI_GMAC: usize = 18;
+
 /// [`ECLIPSE_DEVICE_CLAIM`](super::ECLIPSE_DEVICE_CLAIM) transport: a
 /// devicetree device that is not virtio. The window is its `reg`, the
 /// registers as its datasheet lays them out; words 4 and 5 are what the
@@ -506,6 +513,7 @@ pub(super) fn kind_of(number: usize) -> Option<&'static str> {
         ECLIPSE_DEVICE_VIRTIO_GPU => user::VIRTIO_GPU,
         ECLIPSE_DEVICE_GENET => user::GENET,
         ECLIPSE_DEVICE_MACB => user::MACB,
+        ECLIPSE_DEVICE_SUNXI_GMAC => user::SUNXI_GMAC,
         _ => return None,
     })
 }

@@ -33,6 +33,7 @@ pub mod nr {
     pub const VMO_CREATE: i64 = 191;
     pub const VMO_CREATE_CHILD: i64 = 192;
     pub const VMO_CREATE_CONTIGUOUS: i64 = 193;
+    pub const VMO_OP_RANGE: i64 = 197;
     pub const VMO_SET_CACHE_POLICY: i64 = 200;
     pub const ECLIPSE_HANDLE_TO_FD: i64 = 0x4000;
     pub const ECLIPSE_FD_TO_HANDLE: i64 = 0x4001;
@@ -212,6 +213,31 @@ pub const RIGHT_TRANSFER: u32 = 1 << 1;
 pub const RIGHT_READ: u32 = 1 << 2;
 pub const RIGHT_WRITE: u32 = 1 << 3;
 pub const RIGHT_MAP: u32 = 1 << 5;
+
+/// `ZX_VMO_OP_CACHE_CLEAN_INVALIDATE`.
+const VMO_OP_CACHE_CLEAN_INVALIDATE: usize = 9;
+
+/// Write `len` bytes of `vmo` from `offset` back from the caches and drop
+/// them there (the kernel does it a page at a time, every page the range
+/// touches): before a device that does not snoop the caches reads what was
+/// written, and before what it wrote is read.
+pub fn cache_flush(vmo: Handle, offset: usize, len: usize) -> Result<(), Status> {
+    // SAFETY: no pointers.
+    unsafe {
+        call(
+            nr::VMO_OP_RANGE,
+            [
+                vmo as usize,
+                VMO_OP_CACHE_CLEAN_INVALIDATE,
+                offset,
+                len,
+                0,
+                0,
+            ],
+        )
+    }
+    .map(drop)
+}
 
 /// A second handle to what `handle` names, with only `rights`.
 pub fn duplicate(handle: Handle, rights: u32) -> Result<Handle, Status> {

@@ -11,13 +11,24 @@ pub const MII_ADVERTISE: u32 = 0x04;
 pub const MII_LPA: u32 = 0x05;
 pub const MII_CTRL1000: u32 = 0x09;
 pub const MII_STAT1000: u32 = 0x0a;
+pub const BMCR_ISOLATE: u16 = 0x0400;
 pub const BMCR_ANRESTART: u16 = 0x0200;
+pub const BMCR_PDOWN: u16 = 0x0800;
 pub const BMCR_ANENABLE: u16 = 0x1000;
+pub const BMCR_RESET: u16 = 0x8000;
 pub const BMSR_LSTATUS: u16 = 0x0004;
 pub const BMSR_ANEGCOMPLETE: u16 = 0x0020;
+pub const BMSR_ESTATEN: u16 = 0x0100;
+pub const ADVERTISE_10HALF: u16 = 0x0020;
 pub const ADVERTISE_10FULL: u16 = 0x0040;
 pub const ADVERTISE_100HALF: u16 = 0x0080;
 pub const ADVERTISE_100FULL: u16 = 0x0100;
+pub const ADVERTISE_100BASE4: u16 = 0x0200;
+pub const ADVERTISE_PAUSE_CAP: u16 = 0x0400;
+pub const ADVERTISE_PAUSE_ASYM: u16 = 0x0800;
+/// Every mode below a gigabit.
+pub const ADVERTISE_ALL: u16 =
+    ADVERTISE_10HALF | ADVERTISE_10FULL | ADVERTISE_100HALF | ADVERTISE_100FULL;
 pub const ADVERTISE_1000HALF: u16 = 0x0100;
 pub const ADVERTISE_1000FULL: u16 = 0x0200;
 pub const LPA_10FULL: u16 = 0x0040;
