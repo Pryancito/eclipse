@@ -927,7 +927,7 @@ static int deep_sleeping(struct deep *g)
 
 // Every check on one GPU, in the order llama.cpp needs them; the first that
 // fails ends that GPU's run.
-static int deep_gpu(CUdevice dev, int index, int sleeping)
+static int deep_gpu(CUdevice dev, int index)
 {
     struct deep g;
     memset(&g, 0, sizeof g);
@@ -966,8 +966,7 @@ static int deep_gpu(CUdevice dev, int index, int sleeping)
     ok = ok && deep_copy(&g) && deep_pinned(&g) && deep_registered(&g) && deep_file(&g) && deep_axpy(&g) &&
          deep_vmm(&g, dev) && deep_managed(&g, dev) && deep_reduce(&g) &&
          deep_shared(&g, dev) && deep_local(&g) && deep_atomics(&g) && deep_dp4a(&g) && deep_mma(&g, "mma_i8", "mma int8", 0) &&
-         deep_mma(&g, "mma_f16", "mma f16", 1) && deep_graph(&g) && deep_latency(&g) &&
-         (!sleeping || deep_sleeping(&g));
+         deep_mma(&g, "mma_f16", "mma f16", 1) && deep_graph(&g) && deep_latency(&g);
     // Freeing everything and destroying the context waits on the GPU too:
     // watched like a check, so a teardown that never ends is named.
     deep_begin("teardown");
@@ -1005,27 +1004,34 @@ static int deep_peer(CUdevice d0, CUdevice d1, int can_peer)
         printf("  %-10s FAILED: no host memory\n", deep_step);
     if (ok) {
         deep_fill(h, DEEP_WORDS, 0x9e37);
+        // Each part its own step, so a hang names the part.
+        deep_begin("peer (GPU 0 context and memory)");
         ok = deep_call("cuCtxCreate", d_ctx_create(&c0, 0, d0)) &&
              deep_call("cuMemAlloc", d_alloc(&a0, DEEP_BYTES)) &&
-             deep_call("HtoD", d_htod(a0, h, DEEP_BYTES)) &&
-             deep_call("cuCtxCreate", d_ctx_create(&c1, 0, d1)) &&
+             deep_call("HtoD", d_htod(a0, h, DEEP_BYTES));
+        deep_begin("peer (GPU 1 context and memory)");
+        ok = ok && deep_call("cuCtxCreate", d_ctx_create(&c1, 0, d1)) &&
              deep_call("cuMemAlloc", d_alloc(&a1, DEEP_BYTES));
     }
     for (int direct = 0; ok && direct <= can_peer; direct++) {
         if (direct)
             ok = deep_call("cuCtxEnablePeerAccess", d_enable_peer(c0, 0));
         memset(back, 0, DEEP_BYTES);
+        deep_begin("peer (cuMemcpyPeer)");
         double t0 = now_us();
         ok = ok && deep_call("cuMemcpyPeer", d_copy_peer(a1, c1, a0, c0, DEEP_BYTES)) &&
              deep_call("sync", d_ctx_sync());
         double t1 = now_us();
+        deep_begin("peer (DtoH on GPU 1)");
         ok = ok && deep_call("DtoH", d_dtoh(back, a1, DEEP_BYTES)) && deep_same(back, h, DEEP_WORDS);
+        deep_step = "peer";
         if (ok)
             printf("  peer       64 MiB GPU 0 -> GPU 1 %s  %5.0f MB/s  ok\n",
                    direct ? "direct (peer access)" : "through system memory", mbps(DEEP_BYTES, t1 - t0));
         if (direct)
             d_disable_peer(c0);
     }
+    deep_begin("peer (teardown)");
     if (a1) {
         d_ctx_set(c1);
         d_free(a1);
@@ -1040,6 +1046,29 @@ static int deep_peer(CUdevice d0, CUdevice d1, int can_peer)
         d_ctx_destroy(c0);
     free(h);
     free(back);
+    alarm(0);
+    return ok;
+}
+
+// The sleeping wait, on a context of its own on `dev`: the very last check,
+// since a wake that never comes ends the run.
+static int deep_last_sleep(CUdevice dev)
+{
+    struct deep g;
+    memset(&g, 0, sizeof g);
+    CUcontext ctx = NULL;
+    deep_begin("sleeping wait");
+    int ok = deep_call("cuCtxCreate", d_ctx_create(&ctx, 0, dev)) &&
+             deep_call("cuStreamCreate", d_stream_create(&g.stream, 0)) &&
+             deep_call("cuModuleLoadData", d_mod_load(&g.mod, kernels_ptx)) && deep_sleeping(&g);
+    deep_begin("teardown");
+    if (g.mod)
+        d_mod_unload(g.mod);
+    if (g.stream)
+        d_stream_destroy(g.stream);
+    if (ctx)
+        d_ctx_destroy(ctx);
+    alarm(0);
     return ok;
 }
 
@@ -1058,14 +1087,23 @@ static int deep_all(int gpus, CUresult (*get)(CUdevice *, int))
                peer ? "yes" : "no (copies go through the host; dmesg | grep 'P2P' says why)");
     }
     int failed = 0;
+    CUdevice dev = 0;
     for (int i = 0; i < gpus; i++) {
-        CUdevice dev;
-        // Peer before the last GPU's run, which ends with the sleeping
-        // wait: a wake that never comes ends the probe, and peer with it.
-        if (i == gpus - 1 && peers_known && !deep_peer(d0, d1, peer != 0))
-            failed++;
         deep_step = "device";
-        if (!deep_call("cuDeviceGet", get(&dev, i)) || !deep_gpu(dev, i, i == gpus - 1))
+        if (!deep_call("cuDeviceGet", get(&dev, i)) || !deep_gpu(dev, i))
+            failed++;
+    }
+    // Both GPUs at once, after each has run alone: a hang here does not
+    // hide whether GPU 1 works by itself.
+    if (peers_known) {
+        printf("[deep GPU 0 -> GPU 1]\n");
+        if (!deep_peer(d0, d1, peer != 0))
+            failed++;
+    }
+    // Last of all, on the last GPU: a wake that never comes ends the probe.
+    if (gpus > 0) {
+        printf("[deep GPU %d, last]\n", gpus - 1);
+        if (!deep_last_sleep(dev))
             failed++;
     }
     alarm(0);
