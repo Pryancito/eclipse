@@ -85,7 +85,9 @@ fn nvkms_timers(card: &Arc<dyn DrmScheme>) {
     if !first {
         return;
     }
-    std::thread::spawn(|| loop {
+    // Named, as every thread of the process, so that
+    // `/proc/<pid>/task/<tid>/stat` says which one spends the CPU.
+    crate::spawn_named("nv-timers", || loop {
         let cards = NVKMS_CARDS.lock().unwrap().clone();
         let next = cards.iter().filter_map(|card| card.nvkms_service()).min();
         let wait = next

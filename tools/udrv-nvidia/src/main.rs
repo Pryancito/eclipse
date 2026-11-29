@@ -63,6 +63,19 @@ fn fail(what: String) -> ! {
     exit(1)
 }
 
+/// A thread with a name, which `/proc/<pid>/task/<tid>/stat` says: so the
+/// one spending the CPU can be told from the rest.
+pub(crate) fn spawn_named<F, T>(name: &str, f: F) -> std::thread::JoinHandle<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(f)
+        .expect("a thread")
+}
+
 fn main() {
     stderr_log::install();
     // The driver's locks and the RM's spin, as they must in the kernel,
@@ -202,7 +215,7 @@ fn run(only: Option<usize>) {
     stderr_log::quiet();
     // `/dev/nvidiactl`, on its own thread: its escapes wait in the RM, not
     // behind the cards' calls. One for every GPU: the RM's.
-    std::thread::spawn(|| {
+    spawn_named("nv-ctl", || {
         let rm = zcore_drivers::display::nvctl::remote::ThisRm;
         let hello = zcore_drivers::display::nvctl::remote::hello();
         match nvctl::serve(&rm, &hello) {
@@ -217,7 +230,7 @@ fn run(only: Option<usize>) {
     // kernel found them, so the first GPU's is the first card.
     let mut served = Vec::new();
     for card in cards {
-        served.push(std::thread::spawn(move || match drm::serve(card) {
+        served.push(spawn_named("nv-card", move || match drm::serve(card) {
             Ok(why) => fail(format!("the kernel let go of a card: {why}")),
             Err(e) => fail(e),
         }));

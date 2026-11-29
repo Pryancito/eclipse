@@ -81,6 +81,11 @@ pub const MMAP_WRITE: u32 = 2;
 /// and the rest). `reqid` is not looked at.
 pub const OP_READY: u32 = 16;
 
+/// The op of a reply is its low half. The high half is how long the
+/// server spent on it, in µs (at most `0xffff`; 0 from a server that does
+/// not say), which `/proc/gpulink` shows.
+pub const OP_MASK: u32 = 0xffff;
+
 /// In the reply to an [`OP_IOCTL`] or [`OP_IOCTL_IOV`], in `a`: the server
 /// needs more of the program's memory than the command's number says,
 /// because the argument points further (ALSA's `WRITEI_FRAMES`, whose

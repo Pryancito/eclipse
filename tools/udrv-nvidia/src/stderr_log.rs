@@ -236,7 +236,7 @@ pub fn install() {
         write_all_and_stop();
         said(why);
     }));
-    std::thread::spawn(|| loop {
+    crate::spawn_named("nv-log", || loop {
         std::thread::sleep(EVERY);
         write_out();
         keep_the_log_of_a_wedge();
