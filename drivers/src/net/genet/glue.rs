@@ -531,6 +531,18 @@ pub unsafe fn genet_init(
 #[cfg(test)]
 mod glue_tests;
 
+/// Lo que el device tree dice de un GENET y su driver necesita: la MAC de
+/// la placa, la direccion MDIO del PHY y si el retardo del RGMII lo pone la
+/// placa. Es lo que [`genet_from_dt`] lee, para el driver que corre como
+/// proceso y no puede leer el arbol (`crate::user::genet_facts`).
+pub fn genet_dt_facts(node: &Node) -> (Option<[u8; 6]>, Option<u8>, bool) {
+    (
+        dt::mac_addr(node),
+        dt::phy_addr(node),
+        dt::id_mode_dis(node),
+    )
+}
+
 /// Levanta el GENET que describe `node`, leyendole al device tree lo que sabe.
 ///
 /// Es lo que la rama de `parse_ethernet` llama, y esta aqui y no alli para que

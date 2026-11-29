@@ -126,6 +126,19 @@ impl Port {
     pub fn take(&self, m: &Msg) -> bool {
         let mut state = self.state.borrow_mut();
         match m.op {
+            // A frame the card says not to pass on (marked bad, of a length
+            // that cannot be): its slot comes as an empty one, and goes back
+            // with this turn's messages. Dropped, the slot was the driver's
+            // no more and the card's ring one buffer shorter for good.
+            OP_RX if m.len == 0 && (m.slot as usize) < self.rx_slots => {
+                state.counts.rx_errors += 1;
+                state.outgoing.push(Msg {
+                    op: OP_RX,
+                    slot: m.slot,
+                    len: 0,
+                    off: 0,
+                });
+            }
             OP_RX => match rx_place(m, self.rx_slots) {
                 Some(at) => {
                     state.incoming.push_back((at, m.len as usize, m.slot));
@@ -959,7 +972,6 @@ mod tests {
         let msg = |op, slot, len, off| Msg { op, slot, len, off };
         // Not a receive slot; no frame; more than a frame; off the slot.
         assert!(!port.take(&msg(OP_RX, RX as u32, 60, 10)));
-        assert!(!port.take(&msg(OP_RX, 0, 0, 10)));
         assert!(!port.take(&msg(OP_RX, 0, FRAME_MAX as u32 + 1, 10)));
         assert!(!port.take(&msg(OP_RX, 0, 1514, 600)));
         assert!(!port.take(&msg(OP_RX, 0, 60, u32::MAX)));
@@ -971,6 +983,32 @@ mod tests {
         assert!(port.take(&msg(OP_RX, RX as u32 - 1, 1514, 12)));
         assert!(port.take(&msg(OP_TX, TX as u32 - 1, 0, 0)));
         assert_eq!(port.waiting(), 1);
+    }
+
+    #[test]
+    fn an_empty_frame_is_an_error_whose_slot_goes_back() {
+        let bench = Bench::new();
+        let port = bench.iface.device();
+        let before = port.counts().rx_errors;
+        assert!(port.take(&Msg {
+            op: OP_RX,
+            slot: 3,
+            len: 0,
+            off: 0,
+        }));
+        assert_eq!(port.waiting(), 0, "no frame");
+        assert_eq!(port.counts().rx_errors, before + 1);
+        let mut out = [Msg::default(); 4];
+        assert_eq!(port.outgoing(&mut out), 1);
+        assert_eq!(
+            out[0],
+            Msg {
+                op: OP_RX,
+                slot: 3,
+                len: 0,
+                off: 0,
+            }
+        );
     }
 
     #[test]

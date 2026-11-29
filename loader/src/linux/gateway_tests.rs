@@ -984,6 +984,7 @@ fn the_gateway_lets_through_exactly_the_syscalls_its_comment_names() {
         "BTI_RELEASE_QUARANTINE",
         "PMT_UNPIN",
         "VMO_CREATE_CONTIGUOUS",
+        "VMO_SET_CACHE_POLICY",
         "INTERRUPT_ACK",
         "INTERRUPT_BIND",
         "INTERRUPT_DESTROY",

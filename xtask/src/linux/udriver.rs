@@ -259,6 +259,17 @@ pub(super) fn write_services(localbin: &Path, svc_dir: &Path) {
           udriver = pcnet@0\n",
     )
     .unwrap();
+    // The first GENET (the Raspberry Pi 4's), the same.
+    fs::write(
+        svc_dir.join("gnet.service"),
+        b"# The GENET Ethernet of a Raspberry Pi 4, left to userspace by the\n\
+          # boot (genet@0, unless ugenet=kernel): the network stack that runs\n\
+          # as a process, which is its driver too. See /usr/local/bin/eclipse-unet.\n\
+          exec = /usr/local/bin/eclipse-unet genet\n\
+          type = respawn\n\
+          udriver = genet@0\n",
+    )
+    .unwrap();
     fs::write(
         localbin.join("eclipse-unet"),
         b"#!/bin/sh\n\
@@ -274,7 +285,8 @@ pub(super) fn write_services(localbin: &Path, svc_dir: &Path) {
           # eclipse-unet e1000e: the stack's card is the first e1000e, which\n\
           # the boot left to userspace (udriver=e1000e@0); the stack drives it.\n\
           # eclipse-unet pcnet: the same for the first PCnet (udriver=pcnet@0).\n\
-          [ \"$1\" = kernel ] || [ \"$1\" = e1000e ] || [ \"$1\" = pcnet ] || [ -x /bin/udrv-virtio-net ] || { echo 'eclipse-unet: /bin/udrv-virtio-net is not in this image (its build failed: see the image log)' >&2; sleep 5; exit 127; }\n\
+          # eclipse-unet genet: the same for a Raspberry Pi 4's GENET (genet@0).\n\
+          [ \"$1\" = kernel ] || [ \"$1\" = e1000e ] || [ \"$1\" = pcnet ] || [ \"$1\" = genet ] || [ -x /bin/udrv-virtio-net ] || { echo 'eclipse-unet: /bin/udrv-virtio-net is not in this image (its build failed: see the image log)' >&2; sleep 5; exit 127; }\n\
           # The card does not go to the kernel: the network stack that runs\n\
           # as a process takes it and is its driver too. See\n\
           # tools/eclipse-netstack. It asks a DHCP server for its address\n\
@@ -302,6 +314,7 @@ pub(super) fn write_services(localbin: &Path, svc_dir: &Path) {
           \x20   kernel:*) set -- card=kernel ;;\n\
           \x20   e1000e:*) set -- card=e1000e ;;\n\
           \x20   pcnet:*) set -- card=pcnet ;;\n\
+          \x20   genet:*) set -- card=genet ;;\n\
           \x20   :process) set -- driver=process ;;\n\
           \x20   *) set -- ;;\n\
           esac\n\

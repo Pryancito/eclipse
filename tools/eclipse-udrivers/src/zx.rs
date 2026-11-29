@@ -33,6 +33,7 @@ pub mod nr {
     pub const VMO_CREATE: i64 = 191;
     pub const VMO_CREATE_CHILD: i64 = 192;
     pub const VMO_CREATE_CONTIGUOUS: i64 = 193;
+    pub const VMO_SET_CACHE_POLICY: i64 = 200;
     pub const ECLIPSE_HANDLE_TO_FD: i64 = 0x4000;
     pub const ECLIPSE_FD_TO_HANDLE: i64 = 0x4001;
     pub const ECLIPSE_CHANNEL_REPLY_WAIT: i64 = 0x4004;

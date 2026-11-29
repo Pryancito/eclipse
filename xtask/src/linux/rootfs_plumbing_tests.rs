@@ -661,6 +661,7 @@ fn every_boot_service_names_its_program_and_how_it_is_supervised() {
             "/usr/local/bin/eclipse-fs-mounts",
             "ublk ublk2 ublk3 ublk4 unvme unvme2 uahci uahci2 mountd",
         ),
+        ("gnet", "respawn", "/usr/local/bin/eclipse-unet genet", ""),
         (
             "gtk-caches",
             "oneshot",
@@ -698,7 +699,7 @@ fn every_boot_service_names_its_program_and_how_it_is_supervised() {
             "network",
             "respawn",
             "/usr/local/bin/eclipse-network-up",
-            "unet knet enet pnet",
+            "unet knet enet pnet gnet",
         ),
         ("notify", "respawn", "/usr/local/bin/eclipse-notify", ""),
         ("ntpd", "respawn", "/usr/local/bin/eclipse-ntpd", "network"),
@@ -966,8 +967,8 @@ fn only_the_drivers_are_gated_on_a_device_left_to_userspace() {
     assert_eq!(
         gated.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
         [
-            "enet", "knet", "pnet", "uahci", "uahci2", "ublk", "ublk2", "ublk3", "ublk4", "uhda",
-            "uhda2", "uhda3", "uhda4", "uinput", "uinput2", "uinput3", "uinput4", "unet",
+            "enet", "gnet", "knet", "pnet", "uahci", "uahci2", "ublk", "ublk2", "ublk3", "ublk4",
+            "uhda", "uhda2", "uhda3", "uhda4", "uinput", "uinput2", "uinput3", "uinput4", "unet",
             "unvidia", "unvme", "unvme2", "ups2", "uxhci", "uxhci2", "uxhci3", "uxhci4", "uxhci5",
             "uxhci6", "uxhci7", "uxhci8", "vconsole", "vgpu"
         ],
@@ -1015,6 +1016,13 @@ fn only_the_drivers_are_gated_on_a_device_left_to_userspace() {
     assert_eq!(
         field(&gated[0].1, "exec"),
         Some("/usr/local/bin/eclipse-unet e1000e")
+    );
+    let gated = &gated[1..];
+    // The Raspberry Pi 4's GENET, as the e1000e.
+    assert_eq!(field(&gated[0].1, "udriver"), Some("genet@0"));
+    assert_eq!(
+        field(&gated[0].1, "exec"),
+        Some("/usr/local/bin/eclipse-unet genet")
     );
     let gated = &gated[1..];
     // The card the kernel lends: what it lists it as, and the wrapper of
@@ -1123,7 +1131,7 @@ fn only_the_drivers_are_gated_on_a_device_left_to_userspace() {
         .find(|(n, _)| n == "network")
         .unwrap()
         .1;
-    assert_eq!(field(&network, "after"), Some("unet knet enet pnet"));
+    assert_eq!(field(&network, "after"), Some("unet knet enet pnet gnet"));
 }
 
 /// Which disk the disk's wrapper drives: the Nth virtio disk of the
@@ -1777,6 +1785,7 @@ fn the_two_sessions_never_start_each_others_clients() {
         "knet",
         "enet",
         "pnet",
+        "gnet",
         "ublk",
         "ublk2",
         "ublk3",
