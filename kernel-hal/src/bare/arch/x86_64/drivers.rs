@@ -556,6 +556,7 @@ pub(super) fn init() -> DeviceResult {
         for d in pci_devs.into_iter() {
             drivers::add_device(d);
         }
+        crate::drivers::watch_pci_slots();
 
         // Finish deferred NIC work without starving HID at login.
         for _ in 0..2 {

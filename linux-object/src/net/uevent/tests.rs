@@ -130,3 +130,19 @@ fn a_drm_hotplug_names_the_card_wlroots_opened() {
         assert!(s.contains(&String::from(want)), "{} missing: {:?}", want, s);
     }
 }
+
+#[test]
+fn a_function_left_to_userspace_is_said_as_linux_says_a_pci_device() {
+    let (devpath, props) = udevice_event("hda@1\tpci:0000:05:00.0\tid=8086:2668 class=040300");
+    assert_eq!(devpath, "/devices/pci0000:00/0000:05:00.0");
+    let get = |k: &str| props.iter().find(|(p, _)| *p == k).map(|(_, v)| v.as_str());
+    assert_eq!(get("SUBSYSTEM"), Some("pci"));
+    assert_eq!(get("PCI_ID"), Some("8086:2668"));
+    assert_eq!(get("PCI_CLASS"), Some("40300"));
+    assert_eq!(get("PCI_SLOT_NAME"), Some("0000:05:00.0"));
+    assert_eq!(get("ECLIPSE_UDEVICE"), Some("hda@1"));
+    // Somewhere else than PCI: a device of its own under platform.
+    let (devpath, props) = udevice_event("i8042@0\tports:0x60");
+    assert_eq!(devpath, "/devices/platform/eclipse-udevice/i8042@0");
+    assert!(props.contains(&("ECLIPSE_UDEVICE", String::from("i8042@0"))));
+}

@@ -29,6 +29,8 @@
 //! them. The directory is root's alone (0700), which is the whole access
 //! check: whoever can write there could as well signal the service itself.
 //! What is asked lasts this boot: a stopped service starts again on the next.
+//! `rescan.devices` is not about a service: the devices left to userspace
+//! changed, and init matches the drivers to them again.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -46,6 +48,10 @@ pub(crate) const CTL_DIR: &str = "/run/eclipse-init/ctl";
 
 /// Set by SIGHUP: there are requests to read.
 pub(crate) static WANT_CONTROL: AtomicBool = AtomicBool::new(false);
+
+/// Set by a `rescan.devices` request: the devices left to userspace
+/// changed (`eclipse-init --watch-devices` asks), and init reads them again.
+pub(crate) static WANT_RESCAN: AtomicBool = AtomicBool::new(false);
 
 pub(crate) extern "C" fn on_sighup(_sig: libc::c_int) {
     WANT_CONTROL.store(true, Ordering::SeqCst);
@@ -288,6 +294,10 @@ pub(crate) fn take_requests(services: &mut BTreeMap<String, Service>) {
     names.sort();
     for f in names {
         let _ = fs::remove_file(Path::new(CTL_DIR).join(&f));
+        if f == "rescan.devices" {
+            WANT_RESCAN.store(true, Ordering::SeqCst);
+            continue;
+        }
         let Some((verb, name)) = parse_request(&f) else {
             log(&format!("control: ignored request {f:?}"));
             continue;

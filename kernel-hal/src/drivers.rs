@@ -283,6 +283,34 @@ pub fn install_hotplug_sink() {
     zcore_drivers::hotplug::set_sink(add_device_hotplug, remove_device_hotplug);
 }
 
+/// Look at the PCI Express hot-plug slots the bus scan found, once a
+/// second, for as long as the kernel runs: a card plugged in goes where it
+/// would have at the boot, one pulled out is taken away
+/// (`zcore_drivers::bus::pci::slots`). Nothing is started without a slot.
+#[cfg(not(feature = "libos"))]
+pub fn watch_pci_slots() {
+    use zcore_drivers::bus::pci::slots;
+    if slots::count() == 0 {
+        return;
+    }
+    crate::thread::spawn(async {
+        loop {
+            slots::poll(
+                &mut |d| {
+                    let _ = zcore_drivers::hotplug::add(d);
+                },
+                &mut |d| {
+                    zcore_drivers::hotplug::remove(d);
+                },
+            );
+            crate::thread::sleep_until(
+                crate::timer::timer_now() + core::time::Duration::from_secs(1),
+            )
+            .await;
+        }
+    });
+}
+
 /// Register a display a driver in userspace scans out
 /// (`zcore_drivers::display::LentDisplay`), once: the kernel's console goes
 /// to it when the boot found no other display, and it is flushed 30 times

@@ -654,14 +654,18 @@ fn every_boot_service_names_its_program_and_how_it_is_supervised() {
             "/usr/local/bin/eclipse-dbus-system",
             "",
         ),
-        ("enet", "respawn", "/usr/local/bin/eclipse-unet e1000e", ""),
+        (
+            "devwatch",
+            "respawn",
+            "/sbin/eclipse-init --watch-devices",
+            "",
+        ),
         (
             "fs-mounts",
             "oneshot",
             "/usr/local/bin/eclipse-fs-mounts",
             "virtio-blk nvme ahci mountd",
         ),
-        ("gnet", "respawn", "/usr/local/bin/eclipse-unet genet", ""),
         (
             "gtk-caches",
             "oneshot",
@@ -669,7 +673,6 @@ fn every_boot_service_names_its_program_and_how_it_is_supervised() {
             "",
         ),
         ("hunterd", "respawn", "/usr/local/bin/eclipse-hunterd", ""),
-        ("knet", "respawn", "/usr/local/bin/eclipse-unet kernel", ""),
         (
             "labwc",
             "respawn",
@@ -694,18 +697,16 @@ fn every_boot_service_names_its_program_and_how_it_is_supervised() {
             "/usr/local/bin/eclipse-lunarclip",
             "labwc",
         ),
-        ("mnet", "respawn", "/usr/local/bin/eclipse-unet macb", ""),
         ("mountd", "respawn", "/usr/local/bin/eclipse-mountd", ""),
         (
             "network",
             "respawn",
             "/usr/local/bin/eclipse-network-up",
-            "unet knet enet pnet gnet mnet snet",
+            "virtio-net kernel-net e1000e pcnet genet macb sunxi-gmac",
         ),
         ("notify", "respawn", "/usr/local/bin/eclipse-notify", ""),
         ("ntpd", "respawn", "/usr/local/bin/eclipse-ntpd", "network"),
         ("oopslog", "respawn", "/usr/local/bin/eclipse-oopslog", ""),
-        ("pnet", "respawn", "/usr/local/bin/eclipse-unet pcnet", ""),
         // No `after`: `requires = dbus` implies it (#1744).
         ("portal", "respawn", "/usr/local/bin/eclipse-portal", ""),
         (
@@ -715,13 +716,6 @@ fn every_boot_service_names_its_program_and_how_it_is_supervised() {
             "dbus-system",
         ),
         ("seatd", "respawn", "/usr/local/bin/eclipse-seatd", ""),
-        (
-            "snet",
-            "respawn",
-            "/usr/local/bin/eclipse-unet sunxi-gmac",
-            "",
-        ),
-        ("unet", "respawn", "/usr/local/bin/eclipse-unet", ""),
         (
             "xkbmap",
             "oneshot",
@@ -775,9 +769,11 @@ fn every_service_execs_a_wrapper_that_something_really_writes() {
         let exec = field(&body, "exec").unwrap();
         let program = exec.split(' ').next().unwrap();
         let Some(stem) = program.strip_prefix("/usr/local/bin/") else {
-            assert_eq!(
-                program, "/bin/eclipse-dbusd",
-                "{name} execs {program}, which is neither a wrapper nor the bus binary"
+            // The bus, and init itself as what watches the devices (the
+            // image always has it: it is PID 1).
+            assert!(
+                program == "/bin/eclipse-dbusd" || program == "/sbin/eclipse-init",
+                "{name} execs {program}, which is neither a wrapper, the bus binary nor init"
             );
             continue;
         };
@@ -950,14 +946,11 @@ fn only_the_drivers_are_gated_on_a_device_left_to_userspace() {
         .into_iter()
         .filter(|(_, b)| field(b, "udriver").is_some())
         .collect();
-    assert_eq!(
-        gated.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
-        ["enet", "gnet", "knet", "mnet", "pnet", "snet", "unet"],
-        "a boot service gated on `udriver=` does not run on an ordinary boot"
+    assert!(
+        gated.is_empty(),
+        "every driver is a manifest now, no service is gated on `udriver=`: {:?}",
+        gated.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>()
     );
-    for (name, body) in &gated {
-        assert_eq!(field(body, "type"), Some("respawn"), "{name}");
-    }
     // The drivers of the HD Audio, xHCI, virtio input, console and GPU,
     // i8042 and NVIDIA devices: a manifest each, one service per device
     // init finds (tools/eclipse-init/src/drivers.rs), or one for all of
@@ -998,53 +991,33 @@ fn only_the_drivers_are_gated_on_a_device_left_to_userspace() {
             .join(format!("etc/eclipse/services/{gone}.service"))
             .exists());
     }
-    // The e1000e the boot leaves: the stack drives it, through the wrapper
-    // of the other card told which this one is.
-    assert_eq!(field(&gated[0].1, "udriver"), Some("e1000e@0"));
-    assert_eq!(
-        field(&gated[0].1, "exec"),
-        Some("/usr/local/bin/eclipse-unet e1000e")
-    );
-    let gated = &gated[1..];
-    // The Raspberry Pi 4's GENET, as the e1000e.
-    assert_eq!(field(&gated[0].1, "udriver"), Some("genet@0"));
-    assert_eq!(
-        field(&gated[0].1, "exec"),
-        Some("/usr/local/bin/eclipse-unet genet")
-    );
-    let gated = &gated[1..];
-    // The card the kernel lends: what it lists it as, and the wrapper of
-    // the other card told which this one is.
-    assert_eq!(field(&gated[0].1, "udriver"), Some("kernel-net@0"));
-    assert_eq!(
-        field(&gated[0].1, "exec"),
-        Some("/usr/local/bin/eclipse-unet kernel")
-    );
-    let gated = &gated[1..];
-    // The Raspberry Pi 5's GEM, as the e1000e.
-    assert_eq!(field(&gated[0].1, "udriver"), Some("macb@0"));
-    assert_eq!(
-        field(&gated[0].1, "exec"),
-        Some("/usr/local/bin/eclipse-unet macb")
-    );
-    let gated = &gated[1..];
-    // The PCnet the boot leaves, as the e1000e.
-    assert_eq!(field(&gated[0].1, "udriver"), Some("pcnet@0"));
-    assert_eq!(
-        field(&gated[0].1, "exec"),
-        Some("/usr/local/bin/eclipse-unet pcnet")
-    );
-    let gated = &gated[1..];
-    // The D1's GMAC, as the e1000e.
-    assert_eq!(field(&gated[0].1, "udriver"), Some("sunxi-gmac@0"));
-    assert_eq!(
-        field(&gated[0].1, "exec"),
-        Some("/usr/local/bin/eclipse-unet sunxi-gmac")
-    );
-    let gated = &gated[1..];
+    // The network cards: the stack that runs as a process drives them, one
+    // process per kind of card as the services were, through the wrapper
+    // told which kind it is.
+    for (name, arg) in [
+        ("virtio-net", ""),
+        ("kernel-net", " kernel"),
+        ("e1000e", " e1000e"),
+        ("pcnet", " pcnet"),
+        ("genet", " genet"),
+        ("macb", " macb"),
+        ("sunxi-gmac", " sunxi-gmac"),
+    ] {
+        let m = manifest(name);
+        assert_eq!(field(&m, "match"), Some(format!("kind {name}").as_str()));
+        assert_eq!(field(&m, "instances"), Some("one"), "{name}");
+        assert_eq!(
+            field(&m, "exec"),
+            Some(format!("/usr/local/bin/eclipse-unet{arg}").as_str())
+        );
+    }
+    for gone in ["unet", "knet", "enet", "pnet", "gnet", "mnet", "snet"] {
+        assert!(!rootfs
+            .join(format!("etc/eclipse/services/{gone}.service"))
+            .exists());
+    }
     let wrapper = |name: &str| fs::read_to_string(rootfs.join("usr/local/bin").join(name)).unwrap();
-    // The card: the first one, by number.
-    assert_eq!(field(&gated[0].1, "udriver"), Some("virtio-net@0"));
+    // The virtio card: the first one, by number.
     let unet = wrapper("eclipse-unet");
     assert!(
         unet.contains("exec /bin/eclipse-netstack 0"),
@@ -1098,7 +1071,7 @@ fn only_the_drivers_are_gated_on_a_device_left_to_userspace() {
         .1;
     assert_eq!(
         field(&network, "after"),
-        Some("unet knet enet pnet gnet mnet snet")
+        Some("virtio-net kernel-net e1000e pcnet genet macb sunxi-gmac")
     );
 }
 
@@ -1676,14 +1649,8 @@ fn the_two_sessions_never_start_each_others_clients() {
         "pulseaudio",
         "network",
         // A card's driver and a disk's, and the disk's mounts; no session
-        // needed.
-        "unet",
-        "knet",
-        "enet",
-        "pnet",
-        "gnet",
-        "mnet",
-        "snet",
+        // needed. Nor what starts the drivers of devices plugged in later.
+        "devwatch",
         "ublk",
         "ublk2",
         "ublk3",

@@ -618,6 +618,17 @@ mod tests {
     }
 
     #[test]
+    fn the_gpus_hdmi_served_by_udrv_hda_is_not_a_second_analog_output() {
+        // What `aplay -l` says on a board whose NVIDIA HDMI and Realtek are
+        // both served: the HDMI is not "Salida analógica 2".
+        let aplay = "card 0: EclipseHDA0 [Eclipse HDA (udrv-hda)], device 0: x\n\
+                     card 1: EclipseHDA1 [Eclipse HDMI (nvidia-hdmi) (udrv-hda)], device 0: x\n";
+        let v = alsa_outputs(aplay, Some(1), true);
+        assert_eq!(v[0].label, "Salida analógica");
+        assert_eq!((v[1].label.as_str(), v[1].on), ("HDMI (NVIDIA)", true));
+    }
+
+    #[test]
     fn the_saved_card_is_found_wherever_its_number_went() {
         // Saved while the analog was card 1; this boot the HDMI had no
         // monitor, so the analog is card 0 and the HDMI card 1.

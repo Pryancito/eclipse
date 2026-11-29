@@ -35,6 +35,7 @@ pub mod cfgwrite;
 pub mod flr;
 pub mod host;
 pub mod msix;
+pub mod slots;
 pub mod upstream;
 
 pub struct PortOpsImpl;
@@ -706,6 +707,7 @@ pub fn init(mapper: Option<Arc<dyn IoMapper>>) -> DeviceResult<Vec<Device>> {
     };
 
     let mut dev_list = Vec::new();
+    let mut bridges = Vec::new();
     let pci_iter = unsafe { scan_bus(&PortOpsImpl, PCI_ACCESS) };
     info!("");
     info!("--------- PCI bus:device:function ---------");
@@ -723,6 +725,9 @@ pub fn init(mapper: Option<Arc<dyn IoMapper>>) -> DeviceResult<Vec<Device>> {
             dev.interrupt_pin,
         );
         crate::user::record_pci_function(place_of(&dev));
+        if matches!(dev.kind, DeviceKind::PciBridge(_)) {
+            bridges.push(dev.loc);
+        }
         let res = init_driver(&dev, &mapper);
         match res {
             Ok(d) => dev_list.push(d),
@@ -742,6 +747,8 @@ pub fn init(mapper: Option<Arc<dyn IoMapper>>) -> DeviceResult<Vec<Device>> {
     for extra in crate::ata::ahci::take_extra_disks() {
         dev_list.push(extra);
     }
+    // The bridges that are hot-plug slots, for what is plugged in later.
+    slots::find(&bridges, &mapper);
     info!("---------");
     info!("");
 

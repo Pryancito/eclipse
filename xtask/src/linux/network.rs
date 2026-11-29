@@ -87,7 +87,7 @@ pub(super) fn write_network_service(svc_dir: &Path) {
         b"# The network at boot. See /usr/local/bin/eclipse-network-up.\n\
           exec = /usr/local/bin/eclipse-network-up\n\
           type = respawn\n\
-          after = unet knet enet pnet gnet mnet snet\n",
+          after = virtio-net kernel-net e1000e pcnet genet macb sunxi-gmac\n",
     )
     .unwrap();
 }

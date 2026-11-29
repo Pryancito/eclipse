@@ -19,7 +19,7 @@ use std::process::exit;
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
-use udrivers::alsa::{Ctl, CtlNode, Pcm, PcmNode};
+use udrivers::alsa::{self, Ctl, CtlNode, Pcm, PcmNode};
 use udrivers::hda::{self, Controller};
 use udrivers::oss::{Dsp, DspNode};
 use udrivers::served::Node;
@@ -162,6 +162,20 @@ struct Card {
 /// shortest an ALSA client is likely to ask for, is 5.3 ms.
 const TICK: Duration = Duration::from_millis(5);
 
+/// Whether `hda@index` is an NVIDIA function, as `/proc/udevices` says.
+fn is_nvidia(index: usize) -> bool {
+    let listed = std::fs::read_to_string("/proc/udevices").unwrap_or_default();
+    nvidia_in(&listed, index)
+}
+
+fn nvidia_in(listed: &str, index: usize) -> bool {
+    let me = format!("hda@{index}\t");
+    listed
+        .lines()
+        .find(|l| l.starts_with(&me))
+        .is_some_and(|l| l.contains("id=10de:"))
+}
+
 fn die(what: impl std::fmt::Display) -> ! {
     println!("{NAME}: {what}");
     exit(1);
@@ -186,6 +200,7 @@ fn main() {
     };
     let ctl = Controller::start(&claim).unwrap_or_else(|e| die(format_args!("hda@{index}: {e}")));
     let path = ctl.path;
+    let hdmi_only = ctl.hdmi_only;
     let first = if ctl.hdmi_only {
         let word = if ctl.live { "live" } else { "silent" };
         if let Err(e) = std::fs::write(HDMI_SAYS, format!("{word} {index}")) {
@@ -229,6 +244,9 @@ fn main() {
     };
     card.pcm.card = card_no as i32;
     card.ctl.card = card_no as i32;
+    let name = alsa::card_name(hdmi_only, is_nvidia(index));
+    card.pcm.name = name;
+    card.ctl.name = name;
     let card = &Mutex::new(card);
     // Rung after every request to /dev/dsp or the PCM: one may have opened
     // the card or started the stream, and the stream has to be followed.
@@ -291,7 +309,18 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{board_rank, card_nodes, first_card};
+    use super::{board_rank, card_nodes, first_card, nvidia_in};
+
+    #[test]
+    fn the_gpus_hdmi_is_named_for_what_it_is() {
+        let listed = "hda@0\tpci:0000:00:1f.3\tid=8086:a348 class=040300\n\
+                      hda@1\tpci:0000:01:00.1\tid=10de:10f9 class=040300\n";
+        assert!(!nvidia_in(listed, 0));
+        assert!(nvidia_in(listed, 1));
+        assert!(!nvidia_in(listed, 2));
+        assert_eq!(udrivers::alsa::card_name(true, true), "Eclipse HDMI (nvidia-hdmi) (udrv-hda)");
+        assert_eq!(udrivers::alsa::card_name(false, false), udrivers::alsa::NAME);
+    }
 
     #[test]
     fn a_live_display_is_card_zero_and_the_board_otherwise() {

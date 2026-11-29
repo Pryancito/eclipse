@@ -136,7 +136,10 @@ fn probe_pci(found: Found) {
     // here.
     zcore_drivers::bus::pci_drivers::init_for_userspace();
     match pci::init(Some(Arc::new(IoMapperImpl))) {
-        Ok(devices) => devices.into_iter().for_each(drivers::add_device),
+        Ok(devices) => {
+            devices.into_iter().for_each(drivers::add_device);
+            crate::drivers::watch_pci_slots();
+        }
         Err(err) => warn!("pci: the scan failed: {err:?}"),
     }
     let Some((base, len, phandle)) = found.smmu else {

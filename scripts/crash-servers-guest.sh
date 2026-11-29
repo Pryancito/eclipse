@@ -222,7 +222,7 @@ fs_checks() {
 }
 
 net_svc() { # the service of the network stack
-    for s in enet unet knet; do running $s && { echo $s; return 0; }; done
+    for s in e1000e virtio-net kernel-net pcnet; do running $s && { echo $s; return 0; }; done
     return 1
 }
 

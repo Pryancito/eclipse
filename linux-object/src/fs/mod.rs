@@ -2114,6 +2114,12 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
     // antes de este punto queda dado de alta en `kernel-hal` y sin nodo, que
     // es el agujero que esto cierra.
     devfs::blockhotplug::install();
+    // A device left to userspace that comes or goes from now on (a card in
+    // a hot-plug slot) is said on the uevent socket: init's watcher starts
+    // or stops its driver.
+    kernel_hal::drivers::user::set_on_change(|action, line| {
+        crate::net::uevent::udevice_changed(action, line);
+    });
 
     // Decide the real root filesystem: pivot from the boot medium onto an
     // installed btrfs/ext2 ROOT partition when one is available, otherwise
