@@ -11529,6 +11529,8 @@ impl NvidiaGpu {
             }
 
             nv::NR_EXEC => {
+                // `/proc/gpulink`'s `drv exec` rows (crate::scheme::times).
+                let t_exec = crate::scheme::times::now();
                 if !self.nouveau_has_uvmm(owner_pid) {
                     // `nouveau_exec_ioctl_exec`: ENOSYS without a uvmm,
                     // before the channel is looked up.
@@ -11679,6 +11681,7 @@ impl NvidiaGpu {
                         &[]
                     };
                     nouveau_syncs_ok("EXEC", waits, sigs, owner_pid)?;
+                    crate::scheme::times::note(crate::scheme::times::EXEC_CHECKS, t_exec);
                 }
                 if req.push_count == 0 {
                     // An EXEC with no pushes is nouveau's CHANNEL HEALTH
@@ -11979,6 +11982,7 @@ impl NvidiaGpu {
                 // immediately; we do that for same-ctx pending fences and keep
                 // a CPU wait for everything else.
                 let mut hw_acquires: alloc::vec::Vec<(u64, u32)> = alloc::vec::Vec::new();
+                let t_waits = crate::scheme::times::now();
                 if req.wait_count > 0 {
                     let waits = unsafe {
                         core::slice::from_raw_parts(
@@ -12084,6 +12088,7 @@ impl NvidiaGpu {
                 // Submit on THIS process's own channel (context 0 = compositor
                 // singleton; >= 1 = a GL client's own GPFIFO), so two processes
                 // never push into the same ring.
+                crate::scheme::times::note(crate::scheme::times::EXEC_WAITS, t_waits);
                 let ctx_idx = self.ctx_idx_for_pid(owner_pid);
                 // If this client context already timed out an EXEC, its ring is
                 // wedged (GPGet frozen) and it will never make progress until
@@ -12137,16 +12142,23 @@ impl NvidiaGpu {
                 // Nothing this process submits may read a buffer another
                 // process is still writing: the dependency Linux takes from
                 // the buffer's `dma_resv`, which this driver does not have.
+                let t = crate::scheme::times::now();
                 implicit_sync::wait_for_foreign_producers(self, ctx_idx, owner_pid);
+                crate::scheme::times::note(crate::scheme::times::EXEC_IMPLICIT, t);
                 // Direct-submit path (default): GP entries + GPPut + doorbell
                 // written by the kernel itself, fence resolved lazily by the
                 // syncobj layer. Falls through to the RM per-submit path only
                 // when the context could not be prepared (or `nvidia.exec_rm`).
                 // A submit is the event that moves rings: a zombie context
                 // whose waiters have passed can go now.
+                let t = crate::scheme::times::now();
                 self.reap_zombie_contexts();
+                crate::scheme::times::note(crate::scheme::times::EXEC_REAP, t);
                 if self.fast_ctx_ready(device_instance, ctx_idx) {
-                    return self.exec_fast(ctx_idx, owner_pid, req, pushes, &hw_acquires);
+                    let t = crate::scheme::times::now();
+                    let r = self.exec_fast(ctx_idx, owner_pid, req, pushes, &hw_acquires);
+                    crate::scheme::times::note(crate::scheme::times::EXEC_SUBMIT, t);
+                    return r;
                 }
                 nv::EXEC_LEGACY_SUBMITS.fetch_add(1, Ordering::Relaxed);
                 if req.sig_count == 0 {

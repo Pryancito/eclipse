@@ -300,6 +300,12 @@ fn op(proc: &Arc<Process>, args: &[usize; 6]) -> Result<u64, ZxError> {
             resv::forget(phys);
             Ok(0)
         }
+        wire::TIMES => {
+            for t in inp.as_chunks::<3>().0 {
+                linux_object::fs::devfs::served::trips::note_driver(t[0], t[1], t[2]);
+            }
+            Ok(0)
+        }
         _ => Err(ZxError::INVALID_ARGS),
     }
 }

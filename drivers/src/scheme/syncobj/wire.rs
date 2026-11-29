@@ -44,6 +44,9 @@ pub const STATS: u32 = 12;
 pub const RESV_FENCES: u32 = 13;
 /// `resv::forget`: `[phys]`, 0.
 pub const RESV_FORGET: u32 = 14;
+/// What the driver's phases took ([`crate::scheme::times`]): `[phase,
+/// count, us]` each, 0. For `/proc/gpulink`; the table is not asked.
+pub const TIMES: u32 = 15;
 
 /// The most words a call's input or answer has.
 pub const WORDS_MAX: usize = 4096;

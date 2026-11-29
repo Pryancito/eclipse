@@ -18,11 +18,14 @@ use core::sync::atomic::{AtomicU64, Ordering};
 /// ([`IOCTL`]) or an RM escape ([`RM_ESCAPE`]) its number besides; and
 /// the calls a driver in a process makes of the kernel's syncobj table
 /// ([`note_sync`]), which in the kernel were plain calls.
-const KINDS: usize = 1024;
+const KINDS: usize = 1024 + DRV_PHASES;
 /// Where [`note_sync`] counts.
 const SYNC: usize = 768;
+/// Where [`note_driver`] counts: a driver's phases inside its answers.
+const DRV: usize = 1024;
+const DRV_PHASES: usize = 64;
 /// The syncobj gateway's ops (`syncobj::wire`), by number.
-const SYNC_NAMES: [&str; 15] = [
+const SYNC_NAMES: [&str; 16] = [
     "poll_pending",
     "has_pending",
     "attach",
@@ -38,6 +41,7 @@ const SYNC_NAMES: [&str; 15] = [
     "stats",
     "resv_fences",
     "resv_forget",
+    "times",
 ];
 /// A served card's ioctl (`drm_remote::op::IOCTL`): counted by its number.
 const IOCTL: u32 = 83;
@@ -113,8 +117,24 @@ pub fn note_sync(op: u32, us: u64) {
     kind.max_us.fetch_max(us, Ordering::Relaxed);
 }
 
+/// A driver's phase `phase` ran `count` times in all `us`, inside its
+/// answers ([`zcore_drivers::scheme::times`]): said, and no trip.
+pub fn note_driver(phase: u64, count: u64, us: u64) {
+    if phase >= DRV_PHASES as u64 {
+        return;
+    }
+    let kind = &KINDS_SEEN[DRV + phase as usize];
+    kind.count.fetch_add(count, Ordering::Relaxed);
+    kind.us.fetch_add(us, Ordering::Relaxed);
+}
+
 fn name(k: usize) -> String {
-    if k >= SYNC {
+    if k >= DRV {
+        match zcore_drivers::scheme::times::PHASES.get(k - DRV) {
+            Some(n) => alloc::format!("drv {n}"),
+            None => alloc::format!("drv {}", k - DRV),
+        }
+    } else if k >= SYNC {
         match SYNC_NAMES.get(k - SYNC) {
             Some(n) => alloc::format!("sync {n}"),
             None => alloc::format!("sync {}", k - SYNC),
@@ -206,6 +226,8 @@ mod tests {
         assert_eq!(name(256 + 0x52), "ioctl 0x52");
         assert_eq!(name(SYNC + 10), "sync wait_ready");
         assert_eq!(name(SYNC + 99), "sync 99");
+        assert_eq!(name(DRV + 4), "drv exec implicit");
+        assert_eq!(name(DRV + 40), "drv 40");
         assert_eq!(kind_of(300, 0), None);
     }
 
@@ -237,10 +259,12 @@ mod tests {
         let mut now = before.clone();
         now[256 + 0x52] = [2, 600, 10, 0, 0];
         now[SYNC + 10] = [8, 4000, 0, 0, 0];
+        now[DRV + 3] = [4, 400, 0, 0, 0];
         let s = report_of(1_000_000, &before, &now);
         let lines: Vec<&str> = s.lines().collect();
         assert_eq!(lines[0], "2 trips in 1000 ms, 600 us waiting in all");
         assert!(lines[2].starts_with("sync wait_ready"), "{}", s);
         assert!(lines[2].contains(" 500 "), "{}", s);
+        assert!(s.contains("drv exec waits"), "{}", s);
     }
 }

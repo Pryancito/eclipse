@@ -17,6 +17,7 @@ pub(super) mod net;
 pub mod prewait;
 pub mod resv;
 pub mod syncobj;
+pub mod times;
 pub(super) mod uart;
 
 #[macro_use]
