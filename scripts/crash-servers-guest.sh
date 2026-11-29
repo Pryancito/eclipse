@@ -320,7 +320,7 @@ for svc in ublk unvme uahci; do
 done
 wanted fs && fs_checks
 wanted net && net_checks
-wanted input && chardev_checks input uinput "$(input_node)" cat "$(input_node)"
+wanted input && chardev_checks input "$(by_device virtio-input@0)" "$(input_node)" cat "$(input_node)"
 # /dev/dsp plays 8-bit mono at 8 kHz until told otherwise: 80 KB is 10 s of
 # sound, which outlasts the driver's death and ends well within the wait.
 wanted audio && chardev_checks audio "$(by_device hda@0)" /dev/dsp dd if=/dev/zero of=/dev/dsp bs=4096 count=20

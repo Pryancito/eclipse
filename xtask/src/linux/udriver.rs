@@ -459,207 +459,44 @@ pub(super) fn write_services(localbin: &Path, svc_dir: &Path) {
         .unwrap();
     }
 
-    // The virtio input devices the boot leaves to userspace
-    // (all of them; the kernel has no driver): one service for each of the first four,
-    // the Nth of the kernel's list, each serving its device as a node of
-    // `/dev/input`.
-    for nth in 1..=UINPUT_DEVICES {
-        let (name, which) = match nth {
-            1 => ("uinput".to_string(), "virtio-input".to_string()),
-            n => (format!("uinput{n}"), format!("virtio-input/{n}")),
-        };
-        fs::write(
-            svc_dir.join(format!("{name}.service")),
-            format!(
-                "# Driver of virtio input device number {nth} of those the kernel\n\
-                 # left to userspace (udriver=virtio-input@N), served as\n\
-                 # /dev/input/eventK. See /usr/local/bin/eclipse-uinput.\n\
-                 exec = /usr/local/bin/eclipse-uinput {nth}\n\
-                 type = respawn\n\
-                 udriver = {which}\n"
-            ),
-        )
-        .unwrap();
-    }
-    fs::write(
-        localbin.join("eclipse-uinput"),
-        b"#!/bin/sh\n\
-          # Eclipse OS: the userspace driver of a virtio input device the\n\
-          # kernel left alone (udriver=virtio-input@N), in the foreground for\n\
-          # eclipse-init, which starts it again if it dies. It serves the\n\
-          # device as /dev/input/eventK. See tools/eclipse-udrivers.\n\
-          # Which device: the Nth virtio-input@K of /proc/udrivers (N is the\n\
-          # argument, 1 without one).\n\
-          nth=${1:-1}\n\
-          n=$(sed -n 's/^virtio-input@//p' /proc/udrivers | sed -n \"${nth}p\")\n\
-          [ -n \"$n\" ] || { echo \"eclipse-uinput: the kernel left no virtio input device number $nth to userspace\" >&2; sleep 5; exit 1; }\n\
-          [ -x /bin/udrv-virtio-input ] || { echo 'eclipse-uinput: /bin/udrv-virtio-input is not in this image (its build failed: see the image log)' >&2; sleep 5; exit 127; }\n\
-          exec /bin/udrv-virtio-input \"$n\"\n",
-    )
-    .unwrap();
-
-    // The virtio console the boot leaves to userspace (`uconsole=kernel`
-    // keeps it), served as /dev/hvc0.
-    fs::write(
-        svc_dir.join("vconsole.service"),
-        b"# Driver of the virtio console the kernel left to userspace\n\
-          # (uconsole=kernel keeps it), served as /dev/hvc0. See\n\
-          # /usr/local/bin/eclipse-uconsole.\n\
-          exec = /usr/local/bin/eclipse-uconsole\n\
-          type = respawn\n\
-          udriver = virtio-console\n",
-    )
-    .unwrap();
-    fs::write(
-        localbin.join("eclipse-uconsole"),
-        b"#!/bin/sh\n\
-          # Eclipse OS: the userspace driver of the virtio console the kernel\n\
-          # left alone (virtio-console@N in /proc/udrivers), in the foreground\n\
-          # for eclipse-init, which starts it again if it dies. It serves the\n\
-          # console as /dev/hvc0. See tools/eclipse-udrivers.\n\
-          n=$(sed -n 's/^virtio-console@//p' /proc/udrivers | head -n 1)\n\
-          [ -n \"$n\" ] || { echo 'eclipse-uconsole: the kernel left no virtio console to userspace' >&2; sleep 5; exit 1; }\n\
-          [ -x /bin/udrv-virtio-console ] || { echo 'eclipse-uconsole: /bin/udrv-virtio-console is not in this image (its build failed: see the image log)' >&2; sleep 5; exit 127; }\n\
-          exec /bin/udrv-virtio-console \"$n\"\n",
-    )
-    .unwrap();
-
-    // The virtio GPU the boot leaves to userspace (`uvgpu=kernel` keeps
-    // it): it scans out the display the kernel lends it.
-    fs::write(
-        svc_dir.join("vgpu.service"),
-        b"# Driver of the virtio GPU the kernel left to userspace\n\
-          # (uvgpu=kernel keeps it): it shows the kernel's display. See\n\
-          # /usr/local/bin/eclipse-uvgpu.\n\
-          exec = /usr/local/bin/eclipse-uvgpu\n\
-          type = respawn\n\
-          udriver = virtio-gpu\n",
-    )
-    .unwrap();
-    fs::write(
-        localbin.join("eclipse-uvgpu"),
-        b"#!/bin/sh\n\
-          # Eclipse OS: the userspace driver of the virtio GPU the kernel left\n\
-          # alone (virtio-gpu@N in /proc/udrivers), in the foreground for\n\
-          # eclipse-init, which starts it again if it dies. It shows the\n\
-          # display the kernel lends it. See tools/eclipse-udrivers.\n\
-          n=$(sed -n 's/^virtio-gpu@//p' /proc/udrivers | head -n 1)\n\
-          [ -n \"$n\" ] || { echo 'eclipse-uvgpu: the kernel left no virtio GPU to userspace' >&2; sleep 5; exit 1; }\n\
-          [ -x /bin/udrv-virtio-gpu ] || { echo 'eclipse-uvgpu: /bin/udrv-virtio-gpu is not in this image (its build failed: see the image log)' >&2; sleep 5; exit 127; }\n\
-          exec /bin/udrv-virtio-gpu \"$n\"\n",
-    )
-    .unwrap();
-
-    // The PC's i8042 (`udriver=i8042@0`, x86_64 only): one driver for its
-    // keyboard and its mouse, two nodes of `/dev/input`.
-    fs::write(
-        svc_dir.join("ups2.service"),
-        "# Driver of the i8042 (PS/2 keyboard and mouse) when the kernel\n\
-         # left it to userspace (udriver=i8042@0), served as two\n\
-         # /dev/input/eventK. See /usr/local/bin/eclipse-ups2.\n\
-         exec = /usr/local/bin/eclipse-ups2\n\
-         type = respawn\n\
-         udriver = i8042\n",
-    )
-    .unwrap();
-    fs::write(
-        localbin.join("eclipse-ups2"),
-        b"#!/bin/sh\n\
-          # Eclipse OS: the userspace driver of the i8042 the kernel left\n\
-          # alone (udriver=i8042@0), in the foreground for eclipse-init, which\n\
-          # starts it again if it dies. It serves the keyboard and the mouse\n\
-          # as /dev/input/eventK. See tools/eclipse-udrivers.\n\
-          grep -qx 'i8042@0' /proc/udrivers || { echo 'eclipse-ups2: the kernel left no i8042 to userspace' >&2; sleep 5; exit 1; }\n\
-          [ -x /bin/udrv-ps2 ] || { echo 'eclipse-ups2: /bin/udrv-ps2 is not in this image (its build failed: see the image log)' >&2; sleep 5; exit 127; }\n\
-          exec /bin/udrv-ps2\n",
-    )
-    .unwrap();
-
-    // The HD Audio controllers the boot leaves to userspace (the board's
-    // first three and the HDMI audio of the GPU driving the monitor, or those
-    // `udriver=hda@N` names): no numbered services, a manifest. Init makes
-    // a service for each controller of the boot, named after where it sits
-    // (`hda-00:1f.3`), each serving a card of /dev/snd (see
-    // tools/eclipse-init/src/drivers.rs). The numbered files and their
-    // wrapper of older images go: an incremental image keeps what it had.
+    // The drivers of the devices the boot leaves to userspace: no numbered
+    // services, a manifest each (/etc/eclipse/drivers/NAME.driver). Init
+    // makes a service for each device of the boot that a manifest takes,
+    // named after where it sits (`hda-00:1f.3`, `xhci-00:02.0`), or one for
+    // all of them (`instances = one`). See tools/eclipse-init/src/drivers.rs.
     let drivers_dir = svc_dir
         .parent()
         .expect("services live in /etc/eclipse")
         .join("drivers");
-    fs::create_dir_all(&drivers_dir).unwrap();
-    fs::write(
-        drivers_dir.join("hda.driver"),
-        "# Intel HD Audio controllers the kernel left to userspace: the\n\
-         # board's and the HDMI audio of a GPU, each served as a card of\n\
-         # /dev/snd and /dev/dsp. One service per controller, named after\n\
-         # where it sits. See tools/eclipse-udrivers (udrv-hda).\n\
-         exec = /bin/udrv-hda {index}\n\
-         match = kind hda\n",
-    )
-    .unwrap();
-    for nth in 1..=HDA_CONTROLLERS {
-        let name = match nth {
-            1 => "uhda".to_string(),
-            n => format!("uhda{n}"),
-        };
+    write_driver_manifests(&drivers_dir);
+    // What older images wrote for them goes: an incremental image keeps
+    // what it had, and init would not start them anyway.
+    let numbered = |base: &'static str, count: usize| {
+        (1..=count).map(move |n| match n {
+            1 => base.to_string(),
+            n => format!("{base}{n}"),
+        })
+    };
+    for name in numbered("uhda", HDA_CONTROLLERS)
+        .chain(numbered("uxhci", XHCI_CONTROLLERS))
+        .chain(numbered("uinput", UINPUT_DEVICES))
+        .chain(["vconsole", "vgpu", "ups2", "unvidia"].map(String::from))
+    {
         let _ = fs::remove_file(svc_dir.join(format!("{name}.service")));
     }
-    let _ = fs::remove_file(localbin.join("eclipse-uhda"));
-
-    // The xHCI controllers the boot leaves to userspace (the first eight,
-    // unless `uxhci=kernel`, or `udriver=xhci@N`): one service for each,
-    // the Nth of the kernel's list, serving its keyboards and pointers as
-    // `/dev/input/eventK` and its disks as `sdX`.
-    for nth in 1..=XHCI_CONTROLLERS {
-        let (name, which) = match nth {
-            1 => ("uxhci".to_string(), "xhci".to_string()),
-            n => (format!("uxhci{n}"), format!("xhci/{n}")),
-        };
-        fs::write(
-            svc_dir.join(format!("{name}.service")),
-            format!(
-                "# Driver of xHCI USB controller number {nth} of those the kernel\n\
-                 # left to userspace (udriver=xhci@N): its keyboards and pointers,\n\
-                 # served as /dev/input/event*, its hubs and its disks. See\n\
-                 # /usr/local/bin/eclipse-uxhci.\n\
-                 exec = /usr/local/bin/eclipse-uxhci {nth}\n\
-                 type = respawn\n\
-                 udriver = {which}\n"
-            ),
-        )
-        .unwrap();
+    for wrapper in [
+        "eclipse-uhda",
+        "eclipse-uxhci",
+        "eclipse-uinput",
+        "eclipse-uconsole",
+        "eclipse-uvgpu",
+        "eclipse-ups2",
+    ] {
+        let _ = fs::remove_file(localbin.join(wrapper));
     }
-    fs::write(
-        localbin.join("eclipse-uxhci"),
-        b"#!/bin/sh\n\
-          # Eclipse OS: the userspace driver of an xHCI controller the\n\
-          # kernel left alone (udriver=xhci@N), in the foreground for\n\
-          # eclipse-init, which starts it again if it dies. It serves the\n\
-          # keyboards, pointers, hubs and disks on it. See tools/eclipse-udrivers.\n\
-          # Which controller: the Nth xhci@K of /proc/udrivers (N is the\n\
-          # argument, 1 without one).\n\
-          nth=${1:-1}\n\
-          n=$(sed -n 's/^xhci@//p' /proc/udrivers | sed -n \"${nth}p\")\n\
-          [ -n \"$n\" ] || { echo \"eclipse-uxhci: the kernel left no xHCI controller number $nth to userspace\" >&2; sleep 5; exit 1; }\n\
-          [ -x /bin/udrv-xhci ] || { echo 'eclipse-uxhci: /bin/udrv-xhci is not in this image (its build failed: see the image log)' >&2; sleep 5; exit 127; }\n\
-          exec /bin/udrv-xhci \"$n\"\n",
-    )
-    .unwrap();
 
-    // The NVIDIA GPUs the boot leaves to userspace (`udriver=nvidia@0`,
-    // and `nvidia@1` for a second): every one of them, to one process,
-    // which serves a card per GPU and `/dev/nvidia*` for all of them. Only
-    // when the boot asks: the kernel's own driver is the default.
-    fs::write(
-        svc_dir.join("unvidia.service"),
-        "# Driver of every NVIDIA GPU the kernel left to userspace\n\
-         # (udriver=nvidia@N): one process for all of them, a card per GPU\n\
-         # and /dev/nvidia*. See /usr/local/bin/eclipse-unvidia.\n\
-         exec = /usr/local/bin/eclipse-unvidia\n\
-         type = respawn\n\
-         udriver = nvidia\n",
-    )
-    .unwrap();
+    // The NVIDIA GPUs' one process keeps its wrapper: it saves the driver's
+    // log and the kernel's across a black-screen boot.
     fs::write(
         localbin.join("eclipse-unvidia"),
         b"#!/bin/sh\n\
@@ -667,7 +504,6 @@ pub(super) fn write_services(localbin: &Path, svc_dir: &Path) {
           # left alone (udriver=nvidia@N), in the foreground for eclipse-init,\n\
           # which starts it again if it dies. It claims every one of them.\n\
           # See tools/udrv-nvidia.\n\
-          grep -q '^nvidia@' /proc/udrivers || { echo 'eclipse-unvidia: the kernel left no NVIDIA GPU to userspace' >&2; sleep 5; exit 1; }\n\
           [ -x /bin/udrv-nvidia ] || { echo 'eclipse-unvidia: /bin/udrv-nvidia is not in this image (it is built on x86_64 only; or its build failed: see the image log)' >&2; sleep 5; exit 127; }\n\
           # A console GPU that leaves the monitor black can only be read on\n\
           # the next boot: keep this boot's driver log and kernel log on the\n\
@@ -1060,5 +896,75 @@ impl LinuxRootfs {
 
         Ext::new(strip).arg("-s").arg(&executable).status();
         executable
+    }
+}
+
+/// The manifests of the drivers of devices the kernel leaves to userspace,
+/// in `/etc/eclipse/drivers`: what each takes and what runs for it.
+pub(super) const DRIVER_MANIFESTS: [(&str, &str); 7] = [
+    (
+        "hda",
+        "# Intel HD Audio controllers the kernel left to userspace: the\n\
+         # board's and the HDMI audio of a GPU, each served as a card of\n\
+         # /dev/snd and /dev/dsp. See tools/eclipse-udrivers (udrv-hda).\n\
+         exec = /bin/udrv-hda {index}\n\
+         match = kind hda\n",
+    ),
+    (
+        "xhci",
+        "# xHCI USB controllers the kernel left to userspace (uxhci=kernel\n\
+         # keeps them): the keyboards and pointers on each, served as\n\
+         # /dev/input/event*, its hubs and its disks. See udrv-xhci.\n\
+         exec = /bin/udrv-xhci {index}\n\
+         match = kind xhci\n",
+    ),
+    (
+        "virtio-input",
+        "# Virtio input devices (the kernel has no driver for them), each\n\
+         # served as /dev/input/eventK. See udrv-virtio-input.\n\
+         exec = /bin/udrv-virtio-input {index}\n\
+         match = kind virtio-input\n",
+    ),
+    (
+        "virtio-console",
+        "# The virtio console the kernel left to userspace (uconsole=kernel\n\
+         # keeps it), served as /dev/hvc0: the first one only.\n\
+         exec = /bin/udrv-virtio-console {index}\n\
+         instances = one\n\
+         match = kind virtio-console\n",
+    ),
+    (
+        "virtio-gpu",
+        "# The virtio GPU the kernel left to userspace (uvgpu=kernel keeps\n\
+         # it): it shows the display the kernel lends it. The first only.\n\
+         exec = /bin/udrv-virtio-gpu {index}\n\
+         instances = one\n\
+         match = kind virtio-gpu\n",
+    ),
+    (
+        "ps2",
+        "# The PC's i8042 when the kernel left it to userspace: one process\n\
+         # for its keyboard and its mouse, two /dev/input/eventK.\n\
+         exec = /bin/udrv-ps2\n\
+         instances = one\n\
+         match = kind i8042\n\
+         match = kind i8042-aux\n",
+    ),
+    (
+        "nvidia",
+        "# Every NVIDIA GPU the kernel left to userspace (udriver=nvidia@N):\n\
+         # one process for all of them, a card per GPU and /dev/nvidia*.\n\
+         # See /usr/local/bin/eclipse-unvidia and tools/udrv-nvidia.\n\
+         exec = /usr/local/bin/eclipse-unvidia\n\
+         instances = one\n\
+         log = /tmp/unvidia.log\n\
+         match = kind nvidia\n",
+    ),
+];
+
+fn write_driver_manifests(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    for (name, text) in DRIVER_MANIFESTS {
+        fs::write(dir.join(format!("{name}.driver")), text).unwrap();
     }
 }

@@ -1581,20 +1581,15 @@ fn driver_services(services: &mut BTreeMap<String, Service>) {
         .or_else(|_| fs::read_to_string("/proc/udrivers"))
         .unwrap_or_default();
     let devices = drivers::parse_devices(&listed);
-    for (m, dev) in drivers::assign(&manifests, &devices) {
-        let name = drivers::instance_name(&m.name, dev);
+    for (name, text, said) in drivers::services(&manifests, &devices) {
         if services.contains_key(&name) {
             log(&format!(
-                "warning: driver {}: a service is already called {name}",
-                m.name
+                "warning: drivers: a service is already called {name}"
             ));
             continue;
         }
-        if let Some(svc) = parse_service(&name, &drivers::service_text(m, dev, &name)) {
-            log(&format!(
-                "{name}: {} drives {} ({})",
-                m.name, dev.name, dev.place
-            ));
+        if let Some(svc) = parse_service(&name, &text) {
+            log(&said);
             services.insert(name, svc);
         }
     }

@@ -111,6 +111,10 @@ pub(crate) struct Manifest {
     pub rules: Vec<Rule>,
     /// The other `key = value` lines, handed to every instance's service.
     pub keys: Vec<(String, String)>,
+    /// `instances = one`: one process for every device it takes (the
+    /// i8042's keyboard and mouse, every NVIDIA GPU), a service named as
+    /// the manifest.
+    pub one: bool,
 }
 
 /// One device left to userspace, as `/proc/udevices` lists it.
@@ -148,6 +152,7 @@ pub(crate) fn parse_manifest(
     let mut exec = None;
     let mut rules = Vec::new();
     let mut keys = Vec::new();
+    let mut one = false;
     for line in text.lines().map(str::trim) {
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -161,6 +166,13 @@ pub(crate) fn parse_manifest(
                 Some(rule) => rules.push(rule),
                 None => warn(format!(
                     "warning: driver {name}: 'match = {value}' is not a rule; ignored"
+                )),
+            },
+            "instances" => match value {
+                "one" => one = true,
+                "per-device" => one = false,
+                other => warn(format!(
+                    "warning: driver {name}: 'instances = {other}' is not one or per-device; one per device"
                 )),
             },
             key if PASSED_ON.contains(&key) => keys.push((key.to_string(), value.to_string())),
@@ -182,6 +194,7 @@ pub(crate) fn parse_manifest(
         exec,
         rules,
         keys,
+        one,
     })
 }
 
@@ -335,6 +348,41 @@ pub(crate) fn service_text(m: &Manifest, dev: &Device, name: &str) -> String {
         text.push_str(&format!("{key} = {}\n", fill(value)));
     }
     text
+}
+
+/// The services the manifests make of `devices`: name, service file text,
+/// and the line the boot log says of it. Per device, named after where it
+/// sits; a manifest of `instances = one` makes one, named as itself,
+/// driving the first of its devices as the kernel lists them (its program
+/// finds the others).
+pub(crate) fn services(
+    manifests: &[Manifest],
+    devices: &[Device],
+) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    let mut done_one: Vec<&str> = Vec::new();
+    let assigned = assign(manifests, devices);
+    for (m, dev) in &assigned {
+        if m.one {
+            if done_one.contains(&m.name.as_str()) {
+                continue;
+            }
+            done_one.push(&m.name);
+            let all: Vec<&str> = assigned
+                .iter()
+                .filter(|(o, _)| o.name == m.name)
+                .map(|(_, d)| d.name.as_str())
+                .collect();
+            let said = format!("{}: drives {}", m.name, all.join(" "));
+            out.push((m.name.clone(), service_text(m, dev, &m.name), said));
+        } else {
+            let name = instance_name(&m.name, dev);
+            let said = format!("{name}: {} drives {} ({})", m.name, dev.name, dev.place);
+            let text = service_text(m, dev, &name);
+            out.push((name, text, said));
+        }
+    }
+    out
 }
 
 /// Every manifest in `dir`, by name (`read_dir` gives no order, and the
@@ -505,6 +553,26 @@ mod tests {
         )
         .is_some());
         assert_eq!(said.len(), 3, "{said:?}");
+    }
+
+    #[test]
+    fn a_manifest_of_one_instance_makes_one_service_for_all_its_devices() {
+        let ps2 = manifest(
+            "ps2",
+            "exec = /bin/udrv-ps2\ninstances = one\nmatch = kind i8042\nmatch = kind i8042-aux\n",
+        );
+        let hda = manifest("hda", "exec = /bin/udrv-hda {index}\nmatch = kind hda\n");
+        let devs = parse_devices(
+            "i8042@0\tports:0x60\ni8042-aux@0\tports:0x60\nhda@0\tpci:0000:00:04.0\n",
+        );
+        let got = services(&[hda, ps2], &devs);
+        let names: Vec<_> = got.iter().map(|(n, _, _)| n.as_str()).collect();
+        assert_eq!(names, ["ps2", "hda-00:04.0"]);
+        assert_eq!(
+            got[0].1,
+            "exec = /bin/udrv-ps2\ntype = respawn\nudriver = i8042@0\n"
+        );
+        assert_eq!(got[0].2, "ps2: drives i8042@0 i8042-aux@0");
     }
 
     #[test]

@@ -727,25 +727,9 @@ fn every_boot_service_names_its_program_and_how_it_is_supervised() {
         ("ublk2", "respawn", "/usr/local/bin/eclipse-ublk 2", ""),
         ("ublk3", "respawn", "/usr/local/bin/eclipse-ublk 3", ""),
         ("ublk4", "respawn", "/usr/local/bin/eclipse-ublk 4", ""),
-        ("uinput", "respawn", "/usr/local/bin/eclipse-uinput 1", ""),
-        ("uinput2", "respawn", "/usr/local/bin/eclipse-uinput 2", ""),
-        ("uinput3", "respawn", "/usr/local/bin/eclipse-uinput 3", ""),
-        ("uinput4", "respawn", "/usr/local/bin/eclipse-uinput 4", ""),
         ("unet", "respawn", "/usr/local/bin/eclipse-unet", ""),
-        ("unvidia", "respawn", "/usr/local/bin/eclipse-unvidia", ""),
         ("unvme", "respawn", "/usr/local/bin/eclipse-unvme 1", ""),
         ("unvme2", "respawn", "/usr/local/bin/eclipse-unvme 2", ""),
-        ("ups2", "respawn", "/usr/local/bin/eclipse-ups2", ""),
-        ("uxhci", "respawn", "/usr/local/bin/eclipse-uxhci 1", ""),
-        ("uxhci2", "respawn", "/usr/local/bin/eclipse-uxhci 2", ""),
-        ("uxhci3", "respawn", "/usr/local/bin/eclipse-uxhci 3", ""),
-        ("uxhci4", "respawn", "/usr/local/bin/eclipse-uxhci 4", ""),
-        ("uxhci5", "respawn", "/usr/local/bin/eclipse-uxhci 5", ""),
-        ("uxhci6", "respawn", "/usr/local/bin/eclipse-uxhci 6", ""),
-        ("uxhci7", "respawn", "/usr/local/bin/eclipse-uxhci 7", ""),
-        ("uxhci8", "respawn", "/usr/local/bin/eclipse-uxhci 8", ""),
-        ("vconsole", "respawn", "/usr/local/bin/eclipse-uconsole", ""),
-        ("vgpu", "respawn", "/usr/local/bin/eclipse-uvgpu", ""),
         (
             "xkbmap",
             "oneshot",
@@ -971,42 +955,53 @@ fn only_the_drivers_are_gated_on_a_device_left_to_userspace() {
         gated.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
         [
             "enet", "gnet", "knet", "mnet", "pnet", "snet", "uahci", "uahci2", "ublk", "ublk2",
-            "ublk3", "ublk4", "uinput", "uinput2", "uinput3", "uinput4", "unet", "unvidia",
-            "unvme", "unvme2", "ups2", "uxhci", "uxhci2", "uxhci3", "uxhci4", "uxhci5", "uxhci6",
-            "uxhci7", "uxhci8", "vconsole", "vgpu"
+            "ublk3", "ublk4", "unet", "unvme", "unvme2"
         ],
         "a boot service gated on `udriver=` does not run on an ordinary boot"
     );
     for (name, body) in &gated {
         assert_eq!(field(body, "type"), Some("respawn"), "{name}");
     }
-    // The xHCI controllers: the first four, each its keyboards, pointers,
-    // hubs and disks.
-    let (xhci, gated): (Vec<_>, Vec<_>) =
-        gated.into_iter().partition(|(n, _)| n.starts_with("uxhci"));
-    // Every NVIDIA GPU, to one process.
-    let (nvidia, gated): (Vec<_>, Vec<_>) = gated.into_iter().partition(|(n, _)| n == "unvidia");
-    assert_eq!(field(&nvidia[0].1, "udriver"), Some("nvidia"));
-    assert_eq!(
-        field(&nvidia[0].1, "exec"),
-        Some("/usr/local/bin/eclipse-unvidia")
-    );
-    assert_eq!(xhci.len(), 8);
-    assert_eq!(field(&xhci[0].1, "udriver"), Some("xhci"));
-    assert_eq!(
-        field(&xhci[0].1, "exec"),
-        Some("/usr/local/bin/eclipse-uxhci 1")
-    );
-    assert_eq!(field(&xhci[3].1, "udriver"), Some("xhci/4"));
-    assert_eq!(
-        field(&xhci[3].1, "exec"),
-        Some("/usr/local/bin/eclipse-uxhci 4")
-    );
-    // The HD Audio controllers: a manifest, one service per controller
-    // init finds (tools/eclipse-init/src/drivers.rs), and no numbered file.
-    let hda = fs::read_to_string(rootfs.join("etc/eclipse/drivers/hda.driver")).unwrap();
+    // The drivers of the HD Audio, xHCI, virtio input, console and GPU,
+    // i8042 and NVIDIA devices: a manifest each, one service per device
+    // init finds (tools/eclipse-init/src/drivers.rs), or one for all of
+    // them, and no numbered file.
+    let manifest = |name: &str| {
+        fs::read_to_string(rootfs.join(format!("etc/eclipse/drivers/{name}.driver"))).unwrap()
+    };
+    let hda = manifest("hda");
     assert_eq!(field(&hda, "exec"), Some("/bin/udrv-hda {index}"));
     assert_eq!(field(&hda, "match"), Some("kind hda"));
+    assert_eq!(
+        field(&manifest("xhci"), "exec"),
+        Some("/bin/udrv-xhci {index}")
+    );
+    assert_eq!(
+        field(&manifest("virtio-input"), "exec"),
+        Some("/bin/udrv-virtio-input {index}")
+    );
+    // The keyboard and the mouse of the i8042: one driver for both.
+    let ps2 = manifest("ps2");
+    assert_eq!(field(&ps2, "instances"), Some("one"));
+    assert!(ps2.contains("match = kind i8042\n") && ps2.contains("match = kind i8042-aux\n"));
+    // Every NVIDIA GPU, to one process, its log where the wrapper keeps it.
+    let nvidia = manifest("nvidia");
+    assert_eq!(field(&nvidia, "instances"), Some("one"));
+    assert_eq!(
+        field(&nvidia, "exec"),
+        Some("/usr/local/bin/eclipse-unvidia")
+    );
+    assert_eq!(field(&nvidia, "log"), Some("/tmp/unvidia.log"));
+    for name in ["virtio-console", "virtio-gpu"] {
+        assert_eq!(field(&manifest(name), "instances"), Some("one"), "{name}");
+    }
+    for gone in [
+        "uhda", "uxhci", "uinput", "ups2", "vconsole", "vgpu", "unvidia",
+    ] {
+        assert!(!rootfs
+            .join(format!("etc/eclipse/services/{gone}.service"))
+            .exists());
+    }
     // The e1000e the boot leaves: the stack drives it, through the wrapper
     // of the other card told which this one is.
     assert_eq!(field(&gated[0].1, "udriver"), Some("e1000e@0"));
@@ -1072,13 +1067,7 @@ fn only_the_drivers_are_gated_on_a_device_left_to_userspace() {
     };
     controller(&gated[0..2], "uahci", "ahci");
     let gated = &gated[2..];
-    controller(&gated[9..11], "unvme", "nvme");
-    // The input devices, served as /dev/input/eventK: one service each,
-    // the Nth of the kind.
-    controller(&gated[4..8], "uinput", "virtio-input");
-    // The i8042, keyboard and mouse: one driver for both.
-    assert_eq!(gated[11].0, "ups2");
-    assert_eq!(field(&gated[11].1, "udriver"), Some("i8042"));
+    controller(&gated[5..7], "unvme", "nvme");
     // A service for each further disk, the Nth of the kernel's list.
     for (n, (name, body)) in gated[1..4].iter().enumerate() {
         let nth = n + 2;
@@ -1094,7 +1083,7 @@ fn only_the_drivers_are_gated_on_a_device_left_to_userspace() {
     }
     let wrapper = |name: &str| fs::read_to_string(rootfs.join("usr/local/bin").join(name)).unwrap();
     // The card: the first one, by number.
-    assert_eq!(field(&gated[8].1, "udriver"), Some("virtio-net@0"));
+    assert_eq!(field(&gated[4].1, "udriver"), Some("virtio-net@0"));
     let unet = wrapper("eclipse-unet");
     assert!(
         unet.contains("exec /bin/eclipse-netstack 0"),
@@ -1813,24 +1802,6 @@ fn the_two_sessions_never_start_each_others_clients() {
         "fs-mounts",
         // The mount helper, for whoever calls mount(2).
         "mountd",
-        // An input device's driver: what it serves is for whichever
-        // session runs, or none.
-        "uinput",
-        "uinput2",
-        "uinput3",
-        "uinput4",
-        "ups2",
-        "uxhci",
-        "uxhci2",
-        "uxhci3",
-        "uxhci4",
-        "uxhci5",
-        "uxhci6",
-        "uxhci7",
-        "uxhci8",
-        "unvidia",
-        "vconsole",
-        "vgpu",
     ];
     let rootfs = init_rootfs("desktops");
     for (name, body) in services(&rootfs) {
