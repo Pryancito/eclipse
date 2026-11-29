@@ -29,6 +29,8 @@ pub mod hda;
 pub mod hybrid;
 pub mod input;
 pub mod lent;
+pub mod macb;
+pub mod mii;
 pub mod net;
 pub mod nvme;
 pub mod oss;
