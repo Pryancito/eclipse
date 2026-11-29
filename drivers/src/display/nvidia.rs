@@ -12173,6 +12173,11 @@ impl NvidiaGpu {
                     return r;
                 }
                 nv::EXEC_LEGACY_SUBMITS.fetch_add(1, Ordering::Relaxed);
+                // The row that was never written: this path enters the RM
+                // and, with a sig, stays in the call until the GPU has
+                // taken the batch, so one context on it is most of an
+                // EXEC's average. To the end of the arm, by every return.
+                let _legacy = crate::scheme::times::span(crate::scheme::times::EXEC_LEGACY);
                 if req.sig_count == 0 {
                     // No fence needed -- submit every push plainly, in order.
                     for push in pushes {

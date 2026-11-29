@@ -63,6 +63,21 @@ pub fn note(phase: usize, since: u64) {
     }
 }
 
+/// A phase that ends where this goes, by whichever way its code is left.
+pub struct Span(usize, u64);
+
+/// Phase `phase`, from now to the end of the scope that keeps what this
+/// gives.
+pub fn span(phase: usize) -> Span {
+    Span(phase, now())
+}
+
+impl Drop for Span {
+    fn drop(&mut self) {
+        note(self.0, self.1);
+    }
+}
+
 /// What every phase summed since the last take, emptied: three words a
 /// phase that ran, `[phase, count, us]`.
 pub fn take() -> alloc::vec::Vec<u64> {
@@ -106,8 +121,29 @@ pub fn send_due() {}
 mod tests {
     use super::*;
 
+    /// One at a time: a take empties what the other counts.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn a_span_notes_its_phase_where_its_scope_ends() {
+        let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
+        let before = COUNT[EXEC_LEGACY].load(Ordering::Relaxed);
+        let left_early = |early: bool| -> Result<(), ()> {
+            let _span = span(EXEC_LEGACY);
+            if early {
+                return Err(());
+            }
+            Ok(())
+        };
+        assert!(left_early(true).is_err());
+        assert!(COUNT[EXEC_LEGACY].load(Ordering::Relaxed) > before);
+        assert!(left_early(false).is_ok());
+        assert!(COUNT[EXEC_LEGACY].load(Ordering::Relaxed) > before + 1);
+    }
+
     #[test]
     fn a_take_says_each_phase_that_ran_once_and_empties_them() {
+        let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
         take();
         COUNT[EXEC_WAITS].fetch_add(2, Ordering::Relaxed);
         US[EXEC_WAITS].fetch_add(70, Ordering::Relaxed);
