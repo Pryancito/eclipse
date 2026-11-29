@@ -424,13 +424,24 @@ fn primary_main(config: kernel_hal::KernelConfig) {
             klog_info!("Eclipse: every flush interrupts the CPUs with no thread too (LAZYTLB=0)");
         }
         // The idle poll before a halt (see `executor::set_halt_poll_ns`): on by
-        // default; `HALTPOLL=N` sets the window to N microseconds, 0 turns it
-        // off.
+        // default; `HALTPOLL=N` sets the longest window to N microseconds, 0
+        // turns it off.
         if let Some(us) = kernel_hal::cmdline::value(&options.cmdline, "HALTPOLL")
             .and_then(kernel_hal::cmdline::parse_number)
         {
             executor::set_halt_poll_ns(us.saturating_mul(1000));
             klog_info!("Eclipse: idle poll before halting: {} us (HALTPOLL)", us);
+        }
+        // That window is fitted to the machine, no longer than twice what a
+        // wake out of a halt is measured to cost on it (see
+        // `executor::set_halt_poll_fit`): on by default; `HALTFIT=0` has it
+        // poll the whole window whatever a wake costs, as it did, to measure
+        // the difference on one image.
+        if kernel_hal::cmdline::is_off(&options.cmdline, "HALTFIT") {
+            executor::set_halt_poll_fit(false);
+            klog_info!(
+                "Eclipse: the idle poll is not fitted to what a wake costs here (HALTFIT=0)"
+            );
         }
         // A CPU halts while a thread on it waits for a server in another
         // process (see `executor::sched_yield_until_kicked`): on by default;

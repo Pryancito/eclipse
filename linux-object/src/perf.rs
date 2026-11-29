@@ -1275,15 +1275,34 @@ pub fn kernel_report() -> String {
             rate(kernel_hal::kstats::resched_ipis_sent())
         );
         // How often the idle poll caught a wake before the halt: each hit is
-        // an IPI not sent and a halt not taken.
+        // an IPI not sent and a halt not taken. And what it cost where it
+        // caught none: the time spun before halting anyway, which is what
+        // fitting the window to the machine is there to cut.
         let (window, hits, misses) = kernel_hal::kstats::halt_poll_stats();
-        let _ = writeln!(
+        let (fitted, in_use, wake_cost, spun_ns) = kernel_hal::kstats::halt_poll_fit_stats();
+        let _ = write!(
             out,
-            "  idle poll before halt: {} us window, {} caught a wake, {} halted",
+            "  idle poll before halt: {} us window, {} caught a wake, {} halted after it ({} ms spun for nothing)",
             window / 1000,
             hits,
-            misses
+            misses,
+            spun_ns / 1_000_000
         );
+        let _ = if !fitted {
+            writeln!(out, "; the whole window whatever a wake costs (HALTFIT=0)")
+        } else if wake_cost == 0 {
+            writeln!(
+                out,
+                "; what a wake from another CPU costs a halted one is not measured yet"
+            )
+        } else {
+            writeln!(
+                out,
+                "; {} us of the window in use, a wake from another CPU costing a halted one up to {} us here",
+                in_use / 1000,
+                wake_cost / 1000
+            )
+        };
     }
     // A CPU that has a process's page table loaded and no thread running
     // through it is not interrupted for a flush of it: each one left is an
