@@ -8484,12 +8484,15 @@ impl NvidiaGpu {
             return Some(va);
         }
         let device = (*self.rm_device_instance.lock())?;
+        let t_map = crate::scheme::times::now();
         let local = nvidia_rm_sys::rm_init::map_peer_fence_sem(
             device,
             consumer_ctx,
             producer_ctx,
             fence_gpu_va_producer,
-        )?;
+        );
+        crate::scheme::times::note(crate::scheme::times::EXEC_PEER_MAP, t_map);
+        let local = local?;
         self.nouveau_peer_fence
             .lock()
             .insert((consumer_ctx, producer_ctx), local);
@@ -12007,6 +12010,7 @@ impl NvidiaGpu {
                     let wait_start = unsafe { crate::bus::drivers_timer_now_as_micros() };
                     let deadline_us = wait_start + WAIT_TIMEOUT_US;
                     let wait_ctx = self.ctx_idx_for_pid(owner_pid);
+                    let t_partition = crate::scheme::times::now();
                     let (grouped, mut cpu_h, mut cpu_p) =
                         self.partition_exec_waits(&handles, &points, wait_ctx);
                     // Only emit ACQUIRE when the direct-submit path will run;
@@ -12023,6 +12027,8 @@ impl NvidiaGpu {
                             &mut cpu_p,
                         );
                     }
+                    crate::scheme::times::note(crate::scheme::times::EXEC_PARTITION, t_partition);
+                    let t_cpu_wait = crate::scheme::times::now();
                     let (wait_h, wait_p): (Vec<u32>, Vec<u64>) = if use_hw {
                         (cpu_h, cpu_p)
                     } else {
@@ -12042,7 +12048,13 @@ impl NvidiaGpu {
                     );
                     match outcome {
                         crate::scheme::syncobj::WaitOutcome::Signaled { .. } => {
-                            if exec_wait_reached_by_timeout(&wait_h, &wait_p, owner_pid) {
+                            let timed_out =
+                                exec_wait_reached_by_timeout(&wait_h, &wait_p, owner_pid);
+                            crate::scheme::times::note(
+                                crate::scheme::times::EXEC_CPU_WAIT,
+                                t_cpu_wait,
+                            );
+                            if timed_out {
                                 return Err(nv::EIO);
                             }
                             log::info!(
