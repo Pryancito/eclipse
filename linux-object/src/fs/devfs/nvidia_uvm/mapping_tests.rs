@@ -659,6 +659,23 @@ fn a_va_space_for_uvm_goes_to_the_rm_as_the_rms() {
     }
 }
 
+/// The size libcuda asks for (2 TiB) stops short of where host memory is
+/// mapped (its CPU address, near 128 TiB): the RM gets 0, as far as the
+/// GPU's page tables reach, and the caller its own size back.
+#[test]
+fn a_va_space_for_uvm_reaches_every_cpu_address() {
+    let mut params = va_space_params(0x48);
+    params[VASPACE_SIZE..][..8].copy_from_slice(&(1u64 << 41).to_le_bytes());
+    let payload = alloc_payload(32, FERMI_VASPACE_A, params.as_mut_ptr() as usize);
+    let flags = strip_va_space_flags(&payload).expect("one for UVM");
+    assert_eq!(u64_at(&params, VASPACE_SIZE), 0);
+    // What the RM writes back.
+    params[VASPACE_SIZE..][..8].copy_from_slice(&(1u64 << 49).to_le_bytes());
+    flags.restore();
+    assert_eq!(u64_at(&params, VASPACE_SIZE), 1 << 41);
+    assert_eq!(u32_at(&params, VASPACE_FLAGS), 0x48);
+}
+
 /// Any other allocation, and a VA space that is not for UVM, is left alone.
 #[test]
 fn other_allocations_are_left_alone() {
