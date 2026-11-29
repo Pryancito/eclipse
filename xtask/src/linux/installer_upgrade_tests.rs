@@ -87,6 +87,12 @@ fn la_configuracion_del_usuario_no_se_pisa_al_actualizar() {
         .find(|(rel, _)| rel == "etc/eclipse/services")
         .expect("las filas de servicios se renuevan");
     assert_eq!(services.1, "REFRESH_SUFFIX");
+    // Los manifiestos de los drivers, igual que las filas de servicios.
+    let drivers = paths
+        .iter()
+        .find(|(rel, _)| rel == "etc/eclipse/drivers")
+        .expect("los manifiestos de los drivers se renuevan");
+    assert_eq!(drivers.1, "REFRESH_SUFFIX");
     let etc = paths
         .iter()
         .find(|(rel, _)| rel == "etc/eclipse")
@@ -96,7 +102,12 @@ fn la_configuracion_del_usuario_no_se_pisa_al_actualizar() {
         "/etc/eclipse es configuración del usuario: solo se escribe lo que falte"
     );
     for (rel, kind) in &paths {
-        if rel.starts_with("etc/") && rel != "etc/eclipse/services" && rel != "etc/os-release" {
+        let imagen = [
+            "etc/eclipse/services",
+            "etc/eclipse/drivers",
+            "etc/os-release",
+        ];
+        if rel.starts_with("etc/") && !imagen.contains(&rel.as_str()) {
             assert_eq!(
                 kind, "REFRESH_IF_MISSING",
                 "/{rel} se pisaría en cada actualización, y /etc es del usuario"

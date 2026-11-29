@@ -167,9 +167,8 @@ const CONTROLLERS_SERVED: usize = 2;
 /// And for xHCI controllers (`uxhci` to `uxhci8`): as many as the kernel
 /// leaves unasked (`zcore_drivers::user::XHCI_UNASKED_MAX`).
 const XHCI_CONTROLLERS: usize = 8;
-/// And for HD Audio controllers (`uhda` to `uhda4`): the board's three
-/// first and the HDMI audio of the GPU that drives the monitor
-/// (`zcore_drivers::user::HDA_UNASKED_MAX` + 1).
+/// How many numbered HD Audio services (`uhda` to `uhda4`) older images
+/// wrote: removed now that a manifest drives every controller.
 const HDA_CONTROLLERS: usize = 4;
 
 /// The btrfs and EclipseFS filesystems that run as processes:
@@ -578,42 +577,34 @@ pub(super) fn write_services(localbin: &Path, svc_dir: &Path) {
 
     // The HD Audio controllers the boot leaves to userspace (the board's
     // first three and the HDMI audio of the GPU driving the monitor, or those
-    // `udriver=hda@N` names): one service for each of the first four, the
-    // Nth of the kernel's list, each serving a card of /dev/snd.
-    for nth in 1..=HDA_CONTROLLERS {
-        let (name, which) = match nth {
-            1 => ("uhda".to_string(), "hda".to_string()),
-            n => (format!("uhda{n}"), format!("hda/{n}")),
-        };
-        fs::write(
-            svc_dir.join(format!("{name}.service")),
-            format!(
-                "# Driver of Intel HD Audio controller number {nth} of those the kernel\n\
-                 # left to userspace (udriver=hda@N), served as a card of\n\
-                 # /dev/snd and /dev/dsp. See /usr/local/bin/eclipse-uhda.\n\
-                 exec = /usr/local/bin/eclipse-uhda {nth}\n\
-                 type = respawn\n\
-                 udriver = {which}\n"
-            ),
-        )
-        .unwrap();
-    }
+    // `udriver=hda@N` names): no numbered services, a manifest. Init makes
+    // a service for each controller of the boot, named after where it sits
+    // (`hda-00:1f.3`), each serving a card of /dev/snd (see
+    // tools/eclipse-init/src/drivers.rs). The numbered files and their
+    // wrapper of older images go: an incremental image keeps what it had.
+    let drivers_dir = svc_dir
+        .parent()
+        .expect("services live in /etc/eclipse")
+        .join("drivers");
+    fs::create_dir_all(&drivers_dir).unwrap();
     fs::write(
-        localbin.join("eclipse-uhda"),
-        b"#!/bin/sh\n\
-          # Eclipse OS: the userspace driver of an HD Audio controller the\n\
-          # kernel left alone (udriver=hda@N), in the foreground for\n\
-          # eclipse-init, which starts it again if it dies. It serves the\n\
-          # controller as a card of /dev/snd and /dev/dsp. See tools/eclipse-udrivers.\n\
-          # Which controller: the Nth hda@K of /proc/udrivers (N is the\n\
-          # argument, 1 without one).\n\
-          nth=${1:-1}\n\
-          n=$(sed -n 's/^hda@//p' /proc/udrivers | sed -n \"${nth}p\")\n\
-          [ -n \"$n\" ] || { echo \"eclipse-uhda: the kernel left no HD Audio controller number $nth to userspace\" >&2; sleep 5; exit 1; }\n\
-          [ -x /bin/udrv-hda ] || { echo 'eclipse-uhda: /bin/udrv-hda is not in this image (its build failed: see the image log)' >&2; sleep 5; exit 127; }\n\
-          exec /bin/udrv-hda \"$n\"\n",
+        drivers_dir.join("hda.driver"),
+        "# Intel HD Audio controllers the kernel left to userspace: the\n\
+         # board's and the HDMI audio of a GPU, each served as a card of\n\
+         # /dev/snd and /dev/dsp. One service per controller, named after\n\
+         # where it sits. See tools/eclipse-udrivers (udrv-hda).\n\
+         exec = /bin/udrv-hda {index}\n\
+         match = kind hda\n",
     )
     .unwrap();
+    for nth in 1..=HDA_CONTROLLERS {
+        let name = match nth {
+            1 => "uhda".to_string(),
+            n => format!("uhda{n}"),
+        };
+        let _ = fs::remove_file(svc_dir.join(format!("{name}.service")));
+    }
+    let _ = fs::remove_file(localbin.join("eclipse-uhda"));
 
     // The xHCI controllers the boot leaves to userspace (the first eight,
     // unless `uxhci=kernel`, or `udriver=xhci@N`): one service for each,

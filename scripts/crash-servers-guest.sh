@@ -51,6 +51,9 @@ wanted() { # wanted name: whether this check is asked for
 
 field() { awk -F'\t' -v n="$1" -v f="$2" '$1==n{print $f}' $S; }
 pid_of() { field "$1" 4; }
+# by_device DEVICE: the service that drives DEVICE (column 9), for drivers
+# init names after where their device sits (`hda-00:04.0`).
+by_device() { awk -F'\t' -v d="$1" '$9==d{print $1; exit}' $S; }
 running() { [ "$(field "$1" 3)" = running ]; }
 now() { cut -d. -f1 /proc/uptime; }
 
@@ -320,7 +323,7 @@ wanted net && net_checks
 wanted input && chardev_checks input uinput "$(input_node)" cat "$(input_node)"
 # /dev/dsp plays 8-bit mono at 8 kHz until told otherwise: 80 KB is 10 s of
 # sound, which outlasts the driver's death and ends well within the wait.
-wanted audio && chardev_checks audio uhda /dev/dsp dd if=/dev/zero of=/dev/dsp bs=4096 count=20
+wanted audio && chardev_checks audio "$(by_device hda@0)" /dev/dsp dd if=/dev/zero of=/dev/dsp bs=4096 count=20
 
 echo "crash-servers: $failed failed"
 [ $failed -eq 0 ]

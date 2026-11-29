@@ -1,0 +1,521 @@
+//! Drivers launched from manifests: one file per driver, one service per
+//! device.
+//!
+//! A driver that runs as a process used to be a numbered service file per
+//! device it might find (`uhda`, `uhda2`, ... `uhda4`), each with a wrapper
+//! that looked its number up in `/proc/udrivers`. A machine with one device
+//! more than files had no driver for it, and a root that missed a file
+//! (an upgrade from an older medium) left a device it had silent.
+//!
+//! Now a driver says once, in `/etc/eclipse/drivers/NAME.driver`, which
+//! devices it takes, and init makes a service for every device of this
+//! boot that matches, named after where the device sits:
+//!
+//! ```text
+//! # The userspace driver of Intel HD Audio controllers.
+//! exec  = /bin/udrv-hda {index}
+//! match = kind hda
+//! match = pci class=0403
+//! ```
+//!
+//! on a machine whose `/proc/udevices` says
+//!
+//! ```text
+//! hda@0  pci:0000:00:1f.3  id=8086:a348 class=040300
+//! hda@1  pci:0000:01:00.1  id=10de:10f9 class=040300
+//! ```
+//!
+//! is the services `hda-00:1f.3` (`exec = /bin/udrv-hda 0`,
+//! `udriver = hda@0`) and `hda-01:00.1`, supervised as any other: the same
+//! restarts, the same state file, the same control requests.
+//!
+//! `match` is `kind K` (a device of that kind, the word the kernel lists it
+//! by) or `pci` with `id=VVVV:DDDD`, `id=VVVV:*` and `class=` (two, four or
+//! six hex digits: class, subclass, programming interface). A device goes
+//! to one driver only: the one whose rule says most of it (a whole PCI
+//! identity, then a vendor, then a class, then a kind), the first by name
+//! between equals. `exec` and `log` take `{index}` (the `N` of `hda@N`),
+//! `{device}` (`hda@1`), `{place}` (`pci:0000:01:00.1`) and `{name}` (the
+//! service's). Every other key is a service file's (`after`, `log`,
+//! `oom_score_adj`, `wait_path`...), the same for every device.
+//!
+//! A numbered service file left by an older image that drives a kind a
+//! manifest now takes is not started ([`retired`]): two drivers would race
+//! for the same device.
+
+use std::fs;
+use std::path::Path;
+
+/// Where the manifests are.
+pub(crate) const DRIVERS_DIR: &str = "/etc/eclipse/drivers";
+
+/// What a manifest matches a device by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Rule {
+    /// The kind the kernel lists it by (`hda`).
+    Kind(String),
+    /// A PCI function: its vendor, its device, its class code under a mask.
+    Pci {
+        vendor: Option<u16>,
+        device: Option<u16>,
+        /// `(value, mask)` over `class << 16 | subclass << 8 | prog_if`.
+        class: Option<(u32, u32)>,
+    },
+}
+
+impl Rule {
+    /// How much of a device it names: a device goes to the rule that says
+    /// most. 0 when it does not match.
+    fn score(&self, dev: &Device) -> u32 {
+        match self {
+            Rule::Kind(kind) => u32::from(*kind == dev.kind),
+            Rule::Pci {
+                vendor,
+                device,
+                class,
+            } => {
+                let (Some(id), Some(code)) = (dev.id, dev.class) else {
+                    return 0;
+                };
+                let mut score = 1;
+                if let Some(v) = vendor {
+                    if *v as u32 != id >> 16 {
+                        return 0;
+                    }
+                    score += 4;
+                }
+                if let Some(d) = device {
+                    if *d as u32 != id & 0xffff {
+                        return 0;
+                    }
+                    score += 8;
+                }
+                if let Some((value, mask)) = class {
+                    if code & mask != *value {
+                        return 0;
+                    }
+                    score += 2;
+                }
+                score
+            }
+        }
+    }
+}
+
+/// One driver's manifest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Manifest {
+    /// The file's stem: `hda` for `hda.driver`.
+    pub name: String,
+    pub exec: String,
+    pub rules: Vec<Rule>,
+    /// The other `key = value` lines, handed to every instance's service.
+    pub keys: Vec<(String, String)>,
+}
+
+/// One device left to userspace, as `/proc/udevices` lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Device {
+    /// `hda@1`.
+    pub name: String,
+    pub kind: String,
+    pub index: String,
+    /// `pci:0000:01:00.1`, `mmio:0xfd580000`, `ports:0x60`, or `-`.
+    pub place: String,
+    pub id: Option<u32>,
+    pub class: Option<u32>,
+}
+
+/// The keys of a service file a manifest may pass on.
+const PASSED_ON: [&str; 8] = [
+    "after",
+    "requires",
+    "log",
+    "oom_score_adj",
+    "wait_path",
+    "wait_socket",
+    "desktop",
+    "cmdline",
+];
+
+/// `NAME.driver`'s text, or `None` (said why) when it cannot drive
+/// anything: no `exec`, or no rule.
+pub(crate) fn parse_manifest(
+    name: &str,
+    text: &str,
+    warn: &mut dyn FnMut(String),
+) -> Option<Manifest> {
+    let mut exec = None;
+    let mut rules = Vec::new();
+    let mut keys = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=').map(|(k, v)| (k.trim(), v.trim())) else {
+            continue;
+        };
+        match key {
+            "exec" => exec = Some(value.to_string()),
+            "match" => match parse_rule(value) {
+                Some(rule) => rules.push(rule),
+                None => warn(format!(
+                    "warning: driver {name}: 'match = {value}' is not a rule; ignored"
+                )),
+            },
+            key if PASSED_ON.contains(&key) => keys.push((key.to_string(), value.to_string())),
+            other => warn(format!(
+                "warning: driver {name}: unknown key '{other}', ignored"
+            )),
+        }
+    }
+    let Some(exec) = exec.filter(|e| !e.is_empty()) else {
+        warn(format!("warning: driver {name} has no 'exec', skipped"));
+        return None;
+    };
+    if rules.is_empty() {
+        warn(format!("warning: driver {name} has no 'match', skipped"));
+        return None;
+    }
+    Some(Manifest {
+        name: name.to_string(),
+        exec,
+        rules,
+        keys,
+    })
+}
+
+/// `kind hda`, `pci class=0403 id=10de:*`.
+fn parse_rule(value: &str) -> Option<Rule> {
+    let mut words = value.split_whitespace();
+    match words.next()? {
+        "kind" => {
+            let kind = words.next()?;
+            words.next().is_none().then(|| Rule::Kind(kind.to_string()))
+        }
+        "pci" => {
+            let (mut vendor, mut device, mut class) = (None, None, None);
+            for word in words {
+                let (key, v) = word.split_once('=')?;
+                match key {
+                    "id" => {
+                        let (ven, dev) = v.split_once(':')?;
+                        vendor = Some(hex16(ven)?);
+                        if dev != "*" {
+                            device = Some(hex16(dev)?);
+                        }
+                    }
+                    "class" => {
+                        let bits = match v.len() {
+                            2 => 8,
+                            4 => 16,
+                            6 => 24,
+                            _ => return None,
+                        };
+                        let n = u32::from_str_radix(v, 16).ok()?;
+                        let mask = ((1u32 << bits) - 1) << (24 - bits);
+                        class = Some((n << (24 - bits), mask));
+                    }
+                    _ => return None,
+                }
+            }
+            (vendor.is_some() || class.is_some()).then_some(Rule::Pci {
+                vendor,
+                device,
+                class,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn hex16(s: &str) -> Option<u16> {
+    (s.len() == 4).then(|| u16::from_str_radix(s, 16).ok())?
+}
+
+/// `/proc/udevices`' lines. A line of `/proc/udrivers` (an older kernel's
+/// only list) is a device with no place: kind rules still match it.
+pub(crate) fn parse_devices(text: &str) -> Vec<Device> {
+    text.lines()
+        .filter_map(|line| {
+            let mut cols = line.split('\t');
+            let name = cols.next()?.trim();
+            let (kind, index) = name.split_once('@')?;
+            if kind.is_empty() || index.is_empty() {
+                return None;
+            }
+            let place = cols
+                .next()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .unwrap_or("-");
+            let (mut id, mut class) = (None, None);
+            for word in cols.next().unwrap_or("").split_whitespace() {
+                match word.split_once('=') {
+                    Some(("id", v)) => {
+                        id = v.split_once(':').and_then(|(ven, dev)| {
+                            Some((hex16(ven)? as u32) << 16 | hex16(dev)? as u32)
+                        })
+                    }
+                    Some(("class", v)) => class = u32::from_str_radix(v, 16).ok(),
+                    _ => {}
+                }
+            }
+            Some(Device {
+                name: name.to_string(),
+                kind: kind.to_string(),
+                index: index.to_string(),
+                place: place.to_string(),
+                id,
+                class,
+            })
+        })
+        .collect()
+}
+
+/// The service name of `manifest`'s driver of `dev`: its name and where the
+/// device sits, in the letters init's control requests take
+/// (`hda-01:00.1`, `genet-fd580000`, `ps2-60`), or its number when the
+/// kernel did not say where (`hda-1`).
+pub(crate) fn instance_name(manifest: &str, dev: &Device) -> String {
+    let at = match dev.place.split_once(':') {
+        // `pci:0000:01:00.1`: the domain is always 0 here.
+        Some(("pci", bdf)) => bdf.strip_prefix("0000:").unwrap_or(bdf).to_string(),
+        Some((_, addr)) => addr.trim_start_matches("0x").to_string(),
+        None => dev.index.clone(),
+    };
+    let at: String = at
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "_-.:".contains(c) {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    format!("{manifest}-{at}")
+}
+
+/// Each device with the manifest that takes it, by the rules above. A
+/// device no manifest matches is left out.
+pub(crate) fn assign<'a>(
+    manifests: &'a [Manifest],
+    devices: &'a [Device],
+) -> Vec<(&'a Manifest, &'a Device)> {
+    devices
+        .iter()
+        .filter_map(|dev| {
+            let mut best: Option<(u32, &Manifest)> = None;
+            for m in manifests {
+                let score = m.rules.iter().map(|r| r.score(dev)).max().unwrap_or(0);
+                if score > 0 && best.is_none_or(|(b, _)| score > b) {
+                    best = Some((score, m));
+                }
+            }
+            best.map(|(_, m)| (m, dev))
+        })
+        .collect()
+}
+
+/// The service file's text for `dev`'s instance of `m`.
+pub(crate) fn service_text(m: &Manifest, dev: &Device, name: &str) -> String {
+    let fill = |s: &str| {
+        s.replace("{index}", &dev.index)
+            .replace("{device}", &dev.name)
+            .replace("{place}", &dev.place)
+            .replace("{name}", name)
+    };
+    let mut text = format!(
+        "exec = {}\ntype = respawn\nudriver = {}\n",
+        fill(&m.exec),
+        dev.name
+    );
+    for (key, value) in &m.keys {
+        text.push_str(&format!("{key} = {}\n", fill(value)));
+    }
+    text
+}
+
+/// Every manifest in `dir`, by name (`read_dir` gives no order, and the
+/// first by name wins a tie).
+pub(crate) fn load(dir: &Path, warn: &mut dyn FnMut(String)) -> Vec<Manifest> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<Manifest> = entries
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            if path.extension().and_then(|x| x.to_str()) != Some("driver") {
+                return None;
+            }
+            let name = path.file_stem()?.to_str()?.to_string();
+            let text = fs::read_to_string(&path).ok()?;
+            parse_manifest(&name, &text, warn)
+        })
+        .collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// Whether a service file's `udriver =` value is a device of a kind some
+/// manifest takes by kind: every alternative of it (`a|b`), so that a
+/// service that drives something else besides keeps running.
+pub(crate) fn retired(udriver: &str, manifests: &[Manifest]) -> bool {
+    udriver.split('|').all(|alt| {
+        let kind = alt.split(['@', '/']).next().unwrap_or(alt);
+        manifests.iter().any(|m| {
+            m.rules
+                .iter()
+                .any(|r| matches!(r, Rule::Kind(k) if k == kind))
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manifest(name: &str, text: &str) -> Manifest {
+        parse_manifest(name, text, &mut |w| panic!("{w}")).unwrap()
+    }
+
+    const UDEVICES: &str = "hda@0\tpci:0000:00:1f.3\tid=8086:a348 class=040300\n\
+                            hda@1\tpci:0000:01:00.1\tid=10de:10f9 class=040300\n\
+                            genet@0\tmmio:0xfd580000\n\
+                            i8042@0\tports:0x60\n\
+                            kernel-net@0\t-\n";
+
+    #[test]
+    fn the_kernels_list_is_read_with_or_without_places() {
+        let devs = parse_devices(UDEVICES);
+        assert_eq!(devs.len(), 5);
+        assert_eq!(devs[1].kind, "hda");
+        assert_eq!(devs[1].index, "1");
+        assert_eq!(devs[1].place, "pci:0000:01:00.1");
+        assert_eq!(devs[1].id, Some(0x10de_10f9));
+        assert_eq!(devs[1].class, Some(0x04_03_00));
+        assert_eq!(devs[2].place, "mmio:0xfd580000");
+        assert_eq!(devs[2].id, None);
+        // An older kernel's `/proc/udrivers`.
+        let old = parse_devices("virtio-blk@1\nhda@0\n");
+        assert_eq!(old[1].name, "hda@0");
+        assert_eq!(old[1].place, "-");
+    }
+
+    #[test]
+    fn every_device_gets_a_service_named_after_where_it_sits() {
+        let hda = manifest(
+            "hda",
+            "# HD Audio\nexec = /bin/udrv-hda {index}\nmatch = kind hda\nlog = /tmp/{name}.log\n",
+        );
+        let devs = parse_devices(UDEVICES);
+        let got: Vec<_> = assign(std::slice::from_ref(&hda), &devs)
+            .into_iter()
+            .map(|(m, d)| {
+                let name = instance_name(&m.name, d);
+                let text = service_text(m, d, &name);
+                (name, text)
+            })
+            .collect();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].0, "hda-00:1f.3");
+        assert_eq!(
+            got[1],
+            (
+                "hda-01:00.1".to_string(),
+                "exec = /bin/udrv-hda 1\ntype = respawn\nudriver = hda@1\nlog = /tmp/hda-01:00.1.log\n"
+                    .to_string()
+            )
+        );
+        let at = |line| instance_name("x", &parse_devices(line)[0]);
+        assert_eq!(at("genet@0\tmmio:0xfd580000"), "x-fd580000");
+        assert_eq!(at("i8042@0\tports:0x60"), "x-60");
+        assert_eq!(at("hda@3"), "x-3");
+    }
+
+    #[test]
+    fn the_rule_that_says_most_of_a_device_takes_it() {
+        let by_kind = manifest("a-kind", "exec = /bin/k\nmatch = kind hda\n");
+        let by_class = manifest("b-class", "exec = /bin/c\nmatch = pci class=0403\n");
+        let by_vendor = manifest("c-vendor", "exec = /bin/v\nmatch = pci id=10de:*\n");
+        let by_id = manifest("d-id", "exec = /bin/i\nmatch = pci id=10de:10f9\n");
+        let devs = parse_devices(UDEVICES);
+        let who = |ms: &[Manifest], i: usize| {
+            assign(ms, &devs)
+                .into_iter()
+                .find(|(_, d)| d.name == devs[i].name)
+                .map(|(m, _)| m.name.clone())
+        };
+        let all = [
+            by_kind.clone(),
+            by_class.clone(),
+            by_vendor.clone(),
+            by_id.clone(),
+        ];
+        assert_eq!(who(&all, 1).as_deref(), Some("d-id"));
+        assert_eq!(who(&all, 0).as_deref(), Some("b-class"));
+        assert_eq!(
+            who(&[by_kind.clone(), by_vendor], 1).as_deref(),
+            Some("c-vendor")
+        );
+        assert_eq!(who(&[by_kind], 0).as_deref(), Some("a-kind"));
+        // Not PCI, no kind rule for it: nobody's.
+        assert_eq!(who(&all, 2), None);
+    }
+
+    #[test]
+    fn a_class_matches_by_as_many_digits_as_it_has() {
+        let dev = |class: u32| Device {
+            name: "pci-1234-5678@0".into(),
+            kind: "pci".into(),
+            index: "0".into(),
+            place: "pci:0000:02:00.0".into(),
+            id: Some(0x1234_5678),
+            class: Some(class),
+        };
+        let rule = |s| parse_rule(s).unwrap();
+        assert!(rule("pci class=04").score(&dev(0x04_01_00)) > 0);
+        assert!(rule("pci class=0403").score(&dev(0x04_01_00)) == 0);
+        assert!(rule("pci class=010802").score(&dev(0x01_08_02)) > 0);
+        assert!(rule("pci class=010802").score(&dev(0x01_08_01)) == 0);
+        assert!(rule("pci id=1234:5678 class=01").score(&dev(0x04_00_00)) == 0);
+        for bad in [
+            "pci",
+            "pci class=4",
+            "pci id=12:5678",
+            "kind",
+            "kind a b",
+            "usb id=1",
+        ] {
+            assert_eq!(parse_rule(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_manifest_without_exec_or_rule_drives_nothing_and_says_so() {
+        let mut said = Vec::new();
+        assert!(parse_manifest("x", "match = kind hda\n", &mut |w| said.push(w)).is_none());
+        assert!(parse_manifest("y", "exec = /bin/y\n", &mut |w| said.push(w)).is_none());
+        assert!(parse_manifest(
+            "z",
+            "exec = /bin/z\nmatch = kind z\nexec_ = 1\n",
+            &mut |w| said.push(w)
+        )
+        .is_some());
+        assert_eq!(said.len(), 3, "{said:?}");
+    }
+
+    #[test]
+    fn an_old_numbered_service_of_a_kind_a_manifest_takes_is_retired() {
+        let hda = manifest("hda", "exec = /bin/udrv-hda {index}\nmatch = kind hda\n");
+        let ms = [hda];
+        assert!(retired("hda/2", &ms));
+        assert!(retired("hda", &ms));
+        assert!(retired("hda@0", &ms));
+        assert!(!retired("xhci/2", &ms));
+        // Drives something no manifest takes too: it stays.
+        assert!(!retired("hda|xhci", &ms));
+    }
+}

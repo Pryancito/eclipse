@@ -35,6 +35,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod boot_timeline;
 use boot_timeline::*;
 mod control;
+mod drivers;
 mod skipped;
 mod switch_root;
 
@@ -811,6 +812,11 @@ fn main() {
     let mut services = timed("read the service files", || {
         load_services(Path::new("/etc/eclipse/services"))
     });
+    // The drivers of the devices the kernel left to userspace: a service
+    // for each device a manifest takes. See `drivers`.
+    timed("match the drivers to the devices", || {
+        driver_services(&mut services)
+    });
 
     // Pick the desktop session and drop every service tagged for a different
     // one, so only the selected compositor/X stack is supervised.
@@ -1550,6 +1556,48 @@ fn load_services(dir: &Path) -> BTreeMap<String, Service> {
         }
     }
     out
+}
+
+/// A service for every device of this boot that a manifest in
+/// [`drivers::DRIVERS_DIR`] takes, named after where the device sits; and
+/// out with the numbered service files an older image left for the kinds
+/// the manifests take now.
+fn driver_services(services: &mut BTreeMap<String, Service>) {
+    let manifests = drivers::load(Path::new(drivers::DRIVERS_DIR), &mut |w| log(&w));
+    if manifests.is_empty() {
+        return;
+    }
+    services.retain(|name, s| match s.udriver.as_deref() {
+        Some(u) if drivers::retired(u, &manifests) => {
+            log(&format!(
+                "{name}: not started, {} drives its devices now",
+                drivers::DRIVERS_DIR
+            ));
+            false
+        }
+        _ => true,
+    });
+    let listed = fs::read_to_string("/proc/udevices")
+        .or_else(|_| fs::read_to_string("/proc/udrivers"))
+        .unwrap_or_default();
+    let devices = drivers::parse_devices(&listed);
+    for (m, dev) in drivers::assign(&manifests, &devices) {
+        let name = drivers::instance_name(&m.name, dev);
+        if services.contains_key(&name) {
+            log(&format!(
+                "warning: driver {}: a service is already called {name}",
+                m.name
+            ));
+            continue;
+        }
+        if let Some(svc) = parse_service(&name, &drivers::service_text(m, dev, &name)) {
+            log(&format!(
+                "{name}: {} drives {} ({})",
+                m.name, dev.name, dev.place
+            ));
+            services.insert(name, svc);
+        }
+    }
 }
 
 /// The `oom_score_adj` a service runs at: what its file says, and for a
