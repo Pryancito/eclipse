@@ -526,7 +526,10 @@ mod tests {
 
         // And the byte a reader gets is the one the writer asked for: the
         // severity travels in `out[6]`, next to the flags, so swapping the
-        // two would still keep the ladder above intact.
+        // two would still keep the ladder above intact. Under the turn, as
+        // every test that reads the one log: a test flooding it meanwhile
+        // drops this record before it is read.
+        let _turn = TURN.lock();
         let log = DebugLog::create(0);
         let pid = 0x5e_1e_c7;
         log.write(Severity::Warning, 0, 1, pid, b"warn");
