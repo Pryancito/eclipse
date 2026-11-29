@@ -21,6 +21,12 @@ pub struct Fifo {
     elem_count: usize,
     elem_size: usize,
     recv_queue: Mutex<VecDeque<u8>>,
+    /// Whether a read stamps when (`read_at`, µs) and on which CPU
+    /// (`read_cpu`) it was made: for the kernel's end of a served device,
+    /// to see how long its server took to read a request.
+    stamp: core::sync::atomic::AtomicBool,
+    read_at: core::sync::atomic::AtomicU64,
+    read_cpu: core::sync::atomic::AtomicU32,
 }
 
 impl_kobject!(Fifo
@@ -43,6 +49,9 @@ impl Fifo {
             elem_count,
             elem_size,
             recv_queue: Mutex::new(VecDeque::with_capacity(elem_count * elem_size)),
+            stamp: Default::default(),
+            read_at: Default::default(),
+            read_cpu: Default::default(),
         });
         let end1 = Arc::new(Fifo {
             base: KObjectBase::with_signal(Signal::WRITABLE),
@@ -50,6 +59,9 @@ impl Fifo {
             elem_count,
             elem_size,
             recv_queue: Mutex::new(VecDeque::with_capacity(elem_count * elem_size)),
+            stamp: Default::default(),
+            read_at: Default::default(),
+            read_cpu: Default::default(),
         });
         // no other reference of `end0`
         unsafe { &mut *(Arc::as_ptr(&end0) as *mut Fifo) }.peer = Arc::downgrade(&end1);
@@ -131,10 +143,34 @@ impl Fifo {
         data[..first].copy_from_slice(&front[..first]);
         data[first..read_size].copy_from_slice(&back[..read_size - first]);
         recv_queue.drain(..read_size);
+        if self.stamp.load(core::sync::atomic::Ordering::Relaxed) {
+            use core::sync::atomic::Ordering::Relaxed;
+            self.read_at
+                .store(kernel_hal::timer::timer_now().as_micros() as u64, Relaxed);
+            self.read_cpu
+                .store(kernel_hal::cpu::cpu_id() as u32, Relaxed);
+        }
         if recv_queue.is_empty() {
             self.base.signal_clear(Signal::READABLE);
         }
         Ok(read_size / elem_size)
+    }
+
+    /// Have the peer's reads stamp when and where they were made.
+    pub fn stamp_peer_reads(&self) {
+        if let Some(peer) = self.peer.upgrade() {
+            peer.stamp
+                .store(true, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// When (µs) and on which CPU the peer last read; 0s when unstamped.
+    pub fn peer_last_read(&self) -> (u64, u32) {
+        use core::sync::atomic::Ordering::Relaxed;
+        self.peer
+            .upgrade()
+            .map(|p| (p.read_at.load(Relaxed), p.read_cpu.load(Relaxed)))
+            .unwrap_or((0, 0))
     }
 
     /// The number of elements a `read` of `count` elements could ever return,

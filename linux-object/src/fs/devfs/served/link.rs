@@ -149,6 +149,8 @@ impl Link {
         let slots = wire::slots_of(window.len()).ok_or(ZxError::INVALID_ARGS)?;
         // The FIFO must carry these messages, or every write fails.
         fifo.read_buffer_elems(MSG, 1)?;
+        // When the server reads, for `/proc/gpulink`'s hop.
+        fifo.stamp_peer_reads();
         Ok(Self {
             fifo: lock::Mutex::new(Some(fifo)),
             window,
@@ -478,6 +480,10 @@ impl Link {
             give_back(self);
             return Err(Fail::Gone);
         };
+        // Where the hop goes (`trips::note_hop`): taken before the write,
+        // which a server on another CPU may read before the next look.
+        let sent_us = now_us();
+        let caller_cpu = kernel_hal::cpu::cpu_id() as u32;
         let mut away = SyncWait::new();
         loop {
             match fifo.write(MSG, &msg, 1) {
@@ -500,6 +506,7 @@ impl Link {
                 }
             }
         }
+        let hop_fifo = fifo.clone();
         let mut fifo = Some(fifo);
         let mut _kick = None;
         loop {
@@ -525,8 +532,24 @@ impl Link {
             between_looks(&mut away);
             trip.turns += 1;
         }
+        let out_us = now_us();
         trip.served_us = self.ret_served[slot].load(Ordering::Relaxed) as u64;
         trip.heard_us = self.ret_heard[slot].load(Ordering::Relaxed);
+        // The server's read of it is the last one it made, unless another
+        // caller's request was read after it: then `back` is short of it.
+        let (read_us, read_cpu) = hop_fifo.peer_last_read();
+        if read_us != 0 && trip.heard_us != 0 {
+            super::trips::note_hop(
+                op,
+                a,
+                read_us.saturating_sub(sent_us),
+                trip.heard_us
+                    .saturating_sub(read_us)
+                    .saturating_sub(trip.served_us),
+                out_us.saturating_sub(trip.heard_us),
+                read_cpu == caller_cpu,
+            );
+        }
         let status = self.status[slot].load(Ordering::Relaxed);
         if status < 0 {
             give_back(self);
