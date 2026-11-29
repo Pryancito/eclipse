@@ -76,6 +76,13 @@ where
         .expect("a thread")
 }
 
+/// The driver's heap keeps what it frees: the C library gives a block of a
+/// few kilobytes back to the kernel at once, and a driver that makes one per
+/// request asked the kernel for it again on every request
+/// ([`udrivers::heap`]).
+#[global_allocator]
+static HEAP: udrivers::heap::Kept = udrivers::heap::Kept;
+
 fn main() {
     stderr_log::install();
     // The driver's locks and the RM's spin, as they must in the kernel,
@@ -129,6 +136,7 @@ fn main() {
                 cpu_us
             );
         }
+        Some("alloc-check") => alloc_check(),
         Some("nvkms-check") => nvkms_check::nvkms_check(args.get(1).map(String::as_str)),
         Some("irq-check") => irq_check(&args[1..]),
         Some("nvctl-check") => {
@@ -1426,5 +1434,44 @@ mod bringup_guard {
             assert!(enter_at(&mark), "and the one after tries again");
             let _ = std::fs::remove_file(&mark);
         }
+    }
+}
+
+/// `udrv-nvidia alloc-check`: what a buffer costs this process to make,
+/// zero and free, by size: from the C library, which asks the kernel for
+/// the big ones and gives them back each time (`mmap`, the faults of the
+/// first touch, `munmap`), and from the driver's heap, which keeps them
+/// ([`udrivers::heap`]). In the kernel every size came from a heap that
+/// kept it, and a driver that makes a buffer per request pays the
+/// difference on every request.
+fn alloc_check() {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    const ROUNDS: u32 = 2000;
+    fn each(heap: &dyn GlobalAlloc, bytes: usize) -> f64 {
+        let layout = Layout::from_size_align(bytes, 8).expect("a size and a word");
+        let start = std::time::Instant::now();
+        for _ in 0..ROUNDS {
+            // SAFETY: a block of `layout`, written within it and freed
+            // with it to the heap it came from.
+            unsafe {
+                let buf = heap.alloc_zeroed(layout);
+                if buf.is_null() {
+                    return f64::NAN;
+                }
+                // As the kernel's answer: a few words written at its start.
+                buf.write(1);
+                std::hint::black_box(buf);
+                heap.dealloc(buf, layout);
+            }
+        }
+        start.elapsed().as_secs_f64() * 1e6 / ROUNDS as f64
+    }
+    for bytes in [64usize, 4096, 16 << 10, 32 << 10, 64 << 10, 256 << 10] {
+        println!(
+            "{NAME}: a zeroed buffer of {} bytes, made and freed: {:.1} us from the C library, {:.1} us from the driver's heap",
+            bytes,
+            each(&System, bytes),
+            each(&HEAP, bytes),
+        );
     }
 }
