@@ -698,7 +698,10 @@ impl Node {
         let queue = Pool::default();
         std::thread::scope(|scope| {
             for _ in 0..workers.clamp(1, SLOTS) {
-                scope.spawn(|| {
+                // Named, so that `/proc/<pid>/task/<tid>/stat` tells them
+                // from the thread that reads the FIFO.
+                let worker = std::thread::Builder::new().name("served-pool".into());
+                let spawned = worker.spawn_scoped(scope, || {
                     while let Some((req, read_at)) = queue.take() {
                         if let Some(mut reply) = answer(self, &req) {
                             stamp(&mut reply, read_at);
@@ -706,6 +709,7 @@ impl Node {
                         }
                     }
                 });
+                spawned.expect("a thread of the pool");
             }
             let why = self.run_with(&std::sync::Mutex::new(()), |_, node, req| {
                 if apart(req) {

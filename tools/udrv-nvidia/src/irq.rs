@@ -47,7 +47,7 @@ impl ClaimIrq {
         let me = self.clone();
         self.waiter.call_once(move || {
             let wait = me.wait.lock().unwrap().take().expect("started once");
-            std::thread::spawn(move || loop {
+            crate::spawn_named("nv-irq", move || loop {
                 match wait() {
                     Ok(()) => me.fired(),
                     Err(Status::INTERNAL_INTR_RETRY) => {}
