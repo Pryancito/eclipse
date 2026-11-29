@@ -123,10 +123,42 @@ pub(super) fn tee(buf: &[u8]) {
         }
     }
     if let Ok(s) = core::str::from_utf8(scan) {
-        for line in s.split('\n').filter(|l| !l.is_empty()).take(6) {
+        for line in lines_to_log(s) {
             kernel_hal::klog_info!("XLOG: {}", line);
         }
     }
+}
+
+/// The lines of `s` that go to the log: the first six that are not the
+/// log's own. A `dmesg` (or a `cat` of a log) writes the kernel log back to
+/// its stdout, and any marker in it sent those lines into the log again, as
+/// `XLOG:` lines inside `XLOG:` lines, every time someone read it: the ring
+/// filled with copies of copies, each cut at the line bound, until the lines
+/// that had been read were gone.
+fn lines_to_log(s: &str) -> impl Iterator<Item = &str> {
+    s.split('\n')
+        .filter(|l| !l.is_empty() && !is_log_line(l))
+        .take(6)
+}
+
+/// Whether `line` is a line of the kernel log: `[  12.345678] ...`, or one
+/// this module already copied there.
+fn is_log_line(line: &str) -> bool {
+    if line.contains("XLOG:") {
+        return true;
+    }
+    let Some(rest) = line.trim_start().strip_prefix('[') else {
+        return false;
+    };
+    let Some(end) = rest.find(']') else {
+        return false;
+    };
+    let stamp = &rest[..end];
+    stamp.contains('.')
+        && stamp.bytes().any(|b| b.is_ascii_digit())
+        && stamp
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'.' || b == b' ')
 }
 
 #[cfg(test)]
@@ -142,6 +174,29 @@ mod tests {
             .iter()
             .filter(|(marker, _)| has(marker))
             .fold(0, |found, &(_, group)| found | group)
+    }
+
+    /// What `dmesg` prints is the log's own, and does not go back into it;
+    /// a program's own failure still does.
+    #[test]
+    fn the_log_read_back_is_not_logged_again() {
+        let dmesg = "[    4.879108] [nvidiactl] /dev/nvidia0: No such file\n\
+                     [398.199834] XLOG: [387.576288] XLOG: (EE) x\n\
+                     [419.230999] [nvidia-uvm] map of [0x7fffe4423000, 0x7fffe5423000)\n";
+        assert_ne!(groups_in(dmesg.as_bytes()), 0, "it has markers");
+        assert_eq!(lines_to_log(dmesg).count(), 0);
+        let own = "(EE) no screens found\n[  1.5] x\nError loading shared library libGL.so\n";
+        let logged: Vec<&str> = lines_to_log(own).collect();
+        assert_eq!(
+            logged,
+            vec![
+                "(EE) no screens found",
+                "Error loading shared library libGL.so"
+            ]
+        );
+        // Brackets that are not a time stamp are a program's own.
+        assert!(!is_log_line("[drm] DRI3 not available"));
+        assert!(!is_log_line("[] x"));
     }
 
     #[test]

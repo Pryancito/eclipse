@@ -1947,14 +1947,19 @@ fn map_failed(f: &nvctl::MapFailure) {
         );
         return;
     }
+    // Two lines: one would pass dmesg's 256-byte bound and lose the ranges.
     zcore_drivers::klog_warn!(
-        "[nvidia-uvm] map of [{:#x}, {:#x}) (memory offset {:#x}, {} pages) failed at the {}: {:#x}; VA space [{:#x}, {:#x}], RM internal [{:#x}, {:#x}], GSP split [{:#x}, {:#x}]",
+        "[nvidia-uvm] map of [{:#x}, {:#x}) (memory offset {:#x}, {} pages) failed at the {}: {:#x}",
         f.base,
         end,
         f.offset,
         if f.small_pages != 0 { "4 KiB" } else { "default" },
         stage,
         f.status,
+    );
+    zcore_drivers::klog_warn!(
+        "[nvidia-uvm] map of {:#x}: VA space [{:#x}, {:#x}], RM internal [{:#x}, {:#x}], GSP split [{:#x}, {:#x}]",
+        f.base,
         f.va_start,
         f.va_limit,
         f.internal_start,
