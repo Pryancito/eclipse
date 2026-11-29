@@ -1703,6 +1703,11 @@ impl VMObjectTrait for VMObjectPaged {
         self.get_inner().cache.is_some()
     }
 
+    fn is_file_backed_or_borrower(&self) -> bool {
+        let inner = self.get_inner();
+        inner.source.is_some() || inner.cache.is_some()
+    }
+
     fn set_shared(&self) {
         self.shared
             .store(true, core::sync::atomic::Ordering::Relaxed);
@@ -2136,6 +2141,10 @@ impl VMObjectPagedInner {
                 // page that has to be read from the file first is not read
                 // here, under both locks: the borrower gives up and its
                 // caller brings the page in with neither held (`FillNeed`).
+                // Whether the copy-up below already put the page in place:
+                // a flag, not a second search of `frames` for what this very
+                // branch just inserted.
+                let mut copied_up = false;
                 if !out_of_range {
                     if let Some((cache, base, cache_len)) = &self.cache {
                         let cache_byte = base + page_idx * PAGE_SIZE;
@@ -2151,12 +2160,13 @@ impl VMObjectPagedInner {
                             let target_frame = PhysFrame::new_user().ok_or(ZxError::NO_MEMORY)?;
                             kernel_hal::mem::pmem_copy(target_frame.paddr(), src, PAGE_SIZE);
                             self.frames.insert(page_idx, PageState::new(target_frame));
+                            copied_up = true;
                         }
                     }
                 }
                 // A copy-up above already landed the private page; only a page
                 // still missing takes the demand-zero / demand-file path.
-                if !self.frames.contains_key(&page_idx) {
+                if !copied_up {
                     // Demand paging: if this root node is file-backed and the page
                     // lies within the source, it must be filled from the file — even
                     // on a read fault, since a shared zero page would expose zeros
@@ -2195,7 +2205,17 @@ impl VMObjectPagedInner {
                     if self.type_.is_hidden() {
                         return Ok(CommitResult::NewPage(target_frame));
                     }
+                    // The page every first touch of anonymous memory makes.
+                    // What the tail below would do with it on a node that is
+                    // not hidden -- `get_tag_and_other` answers `Owned`, so no
+                    // split and no copy, and nothing set `need_unmap` on this
+                    // path -- is hand back this frame, after two more searches
+                    // of `frames` for it (each a walk of the B-tree, a few
+                    // hundred instructions once the object holds thousands of
+                    // pages). Hand it back here instead.
+                    let paddr = target_frame.paddr();
                     self.frames.insert(page_idx, PageState::new(target_frame));
+                    return Ok(CommitResult::Ref(paddr));
                 }
             } else {
                 // recursively find a frame in parent

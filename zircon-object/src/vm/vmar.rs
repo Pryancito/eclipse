@@ -1597,8 +1597,10 @@ impl VmAddressRegion {
             return;
         }
         // Not under the page-table lock, for the reason `unmap_taken_mappings`
-        // gives: the ack-wait must not run with an IRQ-off lock held.
-        kernel_hal::remote_flush_tlb_aspace(None, Some(root));
+        // gives: the ack-wait must not run with an IRQ-off lock held. The
+        // strict flush: halted CPUs are waited for as well (see
+        // `kernel_hal::remote_flush_tlb_tables`).
+        kernel_hal::remote_flush_tlb_tables(root);
         drop(tables);
     }
 
@@ -3638,7 +3640,7 @@ impl VmMapping {
         // and a page it could not fill is read by `commit_page` as before.
         // Write faults get it too: relocations walk a library's data pages
         // one write fault each, and each of those was a 4 KiB command.
-        if self.vmo.is_file_backed() || self.vmo.is_borrower() {
+        if self.vmo.is_file_backed_or_borrower() {
             self.vmo.prefill(vmo_offset / PAGE_SIZE, FAULT_AROUND_PAGES);
         }
         let paddr = self.vmo.commit_page(vmo_offset / PAGE_SIZE, access_flags)?;

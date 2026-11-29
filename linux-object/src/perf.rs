@@ -780,6 +780,15 @@ pub fn kernel_report() -> String {
     );
     let suspect = busy.attribution();
     let _ = writeln!(out, "busy attribution: {}", suspect);
+    // User page-table shootdowns: rounds that had to IPI, the IPIs, and the
+    // halted CPUs that were spared one (they flush on their way out of the
+    // halt instead). Since boot.
+    let (tlb_rounds, tlb_ipis, tlb_lazy) = kernel_hal::tlb_shootdown_counts();
+    let _ = writeln!(
+        out,
+        "tlb shootdowns: {} rounds, {} IPIs, {} halted CPUs skipped",
+        tlb_rounds, tlb_ipis, tlb_lazy
+    );
     let _ = writeln!(
         out,
         "  (idle-cb work {:.0}%, weak-yield {:.0}/s, task-polls {:.0}/s, tick {:.0}% user, timer {:.0}/s{})",

@@ -441,6 +441,104 @@ pub fn mark_cpu_ipi_ready(logical_id: usize) {
     }
 }
 
+/// CPUs halted with nothing to run, one bit each (lazy TLB).
+///
+/// An idle CPU keeps the user table of the last thread it ran loaded (see
+/// `kernel_hal::vm::release_user_paging_for_idle`), so its token still names
+/// that address space and every `munmap`, `madvise(MADV_DONTNEED)` or COW
+/// write-protect of it used to send this CPU an IPI and wait for it to wake
+/// from `hlt`/`wfi` and acknowledge. A halted CPU translates no user address,
+/// though: nothing it runs before it next takes work touches user memory. So a
+/// user-table shootdown skips it, leaves a bit in [`TLB_OWED`], and the CPU
+/// does one full local flush in [`tlb_lazy_exit`], before it runs anything.
+/// That is Linux's lazy TLB mode (`cpu_tlbstate.is_lazy`, `should_flush_tlb`).
+///
+/// It costs the waker one atomic, and saves the initiator an IPI and the wait
+/// for a CPU to come out of its idle state, which on real hardware is the
+/// C-state exit latency, and under QEMU the time until the host schedules
+/// that vCPU's thread.
+static TLB_LAZY: AtomicU64 = AtomicU64::new(0);
+
+/// CPUs that a skipped shootdown left owing a full local flush, done by
+/// [`tlb_lazy_exit`].
+static TLB_OWED: AtomicU64 = AtomicU64::new(0);
+
+/// This CPU is about to halt with nothing to run, interrupts off: user-table
+/// shootdowns may skip it from now until [`tlb_lazy_exit`].
+///
+/// The caller promises that nothing on this CPU dereferences a user address
+/// between the two calls. Interrupt handlers do not; a thread poll, a
+/// syscall or a copy to or from a process does, and none of them runs in the
+/// halt.
+pub fn tlb_lazy_enter() {
+    tlb_lazy_enter_on(crate::cpu::cpu_id() as usize)
+}
+
+/// [`tlb_lazy_enter`] for a known dense CPU id (tests choose it).
+pub(crate) fn tlb_lazy_enter_on(cpu: usize) {
+    if cpu < MAX_CORE_NUM {
+        TLB_LAZY.fetch_or(1u64 << cpu, Ordering::SeqCst);
+    }
+}
+
+/// This CPU is back from the halt: no longer skippable, and if a shootdown
+/// skipped it in the meantime, the flush it owes is done here, before any
+/// user address can be translated through a stale entry.
+pub fn tlb_lazy_exit() {
+    if tlb_lazy_exit_on(crate::cpu::cpu_id() as usize) {
+        crate::vm::flush_tlb(None);
+    }
+}
+
+/// [`tlb_lazy_exit`] for a known dense CPU id: whether a full flush is owed.
+///
+/// Ordering, the whole of the correctness argument: this side clears its
+/// [`TLB_LAZY`] bit and THEN reads [`TLB_OWED`]; an initiator sets the
+/// [`TLB_OWED`] bit and THEN reads [`TLB_LAZY`] (see [`skip_lazy_targets`]).
+/// All four are SeqCst read-modify-writes on two words, so they have one total
+/// order: either the initiator still saw the CPU lazy, and then this CPU's
+/// read comes after the owed bit was set and it flushes; or the initiator saw
+/// it awake and kept it as an ordinary IPI target, which it waits for.
+pub(crate) fn tlb_lazy_exit_on(cpu: usize) -> bool {
+    if cpu >= MAX_CORE_NUM {
+        return false;
+    }
+    let bit = 1u64 << cpu;
+    TLB_LAZY.fetch_and(!bit, Ordering::SeqCst);
+    TLB_OWED.fetch_and(!bit, Ordering::SeqCst) & bit != 0
+}
+
+/// Drop from `targets` the CPUs that are halted ([`TLB_LAZY`]), after leaving
+/// each of them a flush owed ([`TLB_OWED`]). Returns what is left to IPI.
+fn skip_lazy_targets(targets: u64) -> u64 {
+    let lazy = TLB_LAZY.load(Ordering::SeqCst) & targets;
+    if lazy == 0 {
+        return targets;
+    }
+    TLB_OWED.fetch_or(lazy, Ordering::SeqCst);
+    // Read again, after the owed bit is published: a CPU that left the halt
+    // in between may not have seen it, so it is an ordinary target again.
+    let still = TLB_LAZY.fetch_or(0, Ordering::SeqCst) & lazy;
+    TLB_LAZY_SKIPS.fetch_add(still.count_ones() as u64, Ordering::Relaxed);
+    targets & !still
+}
+
+/// User-table shootdowns that had to IPI somebody (one per round, whatever
+/// the number of targets), the CPUs they IPIed, and the halted CPUs
+/// [`skip_lazy_targets`] spared one. For `/proc/perf/kernel`.
+static TLB_ROUNDS: AtomicU64 = AtomicU64::new(0);
+static TLB_IPIS: AtomicU64 = AtomicU64::new(0);
+static TLB_LAZY_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+/// `(rounds that sent IPIs, IPIs sent, halted CPUs skipped)`, since boot.
+pub fn tlb_shootdown_counts() -> (u64, u64, u64) {
+    (
+        TLB_ROUNDS.load(Ordering::Relaxed),
+        TLB_IPIS.load(Ordering::Relaxed),
+        TLB_LAZY_SKIPS.load(Ordering::Relaxed),
+    )
+}
+
 /// Per-CPU TLB-shootdown acknowledgement watermark: the queue index (the
 /// drain's consumed `ptail`) this CPU has flushed up to. An initiator records
 /// its target-queue `ptail` right after enqueueing its request and waits for
@@ -1164,6 +1262,28 @@ fn shootdown_self(raw: usize) -> Option<usize> {
 /// by the caller that obtained it, and the protocol below must be reachable
 /// with an id chosen by the test rather than by `cpu_id()`.
 pub(crate) fn remote_flush_tlb_on(me: usize, vaddr: Option<usize>, aspace: Option<usize>) {
+    remote_flush_tlb_strict_on(me, vaddr, aspace, false)
+}
+
+/// [`remote_flush_tlb_aspace`] for a flush that is about to free the address
+/// space's page tables: every CPU with the table loaded is waited for, a
+/// halted one too, because a halted CPU may still walk the tables
+/// speculatively and must be done with them before they are reused.
+pub fn remote_flush_tlb_tables(aspace: usize) {
+    let me = crate::cpu::cpu_id() as usize;
+    let Some(me) = shootdown_self(me) else {
+        crate::vm::flush_tlb(None);
+        return;
+    };
+    remote_flush_tlb_strict_on(me, None, Some(aspace), true)
+}
+
+fn remote_flush_tlb_strict_on(
+    me: usize,
+    vaddr: Option<usize>,
+    aspace: Option<usize>,
+    strict: bool,
+) {
     debug_assert!(me < MAX_CORE_NUM);
     // Single-core short-circuit — and a corrupt-`cpu_id` safety net.
     //
@@ -1198,9 +1318,19 @@ pub(crate) fn remote_flush_tlb_on(me: usize, vaddr: Option<usize>, aspace: Optio
             }
         });
     }
+    // A user table's shootdown spares the CPUs halted with it loaded: they
+    // flush on their way out of the halt instead (see [`TLB_LAZY`]). Not a
+    // kernel one (`aspace == None`): interrupt handlers run in the halt and
+    // do touch kernel memory. Not one that frees page tables either
+    // (`strict`): a halted CPU can still walk them speculatively.
+    if aspace.is_some() && !strict {
+        targets = skip_lazy_targets(targets);
+    }
     if targets == 0 {
         return; // nobody else is servicing IPIs yet, or nobody has this aspace
     }
+    TLB_ROUNDS.fetch_add(1, Ordering::Relaxed);
+    TLB_IPIS.fetch_add(targets.count_ones() as u64, Ordering::Relaxed);
     // vpn 0 doubles as the full-flush sentinel (page 0 is never mapped).
     let reason: IpiEntry = IpiReason::TlbShutdown {
         vpn: vaddr.map_or(0, |va| va >> 12),
@@ -1911,6 +2041,8 @@ mod ipi_tests {
         SHOOTDOWN_WAIT_MASK[cpu].store(0, Ordering::SeqCst);
         SHOOTDOWN_ACK_ACTIVE[cpu].store(false, Ordering::SeqCst);
         ACTIVE_VMTOKEN[cpu].store(0, Ordering::SeqCst);
+        TLB_LAZY.fetch_and(!(1u64 << cpu), Ordering::SeqCst);
+        TLB_OWED.fetch_and(!(1u64 << cpu), Ordering::SeqCst);
         for target in 0..MAX_CORE_NUM {
             SHOOTDOWN_GOAL[cpu][target].store(0, Ordering::SeqCst);
         }
@@ -2448,6 +2580,59 @@ mod ipi_tests {
         tlb_shootdown_ack_on(1);
         wait_until("the shootdown to finish", || done.load(Ordering::SeqCst));
         t.join().unwrap();
+    }
+
+    #[test]
+    fn a_halted_cpu_is_skipped_by_a_user_flush_and_flushes_on_its_way_out() {
+        // Lazy TLB: CPU 1 halted with the table loaded is not waited for --
+        // the shootdown returns with no ack from it -- and owes exactly one
+        // full flush, which its exit from the halt reports.
+        let _g = test_lock();
+        let _smp = Smp::with(2);
+        ACTIVE_VMTOKEN[1].store(0x11_000, Ordering::SeqCst);
+        let untouched = tail(1);
+        tlb_lazy_enter_on(1);
+        remote_flush_tlb_on(0, Some(0x1000), Some(0x11_000));
+        assert_eq!(tail(1), untouched, "a halted CPU gets no IPI");
+        assert!(tlb_lazy_exit_on(1), "the skipped CPU owes a flush");
+        assert!(!tlb_lazy_exit_on(1), "and only one");
+    }
+
+    #[test]
+    fn an_awake_cpu_owes_nothing_after_a_halt_with_no_flush() {
+        let _g = test_lock();
+        let _smp = Smp::with(2);
+        tlb_lazy_enter_on(1);
+        assert!(!tlb_lazy_exit_on(1));
+    }
+
+    #[test]
+    fn a_halted_cpu_is_still_waited_for_by_kernel_and_table_freeing_flushes() {
+        // Interrupt handlers run in the halt and use kernel mappings, and a
+        // halted CPU may walk page tables speculatively: neither flush may
+        // skip it.
+        for strict_user in [false, true] {
+            let _g = test_lock();
+            let _smp = Smp::with(2);
+            ACTIVE_VMTOKEN[1].store(0x11_000, Ordering::SeqCst);
+            tlb_lazy_enter_on(1);
+            let done = alloc::sync::Arc::new(AtomicBool::new(false));
+            let flag = done.clone();
+            let t = std::thread::spawn(move || {
+                if strict_user {
+                    remote_flush_tlb_strict_on(0, None, Some(0x11_000), true);
+                } else {
+                    remote_flush_tlb_on(0, Some(0x1000), None);
+                }
+                flag.store(true, Ordering::SeqCst);
+            });
+            wait_until_waiting(0, &done);
+            assert_eq!(shootdown_wait_mask(0), 1u64 << 1);
+            tlb_shootdown_ack_on(1);
+            wait_until("the shootdown to finish", || done.load(Ordering::SeqCst));
+            t.join().unwrap();
+            tlb_lazy_exit_on(1);
+        }
     }
 
     #[test]

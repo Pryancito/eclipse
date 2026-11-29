@@ -227,6 +227,9 @@ pub fn wait_for_exit(proc: Option<Arc<Process>>) -> ! {
     // `executor::set_idle_work_hook`): a deferred job waiting is work for the
     // callback above, so the poll stops and lets it run.
     executor::set_idle_work_hook(|| kernel_hal::deferred_job::pending_deferred_jobs() > 0);
+    // Lazy TLB: a halted CPU is skipped by user page-table shootdowns and
+    // flushes on its way out of the halt instead (see `kernel_hal::TLB_LAZY`).
+    executor::set_halt_hooks(kernel_hal::tlb_lazy_enter, kernel_hal::tlb_lazy_exit);
     info!("executor run!");
     // Build this CPU's lazily-constructed runtime (multi-MiB executor stack,
     // guard-page unmaps with their TLB shootdowns) BEFORE announcing IPI

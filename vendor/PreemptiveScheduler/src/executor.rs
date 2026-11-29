@@ -2910,7 +2910,9 @@ impl Executor {
                         crate::runtime::note_entry_reason(crate::runtime::WAKE_ENTRY_SKIPPED_HALT);
                     } else {
                         critical.set(false);
+                        crate::runtime::run_halt_enter_hook();
                         crate::arch::wait_for_interrupt();
+                        crate::runtime::run_halt_exit_hook();
                         critical.set(true);
                         // Whatever this CPU serves next waited for an
                         // interrupt to end the halt. Published AFTER the halt
