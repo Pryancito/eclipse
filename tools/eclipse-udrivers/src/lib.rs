@@ -26,6 +26,7 @@ pub mod fifo;
 pub mod genet;
 pub mod gpu;
 pub mod hda;
+pub mod heap;
 pub mod hybrid;
 pub mod input;
 pub mod lent;
