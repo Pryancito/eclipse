@@ -2282,8 +2282,12 @@ mod walker_tests {
         // A whole different 512 GiB block is still absent at the top.
         assert_eq!(pt.unmapped_span(vaddr + P3 * 512), 1 << (12 + 27));
         // A second page in the same leaf table: the skip stops AT it.
-        pt.map(Page::new_aligned(vaddr + 4 * K, PageSize::Size4K), 0x2000, rw())
-            .unwrap();
+        pt.map(
+            Page::new_aligned(vaddr + 4 * K, PageSize::Size4K),
+            0x2000,
+            rw(),
+        )
+        .unwrap();
         assert_eq!(pt.unmapped_span(vaddr + K), 3 * K);
         assert_eq!(pt.unmapped_span(vaddr + 4 * K), K);
         assert_eq!(pt.unmapped_span(vaddr + 5 * K), 16 * K);
