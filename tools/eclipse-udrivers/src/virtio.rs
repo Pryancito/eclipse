@@ -11,6 +11,7 @@ use crate::PAGE;
 pub const ID_NET: u32 = 1;
 pub const ID_BLOCK: u32 = 2;
 pub const ID_CONSOLE: u32 = 3;
+pub const ID_GPU: u32 = 16;
 pub const ID_INPUT: u32 = 18;
 
 // Device status bits (virtio 1.1 §2.1).

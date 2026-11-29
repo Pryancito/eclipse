@@ -24,6 +24,9 @@ mod nvidia;
 #[cfg(target_arch = "x86_64")]
 mod nvidia_hooks;
 mod uefi;
+// A framebuffer lent to a GPU's driver in userspace.
+mod lent;
+pub use lent::{Flush as LentFlush, LentDisplay};
 
 /// The driver's own name for a private-range DRM ioctl NR, so the kernel's
 /// crash-time ioctl trail (`linux_object::fs::devfs::drm_trail`) can print

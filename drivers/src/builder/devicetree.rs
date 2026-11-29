@@ -472,6 +472,19 @@ impl<M: IoMapper> DevicetreeDriverBuilder<M> {
         {
             return Err(DeviceError::NotSupported);
         }
+        // A GPU goes to its driver in userspace unless the boot keeps it
+        // (`uvgpu=kernel`): that driver scans out the display the kernel
+        // lends it (`eclipse_display_lend`).
+        if header.device_type() == DeviceType::GPU
+            && crate::user::reserve_virtio_gpu(
+                crate::user::Transport::VirtioMmio,
+                paddr as usize,
+                size as usize,
+                wiring,
+            )
+        {
+            return Err(DeviceError::NotSupported);
+        }
         // A network card has no driver in the kernel: it is counted, and
         // recorded when the command line hands it to userspace.
         if header.device_type() == DeviceType::Network {

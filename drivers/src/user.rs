@@ -99,8 +99,13 @@ pub const PCNET: &str = "pcnet";
 /// `virt` machines): userspace's unless the boot says `uconsole=kernel`
 /// ([`leave_console`]). Its driver there serves it as `/dev/hvc0`.
 pub const VIRTIO_CONSOLE: &str = "virtio-console";
+/// A virtio GPU (QEMU `virtio-gpu-device`, on the virtio-mmio bank of the
+/// riscv64 `virt` machine): userspace's unless the boot says `uvgpu=kernel`
+/// ([`leave_virtio_gpu`]). Its driver there scans out a framebuffer the
+/// kernel lends it, which is the kernel's display.
+pub const VIRTIO_GPU: &str = "virtio-gpu";
 /// The kinds that can be reserved.
-const KINDS: [&str; 13] = [
+const KINDS: [&str; 14] = [
     VIRTIO_BLK,
     VIRTIO_NET,
     E1000E,
@@ -114,6 +119,7 @@ const KINDS: [&str; 13] = [
     NVIDIA,
     PCNET,
     VIRTIO_CONSOLE,
+    VIRTIO_GPU,
 ];
 
 /// How the device is reached.
@@ -1183,6 +1189,29 @@ pub fn leave_console(user: bool) {
     }
 }
 
+/// Whether the virtio GPUs are left to userspace without the boot naming
+/// them: see [`leave_virtio_gpu`].
+static GPU_UNASKED: AtomicBool = AtomicBool::new(false);
+/// How many: the first, the display; one service drives it.
+const GPU_UNASKED_MAX: usize = 1;
+
+/// Leave the first virtio GPU to `udrv-virtio-gpu` in userspace, which
+/// scans out the framebuffer the kernel lends it as its display, unless
+/// the boot says `uvgpu=kernel` (`user` false), where the kernel's driver
+/// keeps it. Before the buses are probed.
+pub fn leave_virtio_gpu(user: bool) {
+    if user {
+        info!("udriver: the first virtio GPU is for userspace");
+        GPU_UNASKED.store(true, Ordering::Release);
+    }
+}
+
+/// A bus found a virtio GPU: count it, and answer whether it is left to
+/// userspace, in which case the caller must not touch it.
+pub fn reserve_virtio_gpu(transport: Transport, paddr: usize, size: usize, wiring: Wiring) -> bool {
+    reserve_if(VIRTIO_GPU, true, transport, paddr, size, || wiring)
+}
+
 /// A bus found a virtio console: count it, and answer whether it is left
 /// to userspace, in which case the caller must not touch it.
 pub fn reserve_virtio_console(
@@ -1473,6 +1502,7 @@ fn reserve_with(
         || (kind == VIRTIO_CONSOLE
             && index < CONSOLE_UNASKED_MAX
             && CONSOLE_UNASKED.load(Ordering::Acquire))
+        || (kind == VIRTIO_GPU && index < GPU_UNASKED_MAX && GPU_UNASKED.load(Ordering::Acquire))
         // The kernel has no disk driver but for the boot disk of an aarch64
         // machine with no initrd ([`keep_boot_disk`]): a virtio disk, an
         // NVMe or an AHCI controller (`crate::pci_disks`) is userspace's or
