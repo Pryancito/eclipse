@@ -280,7 +280,40 @@ impl SyncWait {
 
     /// One turn: give the CPU back, and return when it comes again -- at
     /// once, possibly (see [`yield_now_sync`]).
+    ///
+    /// The turn comes back whenever the CPU has nothing else to do, so a
+    /// CPU with a thread parked this way never halts: for a wait that
+    /// nobody announces the end of. One whose end kicks the CPU is
+    /// [`wait_kick`](Self::wait_kick).
     pub fn yield_now(&mut self) {
+        self.turn(false);
+    }
+
+    /// One turn of a wait whose end kicks this CPU (a [`SyncKick`] taken
+    /// here, used by whoever delivers): give the CPU back, and return when
+    /// it has been kicked, when it has halted and come out of the halt, or
+    /// -- with other work on it -- when its turn comes as in
+    /// [`yield_now`](Self::yield_now). At once, possibly.
+    ///
+    /// This is what lets the CPU sleep through the wait. With `yield_now`
+    /// the thread that waits for a driver in another process kept its CPU
+    /// turning in the scheduler for as long as the driver took, at full
+    /// power; the same call into a driver inside the kernel was a function
+    /// call, with no wait to turn through.
+    ///
+    /// The caller looks for what it waits for **after** the kick is armed
+    /// and before each call, and again after it: a kick promises a turn,
+    /// not that the wait is over, and what was there before the kick was
+    /// armed raises none. A kick between the look and the call is kept,
+    /// and the turn given at once. A deadline is looked at when the CPU
+    /// comes out of a halt, so up to an idle tick late.
+    pub fn wait_kick(&mut self) {
+        self.turn(true);
+    }
+
+    fn turn(&mut self, kicked: bool) {
+        #[cfg(not(target_os = "none"))]
+        let _ = kicked;
         #[cfg(target_os = "none")]
         {
             if !self.away {
@@ -297,7 +330,11 @@ impl SyncWait {
                     self.since = crate::timer::timer_now();
                 }
             }
-            executor::sched_yield();
+            if kicked {
+                executor::sched_yield_until_kicked();
+            } else {
+                executor::sched_yield();
+            }
         }
         #[cfg(all(not(target_os = "none"), feature = "libos"))]
         std::thread::yield_now();
@@ -341,6 +378,59 @@ impl SyncKick {
         executor::kick_weak_turn(self.cpu);
         #[cfg(not(target_os = "none"))]
         let _ = self.cpu;
+    }
+}
+
+/// Where the thread that waits for one answer is parked, for whoever takes
+/// the answer in on its behalf.
+///
+/// Several threads may wait on one channel for answers each of them reads
+/// for all (a served device's or filesystem's FIFO): the answer to one is
+/// then read and put down by another, and the signal of its arrival was
+/// raised before that -- the thread it was for may have looked in between,
+/// found nothing, and parked with a [`SyncWait::wait_kick`] that nothing
+/// will kick. So the one that puts an answer down kicks whoever is parked
+/// for it.
+///
+/// The pairing is the usual one, and every step of it is SeqCst: the
+/// waiter says where it parks and then looks at its answer; the other puts
+/// the answer down (a SeqCst store, on its side) and then asks here.
+/// Either the waiter sees the answer or the other sees the waiter.
+#[derive(Debug, Default)]
+pub struct KickSlot(core::sync::atomic::AtomicU32);
+
+impl KickSlot {
+    /// Nobody parked.
+    pub const fn new() -> Self {
+        Self(core::sync::atomic::AtomicU32::new(0))
+    }
+
+    /// The thread that calls is about to park on this CPU for the answer.
+    /// It looks at the answer once more after this, and parks with nothing
+    /// that may give the CPU away in between.
+    pub fn park_here(&self) {
+        self.0
+            .store(crate::cpu::cpu_id() as u32 + 1, Ordering::SeqCst);
+    }
+
+    /// The thread is up again, or never parked.
+    pub fn leave(&self) {
+        self.0.store(0, Ordering::Release);
+    }
+
+    /// The answer has been put down: have the CPU its thread is parked on,
+    /// if it is parked, take it up. True when there was one to kick.
+    pub fn kick(&self) -> bool {
+        match self.0.load(Ordering::SeqCst) {
+            0 => false,
+            cpu => {
+                SyncKick {
+                    cpu: cpu as usize - 1,
+                }
+                .kick();
+                true
+            }
+        }
     }
 }
 
@@ -481,5 +571,49 @@ mod floor_arm_tests {
         assert!(!should_arm_floor(1_000, 1_000, 0));
         assert!(!should_arm_floor(1_000, 999, 0));
         assert!(!should_arm_floor(1_000, 0, 0));
+    }
+}
+
+#[cfg(test)]
+mod kick_slot_tests {
+    //! [`KickSlot`]: who is kicked when an answer is put down by a thread
+    //! other than the one that waits for it.
+
+    use super::{KickSlot, SyncWait};
+
+    /// The one that puts an answer down asks the slot, and there is somebody
+    /// to kick only between the waiter's `park_here` and its `leave`.
+    #[test]
+    fn a_slot_kicks_only_while_a_thread_is_parked_for_it() {
+        let slot = KickSlot::new();
+        assert!(!slot.kick(), "nobody waits yet");
+        slot.park_here();
+        assert!(slot.kick(), "the parked thread was not kicked");
+        assert!(slot.kick(), "it stays parked until it says otherwise");
+        slot.leave();
+        assert!(!slot.kick(), "a thread that is up again was kicked");
+    }
+
+    /// The order a waiter keeps, and why: it says where it parks before its
+    /// last look, so an answer put down after that look finds it.
+    #[test]
+    fn a_waiter_that_says_where_it_parks_before_looking_is_not_missed() {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        let slot = KickSlot::new();
+        let answered = AtomicBool::new(false);
+        let mut wait = SyncWait::new();
+        // The waiter: park, look, and only then give the CPU away.
+        slot.park_here();
+        let seen = answered.load(Ordering::SeqCst);
+        // The other side, after that look: the answer and then the slot.
+        answered.store(true, Ordering::SeqCst);
+        let kicked = slot.kick();
+        assert!(seen || kicked, "neither side saw the other");
+        if !seen {
+            // Off bare metal a turn is a yield of the host thread.
+            wait.wait_kick();
+        }
+        slot.leave();
+        assert!(answered.load(Ordering::SeqCst));
     }
 }

@@ -209,6 +209,14 @@ pub fn note_sys_time(cpu: usize, ns: u64) {
 /// nanoseconds: what `/proc/perf/kernel`'s `sync waits:` line says.
 static AWAY_WAITS: AtomicU64 = AtomicU64::new(0);
 static AWAY_NS: AtomicU64 = AtomicU64::new(0);
+/// And how many of them lasted [`AWAY_LONG_NS`] or more.
+static AWAY_LONG: AtomicU64 = AtomicU64::new(0);
+
+/// From here on a wait is a long one: more than two scheduler ticks. A
+/// server that is slow makes some. So does a CPU that slept through the
+/// answer and was only taken out of its halt by its own tick, which is
+/// what this is counted to show.
+pub const AWAY_LONG_NS: u64 = 10_000_000;
 
 /// A thread waited `ns` nanoseconds put down in the middle of a poll: time
 /// that poll's span holds and that is no CPU time of the thread's.
@@ -216,11 +224,19 @@ static AWAY_NS: AtomicU64 = AtomicU64::new(0);
 pub fn note_away(ns: u64) {
     AWAY_WAITS.fetch_add(1, Relaxed);
     AWAY_NS.fetch_add(ns, Relaxed);
+    if ns >= AWAY_LONG_NS {
+        AWAY_LONG.fetch_add(1, Relaxed);
+    }
 }
 
 /// `(waits, nanoseconds)` of [`note_away`] since boot.
 pub fn away_waits() -> (u64, u64) {
     (AWAY_WAITS.load(Relaxed), AWAY_NS.load(Relaxed))
+}
+
+/// How many of [`away_waits`] lasted [`AWAY_LONG_NS`] or more.
+pub fn away_long_waits() -> u64 {
+    AWAY_LONG.load(Relaxed)
 }
 
 /// `(user, system, idle)` for one logical CPU, in USER_HZ (100 Hz) jiffies —
@@ -512,6 +528,19 @@ pub fn sched_steal_stats() -> (u64, u64, u64, u64, u64, u64, u64) {
 #[cfg(not(target_os = "none"))]
 pub fn sched_steal_stats() -> (u64, u64, u64, u64, u64, u64, u64) {
     (0, 0, 0, 0, 0, 0, 0)
+}
+
+/// `(halts a CPU took with a thread parked on it that waits for a kick,
+/// kicks that had to interrupt a halted CPU)`: what a wait for another
+/// process ([`note_away`]) costs its CPU now that it may sleep through it.
+#[cfg(target_os = "none")]
+pub fn weak_halt_stats() -> (u64, u64) {
+    executor::weak_halt_stats()
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn weak_halt_stats() -> (u64, u64) {
+    (0, 0)
 }
 
 /// `(weak executors created, peak live weaks on any CPU, soft-cap hits)`.
@@ -1752,9 +1781,16 @@ mod tests {
     fn a_wait_put_down_is_counted_with_its_time() {
         // Nothing else notes one on a host: only a kernel's `SyncWait` does.
         let (waits, ns) = away_waits();
+        let long = away_long_waits();
         note_away(1_500);
         note_away(500);
         assert_eq!(away_waits(), (waits + 2, ns + 2_000));
+        assert_eq!(away_long_waits(), long, "a short wait counted as long");
+        // One that outlasted the ticks is told apart: an answer its CPU
+        // slept through looks like this.
+        note_away(AWAY_LONG_NS - 1);
+        note_away(AWAY_LONG_NS);
+        assert_eq!(away_long_waits(), long + 1);
     }
 
     #[test]

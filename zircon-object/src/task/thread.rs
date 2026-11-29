@@ -868,6 +868,11 @@ impl Thread {
         self.away_ns
             .fetch_add(away.as_nanos() as u64, Ordering::Relaxed);
         activate_process_paging(self.proc());
+        // As at the start of a poll: the CPU may have halted through the
+        // wait, and stretched its tick to do it. The thread goes on from
+        // the middle of its poll, so nothing else would put the tick back
+        // before it runs.
+        kernel_hal::timer::timer_idle_exit();
     }
 
     /// Get the process.

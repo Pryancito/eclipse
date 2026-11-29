@@ -74,6 +74,11 @@ pub struct Executor {
     force_replace: AtomicBool,
     /// [null-exec guard] Resume-ownership latch. See [`ResumeClaim`].
     resume_claim: ResumeClaim,
+    /// The poll frozen on this executor has nothing to do until its CPU is
+    /// kicked: set by the frame itself as it parks
+    /// (`runtime::sched_yield_until_kicked`), cleared by it when it is taken
+    /// up again. A CPU whose parked frames all say so may halt.
+    waits_kick: AtomicBool,
 }
 
 /// An `Executor` with no stack behind it, for the tests that only read or
@@ -115,6 +120,7 @@ pub(crate) fn metadata_only_executor() -> core::mem::ManuallyDrop<Executor> {
         abandoned: AtomicBool::new(false),
         force_replace: AtomicBool::new(false),
         resume_claim: ResumeClaim::new(),
+        waits_kick: AtomicBool::new(false),
     })
 }
 
@@ -2345,6 +2351,7 @@ impl Executor {
             abandoned: AtomicBool::new(false),
             force_replace: AtomicBool::new(false),
             resume_claim: ResumeClaim::new(),
+            waits_kick: AtomicBool::new(false),
         }));
 
         pin_executor.init_stack_and_context();
@@ -2468,6 +2475,10 @@ impl Executor {
         // The last poll ended with its task blocked, so a task it woke on
         // another CPU may be taken here next (see `crate::sync_wake`).
         let mut sync_after_block = false;
+        // This CPU halted with frames parked that wait for a kick, and has
+        // come out of the halt: they get one turn before it halts again,
+        // which is the look at their deadlines (see the idle branch below).
+        let mut weak_turn_owed = false;
         // Entry attribution (see `runtime::WAKE_ENTRY_RESUMED`): this CPU is
         // about to look at its run queue having just arrived on this stack,
         // which is neither "waited for an interrupt" nor "waited out someone
@@ -2774,16 +2785,48 @@ impl Executor {
                 let runtime = crate::runtime::get_current_runtime();
                 let task_num = runtime.task_num();
                 let weak_executor = runtime.weak_executor_num();
+                // With the halt turned off (`SYNCHALT=0`) no frame counts
+                // as waiting for a kick, and every one is given its turn.
+                let weak_wait_kick = if crate::runtime::weak_halt_enabled() {
+                    runtime.weak_waiting_kick_num()
+                } else {
+                    0
+                };
                 drop(runtime);
+                // A kick with no frame parked here is for a wait that is
+                // over: left standing, it would keep this CPU from halting.
+                if weak_executor == 0 {
+                    let _ = crate::runtime::take_weak_kick();
+                }
                 // TODO: some cores may exit by mistake when we have multi-cores
                 if cfg!(feature = "baremetal-test") && task_num == 0 {
                     debug!("all done! exit and reboot");
                     critical.set(false);
                     crate::runtime::sched_yield();
                     critical.set(true);
-                } else if weak_executor != 0 {
+                } else if crate::runtime::idle_weak_turn_due(
+                    weak_executor,
+                    weak_wait_kick,
+                    crate::runtime::weak_kick_pending(),
+                    weak_turn_owed,
+                ) {
+                    // A frame parked here can go on, or may: one that was
+                    // preempted or gave a turn away, one that was kicked,
+                    // one that has not looked since this CPU last halted.
+                    //
+                    // Not so when every frame waits for a kick and none has
+                    // come: a thread waiting for a server in another
+                    // process, which is every call to a driver or a
+                    // filesystem that is one. Giving those a turn whenever
+                    // there was nothing else to do made this branch a loop
+                    // -- here, the runtime, each frame's look, back -- that
+                    // kept the CPU at full power for as long as the server
+                    // took, and the idle poll and the halt below were never
+                    // reached. They are now, and the kick is what brings
+                    // the CPU out of them (`runtime::kick_weak_turn`).
                     debug!("return to runtime and run weak executor");
                     SCHED_WEAK_YIELD.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    weak_turn_owed = false;
                     // This is the turn a kick asks for: one left standing
                     // would buy the next frame to park a turn before
                     // anything it waits for could have run.
@@ -2793,7 +2836,12 @@ impl Executor {
                     critical.set(true);
                 } else if crate::runtime::halt_poll(
                     crate::arch::cpu_id() as usize,
-                    || self.task_collection.has_ready(),
+                    // A kick is as good as a task: what a parked frame
+                    // waits for has come.
+                    || {
+                        self.task_collection.has_ready()
+                            || (weak_executor != 0 && crate::runtime::weak_kick_pending())
+                    },
                     crate::runtime::idle_work_pending,
                 ) {
                     // Polled the queue for a moment before getting ready to
@@ -2901,17 +2949,32 @@ impl Executor {
                     // on a peer's queue: see `runtime::kick_idle_for_set_aside`
                     // and `runtime::kick_for_affinity`), so it counts as
                     // ready too.
+                    //
+                    // And so does a kick for a frame parked here: the one
+                    // that kicks stores it and then reads the sleeping
+                    // mask, as a waker does with its wake, so it either
+                    // sees this CPU sleeping and sends the interrupt or
+                    // its kick is seen here.
                     if self.task_collection.has_ready()
                         || crate::runtime::resched_pending_for(cpu)
                         || crate::runtime::rescue_kick_pending(cpu)
+                        || (weak_executor != 0 && crate::runtime::weak_kick_before_halt(cpu))
                     {
                         // The wake landed in the check-then-halt window and
                         // the recheck caught it: no interrupt was waited for.
                         crate::runtime::note_entry_reason(crate::runtime::WAKE_ENTRY_SKIPPED_HALT);
                     } else {
+                        if weak_executor != 0 {
+                            crate::runtime::note_weak_halt();
+                        }
                         critical.set(false);
                         crate::arch::wait_for_interrupt();
                         critical.set(true);
+                        // Whatever ended the halt, the frames parked here
+                        // look once before the next: a wait's deadline is
+                        // looked at by the frame that waits, and so is
+                        // anything that nobody kicks for.
+                        weak_turn_owed = weak_executor != 0;
                         // Whatever this CPU serves next waited for an
                         // interrupt to end the halt. Published AFTER the halt
                         // returns, not before: a reason stored before `hlt`
@@ -3124,6 +3187,17 @@ impl Executor {
     pub fn mark_weak(&self) {
         self.state
             .store(ExecutorState::WEAK as u8, Ordering::Release);
+    }
+
+    /// Say whether the poll frozen here waits for a kick of its CPU. Only
+    /// the frame itself does, on its own CPU, around its park.
+    pub(crate) fn set_waits_kick(&self, waits: bool) {
+        self.waits_kick.store(waits, Ordering::Release);
+    }
+
+    /// Whether the poll frozen here waits for a kick of its CPU.
+    pub(crate) fn waits_kick(&self) -> bool {
+        self.waits_kick.load(Ordering::Acquire)
     }
 
     pub fn id(&self) -> usize {

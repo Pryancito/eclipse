@@ -85,14 +85,15 @@ pub use runtime::{
     irq_on_idle_executor, irq_should_skip_dyn_dispatch, irq_should_skip_heavy_work, kick_weak_turn,
     need_resched_pending, note_heap_smash_suspected, quota_passed_urgent, resched_ipis_sent,
     run_until_idle, runnable_task_count, sched_rescue_kick_stats, sched_steal_stats,
-    sched_tasks_moved, sched_weak_stats, sched_yield, set_halt_poll_ns, set_handoff,
-    set_idle_callback, set_idle_work_hook, set_now_ns_hook, set_resched_ipi_sender,
-    set_smt_siblings, set_wake_latency, set_wakeup_preempt, spawn, spawn_with_affinity,
-    stack_high_water, take_need_resched, wake_entry_stats, wake_latency_enabled,
-    wake_latency_stats, wakeup_preempt_enabled, wakeup_preempt_stats, warm_runtimes,
-    FaultStackAttr, StackAttrHit, StackPtrRegion, WAKE_ENTRY_AFTER_POLL, WAKE_ENTRY_HALT_KICKED,
-    WAKE_ENTRY_HALT_POLLED, WAKE_ENTRY_HALT_TIMER, WAKE_ENTRY_REASONS, WAKE_ENTRY_RESUMED,
-    WAKE_ENTRY_SKIPPED_HALT, WAKE_ENTRY_UNKNOWN, WAKE_LATENCY_BUCKETS, WAKE_SAMPLE_PERIOD,
+    sched_tasks_moved, sched_weak_stats, sched_yield, sched_yield_until_kicked, set_halt_poll_ns,
+    set_handoff, set_idle_callback, set_idle_work_hook, set_now_ns_hook, set_resched_ipi_sender,
+    set_smt_siblings, set_wake_latency, set_wakeup_preempt, set_weak_halt, spawn,
+    spawn_with_affinity, stack_high_water, take_need_resched, wake_entry_stats,
+    wake_latency_enabled, wake_latency_stats, wakeup_preempt_enabled, wakeup_preempt_stats,
+    warm_runtimes, weak_halt_stats, FaultStackAttr, StackAttrHit, StackPtrRegion,
+    WAKE_ENTRY_AFTER_POLL, WAKE_ENTRY_HALT_KICKED, WAKE_ENTRY_HALT_POLLED, WAKE_ENTRY_HALT_TIMER,
+    WAKE_ENTRY_REASONS, WAKE_ENTRY_RESUMED, WAKE_ENTRY_SKIPPED_HALT, WAKE_ENTRY_UNKNOWN,
+    WAKE_LATENCY_BUCKETS, WAKE_SAMPLE_PERIOD,
 };
 pub use sync_wake::{set_sync_wake, sync_wake_enabled, sync_wake_stats};
 

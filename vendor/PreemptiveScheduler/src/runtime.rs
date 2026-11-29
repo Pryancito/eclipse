@@ -892,12 +892,89 @@ pub(crate) fn weak_waiting_here() -> u64 {
 /// of those at most (see [`kick_goes_now`]).
 static WEAK_KICK: [CacheAligned; MAX_CORE_NUM] = [const { CacheAligned::new() }; MAX_CORE_NUM];
 
-/// Ask `cpu` to give its parked weak executors a turn before its next task.
-/// From any CPU, any context: one store.
+/// Ask `cpu` to give its parked weak executors a turn before its next task,
+/// and to come out of its halt for it. From any CPU, any context: a store
+/// and a load, and an interrupt only for a CPU that sleeps.
+///
+/// A CPU whose parked frames all wait for a kick halts when it has nothing
+/// else to do (see [`idle_weak_turn_due`]), so the kick has to reach a halted
+/// CPU as a wake does. The same pairing: the kick is stored and then the
+/// sleeping mask read, both SeqCst, against the CPU's publish of "sleeping"
+/// and then its look at the kick ([`weak_kick_before_halt`]). Either this
+/// sees the CPU sleeping and interrupts it, or the kick is seen by that
+/// look and the CPU does not halt. A CPU in the idle poll looks at the kick
+/// itself. The CPU that calls is awake: it needs no interrupt.
 pub fn kick_weak_turn(cpu: usize) {
-    if cpu < MAX_CORE_NUM {
-        WEAK_KICK[cpu].0.store(1, Ordering::Release);
+    if cpu >= MAX_CORE_NUM {
+        return;
     }
+    WEAK_KICK[cpu].0.store(1, Ordering::SeqCst);
+    if SLEEPING_CPUS.load(Ordering::SeqCst) & (1 << cpu) != 0
+        && cpu != crate::arch::cpu_id() as usize
+    {
+        WEAK_KICK_IPIS.fetch_add(1, Ordering::Relaxed);
+        send_resched_ipi(cpu);
+    }
+}
+
+/// Whether a CPU may halt with frames parked on it that wait for a kick
+/// (the default), or gives them a turn whenever it has nothing else to do,
+/// as it did before. `SYNCHALT=0` on the command line, to measure the
+/// difference on one image. Either way is safe at any moment: a frame
+/// given turns it did not need looks and parks again.
+static WEAK_HALT_ON: AtomicBool = AtomicBool::new(true);
+
+/// Let CPUs halt with frames parked that wait for a kick, or not.
+pub fn set_weak_halt(on: bool) {
+    WEAK_HALT_ON.store(on, Ordering::Relaxed);
+}
+
+/// Whether CPUs halt with frames parked that wait for a kick.
+#[inline]
+pub(crate) fn weak_halt_enabled() -> bool {
+    WEAK_HALT_ON.load(Ordering::Relaxed)
+}
+
+/// Halts a CPU took with a frame parked on it that waits for a kick, and
+/// kicks that had to interrupt a halted CPU.
+static WEAK_HALTS: AtomicU64 = AtomicU64::new(0);
+static WEAK_KICK_IPIS: AtomicU64 = AtomicU64::new(0);
+
+/// `(halts taken with a parked frame waiting for a kick, kicks that
+/// interrupted a halted CPU)` for `/proc/perf`.
+pub fn weak_halt_stats() -> (u64, u64) {
+    (
+        WEAK_HALTS.load(Ordering::Relaxed),
+        WEAK_KICK_IPIS.load(Ordering::Relaxed),
+    )
+}
+
+/// This CPU is about to halt with frames parked on it.
+#[inline]
+pub(crate) fn note_weak_halt() {
+    WEAK_HALTS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Whether a CPU with nothing to run gives its parked weak executors a turn
+/// instead of polling its queue and halting.
+///
+/// `parked` frames are parked on it, `wait_kick` of them with nothing to do
+/// until the CPU is kicked ([`sched_yield_until_kicked`]). A frame that does
+/// not wait for a kick was preempted or gave one turn away: it can go on,
+/// and an idle CPU is where it does. One that waits for a kick goes on when
+/// the kick has come, and once after each halt, to look at its deadline.
+/// With none of the three the turn would be a look that finds nothing, and
+/// taking it every time made a busy loop of every wait for another process.
+///
+/// Pure, as [`weak_turn_due`] is: of the two ways to get it wrong, one never
+/// takes a waiter up again and the other never lets the CPU sleep.
+pub(crate) fn idle_weak_turn_due(
+    parked: usize,
+    wait_kick: usize,
+    kicked: bool,
+    owed: bool,
+) -> bool {
+    parked != 0 && (parked > wait_kick || kicked || owed)
 }
 
 /// How many woken tasks a kicked weak turn lets go first.
@@ -922,6 +999,13 @@ pub(crate) fn kick_goes_now(woken_ready: bool, waited: u32) -> bool {
 pub(crate) fn weak_kick_pending() -> bool {
     let cpu = crate::arch::cpu_id() as usize;
     cpu < MAX_CORE_NUM && WEAK_KICK[cpu].0.load(Ordering::Relaxed) != 0
+}
+
+/// [`weak_kick_pending`] for the look a CPU takes after it has published
+/// that it sleeps: SeqCst, the other half of [`kick_weak_turn`]'s pairing.
+#[inline]
+pub(crate) fn weak_kick_before_halt(cpu: usize) -> bool {
+    cpu < MAX_CORE_NUM && WEAK_KICK[cpu].0.load(Ordering::SeqCst) != 0
 }
 
 /// Whether a turn was asked for on this CPU; asking is forgotten by the
@@ -2088,6 +2172,17 @@ impl ExecutorRuntime {
 
     pub(crate) fn weak_executor_num(&self) -> usize {
         self.weak_executors.len()
+    }
+
+    /// How many of the parked weak executors wait for a kick of this CPU
+    /// (see `Executor::waits_kick`). At most 16 to look at, and only asked
+    /// by a CPU that has run out of work.
+    pub(crate) fn weak_waiting_kick_num(&self) -> usize {
+        self.weak_executors
+            .iter()
+            .flatten()
+            .filter(|executor| executor.waits_kick() && !executor.killed())
+            .count()
     }
 
     // return task number of current cpu.
@@ -3522,6 +3617,28 @@ pub(crate) fn note_stack_depth(used: usize) {
 
 /// switch to runtime, which would select an appropriate executor to run.
 pub fn sched_yield() {
+    park_current(false);
+}
+
+/// [`sched_yield`] from the middle of a poll that has nothing to do until
+/// its CPU is kicked ([`kick_weak_turn`]): a thread waiting for what
+/// another process will send, whose arrival kicks.
+///
+/// What it changes is what the CPU does when it runs out of other work. A
+/// frame parked with [`sched_yield`] is given a turn then, every time, and
+/// the CPU never halts while one is parked. A frame parked here lets it
+/// halt, and is given its turn when the kick comes, and once after every
+/// halt whatever ended it (so a deadline is looked at, at the latest, an
+/// idle tick late). With other work on the CPU the two are the same.
+///
+/// The caller looks for what it waits for after it has made sure the kick
+/// will come and before it calls this: a kick that comes in between is
+/// kept, and the turn given at once.
+pub fn sched_yield_until_kicked() {
+    park_current(true);
+}
+
+fn park_current(waits_kick: bool) {
     let runtime = get_current_runtime();
     if let Some(executor) = runtime.current_executor.as_ref() {
         // [null-exec guard] Only the executor itself may park itself. If the
@@ -3556,8 +3673,20 @@ pub fn sched_yield() {
         let executor_cx = executor.context.get_context();
         debug!("switch {} -> idle", executor.id());
         let runtime_cx = runtime.get_context();
+        // Said on the executor that parks, which is the one the runtime
+        // keeps among its weak ones until the poll frozen here is over.
+        if waits_kick {
+            executor.set_waits_kick(true);
+        }
         drop(runtime);
         switch(executor_cx, runtime_cx);
+        // Taken up again, by the runtime that parked it and so on the same
+        // CPU, with this executor as its current one.
+        if waits_kick {
+            if let Some(executor) = get_current_runtime().current_executor.as_ref() {
+                executor.set_waits_kick(false);
+            }
+        }
     }
 }
 
@@ -4486,6 +4615,29 @@ mod weak_turn_tests {
         // A CPU that does not exist is nobody's turn.
         kick_weak_turn(usize::MAX);
         assert!(!take_weak_kick());
+    }
+
+    /// What lets a CPU sleep while a thread on it waits for a driver in
+    /// another process, and what takes the thread up again.
+    #[test]
+    fn an_idle_cpu_halts_only_when_every_parked_frame_waits_for_a_kick() {
+        use super::idle_weak_turn_due;
+        // No frame parked: nobody to give a turn to, whatever is pending.
+        assert!(!idle_weak_turn_due(0, 0, false, false));
+        assert!(!idle_weak_turn_due(0, 0, true, true));
+        // A frame that was preempted, or gave one turn away, can go on: an
+        // idle CPU is where it does, as before.
+        assert!(idle_weak_turn_due(1, 0, false, false));
+        assert!(idle_weak_turn_due(3, 2, false, false));
+        // Every frame waits for a kick and none has come: the turn would
+        // be a look that finds nothing, and the CPU halts instead.
+        assert!(!idle_weak_turn_due(1, 1, false, false));
+        assert!(!idle_weak_turn_due(4, 4, false, false));
+        // The kick is the turn, and so is having halted: the look at the
+        // deadline.
+        assert!(idle_weak_turn_due(1, 1, true, false));
+        assert!(idle_weak_turn_due(1, 1, false, true));
+        assert!(idle_weak_turn_due(4, 4, true, true));
     }
 
     /// A turn that frees a frame keeps the fast cadence; one that frees nothing
@@ -5482,6 +5634,79 @@ mod resched_tests {
         let found = with_halt_poll(1_000_000_000, || halt_poll(3, || false, || false));
         RESCUE_KICK[3].0.store(0, Ordering::SeqCst);
         assert!(found, "the poll sat out a second with a rescue pending");
+    }
+
+    /// The kick of a parked frame's CPU: stored for a CPU that is awake,
+    /// which looks at it, and an interrupt for one that halted.
+    #[test]
+    fn a_weak_kick_interrupts_a_halted_cpu_and_only_that() {
+        let _g = fresh();
+        let me = crate::arch::cpu_id() as usize;
+        let peer = if me == 3 { 2 } else { 3 };
+        WEAK_KICK[peer].0.store(0, Ordering::SeqCst);
+        let (_, ipis_before) = weak_halt_stats();
+        // Busy: it sees the kick at the head of its loop.
+        kick_weak_turn(peer);
+        assert!(weak_kick_before_halt(peer), "the kick was not stored");
+        assert_eq!(kicks(), 0, "an IPI for a CPU that is running");
+        // In the idle poll: the poll looks at the kick.
+        WEAK_KICK[peer].0.store(0, Ordering::SeqCst);
+        POLLING_CPUS.store(1 << peer, Ordering::SeqCst);
+        kick_weak_turn(peer);
+        assert!(weak_kick_before_halt(peer));
+        assert_eq!(kicks(), 0, "an IPI for a CPU polling before its halt");
+        POLLING_CPUS.store(0, Ordering::SeqCst);
+        // Halted: only an interrupt brings it out.
+        WEAK_KICK[peer].0.store(0, Ordering::SeqCst);
+        set_cpu_sleeping(peer, true);
+        kick_weak_turn(peer);
+        assert!(weak_kick_before_halt(peer));
+        assert_eq!(kicked(), 1 << peer, "a halted CPU slept through its kick");
+        assert_eq!(kicks(), 1);
+        assert_eq!(weak_halt_stats().1, ipis_before + 1);
+        set_cpu_sleeping(peer, false);
+        // From the CPU itself (an interrupt handler that ended its halt):
+        // it is awake already.
+        set_cpu_sleeping(me, true);
+        kick_weak_turn(me);
+        assert_eq!(kicks(), 1, "a CPU sent itself an IPI");
+        set_cpu_sleeping(me, false);
+        WEAK_KICK[me].0.store(0, Ordering::SeqCst);
+        WEAK_KICK[peer].0.store(0, Ordering::SeqCst);
+    }
+
+    /// The pairing a halt with a frame parked rests on: the kick is stored
+    /// and then the sleeping mask read, "sleeping" is published and then the
+    /// kick read. Raced many times, one side always sees the other -- a kick
+    /// neither seen before the halt nor sent as an interrupt is a thread
+    /// that waits for its answer until the next tick.
+    #[test]
+    fn a_kick_racing_the_halt_is_seen_or_sent() {
+        let _g = fresh();
+        let me = crate::arch::cpu_id() as usize;
+        let peer = if me == 3 { 2 } else { 3 };
+        for round in 0..2000 {
+            WEAK_KICK[peer].0.store(0, Ordering::SeqCst);
+            set_cpu_sleeping(peer, false);
+            KICK_COUNT.store(0, Ordering::SeqCst);
+            let start = std::sync::Barrier::new(2);
+            let seen = std::thread::scope(|s| {
+                let halter = s.spawn(|| {
+                    start.wait();
+                    set_cpu_sleeping(peer, true);
+                    weak_kick_before_halt(peer)
+                });
+                start.wait();
+                kick_weak_turn(peer);
+                halter.join().unwrap()
+            });
+            assert!(
+                seen || kicks() == 1,
+                "round {round}: the kick was neither seen before the halt nor sent to it"
+            );
+        }
+        set_cpu_sleeping(peer, false);
+        WEAK_KICK[peer].0.store(0, Ordering::SeqCst);
     }
 
     #[test]

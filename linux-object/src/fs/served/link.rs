@@ -17,7 +17,7 @@
 
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use kernel_hal::thread::SyncWait;
+use kernel_hal::thread::{KickSlot, SyncWait};
 use rcore_fs::vfs::FsError;
 use zircon_object::ipc::Fifo;
 use zircon_object::object::{KernelObject, KickOn, Signal};
@@ -60,6 +60,9 @@ pub(super) struct Link {
     status: [AtomicI64; SLOTS],
     ret_a: [AtomicU64; SLOTS],
     ret_b: [AtomicU32; SLOTS],
+    /// Where the thread that waits for each slot's answer is parked, for
+    /// the thread that reads the answer in its place ([`Link::pump`]).
+    parked: [KickSlot; SLOTS],
     /// The server closed its end, or the mount is gone: nothing will be
     /// answered again.
     dead: AtomicBool,
@@ -140,6 +143,21 @@ pub(super) fn now_ms() -> u64 {
 /// interrupts. Kernel tasks run with interrupts masked, and the interrupt
 /// that wakes the server -- its disk's -- needs somewhere to land.
 pub(crate) fn between_looks(wait: &mut SyncWait) {
+    interrupt_window();
+    wait.yield_now();
+}
+
+/// [`between_looks`] for the wait for an answer, whose arrival kicks this
+/// CPU (a `KickOn` on the FIFO, and the slot's [`KickSlot`]): with nothing
+/// else to run the CPU halts until then, where `between_looks` has it
+/// turn in the scheduler. The caller looks after both are armed and before
+/// each call (see [`SyncWait::wait_kick`]).
+pub(crate) fn until_kicked(wait: &mut SyncWait) {
+    interrupt_window();
+    wait.wait_kick();
+}
+
+fn interrupt_window() {
     use kernel_hal::interrupt::{intr_get, intr_off, intr_on};
     if !intr_get() {
         intr_on();
@@ -149,7 +167,6 @@ pub(crate) fn between_looks(wait: &mut SyncWait) {
         // with interrupts off does.
         kernel_hal::tlb_shootdown_pump();
     }
-    wait.yield_now();
 }
 
 impl Link {
@@ -164,6 +181,7 @@ impl Link {
             free: AtomicU32::new(((1u64 << slots) - 1) as u32),
             expect: [const { AtomicU32::new(0) }; SLOTS],
             state: [const { AtomicU8::new(PENDING) }; SLOTS],
+            parked: [const { KickSlot::new() }; SLOTS],
             status: [const { AtomicI64::new(0) }; SLOTS],
             ret_a: [const { AtomicU64::new(0) }; SLOTS],
             ret_b: [const { AtomicU32::new(0) }; SLOTS],
@@ -283,7 +301,10 @@ impl Link {
             self.status[slot].store(reply.status, Ordering::Relaxed);
             self.ret_a[slot].store(reply.a, Ordering::Relaxed);
             self.ret_b[slot].store(reply.b, Ordering::Relaxed);
-            self.state[slot].store(ANSWERED, Ordering::Release);
+            // SeqCst, and then whoever is parked for it: the thread this
+            // answers may not be the one that read it (see `KickSlot`).
+            self.state[slot].store(ANSWERED, Ordering::SeqCst);
+            self.parked[slot].kick();
         }
         n
     }
@@ -417,7 +438,15 @@ impl Link {
                 // What came before the callback was there raised nothing.
                 continue;
             }
-            between_looks(&mut away);
+            // Parked from here until kicked: by the FIFO when something
+            // comes, by whoever reads this answer when it is another thread.
+            // The CPU may halt meanwhile, so the answer is looked at once
+            // more with the slot saying where to kick.
+            self.parked[slot].park_here();
+            if self.state[slot].load(Ordering::SeqCst) != ANSWERED {
+                until_kicked(&mut away);
+            }
+            self.parked[slot].leave();
         }
         let status = self.status[slot].load(Ordering::Relaxed);
         if status < 0 {

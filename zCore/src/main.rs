@@ -432,6 +432,16 @@ fn primary_main(config: kernel_hal::KernelConfig) {
             executor::set_halt_poll_ns(us.saturating_mul(1000));
             klog_info!("Eclipse: idle poll before halting: {} us (HALTPOLL)", us);
         }
+        // A CPU halts while a thread on it waits for a server in another
+        // process (see `executor::sched_yield_until_kicked`): on by default;
+        // `SYNCHALT=0` has it give the thread a turn whenever it has nothing
+        // else to do, as it did, which keeps the CPU awake through the wait.
+        if kernel_hal::cmdline::is_off(&options.cmdline, "SYNCHALT") {
+            executor::set_weak_halt(false);
+            klog_info!(
+                "Eclipse: a CPU does not halt while a thread waits for a server (SYNCHALT=0)"
+            );
+        }
         // The wake-to-run latency probe (`/proc/perf/kernel`'s `wake latency`
         // line). Sampled one wake in sixteen, so it costs an external wake
         // nothing measurable, but it is still a diagnostic and a measurement
