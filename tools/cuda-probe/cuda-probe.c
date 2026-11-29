@@ -968,7 +968,9 @@ static int deep_gpu(CUdevice dev, int index, int sleeping)
          deep_shared(&g, dev) && deep_local(&g) && deep_atomics(&g) && deep_dp4a(&g) && deep_mma(&g, "mma_i8", "mma int8", 0) &&
          deep_mma(&g, "mma_f16", "mma f16", 1) && deep_graph(&g) && deep_latency(&g) &&
          (!sleeping || deep_sleeping(&g));
-    alarm(0);
+    // Freeing everything and destroying the context waits on the GPU too:
+    // watched like a check, so a teardown that never ends is named.
+    deep_begin("teardown");
     if (g.mod)
         d_mod_unload(g.mod);
     if (g.stream)
@@ -984,6 +986,7 @@ static int deep_gpu(CUdevice dev, int index, int sleeping)
     free(g.hc);
     free(g.want);
     d_ctx_destroy(ctx);
+    alarm(0);
     return ok;
 }
 
