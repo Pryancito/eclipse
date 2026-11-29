@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use udrivers::served::{Msg, Node, SLOT_LEN};
 use zcore_drivers::scheme::drm_remote::{self, EINVAL};
-use zcore_drivers::scheme::DrmScheme;
+use zcore_drivers::scheme::{times, DrmScheme};
 
 /// Serve `card` until the kernel lets go of it. Only returns then, with
 /// why; `Err` when it could not be served at all.
@@ -107,7 +107,11 @@ fn reply(card: &dyn DrmScheme, node: &Node, req: &Msg) -> Msg {
     let slot = node.slot_of(req);
     let carried = (req.len as usize).min(SLOT_LEN);
     let mut out = Vec::new();
+    // `/proc/gpulink`'s `drv exec` rows: where an EXEC's time goes.
+    let exec = req.op == drm_remote::op::IOCTL && req.a as u32 == check::EXEC;
+    let start = times::now();
     let result = drm_remote::answer(card, req.op, req.a, req.b, &slot[..carried], &mut out);
+    let answered = times::now();
     let mut reply = Msg {
         op: req.op,
         reqid: req.reqid,
@@ -116,6 +120,11 @@ fn reply(card: &dyn DrmScheme, node: &Node, req: &Msg) -> Msg {
         fh: drm_remote::Flags::of(card).0 as u32,
         ..Msg::default()
     };
+    if exec {
+        times::note(times::EXEC_ANSWER, start);
+        times::note(times::EXEC_FLAGS, answered);
+        times::send_due();
+    }
     match result {
         Ok(word) if out.len() <= SLOT_LEN => {
             slot[..out.len()].copy_from_slice(&out);
