@@ -155,6 +155,13 @@ pub trait VMObjectTrait: Sync + Send {
         false
     }
 
+    /// `is_file_backed() || is_borrower()`, asked once: the page-fault path
+    /// wants exactly this, and an object that keeps both under one lock can
+    /// answer it with one acquisition instead of two.
+    fn is_file_backed_or_borrower(&self) -> bool {
+        self.is_file_backed() || self.is_borrower()
+    }
+
     /// Mark the object as shared between address spaces (Linux `MAP_SHARED`
     /// anonymous memory across `fork`, or a file/memfd page cache): a read
     /// fault must then commit a real page, because a PTE to the global zero
@@ -902,6 +909,12 @@ impl VmObject {
     /// private snapshot of one).
     pub fn is_file_backed(&self) -> bool {
         self.trait_.is_file_backed()
+    }
+
+    /// `is_file_backed() || is_borrower()`, in one question (see
+    /// [`VMObjectTrait::is_file_backed_or_borrower`]).
+    pub fn is_file_backed_or_borrower(&self) -> bool {
+        self.trait_.is_file_backed_or_borrower()
     }
 
     /// See [`VMObjectTrait::register_borrower_mapping`].

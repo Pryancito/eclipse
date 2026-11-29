@@ -661,8 +661,9 @@ impl<L: PageTableLevel, PTE: GenericPTE> GenericPageTable for PageTableImpl<L, P
     /// `mm/memory.c`, and the reason a terabyte of untouched reservation costs
     /// a few hundred entry reads to tear down instead of 268 million.
     ///
-    /// A present entry answers one page: the caller is then not in a hole, and
-    /// its own per-page work is what has to happen anyway.
+    /// Inside a leaf table the answer runs to the next entry in use, the
+    /// table's end, or 16 pages, whichever comes first. An entry in use answers one page: the caller is then not
+    /// in a hole, and its own per-page work is what has to happen anyway.
     fn unmapped_span(&self, vaddr: VirtAddr) -> usize {
         /// Bytes covered by one entry at each level. Mirrors `p*_index`, which
         /// shifts by 12 + 27 / 12 + 18 / 12 + 9.
@@ -700,10 +701,26 @@ impl<L: PageTableLevel, PTE: GenericPTE> GenericPageTable for PageTableImpl<L, P
         if p2e.is_leaf() {
             return PageSize::Size4K as usize;
         }
-        match next_table_mut::<PTE>(p2e) {
-            Ok(_) => PageSize::Size4K as usize,
-            Err(_) => to_block_end(P2_SPAN),
+        let p1 = match next_table_mut::<PTE>(p2e) {
+            Ok(t) => t,
+            Err(_) => return to_block_end(P2_SPAN),
+        };
+        // The leaf table exists: count the unused entries from `vaddr` on, up
+        // to the next used one or the table's end. A 32 KiB munmap of a fresh
+        // mapping that was touched once would otherwise walk the three upper
+        // levels again for each of its seven empty pages. Capped: the caller
+        // clamps to its own range, which is usually a few pages, and scanning
+        // hundreds of empty entries for it measured slower than the walks.
+        const SCAN_MAX: usize = 16;
+        let n = p1[p1_index(vaddr)..]
+            .iter()
+            .take(SCAN_MAX)
+            .take_while(|e| e.is_unused())
+            .count();
+        if n == 0 {
+            return PageSize::Size4K as usize;
         }
+        n * PageSize::Size4K as usize - (vaddr & (PageSize::Size4K as usize - 1))
     }
 
     fn unmap_no_shootdown(&mut self, vaddr: VirtAddr) -> PagingResult<(PhysAddr, PageSize)> {
@@ -2252,8 +2269,11 @@ mod walker_tests {
         let vaddr = 0x3600_0000_0000;
         pt.map(Page::new_aligned(vaddr, PageSize::Size4K), 0x1000, rw())
             .unwrap();
-        // The page's own 2 MiB block has a leaf table: one page at a time.
-        assert_eq!(pt.unmapped_span(vaddr + K), K);
+        // The page's own 2 MiB block has a leaf table: the empty entries after
+        // the page are skipped up to the table's end, the page itself is one.
+        assert_eq!(pt.unmapped_span(vaddr), K);
+        assert_eq!(pt.unmapped_span(vaddr + K), 16 * K);
+        assert_eq!(pt.unmapped_span(vaddr + M - 3 * K), 3 * K);
         // The next 2 MiB block has no leaf table: skip to its end.
         assert_eq!(pt.unmapped_span(vaddr + M), M);
         assert_eq!(pt.unmapped_span(vaddr + M + K), M - K);
@@ -2261,6 +2281,12 @@ mod walker_tests {
         assert_eq!(pt.unmapped_span(vaddr + G), G);
         // A whole different 512 GiB block is still absent at the top.
         assert_eq!(pt.unmapped_span(vaddr + P3 * 512), 1 << (12 + 27));
+        // A second page in the same leaf table: the skip stops AT it.
+        pt.map(Page::new_aligned(vaddr + 4 * K, PageSize::Size4K), 0x2000, rw())
+            .unwrap();
+        assert_eq!(pt.unmapped_span(vaddr + K), 3 * K);
+        assert_eq!(pt.unmapped_span(vaddr + 4 * K), K);
+        assert_eq!(pt.unmapped_span(vaddr + 5 * K), 16 * K);
     }
 
     /// The span is only an optimisation, so the range walk must come out the

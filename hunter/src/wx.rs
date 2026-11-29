@@ -151,21 +151,25 @@ pub fn clear_region(pid: u64, addr: usize, len: usize) {
             return; // cannot subtract from an imprecise saturated set
         }
         pr.touch = next_touch();
-        let mut out = Vec::with_capacity(pr.intervals.len());
-        for &iv in pr.intervals.iter() {
-            if !ranges_overlap(iv, q) {
-                out.push(iv);
-                continue;
-            }
-            // Keep the non-overlapping head/tail slivers.
-            if iv.0 < q.0 {
-                out.push((iv.0, q.0));
-            }
-            if iv.1 > q.1 {
-                out.push((q.1, iv.1));
-            }
+        // In place, on the one run the unmap touches: the list is sorted and
+        // disjoint, so the intervals overlapping `q` are contiguous, and only
+        // the first can leave a head sliver and only the last a tail one.
+        // This used to copy the whole list into a fresh `Vec` on every
+        // `munmap` of every process -- an allocation and a walk of every
+        // interval to take out the one that went away.
+        let lo = pr.intervals.partition_point(|iv| iv.1 <= q.0);
+        let mut hi = lo;
+        while hi < pr.intervals.len() && ranges_overlap(pr.intervals[hi], q) {
+            hi += 1;
         }
-        pr.intervals = out;
+        if lo == hi {
+            return;
+        }
+        let first = pr.intervals[lo];
+        let last = pr.intervals[hi - 1];
+        let head = (first.0 < q.0).then_some((first.0, q.0));
+        let tail = (last.1 > q.1).then_some((q.1, last.1));
+        pr.intervals.splice(lo..hi, head.into_iter().chain(tail));
         if pr.intervals.len() > MAX_REGIONS {
             // The same cliff `record_writable` has, for the same reason:
             // subtracting can grow this list too, because an unmap through the
