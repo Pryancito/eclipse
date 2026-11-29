@@ -394,16 +394,28 @@ impl Syscall<'_> {
 /// Write back and drop from the caches every committed page that
 /// `[offset, offset + len)` touches. A page not committed has nothing in
 /// them to lose.
+///
+/// Only the committed pages are visited, many at a time
+/// (`committed_paddrs`): a page at a time over the whole range cost a
+/// lock and a lookup for each of the pages of a VMO of gigabytes almost
+/// none of which are committed, and `VmoTestCase.CacheOpLargeVmo` ran out
+/// of time doing that.
 fn flush_committed(vmo: &VmObject, offset: usize, len: usize) {
     if len == 0 {
         return;
     }
-    let first = offset / PAGE_SIZE;
+    let mut at = offset / PAGE_SIZE;
     let end = (offset + len).div_ceil(PAGE_SIZE);
-    for page in first..end {
-        if let Some(paddr) = vmo.committed_paddr(page) {
+    let mut pages = [(0, 0); 64];
+    while at < end {
+        let (n, next) = vmo.committed_paddrs(at, end, &mut pages);
+        for &(_, paddr) in &pages[..n] {
             kernel_hal::mem::frame_flush(paddr);
         }
+        if next <= at {
+            break;
+        }
+        at = next;
     }
 }
 

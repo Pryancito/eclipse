@@ -426,6 +426,44 @@ fn stream_writev_answers_what_it_wrote_when_the_vmo_fills_mid_vector() {
     });
 }
 
+/// A cache operation over a VMO of 64 GiB with one page committed is one
+/// page's work, not sixteen million lookups: `VmoTestCase.CacheOpLargeVmo`
+/// ran out of time when every page of the range was looked at in turn.
+#[test]
+fn a_cache_operation_visits_only_the_committed_pages() {
+    with_test_thread(|ct| {
+        let sc = Syscall {
+            thread: &ct,
+            thread_fn: finish_thread,
+        };
+        const PAGES: usize = 1 << 24;
+        let object = VmObject::new_paged(PAGES);
+        object.commit(PAGES / 2 * PAGE_SIZE, PAGE_SIZE).unwrap();
+        let vmo = ct
+            .proc()
+            .add_handle(Handle::new(object, Rights::DEFAULT_VMO));
+        const CACHE_CLEAN_INVALIDATE: u32 = 9;
+        let since = std::time::Instant::now();
+        for _ in 0..4 {
+            sc.sys_vmo_op_range(
+                vmo,
+                CACHE_CLEAN_INVALIDATE,
+                0,
+                PAGES * PAGE_SIZE,
+                0.into(),
+                0,
+            )
+            .unwrap();
+        }
+        assert!(
+            since.elapsed() < std::time::Duration::from_millis(200),
+            "four cache operations over 64 GiB took {:?}",
+            since.elapsed()
+        );
+        Box::pin(async move { drop(ct) })
+    });
+}
+
 /// Four things userspace could ask for and get a kernel panic, or an `OK`
 /// with nothing behind it, instead of an error: a cache operation or a lock
 /// in `zx_vmo_op_range` (`unimplemented!()`), an option `zx_job_set_critical`
