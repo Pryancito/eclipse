@@ -1581,7 +1581,11 @@ fn driver_services(services: &mut BTreeMap<String, Service>) {
         .or_else(|_| fs::read_to_string("/proc/udrivers"))
         .unwrap_or_default();
     let devices = drivers::parse_devices(&listed);
-    for (name, text, said) in drivers::services(&manifests, &devices) {
+    let mut made: Vec<(String, Vec<String>)> = manifests
+        .iter()
+        .map(|m| (m.name.clone(), Vec::new()))
+        .collect();
+    for (name, text, said, manifest) in drivers::services(&manifests, &devices) {
         if services.contains_key(&name) {
             log(&format!(
                 "warning: drivers: a service is already called {name}"
@@ -1590,8 +1594,15 @@ fn driver_services(services: &mut BTreeMap<String, Service>) {
         }
         if let Some(svc) = parse_service(&name, &text) {
             log(&said);
+            if let Some((_, names)) = made.iter_mut().find(|(m, _)| *m == manifest) {
+                names.push(name.clone());
+            }
             services.insert(name, svc);
         }
+    }
+    // `after = nvme`: after every service the `nvme` manifest made.
+    for svc in services.values_mut() {
+        svc.after = drivers::expand_after(&svc.after, &made);
     }
 }
 

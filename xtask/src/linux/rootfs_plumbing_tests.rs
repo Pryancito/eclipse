@@ -659,7 +659,7 @@ fn every_boot_service_names_its_program_and_how_it_is_supervised() {
             "fs-mounts",
             "oneshot",
             "/usr/local/bin/eclipse-fs-mounts",
-            "ublk ublk2 ublk3 ublk4 unvme unvme2 uahci uahci2 mountd",
+            "virtio-blk nvme ahci mountd",
         ),
         ("gnet", "respawn", "/usr/local/bin/eclipse-unet genet", ""),
         (
@@ -721,15 +721,7 @@ fn every_boot_service_names_its_program_and_how_it_is_supervised() {
             "/usr/local/bin/eclipse-unet sunxi-gmac",
             "",
         ),
-        ("uahci", "respawn", "/usr/local/bin/eclipse-uahci 1", ""),
-        ("uahci2", "respawn", "/usr/local/bin/eclipse-uahci 2", ""),
-        ("ublk", "respawn", "/usr/local/bin/eclipse-ublk", ""),
-        ("ublk2", "respawn", "/usr/local/bin/eclipse-ublk 2", ""),
-        ("ublk3", "respawn", "/usr/local/bin/eclipse-ublk 3", ""),
-        ("ublk4", "respawn", "/usr/local/bin/eclipse-ublk 4", ""),
         ("unet", "respawn", "/usr/local/bin/eclipse-unet", ""),
-        ("unvme", "respawn", "/usr/local/bin/eclipse-unvme 1", ""),
-        ("unvme2", "respawn", "/usr/local/bin/eclipse-unvme 2", ""),
         (
             "xkbmap",
             "oneshot",
@@ -806,7 +798,14 @@ fn every_service_execs_a_wrapper_that_something_really_writes() {
 fn every_order_names_a_service_that_exists() {
     let rootfs = init_rootfs("after");
     let all = services(&rootfs);
-    let names: Vec<&str> = all.iter().map(|(n, _)| n.as_str()).collect();
+    let mut names: Vec<&str> = all.iter().map(|(n, _)| n.as_str()).collect();
+    // A driver manifest's name is every service init makes of it.
+    let manifests: Vec<String> = fs::read_dir(rootfs.join("etc/eclipse/drivers"))
+        .unwrap()
+        .flatten()
+        .filter_map(|e| Some(e.file_name().to_str()?.strip_suffix(".driver")?.to_string()))
+        .collect();
+    names.extend(manifests.iter().map(String::as_str));
     for (name, body) in &all {
         for dep in field(body, "after").unwrap_or_default().split_whitespace() {
             // `*` names no service on purpose: "after everything else".
@@ -953,10 +952,7 @@ fn only_the_drivers_are_gated_on_a_device_left_to_userspace() {
         .collect();
     assert_eq!(
         gated.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
-        [
-            "enet", "gnet", "knet", "mnet", "pnet", "snet", "uahci", "uahci2", "ublk", "ublk2",
-            "ublk3", "ublk4", "unet", "unvme", "unvme2"
-        ],
+        ["enet", "gnet", "knet", "mnet", "pnet", "snet", "unet"],
         "a boot service gated on `udriver=` does not run on an ordinary boot"
     );
     for (name, body) in &gated {
@@ -1046,44 +1042,9 @@ fn only_the_drivers_are_gated_on_a_device_left_to_userspace() {
         Some("/usr/local/bin/eclipse-unet sunxi-gmac")
     );
     let gated = &gated[1..];
-    // The NVMe and AHCI controllers named on the command line: one
-    // service each, the Nth of the kind.
-    let controller = |at: &[(String, String)], service: &str, kind: &str| {
-        for (n, (name, body)) in at.iter().enumerate() {
-            let nth = n + 1;
-            let (want, which) = if nth == 1 {
-                (service.to_string(), kind.to_string())
-            } else {
-                (format!("{service}{nth}"), format!("{kind}/{nth}"))
-            };
-            assert_eq!(name, &want);
-            assert_eq!(field(body, "udriver"), Some(which.as_str()));
-            assert_eq!(
-                field(body, "exec"),
-                Some(format!("/usr/local/bin/eclipse-{service} {nth}").as_str())
-            );
-            assert_eq!(field(body, "type"), Some("respawn"));
-        }
-    };
-    controller(&gated[0..2], "uahci", "ahci");
-    let gated = &gated[2..];
-    controller(&gated[5..7], "unvme", "nvme");
-    // A service for each further disk, the Nth of the kernel's list.
-    for (n, (name, body)) in gated[1..4].iter().enumerate() {
-        let nth = n + 2;
-        assert_eq!(name, &format!("ublk{nth}"));
-        assert_eq!(
-            field(body, "udriver"),
-            Some(format!("virtio-blk/{nth}").as_str())
-        );
-        assert_eq!(
-            field(body, "exec"),
-            Some(format!("/usr/local/bin/eclipse-ublk {nth}").as_str())
-        );
-    }
     let wrapper = |name: &str| fs::read_to_string(rootfs.join("usr/local/bin").join(name)).unwrap();
     // The card: the first one, by number.
-    assert_eq!(field(&gated[4].1, "udriver"), Some("virtio-net@0"));
+    assert_eq!(field(&gated[0].1, "udriver"), Some("virtio-net@0"));
     let unet = wrapper("eclipse-unet");
     assert!(
         unet.contains("exec /bin/eclipse-netstack 0"),
@@ -1096,28 +1057,32 @@ fn only_the_drivers_are_gated_on_a_device_left_to_userspace() {
         !unet.contains("zx-virtio-net"),
         "the card's wrapper runs the C tool again:\n{unet}"
     );
-    // The disk: any, by kind, and the wrapper takes the number from where
-    // the kernel took it.
-    assert_eq!(field(&gated[0].1, "udriver"), Some("virtio-blk"));
-    let ublk = wrapper("eclipse-ublk");
-    assert!(
-        ublk.contains("/proc/udrivers")
-            && ublk.contains("/proc/cmdline")
-            && ublk.contains("s/^virtio-blk@//p")
-            && ublk.contains("exec /bin/udrv-virtio-blk \"$n\""),
-        "the wrapper no longer runs the driver of the disk the kernel left:\n{ublk}"
-    );
-    assert!(
-        !ublk.contains("zx-virtio-blk"),
-        "the disk's wrapper runs the C tool again:\n{ublk}"
-    );
+    // The disks: a manifest per kind, each running the disk wrapper with
+    // the Rust driver, and never the C tool's.
+    for (kind, driver) in [
+        ("virtio-blk", "udrv-virtio-blk"),
+        ("nvme", "udrv-nvme"),
+        ("ahci", "udrv-ahci"),
+    ] {
+        let m =
+            fs::read_to_string(rootfs.join(format!("etc/eclipse/drivers/{kind}.driver"))).unwrap();
+        assert_eq!(
+            field(&m, "exec"),
+            Some(format!("/usr/local/bin/eclipse-udisk {{kind}} {{index}} /bin/{driver}").as_str())
+        );
+        assert_eq!(field(&m, "match"), Some(format!("kind {kind}").as_str()));
+    }
+    let udisk = wrapper("eclipse-udisk");
     // A missing driver is said, with where to look, and is not a spin: the
     // wrapper sleeps before it gives init its 127.
-    for (wrapper, driver) in [(&unet, "udrv-virtio-net"), (&ublk, "udrv-virtio-blk")] {
+    for (wrapper, check) in [
+        (&unet, "[ -x /bin/udrv-virtio-net ] ||"),
+        (&udisk, "[ -x \"$prog\" ] ||"),
+    ] {
         let missing = wrapper
             .lines()
-            .find(|l| l.contains(&format!("[ -x /bin/{driver} ] ||")))
-            .unwrap_or_else(|| panic!("no check for /bin/{driver}:\n{wrapper}"));
+            .find(|l| l.contains(check))
+            .unwrap_or_else(|| panic!("no check for its driver:\n{wrapper}"));
         assert!(
             missing.contains("is not in this image")
                 && missing.contains("sleep 5")
@@ -1135,78 +1100,6 @@ fn only_the_drivers_are_gated_on_a_device_left_to_userspace() {
         field(&network, "after"),
         Some("unet knet enet pnet gnet mnet snet")
     );
-}
-
-/// Which disk the disk's wrapper drives: the Nth virtio disk of the
-/// kernel's list, `/proc/udrivers` (N its argument, 1 without one), or of
-/// `udriver=` on the command line when the kernel has no list. The lines
-/// are the wrapper's own, run here on files of this test's.
-#[test]
-fn the_disk_wrapper_reads_its_number_off_the_kernels_list() {
-    let rootfs = init_rootfs("ublk-number");
-    let wrapper = fs::read_to_string(rootfs.join("usr/local/bin/eclipse-ublk")).unwrap();
-    let from = wrapper
-        .lines()
-        .position(|l| l.starts_with("nth="))
-        .expect("no `nth=` line in the wrapper");
-    let to = wrapper
-        .lines()
-        .position(|l| l.starts_with("n=$("))
-        .expect("no `n=$(...)` line in the wrapper");
-    let lines: Vec<&str> = wrapper.lines().collect();
-    let pick = lines[from..=to].join("\n");
-    let dir = scratch("ublk-number-run");
-    let number = |list: Option<&str>, cmdline: &str, nth: &str| {
-        let cmdfile = dir.join("cmdline");
-        fs::write(&cmdfile, format!("{cmdline}\n")).unwrap();
-        let listfile = dir.join("udrivers");
-        let _ = fs::remove_file(&listfile);
-        if let Some(list) = list {
-            fs::write(&listfile, list).unwrap();
-        }
-        let script = format!(
-            "{}\nprintf %s \"$n\"",
-            pick.replace("/proc/cmdline", &format!("'{}'", cmdfile.display()))
-                .replace("/proc/udrivers", &format!("'{}'", listfile.display()))
-        );
-        let out = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(script)
-            .arg("sh")
-            .args((!nth.is_empty()).then_some(nth))
-            .output()
-            .unwrap();
-        String::from_utf8(out.stdout).unwrap()
-    };
-    // The kernel's list: what it left, named or not.
-    let left = "virtio-blk@1\nvirtio-net@0\nvirtio-blk@2\n";
-    assert_eq!(number(Some(left), "LOG=warn", ""), "1");
-    assert_eq!(number(Some(left), "LOG=warn", "1"), "1");
-    assert_eq!(number(Some(left), "LOG=warn", "2"), "2");
-    assert_eq!(number(Some(left), "LOG=warn", "3"), "");
-    assert_eq!(
-        number(Some("virtio-net@0\n"), "udriver=virtio-blk@1", ""),
-        ""
-    );
-    // No list: the command line.
-    assert_eq!(
-        number(None, "LOG=warn:udriver=virtio-blk@1:desktop=labwc", ""),
-        "1"
-    );
-    assert_eq!(
-        number(None, "LOG=warn:udriver=virtio-net@0,virtio-blk@2", ""),
-        "2"
-    );
-    assert_eq!(
-        number(None, "LOG=warn udriver=virtio-blk@0,virtio-blk@3", ""),
-        "0"
-    );
-    assert_eq!(
-        number(None, "LOG=warn udriver=virtio-blk@0,virtio-blk@3", "2"),
-        "3"
-    );
-    assert_eq!(number(None, "LOG=warn:udriver=virtio-net@0", ""), "");
-    assert_eq!(number(None, "LOG=warn:noudriver=virtio-blk@4", ""), "");
 }
 
 /// The first card left to userspace goes to the network stack that runs as
@@ -3274,47 +3167,49 @@ fn a_kept_rootfs_loses_silversurfer() {
 }
 
 /// The driver of the second disk device of a kind serves its disks after
-/// the first one's (`disk_order_gate`): otherwise which `/dev/sdX` a disk
-/// got changed from one boot to the next. Each disk wrapper has the gate
-/// and hands its driver the file the next one waits on; and the gate's own
-/// lines, run here, wait for the previous driver's byte and only for it.
+/// the first one's (`UDISK_WRAPPER`): otherwise which `/dev/sdX` a disk
+/// got changed from one boot to the next. The wrapper, run here with a list
+/// of its own and a driver that only says what it was given, waits for the
+/// byte of the driver of the device listed before its own, and only for it.
 #[test]
 fn the_disk_drivers_serve_their_disks_in_the_kernels_order() {
     let rootfs = init_rootfs("disk-order");
-    for (service, driver) in [
-        ("ublk", "udrv-virtio-blk"),
-        ("unvme", "udrv-nvme"),
-        ("uahci", "udrv-ahci"),
-    ] {
-        let wrapper =
-            fs::read_to_string(rootfs.join(format!("usr/local/bin/eclipse-{service}"))).unwrap();
-        assert!(
-            wrapper.contains(&format!("ready=/run/eclipse-{service}.$nth.ready"))
-                && wrapper.contains(&format!("exec /bin/{driver} \"$n\" 3 3>>\"$ready\"")),
-            "{service}: no order gate:\n{wrapper}"
-        );
-        // The gate comes before the driver starts.
-        let gate = wrapper.find("ready=").unwrap();
-        let exec = wrapper.find(&format!("exec /bin/{driver}")).unwrap();
-        assert!(gate < exec, "{service}:\n{wrapper}");
-    }
-    let wrapper = fs::read_to_string(rootfs.join("usr/local/bin/eclipse-uahci")).unwrap();
-    let lines: Vec<&str> = wrapper.lines().collect();
-    let from = lines.iter().position(|l| l.starts_with("ready=")).unwrap();
-    let to = from + lines[from..].iter().position(|l| *l == "fi").unwrap();
+    let wrapper = fs::read_to_string(rootfs.join("usr/local/bin/eclipse-udisk")).unwrap();
     // `scratch` names its directory after the thread (`ThreadId(N)`), and
-    // the gate's paths are unquoted words: a directory of its own.
+    // the wrapper's paths are unquoted words: a directory of its own.
     let dir = std::env::temp_dir().join(format!("eclipse-disk-order-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    let gate = lines[from..=to]
-        .join("\n")
-        .replace("/run/", &format!("{}/", dir.display()));
-    let run = |nth: u32| {
+    fs::create_dir_all(dir.join("run")).unwrap();
+    // The kernel kept `ahci@0` (a root's controller): the first left is 1.
+    fs::write(
+        dir.join("udrivers"),
+        "ahci@1\nvirtio-net@0\nahci@3\nahci@4\n",
+    )
+    .unwrap();
+    let driver = dir.join("driver");
+    fs::write(&driver, "#!/bin/sh\necho \"$@\"\n").unwrap();
+    std::process::Command::new("chmod")
+        .arg("+x")
+        .arg(&driver)
+        .status()
+        .unwrap();
+    let script = dir.join("udisk");
+    fs::write(
+        &script,
+        wrapper
+            .replace(
+                "/proc/udrivers",
+                &dir.join("udrivers").display().to_string(),
+            )
+            .replace("/run/", &format!("{}/", dir.join("run").display())),
+    )
+    .unwrap();
+    let run = |n: u32| {
         let started = std::time::Instant::now();
         let out = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(format!("nth={nth}\n{gate}\necho \"$ready\""))
+            .arg(&script)
+            .args(["ahci", &n.to_string()])
+            .arg(&driver)
             .output()
             .unwrap();
         assert!(
@@ -3324,27 +3219,29 @@ fn the_disk_drivers_serve_their_disks_in_the_kernels_order() {
         );
         (String::from_utf8(out.stdout).unwrap(), started.elapsed())
     };
-    // The first does not wait, and is told where its byte goes.
-    let (ready, took) = run(1);
-    assert_eq!(
-        ready.trim(),
-        format!("{}/eclipse-uahci.1.ready", dir.display())
-    );
+    // The first does not wait, and its driver is told its number and where
+    // its byte goes.
+    let (said, took) = run(1);
+    assert_eq!(said.trim(), "1 3");
     assert!(took < std::time::Duration::from_secs(2), "{took:?}");
-    // The second goes as soon as the first has said its disks are served.
-    fs::write(dir.join("eclipse-uahci.1.ready"), "u").unwrap();
-    let (_, took) = run(2);
+    assert!(dir.join("run/eclipse-udisk.ahci@1.ready").exists());
+    // The second (ahci@3, not ahci@2) goes as soon as the first has said
+    // its disks are served.
+    fs::write(dir.join("run/eclipse-udisk.ahci@1.ready"), "u").unwrap();
+    let (said, took) = run(3);
+    assert_eq!(said.trim(), "3 3");
     assert!(took < std::time::Duration::from_secs(2), "{took:?}");
-    // An empty file is a driver that has not said it yet: the gate waits
-    // (here, for a byte written while it does).
-    fs::write(dir.join("eclipse-uahci.2.ready"), "").unwrap();
-    let late = dir.join("eclipse-uahci.2.ready");
+    // An empty file is a driver that has not said it yet: the wrapper
+    // waits (here, for a byte written while it does).
+    let late = dir.join("run/eclipse-udisk.ahci@3.ready");
+    fs::write(&late, "").unwrap();
     let writer = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(700));
         fs::write(late, "u").unwrap();
     });
-    let (_, took) = run(3);
+    let (_, took) = run(4);
     writer.join().unwrap();
     assert!(took >= std::time::Duration::from_millis(600), "{took:?}");
     assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    let _ = fs::remove_dir_all(&dir);
 }

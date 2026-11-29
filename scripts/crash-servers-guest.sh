@@ -54,6 +54,11 @@ pid_of() { field "$1" 4; }
 # by_device DEVICE: the service that drives DEVICE (column 9), for drivers
 # init names after where their device sits (`hda-00:04.0`).
 by_device() { awk -F'\t' -v d="$1" '$9==d{print $1; exit}' $S; }
+# of_kind KIND: the service of the first device of KIND (`nvme` -> the
+# one with nvme@N in column 9).
+of_kind() { awk -F'\t' -v k="$1@" 'index($9, k) == 1 {print $1; exit}' $S; }
+# The disk check families and the kind of their device.
+kind_of() { case $1 in ublk) echo virtio-blk ;; unvme) echo nvme ;; uahci) echo ahci ;; esac; }
 running() { [ "$(field "$1" 3)" = running ]; }
 now() { cut -d. -f1 /proc/uptime; }
 
@@ -111,14 +116,14 @@ part_of() {
 }
 
 disk_checks() {
-    svc=$1
-    running "$svc" || { wanted "disk.$svc" && echo "SKIP disk.$svc: $svc is not running"; return; }
-    part=$(part_of "$svc") || { echo "SKIP disk.$svc: no scratch vfat on its disk"; return; }
-    m=/mnt/crash.$svc; mkdir -p $m
-    mount -t vfat "$part" $m || { report "disk.$svc.death" "cannot mount $part"; return; }
+    fam=$1; svc=$(of_kind "$(kind_of "$fam")")
+    [ -n "$svc" ] && running "$svc" || { wanted "disk.$fam" && echo "SKIP disk.$fam: no driver of $(kind_of "$fam") is running"; return; }
+    part=$(part_of "$fam") || { echo "SKIP disk.$fam: no scratch vfat on its disk"; return; }
+    m=/mnt/crash.$fam; mkdir -p $m
+    mount -t vfat "$part" $m || { report "disk.$fam.death" "cannot mount $part"; return; }
     want=$(md5sum < $m/pattern.bin)
 
-    if wanted "disk.$svc.death"; then
+    if wanted "disk.$fam.death"; then
         # Copies of a file and a read of the whole disk, with the driver
         # killed under them.
         ( i=0; while [ $i -lt 10 ]; do cp $m/pattern.bin /tmp/crash.copy; md5sum < /tmp/crash.copy; i=$((i+1)); done > /tmp/crash.sums 2>&1 ) &
@@ -130,37 +135,37 @@ disk_checks() {
         p=$(pid_of "$svc"); kill -9 "$p"
         new=$(back "$svc" "$p") || new=
         if ! done_within $copies 60 || ! done_within $reader 60; then
-            report "disk.$svc.death" "a client is still waiting a minute after the driver died"
+            report "disk.$fam.death" "a client is still waiting a minute after the driver died"
         elif [ -z "$new" ]; then
-            report "disk.$svc.death" "init did not start $svc again"
+            report "disk.$fam.death" "init did not start $svc again"
         elif grep -q -v "$want" /tmp/crash.sums || [ "$(wc -l < /tmp/crash.sums)" != 10 ]; then
-            report "disk.$svc.death" "a copy came out wrong: $(sort /tmp/crash.sums | uniq -c | tr '\n' ' ')"
+            report "disk.$fam.death" "a copy came out wrong: $(sort /tmp/crash.sums | uniq -c | tr '\n' ' ')"
         elif ! grep -q rc=0 /tmp/crash.dd; then
-            report "disk.$svc.death" "the read of the disk failed: $(tr '\n' ' ' < /tmp/crash.dd)"
+            report "disk.$fam.death" "the read of the disk failed: $(tr '\n' ' ' < /tmp/crash.dd)"
         else
-            report "disk.$svc.death" ok
+            report "disk.$fam.death" ok
         fi
     fi
 
-    if wanted "disk.$svc.frozen"; then
+    if wanted "disk.$fam.frozen"; then
         # Remounted, so that the read goes to the disk.
         umount $m; mount -t vfat "$part" $m
         p=$(pid_of "$svc"); kill -STOP "$p"; t0=$(now)
         ( md5sum < $m/pattern.bin > /tmp/crash.frozen 2>&1 ) &
         client=$!
         if ! done_within $client 60; then
-            report "disk.$svc.frozen" "the read is still waiting a minute after the driver froze"
+            report "disk.$fam.frozen" "the read is still waiting a minute after the driver froze"
         elif ! grep -q "$want" /tmp/crash.frozen; then
-            report "disk.$svc.frozen" "the read came out wrong: $(cat /tmp/crash.frozen)"
+            report "disk.$fam.frozen" "the read came out wrong: $(cat /tmp/crash.frozen)"
         elif [ "$(pid_of "$svc")" = "$p" ]; then
-            report "disk.$svc.frozen" "the frozen driver is still the disk's"
+            report "disk.$fam.frozen" "the frozen driver is still the disk's"
         else
             echo "     | read through a frozen $svc in $(( $(now) - t0 )) s"
-            report "disk.$svc.frozen" ok
+            report "disk.$fam.frozen" ok
         fi
         kill -CONT "$p" 2>/dev/null
         back "$svc" "$p" > /dev/null
-        wanted "disk.$svc.frozen.cause" && said_hung "$svc" "disk.$svc.frozen.cause"
+        wanted "disk.$fam.frozen.cause" && said_hung "$svc" "disk.$fam.frozen.cause"
     fi
     umount $m 2>/dev/null
 }

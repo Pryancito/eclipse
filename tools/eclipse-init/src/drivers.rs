@@ -35,7 +35,7 @@
 //! to one driver only: the one whose rule says most of it (a whole PCI
 //! identity, then a vendor, then a class, then a kind), the first by name
 //! between equals. `exec` and `log` take `{index}` (the `N` of `hda@N`),
-//! `{device}` (`hda@1`), `{place}` (`pci:0000:01:00.1`) and `{name}` (the
+//! `{kind}` (`hda`), `{device}` (`hda@1`), `{place}` (`pci:0000:01:00.1`) and `{name}` (the
 //! service's). Every other key is a service file's (`after`, `log`,
 //! `oom_score_adj`, `wait_path`...), the same for every device.
 //!
@@ -335,6 +335,7 @@ pub(crate) fn assign<'a>(
 pub(crate) fn service_text(m: &Manifest, dev: &Device, name: &str) -> String {
     let fill = |s: &str| {
         s.replace("{index}", &dev.index)
+            .replace("{kind}", &dev.kind)
             .replace("{device}", &dev.name)
             .replace("{place}", &dev.place)
             .replace("{name}", name)
@@ -358,7 +359,7 @@ pub(crate) fn service_text(m: &Manifest, dev: &Device, name: &str) -> String {
 pub(crate) fn services(
     manifests: &[Manifest],
     devices: &[Device],
-) -> Vec<(String, String, String)> {
+) -> Vec<(String, String, String, String)> {
     let mut out = Vec::new();
     let mut done_one: Vec<&str> = Vec::new();
     let assigned = assign(manifests, devices);
@@ -374,12 +375,31 @@ pub(crate) fn services(
                 .map(|(_, d)| d.name.as_str())
                 .collect();
             let said = format!("{}: drives {}", m.name, all.join(" "));
-            out.push((m.name.clone(), service_text(m, dev, &m.name), said));
+            out.push((
+                m.name.clone(),
+                service_text(m, dev, &m.name),
+                said,
+                m.name.clone(),
+            ));
         } else {
             let name = instance_name(&m.name, dev);
             let said = format!("{name}: {} drives {} ({})", m.name, dev.name, dev.place);
             let text = service_text(m, dev, &name);
-            out.push((name, text, said));
+            out.push((name, text, said, m.name.clone()));
+        }
+    }
+    out
+}
+
+/// `after =` names a manifest to mean every service it made: `fs-mounts`
+/// waits for `nvme` and gets `nvme-03:00.0` and `nvme-04:00.0`. `made` is
+/// each manifest's name with the names of its services.
+pub(crate) fn expand_after(after: &[String], made: &[(String, Vec<String>)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for name in after {
+        match made.iter().find(|(m, _)| m == name) {
+            Some((_, names)) => out.extend(names.iter().cloned()),
+            None => out.push(name.clone()),
         }
     }
     out
@@ -566,13 +586,29 @@ mod tests {
             "i8042@0\tports:0x60\ni8042-aux@0\tports:0x60\nhda@0\tpci:0000:00:04.0\n",
         );
         let got = services(&[hda, ps2], &devs);
-        let names: Vec<_> = got.iter().map(|(n, _, _)| n.as_str()).collect();
+        let names: Vec<_> = got.iter().map(|(n, _, _, _)| n.as_str()).collect();
         assert_eq!(names, ["ps2", "hda-00:04.0"]);
         assert_eq!(
             got[0].1,
             "exec = /bin/udrv-ps2\ntype = respawn\nudriver = i8042@0\n"
         );
         assert_eq!(got[0].2, "ps2: drives i8042@0 i8042-aux@0");
+    }
+
+    #[test]
+    fn after_a_manifest_is_after_every_service_it_made() {
+        let made = vec![
+            (
+                "nvme".to_string(),
+                vec!["nvme-03:00.0".to_string(), "nvme-04:00.0".to_string()],
+            ),
+            ("ahci".to_string(), vec![]),
+        ];
+        let after: Vec<String> = ["nvme", "ahci", "mountd"].map(String::from).to_vec();
+        assert_eq!(
+            expand_after(&after, &made),
+            ["nvme-03:00.0", "nvme-04:00.0", "mountd"]
+        );
     }
 
     #[test]

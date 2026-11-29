@@ -131,9 +131,10 @@ const FATFS: [&str; 3] = ["eclipse-fatfs", "eclipse-fs-bench", "eclipse-mountd"]
 const FATFS_USES: [&str; 1] = ["tools/eclipse-udrivers/src"];
 /// How many virtio disks get a driver service of their own (`ublk`,
 /// `ublk2`, ...): the ones the kernel leaves beyond these have none.
-/// The lines of a disk driver's wrapper that make its disks' names the same
-/// on every boot: the driver of the Nth device waits for the one of the
-/// N-1th to have served its disks before it serves its own.
+/// What runs a disk's driver: `eclipse-udisk KIND N PROGRAM` runs
+/// `PROGRAM N 3` for the device `KIND@N`, after the driver of the device of
+/// that kind listed before it has served its disks, so that their names
+/// are the same on every boot.
 ///
 /// The kernel names a served disk by when it arrives (`/dev/sda` is the
 /// first SATA disk any driver hands it), and the drivers of two devices of
@@ -142,26 +143,35 @@ const FATFS_USES: [&str; 1] = ["tools/eclipse-udrivers/src"];
 /// was the data disk on one boot and the ESP on the next (measured in QEMU,
 /// two `ich9-ahci`: three boots of four). Linux names them in PCI order.
 ///
-/// Each driver writes a byte to its `REPORT_FD` once its disks are the
-/// kernel's; the wrapper points that at `/run/eclipse-SERVICE.N.ready`, and
-/// the next one waits for the file to have that byte, ten seconds at most so
+/// Each driver writes a byte to its `REPORT_FD` (3) once its disks are the
+/// kernel's; this points that at `/run/eclipse-udisk.KIND@N.ready`, and the
+/// next one waits for the file to have that byte, ten seconds at most so
 /// that a driver that never reports (a device that fails) costs a boot ten
 /// seconds and not its disks. `/run` is emptied at every boot, and a driver
 /// started again finds the byte of its first start: a disk keeps its node.
-fn disk_order_gate(service: &str) -> String {
-    format!(
-        "# The Nth driver serves its disks after the N-1th: the same names\n\
-         # on every boot (see disk_order_gate in xtask/src/linux/udriver.rs).\n\
-         ready=/run/eclipse-{service}.$nth.ready\n\
-         if [ \"$nth\" -gt 1 ]; then\n\
-         \x20   i=0\n\
-         \x20   while [ ! -s \"/run/eclipse-{service}.$((nth - 1)).ready\" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done\n\
-         fi\n"
-    )
-}
+/// The device before is the one before in `/proc/udrivers`, not `N - 1`:
+/// the kernel may keep one of the kind (the root's NVMe) for itself.
+const UDISK_WRAPPER: &str = "#!/bin/sh\n\
+# Eclipse OS: the userspace driver of a disk device the kernel left\n\
+# alone, in the foreground for eclipse-init, which starts it again if it\n\
+# dies (see /etc/eclipse/drivers). The kernel keeps the disks meanwhile,\n\
+# with what is mounted on them. Usage: eclipse-udisk KIND N PROGRAM.\n\
+kind=$1 n=$2 prog=$3\n\
+[ -x \"$prog\" ] || { echo \"eclipse-udisk: $prog is not in this image (its build failed: see the image log)\" >&2; sleep 5; exit 127; }\n\
+# The Nth driver serves its disks after the one of the device before it:\n\
+# the same names on every boot (see UDISK_WRAPPER in xtask/src/linux/udriver.rs).\n\
+ready=/run/eclipse-udisk.$kind@$n.ready\n\
+prev=$(sed -n \"s/^$kind@//p\" /proc/udrivers | awk -v n=\"$n\" '$1 == n { print p; exit } { p = $1 }')\n\
+if [ -n \"$prev\" ]; then\n\
+\x20   i=0\n\
+\x20   while [ ! -s \"/run/eclipse-udisk.$kind@$prev.ready\" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done\n\
+fi\n\
+exec \"$prog\" \"$n\" 3 3>>\"$ready\"\n";
 
+/// How many numbered virtio disk services (`ublk`..`ublk4`) older images
+/// wrote.
 const UBLK_DISKS: usize = 4;
-/// The same for NVMe and AHCI controllers (`unvme`, `unvme2`, `uahci`,
+/// And NVMe and AHCI controller services (`unvme`, `unvme2`, `uahci`,
 /// `uahci2`).
 const CONTROLLERS_SERVED: usize = 2;
 /// And for xHCI controllers (`uxhci` to `uxhci8`): as many as the kernel
@@ -347,117 +357,10 @@ pub(super) fn write_services(localbin: &Path, svc_dir: &Path) {
     )
     .unwrap();
 
-    // The disks: every virtio disk the kernel left, named on the command
-    // line or not (it leaves them all unasked, but the one it boots from
-    // on a machine with no initrd). Which they are depends on the machine,
-    // so each service is gated on the Nth disk of the kernel's list and
-    // the wrapper reads its number there: `ublk` drives the first, `ublk2`
-    // the second, up to four.
-    for nth in 1..=UBLK_DISKS {
-        let (name, which, arg) = match nth {
-            1 => ("ublk".to_string(), "virtio-blk".to_string(), String::new()),
-            n => (
-                format!("ublk{n}"),
-                format!("virtio-blk/{n}"),
-                format!(" {n}"),
-            ),
-        };
-        fs::write(
-            svc_dir.join(format!("{name}.service")),
-            format!(
-                "# Driver of virtio disk number {nth} of those the kernel left to\n\
-                 # userspace (all of them but an aarch64 root disk). See\n\
-                 # /usr/local/bin/eclipse-ublk.\n\
-                 exec = /usr/local/bin/eclipse-ublk{arg}\n\
-                 type = respawn\n\
-                 udriver = {which}\n"
-            ),
-        )
-        .unwrap();
-    }
-    fs::write(
-        localbin.join("eclipse-ublk"),
-        b"#!/bin/sh\n\
-          # Eclipse OS: the userspace driver of a virtio disk the kernel\n\
-          # left alone, in the foreground for eclipse-init, which starts it\n\
-          # again if it dies. The kernel keeps the disk meanwhile, with what\n\
-          # is mounted on it, and what was being read or written goes on with\n\
-          # the next driver. See tools/eclipse-udrivers.\n\
-          # Which disk: the Nth virtio-blk@K the kernel lists in /proc/udrivers\n\
-          # (N is the argument, 1 without one); on a kernel with no such list,\n\
-          # the Nth of the udriver= words on its command line.\n\
-          nth=${1:-1}\n\
-          if [ -r /proc/udrivers ]; then\n\
-          \x20   disks=$(sed -n 's/^virtio-blk@//p' /proc/udrivers)\n\
-          else\n\
-          \x20   disks=$(tr ': ' '\\n\\n' < /proc/cmdline | sed -n 's/^udriver=//p' | tr ',' '\\n' | sed -n 's/^virtio-blk@//p')\n\
-          fi\n\
-          n=$(echo \"$disks\" | sed -n \"${nth}p\")\n\
-          [ -n \"$n\" ] || { echo \"eclipse-ublk: the kernel left no virtio disk number $nth to userspace\" >&2; sleep 5; exit 1; }\n\
-          # The driver is the Rust one and only that one: the C tool's own\n\
-          # driver is for checking and timing, never the system's.\n\
-          [ -x /bin/udrv-virtio-blk ] || { echo 'eclipse-ublk: /bin/udrv-virtio-blk is not in this image (its build failed: see the image log)' >&2; sleep 5; exit 127; }\n"
-            .iter()
-            .copied()
-            .chain(disk_order_gate("ublk").into_bytes())
-            .chain(*b"exec /bin/udrv-virtio-blk \"$n\" 3 3>>\"$ready\"\n")
-            .collect::<Vec<u8>>(),
-    )
-    .unwrap();
-
-    // The NVMe and AHCI controllers the boot leaves to userspace
-    // (`udriver=nvme@N`, `udriver=ahci@N`): one service for each of the
-    // first two of a kind, the Nth of the kernel's list, and a wrapper
-    // that finds its number there.
-    for (service, kind, what, driver) in [
-        ("unvme", "nvme", "NVMe controller", "udrv-nvme"),
-        (
-            "uahci",
-            "ahci",
-            "AHCI controller (every SATA disk on it)",
-            "udrv-ahci",
-        ),
-    ] {
-        for nth in 1..=CONTROLLERS_SERVED {
-            let (name, which) = match nth {
-                1 => (service.to_string(), kind.to_string()),
-                n => (format!("{service}{n}"), format!("{kind}/{n}")),
-            };
-            fs::write(
-                svc_dir.join(format!("{name}.service")),
-                format!(
-                    "# Driver of {what} number {nth} of those the kernel\n\
-                     # left to userspace (udriver={kind}@N). See\n\
-                     # /usr/local/bin/eclipse-{service}.\n\
-                     exec = /usr/local/bin/eclipse-{service} {nth}\n\
-                     type = respawn\n\
-                     udriver = {which}\n"
-                ),
-            )
-            .unwrap();
-        }
-        fs::write(
-            localbin.join(format!("eclipse-{service}")),
-            format!(
-                "#!/bin/sh\n\
-                 # Eclipse OS: the userspace driver of an {what} the\n\
-                 # kernel left alone (udriver={kind}@N), in the foreground for\n\
-                 # eclipse-init, which starts it again if it dies. The kernel keeps\n\
-                 # the disks meanwhile, with what is mounted on them. See\n\
-                 # tools/eclipse-udrivers.\n\
-                 # Which controller: the Nth {kind}@K of /proc/udrivers (N is the\n\
-                 # argument, 1 without one).\n\
-                 nth=${{1:-1}}\n\
-                 n=$(sed -n 's/^{kind}@//p' /proc/udrivers | sed -n \"${{nth}}p\")\n\
-                 [ -n \"$n\" ] || {{ echo \"eclipse-{service}: the kernel left no {kind} number $nth to userspace\" >&2; sleep 5; exit 1; }}\n\
-                 [ -x /bin/{driver} ] || {{ echo 'eclipse-{service}: /bin/{driver} is not in this image (its build failed: see the image log)' >&2; sleep 5; exit 127; }}\n\
-                 {gate}\
-                 exec /bin/{driver} \"$n\" 3 3>>\"$ready\"\n",
-                gate = disk_order_gate(service),
-            ),
-        )
-        .unwrap();
-    }
+    // The disks' drivers (virtio-blk, NVMe, AHCI) are manifests too, below;
+    // what they run is this wrapper, which keeps a disk's name the same on
+    // every boot (see `disk_order_gate`).
+    fs::write(localbin.join("eclipse-udisk"), UDISK_WRAPPER).unwrap();
 
     // The drivers of the devices the boot leaves to userspace: no numbered
     // services, a manifest each (/etc/eclipse/drivers/NAME.driver). Init
@@ -480,6 +383,9 @@ pub(super) fn write_services(localbin: &Path, svc_dir: &Path) {
     for name in numbered("uhda", HDA_CONTROLLERS)
         .chain(numbered("uxhci", XHCI_CONTROLLERS))
         .chain(numbered("uinput", UINPUT_DEVICES))
+        .chain(numbered("ublk", UBLK_DISKS))
+        .chain(numbered("unvme", CONTROLLERS_SERVED))
+        .chain(numbered("uahci", CONTROLLERS_SERVED))
         .chain(["vconsole", "vgpu", "ups2", "unvidia"].map(String::from))
     {
         let _ = fs::remove_file(svc_dir.join(format!("{name}.service")));
@@ -491,6 +397,9 @@ pub(super) fn write_services(localbin: &Path, svc_dir: &Path) {
         "eclipse-uconsole",
         "eclipse-uvgpu",
         "eclipse-ups2",
+        "eclipse-ublk",
+        "eclipse-unvme",
+        "eclipse-uahci",
     ] {
         let _ = fs::remove_file(localbin.join(wrapper));
     }
@@ -537,7 +446,7 @@ pub(super) fn write_services(localbin: &Path, svc_dir: &Path) {
           # for the kernel). See /usr/local/bin/eclipse-fs-mounts.\n\
           exec = /usr/local/bin/eclipse-fs-mounts\n\
           type = oneshot\n\
-          after = ublk ublk2 ublk3 ublk4 unvme unvme2 uahci uahci2 mountd\n",
+          after = virtio-blk nvme ahci mountd\n",
     )
     .unwrap();
     fs::write(localbin.join("eclipse-fs-mounts"), FS_MOUNTS).unwrap();
@@ -901,7 +810,28 @@ impl LinuxRootfs {
 
 /// The manifests of the drivers of devices the kernel leaves to userspace,
 /// in `/etc/eclipse/drivers`: what each takes and what runs for it.
-pub(super) const DRIVER_MANIFESTS: [(&str, &str); 7] = [
+pub(super) const DRIVER_MANIFESTS: [(&str, &str); 10] = [
+    (
+        "virtio-blk",
+        "# Virtio disks the kernel left to userspace (all of them but an\n\
+         # aarch64 root disk). See /usr/local/bin/eclipse-udisk.\n\
+         exec = /usr/local/bin/eclipse-udisk {kind} {index} /bin/udrv-virtio-blk\n\
+         match = kind virtio-blk\n",
+    ),
+    (
+        "nvme",
+        "# NVMe controllers the kernel left to userspace (every one but the\n\
+         # root's on an installed machine). See /usr/local/bin/eclipse-udisk.\n\
+         exec = /usr/local/bin/eclipse-udisk {kind} {index} /bin/udrv-nvme\n\
+         match = kind nvme\n",
+    ),
+    (
+        "ahci",
+        "# AHCI controllers the kernel left to userspace, every SATA disk on\n\
+         # each. See /usr/local/bin/eclipse-udisk.\n\
+         exec = /usr/local/bin/eclipse-udisk {kind} {index} /bin/udrv-ahci\n\
+         match = kind ahci\n",
+    ),
     (
         "hda",
         "# Intel HD Audio controllers the kernel left to userspace: the\n\
