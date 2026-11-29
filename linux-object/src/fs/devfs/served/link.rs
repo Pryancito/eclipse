@@ -16,14 +16,14 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use kernel_hal::thread::SyncWait;
+use kernel_hal::thread::{KickSlot, SyncWait};
 use zircon_object::ipc::Fifo;
 use zircon_object::object::{KernelObject, KickOn, Signal};
 use zircon_object::vm::{VmAddressRegion, VmObject};
 use zircon_object::{ZxError, ZxResult};
 
 use super::wire::{self, Msg, MSG, OP_MASK, OP_READY, SLOTS, SLOT_LEN};
-use crate::fs::served::between_looks;
+use crate::fs::served::{between_looks, until_kicked};
 
 const SLOT_BITS: u32 = SLOTS.trailing_zeros();
 
@@ -76,6 +76,9 @@ pub(super) struct Link {
     /// what `/proc/gpulink` splits a trip by ([`super::trips`]).
     ret_served: [AtomicU32; SLOTS],
     ret_heard: [AtomicU64; SLOTS],
+    /// Where the thread that waits for each slot's answer is parked, for
+    /// the thread that reads the answer in its place ([`Link::pump`]).
+    parked: [KickSlot; SLOTS],
     /// The address space of the program whose `ioctl` is in each slot, for
     /// as long as it waits: what the server may read and write of it
     /// ([`Link::asker`]).
@@ -164,6 +167,7 @@ impl Link {
             ret_fh: [const { AtomicU32::new(0) }; SLOTS],
             ret_served: [const { AtomicU32::new(0) }; SLOTS],
             ret_heard: [const { AtomicU64::new(0) }; SLOTS],
+            parked: [const { KickSlot::new() }; SLOTS],
             asker: [const { lock::Mutex::new(None) }; SLOTS],
             dead: AtomicBool::new(false),
             answered_at: AtomicU64::new(0),
@@ -294,7 +298,10 @@ impl Link {
             self.ret_fh[slot].store(reply.fh, Ordering::Relaxed);
             self.ret_served[slot].store(reply.op >> 16, Ordering::Relaxed);
             self.ret_heard[slot].store(now_us(), Ordering::Relaxed);
-            self.state[slot].store(ANSWERED, Ordering::Release);
+            // SeqCst, and then whoever is parked for it: the thread this
+            // answers may not be the one that read it (see `KickSlot`).
+            self.state[slot].store(ANSWERED, Ordering::SeqCst);
+            self.parked[slot].kick();
         }
         n
     }
@@ -529,8 +536,19 @@ impl Link {
                 _kick = Some(KickOn::new(&*fifo, Signal::READABLE | Signal::PEER_CLOSED));
                 continue;
             }
-            between_looks(&mut away);
-            trip.turns += 1;
+            // Parked from here until kicked: by the FIFO when something
+            // comes, by whoever reads this answer when it is another thread.
+            // The CPU may halt meanwhile, so the answer is looked at once
+            // more with the slot saying where to kick. This is the wait of
+            // every call to a driver that is a process: with a turn given
+            // whenever the CPU had nothing else to do, it kept the CPU
+            // turning in the scheduler for as long as the driver took.
+            self.parked[slot].park_here();
+            if self.state[slot].load(Ordering::SeqCst) != ANSWERED {
+                until_kicked(&mut away);
+                trip.turns += 1;
+            }
+            self.parked[slot].leave();
         }
         let out_us = now_us();
         trip.served_us = self.ret_served[slot].load(Ordering::Relaxed) as u64;

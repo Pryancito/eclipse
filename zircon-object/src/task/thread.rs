@@ -668,6 +668,14 @@ pub struct Thread {
     /// is ever included. This is `/proc/[pid]/stat`'s `stime`, and
     /// `getrusage`'s.
     sys_time_ns: AtomicU64,
+    /// Nanoseconds this thread has spent put down in the middle of a poll
+    /// (`kernel_hal::thread::SyncWait`): the one way a poll does span time
+    /// its thread did not run, with the CPU given to other tasks or halted
+    /// meanwhile. `ThreadSwitchFuture::poll` takes what a poll added here
+    /// out of what it measured, or a thread that waits for a driver in
+    /// another process is charged the whole wait as kernel time, and so is
+    /// its CPU -- which may have been asleep.
+    away_ns: AtomicU64,
     /// How often a poll of this thread has left the CPU; see
     /// [`ContextSwitches`].
     switches: ContextSwitches,
@@ -842,6 +850,7 @@ impl Thread {
             current_syscall: AtomicU32::new(0),
             time_ns: AtomicU64::new(0),
             sys_time_ns: AtomicU64::new(0),
+            away_ns: AtomicU64::new(0),
             switches: ContextSwitches::default(),
             minor_faults: MinorFaults::default(),
             last_cpu: AtomicU32::new(NEVER_SCHEDULED),
@@ -852,10 +861,18 @@ impl Thread {
     }
 
     /// Take this CPU up again for the thread, in the middle of a poll that
-    /// gave it back (`kernel_hal::thread::SyncWait`): other threads' polls
-    /// ran here meanwhile and left their address space loaded.
-    pub fn resume_on_this_cpu(&self) {
+    /// gave it back (`kernel_hal::thread::SyncWait`) `away` ago: other
+    /// threads' polls ran here meanwhile and left their address space
+    /// loaded, and that time was not this thread's (see `away_ns`).
+    pub fn resume_on_this_cpu(&self, away: Duration) {
+        self.away_ns
+            .fetch_add(away.as_nanos() as u64, Ordering::Relaxed);
         activate_process_paging(self.proc());
+        // As at the start of a poll: the CPU may have halted through the
+        // wait, and stretched its tick to do it. The thread goes on from
+        // the middle of its poll, so nothing else would put the tick back
+        // before it runs.
+        kernel_hal::timer::timer_idle_exit();
     }
 
     /// Get the process.
@@ -2335,6 +2352,7 @@ impl Future for ThreadSwitchFuture {
         // `/proc/[pid]/stat`'s `stime`.
         let poll_start = kernel_hal::timer::timer_now();
         let user_before = self.thread.get_time();
+        let away_before = self.thread.away_ns.load(Ordering::Relaxed);
         // A yield another task's poll left on this CPU is not this one's.
         kernel_hal::thread::take_yielded();
         let ret = {
@@ -2345,10 +2363,19 @@ impl Future for ThreadSwitchFuture {
             self.future.lock().as_mut().poll(cx)
         };
         let poll_end = kernel_hal::timer::timer_now();
-        let poll_ns = poll_end
+        // What the thread waited put down inside this poll is not CPU time:
+        // other polls ran on this CPU meanwhile and counted their own, or
+        // it slept and counted that as idle.
+        let away_ns = self
+            .thread
+            .away_ns
+            .load(Ordering::Relaxed)
+            .wrapping_sub(away_before);
+        let poll_ns = (poll_end
             .checked_sub(poll_start)
             .unwrap_or_default()
-            .as_nanos() as u64;
+            .as_nanos() as u64)
+            .saturating_sub(away_ns);
         self.thread.sched_note_poll_end(poll_end.as_nanos() as u64);
         // A quota turn ends with the poll that had it, whoever traps next.
         kernel_hal::thread::quota_turn_forget();

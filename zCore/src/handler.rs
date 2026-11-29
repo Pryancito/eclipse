@@ -239,9 +239,13 @@ impl KernelHandler for ZcoreKernelHandler {
         memory::frame_dealloc(paddr)
     }
 
-    fn resume_thread(&self, thread: &alloc::sync::Arc<dyn core::any::Any + Send + Sync>) {
+    fn resume_thread(
+        &self,
+        thread: &alloc::sync::Arc<dyn core::any::Any + Send + Sync>,
+        away: core::time::Duration,
+    ) {
         if let Some(thread) = thread.downcast_ref::<Thread>() {
-            thread.resume_on_this_cpu();
+            thread.resume_on_this_cpu(away);
         }
     }
 

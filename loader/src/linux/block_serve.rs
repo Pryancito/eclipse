@@ -50,7 +50,7 @@ use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use kernel_hal::drivers::prelude::{Device, DeviceError, DeviceResult};
 use kernel_hal::drivers::scheme::{BlockReadFuture, BlockScheme, IoSnapshot, IoStats, Scheme};
-use kernel_hal::thread::SyncWait;
+use kernel_hal::thread::{KickSlot, SyncWait};
 use zircon_object::ipc::Fifo;
 use zircon_object::object::{KernelObject, KickOn, Rights, Signal};
 use zircon_object::task::Process;
@@ -129,6 +129,10 @@ struct Link {
     answers: [AtomicU8; SLOTS],
     /// The task asleep on each slot's answer, if any.
     wakers: [lock::Mutex<Option<Waker>>; SLOTS],
+    /// And where the thread that waits for it without sleeping is parked
+    /// ([`Link::wait_yielding`]), for the one that reads the answer in its
+    /// place.
+    parked: [KickSlot; SLOTS],
     /// The driver closed its end: nothing will be answered again.
     dead: AtomicBool,
     next_id: AtomicU32,
@@ -260,6 +264,16 @@ fn between_looks(wait: &mut SyncWait) {
     wait.yield_now();
 }
 
+/// [`between_looks`] for the wait for an answer, whose arrival kicks this
+/// CPU (a `KickOn` on the FIFO, and each slot's [`KickSlot`]): with nothing
+/// else to run the CPU halts until then, where `between_looks` has it turn
+/// in the scheduler. The caller looks after both are armed and before each
+/// call (see [`SyncWait::wait_kick`]).
+fn until_kicked(wait: &mut SyncWait) {
+    open_interrupt_window();
+    wait.wait_kick();
+}
+
 /// The interrupt half of [`between_looks`], for a spin that keeps the CPU.
 fn open_interrupt_window() {
     use kernel_hal::interrupt::{intr_get, intr_off, intr_on};
@@ -306,6 +320,7 @@ impl Link {
             expect: [const { AtomicU32::new(0) }; SLOTS],
             answers: [const { AtomicU8::new(PENDING) }; SLOTS],
             wakers: [const { lock::Mutex::new(None) }; SLOTS],
+            parked: [const { KickSlot::new() }; SLOTS],
             dead: AtomicBool::new(false),
             next_id: AtomicU32::new(0),
             answers_seen: AtomicU32::new(0),
@@ -358,7 +373,10 @@ impl Link {
                 continue;
             }
             let answer = if status == 0 { ANSWERED } else { FAILED };
-            self.answers[slot].store(answer, Ordering::Release);
+            // SeqCst, and then whoever is parked for it: the thread this
+            // answers may not be the one that read it (see `KickSlot`).
+            self.answers[slot].store(answer, Ordering::SeqCst);
+            self.parked[slot].kick();
             let asleep = self.wakers[slot].lock().take();
             if let Some(w) = asleep {
                 w.wake();
@@ -475,7 +493,23 @@ impl Link {
                     // nothing.
                     continue;
                 }
-                between_looks(&mut away);
+                // Parked from here until kicked: by the FIFO when
+                // something comes, by whoever reads one of these answers
+                // when it is another thread. The CPU may halt meanwhile,
+                // so the answers are looked at once more with their slots
+                // saying where to kick.
+                for p in parts {
+                    self.parked[p.slot].park_here();
+                }
+                if parts
+                    .iter()
+                    .any(|p| self.answers[p.slot].load(Ordering::SeqCst) == PENDING)
+                {
+                    until_kicked(&mut away);
+                }
+                for p in parts {
+                    self.parked[p.slot].leave();
+                }
             }
         }
     }

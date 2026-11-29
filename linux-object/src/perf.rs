@@ -1296,6 +1296,29 @@ pub fn kernel_report() -> String {
         "tlb flushes:  {} left to a CPU with no thread instead of interrupting it, {} made on taking one up",
         left, made
     );
+    // A thread that waits for a driver or a file system in another process
+    // gives its CPU away in the middle of a system call: that wait is in the
+    // span its poll measures and is not counted as CPU time of the thread
+    // nor of the CPU. How much of it there has been.
+    let (waits, away_ns) = kernel_hal::kstats::away_waits();
+    let _ = writeln!(
+        out,
+        "sync waits:   {} of a thread for another process inside a system call, {} ms in all, {} of {} ms or more, not counted as CPU time",
+        waits,
+        away_ns / 1_000_000,
+        kernel_hal::kstats::away_long_waits(),
+        kernel_hal::kstats::AWAY_LONG_NS / 1_000_000
+    );
+    // And what the CPU of such a thread does meanwhile, with nothing else
+    // to run: it halts, and the answer brings it out with an interrupt when
+    // it comes after the idle poll gave up. Many waits and no halts would
+    // be a CPU turning in the scheduler for as long as its server takes.
+    let (halts, kicks) = kernel_hal::kstats::weak_halt_stats();
+    let _ = writeln!(
+        out,
+        "sync sleeps:  {} halts of a CPU with a thread parked in such a wait, {} answers that had to interrupt one",
+        halts, kicks
+    );
     // How long a task that became runnable waited for a CPU. The one interval
     // no other line here can see: both ends of it are in the scheduler, on
     // (usually) different CPUs, and every mechanism between them has already
