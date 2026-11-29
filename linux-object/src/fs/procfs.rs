@@ -79,7 +79,7 @@ use present::proc_present_content;
 use status::{proc_pid_status, proc_task_status};
 use zcore_drivers::wire::{IpAddress, IpCidr};
 
-const PROC_ROOT_STATIC: [&str; 63] = [
+const PROC_ROOT_STATIC: [&str; 64] = [
     "net",
     "hung",
     "gpuready",
@@ -142,6 +142,7 @@ const PROC_ROOT_STATIC: [&str; 63] = [
     "bootprofile",
     "kbd",
     "udrivers",
+    "udevices",
     "switch_root",
 ];
 
@@ -846,6 +847,7 @@ impl INode for ProcRootINode {
             "bootprofile" => Ok(PROC_BOOTPROFILE.clone()),
             "kbd" => Ok(PROC_KBD.clone()),
             "udrivers" => Ok(PROC_UDRIVERS.clone()),
+            "udevices" => Ok(PROC_UDEVICES.clone()),
             "switch_root" => Ok(PROC_SWITCH_ROOT.clone()),
             "self" => Ok(PROC_SELF_SYM.clone()),
             "thread-self" => Ok(Arc::new(ProcSelfSymINode { thread: true })),
@@ -2252,6 +2254,21 @@ fn proc_udrivers_content() -> String {
     udrivers_lines(&left)
 }
 
+/// `/proc/udevices`: the same devices as `/proc/udrivers`, each with where
+/// it sits and, for a PCI function, its identity and class, tab-separated
+/// (`hda@1\tpci:0000:01:00.1\tid=10de:10f9 class=040300`). What init
+/// matches a driver to a device by, and names the device's driver after:
+/// where a device sits does not move from one boot to the next, as its
+/// number among those of its kind can. A card the kernel drives and lends
+/// to the stack process has no place of its own here (`kernel-net@0\t-`).
+/// A file of its own so that what reads `/proc/udrivers` line by line, as
+/// a whole name, reads it as before.
+fn proc_udevices_content() -> String {
+    let mut left = kernel_hal::drivers::user::described();
+    left.extend(crate::net::user_stack::boot::lent().map(|card| alloc::format!("{card}\t-")));
+    udrivers_lines(&left)
+}
+
 fn udrivers_lines(left: &[String]) -> String {
     left.iter().map(|device| format!("{device}\n")).collect()
 }
@@ -3457,6 +3474,11 @@ lazy_static! {
     static ref PROC_UDRIVERS: Arc<dyn INode> = Arc::new(ProcSeqINode {
         inode: 165,
         generate: proc_udrivers_content,
+    });
+    /// `/proc/udevices`: the same, with where each device sits.
+    static ref PROC_UDEVICES: Arc<dyn INode> = Arc::new(ProcSeqINode {
+        inode: 168,
+        generate: proc_udevices_content,
     });
     /// `/proc/hung`: the servers the kernel killed for hanging.
     static ref PROC_HUNG: Arc<dyn INode> = Arc::new(ProcSeqINode {

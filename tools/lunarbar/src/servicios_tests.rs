@@ -11,8 +11,9 @@ fn svc(name: &str, state: &str, started: Option<u64>) -> Svc {
 }
 
 fn dir_with(files: &[(&str, &str)]) -> PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("servicios-{}-{}", std::process::id(), files.len()));
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("servicios-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     for (n, t) in files {
@@ -50,6 +51,33 @@ fn the_services_are_their_files_joined_with_what_init_says() {
     assert_eq!(u.sub(), "driver · hda@0");
     assert_eq!(u.registro(), "/tmp/hda.log");
     assert_eq!(h.registro(), "/tmp/hunterd.log");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A driver init made from a manifest has no file: it is listed from
+/// init's state, and the page does not offer to turn it off.
+#[test]
+fn a_driver_init_made_from_a_manifest_is_listed_from_its_state() {
+    let dir = dir_with(&[("ntpd.service", "exec = ntpd\n"), ("x.y", "")]);
+    let mut hda = svc("hda-00:1f.3", "running", Some(5));
+    hda.udriver = Some("hda@0".into());
+    hda.exec = "/bin/udrv-hda 0".into();
+    let all = lee(
+        &dir,
+        &[
+            svc("ntpd", "running", Some(1)),
+            hda,
+            svc("gone", "idle", None),
+        ],
+        &[],
+    );
+    let names: Vec<&str> = all.iter().map(|s| s.nombre.as_str()).collect();
+    assert_eq!(names, ["hda-00:1f.3", "ntpd"]);
+    let d = &all[0];
+    assert!(d.esencial && d.al_arrancar);
+    assert_eq!(d.estado(), Estado::EnMarcha);
+    assert_eq!(d.sub(), "driver · hda@0");
+    assert_eq!(d.exec, "/bin/udrv-hda 0");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

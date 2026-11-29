@@ -311,7 +311,7 @@ impl Verb {
 /// The request file for `verb` on `name`, or None for a name that could not be
 /// one of init's (it would not be a file name either).
 pub fn request_path(ctl: &Path, verb: Verb, name: &str) -> Option<std::path::PathBuf> {
-    let ok = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b));
+    let ok = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.:".contains(&b));
     ok.then(|| ctl.join(format!("{}.{name}", verb.as_str())))
 }
 

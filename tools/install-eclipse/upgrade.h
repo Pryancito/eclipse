@@ -64,6 +64,8 @@ static const struct refresh_entry ECLIPSE_OWNED[] = {
     { "sbin/eclipse-init", REFRESH_FILE, NULL },
     /* Las filas de servicios: describen los programas de la imagen. */
     { "etc/eclipse/services", REFRESH_SUFFIX, ".service" },
+    /* Los manifiestos de los drivers: igual, describen los de la imagen. */
+    { "etc/eclipse/drivers", REFRESH_SUFFIX, ".driver" },
     /* El resto de /etc/eclipse es del usuario: solo lo que falte. */
     { "etc/eclipse", REFRESH_IF_MISSING, NULL },
     /* La versión del sistema, para que la próxima actualización sepa cuál es. */

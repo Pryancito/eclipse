@@ -657,6 +657,8 @@ fn place_of(dev: &PCIDevice) -> crate::user::PciPlace {
         device: dev.loc.device,
         function: dev.loc.function,
         bars,
+        id: (dev.id.vendor_id as u32) << 16 | dev.id.device_id as u32,
+        class: (dev.id.class as u32) << 16 | (dev.id.subclass as u32) << 8 | dev.id.prog_if as u32,
     }
 }
 
