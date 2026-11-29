@@ -116,6 +116,19 @@ fn main() {
         }
         Some("drm-check") => drm_check(),
         Some("log-check") => stderr_log::check(),
+        Some("pool-check") => {
+            let (took, cpu_us) = udrivers::served::pool_check(2000);
+            let at = |q: usize| took[(took.len() - 1) * q / 100];
+            println!(
+                "{NAME}: pool hand-off of {} requests: p50 {} us, p90 {} us, p99 {} us, max {} us; CPU {} us",
+                took.len(),
+                at(50),
+                at(90),
+                at(99),
+                at(100),
+                cpu_us
+            );
+        }
         Some("nvkms-check") => nvkms_check::nvkms_check(args.get(1).map(String::as_str)),
         Some("irq-check") => irq_check(&args[1..]),
         Some("nvctl-check") => {
@@ -900,7 +913,7 @@ fn resources_of(file: &std::fs::File) -> Option<(Vec<u32>, Vec<u32>)> {
 /// DRM core asks it: the card the driver of a GPU is served as, without
 /// the GPU.
 fn drm_check() {
-    use drm::check::{Card, CONNECTOR, CRTC};
+    use drm::check::Card;
     let ok = |what: &str, ok: bool| {
         println!("{NAME}: {what}: {}", if ok { "ok" } else { "FAILED" });
         if !ok {
@@ -913,45 +926,50 @@ fn drm_check() {
         Ok(why) => fail(format!("the kernel let go of the card: {why}")),
         Err(e) => fail(e),
     });
+    // The card's node: the one whose EXEC it answers. The DRM core gives
+    // every card's CRTCs and connectors ids of its own, and a card served
+    // beside the kernel's display shares that display's node, so neither
+    // its numbers nor a node of its own tell it.
+    let pushes = [[3u64, 0], [4, 0], [5, 0]];
+    let asked = drm::check::Exec {
+        push_count: pushes.len() as u32,
+        push_ptr: pushes.as_ptr() as u64,
+        ..Default::default()
+    };
+    let reaches = |file: &std::fs::File| {
+        use std::os::fd::AsRawFd;
+        let mut exec = asked;
+        // SAFETY: `exec` and the pushes it points at outlive the call.
+        let r = unsafe { libc::ioctl(file.as_raw_fd(), drm::check::EXEC as _, &mut exec) };
+        r == 0
+            && exec
+                == drm::check::Exec {
+                    channel: 12,
+                    ..asked
+                }
+    };
     let mut node = None;
     for _ in 0..200 {
         node = (0..8)
             .map(|n| format!("/dev/dri/card{n}"))
-            .find(|path| resources(path).is_some_and(|(crtcs, _)| crtcs.contains(&CRTC)));
+            .find(|path| open_rw(path).is_some_and(|f| reaches(&f)));
         if node.is_some() {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     println!("{NAME}: node {node:?}");
-    let node = node.unwrap_or_else(|| fail("no node lists the card's CRTC".into()));
+    let node = node.unwrap_or_else(|| fail("no node reaches the card".into()));
     ok("the card is served as a node of /dev/dri", true);
     ok(
-        "its node lists its own CRTC and connector",
-        resources(&node) == Some((vec![CRTC], vec![CONNECTOR])),
+        "its node lists a CRTC and a connector",
+        resources(&node)
+            .is_some_and(|(crtcs, connectors)| !crtcs.is_empty() && !connectors.is_empty()),
     );
     let file = open_rw(&node).unwrap_or_else(|| fail("the node does not open".into()));
-    // The driver's own ioctl, with an array its struct points at.
-    let pushes = [[3u64, 0], [4, 0], [5, 0]];
-    let mut exec = drm::check::Exec {
-        push_count: pushes.len() as u32,
-        push_ptr: pushes.as_ptr() as u64,
-        ..Default::default()
-    };
-    let asked = exec;
-    let r = {
-        use std::os::fd::AsRawFd;
-        // SAFETY: `exec` and the pushes it points at outlive the call.
-        unsafe { libc::ioctl(file.as_raw_fd(), drm::check::EXEC as _, &mut exec) }
-    };
     ok(
         "EXEC reaches the card with its pushes and comes back",
-        r == 0
-            && exec
-                == drm::check::Exec {
-                    channel: 12,
-                    ..asked
-                },
+        reaches(&file),
     );
     // An EXEC that waits: the kernel asks the card which waits are the
     // CPU's, and sleeps on them before the call (with the nouveau uAPI on).
@@ -1014,6 +1032,23 @@ fn drm_check() {
         // SAFETY: as above.
         unsafe { libc::ioctl(file.as_raw_fd(), drm::check::EXEC as _, &mut e) };
     });
+    let t0 = std::time::Instant::now();
+    for _ in 0..2000 {
+        std::hint::black_box(zcore_drivers::scheme::times::now());
+    }
+    println!(
+        "{NAME}: the clock: {:.2} us a look",
+        t0.elapsed().as_secs_f64() * 1e6 / 2000.0
+    );
+    let t = zcore_drivers::scheme::times::take();
+    for p in t.chunks(3) {
+        println!(
+            "{NAME}: {}: {} times, {:.1} us each",
+            zcore_drivers::scheme::times::PHASES[p[0] as usize],
+            p[1],
+            p[2] as f64 / p[1] as f64
+        );
+    }
     println!("{NAME}: drm-check: ok");
 }
 

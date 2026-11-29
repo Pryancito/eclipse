@@ -459,11 +459,19 @@ impl Node {
     /// `os_info` (`ECLIPSE_NVCTL_EVENT`): `data` is the event's `hObject`,
     /// notifier index, `info32` and `info16`, none for an event with no
     /// data.
-    pub fn post_nvctl_event(os_info: usize, data: Option<(u32, u32, u32, u16)>) -> Result<(), Status> {
+    pub fn post_nvctl_event(
+        os_info: usize,
+        data: Option<(u32, u32, u32, u16)>,
+    ) -> Result<(), Status> {
         let words = match data {
-            Some((h, index, info32, info16)) => {
-                [os_info, 1, h as usize, index as usize, info32 as usize, info16 as usize]
-            }
+            Some((h, index, info32, info16)) => [
+                os_info,
+                1,
+                h as usize,
+                index as usize,
+                info32 as usize,
+                info16 as usize,
+            ],
             None => [os_info, 0, 0, 0, 0, 0],
         };
         // SAFETY: no memory is passed.
@@ -735,6 +743,45 @@ impl Node {
             }
         }
     }
+}
+
+/// How long [`Node::run_pool`]'s hand-off takes: `rounds` requests given
+/// one at a time, each waited for, as a program's EXECs come. Each one's
+/// µs from given to taken by a thread of the pool, sorted, and the
+/// process's CPU µs for all of it.
+pub fn pool_check(rounds: usize) -> (Vec<u64>, u64) {
+    let queue = Pool::default();
+    let (done, acked) = std::sync::mpsc::channel::<()>();
+    let took = std::sync::Mutex::new(Vec::with_capacity(rounds));
+    let cpu = || {
+        let mut ru = core::mem::MaybeUninit::<libc::rusage>::zeroed();
+        // SAFETY: getrusage writes the struct it is given.
+        unsafe { libc::getrusage(libc::RUSAGE_SELF, ru.as_mut_ptr()) };
+        let ru = unsafe { ru.assume_init() };
+        let us = |t: libc::timeval| t.tv_sec as u64 * 1_000_000 + t.tv_usec as u64;
+        us(ru.ru_utime) + us(ru.ru_stime)
+    };
+    let cpu_before = cpu();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while let Some((_, given)) = queue.take() {
+                took.lock()
+                    .unwrap()
+                    .push(given.elapsed().as_micros() as u64);
+                let _ = done.send(());
+            }
+        });
+        for _ in 0..rounds {
+            queue.give(Msg::default(), std::time::Instant::now());
+            // The reply, as the FIFO's thread waits for its next request:
+            // asleep.
+            let _ = acked.recv();
+        }
+        queue.close();
+    });
+    let mut took = took.into_inner().unwrap();
+    took.sort_unstable();
+    (took, cpu().saturating_sub(cpu_before))
 }
 
 /// The requests [`Node::run_pool`] gives its threads, in the order they

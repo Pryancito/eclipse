@@ -38,21 +38,26 @@ pub fn serve(card: Arc<dyn DrmScheme>) -> Result<String, String> {
 const WORKERS: usize = 4;
 
 /// Whether request `req` may wait in the driver, and goes to a thread of
-/// its own ([`Node::run_pool`]): a submission and a bind, which wait for
-/// the fences they are given; a wait for the buffer to be idle; a wait
-/// for the vertical blank. The rest answer at once, and a close or a
-/// process gone must stay in the FIFO's order.
+/// its own ([`Node::run_pool`]): a bind, which waits for the fences it is
+/// given; a wait for the buffer to be idle; a wait for the vertical blank.
+/// The rest answer at once, and a close or a process gone must stay in the
+/// FIFO's order.
+///
+/// An EXEC answers at once too. The kernel slept on its CPU waits before
+/// it sent it (`exec_wait_sleep`, EIO when they time out), and the waits
+/// left to it go to the GPU, so it does not wait here. Handing it to a
+/// thread of the pool cost more than the whole submit: ~180 us of 265 in
+/// QEMU, for an EXEC that did nothing.
 fn waits(req: &Msg) -> bool {
     const DRM_TYPE: u64 = 0x64;
     const WAIT_VBLANK_NR: u64 = 0x3a;
     const NOUVEAU_GEM_CPU_PREP: u64 = 0x40 + 0x04;
     const NOUVEAU_VM_BIND: u64 = 0x40 + 0x11;
-    const NOUVEAU_EXEC: u64 = 0x40 + 0x12;
     match req.op {
         drm_remote::op::WAIT_VBLANK => true,
         drm_remote::op::IOCTL if (req.a >> 8) & 0xff == DRM_TYPE => matches!(
             req.a & 0xff,
-            WAIT_VBLANK_NR | NOUVEAU_GEM_CPU_PREP | NOUVEAU_VM_BIND | NOUVEAU_EXEC
+            WAIT_VBLANK_NR | NOUVEAU_GEM_CPU_PREP | NOUVEAU_VM_BIND
         ),
         _ => false,
     }
@@ -101,28 +106,55 @@ fn nvkms_timers(card: &Arc<dyn DrmScheme>) {
 /// ioctl costs.
 pub static ANSWERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The card's flags ([`drm_remote::Flags::of`]) for a reply: asked again
+/// for every reply but an EXEC's, which takes the last ones asked, asked
+/// again every [`FLAGS_EVERY`] EXECs. They are a dozen calls of the driver,
+/// some of them into the RM, and change only as the card comes up, which
+/// is not when a program submits frame after frame.
+fn flags_of(card: &dyn DrmScheme, exec: bool) -> u64 {
+    static SEEN: Mutex<Vec<(usize, u64, u32)>> = Mutex::new(Vec::new());
+    let key = card as *const dyn DrmScheme as *const () as usize;
+    if exec {
+        let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = seen.iter_mut().find(|e| e.0 == key) {
+            entry.2 += 1;
+            if entry.2 < FLAGS_EVERY {
+                return entry.1;
+            }
+        }
+    }
+    let flags = drm_remote::Flags::of(card).0;
+    let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
+    match seen.iter_mut().find(|e| e.0 == key) {
+        Some(entry) => *entry = (key, flags, 0),
+        None => seen.push((key, flags, 0)),
+    }
+    flags
+}
+
+/// How many EXECs take the flags last asked before they are asked again.
+const FLAGS_EVERY: u32 = 64;
+
 /// The answer to one request, its bytes put in its slot.
 fn reply(card: &dyn DrmScheme, node: &Node, req: &Msg) -> Msg {
     ANSWERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let slot = node.slot_of(req);
     let carried = (req.len as usize).min(SLOT_LEN);
     let mut out = Vec::new();
-    // `/proc/gpulink`'s `drv exec` rows: where an EXEC's time goes.
     let exec = req.op == drm_remote::op::IOCTL && req.a as u32 == check::EXEC;
     let start = times::now();
     let result = drm_remote::answer(card, req.op, req.a, req.b, &slot[..carried], &mut out);
-    let answered = times::now();
     let mut reply = Msg {
         op: req.op,
         reqid: req.reqid,
         // The card's flags, with every answer: the kernel reads them
         // under its DRM lock, where it must not call.
-        fh: drm_remote::Flags::of(card).0 as u32,
+        fh: flags_of(card, exec) as u32,
         ..Msg::default()
     };
     if exec {
+        // `/proc/gpulink`'s `drv exec` rows: where an EXEC's time goes.
         times::note(times::EXEC_ANSWER, start);
-        times::note(times::EXEC_FLAGS, answered);
         times::send_due();
     }
     match result {
