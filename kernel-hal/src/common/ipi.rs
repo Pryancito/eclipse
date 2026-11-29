@@ -383,6 +383,134 @@ static IPI_READY: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_VMTOKEN: [core::sync::atomic::AtomicUsize; MAX_CORE_NUM] =
     [const { core::sync::atomic::AtomicUsize::new(0) }; MAX_CORE_NUM];
 
+/// One CPU's part in leaving a flush of a user page table for later.
+///
+/// A CPU keeps the table of the thread it ran last loaded after it puts the
+/// thread down -- while it runs the kernel's own tasks, looks for work and
+/// idles (`crate::common::vm::release_user_paging_for_idle`) -- which made
+/// it a target of every flush of that address space long after it had
+/// stopped reading through it: an `munmap`, an `mprotect` or a
+/// copy-on-write fault in a process with threads sent an interrupt to each
+/// CPU one of them had last run on, woke it out of its halt and waited for
+/// it to answer. In a 4-CPU QEMU a `malloc` and `free` of 32 KiB in a
+/// process whose three other threads wake once a millisecond took 1.3 ms
+/// against 0.27 ms alone, with 7 interrupts sent for each, and the CPUs
+/// woken spent their idle poll on it. Linux leaves such a CPU alone
+/// (`is_lazy` in `flush_tlb_mm_range`) and has it flush when it next runs
+/// the address space; so does this.
+///
+/// On a cache line of its own: the CPU writes it every time it takes a
+/// thread up or puts one down, and the others only come to it to flush.
+#[repr(align(64))]
+struct LazyTlb {
+    /// The CPU has put its thread down ([`lazy_tlb_enter`]): nothing on it
+    /// translates through the user half of the table it has loaded until
+    /// [`lazy_tlb_leave`].
+    lazy: AtomicBool,
+    /// A flush of that table was left for it to do then.
+    owed: AtomicBool,
+}
+
+static LAZY_TLB: [LazyTlb; MAX_CORE_NUM] = [const {
+    LazyTlb {
+        lazy: AtomicBool::new(false),
+        owed: AtomicBool::new(false),
+    }
+}; MAX_CORE_NUM];
+
+/// Whether a flush is left to a CPU with no thread at all: `LAZYTLB=0` on
+/// the command line has every CPU with the table loaded interrupted, as
+/// before ([`set_lazy_tlb`]).
+static LAZY_TLB_ON: AtomicBool = AtomicBool::new(true);
+
+/// Leave flushes to CPUs with no thread (the default), or interrupt them
+/// for each one. For the boot option, and for measuring the difference:
+/// turning it off is safe at any time, since a flush already left is still
+/// made by the CPU it was left to.
+pub fn set_lazy_tlb(on: bool) {
+    LAZY_TLB_ON.store(on, Ordering::SeqCst);
+}
+
+/// How many flushes were left to a CPU instead of interrupting it.
+static LAZY_TLB_DEFERRED: AtomicU64 = AtomicU64::new(0);
+/// How many times a CPU flushed on taking a thread up because one was left
+/// to it.
+static LAZY_TLB_PAID: AtomicU64 = AtomicU64::new(0);
+
+/// `(flushes left to a CPU with no thread, flushes made on taking one up)`.
+pub fn lazy_tlb_stats() -> (u64, u64) {
+    (
+        LAZY_TLB_DEFERRED.load(Ordering::Relaxed),
+        LAZY_TLB_PAID.load(Ordering::Relaxed),
+    )
+}
+
+/// This CPU has put down the thread it ran: from here to
+/// [`lazy_tlb_leave`] it runs nothing that reads or writes user memory, so
+/// a flush of the user table it has loaded can wait for it.
+pub fn lazy_tlb_enter() {
+    lazy_tlb_enter_on(crate::cpu::cpu_id() as usize)
+}
+
+pub(crate) fn lazy_tlb_enter_on(cpu: usize) {
+    if cpu < MAX_CORE_NUM {
+        LAZY_TLB[cpu].lazy.store(true, Ordering::SeqCst);
+    }
+}
+
+/// This CPU is about to run a thread through the user table it has loaded.
+/// Whether a flush was left to it meanwhile, which the caller must make
+/// before anything touches user memory.
+///
+/// The order is the other half of [`lazy_tlb_defer`]'s: the mark is taken
+/// down first and the debt read second, so a flusher that still saw the
+/// mark has its debt read here, and one that comes after sends its
+/// interrupt.
+pub fn lazy_tlb_leave() -> bool {
+    lazy_tlb_leave_on(crate::cpu::cpu_id() as usize)
+}
+
+pub(crate) fn lazy_tlb_leave_on(cpu: usize) -> bool {
+    let Some(mine) = LAZY_TLB.get(cpu) else {
+        return false;
+    };
+    // A CPU that put nothing down owes nothing it has not already been
+    // interrupted for: two loads and no store. A debt can outlive the mark
+    // -- another table was loaded in between (`note_active_vmtoken_on`) --
+    // so the debt is looked at too.
+    if !mine.lazy.load(Ordering::SeqCst) && !mine.owed.load(Ordering::SeqCst) {
+        return false;
+    }
+    mine.lazy.store(false, Ordering::SeqCst);
+    let owed = mine.owed.swap(false, Ordering::SeqCst);
+    if owed {
+        LAZY_TLB_PAID.fetch_add(1, Ordering::Relaxed);
+    }
+    owed
+}
+
+/// Leave a flush to `cpu` if it has no thread to read through the table.
+/// Whether it was left: if not, the caller interrupts the CPU as before.
+///
+/// The debt is written before the mark is read again. Either that read
+/// still finds the mark, and then [`lazy_tlb_leave`] -- which takes the
+/// mark down before it reads the debt -- finds the debt; or it does not,
+/// and the CPU gets its interrupt. A debt left on a CPU that was then
+/// interrupted anyway costs it one flush more when it next takes a thread
+/// up.
+fn lazy_tlb_defer(cpu: usize) -> bool {
+    let theirs = &LAZY_TLB[cpu];
+    if !LAZY_TLB_ON.load(Ordering::Relaxed) || !theirs.lazy.load(Ordering::SeqCst) {
+        return false;
+    }
+    theirs.owed.store(true, Ordering::SeqCst);
+    if !theirs.lazy.load(Ordering::SeqCst) {
+        return false;
+    }
+    LAZY_TLB_DEFERRED.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
 /// The `aspace` argument [`remote_flush_tlb_aspace`] wants for a flush of the
 /// page table rooted at `root`, given the kernel's own root as
 /// [`crate::vm::kernel_vmtoken`] reports it.
@@ -429,6 +557,10 @@ pub fn note_active_vmtoken(token: usize) {
 /// rather than the one the host's thread happens to have.
 pub(crate) fn note_active_vmtoken_on(cpu: usize, token: usize) {
     if cpu < MAX_CORE_NUM {
+        // Another table is not the one this CPU put its thread down with:
+        // whoever flushes the new one must not find the mark of the old.
+        // Taken down before the token says so.
+        LAZY_TLB[cpu].lazy.store(false, Ordering::SeqCst);
         ACTIVE_VMTOKEN[cpu].store(token & !0xfff, Ordering::SeqCst);
     }
 }
@@ -1124,6 +1256,33 @@ pub fn remote_flush_tlb(vaddr: Option<usize>) {
 /// processes on other CPUs stop taking (and stop having to ack) IPIs for
 /// address spaces they have never loaded.
 pub fn remote_flush_tlb_aspace(vaddr: Option<usize>, aspace: Option<usize>) {
+    remote_flush_tlb_aspace_as(vaddr, aspace, Unused::FlushesLater)
+}
+
+/// [`remote_flush_tlb_aspace`] for a flush that page-table pages are freed
+/// after: every CPU with the table loaded is interrupted, those with no
+/// thread running through it too.
+///
+/// Such a CPU reads no user memory, but it may walk the user half of the
+/// table it has loaded for an access it only speculates, and what it then
+/// finds where a table used to be is whatever the frame holds now. Linux
+/// makes the same exception (`freed_tables` in `flush_tlb_mm_range`).
+pub fn remote_flush_tlb_aspace_tables_freed(vaddr: Option<usize>, aspace: Option<usize>) {
+    remote_flush_tlb_aspace_as(vaddr, aspace, Unused::Interrupted)
+}
+
+/// What a flush does about a CPU that has the table loaded and no thread
+/// running through it ([`LazyTlb`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Unused {
+    /// It is left alone, and flushes before it next runs a thread
+    /// ([`lazy_tlb_leave`]).
+    FlushesLater,
+    /// It is interrupted like any other CPU.
+    Interrupted,
+}
+
+fn remote_flush_tlb_aspace_as(vaddr: Option<usize>, aspace: Option<usize>, unused: Unused) {
     let me = crate::cpu::cpu_id() as usize;
     // An id that names no CPU is not ours to shift by or index with. Every
     // other entry point in this module already refuses one -- `ipi_queue` is
@@ -1147,7 +1306,7 @@ pub fn remote_flush_tlb_aspace(vaddr: Option<usize>, aspace: Option<usize>) {
         crate::vm::flush_tlb(None);
         return;
     };
-    remote_flush_tlb_on(me, vaddr, aspace)
+    remote_flush_tlb_with(me, vaddr, aspace, unused)
 }
 
 /// The dense logical id to run the shootdown protocol as, or `None` when
@@ -1164,6 +1323,16 @@ fn shootdown_self(raw: usize) -> Option<usize> {
 /// by the caller that obtained it, and the protocol below must be reachable
 /// with an id chosen by the test rather than by `cpu_id()`.
 pub(crate) fn remote_flush_tlb_on(me: usize, vaddr: Option<usize>, aspace: Option<usize>) {
+    remote_flush_tlb_with(me, vaddr, aspace, Unused::FlushesLater)
+}
+
+/// [`remote_flush_tlb_on`], saying what becomes of a CPU with no thread.
+pub(crate) fn remote_flush_tlb_with(
+    me: usize,
+    vaddr: Option<usize>,
+    aspace: Option<usize>,
+    unused: Unused,
+) {
     debug_assert!(me < MAX_CORE_NUM);
     // Single-core short-circuit — and a corrupt-`cpu_id` safety net.
     //
@@ -1194,6 +1363,12 @@ pub(crate) fn remote_flush_tlb_on(me: usize, vaddr: Option<usize>, aspace: Optio
         for_each_cpu(targets, |cpu| {
             let tok = ACTIVE_VMTOKEN[cpu].load(Ordering::Acquire);
             if tok != 0 && tok != root {
+                targets &= !(1u64 << cpu);
+            } else if unused == Unused::FlushesLater && lazy_tlb_defer(cpu) {
+                // This table (or an unknown one) loaded and no thread
+                // running through it: it flushes when it next takes one up.
+                // Only for a user table -- a kernel flush has no `aspace`
+                // and never gets here.
                 targets &= !(1u64 << cpu);
             }
         });
@@ -1911,6 +2086,8 @@ mod ipi_tests {
         SHOOTDOWN_WAIT_MASK[cpu].store(0, Ordering::SeqCst);
         SHOOTDOWN_ACK_ACTIVE[cpu].store(false, Ordering::SeqCst);
         ACTIVE_VMTOKEN[cpu].store(0, Ordering::SeqCst);
+        LAZY_TLB[cpu].lazy.store(false, Ordering::SeqCst);
+        LAZY_TLB[cpu].owed.store(false, Ordering::SeqCst);
         for target in 0..MAX_CORE_NUM {
             SHOOTDOWN_GOAL[cpu][target].store(0, Ordering::SeqCst);
         }
@@ -2491,6 +2668,229 @@ mod ipi_tests {
         tlb_shootdown_ack_on(2);
         wait_until("the shootdown to finish", || done.load(Ordering::SeqCst));
         t.join().unwrap();
+    }
+
+    // ── a CPU with the table loaded and no thread running through it ───────
+
+    #[test]
+    fn a_cpu_that_put_its_thread_down_is_left_alone_and_flushes_when_it_takes_one_up() {
+        let _g = test_lock();
+        let _smp = Smp::with(3);
+        ACTIVE_VMTOKEN[1].store(0x11_000, Ordering::SeqCst);
+        ACTIVE_VMTOKEN[2].store(0x11_000, Ordering::SeqCst);
+        lazy_tlb_enter_on(1);
+        let untouched = tail(1);
+        let (left, _) = lazy_tlb_stats();
+        let done = alloc::sync::Arc::new(AtomicBool::new(false));
+        let flag = done.clone();
+        let t = std::thread::spawn(move || {
+            remote_flush_tlb_on(0, None, Some(0x11_000));
+            flag.store(true, Ordering::SeqCst);
+        });
+        wait_until_waiting(0, &done);
+        assert_eq!(
+            shootdown_wait_mask(0),
+            1u64 << 2,
+            "only the CPU that runs the address space is waited on"
+        );
+        assert_eq!(
+            tail(1),
+            untouched,
+            "the CPU with no thread was sent nothing"
+        );
+        tlb_shootdown_ack_on(2);
+        wait_until("the shootdown to finish", || done.load(Ordering::SeqCst));
+        t.join().unwrap();
+        assert_eq!(lazy_tlb_stats().0, left + 1);
+        assert!(
+            lazy_tlb_leave_on(1),
+            "the flush left to it is owed when it takes a thread up"
+        );
+        assert!(!lazy_tlb_leave_on(1), "and owed once");
+    }
+
+    #[test]
+    fn a_flush_before_table_pages_are_freed_interrupts_a_cpu_with_no_thread_too() {
+        let _g = test_lock();
+        let _smp = Smp::with(2);
+        ACTIVE_VMTOKEN[1].store(0x11_000, Ordering::SeqCst);
+        lazy_tlb_enter_on(1);
+        let done = alloc::sync::Arc::new(AtomicBool::new(false));
+        let flag = done.clone();
+        let t = std::thread::spawn(move || {
+            remote_flush_tlb_with(0, None, Some(0x11_000), Unused::Interrupted);
+            flag.store(true, Ordering::SeqCst);
+        });
+        wait_until_waiting(0, &done);
+        assert_eq!(shootdown_wait_mask(0), 1u64 << 1);
+        tlb_shootdown_ack_on(1);
+        wait_until("the shootdown to finish", || done.load(Ordering::SeqCst));
+        t.join().unwrap();
+        assert!(
+            !lazy_tlb_leave_on(1),
+            "it was interrupted, so it owes nothing"
+        );
+    }
+
+    #[test]
+    fn a_kernel_flush_interrupts_a_cpu_with_no_thread() {
+        // The kernel's own mappings are read by a CPU with no thread too.
+        let _g = test_lock();
+        let _smp = Smp::with(2);
+        ACTIVE_VMTOKEN[1].store(0x11_000, Ordering::SeqCst);
+        lazy_tlb_enter_on(1);
+        let done = alloc::sync::Arc::new(AtomicBool::new(false));
+        let flag = done.clone();
+        let t = std::thread::spawn(move || {
+            remote_flush_tlb_on(0, Some(0x1000), None);
+            flag.store(true, Ordering::SeqCst);
+        });
+        wait_until_waiting(0, &done);
+        assert_eq!(shootdown_wait_mask(0), 1u64 << 1);
+        tlb_shootdown_ack_on(1);
+        wait_until("the shootdown to finish", || done.load(Ordering::SeqCst));
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn loading_another_table_takes_the_mark_down() {
+        let _g = test_lock();
+        let _smp = Smp::with(2);
+        ACTIVE_VMTOKEN[1].store(0x11_000, Ordering::SeqCst);
+        lazy_tlb_enter_on(1);
+        note_active_vmtoken_on(1, 0x33_000);
+        let done = alloc::sync::Arc::new(AtomicBool::new(false));
+        let flag = done.clone();
+        let t = std::thread::spawn(move || {
+            remote_flush_tlb_on(0, None, Some(0x33_000));
+            flag.store(true, Ordering::SeqCst);
+        });
+        wait_until_waiting(0, &done);
+        assert_eq!(
+            shootdown_wait_mask(0),
+            1u64 << 1,
+            "a CPU that loaded the table since it put its thread down runs it"
+        );
+        tlb_shootdown_ack_on(1);
+        wait_until("the shootdown to finish", || done.load(Ordering::SeqCst));
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn a_cpu_that_put_nothing_down_owes_nothing_and_an_id_that_names_none_is_ignored() {
+        let _g = test_lock();
+        let _smp = Smp::with(2);
+        assert!(!lazy_tlb_leave_on(1));
+        assert!(
+            !lazy_tlb_defer(1),
+            "a CPU that runs a thread gets its interrupt"
+        );
+        assert!(!lazy_tlb_leave_on(1), "and a refused flush leaves no debt");
+        lazy_tlb_enter_on(MAX_CORE_NUM);
+        assert!(!lazy_tlb_leave_on(MAX_CORE_NUM));
+        assert!(!lazy_tlb_leave_on(usize::MAX));
+    }
+
+    #[test]
+    fn with_the_switch_off_a_cpu_with_no_thread_is_interrupted_as_before() {
+        struct On;
+        impl Drop for On {
+            fn drop(&mut self) {
+                set_lazy_tlb(true);
+            }
+        }
+        let _g = test_lock();
+        let _smp = Smp::with(2);
+        ACTIVE_VMTOKEN[1].store(0x11_000, Ordering::SeqCst);
+        lazy_tlb_enter_on(1);
+        let _on = On;
+        set_lazy_tlb(false);
+        assert!(!lazy_tlb_defer(1));
+        assert!(!lazy_tlb_leave_on(1), "and nothing was left to it");
+        lazy_tlb_enter_on(1);
+        set_lazy_tlb(true);
+        assert!(lazy_tlb_defer(1));
+        // Turned off with a flush already left: the CPU still makes it.
+        set_lazy_tlb(false);
+        assert!(lazy_tlb_leave_on(1));
+    }
+
+    /// The two halves against each other: a CPU putting a thread down and
+    /// taking it up again while another changes its mappings without pause.
+    /// Whenever the first runs the thread, every change the second has
+    /// finished with -- left to it, or waited for -- has been flushed there.
+    #[test]
+    fn no_change_is_finished_while_the_cpu_runs_without_its_flush() {
+        use core::sync::atomic::AtomicU64 as U64;
+        let _g = test_lock();
+        let _smp = Smp::with(2);
+        static CHANGED: U64 = U64::new(0);
+        static FINISHED: U64 = U64::new(0);
+        static FLUSHED: U64 = U64::new(0);
+        static ASKED: AtomicBool = AtomicBool::new(false);
+        static STOP: AtomicBool = AtomicBool::new(false);
+        for a in [&CHANGED, &FINISHED, &FLUSHED] {
+            a.store(0, Ordering::SeqCst);
+        }
+        ASKED.store(false, Ordering::SeqCst);
+        STOP.store(false, Ordering::SeqCst);
+        // What a flush on the CPU covers: every change made before it.
+        fn flush() {
+            let upto = CHANGED.load(Ordering::SeqCst);
+            FLUSHED.fetch_max(upto, Ordering::SeqCst);
+        }
+        let cpu = std::thread::spawn(|| {
+            let mut wakes = 0u64;
+            while !STOP.load(Ordering::SeqCst) {
+                lazy_tlb_enter_on(1);
+                for _ in 0..(wakes % 7) {
+                    core::hint::spin_loop();
+                }
+                if lazy_tlb_leave_on(1) {
+                    flush();
+                }
+                // Running: an interrupt is taken at once, and nothing the
+                // other side finished may be unflushed.
+                for _ in 0..(wakes % 5 + 1) {
+                    if ASKED.swap(false, Ordering::SeqCst) {
+                        flush();
+                    }
+                    let finished = FINISHED.load(Ordering::SeqCst);
+                    let flushed = FLUSHED.load(Ordering::SeqCst);
+                    assert!(
+                        flushed >= finished,
+                        "change {} was finished and the CPU ran with flush {}",
+                        finished,
+                        flushed
+                    );
+                }
+                // An interrupt asked for while it ran is taken before the
+                // thread is put down, as a real one is taken either way.
+                if ASKED.swap(false, Ordering::SeqCst) {
+                    flush();
+                }
+                wakes += 1;
+            }
+            // Whatever was asked of it last.
+            flush();
+        });
+        for _ in 0..20_000 {
+            let change = CHANGED.fetch_add(1, Ordering::SeqCst) + 1;
+            if !lazy_tlb_defer(1) {
+                ASKED.store(true, Ordering::SeqCst);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while FLUSHED.load(Ordering::SeqCst) < change {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the CPU never answered"
+                    );
+                    std::thread::yield_now();
+                }
+            }
+            FINISHED.fetch_max(change, Ordering::SeqCst);
+        }
+        STOP.store(true, Ordering::SeqCst);
+        cpu.join().unwrap();
     }
 
     #[test]

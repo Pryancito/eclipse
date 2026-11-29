@@ -440,6 +440,31 @@ pub fn release_user_paging_for_idle() {
     }
 }
 
+/// What a CPU does when it puts down the thread it ran -- its poll is over,
+/// or it waits in the middle of one (`crate::thread::SyncWait`): until
+/// [`take_up_user_paging`] nothing on it reads or writes user memory, so a
+/// flush of the table it leaves loaded is left to it instead of
+/// interrupting it (`crate::common::ipi::LazyTlb`).
+///
+/// The table stays loaded all the same: the kernel's tasks run under it,
+/// and so does the idle loop when the table is one it may keep.
+pub fn put_down_user_paging() {
+    crate::common::ipi::lazy_tlb_enter();
+}
+
+/// What a thread does after loading its page table and before it touches
+/// user memory: make the flush that was left to this CPU since it put a
+/// thread down ([`put_down_user_paging`]), if one was.
+///
+/// The load itself flushes when it changes the table, so the flush here is
+/// one more than needed then: only when a flush was left and the thread
+/// taken up is of another process.
+pub fn take_up_user_paging() {
+    if crate::common::ipi::lazy_tlb_leave() {
+        crate::vm::flush_tlb(None);
+    }
+}
+
 /// Every [`PageSize`] is used as a mask: `align_down` and `page_offset` do
 /// `addr & !(size - 1)` and `addr & (size - 1)`, which is only the intended
 /// arithmetic while each value is a power of two. A new variant that is not

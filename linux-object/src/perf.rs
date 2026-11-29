@@ -1285,6 +1285,17 @@ pub fn kernel_report() -> String {
             misses
         );
     }
+    // A CPU that has a process's page table loaded and no thread running
+    // through it is not interrupted for a flush of it: each one left is an
+    // interrupt not sent and a wait the flusher did not make, and the
+    // second number is how many times a CPU found one to make when it took
+    // a thread up.
+    let (left, made) = kernel_hal::lazy_tlb_stats();
+    let _ = writeln!(
+        out,
+        "tlb flushes:  {} left to a CPU with no thread instead of interrupting it, {} made on taking one up",
+        left, made
+    );
     // How long a task that became runnable waited for a CPU. The one interval
     // no other line here can see: both ends of it are in the scheduler, on
     // (usually) different CPUs, and every mechanism between them has already
