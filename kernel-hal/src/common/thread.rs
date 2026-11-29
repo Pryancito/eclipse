@@ -259,6 +259,10 @@ pub struct SyncWait {
     thread: Option<alloc::sync::Arc<dyn core::any::Any + Send + Sync>>,
     #[cfg(target_os = "none")]
     away: bool,
+    /// When the thread was put down: what it waits from there on is not
+    /// CPU time of its own, whatever the poll it is in the middle of spans.
+    #[cfg(target_os = "none")]
+    since: core::time::Duration,
 }
 
 impl SyncWait {
@@ -269,6 +273,8 @@ impl SyncWait {
             thread: None,
             #[cfg(target_os = "none")]
             away: false,
+            #[cfg(target_os = "none")]
+            since: core::time::Duration::ZERO,
         }
     }
 
@@ -288,6 +294,7 @@ impl SyncWait {
                     // kernel task that waits had put none down, and takes
                     // none up when the wait is over.
                     crate::vm::put_down_user_paging();
+                    self.since = crate::timer::timer_now();
                 }
             }
             executor::sched_yield();
@@ -341,7 +348,9 @@ impl SyncKick {
 impl Drop for SyncWait {
     fn drop(&mut self) {
         if let Some(thread) = self.thread.take() {
-            crate::KHANDLER.resume_thread(&thread);
+            let away = crate::timer::timer_now().saturating_sub(self.since);
+            crate::kstats::note_away(away.as_nanos() as u64);
+            crate::KHANDLER.resume_thread(&thread, away);
             crate::thread::set_current_thread(Some(thread));
         }
     }

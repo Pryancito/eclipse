@@ -35,9 +35,12 @@ pub trait KernelHandler: Send + Sync + 'static {
     /// ([`SyncWait`](crate::thread::SyncWait)) has it again: load its
     /// address space on this CPU, as the start of a poll does.
     ///
+    /// `away` is how long it was without the CPU: time of its poll that it
+    /// did not run, and that the poll must not count as CPU time of its own.
+    ///
     /// Defaults to nothing, for a handler with one address space (libos,
     /// tests).
-    fn resume_thread(&self, _thread: &Arc<dyn Any + Send + Sync>) {}
+    fn resume_thread(&self, _thread: &Arc<dyn Any + Send + Sync>, _away: core::time::Duration) {}
 
     /// Get memory usage: (used_bytes, total_bytes)
     fn memory_usage(&self) -> (usize, usize) {

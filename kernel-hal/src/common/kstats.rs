@@ -179,11 +179,13 @@ static IDLE_CB_TOTAL: AtomicU64 = AtomicU64::new(0);
 static IDLE_CB_BUSY: AtomicU64 = AtomicU64::new(0);
 
 /// Per-CPU user-/kernel-mode nanoseconds, attributed by `ThreadSwitchFuture::poll`
-/// (zircon-object) from the wall-clock span of one `Future::poll` call — the
-/// only span that can never include time a thread spent blocked, since `poll`
-/// is synchronous and cannot itself await. These back the `user`/`system`
-/// columns of `/proc/stat` and (summed with `IDLE_NS_PERCPU`) let `idle` there
-/// agree with the halt-time-based figure `/proc/perf/kernel` already reports.
+/// (zircon-object) from the wall-clock span of one `Future::poll` call, less
+/// what its thread waited put down inside it (`thread::SyncWait`, counted in
+/// [`note_away`]): a `poll` cannot await, but a thread that waits for a
+/// driver in another process gives its CPU away in the middle of one. These
+/// back the `user`/`system` columns of `/proc/stat` and (summed with
+/// `IDLE_NS_PERCPU`) let `idle` there agree with the halt-time-based figure
+/// `/proc/perf/kernel` already reports.
 static USER_NS_PERCPU: [AtomicU64; MAX_CORE_NUM] = [const { AtomicU64::new(0) }; MAX_CORE_NUM];
 static SYS_NS_PERCPU: [AtomicU64; MAX_CORE_NUM] = [const { AtomicU64::new(0) }; MAX_CORE_NUM];
 
@@ -201,6 +203,24 @@ pub fn note_sys_time(cpu: usize, ns: u64) {
     if cpu < MAX_CORE_NUM {
         SYS_NS_PERCPU[cpu].fetch_add(ns, Relaxed);
     }
+}
+
+/// The waits of threads put down in the middle of a poll, and their
+/// nanoseconds: what `/proc/perf/kernel`'s `sync waits:` line says.
+static AWAY_WAITS: AtomicU64 = AtomicU64::new(0);
+static AWAY_NS: AtomicU64 = AtomicU64::new(0);
+
+/// A thread waited `ns` nanoseconds put down in the middle of a poll: time
+/// that poll's span holds and that is no CPU time of the thread's.
+#[inline(always)]
+pub fn note_away(ns: u64) {
+    AWAY_WAITS.fetch_add(1, Relaxed);
+    AWAY_NS.fetch_add(ns, Relaxed);
+}
+
+/// `(waits, nanoseconds)` of [`note_away`] since boot.
+pub fn away_waits() -> (u64, u64) {
+    (AWAY_WAITS.load(Relaxed), AWAY_NS.load(Relaxed))
 }
 
 /// `(user, system, idle)` for one logical CPU, in USER_HZ (100 Hz) jiffies —
@@ -1726,6 +1746,15 @@ mod tests {
         let (u1, s1, _) = cpu_times_jiffies(CPU);
         assert_eq!(u1 - u0, 3);
         assert_eq!(s1 - s0, 5);
+    }
+
+    #[test]
+    fn a_wait_put_down_is_counted_with_its_time() {
+        // Nothing else notes one on a host: only a kernel's `SyncWait` does.
+        let (waits, ns) = away_waits();
+        note_away(1_500);
+        note_away(500);
+        assert_eq!(away_waits(), (waits + 2, ns + 2_000));
     }
 
     #[test]

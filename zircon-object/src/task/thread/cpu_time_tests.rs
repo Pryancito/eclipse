@@ -131,3 +131,44 @@ fn the_poll_that_ends_a_worker_still_counts_for_its_zircon_process() {
     assert!(proc.signal().contains(Signal::PROCESS_TERMINATED));
     assert_eq!(proc.cpu_time_ns().1, kernel, "moved after termination");
 }
+
+/// A thread put down in the middle of its poll -- it waits for a driver in
+/// another process -- did not run while it waited: the poll that spans the
+/// wait counts what ran around it, and not the wait. A program that draws
+/// through a served GPU read as a full CPU of kernel time, most of it spent
+/// waiting for the driver's answers.
+#[test]
+fn what_a_thread_waits_put_down_inside_a_poll_is_not_its_cpu_time() {
+    struct LinuxExt;
+    let proc = Process::create_with_ext(&Job::root(), "cpu", LinuxExt).unwrap();
+    let thread = Thread::create(&proc, "waits").unwrap();
+    let waiter = thread.clone();
+    let current = CurrentThread(thread.clone());
+    let mut switch = ThreadSwitchFuture::new(
+        thread,
+        Box::pin(async move {
+            let start = std::time::Instant::now();
+            while start.elapsed() < Duration::from_millis(2) {}
+            // Put down for 60 ms, as `SyncWait` reports it when it ends.
+            let down = std::time::Instant::now();
+            std::thread::sleep(Duration::from_millis(60));
+            waiter.resume_on_this_cpu(down.elapsed());
+            drop(current);
+        }),
+    );
+    let polled = async_std::task::block_on(core::future::poll_fn(|cx| {
+        Poll::Ready(Pin::new(&mut switch).poll(cx))
+    }));
+    assert!(polled.is_ready());
+    let (_, kernel) = proc.cpu_time_ns();
+    assert!(
+        kernel >= 2_000_000,
+        "what ran around the wait is still counted: {} ns",
+        kernel
+    );
+    assert!(
+        kernel < 40_000_000,
+        "the 60 ms the thread waited put down were counted as its kernel time: {} ns",
+        kernel
+    );
+}
