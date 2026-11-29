@@ -200,7 +200,15 @@ impl Rm for Mirror {
 
     fn uvm_map_external(&self, _caller: &Caller, m: &ExternalMapping) -> Result<u32, NV_STATUS> {
         *self.mapped.lock() = Some(*m);
+        if m.base == REFUSED_BASE {
+            return Err(0x1a);
+        }
         Ok(0x7171)
+    }
+
+    fn uvm_take_map_failure(&self) -> Option<MapFailure> {
+        let m = (*self.mapped.lock())?;
+        (m.base == REFUSED_BASE).then(|| a_failure(m.base))
     }
 
     fn uvm_free(&self, _caller: &Caller, h_client: u32, h_object: u32) -> NV_STATUS {
@@ -330,6 +338,34 @@ fn owns_of() -> Owns {
             None
         }
     })
+}
+
+/// The base a [`Mirror`] refuses to map at, and what it says of it.
+const REFUSED_BASE: u64 = 0x7fff_e442_3000;
+
+fn a_failure(base: u64) -> MapFailure {
+    MapFailure {
+        stage: 1,
+        status: 0x1a,
+        small_pages: 1,
+        ranges: 1,
+        base,
+        length: 16 << 20,
+        offset: 0,
+        va_start: 0x20_0000,
+        va_limit: 0x7fff_ffff_ffff,
+        internal_start: 0xff_0000_0000,
+        internal_limit: 0xff_ffff_ffff,
+        server_start: 1 << 32,
+        server_limit: (1 << 32) + (512 << 20) - 1,
+    }
+}
+
+#[test]
+fn a_map_failure_goes_whole() {
+    let f = a_failure(0x1234_5000);
+    assert_eq!(decode_failure(&encode_failure(&f)), Some(f));
+    assert_eq!(decode_failure(&encode_failure(&f)[1..]), None);
 }
 
 /// The kernel's end of a link straight to [`answer`] on a [`Mirror`].
@@ -730,6 +766,15 @@ fn uvm_reaches_a_served_rm() {
     };
     assert_eq!(uvm_map_external(&c, &m), Ok(0x7171));
     assert_eq!(*direct.0.mapped.lock(), Some(m));
+    assert_eq!(take_map_failure(), None, "nothing refused");
+    // A refused mapping: where it stopped comes back with the refusal.
+    let refused = ExternalMapping {
+        base: REFUSED_BASE,
+        ..m
+    };
+    assert_eq!(uvm_map_external(&c, &refused), Err(0x1a));
+    assert_eq!(take_map_failure(), Some(a_failure(REFUSED_BASE)));
+    assert_eq!(take_map_failure(), None, "once");
     let r = SkedRange {
         h_client: 5,
         h_device: 6,
