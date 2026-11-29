@@ -148,6 +148,65 @@ fn name(k: usize) -> String {
     }
 }
 
+/// Where the way there and back of a card's ioctls went, apart for the
+/// trips whose server read the request on the caller's CPU (`[1]`) and on
+/// another (`[0]`): trips, µs from the request written to the server's
+/// read (`wake`), µs from that read to the answer heard less what the
+/// server said it spent (`back`), µs from the answer heard to the caller
+/// out of its wait (`exit`), and the trips whose `exit` passed
+/// [`SLOW_EXIT_US`].
+static HOP: [[AtomicU64; HOP_COLS]; 2] = [const { [const { AtomicU64::new(0) }; HOP_COLS] }; 2];
+static HOP_LAST: lock::Mutex<[[u64; HOP_COLS]; 2]> = lock::Mutex::new([[0; HOP_COLS]; 2]);
+const HOP_COLS: usize = 5;
+
+/// An answer heard and not taken up for this long: the caller's CPU was
+/// not given back to it.
+pub const SLOW_EXIT_US: u64 = 100;
+
+/// Where the hop of the trip `op` (with `a`, its first word) went; only a
+/// card's ioctls are counted.
+pub fn note_hop(op: u32, a: u64, wake: u64, back: u64, exit: u64, same_cpu: bool) {
+    if !matches!(kind_of(op, a), Some(k) if (256..512).contains(&k)) {
+        return;
+    }
+    let row = &HOP[same_cpu as usize];
+    for (col, v) in [1, wake, back, exit, (exit > SLOW_EXIT_US) as u64]
+        .iter()
+        .enumerate()
+    {
+        row[col].fetch_add(*v, Ordering::Relaxed);
+    }
+}
+
+/// The hop since the last read, a line for each placement.
+fn hop_report() -> String {
+    let now: [[u64; HOP_COLS]; 2] =
+        core::array::from_fn(|c| core::array::from_fn(|i| HOP[c][i].load(Ordering::Relaxed)));
+    let before = core::mem::replace(&mut *HOP_LAST.lock(), now);
+    hop_report_of(&before, &now)
+}
+
+fn hop_report_of(before: &[[u64; HOP_COLS]; 2], now: &[[u64; HOP_COLS]; 2]) -> String {
+    let mut s = String::new();
+    for (c, cpu) in ["other", "same"].iter().enumerate() {
+        let d: [u64; HOP_COLS] = core::array::from_fn(|i| now[c][i] - before[c][i]);
+        if d[0] == 0 {
+            continue;
+        }
+        let _ = writeln!(
+            s,
+            "hop {} cpu: {} ioctls, wake_us {} back_us {} exit_us {} slow_exits {}",
+            cpu,
+            d[0],
+            d[1] / d[0],
+            d[2] / d[0],
+            d[3] / d[0],
+            d[4]
+        );
+    }
+    s
+}
+
 /// What went since the last read (since boot, the first time), the kinds
 /// that took longest in all first; the longest single trip since boot.
 pub fn report(now_us: u64) -> String {
@@ -167,7 +226,7 @@ pub fn report(now_us: u64) -> String {
         .lock()
         .replace((now_us, now.clone()))
         .unwrap_or((0, alloc::vec![[0; COLS]; KINDS]));
-    report_of(now_us.saturating_sub(since), &before, &now)
+    report_of(now_us.saturating_sub(since), &before, &now) + &hop_report()
 }
 
 fn report_of(window_us: u64, before: &[[u64; COLS]], now: &[[u64; COLS]]) -> String {
@@ -215,6 +274,18 @@ fn report_of(window_us: u64, before: &[[u64; COLS]], now: &[[u64; COLS]]) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hop_says_each_placement_apart_and_leaves_out_one_with_no_trips() {
+        let before = [[0u64; HOP_COLS]; 2];
+        let mut now = before;
+        now[0] = [4, 80, 400, 1200, 1];
+        let s = hop_report_of(&before, &now);
+        assert_eq!(
+            s,
+            "hop other cpu: 4 ioctls, wake_us 20 back_us 100 exit_us 300 slow_exits 1\n"
+        );
+    }
 
     #[test]
     fn a_card_s_ioctl_is_counted_by_its_number_and_other_ops_by_themselves() {
