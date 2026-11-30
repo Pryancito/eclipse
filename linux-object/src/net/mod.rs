@@ -1778,8 +1778,10 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
         }
         self.write(data, to)
     }
-    /// Take up to `_max` file descriptors the peer attached via `SCM_RIGHTS`.
-    fn recv_fds(&self, _max: usize) -> alloc::vec::Vec<Arc<dyn FileLike>> {
+    /// Take every file descriptor the peer attached via `SCM_RIGHTS` to the
+    /// bytes read so far. What the caller does not install it drops, as
+    /// `scm_detach_fds` does, with `MSG_CTRUNC`.
+    fn recv_fds(&self) -> alloc::vec::Vec<Arc<dyn FileLike>> {
         alloc::vec::Vec::new()
     }
     /// Set a socket option.

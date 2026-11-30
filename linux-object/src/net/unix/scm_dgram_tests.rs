@@ -68,7 +68,7 @@ async fn unconnected_dgram_passes_fds_by_address() {
     );
     assert!(fds.is_empty(), "the socket took them");
     assert_eq!(read(&rx).await, b"x");
-    let got = Socket::recv_fds(&*rx, 8);
+    let got = Socket::recv_fds(&*rx);
     assert_eq!(got.len(), 1);
     assert_eq!(tag_of(&got[0]), 7);
     UnixSocketState::unregister("/run/scm-dgram-a");
@@ -90,10 +90,10 @@ async fn connected_dgram_sendto_other_address_sends_fds_there() {
     assert!(b.inner.lock().pending_fds.is_empty());
     assert_eq!(Socket::write(&*a, b"to-b", None), Ok(4));
     assert_eq!(read(&b).await, b"to-b");
-    assert!(Socket::recv_fds(&*b, 8).is_empty());
+    assert!(Socket::recv_fds(&*b).is_empty());
 
     assert_eq!(read(&c).await, b"to-c");
-    let got = Socket::recv_fds(&*c, 8);
+    let got = Socket::recv_fds(&*c);
     assert_eq!(got.len(), 1);
     assert_eq!(tag_of(&got[0]), 9);
     UnixSocketState::unregister("/run/scm-dgram-b");
@@ -119,16 +119,16 @@ async fn full_target_keeps_fds_for_retry() {
 
     let mut buf = vec![0u8; big.len()];
     assert_eq!(Socket::read(&*rx, &mut buf).await.0, Ok(big.len()));
-    assert!(Socket::recv_fds(&*rx, 8).is_empty());
+    assert!(Socket::recv_fds(&*rx).is_empty());
     assert_eq!(
         Socket::send_msg(&*tx, b"12345678", to("/run/scm-dgram-d"), &mut fds),
         Ok(8)
     );
     assert_eq!(read(&rx).await, b"12345678");
-    let got = Socket::recv_fds(&*rx, 8);
+    let got = Socket::recv_fds(&*rx);
     assert_eq!(got.len(), 1, "delivered exactly once");
     assert_eq!(tag_of(&got[0]), 3);
-    assert!(Socket::recv_fds(&*rx, 8).is_empty());
+    assert!(Socket::recv_fds(&*rx).is_empty());
     UnixSocketState::unregister("/run/scm-dgram-d");
 }
 
@@ -189,7 +189,7 @@ fn several_senders(path: &'static str, connected: bool) {
                 assert_eq!(msg.len(), 4);
                 let tag = i32::from_ne_bytes(msg[..4].try_into().unwrap());
                 let id = tag / 10_000 - 1;
-                let got = Socket::recv_fds(&*rx, 8);
+                let got = Socket::recv_fds(&*rx);
                 if id != SENDERS - 1 {
                     assert_eq!(got.len(), 1, "message {} lost its fd", tag);
                     assert_eq!(tag_of(&got[0]), tag, "message {} got another's fd", tag);
@@ -237,13 +237,13 @@ async fn a_stream_hands_its_fds_to_the_first_part_only() {
     assert!(fds.is_empty());
     let mut buf = vec![0u8; filler.len()];
     assert_eq!(Socket::read(&*b, &mut buf).await.0, Ok(filler.len()));
-    assert!(Socket::recv_fds(&*b, 8).is_empty());
+    assert!(Socket::recv_fds(&*b).is_empty());
     assert_eq!(Socket::send_msg(&*a, b"yz", None, &mut fds), Ok(2));
     let mut two = [0u8; 2];
     assert_eq!(Socket::read(&*b, &mut two).await.0, Ok(2));
-    let got = Socket::recv_fds(&*b, 8);
+    let got = Socket::recv_fds(&*b);
     assert_eq!(got.len(), 1);
     assert_eq!(tag_of(&got[0]), 5);
     assert_eq!(Socket::read(&*b, &mut two).await.0, Ok(2));
-    assert!(Socket::recv_fds(&*b, 8).is_empty());
+    assert!(Socket::recv_fds(&*b).is_empty());
 }

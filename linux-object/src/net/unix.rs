@@ -326,6 +326,28 @@ impl UnixInner {
         }
     }
 
+    /// Take the fd batches whose messages have been read into (see
+    /// `recv_fds`). Dropped by the caller with this lock released: the last
+    /// reference to a passed socket may be in there, and its `Drop` locks
+    /// its peer, which can be this very socket.
+    fn take_due_fds(&mut self) -> VecDeque<PendingFds> {
+        let read = self.total_read;
+        let due = self
+            .pending_fds
+            .iter()
+            .take_while(|(offset, _, _)| *offset < read)
+            .count();
+        if due == self.pending_fds.len() {
+            return core::mem::take(&mut self.pending_fds);
+        }
+        let mut out = VecDeque::new();
+        // No memory for the list: they go with the next read instead.
+        if out.try_reserve(due).is_ok() {
+            out.extend(self.pending_fds.drain(..due));
+        }
+        out
+    }
+
     /// Whether `peer` points at `me`.
     fn peer_is(&self, me: &Arc<Mutex<UnixInner>>) -> bool {
         self.peer
@@ -1253,6 +1275,21 @@ impl Socket for UnixSocketState {
             // old order answered `shutdown(SHUT_RD)` with 0 straight away and
             // silently dropped whatever the peer had already sent.
             if !inner.buffer.is_empty() {
+                // Descriptors that came with bytes an earlier read returned
+                // and that nobody collected (a `read`, or a `recvmsg` without
+                // the control buffer, which takes them and drops them) are
+                // the ones Linux closes in `scm_destroy` at the end of that
+                // read. Left here they rode out with the NEXT read's fds,
+                // for the wrong message, and stayed open meanwhile.
+                let stale = if inner
+                    .pending_fds
+                    .front()
+                    .is_some_and(|(offset, _, _)| *offset < inner.total_read)
+                {
+                    inner.take_due_fds()
+                } else {
+                    VecDeque::new()
+                };
                 // Records already read past are spent (a stream read before
                 // the type was known, say); drop them so the head is current.
                 while inner
@@ -1325,6 +1362,8 @@ impl Socket for UnixSocketState {
                     Some(core::mem::take(&mut inner.room_waiters))
                 };
                 drop(inner);
+                // With our lock released: see `take_due_fds`.
+                drop(stale);
                 if let Some(peer) = peer {
                     pulse_writable(&mut peer.lock().eventbus);
                 }
@@ -1691,48 +1730,25 @@ impl Socket for UnixSocketState {
         Ok(0)
     }
 
-    fn recv_fds(&self, max: usize) -> Vec<Arc<dyn FileLike>> {
-        let mut inner = self.inner.lock();
+    /// Every fd batch whose message the reads so far have reached: an fd is
+    /// handed over with the read that returns the first byte of the message
+    /// it was sent with (`offset` is that byte's index, so the gate is a
+    /// strict `<`), as Linux hands `UNIXCB(skb).fp` to the `recvmsg` that
+    /// consumes the skb. They are the caller's to install or to drop
+    /// (`scm_detach_fds`), and the batch's charge goes back to its sender
+    /// here, as it leaves the queue.
+    ///
+    /// Taking only what the caller had room for and keeping the rest at the
+    /// head, as this used to, handed the rest to whatever read came next:
+    /// the fds of one message turned up with another.
+    fn recv_fds(&self) -> Vec<Arc<dyn FileLike>> {
+        let due = self.inner.lock().take_due_fds();
         let mut out: Vec<Arc<dyn FileLike>> = Vec::new();
-        // Deliver an fd batch once the reader has consumed at least the first
-        // byte of the message it was attached to (`offset` is that first byte's
-        // index, so the gate is strict `<`). This hands the fd to the same
-        // recvmsg that returns the message's leading bytes, as Linux does.
-        //
-        // A batch larger than the caller's fd budget used to be refused whole,
-        // and it sits at the HEAD of the queue: the fds never came out, and
-        // neither did any batch behind them — fd passing on that socket was
-        // over for good. A caller sizes its control buffer for the fds it
-        // expects, so one message carrying more than that wedged the
-        // connection. Now the budget takes what fits and the rest stays at the
-        // head, keeping its offset, for the next call.
-        //
-        // (Linux instead drops the leftovers and sets `MSG_CTRUNC`. Holding
-        // them is the more conservative divergence: nothing is lost, and a
-        // caller that asks again gets the rest.)
-        loop {
-            let room = max - out.len();
-            if room == 0 {
-                break;
-            }
-            let ready = match inner.pending_fds.front() {
-                Some((offset, _, _)) => *offset < inner.total_read,
-                None => false,
-            };
-            if !ready {
-                break;
-            }
-            let (offset, mut batch, mut inflight) = inner.pending_fds.pop_front().unwrap();
-            if batch.len() <= room {
-                // Received whole: `inflight` goes with this iteration and
-                // gives the batch back to its sender.
-                out.extend(batch);
+        for (_, batch, _inflight) in due {
+            if out.is_empty() {
+                out = batch;
             } else {
-                let rest = batch.split_off(room);
-                inflight.received(batch.len());
                 out.extend(batch);
-                inner.pending_fds.push_front((offset, rest, inflight));
-                break;
             }
         }
         out
@@ -2565,68 +2581,64 @@ mod fd_passing_tests {
         // Before the receiver has read a byte of that message, the descriptor
         // is not hers yet: Linux delivers it with the recvmsg that returns the
         // message's first data byte.
-        assert!(Socket::recv_fds(&*b, 8).is_empty());
+        assert!(Socket::recv_fds(&*b).is_empty());
         assert_eq!(recv_bytes(&b, 4).await, 4);
-        let got = Socket::recv_fds(&*b, 8);
+        let got = Socket::recv_fds(&*b);
         assert_eq!(got.len(), 1);
         assert!(same(&got[0], &f));
     }
 
     #[async_std::test]
-    async fn a_batch_bigger_than_the_receivers_buffer_no_longer_wedges_the_socket() {
-        // This is the bug. With a control buffer sized for one descriptor, the
-        // three-descriptor batch used to come back empty every single time,
-        // for ever, and block everything queued behind it.
+    async fn a_batch_comes_out_whole_and_in_order() {
+        // However many the receiver has room for: what it cannot install is
+        // its to drop (`scm_detach_fds`, `MSG_CTRUNC`), not the next read's.
         let (a, b) = pair();
         let f: Vec<Arc<dyn FileLike>> = (0..3).map(|_| a_file()).collect();
         send_with(&a, f.clone(), b"hola");
         assert_eq!(recv_bytes(&b, 4).await, 4);
-
-        let mut got: Vec<Arc<dyn FileLike>> = Vec::new();
-        for _ in 0..3 {
-            let round = Socket::recv_fds(&*b, 1);
-            assert_eq!(round.len(), 1, "one descriptor per call, and never zero");
-            got.extend(round);
-        }
-        assert!(Socket::recv_fds(&*b, 1).is_empty());
+        let got = Socket::recv_fds(&*b);
+        assert_eq!(got.len(), 3);
         for (want, have) in f.iter().zip(got.iter()) {
-            assert!(same(want, have), "and in the order they were sent");
+            assert!(same(want, have), "in the order they were sent");
         }
+        assert!(Socket::recv_fds(&*b).is_empty());
     }
 
     #[async_std::test]
-    async fn what_does_not_fit_stays_at_the_head_and_does_not_block_the_rest() {
+    async fn one_read_over_two_messages_takes_both_batches() {
         let (a, b) = pair();
         let first: Vec<Arc<dyn FileLike>> = (0..3).map(|_| a_file()).collect();
         let second = a_file();
         send_with(&a, first.clone(), b"uno");
         send_with(&a, vec![second.clone()], b"dos");
         assert_eq!(recv_bytes(&b, 6).await, 6);
-
-        // Room for two: two of the first batch come out, the third stays put,
-        // and the later batch stays behind it rather than jumping the queue.
-        let got = Socket::recv_fds(&*b, 2);
-        assert_eq!(got.len(), 2);
-        assert!(same(&got[0], &first[0]) && same(&got[1], &first[1]));
-
-        let rest = Socket::recv_fds(&*b, 8);
-        assert_eq!(rest.len(), 2);
-        assert!(same(&rest[0], &first[2]));
-        assert!(same(&rest[1], &second));
+        let got = Socket::recv_fds(&*b);
+        assert_eq!(got.len(), 4);
+        assert!(same(&got[0], &first[0]) && same(&got[2], &first[2]));
+        assert!(same(&got[3], &second));
     }
 
+    /// A read that does not collect the descriptors of the message it
+    /// reads into (a plain `read`, a `recvmsg` with no control buffer) is
+    /// the end of them, as `scm_destroy` is on Linux. They used to wait at
+    /// the head of the queue and come out with the NEXT message's: the
+    /// receiver paired a stale fd with the wrong request, the passed file
+    /// stayed open, and the sender's in-flight count never came down.
     #[async_std::test]
-    async fn a_receiver_with_no_room_takes_nothing_and_loses_nothing() {
-        // A recvmsg with no control buffer at all asks for zero descriptors.
-        // They must still be there for the call that does ask.
+    async fn descriptors_a_read_did_not_collect_are_dropped_not_handed_to_the_next() {
         let (a, b) = pair();
-        let f = a_file();
-        send_with(&a, vec![f.clone()], b"hola");
+        let one = a_file();
+        let two = a_file();
+        send_with(&a, vec![one.clone()], b"aaaa");
+        send_with(&a, vec![two.clone()], b"bbbb");
+        // The first message read by something that takes no descriptors.
         assert_eq!(recv_bytes(&b, 4).await, 4);
-        assert!(Socket::recv_fds(&*b, 0).is_empty());
-        let got = Socket::recv_fds(&*b, 4);
-        assert_eq!(got.len(), 1);
-        assert!(same(&got[0], &f));
+        assert_eq!(recv_bytes(&b, 4).await, 4);
+        let got = Socket::recv_fds(&*b);
+        assert_eq!(got.len(), 1, "only the message just read brings its fds");
+        assert!(same(&got[0], &two));
+        assert_eq!(Arc::strong_count(&one), 1, "the uncollected file is closed");
+        assert!(b.inner.lock().pending_fds.is_empty());
     }
 
     #[async_std::test]
@@ -2641,12 +2653,12 @@ mod fd_passing_tests {
         send_with(&a, vec![two.clone()], b"bbbb");
 
         assert_eq!(recv_bytes(&b, 4).await, 4);
-        let got = Socket::recv_fds(&*b, 8);
+        let got = Socket::recv_fds(&*b);
         assert_eq!(got.len(), 1);
         assert!(same(&got[0], &one));
 
         assert_eq!(recv_bytes(&b, 4).await, 4);
-        let got = Socket::recv_fds(&*b, 8);
+        let got = Socket::recv_fds(&*b);
         assert_eq!(got.len(), 1);
         assert!(same(&got[0], &two));
     }
@@ -2658,8 +2670,8 @@ mod fd_passing_tests {
         send_with(&a, vec![a_file()], b"bbbb");
         // Only the first message has been read, so only its descriptor is due.
         assert_eq!(recv_bytes(&b, 4).await, 4);
-        assert_eq!(Socket::recv_fds(&*b, 8).len(), 1);
-        assert!(Socket::recv_fds(&*b, 8).is_empty());
+        assert_eq!(Socket::recv_fds(&*b).len(), 1);
+        assert!(Socket::recv_fds(&*b).is_empty());
     }
 
     #[test]
@@ -2678,7 +2690,7 @@ mod fd_passing_tests {
     #[test]
     fn a_socket_with_nothing_queued_hands_back_nothing() {
         let (_a, b) = pair();
-        assert!(Socket::recv_fds(&*b, 8).is_empty());
+        assert!(Socket::recv_fds(&*b).is_empty());
     }
 }
 

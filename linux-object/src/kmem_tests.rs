@@ -358,10 +358,29 @@ mod queues {
             let mut byte = [0u8; 1];
             let (r, _) = async_std::task::block_on(Socket::read(&*b, &mut byte));
             assert_eq!(r, Ok(1));
-            assert_eq!(Socket::recv_fds(&*b, 2).len(), 2);
-            assert_eq!(acct.inflight(), 1, "two received, one still in flight");
-            assert_eq!(charged(acct), before - 2 * INFLIGHT_FD_COST - 1);
-            // The last one never comes out: closing the socket gives it back.
+            // Out of the queue together: what the receiver does not
+            // install it drops, as `scm_detach_fds` does.
+            assert_eq!(Socket::recv_fds(&*b).len(), 3);
+            assert_eq!(acct.inflight(), 0, "received, none in flight");
+            assert_eq!(
+                charged(acct),
+                before - 3 * INFLIGHT_FD_COST - INFLIGHT_BATCH_COST - 1
+            );
+            drop((a, b));
+            assert_eq!((acct.inflight(), charged(acct)), (0, 0));
+        });
+    }
+
+    #[test]
+    fn passed_descriptors_the_peer_never_reads_go_back_with_the_socket() {
+        as_a_process_limited_to(45_209, 0, |acct| {
+            let a = UnixSocketState::new();
+            let b = UnixSocketState::new();
+            UnixSocketState::connect_pair(&a, &b);
+            let file = || -> Arc<dyn crate::fs::FileLike> { UnixSocketState::new() };
+            let mut fds = alloc::vec![file(), file()];
+            assert_eq!(Socket::send_msg(&*a, b"x", None, &mut fds), Ok(1));
+            assert_eq!(acct.inflight(), 2);
             drop((a, b));
             assert_eq!((acct.inflight(), charged(acct)), (0, 0));
         });

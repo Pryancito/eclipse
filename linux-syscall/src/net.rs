@@ -1552,6 +1552,14 @@ impl Syscall<'_> {
             // when this end asked for credentials, and emit the cmsgs.
             let mut ctrl_written = 0usize;
             let mut ctrunc = false;
+            // The descriptors that came with what was just read are taken
+            // whether or not this call has room for them, as Linux detaches
+            // `UNIXCB(skb).fp` from the skb it consumes: what is not
+            // installed below is dropped -- closed -- with `MSG_CTRUNC`
+            // (`scm_recv` with no control buffer, `scm_detach_fds` with too
+            // small a one). Left on the socket they came out with the next
+            // read's, beside the wrong message, and stayed open meanwhile.
+            let mut fds = socket.recv_fds().into_iter();
             if !hdr.msg_control.is_null() && hdr.msg_controllen >= cmsg.hdr_len {
                 // Credentials, when wanted, are reserved out of the control
                 // buffer BEFORE the descriptors are counted: they are the
@@ -1577,16 +1585,15 @@ impl Syscall<'_> {
                 let creds_room = creds.map_or(0, |_| cmsg.align_up(cmsg.hdr_len + 12));
                 let fd_room = hdr.msg_controllen.saturating_sub(creds_room);
                 let max_fds = fd_room.saturating_sub(cmsg.hdr_len) / 4;
-                let fds = socket.recv_fds(max_fds);
-                let mut installed: Vec<i32> = Vec::with_capacity(fds.len());
-                if !fds.is_empty() {
+                let mut installed: Vec<i32> = Vec::with_capacity(fds.len().min(max_fds));
+                if fds.len() > 0 {
                     let proc = self.linux_process();
                     // Same case as `dup`/`pidfd_getfd`: a new descriptor onto
                     // an already-open description. `add_file` would copy
                     // `O_CLOEXEC` from the FileLike (the sender's bit);
                     // Linux keys it off `MSG_CMSG_CLOEXEC` alone.
                     let cloexec = scm_rights_cloexec(flags);
-                    for fl in fds {
+                    for fl in fds.by_ref().take(max_fds) {
                         installed.push(proc.add_file_cloexec(fl, cloexec)?.into());
                     }
                 }
@@ -1636,6 +1643,10 @@ impl Syscall<'_> {
             // `msg_flags`.
             if !hdr.msg_control.is_null() {
                 self.write_msg_controllen(msg_addr, ctrl_written)?;
+            }
+            if fds.len() > 0 {
+                ctrunc = true;
+                drop(fds);
             }
             // Report truncation (and any other recv flags) via msg_flags ---
             // at offset 24 for a 32-bit caller, where the native 48 is twenty
