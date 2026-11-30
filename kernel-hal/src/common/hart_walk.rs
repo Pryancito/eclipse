@@ -194,11 +194,16 @@ impl HartWalk {
         ready
     }
 
-    /// The pending node's `status` property. Anything but `"okay"` drops it:
-    /// the device tree is telling us this core is fused off, reserved, or
-    /// failed self-test. Returns the hart id it dropped, for the boot log.
+    /// The pending node's `status` property. Anything but `"okay"` or `"ok"`
+    /// drops it: the device tree is telling us this core is fused off,
+    /// reserved, or failed self-test. Returns the hart id it dropped, for the
+    /// boot log.
+    ///
+    /// `"ok"` is the legacy spelling, and Linux `__of_device_is_status()`
+    /// (drivers/of/base.c) still takes it as available; a blob that writes it
+    /// lost every secondary hart, silently.
     pub fn see_status(&mut self, status: &str) -> Option<usize> {
-        if status == "okay" {
+        if status == "okay" || status == "ok" {
             return None;
         }
         self.pending.take()
@@ -417,6 +422,10 @@ mod tests {
         let (without, _, _) = walk(0, 8, 63, &[node("cpu@1")], &see);
         assert_eq!(with, [1]);
         assert_eq!(with, without);
+        // Linux `__of_device_is_status()` takes the legacy "ok" as well as
+        // "okay": a blob that writes it has every secondary hart.
+        let (legacy, _, _) = walk(0, 8, 63, &[node_with("cpu@1", "ok")], &see);
+        assert_eq!(legacy, [1], "status = \"ok\" lost the hart");
     }
 
     #[test]
