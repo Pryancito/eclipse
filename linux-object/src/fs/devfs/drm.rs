@@ -640,6 +640,14 @@ pub fn scanout_paused() -> bool {
              reanudar (bring-up colgado o abortado) -- se reanuda el scanout para no dejar \
              el escritorio congelado"
         );
+        // The same debt the explicit resume pays: a CRTC turned off inside
+        // the window is owed its black. Without it the wedge this watchdog
+        // exists for -- a bring-up that never reaches
+        // `set_scanout_paused(false)` -- left the last frame lit for good on
+        // a CRTC the client had turned off (DPMS off, a screen lock). Only
+        // the black: a frame owed back is still put up by the next draw path
+        // through [`SCANOUT_STALE`], as the doc above says.
+        quiet_window::pause_lifted();
     }
     false
 }

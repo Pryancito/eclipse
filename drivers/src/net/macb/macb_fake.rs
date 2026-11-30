@@ -9,7 +9,13 @@
 //!
 //! - **`MAN`**: escribirlo arranca una transaccion MDIO, y hasta que acaba el
 //!   `IDLE` de `NSR` esta a cero. Un falso que guardara `MAN` y nada mas
-//!   dejaria pasar un driver que no espera.
+//!   dejaria pasar un driver que no espera. Y la transaccion **no acaba dentro
+//!   de la escritura**: una trama de clausula 22 son unos 64 ciclos de MDC,
+//!   25--30 us a 2,5 MHz, asi que el falso tiene `IDLE` bajo durante
+//!   [`MDIO_BUSY_READS`] lecturas de `NSR` y solo al subirlo pone el dato en
+//!   `MAN`. Un driver que leyera `MAN` sin esperar despues de escribirlo se
+//!   llevaria lo que hubiera antes (Linux `macb_mdio_wait_for_idle` espera
+//!   antes y despues).
 //! - **`IDR`/`IER`**: no son registros, son ordenes que quitan y ponen bits de
 //!   `IMR`.
 //! - **`TSR`/`RSR`/`ISR`**: se limpian escribiendo unos, no se guardan.
@@ -34,6 +40,10 @@ const WINDOW_BYTES: usize = MACB_WINDOW_BYTES;
 /// Los tres registros que **se limpian escribiendo unos** y no guardan lo
 /// escrito. Su valor de verdad vive en `State::w1c`.
 const WRITE_ONE_TO_CLEAR: [usize; 3] = [TSR, RSR, ISR];
+
+/// Cuantas lecturas de `NSR` con `IDLE` bajo dura una transaccion MDIO. La
+/// que hace el numero `MDIO_BUSY_READS` ya la ve terminada.
+pub(super) const MDIO_BUSY_READS: u32 = 3;
 
 /// El `IDNUM` que el GEM del RP1 declara. Linux solo exige que sea 2 o mas.
 pub(super) const GEM_IDNUM: u32 = 2;
@@ -73,6 +83,9 @@ struct State {
     phy_writes: Vec<(u8, u32, u16)>,
     /// Cuantas transacciones MDIO se han arrancado.
     mdio_starts: u32,
+    /// La transaccion MDIO en marcha: la palabra de `MAN` que la arranco y
+    /// cuantas lecturas de `NSR` le quedan hasta acabar.
+    mdio_busy: Option<(u32, u32)>,
     /// Toda escritura del driver, en orden: (offset, valor). Es la unica
     /// forma de comprobar una ordenacion desde el anfitrion.
     writes: Vec<(usize, u32)>,
@@ -116,6 +129,7 @@ impl Hw {
             phy: BTreeMap::new(),
             phy_writes: Vec::new(),
             mdio_starts: 0,
+            mdio_busy: None,
             writes: Vec::new(),
             desc_writes: Vec::new(),
         };
@@ -310,6 +324,18 @@ pub(super) fn on_read(base: usize, off: usize, val: u32) -> u32 {
             return val;
         }
         st.reads.push(off);
+        if off == NSR {
+            if let Some((man, quedan)) = st.mdio_busy {
+                if quedan > 1 {
+                    st.mdio_busy = Some((man, quedan - 1));
+                } else {
+                    // Esta lectura es la que ve acabar la transaccion.
+                    st.mdio_busy = None;
+                    st.man_finish(man);
+                    return val | NSR_IDLE;
+                }
+            }
+        }
         if off == ISR && st.regs[GEM_DCFG1 / 4] & DCFG1_IRQCOR != 0 {
             st.w1c.insert(ISR, 0);
             st.regs[ISR / 4] = 0;
@@ -378,10 +404,14 @@ impl State {
         self.regs[NCR / 4] = val & !NCR_CLRSTAT;
     }
 
-    /// Atiende una escritura de `MAN`: la transaccion MDIO entera.
+    /// Atiende una escritura de `MAN`: arranca la transaccion MDIO.
     ///
     /// El `IDLE` de `NSR` se baja al arrancar y se sube al acabar, que es el
-    /// unico sitio donde el driver puede notar si deja de esperar.
+    /// unico sitio donde el driver puede notar si deja de esperar. Acaba
+    /// [`MDIO_BUSY_READS`] lecturas de `NSR` despues ([`man_finish`]); hasta
+    /// entonces `MAN` guarda lo que se escribio, no el dato del PHY.
+    ///
+    /// [`man_finish`]: State::man_finish
     fn man_cmd(&mut self, val: u32) {
         self.mdio_starts += 1;
         self.regs[NSR / 4] &= !NSR_IDLE;
@@ -389,7 +419,13 @@ impl State {
         if self.faults.mdio_never_idle {
             return;
         }
+        self.mdio_busy = Some((val, MDIO_BUSY_READS));
+    }
 
+    /// Acaba la transaccion que arranco `val`: el dato del PHY va a `MAN` en
+    /// una lectura, el registro del PHY cambia en una escritura, y `IDLE`
+    /// vuelve a subir.
+    fn man_finish(&mut self, val: u32) {
         let pmd = ((val >> MAN_PHYA_SHIFT) & MAN_PHYA_MASK) as u8;
         let reg = (val >> MAN_REGA_SHIFT) & MAN_REGA_MASK;
         let op = (val >> MAN_RW_SHIFT) & MAN_RW_MASK;

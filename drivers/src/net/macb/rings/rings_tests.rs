@@ -290,14 +290,20 @@ fn a_frame_arrives_and_comes_out_whole() {
 
     let mut buf = [0u8; 256];
     let n = rings.recv(&mut buf).unwrap();
-    assert_eq!(n, trama.len(), "la longitud se llevo los dos de alineacion");
+    assert_eq!(n, trama.len(), "la trama salio recortada o alargada");
     assert_eq!(&buf[..n], &trama[..]);
     assert!(!rings.can_recv());
 }
 
-/// Los dos bytes de alineacion que el MAC mete delante **estan dentro** de la
-/// longitud que declara el descriptor: no restarlos entrega dos bytes de
-/// basura al principio de cada trama y una longitud de mas.
+/// Los dos bytes de alineacion que el MAC mete delante (`NCFGR.RBOF`) **no
+/// estan dentro** de la longitud que declara el descriptor: el campo de 12 bits
+/// es la longitud de la trama recibida (sin FCS, con `DRFCS`), y el
+/// desplazamiento del buffer va aparte. Linux `gem_rx` hace `skb_put(skb, len)`
+/// con `len = ctrl & rx_frm_len_mask` sobre un skb ya desplazado con
+/// `skb_reserve(NET_IP_ALIGN)`, y `macb_rx_frame` lo dice sin rodeos:
+/// `len += NET_IP_ALIGN` antes de copiar desde el principio del buffer.
+/// Restarlos se come los dos ultimos bytes de cada trama, y IP la tira porque
+/// su longitud total no cabe en lo que llego.
 #[test]
 fn the_two_alignment_bytes_the_mac_prepends_are_not_part_of_the_frame() {
     let hw = Hw::new();
@@ -306,7 +312,7 @@ fn the_two_alignment_bytes_the_mac_prepends_are_not_part_of_the_frame() {
     deliver_frame(&rings, 0, &trama);
 
     let declarada = rings.rx.read(0, DESC_CTRL) & RX_FRMLEN_MASK;
-    assert_eq!(declarada, trama.len() as u32 + RX_IP_ALIGN);
+    assert_eq!(declarada, trama.len() as u32);
 
     let mut buf = [0u8; 16];
     let n = rings.recv(&mut buf).unwrap();
@@ -367,8 +373,8 @@ fn a_split_frame_that_does_not_fit_either_is_still_dropped_not_held() {
     assert!(!rings.can_recv(), "se quedo atascada en el anillo");
 }
 
-/// Una longitud que no puede ser tampoco se entrega: ni una que no da ni para
-/// los dos bytes de alineacion, ni una que se sale del buffer.
+/// Una longitud que no puede ser tampoco se entrega: ni una trama vacia, ni una
+/// que con los dos bytes de alineacion delante se sale del buffer.
 #[test]
 fn a_length_the_buffer_cannot_hold_is_refused_rather_than_copied() {
     let hw = Hw::new();
@@ -381,9 +387,8 @@ fn a_length_the_buffer_cannot_hold_is_refused_rather_than_copied() {
     rings.rx.write(0, DESC_ADDR, addr | RX_USED);
     assert_eq!(rings.recv(&mut buf).err(), Some(DeviceError::IoError));
 
-    // Y una que no llega ni a los dos bytes de alineacion, que restados
-    // darian la vuelta.
-    rings.rx.write(1, DESC_CTRL, RX_SOF | RX_EOF | 1);
+    // Y una vacia: el MAC no entrega tramas de cero bytes.
+    rings.rx.write(1, DESC_CTRL, RX_SOF | RX_EOF);
     let addr = rings.rx.read(1, DESC_ADDR);
     rings.rx.write(1, DESC_ADDR, addr | RX_USED);
     assert_eq!(rings.recv(&mut buf).err(), Some(DeviceError::IoError));

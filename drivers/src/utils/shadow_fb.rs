@@ -1277,6 +1277,9 @@ mod wc_dirty_tests {
         info: DisplayInfo,
         mem: Mutex<alloc::vec::Vec<u8>>,
         blits: Mutex<alloc::vec::Vec<(u32, u32, u32, u32)>>,
+        /// The pixels each blit handed over, row by row, `width` per row:
+        /// what the panel would have been given.
+        sources: Mutex<alloc::vec::Vec<alloc::vec::Vec<u32>>>,
     }
 
     impl RecordingDisplay {
@@ -1293,10 +1296,22 @@ mod wc_dirty_tests {
                 },
                 mem: Mutex::new(alloc::vec![0u8; size]),
                 blits: Mutex::new(alloc::vec::Vec::new()),
+                sources: Mutex::new(alloc::vec::Vec::new()),
             }
         }
         fn taken(&self) -> alloc::vec::Vec<(u32, u32, u32, u32)> {
+            self.sources.lock().clear();
             core::mem::take(&mut *self.blits.lock())
+        }
+        /// Like [`Self::taken`], with the pixels of each blit beside it.
+        fn taken_with_pixels(
+            &self,
+        ) -> alloc::vec::Vec<((u32, u32, u32, u32), alloc::vec::Vec<u32>)> {
+            let srcs = core::mem::take(&mut *self.sources.lock());
+            core::mem::take(&mut *self.blits.lock())
+                .into_iter()
+                .zip(srcs)
+                .collect()
         }
     }
 
@@ -1322,12 +1337,18 @@ mod wc_dirty_tests {
             &self,
             dst_x: u32,
             dst_y: u32,
-            _src: &[u32],
-            _src_stride: usize,
+            src: &[u32],
+            src_stride: usize,
             width: u32,
             height: u32,
         ) {
             self.blits.lock().push((dst_x, dst_y, width, height));
+            let mut px = alloc::vec::Vec::new();
+            for row in 0..height as usize {
+                let at = row * src_stride;
+                px.extend_from_slice(&src[at..at + width as usize]);
+            }
+            self.sources.lock().push(px);
         }
     }
 
@@ -1410,9 +1431,9 @@ mod wc_dirty_tests {
 
         // Cursor at column 4, row 0 of a 9x18 grid.
         shadow.present_with_cursor(&d, Some((4, 0)), 9, 18);
-        let blits = d.taken();
+        let blits = d.taken_with_pixels();
         assert!(!blits.is_empty(), "the cursor must be drawn");
-        for (x, _, w, _) in &blits {
+        for ((x, _, w, _), _) in &blits {
             assert_eq!(x % 16, 0, "cursor blit starts mid-WC-line at x={}", x);
             assert_eq!(
                 (x + w) % 16,
@@ -1423,17 +1444,24 @@ mod wc_dirty_tests {
         }
 
         // The inversion window: cells 36..45 flip, their WC-line neighbours do
-        // not. Check against the pixels the shadow would hand over.
-        let rect = (32usize, 0usize, 16usize, 18usize);
-        let data = alloc::vec![0x0000_0000u32; 1920 * 64];
-        let mut pixels = Vec::new();
-        ShadowFramebuffer::cell_pixels(&data, 1920, rect, 36..45, &mut pixels);
-        for (i, px) in pixels.iter().take(16).enumerate() {
-            let abs = 32 + i;
-            if (36..45).contains(&abs) {
-                assert_eq!(*px, 0x00FF_FFFF, "column {} should be inverted", abs);
-            } else {
-                assert_eq!(*px, 0, "column {} must NOT be inverted", abs);
+        // not. Checked on the pixels `present_with_cursor` actually handed to
+        // the display, not on `cell_pixels` called by hand with a window the
+        // test wrote: passing the widened rect as the window would flip up to
+        // 15 neighbouring columns on every blink, and only this can see it.
+        let ((x, y, w, h), pixels) = blits
+            .iter()
+            .find(|((x, y, ..), _)| *x == 32 && *y == 0)
+            .expect("no blit covers the cursor cell");
+        assert_eq!((*x, *y, *w, *h), (32, 0, 16, 18));
+        for row in 0..18usize {
+            for i in 0..16usize {
+                let abs = 32 + i;
+                let px = pixels[row * 16 + i];
+                if (36..45).contains(&abs) {
+                    assert_eq!(px, 0x00FF_FFFF, "column {abs} row {row} should be inverted");
+                } else {
+                    assert_eq!(px, 0, "column {abs} row {row} must NOT be inverted");
+                }
             }
         }
     }

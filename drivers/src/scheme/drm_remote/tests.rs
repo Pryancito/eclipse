@@ -395,6 +395,20 @@ impl Transport for Gone {
     fn call(&self, _op: u32, _a: u64, _b: u64, _data: &[u8]) -> Result<(u64, Vec<u8>), i32> {
         Err(ENODEV)
     }
+    // The caller's memory is there as for a live card (a real transport
+    // reaches it whatever became of the driver): what is gone is only the
+    // driver. Without these the struct ioctl's EFAULT came from the default
+    // `read_user`, not from the dead driver.
+    fn read_user(&self, addr: usize, len: usize) -> Result<Vec<u8>, i32> {
+        if addr == 0 {
+            return Err(ioctl::EFAULT);
+        }
+        Ok(unsafe { core::slice::from_raw_parts(addr as *const u8, len) }.to_vec())
+    }
+    fn write_user(&self, addr: usize, bytes: &[u8]) -> Result<(), i32> {
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len()) };
+        Ok(())
+    }
 }
 
 fn pair() -> (Arc<Card>, Remote<Direct>) {
@@ -714,13 +728,17 @@ fn a_closed_file_and_a_gone_process_are_told_to_the_driver() {
     );
 }
 
+/// A card whose driver is gone answers ENODEV, struct ioctl or not: Linux
+/// `drm_ioctl` returns -ENODEV for an unplugged device
+/// (`drm_dev_is_unplugged`), and Mesa and wlroots read that as "the GPU is
+/// gone". EFAULT would read as a client bug.
 #[test]
 fn an_ioctl_to_a_gone_driver_is_its_errno() {
     let remote = Remote::with_hello(Gone, &hello(&Card::default())).unwrap();
-    let word = 0u64;
+    let mut word = 0u64;
     assert_eq!(
-        remote.ioctl(0x4008_6450, &word as *const u64 as usize),
-        Err(ioctl::EFAULT)
+        remote.ioctl(0x4008_6450, &mut word as *mut u64 as usize),
+        Err(ENODEV)
     );
     assert_eq!(remote.ioctl(0x6450, 1), Err(ENODEV));
 }

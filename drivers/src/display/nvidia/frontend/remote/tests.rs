@@ -485,13 +485,17 @@ fn a_served_rm_maps_only_its_process_s_memory() {
     grant(None);
     assert_eq!(rm_map_memory(&mut payload, &a_caller()), (NV_OK, None));
 
-    // System memory it never pinned, and a BAR called system memory.
+    // System memory it never pinned, and a BAR called system memory. The
+    // refusal is the CLIENT's answer, in the payload's status as the RM's
+    // unmap leaves it, and the escape itself succeeded: Linux escape.c puts
+    // a failed `nv_add_mapping_context_to_file` in `pParms->status` and the
+    // ioctl returns 0, and the in-kernel path does the same
+    // (`nvidia-rm-sys` `a_record_that_does_not_hold_up_is_unmapped_at_once`).
+    // An escape status here turned the same failure into an ioctl error on
+    // one path and a payload status on the other.
     for start in [0x2000_0000, 0xe000_0000] {
         grant(Some(system(start, 0x1000)));
-        assert_eq!(
-            rm_map_memory(&mut payload, &a_caller()),
-            (NV_ERR_INVALID_STATE, None)
-        );
+        assert_eq!(rm_map_memory(&mut payload, &a_caller()), (NV_OK, None));
         assert_eq!(payload[0], 0x55, "the RM was told");
         assert_eq!(
             direct.0.unrecorded.swap(0, Ordering::SeqCst),
@@ -623,7 +627,11 @@ fn pages_lent_to_a_served_rm_come_back_when_it_lets_them_go() {
     assert_eq!(counts(), at((3, 3, 4)));
     assert!(AHEAD.lock().is_empty(), "nothing left waiting");
 
-    // Kept when the process goes: unpinned by the kernel, never given back.
+    // Kept when the process goes: the kernel's own pin ends, and the loan
+    // is dropped, never given back. That is the safe half, not a leak: a
+    // give-back is what takes the pages from the GPUs, and those are still
+    // running. What keeps the pages from being anyone else's meanwhile is
+    // the lender's (the loader's `lender_for`, and its tests).
     direct.0.keeps.store(true, Ordering::SeqCst);
     let pages = pinned(0x7300_0000, vec![0x4000]);
     rm_escape_lending(0x2a, &mut payload, &a_caller(), Some(pages));

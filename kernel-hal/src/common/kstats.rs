@@ -783,10 +783,13 @@ pub fn current_timer_cb() -> (u64, u64) {
 }
 
 /// Bitmask of logical CPUs currently parked in idle halt (bit `i` = cpu `i`).
-/// Used by the TLB-shootdown initiator to avoid synchronously waiting on a core
-/// that is halted: a halted core is not executing, and the shootdown IPI it was
-/// sent will flush its TLB when it wakes (before it runs any user instruction),
-/// exactly as the existing budget-exhaustion fire-and-forget fallback relies on.
+///
+/// A diagnostic, read by nothing on the TLB-shootdown path. The shootdown
+/// once skipped waiting on the cores this named; that skip was removed
+/// (`remote_flush_tlb_with` in `ipi.rs`: a core can leave idle and run with a
+/// stale TLB before it takes the IPI, a TOCTOU), and it must not come back on
+/// the strength of this mask, which is sampled with no ordering against the
+/// halt at all.
 pub fn cpu_idle_mask() -> u64 {
     let mut mask = 0u64;
     for (i, c) in CPU_IN_IDLE.iter().enumerate() {
@@ -2160,10 +2163,9 @@ mod tests {
     #[test]
     fn the_idle_mask_puts_each_cpu_in_its_own_bit() {
         let _g = SERIAL.lock();
-        // The TLB-shootdown initiator reads this to decide which cores it may
-        // skip waiting on. A bit in the wrong place lets it skip a core that
-        // is *running*, whose shootdown then becomes fire-and-forget while it
-        // keeps executing against a stale TLB entry.
+        // A diagnostic: a bit in the wrong place names the wrong core as
+        // halted. Nothing on the TLB-shootdown path reads it -- the idle skip
+        // that once did was removed as a TOCTOU (see `cpu_idle_mask`).
         for c in CPU_IN_IDLE.iter() {
             c.store(false, Relaxed);
         }
@@ -2308,15 +2310,26 @@ mod tests {
         // the nap counted and its nanoseconds dropped, a core that sleeps all
         // day reports a thousand naps and no idle time at all, which reads as
         // a core that is pegged.
-        let ns_all = |s: &KStats| -> u64 { s.idle_percpu.iter().map(|(_, _, ns)| *ns).sum() };
-        let before = snapshot();
+        //
+        // Read slot by slot, not summed: a sum over every CPU passes a nap
+        // credited to the wrong core just as well.
+        let _g = SERIAL.lock();
+        let Some(me) = current_slot() else {
+            return;
+        };
+        let ns = || -> Vec<u64> { IDLE_NS_PERCPU.iter().map(|c| c.load(Relaxed)).collect() };
+        let before = ns();
         note_idle(7_000_000);
-        let after = snapshot();
-        assert!(
-            ns_all(&after) >= ns_all(&before) + 7_000_000,
+        let after = ns();
+        assert_eq!(
+            after[me],
+            before[me] + 7_000_000,
             "la siesta no sumo al tiempo de su cpu"
         );
-        assert!(ns_all(&after) <= after.idle_ns);
+        for cpu in (0..MAX_CORE_NUM).filter(|&c| c != me) {
+            assert_eq!(after[cpu], before[cpu], "la siesta sumo a la cpu {}", cpu);
+        }
+        assert!(after.iter().sum::<u64>() <= snapshot().idle_ns);
     }
 
     #[test]

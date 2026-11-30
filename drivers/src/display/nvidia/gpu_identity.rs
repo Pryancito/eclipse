@@ -66,7 +66,9 @@ pub(super) fn arch_from_pmc_boot0(boot0: u32) -> NvidiaArchitecture {
     }
 }
 
-/// NV_PFAULT_FAULT_TYPE ([4:0] of INFO1) decode (Turing dev_fault.ref.txt).
+/// NV_PFAULT_FAULT_TYPE ([4:0] of INFO1) decode (Turing dev_fault.h, tu102:
+/// every code 0x0..=0xf is defined). The poisoned and compression codes are
+/// the ones a GPU error is most often about.
 pub(super) fn fault_reason_name(r: u32) -> &'static str {
     match r {
         0 => "PDE",
@@ -77,21 +79,30 @@ pub(super) fn fault_reason_name(r: u32) -> &'static str {
         5 => "PRIV",
         6 => "RO",
         7 => "WO",
+        8 => "PITCH_MASK",
+        9 => "WORK_CREATION",
         0xa => "BAD_APERTURE",
+        0xb => "COMPRESSION_FAILURE",
+        0xc => "UNSUPPORTED_KIND",
+        0xd => "REGION",
+        0xe => "POISONED",
+        0xf => "ATOMIC",
         _ => "?",
     }
 }
 
-/// NV_PFAULT_ACCESS_TYPE ([19:16] of INFO1) decode.
+/// NV_PFAULT_ACCESS_TYPE ([19:16] of INFO1) decode (tu102 dev_fault.h).
 pub(super) fn fault_access_name(a: u32) -> &'static str {
     match a {
         0 => "READ",
         1 => "WRITE",
         2 => "ATOMIC",
         3 => "PREFETCH",
+        4 => "ATOMIC_WEAK",
         8 => "PHYS_READ",
         9 => "PHYS_WRITE",
         0xa => "PHYS_ATOMIC",
+        0xb => "PHYS_PREFETCH",
         _ => "?",
     }
 }

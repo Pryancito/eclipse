@@ -4236,10 +4236,38 @@ mod move_tests {
         waker.mark_borrowed(false);
         assert!(s.pinned.take_task().is_none());
         // A borrow given back through the old copy changes nothing: its slot
-        // may be another task's by now.
+        // may be another task's by now. So make it so: a new task takes the
+        // slot the moved one left, and is checked out (mid-poll on its CPU)
+        // when the stale copy speaks. An empty slot would prove nothing:
+        // clearing `borrowed` on it is a no-op, so the `moved` guard in
+        // `WakerRef::mark_borrowed` could go and this would still pass.
+        let squatter = s.born.add_task(core::future::pending::<()>(), None);
+        assert_eq!(
+            unmask_priority(squatter),
+            unmask_priority(key),
+            "the new task reuses the slot the moved one left"
+        );
+        let (taken, _squatting, squatting_waker) = s.born.try_take_task().unwrap();
+        assert_eq!(taken, squatter);
+        let slot_state = || {
+            let inner = s.born.get_mut_inner(DEFAULT_PRIORITY);
+            let (page, idx) = inner.page(squatter);
+            (page.is_borrowed(idx), page.has_pending_wake(idx))
+        };
+        assert_eq!(slot_state(), (true, false));
         kept.mark_borrowed(false);
         kept.wake_by_ref();
+        // Still checked out, and not woken: a second checkout of the slot
+        // would put one future on two executors.
+        assert_eq!(
+            slot_state(),
+            (true, false),
+            "the stale copy touched the slot's new occupant"
+        );
+        assert!(s.born.try_take_task().is_none());
         assert!(!s.born.has_ready());
+        squatting_waker.mark_borrowed(false);
+        assert_eq!(slot_state(), (false, false));
         assert!(new.waiting_for_cpu() && kept.waiting_for_cpu());
         let (_, again, waker) = s.pinned.take_task().unwrap();
         assert!(Arc::ptr_eq(&again, &moved));

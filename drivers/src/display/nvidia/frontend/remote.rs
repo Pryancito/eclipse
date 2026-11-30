@@ -167,6 +167,11 @@ pub type Owns = Arc<dyn Fn(u64, u64) -> Option<bool> + Send + Sync>;
 pub type Lender = Arc<dyn Fn(&UserPages) -> Option<Box<dyn Loan>> + Send + Sync>;
 
 /// What a [`Lender`] did, until it is undone.
+///
+/// Dropped without [`give_back`](Self::give_back), it is not undone: the
+/// loan's process is gone, its GPUs may still be reading and writing the
+/// pages, and they stay reachable and pinned for them until whoever lent
+/// them has stopped the GPUs. Only the handle goes.
 pub trait Loan: Send {
     /// The process's RM is done with the pages: its GPUs lose them.
     fn give_back(self: Box<Self>);
@@ -280,8 +285,11 @@ pub fn gone(link: &Arc<dyn Link>) {
         _ => None,
     };
     drop(served);
-    // What it was lent is unpinned (its loans are dropped ungiven) with
-    // the lock let go.
+    // Its loans are dropped with the lock let go, and not given back.
+    // That ends the kernel's own pin of the pages and nothing else: giving
+    // a loan back is what takes the pages from the GPUs, and nobody has
+    // stopped those. What the loader pinned for them it keeps, past the
+    // process, until it has reset them (`Loan`).
     drop(was);
 }
 
@@ -633,11 +641,19 @@ impl Served {
         payload.copy_from_slice(&back[..payload.len()]);
         let raw = decode_mapping(&back[payload.len()..]);
         let mapping = MmapContext::from_raw(&raw);
+        // A mapping refused here is unmapped, and the refusal is the
+        // CLIENT's answer: `map_unrecorded` has the RM write it into the
+        // payload's status. The escape itself keeps the status the RM gave
+        // it, as Linux escape.c does (a failed
+        // `nv_add_mapping_context_to_file` goes in `pParms->status` and the
+        // ioctl returns 0) and as the in-kernel `rm_map_memory` does.
+        // Returning INVALID_STATE as the escape's status made the same
+        // failure an ioctl error here and a payload status there.
         match mapping {
             None if raw.valid != 0 => {
                 warn!("[nvidiactl] RM_MAP_MEMORY: a mapping that is not one ({raw:x?})");
                 self.map_unrecorded(payload, caller, NV_ERR_INVALID_STATE);
-                (NV_ERR_INVALID_STATE, None)
+                (status as NV_STATUS, None)
             }
             Some(m) if !self.may_map(&m) => {
                 warn!(
@@ -645,7 +661,7 @@ impl Served {
                     m.memory, m.start, m.size
                 );
                 self.map_unrecorded(payload, caller, NV_ERR_INVALID_STATE);
-                (NV_ERR_INVALID_STATE, None)
+                (status as NV_STATUS, None)
             }
             mapping => (status as NV_STATUS, mapping),
         }

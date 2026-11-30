@@ -470,21 +470,50 @@ fn dirty_depth(base: usize, size: usize) -> Option<usize> {
 /// The order is the whole of it: the bits first, then this CPU's TLB, then
 /// every other CPU's, and only then does the block go back to its caller.
 /// A CPU that still held one of these entries with the bit set would write
-/// the page without the write being recorded. The block is nobody's but the
-/// caller's while this runs, so nothing writes it in between.
+/// the page without the write being recorded (Intel SDM vol. 3, 4.8: the
+/// processor need not set D again when the cached translation already has
+/// it). The block is nobody's but the caller's while this runs, so nothing
+/// writes it in between.
 ///
-/// What this leaves out: a CPU that cannot take the shootdown is dropped
-/// from it (`remote_flush_tlb_aspace`), as for every other change of a
-/// kernel mapping. If such a CPU later ran on this stack with a stale
-/// entry, a page it wrote would read clean and keep its frames past the
-/// next recycle -- the state every stack was in before the poison existed.
+/// **A flush that did not reach every CPU puts the bits back.** The
+/// shootdown gives up on a CPU whose IPI could not be sent, and never waits
+/// on one that is online but not servicing IPIs yet, so as not to hang; for
+/// an unmap that is a loud, lesser evil. Here it is not: such a CPU may keep
+/// a translation with D set, write a later occupant's frames unrecorded, and
+/// the next bounded poison would leave them below the bound -- a live `cr3`
+/// and a kernel-text `rip`, the one content the resume gate accepts. The
+/// hook's contract ([`executor::set_stack_mark_clean_hook`]) says a page it
+/// cannot promise that for stays as it was. Every page reading written again
+/// is the safe side of that: the next poison of this block is whole, and so
+/// is the next try at forgetting.
+///
+/// It may still be called from `Executor::new` with interrupts off: the
+/// wait pumps this CPU's own shootdown queue and escalates to an NMI, as for
+/// the splits in [`ensure_4k`].
 fn mark_clean(base: usize, size: usize) {
-    let mut pt = current_table();
+    mark_clean_with(&mut current_table(), base, size, || {
+        crate::vm::flush_tlb(None);
+        crate::common::ipi::remote_flush_tlb_kernel_reached_all()
+    });
+}
+
+/// [`mark_clean`] with the flush of every CPU's TLB as a parameter, which
+/// answers whether it reached them all. Returns whether the region now
+/// reads clean.
+fn mark_clean_with(
+    pt: &mut PageTable,
+    base: usize,
+    size: usize,
+    flush_every_cpu: impl FnOnce() -> bool,
+) -> bool {
     if pt.clear_dirty_range(base, size) == 0 {
-        return;
+        return false;
     }
-    crate::vm::flush_tlb(None);
-    crate::common::ipi::remote_flush_tlb_aspace(None, None);
+    if flush_every_cpu() {
+        return true;
+    }
+    pt.mark_dirty_range(base, size);
+    false
 }
 
 /// Register this module's hooks with the scheduler.
@@ -533,8 +562,8 @@ pub fn init() {
     // poisons whole regions, which is always correct.
     unsafe { executor::set_stack_dirty_depth_hook(dirty_depth) };
     // SAFETY: [`mark_clean`] flushes every CPU's TLB after clearing the
-    // bits and before it returns, and leaves alone any page it cannot do
-    // that for.
+    // bits and before it returns, and puts the bits back on every page when
+    // that flush did not reach every online CPU.
     unsafe { executor::set_stack_mark_clean_hook(mark_clean) };
 }
 
@@ -1077,5 +1106,43 @@ mod tests {
         map_4k(a, PAGE_SIZE * 4, MMUFlags::READ);
         assert!(!quarantine_protect(a, PAGE_SIZE * 4));
         assert!(!is_quarantine_fault(a));
+    }
+
+    /// A region poisoned whole reads clean once every CPU's TLB has dropped
+    /// it, and reads written again -- all of it -- when the flush says it
+    /// did not reach every CPU: the bound must then fall back to the whole
+    /// region, not trust a page a skipped CPU may write unrecorded.
+    #[test]
+    fn a_stack_reads_clean_only_after_a_flush_that_reached_every_cpu() {
+        let _g = fresh();
+        let a = BASE + 0x8000_0000;
+        let size = PAGE_SIZE * 8;
+        map_4k(a, size, RW);
+        current_table().mark_dirty_range(a, size);
+        assert_eq!(dirty_depth(a, size), Some(size), "written from boot");
+
+        let mut flushed = false;
+        assert!(mark_clean_with(&mut current_table(), a, size, || {
+            flushed = true;
+            true
+        }));
+        assert!(flushed, "the bits are only forgotten with a flush behind");
+        assert_eq!(dirty_depth(a, size), Some(0));
+
+        // One page written since, and then a flush that left a CPU out.
+        current_table().mark_dirty_range(a + size - PAGE_SIZE, PAGE_SIZE);
+        assert!(!mark_clean_with(&mut current_table(), a, size, || false));
+        assert_eq!(
+            dirty_depth(a, size),
+            Some(size),
+            "a flush that missed a CPU must leave the region reading written"
+        );
+
+        // Nothing recorded: nothing to forget, and no flush asked for.
+        let b = BASE + 0x8100_0000;
+        map_4k(b, size, RW);
+        assert!(!mark_clean_with(&mut current_table(), b, size, || {
+            panic!("a flush for nothing")
+        }));
     }
 }

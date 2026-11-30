@@ -40,6 +40,16 @@ pub use nouveau_uapi::{
     set_gpu_trace_enabled, set_hwflip_enabled, set_scanout_gpu_bringup, set_surfaceflip_enabled,
     surfaceflip_enabled,
 };
+/// How long a blocking `GEM_CPU_PREP` waits before it answers EBUSY: 30 s,
+/// Linux's `nouveau_gem_ioctl_cpu_prep`, which waits
+/// `dma_resv_wait_timeout(.., no_wait ? 0 : 30 * HZ)` and answers -EBUSY
+/// when that runs out. One number for the driver's two waits and for the
+/// async pre-wait in `linux-object`, which must never outlast them. It was
+/// 10 s, in three copies: a job that legitimately took 10-30 s (a long
+/// compute or copy, a first shader compile behind a slow GSP) came back to
+/// Mesa as a failed map.
+pub const CPU_PREP_TIMEOUT_US: u64 = 30_000_000;
+
 /// `GEM_CPU_PREP`'s recogniser and request reader, for the async pre-wait in
 /// `linux-object`: that ioctl blocks, and `INode::io_control` is synchronous,
 /// so without a sleep ahead of it the sync arm can only spin a core.

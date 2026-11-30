@@ -557,16 +557,24 @@ impl TextBuffer for LinearScrollbackBuffer {
             fg: cell.fg,
             flags: Flags::empty(),
         };
-        self.buf.rotate_left(1);
-        let mut new_bottom = if self.history.len() >= 1000 {
-            self.history.pop_front().unwrap_or_default()
-        } else {
-            Vec::with_capacity(width)
-        };
-        new_bottom.clear();
-        new_bottom.resize(width, bg_cell);
-        let old_top = core::mem::replace(&mut self.buf[height - 1], new_bottom);
-        self.history.push_back(old_top);
+        // Only over a cache of exactly `height` rows. `ensure_dims` makes it
+        // so, except mid-panic, when it stands down: then an empty cache made
+        // `rotate_left(1)` panic (`mid <= len`) and a short one made
+        // `buf[height - 1]` panic -- inside the panic handler, on the crash
+        // report's first newline. The cache is left as it is then; the
+        // pixels below still scroll, and they are what carries the report.
+        if self.buf.len() == height {
+            self.buf.rotate_left(1);
+            let mut new_bottom = if self.history.len() >= 1000 {
+                self.history.pop_front().unwrap_or_default()
+            } else {
+                Vec::with_capacity(width)
+            };
+            new_bottom.clear();
+            new_bottom.resize(width, bg_cell);
+            let old_top = core::mem::replace(&mut self.buf[height - 1], new_bottom);
+            self.history.push_back(old_top);
+        }
 
         // 3. Handle scrollback offset and scrolling
         if let Some(offset) = self.scrollback_offset {
@@ -632,13 +640,18 @@ impl TextBuffer for LinearScrollbackBuffer {
             fg: blank.fg,
             flags: Flags::empty(),
         };
-        // Shift the backing cells up within the region.
-        for r in top..=bottom {
-            self.buf[r] = if r + n <= bottom {
-                self.buf[r + n].clone()
-            } else {
-                vec![blank_cell; width]
-            };
+        // Shift the backing cells up within the region -- when the cache
+        // reaches that far. Mid-panic `ensure_dims` stands down and the
+        // cache may be short or empty, and a raw `buf[r]` past its end is a
+        // panic inside the panic handler (see `new_line`).
+        if bottom < self.buf.len() {
+            for r in top..=bottom {
+                self.buf[r] = if r + n <= bottom {
+                    self.buf[r + n].clone()
+                } else {
+                    vec![blank_cell; width]
+                };
+            }
         }
         if self.scrollback_offset.is_some() {
             self.redraw();
@@ -682,13 +695,16 @@ impl TextBuffer for LinearScrollbackBuffer {
             fg: blank.fg,
             flags: Flags::empty(),
         };
-        // Shift the backing cells down within the region (high rows first).
-        for r in (top..=bottom).rev() {
-            self.buf[r] = if r >= top + n {
-                self.buf[r - n].clone()
-            } else {
-                vec![blank_cell; width]
-            };
+        // Shift the backing cells down within the region (high rows first),
+        // when the cache reaches that far (see `scroll_region_up`).
+        if bottom < self.buf.len() {
+            for r in (top..=bottom).rev() {
+                self.buf[r] = if r >= top + n {
+                    self.buf[r - n].clone()
+                } else {
+                    vec![blank_cell; width]
+                };
+            }
         }
         if self.scrollback_offset.is_some() {
             self.redraw();
@@ -1664,6 +1680,49 @@ mod scrollback_tests {
             screen(&d, 3),
             vec![tag_argb(23), tag_argb(24), blank_argb()]
         );
+    }
+
+    /// Mid-panic, a newline or a region scroll over a cache that is empty or
+    /// short must not panic either. `ensure_dims` stands down while
+    /// panicking, so these used to index the cache raw: `rotate_left(1)` on
+    /// an empty `buf` panics (`mid <= len`), `buf[height - 1]` and
+    /// `buf[r]` on a short one too -- and the crash report's first `\n` was
+    /// a panic inside the panic handler, the blank KERNEL STOP screen this
+    /// module exists to prevent. The pixels still scroll, because the
+    /// report is what is on them.
+    #[test]
+    fn mid_panic_a_newline_or_a_region_scroll_over_a_lost_cache_does_not_panic() {
+        for keep in [0usize, 1] {
+            let (mut lsb, d) = console(4, 3);
+            paint_row(&mut lsb, 1, 25);
+            paint_row(&mut lsb, 2, 26);
+            flush(&lsb);
+            lsb.buf.truncate(keep); // what a corrupted console looks like
+            let _panic = ForcedPanic::new();
+            lsb.new_line(Cell::default());
+            assert_eq!(lsb.buf.len(), keep, "the cache was rebuilt mid-panic");
+            flush(&lsb);
+            assert_eq!(
+                screen(&d, 3),
+                vec![tag_argb(25), tag_argb(26), blank_argb()],
+                "the newline did not scroll the report up (cache of {keep})"
+            );
+            lsb.scroll_region_up(0, 2, 1, Cell::default());
+            lsb.scroll_region_down(0, 2, 1, Cell::default());
+            flush(&lsb);
+            assert_eq!(
+                screen(&d, 3),
+                vec![blank_argb(), tag_argb(26), blank_argb()],
+                "the region scrolls did not move the pixels (cache of {keep})"
+            );
+            lsb.write(2, 0, tagged(27));
+            flush(&lsb);
+            assert_eq!(
+                on_screen(&d, 2),
+                tag_argb(27),
+                "the report's next cell was dropped (cache of {keep})"
+            );
+        }
     }
 
     /// A region scroll while the view is scrolled back moves the cache and

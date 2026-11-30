@@ -1306,7 +1306,26 @@ fn remote_flush_tlb_aspace_as(vaddr: Option<usize>, aspace: Option<usize>, unuse
         crate::vm::flush_tlb(None);
         return;
     };
-    remote_flush_tlb_with(me, vaddr, aspace, unused)
+    remote_flush_tlb_with(me, vaddr, aspace, unused);
+}
+
+/// A full flush of a kernel mapping on every CPU, for a change that is only
+/// sound once it has reached **all** of them: `true` only if every online CPU
+/// other than this one acknowledged it.
+///
+/// [`remote_flush_tlb_aspace`] gives up on two kinds of CPU so as never to
+/// hang: one whose IPI could not be sent ("unreachable -- skipped"), and one
+/// that is online but not servicing IPIs yet ([`IPI_READY`]). For an unmap
+/// or a reprotect that is the lesser evil, and it says so. A caller that can
+/// *undo* its change when the flush fell short -- `stack_guard::mark_clean`,
+/// which puts the dirty bits back -- needs to know, and this tells it. A
+/// corrupt `cpu_id()` gets a local flush and `false`.
+pub fn remote_flush_tlb_kernel_reached_all() -> bool {
+    let Some(me) = shootdown_self(crate::cpu::cpu_id() as usize) else {
+        crate::vm::flush_tlb(None);
+        return false;
+    };
+    remote_flush_tlb_with(me, None, None, Unused::FlushesLater)
 }
 
 /// The dense logical id to run the shootdown protocol as, or `None` when
@@ -1323,17 +1342,27 @@ fn shootdown_self(raw: usize) -> Option<usize> {
 /// by the caller that obtained it, and the protocol below must be reachable
 /// with an id chosen by the test rather than by `cpu_id()`.
 pub(crate) fn remote_flush_tlb_on(me: usize, vaddr: Option<usize>, aspace: Option<usize>) {
-    remote_flush_tlb_with(me, vaddr, aspace, Unused::FlushesLater)
+    remote_flush_tlb_with(me, vaddr, aspace, Unused::FlushesLater);
 }
 
 /// [`remote_flush_tlb_on`], saying what becomes of a CPU with no thread.
+///
+/// Returns whether every online CPU other than `me` either acknowledged the
+/// flush or was left out on purpose (filtered by `aspace`, or deferred by lazy
+/// TLB): `false` when one was skipped as unreachable or because it is online
+/// but not yet [`IPI_READY`]. See [`remote_flush_tlb_kernel_reached_all`].
 pub(crate) fn remote_flush_tlb_with(
     me: usize,
     vaddr: Option<usize>,
     aspace: Option<usize>,
     unused: Unused,
-) {
+) -> bool {
     debug_assert!(me < MAX_CORE_NUM);
+    // Every CPU that may hold a stale entry and that this flush must reach:
+    // everyone online but us. A bit of it that is neither acknowledged nor
+    // filtered out on purpose by the end is a CPU this flush did not reach.
+    let others = cpu_online_mask() & !(1u64 << me);
+    let mut excused = 0u64;
     // Single-core short-circuit — and a corrupt-`cpu_id` safety net.
     //
     // On a uniprocessor boot there is no other CPU that can hold a stale TLB
@@ -1349,7 +1378,9 @@ pub(crate) fn remote_flush_tlb_with(
     // flush is both sufficient and the only safe thing to do.
     if online_cpu_count() <= 1 {
         crate::vm::flush_tlb(vaddr);
-        return;
+        // Truly alone, or the one online CPU is not us (a corrupt id): only
+        // the first is a flush that reached everyone.
+        return others == 0;
     }
     // Always invalidate locally. Gathered range ops skip per-page INVLPG and
     // pay here; callers that already flushed a single page just do it twice.
@@ -1364,17 +1395,20 @@ pub(crate) fn remote_flush_tlb_with(
             let tok = ACTIVE_VMTOKEN[cpu].load(Ordering::Acquire);
             if tok != 0 && tok != root {
                 targets &= !(1u64 << cpu);
+                excused |= 1u64 << cpu;
             } else if unused == Unused::FlushesLater && lazy_tlb_defer(cpu) {
                 // This table (or an unknown one) loaded and no thread
                 // running through it: it flushes when it next takes one up.
                 // Only for a user table -- a kernel flush has no `aspace`
                 // and never gets here.
                 targets &= !(1u64 << cpu);
+                excused |= 1u64 << cpu;
             }
         });
     }
     if targets == 0 {
-        return; // nobody else is servicing IPIs yet, or nobody has this aspace
+        // Nobody else is servicing IPIs yet, or nobody has this aspace.
+        return others & !excused == 0;
     }
     // vpn 0 doubles as the full-flush sentinel (page 0 is never mapped).
     let reason: IpiEntry = IpiReason::TlbShutdown {
@@ -1421,7 +1455,7 @@ pub(crate) fn remote_flush_tlb_with(
         }
     });
     if targets == 0 {
-        return;
+        return others & !excused == 0;
     }
     // Wait until every target's flush watermark reaches its goal. Idle skip was removed:
     // a CPU can leave idle and run user code with a stale TLB before taking the
@@ -1457,7 +1491,7 @@ pub(crate) fn remote_flush_tlb_with(
         if all_acked {
             // The store above already published this iteration's `pending`,
             // which is empty exactly when `all_acked`, so the mask is clear.
-            break;
+            return others & !excused & !targets == 0;
         }
         // Self-pump: if a peer asked US to flush, do it now (non-allocating) so
         // it isn't blocked on our ack while we block on its.
@@ -3890,3 +3924,6 @@ mod escalation_tests {
 #[cfg(test)]
 #[path = "ipi_cpu_id_bounds_tests.rs"]
 mod cpu_id_bounds_tests;
+#[cfg(test)]
+#[path = "ipi_flush_reach_tests.rs"]
+mod flush_reach_tests;

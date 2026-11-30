@@ -38,13 +38,18 @@ fn cpu_prep_waits_for_the_fences_imported_onto_the_buffers_dma_buf() {
     assert!(resv::add_fence(phys, write_fence, 1, true));
     assert_eq!(prep(NOWAIT), Err(nv::EBUSY), "a reader waits for a write");
     // Blocking, on fences that never land: EBUSY once the deadline has
-    // passed, in virtual time (1 ms per clock read from here on).
+    // passed, in virtual time (1 ms per clock read from here on). The
+    // deadline is Linux's: `nouveau_gem_ioctl_cpu_prep` waits
+    // `dma_resv_wait_timeout(.., no_wait ? 0 : 30 * HZ)` and answers EBUSY
+    // when that runs out. At 10 s a job that legitimately took 10-30 s
+    // (a long compute or copy, a first shader compile behind a slow GSP)
+    // came back to Mesa as a failed map.
     test_clock::set_auto_advance(1_000);
     let t0 = test_clock::now();
     assert_eq!(prep(0), Err(nv::EBUSY));
     let spent = test_clock::now() - t0;
     assert!(
-        (10_000_000..12_000_000).contains(&spent),
+        (30_000_000..32_000_000).contains(&spent),
         "waited the CPU_PREP deadline: {} us",
         spent
     );
