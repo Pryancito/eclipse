@@ -35,8 +35,9 @@
 //!
 //! What this trusts: as with a served card, the borrower is the system's
 //! own stack. It sees and makes every frame of the card; it cannot make the
-//! kernel read or write outside its own memory, and a message that names a
-//! place outside its slot is dropped.
+//! kernel read or write outside its own memory, and a frame that names a
+//! place outside its slot is not sent (its slot still comes back, as for a
+//! frame the card refuses).
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -244,8 +245,8 @@ impl LentCard {
             }
             OP_TX => {
                 let (len, off) = (len as usize, off as usize);
-                if at >= self.tx_slots || !frame_len_ok(len) || off > SLOT || len > SLOT - off {
-                    warn!("lent card: a frame to send outside its slot ({slot}, {len}+{off})");
+                if at >= self.tx_slots {
+                    warn!("lent card: a frame to send in no slot ({slot})");
                     return;
                 }
                 {
@@ -255,6 +256,15 @@ impl LentCard {
                         return;
                     }
                     state.tx_busy |= 1 << at;
+                    if !frame_len_ok(len) || off > SLOT || len > SLOT - off {
+                        // Nothing is sent, and the slot goes back, as for a
+                        // frame the card refuses: the borrower reuses a slot
+                        // only once `OP_TX` comes back for it, so keeping it
+                        // cost one of its slots for good per such frame.
+                        warn!("lent card: a frame to send outside its slot ({slot}, {len}+{off})");
+                        state.tx_done.push_back(slot);
+                        return;
+                    }
                 }
                 let start = (self.rx_slots + at) * SLOT + off;
                 let Some(frame) = window.and_then(|window| window.get(start..start + len)) else {
@@ -976,15 +986,34 @@ mod tests {
         let card = lent(&wire, 1, 2);
         let window = window(&card, &[(0, 1, 60), (1, 1, 60)]);
         let at = Some(&window[..]);
+        // A slot the kernel does not have, and a message that means nothing:
+        // there is no slot to give back.
         card.given((OP_TX, 2, 60, 16), at);
-        card.given((OP_TX, 0, 0, 16), at);
-        card.given((OP_TX, 0, 1515, 16), at);
-        card.given((OP_TX, 0, 1514, 600), at);
-        card.given((OP_TX, 0, 60, u32::MAX), at);
         card.given((7, 0, 60, 16), at);
         card.flush();
         assert!(wire.sent.lock().is_empty());
         assert_eq!(card.next(false), None);
+        // A slot the kernel has, with a length or a place that does not fit
+        // in it: nothing is sent, and the slot comes back each time, as for
+        // a frame the card refuses. The borrower reuses a slot only once
+        // `OP_TX` comes back for it, so keeping it cost one of its slots for
+        // good per such frame (an 802.1Q-tagged 1518 is one).
+        for (len, off) in [(0, 16), (1515, 16), (1514, 600), (60, u32::MAX)] {
+            card.given((OP_TX, 0, len, off), at);
+            card.flush();
+            assert!(wire.sent.lock().is_empty());
+            assert_eq!(
+                card.next(false),
+                Some(Answer::Sent(0)),
+                "slot 0 kept for {len}+{off}"
+            );
+            assert_eq!(card.next(false), None);
+        }
+        // And it is free: a good frame in it goes.
+        card.given((OP_TX, 0, 60, 16), at);
+        assert_eq!(*wire.sent.lock(), [frame(1, 60)]);
+        assert_eq!(card.next(false), Some(Answer::Sent(0)));
+        wire.sent.lock().clear();
         // A frame that cannot be read is not sent, and its slot comes back:
         // no window, or one too short for the slot.
         card.given((OP_TX, 1, 60, 16), None);
