@@ -28,7 +28,7 @@
 //! Fixed pids live in 48_5xx.
 
 use super::*;
-use crate::on_a_thread::on_a_thread;
+use crate::on_a_thread::{hold_children_of, on_a_thread, watch_children_of, WatchedChildren};
 use alloc::boxed::Box;
 use linux_object::process::ProcessExt;
 use rcore_fs_ramfs::RamFS;
@@ -76,15 +76,79 @@ async fn clone(sys: &Syscall<'_>, flags: usize) -> isize {
     by_number(sys, Sys::CLONE, [flags, 0, 0, 0, 0, 0]).await
 }
 
-/// `waitpid(pid, NULL, WNOHANG)`: the pid when that child is already
-/// waitable, 0 while it is still running.
-async fn reap_now(sys: &Syscall<'_>, pid: isize) -> isize {
-    by_number(sys, Sys::WAIT4, [pid as usize, 0, 1, 0, 0, 0]).await
+/// `waitpid(pid, &status, 0)`: blocks until child `pid` is waitable, reaps
+/// it, and answers with its pid and its wait status.
+async fn reap(sys: &Syscall<'_>, pid: isize) -> (isize, i32) {
+    let mut status: i32 = -1;
+    let at = &mut status as *mut i32 as usize;
+    let got = by_number(sys, Sys::WAIT4, [pid as usize, at, 0, 0, 0, 0]).await;
+    (got, status)
+}
+
+/// A vfork-like call made from `sys`, and what Linux promises once it is
+/// back: the child got as far as ending (`ended`, the mark it leaves just
+/// before its thread goes), and a blocking `waitpid` then collects it with
+/// the status of a plain `exit(0)` -- its thread just ends, which is how
+/// every child in this bench ends.
+///
+/// NOT that the child is already waitable. Linux completes `vfork_done` in
+/// `mm_release`, on the child's way out but before `exit_notify` makes it a
+/// zombie, so a `waitpid(pid, WNOHANG)` made right after `vfork` may answer
+/// 0. This bench used to ask exactly that and failed a few runs in a
+/// hundred.
+struct VforkAnswer {
+    pid: isize,
+    ended: bool,
+    reaped: isize,
+    status: i32,
+}
+
+async fn vfork_and_reap(
+    sys: &Syscall<'_>,
+    children: &WatchedChildren,
+    call: impl core::future::Future<Output = isize>,
+) -> VforkAnswer {
+    let pid = call.await;
+    let ended = pid > 0 && children.take_ended(pid as KoID);
+    let (reaped, status) = if pid > 0 {
+        reap(sys, pid).await
+    } else {
+        (0, -1)
+    };
+    VforkAnswer {
+        pid,
+        ended,
+        reaped,
+        status,
+    }
+}
+
+impl VforkAnswer {
+    /// Assert all of it, saying `what` was asked for.
+    fn assert_waited(&self, what: &str) {
+        assert!(self.pid > 0, "{} answered {}", what, self.pid);
+        assert!(
+            self.ended,
+            "{} came back before its child had ended: it did not wait",
+            what
+        );
+        assert_eq!(
+            self.reaped, self.pid,
+            "waitpid did not collect the child {} made",
+            what
+        );
+        assert_eq!(
+            self.status, 0,
+            "the child {} made was not collected as an exit(0)",
+            what
+        );
+    }
 }
 
 /// The name of child `pid`, asked while the call that forked it is still
-/// running: the child is in its parent's job until its own thread finishes
-/// dying, which is where this finds it.
+/// running. The child is in its parent's job only until its own thread
+/// ends, so its parent's children have to be held
+/// ([`hold_children_of`]) for this to find it.
 fn name_of(proc: &Arc<Process>, pid: isize) -> alloc::string::String {
     proc.job()
         .find_process(pid as KoID)
@@ -97,11 +161,10 @@ fn name_of(proc: &Arc<Process>, pid: isize) -> alloc::string::String {
 /// `posix_spawn` can read the child's errno out of the shared page
 /// afterwards.
 ///
-/// What says the wait happened is that the child is ALREADY waitable when
-/// the pid arrives: a `waitpid(pid, WNOHANG)` made right afterwards answers
-/// with that same pid rather than 0. Nothing else in this bench can see it,
-/// and the same question asked of a plain `fork` would be a race rather
-/// than a fact, since `fork` promises nothing about when its child runs.
+/// What says the wait happened is the mark the child leaves as it ends
+/// ([`watch_children_of`]), which is there when the pid arrives; and the
+/// child is then collected by a blocking `waitpid`. See [`VforkAnswer`] for
+/// why "already waitable" is not the question.
 ///
 /// The pids are not compared with each other: collecting one hands it
 /// straight back to the allocator, so the next fork here is given the very
@@ -110,19 +173,15 @@ fn name_of(proc: &Arc<Process>, pid: isize) -> alloc::string::String {
 #[test]
 fn a_vfork_comes_back_only_once_the_child_is_gone() {
     let parent = a_process(48_500, "vforker");
-    let (vforked, reapable, forked) = on_a_thread(&parent, move |sys| {
+    let children = watch_children_of(&parent);
+    let (vforked, forked) = on_a_thread(&parent, move |sys| {
         Box::pin(async move {
-            let vforked = vfork(sys).await;
-            let reapable = reap_now(sys, vforked).await;
+            let vforked = vfork_and_reap(sys, &children, vfork(sys)).await;
             let forked = fork(sys).await;
-            (vforked, reapable, forked)
+            (vforked, forked)
         })
     });
-    assert!(vforked > 0, "vfork answered {}", vforked);
-    assert_eq!(
-        reapable, vforked,
-        "the child was already waitable, so vfork had waited for it"
-    );
+    vforked.assert_waited("vfork");
     assert!(forked > 0, "fork answered {}", forked);
     parent.exit(0);
 }
@@ -134,36 +193,23 @@ fn a_vfork_comes_back_only_once_the_child_is_gone() {
 /// and every libc's `posix_spawn`.
 ///
 /// The two that carry `CLONE_VFORK` both come back with their child already
-/// waitable, which is the half of `CLONE_VM`'s branch this bench can see;
+/// ended, which is the half of `CLONE_VM`'s branch this bench can see;
 /// which address space the child got it cannot, as the module comment says.
 #[test]
 fn the_two_vfork_shapes_both_wait_and_the_plain_fork_does_not() {
     let parent = a_process(48_501, "shapes");
-    let (copied, copied_reapable, shared, shared_reapable, plain) =
-        on_a_thread(&parent, move |sys| {
-            Box::pin(async move {
-                let copied = clone(sys, CLONE_VFORK | SIGCHLD).await;
-                let copied_reapable = reap_now(sys, copied).await;
-                let shared = clone(sys, CLONE_VFORK | CLONE_VM | SIGCHLD).await;
-                let shared_reapable = reap_now(sys, shared).await;
-                let plain = clone(sys, SIGCHLD).await;
-                (copied, copied_reapable, shared, shared_reapable, plain)
-            })
-        });
-    assert!(copied > 0, "CLONE_VFORK|SIGCHLD answered {}", copied);
-    assert_eq!(
-        copied_reapable, copied,
-        "a vfork without CLONE_VM waits for its child just the same"
-    );
-    assert!(
-        shared > 0,
-        "CLONE_VFORK|CLONE_VM|SIGCHLD answered {}",
-        shared
-    );
-    assert_eq!(
-        shared_reapable, shared,
-        "and so does the one that shares the address space"
-    );
+    let children = watch_children_of(&parent);
+    let (copied, shared, plain) = on_a_thread(&parent, move |sys| {
+        Box::pin(async move {
+            let copied = vfork_and_reap(sys, &children, clone(sys, CLONE_VFORK | SIGCHLD)).await;
+            let shared =
+                vfork_and_reap(sys, &children, clone(sys, CLONE_VFORK | CLONE_VM | SIGCHLD)).await;
+            let plain = clone(sys, SIGCHLD).await;
+            (copied, shared, plain)
+        })
+    });
+    copied.assert_waited("CLONE_VFORK|SIGCHLD");
+    shared.assert_waited("CLONE_VFORK|CLONE_VM|SIGCHLD");
     assert!(plain > 0, "SIGCHLD alone answered {}", plain);
     parent.exit(0);
 }
@@ -210,6 +256,10 @@ fn a_forked_child_is_named_after_the_image_its_parent_runs() {
     let named = a_process(48_504, "placeholder");
     named.linux().set_execute_path("/usr/bin/busybox");
     let nameless = a_process(48_505, "placeholder");
+    // Without this the child's thread ends as soon as it starts, and the
+    // child leaves the job while `name_of` is looking for it: "no process N
+    // in the job" in 5 to 17 runs of a hundred.
+    let held = (hold_children_of(&named), hold_children_of(&nameless));
 
     let from_the_path = on_a_thread(&named, move |sys| {
         Box::pin(async move {
@@ -234,6 +284,7 @@ fn a_forked_child_is_named_after_the_image_its_parent_runs() {
         with_no_path, "",
         "a fork names the child after the image, and there is none"
     );
+    drop(held);
     named.exit(0);
     nameless.exit(0);
 }

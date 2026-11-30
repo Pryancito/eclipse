@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::time::Duration;
+use linux_object::process::ProcessExt;
 use linux_object::thread::ThreadExt;
 use std::collections::HashMap;
 use std::sync::{mpsc, Mutex, Once};
@@ -25,7 +26,25 @@ type Call = Box<
     dyn for<'a> FnOnce(&'a Syscall<'a>) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> + Send,
 >;
 
-static CALLS: Mutex<Vec<(KoID, Call)>> = Mutex::new(Vec::new());
+/// Each call, keyed by the thread to make it on, with whom to tell once that
+/// thread has left its process's thread list.
+static CALLS: Mutex<Vec<(KoID, Call, mpsc::Sender<()>)>> = Mutex::new(Vec::new());
+
+/// The thread's `CurrentThread`, which takes the thread off its process's
+/// list when it drops, and the word that it has: sent only after the drop,
+/// on every way out of the thread's future -- the call returning, the call
+/// panicking, or the future being dropped unfinished.
+struct Leaving {
+    current: Option<CurrentThread>,
+    left: mpsc::Sender<()>,
+}
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        drop(self.current.take());
+        let _ = self.left.send(());
+    }
+}
 
 /// What the last panic on each host thread said.
 ///
@@ -64,21 +83,154 @@ fn panic_of(id: ThreadId) -> Option<String> {
 fn run_call(current: CurrentThread) -> Pin<Box<dyn Future<Output = ()> + Send>> {
     Box::pin(async move {
         // A thread the call itself started -- a `fork`'s child, a `clone`'s
-        // thread -- has nothing to run here, and ends as if it had exited.
-        let call = {
+        // thread -- has nothing to run here, and ends as if it had exited:
+        // at once, or when the test lets go of its parent's children.
+        let registered = {
             let mut calls = CALLS.lock().unwrap();
-            let Some(at) = calls.iter().position(|(id, _)| *id == current.id()) else {
-                return;
-            };
-            calls.swap_remove(at).1
+            calls
+                .iter()
+                .position(|(id, _, _)| *id == current.id())
+                .map(|at| calls.swap_remove(at))
+        };
+        let Some((_, call, left)) = registered else {
+            if let Some(release) = hold_of(&current) {
+                let _ = release.recv().await;
+            }
+            if let Some(ended) = watch_of(&current) {
+                // Late on purpose: a parent that came back without waiting
+                // for this child finds no mark, every time, rather than
+                // only when it happens to be quicker.
+                async_std::task::sleep(Duration::from_millis(20)).await;
+                ended.lock().unwrap().push(current.proc().id());
+            }
+            return;
+        };
+        let leaving = Leaving {
+            current: Some(current),
+            left,
         };
         let syscall = Syscall {
-            thread: &current,
+            thread: leaving.current.as_ref().unwrap(),
             thread_fn: run_call,
             syscall_entry: 0,
         };
         call(&syscall).await;
     })
+}
+
+/// Parents whose forked children do not end until the test lets them, each
+/// with the channel that says so: it closes when the [`HeldChildren`] drops.
+static HELD: Mutex<Vec<(KoID, async_std::channel::Receiver<()>)>> = Mutex::new(Vec::new());
+
+/// What a child thread with nothing to run waits on before it ends, if its
+/// process's parent is held.
+fn hold_of(current: &CurrentThread) -> Option<async_std::channel::Receiver<()>> {
+    let parent = parent_of(current)?;
+    let held = HELD.lock().unwrap();
+    held.iter()
+        .find(|(id, _)| *id == parent)
+        .map(|(_, release)| release.clone())
+}
+
+/// The pid of the parent of the process `current` belongs to.
+fn parent_of(current: &CurrentThread) -> Option<KoID> {
+    Some(current.proc().try_linux()?.parent()?.id())
+}
+
+/// Parents whose forked children leave a mark as the last thing they do
+/// before ending, each with where the marks go. See [`watch_children_of`].
+static WATCHED: Mutex<Vec<(KoID, Arc<Mutex<Vec<KoID>>>)>> = Mutex::new(Vec::new());
+
+/// Where a child thread with nothing to run leaves its mark, if its
+/// process's parent is watched.
+fn watch_of(current: &CurrentThread) -> Option<Arc<Mutex<Vec<KoID>>>> {
+    let parent = parent_of(current)?;
+    let watched = WATCHED.lock().unwrap();
+    watched
+        .iter()
+        .find(|(id, _)| *id == parent)
+        .map(|(_, ended)| ended.clone())
+}
+
+/// The marks the children of a watched process left. See
+/// [`watch_children_of`].
+pub(crate) struct WatchedChildren {
+    parent: KoID,
+    ended: Arc<Mutex<Vec<KoID>>>,
+}
+
+impl WatchedChildren {
+    /// Whether child `pid` has finished its body -- the last thing it does
+    /// before its thread ends -- taking the mark, so that a later child
+    /// given the same pid back has to leave its own.
+    pub(crate) fn take_ended(&self, pid: KoID) -> bool {
+        let mut ended = self.ended.lock().unwrap();
+        match ended.iter().position(|&p| p == pid) {
+            Some(at) => {
+                ended.swap_remove(at);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+impl Drop for WatchedChildren {
+    fn drop(&mut self) {
+        WATCHED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(id, _)| *id != self.parent);
+    }
+}
+
+/// Have every child `proc` forks from now on, until the returned value
+/// drops, mark that it is ending, as the last thing it does before its
+/// thread leaves its process: what a `vfork` parent may rely on having
+/// happened by the time the call comes back. The mark comes some
+/// milliseconds after the child starts, so a parent that does not wait
+/// misses it deterministically.
+pub(crate) fn watch_children_of(proc: &Arc<Process>) -> WatchedChildren {
+    let ended = Arc::new(Mutex::new(Vec::new()));
+    WATCHED.lock().unwrap().push((proc.id(), ended.clone()));
+    WatchedChildren {
+        parent: proc.id(),
+        ended,
+    }
+}
+
+/// Children of a held process, kept alive. See [`hold_children_of`].
+pub(crate) struct HeldChildren {
+    parent: KoID,
+    _release: async_std::channel::Sender<()>,
+}
+
+impl Drop for HeldChildren {
+    fn drop(&mut self) {
+        HELD.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(id, _)| *id != self.parent);
+        // `_release` drops after this, closing the channel the held children
+        // wait on: they end then, and so do any forked after this point.
+    }
+}
+
+/// Keep every child `proc` forks from now on running -- in its process's
+/// list, its process in the job -- until the returned value drops.
+///
+/// A forked child has no call registered here, so it ends as soon as it is
+/// started, concurrently with the call that forked it: a test that asks
+/// about the CHILD after the fork answered (its name, its credentials)
+/// races that ending, and loses it now and then with the child already
+/// gone. Not for a `vfork`: its parent waits for the child to end, which a
+/// held child does not do while held.
+pub(crate) fn hold_children_of(proc: &Arc<Process>) -> HeldChildren {
+    let (release, wait) = async_std::channel::bounded(1);
+    HELD.lock().unwrap().push((proc.id(), wait));
+    HeldChildren {
+        parent: proc.id(),
+        _release: release,
+    }
 }
 
 static LOW_USER_PAGES: Mutex<()> = Mutex::new(());
@@ -111,6 +263,13 @@ pub(crate) fn claim_low_user_pages() {
 /// The thread exits when the call returns, and with it the process if it
 /// was its only one: a test that needs the process afterwards makes every
 /// call it needs inside the one `call`.
+///
+/// And it has exited by the time this returns. The answer is sent from
+/// inside the thread's future, but the thread leaves its process's list
+/// only when that future ends and drops its `CurrentThread`, which is a
+/// moment later on another host thread. Returning on the answer alone let
+/// a test read the process in between: a thread that had called `exit`
+/// still counted, and a process whose last thread had gone had not ended.
 pub(crate) fn on_a_thread<R: Send + 'static>(
     proc: &Arc<Process>,
     call: impl for<'a> FnOnce(&'a Syscall<'a>) -> Pin<Box<dyn Future<Output = R> + Send + 'a>>
@@ -147,14 +306,19 @@ pub(crate) fn on_a_thread<R: Send + 'static>(
             let _ = tx.send(Ok(got));
         })
     });
-    CALLS.lock().unwrap().push((thread.id(), call));
+    let (left_tx, left_rx) = mpsc::channel();
+    CALLS.lock().unwrap().push((thread.id(), call, left_tx));
     thread.start_with(|_| {}, run_call).unwrap();
-    match rx.recv_timeout(Duration::from_secs(20)) {
+    let got = match rx.recv_timeout(Duration::from_secs(20)) {
         Ok(Ok(got)) => got,
         // Where the panic the executor swallowed reaches the test.
         Ok(Err(said)) => panic!("the call panicked: {}", said),
         Err(e) => panic!("the call never came back: {:?}", e),
+    };
+    if let Err(e) = left_rx.recv_timeout(Duration::from_secs(20)) {
+        panic!("the call came back but its thread never left: {:?}", e);
     }
+    got
 }
 
 /// The machine-wide `utsname` names, held for the duration of one test.
