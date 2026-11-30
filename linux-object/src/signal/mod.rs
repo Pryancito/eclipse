@@ -84,7 +84,27 @@ impl SignalStack {
     /// crash `sigaltstack(2)` exists to avoid -- so being on it already
     /// disqualifies it, and so does never having been given a size.
     pub fn usable_from(&self, sp: usize) -> bool {
-        self.size != 0 && !self.flags.contains(SignalStackFlags::DISABLE) && !self.contains_sp(sp)
+        self.size != 0 && !self.flags.contains(SignalStackFlags::DISABLE) && !self.is_stood_on(sp)
+    }
+
+    /// Linux's `on_sig_stack()` (include/linux/sched/signal.h): whether a
+    /// thread at `sp` counts as running on this stack. An `SS_AUTODISARM`
+    /// stack never does:
+    ///
+    /// ```c
+    /// if (current->sas_ss_flags & SS_AUTODISARM)
+    ///         return 0;
+    /// return __on_sig_stack(sp);
+    /// ```
+    ///
+    /// By construction a handler cannot be standing on one -- the delivery
+    /// disarmed it -- so a thread whose `sp` is inside one got there with
+    /// `swapcontext`, and that is what the flag exists for (commit 2a742138):
+    /// a coroutine library re-arms the stack from on it, which an `EPERM`
+    /// from `sigaltstack(2)` would forbid. It also means a signal may land
+    /// on it, as `sigsp()` lets it.
+    pub fn is_stood_on(&self, sp: usize) -> bool {
+        !self.flags.contains(SignalStackFlags::AUTODISARM) && self.contains_sp(sp)
     }
 
     /// A stack with nothing installed: `sas_ss_reset()`.
@@ -121,7 +141,7 @@ impl SignalStack {
         // `on_sig_stack()`: a thread on its alternate stack may not change
         // it (`EPERM`), and an auto-disarming stack counts as never being
         // stood on. Judged on the stack as it is NOW, after any disarm.
-        if !self.flags.contains(SignalStackFlags::AUTODISARM) && self.contains_sp(sp) {
+        if self.is_stood_on(sp) {
             return;
         }
         if from.validate().is_err() {
@@ -184,7 +204,7 @@ impl SignalStack {
             .remove(SignalStackFlags::ONSTACK | SignalStackFlags::DISABLE);
         if self.size == 0 || self.flags.contains(SignalStackFlags::DISABLE) {
             out.flags.insert(SignalStackFlags::DISABLE);
-        } else if self.contains_sp(sp) {
+        } else if self.is_stood_on(sp) {
             out.flags.insert(SignalStackFlags::ONSTACK);
         }
         out
@@ -580,7 +600,23 @@ mod sigaltstack_tests {
         alt.flags.insert(SignalStackFlags::AUTODISARM);
         let reported = alt.as_reported_from(BASE + SIZE / 2);
         assert!(reported.flags.contains(SignalStackFlags::AUTODISARM));
-        assert!(reported.flags.contains(SignalStackFlags::ONSTACK));
+        // ... and an auto-disarming stack is never reported as stood on,
+        // even with sp inside it: `on_sig_stack()` returns 0 for it
+        // outright, so `sas_ss_flags()` has no SS_ONSTACK to give, and
+        // `do_sigaltstack` no EPERM. A coroutine that `swapcontext`ed onto
+        // it may re-arm it from there (commit 2a742138).
+        assert!(!reported.flags.contains(SignalStackFlags::ONSTACK));
+        assert!(
+            alt.usable_from(BASE + SIZE / 2),
+            "sigsp() moves a frame onto it whenever sas_ss_flags() is 0"
+        );
+        // Without the flag the same sp is on the stack, and it is not usable.
+        let plain = self::alt();
+        assert!(plain
+            .as_reported_from(BASE + SIZE / 2)
+            .flags
+            .contains(SignalStackFlags::ONSTACK));
+        assert!(!plain.usable_from(BASE + SIZE / 2));
     }
 
     #[test]
