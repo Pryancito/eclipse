@@ -42,27 +42,39 @@ fn one_argument_is_as_long_as_linux_takes_and_not_a_byte_longer() {
 
 /// What one pointer of the new program's table costs the limit.
 ///
-/// Linux counts `sizeof(void *)` of the **new** program
-/// (`bprm_stack_limits` through `bprm->p`), which for a 32-bit image is
-/// four. Counting eight refuses an argument list that fits, by the size of
-/// the table itself --- and the refusal is `E2BIG` from a call that would
-/// have worked, which a program has no reason to expect and no way to
-/// shorten its way out of except by passing fewer arguments than Linux
-/// allows.
+/// Linux counts the KERNEL's `sizeof(void *)`: `bprm_stack_limits`
+/// (`fs/exec.c`) runs in `do_execveat_common` before any binfmt has looked
+/// at the image, with `ptr_size = (max(argc, 1) + envc) * sizeof(void *)`,
+/// so eight on a 64-bit kernel whatever ABI the caller or the new program
+/// speaks. Counting four for a 32-bit process took argument lists that
+/// Linux refuses with `E2BIG`.
 #[test]
-fn a_pointer_of_the_table_costs_what_the_new_programs_pointer_costs() {
+fn a_pointer_of_the_table_costs_the_kernels_pointer_for_every_abi() {
     use linux_object::process::Abi;
-    assert_eq!(pointer_size(Abi::Linux32), 4);
+    assert_eq!(pointer_size(Abi::Linux32), size_of::<usize>());
     assert_eq!(pointer_size(Abi::Linux), size_of::<usize>());
 
-    // Through the check, with a list that fits at four bytes a pointer and
-    // not at eight: four one-byte arguments are 2 + 4 * 2 = 10 bytes of
-    // strings with their NULs, and the table is 16 bytes against 32.
+    // Four one-byte arguments are 2 + 4 * 2 = 10 bytes of strings with
+    // their NULs, and the table is 32 bytes at eight a pointer: past 30
+    // for either ABI.
     let args: Vec<String> = (0..4).map(|_| String::from("a")).collect();
-    assert_eq!(check_arg_sizes("f", &args, &[], 30, 4), Ok(()));
-    assert_eq!(
-        check_arg_sizes("f", &args, &[], 30, 8),
-        Err(LxError::E2BIG),
-        "the same list, with the table counted at the native width"
-    );
+    for abi in [Abi::Linux32, Abi::Linux] {
+        assert_eq!(
+            check_arg_sizes("f", &args, &[], 30, pointer_size(abi)),
+            Err(LxError::E2BIG),
+            "{:?}",
+            abi
+        );
+    }
+}
+
+/// `limit <= ptr_size` is `E2BIG` before a string is copied: a table that
+/// takes the whole limit leaves no room even for the strings' NULs.
+#[test]
+fn a_table_that_fills_the_limit_is_e2big() {
+    let args: Vec<String> = (0..4).map(|_| String::new()).collect();
+    // 4 pointers = 32 bytes; the strings are 2 + 4 = 6 more.
+    assert_eq!(check_arg_sizes("f", &args, &[], 38, 8), Ok(()));
+    assert_eq!(check_arg_sizes("f", &args, &[], 37, 8), Err(LxError::E2BIG));
+    assert_eq!(check_arg_sizes("f", &args, &[], 32, 8), Err(LxError::E2BIG));
 }

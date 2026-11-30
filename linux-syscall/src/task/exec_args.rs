@@ -118,19 +118,18 @@ pub(super) fn budget_for(limit: usize, filename: &str) -> ArgBudget {
     }
 }
 
-/// What one pointer of the initial stack costs the limit: four bytes for a
-/// 32-bit process and eight for a native one.
+/// What one pointer of `argv` and `envp` costs the limit: the kernel's own
+/// `sizeof(void *)`, for every ABI.
 ///
-/// Linux counts `sizeof(void *)` of the **new** program here
-/// (`bprm_stack_limits` through `bprm->p`), and the number is the one the
-/// loader will really write: counting eight for a 32-bit image refuses an
-/// argument list that fits, by twice the size of its pointer table.
-pub(super) fn pointer_size(abi: linux_object::process::Abi) -> usize {
-    if abi.is_32bit() {
-        4
-    } else {
-        size_of::<usize>()
-    }
+/// Linux counts it in `bprm_stack_limits` (`fs/exec.c`), which
+/// `do_execveat_common` runs before any binfmt has looked at the image:
+/// `ptr_size = (max(argc, 1) + envc) * sizeof(void *)`, eight on a 64-bit
+/// kernel even for a compat caller or a 32-bit image. This used to count
+/// four for a 32-bit process, the width the loader writes, and so took
+/// argument lists Linux refuses with `E2BIG`. The `abi` stays in the
+/// signature so the call site says whose exec it is.
+pub(super) fn pointer_size(_abi: linux_object::process::Abi) -> usize {
+    size_of::<usize>()
 }
 
 #[cfg(test)]
