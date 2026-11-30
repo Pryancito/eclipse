@@ -1783,7 +1783,13 @@ impl LinuxProcess {
         let mut inner = self.inner.lock();
         let live = exit_handover::released(inner.children.remove(&child_id));
         let zombie = exit_handover::released_zombie(inner.reaped_children.remove(&child_id));
-        inner.waited_without_zombie.insert(child_id);
+        // A zombie already filed is a death already recorded: taking it back
+        // is the whole undo, and a mark armed as well would never be
+        // consumed. It would sit under a pid this kernel recycles and
+        // swallow the zombie of the next child to wear it.
+        if zombie.is_none() {
+            inner.waited_without_zombie.insert(child_id);
+        }
         drop(inner);
         drop((live, zombie));
     }

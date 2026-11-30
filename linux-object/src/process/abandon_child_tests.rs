@@ -102,15 +102,18 @@ fn the_mark_is_consumed_by_the_childs_death_and_not_left_behind() {
     );
 }
 
-/// **And in the wrong order it is exactly what happens**, which is why the
-/// one above is not decoration.
+/// **And in the wrong order the zombie is already filed**, so there is no
+/// death left for a mark to stop.
 ///
 /// Tear the child down first and the callback files its zombie with no mark
-/// to stop it; the `abandon_child` that follows cleans the zombie up, so the
-/// visible table looks right --- and the mark is left behind for a pid that
-/// no longer has anything to do with it.
+/// to stop it. The `abandon_child` that follows takes the zombie back, and it
+/// must not arm a mark as well: nothing would ever consume it, and it would
+/// sit under a pid this kernel recycles, where it swallows the zombie of the
+/// next real child to wear that pid. That child then dies unreapable, and its
+/// parent's `wait` answers `ECHILD` or blocks for ever. (This test used to
+/// require the stale mark, as a guard that the order above was observable.)
 #[test]
-fn abandoning_after_the_teardown_leaves_the_mark_behind() {
+fn abandoning_after_the_teardown_leaves_no_mark_behind() {
     let parent = a_parent(47_233);
     let child = Process::fork_from(&parent).unwrap();
     let thread = Thread::create_linux(&child).unwrap();
@@ -119,8 +122,8 @@ fn abandoning_after_the_teardown_leaves_the_mark_behind() {
     assert!(!parent.linux().is_zombie_child(child.id()));
     assert_eq!(
         parent.linux().pending_zombie_suppressions(),
-        1,
-        "the stale mark stopped being observable, so the test above cannot \
-         tell the two orders apart any more"
+        0,
+        "a mark for a death that already happened: the next child to wear \
+         this pid would die unreapable"
     );
 }
