@@ -92,6 +92,19 @@ fn reg_write32(bar: usize, off: usize, v: u32) {
     nvme_fake::on_write(bar, off, v as u64);
 }
 
+/// Lee un registro de 32 bits de la ventana del controlador.
+///
+/// La costura de las lecturas: bajo test el controlador falso avanza lo que
+/// tenga en curso (un apagado, que CSTS.SHST va contando) justo antes de que
+/// el driver mire. Sin ella, un registro que el driver espera que cambie no
+/// cambia nunca mientras lo espera.
+#[inline]
+fn reg_read32(bar: usize, off: usize) -> u32 {
+    #[cfg(test)]
+    nvme_fake::on_read(bar, off);
+    unsafe { read_volatile((bar + off) as *const u32) }
+}
+
 /// [`reg_write32`] para los registros de 64 bits (ASQ y ACQ).
 #[inline]
 fn reg_write64(bar: usize, off: usize, v: u64) {
@@ -982,17 +995,15 @@ impl BlockScheme for NvmeInterface {
     /// are persisted to NAND instead of being rebuilt on next power-up.
     fn quiesce_for_reboot(&self) {
         let _ = self.flush();
-        unsafe {
-            let cc = read_volatile((self.bar + NVME_REG_CC) as *const u32);
-            reg_write32(
-                self.bar,
-                NVME_REG_CC,
-                (cc & !(3 << 14)) | NVME_CC_SHN_NORMAL,
-            );
-        }
+        let cc = reg_read32(self.bar, NVME_REG_CC);
+        reg_write32(
+            self.bar,
+            NVME_REG_CC,
+            (cc & !(3 << 14)) | NVME_CC_SHN_NORMAL,
+        );
         let start = timer_now_as_micros();
         loop {
-            let csts = unsafe { read_volatile((self.bar + NVME_REG_CSTS) as *const u32) };
+            let csts = reg_read32(self.bar, NVME_REG_CSTS);
             if csts & (3 << 2) == NVME_CSTS_SHST_CMPLT {
                 break;
             }
