@@ -5849,31 +5849,54 @@ pub async fn interruptible_on<F: Future>(thread: &Arc<Thread>, future: F) -> LxR
 /// `complete_signal()` turns such a signal into a group-wide SIGKILL the
 /// moment it is sent (`sig_fatal`), which is what `fatal_signal_pending()`
 /// -- and so every `TASK_KILLABLE` wait -- sees.
+///
+/// Both pending sets count. A process-directed signal is queued on the
+/// thread when the sender gets its lock, and on the process's
+/// `shared_pending` when it does not (`send_to_process`'s `try_lock_linux`);
+/// on Linux the same signal was a SIGKILL in every thread's own set either
+/// way, so a fatal one left on the shared set ended no killable wait here
+/// while it would have on Linux.
+///
+/// And not in init: `sig_task_ignored()` drops a `SIG_DFL` signal to a
+/// `SIGNAL_UNKILLABLE` task at send time, so it never becomes a kill there
+/// (`handle_signal` discards it for pid 1 here, after the fact). Counting it
+/// ended init's vfork wait on a SIGTERM -- `posix_spawn` returned while the
+/// child still ran in init's memory -- for a signal init then threw away.
 pub fn fatal_signal_pending(thread: &Arc<Thread>) -> bool {
-    use crate::signal::SIG_DFL;
     use crate::thread::ThreadExt;
     if is_on_its_way_out(thread) {
         return true;
     }
-    let proc_linux = match thread.proc().try_linux() {
+    let proc = thread.proc();
+    let proc_linux = match proc.try_linux() {
         Some(lp) => lp,
         None => return false,
     };
-    // The thread's lock is let go before the disposition table's is taken,
-    // as in `check_signals_of`.
-    let pending = match thread.try_lock_linux() {
-        Some(linux_thread) => linux_thread.signals.mask_with(&linux_thread.signal_mask()),
+    // The thread's lock is let go before the process's locks are taken
+    // (the shared set, the disposition table), as in `check_signals_of`.
+    let (own, mask) = match thread.try_lock_linux() {
+        Some(linux_thread) => (linux_thread.signals, linux_thread.signal_mask()),
         None => return false,
     };
-    let mut rest = pending;
+    let either = Sigset::new(own.val() | proc_linux.shared_pending().val());
+    let init = proc.id() == INIT_PID;
+    let mut rest = either.mask_with(&mask);
     while let Some(sig) = rest.find_first_signal() {
         rest.remove(sig);
-        if proc_linux.signal_action(sig).handler == SIG_DFL && signal_default_action_interrupts(sig)
-        {
+        if kills_when_pending(proc_linux.signal_action(sig).handler, sig, init) {
             return true;
         }
     }
     false
+}
+
+/// Whether an unblocked pending `sig` with `handler` is a death that a
+/// `TASK_KILLABLE` wait has to end for: `complete_signal()`'s `sig_fatal`
+/// (no handler, and a default action that ends the process), unless the
+/// process is init, which `sig_task_ignored()` keeps every `SIG_DFL` signal
+/// away from (`SIGNAL_UNKILLABLE`).
+fn kills_when_pending(handler: usize, sig: LinuxSignal, init: bool) -> bool {
+    !init && handler == crate::signal::SIG_DFL && signal_default_action_interrupts(sig)
 }
 
 /// Run `future` until it is done or `thread` is to die
