@@ -251,3 +251,44 @@ fn gem_new_vram_mappable_is_cpu_mappable() {
     assert!(gpu.nouveau_gem_close(old.handle, A));
     assert_eq!(live.delta(), 0);
 }
+
+/// The 256 MiB single-object cap is there for memory that has to be one
+/// contiguous block on the host: a GART object (`drivers_dma_alloc`) and a
+/// `VRAM | GART` or `VRAM | MAPPABLE` one, which is contiguous VRAM behind
+/// BAR1 or falls back to that same host block. VRAM-only memory is the RM's
+/// own, scattered across the card's pages, and Linux has no such cap for it
+/// (`nouveau_gem_new`): only the card's limit holds it back. This refused
+/// a 512 MiB VRAM-only object on an 8 GiB card with ENOMEM.
+/// `nvidia.gem_vram_cap=off` caps every domain again.
+#[test]
+fn the_single_object_cap_is_only_for_memory_that_must_be_contiguous() {
+    let _g = LOCK.lock();
+    let _live = LiveBytes::hold();
+    let gpu = gpu();
+    let was = gem_quota::cap_by_placement();
+    let vram = nv::NOUVEAU_GEM_DOMAIN_VRAM;
+    let gart = nv::NOUVEAU_GEM_DOMAIN_GART;
+    let mappable = nv::NOUVEAU_GEM_DOMAIN_MAPPABLE;
+    let big = 512 << 20;
+
+    gem_quota::set_cap_by_placement(true);
+    // ENODEV: past the quota, at the RM this card does not have in a test.
+    assert_eq!(gem_new(&gpu, big, vram, A), Err(nv::ENODEV), "VRAM only");
+    for domain in [gart, vram | gart, vram | mappable] {
+        assert_eq!(
+            gem_new(&gpu, big, domain, A),
+            Err(nv::ENOMEM),
+            "domain {domain:#x} is one block of host memory or BAR1"
+        );
+    }
+    // The card's limit still holds VRAM: twice its 8 GiB, all owners.
+    let cap = gem_quota::card_cap(8192);
+    object(&gpu, B, cap - big + (2 << 20), None);
+    assert_eq!(gem_new(&gpu, big, vram, A), Err(nv::ENOMEM), "card's limit");
+    gpu.nouveau_gem.lock().clear();
+
+    gem_quota::set_cap_by_placement(false);
+    assert_eq!(gem_new(&gpu, big, vram, A), Err(nv::ENOMEM), "as before");
+
+    gem_quota::set_cap_by_placement(was);
+}

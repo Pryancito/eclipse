@@ -82,6 +82,11 @@ pub use nvidia::file_ctx::set_enabled as set_ctx_per_file_enabled;
 /// (`nvidia.nvidiactl`), for the device nodes in `linux-object`.
 #[cfg(target_arch = "x86_64")]
 pub use nvidia::frontend as nvctl;
+/// The 256 MiB single-object cap only where the memory must be one block
+/// (`nvidia.gem_vram_cap`, ON by default), reached from `zCore`'s cmdline
+/// parsing by way of `kernel_hal::drivers`.
+#[cfg(target_arch = "x86_64")]
+pub use nvidia::gem_quota::set_cap_by_placement as set_gem_vram_cap_enabled;
 /// The VRAM placement hatch (`nvidia.gem_vram`), reached from `zCore`'s
 /// cmdline parsing by way of `kernel_hal::drivers`.
 #[cfg(target_arch = "x86_64")]

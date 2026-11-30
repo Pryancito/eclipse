@@ -15,10 +15,12 @@ use alloc::vec::Vec;
 use core::convert::TryInto;
 
 use super::nouveau_uapi;
-use super::nvidia::{comptags, file_ctx, gem_vram, implicit_sync, nvkms_requested, pushbuf};
+use super::nvidia::{
+    comptags, file_ctx, gem_quota, gem_vram, implicit_sync, nvkms_requested, pushbuf,
+};
 
 /// Each switch, and how it is read and set on this side.
-const SWITCHES: [(u64, fn() -> bool, fn(bool)); 15] = [
+const SWITCHES: [(u64, fn() -> bool, fn(bool)); 16] = [
     (
         NOUVEAU_UAPI,
         nouveau_uapi::requested,
@@ -69,6 +71,11 @@ const SWITCHES: [(u64, fn() -> bool, fn(bool)); 15] = [
         1 << 14,
         gem_vram::mappable_enabled,
         gem_vram::set_mappable_enabled,
+    ),
+    (
+        1 << 15,
+        gem_quota::cap_by_placement,
+        gem_quota::set_cap_by_placement,
     ),
 ];
 

@@ -229,7 +229,7 @@ pub use boot_edid::{boot_edid, set_boot_edid};
 /// logic change.
 mod gem_free_queue;
 /// `GEM_NEW`'s per-card quota and its `ENOMEM` report.
-mod gem_quota;
+pub(super) mod gem_quota;
 mod gpu_ready;
 
 /// The CRTC and plane ids a card advertises, which used to be the SAME two
