@@ -61,7 +61,7 @@ async fn fdinfo(sys: &Syscall<'_>, fd: FileDesc) -> String {
 
 #[test]
 fn f_getfl_is_what_an_open_file_keeps_of_its_flags() {
-    let proc = a_process(45_501);
+    let proc = a_process(45_681);
     let got = on_a_thread(&proc, |sys| {
         Box::pin(async move {
             let mut got = Vec::new();
@@ -111,7 +111,7 @@ fn f_getfl_is_what_an_open_file_keeps_of_its_flags() {
 
 #[test]
 fn fdinfo_reads_as_linux_writes_it() {
-    let proc = a_process(45_502);
+    let proc = a_process(45_682);
     let (file, ino, eventfd, memfd) = on_a_thread(&proc, |sys| {
         Box::pin(async move {
             let fd = open(sys, "/f", O_CREAT | O_RDWR | O_CLOEXEC);

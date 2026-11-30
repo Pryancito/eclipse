@@ -1086,6 +1086,13 @@ fn the_name_a_process_gives_itself_and_the_domain_it_lives_in() {
     // option is the first of them and the argument the second. `uname` then
     // shows the domain name `setdomainname` was given, which is the only
     // thing that proves its length word was read.
+    //
+    // The domain name is the machine's, which every writer in this binary
+    // takes `the_machine_names` for (`dispatch_tests`, all of
+    // `uts_and_machine_tests`). This one did not, so in a parallel run it
+    // could overwrite the name between another test's `setdomainname` and
+    // its `uname`, or have its own name put back from under it.
+    let _names = crate::on_a_thread::the_machine_names();
     let proc = a_process(48_135, "args-name", "args_name");
     let was_domain = linux_object::uname::domainname();
     on_a_thread(&proc, move |sys| {
@@ -1763,21 +1770,30 @@ fn the_pointer_words_of_a_mount_and_an_unmount() {
     // swap that puts a small number where a pointer belongs does not answer
     // EFAULT, it dereferences it and takes the process with it. What works
     // instead is three refusals that come from three DIFFERENT places --
-    // `parse_fstype` has one errno for a type that is empty and another for
-    // one it has never heard of, and `check()` has a third for a pointer
-    // that is null -- so each word can be told from its neighbour without
-    // anything being read out of nowhere.
+    // `do_new_mount` has one errno for a type that is NULL (`if (!fstype)
+    // return -EINVAL;`), `get_fs_type` another for one nobody has heard of
+    // (ENODEV, the empty string included), and `check()` a third for a
+    // pointer that is null where a string must be -- so each word can be
+    // told from its neighbour without anything being read out of nowhere.
     let proc = a_process(48_160, "args-mount", "args_mount");
     on_a_thread(&proc, move |sys| {
         Box::pin(async move {
             let (empty, unknown) = (c(""), c("nosuchfs"));
             let (none, slash) = (c("none"), c("/"));
 
-            // The third word is the filesystem type. An empty one is EINVAL
+            // The third word is the filesystem type. A NULL one is EINVAL
             // and a path is a type nobody has, which is ENODEV: with the
             // type swapped for either of the two paths beside it the answer
             // changes, and it changes to a DIFFERENT error rather than to a
             // success nothing could tell apart.
+            assert_eq!(
+                by_number(sys, Sys::MOUNT, [at(&none), at(&slash), 0, 0, 0, 0]).await,
+                errno(LxError::EINVAL),
+                "mount took one of its paths as the filesystem type"
+            );
+            // An EMPTY type is not a missing one: it is a string, and
+            // `get_fs_type("")` finds no filesystem by that name, so it is
+            // ENODEV. This used to be pinned as EINVAL.
             assert_eq!(
                 by_number(
                     sys,
@@ -1785,8 +1801,8 @@ fn the_pointer_words_of_a_mount_and_an_unmount() {
                     [at(&none), at(&slash), at(&empty), 0, 0, 0]
                 )
                 .await,
-                errno(LxError::EINVAL),
-                "mount took one of its paths as the filesystem type"
+                errno(LxError::ENODEV),
+                "an empty filesystem type was taken for a missing one"
             );
             assert_eq!(
                 by_number(

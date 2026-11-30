@@ -50,7 +50,8 @@
 //! binary's own and never detach it; the ones that detach attach wherever
 //! the kernel chooses and never look at the bytes.
 //!
-//! Fixed pids live in 47_34x and 47_35x, keys in 47_340_0xx.
+//! Fixed pids live in 47_52x and 47_53x (47_34x is msg_wiring_tests's), keys
+//! in 47_340_0xx.
 
 extern crate std;
 
@@ -197,7 +198,7 @@ fn read_at(addr: usize, len: usize) -> Vec<u8> {
 fn a_segment_made_in_one_process_is_the_same_memory_in_another() {
     const MINE: usize = KEY + 1;
 
-    let maker = a_process(47_340, "shm-maker");
+    let maker = a_process(47_520, "shm-maker");
     let (id, first) = on_a_thread(&maker, move |sys| {
         Box::pin(async move {
             let id = shmget(sys, MINE, PAGE_SIZE, CREAT | EVERYBODY).unwrap();
@@ -209,7 +210,7 @@ fn a_segment_made_in_one_process_is_the_same_memory_in_another() {
     never_torn_down(&maker);
 
     // Another process, which knows only the key.
-    let finder = a_process(47_341, "shm-finder");
+    let finder = a_process(47_521, "shm-finder");
     let second = on_a_thread(&finder, move |sys| {
         Box::pin(async move {
             let same = shmget(sys, MINE, 0, 0).unwrap();
@@ -233,7 +234,7 @@ fn a_segment_made_in_one_process_is_the_same_memory_in_another() {
 
     // A third, handed the id and nothing else, which is how the X server
     // gets it.
-    let told = a_process(47_342, "shm-told-the-id");
+    let told = a_process(47_522, "shm-told-the-id");
     on_a_thread(&told, move |sys| {
         Box::pin(async move {
             let at = shmat(sys, id, a_page_of_our_own(), 0).unwrap();
@@ -268,7 +269,7 @@ fn what_shmat_makes_of_its_address_is_judged_before_the_segment_is_looked_up() {
     const A_USER: u32 = 1_000;
     const A_STRANGER: u32 = 1_001;
 
-    let owner = a_process(47_343, "shm-place-owner");
+    let owner = a_process(47_523, "shm-place-owner");
     let (mine, not_for_us) = on_a_thread(&owner, move |sys| {
         Box::pin(async move {
             acting_as(sys, A_USER, A_USER, &[]);
@@ -279,7 +280,7 @@ fn what_shmat_makes_of_its_address_is_judged_before_the_segment_is_looked_up() {
         })
     });
 
-    let proc = a_process(47_344, "shm-place");
+    let proc = a_process(47_524, "shm-place");
     on_a_thread(&proc, move |sys| {
         Box::pin(async move {
             acting_as(sys, A_STRANGER, A_STRANGER, &[]);
@@ -366,7 +367,7 @@ fn shm_rdonly_decides_which_permission_the_attach_needs() {
     const A_USER: u32 = 1_000;
     const A_STRANGER: u32 = 1_001;
 
-    let owner = a_process(47_345, "shm-mode-owner");
+    let owner = a_process(47_525, "shm-mode-owner");
     let (readable, open_to_all) = on_a_thread(&owner, move |sys| {
         Box::pin(async move {
             acting_as(sys, A_USER, A_USER, &[]);
@@ -377,7 +378,7 @@ fn shm_rdonly_decides_which_permission_the_attach_needs() {
         })
     });
 
-    let proc = a_process(47_346, "shm-mode");
+    let proc = a_process(47_526, "shm-mode");
     on_a_thread(&proc, move |sys| {
         Box::pin(async move {
             acting_as(sys, A_STRANGER, A_STRANGER, &[]);
@@ -420,7 +421,7 @@ fn shm_rdonly_decides_which_permission_the_attach_needs() {
 /// therefore detached nothing, and the segment stayed mapped and counted.
 #[test]
 fn the_address_shmdt_detaches_is_its_first_argument() {
-    let proc = a_process(47_347, "shm-shmdt-shape");
+    let proc = a_process(47_527, "shm-shmdt-shape");
     on_a_thread(&proc, move |sys| {
         Box::pin(async move {
             // IPC_PRIVATE: a segment of this caller's own.
@@ -476,7 +477,7 @@ fn the_address_shmdt_detaches_is_its_first_argument() {
 /// without overwrite: a stale mapping would refuse it.
 #[test]
 fn detaching_unmaps_the_segment_and_leaves_the_address_free() {
-    let proc = a_process(47_348, "shm-unmap");
+    let proc = a_process(47_528, "shm-unmap");
     on_a_thread(&proc, move |sys| {
         Box::pin(async move {
             let id = shmget(sys, 0, PAGE_SIZE, CREAT | EVERYBODY).unwrap();
@@ -507,7 +508,7 @@ fn detaching_unmaps_the_segment_and_leaves_the_address_free() {
 /// count never came back to zero.
 #[test]
 fn a_segment_attached_twice_is_detached_twice() {
-    let proc = a_process(47_349, "shm-twice");
+    let proc = a_process(47_529, "shm-twice");
     on_a_thread(&proc, move |sys| {
         Box::pin(async move {
             let id = shmget(sys, 0, PAGE_SIZE, CREAT | EVERYBODY).unwrap();
@@ -548,14 +549,14 @@ fn what_a_segment_reports_is_who_last_attached_it_and_when() {
     const MINE: usize = KEY + 6;
     const TWO_PAGES: usize = 2 * PAGE_SIZE;
 
-    let maker = a_process(47_350, "shm-stat-maker");
+    let maker = a_process(47_530, "shm-stat-maker");
     let id = on_a_thread(&maker, move |sys| {
         Box::pin(async move { shmget(sys, MINE, TWO_PAGES, CREAT | EVERYBODY).unwrap() })
     });
 
     let fresh = what_the_kernel_keeps(id);
     assert_eq!(fresh.segsz, TWO_PAGES, "the size was not recorded");
-    assert_eq!(fresh.cpid, 47_350, "the creator was not recorded");
+    assert_eq!(fresh.cpid, 47_530, "the creator was not recorded");
     assert_eq!(fresh.nattch, 0, "a segment nobody attached counted one");
     assert_eq!(
         fresh.atime, 0,
@@ -567,23 +568,23 @@ fn what_a_segment_reports_is_who_last_attached_it_and_when() {
     );
 
     // Another process attaches, and then detaches: both stamp their own pid.
-    let other = a_process(47_351, "shm-stat-other");
+    let other = a_process(47_531, "shm-stat-other");
     on_a_thread(&other, move |sys| {
         Box::pin(async move {
             let at = shmat(sys, id, 0, 0).unwrap();
             let attached = what_the_kernel_keeps(id);
             assert_eq!(attached.nattch, 1, "the attach was not counted");
-            assert_eq!(attached.lpid, 47_351, "the attacher was not recorded");
+            assert_eq!(attached.lpid, 47_531, "the attacher was not recorded");
             assert_ne!(attached.atime, 0, "the attach left no time behind");
             assert_eq!(
-                attached.cpid, 47_350,
+                attached.cpid, 47_530,
                 "an attach overwrote who made the segment"
             );
             assert_eq!(shmdt(sys, at), Ok(0));
 
             let detached = what_the_kernel_keeps(id);
             assert_eq!(detached.nattch, 0, "the detach was not counted");
-            assert_eq!(detached.lpid, 47_351, "the detacher was not recorded");
+            assert_eq!(detached.lpid, 47_531, "the detacher was not recorded");
             assert_ne!(detached.dtime, 0, "the detach left no time behind");
         })
     });
@@ -591,7 +592,7 @@ fn what_a_segment_reports_is_who_last_attached_it_and_when() {
     // And `IPC_STAT` is how userspace reads all of it, into a buffer of its
     // own: the one handed in belongs to another segment, so numbers that are
     // not written stay recognisably wrong.
-    let reader = a_process(47_352, "shm-stat-reader");
+    let reader = a_process(47_532, "shm-stat-reader");
     on_a_thread(&reader, move |sys| {
         Box::pin(async move {
             let elsewhere = shmget(sys, 0, PAGE_SIZE, CREAT | EVERYBODY).unwrap();
@@ -607,7 +608,7 @@ fn what_a_segment_reports_is_who_last_attached_it_and_when() {
                 "IPC_STAT failed"
             );
             assert_eq!(ds.segsz, TWO_PAGES, "IPC_STAT filled in another segment");
-            assert_eq!(ds.cpid, 47_350, "IPC_STAT did not copy the creator");
+            assert_eq!(ds.cpid, 47_530, "IPC_STAT did not copy the creator");
             assert_eq!(ds.perm.key as usize, MINE, "IPC_STAT did not copy the key");
         })
     });
@@ -624,7 +625,7 @@ fn what_a_segment_reports_is_who_last_attached_it_and_when() {
 fn removing_a_segment_keeps_the_id_while_it_is_attached_and_drops_it_at_the_last_detach() {
     const MINE: usize = KEY + 7;
 
-    let proc = a_process(47_353, "shm-rmid");
+    let proc = a_process(47_533, "shm-rmid");
     on_a_thread(&proc, move |sys| {
         Box::pin(async move {
             let id = shmget(sys, MINE, PAGE_SIZE, CREAT | EVERYBODY).unwrap();
@@ -692,7 +693,7 @@ fn what_the_first_argument_of_shmctl_names_depends_on_the_command() {
     const A_USER: u32 = 1_000;
     const A_STRANGER: u32 = 1_001;
 
-    let owner = a_process(47_354, "shmctl-subject-owner");
+    let owner = a_process(47_534, "shmctl-subject-owner");
     let (id, not_for_us) = on_a_thread(&owner, move |sys| {
         Box::pin(async move {
             acting_as(sys, A_USER, A_USER, &[]);
@@ -703,7 +704,7 @@ fn what_the_first_argument_of_shmctl_names_depends_on_the_command() {
         })
     });
 
-    let proc = a_process(47_355, "shmctl-subject");
+    let proc = a_process(47_535, "shmctl-subject");
     on_a_thread(&proc, move |sys| {
         Box::pin(async move {
             acting_as(sys, A_STRANGER, A_STRANGER, &[]);
@@ -816,7 +817,7 @@ fn the_two_info_commands_write_two_different_structs() {
     const MINE: usize = KEY + 10;
     const THREE_PAGES: usize = 3 * PAGE_SIZE;
 
-    let proc = a_process(47_356, "shm-info");
+    let proc = a_process(47_536, "shm-info");
     on_a_thread(&proc, move |sys| {
         Box::pin(async move {
             let id = shmget(sys, MINE, THREE_PAGES, CREAT | EVERYBODY).unwrap();
@@ -885,7 +886,7 @@ fn locking_a_segment_into_ram_is_a_real_command_the_owner_can_ask_for() {
     const A_USER: u32 = 1_000;
     const A_STRANGER: u32 = 1_001;
 
-    let owner = a_process(47_357, "shm-lock-owner");
+    let owner = a_process(47_537, "shm-lock-owner");
     let id = on_a_thread(&owner, move |sys| {
         Box::pin(async move {
             acting_as(sys, A_USER, A_USER, &[]);
@@ -904,7 +905,7 @@ fn locking_a_segment_into_ram_is_a_real_command_the_owner_can_ask_for() {
         })
     });
 
-    let proc = a_process(47_358, "shm-lock-stranger");
+    let proc = a_process(47_538, "shm-lock-stranger");
     on_a_thread(&proc, move |sys| {
         Box::pin(async move {
             acting_as(sys, A_STRANGER, A_STRANGER, &[]);
@@ -932,7 +933,7 @@ fn the_arguments_arrive_in_the_order_the_syscall_table_names_them() {
     const MINE: usize = KEY + 12;
     const TWO_PAGES: usize = 2 * PAGE_SIZE;
 
-    let proc = a_process(47_359, "shm-by-number");
+    let proc = a_process(47_539, "shm-by-number");
     on_a_thread(&proc, move |sys| {
         Box::pin(async move {
             // shmget(key, size, shmflg).

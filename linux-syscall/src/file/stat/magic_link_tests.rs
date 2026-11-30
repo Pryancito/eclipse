@@ -64,7 +64,7 @@ fn open_err(sys: &Syscall<'_>, path: &str, flags: usize) -> Option<LxError> {
 
 #[test]
 fn cwd_and_root_lead_from_the_root_of_the_process() {
-    let proc = a_process(45_531, "pm_cwd");
+    let proc = a_process(45_810, "pm_cwd");
     let pid = proc.id();
     let got = on_a_thread(&proc, move |sys| {
         Box::pin(async move {
@@ -95,7 +95,7 @@ fn cwd_and_root_lead_from_the_root_of_the_process() {
 /// The program, through a link on its way, by any name of the process.
 #[test]
 fn exe_leads_to_the_program_by_any_pid() {
-    let proc = a_process(45_532, "pm_exe");
+    let proc = a_process(45_811, "pm_exe");
     let pid = proc.id();
     let got = on_a_thread(&proc, move |sys| {
         Box::pin(async move {
@@ -113,7 +113,7 @@ fn exe_leads_to_the_program_by_any_pid() {
 /// would lead back to its own link.
 #[test]
 fn an_exe_that_is_none_or_in_proc_leads_nowhere() {
-    let proc = a_process(45_533, "pm_loop");
+    let proc = a_process(45_812, "pm_loop");
     let pid = proc.id();
     let got = on_a_thread(&proc, move |sys| {
         Box::pin(async move {
@@ -128,7 +128,7 @@ fn an_exe_that_is_none_or_in_proc_leads_nowhere() {
 
 #[test]
 fn a_descriptor_by_any_pid_is_the_file_even_once_it_is_unlinked() {
-    let proc = a_process(45_534, "pm_fd");
+    let proc = a_process(45_813, "pm_fd");
     let pid = proc.id();
     let (before, after) = on_a_thread(&proc, move |sys| {
         Box::pin(async move {
@@ -149,7 +149,7 @@ fn a_descriptor_by_any_pid_is_the_file_even_once_it_is_unlinked() {
 /// A directory's descriptor leads into the directory.
 #[test]
 fn a_name_after_a_directory_descriptor_is_in_the_directory() {
-    let proc = a_process(45_535, "pm_dir");
+    let proc = a_process(45_814, "pm_dir");
     let pid = proc.id();
     let got = on_a_thread(&proc, move |sys| {
         Box::pin(async move {
@@ -166,7 +166,7 @@ fn a_name_after_a_directory_descriptor_is_in_the_directory() {
 
 #[test]
 fn dev_fd_and_the_std_links_lead_into_proc_self_fd() {
-    let proc = a_process(45_536, "pm_std");
+    let proc = a_process(45_815, "pm_std");
     let pid = proc.id();
     let (links, fd_dir) = on_a_thread(&proc, |sys| {
         Box::pin(async move {
@@ -191,7 +191,7 @@ fn dev_fd_and_the_std_links_lead_into_proc_self_fd() {
 /// `cmd < file` and then `cat /dev/stdin`: the file, from its start.
 #[test]
 fn dev_stdin_of_a_file_reopens_it_from_its_start() {
-    let proc = a_process(45_537, "pm_in");
+    let proc = a_process(45_816, "pm_in");
     let (data, name) = on_a_thread(&proc, |sys| {
         Box::pin(async move {
             let w = open_at(sys, FileDesc::CWD, "/pm_in/real/f", O_WRONLY);
@@ -210,7 +210,7 @@ fn dev_stdin_of_a_file_reopens_it_from_its_start() {
 /// `echo hi | cat /dev/stdin` and `cmd > /dev/stdout` into a pipe.
 #[test]
 fn dev_stdin_and_stdout_of_a_pipe_are_the_pipe() {
-    let proc = a_process(45_538, "pm_pipe");
+    let proc = a_process(45_817, "pm_pipe");
     let got = on_a_thread(&proc, |sys| {
         Box::pin(async move {
             let (r, w) = pipe(sys);
@@ -229,7 +229,7 @@ fn dev_stdin_and_stdout_of_a_pipe_are_the_pipe() {
 /// writer of a pipe that closes is the end of it, as it would be without one.
 #[test]
 fn a_descriptor_of_an_fd_link_keeps_no_pipe_open() {
-    let proc = a_process(45_539, "pm_hold");
+    let proc = a_process(45_818, "pm_hold");
     let got = on_a_thread(&proc, |sys| {
         Box::pin(async move {
             let mut fds = [0i32; 2];
@@ -250,7 +250,7 @@ fn a_descriptor_of_an_fd_link_keeps_no_pipe_open() {
 /// A link in `/dev/shm`, which is a file system of its own, to `/dev/null`.
 #[test]
 fn a_link_in_dev_shm_to_dev_null_opens_it() {
-    let proc = a_process(45_540, "pm_shm");
+    let proc = a_process(45_819, "pm_shm");
     let got = on_a_thread(&proc, |sys| {
         Box::pin(async move {
             symlink(sys, "/dev/null", "/dev/shm/pm_shm_null");
@@ -270,7 +270,7 @@ fn a_link_in_dev_shm_to_dev_null_opens_it() {
 /// the namespace, which empties the cache.
 #[test]
 fn a_link_through_proc_is_not_kept_for_the_next_process() {
-    let procs = [(45_541, "/pm_keep/real"), (45_542, "/pm_keep/real/sub")].map(|(pid, dir)| {
+    let procs = [(45_820, "/pm_keep/real"), (45_821, "/pm_keep/real/sub")].map(|(pid, dir)| {
         let proc = a_process(pid, "pm_keep");
         let root = proc.linux().root_inode().clone();
         let top = root.find("pm_keep").unwrap();
@@ -298,9 +298,9 @@ fn a_link_through_proc_is_not_kept_for_the_next_process() {
     assert_eq!(
         got,
         [
-            ["/proc/45541/stat", "/pm_keep/real/f", "/pm_keep/real/f"],
+            ["/proc/45820/stat", "/pm_keep/real/f", "/pm_keep/real/f"],
             [
-                "/proc/45542/stat",
+                "/proc/45821/stat",
                 "/pm_keep/real/sub/f",
                 "/pm_keep/real/sub/f"
             ],
@@ -315,7 +315,7 @@ fn a_link_through_proc_is_not_kept_for_the_next_process() {
 /// `ENOENT`.
 #[test]
 fn dotdot_climbs_out_of_proc_sys_dev_and_dev_shm() {
-    let proc = a_process(45_543, "pm_up");
+    let proc = a_process(45_822, "pm_up");
     let got = on_a_thread(&proc, |sys| {
         Box::pin(async move {
             let dir = open_at(sys, FileDesc::CWD, "/proc", O_DIRECTORY);

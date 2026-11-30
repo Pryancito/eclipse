@@ -118,37 +118,49 @@ fn exit_from_a_thread_that_is_not_the_last_leaves_the_process_running() {
 }
 
 #[test]
-fn the_code_a_thread_exited_with_is_the_processs_code_once_the_last_one_goes() {
-    // `exit(2)` from a thread that is not the last still has to say what the
-    // process's code will be, because it may turn out to have been the last
-    // one by the time the count is read: two concurrent `_exit` calls can
-    // both see two threads and neither win the race. The code is published as
-    // a hint on the way out, and the thread that empties the process list
-    // picks it up. Without it, that path invented `Exited(0)`, so a process
-    // whose threads all called `_exit(1)` was reported as a success.
+fn the_leaders_code_is_the_processs_code_when_another_thread_empties_the_list() {
+    // When a process's threads leave one by one with `exit(2)` and nobody
+    // calls `exit_group`, the code its parent is told is the LEADER's:
+    // `wait_task_zombie` reads `status = (p->signal->flags &
+    // SIGNAL_GROUP_EXIT) ? p->signal->group_exit_code : p->exit_code;` with
+    // `p` the thread-group leader, and a non-leader's `exit(n)` never
+    // reaches the parent. This test used to pin the opposite -- the code of
+    // whichever thread exited last -- so a program whose main thread called
+    // `pthread_exit` (code 0) while a worker later called
+    // `syscall(SYS_exit, n)` was reported with the worker's n.
     //
-    // The sibling here is the one that empties the list, and it never ran:
-    // what it exercises is the handover, not the scheduler.
+    // The race this hint exists for is the one where no thread sees itself
+    // last: two concurrent `_exit` calls can both read two threads. The
+    // code then has to be on file for whichever thread empties the list,
+    // and the code on file is the leader's. Here the thread that empties the
+    // list is one that never ran (`terminate_abandoned`, the
+    // `remove_thread` path the hint is read on), and a non-leader's
+    // `exit(ANOTHER_CODE)` comes in between and must not replace it.
     //
-    // What this cannot pin is WHERE in the exit the hint is published. The
-    // mutation batch moved it after `self.exit()` and after a real
-    // `terminate()`, and both survived -- because the hint is read by
-    // whichever thread empties the list, which here is strictly later, and on
-    // the one path where the exiting thread empties the list itself
-    // (`last_thread_of`) `Process::exit` sets the status directly and the
-    // hint never decides. The ordering only bites in the race the comment
-    // above describes, and that race needs two running threads. What is
-    // pinned is the hint's value reaching the process, which is what the two
-    // dead mutants -- no hint at all, and a hint of zero -- say.
+    // The harness's first thread is the leader (tid == pid); the threads
+    // made after it are not.
     let proc = a_process(47_172, "exit-hint");
-    let sibling = Thread::create_linux(&proc).unwrap();
     let watch = proc.clone();
-    let held = sibling.clone();
+    let sibling = on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            let mut sys = as_mut(sys);
+            assert_eq!(
+                sys.thread.id(),
+                watch.id(),
+                "the harness's first thread is not the leader"
+            );
+            let sibling = Thread::create_linux(&watch).unwrap();
+            assert_eq!(sys.sys_exit(A_CODE), Ok(0));
+            assert_eq!(watch.exit_code(), None);
+            sibling
+        })
+    });
+    let watch = proc.clone();
     on_a_thread(&proc, move |sys| {
         Box::pin(async move {
-            let _ = &held;
             let mut sys = as_mut(sys);
-            assert_eq!(sys.sys_exit(A_CODE), Ok(0));
+            assert_ne!(sys.thread.id(), watch.id());
+            assert_eq!(sys.sys_exit(ANOTHER_CODE), Ok(0));
             assert_eq!(watch.exit_code(), None);
         })
     });
@@ -158,15 +170,45 @@ fn the_code_a_thread_exited_with_is_the_processs_code_once_the_last_one_goes() {
         None,
         "the process went while its other thread was still in the list"
     );
-    // The sibling never ran, so the `CurrentThread::drop` that normally takes
-    // a thread out of its process's list never happens for it.
-    // `terminate_abandoned` is the door built for exactly that, and it is the
-    // `remove_thread` path the hint is read on.
     sibling.terminate_abandoned();
     assert_eq!(
         proc.exit_code(),
         Some(i64::from(A_CODE)),
-        "the code the exiting thread named was not the one the process kept"
+        "the process kept a code other than the one its leader exited with"
+    );
+}
+
+#[test]
+fn a_thread_that_is_not_the_leader_leaving_last_leaves_the_leaders_code() {
+    // The same rule on the other path: the last thread out sees itself
+    // last (`last_thread_of`) and ends the process itself. When that thread
+    // is not the leader, the leader went first, and its code is the one
+    // the parent reads, not the last thread's.
+    let proc = a_process(47_177, "exit-leader-first");
+    let watch = proc.clone();
+    let sibling = on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            let mut sys = as_mut(sys);
+            assert_eq!(sys.thread.id(), watch.id());
+            let sibling = Thread::create_linux(&watch).unwrap();
+            assert_eq!(sys.sys_exit(A_CODE), Ok(0));
+            sibling
+        })
+    });
+    let watch = proc.clone();
+    on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            // Gone before this one, so this one IS the last.
+            sibling.terminate_abandoned();
+            assert_eq!(watch.thread_count(), 1);
+            let mut sys = as_mut(sys);
+            assert_eq!(sys.sys_exit(ANOTHER_CODE), Ok(0));
+        })
+    });
+    assert_eq!(
+        proc.exit_code(),
+        Some(i64::from(A_CODE)),
+        "the last thread's code replaced the leader's"
     );
 }
 

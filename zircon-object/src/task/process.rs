@@ -1630,13 +1630,23 @@ impl Process {
         }
     }
 
-    /// Record the exit code a thread will publish if it turns out to be last.
+    /// Record the exit code the process ends with if no thread sets one
+    /// itself, for whichever thread empties the list.
     ///
-    /// Must be called before the thread leaves the process list. Races between
-    /// concurrent `_exit` calls leave the last writer's value, which is what
-    /// Linux does when several threads exit without `exit_group`.
+    /// Must be called before the thread leaves the process list. Linux's
+    /// answer to a group whose threads all `exit` one by one is the
+    /// LEADER's own code (`wait_task_zombie` reads the leader's
+    /// `exit_code`), so the Linux layer hints with the leader's code only.
     pub fn hint_exit_code(&self, retcode: i64) {
         self.exit_code_hint.store(retcode, Ordering::Release);
+    }
+
+    /// The code [`Self::hint_exit_code`] last recorded, if any.
+    pub fn exit_code_hinted(&self) -> Option<i64> {
+        match self.exit_code_hint.load(Ordering::Acquire) {
+            i64::MIN => None,
+            code => Some(code),
+        }
     }
 
     /// Get information of this process.

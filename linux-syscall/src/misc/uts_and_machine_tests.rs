@@ -610,7 +610,7 @@ fn sysinfo_fills_the_struct_the_caller_gave_it_and_nowhere_is_efault() {
 //     0x00020008  los dos            i686       2.6.78-fc-v233
 // ```
 //
-// Fixed pids: 47_22x.
+// Fixed pids: 48_71x (47_22x is caps_and_ioprio_tests's).
 
 /// `PER_LINUX32`, the domain `linux32` and `setarch i386` set.
 const PER_LINUX32_PERSONA: usize = 0x0000_0008;
@@ -653,7 +653,7 @@ fn machine_under(sys: &Syscall<'_>, persona: usize) -> alloc::string::String {
 /// does NOT set this persona by itself.
 #[test]
 fn a_process_in_the_32_bit_domain_is_told_it_is_on_an_i686() {
-    let proc = a_process(47_220, "uts-per-linux32");
+    let proc = a_process(48_710, "uts-per-linux32");
     on_a_thread(&proc, move |sys| {
         Box::pin(async move {
             let plain = machine_under(sys, 0);
@@ -699,7 +699,7 @@ fn the_domain_is_the_low_byte_and_is_compared_whole() {
     if !cfg!(target_arch = "x86_64") {
         return; // nothing is renamed on the other two, so there is no lever
     }
-    let proc = a_process(47_221, "uts-per-mask");
+    let proc = a_process(48_711, "uts-per-mask");
     on_a_thread(&proc, move |sys| {
         Box::pin(async move {
             assert_eq!(
@@ -728,7 +728,7 @@ fn the_domain_is_the_low_byte_and_is_compared_whole() {
 /// refuses a leading 3 or more.
 #[test]
 fn the_uname26_persona_reports_a_2_6_release_and_leaves_the_machine_alone() {
-    let proc = a_process(47_222, "uts-uname26");
+    let proc = a_process(48_712, "uts-uname26");
     on_a_thread(&proc, move |sys| {
         Box::pin(async move {
             sys.sys_personality(UNAME26_PERSONA).unwrap();
@@ -764,7 +764,7 @@ fn the_uname26_persona_reports_a_2_6_release_and_leaves_the_machine_alone() {
 /// `setarch i386 --uname-2.6` is one command.
 #[test]
 fn a_process_in_both_personas_gets_both_rewrites() {
-    let proc = a_process(47_223, "uts-both");
+    let proc = a_process(48_713, "uts-both");
     on_a_thread(&proc, move |sys| {
         Box::pin(async move {
             sys.sys_personality(PER_LINUX32_PERSONA | UNAME26_PERSONA)

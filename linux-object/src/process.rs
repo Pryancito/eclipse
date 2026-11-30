@@ -875,7 +875,7 @@ impl NewChild for Process {
                             if policy.autoreap {
                                 reaper_lp.forget_child(child.id());
                             } else {
-                                reaper_lp.record_child_exit(
+                                reaper_lp.record_child_exit_with(
                                     child.id(),
                                     exit_code,
                                     child_cpu(&child),
@@ -883,6 +883,10 @@ impl NewChild for Process {
                                     // here: nothing can answer for its group
                                     // once it is gone.
                                     effective_pgid(&child),
+                                    // What a `__WCLONE` wait goes by: the
+                                    // signal this death sends, SIGCHLD for
+                                    // a child told to somebody else.
+                                    exit_sig,
                                 );
                             }
                             if !policy.notify {
@@ -935,6 +939,8 @@ pub struct WaitInterest {
     pub stopped: bool,
     /// Stopped child resumed by `SIGCONT`.
     pub continued: bool,
+    /// Which children the wait may see at all, by the signal they die with.
+    pub children: WaitChildren,
 }
 
 impl WaitInterest {
@@ -943,6 +949,7 @@ impl WaitInterest {
         exited: true,
         stopped: false,
         continued: false,
+        children: WaitChildren::Sigchld,
     };
 }
 
@@ -1051,6 +1058,9 @@ pub async fn wait_child_reporting(
             let mut inner = proc.linux().inner.lock();
             if interest.exited {
                 if let Some(entry) = inner.reaped_children.get(&pid) {
+                    if !interest.children.admits_clone_child(entry.clone_child) {
+                        return Err(LxError::ECHILD);
+                    }
                     let (code, cpu, ruid) = (entry.code, entry.cpu, entry.ruid);
                     let zombie = reap.then(|| {
                         exit_handover::released_zombie(inner.reaped_children.remove(&pid))
@@ -1064,6 +1074,9 @@ pub async fn wait_child_reporting(
             }
             inner.children.get(&pid).cloned().ok_or(LxError::ECHILD)?
         };
+        if !eligible_child(&child, interest) {
+            return Err(LxError::ECHILD);
+        }
         if interest.exited {
             if let Some(code) = exit_handover::waitable_exit_code(&child) {
                 let cpu = child_cpu(&child);
@@ -1137,15 +1150,15 @@ pub async fn wait_child_any_reporting(
             // A dead child is no child of a wait for stops and continues
             // alone (`wait_task_zombie` without `WEXITED`): with only those
             // left it is `ECHILD`, as on Linux, where it blocked for good.
-            let has_candidate = inner
-                .children
-                .values()
-                .any(|c| pgid.is_none_or(|want| effective_pgid(c) == want))
-                || interest.exited
-                    && inner
-                        .reaped_children
-                        .values()
-                        .any(|entry| pgid.is_none_or(|want| entry.pgid == want));
+            // Nor is a child of the kind the wait did not ask for
+            // (`WaitChildren`).
+            let has_candidate = inner.children.values().any(|c| {
+                pgid.is_none_or(|want| effective_pgid(c) == want) && eligible_child(c, interest)
+            }) || interest.exited
+                && inner.reaped_children.values().any(|entry| {
+                    pgid.is_none_or(|want| entry.pgid == want)
+                        && interest.children.admits_clone_child(entry.clone_child)
+                });
             if !has_candidate {
                 return Err(LxError::ECHILD);
             }
@@ -1179,7 +1192,10 @@ fn scan_waitable_children(
         let found = inner
             .reaped_children
             .iter()
-            .find(|(_, entry)| pgid.map(|want| entry.pgid == want).unwrap_or(true))
+            .find(|(_, entry)| {
+                pgid.map(|want| entry.pgid == want).unwrap_or(true)
+                    && interest.children.admits_clone_child(entry.clone_child)
+            })
             .map(|(&p, entry)| (p, entry.code, entry.cpu, entry.ruid));
         if let Some((pid, code, cpu, ruid)) = found {
             let zombie =
@@ -1195,6 +1211,7 @@ fn scan_waitable_children(
         .children
         .iter()
         .filter(|(_, c)| pgid.map(|want| effective_pgid(c) == want).unwrap_or(true))
+        .filter(|(_, c)| eligible_child(c, interest))
         .map(|(&pid, c)| (pid, c.clone()))
         .collect();
     drop(inner);
@@ -1796,35 +1813,6 @@ impl LinuxProcess {
     /// mean "that pid is still ours to wait for".
     pub fn is_zombie_child(&self, pid: KoID) -> bool {
         self.inner.lock().reaped_children.contains_key(&pid)
-    }
-
-    /// Move a dead child from the live table to the zombies, with its exit
-    /// code (plus its final CPU usage, for the reaper's rusage) for a future
-    /// `wait`.
-    pub fn record_child_exit(&self, child_id: KoID, exit_code: i64, cpu: ChildCpu, pgid: KoID) {
-        let mut inner = self.inner.lock();
-        let wears_pid = inner.children.remove(&child_id);
-        // A concurrent `wait*` can collect the live `Exited` child before
-        // `PROCESS_TERMINATED` runs this path; that wait leaves a mark in
-        // `waited_without_zombie` so we do not invent a second zombie.
-        if inner.waited_without_zombie.remove(&child_id) {
-            drop(inner);
-            drop(wears_pid);
-            return;
-        }
-        // Read off the child while it is still here: once it is reaped
-        // nothing can answer for it, and `waitid` reports it in `si_uid`.
-        let ruid = wears_pid.as_ref().map(ruid_of_child).unwrap_or(0);
-        inner.reaped_children.insert(
-            child_id,
-            ReapedChild {
-                code: exit_code,
-                cpu,
-                pgid,
-                ruid,
-                _wears_pid: wears_pid,
-            },
-        );
     }
 
     /// Take a child back that could not be finished being built, before it
@@ -4253,6 +4241,11 @@ impl LinuxProcess {
         self.inner.lock().semaphores.add_undo(id, num, op)
     }
 
+    /// See [`SemProc::undo`].
+    pub fn semaphores_undo(&self, id: usize, num: u16) -> i16 {
+        self.inner.lock().semaphores.undo(id, num)
+    }
+
     /// See [`SemProc::make_undo_list`].
     pub fn semaphores_make_undo_list(&self) {
         self.inner.lock().semaphores.make_undo_list()
@@ -4959,6 +4952,9 @@ struct ReapedChild {
     /// Its real uid at death, which `waitid` reports in `si_uid`
     /// (`wait_task_zombie`: `task_uid(p)`).
     ruid: u32,
+    /// Whether it died with a signal other than `SIGCHLD`, which decides the
+    /// waits that may see it ([`WaitChildren`]).
+    clone_child: bool,
     /// The child object, kept only for its pid: the pid goes back to the
     /// pool when the object drops, and Linux hands a zombie's pid to no one
     /// until it is reaped. Let go of with the lock released, since the last
@@ -6342,7 +6338,10 @@ use exit_path::ExitPathSummary;
 mod exit_handover;
 
 mod exited_leader;
+mod wait_children;
 pub use exited_leader::{exited_leader_of, task_count, task_ids, task_of};
+use wait_children::eligible_child;
+pub use wait_children::WaitChildren;
 
 #[cfg(test)]
 mod exit_handover_tests;

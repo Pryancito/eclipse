@@ -19,7 +19,8 @@
 //!   it was `EINVAL`);
 //! - a process pidfd is hung up too once a `wait` has reaped it.
 //!
-//! Fixed pids live in 49_2xx here.
+//! Fixed pids live in 49_41x-49_42x here (49_20x is the boot and futex
+//! tests').
 
 extern crate std;
 
@@ -106,10 +107,10 @@ fn blocking(thread: &Arc<Thread>, signal: Option<Signal>) {
 
 #[test]
 fn a_thread_that_is_not_the_leader_has_a_pidfd_of_its_own() {
-    let target = a_process(49_200);
+    let target = a_process(49_410);
     let (leader, worker) = with_a_worker(&target);
     let (tid, pid) = (worker.id() as usize, target.id() as usize);
-    let got = on_a_thread(&a_process(49_201), move |sys| {
+    let got = on_a_thread(&a_process(49_411), move |sys| {
         Box::pin(async move {
             let nonblock = OpenFlags::NON_BLOCK.bits() as u32;
             let thread = PIDFD_THREAD;
@@ -168,10 +169,10 @@ fn a_thread_that_is_not_the_leader_has_a_pidfd_of_its_own() {
 
 #[test]
 fn a_thread_pidfd_is_readable_and_hung_up_once_its_thread_has_exited() {
-    let target = a_process(49_202);
+    let target = a_process(49_412);
     let (leader, worker) = with_a_worker(&target);
     let (tid, pid) = (worker.id() as usize, target.id() as usize);
-    on_a_thread(&a_process(49_203), move |sys| {
+    on_a_thread(&a_process(49_413), move |sys| {
         Box::pin(async move {
             let fd = sys.sys_pidfd_open(tid, PIDFD_THREAD).unwrap();
             let theirs = pidfd_of(sys, fd);
@@ -219,7 +220,7 @@ fn a_thread_pidfd_is_readable_and_hung_up_once_its_thread_has_exited() {
 
 #[test]
 fn a_process_pidfd_is_hung_up_once_its_process_is_reaped() {
-    let proc = a_process(49_204);
+    let proc = a_process(49_414);
     let got = on_a_thread(&proc, |sys| {
         Box::pin(async move {
             let child = sys.sys_fork(0, 0)?;
@@ -246,11 +247,11 @@ fn a_process_pidfd_is_hung_up_once_its_process_is_reaped() {
 
 #[test]
 fn a_signal_through_a_thread_pidfd_is_that_threads_and_says_tkill() {
-    let target = a_process(49_205);
+    let target = a_process(49_415);
     let (leader, worker) = with_a_worker(&target);
     let tid = worker.id() as usize;
     let (l, w) = (leader.clone(), worker.clone());
-    on_a_thread(&a_process(49_206), move |sys| {
+    on_a_thread(&a_process(49_416), move |sys| {
         Box::pin(async move {
             let fd = FileDesc::from(sys.sys_pidfd_open(tid, PIDFD_THREAD).unwrap());
             let send = |flags| sys.sys_pidfd_send_signal(fd, SIGUSR1, UserInPtr::from(0), flags);
@@ -277,11 +278,11 @@ fn a_signal_through_a_thread_pidfd_is_that_threads_and_says_tkill() {
 
 #[test]
 fn a_process_pidfd_reaches_its_leader_or_its_group_when_asked() {
-    let target = a_process(49_207);
+    let target = a_process(49_417);
     let (leader, worker) = with_a_worker(&target);
     let pid = target.id() as usize;
     let (l, w) = (leader.clone(), worker.clone());
-    on_a_thread(&a_process(49_208), move |sys| {
+    on_a_thread(&a_process(49_418), move |sys| {
         Box::pin(async move {
             let fd = FileDesc::from(sys.sys_pidfd_open(pid, 0).unwrap());
             let send = |flags| sys.sys_pidfd_send_signal(fd, SIGUSR1, UserInPtr::from(0), flags);
@@ -311,11 +312,11 @@ fn a_process_pidfd_reaches_its_leader_or_its_group_when_asked() {
 
 #[test]
 fn a_thread_pidfd_is_no_way_past_kill_permission() {
-    let target = a_process(49_209);
+    let target = a_process(49_419);
     let (leader, worker) = with_a_worker(&target);
     let tid = worker.id() as usize;
     let w = worker.clone();
-    on_a_thread(&a_process(49_210), move |sys| {
+    on_a_thread(&a_process(49_420), move |sys| {
         Box::pin(async move {
             let fd = FileDesc::from(sys.sys_pidfd_open(tid, PIDFD_THREAD).unwrap());
             assert_eq!(
@@ -346,10 +347,10 @@ fn a_thread_pidfd_is_no_way_past_kill_permission() {
 fn sigkill_through_a_thread_pidfd_ends_its_process() {
     // `complete_signal()`: a fatal signal at one thread takes the group.
     // Queued on a thread that never runs again, it ended nothing.
-    let target = a_process(49_211);
+    let target = a_process(49_421);
     let (leader, worker) = with_a_worker(&target);
     let tid = worker.id() as usize;
-    on_a_thread(&a_process(49_212), move |sys| {
+    on_a_thread(&a_process(49_422), move |sys| {
         Box::pin(async move {
             let fd = FileDesc::from(sys.sys_pidfd_open(tid, PIDFD_THREAD).unwrap());
             assert_eq!(
@@ -367,7 +368,7 @@ fn sigkill_through_a_thread_pidfd_ends_its_process() {
 fn yourself_is_the_calling_thread_when_forging_a_code() {
     // `task_pid(current) != pid`: a thread that is not the leader may not
     // claim a kernel code at its own process's pidfd, and may at its own.
-    let proc = a_process(49_213);
+    let proc = a_process(49_423);
     let leader = Thread::create_linux(&proc).unwrap();
     on_a_thread(&proc, |sys| {
         Box::pin(async move {
@@ -394,7 +395,7 @@ fn yourself_is_the_calling_thread_when_forging_a_code() {
             );
         })
     });
-    on_a_thread(&a_process(49_214), |sys| {
+    on_a_thread(&a_process(49_424), |sys| {
         Box::pin(async move {
             let me = sys.zircon_process().id() as usize;
             assert_eq!(sys.thread.id() as usize, me, "the leader");
@@ -415,7 +416,7 @@ fn yourself_is_the_calling_thread_when_forging_a_code() {
 
 #[test]
 fn a_descriptor_that_is_not_a_pidfd_is_ebadf_and_the_signal_number_comes_after() {
-    let proc = a_process(49_215);
+    let proc = a_process(49_425);
     on_a_thread(&proc, |sys| {
         Box::pin(async move {
             let fd = FileDesc::from(sys.sys_eventfd2(0, 0).unwrap());
@@ -449,7 +450,7 @@ fn a_descriptor_that_is_not_a_pidfd_is_ebadf_and_the_signal_number_comes_after()
 
 #[test]
 fn waitid_on_a_thread_that_is_not_a_leader_is_echild() {
-    let parent = a_process(49_216);
+    let parent = a_process(49_426);
     let child = Process::fork_from(&parent).unwrap();
     let (leader, worker) = with_a_worker(&child);
     let (tid, pid) = (worker.id() as usize, child.id() as usize);
@@ -475,7 +476,7 @@ fn waitid_on_a_thread_that_is_not_a_leader_is_echild() {
 
 #[test]
 fn clone_pidfd_with_clone_thread_gives_the_new_threads_pidfd() {
-    let proc = a_process(49_217);
+    let proc = a_process(49_427);
     let got = on_a_thread(&proc, |sys| {
         Box::pin(async move {
             let mut slot: i32 = -1;

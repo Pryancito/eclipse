@@ -1917,7 +1917,7 @@ mod direct_sigkill_tests {
     /// reported a process that was already dead as stopped.
     #[test]
     fn a_direct_sigkill_takes_the_target_out_of_its_stop() {
-        use linux_object::process::{ProcessExt, WaitInterest};
+        use linux_object::process::{ProcessExt, WaitChildren, WaitInterest};
         let caller = a_process(43_211);
         let target = a_process(43_212);
         target.linux().job_stop(&target, Signal::SIGSTOP as u8);
@@ -1931,6 +1931,7 @@ mod direct_sigkill_tests {
             exited: false,
             stopped: true,
             continued: true,
+            children: WaitChildren::Sigchld,
         };
         assert_eq!(
             target.linux().take_wait_notification(any_change, false),

@@ -305,7 +305,9 @@ impl Syscall<'_> {
                 let _guard = sem_array.semop_guard();
                 let snapshot = sem_array.snapshot()?;
                 let values = try_collect(snapshot.iter().map(|&(v, _)| v))?;
-                match plan_semop(&values, ops)? {
+                let proc = self.linux_process();
+                let semadj = |num: u16| proc.semaphores_undo(id, num);
+                match plan_semop_with_undo(&values, ops, &semadj)? {
                     SemopPlan::Apply(new_values) => {
                         for (idx, value) in new_values {
                             // Every index came out of `plan_semop`, which
@@ -651,13 +653,21 @@ impl Syscall<'_> {
             "msgrcv: id={}, msgp={:#x}, msgsz={}, msgtyp={}, flags={:#x}, abi32={}",
             id, msgp, msgsz, msgtyp, msgflg, abi32
         );
+        // `do_msgrcv`'s order: `msqid < 0 || (long) bufsz < 0` is EINVAL,
+        // then `MSG_COPY` (whose `prepare_copy` is ENOSYS without
+        // `CONFIG_CHECKPOINT_RESTORE`), and only THEN the lookup and the
+        // permission. `MSG_COPY` used to be looked at last, so a queue the
+        // caller could not read answered EACCES where Linux says ENOSYS.
+        if (id as i32) < 0 {
+            return Err(LxError::EINVAL);
+        }
         let msgsz = msgrcv_bufsz(msgsz)?;
+        msgrcv_copy_flags(msgflg)?;
         let queue = msg_queue(id).ok_or(LxError::EINVAL)?;
         let proc = self.linux_process();
         if !queue.may_access(proc.euid(), proc.egid(), &proc.groups(), IPC_R) {
             return Err(LxError::EACCES);
         }
-        msgrcv_copy_flags(msgflg)?;
         let receiver = self.zircon_process().id() as u32;
         let noerror = msgflg & MSG_NOERROR != 0;
         let except = msgflg & MSG_EXCEPT != 0;
@@ -1254,8 +1264,11 @@ impl SemInfo {
             semmns: SEMMNI * SEMMSL,
             semmnu: SEMMNI * SEMMSL,
             semmsl: SEMMSL,
-            semopm: 500,
-            semume: SEMMSL,
+            semopm: SEMOPM as i32,
+            // `#define SEMUME SEMOPM`: the undo entries one process may
+            // have, which Linux bounds by the operations of one call and
+            // not by the semaphores of one set.
+            semume: SEMOPM as i32,
             semusz: 20,
             semvmx: SEMVMX,
             semaem: SEMVMX,
@@ -1285,8 +1298,11 @@ struct MsgInfo {
 
 impl MsgInfo {
     /// `include/uapi/linux/msg.h` defaults, as `msgctl_info` fills them.
-    /// `MSG_INFO` puts the number of queues in `msgpool`, the bytes queued
-    /// in `msgmap` and the messages in `msgtot`.
+    /// `MSG_INFO` puts the number of queues in `msgpool`, the messages
+    /// queued in `msgmap` and their bytes in `msgtot`, each capped at
+    /// `INT_MAX` (`msgctl_info`: `msgmap` is `percpu_msg_hdrs`, `msgtot` is
+    /// `percpu_msg_bytes`). The two used to be swapped, so `ipcs -u` read
+    /// the bytes as "used headers" and the headers as "used space".
     ///
     /// The three limits come from the crate that enforces them, for the
     /// reason [`SemInfo::linux_limits`] gives: `msgmni` bounds `msgget`,
@@ -1309,8 +1325,8 @@ impl MsgInfo {
         };
         if for_msg_info {
             info.msgpool = queues as i32;
-            info.msgmap = bytes as i32;
-            info.msgtot = messages as i32;
+            info.msgmap = messages.min(i32::MAX as usize) as i32;
+            info.msgtot = bytes.min(i32::MAX as usize) as i32;
         }
         info
     }
@@ -1478,10 +1494,45 @@ pub enum SemopPlan {
 /// Operations inside one array are applied in order and see each other's
 /// effect, so `[+1, -1]` on a semaphore at 0 succeeds while `[-1, +1]`
 /// blocks.
+///
+/// The syscall asks [`plan_semop_with_undo`]; this is that question for a
+/// caller with no undo recorded, which is what the tests and the benches ask.
+#[cfg(test)]
 pub fn plan_semop(values: &[isize], ops: &[SemBuf]) -> Result<SemopPlan, LxError> {
+    plan_semop_with_undo(values, ops, &|_| 0)
+}
+
+/// [`plan_semop`] for a caller whose `SEM_UNDO` adjustments so far are
+/// `semadj(num)`, which an operation with `SEM_UNDO` must keep in range.
+///
+/// `perform_atomic_semop_slow` (ipc/sem.c) checks it per operation, after
+/// the value's own checks and with the adjustments of the earlier operations
+/// of the same array counted in:
+///
+/// ```c
+/// if (sop->sem_flg & SEM_UNDO) {
+///         int undo = un->semadj[sop->sem_num] - sem_op;
+///         /* Exceeding the undo range is an error. */
+///         if (undo < (-SEMAEM - 1) || undo > SEMAEM)
+///                 goto out_of_range;
+/// ```
+///
+/// and `out_of_range` is `ERANGE` with nothing applied. The record used to
+/// saturate instead, so an operation went through whose undo was lost.
+pub fn plan_semop_with_undo(
+    values: &[isize],
+    ops: &[SemBuf],
+    semadj: &dyn Fn(u16) -> i16,
+) -> Result<SemopPlan, LxError> {
+    /// `SEMAEM` (`include/uapi/linux/sem.h`, `SEMVMX`): the most a semadj
+    /// may hold either way, with one more below zero.
+    const SEMAEM: isize = 32767;
     // Worked on a copy: the caller's values must not move until every
     // operation has been shown to fit.
     let mut planned = try_collect(values.iter().copied())?;
+    // The adjustments as this array leaves them, for the semaphores it
+    // names with SEM_UNDO; at most SEMOPM of them.
+    let mut adj: Vec<(u16, isize)> = Vec::new();
     // Every index first, as `do_semtimedop` does with its `max`: an earlier
     // operation that must wait would otherwise hide a bad index after it,
     // and the caller would sleep on a call Linux refuses at once.
@@ -1522,6 +1573,20 @@ pub fn plan_semop(values: &[isize], ops: &[SemBuf]) -> Result<SemopPlan, LxError
                 value - needed
             }
         };
+        if op.flags & SemFlags::SEM_UNDO.bits() != 0 {
+            let at = match adj.iter().position(|&(n, _)| n == op.num) {
+                Some(at) => at,
+                None => {
+                    adj.push((op.num, semadj(op.num) as isize));
+                    adj.len() - 1
+                }
+            };
+            let undo = adj[at].1 - op.op as isize;
+            if !(-SEMAEM - 1..=SEMAEM).contains(&undo) {
+                return Err(LxError::ERANGE);
+            }
+            adj[at].1 = undo;
+        }
         planned[num] = new;
     }
     // Only what actually moved, so an array of no-ops writes nothing and
@@ -1980,8 +2045,10 @@ mod ipc_table_command_tests {
         assert_eq!(counts.semvmx, SEMVMX);
     }
 
-    /// `msginfo` is 32 bytes; `MSG_INFO` carries queues, bytes and messages
-    /// in `msgpool`, `msgmap` and `msgtot`.
+    /// `msginfo` is 32 bytes; `MSG_INFO` carries queues, messages and bytes
+    /// in `msgpool`, `msgmap` and `msgtot` (`msgctl_info`: `msgmap` is
+    /// `percpu_msg_hdrs`, `msgtot` is `percpu_msg_bytes`; msgctl(2) says the
+    /// same). The bytes and the messages used to be the other way round.
     #[test]
     fn msginfo_carries_the_counts_only_for_msg_info() {
         assert_eq!(core::mem::size_of::<MsgInfo>(), 32);
@@ -1992,7 +2059,7 @@ mod ipc_table_command_tests {
         );
         assert_eq!(limits.msgpool, 32000 * 16384 / 1024);
         let counts = MsgInfo::linux_limits(true, 2, 30, 3);
-        assert_eq!((counts.msgpool, counts.msgmap, counts.msgtot), (2, 30, 3));
+        assert_eq!((counts.msgpool, counts.msgmap, counts.msgtot), (2, 3, 30));
         assert_eq!(counts.msgseg, 0xffff);
     }
 
@@ -2011,16 +2078,22 @@ mod ipc_table_command_tests {
 
     /// The three totals of `struct seminfo`. `ipc/sem.c` fills `semmap`,
     /// `semmns` and `semmnu` with `SEMMNS` -- the semaphores the whole system
-    /// allows, which Linux defines as `SEMMNI * SEMMSL` -- and `semume` with
-    /// `SEMMSL`. Only `semmsl` and `semmni` were named, so `semmap` could
-    /// have been either factor on its own.
+    /// allows, which Linux defines as `SEMMNI * SEMMSL`. Only `semmsl` and
+    /// `semmni` were named, so `semmap` could have been either factor on its
+    /// own.
+    ///
+    /// `semume` is not one of them: `include/uapi/linux/sem.h` has
+    /// `#define SEMUME SEMOPM /* max num of undo entries per process */`,
+    /// and `semctl_info` writes `SEMUME`. This test used to pin `SEMMSL`
+    /// (32000) there.
     #[test]
     fn the_total_fields_of_seminfo_are_semmni_times_semmsl() {
         let limits = SemInfo::linux_limits(false, 0, 0);
         assert_eq!(limits.semmap, 32000 * 32000);
         assert_eq!(limits.semmns, 32000 * 32000);
         assert_eq!(limits.semmnu, 32000 * 32000);
-        assert_eq!(limits.semume, 32000);
+        assert_eq!(limits.semume, 500, "SEMUME is SEMOPM");
+        assert_eq!(limits.semume, limits.semopm);
     }
 }
 

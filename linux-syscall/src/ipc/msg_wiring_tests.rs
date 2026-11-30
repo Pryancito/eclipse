@@ -20,9 +20,10 @@
 //! the message before it looks the id up, so a size past `MSGMAX` is
 //! `EINVAL` with a null pointer while the same pointer with a legal size is
 //! `EFAULT`, whatever id it was aimed at. `msgrcv` is not the same shape:
-//! it judges the size, looks the id up, checks the permission, and only
-//! then looks at `MSG_COPY` -- so a queue the caller may not read answers
-//! `EACCES` to a `MSG_COPY` that a readable queue answers `ENOSYS`.
+//! it judges the id's sign and the size, then `MSG_COPY` (`prepare_copy`,
+//! which without `CONFIG_CHECKPOINT_RESTORE` is `ENOSYS`), and only then
+//! looks the id up and checks the permission -- so a `MSG_COPY` is `ENOSYS`
+//! from a queue the caller may not read, and from an id that names nothing.
 //!
 //! **Which message a receiver gets**, which is `msgtyp`'s whole job: zero is
 //! the first in the queue, a positive type is that type (inverted by
@@ -416,22 +417,33 @@ fn nothing_typed() -> AMessage {
     AMessage::new(1, [0; A_PAYLOAD])
 }
 
-/// `msgrcv` looks the queue up and checks the permission before it looks at
-/// `MSG_COPY`, which is not the shape `msgsnd` has.
+/// `msgrcv` looks at `MSG_COPY` before it looks the queue up, which is not
+/// the shape `msgsnd` has.
 ///
-/// `MSG_COPY` is the flag this kernel does not serve, and what it answers
-/// says where in the call it was noticed: `EACCES` from a queue the caller
-/// may not read, `ENOSYS` from one it may, and `EINVAL` for the two
-/// combinations Linux refuses ahead of the `ENOSYS`. Leaving the bit
-/// unchecked used to dequeue the message and answer success, which is a lost
-/// message rather than an error.
+/// `do_msgrcv` (ipc/msg.c): `if (msqid < 0 || (long) bufsz < 0) return
+/// -EINVAL;`, then `if (msgflg & MSG_COPY) { if ((msgflg & MSG_EXCEPT) ||
+/// !(msgflg & IPC_NOWAIT)) return -EINVAL; copy = prepare_copy(...); if
+/// (IS_ERR(copy)) return PTR_ERR(copy); }`, and only after that
+/// `msq_obtain_object_check` and `ipcperms`. Without
+/// `CONFIG_CHECKPOINT_RESTORE`, `prepare_copy` is `ERR_PTR(-ENOSYS)`, so a
+/// legal `MSG_COPY` is `ENOSYS` whatever queue it names, readable or not,
+/// existing or not. This test used to pin `EACCES` from a queue the caller
+/// may not read, an answer no Linux gives (with C/R it is `EACCES` from that
+/// queue and `ENOMSG` from the readable empty one; without it, `ENOSYS` from
+/// both). Leaving the bit unchecked altogether used to dequeue the message
+/// and answer success, which is a lost message rather than an error.
 #[test]
-fn a_copy_this_kernel_does_not_serve_is_noticed_after_the_permission_is_checked() {
+fn a_copy_this_kernel_does_not_serve_is_noticed_before_the_queue_is_looked_up() {
     const READABLE: usize = KEY + 4;
     const UNREADABLE: usize = KEY + 5;
     const A_USER: u32 = 1_000;
     const MSG_COPY: usize = 0o40000;
     const MSG_EXCEPT: usize = 0o20000;
+    /// `msqid` -1, which `do_msgrcv` refuses before anything else.
+    const NO_SUCH_QUEUE: usize = usize::MAX;
+    /// A positive id that names no queue: past every index the table hands
+    /// out, and below `INT_MAX`.
+    const NOBODYS_QUEUE: usize = 0x7fff_fff0;
     let proc = a_process(47_323, "msgrcv-copy");
     on_a_thread(&proc, move |sys| {
         Box::pin(async move {
@@ -475,7 +487,7 @@ fn a_copy_this_kernel_does_not_serve_is_noticed_after_the_permission_is_checked(
                 "MSG_COPY was served"
             );
             // The same flags on a queue this caller may not read: the
-            // permission is checked first, so the answer is EACCES.
+            // permission is checked after `prepare_copy`, so still ENOSYS.
             assert_eq!(
                 msgrcv(
                     sys,
@@ -486,8 +498,42 @@ fn a_copy_this_kernel_does_not_serve_is_noticed_after_the_permission_is_checked(
                     MSG_COPY | IPC_NOWAIT
                 )
                 .await,
+                Err(LxError::ENOSYS),
+                "MSG_COPY was answered by the permission check"
+            );
+            // And on an id nobody has: the lookup comes after it too.
+            assert_eq!(
+                msgrcv(
+                    sys,
+                    NOBODYS_QUEUE,
+                    &mut into,
+                    A_PAYLOAD,
+                    0,
+                    MSG_COPY | IPC_NOWAIT
+                )
+                .await,
+                Err(LxError::ENOSYS),
+                "MSG_COPY was answered by the lookup"
+            );
+            // A negative msqid is refused ahead of MSG_COPY.
+            assert_eq!(
+                msgrcv(
+                    sys,
+                    NO_SUCH_QUEUE,
+                    &mut into,
+                    A_PAYLOAD,
+                    0,
+                    MSG_COPY | IPC_NOWAIT
+                )
+                .await,
+                Err(LxError::EINVAL),
+                "a negative msqid did not come before MSG_COPY"
+            );
+            // Without MSG_COPY the permission is what answers.
+            assert_eq!(
+                msgrcv(sys, unreadable, &mut into, A_PAYLOAD, 0, IPC_NOWAIT).await,
                 Err(LxError::EACCES),
-                "MSG_COPY was noticed before the permission was checked"
+                "a queue the caller may not read was read"
             );
             // A buffer size that is negative as a long is refused before any
             // of that, which is what stops it becoming an unlimited buffer
@@ -1043,20 +1089,35 @@ fn msg_info_replaces_three_of_the_limits_with_what_is_queued() {
                 counts.msgpool >= 1,
                 "MSG_INFO counted no queues with one in front of it"
             );
+            // msgctl(2): "msgmap: total number of messages in all queues
+            // on the system; msgtot: total number of bytes in all messages",
+            // and `msgctl_info` does just that: `msgmap` from
+            // `percpu_msg_hdrs`, `msgtot` from `percpu_msg_bytes` (`ipcs -u`
+            // prints them as "used headers" and "used space"). They were the
+            // other way round here, and the test only asked `>=` of each,
+            // which the global registry's leftovers satisfied either way.
+            // So one more message is sent and the CHANGE is asked about: one
+            // header and A_PAYLOAD bytes.
             assert!(
-                counts.msgtot >= 1,
+                counts.msgmap >= 1,
                 "MSG_INFO counted no messages with one queued"
             );
             assert!(
-                counts.msgmap as usize >= A_PAYLOAD,
+                counts.msgtot as usize >= A_PAYLOAD,
                 "MSG_INFO counted {} bytes with {} queued",
-                counts.msgmap,
+                counts.msgtot,
                 A_PAYLOAD
             );
-            assert_ne!(
-                counts.msgmap as usize,
-                linux_object::ipc::MSGMNB,
-                "MSG_INFO left msgmap on the limit instead of counting"
+            assert_eq!(send(sys, id, 1, [42; A_PAYLOAD]).await, Ok(0));
+            let mut more = MsgInfo::default();
+            msgctl(sys, 0, MSG_INFO, &mut more as *mut MsgInfo as usize).unwrap();
+            assert_eq!(
+                (more.msgmap - counts.msgmap, more.msgtot - counts.msgtot),
+                (1, A_PAYLOAD as i32),
+                "one more message of {} bytes is not one more header in msgmap \
+                 and {} more bytes in msgtot",
+                A_PAYLOAD,
+                A_PAYLOAD
             );
 
             // The three limits either way, from the crate that enforces them.

@@ -16,7 +16,7 @@
 //! Each test makes the same call twice from the same 32-bit process, once by
 //! each number, so neither "always narrow" nor "always wide" passes.
 //!
-//! Fixed pids live in 48_50x.
+//! Fixed pids live in 48_64x (48_50x is vfork_wiring_tests').
 
 use super::super::*;
 use super::tests::{as_mut, put};
@@ -125,7 +125,7 @@ fn put_empty_sigset(at: usize) {
 /// one buffer.
 #[test]
 fn the_two_pselect6_numbers_read_the_timeout_at_different_widths() {
-    let proc = a_process(48_500, Abi::Linux32);
+    let proc = a_process(48_640, Abi::Linux32);
     let (narrow, wide) = on_a_thread(&proc, |sys| {
         Box::pin(async move {
             let mut sys = as_mut(sys);
@@ -161,7 +161,7 @@ fn the_two_pselect6_numbers_read_the_timeout_at_different_widths() {
 /// number's width to this read instead of the process's makes 413 fail.
 #[test]
 fn the_sixth_argument_is_eight_bytes_by_either_number() {
-    let proc = a_process(48_501, Abi::Linux32);
+    let proc = a_process(48_641, Abi::Linux32);
     let (narrow, wide) = on_a_thread(&proc, |sys| {
         Box::pin(async move {
             let mut sys = as_mut(sys);
@@ -191,7 +191,7 @@ fn the_sixth_argument_is_eight_bytes_by_either_number() {
 /// answer `0` to both numbers and look right.
 #[test]
 fn a_pack_with_the_wrong_length_is_refused_by_either_number() {
-    let proc = a_process(48_502, Abi::Linux32);
+    let proc = a_process(48_642, Abi::Linux32);
     let (narrow, wide) = on_a_thread(&proc, |sys| {
         Box::pin(async move {
             let mut sys = as_mut(sys);
@@ -217,7 +217,7 @@ fn a_pack_with_the_wrong_length_is_refused_by_either_number() {
 /// pack is only read when the argument is non-zero.
 #[test]
 fn a_null_sixth_argument_is_not_a_pack_at_all() {
-    let proc = a_process(48_503, Abi::Linux32);
+    let proc = a_process(48_643, Abi::Linux32);
     let got = on_a_thread(&proc, |sys| {
         Box::pin(async move {
             let mut sys = as_mut(sys);
@@ -253,7 +253,7 @@ fn a_null_sixth_argument_is_not_a_pack_at_all() {
 /// satisfies measures nothing.
 #[test]
 fn the_time_left_is_written_at_the_width_of_the_number() {
-    let proc = a_process(48_504, Abi::Linux32);
+    let proc = a_process(48_644, Abi::Linux32);
     let (narrow, wide) = on_a_thread(&proc, |sys| {
         Box::pin(async move {
             let mut sys = as_mut(sys);

@@ -251,6 +251,7 @@ fn a_child_starts_with_no_children_of_its_own() {
             cpu: Default::default(),
             pgid: 0,
             ruid: 0,
+            clone_child: false,
             _wears_pid: None,
         },
     );

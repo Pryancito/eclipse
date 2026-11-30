@@ -177,7 +177,7 @@ fn statx_at(sys: &Syscall<'_>, dirfd: FileDesc, path: &str, flags: usize) -> LxR
 /// there still wins.
 #[test]
 fn an_empty_path_names_the_descriptor_only_with_at_empty_path() {
-    let proc = a_process(45_531, "ep_flag");
+    let proc = a_process(45_840, "ep_flag");
     let (kinds, inos) = on_a_thread(&proc, |sys| {
         Box::pin(async move {
             let f = open_at(sys, "/ep_flag/f", 0);
@@ -214,7 +214,7 @@ fn an_empty_path_names_the_descriptor_only_with_at_empty_path() {
 /// everywhere else.
 #[test]
 fn at_fdcwd_with_an_empty_path_is_the_working_directory() {
-    let proc = a_process(45_532, "ep_cwd");
+    let proc = a_process(45_841, "ep_cwd");
     let (cwd, named_dir, on_a_fd, named_file) = on_a_thread(&proc, |sys| {
         Box::pin(async move {
             chdir(sys, "/ep_cwd/d");
@@ -236,7 +236,7 @@ fn at_fdcwd_with_an_empty_path_is_the_working_directory() {
 /// here called either of them by its own name until now.
 #[test]
 fn stat_follows_the_last_link_and_lstat_leaves_it() {
-    let proc = a_process(45_533, "ep_one");
+    let proc = a_process(45_842, "ep_one");
     let (kinds, inos) = on_a_thread(&proc, |sys| {
         Box::pin(async move {
             let kinds = [
@@ -264,7 +264,7 @@ fn stat_follows_the_last_link_and_lstat_leaves_it() {
 /// `fstatat` does not: one that is there and cannot be read.
 #[test]
 fn statx_takes_the_descriptor_for_a_null_or_empty_pathname_only() {
-    let proc = a_process(45_534, "ep_statx");
+    let proc = a_process(45_843, "ep_statx");
     let (null, empty, not_utf8, named) = on_a_thread(&proc, |sys| {
         Box::pin(async move {
             let f = open_at(sys, "/ep_statx/f", 0);
@@ -293,7 +293,7 @@ fn statx_takes_the_descriptor_for_a_null_or_empty_pathname_only() {
 /// `stat_conversion_tests` could not see: it never gave `statx` a link.
 #[test]
 fn statx_leaves_the_last_link_with_at_symlink_nofollow() {
-    let proc = a_process(45_535, "ep_sx_nf");
+    let proc = a_process(45_844, "ep_sx_nf");
     let got = on_a_thread(&proc, |sys| {
         Box::pin(async move {
             [
@@ -315,7 +315,7 @@ fn statx_leaves_the_last_link_with_at_symlink_nofollow() {
 fn statx_judges_its_mask_and_sync_bits_and_fstatat_takes_a_null_name() {
     const FORCE_SYNC: usize = 0x2000;
     const DONT_SYNC: usize = 0x4000;
-    let proc = a_process(45_546, "ep_order");
+    let proc = a_process(45_855, "ep_order");
     on_a_thread(&proc, |sys| {
         Box::pin(async move {
             let f = open_at(sys, "/ep_order/f", 0);

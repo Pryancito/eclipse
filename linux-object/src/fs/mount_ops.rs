@@ -119,10 +119,12 @@ fn mount_holder_from(root: &Arc<MNode>, target: &str) -> LxResult<Option<Arc<MNo
     Ok(Some(holder))
 }
 
+/// The filesystem type a mount names, as this kernel spells it, or `ENODEV`
+/// for one it does not have: `get_fs_type` in `do_new_mount`. The empty
+/// string is such a type, a string that names nothing, and is ENODEV like
+/// the rest; it used to be EINVAL here, which is Linux's answer to a NULL
+/// type (`if (!fstype) return -EINVAL;`), a pointer `sys_mount` asks about.
 pub(crate) fn parse_fstype(fstype: &str) -> LxResult<&'static str> {
-    if fstype.is_empty() {
-        return Err(LxError::EINVAL);
-    }
     if fstype.eq_ignore_ascii_case("btrfs") {
         Ok("btrfs")
     } else if fstype.eq_ignore_ascii_case("eclipsefs") {
@@ -809,7 +811,10 @@ mod tests {
     fn a_filesystem_this_kernel_has_no_driver_for_is_told_apart_from_none_at_all() {
         // `mount` with no `-t` is not the same complaint as `-t ext4`, and a
         // program reading errno acts on the difference.
-        assert_eq!(parse_fstype(""), Err(LxError::EINVAL));
+        // `get_fs_type("")` finds nothing: an empty type is ENODEV like any
+        // other unknown one. EINVAL is for a NULL type, and that is the
+        // syscall's to tell (`do_new_mount`: `if (!fstype) return -EINVAL;`).
+        assert_eq!(parse_fstype(""), Err(LxError::ENODEV));
         assert_eq!(parse_fstype("ext4"), Err(LxError::ENODEV));
         assert_eq!(parse_fstype("xfs"), Err(LxError::ENODEV));
     }

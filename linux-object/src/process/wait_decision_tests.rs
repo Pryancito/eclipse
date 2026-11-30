@@ -200,6 +200,7 @@ mod what_a_wait_collects {
             exited: true,
             stopped: true,
             continued: false,
+            children: WaitChildren::Sigchld,
         };
         proc.linux().job_stop(&proc, LinuxSignal::SIGTSTP as u8);
         assert_eq!(
@@ -223,6 +224,7 @@ mod what_a_wait_collects {
             exited: true,
             stopped: true,
             continued: false,
+            children: WaitChildren::Sigchld,
         };
         proc.linux().job_stop(&proc, LinuxSignal::SIGSTOP as u8);
         let peeked = proc.linux().take_wait_notification(interest, false);
@@ -254,6 +256,7 @@ mod what_a_wait_collects {
             exited: true,
             stopped: true,
             continued: false,
+            children: WaitChildren::Sigchld,
         };
         assert!(
             proc.linux()
@@ -273,6 +276,7 @@ mod what_a_wait_collects {
             exited: true,
             stopped: false,
             continued: true,
+            children: WaitChildren::Sigchld,
         };
         assert_eq!(
             proc.linux()
@@ -305,6 +309,7 @@ mod what_a_wait_collects {
             exited: true,
             stopped: true,
             continued: true,
+            children: WaitChildren::Sigchld,
         };
         assert_eq!(
             proc.linux().take_wait_notification(both, true),
@@ -479,6 +484,7 @@ mod which_child {
             exited: true,
             stopped: true,
             continued: false,
+            children: WaitChildren::Sigchld,
         };
         let (got, status, _, _) = scan_waitable_children(&parent, true, with_untraced, None)
             .expect("the child stopped")
@@ -691,6 +697,7 @@ mod which_child {
         exited: false,
         stopped: true,
         continued: false,
+        children: WaitChildren::Sigchld,
     };
 }
 
@@ -837,11 +844,13 @@ mod a_stop_that_is_broken_or_repeated {
         exited: true,
         stopped: true,
         continued: false,
+        children: WaitChildren::Sigchld,
     };
     const CONTINUES: WaitInterest = WaitInterest {
         exited: true,
         stopped: false,
         continued: true,
+        children: WaitChildren::Sigchld,
     };
 
     /// `job_wake_to_die` breaks the stop so the parked thread can run the
@@ -880,6 +889,7 @@ mod a_stop_that_is_broken_or_repeated {
             exited: true,
             stopped: true,
             continued: true,
+            children: WaitChildren::Sigchld,
         };
         assert_eq!(
             proc.linux().take_wait_notification(both, true),

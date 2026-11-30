@@ -632,7 +632,7 @@ fn an_owner_set_with_f_setown_is_given_back_and_shared_by_a_dup() {
     // `ESRCH`, as `f_setown` answers.
     const F_SETOWN: usize = 8;
     const F_GETOWN: usize = 9;
-    let pid: KoID = 48_300;
+    let pid: KoID = 48_340;
     let proc = a_process(pid, "vfs-fcntl-owner", "owner");
     on_a_thread(&proc, move |sys| {
         Box::pin(async move {

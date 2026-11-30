@@ -233,13 +233,20 @@ impl SemProc {
         self.undo_list
     }
 
+    /// The adjustment recorded so far for semaphore `num` of set `id`
+    /// (`semadj`), 0 when there is none.
+    pub fn undo(&self, id: SemId, num: SemNum) -> SemOp {
+        *self.undos.get(&(id, num)).unwrap_or(&0)
+    }
+
     /// Add an undo operation
     ///
     /// The record is the adjustment that will put the semaphore back where it
     /// was, so it is the *negation* of the operation and it accumulates across
-    /// calls. Saturating, because `SemOp` is an `i16` and a loop of
-    /// `semop(+1, SEM_UNDO)` reaches its end in 32768 syscalls — cheap for any
-    /// process, and an arithmetic overflow panic in a debug kernel.
+    /// calls. `semop` refuses with `ERANGE` an operation whose adjustment
+    /// would leave the `i16` (`perform_atomic_semop_slow`), so it never asks
+    /// for one; the subtraction still saturates, because a caller that did
+    /// would otherwise be an arithmetic overflow panic in a debug kernel.
     pub fn add_undo(&mut self, id: SemId, num: SemNum, op: SemOp) {
         let old_val = *self.undos.get(&(id, num)).unwrap_or(&0);
         let new_val = old_val.saturating_sub(op);
@@ -683,11 +690,15 @@ mod sem_proc_tests {
     }
 
     #[test]
-    fn undo_accumulation_saturates_instead_of_overflowing() {
+    fn undo_accumulation_never_overflows_even_when_asked_past_its_range() {
         let _guard = test_lock();
-        // The accumulator is an i16 and each `semop(+1, SEM_UNDO)` walks it
-        // one step down: 32768 syscalls, which any process can afford, and a
-        // subtraction overflow panic in a debug kernel.
+        // The accumulator is an i16. `semop` refuses with ERANGE an
+        // operation that would take it past either end, as Linux's
+        // `perform_atomic_semop_slow` does (see `linux-syscall`'s
+        // an_undo_that_would_leave_its_range_is_erange_and_nothing_is_applied),
+        // so this is only the record's own guard against a caller that did
+        // not ask: a subtraction overflow panic in a debug kernel. It is not
+        // what a process is told, and the undo it stands for is not kept.
         let mut proc = SemProc::default();
         let id = 7;
         proc.add(id, set(1));

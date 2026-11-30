@@ -3448,7 +3448,7 @@ mod timer_signal_tests {
 
     #[test]
     fn an_expired_timer_signals_one_thread_not_every_thread() {
-        let (proc, threads) = a_process_with_two_threads(43_301);
+        let (proc, threads) = a_process_with_two_threads(43_321);
         let (signal, info) = itimer_expiry_signal(ITIMER_REAL).unwrap();
         deliver_timer_signal(proc.id(), None, signal, info);
         let hit = threads
@@ -3460,7 +3460,7 @@ mod timer_signal_tests {
 
     #[test]
     fn sigev_thread_id_goes_to_that_thread_with_si_timer_and_the_value() {
-        let (proc, [other, target]) = a_process_with_two_threads(43_302);
+        let (proc, [other, target]) = a_process_with_two_threads(43_322);
         let notify = TimerNotify {
             signo: 34,
             value: 0xfeed_f00d,

@@ -16,7 +16,8 @@ use linux_object::loader::{interp_lookup_of, LinuxElfLoader};
 use linux_object::process::{
     killable_on, prio_target, wait_child_any_interest, wait_child_any_reporting,
     wait_child_interest, wait_child_reporting, Capabilities, Credentials, LinuxProcess, PrioTarget,
-    SchedFacts, SchedRequest, WaitInterest, CAP_LAST_CAP, CAP_SETGID, RLIMIT_NICE, RLIMIT_RTPRIO,
+    SchedFacts, SchedRequest, WaitChildren, WaitInterest, CAP_LAST_CAP, CAP_SETGID, RLIMIT_NICE,
+    RLIMIT_RTPRIO,
 };
 use linux_object::signal::SigInfo;
 use linux_object::thread::{CurrentThreadExt, RobustList, ThreadExt};
@@ -277,19 +278,18 @@ pub(crate) fn capbset_drop(caps: &mut Capabilities, cap: usize) -> LxResult<()> 
     Ok(())
 }
 
-/// The slack `prctl(PR_SET_TIMERSLACK, arg2)` stores: `arg2` is a `long`,
-/// and `if (arg2 <= 0) current->timer_slack_ns = current->default_timer_slack_ns;
-/// else current->timer_slack_ns = arg2;`. Here 0 is the stored spelling of
-/// "the default", which `PR_GET_TIMERSLACK` already reports as 50 µs.
+/// The slack `prctl(PR_SET_TIMERSLACK, arg2)` stores: `if (arg2 <= 0)
+/// current->timer_slack_ns = current->default_timer_slack_ns; else
+/// current->timer_slack_ns = arg2;`. Here 0 is the stored spelling of "the
+/// default", which `PR_GET_TIMERSLACK` already reports as 50 µs.
 ///
-/// The register went into the `u64` as it was, so `-1` became an
-/// 18-billion-second slack that `PR_GET_TIMERSLACK` then reported back.
+/// `arg2` is an `unsigned long` (`SYSCALL_DEFINE5(prctl, int, option,
+/// unsigned long, arg2, ...)`), so `arg2 <= 0` is `arg2 == 0`: -1 is stored
+/// as `ULONG_MAX` and `PR_GET_TIMERSLACK` gives it back, as prctl(2) says
+/// ("If arg2 is greater than zero ... set to this value"). This used to read
+/// it as a `long` and turn every negative value into the default.
 pub(crate) fn timerslack_arg(a2: usize) -> u64 {
-    if (a2 as isize) <= 0 {
-        0
-    } else {
-        a2 as u64
-    }
+    a2 as u64
 }
 
 /// The name `prctl(PR_SET_NAME)` stores from the bytes the caller passed:
@@ -606,6 +606,22 @@ pub(crate) struct WaitOptions {
     pub reap: bool,
     /// Which state changes are reported.
     pub interest: (bool, bool, bool),
+    /// Which children are seen at all: `__WCLONE` and `__WALL`.
+    pub children: WaitChildren,
+}
+
+/// `__WCLONE` and `__WALL`, which `eligible_child` reads before it looks at
+/// a child's state: `__WALL` sees every child, and otherwise `__WCLONE` says
+/// which of the two kinds (see [`WaitChildren`]). They used to be on the mask
+/// and then ignored, so every wait saw every child.
+fn wait_children(options: u32) -> WaitChildren {
+    if options & wait_opts::WALL != 0 {
+        WaitChildren::All
+    } else if options & wait_opts::WCLONE != 0 {
+        WaitChildren::Clone
+    } else {
+        WaitChildren::Sigchld
+    }
 }
 
 /// The options `wait4(2)` was given, or `EINVAL`.
@@ -632,6 +648,7 @@ pub(crate) fn wait4_options(options: u32) -> Result<WaitOptions, LxError> {
             options & wait_opts::WUNTRACED != 0,
             options & wait_opts::WCONTINUED != 0,
         ),
+        children: wait_children(options),
     })
 }
 
@@ -652,6 +669,7 @@ pub(crate) fn waitid_options(options: u32) -> Result<WaitOptions, LxError> {
             options & wait_opts::WUNTRACED != 0,
             options & wait_opts::WCONTINUED != 0,
         ),
+        children: wait_children(options),
     })
 }
 
@@ -1280,11 +1298,13 @@ impl Syscall<'_> {
             nohang,
             reap,
             interest: (exited, stopped, continued),
+            children,
         } = opts;
         let interest = WaitInterest {
             exited,
             stopped,
             continued,
+            children,
         };
         // Hot path (shells, fork+exec, sysbench worker reaping): keep at debug
         // so a default `LOG=warn` boot doesn't pay a synchronous serial write
@@ -1338,11 +1358,13 @@ impl Syscall<'_> {
             nohang,
             reap,
             interest: (exited, stopped, continued),
+            children,
         } = waitid_options(options)?;
         let interest = WaitInterest {
             exited,
             stopped,
             continued,
+            children,
         };
         let caller = self.zircon_process();
 
