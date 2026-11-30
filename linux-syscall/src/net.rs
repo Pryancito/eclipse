@@ -252,6 +252,41 @@ const SOL_IPV6: usize = 41;
 const SOL_ICMPV6: usize = 58;
 /// And the one of a raw socket's own (`IPV6_CHECKSUM`).
 const SOL_RAW: usize = 255;
+/// UDP's own level, which `udp_getsockopt` keeps for itself.
+const SOL_UDP: usize = 17;
+
+/// What `getsockopt` answers for a `level` this socket's family does not
+/// handle: `EOPNOTSUPP` or `ENOPROTOOPT`, and Linux tells the two apart by
+/// family, not by option.
+///
+/// - AF_UNIX has no `ops->getsockopt` at all, so `do_sock_getsockopt`
+///   (net/socket.c) answers `-EOPNOTSUPP` for every level but `SOL_SOCKET`.
+/// - AF_INET hands every level its protocol does not keep (`tcp_getsockopt`
+///   keeps `SOL_TCP`, `udp_getsockopt` `SOL_UDP`, `raw_getsockopt` `SOL_RAW`)
+///   to `ip_getsockopt`, and `do_ip_getsockopt` opens with
+///   `if (level != SOL_IP) return -EOPNOTSUPP;`.
+/// - AF_INET6 ends in `ipv6_getsockopt`'s `if (level != SOL_IPV6) return
+///   -ENOPROTOOPT;`, and netlink and AF_PACKET refuse a level not their own
+///   with `-ENOPROTOOPT` too (`netlink_getsockopt`, `packet_getsockopt`).
+///
+/// The difference is visible: "setsockopt TCP_NODELAY on a unix socket:
+/// Operation not supported" is the message programs that probe a socket of
+/// unknown kind are written against.
+fn level_not_handled(sock: &dyn Socket, level: usize) -> LxError {
+    match sock.so_domain() {
+        Some(d) if d == Domain::AF_UNIX as u32 => LxError::EOPNOTSUPP,
+        Some(d) if d == Domain::AF_INET as u32 => {
+            let own = (level == SOL_UDP && sock.so_protocol() == Some(17))
+                || (level == SOL_RAW && sock.socket_type() == Some(SocketType::SOCK_RAW));
+            if own {
+                LxError::ENOPROTOOPT
+            } else {
+                LxError::EOPNOTSUPP
+            }
+        }
+        _ => LxError::ENOPROTOOPT,
+    }
+}
 
 /// What to do with the `msg_control` of a `sendmsg`: read `SCM_RIGHTS` out of
 /// it, ignore it, or refuse the call.
@@ -868,12 +903,13 @@ impl Syscall<'_> {
                         return write_sockopt_out(out, optval, optlen, &value);
                     }
                 }
-                // Unknown levels (SOL_PACKET, …) are
-                // `ENOPROTOOPT`, same as an unknown optname under a known
-                // level. Returning a zeroed int used to tell probes they
-                // got a real option value of 0.
+                // Unknown levels (SOL_PACKET, …) are refused the way the
+                // socket's family refuses a level it does not handle
+                // ([`level_not_handled`]). Returning a zeroed int used to
+                // tell probes they got a real option value of 0.
                 warn!("getsockopt: unsupported level: {}", level);
-                return Err(LxError::ENOPROTOOPT);
+                let file_like = self.linux_process().get_file_like(sockfd.into())?;
+                return Err(level_not_handled(file_like.as_socket()?, level));
             }
         };
         // A NULL `optval` is not refused up front: Linux copies out
