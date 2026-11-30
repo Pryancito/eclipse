@@ -448,7 +448,13 @@ pub(crate) unsafe fn enable_with<T: PortOps>(
         }
 
         if !msi_found {
-            am.write32(ops, loc, PCI_INTERRUPT_LINE, 33);
+            // A byte, not the dword: in a type-1 header the upper half of
+            // this dword is Bridge Control, read-write (PCI-to-PCI Bridge
+            // Architecture 1.2 section 3.2.5.18), and a dword write of the
+            // bare line number zeroed it -- VGA Enable, ISA Enable and SERR#
+            // Enable gone on every bridge without MSI. Linux writes the line
+            // with `pci_write_config_byte` too.
+            cfgwrite::cfg_write8(ops, am, loc, PCI_INTERRUPT_LINE, 33);
             // And the INTx line has to be one the function may raise: with
             // Command bit 10 (INTx Disable) set it cannot assert INTx# (PCI
             // Local Bus 3.0 section 6.2.2), and firmware does leave it set.
@@ -847,9 +853,10 @@ mod config_space_tests {
             // toggles to stop the device decoding while its BAR reads back
             // all-ones.
             writable[1] = 0xFFFF_FFFF;
-            // Of the last header dword only the interrupt LINE byte is
-            // writable: the pin beside it is read-only, which is what makes
-            // the driver's dword-wide write of the line number harmless.
+            // Of the last header dword of a type-0 header only the
+            // interrupt LINE byte is writable: the pin beside it is
+            // read-only, and so are Min_Gnt and Max_Lat. A type-1 header's
+            // Bridge Control there is read-write, which a test sets up.
             writable[PCI_INTERRUPT_LINE as usize / 4] = 0x0000_00FF;
             Self {
                 space: Mutex::new([0u32; 64]),
@@ -1285,6 +1292,33 @@ mod config_space_tests {
             cmd & 0x0400,
             0,
             "a device with no MSI was left unable to raise its INTx line"
+        );
+    }
+
+    #[test]
+    fn the_line_number_does_not_spill_into_a_bridge_s_control_register() {
+        // A type-1 header: the dword at 0x3c is Interrupt Line, Interrupt
+        // Pin and then Bridge Control, which is read-write (PCI-to-PCI
+        // Bridge Architecture 1.2 section 3.2.5.18). Firmware set VGA Enable
+        // (bit 3) and SERR# Enable (bit 1) in it.
+        let c = FakeConfig::new();
+        c.writable.lock()[PCI_INTERRUPT_LINE as usize / 4] = 0xFFFF_00FF;
+        c.preset(PCI_INTERRUPT_LINE, 0x000A_0100);
+        assert_eq!(enable_on(&c, 0), None);
+        assert_eq!(c.raw(PCI_INTERRUPT_LINE) & 0xff, 33);
+        // A dword-wide write of the line number zeroed Bridge Control: the
+        // legacy console behind the bridge went dark and its errors went
+        // unreported. Linux writes the line a byte at a time
+        // (`pci_write_config_byte(dev, PCI_INTERRUPT_LINE, ..)`).
+        assert_eq!(
+            c.raw(PCI_INTERRUPT_LINE) >> 16,
+            0x000A,
+            "writing the interrupt line clobbered the bridge's control register"
+        );
+        assert_eq!(
+            (c.raw(PCI_INTERRUPT_LINE) >> 8) & 0xff,
+            1,
+            "the interrupt pin was rewritten"
         );
     }
 
