@@ -35,8 +35,11 @@ const A_NEGATIVE: usize = -1_i64 as usize;
 /// zeroed and a range that was not can be told apart at a glance.
 const TEN_DIGITS: &[u8; 10] = b"0123456789";
 
-/// A mode word with a bit this kernel has never heard of.
-const AN_UNKNOWN_MODE: usize = 0x80;
+/// A mode word with a bit no kernel has heard of: above every mode
+/// `<linux/falloc.h>` defines. It used to be 0x80, which has been
+/// `FALLOC_FL_WRITE_ZEROES` since Linux 6.17, so on a current kernel it
+/// passes the mode check and the order these tests pin would not show.
+const AN_UNKNOWN_MODE: usize = 0x1000;
 
 /// A process whose root holds a `/<top>` of its own, because a lookup from
 /// the root goes through a path cache every process in this binary shares.

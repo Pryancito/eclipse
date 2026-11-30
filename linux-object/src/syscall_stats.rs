@@ -369,6 +369,19 @@ mod tests {
     /// time.
     static KNOB: spin::Mutex<()> = spin::Mutex::new(());
 
+    /// Taken by the two tests that record numbers past the table, which the
+    /// `min` in `record` clamps into one histogram slot, `MAX_SYSCALL - 1`.
+    ///
+    /// `a_syscall_number_past_the_table_lands_in_the_last_slot` measures
+    /// that slot as a delta of exactly one, and
+    /// `the_syscall_number_survives_whatever_bits_it_has_set` records three
+    /// numbers that land in it too (`0x8000_0000`, `u32::MAX`,
+    /// `u32::MAX - 1`; it needs them, the top bits are what it tests). Side
+    /// by side under the parallel runner the delta could come out anywhere from 1
+    /// to 4. Every other histogram test takes a number of its own (500 to 503,
+    /// all below the last slot); these two cannot, so they take turns.
+    static LAST_SLOT: spin::Mutex<()> = spin::Mutex::new(());
+
     fn last_call_of(pid: u64) -> Option<u32> {
         trace().into_iter().find(|(p, _)| *p == pid).map(|(_, n)| n)
     }
@@ -615,6 +628,7 @@ mod tests {
     /// than indexing out of bounds -- the `min` in `record`.
     #[test]
     fn a_syscall_number_past_the_table_lands_in_the_last_slot() {
+        let _turn = LAST_SLOT.lock();
         let last = (MAX_SYSCALL - 1) as u32;
         let before = calls_of(last);
         let pid = unclaimed_pids(1)[0];
@@ -641,6 +655,8 @@ mod tests {
     /// instead asserted only that the **pid** survived.
     #[test]
     fn the_syscall_number_survives_whatever_bits_it_has_set() {
+        // Three of these numbers land in the last histogram slot.
+        let _turn = LAST_SLOT.lock();
         let pids = unclaimed_pids(4);
         // 0 and the bit the old marker took; `MAX` and `MAX - 1` so an
         // off-by-one in the field width shows.
