@@ -96,18 +96,19 @@ fn growing_an_object_leaves_every_pte_where_it_was() {
 
 #[test]
 /// A refused shrink released nothing either. `set_len` answers
-/// `BAD_STATE` while a page is pinned -- a device may be doing DMA into
-/// it -- and that path must leave the address space exactly as it was.
+/// `BAD_STATE` when a page it would take away is pinned -- a device may
+/// be doing DMA into it -- and that path must leave the address space
+/// exactly as it was, the pinned page's own PTE included.
 fn a_refused_shrink_leaves_every_pte_where_it_was() {
     let (_vmar, vmo, addr, mapping) = mapped_pair(true);
     vmo.commit(0, 2 * PAGE_SIZE).unwrap();
-    vmo.pin(0, PAGE_SIZE).unwrap();
+    vmo.pin(PAGE_SIZE, PAGE_SIZE).unwrap();
     assert_eq!(vmo.set_len(PAGE_SIZE), Err(ZxError::BAD_STATE));
     assert!(
         mapping.query_vaddr(addr).is_ok(),
         "a refused shrink unmapped a page it did not release"
     );
-    vmo.unpin(0, PAGE_SIZE).unwrap();
+    vmo.unpin(PAGE_SIZE, PAGE_SIZE).unwrap();
 }
 
 #[test]

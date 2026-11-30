@@ -262,7 +262,9 @@ mod tests {
         );
 
         assert_eq!(vmo.decommit(0, PAGE_SIZE), Err(ZxError::BAD_STATE));
-        assert_eq!(vmo.set_len(PAGE_SIZE), Err(ZxError::BAD_STATE));
+        // Only a shrink that would take the pinned page away is refused, as
+        // in Zircon's `VmCowPages::ResizeLocked`; trimming page 1 is not.
+        assert_eq!(vmo.set_len(0), Err(ZxError::BAD_STATE));
         assert_eq!(
             vmo.committed_pages_in_range(0, 1),
             1,

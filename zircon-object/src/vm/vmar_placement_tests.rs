@@ -23,7 +23,14 @@ fn an_offset_that_wraps_is_refused_and_does_not_panic() {
             Some(ZxError::INVALID_ARGS),
             "offset {offset:#x}"
         );
-        assert!(!root.range_is_free(root.addr().wrapping_add(offset), 2 * PAGE_SIZE));
+        // And nothing was placed anywhere else instead. (`range_is_free`
+        // at the wrapped address cannot say: that address is outside the
+        // root, and it answers `false` for those whatever is mapped.)
+        assert_eq!(
+            root.mapped_bytes_in(0, usize::MAX),
+            PAGE_SIZE,
+            "offset {offset:#x}"
+        );
     }
     assert_eq!(
         root.allocate(
