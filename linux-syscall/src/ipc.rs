@@ -1254,8 +1254,11 @@ impl SemInfo {
             semmns: SEMMNI * SEMMSL,
             semmnu: SEMMNI * SEMMSL,
             semmsl: SEMMSL,
-            semopm: 500,
-            semume: SEMMSL,
+            semopm: SEMOPM as i32,
+            // `#define SEMUME SEMOPM`: the undo entries one process may
+            // have, which Linux bounds by the operations of one call and
+            // not by the semaphores of one set.
+            semume: SEMOPM as i32,
             semusz: 20,
             semvmx: SEMVMX,
             semaem: SEMVMX,
@@ -2016,16 +2019,22 @@ mod ipc_table_command_tests {
 
     /// The three totals of `struct seminfo`. `ipc/sem.c` fills `semmap`,
     /// `semmns` and `semmnu` with `SEMMNS` -- the semaphores the whole system
-    /// allows, which Linux defines as `SEMMNI * SEMMSL` -- and `semume` with
-    /// `SEMMSL`. Only `semmsl` and `semmni` were named, so `semmap` could
-    /// have been either factor on its own.
+    /// allows, which Linux defines as `SEMMNI * SEMMSL`. Only `semmsl` and
+    /// `semmni` were named, so `semmap` could have been either factor on its
+    /// own.
+    ///
+    /// `semume` is not one of them: `include/uapi/linux/sem.h` has
+    /// `#define SEMUME SEMOPM /* max num of undo entries per process */`,
+    /// and `semctl_info` writes `SEMUME`. This test used to pin `SEMMSL`
+    /// (32000) there.
     #[test]
     fn the_total_fields_of_seminfo_are_semmni_times_semmsl() {
         let limits = SemInfo::linux_limits(false, 0, 0);
         assert_eq!(limits.semmap, 32000 * 32000);
         assert_eq!(limits.semmns, 32000 * 32000);
         assert_eq!(limits.semmnu, 32000 * 32000);
-        assert_eq!(limits.semume, 32000);
+        assert_eq!(limits.semume, 500, "SEMUME is SEMOPM");
+        assert_eq!(limits.semume, limits.semopm);
     }
 }
 
