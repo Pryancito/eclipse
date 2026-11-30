@@ -704,7 +704,7 @@ fn release_robust_locks_of(thread: &Thread) {
         // word can still change under us while this thread is dying.
         loop {
             let uval = futex.load();
-            match robust_death_action(uval, tid, lock.pi) {
+            match robust_death_action(uval, tid) {
                 RobustDeath::NotOurs => break,
                 RobustDeath::Died { new_value, wake } => {
                     if futex.compare_exchange(uval, new_value).is_err() {
@@ -997,7 +997,7 @@ pub enum RobustDeath {
     /// already, or the list entry is stale. Leave it alone.
     NotOurs,
     /// Mark the owner as dead, and wake a waiter if the word says one is
-    /// waiting and the lock is not priority-inheriting.
+    /// waiting.
     Died {
         /// The value to store: the waiters bit as found, plus the death mark.
         new_value: i32,
@@ -1024,7 +1024,7 @@ const FUTEX_TID_MASK: i32 = 0x3fff_ffff;
 /// `EOWNERDEAD` from `pthread_mutex_lock`, its chance to repair whatever the
 /// dead owner left half-done. Without the mark, every waiter stays blocked in
 /// the kernel for as long as the process lives.
-pub fn robust_death_action(uval: i32, tid: i32, pi: bool) -> RobustDeath {
+pub fn robust_death_action(uval: i32, tid: i32) -> RobustDeath {
     // The word's low thirty bits against the RAW tid, as `handle_futex_death`
     // compares them. Masking the tid as well would make every pair of tids
     // 0x4000_0000 apart alias, and these tids are kernel object ids -- a
@@ -1037,10 +1037,15 @@ pub fn robust_death_action(uval: i32, tid: i32, pi: bool) -> RobustDeath {
     }
     RobustDeath::Died {
         new_value: (uval & FUTEX_WAITERS) | FUTEX_OWNER_DIED,
-        // A PI lock's waiters are woken by the PI unlock path, which hands the
-        // lock over rather than racing for it; waking them here as well would
-        // put a second thread into a queue that has already picked a winner.
-        wake: !pi && uval & FUTEX_WAITERS != 0,
+        // A PI lock's waiters too, unlike `handle_futex_death`. Linux leaves
+        // those to `exit_pi_state_list`, which hands each lock the dying
+        // thread owned to its top waiter; this kernel keeps no pi_state, and
+        // the only other thing that wakes a FUTEX_LOCK_PI sleeper is a
+        // FUTEX_UNLOCK_PI the dead owner will never make. So the waiters of a
+        // dead PI owner slept for the life of the process. One wake is the
+        // hand-off: the woken waiter's retry takes the word (owner 0) keeping
+        // OWNER_DIED, and WAITERS for the others still queued.
+        wake: uval & FUTEX_WAITERS != 0,
     }
 }
 
@@ -2783,8 +2788,8 @@ mod robust_list_tests {
         // A stale list entry, or a lock this thread released without
         // unlinking. Marking it would tell its real owner's waiters that the
         // owner is dead while it is still running.
-        assert_eq!(robust_death_action(99, 7, false), RobustDeath::NotOurs);
-        assert_eq!(robust_death_action(0, 7, false), RobustDeath::NotOurs);
+        assert_eq!(robust_death_action(99, 7), RobustDeath::NotOurs);
+        assert_eq!(robust_death_action(0, 7), RobustDeath::NotOurs);
     }
 
     #[test]
@@ -2792,7 +2797,7 @@ mod robust_list_tests {
         // The waiters bit has to survive: it is what tells the next unlock
         // that it must come into the kernel at all.
         assert_eq!(
-            robust_death_action(7 | WAITERS, 7, false),
+            robust_death_action(7 | WAITERS, 7),
             RobustDeath::Died {
                 new_value: WAITERS | OWNER_DIED,
                 wake: true
@@ -2800,7 +2805,7 @@ mod robust_list_tests {
         );
         // Uncontended: marked, but there is nobody to wake.
         assert_eq!(
-            robust_death_action(7, 7, false),
+            robust_death_action(7, 7),
             RobustDeath::Died {
                 new_value: OWNER_DIED,
                 wake: false
@@ -2814,7 +2819,7 @@ mod robust_list_tests {
         // Comparing the whole word would leave a contended lock -- the only
         // kind anyone is waiting on -- looking like someone else's.
         assert_eq!(
-            robust_death_action(7 | WAITERS | OWNER_DIED, 7, false),
+            robust_death_action(7 | WAITERS | OWNER_DIED, 7),
             RobustDeath::Died {
                 new_value: WAITERS | OWNER_DIED,
                 wake: true
@@ -2829,21 +2834,22 @@ mod robust_list_tests {
         // would otherwise never match its own locks.
         let tid = 0x3fff_ffff;
         assert!(matches!(
-            robust_death_action(tid, tid, false),
+            robust_death_action(tid, tid),
             RobustDeath::Died { .. }
         ));
     }
 
     #[test]
-    fn a_priority_inheriting_lock_is_marked_but_not_woken_here() {
-        // The PI unlock path hands the lock to a chosen waiter rather than
-        // letting them race. A wake from here would put a second thread into
-        // a queue that has already picked its winner.
+    fn a_priority_inheriting_lock_is_marked_and_a_waiter_woken() {
+        // There is no pi_state here to hand the lock over at exit, as Linux's
+        // `exit_pi_state_list` does, and the dead owner will never make the
+        // FUTEX_UNLOCK_PI that is the only other wake a FUTEX_LOCK_PI sleeper
+        // gets. Without this wake its waiters slept forever.
         assert_eq!(
-            robust_death_action(7 | WAITERS, 7, true),
+            robust_death_action(7 | WAITERS, 7),
             RobustDeath::Died {
                 new_value: WAITERS | OWNER_DIED,
-                wake: false
+                wake: true
             }
         );
     }
@@ -2864,7 +2870,7 @@ mod robust_list_tests {
         assert_eq!(WAITERS, super::FUTEX_WAITERS);
         // And the mask is everything below them.
         assert_eq!(
-            robust_death_action(0x3fff_ffff, 0x3fff_ffff, false),
+            robust_death_action(0x3fff_ffff, 0x3fff_ffff),
             RobustDeath::Died {
                 new_value: OWNER_DIED,
                 wake: false
@@ -2883,7 +2889,7 @@ mod robust_list_tests {
         // waiters would get EOWNERDEAD from a lock nobody abandoned.
         for wide in [7 | OWNER_DIED, 7 | WAITERS, 7 | WAITERS | OWNER_DIED] {
             assert_eq!(
-                robust_death_action(7, wide, false),
+                robust_death_action(7, wide),
                 RobustDeath::NotOurs,
                 "tid {:#x} claimed the lock of tid 7",
                 wide
@@ -2892,7 +2898,7 @@ mod robust_list_tests {
         // A tid that does fit is untouched: the mask is there to hide the two
         // flag bits the libc wrote into the word, nothing else.
         assert!(matches!(
-            robust_death_action(7 | WAITERS, 7, false),
+            robust_death_action(7 | WAITERS, 7),
             RobustDeath::Died { .. }
         ));
     }
