@@ -634,7 +634,10 @@ mod epoll_fds {
 
     /// `fork` copies the table, so the child's epoll descriptors are the
     /// parent's. A child whose set came up empty would never tell its
-    /// inherited epoll about a close.
+    /// inherited epoll about the close of a description only the child still
+    /// holds (the parent closed its copy first). Whether a child's close may
+    /// drop an entry the PARENT's descriptor still holds alive is the other
+    /// question, asked in `a_close_tells_the_epolls`.
     #[test]
     fn a_forked_child_inherits_which_descriptors_are_epolls() {
         let parent = a_process();
@@ -762,6 +765,83 @@ mod a_close_tells_the_epolls {
             "the dup at {} still holds the description, so the entry stays",
             usize::from(second)
         );
+    }
+
+    /// The same rule across a `fork`. The child's table is a copy, so its
+    /// epoll IS the parent's epoll (one open file description, one interest
+    /// list), and the watched descriptor in the parent still holds the
+    /// description the child closes. Linux removes an entry only from
+    /// `__fput`, when the LAST reference to the description goes; epoll(7),
+    /// Q6: "a file descriptor is removed from all epoll interest lists only
+    /// after all the file descriptors referring to the underlying open file
+    /// description have been closed". A child that closes its inherited
+    /// descriptors one by one before `exec` (every `CloseSuperfluousFds`
+    /// loop, every prefork server) must not unregister the parent's sockets
+    /// from the parent's event loop: the parent would never hear of them
+    /// again, a hung connection with nothing in any log.
+    ///
+    /// Then the parent closes too, and the entry goes.
+    #[test]
+    fn a_forked_childs_close_leaves_the_entry_the_parent_still_holds() {
+        let parent = a_process();
+        let ep = Epoll::new(OpenFlags::empty());
+        parent.add_file(ep.clone()).unwrap();
+        let watched: Arc<dyn FileLike> = EventFd::new(0, OpenFlags::empty());
+        let fd = parent.add_file(watched.clone()).unwrap();
+        watch(&ep, fd, watched.clone());
+
+        let child = a_process();
+        let copy = parent.inner.lock().forked_child(0, 0, 0);
+        *child.inner.lock() = copy;
+        child.close_file(fd).expect("the child inherited it");
+        assert!(
+            ep.watched(fd, 0).is_some(),
+            "the child's close dropped an entry the parent's descriptor still holds"
+        );
+
+        parent.close_file(fd).expect("the parent still has it");
+        assert!(
+            ep.watched(fd, 0).is_none(),
+            "the last close of the description did not drop the entry"
+        );
+        drop(child);
+        assert_eq!(ep.forget_closed(&watched), 0);
+    }
+
+    /// The other order, which is a fork-per-connection server: the child
+    /// closes its copy of the epoll first, the parent closes its copy of the
+    /// connection, and the child's close of the connection is then the last
+    /// reference, from a table with no epoll in it to tell. Linux drops the
+    /// entry there (`__fput`), and so must this: the entry holds the socket,
+    /// and left in place it would keep the connection open for ever.
+    #[test]
+    fn the_last_close_drops_the_entry_from_a_table_with_no_epoll_in_it() {
+        let parent = a_process();
+        let ep = Epoll::new(OpenFlags::empty());
+        let ep_fd = parent.add_file(ep.clone()).unwrap();
+        let watched: Arc<dyn FileLike> = EventFd::new(0, OpenFlags::empty());
+        let fd = parent.add_file(watched.clone()).unwrap();
+        watch(&ep, fd, watched.clone());
+
+        let child = a_process();
+        let copy = parent.inner.lock().forked_child(0, 0, 0);
+        *child.inner.lock() = copy;
+        child
+            .close_file(ep_fd)
+            .expect("the child inherited the epoll");
+        parent.close_file(fd).expect("the parent's copy");
+        assert!(
+            ep.watched(fd, 0).is_some(),
+            "the child still holds the description"
+        );
+        child
+            .close_file(fd)
+            .expect("the child's copy, the last one");
+        assert!(
+            ep.watched(fd, 0).is_none(),
+            "the last reference went and the entry stayed"
+        );
+        assert_eq!(Arc::strong_count(&watched), 1, "nothing else holds it");
     }
 
     /// A process with no epoll in its table: nothing to tell, and the close

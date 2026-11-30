@@ -63,12 +63,215 @@
 //! entry leaving are the same event, which is what lets
 //! [`LinuxProcessInner::holds_description`] be a plain `contains_key`.
 //!
-//! All three are kept in step by the same two hooks,
+//! ## `fork_shared`, which descriptions another table holds too
+//!
+//! `holders` sees one table, and Linux drops an epoll entry only when the
+//! last reference ANYWHERE goes (`__fput` -> `eventpoll_release`; epoll(7),
+//! Q6). After a `fork` the other references are in the child's table, and
+//! the child's epoll descriptors name the parent's epolls. So a close asks
+//! [`ForkShared::held_elsewhere`] too: a global count of the tables that
+//! hold each description some fork has shared, which only those tables
+//! touch (a table's 1 -> 0 of a description it never shared costs nothing
+//! more than it did). It does not see a description passed with
+//! `SCM_RIGHTS` or `pidfd_getfd`; those close as before.
+//!
+//! All four are kept in step by the same two hooks,
 //! [`LinuxProcessInner::note_fd_inserted`] and
 //! [`LinuxProcessInner::note_fd_freed`]: the two places a descriptor appears
 //! in or leaves `files`.
 
 use super::*;
+use alloc::collections::BTreeMap;
+use core::cell::RefCell;
+
+/// How many tables hold each open file description a `fork` has shared,
+/// keyed as `holders` keys it. Exactly the number of [`ForkShared`] sets
+/// that name the key; a key at zero leaves the map. A table's set holds a
+/// key only while the table holds the description, which holds it alive,
+/// so no address in here can be reused by another description.
+static FORK_TABLES: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+/// The descriptions this table holds and shares, or once shared, with
+/// another table through a `fork`: its entries in [`FORK_TABLES`].
+///
+/// A `RefCell` because the fork that adds to the PARENT's set has only a
+/// shared borrow of the parent (`forked_child(&self)`, under the parent's
+/// table lock, which is what makes the cell's borrows exclusive anyway).
+/// Dropped with the table, it gives back what it still holds, so a table
+/// thrown away without `take_all_files` cannot leave a count behind.
+#[derive(Default)]
+pub(super) struct ForkShared(RefCell<HashSet<usize>>);
+
+impl ForkShared {
+    /// The child's set: every description of the parent's, each now held by
+    /// one more table, and the parent's set grown to name them all.
+    pub(super) fn fork(&self, keys: impl Iterator<Item = usize>) -> ForkShared {
+        let mut parent = self.0.borrow_mut();
+        let mut child = HashSet::new();
+        let mut tables = FORK_TABLES.lock();
+        for key in keys {
+            let n = tables.entry(key).or_insert(0);
+            if parent.insert(key) {
+                *n += 1;
+            }
+            *n += 1;
+            child.insert(key);
+        }
+        ForkShared(RefCell::new(child))
+    }
+
+    /// This table no longer holds the description at `key`.
+    pub(super) fn release(&self, key: usize) {
+        if self.0.borrow_mut().remove(&key) {
+            Self::give_back(&mut FORK_TABLES.lock(), key);
+        }
+    }
+
+    /// This table no longer holds anything.
+    pub(super) fn release_all(&self) {
+        let mut set = self.0.borrow_mut();
+        if set.is_empty() {
+            return;
+        }
+        let mut tables = FORK_TABLES.lock();
+        for key in set.drain() {
+            Self::give_back(&mut tables, key);
+        }
+    }
+
+    fn give_back(tables: &mut BTreeMap<usize, usize>, key: usize) {
+        if let Some(n) = tables.get_mut(&key) {
+            *n -= 1;
+            if *n == 0 {
+                tables.remove(&key);
+                if let Some(entry) = DEFERRED.lock().get_mut(&key) {
+                    entry.2 = true;
+                    DEFERRED_DUE.store(true, Ordering::Release);
+                }
+            }
+        }
+    }
+
+    /// Whether some table that took part in a fork holds the description at
+    /// `key`. Asked after the closing table gave its own share back.
+    pub(super) fn held_elsewhere(key: usize) -> bool {
+        FORK_TABLES.lock().contains_key(&key)
+    }
+}
+
+impl Drop for ForkShared {
+    fn drop(&mut self) {
+        self.release_all();
+    }
+}
+
+/// What a close has to tell this process's epolls, decided under the table
+/// lock and delivered after it: [`LinuxProcessInner::epoll_forget_plan`].
+pub(crate) struct EpollForgetPlan {
+    epolls: Vec<Arc<crate::fs::Epoll>>,
+    gone: Vec<(FileDesc, Arc<dyn FileLike>)>,
+    /// Closed here, but still held by a table this one forked with or from:
+    /// told when that table lets go too ([`DEFERRED`]).
+    deferred: Vec<Arc<dyn FileLike>>,
+}
+
+impl EpollForgetPlan {
+    /// Remove every `gone` entry from every epoll. Called with the table lock
+    /// released: an epoll takes its own lock, and the `Arc`s dropped here may
+    /// be the description's last, whose teardown re-enters the process (see
+    /// [`LinuxProcess::close_file`]).
+    pub(crate) fn run(self) {
+        for epoll in &self.epolls {
+            for (_, file) in &self.gone {
+                epoll.forget_closed(file);
+            }
+        }
+        for file in &self.deferred {
+            if !defer_forget(file, &self.epolls) {
+                // The other table let go between the plan and here.
+                for epoll in &self.epolls {
+                    epoll.forget_closed(file);
+                }
+            }
+        }
+        forget_released();
+    }
+}
+
+/// The epoll entries a close left in place because another table still
+/// held the description, waiting for that table to let go: description key
+/// -> (the description, the epolls the closing table had, whether it is
+/// due). [`ForkShared::give_back`] marks an entry due when the last table
+/// lets go, and [`forget_released`] then tells the epolls.
+///
+/// Without it the entry would outlive the description in the one case
+/// Linux removes it: a fork-per-connection server whose child closed its
+/// copy of the epoll first, then the connection. The child's table has no
+/// epoll to tell, and the entry, which holds a strong reference, would keep
+/// the socket open for ever: the client never sees the connection end.
+///
+/// Locked after [`FORK_TABLES`], never before.
+#[allow(clippy::type_complexity)]
+static DEFERRED: Mutex<BTreeMap<usize, (Weak<dyn FileLike>, Vec<Weak<crate::fs::Epoll>>, bool)>> =
+    Mutex::new(BTreeMap::new());
+
+/// Whether [`DEFERRED`] has an entry marked due: what lets every close skip
+/// the lock when nothing is waiting.
+static DEFERRED_DUE: AtomicBool = AtomicBool::new(false);
+
+/// Leave `file`'s entries in `epolls` for the table that still holds it to
+/// end, and say so; `false` when no table holds it any more, so the caller
+/// tells the epolls itself.
+fn defer_forget(file: &Arc<dyn FileLike>, epolls: &[Arc<crate::fs::Epoll>]) -> bool {
+    let key = LinuxProcessInner::description_key(file);
+    let tables = FORK_TABLES.lock();
+    if !tables.contains_key(&key) {
+        return false;
+    }
+    let mut deferred = DEFERRED.lock();
+    let entry = deferred
+        .entry(key)
+        .or_insert_with(|| (Arc::downgrade(file), Vec::new(), false));
+    for epoll in epolls {
+        let known = entry
+            .1
+            .iter()
+            .any(|w| core::ptr::eq(w.as_ptr(), Arc::as_ptr(epoll)));
+        if !known {
+            entry.1.push(Arc::downgrade(epoll));
+        }
+    }
+    true
+}
+
+/// Tell the epolls about every deferred description no table holds any
+/// more. Run with no table lock held, after the dropped files are gone: the
+/// entries removed here may be a description's last references.
+pub(crate) fn forget_released() {
+    if !DEFERRED_DUE.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let due: Vec<_> = {
+        let mut deferred = DEFERRED.lock();
+        let keys: Vec<usize> = deferred
+            .iter()
+            .filter(|(_, (_, _, due))| *due)
+            .map(|(k, _)| *k)
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| deferred.remove(&k))
+            .collect()
+    };
+    for (file, epolls, _) in due {
+        let Some(file) = file.upgrade() else {
+            // Nothing holds it, so no interest list does either.
+            continue;
+        };
+        for epoll in epolls.iter().filter_map(Weak::upgrade) {
+            epoll.forget_closed(&file);
+        }
+    }
+}
 
 impl LinuxProcessInner {
     pub(super) fn get_free_fd(&mut self) -> FileDesc {
@@ -164,6 +367,7 @@ impl LinuxProcessInner {
             // that `holds_description` is a plain `contains_key`.
             Some(1) | None => {
                 self.holders.remove(&key);
+                self.fork_shared.release(key);
             }
             Some(n) => *n -= 1,
         }
@@ -236,6 +440,76 @@ impl LinuxProcessInner {
         self.next_fd = 0;
         self.epoll_fds.clear();
         self.holders.clear();
+        self.fork_shared.release_all();
         core::mem::take(&mut self.files)
+    }
+
+    /// The closed descriptors whose open file description no descriptor of
+    /// this table holds any more, with the epolls of this table that may
+    /// watch them.
+    ///
+    /// Linux drops an epoll entry from `__fput`, when the LAST reference to
+    /// the description goes: a `dup` of a watched descriptor keeps its entry
+    /// alive through the close of the original, and epoll(7) tells the
+    /// program to `EPOLL_CTL_DEL` explicitly in that case. The references
+    /// this table can see are its own, which is where every dup made by
+    /// `dup`, `dup2` and `fcntl(F_DUPFD)` lives. The other one that matters
+    /// is a `fork`'s copy of the same description in another table, and
+    /// [`ForkShared`] answers for those: the child's epolls ARE the parent's
+    /// (one description, one interest list), so a child that closed its
+    /// inherited descriptors one by one before `exec` used to unregister the
+    /// parent's sockets from the parent's own event loop.
+    ///
+    /// `closed` must already be out of `files`.
+    pub(super) fn epoll_forget_plan(
+        &self,
+        closed: Vec<(FileDesc, Arc<dyn FileLike>)>,
+    ) -> EpollForgetPlan {
+        if self.epoll_fds.is_empty() {
+            // The common case, and the reason the set exists: nothing to tell,
+            // and nothing walked to find that out.
+            return EpollForgetPlan {
+                epolls: Vec::new(),
+                gone: Vec::new(),
+                deferred: Vec::new(),
+            };
+        }
+        let epolls: Vec<Arc<crate::fs::Epoll>> = self
+            .epoll_fds
+            .iter()
+            .filter_map(|fd| self.files.get(fd))
+            .filter_map(|f| f.clone().downcast_arc::<crate::fs::Epoll>().ok())
+            .collect();
+        let mut deferred = Vec::new();
+        let gone = if epolls.is_empty() {
+            Vec::new()
+        } else {
+            // One lookup per closed descriptor. `closed` is already out of
+            // `files`, so its holders were already decremented: a description
+            // still in the map is one a surviving descriptor holds. This
+            // table's share of a forked description was given back in the
+            // same `note_fd_freed`, so one still counted in `FORK_TABLES` is
+            // held by some other table, and waits for it.
+            closed
+                .into_iter()
+                .filter(|(_, file)| {
+                    if self.holds_description(file) {
+                        return false;
+                    }
+                    if ForkShared::held_elsewhere(Self::description_key(file)) {
+                        if !deferred.iter().any(|d| Arc::ptr_eq(d, file)) {
+                            deferred.push(file.clone());
+                        }
+                        return false;
+                    }
+                    true
+                })
+                .collect()
+        };
+        EpollForgetPlan {
+            epolls,
+            gone,
+            deferred,
+        }
     }
 }
