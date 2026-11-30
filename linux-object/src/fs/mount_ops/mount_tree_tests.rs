@@ -620,3 +620,50 @@ fn a_bind_from_where_no_mount_is_listed_is_a_plain_one() {
     );
     assert!(!line.state.is_read_only() && !line.state.is_noexec());
 }
+
+/// A filesystem the kernel opened read-only (an EclipseFS or btrfs volume
+/// mounted `ro`, or a served one whose server opened its device read-only)
+/// cannot become writable by a remount: nothing reopens it. Linux's
+/// `reconfigure_super` either really makes the superblock writable or fails;
+/// here the remount used to answer 0 and change only the line, so
+/// `/proc/mounts` said `rw` and every write after it failed.
+#[test]
+fn a_remount_read_write_of_a_filesystem_opened_read_only_is_erofs() {
+    let w = world();
+    let (fs, state) = super::prepare_fs(fs_with("out"), MS_RDONLY, "");
+    resolve_from(&w.root, "/a").unwrap().mount(fs).unwrap();
+    record_mount(
+        &mut w.table.lock(),
+        new_mount_entry("/dev/sdb1", "/a", "eclipsefs", "ro", Some(state)),
+    );
+    assert_eq!(
+        remount_entry(&mut w.table.lock(), "/a", MS_REMOUNT, "rw"),
+        Err(LxError::EROFS)
+    );
+    let line = line_at(&w, "/a");
+    assert_eq!(line.options, "ro", "the refused remount changed the line");
+    assert!(line.state.is_read_only(), "and the flag");
+    // Staying read-only is a remount that can be done.
+    assert_eq!(
+        remount_entry(&mut w.table.lock(), "/a", MS_REMOUNT | MS_RDONLY, "nosuid"),
+        Ok(())
+    );
+    assert!(line_at(&w, "/a").state.is_nosuid());
+}
+
+/// The control: a filesystem opened read-write and mounted that way can go
+/// read-only and back.
+#[test]
+fn a_remount_of_a_filesystem_opened_read_write_goes_both_ways() {
+    let w = world();
+    let (fs, state) = super::prepare_fs(fs_with("out"), 0, "");
+    resolve_from(&w.root, "/a").unwrap().mount(fs).unwrap();
+    record_mount(
+        &mut w.table.lock(),
+        new_mount_entry("/dev/sdb1", "/a", "eclipsefs", "rw", Some(state)),
+    );
+    remount_entry(&mut w.table.lock(), "/a", MS_REMOUNT | MS_RDONLY, "").unwrap();
+    assert!(line_at(&w, "/a").state.is_read_only());
+    remount_entry(&mut w.table.lock(), "/a", MS_REMOUNT, "rw").unwrap();
+    assert!(!line_at(&w, "/a").state.is_read_only());
+}

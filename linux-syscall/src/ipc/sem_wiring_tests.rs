@@ -52,7 +52,7 @@
 //! registered set is never dropped. Every set here gets a key of its own, so
 //! no test is handed the set another one made.
 //!
-//! Fixed pids live in 47_28x and 47_29x, and 48_730; keys in 47_280_0xx.
+//! Fixed pids live in 47_28x and 47_29x, and 48_730-48_731; keys in 47_280_0xx.
 
 extern crate std;
 
@@ -972,6 +972,55 @@ fn an_undo_that_would_leave_its_range_is_erange_and_nothing_is_applied() {
                 held_exactly(sys, id, 0, 1).await,
                 "a take refused with ERANGE took from the semaphore"
             );
+        })
+    });
+}
+
+/// `SETVAL` and `SETALL` clear the semadj of the semaphores they set, in
+/// every process (`semctl_setval` and `semctl_main` walk `sma->list_id` and
+/// zero `un->semadj`; semctl(2): "the semadj values corresponding to [the
+/// semaphore(s)] in all processes are cleared"). Nothing was cleared, not
+/// even the caller's: a holder that took the lock with `SEM_UNDO`, a reset
+/// to 1 by somebody else, and the holder's exit made it 2 -- a mutex with
+/// two holders.
+#[test]
+fn setval_and_setall_clear_the_semadj_they_reset() {
+    const MINE: usize = KEY + 97;
+    const SETVAL: usize = 16;
+    const SETALL: usize = 17;
+    const UNDO: i16 = SemFlags::SEM_UNDO.bits();
+    let proc = a_process(48_731, "semctl-clears-semadj");
+    on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            let id = semget(sys, MINE, 2, CREAT | READ_AND_WRITE).unwrap();
+            let lp = sys.linux_process();
+            assert_eq!(sys.sys_semctl(id, 0, SETVAL, 1), Ok(0));
+            assert_eq!(
+                semop(sys, id, &[SemBuf::new(0, -1, UNDO | NOWAIT)]).await,
+                Ok(0)
+            );
+            assert_eq!(lp.semaphores_undo(id, 0), 1);
+            assert_eq!(sys.sys_semctl(id, 0, SETVAL, 1), Ok(0));
+            assert_eq!(lp.semaphores_undo(id, 0), 0, "SETVAL left the semadj");
+            // A record made after the reset counts from zero.
+            assert_eq!(
+                semop(sys, id, &[SemBuf::new(0, -1, UNDO | NOWAIT)]).await,
+                Ok(0)
+            );
+            assert_eq!(lp.semaphores_undo(id, 0), 1);
+
+            assert_eq!(
+                semop(sys, id, &[SemBuf::new(1, 2, UNDO | NOWAIT)]).await,
+                Ok(0)
+            );
+            assert_eq!(lp.semaphores_undo(id, 1), -2);
+            let values: [u16; 2] = [3, 4];
+            assert_eq!(
+                sys.sys_semctl(id, 0, SETALL, values.as_ptr() as usize),
+                Ok(0)
+            );
+            assert_eq!(lp.semaphores_undo(id, 0), 0, "SETALL left semadj 0");
+            assert_eq!(lp.semaphores_undo(id, 1), 0, "SETALL left semadj 1");
         })
     });
 }

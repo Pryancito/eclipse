@@ -197,6 +197,13 @@ pub(crate) fn prepare_fs(
     data: &str,
 ) -> (Arc<dyn FileSystem>, Arc<mount_state::MountState>) {
     let state = Arc::new(mount_state::MountState::from_options(flags, data));
+    // Every caller opened `fs` read-only exactly when these flags say so
+    // (`open_filesystem` with `flags_read_only`, or a server that reported
+    // its device read-only), and nothing reopens it: see
+    // `MountState::is_opened_read_only`.
+    if state.is_read_only() {
+        state.set_opened_read_only();
+    }
     let wrapped = wrap_fs(fs, state.clone());
     (wrapped, state)
 }

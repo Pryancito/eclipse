@@ -229,7 +229,19 @@ impl Socket for NetlinkSocketState {
     /// a word at a message whose `nlmsg_len` is shorter than its header or
     /// longer than what is left (`return 0`). Nothing is answered for it, not
     /// even an `NLMSG_ERROR`.
-    fn write(&self, data: &[u8], _sendto_endpoint: Option<Endpoint>) -> SysResult {
+    ///
+    /// A destination port other than the kernel's (0) is `ECONNREFUSED`:
+    /// `netlink_sendmsg` sends to it with `netlink_unicast`, which refuses a
+    /// port nobody has, and this kernel has no user-to-user netlink, so no
+    /// port is anybody's. The destination used to be ignored, and the
+    /// message was run as a request to the kernel instead -- the "quietly
+    /// sending to the kernel" that [`connect`](Self::connect) refuses.
+    fn write(&self, data: &[u8], sendto_endpoint: Option<Endpoint>) -> SysResult {
+        if let Some(Endpoint::Netlink(nl)) = &sendto_endpoint {
+            if nl.port_id != 0 {
+                return Err(LxError::ECONNREFUSED);
+            }
+        }
         // Cleared once per `write`, so every message in the batch appends to the
         // same reply stream — as Linux does.
         self.data.lock().clear();
@@ -2713,6 +2725,50 @@ mod connect_tests {
             Socket::connect(&nl, Endpoint::Unix("/x".into())).await,
             Err(LxError::EINVAL)
         );
+    }
+
+    /// An `RTM_GETLINK` dump request: a header and a zeroed `ifinfomsg`.
+    fn getlink_dump() -> Vec<u8> {
+        let mut req = vec![0u8; 32];
+        req[0..4].copy_from_slice(&32u32.to_ne_bytes());
+        req[4..6].copy_from_slice(&18u16.to_ne_bytes()); // RTM_GETLINK
+        req[6..8].copy_from_slice(&0x301u16.to_ne_bytes()); // REQUEST | DUMP
+        req
+    }
+
+    /// `sendto` with a destination port other than the kernel's goes to
+    /// that port through `netlink_unicast`, and to a port nobody has it is
+    /// `ECONNREFUSED`. This kernel has no user-to-user netlink, so no port is
+    /// anybody's; the destination used to be ignored and the message run as
+    /// a request to the kernel, which answered it with a link dump.
+    #[test]
+    fn sendto_another_port_is_refused_not_executed() {
+        let nl = NetlinkSocketState::new(SocketType::SOCK_RAW);
+        let req = getlink_dump();
+        assert_eq!(
+            Socket::write(
+                &nl,
+                &req,
+                Some(Endpoint::Netlink(NetlinkEndpoint::new(1234, 0)))
+            ),
+            Err(LxError::ECONNREFUSED)
+        );
+        assert!(nl.data.lock().is_empty(), "the request was run anyway");
+    }
+
+    #[test]
+    fn sendto_the_kernel_port_still_works() {
+        let nl = NetlinkSocketState::new(SocketType::SOCK_RAW);
+        let req = getlink_dump();
+        assert_eq!(
+            Socket::write(
+                &nl,
+                &req,
+                Some(Endpoint::Netlink(NetlinkEndpoint::new(0, 0)))
+            ),
+            Ok(req.len())
+        );
+        assert!(!nl.data.lock().is_empty(), "the kernel did not answer");
     }
 }
 

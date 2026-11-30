@@ -1046,7 +1046,7 @@ impl Syscall<'_> {
             file.seek(SeekFrom::Start(pos))?;
             return Ok(pos as usize);
         }
-        let pos = seek_from(whence, offset)?;
+        let pos = super::seek::espipe_first(&file_like, whence, seek_from(whence, offset))?;
         info!("lseek: fd={:?}, pos={:?}", fd, pos);
 
         // Use the FileLike seek so it works on non-`File` fds too — notably the

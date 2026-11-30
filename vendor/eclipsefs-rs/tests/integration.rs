@@ -530,11 +530,12 @@ fn read_only_mount_refuses_changes() {
     drop(fs);
     let mut fs = EclipseFS::mount(disk.clone(), true).unwrap();
     let root = fs.root_ino();
-    assert!(matches!(
-        fs.create(root, "x", FileKind::Regular, 0o644, 0),
-        Err(Error::Unsupported(_))
-    ));
-    assert!(matches!(fs.grow_to_device(), Err(Error::Unsupported(_))));
+    // `EROFS`, as Linux answers a change to a read-only mount.
+    assert_eq!(
+        fs.create(root, "x", FileKind::Regular, 0o644, 0).err(),
+        Some(Error::ReadOnly)
+    );
+    assert_eq!(fs.grow_to_device().err(), Some(Error::ReadOnly));
     fs.sync().unwrap();
 }
 

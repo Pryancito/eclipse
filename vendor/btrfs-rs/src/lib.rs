@@ -61,6 +61,10 @@ pub enum Error {
     NoSpace,
     /// Invalid argument (name too long, bad offset, ...).
     Invalid,
+    /// A change to a filesystem mounted read-only: `EROFS`, as Linux's
+    /// `mnt_want_write` answers. It used to be `Unsupported`, which the
+    /// kernel turns into `ENOSYS` ("Function not implemented").
+    ReadOnly,
 }
 
 pub type Result<T> = core::result::Result<T, Error>;

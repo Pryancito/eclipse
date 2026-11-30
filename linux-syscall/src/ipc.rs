@@ -481,7 +481,10 @@ impl Syscall<'_> {
                     let _atomic = sem_array.semop_guard();
                     for (i, &value) in values.iter().enumerate() {
                         if let Some(sem) = sem_array.get_sem(i) {
+                            // `semctl_main`: every process's semadj for
+                            // each semaphore set is cleared.
                             sem.set(value);
+                            sem.clear_adjustments();
                             sem.set_pid(pid);
                         }
                     }
@@ -514,6 +517,8 @@ impl Syscall<'_> {
                         // lock" -- take effect and then revert on its own.
                         let _atomic = sem_array.semop_guard();
                         sem.set(value);
+                        // `semctl_setval`: and every process's semadj for it.
+                        sem.clear_adjustments();
                         sem.set_pid(self.zircon_process().id() as usize);
                         drop(_atomic);
                         sem_array.ctime();

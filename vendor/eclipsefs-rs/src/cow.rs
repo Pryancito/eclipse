@@ -762,7 +762,7 @@ impl CowFs {
     /// nodes to the commit.
     fn writable_to(&mut self, keep: u64) -> Result<()> {
         if self.read_only {
-            return Err(Error::Unsupported("read-only filesystem"));
+            return Err(Error::ReadOnly);
         }
         let deferred = self.sp.alloc.deferred_blocks();
         if deferred > 0
@@ -2813,7 +2813,7 @@ impl CowFs {
         // A truncate to the same size changes nothing, so it works on a
         // full disk too.
         if self.read_only {
-            return Err(Error::Unsupported("read-only filesystem"));
+            return Err(Error::ReadOnly);
         }
         let mut i = self.inode(ino)?;
         match i.kind() {
@@ -3200,7 +3200,7 @@ impl CowFs {
 
     pub fn set_subvolume_read_only(&mut self, id: u64, read_only: bool) -> Result<()> {
         if self.read_only {
-            return Err(Error::Unsupported("read-only filesystem"));
+            return Err(Error::ReadOnly);
         }
         self.enter(id)?;
         self.writable()?;
