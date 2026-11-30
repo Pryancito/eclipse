@@ -173,6 +173,11 @@ pub struct HostStream {
     written: u64,
     /// Link bytes handed to the mixer, in total.
     pulled: u64,
+    /// Link bytes the converter produced that did not fit and were thrown
+    /// away. Always 0 while `accept_client_frames` keeps its promise; a gap
+    /// here is a click in what the client plays, which nothing else would
+    /// show, since `write` still answers the client's whole count.
+    dropped: u64,
     /// Pulls that found a started, unpaused stream empty, counted once per
     /// run of them: the client fell behind.
     underruns: u64,
@@ -197,6 +202,7 @@ impl HostStream {
             src_bytes: Vec::new(),
             written: 0,
             pulled: 0,
+            dropped: 0,
             underruns: 0,
             empty_since_last_pull: false,
         }
@@ -301,10 +307,12 @@ impl HostStream {
         let link_len = if self.src.is_some() {
             let produced = self.resample(&pcm[..n]);
             // Cannot happen (the slack in `accept_client_frames` covers the
-            // converter's ±1 frame, and the tests hold it to that), but a
-            // stream past its capacity is the one outcome never worth
-            // risking: drop the excess rather than overrun.
+            // converter's ±1 frame, and the tests hold it to that through
+            // `dropped_link_bytes`), but a stream past its capacity is the
+            // one outcome never worth risking: drop the excess rather than
+            // overrun, and count it.
             let take = produced.min(room) / frame * frame;
+            self.dropped += (produced - take) as u64;
             self.buf.extend(self.src_bytes[..take].iter().copied());
             take
         } else {
@@ -432,6 +440,12 @@ impl HostStream {
     /// `(link bytes written, link bytes pulled, underruns)` for diagnostics.
     pub fn stats(&self) -> (u64, u64, u64) {
         (self.written, self.pulled, self.underruns)
+    }
+
+    /// Converted link bytes `write` had to throw away for want of room, in
+    /// total. 0 unless the sizing in `accept_client_frames` is wrong.
+    pub fn dropped_link_bytes(&self) -> u64 {
+        self.dropped
     }
 }
 
@@ -648,7 +662,11 @@ mod tests {
     /// stream with a real converter: a client that reads `free`, offers
     /// exactly that, and is never handed 0 while `free > 0`; `queued` that
     /// is exactly `buffer - free` after every write and every pull; and a
-    /// stream that never holds more than its capacity.
+    /// stream that never holds more than its capacity WITHOUT dropping a
+    /// byte of what the converter made. `write` clamps the converter's
+    /// output to the room and still answers the client's whole count, so
+    /// `queued_link() <= CAP` and `n == free` held even with frames thrown
+    /// away on every call; `dropped_link_bytes` is what sees that.
     #[test]
     fn a_client_that_offers_what_free_says_is_never_refused() {
         for &rate in &CLIENT_RATES {
@@ -675,6 +693,13 @@ mod tests {
                     refused += 1;
                 }
                 assert!(s.queued_link() <= CAP);
+                assert_eq!(
+                    s.dropped_link_bytes(),
+                    0,
+                    "{} Hz step {}: converted frames thrown away",
+                    rate,
+                    step
+                );
                 assert_eq!(buffer - s.queued_bytes(), s.free_bytes());
                 // The DAI takes a block.
                 let got = s.pull(&mut block);
