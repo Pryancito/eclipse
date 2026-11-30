@@ -853,10 +853,12 @@ mod tests {
             .handle()
             .await;
 
-        assert_ne!(
-            proc.status(),
-            Status::Exited(TASK_RETCODE_SYSCALL_KILL),
-            "a user-raised exception nobody listened to killed the process"
+        // Not exited at all, rather than "not exited with one particular
+        // code": a wrong kill with any other code passed the old check.
+        assert!(
+            !matches!(proc.status(), Status::Exited(_)),
+            "a user-raised exception nobody listened to killed the process: {:?}",
+            proc.status()
         );
     }
 
@@ -1462,10 +1464,12 @@ mod tests {
         Exception::new(&quiet, ExceptionType::ThreadStarting, None)
             .handle()
             .await;
-        assert_ne!(
-            quiet_proc.status(),
-            Status::Exited(TASK_RETCODE_SYSCALL_KILL),
-            "a thread starting with no debugger listening killed its process"
+        // Not exited at all, rather than "not exited with one particular
+        // code": a wrong kill with any other code passed the old check.
+        assert!(
+            !matches!(quiet_proc.status(), Status::Exited(_)),
+            "a thread starting with no debugger listening killed its process: {:?}",
+            quiet_proc.status()
         );
 
         let faulted = a_thread();
@@ -1512,10 +1516,12 @@ mod tests {
             !*after_reached.lock(),
             "a handler asked for the thread to exit and the exception went on anyway"
         );
-        assert_ne!(
-            proc.status(),
-            Status::Exited(TASK_RETCODE_SYSCALL_KILL),
-            "the thread was asked to exit and the whole process was killed"
+        // Not exited at all, rather than "not exited with one particular
+        // code": a wrong kill with any other code passed the old check.
+        assert!(
+            !matches!(proc.status(), Status::Exited(_)),
+            "the thread was asked to exit and the whole process was killed: {:?}",
+            proc.status()
         );
         assert_eq!(
             thread.state(),
