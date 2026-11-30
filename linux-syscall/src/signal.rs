@@ -192,7 +192,7 @@ pub(crate) struct KillContext {
 /// What a `SIGKILL` that has found a live process actually does.
 #[derive(Debug, PartialEq, Eq)]
 enum KillOutcome {
-    /// Ignored: `SIGKILL` sent to init from another process.
+    /// Ignored: `SIGKILL` sent to init, by anybody, init included.
     IgnoredForInit,
     /// The caller is ending itself.
     Caller,
@@ -207,13 +207,20 @@ enum KillOutcome {
 /// `kill -9 1` removed the supervisor, after which nothing restarts services
 /// or shuts the machine down. `rt_sigqueueinfo` called `Process::exit`
 /// straight out and had no such guard, so `sigqueue(1, SIGKILL, v)` did
-/// exactly what `kill -9 1` is refused. Self-kill is checked first, so init
-/// can still end itself.
+/// exactly what `kill -9 1` is refused.
+///
+/// Init is checked first, so its own `kill(getpid(), SIGKILL)` is ignored
+/// too. Linux marks init `SIGNAL_UNKILLABLE`, and `sig_task_ignored()` drops
+/// any signal whose handler is SIG_DFL for such a task unless
+/// `force && sig_kernel_only(sig)`. `kill(2)` and `rt_sigqueueinfo(2)`
+/// from inside init's own pid namespace never force (`send_signal_locked`:
+/// `force = (info->si_code == SI_KERNEL)`), whoever sends. Init leaves by
+/// `exit(2)` alone.
 fn sigkill_outcome(caller_pid: KoID, target_pid: KoID) -> KillOutcome {
-    if caller_pid == target_pid {
-        KillOutcome::Caller
-    } else if target_pid == linux_object::process::INIT_PID {
+    if target_pid == linux_object::process::INIT_PID {
         KillOutcome::IgnoredForInit
+    } else if caller_pid == target_pid {
+        KillOutcome::Caller
     } else {
         KillOutcome::Target
     }
@@ -1575,10 +1582,12 @@ mod signal_tests {
     }
 
     #[test]
-    fn init_can_still_end_itself() {
-        // The self-kill arm is checked first, so the guard protects init from
-        // everyone else without trapping it inside its own process.
-        assert_eq!(sigkill_outcome(1, 1), KillOutcome::Caller);
+    fn init_cannot_end_itself_with_sigkill_either() {
+        // Init is `SIGNAL_UNKILLABLE`: `sig_task_ignored()` drops a SIG_DFL
+        // signal for it unless the send is forced, and a `kill(2)` from
+        // init's own namespace is not, even when init sends it to itself.
+        // Init leaves by `exit(2)`.
+        assert_eq!(sigkill_outcome(1, 1), KillOutcome::IgnoredForInit);
     }
 
     #[test]
