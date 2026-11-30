@@ -305,7 +305,9 @@ impl Syscall<'_> {
                 let _guard = sem_array.semop_guard();
                 let snapshot = sem_array.snapshot()?;
                 let values = try_collect(snapshot.iter().map(|&(v, _)| v))?;
-                match plan_semop(&values, ops)? {
+                let proc = self.linux_process();
+                let semadj = |num: u16| proc.semaphores_undo(id, num);
+                match plan_semop_with_undo(&values, ops, &semadj)? {
                     SemopPlan::Apply(new_values) => {
                         for (idx, value) in new_values {
                             // Every index came out of `plan_semop`, which
@@ -1492,10 +1494,45 @@ pub enum SemopPlan {
 /// Operations inside one array are applied in order and see each other's
 /// effect, so `[+1, -1]` on a semaphore at 0 succeeds while `[-1, +1]`
 /// blocks.
+///
+/// The syscall asks [`plan_semop_with_undo`]; this is that question for a
+/// caller with no undo recorded, which is what the tests and the benches ask.
+#[cfg(test)]
 pub fn plan_semop(values: &[isize], ops: &[SemBuf]) -> Result<SemopPlan, LxError> {
+    plan_semop_with_undo(values, ops, &|_| 0)
+}
+
+/// [`plan_semop`] for a caller whose `SEM_UNDO` adjustments so far are
+/// `semadj(num)`, which an operation with `SEM_UNDO` must keep in range.
+///
+/// `perform_atomic_semop_slow` (ipc/sem.c) checks it per operation, after
+/// the value's own checks and with the adjustments of the earlier operations
+/// of the same array counted in:
+///
+/// ```c
+/// if (sop->sem_flg & SEM_UNDO) {
+///         int undo = un->semadj[sop->sem_num] - sem_op;
+///         /* Exceeding the undo range is an error. */
+///         if (undo < (-SEMAEM - 1) || undo > SEMAEM)
+///                 goto out_of_range;
+/// ```
+///
+/// and `out_of_range` is `ERANGE` with nothing applied. The record used to
+/// saturate instead, so an operation went through whose undo was lost.
+pub fn plan_semop_with_undo(
+    values: &[isize],
+    ops: &[SemBuf],
+    semadj: &dyn Fn(u16) -> i16,
+) -> Result<SemopPlan, LxError> {
+    /// `SEMAEM` (`include/uapi/linux/sem.h`, `SEMVMX`): the most a semadj
+    /// may hold either way, with one more below zero.
+    const SEMAEM: isize = 32767;
     // Worked on a copy: the caller's values must not move until every
     // operation has been shown to fit.
     let mut planned = try_collect(values.iter().copied())?;
+    // The adjustments as this array leaves them, for the semaphores it
+    // names with SEM_UNDO; at most SEMOPM of them.
+    let mut adj: Vec<(u16, isize)> = Vec::new();
     // Every index first, as `do_semtimedop` does with its `max`: an earlier
     // operation that must wait would otherwise hide a bad index after it,
     // and the caller would sleep on a call Linux refuses at once.
@@ -1536,6 +1573,20 @@ pub fn plan_semop(values: &[isize], ops: &[SemBuf]) -> Result<SemopPlan, LxError
                 value - needed
             }
         };
+        if op.flags & SemFlags::SEM_UNDO.bits() != 0 {
+            let at = match adj.iter().position(|&(n, _)| n == op.num) {
+                Some(at) => at,
+                None => {
+                    adj.push((op.num, semadj(op.num) as isize));
+                    adj.len() - 1
+                }
+            };
+            let undo = adj[at].1 - op.op as isize;
+            if !(-SEMAEM - 1..=SEMAEM).contains(&undo) {
+                return Err(LxError::ERANGE);
+            }
+            adj[at].1 = undo;
+        }
         planned[num] = new;
     }
     // Only what actually moved, so an array of no-ops writes nothing and

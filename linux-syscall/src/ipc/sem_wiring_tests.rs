@@ -52,7 +52,7 @@
 //! registered set is never dropped. Every set here gets a key of its own, so
 //! no test is handed the set another one made.
 //!
-//! Fixed pids live in 47_28x and 47_29x, keys in 47_280_0xx.
+//! Fixed pids live in 47_28x and 47_29x, and 48_730; keys in 47_280_0xx.
 
 extern crate std;
 
@@ -901,6 +901,77 @@ fn setval_and_ipc_set_check_their_argument_before_the_set() {
                 Err(LxError::EINVAL)
             );
             assert_eq!(sys.sys_semctl(id, 0, SETVAL, 1), Err(LxError::EACCES));
+        })
+    });
+}
+
+/// A `SEM_UNDO` operation whose adjustment would leave the range a semadj
+/// can hold is `ERANGE`, and the whole array is refused with it.
+///
+/// `perform_atomic_semop_slow` (ipc/sem.c), for each operation in turn:
+/// `if (sop->sem_flg & SEM_UNDO) { int undo = un->semadj[sop->sem_num] -
+/// sem_op; if (undo < (-SEMAEM - 1) || undo > SEMAEM) goto out_of_range; }`,
+/// and `out_of_range` is `-ERANGE` with nothing applied (semop(2), ERANGE).
+/// The adjustment used to saturate instead, so the 32769th
+/// `semop(+1, SEM_UNDO)` went through and its undo was lost: the exit replay
+/// then put back fewer units than were taken, and the semaphore stayed held
+/// after its holder died -- the case SEM_UNDO exists for.
+///
+/// The semadj is walked to the edge through `semaphores_add_undo` (the
+/// record a `semop` leaves) rather than by 32768 calls.
+#[test]
+fn an_undo_that_would_leave_its_range_is_erange_and_nothing_is_applied() {
+    const MINE: usize = KEY + 98;
+    const UNDO: i16 = SemFlags::SEM_UNDO.bits();
+    let proc = a_process(48_730, "semop-semadj-range");
+    on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            let id = semget(sys, MINE, 1, CREAT | READ_AND_WRITE).unwrap();
+            // As if 32767 `semop(+1, SEM_UNDO)` had been made: -32767.
+            sys.linux_process().semaphores_add_undo(id, 0, 32_767);
+            // One more fits: -32768 is SEMAEM - 1 below zero, still in.
+            assert_eq!(
+                semop(sys, id, &[SemBuf::new(0, 1, UNDO | NOWAIT)]).await,
+                Ok(0),
+                "an undo that reaches -32768 exactly was refused"
+            );
+            // The next does not, and the value it would have posted is not
+            // there afterwards.
+            assert_eq!(
+                semop(sys, id, &[SemBuf::new(0, 1, UNDO | NOWAIT)]).await,
+                Err(LxError::ERANGE),
+                "an undo past -32768 was taken"
+            );
+            // Nor is an earlier operation of the same array that fitted:
+            // the refusal is of the whole call.
+            assert_eq!(
+                semop(
+                    sys,
+                    id,
+                    &[SemBuf::new(0, 2, NOWAIT), SemBuf::new(0, 1, UNDO | NOWAIT)]
+                )
+                .await,
+                Err(LxError::ERANGE),
+                "an array with an undo past its range was taken"
+            );
+            assert!(
+                held_exactly(sys, id, 0, 1).await,
+                "a semop refused with ERANGE moved the semaphore"
+            );
+
+            // The other end: +32767 is the most a semadj holds.
+            sys.linux_process().semaphores_add_undo(id, 0, i16::MIN);
+            sys.linux_process().semaphores_add_undo(id, 0, -32_767);
+            assert_eq!(semop(sys, id, &[SemBuf::new(0, 1, NOWAIT)]).await, Ok(0));
+            assert_eq!(
+                semop(sys, id, &[SemBuf::new(0, -1, UNDO | NOWAIT)]).await,
+                Err(LxError::ERANGE),
+                "an undo past +32767 was taken"
+            );
+            assert!(
+                held_exactly(sys, id, 0, 1).await,
+                "a take refused with ERANGE took from the semaphore"
+            );
         })
     });
 }

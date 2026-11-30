@@ -4342,6 +4342,11 @@ impl LinuxProcess {
         self.inner.lock().semaphores.add_undo(id, num, op)
     }
 
+    /// See [`SemProc::undo`].
+    pub fn semaphores_undo(&self, id: usize, num: u16) -> i16 {
+        self.inner.lock().semaphores.undo(id, num)
+    }
+
     /// See [`SemProc::make_undo_list`].
     pub fn semaphores_make_undo_list(&self) {
         self.inner.lock().semaphores.make_undo_list()
