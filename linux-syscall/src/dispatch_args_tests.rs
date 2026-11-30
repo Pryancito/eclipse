@@ -1086,6 +1086,13 @@ fn the_name_a_process_gives_itself_and_the_domain_it_lives_in() {
     // option is the first of them and the argument the second. `uname` then
     // shows the domain name `setdomainname` was given, which is the only
     // thing that proves its length word was read.
+    //
+    // The domain name is the machine's, which every writer in this binary
+    // takes `the_machine_names` for (`dispatch_tests`, all of
+    // `uts_and_machine_tests`). This one did not, so in a parallel run it
+    // could overwrite the name between another test's `setdomainname` and
+    // its `uname`, or have its own name put back from under it.
+    let _names = crate::on_a_thread::the_machine_names();
     let proc = a_process(48_135, "args-name", "args_name");
     let was_domain = linux_object::uname::domainname();
     on_a_thread(&proc, move |sys| {
