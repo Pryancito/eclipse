@@ -132,6 +132,10 @@ fn tcgetsid_is_the_session_and_not_the_foreground_group() {
         leader.id() as i32,
         "the foreground job moved the terminal's session"
     );
+    kernel_hal::user::set_strict_user_half(true);
+    let efault = tty_ioctl(VT, TIOCGSID as u32, 0xffff_8000_0000_0000);
+    kernel_hal::user::set_strict_user_half(false);
+    assert_eq!(efault, Err(FsError::BadAddress), "a session, a bad pointer");
 
     // Nobody is in the recorded group and nobody is asking: no session.
     tty_fg_pgrp(VT).store(0, Ordering::Relaxed);
@@ -467,7 +471,9 @@ fn a_pointer_that_is_not_the_callers_is_efault() {
         VT_GETSTATE,
         FIONREAD,
         TIOCOUTQ,
-        TIOCGSID,
+        // TIOCGSID is not here: with no session it is ENOTTY before the
+        // pointer is looked at, as `tiocgsid()` is. Its EFAULT is checked
+        // where it has a session, in `tcgetsid_is_the_session_...`.
         TIOCMGET,
         TIOCGICOUNT,
         TIOCLINUX,
