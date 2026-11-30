@@ -312,6 +312,31 @@ impl Syscall<'_> {
         // The ceiling this process may be placed under, asked of the process
         // and not of the call site. See `Syscall::task_max`.
         let task_max = self.task_max();
+        // A `MAP_FIXED` or `MAP_FIXED_NOREPLACE` placement that does not fit
+        // under the top of the address space is `ENOMEM`: Linux
+        // `__get_unmapped_area` (mm/mmap.c), once `get_area()` has handed
+        // the fixed address back unchanged, does `if (addr > TASK_SIZE -
+        // len) return -ENOMEM;` before anything else judges it. The top is
+        // the 32-bit ceiling for a 32-bit process and the end of the root
+        // VMAR (this kernel's `TASK_SIZE`) otherwise. Asked here, and not
+        // left to `map_ext_within`, because that is `zx_vmar_map`'s check
+        // too, and Zircon's answer to a placement outside the VMAR is
+        // `ZX_ERR_INVALID_ARGS`, which reaches a Linux program as `EINVAL`:
+        // "your arguments are malformed", where Linux says "not here" and a
+        // program probing downwards from the top tries lower.
+        if placement != Placement::Hint
+            && addr
+                .checked_add(len)
+                .is_none_or(|end| end > task_max.min(vmar.end_addr()))
+        {
+            error!(
+                "mmap: rejecting a fixed placement addr={:#x} len={:#x} past the top {:#x} with ENOMEM",
+                addr,
+                len,
+                task_max.min(vmar.end_addr())
+            );
+            return Err(LxError::ENOMEM);
+        }
         let want_write = prot.contains(MmapProt::WRITE);
 
         // mmap_lock (see `LinuxProcess::aspace_lock`): every layout mutation

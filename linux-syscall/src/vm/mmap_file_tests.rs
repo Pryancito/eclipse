@@ -425,10 +425,13 @@ fn a_fixed_mapping_of_a_file_outside_the_address_space_is_refused_and_maps_nothi
                     0,
                 )
                 .await;
-            assert!(
-                answer.is_err(),
-                "a file mapping was placed outside the address space: {:?}",
-                answer
+            // `ENOMEM`, as `__get_unmapped_area` says it (`if (addr >
+            // TASK_SIZE - len) return -ENOMEM;`): see the anonymous test
+            // below for why it is not `EINVAL`.
+            assert_eq!(
+                answer,
+                Err(LxError::ENOMEM),
+                "a file mapping outside the address space was not ENOMEM"
             );
             assert_eq!(
                 mapped(sys.zircon_process()),
@@ -442,6 +445,53 @@ fn a_fixed_mapping_of_a_file_outside_the_address_space_is_refused_and_maps_nothi
 /// `/dev/zero` is the one character device every Unix lets you map: the
 /// mapping is fresh anonymous memory (`mmap_zero`), private or shared. It
 /// used to be `ENOSYS`, like every device without a `get_vmo`.
+#[test]
+fn a_fixed_placement_past_the_top_of_the_address_space_is_enomem() {
+    // Linux `__get_unmapped_area` (mm/mmap.c), after `get_area()` has
+    // handed a `MAP_FIXED` address back unchanged: `if (addr > TASK_SIZE -
+    // len) return -ENOMEM;` comes first, and only then `if
+    // (offset_in_page(addr)) return -EINVAL;`. So a placement that is a
+    // page boundary but does not fit under the top is `ENOMEM`, for
+    // `MAP_FIXED` and `MAP_FIXED_NOREPLACE` alike, as it already is for a
+    // 32-bit process above `TASK_SIZE_32`; `EINVAL` is for a misaligned
+    // address only (the test above). A JIT, a sandbox or an ASan-style
+    // shadow that probes downwards from the top reads `EINVAL` as "my
+    // arguments are malformed" and gives up instead of trying lower.
+    let proc = a_process(49_399);
+    on_a_thread(&proc, |sys| {
+        Box::pin(async move {
+            let held = mapped(sys.zircon_process());
+            let top = sys.zircon_process().vmar().end_addr();
+            for flags in [FIXED_ANON_PRIVATE, NOREPLACE_ANON_PRIVATE] {
+                // Just past the top, and across it.
+                for (at, len) in [(top, PAGE), (top - PAGE, 2 * PAGE)] {
+                    assert_eq!(
+                        sys.sys_mmap(at, len, RW, flags, no_descriptor(), 0).await,
+                        Err(LxError::ENOMEM),
+                        "flags {:#x} at {:#x} len {:#x}",
+                        flags,
+                        at,
+                        len
+                    );
+                }
+                // Misaligned is still `EINVAL`.
+                assert_eq!(
+                    sys.sys_mmap(top - PAGE + 1, PAGE, RW, flags, no_descriptor(), 0)
+                        .await,
+                    Err(LxError::EINVAL),
+                    "flags {:#x}, a misaligned address",
+                    flags
+                );
+            }
+            assert_eq!(
+                mapped(sys.zircon_process()),
+                held,
+                "a refused placement still took address space"
+            );
+        })
+    });
+}
+
 #[test]
 fn a_mapping_of_dev_zero_is_zeroed_memory_private_or_shared() {
     let proc = a_process(49_399);
