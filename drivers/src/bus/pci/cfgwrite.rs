@@ -73,6 +73,79 @@ pub const fn palabra_de(offset: u16) -> u16 {
     offset & !0b11
 }
 
+/// Si la mitad alta de la palabra `palabra` es un **registro de estado**:
+/// bits de sólo lectura y RW1C, que se borran escribiendo un uno.
+///
+/// Leer la palabra y volver a escribirla entera para cambiar la mitad baja
+/// escribe de vuelta los unos que se leyeron ahí, y eso **borra** lo que
+/// estaba latcheado: PCI 3.0 §6.2.3 (bits 15:11 y 8 del estado), y Linux
+/// `pci_generic_config_write32` avisa de que hacerlo "may corrupt adjacent
+/// RW1C bits". En una palabra así la mitad alta se escribe a **cero**, que en
+/// un bit de sólo lectura no hace nada y en uno RW1C tampoco. Son:
+///
+/// - `0x04`, comando y estado, en todo dispositivo;
+/// - `0x1c` en un puente (cabecera de tipo 1): base/límite de E/S y estado
+///   secundario. En un dispositivo de tipo 0 es el BAR 3, y no se toca;
+/// - en la capacidad PCI Express, `+0x08`, `+0x10` y `+0x18`: Device, Link y
+///   Slot Control junto a su estado, cuyos bits son todos RO o RW1C.
+///
+/// Cuesta unas lecturas por escritura, para recorrer las capacidades; las
+/// escrituras de configuración son pocas.
+unsafe fn estado_arriba<T: PortOps>(
+    ops: &T,
+    am: CSpaceAccessMethod,
+    loc: Location,
+    palabra: u16,
+) -> bool {
+    if palabra == 0x04 {
+        return true;
+    }
+    let read = |off: u16| unsafe { am.read32(ops, loc, off) };
+    if palabra == 0x1c {
+        return (read(0x0c) >> 16) & 0x7f == 1;
+    }
+    // Lo demás de la cabecera no tiene estado al lado, y las capacidades
+    // empiezan detrás de ella: ni una lectura de más para esas palabras.
+    if palabra < 0x40 {
+        return false;
+    }
+    // La lista de capacidades, si el estado dice que la hay (bit 4).
+    if (read(0x04) >> 16) & 0x10 == 0 {
+        return false;
+    }
+    let mut cap = (read(0x34) & 0xfc) as u16;
+    // Como mucho 48 capacidades caben en los 192 bytes de después de la
+    // cabecera: una lista en bucle no cuelga esto.
+    for _ in 0..48 {
+        if cap < 0x40 {
+            return false;
+        }
+        let dw = read(cap);
+        if dw & 0xff == 0x10 {
+            return [0x08, 0x10, 0x18].contains(&palabra.wrapping_sub(cap));
+        }
+        cap = ((dw >> 8) & 0xfc) as u16;
+    }
+    false
+}
+
+/// La palabra que se lee para cambiar el trozo `mask`, con un estado de la
+/// mitad alta (ver [`estado_arriba`]) a cero cuando el trozo es de la baja.
+unsafe fn palabra_para_escribir<T: PortOps>(
+    ops: &T,
+    am: CSpaceAccessMethod,
+    loc: Location,
+    palabra: u16,
+    mask: u32,
+) -> u32 {
+    let dw = unsafe { am.read32(ops, loc, palabra) };
+    if mask & 0xffff_0000 == 0 && unsafe { estado_arriba(ops, am, loc, palabra) } {
+        dw & 0x0000_ffff
+    } else {
+        dw
+    }
+}
+
 /// Mete `val` en el trozo `mask` (ya colocada) de `dw`.
 pub const fn con_campo(dw: u32, mask: u32, val: u32) -> u32 {
     (dw & !mask) | (val & mask)
@@ -94,7 +167,7 @@ pub unsafe fn cfg_write16<T: PortOps>(
     let palabra = palabra_de(offset);
     let shift = shift_de_16(offset);
     let mask = 0x0000_ffffu32 << shift;
-    let dw = unsafe { am.read32(ops, loc, palabra) };
+    let dw = unsafe { palabra_para_escribir(ops, am, loc, palabra, mask) };
     unsafe {
         am.write32(
             ops,
@@ -120,7 +193,7 @@ pub unsafe fn cfg_write8<T: PortOps>(
     let palabra = palabra_de(offset);
     let shift = shift_de_8(offset);
     let mask = 0x0000_00ffu32 << shift;
-    let dw = unsafe { am.read32(ops, loc, palabra) };
+    let dw = unsafe { palabra_para_escribir(ops, am, loc, palabra, mask) };
     unsafe {
         am.write32(
             ops,
