@@ -485,26 +485,51 @@ fn an_interrupt_with_a_cause_masks_the_card_and_queues_one_poll() {
 
 #[test]
 fn the_queued_poll_puts_the_mask_back_even_if_it_never_runs() {
+    use crate::utils::deferred_job::{
+        drain_deferred_jobs_max, evicted_deferred_jobs, pending_deferred_jobs,
+        push_deferred_job_front,
+    };
     let (base, iface) = interface(0);
     poke(base, E1000_ICR, 1 << 7);
     poke(base, E1000_IMS, 0);
+    let queued = pending_deferred_jobs();
     iface.handle_irq(IRQ);
+    assert_eq!(
+        pending_deferred_jobs(),
+        queued + 1,
+        "no bottom half was queued"
+    );
     // The guard is built outside the closure and moved in, so dropping the job
     // unexecuted clears the flag and re-arms all the same. Leaving that to the
     // closure's body meant an evicted bottom half left the NIC masked for the
     // life of the kernel.
-    crate::utils::deferred_job::drain_deferred_jobs();
+    //
+    // So the job is evicted here, not run: running it executes the body, and
+    // a body that cleared the flag itself passed just as well. A front push
+    // into a full queue evicts the tail, and with the queue filled from the
+    // front this job IS the tail by the time the cap (256) is reached.
+    let evicted = evicted_deferred_jobs();
+    for _ in 0..256 {
+        push_deferred_job_front(|| {});
+    }
+    assert_eq!(
+        evicted_deferred_jobs(),
+        evicted + 1,
+        "the queue never reached its cap, so nothing was aged out"
+    );
     assert_eq!(
         reg(base, E1000_IMS),
         IMS_REARMED,
-        "the bottom half ran and the card is still masked"
+        "the bottom half was dropped unrun and the card is still masked"
     );
+    // The fillers are no-ops; run them all so the queue is as it was.
+    drain_deferred_jobs_max(256);
     // And the flag is clear, so the next interrupt queues a fresh poll.
     poke(base, E1000_ICR, 1 << 7);
-    let pending = crate::utils::deferred_job::pending_deferred_jobs();
+    let pending = pending_deferred_jobs();
     iface.handle_irq(IRQ);
     assert_eq!(
-        crate::utils::deferred_job::pending_deferred_jobs(),
+        pending_deferred_jobs(),
         pending + 1,
         "poll_pending was left true, so the interface is stuck on the periodic path"
     );
