@@ -55,6 +55,7 @@ mod errno {
     pub const ENOMEM: i32 = 12;
     pub const EOPNOTSUPP: i32 = 95;
     pub const ENETDOWN: i32 = 100;
+    pub const EADDRNOTAVAIL: i32 = 99;
     pub const ENETUNREACH: i32 = 101;
 }
 
@@ -780,6 +781,26 @@ impl Socket for NetlinkSocketState {
                                     );
                                     if skip {
                                         0
+                                    } else if !iface.get_ip_address().contains(&cidr) {
+                                        // `inet_rtm_deladdr` walks the card's
+                                        // `ifa_list` and, when nothing matches
+                                        // the address and its prefix, answers
+                                        // `-EADDRNOTAVAIL` ("ipv4: Address not
+                                        // found"); `inet6_addr_del` does the
+                                        // same. Asked here and not left to the
+                                        // driver, because the drivers answer
+                                        // it differently (`InvalidParam`, or
+                                        // `ip_cfg`'s quiet success), and
+                                        // neither is what `ip addr del` and
+                                        // the DHCP clients that take
+                                        // EADDRNOTAVAIL as "already gone" are
+                                        // told by Linux.
+                                        log::warn!(
+                                            "[netlink] DelAddr {}: not on {}",
+                                            cidr,
+                                            iface.get_ifname()
+                                        );
+                                        errno::EADDRNOTAVAIL
                                     } else {
                                         match iface.remove_ip_address(cidr) {
                                             Err(e) => {

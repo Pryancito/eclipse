@@ -402,15 +402,21 @@ fn a_batch_of_deletes_in_one_write_deletes_them_all() {
     assert!(m.card("eth0").told.lock().addresses.is_empty());
 }
 
-/// Deleting an address the card has not is the driver's refusal, said as
-/// an errno and not as a success.
+/// Deleting an address the card has not is refused with `EADDRNOTAVAIL`,
+/// as `inet_rtm_deladdr` (net/ipv4/devinet.c) says when its walk of
+/// `ifa_list` finds nothing ("ipv4: Address not found"), and as
+/// `inet6_addr_del` says for IPv6. It is the `RTNETLINK answers: Cannot
+/// assign requested address` of `ip addr del`, and what NetworkManager,
+/// dhcpcd and `ip addr flush` scripts read as "already gone"; an `EINVAL`
+/// reads to them as a real failure. A card that is not there stays
+/// `ENODEV`.
 #[test]
 fn deleting_an_address_the_card_has_not_is_refused() {
     let _m = a_machine();
     let nl = NetlinkSocketState::default();
     let (body, a) = ifaddr(1, AF_INET, 24, &[10, 9, 9, 9]);
     let del = request(NetlinkMessageType::DelAddr, 0, &body, &a);
-    assert_eq!(acked(&nl, &del), -(errno::EINVAL));
+    assert_eq!(acked(&nl, &del), -(errno::EADDRNOTAVAIL));
     let (body, a) = ifaddr(7, AF_INET, 24, &[10, 9, 9, 9]);
     let del = request(NetlinkMessageType::DelAddr, 0, &body, &a);
     assert_eq!(acked(&nl, &del), -(errno::ENODEV));
