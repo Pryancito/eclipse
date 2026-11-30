@@ -594,7 +594,7 @@ pub fn msg_at_index(idx: usize) -> Option<(usize, Arc<MsgQueue>)> {
 }
 
 /// For `MSG_INFO`: how many queues exist (`msgpool`), the bytes queued in
-/// all of them (`msgmap`) and the messages (`msgtot`).
+/// all of them (`msgtot`) and the messages (`msgmap`), in that order.
 pub fn msg_totals() -> (usize, usize, usize) {
     let table = MSG_QUEUES.read();
     let (mut bytes, mut messages) = (0, 0);

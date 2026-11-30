@@ -1043,20 +1043,35 @@ fn msg_info_replaces_three_of_the_limits_with_what_is_queued() {
                 counts.msgpool >= 1,
                 "MSG_INFO counted no queues with one in front of it"
             );
+            // msgctl(2): "msgmap: total number of messages in all queues
+            // on the system; msgtot: total number of bytes in all messages",
+            // and `msgctl_info` does just that: `msgmap` from
+            // `percpu_msg_hdrs`, `msgtot` from `percpu_msg_bytes` (`ipcs -u`
+            // prints them as "used headers" and "used space"). They were the
+            // other way round here, and the test only asked `>=` of each,
+            // which the global registry's leftovers satisfied either way.
+            // So one more message is sent and the CHANGE is asked about: one
+            // header and A_PAYLOAD bytes.
             assert!(
-                counts.msgtot >= 1,
+                counts.msgmap >= 1,
                 "MSG_INFO counted no messages with one queued"
             );
             assert!(
-                counts.msgmap as usize >= A_PAYLOAD,
+                counts.msgtot as usize >= A_PAYLOAD,
                 "MSG_INFO counted {} bytes with {} queued",
-                counts.msgmap,
+                counts.msgtot,
                 A_PAYLOAD
             );
-            assert_ne!(
-                counts.msgmap as usize,
-                linux_object::ipc::MSGMNB,
-                "MSG_INFO left msgmap on the limit instead of counting"
+            assert_eq!(send(sys, id, 1, [42; A_PAYLOAD]).await, Ok(0));
+            let mut more = MsgInfo::default();
+            msgctl(sys, 0, MSG_INFO, &mut more as *mut MsgInfo as usize).unwrap();
+            assert_eq!(
+                (more.msgmap - counts.msgmap, more.msgtot - counts.msgtot),
+                (1, A_PAYLOAD as i32),
+                "one more message of {} bytes is not one more header in msgmap \
+                 and {} more bytes in msgtot",
+                A_PAYLOAD,
+                A_PAYLOAD
             );
 
             // The three limits either way, from the crate that enforces them.

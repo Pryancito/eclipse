@@ -1285,8 +1285,11 @@ struct MsgInfo {
 
 impl MsgInfo {
     /// `include/uapi/linux/msg.h` defaults, as `msgctl_info` fills them.
-    /// `MSG_INFO` puts the number of queues in `msgpool`, the bytes queued
-    /// in `msgmap` and the messages in `msgtot`.
+    /// `MSG_INFO` puts the number of queues in `msgpool`, the messages
+    /// queued in `msgmap` and their bytes in `msgtot`, each capped at
+    /// `INT_MAX` (`msgctl_info`: `msgmap` is `percpu_msg_hdrs`, `msgtot` is
+    /// `percpu_msg_bytes`). The two used to be swapped, so `ipcs -u` read
+    /// the bytes as "used headers" and the headers as "used space".
     ///
     /// The three limits come from the crate that enforces them, for the
     /// reason [`SemInfo::linux_limits`] gives: `msgmni` bounds `msgget`,
@@ -1309,8 +1312,8 @@ impl MsgInfo {
         };
         if for_msg_info {
             info.msgpool = queues as i32;
-            info.msgmap = bytes as i32;
-            info.msgtot = messages as i32;
+            info.msgmap = messages.min(i32::MAX as usize) as i32;
+            info.msgtot = bytes.min(i32::MAX as usize) as i32;
         }
         info
     }
@@ -1980,8 +1983,10 @@ mod ipc_table_command_tests {
         assert_eq!(counts.semvmx, SEMVMX);
     }
 
-    /// `msginfo` is 32 bytes; `MSG_INFO` carries queues, bytes and messages
-    /// in `msgpool`, `msgmap` and `msgtot`.
+    /// `msginfo` is 32 bytes; `MSG_INFO` carries queues, messages and bytes
+    /// in `msgpool`, `msgmap` and `msgtot` (`msgctl_info`: `msgmap` is
+    /// `percpu_msg_hdrs`, `msgtot` is `percpu_msg_bytes`; msgctl(2) says the
+    /// same). The bytes and the messages used to be the other way round.
     #[test]
     fn msginfo_carries_the_counts_only_for_msg_info() {
         assert_eq!(core::mem::size_of::<MsgInfo>(), 32);
@@ -1992,7 +1997,7 @@ mod ipc_table_command_tests {
         );
         assert_eq!(limits.msgpool, 32000 * 16384 / 1024);
         let counts = MsgInfo::linux_limits(true, 2, 30, 3);
-        assert_eq!((counts.msgpool, counts.msgmap, counts.msgtot), (2, 30, 3));
+        assert_eq!((counts.msgpool, counts.msgmap, counts.msgtot), (2, 3, 30));
         assert_eq!(counts.msgseg, 0xffff);
     }
 
