@@ -93,7 +93,10 @@ fn zx(e: ZxError) -> isize {
 }
 
 fn add(sc: &Syscall<'_>, object: std::sync::Arc<dyn KernelObject>, rights: Rights) -> u32 {
-    sc.thread.proc().add_handle(Handle::new(object, rights))
+    sc.thread
+        .proc()
+        .add_handle(Handle::new(object, rights))
+        .unwrap()
 }
 
 fn read<T: Copy>(at: usize) -> T {

@@ -205,6 +205,13 @@ hal_fn_impl! {
                     asm::sfence_vma_all();
                 }
                 debug!("cpu {} switch table {:x?} -> {:x?}", crate::cpu::cpu_id(), old_token, vmtoken);
+            } else if !crate::common::ipi::active_vmtoken_noted(vmtoken) {
+                // Restored by the executor's `switch` from a parked frame
+                // and never published: shootdowns for this table skipped
+                // this hart meanwhile. Publish, then drop what was filled
+                // (see `ipi::active_vmtoken_noted`).
+                crate::common::ipi::note_active_vmtoken(vmtoken);
+                unsafe { asm::sfence_vma_all() };
             }
         }
 

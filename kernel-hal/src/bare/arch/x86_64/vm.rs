@@ -31,6 +31,15 @@ hal_fn_impl! {
                 crate::common::ipi::note_active_vmtoken(frame.start_address().as_u64() as usize);
                 unsafe { Cr3::write(frame, Cr3Flags::empty()) };
                 debug!("set page_table @ {:#x}", vmtoken);
+            } else if !crate::common::ipi::active_vmtoken_noted(vmtoken) {
+                // Loaded by the executor's `switch` (which restores CR3 from
+                // the saved frame) but never published: shootdowns for this
+                // table have been skipping this CPU since. Publish, then
+                // reload CR3 so whatever was filled meanwhile goes too (no
+                // kernel mapping is global here, see `KernelPageTable`). See
+                // `ipi::active_vmtoken_noted`.
+                crate::common::ipi::note_active_vmtoken(frame.start_address().as_u64() as usize);
+                unsafe { Cr3::write(frame, Cr3Flags::empty()) };
             }
         }
 

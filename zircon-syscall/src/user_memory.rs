@@ -57,7 +57,7 @@ pub(crate) fn install_handle(
     out: &mut UserOutPtr<HandleValue>,
 ) -> ZxResult {
     check_out(proc, out)?;
-    install_handle_value(proc, proc.add_handle(handle), out)
+    install_handle_value(proc, proc.add_handle(handle)?, out)
 }
 
 /// [`install_handle`] for a handle `proc` already holds under `value` (a
@@ -85,7 +85,7 @@ pub(crate) fn install_handle_pair(
 ) -> ZxResult {
     check_out(proc, outs.0)?;
     check_out(proc, outs.1)?;
-    let values = [proc.add_handle(handles.0), proc.add_handle(handles.1)];
+    let values = proc.add_handles(alloc::vec![handles.0, handles.1])?;
     if let Err(e) = outs
         .0
         .write(values[0])

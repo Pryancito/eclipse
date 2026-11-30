@@ -515,7 +515,7 @@ pub(super) fn net_borrow(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult<Str
     let handle = proc.add_handle(Handle::new(
         lent.clone(),
         Rights::BASIC | Rights::READ | Rights::WRITE,
-    ));
+    ))?;
     let mac = mac
         .iter()
         .enumerate()

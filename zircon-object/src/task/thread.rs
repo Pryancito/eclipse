@@ -2682,7 +2682,7 @@ mod tests {
         let thread = CurrentThread(thread);
 
         let handle = Handle::new(proc.clone(), Rights::DEFAULT_PROCESS);
-        let handle_value = proc.add_handle(handle);
+        let handle_value = proc.add_handle(handle).unwrap();
         let object = proc
             .get_dyn_object_with_rights(handle_value, Rights::WAIT)
             .unwrap();
@@ -2751,7 +2751,9 @@ mod tests {
         // Both ends stay alive: what ends the call is the handle, not the
         // endpoint dying, and `_peer` holds the request nobody answers.
         let (channel, _peer) = crate::ipc::Channel::create();
-        let handle_value = proc.add_handle(Handle::new(channel.clone(), Rights::DEFAULT_CHANNEL));
+        let handle_value = proc
+            .add_handle(Handle::new(channel.clone(), Rights::DEFAULT_CHANNEL))
+            .unwrap();
         let cancel_token = channel.on_handle_lost();
 
         // Two seconds as a backstop only, as above: a cancel that never
@@ -2798,7 +2800,9 @@ mod tests {
 
         let (channel, _peer) = crate::ipc::Channel::create();
         let (carrier, carrier_peer) = crate::ipc::Channel::create();
-        let handle_value = proc.add_handle(Handle::new(channel.clone(), Rights::DEFAULT_CHANNEL));
+        let handle_value = proc
+            .add_handle(Handle::new(channel.clone(), Rights::DEFAULT_CHANNEL))
+            .unwrap();
         let cancel_token = channel.on_handle_lost();
         assert_eq!(channel.handle_count(), 1);
 
@@ -2834,7 +2838,7 @@ mod tests {
                 // the call was made on is now another handle value, in a
                 // table it did not come from.
                 let message = carrier_peer.read().unwrap();
-                proc.add_handles(message.handles);
+                proc.add_handles(message.handles).unwrap();
             }
         });
 

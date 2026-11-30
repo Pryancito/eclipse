@@ -216,7 +216,9 @@ impl Syscall<'_> {
             out.write(INVALID_HANDLE).ok();
             return status as isize;
         }
-        let value = proc.add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT));
+        let value = proc
+            .add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT))
+            .unwrap();
         let delivered = check_out(proc, &out).and_then(|_| out.write(value).map_err(ZxError::from));
         if let Err(err) = delivered {
             // The handle is closed again, so nothing is really leaked -- but

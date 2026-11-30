@@ -100,10 +100,12 @@ fn serve(proc: &Arc<Process>, args: &[usize; 6]) -> Result<u32, ZxError> {
         LxError::EBUSY => ZxError::ALREADY_BOUND,
         _ => ZxError::INVALID_ARGS,
     })?;
+    // A server that has exited takes no handle (`BAD_STATE`), but is still
+    // watched below, so the mount sees it go: the error is answered last.
     let answer = match (&served.kept, served.taken_over) {
         (Some(kept), _) => proc.add_handle(Handle::new(kept.clone(), Rights::DEFAULT_VMO)),
-        (None, true) => 1,
-        (None, false) => 0,
+        (None, true) => Ok(1),
+        (None, false) => Ok(0),
     };
     // Nothing reads the FIFO while no request is out, so nothing would
     // notice the server going: this does, and the mount's wait for the
@@ -130,5 +132,5 @@ fn serve(proc: &Arc<Process>, args: &[usize; 6]) -> Result<u32, ZxError> {
         drop(wire);
         fs.server_left(turn);
     });
-    Ok(answer)
+    answer
 }

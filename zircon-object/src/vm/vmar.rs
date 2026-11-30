@@ -1635,7 +1635,7 @@ impl VmAddressRegion {
     /// Get flags of vaddr
     pub fn get_vaddr_flags(&self, vaddr: usize) -> PagingResult<MMUFlags> {
         let guard = self.inner.lock();
-        let inner = guard.as_ref().unwrap();
+        let inner = guard.as_ref().ok_or(PagingError::NotMapped)?;
         if !self.contains(vaddr) {
             return Err(PagingError::NotMapped);
         }
@@ -1709,7 +1709,7 @@ impl VmAddressRegion {
     /// to have reached the hardware page table already.
     pub fn get_mapping_flags(&self, vaddr: usize) -> PagingResult<MMUFlags> {
         let guard = self.inner.lock();
-        let inner = guard.as_ref().unwrap();
+        let inner = guard.as_ref().ok_or(PagingError::NotMapped)?;
         if !self.contains(vaddr) {
             return Err(PagingError::NotMapped);
         }
@@ -2170,7 +2170,7 @@ impl VmAddressRegion {
     /// Get base address of vdso.
     pub fn vdso_base_addr(&self) -> Option<usize> {
         let guard = self.inner.lock();
-        let inner = guard.as_ref().unwrap();
+        let inner = guard.as_ref()?;
         for map in inner.mappings.values() {
             if map.vmo.name().starts_with("vdso") && map.inner.lock().vmo_offset == 0x7000 {
                 return Some(map.addr());
@@ -2215,7 +2215,7 @@ impl VmAddressRegion {
         // `vaddr` while owning no mapping for it.
         let (child, mapping) = {
             let guard = self.inner.lock();
-            let inner = guard.as_ref().unwrap();
+            let inner = guard.as_ref().ok_or(ZxError::NOT_FOUND)?; // Destroyed: maps nothing.
             if !self.contains(vaddr) {
                 return Err(ZxError::NOT_FOUND);
             }
@@ -2360,7 +2360,7 @@ impl VmAddressRegion {
 
     fn for_each_mapping(&self, f: &mut impl FnMut(&Arc<VmMapping>)) {
         let guard = self.inner.lock();
-        let inner = guard.as_ref().unwrap();
+        let Some(inner) = guard.as_ref() else { return };
         for map in inner.mappings.values() {
             f(map);
         }
@@ -2623,7 +2623,7 @@ impl VmAddressRegion {
     /// Find mapping of vaddr
     pub fn find_mapping(&self, vaddr: usize) -> Option<Arc<VmMapping>> {
         let guard = self.inner.lock();
-        let inner = guard.as_ref().unwrap();
+        let inner = guard.as_ref()?;
         // O(log n) point lookup (replaces the linear scan + move-to-front hit
         // cache that `read_memory` / `write_memory` relied on).
         if let Some(mapping) = Self::mapping_containing(inner, vaddr) {

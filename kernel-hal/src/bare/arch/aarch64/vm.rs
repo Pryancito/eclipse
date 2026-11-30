@@ -215,11 +215,19 @@ hal_fn_impl! {
                 // riscv64, which have always skipped a reload of the root
                 // they hold). This used to flush the whole TLB on every poll
                 // of a user thread, resumed on the core it ran on or not.
-                if TTBR0_EL1.get() as usize & PHYS_ADDR_MASK == vmtoken {
+                let loaded = TTBR0_EL1.get() as usize & PHYS_ADDR_MASK == vmtoken;
+                if loaded && crate::common::ipi::active_vmtoken_noted(vmtoken) {
                     return;
                 }
+                // Loaded but not published is the executor's `switch`
+                // having restored TTBR0 from a parked frame: shootdowns for
+                // this table have skipped this core since, so publish and
+                // fall through to the local flush below (see
+                // `ipi::active_vmtoken_noted`).
                 crate::common::ipi::note_active_vmtoken(vmtoken);
-                TTBR0_EL1.set(vmtoken as _);
+                if !loaded {
+                    TTBR0_EL1.set(vmtoken as _);
+                }
             } else {
                 TTBR1_EL1.set(vmtoken as _);
             }

@@ -33,6 +33,32 @@ struct TimerInner {
     /// its closure per call in the heap until each deadline came, and a
     /// deadline a day away is a day of them.
     pending: Option<kernel_hal::deadline::TimerId>,
+    /// Whether `SIGNALED` should be asserted, as of `generation`.
+    signaled: bool,
+    /// Bumped by every change of `deadline` or `signaled`: by each `set`,
+    /// each `cancel`, and a `touch` that finds the deadline arrived.
+    ///
+    /// The HAL timer is armed and `SIGNALED` changed with the lock let go
+    /// (see `set`), so a change can be overtaken between taking its decision
+    /// and acting on it. Two `zx_timer_set`s at once used to leave the HAL
+    /// timer of the OLDER deadline as the only one armed, the other cancelled
+    /// as displaced, while `deadline` held the newer: a newer deadline earlier
+    /// than the older was never signalled. And a `set` to the past racing a
+    /// `set` to the future could see its `signal_set` undone by the other's
+    /// `signal_clear`, with no deadline left to bring it back. Whoever acts
+    /// on a decision checks the generation it was taken under afterwards; if
+    /// another change came in between, that one wins: see `set_finish` and
+    /// `publish`.
+    generation: u64,
+}
+
+/// What `set` decided under the lock, for the part of it that runs with the
+/// lock let go.
+struct SetTicket {
+    deadline: Duration,
+    generation: u64,
+    already_passed: bool,
+    replaced: Option<kernel_hal::deadline::TimerId>,
 }
 
 /// Slack specifies how much a timer or event is allowed to deviate from its deadline.
@@ -124,55 +150,108 @@ impl Timer {
         // timer anything -- `cancel`, `get_info`, another `set` -- and a HAL
         // that ever calls a deadline back inline are each a CPU that never
         // comes back, and two of those have already been found in this kernel.
-        let (already_passed, replaced) = {
-            let mut inner = self.inner.lock();
-            let replaced = inner.pending.take();
-            let passed = if has_arrived(deadline, timer_now()) {
-                inner.deadline = None;
-                inner.slack = Duration::ZERO;
-                true
-            } else {
-                inner.deadline = Some(deadline);
-                inner.slack = slack;
-                false
-            };
-            (passed, replaced)
-        };
-        if let Some(old) = replaced {
+        let ticket = self.set_begin(deadline, slack);
+        self.set_finish(ticket);
+    }
+
+    /// The half of `set` under the lock: the new deadline, and a generation
+    /// for the rest of it to check it was not overtaken.
+    fn set_begin(&self, deadline: Duration, slack: Duration) -> SetTicket {
+        let mut inner = self.inner.lock();
+        let replaced = inner.pending.take();
+        let already_passed = has_arrived(deadline, timer_now());
+        if already_passed {
+            inner.deadline = None;
+            inner.slack = Duration::ZERO;
+        } else {
+            inner.deadline = Some(deadline);
+            inner.slack = slack;
+        }
+        inner.signaled = already_passed;
+        inner.generation = inner.generation.wrapping_add(1);
+        SetTicket {
+            deadline,
+            generation: inner.generation,
+            already_passed,
+            replaced,
+        }
+    }
+
+    /// The half of `set` with the lock let go. Answers whether the HAL timer
+    /// it armed is the one kept, which it is unless another `set`, a `cancel`
+    /// or the deadline itself got in after `set_begin`.
+    fn set_finish(self: &Arc<Self>, ticket: SetTicket) -> bool {
+        if let Some(old) = ticket.replaced {
             kernel_hal::timer::timer_cancel(old);
         }
-        if already_passed {
-            self.base.signal_set(Signal::SIGNALED);
-            return;
+        if ticket.already_passed {
+            self.publish(ticket.generation, true);
+            return false;
         }
         self.base.signal_clear(Signal::SIGNALED);
         let me = Arc::downgrade(self);
         let id = kernel_hal::timer::timer_set_cancellable(
-            deadline,
+            ticket.deadline,
             Box::new(move |now| me.upgrade().map(|timer| timer.touch(now)).unwrap_or(())),
         );
-        // A `set` that raced this one may have stored its own already: the
-        // later of the two keeps the record, and the other is taken out.
-        // Either callback is harmless if it runs: `touch` asks the deadline.
-        let displaced = core::mem::replace(&mut self.inner.lock().pending, id);
-        if let Some(old) = displaced {
-            kernel_hal::timer::timer_cancel(old);
+        let mut inner = self.inner.lock();
+        if inner.generation == ticket.generation {
+            // Still the latest change, so the clear above stands too.
+            // `set_begin` took `pending` out and nothing else stores it.
+            inner.pending = id;
+            return true;
+        }
+        // Overtaken. The later change armed its own timer if it wanted one,
+        // and this one is for a deadline nobody holds any more: kept, it
+        // would have displaced the later one's, and `touch` at the stale
+        // deadline would not find the live one arrived. The clear above may
+        // also have undone the later change's `signal_set`.
+        let (seen, signaled) = (inner.generation, inner.signaled);
+        drop(inner);
+        if let Some(id) = id {
+            kernel_hal::timer::timer_cancel(id);
+        }
+        self.publish(seen, signaled);
+        false
+    }
+
+    /// Make `SIGNALED` what `inner` said at generation `seen`, and again for
+    /// as long as another change gets in before it is done.
+    ///
+    /// The change is made with the lock let go, so a racing one may make its
+    /// own first and have it overwritten by this stale one. Checking the
+    /// generation afterwards catches that: whoever finds it moved on applies
+    /// the newer state, so the last to act always acts on the latest.
+    fn publish(&self, mut seen: u64, mut signaled: bool) {
+        loop {
+            if signaled {
+                self.base.signal_set(Signal::SIGNALED);
+            } else {
+                self.base.signal_clear(Signal::SIGNALED);
+            }
+            let inner = self.inner.lock();
+            if inner.generation == seen {
+                return;
+            }
+            (seen, signaled) = (inner.generation, inner.signaled);
         }
     }
 
     /// Cancel the pending timer started by `set`.
     pub fn cancel(&self) {
-        let pending = {
+        let (pending, seen) = {
             let mut inner = self.inner.lock();
             inner.deadline = None;
             inner.slack = Duration::ZERO;
-            inner.pending.take()
+            inner.signaled = false;
+            inner.generation = inner.generation.wrapping_add(1);
+            (inner.pending.take(), inner.generation)
         };
         if let Some(old) = pending {
             kernel_hal::timer::timer_cancel(old);
         }
         // Outside the lock, as in `set`.
-        self.base.signal_clear(Signal::SIGNALED);
+        self.publish(seen, false);
     }
 
     /// Return (options, clock_id, deadline, slack) for `ZX_INFO_TIMER`.
@@ -197,15 +276,17 @@ impl Timer {
                 Some(deadline) if has_arrived(deadline, now) => {
                     inner.deadline = None;
                     inner.slack = Duration::ZERO;
-                    true
+                    inner.signaled = true;
+                    inner.generation = inner.generation.wrapping_add(1);
+                    Some(inner.generation)
                 }
-                _ => false,
+                _ => None,
             }
         };
         // Outside the lock, as in `set`: this runs from the HAL's timer
         // callback, and the observers it wakes are waiters on this very timer.
-        if arrived {
-            self.base.signal_set(Signal::SIGNALED);
+        if let Some(seen) = arrived {
+            self.publish(seen, true);
         }
     }
 }
@@ -448,6 +529,62 @@ mod tests {
         timer.cancel();
 
         std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(timer.signal(), Signal::empty());
+    }
+
+    /// Two `zx_timer_set`s at once, the older finishing last. Each wrote its
+    /// deadline under one hold of the lock and stored the HAL timer it armed
+    /// under another, so the older deadline's timer displaced -- cancelled --
+    /// the newer one's while `deadline` held the newer. A newer deadline
+    /// earlier than the older was then signalled only at the older one, or,
+    /// an hour out as here, not at all. The interleaving is driven by hand
+    /// through the two halves of `set`.
+    #[test]
+    fn of_two_racing_sets_the_later_deadline_keeps_its_timer() {
+        let timer = Timer::new();
+        let older = timer.set_begin(timer_now() + Duration::from_secs(3600), Duration::ZERO);
+        let newer = timer.set_begin(timer_now() + Duration::from_millis(20), Duration::ZERO);
+        assert!(
+            timer.set_finish(newer),
+            "the latest set's timer must be kept"
+        );
+        assert!(
+            !timer.set_finish(older),
+            "an overtaken set displaced the latest set's timer"
+        );
+        let (_, _, deadline, _) = timer.get_info();
+        assert!(deadline < (timer_now() + FAR).as_nanos() as u64);
+        wait_signaled(&timer);
+    }
+
+    /// A `set` to the past racing a `set` to the future that it overtook:
+    /// the past one asserted `SIGNALED`, and then the future one, finishing
+    /// last, cleared it -- leaving a timer with no deadline that would never
+    /// be signalled again, though the latest `set` said it already had been.
+    #[test]
+    fn a_set_to_the_past_is_not_undone_by_the_set_it_overtook() {
+        let timer = Timer::new();
+        let future = timer.set_begin(timer_now() + FAR, Duration::ZERO);
+        let past = timer.set_begin(Duration::ZERO, Duration::ZERO);
+        timer.set_finish(past);
+        assert_eq!(timer.signal(), Signal::SIGNALED);
+        timer.set_finish(future);
+        assert_eq!(
+            timer.signal(),
+            Signal::SIGNALED,
+            "the overtaken set cleared the latest set's signal"
+        );
+        assert_eq!(timer.get_info().2, 0, "no deadline is left");
+    }
+
+    /// And the other way round: a `cancel` that overtook a `set` leaves the
+    /// timer quiet, whatever order their signal changes land in.
+    #[test]
+    fn a_cancel_that_overtook_a_set_to_the_past_stands() {
+        let timer = Timer::new();
+        let past = timer.set_begin(Duration::ZERO, Duration::ZERO);
+        timer.cancel();
+        timer.set_finish(past);
         assert_eq!(timer.signal(), Signal::empty());
     }
 }

@@ -59,7 +59,7 @@ pub(super) fn zx(e: ZxError) -> isize {
 /// other end, kept by the test.
 pub(super) fn a_channel(proc: &Arc<Process>, rights: Rights) -> (u32, Arc<Channel>) {
     let (ours, theirs) = Channel::create();
-    (proc.add_handle(Handle::new(ours, rights)), theirs)
+    (proc.add_handle(Handle::new(ours, rights)).unwrap(), theirs)
 }
 
 pub(super) fn ptr<T>(x: &mut T) -> usize {
@@ -96,6 +96,40 @@ fn only_the_device_disk_and_network_calls_are_the_administrators() {
     ] {
         assert!(!gateway_call_is_admins(num), "{:#x} is everyone's", num);
     }
+}
+
+#[test]
+fn a_redirect_needs_no_new_privs_or_cap_sys_admin() {
+    // The redirect survives execve: without this, a process could redirect
+    // itself, exec a setuid-root binary and have its own other end answer
+    // (and write the memory of) a program running as root.
+    let proc = an_unprivileged_process();
+    let (_, free) = kept_and_redirectable();
+    let mut mask = mask_of(&[free]);
+    let (value, _server) = a_channel(&proc, Rights::DEFAULT_CHANNEL);
+    assert_eq!(
+        call(
+            &proc,
+            ECLIPSE_REDIRECT_SYSCALLS,
+            [value as usize, ptr(&mut mask), 0, 0, 0, 0]
+        ),
+        zx(ZxError::ACCESS_DENIED)
+    );
+    assert!(proc.linux().syscall_redirect().get().is_none());
+    assert!(
+        proc.get_object::<Channel>(value).is_ok(),
+        "the handle stays"
+    );
+    // `prctl(PR_SET_NO_NEW_PRIVS)` first, as a seccomp filter needs.
+    proc.linux().set_no_new_privs();
+    assert_eq!(
+        call(
+            &proc,
+            ECLIPSE_REDIRECT_SYSCALLS,
+            [value as usize, ptr(&mut mask), 0, 0, 0, 0]
+        ),
+        0
+    );
 }
 
 #[test]
@@ -502,7 +536,9 @@ fn the_client_of_a_redirect_is_the_one_whose_channel_peer_the_server_holds() {
     let (_, free) = kept_and_redirectable();
     let mut mask = mask_of(&[free]);
     let (client_end, server_end) = Channel::create();
-    let value = client.add_handle(Handle::new(client_end, Rights::DEFAULT_CHANNEL));
+    let value = client
+        .add_handle(Handle::new(client_end, Rights::DEFAULT_CHANNEL))
+        .unwrap();
     assert_eq!(
         call(
             &client,
@@ -511,9 +547,13 @@ fn the_client_of_a_redirect_is_the_one_whose_channel_peer_the_server_holds() {
         ),
         0
     );
-    let served = server.add_handle(Handle::new(server_end.clone(), Rights::DEFAULT_CHANNEL));
+    let served = server
+        .add_handle(Handle::new(server_end.clone(), Rights::DEFAULT_CHANNEL))
+        .unwrap();
     // The server's handle needs READ and WRITE.
-    let weak = server.add_handle(Handle::new(server_end, Rights::READ));
+    let weak = server
+        .add_handle(Handle::new(server_end, Rights::READ))
+        .unwrap();
     let mut buf = [0u8; 8];
     assert_eq!(
         call(

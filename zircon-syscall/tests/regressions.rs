@@ -75,7 +75,8 @@ fn call_etc_rejects_oversized_message() {
         let (a, b) = Channel::create();
         let h = ct
             .proc()
-            .add_handle(Handle::new(a, Rights::DEFAULT_CHANNEL));
+            .add_handle(Handle::new(a, Rights::DEFAULT_CHANNEL))
+            .unwrap();
         unsafe {
             (base as *mut ChannelCallArgs).write(ChannelCallArgs {
                 wr_bytes: base + 4096,
@@ -110,10 +111,12 @@ fn call_etc_closes_moved_handle_on_wrong_type() {
         let (a, _b) = Channel::create();
         let h = ct
             .proc()
-            .add_handle(Handle::new(a, Rights::DEFAULT_CHANNEL));
+            .add_handle(Handle::new(a, Rights::DEFAULT_CHANNEL))
+            .unwrap();
         let event = ct
             .proc()
-            .add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT));
+            .add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT))
+            .unwrap();
         unsafe {
             (base as *mut ChannelCallArgs).write(ChannelCallArgs {
                 wr_bytes: base + 4096,
@@ -163,14 +166,17 @@ fn unrelated_system_resource_cannot_authorize_vmex() {
         let out = base + 64;
         unsafe { (out as *mut u32).write(0xdead_beef) };
         let system = |name: &str, base: usize| {
-            ct.proc().add_handle(Handle::new(
-                Resource::create(name, ResourceKind::SYSTEM, base, 1, ResourceFlags::empty()),
-                Rights::DEFAULT_RESOURCE,
-            ))
+            ct.proc()
+                .add_handle(Handle::new(
+                    Resource::create(name, ResourceKind::SYSTEM, base, 1, ResourceFlags::empty()),
+                    Rights::DEFAULT_RESOURCE,
+                ))
+                .unwrap()
         };
         let vmo = ct
             .proc()
-            .add_handle(Handle::new(VmObject::new_paged(1), Rights::DEFAULT_VMO));
+            .add_handle(Handle::new(VmObject::new_paged(1), Rights::DEFAULT_VMO))
+            .unwrap();
         let debuglog = system("debuglog", 12);
         let sc = Syscall {
             thread: &ct,
@@ -221,12 +227,14 @@ fn call_limits_apply_to_both_abis_and_iovecs() {
                 let (a, b) = Channel::create();
                 let channel = ct
                     .proc()
-                    .add_handle(Handle::new(a, Rights::DEFAULT_CHANNEL));
+                    .add_handle(Handle::new(a, Rights::DEFAULT_CHANNEL))
+                    .unwrap();
                 let mut moved = Vec::new();
                 for i in 0..handles as usize {
                     let h = ct
                         .proc()
-                        .add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT));
+                        .add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT))
+                        .unwrap();
                     moved.push(h);
                     unsafe {
                         if syscall == 4 {
@@ -295,16 +303,20 @@ fn failure_consumes_all_moves_but_preserves_duplicates() {
         let (a, b) = Channel::create();
         let channel = ct
             .proc()
-            .add_handle(Handle::new(a, Rights::DEFAULT_CHANNEL));
+            .add_handle(Handle::new(a, Rights::DEFAULT_CHANNEL))
+            .unwrap();
         let moved = ct
             .proc()
-            .add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT));
+            .add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT))
+            .unwrap();
         let duplicate = ct
             .proc()
-            .add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT));
+            .add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT))
+            .unwrap();
         let later_move = ct
             .proc()
-            .add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT));
+            .add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT))
+            .unwrap();
         unsafe {
             (base as *mut ChannelCallArgs).write(ChannelCallArgs {
                 wr_bytes: base + 4096,
@@ -350,7 +362,8 @@ fn info_versions_preserve_short_buffer_counts_and_boundaries() {
         let base = map_user_memory(&ct);
         let vmo = ct
             .proc()
-            .add_handle(Handle::new(VmObject::new_paged(1), Rights::DEFAULT_VMO));
+            .add_handle(Handle::new(VmObject::new_paged(1), Rights::DEFAULT_VMO))
+            .unwrap();
         let sc = Syscall {
             thread: &ct,
             thread_fn: finish_thread,
@@ -405,10 +418,13 @@ fn stream_writev_answers_what_it_wrote_when_the_vmo_fills_mid_vector() {
         let base = map_user_memory(&ct);
         let vmo = VmObject::new_paged(1);
         vmo.set_content_size(0).unwrap();
-        let stream = ct.proc().add_handle(Handle::new(
-            Stream::create(vmo.clone(), 0, StreamOptions::MODE_WRITE.bits()),
-            Rights::DEFAULT_STREAM | Rights::WRITE,
-        ));
+        let stream = ct
+            .proc()
+            .add_handle(Handle::new(
+                Stream::create(vmo.clone(), 0, StreamOptions::MODE_WRITE.bits()),
+                Rights::DEFAULT_STREAM | Rights::WRITE,
+            ))
+            .unwrap();
         let (a, b, c) = (base + 8192, base + 12288, base + 16384);
         unsafe {
             core::ptr::write_bytes(a as *mut u8, b'a', 3000);
@@ -469,10 +485,13 @@ fn stream_readv_at_from_the_top_of_the_address_space_reads_nothing() {
         let base = map_user_memory(&ct);
         let vmo = VmObject::new_paged(1);
         vmo.write(0, &[b'x'; 64]).unwrap();
-        let stream = ct.proc().add_handle(Handle::new(
-            Stream::create(vmo, 0, StreamOptions::MODE_READ.bits()),
-            Rights::DEFAULT_STREAM | Rights::READ,
-        ));
+        let stream = ct
+            .proc()
+            .add_handle(Handle::new(
+                Stream::create(vmo, 0, StreamOptions::MODE_READ.bits()),
+                Rights::DEFAULT_STREAM | Rights::READ,
+            ))
+            .unwrap();
         let (a, b) = (base + 8192, base + 12288);
         unsafe {
             core::ptr::write_bytes(a as *mut u8, 0, 8);
@@ -509,7 +528,8 @@ fn stream_create_rights_follow_the_mode_bits_and_no_mode_is_a_stream_too() {
         let out = base + 64;
         let vmo = ct
             .proc()
-            .add_handle(Handle::new(VmObject::new_paged(1), Rights::DEFAULT_VMO));
+            .add_handle(Handle::new(VmObject::new_paged(1), Rights::DEFAULT_VMO))
+            .unwrap();
         let sc = Syscall {
             thread: &ct,
             thread_fn: finish_thread,
@@ -593,7 +613,8 @@ fn a_cache_operation_visits_only_the_committed_pages() {
         object.commit(PAGES / 2 * PAGE_SIZE, PAGE_SIZE).unwrap();
         let vmo = ct
             .proc()
-            .add_handle(Handle::new(object, Rights::DEFAULT_VMO));
+            .add_handle(Handle::new(object, Rights::DEFAULT_VMO))
+            .unwrap();
         const CACHE_CLEAN_INVALIDATE: u32 = 9;
         let since = std::time::Instant::now();
         for _ in 0..4 {
@@ -633,7 +654,8 @@ fn syscalls_that_used_to_panic_or_answer_ok_for_nothing_answer_errors() {
         };
         let vmo = ct
             .proc()
-            .add_handle(Handle::new(VmObject::new_paged(2), Rights::DEFAULT_VMO));
+            .add_handle(Handle::new(VmObject::new_paged(2), Rights::DEFAULT_VMO))
+            .unwrap();
         const CACHE_SYNC: u32 = 6;
         const CACHE_INVALIDATE: u32 = 7;
         const LOCK: u32 = 3;
@@ -656,10 +678,12 @@ fn syscalls_that_used_to_panic_or_answer_ok_for_nothing_answer_errors() {
 
         let job = ct
             .proc()
-            .add_handle(Handle::new(Job::root(), Rights::DEFAULT_JOB));
+            .add_handle(Handle::new(Job::root(), Rights::DEFAULT_JOB))
+            .unwrap();
         let process = ct
             .proc()
-            .add_handle(Handle::new(ct.proc().clone(), Rights::DEFAULT_PROCESS));
+            .add_handle(Handle::new(ct.proc().clone(), Rights::DEFAULT_PROCESS))
+            .unwrap();
         assert_eq!(
             sc.sys_job_set_critical(job, 2, process),
             Err(ZxError::INVALID_ARGS)
@@ -668,7 +692,8 @@ fn syscalls_that_used_to_panic_or_answer_ok_for_nothing_answer_errors() {
         let other = Thread::create(ct.proc(), "never-started").unwrap();
         let thread = ct
             .proc()
-            .add_handle(Handle::new(other.clone(), Rights::DEFAULT_THREAD));
+            .add_handle(Handle::new(other.clone(), Rights::DEFAULT_THREAD))
+            .unwrap();
         assert_eq!(
             sc.sys_thread_read_state(thread, 0, base.into(), usize::MAX / 2),
             Err(ZxError::BAD_STATE),
@@ -689,7 +714,10 @@ fn syscalls_that_used_to_panic_or_answer_ok_for_nothing_answer_errors() {
             sc.sys_task_suspend_token(0x7777_7777, token.into()),
             Err(ZxError::BAD_HANDLE)
         );
-        let read_only = ct.proc().add_handle(Handle::new(other, Rights::READ));
+        let read_only = ct
+            .proc()
+            .add_handle(Handle::new(other, Rights::READ))
+            .unwrap();
         assert_eq!(
             sc.sys_task_suspend_token(read_only, token.into()),
             Err(ZxError::ACCESS_DENIED)
@@ -778,10 +806,13 @@ fn futex_words_are_validated_and_iommu_create_refuses_other_types() {
         assert_eq!(requeue(base, base), Err(ZxError::INVALID_ARGS));
         requeue(base, base + 4).unwrap();
 
-        let root = ct.proc().add_handle(Handle::new(
-            Resource::create("root", ResourceKind::ROOT, 0, 0, ResourceFlags::empty()),
-            Rights::DEFAULT_RESOURCE,
-        ));
+        let root = ct
+            .proc()
+            .add_handle(Handle::new(
+                Resource::create("root", ResourceKind::ROOT, 0, 0, ResourceFlags::empty()),
+                Rights::DEFAULT_RESOURCE,
+            ))
+            .unwrap();
         let out = base + 64;
         assert_eq!(
             sc.sys_iommu_create(root, 1, base.into(), 1, out.into()),
@@ -889,10 +920,12 @@ fn a_bad_out_pointer_leaves_no_handle_behind() {
         assert!(!installed(next));
 
         // vmar_allocate looks at both out pointers before allocating.
-        let vmar = proc.add_handle(Handle::new(
-            proc.vmar(),
-            Rights::DEFAULT_VMAR | Rights::READ | Rights::WRITE,
-        ));
+        let vmar = proc
+            .add_handle(Handle::new(
+                proc.vmar(),
+                Rights::DEFAULT_VMAR | Rights::READ | Rights::WRITE,
+            ))
+            .unwrap();
         // The duplicate and the replace above took a value each before being
         // closed again, so the next value is whatever the table says now.
         let next = vmar + 4;
@@ -945,7 +978,9 @@ fn job_set_policy_reads_v2_entries_at_their_own_size() {
         };
         let proc = ct.proc();
         let job = Job::root().create_child().unwrap();
-        let handle = proc.add_handle(Handle::new(job.clone(), Rights::DEFAULT_JOB));
+        let handle = proc
+            .add_handle(Handle::new(job.clone(), Rights::DEFAULT_JOB))
+            .unwrap();
         const JOB_POL_BASIC_V2: u32 = 0x0100_0000;
         const JOB_POL_RELATIVE: u32 = 0;
         const NEW_VMO: u32 = 4;
@@ -985,7 +1020,9 @@ fn job_set_policy_reads_v2_entries_at_their_own_size() {
         );
         // A flags word that is neither override value is refused.
         let other = Job::root().create_child().unwrap();
-        let other_handle = proc.add_handle(Handle::new(other.clone(), Rights::DEFAULT_JOB));
+        let other_handle = proc
+            .add_handle(Handle::new(other.clone(), Rights::DEFAULT_JOB))
+            .unwrap();
         write(&[NEW_VMO, DENY, 2]);
         assert_eq!(
             sc.sys_job_set_policy(other_handle, JOB_POL_RELATIVE, JOB_POL_BASIC_V2, base, 1),
@@ -1010,18 +1047,24 @@ fn task_kill_says_why_it_refused() {
         // A job with every right but DESTROY is the right kind of object and
         // not enough rights to it.
         let job = Job::root().create_child().unwrap();
-        let read_only = proc.add_handle(Handle::new(
-            job.clone(),
-            Rights::DEFAULT_JOB & !Rights::DESTROY,
-        ));
+        let read_only = proc
+            .add_handle(Handle::new(
+                job.clone(),
+                Rights::DEFAULT_JOB & !Rights::DESTROY,
+            ))
+            .unwrap();
         assert_eq!(sc.sys_task_kill(read_only), Err(ZxError::ACCESS_DENIED));
         // A killed job refuses children; a refused kill kills nothing.
         assert!(job.create_child().is_ok());
         // An event with the DESTROY right is the wrong kind of object.
-        let event = proc.add_handle(Handle::new(Event::new(), Rights::DESTROY));
+        let event = proc
+            .add_handle(Handle::new(Event::new(), Rights::DESTROY))
+            .unwrap();
         assert_eq!(sc.sys_task_kill(event), Err(ZxError::WRONG_TYPE));
         // And with the right, the job dies.
-        let full = proc.add_handle(Handle::new(job.clone(), Rights::DEFAULT_JOB));
+        let full = proc
+            .add_handle(Handle::new(job.clone(), Rights::DEFAULT_JOB))
+            .unwrap();
         assert_eq!(sc.sys_task_kill(full), Ok(()));
         assert_eq!(job.create_child().err(), Some(ZxError::BAD_STATE));
         Box::pin(async move { drop(ct) })
@@ -1046,7 +1089,9 @@ fn process_read_memory_reads_past_one_kernel_buffer_in_order() {
         for i in 0..len {
             unsafe { ((src + i) as *mut u8).write((i % 251) as u8) };
         }
-        let handle = proc.add_handle(Handle::new(proc.clone(), Rights::DEFAULT_PROCESS));
+        let handle = proc
+            .add_handle(Handle::new(proc.clone(), Rights::DEFAULT_PROCESS))
+            .unwrap();
         // `actual` lives in the destination window's last word; the read is
         // one word shorter so the two never overlap.
         let actual = dst + len - 8;
@@ -1156,7 +1201,9 @@ fn handle_errors_are_not_masked_by_bad_options_or_args() {
         let proc = ct.proc();
         let bad = 0x7777_7777u32;
         let null = 0usize;
-        let event = proc.add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT));
+        let event = proc
+            .add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT))
+            .unwrap();
 
         // exception_channel: wrong type before options/rights.
         assert_eq!(
@@ -1229,7 +1276,9 @@ fn handle_errors_are_not_masked_by_bad_options_or_args() {
         // for a valid mask.
         let (a, b) = EventPair::create();
         drop(b);
-        let pair = proc.add_handle(Handle::new(a, Rights::DEFAULT_EVENTPAIR));
+        let pair = proc
+            .add_handle(Handle::new(a, Rights::DEFAULT_EVENTPAIR))
+            .unwrap();
         assert_eq!(
             sc.sys_object_signal_peer(pair, !0, !0),
             Err(ZxError::INVALID_ARGS)
@@ -1263,14 +1312,19 @@ fn futex_wait_refuses_the_owners_zircon_refuses() {
         unsafe { (base as *mut i32).write(42) };
         let event = ct
             .proc()
-            .add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT));
-        let unstarted = ct.proc().add_handle(Handle::new(
-            Thread::create(ct.proc(), "unstarted").unwrap(),
-            Rights::DEFAULT_THREAD,
-        ));
+            .add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT))
+            .unwrap();
+        let unstarted = ct
+            .proc()
+            .add_handle(Handle::new(
+                Thread::create(ct.proc(), "unstarted").unwrap(),
+                Rights::DEFAULT_THREAD,
+            ))
+            .unwrap();
         let myself = ct
             .proc()
-            .add_handle(Handle::new(ct.inner(), Rights::DEFAULT_THREAD));
+            .add_handle(Handle::new(ct.inner(), Rights::DEFAULT_THREAD))
+            .unwrap();
         // `Thread::start` only marks the thread `Running` and spawns its
         // future, so reading the state straight after it gives `Running`,
         // measured: the executor turns it into `Dead` a few milliseconds
@@ -1291,7 +1345,8 @@ fn futex_wait_refuses_the_owners_zircon_refuses() {
         );
         let departed = ct
             .proc()
-            .add_handle(Handle::new(departed_thread, Rights::DEFAULT_THREAD));
+            .add_handle(Handle::new(departed_thread, Rights::DEFAULT_THREAD))
+            .unwrap();
         let mut sc = Syscall {
             thread: &ct,
             thread_fn: finish_thread,
@@ -1368,10 +1423,12 @@ fn a_handle_without_the_duplicate_right_is_not_duplicated() {
         let read_out = || unsafe { (out as *const u32).read() };
         let fixed_event = Event::new();
         let fixed_koid = fixed_event.id();
-        let fixed = proc.add_handle(Handle::new(
-            fixed_event,
-            Rights::DEFAULT_EVENT - Rights::DUPLICATE,
-        ));
+        let fixed = proc
+            .add_handle(Handle::new(
+                fixed_event,
+                Rights::DEFAULT_EVENT - Rights::DUPLICATE,
+            ))
+            .unwrap();
         let count = || proc.count_handles_to(fixed_koid);
         let handles = count();
         unsafe { (out as *mut u32).write(0xdead_beef) };
@@ -1386,10 +1443,12 @@ fn a_handle_without_the_duplicate_right_is_not_duplicated() {
         // With the right, asking for one the source does not have.
         let dupable_event = Event::new();
         let dupable_koid = dupable_event.id();
-        let dupable = proc.add_handle(Handle::new(
-            dupable_event,
-            Rights::DUPLICATE | Rights::TRANSFER | Rights::WAIT,
-        ));
+        let dupable = proc
+            .add_handle(Handle::new(
+                dupable_event,
+                Rights::DUPLICATE | Rights::TRANSFER | Rights::WAIT,
+            ))
+            .unwrap();
         let count = || proc.count_handles_to(dupable_koid);
         let handles = count();
         assert_eq!(

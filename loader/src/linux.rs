@@ -1077,16 +1077,16 @@ fn eclipse_gateway_call(proc: &Arc<Process>, num: u32, args: &[usize; 6]) -> isi
                 holder.duplicate()
             };
             match handle {
-                Ok(handle) => {
-                    let value = proc.add_handle(handle);
-                    match out.write(value) {
+                Ok(handle) => match proc.add_handle(handle) {
+                    Ok(value) => match out.write(value) {
                         Ok(()) => 0,
                         Err(_) => {
                             let _ = proc.remove_handle(value);
                             status(ZxError::INVALID_ARGS)
                         }
-                    }
-                }
+                    },
+                    Err(e) => status(e),
+                },
                 Err(e) => status(e),
             }
         }
@@ -1105,6 +1105,18 @@ fn eclipse_gateway_call(proc: &Arc<Process>, num: u32, args: &[usize; 6]) -> isi
             });
             if kept {
                 return status(ZxError::INVALID_ARGS);
+            }
+            // `seccomp(SECCOMP_SET_MODE_FILTER)`'s rule, and for the same
+            // reason: the redirect is inherited by fork and kept across
+            // execve, so a process could set one up, exec a setuid binary and
+            // have whoever holds the other end answer -- and, through
+            // `ECLIPSE_REDIRECT_MEMORY`, write -- the syscalls of a program
+            // now running as root. With `no_new_privs` the exec cannot raise
+            // anything; without it, only the administrator may redirect.
+            if !proc.linux().no_new_privs()
+                && !proc.linux().capable(linux_object::process::CAP_SYS_ADMIN)
+            {
+                return status(ZxError::ACCESS_DENIED);
             }
             let value = args[0] as u32;
             let channel = match proc.get_object_with_rights::<zircon_object::ipc::Channel>(
