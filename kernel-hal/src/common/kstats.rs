@@ -2308,15 +2308,26 @@ mod tests {
         // the nap counted and its nanoseconds dropped, a core that sleeps all
         // day reports a thousand naps and no idle time at all, which reads as
         // a core that is pegged.
-        let ns_all = |s: &KStats| -> u64 { s.idle_percpu.iter().map(|(_, _, ns)| *ns).sum() };
-        let before = snapshot();
+        //
+        // Read slot by slot, not summed: a sum over every CPU passes a nap
+        // credited to the wrong core just as well.
+        let _g = SERIAL.lock();
+        let Some(me) = current_slot() else {
+            return;
+        };
+        let ns = || -> Vec<u64> { IDLE_NS_PERCPU.iter().map(|c| c.load(Relaxed)).collect() };
+        let before = ns();
         note_idle(7_000_000);
-        let after = snapshot();
-        assert!(
-            ns_all(&after) >= ns_all(&before) + 7_000_000,
+        let after = ns();
+        assert_eq!(
+            after[me],
+            before[me] + 7_000_000,
             "la siesta no sumo al tiempo de su cpu"
         );
-        assert!(ns_all(&after) <= after.idle_ns);
+        for cpu in (0..MAX_CORE_NUM).filter(|&c| c != me) {
+            assert_eq!(after[cpu], before[cpu], "la siesta sumo a la cpu {}", cpu);
+        }
+        assert!(after.iter().sum::<u64>() <= snapshot().idle_ns);
     }
 
     #[test]
