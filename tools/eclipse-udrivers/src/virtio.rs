@@ -430,8 +430,12 @@ mod tests {
         assert_eq!(rd32(&window, MMIO_STATUS), 3);
         dev.driver_ok();
         assert_eq!(rd32(&window, MMIO_STATUS), 7);
+        // The window is memory, not a device: fill the doorbell first, or a
+        // notify that wrote nothing would read back the zero it started as.
+        let at = MMIO_QUEUE_NOTIFY as usize;
+        window.bytes_mut()[at..at + 4].fill(0xff);
         dev.notify(0);
-        assert_eq!(rd32(&window, MMIO_QUEUE_NOTIFY), 0);
+        assert_eq!(rd32(&window, MMIO_QUEUE_NOTIFY), 0, "queue 0 was rung");
     }
 
     #[test]
