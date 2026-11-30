@@ -498,6 +498,56 @@ fn stream_readv_at_from_the_top_of_the_address_space_reads_nothing() {
     });
 }
 
+/// `zx_stream_create` gives the stream rights by its mode bits and nothing
+/// else: no mode, or append alone, is a stream with the default rights and
+/// neither READ nor WRITE (`StreamTestCase.Create`).
+#[test]
+fn stream_create_rights_follow_the_mode_bits_and_no_mode_is_a_stream_too() {
+    use zircon_object::vm::{Stream, StreamOptions};
+    with_test_thread(|ct| {
+        let base = map_user_memory(&ct);
+        let out = base + 64;
+        let vmo = ct
+            .proc()
+            .add_handle(Handle::new(VmObject::new_paged(1), Rights::DEFAULT_VMO));
+        let sc = Syscall {
+            thread: &ct,
+            thread_fn: finish_thread,
+        };
+        for (mode, want) in [
+            (StreamOptions::empty(), Rights::DEFAULT_STREAM),
+            (StreamOptions::MODE_APPEND, Rights::DEFAULT_STREAM),
+            (
+                StreamOptions::MODE_READ,
+                Rights::DEFAULT_STREAM | Rights::READ,
+            ),
+            (
+                StreamOptions::MODE_WRITE,
+                Rights::DEFAULT_STREAM | Rights::WRITE,
+            ),
+            (
+                StreamOptions::MODE_READ | StreamOptions::MODE_WRITE,
+                Rights::DEFAULT_STREAM | Rights::READ | Rights::WRITE,
+            ),
+        ] {
+            assert_eq!(
+                sc.sys_stream_create(mode.bits(), vmo, 0, out.into()),
+                Ok(()),
+                "{:?}",
+                mode
+            );
+            let handle = unsafe { (out as *const u32).read() };
+            let (_, rights) = ct
+                .proc()
+                .get_object_and_rights::<Stream>(handle)
+                .expect("no stream was installed");
+            assert_eq!(rights, want, "{:?}", mode);
+        }
+        assert!(!Rights::DEFAULT_STREAM.intersects(Rights::READ | Rights::WRITE));
+        Box::pin(async move { drop(ct) })
+    });
+}
+
 /// A cache operation over a VMO of 64 GiB with one page committed is one
 /// page's work, not sixteen million lookups: `VmoTestCase.CacheOpLargeVmo`
 /// ran out of time when every page of the range was looked at in turn.

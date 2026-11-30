@@ -487,36 +487,4 @@ mod read_gather_tests {
         let got = read_gather(parts.into_iter(), |buffer, _| Ok(buffer.len()));
         assert_eq!(got, Err(ZxError::INVALID_ARGS));
     }
-
-    /// Rights follow the mode bits and nothing else: `create(0, ...)` and
-    /// `create(MODE_APPEND, ...)` make a stream with the default rights,
-    /// neither readable nor writable (`StreamTestCase.Create`).
-    #[test]
-    fn stream_rights_follow_the_mode_bits_and_no_mode_is_a_stream_too() {
-        use zircon_object::vm::StreamOptions;
-        let rights_for = |options: StreamOptions| {
-            let mut rights = Rights::DEFAULT_STREAM;
-            if options.contains(StreamOptions::MODE_READ) {
-                rights |= Rights::READ;
-            }
-            if options.contains(StreamOptions::MODE_WRITE) {
-                rights |= Rights::WRITE;
-            }
-            rights
-        };
-        assert_eq!(rights_for(StreamOptions::empty()), Rights::DEFAULT_STREAM);
-        assert_eq!(
-            rights_for(StreamOptions::MODE_APPEND),
-            Rights::DEFAULT_STREAM
-        );
-        assert_eq!(
-            rights_for(StreamOptions::MODE_READ),
-            Rights::DEFAULT_STREAM | Rights::READ
-        );
-        assert_eq!(
-            rights_for(StreamOptions::MODE_READ | StreamOptions::MODE_WRITE),
-            Rights::DEFAULT_STREAM | Rights::READ | Rights::WRITE
-        );
-        assert!(!Rights::DEFAULT_STREAM.intersects(Rights::READ | Rights::WRITE));
-    }
 }
