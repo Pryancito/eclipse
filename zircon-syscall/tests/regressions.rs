@@ -148,33 +148,65 @@ fn call_etc_closes_moved_handle_on_wrong_type() {
         Box::pin(async move { drop(ct) })
     });
 }
+/// `zx_vmo_replace_as_executable` takes a `ZX_RSRC_KIND_SYSTEM` resource whose
+/// base is `ZX_RSRC_SYSTEM_VMEX_BASE` (zircon `vmo.cc`,
+/// `validate_ranged_resource(vmex, ZX_RSRC_KIND_SYSTEM,
+/// ZX_RSRC_SYSTEM_VMEX_BASE, 1)`); any other SYSTEM resource is
+/// `ZX_ERR_OUT_OF_RANGE`. The `out` pointer is in mapped user memory, so
+/// that check is the only one that can refuse the call: with a host stack
+/// address it would fail on `out` alone, whether or not the resource was
+/// checked at all.
 #[test]
 fn unrelated_system_resource_cannot_authorize_vmex() {
     with_test_thread(|ct| {
+        let base = map_user_memory(&ct);
+        let out = base + 64;
+        unsafe { (out as *mut u32).write(0xdead_beef) };
+        let system = |name: &str, base: usize| {
+            ct.proc().add_handle(Handle::new(
+                Resource::create(name, ResourceKind::SYSTEM, base, 1, ResourceFlags::empty()),
+                Rights::DEFAULT_RESOURCE,
+            ))
+        };
         let vmo = ct
             .proc()
             .add_handle(Handle::new(VmObject::new_paged(1), Rights::DEFAULT_VMO));
-        let resource = ct.proc().add_handle(Handle::new(
-            Resource::create(
-                "debuglog",
-                ResourceKind::SYSTEM,
-                12,
-                1,
-                ResourceFlags::empty(),
-            ),
-            Rights::DEFAULT_RESOURCE,
-        ));
-        let mut out = 0u32;
+        let debuglog = system("debuglog", 12);
         let sc = Syscall {
             thread: &ct,
             thread_fn: finish_thread,
         };
-        let result =
-            sc.sys_vmo_replace_as_executable(vmo, resource, (&mut out as *mut u32 as usize).into());
+        assert_eq!(
+            sc.sys_vmo_replace_as_executable(vmo, debuglog, out.into()),
+            Err(ZxError::OUT_OF_RANGE),
+            "the debuglog resource was taken for the VMEX one"
+        );
+        assert_eq!(
+            unsafe { (out as *const u32).read() },
+            0xdead_beef,
+            "a refused call wrote a handle out"
+        );
+        let (_, rights) = ct
+            .proc()
+            .get_object_and_rights::<VmObject>(vmo)
+            .expect("a refused call took the caller's VMO handle away");
+        assert!(!rights.contains(Rights::EXECUTE));
+
+        // And the resource it does take: the same call with VMEX succeeds.
+        let vmex = system("vmex", 1);
+        assert_eq!(
+            sc.sys_vmo_replace_as_executable(vmo, vmex, out.into()),
+            Ok(())
+        );
+        let new = unsafe { (out as *const u32).read() };
+        let (_, rights) = ct
+            .proc()
+            .get_object_and_rights::<VmObject>(new)
+            .expect("the executable handle is not there");
+        assert!(rights.contains(Rights::EXECUTE));
         assert!(
-            result.is_err(),
-            "debuglog resource granted executable handle {:?}",
-            out
+            ct.proc().get_object::<VmObject>(vmo).is_err(),
+            "the replaced handle is still valid"
         );
         Box::pin(async move { drop(ct) })
     });
