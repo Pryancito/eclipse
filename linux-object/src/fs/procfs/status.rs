@@ -103,10 +103,9 @@ pub(super) fn proc_task_status(proc: &Process, thread: Option<&Arc<Thread>>) -> 
         pid, tid, pgid, sid
     );
     if alive {
-        // VmSize = total mapped address space; VmRSS = committed (resident)
-        // bytes, private + shared — the fields `ps`/`top`/OOM-watchers read.
-        // Then the sizes by kind, in `task_mem`'s order; with no swap,
-        // `VmSwap:` is 0.
+        // VmSize = total mapped address space; VmRSS = the pages this process
+        // has mapped -- the fields `ps`/`top`/OOM-watchers read. Then the
+        // sizes by kind, in `task_mem`'s order; with no swap, `VmSwap:` is 0.
         let vmar = proc.vmar();
         let stats = vmar.get_task_stats();
         let vm_size_kb = stats.mapped_bytes() / 1024;
@@ -114,14 +113,21 @@ pub(super) fn proc_task_status(proc: &Process, thread: Option<&Arc<Thread>>) -> 
         // peak ever reading below the live size (it never should): VmPeak is
         // never less than VmSize in Linux.
         let vm_peak_kb = vmar.peak_mapped_bytes().max(stats.mapped_bytes()) / 1024;
-        let vm_rss = stats.private_bytes() + stats.shared_bytes();
+        // VmRSS is Linux's `get_mm_rss(mm)`: the file, anon and shmem page
+        // counters, which move only as page-table entries are installed and
+        // removed. The page table here counts the same way. It used to be a
+        // walk of the committed pages of every object mapped
+        // (`private_bytes + shared_bytes`), which counts a file's pages that
+        // sit in the cache before this process ever touches them: a process
+        // that mapped a big cached library read as having all of it
+        // resident, and two processes sharing a memfd each had the whole of
+        // it.
+        let vm_rss = vmar.resident_bytes() as u64;
         let vm_rss_kb = vm_rss / 1024;
-        // VmHWM = hiwater of the resident size, which the page table counts
-        // page by page as entries come and go (Linux's `hiwater_rss`). VmRSS
-        // is a walk of the committed pages instead, and that can read higher:
-        // a file's pages already in the cache count there before this process
-        // touches them. Linux writes `max(hiwater_rss, rss)` for the same
-        // reason the max is here: VmHWM is never below VmRSS.
+        // VmHWM = hiwater of the resident size (Linux's `hiwater_rss`).
+        // Linux writes `max(hiwater_rss, rss)` because `hiwater_rss` is
+        // brought up to date lazily (`update_hiwater_rss`); the max keeps the
+        // same promise here: VmHWM is never below VmRSS.
         let vm_hwm_kb = (vmar.resident_peak_bytes() as u64).max(vm_rss) / 1024;
         // A dump the heap cannot hold counts as no rows: a `read` of this
         // file must not be a kernel panic (see `proc_pid_maps`).

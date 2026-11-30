@@ -563,11 +563,12 @@ fn proc_task_stat(proc: &Process, thread: Option<&Arc<Thread>>) -> String {
         .try_linux()
         .map(|lp| (lp.start_time_ns() / NS_PER_TICK) as i64)
         .unwrap_or(0);
-    let stats = proc.vmar().get_task_stats();
-    let (vsize, rss) = stat_memory_fields(
-        stats.mapped_bytes(),
-        stats.private_bytes() + stats.shared_bytes(),
-    );
+    // `rss` is the page table's count, as `VmRSS:` is (see `status.rs`):
+    // the committed pages of the objects mapped include cache this process
+    // never touched.
+    let vmar = proc.vmar();
+    let stats = vmar.get_task_stats();
+    let (vsize, rss) = stat_memory_fields(stats.mapped_bytes(), vmar.resident_bytes() as u64);
 
     // Field 39 (processor): the CPU this task last ran on -- the thread's own
     // when one was named, the leader's otherwise.
@@ -675,8 +676,13 @@ fn proc_pid_statm(proc: &Process) -> String {
     let vmar = proc.vmar();
     let stats = vmar.get_task_stats();
     let size = stats.mapped_bytes() / PROC_PAGE_SIZE;
-    let shared = stats.shared_bytes() / PROC_PAGE_SIZE;
-    let resident = stats.private_bytes() / PROC_PAGE_SIZE + shared;
+    // `resident` is `get_mm_rss`, the page table's count, as `VmRSS:` is
+    // (see `status.rs`). The page table does not tell shared pages from
+    // private ones, so `shared` stays the objects' shared pages, held to no
+    // more than what is resident: Linux's `MM_FILEPAGES + MM_SHMEMPAGES` is a
+    // part of the RSS, never more.
+    let resident = vmar.resident_bytes() as u64 / PROC_PAGE_SIZE;
+    let shared = (stats.shared_bytes() / PROC_PAGE_SIZE).min(resident);
     // A dump the heap cannot hold counts as no rows: a `read` of this
     // file must not be a kernel panic (see `proc_pid_maps`).
     let rows = vmar.try_mappings_dump().unwrap_or_default();

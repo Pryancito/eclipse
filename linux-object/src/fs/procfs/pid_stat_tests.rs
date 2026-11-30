@@ -137,8 +137,11 @@ fn vsize_is_in_bytes_and_rss_in_pages_of_what_is_mapped_and_resident() {
     // allowed only to a process holding `CAP_SYS_RAWIO`. The test passed
     // for anyone running it as root and failed in CI with
     // `failed to mmap: ... vaddr=0x0: EPERM`. What it measures is the size
-    // and residency of what is mapped, so where it is mapped is incidental.
-    const AT: usize = 0x1000_0000;
+    // and residency of what is mapped, so where it is mapped is incidental
+    // -- as long as no other test maps there: libos keeps every test's pages
+    // in the one host table, and `rss` is that table's count, so a page
+    // another test left mapped at the same address is not counted again.
+    const AT: usize = 0x3_7b00_0000;
     proc.vmar()
         .map(Some(AT), vmo.clone(), 0, 3 * PAGE_SIZE, flags)
         .unwrap();
@@ -271,7 +274,8 @@ fn a_process_that_exited_is_a_zombie_in_both_files() {
 }
 
 /// `VmSize` and `VmRSS` are in kB, and the resident one counts the shared
-/// pages: `get_mm_rss` is anon + file + shmem. In pages instead of kB
+/// pages: `get_mm_rss` is anon + file + shmem. (`map` maps eagerly, so
+/// all six pages are in the page table.) In pages instead of kB
 /// every process looks four thousand times smaller than it is, and
 /// without the shared half a process that lives on shared memory reports
 /// RSS 0 -- which is what every OOM watcher and `ps --sort=-rss` reads.
@@ -281,8 +285,11 @@ fn the_memory_lines_of_status_are_kilobytes_and_count_the_shared_pages() {
     let vmo = VmObject::new_paged(3);
     vmo.write(0, &[1u8; 3 * PAGE_SIZE]).unwrap();
     let flags = MMUFlags::READ | MMUFlags::WRITE | MMUFlags::USER;
-    // Explicit vaddrs: guest 0 is a host `MAP_FIXED` at 0 under libos.
-    const AT: usize = 0x2000_0000;
+    // Explicit vaddrs: guest 0 is a host `MAP_FIXED` at 0 under libos. And
+    // one no other test uses: libos keeps every test's pages in the one host
+    // table, and `VmRSS:` is that table's count, so a page another test left
+    // mapped at the same address is not counted again here.
+    const AT: usize = 0x3_7a00_0000;
     proc.vmar()
         .map(Some(AT), vmo.clone(), 0, 3 * PAGE_SIZE, flags)
         .unwrap();
