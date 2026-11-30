@@ -1304,11 +1304,18 @@ const BOOT_SETTINGS: [(&str, &str); 3] = [
 /// starts must already see the locale and the timezone in its environment.
 /// What changes is only that the three waits overlap.
 fn apply_boot_settings() {
-    if cmdline_has(SERIAL_SETUP) {
+    apply_boot_settings_from(&BOOT_SETTINGS, &read_cmdline());
+}
+
+/// [`apply_boot_settings`] of `settings`, under the kernel command line
+/// `cmdline`: the whole of it, so that the test that times three slow
+/// settings times exactly what the boot runs and not a copy of its loop.
+fn apply_boot_settings_from(settings: &[(&str, &str)], cmdline: &str) {
+    if cmdline_has_in(cmdline, SERIAL_SETUP) {
         log(&format!(
             "{SERIAL_SETUP}: applying the boot settings one at a time"
         ));
-        for (what, prog) in BOOT_SETTINGS {
+        for &(what, prog) in settings {
             timed(format!("apply {what}"), || {
                 wait_boot_setting(what, prog, spawn_boot_setting(prog))
             });
@@ -1317,7 +1324,7 @@ fn apply_boot_settings() {
     }
     // Fork all three, THEN wait: a loop that waited inside it would be the
     // serial version with extra words.
-    let started: Vec<(&str, &str, Option<std::process::Child>)> = BOOT_SETTINGS
+    let started: Vec<(&str, &str, Option<std::process::Child>)> = settings
         .iter()
         .map(|(what, prog)| (*what, *prog, spawn_boot_setting(prog)))
         .collect();
@@ -3292,17 +3299,11 @@ fn log_tail(path: &str) -> Vec<String> {
 /// back healthy and crashes again hours later is a different question, and the
 /// log file still holds it.
 fn report_log_tail(svc: &mut Service) {
-    if svc.tail_shown {
-        return;
-    }
-    let Some(path) = svc.log.clone() else {
-        return;
-    };
-    let lines = log_tail(&path);
+    let lines = log_tail_to_report(svc);
     if lines.is_empty() {
         return;
     }
-    svc.tail_shown = true;
+    let path = svc.log.as_deref().unwrap_or_default();
     log(&format!(
         "respawn: {} said this before dying ({path}):",
         svc.name
@@ -3310,6 +3311,24 @@ fn report_log_tail(svc: &mut Service) {
     for line in lines {
         log(&format!("  | {line}"));
     }
+}
+
+/// The lines [`report_log_tail`] puts on the console for `svc`: none when it
+/// has had its one echo already, or has no log, or nothing in it yet, and
+/// otherwise its last ones, with `tail_shown` set so it is the only time. Its
+/// own function so that "once" can be asked of what is printed.
+fn log_tail_to_report(svc: &mut Service) -> Vec<String> {
+    if svc.tail_shown {
+        return Vec::new();
+    }
+    let Some(path) = svc.log.as_deref() else {
+        return Vec::new();
+    };
+    let lines = log_tail(path);
+    if !lines.is_empty() {
+        svc.tail_shown = true;
+    }
+    lines
 }
 
 /// Rotate every log the service table names that has outgrown the cap.

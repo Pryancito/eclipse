@@ -55,6 +55,7 @@ mod errno {
     pub const ENOMEM: i32 = 12;
     pub const EOPNOTSUPP: i32 = 95;
     pub const ENETDOWN: i32 = 100;
+    pub const EADDRNOTAVAIL: i32 = 99;
     pub const ENETUNREACH: i32 = 101;
 }
 
@@ -221,16 +222,19 @@ impl Socket for NetlinkSocketState {
     /// RTM_DELADDR per address into a single send. Handling only the first left
     /// the rest in place, which is half of why a stale `0.0.0.0/0` survived a
     /// flush. Walk the batch, advancing by the NLMSG-aligned length.
+    ///
+    /// What is not a message is sent and dropped, and the write still
+    /// answers its whole length: `netlink_sendmsg` does not read the payload,
+    /// and `netlink_rcv_skb` loops only while a header fits and stops without
+    /// a word at a message whose `nlmsg_len` is shorter than its header or
+    /// longer than what is left (`return 0`). Nothing is answered for it, not
+    /// even an `NLMSG_ERROR`.
     fn write(&self, data: &[u8], _sendto_endpoint: Option<Endpoint>) -> SysResult {
-        if data.len() < size_of::<NetlinkMessageHeader>() {
-            return Err(LxError::EINVAL);
-        }
         // Cleared once per `write`, so every message in the batch appends to the
         // same reply stream — as Linux does.
         self.data.lock().clear();
         let whole = data;
         let mut offset = 0usize;
-        let mut handled = 0usize;
         // `saturating_sub`, NOT `-`: NLMSG_ALIGN rounds the offset UP, so a
         // final message whose length is not a multiple of 4 leaves
         // `offset > whole.len()`. Plain subtraction wraps around in `usize` and
@@ -247,17 +251,15 @@ impl Socket for NetlinkSocketState {
             // Safe: the loop condition above guarantees `offset + 16 <= len`.
             let remaining = whole.len() - offset;
             if nlmsg_len < size_of::<NetlinkMessageHeader>() || nlmsg_len > remaining {
-                // A malformed trailer does not invalidate messages already
-                // applied; only a bad FIRST message is an error.
-                if handled == 0 {
-                    return Err(LxError::EINVAL);
-                }
+                // `netlink_rcv_skb`'s `if (nlh->nlmsg_len < NLMSG_HDRLEN ||
+                // skb->len < nlh->nlmsg_len) return 0;`: the rest of the
+                // batch is dropped, what was done before it stays done, and
+                // the write is not an error even when it is the first.
                 break;
             }
             // Shadow `data` so the per-message body below reads exactly one
             // message, unchanged from when it handled the whole buffer.
             let data = &whole[offset..offset + nlmsg_len];
-            handled += 1;
             offset = offset.saturating_add((nlmsg_len + 3) & !3);
 
             #[allow(unsafe_code)]
@@ -657,6 +659,19 @@ impl Socket for NetlinkSocketState {
                                         }
                                     },
                                 }
+                            } else if matches!(
+                                gw_ip,
+                                Some(zcore_drivers::wire::IpAddress::Ipv6(gw)) if gw.is_link_local()
+                            ) {
+                                // An IPv6 gateway on the link names no link:
+                                // every card has an `fe80::/64`. Linux's
+                                // `ip6_validate_gw` skips its route lookup
+                                // for a link-local gateway and then refuses
+                                // with `EINVAL` ("Egress device not
+                                // specified"), whatever addresses the cards
+                                // have.
+                                log::warn!("[netlink] NewRoute: link-local gateway and no RTA_OIF");
+                                errno::EINVAL
                             } else if let Some(gw) = gw_ip {
                                 match iface_de_la_pasarela(&gw) {
                                     // Ninguna interfaz tiene una direccion de la
@@ -685,9 +700,12 @@ impl Socket for NetlinkSocketState {
                             } else {
                                 // Ni dispositivo ni pasarela: no hay por donde
                                 // instalarla. Antes se contestaba OK y la ruta
-                                // no existia.
+                                // no existia. Linux lo dice `ENODEV`:
+                                // `fib_check_nh_nongw` busca la tarjeta del
+                                // `RTA_OIF` que no hay (`inetdev_by_index(net,
+                                // 0)`) con `err = -ENODEV`.
                                 log::warn!("[netlink] NewRoute: neither RTA_OIF nor RTA_GATEWAY");
-                                errno::EINVAL
+                                errno::ENODEV
                             };
                             errno
                         }
@@ -780,6 +798,26 @@ impl Socket for NetlinkSocketState {
                                     );
                                     if skip {
                                         0
+                                    } else if !iface.get_ip_address().contains(&cidr) {
+                                        // `inet_rtm_deladdr` walks the card's
+                                        // `ifa_list` and, when nothing matches
+                                        // the address and its prefix, answers
+                                        // `-EADDRNOTAVAIL` ("ipv4: Address not
+                                        // found"); `inet6_addr_del` does the
+                                        // same. Asked here and not left to the
+                                        // driver, because the drivers answer
+                                        // it differently (`InvalidParam`, or
+                                        // `ip_cfg`'s quiet success), and
+                                        // neither is what `ip addr del` and
+                                        // the DHCP clients that take
+                                        // EADDRNOTAVAIL as "already gone" are
+                                        // told by Linux.
+                                        log::warn!(
+                                            "[netlink] DelAddr {}: not on {}",
+                                            cidr,
+                                            iface.get_ifname()
+                                        );
+                                        errno::EADDRNOTAVAIL
                                     } else {
                                         match iface.remove_ip_address(cidr) {
                                             Err(e) => {
@@ -835,13 +873,12 @@ impl Socket for NetlinkSocketState {
                                         dst_cidr,
                                         oif
                                     );
-                                    if oif != 0 {
-                                        errno::ENODEV
-                                    } else {
-                                        // Lo que Linux contesta cuando la ruta a
-                                        // borrar no existe.
-                                        errno::ESRCH
-                                    }
+                                    // Lo que Linux contesta cuando la ruta a
+                                    // borrar no existe, tambien con un
+                                    // `RTA_OIF` de una tarjeta que no hay:
+                                    // `rtm_to_fib_config` solo lo guarda, y
+                                    // `fib_table_delete` no encuentra nada.
+                                    errno::ESRCH
                                 }
                                 Some(iface) => match iface.del_route(dst_cidr, gw_ip) {
                                     Err(e) => {
@@ -867,6 +904,22 @@ impl Socket for NetlinkSocketState {
                         }
                     };
                     push_ack(&mut buffer, header, reply_pid, errno);
+                }
+                NetlinkMessageType::Noop
+                | NetlinkMessageType::Error
+                | NetlinkMessageType::Done
+                | NetlinkMessageType::Overrun => {
+                    // A control message, not a request: `netlink_rcv_skb`
+                    // (net/netlink/af_netlink.c) does `if (nlh->nlmsg_type <
+                    // NLMSG_MIN_TYPE) goto ack;` with `err = 0`, so it is
+                    // answered only when `NLM_F_ACK` asks, with an ACK of 0.
+                    // Only a type rtnetlink does not know is EOPNOTSUPP.
+                    push_ack(&mut buffer, header, reply_pid, 0);
+                }
+                NetlinkMessageType::Unknown(t) if t < 0x10 => {
+                    // The rest of the types below `NLMSG_MIN_TYPE`, which
+                    // `netlink_rcv_skb` skips the same way.
+                    push_ack(&mut buffer, header, reply_pid, 0);
                 }
                 _ => {
                     // Unknown/unimplemented request: return NLMSG_ERROR with -EOPNOTSUPP.

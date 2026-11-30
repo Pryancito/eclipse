@@ -15,11 +15,15 @@
 //! and the root VMAR of these tests is nowhere near 4 GiB wide in every
 //! configuration.
 //!
-//! The two errnos are part of the contract and not an accident of the code:
+//! The two answers are part of the contract and not an accident of the code:
 //! above the ceiling is `NO_MEMORY` (Linux's `ENOMEM`, which is what a 32-bit
 //! `MAP_FIXED` at `0xffffe000` actually answers) and outside the region or
-//! misaligned stays `INVALID_ARGS` (`EINVAL`). A caller probing for a usable
-//! address has to be able to tell "not here" from "never".
+//! misaligned stays `INVALID_ARGS`, which is `zx_vmar_map`'s answer for both.
+//! That last one is Zircon's and not Linux's: Linux's `__get_unmapped_area`
+//! says `ENOMEM` for a `MAP_FIXED` past `TASK_SIZE` too, and `EINVAL` only
+//! for a misaligned address, so `linux_syscall::vm`'s `sys_mmap` refuses a
+//! placement past the top of the address space itself, with `ENOMEM`,
+//! before it gets here.
 
 use super::*;
 
@@ -161,8 +165,8 @@ fn outside_the_region_and_misaligned_keep_their_own_errno() {
         assert_eq!(
             map_within(&vmar, Some(past_the_region), PAGE_SIZE, overwrite),
             Err(ZxError::INVALID_ARGS),
-            "a placement outside the region came back as ENOMEM, which a \
-             caller reads as 'try elsewhere' (overwrite = {})",
+            "a placement outside the region was not zx_vmar_map's \
+             INVALID_ARGS (overwrite = {})",
             overwrite
         );
         assert_eq!(

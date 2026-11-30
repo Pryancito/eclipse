@@ -402,15 +402,21 @@ fn a_batch_of_deletes_in_one_write_deletes_them_all() {
     assert!(m.card("eth0").told.lock().addresses.is_empty());
 }
 
-/// Deleting an address the card has not is the driver's refusal, said as
-/// an errno and not as a success.
+/// Deleting an address the card has not is refused with `EADDRNOTAVAIL`,
+/// as `inet_rtm_deladdr` (net/ipv4/devinet.c) says when its walk of
+/// `ifa_list` finds nothing ("ipv4: Address not found"), and as
+/// `inet6_addr_del` says for IPv6. It is the `RTNETLINK answers: Cannot
+/// assign requested address` of `ip addr del`, and what NetworkManager,
+/// dhcpcd and `ip addr flush` scripts read as "already gone"; an `EINVAL`
+/// reads to them as a real failure. A card that is not there stays
+/// `ENODEV`.
 #[test]
 fn deleting_an_address_the_card_has_not_is_refused() {
     let _m = a_machine();
     let nl = NetlinkSocketState::default();
     let (body, a) = ifaddr(1, AF_INET, 24, &[10, 9, 9, 9]);
     let del = request(NetlinkMessageType::DelAddr, 0, &body, &a);
-    assert_eq!(acked(&nl, &del), -(errno::EINVAL));
+    assert_eq!(acked(&nl, &del), -(errno::EADDRNOTAVAIL));
     let (body, a) = ifaddr(7, AF_INET, 24, &[10, 9, 9, 9]);
     let del = request(NetlinkMessageType::DelAddr, 0, &body, &a);
     assert_eq!(acked(&nl, &del), -(errno::ENODEV));
@@ -565,10 +571,16 @@ fn a_route_is_added_on_its_card_or_on_the_gateways() {
         .any(|r| r.dst == other));
 }
 
-/// What `fib_frontend.c` refuses: a card that is not there (`ENODEV`), a
-/// gateway of a family no card has (`ENETUNREACH`), a route with neither a card
-/// nor a gateway (`EINVAL`), and a second default route on the link with
-/// `NLM_F_EXCL` (`EEXIST`).
+/// What Linux refuses: a card that is not there (`ENODEV`); an IPv6 gateway
+/// on the link (`fe80::1`) with no card to say which link
+/// (`ip6_validate_gw`'s "Egress device not specified", `EINVAL`); a route
+/// with neither a card nor a gateway (`fib_check_nh_nongw` asks
+/// `inetdev_by_index(net, 0)`, `ENODEV`); a second default route on the link
+/// with `NLM_F_EXCL` (`EEXIST`); and a route to delete that is not there,
+/// on a card that is not there either (`rtm_to_fib_config` only stores the
+/// `RTA_OIF`, and `fib_table_delete` finds nothing: `ESRCH`, "No such
+/// process", which NetworkManager and systemd-networkd read as "already
+/// gone").
 #[test]
 fn the_routes_linux_refuses() {
     let _m = a_machine();
@@ -581,7 +593,7 @@ fn the_routes_linux_refuses() {
         acked(&nl, &on(route_attrs(Some(&dst), None, 9), 0)),
         -(errno::ENODEV)
     );
-    // A gateway of a family no card has an address of.
+    // A gateway on an IPv6 link, and no card to say which link.
     let six = request(
         NetlinkMessageType::NewRoute,
         0,
@@ -592,10 +604,10 @@ fn the_routes_linux_refuses() {
             0,
         ),
     );
-    assert_eq!(acked(&nl, &six), -(errno::ENETUNREACH));
+    assert_eq!(acked(&nl, &six), -(errno::EINVAL));
     assert_eq!(
         acked(&nl, &on(route_attrs(Some(&dst), None, 0), 0)),
-        -(errno::EINVAL)
+        -(errno::ENODEV)
     );
     let excl = NetlinkMessageFlags::EXCL.bits() | NetlinkMessageFlags::CREATE.bits();
     let default = request(
@@ -612,7 +624,7 @@ fn the_routes_linux_refuses() {
         &rtmsg(AF_INET, 24),
         &route_attrs(Some(&dst), None, 9),
     );
-    assert_eq!(acked(&nl, &del), -(errno::ENODEV));
+    assert_eq!(acked(&nl, &del), -(errno::ESRCH));
 }
 
 fn ndmsg(family: u8, ifindex: i32, state: u16) -> Vec<u8> {
@@ -681,25 +693,61 @@ fn a_neighbour_is_added_dumped_and_deleted() {
 }
 
 /// A request the kernel does not know is `EOPNOTSUPP`, said even without
-/// an ACK asked; `NLMSG_NOOP` is one.
+/// an ACK asked: `rtnetlink_rcv_msg` answers it for a type past
+/// `RTM_MAX`. A control message (`NLMSG_NOOP`, `NLMSG_ERROR`,
+/// `NLMSG_DONE`, `NLMSG_OVERRUN`, every type below `NLMSG_MIN_TYPE`) is
+/// not a request at all: `netlink_rcv_skb` (net/netlink/af_netlink.c)
+/// skips it with `err = 0` (`goto ack`), so it is answered only when
+/// `NLM_F_ACK` asks, and then with an ACK of 0.
 #[test]
 fn a_request_it_does_not_know_is_eopnotsupp() {
     let nl = NetlinkSocketState::default();
-    let req = request(NetlinkMessageType::Noop, 0, &[0; 4], &[]);
-    assert_eq!(acked(&nl, &req), -(errno::EOPNOTSUPP));
+    let unknown = request(NetlinkMessageType::from(200u16), 0, &[0; 4], &[]);
+    assert_eq!(acked(&nl, &unknown), -(errno::EOPNOTSUPP));
+    let ack = NetlinkMessageFlags::ACK.bits();
+    for control in [
+        NetlinkMessageType::Noop,
+        NetlinkMessageType::Error,
+        NetlinkMessageType::Done,
+        NetlinkMessageType::Overrun,
+    ] {
+        let quiet = request(control, 0, &[0; 4], &[]);
+        assert!(
+            asked(&nl, &quiet).is_empty(),
+            "{:?} is not answered",
+            control
+        );
+        let asks = request(control, ack, &[0; 4], &[]);
+        assert_eq!(
+            acked(&nl, &asks),
+            0,
+            "{:?} with NLM_F_ACK is acked",
+            control
+        );
+    }
 }
 
 /// A write shorter than a header, or whose first message says it is
-/// longer than the write, is `EINVAL`; a bad message after a good one
-/// ends the batch and keeps what was done.
+/// longer than the write, is sent and dropped: `netlink_sendmsg` does not
+/// read what it carries and answers its length, and `netlink_rcv_skb`
+/// (net/netlink/af_netlink.c) loops only `while (skb->len >=
+/// nlmsg_total_size(0))` and stops without a word at `if (nlh->nlmsg_len <
+/// NLMSG_HDRLEN || skb->len < nlh->nlmsg_len) return 0;`. A bad message
+/// after a good one ends the batch the same way and keeps what was done.
 #[test]
-fn a_write_that_is_not_a_message_is_einval() {
+fn a_write_that_is_not_a_message_is_sent_and_dropped() {
     let _m = a_machine();
     let nl = NetlinkSocketState::default();
-    assert_eq!(Socket::write(&nl, &[0; 8], None), Err(LxError::EINVAL));
+    assert!(
+        asked(&nl, &[0; 8]).is_empty(),
+        "too short: sent, not answered"
+    );
     let mut req = request(NetlinkMessageType::GetLink, 0, &[0; 4], &[]);
     req.set_ext(0, 200u32);
-    assert_eq!(Socket::write(&nl, &req, None), Err(LxError::EINVAL));
+    assert!(asked(&nl, &req).is_empty(), "too long: sent, not answered");
+    let mut req = request(NetlinkMessageType::GetLink, 0, &[0; 4], &[]);
+    req.set_ext(0, 8u32);
+    assert!(asked(&nl, &req).is_empty(), "shorter than its own header");
     let mut batch = request(
         NetlinkMessageType::GetLink,
         NetlinkMessageFlags::DUMP.bits(),

@@ -43,10 +43,11 @@ pub(super) fn echo_reply_ident(message: &[u8]) -> Option<u16> {
         .then(|| u16::from_be_bytes([message[4], message[5]]))
 }
 
-/// ICMP's destination unreachable and time exceeded: the messages about
-/// something that was sent and not delivered.
+/// ICMP's destination unreachable, time exceeded and parameter problem:
+/// the messages about something that was sent and not delivered.
 const UNREACHABLE: u8 = 3;
 const TIME_EXCEEDED: u8 = 11;
+const PARAMETER: u8 = 12;
 
 /// What a program is told when an ICMP message of this type and code
 /// says that something its socket sent was not delivered, and whether
@@ -79,6 +80,12 @@ pub(super) fn undelivered_error(kind: u8, code: u8) -> Option<(LxError, bool)> {
             7 | 10 | 13 | 14 | 15 => (EHOSTUNREACH, true),
             _ => (EHOSTUNREACH, false),
         }),
+        // A header the other end did not understand. Not in
+        // `icmp_err_convert`: `__udp4_lib_err` has `case
+        // ICMP_PARAMETERPROB: err = EPROTO; harderr = 1;`, and `tcp_v4_err`
+        // ends a connect with the same EPROTO, as ICMPv6's parameter
+        // problem does in `super::icmp6::undelivered_error`.
+        (PARAMETER, _) => Some((EPROTO, true)),
         _ => None,
     }
 }
@@ -719,12 +726,18 @@ mod tests {
         // Out of hops, in transit or in pieces.
         assert_eq!(undelivered_error(11, 0), Some((EHOSTUNREACH, false)));
         assert_eq!(undelivered_error(11, 1), Some((EHOSTUNREACH, false)));
+        // A header nobody understood: `__udp4_lib_err`'s
+        // `case ICMP_PARAMETERPROB: err = EPROTO; harderr = 1;`, and
+        // `tcp_v4_err`'s EPROTO, as ICMPv6's parameter problem is.
+        assert_eq!(undelivered_error(12, 0), Some((EPROTO, true)));
+        assert_eq!(undelivered_error(12, 1), Some((EPROTO, true)));
         // An echo, its answer, a redirect: about nothing that was sent.
-        for kind in [0, 5, 8, 12] {
+        for kind in [0, 5, 8] {
             assert_eq!(undelivered_error(kind, 0), None, "type {}", kind);
         }
         assert_eq!(connect_error(&[3, 1]), Some(EHOSTUNREACH));
         assert_eq!(connect_error(&[3, 3]), Some(ECONNREFUSED));
+        assert_eq!(connect_error(&[12, 0]), Some(EPROTO));
         assert_eq!(connect_error(&[]), None);
         assert_eq!(connect_error(&[3, 1, 0]), None);
         assert_eq!(connect_error(&[8, 0]), None);

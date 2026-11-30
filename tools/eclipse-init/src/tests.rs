@@ -95,6 +95,7 @@ fn a_percentage_of_a_boot_that_took_no_time_is_zero_and_not_a_division_by_zero()
 
 #[test]
 fn nothing_is_recorded_once_the_timeline_has_been_rendered() {
+    let _timeline = timeline_test_lock();
     // `start_service` serves both the boot and every crash-restart after
     // it, so a respawn that dies an hour later walks the same gates. Those
     // waits are not boot: recording them would grow the vector for the
@@ -111,6 +112,7 @@ fn nothing_is_recorded_once_the_timeline_has_been_rendered() {
 
 #[test]
 fn a_stretch_is_recorded_at_when_it_started_not_when_it_ended() {
+    let _timeline = timeline_test_lock();
     // The `at` column lines a row up against the stamped console lines
     // above it; a wait charged to the moment it FINISHED points the reader
     // at whatever ran next instead of at the thing that waited.
@@ -169,29 +171,77 @@ fn a_boot_setting_whose_program_is_missing_is_not_fatal() {
     wait_boot_setting("the keyboard layout", "/nonexistent/eclipse-kbd", child);
 }
 
+/// Serializes the tests that write the global boot timeline (`BOOT_STEPS`,
+/// `BOOT_RECORDED`), which the boot settings' `timed` rows land in too: one
+/// that clears the vector and counts what it then recorded must not count a
+/// row another test's `timed` just pushed.
+fn timeline_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static TIMELINE_TESTS: Mutex<()> = Mutex::new(());
+    TIMELINE_TESTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Three boot settings that each take 300 ms: scripts of this test's own,
+/// run as the boot runs the real ones (`<prog> --boot`). `None` on a host
+/// with no `/bin/sh` or `sleep`.
+fn three_slow_settings(tag: &str) -> Option<Vec<(String, String)>> {
+    use std::os::unix::fs::PermissionsExt;
+    if std::process::Command::new("sleep")
+        .arg("0")
+        .status()
+        .is_err()
+    {
+        return None;
+    }
+    let dir = scratch(tag);
+    let settings = (0..3)
+        .map(|i| {
+            let prog = dir.join(format!("setting-{i}"));
+            fs::write(&prog, "#!/bin/sh\nsleep 0.3\n").unwrap();
+            fs::set_permissions(&prog, fs::Permissions::from_mode(0o755)).unwrap();
+            (format!("setting {i}"), prog.to_string_lossy().into_owned())
+        })
+        .collect();
+    Some(settings)
+}
+
 #[test]
 fn the_three_boot_settings_really_do_overlap() {
     // The point of the change: three waits that overlap instead of adding
-    // up. Three `sleep`s of 300 ms each take about 300 ms together and about
+    // up. Three settings of 300 ms each take about 300 ms together and about
     // 900 ms one after another, so the distinction is not a matter of
-    // measurement noise. Driven through the same spawn/wait pair the boot
-    // uses, because a test that re-implemented them would pass over a
-    // `apply_boot_settings` that still waited inside its loop.
-    let started = std::time::Instant::now();
-    let kids: Vec<Option<std::process::Child>> = (0..3)
-        .map(|_| std::process::Command::new("sleep").arg("0.3").spawn().ok())
-        .collect();
-    if kids.iter().any(Option::is_none) {
+    // measurement noise. Driven through `apply_boot_settings_from`, the very
+    // function the boot calls with `BOOT_SETTINGS`, because a test that
+    // re-implemented its spawn/wait loop would pass over an
+    // `apply_boot_settings` that still waited inside it.
+    let _timeline = timeline_test_lock();
+    let Some(settings) = three_slow_settings("overlap") else {
         eprintln!("skipping: no `sleep` on this host");
         return;
-    }
-    for kid in kids {
-        wait_boot_setting("a test sleep", "sleep", kid);
-    }
+    };
+    let settings: Vec<(&str, &str)> = settings
+        .iter()
+        .map(|(what, prog)| (what.as_str(), prog.as_str()))
+        .collect();
+    let started = std::time::Instant::now();
+    apply_boot_settings_from(&settings, "LOG=warn:desktop=labwc");
     let waited = started.elapsed();
     assert!(
+        waited >= Duration::from_millis(300),
+        "three 300 ms settings took {waited:?}; they were not waited for"
+    );
+    assert!(
         waited < Duration::from_millis(700),
-        "three 300 ms waits took {waited:?}; they did not overlap"
+        "three 300 ms settings took {waited:?}; they did not overlap"
+    );
+    // And the escape hatch really does put them back one after another.
+    let started = std::time::Instant::now();
+    apply_boot_settings_from(&settings, "LOG=warn:init.serial_setup");
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_millis(900),
+        "under {SERIAL_SETUP} three 300 ms settings took {waited:?}; they overlapped"
     );
 }
 
@@ -3089,6 +3139,11 @@ fn sin_log_no_se_vuelca_nada_ni_se_gasta_el_turno() {
 
 /// Once per service per boot: twenty retries of the same crash would scroll
 /// the console away, which is the very thing giving up on it protects.
+///
+/// Asked of what is printed and not of the sentinel: the test used to clear
+/// `tail_shown` itself between the two calls, so the second could never see
+/// it, and deleting the guard in `report_log_tail` passed. Here nothing
+/// touches the service between the calls, and the second must print nothing.
 #[test]
 fn el_vuelco_se_hace_una_vez_por_servicio() {
     let dir = scratch("logtail-una-vez");
@@ -3096,11 +3151,15 @@ fn el_vuelco_se_hace_una_vez_por_servicio() {
     fs::write(&path, b"el error\n").unwrap();
     let mut svc = respawn_svc("repetidor", "");
     svc.log = Some(path.to_string_lossy().into_owned());
-    report_log_tail(&mut svc);
+    assert_eq!(log_tail_to_report(&mut svc), vec!["el error"]);
     assert!(svc.tail_shown);
-    svc.tail_shown = false;
-    report_log_tail(&mut svc);
-    assert!(svc.tail_shown, "el centinela no es lo que decide el vuelco");
+    // The same crash again, with more said in the log since.
+    fs::write(&path, b"el error\nel error otra vez\n").unwrap();
+    assert_eq!(
+        log_tail_to_report(&mut svc),
+        Vec::<String>::new(),
+        "el log se volco dos veces para el mismo servicio"
+    );
 }
 
 /// The FIRST crash is what puts the error on screen: at 22 s, not at the

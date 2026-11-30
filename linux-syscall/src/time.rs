@@ -1154,11 +1154,7 @@ impl Syscall<'_> {
                 .get(&id)
                 .filter(|t| t.owner == owner)
                 .ok_or(LxError::EINVAL)?;
-            let remaining = if t.next.is_zero() {
-                Duration::ZERO
-            } else {
-                t.next.checked_sub(now).unwrap_or(Duration::ZERO)
-            };
+            let remaining = wall_timer_remaining(t.next, t.interval, t.notify.signo == 0, now);
             ITimerSpec {
                 interval: TimeSpec::from_duration(t.interval),
                 value: TimeSpec::from_duration(remaining),
@@ -1373,6 +1369,36 @@ fn cpu_timer_target(caller: &Arc<Process>, cpu: CpuClock) -> Option<(Arc<Process
         }
     };
     Some((proc, Duration::from_nanos(cpu.kind.value_ns(user, sys))))
+}
+
+/// What `timer_gettime` reports as the time left on a wall-clock timer whose
+/// next expiry is `next` (`ZERO`: disarmed), every `interval`, at `now`, as
+/// `common_timer_get` works it out. A timer that is due and that the wheel
+/// has not fired yet -- here the wheel can be hundreds of ms late -- is
+/// still armed, and reads as 1 ns, "about to expire": only a disarmed timer
+/// reads as zero, so that a program polling `timer_gettime` to see whether
+/// its timer is still armed is not told it is not. The exception is
+/// `SIGEV_NONE` (`sig_none`), whose expiry is never signalled: a one-shot
+/// one "must return 0, when it is expired", and a periodic one is forwarded
+/// (`timer_forward`) to its next period. The CPU-clock timers say the same
+/// in [`cpu_timer_spec`].
+fn wall_timer_remaining(
+    next: Duration,
+    interval: Duration,
+    sig_none: bool,
+    now: Duration,
+) -> Duration {
+    if next.is_zero() {
+        return Duration::ZERO;
+    }
+    if next > now {
+        return next - now;
+    }
+    match (sig_none, interval.is_zero()) {
+        (true, true) => Duration::ZERO,
+        (true, false) => forward_periodic(next, interval, now).0 - now,
+        (false, _) => Duration::from_nanos(1),
+    }
 }
 
 /// A CPU timer as `timer_gettime` reports it with its clock at `now`
@@ -1625,9 +1651,20 @@ fn itimerval_from_slot(slot: &ItimerSlot, now: Duration) -> ITimerVal {
 /// returns. Round the wrong way and a caller is told how long the timer has
 /// been *running* instead of how long it has left, a number that grows as the
 /// deadline gets nearer, and the second copy had nothing asking it anything.
+///
+/// A slot whose deadline has gone by is one the wheel has not fired yet
+/// (firing it moves or clears the deadline), so it is still armed and reads
+/// as 1 µs: `itimer_get_remtime` (kernel/time/itimer.c) does `if
+/// (hrtimer_active(timer)) { if (rem <= 0) rem = NSEC_PER_USEC; }`, and
+/// `alarm(2)` then answers 1, never the 0 of no alarm pending. Linux's CPU
+/// itimers (`get_cpu_itimer`) say one tick for the same case; 1 µs is the
+/// same answer, armed and about to go off, in this kernel that has no tick.
 fn slot_remaining(slot: &ItimerSlot, now: Duration) -> Duration {
     slot.deadline
-        .map(|d| d.saturating_sub(now))
+        .map(|d| match d.checked_sub(now) {
+            Some(left) if !left.is_zero() => left,
+            _ => Duration::from_micros(1),
+        })
         .unwrap_or_default()
 }
 
@@ -2487,13 +2524,22 @@ mod itimer_tests {
     }
 
     #[test]
-    fn expired_deadline_saturates_to_zero() {
+    fn an_expired_deadline_not_yet_fired_reads_as_one_microsecond() {
         let slot = ItimerSlot {
             interval: Duration::ZERO,
             deadline: Some(Duration::from_secs(5)),
             generation: 1,
         };
+        // Past its deadline and not fired yet: still armed, so 1 µs
+        // (`itimer_get_remtime`), not a disarmed timer's zero.
         let v = itimerval_from_slot(&slot, Duration::from_secs(9));
+        assert_eq!((v.value.sec, v.value.usec), (0, 1));
+        // Only a disarmed slot reads as zero.
+        let disarmed = ItimerSlot {
+            deadline: None,
+            ..slot
+        };
+        let v = itimerval_from_slot(&disarmed, Duration::from_secs(9));
         assert_eq!((v.value.sec, v.value.usec), (0, 0));
     }
 

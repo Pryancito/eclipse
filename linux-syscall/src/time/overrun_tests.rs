@@ -83,8 +83,16 @@ fn a_slot_reports_the_time_it_has_left_and_not_the_time_it_has_run() {
     };
     assert_eq!(slot_remaining(&armed, ms(400)), ms(600));
     assert_eq!(slot_remaining(&armed, ms(999)), ms(1));
-    // A deadline already gone by is zero, not a wrapped duration.
-    assert_eq!(slot_remaining(&armed, ms(1_400)), Duration::ZERO);
+    // A deadline already gone by that the wheel has not fired yet is a
+    // timer about to go off, and still armed: `itimer_get_remtime`
+    // (kernel/time/itimer.c) says `if (hrtimer_active(timer)) { if (rem <=
+    // 0) rem = NSEC_PER_USEC; }`, so 1 µs and not zero, and not a wrapped
+    // duration either. Here the wheel can be hundreds of ms late.
+    assert_eq!(slot_remaining(&armed, ms(1_000)), Duration::from_micros(1));
+    assert_eq!(slot_remaining(&armed, ms(1_400)), Duration::from_micros(1));
+    // And `alarm(2)` therefore answers 1 for it (`alarm_setitimer` never
+    // says 0 while an alarm is pending).
+    assert_eq!(alarm_remaining_secs(slot_remaining(&armed, ms(1_400))), 1);
 
     let disarmed = ItimerSlot {
         interval: ms(50),
@@ -267,5 +275,49 @@ fn a_dead_process_alarm_does_not_fire_at_whoever_has_its_pid_now() {
         heir.linux().itimers().lock()[ITIMER_REAL].deadline,
         Some(ms(20_000)),
         "and took the alarm of its own with it"
+    );
+}
+
+/// What `timer_gettime(2)` reports of a wall-clock timer, as
+/// `common_timer_get` (kernel/time/posix-timers.c) works it out: the time
+/// left; a timer that is due and has not fired yet is 1 ns, "about to
+/// expire", and not the zero of a disarmed one, unless it is a one-shot
+/// `SIGEV_NONE` timer, which "must return 0, when it is expired"; and a
+/// disarmed one is zero. The CPU-clock timers already say the same
+/// (`cpu_timer_spec`, `a due timer reads as disarmed`).
+#[test]
+fn a_due_wall_clock_timer_reads_as_about_to_expire() {
+    let one_shot = ms(0);
+    assert_eq!(
+        wall_timer_remaining(ms(1_000), one_shot, false, ms(400)),
+        ms(600)
+    );
+    for now in [ms(1_000), ms(1_400)] {
+        assert_eq!(
+            wall_timer_remaining(ms(1_000), one_shot, false, now),
+            Duration::from_nanos(1),
+            "due at 1000 ms, read at {now:?}"
+        );
+        assert_eq!(
+            wall_timer_remaining(ms(1_000), ms(100), false, now),
+            Duration::from_nanos(1),
+            "periodic, due at 1000 ms, read at {now:?}"
+        );
+        assert_eq!(
+            wall_timer_remaining(ms(1_000), one_shot, true, now),
+            Duration::ZERO,
+            "a SIGEV_NONE one-shot, due at 1000 ms, read at {now:?}"
+        );
+    }
+    // A periodic `SIGEV_NONE` timer is forwarded (`timer_forward`) and
+    // reads as the time to its next period.
+    assert_eq!(
+        wall_timer_remaining(ms(1_000), ms(100), true, ms(1_050)),
+        ms(50)
+    );
+    // Disarmed.
+    assert_eq!(
+        wall_timer_remaining(Duration::ZERO, ms(100), false, ms(400)),
+        Duration::ZERO
     );
 }

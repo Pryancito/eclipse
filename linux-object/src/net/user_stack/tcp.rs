@@ -1911,6 +1911,7 @@ mod tests {
             (WHY_UNREACHABLE, &[3, 0], LxError::ENETUNREACH),
             (WHY_UNREACHABLE, &[3, 3], LxError::ECONNREFUSED),
             (WHY_UNREACHABLE, &[11, 0], LxError::EHOSTUNREACH),
+            (WHY_UNREACHABLE, &[12, 0], LxError::EPROTO),
             (WHY_UNREACHABLE, &[3, 99], LxError::EHOSTUNREACH),
             (WHY_UNREACHABLE, &[8, 0], LxError::ENETUNREACH),
             (WHY_UNREACHABLE, &[3], LxError::ENETUNREACH),
