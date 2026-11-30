@@ -228,6 +228,8 @@ fn map_err(e: BtrfsError) -> FsError {
         BtrfsError::NotEmpty => FsError::DirNotEmpty,
         BtrfsError::NoSpace => FsError::NoDeviceSpace,
         BtrfsError::Invalid => FsError::InvalidParam,
+        // The VFS's `EROFS`.
+        BtrfsError::ReadOnly => FsError::ReadOnly,
     }
 }
 

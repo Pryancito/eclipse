@@ -714,10 +714,11 @@ fn the_top_subvolume_is_its_own_parent() {
 fn a_read_only_mount_changes_no_subvolume() {
     let d = formatted(16);
     let mut fs = CowFs::mount(d, true).unwrap();
-    assert!(matches!(
-        fs.set_subvolume_read_only(FS_TREE, true),
-        Err(Error::Unsupported(_))
-    ));
+    // `EROFS`, as for every other change to a read-only mount.
+    assert_eq!(
+        fs.set_subvolume_read_only(FS_TREE, true).err(),
+        Some(Error::ReadOnly)
+    );
 }
 
 // ---------------------------------------------------------------------------

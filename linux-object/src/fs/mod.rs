@@ -1025,6 +1025,16 @@ fn remount_entry(
         .rev()
         .find(|m| m.target == target)
         .ok_or(LxError::EINVAL)?;
+    // A filesystem opened read-only stays so: `reconfigure_super` fails
+    // rather than say rw over a volume that refuses every write. A
+    // `remount,bind` changes only the mount's flags (`do_reconfigure_mnt`),
+    // which Linux allows, and the filesystem still refuses the write.
+    if entry.state.is_opened_read_only()
+        && flags & mount_state::MS_BIND == 0
+        && !mount_state::flags_read_only(flags, data)
+    {
+        return Err(LxError::EROFS);
+    }
     // `do_remount()` sets the mount's attributes from the flags it was given,
     // so a remount REPLACES the options rather than adding to them -- which is
     // why `mount -o remount` reads the current line out of `/proc/mounts` and

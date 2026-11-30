@@ -1,5 +1,6 @@
 //! Per-mount flags shared between the mount table and mounted filesystems.
 
+use core::sync::atomic::{AtomicBool, Ordering};
 use lock::Mutex;
 
 /// Linux mount(2) flag bits used by Eclipse.
@@ -81,6 +82,14 @@ pub struct MountState {
     /// `nodev` -- it is where the nodes live -- and `/dev/pts` is a plain
     /// directory rather than a mount, so its slaves answer to `/dev`.
     nodev: Mutex<bool>,
+    /// The filesystem under this mount was opened read-only, so a remount
+    /// cannot make it writable: nothing here reopens a volume read-write
+    /// (an EclipseFS or btrfs volume the kernel mounted `ro`, or one whose
+    /// server opened its device read-only). Linux's `reconfigure_super`
+    /// either really makes the superblock writable or fails; a remount that
+    /// answered 0 and changed only the line left `/proc/mounts` saying `rw`
+    /// over a filesystem that refused every write.
+    opened_read_only: AtomicBool,
 }
 
 impl MountState {
@@ -95,7 +104,18 @@ impl MountState {
             nosuid: Mutex::new(flags_nosuid(flags, data)),
             noexec: Mutex::new(flags_noexec(flags, data)),
             nodev: Mutex::new(flags_nodev(flags, data)),
+            opened_read_only: AtomicBool::new(false),
         }
+    }
+
+    /// Records that the filesystem under this mount was opened read-only.
+    pub fn set_opened_read_only(&self) {
+        self.opened_read_only.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a remount to read-write must be refused (`EROFS`).
+    pub fn is_opened_read_only(&self) -> bool {
+        self.opened_read_only.load(Ordering::Relaxed)
     }
 
     pub fn is_read_only(&self) -> bool {

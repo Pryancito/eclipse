@@ -155,11 +155,14 @@ fn mounts_that_cannot_be() {
         EclipseFsV3::mount(copied(&d, 4 * MIB), false).err(),
         Some(Error::Corrupt("filesystem larger than device"))
     );
+    // A change to a read-only mount is `EROFS` (`Error::ReadOnly`), as
+    // Linux's `mnt_want_write` answers; as `Unsupported` it reached the
+    // kernel as `ENOSYS` and FUSE as `EOPNOTSUPP`.
     let mut ro = EclipseFsV3::mount(d, true).unwrap();
-    assert!(matches!(
-        ro.create(ROOT_INO, "x", FileKind::Regular, 0o644, 0),
-        Err(Error::Unsupported(_))
-    ));
+    assert_eq!(
+        ro.create(ROOT_INO, "x", FileKind::Regular, 0o644, 0).err(),
+        Some(Error::ReadOnly)
+    );
     ro.sync().unwrap();
 }
 
