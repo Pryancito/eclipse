@@ -803,9 +803,10 @@ mod tests {
         // FreeBSD SIGUSR2 is 31, still word 0; its SIGRTMIN is 65, word 2.
         let set = sigset_to_freebsd(1 << (12 - 1));
         assert_eq!(set, [1 << (31 - 1), 0, 0, 0]);
-        // Linux SIGRTMIN is 32, which this table has no answer for, so it is
-        // dropped rather than landing on a number that means something else.
-        assert_eq!(sigset_to_freebsd(1 << (32 - 1)), [0; 4]);
+        // Linux SIGRTMIN is 32, which is FreeBSD's SIGRTMIN 65: word 2, bit 0;
+        // and Linux's SIGRTMAX, 64, is FreeBSD's 97, word 3.
+        assert_eq!(sigset_to_freebsd(1 << (32 - 1)), [0, 0, 1, 0]);
+        assert_eq!(sigset_to_freebsd(1 << (64 - 1)), [0, 0, 0, 1]);
     }
 
     #[test]
@@ -821,10 +822,11 @@ mod tests {
     #[test]
     fn an_empty_mask_stays_empty_and_a_full_one_blocks_nothing_twice() {
         assert_eq!(sigset_to_freebsd(0), [0; 4]);
-        // Every Linux signal blocked: of the 64 bits only 1..=31 have a
-        // FreeBSD number at all, minus the two above, and none may collide.
+        // Every Linux signal blocked: of the 64 bits, 1..=31 minus the two
+        // above have a FreeBSD number, and so do the 33 real-time ones
+        // (32..=64 to 65..=97), and none may collide.
         let set = sigset_to_freebsd(u64::MAX);
         let blocked = set.iter().map(|w| w.count_ones()).sum::<u32>();
-        assert_eq!(blocked, 29);
+        assert_eq!(blocked, 29 + 33);
     }
 }

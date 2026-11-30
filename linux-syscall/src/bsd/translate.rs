@@ -514,11 +514,30 @@ pub fn rlimit_to_linux(bsd: usize) -> LxResult<usize> {
 /// meant to reload a configuration killed the daemon; and its `SIGCHLD` is
 /// 20, Linux's `SIGTSTP`.
 ///
-/// Zero (a permission probe) passes as zero. The signals with no Linux peer
-/// (`SIGEMT`, `SIGINFO`, `SIGTHR`, `SIGLIBRT`) are refused; so is a number
-/// above FreeBSD's last, `kill(2)`'s own `EINVAL`.
+/// Zero (a permission probe) passes as zero. The named signals with no
+/// Linux peer (`SIGEMT`, `SIGINFO`, `SIGTHR`, `SIGLIBRT`) are refused.
+///
+/// The real-time signals are counted from each kernel's `SIGRTMIN`:
+/// FreeBSD's is 65 (`sys/sys/signal.h`, up to `SIGRTMAX` 126), Linux's 32
+/// (up to `_NSIG` 64), so FreeBSD 65..=97 is Linux 32..=64. They used to be
+/// `EINVAL` as "past the end", but FreeBSD's `sys_kill` refuses only a
+/// number past `_SIG_MAXSIG` (128): a POSIX-timer or libthr-based program
+/// sending `SIGRTMIN + n` was refused a signal both systems have. A number
+/// FreeBSD takes and Linux has no room for (34..=64, 98..=128) is
+/// `EOPNOTSUPP`, understood and not doable; past 128 it is `kill(2)`'s own
+/// `EINVAL`.
 pub fn signal_to_linux(bsd: usize) -> LxResult<usize> {
+    /// FreeBSD `SIGRTMIN` and `_SIG_MAXSIG`; Linux's kernel `SIGRTMIN` and
+    /// `_NSIG`.
+    const BSD_RTMIN: usize = 65;
+    const BSD_MAXSIG: usize = 128;
+    const LIN_RTMIN: usize = 32;
+    const LIN_NSIG: usize = 64;
     Ok(match bsd {
+        BSD_RTMIN..=BSD_MAXSIG if bsd - BSD_RTMIN + LIN_RTMIN <= LIN_NSIG => {
+            bsd - BSD_RTMIN + LIN_RTMIN
+        }
+        34..=BSD_MAXSIG => return Err(LxError::EOPNOTSUPP),
         0..=6 | 8 | 9 | 11 | 13..=15 | 21 | 22 | 24..=28 => bsd,
         sig::SIGBUS => 7,
         sig::SIGSYS => 31,
@@ -538,9 +557,11 @@ pub fn signal_to_linux(bsd: usize) -> LxResult<usize> {
 /// A Linux signal number in FreeBSD's numbering: the inverse of
 /// [`signal_to_linux`], for what the kernel reports rather than what the
 /// program sends. `None` for the two Linux signals FreeBSD lacks
-/// (`SIGSTKFLT`, `SIGPWR`).
+/// (`SIGSTKFLT`, `SIGPWR`). The real-time ones, 32..=64, are FreeBSD's
+/// 65..=97.
 pub fn signal_from_linux(lin: usize) -> Option<usize> {
     Some(match lin {
+        32..=64 => lin - 32 + 65,
         0..=6 | 8 | 9 | 11 | 13..=15 | 21 | 22 | 24..=28 => lin,
         7 => sig::SIGBUS,
         31 => sig::SIGSYS,
@@ -1225,16 +1246,37 @@ mod number_tests {
     }
 
     #[test]
-    fn a_signal_linux_does_not_have_is_einval_and_so_is_one_past_the_end() {
-        for n in [
-            sig::SIGEMT,
-            sig::SIGINFO,
-            sig::SIGTHR,
-            sig::SIGLIBRT,
-            34,
-            64,
-            128,
-        ] {
+    fn a_named_signal_linux_does_not_have_is_einval() {
+        for n in [sig::SIGEMT, sig::SIGINFO, sig::SIGTHR, sig::SIGLIBRT] {
+            assert_eq!(signal_to_linux(n), Err(LxError::EINVAL), "signal {}", n);
+        }
+    }
+
+    /// FreeBSD's real-time signals are `SIGRTMIN` 65 to `SIGRTMAX` 126, and
+    /// `sys_kill` refuses only a number past `_SIG_MAXSIG` (128). Linux's
+    /// kernel `SIGRTMIN` is 32 and its `SIGRTMAX` 64, so the first 33 of
+    /// FreeBSD's land on Linux's 33 one for one, counted from each side's
+    /// `SIGRTMIN`.
+    #[test]
+    fn a_real_time_signal_lands_on_linuxs_counted_from_sigrtmin() {
+        assert_eq!(signal_to_linux(65), Ok(32));
+        assert_eq!(signal_to_linux(66), Ok(33));
+        assert_eq!(signal_to_linux(65 + 32), Ok(64));
+        for n in 65..=97 {
+            let lin = signal_to_linux(n).unwrap();
+            assert_eq!(signal_from_linux(lin), Some(n), "{} -> {} -> back", n, lin);
+        }
+    }
+
+    /// A number up to `_SIG_MAXSIG` is a signal FreeBSD's `kill` takes, so
+    /// one with no Linux peer is understood and not doable here
+    /// (`EOPNOTSUPP`); only a number past 128 is `kill(2)`'s own `EINVAL`.
+    #[test]
+    fn a_valid_number_without_a_peer_is_eopnotsupp_and_past_128_is_einval() {
+        for n in [34, 64, 98, 126, 127, 128] {
+            assert_eq!(signal_to_linux(n), Err(LxError::EOPNOTSUPP), "signal {}", n);
+        }
+        for n in [129, 1000, usize::MAX] {
             assert_eq!(signal_to_linux(n), Err(LxError::EINVAL), "signal {}", n);
         }
     }
@@ -1247,15 +1289,16 @@ mod wait_status_tests {
 
     #[test]
     fn from_linux_undoes_to_linux_for_every_signal_with_a_peer() {
-        for bsd in 1..=33 {
+        for bsd in 1..=128 {
             if let Ok(lin) = signal_to_linux(bsd) {
                 assert_eq!(signal_from_linux(lin), Some(bsd), "{} -> {} -> ?", bsd, lin);
             }
         }
-        // And the two Linux signals FreeBSD lacks come back as nothing.
+        // And the two Linux signals FreeBSD lacks come back as nothing, as
+        // does a number past Linux's last.
         assert_eq!(signal_from_linux(16), None);
         assert_eq!(signal_from_linux(30), None);
-        assert_eq!(signal_from_linux(32), None);
+        assert_eq!(signal_from_linux(65), None);
     }
 
     #[test]
