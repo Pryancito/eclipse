@@ -793,17 +793,32 @@ impl CurrentThreadExt for CurrentThread {
         // The children this thread forked are told now, if they asked for
         // it, and not only once the whole process has gone.
         crate::process::forget_forking_thread(self.proc(), self.id());
-        // `exit(2)` from the LAST thread of a process is the process's exit,
-        // and its code is the process's code. Publish the hint first: two
-        // concurrent `_exit` calls can both see `thread_count() == 2` and
-        // neither win the `last_thread_of` race, so without the hint
-        // `remove_thread` → `terminate` invents `Exited(0)`.
+        // A group whose threads leave one by one with `exit(2)` ends with
+        // the LEADER's code: `wait_task_zombie` reports `p->exit_code` of the
+        // group leader unless `SIGNAL_GROUP_EXIT` is set, and a non-leader's
+        // `exit(n)` never reaches the parent. So only the leader publishes
+        // its code, and it does so first: two concurrent `_exit` calls can
+        // both see `thread_count() == 2` and neither win the
+        // `last_thread_of` race, so without the hint `remove_thread` →
+        // `terminate` invents `Exited(0)`. Every thread used to publish, and
+        // the last one out won, so a main thread's `pthread_exit` (0)
+        // followed by a worker's `syscall(SYS_exit, 1)` was reported as 1.
         // (`exit_group` sets the status itself, and a status already set is
         // kept, so this changes nothing for the ordinary path.)
-        self.proc().hint_exit_code(exit_code as i64);
+        let leader = self.id() == self.proc().id();
+        if leader {
+            self.proc().hint_exit_code(exit_code as i64);
+        }
         if last_thread_of(self.proc().thread_count()) {
-            self.proc().exit(exit_code as i64);
-        } else if self.id() == self.proc().id() {
+            // The last thread out: the leader itself, or a thread whose
+            // leader left before it with the code on file. A leader that
+            // left any other way (and filed nothing) leaves this thread's.
+            let code = match leader {
+                true => exit_code as i64,
+                false => self.proc().exit_code_hinted().unwrap_or(exit_code as i64),
+            };
+            self.proc().exit(code);
+        } else if leader {
             // The leader, leaving before the rest of its group: it stays a
             // task, a zombie, until they have gone (`exited_leader`).
             let me = self.proc().get_child(self.id()).ok();
