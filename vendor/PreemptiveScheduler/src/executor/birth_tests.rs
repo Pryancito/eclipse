@@ -630,7 +630,13 @@ fn una_reclamacion_devuelta_por_su_dueno_no_dice_nada() {
     let _f = fresh(0);
     let executor = Executor::new(collection());
     assert_eq!(executor.try_claim_resume(2), Ok(()));
+    let slips = resume_claim_slips();
     executor.release_resume(2);
+    assert_eq!(
+        resume_claim_slips(),
+        slips,
+        "its owner's release is no slip"
+    );
     assert_eq!(
         executor.resume_claim.holder(),
         None,
@@ -650,7 +656,9 @@ fn una_reclamacion_devuelta_por_otro_se_delata_y_se_suelta_igual() {
     let _f = fresh(0);
     let executor = Executor::new(collection());
     assert_eq!(executor.try_claim_resume(1), Ok(()));
+    let slips = resume_claim_slips();
     executor.release_resume(5);
+    assert_eq!(resume_claim_slips(), slips + 1, "the slip is reported");
     assert_eq!(
         executor.resume_claim.holder(),
         None,
@@ -670,7 +678,9 @@ fn soltar_una_reclamacion_que_nadie_pidio_tambien_se_delata() {
     let _f = fresh(0);
     let executor = Executor::new(collection());
     assert_eq!(executor.resume_claim.holder(), None);
+    let slips = resume_claim_slips();
     executor.release_resume(0);
+    assert_eq!(resume_claim_slips(), slips + 1, "the slip is reported");
     assert_eq!(executor.resume_claim.holder(), None);
 }
 

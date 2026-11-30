@@ -2217,6 +2217,16 @@ fn stack_pool_push(alloc_base: usize) -> bool {
     false
 }
 
+/// Releases of a resume claim by a CPU that did not hold it
+/// ([`Executor::release_resume`]): each one is a bug in who owns a stack.
+static RESUME_CLAIM_SLIPS: AtomicUsize = AtomicUsize::new(0);
+
+/// How many resume-claim releases were reported as slips since boot. Only
+/// the first 16 are logged; this keeps counting.
+pub fn resume_claim_slips() -> usize {
+    RESUME_CLAIM_SLIPS.load(Ordering::Relaxed)
+}
+
 impl Executor {
     pub fn new(task_collection: Arc<TaskCollection>) -> Pin<Box<Self>> {
         // Reuse a pooled stack if one is available (its hard guards are already
@@ -3082,9 +3092,7 @@ impl Executor {
     /// happens either way (see [`ResumeClaim::release_by`]).
     pub fn release_resume(&self, cpu: usize) {
         if let Err(held) = self.resume_claim.release_by(cpu) {
-            use core::sync::atomic::{AtomicUsize, Ordering};
-            static SLIPS: AtomicUsize = AtomicUsize::new(0);
-            let n = SLIPS.fetch_add(1, Ordering::Relaxed);
+            let n = RESUME_CLAIM_SLIPS.fetch_add(1, Ordering::Relaxed);
             if n < 16 {
                 match held {
                     Some(holder) => error!(
