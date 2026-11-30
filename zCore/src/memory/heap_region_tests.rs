@@ -267,16 +267,23 @@ fn a_registry_that_overflowed_stops_claiming_blocks_are_outside() {
 /// An empty or inverted region is not recorded: it would otherwise take a
 /// slot and push a real region into the overflow count.
 /// The capacity is not a round number picked by feel: a 512 MiB arena
-/// growing to the 2 GiB ceiling in 2 MiB fallback steps is 768 growths,
-/// and if the registry cannot hold them it silently stops answering
-/// `Outside` on the machine that is short of memory. The `const`
-/// assertion beside the growth policy enforces this for the real
-/// constants; this pins the arithmetic so the number cannot be lowered
-/// here without a test saying why.
+/// (`KERNEL_HEAP_SIZE`) growing to the heap's highest ceiling,
+/// `HEAP_MAX_CAP` = 8 GiB (an eighth of RAM, capped there), in 2 MiB
+/// fallback steps (the last of `HEAP_GROW_CHUNKS`) is 3840 growths, and if
+/// the registry cannot hold them it silently stops answering `Outside` on
+/// the machine that is short of memory. The `const` assertion beside the
+/// growth policy enforces this for the real constants; this pins the
+/// arithmetic so the number cannot be lowered here without a test saying
+/// why. It used to work it out for the old flat 2 GiB ceiling (769), which
+/// would have kept passing with `MAX_REGIONS` anywhere from 769 to 3840:
+/// the very regression it is here for. The policy and its constants are
+/// in the bare-metal half of `memory_x86_64.rs`, which the host build of
+/// these tests does not compile, so they are written out here.
 #[test]
 fn the_registry_holds_every_region_the_growth_policy_can_create() {
-    let worst_case = 1 + (2 * 1024 * 1024 * 1024 - 512 * 1024 * 1024) / (2 * 1024 * 1024);
-    assert_eq!(worst_case, 769);
+    const HEAP_MAX_CAP: usize = 8 * 1024 * 1024 * 1024;
+    let worst_case = 1 + (HEAP_MAX_CAP - 512 * 1024 * 1024) / (2 * 1024 * 1024);
+    assert_eq!(worst_case, 3841);
     assert!(
         heap_regions::MAX_REGIONS >= worst_case,
         "{} slots cannot hold {} regions",
