@@ -551,6 +551,21 @@ pub fn note_active_vmtoken(token: usize) {
     note_active_vmtoken_on(crate::cpu::cpu_id() as usize, token)
 }
 
+/// Whether this CPU's published token is `token` already.
+///
+/// The executor's `switch` reloads the root a parked frame was put down with
+/// (CR3 / TTBR0 / satp are part of the saved context) and publishes nothing.
+/// A frame parked mid-poll in a `SyncWait` on process P, resumed after the
+/// CPU ran process Q, comes back with P loaded and Q still published, and
+/// `activate_paging(P)` -- finding the register already at P -- used to
+/// return there: every shootdown for P then filtered this CPU out while it
+/// filled and used P's translations. `activate_paging` asks this when the
+/// register already holds the root, and publishes and flushes on a mismatch.
+pub fn active_vmtoken_noted(token: usize) -> bool {
+    let cpu = crate::cpu::cpu_id() as usize;
+    cpu >= MAX_CORE_NUM || ACTIVE_VMTOKEN[cpu].load(Ordering::SeqCst) == token & !0xfff
+}
+
 /// [`note_active_vmtoken`] for a known dense logical CPU id, split out for the
 /// same reason [`remote_flush_tlb_on`] is: an id that names no CPU indexes no
 /// row here, and the recording must be reachable with an id the test chooses
