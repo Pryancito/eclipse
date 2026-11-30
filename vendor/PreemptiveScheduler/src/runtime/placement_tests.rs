@@ -198,17 +198,24 @@ fn sin_cpu_pedida_la_tarea_va_a_la_cpu_menos_cargada() {
 /// single pass.
 #[test]
 fn la_mascara_de_afinidad_saca_a_la_cpu_del_barrido_y_se_aparca_en_una_viva() {
-    let _p = placed(0b1, 0);
-    // Bit 0 clear: the only ready CPU is one the mask forbids.
-    let mask = Arc::new(AtomicU64::new(0b10));
+    // CPU 0 is NOT ready, so the old "CPU 0 outright" fallback and the new
+    // one give different answers: with CPU 0 the only ready CPU (as this
+    // test had it) both said CPU 0 and the regression it names could not
+    // fail it. CPUs 1 and 2 are looping; the mask allows only CPU 3, which
+    // is not.
+    let _p = placed(0b110, 1);
+    let mask = Arc::new(AtomicU64::new(0b1000));
     spawn_task(parked(), None, None, Some(mask));
+    let on = |cpu: usize| GLOBAL_RUNTIME.get(cpu).map_or(0, |rt| rt.lock().task_num());
     assert_eq!(
-        cpu0_task_num(),
+        on(1) + on(2),
         1,
-        "la tarea se aparca en la unica CPU viva aunque su mascara no la \
+        "la tarea se aparca en una CPU viva aunque su mascara no la \
          permita: alli hay un generador que la reenvia, y la CPU de su \
          mascara la roba al entrar"
     );
+    assert_eq!(cpu0_task_num(), 0, "CPU 0 is neither allowed nor looping");
+    assert_eq!(on(3), 0, "the cold CPU's runtime is not built for it");
 }
 
 /// **`spawn` and `spawn_with_affinity` are the same placement with interrupts

@@ -608,17 +608,23 @@ pub(crate) unsafe fn poison_usable_region(base: usize, bytes: usize) {
 // cubra todas las paginas con `D` puesto cubre, por construccion, todo lo que
 // cualquier ocupante de este bloque haya escrito jamas.
 //
-// Y la pieza que lo hace barato: **el bit no se borra nunca**. Borrar `D` sin
-// derribar el TLB de todas las CPUs deja una ventana en la que una entrada de
-// TLB que ya trae `D` puesto absorbe la escritura y el hardware no vuelve a
-// tocar la tabla, o sea una pagina escrita que leeriamos como limpia --
-// justo el fallo que la cota no puede permitirse --, y un derribo de 512
-// paginas por retirada cuesta mas que los 105 us que ahorra. Sin borrarlo,
-// `D` solo acumula desde que se creo el mapeo, asi que la respuesta es
-// **monotona y conservadora**: puede sobrar region, nunca faltar. De paso, lo
-// que se obtiene es una marca de agua POR BLOQUE a lo largo de todas sus
-// encarnaciones, que es exactamente lo que hacia falta y lo que
-// `stack_high_water()` no es (un global muestreado solo en `sched_yield`).
+// **Cuando se puede borrar el bit, y cuando no.** Borrar `D` sin derribar el
+// TLB de todas las CPUs deja una ventana en la que una entrada de TLB que ya
+// trae `D` puesto absorbe la escritura y el hardware no vuelve a tocar la
+// tabla (Intel SDM vol. 3, 4.8), o sea una pagina escrita que leeriamos como
+// limpia -- justo el fallo que la cota no puede permitirse. Por eso el bit
+// solo se borra en un sitio, el gancho de marcar limpio
+// ([`set_stack_mark_clean_hook`]), y solo en el momento en que «no escrito
+// desde» y «tiene veneno» dicen lo mismo: un bloque recien envenenado ENTERO.
+// Un envenenado acotado no lo borra nunca. Y el gancho tiene que derribar el
+// TLB de todas las CPUs antes de volver; si el derribo no llego a alguna (una
+// CPU a la que no se pudo mandar la IPI, o una encendida que aun no las
+// atiende), vuelve a poner el bit en todo el bloque, que es el lado seguro.
+// Fuera de ese borrado, `D` solo acumula, asi que la respuesta es **monotona y
+// conservadora**: puede sobrar region, nunca faltar. Lo que se obtiene es una
+// marca de agua POR BLOQUE desde su ultimo envenenado entero, que es
+// exactamente lo que hacia falta y lo que `stack_high_water()` no es (un
+// global muestreado solo en `sched_yield`).
 //
 // La cota se pide en paginas de 4 KiB porque es la unidad del bit. La zona
 // utilizable ya esta partida en 4 KiB casi siempre: instalar las dos guardas
@@ -678,8 +684,12 @@ static STACK_MARK_CLEAN: spin::Mutex<Option<StackMarkCleanHook>> = spin::Mutex::
 /// dirty-depth hook only if **no CPU can write it without that write being
 /// recorded**: clearing the bit in the entry is not enough, every TLB that
 /// may hold the entry with the bit set has to drop it first. A hook that
-/// cannot promise that for a page leaves the page as it was. It is called
-/// from `Executor::new`, interrupts off, on a block nobody else may touch.
+/// cannot promise that for a page leaves the page as it was, or reading
+/// written: in particular a shootdown that skipped a CPU (unreachable, or
+/// online but not taking IPIs yet) has not made that promise for any page.
+/// It is called from `Executor::new`, interrupts off, on a block nobody else
+/// may touch; unlike the dirty-depth hook it may shoot down TLBs there, with
+/// a wait that keeps answering this CPU's own shootdowns.
 pub unsafe fn set_stack_mark_clean_hook(hook: StackMarkCleanHook) {
     *STACK_MARK_CLEAN.lock() = Some(hook);
 }
@@ -2207,6 +2217,16 @@ fn stack_pool_push(alloc_base: usize) -> bool {
     false
 }
 
+/// Releases of a resume claim by a CPU that did not hold it
+/// ([`Executor::release_resume`]): each one is a bug in who owns a stack.
+static RESUME_CLAIM_SLIPS: AtomicUsize = AtomicUsize::new(0);
+
+/// How many resume-claim releases were reported as slips since boot. Only
+/// the first 16 are logged; this keeps counting.
+pub fn resume_claim_slips() -> usize {
+    RESUME_CLAIM_SLIPS.load(Ordering::Relaxed)
+}
+
 impl Executor {
     pub fn new(task_collection: Arc<TaskCollection>) -> Pin<Box<Self>> {
         // Reuse a pooled stack if one is available (its hard guards are already
@@ -3072,9 +3092,7 @@ impl Executor {
     /// happens either way (see [`ResumeClaim::release_by`]).
     pub fn release_resume(&self, cpu: usize) {
         if let Err(held) = self.resume_claim.release_by(cpu) {
-            use core::sync::atomic::{AtomicUsize, Ordering};
-            static SLIPS: AtomicUsize = AtomicUsize::new(0);
-            let n = SLIPS.fetch_add(1, Ordering::Relaxed);
+            let n = RESUME_CLAIM_SLIPS.fetch_add(1, Ordering::Relaxed);
             if n < 16 {
                 match held {
                     Some(holder) => error!(
@@ -5091,12 +5109,12 @@ mod spine_tests {
     const UNTOUCHED: u64 = 0x5555_5555_5555_5555;
 
     /// A stand-in for an executor stack: memory this test owns, since
-    /// `spine_verify` reads the slot and walks up to 4 KiB either side of it.
+    /// `spine_verify` reads the registered slot. It reads only that word now;
+    /// it used to walk up to 4 KiB either side of it, clamped to the stack.
     ///
-    /// The declared base may sit *inside* the buffer, which is how a test
-    /// proves the walk stops at the stack's edge: the memory below that edge
-    /// exists and matches the blob, so only the clamp keeps the sweep out of
-    /// it. A `Vec<u64>` is 8-aligned, which is all a spine slot needs.
+    /// The declared base may sit *inside* the buffer, so that the stack's
+    /// edges the report names are not the buffer's. A `Vec<u64>` is
+    /// 8-aligned, which is all a spine slot needs.
     struct Fake {
         mem: alloc::vec::Vec<u64>,
         base_off: usize,
@@ -5530,27 +5548,35 @@ mod spine_tests {
         assert_eq!(smash.blob_hi, slot + 8);
     }
 
+    // The two tests below were "the sweep stops at the bottom / top of the
+    // victim stack". There is no sweep any more (see
+    // `the_report_only_inspects_the_registered_word_despite_a_surrounding_blob`),
+    // so `blob_lo == slot` and `blob_hi == slot + 8` held whatever a clamp
+    // did, and the names promised a check nothing made. What the report
+    // still says about the edges is which stack the slot is on, and that is
+    // what they check now.
+
     #[test]
-    fn the_sweep_stops_at_the_bottom_of_the_victim_stack() {
-        // Below the usable region is the bottom guard page, which is unmapped
-        // on purpose: walking into it faults inside the timer tick.
+    fn the_report_names_the_bottom_of_the_victim_stack() {
         let _c = clean();
-        // The declared base sits 0x2000 into the buffer, so the memory below
-        // it exists and matches -- only the clamp keeps the walk out.
+        // The declared base sits 0x2000 into the buffer, so the buffer's own
+        // start is not an answer that passes.
         let mut fake = Fake::new(0x800, 0x400, 0);
         let slot = fake.at(0x100);
         fake.set(slot, RETURN_INTO_RUN_EXECUTOR);
         spine_register(slot, RETURN_INTO_RUN_EXECUTOR, 8, fake.base());
         fake.set(slot, 0);
         let smash = spine_verify().expect("smash");
-        assert_eq!(smash.blob_lo, slot);
+        assert_eq!(smash.stack_base, fake.base());
+        assert_eq!(smash.stack_top, fake.base() + STACK_SIZE);
+        assert!(smash.stack_base <= smash.blob_lo && smash.blob_hi <= smash.stack_top);
     }
 
     #[test]
-    fn the_sweep_stops_at_the_top_of_the_victim_stack() {
-        // And above it is the top guard, likewise unmapped. The spine slot
-        // lives 0x508 bytes below the top, so this is the side the walk
-        // actually reaches on every real victim.
+    fn the_report_names_the_top_of_the_victim_stack() {
+        // The spine slot lives 0x508 bytes below the top on every real
+        // victim, so the top is the edge a reader of the report compares it
+        // with.
         let _c = clean();
         let mut fake = Fake::new(0x20_0000 / 8 + 0x400, 0, 0);
         let top = fake.at(0x20_0000);
@@ -5559,7 +5585,9 @@ mod spine_tests {
         spine_register(slot, RETURN_INTO_RUN_EXECUTOR, 8, fake.base());
         fake.set(slot, 0);
         let smash = spine_verify().expect("smash");
-        assert_eq!(smash.blob_hi, slot + 8);
+        assert_eq!(smash.stack_top, top);
+        assert_eq!(smash.stack_top - smash.slot, 0x508);
+        assert_eq!((smash.blob_lo, smash.blob_hi), (slot, slot + 8));
     }
 
     #[test]

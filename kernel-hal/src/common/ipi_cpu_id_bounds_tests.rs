@@ -86,29 +86,43 @@ fn an_overflow_noted_for_a_cpu_with_no_slot_indexes_nothing() {
 }
 
 #[test]
-fn every_cpu_the_guards_do_admit_has_a_row_in_every_table() {
+fn the_guards_admit_every_cpu_that_has_a_row_and_the_masks_can_name_them_all() {
     let _g = test_lock();
-    // The invariant the three guards exist to keep. Stated over the whole
-    // admitted range rather than over one id, so it still means something
-    // on a build that lowers MAX_CORE_NUM.
+    // The other half of the three tests above: they show that an id with no
+    // row is refused; this shows that no id WITH a row is. A guard written
+    // one short (`cpu + 1 < MAX_CORE_NUM`) would leave the last CPU never
+    // online and never targeted by a shootdown, with every test above still
+    // green. (The old form of this test asserted `cpu < MAX_CORE_NUM` for the
+    // bits of a `u64` with MAX_CORE_NUM == 64, which nothing could fail.)
+    //
+    // And the shapes have to agree the other way too: a table longer than the
+    // 64 bits of the masks would hold CPUs no shootdown could ever target.
+    const {
+        assert!(
+            MAX_CORE_NUM <= 64,
+            "MAX_CORE_NUM is wider than the u64 CPU masks"
+        )
+    };
+    let every = if MAX_CORE_NUM == 64 {
+        u64::MAX
+    } else {
+        (1u64 << MAX_CORE_NUM) - 1
+    };
     let _m = Masks::empty();
     for cpu in 0..MAX_CORE_NUM {
         mark_cpu_online(cpu);
         mark_cpu_ipi_ready(cpu);
     }
-    let admitted = cpu_online_mask() | IPI_READY.load(Ordering::SeqCst);
-    for_each_cpu(admitted, |cpu| {
-        assert!(
-            cpu < MAX_CORE_NUM,
-            "cpu {} was admitted but indexes no per-CPU row",
-            cpu
-        );
-        // Touch the rows a shootdown would, to say which ones they are.
-        let _ = SHOOTDOWN_SEQ[cpu].load(Ordering::Relaxed);
-        let _ = SHOOTDOWN_GOAL[0][cpu].load(Ordering::Relaxed);
-        let _ = IPI_OVERFLOW_GEN[cpu].load(Ordering::Relaxed);
-        let _ = ACTIVE_VMTOKEN[cpu].load(Ordering::Relaxed);
-    });
+    assert_eq!(
+        cpu_online_mask(),
+        every,
+        "a cpu with a row was not let online"
+    );
+    assert_eq!(
+        IPI_READY.load(Ordering::SeqCst),
+        every,
+        "a cpu with a row was not let take shootdowns"
+    );
 }
 
 #[test]
