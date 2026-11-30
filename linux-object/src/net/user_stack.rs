@@ -1052,7 +1052,8 @@ struct Inner {
     /// (words of 32 bits, the lowest byte first on every machine this
     /// kernel runs on).
     blocked: [u8; 32],
-    /// `shutdown(SHUT_RD)`: an empty queue is the end.
+    /// `shutdown(SHUT_RD)`: an empty queue is the end (and only that: what
+    /// arrives after it is still queued, as on Linux).
     read_closed: bool,
     patience: Patience,
     /// What was said of a datagram this socket sent its peer and was not
@@ -1076,7 +1077,11 @@ impl Shared {
         let mut inner = self.inner.lock();
         // What the queue would hold, its datagrams' entries included.
         let held = inner.queued_bytes + data.len() + (inner.queue.len() + 1) * DATAGRAM_COST;
-        if inner.read_closed || held > RX_QUEUE_BYTES {
+        // Not `read_closed`: `shutdown(SHUT_RD)` does not stop a UDP socket
+        // from receiving. `inet_shutdown` only sets `RCV_SHUTDOWN`, and
+        // `__udp_enqueue_schedule_skb` never looks at it, so what arrives
+        // later is queued and read; only an empty queue is the end.
+        if held > RX_QUEUE_BYTES {
             return false;
         }
         let mut copy = Vec::new();

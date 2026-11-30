@@ -1068,9 +1068,15 @@ fn shutdown_of_the_reading_side_reads_the_queue_and_then_the_end() {
     assert_eq!(Socket::shutdown(&a, 3), Err(LxError::EINVAL));
     // Not connected: ENOTCONN, and the side is shut all the same.
     assert_eq!(Socket::shutdown(&a, 0), Err(LxError::ENOTCONN));
+    // What arrives after it is still queued and read: `inet_shutdown` only
+    // sets `RCV_SHUTDOWN`, and UDP's receive path
+    // (`__udp_enqueue_schedule_skb`) never looks at `sk_shutdown`; only an
+    // empty queue is the end.
     stack.arrives(a.sock, HOST, 1, b"after");
     let mut buf = [0u8; 16];
     assert_eq!(recv(&a, &mut buf).0, Ok(6));
+    assert_eq!(recv(&a, &mut buf).0, Ok(5));
+    assert_eq!(&buf[..5], b"after");
     assert_eq!(recv(&a, &mut buf).0, Ok(0));
     assert!(readable(&a));
 }
