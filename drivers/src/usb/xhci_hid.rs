@@ -6691,8 +6691,13 @@ fn hid_usage_to_linux(u: u8) -> Option<u16> {
         0x91 => KEY_HANJA,            // LANG2
         0x92 => KEY_KATAKANA,         // LANG3
         0x93 => KEY_HIRAGANA,         // LANG4
+        0x94 => KEY_ZENKAKUHANKAKU,   // LANG5
+        // Keyboard Clear and Keypad Clear: `hid-input.c` sends both as
+        // KEY_DELETE, the key 0x4c already is.
+        0x9c => KEY_DELETE,
         0xb6 => KEY_KPLEFTPAREN,
         0xb7 => KEY_KPRIGHTPAREN,
+        0xd8 => KEY_DELETE,
         0xe0 => KEY_LEFTCTRL,
         0xe1 => KEY_LEFTSHIFT,
         0xe2 => KEY_LEFTALT,
@@ -6701,6 +6706,29 @@ fn hid_usage_to_linux(u: u8) -> Option<u16> {
         0xe5 => KEY_RIGHTSHIFT,
         0xe6 => KEY_RIGHTALT,
         0xe7 => KEY_RIGHTMETA,
+        // 0xe8..=0xfb are reserved in the HID page, but old multimedia
+        // keyboards send their media keys there and `hid_keyboard[]` in
+        // Linux maps them; doing the same keeps those keys working.
+        0xe8 => KEY_PLAYPAUSE,
+        0xe9 => KEY_STOPCD,
+        0xea => KEY_PREVIOUSSONG,
+        0xeb => KEY_NEXTSONG,
+        0xec => KEY_EJECTCD,
+        0xed => KEY_VOLUMEUP,
+        0xee => KEY_VOLUMEDOWN,
+        0xef => KEY_MUTE,
+        0xf0 => KEY_WWW,
+        0xf1 => KEY_BACK,
+        0xf2 => KEY_FORWARD,
+        0xf3 => KEY_STOP,
+        0xf4 => KEY_FIND,
+        0xf5 => KEY_SCROLLUP,
+        0xf6 => KEY_SCROLLDOWN,
+        0xf7 => KEY_EDIT,
+        0xf8 => KEY_SLEEP,
+        0xf9 => KEY_COFFEE,
+        0xfa => KEY_REFRESH,
+        0xfb => KEY_CALC,
         _ => return None,
     })
 }
