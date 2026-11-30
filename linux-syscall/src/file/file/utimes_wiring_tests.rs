@@ -245,13 +245,14 @@ fn a_microsecond_count_that_is_not_one_is_einval_through_either_of_the_two() {
 }
 
 #[test]
-fn the_path_is_walked_before_the_times_are_read() {
-    // `do_utimes`: the path first, the times after. The order is visible
-    // at the one call where both are wrong, and it is the opposite way
-    // round from `fallocate`, where the mode comes before the descriptor.
-    // Getting it backwards tells a caller its times are bad when the file
-    // it named is not there, which is the answer that sends someone
-    // looking in the wrong place.
+fn the_times_are_read_before_the_path_is_walked() {
+    // `do_futimesat` (fs/utimes.c): the two timevals are copied in (EFAULT)
+    // and their microseconds judged (EINVAL) first, and only then does
+    // `do_utimes` walk the path. The kernel says why the check cannot wait:
+    // "If we would test only in do_utimes we would miss those invalid values
+    // truncated by the multiplication with 1000". The order shows at the one
+    // call where both are wrong, and this test used to pin it the other way
+    // round (ENOENT for a bad time on a missing path).
     let proc = a_process(46_103, "utimes-order", "utimes_order");
     let dir_path = String::from("/utimes_order");
     on_a_thread(&proc, move |sys| {
@@ -267,11 +268,20 @@ fn the_path_is_walked_before_the_times_are_read() {
             ];
             assert_eq!(
                 utimes(sys, &not_there, &bad),
-                Err(LxError::ENOENT),
-                "the times were read before the path was walked"
+                Err(LxError::EINVAL),
+                "the path was walked before the times were judged"
             );
-            // The same times, on a path that is there, to show that they
-            // really are the other thing wrong with that call.
+            // And a `times` that cannot be read at all is EFAULT, missing
+            // path or not: the copy comes before anything else.
+            {
+                kernel_hal::user::set_strict_user_half(true);
+                let unreadable = call(sys, not_there.as_ptr() as usize, 0x0000_8000_0000_0000);
+                kernel_hal::user::set_strict_user_half(false);
+                assert_eq!(unreadable, Err(LxError::EFAULT));
+            }
+            // The path is still what answers once the times are good.
+            let good = [tv(AN_OLD_SECOND, 0), tv(AN_OLD_SECOND, 0)];
+            assert_eq!(utimes(sys, &not_there, &good), Err(LxError::ENOENT));
             assert_eq!(utimes(sys, &there, &bad), Err(LxError::EINVAL));
         })
     });
