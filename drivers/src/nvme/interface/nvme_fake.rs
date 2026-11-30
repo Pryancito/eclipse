@@ -85,6 +85,13 @@ struct Fake {
     cq_timbres: Vec<(usize, usize)>,
     /// El medio, un sector de 512 bytes por LBA, sólo donde se escribió.
     medio: Vec<(u64, Vec<u8>)>,
+    /// Un apagado en curso (CSTS.SHST = 01b): las lecturas de CSTS que le
+    /// faltan para acabar. Un controlador de verdad tarda lo que tarda en
+    /// vaciar su caché; aquí tarda unas lecturas, que es lo único que el
+    /// driver puede hacer mientras tanto.
+    apagado: Option<u32>,
+    /// El driver leyó CSTS con SHST = 10b: vio acabar el apagado.
+    apagado_visto: bool,
 }
 
 fn peek32(a: usize) -> u32 {
@@ -150,6 +157,8 @@ impl Hw {
                 vistos: Vec::new(),
                 cc_writes: Vec::new(),
                 cq_timbres: Vec::new(),
+                apagado: None,
+                apagado_visto: false,
                 medio: Vec::new(),
             })
         });
@@ -175,6 +184,15 @@ impl Hw {
     }
 
     /// Cada valor que el driver escribió en CC, en orden.
+    /// El driver leyó CSTS cuando decía que el apagado había acabado.
+    pub(super) fn apagado_visto(&self) -> bool {
+        FAKE.with(|c| c.borrow().as_ref().is_some_and(|f| f.apagado_visto))
+    }
+
+    pub(super) fn csts(&self) -> u32 {
+        peek32(self.base + NVME_REG_CSTS)
+    }
+
     pub(super) fn cc_writes(&self) -> Vec<u32> {
         FAKE.with(|c| {
             c.borrow()
@@ -274,8 +292,9 @@ pub(super) fn on_write(base: usize, off: usize, v: u64) {
         }
         match off {
             NVME_REG_CC => {
+                let antes = f.cc_writes.last().copied().unwrap_or(0);
                 f.cc_writes.push(v as u32);
-                reaccion_cc(f, v as u32)
+                reaccion_cc(f, antes, v as u32)
             }
             NVME_REG_AQA => {
                 f.colas[0].sq_len = ((v as u32 & 0xfff) + 1) as usize;
@@ -300,7 +319,16 @@ pub(super) fn on_write(base: usize, off: usize, v: u64) {
     });
 }
 
-fn reaccion_cc(f: &mut Fake, cc: u32) {
+fn reaccion_cc(f: &mut Fake, antes: u32, cc: u32) {
+    // CC.SHN de cero a otra cosa es la petición de apagado (NVMe 1.4 §7.6.2),
+    // y se hace con CC.EN todavía a uno: no es una habilitación, y la cola de
+    // administración sigue donde estaba. CSTS.SHST pasa a 01b («en curso») y
+    // a 10b cuando el controlador acaba, que no es en el acto.
+    if (cc & (3 << 14)) != 0 && (antes & (3 << 14)) == 0 && f.enabled {
+        f.set_csts((f.csts() & !(3 << 2)) | (1 << 2));
+        f.apagado = Some(3);
+        return;
+    }
     if (cc & NVME_CC_ENABLE) != 0 {
         f.enabled = true;
         f.colas[0].phase = 1;
@@ -324,6 +352,27 @@ fn reaccion_cc(f: &mut Fake, cc: u32) {
     if !f.averias.never_resets {
         f.set_csts(0);
     }
+}
+
+/// Lo que el controlador hace antes de que el driver lea un registro: un
+/// apagado en curso avanza con cada lectura de CSTS, y acaba en la última.
+pub(super) fn on_read(base: usize, off: usize) {
+    FAKE.with(|c| {
+        let mut slot = c.borrow_mut();
+        let Some(f) = slot.as_mut() else { return };
+        if f.base != base || off != NVME_REG_CSTS {
+            return;
+        }
+        match f.apagado {
+            Some(0) => {
+                f.set_csts((f.csts() & !(3 << 2)) | NVME_CSTS_SHST_CMPLT);
+                f.apagado = None;
+                f.apagado_visto = true;
+            }
+            Some(n) => f.apagado = Some(n - 1),
+            None => {}
+        }
+    });
 }
 
 /// El controlador lee los comandos que le acaban de dejar y contesta.

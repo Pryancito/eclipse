@@ -2720,7 +2720,11 @@ impl Syscall<'_> {
             return if cmd == F_GETPIPE_SZ {
                 Ok(pipe.capacity())
             } else {
-                let size = pipe_size_round(arg)?;
+                let size = pipe_size_round(
+                    arg,
+                    pipe.capacity(),
+                    proc.capable(linux_object::process::CAP_SYS_RESOURCE),
+                )?;
                 // EBUSY when more than that is already queued, as
                 // `pipe_set_size` answers.
                 pipe.set_capacity(size)?;
@@ -3509,28 +3513,8 @@ pub struct Flock {
     pub l_pid: i32,
 }
 
-/// Round an `F_SETPIPE_SZ` request the way pipe(7) documents: up to the next
-/// power of two, never below one page, refused above `fs.pipe-max-size`
-/// (1 MiB, the value `/proc/sys/fs/pipe-max-size` advertises) with `EPERM`
-/// and refused entirely for zero with `EINVAL`. Pure, so the rounding table
-/// is unit-testable.
-fn pipe_size_round(arg: usize) -> Result<usize, LxError> {
-    const PIPE_MIN_SIZE: usize = 4096;
-    const PIPE_MAX_SIZE: usize = 1024 * 1024;
-    if arg == 0 {
-        return Err(LxError::EINVAL);
-    }
-    // checked_: a request near usize::MAX has no next power of two, and the
-    // unchecked variant would panic the kernel on user-controlled input.
-    let size = arg
-        .max(PIPE_MIN_SIZE)
-        .checked_next_power_of_two()
-        .ok_or(LxError::EPERM)?;
-    if size > PIPE_MAX_SIZE {
-        return Err(LxError::EPERM);
-    }
-    Ok(size)
-}
+mod pipe_size;
+use pipe_size::pipe_size_round;
 
 /// What `write(2)`/`writev(2)` do with an error from the file, given what
 /// they already wrote and whether the fd is a pipe that blocks.

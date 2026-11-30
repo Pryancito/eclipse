@@ -419,7 +419,7 @@ fn a_process_sets_only_the_user_signals_and_only_with_the_signal_right() {
 }
 
 #[test]
-fn signal_peer_reaches_the_peer_and_says_peer_closed_before_a_bad_mask() {
+fn signal_peer_reaches_the_peer_and_checks_the_masks_before_the_peer() {
     on_a_thread(|sc, _| {
         let (ours, theirs) = EventPair::create();
         let h = add(sc, ours, Rights::DEFAULT_EVENTPAIR);
@@ -441,12 +441,21 @@ fn signal_peer_reaches_the_peer_and_says_peer_closed_before_a_bad_mask() {
         );
         assert!(theirs.signal().contains(Signal::USER_SIGNAL_1));
         drop(theirs);
+        // With the peer gone a valid mask is PEER_CLOSED, but a mask outside
+        // the user signals is still INVALID_ARGS: Zircon's
+        // `PeeredDispatcher::user_signal_peer` checks the masks before it
+        // looks for the peer.
+        assert_eq!(
+            call(sc, OBJECT_SIGNAL_PEER, &[h as usize, 0, user1]),
+            zx(ZxError::PEER_CLOSED)
+        );
         let readable = Signal::READABLE.bits() as usize;
         assert_eq!(
             call(sc, OBJECT_SIGNAL_PEER, &[h as usize, 0, readable]),
-            zx(ZxError::PEER_CLOSED)
+            zx(ZxError::INVALID_ARGS)
         );
-        // An event has no peer at all.
+        // An event has no peer at all, and that comes before its masks (the
+        // base `Dispatcher::user_signal_peer` is NOT_SUPPORTED outright).
         let event = add(
             sc,
             Event::new(),
@@ -454,6 +463,10 @@ fn signal_peer_reaches_the_peer_and_says_peer_closed_before_a_bad_mask() {
         );
         assert_eq!(
             call(sc, OBJECT_SIGNAL_PEER, &[event as usize, 0, user1]),
+            zx(ZxError::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            call(sc, OBJECT_SIGNAL_PEER, &[event as usize, 0, readable]),
             zx(ZxError::NOT_SUPPORTED)
         );
     });

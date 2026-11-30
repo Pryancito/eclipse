@@ -655,6 +655,12 @@ pub enum FsError {
     /// up on the whole mount. NFSv3 has a status of its own for it
     /// (`NFS3ERR_STALE`), so it must have an errno of its own here.
     StaleHandle,
+    /// E_NOPROTOOPT (92): the request names an option this object does not
+    /// provide at all -- ALSA's `SNDRV_CTL_IOCTL_POWER`, which Linux's
+    /// `snd_ctl_ioctl` answers with `-ENOPROTOOPT`. Distinct from
+    /// `NotSupported` (ENOSYS) and `OpNotSupported` (EOPNOTSUPP): a client
+    /// that compares against the errno Linux gives is told the same thing.
+    ProtocolNotAvailable,
 }
 
 impl fmt::Display for FsError {

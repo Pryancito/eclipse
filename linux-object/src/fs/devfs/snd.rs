@@ -1647,12 +1647,22 @@ impl PcmDev {
             if st.state == STATE_PREPARED && self.queued_frames() > 0 {
                 self.start_running(&mut st);
             }
-            // Only a stream whose DMA is actually running can drain. Waiting
-            // on a paused one -- PulseAudio corks a sink and then drains it
-            // on the way out -- burns the whole timeout in a spin loop with
-            // nothing on the other end. Linux treats DRAIN on a stopped
-            // stream as immediately complete.
-            if st.state == STATE_PAUSED || !self.audio.is_playing() {
+            // A paused stream is resumed and then drained like any other:
+            // Linux `snd_pcm_drain` begins with `/* resume pause */ if
+            // (runtime->state == SNDRV_PCM_STATE_PAUSED) snd_pcm_pause(
+            // substream, false);`. This used to call a PAUSED stream drained
+            // at once and wipe it, so a player closing while paused (and
+            // PulseAudio draining a corked sink on the way out) lost the
+            // tail of its audio. Waiting on it without resuming would burn
+            // the whole timeout with nothing consuming the ring.
+            if st.state == STATE_PAUSED {
+                let _ = self.audio.resume();
+                st.state = STATE_RUNNING;
+                arm_playback_watchdog();
+            }
+            // Only a stream whose DMA is actually running can drain; one
+            // with nothing playing is complete at once.
+            if !self.audio.is_playing() {
                 let _ = self.audio.reset();
                 st.state = STATE_SETUP;
                 st.appl_ptr = 0;
@@ -2076,10 +2086,18 @@ impl PcmDev {
                 // start hold), so there is nothing to stop, and pretending
                 // there was is how a resume ends up setting RUN on a
                 // descriptor with no stream tag.
-                ucheck::<i32>(data)?;
-                let enable = unsafe { *(data as *const i32) };
+                //
+                // The flag is the ioctl argument itself, not a pointer to an
+                // int, whatever `_IOW('A', 0x45, int)` in the header suggests:
+                // `snd_pcm_common_ioctl` does `return snd_pcm_pause_lock_irq(
+                // substream, (unsigned long)arg);`, and alsa-lib's
+                // `snd_pcm_hw_pause` calls `ioctl(fd, SNDRV_PCM_IOCTL_PAUSE,
+                // enable)`. Reading through it made every real pause and
+                // resume (a PulseAudio cork, mpv or Firefox pausing) an EFAULT,
+                // since 1 and 0 are not user addresses.
+                let enable = data != 0;
                 let mut st = self.st.lock();
-                if enable != 0 {
+                if enable {
                     if st.state != STATE_RUNNING {
                         return Err(FsError::BadState);
                     }
@@ -2143,21 +2161,42 @@ impl PcmDev {
                 Ok(0)
             }
             0x49 => {
-                // FORWARD — skip unplayed frames from the playhead.
+                // FORWARD -- move the application pointer forward.
                 //
-                // The HDA `HostStream::forward` zeros the head of the queue
-                // without shrinking it ("still take their time"). Advancing
-                // `appl_ptr` here made `hw_ptr = appl - queued` jump by the
-                // skip while DMA had not moved, then jump again as those
-                // silent frames drained — a permanent desync. The frames were
-                // already written (`appl_ptr` already counts them); skipping
-                // their content must not count them twice.
+                // Linux `snd_pcm_forward` is `forward_appl_ptr(substream,
+                // frames, snd_pcm_avail(substream))`: for playback it advances
+                // `appl_ptr` by at most the avail (the free room) and leaves
+                // what is queued alone; alsa-lib documents it as "Move
+                // application frame position forward". The frames it moves
+                // over are ring slots the application declares written
+                // without writing them. This ring has no slots to leave
+                // stale, so they are queued as silence: `hw_ptr = appl_ptr -
+                // queued` then stays where DMA is, and the queued audio plays.
+                //
+                // This used to skip (drop, or on HDA silence) the head of the
+                // queue and keep `appl_ptr` -- the opposite operation: the
+                // audio due to play next was thrown away and `appl_ptr` was
+                // `frames` short of where alsa-lib and PulseAudio put it.
                 ucheck::<u64>(data)?;
                 let frames = unsafe { *(data as *mut u64) };
-                let bytes = (frames * BYTES_PER_FRAME) as usize;
-                let skipped = self.audio.forward(bytes).unwrap_or(0);
-                let skipped_frames = skipped as u64 / BYTES_PER_FRAME;
-                unsafe { *(data as *mut u64) = skipped_frames };
+                let want = {
+                    let st = self.st.lock();
+                    frames.min(self.avail(&st))
+                };
+                let silence = alloc::vec![0u8; (want * BYTES_PER_FRAME) as usize];
+                let queued = if silence.is_empty() {
+                    0
+                } else {
+                    self.audio
+                        .write(&silence)
+                        .map_err(|_| FsError::DeviceError)?
+                };
+                let moved = queued as u64 / BYTES_PER_FRAME;
+                if moved > 0 {
+                    let mut st = self.st.lock();
+                    st.appl_ptr = (st.appl_ptr + moved) % st.boundary.max(1);
+                }
+                unsafe { *(data as *mut u64) = moved };
                 Ok(0)
             }
             0x50 => {
@@ -2522,8 +2561,13 @@ impl TimerState {
     }
 
     fn params(&mut self, p: &SndTimerParams, now: Timespec) -> Result<()> {
+        // No timer selected yet is EBADFD, here and in START/STOP/INFO/
+        // STATUS: every one of Linux's `snd_timer_user_*` handlers that needs
+        // an instance opens with `if (!tu->timeri) return -EBADFD;`. ENODEV
+        // is SELECT's answer for a timer that does not exist, which is not
+        // what happened.
         if self.selected.is_none() {
-            return Err(FsError::NoDevice);
+            return Err(FsError::BadState);
         }
         if p.ticks < 1 {
             return Err(FsError::InvalidParam);
@@ -2554,7 +2598,7 @@ impl TimerState {
     /// `snd_timer_start1` answers.
     fn start(&mut self, event: i32, now: Timespec) -> Result<()> {
         if self.selected.is_none() {
-            return Err(FsError::NoDevice);
+            return Err(FsError::BadState);
         }
         if self.running {
             return Err(FsError::Busy);
@@ -2571,7 +2615,7 @@ impl TimerState {
     /// STOP / PAUSE. EBUSY when not running (`snd_timer_stop1`).
     fn stop(&mut self, event: i32, now: Timespec) -> Result<()> {
         if self.selected.is_none() {
-            return Err(FsError::NoDevice);
+            return Err(FsError::BadState);
         }
         if !self.running {
             return Err(FsError::Busy);
@@ -2969,7 +3013,7 @@ impl INode for TimerClient {
                 let info = unsafe { &mut *(data as *mut SndTimerInfo) };
                 let mut st = self.st.lock();
                 let Some(card) = st.selected else {
-                    return Err(FsError::NoDevice);
+                    return Err(FsError::BadState);
                 };
                 self.sample(&mut st);
                 unsafe {
@@ -3000,7 +3044,7 @@ impl INode for TimerClient {
                 let s = unsafe { &mut *(data as *mut SndTimerStatus) };
                 let mut st = self.st.lock();
                 if st.selected.is_none() {
-                    return Err(FsError::NoDevice);
+                    return Err(FsError::BadState);
                 }
                 self.sample(&mut st);
                 unsafe {
@@ -3277,13 +3321,29 @@ impl INode for CtlDev {
             }
             0x31 => {
                 // PCM_INFO (`SNDRV_CTL_IOCTL_PCM_INFO`). Only playback device 0
-                // exists (`pcmC{n}D0p`). Capture (stream=1) and any other
-                // device number correctly answer ENOENT — that is how alsa-lib
-                // and Pulse discover "no capture on this card", not a fault.
+                // exists (`pcmC{n}D0p`), with one subdevice. The refusals come
+                // in the order of Linux's `snd_pcm_control_ioctl`:
+                //  * `stream` other than 0/1: EINVAL;
+                //  * no such device: ENXIO (`if (pcm == NULL) return -ENXIO;`);
+                //  * the device has no substream in that direction: ENOENT --
+                //    capture on device 0, which is how alsa-lib and Pulse
+                //    discover "no capture on this card", not a fault;
+                //  * `subdevice >= substream_count`: ENXIO.
+                // Every refusal used to be ENOENT, which told a client asking
+                // about device 1 that device 1 exists and only lacks a stream.
                 ucheck::<SndPcmInfo>(data)?;
                 let info = unsafe { &mut *(data as *mut SndPcmInfo) };
-                if info.device != 0 || info.stream != 0 {
+                if !(0..=1).contains(&info.stream) {
+                    return Err(FsError::InvalidParam);
+                }
+                if info.device != 0 {
+                    return Err(FsError::NoSuchDeviceOrAddress);
+                }
+                if info.stream != 0 {
                     return Err(FsError::EntryNotFound);
+                }
+                if info.subdevice != 0 {
+                    return Err(FsError::NoSuchDeviceOrAddress);
                 }
                 let device = info.device;
                 let subdevice = info.subdevice;
@@ -3319,7 +3379,10 @@ impl INode for CtlDev {
                 unsafe { *(data as *mut i32) = -1 };
                 Ok(0)
             }
-            0xd0 => Ok(0), // POWER (no power management)
+            // POWER: Linux does not implement it either -- `snd_ctl_ioctl`
+            // answers `case SNDRV_CTL_IOCTL_POWER: return -ENOPROTOOPT;`.
+            // Only POWER_STATE below has an answer.
+            0xd0 => Err(FsError::ProtocolNotAvailable),
             0xd1 => {
                 // POWER_STATE: SNDRV_CTL_POWER_D0.
                 ucheck::<i32>(data)?;

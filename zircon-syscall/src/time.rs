@@ -433,19 +433,6 @@ mod clock_get_id_tests {
         assert_eq!(clock_id_ok(99), Err(ZxError::INVALID_ARGS));
         assert_ne!(clock_id_ok(99), Err(ZxError::NOT_SUPPORTED));
     }
-
-    #[test]
-    fn v0_create_rejects_a_non_null_args_pointer() {
-        // Mirrors the v0 arm in `sys_clock_create`.
-        fn v0_args(is_null: bool) -> ZxResult<()> {
-            if !is_null {
-                return Err(ZxError::INVALID_ARGS);
-            }
-            Ok(())
-        }
-        assert_eq!(v0_args(true), Ok(()));
-        assert_eq!(v0_args(false), Err(ZxError::INVALID_ARGS));
-    }
 }
 
 /// The `zx_time_t` contract, which is entirely arithmetic and was entirely

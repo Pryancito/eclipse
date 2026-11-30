@@ -595,25 +595,61 @@ mod kick_slot_tests {
     }
 
     /// The order a waiter keeps, and why: it says where it parks before its
-    /// last look, so an answer put down after that look finds it.
+    /// last look, so an answer put down after that look finds it. The two
+    /// sides run on two real threads, started together many times, so a
+    /// store-load reordering on either side (a `Release` store where SeqCst
+    /// is needed) can show as a round where neither saw the other: run on one
+    /// thread, in sequence, the check could not fail whatever the orderings.
     #[test]
     fn a_waiter_that_says_where_it_parks_before_looking_is_not_missed() {
-        use core::sync::atomic::{AtomicBool, Ordering};
-        let slot = KickSlot::new();
-        let answered = AtomicBool::new(false);
-        let mut wait = SyncWait::new();
-        // The waiter: park, look, and only then give the CPU away.
-        slot.park_here();
-        let seen = answered.load(Ordering::SeqCst);
-        // The other side, after that look: the answer and then the slot.
-        answered.store(true, Ordering::SeqCst);
-        let kicked = slot.kick();
-        assert!(seen || kicked, "neither side saw the other");
-        if !seen {
-            // Off bare metal a turn is a yield of the host thread.
-            wait.wait_kick();
+        use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        const ROUNDS: usize = 20_000;
+        struct Round {
+            slot: KickSlot,
+            answered: AtomicBool,
         }
-        slot.leave();
-        assert!(answered.load(Ordering::SeqCst));
+        let rounds: Arc<Vec<Round>> = Arc::new(
+            (0..ROUNDS)
+                .map(|_| Round {
+                    slot: KickSlot::new(),
+                    answered: AtomicBool::new(false),
+                })
+                .collect(),
+        );
+        // Both sides spin to the start of each round, so they meet within
+        // a few cycles of each other: a blocking barrier wakes them
+        // microseconds apart, and the window a reordering needs is shorter.
+        let ready = Arc::new(AtomicUsize::new(0));
+        let deliverer = {
+            let (rounds, ready) = (rounds.clone(), ready.clone());
+            std::thread::spawn(move || {
+                let mut kicked = Vec::with_capacity(ROUNDS);
+                for (i, r) in rounds.iter().enumerate() {
+                    ready.fetch_add(1, Ordering::SeqCst);
+                    while ready.load(Ordering::SeqCst) < 2 * (i + 1) {
+                        core::hint::spin_loop();
+                    }
+                    r.answered.store(true, Ordering::SeqCst);
+                    kicked.push(r.slot.kick());
+                }
+                kicked
+            })
+        };
+        let mut seen = Vec::with_capacity(ROUNDS);
+        for (i, r) in rounds.iter().enumerate() {
+            ready.fetch_add(1, Ordering::SeqCst);
+            while ready.load(Ordering::SeqCst) < 2 * (i + 1) {
+                core::hint::spin_loop();
+            }
+            r.slot.park_here();
+            seen.push(r.answered.load(Ordering::SeqCst));
+        }
+        let kicked = deliverer.join().unwrap();
+        for (i, (seen, kicked)) in seen.iter().zip(&kicked).enumerate() {
+            assert!(*seen || *kicked, "round {}: neither side saw the other", i);
+        }
+        let mut wait = SyncWait::new();
+        wait.wait_kick();
     }
 }

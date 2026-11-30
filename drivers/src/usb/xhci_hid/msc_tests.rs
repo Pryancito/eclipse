@@ -102,11 +102,18 @@ fn las_unidades_logicas_salen_de_get_max_lun() {
 /// montar cualquier pendrive de los que no lo implementan.
 #[test]
 fn un_stall_en_get_max_lun_es_una_sola_unidad() {
-    let (_hw, x) = with_disk(FakeDev::disk(BLOCKS, BS).stalling(0xa1, 0xfe));
+    let (hw, x) = with_disk(FakeDev::disk(BLOCKS, BS).stalling(0xa1, 0xfe));
     assert_eq!(x.mscs.len(), 1, "la unidad no se ha apuntado");
     assert_eq!(
         x.mscs[0].max_lun, 0,
         "un STALL no son cero unidades lógicas"
+    );
+    // EP0 queda en Halted tras el STALL (xHCI 1.2 §4.10.2.1): lo siguiente
+    // que se le encola sólo corre después de su Reset Endpoint.
+    assert_eq!(
+        hw.halted_doorbells(),
+        alloc::vec![],
+        "se ha tocado el timbre de un endpoint en Halted"
     );
     assert!(
         x.mscs[0].capacity.is_some(),

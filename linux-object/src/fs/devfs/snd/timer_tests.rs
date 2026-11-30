@@ -623,36 +623,6 @@ pub(super) mod pcm_tests {
         assert!(xrun.write, "POLLOUT, so a client waiting to write wakes");
     }
 
-    /// DRAIN must not wait on a stream whose DMA is stopped: nothing is
-    /// going to consume the ring, and the caller's close(2) would block
-    /// for the whole timeout. Linux only waits while the substream runs.
-    #[test]
-    fn drain_does_not_wait_on_a_paused_stream() {
-        let audio = Arc::new(FakeAudio::new(8 * BYTES_PER_FRAME as usize));
-        let pcm = PcmDev::new(audio.clone(), 0);
-        pcm.st.lock().state = STATE_PREPARED;
-        let samples = [0u8; 4 * BYTES_PER_FRAME as usize];
-        let mut xfer = SndXferI {
-            result: 0,
-            buf: samples.as_ptr() as usize as u64,
-            frames: 4,
-        };
-        pcm.writei(&mut xfer, OpenFlags::NON_BLOCK).unwrap();
-        assert_eq!(audio.queued_bytes(), 4 * BYTES_PER_FRAME as usize);
-        pcm.st.lock().state = STATE_PAUSED;
-
-        let started = kernel_hal::timer::timer_now();
-        pcm.drain().unwrap();
-        let waited = kernel_hal::timer::timer_now().saturating_sub(started);
-        assert!(
-            waited < core::time::Duration::from_secs(1),
-            "drain spun on a paused stream for {:?}",
-            waited
-        );
-        assert_eq!(pcm.st.lock().state, STATE_SETUP);
-        assert_eq!(audio.queued_bytes(), 0, "the ring is wiped either way");
-    }
-
     /// `SNDRV_PCM_IOCTL_XRUN` is the client forcing its own underrun.
     /// Answering Ok without moving the state told it something had
     /// happened that had not.
@@ -683,35 +653,66 @@ pub(super) mod pcm_tests {
         assert!(matches!(pcm.io_control(0x4148, 0), Err(FsError::BadState)));
     }
 
-    /// FORWARD skips playhead content that was already written: `appl_ptr`
-    /// stays put (those frames already count). FakeAudio drops them from
-    /// the queue; HostStream would silence them in place — either way the
-    /// application pointer must not advance a second time.
+    /// FORWARD moves the application pointer forward, as alsa-lib documents
+    /// it ("Move application frame position forward"): Linux
+    /// `snd_pcm_forward` is `forward_appl_ptr(substream, frames,
+    /// snd_pcm_avail(substream))`, which advances `appl_ptr` by at most the
+    /// playback avail -- the free room -- and never touches what is
+    /// queued. For this ring that means the skipped frames are queued as
+    /// silence, so `hw_ptr = appl_ptr - queued` does not move. Skipping
+    /// queued frames instead (what this test pinned before) threw away
+    /// audio that was due to play and left `appl_ptr` short of the place
+    /// alsa-lib and PulseAudio computed after the forward.
     #[test]
-    fn forward_skips_queued_frames_without_moving_appl_ptr() {
+    fn forward_advances_appl_ptr_into_the_free_room_only() {
         let audio = Arc::new(FakeAudio::new(8 * BYTES_PER_FRAME as usize));
         let pcm = PcmDev::new(audio.clone(), 0);
-        pcm.st.lock().state = STATE_PREPARED;
+        {
+            let mut st = pcm.st.lock();
+            st.state = STATE_PREPARED;
+            st.buffer_size = 8;
+        }
         let samples = [0u8; 8 * BYTES_PER_FRAME as usize];
         let mut xfer = SndXferI {
             result: 0,
             buf: samples.as_ptr() as usize as u64,
-            frames: 8,
+            frames: 4,
         };
         pcm.writei(&mut xfer, OpenFlags::NON_BLOCK).unwrap();
-        assert_eq!(pcm.st.lock().appl_ptr, 8);
-        assert_eq!(audio.queued_bytes(), 8 * BYTES_PER_FRAME as usize);
+        assert_eq!(pcm.st.lock().appl_ptr, 4);
+        assert_eq!(audio.queued_bytes(), 4 * BYTES_PER_FRAME as usize);
+        let hw_before = {
+            let st = pcm.st.lock();
+            pcm.hw_ptr(&st)
+        };
 
+        // 4 of 8 queued: avail is 4, so all 3 frames go forward.
         let mut frames: u64 = 3;
         pcm.io_control(0x4149, &mut frames as *mut u64 as usize)
             .unwrap();
-        assert_eq!(frames, 3, "three frames skipped");
+        assert_eq!(frames, 3, "three frames forwarded");
+        assert_eq!(pcm.st.lock().appl_ptr, 7, "appl_ptr moves by them");
         assert_eq!(
-            pcm.st.lock().appl_ptr,
-            8,
-            "already-written frames stay counted once"
+            audio.queued_bytes(),
+            7 * BYTES_PER_FRAME as usize,
+            "nothing queued is dropped; the forwarded frames join the queue"
         );
-        assert_eq!(audio.queued_bytes(), 5 * BYTES_PER_FRAME as usize);
+        assert_eq!(pcm.hw_ptr(&pcm.st.lock()), hw_before, "hw_ptr stays");
+
+        // Only 1 frame of room left: FORWARD(3) is clamped to it.
+        let mut frames: u64 = 3;
+        pcm.io_control(0x4149, &mut frames as *mut u64 as usize)
+            .unwrap();
+        assert_eq!(frames, 1, "clamped to the playback avail");
+        assert_eq!(pcm.st.lock().appl_ptr, 8);
+
+        // A full buffer has no avail: nothing moves.
+        let mut frames: u64 = 3;
+        pcm.io_control(0x4149, &mut frames as *mut u64 as usize)
+            .unwrap();
+        assert_eq!(frames, 0, "a full buffer forwards nothing");
+        assert_eq!(pcm.st.lock().appl_ptr, 8);
+        assert_eq!(audio.queued_bytes(), 8 * BYTES_PER_FRAME as usize);
 
         let mut back: u64 = 3;
         pcm.io_control(0x4146, &mut back as *mut u64 as usize)
@@ -906,22 +907,18 @@ mod sw_params_tests {
         ));
         assert!(matches!(pcm.io_control(0x4112, 0), Err(FsError::BadState)));
         assert_eq!(audio.queued_bytes(), 8 * BYTES_PER_FRAME as usize);
-        // PAUSE pauses RUNNING and resumes PAUSED, nothing else.
-        let mut on: i32 = 1;
-        let mut off: i32 = 0;
-        assert!(matches!(
-            pcm.io_control(0x4145, &mut off as *mut i32 as usize),
-            Err(FsError::BadState)
-        ));
-        pcm.io_control(0x4145, &mut on as *mut i32 as usize)
-            .unwrap();
+        // PAUSE pauses RUNNING and resumes PAUSED, nothing else. Its
+        // argument is the flag itself, not a pointer to one: the header
+        // says `_IOW('A', 0x45, int)`, but `snd_pcm_common_ioctl` hands
+        // `(unsigned long)arg` straight to `snd_pcm_pause_lock_irq`, and
+        // alsa-lib's `snd_pcm_hw_pause` calls `ioctl(fd, PAUSE, enable)`.
+        // So 1 and 0 arrive as the address, and reading through them is
+        // an EFAULT on every real pause.
+        assert!(matches!(pcm.io_control(0x4145, 0), Err(FsError::BadState)));
+        pcm.io_control(0x4145, 1).unwrap();
         assert_eq!(pcm.st.lock().state, STATE_PAUSED);
-        assert!(matches!(
-            pcm.io_control(0x4145, &mut on as *mut i32 as usize),
-            Err(FsError::BadState)
-        ));
-        pcm.io_control(0x4145, &mut off as *mut i32 as usize)
-            .unwrap();
+        assert!(matches!(pcm.io_control(0x4145, 1), Err(FsError::BadState)));
+        pcm.io_control(0x4145, 0).unwrap();
         assert_eq!(pcm.st.lock().state, STATE_RUNNING);
         // DROP then HW_FREE is the way down.
         pcm.io_control(0x4143, 0).unwrap();
@@ -1185,6 +1182,19 @@ fn plain_reads_are_eight_byte_records_and_only_ticks() {
 fn params_validates_like_linux_and_a_full_queue_counts_overruns() {
     let mut st = TimerState::new();
     st.tread = true;
+    // Before SELECT there is no timer instance, and every call that needs
+    // one answers EBADFD: `snd_timer_user_params`, `_start`, `_stop` (and
+    // `_info`, `_status`, `_continue`, `_pause`) all open with `if
+    // (!tu->timeri) return -EBADFD;`. Not ENODEV, which is SELECT's answer
+    // for a timer that does not exist.
+    assert!(matches!(
+        st.start(TIMER_EVENT_START, ts(0)),
+        Err(FsError::BadState)
+    ));
+    assert!(matches!(
+        st.stop(TIMER_EVENT_STOP, ts(0)),
+        Err(FsError::BadState)
+    ));
     assert!(matches!(
         st.params(
             &SndTimerParams {
@@ -1197,7 +1207,7 @@ fn params_validates_like_linux_and_a_full_queue_counts_overruns() {
             },
             ts(0)
         ),
-        Err(FsError::NoDevice)
+        Err(FsError::BadState)
     ));
     st.select(0, TimerSource::Kernel(0));
     assert!(matches!(

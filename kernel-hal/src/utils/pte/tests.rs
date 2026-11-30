@@ -561,24 +561,26 @@ fn every_cache_policy_lands_on_the_encoding_the_cpu_reads() {
 
 /// `flags()` and `is_present()` are asked about entries this file did not
 /// write: `rboot` builds the first page tables and the kernel walks them
-/// afterwards. PAT index 1 is PWT alone and index 2 is PCD alone; both are
-/// cached, and only index 3 -- PCD *and* PWT -- is not.
+/// afterwards. Out of reset the PAT is `[WB, WT, UC-, UC, ...]` (SDM Vol. 3A
+/// table 13-11): index 1, PWT alone, is write-through and cached; index 2,
+/// PCD alone, is UC- and index 3, PCD *and* PWT, is UC -- both uncached.
+/// Reading index 2 as cached would have `split_huge_page`, which rebuilds the
+/// children from `flags()`, map an MMIO range write-back.
 #[test]
 fn an_entry_this_kernel_did_not_write_is_read_the_way_the_cpu_reads_it() {
     let cache_bits = MMUFlags::CACHE_1 | MMUFlags::CACHE_2;
+    let wt = X86PTE::from_raw(FRAME as u64 | X86_PRESENT | X86_PWT);
+    assert!(
+        !wt.flags().intersects(cache_bits),
+        "write-through read back as uncached"
+    );
     for (name, raw) in [
-        ("write-through", X86_PRESENT | X86_PWT),
-        ("cache-disable", X86_PRESENT | X86_PCD),
+        ("UC- (PCD alone)", X86_PRESENT | X86_PCD),
+        ("UC (PCD|PWT)", X86_PRESENT | X86_PCD | X86_PWT),
     ] {
         let e = X86PTE::from_raw(FRAME as u64 | raw);
-        assert!(
-            !e.flags().intersects(cache_bits),
-            "{} read back as uncached",
-            name
-        );
+        assert_eq!(e.flags() & cache_bits, MMUFlags::CACHE_1, "{}", name);
     }
-    let uncached = X86PTE::from_raw(FRAME as u64 | X86_PRESENT | X86_PCD | X86_PWT);
-    assert_eq!(uncached.flags() & cache_bits, MMUFlags::CACHE_1);
 
     // PRESENT is one bit, not "any bit". An entry with attributes and no
     // PRESENT is a page that faults, and the walker has to see that.

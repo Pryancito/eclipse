@@ -150,10 +150,27 @@ fn getsockopt_checks_the_fd_then_optlen_and_null_optval_is_a_copy_fault() {
                 s.sys_getsockopt(999, SOL_PACKET, 1, val_at.into(), len_at.into()),
                 Err(LxError::EBADF)
             );
+            // An AF_UNIX socket has no `ops->getsockopt`, so every level but
+            // SOL_SOCKET is `-EOPNOTSUPP` (`do_sock_getsockopt`), and an
+            // AF_INET one hands a level it does not keep to
+            // `do_ip_getsockopt`, which is `-EOPNOTSUPP` for
+            // `level != SOL_IP`. Only AF_INET6 (`ipv6_getsockopt`) and
+            // netlink/AF_PACKET say `ENOPROTOOPT` for a foreign level.
             assert_eq!(
                 s.sys_getsockopt(fd, SOL_PACKET, 1, val_at.into(), len_at.into()),
-                Err(LxError::ENOPROTOOPT)
+                Err(LxError::EOPNOTSUPP)
             );
+            for (domain, want) in [
+                (AF_INET, LxError::EOPNOTSUPP),
+                (AF_INET6, LxError::ENOPROTOOPT),
+            ] {
+                let inet = s.sys_socket(domain, SOCK_STREAM, 0).unwrap();
+                assert_eq!(
+                    s.sys_getsockopt(inet, SOL_PACKET, 1, val_at.into(), len_at.into()),
+                    Err(want),
+                    "{domain}"
+                );
+            }
             // NULL with room to copy into is EFAULT; with none it is fine.
             assert_eq!(
                 s.sys_getsockopt(fd, SOL_SOCKET, SO_TYPE, 0.into(), len_at.into()),

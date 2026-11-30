@@ -44,9 +44,26 @@ fn a_stack_that_overflows_is_refused_instead_of_panicking_the_kernel() {
         clone3_to_clone(args(0, 0, 0, 0, 0, u64::MAX, u64::MAX, 0)),
         Err(LxError::EINVAL)
     );
-    // The largest pair that does not overflow is still a legal request.
-    let a = ok(args(0, 0, 0, 0, 0, u64::MAX - 1, 1, 0));
-    assert_eq!(a.newsp, u64::MAX as usize);
+    // A pair that does not overflow but still runs out of the user half is
+    // refused as well: `clone3_stack_valid()` (kernel/fork.c) holds the range
+    // to `access_ok(stack, stack_size)`, and a stack ending at 2^64 - 1 lies
+    // far above `TASK_SIZE_MAX`. Taking it would hand the child a stack
+    // pointer that faults on its first push.
+    assert_eq!(
+        clone3_to_clone(args(0, 0, 0, 0, 0, u64::MAX - 1, 1, 0)),
+        Err(LxError::EINVAL)
+    );
+    use zircon_object::vm::{USER_ASPACE_BASE, USER_ASPACE_SIZE};
+    let top = USER_ASPACE_BASE + USER_ASPACE_SIZE;
+    assert_eq!(
+        clone3_to_clone(args(0, 0, 0, 0, 0, top - 0x1000, 0x2000, 0)),
+        Err(LxError::EINVAL),
+        "a stack that crosses the top of user space"
+    );
+    // The highest stack that still fits is a legal request: `access_ok`
+    // takes a range that ends exactly at the top.
+    let a = ok(args(0, 0, 0, 0, 0, top - 0x1000, 0x1000, 0));
+    assert_eq!(a.newsp, top as usize);
 }
 
 #[test]
@@ -76,9 +93,38 @@ fn a_stack_without_a_size_or_a_size_without_a_stack_is_refused() {
 fn the_exit_signal_is_folded_back_into_the_legacy_flags_word() {
     // clone3 gives the exit signal its own field; legacy clone packs it
     // into the low byte of flags, which is what sys_clone reads.
-    let a = ok(args(0x0011_0f00, 0, 0, 0, 17, 0, 0, 0));
+    let a = ok(args(0x0000_0f00, 0, 0, 0, 17, 0, 0, 0));
     assert_eq!(a.flags & 0xff, 17, "SIGCHLD must survive the conversion");
-    assert_eq!(a.flags & !0xff, 0x0011_0f00);
+    assert_eq!(a.flags & !0xff, 0x0000_0f00);
+    // A thread with no exit signal is what pthread_create asks for.
+    let a = ok(args(0x0011_0f00, 0, 0, 0, 0, 0, 0, 0));
+    assert_eq!(a.flags, 0x0011_0f00);
+}
+
+#[test]
+fn a_thread_or_a_sibling_cannot_ask_for_an_exit_signal() {
+    // `clone3_args_valid()` (kernel/fork.c):
+    //     if ((kargs->flags & (CLONE_THREAD | CLONE_PARENT)) &&
+    //         kargs->exit_signal)
+    //             return false;
+    // A thread never signals its parent on exit, and a CLONE_PARENT child
+    // takes its parent's exit signal; asking for one is EINVAL, where the
+    // legacy clone() quietly ignores it.
+    const CLONE_THREAD: u64 = 0x0001_0000;
+    const CLONE_PARENT: u64 = 0x0000_8000;
+    assert_eq!(
+        clone3_to_clone(args(0x0011_0f00, 0, 0, 0, 17, 0, 0, 0)),
+        Err(LxError::EINVAL)
+    );
+    assert_eq!(
+        clone3_to_clone(args(CLONE_THREAD | 0x0f00, 0, 0, 0, 17, 0, 0, 0)),
+        Err(LxError::EINVAL)
+    );
+    assert_eq!(
+        clone3_to_clone(args(CLONE_PARENT, 0, 0, 0, 17, 0, 0, 0)),
+        Err(LxError::EINVAL)
+    );
+    assert!(clone3_to_clone(args(CLONE_PARENT, 0, 0, 0, 0, 0, 0, 0)).is_ok());
 }
 
 #[test]
@@ -116,21 +162,30 @@ fn an_unknown_clone3_flag_is_einval_not_a_silent_success() {
     assert!(clone3_to_clone(args(CloneFlags::VFORK.bits() as u64, 0, 0, 0, 0, 0, 0, 0)).is_ok());
 }
 
-/// Legacy `clone` truncates the same unknown bits; it must refuse them
-/// for the same reason `clone3` does.
+/// Legacy `clone` reads only the low 32 bits of its flag word
+/// (`SYSCALL_DEFINE5(clone)`: `lower_32_bits(clone_flags)`), so bit 32 and
+/// above are dropped, not refused. A C `int` holding `CLONE_IO` (1 << 31)
+/// that was sign-extended on its way in must still clone.
 #[test]
-fn legacy_clone_also_rejects_unknown_flags() {
+fn legacy_clone_drops_the_high_half_of_its_flag_word() {
     const CLONE_CLEAR_SIGHAND: usize = 1 << 32;
     assert_eq!(
-        clone_flags_from_word(CLONE_CLEAR_SIGHAND),
-        Err(LxError::EINVAL)
+        clone_flags_from_word(legacy_clone_word(CLONE_CLEAR_SIGHAND)),
+        Ok(CloneFlags::empty())
     );
     assert_eq!(
-        clone_flags_from_word(CloneFlags::VFORK.bits() | CLONE_CLEAR_SIGHAND),
-        Err(LxError::EINVAL)
+        clone_flags_from_word(legacy_clone_word(
+            CloneFlags::VFORK.bits() | CLONE_CLEAR_SIGHAND
+        )),
+        Ok(CloneFlags::VFORK)
+    );
+    let sign_extended = !0xffff_ffff_usize | CloneFlags::IO.bits() | CloneFlags::VFORK.bits();
+    assert_eq!(
+        clone_flags_from_word(legacy_clone_word(sign_extended)),
+        Ok(CloneFlags::IO | CloneFlags::VFORK)
     );
     let known = CloneFlags::VFORK.bits() | 17; // SIGCHLD in CSIGNAL
-    let f = clone_flags_from_word(known).unwrap();
+    let f = clone_flags_from_word(legacy_clone_word(known)).unwrap();
     assert!(f.contains(CloneFlags::VFORK));
     assert_eq!(f.bits() & 0xff, 17);
 }

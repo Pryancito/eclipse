@@ -123,9 +123,9 @@ impl Syscall<'_> {
         iov_count: usize,
     ) -> LxResult<kernel_hal::user::IoVecs<P>> {
         if self.linux_process().abi().is_32bit() {
-            iov_ptr.read_iovecs32(iov_count)
+            iov_ptr.read_iovecs32_linux(iov_count)
         } else {
-            iov_ptr.read_iovecs(iov_count)
+            iov_ptr.read_iovecs_linux(iov_count)
         }
         .map_err(Into::into)
     }

@@ -75,6 +75,9 @@ fn an_interrupt_on_another_line_is_not_this_interfaces() {
     poke(base, E1000E_ICR, 0x1234);
     poke(base, E1000E_IMS, 0);
     iface.handle_irq(iface.irq + 1);
+    // ICR is read-to-clear (the fake models it, `e1000e_fake::on_read`), so
+    // causes still there are causes nobody read: a read here would have
+    // taken them from the bottom half that the right line's interrupt queues.
     assert_eq!(
         reg(base, E1000E_ICR),
         0x1234,
@@ -135,13 +138,20 @@ fn an_interrupt_with_a_cause_masks_the_card_and_queues_one_poll() {
     let iface = at(7_000);
     let base = iface.base;
     poke(base, E1000E_ICR, ICR_RXT0);
-    poke(base, E1000E_IMS, 0);
-    poke(base, E1000E_IMC, 0);
+    // Unmasked, the way the card is when it interrupts. IMS reads back the
+    // mask and IMC clears bits of it, so what IMS reads after is the mask
+    // the driver left, not the last value it wrote.
+    poke(base, E1000E_IMS, IMS_REARMED);
     iface.handle_irq(iface.irq);
     assert_eq!(
-        reg(base, E1000E_IMC),
-        0xffff_ffff,
+        reg(base, E1000E_IMS),
+        0,
         "the card was left unmasked with a poll outstanding"
+    );
+    assert_eq!(
+        reg(base, E1000E_ICR),
+        0,
+        "the top half did not read the causes, which is what clears them"
     );
     assert!(
         iface.poll_pending.load(Ordering::SeqCst),

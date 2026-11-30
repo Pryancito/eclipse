@@ -339,9 +339,11 @@ impl Pty {
                 if inner.lnext {
                     inner.lnext = false;
                     if lflag & ICANON != 0 {
-                        if !overflow {
-                            inner.canon.push_back(c);
+                        if overflow {
+                            // `InputRoom::Process`: the last byte gives way.
+                            inner.canon.pop_back();
                         }
+                        inner.canon.push_back(c);
                         if echo_byte(&mut inner.output, c, &termios, &mut out_col) {
                             wake_master = true;
                         }
@@ -587,20 +589,22 @@ impl Pty {
                             wake_slave = true;
                         }
                     } else {
-                        if !overflow {
-                            inner.canon.push_back(c);
+                        // Overflowing (`InputRoom::Process`), the byte takes
+                        // the place of the line's last one, as Linux's
+                        // `read_head--` does: the line stops growing, and its
+                        // newline still lands and ends it.
+                        if overflow {
+                            inner.canon.pop_back();
                         }
+                        inner.canon.push_back(c);
                         if echo_byte(&mut inner.output, c, &termios, &mut out_col) {
                             wake_master = true;
                         }
                         // Commit the line on newline or a configured EOL delimiter.
-                        // Dropped along with everything else while overflowing:
-                        // a line that cannot hold its own terminator is not a
-                        // line the reader should be handed.
                         let is_eol = c == b'\n'
                             || (cc[VEOL] != 0 && c == cc[VEOL])
                             || (cc[VEOL2] != 0 && c == cc[VEOL2]);
-                        if is_eol && !overflow {
+                        if is_eol {
                             while let Some(ch) = inner.canon.pop_front() {
                                 inner.input.push_back(ch);
                             }
@@ -3370,24 +3374,38 @@ mod tests {
     }
 
     #[test]
-    fn a_line_that_fills_the_queue_stops_growing_and_will_not_commit() {
+    fn a_line_that_fills_the_queue_stops_growing_and_still_commits() {
         // The other half of the same rule: the bytes are taken so the editing
-        // characters keep working, but a data character is dropped rather than
-        // stored, and the newline with it. A line that cannot hold its own
-        // terminator is not one to hand the reader.
+        // characters keep working, the line stops growing, and its newline
+        // still ends it. Linux `n_tty_receive_buf_common` computes `overflow
+        // = ldata->icanon && ldata->canon_head == tail` and, with the buffer
+        // full, does `ldata->read_head--` before letting one more byte in:
+        // each byte past the bound takes the place of the line's last one,
+        // so the newline lands and a 4095-byte line plus `\n` is handed over.
+        // This used to drop the newline, so pasting a 4 KiB line into any
+        // cooked reader (`cat`, `read`, a prompt) hung until a VERASE.
         let p = pty();
         set_flags(&p, |t| t.c_lflag &= !ECHO);
         p.master_write(&vec![b'x'; N_TTY_BUF_SIZE]);
         assert_eq!(p.master_write(b"yyy"), 3); // taken
-        assert_eq!(p.inner.lock().canon.len(), N_TTY_BUF_SIZE); // not stored
+        assert_eq!(p.inner.lock().canon.len(), N_TTY_BUF_SIZE); // not grown
+        assert_eq!(
+            p.inner.lock().canon.back(),
+            Some(&b'y'),
+            "the last byte gives way"
+        );
         assert_eq!(p.master_write(b"\n"), 1);
-        assert!(p.inner.lock().input.is_empty()); // nothing committed
-        assert_eq!(p.inner.lock().canon.len(), N_TTY_BUF_SIZE);
-        // Erase one column and the newline lands, ending the line.
-        p.master_write(&[DEL]);
-        p.master_write(b"\n");
-        assert_eq!(p.inner.lock().canon.len(), 0);
-        assert_eq!(p.inner.lock().input.len(), N_TTY_BUF_SIZE);
+        let inner = p.inner.lock();
+        assert!(inner.canon.is_empty());
+        assert_eq!(inner.input.len(), N_TTY_BUF_SIZE);
+        assert_eq!(inner.input.back(), Some(&b'\n'));
+        assert!(inner
+            .input
+            .iter()
+            .take(N_TTY_BUF_SIZE - 1)
+            .all(|&b| b == b'x'));
+        drop(inner);
+        assert!(p.slave_readable());
     }
 
     #[test]
@@ -3564,8 +3582,8 @@ mod tests {
         let (master, _slave) = ends(p.clone());
         p.master_write(&vec![b'x'; N_TTY_BUF_SIZE]);
         assert!(master.poll().unwrap().write);
-        // Commit the line and the same full queue is no longer writable.
-        p.master_write(&[DEL]);
+        // Commit the line (its newline takes the last byte's place) and the
+        // same full queue is no longer writable.
         p.master_write(b"\n");
         assert!(!master.poll().unwrap().write);
     }
