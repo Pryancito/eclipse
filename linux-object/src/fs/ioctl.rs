@@ -954,6 +954,8 @@ pub const KDMKTONE: usize = 0x4B30;
 pub const KT_LATIN: u16 = 0;
 pub const KT_FN: u16 = 1;
 pub const KT_SPEC: u16 = 2;
+/// The keypad: `K_PENTER` and the keypad digits and operators.
+pub const KT_PAD: u16 = 3;
 /// Cursor keys: the table `K_UP`, `K_DOWN`, `K_LEFT` and `K_RIGHT` live in.
 pub const KT_CUR: u16 = 6;
 /// Modifiers: the table `K_SHIFT`, `K_CTRL`, `K_ALT` and `K_ALTGR` live in.
@@ -961,6 +963,9 @@ pub const KT_CUR: u16 = 6;
 /// These two were declared a fourth time inside `kdgkbent_value`, where no
 /// test could name them. They belong here with the rest of the family.
 pub const KT_SHIFT: u16 = 7;
+/// A Latin letter: a `KT_LATIN` character that CapsLock acts on, which is
+/// how Linux's default keymap spells every letter key (`0xfb61` for `a`).
+pub const KT_LETTER: u16 = 11;
 
 /// Linux `struct kbentry` — one keymap cell for `KDGKBENT`.
 #[repr(C)]

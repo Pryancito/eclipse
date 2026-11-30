@@ -236,16 +236,17 @@ fn kdgkbent_answers_the_modifiers_and_the_cursor_keys() {
         (105, 0x0601, "Left: K_LEFT"),
         (106, 0x0602, "Right: K_RIGHT"),
         (103, 0x0603, "Up: K_UP"),
-        (96, 0x0201, "KP_Enter: K_ENTER"),
+        (96, 0x030e, "KP_Enter: K_PENTER"),
         (28, 0x0201, "Return: K_ENTER"),
     ] {
         assert_eq!(kbent(0, code), want, "{} (keycode {})", name, code);
     }
-    // A letter is Latin, and the shift table gives its capital.
-    assert_eq!(kbent(0, 30), 0x0061, "a");
-    assert_eq!(kbent(1, 30), 0x0041, "A");
-    // Nothing bound (KEY_RESERVED) is still the zero it was.
-    assert_eq!(kbent(0, 0), 0);
+    // A letter is KT_LETTER (`0xfb61` in Linux's `plain_map`), and the
+    // shift table gives its capital.
+    assert_eq!(kbent(0, 30), 0x0b61, "a");
+    assert_eq!(kbent(1, 30), 0x0b41, "A");
+    // Nothing bound (KEY_RESERVED) is K_HOLE, `plain_map[0]` = `0xf200`.
+    assert_eq!(kbent(0, 0), 0x0200);
 }
 
 /// What the VT layer says of itself: the VT the caller is on is the one

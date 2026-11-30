@@ -1254,12 +1254,18 @@ fn kdgkbent_value(keycode: u16, table: u8) -> u16 {
     // already existed, and a constant declared in a function body has no name
     // outside it: no test could reach these four.
     //
-    // `NO_SYMBOL` stays local because it is this function's own answer and not
-    // a name from the headers. It is `K(KT_LATIN, 0)`, which spells "this key
-    // types NUL" rather than "this key is not bound" -- worth a look, but not
-    // changed here.
-    const NO_SYMBOL: u16 = 0;
+    // The values are what Linux's `KDGKBENT` reads out of its default keymap
+    // (`drivers/tty/vt/defkeymap.c_shipped`), less the `0xf000` that `U()`
+    // takes off. A key it has nothing for is `K_HOLE` (`0xf200` there), the
+    // entry that means "not bound"; this used to answer 0, `K(KT_LATIN, 0)`,
+    // which spells "this key types NUL".
+    const K_HOLE: u16 = KT_SPEC << 8;
     const K_ENTER: u16 = (KT_SPEC << 8) | 1;
+    // Keypad Enter is the keypad's own entry, keycode 96's `0xf30e`, and not
+    // the main Enter: a loader tells `KP_Enter` from `Return` by it.
+    const K_PENTER: u16 = (KT_PAD << 8) | 14;
+    // SysRq/PrintScreen, keycode 99: `plain_map` has `0xf01c` for it.
+    const K_SYSRQ: u16 = (KT_LATIN << 8) | 0x1c;
     const K_SHIFT: u16 = KT_SHIFT << 8;
     const K_ALTGR: u16 = (KT_SHIFT << 8) | 1;
     const K_CTRL: u16 = (KT_SHIFT << 8) | 2;
@@ -1274,7 +1280,9 @@ fn kdgkbent_value(keycode: u16, table: u8) -> u16 {
         KEY_LEFTCTRL | KEY_RIGHTCTRL => return K_CTRL,
         KEY_LEFTALT => return K_ALT,
         KEY_RIGHTALT => return K_ALTGR,
-        KEY_ENTER | KEY_KPENTER => return K_ENTER,
+        KEY_ENTER => return K_ENTER,
+        KEY_KPENTER => return K_PENTER,
+        KEY_SYSRQ => return K_SYSRQ,
         KEY_ESC => return (KT_LATIN << 8) | 0x1b,
         KEY_UP => return K_UP,
         KEY_DOWN => return K_DOWN,
@@ -1290,8 +1298,12 @@ fn kdgkbent_value(keycode: u16, table: u8) -> u16 {
         ctrl: false,
     };
     match translate_key(keycode, mods) {
+        // A letter is `KT_LETTER` (`0xfb61` for `a`, `0xfb41` for `A`): the
+        // type CapsLock acts on. As `KT_LATIN` it read as a key CapsLock
+        // leaves alone.
+        Some(KeySym::Char(c)) if c.is_ascii_alphabetic() => (KT_LETTER << 8) | c as u16,
         Some(KeySym::Char(c)) if (c as u32) <= 0xff => c as u32 as u16,
-        _ => NO_SYMBOL,
+        _ => K_HOLE,
     }
 }
 

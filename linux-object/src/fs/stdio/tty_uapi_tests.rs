@@ -66,18 +66,24 @@ fn the_cursor_keys_are_the_four_entries_of_their_table_in_order() {
     assert_eq!(kdgkbent_value(KEY_UP, 0), 0x0603, "K_UP");
 }
 
-/// Enter is a `KT_SPEC` entry; Escape is a Latin one that happens to be a
-/// control character.
+/// Enter is a `KT_SPEC` entry, keypad Enter a `KT_PAD` one, and Escape a
+/// Latin one that happens to be a control character.
 ///
-/// The two sit in different tables for a reason a keymap loader acts on:
-/// `KT_SPEC` entries are actions, and a `KT_LATIN` entry is a character to
-/// insert. Escape coming back as a special would make it do something instead
-/// of sending `0x1b`.
+/// They sit in different tables for a reason a keymap loader acts on:
+/// `KT_SPEC` entries are actions, `KT_PAD` is the keypad (kdrive's loader
+/// turns `K_PENTER` into `XK_KP_Enter`, not `XK_Return`), and a `KT_LATIN`
+/// entry is a character to insert. Escape coming back as a special would
+/// make it do something instead of sending `0x1b`.
+///
+/// The values are what `KDGKBENT` answers from Linux's default keymap
+/// (`drivers/tty/vt/defkeymap.c_shipped`, `plain_map`), with the `0xf000`
+/// that `U()` takes off: keycode 28 is `0xf201`, keycode 96 `0xf30e`
+/// (`K_PENTER`), keycode 1 `0xf01b`. Keypad Enter used to answer `K_ENTER`.
 #[test]
 fn enter_is_an_action_and_escape_is_a_character() {
     use zcore_drivers::input::input_event_codes::key::*;
     assert_eq!(kdgkbent_value(KEY_ENTER, 0), 0x0201, "K_ENTER");
-    assert_eq!(kdgkbent_value(KEY_KPENTER, 0), 0x0201, "K_ENTER, keypad");
+    assert_eq!(kdgkbent_value(KEY_KPENTER, 0), 0x030e, "K_PENTER, keypad");
     assert_eq!(kdgkbent_value(KEY_ESC, 0), 0x001b, "Latin table, ESC");
 }
 
@@ -89,27 +95,31 @@ fn enter_is_an_action_and_escape_is_a_character() {
 /// walks the tables to find out what each key does with each modifier held.
 /// A table byte that is ignored gives every entry the unshifted character and
 /// an X server with no capital letters.
+///
+/// A letter is `KT_LETTER` (11), not `KT_LATIN`: keycode 30 is `0xfb61` in
+/// `plain_map` and `0xfb41` in `shift_map`, which read back as `0x0b61` and
+/// `0x0b41`. The type is what makes CapsLock act on the key, and this used to
+/// answer `0x61`, a key CapsLock leaves alone. A digit stays `KT_LATIN`.
 #[test]
 fn the_table_byte_is_the_modifier_mask_the_key_is_asked_about() {
     use zcore_drivers::input::input_event_codes::key::*;
-    assert_eq!(kdgkbent_value(KEY_A, 0), 0x61, "'a'");
-    assert_eq!(kdgkbent_value(KEY_A, 1), 0x41, "shift: 'A'");
+    assert_eq!(kdgkbent_value(KEY_A, 0), 0x0b61, "'a', KT_LETTER");
+    assert_eq!(kdgkbent_value(KEY_A, 1), 0x0b41, "shift: 'A', KT_LETTER");
     assert_eq!(kdgkbent_value(KEY_1, 0), 0x31, "'1'");
 }
 
-/// A key this keymap says nothing about answers 0, and that is a value, not
-/// an absence.
+/// A key this keymap says nothing about answers `K_HOLE`, the entry Linux
+/// fills an unbound slot with (`0xf200` in `defkeymap.c_shipped`, read back
+/// as `0x0200`), and SysRq answers what `plain_map` has for keycode 99,
+/// `0xf01c`.
 ///
-/// 0 is `KTYP` 0 (`KT_LATIN`) and `KVAL` 0, which spells "this key types
-/// NUL". It is what the function has always answered and the test pins it so
-/// the answer stops drifting silently; whether a loader should instead be
-/// told the entry is unbound is a separate question, noted where the constant
-/// is declared and not decided here.
+/// This used to answer 0 for both, which is `K(KT_LATIN, 0)`: "this key
+/// types NUL", not "this key is unbound".
 #[test]
-fn a_key_with_nothing_bound_to_it_answers_a_zero_on_purpose() {
+fn a_key_with_nothing_bound_to_it_answers_k_hole() {
     use zcore_drivers::input::input_event_codes::key::*;
-    assert_eq!(kdgkbent_value(KEY_F13, 0), 0, "NO_SYMBOL");
-    assert_eq!(kdgkbent_value(KEY_SYSRQ, 0), 0, "NO_SYMBOL");
+    assert_eq!(kdgkbent_value(KEY_F13, 0), 0x0200, "K_HOLE");
+    assert_eq!(kdgkbent_value(KEY_SYSRQ, 0), 0x001c, "plain_map[99]");
 }
 
 /// `TCFLSH` takes its selector **by value**, and the three it accepts decide
