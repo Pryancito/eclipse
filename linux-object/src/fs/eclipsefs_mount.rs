@@ -1596,21 +1596,31 @@ mod tests {
         // contract a program counts on is the same one: once it returns,
         // what was written is on the device, with no `sync` of the whole
         // filesystem and nothing else closing the mount down.
+        //
+        // So the disk is read the way a power cut leaves it: a copy of its
+        // bytes taken while the filesystem is still mounted. Dropping the
+        // filesystem, as this test used to before remounting, runs `CowFs`'s
+        // `Drop` -- a flush and a commit -- and every remount passed whether
+        // or not `sync_data` had done anything.
         let disk = formatted(8 * 1024 * 1024);
+        let fs = EclipseMountFs::open(&MountBackend::Block(disk.clone()), false).unwrap();
+        let f = fs
+            .root_inode()
+            .create("durable", FileType::File, 0o644)
+            .unwrap();
+        assert_eq!(f.write_at(0, b"this has to reach the disk").unwrap(), 26);
+        f.sync_data().unwrap();
+        let crashed = snapshot(&disk);
         {
-            let fs = EclipseMountFs::open(&MountBackend::Block(disk.clone()), false).unwrap();
-            let f = fs
+            let after = EclipseMountFs::open(&MountBackend::Block(crashed), false).unwrap();
+            let mut back = [0u8; 32];
+            let f = after
                 .root_inode()
-                .create("durable", FileType::File, 0o644)
-                .unwrap();
-            assert_eq!(f.write_at(0, b"this has to reach the disk").unwrap(), 26);
-            f.sync_data().unwrap();
+                .find("durable")
+                .expect("a file fdatasync'd before the crash is gone");
+            let n = f.read_at(0, &mut back).unwrap();
+            assert_eq!(&back[..n], b"this has to reach the disk");
         }
-        let fs = EclipseMountFs::open(&MountBackend::Block(disk), false).unwrap();
-        let mut back = [0u8; 32];
-        let f = fs.root_inode().find("durable").unwrap();
-        let n = f.read_at(0, &mut back).unwrap();
-        assert_eq!(&back[..n], b"this has to reach the disk");
         // And it has to DO it, not just answer `Ok`: a program that gets
         // `Ok` from `fdatasync` believes its bytes are on the device. The
         // filesystem puts them either in the fsync log or in a commit of
@@ -1629,5 +1639,37 @@ mod tests {
             before,
             after
         );
+    }
+
+    /// The copy of a disk's bytes a power cut would leave behind, as a disk
+    /// of its own: the mounted filesystem goes on owning the original, so
+    /// nothing its `Drop` does can reach this one.
+    fn snapshot(disk: &Arc<RamDisk>) -> Arc<RamDisk> {
+        Arc::new(RamDisk {
+            bytes: Mutex::new(disk.bytes.lock().clone()),
+        })
+    }
+
+    /// The control for the test above: the same write with no `sync_data`
+    /// is NOT on the device yet, so the crash copy there can fail. Were the
+    /// data on the device without a sync, the test above would prove
+    /// nothing about `sync_data`.
+    #[test]
+    fn a_write_that_was_never_synced_is_not_on_the_disk_yet() {
+        let disk = formatted(8 * 1024 * 1024);
+        let fs = EclipseMountFs::open(&MountBackend::Block(disk.clone()), false).unwrap();
+        let f = fs
+            .root_inode()
+            .create("volatile", FileType::File, 0o644)
+            .unwrap();
+        assert_eq!(f.write_at(0, b"this is only in memory").unwrap(), 22);
+        let crashed = snapshot(&disk);
+        let after = EclipseMountFs::open(&MountBackend::Block(crashed), false).unwrap();
+        assert!(
+            after.root_inode().find("volatile").is_err(),
+            "the copy the fsync test reads has the file without any sync, so \
+             that test cannot tell a sync from none"
+        );
+        drop(fs);
     }
 }
