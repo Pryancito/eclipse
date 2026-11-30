@@ -1222,12 +1222,20 @@ fn handle_errors_are_not_masked_by_bad_options_or_args() {
             Err(ZxError::WRONG_TYPE)
         );
 
-        // signal_peer: PEER_CLOSED before invalid masks.
+        // signal_peer: the handle is checked first, but a closed peer is not
+        // a handle error. Zircon's `PeeredDispatcher::user_signal_peer`
+        // rejects masks outside ZX_USER_SIGNAL_ALL with INVALID_ARGS before
+        // it takes the lock and looks for the peer, so PEER_CLOSED is only
+        // for a valid mask.
         let (a, b) = EventPair::create();
         drop(b);
         let pair = proc.add_handle(Handle::new(a, Rights::DEFAULT_EVENTPAIR));
         assert_eq!(
             sc.sys_object_signal_peer(pair, !0, !0),
+            Err(ZxError::INVALID_ARGS)
+        );
+        assert_eq!(
+            sc.sys_object_signal_peer(pair, 0, zircon_object::object::Signal::USER_SIGNAL_0.bits()),
             Err(ZxError::PEER_CLOSED)
         );
         Box::pin(async move { drop(ct) })
