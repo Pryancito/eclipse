@@ -650,8 +650,9 @@ fn tty_ioctl(vt: usize, cmd: u32, data: usize) -> Result<usize> {
         // keycodes to X keysyms. `struct kbentry { u8 kb_table; u8 kb_index;
         // u16 kb_value; }`: the caller fills kb_table/kb_index, we fill kb_value.
         KDGKBENT => {
+            // NULL is a failed `copy_from_user` (`vt_do_kdgkbent`): EFAULT.
             if data == 0 {
-                return Err(FsError::InvalidParam);
+                return Err(FsError::BadAddress);
             }
             let [table, index] = user_copy(UserInPtr::<[u8; 2]>::from(data).read())?;
             // `kb_index` is the keycode, and a console keycode is the input
@@ -700,8 +701,9 @@ fn tty_ioctl(vt: usize, cmd: u32, data: usize) -> Result<usize> {
         }
         VT_SETMODE => {
             let mode = data as *const VtMode;
+            // `copy_from_user` of the struct failing: EFAULT, NULL or not.
             if mode.is_null() {
-                return Err(FsError::InvalidParam);
+                return Err(FsError::BadAddress);
             }
             let vm = user_copy(UserInPtr::<VtMode>::from(data).read())?;
             if !vt_mode_accepted(vm.mode) {
@@ -837,8 +839,9 @@ fn tty_ioctl(vt: usize, cmd: u32, data: usize) -> Result<usize> {
         // Linux's `shift_state` (KG_SHIFT/ALTGR/CTRL/ALT = 0/1/2/3).
         TIOCLINUX => {
             let p = data as *mut u8;
+            // `get_user(type, p)` failing: EFAULT.
             if p.is_null() {
-                return Err(FsError::InvalidParam);
+                return Err(FsError::BadAddress);
             }
             let subcmd = user_copy(UserInPtr::<u8>::from(data).read())?;
             match subcmd {

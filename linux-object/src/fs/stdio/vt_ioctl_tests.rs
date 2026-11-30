@@ -188,7 +188,8 @@ fn the_keyboard_is_a_pc_keyboard_in_the_mode_it_was_given() {
 }
 
 /// `KDGKBENT` fills `kb_value` from the table and index the caller put in
-/// `struct kbentry`; a null one is refused.
+/// `struct kbentry`; a null one is `EFAULT`, the `copy_from_user` of
+/// `vt_do_kdgkbent` failing.
 #[test]
 fn kdgkbent_answers_in_the_entry_it_was_given() {
     let _alone = SERIAL.lock();
@@ -203,7 +204,8 @@ fn kdgkbent_answers_in_the_entry_it_was_given() {
     assert_eq!(&entry[..2], [0, 1], "the caller's half is left alone");
     assert_eq!(
         tty_ioctl(VT, KDGKBENT as u32, 0),
-        Err(FsError::InvalidParam)
+        Err(FsError::BadAddress),
+        "a NULL pointer is a failed copy, EFAULT, as any other bad one"
     );
 }
 
@@ -340,7 +342,8 @@ fn the_vt_layer_answers_in_vt_numbers_from_one() {
     assert_eq!(vt_owner(VT), 0, "VT_AUTO has no owner");
     assert_eq!(
         tty_ioctl(VT, VT_SETMODE as u32, 0),
-        Err(FsError::InvalidParam)
+        Err(FsError::BadAddress),
+        "a NULL pointer is a failed copy, EFAULT, as any other bad one"
     );
     *tty_vt_mode(VT).lock() = VtMode::auto();
 
@@ -406,7 +409,8 @@ fn tioclinux_answers_the_shift_state_in_place() {
     );
     assert_eq!(
         tty_ioctl(VT, TIOCLINUX as u32, 0),
-        Err(FsError::InvalidParam)
+        Err(FsError::BadAddress),
+        "a NULL pointer is a failed copy, EFAULT, as any other bad one"
     );
 }
 

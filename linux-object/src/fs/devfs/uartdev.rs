@@ -267,10 +267,12 @@ impl INode for UartDev {
     }
 }
 
-/// A copy to or from userspace that failed is `EINVAL` here, as it is on the
-/// console's own nodes.
+/// A copy to or from userspace that failed is `EFAULT`, a NULL pointer
+/// included: `tty_mode_ioctl` and `tiocgwinsz` answer a failed
+/// `copy_to_user`/`copy_from_user` with `-EFAULT`, and the console's own
+/// nodes do the same (`stdio::user_copy`).
 fn copy<T>(r: core::result::Result<T, kernel_hal::user::Error>) -> Result<T> {
-    r.map_err(|_| FsError::InvalidParam)
+    r.map_err(|_| FsError::BadAddress)
 }
 
 fn convert_error(e: DeviceError) -> FsError {
@@ -632,17 +634,16 @@ mod uart_dev_tests {
     }
 
     #[test]
-    fn an_ioctl_that_cannot_reach_the_callers_memory_is_invalid_not_unsupported() {
+    fn an_ioctl_that_cannot_reach_the_callers_memory_is_efault_not_unsupported() {
         // A null `struct termios *` is a caller bug, and `ENOSYS` in its place
         // says the line is not a terminal -- which is what `isatty(3)` reads,
-        // and a shell believes it.
+        // and a shell believes it. It is `EFAULT`, the failed `copy_to_user`
+        // / `copy_from_user` of `tty_mode_ioctl`, as on the console's nodes
+        // (`a_pointer_that_is_not_the_callers_is_efault`), not `EINVAL`.
         let d = dev(FakePort::new(&[], false, 0), 0);
-        assert_eq!(d.io_control(TCGETS as u32, 0), Err(FsError::InvalidParam));
-        assert_eq!(d.io_control(TCSETS as u32, 0), Err(FsError::InvalidParam));
-        assert_eq!(
-            d.io_control(TIOCGWINSZ as u32, 0),
-            Err(FsError::InvalidParam)
-        );
+        assert_eq!(d.io_control(TCGETS as u32, 0), Err(FsError::BadAddress));
+        assert_eq!(d.io_control(TCSETS as u32, 0), Err(FsError::BadAddress));
+        assert_eq!(d.io_control(TIOCGWINSZ as u32, 0), Err(FsError::BadAddress));
     }
 
     #[test]
