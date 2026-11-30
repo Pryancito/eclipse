@@ -359,5 +359,8 @@ fn the_mouse_says_only_what_its_protocol_has() {
     assert!(plain.sends(EV_KEY, BTN_LEFT + 2) && !plain.sends(EV_KEY, BTN_LEFT + 3));
     let imex = mouse_info(Proto::Imex);
     assert!(imex.sends(EV_REL, REL_HWHEEL_HI_RES) && imex.sends(EV_KEY, BTN_LEFT + 4));
-    assert_eq!(imex.id, [0x11, 2, 4, 0]);
+    // BUS_I8042, vendor 2, product = Linux's PSMOUSE_IMEX (6), PSMOUSE_IMPS (5).
+    assert_eq!(imex.id, [0x11, 2, 6, 0]);
+    assert_eq!(mouse_info(Proto::Imps).id, [0x11, 2, 5, 0]);
+    assert_eq!(plain.id, [0x11, 2, 1, 0]);
 }
