@@ -186,9 +186,8 @@ fn sync_file_range_writes_back(flags: u32) -> LxResult<bool> {
     Ok(flags != 0)
 }
 
-/// `sync_file_range`'s flag word out of its register: an `unsigned int`
-/// (`SYSCALL_DEFINE4(..., unsigned int flags)`), so the `__se_sys` wrapper
-/// keeps the low 32 bits and drops the rest before anything is checked.
+/// `sync_file_range`'s flag word out of its register: an `unsigned int`, so
+/// the `__se_sys` wrapper keeps the low 32 bits before anything is checked.
 fn sync_file_range_flags(register: usize) -> u32 {
     register as u32
 }

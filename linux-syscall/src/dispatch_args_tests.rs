@@ -1492,16 +1492,16 @@ fn the_words_of_the_hints_and_the_syncs_about_a_file() {
                 "readahead read its count as an unsigned number"
             );
 
-            // `sync_file_range` judges its FLAGS first and its descriptor
-            // last, so a flag nobody has is EINVAL even about a file nobody
-            // opened -- and that is also what tells its fourth word from its
+            // `sync_file_range` looks its descriptor up first and judges its
+            // flags next (5.2+), so a flag nobody has is EINVAL about an open
+            // file -- and that is also what tells its fourth word from its
             // third, because the third in that place would be a flag it has.
             assert_eq!(
                 by_number(
                     sys,
                     Sys::SYNC_FILE_RANGE,
                     [
-                        A_DESCRIPTOR_OF_NOBODY,
+                        fd,
                         0,
                         SYNC_FILE_RANGE_WAIT_AFTER,
                         A_SYNC_FILE_RANGE_FLAG_OF_NOBODY,
