@@ -277,10 +277,13 @@ pub enum InputRoom {
     ///
     /// The byte is still processed -- VERASE and VKILL *have* to reach the
     /// discipline, or the terminal wedges at the one moment the user needs to
-    /// shorten the line -- and a data character is dropped instead of stored.
+    /// shorten the line -- and a data character takes the place of the line's
+    /// last byte, so the line stops growing but its newline still ends it.
     /// Linux calls this `overflow` and says why in its own comment: "let
     /// characters through without limit, so that erase characters will be
-    /// handled".
+    /// handled"; with the buffer full it does `ldata->read_head--` before the
+    /// byte goes in (`n_tty_receive_buf_common`). A line whose terminator
+    /// were dropped would never reach its reader.
     Process,
     /// Full, with committed input a reader has not taken yet.
     ///

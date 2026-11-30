@@ -540,7 +540,10 @@ fn the_type_the_range_the_descriptor_and_the_pointer_each_refuse_in_their_own_wa
                 "a range that starts before the file was accepted"
             );
 
-            let too_far = a_lock(F_WRLCK, SEEK_SET, i64::MAX, 1);
+            // The last byte may be OFFSET_MAX itself (`flock64_to_posix_lock`:
+            // `l_len - 1 > OFFSET_MAX - start`), so one byte at i64::MAX is a
+            // lock; two are not.
+            let too_far = a_lock(F_WRLCK, SEEK_SET, i64::MAX, 2);
             assert_eq!(
                 sys.sys_fcntl(fd, F_SETLK, &too_far as *const Flock as usize)
                     .await,
