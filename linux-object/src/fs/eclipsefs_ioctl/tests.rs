@@ -254,6 +254,7 @@ fn the_flag_bits_and_status_codes_are_the_ones_userspace_names() {
     assert_eq!(BTRFS_BALANCE_DATA, 0x1);
     assert_eq!(BTRFS_BALANCE_SYSTEM, 0x2);
     assert_eq!(BTRFS_BALANCE_METADATA, 0x4);
+    assert_eq!(BTRFS_BALANCE_FORCE, 0x8);
     assert_eq!(BTRFS_BALANCE_RESUME, 0x10);
     assert_eq!(BTRFS_BALANCE_ARGS_CONVERT, 0x100);
     assert_eq!(BTRFS_DEFRAG_RANGE_COMPRESS, 0x1);
@@ -1811,7 +1812,30 @@ fn devices_are_added_balanced_and_removed_by_ioctl() {
     for at in [16, 152] {
         put64(&mut bal, at + 56, BTRFS_AVAIL_ALLOC_BIT_SINGLE);
     }
+    // Back to single takes the metadata's second copy away, and `btrfs_balance`
+    // refuses that without `BTRFS_BALANCE_FORCE`: "balance: reduces metadata
+    // redundancy, use --force if you want this", EINVAL, nothing moved. One
+    // bad sector is then the end of the filesystem, so it is never silent.
+    assert_eq!(
+        ctx.ioctl(top, BTRFS_IOC_BALANCE_V2, &mut bal),
+        Err(LxError::EINVAL)
+    );
+    assert_eq!(
+        fs.inner.lock().profiles(),
+        (Profile::Raid1, Profile::Raid1),
+        "a refused balance converted something"
+    );
+    // `btrfs balance start -f`.
+    put64(
+        &mut bal,
+        0,
+        BTRFS_BALANCE_DATA | BTRFS_BALANCE_METADATA | BTRFS_BALANCE_FORCE,
+    );
     ctx.ioctl(top, BTRFS_IOC_BALANCE_V2, &mut bal).unwrap();
+    assert_eq!(
+        fs.inner.lock().profiles(),
+        (Profile::Single, Profile::Single)
+    );
     // Removed by path this time.
     ctx.ioctl(top, BTRFS_IOC_RM_DEV, &mut vol_args(0, "/dev/efs-extra"))
         .unwrap();

@@ -210,6 +210,9 @@ pub const BTRFS_FS_INFO_FLAG_METADATA_UUID: u64 = 1 << 2;
 pub const BTRFS_BALANCE_DATA: u64 = 1 << 0;
 pub const BTRFS_BALANCE_SYSTEM: u64 = 1 << 1;
 pub const BTRFS_BALANCE_METADATA: u64 = 1 << 2;
+/// `btrfs balance start -f`: allow a convert that lowers the metadata's
+/// redundancy.
+pub const BTRFS_BALANCE_FORCE: u64 = 1 << 3;
 pub const BTRFS_BALANCE_RESUME: u64 = 1 << 4;
 pub const BTRFS_BALANCE_ARGS_CONVERT: u64 = 1 << 8;
 
@@ -1416,6 +1419,17 @@ fn balance<C: Caller>(c: &C, buf: &mut [u8]) -> Result<(), Errno> {
     };
     let data = convert(BTRFS_BALANCE_DATA, 16)?;
     let meta = convert(BTRFS_BALANCE_METADATA, 152)?;
+    // `btrfs_balance`: "Allow to reduce metadata or system integrity only if
+    // force set for profiles with redundancy (copies, parity)". Metadata that
+    // survives a lost copy now, converted to a profile that does not, is
+    // EINVAL ("reduces metadata redundancy, use --force if you want this")
+    // unless BTRFS_BALANCE_FORCE is set. Data may go down freely.
+    if let Some(target) = meta {
+        let now = c.with(|fs| fs.profiles().1);
+        if now.tolerates() >= 1 && target.tolerates() == 0 && flags & BTRFS_BALANCE_FORCE == 0 {
+            return Err(EINVAL);
+        }
+    }
     let report = run(c, |fs| fs.balance(data, meta))?;
     let done = report.relocated + report.freed;
     put64(buf, 8, 0);
