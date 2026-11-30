@@ -744,20 +744,34 @@ impl NewChild for Process {
         if !new_proc.set_status_running() {
             return Err(ZxError::BAD_STATE);
         }
-        {
+        let filed = {
             let mut linux_parent_inner = linux_parent.inner.lock();
             // The parent could have exited while the copy ran. Its death
             // already drained `children` (`reparent_live_children_to_init`),
             // so inserting now would strand the child in a dead process's map
-            // where no `wait` will ever look. Skipping the insert is the
-            // correct outcome and not a loss: the child's own termination
-            // callback resolves its reaper with `reaper_for`, which walks past
-            // a dead parent to the nearest subreaper, or to init.
-            if !matches!(parent.status(), Status::Exited(_)) {
+            // where no `wait` will ever look.
+            let alive = !matches!(parent.status(), Status::Exited(_));
+            if alive {
                 linux_parent_inner
                     .children
                     .insert(new_proc.id(), new_proc.clone());
             }
+            alive
+        };
+        if !filed {
+            // And not filing it is no answer either: the child would run with
+            // a parent pointer naming a corpse, in nobody's `children`, so
+            // `getppid()` reads the dead pid (a stranger's, once it is
+            // recycled) and a subreaper's `wait` answers `ECHILD` for a child
+            // that is still running. Linux never makes that state:
+            // `copy_process` refuses the fork of a task with a fatal signal
+            // pending (`-EINTR`), checked under the same `tasklist_lock`
+            // `exit_notify` reparents under, so every child is either refused
+            // or handed to the reaper. Refuse it here too. It has no thread
+            // and no termination callback yet, so its exit tells nobody; the
+            // thread that asked is being killed with its process.
+            new_proc.exit(0);
+            return Err(ZxError::CANCELED);
         }
 
         // On termination: reparent this process's own still-live children to

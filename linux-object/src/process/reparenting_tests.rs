@@ -46,19 +46,35 @@ fn holds_zombie(proc: &Arc<Process>, child: KoID) -> bool {
 
 /// `fork_from` releases the parent's big lock for the address-space copy
 /// and takes it again to insert the child, so the parent can die in
-/// between. Its death already drained `children`, and an insert after it
-/// would hide the child in a corpse's map: nothing walks a dead process's
-/// children again, so no `wait` would ever reach it and its exit status
-/// would be collected by nobody.
+/// between. Its death already drained `children`, so the child cannot be
+/// filed under it; and a child filed under nobody runs with a parent
+/// pointer naming the corpse, so `getppid()` reads a dead (later a
+/// recycled) pid and a subreaper's `wait` answers `ECHILD` for a child that
+/// is still running. Linux never makes that state: `copy_process` refuses
+/// the fork of a task with a fatal signal pending (`-EINTR`), under the
+/// `tasklist_lock` that `exit_notify` reparents under. So the fork is
+/// refused, `EINTR`, and nothing of the child is left anywhere.
 #[test]
-fn a_child_forked_from_a_parent_that_just_died_is_not_stranded_on_it() {
-    let dying = a_process(46_301);
+fn a_fork_from_a_parent_that_just_died_is_refused() {
+    let top = a_process(46_301);
+    top.linux().set_child_subreaper(true);
+    let dying = a_child_of(&top);
     dying.exit(0);
-    let child = Process::fork_from(&dying).unwrap();
-    assert!(
-        !holds_child(&dying, child.id()),
-        "the child was filed under a dead parent, where no wait can find it"
+    let forked = Process::fork_from(&dying);
+    assert_eq!(
+        forked.as_ref().err().map(|e| LxError::from(*e)),
+        Some(LxError::EINTR),
+        "a child forked from a dead parent would be nobody's child"
     );
+    assert!(dying.linux().inner.lock().children.is_empty());
+    assert!(top.linux().inner.lock().children.len() <= 1);
+    let left_behind = ROOT_JOB
+        .process_ids()
+        .into_iter()
+        .filter_map(|id| ROOT_JOB.find_process(id))
+        .filter(|p| p.try_linux().and_then(|lp| lp.parent()).map(|pp| pp.id()) == Some(dying.id()))
+        .count();
+    assert_eq!(left_behind, 0, "the refused child is still in the job");
 }
 
 #[test]
@@ -396,28 +412,6 @@ fn a_child_that_was_never_adopted_dies_into_its_own_parent() {
     assert!(parent.signal().contains(Signal::SIGCHLD));
 }
 
-/// A child forked while its parent was dying was never filed under anyone
-/// (see the test at the top), and its parent pointer names the corpse. Its
-/// death has to walk past that corpse to the volunteer above it, or the
-/// exit status lands on a process that will never `wait` again.
-#[test]
-fn a_child_forked_from_a_dead_parent_dies_into_the_subreaper_above_it() {
-    let top = a_process(46_023);
-    top.linux().set_child_subreaper(true);
-    let dying = a_child_of(&top);
-    dying.exit(0);
-    let child = Process::fork_from(&dying).unwrap();
-    assert_eq!(ppid_of(&child), Some(dying.id()), "nobody adopted it");
-
-    child.exit(5);
-
-    assert!(
-        holds_zombie(&top, child.id()),
-        "the exit status went to the dead parent, where no wait will look"
-    );
-    assert!(!holds_zombie(&dying, child.id()));
-}
-
 /// `clone(2)` lets a parent pick the signal its child's death sends it, and
 /// an unprivileged one may pick any: it is only ever sent to itself. An
 /// adoption hands the child to a process that never chose it, so Linux
@@ -471,32 +465,4 @@ fn a_child_dies_with_the_signal_its_own_parent_chose() {
     let pending = parent_thread.lock_linux().signals;
     assert!(pending.contains(LinuxSignal::SIGUSR1));
     assert!(!pending.contains(LinuxSignal::SIGCHLD));
-}
-
-/// The same signal through the one door the adoption does not cover: a
-/// child forked while its parent was dying is filed under nobody, so
-/// nothing resets its choice, and its death walks past the corpse to the
-/// volunteer above it. That volunteer never chose the signal either.
-#[test]
-fn a_child_forked_from_a_dead_parent_dies_with_sigchld_whatever_was_chosen() {
-    let top = a_process(46_026);
-    top.linux().set_child_subreaper(true);
-    let top_thread = Thread::create_linux(&top).unwrap();
-    let dying = a_child_of(&top);
-    dying.exit(0);
-    let child = Process::fork_from(&dying).unwrap();
-    child.linux().set_exit_signal(LinuxSignal::SIGUSR1 as u8);
-    top_thread.lock_linux().signals = Sigset::default();
-
-    child.exit(0);
-
-    let pending = top_thread.lock_linux().signals;
-    assert!(
-        !pending.contains(LinuxSignal::SIGUSR1),
-        "a process that never chose the signal was sent it"
-    );
-    assert!(
-        pending.contains(LinuxSignal::SIGCHLD),
-        "the volunteer was not told the child died"
-    );
 }
