@@ -873,13 +873,14 @@ where
             virt_to_phys(desc as *const DmaDesc as usize) as u64,
             size_of::<DmaDesc>() as u64,
         );
-        if desc_get_own(desc) != 0 {
-            return false;
-        }
-
-        let tx_status = read_volatile((self.base + GETH_TX_DMA_STA) as *mut u32) & 0b111;
-        // from u-boot
-        tx_status == 0b000 || tx_status == 0b110
+        // The OWN bit and the room above are the whole answer. The TX DMA
+        // state is not asked: this used to accept only idle (000) and
+        // suspended (110), copied from U-Boot, whose send is synchronous with
+        // one frame in flight. Linux `stmmac_xmit` and Allwinner's `geth_xmit`
+        // queue whatever the DMA is doing and ring the poll-demand doorbell;
+        // with the U-Boot gate every frame sent while the previous one was
+        // still being fetched or sent got `NotReady`.
+        desc_get_own(desc) == 0
     }
 
     pub fn geth_send(&mut self, send_buff: &[u8]) -> Result<i32, &str> {

@@ -188,28 +188,31 @@ fn a_transmit_slot_the_dma_still_owns_is_not_a_slot_to_send_into() {
     );
 }
 
-/// `can_send` also asks the transmit DMA what it is doing, and accepts two of
-/// the eight states: idle (`000`) and suspended for want of a descriptor
-/// (`110`). The second one is the state a ring that has just run dry leaves
-/// the DMA in, so refusing it would stall the card exactly when there is
-/// something to send.
+/// `can_send` does not ask the transmit DMA what it is doing: ownership of a
+/// slot is the descriptor's OWN bit, which the test above pins, plus the room
+/// between the cursors. The sunxi GMAC is a Synopsys DW GMAC, and neither Linux
+/// `stmmac_xmit` nor Allwinner's `sunxi-gmac` `geth_xmit` reads the TX DMA
+/// state before it queues: they check the ring, set OWN and ring the
+/// poll-demand doorbell, which a running DMA simply takes as "there is more".
+///
+/// The gate used to be U-Boot's -- only idle (`000`) and suspended (`110`) --
+/// and U-Boot can afford it because its send is synchronous, one frame in
+/// flight. Here it answered `NotReady` to every frame sent while the previous
+/// one was still being fetched or sent, so a burst (a TCP window, a DHCP
+/// exchange) went out at one frame per DMA idle period, or not at all.
 #[test]
-fn a_transmit_dma_suspended_for_want_of_a_descriptor_can_still_be_given_one() {
+fn a_transmit_dma_in_any_state_can_be_given_a_free_descriptor() {
     let _dev = fake::with_phy(Phy::gigabit_partner());
     let mut nic = driver();
 
-    fake::write(GMAC_BASE + GETH_TX_DMA_STA, 0b110);
-    assert!(
-        nic.can_send(),
-        "suspended is where the DMA sits between frames"
-    );
-
-    fake::write(GMAC_BASE + GETH_TX_DMA_STA, 0b001);
-    assert!(
-        !nic.can_send(),
-        "but a DMA in the middle of fetching a descriptor is not handed \
-         another one on top of it"
-    );
+    for state in 0b000..=0b111u32 {
+        fake::write(GMAC_BASE + GETH_TX_DMA_STA, state);
+        assert!(
+            nic.can_send(),
+            "TX DMA state {:#05b} refused a free descriptor the ring had room for",
+            state
+        );
+    }
 }
 
 /// A descriptor the DMA finished with an error. The counters the driver keeps
