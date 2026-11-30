@@ -141,6 +141,13 @@ trap_from_user:
     ldp     x25, x26, [sp], #16
     ldp     x27, x28, [sp], #16
     ldp     x29, x30, [sp], #16
+    # and the kernel's fpcr and d8-d15, saved by `run_user`
+    ldr     x9, [sp], #16
+    msr     fpcr, x9
+    ldp     d8, d9, [sp], #16
+    ldp     d10, d11, [sp], #16
+    ldp     d12, d13, [sp], #16
+    ldp     d14, d15, [sp], #16
 
     ret
 
@@ -178,6 +185,18 @@ __vectors:
 .global run_user
 run_user:
     # x0 points to TrapFrame
+    # The kernel's own d8-d15 and fpcr first. AAPCS64 makes the low halves
+    # of v8-v15 callee-saved, and the kernel is built with NEON: LLVM may
+    # keep a value there across the call to `run_user`. Returning through
+    # `trap_from_user` leaves the USER's v registers live (SAVE_FP only
+    # copies them out), so without this the caller came back with the
+    # program's d8-d15 and the program's fpcr (rounding mode, flush-to-zero).
+    stp     d14, d15, [sp, #-16]!
+    stp     d12, d13, [sp, #-16]!
+    stp     d10, d11, [sp, #-16]!
+    stp     d8, d9, [sp, #-16]!
+    mrs     x9, fpcr
+    str     x9, [sp, #-16]!
     # save callee-saved registers x19-x29
     stp     x29, x30, [sp, #-16]!
     stp     x27, x28, [sp, #-16]!
