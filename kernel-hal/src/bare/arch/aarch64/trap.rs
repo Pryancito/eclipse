@@ -93,7 +93,13 @@ fn sync_handler(tf: &mut TrapFrame) {
             crate::KHANDLER.handle_page_fault(vaddr, flags)
         }
         TrapReason::SoftwareBreakpoint => breakpoint(&mut tf.elr),
-        other => error!(
+        // A panic, as on x86_64 and riscv64, and not a log line: returning
+        // leaves ELR at the instruction that trapped, so an undefined
+        // instruction, an alignment or external abort or a TLB conflict
+        // abort taken in the kernel faulted again, forever, on a CPU that
+        // usually held locks -- never reaching oops containment or the stop
+        // screen.
+        other => panic!(
             "Unsupported trap in kernel: {:?}, FAR_EL1: {:#x?}",
             other,
             FAR_EL1.get()
