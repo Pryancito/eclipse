@@ -23,8 +23,14 @@ fn one_line_with(lines: &[alloc::string::String], needle: &str) -> alloc::string
 }
 
 /// NV_PFAULT_FAULT_TYPE and NV_PFAULT_ACCESS_TYPE as Turing's
-/// dev_fault.ref.txt lists them; a code outside the table is a `?`, not
-/// a neighbour's name.
+/// dev_fault.h (tu102, NVIDIA open-gpu-kernel-modules) lists them; a code
+/// outside the table is a `?`, not a neighbour's name. The table defines
+/// every fault type 0x0..=0xf -- 0x8 PITCH_MASK_VIOLATION, 0x9
+/// WORK_CREATION, 0xb COMPRESSION_FAILURE, 0xc UNSUPPORTED_KIND, 0xd
+/// REGION_VIOLATION, 0xe POISONED, 0xf ATOMIC_VIOLATION among them -- and
+/// the access types 0x4 VIRT_ATOMIC_WEAK and 0xb PHYS_PREFETCH. A fault log
+/// that says `?` for a poisoned or a compression fault has lost the cause of
+/// the GPU error it is the first thing read for.
 #[test]
 fn the_fault_decoders_name_the_turing_codes_and_shrug_at_the_rest() {
     for (code, name) in [
@@ -36,11 +42,18 @@ fn the_fault_decoders_name_the_turing_codes_and_shrug_at_the_rest() {
         (5, "PRIV"),
         (6, "RO"),
         (7, "WO"),
+        (8, "PITCH_MASK"),
+        (9, "WORK_CREATION"),
         (0xa, "BAD_APERTURE"),
+        (0xb, "COMPRESSION_FAILURE"),
+        (0xc, "UNSUPPORTED_KIND"),
+        (0xd, "REGION"),
+        (0xe, "POISONED"),
+        (0xf, "ATOMIC"),
     ] {
         assert_eq!(fault_reason_name(code), name, "reason {code:#x}");
     }
-    for code in [8, 9, 0xb, 0x1f, u32::MAX] {
+    for code in [0x10, 0x1f, u32::MAX] {
         assert_eq!(fault_reason_name(code), "?", "reason {code:#x}");
     }
     for (code, name) in [
@@ -48,13 +61,15 @@ fn the_fault_decoders_name_the_turing_codes_and_shrug_at_the_rest() {
         (1, "WRITE"),
         (2, "ATOMIC"),
         (3, "PREFETCH"),
+        (4, "ATOMIC_WEAK"),
         (8, "PHYS_READ"),
         (9, "PHYS_WRITE"),
         (0xa, "PHYS_ATOMIC"),
+        (0xb, "PHYS_PREFETCH"),
     ] {
         assert_eq!(fault_access_name(code), name, "access {code:#x}");
     }
-    for code in [4, 7, 0xb, 0xf, u32::MAX] {
+    for code in [5, 6, 7, 0xc, 0xf, u32::MAX] {
         assert_eq!(fault_access_name(code), "?", "access {code:#x}");
     }
 }
