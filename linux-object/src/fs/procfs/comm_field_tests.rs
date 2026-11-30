@@ -376,7 +376,7 @@ fn a_nul_in_a_name_cannot_cut_a_c_reader_short() {
 /// on the way down, exactly when nothing else will.
 #[test]
 fn a_process_may_always_read_its_own_innards() {
-    let mine = a_process(9241, "self");
+    let mine = a_process(9244, "self");
     mine.linux().set_resuid(1000, 1000, 1000).unwrap();
     let root = a_process(9242, "root");
     // Itself: yes, whoever it is.
