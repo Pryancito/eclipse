@@ -917,6 +917,27 @@ impl Syscall<'_> {
                 // queue from the per-process table would move those waiters
                 // onto a queue nobody else can ever reach -- they would sleep
                 // for good. Linux keys both sides through `get_futex_key`.
+                //
+                // A NULL PRIVATE target is a valid key on Linux, as a NULL
+                // private source is above: `get_futex_key` checks the
+                // alignment (EINVAL) and `access_ok` (a range check NULL
+                // passes) and keys on the address, so the call succeeds.
+                // There is no word here to hang a queue on (the table holds a
+                // reference to each word, and none can be made to address
+                // 0), so such a call wakes its `val` and moves nobody: the
+                // waiters Linux would park on a queue only a FUTEX_WAKE of
+                // NULL could reach stay where they were instead.
+                if private && uaddr2 == 0 {
+                    let res = futex.requeue(
+                        val3 as i32,
+                        val as _,
+                        0,
+                        &futex,
+                        None,
+                        cmd == FUTEX_CMP_REQUEUE,
+                    );
+                    return res.map_err(Into::into);
+                }
                 let requeue_futex = match (op & FUTEX_PRIVATE_FLAG == 0)
                     .then(|| self.shared_futex(uaddr2))
                     .flatten()

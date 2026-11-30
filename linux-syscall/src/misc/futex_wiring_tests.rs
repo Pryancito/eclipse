@@ -898,24 +898,57 @@ fn a_compare_requeue_checks_the_word_before_it_moves_anybody() {
                 Ok(0),
                 "a plain requeue read the value it was given"
             );
-            // The target: not through the bounds check, so not EFAULT.
-            for bad in [0, to + 1] {
-                assert_eq!(
-                    futex(
-                        sys,
-                        from,
-                        FUTEX_CMP_REQUEUE | FUTEX_PRIVATE_FLAG,
-                        1,
-                        1,
-                        bad,
-                        5
-                    )
-                    .await,
-                    Err(LxError::EINVAL),
-                    "a requeue target at {:#x}",
-                    bad
-                );
-            }
+            // The target: not through the bounds check, so not EFAULT. A
+            // misaligned one is `get_futex_key`'s EINVAL; a NULL one is a
+            // valid private key there (alignment and `access_ok` are all it
+            // asks), so with nobody waiting the call answers 0 -- the same
+            // model the NULL source word follows in
+            // `a_futex_word_that_is_null_or_unaligned_is_refused_whatever_the_operation_asked`.
+            assert_eq!(
+                futex(
+                    sys,
+                    from,
+                    FUTEX_CMP_REQUEUE | FUTEX_PRIVATE_FLAG,
+                    1,
+                    1,
+                    0,
+                    5
+                )
+                .await,
+                Ok(0),
+                "a private requeue onto NULL"
+            );
+            // ... after the same comparison as any other target.
+            assert_eq!(
+                futex(
+                    sys,
+                    from,
+                    FUTEX_CMP_REQUEUE | FUTEX_PRIVATE_FLAG,
+                    1,
+                    1,
+                    0,
+                    4
+                )
+                .await,
+                Err(LxError::EAGAIN),
+                "a private requeue onto NULL skipped the comparison"
+            );
+            let bad = to + 1;
+            assert_eq!(
+                futex(
+                    sys,
+                    from,
+                    FUTEX_CMP_REQUEUE | FUTEX_PRIVATE_FLAG,
+                    1,
+                    1,
+                    bad,
+                    5
+                )
+                .await,
+                Err(LxError::EINVAL),
+                "a requeue target at {:#x}",
+                bad
+            );
         })
     });
 }
