@@ -417,9 +417,13 @@ fn the_ip_options_of_an_inet_socket() {
                 assert_eq!(get_int(&mut s, fd, IPPROTO_IP, IP_TTL), Ok(12), "{ty}");
                 assert_eq!(set_int(&mut s, fd, IPPROTO_IP, IP_TOS, 0x10), Ok(0));
                 assert_eq!(get_int(&mut s, fd, IPPROTO_IP, IP_TOS), Ok(0x10), "{ty}");
-                // `IP_HDRINCL` is of a raw socket only.
+                // `IP_HDRINCL` reads 0 on every inet socket: the get side
+                // of `do_ip_getsockopt` has no type check. Only setting it
+                // is a raw socket's (`do_ip_setsockopt`: `if (sk->sk_type
+                // != SOCK_RAW) return -ENOPROTOOPT;`).
+                assert_eq!(get_int(&mut s, fd, IPPROTO_IP, IP_HDRINCL), Ok(0), "{ty}");
                 assert_eq!(
-                    get(&mut s, fd, IPPROTO_IP, IP_HDRINCL),
+                    set_int(&mut s, fd, IPPROTO_IP, IP_HDRINCL, 1),
                     Err(LxError::ENOPROTOOPT),
                     "{ty}"
                 );
@@ -428,7 +432,10 @@ fn the_ip_options_of_an_inet_socket() {
     });
 }
 
-/// `do_ip_getsockopt` is inet's: an AF_UNIX socket has no IP options.
+/// `do_ip_getsockopt` is inet's: an AF_UNIX socket has no IP options, and
+/// says so with `EOPNOTSUPP` -- it has no `ops->getsockopt` at all, so
+/// `do_sock_getsockopt` (net/socket.c) answers that for every level but
+/// `SOL_SOCKET`, whatever the name.
 #[test]
 fn a_socket_that_is_not_inet_has_no_ip_options() {
     let proc = a_process(43_310);
@@ -436,8 +443,12 @@ fn a_socket_that_is_not_inet_has_no_ip_options() {
         Box::pin(async move {
             let mut s = own(sys);
             let fd = s.sys_socket(AF_UNIX, SOCK_DGRAM, 0).unwrap();
-            for name in [IP_TOS, IP_TTL, IP_MULTICAST_TTL] {
-                assert_eq!(get(&mut s, fd, IPPROTO_IP, name), Err(LxError::ENOPROTOOPT));
+            for name in [IP_TOS, IP_TTL, IP_MULTICAST_TTL, 999] {
+                assert_eq!(
+                    get(&mut s, fd, IPPROTO_IP, name),
+                    Err(LxError::EOPNOTSUPP),
+                    "{name}"
+                );
             }
             let fd = s.sys_socket(AF_INET, SOCK_DGRAM, 0).unwrap();
             assert_eq!(get(&mut s, fd, IPPROTO_IP, 999), Err(LxError::ENOPROTOOPT));

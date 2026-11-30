@@ -1126,6 +1126,16 @@ impl Syscall<'_> {
                 }
             }
             Level::IPPROTO_IP => {
+                let file_like = self.linux_process().get_file_like(sockfd.into())?;
+                let sock = file_like.as_socket()?;
+                // `do_ip_getsockopt` is inet-only (not UNIX/netlink/packet),
+                // and the others refuse the level before the name is
+                // looked at: AF_UNIX with `EOPNOTSUPP` (it has no
+                // `getsockopt` of its own), netlink and AF_PACKET with
+                // `ENOPROTOOPT` ([`level_not_handled`]).
+                if !sock.is_inet() {
+                    return Err(level_not_handled(sock, Level::IPPROTO_IP as usize));
+                }
                 let optname = match IpOptname::try_from(optname) {
                     Ok(optname) => optname,
                     Err(_) => {
@@ -1133,12 +1143,6 @@ impl Syscall<'_> {
                         return Err(LxError::ENOPROTOOPT);
                     }
                 };
-                let file_like = self.linux_process().get_file_like(sockfd.into())?;
-                let sock = file_like.as_socket()?;
-                // `do_ip_getsockopt` is inet-only (not UNIX/netlink/packet).
-                if !sock.is_inet() {
-                    return Err(LxError::ENOPROTOOPT);
-                }
                 match optname {
                     IpOptname::TOS => {
                         write_sockopt_out(out, optval, optlen, &sock.ip_tos().to_ne_bytes())
