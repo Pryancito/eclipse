@@ -608,17 +608,23 @@ pub(crate) unsafe fn poison_usable_region(base: usize, bytes: usize) {
 // cubra todas las paginas con `D` puesto cubre, por construccion, todo lo que
 // cualquier ocupante de este bloque haya escrito jamas.
 //
-// Y la pieza que lo hace barato: **el bit no se borra nunca**. Borrar `D` sin
-// derribar el TLB de todas las CPUs deja una ventana en la que una entrada de
-// TLB que ya trae `D` puesto absorbe la escritura y el hardware no vuelve a
-// tocar la tabla, o sea una pagina escrita que leeriamos como limpia --
-// justo el fallo que la cota no puede permitirse --, y un derribo de 512
-// paginas por retirada cuesta mas que los 105 us que ahorra. Sin borrarlo,
-// `D` solo acumula desde que se creo el mapeo, asi que la respuesta es
-// **monotona y conservadora**: puede sobrar region, nunca faltar. De paso, lo
-// que se obtiene es una marca de agua POR BLOQUE a lo largo de todas sus
-// encarnaciones, que es exactamente lo que hacia falta y lo que
-// `stack_high_water()` no es (un global muestreado solo en `sched_yield`).
+// **Cuando se puede borrar el bit, y cuando no.** Borrar `D` sin derribar el
+// TLB de todas las CPUs deja una ventana en la que una entrada de TLB que ya
+// trae `D` puesto absorbe la escritura y el hardware no vuelve a tocar la
+// tabla (Intel SDM vol. 3, 4.8), o sea una pagina escrita que leeriamos como
+// limpia -- justo el fallo que la cota no puede permitirse. Por eso el bit
+// solo se borra en un sitio, el gancho de marcar limpio
+// ([`set_stack_mark_clean_hook`]), y solo en el momento en que «no escrito
+// desde» y «tiene veneno» dicen lo mismo: un bloque recien envenenado ENTERO.
+// Un envenenado acotado no lo borra nunca. Y el gancho tiene que derribar el
+// TLB de todas las CPUs antes de volver; si el derribo no llego a alguna (una
+// CPU a la que no se pudo mandar la IPI, o una encendida que aun no las
+// atiende), vuelve a poner el bit en todo el bloque, que es el lado seguro.
+// Fuera de ese borrado, `D` solo acumula, asi que la respuesta es **monotona y
+// conservadora**: puede sobrar region, nunca faltar. Lo que se obtiene es una
+// marca de agua POR BLOQUE desde su ultimo envenenado entero, que es
+// exactamente lo que hacia falta y lo que `stack_high_water()` no es (un
+// global muestreado solo en `sched_yield`).
 //
 // La cota se pide en paginas de 4 KiB porque es la unidad del bit. La zona
 // utilizable ya esta partida en 4 KiB casi siempre: instalar las dos guardas
@@ -678,8 +684,12 @@ static STACK_MARK_CLEAN: spin::Mutex<Option<StackMarkCleanHook>> = spin::Mutex::
 /// dirty-depth hook only if **no CPU can write it without that write being
 /// recorded**: clearing the bit in the entry is not enough, every TLB that
 /// may hold the entry with the bit set has to drop it first. A hook that
-/// cannot promise that for a page leaves the page as it was. It is called
-/// from `Executor::new`, interrupts off, on a block nobody else may touch.
+/// cannot promise that for a page leaves the page as it was, or reading
+/// written: in particular a shootdown that skipped a CPU (unreachable, or
+/// online but not taking IPIs yet) has not made that promise for any page.
+/// It is called from `Executor::new`, interrupts off, on a block nobody else
+/// may touch; unlike the dirty-depth hook it may shoot down TLBs there, with
+/// a wait that keeps answering this CPU's own shootdowns.
 pub unsafe fn set_stack_mark_clean_hook(hook: StackMarkCleanHook) {
     *STACK_MARK_CLEAN.lock() = Some(hook);
 }

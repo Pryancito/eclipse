@@ -296,10 +296,20 @@ fn only_a_block_poisoned_whole_is_marked_clean() {
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     static SEEN_BASE: AtomicUsize = AtomicUsize::new(0);
     static SEEN_SIZE: AtomicUsize = AtomicUsize::new(0);
+    /// Calls that found a word of the region that was not poison yet.
+    static TOO_EARLY: AtomicUsize = AtomicUsize::new(0);
     fn clean(base: usize, size: usize) {
         CALLS.fetch_add(1, Ordering::SeqCst);
         SEEN_BASE.store(base, Ordering::SeqCst);
         SEEN_SIZE.store(size, Ordering::SeqCst);
+        // What "now holds poison and nothing else" means, checked when the
+        // hook runs: a hook called before the poison would forget writes
+        // that are still there, and the next bound would leave them.
+        // SAFETY: the region is the test's live buffer, handed over whole.
+        let words = unsafe { core::slice::from_raw_parts(base as *const u64, size / 8) };
+        if words.iter().any(|w| *w != STACK_POISON) {
+            TOO_EARLY.fetch_add(1, Ordering::SeqCst);
+        }
     }
     fn everything(_base: usize, size: usize) -> Option<usize> {
         Some(size)
@@ -318,7 +328,13 @@ fn only_a_block_poisoned_whole_is_marked_clean() {
     assert_eq!(CALLS.load(Ordering::SeqCst), 1);
     assert_eq!(SEEN_BASE.load(Ordering::SeqCst), base);
     assert_eq!(SEEN_SIZE.load(Ordering::SeqCst), size);
-    // And it was called after the poison, not before it.
+    // And it was called after the poison, not before it: the buffer
+    // started out `CLEAN`, so a hook run first would have seen that.
+    assert_eq!(
+        TOO_EARLY.load(Ordering::SeqCst),
+        0,
+        "marked clean too early"
+    );
     assert_eq!(poisoned_suffix(&buf), Some(size));
     drop(g);
 
@@ -332,14 +348,31 @@ fn only_a_block_poisoned_whole_is_marked_clean() {
     );
     drop(g);
 
-    // No dirty-depth hook at all is a whole poison too.
+    // No dirty-depth hook at all is a whole poison too. Dirty the buffer
+    // again first, so this call is checked for its order as well.
+    buf.fill(CLEAN);
     let g = with_dirty_depth_hook(None);
     // SAFETY: as above.
     unsafe { poison_usable_region_bounded(base, size) };
     assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        TOO_EARLY.load(Ordering::SeqCst),
+        0,
+        "marked clean too early"
+    );
+    // A block fresh from the allocator, poisoned whole without asking.
+    buf.fill(CLEAN);
+    // SAFETY: as above.
+    unsafe { super::poison_usable_region_whole(base, size) };
+    assert_eq!(CALLS.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        TOO_EARLY.load(Ordering::SeqCst),
+        0,
+        "marked clean too early"
+    );
     super::set_mark_clean_hook_for_test(None);
     // SAFETY: as above.
     unsafe { poison_usable_region_bounded(base, size) };
-    assert_eq!(CALLS.load(Ordering::SeqCst), 2, "no hook, no call");
+    assert_eq!(CALLS.load(Ordering::SeqCst), 3, "no hook, no call");
     drop(g);
 }

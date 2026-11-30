@@ -549,6 +549,29 @@ impl<L: PageTableLevel, PTE: GenericPTE> PageTableImpl<L, PTE> {
         cleared
     }
 
+    /// Record a write on every present 4 KiB page of `[base, base + size)`:
+    /// the undo of [`Self::clear_dirty_range`], for a caller whose flush did
+    /// not reach every CPU (`stack_guard::mark_clean`). Over-reporting is the
+    /// safe direction of [`Self::dirty_depth_from_top`], so every page gets
+    /// the bit, not only the ones that had it before.
+    ///
+    /// A plain read-modify-write of a live entry, which may lose an accessed
+    /// bit another CPU's walker sets in between; it cannot lose a dirty bit,
+    /// since it sets that one itself.
+    pub fn mark_dirty_range(&mut self, base: VirtAddr, size: usize) {
+        const PAGE: usize = PageSize::Size4K as usize;
+        for off in (0..size).step_by(PAGE) {
+            let vaddr = base + off;
+            let Ok(table) = self.p1_table_of_mut(vaddr) else {
+                continue;
+            };
+            let entry = &mut table[p1_index(vaddr)];
+            if entry.is_present() {
+                entry.set_dirty();
+            }
+        }
+    }
+
     pub fn clone_kernel(&self) -> Self {
         self.try_clone_kernel().expect("failed to alloc frame")
     }
@@ -2407,6 +2430,19 @@ mod walker_tests {
         // A write after it is seen again.
         set_bits(&pt, REGION + 6 * K, D);
         assert_eq!(pt.dirty_depth_from_top(REGION, 8 * K), Some(2 * K));
+    }
+
+    /// The undo of forgetting puts the writes back on every page, the ones
+    /// that never had them included: more than was there is the safe answer.
+    #[test]
+    fn writes_put_back_read_written_again() {
+        let mut pt = a_mapped_run::<PageTableLevel4>(REGION, 8);
+        set_bits(&pt, REGION + 6 * K, D);
+        assert_eq!(pt.clear_dirty_range(REGION, 8 * K), 1);
+        assert_eq!(pt.dirty_depth_from_top(REGION, 8 * K), Some(0));
+        pt.mark_dirty_range(REGION, 8 * K);
+        assert_eq!(pt.dirty_depth_from_top(REGION, 8 * K), Some(8 * K));
+        assert_eq!(pt.clear_dirty_range(REGION, 8 * K), 8, "every page");
     }
 
     /// Only the pages asked about are touched.
