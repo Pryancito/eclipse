@@ -1082,13 +1082,14 @@ impl Pty {
                 user_copy(UserOutPtr::<i32>::from(data).write(v))?;
                 Ok(0)
             }
+            // The session, not the foreground group, as on a VT (see
+            // `process::terminal_session`); `ENOTTY` when there is none.
             TIOCGSID => {
-                let mut sid = self.fg_pgrp.load(Ordering::Relaxed);
-                if sid <= 0 {
-                    sid = 1;
-                }
-                let v: i32 = sid;
-                user_copy(UserOutPtr::<i32>::from(data).write(v))?;
+                let fg = self.fg_pgrp.load(Ordering::Relaxed);
+                let caller = super::stdio::caller_process();
+                let sid = crate::process::terminal_session(fg, caller.as_ref())
+                    .ok_or(FsError::NotSupported)?;
+                user_copy(UserOutPtr::<i32>::from(data).write(sid as i32))?;
                 Ok(0)
             }
             // Virtual modem control lines (no real hardware behind a PTY).

@@ -280,3 +280,24 @@ mod the_thread_a_tid_names {
         assert!(find_thread_in(&job, tid).is_none());
     }
 }
+
+/// `TIOCGSID`'s answer: the session of the terminal's foreground group when
+/// somebody is in it, the caller's own session when nobody is, and nothing
+/// (`ENOTTY`) with neither.
+#[test]
+fn a_terminal_s_session_is_its_foreground_group_s_and_else_the_caller_s() {
+    let leader = a_process_in(&ROOT_JOB, 94_190);
+    leader.linux().become_session_leader(leader.id());
+    let job = a_process_in(&ROOT_JOB, 94_191);
+    job.linux().become_session_leader(leader.id());
+    job.linux().set_pgid_raw(job.id());
+    let stranger = a_process_in(&ROOT_JOB, 94_192);
+    stranger.linux().become_session_leader(stranger.id());
+
+    assert_eq!(terminal_session(94_191, Some(&stranger)), Some(94_190));
+    // A group nobody is in any more: the caller's session.
+    assert_eq!(terminal_session(94_199, Some(&stranger)), Some(94_192));
+    assert_eq!(terminal_session(0, Some(&job)), Some(94_190));
+    assert_eq!(terminal_session(0, None), None);
+    assert_eq!(terminal_session(-5, None), None);
+}

@@ -49,6 +49,33 @@ pub fn foreground_group_verdict(caller: &Arc<Process>, pgid: i32) -> LxResult<()
     Ok(())
 }
 
+/// `tcgetsid(3)` (`TIOCGSID`): the session a terminal belongs to, given the
+/// foreground group it records and the process asking.
+///
+/// Linux `tiocgsid()` (drivers/tty/tty_jobctrl.c) answers
+/// `pid_vnr(tty->session)`, and `ENOTTY` (`None` here) when the tty has no
+/// session. No controlling terminal is recorded in this kernel, so the tty's
+/// session is found through its foreground group instead: `tiocspgrp` only
+/// ever accepts a group of the tty's own session ([`foreground_group_verdict`]),
+/// so any live member of that group names it. With no foreground group, or
+/// none of its members left, the answer is the caller's own session -- the
+/// same assumption `TIOCGPGRP`'s fallback makes, that the caller is asking
+/// about its own controlling terminal. Both ioctls used to answer the
+/// foreground GROUP here, so `tcgetsid(fd) != getsid(0)` as soon as a shell
+/// put a job in the foreground.
+pub fn terminal_session(fg_pgrp: i32, caller: Option<&Arc<Process>>) -> Option<KoID> {
+    if fg_pgrp > 0 {
+        let fg = fg_pgrp as KoID;
+        if let Some(member) = all_live_processes()
+            .into_iter()
+            .find(|p| effective_pgid(p) == fg)
+        {
+            return Some(effective_sid(&member));
+        }
+    }
+    caller.map(effective_sid)
+}
+
 /// `getsid`: the effective session id of process `pid`, as [`get_process_pgid`].
 pub fn get_process_sid(pid: KoID) -> LxResult<KoID> {
     Ok(effective_sid(&find_task(pid).ok_or(LxError::ESRCH)?))
