@@ -2691,37 +2691,15 @@ impl DrmDev {
             DRM_IOCTL_GEM_CLOSE => {
                 let handle = unsafe { *(data as *const u32) };
                 // linux-object's own CREATE_DUMB/PRIME table first; a miss
-                // there might still be a driver-private handle (e.g.
-                // nouveau-uAPI GEM_NEW) the driver itself keeps track of.
-                // A nouveau GEM object's memory goes back to the RM inside
-                // `nouveau_gem_close`, and nothing here holds a reference to
-                // it, so any framebuffer still built on it has to be retired in
-                // the same breath -- otherwise `crtc_fb` keeps pointing at
-                // memory that now belongs to someone else. Dumb buffers are
-                // deliberately NOT retired: their fb holds an `Arc` on the VMO
-                // and outlives the handle, exactly as Linux does.
-                let generic_closed = drm::gem_close(handle);
-                let driver_closed = !generic_closed
-                    && self
-                        .driver()
-                        .map(|d| d.nouveau_gem_close(handle, drm::current_pid()))
-                        .unwrap_or(false);
-                if driver_closed {
-                    drm::retire_framebuffers_for_handle(handle);
-                    // The object itself went with that close (no holder
-                    // left): its flink name goes too. A generic object's
-                    // name is pruned inside `gem_close`.
-                    if zcore_drivers::scheme::gem_mmap::lookup(handle).is_none() {
-                        drm::forget_gem_name_of_driver_handle(handle);
-                    }
-                }
-                if generic_closed || driver_closed {
-                    // Drop the shared CPU-map cache entry; any live mmap Arc
-                    // keeps its pin until munmap/Drop.
+                // there might still be a driver-private handle (nouveau-uAPI
+                // GEM_NEW), which is one of THIS file's references or EINVAL
+                // (`drm::file_handles`).
+                if drm::gem_close(handle) {
                     drm::nouveau_cpu_vmo_forget(handle);
-                    // This open let go of the handle: a later PRIME import of
-                    // the same buffer is a new reference again.
                     self.file.forget_prime_import(handle);
+                    Ok(0)
+                } else if drm::file_handles::close_driver_handle(&self.file, self.driver(), handle)
+                {
                     Ok(0)
                 } else {
                     Err(FsError::InvalidParam)
@@ -3774,8 +3752,12 @@ impl DrmDev {
                     return Err(FsError::InvalidParam);
                 }
                 if let Some(driver) = self.driver() {
+                    let pid = drm::current_pid();
                     driver
-                        .ioctl_file(cmd, data, drm::current_pid(), self.file_owner())
+                        .ioctl_file(cmd, data, pid, self.file_owner())
+                        .inspect(|_| {
+                            drm::file_handles::after_driver_ioctl(&self.file, cmd, data, pid)
+                        })
                         // Map the driver's errno through instead of folding it
                         // all into DeviceError(EIO): mesa distinguishes them
                         // (e.g. `nouveau_ws_context_killed` tests specifically
@@ -6753,6 +6735,8 @@ fn drm_ioctl(dev: &DrmDev, cmd: u32, data: usize) -> Result<usize> {
     // say what was ASKED (`GETPARAM` param 13, `GEM_INFO` handle 7), not what
     // came back -- the answer is already in `ret`.
     let arg0 = first_arg_word(cmd, data);
+    // `drm_gem_release` of the files closed since the last ioctl.
+    drm::file_handles::drain_closed_files();
     let ret = drm_ioctl_reconciled(cmd, data, |canon, kdata| {
         dev.drm_ioctl_dispatch(canon, kdata)
     });
@@ -7066,6 +7050,8 @@ mod off_crtc_event_tests;
 #[cfg(test)]
 mod wait_vblank_validation_tests;
 
+#[cfg(test)]
+mod file_handles_tests;
 #[cfg(test)]
 mod prime_import_close_tests;
 

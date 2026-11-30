@@ -33,10 +33,24 @@
 
 use super::{NvidiaGpu, NOUVEAU_GEM_BYTES, ZOMBIE_PID_BASE};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-/// Hard cap on a single `GEM_NEW` allocation (`GEM_NEW_MAX_SINGLE`).
+/// Hard cap on a single `GEM_NEW` allocation (`GEM_NEW_MAX_SINGLE`), for
+/// the placements that need it: see [`single_cap_applies`].
 pub(super) const MAX_SINGLE: u64 = 256 << 20;
+
+/// [`MAX_SINGLE`] only for memory that must be one block
+/// (`nvidia.gem_vram_cap`, ON by default). `nvidia.gem_vram_cap=off` caps
+/// every domain again, VRAM-only included.
+static CAP_BY_PLACEMENT: AtomicBool = AtomicBool::new(true);
+
+pub fn set_cap_by_placement(v: bool) {
+    CAP_BY_PLACEMENT.store(v, Ordering::Relaxed);
+}
+
+pub(crate) fn cap_by_placement() -> bool {
+    CAP_BY_PLACEMENT.load(Ordering::Relaxed)
+}
 /// The card's limit when its VRAM size is unknown.
 const FALLBACK_CARD_CAP: u64 = 4 << 30;
 /// How far the live total climbs between two breakdowns.
@@ -218,10 +232,41 @@ pub(super) fn note_growth(gpu: &NvidiaGpu) {
     );
 }
 
+/// Whether [`MAX_SINGLE`] holds for an object placed at `placement`.
+///
+/// The cap came in with the first quotas (`GEM_NEW_MAX_SINGLE`, 19-sep-2026,
+/// next to a per-process and a global ceiling) as a sanity bound, with no
+/// reason given beyond that; it was not sized to BAR1 or to an RM limit.
+/// What it does guard is memory that has to be one block:
+///
+/// - host memory (`Sysmem`, GART): one contiguous `drivers_dma_alloc` run
+///   (`eclipse_rm_mem.c`), and everything after it -- `gem_mmap`, PRIME,
+///   KMS, the copy-engine present -- takes one `(phys, size)`. A long-running
+///   system fails a large contiguous run long before it runs out of memory.
+/// - mapped VRAM (`VramMapped`): contiguous VRAM (`GEM_ALLOC_VRAM_CONTIGUOUS`)
+///   behind BAR1, whose own limit is [`super::gem_vram::bar1_budget`], and
+///   which falls back to the host block above when BAR1 says no.
+///
+/// A VRAM-only object (`Vram`) is neither: the RM allocates it as vidmem it
+/// may scatter (`gem_alloc` with no contiguous flag), it has no CPU mapping
+/// and never takes BAR1. Linux has no per-object cap for it either
+/// (`nouveau_gem_new` / `nouveau_bo_alloc` only check the size against the
+/// memory there is). The card's limit below still bounds it, and the RM
+/// says no when the VRAM is gone. The RM's own bookkeeping for a scattered
+/// object grows with it (its page array, at most 2 MiB of kernel heap per
+/// GiB at 4 KiB pages), far under `os_alloc_mem`'s 256 MiB ceiling.
+pub(super) fn single_cap_applies(
+    placement: super::gem_vram::Placement,
+    by_placement: bool,
+) -> bool {
+    !by_placement || placement != super::gem_vram::Placement::Vram
+}
+
 /// The quota check `GEM_NEW` makes before the RM is asked. `Err` carries
 /// the reason, already logged.
 pub(super) fn check(gpu: &NvidiaGpu, pid: u64, size: u64, domain: u32) -> Result<(), i32> {
-    if size > MAX_SINGLE {
+    let placement = super::gem_vram::placement_now(domain);
+    if size > MAX_SINGLE && single_cap_applies(placement, cap_by_placement()) {
         report_enomem(
             gpu,
             "larger than the single-allocation cap",
@@ -264,6 +309,17 @@ mod tests {
         assert_eq!(card_cap(8192), 16 << 30);
         assert_eq!(card_cap(0), 4 << 30);
         assert_eq!(card_cap(1024), 4 << 30);
+    }
+
+    #[test]
+    fn the_single_cap_is_for_contiguous_placements_only() {
+        use super::super::gem_vram::Placement;
+        assert!(single_cap_applies(Placement::Sysmem, true));
+        assert!(single_cap_applies(Placement::VramMapped, true));
+        assert!(!single_cap_applies(Placement::Vram, true));
+        for p in [Placement::Sysmem, Placement::VramMapped, Placement::Vram] {
+            assert!(single_cap_applies(p, false), "nvidia.gem_vram_cap=off");
+        }
     }
 
     #[test]

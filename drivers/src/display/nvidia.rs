@@ -229,7 +229,7 @@ pub use boot_edid::{boot_edid, set_boot_edid};
 /// logic change.
 mod gem_free_queue;
 /// `GEM_NEW`'s per-card quota and its `ENOMEM` report.
-mod gem_quota;
+pub(super) mod gem_quota;
 mod gpu_ready;
 
 /// The CRTC and plane ids a card advertises, which used to be the SAME two
@@ -12625,10 +12625,10 @@ impl NvidiaGpu {
                 // `record_gem_new` still notes the kind for
                 // /proc/gpudbg.
                 // VRAM-only is true LOCAL (`NV01_MEMORY_LOCAL_USER`) with no
-                // CPU mapping; GART stays sysmem; GART|VRAM (a dma-buf NVK
-                // wants device-local) is sysmem too, unless `nvidia.gem_vram`
-                // puts it in VRAM mapped through BAR1. See `gem_vram`.
-                let placement = gem_vram::placement(req.info.domain, gem_vram::enabled());
+                // CPU mapping; GART stays sysmem; GART|VRAM and VRAM|MAPPABLE
+                // are sysmem too, unless `nvidia.gem_vram` puts them in VRAM
+                // mapped through BAR1. See `gem_vram`.
+                let placement = gem_vram::placement_now(req.info.domain);
                 let sysmem = placement == gem_vram::Placement::Sysmem;
                 if req.info.size == 0 || req.info.size > u32::MAX as u64 {
                     return Err(nv::EINVAL);

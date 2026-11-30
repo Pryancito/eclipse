@@ -57,6 +57,30 @@ pub(crate) fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
+/// `VRAM | MAPPABLE` gets a CPU mapping (`nvidia.gem_mappable`, ON by
+/// default): see [`placement`]. `nvidia.gem_mappable=off` puts it back where
+/// it was, VRAM with no mapping.
+static MAPPABLE: AtomicBool = AtomicBool::new(true);
+
+pub fn set_mappable_enabled(v: bool) {
+    MAPPABLE.store(v, Ordering::Relaxed);
+}
+
+pub(crate) fn mappable_enabled() -> bool {
+    MAPPABLE.load(Ordering::Relaxed)
+}
+
+/// [`placement`] for this boot's switches: the one `GEM_NEW` and its quota
+/// ask. With `nvidia.gem_mappable=off` the `MAPPABLE` bit is not looked at.
+pub(super) fn placement_now(domain: u32) -> Placement {
+    let domain = if mappable_enabled() {
+        domain
+    } else {
+        domain & !nv::NOUVEAU_GEM_DOMAIN_MAPPABLE
+    };
+    placement(domain, enabled())
+}
+
 /// Where an object goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Placement {
@@ -71,17 +95,23 @@ pub(super) enum Placement {
 
 /// The placement for a request's `domain`. `vram_mapped` is the hatch.
 ///
-/// Only `VRAM | GART` takes the mapped VRAM path: it is the request that
-/// needs both a CPU address and the GPU's own memory, and the one a
-/// scanout buffer arrives with. A `VRAM`-only object never gets a CPU
-/// mapping (BAR1 would not hold NVK's device-local memory), and `GART`
+/// Only `VRAM | GART` and `VRAM | MAPPABLE` take the mapped VRAM path: they
+/// are the requests that need both a CPU address and the GPU's own memory.
+/// `VRAM | GART` is what a scanout buffer arrives with; `VRAM | MAPPABLE` is
+/// NVK's `DEVICE_LOCAL | HOST_VISIBLE` memory type, which it mmaps at
+/// `vkMapMemory` (Linux maps any VRAM object through BAR1 on a fault, see
+/// `NOUVEAU_GEM_DOMAIN_MAPPABLE`). Without the hatch both go to host memory:
+/// still usable by the GPU and mappable by the CPU, only slower to the GPU.
+/// `VRAM | MAPPABLE` used to be plain VRAM with no CPU address, and the map
+/// failed (`VK_ERROR_MEMORY_MAP_FAILED`). A `VRAM`-only object never gets a
+/// CPU mapping (BAR1 would not hold NVK's device-local memory), and `GART`
 /// alone stays host memory, as in nouveau.
 pub(super) fn placement(domain: u32, vram_mapped: bool) -> Placement {
     let want_vram = domain & nv::NOUVEAU_GEM_DOMAIN_VRAM != 0;
-    let want_gart = domain & nv::NOUVEAU_GEM_DOMAIN_GART != 0;
-    if want_vram && want_gart && vram_mapped {
+    let want_cpu = domain & (nv::NOUVEAU_GEM_DOMAIN_GART | nv::NOUVEAU_GEM_DOMAIN_MAPPABLE) != 0;
+    if want_vram && want_cpu && vram_mapped {
         Placement::VramMapped
-    } else if want_gart || !want_vram {
+    } else if want_cpu || !want_vram {
         Placement::Sysmem
     } else {
         Placement::Vram
@@ -228,11 +258,12 @@ fn sysmem_pa(t: &Target, h_memory: u32) -> Option<u64> {
 static FIRST_MAPPED: AtomicBool = AtomicBool::new(false);
 static FALLBACK_LOGGED: AtomicBool = AtomicBool::new(false);
 
-/// Say once why a `VRAM | GART` object went to host memory after all.
+/// Say once why a `VRAM | GART` (or `VRAM | MAPPABLE`) object went to host
+/// memory after all.
 fn fall_back(t: &Target, why: alloc::string::String) -> Option<Placed> {
     if !FALLBACK_LOGGED.swap(true, Ordering::Relaxed) {
         crate::klog_warn!(
-            "[nouveau-uapi] GEM_NEW handle={} ({} B, VRAM|GART): {} -- va a memoria del \
+            "[nouveau-uapi] GEM_NEW handle={} ({} B, VRAM|GART o VRAM|MAPPABLE): {} -- va a memoria del \
              sistema como antes (solo se avisa la primera vez)",
             t.handle,
             t.size,

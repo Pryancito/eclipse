@@ -1318,6 +1318,18 @@ fn primary_main(config: kernel_hal::KernelConfig) {
                      dibujado (puede aparecer tearing)"
                 );
             }
+            // GEM handles per open file, ON by default: a GEM_CLOSE closes a
+            // reference of the file it comes on (EINVAL for one that file does
+            // not hold, as Linux answers), and a closed file's handles are
+            // released at the next DRM ioctl instead of at process exit.
+            // `drm.gem_per_file=0` counts closes by pid again, as before.
+            if kernel_hal::cmdline::is_off(&options.cmdline, "drm.gem_per_file") {
+                linux_object::fs::devfs::drm::file_handles::set_gem_per_file_enabled(false);
+                klog_info!(
+                    "Eclipse: drm.gem_per_file=0 -- los GEM handles vuelven a contarse por \
+                     proceso (un GEM_CLOSE de otro fd puede quitar una referencia ajena)"
+                );
+            }
             // Diagnostico, apagado siempre salvo que se pida: cada present
             // lee la caja de dano una segunda vez y avisa si los pixeles
             // cambiaron mientras el kernel los copiaba, o sea si el cliente
@@ -1581,6 +1593,30 @@ fn primary_main(config: kernel_hal::KernelConfig) {
                 klog_info!(
                     "Eclipse: nvidia.gem_vram -- buffers VRAM|GART en VRAM, mapeados por BAR1 \
                      (flip de nvkms sin copias)"
+                );
+            }
+            // `VRAM | MAPPABLE` (NVK's DEVICE_LOCAL | HOST_VISIBLE memory,
+            // which it mmaps) gets a CPU mapping, ON by default: in VRAM
+            // behind BAR1 with `nvidia.gem_vram`, in host memory without it,
+            // as `VRAM | GART`. Before, it was VRAM with no mapping and
+            // vkMapMemory failed. `nvidia.gem_mappable=off` restores that.
+            if kernel_hal::cmdline::is_off(&options.cmdline, "nvidia.gem_mappable") {
+                kernel_hal::drivers::set_gem_mappable_enabled(false);
+                klog_info!(
+                    "Eclipse: nvidia.gem_mappable=off -- VRAM|MAPPABLE queda en VRAM sin \
+                     mapeo de CPU (vkMapMemory falla en esa memoria)"
+                );
+            }
+            // GEM_NEW's 256 MiB single-object cap, ON by default only for
+            // memory that must be one block (host memory, VRAM behind BAR1):
+            // a VRAM-only object is the RM's scattered vidmem, bounded by the
+            // card's limit as in Linux. `nvidia.gem_vram_cap=off` caps every
+            // domain again.
+            if kernel_hal::cmdline::is_off(&options.cmdline, "nvidia.gem_vram_cap") {
+                kernel_hal::drivers::set_gem_vram_cap_enabled(false);
+                klog_info!(
+                    "Eclipse: nvidia.gem_vram_cap=off -- tope de 256 MiB por GEM_NEW tambien \
+                     para VRAM sola"
                 );
             }
             // The GPU policy BEFORE init(1) is spawned, not after.

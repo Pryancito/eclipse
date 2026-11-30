@@ -40,6 +40,46 @@ fn only_a_vram_or_gart_request_moves_and_only_with_the_hatch() {
     );
 }
 
+/// `VRAM | MAPPABLE` is NVK's `DEVICE_LOCAL | HOST_VISIBLE` memory, which it
+/// mmaps: it goes where `VRAM | GART` goes, mapped VRAM under the hatch and
+/// host memory without it, never VRAM with no CPU address.
+#[test]
+fn a_mappable_vram_request_gets_a_cpu_mapping_like_vram_or_gart() {
+    const MAPPABLE: u32 = nv::NOUVEAU_GEM_DOMAIN_MAPPABLE;
+    assert_eq!(MAPPABLE, 1 << 3, "nouveau_drm.h");
+    assert_eq!(placement(VRAM | MAPPABLE, true), Placement::VramMapped);
+    assert_eq!(placement(VRAM | MAPPABLE, false), Placement::Sysmem);
+    assert_eq!(
+        placement(VRAM | MAPPABLE | nv::NOUVEAU_GEM_DOMAIN_NO_SHARE, false),
+        Placement::Sysmem
+    );
+    assert_eq!(
+        placement(VRAM | GART | MAPPABLE, true),
+        Placement::VramMapped
+    );
+    assert_eq!(placement(GART | MAPPABLE, true), Placement::Sysmem);
+}
+
+/// `nvidia.gem_mappable=off`: the bit is not looked at, so `VRAM | MAPPABLE`
+/// is VRAM with no mapping again, as before the switch existed.
+#[test]
+fn without_gem_mappable_the_bit_is_ignored() {
+    let _g = LOCK.lock();
+    let (was, hatch) = (mappable_enabled(), enabled());
+    const MAPPABLE: u32 = nv::NOUVEAU_GEM_DOMAIN_MAPPABLE;
+    set_enabled(false);
+    set_mappable_enabled(true);
+    assert_eq!(placement_now(VRAM | MAPPABLE), Placement::Sysmem);
+    set_mappable_enabled(false);
+    assert_eq!(placement_now(VRAM | MAPPABLE), Placement::Vram);
+    assert_eq!(placement_now(VRAM | GART), Placement::Sysmem, "untouched");
+    set_enabled(true);
+    assert_eq!(placement_now(VRAM | MAPPABLE), Placement::Vram);
+    assert_eq!(placement_now(VRAM | GART), Placement::VramMapped);
+    set_enabled(hatch);
+    set_mappable_enabled(was);
+}
+
 #[test]
 fn the_rm_keeps_a_share_of_bar1() {
     assert_eq!(bar1_budget(256 * MIB), 192 * MIB);
