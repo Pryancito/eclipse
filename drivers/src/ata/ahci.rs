@@ -574,8 +574,25 @@ impl AhciPort {
         }
     }
 
+    /// Stop the command engine only: clear PxCMD.ST and wait for CR, leaving
+    /// FIS reception running. That is all an error recovery or a COMRESET
+    /// needs (AHCI 1.3.1 section 6.2.2.2, and Linux `ahci_stop_engine`, which
+    /// touches ST alone); FRE has to come down only before PxFB is
+    /// reprogrammed, which is `init`'s business and not a reset's.
+    fn stop_command_engine(&self) {
+        self.write_reg(PORT_CMD, self.read_reg(PORT_CMD) & !CMD_ST);
+        if !wait_until(ENGINE_STOP_TIMEOUT_US, || {
+            self.read_reg(PORT_CMD) & CMD_CR == 0
+        }) {
+            warn!(
+                "[AHCI] Port {} stop_command_engine timeout (CR stuck)",
+                self.port_idx
+            );
+        }
+    }
+
     fn start_engine(&self) {
-        // AHCI spec: wait for CR to clear before setting FRE and ST.
+        // AHCI spec: wait for CR to clear before setting ST.
         if !wait_until(ENGINE_STOP_TIMEOUT_US, || {
             self.read_reg(PORT_CMD) & CMD_CR == 0
         }) {
@@ -584,7 +601,23 @@ impl AhciPort {
                 self.port_idx
             );
         }
-        self.write_reg(PORT_CMD, self.read_reg(PORT_CMD) | CMD_FRE | CMD_ST);
+        // PxCMD.ST "shall only be set to '1' by software after PxCMD.FRE has
+        // been set to '1'" (AHCI 1.3.1 section 3.3.7). Both used to go in one
+        // write, which is what `reset_port` did after `stop_engine` had taken
+        // FRE down: the HBA was told to fetch commands before it was receiving
+        // FISes, and how it reacts to that is not defined.
+        if self.read_reg(PORT_CMD) & CMD_FRE == 0 {
+            self.write_reg(PORT_CMD, self.read_reg(PORT_CMD) | CMD_FRE);
+            if !wait_until(ENGINE_STOP_TIMEOUT_US, || {
+                self.read_reg(PORT_CMD) & CMD_FR != 0
+            }) {
+                warn!(
+                    "[AHCI] Port {} start_engine timeout (FR not set)",
+                    self.port_idx
+                );
+            }
+        }
+        self.write_reg(PORT_CMD, self.read_reg(PORT_CMD) | CMD_ST);
     }
 
     fn init(&self) -> bool {
@@ -650,7 +683,10 @@ impl AhciPort {
     }
 
     fn reset_port(&self) {
-        self.stop_engine();
+        // ST down is what takes the port out of a fatal error (AHCI 1.3.1
+        // section 6.2.2.1); FIS reception stays on, as Linux keeps it across
+        // `ahci_do_hardreset`.
+        self.stop_command_engine();
         // COMRESET: set DET=1, wait ≥1 ms (AHCI spec §10.4.2), then clear DET
         self.write_reg(PORT_SCTL, (self.read_reg(PORT_SCTL) & !0xF) | 1);
         udelay(COMRESET_US);

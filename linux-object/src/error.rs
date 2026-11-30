@@ -465,6 +465,7 @@ impl From<&FsError> for LxError {
             FsError::NoKey => LxError::ENOKEY,
             FsError::OutOfRange => LxError::ERANGE,
             FsError::StaleHandle => LxError::ESTALE,
+            FsError::ProtocolNotAvailable => LxError::ENOPROTOOPT,
         }
     }
 }
@@ -736,6 +737,7 @@ mod errno_tests {
             (FsError::NoSuchDeviceOrAddress, LxError::ENXIO),
             (FsError::NoKey, LxError::ENOKEY),
             (FsError::OutOfRange, LxError::ERANGE),
+            (FsError::ProtocolNotAvailable, LxError::ENOPROTOOPT),
         ] {
             let name = alloc::format!("{:?}", fs);
             // Both impls, on the same value: the borrowing one is what an

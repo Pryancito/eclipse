@@ -1568,9 +1568,17 @@ impl Stdin {
     /// losing it here would be losing it exactly when it is needed -- and only
     /// the storing stops. A character goes in whole or not at all, so a queue
     /// can end up to three bytes over the bound; what matters is that it stops.
+    ///
+    /// Except for a canonical line that is all the queue holds
+    /// ([`InputRoom::Process`]): there the character takes the place of the
+    /// line's last one, as Linux's `read_head--` in `n_tty_receive_buf_common`
+    /// does, so the line stops growing and its newline still ends it.
     fn store_char(&self, c: char, canonical: bool) -> bool {
         let mut canon = self.canon_buf.lock();
         let mut buf = self.buf.lock();
+        if canonical && input_room(buf.len(), editing_bytes(&canon), true) == InputRoom::Process {
+            while !has_input_room(buf.len(), editing_bytes(&canon)) && canon.pop_back().is_some() {}
+        }
         if !has_input_room(buf.len(), editing_bytes(&canon)) {
             return false;
         }
@@ -1826,9 +1834,9 @@ impl Stdin {
                 // A line is delivered to readers on newline or on either of the
                 // configurable end-of-line delimiters (VEOL / VEOL2).
                 //
-                // Not on one that did not fit: a line that cannot hold its own
-                // terminator is not a line to hand the reader, and the user
-                // still has VERASE and VKILL to shorten it with.
+                // Not on one that did not fit -- which only happens with input
+                // already committed and unread: a line that is all the queue
+                // holds always takes its terminator (see `store_char`).
                 let is_eol = c == '\n'
                     || (c_cc[VEOL] != 0 && c as u8 == c_cc[VEOL])
                     || (c_cc[VEOL2] != 0 && c as u8 == c_cc[VEOL2]);
@@ -3474,21 +3482,27 @@ mod line_discipline_tests {
     }
 
     #[test]
-    fn a_line_that_fills_the_queue_does_not_commit() {
+    fn a_line_that_fills_the_queue_still_commits() {
+        // Linux never refuses the terminator of a line that is all the queue
+        // holds: `n_tty_receive_buf_common` (`overflow = ldata->icanon &&
+        // ldata->canon_head == tail`, then `ldata->read_head--`) lets each
+        // byte past the bound take the place of the line's last one, so the
+        // newline lands and the line is delivered, cut short. It used to be
+        // dropped, and a 4 KiB line typed or pasted hung its reader.
         let _g = SERIAL.lock();
         let s = cooked();
         for _ in 0..N_TTY_BUF_SIZE {
             s.push('x');
         }
-        // The newline does not fit either, so the line is not handed over: a
-        // line that cannot hold its own terminator is not one to deliver.
+        s.push('y');
+        assert_eq!(s.canon_buf.lock().len(), N_TTY_BUF_SIZE, "not grown");
         s.push('\n');
-        assert!(!s.can_read());
-        assert_eq!(s.canon_buf.lock().len(), N_TTY_BUF_SIZE);
-        // One column back and it ends.
-        s.push(DEL);
-        s.push('\n');
-        assert_eq!(drain_bytes(&s).len(), N_TTY_BUF_SIZE);
+        assert!(s.can_read());
+        assert!(s.canon_buf.lock().is_empty());
+        let line = drain_bytes(&s);
+        assert_eq!(line.len(), N_TTY_BUF_SIZE);
+        assert_eq!(line.last(), Some(&b'\n'));
+        assert!(line[..N_TTY_BUF_SIZE - 1].iter().all(|&b| b == b'x'));
     }
 
     #[test]

@@ -868,12 +868,23 @@ const _TX_DESC_SIZE: () = assert!(core::mem::size_of::<TxDesc>() == 16);
 
 #[inline(always)]
 unsafe fn mmio_read(base: usize, reg: usize) -> u32 {
-    read_volatile((base + reg * 4) as *const u32)
+    let val = read_volatile((base + reg * 4) as *const u32);
+    // A read has side effects on this card too: ICR is read-to-clear. The
+    // fake applies it to every window, the ring tests' plain memory included.
+    #[cfg(test)]
+    e1000e_fake::on_read(base, reg, val);
+    val
 }
 
 #[inline(always)]
 unsafe fn mmio_write(base: usize, reg: usize, val: u32) {
+    // IMS/IMC set and clear bits of a mask that the write itself does not
+    // hold, so the fake needs what was there before the write lands.
+    #[cfg(test)]
+    let old = read_volatile((base + reg * 4) as *const u32);
     write_volatile((base + reg * 4) as *mut u32, val);
+    #[cfg(test)]
+    e1000e_fake::interrupt_registers(base, reg, val, old);
     // The register is written BEFORE the card sees it, which is the order real
     // hardware has. Under test the one that sees it is the fake MAC, and that
     // reaction is the only seam the tests need: an MDIC nobody answers is a PHY
@@ -6580,11 +6591,9 @@ mod scheme_tests {
         assert_eq!(*kept.interrupts.lock(), 1);
         assert_eq!(*kept.dones.lock(), 0, "nobody looked for it");
         assert!(!iface.poll_pending.load(Ordering::SeqCst), "no bottom half");
-        assert_eq!(
-            reg(&iface, E1000E_IMC),
-            0xFFFF_FFFF,
-            "masked until looked at"
-        );
+        // IMS reads back the card's mask (IMS sets bits, IMC clears them),
+        // not the last value written: the fake models both.
+        assert_eq!(reg(&iface, E1000E_IMS), 0, "masked until looked at");
         // The borrower looks.
         NetScheme::poll(&iface).unwrap();
         assert_eq!(*kept.dones.lock(), 1);
@@ -6595,7 +6604,8 @@ mod scheme_tests {
             core::ptr::write_volatile((iface.base + E1000E_STATUS * 4) as *mut u32, 0);
         }
         assert_eq!(iface.send(&[0u8; 60]), Err(DeviceError::NotReady));
-        assert_eq!(reg(&iface, E1000E_IMS), ICR_TXDW);
+        // TXDW is added to the mask; the rest stays as the look left it.
+        assert_eq!(reg(&iface, E1000E_IMS), IMS_REARM);
         // Looked at again, the borrower has tried again and did not ask.
         NetScheme::poll(&iface).unwrap();
         assert_eq!(reg(&iface, E1000E_IMS), IMS_REARM & !ICR_TXDW);

@@ -82,10 +82,12 @@
 //! every mapping is fatal to its channel instead of a fault UVM serves, which
 //! nothing served here relies on.
 //!
-//! UVM_DEINITIALIZE succeeds and does nothing, as there. Every other command
-//! is ENOSYS, the module's answer to one it does not know, and is logged by
-//! name the first time it is asked for: that line says what the next batch
-//! needs. A served call that fails is logged too, with its status, the
+//! UVM_DEINITIALIZE succeeds and does nothing, as there. A command the
+//! module has that is not served here yet is ENOSYS, and is logged by name
+//! the first time it is asked for: that line says what the next batch
+//! needs. A command the module does not have at all is EINVAL, the module's
+//! own answer: `uvm_ioctl` falls through to `uvm_test_ioctl`, which returns
+//! `-EINVAL` when `uvm_enable_builtin_tests` is off and from its default. A served call that fails is logged too, with its status, the
 //! first time each command fails with each status.
 //!
 //! A command is a plain number (`UVM_IOCTL_BASE(i)` is `i` on Linux), not an
@@ -809,8 +811,7 @@ impl UvmOpen {
             return Ok(0);
         }
         let Some((size, _)) = layout(cmd) else {
-            not_served(cmd);
-            return Err(LxError::ENOSYS);
+            return Err(not_served(cmd));
         };
         let mut params = UserInPtr::<u8>::from(arg)
             .read_array(size)
@@ -1902,13 +1903,26 @@ static NOT_SERVED: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
 /// asked for. Every line of this file goes to dmesg through klog, not
 /// `warn!`: a real machine boots at `LOG=error`, which filters `warn!` out,
 /// and this line is what says what the next batch needs.
-fn not_served(cmd: u32) {
+///
+/// Returns the errno: ENOSYS for a command the module has, EINVAL for one it
+/// does not (see the module docs).
+fn not_served(cmd: u32) -> LxError {
+    let known = name(cmd) != "unknown";
     if NOT_SERVED.lock().insert(cmd) {
-        zcore_drivers::klog_warn!(
-            "[nvidia-uvm] {} ({}) is not served yet: ENOSYS",
-            name(cmd),
-            cmd
-        );
+        if known {
+            zcore_drivers::klog_warn!(
+                "[nvidia-uvm] {} ({}) is not served yet: ENOSYS",
+                name(cmd),
+                cmd
+            );
+        } else {
+            zcore_drivers::klog_warn!("[nvidia-uvm] command {} is not the module's: EINVAL", cmd);
+        }
+    }
+    if known {
+        LxError::ENOSYS
+    } else {
+        LxError::EINVAL
     }
 }
 

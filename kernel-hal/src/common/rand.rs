@@ -794,11 +794,23 @@ mod tests {
         // The old `static mut` was read-modify-written with no atomic at all,
         // so two CPUs drawing at once could take the same seed and hand the
         // same bytes to two processes. `fetch_add` is what rules that out.
-        let g = SoftRandom::new();
+        // Four real threads draw at once: in sequence on one thread a plain
+        // load-then-store would hand out distinct words too.
+        let g = std::sync::Arc::new(SoftRandom::new());
         g.seed_once(|| 5);
+        let drawers: alloc::vec::Vec<_> = (0..4)
+            .map(|_| {
+                let g = g.clone();
+                std::thread::spawn(move || {
+                    (0..20_000)
+                        .map(|_| g.draw())
+                        .collect::<alloc::vec::Vec<u64>>()
+                })
+            })
+            .collect();
         let mut words = alloc::vec::Vec::new();
-        for _ in 0..256 {
-            words.push(g.draw());
+        for d in drawers {
+            words.extend(d.join().unwrap());
         }
         let unique: alloc::collections::BTreeSet<u64> = words.iter().copied().collect();
         assert_eq!(unique.len(), words.len(), "a word came out twice");

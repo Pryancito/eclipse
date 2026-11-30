@@ -413,14 +413,23 @@ fn fork_copy_lazy() {
     assert_eq!(buf[0], 0xbb);
 }
 
+/// Copy-on-write accounting across a parent and two snapshots of it: each
+/// first write commits exactly one page, and in the VMO that wrote, not in
+/// a sibling and not in the parent.
+///
+/// It was `#[ignore] // FIXME` with no reason given. The only explanation was
+/// in `vmo/mod.rs`, which blamed `physical::tests::read_write` for writing
+/// through a raw paddr that could be ZERO_FRAME. That test now owns its
+/// frames (`PhysFrame::new_contiguous`), so the cause is gone. The global
+/// `vmo_page_bytes()` delta it also compared is left out: that counter is
+/// the whole test binary's, and a parallel test moves it (see
+/// `range_bound_tests::a_commit_past_the_end_allocates_nothing`).
 #[test]
-#[ignore] // FIXME
 fn zero_page_write() {
     let vmo0 = VmObject::new_paged(1);
     let vmo1 = vmo0.create_child(false, 0, PAGE_SIZE).unwrap();
     let vmo2 = vmo0.create_child(false, 0, PAGE_SIZE).unwrap();
     let vmos = [vmo0, vmo1, vmo2];
-    let origin = vmo_page_bytes();
 
     // no committed pages
     for vmo in &vmos {
@@ -437,7 +446,6 @@ fn zero_page_write() {
                 if j <= i { PAGE_SIZE } else { 0 }
             );
         }
-        assert_eq!(vmo_page_bytes() - origin, (i + 1) * PAGE_SIZE);
     }
 }
 

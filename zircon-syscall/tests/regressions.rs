@@ -148,33 +148,65 @@ fn call_etc_closes_moved_handle_on_wrong_type() {
         Box::pin(async move { drop(ct) })
     });
 }
+/// `zx_vmo_replace_as_executable` takes a `ZX_RSRC_KIND_SYSTEM` resource whose
+/// base is `ZX_RSRC_SYSTEM_VMEX_BASE` (zircon `vmo.cc`,
+/// `validate_ranged_resource(vmex, ZX_RSRC_KIND_SYSTEM,
+/// ZX_RSRC_SYSTEM_VMEX_BASE, 1)`); any other SYSTEM resource is
+/// `ZX_ERR_OUT_OF_RANGE`. The `out` pointer is in mapped user memory, so
+/// that check is the only one that can refuse the call: with a host stack
+/// address it would fail on `out` alone, whether or not the resource was
+/// checked at all.
 #[test]
 fn unrelated_system_resource_cannot_authorize_vmex() {
     with_test_thread(|ct| {
+        let base = map_user_memory(&ct);
+        let out = base + 64;
+        unsafe { (out as *mut u32).write(0xdead_beef) };
+        let system = |name: &str, base: usize| {
+            ct.proc().add_handle(Handle::new(
+                Resource::create(name, ResourceKind::SYSTEM, base, 1, ResourceFlags::empty()),
+                Rights::DEFAULT_RESOURCE,
+            ))
+        };
         let vmo = ct
             .proc()
             .add_handle(Handle::new(VmObject::new_paged(1), Rights::DEFAULT_VMO));
-        let resource = ct.proc().add_handle(Handle::new(
-            Resource::create(
-                "debuglog",
-                ResourceKind::SYSTEM,
-                12,
-                1,
-                ResourceFlags::empty(),
-            ),
-            Rights::DEFAULT_RESOURCE,
-        ));
-        let mut out = 0u32;
+        let debuglog = system("debuglog", 12);
         let sc = Syscall {
             thread: &ct,
             thread_fn: finish_thread,
         };
-        let result =
-            sc.sys_vmo_replace_as_executable(vmo, resource, (&mut out as *mut u32 as usize).into());
+        assert_eq!(
+            sc.sys_vmo_replace_as_executable(vmo, debuglog, out.into()),
+            Err(ZxError::OUT_OF_RANGE),
+            "the debuglog resource was taken for the VMEX one"
+        );
+        assert_eq!(
+            unsafe { (out as *const u32).read() },
+            0xdead_beef,
+            "a refused call wrote a handle out"
+        );
+        let (_, rights) = ct
+            .proc()
+            .get_object_and_rights::<VmObject>(vmo)
+            .expect("a refused call took the caller's VMO handle away");
+        assert!(!rights.contains(Rights::EXECUTE));
+
+        // And the resource it does take: the same call with VMEX succeeds.
+        let vmex = system("vmex", 1);
+        assert_eq!(
+            sc.sys_vmo_replace_as_executable(vmo, vmex, out.into()),
+            Ok(())
+        );
+        let new = unsafe { (out as *const u32).read() };
+        let (_, rights) = ct
+            .proc()
+            .get_object_and_rights::<VmObject>(new)
+            .expect("the executable handle is not there");
+        assert!(rights.contains(Rights::EXECUTE));
         assert!(
-            result.is_err(),
-            "debuglog resource granted executable handle {:?}",
-            out
+            ct.proc().get_object::<VmObject>(vmo).is_err(),
+            "the replaced handle is still valid"
         );
         Box::pin(async move { drop(ct) })
     });
@@ -422,6 +454,126 @@ fn stream_writev_answers_what_it_wrote_when_the_vmo_fills_mid_vector() {
             sc.sys_stream_writev_at(stream, 0, PAGE_SIZE, base.into(), 2, actual.into()),
             Err(ZxError::OUT_OF_RANGE)
         );
+        Box::pin(async move { drop(ct) })
+    });
+}
+
+/// `zx_stream_readv_at` from an offset near the top of the address space,
+/// through the syscall. The stream answers 0 bytes at any offset past its
+/// content, so the scatter ends at the first buffer, and nothing is read or
+/// wrapped (`scatter_offset` in `src/stream.rs` is the check for the sum).
+#[test]
+fn stream_readv_at_from_the_top_of_the_address_space_reads_nothing() {
+    use zircon_object::vm::{Stream, StreamOptions};
+    with_test_thread(|ct| {
+        let base = map_user_memory(&ct);
+        let vmo = VmObject::new_paged(1);
+        vmo.write(0, &[b'x'; 64]).unwrap();
+        let stream = ct.proc().add_handle(Handle::new(
+            Stream::create(vmo, 0, StreamOptions::MODE_READ.bits()),
+            Rights::DEFAULT_STREAM | Rights::READ,
+        ));
+        let (a, b) = (base + 8192, base + 12288);
+        unsafe {
+            core::ptr::write_bytes(a as *mut u8, 0, 8);
+            core::ptr::write_bytes(b as *mut u8, 0, 8);
+            (base as *mut [[usize; 2]; 2]).write([[a, 8], [b, 8]]);
+        }
+        let actual = base + 256;
+        unsafe { (actual as *mut usize).write(usize::MAX) };
+        let sc = Syscall {
+            thread: &ct,
+            thread_fn: finish_thread,
+        };
+        assert_eq!(
+            sc.sys_stream_readv_at(stream, 0, usize::MAX - 4, base.into(), 2, actual.into()),
+            Ok(())
+        );
+        unsafe {
+            assert_eq!((actual as *const usize).read(), 0);
+            assert_eq!((a as *const [u8; 8]).read(), [0; 8]);
+            assert_eq!((b as *const [u8; 8]).read(), [0; 8]);
+        }
+        Box::pin(async move { drop(ct) })
+    });
+}
+
+/// `zx_stream_create` gives the stream rights by its mode bits and nothing
+/// else: no mode, or append alone, is a stream with the default rights and
+/// neither READ nor WRITE (`StreamTestCase.Create`).
+#[test]
+fn stream_create_rights_follow_the_mode_bits_and_no_mode_is_a_stream_too() {
+    use zircon_object::vm::{Stream, StreamOptions};
+    with_test_thread(|ct| {
+        let base = map_user_memory(&ct);
+        let out = base + 64;
+        let vmo = ct
+            .proc()
+            .add_handle(Handle::new(VmObject::new_paged(1), Rights::DEFAULT_VMO));
+        let sc = Syscall {
+            thread: &ct,
+            thread_fn: finish_thread,
+        };
+        for (mode, want) in [
+            (StreamOptions::empty(), Rights::DEFAULT_STREAM),
+            (StreamOptions::MODE_APPEND, Rights::DEFAULT_STREAM),
+            (
+                StreamOptions::MODE_READ,
+                Rights::DEFAULT_STREAM | Rights::READ,
+            ),
+            (
+                StreamOptions::MODE_WRITE,
+                Rights::DEFAULT_STREAM | Rights::WRITE,
+            ),
+            (
+                StreamOptions::MODE_READ | StreamOptions::MODE_WRITE,
+                Rights::DEFAULT_STREAM | Rights::READ | Rights::WRITE,
+            ),
+        ] {
+            assert_eq!(
+                sc.sys_stream_create(mode.bits(), vmo, 0, out.into()),
+                Ok(()),
+                "{:?}",
+                mode
+            );
+            let handle = unsafe { (out as *const u32).read() };
+            let (_, rights) = ct
+                .proc()
+                .get_object_and_rights::<Stream>(handle)
+                .expect("no stream was installed");
+            assert_eq!(rights, want, "{:?}", mode);
+        }
+        assert!(!Rights::DEFAULT_STREAM.intersects(Rights::READ | Rights::WRITE));
+        Box::pin(async move { drop(ct) })
+    });
+}
+
+/// `zx_clock_create` with v0 arguments takes no args struct, so a non-null
+/// `args` is `ZX_ERR_INVALID_ARGS` and no clock is made; a null one makes it.
+#[test]
+fn clock_create_v0_rejects_a_non_null_args_pointer() {
+    use zircon_object::object::Clock;
+    with_test_thread(|ct| {
+        let base = map_user_memory(&ct);
+        let out = base + 64;
+        unsafe { (out as *mut u32).write(0xdead_beef) };
+        let sc = Syscall {
+            thread: &ct,
+            thread_fn: finish_thread,
+        };
+        // Options 0: version 0, no flags.
+        assert_eq!(
+            sc.sys_clock_create(0, (base + 128).into(), out.into()),
+            Err(ZxError::INVALID_ARGS)
+        );
+        assert_eq!(
+            unsafe { (out as *const u32).read() },
+            0xdead_beef,
+            "a refused create wrote a handle out"
+        );
+        assert_eq!(sc.sys_clock_create(0, 0usize.into(), out.into()), Ok(()));
+        let handle = unsafe { (out as *const u32).read() };
+        assert!(ct.proc().get_object::<Clock>(handle).is_ok());
         Box::pin(async move { drop(ct) })
     });
 }
@@ -1070,12 +1222,20 @@ fn handle_errors_are_not_masked_by_bad_options_or_args() {
             Err(ZxError::WRONG_TYPE)
         );
 
-        // signal_peer: PEER_CLOSED before invalid masks.
+        // signal_peer: the handle is checked first, but a closed peer is not
+        // a handle error. Zircon's `PeeredDispatcher::user_signal_peer`
+        // rejects masks outside ZX_USER_SIGNAL_ALL with INVALID_ARGS before
+        // it takes the lock and looks for the peer, so PEER_CLOSED is only
+        // for a valid mask.
         let (a, b) = EventPair::create();
         drop(b);
         let pair = proc.add_handle(Handle::new(a, Rights::DEFAULT_EVENTPAIR));
         assert_eq!(
             sc.sys_object_signal_peer(pair, !0, !0),
+            Err(ZxError::INVALID_ARGS)
+        );
+        assert_eq!(
+            sc.sys_object_signal_peer(pair, 0, zircon_object::object::Signal::USER_SIGNAL_0.bits()),
             Err(ZxError::PEER_CLOSED)
         );
         Box::pin(async move { drop(ct) })

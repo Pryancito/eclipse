@@ -120,6 +120,14 @@ fn read_gather<'a>(
     Ok(done)
 }
 
+/// Where the next buffer of a positioned scatter starts: the scatter's
+/// `offset` plus the bytes read so far. Both are the caller's, so the sum is
+/// checked; it used to be a bare `+`, which panics with overflow checks and
+/// wraps without them.
+fn scatter_offset(offset: usize, done: usize) -> ZxResult<usize> {
+    offset.checked_add(done).ok_or(ZxError::OUT_OF_RANGE)
+}
+
 impl Syscall<'_> {
     /// Create a stream from a VMO.
     ///   
@@ -290,10 +298,7 @@ impl Syscall<'_> {
         let actual_count = read_gather(
             data.iter_mut()
                 .map(|io_vec| io_vec.as_mut_slice().map_err(ZxError::from)),
-            |buffer, done| {
-                let at = offset.checked_add(done).ok_or(ZxError::OUT_OF_RANGE)?;
-                stream.read_at(buffer, at)
-            },
+            |buffer, done| stream.read_at(buffer, scatter_offset(offset, done)?),
         )?;
         actual_count_ptr.write_if_not_null(actual_count)?;
         Ok(())
@@ -450,18 +455,23 @@ mod read_gather_tests {
         assert_eq!(served, [(0, 30), (30, 15)]);
     }
 
+    /// The offset `sys_stream_readv_at` hands the stream, through the same
+    /// function it calls. Through the syscall itself the wrap cannot be
+    /// reached: a real stream answers 0 bytes at any offset past its content,
+    /// which ends the scatter before a second offset is ever computed
+    /// (`tests/regressions.rs` checks that). So the check is tested here, on
+    /// the production function and not on a copy of it.
     #[test]
     fn an_offset_that_would_wrap_is_an_error_and_not_a_wrapped_read() {
-        // What `sys_stream_readv_at` puts in front of the stream: the scatter's
-        // offset plus the bytes read so far, which used to be a bare `+`.
         let offset = usize::MAX - 4;
+        assert_eq!(scatter_offset(offset, 4), Ok(usize::MAX));
+        assert_eq!(scatter_offset(offset, 5), Err(ZxError::OUT_OF_RANGE));
         let mut asked = Vec::new();
         let mut buffers = [[0u8; 8], [0u8; 8]];
         let got = read_gather(
             buffers.iter_mut().map(|b| Ok(&mut b[..])),
             |buffer, done| {
-                let at = offset.checked_add(done).ok_or(ZxError::OUT_OF_RANGE)?;
-                asked.push(at);
+                asked.push(scatter_offset(offset, done)?);
                 Ok(buffer.len())
             },
         );
@@ -476,37 +486,5 @@ mod read_gather_tests {
             alloc::vec![Ok(&mut first[..]), Err(ZxError::INVALID_ARGS)];
         let got = read_gather(parts.into_iter(), |buffer, _| Ok(buffer.len()));
         assert_eq!(got, Err(ZxError::INVALID_ARGS));
-    }
-
-    /// Rights follow the mode bits and nothing else: `create(0, ...)` and
-    /// `create(MODE_APPEND, ...)` make a stream with the default rights,
-    /// neither readable nor writable (`StreamTestCase.Create`).
-    #[test]
-    fn stream_rights_follow_the_mode_bits_and_no_mode_is_a_stream_too() {
-        use zircon_object::vm::StreamOptions;
-        let rights_for = |options: StreamOptions| {
-            let mut rights = Rights::DEFAULT_STREAM;
-            if options.contains(StreamOptions::MODE_READ) {
-                rights |= Rights::READ;
-            }
-            if options.contains(StreamOptions::MODE_WRITE) {
-                rights |= Rights::WRITE;
-            }
-            rights
-        };
-        assert_eq!(rights_for(StreamOptions::empty()), Rights::DEFAULT_STREAM);
-        assert_eq!(
-            rights_for(StreamOptions::MODE_APPEND),
-            Rights::DEFAULT_STREAM
-        );
-        assert_eq!(
-            rights_for(StreamOptions::MODE_READ),
-            Rights::DEFAULT_STREAM | Rights::READ
-        );
-        assert_eq!(
-            rights_for(StreamOptions::MODE_READ | StreamOptions::MODE_WRITE),
-            Rights::DEFAULT_STREAM | Rights::READ | Rights::WRITE
-        );
-        assert!(!Rights::DEFAULT_STREAM.intersects(Rights::READ | Rights::WRITE));
     }
 }
