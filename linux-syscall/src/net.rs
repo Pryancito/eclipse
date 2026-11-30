@@ -1147,10 +1147,13 @@ impl Syscall<'_> {
                         write_sockopt_out(out, optval, optlen, &sock.ip_ttl().to_ne_bytes())
                     }
                     IpOptname::HDRINCL => {
-                        // Only SOCK_RAW IPv4; others get ENOPROTOOPT like Linux.
-                        if !sock.is_raw_ipv4() {
-                            return Err(LxError::ENOPROTOOPT);
-                        }
+                        // Every inet socket answers it: `do_ip_getsockopt`
+                        // has `case IP_HDRINCL: val = inet_test_bit(HDRINCL,
+                        // sk);` with no check of the type, so a TCP or UDP
+                        // socket reads 0. Only the SET side is raw-only
+                        // (`do_ip_setsockopt`: `if (sk->sk_type != SOCK_RAW)
+                        // return -ENOPROTOOPT;`), and the trait default of
+                        // `ip_hdrincl` is that 0.
                         let on = sock.ip_hdrincl();
                         write_sockopt_out(out, optval, optlen, &(u32::from(on)).to_ne_bytes())
                     }
