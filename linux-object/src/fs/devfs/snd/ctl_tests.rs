@@ -551,9 +551,13 @@ fn writing_one_element_leaves_the_other_alone_and_clamps_the_range() {
 }
 
 /// El descubrimiento de dispositivos: un solo PCM de reproducción, el
-/// 0. Que la captura y cualquier otro número contesten ENOENT es cómo
-/// alsa-lib y PulseAudio descubren que esta tarjeta no graba — no es un
-/// fallo.
+/// 0. Que la captura del 0 conteste ENOENT es cómo alsa-lib y PulseAudio
+/// descubren que esta tarjeta no graba — no es un fallo. Los demás errores
+/// van en el orden de `snd_pcm_control_ioctl` (`SNDRV_CTL_IOCTL_PCM_INFO`):
+/// `stream` fuera de 0..=1 es EINVAL; un dispositivo que no existe es
+/// ENXIO (`if (pcm == NULL) return -ENXIO;`), no ENOENT, que queda para un
+/// dispositivo que existe sin subdispositivos en ese sentido
+/// (`substream_count == 0`); y un `subdevice` de más también es ENXIO.
 #[test]
 fn there_is_one_playback_pcm_and_no_capture() {
     let (_, dev) = ctl();
@@ -565,15 +569,16 @@ fn there_is_one_playback_pcm_and_no_capture() {
     assert_eq!(ioctl_int(&dev, CTL_HWDEP_NEXT, -1).unwrap(), -1);
     assert_eq!(ioctl_int(&dev, CTL_RAWMIDI_NEXT, -1).unwrap(), -1);
 
-    let info_for = |device: u32, stream: i32| {
+    let info_sub = |device: u32, stream: i32, subdevice: u32| {
         let mut info: SndPcmInfo = zeroed();
         info.device = device;
         info.stream = stream;
-        info.subdevice = 0;
+        info.subdevice = subdevice;
         info.card = -9;
         dev.io_control(CTL_PCM_INFO, &mut info as *mut SndPcmInfo as usize)
             .map(|_| info)
     };
+    let info_for = |device: u32, stream: i32| info_sub(device, stream, 0);
 
     let info = info_for(0, 0).unwrap();
     assert_eq!(info.card, 0);
@@ -586,9 +591,27 @@ fn there_is_one_playback_pcm_and_no_capture() {
 
     // Captura: ENOENT.
     assert!(matches!(info_for(0, 1), Err(FsError::EntryNotFound)));
-    // Otro dispositivo: ENOENT.
-    assert!(matches!(info_for(1, 0), Err(FsError::EntryNotFound)));
-    assert!(matches!(info_for(99, 0), Err(FsError::EntryNotFound)));
+    // Otro dispositivo: ENXIO, aunque se pregunte por la captura.
+    assert!(matches!(
+        info_for(1, 0),
+        Err(FsError::NoSuchDeviceOrAddress)
+    ));
+    assert!(matches!(
+        info_for(99, 0),
+        Err(FsError::NoSuchDeviceOrAddress)
+    ));
+    assert!(matches!(
+        info_for(1, 1),
+        Err(FsError::NoSuchDeviceOrAddress)
+    ));
+    // Un sentido que no existe: EINVAL, antes de mirar el dispositivo.
+    assert!(matches!(info_for(0, 2), Err(FsError::InvalidParam)));
+    assert!(matches!(info_for(99, -1), Err(FsError::InvalidParam)));
+    // Un subdispositivo de más: ENXIO.
+    assert!(matches!(
+        info_sub(0, 0, 1),
+        Err(FsError::NoSuchDeviceOrAddress)
+    ));
 }
 
 /// Los ioctl que no hacen nada y que, si fallaran, tumbarían al

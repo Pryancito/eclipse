@@ -3319,13 +3319,29 @@ impl INode for CtlDev {
             }
             0x31 => {
                 // PCM_INFO (`SNDRV_CTL_IOCTL_PCM_INFO`). Only playback device 0
-                // exists (`pcmC{n}D0p`). Capture (stream=1) and any other
-                // device number correctly answer ENOENT — that is how alsa-lib
-                // and Pulse discover "no capture on this card", not a fault.
+                // exists (`pcmC{n}D0p`), with one subdevice. The refusals come
+                // in the order of Linux's `snd_pcm_control_ioctl`:
+                //  * `stream` other than 0/1: EINVAL;
+                //  * no such device: ENXIO (`if (pcm == NULL) return -ENXIO;`);
+                //  * the device has no substream in that direction: ENOENT --
+                //    capture on device 0, which is how alsa-lib and Pulse
+                //    discover "no capture on this card", not a fault;
+                //  * `subdevice >= substream_count`: ENXIO.
+                // Every refusal used to be ENOENT, which told a client asking
+                // about device 1 that device 1 exists and only lacks a stream.
                 ucheck::<SndPcmInfo>(data)?;
                 let info = unsafe { &mut *(data as *mut SndPcmInfo) };
-                if info.device != 0 || info.stream != 0 {
+                if !(0..=1).contains(&info.stream) {
+                    return Err(FsError::InvalidParam);
+                }
+                if info.device != 0 {
+                    return Err(FsError::NoSuchDeviceOrAddress);
+                }
+                if info.stream != 0 {
                     return Err(FsError::EntryNotFound);
+                }
+                if info.subdevice != 0 {
+                    return Err(FsError::NoSuchDeviceOrAddress);
                 }
                 let device = info.device;
                 let subdevice = info.subdevice;
