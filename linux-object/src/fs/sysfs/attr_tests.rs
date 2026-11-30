@@ -145,6 +145,10 @@ fn the_cpus_are_listed_as_ranges_and_one_directory_each() {
     for i in 0..count {
         let n = cpu.find(&format!("cpu{}", i)).unwrap();
         assert_eq!(n.metadata().unwrap().type_, FileType::Dir);
+        if i == 0 && cfg!(target_arch = "x86_64") {
+            // See `the_boot_cpu_stays_online`.
+            continue;
+        }
         assert_eq!(contents(&n.find("online").unwrap()), b"1\n");
     }
     assert!(cpu.find(&format!("cpu{}", count)).is_err());
@@ -152,13 +156,27 @@ fn the_cpus_are_listed_as_ranges_and_one_directory_each() {
     assert!(cpu.find("cpux").is_err());
 }
 
-/// The boot CPU cannot be taken offline (`cpu_down` of the last one, and
-/// on x86 cpu0 has no `online` at all); a value that is not a number is
-/// `EINVAL`.
+/// The boot CPU cannot be taken offline. On x86 it has no `online` at all:
+/// `register_cpu` creates the attribute only when `device_supports_offline`,
+/// and `arch_cpu_is_hotpluggable` there is `cpu > 0` since 6.5 dropped
+/// `BOOTPARAM_HOTPLUG_CPU0`. Elsewhere the file is there and refuses `0`; a
+/// value that is not a number is `EINVAL`.
 #[test]
 fn the_boot_cpu_stays_online() {
     let _bus = test_bus::with(test_bus::a_real_machine());
-    let online = at("devices/system/cpu/cpu0/online");
+    let cpu0 = at("devices/system/cpu/cpu0");
+    if cfg!(target_arch = "x86_64") {
+        assert!(cpu0.find("online").is_err(), "x86's cpu0 has no online");
+        let mut names = Vec::new();
+        let mut id = 0;
+        while let Ok(n) = cpu0.get_entry(id) {
+            names.push(n);
+            id += 1;
+        }
+        assert!(!names.iter().any(|n| n == "online"), "{:?}", names);
+        return;
+    }
+    let online = cpu0.find("online").unwrap();
     assert!(online.write_at(0, b"0\n").is_err());
     assert!(online.write_at(0, b"maybe\n").is_err());
     assert_eq!(online.write_at(0, b"1\n"), Ok(2));

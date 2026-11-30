@@ -1,4 +1,4 @@
-use super::expand_x_for_wc;
+use super::cursor_blit::{cursor_read_columns, cursor_read_rows};
 
 /// The byte range a CLFLUSH loop over `[start, start + len)` actually
 /// evicts: whole 64-byte lines, so it reaches down to the line containing
@@ -9,9 +9,10 @@ fn flushed_lines(start: usize, len: usize) -> (usize, usize) {
 }
 
 /// Bytes `blit_cursor_patch` / `restore_rect` read on row `r`, given the
-/// rect they were handed. Both widen x the same way before reading.
-fn read_span(row: usize, stride_px: usize, x: u32, w: u32, pitch_px: u32) -> (usize, usize) {
-    let (ex, ew) = expand_x_for_wc(x, w, pitch_px);
+/// rect they were handed: the window `cursor_read_columns` gives, which is
+/// what the patch's own read loop walks.
+fn read_span(row: usize, stride_px: usize, x: i32, w: u32, pitch_px: u32) -> (usize, usize) {
+    let (ex, ew) = cursor_read_columns(x, w, pitch_px);
     let start = (row * stride_px + ex as usize) * 4;
     (start, start + ew as usize * 4)
 }
@@ -29,17 +30,34 @@ fn sync_span(row: usize, stride_px: usize, x: u32, w: u32) -> (usize, usize) {
 const STRIDES: [usize; 4] = [1366, 1367, 1376, 1920];
 const CURSOR_W: u32 = 64;
 
+/// What the production invalidate in front of a cursor patch flushes --
+/// `cursor_read_rows`, the walk `dma_sync_cursor_read` hands the cache op --
+/// covers every byte the patch reads, row by row, including a pointer
+/// hanging off the left edge and one reaching the pitch. This used to
+/// compute the "fixed" invalidate with `expand_x_for_wc` inside the test,
+/// so it could not fail whatever production flushed.
 #[test]
 fn the_invalidate_covers_every_column_the_cursor_blit_reads() {
     for stride in STRIDES {
         let pitch_px = stride as u32;
-        for x in 0..48u32 {
-            for row in [0usize, 1, 2, 7, 33] {
+        let fb_h = 40u32;
+        let fb_size = stride * fb_h as usize * 4;
+        let xs = (-20..48i32).chain([pitch_px as i32 - 70, pitch_px as i32 - 40]);
+        for x in xs {
+            let y = 1i32;
+            let rows = [1usize, 2, 7, 33];
+            let mut flushed = alloc::vec::Vec::new();
+            cursor_read_rows(
+                fb_size,
+                stride,
+                (x, y, CURSOR_W, 33),
+                pitch_px,
+                fb_h,
+                |off, len| flushed.push(flushed_lines(off, len)),
+            );
+            for row in rows {
                 let (rd0, rd1) = read_span(row, stride, x, CURSOR_W, pitch_px);
-                // What the fixed code invalidates: the same widened span.
-                let (ex, ew) = expand_x_for_wc(x, CURSOR_W, pitch_px);
-                let (sy0, sy1) = sync_span(row, stride, ex, ew);
-                let (f0, f1) = flushed_lines(sy0, sy1 - sy0);
+                let (f0, f1) = flushed[row - y as usize];
                 assert!(
                     f0 <= rd0 && f1 >= rd1,
                     "stride={} x={} row={}: flushed [{},{}) does not cover read [{},{})",
@@ -67,7 +85,7 @@ fn the_unexpanded_invalidate_left_columns_unflushed() {
         let pitch_px = stride as u32;
         for x in 0..48u32 {
             for row in 0..64usize {
-                let (rd0, rd1) = read_span(row, stride, x, CURSOR_W, pitch_px);
+                let (rd0, rd1) = read_span(row, stride, x as i32, CURSOR_W, pitch_px);
                 // What the old code invalidated: the rect as handed in.
                 let (sy0, sy1) = sync_span(row, stride, x, CURSOR_W);
                 let (f0, f1) = flushed_lines(sy0, sy1 - sy0);

@@ -156,9 +156,9 @@ prlimit64
 // this file, but the same rule and the same reason: reading the narrow array
 // at the native width does not fail, it pairs the halves wrongly and the new
 // program's arguments come out of addresses the caller never wrote. The
-// pointer table's cost against `RLIMIT_STACK` is counted at the same width
-// (`exec_args::pointer_size`), because Linux counts the NEW program's
-// pointer there.
+// pointer table's cost against `RLIMIT_STACK` is NOT counted at this width:
+// Linux's `bprm_stack_limits` counts the kernel's `sizeof(void *)`, eight,
+// for every caller (`exec_args::pointer_size`).
 //
 // Everything else these two pass is a path or a scalar, and the image they
 // load brings its own ABI: `exec_at` adopts whatever the loader detected, so

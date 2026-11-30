@@ -3206,16 +3206,28 @@ impl INode for SysCpuNDirINode {
         match name {
             "." => Ok(Arc::new(SysCpuNDirINode { cpu: self.cpu })),
             ".." => Ok(Arc::new(SysDevicesSystemCpuDirINode)),
-            "online" => Ok(Arc::new(PmAttrINode {
+            "online" if self.has_online() => Ok(Arc::new(PmAttrINode {
                 attr: PmAttr::CpuOnline(self.cpu),
             })),
             _ => Err(FsError::EntryNotFound),
         }
     }
     fn get_entry(&self, id: usize) -> Result<String> {
-        // The boot CPU has no `online` toggle in Linux, but exposing it for all
-        // CPUs keeps the shim uniform and simple.
-        nth_entry(id, &["online"])
+        let names: &[&str] = if self.has_online() { &["online"] } else { &[] };
+        nth_entry(id, names)
+    }
+}
+
+impl SysCpuNDirINode {
+    /// Whether this CPU has an `online` file. `register_cpu` creates it only
+    /// when `device_supports_offline`, which is `!offline_disabled`, which is
+    /// `arch_cpu_is_hotpluggable(cpu)`: on x86 that is `cpu > 0` since 6.5
+    /// dropped `BOOTPARAM_HOTPLUG_CPU0`, so x86's cpu0 has none. It used to
+    /// be listed for every CPU, "uniform and simple", where a tool that
+    /// tells a hotpluggable CPU by the file's presence saw the boot CPU as
+    /// one it may take down.
+    fn has_online(&self) -> bool {
+        !(cfg!(target_arch = "x86_64") && self.cpu == 0)
     }
 }
 

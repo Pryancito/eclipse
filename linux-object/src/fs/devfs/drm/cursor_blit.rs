@@ -116,7 +116,7 @@ pub(super) fn blit_cursor_patch(
     if y1 <= y0 || width == 0 {
         return;
     }
-    let (x0, tw_u) = expand_x_for_wc(x0, width, pitch_px);
+    let (x0, tw_u) = cursor_read_columns(px, pw, pitch_px);
     if tw_u == 0 {
         return;
     }
@@ -345,4 +345,95 @@ pub(crate) fn plane_has_pointer_for_test(set: Option<bool>) -> bool {
         state.cursor.hw = has;
     }
     state.cursor.hw
+}
+
+/// The columns [`blit_cursor_patch`] reads for a pointer window at
+/// `[x, x + w)`: clipped at 0, then widened to the write-combining boundary
+/// and up to `pitch_px` ([`expand_x_for_wc`]).
+///
+/// The one derivation of that window: the patch reads it, and every
+/// FromDevice invalidate in front of a patch covers it through
+/// [`dma_sync_cursor_read`], which takes the pointer's rect and widens it
+/// here. Three call sites used to widen (or not) on their own: the hardware
+/// flip's composite invalidated the rect as asked for, clipped to the fb's
+/// width, while the patch read out to the WC boundary and the pitch -- at a
+/// stride that is not a multiple of 16 pixels those are cache lines the
+/// unexpanded rect never touches, and the pointer was blended over stale
+/// cache.
+pub(super) fn cursor_read_columns(x: i32, w: u32, pitch_px: u32) -> (u32, u32) {
+    let x0 = x.max(0) as u32;
+    let x1 = (x + w as i32).max(0) as u32;
+    expand_x_for_wc(x0, x1.saturating_sub(x0), pitch_px)
+}
+
+/// The byte runs `(offset, len)` of a buffer of `fb_size` bytes that a
+/// FromDevice sync of `rect` covers, one per row, clipped to `fb_w` x `fb_h`
+/// and the buffer: what [`dma_sync_cursor_read`] hands the cache
+/// invalidate, so a 64x64 pointer does not clflush a megabyte of padding.
+pub(super) fn gem_rect_rows(
+    fb_size: usize,
+    stride_px: usize,
+    (x, y, w, h): (i32, i32, u32, u32),
+    fb_w: u32,
+    fb_h: u32,
+    mut each: impl FnMut(usize, usize),
+) {
+    if stride_px == 0 || w == 0 || h == 0 {
+        return;
+    }
+    let x0 = x.max(0) as usize;
+    let y0 = y.max(0) as usize;
+    let x1 = (x + w as i32).min(fb_w as i32).max(0) as usize;
+    let y1 = (y + h as i32).min(fb_h as i32).max(0) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let row_bytes = (x1 - x0).saturating_mul(4);
+    for row in y0..y1 {
+        let byte_off = row
+            .saturating_mul(stride_px)
+            .saturating_add(x0)
+            .saturating_mul(4);
+        if byte_off >= fb_size {
+            break;
+        }
+        each(byte_off, row_bytes.min(fb_size.saturating_sub(byte_off)));
+    }
+}
+
+/// The byte runs the invalidate in front of a cursor patch over the pointer
+/// rect `rect` covers: [`cursor_read_columns`] of it, row by row.
+pub(super) fn cursor_read_rows(
+    fb_size: usize,
+    stride_px: usize,
+    (x, y, w, h): (i32, i32, u32, u32),
+    pitch_px: u32,
+    fb_h: u32,
+    each: impl FnMut(usize, usize),
+) {
+    let (ex, ew) = cursor_read_columns(x, w, pitch_px);
+    gem_rect_rows(
+        fb_size,
+        stride_px,
+        (ex as i32, y, ew, h),
+        pitch_px,
+        fb_h,
+        each,
+    );
+}
+
+/// FromDevice invalidate of what a cursor patch over the pointer rect
+/// `rect` will read ([`cursor_read_rows`]), through the WB physmap alias at
+/// `vaddr` of a GEM the GPU writes.
+pub(super) fn dma_sync_cursor_read(
+    vaddr: usize,
+    fb_size: usize,
+    stride_px: usize,
+    rect: (i32, i32, u32, u32),
+    pitch_px: u32,
+    fb_h: u32,
+) {
+    cursor_read_rows(fb_size, stride_px, rect, pitch_px, fb_h, |off, len| {
+        zcore_drivers::utils::dma_sync::dma_sync_wb_from_device(vaddr + off, len)
+    });
 }

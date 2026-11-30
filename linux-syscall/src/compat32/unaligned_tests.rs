@@ -17,11 +17,14 @@
 //! here, by asking each call at a destination that is deliberately 4 mod 8
 //! and reading what came back.
 //!
-//! Each test asks the SAME address twice: once from a 32-bit process, where
-//! it must be written, and once from a native one, where the refusal must
-//! stay. The second half is what keeps the fix from becoming "stop checking
-//! alignment", which would drop a check Linux does make --- `futex` wants
-//! its word 4-aligned and says `EINVAL` otherwise.
+//! Each test asks the SAME address twice: once from a 32-bit process and
+//! once from a native one, and both must be written. `copy_to_user` and
+//! `copy_from_user` (which `cp_statx`, `prlimit64` and `set_user_sigmask`
+//! go through) have no alignment rule at any width on x86-64 or arm64, so
+//! a native caller's 4-mod-8 buffer is one Linux takes too. These tests
+//! used to insist the native half stay `EFAULT`, citing `futex`; but the
+//! futex word's check is `futex`'s own (`EINVAL`, not `EFAULT`) and says
+//! nothing about these copies.
 //!
 //! Fixed pids live in 47_45x. 47_3xx was taken: `ipc/semctl_wiring_tests`
 //! already holds 47_300 to 47_307, and two processes created with the same
@@ -78,7 +81,7 @@ fn four_mod_eight(buf: &mut [u32]) -> usize {
 /// to `statxbuf.write(x)` fails here with `EFAULT` and not merely with a
 /// buffer left untouched.
 #[test]
-fn a_32_bit_statx_writes_a_four_aligned_buffer_that_the_native_one_refuses() {
+fn statx_writes_a_four_aligned_buffer_for_either_abi() {
     let path = String::from("/unal_x/f\0");
     let at = path.as_ptr() as usize;
 
@@ -121,11 +124,16 @@ fn a_32_bit_statx_writes_a_four_aligned_buffer_that_the_native_one_refuses() {
         ino32
     );
 
-    let (ok64, _) = answer(47_451, "unal_x", Abi::Linux, at);
+    let (ok64, ino64) = answer(47_451, "unal_x", Abi::Linux, at);
     assert_eq!(
         ok64,
-        Err(LxError::EFAULT),
-        "the native alignment check is gone, which is not the fix"
+        Ok(()),
+        "copy_to_user has no alignment rule natively either"
+    );
+    assert!(
+        ino64.map(|i| i != 0).unwrap_or(false),
+        "stx_ino is {:?}",
+        ino64
     );
 
     assert_eq!(size_of::<Statx>(), 256, "the same 256 bytes in both ABIs");
@@ -135,7 +143,7 @@ fn a_32_bit_statx_writes_a_four_aligned_buffer_that_the_native_one_refuses() {
 /// structure is `struct rlimit64` in both ABIs, so nothing about it is
 /// narrow --- only where it may be put.
 #[test]
-fn a_32_bit_prlimit64_writes_a_four_aligned_buffer_that_the_native_one_refuses() {
+fn prlimit64_writes_a_four_aligned_buffer_for_either_abi() {
     let answer = |pid: KoID, top: &'static str, abi: Abi| {
         let proc = a_process(pid, top, abi);
         on_a_thread(&proc, move |sys| {
@@ -170,11 +178,16 @@ fn a_32_bit_prlimit64_writes_a_four_aligned_buffer_that_the_native_one_refuses()
         cur32
     );
 
-    let (ok64, _) = answer(47_453, "unal_r", Abi::Linux);
+    let (ok64, cur64) = answer(47_453, "unal_r", Abi::Linux);
     assert_eq!(
         ok64,
-        Err(LxError::EFAULT),
-        "the native alignment check is gone, which is not the fix"
+        Ok(()),
+        "copy_to_user has no alignment rule natively either"
+    );
+    assert!(
+        cur64.map(|c| c != 0).unwrap_or(false),
+        "rlim_cur is {:?}",
+        cur64
     );
 
     assert_eq!(size_of::<RLimit>(), 16, "the same sixteen bytes in both");
@@ -193,7 +206,7 @@ fn a_32_bit_prlimit64_writes_a_four_aligned_buffer_that_the_native_one_refuses()
 /// opposite one: the mask would be refused with `EFAULT` and `ppoll` would
 /// fail for a program whose mask Linux accepts.
 #[test]
-fn a_32_bit_ppoll_reads_a_four_aligned_sigmask_that_the_native_one_refuses() {
+fn ppoll_reads_a_four_aligned_sigmask_for_either_abi() {
     let answer = |pid: KoID, top: &'static str, abi: Abi| {
         let proc = a_process(pid, top, abi);
         on_a_thread(&proc, move |sys| {
@@ -231,7 +244,7 @@ fn a_32_bit_ppoll_reads_a_four_aligned_sigmask_that_the_native_one_refuses() {
     );
     assert_eq!(
         answer(47_455, "unal_p", Abi::Linux),
-        Err(LxError::EFAULT),
-        "the native alignment check is gone, which is not the fix"
+        Ok(0),
+        "copy_from_user has no alignment rule natively either"
     );
 }

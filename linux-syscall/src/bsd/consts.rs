@@ -397,9 +397,10 @@ pub mod lin_madv {
 pub mod msync {
     pub const MS_ASYNC: i32 = 0x0001;
     pub const MS_INVALIDATE: i32 = 0x0002;
-    /// `0x10` here, `4` on Linux: the one bit the two systems put in
-    /// different places.
-    pub const MS_SYNC: i32 = 0x0010;
+    /// No bit at all: a word without `MS_ASYNC` is synchronous
+    /// (`#define MS_SYNC 0x0000`). Linux spells it with a bit, `4`. The
+    /// `0x10` this used to be is Darwin's value.
+    pub const MS_SYNC: i32 = 0x0000;
 }
 
 /// Linux `msync(2)` flags (`include/uapi/asm-generic/mman-common.h`).

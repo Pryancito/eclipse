@@ -287,7 +287,7 @@ impl INode for BlockDev {
             nlinks: 1,
             uid: 0,
             gid: 0,
-            rdev: make_rdev(3, self.index),
+            rdev: make_rdev(block_major(&self.name), self.index),
         })
     }
 
@@ -1413,9 +1413,35 @@ mod tests {
         assert_eq!(dev.io_control(0x0000_125e, 0), Err(FsError::NotSupported));
     }
 
+    /// The major is the one Linux gives the node's family
+    /// (`Documentation/admin-guide/devices.txt`): 8 for `sd*`, 259
+    /// (`BLOCK_EXT_MAJOR`) for NVMe, and for virtio-blk the dynamic major
+    /// `register_blkdev(0, "virtblk")` is handed first, 254. It used to be 3,
+    /// the first IDE disk, for all of them.
+    #[test]
+    fn the_major_is_the_one_linux_gives_the_family() {
+        for (name, major) in [
+            ("sda", 8),
+            ("sdb1", 8),
+            ("nvme0n1", 259),
+            ("nvme1n1p2", 259),
+            ("vda", 254),
+            ("vdb3", 254),
+        ] {
+            assert_eq!(block_major(name), major, "{}", name);
+            let dev = BlockDev::new(17, RecordingDisk::new(8), String::from(name));
+            assert_eq!(
+                dev.metadata().unwrap().rdev,
+                make_rdev(major, 17),
+                "{}",
+                name
+            );
+        }
+    }
+
     #[test]
     fn the_metadata_is_a_block_device_measured_in_512_byte_sectors() {
-        let dev = BlockDev::new(5, RecordingDisk::new(8), String::from("rec"));
+        let dev = BlockDev::new(5, RecordingDisk::new(8), String::from("sda"));
         let m = dev.metadata().unwrap();
         assert_eq!(m.type_, FileType::BlockDevice);
         assert_eq!(m.blocks, 8);
@@ -1423,8 +1449,8 @@ mod tests {
         assert_eq!(m.size, 8 * 512, "the size a stat(2) reports is bytes");
         assert_eq!(
             m.rdev,
-            make_rdev(3, 5),
-            "major 3 is the disk major and the minor is the device's index"
+            make_rdev(8, 5),
+            "major 8 is the sd disk major and the minor is the device's index"
         );
     }
 
@@ -2069,6 +2095,37 @@ pub fn disk_node_name(names_before: &[&str], own_name: &str) -> alloc::string::S
             .filter(|n| !n.starts_with("nvme") && !n.starts_with("virtio"))
             .count();
         alloc::format!("sd{}", disk_suffix(idx))
+    }
+}
+
+/// The major number Linux gives a block node of this name's family
+/// (`Documentation/admin-guide/devices.txt`), the one `st_rdev` and
+/// `/proc/diskstats` report.
+///
+/// [`disk_node_name`] makes three families, and each has its own major on
+/// Linux: `sd*` (SCSI, so SATA and USB disks too) is 8; an NVMe namespace is
+/// 259, `BLOCK_EXT_MAJOR`; virtio-blk takes a dynamic major,
+/// `register_blkdev(0, "virtblk")`, and the first one handed out is 254. This
+/// was 3 for all of them, which is the first IDE disk (`hda`): tools that
+/// classify a disk by its major (udisks, `smartctl -d auto`, `lsblk`) took
+/// every disk for an IDE one.
+///
+/// Only the major follows Linux. The minor stays the slot this kernel gives
+/// the disk ([`MINORS_PER_DISK`] apiece, counted over all families), which is
+/// unique on its own, so no two nodes share a `(major, minor)`.
+pub fn block_major(name: &str) -> usize {
+    /// `SCSI_DISK0_MAJOR`.
+    const SD: usize = 8;
+    /// `BLOCK_EXT_MAJOR`.
+    const NVME: usize = 259;
+    /// The first dynamic block major (`register_blkdev(0, ..)`).
+    const VIRTBLK: usize = 254;
+    if name.starts_with("nvme") {
+        NVME
+    } else if name.starts_with("vd") {
+        VIRTBLK
+    } else {
+        SD
     }
 }
 

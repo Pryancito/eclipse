@@ -3881,7 +3881,7 @@ fn blit_read_bytes(w: u32, h: u32) -> usize {
     (w as usize).saturating_mul(h as usize).saturating_mul(4)
 }
 
-/// `(x, y, w, h)` clipped the way [`dma_sync_gem_rect_from_device`] clips
+/// `(x, y, w, h)` clipped the way [`cursor_blit::gem_rect_rows`] clips
 /// before it touches a line, so "what would be invalidated" and "what is
 /// already invalidated" are compared in the same coordinates. `None` means the
 /// rectangle falls entirely outside the buffer and nothing would be read.
@@ -3945,46 +3945,6 @@ fn cursor_read_is_synced(
     // the screen.
     sync_run_px(src_stride, read.0, read.1, read.2, read.3)
         .is_some_and(|(c0, c1)| c0 >= s0 && c1 <= s1)
-}
-
-/// FromDevice clflush of one rectangle, row by row, so a 64×64 cursor does not
-/// clflush a megabyte of pitch padding. Used after CE-direct present so
-/// [`blit_cursor_patch`] can read GPU pixels from sysmem without a full-frame
-/// sync.
-#[allow(clippy::too_many_arguments)]
-fn dma_sync_gem_rect_from_device(
-    vaddr: usize,
-    fb_size: usize,
-    stride_px: usize,
-    x: i32,
-    y: i32,
-    w: u32,
-    h: u32,
-    fb_w: u32,
-    fb_h: u32,
-) {
-    if stride_px == 0 || w == 0 || h == 0 {
-        return;
-    }
-    let x0 = x.max(0) as usize;
-    let y0 = y.max(0) as usize;
-    let x1 = (x + w as i32).min(fb_w as i32).max(0) as usize;
-    let y1 = (y + h as i32).min(fb_h as i32).max(0) as usize;
-    if x1 <= x0 || y1 <= y0 {
-        return;
-    }
-    let row_bytes = (x1 - x0).saturating_mul(4);
-    for row in y0..y1 {
-        let byte_off = row
-            .saturating_mul(stride_px)
-            .saturating_add(x0)
-            .saturating_mul(4);
-        if byte_off >= fb_size {
-            break;
-        }
-        let len = row_bytes.min(fb_size.saturating_sub(byte_off));
-        zcore_drivers::utils::dma_sync::dma_sync_wb_from_device(vaddr + byte_off, len);
-    }
 }
 
 /// Take a framebuffer's geometry AND a reference that keeps its memory alive for
@@ -4859,7 +4819,7 @@ pub fn scanout_region_checked(
         // `repaint_for_cursor`: the patch reads out to the write-combining
         // boundary and to the row pitch, so invalidating only `cw` columns
         // clipped to `fb_width` leaves the margins it reads stale.
-        let (ex, ew) = expand_x_for_wc(cx.max(0) as u32, cw, cursor_pitch_px);
+        let (ex, ew) = cursor_blit::cursor_read_columns(cx, cw, cursor_pitch_px);
         // What this present has already invalidated. `dma_sync_scanout_src_from_device`
         // flushes ONE contiguous run, so a full-frame present covers the
         // pointer wherever it is -- and that is the only case the old
@@ -4885,14 +4845,12 @@ pub fn scanout_region_checked(
         if gem_cpu_mapped && !covered {
             // Counted in cursor time, not `sync`, so the klog keeps showing
             // ~0us sync on CE-direct.
-            dma_sync_gem_rect_from_device(
+            let rect = (cx, cy, cw, ch);
+            cursor_blit::dma_sync_cursor_read(
                 vaddr,
                 fb.size,
                 src_stride,
-                ex as i32,
-                cy,
-                ew,
-                ch,
+                rect,
                 cursor_pitch_px,
                 fb_height,
             );
@@ -5244,7 +5202,10 @@ fn composite_cursor_after_driver_flip(fb_id: u32) -> bool {
     let pixels = unsafe { core::slice::from_raw_parts(vaddr as *const u32, fb.size / 4) };
     let src_stride = (fb.pitch / 4) as usize;
     if zcore_drivers::scheme::gem_mmap::lookup(fb.gem_handle_id).is_some() {
-        dma_sync_gem_rect_from_device(vaddr, fb.size, src_stride, nx, ny, nw, nh, fw, fh);
+        // The window the patch below reads, not the pointer's own rect.
+        let pitch_px = image_pitch_px(src_stride, info.pitch() / 4, info.width, fw);
+        let rect = (nx, ny, nw, nh);
+        cursor_blit::dma_sync_cursor_read(vaddr, fb.size, src_stride, rect, pitch_px, fh);
     }
     blit_cursor_patch(
         &*display, pixels, src_stride, fw, fh, nx, ny, nw, nh, nx, ny, nw, nh, &bmp,
@@ -5435,20 +5396,8 @@ pub fn repaint_for_cursor() {
         if !gem_cpu_mapped {
             return;
         }
-        let x0 = x.max(0) as u32;
-        let x1 = (x + w as i32).max(0) as u32;
-        let (ex, ew) = expand_x_for_wc(x0, x1.saturating_sub(x0), sync_pitch_px);
-        dma_sync_gem_rect_from_device(
-            vaddr,
-            fb.size,
-            src_stride,
-            ex as i32,
-            y,
-            ew,
-            h,
-            sync_pitch_px,
-            fh,
-        );
+        let rect = (x, y, w, h);
+        cursor_blit::dma_sync_cursor_read(vaddr, fb.size, src_stride, rect, sync_pitch_px, fh);
     };
     // Compose in cached sysmem (the CRTC dumb buffer), then one write-only
     // blit to GOP. Never read the display aperture: that RMW is why the
@@ -7817,9 +7766,9 @@ pub fn release_process(pid: u64) -> usize {
             return 0;
         }
         let mut doomed = Vec::new();
-        state.handles.retain(|(handle, _, owner)| {
+        state.handles.retain(|(handle, vmo, owner)| {
             if *owner == pid {
-                doomed.push(*handle);
+                doomed.push((*handle, vmo.clone()));
                 false
             } else {
                 true
@@ -7829,7 +7778,7 @@ pub fn release_process(pid: u64) -> usize {
         // scanout would keep presenting freed physical memory.
         state
             .framebuffers
-            .retain(|fb| !doomed.iter().any(|h| h.id == fb.gem_handle_id));
+            .retain(|fb| !doomed.iter().any(|(h, _)| h.id == fb.gem_handle_id));
         let live_fbs: Vec<u32> = state.framebuffers.iter().map(|fb| fb.id).collect();
         state.fb_backing.retain(|(id, _)| live_fbs.contains(id));
         let DrmState {
@@ -7840,15 +7789,15 @@ pub fn release_process(pid: u64) -> usize {
         crtc_fb.retain_live(|id| framebuffers.iter().any(|fb| fb.id == id));
         // Its flink names go with its last handles (`drm_gem_release`).
         gem_names::prune_gem_names(&mut state);
-        let driver = state.drivers.first().cloned();
-        (doomed, driver)
+        let freed = gem_names::objects_to_free(&state, &doomed);
+        (doomed, state.drivers.first().cloned().map(|d| (d, freed)))
     };
-    if let Some(d) = driver {
-        for handle in &doomed {
-            d.free_buffer(*handle);
+    if let Some((d, freed)) = driver {
+        for handle in freed {
+            d.free_buffer(handle);
         }
     }
-    let freed: usize = doomed.iter().map(|h| h.size).sum();
+    let freed: usize = doomed.iter().map(|(h, _)| h.size).sum();
     log::info!(
         "[drm] pid={} exited: released {} GEM object(s), {} KiB",
         pid,
@@ -7866,9 +7815,10 @@ pub fn gem_close(handle_id: u32) -> bool {
         .iter()
         .position(|(h, _, owner)| h.id == handle_id && owned_by(*owner, pid))
     {
-        let (handle, _, _) = state.handles[pos];
-        let driver = state.drivers.first().cloned();
-        let _ = state.handles.remove(pos);
+        let (handle, vmo, _) = state.handles.remove(pos);
+        // The object goes with its LAST handle (`gem_names::object_still_held`).
+        let held = gem_names::object_still_held(&state, &vmo);
+        let driver = state.drivers.first().cloned().filter(|_| !held);
         gem_names::prune_gem_names(&mut state);
         drop(state);
 

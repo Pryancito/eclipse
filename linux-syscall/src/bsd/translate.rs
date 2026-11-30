@@ -225,16 +225,22 @@ const MMAP_REFUSED: i32 =
 pub fn mmap_flags_to_linux(bsd: i32) -> LxResult<i32> {
     // `MAP_ALIGNED(n)` is a number in the top eight bits, not a flag: the
     // mapping must be aligned to 2^n.
-    let align = (bsd & mman::MAP_ALIGNMENT_MASK) >> mman::MAP_ALIGNMENT_SHIFT;
+    // Read unsigned: the top bit of the byte is the sign bit of an `i32`.
+    let align = ((bsd as u32) >> mman::MAP_ALIGNMENT_SHIFT) as i32;
     match align {
         // Nothing asked for.
         0 => {}
         // `MAP_ALIGNED_SUPER` is `MAP_ALIGNED(1)`, and the manual calls it a
         // request for a superpage "if it is possible", which is a hint.
         1 => {}
+        // `kern_mmap`: "Ensure alignment is at least a page and fits in a
+        // pointer", refusing with `EINVAL` an `n` below `PAGE_SHIFT` or at
+        // least `sizeof(void *) * NBBY`. Below a page used to be accepted
+        // here as already true.
+        n if n < PAGE_SHIFT || n >= 64 => return Err(LxError::EINVAL),
         // Every mapping this kernel hands out starts on a page boundary, so
-        // anything up to a page is already true of it.
-        n if n <= PAGE_SHIFT => {}
+        // a page is already true of it.
+        PAGE_SHIFT => {}
         // Larger is a request, and not one this layer can pass on.
         _ => return Err(LxError::EOPNOTSUPP),
     }
@@ -391,6 +397,10 @@ const WAIT_MAP: &[(i32, i32)] = &[
 /// to `waitid`), FreeBSD by accepting it as the default it already is.
 const WAIT_IGNORED: i32 = wait::WEXITED | wait::WTRAPPED;
 
+/// Linux's `WNOWAIT` as the options word [`wait_options_to_linux`] returns
+/// carries it, for the `wait4` arm that takes it back out.
+pub const LINUX_WNOWAIT: u32 = lin_wait::WNOWAIT as u32;
+
 /// Translate the options word of a FreeBSD `wait4(2)`.
 ///
 /// It used to go through untouched, and past the two lowest bits the two
@@ -432,22 +442,36 @@ pub fn madvise_to_linux(bsd: usize) -> LxResult<usize> {
     })
 }
 
-/// The `msync(2)` flag pairs.
-const MSYNC_MAP: &[(i32, i32)] = &[
-    (msync::MS_ASYNC, lin_msync::MS_ASYNC),
-    (msync::MS_INVALIDATE, lin_msync::MS_INVALIDATE),
-    (msync::MS_SYNC, lin_msync::MS_SYNC),
-];
-
 /// FreeBSD `msync(2)` flags in Linux's spelling.
 ///
-/// `MS_SYNC` is `0x10` on FreeBSD and `4` on Linux, so passed through it was
-/// a flag Linux does not have: every `msync(addr, len, MS_SYNC)` from a
-/// FreeBSD program was `EINVAL`, and a database that fsyncs its mapped file
-/// that way believed the write never reached the disk. `MS_ASYNC` and
-/// `MS_INVALIDATE` happen to agree.
+/// FreeBSD's `MS_SYNC` is `0` (`sys/sys/mman.h`): the flush is synchronous
+/// whenever `MS_ASYNC` is clear, which is how `kern_msync` reads the word
+/// (`vm_map_sync(.., syncio = (flags & MS_ASYNC) == 0, ..)`). Linux's
+/// `MS_SYNC` is the bit `4`, and a Linux word of 0 asks for no writeback at
+/// all. So the translation adds `MS_SYNC` itself when `MS_ASYNC` is absent:
+/// passed through as 0, every `msync(addr, len, MS_SYNC)` from a FreeBSD
+/// database or mail spool answered success and left the data in memory.
+/// `MS_ASYNC` together with `MS_INVALIDATE` is `kern_msync`'s own `EINVAL`.
+/// `MS_ASYNC` and `MS_INVALIDATE` have the same numbers on both systems.
 pub fn msync_flags_to_linux(bsd: i32) -> LxResult<i32> {
-    sift(bsd, MSYNC_MAP, 0, 0)
+    const KNOWN: i32 = msync::MS_ASYNC | msync::MS_INVALIDATE | msync::MS_SYNC;
+    if bsd & !KNOWN != 0 {
+        // Not a flag on FreeBSD (Linux's 4 and Darwin's 0x10 among them).
+        return Err(LxError::EINVAL);
+    }
+    if bsd & (msync::MS_ASYNC | msync::MS_INVALIDATE) == msync::MS_ASYNC | msync::MS_INVALIDATE {
+        return Err(LxError::EINVAL);
+    }
+    let mut out = 0;
+    if bsd & msync::MS_INVALIDATE != 0 {
+        out |= lin_msync::MS_INVALIDATE;
+    }
+    out |= if bsd & msync::MS_ASYNC != 0 {
+        lin_msync::MS_ASYNC
+    } else {
+        lin_msync::MS_SYNC
+    };
+    Ok(out)
 }
 
 /// A FreeBSD `getrlimit(2)`/`setrlimit(2)` resource in Linux's numbering.
@@ -496,11 +520,30 @@ pub fn rlimit_to_linux(bsd: usize) -> LxResult<usize> {
 /// meant to reload a configuration killed the daemon; and its `SIGCHLD` is
 /// 20, Linux's `SIGTSTP`.
 ///
-/// Zero (a permission probe) passes as zero. The signals with no Linux peer
-/// (`SIGEMT`, `SIGINFO`, `SIGTHR`, `SIGLIBRT`) are refused; so is a number
-/// above FreeBSD's last, `kill(2)`'s own `EINVAL`.
+/// Zero (a permission probe) passes as zero. The named signals with no
+/// Linux peer (`SIGEMT`, `SIGINFO`, `SIGTHR`, `SIGLIBRT`) are refused.
+///
+/// The real-time signals are counted from each kernel's `SIGRTMIN`:
+/// FreeBSD's is 65 (`sys/sys/signal.h`, up to `SIGRTMAX` 126), Linux's 32
+/// (up to `_NSIG` 64), so FreeBSD 65..=97 is Linux 32..=64. They used to be
+/// `EINVAL` as "past the end", but FreeBSD's `sys_kill` refuses only a
+/// number past `_SIG_MAXSIG` (128): a POSIX-timer or libthr-based program
+/// sending `SIGRTMIN + n` was refused a signal both systems have. A number
+/// FreeBSD takes and Linux has no room for (34..=64, 98..=128) is
+/// `EOPNOTSUPP`, understood and not doable; past 128 it is `kill(2)`'s own
+/// `EINVAL`.
 pub fn signal_to_linux(bsd: usize) -> LxResult<usize> {
+    /// FreeBSD `SIGRTMIN` and `_SIG_MAXSIG`; Linux's kernel `SIGRTMIN` and
+    /// `_NSIG`.
+    const BSD_RTMIN: usize = 65;
+    const BSD_MAXSIG: usize = 128;
+    const LIN_RTMIN: usize = 32;
+    const LIN_NSIG: usize = 64;
     Ok(match bsd {
+        BSD_RTMIN..=BSD_MAXSIG if bsd - BSD_RTMIN + LIN_RTMIN <= LIN_NSIG => {
+            bsd - BSD_RTMIN + LIN_RTMIN
+        }
+        34..=BSD_MAXSIG => return Err(LxError::EOPNOTSUPP),
         0..=6 | 8 | 9 | 11 | 13..=15 | 21 | 22 | 24..=28 => bsd,
         sig::SIGBUS => 7,
         sig::SIGSYS => 31,
@@ -520,9 +563,11 @@ pub fn signal_to_linux(bsd: usize) -> LxResult<usize> {
 /// A Linux signal number in FreeBSD's numbering: the inverse of
 /// [`signal_to_linux`], for what the kernel reports rather than what the
 /// program sends. `None` for the two Linux signals FreeBSD lacks
-/// (`SIGSTKFLT`, `SIGPWR`).
+/// (`SIGSTKFLT`, `SIGPWR`). The real-time ones, 32..=64, are FreeBSD's
+/// 65..=97.
 pub fn signal_from_linux(lin: usize) -> Option<usize> {
     Some(match lin {
+        32..=64 => lin - 32 + 65,
         0..=6 | 8 | 9 | 11 | 13..=15 | 21 | 22 | 24..=28 => lin,
         7 => sig::SIGBUS,
         31 => sig::SIGSYS,
@@ -541,20 +586,26 @@ pub fn signal_from_linux(lin: usize) -> Option<usize> {
 /// The `wait(2)` status word `sys_wait4` wrote, with its signal number in
 /// FreeBSD's numbering.
 ///
-/// The two systems encode the word the same way (`sys/wait.h` is older than
-/// either): low seven bits zero is an exit with the code in the second byte,
-/// `0x7f` is a stop with the signal in the second byte, `0xffff` is a
-/// continue, and anything else is a death by the signal in the low seven
-/// bits, with `0x80` for a core dump. Only the signal NUMBER inside it is
-/// Linux's, so a FreeBSD parent whose child died of `SIGUSR1` read
-/// `WTERMSIG` as 10, its `SIGBUS`, and one whose child was stopped read
-/// `WSTOPSIG` 19 as `SIGCONT`. A number FreeBSD lacks is left as it is.
+/// The two systems encode the word mostly the same way (`sys/wait.h` is
+/// older than either): low seven bits zero is an exit with the code in the
+/// second byte, `0x7f` is a stop with the signal in the second byte, and
+/// anything else is a death by the signal in the low seven bits, with `0x80`
+/// for a core dump. Only the signal NUMBER inside it is Linux's, so a
+/// FreeBSD parent whose child died of `SIGUSR1` read `WTERMSIG` as 10, its
+/// `SIGBUS`, and one whose child was stopped read `WSTOPSIG` 19 as
+/// `SIGCONT`. A number FreeBSD lacks is left as it is.
+///
+/// The continue is where they part: Linux writes `0xffff`, FreeBSD the bare
+/// `SIGCONT` (`WIFCONTINUED(x) (x == 0x13)`; `kern_wait6` stores
+/// `*status = SIGCONT`). Handed `0xffff`, a FreeBSD shell's macros see
+/// `WIFSTOPPED` with `WSTOPSIG` 255, and its job table marks the resumed
+/// job stopped.
 pub fn wait_status_to_freebsd(status: i32) -> i32 {
     const CONTINUED: i32 = 0xffff;
     const STOPPED: i32 = 0x7f;
     const CORE: i32 = 0x80;
     if status == CONTINUED {
-        return status;
+        return sig::SIGCONT as i32;
     }
     let low = status & 0x7f;
     if low == 0 {
@@ -856,24 +907,40 @@ mod tests {
         );
     }
 
-    /// `MAP_ALIGNED(n)` is a number, not a flag. Anything a page already
-    /// satisfies costs nothing; anything larger is a request.
+    /// `MAP_ALIGNED(n)` is a number, not a flag. `kern_mmap` refuses with
+    /// `EINVAL` an `n` below `PAGE_SHIFT` or at least the bits of a pointer
+    /// (`align >> MAP_ALIGNMENT_SHIFT < PAGE_SHIFT || >= sizeof(void *) *
+    /// NBBY`), `MAP_ALIGNED_SUPER` (1) aside. A page is free, since every
+    /// mapping starts on one; anything larger is a request.
     #[test]
-    fn an_alignment_a_page_already_gives_is_free_and_a_bigger_one_is_not() {
+    fn a_page_alignment_is_free_a_smaller_one_einval_and_a_bigger_one_a_request() {
         let base = mman::MAP_PRIVATE | mman::MAP_ANON;
         let aligned = |n: i32| base | (n << mman::MAP_ALIGNMENT_SHIFT);
-        for n in 2..=PAGE_SHIFT {
-            assert!(
-                mmap_flags_to_linux(aligned(n)).is_ok(),
+        for n in 2..PAGE_SHIFT {
+            assert_eq!(
+                mmap_flags_to_linux(aligned(n)),
+                Err(LxError::EINVAL),
                 "MAP_ALIGNED({})",
                 n
             );
         }
+        assert!(mmap_flags_to_linux(aligned(PAGE_SHIFT)).is_ok());
         // MAP_ALIGNED_SUPER is MAP_ALIGNED(1) and the manual calls it a hint.
         assert!(mmap_flags_to_linux(aligned(1)).is_ok());
         // 2 MiB and 1 GiB are real requests.
         assert_eq!(mmap_flags_to_linux(aligned(21)), Err(LxError::EOPNOTSUPP));
         assert_eq!(mmap_flags_to_linux(aligned(30)), Err(LxError::EOPNOTSUPP));
+        assert_eq!(mmap_flags_to_linux(aligned(63)), Err(LxError::EOPNOTSUPP));
+        // No alignment wider than a pointer, including the top half of the
+        // byte, which an `i32` would read as negative.
+        for n in [64, 127, 128, 255] {
+            assert_eq!(
+                mmap_flags_to_linux(aligned(n)),
+                Err(LxError::EINVAL),
+                "MAP_ALIGNED({})",
+                n
+            );
+        }
     }
 
     // ---- the bits actually reach the kernel ------------------------------
@@ -1058,10 +1125,18 @@ mod advice_tests {
         }
     }
 
+    /// FreeBSD's `MS_SYNC` is no bit at all (`sys/sys/mman.h`: `MS_SYNC
+    /// 0x0000`, `MS_ASYNC 0x0001`, `MS_INVALIDATE 0x0002`): a word without
+    /// `MS_ASYNC` is a synchronous flush, and `kern_msync` hands
+    /// `vm_map_sync` `syncio = (flags & MS_ASYNC) == 0`. Linux spells the
+    /// same request with a bit (4), and a word of 0 is its no-sync call, so
+    /// a FreeBSD `msync(addr, len, MS_SYNC)` passed through as 0 wrote
+    /// nothing back and answered success.
     #[test]
-    fn ms_sync_moves_from_bit_four_to_bit_two() {
-        assert_eq!(msync_flags_to_linux(msync::MS_SYNC), Ok(lin_msync::MS_SYNC));
+    fn a_word_without_ms_async_is_a_synchronous_flush() {
+        assert_eq!(msync::MS_SYNC, 0);
         assert_eq!(lin_msync::MS_SYNC, 4);
+        assert_eq!(msync_flags_to_linux(msync::MS_SYNC), Ok(lin_msync::MS_SYNC));
         assert_eq!(
             msync_flags_to_linux(msync::MS_SYNC | msync::MS_INVALIDATE),
             Ok(lin_msync::MS_SYNC | lin_msync::MS_INVALIDATE)
@@ -1070,13 +1145,24 @@ mod advice_tests {
             msync_flags_to_linux(msync::MS_ASYNC),
             Ok(lin_msync::MS_ASYNC)
         );
-        assert_eq!(msync_flags_to_linux(0), Ok(0));
+    }
+
+    /// `kern_msync`: `(flags & (MS_ASYNC | MS_INVALIDATE)) == (MS_ASYNC |
+    /// MS_INVALIDATE)` is `EINVAL`.
+    #[test]
+    fn ms_async_with_ms_invalidate_is_einval() {
+        assert_eq!(
+            msync_flags_to_linux(msync::MS_ASYNC | msync::MS_INVALIDATE),
+            Err(LxError::EINVAL)
+        );
     }
 
     #[test]
     fn a_bit_that_is_no_msync_flag_anywhere_is_einval() {
-        // Linux's own MS_SYNC bit is not a FreeBSD flag.
+        // Linux's own MS_SYNC bit is not a FreeBSD flag, and neither is
+        // Darwin's `MS_SYNC` (0x10).
         assert_eq!(msync_flags_to_linux(4), Err(LxError::EINVAL));
+        assert_eq!(msync_flags_to_linux(0x10), Err(LxError::EINVAL));
         assert_eq!(msync_flags_to_linux(0x100), Err(LxError::EINVAL));
     }
 }
@@ -1182,16 +1268,37 @@ mod number_tests {
     }
 
     #[test]
-    fn a_signal_linux_does_not_have_is_einval_and_so_is_one_past_the_end() {
-        for n in [
-            sig::SIGEMT,
-            sig::SIGINFO,
-            sig::SIGTHR,
-            sig::SIGLIBRT,
-            34,
-            64,
-            128,
-        ] {
+    fn a_named_signal_linux_does_not_have_is_einval() {
+        for n in [sig::SIGEMT, sig::SIGINFO, sig::SIGTHR, sig::SIGLIBRT] {
+            assert_eq!(signal_to_linux(n), Err(LxError::EINVAL), "signal {}", n);
+        }
+    }
+
+    /// FreeBSD's real-time signals are `SIGRTMIN` 65 to `SIGRTMAX` 126, and
+    /// `sys_kill` refuses only a number past `_SIG_MAXSIG` (128). Linux's
+    /// kernel `SIGRTMIN` is 32 and its `SIGRTMAX` 64, so the first 33 of
+    /// FreeBSD's land on Linux's 33 one for one, counted from each side's
+    /// `SIGRTMIN`.
+    #[test]
+    fn a_real_time_signal_lands_on_linuxs_counted_from_sigrtmin() {
+        assert_eq!(signal_to_linux(65), Ok(32));
+        assert_eq!(signal_to_linux(66), Ok(33));
+        assert_eq!(signal_to_linux(65 + 32), Ok(64));
+        for n in 65..=97 {
+            let lin = signal_to_linux(n).unwrap();
+            assert_eq!(signal_from_linux(lin), Some(n), "{} -> {} -> back", n, lin);
+        }
+    }
+
+    /// A number up to `_SIG_MAXSIG` is a signal FreeBSD's `kill` takes, so
+    /// one with no Linux peer is understood and not doable here
+    /// (`EOPNOTSUPP`); only a number past 128 is `kill(2)`'s own `EINVAL`.
+    #[test]
+    fn a_valid_number_without_a_peer_is_eopnotsupp_and_past_128_is_einval() {
+        for n in [34, 64, 98, 126, 127, 128] {
+            assert_eq!(signal_to_linux(n), Err(LxError::EOPNOTSUPP), "signal {}", n);
+        }
+        for n in [129, 1000, usize::MAX] {
             assert_eq!(signal_to_linux(n), Err(LxError::EINVAL), "signal {}", n);
         }
     }
@@ -1204,23 +1311,33 @@ mod wait_status_tests {
 
     #[test]
     fn from_linux_undoes_to_linux_for_every_signal_with_a_peer() {
-        for bsd in 1..=33 {
+        for bsd in 1..=128 {
             if let Ok(lin) = signal_to_linux(bsd) {
                 assert_eq!(signal_from_linux(lin), Some(bsd), "{} -> {} -> ?", bsd, lin);
             }
         }
-        // And the two Linux signals FreeBSD lacks come back as nothing.
+        // And the two Linux signals FreeBSD lacks come back as nothing, as
+        // does a number past Linux's last.
         assert_eq!(signal_from_linux(16), None);
         assert_eq!(signal_from_linux(30), None);
-        assert_eq!(signal_from_linux(32), None);
+        assert_eq!(signal_from_linux(65), None);
     }
 
     #[test]
-    fn an_exit_and_a_continue_are_left_alone() {
+    fn an_exit_is_left_alone() {
         assert_eq!(wait_status_to_freebsd(0), 0);
         assert_eq!(wait_status_to_freebsd(1 << 8), 1 << 8);
         assert_eq!(wait_status_to_freebsd(255 << 8), 255 << 8);
-        assert_eq!(wait_status_to_freebsd(0xffff), 0xffff);
+    }
+
+    /// Linux reports a continue as `0xffff`; FreeBSD as the bare `SIGCONT`,
+    /// `0x13` (`sys/sys/wait.h`: `WIFCONTINUED(x) (x == 0x13)`, and
+    /// `kern_wait6` stores `*status = SIGCONT`). Read with FreeBSD's macros,
+    /// `0xffff` is `WIFSTOPPED` with `WSTOPSIG` 255.
+    #[test]
+    fn a_continue_is_freebsds_bare_sigcont() {
+        assert_eq!(sig::SIGCONT, 0x13);
+        assert_eq!(wait_status_to_freebsd(0xffff), 0x13);
     }
 
     #[test]
@@ -1315,7 +1432,8 @@ mod benches {
     //! `sift` looked like the shape to watch: it walks the whole map on every
     //! call -- thirteen entries for `open` -- and rebuilds `known` out of the
     //! map as it goes although `known` is the same value every time. So the
-    //! rows come in map-size order: `msync` (two entries), `wait` (three),
+    //! rows come in map-size order: `msync` (two entries when this was
+    //! measured; now two tests and no map), `wait` (three),
     //! `at` (four), `mmap` (nine), `open` (thirteen), and the slope across
     //! them is the answer.
     //!
@@ -1386,8 +1504,8 @@ mod benches {
         b.iter(|| black_box(wait_options_to_linux(black_box(wait::WNOHANG))));
     }
 
-    /// Over a two-entry map: the smallest sift here, so it is the closest
-    /// thing to the fixed cost the others add their entries to.
+    /// Two tests and no map: the closest thing to the fixed cost the sifts
+    /// add their entries to.
     #[bench]
     fn msync_flags_of_ms_sync(b: &mut Bencher) {
         b.iter(|| black_box(msync_flags_to_linux(black_box(msync::MS_SYNC))));

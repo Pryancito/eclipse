@@ -966,13 +966,24 @@ fn controlling_a_message_queue_is_not_making_a_semaphore_set() {
     const IPC_SET: usize = 1;
     const NO_SUCH_QUEUE: usize = 45_522_001;
     const FRESH_KEY: usize = 45_522_002;
+    // `IPC_SET` reads its `struct msqid64_ds` before it looks the queue up
+    // (`copy_msqid_from_user`), and on the host `CREATE` as an address is
+    // the test's own memory, not an unmapped page: it was only ever refused
+    // because the typed read wanted it 8-aligned, which `copy_from_user`
+    // does not. So the buffer is a real, zeroed one, at an address whose low
+    // eleven bits are `CREATE`: read as `semget` flags it is still
+    // `IPC_CREAT | 0666`, without `IPC_EXCL`.
+    let mut room = alloc::vec![0u8; 4096 + 256];
+    let base = room.as_mut_ptr() as usize;
+    let buf = base + ((CREATE + 2048 - (base % 2048)) % 2048);
+    assert_eq!(buf % 2048, CREATE);
     let proc = a_process(45_522, "dispatch-sysv", "dispatch_sysv");
-    let (ctl, get) = on_a_thread(&proc, |sys| {
+    let (ctl, get) = on_a_thread(&proc, move |sys| {
         Box::pin(async move {
             let ctl = by_number(
                 sys,
                 Sys::MSGCTL as u32,
-                [NO_SUCH_QUEUE, IPC_SET, CREATE, 0, 0, 0],
+                [NO_SUCH_QUEUE, IPC_SET, buf, 0, 0, 0],
             )
             .await;
             let get = by_number(sys, Sys::SEMGET as u32, [FRESH_KEY, 1, CREATE, 0, 0, 0]).await;
@@ -990,6 +1001,7 @@ fn controlling_a_message_queue_is_not_making_a_semaphore_set() {
         "semget did not make a semaphore set out of the arguments made for one: {}",
         get
     );
+    drop(room);
 }
 
 #[test]

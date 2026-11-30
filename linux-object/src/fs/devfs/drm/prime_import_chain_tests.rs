@@ -138,7 +138,9 @@ fn two_importers_of_one_buffer_hold_independent_handles() {
 }
 
 /// `drm_gem_open_ioctl` from ANOTHER process: a handle of that process's
-/// own over the same object, minted once (`drm_gem_handle_create_tail`),
+/// own over the same object, a new one on every call
+/// (`drm_gem_handle_create_tail` `idr_alloc`s per call, and each needs its
+/// own close: one close leaves the other handle standing),
 /// while FLINK by a process that does not hold the object is ENOENT. The
 /// name outlives the first handle as long as any handle stands
 /// (`drm_gem_object_handle_free` runs on the LAST one) and goes with the
@@ -169,13 +171,20 @@ fn a_name_opens_from_another_process_and_names_a_nouveau_object_by_its_global_ha
     assert_ne!(name, 0, "0 is never a name (idr_alloc(.., 1, 0, ..))");
     assert_eq!(gem_names::gem_flink_for(own, CLIENT), Some(name));
 
-    // Xwayland opens it: a handle of its own, the same one next time.
+    // Xwayland opens it: a handle of its own, and a NEW one next time --
+    // two users in one process (Mesa and libva) each open the name and
+    // each close their own handle.
     let (theirs, size) = gem_names::gem_open_for(name, XWAYLAND).unwrap();
     assert_ne!(theirs, own);
     assert_eq!(size, 4096);
+    let (again, _) = gem_names::gem_open_for(name, XWAYLAND).unwrap();
+    assert_ne!(again, theirs, "OPEN mints a handle on every call");
+    assert_ne!(again, own);
+    assert!(gem_close(again));
     assert_eq!(
-        gem_names::gem_open_for(name, XWAYLAND),
-        Some((theirs, 4096))
+        resolve_gem_backing_for(theirs, XWAYLAND),
+        Some((0x9_0000, 4096)),
+        "closing one handle leaves the other standing"
     );
     assert_eq!(
         resolve_gem_backing_for(theirs, XWAYLAND),
@@ -195,12 +204,12 @@ fn a_name_opens_from_another_process_and_names_a_nouveau_object_by_its_global_ha
     let (strangers, _) = gem_names::gem_open_for(name, STRANGER).expect("the name still stands");
     assert_ne!(strangers, theirs, "a handle of the stranger's own");
     assert!(gem_close(theirs));
+    let xwl_again = gem_names::gem_open_for(name, XWAYLAND).map(|(h, _)| h);
     assert_eq!(
-        gem_names::gem_open_for(name, XWAYLAND).map(|(h, _)| h != strangers),
+        xwl_again.map(|h| h != strangers),
         Some(true),
         "still standing on the stranger's handle"
     );
-    let xwl_again = gem_names::gem_open_for(name, XWAYLAND).map(|(h, _)| h);
     assert!(gem_close(strangers));
     assert!(gem_close(xwl_again.unwrap()));
     assert_eq!(
@@ -221,12 +230,16 @@ fn a_name_opens_from_another_process_and_names_a_nouveau_object_by_its_global_ha
     gem_mmap::register(H, 0x1000_0000, 8192, CLIENT);
     assert_eq!(gem_names::gem_flink_for(H, STRANGER), None);
     let name = gem_names::gem_flink_for(H, CLIENT).unwrap();
+    // The handle number is global and cannot be a new one, but the OPEN
+    // is still a handle its caller will close: a holder gets a reference
+    // per OPEN, so its first close does not take the object from it.
     assert_eq!(gem_names::gem_open_for(name, CLIENT), Some((H, 8192)));
-    assert_eq!(
-        gem_mmap::ref_count(H),
-        Some(1),
-        "a holder gets no second reference"
-    );
+    assert_eq!(gem_mmap::ref_count(H), Some(2), "a reference per OPEN");
+    assert!(matches!(
+        gem_mmap::dec_ref(H, CLIENT),
+        gem_mmap::DecRef::StillReferenced(1)
+    ));
+    assert!(gem_mmap::holds(H, CLIENT), "one close, one reference left");
     assert_eq!(gem_names::gem_open_for(name, XWAYLAND), Some((H, 8192)));
     assert!(gem_mmap::holds(H, XWAYLAND), "a new holder gets one");
     assert_eq!(gem_mmap::ref_count(H), Some(2));
@@ -238,4 +251,46 @@ fn a_name_opens_from_another_process_and_names_a_nouveau_object_by_its_global_ha
     gem_mmap::register(H, 0x2000_0000, 8192, STRANGER);
     assert_eq!(gem_names::gem_open_for(name, STRANGER), None, "forgotten");
     assert!(gem_mmap::unregister(H));
+}
+
+/// The driver frees a generic object with its LAST handle, the way
+/// `drm_gem_object_put` frees it with its last reference: neither a
+/// `GEM_CLOSE` nor a process exit may free frames another handle (an OPEN
+/// of the name, an import by another process) still stands over. Both
+/// used to call `free_buffer` for whichever handle went.
+#[test]
+fn the_driver_frees_an_object_with_its_last_handle_and_only_then() {
+    let screen = crate::fs::devfs::kms_emu::headless();
+    let gpu = screen.attach_gpu(crate::fs::devfs::kms_emu::EmuGpu::new("freeing"));
+    let plant = |id: u32, vmo: &Arc<VmObject>, pid: u64| {
+        DRM_STATE.lock().handles.push((
+            GemHandle {
+                id,
+                size: 4096,
+                phys_addr: 0xA_0000,
+            },
+            vmo.clone(),
+            pid,
+        ));
+    };
+
+    // GEM_CLOSE: the owner's close first, while Xwayland's OPEN stands.
+    let vmo = VmObject::new_paged(1);
+    plant(9_931, &vmo, CLIENT);
+    let name = gem_names::gem_flink_for(9_931, CLIENT).unwrap();
+    let (opened, _) = gem_names::gem_open_for(name, XWAYLAND).unwrap();
+    assert!(gem_close(9_931));
+    assert_eq!(gpu.freed(), [], "Xwayland's handle still stands over it");
+    assert!(gem_close(opened));
+    assert_eq!(gpu.freed(), [opened], "and goes with the last handle");
+
+    // Process exit: the owner exits first, and then the importer.
+    let vmo = VmObject::new_paged(1);
+    plant(9_932, &vmo, CLIENT);
+    let imported = import_dmabuf_for(0xA_0000, 4096, vmo.clone(), XWAYLAND);
+    assert!(release_process(CLIENT) >= 1);
+    assert_eq!(gpu.freed(), [opened], "the importer still holds it");
+    assert!(release_process(XWAYLAND) >= 1);
+    assert_eq!(gpu.freed(), [opened, imported], "freed once, with the last");
+    drop(gpu);
 }

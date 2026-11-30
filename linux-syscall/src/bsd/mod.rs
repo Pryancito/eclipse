@@ -306,12 +306,26 @@ impl Syscall<'_> {
             sys::VFORK => BsdRet::from_result(self.sys_vfork(0, 0).await),
             // The option bits past `WNOHANG | WUNTRACED` are on different
             // positions from Linux's; see `translate::wait_options_to_linux`.
+            //
+            // `WNOWAIT` is taken out before Linux's mask sees it: Linux's
+            // `wait4` refuses the bit (it belongs to `waitid` there), while
+            // FreeBSD's `kern_wait6` takes it on `wait4` too and reports the
+            // status without reaping. Handed through, a FreeBSD supervisor
+            // peeking at a child's status got `EINVAL`.
             sys::WAIT4 => match translate::wait_options_to_linux(a2 as i32) {
                 Err(e) => BsdRet::from_lx(e),
                 Ok(options) => {
-                    let r = self
-                        .sys_wait4(a0 as _, a1.into(), options as u32, a3.into())
-                        .await;
+                    let nowait = translate::LINUX_WNOWAIT;
+                    let r = match crate::task::wait4_options(options as u32 & !nowait) {
+                        Err(e) => Err(e),
+                        Ok(opts) => {
+                            let opts = crate::task::WaitOptions {
+                                reap: options as u32 & nowait == 0,
+                                ..opts
+                            };
+                            self.wait4_with(a0 as _, a1.into(), opts, a3.into()).await
+                        }
+                    };
                     if matches!(r, Ok(pid) if pid > 0) {
                         self.bsd_wait_status(a1);
                     }
@@ -789,9 +803,10 @@ mod tests {
         // FreeBSD SIGUSR2 is 31, still word 0; its SIGRTMIN is 65, word 2.
         let set = sigset_to_freebsd(1 << (12 - 1));
         assert_eq!(set, [1 << (31 - 1), 0, 0, 0]);
-        // Linux SIGRTMIN is 32, which this table has no answer for, so it is
-        // dropped rather than landing on a number that means something else.
-        assert_eq!(sigset_to_freebsd(1 << (32 - 1)), [0; 4]);
+        // Linux SIGRTMIN is 32, which is FreeBSD's SIGRTMIN 65: word 2, bit 0;
+        // and Linux's SIGRTMAX, 64, is FreeBSD's 97, word 3.
+        assert_eq!(sigset_to_freebsd(1 << (32 - 1)), [0, 0, 1, 0]);
+        assert_eq!(sigset_to_freebsd(1 << (64 - 1)), [0, 0, 0, 1]);
     }
 
     #[test]
@@ -807,10 +822,11 @@ mod tests {
     #[test]
     fn an_empty_mask_stays_empty_and_a_full_one_blocks_nothing_twice() {
         assert_eq!(sigset_to_freebsd(0), [0; 4]);
-        // Every Linux signal blocked: of the 64 bits only 1..=31 have a
-        // FreeBSD number at all, minus the two above, and none may collide.
+        // Every Linux signal blocked: of the 64 bits, 1..=31 minus the two
+        // above have a FreeBSD number, and so do the 33 real-time ones
+        // (32..=64 to 65..=97), and none may collide.
         let set = sigset_to_freebsd(u64::MAX);
         let blocked = set.iter().map(|w| w.count_ones()).sum::<u32>();
-        assert_eq!(blocked, 29);
+        assert_eq!(blocked, 29 + 33);
     }
 }

@@ -394,7 +394,19 @@ fn with_the_crtc_off_no_vblank_can_be_held() {
         later,
         now
     );
-    assert_eq!(wait(&c, RELATIVE | _DRM_VBLANK_EVENT, 1), Ok(later + 1));
+    // Bracketed, as the first test in this file brackets its reply: a 60 Hz
+    // boundary may fall between the reading above and this event, and the
+    // event's target is the count at ITS moment plus one.
+    let target = wait(&c, RELATIVE | _DRM_VBLANK_EVENT, 1).expect("the event form, on again");
+    let after = wait(&c, RELATIVE, 0).expect("on again");
+    assert!(
+        (target.wrapping_sub(later.wrapping_add(1)) as i32) >= 0
+            && (after.wrapping_add(1).wrapping_sub(target) as i32) >= 0,
+        "the event's target {} is outside {}..={}",
+        target,
+        later.wrapping_add(1),
+        after.wrapping_add(1)
+    );
     assert_eq!(
         get_sequence(&c, crtc).map(|(active, _, _)| active),
         Ok(1),
