@@ -1233,6 +1233,16 @@ pub(super) const NOUVEAU_GEM_DOMAIN_VRAM: u32 = 1 << 1;
 /// GEM_NEW has to honour it on its own or every host-visible Vulkan
 /// allocation fails.
 pub(super) const NOUVEAU_GEM_DOMAIN_GART: u32 = 1 << 2;
+/// `NOUVEAU_GEM_DOMAIN_MAPPABLE` (`include/uapi/drm/nouveau_drm.h`): VRAM
+/// the CPU will map. Linux's kernel never reads the bit: on Tesla and later
+/// every object, VRAM included, has a `map_handle` (`nouveau_gem_info`) and a
+/// VRAM one is mapped through BAR1 on the first fault
+/// (`nouveau_ttm_io_mem_reserve`, `nouveau_ttm_fault_reserve_notify`). NVK
+/// sets it on the memory type it advertises as `DEVICE_LOCAL | HOST_VISIBLE`,
+/// the one DXVK and vkd3d-proton pick for upload heaps, and then mmaps it.
+/// Here a VRAM object has no CPU address unless it was placed for one, so
+/// the bit is what tells `GEM_NEW` to place it so: see `gem_vram`.
+pub(super) const NOUVEAU_GEM_DOMAIN_MAPPABLE: u32 = 1 << 3;
 /// `NOUVEAU_GEM_DOMAIN_NO_SHARE`: the object is private to its VM (it shares
 /// the VM's reservation), so it needs a uvmm (`VM_INIT`) and can never be
 /// exported through PRIME (`nouveau_gem_prime_export`: EPERM).

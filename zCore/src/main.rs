@@ -1595,6 +1595,30 @@ fn primary_main(config: kernel_hal::KernelConfig) {
                      (flip de nvkms sin copias)"
                 );
             }
+            // `VRAM | MAPPABLE` (NVK's DEVICE_LOCAL | HOST_VISIBLE memory,
+            // which it mmaps) gets a CPU mapping, ON by default: in VRAM
+            // behind BAR1 with `nvidia.gem_vram`, in host memory without it,
+            // as `VRAM | GART`. Before, it was VRAM with no mapping and
+            // vkMapMemory failed. `nvidia.gem_mappable=off` restores that.
+            if kernel_hal::cmdline::is_off(&options.cmdline, "nvidia.gem_mappable") {
+                kernel_hal::drivers::set_gem_mappable_enabled(false);
+                klog_info!(
+                    "Eclipse: nvidia.gem_mappable=off -- VRAM|MAPPABLE queda en VRAM sin \
+                     mapeo de CPU (vkMapMemory falla en esa memoria)"
+                );
+            }
+            // GEM_NEW's 256 MiB single-object cap, ON by default only for
+            // memory that must be one block (host memory, VRAM behind BAR1):
+            // a VRAM-only object is the RM's scattered vidmem, bounded by the
+            // card's limit as in Linux. `nvidia.gem_vram_cap=off` caps every
+            // domain again.
+            if kernel_hal::cmdline::is_off(&options.cmdline, "nvidia.gem_vram_cap") {
+                kernel_hal::drivers::set_gem_vram_cap_enabled(false);
+                klog_info!(
+                    "Eclipse: nvidia.gem_vram_cap=off -- tope de 256 MiB por GEM_NEW tambien \
+                     para VRAM sola"
+                );
+            }
             // The GPU policy BEFORE init(1) is spawned, not after.
             //
             // `wait_for_gpu_ready` in eclipse-init holds a GPU session back
