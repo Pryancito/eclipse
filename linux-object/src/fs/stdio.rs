@@ -146,6 +146,14 @@ fn tty_column(vt: usize) -> &'static AtomicUsize {
     &TTY_STATES[vt_clamp(vt)].out_column
 }
 
+/// The process the current thread belongs to, if this is a user thread.
+pub(super) fn caller_process() -> Option<Arc<zircon_object::task::Process>> {
+    let thread = kernel_hal::thread::get_current_thread()?
+        .downcast::<zircon_object::task::Thread>()
+        .ok()?;
+    Some(thread.proc().clone())
+}
+
 fn tty_fg_pgrp(vt: usize) -> &'static AtomicI32 {
     &TTY_STATES[vt_clamp(vt)].fg_pgrp
 }
@@ -798,14 +806,13 @@ fn tty_ioctl(vt: usize, cmd: u32, data: usize) -> Result<usize> {
             user_copy(UserOutPtr::<i32>::from(data).write(0))?;
             Ok(0)
         }
-        // Session ID of the terminal. We don't track sessions separately, so
-        // report the foreground process group (same fallback as TIOCGPGRP).
+        // Session ID of the terminal: the session, not the foreground group
+        // (see `process::terminal_session`); `ENOTTY` when there is none.
         TIOCGSID => {
-            let mut sid = tty_fg_pgrp(vt).load(Ordering::Relaxed);
-            if sid <= 0 {
-                sid = 1;
-            }
-            user_copy(UserOutPtr::<i32>::from(data).write(sid))?;
+            let fg = tty_fg_pgrp(vt).load(Ordering::Relaxed);
+            let sid = crate::process::terminal_session(fg, caller_process().as_ref())
+                .ok_or(FsError::NotSupported)?;
+            user_copy(UserOutPtr::<i32>::from(data).write(sid as i32))?;
             Ok(0)
         }
         // Modem control lines. A VT has no real RS-232 lines, so report a

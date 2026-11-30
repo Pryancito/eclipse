@@ -551,8 +551,12 @@ fn the_type_the_range_the_descriptor_and_the_pointer_each_refuse_in_their_own_wa
                 "a range that runs off the end of the number was accepted"
             );
 
-            // Record locks are for files: an eventfd is a descriptor and is
-            // not a file, and Linux answers EBADF rather than pretending.
+            // Record locks are kept for files only: an eventfd is EBADF. A
+            // DELIBERATE deviation: Linux's `posix_lock_file` locks any inode
+            // and answers 0. Here only a `File` releases its locks when its
+            // description dies, so a lock on an anonymous object would stay
+            // behind under an address that gets reused (see
+            // `flock_wants_a_descriptor_with_a_file_behind_it`).
             let evt = FileDesc::from(sys.sys_eventfd2(0, 0).unwrap() as i32);
             let fl = a_lock(F_WRLCK, SEEK_SET, 0, 1);
             assert_eq!(

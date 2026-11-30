@@ -11,6 +11,11 @@ const BLKGETSIZE64: u32 = 0x8008_1272;
 const BLKGETSIZE: u32 = 0x0000_1260;
 /// Linux `BLKFLSBUF` — flush block device buffers (`_IO(0x12,97)`).
 const BLKFLSBUF: u32 = 0x0000_1261;
+/// Linux `BLKSSZGET` — logical sector size, an `int` (`_IO(0x12,104)`).
+const BLKSSZGET: u32 = 0x0000_1268;
+/// Linux `BLKPBSZGET` — physical sector size, an `unsigned int`
+/// (`_IO(0x12,123)`).
+const BLKPBSZGET: u32 = 0x0000_127b;
 
 /// Block device INode.
 pub struct BlockDev {
@@ -311,6 +316,21 @@ impl INode for BlockDev {
                 // BLKRRPART
                 crate::fs::rescan_partitions(&self.name, &self.block, self.index)
                     .map_err(|_| FsError::DeviceError)?;
+                Ok(0)
+            }
+            // The sector sizes partitioners and mkfs lay a disk out by. Both
+            // are the logical block (sanity-checked as the partition scanner
+            // checks it, so the two can never disagree): no driver here
+            // reports a physical size of its own, and on a 512e disk naming
+            // the logical one is the safe direction -- alignment to it is
+            // still correct, merely not optimal.
+            BLKSSZGET | BLKPBSZGET => {
+                if data == 0 {
+                    return Err(FsError::InvalidParam);
+                }
+                let lbs = device_block_size(&self.block) as u32;
+                let mut out_ptr = kernel_hal::user::UserOutPtr::<u32>::from(data);
+                out_ptr.write(lbs).map_err(|_| FsError::InvalidParam)?;
                 Ok(0)
             }
             BLKFLSBUF => {
@@ -1358,6 +1378,31 @@ mod tests {
             1,
             "the driver's own flush is what makes it true"
         );
+    }
+
+    /// `BLKSSZGET` (`_IO(0x12,104)`, an `int`) and `BLKPBSZGET`
+    /// (`_IO(0x12,123)`, an `unsigned int`) are the disk's logical and
+    /// physical sector sizes. Refused, fdisk/sfdisk/mkfs fall back to 512 on
+    /// a 4Kn disk and write the GPT at byte 512, where this kernel's own
+    /// scanner -- which reads it at one logical block -- never looks.
+    #[test]
+    fn the_sector_size_ioctls_answer_the_disk_s_logical_block() {
+        for (lbs, want) in [(512, 512), (4096, 4096), (3072, 512)] {
+            let dev = BlockDev::new(0, disk_with_lbs(lbs), String::from("fake"));
+            let mut logical = 0i32;
+            assert_eq!(
+                dev.io_control(0x0000_1268, &mut logical as *mut i32 as usize),
+                Ok(0)
+            );
+            assert_eq!(logical, want, "BLKSSZGET for lbs {lbs}");
+            let mut physical = 0u32;
+            assert_eq!(
+                dev.io_control(0x0000_127b, &mut physical as *mut u32 as usize),
+                Ok(0)
+            );
+            assert_eq!(physical, want as u32, "BLKPBSZGET for lbs {lbs}");
+            assert_eq!(dev.io_control(0x0000_1268, 0), Err(FsError::InvalidParam));
+        }
     }
 
     #[test]

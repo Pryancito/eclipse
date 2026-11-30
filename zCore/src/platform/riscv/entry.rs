@@ -325,6 +325,9 @@ fn hart_start(walk: &mut HartWalk, next: Next, start_addr: usize) {
                 Skip::NoRoom => {
                     println!("hart{hartid} has no per-CPU slot left — not started");
                 }
+                Skip::Duplicate => {
+                    println!("hart{hartid} is listed twice in /cpus — started once");
+                }
             }
             return;
         }

@@ -498,7 +498,7 @@ fn as_the_waiter<R>(f: impl FnOnce() -> R) -> R {
 
 /// Arm the recording pump. Returns the shared hook lock, so `rwlock.rs`'s own
 /// tests cannot swap the recorder out from under us.
-fn armed() -> std::sync::MutexGuard<'static, ()> {
+fn armed() -> crate::deadlock::HookTestGuard {
     let guard = crate::deadlock::hook_test_lock();
     PUMPS.store(0, Ordering::SeqCst);
     crate::deadlock::set_spin_pump(count_pump);

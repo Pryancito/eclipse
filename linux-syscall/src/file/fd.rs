@@ -1032,7 +1032,8 @@ impl Syscall<'_> {
     /// reason the syscall exists, and what the old alias-to-dup2 dropped.
     pub fn sys_dup3(&self, fd1: FileDesc, fd2: usize, flags: usize) -> SysResult {
         info!("dup3: from {:?} to {} flags {:#o}", fd1, fd2, flags);
-        if !dup3_args_ok(usize::from(fd1), fd2, flags) {
+        let fd2 = dup_register(fd2);
+        if !dup3_args_ok(usize::from(fd1), fd2 as usize, flags) {
             return Err(LxError::EINVAL);
         }
         let proc = self.linux_process();
@@ -1057,12 +1058,13 @@ impl Syscall<'_> {
     ///
     /// `fd2` arrives as the raw register: Linux (`ksys_dup3`) answers `EBADF`
     /// to a target at or past `RLIMIT_NOFILE` before it looks at anything
-    /// else, and the check has to see the whole word, since narrowing first
-    /// turned `1 << 32 | 1` into fd 1 and `-1` into a table entry at -1.
+    /// else, on the `unsigned int` the target is: `-1` is 0xffffffff and
+    /// EBADF, never a table entry at -1, and `1 << 32 | 1` is fd 1, as the
+    /// `__se_sys` wrapper makes it in Linux.
     pub fn sys_dup2(&self, fd1: FileDesc, fd2: usize) -> SysResult {
         info!("dup2: from {:?} to {}", fd1, fd2);
         let proc = self.linux_process();
-        let fd2 = dup_target(fd2, proc.file_limit().cur)?;
+        let fd2 = dup_target(dup_register(fd2), proc.file_limit().cur)?;
         if fd1 == fd2 {
             let _ = proc.get_file_like(fd1)?;
             return Ok(fd2.into());
@@ -1290,22 +1292,23 @@ impl Syscall<'_> {
         pathname: UserInPtr<u8>,
         mask: u32,
     ) -> SysResult {
-        let path = pathname.as_c_str()?;
-        info!(
-            "inotify_add_watch: fd={}, path={:?}, mask={:#x}",
-            fd, path, mask
-        );
-        // `inotify_add_watch`, in its order: the mask, the fd, then the
-        // path (`inotify_find_inode`: `user_path_at` with `LOOKUP_FOLLOW`
-        // unless `IN_DONT_FOLLOW` and `LOOKUP_DIRECTORY` for `IN_ONLYDIR`,
-        // then `inode_permission(MAY_READ)`). The path was never looked up:
-        // `inotifywait /nonexistent` reported success and waited forever.
+        info!("inotify_add_watch: fd={}, mask={:#x}", fd, mask);
+        // `inotify_add_watch`, in its order: the mask, the fd, the
+        // `IN_MASK_ADD|IN_MASK_CREATE` contradiction, whether the fd is an
+        // inotify, then the path (`inotify_find_inode`: `user_path_at` with
+        // `LOOKUP_FOLLOW` unless `IN_DONT_FOLLOW` and `LOOKUP_DIRECTORY` for
+        // `IN_ONLYDIR`, then `inode_permission(MAY_READ)`). The path was
+        // never looked up: `inotifywait /nonexistent` reported success and
+        // waited forever. And it was read FIRST, so a bad pointer answered
+        // EFAULT where Linux says EINVAL for the mask or EBADF for the fd.
         let lookup = linux_object::fs::inotify_watch_lookup(mask)?;
         let proc = self.linux_process();
         let file = proc.get_file_like(fd.into())?;
+        linux_object::fs::inotify_mask_contradiction(mask)?;
         let inotify = file
             .downcast_arc::<linux_object::fs::Inotify>()
             .map_err(|_| LxError::EINVAL)?;
+        let path = pathname.as_c_str()?;
         let inode = proc.lookup_inode_at(FileDesc::CWD, path, lookup.follow)?;
         let metadata = inode.metadata()?;
         if lookup.only_dir && metadata.type_ != FileType::Dir {
@@ -1348,8 +1351,13 @@ impl Syscall<'_> {
         // `O_*` bits: `PERF_FLAG_FD_CLOEXEC` (8) is no open flag, so the fd
         // `perf record` opens with it survived the `execve` of the profiled
         // program; `PERF_FLAG_FD_NO_GROUP` (1) read as `O_WRONLY`; and a
-        // flag this kernel had never heard of was accepted.
-        let plan = perf_open_plan(flags, pid, cpu, group_fd, kernel_hal::online_cpu_count())?;
+        // flag this kernel had never heard of was accepted. Only that is
+        // asked before the attr: the `PERF_FLAG_PID_CGROUP` rules, the
+        // descriptors and the cpu all come after `perf_copy_attr`, so the
+        // rest of the plan waits for it.
+        if flags & !PERF_FLAG_ALL != 0 {
+            return Err(LxError::EINVAL);
+        }
         if attr_ptr == 0 {
             return Err(LxError::EFAULT);
         }
@@ -1361,6 +1369,7 @@ impl Syscall<'_> {
         if !crate::extensible_tail_is_empty(&attr_bytes[PERF_ATTR_SIZE_VER0..]) {
             return Err(LxError::E2BIG);
         }
+        let plan = perf_open_plan(flags, pid, cpu, group_fd, kernel_hal::online_cpu_count())?;
         // `perf_fget_light`: a `group_fd` other than -1 has to be an open
         // perf event, or the call is EBADF. It was not looked at, so a
         // bogus one opened an event anyway. Groups themselves are not
@@ -1503,15 +1512,23 @@ fn dupfd_picked(fd: usize, nofile: u64) -> Result<FileDesc, LxError> {
     Ok(FileDesc::from(fd))
 }
 
+/// `dup2`/`dup3`'s target out of its register. It is an `unsigned int`
+/// (`SYSCALL_DEFINE2(dup2, unsigned int, oldfd, unsigned int, newfd)`), so
+/// the `__se_sys` wrapper keeps the low 32 bits and `ksys_dup3` never sees
+/// the rest: `1 << 32 | 1` is descriptor 1 in Linux too.
+fn dup_register(newfd: usize) -> u32 {
+    newfd as u32
+}
+
 /// `dup2`/`dup3`'s target, which `ksys_dup3` answers `EBADF` to at or past
-/// the soft `RLIMIT_NOFILE`. Checked on the raw word: a negative `int` from
-/// the caller is a huge `usize` here and must not become descriptor -1, and a
-/// value past 32 bits must not fold onto a small descriptor that is open.
-fn dup_target(newfd: usize, nofile: u64) -> Result<FileDesc, LxError> {
-    if newfd as u64 >= nofile || newfd > i32::MAX as usize {
+/// the soft `RLIMIT_NOFILE`. Checked as the `unsigned int` it is: a negative
+/// `int` from the caller is 0xffffffff here and must not become descriptor
+/// -1.
+fn dup_target(newfd: u32, nofile: u64) -> Result<FileDesc, LxError> {
+    if u64::from(newfd) >= nofile || newfd > i32::MAX as u32 {
         return Err(LxError::EBADF);
     }
-    Ok(FileDesc::from(newfd))
+    Ok(FileDesc::from(newfd as usize))
 }
 
 /// The descriptors with no file behind them, reached through the syscall:
@@ -1547,7 +1564,7 @@ mod dup_limit_tests {
     //! limit is the process's soft one, 1024 by default; every value here is
     //! what a C caller's `int` becomes in the syscall register.
 
-    use super::{dup_target, dupfd_picked, dupfd_start, FileDesc, LxError};
+    use super::{dup_register, dup_target, dupfd_picked, dupfd_start, FileDesc, LxError};
 
     const NOFILE: u64 = 1024;
     /// `(int)-1`, sign-extended into the register.
@@ -1583,13 +1600,19 @@ mod dup_limit_tests {
 
         assert_eq!(dupfd_start(INT_MAX, NO_LIMIT), Ok(INT_MAX));
         assert_eq!(dupfd_start(INT_MAX + 1, NO_LIMIT), Err(LxError::EINVAL));
-        assert_eq!(dup_target(INT_MAX, NO_LIMIT), Ok(FileDesc::from(INT_MAX)));
-        assert_eq!(dup_target(INT_MAX + 1, NO_LIMIT), Err(LxError::EBADF));
+        assert_eq!(
+            dup_target(INT_MAX as u32, NO_LIMIT),
+            Ok(FileDesc::from(INT_MAX))
+        );
+        assert_eq!(
+            dup_target(INT_MAX as u32 + 1, NO_LIMIT),
+            Err(LxError::EBADF)
+        );
 
         // And where the limit is the lower of the two, it is the one that
         // answers -- with its own errno, which is not the same errno.
         assert_eq!(dupfd_start(INT_MAX, NOFILE), Err(LxError::EINVAL));
-        assert_eq!(dup_target(INT_MAX, NOFILE), Err(LxError::EBADF));
+        assert_eq!(dup_target(INT_MAX as u32, NOFILE), Err(LxError::EBADF));
     }
 
     #[test]
@@ -1603,24 +1626,28 @@ mod dup_limit_tests {
 
     #[test]
     fn a_dup2_target_at_or_past_the_limit_is_ebadf() {
-        // `dup2(fd, -1)` installed the copy at descriptor -1; `dup2(fd,
-        // 1 << 32 | 1)` narrowed to 1 and clobbered stdout.
-        assert_eq!(dup_target(MINUS_ONE, NOFILE), Err(LxError::EBADF));
-        assert_eq!(dup_target((1 << 32) | 1, NOFILE), Err(LxError::EBADF));
+        // `dup2(fd, -1)` installed the copy at descriptor -1. The target is
+        // an `unsigned int`, so -1 is 0xffffffff, and `1 << 32 | 1` is 1.
+        assert_eq!(dup_register(MINUS_ONE), u32::MAX);
+        assert_eq!(dup_register((1 << 32) | 1), 1);
+        assert_eq!(
+            dup_target(dup_register(MINUS_ONE), NOFILE),
+            Err(LxError::EBADF)
+        );
         assert_eq!(dup_target(1024, NOFILE), Err(LxError::EBADF));
         assert_eq!(dup_target(1023, NOFILE), Ok(FileDesc::from(1023usize)));
         assert_eq!(dup_target(1, NOFILE), Ok(FileDesc::from(1usize)));
         assert_eq!(dup_target(2048, 4096), Ok(FileDesc::from(2048usize)));
-        // The narrowing guard stands on its own: with a limit that would
-        // admit the number, `1 << 32 | 1` still cannot become descriptor 1.
-        assert_eq!(dup_target((1 << 32) | 1, u64::MAX), Err(LxError::EBADF));
+        // The int guard stands on its own: with a limit that would admit
+        // the number, past `INT_MAX` is still no descriptor.
         assert_eq!(
-            dup_target(i32::MAX as usize + 1, u64::MAX),
+            dup_target(i32::MAX as u32 + 1, u64::MAX),
             Err(LxError::EBADF)
         );
+        assert_eq!(dup_target(u32::MAX, u64::MAX), Err(LxError::EBADF));
         // Not EINVAL: `dup2` and `dup3` say EBADF here, and `F_DUPFD` says
         // EINVAL, and callers tell the two apart.
-        assert_ne!(dup_target(MINUS_ONE, NOFILE), Err(LxError::EINVAL));
+        assert_ne!(dup_target(u32::MAX, NOFILE), Err(LxError::EINVAL));
     }
 }
 

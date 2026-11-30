@@ -247,22 +247,29 @@ fn a_path_that_names_nothing_is_remembered_until_a_name_changes() {
 
 /// The walk and the publish are not one step. A file created in between has
 /// bumped the epoch, and the miss the walk already decided must not be stored.
+///
+/// Every round, unconditionally. The path is this test's own and the root a
+/// fresh inode, so nothing running alongside can store a miss for it; all a
+/// concurrent test can do is invalidate, which removes entries. A stored miss
+/// here is therefore only ever the bug. The version this replaces skipped
+/// every round in which the stale miss WAS stored and passed if one of 64 was
+/// not -- which one concurrent `dcache_invalidate` landing between the store
+/// and the check provided, with `note_absent` ignoring `seen` altogether.
 #[test]
 fn a_miss_from_before_a_namespace_change_is_not_stored() {
     let _serial = test_globals::lock();
     let root = an_inode();
     let path = "/dcache-test/absent/created-while-we-walked";
-    let mut rounds = 0;
-    for _ in 0..64 {
+    for round in 0..64 {
         let seen = epoch();
         invalidate();
         note_absent(seen, &root, path, &Walked::default());
-        if is_absent(&root, path) {
-            continue;
-        }
-        rounds += 1;
+        assert!(
+            !is_absent(&root, path),
+            "round {}: a miss from before the namespace change was stored",
+            round
+        );
     }
-    assert!(rounds > 0, "a stale miss was stored");
 }
 
 /// A magic link's answer is a different file for each process. A miss through

@@ -342,6 +342,9 @@ fn sync_file_range_writes_back_only_when_it_is_asked_to() {
             let fd = FileDesc::from(fd);
 
             assert_eq!(sys.sys_sync_file_range(fd, 0, 0, 0), Ok(0));
+            // `unsigned int flags`: the high half of the register is not
+            // part of the word, so this is a flag word of zero too.
+            assert_eq!(sys.sys_sync_file_range(fd, 0, 0, 1 << 63), Ok(0));
             assert_eq!(
                 tally.counts(),
                 (0, 0, 0),
@@ -362,47 +365,56 @@ fn sync_file_range_writes_back_only_when_it_is_asked_to() {
 }
 
 #[test]
-fn sync_file_range_judges_its_flags_then_its_range_then_its_descriptor() {
-    // Three answers about three arguments, and which one a caller gets is
-    // an order: `ksys_sync_file_range` reads the flags, then the range,
-    // then looks up the descriptor. The same closed descriptor is used for
-    // all three, so nothing but the argument under test can account for
-    // the difference.
+fn sync_file_range_judges_its_descriptor_then_its_flags_then_its_range() {
+    // Since 5.2 (`sync_file_range()` split out of the syscall for
+    // io_uring), `ksys_sync_file_range` does `fdget(fd)` first and answers
+    // EBADF; only then does `sync_file_range()` check the flags (EINVAL),
+    // the range (EINVAL) and the kind of file (ESPIPE). So a closed
+    // descriptor is EBADF whatever the flags and the range say, and the
+    // flags and the range are asked of an open file. This test used to pin
+    // the pre-5.2 order, flags and range before the descriptor.
     let proc = a_process(45_905, "sync-order", "sync_order");
     on_a_thread(&proc, move |sys| {
         Box::pin(async move {
             let closed = FileDesc::from(A_CLOSED_FD);
             // A bit outside the three the call defines.
             let unknown_flag = 8;
+            for (offset, nbytes, flags) in [
+                (A_NEGATIVE_LENGTH, 0, unknown_flag),
+                (0, 0, unknown_flag),
+                (A_NEGATIVE_LENGTH, 0, 0),
+                (0, A_NEGATIVE_LENGTH, 0),
+                (0, 0, 0),
+            ] {
+                assert_eq!(
+                    sys.sys_sync_file_range(closed, offset, nbytes, flags),
+                    Err(LxError::EBADF),
+                    "something was judged before the descriptor: {:#x} {:#x} {:#x}",
+                    offset,
+                    nbytes,
+                    flags
+                );
+            }
 
+            let lp = sys.linux_process();
+            let (open, tally) = a_counting_file(&lp, OpenFlags::RDWR);
+            let open = FileDesc::from(open);
             assert_eq!(
-                sys.sys_sync_file_range(closed, A_NEGATIVE_LENGTH, 0, unknown_flag),
+                sys.sys_sync_file_range(open, A_NEGATIVE_LENGTH, 0, unknown_flag),
                 Err(LxError::EINVAL),
-                "the flag word was read after the range or the descriptor"
+                "a flag word nobody defined"
             );
-            // The flags against the descriptor alone, with the range
-            // perfectly good: otherwise the negative offset above answers
-            // for them and a flag word read last would never show.
             assert_eq!(
-                sys.sys_sync_file_range(closed, 0, 0, unknown_flag),
+                sys.sys_sync_file_range(open, A_NEGATIVE_LENGTH, 0, SYNC_FILE_RANGE_WRITE),
                 Err(LxError::EINVAL),
-                "the flag word was read after the descriptor"
+                "a negative offset was taken"
             );
             assert_eq!(
-                sys.sys_sync_file_range(closed, A_NEGATIVE_LENGTH, 0, 0),
+                sys.sys_sync_file_range(open, 0, A_NEGATIVE_LENGTH, SYNC_FILE_RANGE_WRITE),
                 Err(LxError::EINVAL),
-                "a negative offset was taken, or judged after the descriptor"
+                "a negative length was taken"
             );
-            assert_eq!(
-                sys.sys_sync_file_range(closed, 0, A_NEGATIVE_LENGTH, 0),
-                Err(LxError::EINVAL),
-                "a negative length was taken, or judged after the descriptor"
-            );
-            assert_eq!(
-                sys.sys_sync_file_range(closed, 0, 0, 0),
-                Err(LxError::EBADF),
-                "the descriptor this test relies on being closed was open"
-            );
+            assert_eq!(tally.counts(), (0, 0, 0), "a refused call synced");
         })
     });
 }

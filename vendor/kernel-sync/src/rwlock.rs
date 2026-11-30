@@ -874,7 +874,7 @@ mod spin_discipline_tests {
     use core::sync::atomic::AtomicU32;
 
     /// These install process-wide hooks, so they take the shared hook lock.
-    fn hook_lock() -> std::sync::MutexGuard<'static, ()> {
+    fn hook_lock() -> crate::deadlock::HookTestGuard {
         crate::deadlock::hook_test_lock()
     }
 
@@ -918,7 +918,7 @@ mod spin_discipline_tests {
     /// Held for as long as the hooks are armed. Dropping it stops counting and
     /// puts the threshold back, so a test that fails an assertion does not
     /// leave the rest of the suite spinning into a threshold it never set.
-    struct Armed(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+    struct Armed(#[allow(dead_code)] crate::deadlock::HookTestGuard);
 
     impl Drop for Armed {
         fn drop(&mut self) {

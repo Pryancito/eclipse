@@ -129,6 +129,11 @@ pub struct HartWalk {
     room: usize,
     pending: Option<usize>,
     issued: usize,
+    /// The harts already handed out, by id, so that a `cpu@` node the blob
+    /// lists twice is not started -- and charged against `room` -- twice.
+    /// Ids at or past 128 are not recorded (no board this boots has a boot
+    /// stack array that large); such a duplicate is handed out as before.
+    handed: u128,
     started: usize,
     already: usize,
     absent: usize,
@@ -144,6 +149,8 @@ pub enum Skip {
     NoStack,
     /// The per-CPU tables are full.
     NoRoom,
+    /// The device tree already listed this hart, and it was handed out then.
+    Duplicate,
 }
 
 /// What the walk has for the caller after one device-tree event.
@@ -166,6 +173,7 @@ impl HartWalk {
             room,
             pending: None,
             issued: 0,
+            handed: 0,
             started: 0,
             already: 0,
             absent: 0,
@@ -186,11 +194,16 @@ impl HartWalk {
         ready
     }
 
-    /// The pending node's `status` property. Anything but `"okay"` drops it:
-    /// the device tree is telling us this core is fused off, reserved, or
-    /// failed self-test. Returns the hart id it dropped, for the boot log.
+    /// The pending node's `status` property. Anything but `"okay"` or `"ok"`
+    /// drops it: the device tree is telling us this core is fused off,
+    /// reserved, or failed self-test. Returns the hart id it dropped, for the
+    /// boot log.
+    ///
+    /// `"ok"` is the legacy spelling, and Linux `__of_device_is_status()`
+    /// (drivers/of/base.c) still takes it as available; a blob that writes it
+    /// lost every secondary hart, silently.
     pub fn see_status(&mut self, status: &str) -> Option<usize> {
-        if status == "okay" {
+        if status == "okay" || status == "ok" {
             return None;
         }
         self.pending.take()
@@ -210,10 +223,17 @@ impl HartWalk {
             Next::Skip(hart, Skip::BootHart)
         } else if hart >= self.stack_slots {
             Next::Skip(hart, Skip::NoStack)
+        } else if hart < 128 && self.handed & (1u128 << hart) != 0 {
+            // Before `NoRoom`: being listed twice is a property of the node,
+            // and a duplicate must not take the slot a later hart needs.
+            Next::Skip(hart, Skip::Duplicate)
         } else if self.issued >= self.room {
             Next::Skip(hart, Skip::NoRoom)
         } else {
             self.issued += 1;
+            if hart < 128 {
+                self.handed |= 1u128 << hart;
+            }
             Next::Start(hart)
         }
     }
@@ -402,6 +422,10 @@ mod tests {
         let (without, _, _) = walk(0, 8, 63, &[node("cpu@1")], &see);
         assert_eq!(with, [1]);
         assert_eq!(with, without);
+        // Linux `__of_device_is_status()` takes the legacy "ok" as well as
+        // "okay": a blob that writes it has every secondary hart.
+        let (legacy, _, _) = walk(0, 8, 63, &[node_with("cpu@1", "ok")], &see);
+        assert_eq!(legacy, [1], "status = \"ok\" lost the hart");
     }
 
     #[test]
@@ -469,21 +493,21 @@ mod tests {
 
     #[test]
     fn a_core_the_device_tree_lists_twice_does_not_count_as_two() {
-        // A duplicated `cpu@` node is a blob bug, not ours, and the second
-        // `HART_START` comes back ALREADY_AVAILABLE. Counting it as started
-        // would report more CPUs than the machine has.
-        let see = See {
-            owns: &[1],
-            running: &[],
-            refuses: &[],
-        };
-        let nodes = [node("cpu@0"), node("cpu@1"), node("cpu@1")];
-        let (handed, _, w) = walk(0, 8, 63, &nodes, &see);
-        assert_eq!(handed, [1, 1]);
-        // The synthetic SEE answers SUCCESS twice because it has no state; the
-        // tally that matters is that a real one's ALREADY_AVAILABLE lands in
-        // `already_on`, which `a_hart_already_running_...` pins down.
-        assert_eq!(w.started() + w.already_on(), 2);
+        // A duplicated `cpu@` node is a blob bug, not ours. Handing it to
+        // `HART_START` a second time charges the per-CPU tables for a core
+        // that is already there, so on a board that fills them a real hart
+        // further down the list loses its slot; and counting it as started
+        // reports more CPUs than the machine has. The earlier version of this
+        // test summed `started + already_on` against a stateless fake that
+        // answered SUCCESS twice, so it held whether or not the duplicate was
+        // seen.
+        let see = See::new(&[1, 2]);
+        let nodes = [node("cpu@0"), node("cpu@1"), node("cpu@1"), node("cpu@2")];
+        let (handed, skipped, w) = walk(0, 8, 2, &nodes, &see);
+        assert_eq!(handed, [1, 2], "the duplicate cost hart 2 its slot");
+        assert_eq!(skipped, [(0, Skip::BootHart), (1, Skip::Duplicate)]);
+        assert_eq!(w.started(), 2);
+        assert_eq!(w.already_on(), 0);
     }
 
     #[test]

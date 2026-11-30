@@ -155,11 +155,27 @@ pub(crate) fn report_deadlock_holder(file_ptr: usize, file_len: usize, line: u32
 /// `tests.rs` both arm the spin pump and the deadlock hook — two locks would
 /// leave them overwriting each other's recorder. The suite runs with
 /// `--test-threads=1` in CI and would never notice.
+///
+/// It also takes [`crate::fn_slot::window_test_lock`], always second. Every
+/// hook is called through `fn_slot::live_fn`, and the `fn_slot` tests publish
+/// a kernel `.text` window that refuses every host function pointer: a test
+/// asserting that its pump ran, racing one of those, saw the pump refused and
+/// failed -- the exact clash `window_test_lock`'s own doc describes, which
+/// only this module's `hooks()` had guarded against.
 #[cfg(test)]
-pub(crate) fn hook_test_lock() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn hook_test_lock() -> HookTestGuard {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    let hooks = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let window = crate::fn_slot::window_test_lock();
+    HookTestGuard(hooks, window)
 }
+
+/// Both test locks [`hook_test_lock`] takes, released together.
+#[cfg(test)]
+pub(crate) struct HookTestGuard(
+    #[allow(dead_code)] std::sync::MutexGuard<'static, ()>,
+    #[allow(dead_code)] std::sync::MutexGuard<'static, ()>,
+);
 
 /// The hook registry every spinner in the kernel depends on, which had no
 /// tests of its own.
@@ -180,16 +196,12 @@ mod tests {
     /// Everything here is process-wide: the four slots, the threshold, and the
     /// `.text` window that decides whether a slot may be called. Two locks,
     /// because two different sets of tests share each of them.
-    struct Hooks(
-        #[allow(dead_code)] std::sync::MutexGuard<'static, ()>,
-        #[allow(dead_code)] std::sync::MutexGuard<'static, ()>,
-    );
+    struct Hooks(#[allow(dead_code)] HookTestGuard);
 
     fn hooks() -> Hooks {
         let held = hook_test_lock();
-        let window = crate::fn_slot::window_test_lock();
         clear();
-        Hooks(held, window)
+        Hooks(held)
     }
 
     impl Drop for Hooks {

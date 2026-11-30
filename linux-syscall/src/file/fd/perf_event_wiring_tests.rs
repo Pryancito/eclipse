@@ -206,20 +206,28 @@ fn the_flag_word_is_judged_before_anything_is_read_from_user_memory() {
             // `PERF_FLAG_PID_CGROUP` makes `pid` the descriptor of a cgroup
             // directory: both arguments are refused at -1 first, and then
             // the `fdget` of `perf_cgroup_connect` finds no cgroup, because
-            // this kernel has none. Both answers arrive without the attr
-            // being read.
+            // this kernel has none. `SYSCALL_DEFINE5(perf_event_open)` asks
+            // only `flags & ~PERF_FLAG_ALL` before `perf_copy_attr`; these
+            // come after it, so a NULL attr hides them behind EFAULT and a
+            // real one shows them.
             assert_eq!(
                 perf_open_at(sys, 0, ANY_PID, 0, NO_GROUP, PERF_FLAG_PID_CGROUP),
+                Err(LxError::EFAULT),
+                "the cgroup rules were judged before the attr was copied"
+            );
+            let attr = an_attr(0, PERF_ATTR_SIZE_VER0);
+            assert_eq!(
+                perf_open(sys, &attr, ANY_PID, 0, NO_GROUP, PERF_FLAG_PID_CGROUP),
                 Err(LxError::EINVAL),
                 "a cgroup event wants a pid"
             );
             assert_eq!(
-                perf_open_at(sys, 0, 1, ANY_CPU, NO_GROUP, PERF_FLAG_PID_CGROUP),
+                perf_open(sys, &attr, 1, ANY_CPU, NO_GROUP, PERF_FLAG_PID_CGROUP),
                 Err(LxError::EINVAL),
                 "a cgroup event wants a cpu"
             );
             assert_eq!(
-                perf_open_at(sys, 0, 1, 0, NO_GROUP, PERF_FLAG_PID_CGROUP),
+                perf_open(sys, &attr, 1, 0, NO_GROUP, PERF_FLAG_PID_CGROUP),
                 Err(LxError::EBADF),
                 "there are no cgroups here"
             );

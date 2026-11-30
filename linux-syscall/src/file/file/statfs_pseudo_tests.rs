@@ -1,7 +1,8 @@
 //! `fstatfs(2)` of a descriptor that is not an opened file, as Linux 6.18
 //! answers it (measured there with glibc and musl): a pipe is on pipefs, a
-//! socket on sockfs and every anonymous object on anon_inodefs, each with
-//! what `simple_statfs()` fills in; a FIFO is on the filesystem its path is
+//! socket on sockfs and every anonymous object on anon_inodefs except a
+//! pidfd, which has been on pidfs since 6.9, each with what
+//! `simple_statfs()` fills in; a FIFO is on the filesystem its path is
 //! on. Only an opened file used to answer: the rest were `EBADF`, and a pipe
 //! said ext4.
 
@@ -21,6 +22,7 @@ use zircon_object::task::{Process, ROOT_JOB};
 const PIPEFS: i64 = 0x5049_5045;
 const SOCKFS: i64 = 0x534F_434B;
 const ANON_INODEFS: i64 = 0x0904_1934;
+const PID_FS: i64 = 0x5049_4446;
 const ST_VALID: isize = 0x20;
 const CLOCK_MONOTONIC: usize = 1;
 const S_IFIFO: usize = 0o010000;
@@ -163,7 +165,6 @@ fn every_anonymous_object_is_on_anon_inodefs() {
                     ),
                 ),
                 ("an inotify", sys.sys_inotify_init1(0)),
-                ("a pidfd", sys.sys_pidfd_open(45_642, 0)),
                 (
                     "a perf event",
                     sys.sys_perf_event_open(attr.as_ptr() as usize, 0, -1, -1, 0),
@@ -177,6 +178,19 @@ fn every_anonymous_object_is_on_anon_inodefs() {
     for (what, st) in got {
         assert_pseudo(&st.unwrap(), ANON_INODEFS, what);
     }
+}
+
+/// A pidfd is a pidfs file since Linux 6.9 (`fs/pidfs.c`,
+/// `init_pseudo(fc, PID_FS_MAGIC)`), and `fstatfs` says so. Only its link
+/// name, `anon_inode:[pidfd]`, was kept for compatibility. systemd asks
+/// `fd_is_fs_type(fd, PID_FS_MAGIC)` to learn whether pidfds have inode ids.
+#[test]
+fn a_pidfd_is_on_pidfs() {
+    let proc = a_process(45_645, "sp_pidfd");
+    let got = on_a_thread(&proc, |sys| {
+        Box::pin(async move { fstatfs(sys, fd(sys.sys_pidfd_open(45_645, 0).unwrap())) })
+    });
+    assert_pseudo(&got.unwrap(), PID_FS, "a pidfd");
 }
 
 #[test]
@@ -217,6 +231,7 @@ fn the_name_says_which_pseudo_filesystem() {
     assert_eq!(magic("socket:[9]"), Some(SOCKFS));
     assert_eq!(magic("anon_inode:[eventfd]"), Some(ANON_INODEFS));
     assert_eq!(magic("anon_inode:inotify"), Some(ANON_INODEFS));
+    assert_eq!(magic("anon_inode:[pidfd]"), Some(PID_FS));
     assert_eq!(magic("/dmabuf:"), Some(0x444D_4142));
     // A path is on what the path is on, whatever its last name says.
     assert_eq!(magic("/tmp/pipe:[17]"), None);

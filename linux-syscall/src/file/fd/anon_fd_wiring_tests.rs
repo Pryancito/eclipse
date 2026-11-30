@@ -512,15 +512,18 @@ fn the_order_inotify_add_watch_judges_its_arguments_in() {
             let not_a_watcher = eventfd2(sys, 0, 0).unwrap();
             let no_such_fd = usize::from(lp.get_free_fd());
 
-            // The string first: a mask of nothing and a descriptor of
-            // nothing are both beside the point while the pointer is bad.
+            // `SYSCALL_DEFINE3(inotify_add_watch)` in its order: the mask,
+            // then `fdget` (EBADF), then the `IN_MASK_ADD|IN_MASK_CREATE`
+            // contradiction, then whether the file is an inotify, and the
+            // path only in `inotify_find_inode` at the very end. So a bad
+            // pointer is the LAST thing a bad mask or a bad fd hides behind.
+            // An empty mask, and a bit that no `IN_` flag names, are EINVAL
+            // before anything else, the bad pointer included.
             assert_eq!(
                 sys.sys_inotify_add_watch(no_such_fd, UserInPtr::from(0), 0),
-                Err(LxError::EFAULT),
-                "the pathname was not read first"
+                Err(LxError::EINVAL),
+                "the pathname was read before the mask was judged"
             );
-            // Then the mask. An empty one is EINVAL, and so is a bit that
-            // no `IN_` flag names; both are judged before the descriptor.
             assert_eq!(
                 add_watch(sys, no_such_fd, &path, 0),
                 Err(LxError::EINVAL),
@@ -531,8 +534,16 @@ fn the_order_inotify_add_watch_judges_its_arguments_in() {
                 Err(LxError::EINVAL),
                 "a mask bit that names no event was accepted"
             );
-            // And the two that contradict each other: extend this watch's
-            // mask, and refuse to touch it if it already exists.
+            // Then the descriptor, before the pointer is read.
+            assert_eq!(
+                sys.sys_inotify_add_watch(no_such_fd, UserInPtr::from(0), IN_ALL_EVENTS),
+                Err(LxError::EBADF),
+                "the pathname was read before the descriptor was looked up"
+            );
+            // The two that contradict each other (extend this watch's mask,
+            // and refuse to touch it if it already exists) come AFTER the
+            // descriptor: on one nobody opened they are EBADF, on an
+            // inotify EINVAL.
             assert_eq!(
                 add_watch(
                     sys,
@@ -540,20 +551,31 @@ fn the_order_inotify_add_watch_judges_its_arguments_in() {
                     &path,
                     IN_ALL_EVENTS | IN_MASK_ADD | IN_MASK_CREATE
                 ),
+                Err(LxError::EBADF),
+                "IN_MASK_ADD|IN_MASK_CREATE was judged before the descriptor"
+            );
+            assert_eq!(
+                add_watch(
+                    sys,
+                    watcher,
+                    &path,
+                    IN_ALL_EVENTS | IN_MASK_ADD | IN_MASK_CREATE
+                ),
                 Err(LxError::EINVAL),
                 "IN_MASK_ADD and IN_MASK_CREATE were accepted together"
             );
-            // Then the descriptor, and then what the descriptor is: a good
-            // one that is not an inotify is EINVAL, not EBADF.
-            assert_eq!(
-                add_watch(sys, no_such_fd, &path, IN_ALL_EVENTS),
-                Err(LxError::EBADF),
-                "a descriptor nobody opened was not EBADF"
-            );
+            // Then what the descriptor is: a good one that is not an
+            // inotify is EINVAL, not EBADF.
             assert_eq!(
                 add_watch(sys, not_a_watcher, &path, IN_ALL_EVENTS),
                 Err(LxError::EINVAL),
                 "an eventfd was taken for an inotify"
+            );
+            // And only then the path: a bad pointer on a real inotify.
+            assert_eq!(
+                sys.sys_inotify_add_watch(watcher, UserInPtr::from(0), IN_ALL_EVENTS),
+                Err(LxError::EFAULT),
+                "a NULL pathname on a real inotify"
             );
             // And only then the path.
             assert_eq!(
