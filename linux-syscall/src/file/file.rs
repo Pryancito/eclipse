@@ -3341,15 +3341,22 @@ const PIPEFS_MAGIC: u64 = 0x5049_5045;
 const SOCKFS_MAGIC: u64 = 0x534F_434B;
 const ANON_INODE_FS_MAGIC: u64 = 0x0904_1934;
 const DMA_BUF_MAGIC: u64 = 0x444D_4142;
+const PID_FS_MAGIC: u64 = 0x5049_4446;
 
 /// The pseudo filesystem a descriptor is on, read from the name Linux gives
 /// it (`d_dname`), which each of them makes up: `pipe:[N]` on pipefs,
 /// `socket:[N]` on sockfs, `anon_inode:...` on anon_inodefs and `/dmabuf:`
 /// on dma-buf's. Anything else has a path, and is on what the path is on.
+///
+/// The one name that lies is a pidfd's: since 6.9 it is a pidfs file
+/// (`fs/pidfs.c`, `init_pseudo(fc, PID_FS_MAGIC)`) that kept
+/// `anon_inode:[pidfd]` as its name for compatibility, so it is matched
+/// before the anon_inodefs prefix.
 fn pseudo_fs_of(link_name: &str) -> Option<u64> {
     [
         ("pipe:[", PIPEFS_MAGIC),
         ("socket:[", SOCKFS_MAGIC),
+        ("anon_inode:[pidfd]", PID_FS_MAGIC),
         ("anon_inode:", ANON_INODE_FS_MAGIC),
         ("/dmabuf:", DMA_BUF_MAGIC),
     ]
