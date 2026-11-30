@@ -646,17 +646,27 @@ fn fallocate_arguments_are_checked() {
     let root = fs.root_ino();
     let f = file(&mut fs, root, "a", b"x");
     assert_eq!(fs.fallocate(f, 0, 0, 0), Err(Error::Invalid));
-    assert_eq!(
+    // A punch without KEEP_SIZE, and a punch that also zeroes, are
+    // EOPNOTSUPP in `vfs_fallocate` (fs/open.c: "Punch hole must have keep
+    // size set", "Punch hole and zero range are mutually exclusive"):
+    // modes this kernel could define and does not. EINVAL is for a length
+    // that is not positive (above) and a negative offset.
+    assert!(matches!(
         fs.fallocate(f, FALLOC_FL_PUNCH_HOLE, 0, 1),
-        Err(Error::Invalid)
-    );
-    assert_eq!(
+        Err(Error::Unsupported(_))
+    ));
+    assert!(matches!(
         fs.fallocate(
             f,
             FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE,
             0,
             1
         ),
+        Err(Error::Unsupported(_))
+    ));
+    // Still EINVAL first when the length is zero, as `vfs_fallocate` checks.
+    assert_eq!(
+        fs.fallocate(f, FALLOC_FL_PUNCH_HOLE, 0, 0),
         Err(Error::Invalid)
     );
     assert_eq!(fs.fallocate(f, 0, u64::MAX, 2), Err(Error::Invalid));

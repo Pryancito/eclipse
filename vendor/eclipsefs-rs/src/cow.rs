@@ -4143,8 +4143,15 @@ impl CowFs {
         let punch = mode & FALLOC_FL_PUNCH_HOLE != 0;
         let zero = mode & FALLOC_FL_ZERO_RANGE != 0;
         let keep = mode & FALLOC_FL_KEEP_SIZE != 0;
-        if len == 0 || punch && (!keep || zero) {
+        // In `vfs_fallocate`'s order: a length that is not positive is
+        // EINVAL; a punch that may change the size, or that also zeroes, is
+        // EOPNOTSUPP (a mode the kernel could define and does not, which a
+        // caller probing for the feature falls back on).
+        if len == 0 {
             return Err(Error::Invalid);
+        }
+        if punch && (!keep || zero) {
+            return Err(Error::Unsupported("fallocate mode"));
         }
         let end = crate::file_end(offset, len)?;
         let ino = self.at_rw(h)?;
