@@ -96,6 +96,13 @@ fn run_call(current: CurrentThread) -> Pin<Box<dyn Future<Output = ()> + Send>> 
             if let Some(release) = hold_of(&current) {
                 let _ = release.recv().await;
             }
+            if let Some(ended) = watch_of(&current) {
+                // Late on purpose: a parent that came back without waiting
+                // for this child finds no mark, every time, rather than
+                // only when it happens to be quicker.
+                async_std::task::sleep(Duration::from_millis(20)).await;
+                ended.lock().unwrap().push(current.proc().id());
+            }
             return;
         };
         let leaving = Leaving {
@@ -118,11 +125,78 @@ static HELD: Mutex<Vec<(KoID, async_std::channel::Receiver<()>)>> = Mutex::new(V
 /// What a child thread with nothing to run waits on before it ends, if its
 /// process's parent is held.
 fn hold_of(current: &CurrentThread) -> Option<async_std::channel::Receiver<()>> {
-    let parent = current.proc().try_linux()?.parent()?.id();
+    let parent = parent_of(current)?;
     let held = HELD.lock().unwrap();
     held.iter()
         .find(|(id, _)| *id == parent)
         .map(|(_, release)| release.clone())
+}
+
+/// The pid of the parent of the process `current` belongs to.
+fn parent_of(current: &CurrentThread) -> Option<KoID> {
+    Some(current.proc().try_linux()?.parent()?.id())
+}
+
+/// Parents whose forked children leave a mark as the last thing they do
+/// before ending, each with where the marks go. See [`watch_children_of`].
+static WATCHED: Mutex<Vec<(KoID, Arc<Mutex<Vec<KoID>>>)>> = Mutex::new(Vec::new());
+
+/// Where a child thread with nothing to run leaves its mark, if its
+/// process's parent is watched.
+fn watch_of(current: &CurrentThread) -> Option<Arc<Mutex<Vec<KoID>>>> {
+    let parent = parent_of(current)?;
+    let watched = WATCHED.lock().unwrap();
+    watched
+        .iter()
+        .find(|(id, _)| *id == parent)
+        .map(|(_, ended)| ended.clone())
+}
+
+/// The marks the children of a watched process left. See
+/// [`watch_children_of`].
+pub(crate) struct WatchedChildren {
+    parent: KoID,
+    ended: Arc<Mutex<Vec<KoID>>>,
+}
+
+impl WatchedChildren {
+    /// Whether child `pid` has finished its body -- the last thing it does
+    /// before its thread ends -- taking the mark, so that a later child
+    /// given the same pid back has to leave its own.
+    pub(crate) fn take_ended(&self, pid: KoID) -> bool {
+        let mut ended = self.ended.lock().unwrap();
+        match ended.iter().position(|&p| p == pid) {
+            Some(at) => {
+                ended.swap_remove(at);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+impl Drop for WatchedChildren {
+    fn drop(&mut self) {
+        WATCHED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(id, _)| *id != self.parent);
+    }
+}
+
+/// Have every child `proc` forks from now on, until the returned value
+/// drops, mark that it is ending, as the last thing it does before its
+/// thread leaves its process: what a `vfork` parent may rely on having
+/// happened by the time the call comes back. The mark comes some
+/// milliseconds after the child starts, so a parent that does not wait
+/// misses it deterministically.
+pub(crate) fn watch_children_of(proc: &Arc<Process>) -> WatchedChildren {
+    let ended = Arc::new(Mutex::new(Vec::new()));
+    WATCHED.lock().unwrap().push((proc.id(), ended.clone()));
+    WatchedChildren {
+        parent: proc.id(),
+        ended,
+    }
 }
 
 /// Children of a held process, kept alive. See [`hold_children_of`].
