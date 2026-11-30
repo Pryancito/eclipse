@@ -407,12 +407,24 @@ impl UnixSocketState {
         self.inner.lock().connected
     }
 
-    /// `unix_stream_connect`'s gate before wiring: already connected or a
-    /// listener is `EISCONN`.
+    /// `unix_stream_connect`'s gate before wiring, its switch on the
+    /// socket's state:
+    ///
+    /// ```c
+    /// case TCP_CLOSE:       break;
+    /// case TCP_ESTABLISHED: err = -EISCONN; goto out_unlock;
+    /// default:              err = -EINVAL;  goto out_unlock;
+    /// ```
+    ///
+    /// Already connected is `EISCONN`. A listener (`TCP_LISTEN`) is the
+    /// `default` arm, `EINVAL`: it is not connected to anybody, it simply
+    /// cannot become a client.
     pub fn may_connect(&self) -> LxResult<()> {
         let inner = self.inner.lock();
-        if inner.connected || inner.is_listening {
+        if inner.connected {
             Err(LxError::EISCONN)
+        } else if inner.is_listening {
+            Err(LxError::EINVAL)
         } else {
             Ok(())
         }
@@ -1957,8 +1969,11 @@ mod tests {
         assert_eq!(Socket::accept(&*s).await.err(), Some(LxError::EINVAL));
     }
 
-    /// A second `connect` on an already-wired or listening socket is
-    /// `EISCONN`. It used to rewire the peer and queue another accept.
+    /// A second `connect` on an already-wired socket is `EISCONN`. It used
+    /// to rewire the peer and queue another accept. A listening one is
+    /// `EINVAL`: `unix_stream_connect` answers `EISCONN` only for
+    /// `TCP_ESTABLISHED`, and every state but `TCP_CLOSE` and that one
+    /// (`TCP_LISTEN` among them) falls to its `default: err = -EINVAL`.
     #[test]
     fn a_second_connect_is_eisconn() {
         let fresh = UnixSocketState::new();
@@ -1974,7 +1989,7 @@ mod tests {
         )
         .unwrap();
         Socket::listen(&*listener).unwrap();
-        assert_eq!(listener.may_connect(), Err(LxError::EISCONN));
+        assert_eq!(listener.may_connect(), Err(LxError::EINVAL));
     }
 
     /// Reproduces the X11 connection-setup race: an X client writes its first

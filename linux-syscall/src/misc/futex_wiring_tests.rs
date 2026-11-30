@@ -749,8 +749,10 @@ fn an_uncontended_priority_lock_takes_the_word_and_gives_it_back() {
                 "unlocking a PI mutex nobody holds"
             );
             // A free word that still carries the robust-mutex marks keeps
-            // them, so a later unlock still comes to the kernel and the
-            // owner-death marker survives to the new owner.
+            // the owner-death one for the new owner, and drops a stale
+            // FUTEX_WAITERS when nobody is queued: `futex_lock_pi_atomic`
+            // with no top waiter computes `newval = (uval &
+            // FUTEX_OWNER_DIED) | vpid`.
             assert_eq!(
                 futex(sys, marked, FUTEX_LOCK_PI | FUTEX_PRIVATE_FLAG, 0, 0, 0, 0).await,
                 Ok(0),
@@ -758,8 +760,8 @@ fn an_uncontended_priority_lock_takes_the_word_and_gives_it_back() {
             );
             assert_eq!(
                 flagged.load(Ordering::SeqCst),
-                tid | FUTEX_WAITERS | FUTEX_OWNER_DIED,
-                "the flag bits did not survive the acquire"
+                tid | FUTEX_OWNER_DIED,
+                "the acquire must keep OWNER_DIED and only OWNER_DIED"
             );
             // Somebody else's word: there is nothing to take and nothing to
             // give back.
@@ -896,24 +898,57 @@ fn a_compare_requeue_checks_the_word_before_it_moves_anybody() {
                 Ok(0),
                 "a plain requeue read the value it was given"
             );
-            // The target: not through the bounds check, so not EFAULT.
-            for bad in [0, to + 1] {
-                assert_eq!(
-                    futex(
-                        sys,
-                        from,
-                        FUTEX_CMP_REQUEUE | FUTEX_PRIVATE_FLAG,
-                        1,
-                        1,
-                        bad,
-                        5
-                    )
-                    .await,
-                    Err(LxError::EINVAL),
-                    "a requeue target at {:#x}",
-                    bad
-                );
-            }
+            // The target: not through the bounds check, so not EFAULT. A
+            // misaligned one is `get_futex_key`'s EINVAL; a NULL one is a
+            // valid private key there (alignment and `access_ok` are all it
+            // asks), so with nobody waiting the call answers 0 -- the same
+            // model the NULL source word follows in
+            // `a_futex_word_that_is_null_or_unaligned_is_refused_whatever_the_operation_asked`.
+            assert_eq!(
+                futex(
+                    sys,
+                    from,
+                    FUTEX_CMP_REQUEUE | FUTEX_PRIVATE_FLAG,
+                    1,
+                    1,
+                    0,
+                    5
+                )
+                .await,
+                Ok(0),
+                "a private requeue onto NULL"
+            );
+            // ... after the same comparison as any other target.
+            assert_eq!(
+                futex(
+                    sys,
+                    from,
+                    FUTEX_CMP_REQUEUE | FUTEX_PRIVATE_FLAG,
+                    1,
+                    1,
+                    0,
+                    4
+                )
+                .await,
+                Err(LxError::EAGAIN),
+                "a private requeue onto NULL skipped the comparison"
+            );
+            let bad = to + 1;
+            assert_eq!(
+                futex(
+                    sys,
+                    from,
+                    FUTEX_CMP_REQUEUE | FUTEX_PRIVATE_FLAG,
+                    1,
+                    1,
+                    bad,
+                    5
+                )
+                .await,
+                Err(LxError::EINVAL),
+                "a requeue target at {:#x}",
+                bad
+            );
         })
     });
 }

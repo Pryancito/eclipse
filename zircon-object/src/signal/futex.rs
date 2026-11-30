@@ -249,6 +249,30 @@ impl Futex {
         has_waiters
     }
 
+    /// Compare-and-swap the futex word `current ->` `with_waiters` if at
+    /// least one waiter is queued, `without_waiters` otherwise.
+    ///
+    /// Like [`store_by_waiters`](Futex::store_by_waiters), the queue check
+    /// and the swap happen under the queue lock, so no waiter can enqueue in
+    /// between. This is `FUTEX_LOCK_PI` taking a free word: Linux's
+    /// `futex_lock_pi_atomic` keeps `FUTEX_WAITERS` only when a waiter is
+    /// queued in the kernel (`futex_top_waiter`), and drops it otherwise.
+    pub fn compare_exchange_by_waiters(
+        &self,
+        current: i32,
+        with_waiters: i32,
+        without_waiters: i32,
+    ) -> Result<i32, i32> {
+        let inner = self.inner.lock();
+        let new = if inner.waiter_queue.is_empty() {
+            without_waiters
+        } else {
+            with_waiters
+        };
+        self.value
+            .compare_exchange(current, new, Ordering::SeqCst, Ordering::SeqCst)
+    }
+
     // ------ Advanced APIs on Zircon ------
 
     /// Get the owner of the futex.

@@ -351,6 +351,14 @@ fn the_tcp_options_of_a_tcp_socket() {
 
 /// `do_tcp_getsockopt` is TCP's: a datagram socket and an AF_UNIX stream
 /// one have no TCP options, and an option TCP has not is `ENOPROTOOPT`.
+///
+/// The first two are refused for the LEVEL, and Linux says so with
+/// `EOPNOTSUPP`: AF_UNIX has no `ops->getsockopt`, so `do_sock_getsockopt`
+/// answers `-EOPNOTSUPP`; a UDPv4 socket passes `SOL_TCP` on through
+/// `udp_getsockopt` to `do_ip_getsockopt`, which opens with
+/// `if (level != SOL_IP) return -EOPNOTSUPP;`. `ENOPROTOOPT` is for a name
+/// the level does not have. Both errnos are probed for apart, as "not
+/// supported on this kind of socket" against "unknown option".
 #[test]
 fn a_socket_that_is_not_tcp_has_no_tcp_options() {
     let proc = a_process(43_308);
@@ -361,7 +369,13 @@ fn a_socket_that_is_not_tcp_has_no_tcp_options() {
                 let fd = s.sys_socket(domain, ty, 0).unwrap();
                 assert_eq!(
                     get(&mut s, fd, IPPROTO_TCP, TCP_NODELAY),
-                    Err(LxError::ENOPROTOOPT),
+                    Err(LxError::EOPNOTSUPP),
+                    "{domain} {ty}"
+                );
+                // The level is refused before the name is looked at.
+                assert_eq!(
+                    get(&mut s, fd, IPPROTO_TCP, 999),
+                    Err(LxError::EOPNOTSUPP),
                     "{domain} {ty}"
                 );
             }
@@ -403,9 +417,13 @@ fn the_ip_options_of_an_inet_socket() {
                 assert_eq!(get_int(&mut s, fd, IPPROTO_IP, IP_TTL), Ok(12), "{ty}");
                 assert_eq!(set_int(&mut s, fd, IPPROTO_IP, IP_TOS, 0x10), Ok(0));
                 assert_eq!(get_int(&mut s, fd, IPPROTO_IP, IP_TOS), Ok(0x10), "{ty}");
-                // `IP_HDRINCL` is of a raw socket only.
+                // `IP_HDRINCL` reads 0 on every inet socket: the get side
+                // of `do_ip_getsockopt` has no type check. Only setting it
+                // is a raw socket's (`do_ip_setsockopt`: `if (sk->sk_type
+                // != SOCK_RAW) return -ENOPROTOOPT;`).
+                assert_eq!(get_int(&mut s, fd, IPPROTO_IP, IP_HDRINCL), Ok(0), "{ty}");
                 assert_eq!(
-                    get(&mut s, fd, IPPROTO_IP, IP_HDRINCL),
+                    set_int(&mut s, fd, IPPROTO_IP, IP_HDRINCL, 1),
                     Err(LxError::ENOPROTOOPT),
                     "{ty}"
                 );
@@ -414,7 +432,10 @@ fn the_ip_options_of_an_inet_socket() {
     });
 }
 
-/// `do_ip_getsockopt` is inet's: an AF_UNIX socket has no IP options.
+/// `do_ip_getsockopt` is inet's: an AF_UNIX socket has no IP options, and
+/// says so with `EOPNOTSUPP` -- it has no `ops->getsockopt` at all, so
+/// `do_sock_getsockopt` (net/socket.c) answers that for every level but
+/// `SOL_SOCKET`, whatever the name.
 #[test]
 fn a_socket_that_is_not_inet_has_no_ip_options() {
     let proc = a_process(43_310);
@@ -422,8 +443,12 @@ fn a_socket_that_is_not_inet_has_no_ip_options() {
         Box::pin(async move {
             let mut s = own(sys);
             let fd = s.sys_socket(AF_UNIX, SOCK_DGRAM, 0).unwrap();
-            for name in [IP_TOS, IP_TTL, IP_MULTICAST_TTL] {
-                assert_eq!(get(&mut s, fd, IPPROTO_IP, name), Err(LxError::ENOPROTOOPT));
+            for name in [IP_TOS, IP_TTL, IP_MULTICAST_TTL, 999] {
+                assert_eq!(
+                    get(&mut s, fd, IPPROTO_IP, name),
+                    Err(LxError::EOPNOTSUPP),
+                    "{name}"
+                );
             }
             let fd = s.sys_socket(AF_INET, SOCK_DGRAM, 0).unwrap();
             assert_eq!(get(&mut s, fd, IPPROTO_IP, 999), Err(LxError::ENOPROTOOPT));

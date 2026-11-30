@@ -35,6 +35,8 @@ const ANON_PRIVATE: usize = 0x22;
 const RW: usize = 0x3;
 /// `MREMAP_MAYMOVE`.
 const MREMAP_MAYMOVE: usize = 1;
+/// `MREMAP_FIXED`.
+const MREMAP_FIXED: usize = 2;
 
 fn a_process(pid: KoID) -> Arc<Process> {
     Process::create_with_fixed_id_ext(&ROOT_JOB, pid, "t", LinuxProcess::new(RamFS::new(), 0))
@@ -138,15 +140,36 @@ fn an_mremap_past_what_the_kernel_will_map_is_enomem_and_nothing_moves() {
             let at = anon(sys, 1).await.expect("one page");
             let held = mapped(sys.zircon_process());
 
-            // `EINVAL`, from `mremap_args`: a `new_len` that is not anchored
-            // anywhere yet is bounded against the address space as a whole,
-            // and one byte past it is not a length at all. It read `ENOMEM`
-            // while `MAX_MMAP_LEN` was an arbitrary number below the address
-            // space, which gave a second, later refusal to reach.
+            // `ENOMEM`: a grow with no named destination fails where Linux
+            // looks for room for it, in `get_unmapped_area()`, which answers
+            // `-ENOMEM` for `len > TASK_SIZE` (mm/mremap.c). "The new length
+            // is silly" is `EINVAL` only on the way to a named address
+            // (MREMAP_FIXED), and the one `EINVAL` for a length on every path
+            // is `!PAGE_ALIGN(new_len)`. This test pinned `EINVAL` for a
+            // while, which an allocator's realloc reads as "my arguments are
+            // wrong" rather than "fall back to malloc and copy".
             assert_eq!(
                 sys.sys_mremap(at, PAGE, MAX_MMAP_LEN + PAGE, MREMAP_MAYMOVE, 0),
-                Err(LxError::EINVAL),
+                Err(LxError::ENOMEM),
                 "a new length past the address space"
+            );
+            assert_eq!(
+                sys.sys_mremap(at, PAGE, MAX_MMAP_LEN + PAGE, 0, 0),
+                Err(LxError::ENOMEM),
+                "an in-place grow past the address space"
+            );
+            // Named, the same length is `mremap_to`'s
+            // `new_len > TASK_SIZE`: EINVAL.
+            assert_eq!(
+                sys.sys_mremap(
+                    at,
+                    PAGE,
+                    MAX_MMAP_LEN + PAGE,
+                    MREMAP_MAYMOVE | MREMAP_FIXED,
+                    0x10_0000_0000
+                ),
+                Err(LxError::EINVAL),
+                "a new length past the address space, at a named address"
             );
             assert_eq!(
                 mapped(sys.zircon_process()),
