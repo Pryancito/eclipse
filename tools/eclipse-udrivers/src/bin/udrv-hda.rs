@@ -243,6 +243,13 @@ fn main() {
         ctl: Ctl::default(),
     };
     card.pcm.card = card_no as i32;
+    // `ualsa.full_write=off`: a waiting write is one round, all or nothing,
+    // as before the kernel asked again for the rest (`alsa::Pcm::take`).
+    let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    card.pcm.wake_at_avail_min = alsa::full_write(&cmdline);
+    if !card.pcm.wake_at_avail_min {
+        println!("{NAME}: ualsa.full_write=off: a waiting write waits for all it asks");
+    }
     card.ctl.card = card_no as i32;
     let name = alsa::card_name(hdmi_only, is_nvidia(index));
     card.pcm.name = name;
