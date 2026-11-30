@@ -853,6 +853,20 @@ mod klog_tests {
 
     // --- the log level ----------------------------------------------------
 
+    /// One test at a time through `log::max_level`, a process-wide static
+    /// that cargo's parallel test threads would otherwise each believe is
+    /// their own: one test setting `Warn` while another sets `Info`, or
+    /// restoring its saved level in the middle of the other's
+    /// `with_output_suppressed`, fails whichever reads second. Saving and
+    /// restoring around the body is not a turnstile; this is, as
+    /// `alone_with_the_budget` is for `oops.rs`'s `CONTAINED`.
+    fn alone_with_the_level() -> std::sync::MutexGuard<'static, ()> {
+        extern crate std;
+        use std::sync::Mutex;
+        static TURNSTILE: Mutex<()> = Mutex::new(());
+        TURNSTILE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// The fallback decides more than it looks: `set_max_level` is handed the
     /// string straight off the kernel cmdline (`LOG=...`), so a typo there
     /// decides how much of the log a person sees. Falling back to `Off`
@@ -860,6 +874,7 @@ mod klog_tests {
     /// answer nobody can debug.
     #[test]
     fn a_level_the_cmdline_misspells_leaves_the_log_at_warn() {
+        let _alone = alone_with_the_level();
         let saved = log::max_level();
         set_max_level("warning"); // not a name `log` knows
         assert_eq!(log::max_level(), LevelFilter::Warn);
@@ -880,6 +895,7 @@ mod klog_tests {
     /// turned down on purpose.
     #[test]
     fn suppressed_output_comes_back_at_the_level_it_found() {
+        let _alone = alone_with_the_level();
         let saved = log::max_level();
         log::set_max_level(LevelFilter::Info);
         let mut inside = LevelFilter::Error;
