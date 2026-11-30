@@ -202,18 +202,43 @@ pub fn slots_of(len: usize) -> Option<usize> {
 
 /// What the server's `errno` is to the VFS. One it has no word for is the
 /// device failing.
+///
+/// Each arm is the `FsError` that `LxError::from` turns back into the same
+/// errno, so what the server said is what the program reads. The table used
+/// to stop at the namespace errors, and everything else -- `EACCES`, `EPERM`,
+/// `EBUSY`, `EAGAIN`, `EINTR`, `ENOSYS` -- reached the program as `EIO`: a
+/// permission refusal read as a disk failure, and a caller that retries on
+/// `EAGAIN`/`EINTR` gave up instead.
 pub fn error_of(status: i64) -> FsError {
     match -status {
+        1 => FsError::NotPermitted,
         2 => FsError::EntryNotFound,
+        4 => FsError::Interrupted,
+        6 => FsError::NoSuchDeviceOrAddress,
+        11 => FsError::Again,
+        12 => FsError::NoMemory,
+        13 => FsError::NoPermission,
+        14 => FsError::BadAddress,
+        16 => FsError::Busy,
         17 => FsError::EntryExist,
         18 => FsError::NotSameFs,
+        19 => FsError::NoDevice,
         20 => FsError::NotDir,
         21 => FsError::IsDir,
         22 => FsError::InvalidParam,
         28 => FsError::NoDeviceSpace,
         30 => FsError::ReadOnly,
+        32 => FsError::Broken,
+        34 => FsError::OutOfRange,
         36 => FsError::NameTooLong,
+        38 => FsError::NotSupported,
         39 => FsError::DirNotEmpty,
+        40 => FsError::SymLoop,
+        62 => FsError::TimedOut,
+        77 => FsError::BadState,
+        95 => FsError::OpNotSupported,
+        116 => FsError::StaleHandle,
+        126 => FsError::NoKey,
         _ => FsError::DeviceError,
     }
 }
@@ -355,6 +380,30 @@ mod tests {
             }
         );
         assert_eq!(error_of(reply.status), FsError::EntryNotFound);
+    }
+
+    /// Every errno the VFS has a word for reaches the program as itself:
+    /// a POSIX server's `EACCES` is a permission refusal, not an I/O error,
+    /// and `EBUSY`, `EAGAIN` or `EINTR` are things a caller retries on. Only
+    /// one with no `FsError` that means it (`EFBIG`, `EMLINK`) is `EIO`.
+    #[test]
+    fn a_server_s_errno_reaches_the_program_as_itself() {
+        use crate::error::LxError;
+        for e in [
+            1i64, 2, 4, 5, 6, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 28, 30, 32, 34, 36, 38,
+            39, 40, 62, 77, 95, 116, 126,
+        ] {
+            assert_eq!(
+                LxError::from(error_of(-e)) as i64,
+                e,
+                "errno {} came back as {:?}",
+                e,
+                error_of(-e)
+            );
+        }
+        for e in [27i64, 31, 4095] {
+            assert_eq!(error_of(-e), FsError::DeviceError, "errno {}", e);
+        }
     }
 
     #[test]
