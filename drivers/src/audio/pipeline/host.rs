@@ -458,22 +458,40 @@ mod tests {
 
     /// The invariant everything rests on: whatever the stream has free, the
     /// client frames `accept_client_frames` sizes never convert into more
-    /// link frames than that. Checked against the converter's own sizing
-    /// hint for every rate and every free count up to a full buffer.
+    /// link frames than that. Checked against what the converter really
+    /// PRODUCES, warmed up (its look-ahead full, so each call emits all it
+    /// can) and with its fractional phase carried from call to call, for
+    /// every rate, every small free count and a walk up to a full buffer. This used to compare against `out_frames_hint`, which is
+    /// closed-form in `take` and fits by algebra for any converter at all, so
+    /// `Resampler::process` was never involved.
     #[test]
     fn an_accepted_write_always_fits_after_conversion() {
         for &fin in &CLIENT_RATES {
-            let r = Resampler::new(fin, LINK_RATE, 2);
-            for free in 0..=16384usize {
+            if fin == LINK_RATE {
+                continue;
+            }
+            let mut r = Resampler::new(fin, LINK_RATE, 2);
+            let mut out = Vec::new();
+            r.process(&alloc::vec![0i16; 2 * 1024], &mut out);
+            // Every small count, where the slack is what decides, then a
+            // sparse walk and a few full buffers (a debug build converts
+            // slowly, and the phase carries the same either way).
+            let frees = (0..=160usize)
+                .chain((161..=2048).step_by(97))
+                .chain([12288, 16384]);
+            for (i, free) in frees.enumerate() {
                 let take = accept_client_frames(free, fin, LINK_RATE);
-                let out = r.out_frames_hint(take);
+                let input: Vec<i16> = (0..take * 2).map(|k| ((k + i) % 300) as i16).collect();
+                out.clear();
+                r.process(&input, &mut out);
+                let got = out.len() / 2;
                 assert!(
-                    take == 0 || out <= free,
-                    "{} Hz: {} free, took {} -> {}",
+                    got <= free,
+                    "{} Hz: {} free, took {} -> {} link frames",
                     fin,
                     free,
                     take,
-                    out
+                    got
                 );
             }
         }

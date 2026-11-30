@@ -1602,15 +1602,28 @@ mod format_and_ring_tests {
     /// The invariant the whole fixed-rate sink rests on: whatever the ring
     /// has free, the client frames `accept_client_frames` sizes never
     /// convert into more link frames than that. If they did, `write` would
-    /// copy past the ring. Checked against the converter's own sizing hint
-    /// for every rate and every free count up to a full ring.
+    /// copy past the ring. Checked against what a warmed-up converter really
+    /// produces, its phase carried from call to call, for every rate and
+    /// every small free count, then a walk up to a full ring. It used to be
+    /// checked against `out_frames_hint`, which is closed-form in the take
+    /// and fits by algebra whatever the converter does.
     #[test]
     fn an_accepted_write_always_fits_after_conversion() {
         for &fin in &CLIENT_RATES {
-            let r = Resampler::new(fin, LINK_RATE, 2);
-            for free in 0..=16384usize {
+            if fin == LINK_RATE {
+                continue;
+            }
+            let mut r = Resampler::new(fin, LINK_RATE, 2);
+            let mut converted = alloc::vec::Vec::new();
+            r.process(&alloc::vec![0i16; 2 * 1024], &mut converted);
+            let frees = (0..=160usize)
+                .chain((161..=4096).step_by(131))
+                .chain([16384]);
+            for free in frees {
                 let take = accept_client_frames(free, fin, LINK_RATE);
-                let out = r.out_frames_hint(take);
+                converted.clear();
+                r.process(&alloc::vec![1000i16; take * 2], &mut converted);
+                let out = converted.len() / 2;
                 assert!(
                     take == 0 || out <= free,
                     "{} Hz: {} free link frames, took {} client frames -> {} link frames",
