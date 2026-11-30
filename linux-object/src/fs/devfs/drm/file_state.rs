@@ -36,11 +36,10 @@ pub struct DrmFileState {
     /// reads, not to freed memory, and its drop takes no lock.
     event_jobs: Arc<AtomicUsize>,
     eventbus: Arc<Mutex<EventBus>>,
-    /// The nouveau GEM handles this open imported through `PRIME_FD_TO_HANDLE`
-    /// and has not `GEM_CLOSE`d: Linux's `drm_prime_file_private.lookup`, the
-    /// table that makes a second import of the same dma-buf by the same file
-    /// answer the handle it already has instead of taking another reference.
-    prime_imports: Mutex<Vec<u32>>,
+    /// The nouveau GEM handle references this open holds, one entry each:
+    /// Linux's `object_idr` and `drm_prime_file_private.lookup` in one
+    /// table. See [`super::file_handles`].
+    pub(super) gem_handles: Mutex<Vec<super::file_handles::FileHandle>>,
     /// The node this file was opened on: what its DRM master and its auth
     /// magic are scoped to. [`NO_MINOR`] for a registry placeholder that
     /// never issues an ioctl.
@@ -82,7 +81,7 @@ impl DrmFileState {
             event_bytes: AtomicUsize::new(0),
             event_jobs: Arc::new(AtomicUsize::new(0)),
             eventbus: EventBus::new(),
-            prime_imports: Mutex::new(Vec::new()),
+            gem_handles: Mutex::new(Vec::new()),
             minor,
             magic: AtomicU32::new(0),
             vblank_wait_timed_out: AtomicUsize::new(0),
@@ -168,34 +167,6 @@ impl DrmFileState {
         ));
         self.magic.store(magic, Ordering::Release);
         magic
-    }
-
-    /// Record that this open imported `handle`. `true` when it is new to this
-    /// file (a reference is owed), `false` when the file already holds it.
-    pub fn note_prime_import(&self, handle: u32) -> bool {
-        let mut imports = self.prime_imports.lock();
-        if imports.contains(&handle) {
-            return false;
-        }
-        imports.push(handle);
-        true
-    }
-
-    /// This open let go of `handle` (`GEM_CLOSE`): a later import counts
-    /// again. `true` when it was recorded.
-    pub fn forget_prime_import(&self, handle: u32) -> bool {
-        let mut imports = self.prime_imports.lock();
-        match imports.iter().position(|h| *h == handle) {
-            Some(i) => {
-                imports.swap_remove(i);
-                true
-            }
-            None => false,
-        }
-    }
-
-    pub fn holds_prime_import(&self, handle: u32) -> bool {
-        self.prime_imports.lock().contains(&handle)
     }
 
     pub fn set_atomic_client(&self, on: bool) {
@@ -346,6 +317,10 @@ impl Drop for DrmFileState {
             restore_console_after_master(self.minor);
         }
         super::super::drm_scheme::master_check::forget(self as *const DrmFileState as usize);
+        // `drm_gem_release`: the GEM handles it still holds. Queued, closed
+        // at the next DRM ioctl or process exit (see `file_handles`).
+        let handles = core::mem::take(self.gem_handles.get_mut());
+        super::file_handles::file_closed(self.minor, handles);
         // And its nouveau VM (`nouveau_cli`), for a driver that keeps one per
         // file. Only marked here: the teardown runs on the next ioctl.
         if self.minor != NO_MINOR {

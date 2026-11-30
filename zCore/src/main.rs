@@ -1318,6 +1318,18 @@ fn primary_main(config: kernel_hal::KernelConfig) {
                      dibujado (puede aparecer tearing)"
                 );
             }
+            // GEM handles per open file, ON by default: a GEM_CLOSE closes a
+            // reference of the file it comes on (EINVAL for one that file does
+            // not hold, as Linux answers), and a closed file's handles are
+            // released at the next DRM ioctl instead of at process exit.
+            // `drm.gem_per_file=0` counts closes by pid again, as before.
+            if kernel_hal::cmdline::is_off(&options.cmdline, "drm.gem_per_file") {
+                linux_object::fs::devfs::drm::file_handles::set_gem_per_file_enabled(false);
+                klog_info!(
+                    "Eclipse: drm.gem_per_file=0 -- los GEM handles vuelven a contarse por \
+                     proceso (un GEM_CLOSE de otro fd puede quitar una referencia ajena)"
+                );
+            }
             // Diagnostico, apagado siempre salvo que se pida: cada present
             // lee la caja de dano una segunda vez y avisa si los pixeles
             // cambiaron mientras el kernel los copiaba, o sea si el cliente

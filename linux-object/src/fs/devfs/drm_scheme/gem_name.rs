@@ -40,6 +40,9 @@ pub(super) fn gem_open(dev: &DrmDev, data: usize) -> Result<usize> {
     dev.legacy_permit(false)?;
     let req = unsafe { &mut *(data as *mut DrmGemOpen) };
     let (handle, size) = drm::gem_open(req.name).ok_or(FsError::EntryNotFound)?;
+    // A nouveau object's OPEN took a reference of the caller's: this
+    // file's to close (`drm::file_handles`).
+    dev.file.note_handle(handle, drm::current_pid());
     req.handle = handle;
     req.size = size;
     Ok(0)

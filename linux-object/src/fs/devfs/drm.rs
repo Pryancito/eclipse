@@ -2313,6 +2313,7 @@ pub fn nouveau_cpu_vmo_forget(handle: u32) {
 mod driver_registry;
 pub use driver_registry::*;
 
+pub mod file_handles;
 mod gem_names;
 pub use gem_names::{forget_gem_name_of_driver_handle, gem_flink, gem_open};
 
@@ -7674,6 +7675,9 @@ pub fn release_process(pid: u64) -> usize {
     if pid == 0 {
         return 0;
     }
+    // The closes of files that went before their process did, ahead of the
+    // driver's `release_pid` (see `file_handles`).
+    file_handles::drain_closed_files();
     // If this process died with its page-flip completion still pending, drop
     // those events NOW: a later timer must not feed a reader a dead process's
     // user_data. (This is the fd-lifetime cancellation Linux does at file

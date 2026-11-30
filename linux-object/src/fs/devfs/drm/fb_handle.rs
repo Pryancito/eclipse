@@ -19,7 +19,12 @@ use super::*;
 /// `GEM_CLOSE` takes that reference and not the creator's. 0 for an object
 /// no table knows any more (a framebuffer whose buffer was destroyed under
 /// it), which is what a client reads as "no handle".
-pub fn fb_gem_handle_for(fb: &DrmFramebuffer, pid: u64) -> u32 {
+///
+/// With `drm.gem_per_file` on, a nouveau object is a new reference of
+/// `file`'s every time, as Linux's is a new handle every time: the caller
+/// closes what `GETFB2` gave it, and that close takes this reference and
+/// no other file's (`file_handles`).
+pub fn fb_gem_handle_for(fb: &DrmFramebuffer, pid: u64, file: &DrmFileState) -> u32 {
     let handle = fb.gem_handle_id;
     let dumb = {
         let state = DRM_STATE.lock();
@@ -39,10 +44,17 @@ pub fn fb_gem_handle_for(fb: &DrmFramebuffer, pid: u64) -> u32 {
     if gem_mmap::ref_count(handle).is_none() {
         return 0;
     }
-    if gem_mmap::holds(handle, pid) {
+    let per_file = super::file_handles::gem_per_file_enabled();
+    if !per_file && gem_mmap::holds(handle, pid) {
         return handle;
     }
-    gem_mmap::add_ref(handle, pid).map_or(0, |_| handle)
+    match gem_mmap::add_ref(handle, pid) {
+        Some(_) => {
+            file.note_handle(handle, pid);
+            handle
+        }
+        None => 0,
+    }
 }
 
 /// Record `fb` as created by `owner`, for a test: the framebuffers and
