@@ -113,10 +113,11 @@ pub struct WatchLookup {
     pub only_dir: bool,
 }
 
-/// `inotify_add_watch`'s mask refusals, in Linux's order: any unknown bit
-/// (`mask & ~ALL_INOTIFY_BITS`, `EINVAL`), then no known bit at all
-/// (`EINVAL`), then `IN_MASK_ADD` together with `IN_MASK_CREATE` (`EINVAL`,
-/// they contradict). Then how to look the path up.
+/// `inotify_add_watch`'s first mask refusals, in Linux's order: any unknown
+/// bit (`mask & ~ALL_INOTIFY_BITS`, `EINVAL`), then no known bit at all
+/// (`EINVAL`). Then how to look the path up. `IN_MASK_ADD` together with
+/// `IN_MASK_CREATE` is refused later, after `fdget`
+/// ([`inotify_mask_contradiction`]).
 ///
 /// Nothing was checked, and the path was never looked up at all: a mask of
 /// zero took a watch, `IN_MASK_ADD|IN_MASK_CREATE` took one, and
@@ -131,13 +132,21 @@ pub fn inotify_watch_lookup(mask: u32) -> LxResult<WatchLookup> {
     if mask & ALL_INOTIFY_BITS == 0 {
         return Err(LxError::EINVAL);
     }
-    if mask & IN_MASK_ADD != 0 && mask & IN_MASK_CREATE != 0 {
-        return Err(LxError::EINVAL);
-    }
     Ok(WatchLookup {
         follow: mask & IN_DONT_FOLLOW == 0,
         only_dir: mask & IN_ONLYDIR != 0,
     })
+}
+
+/// `IN_MASK_ADD` and `IN_MASK_CREATE` together, which contradict each other
+/// (`EINVAL`). `SYSCALL_DEFINE3(inotify_add_watch)` asks it after `fdget`
+/// and before it checks that the file is an inotify, so a descriptor nobody
+/// opened is `EBADF` whatever the mask says.
+pub fn inotify_mask_contradiction(mask: u32) -> LxResult {
+    if mask & IN_MASK_ADD != 0 && mask & IN_MASK_CREATE != 0 {
+        return Err(LxError::EINVAL);
+    }
+    Ok(())
 }
 
 impl Inotify {
@@ -390,9 +399,10 @@ mod tests {
         assert_eq!(inotify_watch_lookup(0x0000_1000), Err(LxError::EINVAL));
         assert_eq!(inotify_watch_lookup(0x0080_0000), Err(LxError::EINVAL));
         assert_eq!(
-            inotify_watch_lookup(IN_MODIFY | IN_MASK_ADD | IN_MASK_CREATE),
+            inotify_mask_contradiction(IN_MODIFY | IN_MASK_ADD | IN_MASK_CREATE),
             Err(LxError::EINVAL)
         );
+        assert_eq!(inotify_mask_contradiction(IN_MODIFY | IN_MASK_ADD), Ok(()));
         assert_eq!(
             inotify_watch_lookup(IN_MODIFY),
             Ok(WatchLookup {

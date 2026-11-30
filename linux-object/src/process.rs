@@ -408,6 +408,7 @@ impl ProcessExt for Process {
                             (files, sems, shm, futexes, leader, sigq)
                         };
                         drop(dropped);
+                        fd_table::forget_released();
                     }
                 }
                 return true;
@@ -743,20 +744,34 @@ impl NewChild for Process {
         if !new_proc.set_status_running() {
             return Err(ZxError::BAD_STATE);
         }
-        {
+        let filed = {
             let mut linux_parent_inner = linux_parent.inner.lock();
             // The parent could have exited while the copy ran. Its death
             // already drained `children` (`reparent_live_children_to_init`),
             // so inserting now would strand the child in a dead process's map
-            // where no `wait` will ever look. Skipping the insert is the
-            // correct outcome and not a loss: the child's own termination
-            // callback resolves its reaper with `reaper_for`, which walks past
-            // a dead parent to the nearest subreaper, or to init.
-            if !matches!(parent.status(), Status::Exited(_)) {
+            // where no `wait` will ever look.
+            let alive = !matches!(parent.status(), Status::Exited(_));
+            if alive {
                 linux_parent_inner
                     .children
                     .insert(new_proc.id(), new_proc.clone());
             }
+            alive
+        };
+        if !filed {
+            // And not filing it is no answer either: the child would run with
+            // a parent pointer naming a corpse, in nobody's `children`, so
+            // `getppid()` reads the dead pid (a stranger's, once it is
+            // recycled) and a subreaper's `wait` answers `ECHILD` for a child
+            // that is still running. Linux never makes that state:
+            // `copy_process` refuses the fork of a task with a fatal signal
+            // pending (`-EINTR`), checked under the same `tasklist_lock`
+            // `exit_notify` reparents under, so every child is either refused
+            // or handed to the reaper. Refuse it here too. It has no thread
+            // and no termination callback yet, so its exit tells nobody; the
+            // thread that asked is being killed with its process.
+            new_proc.exit(0);
+            return Err(ZxError::CANCELED);
         }
 
         // On termination: reparent this process's own still-live children to
@@ -822,6 +837,7 @@ impl NewChild for Process {
                             (files, sems, shm, futexes, leader, sigq)
                         };
                         drop(dropped);
+                        fd_table::forget_released();
                         // Only now may a `wait*` take it (`exit_handover`).
                         lp.mark_exit_handed_over();
                     }
@@ -1350,6 +1366,9 @@ struct LinuxProcessInner {
     /// The descriptors of this table whose open file description is an
     /// `epoll`. See [`fd_table`][mod@self::fd_table].
     epoll_fds: HashSet<FileDesc>,
+    /// The descriptions this table holds and has shared with another table
+    /// through a `fork`. See [`fd_table`][mod@self::fd_table].
+    fork_shared: fd_table::ForkShared,
     /// A LOWER BOUND on the lowest free descriptor, which is where
     /// `get_free_fd_from` starts its search instead of zero. The bound is
     /// ONE-SIDED, and that is load-bearing: see
@@ -1778,7 +1797,13 @@ impl LinuxProcess {
         let mut inner = self.inner.lock();
         let live = exit_handover::released(inner.children.remove(&child_id));
         let zombie = exit_handover::released_zombie(inner.reaped_children.remove(&child_id));
-        inner.waited_without_zombie.insert(child_id);
+        // A zombie already filed is a death already recorded: taking it back
+        // is the whole undo, and a mark armed as well would never be
+        // consumed. It would sit under a pid this kernel recycles and
+        // swallow the zombie of the next child to wear it.
+        if zombie.is_none() {
+            inner.waited_without_zombie.insert(child_id);
+        }
         drop(inner);
         drop((live, zombie));
     }
@@ -4244,71 +4269,7 @@ impl LinuxProcess {
     }
 }
 
-/// What a close has to tell this process's epolls, decided under the table
-/// lock and delivered after it: [`LinuxProcessInner::epoll_forget_plan`].
-pub(crate) struct EpollForgetPlan {
-    epolls: Vec<Arc<crate::fs::Epoll>>,
-    gone: Vec<(FileDesc, Arc<dyn FileLike>)>,
-}
-
-impl EpollForgetPlan {
-    /// Remove every `gone` entry from every epoll. Called with the table lock
-    /// released: an epoll takes its own lock, and the `Arc`s dropped here may
-    /// be the description's last, whose teardown re-enters the process (see
-    /// [`LinuxProcess::close_file`]).
-    pub(crate) fn run(self) {
-        for epoll in &self.epolls {
-            for (_, file) in &self.gone {
-                epoll.forget_closed(file);
-            }
-        }
-    }
-}
-
 impl LinuxProcessInner {
-    /// The closed descriptors whose open file description no descriptor of
-    /// this table holds any more, with the epolls of this table that may
-    /// watch them.
-    ///
-    /// Linux drops an epoll entry from `__fput`, when the LAST reference to
-    /// the description goes: a `dup` of a watched descriptor keeps its entry
-    /// alive through the close of the original, and epoll(7) tells the
-    /// program to `EPOLL_CTL_DEL` explicitly in that case. The references
-    /// this table can see are its own, which is where every dup made by
-    /// `dup`, `dup2` and `fcntl(F_DUPFD)` lives; a fork's copy of the same
-    /// description in another process is not counted, and its own close
-    /// tells its own epolls.
-    ///
-    /// `closed` must already be out of `files`.
-    fn epoll_forget_plan(&self, closed: Vec<(FileDesc, Arc<dyn FileLike>)>) -> EpollForgetPlan {
-        if self.epoll_fds.is_empty() {
-            // The common case, and the reason the set exists: nothing to tell,
-            // and nothing walked to find that out.
-            return EpollForgetPlan {
-                epolls: Vec::new(),
-                gone: Vec::new(),
-            };
-        }
-        let epolls: Vec<Arc<crate::fs::Epoll>> = self
-            .epoll_fds
-            .iter()
-            .filter_map(|fd| self.files.get(fd))
-            .filter_map(|f| f.clone().downcast_arc::<crate::fs::Epoll>().ok())
-            .collect();
-        let gone = if epolls.is_empty() {
-            Vec::new()
-        } else {
-            // One lookup per closed descriptor. `closed` is already out of
-            // `files`, so its holders were already decremented: a description
-            // still in the map is one a surviving descriptor holds.
-            closed
-                .into_iter()
-                .filter(|(_, file)| !self.holds_description(file))
-                .collect()
-        };
-        EpollForgetPlan { epolls, gone }
-    }
-
     /// Everything a `fork(2)` child starts life with, decided field by field.
     ///
     /// Written out in full, with no `..Default::default()`, on purpose: a
@@ -4640,6 +4601,8 @@ impl LinuxProcessInner {
             next_fd: self.next_fd,
             epoll_fds: self.epoll_fds.clone(),
             holders: self.holders.clone(),
+            // Every description of the parent's is now held by two tables.
+            fork_shared: self.fork_shared.fork(self.holders.keys().copied()),
             // POSIX fork(2): the child gets its own COPY of each fd's
             // FD_CLOEXEC flag — later fcntl(F_SETFD) in either process
             // must not affect the other.

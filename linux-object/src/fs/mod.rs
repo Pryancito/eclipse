@@ -205,7 +205,7 @@ pub use file::{
     cache_truncate, fs_grow_error, sync_shared_file_vmo, File, OpenFlags, PollEvents, SeekFrom,
 };
 pub use handle_fd::HandleFd;
-pub use inotify::{inotify_watch_lookup, Inotify, WatchLookup};
+pub use inotify::{inotify_mask_contradiction, inotify_watch_lookup, Inotify, WatchLookup};
 pub use perf::{sample_user as perf_sample_user, PerfEvent};
 pub use pidfd::{PidFd, PIDFD_THREAD};
 pub use pipe::{FifoPartner, Pipe, PIPE_BUF, PIPE_DEFAULT_CAPACITY};

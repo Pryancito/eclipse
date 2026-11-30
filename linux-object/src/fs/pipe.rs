@@ -274,6 +274,15 @@ impl Pipe {
         Arc::ptr_eq(&self.data, &other.data)
     }
 
+    /// How many wakers are parked on this pipe's event bus right now. Each
+    /// is one-shot, so a write that should wake a reader leaves one fewer.
+    /// For the tests of the waits that park here, which can tell from it
+    /// that a wait armed its subscription and that the write fired it, and
+    /// not that the re-scan tick found the byte later.
+    pub fn parked_waiters(&self) -> usize {
+        self.data.lock().eventbus.get_callback_len()
+    }
+
     /// Park `waker` on this pipe's event bus for the next readiness
     /// transition (see `FileLike::subscribe_readiness`; reached through
     /// `File`'s inode downcast). The bus lives inside `PipeData`, so the

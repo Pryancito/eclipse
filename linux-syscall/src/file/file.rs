@@ -176,13 +176,20 @@ const SYNC_FILE_RANGE_WAIT_AFTER: usize = 4;
 /// wholesale reports success for work nobody asked for in a way nobody can
 /// see. An empty flag word is legal and means "do nothing", which is why the
 /// answer is a bool and not just `Ok(())`.
-fn sync_file_range_writes_back(flags: usize) -> LxResult<bool> {
+fn sync_file_range_writes_back(flags: u32) -> LxResult<bool> {
+    let flags = flags as usize;
     if flags & !(SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER)
         != 0
     {
         return Err(LxError::EINVAL);
     }
     Ok(flags != 0)
+}
+
+/// `sync_file_range`'s flag word out of its register: an `unsigned int`, so
+/// the `__se_sys` wrapper keeps the low 32 bits before anything is checked.
+fn sync_file_range_flags(register: usize) -> u32 {
+    register as u32
 }
 
 /// What an EclipseFS ioctl needs from the calling process: its descriptors,
@@ -1789,13 +1796,16 @@ impl Syscall<'_> {
             "sync_file_range: fd={:?}, offset={}, nbytes={}, flags={:#x}",
             fd, offset, nbytes, flags
         );
-        let writes_back = sync_file_range_writes_back(flags)?;
-        // `ksys_sync_file_range`: the range is judged after the flags and
-        // before the descriptor. Both are `loff_t`, so a negative offset or
-        // length, or an end past `LLONG_MAX`, is EINVAL; read as `u64` they
-        // were accepted and the whole file synced.
-        crate::intarg::loff_range(offset, nbytes)?;
+        // `ksys_sync_file_range` (5.2+): `fdget(fd)` first, EBADF, and only
+        // then `sync_file_range()`'s checks of the flags, the range and the
+        // kind of file. They used to come first, which is the pre-5.2 order.
         let proc = self.linux_process();
+        proc.get_file_like(fd)?;
+        let writes_back = sync_file_range_writes_back(sync_file_range_flags(flags))?;
+        // The range after the flags. Both are `loff_t`, so a negative offset
+        // or length, or an end past `LLONG_MAX`, is EINVAL; read as `u64`
+        // they were accepted and the whole file synced.
+        crate::intarg::loff_range(offset, nbytes)?;
         // `sync_file_range`: `ESPIPE` for anything but a regular file, a
         // block device, a directory or a symlink -- a pipe, a FIFO, a socket.
         let file = proc.get_open_file_or(fd, LxError::ESPIPE)?;
@@ -3341,15 +3351,22 @@ const PIPEFS_MAGIC: u64 = 0x5049_5045;
 const SOCKFS_MAGIC: u64 = 0x534F_434B;
 const ANON_INODE_FS_MAGIC: u64 = 0x0904_1934;
 const DMA_BUF_MAGIC: u64 = 0x444D_4142;
+const PID_FS_MAGIC: u64 = 0x5049_4446;
 
 /// The pseudo filesystem a descriptor is on, read from the name Linux gives
 /// it (`d_dname`), which each of them makes up: `pipe:[N]` on pipefs,
 /// `socket:[N]` on sockfs, `anon_inode:...` on anon_inodefs and `/dmabuf:`
 /// on dma-buf's. Anything else has a path, and is on what the path is on.
+///
+/// The one name that lies is a pidfd's: since 6.9 it is a pidfs file
+/// (`fs/pidfs.c`, `init_pseudo(fc, PID_FS_MAGIC)`) that kept
+/// `anon_inode:[pidfd]` as its name for compatibility, so it is matched
+/// before the anon_inodefs prefix.
 fn pseudo_fs_of(link_name: &str) -> Option<u64> {
     [
         ("pipe:[", PIPEFS_MAGIC),
         ("socket:[", SOCKFS_MAGIC),
+        ("anon_inode:[pidfd]", PID_FS_MAGIC),
         ("anon_inode:", ANON_INODE_FS_MAGIC),
         ("/dmabuf:", DMA_BUF_MAGIC),
     ]

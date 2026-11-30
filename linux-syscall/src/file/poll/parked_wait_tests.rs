@@ -245,6 +245,12 @@ fn the_mask_now(sys: &Syscall<'_>) -> Sigset {
     Arc::clone(sys.thread).lock_linux().signal_mask()
 }
 
+/// The mask a signal frame will put back at `sigreturn`: what
+/// `install_temp_sigmask` saved when it installed the temporary one.
+fn the_saved_mask(sys: &Syscall<'_>) -> Option<Sigset> {
+    Arc::clone(sys.thread).lock_linux().saved_sigmask
+}
+
 /// `ppoll(ufds, nfds, &timeout, &sigmask, sigsetsize)` by the syscall. A
 /// `None` timeout is the null pointer that means no limit, and a `None` mask
 /// the null pointer that means "leave mine alone".
@@ -369,21 +375,50 @@ async fn select_for_writing(
 /// `write(2)` calls and where the readable event is published; this is a test
 /// of the waiting side, so the writing side is not asked to go round the
 /// syscall table as well.
-fn a_writer(write: Arc<Pipe>, parked: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
+///
+/// It answers what the wait's own answer cannot show: whether the wait
+/// parked a waker on the pipe at all (`armed`), and whether the write fired
+/// it (`fired`). A wait that comes back `Ok(1)` says nothing about either,
+/// because the re-scan tick finds the byte too, 100 ms later; a lost wake
+/// costs that much latency on every pipe or terminal wake and passes every
+/// test that only reads the answer. The bus's wakers are one-shot, so the
+/// write that fires one leaves the bus with one fewer, before the write
+/// returns; one that was never fired is still there until the tick.
+fn a_writer(write: Arc<Pipe>, parked: Arc<AtomicBool>) -> std::thread::JoinHandle<Woken> {
     std::thread::spawn(move || {
         for _ in 0..A_WAIT_BUDGET {
             if parked.load(Ordering::SeqCst) {
-                // One more gap, so the byte lands after the first pass has
-                // parked rather than racing it: either way the answer is the
-                // same, but only the later one exercises the wake.
-                std::thread::sleep(A_MOMENT);
-                assert_eq!(write.write_at(0, b"x"), Ok(1), "the pipe took no byte");
-                return;
+                break;
             }
             std::thread::sleep(A_MOMENT);
         }
+        let mut armed = false;
+        for _ in 0..A_WAIT_BUDGET {
+            if write.parked_waiters() > 0 {
+                armed = true;
+                break;
+            }
+            std::thread::sleep(A_MOMENT);
+        }
+        let before = write.parked_waiters();
+        assert_eq!(write.write_at(0, b"x"), Ok(1), "the pipe took no byte");
+        let fired = armed && write.parked_waiters() < before;
+        Woken { armed, fired }
     })
 }
+
+/// What [`a_writer`] saw of the wait's subscription.
+#[derive(Debug, PartialEq, Eq)]
+struct Woken {
+    armed: bool,
+    fired: bool,
+}
+
+/// A wait that the write woke through its own subscription.
+const WOKEN: Woken = Woken {
+    armed: true,
+    fired: true,
+};
 
 #[test]
 fn a_poll_of_an_empty_pipe_parks_and_the_write_that_fills_it_wakes_the_wait() {
@@ -409,7 +444,12 @@ fn a_poll_of_an_empty_pipe_parks_and_the_write_that_fills_it_wakes_the_wait() {
             (got, set[0].revents)
         })
     });
-    writer.join().unwrap();
+    assert_eq!(
+        writer.join().unwrap(),
+        WOKEN,
+        "the wait was not woken through a subscription on the pipe: only the \
+         re-scan tick could find the byte"
+    );
     assert_eq!(
         got,
         Ok(1),
@@ -543,7 +583,12 @@ fn a_select_of_an_empty_pipe_parks_and_the_write_wakes_it_with_the_set_marked() 
             (got, read)
         })
     });
-    writer.join().unwrap();
+    assert_eq!(
+        writer.join().unwrap(),
+        WOKEN,
+        "the wait was not woken through a subscription on the pipe: only the \
+         re-scan tick could find the byte"
+    );
     assert_eq!(
         got,
         Ok(1),
@@ -606,7 +651,7 @@ fn a_ppoll_that_a_signal_interrupts_keeps_the_mask_it_installed() {
     let (proc, read_fd, _write_fd, _write) = a_process_with_a_pipe(49_310, "ppoll-mask");
     let parked = Arc::new(AtomicBool::new(false));
     a_signaller(49_310, parked.clone());
-    let (got, mask) = on_a_thread(&proc, move |sys| {
+    let (got, mask, before, saved) = on_a_thread(&proc, move |sys| {
         Box::pin(async move {
             let mut set = [an_entry(read_fd as i32, POLLIN)];
             let mask = a_mask(A_SIGNAL_NOBODY_SENDS);
@@ -615,8 +660,9 @@ fn a_ppoll_that_a_signal_interrupts_keeps_the_mask_it_installed() {
                 nsec: 0,
             };
             parked.store(true, Ordering::SeqCst);
+            let before = the_mask_now(sys);
             let got = ppoll(sys, &mut set, Some(&timeout), Some(&mask)).await;
-            (got, the_mask_now(sys))
+            (got, the_mask_now(sys), before, the_saved_mask(sys))
         })
     });
     assert_eq!(
@@ -627,6 +673,15 @@ fn a_ppoll_that_a_signal_interrupts_keeps_the_mask_it_installed() {
     assert!(
         mask.contains(A_SIGNAL_NOBODY_SENDS),
         "the mask ppoll installed was restored before the handler could run"
+    );
+    // And the caller's own mask is kept for the frame to put back: kept
+    // temporary mask with no saved one is the caller's mask changed for
+    // good after one interrupted wait (`restore_saved_sigmask_unless` in
+    // Linux puts `current->saved_sigmask` back at the end of the handler).
+    assert_eq!(
+        saved.map(|m| m.val()),
+        Some(before.val()),
+        "ppoll kept its mask but not the caller's, so nothing puts it back"
     );
 }
 
@@ -641,7 +696,7 @@ fn a_pselect6_that_a_signal_interrupts_keeps_the_mask_it_installed() {
     let (proc, read_fd, _write_fd, _write) = a_process_with_a_pipe(49_311, "pselect-mask");
     let parked = Arc::new(AtomicBool::new(false));
     a_signaller(49_311, parked.clone());
-    let (got, mask) = on_a_thread(&proc, move |sys| {
+    let (got, mask, before, saved) = on_a_thread(&proc, move |sys| {
         Box::pin(async move {
             let nfds = read_fd + 1;
             let mut read = a_set(nfds, &[read_fd]);
@@ -651,8 +706,9 @@ fn a_pselect6_that_a_signal_interrupts_keeps_the_mask_it_installed() {
                 nsec: 0,
             };
             parked.store(true, Ordering::SeqCst);
+            let before = the_mask_now(sys);
             let got = pselect6(sys, nfds, &mut read, Some(&timeout), Some(&mask)).await;
-            (got, the_mask_now(sys))
+            (got, the_mask_now(sys), before, the_saved_mask(sys))
         })
     });
     assert_eq!(
@@ -663,6 +719,15 @@ fn a_pselect6_that_a_signal_interrupts_keeps_the_mask_it_installed() {
     assert!(
         mask.contains(A_SIGNAL_NOBODY_SENDS),
         "the mask pselect6 installed was restored before the handler could run"
+    );
+    // And the caller's own mask is kept for the frame to put back: kept
+    // temporary mask with no saved one is the caller's mask changed for
+    // good after one interrupted wait (`restore_saved_sigmask_unless` in
+    // Linux puts `current->saved_sigmask` back at the end of the handler).
+    assert_eq!(
+        saved.map(|m| m.val()),
+        Some(before.val()),
+        "pselect6 kept its mask but not the caller's, so nothing puts it back"
     );
 }
 
@@ -686,7 +751,12 @@ fn a_select_with_no_timeout_at_all_waits_until_something_happens() {
             (got, read)
         })
     });
-    writer.join().unwrap();
+    assert_eq!(
+        writer.join().unwrap(),
+        WOKEN,
+        "the wait was not woken through a subscription on the pipe: only the \
+         re-scan tick could find the byte"
+    );
     assert_eq!(
         got,
         Ok(1),
@@ -715,7 +785,12 @@ fn a_pselect6_with_no_timeout_at_all_waits_until_something_happens() {
             pselect6(sys, nfds, &mut read, None, None).await
         })
     });
-    writer.join().unwrap();
+    assert_eq!(
+        writer.join().unwrap(),
+        WOKEN,
+        "the wait was not woken through a subscription on the pipe: only the \
+         re-scan tick could find the byte"
+    );
     assert_eq!(
         got,
         Ok(1),
