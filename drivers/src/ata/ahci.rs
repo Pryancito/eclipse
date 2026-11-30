@@ -59,6 +59,22 @@ const PORT_CI: usize = 0x38;
 // large multi-command transfer could complete with CI cleared and slip through
 // as a silent success. Catch all four.
 const PXIS_TFES: u32 = 1 << 30;
+
+/// Who failed a command (see `AhciPort::exec_cmd_failure`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CmdFailure {
+    /// The device answered with its status ERR bit: TFES in `PxIS`, or ERR
+    /// in `PxTFD`. Linux's `AC_ERR_DEV`.
+    Device,
+    /// A timeout, or an interface or host-bus error: the command, or its
+    /// answer, did not make it.
+    Transport,
+}
+
+/// Whether the device itself reported the error, from `PxIS` and `PxTFD`.
+fn self_reported(is: u32, tfd: u32) -> bool {
+    is & PXIS_TFES != 0 || tfd & ATA_DEV_ERR as u32 != 0
+}
 const PXIS_ERR_MASK: u32 = (1 << 30) | (1 << 29) | (1 << 28) | (1 << 27);
 
 const CMD_ST: u32 = 1 << 0;
@@ -707,6 +723,20 @@ impl AhciPort {
     /// `kind` is only ever read off a wedged machine's screen; it does not
     /// change what is issued.
     fn exec_cmd_kind(&self, slot: u32, timeout_us: u64, kind: inflight::Kind) -> DeviceResult {
+        self.exec_cmd_failure(slot, timeout_us, kind)
+            .map_err(|_| DeviceError::IoError)
+    }
+
+    /// [`exec_cmd_kind`](Self::exec_cmd_kind), saying who failed the
+    /// command when it failed: the device itself ([`CmdFailure::Device`])
+    /// or the way to it ([`CmdFailure::Transport`]). Only the flush tells
+    /// them apart (see [`flush_cache`](Self::flush_cache)).
+    fn exec_cmd_failure(
+        &self,
+        slot: u32,
+        timeout_us: u64,
+        kind: inflight::Kind,
+    ) -> Result<(), CmdFailure> {
         fence(Ordering::SeqCst);
         self.write_reg(PORT_IS, 0xFFFF_FFFF);
         inflight::begin(self.port_idx as u8, kind, inflight::now_us());
@@ -736,7 +766,12 @@ impl AhciPort {
             );
             inflight::end(inflight::now_us(), true);
             self.reset_port();
-            return Err(DeviceError::IoError);
+            // An error bit cut the wait short, or nothing answered at all.
+            return Err(if self_reported(is, tfd) {
+                CmdFailure::Device
+            } else {
+                CmdFailure::Transport
+            });
         }
         inflight::end(inflight::now_us(), false);
 
@@ -765,7 +800,11 @@ impl AhciPort {
                 ci
             );
             self.reset_port();
-            return Err(DeviceError::IoError);
+            return Err(if self_reported(is_now, tfd) {
+                CmdFailure::Device
+            } else {
+                CmdFailure::Transport
+            });
         }
 
         Ok(())
@@ -913,13 +952,32 @@ impl AhciPort {
 
     /// ATA FLUSH CACHE — force the device write cache to non-volatile media.
     ///
-    /// Retried on a transient failure exactly like a data command (`rw_block`).
+    /// Retried on a transient failure of the way to the device: a timeout,
+    /// a busy task file, an interface or host-bus error. NOT retried when
+    /// the device itself answered with an error (TFES, or ERR in `PxTFD`):
+    /// that is the drive saying it could not write a sector out of its
+    /// cache, the sector is lost, and a second FLUSH that succeeds only
+    /// flushes what is left (ACS-3 FLUSH CACHE EXT: on an unrecoverable
+    /// error the command ends, and a later one "continues the process of
+    /// flushing the cache"). Linux does the same in
+    /// `ata_eh_maybe_retry_flush` (drivers/ata/libata-eh.c): "If @dev
+    /// failed FLUSH, it needs to be reported upper layer immediately as it
+    /// means that @dev failed to remap and already lost at least a sector
+    /// and further FLUSH retrials won't make any difference to the lost
+    /// sector. However, if FLUSH failed for other reasons, for example
+    /// transmission error, FLUSH needs to be retried." `libahci` charges
+    /// `PORT_IRQ_TF_ERR` as `AC_ERR_DEV`. An earlier version retried both,
+    /// which turned a lost write into an `fsync` that returned 0.
+    ///
+    /// Why the transport retry is here at all:
     /// `apk` issues an `fsync()` after extracting each file; the ~130 MiB
     /// `libLLVM.so` leaves a large device write-back cache, so its flush is by
-    /// far the most likely to hit a transient task-file error — and a single
-    /// un-retried hiccup here aborted the whole extraction with EIO ("failed to
-    /// extract …: I/O error") while every small package, whose flush completes
-    /// instantly, installed fine. Re-issuing FLUSH CACHE is idempotent.
+    /// far the most likely to hit a transient link or timeout hiccup — and a
+    /// single un-retried one here aborted the whole extraction with EIO
+    /// ("failed to extract …: I/O error") while every small package, whose
+    /// flush completes instantly, installed fine. Re-issuing a FLUSH CACHE
+    /// that never reached the device, or whose answer was lost, is
+    /// idempotent; re-issuing one the device failed is not a repair.
     fn flush_cache(&self) -> DeviceResult {
         let mut attempt = 0u32;
         loop {
@@ -966,9 +1024,16 @@ impl AhciPort {
             clflush_range(self.ct_virt, core::mem::size_of::<CommandTable>());
             clflush_range(self.cl_virt, core::mem::size_of::<CommandHeader>());
 
-            match self.exec_cmd_kind(0, FLUSH_TIMEOUT_US, inflight::Kind::Flush) {
+            match self.exec_cmd_failure(0, FLUSH_TIMEOUT_US, inflight::Kind::Flush) {
                 Ok(()) => return Ok(()),
-                Err(e) => {
+                Err(CmdFailure::Device) => {
+                    crate::klog_err!(
+                        "[AHCI] port {} flush failed by the device: data lost, not retried",
+                        self.port_idx,
+                    );
+                    return Err(DeviceError::IoError);
+                }
+                Err(CmdFailure::Transport) => {
                     // exec_cmd already reset the port on failure. Re-issuing the
                     // same (idempotent) FLUSH after a short settle recovers a
                     // single transient SATA hiccup instead of failing the fsync.
@@ -983,7 +1048,7 @@ impl AhciPort {
                         udelay(RW_RETRY_SETTLE_US);
                         continue;
                     }
-                    return Err(e);
+                    return Err(DeviceError::IoError);
                 }
             }
         }
