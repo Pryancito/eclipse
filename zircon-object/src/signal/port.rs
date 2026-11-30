@@ -118,11 +118,35 @@ impl Port {
 
     /// Push a `packet` into the port.
     pub fn push(&self, packet: impl Into<PortPacket>) {
-        let mut inner = self.inner.lock();
-        inner.queue.push_back(QueuedPacket {
+        self.inner.lock().queue.push_back(QueuedPacket {
             packet: packet.into(),
             observer: None,
         });
+        // Asserted only once `inner` is released: see `announce`.
+        self.announce();
+    }
+
+    /// Assert `READABLE` for a packet just queued, with `inner` released.
+    ///
+    /// `signal_change` runs the observers' callbacks synchronously, and an
+    /// observer may be another port that watches this one. If that port
+    /// watches back -- `A` waits on `B`, `B` waits on `A` -- the callback
+    /// chain comes round to `signal_observer` on this port and asks for
+    /// `inner` again. These are spin locks with interrupts off and they do
+    /// not nest, so asserting while still holding it wedged the CPU on the
+    /// first packet queued into the cycle. By the time the chain comes back
+    /// here, `READABLE` is already set and `signal_change` returns without
+    /// taking its own lock, so `inner` was the only lock that re-entered.
+    ///
+    /// Asserting late is safe against the clears in `wait` and `cancel`,
+    /// which happen under `inner` and only when the queues are empty: the
+    /// packet went in before this, so a clear that came after it saw the
+    /// packet gone, and a clear that came before it is followed by this
+    /// assertion. A packet is never left queued without `READABLE`. What can
+    /// happen is `READABLE` asserted over queues a racing `wait` has already
+    /// emptied; `wait` finds nothing, clears it under `inner`, and goes back
+    /// to sleep.
+    fn announce(&self) {
         self.base.signal_set(Signal::READABLE);
     }
 
@@ -132,36 +156,31 @@ impl Port {
         // Zircon's `PortDispatcher::QueueUser` does the same: whatever type the
         // caller wrote, a queued packet is a user packet.
         packet.type_ = PacketType::User as u32;
-        let mut inner = self.inner.lock();
-        if inner.queue.len() >= MAX_ALLOCATED_PACKET_COUNT_PER_PORT {
-            return Err(ZxError::SHOULD_WAIT);
+        {
+            let mut inner = self.inner.lock();
+            if inner.queue.len() >= MAX_ALLOCATED_PACKET_COUNT_PER_PORT {
+                return Err(ZxError::SHOULD_WAIT);
+            }
+            inner.queue.push_back(QueuedPacket {
+                packet,
+                observer: None,
+            });
         }
-        inner.queue.push_back(QueuedPacket {
-            packet,
-            observer: None,
-        });
-        self.base.signal_set(Signal::READABLE);
+        self.announce();
         Ok(())
     }
 
     /// Register a one-shot signal wait, identified by its source handle and key.
     ///
-    /// A port may not watch **itself**: `NOT_SUPPORTED`. Every path that queues
-    /// to a port holds `inner` across the `signal_set` that tells the observers,
-    /// and `signal_change` runs those callbacks with its own lock held, so a
-    /// port observing its own `READABLE` reaches `signal_observer` -- which
-    /// wants `inner` -- from inside the critical section that already holds it.
-    /// These are spin locks with interrupts off and they do not nest, so the
-    /// first packet queued to such a port wedges that CPU for good, and
-    /// `zx_object_wait_async(port, port, ..)` plus `zx_port_queue(port, ..)` is
-    /// all it takes. The packet it would have queued says only that the port
-    /// itself became readable, so there is nothing to lose by refusing.
+    /// A port may not watch **itself**: `NOT_SUPPORTED`, as in Zircon. The
+    /// packet it would queue says only that the port itself became readable,
+    /// so there is nothing to lose by refusing.
     ///
-    /// A **cycle** of ports each watching the next is the same hang and is NOT
-    /// covered here: an observer records the handle it came from, not the object
-    /// it watches, so the graph cannot be walked from what is stored. Breaking
-    /// that one means not holding `inner` across the signal at all, and the
-    /// clears in `wait` and `cancel` need it to stay atomic with the pop.
+    /// A **cycle** of ports each watching the next is allowed, as in Zircon.
+    /// It used to wedge the CPU on the first packet queued into it, because
+    /// `READABLE` was asserted with `inner` held and the observer chain came
+    /// back round for `inner`; every path that queues now asserts it after
+    /// releasing `inner` (see `announce`), so the chain finds it free.
     pub fn wait_async(
         self: &Arc<Self>,
         object: &Arc<dyn KernelObject>,
@@ -267,7 +286,8 @@ impl Port {
             packet,
             observer: Some(id),
         });
-        self.base.signal_set(Signal::READABLE);
+        drop(inner);
+        self.announce();
         true
     }
 
@@ -312,7 +332,8 @@ impl Port {
             pid,
         });
         inner.interrupt_grave.insert(pid);
-        self.base.signal_set(Signal::READABLE);
+        drop(inner);
+        self.announce();
         pid
     }
 
@@ -363,6 +384,17 @@ impl Port {
                 }
                 return queued.packet;
             }
+            // Nothing to take. Either the packets this wakeup was for went
+            // to another waiter, or `READABLE` was asserted after a racing
+            // `wait` had already emptied the queues (see `announce`). Left
+            // asserted, `wait_signal` would return at once and this loop
+            // would spin; the queues are empty under `inner`, so clearing it
+            // here cannot hide a packet.
+            if inner.queue.is_empty()
+                && (inner.interrupt_queue.is_empty() || !self.can_bind_to_interrupt())
+            {
+                self.base.signal_clear(Signal::READABLE);
+            }
         }
     }
 
@@ -402,7 +434,7 @@ bitflags! {
 mod tests {
     /// A port asked to watch itself used to be accepted, and then the first
     /// packet queued to it wedged the CPU for good: every path that queues
-    /// holds `inner` across the `signal_set` that tells the observers, and
+    /// held `inner` across the `signal_set` that tells the observers, and
     /// `signal_change` runs those callbacks under its own lock, so
     /// `signal_observer` asked for `inner` from inside the critical section
     /// already holding it. Spin locks with interrupts off do not nest.
@@ -448,6 +480,92 @@ mod tests {
 
     use super::*;
     use std::time::Duration;
+
+    /// Two ports watching each other, the way an event loop that nests
+    /// another one's port in its own ends up. Queueing to one used to wedge
+    /// the CPU: `READABLE` was asserted with `inner` held, the observer
+    /// chain ran `B` and came back to `A`'s `signal_observer`, which asked
+    /// for `A`'s `inner` again. Each port must instead end up with the
+    /// packet saying the other became readable, and `A` with its own.
+    ///
+    /// The watchdog is the point: before the fix this test **hung**.
+    #[test]
+    fn ports_watching_each_other_do_not_wedge_on_a_queued_packet() {
+        use futures::FutureExt;
+        use std::sync::mpsc;
+
+        let a = Port::new(0).unwrap();
+        let b = Port::new(0).unwrap();
+        let (a_obj, b_obj) = (
+            a.clone() as Arc<dyn KernelObject>,
+            b.clone() as Arc<dyn KernelObject>,
+        );
+        b.wait_async(
+            &a_obj,
+            (1, 1),
+            10,
+            Signal::READABLE,
+            WaitAsyncOptions::empty(),
+            None,
+        )
+        .unwrap();
+        a.wait_async(
+            &b_obj,
+            (2, 2),
+            20,
+            Signal::READABLE,
+            WaitAsyncOptions::empty(),
+            None,
+        )
+        .unwrap();
+
+        let (done, finished) = mpsc::channel();
+        let queued = std::thread::spawn(move || {
+            let sent = a.push_user(PortPacketRepr {
+                key: 1,
+                status: 0,
+                data: PayloadRepr::User([0; 32]),
+            });
+            let _ = done.send((sent, a, b));
+        });
+        let (sent, a, b) = finished
+            .recv_timeout(Duration::from_secs(30))
+            .expect("queueing a packet into a cycle of ports wedged");
+        sent.unwrap();
+        queued.join().unwrap();
+
+        // `A` holds the user packet, then the packet saying `B` became readable.
+        assert_eq!(a.signal(), Signal::READABLE);
+        assert_eq!(a.wait().now_or_never().unwrap().key, 1);
+        assert_eq!(a.wait().now_or_never().unwrap().key, 20);
+        assert_eq!(a.signal(), Signal::empty());
+        // `B` holds the one saying `A` became readable.
+        assert_eq!(b.signal(), Signal::READABLE);
+        assert_eq!(b.wait().now_or_never().unwrap().key, 10);
+        assert_eq!(b.signal(), Signal::empty());
+    }
+
+    /// `READABLE` is asserted after `inner` is released, so it can land on
+    /// a queue another waiter has already emptied. `wait` must clear it and
+    /// sleep rather than spin on a signal that has nothing behind it.
+    #[test]
+    fn a_stale_readable_over_an_empty_queue_does_not_make_wait_spin() {
+        use futures::FutureExt;
+        use std::sync::mpsc;
+
+        let port = Port::new(0).unwrap();
+        port.base.signal_set(Signal::READABLE);
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            let polled = port.wait().now_or_never().is_none();
+            let _ = done.send((polled, port.signal()));
+        });
+        let (pending, signal) = finished
+            .recv_timeout(Duration::from_secs(30))
+            .expect("wait spun on READABLE over an empty queue");
+        assert!(pending, "wait returned a packet from an empty port");
+        assert_eq!(signal, Signal::empty());
+    }
 
     /// Past the limit, the observers whose handle has closed are swept
     /// before the count is read: they are not observers any more, only
