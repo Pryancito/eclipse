@@ -623,7 +623,11 @@ fn pages_lent_to_a_served_rm_come_back_when_it_lets_them_go() {
     assert_eq!(counts(), at((3, 3, 4)));
     assert!(AHEAD.lock().is_empty(), "nothing left waiting");
 
-    // Kept when the process goes: unpinned by the kernel, never given back.
+    // Kept when the process goes: the kernel's own pin ends, and the loan
+    // is dropped, never given back. That is the safe half, not a leak: a
+    // give-back is what takes the pages from the GPUs, and those are still
+    // running. What keeps the pages from being anyone else's meanwhile is
+    // the lender's (the loader's `lender_for`, and its tests).
     direct.0.keeps.store(true, Ordering::SeqCst);
     let pages = pinned(0x7300_0000, vec![0x4000]);
     rm_escape_lending(0x2a, &mut payload, &a_caller(), Some(pages));

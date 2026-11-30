@@ -170,20 +170,14 @@ pub(super) fn nvctl_serve(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
     let hello = kernel_hal::user::UserInPtr::<u8>::from(args[2])
         .read_array(args[3])
         .map_err(|_| ZxError::INVALID_ARGS)?;
-    let (whose, pinned, lender) = (proc.clone(), proc.clone(), proc.clone());
+    let (whose, pinned) = (proc.clone(), proc.clone());
     let owns: nvctl::Owns =
         Arc::new(move |start, size| super::device_claim::owns_memory(&whose, start, size));
     let system: nvctl::SystemVmo =
         Arc::new(move |start, len| super::device_claim::pinned_slice(&pinned, start, len));
-    let lend: nvctl::Lender = Arc::new(move |pages| {
-        let runs = linux_object::fs::devfs::nvidia::runs_of(pages)?;
-        let loan =
-            super::device_claim::lend_to_devices(&lender, &runs, &pages.phys, pages.writable)?;
-        Some(alloc::boxed::Box::new(loan) as alloc::boxed::Box<dyn nvctl::Loan>)
-    });
     let server = nvctl::Server {
         owns,
-        lend,
+        lend: lender_for(proc),
         id: proc.id(),
     };
     let rm = nvctl::serve_rm(proc.linux(), fifo.clone(), window, &hello, server, system).map_err(
@@ -218,6 +212,31 @@ pub(super) fn nvctl_serve(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
         rm.gone();
     });
     Ok(())
+}
+
+/// How the RM `proc` serves is lent pages the kernel pinned for it: each
+/// device `proc` holds pins them too, through its initiator, which is what
+/// lets the device reach them (`device_claim::lend_to_devices`).
+///
+/// A page lent is so pinned twice, and the two pins end apart. The
+/// kernel's ends with the loan, however it ends. The devices' ends when
+/// the RM gives the loan back; a loan dropped without that (its process is
+/// gone, and nobody says what its GPUs still read and write) leaves the
+/// devices' pins in their initiators, which the kernel keeps past the
+/// process and lets go only once the device is reset, or cut off by its
+/// IOMMU domain; never, of a device it can do neither to
+/// (`device_claim::Held::take_back`). Until then the pages are nobody
+/// else's, whatever their owner unmaps.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn lender_for(proc: &Arc<Process>) -> linux_object::fs::devfs::served::nvctl::Lender {
+    use linux_object::fs::devfs::served::nvctl;
+    let lender = proc.clone();
+    Arc::new(move |pages| {
+        let runs = linux_object::fs::devfs::nvidia::runs_of(pages)?;
+        let loan =
+            super::device_claim::lend_to_devices(&lender, &runs, &pages.phys, pages.writable)?;
+        Some(alloc::boxed::Box::new(loan) as alloc::boxed::Box<dyn nvctl::Loan>)
+    })
 }
 
 #[cfg(target_arch = "x86_64")]

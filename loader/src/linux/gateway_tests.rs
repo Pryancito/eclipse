@@ -921,6 +921,156 @@ fn a_device_the_kernel_cannot_reset_stays_out_of_use_after_its_driver() {
     );
 }
 
+/// `count` pages of a caller's memory, mapped in a process of its own and
+/// pinned by the kernel as an escape that hands them to the RM pins them
+/// (`pin_user_pages`): their object, and the pages.
+#[cfg(target_arch = "x86_64")]
+fn a_callers_pinned_pages(
+    count: usize,
+) -> (
+    Arc<VmObject>,
+    kernel_hal::drivers::display::nvctl::UserPages,
+) {
+    use zircon_object::vm::MMUFlags;
+    let caller = a_process();
+    let vmo = VmObject::new_paged(count);
+    let flags = MMUFlags::READ | MMUFlags::WRITE | MMUFlags::USER;
+    let at = caller
+        .vmar()
+        .map(None, vmo.clone(), 0, count * PAGE_SIZE, flags)
+        .expect("room in a new address space");
+    let pages = linux_object::fs::devfs::nvidia::pin_user_pages(&caller.vmar(), at, count, true)
+        .expect("mapped for writing");
+    (vmo, pages)
+}
+
+/// Whether a page of `vmo`'s first `count` is pinned, by anyone: a pinned
+/// page is not decommitted, and a refused decommit leaves every page.
+#[cfg(target_arch = "x86_64")]
+fn still_pinned(vmo: &Arc<VmObject>, count: usize) -> bool {
+    match vmo.decommit(0, count * PAGE_SIZE) {
+        Err(ZxError::BAD_STATE) => true,
+        Ok(()) => false,
+        Err(e) => panic!("decommit answered {:?}", e),
+    }
+}
+
+/// The RM a process serves is lent a caller's pages (`eclipse_nvctl_serve`'s
+/// lender): its device pins them too. Given back, the device loses them
+/// and then the kernel does. Left by a driver that dies, the kernel's pin
+/// goes at once (the frontend drops the loan, not given back) and the
+/// device's does not: it may still be reading and writing them, so they
+/// stay pinned until it has been reset.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn pages_lent_to_a_driver_that_dies_stay_pinned_until_its_device_is_reset() {
+    let window = a_window();
+    let index = a_reserved_disk(a_paddr(), 0x200, Transport::VirtioMmio, Some(window));
+    let driver = a_process();
+    let mut words = [0u64; CLAIM_WORDS];
+    assert_eq!(
+        claim(&driver, ECLIPSE_DEVICE_VIRTIO_BLK, index, ptr(&mut words)),
+        0
+    );
+    let lend = dev_serve::lender_for(&driver);
+    let bti = || {
+        driver
+            .get_object::<BusTransactionInitiator>((words[0] >> 32) as u32)
+            .unwrap()
+    };
+
+    // A driver that lives gives the loan back: nothing holds the pages
+    // once the kernel lets go as well.
+    let (vmo, pages) = a_callers_pinned_pages(2);
+    let first = pages.phys[0] as usize;
+    let loan = lend(&pages).expect("lent to the device it holds");
+    assert!(bti().pins_cover(first, PAGE_SIZE), "the device's own pin");
+    loan.give_back();
+    assert!(!bti().pins_cover(first, PAGE_SIZE));
+    assert!(still_pinned(&vmo, 2), "the kernel's pin outlasts the loan");
+    drop(pages);
+    assert!(!still_pinned(&vmo, 2));
+
+    // A driver that is gone gives nothing back. What the frontend does of
+    // its loans then (`remote::gone`): both halves dropped, the kernel's
+    // pin first.
+    let (vmo, pages) = a_callers_pinned_pages(2);
+    let first = pages.phys[0] as usize;
+    let loan = lend(&pages).expect("lent to the device it holds");
+    drop((pages, loan));
+    assert!(
+        bti().pins_cover(first, PAGE_SIZE),
+        "a loan dropped ungiven took the device's pin with it"
+    );
+    assert!(
+        still_pinned(&vmo, 2),
+        "pages a running device may write were let go"
+    );
+
+    driver.exit(0);
+    eventually("the pages are let go", || {
+        // Looked at in this order: a device seen running here was running
+        // when the pages were last pinned.
+        let stopped = status_of(window) == 0;
+        let pinned = still_pinned(&vmo, 2);
+        assert!(
+            pinned || stopped,
+            "the pages were unpinned under a device that had not been reset"
+        );
+        !pinned
+    });
+    let device = udev::find(udev::VIRTIO_BLK, index).unwrap();
+    eventually("the device is released", || !device.is_claimed());
+}
+
+/// The same loan, of a driver whose device the kernel has no way to stop:
+/// the device keeps the pages for good, as it keeps what its driver pinned
+/// for it, and is given to nobody else.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn pages_lent_to_a_driver_whose_device_cannot_be_reset_stay_pinned_for_good() {
+    let index = a_reserved_disk(a_paddr(), 0x200, Transport::VirtioMmio, None);
+    let driver = a_process();
+    let mut words = [0u64; CLAIM_WORDS];
+    assert_eq!(
+        claim(&driver, ECLIPSE_DEVICE_VIRTIO_BLK, index, ptr(&mut words)),
+        0
+    );
+    let lend = dev_serve::lender_for(&driver);
+    let (vmo, pages) = a_callers_pinned_pages(3);
+    let loan = lend(&pages).expect("lent to the device it holds");
+    drop((pages, loan));
+    assert!(still_pinned(&vmo, 3));
+
+    driver.exit(0);
+    eventually("the dead driver no longer holds it", || {
+        device_claim::held_by(&driver, udev::VIRTIO_BLK).is_none()
+    });
+    // What taking the device back does it does at once, after that: long
+    // done by now.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(
+        udev::find(udev::VIRTIO_BLK, index).unwrap().is_claimed(),
+        "a device that could not be reset was given out again"
+    );
+    assert!(
+        still_pinned(&vmo, 3),
+        "pages a device nobody stopped may write were let go"
+    );
+}
+
+/// A process that holds no device has nothing to lend to: the escape
+/// fails, as one whose pages cannot be pinned.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn pages_are_not_lent_to_a_process_that_holds_no_device() {
+    let nobody = a_process();
+    let (vmo, pages) = a_callers_pinned_pages(1);
+    assert!(dev_serve::lender_for(&nobody)(&pages).is_none());
+    drop(pages);
+    assert!(!still_pinned(&vmo, 1));
+}
+
 // ---- the allowlist, by name -------------------------------------------
 
 /// The generated table of Zircon numbers, `NAME = n,` per line.

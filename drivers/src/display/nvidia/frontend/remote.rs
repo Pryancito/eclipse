@@ -167,6 +167,11 @@ pub type Owns = Arc<dyn Fn(u64, u64) -> Option<bool> + Send + Sync>;
 pub type Lender = Arc<dyn Fn(&UserPages) -> Option<Box<dyn Loan>> + Send + Sync>;
 
 /// What a [`Lender`] did, until it is undone.
+///
+/// Dropped without [`give_back`](Self::give_back), it is not undone: the
+/// loan's process is gone, its GPUs may still be reading and writing the
+/// pages, and they stay reachable and pinned for them until whoever lent
+/// them has stopped the GPUs. Only the handle goes.
 pub trait Loan: Send {
     /// The process's RM is done with the pages: its GPUs lose them.
     fn give_back(self: Box<Self>);
@@ -280,8 +285,11 @@ pub fn gone(link: &Arc<dyn Link>) {
         _ => None,
     };
     drop(served);
-    // What it was lent is unpinned (its loans are dropped ungiven) with
-    // the lock let go.
+    // Its loans are dropped with the lock let go, and not given back.
+    // That ends the kernel's own pin of the pages and nothing else: giving
+    // a loan back is what takes the pages from the GPUs, and nobody has
+    // stopped those. What the loader pinned for them it keeps, past the
+    // process, until it has reset them (`Loan`).
     drop(was);
 }
 
