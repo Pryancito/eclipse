@@ -1013,6 +1013,35 @@ pub async fn wait_child_interest(
     reap: bool,
     interest: WaitInterest,
 ) -> LxResult<(ExitCode, ChildCpu)> {
+    wait_child_reporting(proc, pid, nonblock, reap, interest)
+        .await
+        .map(|(code, cpu, _)| (code, cpu))
+}
+
+/// The real uid of a child a `wait*` found, read off the child itself.
+fn ruid_of_child(child: &Arc<Process>) -> u32 {
+    child
+        .try_linux()
+        .map(|lp| lp.credentials().ruid)
+        .unwrap_or(0)
+}
+
+/// [`wait_child_interest`], with the real uid of the child it found as the
+/// third member: what `waitid` puts in `si_uid`.
+///
+/// `wait_task_zombie` / `wait_task_stopped` / `wait_task_continued` fill
+/// `infop->uid` from the task they found (`task_uid(p)`), so the uid has to
+/// come out of the wait together with the status. Looked up by pid after the
+/// wait, as `sys_waitid` did, a reaped child is no longer anybody's -- a dead
+/// process has left its job -- and the answer was always 0, root, for a child
+/// of any user (or, once the pid is reused, the uid of a stranger).
+pub async fn wait_child_reporting(
+    proc: &Arc<Process>,
+    pid: KoID,
+    nonblock: bool,
+    reap: bool,
+    interest: WaitInterest,
+) -> LxResult<(ExitCode, ChildCpu, u32)> {
     let mut looked_since_clear = false;
     loop {
         check_signals()?;
@@ -1024,7 +1053,7 @@ pub async fn wait_child_interest(
             let mut inner = proc.linux().inner.lock();
             if interest.exited {
                 if let Some(entry) = inner.reaped_children.get(&pid) {
-                    let (code, cpu) = (entry.code, entry.cpu);
+                    let (code, cpu, ruid) = (entry.code, entry.cpu, entry.ruid);
                     let zombie = reap.then(|| {
                         exit_handover::released_zombie(inner.reaped_children.remove(&pid))
                     });
@@ -1032,7 +1061,7 @@ pub async fn wait_child_interest(
                         inner.add_children_cpu(cpu);
                     }
                     drop((inner, zombie));
-                    return Ok((wait_status_exited(code), cpu));
+                    return Ok((wait_status_exited(code), cpu, ruid));
                 }
             }
             inner.children.get(&pid).cloned().ok_or(LxError::ECHILD)?
@@ -1041,7 +1070,7 @@ pub async fn wait_child_interest(
             if let Some(code) = exit_handover::waitable_exit_code(&child) {
                 let cpu = child_cpu(&child);
                 if !reap || claim_exited_child(proc, pid, cpu) {
-                    return Ok((wait_status_exited(code), cpu));
+                    return Ok((wait_status_exited(code), cpu, ruid_of_child(&child)));
                 }
                 // Another waiter already collected this live exit.
                 continue;
@@ -1051,7 +1080,7 @@ pub async fn wait_child_interest(
             .try_linux()
             .and_then(|lp| lp.take_wait_notification(interest, reap))
         {
-            return Ok((status, ChildCpu::default()));
+            return Ok((status, ChildCpu::default(), ruid_of_child(&child)));
         }
         if nonblock {
             return Err(LxError::EAGAIN);
@@ -1086,6 +1115,20 @@ pub async fn wait_child_any_interest(
     interest: WaitInterest,
     pgid: Option<KoID>,
 ) -> LxResult<(KoID, ExitCode, ChildCpu)> {
+    wait_child_any_reporting(proc, nonblock, reap, interest, pgid)
+        .await
+        .map(|(pid, code, cpu, _)| (pid, code, cpu))
+}
+
+/// [`wait_child_any_interest`], with the real uid of the child it found as
+/// the last member. See [`wait_child_reporting`].
+pub async fn wait_child_any_reporting(
+    proc: &Arc<Process>,
+    nonblock: bool,
+    reap: bool,
+    interest: WaitInterest,
+    pgid: Option<KoID>,
+) -> LxResult<(KoID, ExitCode, ChildCpu, u32)> {
     loop {
         check_signals()?;
         if let Some(result) = scan_waitable_children(proc, reap, interest, pgid) {
@@ -1129,7 +1172,7 @@ fn scan_waitable_children(
     reap: bool,
     interest: WaitInterest,
     pgid: Option<KoID>,
-) -> Option<LxResult<(KoID, ExitCode, ChildCpu)>> {
+) -> Option<LxResult<(KoID, ExitCode, ChildCpu, u32)>> {
     let mut inner = proc.linux().inner.lock();
     if interest.exited {
         // A group wait takes the first recorded exit OF THAT GROUP; a plain
@@ -1139,15 +1182,15 @@ fn scan_waitable_children(
             .reaped_children
             .iter()
             .find(|(_, entry)| pgid.map(|want| entry.pgid == want).unwrap_or(true))
-            .map(|(&p, entry)| (p, entry.code, entry.cpu));
-        if let Some((pid, code, cpu)) = found {
+            .map(|(&p, entry)| (p, entry.code, entry.cpu, entry.ruid));
+        if let Some((pid, code, cpu, ruid)) = found {
             let zombie =
                 reap.then(|| exit_handover::released_zombie(inner.reaped_children.remove(&pid)));
             if reap {
                 inner.add_children_cpu(cpu);
             }
             drop((inner, zombie));
-            return Some(Ok((pid, wait_status_exited(code), cpu)));
+            return Some(Ok((pid, wait_status_exited(code), cpu, ruid)));
         }
     }
     let kids: Vec<(KoID, Arc<Process>)> = inner
@@ -1163,7 +1206,8 @@ fn scan_waitable_children(
             if let Some(code) = exit_handover::waitable_exit_code(&child) {
                 let cpu = child_cpu(&child);
                 if !reap || claim_exited_child(proc, pid, cpu) {
-                    return Some(Ok((pid, wait_status_exited(code), cpu)));
+                    let ruid = ruid_of_child(&child);
+                    return Some(Ok((pid, wait_status_exited(code), cpu, ruid)));
                 }
                 // Lost the claim race — try the next child.
                 continue;
@@ -1173,7 +1217,12 @@ fn scan_waitable_children(
             .try_linux()
             .and_then(|lp| lp.take_wait_notification(interest, reap))
         {
-            return Some(Ok((pid, status, ChildCpu::default())));
+            return Some(Ok((
+                pid,
+                status,
+                ChildCpu::default(),
+                ruid_of_child(&child),
+            )));
         }
     }
     None
@@ -1765,12 +1814,16 @@ impl LinuxProcess {
             drop(wears_pid);
             return;
         }
+        // Read off the child while it is still here: once it is reaped
+        // nothing can answer for it, and `waitid` reports it in `si_uid`.
+        let ruid = wears_pid.as_ref().map(ruid_of_child).unwrap_or(0);
         inner.reaped_children.insert(
             child_id,
             ReapedChild {
                 code: exit_code,
                 cpu,
                 pgid,
+                ruid,
                 _wears_pid: wears_pid,
             },
         );
@@ -4905,6 +4958,9 @@ struct ReapedChild {
     /// The process group it died in, which is what `waitpid(-pgid)` matches
     /// against. A zombie keeps its pgid in Linux.
     pgid: KoID,
+    /// Its real uid at death, which `waitid` reports in `si_uid`
+    /// (`wait_task_zombie`: `task_uid(p)`).
+    ruid: u32,
     /// The child object, kept only for its pid: the pid goes back to the
     /// pool when the object drops, and Linux hands a zombie's pid to no one
     /// until it is reaped. Let go of with the lock released, since the last
@@ -5113,8 +5169,10 @@ pub fn processes_created() -> u64 {
     PROCESSES_CREATED.load(Ordering::Relaxed)
 }
 
-/// The real uid of the process `pid` names, exited or not; 0 when there is
-/// no such process. What `si_uid` carries in a `SIGCHLD` (`task_uid`).
+/// The real uid of the process `pid` names while it is in a job; 0 when there
+/// is no such process. A process that has exited all the way has left its
+/// job, so this is no way to ask about a child a `wait*` reaped: that uid
+/// comes out of the wait itself ([`wait_child_reporting`]).
 pub fn real_uid_of(pid: KoID) -> u32 {
     find_process(pid)
         .and_then(|p| p.try_linux().map(|lp| lp.credentials().ruid))

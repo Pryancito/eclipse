@@ -14,9 +14,9 @@ use linux_object::fs::{FileLike, PidFd};
 use linux_object::fs::{INodeExt, Walker};
 use linux_object::loader::{interp_lookup_of, LinuxElfLoader};
 use linux_object::process::{
-    killable_on, prio_target, wait_child_any_interest, wait_child_interest, Capabilities,
-    Credentials, LinuxProcess, PrioTarget, SchedFacts, SchedRequest, WaitInterest, CAP_LAST_CAP,
-    CAP_SETGID, RLIMIT_NICE, RLIMIT_RTPRIO,
+    killable_on, prio_target, wait_child_any_interest, wait_child_any_reporting,
+    wait_child_interest, wait_child_reporting, Capabilities, Credentials, LinuxProcess, PrioTarget,
+    SchedFacts, SchedRequest, WaitInterest, CAP_LAST_CAP, CAP_SETGID, RLIMIT_NICE, RLIMIT_RTPRIO,
 };
 use linux_object::signal::SigInfo;
 use linux_object::thread::{CurrentThreadExt, RobustList, ThreadExt};
@@ -1350,8 +1350,8 @@ impl Syscall<'_> {
             P_PID => {
                 // `kernel_waitid`: an `id_t` read as a `pid_t`, positive.
                 let id = crate::intarg::waitid_id(id, false)?;
-                match wait_child_interest(caller, id as KoID, nohang, reap, interest).await {
-                    Ok((code, cpu)) => Ok(Some((id as KoID, code, cpu))),
+                match wait_child_reporting(caller, id as KoID, nohang, reap, interest).await {
+                    Ok((code, cpu, uid)) => Ok(Some((id as KoID, code, cpu, uid))),
                     Err(LxError::EAGAIN) if nohang => Ok(None),
                     Err(e) => Err(e),
                 }
@@ -1373,8 +1373,8 @@ impl Syscall<'_> {
                 // `EAGAIN` whenever the child was still running skipped
                 // `WSTOPPED`/`WCONTINUED` that were already waitable.
                 let wait_nohang = nohang || FileLike::flags(pidfd.as_ref()).non_block();
-                match wait_child_interest(caller, target.id(), wait_nohang, reap, interest).await {
-                    Ok((code, cpu)) => Ok(Some((target.id(), code, cpu))),
+                match wait_child_reporting(caller, target.id(), wait_nohang, reap, interest).await {
+                    Ok((code, cpu, uid)) => Ok(Some((target.id(), code, cpu, uid))),
                     Err(LxError::EAGAIN) => {
                         pidfd_waitid_empty(nohang)?;
                         Ok(None)
@@ -1382,8 +1382,8 @@ impl Syscall<'_> {
                     Err(e) => Err(e),
                 }
             }
-            P_ALL => match wait_child_any_interest(caller, nohang, reap, interest, None).await {
-                Ok((pid, code, cpu)) => Ok(Some((pid, code, cpu))),
+            P_ALL => match wait_child_any_reporting(caller, nohang, reap, interest, None).await {
+                Ok(found) => Ok(Some(found)),
                 Err(LxError::EAGAIN) if nohang => Ok(None),
                 Err(e) => Err(e),
             },
@@ -1395,8 +1395,8 @@ impl Syscall<'_> {
                 } else {
                     id as KoID
                 };
-                match wait_child_any_interest(caller, nohang, reap, interest, Some(pgid)).await {
-                    Ok((pid, code, cpu)) => Ok(Some((pid, code, cpu))),
+                match wait_child_any_reporting(caller, nohang, reap, interest, Some(pgid)).await {
+                    Ok(found) => Ok(Some(found)),
                     Err(LxError::EAGAIN) if nohang => Ok(None),
                     Err(e) => Err(e),
                 }
@@ -1422,14 +1422,10 @@ impl Syscall<'_> {
                 return Err(e);
             }
         };
-        let report = waitid_report(res.map(|(pid, status, cpu)| {
-            (
-                pid as i32,
-                linux_object::process::real_uid_of(pid),
-                status,
-                cpu,
-            )
-        }));
+        // `si_uid` is the uid the wait read off the child it found, not one
+        // looked up by pid now: a child just reaped is nobody's any more.
+        let report =
+            waitid_report(res.map(|(pid, status, cpu, uid)| (pid as i32, uid, status, cpu)));
         // `infop` is written whether or not a child was found: a `WNOHANG`
         // that found nothing leaves `si_pid` zero, and used to leave the
         // caller's struct untouched, with the previous call's child in it.

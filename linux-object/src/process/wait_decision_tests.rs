@@ -364,7 +364,7 @@ mod which_child {
         let pid = child.id();
         child.exit(7);
 
-        let (got, status, _) =
+        let (got, status, _, _) =
             scan_waitable_children(&parent, true, WaitInterest::EXITED_ONLY, None)
                 .expect("the child exited")
                 .expect("and it is collectable");
@@ -386,7 +386,7 @@ mod which_child {
         child.exit(3);
 
         for _ in 0..2 {
-            let (got, _, _) =
+            let (got, _, _, _) =
                 scan_waitable_children(&parent, false, WaitInterest::EXITED_ONLY, None)
                     .expect("the child exited")
                     .expect("and it is collectable");
@@ -410,7 +410,7 @@ mod which_child {
         child.linux().set_pgid_raw(pid); // its own group, as a pipeline leader
         child.exit(1);
 
-        let (got, status, _) =
+        let (got, status, _, _) =
             scan_waitable_children(&parent, true, WaitInterest::EXITED_ONLY, Some(pid))
                 .expect("the child of that group exited")
                 .expect("and its status is collectable");
@@ -480,7 +480,7 @@ mod which_child {
             stopped: true,
             continued: false,
         };
-        let (got, status, _) = scan_waitable_children(&parent, true, with_untraced, None)
+        let (got, status, _, _) = scan_waitable_children(&parent, true, with_untraced, None)
             .expect("the child stopped")
             .expect("and the scan asked for stops");
         assert_eq!(got, child.id());
@@ -556,7 +556,7 @@ mod which_child {
             },
             93_538,
         );
-        let (pid, status, cpu) =
+        let (pid, status, cpu, _) =
             scan_waitable_children(&parent, true, WaitInterest::EXITED_ONLY, None)
                 .expect("there is a recorded exit")
                 .expect("and it is collectable");
@@ -626,7 +626,7 @@ mod which_child {
                 .is_none(),
             "it is not in the group that was asked for"
         );
-        let (pid, _, _) =
+        let (pid, _, _, _) =
             scan_waitable_children(&parent, true, WaitInterest::EXITED_ONLY, Some(93_539))
                 .expect("it is in this one")
                 .expect("and it is collectable");
@@ -745,7 +745,7 @@ mod the_zombie_bookkeeping {
         extern crate std;
         let parent = a_parent(93_551);
         let child = exited_in_the_window(&parent, 3);
-        let (pid, status, _) =
+        let (pid, status, _, _) =
             scan_waitable_children(&parent, true, WaitInterest::EXITED_ONLY, None)
                 .expect("the exited child is collectable")
                 .expect("and this waiter won the claim");
@@ -776,9 +776,10 @@ mod the_zombie_bookkeeping {
     fn a_peek_that_reaped_nothing_still_leaves_the_exit_to_be_collected() {
         let parent = a_parent(93_552);
         let child = exited_in_the_window(&parent, 7);
-        let (pid, _, _) = scan_waitable_children(&parent, false, WaitInterest::EXITED_ONLY, None)
-            .expect("a peek sees the exit")
-            .expect("and reports it");
+        let (pid, _, _, _) =
+            scan_waitable_children(&parent, false, WaitInterest::EXITED_ONLY, None)
+                .expect("a peek sees the exit")
+                .expect("and reports it");
         assert_eq!(pid, child.id());
         // The notify takes the child off the list and leaves the record, so
         // from here the only thing that can answer is the record itself.
@@ -788,7 +789,7 @@ mod the_zombie_bookkeeping {
             ChildCpu::default(),
             effective_pgid(&child),
         );
-        let (again, status, _) =
+        let (again, status, _, _) =
             scan_waitable_children(&parent, true, WaitInterest::EXITED_ONLY, None)
                 .expect("the peek left it for a real wait")
                 .expect("which collects it");

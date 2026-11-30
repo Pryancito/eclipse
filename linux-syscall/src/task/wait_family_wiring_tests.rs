@@ -150,7 +150,22 @@ async fn pidfd_open(sys: &Syscall<'_>, pid: KoID, flags: usize) -> isize {
 #[test]
 fn waitid_by_pid_reports_the_child_in_infop_and_collects_it() {
     let parent = a_process(48_300);
-    let pid = a_zombie_child(&parent, 7);
+    // A child of ANOTHER user, and a real zombie, whose leader has gone and
+    // which has left its job as a dead process does. With a root child, or
+    // one still in the job, `si_uid` came out right for the wrong reason:
+    // the uid was looked up by pid after the reap, and a pid nobody has
+    // answers root.
+    let child = Process::fork_from(&parent).unwrap();
+    let leader = Thread::create_linux(&child).unwrap();
+    child.linux().set_resuid(1000, 1000, 1000).unwrap();
+    let pid = child.id();
+    child.exit(7);
+    leader.terminate_abandoned();
+    drop((leader, child));
+    assert!(
+        parent.job().find_process(pid).is_none(),
+        "the premise: a dead child has left its job"
+    );
     let (first, info, rusage, second) = on_a_thread(&parent, move |sys| {
         Box::pin(async move {
             let mut info = a_stale_report();
@@ -168,7 +183,11 @@ fn waitid_by_pid_reports_the_child_in_infop_and_collects_it() {
     assert_eq!(first, 0, "waitid answers 0, and the pid goes in infop");
     assert_eq!(info.signo, LinuxSignal::SIGCHLD as i32, "si_signo");
     assert_eq!(word(&info, SI_PID), pid as i32, "si_pid");
-    assert_eq!(word(&info, SI_UID), 0, "si_uid of a root child");
+    assert_eq!(
+        word(&info, SI_UID),
+        1000,
+        "si_uid is the real uid of the child (`wait_task_zombie`: `task_uid(p)`)"
+    );
     assert_eq!(
         word(&info, SI_STATUS),
         7,
