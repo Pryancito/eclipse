@@ -116,7 +116,10 @@ fn a_redirect_needs_no_new_privs_or_cap_sys_admin() {
         zx(ZxError::ACCESS_DENIED)
     );
     assert!(proc.linux().syscall_redirect().get().is_none());
-    assert!(proc.get_object::<Channel>(value).is_ok(), "the handle stays");
+    assert!(
+        proc.get_object::<Channel>(value).is_ok(),
+        "the handle stays"
+    );
     // `prctl(PR_SET_NO_NEW_PRIVS)` first, as a seccomp filter needs.
     proc.linux().set_no_new_privs();
     assert_eq!(
