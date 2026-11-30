@@ -174,14 +174,61 @@ mod tests {
     }
 
     /// The registry the kernel's driver took reads back the same in the
-    /// process's.
+    /// process's: what `this_boot` writes from the RM's own registry, sent
+    /// over the wire and `install`ed on the other side, leaves the RM there
+    /// with the same keys. This goes through the real `this_boot`,
+    /// `encode`/`decode` and `install`, so a change to `this_boot`'s text,
+    /// its [`REGISTRY_MAX`] cut or `install`'s registry call fails it; the
+    /// test used to rebuild the text with its own copy of the format and
+    /// only checked `parse` against itself.
+    ///
+    /// The switches and the registry are globals other tests read, so the
+    /// test holds `LOCK` and puts back what it found.
     #[test]
     fn the_registry_reads_back_as_it_was_taken() {
-        let keys = nvidia_rm_sys::registry::parse("A=1; B=0x20 ;C=010");
-        let mut text = String::new();
-        for (key, value) in &keys {
-            text.push_str(&format!("{key}={value:#x};"));
+        let _g = crate::test_globals::LOCK.lock();
+        let before = DriverFlags::this_boot();
+        let uapi_before = nouveau_uapi::enabled();
+
+        let keys = super::super::set_nvidia_registry("A=1; B=0x20 ;C=010");
+        assert_eq!(keys.len(), 3);
+        let sent = DriverFlags::this_boot();
+        let got = DriverFlags::decode(&sent.encode()).expect("its own bytes decode");
+        assert_eq!(got, sent);
+        // The other side starts with no registry of its own.
+        super::super::set_nvidia_registry("");
+        assert!(nvidia_rm_sys::registry::keys().is_empty());
+        got.install();
+        assert_eq!(nvidia_rm_sys::registry::keys(), keys);
+
+        // More keys than the wire carries: whole entries up to the cap, and
+        // the ones that went read back as the first keys taken.
+        let mut long = String::new();
+        for i in 0..400 {
+            long.push_str(&format!("RmKey{i:04}=0x{i:x};"));
         }
-        assert_eq!(nvidia_rm_sys::registry::parse(&text), keys);
+        let keys = super::super::set_nvidia_registry(&long);
+        let sent = DriverFlags::this_boot();
+        assert!(sent.registry.len() <= REGISTRY_MAX);
+        assert!(sent.registry.ends_with(';'));
+        let taken = nvidia_rm_sys::registry::parse(&sent.registry);
+        assert!(!taken.is_empty() && taken.len() < keys.len());
+        assert_eq!(taken[..], keys[..taken.len()]);
+
+        // Each switch read back by `this_boot` is the one `install` set: a
+        // getter paired with another switch's setter shows up here.
+        for (bit, _, _) in SWITCHES.iter() {
+            DriverFlags {
+                bits: *bit,
+                registry: String::new(),
+            }
+            .install();
+            assert_eq!(DriverFlags::this_boot().bits, *bit, "switch {bit:#x}");
+        }
+
+        super::super::set_nvidia_registry(&before.registry);
+        before.install();
+        nouveau_uapi::set_enabled(uapi_before);
+        assert_eq!(DriverFlags::this_boot(), before);
     }
 }

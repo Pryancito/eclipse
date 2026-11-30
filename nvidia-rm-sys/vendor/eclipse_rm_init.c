@@ -501,6 +501,16 @@ static NV_STATUS _eclipse_rm_attach_gpu_body(
     gpuAttachArg.regLength             = bar0_len;
     gpuAttachArg.fbPhysAddr            = bar1_phys;
     gpuAttachArg.fbBaseAddr            = (GPUHWREG *)0; /* not mapped, same as real driver */
+    /*
+     * BAR1's PCI size, not the VRAM size: osInitNvMapping sets
+     * fbLength = nv->fb->size, nv->fb being bars[NV_GPU_BAR_INDEX_FB]
+     * (nv-pci.c). Without resizable BAR the two differ (256 MiB of aperture
+     * on an 8 GiB RTX 2060 SUPER); drivers/src/display/nvidia.rs passes
+     * info.fb_size, the BAR1 the PCI scan sized and that the rest of that
+     * driver uses as BAR1. On bare metal the RM keeps it only as
+     * pGpu->fbLength (gpu_mgr.c) for the VALIDATE_MEM_MAP_REQUEST range
+     * check; its BAR1 sizes come from GSP (kern_bus.c).
+     */
     gpuAttachArg.fbLength              = bar1_len;
     /*
      * BAR2 / IMEM instance-memory aperture. osinit.c:708 sets
