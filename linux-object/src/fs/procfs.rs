@@ -221,9 +221,9 @@ fn may_read_innards_between(caller: Option<&Arc<Process>>, target: &Process) -> 
     )
 }
 
-/// The name of a process or thread as `/proc` carries it: the basename,
-/// without the parentheses that frame field 2 of `/proc/<pid>/stat`, cut to
-/// what Linux stores.
+/// A name as `/proc` carries it once it is a name: cut to what Linux stores,
+/// at the first NUL, and without the parentheses that frame field 2 of
+/// `/proc/<pid>/stat`.
 ///
 /// The cut is `TASK_COMM_LEN - 1` **BYTES**, on a character boundary; it used
 /// to be fifteen CHARACTERS. `set_task_comm` copies fifteen bytes and every
@@ -231,18 +231,30 @@ fn may_read_innards_between(caller: Option<&Arc<Process>>, target: &Process) -> 
 /// the sixteen-wide NAME column of `/proc/perf/tasks` right here. Fifteen
 /// characters of a name that is not ASCII are up to sixty bytes (a name of
 /// fifteen `ñ` measured thirty), so a Spanish basename came out twice as wide
-/// as the column it was aligned against. `comm_from_user_bytes` already cuts
-/// what `prctl(PR_SET_NAME)` passes to fifteen bytes; this is the same cut for
-/// the names that come from a path instead. Stopping at the character before
+/// as the column it was aligned against. Stopping at the character before
 /// the limit rather than at the byte keeps the string valid UTF-8, which is
 /// the one thing Linux does not have to care about.
-fn sanitize_comm(name: &str) -> String {
+///
+/// A NUL ends the name, as it does in Linux: `strncpy_from_user` stops there
+/// and `__set_task_comm` copies a C string. It used to become `_`, so a name
+/// Linux stores as "na" read back as "na_me".
+///
+/// The parentheses are this kernel's own deviation, kept on purpose: `(` and
+/// `)` become `_` so the `threads` listing, which puts the name between
+/// them, needs no rule for finding its end. Linux prints them as they are
+/// and its readers split at the last `)`.
+///
+/// No basename cut here: that is what exec does to a PATH, and
+/// [`exec_comm`] does it. A name set with `prctl(PR_SET_NAME)` or written to
+/// `/proc/*/comm` is stored by `__set_task_comm` as given, so "IPC I/O
+/// Child" -- a Firefox thread -- reads back whole, as `PR_GET_NAME` gives it.
+fn set_comm(name: &str) -> String {
     const MAX_BYTES: usize = crate::thread::TASK_COMM_LEN - 1;
-    let base = name.rsplit('/').next().unwrap_or(name);
+    let name = name.split('\0').next().unwrap_or(name);
     let mut s = String::new();
-    for c in base.chars() {
+    for c in name.chars() {
         let ch = match c {
-            '(' | ')' | '\0' => '_',
+            '(' | ')' => '_',
             _ => c,
         };
         if s.len() + ch.len_utf8() > MAX_BYTES {
@@ -250,10 +262,22 @@ fn sanitize_comm(name: &str) -> String {
         }
         s.push(ch);
     }
-    if s.is_empty() {
-        s.push_str("process");
-    }
     s
+}
+
+/// The name a task takes from the file it executes: `begin_new_exec` calls
+/// `__set_task_comm(me, kbasename(bprm->filename))`, so only the part after
+/// the last `/`, then the same cut as [`set_comm`]. A path with no basename
+/// left (`""`, `"/usr/bin/"`) answers "process" rather than nothing, so a
+/// listing always has a name to show.
+fn exec_comm(path: &str) -> String {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    let s = set_comm(base);
+    if s.is_empty() {
+        String::from("process")
+    } else {
+        s
+    }
 }
 
 /// A name as the ONE-LINE files have to carry it: `\n` escaped so the line
@@ -349,14 +373,14 @@ fn proc_pid_threads(proc: &Process) -> String {
             .try_lock_linux()
             .map(|lt| lt.comm.clone())
             .filter(|c| !c.is_empty())
-            .map(|c| sanitize_comm(&c))
+            .map(|c| set_comm(&c))
             .unwrap_or_else(|| String::from("-"));
         // The name goes in parentheses, like field 2 of `/proc/<pid>/stat`,
         // because this line is positional and a name may hold spaces: Firefox
         // calls its threads "Web Content" and "IPC I/O Child", and an
         // unquoted name shifted the syscall one column per space -- on the one
         // file whose whole job is to say which syscall a thread is stuck in.
-        // `sanitize_comm` has already turned any parenthesis in the name into
+        // `set_comm` has already turned any parenthesis in the name into
         // `_`, so the closing one is unambiguous and the same "split after the
         // last `)`" a reader already does for `stat` works here.
         let name = escaped_comm(&name);
@@ -382,7 +406,7 @@ fn proc_comm(proc: &Process) -> String {
             if !lt.comm.is_empty() {
                 let comm = lt.comm.clone();
                 drop(lt);
-                return sanitize_comm(&comm);
+                return set_comm(&comm);
             }
         }
     }
@@ -424,9 +448,9 @@ fn exe_basename_comm(proc: &Process) -> String {
         .map(|lp| lp.execute_path())
         .unwrap_or_default();
     if path.is_empty() {
-        sanitize_comm(&proc.name())
+        exec_comm(&proc.name())
     } else {
-        sanitize_comm(path.rsplit('/').next().unwrap_or(&path))
+        exec_comm(&path)
     }
 }
 
@@ -439,7 +463,7 @@ fn thread_comm(proc: &Process, thread: &Arc<Thread>) -> String {
         .try_lock_linux()
         .map(|lt| lt.comm.clone())
         .filter(|c| !c.is_empty())
-        .map(|c| sanitize_comm(&c))
+        .map(|c| set_comm(&c))
         .unwrap_or_else(|| exe_basename_comm(proc))
 }
 
@@ -5490,22 +5514,47 @@ mod comm_field_tests {
     fn a_name_is_never_wider_than_the_fifteen_bytes_linux_stores() {
         // `TASK_COMM_LEN - 1` BYTES, which is what `set_task_comm` copies and
         // what every reader's column is sized for.
-        let ñ = sanitize_comm(&"ñ".repeat(20));
+        let ñ = set_comm(&"ñ".repeat(20));
         assert!(ñ.len() <= TASK_COMM_LEN - 1, "{} bytes en {:?}", ñ.len(), ñ);
         // Cut on a character boundary, so what is left is still the name.
         assert_eq!(ñ, "ñññññññ");
         // ASCII still gets its fifteen.
-        assert_eq!(sanitize_comm(&"a".repeat(20)), "a".repeat(15));
-        // And the cut counts the basename, not the path that led to it.
-        assert_eq!(sanitize_comm("/usr/local/bin/servidor"), "servidor");
+        assert_eq!(set_comm(&"a".repeat(20)), "a".repeat(15));
+        // At exec the cut counts the basename, not the path that led to it.
+        assert_eq!(exec_comm("/usr/local/bin/servidor"), "servidor");
+        // A name that is set is not a path, and keeps its slashes.
+        assert_eq!(set_comm("IPC I/O Child"), "IPC I/O Child");
+    }
+
+    /// A name a thread gives itself is a name, not a path: Linux's
+    /// `__set_task_comm` stores the bytes as given (`strscpy_pad`, fifteen
+    /// of them) and takes `kbasename()` only of `bprm->filename`, in
+    /// `begin_new_exec`. Firefox calls a thread "IPC I/O Child", and the
+    /// basename cut that belongs to exec made every `/proc` file say "O
+    /// Child" while `PR_GET_NAME` said the whole name.
+    #[test]
+    fn a_name_set_by_the_thread_reads_back_as_given_slash_and_all() {
+        let proc = a_process(9241, "firefox");
+        let thread = Thread::create_linux(&proc).unwrap();
+        thread.lock_linux().comm = String::from("IPC I/O Child");
+        assert_eq!(thread_comm(&proc, &thread), "IPC I/O Child");
+        assert_eq!(proc_comm(&proc), "IPC I/O Child");
+        assert_eq!(comm_of(&proc_pid_stat(&proc)), "IPC I/O Child");
+        let threads = proc_pid_threads(&proc);
+        assert_eq!(comm_of(threads.lines().nth(1).unwrap()), "IPC I/O Child");
+        // A name that is only a slash is still that name, not "process".
+        thread.lock_linux().comm = String::from("/");
+        assert_eq!(thread_comm(&proc, &thread), "/");
     }
 
     #[test]
     fn a_path_with_no_basename_still_answers_with_a_name() {
-        assert_eq!(sanitize_comm(""), "process");
-        assert_eq!(sanitize_comm("/usr/bin/"), "process");
-        // The parentheses that frame field 2 never appear inside it.
-        assert_eq!(sanitize_comm("ba(sh)"), "ba_sh_");
+        assert_eq!(exec_comm(""), "process");
+        assert_eq!(exec_comm("/usr/bin/"), "process");
+        // The parentheses that frame field 2 never appear inside it (this
+        // kernel's own rule, see `set_comm`).
+        assert_eq!(exec_comm("ba(sh)"), "ba_sh_");
+        assert_eq!(set_comm("ba(sh)"), "ba_sh_");
     }
 
     #[test]
@@ -5699,22 +5748,22 @@ mod comm_field_tests {
         assert_eq!(ProcRootINode::entry_name(1).unwrap(), "..");
     }
 
-    /// A NUL inside a name cuts every C reader short at that byte, and the
-    /// name comes from `prctl(PR_SET_NAME)`, which `comm_from_user_bytes`
-    /// stores as it came. `ps` and `top` read the stat line into a buffer and
-    /// hand the comm to the terminal as a C string, so one process named with
-    /// an embedded NUL truncates its own column -- and the name of a process
-    /// is one of the two things a listing is for.
+    /// A NUL inside a name would cut every C reader short at that byte: `ps`
+    /// and `top` read the stat line into a buffer and hand the comm to the
+    /// terminal as a C string. Linux never stores one -- `strncpy_from_user`
+    /// stops at it and `__set_task_comm` copies a C string -- so the name is
+    /// what came before it: "na\0me" is "na", not the "na_me" this used to
+    /// answer.
     #[test]
     fn a_nul_in_a_name_cannot_cut_a_c_reader_short() {
-        assert_eq!(sanitize_comm("ba\0d"), "ba_d");
-        // Same as the parentheses, and for the same reason: a byte that means
-        // something to the reader and nothing to the name.
-        assert_eq!(sanitize_comm("(x)\0"), "_x__");
+        // The NUL ends the name, as `strncpy_from_user` and
+        // `__set_task_comm` end it in Linux.
+        assert_eq!(set_comm("ba\0d"), "ba");
+        assert_eq!(set_comm("(x)\0"), "_x_");
         let proc = a_process(9240, "na\0me");
         let line = proc_pid_stat(&proc);
         assert!(!line.contains('\0'), "{:?}", line);
-        assert_eq!(comm_of(&line), "na_me", "{:?}", line);
+        assert_eq!(comm_of(&line), "na", "{:?}", line);
         let status = proc_pid_status(&proc);
         assert!(!status.contains('\0'), "{:?}", status);
     }
