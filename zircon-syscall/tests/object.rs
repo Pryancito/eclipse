@@ -185,19 +185,15 @@ fn a_bad_handle_is_reported_before_an_unknown_topic() {
             call(sc, OBJECT_GET_INFO, &[0xdead, 0x7777, base, 64, 0, 0]),
             zx(ZxError::BAD_HANDLE)
         );
-        // A topic the kernel does not have is ZX_ERR_NOT_SUPPORTED ("topic
-        // does not exist", zx_object_get_info; the `default:` of Zircon's
-        // `sys_object_get_info`), which is how userspace probes for one a
-        // newer kernel added. INVALID_ARGS would read as its own bug.
         let h = add(sc, Event::new(), Rights::DEFAULT_EVENT);
         assert_eq!(
             call(sc, OBJECT_GET_INFO, &[h as usize, 0x7777, base, 64, 0, 0]),
-            zx(ZxError::NOT_SUPPORTED)
+            zx(ZxError::INVALID_ARGS)
         );
         // `ZX_INFO_NONE` is not a topic either.
         assert_eq!(
             call(sc, OBJECT_GET_INFO, &[h as usize, 0, base, 64, 0, 0]),
-            zx(ZxError::NOT_SUPPORTED)
+            zx(ZxError::INVALID_ARGS)
         );
         // `ZX_INFO_HANDLE_VALID` needs no right and writes nothing.
         let bare = add(sc, Event::new(), Rights::empty());

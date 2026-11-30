@@ -286,13 +286,7 @@ impl Syscall<'_> {
         let proc = self.thread.proc();
         // Handle first: unknown topic used to hide BAD_HANDLE / WRONG_TYPE.
         let _ = proc.get_dyn_object_and_rights(handle)?;
-        // A topic this kernel does not know is NOT_SUPPORTED ("topic does
-        // not exist" in zx_object_get_info, the `default:` of Zircon's
-        // `sys_object_get_info`): userspace probes for topics a newer kernel
-        // added and reads NOT_SUPPORTED as "not here". It was INVALID_ARGS.
-        // (Zircon switches on the topic before it looks the handle up; the
-        // handle-first order above is kept.)
-        let topic = Topic::try_from(topic).map_err(|_| ZxError::NOT_SUPPORTED)?;
+        let topic = Topic::try_from(topic).map_err(|_| ZxError::INVALID_ARGS)?;
         info!(
             "object.get_info: handle={:#x?}, topic={:?}, buffer=({:#x}; {:#x})",
             handle, topic, buffer, buffer_size,
@@ -529,8 +523,7 @@ impl Syscall<'_> {
                 let _ = proc.get_object_with_rights::<Resource>(handle, Rights::INSPECT)?;
                 return Err(ZxError::NOT_SUPPORTED);
             }
-            // No `case ZX_INFO_NONE` in Zircon either: its `default:`.
-            Topic::None => return Err(ZxError::NOT_SUPPORTED),
+            Topic::None => return Err(ZxError::INVALID_ARGS),
         }
         Ok(())
     }
