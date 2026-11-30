@@ -245,6 +245,12 @@ fn the_mask_now(sys: &Syscall<'_>) -> Sigset {
     Arc::clone(sys.thread).lock_linux().signal_mask()
 }
 
+/// The mask a signal frame will put back at `sigreturn`: what
+/// `install_temp_sigmask` saved when it installed the temporary one.
+fn the_saved_mask(sys: &Syscall<'_>) -> Option<Sigset> {
+    Arc::clone(sys.thread).lock_linux().saved_sigmask
+}
+
 /// `ppoll(ufds, nfds, &timeout, &sigmask, sigsetsize)` by the syscall. A
 /// `None` timeout is the null pointer that means no limit, and a `None` mask
 /// the null pointer that means "leave mine alone".
@@ -645,7 +651,7 @@ fn a_ppoll_that_a_signal_interrupts_keeps_the_mask_it_installed() {
     let (proc, read_fd, _write_fd, _write) = a_process_with_a_pipe(49_310, "ppoll-mask");
     let parked = Arc::new(AtomicBool::new(false));
     a_signaller(49_310, parked.clone());
-    let (got, mask) = on_a_thread(&proc, move |sys| {
+    let (got, mask, before, saved) = on_a_thread(&proc, move |sys| {
         Box::pin(async move {
             let mut set = [an_entry(read_fd as i32, POLLIN)];
             let mask = a_mask(A_SIGNAL_NOBODY_SENDS);
@@ -654,8 +660,9 @@ fn a_ppoll_that_a_signal_interrupts_keeps_the_mask_it_installed() {
                 nsec: 0,
             };
             parked.store(true, Ordering::SeqCst);
+            let before = the_mask_now(sys);
             let got = ppoll(sys, &mut set, Some(&timeout), Some(&mask)).await;
-            (got, the_mask_now(sys))
+            (got, the_mask_now(sys), before, the_saved_mask(sys))
         })
     });
     assert_eq!(
@@ -666,6 +673,15 @@ fn a_ppoll_that_a_signal_interrupts_keeps_the_mask_it_installed() {
     assert!(
         mask.contains(A_SIGNAL_NOBODY_SENDS),
         "the mask ppoll installed was restored before the handler could run"
+    );
+    // And the caller's own mask is kept for the frame to put back: kept
+    // temporary mask with no saved one is the caller's mask changed for
+    // good after one interrupted wait (`restore_saved_sigmask_unless` in
+    // Linux puts `current->saved_sigmask` back at the end of the handler).
+    assert_eq!(
+        saved.map(|m| m.val()),
+        Some(before.val()),
+        "ppoll kept its mask but not the caller's, so nothing puts it back"
     );
 }
 
@@ -680,7 +696,7 @@ fn a_pselect6_that_a_signal_interrupts_keeps_the_mask_it_installed() {
     let (proc, read_fd, _write_fd, _write) = a_process_with_a_pipe(49_311, "pselect-mask");
     let parked = Arc::new(AtomicBool::new(false));
     a_signaller(49_311, parked.clone());
-    let (got, mask) = on_a_thread(&proc, move |sys| {
+    let (got, mask, before, saved) = on_a_thread(&proc, move |sys| {
         Box::pin(async move {
             let nfds = read_fd + 1;
             let mut read = a_set(nfds, &[read_fd]);
@@ -690,8 +706,9 @@ fn a_pselect6_that_a_signal_interrupts_keeps_the_mask_it_installed() {
                 nsec: 0,
             };
             parked.store(true, Ordering::SeqCst);
+            let before = the_mask_now(sys);
             let got = pselect6(sys, nfds, &mut read, Some(&timeout), Some(&mask)).await;
-            (got, the_mask_now(sys))
+            (got, the_mask_now(sys), before, the_saved_mask(sys))
         })
     });
     assert_eq!(
@@ -702,6 +719,15 @@ fn a_pselect6_that_a_signal_interrupts_keeps_the_mask_it_installed() {
     assert!(
         mask.contains(A_SIGNAL_NOBODY_SENDS),
         "the mask pselect6 installed was restored before the handler could run"
+    );
+    // And the caller's own mask is kept for the frame to put back: kept
+    // temporary mask with no saved one is the caller's mask changed for
+    // good after one interrupted wait (`restore_saved_sigmask_unless` in
+    // Linux puts `current->saved_sigmask` back at the end of the handler).
+    assert_eq!(
+        saved.map(|m| m.val()),
+        Some(before.val()),
+        "pselect6 kept its mask but not the caller's, so nothing puts it back"
     );
 }
 
