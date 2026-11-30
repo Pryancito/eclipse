@@ -250,14 +250,21 @@ impl Pipe {
     }
 
     /// `pipe_poll`'s hangup for this end: a reader all of whose writers are
-    /// gone, once it has seen one (see `hup_after`), and a writer all of
-    /// whose readers are. An end that does both is its own other side.
+    /// gone, once it has seen one (see `hup_after`). Only a reader: Linux sets
+    /// `EPOLLHUP` inside the `FMODE_READ` branch alone, and a writer whose
+    /// readers are gone is `EPOLLERR` (see [`Self::broken`]), not a hangup.
+    /// An end that does both is its own other side.
     fn hangup(&self, data: &PipeData) -> bool {
         match self.direction {
             PipeEnd::Read => data.write_cnt == 0 && data.w_counter != self.hup_after,
-            PipeEnd::Write => data.read_cnt == 0,
-            PipeEnd::Both => false,
+            PipeEnd::Write | PipeEnd::Both => false,
         }
+    }
+
+    /// `pipe_poll`'s `EPOLLERR`: a write end with no reader left
+    /// (`if (!pipe->readers) mask |= EPOLLERR;` in the `FMODE_WRITE` branch).
+    fn broken(&self, data: &PipeData) -> bool {
+        self.writes() && data.read_cnt == 0
     }
 
     /// Whether `other` shares this pipe's buffer. `tee`/`splice` between
@@ -467,12 +474,16 @@ impl Pipe {
                 let this = self.get_mut();
                 let mut data = this.pipe.data.lock();
                 let hangup = this.pipe.hangup(&data);
+                let broken = this.pipe.broken(&data);
                 // Readable data, or EOF/hangup when writers are gone. Room to
-                // write while readers remain; hangup when they are gone (must
-                // wake POLLHUP/POLLERR interest, not spin Pending). A full
-                // pipe parks the writer here until a read frees a `PIPE_BUF`.
-                let ready =
-                    hangup || this.read && !data.buf.is_empty() || this.write && data.has_room();
+                // write; POLLERR once the readers are gone (it must wake the
+                // writer even on a full pipe, not spin Pending). A full pipe
+                // with a reader parks the writer here until a read frees a
+                // `PIPE_BUF`.
+                let ready = hangup
+                    || broken
+                    || this.read && !data.buf.is_empty()
+                    || this.write && data.has_room();
                 if ready {
                     if let Some(id) = this.sub_id.take() {
                         data.eventbus.unsubscribe(id);
@@ -602,10 +613,12 @@ impl INode for Pipe {
             read: self.reads() && (!data.buf.is_empty() || hangup),
             // Writable with a `PIPE_BUF` of room, as `pipe_poll` reports
             // `POLLOUT` for a free slot; a full pipe is not writable, or a
-            // writer parked on it spins on `Again`.
-            write: self.writes() && data.read_cnt > 0 && data.has_room(),
+            // writer parked on it spins on `Again`. Whether a reader is left
+            // does not enter into it: `pipe_poll` reports `EPOLLOUT` on room
+            // alone, so a writer waiting to write wakes and meets its EPIPE.
+            write: self.writes() && data.has_room(),
             // Linux: POLLERR on the write end when no readers remain.
-            error: self.writes() && data.read_cnt == 0,
+            error: self.broken(&data),
             hangup,
         })
     }
@@ -745,6 +758,16 @@ mod tests {
     /// `pipe_write`: no reader left is `EPIPE`, whatever the pipe holds.
     /// Every write used to succeed, so a writer never learnt its reader had
     /// gone and `yes | head -1` never ended.
+    ///
+    /// And `pipe_poll` on that write end: `EPOLLOUT` while the pipe is not
+    /// full, plus `EPOLLERR` because `!pipe->readers` -- never `EPOLLHUP`,
+    /// which Linux sets only inside the `FMODE_READ` branch, for a reader
+    /// whose writers are gone. This used to answer `POLLHUP|POLLERR` and no
+    /// `POLLOUT`: an event loop that tells HUP from ERR on an output fd
+    /// (glib's `G_IO_HUP`, libuv, asyncio) took the wrong path, and a writer
+    /// waiting for `POLLOUT` to write and meet its EPIPE never got it. A
+    /// full pipe with no reader is still `POLLERR`, so a writer parked on it
+    /// wakes.
     #[test]
     fn a_write_with_no_reader_is_a_broken_pipe() {
         let (r, w) = Pipe::create_pair();
@@ -753,8 +776,22 @@ mod tests {
         assert_eq!(w.write_at(0, b"x"), Err(FsError::Broken));
         let s = w.poll().unwrap();
         assert!(
-            s.hangup && s.error && !s.write,
-            "POLLHUP|POLLERR, not POLLOUT"
+            s.error && !s.hangup && s.write,
+            "POLLOUT|POLLERR, not POLLHUP"
+        );
+
+        let (r, w) = Pipe::create_pair();
+        fill(&w, PIPE_DEFAULT_CAPACITY);
+        drop(r);
+        let s = w.poll().unwrap();
+        assert!(s.error && !s.hangup && !s.write, "full: POLLERR alone");
+        static WOKE: AtomicBool = AtomicBool::new(false);
+        let waker = flag_waker(&WOKE);
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = w.async_poll();
+        assert!(
+            matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(s)) if s.error),
+            "a writer waiting on a full pipe wakes once its reader goes"
         );
     }
 
