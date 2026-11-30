@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::time::Duration;
+use linux_object::process::ProcessExt;
 use linux_object::thread::ThreadExt;
 use std::collections::HashMap;
 use std::sync::{mpsc, Mutex, Once};
@@ -82,14 +83,20 @@ fn panic_of(id: ThreadId) -> Option<String> {
 fn run_call(current: CurrentThread) -> Pin<Box<dyn Future<Output = ()> + Send>> {
     Box::pin(async move {
         // A thread the call itself started -- a `fork`'s child, a `clone`'s
-        // thread -- has nothing to run here, and ends as if it had exited.
-        let (call, left) = {
+        // thread -- has nothing to run here, and ends as if it had exited:
+        // at once, or when the test lets go of its parent's children.
+        let registered = {
             let mut calls = CALLS.lock().unwrap();
-            let Some(at) = calls.iter().position(|(id, _, _)| *id == current.id()) else {
-                return;
-            };
-            let (_, call, left) = calls.swap_remove(at);
-            (call, left)
+            calls
+                .iter()
+                .position(|(id, _, _)| *id == current.id())
+                .map(|at| calls.swap_remove(at))
+        };
+        let Some((_, call, left)) = registered else {
+            if let Some(release) = hold_of(&current) {
+                let _ = release.recv().await;
+            }
+            return;
         };
         let leaving = Leaving {
             current: Some(current),
@@ -102,6 +109,54 @@ fn run_call(current: CurrentThread) -> Pin<Box<dyn Future<Output = ()> + Send>> 
         };
         call(&syscall).await;
     })
+}
+
+/// Parents whose forked children do not end until the test lets them, each
+/// with the channel that says so: it closes when the [`HeldChildren`] drops.
+static HELD: Mutex<Vec<(KoID, async_std::channel::Receiver<()>)>> = Mutex::new(Vec::new());
+
+/// What a child thread with nothing to run waits on before it ends, if its
+/// process's parent is held.
+fn hold_of(current: &CurrentThread) -> Option<async_std::channel::Receiver<()>> {
+    let parent = current.proc().try_linux()?.parent()?.id();
+    let held = HELD.lock().unwrap();
+    held.iter()
+        .find(|(id, _)| *id == parent)
+        .map(|(_, release)| release.clone())
+}
+
+/// Children of a held process, kept alive. See [`hold_children_of`].
+pub(crate) struct HeldChildren {
+    parent: KoID,
+    _release: async_std::channel::Sender<()>,
+}
+
+impl Drop for HeldChildren {
+    fn drop(&mut self) {
+        HELD.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(id, _)| *id != self.parent);
+        // `_release` drops after this, closing the channel the held children
+        // wait on: they end then, and so do any forked after this point.
+    }
+}
+
+/// Keep every child `proc` forks from now on running -- in its process's
+/// list, its process in the job -- until the returned value drops.
+///
+/// A forked child has no call registered here, so it ends as soon as it is
+/// started, concurrently with the call that forked it: a test that asks
+/// about the CHILD after the fork answered (its name, its credentials)
+/// races that ending, and loses it now and then with the child already
+/// gone. Not for a `vfork`: its parent waits for the child to end, which a
+/// held child does not do while held.
+pub(crate) fn hold_children_of(proc: &Arc<Process>) -> HeldChildren {
+    let (release, wait) = async_std::channel::bounded(1);
+    HELD.lock().unwrap().push((proc.id(), wait));
+    HeldChildren {
+        parent: proc.id(),
+        _release: release,
+    }
 }
 
 static LOW_USER_PAGES: Mutex<()> = Mutex::new(());

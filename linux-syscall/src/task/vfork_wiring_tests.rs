@@ -28,7 +28,7 @@
 //! Fixed pids live in 48_5xx.
 
 use super::*;
-use crate::on_a_thread::on_a_thread;
+use crate::on_a_thread::{hold_children_of, on_a_thread};
 use alloc::boxed::Box;
 use linux_object::process::ProcessExt;
 use rcore_fs_ramfs::RamFS;
@@ -83,8 +83,9 @@ async fn reap_now(sys: &Syscall<'_>, pid: isize) -> isize {
 }
 
 /// The name of child `pid`, asked while the call that forked it is still
-/// running: the child is in its parent's job until its own thread finishes
-/// dying, which is where this finds it.
+/// running. The child is in its parent's job only until its own thread
+/// ends, so its parent's children have to be held
+/// ([`hold_children_of`]) for this to find it.
 fn name_of(proc: &Arc<Process>, pid: isize) -> alloc::string::String {
     proc.job()
         .find_process(pid as KoID)
@@ -210,6 +211,10 @@ fn a_forked_child_is_named_after_the_image_its_parent_runs() {
     let named = a_process(48_504, "placeholder");
     named.linux().set_execute_path("/usr/bin/busybox");
     let nameless = a_process(48_505, "placeholder");
+    // Without this the child's thread ends as soon as it starts, and the
+    // child leaves the job while `name_of` is looking for it: "no process N
+    // in the job" in 5 to 17 runs of a hundred.
+    let held = (hold_children_of(&named), hold_children_of(&nameless));
 
     let from_the_path = on_a_thread(&named, move |sys| {
         Box::pin(async move {
@@ -234,6 +239,7 @@ fn a_forked_child_is_named_after_the_image_its_parent_runs() {
         with_no_path, "",
         "a fork names the child after the image, and there is none"
     );
+    drop(held);
     named.exit(0);
     nameless.exit(0);
 }
