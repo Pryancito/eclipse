@@ -6,7 +6,10 @@ mod common;
 use common::*;
 use eclipsefs::{EclipseFS, Error, FileKind};
 
-const RO: Error = Error::Unsupported("read-only subvolume");
+/// A change to a read-only subvolume: EROFS, as btrfs answers for a root
+/// with `BTRFS_ROOT_SUBVOL_RDONLY` set (`btrfs_root_readonly` in
+/// `btrfs_permission`, `btrfs_setattr`, `btrfs_create`...).
+const RO: Error = Error::ReadOnly;
 
 fn used(fs: &EclipseFS) -> u64 {
     fs.fsinfo().bytes_used

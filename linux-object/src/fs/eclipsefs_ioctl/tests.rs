@@ -2104,6 +2104,7 @@ fn the_twelve_errors_of_the_crate_keep_their_meaning_at_the_ioctl_boundary() {
         (EfsError::Invalid, LxError::EINVAL),
         (EfsError::NoKey, LxError::ENOKEY),
         (EfsError::CrossDevice, LxError::EXDEV),
+        (EfsError::ReadOnly, LxError::EROFS),
     ];
     for (e, want) in table {
         assert_eq!(errno(e), want, "{:?}", e);

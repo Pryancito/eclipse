@@ -426,6 +426,7 @@ mod eclipsefs_tree {
             E::NoSpace => libc::ENOSPC,
             E::NoKey => libc::ENOKEY,
             E::CrossDevice => libc::EXDEV,
+            E::ReadOnly => libc::EROFS,
         }
     }
 

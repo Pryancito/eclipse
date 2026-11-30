@@ -308,6 +308,7 @@ pub fn errno_of(e: Error) -> Errno {
         Error::Invalid => EINVAL,
         Error::NoKey => ENOKEY,
         Error::CrossDevice => EXDEV,
+        Error::ReadOnly => EROFS,
     }
 }
 

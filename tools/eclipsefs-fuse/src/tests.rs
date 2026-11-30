@@ -56,6 +56,7 @@ fn every_error_the_filesystem_can_raise_has_its_own_errno() {
     assert_eq!(errno(Error::Invalid), libc::EINVAL);
     assert_eq!(errno(Error::NoKey), libc::ENOKEY);
     assert_eq!(errno(Error::CrossDevice), libc::EXDEV);
+    assert_eq!(errno(Error::ReadOnly), libc::EROFS);
 
     // The three a caller acts on differently are three different numbers.
     let three = [

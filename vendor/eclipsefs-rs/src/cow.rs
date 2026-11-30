@@ -2874,10 +2874,16 @@ impl CowFs {
     }
 
     /// Same as [`at`](Self::at) for a change: the subvolume must be writable.
+    ///
+    /// A read-only one refuses with `EROFS`, as btrfs does for every change
+    /// to a root with `BTRFS_ROOT_SUBVOL_RDONLY` (`btrfs_root_readonly` in
+    /// `btrfs_permission`, `btrfs_setattr`, `btrfs_create`, ...). It used to
+    /// be `Unsupported`, which the kernel glue turned into `ENOSYS` on the
+    /// data path and `EPERM` on directory operations.
     fn at_rw(&mut self, h: u64) -> Result<u64> {
         let ino = self.at(h)?;
         if self.fs_item.flags & ROOT_FLAG_RDONLY != 0 {
-            return Err(Error::Unsupported("read-only subvolume"));
+            return Err(Error::ReadOnly);
         }
         Ok(ino)
     }

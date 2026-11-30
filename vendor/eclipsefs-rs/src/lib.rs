@@ -88,7 +88,7 @@ pub(crate) fn file_end(off: u64, len: u64) -> Result<u64> {
 pub const ECLIPSEFS_VERSION: u32 = cowfmt::VERSION4;
 
 /// Crate-wide error type (the variants of `btrfs::Error`, plus the
-/// `NoKey` and `CrossDevice` that only EclipseFS returns).
+/// `NoKey`, `CrossDevice` and `ReadOnly` that only EclipseFS returns).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     /// Device I/O failed.
@@ -123,6 +123,9 @@ pub enum Error {
     /// that `mv` falls back to copy and unlink; any other errno makes it
     /// give up.
     CrossDevice,
+    /// A change to a read-only subvolume (`EROFS`, as btrfs answers for a
+    /// root with `BTRFS_ROOT_SUBVOL_RDONLY` set: `btrfs_root_readonly`).
+    ReadOnly,
 }
 
 pub type Result<T> = core::result::Result<T, Error>;
