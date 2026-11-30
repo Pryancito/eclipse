@@ -84,6 +84,7 @@ pub mod errno {
     pub const EISDIR: Errno = 21;
     pub const EINVAL: Errno = 22;
     pub const ENOTTY: Errno = 25;
+    pub const EFBIG: Errno = 27;
     pub const ENOSPC: Errno = 28;
     pub const EROFS: Errno = 30;
     pub const ERANGE: Errno = 34;
@@ -209,6 +210,9 @@ pub const BTRFS_FS_INFO_FLAG_METADATA_UUID: u64 = 1 << 2;
 pub const BTRFS_BALANCE_DATA: u64 = 1 << 0;
 pub const BTRFS_BALANCE_SYSTEM: u64 = 1 << 1;
 pub const BTRFS_BALANCE_METADATA: u64 = 1 << 2;
+/// `btrfs balance start -f`: allow a convert that lowers the metadata's
+/// redundancy.
+pub const BTRFS_BALANCE_FORCE: u64 = 1 << 3;
 pub const BTRFS_BALANCE_RESUME: u64 = 1 << 4;
 pub const BTRFS_BALANCE_ARGS_CONVERT: u64 = 1 << 8;
 
@@ -1107,11 +1111,27 @@ fn defrag<C: Caller>(c: &C, ino: u64, range: Option<&[u8]>) -> Result<(), Errno>
 /// `[devid:]size`, the size being `max`, bytes with an optional
 /// `k`/`m`/`g`/`t`/`p`/`e` (powers of 1024), or such an amount after `+`
 /// or `-` to add to or take from the device's current size.
+///
+/// In `btrfs_ioctl_resize`'s order, which is what tells its errnos apart:
+/// the devid first (not a number, or 0: `EINVAL`), then the device
+/// (`ENODEV`, before the size is read: `7:big` is `ENODEV`), then the size
+/// (`EINVAL` when it does not parse or is 0, or when `-` takes more than
+/// the device has; `ERANGE` when `+` overflows), and last the device's own
+/// end: a size past it is `EFBIG`, which `btrfs filesystem resize` reports
+/// as "new size too big for device" rather than a bad argument.
 fn resize<C: Caller>(c: &C, arg: &str) -> Result<(), Errno> {
     let (devid, spec) = match arg.split_once(':') {
         Some((d, s)) => (d.parse::<u32>().map_err(|_| EINVAL)?, s),
         None => (1, arg),
     };
+    if devid == 0 {
+        return Err(EINVAL);
+    }
+    let cur = devices(c)
+        .iter()
+        .find(|d| d.devid == devid)
+        .ok_or(ENODEV)?
+        .size_bytes;
     let size = if spec == "max" {
         None
     } else {
@@ -1121,16 +1141,17 @@ fn resize<C: Caller>(c: &C, arg: &str) -> Result<(), Errno> {
             _ => (0, spec),
         };
         let n = memparse(amount).ok_or(EINVAL)?;
-        let cur = devices(c)
-            .iter()
-            .find(|d| d.devid == devid)
-            .ok_or(ENODEV)?
-            .size_bytes;
-        Some(match sign {
-            1 => cur.checked_add(n).ok_or(EINVAL)?,
+        let new = match sign {
+            1 => cur.checked_add(n).ok_or(ERANGE)?,
             -1 => cur.checked_sub(n).ok_or(EINVAL)?,
             _ => n,
-        })
+        };
+        if c.with(|fs| fs.device_bytes(devid))
+            .is_some_and(|end| new > end)
+        {
+            return Err(EFBIG);
+        }
+        Some(new)
     };
     match run(c, |fs| fs.resize(devid, size)) {
         Err(ENOENT) => Err(ENODEV),
@@ -1398,6 +1419,17 @@ fn balance<C: Caller>(c: &C, buf: &mut [u8]) -> Result<(), Errno> {
     };
     let data = convert(BTRFS_BALANCE_DATA, 16)?;
     let meta = convert(BTRFS_BALANCE_METADATA, 152)?;
+    // `btrfs_balance`: "Allow to reduce metadata or system integrity only if
+    // force set for profiles with redundancy (copies, parity)". Metadata that
+    // survives a lost copy now, converted to a profile that does not, is
+    // EINVAL ("reduces metadata redundancy, use --force if you want this")
+    // unless BTRFS_BALANCE_FORCE is set. Data may go down freely.
+    if let Some(target) = meta {
+        let now = c.with(|fs| fs.profiles().1);
+        if now.tolerates() >= 1 && target.tolerates() == 0 && flags & BTRFS_BALANCE_FORCE == 0 {
+            return Err(EINVAL);
+        }
+    }
     let report = run(c, |fs| fs.balance(data, meta))?;
     let done = report.relocated + report.freed;
     put64(buf, 8, 0);

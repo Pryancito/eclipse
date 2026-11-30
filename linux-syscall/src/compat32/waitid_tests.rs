@@ -86,11 +86,25 @@ const SI_STATUS_64: usize = 24;
 const EXIT_CODE: i64 = 0x51;
 
 fn a_process(pid: KoID, abi: Abi) -> alloc::sync::Arc<Process> {
+    let proc = a_process_unmapped(pid, abi);
+    map_user_pages(&proc);
+    proc
+}
+
+/// [`a_process`] before its pages are mapped. A child that is to die all the
+/// way, leader included, is made from this: the libos build has one host
+/// address space for every process, so the child's teardown unmapping its
+/// copy of the pages would unmap the parent's too.
+fn a_process_unmapped(pid: KoID, abi: Abi) -> alloc::sync::Arc<Process> {
     crate::on_a_thread::claim_low_user_pages();
     let lp = LinuxProcess::new(RamFS::new(), 0);
     lp.set_abi(abi);
     let proc = Process::create_with_fixed_id_ext(&ROOT_JOB, pid, "waitid32", lp).unwrap();
     Thread::create_linux(&proc).unwrap();
+    proc
+}
+
+fn map_user_pages(proc: &alloc::sync::Arc<Process>) {
     proc.vmar()
         .map_at(
             USER_AT,
@@ -100,7 +114,6 @@ fn a_process(pid: KoID, abi: Abi) -> alloc::sync::Arc<Process> {
             MMUFlags::READ | MMUFlags::WRITE | MMUFlags::USER,
         )
         .expect("pages of the process's own, at an address a u32 can hold");
-    proc
 }
 
 /// A child that has already exited, so the wait finds it without blocking.
@@ -162,8 +175,18 @@ fn word(bytes: &[u8], at: usize) -> i32 {
 /// hands the pid back as `si_uid`.
 #[test]
 fn a_32_bit_process_reads_its_childs_report_at_its_own_offsets() {
-    let parent = a_process(48_540, Abi::Linux32);
-    let pid = a_zombie_child(&parent);
+    let parent = a_process_unmapped(48_540, Abi::Linux32);
+    // A child of another user, so that `si_uid` is the child's and not a
+    // zero that any lookup failure also gives; and dead all the way, gone
+    // from its job, as a dead process is.
+    let child = Process::fork_from(&parent).unwrap();
+    let leader = Thread::create_linux(&child).unwrap();
+    child.linux().set_resuid(1000, 1000, 1000).unwrap();
+    let pid = child.id();
+    child.exit(EXIT_CODE);
+    leader.terminate_abandoned();
+    drop((leader, child));
+    map_user_pages(&parent);
     let (rc, info) = on_a_thread(&parent, move |sys| {
         Box::pin(async move {
             let mut sys = as_mut(sys);
@@ -189,7 +212,11 @@ fn a_32_bit_process_reads_its_childs_report_at_its_own_offsets() {
         "si_pid, where a 32-bit program reads it; zero here means the native \
          bytes went across and this is the padding"
     );
-    assert_eq!(word(&info, SI_UID_32), 0, "si_uid of a root child");
+    assert_eq!(
+        word(&info, SI_UID_32),
+        1000,
+        "si_uid, the real uid of the child, where a 32-bit program reads it"
+    );
     assert_eq!(
         word(&info, SI_STATUS_32),
         EXIT_CODE as i32,

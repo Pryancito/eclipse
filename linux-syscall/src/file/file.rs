@@ -3059,17 +3059,15 @@ impl Syscall<'_> {
         times: UserInPtr<[linux_object::time::TimeVal; 2]>,
     ) -> SysResult {
         info!("utimes: pathname={:?}, times={:?}", pathname, times);
-        let path = pathname.as_c_str()?;
-        let inode = self.linux_process().lookup_inode(path)?;
-        // A null `times` means "now", exactly as in utimensat; a pair of
-        // timevals is a pair of explicit times, microseconds and all
-        // (`do_utimes` -> `utimes_common` with `ATTR_ATIME_SET`).
-        // `narrow_get_array_if_not_null` and not `times.read()`: a pair of
-        // `struct timeval` is 32 bytes here and 16 to a 32-bit caller, and
-        // the width is the calling process's to answer
+        // Times before path: `do_futimesat` copies (EFAULT) and judges
+        // (EINVAL) them before `do_utimes` walks it. Null is "now", as in
+        // utimensat; a pair is two explicit times (`ATTR_ATIME_SET`). Read
+        // at the caller's width: 32 bytes here, 16 to a 32-bit caller
         // (`compat_sys_utimes` -> `get_old_timeval32` twice).
         let times = crate::narrow::narrow_get_array_if_not_null(self.narrow_abi(), &times)?;
         let request = utimes_times(times, TimeSpec::now())?;
+        let path = pathname.as_c_str()?;
+        let inode = self.linux_process().lookup_inode(path)?;
         self.apply_utimes(&inode, request)
     }
 

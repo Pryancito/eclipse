@@ -14,9 +14,9 @@ use linux_object::fs::{FileLike, PidFd};
 use linux_object::fs::{INodeExt, Walker};
 use linux_object::loader::{interp_lookup_of, LinuxElfLoader};
 use linux_object::process::{
-    killable_on, prio_target, wait_child_any_interest, wait_child_interest, Capabilities,
-    Credentials, LinuxProcess, PrioTarget, SchedFacts, SchedRequest, WaitInterest, CAP_LAST_CAP,
-    CAP_SETGID, RLIMIT_NICE, RLIMIT_RTPRIO,
+    killable_on, prio_target, wait_child_any_interest, wait_child_any_reporting,
+    wait_child_interest, wait_child_reporting, Capabilities, Credentials, LinuxProcess, PrioTarget,
+    SchedFacts, SchedRequest, WaitInterest, CAP_LAST_CAP, CAP_SETGID, RLIMIT_NICE, RLIMIT_RTPRIO,
 };
 use linux_object::signal::SigInfo;
 use linux_object::thread::{CurrentThreadExt, RobustList, ThreadExt};
@@ -1350,8 +1350,8 @@ impl Syscall<'_> {
             P_PID => {
                 // `kernel_waitid`: an `id_t` read as a `pid_t`, positive.
                 let id = crate::intarg::waitid_id(id, false)?;
-                match wait_child_interest(caller, id as KoID, nohang, reap, interest).await {
-                    Ok((code, cpu)) => Ok(Some((id as KoID, code, cpu))),
+                match wait_child_reporting(caller, id as KoID, nohang, reap, interest).await {
+                    Ok((code, cpu, uid)) => Ok(Some((id as KoID, code, cpu, uid))),
                     Err(LxError::EAGAIN) if nohang => Ok(None),
                     Err(e) => Err(e),
                 }
@@ -1373,8 +1373,8 @@ impl Syscall<'_> {
                 // `EAGAIN` whenever the child was still running skipped
                 // `WSTOPPED`/`WCONTINUED` that were already waitable.
                 let wait_nohang = nohang || FileLike::flags(pidfd.as_ref()).non_block();
-                match wait_child_interest(caller, target.id(), wait_nohang, reap, interest).await {
-                    Ok((code, cpu)) => Ok(Some((target.id(), code, cpu))),
+                match wait_child_reporting(caller, target.id(), wait_nohang, reap, interest).await {
+                    Ok((code, cpu, uid)) => Ok(Some((target.id(), code, cpu, uid))),
                     Err(LxError::EAGAIN) => {
                         pidfd_waitid_empty(nohang)?;
                         Ok(None)
@@ -1382,8 +1382,8 @@ impl Syscall<'_> {
                     Err(e) => Err(e),
                 }
             }
-            P_ALL => match wait_child_any_interest(caller, nohang, reap, interest, None).await {
-                Ok((pid, code, cpu)) => Ok(Some((pid, code, cpu))),
+            P_ALL => match wait_child_any_reporting(caller, nohang, reap, interest, None).await {
+                Ok(found) => Ok(Some(found)),
                 Err(LxError::EAGAIN) if nohang => Ok(None),
                 Err(e) => Err(e),
             },
@@ -1395,8 +1395,8 @@ impl Syscall<'_> {
                 } else {
                     id as KoID
                 };
-                match wait_child_any_interest(caller, nohang, reap, interest, Some(pgid)).await {
-                    Ok((pid, code, cpu)) => Ok(Some((pid, code, cpu))),
+                match wait_child_any_reporting(caller, nohang, reap, interest, Some(pgid)).await {
+                    Ok(found) => Ok(Some(found)),
                     Err(LxError::EAGAIN) if nohang => Ok(None),
                     Err(e) => Err(e),
                 }
@@ -1422,14 +1422,10 @@ impl Syscall<'_> {
                 return Err(e);
             }
         };
-        let report = waitid_report(res.map(|(pid, status, cpu)| {
-            (
-                pid as i32,
-                linux_object::process::real_uid_of(pid),
-                status,
-                cpu,
-            )
-        }));
+        // `si_uid` is the uid the wait read off the child it found, not one
+        // looked up by pid now: a child just reaped is nobody's any more.
+        let report =
+            waitid_report(res.map(|(pid, status, cpu, uid)| (pid as i32, uid, status, cpu)));
         // `infop` is written whether or not a child was found: a `WNOHANG`
         // that found nothing leaves `si_pid` zero, and used to leave the
         // caller's struct untouched, with the previous call's child in it.
@@ -2411,17 +2407,21 @@ impl Syscall<'_> {
         if a.sched_flags & SCHED_FLAG_UTIL_CLAMP != 0 {
             return Err(LxError::EOPNOTSUPP);
         }
-        // `KEEP_PARAMS` keeps the PARAMETERS, and that is all it keeps: the
-        // class change goes through. `sys_sched_setattr` uses the flag only to
-        // overwrite `attr`'s priority and nice from the task (`get_params`)
-        // and then runs the ordinary `sched_setattr` path, which applies
-        // `attr.sched_policy`. Skipping the store made
-        // `sched_setattr(tid, {policy = SCHED_FIFO, flags = KEEP_PARAMS})` --
-        // "move this thread to real time and leave its numbers alone", which
-        // is what a program with a nice it already tuned asks for -- a silent
-        // no-op that returned 0. Storing is safe either way: with the flag,
-        // `nice` and `rt` ARE the thread's own, read out of it a few lines up.
-        thread.set_sched(p, nice, rt);
+        // `KEEP_PARAMS` keeps the class too. `__sched_setscheduler` stores
+        // `sched_reset_on_fork` unconditionally, but runs
+        // `__setscheduler_params` -- the function that writes `p->policy` --
+        // and `__setscheduler_prio` only
+        // `if (!(attr->sched_flags & SCHED_FLAG_KEEP_PARAMS))` (5.13+; in
+        // 5.3-5.12 `__setscheduler` returned early on the flag: "If params
+        // can't change scheduling class changes aren't allowed either"). The
+        // flag is for the uclamp-only update (`SCHED_FLAG_KEEP_ALL`), so
+        // `{policy = SCHED_FIFO, flags = KEEP_PARAMS}` answers 0 and the
+        // thread stays in its class. The permission check above still ran
+        // against the requested policy, as `user_check_sched_setscheduler`
+        // does on Linux.
+        if !plan.keep_params {
+            thread.set_sched(p, nice, rt);
+        }
         thread.set_sched_reset_on_fork(reset_on_fork);
         Ok(0)
     }
@@ -3127,9 +3127,9 @@ pub(crate) const SCHED_FLAG_RESET_ON_FORK: u64 = 0x01;
 /// `SCHED_FLAG_KEEP_POLICY`: keep the thread's policy, ignore `sched_policy`.
 pub(crate) const SCHED_FLAG_KEEP_POLICY: u64 = 0x08;
 /// `SCHED_FLAG_KEEP_PARAMS`: keep the thread's priority and nice, ignore
-/// `sched_priority` and `sched_nice`. The policy still changes: the flag only
-/// makes `sys_sched_setattr` copy the task's own parameters over the caller's
-/// (`get_params`) before the ordinary `sched_setattr` path runs.
+/// `sched_priority` and `sched_nice`, and keep its class with them:
+/// `__sched_setscheduler` skips `__setscheduler_params`, which is what writes
+/// the policy, under this flag.
 pub(crate) const SCHED_FLAG_KEEP_PARAMS: u64 = 0x10;
 /// `SCHED_FLAG_ALL`: every flag `sched_setattr` knows (`RESET_ON_FORK`,
 /// `RECLAIM`, `DL_OVERRUN`, `KEEP_POLICY`, `KEEP_PARAMS`, `UTIL_CLAMP_MIN`,
@@ -3145,9 +3145,9 @@ pub(crate) struct SchedAttrPlan {
     /// The policy to set, or `None` to keep the thread's own
     /// (`SCHED_FLAG_KEEP_POLICY`, `SETPARAM_POLICY`).
     pub policy: Option<u32>,
-    /// `SCHED_FLAG_KEEP_PARAMS`: validate, check permission against and store
-    /// the thread's own priority and nice instead of the caller's. The policy
-    /// is stored either way.
+    /// `SCHED_FLAG_KEEP_PARAMS`: validate and check permission against the
+    /// thread's own priority and nice instead of the caller's, and store
+    /// neither them nor the policy (only the reset-on-fork bit).
     pub keep_params: bool,
 }
 

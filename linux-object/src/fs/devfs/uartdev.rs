@@ -70,7 +70,31 @@ impl UartDev {
             Err(e) => Err(convert_error(e)),
         }
     }
+
+    /// `TCIFLUSH`: throw away everything received and not read yet --
+    /// tcflush(3)'s "data received but not read" -- which is the byte `poll`
+    /// peeked AND whatever is still waiting in the port. Dropping only the
+    /// peeked byte left the rest of a typed-ahead line (a password typed
+    /// before the prompt) for the next reader.
+    ///
+    /// Drained by `try_recv` until the port has nothing, at most
+    /// [`N_TTY_BUF_SIZE`] bytes: a line that keeps receiving faster than this
+    /// loop reads would otherwise hold the ioctl forever, and what arrives
+    /// after the flush is new input, which Linux keeps too.
+    fn discard_input(&self) {
+        *self.pending.lock() = None;
+        for _ in 0..N_TTY_BUF_SIZE {
+            match self.port.try_recv() {
+                Ok(Some(_)) => continue,
+                Ok(None) | Err(_) => break,
+            }
+        }
+    }
 }
+
+/// The size of the n_tty read buffer (`N_TTY_BUF_SIZE`): the most input a
+/// Linux line holds, and so the most a flush can have to throw away.
+const N_TTY_BUF_SIZE: usize = 4096;
 
 impl INode for UartDev {
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
@@ -184,16 +208,15 @@ impl INode for UartDev {
                 copy(UserOutPtr::<Termios2>::from(data).write(t.into()))?;
                 Ok(0)
             }
-            // A UART has no queue of its own to drain or discard, so the three
-            // forms differ only in what `TCSETSF` throws away: the byte `poll`
-            // peeked. Answering `ENOSYS` to these is what makes `stty` on a
+            // The three forms differ only in what `TCSETSF` throws away first:
+            // the input not read yet, as `TCIFLUSH` does ([`Self::discard_input`]). Answering `ENOSYS` to these is what makes `stty` on a
             // serial line fail, and with it every `getty` that sets the line up
             // before handing it to `login`.
             TCSETS | TCSETSW | TCSETSF => {
                 let t = copy(UserInPtr::<Termios>::from(data).read())?;
                 *self.termios.lock() = t;
                 if cmd as usize == TCSETSF {
-                    *self.pending.lock() = None;
+                    self.discard_input();
                 }
                 Ok(0)
             }
@@ -201,14 +224,14 @@ impl INode for UartDev {
                 let t2: Termios2 = copy(UserInPtr::<Termios2>::from(data).read())?;
                 *self.termios.lock() = t2.into();
                 if cmd as usize == TCSETSF2 {
-                    *self.pending.lock() = None;
+                    self.discard_input();
                 }
                 Ok(0)
             }
             TCFLSH => {
                 // TCIFLUSH (0) and TCIOFLUSH (2) take the input side.
                 if data != 1 {
-                    *self.pending.lock() = None;
+                    self.discard_input();
                 }
                 Ok(0)
             }
@@ -244,10 +267,12 @@ impl INode for UartDev {
     }
 }
 
-/// A copy to or from userspace that failed is `EINVAL` here, as it is on the
-/// console's own nodes.
+/// A copy to or from userspace that failed is `EFAULT`, a NULL pointer
+/// included: `tty_mode_ioctl` and `tiocgwinsz` answer a failed
+/// `copy_to_user`/`copy_from_user` with `-EFAULT`, and the console's own
+/// nodes do the same (`stdio::user_copy`).
 fn copy<T>(r: core::result::Result<T, kernel_hal::user::Error>) -> Result<T> {
-    r.map_err(|_| FsError::InvalidParam)
+    r.map_err(|_| FsError::BadAddress)
 }
 
 fn convert_error(e: DeviceError) -> FsError {
@@ -435,14 +460,29 @@ mod uart_dev_tests {
     }
 
     #[test]
-    fn flushing_the_input_side_drops_the_byte_poll_peeked() {
+    fn flushing_the_input_side_drops_everything_typed_ahead() {
         // The one thing a UART has to throw away: `poll` consumes a byte from
         // the receive register to answer, and `TCIFLUSH` means the program does
         // not want what was typed ahead -- a password prompt, usually.
+        //
+        // ALL of it: tcflush(3), TCIFLUSH "flushes data received but not
+        // read". The byte `poll` peeked is one of them; the rest of the line
+        // still waiting in the port is the others, and the next read handed
+        // them out ("yped-ahead").
         let d = dev(FakePort::new(b"typed-ahead", false, 0), 0);
         assert!(d.poll().unwrap().read);
         assert_eq!(d.io_control(TCFLSH as u32, 0), Ok(0));
         assert!(d.pending.lock().is_none(), "the peeked byte is gone");
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            d.read_at(0, &mut buf),
+            Ok(0),
+            "what was typed ahead reached the next reader"
+        );
+        // TCIOFLUSH takes the input side too.
+        let d = dev(FakePort::new(b"typed-ahead", false, 0), 0);
+        assert_eq!(d.io_control(TCFLSH as u32, 2), Ok(0));
+        assert_eq!(d.read_at(0, &mut buf), Ok(0));
         // TCOFLUSH is the other side, and leaves the input alone.
         let d = dev(FakePort::new(b"x", false, 0), 0);
         assert!(d.poll().unwrap().read);
@@ -496,10 +536,12 @@ mod uart_dev_tests {
     }
 
     #[test]
-    fn only_the_flushing_form_of_tcsets_drops_the_byte_poll_peeked() {
+    fn only_the_flushing_form_of_tcsets_drops_what_was_typed_ahead() {
         // The three forms differ in exactly one thing: `TCSETSF` discards what
         // was typed ahead. `getty` uses it before handing the line to `login`,
         // which is what keeps a password out of the shell that follows.
+        // Discards ALL of it, as TCIFLUSH does, not only the byte `poll`
+        // peeked: the rest of the line was still in the port.
         for (cmd, gone) in [(TCSETS, false), (TCSETSW, false), (TCSETSF, true)] {
             let d = dev(FakePort::new(b"typed-ahead", false, 0), 0);
             assert!(d.poll().unwrap().read);
@@ -508,12 +550,10 @@ mod uart_dev_tests {
                 d.io_control(cmd as u32, &t as *const Termios as usize),
                 Ok(0)
             );
-            assert_eq!(
-                d.pending.lock().is_none(),
-                gone,
-                "cmd {:#x} took the wrong side",
-                cmd
-            );
+            let mut buf = [0u8; 16];
+            let left = d.read_at(0, &mut buf).unwrap();
+            let expected = if gone { 0 } else { b"typed-ahead".len() };
+            assert_eq!(left, expected, "cmd {:#x} took the wrong side", cmd);
         }
     }
 
@@ -594,17 +634,16 @@ mod uart_dev_tests {
     }
 
     #[test]
-    fn an_ioctl_that_cannot_reach_the_callers_memory_is_invalid_not_unsupported() {
+    fn an_ioctl_that_cannot_reach_the_callers_memory_is_efault_not_unsupported() {
         // A null `struct termios *` is a caller bug, and `ENOSYS` in its place
         // says the line is not a terminal -- which is what `isatty(3)` reads,
-        // and a shell believes it.
+        // and a shell believes it. It is `EFAULT`, the failed `copy_to_user`
+        // / `copy_from_user` of `tty_mode_ioctl`, as on the console's nodes
+        // (`a_pointer_that_is_not_the_callers_is_efault`), not `EINVAL`.
         let d = dev(FakePort::new(&[], false, 0), 0);
-        assert_eq!(d.io_control(TCGETS as u32, 0), Err(FsError::InvalidParam));
-        assert_eq!(d.io_control(TCSETS as u32, 0), Err(FsError::InvalidParam));
-        assert_eq!(
-            d.io_control(TIOCGWINSZ as u32, 0),
-            Err(FsError::InvalidParam)
-        );
+        assert_eq!(d.io_control(TCGETS as u32, 0), Err(FsError::BadAddress));
+        assert_eq!(d.io_control(TCSETS as u32, 0), Err(FsError::BadAddress));
+        assert_eq!(d.io_control(TIOCGWINSZ as u32, 0), Err(FsError::BadAddress));
     }
 
     #[test]

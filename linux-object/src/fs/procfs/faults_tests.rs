@@ -29,7 +29,7 @@ fn field(line: &str, n: usize) -> i64 {
 
 #[test]
 fn minflt_is_the_group_s_on_the_process_and_the_task_s_on_a_thread() {
-    let proc = a_process(47_101);
+    let proc = a_process(47_911);
     let one = Thread::create_linux(&proc).unwrap();
     let other = Thread::create_linux(&proc).unwrap();
     for _ in 0..5 {
@@ -44,7 +44,7 @@ fn minflt_is_the_group_s_on_the_process_and_the_task_s_on_a_thread() {
 
 #[test]
 fn cminflt_is_the_reaped_children_s_on_every_file_of_the_group() {
-    let proc = a_process(47_102);
+    let proc = a_process(47_912);
     let thread = Thread::create_linux(&proc).unwrap();
     proc.linux().credit_children_cpu(ChildCpu {
         minor_faults: 1_027,

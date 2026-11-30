@@ -162,3 +162,67 @@ fn nor_does_a_blocked_one() {
     child.signal_set(Signal::USER_SIGNAL_0);
     assert_eq!(wait.recv_timeout(WATCHDOG), Ok(Some(())));
 }
+
+/// A fatal signal left on the process's shared set, not on the thread's own:
+/// what `send_to_process` does when it cannot take the thread's lock. On
+/// Linux `complete_signal()` had already made it a SIGKILL in the thread's
+/// own set, so `fatal_signal_pending()` sees it; looking at the thread's set
+/// alone missed it, and the vfork wait went on.
+///
+/// Built here the one deterministic way: blocked in the only thread when it
+/// is sent (so it lands on the shared set), then unblocked behind the
+/// sender's back, with no pull onto the thread.
+#[test]
+fn a_fatal_signal_on_the_shared_set_counts_as_much_as_one_on_the_thread() {
+    let (parent, thread, _child) = parent_and_child(48_313);
+    let term = Sigset::new(1 << (LinuxSignal::SIGTERM as u64 - 1));
+    thread.lock_linux().set_signal_mask(term);
+    send_signal_to_process(parent.id() as usize, LinuxSignal::SIGTERM).unwrap();
+    assert!(
+        parent
+            .linux()
+            .shared_pending()
+            .contains(LinuxSignal::SIGTERM),
+        "the premise: it is pending on the process, not the thread"
+    );
+    assert!(
+        !fatal_signal_pending(&thread),
+        "blocked, it is no death yet"
+    );
+
+    thread.lock_linux().set_signal_mask(Sigset::empty());
+
+    assert!(
+        fatal_signal_pending(&thread),
+        "an uncaught SIGTERM on the shared set left a killable wait running"
+    );
+}
+
+/// Init is the exception: `sig_task_ignored()` keeps every `SIG_DFL` signal
+/// away from a `SIGNAL_UNKILLABLE` task, so a SIGTERM to pid 1 is dropped and
+/// ends no killable wait of its. Asked of the rule rather than of a live
+/// pid 1, which only one test of the binary can own (`init_adoption_tests`).
+#[test]
+fn no_signal_left_to_its_default_is_a_death_for_init() {
+    use crate::signal::SIG_DFL;
+    for sig in [
+        LinuxSignal::SIGTERM,
+        LinuxSignal::SIGINT,
+        LinuxSignal::SIGKILL,
+    ] {
+        assert!(kills_when_pending(SIG_DFL, sig, false), "{:?}", sig);
+        assert!(
+            !kills_when_pending(SIG_DFL, sig, true),
+            "{:?} to init ended its vfork wait, and init then threw it away",
+            sig
+        );
+    }
+    assert!(
+        !kills_when_pending(0x1000, LinuxSignal::SIGTERM, false),
+        "caught"
+    );
+    assert!(
+        !kills_when_pending(SIG_DFL, LinuxSignal::SIGCHLD, false),
+        "ignored"
+    );
+}

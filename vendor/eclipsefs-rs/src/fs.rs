@@ -953,6 +953,16 @@ impl EclipseFS {
         }
     }
 
+    /// The size of device `devid` itself, in bytes: the most
+    /// [`resize`](Self::resize) can make it. `None` when there is no such
+    /// device (or it is missing), and on a v3 filesystem, which has none.
+    pub fn device_bytes(&self, devid: u32) -> Option<u64> {
+        match &self.driver {
+            Driver::V4(c) => c.device_bytes(devid),
+            Driver::V3(_) => None,
+        }
+    }
+
     /// `btrfs device usage`: every device of the filesystem.
     pub fn devices(&self) -> Vec<DeviceInfo> {
         match &self.driver {

@@ -516,7 +516,10 @@ fn stat_to_metadata(st: &eclipsefs::InodeStat) -> Metadata {
         dev: 0,
         inode: st.ino as usize,
         size: st.size as usize,
-        blk_size: 512,
+        // `st_blksize`, the filesystem's block (the "preferred block size
+        // for efficient filesystem I/O", stat(2)); `st_blocks` stays in the
+        // 512-byte units stat(2) fixes for it.
+        blk_size: eclipsefs::format::BLOCK_SIZE as usize,
         blocks: st.nbytes.div_ceil(512) as usize,
         atime: ts(st.atime),
         mtime: ts(st.mtime),
@@ -1153,13 +1156,18 @@ mod tests {
         assert_eq!(st.nbytes, 100, "a file that small is stored in its inode");
         assert_eq!(md.size, 100);
         assert!(md.blocks >= 1, "100 bytes occupy a block, not none");
-        assert_eq!(md.blocks as u64, st.nbytes.div_ceil(md.blk_size as u64));
+        assert_eq!(md.blocks as u64, st.nbytes.div_ceil(512));
 
         // A big one takes whole filesystem blocks, and that is where the
-        // unit the count is in shows: `blocks` is a number of `blk_size`
-        // bytes, and `linux-syscall` hands both to the program as they are
-        // (`st_blocks` and `st_blksize` in `file/stat.rs`), so a count in
-        // some other unit is a size wrong by a factor.
+        // unit the count is in shows. `linux-syscall` hands both numbers to
+        // the program as they are (`st_blocks` and `st_blksize` in
+        // `file/stat.rs`), and they are two different things: `st_blocks`
+        // is in 512-byte units whatever the filesystem (stat(2)), while
+        // `st_blksize` is the "preferred block size for efficient
+        // filesystem I/O" -- the filesystem's block, 4096 here, as btrfs
+        // reports its sectorsize. glibc's stdio sizes its buffers from
+        // `st_blksize` (`_IO_file_doallocate`), and so do cp and cat their
+        // reads: 512 made every one of them do eight times the syscalls.
         let big = root.create("big", FileType::File, 0o644).unwrap();
         let payload = [2u8; 10_000];
         assert_eq!(big.write_at(0, &payload).unwrap(), payload.len());
@@ -1167,13 +1175,12 @@ mod tests {
         let md = big.metadata().unwrap();
         assert_eq!(md.size, payload.len(), "the file's length, not its extents");
         assert!(st.nbytes >= payload.len() as u64, "{}", st.nbytes);
-        assert_eq!(md.blk_size, 512, "the unit POSIX counts st_blocks in");
+        assert_eq!(md.blk_size, 4096, "st_blksize is the filesystem's block");
         assert_eq!(
             md.blocks as u64,
-            st.nbytes.div_ceil(md.blk_size as u64),
-            "{} bytes in blocks of {}",
+            st.nbytes.div_ceil(512),
+            "{} bytes in the 512-byte units POSIX counts st_blocks in",
             st.nbytes,
-            md.blk_size
         );
 
         // setuid, setgid and the sticky bit sit above the nine permission
@@ -1596,21 +1603,31 @@ mod tests {
         // contract a program counts on is the same one: once it returns,
         // what was written is on the device, with no `sync` of the whole
         // filesystem and nothing else closing the mount down.
+        //
+        // So the disk is read the way a power cut leaves it: a copy of its
+        // bytes taken while the filesystem is still mounted. Dropping the
+        // filesystem, as this test used to before remounting, runs `CowFs`'s
+        // `Drop` -- a flush and a commit -- and every remount passed whether
+        // or not `sync_data` had done anything.
         let disk = formatted(8 * 1024 * 1024);
+        let fs = EclipseMountFs::open(&MountBackend::Block(disk.clone()), false).unwrap();
+        let f = fs
+            .root_inode()
+            .create("durable", FileType::File, 0o644)
+            .unwrap();
+        assert_eq!(f.write_at(0, b"this has to reach the disk").unwrap(), 26);
+        f.sync_data().unwrap();
+        let crashed = snapshot(&disk);
         {
-            let fs = EclipseMountFs::open(&MountBackend::Block(disk.clone()), false).unwrap();
-            let f = fs
+            let after = EclipseMountFs::open(&MountBackend::Block(crashed), false).unwrap();
+            let mut back = [0u8; 32];
+            let f = after
                 .root_inode()
-                .create("durable", FileType::File, 0o644)
-                .unwrap();
-            assert_eq!(f.write_at(0, b"this has to reach the disk").unwrap(), 26);
-            f.sync_data().unwrap();
+                .find("durable")
+                .expect("a file fdatasync'd before the crash is gone");
+            let n = f.read_at(0, &mut back).unwrap();
+            assert_eq!(&back[..n], b"this has to reach the disk");
         }
-        let fs = EclipseMountFs::open(&MountBackend::Block(disk), false).unwrap();
-        let mut back = [0u8; 32];
-        let f = fs.root_inode().find("durable").unwrap();
-        let n = f.read_at(0, &mut back).unwrap();
-        assert_eq!(&back[..n], b"this has to reach the disk");
         // And it has to DO it, not just answer `Ok`: a program that gets
         // `Ok` from `fdatasync` believes its bytes are on the device. The
         // filesystem puts them either in the fsync log or in a commit of
@@ -1629,5 +1646,37 @@ mod tests {
             before,
             after
         );
+    }
+
+    /// The copy of a disk's bytes a power cut would leave behind, as a disk
+    /// of its own: the mounted filesystem goes on owning the original, so
+    /// nothing its `Drop` does can reach this one.
+    fn snapshot(disk: &Arc<RamDisk>) -> Arc<RamDisk> {
+        Arc::new(RamDisk {
+            bytes: Mutex::new(disk.bytes.lock().clone()),
+        })
+    }
+
+    /// The control for the test above: the same write with no `sync_data`
+    /// is NOT on the device yet, so the crash copy there can fail. Were the
+    /// data on the device without a sync, the test above would prove
+    /// nothing about `sync_data`.
+    #[test]
+    fn a_write_that_was_never_synced_is_not_on_the_disk_yet() {
+        let disk = formatted(8 * 1024 * 1024);
+        let fs = EclipseMountFs::open(&MountBackend::Block(disk.clone()), false).unwrap();
+        let f = fs
+            .root_inode()
+            .create("volatile", FileType::File, 0o644)
+            .unwrap();
+        assert_eq!(f.write_at(0, b"this is only in memory").unwrap(), 22);
+        let crashed = snapshot(&disk);
+        let after = EclipseMountFs::open(&MountBackend::Block(crashed), false).unwrap();
+        assert!(
+            after.root_inode().find("volatile").is_err(),
+            "the copy the fsync test reads has the file without any sync, so \
+             that test cannot tell a sync from none"
+        );
+        drop(fs);
     }
 }

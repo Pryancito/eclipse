@@ -254,6 +254,7 @@ fn the_flag_bits_and_status_codes_are_the_ones_userspace_names() {
     assert_eq!(BTRFS_BALANCE_DATA, 0x1);
     assert_eq!(BTRFS_BALANCE_SYSTEM, 0x2);
     assert_eq!(BTRFS_BALANCE_METADATA, 0x4);
+    assert_eq!(BTRFS_BALANCE_FORCE, 0x8);
     assert_eq!(BTRFS_BALANCE_RESUME, 0x10);
     assert_eq!(BTRFS_BALANCE_ARGS_CONVERT, 0x100);
     assert_eq!(BTRFS_DEFRAG_RANGE_COMPRESS, 0x1);
@@ -1259,20 +1260,38 @@ fn resize_refuses_bad_sizes_devices_and_users() {
     let fs = mount(&disk);
     let ctx = Ctx::root();
     let fd = ctx.open(fs.root_inode(), OpenFlags::RDONLY);
-    for bad in ["", "big", "1:", "x:8m", "64m", "-64m"] {
+    // `btrfs_ioctl_resize`'s order and numbers: the devid is parsed and
+    // looked up first (0 is EINVAL, a devid nobody has ENODEV, before the
+    // size is even read), then the size (EINVAL when it does not parse or
+    // is 0, or when `-` takes more than the device has), an overflowing `+`
+    // is ERANGE, and a size past the end of the device is EFBIG.
+    for bad in ["", "big", "1:", "x:8m", "0:8m", "-64m", "1:0"] {
         assert_eq!(
             ctx.ioctl(fd, BTRFS_IOC_RESIZE, &mut vol_args(0, bad)),
             Err(LxError::EINVAL),
             "{bad}"
         );
     }
+    for gone in ["7:8m", "7:max", "7:big"] {
+        assert_eq!(
+            ctx.ioctl(fd, BTRFS_IOC_RESIZE, &mut vol_args(0, gone)),
+            Err(LxError::ENODEV),
+            "{gone}"
+        );
+    }
     assert_eq!(
-        ctx.ioctl(fd, BTRFS_IOC_RESIZE, &mut vol_args(0, "7:8m")),
-        Err(LxError::ENODEV)
+        ctx.ioctl(fd, BTRFS_IOC_RESIZE, &mut vol_args(0, "64m")),
+        Err(LxError::EFBIG),
+        "past the end of the device"
     );
     assert_eq!(
-        ctx.ioctl(fd, BTRFS_IOC_RESIZE, &mut vol_args(0, "7:max")),
-        Err(LxError::ENODEV)
+        ctx.ioctl(
+            fd,
+            BTRFS_IOC_RESIZE,
+            &mut vol_args(0, "+18446744073709551615")
+        ),
+        Err(LxError::ERANGE),
+        "a `+` past u64"
     );
     let user = Ctx::as_user(1000);
     let ufd = user.open(fs.root_inode(), OpenFlags::RDONLY);
@@ -1793,7 +1812,30 @@ fn devices_are_added_balanced_and_removed_by_ioctl() {
     for at in [16, 152] {
         put64(&mut bal, at + 56, BTRFS_AVAIL_ALLOC_BIT_SINGLE);
     }
+    // Back to single takes the metadata's second copy away, and `btrfs_balance`
+    // refuses that without `BTRFS_BALANCE_FORCE`: "balance: reduces metadata
+    // redundancy, use --force if you want this", EINVAL, nothing moved. One
+    // bad sector is then the end of the filesystem, so it is never silent.
+    assert_eq!(
+        ctx.ioctl(top, BTRFS_IOC_BALANCE_V2, &mut bal),
+        Err(LxError::EINVAL)
+    );
+    assert_eq!(
+        fs.inner.lock().profiles(),
+        (Profile::Raid1, Profile::Raid1),
+        "a refused balance converted something"
+    );
+    // `btrfs balance start -f`.
+    put64(
+        &mut bal,
+        0,
+        BTRFS_BALANCE_DATA | BTRFS_BALANCE_METADATA | BTRFS_BALANCE_FORCE,
+    );
     ctx.ioctl(top, BTRFS_IOC_BALANCE_V2, &mut bal).unwrap();
+    assert_eq!(
+        fs.inner.lock().profiles(),
+        (Profile::Single, Profile::Single)
+    );
     // Removed by path this time.
     ctx.ioctl(top, BTRFS_IOC_RM_DEV, &mut vol_args(0, "/dev/efs-extra"))
         .unwrap();
