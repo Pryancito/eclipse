@@ -38,6 +38,7 @@ mod mount;
 mod nvidia;
 mod pidfd;
 mod poll;
+mod seek;
 /// Shared with the i386 compat layer: `ppoll_time64` (414) passes the same
 /// `struct pollfd`, whose three fields are the same width in both ABIs.
 #[cfg(target_arch = "x86_64")]

@@ -1046,7 +1046,7 @@ impl Syscall<'_> {
             file.seek(SeekFrom::Start(pos))?;
             return Ok(pos as usize);
         }
-        let pos = seek_from(whence, offset)?;
+        let pos = super::seek::espipe_first(&file_like, whence, seek_from(whence, offset))?;
         info!("lseek: fd={:?}, pos={:?}", fd, pos);
 
         // Use the FileLike seek so it works on non-`File` fds too — notably the
@@ -3326,7 +3326,7 @@ async fn pcm_sleeping_ioctl(
         if file_like.flags().non_block() {
             return None;
         }
-        return Some(served.ioctl_waiting(request as u32, arg1).await);
+        return Some(served.ioctl_blocking(request as u32, arg1).await);
     }
     // And `SNDCTL_DSP_SYNC` on `/dev/dsp`, which waits out the queue.
     if DspDev::is_sync_ioctl(request as u32) {

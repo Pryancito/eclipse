@@ -39,6 +39,9 @@ mod link;
 /// files.
 #[cfg(target_arch = "x86_64")]
 pub mod nvctl;
+mod pcm_xfer;
+#[cfg(test)]
+mod pcm_xfer_tests;
 #[cfg(test)]
 mod tests;
 pub mod trips;
@@ -680,8 +683,7 @@ impl ServedOpen {
     /// [`ServedOpen::ioctl`], said to the server to be on an open that
     /// waits, or not ([`wire::IOCTL_WAITS`]).
     fn ioctl_as(&self, cmd: u32, arg: usize, waits: bool) -> LxResult<usize> {
-        let a = cmd as u64 | if waits { wire::IOCTL_WAITS } else { 0 };
-        let (into, out) = wire::ioctl_carries(cmd);
+        let (into, _) = wire::ioctl_carries(cmd);
         // An argument that is not memory to read goes over with nothing in
         // the slot: some commands say they carry an `int` in and take it by
         // value (evdev's `EVIOCGRAB`), and only the server knows which. It
@@ -693,6 +695,15 @@ impl ServedOpen {
         } else {
             Vec::new()
         };
+        self.ioctl_with(cmd, arg, waits, data)
+    }
+
+    /// [`ServedOpen::ioctl_as`] with `data` as what the command carries in,
+    /// in place of what is at `arg`: the rounds of a blocking
+    /// `WRITEI_FRAMES` ([`pcm_xfer`]) each say where they start.
+    fn ioctl_with(&self, cmd: u32, arg: usize, waits: bool, data: Vec<u8>) -> LxResult<usize> {
+        let a = cmd as u64 | if waits { wire::IOCTL_WAITS } else { 0 };
+        let (_, out) = wire::ioctl_carries(cmd);
         // The caller's memory, which the server may reach while it answers
         // ([`asker_of`]): what NVIDIA's commands hold is pointers to more.
         let asker = current_vmar();

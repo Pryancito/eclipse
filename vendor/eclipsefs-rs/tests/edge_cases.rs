@@ -125,6 +125,32 @@ fn read_only_mount_reads_everything() {
     assert_eq!(read_all(&mut ro, f), pattern(10_000, 1));
 }
 
+#[test]
+fn read_only_mount_refuses_changes_with_read_only() {
+    // `EROFS`, which is what Linux answers for a change to a read-only
+    // mount (`mnt_want_write`). As `Unsupported` it reached the kernel as
+    // `ENOSYS` ("Function not implemented") and FUSE as `EOPNOTSUPP`.
+    let (disk, mut fs) = fresh(8 * MIB);
+    let root = fs.root_ino();
+    let f = fs.create(root, "f", FileKind::Regular, 0o644, 0).unwrap();
+    write_all(&mut fs, f, 0, &pattern(100, 1));
+    fs.sync().unwrap();
+    drop(fs);
+
+    let mut ro = EclipseFS::mount(disk, true).unwrap();
+    assert_eq!(
+        ro.create(root, "g", FileKind::Regular, 0o644, 0).err(),
+        Some(Error::ReadOnly)
+    );
+    assert_eq!(ro.truncate(f, 0).err(), Some(Error::ReadOnly));
+    assert_eq!(ro.write(f, 0, b"x").err(), Some(Error::ReadOnly));
+    assert_eq!(ro.unlink(root, "f").err(), Some(Error::ReadOnly));
+    assert_eq!(
+        ro.set_subvolume_read_only(0, true).err(),
+        Some(Error::ReadOnly)
+    );
+}
+
 // --- type checks on data operations ----------------------------------------
 
 #[test]

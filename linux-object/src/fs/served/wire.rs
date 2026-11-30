@@ -278,10 +278,18 @@ fn is_kind(mode: u32) -> bool {
 
 /// The `count` records in `data`, appended to `into`. `None` when they are
 /// not what a server may send: a record that runs past the data, a size
-/// past [`MAX_FILE`], a name that is empty, has a `/` or a NUL in it, is
-/// `.` or `..`, or is not text. A name like those would be a way out of the
-/// directory, or of the mount. With `posix` the records are the longer ones
-/// of [`RECORD_HEAD_POSIX`], and a mode that is no kind of file is refused.
+/// past [`MAX_FILE`], a name that is empty, has a `/` or a NUL in it, or is
+/// `.` or `..`. A name like those would be a way out of the directory, or
+/// of the mount. With `posix` the records are the longer ones of
+/// [`RECORD_HEAD_POSIX`], and a mode that is no kind of file is refused.
+///
+/// A name that is not UTF-8 is left out, with a warning, and the rest are
+/// kept. On Linux a name is bytes and lists as it is; here the VFS names
+/// files with `str`, and nothing maps such a name back to its bytes when it
+/// is looked up, so shown under any spelling it would be a name nobody can
+/// open (and a lossy one could be another file's). Refusing the whole
+/// answer, as this did, turned one stray Latin-1 name from an old tarball
+/// or an NFS export into `EIO` for every file in its directory.
 pub fn records(data: &[u8], count: usize, into: &mut Vec<Entry>, posix: bool) -> Option<()> {
     let head_len = if posix {
         RECORD_HEAD_POSIX
@@ -309,14 +317,28 @@ pub fn records(data: &[u8], count: usize, into: &mut Vec<Entry>, posix: bool) ->
         }
         let name = data.get(at + head_len..at + head_len + name_len)?;
         data.get(at..at + rec_len)?;
-        let name = core::str::from_utf8(name).ok()?;
-        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
+        // Judged as bytes first: what leads out of the directory is refused
+        // whether or not the rest of the name is text.
+        if name.is_empty()
+            || name == b"."
+            || name == b".."
+            || name.contains(&b'/')
+            || name.contains(&0)
+        {
             return None;
         }
         let size = i64_at(8) as u64;
         if size > MAX_FILE {
             return None;
         }
+        let Ok(name) = core::str::from_utf8(name) else {
+            warn!(
+                "served: a listed name that is not UTF-8 is left out: {:x?}",
+                name
+            );
+            at += rec_len;
+            continue;
+        };
         let is_dir = mode & MODE_KIND == MODE_DIR;
         let (mode, uid, gid, nlink, rdev) = if posix {
             let nlink = u32_at(48).max(1);
@@ -433,7 +455,15 @@ mod tests {
 
     #[test]
     fn a_name_that_leads_out_of_the_directory_is_refused() {
-        for name in [&b".."[..], b".", b"", b"a/b", b"a\0b", b"\xff\xfe"] {
+        for name in [
+            &b".."[..],
+            b".",
+            b"",
+            b"a/b",
+            b"a\0b",
+            b"\xff/..",
+            b"\xff\0",
+        ] {
             let data = record(name, 0o100644, 1);
             assert!(
                 records(&data, 1, &mut Vec::new(), false).is_none(),
@@ -441,6 +471,30 @@ mod tests {
                 name
             );
         }
+    }
+
+    /// A name that is not UTF-8 (a Latin-1 `café` from an old tarball, an
+    /// NFS export) is left out of the listing, and the rest of the directory
+    /// is listed. It used to refuse the whole answer, which the mount turns
+    /// into `EIO` for the directory: one stray name hid every file next to
+    /// it. Left out rather than shown under another spelling, because the
+    /// VFS names files with `str` and nothing yet maps such a name back to
+    /// its bytes for a lookup, so a name shown would be one nobody could
+    /// open, and a lossy one could even be the name of another file.
+    #[test]
+    fn a_name_that_is_not_text_is_left_out_and_the_rest_is_listed() {
+        let mut data = record(b"notes.txt", 0o100644, 1);
+        data.extend(record(b"caf\xe9", 0o100644, 2));
+        data.extend(record(b"photos", MODE_DIR | 0o755, 0));
+        let mut entries = Vec::new();
+        assert!(records(&data, 3, &mut entries, false).is_some());
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["notes.txt", "photos"]);
+        // Alone, it is an empty listing, not a refusal.
+        let data = record(b"\xff\xfe", 0o100644, 1);
+        let mut entries = Vec::new();
+        assert!(records(&data, 1, &mut entries, false).is_some());
+        assert!(entries.is_empty());
     }
 
     #[test]

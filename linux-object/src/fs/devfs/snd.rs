@@ -2825,6 +2825,42 @@ pub(crate) fn note_served_hw_params(name: &str, params: &[u8]) {
     if let Some(ns) = hw_params_period_ns(params) {
         SERVED_PERIOD_NS[card].store(ns, core::sync::atomic::Ordering::Relaxed);
     }
+    // Every HW_PARAMS says it again, or forgets it: a frame size not known
+    // is one round per write (`served::pcm_xfer`), never a wrong stride.
+    let bytes = hw_params_frame_bytes(params).unwrap_or(0);
+    SERVED_FRAME_BYTES[card].store(bytes, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// The bytes of one frame of each served card's stream, as its last
+/// HW_PARAMS fixed them (0: not known). What a blocking `WRITEI_FRAMES`
+/// steps through the program's samples by, round after round
+/// (`served::pcm_xfer`).
+pub(crate) static SERVED_FRAME_BYTES: [core::sync::atomic::AtomicU32; SERVED_TIMER_CARDS] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; SERVED_TIMER_CARDS];
+
+/// The frame size of served node `name`'s stream, in bytes, once a
+/// HW_PARAMS has fixed it.
+pub(crate) fn served_frame_bytes(name: &str) -> Option<usize> {
+    let card = served_pcm_card(name)?;
+    match SERVED_FRAME_BYTES[card].load(core::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        n => Some(n as usize),
+    }
+}
+
+/// The frame size a refined `snd_pcm_hw_params` fixes, in bytes: its
+/// FRAME_BITS interval, when that is a single value of whole bytes (as
+/// Linux's `snd_pcm_hw_params_choose` leaves it). Anything else is not
+/// known.
+fn hw_params_frame_bytes(params: &[u8]) -> Option<u32> {
+    const INTERVALS: usize = core::mem::offset_of!(SndPcmHwParams, intervals);
+    const IV: usize = core::mem::size_of::<SndInterval>();
+    let at = INTERVALS + (PAR_FRAME_BITS - 8) * IV;
+    let b = params.get(at..at + 8)?;
+    let min = u32::from_ne_bytes([b[0], b[1], b[2], b[3]]);
+    let max = u32::from_ne_bytes([b[4], b[5], b[6], b[7]]);
+    // 8 .. 1024 bits: one 8-bit channel up to 32 channels of 32 bits.
+    (min == max && min % 8 == 0 && (8..=1024).contains(&min)).then_some(min / 8)
 }
 
 /// `snd/pcmC<card>D0p` -> `card`, for the cards a timer can be served for.

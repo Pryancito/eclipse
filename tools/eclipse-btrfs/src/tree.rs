@@ -284,6 +284,7 @@ mod btrfs_tree {
             E::IsDir => libc::EISDIR,
             E::NotEmpty => libc::ENOTEMPTY,
             E::NoSpace => libc::ENOSPC,
+            E::ReadOnly => libc::EROFS,
         }
     }
 

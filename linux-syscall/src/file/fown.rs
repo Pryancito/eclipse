@@ -1,21 +1,32 @@
-//! `F_SETOWN` / `F_GETOWN`: who an open file description says is its owner.
+//! `F_SETOWN` / `F_GETOWN` / `F_SETOWN_EX` / `F_GETOWN_EX` / `F_SETSIG` /
+//! `F_GETSIG`: who an open file description says is its owner, and which
+//! signal it says to send them.
 //!
-//! Linux keeps the owner in `struct file` (`f_owner`): it is per open file
-//! description, so a `fork` or a `dup` shares it. The owner is who `SIGIO`
-//! and `SIGURG` go to when `O_ASYNC` is on. Eclipse sends neither yet, so
-//! this keeps the owner and gives it back, which is what a program that
-//! sets one and never relies on the signal needs.
+//! Linux keeps both in `struct file` (`f_owner`): they are per open file
+//! description, so a `fork` or a `dup` shares them. The owner is who `SIGIO`
+//! and `SIGURG` go to when `O_ASYNC` is on, and the signal is what is sent
+//! in place of `SIGIO` when it is not 0. Eclipse sends neither yet, so this
+//! keeps the owner and the signal and gives them back, which is what a
+//! program that sets them and never relies on the signal needs.
 //!
 //! nginx is one: its master gives each worker a channel (a socketpair)
 //! and does `FIOASYNC` and then `F_SETOWN` on it, and a failed `F_SETOWN`
 //! is an `alert` that closes the channel and gives up on the worker. Before
 //! this the command was `EINVAL`, and nginx started with no worker at all.
 //!
+//! The `_EX` pair matters for every glibc program: glibc implements
+//! `fcntl(fd, F_GETOWN)` by sending `F_GETOWN_EX` and turning the answer
+//! back into a number (`sysdeps/unix/sysv/linux/fcntl_nocancel.c`,
+//! `__fcntl64_nocancel_adjusted`), with no fallback, so while `F_GETOWN_EX`
+//! was `EINVAL` so was every glibc `F_GETOWN`. musl sends it first too and
+//! falls back to `F_GETOWN` on `EINVAL`.
+//!
 //! The table holds a weak reference to each description, so it keeps no
-//! file open; a description that is gone is pruned on the next `F_SETOWN`.
+//! file open; a description that is gone is pruned on the next set.
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use kernel_hal::user::{UserInPtr, UserOutPtr};
 use linux_object::error::{LxError, LxResult};
 use linux_object::fs::FileLike;
 use lock::Mutex;
@@ -24,25 +35,119 @@ use lock::Mutex;
 pub(super) const F_SETOWN: usize = 8;
 /// `F_GETOWN`.
 pub(super) const F_GETOWN: usize = 9;
+/// `F_SETSIG`.
+const F_SETSIG: usize = 10;
+/// `F_GETSIG`.
+const F_GETSIG: usize = 11;
+/// `F_SETOWN_EX`.
+const F_SETOWN_EX: usize = 15;
+/// `F_GETOWN_EX`.
+const F_GETOWN_EX: usize = 16;
 
-/// `fcntl`'s owner commands: `None` when `cmd` is neither, so the caller
-/// goes on with its own.
-pub(super) fn fcntl(file: &Arc<dyn FileLike>, cmd: usize, arg: usize) -> Option<LxResult<usize>> {
-    match cmd {
-        F_GETOWN => Some(Ok(owner(file) as isize as usize)),
-        F_SETOWN => Some(
-            set_owner(file, arg as i32, |id| {
-                linux_object::process::find_task(id).is_some()
-                    || linux_object::process::find_thread(id).is_some()
-            })
-            .map(|_| 0),
-        ),
-        _ => None,
+/// `_NSIG`: `valid_signal` takes 0 up to this, both included.
+const NSIG: usize = 64;
+
+/// `struct f_owner_ex` (`<fcntl.h>`): `{ int type; pid_t pid; }`.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+struct FOwnerEx {
+    kind: i32,
+    pid: i32,
+}
+
+/// What kind of id an owner is: `F_OWNER_TID` (0), `F_OWNER_PID` (1) or
+/// `F_OWNER_PGRP` (2), which Linux keeps as `PIDTYPE_PID`, `PIDTYPE_TGID`
+/// and `PIDTYPE_PGID`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Tid,
+    Pid,
+    Pgrp,
+}
+
+impl Kind {
+    fn from_ex(kind: i32) -> Option<Self> {
+        match kind {
+            0 => Some(Kind::Tid),
+            1 => Some(Kind::Pid),
+            2 => Some(Kind::Pgrp),
+            _ => None,
+        }
+    }
+
+    fn to_ex(self) -> i32 {
+        match self {
+            Kind::Tid => 0,
+            Kind::Pid => 1,
+            Kind::Pgrp => 2,
+        }
     }
 }
 
-/// The owners set, by description: a pid, or minus a process group.
-static OWNERS: Mutex<Vec<(Weak<dyn FileLike>, i32)>> = Mutex::new(Vec::new());
+/// One description's `f_owner`. A description nobody set anything on has
+/// no entry and reads as `{Tid, 0, 0}`: Linux's `fown_struct` starts zeroed,
+/// and a zero `pid_type` is `PIDTYPE_PID`, which `f_getown_ex` reports as
+/// `F_OWNER_TID`.
+#[derive(Debug, Clone, Copy)]
+struct Fown {
+    kind: Kind,
+    /// The pid, tid or group; 0 for nobody.
+    id: i32,
+    /// `F_SETSIG`'s signal; 0 for plain `SIGIO`.
+    signum: u8,
+}
+
+const NOBODY: Fown = Fown {
+    kind: Kind::Tid,
+    id: 0,
+    signum: 0,
+};
+
+/// `fcntl`'s owner and signal commands: `None` when `cmd` is none of them,
+/// so the caller goes on with its own.
+pub(super) fn fcntl(file: &Arc<dyn FileLike>, cmd: usize, arg: usize) -> Option<LxResult<usize>> {
+    let exists = |id: u64| {
+        linux_object::process::find_task(id).is_some()
+            || linux_object::process::find_thread(id).is_some()
+    };
+    Some(match cmd {
+        F_GETOWN => Ok(owner(file) as isize as usize),
+        F_SETOWN => set_owner(file, arg as i32, exists).map(|_| 0),
+        F_GETOWN_EX => {
+            // `f_getown_ex`: the kind and the id, the id never negative.
+            let fown = get(file);
+            let ex = FOwnerEx {
+                kind: fown.kind.to_ex(),
+                pid: fown.id,
+            };
+            UserOutPtr::<FOwnerEx>::from(arg)
+                .write(ex)
+                .map(|_| 0)
+                .map_err(Into::into)
+        }
+        F_SETOWN_EX => UserInPtr::<FOwnerEx>::from(arg)
+            .read()
+            .map_err(Into::into)
+            .and_then(|ex| set_owner_ex(file, ex, exists))
+            .map(|_| 0),
+        F_GETSIG => Ok(get(file).signum as usize),
+        // `valid_signal(argi)`: the argument is taken as an int, so a
+        // negative one is a huge unsigned number and refused with the rest.
+        F_SETSIG => {
+            let signum = arg as i32 as isize as usize;
+            if signum > NSIG {
+                Err(LxError::EINVAL)
+            } else {
+                update(file, |fown| fown.signum = signum as u8);
+                Ok(0)
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// The owners and signals set, by description.
+static OWNERS: Mutex<Vec<(Weak<dyn FileLike>, Fown)>> = Mutex::new(Vec::new());
 
 fn same(entry: &Weak<dyn FileLike>, file: &Arc<dyn FileLike>) -> bool {
     // Only the data pointer: two `dyn` pointers to one object can carry
@@ -50,13 +155,38 @@ fn same(entry: &Weak<dyn FileLike>, file: &Arc<dyn FileLike>) -> bool {
     core::ptr::addr_eq(entry.as_ptr(), Arc::as_ptr(file))
 }
 
-/// The owner `file` was given, 0 for none (`F_GETOWN`).
-pub(super) fn owner(file: &Arc<dyn FileLike>) -> i32 {
+fn get(file: &Arc<dyn FileLike>) -> Fown {
     OWNERS
         .lock()
         .iter()
         .find(|(entry, _)| entry.strong_count() > 0 && same(entry, file))
-        .map_or(0, |&(_, who)| who)
+        .map_or(NOBODY, |&(_, fown)| fown)
+}
+
+/// Changes `file`'s entry with `change`, making one if there is none, and
+/// prunes every entry whose description is gone. An entry back to its
+/// zero state is dropped, since no entry reads the same.
+fn update(file: &Arc<dyn FileLike>, change: impl FnOnce(&mut Fown)) {
+    let mut owners = OWNERS.lock();
+    let mut fown = owners
+        .iter()
+        .find(|(entry, _)| entry.strong_count() > 0 && same(entry, file))
+        .map_or(NOBODY, |&(_, fown)| fown);
+    change(&mut fown);
+    owners.retain(|(entry, _)| entry.strong_count() > 0 && !same(entry, file));
+    if fown.id != 0 || fown.signum != 0 || fown.kind != Kind::Tid {
+        owners.push((Arc::downgrade(file), fown));
+    }
+}
+
+/// The owner `file` was given, 0 for none (`F_GETOWN`): `f_getown`
+/// answers minus the id for a group and the id itself otherwise.
+pub(super) fn owner(file: &Arc<dyn FileLike>) -> i32 {
+    let fown = get(file);
+    match fown.kind {
+        Kind::Pgrp => -fown.id,
+        _ => fown.id,
+    }
 }
 
 /// Gives `file` the owner `who` (`F_SETOWN`): a pid when positive, a
@@ -74,10 +204,34 @@ pub(super) fn set_owner(
     if who != 0 && !exists(who.unsigned_abs() as u64) {
         return Err(LxError::ESRCH);
     }
-    let mut owners = OWNERS.lock();
-    owners.retain(|(entry, _)| entry.strong_count() > 0 && !same(entry, file));
-    if who != 0 {
-        owners.push((Arc::downgrade(file), who));
-    }
+    // `f_setown`: `PIDTYPE_TGID`, or `PIDTYPE_PGID` for a negative number.
+    let kind = if who < 0 { Kind::Pgrp } else { Kind::Pid };
+    update(file, |fown| {
+        fown.kind = kind;
+        fown.id = who.abs();
+    });
     Ok(())
 }
+
+/// `f_setown_ex`: a type that is not one of the three is `EINVAL`, an id
+/// that names nobody is `ESRCH`, and an id of 0 clears the owner but keeps
+/// the type, as `__f_setown` with a NULL pid does.
+fn set_owner_ex(
+    file: &Arc<dyn FileLike>,
+    ex: FOwnerEx,
+    exists: impl Fn(u64) -> bool,
+) -> LxResult<()> {
+    let kind = Kind::from_ex(ex.kind).ok_or(LxError::EINVAL)?;
+    // `find_vpid` of a negative number finds nothing.
+    if ex.pid != 0 && (ex.pid < 0 || !exists(ex.pid as u64)) {
+        return Err(LxError::ESRCH);
+    }
+    update(file, |fown| {
+        fown.kind = kind;
+        fown.id = ex.pid;
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

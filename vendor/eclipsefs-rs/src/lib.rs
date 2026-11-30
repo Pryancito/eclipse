@@ -124,7 +124,9 @@ pub enum Error {
     /// give up.
     CrossDevice,
     /// A change to a read-only subvolume (`EROFS`, as btrfs answers for a
-    /// root with `BTRFS_ROOT_SUBVOL_RDONLY` set: `btrfs_root_readonly`).
+    /// root with `BTRFS_ROOT_SUBVOL_RDONLY` set: `btrfs_root_readonly`), or
+    /// to a filesystem mounted read-only (`EROFS`, as `mnt_want_write`
+    /// answers). As `Unsupported` the second reached the kernel as `ENOSYS`.
     ReadOnly,
 }
 

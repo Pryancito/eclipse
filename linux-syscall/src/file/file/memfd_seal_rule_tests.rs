@@ -13,7 +13,9 @@
 use super::*;
 use crate::on_a_thread::on_a_thread;
 use alloc::boxed::Box;
-use linux_object::fs::{File, OpenFlags, F_SEAL_EXEC, F_SEAL_GROW, F_SEAL_WRITE};
+use linux_object::fs::{
+    File, OpenFlags, F_SEAL_EXEC, F_SEAL_FUTURE_WRITE, F_SEAL_GROW, F_SEAL_WRITE,
+};
 use linux_object::process::LinuxProcess;
 use rcore_fs_ramfs::RamFS;
 use zircon_object::task::{Process, ROOT_JOB};
@@ -176,6 +178,65 @@ fn f_seal_exec_is_taken_and_freezes_only_the_execute_bits() {
                 Ok(0),
                 "a change that keeps the execute bits was refused"
             );
+        })
+    });
+}
+
+/// `PROT_READ | PROT_WRITE`, `PROT_READ`, `MAP_SHARED`, `MAP_PRIVATE`.
+const RW: usize = 0x3;
+const R: usize = 0x1;
+const MAP_SHARED: usize = 0x1;
+const MAP_PRIVATE: usize = 0x2;
+
+/// A write-sealed memfd may not be mapped shared and writable, and a
+/// shared mapping of it may never become writable.
+///
+/// `shmem_mmap` -> `seal_check_write` (include/linux/mm.h, mm/memfd.c):
+/// with `F_SEAL_WRITE` or `F_SEAL_FUTURE_WRITE` set, a `VM_SHARED |
+/// VM_WRITE` mapping is `EPERM`, and a shared read-only one loses
+/// `VM_MAYWRITE`, so `mprotect(PROT_WRITE)` on it is `EACCES`. A private
+/// mapping is a copy and stays writable. Without this the sealed buffer a
+/// receiver (journald, sd-bus, a browser's IPC) trusts not to change could
+/// be mapped writable after the seal and changed under it.
+#[test]
+fn a_write_sealed_memfd_cannot_be_mapped_shared_and_writable() {
+    for (pid, seal) in [(45_735, F_SEAL_WRITE), (45_736, F_SEAL_FUTURE_WRITE)] {
+        let proc = a_process(pid, "seal-mmap");
+        on_a_thread(&proc, move |sys| {
+            Box::pin(async move {
+                let fd = a_memfd_of(sys, 4096).await;
+                assert_eq!(sys.sys_fcntl(fd, F_ADD_SEALS, seal as usize).await, Ok(0));
+                assert_eq!(
+                    sys.sys_mmap(0, 4096, RW, MAP_SHARED, fd, 0).await,
+                    Err(LxError::EPERM),
+                    "a shared writable mapping of a sealed memfd ({:#x})",
+                    seal
+                );
+                let shared = sys.sys_mmap(0, 4096, R, MAP_SHARED, fd, 0).await;
+                let shared = shared.expect("a shared read-only mapping is allowed");
+                assert_eq!(
+                    sys.sys_mprotect(shared, 4096, RW),
+                    Err(LxError::EACCES),
+                    "a shared read-only mapping of a sealed memfd became writable"
+                );
+                let private = sys.sys_mmap(0, 4096, RW, MAP_PRIVATE, fd, 0).await;
+                assert!(private.is_ok(), "a private copy is writable: {:?}", private);
+            })
+        });
+    }
+}
+
+/// The control: before any write seal, the same mappings and the same
+/// mprotect are all allowed.
+#[test]
+fn an_unsealed_memfd_maps_shared_and_writable() {
+    let proc = a_process(45_737, "seal-mmap-none");
+    on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            let fd = a_memfd_of(sys, 4096).await;
+            assert!(sys.sys_mmap(0, 4096, RW, MAP_SHARED, fd, 0).await.is_ok());
+            let shared = sys.sys_mmap(0, 4096, R, MAP_SHARED, fd, 0).await.unwrap();
+            assert_eq!(sys.sys_mprotect(shared, 4096, RW), Ok(0));
         })
     });
 }

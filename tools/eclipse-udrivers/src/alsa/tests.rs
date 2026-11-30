@@ -235,7 +235,9 @@ fn a_write_starts_the_stream_at_the_start_threshold_and_the_pointers_follow_it()
 
 #[test]
 fn a_full_buffer_takes_some_from_one_that_does_not_wait_and_all_or_none_from_one_that_does() {
+    // As with `ualsa.full_write=off`: one round, all or nothing.
     let mut c = Card::new();
+    c.pcm.wake_at_avail_min = false;
     c.setup(|p| {
         pin(p, IV_PERIOD_SIZE, 1024);
         pin(p, IV_PERIODS, 4);
@@ -256,6 +258,66 @@ fn a_full_buffer_takes_some_from_one_that_does_not_wait_and_all_or_none_from_one
     c.bare(0x43).unwrap();
     c.bare(0x40).unwrap();
     assert_eq!(c.writei(10_000, 1, true), Ok(4096));
+}
+
+#[test]
+fn waiting_write_is_ready_at_avail_min_not_full_buffer() {
+    let mut c = Card::new();
+    c.setup(|p| {
+        pin(p, IV_PERIOD_SIZE, 1024);
+        pin(p, IV_PERIODS, 8);
+    });
+    assert_eq!(c.pcm.buffer_size, 8192);
+    assert_eq!(c.pcm.avail_min, 1024);
+    // A writer of whole buffers: the first goes in whole.
+    assert_eq!(c.writei(8192, 1, true), Ok(8192));
+    assert_eq!(c.writei(8192, 1, true), Err(EAGAIN));
+    // Linux's `wait_for_avail` wakes it at `min(size, avail_min)`.
+    assert_eq!(c.pcm.wants, Some(1024));
+    c.play_to(LEAD + 1000 * 4);
+    assert_eq!(c.pcm.wants, Some(1024), "not yet");
+    c.play_to(LEAD + 2000 * 4);
+    assert_eq!(c.pcm.wants, None, "told: the kernel asks again");
+    // 2000 free: it takes them, and the kernel asks again for the rest.
+    assert_eq!(c.writei(8192, 1, true), Ok(2000));
+    // What is left of a write shorter than `avail_min` is all it waits for.
+    assert_eq!(c.writei(500, 1, true), Err(EAGAIN));
+    assert_eq!(c.pcm.wants, Some(500));
+}
+
+#[test]
+fn an_avail_min_past_the_buffer_waits_for_a_buffer_at_most() {
+    let mut c = Card::new();
+    c.setup(|p| {
+        pin(p, IV_PERIOD_SIZE, 1024);
+        pin(p, IV_PERIODS, 4);
+    });
+    c.pcm.avail_min = 1 << 20;
+    assert_eq!(c.writei(10_000, 1, true), Ok(4096));
+    assert_eq!(c.writei(10_000, 1, true), Err(EAGAIN));
+    assert_eq!(c.pcm.wants, Some(4096));
+}
+
+#[test]
+fn the_boot_line_turns_the_full_write_off_and_only_off() {
+    assert!(full_write(""));
+    assert!(full_write("LOG=error:ROOT=/dev/sda2\n"));
+    assert!(full_write("ualsa.full_write=on"));
+    assert!(full_write("ualsa.full_write"));
+    assert!(full_write("ualsa.full_write=banana"));
+    assert!(!full_write("LOG=error:ualsa.full_write=off:TERM=xterm\n"));
+    assert!(!full_write("ualsa.full_write=0"));
+    assert!(!full_write("ualsa.full_write=OFF ROOT=/dev/sda2"));
+    // The first of a key counts, as the kernel reads it.
+    assert!(full_write("ualsa.full_write=1:ualsa.full_write=0"));
+    // Another key that merely contains it is not it.
+    assert!(full_write("xualsa.full_write=0"));
+    // And a fresh open keeps what the boot said.
+    let mut c = Card::new();
+    c.pcm.wake_at_avail_min = false;
+    c.pcm.release(&mut c.s, 1);
+    c.pcm.open(&mut c.s).unwrap();
+    assert!(!c.pcm.wake_at_avail_min);
 }
 
 #[test]

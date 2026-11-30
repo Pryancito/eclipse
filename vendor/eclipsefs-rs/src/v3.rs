@@ -515,7 +515,7 @@ impl EclipseFsV3 {
     /// Start of every mutating call.
     fn writable(&mut self) -> Result<()> {
         if self.read_only {
-            return Err(Error::Unsupported("read-only filesystem"));
+            return Err(Error::ReadOnly);
         }
         // Space freed by the open transaction is not reusable until it
         // commits; commit early when that space is what is missing.

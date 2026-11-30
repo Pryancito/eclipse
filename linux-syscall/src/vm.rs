@@ -538,6 +538,22 @@ impl Syscall<'_> {
             } else {
                 (ceiling, prot)
             };
+            // `seal_check_write` (mm/memfd.c, from `shmem_mmap`): a memfd
+            // sealed against writes cannot be mapped shared and writable
+            // (`EPERM`), and a shared mapping of it loses `VM_MAYWRITE`, so
+            // `mprotect` cannot make it writable later (`EACCES`). Without
+            // this a sealed buffer a receiver trusts could change under it.
+            let write_sealed = shared
+                && file_like
+                    .downcast_ref::<linux_object::fs::File>()
+                    .is_some_and(|f| !linux_object::fs::memfd_write_allowed(&f.inode()));
+            if write_sealed && want_write {
+                return Err(LxError::EPERM);
+            }
+            let ceiling = match write_sealed {
+                true => ceiling - MMUFlags::WRITE,
+                false => ceiling,
+            };
             // A Zircon VMO held by an fd (`HandleFd`): its handle's rights
             // are the ceiling, and a `prot` past them is `EACCES`, as for a
             // read-only file mapped shared and writable.

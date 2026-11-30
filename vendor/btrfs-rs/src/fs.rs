@@ -249,7 +249,7 @@ impl Btrfs {
 
     fn writable(&self) -> Result<()> {
         if self.read_only {
-            return Err(Error::Unsupported("read-only filesystem"));
+            return Err(Error::ReadOnly);
         }
         let unknown_ro = self.vol.sb.compat_ro_flags()
             & !(COMPAT_RO_FREE_SPACE_TREE | COMPAT_RO_FREE_SPACE_TREE_VALID);
@@ -2859,5 +2859,30 @@ mod inline_tests {
 
         fs.sync().unwrap();
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+// A change to a read-only mount is `EROFS`, as Linux answers it
+// (`mnt_want_write`, `btrfs_root_readonly`). As `Unsupported` it reached the
+// kernel as `ENOSYS` ("Function not implemented") and the btrfs server as
+// `EOPNOTSUPP`.
+#[cfg(all(test, feature = "std"))]
+mod read_only_tests {
+    use super::compressed_tests::{open_dev, opts, tmpfile};
+    use super::*;
+    use crate::mkfs;
+
+    #[test]
+    fn a_change_to_a_read_only_mount_is_read_only() {
+        let path = tmpfile("read-only", 24 * 1024 * 1024);
+        let dev = open_dev(&path);
+        mkfs::format(&*dev, &opts()).unwrap();
+        drop(dev);
+        let mut fs = Btrfs::mount(open_dev(&path), true).unwrap();
+        let root = fs.root_ino();
+        assert_eq!(
+            fs.create(root, "x", FileKind::Regular, 0o644, 0).err(),
+            Some(Error::ReadOnly)
+        );
     }
 }

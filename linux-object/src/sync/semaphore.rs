@@ -41,6 +41,13 @@ struct SemaphoreInner {
     /// 0`). A counter has no such blind spot and cannot race: a change that
     /// lands between the snapshot and the park is still visible afterwards.
     generation: u64,
+    /// Bumped by `semctl(SETVAL/SETALL)`, which clear this semaphore's
+    /// semadj in every process (`semctl_setval`/`semctl_main` zero
+    /// `un->semadj` on each undo list of the set). Undo records live in each
+    /// process's own table and there is no index from a set to the
+    /// processes with records on it, so each record keeps the epoch it was
+    /// made in and one from an older epoch counts as cleared.
+    adj_epoch: u64,
     /// EventBus of this Semaphore
     eventbus: EventBus,
 }
@@ -83,6 +90,7 @@ impl Semaphore {
                 removed: false,
                 pid: 0,
                 generation: 0,
+                adj_epoch: 0,
                 eventbus: EventBus::default(),
             })),
         }
@@ -282,6 +290,18 @@ impl Semaphore {
     pub fn set(&self, value: isize) {
         let mut inner = self.lock.lock();
         inner.store(value);
+    }
+
+    /// Clear every process's semadj for this semaphore, as `semctl(SETVAL)`
+    /// and `semctl(SETALL)` do. Not part of [`set`](Self::set), which the
+    /// `semop` apply also uses and which must leave the records alone.
+    pub fn clear_adjustments(&self) {
+        self.lock.lock().adj_epoch += 1;
+    }
+
+    /// The semadj epoch: see [`clear_adjustments`](Self::clear_adjustments).
+    pub fn adj_epoch(&self) -> u64 {
+        self.lock.lock().adj_epoch
     }
 
     /// The value, and the generation it belongs to, read together.
