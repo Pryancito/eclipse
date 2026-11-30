@@ -1289,8 +1289,15 @@ impl File {
             .then(|| (metadata.size as i64).wrapping_sub(inner.offset as i64))
     }
 
-    /// `FIOQSIZE` (`ioctl_fioqsize`): the size of a directory, a regular
-    /// file or a symlink; `None`, which is `ENOTTY`, for anything else.
+    /// `FIOQSIZE`: the bytes a directory, a regular file or a symlink
+    /// occupies; `None`, which is `ENOTTY`, for anything else.
+    ///
+    /// `do_vfs_ioctl` (fs/ioctl.c) answers it with `inode_get_bytes()`,
+    /// which is `i_blocks * 512 + i_bytes` -- the space the quota code
+    /// charges, not `i_size`. It used to be the size, which a ten-byte file
+    /// on tmpfs (4096 on Linux) or a sparse one (less than its size) does
+    /// not answer. `Metadata::blocks` is `st_blocks`, in 512-byte units, and
+    /// there is no `i_bytes` remainder below it here.
     pub fn quantity_size(&self) -> Option<i64> {
         let inner = self.inner.read();
         if inner.inode.downcast_ref::<super::pipe::Pipe>().is_some() {
@@ -1301,7 +1308,7 @@ impl File {
             metadata.type_,
             FileType::File | FileType::Dir | FileType::SymLink
         )
-        .then_some(metadata.size as i64)
+        .then_some((metadata.blocks as i64).saturating_mul(512))
     }
 
     /// create a file struct
