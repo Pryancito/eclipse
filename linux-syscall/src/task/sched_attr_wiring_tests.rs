@@ -327,13 +327,17 @@ fn the_reset_on_fork_bit_travels_in_the_flags_here_and_in_the_policy_there() {
 }
 
 #[test]
-fn keep_params_keeps_the_numbers_and_lets_the_class_change_through() {
-    // `SCHED_FLAG_KEEP_PARAMS` keeps the PARAMETERS, and that is all it
-    // keeps. Skipping the store made
-    // `sched_setattr(tid, {policy = SCHED_FIFO, flags = KEEP_PARAMS})` --
-    // "move this thread to real time and leave its numbers alone", which
-    // is what a program with a priority it has already tuned asks for --
-    // a silent no-op that returned 0.
+fn keep_params_keeps_the_numbers_and_the_class_with_them() {
+    // `SCHED_FLAG_KEEP_PARAMS` keeps the parameters, and the class goes with
+    // them: `__sched_setscheduler` runs `__setscheduler_params` (which is
+    // what writes `p->policy`) and `__setscheduler_prio` only
+    // `if (!(attr->sched_flags & SCHED_FLAG_KEEP_PARAMS))` (5.13+; in
+    // 5.3-5.12 `__setscheduler` began "If params can't change scheduling
+    // class changes aren't allowed either"). The flag exists for the
+    // uclamp-only update, `SCHED_FLAG_KEEP_ALL`. So
+    // `{policy = SCHED_FIFO, flags = KEEP_PARAMS}` on an RR thread answers 0
+    // and leaves it RR. This test used to pin the class change, which
+    // promoted a thread to another class here and not on Linux.
     let proc = a_process(47_155, "attr-keep-params");
     on_a_thread(&proc, move |sys| {
         Box::pin(async move {
@@ -352,8 +356,8 @@ fn keep_params_keeps_the_numbers_and_lets_the_class_change_through() {
             assert_eq!(sys.sys_sched_setattr(0, class_only.asked(), 0), Ok(0));
             assert_eq!(
                 attributes_of(sys),
-                (SCHED_FIFO as u32, 0, A_NICE, A_PRIORITY),
-                "keep_params either dropped the class change or took the numbers"
+                (SCHED_RR as u32, 0, A_NICE, A_PRIORITY),
+                "keep_params changed the class, or took the numbers"
             );
         })
     });
