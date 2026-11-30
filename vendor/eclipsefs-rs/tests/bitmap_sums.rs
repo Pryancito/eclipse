@@ -117,10 +117,16 @@ fn a_damaged_bitmap_is_rebuilt_from_the_trees() {
     let mut fs = reopen(&disk, false);
     assert_eq!(fs.fsinfo().bytes_used, used);
     fs.check().unwrap();
-    // New data goes to free space only.
+    // New data goes to free space only. ALL the old files are read back,
+    // before and after the remount: the first ones written are the ones
+    // whose blocks lie in the damaged range 16..256, so they are the ones a
+    // rebuild that kept the damaged bitmap would overwrite. An earlier
+    // version checked only `files[4..]`, which leaves exactly those out.
     let more = fill(&mut fs, 4, 300_000);
+    same(&mut fs, &files);
+    same(&mut fs, &more);
     let mut fs = remount(&disk, fs);
-    same(&mut fs, &files[4..]);
+    same(&mut fs, &files);
     same(&mut fs, &more);
     fs.check().unwrap();
 }
