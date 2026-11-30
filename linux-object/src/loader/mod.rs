@@ -185,43 +185,93 @@ fn stack_mmu_flags(elf: &ElfFile) -> MMUFlags {
     }
 }
 
-/// Split a shebang line into the interpreter and its single optional argument.
+/// `BINPRM_BUF_SIZE`: how much of the head of a file `load_script`
+/// (fs/binfmt_script.c) sees. This used to be 512.
+const BINPRM_BUF_SIZE: usize = 256;
+
+/// The interpreter and the optional argument of the `#!` line at the head of
+/// `data`, as bytes, read the way `load_script` reads `bprm->buf`; `None` is
+/// its ENOEXEC (not a script, no name, or a name the buffer cut short).
 ///
-/// POSIX splits on ASCII space/tab only, and passes everything after the first
-/// separator as ONE argument, however many spaces it contains.
-fn split_shebang(line: &str) -> Option<(&str, Option<&str>)> {
-    let mut parts = line.splitn(2, [' ', '\t']);
-    let interp = match parts.next() {
-        Some(i) if !i.is_empty() => i,
-        _ => return None,
-    };
-    let arg = parts.next().map(shebang_trim).filter(|s| !s.is_empty());
-    Some((interp, arg))
-}
-
-/// A `#!` line with the blanks at either end taken off, and only the blanks
-/// `load_script` (fs/binfmt_script.c) takes off: spaces and tabs
-/// (`spacetab()`). Anything else is part of the line, a carriage return
-/// above all: a script saved with CRLF endings names `/bin/sh\r` on Linux,
-/// and fails there with ENOENT ("bad interpreter: /bin/sh^M"). Stripping
-/// it here ran scripts that no Linux system runs.
-fn shebang_trim(line: &str) -> &str {
-    line.trim_matches([' ', '\t'])
-}
-
-/// The interpreter named by a `#!` line at the head of `data`, if it is a
-/// script at all. Scans at most the first 512 bytes, as the loader does.
-fn shebang_interp(data: &[u8]) -> Option<&str> {
+/// The rules, all `load_script`'s: the buffer is the first 256 bytes, with
+/// zeroes past the end of a shorter file. The line ends at the first `\n`
+/// before a NUL (`strnchr`). Without one, a buffer of nothing but blanks is
+/// ENOEXEC, and so is a name with no blank or NUL after it before the last
+/// byte -- the path is taken as truncated -- and otherwise the buffer's last
+/// byte ends the line. Trailing spaces and tabs (and only those: a CR is
+/// part of the line) come off, leading ones are skipped, and an empty name
+/// is ENOEXEC. The name runs to the first space, tab or NUL, and if that
+/// was a blank, everything after the blanks that follow is ONE argument, to
+/// the end of the line or a NUL.
+///
+/// Bytes, not a `str`: Linux never asks about an encoding, and taking the
+/// line as UTF-8 refused a script with one Latin-1 byte anywhere on it,
+/// even in a comment after the argument.
+fn parse_shebang(data: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
     if !data.starts_with(b"#!") {
         return None;
     }
-    let scan_limit = data.len().min(512);
-    let newline = data[..scan_limit]
-        .iter()
-        .position(|&b| b == b'\n')
-        .unwrap_or(scan_limit);
-    let line = shebang_trim(core::str::from_utf8(data.get(2..newline)?).ok()?);
-    split_shebang(line).map(|(interp, _)| interp)
+    let byte = |i: usize| data.get(i).copied().unwrap_or(0);
+    let spacetab = |b: u8| b == b' ' || b == b'\t';
+    // `buf_end`, the last byte, inclusive as `load_script` uses it.
+    let last = BINPRM_BUF_SIZE - 1;
+    let newline = (0..BINPRM_BUF_SIZE)
+        .take_while(|&i| byte(i) != 0)
+        .find(|&i| byte(i) == b'\n');
+    let mut end = match newline {
+        Some(i) => i,
+        None => {
+            // "Entire buf is spaces/tabs".
+            let first = (2..=last).find(|&i| !spacetab(byte(i)))?;
+            // "If there is no later space/tab/NUL we must assume the
+            // interpreter path is truncated."
+            (first..=last).find(|&i| spacetab(byte(i)) || byte(i) == 0)?;
+            last
+        }
+    };
+    // `buf[1]` is the `!`, which is no blank, so this stops by itself.
+    while spacetab(byte(end - 1)) {
+        end -= 1;
+    }
+    // From here on `end` is the NUL `load_script` writes there.
+    let at = |i: usize| if i == end { 0 } else { byte(i) };
+    let name = (2..=end).find(|&i| !spacetab(at(i)))?;
+    if name == end {
+        // "No interpreter name found".
+        return None;
+    }
+    let sep = (name..=end).find(|&i| spacetab(at(i)) || at(i) == 0)?;
+    let arg = if at(sep) != 0 {
+        let from = (sep..=end).find(|&i| !spacetab(at(i)))?;
+        let to = (from..=end).find(|&i| at(i) == 0)?;
+        Some(&data[from..to])
+    } else {
+        None
+    };
+    Some((&data[name..sep], arg))
+}
+
+/// The interpreter named by a `#!` line at the head of `data`: ENOEXEC for
+/// what [`parse_shebang`] refuses, ENOENT for a name that is not UTF-8.
+///
+/// No file in this VFS has a name that is not UTF-8, so such a name is one
+/// `open_exec` cannot find, which is Linux's answer for it too (measured on
+/// 6.18: `#!\xff\xfe` is ENOENT) and the answer the preflight gives a
+/// `PT_INTERP` that is not UTF-8.
+fn shebang_interp(data: &[u8]) -> LxResult<&str> {
+    let (name, _) = parse_shebang(data).ok_or(LxError::ENOEXEC)?;
+    core::str::from_utf8(name).map_err(|_| LxError::ENOENT)
+}
+
+/// The argument of a `#!` line as the `String` the new program's `argv`
+/// carries.
+///
+/// Every argument in this kernel is a `String` (`execve` reads `argv` as
+/// UTF-8), so bytes that are not UTF-8 are replaced with U+FFFD here: the
+/// script runs, where Linux runs it with the bytes as they are. Refusing
+/// the line, which this used to do, refused the script altogether.
+fn shebang_arg(arg: &[u8]) -> String {
+    String::from_utf8_lossy(arg).into_owned()
 }
 
 /// Where an image's entry point lands once it is loaded at `base`.
@@ -543,8 +593,8 @@ impl LinuxElfLoader {
             return Err(ZxError::INVALID_ARGS.into());
         }
 
-        // Handle shebang scripts (#!).
-        // Limit scan to the first 512 bytes to match typical OS shebang length restrictions.
+        // Handle shebang scripts (#!), read as `load_script` reads them: see
+        // `parse_shebang`.
         if data.starts_with(b"\x7fELF") {
             debug!("elf: detected ELF for {:?}", path);
             // An ELF header is 64 bytes for a 64-bit image and 52 for a
@@ -564,18 +614,12 @@ impl LinuxElfLoader {
             }
         } else if data.starts_with(b"#!") {
             debug!("elf: detected shebang for {:?}", path);
-            let scan_limit = data.len().min(512);
-            let newline = data[..scan_limit]
-                .iter()
-                .position(|&b| b == b'\n')
-                .unwrap_or(scan_limit);
-            let line = shebang_trim(
-                core::str::from_utf8(&data[2..newline]).map_err(|_| ZxError::INVALID_ARGS)?,
-            );
-            let (interp, interp_arg) = match split_shebang(line) {
-                Some(pair) => pair,
-                None => return Err(ZxError::INVALID_ARGS.into()),
+            let interp = match shebang_interp(data) {
+                Ok(interp) => interp,
+                Err(LxError::ENOEXEC) => return Err(ZxError::INVALID_ARGS.into()),
+                Err(e) => return Err(e),
             };
+            let interp_arg = parse_shebang(data).and_then(|(_, arg)| arg).map(shebang_arg);
             debug!(
                 "shebang: interp={:?}, arg={:?}, script={:?}",
                 interp, interp_arg, path
@@ -615,7 +659,7 @@ impl LinuxElfLoader {
             let interp_path: String = interp.into();
             let mut new_args = vec![interp_path.clone()];
             if let Some(arg) = interp_arg {
-                new_args.push(arg.into());
+                new_args.push(arg);
             }
             new_args.push(path);
             new_args.extend_from_slice(args.get(1..).unwrap_or_default());
@@ -1151,23 +1195,29 @@ impl LinuxElfLoader {
 mod shebang_tests {
     use super::*;
 
+    fn parse(line: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
+        parse_shebang(line)
+    }
+
     /// The interpreter is everything up to the first space or tab, and the
     /// rest of the line is ONE argument however many spaces it holds -- that
     /// is what makes `#!/usr/bin/env python3` work at all.
     #[test]
     fn a_shebang_splits_into_interpreter_and_one_argument() {
-        assert_eq!(split_shebang("/bin/sh"), Some(("/bin/sh", None)));
+        assert_eq!(parse(b"#!/bin/sh\n"), Some((&b"/bin/sh"[..], None)));
         assert_eq!(
-            split_shebang("/usr/bin/env python3"),
-            Some(("/usr/bin/env", Some("python3")))
+            parse(b"#!/usr/bin/env python3\n"),
+            Some((&b"/usr/bin/env"[..], Some(&b"python3"[..])))
         );
         // Everything after the first separator is a single argument.
         assert_eq!(
-            split_shebang("/usr/bin/awk -f -v x=1"),
-            Some(("/usr/bin/awk", Some("-f -v x=1")))
+            parse(b"#!/usr/bin/awk -f -v x=1\n"),
+            Some((&b"/usr/bin/awk"[..], Some(&b"-f -v x=1"[..])))
         );
-        assert_eq!(split_shebang("/bin/sh\t-e"), Some(("/bin/sh", Some("-e"))));
-        assert_eq!(split_shebang(""), None);
+        assert_eq!(
+            parse(b"#!/bin/sh\t-e  \n"),
+            Some((&b"/bin/sh"[..], Some(&b"-e"[..])))
+        );
     }
 
     /// `shebang_interp` must say "not a script" for anything that is not a
@@ -1175,26 +1225,82 @@ mod shebang_tests {
     /// script would be looked for an interpreter it does not have.
     #[test]
     fn only_a_hash_bang_file_names_an_interpreter() {
-        assert_eq!(shebang_interp(b"#!/bin/sh\necho hi\n"), Some("/bin/sh"));
-        assert_eq!(
-            shebang_interp(b"#!/usr/bin/env bash\n"),
-            Some("/usr/bin/env")
-        );
+        assert_eq!(shebang_interp(b"#!/bin/sh\necho hi\n"), Ok("/bin/sh"));
+        assert_eq!(shebang_interp(b"#!/usr/bin/env bash\n"), Ok("/usr/bin/env"));
         // A trailing CR (a script written on Windows) IS part of the path:
         // `load_script` trims only spaces and tabs, so Linux looks for
         // `/bin/sh\r` and the exec fails with ENOENT.
-        assert_eq!(shebang_interp(b"#!/bin/sh\r\n"), Some("/bin/sh\r"));
+        assert_eq!(shebang_interp(b"#!/bin/sh\r\n"), Ok("/bin/sh\r"));
         assert_eq!(
-            split_shebang(shebang_trim("/bin/sh -e\r")),
-            Some(("/bin/sh", Some("-e\r")))
+            parse(b"#!/bin/sh -e\r\n"),
+            Some((&b"/bin/sh"[..], Some(&b"-e\r"[..])))
         );
         // Leading blanks after the `#!` are allowed and skipped.
-        assert_eq!(shebang_interp(b"#!  /bin/sh\n"), Some("/bin/sh"));
-        assert_eq!(shebang_interp(b"\x7fELF\x02\x01\x01"), None);
-        assert_eq!(shebang_interp(b"echo not a script\n"), None);
-        assert_eq!(shebang_interp(b""), None);
-        // No newline at all: the whole (bounded) file is the line.
-        assert_eq!(shebang_interp(b"#!/bin/sh"), Some("/bin/sh"));
+        assert_eq!(shebang_interp(b"#!  /bin/sh\n"), Ok("/bin/sh"));
+        assert_eq!(shebang_interp(b"\x7fELF\x02\x01\x01"), Err(LxError::ENOEXEC));
+        assert_eq!(shebang_interp(b"echo not a script\n"), Err(LxError::ENOEXEC));
+        assert_eq!(shebang_interp(b""), Err(LxError::ENOEXEC));
+        // No newline at all: the end of the file ends the line.
+        assert_eq!(shebang_interp(b"#!/bin/sh"), Ok("/bin/sh"));
+    }
+
+    /// Bytes that are not UTF-8 in the ARGUMENT do not stop the line from
+    /// being read: `load_script` never looks at an encoding. Measured on
+    /// Linux 6.18: `#!/bin/true \xe9` runs. In the interpreter's NAME they
+    /// name a file no directory here can hold, so the answer is ENOENT, as
+    /// Linux gives for `#!\xff\xfe` and this loader for a `PT_INTERP` that
+    /// is not UTF-8.
+    #[test]
+    fn a_byte_that_is_not_utf8_is_only_a_problem_in_the_name() {
+        assert_eq!(
+            parse(b"#!/bin/sh -e # caf\xe9\n"),
+            Some((&b"/bin/sh"[..], Some(&b"-e # caf\xe9"[..])))
+        );
+        assert_eq!(shebang_interp(b"#!/bin/sh caf\xe9\n"), Ok("/bin/sh"));
+        assert_eq!(shebang_interp(b"#!\xff\xfe\n"), Err(LxError::ENOENT));
+    }
+
+    /// `load_script` sees `BINPRM_BUF_SIZE` (256) bytes of the file. A line
+    /// longer than that keeps its name when the name ends inside the buffer
+    /// and loses the end of its argument; a name that runs to the end of the
+    /// buffer is taken as truncated, ENOEXEC. A NUL ends the name, and the
+    /// argument, as it ends a C string. All measured on Linux 6.18.
+    #[test]
+    fn the_line_is_read_out_of_the_first_256_bytes() {
+        let mut long_arg = b"#!/bin/echo ".to_vec();
+        long_arg.extend_from_slice(&[b'a'; 300]);
+        long_arg.push(b'\n');
+        let (name, arg) = parse(&long_arg).unwrap();
+        assert_eq!(name, b"/bin/echo");
+        assert_eq!(arg.unwrap().len(), BINPRM_BUF_SIZE - 1 - b"#!/bin/echo ".len());
+
+        let mut long_name = b"#!".to_vec();
+        long_name.extend_from_slice(&[b'/'; 300]);
+        long_name.extend_from_slice(b"bin/true\n");
+        assert_eq!(parse(&long_name), None);
+
+        let mut blanks = b"#!/bin/true".to_vec();
+        blanks.extend_from_slice(&[b' '; 300]);
+        blanks.push(b'\n');
+        assert_eq!(parse(&blanks), Some((&b"/bin/true"[..], None)));
+
+        assert_eq!(parse(b"#!/bin/true\0junk\n"), Some((&b"/bin/true"[..], None)));
+        assert_eq!(
+            parse(b"#!/bin/echo x\0y\n"),
+            Some((&b"/bin/echo"[..], Some(&b"x"[..])))
+        );
+    }
+
+    /// No name: an empty line or one of blanks is ENOEXEC. A file that is
+    /// `#!` and nothing else, newline included, is not: the zeroes past its
+    /// end end a name that is empty, and Linux opens `""` (measured: EACCES,
+    /// the directory it resolves to).
+    #[test]
+    fn a_line_with_no_name_is_enoexec() {
+        assert_eq!(parse(b"#!\n"), None);
+        assert_eq!(parse(b"#!   \t\n"), None);
+        assert_eq!(parse(b"#!"), Some((&b""[..], None)));
+        assert_eq!(parse(b"#!   "), Some((&b""[..], None)));
     }
 }
 

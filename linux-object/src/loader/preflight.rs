@@ -335,7 +335,7 @@ impl LinuxElfLoader {
                 return self.preflight_pt_interp(&file, &header, &phdrs, creds);
             }
             // `load_script`: "No interpreter name found".
-            let interp = shebang_interp(head).ok_or(LxError::ENOEXEC)?;
+            let interp = shebang_interp(head)?;
             let next = self.lookup_interp(interp).inspect_err(|e| {
                 warn!("execve: interpreter {:?} does not resolve: {:?}", interp, e);
             })?;
@@ -810,12 +810,28 @@ mod tests {
         assert_eq!(fs.run(&v), Err(LxError::ENOEXEC));
     }
 
+    /// `load_script`'s "No interpreter name found". A file that is only
+    /// `#!` is not one: the zeroes past its end end an empty name, which
+    /// Linux opens and refuses (measured on 6.18: EACCES, the directory the
+    /// empty path resolves to).
     #[test]
     fn a_hash_bang_with_no_interpreter_on_it_is_enoexec() {
         let fs = Fs::new();
-        for line in [&b"#!\n"[..], b"#!   \t\n", b"#!", b"#!\xff\xfe\n"] {
+        for line in [&b"#!\n"[..], b"#!   \t\n"] {
             assert_eq!(fs.run(line), Err(LxError::ENOEXEC), "{:?}", line);
         }
+        assert_eq!(fs.run(b"#!"), Err(LxError::EACCES));
+    }
+
+    /// A name that is not UTF-8 is a file no directory here holds, ENOENT
+    /// as on Linux; the same bytes in the argument are only an argument,
+    /// and the script runs.
+    #[test]
+    fn a_byte_that_is_not_utf8_fails_the_name_and_not_the_argument() {
+        let fs = Fs::new();
+        fs.file("sh", &dynamic("/ld.so"));
+        assert_eq!(fs.run(b"#!\xff\xfe\n"), Err(LxError::ENOENT));
+        assert_eq!(fs.run(b"#!/sh -e # caf\xe9\n"), Ok(()));
     }
 
     #[test]
