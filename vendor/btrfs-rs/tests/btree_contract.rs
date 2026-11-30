@@ -232,12 +232,14 @@ fn the_greatest_item_at_or_below_a_key_is_found_across_leaf_boundaries() {
     let got = e.tree().prev_item(FS_TREE, bound).unwrap().map(|(k, _)| k);
     assert_eq!(got, want, "the greatest key at or below {:?}", bound);
 
-    // The case that matters is the FIRST key of a leaf. A search for anything
-    // just below one of those lands at slot 0, with nothing to its left in
-    // the block, so the answer is the last item of the leaf before -- reached
-    // by walking up to an ancestor with a left sibling and descending its
-    // rightmost edge. Nothing a mount or a file read does asks for that, so
-    // the slots have to be looked up rather than guessed: `search` returns
+    // Just below the FIRST key of a leaf, the answer is the last item of the
+    // leaf before. With honest separators (the third test here asserts them)
+    // `search` takes the last node key <= the probe, so it descends into
+    // that previous leaf and lands past its last slot: `prev_item` answers
+    // from `slot - 1` of the same leaf. That is checked first, at every leaf
+    // boundary; the walk into a left sibling, which only a separator below
+    // its child's first key reaches, is checked after it on a crafted node.
+    // The slots have to be looked up rather than guessed: `search` returns
     // the path, and its last element says which slot the key sits in.
     let mut heads = Vec::new();
     for (i, k) in keys.iter().enumerate().skip(1) {
@@ -258,6 +260,10 @@ fn the_greatest_item_at_or_below_a_key_is_found_across_leaf_boundaries() {
     );
 
     let mut probed = 0usize;
+    // A boundary whose separator sits in a level-1 node at a slot past 0, so
+    // it can be lowered without touching any other node: (node, slot, the
+    // probe, the answer).
+    let mut lowerable = None;
     for i in heads {
         let (lo, hi) = (keys[i - 1], keys[i]);
         let Some(mid) = just_below(hi) else { continue };
@@ -278,11 +284,50 @@ fn the_greatest_item_at_or_below_a_key_is_found_across_leaf_boundaries() {
             mid, lo, hi
         );
         probed += 1;
+        if lowerable.is_none() && mid > lo {
+            let (path, _) = e.tree().search(FS_TREE, hi).unwrap();
+            let parent = path[path.len() - 2];
+            if parent.level == 1 && parent.slot > 0 {
+                lowerable = Some((parent.bytenr, parent.slot, mid, lo));
+            }
+        }
     }
     assert!(
         probed > 0,
         "every leaf started on a key adjacent to the one before it, so no \
-         search landed at slot 0 inexactly"
+         boundary had a key between its two leaves to ask about"
+    );
+
+    // Now the left-sibling walk itself, which nothing above reaches: a
+    // separator below its child's first key. The kernel writes none and
+    // refuses one when it reads the child (`btrfs_verify_level_key`); this
+    // reader takes the separator's word, so on such a node the walk is the
+    // path every probe between the separator and the child's first key
+    // takes. Lowering one to the probe makes `search` take that child,
+    // whose first key is above the probe: slot 0, inexact, and the answer is
+    // only reachable by walking up to the parent's slot - 1 and down its
+    // rightmost edge.
+    let (node_at, slot, mid, lo) = lowerable.expect(
+        "a leaf boundary whose separator is in a level-1 node past slot 0, \
+         with a key between the two leaves",
+    );
+    drop(e);
+    craft(&path, node_at, |b| node::set_key(b, slot, &mid));
+    let mut e = Engine::open(&path);
+    let (p, exact) = e.tree().search(FS_TREE, mid).unwrap();
+    assert!(
+        !exact && p.last().unwrap().slot == 0,
+        "with its separator lowered to {:?}, the search has to land at slot 0 \
+         of the leaf above it, or this would not reach the walk",
+        mid
+    );
+    let got = e.tree().prev_item(FS_TREE, mid).unwrap().map(|(k, _)| k);
+    assert_eq!(
+        got,
+        Some(lo),
+        "at or below {:?}: {:?}, the last item of the left sibling",
+        mid,
+        lo
     );
 
     let _ = std::fs::remove_file(&path);

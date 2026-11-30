@@ -6,7 +6,10 @@ mod common;
 use common::*;
 use eclipsefs::{EclipseFS, Error, FileKind};
 
-const RO: Error = Error::Unsupported("read-only subvolume");
+/// A change to a read-only subvolume: EROFS, as btrfs answers for a root
+/// with `BTRFS_ROOT_SUBVOL_RDONLY` set (`btrfs_root_readonly` in
+/// `btrfs_permission`, `btrfs_setattr`, `btrfs_create`...).
+const RO: Error = Error::ReadOnly;
 
 fn used(fs: &EclipseFS) -> u64 {
     fs.fsinfo().bytes_used
@@ -84,7 +87,9 @@ fn links_and_renames_stay_inside_a_subvolume() {
     let root = fs.root_ino();
     let sv = fs.create_subvolume(root, "sv").unwrap();
     let f = file(&mut fs, root, "f", b"x");
-    let cross = Error::Unsupported("cross-subvolume link or rename");
+    // EXDEV, as btrfs answers (`btrfs_link`, `btrfs_rename`): it is what
+    // makes `mv` copy and unlink instead of giving up.
+    let cross = Error::CrossDevice;
     assert_eq!(fs.link(sv, "f", f), Err(cross));
     assert_eq!(fs.rename(root, "f", sv, "f"), Err(cross));
     // A subvolume can be renamed within its parent.

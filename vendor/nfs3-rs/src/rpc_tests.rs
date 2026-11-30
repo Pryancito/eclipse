@@ -418,10 +418,15 @@ fn a_zero_length_non_final_fragment_is_accepted_and_carries_nothing() {
         Ok(None),
         "it is consumed and the message is still unfinished"
     );
-    assert!(
-        !asm.in_progress(),
+    // Nothing is buffered, but a message has begun and not ended: a close
+    // here closed mid-message, which `in_progress` exists to say (the
+    // client reports it as a truncated reply, not a clean end of stream).
+    assert_eq!(
+        asm.buffered(),
+        0,
         "an empty fragment leaves nothing buffered"
     );
+    assert!(asm.in_progress(), "but the message it began is unfinished");
 
     // ...and a data fragment after it completes the message.
     asm.feed(&frame_message(&[1, 2, 3, 4]));

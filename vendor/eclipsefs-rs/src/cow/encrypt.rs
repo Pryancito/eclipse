@@ -314,8 +314,12 @@ impl CowFs {
             self.context(ino)?
         };
         let ours = self.context(dir)?.map(|c| c.policy);
+        // EXDEV, as `fscrypt_prepare_link` and `__fscrypt_prepare_rename`
+        // (fs/crypto/hooks.c) answer, so that `mv` copies the file in (and
+        // the copy is encrypted with this directory's policy) instead of
+        // giving up.
         if theirs.map(|c| c.policy) != ours {
-            return Err(Error::Unsupported("different encryption policy"));
+            return Err(Error::CrossDevice);
         }
         Ok(())
     }

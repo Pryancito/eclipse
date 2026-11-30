@@ -2874,10 +2874,16 @@ impl CowFs {
     }
 
     /// Same as [`at`](Self::at) for a change: the subvolume must be writable.
+    ///
+    /// A read-only one refuses with `EROFS`, as btrfs does for every change
+    /// to a root with `BTRFS_ROOT_SUBVOL_RDONLY` (`btrfs_root_readonly` in
+    /// `btrfs_permission`, `btrfs_setattr`, `btrfs_create`, ...). It used to
+    /// be `Unsupported`, which the kernel glue turned into `ENOSYS` on the
+    /// data path and `EPERM` on directory operations.
     fn at_rw(&mut self, h: u64) -> Result<u64> {
         let ino = self.at(h)?;
         if self.fs_item.flags & ROOT_FLAG_RDONLY != 0 {
-            return Err(Error::Unsupported("read-only subvolume"));
+            return Err(Error::ReadOnly);
         }
         Ok(ino)
     }
@@ -2892,9 +2898,14 @@ impl CowFs {
     }
 
     /// Two handles in one subvolume (links and renames cannot cross).
+    ///
+    /// Crossing is `EXDEV`, as on btrfs (`btrfs_link`: the inode's root is
+    /// not the directory's; `btrfs_rename`: `root != dest`). That errno is
+    /// what `mv` reads as "copy and unlink"; it used to be `Unsupported`,
+    /// which reached the program as `EPERM` and made `mv /home/x /` give up.
     fn same_subvol(a: u64, b: u64) -> Result<()> {
         if split(a).0 != split(b).0 {
-            return Err(Error::Unsupported("cross-subvolume link or rename"));
+            return Err(Error::CrossDevice);
         }
         Ok(())
     }
@@ -3506,25 +3517,40 @@ impl CowFs {
         // Shown by `get_flags` but only a policy sets it: ignored, as on
         // Linux, so `chattr` can hand back what it read.
         let flags = flags & !FL_ENCRYPT;
-        if flags & !FL_SETTABLE != 0 || flags & FL_COMPR != 0 && flags & FL_NOCOMP != 0 {
+        // A bit this filesystem does not know is EOPNOTSUPP, as btrfs
+        // answers in `check_fsflags`; COMPR with NOCOMP is EINVAL there.
+        if flags & !FL_SETTABLE != 0 {
+            return Err(Error::Unsupported("inode flag"));
+        }
+        if flags & FL_COMPR != 0 && flags & FL_NOCOMP != 0 {
             return Err(Error::Invalid);
         }
         let ino = self.at_rw(h)?;
         self.growable()?;
         let mut i = self.inode(ino)?;
         let old = i.flags as u32;
-        // No-COW only changes on an empty file (its blocks would otherwise
-        // be half checksummed); directories pass it on to new files.
-        if (old ^ flags) & FL_NOCOW != 0
-            && i.kind() == FileKind::Regular
-            && (i.size > 0 || i.nbytes > 0)
+        // No-COW data is never compressed. Checked on the flags asked for,
+        // before the size decides whether no-COW changes, as
+        // `check_fsflags` does; a file that keeps its no-COW bit below
+        // cannot take compression either.
+        if flags & FL_NOCOW != 0 && (flags & FL_COMPR != 0 || inode_compression(&i).is_some())
+            || old & FL_NOCOW != 0 && flags & FL_COMPR != 0
         {
             return Err(Error::Invalid);
         }
-        // No-COW data is never compressed.
-        if flags & FL_NOCOW != 0 && (flags & FL_COMPR != 0 || inode_compression(&i).is_some()) {
-            return Err(Error::Invalid);
-        }
+        // No-COW only changes on an empty file (its blocks would otherwise
+        // be half checksummed); directories pass it on to new files. On a
+        // file with data the bit is kept as it was and the rest of the call
+        // goes ahead, as `btrfs_fileattr_set` does ("we want the flag to
+        // reflect the real COW status of the file and will not set it"):
+        // `chattr +C` on a non-empty file succeeds and changes nothing.
+        // btrfs looks at `i_size` only; data preallocated past the end
+        // counts here too, since it would be half checksummed just the same.
+        let flags = if i.kind() == FileKind::Regular && (i.size > 0 || i.nbytes > 0) {
+            (flags & !FL_NOCOW) | (old & FL_NOCOW)
+        } else {
+            flags
+        };
         i.flags = (i.flags & !(FL_SETTABLE as u64)) | flags as u64;
         i.ctime = self.now();
         self.put_inode(ino, i)?;
@@ -4117,8 +4143,15 @@ impl CowFs {
         let punch = mode & FALLOC_FL_PUNCH_HOLE != 0;
         let zero = mode & FALLOC_FL_ZERO_RANGE != 0;
         let keep = mode & FALLOC_FL_KEEP_SIZE != 0;
-        if len == 0 || punch && (!keep || zero) {
+        // In `vfs_fallocate`'s order: a length that is not positive is
+        // EINVAL; a punch that may change the size, or that also zeroes, is
+        // EOPNOTSUPP (a mode the kernel could define and does not, which a
+        // caller probing for the feature falls back on).
+        if len == 0 {
             return Err(Error::Invalid);
+        }
+        if punch && (!keep || zero) {
+            return Err(Error::Unsupported("fallocate mode"));
         }
         let end = crate::file_end(offset, len)?;
         let ino = self.at_rw(h)?;

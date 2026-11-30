@@ -1273,10 +1273,26 @@ mod tests {
         ]);
         let got = recv(&mut fs, &stream(0, h + 1, &cmds)).unwrap();
         fs.check().unwrap();
+        // `g` took `f`'s first block at BS behind its inline bytes, so it
+        // left inline and grew to two blocks.
         let g = fs.lookup(got, "g").unwrap();
-        let mut buf = [0u8; 6];
-        fs.read(g, 0, &mut buf).unwrap();
-        assert_eq!(&buf, b"inline");
+        assert_eq!(fs.stat(g).unwrap().size, 2 * BS);
+        let mut buf = vec![0xeeu8; 2 * BS as usize + 1];
+        assert_eq!(fs.read(g, 0, &mut buf).unwrap(), 2 * BS as usize);
+        let mut want = vec![0u8; 2 * BS as usize];
+        want[..6].copy_from_slice(b"inline");
+        want[BS as usize..].fill(1);
+        assert_eq!(buf[..2 * BS as usize], want[..]);
+        // `h` is "abc" again after the punch of its inline bytes, and the
+        // preallocated block past it is held without moving its size
+        // (sizes come from CMD_SETATTR, which this stream has none of).
+        let h = fs.lookup(got, "h").unwrap();
+        let st = fs.stat(h).unwrap();
+        assert_eq!(st.size, 3);
+        assert_eq!(st.nbytes, 2 * BS, "its data block and the preallocated one");
+        let mut buf = [0xeeu8; 4];
+        assert_eq!(fs.read(h, 0, &mut buf).unwrap(), 3);
+        assert_eq!(&buf[..3], b"abc");
     }
 
     /// An unfinished receive is dropped at mount, even while it is the
@@ -1363,13 +1379,42 @@ mod tests {
         recv(&mut other, &full).unwrap();
         let got = recv(&mut other, &inc).unwrap();
         other.check().unwrap();
+        // The sizes and the bytes held are compared, and every read has to
+        // return the whole file: zeros a short read left in `have` look
+        // just like the zeros of a preallocated range in `want`, so a
+        // receiver that dropped CMD_PREALLOC or the truncate of `s` (its
+        // old block still at 3 * BS) would otherwise pass a byte comparison
+        // of a fixed length.
         for (name, len) in [("a", 8 * BS), ("z", 32 * BS), ("s", 10)] {
-            let mut want = vec![0u8; len as usize];
-            let mut have = vec![0u8; len as usize];
-            let h = fs.lookup(p2, name).unwrap();
-            fs.read(h, 0, &mut want).unwrap();
-            let h = other.lookup(got, name).unwrap();
-            other.read(h, 0, &mut have).unwrap();
+            let mine = fs.lookup(p2, name).unwrap();
+            let theirs = other.lookup(got, name).unwrap();
+            assert_eq!(fs.stat(mine).unwrap().size, len, "{} sent", name);
+            assert_eq!(other.stat(theirs).unwrap().size, len, "{} received", name);
+            // Preallocated blocks read as zeros like a hole, so only the
+            // space the file holds tells them apart. `s` is inline here and
+            // written into a block there (the receiver's copy still had
+            // one when the write came), which is the same file; but its old
+            // block at 3 * BS must be gone.
+            let held = other.stat(theirs).unwrap().nbytes;
+            if name == "s" {
+                assert!(held <= BS, "s still holds {} bytes", held);
+            } else {
+                assert_eq!(held, fs.stat(mine).unwrap().nbytes, "{}: bytes held", name);
+            }
+            let mut want = vec![0xeeu8; len as usize + 1];
+            let mut have = vec![0xeeu8; len as usize + 1];
+            assert_eq!(
+                fs.read(mine, 0, &mut want).unwrap(),
+                len as usize,
+                "{}",
+                name
+            );
+            assert_eq!(
+                other.read(theirs, 0, &mut have).unwrap(),
+                len as usize,
+                "{}",
+                name
+            );
             assert_eq!(want, have, "{}", name);
         }
     }

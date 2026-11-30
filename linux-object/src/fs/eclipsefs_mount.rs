@@ -55,6 +55,12 @@ fn map_err(e: EfsError) -> FsError {
         EfsError::NoSpace => FsError::NoDeviceSpace,
         EfsError::Invalid => FsError::InvalidParam,
         EfsError::NoKey => FsError::NoKey,
+        // `NotSameFs` is the VFS's `EXDEV`, which `no_such_dir_op` passes
+        // through: `mv` across subvolumes or encryption policies copies.
+        EfsError::CrossDevice => FsError::NotSameFs,
+        // `ReadOnly` is the VFS's `EROFS`, on the data path and on
+        // directory operations alike.
+        EfsError::ReadOnly => FsError::ReadOnly,
     }
 }
 
@@ -1128,6 +1134,8 @@ mod tests {
             (EfsError::NoSpace, FsError::NoDeviceSpace),
             (EfsError::Invalid, FsError::InvalidParam),
             (EfsError::NoKey, FsError::NoKey),
+            (EfsError::CrossDevice, FsError::NotSameFs),
+            (EfsError::ReadOnly, FsError::ReadOnly),
         ];
         for (from, want) in table {
             assert_eq!(map_err(from), want, "{:?}", from);
