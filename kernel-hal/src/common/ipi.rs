@@ -2487,25 +2487,74 @@ mod ipi_tests {
         assert!(seq(1) > earlier);
     }
 
+    /// A wake that finds the queue empty while an initiator is still waiting
+    /// on it publishes nothing that initiator could take for its flush.
+    ///
+    /// The state is the one a nested interrupt sees: a drain already in flight
+    /// on the target has consumed the initiator's entry (`chead` advanced) but
+    /// has not flushed or published yet, and an IRQ lands inside it. Its ack
+    /// peeks an empty queue with no overflow -- a pure wake. Publishing the
+    /// consumed index, a `+1`, or the overflow generation from there would let
+    /// the initiator return and free a frame the target still maps. The test
+    /// this replaces stored `ACK_ACTIVE = false` and asserted `!done`, which
+    /// the wait had already proved: it never delivered a wake at all.
+    ///
+    /// The initiator re-kicks every `1 << REKICK_SHIFT` spins, and a re-kick
+    /// landing inside the window makes the ack a real drain of a real entry,
+    /// which may legitimately complete it. So the window is checked for one
+    /// (the tail moved) and the attempt retried, never misread.
     #[test]
     fn a_pure_wake_on_the_target_is_not_the_acknowledgement_the_initiator_wants() {
         let _g = test_lock();
         let _smp = Smp::with(2);
-        let done = alloc::sync::Arc::new(AtomicBool::new(false));
-        let flag = done.clone();
-        let t = std::thread::spawn(move || {
-            remote_flush_tlb_on(0, Some(0x9000), None);
-            flag.store(true, Ordering::SeqCst);
-        });
-        wait_until_waiting(0, &done);
-        // The target takes an interrupt but its drain finds… whatever the
-        // enqueue/signal race left it. A wake that consumed nothing publishes
-        // nothing, so the initiator is still waiting afterwards.
-        SHOOTDOWN_ACK_ACTIVE[1].store(false, Ordering::SeqCst);
-        assert!(!done.load(Ordering::SeqCst));
-        tlb_shootdown_ack_on(1);
-        wait_until("the shootdown to finish", || done.load(Ordering::SeqCst));
-        t.join().unwrap();
+        for _attempt in 0..32 {
+            let done = alloc::sync::Arc::new(AtomicBool::new(false));
+            let flag = done.clone();
+            let t = std::thread::spawn(move || {
+                remote_flush_tlb_on(0, Some(0x9000), None);
+                flag.store(true, Ordering::SeqCst);
+            });
+            wait_until_waiting(0, &done);
+            let q = ipi_queue(1).unwrap();
+            let before = seq(1);
+            let ovf_ack = IPI_OVERFLOW_ACK[1].load(Ordering::SeqCst);
+            let chead = q.chead();
+            let ptail = q.ptail();
+            assert!(ptail > chead, "the initiator's entry is not in the queue");
+            // The in-flight drain's consume, without its flush or publish.
+            q.chead.store(ptail, Ordering::SeqCst);
+            flush_probe::reset();
+            tlb_shootdown_ack_on(1);
+            let raced = q.ptail() != ptail;
+            if !raced {
+                assert!(flush_probe::flushes().is_empty(), "a wake is not a flush");
+                assert_eq!(seq(1), before, "a pure wake published a flush watermark");
+                assert_eq!(
+                    IPI_OVERFLOW_ACK[1].load(Ordering::SeqCst),
+                    ovf_ack,
+                    "a pure wake acknowledged an overflow"
+                );
+                let until = std::time::Instant::now() + std::time::Duration::from_millis(20);
+                while std::time::Instant::now() < until {
+                    assert!(
+                        !done.load(Ordering::SeqCst),
+                        "the initiator took a pure wake for its acknowledgement"
+                    );
+                    std::thread::yield_now();
+                }
+            }
+            // Hand the entry back to the drain that owns it, and let it finish.
+            let _ = q
+                .chead
+                .compare_exchange(ptail, chead, Ordering::SeqCst, Ordering::SeqCst);
+            tlb_shootdown_ack_on(1);
+            wait_until("the shootdown to finish", || done.load(Ordering::SeqCst));
+            t.join().unwrap();
+            if !raced {
+                return;
+            }
+        }
+        panic!("every attempt was raced by a re-kick; the window was never seen");
     }
 
     #[test]
@@ -3839,126 +3888,5 @@ mod escalation_tests {
 /// use. So the two shapes have to agree, and the guards that admit an id are
 /// the only place they can be made to.
 #[cfg(test)]
-mod cpu_id_bounds_tests {
-    use super::*;
-
-    /// `lock::current_cpu_id()`'s answer for a CPU that never got a dense
-    /// logical id. It arrives here through `cpu_id()` like any other.
-    const NO_CPU: usize = 255;
-
-    /// Restore whichever masks a test disturbs.
-    struct Masks {
-        online: u64,
-        ready: u64,
-    }
-
-    impl Masks {
-        fn empty() -> Self {
-            let me = Masks {
-                online: CPU_ONLINE.load(Ordering::SeqCst),
-                ready: IPI_READY.load(Ordering::SeqCst),
-            };
-            CPU_ONLINE.store(0, Ordering::SeqCst);
-            IPI_READY.store(0, Ordering::SeqCst);
-            me
-        }
-    }
-
-    impl Drop for Masks {
-        fn drop(&mut self) {
-            CPU_ONLINE.store(self.online, Ordering::SeqCst);
-            IPI_READY.store(self.ready, Ordering::SeqCst);
-        }
-    }
-
-    #[test]
-    fn a_cpu_with_no_slot_is_never_marked_online() {
-        let _g = test_lock();
-        // `cpu_online_mask` is what `can_receive_ipi` gates on and what the
-        // bring-up counts; a bit for a cpu with no per-CPU row is a target
-        // nothing can look up.
-        let _m = Masks::empty();
-        mark_cpu_online(MAX_CORE_NUM);
-        mark_cpu_online(NO_CPU);
-        mark_cpu_online(usize::MAX);
-        assert_eq!(cpu_online_mask(), 0);
-    }
-
-    #[test]
-    fn a_cpu_with_no_slot_is_never_marked_ready_for_shootdowns() {
-        let _g = test_lock();
-        // This is the mask `remote_flush_tlb_on` turns straight into
-        // `targets`, and every target is indexed into `SHOOTDOWN_GOAL[me][..]`
-        // with no bound of its own.
-        let _m = Masks::empty();
-        mark_cpu_ipi_ready(MAX_CORE_NUM);
-        mark_cpu_ipi_ready(NO_CPU);
-        mark_cpu_ipi_ready(usize::MAX);
-        assert_eq!(IPI_READY.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn an_overflow_noted_for_a_cpu_with_no_slot_indexes_nothing() {
-        let _g = test_lock();
-        // The sharpest of the three: the guard admitted the id and the very
-        // next line indexed `IPI_OVERFLOW_GEN[cpuid]`, from the IPI publish
-        // path — interrupt context, locks held.
-        let _m = Masks::empty();
-        let before: alloc::vec::Vec<u64> = (0..MAX_CORE_NUM)
-            .map(|c| IPI_OVERFLOW_GEN[c].load(Ordering::SeqCst))
-            .collect();
-        note_ipi_queue_overflow(MAX_CORE_NUM);
-        note_ipi_queue_overflow(NO_CPU);
-        note_ipi_queue_overflow(usize::MAX);
-        for cpu in 0..MAX_CORE_NUM {
-            assert_eq!(
-                IPI_OVERFLOW_GEN[cpu].load(Ordering::SeqCst),
-                before[cpu],
-                "cpu {} has no business being touched by those ids",
-                cpu
-            );
-        }
-        // And the demand is still read through the same guard.
-        assert!(!overflow_pending(MAX_CORE_NUM));
-        assert!(!overflow_pending(NO_CPU));
-        assert!(!overflow_pending(usize::MAX));
-    }
-
-    #[test]
-    fn every_cpu_the_guards_do_admit_has_a_row_in_every_table() {
-        let _g = test_lock();
-        // The invariant the three guards exist to keep. Stated over the whole
-        // admitted range rather than over one id, so it still means something
-        // on a build that lowers MAX_CORE_NUM.
-        let _m = Masks::empty();
-        for cpu in 0..MAX_CORE_NUM {
-            mark_cpu_online(cpu);
-            mark_cpu_ipi_ready(cpu);
-        }
-        let admitted = cpu_online_mask() | IPI_READY.load(Ordering::SeqCst);
-        for_each_cpu(admitted, |cpu| {
-            assert!(
-                cpu < MAX_CORE_NUM,
-                "cpu {} was admitted but indexes no per-CPU row",
-                cpu
-            );
-            // Touch the rows a shootdown would, to say which ones they are.
-            let _ = SHOOTDOWN_SEQ[cpu].load(Ordering::Relaxed);
-            let _ = SHOOTDOWN_GOAL[0][cpu].load(Ordering::Relaxed);
-            let _ = IPI_OVERFLOW_GEN[cpu].load(Ordering::Relaxed);
-            let _ = ACTIVE_VMTOKEN[cpu].load(Ordering::Relaxed);
-        });
-    }
-
-    #[test]
-    fn a_cpu_with_no_slot_is_never_worth_kicking_even_if_a_mask_names_it() {
-        let _g = test_lock();
-        // Belt and braces: `wake_kick_wanted` bounds the id itself, so an
-        // online mask corrupted into naming a cpu past the tables stops here.
-        let _m = Masks::empty();
-        CPU_ONLINE.store(u64::MAX, Ordering::SeqCst);
-        assert!(!wake_kick_wanted(MAX_CORE_NUM));
-        assert!(!wake_kick_wanted(NO_CPU));
-        assert!(!wake_kick_wanted(usize::MAX));
-    }
-}
+#[path = "ipi_cpu_id_bounds_tests.rs"]
+mod cpu_id_bounds_tests;

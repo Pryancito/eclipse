@@ -157,13 +157,26 @@ pub fn cpu_family(cpuid1_eax: u32) -> u32 {
 const ZEN_CUR_TEMP_SHIFT: u32 = 21;
 /// With this bit set `CurTmp` uses the extended range, offset by -49 degrees.
 const ZEN_CUR_TEMP_RANGE_SEL: u32 = 1 << 19;
+/// `CUR_TEMP_TJ_SEL`, bits 17:16. Both set also means the extended range: the
+/// parts whose `CUR_TEMP` register is read-write report the range here and
+/// not in bit 19 (Linux `k10temp`, "Check range scale when CUR_TEMP register
+/// is read-write").
+const ZEN_CUR_TEMP_TJ_SEL_MASK: u32 = 0b11 << 16;
 
 /// AMD's reported-temperature register as `Tctl` in milli-degrees, the way
 /// `k10temp` reads it. The per-model `Tdie` offset some parts apply is not
 /// subtracted.
+///
+/// The extended range is taken on either condition `get_raw_temp()` checks:
+/// `(regval & CUR_TEMP_RANGE_SEL) || (regval & TJ_SEL) == TJ_SEL`. Only the
+/// first was read, so a part reporting through TJ_SEL read 49 degrees too hot
+/// -- above [`AMD_HOT_MC`] at idle -- and the governor walked every core down
+/// to its lowest ceiling and kept it there.
 pub fn amd_tctl_mc(regval: u32) -> i32 {
     let mut temp = ((regval >> ZEN_CUR_TEMP_SHIFT) as i32) * 125;
-    if regval & ZEN_CUR_TEMP_RANGE_SEL != 0 {
+    if regval & ZEN_CUR_TEMP_RANGE_SEL != 0
+        || regval & ZEN_CUR_TEMP_TJ_SEL_MASK == ZEN_CUR_TEMP_TJ_SEL_MASK
+    {
         temp -= 49_000;
     }
     temp
@@ -502,6 +515,24 @@ mod tests {
     #[test]
     fn and_shifts_down_by_forty_nine_in_the_extended_range() {
         assert_eq!(amd_tctl_mc((500 << 21) | (1 << 19)), 62_500 - 49_000);
+    }
+
+    /// Linux `k10temp` `get_raw_temp()` also takes the extended range when
+    /// `CUR_TEMP_TJ_SEL` (bits 17:16) reads `0b11`, with the range bit clear:
+    /// parts whose `CUR_TEMP` register is read-write report the range there.
+    /// Missed, they read 49 degrees too hot and the governor holds every core
+    /// at its lowest clock for the whole boot.
+    #[test]
+    fn tj_sel_of_both_ones_is_the_extended_range_too() {
+        assert_eq!(amd_tctl_mc((500 << 21) | (0b11 << 16)), 62_500 - 49_000);
+        // One bit of TJ_SEL is not the extended range.
+        assert_eq!(amd_tctl_mc((500 << 21) | (0b01 << 16)), 62_500);
+        assert_eq!(amd_tctl_mc((500 << 21) | (0b10 << 16)), 62_500);
+        // Both conditions at once still subtract only once.
+        assert_eq!(
+            amd_tctl_mc((500 << 21) | (1 << 19) | (0b11 << 16)),
+            62_500 - 49_000
+        );
     }
 
     #[test]
