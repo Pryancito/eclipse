@@ -41,6 +41,9 @@ struct PeerQueue {
     space: usize,
     /// The peer shut its receive side: a write answers `EPIPE` at once.
     read_closed: bool,
+    /// The size of the message a send last found too big for `space`
+    /// (`UnixInner::msg_room_need`), 0 if none is waiting.
+    need: usize,
 }
 
 /// `unix_writable`: whether a write on this end would return without
@@ -52,10 +55,18 @@ struct PeerQueue {
 /// `write` on a full socket came back `EAGAIN` -- an errno only a
 /// non-blocking fd may see -- and `poll(POLLOUT)` said "go ahead" to a
 /// writer that could not.
+///
+/// For a message socket "room" is room for the message that is waiting,
+/// not for one byte: a `SOCK_SEQPACKET` or `SOCK_DGRAM` message goes in
+/// whole or not at all, so a queue with less space than it was still
+/// "writable", and a blocking `sendmsg` went round `EAGAIN` -> `POLLOUT`
+/// ready -> `EAGAIN` without ever sleeping.
 fn write_would_not_block(write_closed: bool, peer: Option<PeerQueue>) -> bool {
     match peer {
         None => true,
-        Some(peer) => write_closed || peer.read_closed || peer.space > 0,
+        Some(peer) => {
+            write_closed || peer.read_closed || (peer.space > 0 && peer.space >= peer.need)
+        }
     }
 }
 
@@ -221,6 +232,13 @@ struct UnixInner {
     /// string under its own lock, as it always did, instead of locking the
     /// peer for its name.
     peer_name: String,
+    /// The size of a message (`SOCK_SEQPACKET`, `SOCK_DGRAM`) that found
+    /// too little room in this end's queue, 0 if none. Until the queue has
+    /// that much room `POLLOUT` stays off for its writer, and the drain
+    /// that makes the room wakes it: a drain that does not start from a
+    /// full queue would wake nobody, and one byte of room is not enough.
+    /// `wait_for_room` keeps the same size for a sender by address.
+    msg_room_need: usize,
 }
 
 /// How many datagram senders one full queue keeps a wake for. A sender left
@@ -245,6 +263,7 @@ impl UnixInner {
         PeerQueue {
             space: self.send_space(),
             read_closed: self.read_closed,
+            need: self.msg_room_need,
         }
     }
 
@@ -339,6 +358,7 @@ impl Default for UnixSocketState {
                 waiting_room: false,
                 dgram_sources: VecDeque::new(),
                 peer_name: String::new(),
+                msg_room_need: 0,
             })),
         }
     }
@@ -511,6 +531,9 @@ impl UnixSocketState {
         // before, so no blocking behavior is lost.
         let space = pi.send_space();
         if space == 0 {
+            if message {
+                pi.msg_room_need = data.len().max(1);
+            }
             full(&mut pi);
             drop(pi);
             self.wait_for_room(&peer, 1);
@@ -524,12 +547,17 @@ impl UnixSocketState {
             if data.len() > UNIX_STREAM_BUF_MAX {
                 return Err(LxError::EMSGSIZE);
             }
+            pi.msg_room_need = data.len();
             full(&mut pi);
             drop(pi);
             self.wait_for_room(&peer, data.len());
             return Err(LxError::EAGAIN);
         }
         let n = data.len().min(space);
+        // A message that waited for room has gone in.
+        if message && pi.msg_room_need != 0 {
+            pi.msg_room_need = 0;
+        }
         // The slot for the descriptors is reserved before the bytes are
         // charged, so that once they are, nothing between here and the
         // append can fail and leave one queued without the other.
@@ -1211,7 +1239,18 @@ impl Socket for UnixSocketState {
                 // `write` got `EAGAIN`, `UnixPollWait` found no room), so a
                 // drain from full is the one that has anyone to wake. The
                 // wake goes to the *peer's* bus, after our lock is released.
-                let peer = if was_full { inner.live_peer() } else { None };
+                // A message writer parks on less room than it needs instead,
+                // and is woken by the drain that makes that much.
+                let room_made =
+                    inner.msg_room_need != 0 && inner.send_space() >= inner.msg_room_need;
+                if room_made {
+                    inner.msg_room_need = 0;
+                }
+                let peer = if was_full || room_made {
+                    inner.live_peer()
+                } else {
+                    None
+                };
                 // A datagram that did not fit waits on any drain, full or
                 // not: it may have needed more room than was left.
                 let waiters = if inner.room_waiters.is_empty() {
@@ -2654,10 +2693,12 @@ mod write_room_tests {
         let room = PeerQueue {
             space: 1,
             read_closed: false,
+            need: 0,
         };
         let full = PeerQueue {
             space: 0,
             read_closed: false,
+            need: 0,
         };
         assert!(write_would_not_block(false, Some(room)));
         assert!(!write_would_not_block(false, Some(full)));
@@ -2669,8 +2710,56 @@ mod write_room_tests {
             Some(PeerQueue {
                 space: 0,
                 read_closed: true,
+                need: 0,
             })
         ));
+        // A message waiting for 20 bytes is not helped by 10.
+        let short = PeerQueue {
+            space: 10,
+            read_closed: false,
+            need: 20,
+        };
+        assert!(!write_would_not_block(false, Some(short)));
+        assert!(write_would_not_block(
+            false,
+            Some(PeerQueue { space: 20, ..short })
+        ));
+    }
+
+    /// A `SOCK_SEQPACKET` message bigger than the room left is `EAGAIN`,
+    /// and `POLLOUT` used to call any room at all writable: a blocking
+    /// `sendmsg` went `EAGAIN`, poll ready, `EAGAIN` for ever without
+    /// sleeping. Now it parks until there is room for the message, and the
+    /// drain that makes it -- which does not start from full -- wakes it.
+    #[test]
+    fn a_message_bigger_than_the_room_left_parks_until_it_fits() {
+        let (a, b) = pair();
+        a.set_socket_type(SocketType::SOCK_SEQPACKET);
+        b.set_socket_type(SocketType::SOCK_SEQPACKET);
+        Socket::write(&*a, &[1u8; 16], None).unwrap();
+        Socket::write(&*a, &vec![2u8; UNIX_STREAM_BUF_MAX - 16 - 10], None).unwrap();
+        assert_eq!(Socket::write(&*a, &[3u8; 20], None), Err(LxError::EAGAIN));
+        assert!(
+            !Socket::poll(&*a, PollEvents::OUT).1,
+            "ten bytes of room for a twenty-byte message is no room"
+        );
+        let (wakes, waker) = counting_waker();
+        let (polled, fut) = poll_out(&a, &waker);
+        assert!(polled.is_pending(), "the blocking sender must sleep");
+        let mut buf = [0u8; 16];
+        assert_eq!(read_now(&b, &mut buf), 16);
+        assert_eq!(
+            wakes.0.load(Ordering::SeqCst),
+            1,
+            "the drain that makes room for the message wakes its sender"
+        );
+        let mut fut = fut;
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(
+            Pin::new(&mut fut).poll(&mut cx),
+            Poll::Ready(Ok(PollStatus { write: true, .. }))
+        ));
+        assert_eq!(Socket::write(&*a, &[3u8; 20], None), Ok(20));
     }
 
     #[test]
