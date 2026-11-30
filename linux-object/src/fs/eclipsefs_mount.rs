@@ -516,7 +516,10 @@ fn stat_to_metadata(st: &eclipsefs::InodeStat) -> Metadata {
         dev: 0,
         inode: st.ino as usize,
         size: st.size as usize,
-        blk_size: 512,
+        // `st_blksize`, the filesystem's block (the "preferred block size
+        // for efficient filesystem I/O", stat(2)); `st_blocks` stays in the
+        // 512-byte units stat(2) fixes for it.
+        blk_size: eclipsefs::format::BLOCK_SIZE as usize,
         blocks: st.nbytes.div_ceil(512) as usize,
         atime: ts(st.atime),
         mtime: ts(st.mtime),
@@ -1153,13 +1156,18 @@ mod tests {
         assert_eq!(st.nbytes, 100, "a file that small is stored in its inode");
         assert_eq!(md.size, 100);
         assert!(md.blocks >= 1, "100 bytes occupy a block, not none");
-        assert_eq!(md.blocks as u64, st.nbytes.div_ceil(md.blk_size as u64));
+        assert_eq!(md.blocks as u64, st.nbytes.div_ceil(512));
 
         // A big one takes whole filesystem blocks, and that is where the
-        // unit the count is in shows: `blocks` is a number of `blk_size`
-        // bytes, and `linux-syscall` hands both to the program as they are
-        // (`st_blocks` and `st_blksize` in `file/stat.rs`), so a count in
-        // some other unit is a size wrong by a factor.
+        // unit the count is in shows. `linux-syscall` hands both numbers to
+        // the program as they are (`st_blocks` and `st_blksize` in
+        // `file/stat.rs`), and they are two different things: `st_blocks`
+        // is in 512-byte units whatever the filesystem (stat(2)), while
+        // `st_blksize` is the "preferred block size for efficient
+        // filesystem I/O" -- the filesystem's block, 4096 here, as btrfs
+        // reports its sectorsize. glibc's stdio sizes its buffers from
+        // `st_blksize` (`_IO_file_doallocate`), and so do cp and cat their
+        // reads: 512 made every one of them do eight times the syscalls.
         let big = root.create("big", FileType::File, 0o644).unwrap();
         let payload = [2u8; 10_000];
         assert_eq!(big.write_at(0, &payload).unwrap(), payload.len());
@@ -1167,13 +1175,12 @@ mod tests {
         let md = big.metadata().unwrap();
         assert_eq!(md.size, payload.len(), "the file's length, not its extents");
         assert!(st.nbytes >= payload.len() as u64, "{}", st.nbytes);
-        assert_eq!(md.blk_size, 512, "the unit POSIX counts st_blocks in");
+        assert_eq!(md.blk_size, 4096, "st_blksize is the filesystem's block");
         assert_eq!(
             md.blocks as u64,
-            st.nbytes.div_ceil(md.blk_size as u64),
-            "{} bytes in blocks of {}",
+            st.nbytes.div_ceil(512),
+            "{} bytes in the 512-byte units POSIX counts st_blocks in",
             st.nbytes,
-            md.blk_size
         );
 
         // setuid, setgid and the sticky bit sit above the nine permission

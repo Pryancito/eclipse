@@ -521,12 +521,14 @@ fn btrfs_kind(type_: FileType) -> Result<FileKind> {
     })
 }
 
-fn stat_to_metadata(st: &btrfs::InodeStat) -> Metadata {
+/// `blk_size` is `st_blksize`, the sectorsize as `btrfs_getattr` gives it;
+/// `blocks` is `st_blocks`, in 512-byte units whatever the sectorsize.
+fn stat_to_metadata(st: &btrfs::InodeStat, blk_size: usize) -> Metadata {
     Metadata {
         dev: 0,
         inode: st.ino as usize,
         size: st.size as usize,
-        blk_size: 512,
+        blk_size,
         blocks: st.nbytes.div_ceil(512) as usize,
         atime: Timespec {
             sec: st.atime.0 as i64,
@@ -660,7 +662,7 @@ impl INode for BtrfsMountINode {
                 st.nbytes = st.nbytes.max(end);
             }
         }
-        Ok(stat_to_metadata(&st))
+        Ok(stat_to_metadata(&st, fs.sectorsize()))
     }
 
     fn set_metadata(&self, metadata: &Metadata) -> Result<()> {
@@ -719,7 +721,7 @@ impl INode for BtrfsMountINode {
                 let metadata = {
                     let mut fs = self.fs.inner.lock();
                     let st = fs.stat(entry.ino).map_err(map_err)?;
-                    stat_to_metadata(&st)
+                    stat_to_metadata(&st, fs.sectorsize())
                 };
                 Ok((metadata, entry.name.clone()))
             }
@@ -1491,20 +1493,32 @@ mod mount_glue_tests {
     }
 
     /// `st_blocks` is counted in 512-byte units and rounds *up*: a one-byte
-    /// file still occupies a block, and `du` adds these up.
+    /// file still occupies a block, and `du` adds these up. `st_blksize` is
+    /// another number: the "preferred block size for efficient filesystem
+    /// I/O" (stat(2)), which Linux btrfs answers with the sectorsize
+    /// (`btrfs_getattr`: `stat->blksize = fs_info->sectorsize`). 512 there
+    /// made glibc's stdio and coreutils move eight times the syscalls.
     #[test]
     fn the_block_count_rounds_up_in_512_byte_units() {
         let mut st = a_stat();
         st.nbytes = 8192;
-        let m = stat_to_metadata(&st);
-        assert_eq!(m.blk_size, 512, "the unit blocks are counted in");
-        assert_eq!(m.blocks, 16);
+        let m = stat_to_metadata(&st, 4096);
+        assert_eq!(m.blk_size, 4096, "st_blksize is the sectorsize");
+        assert_eq!(m.blocks, 16, "in 512-byte units, not sectors");
 
         st.nbytes = 1;
-        assert_eq!(stat_to_metadata(&st).blocks, 1, "one byte is one block");
+        assert_eq!(
+            stat_to_metadata(&st, 4096).blocks,
+            1,
+            "one byte is one block"
+        );
 
         st.nbytes = 513;
-        assert_eq!(stat_to_metadata(&st).blocks, 2, "a part block is a block");
+        assert_eq!(
+            stat_to_metadata(&st, 4096).blocks,
+            2,
+            "a part block is a block"
+        );
     }
 
     /// `st_size` is how long the file is; `nbytes` is what it costs on disk.
@@ -1515,7 +1529,7 @@ mod mount_glue_tests {
         let mut st = a_stat();
         st.size = 5000;
         st.nbytes = 8192;
-        assert_eq!(stat_to_metadata(&st).size, 5000);
+        assert_eq!(stat_to_metadata(&st, 4096).size, 5000);
     }
 
     /// The top bits of `st_mode` are the file type, which `Metadata` carries
@@ -1526,7 +1540,7 @@ mod mount_glue_tests {
         let mut st = a_stat();
         st.kind = FileKind::Dir;
         st.mode = 0o40_755;
-        let m = stat_to_metadata(&st);
+        let m = stat_to_metadata(&st, 4096);
         assert_eq!(m.mode, 0o755, "permissions only");
         assert_eq!(m.type_, FileType::Dir, "the type is carried apart");
     }
@@ -1536,7 +1550,7 @@ mod mount_glue_tests {
     /// second and shows up as a file that `make` thinks is older than itself.
     #[test]
     fn every_timestamp_keeps_its_own_seconds_and_nanoseconds() {
-        let m = stat_to_metadata(&a_stat());
+        let m = stat_to_metadata(&a_stat(), 4096);
         assert_eq!((m.atime.sec, m.atime.nsec), (11, 111));
         assert_eq!((m.mtime.sec, m.mtime.nsec), (22, 222));
         assert_eq!((m.ctime.sec, m.ctime.nsec), (33, 333));
