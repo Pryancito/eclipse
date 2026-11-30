@@ -2487,25 +2487,74 @@ mod ipi_tests {
         assert!(seq(1) > earlier);
     }
 
+    /// A wake that finds the queue empty while an initiator is still waiting
+    /// on it publishes nothing that initiator could take for its flush.
+    ///
+    /// The state is the one a nested interrupt sees: a drain already in flight
+    /// on the target has consumed the initiator's entry (`chead` advanced) but
+    /// has not flushed or published yet, and an IRQ lands inside it. Its ack
+    /// peeks an empty queue with no overflow -- a pure wake. Publishing the
+    /// consumed index, a `+1`, or the overflow generation from there would let
+    /// the initiator return and free a frame the target still maps. The test
+    /// this replaces stored `ACK_ACTIVE = false` and asserted `!done`, which
+    /// the wait had already proved: it never delivered a wake at all.
+    ///
+    /// The initiator re-kicks every `1 << REKICK_SHIFT` spins, and a re-kick
+    /// landing inside the window makes the ack a real drain of a real entry,
+    /// which may legitimately complete it. So the window is checked for one
+    /// (the tail moved) and the attempt retried, never misread.
     #[test]
     fn a_pure_wake_on_the_target_is_not_the_acknowledgement_the_initiator_wants() {
         let _g = test_lock();
         let _smp = Smp::with(2);
-        let done = alloc::sync::Arc::new(AtomicBool::new(false));
-        let flag = done.clone();
-        let t = std::thread::spawn(move || {
-            remote_flush_tlb_on(0, Some(0x9000), None);
-            flag.store(true, Ordering::SeqCst);
-        });
-        wait_until_waiting(0, &done);
-        // The target takes an interrupt but its drain finds… whatever the
-        // enqueue/signal race left it. A wake that consumed nothing publishes
-        // nothing, so the initiator is still waiting afterwards.
-        SHOOTDOWN_ACK_ACTIVE[1].store(false, Ordering::SeqCst);
-        assert!(!done.load(Ordering::SeqCst));
-        tlb_shootdown_ack_on(1);
-        wait_until("the shootdown to finish", || done.load(Ordering::SeqCst));
-        t.join().unwrap();
+        for _attempt in 0..32 {
+            let done = alloc::sync::Arc::new(AtomicBool::new(false));
+            let flag = done.clone();
+            let t = std::thread::spawn(move || {
+                remote_flush_tlb_on(0, Some(0x9000), None);
+                flag.store(true, Ordering::SeqCst);
+            });
+            wait_until_waiting(0, &done);
+            let q = ipi_queue(1).unwrap();
+            let before = seq(1);
+            let ovf_ack = IPI_OVERFLOW_ACK[1].load(Ordering::SeqCst);
+            let chead = q.chead();
+            let ptail = q.ptail();
+            assert!(ptail > chead, "the initiator's entry is not in the queue");
+            // The in-flight drain's consume, without its flush or publish.
+            q.chead.store(ptail, Ordering::SeqCst);
+            flush_probe::reset();
+            tlb_shootdown_ack_on(1);
+            let raced = q.ptail() != ptail;
+            if !raced {
+                assert!(flush_probe::flushes().is_empty(), "a wake is not a flush");
+                assert_eq!(seq(1), before, "a pure wake published a flush watermark");
+                assert_eq!(
+                    IPI_OVERFLOW_ACK[1].load(Ordering::SeqCst),
+                    ovf_ack,
+                    "a pure wake acknowledged an overflow"
+                );
+                let until = std::time::Instant::now() + std::time::Duration::from_millis(20);
+                while std::time::Instant::now() < until {
+                    assert!(
+                        !done.load(Ordering::SeqCst),
+                        "the initiator took a pure wake for its acknowledgement"
+                    );
+                    std::thread::yield_now();
+                }
+            }
+            // Hand the entry back to the drain that owns it, and let it finish.
+            let _ = q
+                .chead
+                .compare_exchange(ptail, chead, Ordering::SeqCst, Ordering::SeqCst);
+            tlb_shootdown_ack_on(1);
+            wait_until("the shootdown to finish", || done.load(Ordering::SeqCst));
+            t.join().unwrap();
+            if !raced {
+                return;
+            }
+        }
+        panic!("every attempt was raced by a re-kick; the window was never seen");
     }
 
     #[test]
