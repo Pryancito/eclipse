@@ -837,9 +837,9 @@ impl VmAddressRegion {
         let _allow_faults = allow_faults;
         let mut guard = self.inner.lock();
         let inner = guard.as_mut().ok_or(ZxError::BAD_STATE)?;
-        // `vm.max_map_count`, before anything changes: the new mapping, and
-        // a hole an `overwrite` may punch in the middle of another.
-        inner.vm_size.room_for(1 + overwrite as usize)?;
+        // `vm.max_map_count` as `do_mmap` asks it, before anything changes; a
+        // hole `overwrite` punches is `unmap_inner_why`'s check, before any cut.
+        inner.vm_size.room_for_mmap()?;
         // `determine_offset` refuses an explicit offset whose range is not FREE
         // (`test_map`) and reports INVALID_ARGS. That made `overwrite` dead code
         // for explicit placement: the range being occupied is precisely the case
@@ -996,13 +996,13 @@ impl VmAddressRegion {
         // inserted at its own start. Non-overlap of the result guarantees no key
         // collision: at most one mapping straddles `end`, so at most one
         // reinsertion lands at `end`.
-        // A hole in the middle of one mapping leaves two: `__split_vma`'s
-        // `vm.max_map_count` check, before anything is cut.
+        // A hole in a mapping's middle leaves two: the split's `map_count >=
+        // max`, before any cut. A trimmed edge Linux never refuses, past it too.
         let keys = Self::overlapping_keys(inner, begin, end);
-        let splits = keys
-            .iter()
-            .any(|k| *k < begin && inner.mappings[k].end_addr() > end);
-        inner.vm_size.room_for(splits as usize)?;
+        let hole = |k: &usize| *k < begin && inner.mappings[k].end_addr() > end;
+        if keys.iter().any(hole) {
+            inner.vm_size.room_for(1)?;
+        }
         let mut new_maps = Vec::new();
         for key in keys {
             let map = inner

@@ -81,6 +81,17 @@ impl VmSizeMeter {
         Ok(())
     }
 
+    /// Room for one new mapping, as `do_mmap` asks it: `if (mm->map_count >
+    /// sysctl_max_map_count) return -ENOMEM;`, before the mapping is
+    /// added. That is one more than [`room_for(1)`](Self::room_for) lets
+    /// through -- a map at exactly 65530 succeeds and leaves 65531 -- and
+    /// it is Linux's own asymmetry: the split and `mremap` checks are the
+    /// stricter `>=` ones, so a program that counts on reaching 65531 with
+    /// `mmap` and not with `munmap` sees what it sees on Linux.
+    pub(super) fn room_for_mmap(&self) -> crate::ZxResult {
+        self.room_for(0)
+    }
+
     /// Mappings across the tree now (`map_count`).
     #[cfg(test)]
     pub(super) fn count(&self) -> usize {

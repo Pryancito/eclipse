@@ -124,9 +124,12 @@ fn meter(vmar: &Arc<VmAddressRegion>) -> Arc<super::vmar_vm_size::VmSizeMeter> {
 }
 
 /// `vm.max_map_count`: the address space counts its mappings, the whole
-/// tree's, and refuses the one past 65530 with NO_MEMORY (ENOMEM), as
-/// `mmap_region` does -- and a hole punched in the middle of a mapping,
-/// which leaves two, as `__split_vma` does.
+/// tree's, and refuses a new one with NO_MEMORY (ENOMEM) once it already
+/// holds more than 65530, as `do_mmap` does (`if (mm->map_count >
+/// sysctl_max_map_count) return -ENOMEM;`, asked before the mapping is
+/// added, so the count can reach 65531) -- and a hole punched in the middle
+/// of a mapping, which leaves two, once it holds 65530, as the split in
+/// `vms_gather_munmap_vmas` does (`map_count >= sysctl_max_map_count`).
 #[test]
 fn the_mappings_of_an_address_space_stop_at_max_map_count() {
     use super::vmar_vm_size::MAX_MAP_COUNT;
@@ -152,8 +155,14 @@ fn the_mappings_of_an_address_space_stop_at_max_map_count() {
     m.mapped(MAX_MAP_COUNT - 3);
     vmar.map_at(8 * PAGE_SIZE, one_page_vmo(), 0, PAGE_SIZE, MMUFlags::READ)
         .unwrap();
+    assert_eq!(m.count(), MAX_MAP_COUNT);
+    // At exactly the limit `do_mmap` still lets one more through ...
+    vmar.map_at(10 * PAGE_SIZE, one_page_vmo(), 0, PAGE_SIZE, MMUFlags::READ)
+        .unwrap();
+    assert_eq!(m.count(), MAX_MAP_COUNT + 1);
+    // ... and past it, nothing.
     assert_eq!(
-        vmar.map_at(10 * PAGE_SIZE, one_page_vmo(), 0, PAGE_SIZE, MMUFlags::READ)
+        vmar.map_at(12 * PAGE_SIZE, one_page_vmo(), 0, PAGE_SIZE, MMUFlags::READ)
             .err(),
         Some(ZxError::NO_MEMORY)
     );
@@ -169,6 +178,7 @@ fn the_mappings_of_an_address_space_stop_at_max_map_count() {
     // Trimming an edge leaves one, and unmapping gives room back.
     vmar.unmap(base, PAGE_SIZE).unwrap();
     vmar.unmap(base + 8 * PAGE_SIZE, PAGE_SIZE).unwrap();
+    vmar.unmap(base + 10 * PAGE_SIZE, PAGE_SIZE).unwrap();
     assert_eq!(m.count(), MAX_MAP_COUNT - 1);
     vmar.unmap(base + 2 * PAGE_SIZE, PAGE_SIZE).unwrap();
     m.unmapped(MAX_MAP_COUNT - 3);
