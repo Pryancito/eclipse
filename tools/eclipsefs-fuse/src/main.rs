@@ -101,6 +101,7 @@ fn errno(e: Error) -> i32 {
         Error::NoSpace => libc::ENOSPC,
         Error::Invalid => libc::EINVAL,
         Error::NoKey => libc::ENOKEY,
+        Error::CrossDevice => libc::EXDEV,
     }
 }
 

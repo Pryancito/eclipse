@@ -87,7 +87,8 @@ pub(crate) fn file_end(off: u64, len: u64) -> Result<u64> {
 /// Version of the on-disk format new filesystems get (v0.4.0).
 pub const ECLIPSEFS_VERSION: u32 = cowfmt::VERSION4;
 
-/// Crate-wide error type (same variants as `btrfs::Error`).
+/// Crate-wide error type (the variants of `btrfs::Error`, plus the
+/// `NoKey` and `CrossDevice` that only EclipseFS returns).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     /// Device I/O failed.
@@ -115,6 +116,13 @@ pub enum Error {
     /// The encryption key of the file or directory has not been added
     /// (`ENOKEY`).
     NoKey,
+    /// A link or rename between two places a name cannot move between in
+    /// place (`EXDEV`): two subvolumes, or two encryption policies. Linux
+    /// answers these with `EXDEV` (`btrfs_link`, `btrfs_rename`,
+    /// `fscrypt_prepare_link`, `__fscrypt_prepare_rename`) precisely so
+    /// that `mv` falls back to copy and unlink; any other errno makes it
+    /// give up.
+    CrossDevice,
 }
 
 pub type Result<T> = core::result::Result<T, Error>;

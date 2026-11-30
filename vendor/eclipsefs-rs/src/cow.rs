@@ -2892,9 +2892,14 @@ impl CowFs {
     }
 
     /// Two handles in one subvolume (links and renames cannot cross).
+    ///
+    /// Crossing is `EXDEV`, as on btrfs (`btrfs_link`: the inode's root is
+    /// not the directory's; `btrfs_rename`: `root != dest`). That errno is
+    /// what `mv` reads as "copy and unlink"; it used to be `Unsupported`,
+    /// which reached the program as `EPERM` and made `mv /home/x /` give up.
     fn same_subvol(a: u64, b: u64) -> Result<()> {
         if split(a).0 != split(b).0 {
-            return Err(Error::Unsupported("cross-subvolume link or rename"));
+            return Err(Error::CrossDevice);
         }
         Ok(())
     }
