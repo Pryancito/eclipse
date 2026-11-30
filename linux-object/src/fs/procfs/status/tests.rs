@@ -640,13 +640,18 @@ fn vmhwm_holds_the_resident_peak_after_the_memory_is_gone() {
     assert_eq!(kb(&after, "VmHWM"), 256, "the peak stays: {:?}", after);
 }
 
-/// `VmRSS:` is a walk of the committed pages and `VmHWM:` the page table's
-/// count, and the walk can read more: pages already in an object -- a file's
-/// cache, here a written VMO -- count there before this process has touched
-/// them. Linux writes `max(hiwater_rss, rss)`, so `VmHWM:` is never below
-/// `VmRSS:`; nor is it here.
+/// `VmRSS:` is what this process has MAPPED, not what the objects behind
+/// its mappings hold. Linux's is `get_mm_rss(mm)`, the sum of the
+/// `MM_FILEPAGES`, `MM_ANONPAGES` and `MM_SHMEMPAGES` counters, and those move
+/// only as page-table entries are installed and torn down (`inc_mm_counter`
+/// in `set_pte_range` / `do_anonymous_page`): a page in the cache that this
+/// process never touched is in nobody's RSS. This test used to map a written
+/// VMO without faulting it in and pin `VmRSS:` at the whole 64 kB, the walk
+/// of the object's committed pages, so every process mapping a cached file
+/// -- a shared library, a font, a memfd another process filled -- read as
+/// fully resident. And `VmHWM:` is `max(hiwater_rss, rss)`, so never below.
 #[test]
-fn vmhwm_is_never_below_vmrss() {
+fn vmrss_counts_only_the_pages_this_process_has_mapped() {
     use zircon_object::vm::{MMUFlags, VmObject};
     const PAGES: usize = 16;
     let (_job, proc, _thread) = a_process(45_388);
@@ -659,22 +664,45 @@ fn vmhwm_is_never_below_vmrss() {
     let vmo = VmObject::new_paged(PAGES);
     vmo.write(0, &alloc::vec![7u8; PAGES * 4096]).unwrap();
     // Mapped the way `mmap` maps (`map_range` false): nothing is faulted in,
-    // so the page table holds none of the pages the walk finds.
-    proc.vmar()
+    // so the page table holds none of the pages the object has.
+    let vmar = proc.vmar();
+    let addr = vmar
         .map_ext(
             Some(0x3_7800_0000),
             vmo,
             0,
             PAGES * 4096,
             MMUFlags::RXW | MMUFlags::USER,
-            MMUFlags::READ | MMUFlags::USER,
+            MMUFlags::READ | MMUFlags::WRITE | MMUFlags::USER,
             false,
             false,
             false,
         )
         .unwrap();
+    // `statm` field 2 and `stat` field 24 are the same `get_mm_rss`, in pages.
+    let rss_pages = |proc: &Process| -> (u64, u64) {
+        let statm = proc_pid_statm(proc);
+        let stat = proc_pid_stat(proc);
+        let tail = &stat[stat.rfind(')').unwrap() + 2..];
+        (
+            statm.split(' ').nth(1).unwrap().parse().unwrap(),
+            tail.split(' ').nth(24 - 3).unwrap().parse().unwrap(),
+        )
+    };
     let status = proc_pid_status(&proc);
-    assert_eq!(kb(&status, "VmRSS"), 64, "{:?}", status);
+    assert_eq!(kb(&status, "VmRSS"), 0, "{:?}", status);
+    assert_eq!(kb(&status, "VmHWM"), 0, "{:?}", status);
+    assert_eq!(rss_pages(&proc), (0, 0));
+
+    // Write faults, which map the one page each: a read fault would also map
+    // the fault-around window (sixteen pages, Linux's `fault_around_bytes`).
+    for i in 0..4 {
+        vmar.handle_page_fault(addr + i * 4096, MMUFlags::WRITE | MMUFlags::USER)
+            .unwrap();
+    }
+    let status = proc_pid_status(&proc);
+    assert_eq!(kb(&status, "VmRSS"), 16, "{:?}", status);
+    assert_eq!(rss_pages(&proc), (4, 4));
     assert!(
         kb(&status, "VmHWM") >= kb(&status, "VmRSS"),
         "VmHWM below VmRSS: {:?}",

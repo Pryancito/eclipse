@@ -8,13 +8,14 @@
 //! here (`0x3`); Linux also sets `PIDFD_INFO_CGROUPID`, which Eclipse cannot
 //! (it has no cgroups), and neither sets `PIDFD_INFO_EXIT` for a task that
 //! has not been reaped. A pid that is gone — a non-leader thread that has
-//! exited, a process that has been reaped — is `ESRCH`, and a call with a
-//! struct of another size, or on an fd that is not a pidfd, is `ENOTTY`.
+//! exited, a process that has been reaped — is `ESRCH`. Any struct size from
+//! the first version's 64 bytes up is answered; a smaller one, or a call on
+//! an fd that is not a pidfd, is `ENOTTY`.
 //!
 //! The call goes through `sys_ioctl`, so these also check that a pidfd is
 //! not caught by any of the special ioctl paths before its own handler.
 //!
-//! Fixed pids live in 49_36x here.
+//! Fixed pids live in 49_36x and 49_381-49_382 here.
 
 use super::*;
 use crate::on_a_thread::on_a_thread;
@@ -33,9 +34,17 @@ const PIDFD_GET_INFO: usize = 0xc048_ff0b;
 /// the low 32 bits, so this reaches the handler exactly as the clean value
 /// does.
 const PIDFD_GET_INFO_MUSL: usize = 0xffff_ffff_c048_ff0b;
-/// The same command with a 24-byte struct (`0x18`): a different number, which
-/// is why a short struct is `ENOTTY`, not a truncated answer.
+/// The same command with a 24-byte struct (`0x18`): smaller than the first
+/// version of the struct (`PIDFD_INFO_SIZE_VER0`, 64), so
+/// `extensible_ioctl_valid` refuses it and the answer is `ENOTTY`.
 const PIDFD_GET_INFO_SHORT: usize = 0xc018_ff0b;
+/// The command as the 6.13 and 6.14 headers spell it, with the 64-byte first
+/// version of the struct (`PIDFD_INFO_SIZE_VER0`): systemd built against them
+/// sends this one.
+const PIDFD_GET_INFO_VER0: usize = 0xc040_ff0b;
+/// A struct larger than the kernel's (80 bytes), as headers newer than it
+/// would declare it.
+const PIDFD_GET_INFO_LARGER: usize = 0xc050_ff0b;
 /// `PIDFD_INFO_PID | PIDFD_INFO_CREDS`, and neither `CGROUPID` (`1 << 2`) nor
 /// `EXIT` (`1 << 3`).
 const MASK_PID_CREDS: u64 = 0b11;
@@ -188,8 +197,11 @@ fn a_gone_pid_is_esrch_and_writes_nothing() {
     });
 }
 
-/// Another request, or `PIDFD_GET_INFO` with a struct of another size, is
-/// `ENOTTY` — the command a pidfd does not answer — and writes nothing.
+/// Another request, or `PIDFD_GET_INFO` with a struct smaller than its first
+/// version, is `ENOTTY` — the command a pidfd does not answer — and writes
+/// nothing. Linux 6.18's `extensible_ioctl_valid` refuses a size below
+/// `PIDFD_INFO_SIZE_VER0` before `pidfd_info` runs (6.13 to 6.16 said
+/// `EINVAL` for it from inside `pidfd_info`).
 #[test]
 fn an_unknown_request_is_enotty() {
     let target = a_process(49_369);
@@ -210,9 +222,64 @@ fn an_unknown_request_is_enotty() {
                 sys.sys_ioctl(fd, PIDFD_GET_INFO_SHORT, buf.as_mut_ptr() as usize, 0, 0)
                     .await,
                 Err(LxError::ENOTTY),
-                "a struct of the wrong size is a different number"
+                "a struct smaller than the first version"
             );
             assert_eq!(buf, [0u8; 72], "and writes nothing");
+        })
+    });
+}
+
+/// `PIDFD_GET_INFO` is an EXTENSIBLE ioctl: Linux matches the direction,
+/// type and number (`extensible_ioctl_valid(cmd, PIDFD_GET_INFO,
+/// PIDFD_INFO_SIZE_VER0)`) and answers any size of at least 64 with
+/// `copy_struct_to_user`, which writes what both sides know and zeroes the
+/// rest of a larger struct. Only the 72-byte number used to be accepted, so a
+/// caller built against the 6.13 headers (the 64-byte struct the ioctl
+/// shipped with) got `ENOTTY` and fell back to parsing `/proc`.
+#[test]
+fn any_struct_size_from_the_first_version_up_is_answered() {
+    let target = a_process(49_381);
+    let tpid = target.id();
+    let t = target.clone();
+    on_a_thread(&a_process(49_382), move |sys| {
+        Box::pin(async move {
+            let fd = sys
+                .linux_process()
+                .add_file(PidFd::new(t, OpenFlags::empty()))
+                .unwrap();
+            // The 64-byte struct: filled, and nothing past it touched.
+            let mut buf = [0xaau8; 80];
+            assert_eq!(
+                sys.sys_ioctl(fd, PIDFD_GET_INFO_VER0, buf.as_mut_ptr() as usize, 0, 0)
+                    .await,
+                Ok(0)
+            );
+            assert_eq!(u64_at(&buf, 0), MASK_PID_CREDS, "mask");
+            assert_eq!(u32_at(&buf, 16) as u64, tpid, "pid");
+            assert_eq!(i32_at(&buf, 60), 0, "exit_code");
+            assert_eq!(buf[64..], [0xaau8; 16], "past the caller's struct");
+            // An 80-byte struct: the 72 the kernel knows, then zeroes.
+            let mut buf = [0xaau8; 88];
+            assert_eq!(
+                sys.sys_ioctl(fd, PIDFD_GET_INFO_LARGER, buf.as_mut_ptr() as usize, 0, 0)
+                    .await,
+                Ok(0)
+            );
+            assert_eq!(u32_at(&buf, 16) as u64, tpid, "pid");
+            assert_eq!(buf[64..80], [0u8; 16], "the kernel's tail and the zeroes");
+            assert_eq!(buf[80..], [0xaau8; 8], "past the caller's struct");
+            // Number 11 of another type, or another direction, is not this
+            // ioctl.
+            assert_eq!(
+                sys.sys_ioctl(fd, 0xc048_fe0b, buf.as_mut_ptr() as usize, 0, 0)
+                    .await,
+                Err(LxError::ENOTTY)
+            );
+            assert_eq!(
+                sys.sys_ioctl(fd, 0x8048_ff0b, buf.as_mut_ptr() as usize, 0, 0)
+                    .await,
+                Err(LxError::ENOTTY)
+            );
         })
     });
 }

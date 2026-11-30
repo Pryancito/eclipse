@@ -368,10 +368,12 @@ fn a_window_that_walks_past_off_t_is_eoverflow_and_copying_everything_from_zero_
     // test on `offset + count`, and the two halves of that distinction are
     // both here. A count with its top bit set from position 1 wraps, which
     // is `EOVERFLOW` and not `EINVAL` -- a caller told `EINVAL` looks at
-    // its offset, which is fine. The same count from position 0 does not
-    // wrap, and `sendfile(out, in, NULL, SIZE_MAX)` is the "copy the lot"
-    // idiom that Linux accepts and clamps, so rejecting it here would
-    // break a program that works there.
+    // its offset, which is fine. `sendfile` is not `copy_file_range`,
+    // though: `do_sendfile` calls `rw_verify_area` on the count as given,
+    // and its first line is `if ((ssize_t) count < 0) return -EINVAL`, so
+    // `SIZE_MAX` is `EINVAL` there whatever the offset. The "copy the lot"
+    // idiom that works is `SSIZE_MAX`, which is clamped to `MAX_RW_COUNT`
+    // only after that check. This test used to bless `SIZE_MAX` as `Ok`.
     let proc = a_process(45_805, "copy-ovf", "copy_ovf");
     let dir_path = String::from("/copy_ovf");
     on_a_thread(&proc, move |sys| {
@@ -419,6 +421,30 @@ fn a_window_that_walks_past_off_t_is_eoverflow_and_copying_everything_from_zero_
                     FileDesc::from(src),
                     at(&mut from_zero),
                     usize::MAX,
+                )
+                .await,
+                Err(LxError::EINVAL),
+                "a count with its sign bit set was taken"
+            );
+            assert_eq!(
+                sys.sys_sendfile(
+                    FileDesc::from(dst),
+                    FileDesc::from(src),
+                    no_offset(),
+                    usize::MAX
+                )
+                .await,
+                Err(LxError::EINVAL),
+                "and without an offset too"
+            );
+            assert_eq!(from_zero, 0);
+            assert!(bytes_of(&lp, &alloc::format!("{}/dst", dir_path), 16).is_empty());
+            assert_eq!(
+                sys.sys_sendfile(
+                    FileDesc::from(dst),
+                    FileDesc::from(src),
+                    at(&mut from_zero),
+                    isize::MAX as usize,
                 )
                 .await,
                 Ok(10),

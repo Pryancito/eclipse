@@ -20,6 +20,8 @@ use crate::process::ProcessExt;
 /// `/proc/<pid>/cmdline` and `environ` out of the process's memory.
 mod arg_area;
 #[cfg(test)]
+mod comm_field_tests;
+#[cfg(test)]
 mod comm_tests;
 /// `/proc/cpuinfo`, in its own file for the size ratchet.
 mod cpuinfo;
@@ -221,9 +223,9 @@ fn may_read_innards_between(caller: Option<&Arc<Process>>, target: &Process) -> 
     )
 }
 
-/// The name of a process or thread as `/proc` carries it: the basename,
-/// without the parentheses that frame field 2 of `/proc/<pid>/stat`, cut to
-/// what Linux stores.
+/// A name as `/proc` carries it once it is a name: cut to what Linux stores,
+/// at the first NUL, and without the parentheses that frame field 2 of
+/// `/proc/<pid>/stat`.
 ///
 /// The cut is `TASK_COMM_LEN - 1` **BYTES**, on a character boundary; it used
 /// to be fifteen CHARACTERS. `set_task_comm` copies fifteen bytes and every
@@ -231,18 +233,30 @@ fn may_read_innards_between(caller: Option<&Arc<Process>>, target: &Process) -> 
 /// the sixteen-wide NAME column of `/proc/perf/tasks` right here. Fifteen
 /// characters of a name that is not ASCII are up to sixty bytes (a name of
 /// fifteen `ñ` measured thirty), so a Spanish basename came out twice as wide
-/// as the column it was aligned against. `comm_from_user_bytes` already cuts
-/// what `prctl(PR_SET_NAME)` passes to fifteen bytes; this is the same cut for
-/// the names that come from a path instead. Stopping at the character before
+/// as the column it was aligned against. Stopping at the character before
 /// the limit rather than at the byte keeps the string valid UTF-8, which is
 /// the one thing Linux does not have to care about.
-fn sanitize_comm(name: &str) -> String {
+///
+/// A NUL ends the name, as it does in Linux: `strncpy_from_user` stops there
+/// and `__set_task_comm` copies a C string. It used to become `_`, so a name
+/// Linux stores as "na" read back as "na_me".
+///
+/// The parentheses are this kernel's own deviation, kept on purpose: `(` and
+/// `)` become `_` so the `threads` listing, which puts the name between
+/// them, needs no rule for finding its end. Linux prints them as they are
+/// and its readers split at the last `)`.
+///
+/// No basename cut here: that is what exec does to a PATH, and
+/// [`exec_comm`] does it. A name set with `prctl(PR_SET_NAME)` or written to
+/// `/proc/*/comm` is stored by `__set_task_comm` as given, so "IPC I/O
+/// Child" -- a Firefox thread -- reads back whole, as `PR_GET_NAME` gives it.
+fn set_comm(name: &str) -> String {
     const MAX_BYTES: usize = crate::thread::TASK_COMM_LEN - 1;
-    let base = name.rsplit('/').next().unwrap_or(name);
+    let name = name.split('\0').next().unwrap_or(name);
     let mut s = String::new();
-    for c in base.chars() {
+    for c in name.chars() {
         let ch = match c {
-            '(' | ')' | '\0' => '_',
+            '(' | ')' => '_',
             _ => c,
         };
         if s.len() + ch.len_utf8() > MAX_BYTES {
@@ -250,10 +264,22 @@ fn sanitize_comm(name: &str) -> String {
         }
         s.push(ch);
     }
-    if s.is_empty() {
-        s.push_str("process");
-    }
     s
+}
+
+/// The name a task takes from the file it executes: `begin_new_exec` calls
+/// `__set_task_comm(me, kbasename(bprm->filename))`, so only the part after
+/// the last `/`, then the same cut as [`set_comm`]. A path with no basename
+/// left (`""`, `"/usr/bin/"`) answers "process" rather than nothing, so a
+/// listing always has a name to show.
+fn exec_comm(path: &str) -> String {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    let s = set_comm(base);
+    if s.is_empty() {
+        String::from("process")
+    } else {
+        s
+    }
 }
 
 /// A name as the ONE-LINE files have to carry it: `\n` escaped so the line
@@ -349,14 +375,14 @@ fn proc_pid_threads(proc: &Process) -> String {
             .try_lock_linux()
             .map(|lt| lt.comm.clone())
             .filter(|c| !c.is_empty())
-            .map(|c| sanitize_comm(&c))
+            .map(|c| set_comm(&c))
             .unwrap_or_else(|| String::from("-"));
         // The name goes in parentheses, like field 2 of `/proc/<pid>/stat`,
         // because this line is positional and a name may hold spaces: Firefox
         // calls its threads "Web Content" and "IPC I/O Child", and an
         // unquoted name shifted the syscall one column per space -- on the one
         // file whose whole job is to say which syscall a thread is stuck in.
-        // `sanitize_comm` has already turned any parenthesis in the name into
+        // `set_comm` has already turned any parenthesis in the name into
         // `_`, so the closing one is unambiguous and the same "split after the
         // last `)`" a reader already does for `stat` works here.
         let name = escaped_comm(&name);
@@ -382,7 +408,7 @@ fn proc_comm(proc: &Process) -> String {
             if !lt.comm.is_empty() {
                 let comm = lt.comm.clone();
                 drop(lt);
-                return sanitize_comm(&comm);
+                return set_comm(&comm);
             }
         }
     }
@@ -424,9 +450,9 @@ fn exe_basename_comm(proc: &Process) -> String {
         .map(|lp| lp.execute_path())
         .unwrap_or_default();
     if path.is_empty() {
-        sanitize_comm(&proc.name())
+        exec_comm(&proc.name())
     } else {
-        sanitize_comm(path.rsplit('/').next().unwrap_or(&path))
+        exec_comm(&path)
     }
 }
 
@@ -439,7 +465,7 @@ fn thread_comm(proc: &Process, thread: &Arc<Thread>) -> String {
         .try_lock_linux()
         .map(|lt| lt.comm.clone())
         .filter(|c| !c.is_empty())
-        .map(|c| sanitize_comm(&c))
+        .map(|c| set_comm(&c))
         .unwrap_or_else(|| exe_basename_comm(proc))
 }
 
@@ -539,11 +565,12 @@ fn proc_task_stat(proc: &Process, thread: Option<&Arc<Thread>>) -> String {
         .try_linux()
         .map(|lp| (lp.start_time_ns() / NS_PER_TICK) as i64)
         .unwrap_or(0);
-    let stats = proc.vmar().get_task_stats();
-    let (vsize, rss) = stat_memory_fields(
-        stats.mapped_bytes(),
-        stats.private_bytes() + stats.shared_bytes(),
-    );
+    // `rss` is the page table's count, as `VmRSS:` is (see `status.rs`):
+    // the committed pages of the objects mapped include cache this process
+    // never touched.
+    let vmar = proc.vmar();
+    let stats = vmar.get_task_stats();
+    let (vsize, rss) = stat_memory_fields(stats.mapped_bytes(), vmar.resident_bytes() as u64);
 
     // Field 39 (processor): the CPU this task last ran on -- the thread's own
     // when one was named, the leader's otherwise.
@@ -651,8 +678,13 @@ fn proc_pid_statm(proc: &Process) -> String {
     let vmar = proc.vmar();
     let stats = vmar.get_task_stats();
     let size = stats.mapped_bytes() / PROC_PAGE_SIZE;
-    let shared = stats.shared_bytes() / PROC_PAGE_SIZE;
-    let resident = stats.private_bytes() / PROC_PAGE_SIZE + shared;
+    // `resident` is `get_mm_rss`, the page table's count, as `VmRSS:` is
+    // (see `status.rs`). The page table does not tell shared pages from
+    // private ones, so `shared` stays the objects' shared pages, held to no
+    // more than what is resident: Linux's `MM_FILEPAGES + MM_SHMEMPAGES` is a
+    // part of the RSS, never more.
+    let resident = vmar.resident_bytes() as u64 / PROC_PAGE_SIZE;
+    let shared = (stats.shared_bytes() / PROC_PAGE_SIZE).min(resident);
     // A dump the heap cannot hold counts as no rows: a `read` of this
     // file must not be a kernel panic (see `proc_pid_maps`).
     let rows = vmar.try_mappings_dump().unwrap_or_default();
@@ -2418,15 +2450,24 @@ fn proc_sys_drop_caches_content() -> String {
 
 /// What `drop_caches` asks for: 1 the file caches (page cache and the ELF
 /// images built from it), 2 the kernel's other caches (every direct-reclaim
-/// shrinker), 3 both. Anything else is `EINVAL`, as on Linux.
+/// shrinker), 3 both, and 4 nothing: it is the bit that turns off the
+/// message each drop logs (`stfu |= sysctl_drop_caches & 4`). Linux's
+/// sysctl is `proc_dointvec_minmax` from `SYSCTL_ONE` to `SYSCTL_FOUR`, so
+/// 1 to 4 are taken and anything else is `EINVAL`; 4 used to be refused.
 fn drop_caches_scope(value: &str) -> Result<(bool, bool)> {
     match value.trim() {
         "1" => Ok((true, false)),
         "2" => Ok((false, true)),
         "3" => Ok((true, true)),
+        "4" => Ok((false, false)),
         _ => Err(FsError::InvalidParam),
     }
 }
+
+/// Linux's `static int stfu` in `drop_caches_sysctl_handler`: once a 4 has
+/// been written, no later drop logs its line.
+static DROP_CACHES_QUIET: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
 /// `echo 3 > /proc/sys/vm/drop_caches`: give back now what the caches keep.
 ///
@@ -2452,7 +2493,13 @@ fn store_drop_caches(value: &str) -> Result<()> {
     if others {
         freed = freed.saturating_add(kernel_hal::shrinker::shrink(usize::MAX));
     }
-    log::info!("drop_caches={}: freed {} KiB", value.trim(), freed / 1024);
+    use core::sync::atomic::Ordering;
+    if value.trim() == "4" {
+        DROP_CACHES_QUIET.store(true, Ordering::Relaxed);
+    }
+    if (files || others) && !DROP_CACHES_QUIET.load(Ordering::Relaxed) {
+        log::info!("drop_caches={}: freed {} KiB", value.trim(), freed / 1024);
+    }
     Ok(())
 }
 
@@ -5227,12 +5274,16 @@ mod sysctl_tests {
     use super::*;
 
     #[test]
-    fn drop_caches_takes_1_2_or_3_and_nothing_else() {
+    fn drop_caches_takes_1_to_4_and_nothing_else() {
         assert_eq!(drop_caches_scope("1"), Ok((true, false)));
         assert_eq!(drop_caches_scope("2"), Ok((false, true)));
         assert_eq!(drop_caches_scope("3"), Ok((true, true)));
         assert_eq!(drop_caches_scope(" 3 "), Ok((true, true)));
-        for bad in ["0", "4", "", "drop", "13"] {
+        // 4 is "stop logging the drops" and drops nothing: the sysctl is
+        // `proc_dointvec_minmax` from `SYSCTL_ONE` to `SYSCTL_FOUR`, so
+        // `echo 4 > drop_caches` succeeds on Linux. It used to be `EINVAL`.
+        assert_eq!(drop_caches_scope("4"), Ok((false, false)));
+        for bad in ["0", "5", "", "drop", "13"] {
             assert_eq!(
                 drop_caches_scope(bad),
                 Err(FsError::InvalidParam),
@@ -5363,387 +5414,6 @@ mod sysctl_tests {
         assert_eq!(crate::fs::kbd_layout::current_name(), "us");
         assert!(inode.write_at(0, b"es\n").is_ok());
         assert_eq!(crate::fs::kbd_layout::current_name(), "es");
-    }
-}
-
-#[cfg(test)]
-mod comm_field_tests {
-    //! `prctl(PR_SET_NAME, "mal\nnombre")` is one call from any program, and
-    //! it split `/proc/<pid>/stat` into two lines and stopped `Name:` in
-    //! `/proc/<pid>/status` halfway through the name. `ps`, `top` and `htop`
-    //! read those files whole and split the stat line after the last `)`, so
-    //! the tail of that name became another process's fields -- and `ps` walks
-    //! every pid, so ONE process named that way spoiled the listing of all the
-    //! others.
-    //!
-    //! `/proc/<pid>/threads`, whose whole job is to say which syscall a thread
-    //! is stuck in, had the name unquoted in the middle of a positional line:
-    //! every space in it shifted the syscall one column, and Firefox names its
-    //! threads "Web Content" and "IPC I/O Child".
-
-    use super::*;
-    use crate::process::LinuxProcess;
-    use crate::thread::{ThreadExt, TASK_COMM_LEN};
-    use rcore_fs_ramfs::RamFS;
-
-    fn a_process(pid: u64, name: &str) -> Arc<Process> {
-        Process::create_with_fixed_id_ext(
-            &Job::root(),
-            pid,
-            name,
-            LinuxProcess::new(RamFS::new(), 0),
-        )
-        .unwrap()
-    }
-
-    /// What `ps` reads as the comm of a stat line: what sits between the first
-    /// `(` and the LAST `)`. The name may hold spaces, so the tail is found
-    /// from the right.
-    fn comm_of(line: &str) -> &str {
-        let open = line.find('(').expect("la linea no tiene parentesis");
-        let close = line.rfind(')').expect("la linea no cierra el parentesis");
-        &line[open + 1..close]
-    }
-
-    /// Everything after the comm, which is where every numbered field from 3
-    /// on lives.
-    fn tail_of(line: &str) -> &str {
-        &line[line.rfind(')').unwrap() + 2..]
-    }
-
-    #[test]
-    fn field_two_of_stat_is_the_name_as_it_is() {
-        // `do_task_stat` writes the name with `proc_task_name(.., false)`:
-        // unescaped, newline and all; only `status` escapes it.
-        let proc = a_process(9201, "mal\nnombre");
-        let line = proc_pid_stat(&proc);
-        assert_eq!(comm_of(&line), "mal\nnombre", "{:?}", line);
-        // And the fields after it still parse: field 3 is the state letter and
-        // field 4 the ppid.
-        let mut tail = tail_of(&line).split(' ');
-        assert_eq!(tail.next(), Some("S"), "{:?}", line);
-        assert_eq!(tail.next(), Some("0"), "{:?}", line);
-    }
-
-    #[test]
-    fn a_newline_in_a_name_cannot_split_the_status_file_either() {
-        let proc = a_process(9202, "mal\nnombre");
-        let status = proc_pid_status(&proc);
-        for l in status.lines() {
-            assert!(
-                l.contains(':'),
-                "cada linea de status es «Clave:\tvalor», y esta no: {:?} de {:?}",
-                l,
-                status
-            );
-        }
-        assert!(
-            status.starts_with("Name:\tmal\\nnombre\n"),
-            "el nombre entero va en la linea Name: {:?}",
-            status
-        );
-    }
-
-    #[test]
-    fn a_backslash_is_doubled_so_the_escape_can_be_undone() {
-        // Two different names must not come out as the same text: without the
-        // backslash escaped, a process literally called `mal\nnombre` and one
-        // called "mal<newline>nombre" read identically.
-        assert_eq!(escaped_comm("mal\\nnombre"), "mal\\\\nnombre");
-        assert_eq!(escaped_comm("mal\nnombre"), "mal\\nnombre");
-        assert_ne!(escaped_comm("mal\\nnombre"), escaped_comm("mal\nnombre"));
-    }
-
-    #[test]
-    fn the_name_of_proc_pid_comm_is_not_escaped() {
-        // `/proc/<pid>/comm` is a whole file for one name: it has no line to
-        // break, so Linux escapes nothing in it and neither does this. Read
-        // through the inode, which is the path userspace takes.
-        let proc = Process::create_with_fixed_id_ext(
-            &ROOT_JOB,
-            9203,
-            "mal\nnombre",
-            LinuxProcess::new(RamFS::new(), 0),
-        )
-        .unwrap();
-        assert_eq!(proc_comm(&proc), "mal\nnombre");
-        let inode = ProcPidFileINode {
-            pid: proc.id(),
-            kind: ProcPidFileKind::Comm,
-        };
-        let mut buf = [0u8; 64];
-        let read = inode.read_at(0, &mut buf).unwrap();
-        assert_eq!(&buf[..read], b"mal\nnombre\n");
-    }
-
-    #[test]
-    fn the_stat_line_has_the_fifty_two_fields_proc_5_numbers() {
-        // `ps` reads fields by position all the way out to 52, so an added or
-        // dropped one moves every field after it.
-        let proc = a_process(9204, "normal");
-        let line = proc_pid_stat(&proc);
-        let fields = 2 + tail_of(&line).trim_end().split(' ').count();
-        assert_eq!(fields, 52, "{:?}", line);
-    }
-
-    #[test]
-    fn a_name_is_never_wider_than_the_fifteen_bytes_linux_stores() {
-        // `TASK_COMM_LEN - 1` BYTES, which is what `set_task_comm` copies and
-        // what every reader's column is sized for.
-        let ñ = sanitize_comm(&"ñ".repeat(20));
-        assert!(ñ.len() <= TASK_COMM_LEN - 1, "{} bytes en {:?}", ñ.len(), ñ);
-        // Cut on a character boundary, so what is left is still the name.
-        assert_eq!(ñ, "ñññññññ");
-        // ASCII still gets its fifteen.
-        assert_eq!(sanitize_comm(&"a".repeat(20)), "a".repeat(15));
-        // And the cut counts the basename, not the path that led to it.
-        assert_eq!(sanitize_comm("/usr/local/bin/servidor"), "servidor");
-    }
-
-    #[test]
-    fn a_path_with_no_basename_still_answers_with_a_name() {
-        assert_eq!(sanitize_comm(""), "process");
-        assert_eq!(sanitize_comm("/usr/bin/"), "process");
-        // The parentheses that frame field 2 never appear inside it.
-        assert_eq!(sanitize_comm("ba(sh)"), "ba_sh_");
-    }
-
-    #[test]
-    fn the_threads_file_puts_the_name_in_parentheses_so_a_space_cannot_move_the_syscall() {
-        let proc = a_process(9205, "firefox");
-        let thread = Thread::create_linux(&proc).unwrap();
-        thread.lock_linux().comm = String::from("Web Content");
-        // 202 is `futex` on x86_64, which is where a hung thread usually is.
-        thread.set_current_syscall(Some(202));
-        let out = proc_pid_threads(&proc);
-        let line = out.lines().nth(1).expect("ninguna linea de hilo");
-        assert_eq!(comm_of(line), "Web Content", "{:?}", out);
-        assert_eq!(
-            line[line.rfind(')').unwrap() + 1..].trim(),
-            "202",
-            "el syscall es la ultima columna, la lleve espacios el nombre o no: {:?}",
-            out
-        );
-    }
-
-    #[test]
-    fn a_newline_in_a_thread_name_does_not_add_a_line_to_the_threads_file() {
-        let proc = a_process(9206, "firefox");
-        let thread = Thread::create_linux(&proc).unwrap();
-        thread.lock_linux().comm = String::from("mal\nnombre");
-        let out = proc_pid_threads(&proc);
-        assert_eq!(
-            out.lines().count(),
-            2,
-            "la cabecera y un hilo, nada mas: {:?}",
-            out
-        );
-        let line = out.lines().nth(1).unwrap();
-        assert_eq!(comm_of(line), "mal\\nnombre", "{:?}", out);
-        // In user code, not in a syscall.
-        assert_eq!(
-            line[line.rfind(')').unwrap() + 1..].trim(),
-            "-",
-            "{:?}",
-            out
-        );
-        assert!(out.starts_with("# tid state (name) syscall\n"), "{:?}", out);
-    }
-
-    #[test]
-    fn every_thread_state_gets_the_letter_ps_expects() {
-        // The mapping `/proc/<pid>/stat` and `/proc/<pid>/threads` both use:
-        // two files about the same threads that must not disagree.
-        for (state, letter) in [
-            (ThreadState::New, 'R'),
-            (ThreadState::Running, 'R'),
-            (ThreadState::Suspended, 'T'),
-            (ThreadState::Dying, 'Z'),
-            (ThreadState::Dead, 'Z'),
-            (ThreadState::Blocked, 'S'),
-            (ThreadState::BlockedException, 'S'),
-            (ThreadState::BlockedSleeping, 'S'),
-            (ThreadState::BlockedFutex, 'S'),
-            (ThreadState::BlockedPort, 'S'),
-            (ThreadState::BlockedChannel, 'S'),
-            (ThreadState::BlockedWaitOne, 'S'),
-            (ThreadState::BlockedWaitMany, 'S'),
-            (ThreadState::BlockedInterrupt, 'S'),
-            (ThreadState::BlockedPager, 'S'),
-        ] {
-            assert_eq!(
-                thread_state_char(state),
-                letter,
-                "el estado {:?} no es «{}»",
-                state,
-                letter
-            );
-        }
-    }
-
-    #[test]
-    fn a_process_with_a_thread_reports_that_threads_state_in_both_files() {
-        let proc = a_process(9207, "shell");
-        let thread = Thread::create_linux(&proc).unwrap();
-        let letter = proc_pid_stat(&proc)
-            .split(") ")
-            .nth(1)
-            .and_then(|t| t.chars().next())
-            .unwrap();
-        assert_eq!(letter, thread_state_char(thread.state()));
-        let threads = proc_pid_threads(&proc);
-        let line = threads.lines().nth(1).unwrap();
-        let per_thread = line.split(' ').nth(1).unwrap();
-        assert_eq!(per_thread, alloc::format!("{}", letter), "{:?}", threads);
-    }
-
-    /// A Ctrl-Z'd process and each of its threads are `T` (`TASK_STOPPED`) in
-    /// every file that has a state, as on Linux. They were `R`: a stopped
-    /// thread is parked in the run loop, not in a syscall. A thread on its
-    /// way out stays `Z`, and a continue gives back the threads' own state.
-    #[test]
-    fn a_stopped_process_and_its_threads_are_t_in_every_file() {
-        let proc = a_process(9231, "stopped");
-        let threads = [
-            Thread::create_linux(&proc).unwrap(),
-            Thread::create_linux(&proc).unwrap(),
-        ];
-        let letter = |line: String| line.split(") ").nth(1).and_then(|t| t.chars().next());
-        let stopped = "State:\tT (stopped)\n";
-        proc.linux()
-            .job_stop(&proc, crate::signal::Signal::SIGTSTP as u8);
-        assert_eq!(letter(proc_pid_stat(&proc)), Some('T'));
-        assert!(proc_pid_status(&proc).contains(stopped));
-        for t in &threads {
-            assert_eq!(letter(proc_task_stat(&proc, Some(t))), Some('T'));
-            assert!(proc_task_status(&proc, Some(t)).contains(stopped));
-        }
-        let listed = proc_pid_threads(&proc);
-        let states: Vec<_> = listed
-            .lines()
-            .skip(1)
-            .map(|l| l.split(' ').nth(1))
-            .collect();
-        assert_eq!(states, [Some("T"), Some("T")], "{:?}", listed);
-        zircon_object::task::Task::kill(&*threads[1]);
-        assert_eq!(
-            letter(proc_task_stat(&proc, Some(&threads[1]))),
-            Some('Z'),
-            "a dying thread is not stopped"
-        );
-        proc.linux().job_continue(&proc);
-        assert_eq!(
-            letter(proc_pid_stat(&proc)),
-            Some(thread_state_char(threads[0].state()))
-        );
-    }
-
-    #[test]
-    fn every_name_the_pid_directory_lists_can_be_opened() {
-        // The listing and the lookup are two lists of the same names written
-        // in two places, and what the listing names must be what the lookup
-        // opens: a name `readdir` gives that `find` refuses is a `/proc` entry
-        // `ls` shows and `cat` says does not exist. That is what happened to
-        // `/proc/net`, which left `.` and `..` out of its listing while
-        // answering both from `find`.
-        // Under `ROOT_JOB`, where `/proc` looks processes up: `find` answers
-        // `EntryNotFound` for a pid the root job tree does not hold, whatever
-        // the name asked for.
-        let proc = Process::create_with_fixed_id_ext(
-            &ROOT_JOB,
-            9208,
-            "listado",
-            LinuxProcess::new(RamFS::new(), 0),
-        )
-        .unwrap();
-        let dir = ProcPidDirINode { pid: proc.id() };
-        for (id, name) in ProcPidDirINode::entries().iter().enumerate() {
-            assert_eq!(&dir.get_entry(id).unwrap(), name);
-            assert!(
-                dir.find(name).is_ok(),
-                "`ls /proc/<pid>` nombra «{}» y `find` no lo encuentra",
-                name
-            );
-        }
-        assert!(dir.get_entry(ProcPidDirINode::entries().len()).is_err());
-        // And no name twice, which would hide one entry behind another.
-        let mut seen = alloc::vec::Vec::from(ProcPidDirINode::entries());
-        seen.sort_unstable();
-        let listed = seen.len();
-        seen.dedup();
-        assert_eq!(seen.len(), listed, "un nombre repetido en el listado");
-    }
-
-    #[test]
-    fn the_devices_left_to_userspace_are_listed_one_to_a_line() {
-        assert_eq!(udrivers_lines(&[]), "");
-        assert_eq!(
-            udrivers_lines(&["virtio-blk@1".into(), "virtio-net@0".into()]),
-            "virtio-blk@1\nvirtio-net@0\n"
-        );
-    }
-
-    #[test]
-    fn every_name_the_proc_root_lists_can_be_opened() {
-        let root = ProcRootINode;
-        for (i, name) in PROC_ROOT_STATIC.iter().enumerate() {
-            // `.` and `..` come first, so the static names start at 2.
-            assert_eq!(&ProcRootINode::entry_name(i + 2).unwrap(), name);
-            assert!(
-                root.find(name).is_ok(),
-                "`ls /proc` nombra «{}» y `find` no lo encuentra",
-                name
-            );
-        }
-        assert_eq!(ProcRootINode::entry_name(0).unwrap(), ".");
-        assert_eq!(ProcRootINode::entry_name(1).unwrap(), "..");
-    }
-
-    /// A NUL inside a name cuts every C reader short at that byte, and the
-    /// name comes from `prctl(PR_SET_NAME)`, which `comm_from_user_bytes`
-    /// stores as it came. `ps` and `top` read the stat line into a buffer and
-    /// hand the comm to the terminal as a C string, so one process named with
-    /// an embedded NUL truncates its own column -- and the name of a process
-    /// is one of the two things a listing is for.
-    #[test]
-    fn a_nul_in_a_name_cannot_cut_a_c_reader_short() {
-        assert_eq!(sanitize_comm("ba\0d"), "ba_d");
-        // Same as the parentheses, and for the same reason: a byte that means
-        // something to the reader and nothing to the name.
-        assert_eq!(sanitize_comm("(x)\0"), "_x__");
-        let proc = a_process(9240, "na\0me");
-        let line = proc_pid_stat(&proc);
-        assert!(!line.contains('\0'), "{:?}", line);
-        assert_eq!(comm_of(&line), "na_me", "{:?}", line);
-        let status = proc_pid_status(&proc);
-        assert!(!status.contains('\0'), "{:?}", status);
-    }
-
-    /// `/proc/<pid>/maps`, `environ`, `fd/` and `exe` are the files Linux
-    /// guards with `ptrace_may_access`, and the first rule is that a process
-    /// may always read its own. Without it a process that dropped privileges
-    /// cannot read its own address map -- which is what a crash handler does
-    /// on the way down, exactly when nothing else will.
-    #[test]
-    fn a_process_may_always_read_its_own_innards() {
-        let mine = a_process(9241, "self");
-        mine.linux().set_resuid(1000, 1000, 1000).unwrap();
-        let root = a_process(9242, "root");
-        // Itself: yes, whoever it is.
-        assert!(may_read_innards_between(Some(&mine), &mine));
-        // Somebody else's, as an unprivileged user: no.
-        assert!(!may_read_innards_between(Some(&mine), &root));
-        // And root reads anybody's.
-        assert!(may_read_innards_between(Some(&root), &mine));
-    }
-
-    /// With no current thread there is no caller to judge: that is the kernel
-    /// reading its own procfs, never userspace. Refusing instead makes a
-    /// kernel-side read of `/proc/self/exe` fail.
-    #[test]
-    fn a_read_with_no_caller_behind_it_is_the_kernel_s_own() {
-        let target = a_process(9243, "otro");
-        assert!(may_read_innards_between(None, &target));
     }
 }
 

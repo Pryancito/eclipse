@@ -81,15 +81,26 @@ fn the_atomic_ioctl_is_refused_until_the_boot_and_the_client_both_opt_in() {
         c.ioctl(DRM_IOCTL_SET_CLIENT_CAP, &mut cap),
         Err(FsError::OpNotSupported)
     );
+    // And the ioctl on that device is EOPNOTSUPP too: `drm_mode_atomic_ioctl`
+    // checks `drm_core_check_feature(dev, DRIVER_ATOMIC)` before it looks at
+    // the client's cap. This said EINVAL, the answer for a client that did
+    // not ask, on a device that cannot be asked.
     let req = benign_request();
+    assert_eq!(
+        commit(&c, &req, 0),
+        Err(FsError::OpNotSupported),
+        "a device without atomic answered as one with it"
+    );
+
+    // Flag on, cap not yet negotiated: the client's EINVAL.
+    drm::set_atomic_enabled(true);
     assert_eq!(
         commit(&c, &req, 0),
         Err(FsError::InvalidParam),
         "a non-atomic client got an atomic commit"
     );
 
-    // Flag on, cap negotiated: now it is reachable.
-    drm::set_atomic_enabled(true);
+    // Cap negotiated: now it is reachable.
     c.ioctl(DRM_IOCTL_SET_CLIENT_CAP, &mut cap)
         .expect("SET_CLIENT_CAP ATOMIC");
     assert!(commit(&c, &req, 0).is_ok());
@@ -400,10 +411,13 @@ fn a_test_only_commit_writes_minus_one_and_presents_nothing() {
     );
 }
 
-/// A property the walk rejects aborts the commit BEFORE the fence is
-/// written. The client sees an error and its slot untouched, which is the
-/// one case where not writing is right: no commit was attempted, so there is
-/// no fence to describe -- and `-1` would look like "committed, no fence".
+/// A request the walk refuses still leaves `-1` in the slot once
+/// OUT_FENCE_PTR has been staged: `drm_atomic_crtc_set_property` does the
+/// `put_user(-1, fence_ptr)` as it stages the property, before the walk
+/// reaches whatever it then refuses. A slot is untouched only when the walk
+/// stops before it reaches the fence pointer. (This comment used to say the
+/// slot stayed untouched in both cases, which is not what Linux does and
+/// not what the test below asserts.)
 #[test]
 fn the_slot_reads_minus_one_from_the_property_on_even_if_the_request_is_then_refused() {
     let (_screen, c) = atomic_client(32, 8);

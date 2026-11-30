@@ -15,11 +15,18 @@ use zircon_object::task::{Process, Status, Thread, ThreadState};
 pub const PIDFD_THREAD: u32 = OpenFlags::EXCLUSIVE.bits() as u32;
 
 /// `PIDFD_GET_INFO`, the one ioctl a pidfd answers: `_IOWR(0xff, 11, struct
-/// pidfd_info)`, where the 72-byte struct makes the size field `0x48`. The
-/// number encodes that size, so a call with a struct of another length is a
-/// different number and falls through to `ENOTTY`, which is what Linux 6.18
-/// answers for it (a 24-byte `0xc018ff0b` was `ENOTTY` when measured there),
-/// and what any fd that is not a pidfd answers too.
+/// pidfd_info)`, where the 72-byte struct makes the size field `0x48`.
+///
+/// It is an EXTENSIBLE ioctl: the size field is the caller's idea of the
+/// struct, not part of the command's identity. Linux 6.18 checks
+/// `extensible_ioctl_valid(cmd, PIDFD_GET_INFO, PIDFD_INFO_SIZE_VER0)` --
+/// same direction, type and number, and a size of at least 64 -- and
+/// `pidfd_info` answers with `copy_struct_to_user` for whatever size that
+/// is. A size below 64 is `ENOTTY` (a 24-byte `0xc018ff0b` was when
+/// measured there), as is any other command. Only `0xc048ff0b` used to be
+/// accepted, so a caller built against the 6.13/6.14 headers, whose struct
+/// was the 64-byte first version (`0xc040ff0b`), got `ENOTTY`; see
+/// [`PidFd::ioctl`].
 ///
 /// A `u32`, matched against `request as u32`: the Linux ioctl command is a
 /// 32-bit `unsigned int`, and bit 31 is set here (direction `_IOC_READ |
@@ -30,6 +37,23 @@ pub const PIDFD_THREAD: u32 = OpenFlags::EXCLUSIVE.bits() as u32;
 /// caller reach this ioctl at all (the DRM dispatch in `sys_ioctl` masks the
 /// same way for the same reason).
 const PIDFD_GET_INFO: u32 = 0xc048_ff0b;
+
+/// `PIDFD_INFO_SIZE_VER0`: the struct `PIDFD_GET_INFO` shipped with in 6.13,
+/// up to `exit_code`. The smallest size the ioctl takes.
+const PIDFD_INFO_SIZE_VER0: usize = 64;
+
+/// `_IOC_SIZE`: bits 16-29 of an ioctl command.
+fn ioc_size(cmd: u32) -> usize {
+    ((cmd >> 16) & 0x3fff) as usize
+}
+
+/// `extensible_ioctl_valid(cmd, PIDFD_GET_INFO, PIDFD_INFO_SIZE_VER0)`:
+/// direction (bits 30-31), type (8-15) and number (0-7) are those of
+/// `PIDFD_GET_INFO`, and the size is at least the first version's.
+fn is_pidfd_get_info(cmd: u32) -> bool {
+    const NOT_SIZE: u32 = !(0x3fff << 16);
+    cmd & NOT_SIZE == PIDFD_GET_INFO & NOT_SIZE && ioc_size(cmd) >= PIDFD_INFO_SIZE_VER0
+}
 
 /// The `mask` bits of `struct pidfd_info`, the groups of fields a reply
 /// fills. Linux 6.18 ignores the mask the caller passes in and sets this to
@@ -192,7 +216,14 @@ impl PidFd {
     /// cgroup-id and exit-code fields zero, with their `mask` bits clear (see
     /// [`PIDFD_INFO_PID`]). A zombie that has not been reaped is answered from
     /// its process, which still exists: its pid and credentials, as on Linux.
-    fn get_info(&self, arg: usize) -> LxResult<usize> {
+    ///
+    /// `usize` is the caller's struct size from the command, at least
+    /// [`PIDFD_INFO_SIZE_VER0`]. `copy_struct_to_user` writes the first
+    /// `min(usize, 72)` bytes of the reply and zeroes the rest of a larger
+    /// struct, so a caller with an older struct gets the fields it knows and
+    /// one with a newer struct gets zeroes, with their `mask` bits clear, for
+    /// the fields this kernel does not.
+    fn get_info(&self, arg: usize, usize: usize) -> LxResult<usize> {
         use crate::process::ProcessExt;
         if self.gone() {
             return Err(LxError::ESRCH);
@@ -214,8 +245,19 @@ impl PidFd {
             fsgid: c.fsgid,
             ..PidfdInfo::default()
         };
-        kernel_hal::user::UserOutPtr::<PidfdInfo>::from(arg)
-            .write(info)
+        // SAFETY: `PidfdInfo` is `#[repr(C)]`, all `u32`/`u64`/`i32` with no
+        // padding (72 bytes, 8-aligned), so its bytes are all initialised.
+        let known = unsafe {
+            core::slice::from_raw_parts(
+                &info as *const PidfdInfo as *const u8,
+                core::mem::size_of::<PidfdInfo>(),
+            )
+        };
+        let mut reply = alloc::vec![0u8; usize];
+        let n = usize.min(known.len());
+        reply[..n].copy_from_slice(&known[..n]);
+        kernel_hal::user::UserOutPtr::<u8>::from(arg)
+            .write_array(&reply)
             .map_err(|_| LxError::EFAULT)?;
         Ok(0)
     }
@@ -308,18 +350,21 @@ impl FileLike for PidFd {
         self.poll(events)
     }
 
-    /// A pidfd answers exactly one ioctl, `PIDFD_GET_INFO`. Anything else —
-    /// another request, or `PIDFD_GET_INFO` with a struct of some other size,
-    /// which is a different number — is unknown to a pidfd and is `ENOTTY`, as
-    /// Linux answers it (`-ENOIOCTLCMD`, which the vfs turns into `-ENOTTY`).
+    /// A pidfd answers exactly one ioctl, `PIDFD_GET_INFO`, with a struct of
+    /// any size from its first version up (see [`PIDFD_GET_INFO`]). Anything
+    /// else — another request, or a struct smaller than 64 bytes — is unknown
+    /// to a pidfd and is `ENOTTY`, as Linux answers it (`-ENOIOCTLCMD`, which
+    /// the vfs turns into `-ENOTTY`).
     ///
     /// Matched on the low 32 bits (`request as u32`): the command is a 32-bit
     /// value that a musl caller sign-extends to 64 bits, so the full `request`
     /// would miss it (see [`PIDFD_GET_INFO`]).
     fn ioctl(&self, request: usize, arg1: usize, _arg2: usize, _arg3: usize) -> LxResult<usize> {
-        match request as u32 {
-            PIDFD_GET_INFO => self.get_info(arg1),
-            _ => Err(LxError::ENOTTY),
+        let cmd = request as u32;
+        if is_pidfd_get_info(cmd) {
+            self.get_info(arg1, ioc_size(cmd))
+        } else {
+            Err(LxError::ENOTTY)
         }
     }
 }
