@@ -449,6 +449,24 @@ pub(crate) unsafe fn enable_with<T: PortOps>(
 
         if !msi_found {
             am.write32(ops, loc, PCI_INTERRUPT_LINE, 33);
+            // And the INTx line has to be one the function may raise: with
+            // Command bit 10 (INTx Disable) set it cannot assert INTx# (PCI
+            // Local Bus 3.0 section 6.2.2), and firmware does leave it set.
+            // Linux `do_pci_enable_device`: with neither MSI nor MSI-X
+            // enabled and an interrupt pin present, clear the bit. The
+            // aarch64 `enable_intx` above does the same.
+            if am.read8(ops, loc, PCI_INTERRUPT_PIN) != 0 {
+                let cmd = am.read16(ops, loc, PCI_COMMAND);
+                if cmd & PCI_COMMAND_INTX_DISABLE != 0 {
+                    cfgwrite::cfg_write16(
+                        ops,
+                        am,
+                        loc,
+                        PCI_COMMAND,
+                        cmd & !PCI_COMMAND_INTX_DISABLE,
+                    );
+                }
+            }
             debug!("MSI not found, using PCI interrupt");
         }
 
@@ -1240,8 +1258,10 @@ mod config_space_tests {
     #[test]
     fn memory_space_and_bus_mastering_come_on_even_without_msi() {
         let c = FakeConfig::new();
-        // INTX_DISABLE, as firmware may well leave it.
-        c.preset(PCI_COMMAND, 0x0000_0400);
+        // INTX_DISABLE and SERR# enable, as firmware may well leave them,
+        // on a function that has an INTx pin (INTA#) and no MSI.
+        c.preset(PCI_COMMAND, 0x0000_0500);
+        c.preset(PCI_INTERRUPT_LINE, 0x0000_0100);
         let _ = enable_on(&c, 0);
         let cmd = c.raw(PCI_COMMAND);
         assert_eq!(
@@ -1250,9 +1270,21 @@ mod config_space_tests {
             "a DMA device needs I/O, memory space and bus mastering, MSI or not"
         );
         assert_ne!(
-            cmd & 0x0400,
+            cmd & 0x0100,
             0,
             "the bits the firmware left in the command register were thrown away"
+        );
+        // But not INTx Disable. With bit 10 set the function cannot assert
+        // INTx# (PCI Local Bus 3.0 section 6.2.2), and with no MSI the INTx
+        // line is the only interrupt it has: left set, the device falls back
+        // to a line it can never raise, and a NIC or a disk only moves when
+        // something polls it. Linux `do_pci_enable_device` clears the bit
+        // for exactly this case (no MSI, no MSI-X, an interrupt pin), and the
+        // aarch64 `enable_intx` above does the same.
+        assert_eq!(
+            cmd & 0x0400,
+            0,
+            "a device with no MSI was left unable to raise its INTx line"
         );
     }
 
