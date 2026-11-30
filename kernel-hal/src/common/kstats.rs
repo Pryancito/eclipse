@@ -412,6 +412,19 @@ pub fn halt_poll_stats() -> (u64, u64, u64) {
     (0, 0, 0)
 }
 
+/// `(fitted, window in use ns, what a wake out of a halt costs ns or 0 while
+/// unknown, ns spun by polls that caught nothing)`: what the idle poll was
+/// fitted to on this machine, and what it still costs (`HALTFIT`).
+#[cfg(target_os = "none")]
+pub fn halt_poll_fit_stats() -> (bool, u64, u64, u64) {
+    executor::halt_poll_fit_stats()
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn halt_poll_fit_stats() -> (bool, u64, u64, u64) {
+    (false, 0, 0, 0)
+}
+
 /// `(deadline timer enabled, wake-up preemption enabled)`.
 ///
 /// Both are boot switches (`TIMERDEADLINE=0` / `WAKEPREEMPT=0`). Reporting them

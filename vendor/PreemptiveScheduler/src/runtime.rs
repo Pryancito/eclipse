@@ -1269,7 +1269,8 @@ pub(crate) fn note_wake_serviced(packed: u64) {
     WAKE_LAT_COUNT.fetch_add(1, Ordering::Relaxed);
     WAKE_LAT_TOTAL_NS.fetch_add(waited, Ordering::Relaxed);
     WAKE_LAT_HIST[bucket].fetch_add(1, Ordering::Relaxed);
-    if publisher == crate::arch::cpu_id() {
+    let me = crate::arch::cpu_id();
+    if publisher == me {
         WAKE_LAT_SAME_CPU.fetch_add(1, Ordering::Relaxed);
     } else {
         WAKE_LAT_CROSS_CPU.fetch_add(1, Ordering::Relaxed);
@@ -1279,6 +1280,15 @@ pub(crate) fn note_wake_serviced(packed: u64) {
     WAKE_ENTRY_COUNT[reason].fetch_add(1, Ordering::Relaxed);
     WAKE_ENTRY_NS[reason].fetch_add(waited, Ordering::Relaxed);
     WAKE_ENTRY_HIST[reason][bucket].fetch_add(1, Ordering::Relaxed);
+    // What such a wake waits is what the idle poll is there to save, so it
+    // is what the poll's window is fitted to (see `fitted_poll_window`).
+    if is_ipi_wake_out_of_halt(reason, publisher, me) {
+        HALT_IPI_WAKE_HIST[bucket].fetch_add(1, Ordering::Relaxed);
+        let seen = HALT_IPI_WAKES.fetch_add(1, Ordering::Relaxed) + 1;
+        if seen % HALT_WAKE_COST_EVERY == 0 {
+            refit_halt_wake_cost();
+        }
+    }
 }
 
 /// `(samples, total ns, worst ns, serviced on the waker's own CPU, serviced
@@ -1485,19 +1495,141 @@ pub fn set_resched_ipi_sender(f: fn(usize)) {
 // a two-process FIFO ping-pong cost 193 us asleep against 71 us with both
 // sides spinning in user space.
 //
-// The price is the window itself, spent spinning whenever a CPU goes idle --
-// on an idle machine once per timer tick. `HALTPOLL=0` on the command line
-// turns it off; `HALTPOLL=N` sets it to N microseconds.
+// The price is the window itself, spent spinning whenever a CPU goes idle,
+// and it is paid in full by every wait longer than the window, which then
+// halts anyway. The window was measured where a wake out of a halt is dear,
+// under an emulator. On real hardware it takes a few microseconds, and a
+// machine that draws through a driver in another process waits 270 us for
+// each answer: 100 us of spinning bought nothing there, on the client's CPU
+// and on the driver's, for every request. That is a fan turning at 15 % of
+// use.
+//
+// So the window is fitted to the machine (`fitted_poll_window`): no longer
+// than twice what a wake from another CPU is measured to cost a halted one
+// here, which is all a poll can save, and never longer than the window set.
+// Under an emulator that is the whole window, as before, and so it is on a
+// machine with one CPU, which has no such wakes to measure.
+//
+// `HALTPOLL=N` on the command line sets the longest window to N
+// microseconds and `HALTPOLL=0` turns the poll off; `HALTFIT=0` has every
+// machine poll the whole window, as before. So does `WAKELAT=0`: the cost is
+// read from the wake-latency probe, and with the probe off nothing is.
 
-/// Default idle poll window, in nanoseconds.
+/// Default idle poll window, in nanoseconds: the longest a CPU polls.
 pub const HALT_POLL_DEFAULT_NS: u64 = 100_000;
 
-/// The idle poll window in nanoseconds; 0 halts straight away.
+/// The longest idle poll window in nanoseconds; 0 halts straight away.
 ///
 /// Off in this crate's own tests: their executors share CPU 0's queue and
 /// hand-off slot, and an executor spinning in the poll looks at them far more
 /// often than one that halts. The poll's own tests turn it on.
 static HALT_POLL_NS: AtomicU64 = AtomicU64::new(if cfg!(test) { 0 } else { HALT_POLL_DEFAULT_NS });
+
+/// Whether the window is fitted to what a wake out of a halt costs
+/// (`HALTFIT=0` turns it off).
+///
+/// Off in this crate's own tests, which are about a poll of the size they
+/// ask for; the tests of the fit turn it on.
+static HALT_POLL_FIT: AtomicBool = AtomicBool::new(!cfg!(test));
+
+/// What a wake out of a halt costs on this machine, in nanoseconds: the top
+/// of the band the median wake that had to interrupt a halted CPU waited in
+/// ([`halt_wake_cost`]). 0 until enough of them have been measured.
+static HALT_WAKE_COST_NS: AtomicU64 = AtomicU64::new(0);
+
+/// The wakes that cost is read from ([`is_ipi_wake_out_of_halt`]): how many,
+/// and how long they waited, in the bands of [`wake_latency_bucket`].
+static HALT_IPI_WAKES: AtomicU64 = AtomicU64::new(0);
+static HALT_IPI_WAKE_HIST: [AtomicU64; WAKE_LATENCY_BUCKETS] =
+    [const { AtomicU64::new(0) }; WAKE_LATENCY_BUCKETS];
+
+/// Whether a serviced wake is the kind the idle poll is there to save:
+/// published by one CPU for another it found halted, so that an interrupt
+/// had to travel and take that CPU out of its halt (`reason` is the entry
+/// that delivered the CPU, `WAKE_ENTRY_HALT_KICKED` for that one).
+///
+/// A wake the halted CPU's own interrupt handler published is not: the
+/// device or the timer would have interrupted it polling just the same, so
+/// what that wake waited is only the way out of the halt, the cheaper half
+/// (8-16 us against 64-128 us under an emulator). It is also the only kind
+/// a machine with one CPU has, which therefore keeps the window set. Pure.
+pub(crate) fn is_ipi_wake_out_of_halt(reason: usize, publisher: u8, servicer: u8) -> bool {
+    reason == WAKE_ENTRY_HALT_KICKED as usize && publisher != servicer
+}
+
+/// How many measured wakes out of a halt make a cost worth fitting to. The
+/// probe samples one wake in [`WAKE_SAMPLE_PERIOD`], so this is the first
+/// thousand such wakes of a boot; until then the whole window stands.
+const HALT_WAKE_COST_SAMPLES: u64 = 64;
+
+/// The cost is worked out again every this many samples: sixteen loads, on
+/// a path that is itself one wake in sixteen.
+const HALT_WAKE_COST_EVERY: u64 = 32;
+
+/// How many times what a wake out of a halt costs a CPU polls for. The cost
+/// is the top of the median's band, so half the wakes wait longer; and the
+/// wait is not all a halt costs, there is the tick stretched on the way in
+/// and put back on the way out. Under an emulator (64-128 us a wake) twice
+/// keeps the whole 100 us window, as measured there.
+const HALT_POLL_PER_WAKE_COST: u64 = 2;
+
+/// What a wake out of a halt costs, from the histogram of the wakes another
+/// CPU had to interrupt a halted one for ([`is_ipi_wake_out_of_halt`]): the
+/// top of the band the median fell in, in nanoseconds. `None` with too few
+/// to say.
+///
+/// The median, not the mean: a handful of wakes that waited out something
+/// else (a CPU inside a long interrupt, a guest descheduled by its host)
+/// would otherwise set the window for all the rest. Pure.
+pub(crate) fn halt_wake_cost(hist: &[u64; WAKE_LATENCY_BUCKETS]) -> Option<u64> {
+    let n: u64 = hist.iter().sum();
+    if n < HALT_WAKE_COST_SAMPLES {
+        return None;
+    }
+    let mut seen = 0u64;
+    for (bucket, count) in hist.iter().enumerate() {
+        seen += count;
+        if seen * 2 >= n {
+            // Bucket `i` is `[2^(i-1), 2^i)` microseconds, and 0 is under one.
+            return Some((1u64 << bucket) * 1_000);
+        }
+    }
+    None
+}
+
+/// The idle poll window of a machine where a wake out of a halt costs
+/// `cost_ns` (0: not known yet), with `cap` the window set.
+///
+/// A poll can save a wake what the halt would have cost it and no more, so
+/// polling much longer than that is spinning for nothing; and with the cost
+/// unknown the window set stands, as it always did. Never longer than `cap`:
+/// no wait spins longer than it did with one window for every machine. Pure.
+pub(crate) fn fitted_poll_window(cap: u64, cost_ns: u64) -> u64 {
+    if cost_ns == 0 {
+        return cap;
+    }
+    cap.min(cost_ns.saturating_mul(HALT_POLL_PER_WAKE_COST))
+}
+
+/// Work out again what a wake out of a halt costs here.
+fn refit_halt_wake_cost() {
+    let mut hist = [0u64; WAKE_LATENCY_BUCKETS];
+    for (slot, counter) in hist.iter_mut().zip(HALT_IPI_WAKE_HIST.iter()) {
+        *slot = counter.load(Ordering::Relaxed);
+    }
+    if let Some(cost) = halt_wake_cost(&hist) {
+        HALT_WAKE_COST_NS.store(cost, Ordering::Relaxed);
+    }
+}
+
+/// The window a CPU that goes idle now polls for.
+fn poll_window_now() -> u64 {
+    let cap = HALT_POLL_NS.load(Ordering::Relaxed);
+    if cap == 0 || !HALT_POLL_FIT.load(Ordering::Relaxed) {
+        return cap;
+    }
+    fitted_poll_window(cap, HALT_WAKE_COST_NS.load(Ordering::Relaxed))
+}
 
 /// CPUs inside the idle poll (bit i = CPU i). A waker that sees the bit sends
 /// no IPI: the poller is looking at its queue anyway.
@@ -1506,10 +1638,18 @@ static POLLING_CPUS: AtomicU64 = AtomicU64::new(0);
 /// Idle polls that found work, and idle polls that ran out and halted.
 static HALT_POLL_HITS: AtomicU64 = AtomicU64::new(0);
 static HALT_POLL_MISSES: AtomicU64 = AtomicU64::new(0);
+/// The nanoseconds the polls that ran out spent spinning.
+static HALT_POLL_SPUN_NS: AtomicU64 = AtomicU64::new(0);
 
-/// Set the idle poll window; 0 turns it off.
+/// Set the longest idle poll window; 0 turns the poll off.
 pub fn set_halt_poll_ns(ns: u64) {
     HALT_POLL_NS.store(ns, Ordering::Relaxed);
+}
+
+/// Fit the idle poll to the machine (the default), or have it poll the
+/// whole window whatever a wake out of a halt costs here.
+pub fn set_halt_poll_fit(on: bool) {
+    HALT_POLL_FIT.store(on, Ordering::Relaxed);
 }
 
 /// `(window ns, polls that found work, polls that halted)` for `/proc/perf`.
@@ -1518,6 +1658,18 @@ pub fn halt_poll_stats() -> (u64, u64, u64) {
         HALT_POLL_NS.load(Ordering::Relaxed),
         HALT_POLL_HITS.load(Ordering::Relaxed),
         HALT_POLL_MISSES.load(Ordering::Relaxed),
+    )
+}
+
+/// `(fitted, window in use ns, what a wake out of a halt costs ns or 0 while
+/// unknown, ns spun by polls that ran out)` for `/proc/perf`: what the
+/// window was fitted to and what the poll still costs.
+pub fn halt_poll_fit_stats() -> (bool, u64, u64, u64) {
+    (
+        HALT_POLL_FIT.load(Ordering::Relaxed),
+        poll_window_now(),
+        HALT_WAKE_COST_NS.load(Ordering::Relaxed),
+        HALT_POLL_SPUN_NS.load(Ordering::Relaxed),
     )
 }
 
@@ -1554,7 +1706,7 @@ const HALT_POLL_LOOK_EVERY: u32 = 16;
 /// look inside the window sees it, or it is ordered before the clear and the
 /// caller's pre-halt recheck sees it.
 pub(crate) fn halt_poll(cpu: usize, ready: impl Fn() -> bool, stop: impl Fn() -> bool) -> bool {
-    let window = HALT_POLL_NS.load(Ordering::Relaxed);
+    let window = poll_window_now();
     if window == 0 || cpu >= MAX_CORE_NUM {
         return false;
     }
@@ -1571,6 +1723,7 @@ pub(crate) fn halt_poll(cpu: usize, ready: impl Fn() -> bool, stop: impl Fn() ->
     POLLING_CPUS.fetch_or(bit, Ordering::SeqCst);
     let mut found = ready();
     let mut spins = 0u32;
+    let mut last = start;
     while !found {
         // Something else asked this CPU to look (an IRQ-raised wake, a
         // preemption request): stop polling and let the loop take it.
@@ -1588,8 +1741,13 @@ pub(crate) fn halt_poll(cpu: usize, ready: impl Fn() -> bool, stop: impl Fn() ->
         spins += 1;
         if spins % HALT_POLL_CLOCK_EVERY == 0 {
             match now_ns() {
-                Some(now) if now.wrapping_sub(start) < window => {}
-                _ => break,
+                Some(now) => {
+                    last = now;
+                    if now.wrapping_sub(start) >= window {
+                        break;
+                    }
+                }
+                None => break,
             }
         }
         core::hint::spin_loop();
@@ -1608,6 +1766,8 @@ pub(crate) fn halt_poll(cpu: usize, ready: impl Fn() -> bool, stop: impl Fn() ->
         HALT_POLL_HITS.fetch_add(1, Ordering::Relaxed);
     } else {
         HALT_POLL_MISSES.fetch_add(1, Ordering::Relaxed);
+        // Spun for nothing, as far as the last clock read knows.
+        HALT_POLL_SPUN_NS.fetch_add(last.wrapping_sub(start), Ordering::Relaxed);
     }
     found
 }
@@ -5589,6 +5749,278 @@ mod resched_tests {
         assert_eq!(looks.load(Ordering::SeqCst), 1);
     }
 
+    /// Run `body` with the idle poll fitted to a machine where a wake out
+    /// of a halt costs `cost_ns` (0: not measured yet); both put back.
+    fn with_fit<T>(cost_ns: u64, body: impl FnOnce() -> T) -> T {
+        let was = HALT_POLL_FIT.swap(true, Ordering::SeqCst);
+        let cost = HALT_WAKE_COST_NS.swap(cost_ns, Ordering::SeqCst);
+        let r = body();
+        HALT_WAKE_COST_NS.store(cost, Ordering::SeqCst);
+        HALT_POLL_FIT.store(was, Ordering::SeqCst);
+        r
+    }
+
+    /// A histogram with `n` wakes in each `(bucket, n)`.
+    fn wakes(of: &[(usize, u64)]) -> [u64; WAKE_LATENCY_BUCKETS] {
+        let mut hist = [0u64; WAKE_LATENCY_BUCKETS];
+        for &(bucket, n) in of {
+            hist[bucket] += n;
+        }
+        hist
+    }
+
+    #[test]
+    fn what_a_wake_out_of_a_halt_costs_is_the_top_of_its_medians_band() {
+        // Real hardware: most of them between 2 and 4 us.
+        assert_eq!(
+            halt_wake_cost(&wakes(&[(1, 20), (2, 70), (3, 10)])),
+            Some(4_000)
+        );
+        // An emulator: between 32 and 64 us.
+        assert_eq!(
+            halt_wake_cost(&wakes(&[(5, 30), (6, 480), (7, 160)])),
+            Some(64_000)
+        );
+        // Under a microsecond is the first band, and its top is one.
+        assert_eq!(halt_wake_cost(&wakes(&[(0, 100)])), Some(1_000));
+        // The last band has no top of its own: it reads as its bottom's
+        // double, which is past any window that can be set.
+        assert_eq!(
+            halt_wake_cost(&wakes(&[(WAKE_LATENCY_BUCKETS - 1, 100)])),
+            Some((1u64 << (WAKE_LATENCY_BUCKETS - 1)) * 1_000)
+        );
+    }
+
+    #[test]
+    fn a_few_wakes_that_waited_out_something_else_do_not_set_the_cost() {
+        // Five stalls of 16 ms or more among 95 wakes of 2-4 us: a mean
+        // would say 800 us. The median says what a wake costs.
+        let hist = wakes(&[(2, 95), (WAKE_LATENCY_BUCKETS - 1, 5)]);
+        assert_eq!(halt_wake_cost(&hist), Some(4_000));
+    }
+
+    #[test]
+    fn too_few_wakes_out_of_a_halt_say_nothing_of_what_one_costs() {
+        assert_eq!(halt_wake_cost(&wakes(&[])), None);
+        assert_eq!(
+            halt_wake_cost(&wakes(&[(2, HALT_WAKE_COST_SAMPLES - 1)])),
+            None
+        );
+        assert_eq!(
+            halt_wake_cost(&wakes(&[(2, HALT_WAKE_COST_SAMPLES)])),
+            Some(4_000)
+        );
+    }
+
+    #[test]
+    fn the_window_is_twice_what_a_wake_out_of_a_halt_costs_and_no_longer_than_set() {
+        // 2-4 us a wake: 8 us of polling, against the 100 set.
+        assert_eq!(fitted_poll_window(100_000, 4_000), 8_000);
+        // 32-64 us a wake, an emulator: the whole window, as it was.
+        assert_eq!(fitted_poll_window(100_000, 64_000), 100_000);
+        // Not measured yet: the whole window, as it was.
+        assert_eq!(fitted_poll_window(100_000, 0), 100_000);
+        // A shorter window set on the command line is the longest there is.
+        assert_eq!(fitted_poll_window(5_000, 4_000), 5_000);
+        // The poll turned off stays off, whatever a wake costs.
+        assert_eq!(fitted_poll_window(0, 4_000), 0);
+        assert_eq!(fitted_poll_window(0, 0), 0);
+        for cost in [0, 1, 999, 4_000, 64_000, u64::MAX] {
+            for cap in [0, 1, 8_000, 100_000] {
+                assert!(fitted_poll_window(cap, cost) <= cap);
+            }
+        }
+    }
+
+    #[test]
+    fn a_poll_lasts_what_the_machine_makes_it_worth() {
+        let _g = fresh();
+        let looks = AtomicU64::new(0);
+        let (_, _, _, spun) = halt_poll_fit_stats();
+        // A second of window set, 10 us a wake: 20 us of polling.
+        let found = with_halt_poll(1_000_000_000, || {
+            with_fit(10_000, || {
+                assert_eq!(halt_poll_fit_stats().1, 20_000);
+                halt_poll(
+                    3,
+                    || {
+                        looks.fetch_add(1, Ordering::SeqCst);
+                        false
+                    },
+                    || false,
+                )
+            })
+        });
+        assert!(!found);
+        // The clock moves 10 us a read: a few reads, against the hundred
+        // thousand the window set would have taken.
+        let n = looks.load(Ordering::SeqCst);
+        let every = (HALT_POLL_CLOCK_EVERY / HALT_POLL_LOOK_EVERY) as u64;
+        assert!(n <= 4 * every + 1, "{} looks in a 20 us window", n);
+        let spun = halt_poll_fit_stats().3 - spun;
+        assert!(
+            (20_000..=40_000).contains(&spun),
+            "a 20 us poll that ran out spun {} ns",
+            spun
+        );
+    }
+
+    #[test]
+    fn with_the_cost_unknown_a_poll_lasts_the_whole_window() {
+        let _g = fresh();
+        let looks = AtomicU64::new(0);
+        let found = with_halt_poll(50_000, || {
+            with_fit(0, || {
+                halt_poll(
+                    3,
+                    || {
+                        looks.fetch_add(1, Ordering::SeqCst);
+                        false
+                    },
+                    || false,
+                )
+            })
+        });
+        assert!(!found);
+        let n = looks.load(Ordering::SeqCst);
+        let every = (HALT_POLL_CLOCK_EVERY / HALT_POLL_LOOK_EVERY) as u64;
+        assert!(
+            (2 * every..=7 * every + 1).contains(&n),
+            "{} looks in a 50 us window",
+            n
+        );
+    }
+
+    #[test]
+    fn with_the_fit_off_a_poll_lasts_the_whole_window_whatever_a_wake_costs() {
+        let _g = fresh();
+        let was = HALT_POLL_FIT.swap(false, Ordering::SeqCst);
+        let cost = HALT_WAKE_COST_NS.swap(4_000, Ordering::SeqCst);
+        let looks = AtomicU64::new(0);
+        let (window, found) = with_halt_poll(50_000, || {
+            (
+                halt_poll_fit_stats().1,
+                halt_poll(
+                    3,
+                    || {
+                        looks.fetch_add(1, Ordering::SeqCst);
+                        false
+                    },
+                    || false,
+                ),
+            )
+        });
+        HALT_WAKE_COST_NS.store(cost, Ordering::SeqCst);
+        HALT_POLL_FIT.store(was, Ordering::SeqCst);
+        assert_eq!(window, 50_000);
+        assert!(!found);
+        let every = (HALT_POLL_CLOCK_EVERY / HALT_POLL_LOOK_EVERY) as u64;
+        assert!(looks.load(Ordering::SeqCst) >= 2 * every);
+    }
+
+    #[test]
+    fn only_a_wake_another_cpu_sent_to_a_halted_one_counts_towards_the_cost() {
+        let halt = WAKE_ENTRY_HALT_KICKED as usize;
+        assert!(is_ipi_wake_out_of_halt(halt, 1, 0));
+        assert!(is_ipi_wake_out_of_halt(halt, 0, 7));
+        // Published by the halted CPU's own interrupt handler: no
+        // interrupt travelled for it, and one CPU has no other kind.
+        assert!(!is_ipi_wake_out_of_halt(halt, 0, 0));
+        assert!(!is_ipi_wake_out_of_halt(halt, 7, 7));
+        // From another CPU, to one that was not taken out of a halt for it.
+        for reason in [
+            WAKE_ENTRY_AFTER_POLL,
+            WAKE_ENTRY_SKIPPED_HALT,
+            WAKE_ENTRY_RESUMED,
+            WAKE_ENTRY_HALT_TIMER,
+            WAKE_ENTRY_HALT_POLLED,
+        ] {
+            assert!(!is_ipi_wake_out_of_halt(reason as usize, 1, 0));
+        }
+    }
+
+    /// Put the histogram the cost is read from, its count and the cost
+    /// itself aside, run `body` over an empty one, and put them back.
+    fn with_no_wakes_measured<T>(body: impl FnOnce() -> T) -> T {
+        let saved: std::vec::Vec<u64> = HALT_IPI_WAKE_HIST
+            .iter()
+            .map(|c| c.swap(0, Ordering::SeqCst))
+            .collect();
+        let wakes = HALT_IPI_WAKES.swap(0, Ordering::SeqCst);
+        let cost = HALT_WAKE_COST_NS.swap(0, Ordering::SeqCst);
+        let r = body();
+        for (c, v) in HALT_IPI_WAKE_HIST.iter().zip(saved) {
+            c.store(v, Ordering::SeqCst);
+        }
+        HALT_IPI_WAKES.store(wakes, Ordering::SeqCst);
+        HALT_WAKE_COST_NS.store(cost, Ordering::SeqCst);
+        r
+    }
+
+    #[test]
+    fn the_cost_is_read_from_the_wakes_that_count_and_from_no_others() {
+        let _g = fresh();
+        with_no_wakes_measured(|| {
+            // Too few: what was known stands.
+            HALT_IPI_WAKE_HIST[3].store(HALT_WAKE_COST_SAMPLES - 1, Ordering::SeqCst);
+            refit_halt_wake_cost();
+            assert_eq!(HALT_WAKE_COST_NS.load(Ordering::SeqCst), 0);
+            // Enough, between 4 and 8 us: 8 us.
+            HALT_IPI_WAKE_HIST[3].store(HALT_WAKE_COST_SAMPLES, Ordering::SeqCst);
+            refit_halt_wake_cost();
+            assert_eq!(HALT_WAKE_COST_NS.load(Ordering::SeqCst), 8_000);
+            // The wakes that came by other roads are in other histograms,
+            // and say nothing of it: those of the probe's own report, even
+            // under the same entry.
+            let row = &WAKE_ENTRY_HIST[WAKE_ENTRY_HALT_KICKED as usize];
+            row[10].fetch_add(1_000, Ordering::SeqCst);
+            refit_halt_wake_cost();
+            assert_eq!(HALT_WAKE_COST_NS.load(Ordering::SeqCst), 8_000);
+            row[10].fetch_sub(1_000, Ordering::SeqCst);
+        });
+    }
+
+    #[test]
+    fn a_serviced_wake_from_another_cpu_out_of_a_halt_is_measured_and_refits_the_window() {
+        let _g = fresh();
+        fn clock() -> u64 {
+            7_000
+        }
+        let saved = NOW_NS_HOOK.swap(clock as usize, Ordering::SeqCst);
+        let me = crate::arch::cpu_id();
+        let other = me + 1;
+        let bucket = wake_latency_bucket(6_000);
+        with_no_wakes_measured(|| {
+            // Its own interrupt's wake, out of a halt: not measured.
+            note_entry_reason(WAKE_ENTRY_HALT_KICKED);
+            note_wake_serviced(pack_wake_stamp(me, 1_000));
+            // Another CPU's wake, to a CPU that was not halted: not measured.
+            note_entry_reason(WAKE_ENTRY_AFTER_POLL);
+            note_wake_serviced(pack_wake_stamp(other, 1_000));
+            assert_eq!(HALT_IPI_WAKES.load(Ordering::SeqCst), 0);
+            // Another CPU's wake that took this one out of its halt, 6 us
+            // before it was serviced: measured, each one.
+            for n in 1..=HALT_WAKE_COST_SAMPLES {
+                note_entry_reason(WAKE_ENTRY_HALT_KICKED);
+                note_wake_serviced(pack_wake_stamp(other, 1_000));
+                assert_eq!(HALT_IPI_WAKES.load(Ordering::SeqCst), n);
+            }
+            assert_eq!(
+                HALT_IPI_WAKE_HIST[bucket].load(Ordering::SeqCst),
+                HALT_WAKE_COST_SAMPLES
+            );
+            // 4-8 us a wake, and enough of them: the cost is known without
+            // anybody asking, and a 100 us window set is 16 us of polling.
+            assert_eq!(HALT_WAKE_COST_NS.load(Ordering::SeqCst), 8_000);
+            let was = HALT_POLL_FIT.swap(true, Ordering::SeqCst);
+            let window = with_halt_poll(100_000, || halt_poll_fit_stats().1);
+            HALT_POLL_FIT.store(was, Ordering::SeqCst);
+            assert_eq!(window, 16_000);
+        });
+        note_entry_reason(WAKE_ENTRY_RESUMED);
+        NOW_NS_HOOK.store(saved, Ordering::SeqCst);
+    }
+
     #[test]
     fn a_reschedule_request_ends_the_idle_poll() {
         let _g = fresh();
@@ -5702,7 +6134,8 @@ mod resched_tests {
             });
             assert!(
                 seen || kicks() == 1,
-                "round {round}: the kick was neither seen before the halt nor sent to it"
+                "round {}: the kick was neither seen before the halt nor sent to it",
+                round
             );
         }
         set_cpu_sleeping(peer, false);

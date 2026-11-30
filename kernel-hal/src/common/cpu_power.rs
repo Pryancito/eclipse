@@ -78,6 +78,41 @@ pub fn cppc_request(lowest: u8, max: u8, epp: u64) -> u64 {
     (max as u64) | ((lowest as u64) << 8) | (epp << 24)
 }
 
+// ── speed against a cool package ────────────────────────────────────────────
+
+/// What `EPP=N` on the kernel command line asks the hardware to prefer, on
+/// the scale both vendors' request words carry: `0` is all speed, `255` all
+/// saving, and `128` is the "balance_performance" Linux boots a desktop
+/// with. Decimal, or hexadecimal after `0x`.
+///
+/// `None` when the line does not say, and also when what it says is not a
+/// byte: a slip of the hand must not become the slowest setting there is,
+/// which is the one that made every program launch crawl on real hardware.
+pub fn epp_wanted(cmdline: &str) -> Option<u64> {
+    let n = crate::cmdline::value(cmdline, "EPP").and_then(crate::cmdline::parse_number)?;
+    if n <= 0xff {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+/// The four-bit hint of the parts from before the preference byte
+/// (`IA32_ENERGY_PERF_BIAS`: 0 = speed ... 15 = saving) that says the same as
+/// `epp`.
+///
+/// The two scales are not proportional. Linux's `intel_pstate` names four
+/// preferences and gives each a value on both -- 0x00/0, 0x80/4, 0xc0/8 and
+/// 0xff/12 -- and a byte in between gets the hint of the one it is nearest.
+pub fn epb_for(epp: u64) -> u64 {
+    match epp {
+        0..=0x3f => 0,
+        0x40..=0x9f => 4,
+        0xa0..=0xdf => 8,
+        _ => 12,
+    }
+}
+
 // ── the two thermal sensors ─────────────────────────────────────────────────
 
 /// `MSR_TEMPERATURE_TARGET`[23:16] in whole degrees, falling back to 100 when
@@ -330,6 +365,80 @@ mod tests {
         assert_eq!(w & 0xff, amd_max as u64, "Max[7:0]");
         assert_eq!((w >> 8) & 0xff, amd.lowest as u64, "Min[15:8]");
         assert_eq!((w >> 16) & 0xff, 0, "Desired[23:16]: hardware chooses");
+    }
+
+    // ── speed against a cool package ────────────────────────────────────────
+
+    #[test]
+    fn a_command_line_that_does_not_say_leaves_the_preference_alone() {
+        assert_eq!(epp_wanted(""), None);
+        assert_eq!(epp_wanted("LOG=warn:noturbo:HALTPOLL=0"), None);
+    }
+
+    #[test]
+    fn the_preference_is_read_in_decimal_or_in_hexadecimal() {
+        assert_eq!(epp_wanted("EPP=128"), Some(0x80));
+        assert_eq!(epp_wanted("EPP=0x80"), Some(0x80));
+        assert_eq!(epp_wanted("EPP=0XC0"), Some(0xc0));
+        assert_eq!(epp_wanted("LOG=warn:noturbo:EPP=0:HALTPOLL=0"), Some(0));
+        assert_eq!(epp_wanted("epp=255"), Some(0xff));
+    }
+
+    #[test]
+    fn something_that_is_not_a_byte_is_not_a_preference() {
+        // None of these may turn into 0xff, the setting that pins a bursty
+        // load near its slowest clock.
+        for line in [
+            "EPP=256",
+            "EPP=-1",
+            "EPP=",
+            "EPP",
+            "EPP=balanced",
+            "EPP=0x",
+            "EPP=0x100",
+        ] {
+            assert_eq!(epp_wanted(line), None, "{}", line);
+        }
+    }
+
+    #[test]
+    fn another_switch_that_ends_in_the_same_letters_is_not_this_one() {
+        assert_eq!(epp_wanted("NOEPP=128:xEPP=3:EPPX=4"), None);
+        // Nor one written inside another switch's value.
+        assert_eq!(epp_wanted("ROOT=EPP=128"), None);
+    }
+
+    #[test]
+    fn the_old_hint_says_what_linux_says_for_each_of_its_four_preferences() {
+        assert_eq!(epb_for(0x00), 0);
+        assert_eq!(epb_for(0x80), 4);
+        assert_eq!(epb_for(0xc0), 8);
+        assert_eq!(epb_for(0xff), 12);
+    }
+
+    #[test]
+    fn a_byte_in_between_gets_the_hint_of_the_preference_it_is_nearest() {
+        assert_eq!(epb_for(0x3f), 0);
+        assert_eq!(epb_for(0x40), 4);
+        assert_eq!(epb_for(0x9f), 4);
+        assert_eq!(epb_for(0xa0), 8);
+        assert_eq!(epb_for(0xdf), 8);
+        assert_eq!(epb_for(0xe0), 12);
+        // And never a value outside the four bits it is written into, nor
+        // one that goes down as the byte goes up.
+        let mut last = 0;
+        for epp in 0..=0xffu64 {
+            let epb = epb_for(epp);
+            assert!(epb <= 0xf && epb >= last, "{:#x} gave {}", epp, epb);
+            last = epb;
+        }
+    }
+
+    #[test]
+    fn the_preference_goes_into_the_top_byte_of_either_vendors_request() {
+        let epp = epp_wanted("EPP=128").unwrap();
+        assert_eq!(hwp_request(8, 30, epp) >> 24, 0x80);
+        assert_eq!(cppc_request(8, 30, epp) >> 24, 0x80);
     }
 
     // ── the throttle point and the sensor ───────────────────────────────────
