@@ -1755,14 +1755,28 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
     fn recv_creds(&self) -> Option<[u8; 12]> {
         None
     }
-    /// Queue file descriptors to be received by the peer (`SCM_RIGHTS` ancillary
-    /// data over a unix socket). Only AF_UNIX supports it. This is how seatd
-    /// hands an opened DRM/input device to a Wayland compositor and how clients
-    /// pass shm/dmabuf buffers back.
-    fn send_fds(&self, _fds: alloc::vec::Vec<Arc<dyn FileLike>>) -> SysResult {
+    /// Send one message with the file descriptors it carries (`SCM_RIGHTS`
+    /// ancillary data over a unix socket). Only AF_UNIX supports it. This is
+    /// how seatd hands an opened DRM/input device to a Wayland compositor and
+    /// how clients pass shm/dmabuf buffers back.
+    ///
+    /// The bytes and the fds are ONE unit, as the skb that `unix_dgram_sendmsg`
+    /// and `unix_stream_sendmsg` build carries both (`scm_send` fills
+    /// `UNIXCB(skb).fp` before the skb is queued). A socket takes `fds` (leaves
+    /// the Vec empty) only when it queued at least the first byte; on any
+    /// error they are still the caller's, so a blocking retry sends them once.
+    fn send_msg(
+        &self,
+        data: &[u8],
+        to: Option<Endpoint>,
+        fds: &mut alloc::vec::Vec<Arc<dyn FileLike>>,
+    ) -> SysResult {
         // `__scm_send`: `SCM_RIGHTS` on a socket that is not `PF_UNIX` is
         // `EINVAL` (`if (!ops || ops->family != PF_UNIX)`).
-        Err(LxError::EINVAL)
+        if !fds.is_empty() {
+            return Err(LxError::EINVAL);
+        }
+        self.write(data, to)
     }
     /// Take up to `_max` file descriptors the peer attached via `SCM_RIGHTS`.
     fn recv_fds(&self, _max: usize) -> alloc::vec::Vec<Arc<dyn FileLike>> {
