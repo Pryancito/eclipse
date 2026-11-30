@@ -2347,9 +2347,9 @@ impl Syscall<'_> {
                     return Ok(0);
                 }
             }
-            // `FIOQSIZE`: the size of a directory, a regular file or a
-            // symlink, as a `loff_t` (`ioctl_fioqsize`); anything else goes
-            // on to `ENOTTY`.
+            // `FIOQSIZE`: the bytes a directory, a regular file or a
+            // symlink occupies (`inode_get_bytes`, not `i_size`), as a
+            // `loff_t`; anything else goes on to `ENOTTY`.
             FIOQSIZE => {
                 let size = file_like
                     .downcast_ref::<linux_object::fs::File>()

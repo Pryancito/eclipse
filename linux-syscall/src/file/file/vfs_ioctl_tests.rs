@@ -383,11 +383,23 @@ fn what_is_left_to_read_is_counted_from_the_position_and_written_as_an_int() {
                 "a position past the end is how far past it, negative"
             );
 
-            // `FIOQSIZE` is the size, as a `loff_t`, wherever the position is.
+            // `FIOQSIZE` is not the size: `do_vfs_ioctl` (fs/ioctl.c) answers
+            // it with `inode_get_bytes(inode)`, `i_blocks * 512 + i_bytes`,
+            // the space the file occupies (the Q is for quota), as a
+            // `loff_t`, wherever the position is. A ten-byte file on tmpfs
+            // or ext4 answers 4096, and a sparse one less than its size. So
+            // it is what `st_blocks` says, in bytes; and this file's
+            // `st_blocks` is not its size, or the check could not tell.
+            let blocks = lp.get_file(fd).unwrap().metadata().unwrap().blocks as i64;
+            assert_ne!(blocks * 512, 10, "a file whose blocks are its size");
             let mut size = [0_i64, -1];
             let size_ptr = size.as_mut_ptr() as usize;
             assert_eq!(sys.sys_ioctl(fd, FIOQSIZE, size_ptr, 0, 0).await, Ok(0));
-            assert_eq!(size, [10, -1], "FIOQSIZE of a ten-byte file");
+            assert_eq!(
+                size,
+                [blocks * 512, -1],
+                "FIOQSIZE of a ten-byte file is the bytes it occupies"
+            );
 
             assert_eq!(
                 sys.sys_ioctl(fd, FIONREAD, 0, 0, 0).await,

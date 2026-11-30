@@ -23,7 +23,7 @@
 //! sample ever taken, which is silence rather than an error -- an empty
 //! profile from a `perf record ./prog` that reported no trouble at all.
 //!
-//! Fixed pids live in 47_42x.
+//! Fixed pids live in 47_420-47_429, and 47_430 is kept for nobody.
 
 use super::*;
 use crate::on_a_thread::on_a_thread;
@@ -54,6 +54,8 @@ const NO_GROUP: i32 = -1;
 const THE_CALLER: i32 = 0;
 /// A descriptor nobody opened.
 const A_FD_OF_NOBODY: i32 = 90;
+/// A pid in this file's range that no test ever gives a process.
+const A_PID_OF_NOBODY: i32 = 47_430;
 
 /// Byte offsets inside `struct perf_event_attr`. They are UABI and they live
 /// in a private module of `linux-object`, so they are written out here, which
@@ -468,18 +470,30 @@ fn a_pid_of_zero_is_the_calling_process() {
     // anywhere: the call succeeds, the fd works, and `perf report` says
     // there are no samples.
     //
-    // Asked of two events at once, one for this process and one for a pid
-    // nobody has, so what is being tested is the match and not that samples
-    // arrive at all.
+    // Asked of two events at once, one for this process and one for another
+    // live process, so what is being tested is the match and not that
+    // samples arrive at all. The other one has to be alive: a pid that names
+    // nobody is no target at all, and `perf_event_open` answers it `ESRCH`
+    // (`find_lively_task_by_vpid` in kernel/events/core.c; the man page:
+    // "attempting to attach to a process that does not exist"). It used to
+    // open an event for it anyway, which handed `perf stat -p <gone>` a
+    // working fd and an empty profile.
     let proc = a_process(47_426, "perf-pid-zero");
+    let other = a_process(47_429, "perf-pid-other");
     on_a_thread(&proc, move |sys| {
         Box::pin(async move {
             let own = sys.zircon_process().id() as i32;
             let mut attr = an_attr(0, PERF_ATTR_SIZE_VER0);
             put_u64(&mut attr, ATTR_OFF_SAMPLE_PERIOD, A_PERIOD);
 
+            assert_eq!(
+                perf_open(sys, &attr, A_PID_OF_NOBODY, ANY_CPU, NO_GROUP, 0),
+                Err(LxError::ESRCH),
+                "an event was opened for a process that does not exist"
+            );
             let mine = perf_open(sys, &attr, THE_CALLER, ANY_CPU, NO_GROUP, 0).unwrap();
-            let somebody_elses = perf_open(sys, &attr, own + 1000, ANY_CPU, NO_GROUP, 0).unwrap();
+            let somebody_elses =
+                perf_open(sys, &attr, other.id() as i32, ANY_CPU, NO_GROUP, 0).unwrap();
             let on_cpu_zero = perf_open(sys, &attr, THE_CALLER, 0, NO_GROUP, 0).unwrap();
             assert_eq!(count_of(sys, mine).await, Ok(0), "a new event has no count");
             assert_eq!(count_of(sys, on_cpu_zero).await, Ok(0));

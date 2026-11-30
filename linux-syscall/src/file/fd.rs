@@ -1391,10 +1391,32 @@ impl Syscall<'_> {
         } else {
             pid
         };
+        // Any other pid than -1 is `find_lively_task_by_vpid`, right after
+        // the leader (kernel/events/core.c): a pid that names no live task,
+        // process or thread, is `ESRCH` ("attempting to attach to a process
+        // that does not exist", perf_event_open(2)). It was not looked up,
+        // so `perf stat -p <gone>` got a working fd and an empty profile.
+        // A zombie is no lively task either: it has `PF_EXITING`.
+        if pid != -1 && !perf_target_is_alive(pid) {
+            return Err(LxError::ESRCH);
+        }
         let event = PerfEvent::new(&attr_bytes, pid, cpu, plan.open_flags | OpenFlags::RDWR);
         let fd = self.linux_process().add_file(event)?;
         Ok(fd.into())
     }
+}
+
+/// Whether `pid` names a live process or thread, which is what
+/// `find_lively_task_by_vpid` asks of a `perf_event_open` target. A
+/// negative one other than -1 names nobody.
+fn perf_target_is_alive(pid: i32) -> bool {
+    use zircon_object::task::Status;
+    let Ok(id) = u64::try_from(pid) else {
+        return false;
+    };
+    linux_object::process::find_task(id)
+        .is_some_and(|proc| !matches!(proc.status(), Status::Exited(_)))
+        || linux_object::process::find_thread(id).is_some()
 }
 
 /// `PERF_FLAG_FD_NO_GROUP`: `group_fd` is checked but the event is its own
