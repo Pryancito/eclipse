@@ -15,7 +15,8 @@
 //! The call goes through `sys_ioctl`, so these also check that a pidfd is
 //! not caught by any of the special ioctl paths before its own handler.
 //!
-//! Fixed pids live in 49_36x and 49_381-49_382 here.
+//! Fixed pids live in 49_57x-49_59x here (49_36x and 49_37x are the pipe
+//! and short-write tests').
 
 use super::*;
 use crate::on_a_thread::on_a_thread;
@@ -70,8 +71,8 @@ fn i32_at(b: &[u8], at: usize) -> i32 {
 /// are zero.
 #[test]
 fn get_info_fills_pid_tgid_ppid_and_every_credential() {
-    let parent = a_process(49_360);
-    let target = a_process(49_361);
+    let parent = a_process(49_570);
+    let target = a_process(49_571);
     target.linux().set_parent(&parent);
     // Eight distinct ids, so a field written from the wrong one is caught.
     // `euid` stays root (`-1` is "leave it") so the two `setfs*id` calls below
@@ -85,7 +86,7 @@ fn get_info_fills_pid_tgid_ppid_and_every_credential() {
     target.linux().set_fsgid(24);
     let (tpid, ppid) = (target.id(), parent.id());
     let t = target.clone();
-    on_a_thread(&a_process(49_362), move |sys| {
+    on_a_thread(&a_process(49_572), move |sys| {
         Box::pin(async move {
             let fd = sys
                 .linux_process()
@@ -119,10 +120,10 @@ fn get_info_fills_pid_tgid_ppid_and_every_credential() {
 /// With no parent, `ppid` is 0, as `getppid` answers it.
 #[test]
 fn get_info_ppid_is_zero_with_no_parent() {
-    let target = a_process(49_363);
+    let target = a_process(49_573);
     let tpid = target.id();
     let t = target.clone();
-    on_a_thread(&a_process(49_364), move |sys| {
+    on_a_thread(&a_process(49_574), move |sys| {
         Box::pin(async move {
             let fd = sys
                 .linux_process()
@@ -143,14 +144,14 @@ fn get_info_ppid_is_zero_with_no_parent() {
 /// A thread pidfd names the thread: its tid as pid, and the process as tgid.
 #[test]
 fn a_thread_pidfd_reports_the_thread_as_pid_and_the_process_as_tgid() {
-    let target = a_process(49_365);
+    let target = a_process(49_575);
     // The first thread is the leader, whose tid is the pid; the second is a
     // plain thread, whose tid is its own.
     let _leader = Thread::create_linux(&target).unwrap();
     let thread = Thread::create_linux(&target).unwrap();
     let (tid, tgid) = (thread.id(), target.id());
     let (t, th) = (target.clone(), thread.clone());
-    on_a_thread(&a_process(49_366), move |sys| {
+    on_a_thread(&a_process(49_576), move |sys| {
         Box::pin(async move {
             let fd = sys
                 .linux_process()
@@ -173,13 +174,13 @@ fn a_thread_pidfd_reports_the_thread_as_pid_and_the_process_as_tgid() {
 /// A pid that is gone is `ESRCH`, and nothing is written.
 #[test]
 fn a_gone_pid_is_esrch_and_writes_nothing() {
-    let target = a_process(49_367);
+    let target = a_process(49_577);
     // A non-leader thread (the second), so terminating it does not exit the
     // process: its pidfd is gone once the thread is dead.
     let _leader = Thread::create_linux(&target).unwrap();
     let thread = Thread::create_linux(&target).unwrap();
     let (t, th) = (target.clone(), thread.clone());
-    on_a_thread(&a_process(49_368), move |sys| {
+    on_a_thread(&a_process(49_578), move |sys| {
         Box::pin(async move {
             let fd = sys
                 .linux_process()
@@ -204,9 +205,9 @@ fn a_gone_pid_is_esrch_and_writes_nothing() {
 /// `EINVAL` for it from inside `pidfd_info`).
 #[test]
 fn an_unknown_request_is_enotty() {
-    let target = a_process(49_369);
+    let target = a_process(49_579);
     let t = target.clone();
-    on_a_thread(&a_process(49_370), move |sys| {
+    on_a_thread(&a_process(49_580), move |sys| {
         Box::pin(async move {
             let fd = sys
                 .linux_process()
@@ -238,10 +239,10 @@ fn an_unknown_request_is_enotty() {
 /// shipped with) got `ENOTTY` and fell back to parsing `/proc`.
 #[test]
 fn any_struct_size_from_the_first_version_up_is_answered() {
-    let target = a_process(49_381);
+    let target = a_process(49_591);
     let tpid = target.id();
     let t = target.clone();
-    on_a_thread(&a_process(49_382), move |sys| {
+    on_a_thread(&a_process(49_592), move |sys| {
         Box::pin(async move {
             let fd = sys
                 .linux_process()
@@ -291,10 +292,10 @@ fn any_struct_size_from_the_first_version_up_is_answered() {
 /// `0xffff_ffff_c048_ff0b`.
 #[test]
 fn a_sign_extended_command_still_fills_the_struct() {
-    let target = a_process(49_371);
+    let target = a_process(49_581);
     let tpid = target.id();
     let t = target.clone();
-    on_a_thread(&a_process(49_372), move |sys| {
+    on_a_thread(&a_process(49_582), move |sys| {
         Box::pin(async move {
             let fd = sys
                 .linux_process()

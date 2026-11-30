@@ -65,7 +65,7 @@ fn open(sys: &Syscall<'_>, path: &str, flags: usize) -> SysResult {
 fn access_walks_as_the_real_user_unless_asked_for_the_effective_one() {
     // setresuid(1000, 0, 0) and a 0700 directory of uid 2000: open goes
     // through, access(2) does not, and `AT_EACCESS` does again.
-    let proc = a_process(45_601);
+    let proc = a_process(45_910);
     let got = on_a_thread(&proc, |sys| {
         Box::pin(async move {
             a_directory(sys, "shut", 0o700, 2000);
@@ -84,7 +84,7 @@ fn access_walks_as_the_real_user_unless_asked_for_the_effective_one() {
 fn a_process_that_is_not_dumpable_walks_through_its_own_fd_by_its_pid() {
     // Its `fd` is root's and 0500 then (`proc_fd_permission`); `/proc/self/fd`
     // has a way of its own, `/proc/<pid>/fd` is walked.
-    let proc = a_process(45_602);
+    let proc = a_process(45_911);
     let got = on_a_thread(&proc, |sys| {
         Box::pin(async move {
             sys.linux_process().set_resgid(2000, 2000, 2000).unwrap();
@@ -104,7 +104,7 @@ fn chmod_of_a_directory_is_asked_about_by_the_next_walk() {
     // is 0755. A chmod to 0600 takes `x` from the owner, by each of the three
     // calls that make it.
     for call in 0..3 {
-        let proc = a_process(45_603 + call);
+        let proc = a_process(45_912 + call);
         let got = on_a_thread(&proc, move |sys| {
             Box::pin(async move {
                 a_directory(sys, "d", 0o755, 1000);
@@ -154,7 +154,7 @@ fn become_1000(sys: &Syscall<'_>) {
 fn a_last_name_is_not_looked_up_in_a_directory_the_caller_may_not_search() {
     // `parent-survey`: `link_path_walk` asks the directory of the last name
     // too, so whatever is or is not in it, each call is EACCES.
-    let proc = a_process(45_606);
+    let proc = a_process(45_915);
     let got = on_a_thread(&proc, |sys| {
         Box::pin(async move {
             a_directory(sys, "shut", 0o700, 2000);
@@ -190,7 +190,7 @@ fn a_directory_searched_but_not_written_answers_from_the_lookup() {
     // Only a name to make, or to take away, needs `w`: `O_CREAT` opens a
     // name that is there (`lookup_open` keeps `may_o_create`'s error for a
     // name that is not) and `O_EXCL` is EEXIST.
-    let proc = a_process(45_607);
+    let proc = a_process(45_916);
     let got = on_a_thread(&proc, |sys| {
         Box::pin(async move {
             a_directory(sys, "ro", 0o555, 2000);
@@ -219,7 +219,7 @@ fn a_directory_searched_but_not_written_answers_from_the_lookup() {
 
 #[test]
 fn a_last_name_under_a_file_is_enotdir_before_any_permission() {
-    let proc = a_process(45_608);
+    let proc = a_process(45_917);
     let got = on_a_thread(&proc, |sys| {
         Box::pin(async move {
             mine(sys);
@@ -239,7 +239,7 @@ fn a_last_name_under_a_file_is_enotdir_before_any_permission() {
 fn the_working_directory_itself_is_no_walk() {
     // `AT_EMPTY_PATH` names the working directory, which nothing is looked
     // up in: a cwd its user may no longer search still answers, `.` not.
-    let proc = a_process(45_609);
+    let proc = a_process(45_918);
     let got = on_a_thread(&proc, |sys| {
         Box::pin(async move {
             a_directory(sys, "d", 0o755, 1000);

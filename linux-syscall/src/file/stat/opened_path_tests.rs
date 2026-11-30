@@ -75,7 +75,7 @@ pub(super) fn chdir(sys: &Syscall<'_>, path: &str) {
 /// a `thread-self` that put the pid where the tid goes would look right.
 #[test]
 fn proc_self_and_thread_self_are_named_by_the_pid_and_the_tid() {
-    let proc = a_process(45_511, "pn_proc");
+    let proc = a_process(45_760, "pn_proc");
     let _leader = Thread::create_linux(&proc).unwrap();
     let (got, tid) = on_a_thread(&proc, |sys| {
         Box::pin(async move {
@@ -92,16 +92,16 @@ fn proc_self_and_thread_self_are_named_by_the_pid_and_the_tid() {
             (got, sys.sys_gettid().unwrap())
         })
     });
-    assert_ne!(tid, 45_511);
+    assert_ne!(tid, 45_760);
     assert_eq!(
         got,
         [
-            String::from("/proc/45511/stat"),
-            String::from("/proc/45511"),
-            alloc::format!("/proc/45511/task/{}/stat", tid),
-            String::from("/proc/45511/fd"),
+            String::from("/proc/45760/stat"),
+            String::from("/proc/45760"),
+            alloc::format!("/proc/45760/task/{}/stat", tid),
+            String::from("/proc/45760/fd"),
             String::from("/pn_proc/real/f"),
-            String::from("/proc/45511/status"),
+            String::from("/proc/45760/status"),
         ]
     );
 }
@@ -110,7 +110,7 @@ fn proc_self_and_thread_self_are_named_by_the_pid_and_the_tid() {
 /// the name with the inode.
 #[test]
 fn a_file_is_named_through_no_link_on_the_way_or_at_the_end() {
-    let proc = a_process(45_512, "pn_links");
+    let proc = a_process(45_761, "pn_links");
     let got = on_a_thread(&proc, |sys| {
         Box::pin(async move {
             [
@@ -129,7 +129,7 @@ fn a_file_is_named_through_no_link_on_the_way_or_at_the_end() {
 
 #[test]
 fn a_directory_through_a_link_names_what_is_opened_from_it() {
-    let proc = a_process(45_513, "pn_dirs");
+    let proc = a_process(45_762, "pn_dirs");
     let got = on_a_thread(&proc, |sys| {
         Box::pin(async move {
             let dir = open_at(sys, FileDesc::CWD, "/pn_dirs/l", O_DIRECTORY);
@@ -168,7 +168,7 @@ fn a_directory_through_a_link_names_what_is_opened_from_it() {
 /// in; a last component that is no name is where it leads.
 #[test]
 fn a_link_held_by_o_path_is_named_in_its_real_directory() {
-    let proc = a_process(45_518, "pn_opath");
+    let proc = a_process(45_767, "pn_opath");
     let got = on_a_thread(&proc, |sys| {
         Box::pin(async move {
             let (to, at) = (c_path("/pn_opath/real/f"), c_path("/pn_opath_root"));
@@ -201,7 +201,7 @@ fn a_link_held_by_o_path_is_named_in_its_real_directory() {
 
 #[test]
 fn a_reopen_through_a_descriptor_is_the_file_even_once_it_is_unlinked() {
-    let proc = a_process(45_514, "pn_reopen");
+    let proc = a_process(45_763, "pn_reopen");
     let got = on_a_thread(&proc, |sys| {
         Box::pin(async move {
             let fd = open_at(sys, FileDesc::CWD, "/pn_reopen/l/f", 0);
@@ -220,7 +220,7 @@ fn a_reopen_through_a_descriptor_is_the_file_even_once_it_is_unlinked() {
 
 #[test]
 fn a_link_that_leads_elsewhere_now_names_where_it_leads_now() {
-    let proc = a_process(45_515, "pn_moved");
+    let proc = a_process(45_764, "pn_moved");
     let got = on_a_thread(&proc, |sys| {
         Box::pin(async move {
             let before = name_of(sys, "/pn_moved/l/f", 0);
@@ -259,8 +259,8 @@ fn each_process_names_proc_self_after_itself() {
         })
     };
     assert_eq!(
-        [name(45_516), name(45_517)],
-        ["/proc/45516/stat", "/proc/45517/stat"].map(String::from)
+        [name(45_765), name(45_766)],
+        ["/proc/45765/stat", "/proc/45766/stat"].map(String::from)
     );
 }
 
@@ -268,7 +268,7 @@ fn each_process_names_proc_self_after_itself() {
 /// directory whose name only starts like one is on the root.
 #[test]
 fn a_directory_named_like_proc_is_not_in_it() {
-    let proc = a_process(45_519, "proc_pn");
+    let proc = a_process(45_768, "proc_pn");
     let got = on_a_thread(&proc, |sys| {
         Box::pin(async move { name_of(sys, "/proc_pn/l/f", 0) })
     });
@@ -279,7 +279,7 @@ fn a_directory_named_like_proc_is_not_in_it() {
 /// make, ends at the link itself, in the directory it is really in.
 #[test]
 fn a_lookup_that_keeps_the_last_link_ends_at_the_link() {
-    let proc = a_process(45_520, "pn_keep");
+    let proc = a_process(45_769, "pn_keep");
     let (got, fd) = on_a_thread(&proc, |sys| {
         Box::pin(async move {
             let fd = open_at(sys, FileDesc::CWD, "/pn_keep/real/f", 0);
@@ -295,8 +295,8 @@ fn a_lookup_that_keeps_the_last_link_ends_at_the_link() {
     assert_eq!(
         got,
         [
-            String::from("/proc/45520/exe"),
-            alloc::format!("/proc/45520/fd/{}", fd),
+            String::from("/proc/45769/exe"),
+            alloc::format!("/proc/45769/fd/{}", fd),
             String::from("/pn_keep/real/lf"),
         ]
     );
@@ -305,7 +305,7 @@ fn a_lookup_that_keeps_the_last_link_ends_at_the_link() {
 /// `/dev` and `/sys`, like `/proc`, are named from their own top.
 #[test]
 fn a_file_in_dev_or_sys_is_named_from_there() {
-    let proc = a_process(45_521, "pn_virt");
+    let proc = a_process(45_770, "pn_virt");
     let got = on_a_thread(&proc, |sys| {
         Box::pin(async move {
             [

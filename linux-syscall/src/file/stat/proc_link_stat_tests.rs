@@ -38,7 +38,7 @@ fn lstat(sys: &Syscall<'_>, path: &str) -> (u64, u64, u64, u64) {
 
 #[test]
 fn a_link_of_proc_self_is_the_link_of_proc_pid() {
-    let proc = a_process(45_561);
+    let proc = a_process(45_861);
     let pid = proc.id();
     let got = on_a_thread(&proc, move |sys| {
         Box::pin(async move {
