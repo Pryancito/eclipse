@@ -207,7 +207,12 @@ impl PtyInner {
             // A full line that is all there is keeps being taken so VERASE
             // still reaches the discipline above -- refusing it wedges the
             // terminal at the one moment the user needs to shorten the line --
-            // but the byte is dropped, and the newline with it.
+            // and the byte takes the place of the line's last one, as Linux's
+            // `read_head--` in `n_tty_receive_buf_common` does: the line stops
+            // growing, and its newline still lands and ends it.
+            if input_room(self.input.len(), self.canon.len(), true) == InputRoom::Process {
+                self.canon.pop_back();
+            }
             if self.has_room() {
                 self.canon.push_back(b);
                 if b == b'\n' {
@@ -1081,17 +1086,15 @@ mod tests {
         let mut p = pty();
         p.termios.c_lflag &= !ECHO; // keep the output queue out of it
         typed(&mut p, &vec![b'x'; N_TTY_BUF_SIZE + 10]);
-        // The newline does not fit either, so the line is not handed over: the
-        // user still has VERASE to shorten it with, which is the whole reason
-        // the bytes kept being taken.
-        typed(&mut p, b"\n");
         assert_eq!(p.canon.len(), N_TTY_BUF_SIZE);
-        assert!(p.input.is_empty());
-        // One column back and the line ends.
-        typed(&mut p, &[0x7f]);
+        // But its newline still ends it, as on Linux: past the bound each
+        // byte takes the place of the line's last one
+        // (`n_tty_receive_buf_common`: `overflow`, then `read_head--`), so the
+        // line is handed over cut short instead of hanging its reader.
         typed(&mut p, b"\n");
-        assert_eq!(p.input.len(), N_TTY_BUF_SIZE);
         assert!(p.canon.is_empty());
+        assert_eq!(p.input.len(), N_TTY_BUF_SIZE);
+        assert_eq!(p.input.back(), Some(&b'\n'));
     }
 
     #[test]
