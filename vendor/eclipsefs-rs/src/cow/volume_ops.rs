@@ -506,6 +506,16 @@ impl CowFs {
         self.sp.profiles
     }
 
+    /// How many bytes device `devid` itself holds (`bdev_nr_bytes`), which
+    /// is as far as a resize may grow it; `None` for a devid the filesystem
+    /// does not have, or one missing from a degraded mount.
+    pub fn device_bytes(&self, devid: u32) -> Option<u64> {
+        match &self.vol {
+            None => (devid == 1).then(|| self.raw.size()),
+            Some(vol) => vol.device(devid).map(|d| d.size()),
+        }
+    }
+
     pub fn devices(&self) -> Vec<DeviceInfo> {
         let Some(vol) = &self.vol else {
             return vec![DeviceInfo {

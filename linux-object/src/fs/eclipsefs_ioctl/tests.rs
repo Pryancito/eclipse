@@ -1259,20 +1259,38 @@ fn resize_refuses_bad_sizes_devices_and_users() {
     let fs = mount(&disk);
     let ctx = Ctx::root();
     let fd = ctx.open(fs.root_inode(), OpenFlags::RDONLY);
-    for bad in ["", "big", "1:", "x:8m", "64m", "-64m"] {
+    // `btrfs_ioctl_resize`'s order and numbers: the devid is parsed and
+    // looked up first (0 is EINVAL, a devid nobody has ENODEV, before the
+    // size is even read), then the size (EINVAL when it does not parse or
+    // is 0, or when `-` takes more than the device has), an overflowing `+`
+    // is ERANGE, and a size past the end of the device is EFBIG.
+    for bad in ["", "big", "1:", "x:8m", "0:8m", "-64m", "1:0"] {
         assert_eq!(
             ctx.ioctl(fd, BTRFS_IOC_RESIZE, &mut vol_args(0, bad)),
             Err(LxError::EINVAL),
             "{bad}"
         );
     }
+    for gone in ["7:8m", "7:max", "7:big"] {
+        assert_eq!(
+            ctx.ioctl(fd, BTRFS_IOC_RESIZE, &mut vol_args(0, gone)),
+            Err(LxError::ENODEV),
+            "{gone}"
+        );
+    }
     assert_eq!(
-        ctx.ioctl(fd, BTRFS_IOC_RESIZE, &mut vol_args(0, "7:8m")),
-        Err(LxError::ENODEV)
+        ctx.ioctl(fd, BTRFS_IOC_RESIZE, &mut vol_args(0, "64m")),
+        Err(LxError::EFBIG),
+        "past the end of the device"
     );
     assert_eq!(
-        ctx.ioctl(fd, BTRFS_IOC_RESIZE, &mut vol_args(0, "7:max")),
-        Err(LxError::ENODEV)
+        ctx.ioctl(
+            fd,
+            BTRFS_IOC_RESIZE,
+            &mut vol_args(0, "+18446744073709551615")
+        ),
+        Err(LxError::ERANGE),
+        "a `+` past u64"
     );
     let user = Ctx::as_user(1000);
     let ufd = user.open(fs.root_inode(), OpenFlags::RDONLY);
