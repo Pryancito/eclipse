@@ -70,6 +70,18 @@ const PIDFD: u64 = 1 << 12;
 /// `clone` carries it and where `clone3` refuses it.
 const A_SIGNAL_IN_THE_FLAGS: u64 = 17;
 
+/// `WNOHANG`, so that a wait that wrongly blocks cannot hang the test.
+const WNOHANG: u32 = 1;
+
+/// The exit signal of an ordinary child, for word 4.
+const SIGCHLD: u64 = 17;
+
+/// `__WALL`: wait for every child, whatever its exit signal.
+const WALL: u32 = 0x4000_0000;
+
+/// `__WCLONE`: wait only for children whose exit signal is not `SIGCHLD`.
+const WCLONE: u32 = 0x8000_0000;
+
 /// What a slot holds before anything is written to it, so "left alone" cannot
 /// pass for "written".
 const A_SEED: i32 = -0x55;
@@ -376,11 +388,20 @@ fn a_clone_args_with_nothing_wrong_forks_and_the_child_is_the_callers() {
     // no exit signal at all -- `exit_signal` has a field of its own here, and
     // a 0 in it means "tell the parent nothing", which legacy `clone` cannot
     // say, since a 0 in the low byte of its flags word is the same as not
-    // asking. The zombie is still left for a `wait4` to find; only the
-    // notification goes.
+    // asking. The zombie is still left, but for a `wait4` that ASKS for it:
+    // a child whose exit signal is not SIGCHLD is a "clone child", and
+    // `eligible_child` (kernel/exit.c) hides it from every wait that names
+    // neither `__WCLONE` nor `__WALL` --
+    // `if ((p->exit_signal != SIGCHLD) ^ !!(wo->wo_flags & __WCLONE))
+    // return 0;`. So a plain `wait4` is ECHILD, and wait(2) says as much:
+    // `__WCLONE` waits for "a child which delivers no signal, or a signal
+    // other than SIGCHLD". This test used to reap it with options 0, which
+    // is how a shell's `waitpid(-1, &st, 0)` loop came to steal the private
+    // children a library makes with `exit_signal = 0`.
     //
     // The child's thread has nothing to run in this harness, so it ends as if
-    // it had exited, and the `wait4` both proves the parentage and reaps it.
+    // it had exited, and the `wait4` with `__WCLONE` both proves the
+    // parentage and reaps it.
     let proc = a_process(47_185, "clone3-forks");
     let caller = proc.id();
     on_a_thread(&proc, move |sys| {
@@ -397,10 +418,48 @@ fn a_clone_args_with_nothing_wrong_forks_and_the_child_is_the_callers() {
             assert_ne!(pid as KoID, caller, "clone3 answered the caller's own pid");
 
             assert_eq!(
+                sys.sys_wait4(
+                    pid as i32,
+                    UserOutPtr::from(0),
+                    WNOHANG,
+                    UserOutPtr::from(0)
+                )
+                .await,
+                Err(LxError::ECHILD),
+                "a wait4 without __WCLONE saw a child whose exit signal is 0"
+            );
+            assert_eq!(
+                sys.sys_wait4(pid as i32, UserOutPtr::from(0), WCLONE, UserOutPtr::from(0))
+                    .await,
+                Ok(pid),
+                "the pid clone3 answered is not a clone child of the caller"
+            );
+
+            // And the other half of the XOR: a child that DOES die with
+            // SIGCHLD is invisible to `__WCLONE` and is what a plain wait
+            // collects.
+            let mut ordinary = Wide::asking(0);
+            ordinary.args[4] = SIGCHLD;
+            let pid = sys
+                .sys_clone3(ordinary.asked(), CLONE_ARGS_SIZE_VER0)
+                .await
+                .expect("a clone3 with exit_signal = SIGCHLD did not fork");
+            assert_eq!(
+                sys.sys_wait4(
+                    pid as i32,
+                    UserOutPtr::from(0),
+                    WCLONE | WNOHANG,
+                    UserOutPtr::from(0)
+                )
+                .await,
+                Err(LxError::ECHILD),
+                "__WCLONE saw a child that dies with SIGCHLD"
+            );
+            assert_eq!(
                 sys.sys_wait4(pid as i32, UserOutPtr::from(0), 0, UserOutPtr::from(0))
                     .await,
                 Ok(pid),
-                "the pid clone3 answered is not a child of the caller"
+                "a plain wait4 did not collect a SIGCHLD child"
             );
         })
     });
@@ -458,8 +517,20 @@ fn the_pidfd_slot_is_its_own_field_and_the_descriptor_lands_in_it() {
                 "the number in the pidfd slot names no open file"
             );
 
+            // `exit_signal` is 0 here too, so the child is a clone child:
+            // ECHILD to a plain wait, and `__WALL` takes it like any other.
             assert_eq!(
-                sys.sys_wait4(pid as i32, UserOutPtr::from(0), 0, UserOutPtr::from(0))
+                sys.sys_wait4(
+                    pid as i32,
+                    UserOutPtr::from(0),
+                    WNOHANG,
+                    UserOutPtr::from(0)
+                )
+                .await,
+                Err(LxError::ECHILD)
+            );
+            assert_eq!(
+                sys.sys_wait4(pid as i32, UserOutPtr::from(0), WALL, UserOutPtr::from(0))
                     .await,
                 Ok(pid)
             );

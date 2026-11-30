@@ -16,7 +16,8 @@ use linux_object::loader::{interp_lookup_of, LinuxElfLoader};
 use linux_object::process::{
     killable_on, prio_target, wait_child_any_interest, wait_child_any_reporting,
     wait_child_interest, wait_child_reporting, Capabilities, Credentials, LinuxProcess, PrioTarget,
-    SchedFacts, SchedRequest, WaitInterest, CAP_LAST_CAP, CAP_SETGID, RLIMIT_NICE, RLIMIT_RTPRIO,
+    SchedFacts, SchedRequest, WaitChildren, WaitInterest, CAP_LAST_CAP, CAP_SETGID, RLIMIT_NICE,
+    RLIMIT_RTPRIO,
 };
 use linux_object::signal::SigInfo;
 use linux_object::thread::{CurrentThreadExt, RobustList, ThreadExt};
@@ -606,6 +607,22 @@ pub(crate) struct WaitOptions {
     pub reap: bool,
     /// Which state changes are reported.
     pub interest: (bool, bool, bool),
+    /// Which children are seen at all: `__WCLONE` and `__WALL`.
+    pub children: WaitChildren,
+}
+
+/// `__WCLONE` and `__WALL`, which `eligible_child` reads before it looks at
+/// a child's state: `__WALL` sees every child, and otherwise `__WCLONE` says
+/// which of the two kinds (see [`WaitChildren`]). They used to be on the mask
+/// and then ignored, so every wait saw every child.
+fn wait_children(options: u32) -> WaitChildren {
+    if options & wait_opts::WALL != 0 {
+        WaitChildren::All
+    } else if options & wait_opts::WCLONE != 0 {
+        WaitChildren::Clone
+    } else {
+        WaitChildren::Sigchld
+    }
 }
 
 /// The options `wait4(2)` was given, or `EINVAL`.
@@ -632,6 +649,7 @@ pub(crate) fn wait4_options(options: u32) -> Result<WaitOptions, LxError> {
             options & wait_opts::WUNTRACED != 0,
             options & wait_opts::WCONTINUED != 0,
         ),
+        children: wait_children(options),
     })
 }
 
@@ -652,6 +670,7 @@ pub(crate) fn waitid_options(options: u32) -> Result<WaitOptions, LxError> {
             options & wait_opts::WUNTRACED != 0,
             options & wait_opts::WCONTINUED != 0,
         ),
+        children: wait_children(options),
     })
 }
 
@@ -1280,11 +1299,13 @@ impl Syscall<'_> {
             nohang,
             reap,
             interest: (exited, stopped, continued),
+            children,
         } = opts;
         let interest = WaitInterest {
             exited,
             stopped,
             continued,
+            children,
         };
         // Hot path (shells, fork+exec, sysbench worker reaping): keep at debug
         // so a default `LOG=warn` boot doesn't pay a synchronous serial write
@@ -1338,11 +1359,13 @@ impl Syscall<'_> {
             nohang,
             reap,
             interest: (exited, stopped, continued),
+            children,
         } = waitid_options(options)?;
         let interest = WaitInterest {
             exited,
             stopped,
             continued,
+            children,
         };
         let caller = self.zircon_process();
 
