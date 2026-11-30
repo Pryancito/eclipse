@@ -633,11 +633,19 @@ impl Served {
         payload.copy_from_slice(&back[..payload.len()]);
         let raw = decode_mapping(&back[payload.len()..]);
         let mapping = MmapContext::from_raw(&raw);
+        // A mapping refused here is unmapped, and the refusal is the
+        // CLIENT's answer: `map_unrecorded` has the RM write it into the
+        // payload's status. The escape itself keeps the status the RM gave
+        // it, as Linux escape.c does (a failed
+        // `nv_add_mapping_context_to_file` goes in `pParms->status` and the
+        // ioctl returns 0) and as the in-kernel `rm_map_memory` does.
+        // Returning INVALID_STATE as the escape's status made the same
+        // failure an ioctl error here and a payload status there.
         match mapping {
             None if raw.valid != 0 => {
                 warn!("[nvidiactl] RM_MAP_MEMORY: a mapping that is not one ({raw:x?})");
                 self.map_unrecorded(payload, caller, NV_ERR_INVALID_STATE);
-                (NV_ERR_INVALID_STATE, None)
+                (status as NV_STATUS, None)
             }
             Some(m) if !self.may_map(&m) => {
                 warn!(
@@ -645,7 +653,7 @@ impl Served {
                     m.memory, m.start, m.size
                 );
                 self.map_unrecorded(payload, caller, NV_ERR_INVALID_STATE);
-                (NV_ERR_INVALID_STATE, None)
+                (status as NV_STATUS, None)
             }
             mapping => (status as NV_STATUS, mapping),
         }
