@@ -3341,11 +3341,23 @@ impl XhciInner {
                             // Stall Error: the device refused the request.
                             // Callers treat a stalled optional request as
                             // "unsupported", which is what a STALL means.
+                            //
+                            // Only the HOST side needs un-halting here. A
+                            // STALL on the default control pipe is a protocol
+                            // stall, which the device clears itself on the
+                            // next SETUP (USB 2.0 section 8.5.3.4), so there is
+                            // no device halt for CLEAR_FEATURE to clear. And
+                            // the xHC has put EP0 in Halted (xHCI 1.2 section
+                            // 4.10.2.1), where it ignores its doorbell until a
+                            // Reset Endpoint (section 4.8.3): a CLEAR_FEATURE
+                            // queued before that just sat on the ring until its
+                            // 200 ms ran out. Linux does the same, resetting
+                            // only the host endpoint for an EP0 stall
+                            // (`xhci_handle_halted_endpoint`).
                             info!(
-                                "[xhci] EP0 slot={} STALL (CC=6). Clearing halt, returning OK.",
+                                "[xhci] EP0 slot={} STALL (CC=6). Resetting endpoint, returning OK.",
                                 slot
                             );
-                            let _ = self.clear_endpoint_halt(slot, 1);
                             let _ = self.reset_endpoint_and_dequeue(slot, 1);
                             return Ok(());
                         }
