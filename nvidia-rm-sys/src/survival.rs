@@ -128,6 +128,7 @@ unsafe fn cmos_read(idx: u8) -> u8 {
 /// they only toggle NMI and never alter settings), so callers keep compiling
 /// and `/proc/gpusurvive` just reports "no breadcrumb".
 #[cfg(target_arch = "x86_64")]
+#[cfg_attr(test, allow(dead_code))]
 unsafe fn cmos_write(_idx: u8, _val: u8) {}
 
 #[cfg(any(not(target_arch = "x86_64"), feature = "user"))]
@@ -136,16 +137,18 @@ unsafe fn cmos_read(_idx: u8) -> u8 {
     0
 }
 #[cfg(not(target_arch = "x86_64"))]
+#[cfg_attr(test, allow(dead_code))]
 unsafe fn cmos_write(_idx: u8, _val: u8) {}
 
 /// Record a coarse milestone (and stamp the magic so a later read knows the
 /// bytes are ours). Safe to call from anywhere, including the STARTCPU bracket
 /// with interrupts off — it is two port writes and touches no lock, no GPU.
+///
+/// Through the same storage seam as [`clear_breadcrumb`]
+/// ([`write_breadcrumb_byte`]), so a test sees what it would write.
 pub fn checkpoint(m: u8) {
-    unsafe {
-        cmos_write(CMOS_MAGIC_OFF, MAGIC);
-        cmos_write(CMOS_MILESTONE_OFF, m);
-    }
+    write_breadcrumb_byte(CMOS_MAGIC_OFF, MAGIC);
+    write_breadcrumb_byte(CMOS_MILESTONE_OFF, m);
 }
 
 /// DISABLED, along with the write it fed.
@@ -163,7 +166,7 @@ pub fn narration_tick() {}
 
 /// Zero the narration counter at the start of a fresh attempt.
 pub fn reset_narration() {
-    unsafe { cmos_write(CMOS_NARR_OFF, 0) };
+    write_breadcrumb_byte(CMOS_NARR_OFF, 0);
 }
 
 // --- Console-GPU MSI accounting (shared drivers <-> os_boundary) ---------
@@ -607,12 +610,22 @@ mod survival_tests {
     /// a deliberate no-op. These three are still called from the boot, and
     /// from inside the STARTCPU bracket with interrupts off, so they must stay
     /// callable and do nothing at all.
+    ///
+    /// "Do nothing" is checked on the bytes: whatever was there before the
+    /// calls is there after them. Called and nothing compared, a writer that
+    /// came back to life through the storage seam passed.
     #[test]
     fn the_breadcrumb_writers_are_inert() {
+        test_cmos::stamp(0x5a, milestone::CE_MOVE, 7);
         checkpoint(milestone::STARTCPU_PRE);
         narration_tick();
         reset_narration();
         checkpoint(milestone::COMPLETE);
+        assert_eq!(
+            test_cmos::bytes(),
+            (0x5a, milestone::CE_MOVE, 7),
+            "a breadcrumb writer wrote CMOS 0x40-0x42"
+        );
     }
 
     /// `read_report_and_clear` end to end, over the same bytes the kernel

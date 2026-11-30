@@ -55,6 +55,7 @@ std::thread_local! {
     static JOBS: core::cell::RefCell<core::mem::ManuallyDrop<VecDeque<Job>>> =
         core::cell::RefCell::new(core::mem::ManuallyDrop::new(VecDeque::new()));
     static EVICTED: core::cell::Cell<usize> = core::cell::Cell::new(0);
+    static QUEUED: core::cell::Cell<usize> = core::cell::Cell::new(0);
 }
 
 /// The queue, for one operation at a time. The borrow ends before the closure's
@@ -63,7 +64,7 @@ std::thread_local! {
 fn with_jobs<R>(f: impl FnOnce(&mut VecDeque<Job>) -> R) -> R {
     let mut q = JOBS.lock();
     let r = f(&mut q);
-    QUEUED.store(q.len(), Ordering::Release);
+    note_queued(q.len());
     r
 }
 
@@ -78,9 +79,27 @@ fn with_jobs<R>(f: impl FnOnce(&mut VecDeque<Job>) -> R) -> R {
 #[cfg(not(test))]
 static QUEUED: AtomicUsize = AtomicUsize::new(0);
 
+/// The thread's queue, kept like the kernel's: the snapshot
+/// [`pending_deferred_jobs`] reads is written by the same [`note_queued`], so
+/// the tests read what the idle CPU reads and not the queue's own length.
 #[cfg(test)]
 fn with_jobs<R>(f: impl FnOnce(&mut VecDeque<Job>) -> R) -> R {
-    JOBS.with(|q| f(&mut **q.borrow_mut()))
+    JOBS.with(|q| {
+        let mut q = q.borrow_mut();
+        let r = f(&mut q);
+        note_queued(q.len());
+        r
+    })
+}
+
+#[cfg(not(test))]
+fn note_queued(n: usize) {
+    QUEUED.store(n, Ordering::Release);
+}
+
+#[cfg(test)]
+fn note_queued(n: usize) {
+    QUEUED.with(|q| q.set(n));
 }
 
 #[cfg(not(test))]
@@ -139,9 +158,22 @@ const MAX_JOBS_PER_DRAIN: usize = 8;
 /// the rule [`drain_deferred_jobs_max`] already follows, and eviction is the
 /// path that runs under exactly the memory pressure the gate exists for, so it
 /// cannot be the one place that skips it.
-fn evict_tail_job(q: &mut VecDeque<Job>) {
-    if let Some(job) = q.pop_back() {
-        count_eviction();
+///
+/// **Dropped after the queue is let go**, which is why this hands the job back
+/// instead of dropping it: the guard is the driver's code and may queue work
+/// itself, and dropped under the kernel's `JOBS` lock -- not reentrant, and
+/// masking interrupts -- that push deadlocked the CPU. The caller passes it to
+/// [`drop_evicted`] once [`with_jobs`] has returned.
+fn evict_tail_job(q: &mut VecDeque<Job>) -> Option<Job> {
+    let job = q.pop_back()?;
+    count_eviction();
+    Some(job)
+}
+
+/// Drop a job [`evict_tail_job`] took, outside the queue, through the same
+/// fat-pointer gate a drain uses.
+fn drop_evicted(job: Option<Job>) {
+    if let Some(job) = job {
         if !super::fat_ptr::dyn_fat_ptr_live(&job) {
             core::mem::forget(job);
         }
@@ -156,12 +188,16 @@ pub fn push_deferred_job<F: FnOnce() + Send + 'static>(f: F) {
     // Mutex::lock() uses push_off/pop_off which already handles interrupt
     // disabling. Manual intr_off/on here bypasses the noff accounting and
     // causes "RefCell already borrowed" panics under SMP.
-    with_jobs(|q| {
-        if q.len() >= MAX_DEFERRED_JOBS {
-            evict_tail_job(q);
-        }
+    let evicted = with_jobs(|q| {
+        let evicted = if q.len() >= MAX_DEFERRED_JOBS {
+            evict_tail_job(q)
+        } else {
+            None
+        };
         q.push_back(Box::new(f));
-    })
+        evicted
+    });
+    drop_evicted(evicted);
 }
 
 /// Enqueue at the front so the next drain runs this job first.
@@ -171,12 +207,16 @@ pub fn push_deferred_job<F: FnOnce() + Send + 'static>(f: F) {
 /// tail goes, never the front: the front may itself be an urgent job that an
 /// earlier IRQ put there. See [`evict_tail_job`].
 pub fn push_deferred_job_front<F: FnOnce() + Send + 'static>(f: F) {
-    with_jobs(|q| {
-        if q.len() >= MAX_DEFERRED_JOBS {
-            evict_tail_job(q);
-        }
+    let evicted = with_jobs(|q| {
+        let evicted = if q.len() >= MAX_DEFERRED_JOBS {
+            evict_tail_job(q)
+        } else {
+            None
+        };
         q.push_front(Box::new(f));
-    })
+        evicted
+    });
+    drop_evicted(evicted);
 }
 
 /// Execute all currently queued deferred jobs.
@@ -216,7 +256,7 @@ pub fn pending_deferred_jobs() -> usize {
     #[cfg(not(test))]
     return QUEUED.load(Ordering::Acquire);
     #[cfg(test)]
-    with_jobs(|q| q.len())
+    QUEUED.with(|q| q.get())
 }
 
 /// Number of jobs thrown away, unexecuted, because the queue was full.
@@ -543,6 +583,62 @@ mod tests {
                 1,
                 "the evicted job was leaked, so its guard never cleared the flag"
             );
+        });
+    }
+
+    /// The guard an evicted job drops is the driver's code, and it may itself
+    /// queue work. Dropped while the queue was still held -- the kernel's
+    /// `JOBS` lock, which is not reentrant and masks interrupts -- that push
+    /// deadlocked the CPU; here the `RefCell` stands in for that lock and
+    /// panicked. The evicted job is dropped after the queue is let go.
+    #[test]
+    fn an_evicted_job_whose_guard_queues_work_is_dropped_outside_the_queue() {
+        static REQUEUED: AtomicBool = AtomicBool::new(false);
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                push_deferred_job(|| REQUEUED.store(true, Ordering::SeqCst));
+            }
+        }
+        alone_with_the_queue(|| {
+            REQUEUED.store(false, Ordering::SeqCst);
+            fill_with_back_pushes(MAX_DEFERRED_JOBS - 1);
+            let guard = Guard;
+            push_deferred_job(move || {
+                let _g = guard;
+                unreachable!("an evicted job must not run");
+            });
+            // Takes the guarded tail; its guard queues one more, which takes
+            // the next tail in turn.
+            push_deferred_job(|| {});
+            assert_eq!(evicted_deferred_jobs(), 2);
+            assert_eq!(pending_deferred_jobs(), MAX_DEFERRED_JOBS);
+            drain_deferred_jobs_max(MAX_DEFERRED_JOBS);
+            assert!(REQUEUED.load(Ordering::SeqCst), "the guard's job was lost");
+        });
+    }
+
+    /// [`pending_deferred_jobs`] is what the idle CPU asks, without the lock,
+    /// before it drains: it must be the queue's length after every kind of
+    /// change. In the kernel it reads a snapshot kept beside the queue, and a
+    /// change that forgot the snapshot left the idle CPU seeing 0 and never
+    /// draining -- the NIC gone interrupt-deaf. The same snapshot is kept here,
+    /// so that is what these assertions read.
+    #[test]
+    fn the_count_the_idle_cpu_reads_follows_every_change_to_the_queue() {
+        let real = || with_jobs(|q| q.len());
+        alone_with_the_queue(|| {
+            push_deferred_job(|| {});
+            assert_eq!((pending_deferred_jobs(), real()), (1, 1));
+            push_deferred_job_front(|| {});
+            assert_eq!((pending_deferred_jobs(), real()), (2, 2));
+            fill_with_back_pushes(MAX_DEFERRED_JOBS);
+            assert_eq!(evicted_deferred_jobs(), 2);
+            assert_eq!(pending_deferred_jobs(), MAX_DEFERRED_JOBS);
+            drain_deferred_jobs_max(3);
+            assert_eq!(pending_deferred_jobs(), MAX_DEFERRED_JOBS - 3);
+            drain_deferred_jobs_max(MAX_DEFERRED_JOBS);
+            assert_eq!((pending_deferred_jobs(), real()), (0, 0));
         });
     }
 

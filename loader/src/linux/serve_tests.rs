@@ -351,7 +351,13 @@ fn block_serve_wants_a_fifo_and_a_window_it_can_read_and_write() {
         ),
         zx(ZxError::ACCESS_DENIED)
     );
+    // Both handles are the kernel's whatever the answer, as the call's doc
+    // says and as every other serve call does: a refusal does not hand them
+    // back.
+    assert!(gone(&proc, &[fifo, window]), "a refusal left the handles");
     // The window's handle where the FIFO's should be.
+    let window = a_vmo(&proc, 16 * PAGE_SIZE);
+    let (fifo, _peer) = a_fifo(&proc, 32, Rights::DEFAULT_FIFO);
     assert_eq!(
         call(
             &proc,
@@ -360,6 +366,18 @@ fn block_serve_wants_a_fifo_and_a_window_it_can_read_and_write() {
         ),
         zx(ZxError::WRONG_TYPE)
     );
+    assert!(gone(&proc, &[window]), "a refusal left the handle");
+    // A disk of no sectors is refused after the handles went, as before.
+    let window = a_vmo(&proc, 16 * PAGE_SIZE);
+    assert_eq!(
+        call(
+            &proc,
+            ECLIPSE_BLOCK_SERVE,
+            [fifo as usize, window as usize, 0, 0, 0, 0]
+        ),
+        zx(ZxError::INVALID_ARGS)
+    );
+    assert!(gone(&proc, &[fifo, window]), "a refusal left the handles");
 }
 
 #[test]

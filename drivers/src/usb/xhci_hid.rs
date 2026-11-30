@@ -3506,6 +3506,18 @@ impl XhciInner {
                 warn!("[xhci] stop-before-reset salió por guard de spins (timer estancado?)");
             }
         }
+        // Uno que no se ha parado no se resetea. xHCI 1.2 §5.4.1: "Software
+        // shall not set [HCRST] to '1' when the HCHalted bit in USBSTS is '0'.
+        // Attempting to reset an actively running host controller will result
+        // in undefined behavior". Linux `xhci_gen_setup` devuelve el error de
+        // `xhci_halt` sin llegar al reset, y `xhci_reset` avisa "Host
+        // controller not halted, aborting reset". Resetear uno que sigue con
+        // el DMA de un anillo viejo (una BIOS que no lo soltó) es memoria
+        // pisada o un machine check.
+        if (m.read_op(4) & 1) == 0 {
+            error!("[xhci] el controlador no se ha parado (HCHalted=0): no se resetea");
+            return Err(DeviceError::NotReady);
+        }
 
         // 2. Esperar a que CNR (Controller Not Ready) se limpie antes del reset
         let timeout_us = 1_000_000;
@@ -3535,6 +3547,16 @@ impl XhciInner {
         }
         if spins >= xhci_wait_spin_limit(timeout_us) {
             warn!("[xhci] wait-HCRST-clear salió por guard de spins (timer estancado?)");
+        }
+        // Y un reset que no acaba para el arranque aquí, antes de programar
+        // nada: xHCI 1.2 §5.4.1 y §4.2 piden esperar a que HCRST lea 0 antes
+        // de escribir registros de operación, y Linux `xhci_reset` devuelve
+        // el error de `xhci_handshake(CMD_RESET, 0)`. Un controlador lento que
+        // acaba el reset después de DCBAAP/CRCR los borra, y RS lo arranca con
+        // punteros a cero.
+        if (m.read_op(0) & 2) != 0 {
+            error!("[xhci] timeout esperando a que HCRST se limpie");
+            return Err(DeviceError::NotReady);
         }
 
         // 4. Esperar a que CNR se limpie de nuevo tras reset

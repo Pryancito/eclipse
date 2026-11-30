@@ -86,6 +86,19 @@ fn escrituras(traza: &[bridge_fake::Entrada]) -> alloc::vec::Vec<(usize, u32)> {
         .collect()
 }
 
+/// Las lecturas de la traza que caen en la ventana de datos del espacio de
+/// configuración (`EXT_CFG_DATA`, 4 KiB): con el enlace caído cualquiera de
+/// ellas aborta la CPU (un SError en el BCM2711/2712), igual que escribir.
+fn lecturas_de_datos(traza: &[bridge_fake::Entrada]) -> alloc::vec::Vec<usize> {
+    traza
+        .iter()
+        .filter(|(f, off, _)| {
+            *f == bridge_fake::LECTURA && (EXT_CFG_DATA..EXT_CFG_DATA + 0x1000).contains(off)
+        })
+        .map(|(_, off, _)| *off)
+        .collect()
+}
+
 // --- descomponer el offset -------------------------------------------------
 
 /// El offset que llega por `PortOps` es el que compuso `ecam_offset`, y los
@@ -258,6 +271,13 @@ fn with_the_link_down_nothing_is_touched_at_all() {
         "con el enlace caído se escribió algo: {:?}",
         traza
     );
+    // Y no se leyó nada por la ventana de datos, que aborta igual que una
+    // escritura.
+    assert!(
+        lecturas_de_datos(&traza).is_empty(),
+        "con el enlace caído se leyó la ventana de datos: {:?}",
+        traza
+    );
 }
 
 /// Y el puente mismo sí se lee con el enlace caído: sus registros son suyos,
@@ -396,6 +416,12 @@ fn a_byte_write_to_a_hole_reads_nothing_and_writes_nothing() {
     assert!(
         escrituras(&traza).is_empty(),
         "la escritura a medias al hueco tocó algo: {:?}",
+        traza
+    );
+    // Una escritura a medias es leer, mezclar y escribir: la lectura tampoco.
+    assert!(
+        lecturas_de_datos(&traza).is_empty(),
+        "la escritura a medias al hueco leyó la ventana de datos: {:?}",
         traza
     );
 }

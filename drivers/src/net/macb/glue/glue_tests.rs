@@ -13,7 +13,10 @@ use super::super::macb_fake::Hw;
 use super::super::rings::test_mac::*;
 use super::super::rings::*;
 use super::*;
-use crate::utils::deferred_job::{drain_deferred_jobs, pending_deferred_jobs};
+use crate::utils::deferred_job::{
+    drain_deferred_jobs, drain_deferred_jobs_max, evicted_deferred_jobs, pending_deferred_jobs,
+    push_deferred_job_front,
+};
 
 const IRQ: usize = 6;
 
@@ -359,11 +362,28 @@ fn the_mask_comes_back_even_if_the_job_is_dropped_without_running() {
     iface.handle_irq(IRQ);
     assert_eq!(hw.peek(IMR) & MACB_IRQ_WANTED, MACB_IRQ_WANTED);
 
-    // Vaciar la cola es lo que ejecuta o descarta el trabajo; en los dos casos
-    // el guardia se suelta.
-    drain_deferred_jobs();
+    // El trabajo se **echa** de la cola, no se ejecuta: ejecutarlo corre el
+    // cuerpo del cierre, y un cuerpo que bajara la bandera el mismo pasaria
+    // igual. Un empuje por delante en una cola llena echa la cola de atras, y
+    // con la cola llenada por delante este trabajo ES la de atras cuando se
+    // llega al tope (256).
+    let echados = evicted_deferred_jobs();
+    for _ in 0..256 {
+        push_deferred_job_front(|| {});
+    }
+    assert_eq!(
+        evicted_deferred_jobs(),
+        echados + 1,
+        "la cola no llego a su tope y no se echo nada"
+    );
 
-    assert_eq!(hw.peek(IMR) & MACB_IRQ_WANTED, 0);
+    assert_eq!(
+        hw.peek(IMR) & MACB_IRQ_WANTED,
+        0,
+        "el trabajo se tiro sin correr y la tarjeta sigue desarmada"
+    );
+    // Los de relleno no hacen nada; se corren para dejar la cola como estaba.
+    drain_deferred_jobs_max(256);
     // Y con la bandera bajada, el flanco siguiente si encola.
     let antes = pending_deferred_jobs();
     hw.raise_irq(ISR_RCOMP);

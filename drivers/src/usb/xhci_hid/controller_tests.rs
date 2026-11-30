@@ -128,6 +128,14 @@ fn con_msi_el_interrupter_y_el_controlador_se_habilitan() {
 /// reloj de test avanza una vez por lectura de registro, así que un plazo
 /// agotado se ve como 100 ms de reloj que no pasan cuando el controlador
 /// contesta.
+///
+/// Y uno que no se para **no se resetea**: xHCI 1.2 §5.4.1, "Software shall
+/// not set [HCRST] to '1' when the HCHalted bit in USBSTS is '0'. Attempting
+/// to reset an actively running host controller will result in undefined
+/// behavior". Linux `xhci_gen_setup` devuelve el error de `xhci_halt` antes
+/// de llegar a `xhci_reset`, y este avisa "Host controller not halted,
+/// aborting reset". Un reset en medio del DMA de un anillo viejo es memoria
+/// pisada o un machine check.
 #[test]
 fn a_un_controlador_que_ya_corria_se_le_espera_a_que_pare() {
     let hw = hw();
@@ -140,13 +148,19 @@ fn a_un_controlador_que_ya_corria_se_le_espera_a_que_pare() {
     let hw2 = hw2_never_halting();
     let mut y = hw2.inner(SLOTS, PORTS, 0);
     let t1 = clock_now();
-    y.reset_and_run().expect("el controlador arranca igual");
+    assert_eq!(
+        y.reset_and_run(),
+        Err(DeviceError::NotReady),
+        "un controlador que no se para ha arrancado"
+    );
     let esperando = clock_now() - t1;
+    assert_eq!(hw2.resets(), 0, "se ha reseteado un controlador en marcha");
 
-    // El plazo son 100 ms y la espera sale en cuanto los ha cumplido, así que
-    // la diferencia es de 100 ms menos la última vuelta.
+    // El plazo son 100 ms: el que no se para se rinde tras esperarlos
+    // enteros, no a la primera lectura de HCHalted. (El que se para sigue con
+    // todo el arranque, así que su tiempo no se puede restar.)
     assert!(
-        esperando - parando >= 90_000,
+        esperando >= 90_000,
         "un controlador que no se para no ha costado el plazo de 100 ms: \
          {} us contra {} us",
         esperando,
@@ -218,6 +232,18 @@ fn un_controlador_que_no_sale_del_reset_no_arranca() {
     );
     assert_eq!(hw.op(USBCMD) & 2, 2, "HCRST no se ha quedado puesto");
     assert!(!hw.running(), "el controlador corre en medio de un reset");
+    // Y el `NotReady` es el de la espera de HCRST, no el de HCHalted más
+    // tarde: nada de lo que va después del reset se ha programado. xHCI 1.2
+    // §5.4.1 y §4.2: se espera a que HCRST lea 0 (y a CNR) antes de escribir
+    // registros de operación, y Linux `xhci_reset` devuelve el error de
+    // `xhci_handshake(CMD_RESET, 0)`. Un controlador lento que acaba su reset
+    // después de DCBAAP/CRCR los borra, y RS arranca con punteros a cero.
+    assert_eq!(hw.dcbaap(), 0, "DCBAAP escrito en medio del reset");
+    assert_eq!(hw.crcr(), 0, "CRCR escrito en medio del reset");
+    assert!(
+        hw.erdp_writes().is_empty(),
+        "ERDP escrito en medio del reset"
+    );
 }
 
 /// Los scratchpad buffers son memoria que el controlador pide para él, y los
