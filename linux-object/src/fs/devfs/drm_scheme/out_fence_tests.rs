@@ -81,15 +81,26 @@ fn the_atomic_ioctl_is_refused_until_the_boot_and_the_client_both_opt_in() {
         c.ioctl(DRM_IOCTL_SET_CLIENT_CAP, &mut cap),
         Err(FsError::OpNotSupported)
     );
+    // And the ioctl on that device is EOPNOTSUPP too: `drm_mode_atomic_ioctl`
+    // checks `drm_core_check_feature(dev, DRIVER_ATOMIC)` before it looks at
+    // the client's cap. This said EINVAL, the answer for a client that did
+    // not ask, on a device that cannot be asked.
     let req = benign_request();
+    assert_eq!(
+        commit(&c, &req, 0),
+        Err(FsError::OpNotSupported),
+        "a device without atomic answered as one with it"
+    );
+
+    // Flag on, cap not yet negotiated: the client's EINVAL.
+    drm::set_atomic_enabled(true);
     assert_eq!(
         commit(&c, &req, 0),
         Err(FsError::InvalidParam),
         "a non-atomic client got an atomic commit"
     );
 
-    // Flag on, cap negotiated: now it is reachable.
-    drm::set_atomic_enabled(true);
+    // Cap negotiated: now it is reachable.
     c.ioctl(DRM_IOCTL_SET_CLIENT_CAP, &mut cap)
         .expect("SET_CLIENT_CAP ATOMIC");
     assert!(commit(&c, &req, 0).is_ok());

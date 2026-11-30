@@ -3236,6 +3236,13 @@ impl DrmDev {
                 // DRM_CLIENT_CAP_ATOMIC (EINVAL otherwise), flags must be
                 // known, reserved must be 0, TEST_ONLY cannot carry a flip
                 // event, and async flips are refused when unsupported.
+                // Before all of that, the device: `drm_mode_atomic_ioctl`
+                // answers EOPNOTSUPP without DRIVER_ATOMIC, the same gate
+                // as SET_CLIENT_CAP's, so a probe tells "not supported"
+                // from "you did not ask".
+                if !drm::atomic_enabled() || !drm::software_kms_active() {
+                    return Err(FsError::OpNotSupported);
+                }
                 if !self.file.atomic_client() {
                     return Err(FsError::InvalidParam);
                 }
