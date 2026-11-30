@@ -2076,10 +2076,18 @@ impl PcmDev {
                 // start hold), so there is nothing to stop, and pretending
                 // there was is how a resume ends up setting RUN on a
                 // descriptor with no stream tag.
-                ucheck::<i32>(data)?;
-                let enable = unsafe { *(data as *const i32) };
+                //
+                // The flag is the ioctl argument itself, not a pointer to an
+                // int, whatever `_IOW('A', 0x45, int)` in the header suggests:
+                // `snd_pcm_common_ioctl` does `return snd_pcm_pause_lock_irq(
+                // substream, (unsigned long)arg);`, and alsa-lib's
+                // `snd_pcm_hw_pause` calls `ioctl(fd, SNDRV_PCM_IOCTL_PAUSE,
+                // enable)`. Reading through it made every real pause and
+                // resume (a PulseAudio cork, mpv or Firefox pausing) an EFAULT,
+                // since 1 and 0 are not user addresses.
+                let enable = data != 0;
                 let mut st = self.st.lock();
-                if enable != 0 {
+                if enable {
                     if st.state != STATE_RUNNING {
                         return Err(FsError::BadState);
                     }

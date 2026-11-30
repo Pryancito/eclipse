@@ -906,22 +906,18 @@ mod sw_params_tests {
         ));
         assert!(matches!(pcm.io_control(0x4112, 0), Err(FsError::BadState)));
         assert_eq!(audio.queued_bytes(), 8 * BYTES_PER_FRAME as usize);
-        // PAUSE pauses RUNNING and resumes PAUSED, nothing else.
-        let mut on: i32 = 1;
-        let mut off: i32 = 0;
-        assert!(matches!(
-            pcm.io_control(0x4145, &mut off as *mut i32 as usize),
-            Err(FsError::BadState)
-        ));
-        pcm.io_control(0x4145, &mut on as *mut i32 as usize)
-            .unwrap();
+        // PAUSE pauses RUNNING and resumes PAUSED, nothing else. Its
+        // argument is the flag itself, not a pointer to one: the header
+        // says `_IOW('A', 0x45, int)`, but `snd_pcm_common_ioctl` hands
+        // `(unsigned long)arg` straight to `snd_pcm_pause_lock_irq`, and
+        // alsa-lib's `snd_pcm_hw_pause` calls `ioctl(fd, PAUSE, enable)`.
+        // So 1 and 0 arrive as the address, and reading through them is
+        // an EFAULT on every real pause.
+        assert!(matches!(pcm.io_control(0x4145, 0), Err(FsError::BadState)));
+        pcm.io_control(0x4145, 1).unwrap();
         assert_eq!(pcm.st.lock().state, STATE_PAUSED);
-        assert!(matches!(
-            pcm.io_control(0x4145, &mut on as *mut i32 as usize),
-            Err(FsError::BadState)
-        ));
-        pcm.io_control(0x4145, &mut off as *mut i32 as usize)
-            .unwrap();
+        assert!(matches!(pcm.io_control(0x4145, 1), Err(FsError::BadState)));
+        pcm.io_control(0x4145, 0).unwrap();
         assert_eq!(pcm.st.lock().state, STATE_RUNNING);
         // DROP then HW_FREE is the way down.
         pcm.io_control(0x4143, 0).unwrap();
