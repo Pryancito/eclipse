@@ -76,9 +76,38 @@ fn a_stack_without_a_size_or_a_size_without_a_stack_is_refused() {
 fn the_exit_signal_is_folded_back_into_the_legacy_flags_word() {
     // clone3 gives the exit signal its own field; legacy clone packs it
     // into the low byte of flags, which is what sys_clone reads.
-    let a = ok(args(0x0011_0f00, 0, 0, 0, 17, 0, 0, 0));
+    let a = ok(args(0x0000_0f00, 0, 0, 0, 17, 0, 0, 0));
     assert_eq!(a.flags & 0xff, 17, "SIGCHLD must survive the conversion");
-    assert_eq!(a.flags & !0xff, 0x0011_0f00);
+    assert_eq!(a.flags & !0xff, 0x0000_0f00);
+    // A thread with no exit signal is what pthread_create asks for.
+    let a = ok(args(0x0011_0f00, 0, 0, 0, 0, 0, 0, 0));
+    assert_eq!(a.flags, 0x0011_0f00);
+}
+
+#[test]
+fn a_thread_or_a_sibling_cannot_ask_for_an_exit_signal() {
+    // `clone3_args_valid()` (kernel/fork.c):
+    //     if ((kargs->flags & (CLONE_THREAD | CLONE_PARENT)) &&
+    //         kargs->exit_signal)
+    //             return false;
+    // A thread never signals its parent on exit, and a CLONE_PARENT child
+    // takes its parent's exit signal; asking for one is EINVAL, where the
+    // legacy clone() quietly ignores it.
+    const CLONE_THREAD: u64 = 0x0001_0000;
+    const CLONE_PARENT: u64 = 0x0000_8000;
+    assert_eq!(
+        clone3_to_clone(args(0x0011_0f00, 0, 0, 0, 17, 0, 0, 0)),
+        Err(LxError::EINVAL)
+    );
+    assert_eq!(
+        clone3_to_clone(args(CLONE_THREAD | 0x0f00, 0, 0, 0, 17, 0, 0, 0)),
+        Err(LxError::EINVAL)
+    );
+    assert_eq!(
+        clone3_to_clone(args(CLONE_PARENT, 0, 0, 0, 17, 0, 0, 0)),
+        Err(LxError::EINVAL)
+    );
+    assert!(clone3_to_clone(args(CLONE_PARENT, 0, 0, 0, 0, 0, 0, 0)).is_ok());
 }
 
 #[test]

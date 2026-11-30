@@ -3302,6 +3302,16 @@ pub(crate) fn clone3_to_clone(words: [u64; 8]) -> LxResult<Clone3Args> {
         return Err(LxError::EINVAL);
     }
     let clone_flags = CloneFlags::from_bits_truncate(flags as usize);
+    // `clone3_args_valid()` (kernel/fork.c):
+    //     if ((kargs->flags & (CLONE_THREAD | CLONE_PARENT)) &&
+    //         kargs->exit_signal)
+    //             return false;
+    // A thread never signals anyone when it exits, and a CLONE_PARENT child
+    // inherits its parent's exit signal, so naming one is a caller error
+    // that clone3 reports -- unlike legacy clone, which drops it silently.
+    if clone_flags.intersects(CloneFlags::THREAD | CloneFlags::PARENT) && exit_signal != 0 {
+        return Err(LxError::EINVAL);
+    }
     // Legacy clone reports the pidfd through the parent_tid slot; clone3
     // gives it a field of its own, so both can be asked for -- only not at
     // one word, where one would land on the other (`kernel_clone`).
