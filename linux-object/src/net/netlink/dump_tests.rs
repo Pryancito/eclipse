@@ -687,12 +687,29 @@ fn a_neighbour_is_added_dumped_and_deleted() {
 }
 
 /// A request the kernel does not know is `EOPNOTSUPP`, said even without
-/// an ACK asked; `NLMSG_NOOP` is one.
+/// an ACK asked: `rtnetlink_rcv_msg` answers it for a type past
+/// `RTM_MAX`. A control message (`NLMSG_NOOP`, `NLMSG_ERROR`,
+/// `NLMSG_DONE`, `NLMSG_OVERRUN`, every type below `NLMSG_MIN_TYPE`) is
+/// not a request at all: `netlink_rcv_skb` (net/netlink/af_netlink.c)
+/// skips it with `err = 0` (`goto ack`), so it is answered only when
+/// `NLM_F_ACK` asks, and then with an ACK of 0.
 #[test]
 fn a_request_it_does_not_know_is_eopnotsupp() {
     let nl = NetlinkSocketState::default();
-    let req = request(NetlinkMessageType::Noop, 0, &[0; 4], &[]);
-    assert_eq!(acked(&nl, &req), -(errno::EOPNOTSUPP));
+    let unknown = request(NetlinkMessageType::from(200u16), 0, &[0; 4], &[]);
+    assert_eq!(acked(&nl, &unknown), -(errno::EOPNOTSUPP));
+    let ack = NetlinkMessageFlags::ACK.bits();
+    for control in [
+        NetlinkMessageType::Noop,
+        NetlinkMessageType::Error,
+        NetlinkMessageType::Done,
+        NetlinkMessageType::Overrun,
+    ] {
+        let quiet = request(control, 0, &[0; 4], &[]);
+        assert!(asked(&nl, &quiet).is_empty(), "{:?} is not answered", control);
+        let asks = request(control, ack, &[0; 4], &[]);
+        assert_eq!(acked(&nl, &asks), 0, "{:?} with NLM_F_ACK is acked", control);
+    }
 }
 
 /// A write shorter than a header, or whose first message says it is

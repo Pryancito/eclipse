@@ -889,6 +889,22 @@ impl Socket for NetlinkSocketState {
                     };
                     push_ack(&mut buffer, header, reply_pid, errno);
                 }
+                NetlinkMessageType::Noop
+                | NetlinkMessageType::Error
+                | NetlinkMessageType::Done
+                | NetlinkMessageType::Overrun => {
+                    // A control message, not a request: `netlink_rcv_skb`
+                    // (net/netlink/af_netlink.c) does `if (nlh->nlmsg_type <
+                    // NLMSG_MIN_TYPE) goto ack;` with `err = 0`, so it is
+                    // answered only when `NLM_F_ACK` asks, with an ACK of 0.
+                    // Only a type rtnetlink does not know is EOPNOTSUPP.
+                    push_ack(&mut buffer, header, reply_pid, 0);
+                }
+                NetlinkMessageType::Unknown(t) if t < 0x10 => {
+                    // The rest of the types below `NLMSG_MIN_TYPE`, which
+                    // `netlink_rcv_skb` skips the same way.
+                    push_ack(&mut buffer, header, reply_pid, 0);
+                }
                 _ => {
                     // Unknown/unimplemented request: return NLMSG_ERROR with -EOPNOTSUPP.
                     // This is better than a silent NLMSG_DONE which confuses userland.
