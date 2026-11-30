@@ -56,11 +56,8 @@ impl Syscall<'_> {
             Some(source.as_c_str()?)
         };
         let target = target.as_c_str()?;
-        let fstype = if fstype.is_null() {
-            ""
-        } else {
-            fstype.as_c_str()?
-        };
+        let no_type = fstype.is_null();
+        let fstype = if no_type { "" } else { fstype.as_c_str()? };
         let data = if data.is_null() { "" } else { data.as_c_str()? };
         info!(
             "mount: source={:?}, target={:?}, fstype={:?}, flags={:#x}",
@@ -72,6 +69,16 @@ impl Syscall<'_> {
         // unprivileged `mount` of a target that is not there is `ENOENT`.
         let target = mount_path(proc, target, true)?;
         may_mount(self)?;
+        // `do_new_mount`: `if (!fstype) return -EINVAL;`. A NULL type is no
+        // type, which only a request that is not a new mount may leave out;
+        // an EMPTY one is a type nobody has, and `parse_fstype` answers it
+        // ENODEV as `get_fs_type("")` does. The two used to be the same ""
+        // here, and both were EINVAL. A propagation change (`MS_SHARED` and
+        // the rest) is not told apart from a new mount in this kernel, and
+        // with no type it stays the EINVAL it was.
+        if no_type && flags & (MS_REMOUNT | MS_BIND | MS_MOVE) == 0 {
+            return Err(LxError::EINVAL);
+        }
         // What a bind or a move takes is a path too (`do_loopback`,
         // `do_move_mount_old`), and an empty one is no name at all. A device
         // is opened from the caller's directory further in, and its line
@@ -157,7 +164,7 @@ mod tests {
     //!
     //! What is asked below is not only that the gate refuses, but that it
     //! refuses before the filesystem is looked at. An error from further in
-    //! -- EINVAL for an empty filesystem type, ENODEV for one this kernel has
+    //! -- EINVAL for a NULL filesystem type, ENODEV for one this kernel has
     //! never heard of -- tells an unprivileged caller something about the
     //! system it was not allowed to ask about. What Linux does judge first is
     //! the target path (`user_path_at`) and `umount2`'s flag word, and so
@@ -202,9 +209,10 @@ mod tests {
     const AN_UNKNOWN_UMOUNT_FLAG: usize = 0x8000;
 
     /// The three answers this process gets to three requests that are each
-    /// refused somewhere DIFFERENT: an empty filesystem type (`parse_fstype`),
-    /// one this kernel does not have (`parse_fstype` again, with its own
-    /// errno) and an umount flag it does not know (`check_umount_flags`).
+    /// refused somewhere DIFFERENT: a NULL filesystem type (`do_new_mount`'s
+    /// `if (!fstype) return -EINVAL;`), one this kernel does not have
+    /// (`parse_fstype`, ENODEV) and an umount flag it does not know
+    /// (`check_umount_flags`).
     ///
     /// All three go out on the one thread on purpose. `on_a_thread` ends the
     /// thread when its call returns, and with it the process when that was
@@ -212,15 +220,15 @@ mod tests {
     /// a corpse.
     fn the_three_requests(proc: &Arc<Process>) -> (SysResult, SysResult, SysResult) {
         let (none, slash) = (c("none"), c("/"));
-        let (empty, unknown) = (c(""), c("nosuchfs"));
+        let unknown = c("nosuchfs");
         on_a_thread(proc, move |sys| {
             Box::pin(async move {
                 // `UserInPtr` is not `Copy`, so the null `data` pointer is
                 // built again for each call rather than shared.
-                let empty_fstype = async_std::task::block_on(sys.sys_mount(
+                let null_fstype = async_std::task::block_on(sys.sys_mount(
                     at(&none),
                     at(&slash),
-                    at(&empty),
+                    UserInPtr::from(0),
                     0,
                     UserInPtr::from(0),
                 ));
@@ -232,7 +240,7 @@ mod tests {
                     UserInPtr::from(0),
                 ));
                 let unknown_flag = sys.sys_umount2(at(&slash), AN_UNKNOWN_UMOUNT_FLAG);
-                (empty_fstype, unknown_fstype, unknown_flag)
+                (null_fstype, unknown_fstype, unknown_flag)
             })
         })
     }
@@ -333,11 +341,11 @@ mod tests {
     fn the_gate_answers_before_the_request_is_looked_at() {
         // The root half is this lot's control as well: a gate stuck at EPERM
         // would fail these three and not the two tests above.
-        let (empty, unknown, flag) = the_three_requests(&a_root_process(45_542, "mount-as-root"));
+        let (null, unknown, flag) = the_three_requests(&a_root_process(45_542, "mount-as-root"));
         assert_eq!(
-            empty,
+            null,
             Err(LxError::EINVAL),
-            "root did not reach parse_fstype"
+            "root did not reach do_new_mount's NULL type check"
         );
         assert_eq!(
             unknown,
@@ -354,12 +362,12 @@ mod tests {
         // mounts get the gate's answer, because `path_mount` asks it before
         // the type is parsed. `ksys_umount` judges its flag word before
         // anything else, so that one is `EINVAL` for anybody.
-        let (empty, unknown, flag) =
+        let (null, unknown, flag) =
             the_three_requests(&an_unprivileged_process(45_543, "mount-as-other"));
         assert_eq!(
-            empty,
+            null,
             Err(LxError::EPERM),
-            "an empty fstype answered EINVAL to a caller that may not mount"
+            "a NULL fstype answered EINVAL to a caller that may not mount"
         );
         assert_eq!(
             unknown,
