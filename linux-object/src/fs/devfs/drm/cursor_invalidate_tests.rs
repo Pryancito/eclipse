@@ -47,9 +47,14 @@ fn the_invalidate_covers_every_column_the_cursor_blit_reads() {
             let y = 1i32;
             let rows = [1usize, 2, 7, 33];
             let mut flushed = alloc::vec::Vec::new();
-            cursor_read_rows(fb_size, stride, (x, y, CURSOR_W, 33), pitch_px, fb_h, |off, len| {
-                flushed.push(flushed_lines(off, len))
-            });
+            cursor_read_rows(
+                fb_size,
+                stride,
+                (x, y, CURSOR_W, 33),
+                pitch_px,
+                fb_h,
+                |off, len| flushed.push(flushed_lines(off, len)),
+            );
             for row in rows {
                 let (rd0, rd1) = read_span(row, stride, x, CURSOR_W, pitch_px);
                 let (f0, f1) = flushed[row - y as usize];

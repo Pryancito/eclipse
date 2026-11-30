@@ -152,7 +152,10 @@ pub(super) fn gem_open_for(name: u32, pid: u64) -> Option<(u32, u64)> {
 /// whichever handle went, under every other handle over the same frames
 /// (an OPEN of its name, a PRIME import by another process).
 pub(super) fn object_still_held(state: &DrmState, vmo: &Arc<VmObject>) -> bool {
-    state.handles.iter().any(|(_, held, _)| Arc::ptr_eq(held, vmo))
+    state
+        .handles
+        .iter()
+        .any(|(_, held, _)| Arc::ptr_eq(held, vmo))
 }
 
 /// Of the handles a process exit just took out of the table, the ones whose

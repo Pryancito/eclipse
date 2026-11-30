@@ -412,7 +412,14 @@ pub(super) fn cursor_read_rows(
     each: impl FnMut(usize, usize),
 ) {
     let (ex, ew) = cursor_read_columns(x, w, pitch_px);
-    gem_rect_rows(fb_size, stride_px, (ex as i32, y, ew, h), pitch_px, fb_h, each);
+    gem_rect_rows(
+        fb_size,
+        stride_px,
+        (ex as i32, y, ew, h),
+        pitch_px,
+        fb_h,
+        each,
+    );
 }
 
 /// FromDevice invalidate of what a cursor patch over the pointer rect

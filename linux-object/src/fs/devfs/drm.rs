@@ -4846,7 +4846,14 @@ pub fn scanout_region_checked(
             // Counted in cursor time, not `sync`, so the klog keeps showing
             // ~0us sync on CE-direct.
             let rect = (cx, cy, cw, ch);
-            cursor_blit::dma_sync_cursor_read(vaddr, fb.size, src_stride, rect, cursor_pitch_px, fb_height);
+            cursor_blit::dma_sync_cursor_read(
+                vaddr,
+                fb.size,
+                src_stride,
+                rect,
+                cursor_pitch_px,
+                fb_height,
+            );
         }
         // Clip to what the framebuffer covers (`fb_width`/`fb_height`), not to
         // the screen: a client fb narrower or shorter than the display would

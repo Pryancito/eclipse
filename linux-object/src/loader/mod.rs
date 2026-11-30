@@ -619,7 +619,9 @@ impl LinuxElfLoader {
                 Err(LxError::ENOEXEC) => return Err(ZxError::INVALID_ARGS.into()),
                 Err(e) => return Err(e),
             };
-            let interp_arg = parse_shebang(data).and_then(|(_, arg)| arg).map(shebang_arg);
+            let interp_arg = parse_shebang(data)
+                .and_then(|(_, arg)| arg)
+                .map(shebang_arg);
             debug!(
                 "shebang: interp={:?}, arg={:?}, script={:?}",
                 interp, interp_arg, path
@@ -1237,8 +1239,14 @@ mod shebang_tests {
         );
         // Leading blanks after the `#!` are allowed and skipped.
         assert_eq!(shebang_interp(b"#!  /bin/sh\n"), Ok("/bin/sh"));
-        assert_eq!(shebang_interp(b"\x7fELF\x02\x01\x01"), Err(LxError::ENOEXEC));
-        assert_eq!(shebang_interp(b"echo not a script\n"), Err(LxError::ENOEXEC));
+        assert_eq!(
+            shebang_interp(b"\x7fELF\x02\x01\x01"),
+            Err(LxError::ENOEXEC)
+        );
+        assert_eq!(
+            shebang_interp(b"echo not a script\n"),
+            Err(LxError::ENOEXEC)
+        );
         assert_eq!(shebang_interp(b""), Err(LxError::ENOEXEC));
         // No newline at all: the end of the file ends the line.
         assert_eq!(shebang_interp(b"#!/bin/sh"), Ok("/bin/sh"));
@@ -1272,7 +1280,10 @@ mod shebang_tests {
         long_arg.push(b'\n');
         let (name, arg) = parse(&long_arg).unwrap();
         assert_eq!(name, b"/bin/echo");
-        assert_eq!(arg.unwrap().len(), BINPRM_BUF_SIZE - 1 - b"#!/bin/echo ".len());
+        assert_eq!(
+            arg.unwrap().len(),
+            BINPRM_BUF_SIZE - 1 - b"#!/bin/echo ".len()
+        );
 
         let mut long_name = b"#!".to_vec();
         long_name.extend_from_slice(&[b'/'; 300]);
@@ -1284,7 +1295,10 @@ mod shebang_tests {
         blanks.push(b'\n');
         assert_eq!(parse(&blanks), Some((&b"/bin/true"[..], None)));
 
-        assert_eq!(parse(b"#!/bin/true\0junk\n"), Some((&b"/bin/true"[..], None)));
+        assert_eq!(
+            parse(b"#!/bin/true\0junk\n"),
+            Some((&b"/bin/true"[..], None))
+        );
         assert_eq!(
             parse(b"#!/bin/echo x\0y\n"),
             Some((&b"/bin/echo"[..], Some(&b"x"[..])))

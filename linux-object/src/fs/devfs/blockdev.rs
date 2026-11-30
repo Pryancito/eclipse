@@ -1430,7 +1430,12 @@ mod tests {
         ] {
             assert_eq!(block_major(name), major, "{}", name);
             let dev = BlockDev::new(17, RecordingDisk::new(8), String::from(name));
-            assert_eq!(dev.metadata().unwrap().rdev, make_rdev(major, 17), "{}", name);
+            assert_eq!(
+                dev.metadata().unwrap().rdev,
+                make_rdev(major, 17),
+                "{}",
+                name
+            );
         }
     }
 

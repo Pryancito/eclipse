@@ -90,7 +90,11 @@ fn a_failed_commit_leaves_the_state_exactly_as_it_was() {
     state.crtc_fb.set(PANEL_CARD, 0);
     state.atomic = AtomicKmsState::default();
     drop(state);
-    assert_eq!(r, Err(AtomicError::Device), "the present had nothing to show");
+    assert_eq!(
+        r,
+        Err(AtomicError::Device),
+        "the present had nothing to show"
+    );
     assert_eq!(
         after, before,
         "ACTIVE, MODE_ID, the plane geometry and the CRTC's fb"

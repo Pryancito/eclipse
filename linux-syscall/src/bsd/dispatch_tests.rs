@@ -427,14 +427,23 @@ fn wait4_with_wnowait_peeks_and_leaves_the_zombie_waitable() {
                 peeks.push((r, st));
             }
             let mut st: i32 = -1;
-            let reaped = call(&mut sys, WAIT4, [pid, &mut st as *mut i32 as usize, 0, 0, 0, 0]).await;
+            let reaped = call(
+                &mut sys,
+                WAIT4,
+                [pid, &mut st as *mut i32 as usize, 0, 0, 0, 0],
+            )
+            .await;
             let after = call(&mut sys, WAIT4, [pid, 0, 0, 0, 0, 0]).await;
             (peeks, (reaped, st), after)
         })
     });
     let (peeks, reaped, after) = got;
     assert_eq!(peeks, [(ok(pid), 11 << 8), (ok(pid), 11 << 8)]);
-    assert_eq!(reaped, (ok(pid), 11 << 8), "a wait without the bit collects it");
+    assert_eq!(
+        reaped,
+        (ok(pid), 11 << 8),
+        "a wait without the bit collects it"
+    );
     assert_eq!(after, err(ECHILD), "once");
     proc.exit(0);
 }

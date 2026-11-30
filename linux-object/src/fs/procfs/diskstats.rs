@@ -32,7 +32,11 @@ pub(super) fn diskstats_text(disks: &[(usize, String, IoSnapshot)]) -> String {
             // The major `/dev`'s node carries (`BlockDev::metadata`).
             crate::fs::devfs::blockdev::block_major(name),
             minor,
-            name, io.reads, io.read_sectors, io.writes, io.write_sectors
+            name,
+            io.reads,
+            io.read_sectors,
+            io.writes,
+            io.write_sectors
         );
     }
     s

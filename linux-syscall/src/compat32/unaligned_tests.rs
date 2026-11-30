@@ -125,8 +125,16 @@ fn statx_writes_a_four_aligned_buffer_for_either_abi() {
     );
 
     let (ok64, ino64) = answer(47_451, "unal_x", Abi::Linux, at);
-    assert_eq!(ok64, Ok(()), "copy_to_user has no alignment rule natively either");
-    assert!(ino64.map(|i| i != 0).unwrap_or(false), "stx_ino is {:?}", ino64);
+    assert_eq!(
+        ok64,
+        Ok(()),
+        "copy_to_user has no alignment rule natively either"
+    );
+    assert!(
+        ino64.map(|i| i != 0).unwrap_or(false),
+        "stx_ino is {:?}",
+        ino64
+    );
 
     assert_eq!(size_of::<Statx>(), 256, "the same 256 bytes in both ABIs");
 }
@@ -171,8 +179,16 @@ fn prlimit64_writes_a_four_aligned_buffer_for_either_abi() {
     );
 
     let (ok64, cur64) = answer(47_453, "unal_r", Abi::Linux);
-    assert_eq!(ok64, Ok(()), "copy_to_user has no alignment rule natively either");
-    assert!(cur64.map(|c| c != 0).unwrap_or(false), "rlim_cur is {:?}", cur64);
+    assert_eq!(
+        ok64,
+        Ok(()),
+        "copy_to_user has no alignment rule natively either"
+    );
+    assert!(
+        cur64.map(|c| c != 0).unwrap_or(false),
+        "rlim_cur is {:?}",
+        cur64
+    );
 
     assert_eq!(size_of::<RLimit>(), 16, "the same sixteen bytes in both");
 }
