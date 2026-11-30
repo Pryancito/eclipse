@@ -2151,21 +2151,40 @@ impl PcmDev {
                 Ok(0)
             }
             0x49 => {
-                // FORWARD — skip unplayed frames from the playhead.
+                // FORWARD -- move the application pointer forward.
                 //
-                // The HDA `HostStream::forward` zeros the head of the queue
-                // without shrinking it ("still take their time"). Advancing
-                // `appl_ptr` here made `hw_ptr = appl - queued` jump by the
-                // skip while DMA had not moved, then jump again as those
-                // silent frames drained — a permanent desync. The frames were
-                // already written (`appl_ptr` already counts them); skipping
-                // their content must not count them twice.
+                // Linux `snd_pcm_forward` is `forward_appl_ptr(substream,
+                // frames, snd_pcm_avail(substream))`: for playback it advances
+                // `appl_ptr` by at most the avail (the free room) and leaves
+                // what is queued alone; alsa-lib documents it as "Move
+                // application frame position forward". The frames it moves
+                // over are ring slots the application declares written
+                // without writing them. This ring has no slots to leave
+                // stale, so they are queued as silence: `hw_ptr = appl_ptr -
+                // queued` then stays where DMA is, and the queued audio plays.
+                //
+                // This used to skip (drop, or on HDA silence) the head of the
+                // queue and keep `appl_ptr` -- the opposite operation: the
+                // audio due to play next was thrown away and `appl_ptr` was
+                // `frames` short of where alsa-lib and PulseAudio put it.
                 ucheck::<u64>(data)?;
                 let frames = unsafe { *(data as *mut u64) };
-                let bytes = (frames * BYTES_PER_FRAME) as usize;
-                let skipped = self.audio.forward(bytes).unwrap_or(0);
-                let skipped_frames = skipped as u64 / BYTES_PER_FRAME;
-                unsafe { *(data as *mut u64) = skipped_frames };
+                let want = {
+                    let st = self.st.lock();
+                    frames.min(self.avail(&st))
+                };
+                let silence = alloc::vec![0u8; (want * BYTES_PER_FRAME) as usize];
+                let queued = if silence.is_empty() {
+                    0
+                } else {
+                    self.audio.write(&silence).map_err(|_| FsError::DeviceError)?
+                };
+                let moved = queued as u64 / BYTES_PER_FRAME;
+                if moved > 0 {
+                    let mut st = self.st.lock();
+                    st.appl_ptr = (st.appl_ptr + moved) % st.boundary.max(1);
+                }
+                unsafe { *(data as *mut u64) = moved };
                 Ok(0)
             }
             0x50 => {

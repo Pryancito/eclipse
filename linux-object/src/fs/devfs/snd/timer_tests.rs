@@ -683,35 +683,66 @@ pub(super) mod pcm_tests {
         assert!(matches!(pcm.io_control(0x4148, 0), Err(FsError::BadState)));
     }
 
-    /// FORWARD skips playhead content that was already written: `appl_ptr`
-    /// stays put (those frames already count). FakeAudio drops them from
-    /// the queue; HostStream would silence them in place — either way the
-    /// application pointer must not advance a second time.
+    /// FORWARD moves the application pointer forward, as alsa-lib documents
+    /// it ("Move application frame position forward"): Linux
+    /// `snd_pcm_forward` is `forward_appl_ptr(substream, frames,
+    /// snd_pcm_avail(substream))`, which advances `appl_ptr` by at most the
+    /// playback avail -- the free room -- and never touches what is
+    /// queued. For this ring that means the skipped frames are queued as
+    /// silence, so `hw_ptr = appl_ptr - queued` does not move. Skipping
+    /// queued frames instead (what this test pinned before) threw away
+    /// audio that was due to play and left `appl_ptr` short of the place
+    /// alsa-lib and PulseAudio computed after the forward.
     #[test]
-    fn forward_skips_queued_frames_without_moving_appl_ptr() {
+    fn forward_advances_appl_ptr_into_the_free_room_only() {
         let audio = Arc::new(FakeAudio::new(8 * BYTES_PER_FRAME as usize));
         let pcm = PcmDev::new(audio.clone(), 0);
-        pcm.st.lock().state = STATE_PREPARED;
+        {
+            let mut st = pcm.st.lock();
+            st.state = STATE_PREPARED;
+            st.buffer_size = 8;
+        }
         let samples = [0u8; 8 * BYTES_PER_FRAME as usize];
         let mut xfer = SndXferI {
             result: 0,
             buf: samples.as_ptr() as usize as u64,
-            frames: 8,
+            frames: 4,
         };
         pcm.writei(&mut xfer, OpenFlags::NON_BLOCK).unwrap();
-        assert_eq!(pcm.st.lock().appl_ptr, 8);
-        assert_eq!(audio.queued_bytes(), 8 * BYTES_PER_FRAME as usize);
+        assert_eq!(pcm.st.lock().appl_ptr, 4);
+        assert_eq!(audio.queued_bytes(), 4 * BYTES_PER_FRAME as usize);
+        let hw_before = {
+            let st = pcm.st.lock();
+            pcm.hw_ptr(&st)
+        };
 
+        // 4 of 8 queued: avail is 4, so all 3 frames go forward.
         let mut frames: u64 = 3;
         pcm.io_control(0x4149, &mut frames as *mut u64 as usize)
             .unwrap();
-        assert_eq!(frames, 3, "three frames skipped");
+        assert_eq!(frames, 3, "three frames forwarded");
+        assert_eq!(pcm.st.lock().appl_ptr, 7, "appl_ptr moves by them");
         assert_eq!(
-            pcm.st.lock().appl_ptr,
-            8,
-            "already-written frames stay counted once"
+            audio.queued_bytes(),
+            7 * BYTES_PER_FRAME as usize,
+            "nothing queued is dropped; the forwarded frames join the queue"
         );
-        assert_eq!(audio.queued_bytes(), 5 * BYTES_PER_FRAME as usize);
+        assert_eq!(pcm.hw_ptr(&pcm.st.lock()), hw_before, "hw_ptr stays");
+
+        // Only 1 frame of room left: FORWARD(3) is clamped to it.
+        let mut frames: u64 = 3;
+        pcm.io_control(0x4149, &mut frames as *mut u64 as usize)
+            .unwrap();
+        assert_eq!(frames, 1, "clamped to the playback avail");
+        assert_eq!(pcm.st.lock().appl_ptr, 8);
+
+        // A full buffer has no avail: nothing moves.
+        let mut frames: u64 = 3;
+        pcm.io_control(0x4149, &mut frames as *mut u64 as usize)
+            .unwrap();
+        assert_eq!(frames, 0, "a full buffer forwards nothing");
+        assert_eq!(pcm.st.lock().appl_ptr, 8);
+        assert_eq!(audio.queued_bytes(), 8 * BYTES_PER_FRAME as usize);
 
         let mut back: u64 = 3;
         pcm.io_control(0x4146, &mut back as *mut u64 as usize)
