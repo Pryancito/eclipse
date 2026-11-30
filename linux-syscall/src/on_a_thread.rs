@@ -25,7 +25,25 @@ type Call = Box<
     dyn for<'a> FnOnce(&'a Syscall<'a>) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> + Send,
 >;
 
-static CALLS: Mutex<Vec<(KoID, Call)>> = Mutex::new(Vec::new());
+/// Each call, keyed by the thread to make it on, with whom to tell once that
+/// thread has left its process's thread list.
+static CALLS: Mutex<Vec<(KoID, Call, mpsc::Sender<()>)>> = Mutex::new(Vec::new());
+
+/// The thread's `CurrentThread`, which takes the thread off its process's
+/// list when it drops, and the word that it has: sent only after the drop,
+/// on every way out of the thread's future -- the call returning, the call
+/// panicking, or the future being dropped unfinished.
+struct Leaving {
+    current: Option<CurrentThread>,
+    left: mpsc::Sender<()>,
+}
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        drop(self.current.take());
+        let _ = self.left.send(());
+    }
+}
 
 /// What the last panic on each host thread said.
 ///
@@ -65,15 +83,20 @@ fn run_call(current: CurrentThread) -> Pin<Box<dyn Future<Output = ()> + Send>> 
     Box::pin(async move {
         // A thread the call itself started -- a `fork`'s child, a `clone`'s
         // thread -- has nothing to run here, and ends as if it had exited.
-        let call = {
+        let (call, left) = {
             let mut calls = CALLS.lock().unwrap();
-            let Some(at) = calls.iter().position(|(id, _)| *id == current.id()) else {
+            let Some(at) = calls.iter().position(|(id, _, _)| *id == current.id()) else {
                 return;
             };
-            calls.swap_remove(at).1
+            let (_, call, left) = calls.swap_remove(at);
+            (call, left)
+        };
+        let leaving = Leaving {
+            current: Some(current),
+            left,
         };
         let syscall = Syscall {
-            thread: &current,
+            thread: leaving.current.as_ref().unwrap(),
             thread_fn: run_call,
             syscall_entry: 0,
         };
@@ -111,6 +134,13 @@ pub(crate) fn claim_low_user_pages() {
 /// The thread exits when the call returns, and with it the process if it
 /// was its only one: a test that needs the process afterwards makes every
 /// call it needs inside the one `call`.
+///
+/// And it has exited by the time this returns. The answer is sent from
+/// inside the thread's future, but the thread leaves its process's list
+/// only when that future ends and drops its `CurrentThread`, which is a
+/// moment later on another host thread. Returning on the answer alone let
+/// a test read the process in between: a thread that had called `exit`
+/// still counted, and a process whose last thread had gone had not ended.
 pub(crate) fn on_a_thread<R: Send + 'static>(
     proc: &Arc<Process>,
     call: impl for<'a> FnOnce(&'a Syscall<'a>) -> Pin<Box<dyn Future<Output = R> + Send + 'a>>
@@ -147,14 +177,19 @@ pub(crate) fn on_a_thread<R: Send + 'static>(
             let _ = tx.send(Ok(got));
         })
     });
-    CALLS.lock().unwrap().push((thread.id(), call));
+    let (left_tx, left_rx) = mpsc::channel();
+    CALLS.lock().unwrap().push((thread.id(), call, left_tx));
     thread.start_with(|_| {}, run_call).unwrap();
-    match rx.recv_timeout(Duration::from_secs(20)) {
+    let got = match rx.recv_timeout(Duration::from_secs(20)) {
         Ok(Ok(got)) => got,
         // Where the panic the executor swallowed reaches the test.
         Ok(Err(said)) => panic!("the call panicked: {}", said),
         Err(e) => panic!("the call never came back: {:?}", e),
+    };
+    if let Err(e) = left_rx.recv_timeout(Duration::from_secs(20)) {
+        panic!("the call came back but its thread never left: {:?}", e);
     }
+    got
 }
 
 /// The machine-wide `utsname` names, held for the duration of one test.
