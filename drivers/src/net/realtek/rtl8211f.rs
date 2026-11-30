@@ -3016,24 +3016,39 @@ mod tests {
     }
 
     /// All four bits the GMAC uses to condemn a received frame are looked at,
-    /// not just the error summary. A length error arrives on its own, with no
-    /// summary bit, on a frame whose length field disagrees with what came off
-    /// the wire -- and that is a frame whose bytes are not the bytes it claims.
+    /// not just the error summary. Each of the three error bits in the mask is
+    /// tried on its own, at the position Allwinner's `sunxi-gmac` RX
+    /// descriptor gives it: `mii_err` is bit 3, `len_err` bit 12 and
+    /// `err_sum` bit 15 (`0x9008`). A length error can arrive with no summary
+    /// bit, on a frame whose length field disagrees with what came off the
+    /// wire -- and that is a frame whose bytes are not the bytes it claims.
+    ///
+    /// This used to set only bit 3 and call it the length error, so bit 12
+    /// was never tried alone and could drop out of the mask with every test
+    /// green.
     #[test]
     fn a_frame_marked_only_with_a_length_error_is_still_dropped() {
-        let _dev = fake::with_phy(Phy::gigabit_partner());
-        let mut nic = driver();
+        for (bit, name) in [(12, "len_err"), (3, "mii_err"), (15, "err_sum")] {
+            let _dev = fake::with_phy(Phy::gigabit_partner());
+            let mut nic = driver();
 
-        stage_rx_frame(&mut nic, 0, &[0xa5u8; 64]);
-        nic.recv_ring[0].desc0 |= 1 << 3; // length error, on its own
+            stage_rx_frame(&mut nic, 0, &[0xa5u8; 64]);
+            nic.recv_ring[0].desc0 |= 1 << bit; // that error, on its own
 
-        let (frame, count) = nic.geth_recv(1);
-        assert_eq!(count, 1, "the descriptor was taken out of the ring");
-        assert!(
-            frame.is_empty(),
-            "and nothing was handed up: got {} bytes",
-            frame.len()
-        );
+            let (frame, count) = nic.geth_recv(1);
+            assert_eq!(
+                count, 1,
+                "{}: the descriptor was taken out of the ring",
+                name
+            );
+            assert!(
+                frame.is_empty(),
+                "{} (bit {}) alone: a frame was handed up, {} bytes",
+                name,
+                bit,
+                frame.len()
+            );
+        }
     }
 
     // --------------------------------------------------------------- the rings
