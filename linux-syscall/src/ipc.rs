@@ -651,13 +651,21 @@ impl Syscall<'_> {
             "msgrcv: id={}, msgp={:#x}, msgsz={}, msgtyp={}, flags={:#x}, abi32={}",
             id, msgp, msgsz, msgtyp, msgflg, abi32
         );
+        // `do_msgrcv`'s order: `msqid < 0 || (long) bufsz < 0` is EINVAL,
+        // then `MSG_COPY` (whose `prepare_copy` is ENOSYS without
+        // `CONFIG_CHECKPOINT_RESTORE`), and only THEN the lookup and the
+        // permission. `MSG_COPY` used to be looked at last, so a queue the
+        // caller could not read answered EACCES where Linux says ENOSYS.
+        if (id as i32) < 0 {
+            return Err(LxError::EINVAL);
+        }
         let msgsz = msgrcv_bufsz(msgsz)?;
+        msgrcv_copy_flags(msgflg)?;
         let queue = msg_queue(id).ok_or(LxError::EINVAL)?;
         let proc = self.linux_process();
         if !queue.may_access(proc.euid(), proc.egid(), &proc.groups(), IPC_R) {
             return Err(LxError::EACCES);
         }
-        msgrcv_copy_flags(msgflg)?;
         let receiver = self.zircon_process().id() as u32;
         let noerror = msgflg & MSG_NOERROR != 0;
         let except = msgflg & MSG_EXCEPT != 0;
