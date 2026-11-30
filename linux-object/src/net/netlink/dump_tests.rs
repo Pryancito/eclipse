@@ -713,16 +713,23 @@ fn a_request_it_does_not_know_is_eopnotsupp() {
 }
 
 /// A write shorter than a header, or whose first message says it is
-/// longer than the write, is `EINVAL`; a bad message after a good one
-/// ends the batch and keeps what was done.
+/// longer than the write, is sent and dropped: `netlink_sendmsg` does not
+/// read what it carries and answers its length, and `netlink_rcv_skb`
+/// (net/netlink/af_netlink.c) loops only `while (skb->len >=
+/// nlmsg_total_size(0))` and stops without a word at `if (nlh->nlmsg_len <
+/// NLMSG_HDRLEN || skb->len < nlh->nlmsg_len) return 0;`. A bad message
+/// after a good one ends the batch the same way and keeps what was done.
 #[test]
-fn a_write_that_is_not_a_message_is_einval() {
+fn a_write_that_is_not_a_message_is_sent_and_dropped() {
     let _m = a_machine();
     let nl = NetlinkSocketState::default();
-    assert_eq!(Socket::write(&nl, &[0; 8], None), Err(LxError::EINVAL));
+    assert!(asked(&nl, &[0; 8]).is_empty(), "too short: sent, not answered");
     let mut req = request(NetlinkMessageType::GetLink, 0, &[0; 4], &[]);
     req.set_ext(0, 200u32);
-    assert_eq!(Socket::write(&nl, &req, None), Err(LxError::EINVAL));
+    assert!(asked(&nl, &req).is_empty(), "too long: sent, not answered");
+    let mut req = request(NetlinkMessageType::GetLink, 0, &[0; 4], &[]);
+    req.set_ext(0, 8u32);
+    assert!(asked(&nl, &req).is_empty(), "shorter than its own header");
     let mut batch = request(
         NetlinkMessageType::GetLink,
         NetlinkMessageFlags::DUMP.bits(),

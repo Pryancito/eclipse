@@ -222,16 +222,19 @@ impl Socket for NetlinkSocketState {
     /// RTM_DELADDR per address into a single send. Handling only the first left
     /// the rest in place, which is half of why a stale `0.0.0.0/0` survived a
     /// flush. Walk the batch, advancing by the NLMSG-aligned length.
+    ///
+    /// What is not a message is sent and dropped, and the write still
+    /// answers its whole length: `netlink_sendmsg` does not read the payload,
+    /// and `netlink_rcv_skb` loops only while a header fits and stops without
+    /// a word at a message whose `nlmsg_len` is shorter than its header or
+    /// longer than what is left (`return 0`). Nothing is answered for it, not
+    /// even an `NLMSG_ERROR`.
     fn write(&self, data: &[u8], _sendto_endpoint: Option<Endpoint>) -> SysResult {
-        if data.len() < size_of::<NetlinkMessageHeader>() {
-            return Err(LxError::EINVAL);
-        }
         // Cleared once per `write`, so every message in the batch appends to the
         // same reply stream — as Linux does.
         self.data.lock().clear();
         let whole = data;
         let mut offset = 0usize;
-        let mut handled = 0usize;
         // `saturating_sub`, NOT `-`: NLMSG_ALIGN rounds the offset UP, so a
         // final message whose length is not a multiple of 4 leaves
         // `offset > whole.len()`. Plain subtraction wraps around in `usize` and
@@ -248,17 +251,15 @@ impl Socket for NetlinkSocketState {
             // Safe: the loop condition above guarantees `offset + 16 <= len`.
             let remaining = whole.len() - offset;
             if nlmsg_len < size_of::<NetlinkMessageHeader>() || nlmsg_len > remaining {
-                // A malformed trailer does not invalidate messages already
-                // applied; only a bad FIRST message is an error.
-                if handled == 0 {
-                    return Err(LxError::EINVAL);
-                }
+                // `netlink_rcv_skb`'s `if (nlh->nlmsg_len < NLMSG_HDRLEN ||
+                // skb->len < nlh->nlmsg_len) return 0;`: the rest of the
+                // batch is dropped, what was done before it stays done, and
+                // the write is not an error even when it is the first.
                 break;
             }
             // Shadow `data` so the per-message body below reads exactly one
             // message, unchanged from when it handled the whole buffer.
             let data = &whole[offset..offset + nlmsg_len];
-            handled += 1;
             offset = offset.saturating_add((nlmsg_len + 3) & !3);
 
             #[allow(unsafe_code)]
