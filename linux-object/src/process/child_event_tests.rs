@@ -7,7 +7,9 @@
 //!
 //! Fixed pids live in 44_90x here.
 
-use super::*;
+extern crate std;
+
+use super::super::*;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use rcore_fs_ramfs::RamFS;
@@ -88,4 +90,83 @@ fn with_no_event_the_wait_stays_asleep() {
     assert!(poll_once(wait.as_mut()).is_pending());
     another_waiter_clears(&parent);
     assert!(poll_once(wait.as_mut()).is_pending());
+}
+
+/// `wait` awaited as `thread`, the current thread that `check_signals` asks
+/// about, on a host thread of its own: the receiver gets the result once
+/// the wait ends.
+fn parked_as<T, F>(thread: &Arc<Thread>, wait: F) -> std::sync::mpsc::Receiver<T>
+where
+    T: Send + 'static,
+    F: Future<Output = T> + Send + 'static,
+{
+    let thread = thread.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let r = async_std::task::block_on(async move {
+            kernel_hal::thread::set_current_thread(Some(thread));
+            wait.await
+        });
+        let _ = tx.send(r);
+    });
+    // Long enough for the wait to be parked, not merely started.
+    std::thread::sleep(core::time::Duration::from_millis(50));
+    rx
+}
+
+/// `tgkill(pid, tid, SIGUSR1)` at a thread blocked in `waitpid`, the way
+/// `queue_signal_to_thread` sends it: queued on the thread, and the thread's
+/// park woken. Nothing pulses the process's SIGCHLD bit, and that bit was
+/// all the wait parked on, so it slept through the signal for as long as
+/// its child lived.
+#[test]
+fn a_signal_aimed_at_the_waiting_thread_interrupts_the_wait() {
+    use crate::thread::ThreadExt;
+    let parent = a_parent(44_905);
+    let thread = Thread::create_linux(&parent).unwrap();
+    let _child = Process::fork_from(&parent).unwrap();
+    let parent2 = parent.clone();
+    let wait = parked_as(&thread, async move {
+        wait_child_any(&parent2, false, true).await.map(|_| ())
+    });
+    assert!(
+        wait.try_recv().is_err(),
+        "the waitpid ended with its child still alive"
+    );
+
+    thread
+        .lock_linux()
+        .send_signal(LinuxSignal::SIGUSR1, None, None)
+        .unwrap();
+    wake_signal_sleeper(&thread);
+
+    assert_eq!(
+        wait.recv_timeout(core::time::Duration::from_secs(3)),
+        Ok(Err(LxError::EINTR)),
+        "a waitpid slept through a signal aimed at its own thread"
+    );
+}
+
+/// The same for a wait on one child, `waitpid(pid, ...)`.
+#[test]
+fn a_signal_aimed_at_the_waiting_thread_interrupts_a_wait_for_one_child() {
+    use crate::thread::ThreadExt;
+    let parent = a_parent(44_906);
+    let thread = Thread::create_linux(&parent).unwrap();
+    let child = Process::fork_from(&parent).unwrap();
+    let (parent2, pid) = (parent.clone(), child.id());
+    let wait = parked_as(&thread, async move {
+        wait_child(&parent2, pid, false, true).await.map(|_| ())
+    });
+
+    thread
+        .lock_linux()
+        .send_signal(LinuxSignal::SIGUSR1, None, None)
+        .unwrap();
+    wake_signal_sleeper(&thread);
+
+    assert_eq!(
+        wait.recv_timeout(core::time::Duration::from_secs(3)),
+        Ok(Err(LxError::EINTR))
+    );
 }

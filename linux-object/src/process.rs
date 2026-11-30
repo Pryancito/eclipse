@@ -1048,7 +1048,9 @@ pub async fn wait_child_reporting(
     reap: bool,
     interest: WaitInterest,
 ) -> LxResult<(ExitCode, ChildCpu, u32)> {
+    let mut park = WaitPark::new(nonblock);
     loop {
+        park.prepare();
         check_signals()?;
         let seen = child_events_seen(proc);
         // One hold of the lock for both looks: a death recorded between them
@@ -1097,12 +1099,9 @@ pub async fn wait_child_reporting(
         if nonblock {
             return Err(LxError::EAGAIN);
         }
-        // Exit, stop and continue all pulse SIGCHLD on the parent, and
-        // count an event first. One that came after `seen` was read -- after
-        // or during the look above -- ends the wait at once, whoever cleared
-        // the bit since: see [`child_event`].
-        proc.signal_clear(Signal::SIGCHLD);
-        ChildEventWait::new(proc, seen).await;
+        // Exit, stop and continue all count an event at the parent, and one
+        // after `seen` ends the wait at once: see [`child_event`].
+        park.sleep(proc, seen).await;
     }
 }
 
@@ -1136,7 +1135,9 @@ pub async fn wait_child_any_reporting(
     interest: WaitInterest,
     pgid: Option<KoID>,
 ) -> LxResult<(KoID, ExitCode, ChildCpu, u32)> {
+    let mut park = WaitPark::new(nonblock);
     loop {
+        park.prepare();
         check_signals()?;
         let seen = child_events_seen(proc);
         if let Some(result) = scan_waitable_children(proc, reap, interest, pgid) {
@@ -1164,9 +1165,8 @@ pub async fn wait_child_any_reporting(
             return Err(LxError::EAGAIN);
         }
         // An event after `seen` ends the wait at once: see [`child_event`].
-        proc.signal_clear(Signal::SIGCHLD);
         trace!("wait_child_any: waiting for SIGCHLD");
-        ChildEventWait::new(proc, seen).await;
+        park.sleep(proc, seen).await;
         trace!("wait_child_any: woke up from SIGCHLD");
     }
 }
@@ -6336,7 +6336,7 @@ mod exit_handover;
 mod child_event;
 mod exited_leader;
 mod wait_children;
-use child_event::{child_event, child_events_seen, ChildEventWait};
+use child_event::{child_event, child_events_seen, WaitPark};
 pub use exited_leader::{exited_leader_of, task_count, task_ids, task_of};
 use wait_children::eligible_child;
 pub use wait_children::WaitChildren;
@@ -6462,8 +6462,6 @@ mod sem_id_from_elsewhere_tests;
 #[cfg(test)]
 mod exit_hook_tests;
 
-#[cfg(test)]
-mod child_event_tests;
 #[cfg(test)]
 mod reparenting_tests;
 
