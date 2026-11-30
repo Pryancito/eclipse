@@ -712,9 +712,18 @@ fn a_request_it_does_not_know_is_eopnotsupp() {
         NetlinkMessageType::Overrun,
     ] {
         let quiet = request(control, 0, &[0; 4], &[]);
-        assert!(asked(&nl, &quiet).is_empty(), "{:?} is not answered", control);
+        assert!(
+            asked(&nl, &quiet).is_empty(),
+            "{:?} is not answered",
+            control
+        );
         let asks = request(control, ack, &[0; 4], &[]);
-        assert_eq!(acked(&nl, &asks), 0, "{:?} with NLM_F_ACK is acked", control);
+        assert_eq!(
+            acked(&nl, &asks),
+            0,
+            "{:?} with NLM_F_ACK is acked",
+            control
+        );
     }
 }
 
@@ -729,7 +738,10 @@ fn a_request_it_does_not_know_is_eopnotsupp() {
 fn a_write_that_is_not_a_message_is_sent_and_dropped() {
     let _m = a_machine();
     let nl = NetlinkSocketState::default();
-    assert!(asked(&nl, &[0; 8]).is_empty(), "too short: sent, not answered");
+    assert!(
+        asked(&nl, &[0; 8]).is_empty(),
+        "too short: sent, not answered"
+    );
     let mut req = request(NetlinkMessageType::GetLink, 0, &[0; 4], &[]);
     req.set_ext(0, 200u32);
     assert!(asked(&nl, &req).is_empty(), "too long: sent, not answered");

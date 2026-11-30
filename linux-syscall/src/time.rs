@@ -1382,7 +1382,12 @@ fn cpu_timer_target(caller: &Arc<Process>, cpu: CpuClock) -> Option<(Arc<Process
 /// one "must return 0, when it is expired", and a periodic one is forwarded
 /// (`timer_forward`) to its next period. The CPU-clock timers say the same
 /// in [`cpu_timer_spec`].
-fn wall_timer_remaining(next: Duration, interval: Duration, sig_none: bool, now: Duration) -> Duration {
+fn wall_timer_remaining(
+    next: Duration,
+    interval: Duration,
+    sig_none: bool,
+    now: Duration,
+) -> Duration {
     if next.is_zero() {
         return Duration::ZERO;
     }

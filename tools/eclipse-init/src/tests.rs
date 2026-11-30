@@ -187,7 +187,11 @@ fn timeline_test_lock() -> std::sync::MutexGuard<'static, ()> {
 /// with no `/bin/sh` or `sleep`.
 fn three_slow_settings(tag: &str) -> Option<Vec<(String, String)>> {
     use std::os::unix::fs::PermissionsExt;
-    if std::process::Command::new("sleep").arg("0").status().is_err() {
+    if std::process::Command::new("sleep")
+        .arg("0")
+        .status()
+        .is_err()
+    {
         return None;
     }
     let dir = scratch(tag);
