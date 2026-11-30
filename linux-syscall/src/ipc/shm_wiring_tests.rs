@@ -74,6 +74,9 @@ const NOBODY: usize = 0;
 /// An id the registry can never answer: ids are handed out counting up
 /// from one and never reused.
 const NO_SUCH_SEGMENT: usize = usize::MAX;
+/// The same, as an id `do_shmat` really looks up: `NO_SUCH_SEGMENT` is -1 as
+/// an `int`, which `shmat` refuses before any lookup.
+const A_POSITIVE_ID_NOBODY_HAS: usize = i32::MAX as usize;
 /// A `shmctl` command no `<linux/shm.h>` defines.
 const A_COMMAND_OF_NOBODY: usize = 999;
 
@@ -296,11 +299,21 @@ fn what_shmat_makes_of_its_address_is_judged_before_the_segment_is_looked_up() {
                 "a segment with no mode bits was attached by a stranger"
             );
             // An id that does not exist, with an address the placement
-            // refuses: still the placement's answer, from before the lookup.
+            // refuses. Not `NO_SUCH_SEGMENT`: as the `int shmid` of
+            // `do_shmat` that is -1, and `if (shmid < 0) goto out` answers
+            // EINVAL before either question is asked. A positive id nobody
+            // has reaches both -- and both answer EINVAL on Linux (the
+            // placement, and `shm_obtain_object_check`), so this pins the
+            // answer, not the order; the order is the EACCES pair above.
             assert_eq!(
-                shmat(sys, NO_SUCH_SEGMENT, PAGE_SIZE + 1, 0),
+                shmat(sys, A_POSITIVE_ID_NOBODY_HAS, PAGE_SIZE + 1, 0),
                 Err(LxError::EINVAL),
-                "a non-aligned address was not judged before the lookup"
+                "a missing segment with a non-aligned address"
+            );
+            assert_eq!(
+                shmat(sys, A_POSITIVE_ID_NOBODY_HAS, 0, 0),
+                Err(LxError::EINVAL),
+                "a missing segment is EINVAL from the lookup too"
             );
 
             // SHM_REMAP has nothing to take over when the address is null,
@@ -317,10 +330,10 @@ fn what_shmat_makes_of_its_address_is_judged_before_the_segment_is_looked_up() {
                 Err(LxError::EINVAL),
                 "a non-aligned address was mapped anyway"
             );
-            // With SHM_RND the same address is rounded DOWN, and one page
-            // rounds to zero -- under the floor every `mmap` is held to,
-            // which answers EPERM. A kernel that rounded up, or did not
-            // round, could not give this answer.
+            // With SHM_RND the same address is rounded DOWN, to one page
+            // (`SHMLBA` is a page) -- still under the floor every `mmap` is
+            // held to (`mmap_min_addr`), which answers EPERM. A kernel that
+            // did not round could not give this answer.
             assert_eq!(
                 shmat(sys, mine, PAGE_SIZE + 1, SHM_RND),
                 Err(LxError::EPERM),
