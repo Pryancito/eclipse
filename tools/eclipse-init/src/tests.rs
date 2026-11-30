@@ -3135,6 +3135,11 @@ fn sin_log_no_se_vuelca_nada_ni_se_gasta_el_turno() {
 
 /// Once per service per boot: twenty retries of the same crash would scroll
 /// the console away, which is the very thing giving up on it protects.
+///
+/// Asked of what is printed and not of the sentinel: the test used to clear
+/// `tail_shown` itself between the two calls, so the second could never see
+/// it, and deleting the guard in `report_log_tail` passed. Here nothing
+/// touches the service between the calls, and the second must print nothing.
 #[test]
 fn el_vuelco_se_hace_una_vez_por_servicio() {
     let dir = scratch("logtail-una-vez");
@@ -3142,11 +3147,15 @@ fn el_vuelco_se_hace_una_vez_por_servicio() {
     fs::write(&path, b"el error\n").unwrap();
     let mut svc = respawn_svc("repetidor", "");
     svc.log = Some(path.to_string_lossy().into_owned());
-    report_log_tail(&mut svc);
+    assert_eq!(log_tail_to_report(&mut svc), vec!["el error"]);
     assert!(svc.tail_shown);
-    svc.tail_shown = false;
-    report_log_tail(&mut svc);
-    assert!(svc.tail_shown, "el centinela no es lo que decide el vuelco");
+    // The same crash again, with more said in the log since.
+    fs::write(&path, b"el error\nel error otra vez\n").unwrap();
+    assert_eq!(
+        log_tail_to_report(&mut svc),
+        Vec::<String>::new(),
+        "el log se volco dos veces para el mismo servicio"
+    );
 }
 
 /// The FIRST crash is what puts the error on screen: at 22 s, not at the
