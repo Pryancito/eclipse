@@ -306,12 +306,26 @@ impl Syscall<'_> {
             sys::VFORK => BsdRet::from_result(self.sys_vfork(0, 0).await),
             // The option bits past `WNOHANG | WUNTRACED` are on different
             // positions from Linux's; see `translate::wait_options_to_linux`.
+            //
+            // `WNOWAIT` is taken out before Linux's mask sees it: Linux's
+            // `wait4` refuses the bit (it belongs to `waitid` there), while
+            // FreeBSD's `kern_wait6` takes it on `wait4` too and reports the
+            // status without reaping. Handed through, a FreeBSD supervisor
+            // peeking at a child's status got `EINVAL`.
             sys::WAIT4 => match translate::wait_options_to_linux(a2 as i32) {
                 Err(e) => BsdRet::from_lx(e),
                 Ok(options) => {
-                    let r = self
-                        .sys_wait4(a0 as _, a1.into(), options as u32, a3.into())
-                        .await;
+                    let nowait = translate::LINUX_WNOWAIT;
+                    let r = match crate::task::wait4_options(options as u32 & !nowait) {
+                        Err(e) => Err(e),
+                        Ok(opts) => {
+                            let opts = crate::task::WaitOptions {
+                                reap: options as u32 & nowait == 0,
+                                ..opts
+                            };
+                            self.wait4_with(a0 as _, a1.into(), opts, a3.into()).await
+                        }
+                    };
                     if matches!(r, Ok(pid) if pid > 0) {
                         self.bsd_wait_status(a1);
                     }

@@ -391,6 +391,10 @@ const WAIT_MAP: &[(i32, i32)] = &[
 /// to `waitid`), FreeBSD by accepting it as the default it already is.
 const WAIT_IGNORED: i32 = wait::WEXITED | wait::WTRAPPED;
 
+/// Linux's `WNOWAIT` as the options word [`wait_options_to_linux`] returns
+/// carries it, for the `wait4` arm that takes it back out.
+pub const LINUX_WNOWAIT: u32 = lin_wait::WNOWAIT as u32;
+
 /// Translate the options word of a FreeBSD `wait4(2)`.
 ///
 /// It used to go through untouched, and past the two lowest bits the two

@@ -1275,6 +1275,20 @@ impl Syscall<'_> {
         // Validated before anything else, as `kernel_wait4` does: a bit
         // outside its mask is EINVAL whatever `pid` names.
         let opts = wait4_options(options)?;
+        self.wait4_with(pid, wstatus, opts, rusage).await
+    }
+
+    /// `wait4(2)` with its options already read: the body of
+    /// [`Self::sys_wait4`], and the FreeBSD personality's `wait4`, which
+    /// takes `WNOWAIT` where Linux's refuses it (`kern_wait6` accepts the
+    /// bit on every wait call) and so arrives here with `reap` clear.
+    pub(crate) async fn wait4_with(
+        &self,
+        pid: i32,
+        wstatus: UserOutPtr<i32>,
+        opts: WaitOptions,
+        rusage: UserOutPtr<RUsage>,
+    ) -> SysResult {
         let target = wait4_target(pid)?;
         let WaitOptions {
             nohang,
@@ -1290,8 +1304,8 @@ impl Syscall<'_> {
         // so a default `LOG=warn` boot doesn't pay a synchronous serial write
         // on every wait.
         debug!(
-            "wait4: target={:?}, wstatus={:?}, options={:#x}",
-            target, wstatus, options,
+            "wait4: target={:?}, wstatus={:?}, nohang={} reap={} interest={:?}",
+            target, wstatus, nohang, reap, interest,
         );
         let result = match target {
             WaitTarget::AnyChild => {

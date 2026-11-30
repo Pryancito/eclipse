@@ -396,3 +396,45 @@ fn the_signal_calls_write_what_they_are_handed() {
     assert_eq!(t, ok(0));
     assert_eq!(id as u64, tid);
 }
+
+/// FreeBSD's `wait4` takes `WNOWAIT` (8) as `kern_wait6` does: the status
+/// is reported and the zombie stays waitable. The translation moves the bit
+/// to Linux's `WNOWAIT`, which Linux's own `wait4` refuses (it belongs to
+/// `waitid` there), so handed to `sys_wait4` the peek was `EINVAL`.
+#[test]
+fn wait4_with_wnowait_peeks_and_leaves_the_zombie_waitable() {
+    const WAIT4: usize = 7;
+    const WNOWAIT: usize = 8;
+    const ECHILD: usize = 10;
+    let proc = a_process(48_966);
+    zircon_object::task::Thread::create_linux(&proc).unwrap();
+    let child = Process::fork_from(&proc).unwrap();
+    zircon_object::task::Thread::create_linux(&child).unwrap();
+    let pid = child.id() as usize;
+    child.exit(11);
+    let got = on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            let mut sys = as_mut(sys);
+            let mut peeks = Vec::new();
+            for _ in 0..2 {
+                let mut st: i32 = -1;
+                let r = call(
+                    &mut sys,
+                    WAIT4,
+                    [pid, &mut st as *mut i32 as usize, WNOWAIT, 0, 0, 0],
+                )
+                .await;
+                peeks.push((r, st));
+            }
+            let mut st: i32 = -1;
+            let reaped = call(&mut sys, WAIT4, [pid, &mut st as *mut i32 as usize, 0, 0, 0, 0]).await;
+            let after = call(&mut sys, WAIT4, [pid, 0, 0, 0, 0, 0]).await;
+            (peeks, (reaped, st), after)
+        })
+    });
+    let (peeks, reaped, after) = got;
+    assert_eq!(peeks, [(ok(pid), 11 << 8), (ok(pid), 11 << 8)]);
+    assert_eq!(reaped, (ok(pid), 11 << 8), "a wait without the bit collects it");
+    assert_eq!(after, err(ECHILD), "once");
+    proc.exit(0);
+}
