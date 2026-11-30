@@ -251,16 +251,17 @@ fn the_hostname_is_written_as_sethostname_writes_it() {
     crate::uname::set_domainname(&was);
 }
 
-/// `drop_caches` takes 1, 2 or 3 and reads back 0; anything else is
+/// `drop_caches` takes 1 to 4 (`proc_dointvec_minmax`, `SYSCTL_ONE` to
+/// `SYSCTL_FOUR`; 4 only quiets the log) and reads back 0; anything else is
 /// `EINVAL`. A value that is only read (`ostype`) refuses a write.
 #[test]
-fn drop_caches_takes_one_two_or_three() {
+fn drop_caches_takes_one_to_four() {
     let node = at("sys/vm/drop_caches");
-    for v in ["1\n", "2", "3\n"] {
+    for v in ["1\n", "2", "3\n", "4\n"] {
         assert_eq!(node.write_at(0, v.as_bytes()), Ok(v.len()), "{:?}", v);
         assert_eq!(read("sys/vm/drop_caches"), "0\n");
     }
-    for v in ["0", "4", "x", ""] {
+    for v in ["0", "5", "x", ""] {
         assert!(node.write_at(0, v.as_bytes()).is_err(), "{:?}", v);
     }
     let ostype = read("sys/kernel/ostype");

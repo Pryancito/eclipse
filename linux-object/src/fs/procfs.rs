@@ -2448,15 +2448,24 @@ fn proc_sys_drop_caches_content() -> String {
 
 /// What `drop_caches` asks for: 1 the file caches (page cache and the ELF
 /// images built from it), 2 the kernel's other caches (every direct-reclaim
-/// shrinker), 3 both. Anything else is `EINVAL`, as on Linux.
+/// shrinker), 3 both, and 4 nothing: it is the bit that turns off the
+/// message each drop logs (`stfu |= sysctl_drop_caches & 4`). Linux's
+/// sysctl is `proc_dointvec_minmax` from `SYSCTL_ONE` to `SYSCTL_FOUR`, so
+/// 1 to 4 are taken and anything else is `EINVAL`; 4 used to be refused.
 fn drop_caches_scope(value: &str) -> Result<(bool, bool)> {
     match value.trim() {
         "1" => Ok((true, false)),
         "2" => Ok((false, true)),
         "3" => Ok((true, true)),
+        "4" => Ok((false, false)),
         _ => Err(FsError::InvalidParam),
     }
 }
+
+/// Linux's `static int stfu` in `drop_caches_sysctl_handler`: once a 4 has
+/// been written, no later drop logs its line.
+static DROP_CACHES_QUIET: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
 /// `echo 3 > /proc/sys/vm/drop_caches`: give back now what the caches keep.
 ///
@@ -2482,7 +2491,13 @@ fn store_drop_caches(value: &str) -> Result<()> {
     if others {
         freed = freed.saturating_add(kernel_hal::shrinker::shrink(usize::MAX));
     }
-    log::info!("drop_caches={}: freed {} KiB", value.trim(), freed / 1024);
+    use core::sync::atomic::Ordering;
+    if value.trim() == "4" {
+        DROP_CACHES_QUIET.store(true, Ordering::Relaxed);
+    }
+    if (files || others) && !DROP_CACHES_QUIET.load(Ordering::Relaxed) {
+        log::info!("drop_caches={}: freed {} KiB", value.trim(), freed / 1024);
+    }
     Ok(())
 }
 
@@ -5257,12 +5272,16 @@ mod sysctl_tests {
     use super::*;
 
     #[test]
-    fn drop_caches_takes_1_2_or_3_and_nothing_else() {
+    fn drop_caches_takes_1_to_4_and_nothing_else() {
         assert_eq!(drop_caches_scope("1"), Ok((true, false)));
         assert_eq!(drop_caches_scope("2"), Ok((false, true)));
         assert_eq!(drop_caches_scope("3"), Ok((true, true)));
         assert_eq!(drop_caches_scope(" 3 "), Ok((true, true)));
-        for bad in ["0", "4", "", "drop", "13"] {
+        // 4 is "stop logging the drops" and drops nothing: the sysctl is
+        // `proc_dointvec_minmax` from `SYSCTL_ONE` to `SYSCTL_FOUR`, so
+        // `echo 4 > drop_caches` succeeds on Linux. It used to be `EINVAL`.
+        assert_eq!(drop_caches_scope("4"), Ok((false, false)));
+        for bad in ["0", "5", "", "drop", "13"] {
             assert_eq!(
                 drop_caches_scope(bad),
                 Err(FsError::InvalidParam),
