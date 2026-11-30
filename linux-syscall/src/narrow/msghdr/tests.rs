@@ -10,12 +10,11 @@
 //!    twenty-eight bytes are handed to a 32-bit process and to a native one,
 //!    and the two answers differ: read narrow, the envelope names one
 //!    `iovec` of three bytes and the call sends three; read natively, the
-//!    halves pair into `msg_iov == NULL` and `msg_iovlen == 0`, and the call
-//!    answers `EFAULT` for a list the caller never passed.
+//!    halves pair into `msg_iov == NULL` and `msg_iovlen == 0`, an empty
+//!    list Linux never reads, and the call sends nothing.
 //!
-//!    The `EFAULT` is the *luck* of this envelope, not the mechanism: these
-//!    fields are zero, so the pointer the misread invents is null and
-//!    something notices. An envelope whose `msg_control` and `msg_controllen`
+//!    The 0 is the *luck* of this envelope, not the mechanism: these
+//!    fields are zero, so the list the misread invents is empty. An envelope whose `msg_control` and `msg_controllen`
 //!    were anything else would invent a pointer that is merely **wrong**, and
 //!    `sendmsg` would gather from it and report a count. That is why the
 //!    narrow half of the pair asserts the byte count and not just "not an
@@ -227,9 +226,6 @@ const NONBLOCK: usize = 0o4000;
 /// The three bytes every one of these sends.
 const MSG: &[u8] = b"abc";
 
-/// What a null gather list answers.
-const EFAULT: isize = -(LxError::EFAULT as isize);
-
 /// A process of `abi` with four pages of its own at [`USER_AT`], mapped
 /// eagerly so the kernel's writes land on pages that are really there.
 fn a_process(pid: KoID, abi: Abi) -> Arc<Process> {
@@ -366,9 +362,10 @@ fn the_same_envelope_read_natively_names_no_iovec() {
         Box::pin(async move { sendmsg_the_narrow_envelope(sys).await })
     });
     assert_eq!(
-        got, EFAULT,
+        got, 0,
         "read natively the halves pair into msg_iov = NULL and \
-         msg_iovlen = 0, and a null gather list is EFAULT"
+         msg_iovlen = 0: an empty gather list, never read (Linux's \
+         iovec_from_user), so nothing is sent"
     );
     proc.exit(0);
 }

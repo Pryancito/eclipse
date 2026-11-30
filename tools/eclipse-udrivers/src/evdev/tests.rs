@@ -141,6 +141,9 @@ fn a_key_already_down_going_down_is_no_event() {
     press(&mut dev, KEY_A, 0);
     press(&mut dev, KEY_A, 2); // a repeat of a key that is up
     let got = kinds(&events(&mut dev, fh));
+    // Linux passes a repeat (value 2) whatever the key state is
+    // (`input_get_disposition`): only a press of a key already down, or a
+    // release of one already up, is dropped.
     assert_eq!(
         got,
         [
@@ -149,6 +152,8 @@ fn a_key_already_down_going_down_is_no_event() {
             (EV_KEY, KEY_A, 2),
             (EV_SYN, SYN_REPORT, 0),
             (EV_KEY, KEY_A, 0),
+            (EV_SYN, SYN_REPORT, 0),
+            (EV_KEY, KEY_A, 2),
             (EV_SYN, SYN_REPORT, 0),
         ]
     );
@@ -412,7 +417,7 @@ fn what_is_written_goes_to_every_reader_and_a_led_to_the_device() {
 }
 
 #[test]
-fn an_absinfo_is_set_only_for_an_axis_the_device_has() {
+fn an_absinfo_is_set_as_linux_sets_it() {
     let mut dev = tablet();
     let (fh, _) = dev.open();
     let mut d = [0u8; 24];
@@ -427,8 +432,36 @@ fn an_absinfo_is_set_only_for_an_axis_the_device_has() {
         Ok((0, 0))
     );
     assert_eq!(dev.info().abs[&ABS_X][2], 1000);
+    // `evdev_handle_set_abs` checks only that the device has absinfo at all
+    // and that the axis is not ABS_MT_SLOT: an axis it does not list is set.
     assert_eq!(
-        dev.ioctl(fh, ioc(IOC_WRITE, 0xc1, 24), 0, &mut d),
+        dev.ioctl(fh, ioc(IOC_WRITE, 0xc1, 24), 0, &mut d.clone()),
+        Ok((0, 0))
+    );
+    assert_eq!(dev.info().abs[&1][2], 1000);
+    assert_eq!(
+        dev.ioctl(
+            fh,
+            ioc(IOC_WRITE, 0xc0 + ABS_MT_SLOT as u32, 24),
+            0,
+            &mut d.clone()
+        ),
+        Err(EINVAL)
+    );
+    // The old 20-byte struct: taken, resolution zeroed.
+    let mut old = [0u8; 20];
+    old[8..12].copy_from_slice(&500i32.to_ne_bytes());
+    assert_eq!(
+        dev.ioctl(fh, ioc(IOC_WRITE, 0xc0 + ABS_X as u32, 20), 0, &mut old),
+        Ok((0, 0))
+    );
+    assert_eq!(dev.info().abs[&ABS_X][2], 500);
+    assert_eq!(dev.info().abs[&ABS_X][5], 0);
+    // A device with no absolute axes: EINVAL (`!dev->absinfo`).
+    let mut kb = keyboard();
+    let (k, _) = kb.open();
+    assert_eq!(
+        kb.ioctl(k, ioc(IOC_WRITE, 0xc0, 24), 0, &mut d),
         Err(EINVAL)
     );
 }

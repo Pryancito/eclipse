@@ -335,7 +335,9 @@ impl CompatUserDesc {
             | (((base >> 16) & 0xff) << 32)
             | (access << 40)
             | (((limit >> 16) & 0xf) << 48)
-            // AVL 0, L 0 -- see above.
+            // AVL = useable (Linux's `fill_ldt`: `desc->avl = info->useable`),
+            // L 0 -- see above.
+            | (u64::from(self.useable) << 52)
             | (u64::from(self.seg_32bit) << 54)
             | (u64::from(self.limit_in_pages) << 55)
             | (((base >> 24) & 0xff) << 56)
@@ -347,16 +349,12 @@ impl CompatUserDesc {
     /// The fields a GDT descriptor describes: the inverse of
     /// [`Self::to_descriptor`], for `get_thread_area(2)`.
     ///
-    /// Not a perfect inverse, in two ways, both of them Linux's.
-    ///
-    /// `DPL`, `S`, `L` and the accessed bit are not fields of a `user_desc` at
-    /// all, so a descriptor that had other values in them comes back as one
-    /// that does not. Nothing in this kernel writes such a descriptor ---
-    /// [`Self::to_descriptor`] is the only thing that fills these slots.
-    ///
-    /// And `useable` does not survive at all: `to_descriptor` writes `AVL = 0`
-    /// whatever the caller asked, exactly as Linux's `fill_ldt` does, so this
-    /// always reads it back as false. The hardware never looks at the bit.
+    /// Not a perfect inverse: `DPL`, `S`, `L` and the accessed bit are not
+    /// fields of a `user_desc` at all, so a descriptor that had other values
+    /// in them comes back as one that does not. Nothing in this kernel writes
+    /// such a descriptor --- [`Self::to_descriptor`] is the only thing that
+    /// fills these slots. `useable` comes back from `AVL`, as Linux's
+    /// `fill_user_desc` reads it (`info->useable = desc->avl`).
     pub fn from_descriptor(entry_number: u32, desc: u64) -> Self {
         let bits = |at: u32, width: u32| ((desc >> at) & ((1 << width) - 1)) as u32;
         let base_addr = bits(16, 16) | (bits(32, 8) << 16) | (bits(56, 8) << 24);
@@ -1839,7 +1837,7 @@ mod compat_tls_tests {
     }
 
     /// And the whole structure survives the round trip, for every field that
-    /// reaches the descriptor at all (`useable` does not -- see below).
+    /// reaches the descriptor at all, `useable` included.
     #[test]
     fn a_descriptor_round_trips_through_both_directions() {
         for base in [0, 1, 0xffff, 0x1_0000, 0xffff_ffff, 0xdead_beef] {
@@ -1850,28 +1848,28 @@ mod compat_tls_tests {
                     info.seg_32bit = bits;
                     info.limit_in_pages = pages;
                     info.entry_number = 2;
-                    info.useable = false;
-                    let back = CompatUserDesc::from_descriptor(2, info.to_descriptor());
-                    assert_eq!(back, info, "base {:#x} limit {:#x}", base, limit);
+                    for useable in [false, true] {
+                        info.useable = useable;
+                        let back = CompatUserDesc::from_descriptor(2, info.to_descriptor());
+                        assert_eq!(back, info, "base {:#x} limit {:#x}", base, limit);
+                    }
                 }
             }
         }
     }
 
-    /// `useable` is the one field a caller sets that does not come back, and
-    /// that is Linux's behaviour rather than an oversight: `fill_ldt` writes
-    /// `AVL = 0` whatever the caller asked for, and `AVL` is the only place a
-    /// descriptor could have kept it. The hardware never reads the bit, so
-    /// the thread loses nothing it can observe --- but a test asserting a
-    /// perfect round trip would be asserting something neither kernel does,
-    /// so the loss is stated here instead.
+    /// `useable` lives in `AVL`, bit 52: Linux's `fill_ldt` writes
+    /// `desc->avl = info->useable` and `fill_user_desc` reads it back, so
+    /// `set_thread_area` then `get_thread_area` keeps it.
     #[test]
-    fn the_useable_bit_is_dropped_exactly_as_linux_drops_it() {
+    fn the_useable_bit_is_kept_in_avl_as_linux_keeps_it() {
         let mut info = musl_tls(0x1000);
         info.useable = true;
         let desc = info.to_descriptor();
-        assert_eq!((desc >> 52) & 1, 0, "AVL is set: {:#x}", desc);
-        assert!(!CompatUserDesc::from_descriptor(0, desc).useable);
+        assert_eq!((desc >> 52) & 1, 1, "AVL is clear: {:#x}", desc);
+        assert!(CompatUserDesc::from_descriptor(0, desc).useable);
+        info.useable = false;
+        assert_eq!((info.to_descriptor() >> 52) & 1, 0);
     }
 
     /// The two bits the caller does not get to choose. `DPL` is 3 because a

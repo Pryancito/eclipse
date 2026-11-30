@@ -460,11 +460,16 @@ pub fn keyboard_info() -> Info {
 }
 
 /// The mouse, as Linux's `psmouse` names it for `proto`.
+///
+/// The product is `psmouse->type`, the `enum psmouse_type` of
+/// `drivers/input/mouse/psmouse.h`: PS2 = 1, THINKPS = 3, GENPS = 4,
+/// IMPS = 5, IMEX = 6. A real ImExPS/2 mouse shows `Product=0006` in
+/// /proc/bus/input/devices, and input quirks key on those numbers.
 pub fn mouse_info(proto: Proto) -> Info {
     let (name, product, buttons) = match proto {
         Proto::Ps2 => ("PS/2 Generic Mouse", 1, 3),
-        Proto::Imps => ("ImPS/2 Generic Wheel Mouse", 3, 3),
-        Proto::Imex => ("ImExPS/2 Generic Explorer Mouse", 4, 5),
+        Proto::Imps => ("ImPS/2 Generic Wheel Mouse", 5, 3),
+        Proto::Imex => ("ImExPS/2 Generic Explorer Mouse", 6, 5),
     };
     let mut rel = vec![REL_X, REL_Y];
     if proto != Proto::Ps2 {
