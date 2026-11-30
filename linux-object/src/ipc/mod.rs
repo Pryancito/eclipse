@@ -21,8 +21,12 @@ use kernel_hal::sync::Mutex;
 pub struct SemProc {
     /// Semaphore arrays
     arrays: BTreeMap<SemId, Arc<SemArray>>,
-    /// Undo operations when process terminates
-    undos: BTreeMap<(SemId, SemNum), SemOp>,
+    /// Undo operations when process terminates, each with the semaphore's
+    /// adjustment epoch it was recorded in: a record from an older epoch
+    /// was cleared by a `SETVAL` or `SETALL` (see
+    /// [`Semaphore::clear_adjustments`](crate::sync::Semaphore::clear_adjustments))
+    /// and counts as 0.
+    undos: BTreeMap<(SemId, SemNum), (SemOp, u64)>,
     /// Whether the process has a `SEM_UNDO` list, which Linux makes at its
     /// first `semop` with `SEM_UNDO` and keeps until it exits, whatever
     /// becomes of the records in it. Only `kcmp(KCMP_SYSVSEM)` can tell.
@@ -236,7 +240,17 @@ impl SemProc {
     /// The adjustment recorded so far for semaphore `num` of set `id`
     /// (`semadj`), 0 when there is none.
     pub fn undo(&self, id: SemId, num: SemNum) -> SemOp {
-        *self.undos.get(&(id, num)).unwrap_or(&0)
+        match self.undos.get(&(id, num)) {
+            Some(&(adj, epoch)) if Some(epoch) == self.adj_epoch(id, num) => adj,
+            _ => 0,
+        }
+    }
+
+    /// The adjustment epoch of semaphore `num` of set `id`, `None` when this
+    /// process knows no such semaphore.
+    fn adj_epoch(&self, id: SemId, num: SemNum) -> Option<u64> {
+        let sem = self.arrays.get(&id)?.get_sem(num as usize)?;
+        Some(sem.adj_epoch())
     }
 
     /// Add an undo operation
@@ -247,10 +261,16 @@ impl SemProc {
     /// would leave the `i16` (`perform_atomic_semop_slow`), so it never asks
     /// for one; the subtraction still saturates, because a caller that did
     /// would otherwise be an arithmetic overflow panic in a debug kernel.
+    ///
+    /// A record cleared by a `SETVAL` or `SETALL` since it was made starts
+    /// again from 0, in the semaphore's current epoch. Called under the
+    /// set's `semop_guard`, as `semctl` bumps the epoch under it, so the two
+    /// cannot cross.
     pub fn add_undo(&mut self, id: SemId, num: SemNum, op: SemOp) {
-        let old_val = *self.undos.get(&(id, num)).unwrap_or(&0);
+        let old_val = self.undo(id, num);
         let new_val = old_val.saturating_sub(op);
-        self.undos.insert((id, num), new_val);
+        let epoch = self.adj_epoch(id, num).unwrap_or(0);
+        self.undos.insert((id, num), (new_val, epoch));
     }
 }
 
@@ -290,7 +310,7 @@ const SEMVMX: isize = 32767;
 /// Default::default()`), which was the reverse order.
 impl Drop for SemProc {
     fn drop(&mut self) {
-        for (&(id, num), &adj) in self.undos.iter() {
+        for (&(id, num), &(adj, epoch)) in self.undos.iter() {
             debug!("semundo: id: {}, num: {}, adj: {}", id, num, adj);
             let Some(sem_array) = self.arrays.get(&id) else {
                 continue;
@@ -306,6 +326,10 @@ impl Drop for SemProc {
             // held for ever by a process that no longer exists, which is the
             // exact failure `SEM_UNDO` is for.
             let _atomic = sem_array.semop_guard();
+            // Cleared by a `SETVAL` or `SETALL` since it was recorded.
+            if sem.adj_epoch() != epoch {
+                continue;
+            }
             // `exit_sem`: the result is clamped to `[0, SEMVMX]`. A `SETVAL`
             // that lowered the semaphore after this process's `semop` left
             // it negative here before.
@@ -644,6 +668,69 @@ mod sem_proc_tests {
     }
 
     #[test]
+    fn setval_cancels_every_process_undo() {
+        let _guard = test_lock();
+        // `semctl_setval` zeroes the semadj of every process with an undo on
+        // the set. A holder that took the lock with SEM_UNDO, a reset to 1
+        // by somebody else, and the holder's exit made the mutex 2.
+        let array = set(1);
+        let (mut a, mut b) = (SemProc::default(), SemProc::default());
+        let id = 7;
+        a.add(id, array.clone());
+        b.add(id, array.clone());
+        let sem = array.get_sem(0).unwrap();
+        a.add_undo(id, 0, -1);
+        b.add_undo(id, 0, 1);
+        sem.clear_adjustments();
+        sem.set(1);
+        assert_eq!(a.undo(id, 0), 0);
+        assert_eq!(b.undo(id, 0), 0);
+        drop(a);
+        drop(b);
+        assert_eq!(sem.get(), 1);
+    }
+
+    #[test]
+    fn setall_cancels_undo_on_every_semaphore() {
+        let _guard = test_lock();
+        let array = set(3);
+        let mut proc = SemProc::default();
+        let id = 7;
+        proc.add(id, array.clone());
+        for num in 0..3 {
+            proc.add_undo(id, num, -1);
+        }
+        for num in 0..3 {
+            let sem = array.get_sem(num as usize).unwrap();
+            sem.clear_adjustments();
+            sem.set(1);
+        }
+        drop(proc);
+        for num in 0..3 {
+            assert_eq!(array.get_sem(num).unwrap().get(), 1);
+        }
+    }
+
+    #[test]
+    fn undo_recorded_after_setval_still_applies() {
+        let _guard = test_lock();
+        let array = set(1);
+        let mut proc = SemProc::default();
+        let id = 7;
+        proc.add(id, array.clone());
+        let sem = array.get_sem(0).unwrap();
+        proc.add_undo(id, 0, -1);
+        proc.add_undo(id, 0, -1);
+        sem.clear_adjustments();
+        sem.set(5);
+        // Counts from zero, not from the 2 the reset cleared.
+        proc.add_undo(id, 0, 1);
+        assert_eq!(proc.undo(id, 0), -1);
+        drop(proc);
+        assert_eq!(sem.get(), 4);
+    }
+
+    #[test]
     fn undo_records_accumulate_across_operations() {
         let _guard = test_lock();
         // Two waits in a row record 2, which was the other `unimplemented!()`.
@@ -654,7 +741,7 @@ mod sem_proc_tests {
         proc.add_undo(id, 0, -1);
         proc.add_undo(id, 0, -1);
         proc.add_undo(id, 0, -1);
-        assert_eq!(proc.undos[&(id, 0)], 3);
+        assert_eq!(proc.undo(id, 0), 3);
         drop(proc);
         assert_eq!(array.get_sem(0).unwrap().get(), 3);
     }
@@ -669,7 +756,7 @@ mod sem_proc_tests {
         array.get_sem(0).unwrap().set(5);
         proc.add_undo(id, 0, -1);
         proc.add_undo(id, 0, 1);
-        assert_eq!(proc.undos[&(id, 0)], 0);
+        assert_eq!(proc.undo(id, 0), 0);
         drop(proc);
         assert_eq!(array.get_sem(0).unwrap().get(), 5);
     }
@@ -705,11 +792,11 @@ mod sem_proc_tests {
         for _ in 0..40_000 {
             proc.add_undo(id, 0, 1);
         }
-        assert_eq!(proc.undos[&(id, 0)], i16::MIN);
+        assert_eq!(proc.undo(id, 0), i16::MIN);
         // And the same from the other end.
         proc.add_undo(id, 0, i16::MIN);
         proc.add_undo(id, 0, i16::MIN);
-        assert_eq!(proc.undos[&(id, 0)], i16::MAX);
+        assert_eq!(proc.undo(id, 0), i16::MAX);
     }
 
     #[test]
