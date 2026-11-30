@@ -1576,9 +1576,7 @@ impl Stdin {
     fn store_char(&self, c: char, canonical: bool) -> bool {
         let mut canon = self.canon_buf.lock();
         let mut buf = self.buf.lock();
-        if canonical
-            && input_room(buf.len(), editing_bytes(&canon), true) == InputRoom::Process
-        {
+        if canonical && input_room(buf.len(), editing_bytes(&canon), true) == InputRoom::Process {
             while !has_input_room(buf.len(), editing_bytes(&canon)) && canon.pop_back().is_some() {}
         }
         if !has_input_room(buf.len(), editing_bytes(&canon)) {

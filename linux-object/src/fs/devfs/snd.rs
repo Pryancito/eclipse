@@ -2187,7 +2187,9 @@ impl PcmDev {
                 let queued = if silence.is_empty() {
                     0
                 } else {
-                    self.audio.write(&silence).map_err(|_| FsError::DeviceError)?
+                    self.audio
+                        .write(&silence)
+                        .map_err(|_| FsError::DeviceError)?
                 };
                 let moved = queued as u64 / BYTES_PER_FRAME;
                 if moved > 0 {

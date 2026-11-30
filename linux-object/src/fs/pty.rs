@@ -3389,13 +3389,21 @@ mod tests {
         p.master_write(&vec![b'x'; N_TTY_BUF_SIZE]);
         assert_eq!(p.master_write(b"yyy"), 3); // taken
         assert_eq!(p.inner.lock().canon.len(), N_TTY_BUF_SIZE); // not grown
-        assert_eq!(p.inner.lock().canon.back(), Some(&b'y'), "the last byte gives way");
+        assert_eq!(
+            p.inner.lock().canon.back(),
+            Some(&b'y'),
+            "the last byte gives way"
+        );
         assert_eq!(p.master_write(b"\n"), 1);
         let inner = p.inner.lock();
         assert!(inner.canon.is_empty());
         assert_eq!(inner.input.len(), N_TTY_BUF_SIZE);
         assert_eq!(inner.input.back(), Some(&b'\n'));
-        assert!(inner.input.iter().take(N_TTY_BUF_SIZE - 1).all(|&b| b == b'x'));
+        assert!(inner
+            .input
+            .iter()
+            .take(N_TTY_BUF_SIZE - 1)
+            .all(|&b| b == b'x'));
         drop(inner);
         assert!(p.slave_readable());
     }

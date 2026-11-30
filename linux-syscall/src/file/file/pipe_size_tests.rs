@@ -21,9 +21,18 @@ fn rounds_up_to_powers_of_two_with_page_floor() {
 fn zero_is_a_page_and_past_two_gib_is_einval() {
     assert_eq!(pipe_size_round(0, 65536, false), Ok(4096));
     assert_eq!(pipe_size_round(1 << 31, 4096, true), Ok(1 << 31));
-    assert_eq!(pipe_size_round((1 << 31) + 1, 4096, true), Err(LxError::EINVAL));
-    assert_eq!(pipe_size_round(usize::MAX, 4096, true), Err(LxError::EINVAL));
-    assert_eq!(pipe_size_round(usize::MAX, 4096, false), Err(LxError::EINVAL));
+    assert_eq!(
+        pipe_size_round((1 << 31) + 1, 4096, true),
+        Err(LxError::EINVAL)
+    );
+    assert_eq!(
+        pipe_size_round(usize::MAX, 4096, true),
+        Err(LxError::EINVAL)
+    );
+    assert_eq!(
+        pipe_size_round(usize::MAX, 4096, false),
+        Err(LxError::EINVAL)
+    );
     // Only the low 32 bits are the request: 4 GiB + 1 is a request for 1.
     assert_eq!(pipe_size_round((1 << 32) + 1, 4096, false), Ok(4096));
 }
