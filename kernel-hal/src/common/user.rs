@@ -1642,8 +1642,9 @@ mod tests {
         assert_eq!(wide.len(), 2);
         // base 0 with length 0 (64) sitting in its high half.
         assert_eq!(wide[0].addr(), 0x0000_0040_0804_8000);
-        // base 1 with length 1 in its high half, as a LENGTH: 277 GiB.
-        assert_eq!(wide[0].len(), 0x0000_0040_bfff_f000);
+        // base 1 with length 1 in its high half, as a LENGTH: 277 GiB, cut
+        // to MAX_RW_COUNT as Linux cuts a total that large.
+        assert_eq!(wide[0].len(), 0x7fff_f000);
         // Neither is anything the program named.
         for &(base, len) in &[(0x0804_8000usize, 64usize), (0xbfff_f000, 64)] {
             assert_ne!(wide[0].addr(), base);
