@@ -89,7 +89,38 @@ fn a_touch_on_absolute_axes_is_a_touchscreen() {
 #[test]
 fn a_device_of_nothing_is_only_an_input() {
     assert_eq!(props(&[], &[], &[]).len(), 2);
-    assert_eq!(props(&[KEY_A], &[], &[]).len(), 2, "keys, but no KEY_ESC");
+    // Buttons alone (BTN_MISC and up, below KEY_OK) are not keys.
+    assert_eq!(props(&[BTN_LEFT], &[], &[]).len(), 2);
+}
+
+/// Any key below `BTN_MISC`, or from `KEY_OK` up to `BTN_TRIGGER_HAPPY`, is
+/// `ID_INPUT_KEY` -- systemd `udev-builtin-input_id.c` `test_key()`. This
+/// test used to require that keys without `KEY_ESC` be nothing at all, which
+/// pinned the dead branch of the fallback (it tested `KEY_ESC` again): the
+/// Power Button, the lid and sleep buttons, a keyboard's separate Consumer
+/// Control interface (volume and media keys) got no `ID_INPUT_*` capability,
+/// and libinput ignores such a device.
+#[test]
+fn a_device_with_keys_but_no_keyboard_is_a_key_device() {
+    const KEY_VOLUMEUP: u16 = 115;
+    const KEY_POWER: u16 = 116;
+    const KEY_OK: u16 = 0x160;
+    const KEY_BRIGHTNESS_MENU: u16 = 0x289;
+    for keys in [
+        &[KEY_A][..],
+        &[KEY_POWER],
+        &[KEY_VOLUMEUP],
+        &[KEY_OK],
+        &[KEY_BRIGHTNESS_MENU],
+    ] {
+        let p = props(keys, &[], &[]);
+        assert!(has(&p, "ID_INPUT_KEY=1"), "{:?}: {:?}", keys, p);
+        assert!(!has(&p, "ID_INPUT_KEYBOARD=1"), "{:?}", keys);
+        assert_eq!(p.len(), 3, "{:?}: {:?}", keys, p);
+    }
+    // And a mouse with side keys below BTN_MISC is both, as udev tags it.
+    let p = props(&[BTN_LEFT, KEY_A], &[REL_X, REL_Y], &[]);
+    assert!(has(&p, "ID_INPUT_MOUSE=1") && has(&p, "ID_INPUT_KEY=1"));
 }
 
 /// `/sys/class/input/eventN`: `dev` is `13:(64+N)`, the evdev major and

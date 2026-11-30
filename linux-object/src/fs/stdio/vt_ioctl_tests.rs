@@ -91,18 +91,60 @@ fn what_tcsetattr_sets_tcgetattr_reads_back() {
     }
 }
 
-/// `tcsetpgrp` then `tcgetpgrp`; `tcgetsid` gives the foreground group
-/// here, the one this kernel tracks.
+/// `tcsetpgrp` then `tcgetpgrp`.
 #[test]
 fn the_foreground_group_set_is_the_one_read() {
     let _alone = SERIAL.lock();
     let saved = tty_fg_pgrp(VT).load(Ordering::Relaxed);
     assert_eq!(set(TIOCSPGRP, &4242i32), Ok(0));
     assert_eq!(out::<i32>(TIOCGPGRP), 4242);
-    assert_eq!(out::<i32>(TIOCGSID), 4242);
     assert_eq!(vt_foreground_pgrp(VT), 4242);
     set_vt_foreground_pgrp(VT, 4343);
     assert_eq!(out::<i32>(TIOCGPGRP), 4343);
+    tty_fg_pgrp(VT).store(saved, Ordering::Relaxed);
+}
+
+/// `tcgetsid` is the terminal's SESSION, not its foreground group: Linux
+/// `tiocgsid()` answers `pid_vnr(tty->session)`, so it does not move when a
+/// shell puts a job in the foreground. This test used to require the
+/// foreground group back, so `tcgetsid(fd) != getsid(0)` for every job a
+/// shell ran in the foreground. A terminal with no session is `ENOTTY`.
+#[test]
+fn tcgetsid_is_the_session_and_not_the_foreground_group() {
+    use crate::process::ProcessExt;
+    use zircon_object::task::{Process, ROOT_JOB};
+    let _alone = SERIAL.lock();
+    let saved = tty_fg_pgrp(VT).load(Ordering::Relaxed);
+    let leader =
+        Process::create_linux(&ROOT_JOB, rcore_fs_ramfs::RamFS::new(), 0, None, 47_301).unwrap();
+    leader.linux().become_session_leader(leader.id());
+    // A job the shell started: same session, a group of its own.
+    let job = Process::fork_from(&leader).unwrap();
+    job.linux().set_pgid_raw(job.id());
+    assert_ne!(job.id(), leader.id());
+
+    assert_eq!(set(TIOCSPGRP, &(leader.id() as i32)), Ok(0));
+    assert_eq!(out::<i32>(TIOCGSID), leader.id() as i32);
+    assert_eq!(set(TIOCSPGRP, &(job.id() as i32)), Ok(0));
+    assert_eq!(out::<i32>(TIOCGPGRP), job.id() as i32);
+    assert_eq!(
+        out::<i32>(TIOCGSID),
+        leader.id() as i32,
+        "the foreground job moved the terminal's session"
+    );
+    kernel_hal::user::set_strict_user_half(true);
+    let efault = tty_ioctl(VT, TIOCGSID as u32, 0xffff_8000_0000_0000);
+    kernel_hal::user::set_strict_user_half(false);
+    assert_eq!(efault, Err(FsError::BadAddress), "a session, a bad pointer");
+
+    // Nobody is in the recorded group and nobody is asking: no session.
+    tty_fg_pgrp(VT).store(0, Ordering::Relaxed);
+    let mut v = 0i32;
+    assert_eq!(
+        tty_ioctl(VT, TIOCGSID as u32, &mut v as *mut i32 as usize),
+        Err(FsError::NotSupported),
+        "ENOTTY"
+    );
     tty_fg_pgrp(VT).store(saved, Ordering::Relaxed);
 }
 
@@ -429,7 +471,9 @@ fn a_pointer_that_is_not_the_callers_is_efault() {
         VT_GETSTATE,
         FIONREAD,
         TIOCOUTQ,
-        TIOCGSID,
+        // TIOCGSID is not here: with no session it is ENOTTY before the
+        // pointer is looked at, as `tiocgsid()` is. Its EFAULT is checked
+        // where it has a session, in `tcgetsid_is_the_session_...`.
         TIOCMGET,
         TIOCGICOUNT,
         TIOCLINUX,

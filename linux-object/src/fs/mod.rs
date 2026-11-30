@@ -2248,31 +2248,20 @@ fn fill_udev_db(run_ramfs: &Arc<RamFS>) {
                     let keys = dev.capability(CapabilityType::Key);
                     let rel = dev.capability(CapabilityType::RelAxis);
                     let abs = dev.capability(CapabilityType::AbsAxis);
-                    let has_rel_xy = rel.contains(0) && rel.contains(1);
-                    let has_abs_xy = abs.contains(0) && abs.contains(1);
-                    let has_btn_left = keys.contains(0x110); // BTN_LEFT
-                    let has_tool_pen = keys.contains(0x140); // BTN_TOOL_PEN
-                    let is_keyboard = keys.contains(1); // KEY_ESC
-                    let is_touch = has_abs_xy && keys.contains(0x14a) && !has_tool_pen; // BTN_TOUCH
-                    let is_tablet = has_abs_xy && has_tool_pen;
-                    // Relative mouse, or absolute mouse (QEMU usb-tablet).
-                    let is_mouse =
-                        has_rel_xy || (has_abs_xy && has_btn_left && !is_tablet && !is_touch);
-                    let mut body = String::from("I:1\nE:ID_INPUT=1\nE:ID_SEAT=seat0\n");
-                    if is_keyboard {
-                        body.push_str("E:ID_INPUT_KEYBOARD=1\nE:ID_INPUT_KEY=1\n");
-                    }
-                    if is_tablet {
-                        body.push_str("E:ID_INPUT_TABLET=1\n");
-                    }
-                    if is_mouse {
-                        body.push_str("E:ID_INPUT_MOUSE=1\n");
-                    }
-                    if is_touch {
-                        body.push_str("E:ID_INPUT_TOUCHSCREEN=1\n");
-                    }
-                    if !is_keyboard && !is_mouse && !is_tablet && !is_touch && keys.contains(1) {
-                        body.push_str("E:ID_INPUT_KEY=1\n");
+                    // The same classification `/sys/class/input/*/uevent`
+                    // answers with: one copy, so the db and the uevent cannot
+                    // drift apart (they had, by one copy of a dead fallback).
+                    let mut body = String::from("I:1\n");
+                    for line in sysfs::input_class_props(
+                        &|c| keys.contains(c),
+                        &|c| rel.contains(c),
+                        &|c| abs.contains(c),
+                    )
+                    .lines()
+                    {
+                        body.push_str("E:");
+                        body.push_str(line);
+                        body.push('\n');
                     }
                     body.push_str("G:seat\nQ:seat\nV:1\n");
                     let name = alloc::format!("c{}:{}", EVDEV_MAJOR, EVDEV_EVENT_MINOR_BASE + id);
@@ -2289,8 +2278,12 @@ fn fill_udev_db(run_ramfs: &Arc<RamFS>) {
                         let _ = tag.create(&name, FileType::File, 0o644);
                     }
                     warn!(
-                        "[boot] udev db event{}: keyboard={} mouse={} tablet={} touch={}",
-                        id, is_keyboard, is_mouse, is_tablet, is_touch
+                        "[boot] udev db event{}: {}",
+                        id,
+                        body.lines()
+                            .filter_map(|l| l.strip_prefix("E:ID_INPUT_"))
+                            .collect::<Vec<_>>()
+                            .join(" ")
                     );
                 }
                 warn!(
