@@ -411,10 +411,13 @@ fn a_test_only_commit_writes_minus_one_and_presents_nothing() {
     );
 }
 
-/// A property the walk rejects aborts the commit BEFORE the fence is
-/// written. The client sees an error and its slot untouched, which is the
-/// one case where not writing is right: no commit was attempted, so there is
-/// no fence to describe -- and `-1` would look like "committed, no fence".
+/// A request the walk refuses still leaves `-1` in the slot once
+/// OUT_FENCE_PTR has been staged: `drm_atomic_crtc_set_property` does the
+/// `put_user(-1, fence_ptr)` as it stages the property, before the walk
+/// reaches whatever it then refuses. A slot is untouched only when the walk
+/// stops before it reaches the fence pointer. (This comment used to say the
+/// slot stayed untouched in both cases, which is not what Linux does and
+/// not what the test below asserts.)
 #[test]
 fn the_slot_reads_minus_one_from_the_property_on_even_if_the_request_is_then_refused() {
     let (_screen, c) = atomic_client(32, 8);
