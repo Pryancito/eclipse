@@ -225,16 +225,22 @@ const MMAP_REFUSED: i32 =
 pub fn mmap_flags_to_linux(bsd: i32) -> LxResult<i32> {
     // `MAP_ALIGNED(n)` is a number in the top eight bits, not a flag: the
     // mapping must be aligned to 2^n.
-    let align = (bsd & mman::MAP_ALIGNMENT_MASK) >> mman::MAP_ALIGNMENT_SHIFT;
+    // Read unsigned: the top bit of the byte is the sign bit of an `i32`.
+    let align = ((bsd as u32) >> mman::MAP_ALIGNMENT_SHIFT) as i32;
     match align {
         // Nothing asked for.
         0 => {}
         // `MAP_ALIGNED_SUPER` is `MAP_ALIGNED(1)`, and the manual calls it a
         // request for a superpage "if it is possible", which is a hint.
         1 => {}
+        // `kern_mmap`: "Ensure alignment is at least a page and fits in a
+        // pointer", refusing with `EINVAL` an `n` below `PAGE_SHIFT` or at
+        // least `sizeof(void *) * NBBY`. Below a page used to be accepted
+        // here as already true.
+        n if n < PAGE_SHIFT || n >= 64 => return Err(LxError::EINVAL),
         // Every mapping this kernel hands out starts on a page boundary, so
-        // anything up to a page is already true of it.
-        n if n <= PAGE_SHIFT => {}
+        // a page is already true of it.
+        PAGE_SHIFT => {}
         // Larger is a request, and not one this layer can pass on.
         _ => return Err(LxError::EOPNOTSUPP),
     }
@@ -901,24 +907,40 @@ mod tests {
         );
     }
 
-    /// `MAP_ALIGNED(n)` is a number, not a flag. Anything a page already
-    /// satisfies costs nothing; anything larger is a request.
+    /// `MAP_ALIGNED(n)` is a number, not a flag. `kern_mmap` refuses with
+    /// `EINVAL` an `n` below `PAGE_SHIFT` or at least the bits of a pointer
+    /// (`align >> MAP_ALIGNMENT_SHIFT < PAGE_SHIFT || >= sizeof(void *) *
+    /// NBBY`), `MAP_ALIGNED_SUPER` (1) aside. A page is free, since every
+    /// mapping starts on one; anything larger is a request.
     #[test]
-    fn an_alignment_a_page_already_gives_is_free_and_a_bigger_one_is_not() {
+    fn a_page_alignment_is_free_a_smaller_one_einval_and_a_bigger_one_a_request() {
         let base = mman::MAP_PRIVATE | mman::MAP_ANON;
         let aligned = |n: i32| base | (n << mman::MAP_ALIGNMENT_SHIFT);
-        for n in 2..=PAGE_SHIFT {
-            assert!(
-                mmap_flags_to_linux(aligned(n)).is_ok(),
+        for n in 2..PAGE_SHIFT {
+            assert_eq!(
+                mmap_flags_to_linux(aligned(n)),
+                Err(LxError::EINVAL),
                 "MAP_ALIGNED({})",
                 n
             );
         }
+        assert!(mmap_flags_to_linux(aligned(PAGE_SHIFT)).is_ok());
         // MAP_ALIGNED_SUPER is MAP_ALIGNED(1) and the manual calls it a hint.
         assert!(mmap_flags_to_linux(aligned(1)).is_ok());
         // 2 MiB and 1 GiB are real requests.
         assert_eq!(mmap_flags_to_linux(aligned(21)), Err(LxError::EOPNOTSUPP));
         assert_eq!(mmap_flags_to_linux(aligned(30)), Err(LxError::EOPNOTSUPP));
+        assert_eq!(mmap_flags_to_linux(aligned(63)), Err(LxError::EOPNOTSUPP));
+        // No alignment wider than a pointer, including the top half of the
+        // byte, which an `i32` would read as negative.
+        for n in [64, 127, 128, 255] {
+            assert_eq!(
+                mmap_flags_to_linux(aligned(n)),
+                Err(LxError::EINVAL),
+                "MAP_ALIGNED({})",
+                n
+            );
+        }
     }
 
     // ---- the bits actually reach the kernel ------------------------------
