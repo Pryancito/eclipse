@@ -61,11 +61,20 @@ pub struct Ivrs {
 /// A special device entry, and the variety of one that is an IOAPIC.
 const SPECIAL: u8 = 0x48;
 const SPECIAL_IOAPIC: u8 = 1;
+/// An ACPI HID device entry: a device ACPI names by its _HID (an AMD UART or
+/// GPIO controller, say) and the requester id it uses.
+const ACPI_HID: u8 = 0xF0;
+/// Where an ACPI HID entry keeps its UID length, and how long it is without
+/// the UID: type, DeviceID, data setting, HID (8), CID (8), UID format, UID
+/// length.
+const ACPI_HID_UID_LEN: usize = 21;
+const ACPI_HID_FIXED: usize = 22;
 
 /// The requester ids an IVHD's device entries name, and in `ioapic` whether
 /// one is an IOAPIC. Entries of a kind
 /// this does not know are passed over by their size (4 bytes below 64, 8
-/// below 128, and a length byte for the rest).
+/// below 128, 22 plus its UID for an ACPI HID entry, and a length byte for
+/// the rest).
 fn devices(mut e: &[u8], ioapic: &mut bool) -> Vec<(u16, u16)> {
     let mut out = Vec::new();
     let mut start: Option<u16> = None;
@@ -74,6 +83,15 @@ fn devices(mut e: &[u8], ioapic: &mut bool) -> Vec<(u16, u16)> {
         let size = match kind {
             0..=63 => 4,
             64..=127 => 8,
+            // Its byte 1 is the low byte of its DeviceID, not a length; the
+            // length is the UID's, at byte 21 (AMD IOMMU spec 48882, "ACPI
+            // HID device entry"; Linux `ivhd_entry_length`). Read from byte
+            // 1, a device at 00:14.0 made the entry 160 bytes long and ended
+            // the list there.
+            ACPI_HID => match e.get(ACPI_HID_UID_LEN) {
+                Some(&n) => ACPI_HID_FIXED + n as usize,
+                None => break,
+            },
             _ => match e.get(1) {
                 Some(&n) if n as usize >= 2 => n as usize,
                 _ => break,
@@ -89,8 +107,9 @@ fn devices(mut e: &[u8], ioapic: &mut bool) -> Vec<(u16, u16)> {
         match kind {
             // Every device.
             1 => out.push((0, 0xffff)),
-            // One device (also its alias and extended forms).
-            2 | 66 | 70 => out.push((id, id)),
+            // One device (also its alias and extended forms, and an ACPI
+            // device, which Linux puts behind this unit by its DeviceID).
+            2 | 66 | 70 | ACPI_HID => out.push((id, id)),
             // The start of a range.
             3 | 67 | 71 => start = Some(id),
             // Its end.
@@ -491,6 +510,49 @@ mod tests {
         let r = parse_ivrs(&sample()).unwrap();
         assert_eq!(r.reserved_for(0x00a0), [(0x9c00_0000, 0x2000)]);
         assert!(r.reserved_for(0x00a1).is_empty());
+    }
+
+    /// An ACPI HID device entry (type 0xF0) is variable-length, but its length
+    /// is not in byte 1, which is the low byte of its DeviceID: bytes 4..12
+    /// are the HID, 12..20 the CID, byte 20 the UID format and byte 21 the
+    /// UID length, and the entry is 22 bytes plus its UID (AMD IOMMU spec
+    /// 48882, "ACPI HID device entry"; Linux `ivhd_entry_length`). Read from
+    /// byte 1, an entry for devid 0x00a0 claimed to be 160 bytes long and
+    /// ended the list, losing every entry after it.
+    #[test]
+    fn an_acpi_hid_entry_is_as_long_as_its_uid_says() {
+        let mut t = vec![0u8; 48];
+        t[..4].copy_from_slice(b"IVRS");
+        let mut e = Vec::new();
+        for uid_len in [0u8, 5] {
+            let mut f0 = vec![0u8; 22];
+            f0[0] = 0xF0;
+            f0[1..3].copy_from_slice(&0x00a0u16.to_le_bytes());
+            f0[4..12].copy_from_slice(b"AMDI0020");
+            f0[20] = 2; // UID as a string
+            f0[21] = uid_len;
+            f0.extend((0..uid_len).map(|i| b'0' + i));
+            e.extend(f0);
+            // A select entry for 0x0300 right after it.
+            e.extend([2, 0x00, 0x03, 0]);
+        }
+        // And one more for 0x0400 at the end of the list.
+        e.extend([2, 0x00, 0x04, 0]);
+        t.extend(ivhd(0x11, 0xfeb8_0000, &e));
+        let len = t.len() as u32;
+        t[4..8].copy_from_slice(&len.to_le_bytes());
+        seal(&mut t);
+        let r = parse_ivrs(&t).unwrap();
+        assert_eq!(
+            r.units[0].devices,
+            [
+                (0x00a0, 0x00a0),
+                (0x300, 0x300),
+                (0x00a0, 0x00a0),
+                (0x300, 0x300),
+                (0x400, 0x400)
+            ]
+        );
     }
 
     #[test]
