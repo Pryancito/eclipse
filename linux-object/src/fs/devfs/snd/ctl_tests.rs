@@ -633,7 +633,13 @@ fn the_no_op_ioctls_answer_what_their_clients_need() {
     assert!(ioctl_int(&dev, CTL_ELEM_LOCK, 0).is_ok());
     assert!(ioctl_int(&dev, CTL_ELEM_UNLOCK, 0).is_ok());
     assert!(ioctl_int(&dev, CTL_PCM_PREFER_SUBDEVICE, 0).is_ok());
-    assert!(ioctl_int(&dev, CTL_POWER, 0).is_ok());
+    // `SNDRV_CTL_IOCTL_POWER` no está implementado ni en Linux:
+    // `snd_ctl_ioctl` contesta `case SNDRV_CTL_IOCTL_POWER: return
+    // -ENOPROTOOPT;`. Sólo `POWER_STATE` responde.
+    assert!(matches!(
+        ioctl_int(&dev, CTL_POWER, 0),
+        Err(FsError::ProtocolNotAvailable)
+    ));
     // Siempre encendida (D0).
     assert_eq!(ioctl_int(&dev, CTL_POWER_STATE, 7).unwrap(), 0);
 }

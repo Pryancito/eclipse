@@ -3377,7 +3377,10 @@ impl INode for CtlDev {
                 unsafe { *(data as *mut i32) = -1 };
                 Ok(0)
             }
-            0xd0 => Ok(0), // POWER (no power management)
+            // POWER: Linux does not implement it either -- `snd_ctl_ioctl`
+            // answers `case SNDRV_CTL_IOCTL_POWER: return -ENOPROTOOPT;`.
+            // Only POWER_STATE below has an answer.
+            0xd0 => Err(FsError::ProtocolNotAvailable),
             0xd1 => {
                 // POWER_STATE: SNDRV_CTL_POWER_D0.
                 ucheck::<i32>(data)?;
