@@ -442,19 +442,15 @@ fn rename_and_link_stay_within_one_policy() {
     fs.rename(dir, "f", sub, "g").unwrap();
     fs.link(dir, "f2", f).unwrap();
     assert_eq!(fs.lookup(sub, "g").unwrap(), f);
-    // Plain files and files of another policy cannot come in.
-    assert!(matches!(
+    // Plain files and files of another policy cannot come in: EXDEV, as
+    // `fscrypt_prepare_link` and `__fscrypt_prepare_rename` answer, "so
+    // that mv falls back to copy" (Documentation/filesystems/fscrypt.rst).
+    assert_eq!(
         fs.rename(root, "plain", dir, "plain"),
-        Err(Error::Unsupported(_))
-    ));
-    assert!(matches!(
-        fs.link(dir, "p", plain),
-        Err(Error::Unsupported(_))
-    ));
-    assert!(matches!(
-        fs.rename(dir, "f2", other, "f"),
-        Err(Error::Unsupported(_))
-    ));
+        Err(Error::CrossDevice)
+    );
+    assert_eq!(fs.link(dir, "p", plain), Err(Error::CrossDevice));
+    assert_eq!(fs.rename(dir, "f2", other, "f"), Err(Error::CrossDevice));
     // Moving out to an unencrypted directory is allowed, as on Linux.
     fs.rename(dir, "f2", root, "out").unwrap();
     assert_eq!(fs.lookup(root, "out").unwrap(), f);
