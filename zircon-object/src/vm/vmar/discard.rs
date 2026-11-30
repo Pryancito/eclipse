@@ -1,0 +1,88 @@
+//! Giving private anonymous memory back when a process lets go of it.
+//!
+//! Linux frees the pages of a private anonymous range at once when the
+//! process says it is done with them: `madvise(MADV_DONTNEED)` /
+//! `MADV_FREE`, a `munmap` of part of a mapping, an `mmap(MAP_FIXED)` over
+//! part of one. Here the frames stayed with the mapping's VMO -- DONTNEED
+//! zeroed them in place, a partial cut only dropped the PTEs -- until the
+//! VMO's last mapping went. A browser decommits all the time (mozjemalloc
+//! purges with DONTNEED/FREE, the JS GC decommits arenas, the JIT pool and
+//! jemalloc's chunk recycling remap pieces `PROT_NONE` with `MAP_FIXED`), so
+//! its memory only ever grew, and a long heavy page (YouTube Music) ended at
+//! the OOM killer. Each kept page also kept its `frames` tree entry in the
+//! kernel heap.
+//!
+//! The frames may go only where nothing can read them again: the object is
+//! private anonymous memory ([`VmObject::discard_unseen`] asks it) and no
+//! other live mapping shows those pages. A `mremap` move maps the same VMO
+//! window at the new address BEFORE cutting the old one, so the moved pages
+//! are seen and kept.
+
+use super::*;
+
+impl VmMapping {
+    /// Whether this mapping shows any of the VMO pages `[first, end)`.
+    pub(crate) fn shows_vmo_pages(&self, first: usize, end: usize) -> bool {
+        let inner = self.inner.lock();
+        if inner.size == 0 {
+            return false;
+        }
+        let start = inner.vmo_offset / PAGE_SIZE;
+        start < end && first < start + pages(inner.size)
+    }
+
+    /// The VMO pages `[first, end)` this mapping shows for the addresses
+    /// `[begin, end)`, with its VMO: what a `cut` of that range is about to
+    /// stop showing. `None` when they do not meet.
+    pub(super) fn cut_window(
+        &self,
+        begin: VirtAddr,
+        end: VirtAddr,
+    ) -> Option<(Arc<VmObject>, usize, usize)> {
+        let inner = self.inner.lock();
+        let b = begin.max(inner.addr);
+        let e = end.min(inner.end_addr());
+        if b >= e {
+            return None;
+        }
+        let first = (inner.vmo_offset + (b - inner.addr)) / PAGE_SIZE;
+        Some((self.vmo.clone(), first, first + pages(e - b)))
+    }
+
+    /// `MADV_DONTNEED` on the private anonymous VMO pages `[first, end)` of
+    /// this mapping, after its PTEs went: the frames go back when nobody
+    /// else shows the pages, else the pages are zeroed in place as before (a
+    /// COW child, a pinned page). Pages another mapping shows are left alone.
+    pub(super) fn dontneed_private(&self, first: usize, end: usize) {
+        match self.vmo.discard_unseen(Some(self), first, end) {
+            Discard::Done | Discard::Seen => {}
+            Discard::Refused => {
+                if self.vmo.is_shared_object() || self.vmo.share_count() > 1 {
+                    return;
+                }
+                let end = end.min(self.vmo.len() / PAGE_SIZE);
+                for page in first..end {
+                    if let Some(pa) = self.vmo.committed_paddr(page) {
+                        kernel_hal::mem::pmem_zero(pa, PAGE_SIZE);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// After `unmap_inner_why` cut `windows` out of their mappings: give back
+/// the frames of the ones no mapping shows any more. A VMO only this list
+/// still holds is about to drop with all its frames anyway, and is skipped:
+/// that is a whole `munmap`, which must not pay a walk of its range.
+pub(super) fn release_cut_windows(windows: Vec<(Arc<VmObject>, usize, usize)>) {
+    for (vmo, first, end) in windows {
+        if Arc::strong_count(&vmo) > 1 {
+            let _ = vmo.discard_unseen(None, first, end);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "discard_tests.rs"]
+mod tests;

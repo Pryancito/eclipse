@@ -1,6 +1,8 @@
 use super::page_flags::PageFlags;
 #[path = "vmar/top_down.rs"]
 mod top_down;
+#[path = "vmar/discard.rs"]
+mod discard;
 #[path = "vmar_vm_size.rs"]
 mod vmar_vm_size;
 use vmar_vm_size::VmSizeMeter;
@@ -1004,10 +1006,12 @@ impl VmAddressRegion {
             inner.vm_size.room_for(1)?;
         }
         let mut new_maps = Vec::new();
+        let mut windows = Vec::with_capacity(keys.len());
         for key in keys {
             let map = inner
                 .remove_mapping(key)
                 .expect("overlapping key must be present");
+            windows.extend(map.cut_window(begin, end));
             match map.cut(begin, end) {
                 Ok(Some(new)) => new_maps.push(new),
                 Ok(None) => {}
@@ -1030,6 +1034,7 @@ impl VmAddressRegion {
         for new in new_maps {
             inner.insert_mapping(new);
         }
+        discard::release_cut_windows(windows);
         for vmar in core::mem::take(&mut inner.children) {
             if vmar.within(begin, end) {
                 vmar.destroy_internal()?;
@@ -3492,15 +3497,9 @@ impl VmMapping {
                     .vmo
                     .decommit(first * PAGE_SIZE, (last - first) * PAGE_SIZE);
             }
-        } else if !shared {
-            let mut va = start;
-            while va < end {
-                let vmo_page = first_vmo_page + (va - start) / PAGE_SIZE;
-                if let Some(pa) = self.vmo.committed_paddr(vmo_page) {
-                    kernel_hal::mem::pmem_zero(pa, PAGE_SIZE);
-                }
-                va += PAGE_SIZE;
-            }
+        } else {
+            // Private anonymous: the frames go back (`vmar/discard.rs`).
+            self.dontneed_private(first_vmo_page, first_vmo_page + (end - start) / PAGE_SIZE);
         }
     }
 
