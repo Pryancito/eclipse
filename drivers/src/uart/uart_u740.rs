@@ -79,10 +79,18 @@ where
         self.rx_ctrl
             .write((self.rx_ctrl.read().try_into().unwrap_or(0) | RXCTRLFlags::RXEN.bits()).into());
 
-        // Enable TX & RX interrupt
+        // Arm the receive watermark only, and take the transmit one off if the
+        // firmware left it on. `txwm` is raised while the TX FIFO holds fewer
+        // than `txcnt` entries (FU740 manual, UART "Interrupt Pending
+        // Register"), so with an idle transmitter and `txcnt >= 1` it is a
+        // level interrupt raised for good. `send` polls and nothing here would
+        // ever clear it: armed, it fired on every PLIC claim and kept one hart
+        // in an interrupt storm whenever the console was idle. Linux `sifive.c`
+        // arms TXWM only in `sifive_serial_start_tx`, with bytes queued.
         self.ie.write(
-            (self.ie.read().try_into().unwrap_or(0) | IEFlags::TXWM.bits() | IEFlags::RXWM.bits())
-                .into(),
+            ((self.ie.read().try_into().unwrap_or(0) & !IEFlags::TXWM.bits())
+                | IEFlags::RXWM.bits())
+            .into(),
         );
     }
 
@@ -402,13 +410,28 @@ mod tests {
         assert_eq!(rx & firmware, firmware, "init wiped part of rxctrl");
     }
 
+    /// `init` arms the receive watermark and **not** the transmit one, and
+    /// takes TXWM off if the firmware left it on.
+    ///
+    /// FU740 manual, UART "Interrupt Pending Register": `txwm` is raised while
+    /// the transmit FIFO holds fewer than `txcnt` entries, so with an idle
+    /// transmitter and `txcnt >= 1` (Linux sets 1, and `init` keeps the
+    /// firmware's) it is raised for good. It is a level interrupt and nothing
+    /// here ever fills the FIFO to clear it -- `send` polls -- so an armed
+    /// TXWM fired again on every PLIC claim: one hart in an interrupt storm as
+    /// soon as the console was idle. Linux `sifive.c` arms TXWM only in
+    /// `sifive_serial_start_tx`, with bytes queued, and takes it off in
+    /// `stop_tx`.
     #[test]
-    fn init_arms_both_interrupt_watermarks() {
+    fn init_arms_the_receive_watermark_and_not_the_transmit_one() {
         let wire = Wire::new();
+        // What the firmware left: both armed, and txcnt = 1.
+        wire.ctrl_readback
+            .set((1 << 16) | IEFlags::TXWM.bits() | IEFlags::RXWM.bits());
         uart(wire).init();
         let ie = wire.wrote(Reg::Ie).expect("ie must be written");
         assert_eq!(ie & IEFlags::RXWM.bits(), IEFlags::RXWM.bits(), "RXWM");
-        assert_eq!(ie & IEFlags::TXWM.bits(), IEFlags::TXWM.bits(), "TXWM");
+        assert_eq!(ie & IEFlags::TXWM.bits(), 0, "TXWM left armed");
     }
 
     /// `init` must not touch the baud divisor: the firmware set it, and guessing
@@ -626,7 +649,11 @@ mod wrapper_tests {
             "without RXEN the port never receives"
         );
         let ie = port.get(IE);
-        assert_ne!(ie & IEFlags::TXWM.bits(), 0, "IE is missing TXWM");
+        assert_eq!(
+            ie & IEFlags::TXWM.bits(),
+            0,
+            "TXWM armed with nothing to send"
+        );
         assert_ne!(ie & IEFlags::RXWM.bits(), 0, "IE is missing RXWM");
     }
 
