@@ -555,20 +555,26 @@ pub fn signal_from_linux(lin: usize) -> Option<usize> {
 /// The `wait(2)` status word `sys_wait4` wrote, with its signal number in
 /// FreeBSD's numbering.
 ///
-/// The two systems encode the word the same way (`sys/wait.h` is older than
-/// either): low seven bits zero is an exit with the code in the second byte,
-/// `0x7f` is a stop with the signal in the second byte, `0xffff` is a
-/// continue, and anything else is a death by the signal in the low seven
-/// bits, with `0x80` for a core dump. Only the signal NUMBER inside it is
-/// Linux's, so a FreeBSD parent whose child died of `SIGUSR1` read
-/// `WTERMSIG` as 10, its `SIGBUS`, and one whose child was stopped read
-/// `WSTOPSIG` 19 as `SIGCONT`. A number FreeBSD lacks is left as it is.
+/// The two systems encode the word mostly the same way (`sys/wait.h` is
+/// older than either): low seven bits zero is an exit with the code in the
+/// second byte, `0x7f` is a stop with the signal in the second byte, and
+/// anything else is a death by the signal in the low seven bits, with `0x80`
+/// for a core dump. Only the signal NUMBER inside it is Linux's, so a
+/// FreeBSD parent whose child died of `SIGUSR1` read `WTERMSIG` as 10, its
+/// `SIGBUS`, and one whose child was stopped read `WSTOPSIG` 19 as
+/// `SIGCONT`. A number FreeBSD lacks is left as it is.
+///
+/// The continue is where they part: Linux writes `0xffff`, FreeBSD the bare
+/// `SIGCONT` (`WIFCONTINUED(x) (x == 0x13)`; `kern_wait6` stores
+/// `*status = SIGCONT`). Handed `0xffff`, a FreeBSD shell's macros see
+/// `WIFSTOPPED` with `WSTOPSIG` 255, and its job table marks the resumed
+/// job stopped.
 pub fn wait_status_to_freebsd(status: i32) -> i32 {
     const CONTINUED: i32 = 0xffff;
     const STOPPED: i32 = 0x7f;
     const CORE: i32 = 0x80;
     if status == CONTINUED {
-        return status;
+        return sig::SIGCONT as i32;
     }
     let low = status & 0x7f;
     if low == 0 {
@@ -1249,11 +1255,20 @@ mod wait_status_tests {
     }
 
     #[test]
-    fn an_exit_and_a_continue_are_left_alone() {
+    fn an_exit_is_left_alone() {
         assert_eq!(wait_status_to_freebsd(0), 0);
         assert_eq!(wait_status_to_freebsd(1 << 8), 1 << 8);
         assert_eq!(wait_status_to_freebsd(255 << 8), 255 << 8);
-        assert_eq!(wait_status_to_freebsd(0xffff), 0xffff);
+    }
+
+    /// Linux reports a continue as `0xffff`; FreeBSD as the bare `SIGCONT`,
+    /// `0x13` (`sys/sys/wait.h`: `WIFCONTINUED(x) (x == 0x13)`, and
+    /// `kern_wait6` stores `*status = SIGCONT`). Read with FreeBSD's macros,
+    /// `0xffff` is `WIFSTOPPED` with `WSTOPSIG` 255.
+    #[test]
+    fn a_continue_is_freebsds_bare_sigcont() {
+        assert_eq!(sig::SIGCONT, 0x13);
+        assert_eq!(wait_status_to_freebsd(0xffff), 0x13);
     }
 
     #[test]
