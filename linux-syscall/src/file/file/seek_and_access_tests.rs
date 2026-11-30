@@ -332,3 +332,139 @@ fn a_seek_to_data_on_a_closed_descriptor_is_ebadf() {
     // `ksys_lseek` looks the descriptor up before the whence.
     assert_eq!(unknown, Err(LxError::EBADF));
 }
+
+/// What `lseek` answers on a descriptor that cannot seek at all, whatever
+/// it is asked: `ksys_lseek` checks the whence first (`EINVAL`), and then
+/// `vfs_llseek` refuses a file without `FMODE_LSEEK` with `ESPIPE` before it
+/// looks at the offset. So `lseek(pipe, -1, SEEK_SET)` is `ESPIPE`, not the
+/// `EINVAL` `vfs_setpos` gives a seekable file for a negative position.
+fn what_lseek_answers(sys: &Syscall<'_>, fd: i32) -> [SysResult; 4] {
+    let fd = FileDesc::from(fd);
+    [
+        sys.sys_lseek(fd, -1, SEEK_SET),
+        sys.sys_lseek(fd, 0, SEEK_SET),
+        sys.sys_lseek(fd, 0, SEEK_CUR),
+        sys.sys_lseek(fd, 0, 99),
+    ]
+}
+
+fn assert_cannot_seek(answers: [SysResult; 4], what: &str) {
+    for (i, answer) in answers[..3].iter().enumerate() {
+        assert_eq!(
+            *answer,
+            Err(LxError::ESPIPE),
+            "{}: seek {} was not ESPIPE",
+            what,
+            i
+        );
+    }
+    assert_eq!(
+        answers[3],
+        Err(LxError::EINVAL),
+        "{}: an unknown whence is EINVAL before anything else",
+        what
+    );
+}
+
+#[test]
+fn a_negative_absolute_seek_on_a_pipe_is_espipe_not_einval() {
+    let (proc, fd) = a_process_with_a_pipe(49_346, "seek-pipe-neg");
+    let answers = on_a_thread(&proc, move |sys| {
+        Box::pin(async move { what_lseek_answers(sys, fd) })
+    });
+    assert_cannot_seek(answers, "a pipe");
+}
+
+#[test]
+fn a_negative_absolute_seek_on_a_socket_is_espipe_not_einval() {
+    const AF_UNIX: usize = 1;
+    const SOCK_STREAM: usize = 1;
+    let proc = a_process_with_a_file(49_347, "seek-socket").0;
+    let answers = on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            let mut own = Syscall {
+                thread: sys.thread,
+                thread_fn: sys.thread_fn,
+                syscall_entry: sys.syscall_entry,
+            };
+            let mut sv = [0i32; 2];
+            own.sys_socketpair(
+                AF_UNIX,
+                SOCK_STREAM,
+                0,
+                UserOutPtr::from(sv.as_mut_ptr() as usize),
+            )
+            .unwrap();
+            what_lseek_answers(sys, sv[0])
+        })
+    });
+    assert_cannot_seek(answers, "a socket");
+}
+
+#[test]
+fn a_negative_absolute_seek_on_a_file_is_still_einval() {
+    // The control: a file that can seek refuses a negative position itself.
+    let (proc, fd) = a_process_with_a_file(49_348, "seek-file-neg");
+    let answers = on_a_thread(&proc, move |sys| {
+        Box::pin(async move { what_lseek_answers(sys, fd) })
+    });
+    assert_eq!(answers[0], Err(LxError::EINVAL));
+    assert_eq!(answers[1], Ok(0));
+    assert_eq!(answers[2], Ok(0));
+    assert_eq!(answers[3], Err(LxError::EINVAL));
+}
+
+#[test]
+fn a_terminal_cannot_seek_either() {
+    // `tty_fops` has `.llseek = no_llseek`: every seek on a terminal is
+    // `ESPIPE`. bash and coreutils ask `lseek(0, 0, SEEK_CUR)` to learn
+    // whether stdin can be re-read from an offset; a terminal that answered
+    // 0 said it could.
+    const O_RDWR: usize = 2;
+    const O_NOCTTY: usize = 0o400;
+    const TIOCGPTN: usize = 0x8004_5430;
+    const TIOCSPTLCK: usize = 0x4004_5431;
+    let proc = a_process_with_a_file(49_349, "seek-tty").0;
+    let (master, slave) = on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            let open = |path: &str| {
+                let path = alloc::format!("{}\0", path);
+                sys.sys_openat(
+                    FileDesc::CWD,
+                    UserInPtr::from(path.as_ptr() as usize),
+                    O_RDWR | O_NOCTTY,
+                    0,
+                )
+                .unwrap() as i32
+            };
+            let master = open("/dev/ptmx");
+            let mut n = 0u32;
+            sys.sys_ioctl(
+                FileDesc::from(master),
+                TIOCGPTN,
+                &mut n as *mut u32 as usize,
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+            let unlock = 0i32;
+            sys.sys_ioctl(
+                FileDesc::from(master),
+                TIOCSPTLCK,
+                &unlock as *const i32 as usize,
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+            let slave = open(&alloc::format!("/dev/pts/{}", n));
+            (
+                what_lseek_answers(sys, master),
+                what_lseek_answers(sys, slave),
+            )
+        })
+    });
+    assert_cannot_seek(master, "a pty master");
+    assert_cannot_seek(slave, "a pty slave");
+}

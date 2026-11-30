@@ -1349,7 +1349,11 @@ impl File {
         // Pipes and FIFOs are not seekable (`ESPIPE`); `fallocate` already
         // refuses them the same way. Without this, `lseek(pipe_fd, 0, SEEK_SET)`
         // "succeeds" and advances a phantom offset that nothing else uses.
-        if self.is_pipe_or_fifo() {
+        // A terminal is the same: `tty_fops` has `.llseek = no_llseek`, so
+        // Linux answers `ESPIPE` to every seek on a tty or a pty end. bash and
+        // coreutils ask `lseek(0, 0, SEEK_CUR)` to learn whether stdin can be
+        // re-read from an offset, and a terminal answering 0 said it could.
+        if self.is_pipe_or_fifo() || self.is_terminal() {
             return Err(LxError::ESPIPE);
         }
         // A file written out when it is read has no end to seek from
