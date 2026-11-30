@@ -1273,10 +1273,26 @@ mod tests {
         ]);
         let got = recv(&mut fs, &stream(0, h + 1, &cmds)).unwrap();
         fs.check().unwrap();
+        // `g` took `f`'s first block at BS behind its inline bytes, so it
+        // left inline and grew to two blocks.
         let g = fs.lookup(got, "g").unwrap();
-        let mut buf = [0u8; 6];
-        fs.read(g, 0, &mut buf).unwrap();
-        assert_eq!(&buf, b"inline");
+        assert_eq!(fs.stat(g).unwrap().size, 2 * BS);
+        let mut buf = vec![0xeeu8; 2 * BS as usize + 1];
+        assert_eq!(fs.read(g, 0, &mut buf).unwrap(), 2 * BS as usize);
+        let mut want = vec![0u8; 2 * BS as usize];
+        want[..6].copy_from_slice(b"inline");
+        want[BS as usize..].fill(1);
+        assert_eq!(buf[..2 * BS as usize], want[..]);
+        // `h` is "abc" again after the punch of its inline bytes, and the
+        // preallocated block past it is held without moving its size
+        // (sizes come from CMD_SETATTR, which this stream has none of).
+        let h = fs.lookup(got, "h").unwrap();
+        let st = fs.stat(h).unwrap();
+        assert_eq!(st.size, 3);
+        assert_eq!(st.nbytes, 2 * BS, "its data block and the preallocated one");
+        let mut buf = [0xeeu8; 4];
+        assert_eq!(fs.read(h, 0, &mut buf).unwrap(), 3);
+        assert_eq!(&buf[..3], b"abc");
     }
 
     /// An unfinished receive is dropped at mount, even while it is the
