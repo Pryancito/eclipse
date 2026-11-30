@@ -241,3 +241,74 @@ fn paths_split_and_nest() {
     assert!(!under("ab", "a"));
     assert!(under("x", ""));
 }
+
+// ------------------------------------------- the write verifier, scripted
+//
+// These run on every `cargo test`: the server is nfs3's scripted one, and
+// what is measured is the verifier the export keeps between a WRITE and
+// its COMMIT (RFC 1813 sections 3.3.7 and 3.3.21).
+
+mod verifier {
+    use super::super::*;
+    use nfs3::fake::{commit_ok, lookup_ok, session, write_ok_with, Server};
+    use nfs3::nfs3::Ftype3;
+
+    /// The export over `server`, with `f` looked up already.
+    fn scripted(mut server: Server) -> Export<Server> {
+        server
+            .answers
+            .push_front(lookup_ok(&[5, 5, 5, 5], Ftype3::Reg, 0, 7));
+        Export::new(session(server), false)
+    }
+
+    #[test]
+    fn a_commit_under_the_verifier_the_writes_had_is_a_sync() {
+        let mut server = Server::new();
+        server.answer(write_ok_with(4, 0, [1u8; 8]));
+        server.answer(commit_ok([1u8; 8]));
+        let mut e = scripted(server);
+        assert_eq!(e.write("f", 0, b"abcd"), Ok(4));
+        assert!(e.is_dirty());
+        assert_eq!(e.sync(), Ok(()));
+        assert!(!e.is_dirty());
+    }
+
+    #[test]
+    fn a_commit_under_a_new_verifier_is_eio_and_not_a_sync() {
+        // The server restarted between the WRITE and the COMMIT, and the
+        // four bytes were only in its memory.
+        let mut server = Server::new();
+        server.answer(write_ok_with(4, 0, [1u8; 8]));
+        server.answer(commit_ok([2u8; 8]));
+        let mut e = scripted(server);
+        assert_eq!(e.write("f", 0, b"abcd"), Ok(4));
+        assert_eq!(e.sync(), Err(libc::EIO));
+        // Told once, as a writeback error is told to the next fsync.
+        assert_eq!(e.sync(), Ok(()));
+    }
+
+    #[test]
+    fn a_restart_between_two_writes_is_eio_even_when_the_commit_matches_the_second() {
+        let mut server = Server::new();
+        server.answer(write_ok_with(4, 0, [1u8; 8]));
+        server.answer(write_ok_with(4, 0, [2u8; 8]));
+        server.answer(commit_ok([2u8; 8]));
+        let mut e = scripted(server);
+        assert_eq!(e.write("f", 0, b"abcd"), Ok(4));
+        assert_eq!(e.write("f", 4, b"efgh"), Ok(4));
+        assert_eq!(e.sync(), Err(libc::EIO));
+    }
+
+    #[test]
+    fn the_timer_commit_does_not_swallow_the_loss() {
+        let mut server = Server::new();
+        server.answer(write_ok_with(4, 0, [1u8; 8]));
+        server.answer(commit_ok([2u8; 8]));
+        let mut e = scripted(server);
+        assert_eq!(e.write("f", 0, b"abcd"), Ok(4));
+        // The timer's, a second after the write.
+        assert_eq!(e.commit(), Err(libc::EIO));
+        // The kernel's sync after it still hears of it.
+        assert_eq!(e.sync(), Err(libc::EIO));
+    }
+}

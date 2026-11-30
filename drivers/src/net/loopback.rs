@@ -223,8 +223,14 @@ impl NetScheme for ShownLoopback {
         with_local_traffic(self.stats.lock().clone())
     }
 
+    /// 65536, what Linux gives `lo`: `loopback_setup` calls
+    /// `gen_lo_setup(dev, (64 * 1024), ...)` (drivers/net/loopback.c), so
+    /// `ip link`, `ifconfig`, `SIOCGIFMTU`, `IFLA_MTU` and
+    /// `/sys/class/net/lo/mtu` all say `65536`. This one is only shown:
+    /// the traffic to 127.0.0.1 goes through the user stack, which keeps
+    /// its own sizes.
     fn get_mtu(&self) -> usize {
-        65535
+        64 * 1024
     }
 }
 
@@ -241,7 +247,8 @@ mod shown_tests {
         let lo = ShownLoopback::new();
         assert_eq!(lo.ifname(), "lo");
         assert!(lo.is_loopback());
-        assert_eq!(lo.get_mtu(), 65535);
+        // Linux `loopback_setup`: 64 * 1024, not 65535.
+        assert_eq!(lo.get_mtu(), 65536);
         assert_eq!(
             lo.get_ip_address(),
             alloc::vec![

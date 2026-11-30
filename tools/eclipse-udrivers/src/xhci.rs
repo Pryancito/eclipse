@@ -818,6 +818,34 @@ pub struct Xhci {
 // good; the controller is behind a lock wherever it is shared.
 unsafe impl Send for Xhci {}
 
+/// USBLEGSUP's two semaphores (xHCI 1.2 §7.1.1).
+const LEGSUP_BIOS_OWNED: u32 = 1 << 16;
+const LEGSUP_OS_OWNED: u32 = 1 << 24;
+
+/// USBLEGSUP after a firmware that never let go: the OS takes the
+/// controller anyway, as Linux does in `quirk_usb_handoff_xhci`
+/// (drivers/usb/host/pci-quirks.c), "Assume a buggy BIOS and take HC
+/// ownership anyway": `(val | XHCI_HC_OS_OWNED) & ~XHCI_HC_BIOS_OWNED`.
+/// A firmware left believing it owns the controller keeps its SMIs and
+/// its port state while the OS drives it.
+fn taken_from_firmware(legsup: u32) -> u32 {
+    (legsup | LEGSUP_OS_OWNED) & !LEGSUP_BIOS_OWNED
+}
+
+/// USBLEGCTLSTS with the firmware's SMIs off, from what it read `old`.
+///
+/// Linux, `quirk_usb_handoff_xhci`: `val &= XHCI_LEGACY_DISABLE_SMI; val
+/// |= XHCI_LEGACY_SMI_EVENTS`. xHCI 1.2 §7.1.2: bits 3:1, 12:5 and 19:17
+/// are RsvdP and kept, the enables (0, 4, 13, 14, 15) go off, 16 and 20
+/// are RO, and the RW1C events 31:29 are cleared by writing ones. An
+/// earlier version kept the top half (`old & 0xffff_0000`), which zeroed
+/// the RsvdP bits 3:1 and 12:5 and wrote back whatever stood in 28:21.
+fn smis_off(old: u32) -> u32 {
+    const KEEP: u32 = (0x7 << 1) | (0xff << 5) | (0x7 << 17);
+    const EVENTS: u32 = 0x7 << 29;
+    (old & KEEP) | EVENTS
+}
+
 fn wait(what: &str, mut ok: impl FnMut() -> bool) -> Result<(), String> {
     let start = now_ns();
     while !ok() {
@@ -859,10 +887,16 @@ impl Xhci {
             match cap & 0xff {
                 1 => {
                     // USB legacy support: OS-owned, and wait for the BIOS
-                    // to let go; with its SMIs off whatever it does.
-                    regs.w32(at, cap | 1 << 24);
-                    let _ = wait("was let go by the firmware", || regs.r32(at) & 1 << 16 == 0);
-                    regs.w32(at + 4, regs.r32(at + 4) & 0xffff_0000 & !(0x7 << 13));
+                    // to let go; taken from it if it does not; with its SMIs
+                    // off whatever it does.
+                    regs.w32(at, cap | LEGSUP_OS_OWNED);
+                    let let_go = wait("was let go by the firmware", || {
+                        regs.r32(at) & LEGSUP_BIOS_OWNED == 0
+                    });
+                    if let_go.is_err() {
+                        regs.w32(at, taken_from_firmware(regs.r32(at)));
+                    }
+                    regs.w32(at + 4, smis_off(regs.r32(at + 4)));
                 }
                 2 => {
                     let w2 = regs.r32(at + 8);

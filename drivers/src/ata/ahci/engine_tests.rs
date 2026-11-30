@@ -703,16 +703,17 @@ fn un_disco_sin_lba48_vacia_la_cache_con_el_opcode_antiguo() {
     );
 }
 
-/// Un vaciado que falla una vez se reintenta, y por eso existe: `apk` hace un
-/// `fsync` por fichero extraído, y el de los 130 MiB de `libLLVM.so` deja la
-/// caché del aparato llena; un solo tropiezo sin reintentar abortaba la
-/// extracción entera con EIO mientras los paquetes pequeños entraban todos.
+/// Un vaciado que no llega al aparato (o cuya respuesta se pierde) se
+/// reintenta, y por eso existe: `apk` hace un `fsync` por fichero extraído,
+/// y el de los 130 MiB de `libLLVM.so` deja la caché del aparato llena; un
+/// solo tropiezo del enlace sin reintentar abortaba la extracción entera con
+/// EIO mientras los paquetes pequeños entraban todos.
 #[test]
-fn un_vaciado_que_falla_una_vez_se_reintenta_y_acaba_pasando() {
+fn un_vaciado_que_no_vuelve_una_vez_se_reintenta_y_acaba_pasando() {
     let (hw, disks) = con_disco(64);
     let antes = hw.commands();
     hw.faults(Faults {
-        tfes_commands: 1,
+        hang_commands: 1,
         ..Default::default()
     });
 
@@ -727,14 +728,47 @@ fn un_vaciado_que_falla_una_vez_se_reintenta_y_acaba_pasando() {
     );
 }
 
-/// Y uno que no deja de fallar se rinde con error en vez de reintentar para
-/// siempre: un `fsync` que no vuelve cuelga al proceso que lo pidió.
+/// Pero un vaciado que el APARATO falla (TFES, o ERR en `PxTFD`) es un
+/// sector que no pudo escribir desde su caché: está perdido, y un segundo
+/// FLUSH que pase sólo vacía lo que queda. Linux lo sube tal cual
+/// (`ata_eh_maybe_retry_flush`: "if the device failed it, it should be
+/// reported to upper layers"), y aquí igual: EIO, y un solo comando. Antes
+/// este test pedía lo contrario —reintentar el TFES y dar el `fsync` por
+/// bueno—, que es convertir una escritura perdida en un `fsync` que vuelve
+/// con 0.
+#[test]
+fn un_vaciado_que_el_aparato_falla_es_eio_y_no_se_reintenta() {
+    for faults in [
+        Faults {
+            tfes_commands: 1,
+            ..Default::default()
+        },
+        Faults {
+            tfd_err_commands: 1,
+            ..Default::default()
+        },
+    ] {
+        let (hw, disks) = con_disco(64);
+        let antes = hw.commands();
+        hw.faults(faults);
+
+        assert_eq!(
+            disks[0].flush().err(),
+            Some(DeviceError::IoError),
+            "un vaciado que el aparato ha fallado ha salido bueno"
+        );
+        assert_eq!(hw.commands() - antes, 1, "lo ha reintentado");
+    }
+}
+
+/// Y uno que no deja de no volver se rinde con error en vez de reintentar
+/// para siempre: un `fsync` que no vuelve cuelga al proceso que lo pidió.
 #[test]
 fn un_vaciado_que_no_deja_de_fallar_se_rinde_con_error() {
     let (hw, disks) = con_disco(64);
     let antes = hw.commands();
     hw.faults(Faults {
-        tfes_commands: u32::MAX,
+        hang_commands: u32::MAX,
         ..Default::default()
     });
 

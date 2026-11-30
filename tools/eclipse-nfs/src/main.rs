@@ -107,7 +107,7 @@ fn answer(export: &mut Export<Transport>, window: &Window, msg: &mut Msg, read_o
             .set_attr(path, (msg.a >> 32) as u32, msg.a as u32, msg.b)
             .map(|()| (0, 0)),
         OP_STAT => export.stat(path, data).map(record),
-        OP_SYNC => export.commit().map(|()| (0, 0)),
+        OP_SYNC => export.sync().map(|()| (0, 0)),
         OP_LIST => export.list(path, msg.a, data).map(|(count, used, next)| {
             msg.a = next;
             (count, used)

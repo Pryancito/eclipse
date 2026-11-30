@@ -504,20 +504,27 @@ fn commit_sends_the_range_and_zero_means_to_the_end() {
 }
 
 #[test]
-fn a_commit_whose_verifier_changed_means_the_writes_are_gone() {
-    // The whole point of the verifier, and the one failure a filesystem must
-    // never have: reporting `fsync` success over data that no longer exists.
-    let wrote = [0x11u8; 8];
+fn a_commit_reply_carries_the_verifier_the_server_sent() {
+    // The verifier is the whole point of COMMIT (RFC 1813 section 3.3.21):
+    // one that differs from the WRITEs' means the server restarted and the
+    // unstable data is gone. This test only pins that the decoder hands
+    // over the eight bytes the server sent, untouched, in both wcc arms.
+    // The comparison itself is the caller's, and is tested where it is
+    // made: `NfsSession::write_all` between its chunks
+    // (`a_server_that_restarted_between_two_unstable_chunks_...`), and the
+    // eclipse-nfs export's `commit` against its writes. An earlier version
+    // of this test asserted `assert_ne!` between two constants it had
+    // chosen itself, which no client code could make fail.
     let mut enc = XdrEncoder::new();
     enc.u32(0);
     put_wcc(&mut enc);
     enc.opaque_fixed(&[0x22u8; 8]);
-    let committed = decode_commit(&enc.into_bytes()).unwrap().unwrap();
-    assert_ne!(
-        committed.verf, wrote,
-        "a different verifier means the server restarted"
+    assert_eq!(
+        decode_commit(&enc.into_bytes()).unwrap().unwrap().verf,
+        [0x22u8; 8]
     );
 
+    let wrote = [0x11u8; 8];
     let mut same = XdrEncoder::new();
     same.u32(0);
     put_wcc_absent(&mut same);

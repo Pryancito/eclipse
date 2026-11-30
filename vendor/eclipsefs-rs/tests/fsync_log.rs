@@ -456,6 +456,9 @@ fn a_large_file_fsyncs_through_the_log() {
 enum Event {
     Write(u64, Vec<u8>),
     Sync,
+    /// A flush the device acknowledged without doing (only the control
+    /// test puts these in a log).
+    DroppedSync,
 }
 
 /// Device that applies writes and remembers them.
@@ -675,10 +678,22 @@ fn crash_at_every_point_of_a_long_fsync_workload() {
     crash_everywhere(2024, 600, false);
 }
 
-#[test]
-fn crash_loses_an_arbitrary_part_of_the_writes_since_the_last_flush() {
-    let run = workload(5, 120, false);
-    let mut x = 99u64;
+/// Power cut with a volatile write cache: every write before the last
+/// `Sync` is on the platter, and an arbitrary subset of the later ones
+/// (in any order) made it too.
+///
+/// The floor of each file is its newest `fsync` that RETURNED before the
+/// cut, whether or not a `Sync` came after it in the log. fsync(2): "the
+/// call blocks until the device reports that the transfer has completed",
+/// which on a drive with a write cache means a FLUSH CACHE after the
+/// record, inside the call. An earlier version of this test took the floor
+/// only from fsyncs before the last `Sync`, so an fsync that wrote its
+/// record and returned with no flush was left out of the floor and the
+/// older version it should have replaced was accepted: the one test here
+/// that models a write cache excused exactly the bug it exists for.
+/// [`a_crash_test_without_the_fsync_flush_fails`] is the control.
+fn crash_with_a_write_cache(run: &Run, seed: u64) {
+    let mut x = seed;
     let mut image = run.base.clone();
     let mut pending: Vec<&Event> = Vec::new();
     for (i, ev) in run.log.iter().enumerate() {
@@ -688,9 +703,10 @@ fn crash_loses_an_arbitrary_part_of_the_writes_since_the_last_flush() {
                     apply(&mut image, p);
                 }
             }
+            Event::DroppedSync => {}
             w => pending.push(w),
         }
-        if i + 1 >= run.start && i % 7 == 0 {
+        if i + 1 >= run.start {
             // Some of the writes since the last flush made it, in any
             // order.
             let mut img = image.clone();
@@ -699,43 +715,55 @@ fn crash_loses_an_arbitrary_part_of_the_writes_since_the_last_flush() {
                     apply(&mut img, p);
                 }
             }
-            let last_sync = run.log[..=i]
-                .iter()
-                .rposition(|e| matches!(e, Event::Sync))
-                .map_or(0, |p| p + 1);
-            verify_with_floor(&run, img, last_sync, i + 1);
+            verify(run, img, i + 1);
         }
     }
 }
 
-/// [`verify`] when only the events up to `synced` surely reached the disk
-/// and those up to `cut` may have.
-fn verify_with_floor(run: &Run, image: Vec<u8>, synced: usize, cut: usize) {
-    let disk = MemDisk::new(0);
-    disk.resize(image.len());
-    disk.write_at(0, &image).unwrap();
-    let mut fs = EclipseFS::mount(disk, false)
-        .unwrap_or_else(|e| panic!("mount after {} events: {:?}", cut, e));
-    fs.check()
-        .unwrap_or_else(|e| panic!("check after {} events: {:?}", cut, e));
-    let root = fs.root_ino();
-    for (n, (&f, versions)) in run.versions.iter().enumerate() {
-        let ino = fs.lookup(root, &format!("f{}", n)).unwrap();
-        let got = read_all(&mut fs, ino);
-        let floor = run.durable[&f]
-            .iter()
-            .filter(|(at, _)| *at <= synced)
-            .map(|&(_, i)| i)
-            .max()
-            .unwrap_or(0);
-        let ok = versions
-            .iter()
-            .enumerate()
-            .skip(floor)
-            .take_while(|(i, (at, _))| *i == floor || *at <= cut)
-            .any(|(_, (_, v))| *v == got);
-        assert!(ok, "file f{} after {} events: not a valid version", n, cut);
+#[test]
+fn crash_loses_an_arbitrary_part_of_the_writes_since_the_last_flush() {
+    crash_with_a_write_cache(&workload(5, 120, false), 99);
+}
+
+#[test]
+fn crash_loses_another_arbitrary_part_of_the_writes_since_the_last_flush() {
+    crash_with_a_write_cache(&workload(31, 120, false), 7);
+}
+
+#[test]
+fn crash_loses_an_arbitrary_part_of_the_writes_with_timed_commits() {
+    crash_with_a_write_cache(&workload(12, 120, true), 3);
+}
+
+/// The control for [`crash_with_a_write_cache`]: the same workload, with
+/// the flush that ends each `fsync` taken out of the log (the device
+/// acknowledged it and kept the record in its cache). The test must see
+/// that, or it cannot see a missing flush in the filesystem either.
+#[test]
+fn a_crash_test_without_the_fsync_flush_fails() {
+    let mut run = workload(5, 120, false);
+    let ends: Vec<usize> = run
+        .durable
+        .values()
+        .flat_map(|d| d.iter().map(|&(at, _)| at))
+        .filter(|&at| at > run.start)
+        .collect();
+    let mut dropped = 0;
+    for at in ends {
+        if matches!(run.log[at - 1], Event::Sync) {
+            run.log[at - 1] = Event::DroppedSync;
+            dropped += 1;
+        }
     }
+    assert!(dropped > 0, "no fsync in the workload ends with a flush");
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crash_with_a_write_cache(&run, 99)
+    }));
+    assert!(
+        caught.is_err(),
+        "{} fsyncs lost their flush and no crash image showed it",
+        dropped
+    );
 }
 
 #[test]

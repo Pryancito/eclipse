@@ -63,9 +63,10 @@ fn a_legacy_capability_with_room_for_its_register_does_get_written() {
     bar.set(0x38, 0x0000_0001);
     bar.set(size, 0xa5a5_a5a5);
     bar.mmio().expect("una BAR valida").perform_bios_handoff();
+    // Los tres RW1C de 31:29 escritos, y nada mas: el registro leia 0.
     assert_eq!(
         bar.get(0x3c),
-        0xffff_0000,
+        0xe000_0000,
         "USBLEGCTLSTS no se ha escrito estando dentro de la BAR"
     );
     assert_eq!(bar.get(size), 0xa5a5_a5a5, "y aun asi se ha salido");

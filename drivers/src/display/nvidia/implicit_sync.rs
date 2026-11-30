@@ -321,6 +321,10 @@ mod tests {
 
     #[test]
     fn the_hatch_is_on_by_default() {
+        // Under the lock every test that flips `ENABLED` takes: read
+        // without it, this failed whenever it ran inside another test's
+        // window with the hatch off (CI's `--test-threads=1` hid it).
+        let _g = crate::test_globals::LOCK.lock();
         assert!(enabled());
     }
 

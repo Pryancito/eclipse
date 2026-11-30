@@ -66,6 +66,11 @@ use super::rpc::{AuthUnix, Credential, RpcError, RpcRejection};
 use super::source::{machine_name, NfsOptions, MAX_TRANSFER_SIZE};
 use super::xdr::XdrError;
 
+/// How many times [`NfsSession::write_all`] sends its data again because
+/// the server restarted under it (its write verifier changed) before it
+/// gives up with `EIO`.
+pub const WRITE_RESTARTS: u32 = 3;
+
 /// How many times `NFS3ERR_JUKEBOX` is retried before it is reported.
 ///
 /// Linux retries it with a growing delay and no limit while the mount is
@@ -501,6 +506,19 @@ impl<T: RpcTransport> NfsSession<T> {
     /// take the weakest answer and not the last one. The write verifier of
     /// the last chunk comes with it, for that `COMMIT` to compare against.
     ///
+    /// That verifier stands for EVERY chunk only because a change of it
+    /// between chunks is not let through. RFC 1813 section 3.3.7: the
+    /// server changes `writeverf3` when it restarts, and an `UNSTABLE`
+    /// write it answered before the restart may be gone with its memory.
+    /// So when a chunk comes back under a new verifier after an earlier
+    /// chunk came back `UNSTABLE`, the earlier data is sent again, from
+    /// the start, as a Linux client re-sends the pages of a request whose
+    /// verifier no longer matches (`nfs_writeback_result`,
+    /// `nfs_write_verifier_cmp`). A chunk that came back `FILE_SYNC` was on
+    /// the server's disk before the restart and is not at risk. A server
+    /// that restarts again and again under one call is answered `EIO`
+    /// after [`WRITE_RESTARTS`] tries rather than written to forever.
+    ///
     /// The offset advances by what the **server** took, not by what was sent:
     /// a short write is flow control, and a caller that assumed the whole
     /// chunk landed would leave a hole in the file and never know.
@@ -515,6 +533,9 @@ impl<T: RpcTransport> NfsSession<T> {
         let mut done = 0usize;
         let mut weakest = StableHow::FileSync;
         let mut verf = [0u8; nfs3_write::VERF_SIZE];
+        // Whether a chunk sent so far is only in the server's memory.
+        let mut at_risk = false;
+        let mut restarts = 0;
         while done < data.len() {
             let at = offset.checked_add(done as u64).ok_or(Errno::EFBIG)?;
             let reply = self.write_once(fh, at, &data[done..], stable)?;
@@ -524,8 +545,21 @@ impl<T: RpcTransport> NfsSession<T> {
                 // would send the same bytes to the same answer.
                 return Err(Errno::EIO);
             }
+            if at_risk && reply.verf != verf {
+                // Restarted since an UNSTABLE chunk: that chunk is gone.
+                restarts += 1;
+                if restarts > WRITE_RESTARTS {
+                    return Err(Errno::EIO);
+                }
+                done = 0;
+                weakest = StableHow::FileSync;
+                at_risk = false;
+                verf = reply.verf;
+                continue;
+            }
             done += n;
             weakest = weakest_of(weakest, reply.committed);
+            at_risk |= reply.committed.needs_commit();
             verf = reply.verf;
         }
         Ok((weakest, verf))

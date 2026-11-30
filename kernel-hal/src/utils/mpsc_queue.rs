@@ -78,11 +78,21 @@ fn note_spin() {}
 #[cfg(test)]
 fn note_spin() {
     SPINS.with(|c| c.set(c.get() + 1));
+    ON_SPIN.with(|h| {
+        if let Some(f) = h.borrow_mut().as_mut() {
+            f();
+        }
+    });
 }
 
 #[cfg(test)]
 std::thread_local! {
     static SPINS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    /// Run on every turn of this thread's spin, after it is counted: what
+    /// lets a test end the wait on an exact turn, instead of guessing how
+    /// many turns a sleeping peer is worth.
+    static ON_SPIN: core::cell::RefCell<Option<std::boxed::Box<dyn FnMut()>>> =
+        const { core::cell::RefCell::new(None) };
 }
 
 /// Turns this thread has spun in [`MpscQueue::commit_entry`].
@@ -351,14 +361,48 @@ mod tests {
         assert_eq!(pumps_on_this_thread(), before);
     }
 
+    /// Drains during one `commit_entry` that waits behind a peer which
+    /// commits on exactly the waiter's `turns`-th turn.
+    fn pumps_when_the_peer_commits_on_turn(turns: usize) -> (usize, usize) {
+        let buf = Box::leak(Box::new([0u32; 8]));
+        let q = Arc::new(MpscQueue::new(buf));
+        let a = q.alloc_entry().unwrap();
+        let b = q.alloc_entry().unwrap();
+        let peer = q.clone();
+        let mut seen = 0;
+        ON_SPIN.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                seen += 1;
+                if seen == turns {
+                    // Slot `a` is next, so this commit does not spin.
+                    assert!(peer.commit_entry(a));
+                }
+            }))
+        });
+        let (pumps, spins) = (pumps_on_this_thread(), spins_on_this_thread());
+        assert!(q.commit_entry(b));
+        ON_SPIN.with(|h| *h.borrow_mut() = None);
+        assert_eq!(q.ptail(), 2);
+        (
+            pumps_on_this_thread() - pumps,
+            spins_on_this_thread() - spins,
+        )
+    }
+
     #[test]
     fn the_first_drain_comes_due_a_whole_interval_in() {
         // The counter is bumped before the test, so turn 512 is the first
         // drain and not turn 0 -- a cadence that fired on the first turn
-        // would put the drain on the path of every uncontended commit, which
-        // is the one this must stay off.
-        assert!(PUMP_SPIN_INTERVAL.is_multiple_of(PUMP_SPIN_INTERVAL));
-        assert!(!1u32.is_multiple_of(PUMP_SPIN_INTERVAL));
+        // would put the drain on the path of every briefly contended
+        // commit, which is the one this must stay off. An earlier version
+        // of this test asserted `512.is_multiple_of(512)` and called no
+        // code; this one waits in the real loop for an exact number of
+        // turns.
+        assert_eq!(pumps_when_the_peer_commits_on_turn(1), (0, 1));
+        let n = PUMP_SPIN_INTERVAL as usize;
+        assert_eq!(pumps_when_the_peer_commits_on_turn(n - 1), (0, n - 1));
+        assert_eq!(pumps_when_the_peer_commits_on_turn(n), (1, n));
+        assert_eq!(pumps_when_the_peer_commits_on_turn(2 * n), (2, 2 * n));
     }
 
     #[test]

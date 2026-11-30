@@ -874,6 +874,9 @@ mod dev_adapter_tests {
         log: Mutex<Vec<(usize, usize, bool)>>,
         hiccups: AtomicUsize,
         too_big: AtomicUsize,
+        /// How many of the next flushes fail, and how many were asked for.
+        failing_syncs: AtomicUsize,
+        syncs: AtomicUsize,
     }
 
     impl FakeDisk {
@@ -890,6 +893,8 @@ mod dev_adapter_tests {
                 log: Mutex::new(Vec::new()),
                 hiccups: AtomicUsize::new(0),
                 too_big: AtomicUsize::new(usize::MAX),
+                failing_syncs: AtomicUsize::new(0),
+                syncs: AtomicUsize::new(0),
             })
         }
         /// Fail the next `n` transfers whatever their size.
@@ -965,7 +970,14 @@ mod dev_adapter_tests {
             Ok(buf.len())
         }
         fn sync(&self) -> DevResult<()> {
-            Ok(())
+            self.syncs.fetch_add(1, Ordering::Relaxed);
+            match self.failing_syncs.load(Ordering::Relaxed) {
+                0 => Ok(()),
+                n => {
+                    self.failing_syncs.store(n - 1, Ordering::Relaxed);
+                    Err(DevError)
+                }
+            }
         }
     }
 
@@ -1234,6 +1246,29 @@ mod dev_adapter_tests {
         let (_disk, adapter) = disk_and_adapter();
         assert_eq!(adapter.size(), 1024 * 1024);
         adapter.sync().unwrap();
+    }
+
+    #[test]
+    /// A flush the driver failed reaches btrfs as `Io`, at once, and is not
+    /// asked again here. Unlike a data transfer, a FLUSH is not idempotent
+    /// once it failed: the drive may already have dropped what was in its
+    /// cache, and a second FLUSH that succeeds flushes only what is left.
+    /// Linux reports it as EIO to `fsync` (`blkdev_issue_flush`, and libata
+    /// retries only a flush the link lost, `ata_eh_maybe_retry_flush`). The
+    /// driver below is the one that tells those apart (AHCI `flush_cache`);
+    /// a retry here would undo that and turn a lost write into success.
+    /// This replaces `vendor/btrfs-rs/tests/flaky_io.rs`'s retry tests,
+    /// which retried with a wrapper of their own.
+    fn a_failed_flush_is_io_and_is_not_retried_here() {
+        let (disk, adapter) = disk_and_adapter();
+        disk.failing_syncs.store(1, Ordering::Relaxed);
+        assert_eq!(adapter.sync(), Err(BtrfsError::Io));
+        assert_eq!(disk.syncs.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            eclipsefs::BlockDevice::sync(&adapter),
+            Ok(()),
+            "the next flush is a new one"
+        );
     }
 }
 

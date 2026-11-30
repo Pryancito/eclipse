@@ -390,6 +390,63 @@ fn a_write_verifier_from_the_last_chunk_comes_back_for_the_commit_to_compare() {
     assert_eq!(verf, [9u8; 8]);
 }
 
+#[test]
+fn a_server_that_restarted_between_two_unstable_chunks_is_sent_all_of_it_again() {
+    // RFC 1813 section 3.3.7: the write verifier changes when the server
+    // restarts, and an UNSTABLE write answered before the restart may be
+    // gone. The first chunk came back under verifier 1, the second under
+    // 2: the first chunk is in no cache any more. Returning verifier 2 for
+    // the whole call would let a COMMIT under 2 succeed over a file that
+    // lacks its first 1024 bytes.
+    let mut server = Server::new();
+    server.answer(write_ok_with(1024, 0, [1u8; 8]));
+    server.answer(write_ok_with(500, 0, [2u8; 8]));
+    server.answer(write_ok_with(1024, 0, [2u8; 8]));
+    server.answer(write_ok_with(500, 0, [2u8; 8]));
+    let mut s = session(server);
+    let data = vec![7u8; 1524];
+    let (how, verf) = s
+        .write_all(&a_handle(), 0, &data, StableHow::Unstable)
+        .unwrap();
+    assert_eq!(how, StableHow::Unstable);
+    assert_eq!(verf, [2u8; 8]);
+    let srv = s.transport();
+    assert_eq!(srv.calls.len(), 4, "the lost chunk was not sent again");
+    assert_eq!(write_args(srv, 2).0, 0);
+    assert_eq!(write_args(srv, 3).0, 1024);
+}
+
+#[test]
+fn a_restart_after_a_chunk_that_was_already_on_disk_costs_nothing() {
+    // A FILE_SYNC chunk is on the server's disk: a restart after it loses
+    // nothing, and sending it again would be wasted.
+    let mut server = Server::new();
+    server.answer(write_ok_with(1024, 2, [1u8; 8]));
+    server.answer(write_ok_with(500, 0, [2u8; 8]));
+    let mut s = session(server);
+    let data = vec![7u8; 1524];
+    let (_, verf) = s
+        .write_all(&a_handle(), 0, &data, StableHow::Unstable)
+        .unwrap();
+    assert_eq!(verf, [2u8; 8]);
+    assert_eq!(s.transport().calls.len(), 2);
+}
+
+#[test]
+fn a_server_that_keeps_restarting_under_a_write_is_an_error_and_not_a_loop() {
+    let mut server = Server::new();
+    for n in 0..64u8 {
+        server.answer(write_ok_with(1024, 0, [n; 8]));
+    }
+    let mut s = session(server);
+    let data = vec![7u8; 2048];
+    assert_eq!(
+        s.write_all(&a_handle(), 0, &data, StableHow::Unstable),
+        Err(Errno::EIO)
+    );
+    assert!(s.transport().calls.len() < 64);
+}
+
 // ------------------------------------------------------------ read-only
 
 #[test]

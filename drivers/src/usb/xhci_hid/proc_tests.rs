@@ -378,7 +378,9 @@ fn las_clases_de_usb_se_nombran_y_las_que_no_estan_salen_con_interrogacion() {
         (0x0e, "video"),
         (0x0f, "salud"),
         (0x10, "audio-video"),
-        (0x11, "pantalla"),
+        // Billboard Device (USB-IF), no «pantalla», que no es ninguna clase.
+        (0x11, "billboard"),
+        (0x12, "puente-usb-c"),
         (0xdc, "diagnostico"),
         (0xe0, "inalambrico"),
         (0xef, "varios"),

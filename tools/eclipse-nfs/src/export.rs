@@ -16,19 +16,22 @@
 //!   link already on the server makes it again.
 //! - Writes are `UNSTABLE`, as Linux's are, and committed when the kernel
 //!   asks for a sync and a second after the last write
-//!   ([`Export::commit`]).
+//!   ([`Export::commit`]). The write verifier of each file is kept and
+//!   compared with the one its `COMMIT` comes back with: a server that
+//!   restarted in between has lost what it held, and this process does not
+//!   keep the data to send again, so that is `EIO` ([`Export::sync`]).
 //! - Every call is made as root (`AUTH_UNIX` uid 0), as the kernel's own
 //!   NFS makes them: the kernel checks the permissions it was given, and an
 //!   export that squashes root answers with what `nobody` may do.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use fatserve::wire::LIST_END;
 use nfs3::client::RpcTransport;
 use nfs3::errno::Errno;
 use nfs3::mount3::FileHandle;
 use nfs3::nfs3::{Fattr3, Ftype3};
-use nfs3::nfs3_write::{CreateHow, NodeKind, SetAttr, SetTime, StableHow};
+use nfs3::nfs3_write::{CreateHow, NodeKind, SetAttr, SetTime, StableHow, WriteVerf};
 use nfs3::session::NfsSession;
 use nfs3::Timespec;
 
@@ -159,8 +162,14 @@ pub struct Export<T: RpcTransport> {
     /// Symbolic links made and not on the server yet: their target so far
     /// and their permissions.
     held: HashMap<String, (Vec<u8>, u32)>,
-    /// Files written `UNSTABLE` since the last commit.
-    written: HashSet<FileHandle>,
+    /// Files written `UNSTABLE` since the last commit, with the write
+    /// verifier their writes came back with; `None` once two of their
+    /// writes came back with different ones (the server restarted between
+    /// them, and the first is gone).
+    written: HashMap<FileHandle, Option<WriteVerf>>,
+    /// Unstable writes were lost to a server restart and no `OP_SYNC` has
+    /// been told yet.
+    lost: bool,
     read_only: bool,
 }
 
@@ -174,7 +183,8 @@ impl<T: RpcTransport> Export<T> {
             handles,
             listing: None,
             held: HashMap::new(),
-            written: HashSet::new(),
+            written: HashMap::new(),
+            lost: false,
             read_only,
         }
     }
@@ -406,11 +416,7 @@ impl<T: RpcTransport> Export<T> {
                     v.session
                         .write_all(fh, offset, data, StableHow::Unstable)
                         .map_err(errno)
-                        .map(|(how, _)| {
-                            if how != StableHow::FileSync {
-                                v.written.insert(fh.clone());
-                            }
-                        })
+                        .map(|(how, verf)| v.wrote(fh, how, verf))
                 })?;
                 Ok(data.len())
             }
@@ -591,23 +597,66 @@ impl<T: RpcTransport> Export<T> {
         !self.written.is_empty()
     }
 
+    /// A write to `fh` came back `how` durable under `verf`.
+    ///
+    /// RFC 1813 section 3.3.7: the verifier changes when the server
+    /// restarts. A write of a file that already has unstable writes
+    /// pending, answered under another verifier, means those are gone,
+    /// whatever this one's own `how` is.
+    fn wrote(&mut self, fh: &FileHandle, how: StableHow, verf: WriteVerf) {
+        match self.written.get_mut(fh) {
+            Some(kept) => {
+                if *kept != Some(verf) {
+                    *kept = None;
+                }
+            }
+            None if how.needs_commit() => {
+                self.written.insert(fh.clone(), Some(verf));
+            }
+            None => {}
+        }
+    }
+
     /// `COMMIT` of every file written since the last: what the server holds
-    /// in memory goes to its disk. `OP_SYNC`, and a second after a write.
+    /// in memory goes to its disk. A second after a write, and through
+    /// [`sync`](Self::sync) when the kernel asks for one.
+    ///
+    /// RFC 1813 section 3.3.21: a `COMMIT` that comes back with a verifier
+    /// other than the one the writes came back with means the server
+    /// restarted and the writes are gone; a Linux client sends them again
+    /// from its page cache (`nfs_commit_release_pages`). This process keeps
+    /// no copy of what it wrote, so it cannot, and the one honest answer is
+    /// `EIO`: reporting success here would be `fsync` returning 0 over data
+    /// that no longer exists. The loss is kept until a [`sync`](Self::sync)
+    /// reports it, so the timer's commit does not swallow it.
     pub fn commit(&mut self) -> Answer<()> {
-        let written: Vec<FileHandle> = self.written.drain().collect();
+        let written: Vec<(FileHandle, Option<WriteVerf>)> = self.written.drain().collect();
         let mut failed = Ok(());
-        for fh in written {
+        for (fh, verf) in written {
             match self.session.commit(&fh, 0, 0) {
-                Ok(_) => {}
+                Ok(reply) if Some(reply.verf) == verf => {}
+                Ok(_) => self.lost = true,
                 // Gone meanwhile: nothing of it to keep.
                 Err(Errno::ESTALE) => {}
                 Err(e) => {
-                    self.written.insert(fh);
+                    self.written.insert(fh, verf);
                     failed = Err(errno(e));
                 }
             }
         }
+        if self.lost {
+            return Err(libc::EIO);
+        }
         failed
+    }
+
+    /// `OP_SYNC`: [`commit`](Self::commit), and the loss it reports is
+    /// told once, as Linux reports a writeback error to the next `fsync`
+    /// and not to every one after it.
+    pub fn sync(&mut self) -> Answer<()> {
+        let done = self.commit();
+        self.lost = false;
+        done
     }
 }
 

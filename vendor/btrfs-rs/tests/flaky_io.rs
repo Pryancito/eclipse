@@ -4,16 +4,27 @@
 //!
 //! The other suites (`large_files.rs`) prove the btrfs *logic* is correct on a
 //! perfect device: a 200+ MiB file writes back byte-for-byte and passes
-//! `btrfs check`. So the EIO seen only on real hardware is NOT a filesystem
-//! logic bug — it is a *transient* device fault (an AHCI task-file error on a
-//! command or, most often, on the FLUSH CACHE issued by `fsync`) that a perfect
-//! test device never produces.
+//! `btrfs check`. The EIO seen only on real hardware came from the device: a
+//! failed command or a failed FLUSH CACHE under `fsync`.
 //!
-//! This bench reproduces that exact failure mode with a device that injects a
-//! single transient error, and demonstrates that retrying the operation at the
-//! device layer — which is what the kernel fix does (AHCI `flush_cache` and
-//! `rw_block` now retry, and the `DevAdapter` retries/​shrinks) — turns the hard
-//! EIO back into success.
+//! What this file pins is the filesystem's half: a device error, on a data
+//! write or on the flush, reaches the caller as `Error::Io` and is never
+//! swallowed. Whether an error is worth retrying is the device layer's call,
+//! and it is tested there, against the real code:
+//!
+//! - `linux-object/src/fs/btrfs_mount.rs` `dev_adapter_tests`: a failed
+//!   transfer is retried in place and shrunk; a failed flush is `Io` at once
+//!   and not retried.
+//! - `drivers/src/ata/ahci/engine_tests.rs`: a FLUSH CACHE the link lost is
+//!   retried; one the drive failed (TFES) is EIO, as Linux's
+//!   `ata_eh_maybe_retry_flush` reports it, because the drive may already
+//!   have dropped the cached sector.
+//!
+//! An earlier version had two more tests here, `device_retry_survives_*`,
+//! which put a retry wrapper written in this file under btrfs and found it
+//! worked. No production code was in them, so they passed whatever the
+//! kernel did; and the flush one blessed "retry a failed flush, then report
+//! success", which is how a lost write becomes an `fsync` that returned 0.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -68,9 +79,10 @@ impl BlockDevice for MemDev {
 // ---------------------------------------------------------------------------
 // Fault injector. Wraps a backing device and fails the Nth `sync` (and/or the
 // Nth `write`) exactly *once* — a transient hiccup, like a real SATA controller
-// raising a task-file error that a port reset clears. The data still reaches the
-// backing store; only the completion is reported as failed, matching how the
-// FLUSH/command actually behaves on the wire.
+// raising an error. The data still reaches the backing store and only the
+// completion is reported as failed: what is measured is that the error is not
+// swallowed, not what the device kept (after a failed FLUSH a real drive may
+// have kept nothing, which is why nobody above it may call it a success).
 // ---------------------------------------------------------------------------
 struct Flaky {
     inner: Arc<dyn BlockDevice>,
@@ -126,59 +138,6 @@ impl BlockDevice for Flaky {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Device-layer retry wrapper — models the kernel fix. The AHCI driver now
-// retries a FLUSH CACHE / data command after a port reset, and the kernel's
-// `DevAdapter` retries (and shrinks) a failed transfer. Re-issuing the same
-// idempotent operation a few times absorbs a single transient fault.
-// ---------------------------------------------------------------------------
-struct Retry {
-    inner: Arc<dyn BlockDevice>,
-    tries: u32,
-}
-
-impl Retry {
-    fn new(inner: Arc<dyn BlockDevice>, tries: u32) -> Arc<Self> {
-        Arc::new(Self { inner, tries })
-    }
-}
-
-impl BlockDevice for Retry {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        let mut last = Err(Error::Io);
-        for _ in 0..self.tries {
-            last = self.inner.read_at(offset, buf);
-            if last.is_ok() {
-                return Ok(());
-            }
-        }
-        last
-    }
-    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
-        let mut last = Err(Error::Io);
-        for _ in 0..self.tries {
-            last = self.inner.write_at(offset, buf);
-            if last.is_ok() {
-                return Ok(());
-            }
-        }
-        last
-    }
-    fn sync(&self) -> Result<()> {
-        let mut last = Err(Error::Io);
-        for _ in 0..self.tries {
-            last = self.inner.sync();
-            if last.is_ok() {
-                return Ok(());
-            }
-        }
-        last
-    }
-    fn size(&self) -> u64 {
-        self.inner.size()
-    }
-}
-
 fn opts() -> mkfs::MkfsOptions {
     let mut seed = 0x51ed_c0ffee_u64 ^ 0xa5a5_a5a5;
     let mut uuid = || {
@@ -222,8 +181,9 @@ fn extract_and_sync(fs: &mut Btrfs, file_size: u64) -> Result<()> {
     fs.sync()
 }
 
-/// REPRODUCE: a single transient FLUSH failure during the final fsync surfaces
-/// as a hard `Error::Io` — i.e. `apk` prints "failed to extract …: I/O error".
+/// A single FLUSH failure during the final fsync surfaces as `Error::Io`: the
+/// fsync must not report success over a flush the device failed (fsync(2):
+/// EIO).
 #[test]
 fn transient_flush_failure_reproduces_eio() {
     let mem = MemDev::new(512 * 1024 * 1024);
@@ -241,34 +201,9 @@ fn transient_flush_failure_reproduces_eio() {
     assert_eq!(flaky.injected(), 1, "exactly one fault should have fired");
 }
 
-/// FIX: the same transient FLUSH fault, but the device layer retries (as the
-/// AHCI driver now does). The fsync succeeds and the data is intact — the EIO
-/// is gone.
-#[test]
-fn device_retry_survives_transient_flush() {
-    let mem = MemDev::new(512 * 1024 * 1024);
-    mkfs::format(&*mem, &opts()).unwrap();
-    let flaky = Flaky::new(mem, /*fail_sync_on=*/ 1, /*fail_write_on=*/ 0);
-    let retry: Arc<dyn BlockDevice> = Retry::new(flaky.clone(), 4);
-    let mut fs = Btrfs::mount(retry, false).unwrap();
-
-    extract_and_sync(&mut fs, 48 * 1024 * 1024)
-        .expect("device-layer retry should absorb the transient flush fault");
-    assert_eq!(
-        flaky.injected(),
-        1,
-        "the fault still fired once (then retried)"
-    );
-
-    // Data is intact after the retried flush.
-    let root = fs.root_ino();
-    let file = fs.lookup(root, "libLLVM.so").unwrap();
-    let st = fs.stat(file).unwrap();
-    assert_eq!(st.size, 48 * 1024 * 1024);
-}
-
-/// REPRODUCE: a single transient *write/metadata* command fault mid-extraction
-/// also surfaces as EIO without a retry.
+/// A single *write/metadata* command fault mid-extraction also surfaces as
+/// EIO: the filesystem does not retry on its own, that is the device
+/// layer's call.
 #[test]
 fn transient_write_failure_reproduces_eio() {
     let mem = MemDev::new(512 * 1024 * 1024);
@@ -284,19 +219,5 @@ fn transient_write_failure_reproduces_eio() {
         matches!(res, Err(Error::Io)),
         "expected the transient write fault to surface as EIO, got {res:?}"
     );
-    assert_eq!(flaky.injected(), 1);
-}
-
-/// FIX: the same transient write fault, retried at the device layer, completes.
-#[test]
-fn device_retry_survives_transient_write() {
-    let mem = MemDev::new(512 * 1024 * 1024);
-    mkfs::format(&*mem, &opts()).unwrap();
-    let flaky = Flaky::new(mem, 0, 1000);
-    let retry: Arc<dyn BlockDevice> = Retry::new(flaky.clone(), 4);
-    let mut fs = Btrfs::mount(retry, false).unwrap();
-
-    extract_and_sync(&mut fs, 64 * 1024 * 1024)
-        .expect("device-layer retry should absorb the transient write fault");
     assert_eq!(flaky.injected(), 1);
 }
