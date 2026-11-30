@@ -176,13 +176,21 @@ const SYNC_FILE_RANGE_WAIT_AFTER: usize = 4;
 /// wholesale reports success for work nobody asked for in a way nobody can
 /// see. An empty flag word is legal and means "do nothing", which is why the
 /// answer is a bool and not just `Ok(())`.
-fn sync_file_range_writes_back(flags: usize) -> LxResult<bool> {
+fn sync_file_range_writes_back(flags: u32) -> LxResult<bool> {
+    let flags = flags as usize;
     if flags & !(SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER)
         != 0
     {
         return Err(LxError::EINVAL);
     }
     Ok(flags != 0)
+}
+
+/// `sync_file_range`'s flag word out of its register: an `unsigned int`
+/// (`SYSCALL_DEFINE4(..., unsigned int flags)`), so the `__se_sys` wrapper
+/// keeps the low 32 bits and drops the rest before anything is checked.
+fn sync_file_range_flags(register: usize) -> u32 {
+    register as u32
 }
 
 /// What an EclipseFS ioctl needs from the calling process: its descriptors,
@@ -1794,7 +1802,7 @@ impl Syscall<'_> {
         // kind of file. They used to come first, which is the pre-5.2 order.
         let proc = self.linux_process();
         proc.get_file_like(fd)?;
-        let writes_back = sync_file_range_writes_back(flags)?;
+        let writes_back = sync_file_range_writes_back(sync_file_range_flags(flags))?;
         // The range after the flags. Both are `loff_t`, so a negative offset
         // or length, or an end past `LLONG_MAX`, is EINVAL; read as `u64`
         // they were accepted and the whole file synced.

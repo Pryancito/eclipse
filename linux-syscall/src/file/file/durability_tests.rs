@@ -342,6 +342,9 @@ fn sync_file_range_writes_back_only_when_it_is_asked_to() {
             let fd = FileDesc::from(fd);
 
             assert_eq!(sys.sys_sync_file_range(fd, 0, 0, 0), Ok(0));
+            // `unsigned int flags`: the high half of the register is not
+            // part of the word, so this is a flag word of zero too.
+            assert_eq!(sys.sys_sync_file_range(fd, 0, 0, 1 << 63), Ok(0));
             assert_eq!(
                 tally.counts(),
                 (0, 0, 0),
