@@ -1264,15 +1264,38 @@ impl Process {
         self.job.clone()
     }
 
-    /// Add a handle to the process
-    pub fn add_handle(&self, handle: Handle) -> HandleValue {
-        self.inner.lock().add_handle(handle)
+    /// Add a handle to the process.
+    ///
+    /// `BAD_STATE` once the process has exited, and the handle is closed.
+    /// [`exit`](Self::exit) takes the table out exactly once, while the
+    /// process's other threads may still be running towards their kill; a
+    /// handle one of them installed after that stayed in a table nobody would
+    /// ever empty again, and keeping its object alive for as long as the
+    /// process object lived. A handle to one of the process's own threads
+    /// made that a cycle -- thread to process to table to thread -- that
+    /// nothing broke. The status is read under the same hold of `inner` that
+    /// `exit` sets it and takes the table under, so no handle slips between.
+    pub fn add_handle(&self, handle: Handle) -> ZxResult<HandleValue> {
+        let mut inner = self.inner.lock();
+        if inner.has_exited() {
+            // Closed with the lock let go: see `remove_handles`.
+            drop(inner);
+            drop(handle);
+            return Err(ZxError::BAD_STATE);
+        }
+        Ok(inner.add_handle(handle))
     }
 
-    /// Add all handles to the process
-    pub fn add_handles(&self, handles: Vec<Handle>) -> Vec<HandleValue> {
+    /// Add all handles to the process, or none of them: `BAD_STATE`, and
+    /// every one closed, once it has exited (see [`add_handle`](Self::add_handle)).
+    pub fn add_handles(&self, handles: Vec<Handle>) -> ZxResult<Vec<HandleValue>> {
         let mut inner = self.inner.lock();
-        handles.into_iter().map(|h| inner.add_handle(h)).collect()
+        if inner.has_exited() {
+            drop(inner);
+            drop(handles);
+            return Err(ZxError::BAD_STATE);
+        }
+        Ok(handles.into_iter().map(|h| inner.add_handle(h)).collect())
     }
 
     /// Remove a handle from the process
@@ -1404,6 +1427,9 @@ impl Process {
             Some((h, _)) => h.clone(),
             None => return Err(ZxError::BAD_HANDLE),
         };
+        // No exit check needed: `exit` takes the table under this lock in the
+        // same hold that sets the status, so after it there is no source to
+        // duplicate and this is `BAD_HANDLE` above.
         handle.rights = operation(handle.rights)?;
         let new_handle_value = inner.add_handle(handle);
         Ok(new_handle_value)
@@ -1885,6 +1911,12 @@ impl ProcessInner {
         SweepVerdict::Entries(dropped)
     }
 
+    /// Whether the process has exited, which is when its table stops taking
+    /// handles: see [`Process::add_handle`].
+    fn has_exited(&self) -> bool {
+        matches!(self.status, Status::Exited(_))
+    }
+
     /// Add a handle to the process
     fn add_handle(&mut self, handle: Handle) -> HandleValue {
         // A handle value is a 30-bit id shifted up two, with the low bits
@@ -2069,13 +2101,16 @@ mod tests {
 
         let root_job = Job::root();
         let proc = Process::create(&root_job, "proc").expect("failed to create process");
-        let victim = proc.add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT));
+        let victim = proc
+            .add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT))
+            .unwrap();
         let probe = Arc::new(DropProbe {
             base: KObjectBase::default(),
             proc: Arc::downgrade(&proc),
             also_close: victim,
         });
-        proc.add_handle(Handle::new(probe, Rights::DEFAULT_EVENT));
+        proc.add_handle(Handle::new(probe, Rights::DEFAULT_EVENT))
+            .unwrap();
 
         let (done, finished) = mpsc::channel();
         let worker = std::thread::spawn(move || {
@@ -2088,6 +2123,58 @@ mod tests {
         worker.join().unwrap();
         // The `Drop` ran, and the whole table is gone either way.
         assert_eq!(proc.remove_handle(victim).err(), Some(ZxError::BAD_HANDLE));
+    }
+
+    /// A handle installed after `exit` took the table used to stay there for
+    /// good: the table is taken once, and a thread of the process that had
+    /// not yet been killed could still put one in. Nothing emptied it again,
+    /// and a handle to one of the process's own threads made a cycle --
+    /// thread, process, table, thread -- that kept all of them alive. Now the
+    /// table refuses it with `BAD_STATE` and closes it, with the lock let go
+    /// (the probe's `Drop` comes back to this table, and hung under it).
+    #[test]
+    fn an_exited_process_takes_no_more_handles() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root_job = Job::root();
+        let proc = Process::create(&root_job, "proc").expect("failed to create process");
+        let kept = proc
+            .add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT))
+            .unwrap();
+        proc.exit(0);
+
+        let one = Event::new();
+        let (two, three) = (Event::new(), Event::new());
+        let (gone, gone_too) = (Arc::downgrade(&one), Arc::downgrade(&two));
+        let probe = Arc::new(DropProbe {
+            base: KObjectBase::default(),
+            proc: Arc::downgrade(&proc),
+            also_close: kept,
+        });
+        let (done, finished) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let answers = (
+                proc.add_handle(Handle::new(one, Rights::DEFAULT_EVENT)),
+                proc.add_handles(vec![
+                    Handle::new(two, Rights::DEFAULT_EVENT),
+                    Handle::new(three, Rights::DEFAULT_EVENT),
+                ]),
+                proc.add_handle(Handle::new(probe, Rights::DEFAULT_EVENT)),
+            );
+            let _ = done.send((proc, answers));
+        });
+        let (proc, (one, both, probe)) = finished
+            .recv_timeout(Duration::from_secs(300))
+            .expect("closing a refused handle whose Drop comes back to the table wedged");
+        worker.join().unwrap();
+        assert_eq!(one, Err(ZxError::BAD_STATE));
+        assert_eq!(both, Err(ZxError::BAD_STATE));
+        assert_eq!(probe, Err(ZxError::BAD_STATE));
+        // Closed, not parked somewhere: nothing holds the objects any more.
+        assert!(gone.upgrade().is_none());
+        assert!(gone_too.upgrade().is_none());
+        assert!(proc.inner.lock().handles.is_empty());
     }
 
     /// A process exiting on one CPU while one of its threads terminates on
@@ -2140,8 +2227,12 @@ mod tests {
     fn a_value_that_names_nothing_does_not_leave_the_rest_installed() {
         let root_job = Job::root();
         let proc = Process::create(&root_job, "proc").expect("failed to create process");
-        let first = proc.add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT));
-        let last = proc.add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT));
+        let first = proc
+            .add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT))
+            .unwrap();
+        let last = proc
+            .add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT))
+            .unwrap();
         let missing = first.max(last).saturating_add(1);
 
         assert_eq!(
@@ -2174,13 +2265,17 @@ mod tests {
 
         let root_job = Job::root();
         let proc = Process::create(&root_job, "proc").expect("failed to create process");
-        let victim = proc.add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT));
+        let victim = proc
+            .add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT))
+            .unwrap();
         let probe = Arc::new(DropProbe {
             base: KObjectBase::default(),
             proc: Arc::downgrade(&proc),
             also_close: victim,
         });
-        let probe_value = proc.add_handle(Handle::new(probe, Rights::DEFAULT_EVENT));
+        let probe_value = proc
+            .add_handle(Handle::new(probe, Rights::DEFAULT_EVENT))
+            .unwrap();
         let missing = probe_value.max(victim).saturating_add(1);
 
         let (done, finished) = mpsc::channel();
@@ -2214,10 +2309,14 @@ mod tests {
     fn a_handle_value_never_lands_on_one_still_in_use() {
         let proc = Process::create(&Job::root(), "proc").unwrap();
         let first = Event::new();
-        let first_value = proc.add_handle(Handle::new(first.clone(), Rights::DEFAULT_EVENT));
+        let first_value = proc
+            .add_handle(Handle::new(first.clone(), Rights::DEFAULT_EVENT))
+            .unwrap();
         assert_eq!(first_value, 3);
         proc.inner.lock().max_handle_id = HANDLE_ID_MASK;
-        let last_value = proc.add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT));
+        let last_value = proc
+            .add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT))
+            .unwrap();
         assert_eq!(last_value, u32::MAX, "the last id before the wrap");
         assert_eq!(
             proc.inner.lock().max_handle_id,
@@ -2225,7 +2324,9 @@ mod tests {
             "the id counter stays within its 30 bits"
         );
         let wrapped = Event::new();
-        let wrapped_value = proc.add_handle(Handle::new(wrapped.clone(), Rights::DEFAULT_EVENT));
+        let wrapped_value = proc
+            .add_handle(Handle::new(wrapped.clone(), Rights::DEFAULT_EVENT))
+            .unwrap();
         assert_eq!(wrapped_value, 7, "value 3 is taken, so the wrap skips it");
         assert!(Arc::ptr_eq(
             &proc.get_object::<Event>(first_value).unwrap(),
@@ -2237,7 +2338,8 @@ mod tests {
         ));
         proc.remove_handle(first_value).unwrap();
         assert_eq!(
-            proc.add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT)),
+            proc.add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT))
+                .unwrap(),
             11,
             "a freed value is not reused until the counter comes round again"
         );
@@ -2249,7 +2351,7 @@ mod tests {
         let proc = Process::create(&root_job, "proc").expect("failed to create process");
         let handle = Handle::new(proc.clone(), Rights::DEFAULT_PROCESS);
 
-        let handle_value = proc.add_handle(handle);
+        let handle_value = proc.add_handle(handle).unwrap();
         let _info = proc.get_handle_info(handle_value).unwrap();
 
         // getting object should success
@@ -2290,7 +2392,7 @@ mod tests {
         let handle1 = Handle::new(proc.clone(), Rights::DEFAULT_PROCESS);
         let handle2 = Handle::new(proc.clone(), Rights::DEFAULT_PROCESS);
 
-        let handle_values = proc.add_handles(vec![handle1, handle2]);
+        let handle_values = proc.add_handles(vec![handle1, handle2]).unwrap();
         let object1: Arc<Process> = proc
             .get_object_with_rights(handle_values[0], Rights::DEFAULT_PROCESS)
             .expect("failed to get object");
@@ -2321,7 +2423,9 @@ mod tests {
         let proc = Process::create(&root_job, "proc").expect("failed to create process");
         let channel = crate::ipc::Channel::create().0;
 
-        let value = proc.add_handle(Handle::new(channel.clone(), Rights::DEFAULT_CHANNEL));
+        let value = proc
+            .add_handle(Handle::new(channel.clone(), Rights::DEFAULT_CHANNEL))
+            .unwrap();
         let mut token = channel.on_handle_lost().unwrap();
         assert_eq!(
             token.try_recv(),
@@ -2337,13 +2441,15 @@ mod tests {
             "a handle on its way into a message has not been lost yet"
         );
 
-        let delivered = proc.add_handle(handle);
+        let delivered = proc.add_handle(handle).unwrap();
         assert_ne!(delivered, value, "a different handle value");
         assert_eq!(token.try_recv(), Ok(Some(())), "that is the re-home");
 
         // And the close still counts, for a handle that was never moved.
         let other = crate::ipc::Channel::create().0;
-        let value = proc.add_handle(Handle::new(other.clone(), Rights::DEFAULT_CHANNEL));
+        let value = proc
+            .add_handle(Handle::new(other.clone(), Rights::DEFAULT_CHANNEL))
+            .unwrap();
         let mut token = other.on_handle_lost().unwrap();
         proc.remove_handle(value).unwrap();
         assert_eq!(token.try_recv(), Ok(Some(())));
@@ -2364,7 +2470,7 @@ mod tests {
 
         // duplicate handle with the same rights.
         let rights = Rights::DUPLICATE;
-        let handle_value = proc.add_handle(Handle::new(proc.clone(), rights));
+        let handle_value = proc.add_handle(Handle::new(proc.clone(), rights)).unwrap();
         let new_handle_value = proc
             .dup_handle_operating_rights(handle_value, |old_rights| Ok(old_rights))
             .unwrap();
@@ -2380,7 +2486,9 @@ mod tests {
         );
 
         // duplicate handle which does not have `Rights::DUPLICATE` should fail.
-        let handle_value = proc.add_handle(Handle::new(proc.clone(), Rights::empty()));
+        let handle_value = proc
+            .add_handle(Handle::new(proc.clone(), Rights::empty()))
+            .unwrap();
         assert_eq!(
             proc.dup_handle_operating_rights(handle_value, |handle_rights| {
                 if !handle_rights.contains(Rights::DUPLICATE) {
@@ -2524,7 +2632,9 @@ mod tests {
     fn a_handle_one_right_short_opens_nothing() {
         let root_job = Job::root();
         let proc = Process::create(&root_job, "proc").expect("failed to create process");
-        let handle = proc.add_handle(Handle::new(Event::new(), Rights::READ | Rights::INSPECT));
+        let handle = proc
+            .add_handle(Handle::new(Event::new(), Rights::READ | Rights::INSPECT))
+            .unwrap();
 
         assert!(proc
             .get_dyn_object_with_rights(handle, Rights::READ | Rights::INSPECT)
@@ -2550,7 +2660,9 @@ mod tests {
     fn a_duplicate_carries_the_rights_it_was_given_and_not_the_ones_it_came_from() {
         let root_job = Job::root();
         let proc = Process::create(&root_job, "proc").expect("failed to create process");
-        let original = proc.add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT));
+        let original = proc
+            .add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT))
+            .unwrap();
 
         let reduced = proc
             .dup_handle_operating_rights(original, |_| Ok(Rights::TRANSFER | Rights::INSPECT))
@@ -2589,7 +2701,9 @@ mod tests {
     fn naming_the_wrong_kind_of_object_is_not_naming_nothing() {
         let root_job = Job::root();
         let proc = Process::create(&root_job, "proc").expect("failed to create process");
-        let event = proc.add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT));
+        let event = proc
+            .add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT))
+            .unwrap();
 
         assert_eq!(
             proc.get_object::<Process>(event).err(),
@@ -2632,12 +2746,14 @@ mod tests {
         let proc = Process::create(&root_job, "proc").expect("failed to create process");
 
         let objects: Vec<Arc<Event>> = (0..3).map(|_| Event::new()).collect();
-        let values = proc.add_handles(
-            objects
-                .iter()
-                .map(|o| Handle::new(o.clone(), Rights::DEFAULT_EVENT))
-                .collect(),
-        );
+        let values = proc
+            .add_handles(
+                objects
+                    .iter()
+                    .map(|o| Handle::new(o.clone(), Rights::DEFAULT_EVENT))
+                    .collect(),
+            )
+            .unwrap();
 
         assert_eq!(values.len(), 3);
         for (value, object) in values.iter().zip(objects.iter()) {
@@ -3245,7 +3361,9 @@ mod ext_and_lifecycle_tests {
     #[test]
     fn closing_a_handle_fires_the_cancel_token_taken_from_it() {
         let proc = proc();
-        let value = proc.add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT));
+        let value = proc
+            .add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT))
+            .unwrap();
         let mut token = proc.get_cancel_token(value).unwrap();
         assert_eq!(token.try_recv(), Ok(None), "nothing has happened yet");
 
@@ -3265,7 +3383,9 @@ mod ext_and_lifecycle_tests {
     #[test]
     fn finished_waits_do_not_pile_up_on_their_handle() {
         let proc = proc();
-        let value = proc.add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT));
+        let value = proc
+            .add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT))
+            .unwrap();
         for _ in 0..10_000 {
             drop(proc.get_cancel_token(value).unwrap());
         }
@@ -3284,7 +3404,9 @@ mod ext_and_lifecycle_tests {
     #[test]
     fn live_waits_do_not_make_every_new_token_a_sweep() {
         let proc = proc();
-        let value = proc.add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT));
+        let value = proc
+            .add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT))
+            .unwrap();
         let live: Vec<_> = (0..4095)
             .map(|_| proc.get_cancel_token(value).unwrap())
             .collect();
@@ -3307,7 +3429,9 @@ mod ext_and_lifecycle_tests {
     #[test]
     fn a_live_wait_survives_the_sweep_and_is_still_cancelled() {
         let proc = proc();
-        let value = proc.add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT));
+        let value = proc
+            .add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT))
+            .unwrap();
         let mut live = proc.get_cancel_token(value).unwrap();
         for _ in 0..10_000 {
             drop(proc.get_cancel_token(value).unwrap());
@@ -3331,7 +3455,9 @@ mod ext_and_lifecycle_tests {
     fn a_handle_in_transit_keeps_its_wait_until_it_arrives_or_dies() {
         let writer = proc();
         let reader = proc();
-        let value = writer.add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT));
+        let value = writer
+            .add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT))
+            .unwrap();
         let mut token = writer.get_cancel_token(value).unwrap();
         let in_transit = writer.remove_handle(value).unwrap();
         assert_eq!(
@@ -3340,10 +3466,12 @@ mod ext_and_lifecycle_tests {
             "written into a channel: still waiting"
         );
 
-        reader.add_handle(in_transit);
+        reader.add_handle(in_transit).unwrap();
         assert_eq!(token.try_recv(), Ok(Some(())), "read out: the wait is over");
 
-        let value = writer.add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT));
+        let value = writer
+            .add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT))
+            .unwrap();
         let mut token = writer.get_cancel_token(value).unwrap();
         let in_transit = writer.remove_handle(value).unwrap();
         assert_eq!(token.try_recv(), Ok(None));
@@ -3363,7 +3491,9 @@ mod ext_and_lifecycle_tests {
     #[test]
     fn a_cancel_token_for_a_value_that_names_nothing_is_a_bad_handle() {
         let proc = proc();
-        let value = proc.add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT));
+        let value = proc
+            .add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT))
+            .unwrap();
         assert_eq!(
             proc.get_cancel_token(value + 4).err(),
             Some(ZxError::BAD_HANDLE)
@@ -3383,9 +3513,13 @@ mod ext_and_lifecycle_tests {
         let counted = Event::new();
         let other = Event::new();
         assert_eq!(proc.count_handles_to(counted.id()), 0);
-        proc.add_handle(Handle::new(counted.clone(), Rights::DEFAULT_EVENT));
-        proc.add_handle(Handle::new(other, Rights::DEFAULT_EVENT));
-        let second = proc.add_handle(Handle::new(counted.clone(), Rights::DEFAULT_EVENT));
+        proc.add_handle(Handle::new(counted.clone(), Rights::DEFAULT_EVENT))
+            .unwrap();
+        proc.add_handle(Handle::new(other, Rights::DEFAULT_EVENT))
+            .unwrap();
+        let second = proc
+            .add_handle(Handle::new(counted.clone(), Rights::DEFAULT_EVENT))
+            .unwrap();
 
         assert_eq!(proc.count_handles_to(counted.id()), 2);
 

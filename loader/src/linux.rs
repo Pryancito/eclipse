@@ -1077,16 +1077,16 @@ fn eclipse_gateway_call(proc: &Arc<Process>, num: u32, args: &[usize; 6]) -> isi
                 holder.duplicate()
             };
             match handle {
-                Ok(handle) => {
-                    let value = proc.add_handle(handle);
-                    match out.write(value) {
+                Ok(handle) => match proc.add_handle(handle) {
+                    Ok(value) => match out.write(value) {
                         Ok(()) => 0,
                         Err(_) => {
                             let _ = proc.remove_handle(value);
                             status(ZxError::INVALID_ARGS)
                         }
-                    }
-                }
+                    },
+                    Err(e) => status(e),
+                },
                 Err(e) => status(e),
             }
         }

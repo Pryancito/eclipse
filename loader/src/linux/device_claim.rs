@@ -679,14 +679,29 @@ pub(super) fn claim_device(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
         device: device.clone(),
         isolated,
     };
-    let regs: HandleValue = regs.map_or(0, |regs| {
-        proc.add_handle(Handle::new(regs, Rights::DEFAULT_VMO))
-    });
-    let bti = proc.add_handle(Handle::new(held.bti.clone(), Rights::DEFAULT_BTI));
-    let interrupt: Option<HandleValue> = held
-        .interrupt
-        .clone()
-        .map(|irq| proc.add_handle(Handle::new(irq, Rights::DEFAULT_INTERRUPT)));
+    // A claimant that has exited takes no handle (`BAD_STATE`): nobody will
+    // drive the device, so it goes back for the next to ask. Any handle put
+    // in before the exit went out with the table `exit` took.
+    let installed = (|| -> ZxResult<_> {
+        let regs: HandleValue = match regs {
+            Some(regs) => proc.add_handle(Handle::new(regs, Rights::DEFAULT_VMO))?,
+            None => 0,
+        };
+        let bti = proc.add_handle(Handle::new(held.bti.clone(), Rights::DEFAULT_BTI))?;
+        let interrupt: Option<HandleValue> = held
+            .interrupt
+            .clone()
+            .map(|irq| proc.add_handle(Handle::new(irq, Rights::DEFAULT_INTERRUPT)))
+            .transpose()?;
+        Ok((regs, bti, interrupt))
+    })();
+    let (regs, bti, interrupt) = match installed {
+        Ok(values) => values,
+        Err(e) => {
+            held.take_back();
+            return Err(e);
+        }
+    };
     let pair = |lo: u32, hi: u32| lo as u64 | (hi as u64) << 32;
     let (transport, extra) = match device.transport {
         Transport::VirtioMmio => (ECLIPSE_TRANSPORT_VIRTIO_MMIO, [0; 3]),

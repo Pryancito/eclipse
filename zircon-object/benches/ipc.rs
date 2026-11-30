@@ -164,10 +164,12 @@ fn handle_add_remove(b: &mut Bencher) {
     let proc = Process::create(&Job::root(), "bench").unwrap();
     let event: Arc<dyn KernelObject> = Event::new();
     b.iter(|| {
-        let value = test::black_box(&proc).add_handle(Handle::new(
-            test::black_box(&event).clone(),
-            Rights::DEFAULT_EVENT,
-        ));
+        let value = test::black_box(&proc)
+            .add_handle(Handle::new(
+                test::black_box(&event).clone(),
+                Rights::DEFAULT_EVENT,
+            ))
+            .unwrap();
         test::black_box(proc.remove_handle(value).unwrap())
     });
 }
@@ -175,7 +177,9 @@ fn handle_add_remove(b: &mut Bencher) {
 #[bench]
 fn handle_lookup(b: &mut Bencher) {
     let proc = Process::create(&Job::root(), "bench").unwrap();
-    let value = proc.add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT));
+    let value = proc
+        .add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT))
+        .unwrap();
     b.iter(|| {
         test::black_box(&proc)
             .get_dyn_object_with_rights(test::black_box(value), Rights::WAIT)

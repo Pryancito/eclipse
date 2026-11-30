@@ -95,8 +95,8 @@ pub(super) fn display_lend(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
         let _ = fire.trigger(kernel_hal::timer::timer_now().as_nanos() as i64);
     })));
     let handles = [
-        proc.add_handle(Handle::new(l.memory.clone(), Rights::DEFAULT_VMO)),
-        proc.add_handle(Handle::new(irq, Rights::DEFAULT_INTERRUPT)),
+        proc.add_handle(Handle::new(l.memory.clone(), Rights::DEFAULT_VMO))?,
+        proc.add_handle(Handle::new(irq, Rights::DEFAULT_INTERRUPT))?,
     ];
     let display = l.display.clone();
     drop(lent);

@@ -633,7 +633,7 @@ fn write_received_handles(
     // them, so they are built first and filled in with the values after.
     let infos: Option<Vec<HandleInfo>> =
         is_etc.then(|| handles.iter().map(Handle::get_handle_info).collect());
-    let values = proc.add_handles(handles);
+    let values = proc.add_handles(handles)?;
     crate::user_memory::hand_out_handles(
         &values,
         |values| {

@@ -113,7 +113,7 @@ fn pci_fn(proc: &Arc<Process>, args: &[usize; 6]) -> Result<usize, ZxError> {
             } else {
                 CachePolicy::UncachedDevice
             })?;
-            Ok(proc.add_handle(Handle::new(vmo, Rights::DEFAULT_VMO)) as usize)
+            Ok(proc.add_handle(Handle::new(vmo, Rights::DEFAULT_VMO))? as usize)
         }
         OP_CONFIG_READ => {
             place

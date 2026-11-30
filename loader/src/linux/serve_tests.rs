@@ -16,13 +16,14 @@ use zircon_object::vm::{VmObject, PAGE_SIZE};
 /// kept by the test.
 fn a_fifo(proc: &Arc<Process>, elem: usize, rights: Rights) -> (u32, Arc<Fifo>) {
     let (ours, theirs) = Fifo::create(16, elem);
-    (proc.add_handle(Handle::new(ours, rights)), theirs)
+    (proc.add_handle(Handle::new(ours, rights)).unwrap(), theirs)
 }
 
 /// A window of `bytes` in `proc`'s table.
 fn a_vmo(proc: &Arc<Process>, bytes: usize) -> u32 {
     let vmo = VmObject::new_paged(bytes.div_ceil(PAGE_SIZE));
     proc.add_handle(Handle::new(vmo, Rights::DEFAULT_VMO))
+        .unwrap()
 }
 
 fn gone(proc: &Arc<Process>, handles: &[u32]) -> bool {

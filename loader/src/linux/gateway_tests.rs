@@ -59,7 +59,7 @@ pub(super) fn zx(e: ZxError) -> isize {
 /// other end, kept by the test.
 pub(super) fn a_channel(proc: &Arc<Process>, rights: Rights) -> (u32, Arc<Channel>) {
     let (ours, theirs) = Channel::create();
-    (proc.add_handle(Handle::new(ours, rights)), theirs)
+    (proc.add_handle(Handle::new(ours, rights)).unwrap(), theirs)
 }
 
 pub(super) fn ptr<T>(x: &mut T) -> usize {
@@ -533,7 +533,9 @@ fn the_client_of_a_redirect_is_the_one_whose_channel_peer_the_server_holds() {
     let (_, free) = kept_and_redirectable();
     let mut mask = mask_of(&[free]);
     let (client_end, server_end) = Channel::create();
-    let value = client.add_handle(Handle::new(client_end, Rights::DEFAULT_CHANNEL));
+    let value = client
+        .add_handle(Handle::new(client_end, Rights::DEFAULT_CHANNEL))
+        .unwrap();
     assert_eq!(
         call(
             &client,
@@ -542,9 +544,13 @@ fn the_client_of_a_redirect_is_the_one_whose_channel_peer_the_server_holds() {
         ),
         0
     );
-    let served = server.add_handle(Handle::new(server_end.clone(), Rights::DEFAULT_CHANNEL));
+    let served = server
+        .add_handle(Handle::new(server_end.clone(), Rights::DEFAULT_CHANNEL))
+        .unwrap();
     // The server's handle needs READ and WRITE.
-    let weak = server.add_handle(Handle::new(server_end, Rights::READ));
+    let weak = server
+        .add_handle(Handle::new(server_end, Rights::READ))
+        .unwrap();
     let mut buf = [0u8; 8];
     assert_eq!(
         call(
