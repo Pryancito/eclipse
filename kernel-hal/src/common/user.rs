@@ -801,17 +801,10 @@ pub const IOVEC32_SIZE: usize = 8;
 
 impl<P: Policy> UserInPtr<IoVec<P>> {
     pub fn read_iovecs(&self, count: usize) -> Result<IoVecs<P>> {
-        // Linux's `iovec_from_user`: the count is checked first (`EINVAL`
-        // even for a null array), and an empty list is never read, so
-        // `readv(fd, NULL, 0)` is 0, not `EFAULT`.
-        Self::checked_count(count)?;
-        if count == 0 {
-            return Ok(IoVecs { vec: Vec::new() });
-        }
         if self.0.is_null() {
             return Err(Error::InvalidPointer);
         }
-        let vec = self.read_array(count)?;
+        let vec = Self::checked_count(count).and_then(|()| self.read_array(count))?;
         Self::validate(vec)
     }
 
@@ -847,13 +840,10 @@ impl<P: Policy> UserInPtr<IoVec<P>> {
     /// then the transfer happens: a program that passes `(size_t)-1` by
     /// mistake gets bytes moved where Linux would have told it no.
     pub fn read_iovecs32(&self, count: usize) -> Result<IoVecs<P>> {
-        Self::checked_count(count)?;
-        if count == 0 {
-            return Ok(IoVecs { vec: Vec::new() });
-        }
         if self.0.is_null() {
             return Err(Error::InvalidPointer);
         }
+        Self::checked_count(count)?;
         let raw: UserInPtr<u8> = UserInPtr::from(self.0 as usize);
         let bytes = raw.read_array(count * IOVEC32_SIZE)?;
         let mut vec = Vec::with_capacity(count);
@@ -885,13 +875,58 @@ impl<P: Policy> UserInPtr<IoVec<P>> {
         Ok(())
     }
 
-    /// Linux's checks on the lengths, shared by both widths so the 32-bit
-    /// path cannot be the one that forgets: a length that is negative as a
-    /// `ssize_t` is `EINVAL`, and the total is cut, not refused, at
-    /// `MAX_RW_COUNT` -- each entry past it shortened the way
-    /// `iovec_from_user` shortens `iov_len`, so the sum always fits.
-    fn validate(mut vec: Vec<IoVec<P>>) -> Result<IoVecs<P>> {
-        const MAX_RW_COUNT: usize = 0x7fff_f000;
+    /// The sum of the lengths must not overflow. Shared by both widths, so
+    /// the 32-bit path cannot be the one that forgets.
+    fn validate(vec: Vec<IoVec<P>>) -> Result<IoVecs<P>> {
+        let mut total_count = 0usize;
+        for io_vec in vec.iter() {
+            let (result, overflow) = total_count.overflowing_add(io_vec.len());
+            if overflow {
+                return Err(Error::InvalidLength);
+            }
+            total_count = result;
+        }
+        Ok(IoVecs { vec })
+    }
+}
+
+/// Linux's `MAX_RW_COUNT`: the most one `read`/`write`-shaped call moves.
+pub const MAX_RW_COUNT: usize = 0x7fff_f000;
+
+impl<P: Policy> UserInPtr<IoVec<P>> {
+    /// [`read_iovecs`](Self::read_iovecs) with Linux's rules, for `readv`,
+    /// `writev`, `sendmsg` and the rest (`iovec_from_user` /
+    /// `import_iovec`), which differ from Zircon's `zx_stream_*v`:
+    ///
+    /// - the count is checked first: more than `IOV_MAX` is `EINVAL` even
+    ///   for a null array;
+    /// - an empty list is never read, so `readv(fd, NULL, 0)` is 0, not
+    ///   `EFAULT`;
+    /// - a length negative as a `ssize_t` is `EINVAL`;
+    /// - a total past `MAX_RW_COUNT` is not refused: the entries past it are
+    ///   shortened (`iov_len` rewritten) so the sum is `MAX_RW_COUNT`.
+    pub fn read_iovecs_linux(&self, count: usize) -> Result<IoVecs<P>> {
+        Self::checked_count(count)?;
+        if count == 0 {
+            return Ok(IoVecs { vec: Vec::new() });
+        }
+        if self.0.is_null() {
+            return Err(Error::InvalidPointer);
+        }
+        Self::linux_limits(self.read_array(count)?)
+    }
+
+    /// [`read_iovecs_linux`](Self::read_iovecs_linux) for a 32-bit process
+    /// (`compat_import_iovec`).
+    pub fn read_iovecs32_linux(&self, count: usize) -> Result<IoVecs<P>> {
+        Self::checked_count(count)?;
+        if count == 0 {
+            return Ok(IoVecs { vec: Vec::new() });
+        }
+        Self::linux_limits(self.read_iovecs32(count)?.vec)
+    }
+
+    fn linux_limits(mut vec: Vec<IoVec<P>>) -> Result<IoVecs<P>> {
         if vec.iter().any(|v| v.len > isize::MAX as usize) {
             return Err(Error::InvalidLength);
         }
@@ -1516,14 +1551,11 @@ mod tests {
     #[test]
     fn read_iovecs_enforces_iov_max_and_a_non_overflowing_total() {
         init_handler();
-        // Linux's `iovec_from_user` returns before touching the array when
-        // the count is 0: `readv(fd, NULL, 0)` is 0. A null array with
-        // entries to read is EFAULT, and a count past IOV_MAX is EINVAL
-        // before the pointer is looked at.
-        let null = UserInPtr::<IoVecIn>::from(0);
-        assert_eq!(null.read_iovecs(0).unwrap().total_len(), 0);
-        assert_eq!(null.read_iovecs(1).err(), Some(Error::InvalidPointer));
-        assert_eq!(null.read_iovecs(1025).err(), Some(Error::InvalidLength));
+        // A null iov array is EFAULT-shaped, not an empty gather list.
+        assert_eq!(
+            UserInPtr::<IoVecIn>::from(0).read_iovecs(0).err(),
+            Some(Error::InvalidPointer)
+        );
         let one = [0u8; 1];
         let raw = vec![IoVecIn {
             ptr: UserPtr::from(one.as_ptr() as usize),
@@ -1532,8 +1564,8 @@ mod tests {
         let p = UserInPtr::<IoVecIn>::from(raw.as_ptr() as usize);
         // IOV_MAX is 1024; a larger count is refused before any allocation.
         assert_eq!(p.read_iovecs(1025).err(), Some(Error::InvalidLength));
-        // A length that is negative as a `ssize_t` is EINVAL on its own
-        // (`iovec_from_user`: `if (len < 0) return -EINVAL`).
+        // Two iovecs whose lengths sum past `usize` are refused too: the sum
+        // is what the caller sizes its kernel buffer with.
         let huge = vec![
             IoVecIn {
                 ptr: UserPtr::from(one.as_ptr() as usize),
@@ -1550,9 +1582,42 @@ mod tests {
                 .err(),
             Some(Error::InvalidLength)
         );
-        // Legal lengths whose sum passes MAX_RW_COUNT are not refused: Linux
-        // shortens them so the total is MAX_RW_COUNT, and the transfer is a
-        // short one.
+    }
+
+    /// Linux's `iovec_from_user`: the count is checked before the pointer,
+    /// an empty list is never read (`readv(fd, NULL, 0)` is 0), a length
+    /// negative as a `ssize_t` is EINVAL and a large total is shortened to
+    /// MAX_RW_COUNT, not refused. Zircon's `read_iovecs` keeps its own rules.
+    #[test]
+    fn the_linux_iovec_read_follows_iovec_from_user() {
+        init_handler();
+        let null = UserInPtr::<IoVecIn>::from(0);
+        assert_eq!(null.read_iovecs_linux(0).unwrap().total_len(), 0);
+        assert_eq!(null.read_iovecs32_linux(0).unwrap().total_len(), 0);
+        assert_eq!(null.read_iovecs_linux(1).err(), Some(Error::InvalidPointer));
+        assert_eq!(
+            null.read_iovecs32_linux(1).err(),
+            Some(Error::InvalidPointer)
+        );
+        assert_eq!(
+            null.read_iovecs_linux(1025).err(),
+            Some(Error::InvalidLength)
+        );
+        assert_eq!(
+            null.read_iovecs32_linux(1025).err(),
+            Some(Error::InvalidLength)
+        );
+        let one = [0u8; 1];
+        let negative = [IoVecIn {
+            ptr: UserPtr::from(one.as_ptr() as usize),
+            len: usize::MAX,
+        }];
+        assert_eq!(
+            UserInPtr::<IoVecIn>::from(negative.as_ptr() as usize)
+                .read_iovecs_linux(1)
+                .err(),
+            Some(Error::InvalidLength)
+        );
         let big: Vec<IoVecIn> = (0..3)
             .map(|_| IoVecIn {
                 ptr: UserPtr::from(one.as_ptr() as usize),
@@ -1560,11 +1625,17 @@ mod tests {
             })
             .collect();
         let vecs = UserInPtr::<IoVecIn>::from(big.as_ptr() as usize)
-            .read_iovecs(3)
+            .read_iovecs_linux(3)
             .unwrap();
-        assert_eq!(vecs.total_len(), 0x7fff_f000);
-        assert_eq!(vecs.vec[0].len(), 0x7fff_f000);
-        assert_eq!(vecs.vec[1].len(), 0);
+        assert_eq!(vecs.total_len(), MAX_RW_COUNT);
+        assert_eq!(vecs[0].len(), MAX_RW_COUNT);
+        assert_eq!(vecs[1].len(), 0);
+        let many = iovec32_bytes(&vec![(0x1000, i32::MAX as usize); 1024]);
+        let p = UserInPtr::<IoVecIn>::from(many.as_ptr() as usize);
+        assert_eq!(
+            p.read_iovecs32_linux(1024).unwrap().total_len(),
+            MAX_RW_COUNT
+        );
     }
 
     /// A 32-bit `struct iovec` array, eight bytes an entry.
@@ -1642,9 +1713,8 @@ mod tests {
         assert_eq!(wide.len(), 2);
         // base 0 with length 0 (64) sitting in its high half.
         assert_eq!(wide[0].addr(), 0x0000_0040_0804_8000);
-        // base 1 with length 1 in its high half, as a LENGTH: 277 GiB, cut
-        // to MAX_RW_COUNT as Linux cuts a total that large.
-        assert_eq!(wide[0].len(), 0x7fff_f000);
+        // base 1 with length 1 in its high half, as a LENGTH: 277 GiB.
+        assert_eq!(wide[0].len(), 0x0000_0040_bfff_f000);
         // Neither is anything the program named.
         for &(base, len) in &[(0x0804_8000usize, 64usize), (0xbfff_f000, 64)] {
             assert_ne!(wide[0].addr(), base);
@@ -1661,15 +1731,19 @@ mod tests {
         let bytes = iovec32_bytes(&[(0x1000, 1)]);
         let p = UserInPtr::<IoVecIn>::from(bytes.as_ptr() as usize);
         assert_eq!(p.read_iovecs32(1025).err(), Some(Error::InvalidLength));
-        let null = UserInPtr::<IoVecIn>::from(0);
-        assert_eq!(null.read_iovecs32(0).unwrap().total_len(), 0);
-        assert_eq!(null.read_iovecs32(1).err(), Some(Error::InvalidPointer));
-        // A huge but legal total is shortened to MAX_RW_COUNT, as
-        // `compat_import_iovec` does, the same as the native width.
+        assert_eq!(
+            UserInPtr::<IoVecIn>::from(0).read_iovecs32(0).err(),
+            Some(Error::InvalidPointer)
+        );
+        // The overflow check cannot be reached through four-byte lengths ---
+        // 1024 entries of at most `i32::MAX` sum to about 2 TiB, which fits a
+        // `usize` --- so what this half asserts is that a huge but legal
+        // total is accepted here and left for the caller to bound, exactly as
+        // the native width leaves it.
         let biggest = i32::MAX as usize;
         let many = iovec32_bytes(&vec![(0x1000, biggest); 1024]);
         let p = UserInPtr::<IoVecIn>::from(many.as_ptr() as usize);
-        assert_eq!(p.read_iovecs32(1024).unwrap().total_len(), 0x7fff_f000);
+        assert_eq!(p.read_iovecs32(1024).unwrap().total_len(), 1024 * biggest);
     }
 
     /// A length the unsigned wire field holds but the ABI does not: Linux
