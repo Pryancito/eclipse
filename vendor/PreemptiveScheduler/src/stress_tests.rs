@@ -119,6 +119,54 @@ impl OutFlags {
     }
 }
 
+/// How long a worker holds a slot it has checked out, in `spin_loop`s.
+///
+/// The double hand-out these tests look for can only be seen while the first
+/// holder is still inside its window: a window of one `spin_loop` is a few
+/// nanoseconds, against a `take_task` that costs a lock round-trip.
+const HOLD_SPINS: usize = 256;
+
+/// Every task's waker, by slot, as the last hand-out returned it: what an IRQ
+/// handler or a peer CPU holds and fires without asking anybody.
+///
+/// A double hand-out needs a wake *published on a slot that is checked out*:
+/// with every wake landing after `mark_borrowed(false)`, deleting the
+/// `& !borrowed` deferral from `reclaim_notified` leaves nothing to find. So
+/// the workers fire these from inside their own check-out window, at their own
+/// task (a wake during its poll, which an IRQ-driven future does every time)
+/// and at a random other one, which may be checked out to somebody else. A
+/// completed task's waker publishes nothing (`wake_here` reads `dropped`), so
+/// firing a stale one is harmless, as it is in the kernel.
+struct Wakers(Vec<Mutex<Option<Arc<WakerRef>>>>);
+
+impl Wakers {
+    fn new(n: usize) -> Self {
+        Self((0..n).map(|_| Mutex::new(None)).collect())
+    }
+
+    fn record(&self, slot: usize, waker: &Arc<WakerRef>) {
+        *self.0[slot].lock().unwrap() = Some(waker.clone());
+    }
+
+    fn fire(&self, slot: usize) {
+        let w = self.0[slot].lock().unwrap().clone();
+        if let Some(w) = w {
+            w.wake_by_ref();
+        }
+    }
+}
+
+/// Hold `slot` for a real window, publishing wakes into it while it is out.
+fn hold_and_wake(flags: &OutFlags, wakers: &Wakers, slot: usize, rng: &mut Rng) {
+    flags.check_out(slot);
+    wakers.fire(slot);
+    wakers.fire(rng.below(wakers.0.len()));
+    for _ in 0..HOLD_SPINS {
+        core::hint::spin_loop();
+    }
+    flags.check_in(slot);
+}
+
 // ── the waker page ───────────────────────────────────────────────────────────
 
 /// A lane swap hands a bit to exactly one taker, and a wake published *during*
@@ -377,13 +425,14 @@ fn a_task_is_never_checked_out_to_two_executors_at_once() {
     assert_eq!(tc.task_num(), TASKS);
     // Index the flags by slab key, which is what `unpack_key` hands back.
     let flags = StdArc::new(OutFlags::new(TASKS * 2));
+    let wakers = StdArc::new(Wakers::new(TASKS * 2));
     let retired = StdArc::new(AtomicUsize::new(0));
     let barrier = StdArc::new(Barrier::new(4));
     let mut handles = Vec::new();
 
     for t in 0..3 {
         let (tc, flags, retired) = (tc.clone(), flags.clone(), retired.clone());
-        let barrier = barrier.clone();
+        let (barrier, wakers) = (barrier.clone(), wakers.clone());
         handles.push(thread::spawn(move || {
             let mut rng = Rng::new(0x7a5c_0000 + t as u64);
             barrier.wait();
@@ -400,11 +449,8 @@ fn a_task_is_never_checked_out_to_two_executors_at_once() {
                 };
                 let (_, page_idx, subpage_idx) = unpack_key(key);
                 let slot = page_idx * 64 + subpage_idx;
-                flags.check_out(slot);
-                if rng.next() & 3 == 0 {
-                    core::hint::spin_loop();
-                }
-                flags.check_in(slot);
+                wakers.record(slot, &waker);
+                hold_and_wake(&flags, &wakers, slot, &mut rng);
                 // One poll in sixteen completes. On `Ready` the borrow bit is
                 // deliberately left SET and `dropped` published first; the
                 // cursor's dropped-entry reap is what frees the slot.
@@ -413,8 +459,9 @@ fn a_task_is_never_checked_out_to_two_executors_at_once() {
                     waker.drop_by_ref();
                 } else {
                     waker.mark_borrowed(false);
-                    // Pending with no new wake: the task waits for one. Put it
-                    // back so the queue keeps producing work for this test.
+                    // Pending. The wake fired inside the window is deferred to
+                    // this release; publish one more after it anyway, so the
+                    // queue keeps producing work for this test.
                     let (_, p, s) = unpack_key(key);
                     tc.get_mut_inner(crate::task_collection::DEFAULT_PRIORITY)
                         .pages[p]
@@ -541,10 +588,16 @@ fn stealing_across_four_collections_hands_each_task_out_once() {
             .map(|_| OutFlags::new(PER_CPU * 2))
             .collect::<Vec<_>>(),
     );
+    let wakers = StdArc::new(
+        (0..CPUS)
+            .map(|_| Wakers::new(PER_CPU * 2))
+            .collect::<Vec<_>>(),
+    );
     let barrier = StdArc::new(Barrier::new(CPUS + 1));
     let mut handles = Vec::new();
     for me in 0..CPUS {
         let (collections, flags, barrier) = (collections.clone(), flags.clone(), barrier.clone());
+        let wakers = wakers.clone();
         handles.push(thread::spawn(move || {
             let mut rng = Rng::new(0xc0ffee + me as u64);
             barrier.wait();
@@ -566,9 +619,8 @@ fn stealing_across_four_collections_hands_each_task_out_once() {
                 };
                 let (_, page_idx, subpage_idx) = unpack_key(key);
                 let slot = page_idx * 64 + subpage_idx;
-                flags[victim].check_out(slot);
-                core::hint::spin_loop();
-                flags[victim].check_in(slot);
+                wakers[victim].record(slot, &waker);
+                hold_and_wake(&flags[victim], &wakers[victim], slot, &mut rng);
                 waker.mark_borrowed(false);
                 let (_, p, s) = unpack_key(key);
                 collections[victim]
