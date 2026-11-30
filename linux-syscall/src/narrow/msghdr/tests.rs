@@ -226,7 +226,6 @@ const NONBLOCK: usize = 0o4000;
 /// The three bytes every one of these sends.
 const MSG: &[u8] = b"abc";
 
-
 /// A process of `abi` with four pages of its own at [`USER_AT`], mapped
 /// eagerly so the kernel's writes land on pages that are really there.
 fn a_process(pid: KoID, abi: Abi) -> Arc<Process> {
