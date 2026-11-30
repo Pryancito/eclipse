@@ -461,6 +461,67 @@ impl PciPlace {
     }
 }
 
+/// The command register, and its bus master and INTx disable bits; the
+/// status register's "has a capability list" bit, as a bit of the dword at
+/// [`PCI_COMMAND`]; the capability pointer; MSI's and MSI-X's capability
+/// ids and, in the dword at the capability, their enable bits (MSI-X's
+/// function mask too).
+const PCI_COMMAND: u16 = 0x04;
+const PCI_COMMAND_MASTER: u32 = 1 << 2;
+const PCI_COMMAND_INTX_DISABLE: u32 = 1 << 10;
+const PCI_STATUS_CAP_LIST: u32 = 1 << (16 + 4);
+const PCI_CAPABILITY_LIST: u16 = 0x34;
+const PCI_CAP_ID_MSI: u32 = 0x05;
+const PCI_CAP_ID_MSIX: u32 = 0x11;
+const PCI_MSI_ENABLE: u32 = 1 << 16;
+const PCI_MSIX_ENABLE: u32 = 1 << 31;
+const PCI_MSIX_MASKALL: u32 = 1 << 30;
+
+/// Take a PCI function off the bus as far as its configuration space can:
+/// bus mastering off (no DMA, and no MSI, which is a memory write), INTx
+/// disabled, MSI and MSI-X off (MSI-X with every vector masked as well).
+/// What a function its driver left running is put through when it could
+/// not be reset: whatever it was told to read or write, it no longer can.
+/// Its BARs and the rest stay as they were. `read32` and `write32` reach
+/// the dword at an offset. Whether bus mastering reads back off; `false`
+/// for a function that is gone (all ones), which nothing is written to.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+fn quiesce_function(read32: impl Fn(u16) -> u32, mut write32: impl FnMut(u16, u32)) -> bool {
+    let cmd = read32(PCI_COMMAND);
+    if cmd == u32::MAX {
+        return false;
+    }
+    // The status half is written zero: its bits are cleared by writing
+    // ones, and none is meant to be.
+    write32(
+        PCI_COMMAND,
+        (cmd & 0xffff & !PCI_COMMAND_MASTER) | PCI_COMMAND_INTX_DISABLE,
+    );
+    if cmd & PCI_STATUS_CAP_LIST != 0 {
+        let mut at = (read32(PCI_CAPABILITY_LIST) & 0xfc) as u16;
+        // Bounded: a list that loops (a broken or dying function) is
+        // walked no further than the 48 capabilities 256 bytes hold.
+        for _ in 0..48 {
+            if at < 0x40 {
+                break;
+            }
+            let dw = read32(at);
+            if dw == u32::MAX {
+                break;
+            }
+            // The id and the next pointer, in the low half, are read-only:
+            // the dword is written back with only the enable bits changed.
+            match dw & 0xff {
+                PCI_CAP_ID_MSI => write32(at, dw & !PCI_MSI_ENABLE),
+                PCI_CAP_ID_MSIX => write32(at, (dw & !PCI_MSIX_ENABLE) | PCI_MSIX_MASKALL),
+                _ => {}
+            }
+            at = ((dw >> 8) & 0xfc) as u16;
+        }
+    }
+    read32(PCI_COMMAND) & PCI_COMMAND_MASTER == 0
+}
+
 /// What a bus knows of a device it hands over beyond its window.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Wiring {
@@ -1048,8 +1109,13 @@ impl UserDevice {
                 unsafe {
                     cmd.write_volatile(cmd.read_volatile() & !(XHCI_CMD_RUN | XHCI_CMD_INTE));
                 }
-                let halted = (0..NVME_RESET_READS)
-                    .any(|_| unsafe { sts.read_volatile() } & XHCI_STS_HALTED != 0);
+                // A controller that is gone (surprise-removed, or fallen off
+                // the bus) reads all ones, halted bit included: that is no
+                // controller that stopped, and it is not taken for one.
+                let halted = (0..NVME_RESET_READS).any(|_| {
+                    let s = unsafe { sts.read_volatile() };
+                    s != u32::MAX && s & XHCI_STS_HALTED != 0
+                });
                 if halted {
                     // SAFETY: as above.
                     unsafe { cmd.write_volatile(XHCI_CMD_RESET) };
@@ -1206,6 +1272,38 @@ impl UserDevice {
                 .is_some_and(|end| end <= self.size);
         let port = self.paddr.checked_add(offset)?;
         (inside && port + width <= 0x1_0000).then_some(port as u16)
+    }
+
+    /// Stop a PCI function that could not be [reset](Self::reset) from
+    /// reaching memory or raising interrupts, through its configuration
+    /// space: bus mastering off, INTx, MSI and MSI-X disabled
+    /// ([`quiesce_function`]). A device that stays out of use after its
+    /// driver died keeps what it was given pinned, but whatever it still
+    /// does with it then stops at the bus. Whether bus mastering is off;
+    /// `false` for a device that is not PCI, or on a machine where the
+    /// kernel does not reach configuration space here.
+    pub fn quiesce_pci(&self) -> bool {
+        let Some(place) = self.pci_place() else {
+            return false;
+        };
+        #[cfg(target_arch = "x86_64")]
+        {
+            use crate::bus::pci::{PortOpsImpl, PCI_ACCESS};
+            let loc = place.loc();
+            let _one = CONFIG_ACCESS.lock();
+            // SAFETY: the configuration space of the function this device
+            // is, which nobody drives any more; what is written is decided
+            // by `quiesce_function`.
+            quiesce_function(
+                |at| unsafe { PCI_ACCESS.read32(&PortOpsImpl, loc, at) },
+                |at, v| unsafe { PCI_ACCESS.write32(&PortOpsImpl, loc, at, v) },
+            )
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = place.loc();
+            false
+        }
     }
 
     /// Hand the device back: the next [`claim`](Self::claim) gets it. For
@@ -2482,6 +2580,73 @@ mod tests {
         // One that never halts is not taken for stopped.
         window[op + 4] = 0;
         assert!(!ctrl.reset());
+        // Nor one that is gone: its status reads all ones, halted bit
+        // and all, and it is not told to reset either.
+        window[op..op + 4].copy_from_slice(&XHCI_CMD_RUN.to_le_bytes());
+        window[op + 4..op + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(!ctrl.reset());
+        assert_eq!(window[op..op + 4], 0u32.to_le_bytes(), "stopped, not reset");
+    }
+
+    /// A configuration space of 256 bytes, as dwords.
+    struct Config(core::cell::RefCell<[u32; 64]>);
+
+    impl Config {
+        fn read(&self, at: u16) -> u32 {
+            self.0.borrow()[at as usize / 4]
+        }
+        fn write(&self, at: u16, v: u32) {
+            self.0.borrow_mut()[at as usize / 4] = v;
+        }
+    }
+
+    /// A function that could not be reset is taken off the bus: no bus
+    /// mastering, INTx disabled, MSI and MSI-X off, and nothing else moved
+    /// -- its status bits (cleared by writing ones) included.
+    #[test]
+    fn a_function_that_could_not_be_reset_is_taken_off_the_bus() {
+        let cfg = Config(core::cell::RefCell::new([0; 64]));
+        // Memory and bus master on; status: capability list, and a master
+        // abort recorded (bit 13), which must survive.
+        cfg.write(PCI_COMMAND, 1 << (16 + 13) | PCI_STATUS_CAP_LIST | 0b110);
+        cfg.write(PCI_CAPABILITY_LIST, 0x50);
+        // Power management at 0x50, then MSI at 0x60 (enabled, four
+        // vectors), then MSI-X at 0x70 (enabled), the end.
+        cfg.write(0x50, 0x6000 | 0x01);
+        cfg.write(0x60, (1 << 16 | 2 << 20) | 0x7000 | PCI_CAP_ID_MSI);
+        cfg.write(0x70, (PCI_MSIX_ENABLE | 0x1f << 16) | PCI_CAP_ID_MSIX);
+        assert!(quiesce_function(|a| cfg.read(a), |a, v| cfg.write(a, v)));
+        assert_eq!(cfg.read(PCI_COMMAND), 0b010 | PCI_COMMAND_INTX_DISABLE);
+        assert_eq!(cfg.read(0x50), 0x6001, "not MSI: left alone");
+        assert_eq!(cfg.read(0x60), 2 << 20 | 0x7000 | PCI_CAP_ID_MSI);
+        assert_eq!(
+            cfg.read(0x70),
+            PCI_MSIX_MASKALL | 0x1f << 16 | PCI_CAP_ID_MSIX
+        );
+    }
+
+    /// A function that is gone reads all ones and is written nothing; a
+    /// capability list that loops is walked a bounded number of times.
+    #[test]
+    fn a_gone_function_is_left_and_a_looping_list_ends() {
+        let gone = Config(core::cell::RefCell::new([u32::MAX; 64]));
+        assert!(!quiesce_function(|a| gone.read(a), |a, v| gone.write(a, v)));
+        assert!(gone.0.borrow().iter().all(|&w| w == u32::MAX));
+
+        let looped = Config(core::cell::RefCell::new([0; 64]));
+        looped.write(PCI_COMMAND, PCI_STATUS_CAP_LIST | PCI_COMMAND_MASTER);
+        looped.write(PCI_CAPABILITY_LIST, 0x40);
+        looped.write(0x40, 0x4000 | PCI_CAP_ID_MSI | PCI_MSI_ENABLE);
+        let writes = core::cell::Cell::new(0);
+        assert!(quiesce_function(
+            |a| looped.read(a),
+            |a, v| {
+                writes.set(writes.get() + 1);
+                looped.write(a, v)
+            }
+        ));
+        assert!(writes.get() <= 1 + 48);
+        assert_eq!(looped.read(0x40) & PCI_MSI_ENABLE, 0);
     }
 
     #[test]
