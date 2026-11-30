@@ -22,8 +22,18 @@ extern crate std;
 /// link-local address from `index`, leaks this NIC's route storage and builds
 /// the smoltcp interface.
 fn interface(index: usize) -> (usize, E1000Interface) {
+    interface_with_ra0(index, 0, 0)
+}
+
+/// The same, over a card whose Receive Address 0 holds `ral`/`rah` when it
+/// comes out of reset: what the 8254x loads there from its EEPROM, and what
+/// QEMU puts there from `-device e1000,mac=`. The plain helper's window is all
+/// zeros, a card with no address of its own.
+fn interface_with_ra0(index: usize, ral: u32, rah: u32) -> (usize, E1000Interface) {
     crate::nvme::nvme_queue::test_clock::set_auto_advance(1_000);
     let regs = Box::leak(vec![0u32; 0x4000].into_boxed_slice());
+    regs[E1000_RAL] = ral;
+    regs[E1000_RAH] = rah;
     let base = regs.as_ptr() as usize;
     let name = alloc::format!("eth{}", index);
     let iface = init(name, IRQ, base, 0x1_0000, index).expect("the probe did not finish");
@@ -57,6 +67,52 @@ fn route_dsts(iface: &E1000Interface) -> Vec<IpCidr> {
 
 // --- what the probe derives
 
+/// The MAC is the card's own, read back from RAL0/RAH0 (8254x SDM §5.6.1,
+/// Linux `e1000_read_mac_addr`): QEMU's default `52:54:00:12:34:56` here. The
+/// probe used to make one up from its index, and the PCI probe always passed
+/// 0, so every e1000 in the machine answered to the same address.
+#[test]
+fn the_mac_is_the_one_the_card_came_with() {
+    // 52:54:00:12:34:56, least significant byte first, AV set.
+    let (base, iface) = interface_with_ra0(3, 0x1200_5452, (1 << 31) | 0x5634);
+    let own = EthernetAddress([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+    assert_eq!(iface.get_mac(), own, "the card's own address was not used");
+    // And it is what the card is told to accept, not the made-up one.
+    assert_eq!(reg(base, E1000_RAL), 0x1200_5452);
+    assert_eq!(reg(base, E1000_RAH) & 0xffff, 0x5634);
+    // The link-local address follows it: 0x52 ^ 2 = 0x50.
+    let expected = Ipv6Address::new(0xfe80, 0, 0, 0, 0x5054, 0x00ff, 0xfe12, 0x3456);
+    assert!(
+        iface
+            .get_ip_address()
+            .contains(&IpCidr::Ipv6(Ipv6Cidr::new(expected, 64))),
+        "the link-local address is not the EUI-64 of the card's MAC: {:?}",
+        iface.get_ip_address()
+    );
+    // Two cards with their own addresses keep them.
+    let (_b, other) = interface_with_ra0(3, 0x1200_5452, (1 << 31) | 0x5734);
+    assert_ne!(other.get_mac(), iface.get_mac());
+}
+
+/// An RAL0/RAH0 with no valid unicast address in it -- an erased EEPROM reads
+/// all ones, which is the broadcast address, and a missing one all zeros --
+/// is not taken as the card's address.
+#[test]
+fn a_card_with_no_valid_address_of_its_own_gets_the_made_up_one() {
+    for (ral, rah) in [(0, 0), (0xffff_ffff, 0xffff_ffff), (0x1200_5453, 0x5634)] {
+        let (_base, iface) = interface_with_ra0(3, ral, rah);
+        assert_eq!(
+            iface.get_mac(),
+            EthernetAddress([0x54, 0x51, 0x9F, 0x71, 0xC0, 0x03]),
+            "RAL0 {:#x} RAH0 {:#x} was taken as the card's address",
+            ral,
+            rah
+        );
+    }
+}
+
+/// The fallback, on a card with no address of its own (the plain helper's
+/// all-zero window): made up from the probe index.
 #[test]
 fn the_mac_and_the_link_local_address_are_derived_from_the_probe_index() {
     let (_base, iface) = interface(3);
@@ -413,6 +469,8 @@ fn an_interrupt_on_another_line_is_not_this_interfaces() {
     poke(base, E1000_ICR, 0x1234);
     poke(base, E1000_IMS, 0);
     iface.handle_irq(IRQ + 1);
+    // `mmio_read` clears ICR on a read under test, as the card does, so a
+    // handler that looked before checking the line would leave 0 here.
     assert_eq!(
         reg(base, E1000_ICR),
         0x1234,
@@ -420,6 +478,15 @@ fn an_interrupt_on_another_line_is_not_this_interfaces() {
     );
     assert_eq!(reg(base, E1000_IMS), 0, "it touched the mask");
     assert_eq!(crate::utils::deferred_job::pending_deferred_jobs(), 0);
+    // And the window does clear on a read, or the check above proves nothing:
+    // the same interrupt on its own line takes the causes.
+    iface.handle_irq(IRQ);
+    assert_eq!(
+        reg(base, E1000_ICR),
+        0,
+        "the test window does not model ICR's read-to-clear"
+    );
+    crate::utils::deferred_job::drain_deferred_jobs();
 }
 
 #[test]
@@ -474,26 +541,51 @@ fn an_interrupt_with_a_cause_masks_the_card_and_queues_one_poll() {
 
 #[test]
 fn the_queued_poll_puts_the_mask_back_even_if_it_never_runs() {
+    use crate::utils::deferred_job::{
+        drain_deferred_jobs_max, evicted_deferred_jobs, pending_deferred_jobs,
+        push_deferred_job_front,
+    };
     let (base, iface) = interface(0);
     poke(base, E1000_ICR, 1 << 7);
     poke(base, E1000_IMS, 0);
+    let queued = pending_deferred_jobs();
     iface.handle_irq(IRQ);
+    assert_eq!(
+        pending_deferred_jobs(),
+        queued + 1,
+        "no bottom half was queued"
+    );
     // The guard is built outside the closure and moved in, so dropping the job
     // unexecuted clears the flag and re-arms all the same. Leaving that to the
     // closure's body meant an evicted bottom half left the NIC masked for the
     // life of the kernel.
-    crate::utils::deferred_job::drain_deferred_jobs();
+    //
+    // So the job is evicted here, not run: running it executes the body, and
+    // a body that cleared the flag itself passed just as well. A front push
+    // into a full queue evicts the tail, and with the queue filled from the
+    // front this job IS the tail by the time the cap (256) is reached.
+    let evicted = evicted_deferred_jobs();
+    for _ in 0..256 {
+        push_deferred_job_front(|| {});
+    }
+    assert_eq!(
+        evicted_deferred_jobs(),
+        evicted + 1,
+        "the queue never reached its cap, so nothing was aged out"
+    );
     assert_eq!(
         reg(base, E1000_IMS),
         IMS_REARMED,
-        "the bottom half ran and the card is still masked"
+        "the bottom half was dropped unrun and the card is still masked"
     );
+    // The fillers are no-ops; run them all so the queue is as it was.
+    drain_deferred_jobs_max(256);
     // And the flag is clear, so the next interrupt queues a fresh poll.
     poke(base, E1000_ICR, 1 << 7);
-    let pending = crate::utils::deferred_job::pending_deferred_jobs();
+    let pending = pending_deferred_jobs();
     iface.handle_irq(IRQ);
     assert_eq!(
-        crate::utils::deferred_job::pending_deferred_jobs(),
+        pending_deferred_jobs(),
         pending + 1,
         "poll_pending was left true, so the interface is stuck on the periodic path"
     );

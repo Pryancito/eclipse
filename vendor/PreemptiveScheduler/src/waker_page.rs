@@ -989,6 +989,18 @@ mod waker_page_tests {
         assert_eq!(lane.load(), 0);
     }
 
+    /// `retire_slot` takes the slot's lifecycle lock, so a release still in
+    /// flight on an old checkout handle finishes its write before the slot is
+    /// cleared for reuse.
+    ///
+    /// The order is recorded, not timed. This used to check `!retired` right
+    /// after the barrier that also let the retiring thread go, so the load ran
+    /// before `retire_slot` was even entered and passed whether or not it
+    /// waited for the lock. Now each side takes a ticket from one counter --
+    /// the release just before it unlocks, the retire just after it returns --
+    /// and the retire's must be the later one. The window the main thread
+    /// watches is also held open long enough (50 ms) that a retire which did
+    /// not wait has finished inside it.
     #[test]
     fn retirement_waits_for_old_checkout_writes_before_a_slot_is_reused() {
         let page = WakerPage::new(0);
@@ -996,16 +1008,21 @@ mod waker_page_tests {
         page.mark_borrowed(3, true);
         let finished = Arc::new(AtomicBool::new(false));
         let old = Arc::new(page.make_waker(3, &finished));
+        let tickets = Arc::new(AtomicUsize::new(0));
         let entered = Arc::new(std::sync::Barrier::new(2));
         let resume = Arc::new(std::sync::Barrier::new(2));
         let release_old = old.clone();
         let release_entered = entered.clone();
         let release_resume = resume.clone();
+        let release_tickets = tickets.clone();
         let release = std::thread::spawn(move || {
-            let _lifecycle = release_old.lifecycle.lock();
+            let lifecycle = release_old.lifecycle.lock();
             release_entered.wait();
             release_resume.wait();
             release_old.page.mark_borrowed(3, false);
+            let ticket = release_tickets.fetch_add(1, Ordering::SeqCst);
+            drop(lifecycle);
+            ticket
         });
         entered.wait();
         let retire_entered = Arc::new(std::sync::Barrier::new(2));
@@ -1013,16 +1030,32 @@ mod waker_page_tests {
         let retire_old = old.clone();
         let retire_barrier = retire_entered.clone();
         let retire_done = retired.clone();
+        let retire_tickets = tickets.clone();
         let retire = std::thread::spawn(move || {
             retire_barrier.wait();
             retire_old.retire_slot();
+            let ticket = retire_tickets.fetch_add(1, Ordering::SeqCst);
             retire_done.store(true, Ordering::Release);
+            ticket
         });
         retire_entered.wait();
-        assert!(!retired.load(Ordering::Acquire));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+        while std::time::Instant::now() < deadline {
+            assert!(
+                !retired.load(Ordering::Acquire),
+                "the slot was retired while an old handle still held its lifecycle"
+            );
+            std::thread::yield_now();
+        }
         resume.wait();
-        release.join().unwrap();
-        retire.join().unwrap();
+        let released_at = release.join().unwrap();
+        let retired_at = retire.join().unwrap();
+        assert!(
+            retired_at > released_at,
+            "the retire finished (ticket {}) before the release it must wait for (ticket {})",
+            retired_at,
+            released_at
+        );
         page.initialize(3);
         page.mark_borrowed(3, true);
         old.mark_borrowed(false);

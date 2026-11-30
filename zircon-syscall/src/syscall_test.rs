@@ -39,7 +39,7 @@ pub(crate) fn syscall_test_sum(args: &[usize]) -> isize {
 /// rather than answers.
 pub(crate) fn syscall_test_wrapper(a: usize, b: usize, c: usize) -> isize {
     let args = [a as u32 as i32, b as u32 as i32, c as u32 as i32];
-    if args.iter().any(|&a| a < 1) {
+    if args.iter().any(|&a| a < 0) {
         return ZxError::INVALID_ARGS as isize;
     }
     let sum: i32 = args.iter().sum();
@@ -267,10 +267,10 @@ mod tests {
             syscall_test_wrapper(usize::MAX, 2, 3),
             ZxError::INVALID_ARGS as isize
         );
-        assert_eq!(
-            syscall_test_wrapper(0, 2, 3),
-            ZxError::INVALID_ARGS as isize
-        );
+        // Zero is not negative: Zircon's `sys_syscall_test_wrapper` refuses
+        // `a < 0 || b < 0 || c < 0` and nothing else.
+        assert_eq!(syscall_test_wrapper(0, 2, 3), 5);
+        assert_eq!(syscall_test_wrapper(0, 0, 0), 0);
         assert_eq!(
             syscall_test_wrapper(10, 20, 30),
             ZxError::OUT_OF_RANGE as isize

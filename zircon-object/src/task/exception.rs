@@ -545,8 +545,12 @@ impl Exception {
             // turn and runs the `ThreadExiting` exception as usual.
             Ok(ExceptionState::ThreadExit) => self.thread.exit_from_exception(),
             Err(ZxError::NEXT) if self.type_.kills_when_unhandled() => {
-                // Nobody handled the exception, kill myself
-                self.thread.proc().exit(super::TASK_RETCODE_SYSCALL_KILL);
+                // Nobody handled the exception, kill myself. With the
+                // exception's own code, not `zx_task_kill`'s: Zircon's
+                // `dispatch_user_exception` kills with
+                // `ZX_TASK_RETCODE_EXCEPTION_KILL`, and that is how a runner
+                // reading `return_code` tells a crash from a kill.
+                self.thread.proc().exit(super::TASK_RETCODE_EXCEPTION_KILL);
             }
             _ => {}
         }
@@ -849,10 +853,12 @@ mod tests {
             .handle()
             .await;
 
-        assert_ne!(
-            proc.status(),
-            Status::Exited(TASK_RETCODE_SYSCALL_KILL),
-            "a user-raised exception nobody listened to killed the process"
+        // Not exited at all, rather than "not exited with one particular
+        // code": a wrong kill with any other code passed the old check.
+        assert!(
+            !matches!(proc.status(), Status::Exited(_)),
+            "a user-raised exception nobody listened to killed the process: {:?}",
+            proc.status()
         );
     }
 
@@ -1449,7 +1455,7 @@ mod tests {
             .await;
         assert_eq!(
             full_proc.status(),
-            Status::Exited(TASK_RETCODE_SYSCALL_KILL),
+            Status::Exited(TASK_RETCODE_EXCEPTION_KILL),
             "a policy error nobody handled left the process running"
         );
 
@@ -1458,10 +1464,12 @@ mod tests {
         Exception::new(&quiet, ExceptionType::ThreadStarting, None)
             .handle()
             .await;
-        assert_ne!(
-            quiet_proc.status(),
-            Status::Exited(TASK_RETCODE_SYSCALL_KILL),
-            "a thread starting with no debugger listening killed its process"
+        // Not exited at all, rather than "not exited with one particular
+        // code": a wrong kill with any other code passed the old check.
+        assert!(
+            !matches!(quiet_proc.status(), Status::Exited(_)),
+            "a thread starting with no debugger listening killed its process: {:?}",
+            quiet_proc.status()
         );
 
         let faulted = a_thread();
@@ -1469,7 +1477,7 @@ mod tests {
         page_fault(&faulted).handle().await;
         assert_eq!(
             faulted_proc.status(),
-            Status::Exited(TASK_RETCODE_SYSCALL_KILL),
+            Status::Exited(TASK_RETCODE_EXCEPTION_KILL),
             "a page fault nobody handled left the process running"
         );
     }
@@ -1508,10 +1516,12 @@ mod tests {
             !*after_reached.lock(),
             "a handler asked for the thread to exit and the exception went on anyway"
         );
-        assert_ne!(
-            proc.status(),
-            Status::Exited(TASK_RETCODE_SYSCALL_KILL),
-            "the thread was asked to exit and the whole process was killed"
+        // Not exited at all, rather than "not exited with one particular
+        // code": a wrong kill with any other code passed the old check.
+        assert!(
+            !matches!(proc.status(), Status::Exited(_)),
+            "the thread was asked to exit and the whole process was killed: {:?}",
+            proc.status()
         );
         assert_eq!(
             thread.state(),
