@@ -124,6 +124,9 @@ struct Link {
     sectors: u64,
     /// The slots no request holds, one bit each.
     free: AtomicU32,
+    /// The slots whose request gave up before its answer came, one bit each:
+    /// taken until that answer does, and then free ([`Link::release`]).
+    abandoned: AtomicU32,
     /// The `reqid` each slot waits for, and what came back for it.
     expect: [AtomicU32; SLOTS],
     answers: [AtomicU8; SLOTS],
@@ -317,6 +320,7 @@ impl Link {
             slot_len,
             sectors,
             free: AtomicU32::new(((1u64 << slots) - 1) as u32),
+            abandoned: AtomicU32::new(0),
             expect: [const { AtomicU32::new(0) }; SLOTS],
             answers: [const { AtomicU8::new(PENDING) }; SLOTS],
             wakers: [const { lock::Mutex::new(None) }; SLOTS],
@@ -376,6 +380,17 @@ impl Link {
             // SeqCst, and then whoever is parked for it: the thread this
             // answers may not be the one that read it (see `KickSlot`).
             self.answers[slot].store(answer, Ordering::SeqCst);
+            // The late answer to a request that gave up: nobody waits for it,
+            // and the driver is done with the slot, so it is free again. The
+            // bit is cleared by whichever of this and `release` gets there
+            // first, and only that one frees it.
+            let bit = 1 << slot;
+            if self.abandoned.load(Ordering::SeqCst) & bit != 0
+                && self.abandoned.fetch_and(!bit, Ordering::SeqCst) & bit != 0
+            {
+                self.free.fetch_or(bit, Ordering::AcqRel);
+                continue;
+            }
             self.parked[slot].kick();
             let asleep = self.wakers[slot].lock().take();
             if let Some(w) = asleep {
@@ -515,12 +530,26 @@ impl Link {
     }
 
     /// Give back the slots of `parts` that were answered. One still waiting
-    /// stays taken for good: the driver may yet write into it.
+    /// stays taken until its answer comes, for the driver may yet write into
+    /// it; `pump` frees it then. Kept for good, as it once was, a driver slow
+    /// but alive -- answering other requests, so never taken for hung --
+    /// lost a slot per timeout, and after [`SLOTS`] of them every request
+    /// failed at `claim` until its deadline.
     fn release(&self, parts: &[Part]) {
         let mut back = 0;
         for p in parts {
+            let bit = 1 << p.slot;
             if self.answers[p.slot].load(Ordering::Acquire) != PENDING {
-                back |= 1 << p.slot;
+                back |= bit;
+                continue;
+            }
+            // Say it is given up, then look again: an answer `pump` put down
+            // in between found no mark, and is freed here.
+            self.abandoned.fetch_or(bit, Ordering::SeqCst);
+            if self.answers[p.slot].load(Ordering::SeqCst) != PENDING
+                && self.abandoned.fetch_and(!bit, Ordering::SeqCst) & bit != 0
+            {
+                back |= bit;
             }
         }
         self.free.fetch_or(back, Ordering::AcqRel);
@@ -1546,6 +1575,42 @@ mod tests {
         assert_eq!(first.verdict(&parts[..1]), None);
         first.pump();
         assert_eq!(first.verdict(&parts[..1]), Some(Ok(())));
+    }
+
+    /// A request that gave up on its answer leaves its slot taken, for the
+    /// driver may yet write into it; once that late answer comes the slot is
+    /// free again. Kept for good, a driver slow but alive -- answering other
+    /// requests, so never taken for hung -- lost a slot per timeout, and
+    /// after `SLOTS` of them every request failed at `claim` until its
+    /// deadline: EIO for good, with no restart to end it.
+    #[test]
+    fn a_slot_given_up_on_comes_back_when_its_late_answer_does() {
+        let (first, first_end) = link(64);
+        let all = ((1u64 << first.slots) - 1) as u32;
+        for _ in 0..2 * SLOTS {
+            let (parts, k) = first
+                .submit(OP_READ, 0, SECTOR, &mut 0, u64::MAX, &mut |_, _, _| Ok(()))
+                .unwrap();
+            // Its deadline is past: the wait gives up and leaves the slot.
+            let answered = first.wait_yielding(&parts[..k], 0);
+            assert_eq!(answered, Err(DeviceError::IoError));
+            assert_eq!(
+                first.finish(&parts[..k], answered, &mut |_, _, _| Ok(())),
+                Err(DeviceError::IoError)
+            );
+            assert_ne!(first.free.load(Ordering::Acquire) & all, all);
+            // The answer comes late, and the slot with it.
+            let mut m = [0u8; BLOCK_MSG];
+            first_end.read(BLOCK_MSG, &mut m, 1).unwrap();
+            first_end.write(BLOCK_MSG, &m, 1).unwrap();
+            assert_eq!(first.pump(), 1);
+            assert_eq!(
+                first.free.load(Ordering::Acquire) & all,
+                all,
+                "the late answer did not give the slot back"
+            );
+        }
+        assert!(!first.waiting());
     }
 
     #[test]
