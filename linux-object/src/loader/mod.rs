@@ -195,8 +195,18 @@ fn split_shebang(line: &str) -> Option<(&str, Option<&str>)> {
         Some(i) if !i.is_empty() => i,
         _ => return None,
     };
-    let arg = parts.next().map(|s| s.trim()).filter(|s| !s.is_empty());
+    let arg = parts.next().map(shebang_trim).filter(|s| !s.is_empty());
     Some((interp, arg))
+}
+
+/// A `#!` line with the blanks at either end taken off, and only the blanks
+/// `load_script` (fs/binfmt_script.c) takes off: spaces and tabs
+/// (`spacetab()`). Anything else is part of the line, a carriage return
+/// above all: a script saved with CRLF endings names `/bin/sh\r` on Linux,
+/// and fails there with ENOENT ("bad interpreter: /bin/sh^M"). Stripping
+/// it here ran scripts that no Linux system runs.
+fn shebang_trim(line: &str) -> &str {
+    line.trim_matches([' ', '\t'])
 }
 
 /// The interpreter named by a `#!` line at the head of `data`, if it is a
@@ -210,10 +220,7 @@ fn shebang_interp(data: &[u8]) -> Option<&str> {
         .iter()
         .position(|&b| b == b'\n')
         .unwrap_or(scan_limit);
-    let line = core::str::from_utf8(data.get(2..newline)?)
-        .ok()?
-        .trim_end_matches('\r')
-        .trim();
+    let line = shebang_trim(core::str::from_utf8(data.get(2..newline)?).ok()?);
     split_shebang(line).map(|(interp, _)| interp)
 }
 
@@ -562,10 +569,9 @@ impl LinuxElfLoader {
                 .iter()
                 .position(|&b| b == b'\n')
                 .unwrap_or(scan_limit);
-            let line = core::str::from_utf8(&data[2..newline])
-                .map_err(|_| ZxError::INVALID_ARGS)?
-                .trim_end_matches('\r')
-                .trim();
+            let line = shebang_trim(
+                core::str::from_utf8(&data[2..newline]).map_err(|_| ZxError::INVALID_ARGS)?,
+            );
             let (interp, interp_arg) = match split_shebang(line) {
                 Some(pair) => pair,
                 None => return Err(ZxError::INVALID_ARGS.into()),
@@ -1174,8 +1180,14 @@ mod shebang_tests {
             shebang_interp(b"#!/usr/bin/env bash\n"),
             Some("/usr/bin/env")
         );
-        // A trailing CR (a script written on Windows) is not part of the path.
-        assert_eq!(shebang_interp(b"#!/bin/sh\r\n"), Some("/bin/sh"));
+        // A trailing CR (a script written on Windows) IS part of the path:
+        // `load_script` trims only spaces and tabs, so Linux looks for
+        // `/bin/sh\r` and the exec fails with ENOENT.
+        assert_eq!(shebang_interp(b"#!/bin/sh\r\n"), Some("/bin/sh\r"));
+        assert_eq!(
+            split_shebang(shebang_trim("/bin/sh -e\r")),
+            Some(("/bin/sh", Some("-e\r")))
+        );
         // Leading blanks after the `#!` are allowed and skipped.
         assert_eq!(shebang_interp(b"#!  /bin/sh\n"), Some("/bin/sh"));
         assert_eq!(shebang_interp(b"\x7fELF\x02\x01\x01"), None);

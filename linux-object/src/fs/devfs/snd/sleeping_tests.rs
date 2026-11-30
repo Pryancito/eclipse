@@ -8,7 +8,7 @@
 //! anillo unas pocas veces, no miles.
 
 use super::*;
-use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::{AtomicBool, AtomicUsize};
 use zcore_drivers::DeviceResult;
 
 /// Bytes por milisegundo a 48 kHz, S16LE estéreo.
@@ -22,6 +22,11 @@ pub(crate) struct PlayingRing {
     /// Cuántas veces se ha mirado cuánto queda: lo que una espera que gira
     /// dispara y una que duerme no.
     pub(crate) looks: AtomicUsize,
+    /// En pausa (`PAUSE`) no suena nada: lo encolado se queda.
+    paused: AtomicBool,
+    /// Bytes que han sonado de verdad, para distinguir un anillo que se
+    /// vació tocando de uno que se borró con `reset`.
+    pub(crate) played: AtomicUsize,
 }
 
 impl PlayingRing {
@@ -30,6 +35,8 @@ impl PlayingRing {
             cap: frames * BYTES_PER_FRAME as usize,
             queued: Mutex::new((0, kernel_hal::timer::timer_now())),
             looks: AtomicUsize::new(0),
+            paused: AtomicBool::new(false),
+            played: AtomicUsize::new(0),
         }
     }
 
@@ -38,8 +45,13 @@ impl PlayingRing {
         let now = kernel_hal::timer::timer_now();
         let ms = now.saturating_sub(q.1).as_millis() as u64;
         if ms > 0 {
-            let played = (ms * BYTES_PER_MS) as usize;
-            *q = (q.0.saturating_sub(played), q.1 + Duration::from_millis(ms));
+            let played = if self.paused.load(Ordering::Relaxed) {
+                0
+            } else {
+                ((ms * BYTES_PER_MS) as usize).min(q.0)
+            };
+            self.played.fetch_add(played, Ordering::Relaxed);
+            *q = (q.0 - played, q.1 + Duration::from_millis(ms));
         }
         q.0
     }
@@ -79,6 +91,17 @@ impl AudioScheme for PlayingRing {
     }
     fn reset(&self) -> DeviceResult {
         self.queued.lock().0 = 0;
+        self.paused.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+    fn pause(&self) -> DeviceResult {
+        self.queued_now();
+        self.paused.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+    fn resume(&self) -> DeviceResult {
+        self.queued_now();
+        self.paused.store(false, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -176,6 +199,35 @@ fn a_drain_waits_out_the_queue_asleep_and_leaves_the_stream_set_up() {
     drop(st);
     let looks = ring.looks.load(Ordering::Relaxed);
     assert!(looks < 200, "the drain looked at the ring {} times", looks);
+}
+
+/// `DRAIN` de un stream en pausa: Linux (`snd_pcm_drain`) empieza por
+/// `/* resume pause */ if (runtime->state == SNDRV_PCM_STATE_PAUSED)
+/// snd_pcm_pause(substream, false);` y luego vacía como siempre, así que lo
+/// encolado suena. Antes este nodo daba la pausa por drain terminado y
+/// borraba el anillo: un reproductor que se cierra en pausa perdía la cola.
+#[test]
+fn a_drain_of_a_paused_stream_resumes_it_and_plays_the_queue_out() {
+    let (ring, pcm) = prepared(960);
+    let samples = alloc::vec![0u8; 480 * BYTES_PER_FRAME as usize];
+    let mut xfer = SndXferI {
+        result: 0,
+        buf: samples.as_ptr() as usize as u64,
+        frames: 480,
+    };
+    pcm.writei(&mut xfer, OpenFlags::NON_BLOCK).unwrap();
+    assert_eq!(pcm.st.lock().state, STATE_RUNNING);
+    pcm.io_control(0x4145, 1).unwrap(); // PAUSE
+    assert_eq!(pcm.st.lock().state, STATE_PAUSED);
+
+    async_std::task::block_on(pcm.drain_sleeping()).unwrap();
+    assert_eq!(ring.queued_now(), 0);
+    assert_eq!(
+        ring.played.load(Ordering::Relaxed),
+        480 * BYTES_PER_FRAME as usize,
+        "every queued frame plays; none is wiped"
+    );
+    assert_eq!(pcm.st.lock().state, STATE_SETUP);
 }
 
 #[test]

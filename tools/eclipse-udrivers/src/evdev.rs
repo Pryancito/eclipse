@@ -413,13 +413,13 @@ impl Evdev {
         let changes = match kind {
             EV_SYN => true,
             EV_KEY => {
-                // 2 is the device's own autorepeat: passed while down.
+                // 2 is the device's own autorepeat: Linux's
+                // `input_get_disposition` passes it whether the key is down
+                // or not (`if (value == 2) { disposition =
+                // INPUT_PASS_TO_HANDLERS; break; }`), and never changes the
+                // key state with it.
                 let down = bit(&self.key, c);
-                let pass = if value == 2 {
-                    down
-                } else {
-                    down != (value != 0)
-                };
+                let pass = value == 2 || down != (value != 0);
                 if pass && value != 2 {
                     set_bit(&mut self.key, c, value != 0);
                 }
@@ -603,20 +603,25 @@ impl Evdev {
                 self.rep = [delay as u32, period as u32];
                 Ok((0, 0))
             }
-            // EVIOCSABS(abs): a new absinfo for an axis it has.
+            // EVIOCSABS(abs): Linux's `evdev_handle_set_abs`. Refused only
+            // for a device with no absolute axes at all (`!dev->absinfo`)
+            // and for ABS_MT_SLOT; any other axis below ABS_CNT is set. The
+            // old 20-byte `input_absinfo` (no resolution) is taken too, with
+            // the resolution zeroed.
             (IOC_WRITE, 0xc0..=0xff) => {
                 let axis = (nr - 0xc0) as u16;
-                if axis as usize >= ABS_CNT || axis as usize == ABS_MT_SLOT || data.len() < 24 {
+                if axis as usize >= ABS_CNT
+                    || axis as usize == ABS_MT_SLOT
+                    || self.info.abs.is_empty()
+                {
                     return Err(EINVAL);
                 }
+                let given = size.min(data.len()).min(24) / 4;
                 let mut words = [0i32; 6];
-                for (i, w) in words.iter_mut().enumerate() {
+                for (i, w) in words.iter_mut().enumerate().take(given) {
                     *w = int(&data[i * 4..])?;
                 }
-                match self.info.abs.get_mut(&axis) {
-                    Some(info) => *info = words,
-                    None => return Err(EINVAL),
-                }
+                self.info.abs.insert(axis, words);
                 Ok((0, 0))
             }
             (IOC_READ, _) => self.get(nr, size, data),

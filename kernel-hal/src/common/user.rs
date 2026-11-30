@@ -890,6 +890,55 @@ impl<P: Policy> UserInPtr<IoVec<P>> {
     }
 }
 
+/// Linux's `MAX_RW_COUNT`: the most one `read`/`write`-shaped call moves.
+pub const MAX_RW_COUNT: usize = 0x7fff_f000;
+
+impl<P: Policy> UserInPtr<IoVec<P>> {
+    /// [`read_iovecs`](Self::read_iovecs) with Linux's rules, for `readv`,
+    /// `writev`, `sendmsg` and the rest (`iovec_from_user` /
+    /// `import_iovec`), which differ from Zircon's `zx_stream_*v`:
+    ///
+    /// - the count is checked first: more than `IOV_MAX` is `EINVAL` even
+    ///   for a null array;
+    /// - an empty list is never read, so `readv(fd, NULL, 0)` is 0, not
+    ///   `EFAULT`;
+    /// - a length negative as a `ssize_t` is `EINVAL`;
+    /// - a total past `MAX_RW_COUNT` is not refused: the entries past it are
+    ///   shortened (`iov_len` rewritten) so the sum is `MAX_RW_COUNT`.
+    pub fn read_iovecs_linux(&self, count: usize) -> Result<IoVecs<P>> {
+        Self::checked_count(count)?;
+        if count == 0 {
+            return Ok(IoVecs { vec: Vec::new() });
+        }
+        if self.0.is_null() {
+            return Err(Error::InvalidPointer);
+        }
+        Self::linux_limits(self.read_array(count)?)
+    }
+
+    /// [`read_iovecs_linux`](Self::read_iovecs_linux) for a 32-bit process
+    /// (`compat_import_iovec`).
+    pub fn read_iovecs32_linux(&self, count: usize) -> Result<IoVecs<P>> {
+        Self::checked_count(count)?;
+        if count == 0 {
+            return Ok(IoVecs { vec: Vec::new() });
+        }
+        Self::linux_limits(self.read_iovecs32(count)?.vec)
+    }
+
+    fn linux_limits(mut vec: Vec<IoVec<P>>) -> Result<IoVecs<P>> {
+        if vec.iter().any(|v| v.len > isize::MAX as usize) {
+            return Err(Error::InvalidLength);
+        }
+        let mut total = 0usize;
+        for io_vec in vec.iter_mut() {
+            io_vec.len = io_vec.len.min(MAX_RW_COUNT - total);
+            total += io_vec.len;
+        }
+        Ok(IoVecs { vec })
+    }
+}
+
 impl<P: Policy> IoVecs<P> {
     pub fn total_len(&self) -> usize {
         self.vec.iter().map(|vec| vec.len).sum()
@@ -1532,6 +1581,60 @@ mod tests {
                 .read_iovecs(2)
                 .err(),
             Some(Error::InvalidLength)
+        );
+    }
+
+    /// Linux's `iovec_from_user`: the count is checked before the pointer,
+    /// an empty list is never read (`readv(fd, NULL, 0)` is 0), a length
+    /// negative as a `ssize_t` is EINVAL and a large total is shortened to
+    /// MAX_RW_COUNT, not refused. Zircon's `read_iovecs` keeps its own rules.
+    #[test]
+    fn the_linux_iovec_read_follows_iovec_from_user() {
+        init_handler();
+        let null = UserInPtr::<IoVecIn>::from(0);
+        assert_eq!(null.read_iovecs_linux(0).unwrap().total_len(), 0);
+        assert_eq!(null.read_iovecs32_linux(0).unwrap().total_len(), 0);
+        assert_eq!(null.read_iovecs_linux(1).err(), Some(Error::InvalidPointer));
+        assert_eq!(
+            null.read_iovecs32_linux(1).err(),
+            Some(Error::InvalidPointer)
+        );
+        assert_eq!(
+            null.read_iovecs_linux(1025).err(),
+            Some(Error::InvalidLength)
+        );
+        assert_eq!(
+            null.read_iovecs32_linux(1025).err(),
+            Some(Error::InvalidLength)
+        );
+        let one = [0u8; 1];
+        let negative = [IoVecIn {
+            ptr: UserPtr::from(one.as_ptr() as usize),
+            len: usize::MAX,
+        }];
+        assert_eq!(
+            UserInPtr::<IoVecIn>::from(negative.as_ptr() as usize)
+                .read_iovecs_linux(1)
+                .err(),
+            Some(Error::InvalidLength)
+        );
+        let big: Vec<IoVecIn> = (0..3)
+            .map(|_| IoVecIn {
+                ptr: UserPtr::from(one.as_ptr() as usize),
+                len: isize::MAX as usize,
+            })
+            .collect();
+        let vecs = UserInPtr::<IoVecIn>::from(big.as_ptr() as usize)
+            .read_iovecs_linux(3)
+            .unwrap();
+        assert_eq!(vecs.total_len(), MAX_RW_COUNT);
+        assert_eq!(vecs[0].len(), MAX_RW_COUNT);
+        assert_eq!(vecs[1].len(), 0);
+        let many = iovec32_bytes(&vec![(0x1000, i32::MAX as usize); 1024]);
+        let p = UserInPtr::<IoVecIn>::from(many.as_ptr() as usize);
+        assert_eq!(
+            p.read_iovecs32_linux(1024).unwrap().total_len(),
+            MAX_RW_COUNT
         );
     }
 

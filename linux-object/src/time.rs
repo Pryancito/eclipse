@@ -566,6 +566,25 @@ pub enum SleepPlan {
 /// `clock_nanosleep(99, ...)` was a kernel panic from an ordinary syscall.
 pub fn clock_nanosleep_base(clock: usize) -> crate::error::LxResult<ClockBase> {
     use crate::error::LxError;
+    // A negative id is a CPU clock as `clock_getcpuclockid(3)` spells it
+    // (`clockid_to_kclock`: `clock_posix_cpu`, or `clock_posix_dynamic`
+    // for a CLOCKFD one, which has no `nsleep`). `posix_cpu_nsleep` refuses
+    // only a thread clock of the caller itself (`CPUCLOCK_PERTHREAD` with
+    // pid 0 or its own), so `MAKE_PROCESS_CPUCLOCK(0, kind)` -- `-6` for
+    // SCHED -- is the caller's own process clock and sleeps like clock 2.
+    // Another task's CPU clock would need that task looked up, which this
+    // pure decision cannot do, and stays `EINVAL`, Linux's answer for a pid
+    // that names nobody.
+    match CpuClock::from_raw(clock) {
+        Ok(Some(CpuClock {
+            owner: CpuClockOwner::Process(0),
+            ..
+        })) => return Ok(ClockBase::Monotonic),
+        Ok(Some(_)) => return Err(LxError::EINVAL),
+        Ok(None) => {}
+        Err(LxError::EBADF) => return Err(LxError::EOPNOTSUPP),
+        Err(e) => return Err(e),
+    }
     // No catch-all arm: a clock added to `ClockId` has to say here what
     // sleeping on it means, rather than falling into someone else's answer.
     Ok(match ClockId::from_raw(clock)? {
@@ -1089,6 +1108,23 @@ mod time_tests {
         ] {
             assert_eq!(clock_nanosleep_base(clock), Ok(base), "clock {}", clock);
         }
+        // `-6` is `MAKE_PROCESS_CPUCLOCK(0, CPUCLOCK_SCHED)`: the caller's
+        // own process CPU clock, clock 2 spelt the other way, and
+        // `clock_posix_cpu.nsleep = posix_cpu_nsleep` sleeps on it. So do
+        // its PROF (-8) and VIRT (-7) siblings.
+        for clock in [-6_isize, -7, -8] {
+            assert_eq!(
+                clock_nanosleep_base(clock as usize),
+                Ok(ClockBase::Monotonic),
+                "clock {}",
+                clock
+            );
+        }
+        // A dynamic clock (CLOCKFD) has no `nsleep`.
+        assert_eq!(
+            clock_nanosleep_base((!3i32 << 3 | 3) as usize),
+            Err(LxError::EOPNOTSUPP)
+        );
         // CLOCK_THREAD_CPUTIME_ID has an `nsleep` and it says EINVAL.
         assert_eq!(clock_nanosleep_base(3), Err(LxError::EINVAL));
         // These three have no `nsleep` at all, which is a different answer.
@@ -1102,7 +1138,9 @@ mod time_tests {
         }
         // Past the end of the table, and every negative id, which reaches
         // this kernel as a very large `usize`.
-        for clock in [10, 12, 99, usize::MAX, -1_isize as usize, -6_isize as usize] {
+        // `-1` is `CPUCLOCK_PERTHREAD` with pid 0: a thread clock of the
+        // caller, which `posix_cpu_nsleep` refuses with EINVAL.
+        for clock in [10, 12, 99, usize::MAX, -1_isize as usize, -2_isize as usize] {
             assert_eq!(
                 clock_nanosleep_base(clock),
                 Err(LxError::EINVAL),

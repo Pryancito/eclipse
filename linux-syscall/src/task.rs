@@ -27,7 +27,7 @@ use zircon_object::task::{
     Thread, MAX_NICE, MAX_RT_PRIO, MIN_NICE, MIN_RT_PRIO, SCHED_BATCH, SCHED_DEADLINE, SCHED_FIFO,
     SCHED_IDLE, SCHED_NORMAL, SCHED_RR,
 };
-use zircon_object::vm::USER_STACK_PAGES;
+use zircon_object::vm::{USER_ASPACE_BASE, USER_ASPACE_SIZE, USER_STACK_PAGES};
 
 /// What an exec hands the new program, and when that is too much.
 mod exec_args;
@@ -837,6 +837,7 @@ impl Syscall<'_> {
         newtls: usize,
         child_tid: UserOutPtr<i32>,
     ) -> SysResult {
+        let flags = legacy_clone_word(flags);
         // Legacy clone reports the pidfd through the parent_tid slot, so the
         // two cannot both be asked for (`kernel_clone`: one word for both).
         let clone_flags = clone_flags_from_word(flags)?;
@@ -3063,6 +3064,17 @@ fn clone_flags_from_word(flags: usize) -> Result<CloneFlags, LxError> {
     Ok(CloneFlags::from_bits_truncate(flags))
 }
 
+/// The part of a legacy `clone()` flag word that Linux reads: its low 32
+/// bits. `SYSCALL_DEFINE5(clone)` (kernel/fork.c) builds its `kernel_clone_args`
+/// from `lower_32_bits(clone_flags)` and never looks at the rest, so the high
+/// half is dropped without an error. That matters for a caller that builds
+/// the word in a C `int` with `CLONE_IO` (1 << 31) and sign-extends it to
+/// `0xffff_ffff_8xxx_xxxx`: it works on Linux and must work here. Only
+/// `clone3`, whose flags are a real `u64`, refuses bits it does not know.
+fn legacy_clone_word(flags: usize) -> usize {
+    flags & 0xffff_ffff
+}
+
 /// `prctl(PR_SET_PDEATHSIG)` took its argument as a byte, so any number whose
 /// low byte happened to name a signal was latched as that signal.
 /// Size of `struct clone_args` version 0 (Linux `CLONE_ARGS_SIZE_VER0`).
@@ -3287,8 +3299,16 @@ pub(crate) fn clone3_to_clone(words: [u64; 8]) -> LxResult<Clone3Args> {
     if (stack == 0) != (stack_size == 0) {
         return Err(LxError::EINVAL);
     }
+    // ... and `access_ok(stack, stack_size)`: the whole range must lie in
+    // the user half. A pair that only avoids overflowing `u64` (a stack
+    // ending at 2^64 - 1) is still EINVAL on Linux, and taking it would hand
+    // the child a stack pointer that faults on its first push.
     let newsp = if stack != 0 {
-        stack.checked_add(stack_size).ok_or(LxError::EINVAL)?
+        let top = USER_ASPACE_BASE + USER_ASPACE_SIZE;
+        match stack.checked_add(stack_size) {
+            Some(end) if end <= top => end,
+            _ => return Err(LxError::EINVAL),
+        }
     } else {
         0
     };
@@ -3302,6 +3322,16 @@ pub(crate) fn clone3_to_clone(words: [u64; 8]) -> LxResult<Clone3Args> {
         return Err(LxError::EINVAL);
     }
     let clone_flags = CloneFlags::from_bits_truncate(flags as usize);
+    // `clone3_args_valid()` (kernel/fork.c):
+    //     if ((kargs->flags & (CLONE_THREAD | CLONE_PARENT)) &&
+    //         kargs->exit_signal)
+    //             return false;
+    // A thread never signals anyone when it exits, and a CLONE_PARENT child
+    // inherits its parent's exit signal, so naming one is a caller error
+    // that clone3 reports -- unlike legacy clone, which drops it silently.
+    if clone_flags.intersects(CloneFlags::THREAD | CloneFlags::PARENT) && exit_signal != 0 {
+        return Err(LxError::EINVAL);
+    }
     // Legacy clone reports the pidfd through the parent_tid slot; clone3
     // gives it a field of its own, so both can be asked for -- only not at
     // one word, where one would land on the other (`kernel_clone`).
@@ -3599,117 +3629,7 @@ mod waitid_report_tests {
 }
 
 #[cfg(test)]
-mod extensible_struct_tests {
-    //! The `size` a caller puts beside an extensible struct says which
-    //! version of it they built. Three syscalls here take one, and until this
-    //! batch none of them read it for anything but a lower bound -- so the
-    //! fields past what this kernel knows were dropped in silence and the
-    //! call reported success.
-
-    use super::*;
-
-    /// The two version-0 sizes, and the fact that the `sched_attr` this
-    /// kernel defines is version 1 -- which is what makes "everything past
-    /// `SCHED_ATTR_SIZE_VER1`" the right thing to demand be zero.
-    #[test]
-    fn the_two_version_zero_sizes_are_the_uapi_ones() {
-        assert_eq!(CLONE_ARGS_SIZE_VER0, 64);
-        assert_eq!(SCHED_ATTR_SIZE_VER0, 48);
-        assert_eq!(SCHED_ATTR_SIZE_VER1, 56);
-        assert_eq!(size_of::<SchedAttr>(), SCHED_ATTR_SIZE_VER1);
-        assert_eq!(CLONE_ARGS_SIZE_VER0 % 8, 0, "read back as eight u64");
-    }
-
-    /// A caller that sets a field this kernel has never heard of is asking
-    /// for a feature it will not get.
-    #[test]
-    fn a_tail_this_kernel_does_not_know_must_be_all_zero() {
-        assert!(extensible_tail_is_empty(&[]));
-        assert!(extensible_tail_is_empty(&[0; 64]));
-        // Wherever the byte is.
-        assert!(!extensible_tail_is_empty(&[1]));
-        assert!(!extensible_tail_is_empty(&[1, 0, 0, 0]));
-        assert!(!extensible_tail_is_empty(&[0, 0, 0, 1]));
-        let mut middle = [0u8; 32];
-        middle[17] = 0x80;
-        assert!(!extensible_tail_is_empty(&middle));
-    }
-
-    /// `clone3`: too small is EINVAL, too big is E2BIG. The two are different
-    /// answers because they are different mistakes -- one is a struct that
-    /// cannot be a `clone_args` at all, the other a size no struct has.
-    #[test]
-    fn clone3_bounds_its_struct_at_both_ends() {
-        assert_eq!(clone3_size(0), Err(LxError::EINVAL));
-        assert_eq!(clone3_size(CLONE_ARGS_SIZE_VER0 - 1), Err(LxError::EINVAL));
-        assert_eq!(clone3_size(CLONE_ARGS_SIZE_VER0), Ok(CLONE_ARGS_SIZE_VER0));
-        assert_eq!(
-            clone3_size(88),
-            Ok(88),
-            "a newer version is read and vetted"
-        );
-        assert_eq!(clone3_size(PAGE_SIZE), Ok(PAGE_SIZE));
-        assert_eq!(clone3_size(PAGE_SIZE + 1), Err(LxError::E2BIG));
-        assert_eq!(clone3_size(usize::MAX), Err(LxError::E2BIG));
-    }
-
-    /// `sched_setattr`'s ABI compatibility quirk: a zero `size` means version
-    /// 0, because the first users of the syscall shipped before the field was
-    /// defined.
-    #[test]
-    fn a_sched_attr_with_no_size_at_all_is_version_zero() {
-        assert_eq!(sched_setattr_size(0), Ok(SCHED_ATTR_SIZE_VER0));
-        // ...and that is the only value below the minimum that is accepted.
-        assert_eq!(sched_setattr_size(1), Err(LxError::E2BIG));
-        assert_eq!(
-            sched_setattr_size(SCHED_ATTR_SIZE_VER0 as u32 - 1),
-            Err(LxError::E2BIG)
-        );
-    }
-
-    /// The asymmetry, pinned: `sched_setattr` answers E2BIG and
-    /// `sched_getattr` EINVAL for what looks like the same question. It is
-    /// not the same question -- `setattr` reads the size out of the struct,
-    /// where it describes what the caller built; `getattr` takes it as an
-    /// argument, where it describes the buffer.
-    #[test]
-    fn the_two_halves_of_sched_attr_refuse_a_bad_size_differently() {
-        assert_eq!(sched_setattr_size(4), Err(LxError::E2BIG));
-        assert_eq!(sched_getattr_size(4), Err(LxError::EINVAL));
-        assert_eq!(sched_setattr_size(u32::MAX), Err(LxError::E2BIG));
-        assert_eq!(sched_getattr_size(usize::MAX), Err(LxError::EINVAL));
-        // And the zero quirk is `setattr`'s alone: a getattr buffer of zero
-        // bytes is a buffer of zero bytes.
-        assert_eq!(sched_setattr_size(0), Ok(SCHED_ATTR_SIZE_VER0));
-        assert_eq!(sched_getattr_size(0), Err(LxError::EINVAL));
-    }
-
-    /// Both accept everything from version 0 up to a page.
-    #[test]
-    fn a_sched_attr_may_be_anything_from_version_zero_up_to_a_page() {
-        for size in [SCHED_ATTR_SIZE_VER0, 56, 64, PAGE_SIZE] {
-            assert_eq!(sched_setattr_size(size as u32), Ok(size), "{size}");
-            assert_eq!(sched_getattr_size(size), Ok(size), "{size}");
-        }
-        assert_eq!(
-            sched_setattr_size(PAGE_SIZE as u32 + 1),
-            Err(LxError::E2BIG)
-        );
-        assert_eq!(sched_getattr_size(PAGE_SIZE + 1), Err(LxError::EINVAL));
-    }
-
-    /// A page is the bound because that is what Linux uses, and because it is
-    /// what keeps a caller from naming a copy the kernel then has to make.
-    #[test]
-    fn a_page_is_the_bound_for_every_one_of_them() {
-        assert!(clone3_size(PAGE_SIZE).is_ok());
-        assert!(sched_setattr_size(PAGE_SIZE as u32).is_ok());
-        assert!(sched_getattr_size(PAGE_SIZE).is_ok());
-        assert!(clone3_size(PAGE_SIZE + 1).is_err());
-        assert!(sched_setattr_size(PAGE_SIZE as u32 + 1).is_err());
-        assert!(sched_getattr_size(PAGE_SIZE + 1).is_err());
-    }
-}
+mod extensible_struct_tests;
 
 #[cfg(test)]
 mod sched_attr_flag_tests;

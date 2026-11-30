@@ -623,16 +623,38 @@ impl Syscall<'_> {
                     };
                     futex_deadline(timer_now(), timeout, Some(now))
                 };
+                let mut handed_off = false;
                 loop {
                     let cur = futex.load();
                     let owner = cur & FUTEX_TID_MASK;
                     if owner == 0 {
                         // Free (possibly with WAITERS / OWNER_DIED still set):
-                        // take it, keeping those flag bits so a later unlock
-                        // still visits the kernel and a robust owner-death
-                        // marker survives to the new owner (EOWNERDEAD).
-                        let new = tid | (cur & (FUTEX_WAITERS | FUTEX_OWNER_DIED));
-                        if futex.compare_exchange(cur, new).is_ok() {
+                        // take it the way `futex_lock_pi_atomic`
+                        // (kernel/futex/pi.c) does with no top waiter:
+                        //
+                        //     newval = uval & FUTEX_OWNER_DIED;
+                        //     newval |= vpid;
+                        //
+                        // The robust owner-death marker survives to the new
+                        // owner (EOWNERDEAD); a stale FUTEX_WAITERS does not,
+                        // or every later unlock of the mutex would come to
+                        // the kernel for nobody. Only while a waiter is
+                        // still queued here (the ones an unlock did not
+                        // wake) is WAITERS kept, as Linux keeps it by
+                        // attaching to that waiter's pi_state, so the next
+                        // unlock wakes them.
+                        //
+                        // A thread an UNLOCK_PI woke is the other case: Linux
+                        // hands it the lock in `wake_futex_pi` as
+                        // `FUTEX_WAITERS | vpid`, the bit set unconditionally,
+                        // and this retry is where that hand-off happens here.
+                        let kept = tid | (cur & FUTEX_OWNER_DIED);
+                        let new = if handed_off {
+                            futex.compare_exchange(cur, kept | FUTEX_WAITERS)
+                        } else {
+                            futex.compare_exchange_by_waiters(cur, kept | FUTEX_WAITERS, kept)
+                        };
+                        if new.is_ok() {
                             return Ok(0);
                         }
                         continue;
@@ -695,7 +717,11 @@ impl Syscall<'_> {
                     match res {
                         // Woken by UNLOCK_PI, or the word changed under us
                         // before we were queued: re-read and retry.
-                        Ok(_) | Err(ZxError::BAD_STATE) => continue,
+                        Ok(_) => {
+                            handed_off = true;
+                            continue;
+                        }
+                        Err(ZxError::BAD_STATE) => continue,
                         Err(ZxError::TIMED_OUT) => return Err(LxError::ETIMEDOUT),
                         Err(ZxError::CANCELED) => return Err(LxError::EINTR),
                         Err(e) => return Err(e.into()),
@@ -891,6 +917,27 @@ impl Syscall<'_> {
                 // queue from the per-process table would move those waiters
                 // onto a queue nobody else can ever reach -- they would sleep
                 // for good. Linux keys both sides through `get_futex_key`.
+                //
+                // A NULL PRIVATE target is a valid key on Linux, as a NULL
+                // private source is above: `get_futex_key` checks the
+                // alignment (EINVAL) and `access_ok` (a range check NULL
+                // passes) and keys on the address, so the call succeeds.
+                // There is no word here to hang a queue on (the table holds a
+                // reference to each word, and none can be made to address
+                // 0), so such a call wakes its `val` and moves nobody: the
+                // waiters Linux would park on a queue only a FUTEX_WAKE of
+                // NULL could reach stay where they were instead.
+                if private && uaddr2 == 0 {
+                    let res = futex.requeue(
+                        val3 as i32,
+                        val as _,
+                        0,
+                        &futex,
+                        None,
+                        cmd == FUTEX_CMP_REQUEUE,
+                    );
+                    return res.map_err(Into::into);
+                }
                 let requeue_futex = match (op & FUTEX_PRIVATE_FLAG == 0)
                     .then(|| self.shared_futex(uaddr2))
                     .flatten()

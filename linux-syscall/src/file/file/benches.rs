@@ -110,7 +110,7 @@ fn lseek_seek_from(b: &mut Bencher) {
 /// `fcntl(F_SETPIPE_SZ)`: rounded up to a power of two and bounded.
 #[bench]
 fn fcntl_pipe_size_round(b: &mut Bencher) {
-    b.iter(|| black_box(pipe_size_round(black_box(5000))));
+    b.iter(|| black_box(pipe_size_round(black_box(5000), 4096, false)));
 }
 
 /// `fallocate`'s `mode`, which is a small set of legal combinations.

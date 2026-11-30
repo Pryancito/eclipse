@@ -7,7 +7,7 @@ use core::convert::TryFrom;
 #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
 use xmas_elf::program::ProgramHeader;
 use xmas_elf::{
-    header::Class,
+    header::{Class, Machine},
     program::{Flags, SegmentData, Type},
     sections::{SectionData, SectionHeader, ShType, SHN_LORESERVE},
     symbol_table::{DynEntry64, Entry},
@@ -811,6 +811,11 @@ const R_X86_64_GLOB_DAT: u32 = 6;
 const R_X86_64_JUMP_SLOT: u32 = 7;
 /// See [`R_X86_64_64`].
 const R_RISCV_64: u32 = 2;
+/// See [`R_X86_64_64`]: the riscv64 PLT entry (`S`).
+const R_RISCV_JUMP_SLOT: u32 = 5;
+/// See [`R_X86_64_64`]: the aarch64 direct 64-bit write (`S + A`), what
+/// `ld.so` and `libc.so` carry for pointers to preemptible symbols. 0x101.
+const R_AARCH64_ABS64: u32 = 257;
 /// See [`R_X86_64_64`]. 0x401, written in decimal because decimal is the base
 /// `elf.h` writes the aarch64 block in.
 const R_AARCH64_GLOB_DAT: u32 = 1025;
@@ -856,17 +861,33 @@ enum RelocKind {
     Unknown,
 }
 
-/// Classify one relocation type. Arch-independent on purpose: the arms are
-/// not `cfg`-gated, so an aarch64 or riscv64 image handed to this loader is
-/// relocated correctly whatever the loader itself is running on, and a host
-/// test can reach every one of the ten numbers.
+/// `EM_RISCV`, which `xmas_elf` has no name for.
+const EM_RISCV: u16 = 243;
+
+/// Classify one relocation type of an image for `machine` (its `e_machine`).
+///
+/// Relocation types are processor-specific (ELF gABI): the number alone means
+/// nothing. This used to match the number across all three machines at once,
+/// so on x86_64 type 2 (`R_X86_64_PC32`, a 32-bit PC-relative field) was taken
+/// for `R_RISCV_64` and got an absolute 64-bit word written over it, 3
+/// (`R_X86_64_GOT32`) for `R_RISCV_RELATIVE`, and aarch64's `R_AARCH64_ABS64`
+/// (257) was skipped as unknown, leaving those pointers unrelocated.
+///
+/// Not `cfg`-gated on the loader's own arch: an aarch64 or riscv64 image is
+/// classified the same whatever the loader runs on, and a host test reaches
+/// every arm.
 #[inline]
-fn reloc_kind(ty: u32) -> RelocKind {
-    match ty {
-        R_X86_64_64 | R_X86_64_GLOB_DAT | R_X86_64_JUMP_SLOT | R_RISCV_64 | R_AARCH64_GLOB_DAT
-        | R_AARCH64_JUMP_SLOT => RelocKind::Symbol,
-        R_X86_64_RELATIVE | R_RISCV_RELATIVE | R_AARCH64_RELATIVE => RelocKind::BaseRelative,
-        R_X86_64_IRELATIVE => RelocKind::Irelative,
+fn reloc_kind(machine: Machine, ty: u32) -> RelocKind {
+    match (machine, ty) {
+        (Machine::X86_64, R_X86_64_64 | R_X86_64_GLOB_DAT | R_X86_64_JUMP_SLOT)
+        | (Machine::Other(EM_RISCV), R_RISCV_64 | R_RISCV_JUMP_SLOT)
+        | (Machine::AArch64, R_AARCH64_ABS64 | R_AARCH64_GLOB_DAT | R_AARCH64_JUMP_SLOT) => {
+            RelocKind::Symbol
+        }
+        (Machine::X86_64, R_X86_64_RELATIVE)
+        | (Machine::Other(EM_RISCV), R_RISCV_RELATIVE)
+        | (Machine::AArch64, R_AARCH64_RELATIVE) => RelocKind::BaseRelative,
+        (Machine::X86_64, R_X86_64_IRELATIVE) => RelocKind::Irelative,
         _ => RelocKind::Unknown,
     }
 }
@@ -1008,6 +1029,7 @@ impl ElfExt for ElfFile<'_> {
         let mut irelative: alloc::vec::Vec<(usize, usize)> = alloc::vec::Vec::new();
 
         let base = vmar.addr();
+        let machine = self.header.pt2.machine().as_machine();
         // `.dynsym` may be absent for binaries that only carry RELATIVE
         // relocations; resolve it lazily so those still get applied.
         let dynsym = self.dynsym().ok();
@@ -1067,7 +1089,7 @@ impl ElfExt for ElfFile<'_> {
             };
             found_any = true;
             for entry in entries.iter() {
-                match reloc_kind(entry.get_type()) {
+                match reloc_kind(machine, entry.get_type()) {
                     RelocKind::Symbol => {
                         let dynsym = match dynsym {
                             Some(dynsym) => dynsym,
@@ -2959,6 +2981,8 @@ mod reloc_type_tests {
             ("R_X86_64_64", R_X86_64_64, 1),
             ("R_RISCV_64", R_RISCV_64, 2),
             ("R_RISCV_RELATIVE", R_RISCV_RELATIVE, 3),
+            ("R_RISCV_JUMP_SLOT", R_RISCV_JUMP_SLOT, 5),
+            ("R_AARCH64_ABS64", R_AARCH64_ABS64, 257),
             ("R_X86_64_GLOB_DAT", R_X86_64_GLOB_DAT, 6),
             ("R_X86_64_JUMP_SLOT", R_X86_64_JUMP_SLOT, 7),
             ("R_X86_64_RELATIVE", R_X86_64_RELATIVE, 8),
@@ -2971,12 +2995,35 @@ mod reloc_type_tests {
         }
     }
 
+    // Relocation types are processor-specific (ELF gABI, "Relocation"): the
+    // same number means a different relocation on each machine, so a type is
+    // only ever classified together with the image's `e_machine`.
+    const X86_64: Machine = Machine::X86_64;
+    const AARCH64: Machine = Machine::AArch64;
+    const RISCV: Machine = Machine::Other(EM_RISCV);
+
     #[test]
     fn every_symbol_resolving_type_is_classified_as_one() {
-        // x86_64: direct 64-bit, GOT entry, PLT entry. riscv64: direct
-        // 64-bit. aarch64: GOT entry, PLT entry.
-        for ty in [1u32, 6, 7, 2, 1025, 1026] {
-            assert_eq!(reloc_kind(ty), RelocKind::Symbol, "type {}", ty);
+        // x86_64 (AMD64 psABI table 4.10): direct 64-bit, GOT entry, PLT
+        // entry. riscv64 (psABI): direct 64-bit and PLT entry. aarch64 (ELF
+        // for the Arm 64-bit Architecture): ABS64, GOT entry, PLT entry.
+        for (machine, ty) in [
+            (X86_64, 1u32),
+            (X86_64, 6),
+            (X86_64, 7),
+            (RISCV, 2),
+            (RISCV, 5),
+            (AARCH64, 257),
+            (AARCH64, 1025),
+            (AARCH64, 1026),
+        ] {
+            assert_eq!(
+                reloc_kind(machine, ty),
+                RelocKind::Symbol,
+                "{:?} type {}",
+                machine,
+                ty
+            );
         }
     }
 
@@ -2986,20 +3033,27 @@ mod reloc_type_tests {
     /// internal pointer is left unrelocated.
     #[test]
     fn every_base_relative_type_is_classified_as_one() {
-        for ty in [8u32, 3, 1027] {
-            assert_eq!(reloc_kind(ty), RelocKind::BaseRelative, "type {}", ty);
+        for (machine, ty) in [(X86_64, 8u32), (RISCV, 3), (AARCH64, 1027)] {
+            assert_eq!(
+                reloc_kind(machine, ty),
+                RelocKind::BaseRelative,
+                "{:?} type {}",
+                machine,
+                ty
+            );
         }
     }
 
     #[test]
     fn the_ifunc_type_is_its_own_kind_and_neither_of_the_other_two() {
-        assert_eq!(reloc_kind(37), RelocKind::Irelative);
         // Writing `B + A` for one would put the ADDRESS OF THE RESOLVER in
         // the GOT slot instead of what the resolver returns, so every call
         // through that slot would re-enter the resolver as if it were the
         // function it selects.
-        assert_ne!(reloc_kind(37), RelocKind::BaseRelative);
-        assert_ne!(reloc_kind(37), RelocKind::Symbol);
+        assert_eq!(reloc_kind(X86_64, 37), RelocKind::Irelative);
+        // 37 is only IRELATIVE on x86_64; elsewhere it is something else.
+        assert_eq!(reloc_kind(RISCV, 37), RelocKind::Unknown);
+        assert_eq!(reloc_kind(AARCH64, 37), RelocKind::Unknown);
     }
 
     /// A type this loader does not apply must never be mistaken for one it
@@ -3007,12 +3061,49 @@ mod reloc_type_tests {
     /// address the file chose.
     #[test]
     fn a_type_this_loader_does_not_apply_is_never_mistaken_for_one_it_does() {
-        // 0 is `R_*_NONE` on all three. 4, 5, 18, 36 and 38 are x86_64 types
-        // this loader has no answer for (PLT32, COPY, TPOFF64, TLSDESC,
-        // RELATIVE64), two of them either side of IRELATIVE. 1024 and 1028
-        // are the aarch64 numbers either side of the three it does name.
-        for ty in [0u32, 4, 5, 18, 36, 38, 1024, 1028] {
-            assert_eq!(reloc_kind(ty), RelocKind::Unknown, "type {}", ty);
+        for (machine, ty) in [
+            // 0 is `R_*_NONE` everywhere.
+            (X86_64, 0u32),
+            (RISCV, 0),
+            (AARCH64, 0),
+            // x86_64: 2 is R_X86_64_PC32 (32-bit, S + A - P) and 3 is
+            // R_X86_64_GOT32 -- the riscv64 numbers for 64 and RELATIVE,
+            // which wrote an absolute 64-bit word over a 32-bit field.
+            // 4, 5, 18, 36 and 38 are PLT32, COPY, TPOFF64, TLSDESC and
+            // RELATIVE64.
+            (X86_64, 2),
+            (X86_64, 3),
+            (X86_64, 4),
+            (X86_64, 5),
+            (X86_64, 18),
+            (X86_64, 36),
+            (X86_64, 38),
+            // 257 is ABS64 on aarch64 only, and the aarch64 numbers are
+            // nothing on the other two.
+            (X86_64, 257),
+            (RISCV, 257),
+            (X86_64, 1025),
+            (RISCV, 1027),
+            // riscv64 and aarch64 do not have the x86_64 numbers.
+            (RISCV, 1),
+            (RISCV, 6),
+            (RISCV, 8),
+            (AARCH64, 1),
+            (AARCH64, 7),
+            (AARCH64, 8),
+            (AARCH64, 1024),
+            (AARCH64, 1028),
+            // And a machine the loader does not know relocates nothing.
+            (Machine::X86, 1),
+            (Machine::X86, 8),
+        ] {
+            assert_eq!(
+                reloc_kind(machine, ty),
+                RelocKind::Unknown,
+                "{:?} type {}",
+                machine,
+                ty
+            );
         }
     }
 }

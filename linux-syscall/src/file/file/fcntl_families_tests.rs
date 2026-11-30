@@ -286,21 +286,28 @@ fn the_capacity_of_a_pipe_is_read_and_set_and_the_answer_is_the_rounded_size() {
             assert_eq!(sys.sys_fcntl(w, F_SETPIPE_SZ, 1).await, Ok(PIPE_MIN));
             assert_eq!(sys.sys_fcntl(r, F_GETPIPE_SZ, 0).await, Ok(PIPE_MIN));
 
-            // Zero and anything over the maximum are refused, each in its
-            // own way, and neither changes the capacity.
+            // Zero is below a page too, so it is a page (`round_pipe_size`;
+            // fcntl(2): "silently rounded up to the page size").
+            assert_eq!(sys.sys_fcntl(w, F_SETPIPE_SZ, 0).await, Ok(PIPE_MIN));
+            // Past 2^31 there is no size (`round_pipe_size` returns 0, and
+            // `pipe_set_size` answers EINVAL), for root as for anyone, and a
+            // refused resize leaves the capacity alone.
             assert_eq!(
-                sys.sys_fcntl(w, F_SETPIPE_SZ, 0).await,
+                sys.sys_fcntl(w, F_SETPIPE_SZ, (1 << 31) + 1).await,
                 Err(LxError::EINVAL)
-            );
-            assert_eq!(
-                sys.sys_fcntl(w, F_SETPIPE_SZ, OVER_THE_PIPE_MAX).await,
-                Err(LxError::EPERM)
             );
             assert_eq!(
                 sys.sys_fcntl(r, F_GETPIPE_SZ, 0).await,
                 Ok(PIPE_MIN),
                 "a refused resize changed the capacity anyway"
             );
+            // Past `pipe-max-size` is EPERM only without CAP_SYS_RESOURCE;
+            // this process is root, so it gets the size it asked for.
+            assert_eq!(
+                sys.sys_fcntl(w, F_SETPIPE_SZ, OVER_THE_PIPE_MAX).await,
+                Ok(2 * 1024 * 1024)
+            );
+            assert_eq!(sys.sys_fcntl(w, F_SETPIPE_SZ, PIPE_MIN).await, Ok(PIPE_MIN));
 
             // Shrinking below what is already queued is EBUSY, as
             // `pipe_set_size` answers: the bytes have nowhere to go.

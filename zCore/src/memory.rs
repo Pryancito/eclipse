@@ -83,7 +83,12 @@ const PAGE_BITS: usize = 12;
 /// | qemu,virt SMP 1 |  16 KiB
 /// | qemu,virt SMP 4 |  32 KiB
 /// | allwinner,nezha | 256 KiB
-#[cfg(not(feature = "libos"))]
+///
+/// Compiled into the test binary under libos as well, where no `init()`
+/// uses it, so that the only `cargo test` of this crate CI runs
+/// (`--features libos,linux`) reaches the boot pool's tests. See
+/// [`give_boot_pool`].
+#[cfg(any(not(feature = "libos"), test))]
 const MEMORY_SIZE: usize = 2 * 1024 * 1024;
 
 /// Page-aligned on purpose, and the alignment is load-bearing.
@@ -103,7 +108,7 @@ const MEMORY_SIZE: usize = 2 * 1024 * 1024;
 ///
 /// Page alignment rather than word alignment because the same pool backs
 /// `frame_alloc`, and its callers are handed addresses they take to be pages.
-#[cfg(not(feature = "libos"))]
+#[cfg(any(not(feature = "libos"), test))]
 #[repr(align(4096))]
 // The field is never read *through the type*: `init()` takes the static's
 // address with `addr_of_mut!` (a `&mut` to a `static mut` is what that macro
@@ -111,7 +116,7 @@ const MEMORY_SIZE: usize = 2 * 1024 * 1024;
 // reserve the space and to carry the alignment, which is the whole point.
 struct BootPool(#[allow(dead_code)] [u8; MEMORY_SIZE]);
 
-#[cfg(not(feature = "libos"))]
+#[cfg(any(not(feature = "libos"), test))]
 static mut MEMORY: BootPool = BootPool([0u8; MEMORY_SIZE]);
 
 unsafe impl GlobalAlloc for LockedHeap {
@@ -421,29 +426,49 @@ pub fn init() {
     }
     #[cfg(not(feature = "libos"))]
     unsafe {
-        let start = core::ptr::addr_of_mut!(MEMORY).cast::<u8>();
-        // `MEMORY_SIZE`, not the size written out a second time: the constant
-        // above is a per-board tuning knob (its own comment tabulates what
-        // different machines need), and a hand-written length beside it only
-        // agrees until someone turns the knob. Too small loses the rest of the
-        // pool; too large hands the buddy memory the static does not own.
-        let len = MEMORY_SIZE;
-        log::info!("MEMORY = {:#?}", start..start.add(len));
-        let mut heap = HEAP.0.lock();
-        let ptr = NonNull::new_unchecked(start);
-        heap.init(core::mem::size_of::<usize>().trailing_zeros() as _, ptr);
-        heap.transfer(ptr, len);
-        // This block is memory the heap manages, so it belongs in the total the
-        // heap reports -- `insert_regions` is the only other place that adds to
-        // it, and it runs later in boot. Without this line `heap_total()` was
-        // **zero** for the whole early-boot window and short by `MEMORY_SIZE`
-        // for ever after, and the reader that matters is the OOM banner in
-        // `lang.rs`: an allocation failure before `insert_regions` printed
-        // "used N / total 0 MiB", which reads as a broken counter rather than
-        // as the heap genuinely being the 2 MiB boot pool. `stats()` quoted the
-        // same short number to userspace.
-        TOTAL_MEMORY.fetch_add(len, Ordering::Relaxed);
+        give_boot_pool(&mut HEAP.0.lock(), &TOTAL_MEMORY);
     }
+}
+
+/// `init()`'s bare-metal half: hand the boot pool to `heap` and count it in
+/// `total`.
+///
+/// A function of its own, taking the heap and the counter as arguments, so
+/// that a test can give the pool to a heap of its own. CI compiles this
+/// crate's tests only with `libos`, where `init()` keeps no boot pool, and
+/// with the steps inline in `init()` the boot-pool tests were
+/// `cfg(not(feature = "libos"))` and never compiled anywhere.
+///
+/// # Safety
+///
+/// The pool must not already belong to an allocator: call it once per
+/// process.
+#[cfg(any(not(feature = "libos"), test))]
+unsafe fn give_boot_pool(
+    heap: &mut BuddyAllocator<27, UsizeBuddy, LinkedListBuddy>,
+    total: &AtomicUsize,
+) {
+    let start = core::ptr::addr_of_mut!(MEMORY).cast::<u8>();
+    // `MEMORY_SIZE`, not the size written out a second time: the constant
+    // above is a per-board tuning knob (its own comment tabulates what
+    // different machines need), and a hand-written length beside it only
+    // agrees until someone turns the knob. Too small loses the rest of the
+    // pool; too large hands the buddy memory the static does not own.
+    let len = MEMORY_SIZE;
+    log::info!("MEMORY = {:#?}", start..start.add(len));
+    let ptr = NonNull::new_unchecked(start);
+    heap.init(core::mem::size_of::<usize>().trailing_zeros() as _, ptr);
+    heap.transfer(ptr, len);
+    // This block is memory the heap manages, so it belongs in the total the
+    // heap reports -- `insert_regions` is the only other place that adds to
+    // it, and it runs later in boot. Without this line `heap_total()` was
+    // **zero** for the whole early-boot window and short by `MEMORY_SIZE`
+    // for ever after, and the reader that matters is the OOM banner in
+    // `lang.rs`: an allocation failure before `insert_regions` printed
+    // "used N / total 0 MiB", which reads as a broken counter rather than
+    // as the heap genuinely being the 2 MiB boot pool. `stats()` quoted the
+    // same short number to userspace.
+    total.fetch_add(len, Ordering::Relaxed);
 }
 
 /// 将一些内存区域注册到分配器。
@@ -1680,6 +1705,36 @@ mod heap_tests {
 
     // --- the boot pool itself ---------------------------------------------
 
+    /// What the allocator held, and what the total said, the instant the
+    /// boot pool was handed over: `(capacity, total)`.
+    ///
+    /// On bare metal that is `init()` itself, read by the fixture. Under
+    /// libos, the only build of these tests CI runs, `init()` keeps no pool,
+    /// so the pool goes once to a heap and a counter of the test's own
+    /// through [`give_boot_pool`], the same function `init()` calls. The
+    /// global `HEAP` never owns the pool under libos, so this gives it one
+    /// owner.
+    fn boot_pool_as_handed_over() -> (usize, usize) {
+        #[cfg(not(feature = "libos"))]
+        {
+            let _alone = alone_with_the_heap();
+            (
+                CAPACITY_AFTER_INIT.load(Ordering::Relaxed),
+                TOTAL_AFTER_INIT.load(Ordering::Relaxed),
+            )
+        }
+        #[cfg(feature = "libos")]
+        {
+            static HANDED: spin::Once<(usize, usize)> = spin::Once::new();
+            *HANDED.call_once(|| {
+                let mut heap = BuddyAllocator::<27, UsizeBuddy, LinkedListBuddy>::new();
+                let total = AtomicUsize::new(0);
+                unsafe { give_boot_pool(&mut heap, &total) };
+                (heap.capacity(), total.load(Ordering::Relaxed))
+            })
+        }
+    }
+
     /// The bug, and the one this file could never have found on its own: the
     /// 2 MiB boot pool is a `[u8; N]`, whose `align_of` is **1**, and `init()`
     /// hands it to a buddy whose minimum order is `size_of::<usize>()`. The
@@ -1689,7 +1744,6 @@ mod heap_tests {
     /// `init()`, before there is a heap to format a panic with. The kernel
     /// links were getting away with it on the linker's goodwill; on the host
     /// the static landed on an odd address and `init()` died.
-    #[cfg(not(feature = "libos"))]
     #[test]
     fn the_boot_pool_is_aligned_for_the_allocator_that_receives_it() {
         let base = core::ptr::addr_of!(MEMORY) as usize;
@@ -1713,17 +1767,15 @@ mod heap_tests {
     /// the length out by hand beside `MEMORY_SIZE`; the buddy's own `capacity`
     /// is the answer that does not go through this file's counters, so it says
     /// what was really transferred.
-    #[cfg(not(feature = "libos"))]
     #[test]
     fn the_whole_boot_pool_reaches_the_allocator() {
-        let _alone = alone_with_the_heap();
         assert_eq!(
             core::mem::size_of::<BootPool>(),
             MEMORY_SIZE,
             "aligning the pool changed its size"
         );
         assert_eq!(
-            CAPACITY_AFTER_INIT.load(Ordering::Relaxed),
+            boot_pool_as_handed_over().0,
             MEMORY_SIZE,
             "init() handed the allocator something other than the whole pool: the \
              length it transfers and the size of the static have to be the same \
@@ -1756,12 +1808,10 @@ mod heap_tests {
     /// writer -- runs later in boot. So `heap_total()` was **0** for the whole
     /// early window, and the reader is the OOM banner in `lang.rs`: a failed
     /// allocation there printed "used N / total 0 MiB".
-    #[cfg(not(feature = "libos"))]
     #[test]
     fn the_boot_pool_counts_as_memory_the_heap_manages() {
-        let _alone = alone_with_the_heap();
         assert_eq!(
-            TOTAL_AFTER_INIT.load(Ordering::Relaxed),
+            boot_pool_as_handed_over().1,
             MEMORY_SIZE,
             "the instant init() returned, the heap held the 2 MiB boot pool and \
              reported a total of that much instead: a total smaller than what the \
@@ -1771,6 +1821,7 @@ mod heap_tests {
         // And it stays true as regions arrive: what the heap reports as its
         // total is what the allocator was actually handed, which is the
         // invariant, and it does not depend on this fixture's own region.
+        let _alone = alone_with_the_heap();
         assert_eq!(
             heap_total(),
             HEAP.0.lock().capacity(),

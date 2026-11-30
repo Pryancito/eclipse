@@ -357,6 +357,31 @@ fn un_stall_no_tumba_la_enumeracion() {
         1,
         "sin descriptor de informe el ratón se queda sin endpoint"
     );
+    // Y cómo se sale del STALL. El controlador deja EP0 en Halted (xHCI 1.2
+    // §4.10.2.1) y no vuelve a mirar su anillo hasta un Reset Endpoint
+    // (§4.8.3), así que cualquier cosa que se encole antes, incluido un
+    // CLEAR_FEATURE, se queda ahí hasta que se le agota el plazo. Al
+    // dispositivo no le hace falta ninguno: un STALL de protocolo en la
+    // tubería por defecto lo borra el siguiente SETUP (USB 2.0 §8.5.3.4), y
+    // Linux sólo resetea el lado del host (`xhci_handle_halted_endpoint`).
+    assert_eq!(
+        hw.halted_doorbells(),
+        alloc::vec![],
+        "se ha tocado el timbre de EP0 en Halted, antes de su Reset Endpoint"
+    );
+    assert!(
+        !hw.requests(1)
+            .iter()
+            .any(|s| s.bmrt == 0x02 && s.breq == 0x01),
+        "un STALL de protocolo en EP0 no se limpia con CLEAR_FEATURE: {:?}",
+        hw.requests(1)
+    );
+    let resets = hw
+        .commands()
+        .iter()
+        .filter(|c| c.ty == 14 && c.dci == 1)
+        .count();
+    assert_eq!(resets, 3, "un Reset Endpoint por cada STALL de EP0");
 }
 
 /// Un puerto que dice tener algo conectado pero nunca negocia una velocidad

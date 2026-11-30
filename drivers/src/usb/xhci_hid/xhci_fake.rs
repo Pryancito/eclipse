@@ -1134,6 +1134,8 @@ struct Ep0 {
     node: usize,
     deq: u64,
     cycle: bool,
+    /// El endpoint está en Halted (xHCI 1.2 §4.8.3): un STALL lo dejó así.
+    halted: bool,
 }
 
 /// El anillo de un endpoint que no es EP0, por donde salen los informes.
@@ -1141,6 +1143,19 @@ struct Ep0 {
 struct EpIn {
     deq: u64,
     cycle: bool,
+    /// Igual que en EP0: Halted hasta un Reset Endpoint.
+    halted: bool,
+}
+
+/// Lo que hace un error de transferencia con el endpoint (xHCI 1.2
+/// §4.10.2): Stall, Babble y USB Transaction Error lo dejan en Halted, y un
+/// endpoint en Halted no vuelve a mirar su anillo, toquen lo que toquen su
+/// timbre, hasta que el software le mande un Reset Endpoint (§4.6.8), que lo
+/// deja en Stopped. Su TR Dequeue Pointer se queda en el TRB que falló: lo
+/// mueve el software con Set TR Dequeue Pointer (§4.6.10).
+fn halts_the_endpoint(cc: u32) -> bool {
+    // 3 Babble Detected, 4 USB Transaction Error, 6 Stall Error.
+    matches!(cc, 3 | 4 | TRB_CC_STALL)
 }
 
 /// Un dispositivo y por dónde se llega a él.
@@ -1237,6 +1252,10 @@ struct Fake {
     /// Anillos de los endpoints que no son EP0, como `((slot, dci), estado)`.
     /// Se descubren al primer timbre, leyendo el contexto de salida.
     eps: Vec<((u8, u8), EpIn)>,
+    /// Cada timbre que llegó a un endpoint en Halted, como `(slot, dci)`. El
+    /// controlador no hace nada con ellos (§4.8.3), así que lo que el driver
+    /// encola detrás se queda en el anillo hasta que se le agote el plazo.
+    halted_doorbells: Vec<(u8, u8)>,
 }
 
 std::thread_local! {
@@ -1498,6 +1517,16 @@ fn run_command_ring(st: &mut Fake) {
         if ty == 11 && !bind_ep0(st, cmd.slot, cmd.param) {
             cc = TRB_CC_PARAM;
         }
+        // Reset Endpoint (§4.6.8) saca de Halted a Stopped; sobre un endpoint
+        // que no está en Halted es un Context State Error. Set TR Dequeue
+        // Pointer (§4.6.10) mueve el consumidor del anillo, y sobre uno en
+        // Halted también es un Context State Error: hay que resetearlo antes.
+        // (El spec pide además Stopped, no Running, para el Set TR Dequeue;
+        // aquí se deja pasar sobre Running, que es como el driver sale de un
+        // plazo agotado sin Stop Endpoint y no es lo que se está midiendo.)
+        if ty == 14 || ty == 16 {
+            cc = endpoint_command(st, ty, cmd);
+        }
         // Evaluate Context (§6.4.3.6): aquí sólo se mira lo que el driver lo
         // usa para cambiar, que es el tamaño de paquete de EP0.
         if ty == 13 {
@@ -1524,6 +1553,40 @@ fn run_command_ring(st: &mut Fake) {
         );
         st.cmd_deq += 16;
     }
+}
+
+/// Reset Endpoint (14) o Set TR Dequeue Pointer (16) sobre el endpoint que
+/// nombra el comando: el código de terminación que contesta el controlador.
+fn endpoint_command(st: &mut Fake, ty: u32, cmd: SeenCmd) -> u32 {
+    const CONTEXT_STATE_ERROR: u32 = 19;
+    let (halted, deq, cycle): (&mut bool, &mut u64, &mut bool) = if cmd.dci == 1 {
+        match st.ep0.get_mut(cmd.slot as usize).and_then(|e| e.as_mut()) {
+            Some(e) => (&mut e.halted, &mut e.deq, &mut e.cycle),
+            None => return CONTEXT_STATE_ERROR,
+        }
+    } else {
+        match st.eps.iter_mut().find(|(k, _)| *k == (cmd.slot, cmd.dci)) {
+            Some((_, e)) => (&mut e.halted, &mut e.deq, &mut e.cycle),
+            // Un endpoint al que aún no le llegó ningún timbre está en
+            // Running y no tiene nada que resetear; su anillo se lee del
+            // contexto al primer timbre.
+            None if ty == 14 => return CONTEXT_STATE_ERROR,
+            None => return st.cmd_cc,
+        }
+    };
+    if ty == 14 {
+        if !*halted {
+            return CONTEXT_STATE_ERROR;
+        }
+        *halted = false;
+    } else {
+        if *halted {
+            return CONTEXT_STATE_ERROR;
+        }
+        *deq = cmd.param & !0xf;
+        *cycle = (cmd.param & 1) != 0;
+    }
+    st.cmd_cc
 }
 
 /// Apunta el anillo de EP0 de un slot, leyendo su contexto de entrada igual
@@ -1577,6 +1640,7 @@ fn bind_ep0(st: &mut Fake, slot: u8, input_ctx: u64) -> bool {
             node,
             deq: ring & !0xf,
             cycle: (ring & 1) != 0,
+            halted: false,
         });
     }
     true
@@ -1651,6 +1715,10 @@ fn run_ep0(st: &mut Fake, slot: u8) {
     let Some(mut ep) = st.ep0.get(slot as usize).copied().flatten() else {
         return;
     };
+    if ep.halted {
+        st.halted_doorbells.push((slot, 1));
+        return;
+    }
     loop {
         let addr = ep.deq as usize;
         let ctrl = peek(addr + 12);
@@ -1678,6 +1746,7 @@ fn run_ep0(st: &mut Fake, slot: u8) {
         let mut cur = ep;
         cur.deq += 16;
         let mut data_phys = 0u64;
+        let mut data_trb = 0u64;
         let Some((status_phys, after)) = ({
             let mut found = None;
             for _ in 0..2 {
@@ -1689,7 +1758,10 @@ fn run_ep0(st: &mut Fake, slot: u8) {
                 let t = (c >> 10) & 0x3f;
                 cur.deq += 16;
                 match t {
-                    TY_DATA => data_phys = peek64(a),
+                    TY_DATA => {
+                        data_phys = peek64(a);
+                        data_trb = a as u64;
+                    }
                     TY_STATUS => {
                         found = Some((a as u64, cur));
                         break;
@@ -1701,8 +1773,24 @@ fn run_ep0(st: &mut Fake, slot: u8) {
         }) else {
             break;
         };
-        ep = after;
         let answer = st.devs.get_mut(ep.node).and_then(|n| n.dev.answer(setup));
+        if let Some((_, cc)) = answer {
+            if halts_the_endpoint(cc) {
+                // El Setup siempre se acepta (USB 2.0 §8.5.3): lo que se
+                // rechaza es la etapa de datos o, si no la hay, la de estado.
+                // Ahí se queda el consumidor, y ahí se para el endpoint.
+                ep.deq = if data_trb != 0 { data_trb } else { status_phys };
+                ep.halted = true;
+                post_event(
+                    st,
+                    ep.deq,
+                    cc << 24,
+                    TRB_EVT_TRANSFER | ((slot as u32) << 24) | (1 << 16),
+                );
+                break;
+            }
+        }
+        ep = after;
         let Some((data, cc)) = answer else {
             // Ni dispositivo ni respuesta: el driver se queda esperando su
             // plazo, que es lo que ve cuando el aparato no está.
@@ -1752,9 +1840,14 @@ fn run_ep_in(st: &mut Fake, slot: u8, dci: u8) {
             EpIn {
                 deq: raw & !0xf,
                 cycle: (raw & 1) != 0,
+                halted: false,
             }
         }
     };
+    if ep.halted {
+        st.halted_doorbells.push((slot, dci));
+        return;
+    }
     loop {
         let addr = ep.deq as usize;
         let ctrl = peek(addr + 12);
@@ -1797,7 +1890,6 @@ fn run_ep_in(st: &mut Fake, slot: u8, dci: u8) {
                 core::ptr::copy_nonoverlapping(payload.as_ptr(), buf as *mut u8, n);
             }
         }
-        ep.deq += 16;
         let residual = (len - n) as u32;
         post_event(
             st,
@@ -1805,6 +1897,13 @@ fn run_ep_in(st: &mut Fake, slot: u8, dci: u8) {
             (residual & 0x00ff_ffff) | (cc << 24),
             TRB_EVT_TRANSFER | ((slot as u32) << 24) | ((dci as u32) << 16),
         );
+        if halts_the_endpoint(cc) {
+            // El consumidor se queda en el TRB que falló y el endpoint deja
+            // de mirar el anillo hasta un Reset Endpoint.
+            ep.halted = true;
+            break;
+        }
+        ep.deq += 16;
     }
     match st.eps.iter_mut().find(|(k, _)| *k == (slot, dci)) {
         Some(e) => e.1 = ep,
@@ -1836,9 +1935,14 @@ fn run_ep_out(st: &mut Fake, slot: u8, dci: u8) {
             EpIn {
                 deq: raw & !0xf,
                 cycle: (raw & 1) != 0,
+                halted: false,
             }
         }
     };
+    if ep.halted {
+        st.halted_doorbells.push((slot, dci));
+        return;
+    }
     loop {
         let addr = ep.deq as usize;
         let ctrl = peek(addr + 12);
@@ -1971,6 +2075,7 @@ impl Hw {
                 ep0: (0..=256).map(|_| None).collect(),
                 eval_mps: Vec::new(),
                 eps: Vec::new(),
+                halted_doorbells: Vec::new(),
             });
         });
         hw
@@ -2465,6 +2570,12 @@ impl Hw {
 
     pub(super) fn doorbells(&self) -> Vec<(u8, u8)> {
         self.with(|st| st.doorbells.clone())
+    }
+
+    /// Los timbres que llegaron a un endpoint en Halted, que el controlador
+    /// no atiende (xHCI 1.2 §4.8.3), como `(slot, dci)`.
+    pub(super) fn halted_doorbells(&self) -> Vec<(u8, u8)> {
+        self.with(|st| st.halted_doorbells.clone())
     }
 
     pub(super) fn iman(&self) -> u32 {

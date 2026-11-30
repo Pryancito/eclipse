@@ -6,9 +6,9 @@ use crate::{
     error::{LxError, LxResult},
     fs::FileLike,
     net::{
-        shutdown_sides, AddressFamily, Endpoint, Socket, SocketType, SysResult, ARPHRD_ETHER,
-        ARPHRD_LOOPBACK, IFF_BROADCAST, IFF_CHANGE_ALL, IFF_LOOPBACK, IFF_LOWER_UP, IFF_MULTICAST,
-        IFF_RUNNING, IFF_UP,
+        AddressFamily, Endpoint, Socket, SocketType, SysResult, ARPHRD_ETHER, ARPHRD_LOOPBACK,
+        IFF_BROADCAST, IFF_CHANGE_ALL, IFF_LOOPBACK, IFF_LOWER_UP, IFF_MULTICAST, IFF_RUNNING,
+        IFF_UP,
     },
 };
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
@@ -1015,13 +1015,14 @@ impl Socket for NetlinkSocketState {
         Err(LxError::EOPNOTSUPP)
     }
 
-    fn shutdown(&self, howto: usize) -> SysResult {
-        // Netlink has no half-close to act on, but `howto` is still checked:
-        // userland that calls `shutdown()` before `close()` on a netlink fd
-        // must get success for `SHUT_RD`/`WR`/`RDWR` and `EINVAL` past that,
-        // the same gate `__sys_shutdown_sock` runs before any protocol ops.
-        let _ = shutdown_sides(howto)?;
-        Ok(0)
+    fn shutdown(&self, _howto: usize) -> SysResult {
+        // Netlink has no half-close at all: `netlink_ops.shutdown` is
+        // `sock_no_shutdown` (net/netlink/af_netlink.c), which answers
+        // `-EOPNOTSUPP` whatever `how` is. `__sys_shutdown_sock` checks no
+        // `how` of its own -- the `EINVAL` for a bad one is each protocol's
+        // (`inet_shutdown`, `unix_shutdown`) -- so there is nothing to
+        // check before refusing.
+        Err(LxError::EOPNOTSUPP)
     }
 
     async fn accept(&self) -> LxResult<(Arc<dyn FileLike>, Endpoint)> {
@@ -2465,17 +2466,20 @@ mod netlink_tests {
         assert_eq!(q[0][0], 10u8);
     }
 
-    /// `shutdown` on netlink is a no-op for the three valid `how` values, but
-    /// used to succeed for anything — `shutdown(nl, 99)` returned 0 where
-    /// Linux says `EINVAL`.
+    /// `shutdown` on netlink is `EOPNOTSUPP` for every `how`, valid or not:
+    /// `netlink_ops.shutdown = sock_no_shutdown`. It used to succeed for
+    /// anything, and then for the three valid values, where Linux succeeds
+    /// for none.
     #[test]
-    fn shutdown_refuses_a_how_that_is_not_a_how() {
+    fn shutdown_is_not_supported_on_netlink() {
         let nl = NetlinkSocketState::default();
-        assert!(Socket::shutdown(&nl, 0).is_ok());
-        assert!(Socket::shutdown(&nl, 1).is_ok());
-        assert!(Socket::shutdown(&nl, 2).is_ok());
-        assert_eq!(Socket::shutdown(&nl, 3), Err(LxError::EINVAL));
-        assert_eq!(Socket::shutdown(&nl, 99), Err(LxError::EINVAL));
+        for how in [0, 1, 2, 3, 99] {
+            assert_eq!(
+                Socket::shutdown(&nl, how),
+                Err(LxError::EOPNOTSUPP),
+                "{how}"
+            );
+        }
     }
 
     /// `getsockopt(SO_TYPE)` must report the type passed to `socket(2)`,

@@ -111,7 +111,11 @@ impl From<PTF> for MMUFlags {
         if f.contains(PTF::USER_ACCESSIBLE) {
             ret |= Self::USER;
         }
-        if f.contains(PTF::NO_CACHE | PTF::WRITE_THROUGH) {
+        // PCD selects PAT entry 2 (or 6, or 3/7 with PWT); the kernel only
+        // reprograms entry 7, and entries 2/3/6 are UC-/UC out of reset, so
+        // PCD with or without PWT is an uncached page (SDM Vol. 3A 13.12.3,
+        // table 13-11).
+        if f.contains(PTF::NO_CACHE) {
             ret |= Self::CACHE_1;
         }
         ret

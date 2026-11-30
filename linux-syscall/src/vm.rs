@@ -1143,7 +1143,7 @@ impl Syscall<'_> {
         // meant something only while `MAX_MMAP_LEN` was an arbitrary number
         // BELOW the address space; now that it is the address space, the two
         // refuse exactly the same lengths and the second one can never fire.
-        let (old_len, new_len) = mremap_args(old_addr, old_len, new_len)?;
+        let (old_len, new_len) = mremap_args(old_addr, old_len, new_len, at_new_addr)?;
 
         let proc = self.zircon_process();
         let pid = proc.id();
@@ -2002,7 +2002,24 @@ fn mlock_args(addr: usize, len: usize) -> LxResult<Option<(usize, usize)>> {
 /// page-aligned, and neither length may be empty or run off the end of the
 /// address space. A zero `old_len` is the `MAP_SHARED` duplication trick, which
 /// this kernel does not support.
-fn mremap_args(old_addr: usize, old_len: usize, new_len: usize) -> LxResult<(usize, usize)> {
+///
+/// A `new_len` too long for the address space has two answers, and which one
+/// depends on `fixed`, whether the call named its destination. The only
+/// length check of `mremap` itself that is `EINVAL` is
+/// `if (!PAGE_ALIGN(new_len))`, a length that rounds to nothing. "The new
+/// length is silly" (`new_len > TASK_SIZE`, `EINVAL`) is asked only on the
+/// way to a named address (`mremap_to`, or `vrm_implies_new_addr` from 6.15).
+/// A plain grow, `MREMAP_MAYMOVE` or not, fails in `get_unmapped_area()`,
+/// which answers `-ENOMEM` for `len > TASK_SIZE`. mremap(2) says the same
+/// ("ENOMEM: the area cannot be expanded"). Allocators depend on the
+/// difference: a realloc path reads EINVAL as "my arguments are wrong",
+/// and reads ENOMEM as a reason to fall back to malloc and copy.
+fn mremap_args(
+    old_addr: usize,
+    old_len: usize,
+    new_len: usize,
+    fixed: bool,
+) -> LxResult<(usize, usize)> {
     let old_len = match user_range(old_addr, old_len) {
         UserRange::Pages(len) => len,
         UserRange::Empty | UserRange::Beyond => return Err(LxError::EINVAL),
@@ -2014,7 +2031,11 @@ fn mremap_args(old_addr: usize, old_len: usize, new_len: usize) -> LxResult<(usi
     // where it likes -- so it is bounded against the address space as a whole.
     let new_len = match user_range(0, new_len) {
         UserRange::Pages(len) => len,
-        UserRange::Empty | UserRange::Beyond => return Err(LxError::EINVAL),
+        UserRange::Empty => return Err(LxError::EINVAL),
+        // `!PAGE_ALIGN(new_len)`: it rounds (wrapping) to nothing.
+        UserRange::Beyond if roundup_pages(new_len) == 0 => return Err(LxError::EINVAL),
+        UserRange::Beyond if fixed => return Err(LxError::EINVAL),
+        UserRange::Beyond => return Err(LxError::ENOMEM),
     };
     Ok((old_len, new_len))
 }
@@ -2634,7 +2655,7 @@ mod mm_range_tests {
                 madvise_args(addr, len, MADV_DONTNEED).map(|_| ()),
             ),
             ("mlock", mlock_args(addr, len).map(|_| ())),
-            ("mremap", mremap_args(addr, len, len).map(|_| ())),
+            ("mremap", mremap_args(addr, len, len, false).map(|_| ())),
         ]
     }
 
@@ -2703,15 +2724,18 @@ mod mm_range_tests {
         );
         assert_eq!(mlock_args(0x1000, len), Ok(None));
         assert_eq!(mlock_args(0x1000, 1 << 63), Err(LxError::ENOMEM));
-        assert_eq!(mremap_args(0x1000, len, PAGE), Err(LxError::EINVAL));
-        assert_eq!(mremap_args(0x1000, PAGE, len), Err(LxError::EINVAL));
+        assert_eq!(mremap_args(0x1000, len, PAGE, false), Err(LxError::EINVAL));
+        // `usize::MAX` rounds to nothing, which `!PAGE_ALIGN(new_len)` refuses
+        // whether or not a destination was named.
+        assert_eq!(mremap_args(0x1000, PAGE, len, false), Err(LxError::EINVAL));
+        assert_eq!(mremap_args(0x1000, PAGE, len, true), Err(LxError::EINVAL));
     }
 
     #[test]
     fn an_empty_range_is_a_bad_argument_only_to_the_two_that_must_move_something() {
         assert_eq!(munmap_args(0x1000, 0), Err(LxError::EINVAL));
-        assert_eq!(mremap_args(0x1000, 0, PAGE), Err(LxError::EINVAL));
-        assert_eq!(mremap_args(0x1000, PAGE, 0), Err(LxError::EINVAL));
+        assert_eq!(mremap_args(0x1000, 0, PAGE, false), Err(LxError::EINVAL));
+        assert_eq!(mremap_args(0x1000, PAGE, 0, false), Err(LxError::EINVAL));
         // The rest answer an honest zero. `mprotect` in particular: Linux
         // returns before it looks at a single VMA, and the VMAR below refuses
         // a zero-length protect, so this is the difference between 0 and a
@@ -2768,7 +2792,10 @@ mod mm_range_tests {
         // `old_addr` instead, a grow of a mapping near the top of the space is
         // refused for a room problem that moving it is there to solve.
         let old = USER_ASPACE_END - PAGE;
-        assert_eq!(mremap_args(old, PAGE, 16 * PAGE), Ok((PAGE, 16 * PAGE)));
+        assert_eq!(
+            mremap_args(old, PAGE, 16 * PAGE, false),
+            Ok((PAGE, 16 * PAGE))
+        );
     }
 
     #[test]
@@ -2801,7 +2828,7 @@ mod mm_range_tests {
         assert_eq!(mincore_args(top, PAGE), Ok(1));
         assert_eq!(madvise_args(top, PAGE, MADV_DONTNEED), Ok(Some(PAGE)));
         assert_eq!(mlock_args(top, PAGE), Ok(Some((top, USER_ASPACE_END))));
-        assert_eq!(mremap_args(top, PAGE, PAGE), Ok((PAGE, PAGE)));
+        assert_eq!(mremap_args(top, PAGE, PAGE, false), Ok((PAGE, PAGE)));
     }
 
     #[test]
@@ -3767,52 +3794,7 @@ mod mmap_wire_numbers_tests {
 }
 
 #[cfg(test)]
-mod mprotect_prot_tests {
-    //! `mprotect` validates its protection word and `mmap` does not. Both
-    //! used to truncate, so `mprotect` accepted a protection this kernel
-    //! cannot give and told the caller it had it.
-
-    use super::*;
-
-    #[test]
-    fn the_three_ordinary_protections_come_through() {
-        assert_eq!(mprotect_prot(0), Ok(MmapProt::empty()));
-        assert_eq!(mprotect_prot(1), Ok(MmapProt::READ));
-        assert_eq!(
-            mprotect_prot(7),
-            Ok(MmapProt::READ | MmapProt::WRITE | MmapProt::EXEC)
-        );
-    }
-
-    /// A bit `arch_validate_prot` does not know is `EINVAL`. Truncating
-    /// turned `PROT_READ | 0x40` into a read-only mapping.
-    #[test]
-    fn a_protection_bit_that_does_not_exist_is_refused() {
-        for stray in [0x10usize, 0x40, 1 << 30, 1 << 62] {
-            assert_eq!(mprotect_prot(stray), Err(LxError::EINVAL), "{:#x}", stray);
-            assert_eq!(
-                mprotect_prot(stray | 1),
-                Err(LxError::EINVAL),
-                "{:#x} with PROT_READ",
-                stray
-            );
-        }
-    }
-
-    /// `PROT_SEM` is accepted and does nothing here; the growth bits are
-    /// accepted one at a time and refused together, which is the check Linux
-    /// runs before it masks them off.
-    #[test]
-    fn the_flags_linux_accepts_but_does_not_act_on_are_accepted() {
-        assert_eq!(mprotect_prot(PROT_SEM | 1), Ok(MmapProt::READ));
-        assert_eq!(mprotect_prot(PROT_GROWSDOWN | 1), Ok(MmapProt::READ));
-        assert_eq!(mprotect_prot(PROT_GROWSUP | 1), Ok(MmapProt::READ));
-        assert_eq!(
-            mprotect_prot(PROT_GROWSDOWN | PROT_GROWSUP | 1),
-            Err(LxError::EINVAL)
-        );
-    }
-}
+mod mprotect_prot_tests;
 
 #[cfg(test)]
 mod benches;
