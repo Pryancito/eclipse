@@ -8,13 +8,23 @@ use lock::Mutex;
 
 struct FakeCfg {
     space: Mutex<[u32; 64]>,
+    /// Las palabras con un registro de estado y su máscara: los bits que **no
+    /// guardan lo que se escribe**. Un uno los borra (RW1C) y un cero los deja
+    /// como estaban, que para los de sólo lectura viene a ser lo mismo. El
+    /// estado de `0x06` lo tiene todo dispositivo (PCI 3.0 §6.2.3).
+    status: Mutex<alloc::vec::Vec<(u16, u32)>>,
 }
 
 impl FakeCfg {
     fn new() -> Self {
         Self {
             space: Mutex::new([0u32; 64]),
+            status: Mutex::new(alloc::vec![(0x04, 0xffff_0000)]),
         }
+    }
+    /// La palabra `off` lleva un registro de estado en los bits de `mask`.
+    fn con_estado(&self, off: u16, mask: u32) {
+        self.status.lock().push((off, mask));
     }
     fn pon(&self, off: u16, val: u32) {
         self.space.lock()[off as usize / 4] = val;
@@ -41,7 +51,15 @@ impl PortOps for FakeCfg {
         unreachable!("sólo se usa la palabra entera")
     }
     unsafe fn write32(&self, port: u32, val: u32) {
-        self.pon((port & 0xff) as u16, val)
+        let off = (port & 0xff) as u16;
+        let mask = self
+            .status
+            .lock()
+            .iter()
+            .find(|(o, _)| *o == off)
+            .map_or(0, |(_, m)| *m);
+        let viejo = self.saca(off);
+        self.pon(off, (val & !mask) | (viejo & mask & !val))
     }
 }
 
@@ -132,13 +150,86 @@ fn writing_a_capability_control_leaves_the_id_and_next_pointer_alone() {
 }
 
 /// Y el registro de comando en `0x04` cambia la mitad baja sin tocar el
-/// estado, que es la alta.
+/// estado, que es la alta. **Tampoco sus bits RW1C**: PCI 3.0 §6.2.3, los bits
+/// 15:11 y 8 del estado (paridad, abortos, error del sistema) se borran
+/// escribiendo un uno, así que volver a escribir lo que se leyó los borra.
+/// Linux `pci_generic_config_write32` avisa de que leer-cambiar-escribir 32
+/// bits para un campo de 16 "may corrupt adjacent RW1C bits". Cada escritura
+/// del comando se llevaba un Received Master Abort que AER o el driver iban a
+/// leer.
 #[test]
 fn writing_the_command_register_does_not_touch_the_status_beside_it() {
     let cfg = FakeCfg::new();
-    cfg.pon(0x04, 0x0290_0000);
+    // 0x2000: Received Master Abort, RW1C. 0x0290: bits de sólo lectura.
+    cfg.pon(0x04, 0x2290_0000);
     unsafe { cfg_write16(&cfg, AM, LOC, 0x04, 0x0007) };
-    assert_eq!(cfg.saca(0x04), 0x0290_0007);
+    assert_eq!(
+        cfg.saca(0x04),
+        0x2290_0007,
+        "se borró un bit RW1C del estado"
+    );
+    // Y un byte del comando, igual.
+    unsafe { cfg_write8(&cfg, AM, LOC, 0x05, 0x04) };
+    assert_eq!(
+        cfg.saca(0x04),
+        0x2290_0407,
+        "se borró un bit RW1C del estado"
+    );
+}
+
+/// Y lo mismo junto a los controles de la capacidad PCI Express: Device
+/// Status (`cap + 0x0a`, RW1C en los bits 3:0), Link Status (`cap + 0x12`,
+/// LBMS y LABS) y Slot Status (`cap + 0x1a`). Escribir Device Control (un FLR,
+/// el MaxReadReq) o Link Control no puede borrar lo que está latcheado al lado.
+#[test]
+fn writing_a_pcie_control_does_not_clear_the_status_beside_it() {
+    let cfg = FakeCfg::new();
+    // Lista de capacidades (estado bit 4), que empieza en 0x40 con la de PCIe
+    // (id 0x10) y acaba ahí.
+    cfg.pon(0x04, 0x0010_0000);
+    cfg.pon(0x34, 0x40);
+    cfg.pon(0x40, 0x0002_0010);
+    for (ctl, latched) in [(0x48u16, 0x0001u32), (0x50, 0x4000), (0x58, 0x0001)] {
+        cfg.con_estado(ctl, 0xffff_0000);
+        cfg.pon(ctl, latched << 16);
+        unsafe { cfg_write16(&cfg, AM, LOC, ctl, 0x1234) };
+        assert_eq!(
+            cfg.saca(ctl),
+            latched << 16 | 0x1234,
+            "se borró el estado latcheado junto a {:#x}",
+            ctl
+        );
+    }
+}
+
+/// Y donde la otra mitad **no** es un estado se deja como estaba, no a cero:
+/// la línea de interrupción junto al control del puente (`0x3c`/`0x3e`), o la
+/// mitad alta del BAR 3 de un dispositivo de tipo 0 en `0x1c`, que en un
+/// puente sería el estado secundario.
+#[test]
+fn a_neighbour_that_is_not_a_status_keeps_its_value() {
+    let cfg = FakeCfg::new();
+    cfg.pon(0x3c, 0x0000_010b);
+    unsafe { cfg_write16(&cfg, AM, LOC, 0x3e, 0x0040) };
+    assert_eq!(
+        cfg.saca(0x3c),
+        0x0040_010b,
+        "se perdió la línea de interrupción"
+    );
+    cfg.pon(0x1c, 0xfe00_0000);
+    unsafe { cfg_write16(&cfg, AM, LOC, 0x1c, 0x0000) };
+    assert_eq!(
+        cfg.saca(0x1c),
+        0xfe00_0000,
+        "se perdió la mitad alta del BAR 3"
+    );
+    // En un puente (cabecera de tipo 1) `0x1e` es el estado secundario.
+    let cfg = FakeCfg::new();
+    cfg.pon(0x0c, 0x0001_0000);
+    cfg.con_estado(0x1c, 0xffff_0000);
+    cfg.pon(0x1c, 0x2000_0000);
+    unsafe { cfg_write16(&cfg, AM, LOC, 0x1c, 0x00f0) };
+    assert_eq!(cfg.saca(0x1c), 0x2000_00f0, "se borró el estado secundario");
 }
 
 /// Un byte va a su byte, sin llevarse los otros tres.

@@ -79,21 +79,37 @@ fn an_address_that_does_not_fit_cannot_spill_into_the_neighbouring_field() {
 
 /// Se espera a que la logica quede quieta **antes y despues**: antes porque
 /// `MAN` escrito mientras hay una transaccion en marcha la pisa, y despues
-/// porque hasta que acaba el dato que hay en `MAN` es el de la anterior.
+/// porque hasta que acaba el dato que hay en `MAN` es el de la anterior (Linux
+/// `macb_mdio_read_c22`: `macb_mdio_wait_for_idle` a los dos lados).
+///
+/// El falso tarda [`MDIO_BUSY_READS`] lecturas de `NSR` en acabar, como un bus
+/// de verdad tarda unos 64 ciclos de MDC: un driver que leyera `MAN` justo
+/// despues de escribirlo se llevaria la palabra de la orden, no el dato.
 #[test]
 fn a_transaction_waits_for_the_bus_on_both_sides() {
     let hw = Hw::new();
-    let marca = hw.write_mark();
     hw.set_phy(DEFAULT_PHY_ADDR, MII_PHYSID1, 0x600D);
+    let marca = hw.write_mark();
+    let lecturas = hw.read_mark();
     assert_eq!(
         hw.mac().mdio_read(DEFAULT_PHY_ADDR, MII_PHYSID1),
         Ok(0x600D)
     );
-    // La espera no escribe nada, asi que lo que se puede comprobar es que el
-    // dato que vuelve es el de ESTA transaccion: si no se esperara al final,
-    // seria el de la anterior.
     assert_eq!(hw.writes_since(marca), vec![MAN]);
+    // Antes de escribir `MAN` se miro `NSR` al menos una vez, y despues hasta
+    // que acabo: las lecturas de la transaccion mas la de antes.
+    assert!(
+        hw.reads_since(lecturas, NSR) > MDIO_BUSY_READS as usize,
+        "no espero a los dos lados: {} lecturas de NSR",
+        hw.reads_since(lecturas, NSR)
+    );
     assert_ne!(hw.peek(NSR) & NSR_IDLE, 0, "el bus quedo ocupado");
+
+    // Y una escritura tampoco vuelve antes de que el PHY tenga el dato.
+    hw.mac()
+        .mdio_write(DEFAULT_PHY_ADDR, MII_BMCR, 0x1140)
+        .unwrap();
+    assert_eq!(hw.phy(DEFAULT_PHY_ADDR, MII_BMCR), Some(0x1140));
 }
 
 /// Una logica que no vuelve a reposo se va por el plazo en vez de colgar el

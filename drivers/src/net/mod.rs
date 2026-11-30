@@ -120,9 +120,26 @@ pub fn msi_mask(vector: usize) {
 pub fn pci_finish_msi_registrations() -> DeviceResult {
     let host = MSI_IRQ_HOST.lock().clone();
     if let Some(host) = host {
-        let mut q = MSI_PENDING.lock();
-        for (v, d) in q.drain(..) {
-            match host.register_device(v, d) {
+        let pending = core::mem::take(&mut *MSI_PENDING.lock());
+        // One handler a vector: the interrupt controller takes no second one
+        // (`IrqManager::register_fixed_handler` answers `AlreadyExists`), so
+        // cards that share a vector get one that asks them all, as the cards
+        // of a shared INTx line do. Registering each card left all but the
+        // first never interrupted.
+        for (v, mut devs) in intx_lines(pending) {
+            let done = if devs.len() == 1 {
+                host.register_device(v, devs.pop().expect("one"))
+            } else {
+                host.register_handler(
+                    v,
+                    Arc::new(move || {
+                        for dev in &devs {
+                            dev.handle_irq(v);
+                        }
+                    }),
+                )
+            };
+            match done {
                 Ok(_) => {
                     crate::klog_info!("[net] IRQ vector {} registered for NIC", v);
                     let _ = host.unmask(v);
@@ -130,7 +147,6 @@ pub fn pci_finish_msi_registrations() -> DeviceResult {
                 Err(e) => crate::klog_warn!("[net] failed to register IRQ vector {}: {:?}", v, e),
             }
         }
-        drop(q);
         finish_intx_registrations(&host);
     }
     Ok(())
@@ -190,7 +206,8 @@ pub fn pci_note_pending_intx(line: usize, dev: Arc<dyn Scheme>) {
     }
 }
 
-/// The lines of [`INTX_PENDING`], each with the cards that share it.
+/// The lines of [`INTX_PENDING`] (or the vectors of [`MSI_PENDING`]), each
+/// with the cards that share it, in the order they were noted.
 fn intx_lines(pending: Vec<(usize, Arc<dyn Scheme>)>) -> Vec<(usize, Vec<Arc<dyn Scheme>>)> {
     let mut lines: Vec<(usize, Vec<Arc<dyn Scheme>>)> = Vec::new();
     for (line, dev) in pending {
@@ -486,6 +503,10 @@ mod tests {
         handlers: Mutex<Vec<usize>>,
         masked: Mutex<Vec<usize>>,
         unregistered: Mutex<Vec<usize>>,
+        /// Every vector with a handler, and the handler: a second claim of
+        /// one is refused, as `IrqManager::register_fixed_handler` refuses it
+        /// (`the_same_fixed_irq_cannot_be_claimed_twice`).
+        taken: Mutex<Vec<(usize, crate::scheme::IrqHandler)>>,
     }
 
     impl PickyIntc {
@@ -498,7 +519,17 @@ mod tests {
                 handlers: Mutex::new(Vec::new()),
                 masked: Mutex::new(Vec::new()),
                 unregistered: Mutex::new(Vec::new()),
+                taken: Mutex::new(Vec::new()),
             })
+        }
+
+        fn take(&self, irq: usize, h: crate::scheme::IrqHandler) -> DeviceResult {
+            let mut taken = self.taken.lock();
+            if taken.iter().any(|(i, _)| *i == irq) {
+                return Err(crate::DeviceError::AlreadyExists);
+            }
+            taken.push((irq, h));
+            Ok(())
         }
     }
 
@@ -523,18 +554,24 @@ mod tests {
             self.unmasked.lock().push(irq);
             Ok(())
         }
-        fn register_handler(&self, irq: usize, _h: crate::scheme::IrqHandler) -> DeviceResult {
-            self.handlers.lock().push(irq);
-            Ok(())
-        }
-        fn register_device(&self, irq: usize, _dev: Arc<dyn Scheme>) -> DeviceResult {
+        fn register_handler(&self, irq: usize, h: crate::scheme::IrqHandler) -> DeviceResult {
             if self.refuse.contains(&irq) {
                 return Err(crate::DeviceError::InvalidParam);
             }
+            self.take(irq, h)?;
+            self.handlers.lock().push(irq);
+            Ok(())
+        }
+        fn register_device(&self, irq: usize, dev: Arc<dyn Scheme>) -> DeviceResult {
+            if self.refuse.contains(&irq) {
+                return Err(crate::DeviceError::InvalidParam);
+            }
+            self.take(irq, Arc::new(move || dev.handle_irq(irq)))?;
             self.registered.lock().push(irq);
             Ok(())
         }
         fn unregister(&self, irq: usize) -> DeviceResult {
+            self.taken.lock().retain(|(i, _)| *i != irq);
             self.unregistered.lock().push(irq);
             Ok(())
         }
@@ -696,22 +733,45 @@ mod tests {
 
     #[test]
     fn two_devices_sharing_a_vector_are_both_kept() {
-        // MSI vectors get shared, and the dedup is about a repeated *note* of
-        // the same device, not about the vector. Matching on the vector alone
-        // would drop the second card and leave it without interrupts, which is
-        // the same silence as every other bug in this file.
+        // The dedup is about a repeated *note* of the same device, not about
+        // the vector. Matching on the vector alone would drop the second card
+        // and leave it without interrupts, which is the same silence as every
+        // other bug in this file.
+        //
+        // And the vector is registered **once**, with one handler that asks
+        // both: the interrupt controller takes one handler a vector
+        // (`IrqManager::register_fixed_handler` refuses a second claim with
+        // `AlreadyExists`, which the fake does too), so registering each card
+        // left the second one never interrupted. It is what a shared INTx
+        // line gets (`the_cards_of_a_shared_line_are_all_asked_when_it_is_raised`).
         alone_with_the_statics(|| {
             let intc = PickyIntc::refusing(&[]);
             pci_set_irq_host(intc.clone());
-            pci_note_pending_msi(11, Arc::new(Nic("eth0")));
-            pci_note_pending_msi(11, Arc::new(Nic("eth1")));
+            let a = Arc::new(Asked("eth0", Mutex::new(Vec::new())));
+            let b = Arc::new(Asked("eth1", Mutex::new(Vec::new())));
+            pci_note_pending_msi(11, a.clone());
+            pci_note_pending_msi(11, b.clone());
             assert_eq!(
                 MSI_PENDING.lock().len(),
                 2,
                 "a device sharing a vector was dropped"
             );
             pci_finish_msi_registrations().expect("the walk failed");
-            assert_eq!(intc.registered.lock().clone(), std::vec![11, 11]);
+            let taken = intc.taken.lock();
+            assert_eq!(taken.len(), 1, "the vector was claimed twice");
+            assert_eq!(taken[0].0, 11);
+            assert_eq!(intc.unmasked.lock().clone(), std::vec![11]);
+            (taken[0].1)();
+            assert_eq!(
+                a.1.lock().clone(),
+                std::vec![11],
+                "the first card was not asked"
+            );
+            assert_eq!(
+                b.1.lock().clone(),
+                std::vec![11],
+                "the second card was not asked"
+            );
         })
     }
 

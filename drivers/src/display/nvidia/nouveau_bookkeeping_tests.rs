@@ -4079,7 +4079,7 @@ fn cpu_prep_waits_for_everything_queued_on_the_channel_behind_a_probe_fence_of_i
     // fence-only entry behind the push is what will prove it finished.
     // The clock moves 1 us per read from here on, so a wait that
     // blocks shows up as virtual time, and a wait for a GPU that never
-    // comes ends (EBUSY after 10 s virtual) instead of hanging.
+    // comes ends (EBUSY after 30 s virtual) instead of hanging.
     test_clock::set_auto_advance(1);
     let t0 = test_clock::now();
     assert_eq!(cpu_prep_nowait(&gpu, h, A), Err(nv::EBUSY));
@@ -4149,13 +4149,13 @@ fn cpu_prep_waits_for_everything_queued_on_the_channel_behind_a_probe_fence_of_i
     assert_eq!(cpu_prep(&gpu, h, A), Ok(0));
     assert_eq!(userd(&c), (4, 4), "no probe needed: the last one landed");
     // A push behind that fence makes the channel busy again. Nothing
-    // runs the GPU: after 10 s (1 ms per clock read) the wait is EBUSY,
+    // runs the GPU: after 30 s (1 ms per clock read) the wait is EBUSY,
     // as Linux answers a reservation wait that timed out.
     assert_eq!(exec(&gpu, A, ch, &[push(PUSH_VA, 16)], &[], &[]), Ok(0));
     assert_eq!(cpu_prep_nowait(&gpu, h, A), Err(nv::EBUSY));
     assert_eq!(userd(&c), (4, 6), "the push and its probe");
     // A GPU that arrives two real seconds late, an eternity next to
-    // the 10 s virtual: only there so a wait that ignored its bound
+    // the 30 s virtual: only there so a wait that ignored its bound
     // would fail here instead of hanging the test.
     test_clock::set_auto_advance(1000);
     let now = test_clock::now();
@@ -4203,8 +4203,9 @@ fn cpu_prep_nowait_is_bit_zero_as_libdrm_sends_it_and_write_is_not_it() {
     let c = chan(1);
     assert_eq!(userd(&c), (0, 1));
     // Nothing runs the GPU. 1 ms per clock read: a wait that blocks is
-    // the 10 s timeout, in virtual time, and answers EBUSY too -- what
-    // tells a blocking prep from a NOWAIT one is the clock.
+    // the 30 s timeout (Linux's `30 * HZ`), in virtual time, and answers
+    // EBUSY too -- what tells a blocking prep from a NOWAIT one is the
+    // clock.
     test_clock::set_auto_advance(1000);
     for (flags, what) in [
         (nv::NOUVEAU_GEM_CPU_PREP_NOWAIT, "NOWAIT"),
@@ -4230,8 +4231,8 @@ fn cpu_prep_nowait_is_bit_zero_as_libdrm_sends_it_and_write_is_not_it() {
         let t0 = test_clock::now();
         assert_eq!(cpu_prep_flags(&gpu, h, flags, A), Err(nv::EBUSY), "{what}");
         assert!(
-            test_clock::now() - t0 >= 10_000_000,
-            "{what}: answered after {} us instead of waiting the 10 s",
+            test_clock::now() - t0 >= 30_000_000,
+            "{what}: answered after {} us instead of waiting the 30 s",
             test_clock::now() - t0
         );
     }
@@ -4278,7 +4279,7 @@ fn cpu_prep_waits_for_every_channel_whose_vm_maps_the_buffer_not_only_the_caller
     // The client renders the frame: queued on ring 1, not fetched yet.
     // The clock moves 1 us per read from here on, so a wait that
     // blocks shows up as virtual time and one for a GPU that never
-    // comes ends (EBUSY after 10 s virtual) instead of hanging.
+    // comes ends (EBUSY after 30 s virtual) instead of hanging.
     assert_eq!(exec(&gpu, A, ch_a, &[push(PUSH_VA, 16)], &[], &[]), Ok(0));
     let c1 = chan_of(&gpu, A);
     assert_eq!(userd(&c1), (0, 1));
@@ -6290,7 +6291,7 @@ fn cpu_prep_on_a_wedged_channel_answers_at_once_and_writes_nothing_to_the_jammed
     let bell = doorbell(&gpu);
     // The clock moves 1 ms per read from here on: a prep that waits shows
     // up as virtual time, and one that waits for a GPU that never comes
-    // ends (EBUSY after 10 s virtual) instead of hanging.
+    // ends (EBUSY after 30 s virtual) instead of hanging.
     test_clock::set_auto_advance(1_000);
     let t0 = test_clock::now();
     assert_eq!(

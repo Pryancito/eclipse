@@ -8124,9 +8124,10 @@ impl NvidiaGpu {
     /// channel's engines are idle, so it proves completion of everything in
     /// front of it (including submissions that carried no fence of their
     /// own). The RM per-submit path is synchronous and needs no wait. `nowait`
-    /// answers EBUSY instead of blocking; a fence that never lands within the
-    /// usual 10 s also answers EBUSY (Linux: a timed-out reservation wait is
-    /// EBUSY too).
+    /// answers EBUSY instead of blocking; a fence that never lands within
+    /// [`CPU_PREP_TIMEOUT_US`](crate::display::CPU_PREP_TIMEOUT_US) (30 s, as
+    /// Linux) also answers EBUSY (Linux: a timed-out reservation wait is EBUSY
+    /// too).
     /// Every process whose channel a `GEM_CPU_PREP` on `gem_handle` has to
     /// wait for: the caller, plus everyone whose VM_BIND maps the buffer.
     ///
@@ -8153,7 +8154,7 @@ impl NvidiaGpu {
 
     fn cpu_prep_wait(&self, owner_pid: u64, nowait: bool) -> Result<usize, i32> {
         use super::nouveau_uapi as nv;
-        const CPU_PREP_TIMEOUT_US: u64 = 10_000_000;
+        use crate::display::CPU_PREP_TIMEOUT_US;
         let Some(probe) = self.ring_idle_probe(owner_pid) else {
             return Ok(0);
         };
@@ -8190,7 +8191,7 @@ impl NvidiaGpu {
     /// physical registration: it has no dma-buf) or carries no fence.
     fn resv_wait(&self, handle: u32, write: bool, nowait: bool) -> Result<usize, i32> {
         use super::nouveau_uapi as nv;
-        const CPU_PREP_TIMEOUT_US: u64 = 10_000_000;
+        use crate::display::CPU_PREP_TIMEOUT_US;
         let Some((phys, _)) = crate::scheme::gem_mmap::lookup(handle) else {
             return Ok(0);
         };

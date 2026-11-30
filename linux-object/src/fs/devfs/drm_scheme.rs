@@ -500,7 +500,7 @@ impl DrmDev {
     /// existed -- the sync arm still does the whole wait, spin and all. A
     /// `NOWAIT` prep is never slept on: it answers EBUSY instead of blocking,
     /// so a sleep ahead of it would turn the one flag that promises not to
-    /// block into a ten-second stall.
+    /// block into a thirty-second stall.
     pub async fn cpu_prep_sleep(&self, cmd: u32, data: usize) -> LxResult<()> {
         if !zcore_drivers::display::nouveau_uapi_enabled() {
             return Ok(());
@@ -3902,14 +3902,13 @@ const PRESENT_FENCE_TIMEOUT_US: u64 = 100_000;
 
 /// How long the async pre-wait for `GEM_CPU_PREP` may sleep.
 ///
-/// The driver's own `CPU_PREP_TIMEOUT_US`, so this sleep can never outlast
-/// the wait it stands in for: past it the sync arm answers EBUSY, and a
-/// pre-wait still parked there would hold the caller for nothing. Unlike the
-/// present fence's bound this is not a tearing/hang trade-off -- it is a
-/// mirror, and it belongs next to the driver's number if that one ever moves
-/// (a longer one here would stall, a shorter one just hands the tail back to
-/// the spin this replaces).
-const CPU_PREP_TIMEOUT_US: u64 = 10_000_000;
+/// The driver's own number, so this sleep can never outlast the wait it
+/// stands in for: past it the sync arm answers EBUSY, and a pre-wait still
+/// parked there would hold the caller for nothing. Unlike the present fence's
+/// bound this is not a tearing/hang trade-off -- it is a mirror, so it is the
+/// driver's constant itself and not a copy of it (a longer one here would
+/// stall, a shorter one just hands the tail back to the spin this replaces).
+use zcore_drivers::display::CPU_PREP_TIMEOUT_US;
 
 /// How often a legacy present says what it waited for: the first two of the
 /// boot, then on the present cost report's own rhythm.

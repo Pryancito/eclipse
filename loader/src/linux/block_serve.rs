@@ -124,6 +124,9 @@ struct Link {
     sectors: u64,
     /// The slots no request holds, one bit each.
     free: AtomicU32,
+    /// The slots whose request gave up before its answer came, one bit each:
+    /// taken until that answer does, and then free ([`Link::release`]).
+    abandoned: AtomicU32,
     /// The `reqid` each slot waits for, and what came back for it.
     expect: [AtomicU32; SLOTS],
     answers: [AtomicU8; SLOTS],
@@ -317,6 +320,7 @@ impl Link {
             slot_len,
             sectors,
             free: AtomicU32::new(((1u64 << slots) - 1) as u32),
+            abandoned: AtomicU32::new(0),
             expect: [const { AtomicU32::new(0) }; SLOTS],
             answers: [const { AtomicU8::new(PENDING) }; SLOTS],
             wakers: [const { lock::Mutex::new(None) }; SLOTS],
@@ -376,6 +380,17 @@ impl Link {
             // SeqCst, and then whoever is parked for it: the thread this
             // answers may not be the one that read it (see `KickSlot`).
             self.answers[slot].store(answer, Ordering::SeqCst);
+            // The late answer to a request that gave up: nobody waits for it,
+            // and the driver is done with the slot, so it is free again. The
+            // bit is cleared by whichever of this and `release` gets there
+            // first, and only that one frees it.
+            let bit = 1 << slot;
+            if self.abandoned.load(Ordering::SeqCst) & bit != 0
+                && self.abandoned.fetch_and(!bit, Ordering::SeqCst) & bit != 0
+            {
+                self.free.fetch_or(bit, Ordering::AcqRel);
+                continue;
+            }
             self.parked[slot].kick();
             let asleep = self.wakers[slot].lock().take();
             if let Some(w) = asleep {
@@ -515,12 +530,26 @@ impl Link {
     }
 
     /// Give back the slots of `parts` that were answered. One still waiting
-    /// stays taken for good: the driver may yet write into it.
+    /// stays taken until its answer comes, for the driver may yet write into
+    /// it; `pump` frees it then. Kept for good, as it once was, a driver slow
+    /// but alive -- answering other requests, so never taken for hung --
+    /// lost a slot per timeout, and after [`SLOTS`] of them every request
+    /// failed at `claim` until its deadline.
     fn release(&self, parts: &[Part]) {
         let mut back = 0;
         for p in parts {
+            let bit = 1 << p.slot;
             if self.answers[p.slot].load(Ordering::Acquire) != PENDING {
-                back |= 1 << p.slot;
+                back |= bit;
+                continue;
+            }
+            // Say it is given up, then look again: an answer `pump` put down
+            // in between found no mark, and is freed here.
+            self.abandoned.fetch_or(bit, Ordering::SeqCst);
+            if self.answers[p.slot].load(Ordering::SeqCst) != PENDING
+                && self.abandoned.fetch_and(!bit, Ordering::SeqCst) & bit != 0
+            {
+                back |= bit;
             }
         }
         self.free.fetch_or(back, Ordering::AcqRel);
@@ -850,6 +879,17 @@ impl<R: Future> Future for Asleep<'_, '_, R> {
         if self.disk.verdict(self.parts).is_some() {
             return Poll::Ready(());
         }
+        // And whether the link was closed. `close` sets `dead` and then takes
+        // the wakers, so a close before the wakers above were put is seen
+        // here, and one after wakes this task. Without this look a close that
+        // came between `sleep_on`'s look at `dead` and this first poll found
+        // no waker to wake, and nothing else would: the watch that wakes
+        // sleepers stops at the close, and a hung driver's end of the FIFO is
+        // still open. The request slept for good instead of going to the next
+        // driver.
+        if self.disk.is_dead() {
+            return Poll::Ready(());
+        }
         if self.replies.as_mut().poll(cx).is_ready() {
             return Poll::Ready(());
         }
@@ -924,7 +964,13 @@ impl Link {
 
     /// The driver is gone: say so to whoever sleeps on an answer.
     fn close(&self) {
-        self.dead.store(true, Ordering::Release);
+        self.dead.store(true, Ordering::SeqCst);
+        // A wait that keeps the CPU is parked until kicked (`wait_yielding`),
+        // and a hung driver's FIFO raises nothing: kick it, or it looks at
+        // `dead` only when its CPU next comes out of a halt.
+        for parked in &self.parked[..self.slots] {
+            parked.kick();
+        }
         for waker in &self.wakers[..self.slots] {
             let asleep = waker.lock().take();
             if let Some(w) = asleep {
@@ -1331,9 +1377,14 @@ pub(super) fn block_serve(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
     let fifo = proc.get_object_with_rights::<Fifo>(args[0] as u32, Rights::READ | Rights::WRITE);
     let window =
         proc.get_object_with_rights::<VmObject>(args[1] as u32, Rights::READ | Rights::WRITE);
-    let (fifo, window) = (fifo?, window?);
+    // The handles go before either lookup's answer is looked at: "both are
+    // the kernel's whatever the answer", as `fs_serve` and `dev_serve` do. A
+    // `?` first handed them back on a refused lookup but not on a refused
+    // `Link::new`, so the same call kept or took them depending on which check
+    // failed.
     let _ = proc.remove_handle(args[0] as u32);
     let _ = proc.remove_handle(args[1] as u32);
+    let (fifo, window) = (fifo?, window?);
     let link = Arc::new(Link::new(fifo.clone(), window, args[2] as u64)?);
     let pid = proc.id() as usize;
     link.killed_with(Box::new(move || {
@@ -1475,18 +1526,18 @@ mod tests {
     #[test]
     fn a_hung_driver_is_killed_and_what_waits_goes_to_the_next() {
         use core::sync::atomic::AtomicUsize;
-        let (first, _first_end) = link(64);
+        let (first, first_end) = link(64);
         let (disk, _) = ServedDisk::new(first.clone(), DISK_KINDS[0].1);
+        let disk = Arc::new(disk);
         let killed = Arc::new(AtomicUsize::new(0));
         let k = killed.clone();
         first.killed_with(Box::new(move || {
             k.fetch_add(1, Ordering::Relaxed);
         }));
-        // A request goes out and nothing answers it.
-        let (parts, _) = first
-            .submit(OP_READ, 0, SECTOR, &mut 0, u64::MAX, &mut |_, _, _| Ok(()))
-            .unwrap();
-        let _ = parts;
+        // A read goes out and waits, and the driver takes it and says
+        // nothing: hung, not dead, its end of the FIFO still open.
+        let reader = a_read_on_its_own(&disk, 3);
+        the_driver_takes_one(&first_end);
         let sent = 1_000;
         assert!(!first.watch(sent));
         assert!(!first.watch(sent + HUNG_AFTER_MS));
@@ -1497,20 +1548,11 @@ mod tests {
         // Looked at again, it is not killed twice.
         assert!(!first.watch(sent + 2 * HUNG_AFTER_MS));
         assert_eq!(killed.load(Ordering::Relaxed), 1);
-        // The request that waited on it is made with the next driver.
+        // The read that waited on it is made again with the next driver,
+        // which init starts: what the link's watch does once it is closed.
         disk.undrive(&first);
-        let (second, _second_end) = link(64);
-        let mut asked = 0;
-        let r = disk.retried(|link| {
-            asked += 1;
-            if asked == 1 {
-                assert!(link.is_dead());
-                disk.drive(second.clone()).unwrap();
-            }
-            link.read(1000, &mut [0u8; SECTOR])
-        });
-        assert_eq!(r, Err(DeviceError::InvalidParam));
-        assert_eq!(asked, 2);
+        the_next_driver_answers_it(disk, reader, 3);
+        drop(first_end);
     }
 
     #[test]
@@ -1533,6 +1575,42 @@ mod tests {
         assert_eq!(first.verdict(&parts[..1]), None);
         first.pump();
         assert_eq!(first.verdict(&parts[..1]), Some(Ok(())));
+    }
+
+    /// A request that gave up on its answer leaves its slot taken, for the
+    /// driver may yet write into it; once that late answer comes the slot is
+    /// free again. Kept for good, a driver slow but alive -- answering other
+    /// requests, so never taken for hung -- lost a slot per timeout, and
+    /// after `SLOTS` of them every request failed at `claim` until its
+    /// deadline: EIO for good, with no restart to end it.
+    #[test]
+    fn a_slot_given_up_on_comes_back_when_its_late_answer_does() {
+        let (first, first_end) = link(64);
+        let all = ((1u64 << first.slots) - 1) as u32;
+        for _ in 0..2 * SLOTS {
+            let (parts, k) = first
+                .submit(OP_READ, 0, SECTOR, &mut 0, u64::MAX, &mut |_, _, _| Ok(()))
+                .unwrap();
+            // Its deadline is past: the wait gives up and leaves the slot.
+            let answered = first.wait_yielding(&parts[..k], 0);
+            assert_eq!(answered, Err(DeviceError::IoError));
+            assert_eq!(
+                first.finish(&parts[..k], answered, &mut |_, _, _| Ok(())),
+                Err(DeviceError::IoError)
+            );
+            assert_ne!(first.free.load(Ordering::Acquire) & all, all);
+            // The answer comes late, and the slot with it.
+            let mut m = [0u8; BLOCK_MSG];
+            first_end.read(BLOCK_MSG, &mut m, 1).unwrap();
+            first_end.write(BLOCK_MSG, &m, 1).unwrap();
+            assert_eq!(first.pump(), 1);
+            assert_eq!(
+                first.free.load(Ordering::Acquire) & all,
+                all,
+                "the late answer did not give the slot back"
+            );
+        }
+        assert!(!first.waiting());
     }
 
     #[test]
@@ -1586,24 +1664,118 @@ mod tests {
     fn a_request_the_driver_died_under_is_made_again_with_the_next() {
         let (first, first_end) = link(64);
         let (disk, _) = ServedDisk::new(first.clone(), DISK_KINDS[0].1);
+        let disk = Arc::new(disk);
+        // The read reaches the driver, and the driver dies with it: its end
+        // of the FIFO closes, which the waiting read sees for itself.
+        let reader = a_read_on_its_own(&disk, 3);
+        the_driver_takes_one(&first_end);
         drop(first_end);
         disk.undrive(&first);
-        let (second, _second_end) = link(64);
-        // The request fails on the dead link, the second driver arrives
-        // meanwhile, and it is asked again. What it answers -- here a
-        // refusal, the sector being past the end -- is the request's answer,
-        // and an answer is not asked for twice.
-        let mut asked = 0;
-        let r = disk.retried(|link| {
-            asked += 1;
-            if asked == 1 {
-                assert!(link.is_dead());
-                disk.drive(second.clone()).unwrap();
-            }
-            link.read(1000, &mut [0u8; SECTOR])
+        the_next_driver_answers_it(disk, reader, 3);
+    }
+
+    /// The same, for a read that waits asleep (what `pread` on the node
+    /// awaits): the close wakes it, and it goes to the next driver.
+    #[test]
+    fn a_read_asleep_on_a_hung_driver_goes_to_the_next() {
+        let (first, first_end) = link(64);
+        let (disk, _) = ServedDisk::new(first.clone(), DISK_KINDS[0].1);
+        let disk = Arc::new(disk);
+        first.killed_with(Box::new(|| {}));
+        let reader = {
+            let disk = disk.clone();
+            std::thread::spawn(move || {
+                let t = std::time::Instant::now();
+                let mut buf = [0u8; SECTOR];
+                let r = async_std::task::block_on(disk.read_block_async(3, &mut buf).unwrap());
+                (r, buf, t.elapsed())
+            })
+        };
+        the_driver_takes_one(&first_end);
+        assert!(!first.watch(1_000));
+        assert!(first.watch(1_001 + HUNG_AFTER_MS));
+        disk.undrive(&first);
+        the_next_driver_answers_it(disk, reader, 3);
+        drop(first_end);
+    }
+
+    /// A sleep that starts after the link was closed -- the close came
+    /// between the sleeping wait's look at `dead` and the sleep's first
+    /// poll, with no waker there yet to wake -- is over at once. Nothing
+    /// else would end it: the watch that wakes sleepers to look at their
+    /// deadline stops at the close, and a hung driver's end of the FIFO is
+    /// still open, so the request slept for good.
+    #[test]
+    fn a_sleep_that_starts_after_the_close_is_over_at_once() {
+        let (first, _first_end) = link(64);
+        let (parts, _) = first
+            .submit(OP_READ, 0, SECTOR, &mut 0, u64::MAX, &mut |_, _, _| Ok(()))
+            .unwrap();
+        first.close();
+        let fifo: Arc<dyn KernelObject> = first.fifo.clone();
+        let replies = core::pin::pin!(fifo.wait_signal(Signal::READABLE | Signal::PEER_CLOSED));
+        let mut asleep = core::pin::pin!(Asleep {
+            disk: &first,
+            parts: &parts[..1],
+            replies,
         });
-        assert_eq!(r, Err(DeviceError::InvalidParam));
-        assert_eq!(asked, 2);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(
+            asleep.as_mut().poll(&mut cx),
+            Poll::Ready(()),
+            "asleep on a closed link"
+        );
+    }
+
+    /// What a read on a thread of its own returns: its answer, the sector,
+    /// and how long it took.
+    type Reader = std::thread::JoinHandle<(DeviceResult, [u8; SECTOR], std::time::Duration)>;
+
+    /// A one-sector read of `sector` on a thread of its own, waiting with
+    /// the CPU kept (`read_block`).
+    fn a_read_on_its_own(disk: &Arc<ServedDisk>, sector: usize) -> Reader {
+        let disk = disk.clone();
+        std::thread::spawn(move || {
+            let t = std::time::Instant::now();
+            let mut buf = [0u8; SECTOR];
+            let r = disk.read_block(sector, &mut buf);
+            (r, buf, t.elapsed())
+        })
+    }
+
+    /// The driver at `end` takes one request off its FIFO and keeps it: the
+    /// request is out, and waits.
+    fn the_driver_takes_one(end: &Arc<Fifo>) {
+        let t = std::time::Instant::now();
+        let mut m = [0u8; BLOCK_MSG];
+        while end.read(BLOCK_MSG, &mut m, 1).is_err() {
+            assert!(t.elapsed().as_secs() < 10, "the request never went out");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// A second driver takes `disk` over with its own disk, where `sector`
+    /// holds 0x5A: the read `reader` waits on comes back with that, once
+    /// and well before a request gives up by itself.
+    fn the_next_driver_answers_it(disk: Arc<ServedDisk>, reader: Reader, sector: usize) {
+        let (second, second_end) = link(64);
+        let mut contents = alloc::vec![0u8; 64 * SECTOR];
+        contents[sector * SECTOR..(sector + 1) * SECTOR].fill(0x5A);
+        let served = driver_with(second.window.clone(), second_end, contents);
+        disk.drive(second.clone()).unwrap();
+        let (r, buf, took) = reader.join().unwrap();
+        assert_eq!(r, Ok(()), "the read was not made again");
+        assert_eq!(buf, [0x5A; SECTOR], "not the next driver's sector");
+        assert!(
+            took < std::time::Duration::from_millis(REPLY_TIMEOUT_MS / 3),
+            "the read waited for its deadline: {:?}",
+            took
+        );
+        // Its FIFO closes with the disk: the driver says what it was asked.
+        drop(second);
+        drop(disk);
+        let (asked, _) = served.join().unwrap();
+        assert_eq!(asked, [OP_READ], "asked other than once");
     }
 
     /// A driver on a thread of its own: it keeps a disk in memory, takes
@@ -1614,8 +1786,16 @@ mod tests {
         end: Arc<Fifo>,
         sectors: usize,
     ) -> std::thread::JoinHandle<(Vec<u32>, Vec<u8>)> {
+        driver_with(window, end, alloc::vec![0u8; sectors * SECTOR])
+    }
+
+    /// [`driver`], with a disk that starts as `disk`.
+    fn driver_with(
+        window: Arc<VmObject>,
+        end: Arc<Fifo>,
+        mut disk: Vec<u8>,
+    ) -> std::thread::JoinHandle<(Vec<u32>, Vec<u8>)> {
         std::thread::spawn(move || {
-            let mut disk = alloc::vec![0u8; sectors * SECTOR];
             let mut asked = Vec::new();
             loop {
                 let mut m = [0u8; BLOCK_MSG];
