@@ -693,7 +693,33 @@ pub struct Pcm {
     pub card: i32,
     /// What the card is called ([`card_name`]).
     pub name: &'static str,
+    /// Whether a writer whose open waits is taken once `avail_min` frames
+    /// fit ([`Pcm::take`]), as Linux's `wait_for_avail` wakes it, rather
+    /// than once all it asked for (or a whole buffer) does. The kernel asks
+    /// again for the rest until every frame is in (its
+    /// `served::pcm_xfer`); `ualsa.full_write=off` on the boot line turns
+    /// both off, for the write of one round that took all or nothing
+    /// ([`full_write`]).
+    pub wake_at_avail_min: bool,
     clock: fn() -> u64,
+}
+
+/// Whether the boot line leaves `ualsa.full_write` on, as the kernel reads
+/// it: `KEY=value` words split by `:` (or blanks), the first of a key
+/// counting, and only `0`, `off`, `false` or `no` turning it off.
+pub fn full_write(cmdline: &str) -> bool {
+    let value = cmdline
+        .split([':', ' ', '\t', '\n'])
+        .filter_map(|w| {
+            let mut kv = w.splitn(2, '=');
+            Some((kv.next()?.trim(), kv.next().unwrap_or("").trim()))
+        })
+        .find(|(k, _)| k.eq_ignore_ascii_case("ualsa.full_write"))
+        .map(|(_, v)| v);
+    !matches!(
+        value.map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
 }
 
 impl Pcm {
@@ -726,6 +752,7 @@ impl Pcm {
             said: 0,
             card: 0,
             name: NAME,
+            wake_at_avail_min: true,
             clock,
         };
         p.fresh();
@@ -734,13 +761,20 @@ impl Pcm {
 
     /// As a new open finds it.
     fn fresh(&mut self) {
-        let (open, next_fh, clock, card, name) =
-            (self.open, self.next_fh, self.clock, self.card, self.name);
+        let (open, next_fh, clock, card, name, wake_at_avail_min) = (
+            self.open,
+            self.next_fh,
+            self.clock,
+            self.card,
+            self.name,
+            self.wake_at_avail_min,
+        );
         *self = Pcm {
             open,
             next_fh,
             clock,
             card,
+            wake_at_avail_min,
             ..Pcm {
                 open: None,
                 next_fh: 1,
@@ -769,6 +803,7 @@ impl Pcm {
                 said: 0,
                 card,
                 name,
+                wake_at_avail_min,
                 clock,
             }
         };
@@ -904,15 +939,26 @@ impl Pcm {
     }
 
     /// How many frames of an interleaved write of `frames` go in this
-    /// call: all that fit, or, on an open that waits, none until all do
-    /// (or a whole buffer does, for a write longer than it).
+    /// call: all that fit, or, on an open that waits, none until
+    /// `avail_min` do (or what is left of the write, when less), and then
+    /// all that fit: Linux's `__snd_pcm_lib_xfer`, whose `wait_for_avail`
+    /// sleeps until `avail >= min(size, avail_min)` (`runtime->twake`).
+    /// The kernel asks again for the rest, round after round, until the
+    /// write is done (`served::pcm_xfer`).
+    ///
+    /// Without [`Pcm::wake_at_avail_min`], a waiting open takes none until
+    /// all it asked for fits (or a whole buffer, for a write longer than
+    /// it): one round that takes all or nothing. A writer of whole buffers
+    /// was then woken only once the ring was empty, an underrun every
+    /// time.
     fn take<O: Output>(&mut self, s: &mut Stream<O>, frames: u64, waits: bool) -> Result<u64, i32> {
         let cap = ((SLOT_LEN - Iov::len_of(1, 1)) / FRAME) as u64;
         let want = frames.min(cap);
-        let need = if waits {
-            want.min(self.buffer_size).max(1)
-        } else {
-            1
+        let need = match (waits, self.wake_at_avail_min) {
+            (false, _) => 1,
+            // Never more than a buffer: an `avail_min` past it is never met.
+            (true, true) => want.min(self.avail_min).min(self.buffer_size).max(1),
+            (true, false) => want.min(self.buffer_size).max(1),
         };
         let room = self.writable(s);
         if room < need {
