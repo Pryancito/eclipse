@@ -5,7 +5,7 @@
 //! it):
 //!
 //! ```text
-//!    3       0 sda 1520 0 98144 0 311 0 6040 0 0 0 0 0 0 0 0 0 0
+//!    8       0 sda 1520 0 98144 0 311 0 6040 0 0 0 0 0 0 0 0 0 0
 //! ```
 //!
 //! major, minor, name, then reads completed, reads merged, sectors read, ms
@@ -22,9 +22,6 @@ use alloc::{string::String, vec::Vec};
 use core::fmt::Write as _;
 use zcore_drivers::scheme::IoSnapshot;
 
-/// The major number `/dev`'s block nodes carry (see `BlockDev::metadata`).
-const MAJOR: usize = 3;
-
 /// The file, from `(minor, name, counts)` per disk.
 pub(super) fn diskstats_text(disks: &[(usize, String, IoSnapshot)]) -> String {
     let mut s = String::new();
@@ -32,7 +29,10 @@ pub(super) fn diskstats_text(disks: &[(usize, String, IoSnapshot)]) -> String {
         let _ = writeln!(
             s,
             "{:>4} {:>7} {} {} 0 {} 0 {} 0 {} 0 0 0 0 0 0 0 0 0 0",
-            MAJOR, minor, name, io.reads, io.read_sectors, io.writes, io.write_sectors
+            // The major `/dev`'s node carries (`BlockDev::metadata`).
+            crate::fs::devfs::blockdev::block_major(name),
+            minor,
+            name, io.reads, io.read_sectors, io.writes, io.write_sectors
         );
     }
     s
@@ -69,9 +69,13 @@ mod tests {
         assert_eq!(lines.len(), 2);
         let f: Vec<&str> = lines[0].split_whitespace().collect();
         assert_eq!(f.len(), 20);
-        assert_eq!((f[0], f[1], f[2]), ("3", "0", "sda"));
+        // `Documentation/admin-guide/devices.txt`: 8 is the SCSI disk
+        // major (`sd*`, SATA and USB disks too); 3 is the first IDE disk,
+        // `hda`. NVMe namespaces are 259, `blkext`.
+        assert_eq!((f[0], f[1], f[2]), ("8", "0", "sda"));
         assert_eq!((f[3], f[5], f[7], f[9]), ("1520", "98144", "311", "6040"));
-        assert_eq!(lines[1].split_whitespace().nth(2), Some("nvme0n1"));
+        let g: Vec<&str> = lines[1].split_whitespace().collect();
+        assert_eq!((g[0], g[1], g[2]), ("259", "16", "nvme0n1"));
     }
 
     #[test]
