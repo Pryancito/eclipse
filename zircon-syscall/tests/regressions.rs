@@ -548,6 +548,36 @@ fn stream_create_rights_follow_the_mode_bits_and_no_mode_is_a_stream_too() {
     });
 }
 
+/// `zx_clock_create` with v0 arguments takes no args struct, so a non-null
+/// `args` is `ZX_ERR_INVALID_ARGS` and no clock is made; a null one makes it.
+#[test]
+fn clock_create_v0_rejects_a_non_null_args_pointer() {
+    use zircon_object::object::Clock;
+    with_test_thread(|ct| {
+        let base = map_user_memory(&ct);
+        let out = base + 64;
+        unsafe { (out as *mut u32).write(0xdead_beef) };
+        let sc = Syscall {
+            thread: &ct,
+            thread_fn: finish_thread,
+        };
+        // Options 0: version 0, no flags.
+        assert_eq!(
+            sc.sys_clock_create(0, (base + 128).into(), out.into()),
+            Err(ZxError::INVALID_ARGS)
+        );
+        assert_eq!(
+            unsafe { (out as *const u32).read() },
+            0xdead_beef,
+            "a refused create wrote a handle out"
+        );
+        assert_eq!(sc.sys_clock_create(0, 0usize.into(), out.into()), Ok(()));
+        let handle = unsafe { (out as *const u32).read() };
+        assert!(ct.proc().get_object::<Clock>(handle).is_ok());
+        Box::pin(async move { drop(ct) })
+    });
+}
+
 /// A cache operation over a VMO of 64 GiB with one page committed is one
 /// page's work, not sixteen million lookups: `VmoTestCase.CacheOpLargeVmo`
 /// ran out of time when every page of the range was looked at in turn.
