@@ -487,16 +487,20 @@ pub(crate) fn narrow_get_array_if_not_null<T: Narrow, P: Policy + Read, const N:
 /// conversion, only a store that does not demand an alignment the caller's
 /// ABI never promised --- so it serves `struct statx` too, which is no run of
 /// machine words.
+///
+/// The store is unaligned for a native caller too, as [`narrow_put`]'s wide
+/// branch already is: `copy_to_user` has no alignment rule at any width, so
+/// a 64-bit program's `struct statx *` at 4 mod 8 is one Linux writes. The
+/// typed `UserPtr::write` used to be kept for it, as if the refusal were a
+/// check Linux makes; the only user-memory alignment check Linux has is the
+/// futex word's, which is `futex`'s own `EINVAL`. `abi32` is kept so the
+/// call sites keep saying whose ABI they serve.
 pub(crate) fn wide_put_unaligned<T, P: Policy + Write>(
-    abi32: bool,
+    _abi32: bool,
     ptr: &mut UserPtr<T, P>,
     value: T,
 ) -> LxResult<()> {
-    if abi32 {
-        ptr.write_unaligned(value)?;
-    } else {
-        ptr.write(value)?;
-    }
+    ptr.write_unaligned(value)?;
     Ok(())
 }
 
@@ -512,16 +516,13 @@ pub(crate) fn wide_put_unaligned_if_not_null<T, P: Policy + Write>(
     wide_put_unaligned(abi32, ptr, value)
 }
 
-/// [`wide_put_unaligned`] the other way round.
+/// [`wide_put_unaligned`] the other way round: `copy_from_user` has no
+/// alignment rule either.
 pub(crate) fn wide_get_unaligned<T, P: Policy + Read>(
-    abi32: bool,
+    _abi32: bool,
     ptr: &UserPtr<T, P>,
 ) -> LxResult<T> {
-    Ok(if abi32 {
-        ptr.read_unaligned()?
-    } else {
-        ptr.read()?
-    })
+    Ok(ptr.read_unaligned()?)
 }
 
 /// [`wide_get_unaligned`], but a null pointer is `None`.

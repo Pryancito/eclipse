@@ -220,10 +220,11 @@ fn the_native_layout_goes_to_a_four_aligned_destination_that_the_typed_write_ref
     assert_eq!(word(8), u64::MAX, "rlim_max at 8, not at 4");
 }
 
-/// For a 64-bit caller nothing changes: the typed write is used, so a
-/// misaligned pointer is still refused as it was before.
+/// A 64-bit caller's misaligned pointer is written too: `copy_to_user`
+/// has no alignment rule at any width, so the native path must not be the
+/// typed `UserPtr::write` that refuses it.
 #[test]
-fn a_64_bit_caller_still_goes_through_the_typed_write() {
+fn a_64_bit_caller_is_not_held_to_the_typed_writes_alignment() {
     use kernel_hal::user::UserOutPtr;
     use linux_object::process::RLimit;
 
@@ -235,8 +236,11 @@ fn a_64_bit_caller_still_goes_through_the_typed_write() {
         base
     };
     let mut ptr: UserOutPtr<RLimit> = at.into();
-    assert!(
-        wide_put_unaligned(false, &mut ptr, RLimit { cur: 1, max: 2 }).is_err(),
-        "the native path is unchanged"
+    assert_eq!(
+        wide_put_unaligned(false, &mut ptr, RLimit { cur: 1, max: 2 }),
+        Ok(())
     );
+    let back: kernel_hal::user::UserInPtr<RLimit> = at.into();
+    let back = wide_get_unaligned(false, &back).unwrap();
+    assert_eq!((back.cur, back.max), (1, 2));
 }

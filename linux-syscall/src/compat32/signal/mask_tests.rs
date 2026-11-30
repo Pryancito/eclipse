@@ -37,7 +37,6 @@ const RT_SIGSUSPEND: u32 = 179;
 
 const SIG_BLOCK: usize = 0;
 
-const EFAULT: isize = -(LxError::EFAULT as isize);
 const EINTR: isize = -(LxError::EINTR as isize);
 
 const USER_AT: usize = 0x2700_0000;
@@ -49,11 +48,6 @@ const PAGE_SIZE: usize = 0x1000;
 const MASK_AT: usize = USER_AT + 0x104;
 /// Where the old mask is asked for, 4 mod 8 as well.
 const OLD_AT: usize = USER_AT + 0x204;
-/// And an 8-ALIGNED pair, for the native half: natively a `sigset_t` really is
-/// 8-aligned, so the typed read and write are right to insist there, and it is
-/// only a 32-bit program whose own is not.
-const MASK_AT_WIDE: usize = USER_AT + 0x300;
-const OLD_AT_WIDE: usize = USER_AT + 0x400;
 
 /// `sizeof(sigset_t)`, eight in both ABIs.
 const SIGSETSIZE: usize = 8;
@@ -222,43 +216,25 @@ fn rt_sigsuspend_reads_a_four_aligned_mask_and_answers_eintr() {
     proc.exit(0);
 }
 
-/// **And a NATIVE process still gets the aligned read and write**, which is
-/// the half the three tests above cannot see.
-///
-/// Reading and writing unaligned unconditionally would pass every one of
-/// them. Natively a `sigset_t` is 8-aligned, so a native caller handing in an
-/// address 4 mod 8 is handing in one the typed access refuses, and
-/// `self.narrow_abi()` is what decides. The same call at an 8-aligned address
-/// succeeds, so what this pins is the branch and not that the call is broken.
+/// **And a native process is read and written at 4 mod 8 as well**:
+/// `set_user_sigmask` and `rt_sigprocmask` go through `copy_from_user` and
+/// `copy_to_user`, which have no alignment rule at any width. This test
+/// used to pin `EFAULT` for the native caller, "held to the aligned
+/// access", which is a refusal Linux does not make.
 #[test]
-fn a_native_process_is_still_held_to_the_aligned_access() {
+fn a_native_process_takes_a_four_aligned_mask_too() {
     let proc = a_process(48_523, Abi::Linux);
-    let (misaligned, aligned, old) = on_a_thread(&proc, |sys| {
+    let (misaligned, old) = on_a_thread(&proc, |sys| {
         Box::pin(async move {
             let mut sys = super::tests::as_mut(sys);
             put(MASK_AT, &one_signal());
+            put(OLD_AT, &[0xAAu8; 8]);
             let misaligned =
-                sys.sys_rt_sigprocmask(SIG_BLOCK as i32, MASK_AT.into(), 0usize.into(), SIGSETSIZE);
-            put(MASK_AT_WIDE, &one_signal());
-            put(OLD_AT_WIDE, &[0xAAu8; 8]);
-            let aligned = sys.sys_rt_sigprocmask(
-                SIG_BLOCK as i32,
-                MASK_AT_WIDE.into(),
-                OLD_AT_WIDE.into(),
-                SIGSETSIZE,
-            );
-            (misaligned, aligned, mask_at(OLD_AT_WIDE))
+                sys.sys_rt_sigprocmask(SIG_BLOCK as i32, MASK_AT.into(), OLD_AT.into(), SIGSETSIZE);
+            (misaligned, mask_at(OLD_AT))
         })
     });
-    assert_eq!(
-        misaligned
-            .map(|v| v as isize)
-            .unwrap_or_else(|e| -(e as isize)),
-        EFAULT,
-        "a native mask 4 mod 8 is one the typed read refuses, and nothing \
-         here asks for the unaligned one on its behalf"
-    );
-    assert_eq!(aligned, Ok(0), "the same call 8-aligned");
+    assert_eq!(misaligned, Ok(0), "a native mask 4 mod 8 is read");
     assert_eq!(old, 0, "and the old mask it wrote was the empty one");
     proc.exit(0);
 }
