@@ -5109,12 +5109,12 @@ mod spine_tests {
     const UNTOUCHED: u64 = 0x5555_5555_5555_5555;
 
     /// A stand-in for an executor stack: memory this test owns, since
-    /// `spine_verify` reads the slot and walks up to 4 KiB either side of it.
+    /// `spine_verify` reads the registered slot. It reads only that word now;
+    /// it used to walk up to 4 KiB either side of it, clamped to the stack.
     ///
-    /// The declared base may sit *inside* the buffer, which is how a test
-    /// proves the walk stops at the stack's edge: the memory below that edge
-    /// exists and matches the blob, so only the clamp keeps the sweep out of
-    /// it. A `Vec<u64>` is 8-aligned, which is all a spine slot needs.
+    /// The declared base may sit *inside* the buffer, so that the stack's
+    /// edges the report names are not the buffer's. A `Vec<u64>` is
+    /// 8-aligned, which is all a spine slot needs.
     struct Fake {
         mem: alloc::vec::Vec<u64>,
         base_off: usize,
@@ -5548,27 +5548,35 @@ mod spine_tests {
         assert_eq!(smash.blob_hi, slot + 8);
     }
 
+    // The two tests below were "the sweep stops at the bottom / top of the
+    // victim stack". There is no sweep any more (see
+    // `the_report_only_inspects_the_registered_word_despite_a_surrounding_blob`),
+    // so `blob_lo == slot` and `blob_hi == slot + 8` held whatever a clamp
+    // did, and the names promised a check nothing made. What the report
+    // still says about the edges is which stack the slot is on, and that is
+    // what they check now.
+
     #[test]
-    fn the_sweep_stops_at_the_bottom_of_the_victim_stack() {
-        // Below the usable region is the bottom guard page, which is unmapped
-        // on purpose: walking into it faults inside the timer tick.
+    fn the_report_names_the_bottom_of_the_victim_stack() {
         let _c = clean();
-        // The declared base sits 0x2000 into the buffer, so the memory below
-        // it exists and matches -- only the clamp keeps the walk out.
+        // The declared base sits 0x2000 into the buffer, so the buffer's own
+        // start is not an answer that passes.
         let mut fake = Fake::new(0x800, 0x400, 0);
         let slot = fake.at(0x100);
         fake.set(slot, RETURN_INTO_RUN_EXECUTOR);
         spine_register(slot, RETURN_INTO_RUN_EXECUTOR, 8, fake.base());
         fake.set(slot, 0);
         let smash = spine_verify().expect("smash");
-        assert_eq!(smash.blob_lo, slot);
+        assert_eq!(smash.stack_base, fake.base());
+        assert_eq!(smash.stack_top, fake.base() + STACK_SIZE);
+        assert!(smash.stack_base <= smash.blob_lo && smash.blob_hi <= smash.stack_top);
     }
 
     #[test]
-    fn the_sweep_stops_at_the_top_of_the_victim_stack() {
-        // And above it is the top guard, likewise unmapped. The spine slot
-        // lives 0x508 bytes below the top, so this is the side the walk
-        // actually reaches on every real victim.
+    fn the_report_names_the_top_of_the_victim_stack() {
+        // The spine slot lives 0x508 bytes below the top on every real
+        // victim, so the top is the edge a reader of the report compares it
+        // with.
         let _c = clean();
         let mut fake = Fake::new(0x20_0000 / 8 + 0x400, 0, 0);
         let top = fake.at(0x20_0000);
@@ -5577,7 +5585,9 @@ mod spine_tests {
         spine_register(slot, RETURN_INTO_RUN_EXECUTOR, 8, fake.base());
         fake.set(slot, 0);
         let smash = spine_verify().expect("smash");
-        assert_eq!(smash.blob_hi, slot + 8);
+        assert_eq!(smash.stack_top, top);
+        assert_eq!(smash.stack_top - smash.slot, 0x508);
+        assert_eq!((smash.blob_lo, smash.blob_hi), (slot, slot + 8));
     }
 
     #[test]
