@@ -413,6 +413,8 @@ fn an_interrupt_on_another_line_is_not_this_interfaces() {
     poke(base, E1000_ICR, 0x1234);
     poke(base, E1000_IMS, 0);
     iface.handle_irq(IRQ + 1);
+    // `mmio_read` clears ICR on a read under test, as the card does, so a
+    // handler that looked before checking the line would leave 0 here.
     assert_eq!(
         reg(base, E1000_ICR),
         0x1234,
@@ -420,6 +422,15 @@ fn an_interrupt_on_another_line_is_not_this_interfaces() {
     );
     assert_eq!(reg(base, E1000_IMS), 0, "it touched the mask");
     assert_eq!(crate::utils::deferred_job::pending_deferred_jobs(), 0);
+    // And the window does clear on a read, or the check above proves nothing:
+    // the same interrupt on its own line takes the causes.
+    iface.handle_irq(IRQ);
+    assert_eq!(
+        reg(base, E1000_ICR),
+        0,
+        "the test window does not model ICR's read-to-clear"
+    );
+    crate::utils::deferred_job::drain_deferred_jobs();
 }
 
 #[test]

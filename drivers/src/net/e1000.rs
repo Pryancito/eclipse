@@ -111,7 +111,18 @@ pub struct E1000 {
 
 #[inline]
 unsafe fn mmio_read(base: usize, reg: usize) -> u32 {
-    core::ptr::read_volatile((base + reg * 4) as *const u32)
+    let val = core::ptr::read_volatile((base + reg * 4) as *const u32);
+    // ICR is read-to-clear (8254x SDM §13.4.17): the read that returns the
+    // causes is also the one that throws them away. Under test the register
+    // window is a plain leaked buffer, so without this a handler that read the
+    // ICR of an interrupt that was not its own -- losing the causes for the
+    // card's real interrupt -- left the register exactly as a handler that did
+    // not read it at all, and no test could tell the two apart.
+    #[cfg(test)]
+    if reg == E1000_ICR {
+        core::ptr::write_volatile((base + reg * 4) as *mut u32, 0);
+    }
+    val
 }
 
 #[inline]
