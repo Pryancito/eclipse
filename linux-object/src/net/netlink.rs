@@ -659,6 +659,19 @@ impl Socket for NetlinkSocketState {
                                         }
                                     },
                                 }
+                            } else if matches!(
+                                gw_ip,
+                                Some(zcore_drivers::wire::IpAddress::Ipv6(gw)) if gw.is_link_local()
+                            ) {
+                                // An IPv6 gateway on the link names no link:
+                                // every card has an `fe80::/64`. Linux's
+                                // `ip6_validate_gw` skips its route lookup
+                                // for a link-local gateway and then refuses
+                                // with `EINVAL` ("Egress device not
+                                // specified"), whatever addresses the cards
+                                // have.
+                                log::warn!("[netlink] NewRoute: link-local gateway and no RTA_OIF");
+                                errno::EINVAL
                             } else if let Some(gw) = gw_ip {
                                 match iface_de_la_pasarela(&gw) {
                                     // Ninguna interfaz tiene una direccion de la
@@ -687,9 +700,12 @@ impl Socket for NetlinkSocketState {
                             } else {
                                 // Ni dispositivo ni pasarela: no hay por donde
                                 // instalarla. Antes se contestaba OK y la ruta
-                                // no existia.
+                                // no existia. Linux lo dice `ENODEV`:
+                                // `fib_check_nh_nongw` busca la tarjeta del
+                                // `RTA_OIF` que no hay (`inetdev_by_index(net,
+                                // 0)`) con `err = -ENODEV`.
                                 log::warn!("[netlink] NewRoute: neither RTA_OIF nor RTA_GATEWAY");
-                                errno::EINVAL
+                                errno::ENODEV
                             };
                             errno
                         }
@@ -857,13 +873,12 @@ impl Socket for NetlinkSocketState {
                                         dst_cidr,
                                         oif
                                     );
-                                    if oif != 0 {
-                                        errno::ENODEV
-                                    } else {
-                                        // Lo que Linux contesta cuando la ruta a
-                                        // borrar no existe.
-                                        errno::ESRCH
-                                    }
+                                    // Lo que Linux contesta cuando la ruta a
+                                    // borrar no existe, tambien con un
+                                    // `RTA_OIF` de una tarjeta que no hay:
+                                    // `rtm_to_fib_config` solo lo guarda, y
+                                    // `fib_table_delete` no encuentra nada.
+                                    errno::ESRCH
                                 }
                                 Some(iface) => match iface.del_route(dst_cidr, gw_ip) {
                                     Err(e) => {

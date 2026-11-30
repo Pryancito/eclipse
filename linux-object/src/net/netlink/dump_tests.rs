@@ -571,10 +571,16 @@ fn a_route_is_added_on_its_card_or_on_the_gateways() {
         .any(|r| r.dst == other));
 }
 
-/// What `fib_frontend.c` refuses: a card that is not there (`ENODEV`), a
-/// gateway of a family no card has (`ENETUNREACH`), a route with neither a card
-/// nor a gateway (`EINVAL`), and a second default route on the link with
-/// `NLM_F_EXCL` (`EEXIST`).
+/// What Linux refuses: a card that is not there (`ENODEV`); an IPv6 gateway
+/// on the link (`fe80::1`) with no card to say which link
+/// (`ip6_validate_gw`'s "Egress device not specified", `EINVAL`); a route
+/// with neither a card nor a gateway (`fib_check_nh_nongw` asks
+/// `inetdev_by_index(net, 0)`, `ENODEV`); a second default route on the link
+/// with `NLM_F_EXCL` (`EEXIST`); and a route to delete that is not there,
+/// on a card that is not there either (`rtm_to_fib_config` only stores the
+/// `RTA_OIF`, and `fib_table_delete` finds nothing: `ESRCH`, "No such
+/// process", which NetworkManager and systemd-networkd read as "already
+/// gone").
 #[test]
 fn the_routes_linux_refuses() {
     let _m = a_machine();
@@ -587,7 +593,7 @@ fn the_routes_linux_refuses() {
         acked(&nl, &on(route_attrs(Some(&dst), None, 9), 0)),
         -(errno::ENODEV)
     );
-    // A gateway of a family no card has an address of.
+    // A gateway on an IPv6 link, and no card to say which link.
     let six = request(
         NetlinkMessageType::NewRoute,
         0,
@@ -598,10 +604,10 @@ fn the_routes_linux_refuses() {
             0,
         ),
     );
-    assert_eq!(acked(&nl, &six), -(errno::ENETUNREACH));
+    assert_eq!(acked(&nl, &six), -(errno::EINVAL));
     assert_eq!(
         acked(&nl, &on(route_attrs(Some(&dst), None, 0), 0)),
-        -(errno::EINVAL)
+        -(errno::ENODEV)
     );
     let excl = NetlinkMessageFlags::EXCL.bits() | NetlinkMessageFlags::CREATE.bits();
     let default = request(
@@ -618,7 +624,7 @@ fn the_routes_linux_refuses() {
         &rtmsg(AF_INET, 24),
         &route_attrs(Some(&dst), None, 9),
     );
-    assert_eq!(acked(&nl, &del), -(errno::ENODEV));
+    assert_eq!(acked(&nl, &del), -(errno::ESRCH));
 }
 
 fn ndmsg(family: u8, ifindex: i32, state: u16) -> Vec<u8> {
