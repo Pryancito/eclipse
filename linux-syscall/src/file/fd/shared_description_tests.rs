@@ -632,9 +632,15 @@ fn a_flock_is_held_by_the_open_file_description_and_not_by_the_descriptor() {
 #[test]
 fn flock_wants_a_descriptor_with_a_file_behind_it() {
     // The lock is keyed by the file's device and inode, so a descriptor
-    // with no file behind it has nothing to key on: an eventfd is EBADF,
-    // which is also what Linux answers for an anonymous inode nobody can
-    // lock. A descriptor nobody opened is the same answer.
+    // with no file behind it has nothing to key on: an eventfd is EBADF.
+    // That is a DELIBERATE deviation, not Linux: there `flock(2)` locks the
+    // anonymous inode like any other (`locks_lock_file_wait`) and answers 0.
+    // Here only a `File` gives its locks back when its description dies
+    // (`impl Drop for File`), so a lock taken on an eventfd would outlive it,
+    // keyed by an address the next description may be allocated at, and a
+    // later `flock(LOCK_EX)` on that one would wait for ever. EBADF is the
+    // safe refusal until every kind of descriptor releases its locks. A
+    // descriptor nobody opened is EBADF as in Linux.
     let proc = a_process(47_391, "flock-what", "flock_what");
     on_a_thread(&proc, move |sys| {
         Box::pin(async move {
