@@ -278,19 +278,18 @@ pub(crate) fn capbset_drop(caps: &mut Capabilities, cap: usize) -> LxResult<()> 
     Ok(())
 }
 
-/// The slack `prctl(PR_SET_TIMERSLACK, arg2)` stores: `arg2` is a `long`,
-/// and `if (arg2 <= 0) current->timer_slack_ns = current->default_timer_slack_ns;
-/// else current->timer_slack_ns = arg2;`. Here 0 is the stored spelling of
-/// "the default", which `PR_GET_TIMERSLACK` already reports as 50 µs.
+/// The slack `prctl(PR_SET_TIMERSLACK, arg2)` stores: `if (arg2 <= 0)
+/// current->timer_slack_ns = current->default_timer_slack_ns; else
+/// current->timer_slack_ns = arg2;`. Here 0 is the stored spelling of "the
+/// default", which `PR_GET_TIMERSLACK` already reports as 50 µs.
 ///
-/// The register went into the `u64` as it was, so `-1` became an
-/// 18-billion-second slack that `PR_GET_TIMERSLACK` then reported back.
+/// `arg2` is an `unsigned long` (`SYSCALL_DEFINE5(prctl, int, option,
+/// unsigned long, arg2, ...)`), so `arg2 <= 0` is `arg2 == 0`: -1 is stored
+/// as `ULONG_MAX` and `PR_GET_TIMERSLACK` gives it back, as prctl(2) says
+/// ("If arg2 is greater than zero ... set to this value"). This used to read
+/// it as a `long` and turn every negative value into the default.
 pub(crate) fn timerslack_arg(a2: usize) -> u64 {
-    if (a2 as isize) <= 0 {
-        0
-    } else {
-        a2 as u64
-    }
+    a2 as u64
 }
 
 /// The name `prctl(PR_SET_NAME)` stores from the bytes the caller passed:

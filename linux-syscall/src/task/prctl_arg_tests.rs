@@ -18,13 +18,22 @@ fn dropping_from_the_bounding_set_needs_cap_setpcap_first() {
     assert_eq!(capbset_drop_verdict(usize::MAX, true), Err(LxError::EINVAL));
 }
 
-/// `PR_SET_TIMERSLACK`'s argument is a `long`: zero or negative means
-/// the default, and nothing else is clamped.
+/// `PR_SET_TIMERSLACK`'s argument is an `unsigned long`
+/// (`SYSCALL_DEFINE5(prctl, int, option, unsigned long, arg2, ...)`), so
+/// the `arg2 <= 0` in kernel/sys.c is true for 0 alone: only 0 means the
+/// default, and prctl(2) says so ("If arg2 is equal to zero ... reset").
+/// Every other value is stored as it is, -1 included, and
+/// `PR_GET_TIMERSLACK` gives it back. This test used to read the argument
+/// as a `long` and pin -1 and `LONG_MIN` as the default.
 #[test]
-fn a_non_positive_timer_slack_is_the_default() {
+fn only_a_zero_timer_slack_is_the_default() {
     assert_eq!(timerslack_arg(0), 0);
-    assert_eq!(timerslack_arg(usize::MAX), 0, "-1 is the default, not 2^64");
-    assert_eq!(timerslack_arg(isize::MIN as usize), 0);
+    assert_eq!(
+        timerslack_arg(usize::MAX),
+        u64::MAX,
+        "-1 is ULONG_MAX to an unsigned long"
+    );
+    assert_eq!(timerslack_arg(isize::MIN as usize), 1 << 63);
     assert_eq!(timerslack_arg(1), 1);
     assert_eq!(timerslack_arg(50_000), 50_000);
     assert_eq!(timerslack_arg(isize::MAX as usize), isize::MAX as u64);

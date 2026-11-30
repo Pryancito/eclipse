@@ -211,7 +211,7 @@ fn no_option_this_kernel_declares_takes_a_number_linux_gave_to_another() {
     }
 }
 
-/// `PR_SET_TIMERSLACK`'s default, which is what a non-positive argument
+/// `PR_SET_TIMERSLACK`'s default, which is what a zero argument
 /// restores and what `PR_GET_TIMERSLACK` reports until somebody sets one.
 #[test]
 fn the_default_timer_slack_is_the_fifty_microseconds_linux_starts_with() {
