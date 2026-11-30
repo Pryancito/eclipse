@@ -1349,8 +1349,13 @@ impl Syscall<'_> {
         // `O_*` bits: `PERF_FLAG_FD_CLOEXEC` (8) is no open flag, so the fd
         // `perf record` opens with it survived the `execve` of the profiled
         // program; `PERF_FLAG_FD_NO_GROUP` (1) read as `O_WRONLY`; and a
-        // flag this kernel had never heard of was accepted.
-        let plan = perf_open_plan(flags, pid, cpu, group_fd, kernel_hal::online_cpu_count())?;
+        // flag this kernel had never heard of was accepted. Only that is
+        // asked before the attr: the `PERF_FLAG_PID_CGROUP` rules, the
+        // descriptors and the cpu all come after `perf_copy_attr`, so the
+        // rest of the plan waits for it.
+        if flags & !PERF_FLAG_ALL != 0 {
+            return Err(LxError::EINVAL);
+        }
         if attr_ptr == 0 {
             return Err(LxError::EFAULT);
         }
@@ -1362,6 +1367,7 @@ impl Syscall<'_> {
         if !crate::extensible_tail_is_empty(&attr_bytes[PERF_ATTR_SIZE_VER0..]) {
             return Err(LxError::E2BIG);
         }
+        let plan = perf_open_plan(flags, pid, cpu, group_fd, kernel_hal::online_cpu_count())?;
         // `perf_fget_light`: a `group_fd` other than -1 has to be an open
         // perf event, or the call is EBADF. It was not looked at, so a
         // bogus one opened an event anyway. Groups themselves are not
