@@ -243,7 +243,11 @@ fn flags_round_trip_and_unknown_bits_are_refused() {
     fs.set_flags(f, FL_NOATIME | FL_COMPR).unwrap();
     let mut fs = remount(&disk, fs);
     assert_eq!(fs.get_flags(f).unwrap(), FL_NOATIME | FL_COMPR);
-    assert_eq!(fs.set_flags(f, 0x4000_0000), Err(Error::Invalid));
+    // A bit btrfs does not know is EOPNOTSUPP (`check_fsflags`).
+    assert!(matches!(
+        fs.set_flags(f, 0x4000_0000),
+        Err(Error::Unsupported(_))
+    ));
     assert_eq!(fs.set_flags(f, FL_COMPR | FL_NOCOMP), Err(Error::Invalid));
     fs.set_flags(f, 0).unwrap();
     assert_eq!(fs.get_flags(f).unwrap(), 0);
@@ -353,14 +357,24 @@ fn new_files_inherit_nocow_and_compression_flags() {
 fn nocow_only_changes_on_empty_files() {
     let (_disk, mut fs) = fresh(16 * MIB);
     let root = fs.root_ino();
+    // On a file with data the no-COW bit is left as it is and the call
+    // succeeds, as `btrfs_fileattr_set` does ("we want the flag to reflect
+    // the real COW status of the file and will not set it"): `chattr +C`
+    // on a non-empty file is silently a no-op on Linux, not EINVAL. The
+    // other flags of the same call still change.
     let f = file(&mut fs, root, "a", b"data");
-    assert_eq!(fs.set_flags(f, FL_NOCOW), Err(Error::Invalid));
+    fs.set_flags(f, FL_NOCOW | FL_NOATIME).unwrap();
+    assert_eq!(fs.get_flags(f).unwrap(), FL_NOATIME);
     let g = file(&mut fs, root, "b", b"");
     fs.set_flags(g, FL_NOCOW).unwrap();
     write_all(&mut fs, g, 0, &random(20_000, 1));
-    assert_eq!(fs.set_flags(g, 0), Err(Error::Invalid));
+    fs.set_flags(g, 0).unwrap();
+    assert_eq!(fs.get_flags(g).unwrap(), FL_NOCOW);
     // Other flags change freely on it.
     fs.set_flags(g, FL_NOCOW | FL_NOATIME).unwrap();
+    assert_eq!(fs.get_flags(g).unwrap(), FL_NOCOW | FL_NOATIME);
+    // Compression asked of a file that stays no-COW is still refused.
+    assert_eq!(fs.set_flags(g, FL_COMPR), Err(Error::Invalid));
     fs.truncate(g, 0).unwrap();
     fs.set_flags(g, 0).unwrap();
     fs.check().unwrap();

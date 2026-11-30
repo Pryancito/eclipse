@@ -3517,25 +3517,40 @@ impl CowFs {
         // Shown by `get_flags` but only a policy sets it: ignored, as on
         // Linux, so `chattr` can hand back what it read.
         let flags = flags & !FL_ENCRYPT;
-        if flags & !FL_SETTABLE != 0 || flags & FL_COMPR != 0 && flags & FL_NOCOMP != 0 {
+        // A bit this filesystem does not know is EOPNOTSUPP, as btrfs
+        // answers in `check_fsflags`; COMPR with NOCOMP is EINVAL there.
+        if flags & !FL_SETTABLE != 0 {
+            return Err(Error::Unsupported("inode flag"));
+        }
+        if flags & FL_COMPR != 0 && flags & FL_NOCOMP != 0 {
             return Err(Error::Invalid);
         }
         let ino = self.at_rw(h)?;
         self.growable()?;
         let mut i = self.inode(ino)?;
         let old = i.flags as u32;
-        // No-COW only changes on an empty file (its blocks would otherwise
-        // be half checksummed); directories pass it on to new files.
-        if (old ^ flags) & FL_NOCOW != 0
-            && i.kind() == FileKind::Regular
-            && (i.size > 0 || i.nbytes > 0)
+        // No-COW data is never compressed. Checked on the flags asked for,
+        // before the size decides whether no-COW changes, as
+        // `check_fsflags` does; a file that keeps its no-COW bit below
+        // cannot take compression either.
+        if flags & FL_NOCOW != 0 && (flags & FL_COMPR != 0 || inode_compression(&i).is_some())
+            || old & FL_NOCOW != 0 && flags & FL_COMPR != 0
         {
             return Err(Error::Invalid);
         }
-        // No-COW data is never compressed.
-        if flags & FL_NOCOW != 0 && (flags & FL_COMPR != 0 || inode_compression(&i).is_some()) {
-            return Err(Error::Invalid);
-        }
+        // No-COW only changes on an empty file (its blocks would otherwise
+        // be half checksummed); directories pass it on to new files. On a
+        // file with data the bit is kept as it was and the rest of the call
+        // goes ahead, as `btrfs_fileattr_set` does ("we want the flag to
+        // reflect the real COW status of the file and will not set it"):
+        // `chattr +C` on a non-empty file succeeds and changes nothing.
+        // btrfs looks at `i_size` only; data preallocated past the end
+        // counts here too, since it would be half checksummed just the same.
+        let flags = if i.kind() == FileKind::Regular && (i.size > 0 || i.nbytes > 0) {
+            (flags & !FL_NOCOW) | (old & FL_NOCOW)
+        } else {
+            flags
+        };
         i.flags = (i.flags & !(FL_SETTABLE as u64)) | flags as u64;
         i.ctime = self.now();
         self.put_inode(ino, i)?;
