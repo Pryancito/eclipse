@@ -2564,6 +2564,61 @@ fn a_damage_box_forgets_what_the_panel_held() {
     );
 }
 
+/// A CRTC turned off during the pause is owed its black when the pause lifts
+/// -- and the pause lifts by the WATCHDOG exactly when the bring-up wedged,
+/// which is the case the watchdog exists for. Only the explicit resume used
+/// to pay the black (`quiet_window::pause_lifted`); the watchdog's expiry in
+/// `scanout_paused` swapped the latch off and nothing else, so a client that
+/// turned the CRTC off (DPMS off, a screen lock) had the last frame lit for
+/// good while it believed the panel dark. Both lifts are checked on the
+/// pixels: `black_is_owed` going false proves nothing if nothing painted.
+#[test]
+fn a_crtc_turned_off_during_the_pause_goes_black_when_either_lift_comes() {
+    for by_watchdog in [true, false] {
+        let screen = kms_emu::attach(64, 16);
+        let c = Client::open(0);
+        let buf = c.create_dumb(64, 16);
+        paint(&buf, |x, y| tag(0x0044_0000, x, y));
+        let fb = c.addfb2(&buf);
+        c.page_flip(drm::SYNTH_CRTC_ID, fb, 0xF00D).expect("flip");
+        assert_eq!(screen.pixel(5, 5), tag(0x0044_0000, 5, 5));
+
+        drm::set_scanout_paused_for(drm::SCANOUT_PAUSE_MAX);
+        drm::set_crtc_blanked(true);
+        assert_eq!(
+            screen.pixel(5, 5),
+            tag(0x0044_0000, 5, 5),
+            "the black went through the panel inside the pause"
+        );
+
+        if by_watchdog {
+            // A window already closed: the bring-up never came back.
+            drm::set_scanout_paused_for(core::time::Duration::ZERO);
+            assert!(
+                !drm::scanout_paused(),
+                "the watchdog did not lift the pause"
+            );
+        } else {
+            drm::set_scanout_paused(false);
+        }
+        for y in 0..16 {
+            for x in 0..64 {
+                assert_eq!(
+                    screen.pixel(x, y),
+                    0,
+                    "pixel ({x}, {y}) still lit after the pause lifted \
+                     (by the watchdog: {by_watchdog}) on a CRTC that is off"
+                );
+            }
+        }
+        assert!(drm::crtc_blanked());
+        drm::set_crtc_blanked(false);
+        c.rmfb(fb).expect("RMFB");
+        c.destroy_dumb(buf.handle).expect("DESTROY_DUMB");
+        drop(screen);
+    }
+}
+
 /// Blanking paints the panel black, which is not the frame's pixels. A skip
 /// that kept its hashes across a blank would leave the screen black: every
 /// band would match, so the present that comes back would copy nothing.
