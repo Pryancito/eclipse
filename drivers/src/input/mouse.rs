@@ -173,7 +173,12 @@ impl Mouse {
     }
 
     pub fn compatible_with(input: &Arc<dyn InputScheme>) -> bool {
-        // A mouse like device, at least one button, two relative axes.
+        // The relative entries of Linux `mousedev_ids[]`: a mouse-like
+        // device (a left button, two relative axes), or a separate scroll
+        // wheel (`REL_WHEEL`, no button or axis required). Both need
+        // `EV_KEY | EV_REL` in the event bitmap. The absolute entries
+        // (touchpads, tablets, touchscreens) need mousedev's translation of
+        // absolute positions into movement, which this has not got.
         use super::input_event_codes::{ev::*, key::*, rel::*};
         let ev = input.capability(CapabilityType::Event);
         let key = input.capability(CapabilityType::Key);
@@ -181,13 +186,9 @@ impl Mouse {
         if !ev.contains_all(&[EV_KEY, EV_REL]) {
             return false;
         }
-        if !key.contains(BTN_LEFT) {
-            return false;
-        }
-        if !rel.contains_all(&[REL_X, REL_Y]) {
-            return false;
-        }
-        true
+        let pointer = key.contains(BTN_LEFT) && rel.contains_all(&[REL_X, REL_Y]);
+        let wheel = rel.contains(REL_WHEEL);
+        pointer || wheel
     }
 }
 
