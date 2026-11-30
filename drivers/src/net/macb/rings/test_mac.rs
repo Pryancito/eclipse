@@ -54,7 +54,11 @@ pub(in crate::net::macb) fn deliver_frame_with_ctrl(
             frame.len(),
         );
     }
-    let declarada = frame.len() as u32 + RX_IP_ALIGN;
+    // Como el GEM: la longitud del descriptor es la de la trama, sin los
+    // `RX_IP_ALIGN` bytes de `NCFGR.RBOF` que la preceden en el buffer (Linux
+    // `gem_rx`: `len = ctrl & rx_frm_len_mask; skb_put(skb, len)` sobre un skb
+    // ya desplazado con `skb_reserve(NET_IP_ALIGN)`).
+    let declarada = frame.len() as u32;
     rings
         .rx
         .write(slot, DESC_CTRL, (declarada & RX_FRMLEN_MASK) | ctrl);

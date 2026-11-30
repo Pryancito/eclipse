@@ -473,7 +473,7 @@ impl MacbRings {
         // una sin sitio se quedaria atascada para siempre en el anillo.
         let entera = ctrl & RX_SOF != 0 && ctrl & RX_EOF != 0;
         let len = (ctrl & RX_FRMLEN_MASK) as usize;
-        if !entera || len <= RX_IP_ALIGN as usize || len > RX_BUF_LENGTH {
+        if !entera || len == 0 || len + RX_IP_ALIGN as usize > RX_BUF_LENGTH {
             warn!(
                 "macb: trama descartada en el hueco {}: ctrl={:#x}, len={}",
                 slot, ctrl, len
@@ -484,9 +484,13 @@ impl MacbRings {
         }
 
         // El MAC deja `RX_IP_ALIGN` bytes delante de la trama para que la
-        // cabecera IP caiga alineada a cuatro, y esos bytes **estan dentro** de
-        // la longitud que declara el descriptor.
-        let len = len - RX_IP_ALIGN as usize;
+        // cabecera IP caiga alineada a cuatro, y esos bytes **no estan** en la
+        // longitud que declara el descriptor: es la de la trama recibida (sin
+        // FCS, que `DRFCS` quita). Linux `gem_rx` hace `skb_put(skb, len)` con
+        // `len = ctrl & rx_frm_len_mask` sobre un skb ya desplazado con
+        // `skb_reserve(NET_IP_ALIGN)`, y `macb_rx_frame` suma `NET_IP_ALIGN` a
+        // la longitud antes de copiar desde el principio del buffer. Restarlos
+        // se comeria los dos ultimos bytes de cada trama.
         if buf.len() < len {
             return Err(DeviceError::BufferTooSmall);
         }
