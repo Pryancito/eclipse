@@ -152,6 +152,15 @@ pub fn ste_s1(cd: PhysAddr) -> [u64; 8] {
     [dw0, dw1, 0, 0, 0, 0, 0, 0]
 }
 
+/// Whether a stream table entry whose first word is `dw0` is the one
+/// [`ste_s1`] makes for the context descriptor at `cd`: what tells a domain
+/// going away whether the entry is still its own. The stream may have been
+/// given to another driver, and another domain, while this one was still
+/// held somewhere; its descriptor's frame is its own while it lives.
+pub fn ste_is_s1_of(dw0: u64, cd: PhysAddr) -> bool {
+    dw0 == ste_s1(cd)[0]
+}
+
 /// MAIR: index 0 normal write-back memory, the only attribute the tables use.
 pub const MAIR: u64 = 0xff;
 
@@ -365,6 +374,18 @@ mod tests {
         };
         let root = m.alloc().unwrap();
         (m, root)
+    }
+
+    /// A domain going away knows its stream's entry by the descriptor it
+    /// points at: another domain's, a bypass or an abort is not its own.
+    #[test]
+    fn a_stream_entry_is_known_by_the_descriptor_it_points_at() {
+        let cd = 0x8_1234_5040;
+        assert!(ste_is_s1_of(ste_s1(cd)[0], cd));
+        assert!(!ste_is_s1_of(ste_s1(cd + 0x1000)[0], cd));
+        assert!(!ste_is_s1_of(ste_bypass()[0], cd));
+        assert!(!ste_is_s1_of(ste_abort()[0], cd));
+        assert!(!ste_is_s1_of(0, cd), "invalid");
     }
 
     #[test]
