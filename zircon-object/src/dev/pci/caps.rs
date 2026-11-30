@@ -118,7 +118,7 @@ impl PciCapabilityMsi {
             //
             // And it has to fit: `init_capabilities` bounds where a capability
             // *starts*, not how far it reaches. A 64-bit MSI capability with
-            // per-vector masking is 20 bytes, so one starting at 0xFC has its
+            // per-vector masking is 24 bytes, so one starting at 0xFC has its
             // mask register at 0x10C -- outside the 256-byte header these
             // offsets are relative to. Over port I/O that is worse than reading
             // rubbish: `CONFIG_ADDRESS` carries the offset in its low bits, so
@@ -134,11 +134,17 @@ impl PciCapabilityMsi {
             }
         }
         PciCapabilityMsi {
+            // PCI Local Bus 3.0 section 6.8.1, figures 6-9 and 6-10 (and
+            // Zircon's `PciCapMsi`): 0x0A and 0x0E bytes without per-vector
+            // masking, 0x14 and 0x18 with it, the Mask and Pending Bits
+            // registers being four bytes each after the padded Message Data.
+            // The masked sizes were 16 and 20, which end where the Pending
+            // Bits register starts.
             msi_size: match (has_pvm, is_64bit) {
-                (true, true) => 20,
-                (true, false) => 16,
-                (false, true) => 14,
-                (false, false) => 10,
+                (true, true) => 0x18,
+                (true, false) => 0x14,
+                (false, true) => 0x0E,
+                (false, false) => 0x0A,
             },
             has_pvm,
             is_64bit,
@@ -383,7 +389,10 @@ mod caps_tests {
         assert_eq!(cap.data_offset, 0x5C);
         assert_eq!(cap.mask_bits_offset, 0x60);
         assert_eq!(cap.pending_bits_offset, 0x64);
-        assert_eq!(cap.msi_size, 20);
+        // PCI Local Bus 3.0 section 6.8.1, figure 6-10: the Pending Bits
+        // register is the last one, four bytes at 0x14, so the capability is
+        // 0x18 bytes long -- not 0x14, which is where it starts.
+        assert_eq!(cap.msi_size, 0x18);
     }
 
     #[test]
@@ -394,7 +403,8 @@ mod caps_tests {
         assert_eq!(cap.data_offset, 0x58);
         assert_eq!(cap.mask_bits_offset, 0x5C);
         assert_eq!(cap.pending_bits_offset, 0x60);
-        assert_eq!(cap.msi_size, 16);
+        // Figure 6-9: Pending Bits at 0x10, four bytes: 0x14 in all.
+        assert_eq!(cap.msi_size, 0x14);
     }
 
     #[test]
