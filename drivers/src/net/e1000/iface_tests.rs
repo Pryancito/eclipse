@@ -22,8 +22,18 @@ extern crate std;
 /// link-local address from `index`, leaks this NIC's route storage and builds
 /// the smoltcp interface.
 fn interface(index: usize) -> (usize, E1000Interface) {
+    interface_with_ra0(index, 0, 0)
+}
+
+/// The same, over a card whose Receive Address 0 holds `ral`/`rah` when it
+/// comes out of reset: what the 8254x loads there from its EEPROM, and what
+/// QEMU puts there from `-device e1000,mac=`. The plain helper's window is all
+/// zeros, a card with no address of its own.
+fn interface_with_ra0(index: usize, ral: u32, rah: u32) -> (usize, E1000Interface) {
     crate::nvme::nvme_queue::test_clock::set_auto_advance(1_000);
     let regs = Box::leak(vec![0u32; 0x4000].into_boxed_slice());
+    regs[E1000_RAL] = ral;
+    regs[E1000_RAH] = rah;
     let base = regs.as_ptr() as usize;
     let name = alloc::format!("eth{}", index);
     let iface = init(name, IRQ, base, 0x1_0000, index).expect("the probe did not finish");
@@ -57,6 +67,52 @@ fn route_dsts(iface: &E1000Interface) -> Vec<IpCidr> {
 
 // --- what the probe derives
 
+/// The MAC is the card's own, read back from RAL0/RAH0 (8254x SDM §5.6.1,
+/// Linux `e1000_read_mac_addr`): QEMU's default `52:54:00:12:34:56` here. The
+/// probe used to make one up from its index, and the PCI probe always passed
+/// 0, so every e1000 in the machine answered to the same address.
+#[test]
+fn the_mac_is_the_one_the_card_came_with() {
+    // 52:54:00:12:34:56, least significant byte first, AV set.
+    let (base, iface) = interface_with_ra0(3, 0x1200_5452, (1 << 31) | 0x5634);
+    let own = EthernetAddress([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+    assert_eq!(iface.get_mac(), own, "the card's own address was not used");
+    // And it is what the card is told to accept, not the made-up one.
+    assert_eq!(reg(base, E1000_RAL), 0x1200_5452);
+    assert_eq!(reg(base, E1000_RAH) & 0xffff, 0x5634);
+    // The link-local address follows it: 0x52 ^ 2 = 0x50.
+    let expected = Ipv6Address::new(0xfe80, 0, 0, 0, 0x5054, 0x00ff, 0xfe12, 0x3456);
+    assert!(
+        iface
+            .get_ip_address()
+            .contains(&IpCidr::Ipv6(Ipv6Cidr::new(expected, 64))),
+        "the link-local address is not the EUI-64 of the card's MAC: {:?}",
+        iface.get_ip_address()
+    );
+    // Two cards with their own addresses keep them.
+    let (_b, other) = interface_with_ra0(3, 0x1200_5452, (1 << 31) | 0x5734);
+    assert_ne!(other.get_mac(), iface.get_mac());
+}
+
+/// An RAL0/RAH0 with no valid unicast address in it -- an erased EEPROM reads
+/// all ones, which is the broadcast address, and a missing one all zeros --
+/// is not taken as the card's address.
+#[test]
+fn a_card_with_no_valid_address_of_its_own_gets_the_made_up_one() {
+    for (ral, rah) in [(0, 0), (0xffff_ffff, 0xffff_ffff), (0x1200_5453, 0x5634)] {
+        let (_base, iface) = interface_with_ra0(3, ral, rah);
+        assert_eq!(
+            iface.get_mac(),
+            EthernetAddress([0x54, 0x51, 0x9F, 0x71, 0xC0, 0x03]),
+            "RAL0 {:#x} RAH0 {:#x} was taken as the card's address",
+            ral,
+            rah
+        );
+    }
+}
+
+/// The fallback, on a card with no address of its own (the plain helper's
+/// all-zero window): made up from the probe index.
 #[test]
 fn the_mac_and_the_link_local_address_are_derived_from_the_probe_index() {
     let (_base, iface) = interface(3);

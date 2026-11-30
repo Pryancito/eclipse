@@ -152,6 +152,36 @@ const E1000_MTA: usize = 0x5200 / 4;
 const E1000_RAL: usize = 0x5400 / 4;
 const E1000_RAH: usize = 0x5404 / 4;
 
+/// The station address the card came with, or `fallback` when it has none.
+///
+/// The address is the card's: EEPROM words 0-2 (8254x SDM §5.6.1), which the
+/// card loads into Receive Address 0 at power-on and on every reset, and which
+/// QEMU's `-device e1000,mac=` puts there too. Linux's e1000 reads the EEPROM
+/// words (`e1000_read_mac_addr`) and e1000e reads them back from RAL0/RAH0
+/// (`e1000_read_mac_addr_generic`); this does the latter, so it needs no
+/// EEPROM access. It used to make one up instead, `54:51:9F:71:C0:<index>`,
+/// and the PCI probe always passed index 0: every e1000 in the machine had the
+/// same MAC, and a DHCP reservation keyed on the VM's configured one never
+/// matched.
+///
+/// The made-up address is kept for a card whose RAL0/RAH0 hold no valid
+/// unicast address (all zeros, or the group bit set, as an erased EEPROM's
+/// all-ones reads), which Linux would refuse to probe as `Invalid MAC
+/// Address`.
+unsafe fn station_address(base: usize, fallback: EthernetAddress) -> EthernetAddress {
+    let ral = mmio_read(base, E1000_RAL);
+    let rah = mmio_read(base, E1000_RAH);
+    let mut own = [0u8; 6];
+    own[..4].copy_from_slice(&ral.to_le_bytes());
+    own[4..].copy_from_slice(&rah.to_le_bytes()[..2]);
+    let own = EthernetAddress(own);
+    if own.as_bytes() != [0u8; 6] && own.is_unicast() {
+        own
+    } else {
+        fallback
+    }
+}
+
 impl E1000 {
     fn udelay(us: u64) {
         let t0 = timer_now_as_micros();
@@ -166,7 +196,9 @@ impl E1000 {
         }
     }
 
-    pub fn new(base: usize, size: usize, mac: EthernetAddress) -> DeviceResult<Self> {
+    /// Stand the card up. `fallback` is the address it answers to only if
+    /// its own is not valid: see [`station_address`].
+    pub fn new(base: usize, size: usize, fallback: EthernetAddress) -> DeviceResult<Self> {
         let rx_ring = DmaRegion::alloc(4096).ok_or(DeviceError::IoError)?;
         let tx_ring = DmaRegion::alloc(4096).ok_or(DeviceError::IoError)?;
 
@@ -227,7 +259,13 @@ impl E1000 {
             // 3. Disable interrupts again just in case
             mmio_write(base, E1000_IMC, 0xffffffff);
             let _ = mmio_read(base, E1000_IMC);
+        }
 
+        // The card's own address, which the reset has just reloaded from the
+        // EEPROM into RAL0/RAH0, before the write below puts it back there.
+        let mac = unsafe { station_address(base, fallback) };
+
+        unsafe {
             // 4. Configure link (Set Link Up, Auto-Speed, Full Duplex)
             let ctrl = mmio_read(base, E1000_CTRL);
             mmio_write(base, E1000_CTRL, ctrl | (1 << 6) | (1 << 5) | (1 << 0)); // SLU | ASDE | FD
@@ -701,9 +739,11 @@ pub fn init(
 ) -> DeviceResult<E1000Interface> {
     info!("Probing e1000 {}", name);
 
-    let mac: [u8; 6] = [0x54, 0x51, 0x9F, 0x71, 0xC0, index as u8];
-    let ethernet_addr = EthernetAddress::from_bytes(&mac);
-    let e1000 = E1000::new(header, size, ethernet_addr)?;
+    // Only for a card with no address of its own: see `station_address`.
+    let fallback = EthernetAddress([0x54, 0x51, 0x9F, 0x71, 0xC0, index as u8]);
+    let e1000 = E1000::new(header, size, fallback)?;
+    let ethernet_addr = e1000.mac;
+    let mac = ethernet_addr.0;
     let hw = Arc::new(Mutex::new(e1000));
     let stats = Arc::new(Mutex::new(NetStats::default()));
     let net_driver = E1000Driver {
