@@ -119,8 +119,10 @@ fn step5_decodes_the_chip_id_and_says_the_core_init_failed_without_attaching() {
 }
 
 /// With the core up, the attach hands the RM the card's PCI location, its
-/// three BARs and -- as BAR1's length -- the VRAM size the driver uses,
-/// and the instance that comes back is the card's from then on; an
+/// three BARs -- BAR1's length being the PCI size of BAR1, as
+/// `osInitNvMapping` (osinit.c) sets `fbLength = nv->fb->size`, not the
+/// card's VRAM (256 MiB here against 8 GiB of VRAM: a board without
+/// resizable BAR) -- and the instance that comes back is the card's from then on; an
 /// instance past the ladder's slots is refused and never stored; and a
 /// refusal by the RM is said in its own words. Each block is cached: a
 /// second read asks the RM nothing.
@@ -156,6 +158,8 @@ fn step5_attaches_the_card_once_and_refuses_an_instance_without_a_ladder_slot() 
         )
     );
     assert_eq!(*card.rm_device_instance.lock(), Some(1));
+    assert_eq!(card.info.fb_size, 256 << 20, "the BAR1 the PCI scan sized");
+    assert_eq!(card.effective_vram_mb(), 8192);
     assert_eq!(
         FAKE_RM.lock().attached,
         alloc::vec![Attached {
@@ -165,7 +169,7 @@ fn step5_attaches_the_card_once_and_refuses_an_instance_without_a_ladder_slot() 
             bar0_phys: 0xf600_0000,
             bar0_len: 16 << 20,
             bar1_phys: 0xc0_0000_0000,
-            bar1_len: 8192 << 20,
+            bar1_len: 256 << 20,
             bar2_phys: 0xd0_0000_0000,
             bar2_len: 32 << 20,
         }]

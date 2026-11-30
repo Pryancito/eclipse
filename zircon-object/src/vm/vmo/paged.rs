@@ -1382,7 +1382,21 @@ impl VMObjectTrait for VMObjectPaged {
         let mut graveyard = Graveyard::new();
         let released = {
             let mut inner = self.get_inner_mut();
-            if inner.pin_count > 0 {
+            // Only a pinned page the resize would take away refuses it, as
+            // in Zircon: `VmCowPages::ResizeLocked` asks
+            // `AnyPagesPinnedLocked(new_size, old_size - new_size)` when it
+            // shrinks and asks nothing when it grows. A page past the new end
+            // is one whose frame goes back to the allocator with a device
+            // still doing DMA into it (the same reason `decommit` refuses);
+            // a page below it stays where it is, so a driver with a DMA page
+            // pinned at the front can still grow its buffer or trim the tail.
+            let first_gone = len / PAGE_SIZE;
+            if inner.pin_count > 0
+                && inner
+                    .frames
+                    .range(first_gone..)
+                    .any(|(_, frame)| frame.pin_count != 0)
+            {
                 return Err(ZxError::BAD_STATE);
             }
             let old_len = inner.size;

@@ -108,22 +108,48 @@ fn a_refused_decommit_leaves_every_page_alone() {
 }
 
 #[test]
-/// Taking pages away is three operations, and all three answer the same
-/// thing while something is pinned. Two of them always did.
-fn the_three_ways_of_taking_pages_away_all_refuse_a_pinned_object() {
+/// Taking pages away is three operations, and all three refuse to take a
+/// pinned page. Two of them always did.
+fn the_three_ways_of_taking_pages_away_all_refuse_a_pinned_page() {
     let vmo = VmObject::new_paged_with_resizable(true, 4);
     vmo.commit(0, 4 * PAGE_SIZE).unwrap();
-    let pinned = pin(&vmo, 0, PAGE_SIZE);
+    let pinned = pin(&vmo, 3 * PAGE_SIZE, PAGE_SIZE);
     assert_eq!(vmo.set_len(PAGE_SIZE), Err(ZxError::BAD_STATE));
+    assert_eq!(vmo.len(), 4 * PAGE_SIZE);
     assert_eq!(
         vmo.set_cache_policy(CachePolicy::Uncached),
         Err(ZxError::BAD_STATE),
     );
-    assert_eq!(vmo.decommit(0, PAGE_SIZE), Err(ZxError::BAD_STATE));
+    assert_eq!(
+        vmo.decommit(3 * PAGE_SIZE, PAGE_SIZE),
+        Err(ZxError::BAD_STATE)
+    );
 
     pinned.release().unwrap();
-    vmo.decommit(0, PAGE_SIZE).unwrap();
+    vmo.decommit(3 * PAGE_SIZE, PAGE_SIZE).unwrap();
     vmo.set_len(PAGE_SIZE).unwrap();
+}
+
+#[test]
+/// A resize is refused only when it would take a pinned page away, as in
+/// Zircon: `VmCowPages::ResizeLocked` asks `AnyPagesPinnedLocked` over the
+/// range a shrink removes, and a grow removes nothing, so it never asks.
+/// A driver that keeps one DMA page pinned at the front can still grow
+/// its buffer, and trim the unpinned tail back off.
+fn a_resize_that_keeps_every_pinned_page_is_allowed() {
+    let vmo = VmObject::new_paged_with_resizable(true, 4);
+    vmo.commit(0, 4 * PAGE_SIZE).unwrap();
+    let pinned = pin(&vmo, 0, PAGE_SIZE);
+    vmo.set_len(8 * PAGE_SIZE).unwrap();
+    assert_eq!(vmo.len(), 8 * PAGE_SIZE);
+    vmo.set_len(PAGE_SIZE).unwrap();
+    assert_eq!(vmo.len(), PAGE_SIZE);
+    // Page 0 is the one pinned: the last page that keeps it is the one
+    // shrink that stops being possible.
+    assert_eq!(vmo.set_len(0), Err(ZxError::BAD_STATE));
+    assert_eq!(vmo.len(), PAGE_SIZE);
+    pinned.release().unwrap();
+    vmo.set_len(0).unwrap();
 }
 
 #[test]

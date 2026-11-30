@@ -3484,7 +3484,8 @@ impl DrmScheme for NvidiaGpu {
                     bar0 as *mut core::ffi::c_void,
                     self.bar0_len,
                     self.bar1_phys,
-                    self.effective_vram_mb() as u64 * 1024 * 1024,
+                    // BAR1's PCI size, not VRAM's (fbLength: eclipse_rm_init.c).
+                    self.info.fb_size as u64,
                     self.bar2_phys,
                     self.bar2_len,
                 ) {
