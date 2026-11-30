@@ -1789,13 +1789,16 @@ impl Syscall<'_> {
             "sync_file_range: fd={:?}, offset={}, nbytes={}, flags={:#x}",
             fd, offset, nbytes, flags
         );
-        let writes_back = sync_file_range_writes_back(flags)?;
-        // `ksys_sync_file_range`: the range is judged after the flags and
-        // before the descriptor. Both are `loff_t`, so a negative offset or
-        // length, or an end past `LLONG_MAX`, is EINVAL; read as `u64` they
-        // were accepted and the whole file synced.
-        crate::intarg::loff_range(offset, nbytes)?;
+        // `ksys_sync_file_range` (5.2+): `fdget(fd)` first, EBADF, and only
+        // then `sync_file_range()`'s checks of the flags, the range and the
+        // kind of file. They used to come first, which is the pre-5.2 order.
         let proc = self.linux_process();
+        proc.get_file_like(fd)?;
+        let writes_back = sync_file_range_writes_back(flags)?;
+        // The range after the flags. Both are `loff_t`, so a negative offset
+        // or length, or an end past `LLONG_MAX`, is EINVAL; read as `u64`
+        // they were accepted and the whole file synced.
+        crate::intarg::loff_range(offset, nbytes)?;
         // `sync_file_range`: `ESPIPE` for anything but a regular file, a
         // block device, a directory or a symlink -- a pipe, a FIFO, a socket.
         let file = proc.get_open_file_or(fd, LxError::ESPIPE)?;
