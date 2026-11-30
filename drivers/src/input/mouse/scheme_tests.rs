@@ -109,16 +109,18 @@ fn a_device_that_reports_no_keys_is_not_a_mouse() {
 }
 
 /// `EV_KEY` in the event bitmap is not enough: the left button has to be in
-/// the key bitmap too. A pointer with only side buttons is not what
-/// `/dev/input/mice` describes.
+/// the key bitmap too. A pointer with only side buttons and no wheel is not
+/// what `/dev/input/mice` describes.
 #[test]
 fn a_device_without_a_left_button_is_not_a_mouse() {
     let mut dev = FakeInput::mouse();
     dev.key = alloc::vec![BTN_RIGHT, BTN_MIDDLE];
+    dev.rel = alloc::vec![REL_X, REL_Y];
     assert!(!Mouse::compatible_with(&as_scheme(dev)));
 }
 
-/// And both axes are required, not either: a one-axis device is a wheel.
+/// And both axes are required, not either, unless there is a wheel: a
+/// one-axis device with no wheel is a dial.
 #[test]
 fn a_device_with_only_one_axis_is_not_a_mouse() {
     let mut dev = FakeInput::mouse();
@@ -127,6 +129,30 @@ fn a_device_with_only_one_axis_is_not_a_mouse() {
 
     let mut dev = FakeInput::mouse();
     dev.rel = alloc::vec![REL_Y];
+    assert!(!Mouse::compatible_with(&as_scheme(dev)));
+}
+
+/// A separate scroll wheel is a mouse to `/dev/input/mice`: Linux
+/// `mousedev_ids[]` has an entry for exactly this (`EV_KEY | EV_REL` with
+/// `REL_WHEEL`, no button and no X/Y required), and its scrolls reach a
+/// client as the wheel byte of an IntelliMouse packet. Both devices above
+/// still carried `REL_WHEEL`, and turning them down cost such a device its
+/// scrolling.
+#[test]
+fn a_separate_scroll_wheel_is_a_mouse_as_mousedev_has_it() {
+    let mut dev = FakeInput::mouse();
+    dev.key = alloc::vec![BTN_RIGHT];
+    dev.rel = alloc::vec![REL_WHEEL];
+    assert!(Mouse::compatible_with(&as_scheme(dev)));
+
+    let mut dev = FakeInput::mouse();
+    dev.rel = alloc::vec![REL_X, REL_WHEEL];
+    assert!(Mouse::compatible_with(&as_scheme(dev)));
+
+    // But the event bitmap still has to say both.
+    let mut dev = FakeInput::mouse();
+    dev.ev = alloc::vec![EV_REL];
+    dev.rel = alloc::vec![REL_WHEEL];
     assert!(!Mouse::compatible_with(&as_scheme(dev)));
 }
 
