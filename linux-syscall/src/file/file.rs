@@ -3326,7 +3326,7 @@ async fn pcm_sleeping_ioctl(
         if file_like.flags().non_block() {
             return None;
         }
-        return Some(served.ioctl_waiting(request as u32, arg1).await);
+        return Some(served.ioctl_blocking(request as u32, arg1).await);
     }
     // And `SNDCTL_DSP_SYNC` on `/dev/dsp`, which waits out the queue.
     if DspDev::is_sync_ioctl(request as u32) {

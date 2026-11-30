@@ -351,8 +351,8 @@ mod queues {
             let b = UnixSocketState::new();
             UnixSocketState::connect_pair(&a, &b);
             let file = || -> Arc<dyn crate::fs::FileLike> { UnixSocketState::new() };
-            Socket::send_fds(&*a, alloc::vec![file(), file(), file()]).unwrap();
-            assert_eq!(Socket::write(&*a, b"x", None), Ok(1));
+            let mut fds = alloc::vec![file(), file(), file()];
+            assert_eq!(Socket::send_msg(&*a, b"x", None, &mut fds), Ok(1));
             assert_eq!(acct.inflight(), 3);
             let before = charged(acct);
             let mut byte = [0u8; 1];
