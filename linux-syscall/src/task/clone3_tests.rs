@@ -44,9 +44,26 @@ fn a_stack_that_overflows_is_refused_instead_of_panicking_the_kernel() {
         clone3_to_clone(args(0, 0, 0, 0, 0, u64::MAX, u64::MAX, 0)),
         Err(LxError::EINVAL)
     );
-    // The largest pair that does not overflow is still a legal request.
-    let a = ok(args(0, 0, 0, 0, 0, u64::MAX - 1, 1, 0));
-    assert_eq!(a.newsp, u64::MAX as usize);
+    // A pair that does not overflow but still runs out of the user half is
+    // refused as well: `clone3_stack_valid()` (kernel/fork.c) holds the range
+    // to `access_ok(stack, stack_size)`, and a stack ending at 2^64 - 1 lies
+    // far above `TASK_SIZE_MAX`. Taking it would hand the child a stack
+    // pointer that faults on its first push.
+    assert_eq!(
+        clone3_to_clone(args(0, 0, 0, 0, 0, u64::MAX - 1, 1, 0)),
+        Err(LxError::EINVAL)
+    );
+    use zircon_object::vm::{USER_ASPACE_BASE, USER_ASPACE_SIZE};
+    let top = USER_ASPACE_BASE + USER_ASPACE_SIZE;
+    assert_eq!(
+        clone3_to_clone(args(0, 0, 0, 0, 0, top - 0x1000, 0x2000, 0)),
+        Err(LxError::EINVAL),
+        "a stack that crosses the top of user space"
+    );
+    // The highest stack that still fits is a legal request: `access_ok`
+    // takes a range that ends exactly at the top.
+    let a = ok(args(0, 0, 0, 0, 0, top - 0x1000, 0x1000, 0));
+    assert_eq!(a.newsp, top as usize);
 }
 
 #[test]

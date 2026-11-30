@@ -27,7 +27,7 @@ use zircon_object::task::{
     Thread, MAX_NICE, MAX_RT_PRIO, MIN_NICE, MIN_RT_PRIO, SCHED_BATCH, SCHED_DEADLINE, SCHED_FIFO,
     SCHED_IDLE, SCHED_NORMAL, SCHED_RR,
 };
-use zircon_object::vm::USER_STACK_PAGES;
+use zircon_object::vm::{USER_ASPACE_BASE, USER_ASPACE_SIZE, USER_STACK_PAGES};
 
 /// What an exec hands the new program, and when that is too much.
 mod exec_args;
@@ -3287,8 +3287,16 @@ pub(crate) fn clone3_to_clone(words: [u64; 8]) -> LxResult<Clone3Args> {
     if (stack == 0) != (stack_size == 0) {
         return Err(LxError::EINVAL);
     }
+    // ... and `access_ok(stack, stack_size)`: the whole range must lie in
+    // the user half. A pair that only avoids overflowing `u64` (a stack
+    // ending at 2^64 - 1) is still EINVAL on Linux, and taking it would hand
+    // the child a stack pointer that faults on its first push.
     let newsp = if stack != 0 {
-        stack.checked_add(stack_size).ok_or(LxError::EINVAL)?
+        let top = USER_ASPACE_BASE + USER_ASPACE_SIZE;
+        match stack.checked_add(stack_size) {
+            Some(end) if end <= top => end,
+            _ => return Err(LxError::EINVAL),
+        }
     } else {
         0
     };
