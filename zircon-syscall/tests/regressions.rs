@@ -7,7 +7,7 @@ use std::{
 use zircon_object::{
     dev::{Resource, ResourceFlags, ResourceKind},
     ipc::Channel,
-    object::{Handle, Rights},
+    object::{Handle, KernelObject, Rights},
     signal::Event,
     task::{CurrentThread, Job, Process, Thread, ThreadFn, ThreadState},
     vm::{VmObject, PAGE_SIZE},
@@ -1184,6 +1184,79 @@ fn futex_wait_refuses_the_owners_zircon_refuses() {
             "a requeue owner that is not a thread"
         );
         assert_eq!(requeue(departed), Ok(()), "a dead requeue owner is legal");
+        Box::pin(async move { drop(ct) })
+    });
+}
+
+/// `zx_handle_duplicate` refuses a handle without `ZX_RIGHT_DUPLICATE` with
+/// `ZX_ERR_ACCESS_DENIED`, and rights that are not a subset of the source's
+/// with `ZX_ERR_INVALID_ARGS` (the syscall's documented errors; Zircon's
+/// `sys_handle_duplicate` checks the right first). The only test of the right
+/// was `process.rs`'s `handle_duplicate`, which passes the check in as its own
+/// closure: the check `sys_handle_duplicate` makes could be dropped and any
+/// handle copied, with every test green.
+#[test]
+fn a_handle_without_the_duplicate_right_is_not_duplicated() {
+    with_test_thread(|ct| {
+        let base = map_user_memory(&ct);
+        let sc = Syscall {
+            thread: &ct,
+            thread_fn: finish_thread,
+        };
+        let proc = ct.proc();
+        let out = base;
+        let read_out = || unsafe { (out as *const u32).read() };
+        let fixed_event = Event::new();
+        let fixed_koid = fixed_event.id();
+        let fixed = proc.add_handle(Handle::new(
+            fixed_event,
+            Rights::DEFAULT_EVENT - Rights::DUPLICATE,
+        ));
+        let count = || proc.count_handles_to(fixed_koid);
+        let handles = count();
+        unsafe { (out as *mut u32).write(0xdead_beef) };
+        assert_eq!(
+            sc.sys_handle_duplicate(fixed, Rights::SAME_RIGHTS.bits(), out.into()),
+            Err(ZxError::ACCESS_DENIED),
+            "a handle without ZX_RIGHT_DUPLICATE was duplicated"
+        );
+        assert_eq!(read_out(), 0xdead_beef, "the out pointer was written");
+        assert_eq!(count(), handles, "a handle was installed anyway");
+
+        // With the right, asking for one the source does not have.
+        let dupable_event = Event::new();
+        let dupable_koid = dupable_event.id();
+        let dupable = proc.add_handle(Handle::new(
+            dupable_event,
+            Rights::DUPLICATE | Rights::TRANSFER | Rights::WAIT,
+        ));
+        let count = || proc.count_handles_to(dupable_koid);
+        let handles = count();
+        assert_eq!(
+            sc.sys_handle_duplicate(
+                dupable,
+                (Rights::DUPLICATE | Rights::WRITE).bits(),
+                out.into()
+            ),
+            Err(ZxError::INVALID_ARGS),
+            "rights the source does not hold were granted"
+        );
+        assert_eq!(read_out(), 0xdead_beef, "the out pointer was written");
+        assert_eq!(count(), handles, "a handle was installed anyway");
+
+        // And the control: a subset is granted.
+        assert_eq!(
+            sc.sys_handle_duplicate(dupable, Rights::WAIT.bits(), out.into()),
+            Ok(())
+        );
+        assert_eq!(count(), handles + 1);
+        let new = read_out();
+        let (_, rights) = proc.get_dyn_object_and_rights(new).unwrap();
+        assert_eq!(
+            rights,
+            Rights::WAIT,
+            "the duplicate has the rights asked for"
+        );
         Box::pin(async move { drop(ct) })
     });
 }
