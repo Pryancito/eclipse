@@ -4,14 +4,15 @@ use {super::*, bitflags::bitflags, zircon_object::vm::*};
 const ALIGN_FIELD: u32 = 0xFF00_0000;
 
 fn amount_of_alignments(options: u32) -> ZxResult<usize> {
-    let mut align_pow2 = (options >> 24) as usize;
-    if align_pow2 == 0 {
-        align_pow2 = PAGE_SIZE_LOG2;
-    }
-    if !(PAGE_SIZE_LOG2..=32).contains(&align_pow2) {
+    // Zircon's `VmAddressRegionDispatcher::split_syscall_flags`: 0 is "no
+    // alignment asked for", 10..=32 are ZX_VM_ALIGN_1KB..ZX_VM_ALIGN_4GB,
+    // anything else is INVALID_ARGS, and an exponent below the page size is
+    // raised to it. ALIGN_1KB and ALIGN_2KB used to be refused here.
+    let align_pow2 = (options >> 24) as usize;
+    if align_pow2 != 0 && !(10..=32).contains(&align_pow2) {
         Err(ZxError::INVALID_ARGS)
     } else {
-        Ok(1 << align_pow2)
+        Ok(1 << align_pow2.max(PAGE_SIZE_LOG2))
     }
 }
 
@@ -467,13 +468,23 @@ mod vmar_options_tests {
         assert_eq!(flags, VmOptions::SPECIFIC);
     }
 
+    /// `ZX_VM_ALIGN_1KB` (10) to `ZX_VM_ALIGN_4GB` (32) are all public
+    /// constants, and Zircon's `split_syscall_flags` refuses only a nonzero
+    /// exponent below 10 or above 32; one below the page size is raised to
+    /// it. So ALIGN_1KB and ALIGN_2KB map at page alignment, and 9 and 33
+    /// are what is refused.
     #[test]
-    fn an_alignment_smaller_than_a_page_or_larger_than_the_largest_is_refused() {
-        assert_eq!(vmar_options(align_option(10)), Err(ZxError::INVALID_ARGS));
+    fn an_alignment_below_a_kib_or_larger_than_the_largest_is_refused() {
         assert_eq!(
-            vmar_options(align_option((PAGE_SIZE_LOG2 - 1) as u32)),
-            Err(ZxError::INVALID_ARGS)
+            vmar_options(align_option(10)),
+            Ok((VmOptions::empty(), PAGE_SIZE))
         );
+        assert_eq!(
+            vmar_options(align_option(11)),
+            Ok((VmOptions::empty(), PAGE_SIZE))
+        );
+        assert_eq!(vmar_options(align_option(9)), Err(ZxError::INVALID_ARGS));
+        assert_eq!(vmar_options(align_option(1)), Err(ZxError::INVALID_ARGS));
         assert_eq!(vmar_options(align_option(33)), Err(ZxError::INVALID_ARGS));
     }
 
