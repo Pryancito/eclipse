@@ -119,10 +119,15 @@ fn label(progress: u32) -> &'static str {
 /// Called from [`crate::console::early_progress_bar`], so every existing mark
 /// is timed with no new call site.
 pub fn mark(progress: u32) {
+    mark_at(progress, crate::timer::timer_now().as_nanos() as u64);
+}
+
+/// [`mark`] at uptime `now` ns: split out so a test can hand it the clock
+/// reading the boot can really see first (0) and run the real store.
+fn mark_at(progress: u32, now: u64) {
     let Some(slot) = AT_NS.get(progress as usize) else {
         return;
     };
-    let now = crate::timer::timer_now().as_nanos() as u64;
     // `max(1)`: a stamp of exactly 0 ns is indistinguishable from "not
     // reached", and the very first mark can genuinely land on a zero counter
     // (under QEMU the TSC really does start at 0). One nanosecond early is
@@ -316,11 +321,14 @@ mod tests {
         // The first mark can land on a counter that really reads 0 (QEMU's TSC
         // starts there), and `0` is this table's "not reached". Without the
         // `max(1)` the earliest, most interesting mark would be the one that
-        // vanished.
+        // vanished. Through `mark_at`, the body of `mark`: an earlier version
+        // of this test ran its own copy of the compare-exchange, which no
+        // change to `mark` could fail.
         AT_NS[0].store(0, Ordering::Relaxed);
-        let _ = AT_NS[0].compare_exchange(0, 0u64.max(1), Ordering::Relaxed, Ordering::Relaxed);
-        assert_eq!(AT_NS[0].load(Ordering::Relaxed), 1);
+        mark_at(0, 0);
+        let rows = reached();
         AT_NS[0].store(0, Ordering::Relaxed);
+        assert!(rows.contains(&(0, 1)), "{:?}", rows);
     }
 
     #[test]
