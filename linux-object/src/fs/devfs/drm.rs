@@ -7817,9 +7817,9 @@ pub fn release_process(pid: u64) -> usize {
             return 0;
         }
         let mut doomed = Vec::new();
-        state.handles.retain(|(handle, _, owner)| {
+        state.handles.retain(|(handle, vmo, owner)| {
             if *owner == pid {
-                doomed.push(*handle);
+                doomed.push((*handle, vmo.clone()));
                 false
             } else {
                 true
@@ -7829,7 +7829,7 @@ pub fn release_process(pid: u64) -> usize {
         // scanout would keep presenting freed physical memory.
         state
             .framebuffers
-            .retain(|fb| !doomed.iter().any(|h| h.id == fb.gem_handle_id));
+            .retain(|fb| !doomed.iter().any(|(h, _)| h.id == fb.gem_handle_id));
         let live_fbs: Vec<u32> = state.framebuffers.iter().map(|fb| fb.id).collect();
         state.fb_backing.retain(|(id, _)| live_fbs.contains(id));
         let DrmState {
@@ -7840,15 +7840,15 @@ pub fn release_process(pid: u64) -> usize {
         crtc_fb.retain_live(|id| framebuffers.iter().any(|fb| fb.id == id));
         // Its flink names go with its last handles (`drm_gem_release`).
         gem_names::prune_gem_names(&mut state);
-        let driver = state.drivers.first().cloned();
-        (doomed, driver)
+        let freed = gem_names::objects_to_free(&state, &doomed);
+        (doomed, state.drivers.first().cloned().map(|d| (d, freed)))
     };
-    if let Some(d) = driver {
-        for handle in &doomed {
-            d.free_buffer(*handle);
+    if let Some((d, freed)) = driver {
+        for handle in freed {
+            d.free_buffer(handle);
         }
     }
-    let freed: usize = doomed.iter().map(|h| h.size).sum();
+    let freed: usize = doomed.iter().map(|(h, _)| h.size).sum();
     log::info!(
         "[drm] pid={} exited: released {} GEM object(s), {} KiB",
         pid,
@@ -7866,9 +7866,10 @@ pub fn gem_close(handle_id: u32) -> bool {
         .iter()
         .position(|(h, _, owner)| h.id == handle_id && owned_by(*owner, pid))
     {
-        let (handle, _, _) = state.handles[pos];
-        let driver = state.drivers.first().cloned();
-        let _ = state.handles.remove(pos);
+        let (handle, vmo, _) = state.handles.remove(pos);
+        // The object goes with its LAST handle (`gem_names::object_still_held`).
+        let held = gem_names::object_still_held(&state, &vmo);
+        let driver = state.drivers.first().cloned().filter(|_| !held);
         gem_names::prune_gem_names(&mut state);
         drop(state);
 

@@ -347,7 +347,7 @@ pub(crate) fn poke(pitch_px: u32, x: u32, y: u32, v: u32) {
 /// recording what it was asked to do and answering as a real driver would --
 /// including refusing a flip, which is the case the fallback exists for.
 use kernel_hal::drivers::scheme::drm::{
-    DisplayMode, DrmCaps, DrmConnector, DrmCrtc, DrmPlane, GemAperture,
+    DisplayMode, DrmCaps, DrmConnector, DrmCrtc, DrmPlane, GemAperture, GemHandle,
 };
 use kernel_hal::drivers::scheme::DrmScheme;
 
@@ -394,6 +394,8 @@ struct GpuCalls {
     cursor_hides: u32,
     /// Every `set_display_mode` that was not a test: (w, h, Hz, fb).
     modesets: Vec<(u32, u32, u32, u32)>,
+    /// The handle ids `free_buffer` was given, in order.
+    freed: Vec<u32>,
 }
 
 /// An emulated GPU driver. Build one with [`EmuGpu::new`], set what it claims,
@@ -622,6 +624,10 @@ impl Scheme for EmuGpu {
 impl DrmScheme for EmuGpu {
     fn pci_bdf(&self) -> Option<(u32, u8, u8, u8)> {
         self.bdf
+    }
+
+    fn free_buffer(&self, handle: GemHandle) {
+        self.calls.lock().freed.push(handle.id);
     }
 
     fn is_console_gpu(&self) -> bool {
@@ -895,6 +901,11 @@ impl Gpu {
     /// Every `create_fb` the driver served.
     pub(crate) fn created_fbs(&self) -> Vec<CreatedFb> {
         self.gpu.calls.lock().created_fbs.clone()
+    }
+
+    /// Every handle id the driver was told to free, in order.
+    pub(crate) fn freed(&self) -> Vec<u32> {
+        self.gpu.calls.lock().freed.clone()
     }
 
     /// How many times the driver's `wait_vblank` was called.

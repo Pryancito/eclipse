@@ -11,10 +11,14 @@
 //! The rules are `drm_gem_flink_ioctl` / `drm_gem_open_ioctl`, verbatim:
 //! FLINK on a handle the caller does not hold is ENOENT, a second FLINK
 //! of the same object answers the name it already has, OPEN of an unknown
-//! name is ENOENT, and OPEN by a process that holds the object already
-//! gives it its existing handle (as `drm_gem_handle_create_tail` would, a
-//! second handle on the same `drm_gem_object` -- this tree keys handles by
-//! `(object, pid)`, so the one it has is the one it gets). The name lives
+//! name is ENOENT, and every OPEN mints a NEW handle
+//! (`drm_gem_handle_create_tail` `idr_alloc`s one per call), also for a
+//! process that holds the object already. Each needs its own `GEM_CLOSE`,
+//! and closing one leaves the others standing: the object is freed with
+//! its LAST handle ([`object_still_held`]). OPEN used to hand a holder the
+//! handle it had, so two users in one process (Mesa and libva, two
+//! screens' winsys) each closing "their" handle closed the other's. The
+//! name lives
 //! exactly as long as the object: `drm_gem_object_handle_free` removes it
 //! when the LAST handle goes, so a name is never a reference of its own.
 //! Here that is [`prune_gem_names`] on the generic table after `GEM_CLOSE`
@@ -89,9 +93,9 @@ pub(super) fn gem_flink_for(handle: u32, pid: u64) -> Option<u32> {
     Some(name)
 }
 
-/// `drm_gem_open_ioctl`: `(handle, size)` of the object called `name` for
-/// the caller -- the handle it already has over that object, or a new one
-/// -- or `None` (ENOENT) for a name nobody minted, or whose object is gone.
+/// `drm_gem_open_ioctl`: `(handle, size)` of a new handle of the caller's
+/// over the object called `name`, or `None` (ENOENT) for a name nobody
+/// minted, or whose object is gone.
 pub fn gem_open(name: u32) -> Option<(u32, u64)> {
     gem_open_for(name, current_pid())
 }
@@ -108,7 +112,21 @@ pub(super) fn gem_open_for(name: u32, pid: u64) -> Option<(u32, u64)> {
             vmo,
             phys_addr,
             size,
-        } => Some((import_dmabuf_for(phys_addr, size, vmo, pid), size as u64)),
+        } => {
+            // Not `import_dmabuf_for`, which answers a holder's existing
+            // handle: that is PRIME's rule (`drm_prime_lookup_buf_handle`),
+            // and OPEN has none.
+            let mut state = DRM_STATE.lock();
+            let id = state.next_handle_id;
+            state.next_handle_id += 1;
+            let handle = GemHandle {
+                id,
+                size,
+                phys_addr,
+            };
+            state.handles.push((handle, vmo, pid));
+            Some((id, size as u64))
+        }
         GemNamed::Driver(handle) => {
             // As `GETFB` hands out a nouveau handle (`fb_handle`): the
             // caller's existing reference if it holds one, else a new one.
@@ -117,12 +135,40 @@ pub(super) fn gem_open_for(name: u32, pid: u64) -> Option<(u32, u64)> {
                 forget_gem_name_of_driver_handle(handle);
                 return None;
             };
-            if !gem_mmap::holds(handle, pid) {
-                gem_mmap::add_ref(handle, pid)?;
-            }
+            // A reference per OPEN, the holder's too: the handle number is
+            // global here and cannot be a new one, but each OPEN is still a
+            // handle the caller will close, and a holder whose second OPEN
+            // took no reference lost the object to the first close.
+            gem_mmap::add_ref(handle, pid)?;
             Some((handle, size))
         }
     }
+}
+
+/// Whether a handle still stands over the generic object `vmo`, once one
+/// has been taken out of the table: `drm_gem_object_put` that is not the
+/// last. Only the last handle's going frees the object in the driver
+/// (`free_buffer`); `GEM_CLOSE` and process exit used to free it with
+/// whichever handle went, under every other handle over the same frames
+/// (an OPEN of its name, a PRIME import by another process).
+pub(super) fn object_still_held(state: &DrmState, vmo: &Arc<VmObject>) -> bool {
+    state.handles.iter().any(|(_, held, _)| Arc::ptr_eq(held, vmo))
+}
+
+/// Of the handles a process exit just took out of the table, the ones whose
+/// object goes with them: no handle left over it, and each object once.
+pub(super) fn objects_to_free(
+    state: &DrmState,
+    doomed: &[(GemHandle, Arc<VmObject>)],
+) -> Vec<GemHandle> {
+    let mut out: Vec<GemHandle> = Vec::new();
+    for (i, (handle, vmo)) in doomed.iter().enumerate() {
+        let earlier = doomed[..i].iter().any(|(_, v)| Arc::ptr_eq(v, vmo));
+        if !earlier && !object_still_held(state, vmo) {
+            out.push(*handle);
+        }
+    }
+    out
 }
 
 /// Drops every name whose generic object no handle refers to any more:
