@@ -6412,8 +6412,11 @@ fn walk_atomic_props(
         return Ok(());
     }
     // The pipeline has 3 objects x <=16 properties; bound the user-array walk
-    // well above that.
-    if req.count_objs > 64 || req.objs_ptr == 0 || req.count_props_ptr == 0 {
+    // well above that. A NULL array with something to read in it is no
+    // special case: `drm_mode_atomic_ioctl` reads all four with `get_user`,
+    // and its fault is EFAULT, which `ucheck_n` answers for address 0. A
+    // NULL check of its own here said EINVAL instead.
+    if req.count_objs > 64 {
         return Err(FsError::InvalidParam);
     }
     ucheck_n::<u32>(req.objs_ptr as usize, req.count_objs as usize)?;
@@ -6423,9 +6426,6 @@ fn walk_atomic_props(
         let obj_id = unsafe { uget::<u32>(req.objs_ptr, i) };
         let count_props = unsafe { uget::<u32>(req.count_props_ptr, i) };
         if count_props > 64 {
-            return Err(FsError::InvalidParam);
-        }
-        if count_props > 0 && (req.props_ptr == 0 || req.prop_values_ptr == 0) {
             return Err(FsError::InvalidParam);
         }
         let span = prop_idx + count_props as usize;

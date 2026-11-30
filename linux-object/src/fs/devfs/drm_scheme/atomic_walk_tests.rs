@@ -159,7 +159,10 @@ fn the_two_counts_are_bounded() {
 
 /// A request that claims properties but hands no array to read them from.
 /// Claiming none is fine: that is how a client names an object without
-/// changing anything on it.
+/// changing anything on it. Claiming some is `EFAULT`, the answer of the
+/// `get_user` that reads them: `drm_mode_atomic_ioctl` has no NULL check of
+/// its own, and this said `EINVAL`, which `ucheck(0, 1)` below the walk
+/// already answers as `EFAULT`.
 #[test]
 fn an_absent_array_is_only_an_error_when_there_is_something_to_read() {
     let r = Request::new(&[4], &[1], &[PROP_FB_ID], &[7]);
@@ -168,14 +171,14 @@ fn an_absent_array_is_only_an_error_when_there_is_something_to_read() {
     req.props_ptr = 0;
     assert_eq!(
         walk_atomic_props(&req, |_, _, _| Ok(())),
-        Err(FsError::InvalidParam),
+        Err(FsError::BadAddress),
     );
 
     let mut req = r.req();
     req.prop_values_ptr = 0;
     assert_eq!(
         walk_atomic_props(&req, |_, _, _| Ok(())),
-        Err(FsError::InvalidParam),
+        Err(FsError::BadAddress),
     );
 
     // Same request with nothing claimed: the arrays are never touched.
@@ -190,13 +193,13 @@ fn an_absent_array_is_only_an_error_when_there_is_something_to_read() {
     req.objs_ptr = 0;
     assert_eq!(
         walk_atomic_props(&req, |_, _, _| Ok(())),
-        Err(FsError::InvalidParam),
+        Err(FsError::BadAddress),
     );
     let mut req = r.req();
     req.count_props_ptr = 0;
     assert_eq!(
         walk_atomic_props(&req, |_, _, _| Ok(())),
-        Err(FsError::InvalidParam),
+        Err(FsError::BadAddress),
     );
 }
 
