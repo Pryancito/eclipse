@@ -50,12 +50,15 @@ impl PciRequester {
 pub trait DmaDomain: Send + Sync {
     /// Let the device reach `len` bytes (whole pages) at `paddr`, at device
     /// address `paddr`, for the accesses in `flags` (`READ`, `WRITE`). Only
-    /// once this answers `Ok` may the device be told the address.
+    /// once this answers `Ok` may the device be told the address. An `Err`
+    /// may leave some of the pages mapped: the caller unmaps the range.
     fn map(&self, paddr: PhysAddr, len: usize, flags: MMUFlags) -> HalResult;
 
     /// Take `len` bytes at `paddr` out of the device's view. When this
     /// returns, the device can no longer reach them (its translation caches
-    /// have been invalidated), so the frames may go back to the pool.
+    /// have been invalidated), so the frames may go back to the pool. Pages
+    /// in the range that are not mapped are passed over: this is also how
+    /// what a failed [`map`](Self::map) wrote before it failed is taken out.
     fn unmap(&self, paddr: PhysAddr, len: usize);
 
     /// Let the device raise only the interrupts whose vectors are in

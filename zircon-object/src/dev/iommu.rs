@@ -117,7 +117,11 @@ impl Iommu {
             if domain.map(start, run, run_flags).is_err() {
                 // Take back what this grant put in, and only that: a page
                 // somebody else holds stays, with the accesses it had.
-                for &(start, run, _) in &wanted[..i] {
+                // The run that failed too: a backend maps page by page and
+                // can run out of table frames halfway, leaving the pages
+                // before that in the device's view while the caller unpins
+                // them. Taking out a page that never went in is harmless.
+                for &(start, run, _) in &wanted[..=i] {
                     for page in (start..start + run).step_by(PAGE_SIZE) {
                         if !granted.contains_key(&page) {
                             domain.unmap(page, PAGE_SIZE);
@@ -249,7 +253,8 @@ mod tests {
     //! it asked for, and a length in the unit the caller (`PinnedMemoryToken`)
     //! walks in, bytes.
     use super::*;
-    use kernel_hal::mem::PhysFrame;
+    use kernel_hal::{iommu::DmaDomain, mem::PhysFrame};
+    use lock::Mutex;
 
     /// A four-page physical window, its frames held for the body of the test
     /// so the range is genuinely exclusive.
@@ -398,6 +403,87 @@ mod tests {
             commit_flags(IommuPerms::all()),
             MMUFlags::READ | MMUFlags::WRITE | MMUFlags::EXECUTE,
         );
+    }
+
+    /// A domain like the hardware ones: it maps page by page and can fail
+    /// halfway through a run (out of table frames), and taking out a page
+    /// it does not have is nothing.
+    struct Halfway {
+        pages: Mutex<BTreeMap<PhysAddr, MMUFlags>>,
+        room: usize,
+    }
+
+    impl DmaDomain for Halfway {
+        fn map(&self, paddr: PhysAddr, len: usize, flags: MMUFlags) -> kernel_hal::HalResult {
+            let mut pages = self.pages.lock();
+            for page in (paddr..paddr + len).step_by(PAGE_SIZE) {
+                if pages.len() >= self.room {
+                    return Err(kernel_hal::HalError);
+                }
+                pages.insert(page, flags);
+            }
+            Ok(())
+        }
+
+        fn unmap(&self, paddr: PhysAddr, len: usize) {
+            let mut pages = self.pages.lock();
+            for page in (paddr..paddr + len).step_by(PAGE_SIZE) {
+                pages.remove(&page);
+            }
+        }
+    }
+
+    fn halfway(room: usize) -> Arc<Halfway> {
+        Arc::new(Halfway {
+            pages: Mutex::new(BTreeMap::new()),
+            room,
+        })
+    }
+
+    /// A run the domain takes only half of leaves none of it reachable:
+    /// the grant used to take back the runs before the one that failed and
+    /// not the pages of that run already in, which the caller then
+    /// unpinned and the device could still reach.
+    #[test]
+    fn a_run_the_domain_takes_half_of_leaves_nothing_reachable() {
+        with_window(|vmo, _| {
+            let domain = halfway(2);
+            let iommu = Iommu::with_domain(domain.clone());
+            assert_eq!(
+                iommu
+                    .map_contiguous(vmo, 0, 4 * PAGE_SIZE, IommuPerms::PERM_WRITE)
+                    .err(),
+                Some(ZxError::NO_RESOURCES)
+            );
+            let left: Vec<_> = domain.pages.lock().keys().copied().collect();
+            assert!(left.is_empty(), "left in the device's view: {:x?}", left);
+            assert_eq!(iommu.granted_pages(), 0);
+        });
+    }
+
+    /// A page another grant holds stays when a later grant's run that
+    /// shares it fails: only what the failed grant put in goes.
+    #[test]
+    fn a_failed_run_leaves_the_pages_other_grants_hold() {
+        with_window(|vmo, paddr| {
+            let domain = halfway(3);
+            let iommu = Iommu::with_domain(domain.clone());
+            iommu
+                .map_contiguous(vmo.clone(), 0, PAGE_SIZE, IommuPerms::PERM_WRITE)
+                .unwrap();
+            assert_eq!(
+                iommu
+                    .map_contiguous(vmo, 0, 4 * PAGE_SIZE, IommuPerms::PERM_WRITE)
+                    .err(),
+                Some(ZxError::NO_RESOURCES)
+            );
+            assert_eq!(
+                domain.pages.lock().keys().copied().collect::<Vec<_>>(),
+                [paddr],
+                "the first grant's page stays, and only it"
+            );
+            assert_eq!(iommu.granted_pages(), 1);
+        });
     }
 
     /// The permission bits are the ones `ZX_BTI_PERM_*` names. Nothing links
