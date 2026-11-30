@@ -458,6 +458,46 @@ fn stream_writev_answers_what_it_wrote_when_the_vmo_fills_mid_vector() {
     });
 }
 
+/// `zx_stream_readv_at` from an offset near the top of the address space,
+/// through the syscall. The stream answers 0 bytes at any offset past its
+/// content, so the scatter ends at the first buffer, and nothing is read or
+/// wrapped (`scatter_offset` in `src/stream.rs` is the check for the sum).
+#[test]
+fn stream_readv_at_from_the_top_of_the_address_space_reads_nothing() {
+    use zircon_object::vm::{Stream, StreamOptions};
+    with_test_thread(|ct| {
+        let base = map_user_memory(&ct);
+        let vmo = VmObject::new_paged(1);
+        vmo.write(0, &[b'x'; 64]).unwrap();
+        let stream = ct.proc().add_handle(Handle::new(
+            Stream::create(vmo, 0, StreamOptions::MODE_READ.bits()),
+            Rights::DEFAULT_STREAM | Rights::READ,
+        ));
+        let (a, b) = (base + 8192, base + 12288);
+        unsafe {
+            core::ptr::write_bytes(a as *mut u8, 0, 8);
+            core::ptr::write_bytes(b as *mut u8, 0, 8);
+            (base as *mut [[usize; 2]; 2]).write([[a, 8], [b, 8]]);
+        }
+        let actual = base + 256;
+        unsafe { (actual as *mut usize).write(usize::MAX) };
+        let sc = Syscall {
+            thread: &ct,
+            thread_fn: finish_thread,
+        };
+        assert_eq!(
+            sc.sys_stream_readv_at(stream, 0, usize::MAX - 4, base.into(), 2, actual.into()),
+            Ok(())
+        );
+        unsafe {
+            assert_eq!((actual as *const usize).read(), 0);
+            assert_eq!((a as *const [u8; 8]).read(), [0; 8]);
+            assert_eq!((b as *const [u8; 8]).read(), [0; 8]);
+        }
+        Box::pin(async move { drop(ct) })
+    });
+}
+
 /// A cache operation over a VMO of 64 GiB with one page committed is one
 /// page's work, not sixteen million lookups: `VmoTestCase.CacheOpLargeVmo`
 /// ran out of time when every page of the range was looked at in turn.

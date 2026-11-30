@@ -120,6 +120,14 @@ fn read_gather<'a>(
     Ok(done)
 }
 
+/// Where the next buffer of a positioned scatter starts: the scatter's
+/// `offset` plus the bytes read so far. Both are the caller's, so the sum is
+/// checked; it used to be a bare `+`, which panics with overflow checks and
+/// wraps without them.
+fn scatter_offset(offset: usize, done: usize) -> ZxResult<usize> {
+    offset.checked_add(done).ok_or(ZxError::OUT_OF_RANGE)
+}
+
 impl Syscall<'_> {
     /// Create a stream from a VMO.
     ///   
@@ -290,10 +298,7 @@ impl Syscall<'_> {
         let actual_count = read_gather(
             data.iter_mut()
                 .map(|io_vec| io_vec.as_mut_slice().map_err(ZxError::from)),
-            |buffer, done| {
-                let at = offset.checked_add(done).ok_or(ZxError::OUT_OF_RANGE)?;
-                stream.read_at(buffer, at)
-            },
+            |buffer, done| stream.read_at(buffer, scatter_offset(offset, done)?),
         )?;
         actual_count_ptr.write_if_not_null(actual_count)?;
         Ok(())
@@ -450,18 +455,23 @@ mod read_gather_tests {
         assert_eq!(served, [(0, 30), (30, 15)]);
     }
 
+    /// The offset `sys_stream_readv_at` hands the stream, through the same
+    /// function it calls. Through the syscall itself the wrap cannot be
+    /// reached: a real stream answers 0 bytes at any offset past its content,
+    /// which ends the scatter before a second offset is ever computed
+    /// (`tests/regressions.rs` checks that). So the check is tested here, on
+    /// the production function and not on a copy of it.
     #[test]
     fn an_offset_that_would_wrap_is_an_error_and_not_a_wrapped_read() {
-        // What `sys_stream_readv_at` puts in front of the stream: the scatter's
-        // offset plus the bytes read so far, which used to be a bare `+`.
         let offset = usize::MAX - 4;
+        assert_eq!(scatter_offset(offset, 4), Ok(usize::MAX));
+        assert_eq!(scatter_offset(offset, 5), Err(ZxError::OUT_OF_RANGE));
         let mut asked = Vec::new();
         let mut buffers = [[0u8; 8], [0u8; 8]];
         let got = read_gather(
             buffers.iter_mut().map(|b| Ok(&mut b[..])),
             |buffer, done| {
-                let at = offset.checked_add(done).ok_or(ZxError::OUT_OF_RANGE)?;
-                asked.push(at);
+                asked.push(scatter_offset(offset, done)?);
                 Ok(buffer.len())
             },
         );
