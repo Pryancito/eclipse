@@ -221,3 +221,23 @@ fn a_superspeed_hub_port_clears_its_own_changes() {
     // Bits 1 and 2 are not changes on a SuperSpeed hub.
     assert_eq!(hub_change_features(0b110, true), Vec::<u16>::new());
 }
+
+#[test]
+fn a_firmware_that_never_lets_go_is_taken_from() {
+    // Linux `quirk_usb_handoff_xhci` on its timeout: OS Owned on, BIOS
+    // Owned off, the rest of the dword as it was.
+    assert_eq!(taken_from_firmware(0x0101_0001), 0x0100_0001);
+    assert_eq!(taken_from_firmware(0x0001_2301), 0x0100_2301);
+}
+
+#[test]
+fn the_firmware_smis_go_off_and_the_reserved_bits_stay() {
+    // The enables 0, 4, 13-15 on, RsvdP 1-3, 9-11 and 17 set, the RO 16 and
+    // 20 and the event 29 set: what is written keeps the RsvdP bits, turns
+    // the enables off and writes ones to the three RW1C events.
+    let from_bios = 0x0002_0e0e | 1 | (1 << 4) | (0x7 << 13) | (1 << 16) | (1 << 20) | (1 << 29);
+    assert_eq!(smis_off(from_bios), 0xe002_0e0e);
+    assert_eq!(smis_off(0), 0xe000_0000);
+    // What the earlier version wrote for the same register.
+    assert_ne!(smis_off(from_bios), from_bios & 0xffff_0000 & !(0x7 << 13));
+}

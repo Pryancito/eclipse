@@ -8,6 +8,13 @@
 
 use super::*;
 
+/// Lo que se conserva de USBLEGCTLSTS: los RsvdP 3:1, 12:5 y 19:17 (xHCI 1.2
+/// §7.1.2). Es `XHCI_LEGACY_DISABLE_SMI` de Linux (xhci-ext-caps.h).
+const LEGCTLSTS_KEEP: u32 = (0x7 << 1) | (0xff << 5) | (0x7 << 17);
+/// Los estados de SMI RW1C 31:29, que se limpian escribiendo un 1. Es
+/// `XHCI_LEGACY_SMI_EVENTS` de Linux.
+const LEGCTLSTS_SMI_EVENTS: u32 = 0x7 << 29;
+
 impl XhciMmio {
     pub fn from_virt(cap_base: usize, bar_size: usize) -> DeviceResult<Self> {
         if cap_base == 0 {
@@ -96,15 +103,31 @@ impl XhciMmio {
                         warn!("[xhci] handoff alcanzó guard de spins (timer estancado?)");
                     }
 
-                    if (self.read_cap(cap_ptr) & (1 << 16)) != 0 {
+                    let now = self.read_cap(cap_ptr);
+                    if (now & (1 << 16)) != 0 {
+                        // Forzar es escribirlo: Linux, `quirk_usb_handoff_xhci`
+                        // (drivers/usb/host/pci-quirks.c), "Assume a buggy BIOS
+                        // and take HC ownership anyway": `(val | OS_OWNED) &
+                        // ~BIOS_OWNED`. Antes esto era solo la linea de log, y
+                        // un BIOS que no suelta seguia creyendose el dueño
+                        // (con sus SMI y su estado de puertos) mientras la OS
+                        // movia el controlador.
                         warn!("[xhci] handoff fallido por timeout, forzando control");
+                        self.write_cap(cap_ptr, (now | (1 << 24)) & !(1 << 16));
                     } else {
                         info!("[xhci] handoff completado con éxito");
                     }
                 }
 
-                // Desactivar SMIs y limpiar estados pendientes (USBLEGCTLSTS = offset 4)
-                // Escribir 0xFFFF0000 para limpiar bits RW1C y desactivar enable bits.
+                // Desactivar SMIs y limpiar estados pendientes (USBLEGCTLSTS = offset 4).
+                //
+                // Leer, modificar y escribir, como Linux (`quirk_usb_handoff_xhci`):
+                // `val &= XHCI_LEGACY_DISABLE_SMI; val |= XHCI_LEGACY_SMI_EVENTS`.
+                // xHCI 1.2 §7.1.2, tabla 7-3: los bits 3:1, 12:5 y 19:17 son RsvdP
+                // (el software los conserva), 16 y 20 son RO, 31:29 son RW1C y
+                // los enables se apagan. Antes se escribia 0xffff_0000 a ciegas,
+                // que en silicio de verdad pone a 1 los RsvdP 19:17 y los
+                // reservados 28:21.
                 //
                 // El registro son CUATRO bytes en `cap_ptr + 4`, asi que lo que
                 // tiene que caber es `cap_ptr + 8`. Con `cap_ptr + 4 <= bar_size`
@@ -114,7 +137,8 @@ impl XhciMmio {
                 // que en PCI es un abort o la MMIO del vecino. Medido con una
                 // BAR falsa, el dword siguiente al final salia escrito.
                 if cap_ptr + 8 <= self.bar_size {
-                    self.write_cap(cap_ptr + 4, 0xffff_0000);
+                    let ctl = self.read_cap(cap_ptr + 4);
+                    self.write_cap(cap_ptr + 4, (ctl & LEGCTLSTS_KEEP) | LEGCTLSTS_SMI_EVENTS);
                 } else {
                     warn!(
                         "[xhci] capacidad legacy en 0x{:x} sin sitio para USBLEGCTLSTS \

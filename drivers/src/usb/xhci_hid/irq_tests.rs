@@ -234,6 +234,23 @@ fn mmio(hw: &Hw) -> XhciMmio {
     XhciMmio::from_virt(hw.base(), BAR_SIZE).expect("una BAR válida")
 }
 
+/// USBLEGCTLSTS como lo deja un BIOS: los enables de SMI (0, 4, 13, 14,
+/// 15) puestos, unos RsvdP (1-3, 9-11, 17) a 1, los RO 16 y 20 y un
+/// estado RW1C (29) pendiente.
+const LEGCTLSTS_FROM_BIOS: u32 =
+    0x0002_0e0e | 1 | (1 << 4) | (0x7 << 13) | (1 << 16) | (1 << 20) | (1 << 29);
+
+/// Lo que debe quedar escrito: xHCI 1.2 §7.1.2 y Linux
+/// `quirk_usb_handoff_xhci` (`val &= XHCI_LEGACY_DISABLE_SMI; val |=
+/// XHCI_LEGACY_SMI_EVENTS`): los RsvdP tal cual, los enables apagados,
+/// los RW1C 31:29 a 1, y nada en los RO ni en los reservados 28:21. Antes
+/// estos tests pedian 0xffff_0000, que pone a 1 los RsvdP y los reservados.
+const LEGCTLSTS_WRITTEN: u32 = 0xe002_0e0e;
+
+fn con_legctlsts_del_bios(hw: &Hw) {
+    hw.set_cap(LEGSUP_OFF + 4, LEGCTLSTS_FROM_BIOS);
+}
+
 /// Con el BIOS dueño del controlador se pide el semáforo, y el BIOS lo
 /// suelta: eso es un arranque en el que el xHCI llega entero a la OS.
 #[test]
@@ -241,6 +258,7 @@ fn con_el_bios_dueno_se_pide_el_semaforo_y_lo_suelta() {
     let hw = Hw::new(SLOTS, PORTS);
     hw.set_auto_advance(1_000);
     hw.set_legacy_cap(LEGSUP_OFF);
+    con_legctlsts_del_bios(&hw);
 
     mmio(&hw).perform_bios_handoff();
 
@@ -252,30 +270,37 @@ fn con_el_bios_dueno_se_pide_el_semaforo_y_lo_suelta() {
     assert_eq!(hw.legsup() & BIOS_OWNED, 0, "el BIOS sigue siendo el dueño");
     assert_eq!(
         hw.legctlsts(),
-        0xffff_0000,
+        LEGCTLSTS_WRITTEN,
         "los SMI del BIOS se han quedado habilitados"
     );
 }
 
 /// Un BIOS que no suelta el controlador no puede colgar el arranque: se
-/// agota el plazo y se sigue adelante forzando el control.
+/// agota el plazo y se sigue adelante forzando el control, y forzarlo es
+/// apagar HC BIOS Owned la OS misma. Linux, `quirk_usb_handoff_xhci`:
+/// "Assume a buggy BIOS and take HC ownership anyway", `writel((val |
+/// XHCI_HC_OS_OWNED) & ~XHCI_HC_BIOS_OWNED, ...)`. Antes este test pedia
+/// que el bit siguiera puesto tras el plazo: el "forzando control" era
+/// solo una linea de log.
 #[test]
 fn un_bios_que_no_suelta_el_controlador_no_cuelga_el_arranque() {
     let hw = Hw::new(SLOTS, PORTS);
     hw.set_auto_advance(1_000);
     hw.set_legacy_cap(LEGSUP_OFF);
+    con_legctlsts_del_bios(&hw);
     hw.bios_keeps_the_controller();
 
     mmio(&hw).perform_bios_handoff();
 
     assert_eq!(
         hw.legsup() & BIOS_OWNED,
-        BIOS_OWNED,
-        "el fake ha soltado un controlador que no suelta"
+        0,
+        "el plazo se ha agotado y el BIOS sigue siendo el dueño"
     );
+    assert_eq!(hw.legsup() & OS_OWNED, OS_OWNED);
     assert_eq!(
         hw.legctlsts(),
-        0xffff_0000,
+        LEGCTLSTS_WRITTEN,
         "no se ha seguido adelante tras el plazo"
     );
 }
@@ -288,6 +313,7 @@ fn sin_que_el_bios_lo_tenga_no_se_pide_el_semaforo() {
     hw.set_auto_advance(1_000);
     hw.set_legacy_cap(LEGSUP_OFF);
     hw.set_cap(LEGSUP_OFF, 1);
+    con_legctlsts_del_bios(&hw);
 
     mmio(&hw).perform_bios_handoff();
 
@@ -296,7 +322,11 @@ fn sin_que_el_bios_lo_tenga_no_se_pide_el_semaforo() {
         0,
         "ha pedido un semáforo que nadie tenía"
     );
-    assert_eq!(hw.legctlsts(), 0xffff_0000, "no se han apagado los SMI");
+    assert_eq!(
+        hw.legctlsts(),
+        LEGCTLSTS_WRITTEN,
+        "no se han apagado los SMI"
+    );
 }
 
 /// Sin cadena xECP no hay nada que ceder: el campo de HCCPARAMS1 a cero es lo
