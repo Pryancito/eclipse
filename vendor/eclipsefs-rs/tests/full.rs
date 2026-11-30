@@ -25,16 +25,28 @@ fn volume(sizes: &[(usize, Tier)], data: Profile, meta: Profile) -> (Vec<Arc<Mem
     (d, fs)
 }
 
-/// Write files of `size` until the filesystem refuses; returns how many
-/// went in whole.
-fn fill(fs: &mut EclipseFS, prefix: &str, size: usize, algo: Option<Compression>) -> usize {
-    let root = fs.root_ino();
-    let data = match algo {
+/// What [`fill`] writes into each file of `size`.
+fn contents(size: usize, algo: Option<Compression>) -> Vec<u8> {
+    match algo {
         Some(_) => (0..size)
             .map(|i| b"squeeze me "[i % 11])
             .collect::<Vec<u8>>(),
         None => pattern(size, 3),
-    };
+    }
+}
+
+/// Write files of `size` until the filesystem refuses; returns how many
+/// went in whole.
+///
+/// The refusal is the write's or the create's. A commit (the `sync` every
+/// eighth file) must not be the one to refuse: Linux btrfs reserves the
+/// metadata a write will need when the write is made, so that the commit
+/// cannot run out (fs/btrfs/delalloc-space.c, block-rsv.c), and a commit
+/// that does is a transaction abort. A sync that fails after the writes
+/// before it returned success drops writes that were told they succeeded.
+fn fill(fs: &mut EclipseFS, prefix: &str, size: usize, algo: Option<Compression>) -> usize {
+    let root = fs.root_ino();
+    let data = contents(size, algo);
     for i in 0.. {
         let f = match fs.create(
             root,
@@ -58,82 +70,133 @@ fn fill(fs: &mut EclipseFS, prefix: &str, size: usize, algo: Option<Compression>
                 Err(e) => panic!("{:?}", e),
             }
         }
-        if i % 8 == 7 && matches!(fs.sync(), Err(Error::NoSpace)) {
-            return i;
+        if i % 8 == 7 {
+            fs.sync()
+                .unwrap_or_else(|e| panic!("commit after {} files: {:?}", i + 1, e));
         }
     }
     unreachable!()
 }
 
-fn settle(fs: &mut EclipseFS) {
-    // A commit may itself find no room; what is committed must be sound.
-    let _ = fs.sync();
+/// Commit, check, and read back from what a power cut now would leave
+/// every file in `whole` (name and contents) that a write said went in.
+///
+/// The commit must succeed, for the reason [`fill`] gives. An earlier
+/// version ignored its result (`let _ = fs.sync()`), and read nothing
+/// back, so a full disk that dropped acknowledged writes passed.
+fn settle(d: &[Arc<MemDisk>], fs: &mut EclipseFS, whole: &[(String, Vec<u8>)]) {
+    fs.sync().unwrap();
     fs.check().unwrap();
+    let copies: Vec<Arc<dyn BlockDevice>> =
+        d.iter().map(|x| x.copy() as Arc<dyn BlockDevice>).collect();
+    let mut after = EclipseFS::mount_devices(copies, false).unwrap();
+    after.check().unwrap();
+    let root = after.root_ino();
+    for (name, want) in whole {
+        let f = after
+            .lookup(root, name)
+            .unwrap_or_else(|e| panic!("{}: {:?}", name, e));
+        assert!(
+            read_all(&mut after, f) == *want,
+            "{} came back changed",
+            name
+        );
+    }
+}
+
+/// The `n` files [`fill`] reported whole, named `prefix0..`.
+fn filled(
+    prefix: &str,
+    n: usize,
+    size: usize,
+    algo: Option<Compression>,
+) -> Vec<(String, Vec<u8>)> {
+    let data = contents(size, algo);
+    (0..n)
+        .map(|i| (format!("{}{}", prefix, i), data.clone()))
+        .collect()
 }
 
 #[test]
 fn a_small_fast_tier_overflows_into_the_slow_one() {
-    let (_d, mut fs) = volume(
+    let (d, mut fs) = volume(
         &[(24, Tier::Fast), (96, Tier::Slow)],
         Profile::Single,
         Profile::Single,
     );
-    let n = fill(&mut fs, "z", 256 * 1024, Some(Compression::Zstd));
+    let zstd = Some(Compression::Zstd);
+    let n = fill(&mut fs, "z", 256 * 1024, zstd);
     assert!(n > 4);
-    settle(&mut fs);
+    let z = filled("z", n, 256 * 1024, zstd);
+    settle(&d, &mut fs, &z);
     // Free some of it and fill the gaps with plain data.
     let root = fs.root_ino();
     for i in (0..n).step_by(2) {
         fs.unlink(root, &format!("z{}", i)).unwrap();
     }
     fs.sync().unwrap();
-    assert!(fill(&mut fs, "p", 512 * 1024, None) > 0);
-    settle(&mut fs);
+    let m = fill(&mut fs, "p", 512 * 1024, None);
+    assert!(m > 0);
+    let mut kept: Vec<(String, Vec<u8>)> = z.into_iter().skip(1).step_by(2).collect();
+    kept.extend(filled("p", m, 512 * 1024, None));
+    settle(&d, &mut fs, &kept);
 }
 
 #[test]
 fn compressed_writes_fill_an_untiered_volume() {
-    let (_d, mut fs) = volume(
+    let (d, mut fs) = volume(
         &[(32, Tier::Any), (32, Tier::Any)],
         Profile::Raid1,
         Profile::Raid1,
     );
-    assert!(fill(&mut fs, "z", 1 << 20, Some(Compression::Lz4)) > 0);
-    settle(&mut fs);
+    let lz4 = Some(Compression::Lz4);
+    let n = fill(&mut fs, "z", 1 << 20, lz4);
+    assert!(n > 0);
+    settle(&d, &mut fs, &filled("z", n, 1 << 20, lz4));
 }
 
 #[test]
 fn many_small_files_exhaust_metadata() {
-    let (_d, mut fs) = volume(
+    let (d, mut fs) = volume(
         &[(32, Tier::Fast), (32, Tier::Slow)],
         Profile::Single,
         Profile::Dup,
     );
-    assert!(fill(&mut fs, "s", 2000, None) > 100);
-    settle(&mut fs);
-    let (_d, mut fs) = volume(
+    let n = fill(&mut fs, "s", 2000, None);
+    assert!(n > 100);
+    settle(&d, &mut fs, &filled("s", n, 2000, None));
+    let (d, mut fs) = volume(
         &[(32, Tier::Any), (32, Tier::Any)],
         Profile::Raid0,
         Profile::Raid1,
     );
-    assert!(fill(&mut fs, "s", 3000, None) > 100);
-    settle(&mut fs);
+    let n = fill(&mut fs, "s", 3000, None);
+    assert!(n > 100);
+    settle(&d, &mut fs, &filled("s", n, 3000, None));
 }
 
 #[test]
 fn data_stops_before_the_metadata_reserve() {
-    let (_d, mut fs) = volume(
+    let (d, mut fs) = volume(
         &[(40, Tier::Any), (40, Tier::Any)],
         Profile::Raid0,
         Profile::Raid1,
     );
-    fill(&mut fs, "b", 4 << 20, None);
-    settle(&mut fs);
-    // Names still work at the end: the reserve is there for them.
+    let n = fill(&mut fs, "b", 4 << 20, None);
+    let whole = filled("b", n, 4 << 20, None);
+    settle(&d, &mut fs, &whole);
+    // Names still work at the end: the reserve is there for them. An
+    // earlier version accepted `NoSpace` here too, which is the failure
+    // the reserve exists to rule out.
     let root = fs.root_ino();
-    let d = fs.create(root, "still-room", FileKind::Dir, 0o755, 0);
-    assert!(d.is_ok() || d == Err(Error::NoSpace));
-    settle(&mut fs);
+    let dir = fs
+        .create(root, "still-room", FileKind::Dir, 0o755, 0)
+        .expect("the metadata reserve has room for a name");
+    fs.rename(root, "still-room", root, "renamed").unwrap();
+    fs.create(dir, "inside", FileKind::Regular, 0o644, 0)
+        .unwrap();
+    fs.unlink(dir, "inside").unwrap();
+    settle(&d, &mut fs, &whole);
 }
 
 /// Small files eat metadata, not data. Before the headroom check they took
