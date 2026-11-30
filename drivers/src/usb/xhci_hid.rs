@@ -2296,7 +2296,11 @@ fn usb_class_name(class: u8) -> &'static str {
         0x0e => "video",
         0x0f => "salud",
         0x10 => "audio-video",
-        0x11 => "pantalla",
+        // USB-IF: 0x11 es Billboard Device (el que anuncia los modos
+        // alternativos de un USB-C), no una pantalla; 0x12 es USB Type-C
+        // Bridge. Linux: `USB_CLASS_BILLBOARD` 0x11 en usb/ch9.h.
+        0x11 => "billboard",
+        0x12 => "puente-usb-c",
         0xdc => "diagnostico",
         0xe0 => "inalambrico",
         0xef => "varios",
