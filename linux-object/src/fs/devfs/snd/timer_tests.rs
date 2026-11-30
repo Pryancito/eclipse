@@ -1182,6 +1182,19 @@ fn plain_reads_are_eight_byte_records_and_only_ticks() {
 fn params_validates_like_linux_and_a_full_queue_counts_overruns() {
     let mut st = TimerState::new();
     st.tread = true;
+    // Before SELECT there is no timer instance, and every call that needs
+    // one answers EBADFD: `snd_timer_user_params`, `_start`, `_stop` (and
+    // `_info`, `_status`, `_continue`, `_pause`) all open with `if
+    // (!tu->timeri) return -EBADFD;`. Not ENODEV, which is SELECT's answer
+    // for a timer that does not exist.
+    assert!(matches!(
+        st.start(TIMER_EVENT_START, ts(0)),
+        Err(FsError::BadState)
+    ));
+    assert!(matches!(
+        st.stop(TIMER_EVENT_STOP, ts(0)),
+        Err(FsError::BadState)
+    ));
     assert!(matches!(
         st.params(
             &SndTimerParams {
@@ -1194,7 +1207,7 @@ fn params_validates_like_linux_and_a_full_queue_counts_overruns() {
             },
             ts(0)
         ),
-        Err(FsError::NoDevice)
+        Err(FsError::BadState)
     ));
     st.select(0, TimerSource::Kernel(0));
     assert!(matches!(

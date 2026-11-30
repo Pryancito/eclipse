@@ -2559,8 +2559,13 @@ impl TimerState {
     }
 
     fn params(&mut self, p: &SndTimerParams, now: Timespec) -> Result<()> {
+        // No timer selected yet is EBADFD, here and in START/STOP/INFO/
+        // STATUS: every one of Linux's `snd_timer_user_*` handlers that needs
+        // an instance opens with `if (!tu->timeri) return -EBADFD;`. ENODEV
+        // is SELECT's answer for a timer that does not exist, which is not
+        // what happened.
         if self.selected.is_none() {
-            return Err(FsError::NoDevice);
+            return Err(FsError::BadState);
         }
         if p.ticks < 1 {
             return Err(FsError::InvalidParam);
@@ -2591,7 +2596,7 @@ impl TimerState {
     /// `snd_timer_start1` answers.
     fn start(&mut self, event: i32, now: Timespec) -> Result<()> {
         if self.selected.is_none() {
-            return Err(FsError::NoDevice);
+            return Err(FsError::BadState);
         }
         if self.running {
             return Err(FsError::Busy);
@@ -2608,7 +2613,7 @@ impl TimerState {
     /// STOP / PAUSE. EBUSY when not running (`snd_timer_stop1`).
     fn stop(&mut self, event: i32, now: Timespec) -> Result<()> {
         if self.selected.is_none() {
-            return Err(FsError::NoDevice);
+            return Err(FsError::BadState);
         }
         if !self.running {
             return Err(FsError::Busy);
@@ -3006,7 +3011,7 @@ impl INode for TimerClient {
                 let info = unsafe { &mut *(data as *mut SndTimerInfo) };
                 let mut st = self.st.lock();
                 let Some(card) = st.selected else {
-                    return Err(FsError::NoDevice);
+                    return Err(FsError::BadState);
                 };
                 self.sample(&mut st);
                 unsafe {
@@ -3037,7 +3042,7 @@ impl INode for TimerClient {
                 let s = unsafe { &mut *(data as *mut SndTimerStatus) };
                 let mut st = self.st.lock();
                 if st.selected.is_none() {
-                    return Err(FsError::NoDevice);
+                    return Err(FsError::BadState);
                 }
                 self.sample(&mut st);
                 unsafe {
