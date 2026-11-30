@@ -1290,22 +1290,23 @@ impl Syscall<'_> {
         pathname: UserInPtr<u8>,
         mask: u32,
     ) -> SysResult {
-        let path = pathname.as_c_str()?;
-        info!(
-            "inotify_add_watch: fd={}, path={:?}, mask={:#x}",
-            fd, path, mask
-        );
-        // `inotify_add_watch`, in its order: the mask, the fd, then the
-        // path (`inotify_find_inode`: `user_path_at` with `LOOKUP_FOLLOW`
-        // unless `IN_DONT_FOLLOW` and `LOOKUP_DIRECTORY` for `IN_ONLYDIR`,
-        // then `inode_permission(MAY_READ)`). The path was never looked up:
-        // `inotifywait /nonexistent` reported success and waited forever.
+        info!("inotify_add_watch: fd={}, mask={:#x}", fd, mask);
+        // `inotify_add_watch`, in its order: the mask, the fd, the
+        // `IN_MASK_ADD|IN_MASK_CREATE` contradiction, whether the fd is an
+        // inotify, then the path (`inotify_find_inode`: `user_path_at` with
+        // `LOOKUP_FOLLOW` unless `IN_DONT_FOLLOW` and `LOOKUP_DIRECTORY` for
+        // `IN_ONLYDIR`, then `inode_permission(MAY_READ)`). The path was
+        // never looked up: `inotifywait /nonexistent` reported success and
+        // waited forever. And it was read FIRST, so a bad pointer answered
+        // EFAULT where Linux says EINVAL for the mask or EBADF for the fd.
         let lookup = linux_object::fs::inotify_watch_lookup(mask)?;
         let proc = self.linux_process();
         let file = proc.get_file_like(fd.into())?;
+        linux_object::fs::inotify_mask_contradiction(mask)?;
         let inotify = file
             .downcast_arc::<linux_object::fs::Inotify>()
             .map_err(|_| LxError::EINVAL)?;
+        let path = pathname.as_c_str()?;
         let inode = proc.lookup_inode_at(FileDesc::CWD, path, lookup.follow)?;
         let metadata = inode.metadata()?;
         if lookup.only_dir && metadata.type_ != FileType::Dir {
