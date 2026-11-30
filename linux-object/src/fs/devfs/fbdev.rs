@@ -20,6 +20,9 @@ const FBIOGETCMAP: u32 = 0x4604;
 const FBIOPUTCMAP: u32 = 0x4605;
 const FBIOPAN_DISPLAY: u32 = 0x4606;
 const FBIOBLANK: u32 = 0x4611;
+/// `sizeof(struct fb_cmap)` (`uapi/linux/fb.h`): `start` and `len`, then the
+/// four `__u16 *` of `red`, `green`, `blue` and `transp`.
+const FB_CMAP_SIZE: usize = 8 + 4 * core::mem::size_of::<usize>();
 
 /// no hardware accelerator
 const FB_ACCEL_NONE: u32 = 0;
@@ -458,11 +461,24 @@ impl INode for FbDev {
             }
             // Single, statically mapped framebuffer: no panning or blanking to
             // do, but X issues these during setup — accept them as no-ops.
-            FBIOPAN_DISPLAY | FBIOBLANK => Ok(0),
+            //
+            // `FBIOPAN_DISPLAY` still `copy_from_user`s its
+            // `fb_var_screeninfo` first, so a bad pointer is EFAULT; `FBIOBLANK`
+            // takes its level by value.
+            FBIOPAN_DISPLAY => {
+                ucheck::<FbVarScreeninfo>(data)?;
+                Ok(0)
+            }
+            FBIOBLANK => Ok(0),
             // TrueColor framebuffer: there is no hardware palette to program,
             // but X's fbdev driver still loads a colormap during setup. Accept
-            // it so the screen comes up instead of failing the mode set.
-            FBIOGETCMAP | FBIOPUTCMAP => Ok(0),
+            // it so the screen comes up instead of failing the mode set -- once
+            // the `struct fb_cmap` could be read, which is `EFAULT` in
+            // `fb_ioctl` when it cannot.
+            FBIOGETCMAP | FBIOPUTCMAP => {
+                ucheck::<[u8; FB_CMAP_SIZE]>(data)?;
+                Ok(0)
+            }
             _ => {
                 warn!("use never support ioctl !");
                 Err(FsError::NotSupported)
@@ -782,10 +798,29 @@ mod fbdev_tests {
     fn the_no_op_ioctls_x_issues_during_setup_are_accepted() {
         // Panning, blanking and the colormap have nothing to do on a static
         // truecolor aperture, but refusing them fails X's mode set.
+        //
+        // But three of the four take a struct by pointer, and `fb_ioctl`
+        // `copy_from_user`s it before anything else (`fb_var_screeninfo` for
+        // the pan, `struct fb_cmap` for the colormap): a NULL one is
+        // `EFAULT`, as for the screeninfo calls. Only `FBIOBLANK` takes its
+        // argument by value, so 0 (`FB_BLANK_UNBLANK`) is fine there.
         let dev = FbDev::new(Arc::new(display(0)));
-        for cmd in [FBIOPAN_DISPLAY, FBIOBLANK, FBIOGETCMAP, FBIOPUTCMAP] {
-            assert_eq!(dev.io_control(cmd, 0), Ok(0), "ioctl {:#x}", cmd);
+        let mut var = FbVarScreeninfo::default();
+        let mut cmap = [0u8; FB_CMAP_SIZE];
+        for (cmd, arg) in [
+            (FBIOPAN_DISPLAY, &mut var as *mut FbVarScreeninfo as usize),
+            (FBIOGETCMAP, cmap.as_mut_ptr() as usize),
+            (FBIOPUTCMAP, cmap.as_mut_ptr() as usize),
+        ] {
+            assert_eq!(dev.io_control(cmd, arg), Ok(0), "ioctl {:#x}", cmd);
+            assert_eq!(
+                dev.io_control(cmd, 0),
+                Err(FsError::BadAddress),
+                "ioctl {:#x} through a null pointer",
+                cmd
+            );
         }
+        assert_eq!(dev.io_control(FBIOBLANK, 0), Ok(0), "FB_BLANK_UNBLANK");
     }
 
     #[test]
