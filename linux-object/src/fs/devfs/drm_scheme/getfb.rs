@@ -18,6 +18,6 @@ impl DrmDev {
         if !drm::is_master(self.minor, self.file_owner()) && !drm::current_is_root() {
             return 0;
         }
-        drm::fb_handle::fb_gem_handle_for(fb, master_check::caller_pid())
+        drm::fb_handle::fb_gem_handle_for(fb, master_check::caller_pid(), &self.file)
     }
 }
