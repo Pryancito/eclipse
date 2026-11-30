@@ -1331,9 +1331,14 @@ pub(super) fn block_serve(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
     let fifo = proc.get_object_with_rights::<Fifo>(args[0] as u32, Rights::READ | Rights::WRITE);
     let window =
         proc.get_object_with_rights::<VmObject>(args[1] as u32, Rights::READ | Rights::WRITE);
-    let (fifo, window) = (fifo?, window?);
+    // The handles go before either lookup's answer is looked at: "both are
+    // the kernel's whatever the answer", as `fs_serve` and `dev_serve` do. A
+    // `?` first handed them back on a refused lookup but not on a refused
+    // `Link::new`, so the same call kept or took them depending on which check
+    // failed.
     let _ = proc.remove_handle(args[0] as u32);
     let _ = proc.remove_handle(args[1] as u32);
+    let (fifo, window) = (fifo?, window?);
     let link = Arc::new(Link::new(fifo.clone(), window, args[2] as u64)?);
     let pid = proc.id() as usize;
     link.killed_with(Box::new(move || {
