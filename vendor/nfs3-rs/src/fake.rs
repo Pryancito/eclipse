@@ -283,12 +283,27 @@ pub fn read_ok(data: &[u8], eof: bool) -> Vec<u8> {
 
 /// `WRITE` reporting `count` bytes taken at `committed` durability.
 pub fn write_ok(count: u32, committed: u32) -> Vec<u8> {
+    write_ok_with(count, committed, [9u8; 8])
+}
+
+/// [`write_ok`] with the write verifier `verf`: a server that restarted
+/// answers with a new one.
+pub fn write_ok_with(count: u32, committed: u32, verf: [u8; 8]) -> Vec<u8> {
     let mut enc = XdrEncoder::new();
     enc.u32(0);
     put_empty_wcc(&mut enc);
     enc.u32(count);
     enc.u32(committed);
-    enc.opaque_fixed(&[9u8; 8]);
+    enc.opaque_fixed(&verf);
+    enc.into_bytes()
+}
+
+/// `COMMIT` answering with the write verifier `verf`.
+pub fn commit_ok(verf: [u8; 8]) -> Vec<u8> {
+    let mut enc = XdrEncoder::new();
+    enc.u32(0);
+    put_empty_wcc(&mut enc);
+    enc.opaque_fixed(&verf);
     enc.into_bytes()
 }
 
