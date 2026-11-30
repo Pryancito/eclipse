@@ -900,6 +900,11 @@ fn a_connected_socket_is_told_once_that_nobody_is_at_its_peers_port() {
     assert_eq!(so_error(&a), Err(LxError::ENOPROTOOPT));
     stack.undelivered(a.sock, HOST, 7, 3, 4);
     assert_eq!(so_error(&a), Err(LxError::EMSGSIZE));
+    // And a header the other end did not understand (ICMP type 12,
+    // parameter problem): `__udp4_lib_err` sets `EPROTO` with `harderr`,
+    // as `__udp6_lib_err` does for ICMPv6's.
+    stack.undelivered(a.sock, HOST, 7, 12, 0);
+    assert_eq!(so_error(&a), Err(LxError::EPROTO));
 }
 
 #[test]
@@ -909,7 +914,7 @@ fn what_may_mend_or_went_somewhere_else_is_not_told() {
     let a = connected(&stack);
     // A router with no way just now, a datagram out of hops, and
     // what is no error of something sent.
-    for (kind, code) in [(3, 0), (3, 1), (3, 5), (11, 0), (11, 1), (12, 0), (0, 0)] {
+    for (kind, code) in [(3, 0), (3, 1), (3, 5), (11, 0), (11, 1), (0, 0)] {
         stack.undelivered(a.sock, HOST, 7, kind, code);
         assert_eq!(so_error(&a), Ok(()), "type {} code {}", kind, code);
         assert_eq!(Socket::poll(&a, PollEvents::IN), (false, true, false));

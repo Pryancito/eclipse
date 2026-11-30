@@ -30,8 +30,10 @@
 //! neighbour while it keeps not answering: left in its socket it would
 //! wait for good, and everything the socket has behind it too.
 //!
-//! Two types are errors of this kind, destination unreachable (3) and
-//! time exceeded (11). A message that says a datagram was too long for
+//! Three types are errors of this kind, destination unreachable (3),
+//! time exceeded (11) and parameter problem (12): Linux's
+//! `__udp4_lib_err` makes the last `EPROTO`, an error that does not mend
+//! (`harderr`), and `tcp_v4_err` ends a connect with it. A message that says a datagram was too long for
 //! the way (3, code 4) is passed on like the rest: this stack sends
 //! nothing longer than a frame and does not learn a shorter way from it.
 //!
@@ -62,6 +64,10 @@ pub const UNDELIVERED_LEN: usize = 8;
 pub const UNREACHABLE: u8 = 3;
 /// ICMP's time exceeded.
 pub const TIME_EXCEEDED: u8 = 11;
+/// ICMP's parameter problem: a header the other end did not understand.
+/// It quotes what it is about as the other two do, behind a pointer and
+/// three bytes that say nothing.
+pub const PARAMETER: u8 = 12;
 /// The code of an unreachable that is about the length of what was sent,
 /// not about where it went.
 pub const TOO_LONG: u8 = 4;
@@ -137,7 +143,7 @@ impl Undelivered {
             return None;
         }
         let (kind, code) = (message[0], message[1]);
-        if !matches!(kind, UNREACHABLE | TIME_EXCEEDED) {
+        if !matches!(kind, UNREACHABLE | TIME_EXCEEDED | PARAMETER) {
             return None;
         }
         // Behind the type, the code, the checksum and four bytes more.
@@ -332,6 +338,22 @@ mod tests {
         // The record: where it went, then what was said.
         assert_eq!(said.bytes(), [1, 2, 3, 4, 80, 0, 11, 0]);
         assert_eq!((EV_UNDELIVERED, UNDELIVERED_LEN), (7, 8));
+        // A parameter problem is: Linux's `__udp4_lib_err` makes it
+        // `EPROTO` with `harderr`, and `tcp_v4_err` ends a connect with
+        // it, as `Undelivered6::of` says ICMPv6's parameter problem (type 4).
+        let said = undelivered_frame(12, 0, IpProtocol::Tcp, 49152, THEIR_IP, 80);
+        assert_eq!(
+            Undelivered::of(&packet(&said)),
+            Some(Undelivered {
+                kind: 12,
+                code: 0,
+                protocol: IpProtocol::Tcp,
+                from: OUR_IP,
+                local: 49152,
+                to: THEIR_IP,
+                port: 80,
+            })
+        );
     }
 
     #[test]
@@ -347,8 +369,9 @@ mod tests {
             Undelivered::of(&packet(&udp_frame(4000, 7000, b"hello"))),
             None
         );
-        // A quench, a redirect, a parameter that is wrong: not said here.
-        for kind in [4, 5, 12] {
+        // A quench and a redirect: not said here (`__udp4_lib_err` goes
+        // `out` on a quench, and a redirect is `ipv4_sk_redirect`'s).
+        for kind in [4, 5] {
             let said = undelivered_frame(kind, 0, IpProtocol::Udp, 7000, THEIR_IP, 53);
             assert_eq!(Undelivered::of(&packet(&said)), None, "type {kind}");
         }
