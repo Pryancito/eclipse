@@ -162,21 +162,30 @@ fn an_unknown_clone3_flag_is_einval_not_a_silent_success() {
     assert!(clone3_to_clone(args(CloneFlags::VFORK.bits() as u64, 0, 0, 0, 0, 0, 0, 0)).is_ok());
 }
 
-/// Legacy `clone` truncates the same unknown bits; it must refuse them
-/// for the same reason `clone3` does.
+/// Legacy `clone` reads only the low 32 bits of its flag word
+/// (`SYSCALL_DEFINE5(clone)`: `lower_32_bits(clone_flags)`), so bit 32 and
+/// above are dropped, not refused. A C `int` holding `CLONE_IO` (1 << 31)
+/// that was sign-extended on its way in must still clone.
 #[test]
-fn legacy_clone_also_rejects_unknown_flags() {
+fn legacy_clone_drops_the_high_half_of_its_flag_word() {
     const CLONE_CLEAR_SIGHAND: usize = 1 << 32;
     assert_eq!(
-        clone_flags_from_word(CLONE_CLEAR_SIGHAND),
-        Err(LxError::EINVAL)
+        clone_flags_from_word(legacy_clone_word(CLONE_CLEAR_SIGHAND)),
+        Ok(CloneFlags::empty())
     );
     assert_eq!(
-        clone_flags_from_word(CloneFlags::VFORK.bits() | CLONE_CLEAR_SIGHAND),
-        Err(LxError::EINVAL)
+        clone_flags_from_word(legacy_clone_word(
+            CloneFlags::VFORK.bits() | CLONE_CLEAR_SIGHAND
+        )),
+        Ok(CloneFlags::VFORK)
+    );
+    let sign_extended = !0xffff_ffff_usize | CloneFlags::IO.bits() | CloneFlags::VFORK.bits();
+    assert_eq!(
+        clone_flags_from_word(legacy_clone_word(sign_extended)),
+        Ok(CloneFlags::IO | CloneFlags::VFORK)
     );
     let known = CloneFlags::VFORK.bits() | 17; // SIGCHLD in CSIGNAL
-    let f = clone_flags_from_word(known).unwrap();
+    let f = clone_flags_from_word(legacy_clone_word(known)).unwrap();
     assert!(f.contains(CloneFlags::VFORK));
     assert_eq!(f.bits() & 0xff, 17);
 }

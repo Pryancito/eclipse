@@ -837,6 +837,7 @@ impl Syscall<'_> {
         newtls: usize,
         child_tid: UserOutPtr<i32>,
     ) -> SysResult {
+        let flags = legacy_clone_word(flags);
         // Legacy clone reports the pidfd through the parent_tid slot, so the
         // two cannot both be asked for (`kernel_clone`: one word for both).
         let clone_flags = clone_flags_from_word(flags)?;
@@ -3061,6 +3062,17 @@ fn clone_flags_from_word(flags: usize) -> Result<CloneFlags, LxError> {
         return Err(LxError::EINVAL);
     }
     Ok(CloneFlags::from_bits_truncate(flags))
+}
+
+/// The part of a legacy `clone()` flag word that Linux reads: its low 32
+/// bits. `SYSCALL_DEFINE5(clone)` (kernel/fork.c) builds its `kernel_clone_args`
+/// from `lower_32_bits(clone_flags)` and never looks at the rest, so the high
+/// half is dropped without an error. That matters for a caller that builds
+/// the word in a C `int` with `CLONE_IO` (1 << 31) and sign-extends it to
+/// `0xffff_ffff_8xxx_xxxx`: it works on Linux and must work here. Only
+/// `clone3`, whose flags are a real `u64`, refuses bits it does not know.
+fn legacy_clone_word(flags: usize) -> usize {
+    flags & 0xffff_ffff
 }
 
 /// `prctl(PR_SET_PDEATHSIG)` took its argument as a byte, so any number whose
