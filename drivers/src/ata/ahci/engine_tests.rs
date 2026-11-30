@@ -135,6 +135,13 @@ fn el_puerto_queda_programado_antes_del_primer_comando() {
         0,
         "ha dejado interrupciones puestas"
     );
+    // Y en ese orden: FRE antes que ST, y ningún PxCI con el motor parado (el
+    // fake no ejecuta un comando que el HBA no leería).
+    assert_eq!(
+        hw.violations(),
+        Vec::<&str>::new(),
+        "el puerto se ha arrancado fuera de orden"
+    );
 }
 
 // --- el IDENTIFY ----------------------------------------------------------
@@ -385,6 +392,15 @@ fn un_fallo_transitorio_se_recupera_en_el_reintento() {
     disks[0].read_block(0, &mut buf).expect("el reintento va");
 
     assert_eq!(buf, [0x5a; 512]);
+    // El Task File Error para el HBA (AHCI 1.3.1 §6.2.2.1): el reintento sólo
+    // corre si la recuperación bajó ST, esperó a CR y volvió a arrancar el
+    // motor como manda §3.3.7, con FR ya puesto. El fake no corre un comando
+    // que no le llegaría a un HBA de verdad, y apunta lo que no cumple.
+    assert_eq!(
+        hw.violations(),
+        Vec::<&str>::new(),
+        "la recuperación no es la del spec"
+    );
 }
 
 /// Una petición más allá del final del disco se rechaza antes de someter

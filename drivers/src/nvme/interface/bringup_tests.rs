@@ -425,3 +425,27 @@ fn una_lectura_que_falla_se_reintenta() {
         hw.vistos().len() - antes
     );
 }
+
+// --- el apagado ------------------------------------------------------------
+
+/// Un reinicio pide un apagado ordenado y lo espera: CC.SHN = 01b con CC.EN
+/// todavía a uno, y luego CSTS.SHST hasta que diga 10b (NVMe 1.4 §7.6.2).
+/// El controlador falso no lo termina en el acto, así que un driver que no
+/// mirase CSTS después de pedirlo no llegaría a verlo acabar.
+#[test]
+fn un_reinicio_espera_a_que_el_apagado_acabe() {
+    let (hw, dev) = sano();
+    // Nada en curso antes de pedirlo.
+    assert_eq!(hw.csts() & (3 << 2), 0);
+
+    dev.quiesce_for_reboot();
+
+    let cc = *hw.cc_writes().last().expect("ha escrito CC");
+    assert_eq!((cc >> 14) & 3, 1, "un apagado normal");
+    assert_ne!(cc & NVME_CC_ENABLE, 0, "con el controlador aún habilitado");
+    assert_eq!(hw.csts() & (3 << 2), NVME_CSTS_SHST_CMPLT);
+    assert!(
+        hw.apagado_visto(),
+        "se ha ido sin ver el apagado terminado en CSTS.SHST"
+    );
+}

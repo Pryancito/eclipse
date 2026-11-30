@@ -541,12 +541,21 @@ impl Syscall<'_> {
         );
         let proc = self.thread.proc();
         let object = proc.get_dyn_object_with_rights(handle_value, Rights::SIGNAL_PEER)?;
-        // Peer first: bad masks used to hide PEER_CLOSED.
-        let peer = object.peer()?;
+        // The order is Zircon's. An object that has no peer at all is
+        // NOT_SUPPORTED whatever the masks (the base
+        // `Dispatcher::user_signal_peer`). A peered one checks the masks
+        // first and only then looks for its peer
+        // (`PeeredDispatcher::user_signal_peer`), so a closed peer is
+        // PEER_CLOSED for a valid mask and INVALID_ARGS for a bad one. This
+        // used to answer PEER_CLOSED ahead of the masks.
+        let peer = match object.peer() {
+            Err(ZxError::NOT_SUPPORTED) => return Err(ZxError::NOT_SUPPORTED),
+            peer => peer,
+        };
         let allowed_signals = object.allowed_signals();
         let clear_signal = Signal::verify_user_signal(allowed_signals, clear_mask)?;
         let set_signal = Signal::verify_user_signal(allowed_signals, set_mask)?;
-        peer.signal_change(clear_signal, set_signal);
+        peer?.signal_change(clear_signal, set_signal);
         Ok(())
     }
 

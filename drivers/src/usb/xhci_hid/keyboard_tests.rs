@@ -57,38 +57,61 @@ fn el_bloque_basico_de_la_pagina_no_tiene_huecos() {
 }
 
 #[test]
-fn los_indicadores_de_error_y_los_huecos_no_son_teclas() {
+fn los_indicadores_de_error_no_son_teclas() {
     // 1..=3 son ErrorRollOver, POSTFail y ErrorUndefined: el aparato
     // informando de que no sabe qué hay pulsado.
     for u in 0x00u8..=0x03 {
         assert_eq!(hid_usage_to_linux(u), None, "usage {u:#04x}");
     }
-    // Y los huecos de verdad de la página, que no se pueden inventar.
-    for u in [
-        0x82u8, 0x83, 0x84, 0x86, 0x8d, 0x8f, 0x94, 0xa0, 0xb5, 0xdf, 0xe8, 0xff,
-    ] {
-        assert_eq!(hid_usage_to_linux(u), None, "usage {u:#04x}");
-    }
 }
 
+/// `hid_keyboard[]` de Linux (`drivers/hid/hid-input.c`), fila a fila: el
+/// código de tecla de cada usage de la página Keyboard/Keypad. `UNK` es su
+/// `KEY_UNKNOWN`, un usage que Linux no traduce, y aquí es `None`.
+///
+/// Copiar la tabla entera es lo que la prueba: hubo un test que daba 0x94
+/// (LANG5, Zenkaku/Hankaku) por un hueco de la página y otro que exigía que
+/// sólo 0x31/0x32 compartieran tecla, cuando Linux también lleva 0x9c
+/// (Keyboard Clear) y 0xd8 (Keypad Clear) a KEY_DELETE, igual que 0x4c, y
+/// 0xe8..=0xfb, que la página deja reservados, a las teclas multimedia que
+/// mandan los teclados viejos que los usan.
 #[test]
-fn solo_una_tecla_esta_duplicada_y_es_la_del_teclado_ansi() {
-    // Dos usages distintos que dan la misma tecla son normalmente una
-    // errata, y ya hubo una: 0x32 apuntaba a KEY_102ND y la tecla `#`/`~`
-    // de los teclados europeos escribía la del ISO. La única duplicación
-    // legítima es la que hace `hid-input.c`: 0x31 (Backslash) y 0x32
-    // (Non-US # y ~) comparten KEY_BACKSLASH porque están en el mismo sitio
-    // de un teclado ANSI.
-    let mut pares: Vec<(u16, u8)> = (0u8..=0xff)
-        .filter_map(|u| hid_usage_to_linux(u).map(|c| (c, u)))
+fn la_tabla_es_la_de_hid_keyboard_de_linux() {
+    const UNK: u16 = 240;
+    #[rustfmt::skip]
+    const HID_KEYBOARD: [u16; 256] = [
+          0,  0,  0,  0, 30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38,
+         50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44,  2,  3,
+          4,  5,  6,  7,  8,  9, 10, 11, 28,  1, 14, 15, 57, 12, 13, 26,
+         27, 43, 43, 39, 40, 41, 51, 52, 53, 58, 59, 60, 61, 62, 63, 64,
+         65, 66, 67, 68, 87, 88, 99, 70,119,110,102,104,111,107,109,106,
+        105,108,103, 69, 98, 55, 74, 78, 96, 79, 80, 81, 75, 76, 77, 71,
+         72, 73, 82, 83, 86,127,116,117,183,184,185,186,187,188,189,190,
+        191,192,193,194,134,138,130,132,128,129,131,137,133,135,136,113,
+        115,114,UNK,UNK,UNK,121,UNK, 89, 93,124, 92, 94, 95,UNK,UNK,UNK,
+        122,123, 90, 91, 85,UNK,UNK,UNK,UNK,UNK,UNK,UNK,111,UNK,UNK,UNK,
+        UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,
+        UNK,UNK,UNK,UNK,UNK,UNK,179,180,UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,
+        UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,
+        UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,111,UNK,UNK,UNK,UNK,UNK,UNK,UNK,
+         29, 42, 56,125, 97, 54,100,126,164,166,165,163,161,115,114,113,
+        150,158,159,128,136,177,178,176,142,152,173,140,UNK,UNK,UNK,UNK,
+    ];
+    let distintas: Vec<_> = (0u8..=0xff)
+        .filter_map(|u| {
+            let linux = match HID_KEYBOARD[u as usize] {
+                0 | UNK => None,
+                code => Some(code),
+            };
+            let nuestra = hid_usage_to_linux(u);
+            (nuestra != linux).then_some((u, nuestra, linux))
+        })
         .collect();
-    pares.sort();
-    let duplicadas: Vec<_> = pares
-        .windows(2)
-        .filter(|w| w[0].0 == w[1].0)
-        .map(|w| (w[0].0, w[0].1, w[1].1))
-        .collect();
-    assert_eq!(duplicadas, alloc::vec![(KEY_BACKSLASH, 0x31, 0x32)]);
+    assert_eq!(
+        distintas,
+        alloc::vec![],
+        "(usage, la nuestra, la de Linux) donde no coinciden"
+    );
 }
 
 #[test]

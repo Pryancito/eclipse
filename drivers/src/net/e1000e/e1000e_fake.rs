@@ -268,6 +268,46 @@ pub(super) fn on_write(base: usize, off: usize, val: u32) {
     });
 }
 
+/// Los registros de interrupcion, como los tiene la tarjeta (82574 datasheet
+/// §10.2.4; Linux `e1000_regs.h`). Van aparte del MAC falso porque valen en
+/// cualquier ventana, tambien en la de memoria pelada de los tests de los
+/// anillos y de la interrupcion, que no tienen falso detras:
+///
+/// - `IMS` es de poner-escribiendo-uno: una escritura enciende sus bits en la
+///   mascara y no apaga ninguno, y leer `IMS` devuelve la mascara entera.
+/// - `IMC` es de quitar-escribiendo-uno sobre esa misma mascara. Es de solo
+///   escritura; lo que queda en la ventana es lo ultimo escrito.
+/// - `ICR` es de limpiar-escribiendo-uno y, sobre todo, se limpia al leerlo
+///   (ver [`on_read`]).
+///
+/// Sin esto, leer `IMS` devolvia lo ultimo escrito, y un driver que se
+/// olvidara un `IMC` pasaba por enmascarado.
+pub(super) fn interrupt_registers(base: usize, reg: usize, val: u32, old: u32) {
+    let at = |r: usize| (base + r * 4) as *mut u32;
+    unsafe {
+        match reg {
+            E1000E_IMS => core::ptr::write_volatile(at(E1000E_IMS), old | val),
+            E1000E_IMC => {
+                let mask = core::ptr::read_volatile(at(E1000E_IMS));
+                core::ptr::write_volatile(at(E1000E_IMS), mask & !val);
+            }
+            E1000E_ICR => core::ptr::write_volatile(at(E1000E_ICR), old & !val),
+            _ => {}
+        }
+    }
+}
+
+/// La otra costura, la de las lecturas: leer `ICR` lo pone a cero. El
+/// hardware lo limpia al leerlo cuando la interrupcion esta afirmada o con
+/// la mascara a cero (82574 §10.2.4.1); con causas y sin linea afirmada no
+/// las habria, asi que el modelo simple es limpiar siempre. Es lo que hace
+/// observable que un driver lea el `ICR` de una linea que no es la suya.
+pub(super) fn on_read(base: usize, reg: usize, _val: u32) {
+    if reg == E1000E_ICR {
+        unsafe { core::ptr::write_volatile((base + reg * 4) as *mut u32, 0) };
+    }
+}
+
 impl State {
     fn react(&mut self, reg: usize, val: u32) {
         match reg {
