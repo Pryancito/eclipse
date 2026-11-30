@@ -148,8 +148,8 @@ pub enum RpcError {
     /// The server refused the envelope. See [`RpcRejection`].
     Rejected(RpcRejection),
     /// A record-marking header named a fragment length that would take the
-    /// message over [`MAX_MESSAGE_LEN`], or a zero-length non-final
-    /// fragment.
+    /// message over [`MAX_MESSAGE_LEN`]. (A zero-length fragment, final or
+    /// not, is legal: see [`RecordAssembler::next_message`].)
     BadFraming,
 }
 
@@ -324,6 +324,10 @@ pub struct RecordAssembler {
     read_pos: usize,
     /// Payload of the fragments of the message being assembled, in order.
     message: Vec<u8>,
+    /// A non-final fragment has been consumed and the final one has not:
+    /// a message is under way even when every fragment so far was empty
+    /// and nothing is buffered.
+    started: bool,
 }
 
 impl RecordAssembler {
@@ -379,8 +383,12 @@ impl RecordAssembler {
     /// Whether a message is part-assembled.
     ///
     /// A connection that closes while this is true closed mid-message.
+    /// That includes a message whose fragments so far were all empty: it
+    /// began (a non-final fragment came) and never ended, so a close there
+    /// truncated it just as much as one after a fragment with data. Looking
+    /// at the buffered bytes alone reported that as a clean end of stream.
     pub fn in_progress(&self) -> bool {
-        self.buffered() != 0
+        self.started || self.buffered() != 0
     }
 
     /// How many bytes the receive buffer holds, consumed prefix included.
@@ -439,8 +447,10 @@ impl RecordAssembler {
             self.read_pos += 4 + len;
 
             if last {
+                self.started = false;
                 return Ok(Some(core::mem::take(&mut self.message)));
             }
+            self.started = true;
         }
     }
 }
