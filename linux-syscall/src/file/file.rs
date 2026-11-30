@@ -1373,6 +1373,11 @@ impl Syscall<'_> {
         if !in_file.flags().readable() {
             return Err(LxError::EBADF);
         }
+        // `rw_verify_area` runs before any clamp to `MAX_RW_COUNT`, and its
+        // first line is `if ((ssize_t) count < 0) return -EINVAL`, offset or
+        // not: `SIZE_MAX` is `EINVAL` (the idiom Linux takes is `SSIZE_MAX`).
+        // The window test below alone let it through.
+        linux_object::fs::user_len(count)?;
         if let Some(offset) = read_offset {
             linux_object::fs::user_offset_end(offset, count)?;
         }

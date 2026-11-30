@@ -136,13 +136,20 @@ pub fn user_len(raw: usize) -> LxResult<usize> {
 /// ```
 ///
 /// The wrap test is Linux's exactly, and it is **not** a ceiling of
-/// `i64::MAX`. A ceiling there would be stricter than Linux: it caps `count`
-/// itself further down instead, so `sendfile(out, in, NULL, SIZE_MAX)` -- the
-/// "copy everything" idiom -- is a call Linux accepts and clamps, and
-/// rejecting it here would break a program that works on Linux. The offset is
-/// already non-negative by then, so what the wrap test actually catches is a
-/// `count` with its top bit set: the same signed-argument hole again, this
-/// time in the length.
+/// `i64::MAX`. A ceiling there would be stricter than Linux:
+/// `copy_file_range(in, &0, out, &0, SIZE_MAX, 0)` -- "copy everything" --
+/// passes the wrap test, and `generic_copy_file_checks` then shortens the
+/// count to what the input holds before `rw_verify_area` ever sees it. The
+/// offset is already non-negative by then, so what the wrap test actually
+/// catches is a `count` with its top bit set: the same signed-argument hole
+/// again, this time in the length.
+///
+/// `sendfile` is stricter than this and has to say so itself:
+/// `do_sendfile` calls `rw_verify_area` on the count as given, and that
+/// refuses `(ssize_t) count < 0` with `EINVAL`, so `sendfile(.., SIZE_MAX)`
+/// is `EINVAL` on Linux and `SSIZE_MAX` is the idiom that works there (it is
+/// clamped to `MAX_RW_COUNT` after the check). `sys_sendfile` adds
+/// [`user_len`] for that.
 pub fn user_offset_end(offset: u64, len: usize) -> LxResult<u64> {
     let offset = user_offset(offset)?;
     offset.checked_add(len as u64).ok_or(LxError::EOVERFLOW)
@@ -3887,10 +3894,12 @@ mod user_argument_tests {
 
     #[test]
     fn a_huge_but_finite_window_is_not_refused() {
-        // Deliberately NOT stricter than Linux. `sendfile(out, in, NULL,
-        // SIZE_MAX)` is how programs say "copy everything"; Linux clamps
-        // `count` further down rather than refusing it, so a window that ends
-        // above `i64::MAX` without wrapping has to be accepted here too.
+        // Deliberately NOT stricter than Linux. `copy_file_range(.., &0, ..,
+        // &0, SIZE_MAX, 0)` passes `generic_copy_file_checks`' wrap test and
+        // has its count shortened to the input's size after it, so a window
+        // that ends above `i64::MAX` without wrapping has to be accepted
+        // here too. (`sendfile` refuses a count above `SSIZE_MAX` on its own,
+        // in `rw_verify_area`; that check is `user_len`, not this one.)
         let start = i64::MAX as u64 - 4096;
         assert!(user_offset_end(start, 1 << 20).is_ok());
         assert!(user_offset_end(i64::MAX as u64, 1).is_ok());
