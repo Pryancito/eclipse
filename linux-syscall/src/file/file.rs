@@ -3059,18 +3059,10 @@ impl Syscall<'_> {
         times: UserInPtr<[linux_object::time::TimeVal; 2]>,
     ) -> SysResult {
         info!("utimes: pathname={:?}, times={:?}", pathname, times);
-        // The times come first, the path after: `do_futimesat` copies the two
-        // timevals in (EFAULT) and judges their microseconds (EINVAL) before
-        // `do_utimes` reads and walks the path, "because we would miss those
-        // invalid values truncated by the multiplication with 1000" if the
-        // check waited. A bad time on a missing path is EINVAL, not ENOENT.
-        //
-        // A null `times` means "now", exactly as in utimensat; a pair of
-        // timevals is a pair of explicit times, microseconds and all
-        // (`do_utimes` -> `utimes_common` with `ATTR_ATIME_SET`).
-        // `narrow_get_array_if_not_null` and not `times.read()`: a pair of
-        // `struct timeval` is 32 bytes here and 16 to a 32-bit caller, and
-        // the width is the calling process's to answer
+        // Times before path: `do_futimesat` copies (EFAULT) and judges
+        // (EINVAL) them before `do_utimes` walks it. Null is "now", as in
+        // utimensat; a pair is two explicit times (`ATTR_ATIME_SET`). Read
+        // at the caller's width: 32 bytes here, 16 to a 32-bit caller
         // (`compat_sys_utimes` -> `get_old_timeval32` twice).
         let times = crate::narrow::narrow_get_array_if_not_null(self.narrow_abi(), &times)?;
         let request = utimes_times(times, TimeSpec::now())?;

@@ -1029,12 +1029,10 @@ fn ruid_of_child(child: &Arc<Process>) -> u32 {
 /// [`wait_child_interest`], with the real uid of the child it found as the
 /// third member: what `waitid` puts in `si_uid`.
 ///
-/// `wait_task_zombie` / `wait_task_stopped` / `wait_task_continued` fill
-/// `infop->uid` from the task they found (`task_uid(p)`), so the uid has to
-/// come out of the wait together with the status. Looked up by pid after the
-/// wait, as `sys_waitid` did, a reaped child is no longer anybody's -- a dead
-/// process has left its job -- and the answer was always 0, root, for a child
-/// of any user (or, once the pid is reused, the uid of a stranger).
+/// `wait_task_zombie` and its siblings fill `infop->uid` from the task they
+/// found (`task_uid(p)`). Looked up by pid after the wait, as `sys_waitid`
+/// did, a reaped child has left its job and the answer was 0, root, for a
+/// child of any user (or, after pid reuse, a stranger's uid).
 pub async fn wait_child_reporting(
     proc: &Arc<Process>,
     pid: KoID,
@@ -5850,12 +5848,9 @@ pub async fn interruptible_on<F: Future>(thread: &Arc<Thread>, future: F) -> LxR
 /// moment it is sent (`sig_fatal`), which is what `fatal_signal_pending()`
 /// -- and so every `TASK_KILLABLE` wait -- sees.
 ///
-/// Both pending sets count. A process-directed signal is queued on the
-/// thread when the sender gets its lock, and on the process's
-/// `shared_pending` when it does not (`send_to_process`'s `try_lock_linux`);
-/// on Linux the same signal was a SIGKILL in every thread's own set either
-/// way, so a fatal one left on the shared set ended no killable wait here
-/// while it would have on Linux.
+/// Both pending sets count: `send_to_process` leaves a signal on the
+/// process's `shared_pending` when it cannot lock the thread, where on Linux
+/// it was a SIGKILL in every thread's own set either way.
 ///
 /// And not in init: `sig_task_ignored()` drops a `SIG_DFL` signal to a
 /// `SIGNAL_UNKILLABLE` task at send time, so it never becomes a kill there
