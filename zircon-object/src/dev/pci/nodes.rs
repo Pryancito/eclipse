@@ -433,11 +433,24 @@ impl SharedLegacyIrqHandler {
         }
         for dev in device_handler.iter() {
             let cfg = dev.config().unwrap();
-            let _command = cfg.read16(PciReg16::Command);
-            // let status = cfg.read16(PciReg16::Status);
-            // if (command & PCIE_CFG_COMMAND_INT_DISABLE) != 0 {
-            //     continue;
-            // }
+            // Only the card that is asserting the line is acted on. A shared
+            // INTx line says *that* somebody wants service, not who: PCI Local
+            // Bus Spec 3.0 §6.2.3, Status bit 3 ("Interrupt Status") is how a
+            // function says it is the one, and a function with Command bit 10
+            // (INT_DISABLE) set cannot be asserting INTx at all. Zircon's
+            // `SharedLegacyIrqHandler::Handler` (kernel/dev/pcie/pcie_irqs.cc)
+            // reads both and skips everybody else. With the check commented
+            // out, one card's interrupt ran every neighbour's handler and
+            // INT_DISABLEd every neighbour that had none yet -- so a driver
+            // that bound after the first interrupt on its line started out
+            // silenced, and a handler that acknowledges device state without
+            // reading its own cause register lost events.
+            let command = cfg.read16(PciReg16::Command);
+            let status = cfg.read16(PciReg16::Status);
+            if status & PCIE_CFG_STATUS_INT_STS == 0 || command & PCIE_CFG_COMMAND_INT_DISABLE != 0
+            {
+                continue;
+            }
             let inner = dev.inner.lock();
             // `first()` and not `handlers[0]`: the vector table can be empty
             // with the device still on the shared line -- `set_irq_mode` takes
@@ -1905,7 +1918,7 @@ const PCI_COMMAND_MEM_EN: u16 = 0x0002;
 const PCI_COMMAND_BUS_MASTER_EN: u16 = 0x0004;
 
 const PCIE_CFG_COMMAND_INT_DISABLE: u16 = 1 << 10;
-const _PCIE_CFG_STATUS_INT_SYS: u16 = 1 << 3;
+const PCIE_CFG_STATUS_INT_STS: u16 = 1 << 3;
 
 #[cfg(target_arch = "x86_64")]
 const PCIE_HAS_IO_ADDR_SPACE: bool = true;
@@ -3124,6 +3137,16 @@ mod legacy_irq_tests {
         command_of(dev) & PCIE_CFG_COMMAND_INT_DISABLE != 0
     }
 
+    /// Make the card the one asserting the line: Status bit 3, "Interrupt
+    /// Status" (PCI Local Bus Spec 3.0 §6.2.3).
+    fn interrupting(dev: &Arc<PcieDevice>) {
+        let cfg = dev.config().unwrap();
+        cfg.write16(
+            PciReg16::Status,
+            cfg.read16(PciReg16::Status) | PCIE_CFG_STATUS_INT_STS,
+        );
+    }
+
     // ---------- The rule on its own ----------
 
     /// A device nobody answered for is silenced but not re-masked; there is no
@@ -3209,6 +3232,7 @@ mod legacy_irq_tests {
         let mut space = ConfigSpace::new();
         let dev = a_card(&mut space);
         assert!(dev.inner.lock().irq.handlers.is_empty());
+        interrupting(&dev);
 
         a_shared_line(&[dev.clone()]).handle();
 
@@ -3230,6 +3254,7 @@ mod legacy_irq_tests {
             counter.fetch_add(1, Ordering::SeqCst);
             0
         })));
+        interrupting(&dev);
 
         let line = a_shared_line(&[dev.clone()]);
         line.handle();
@@ -3252,38 +3277,98 @@ mod legacy_irq_tests {
             counter.fetch_add(1, Ordering::SeqCst);
             PCIE_IRQRET_MASK
         })));
+        interrupting(&dev);
 
-        a_shared_line(&[dev.clone()]).handle();
+        let line = a_shared_line(&[dev.clone()]);
+        line.handle();
         assert_eq!(ran.load(Ordering::SeqCst), 1);
         assert!(
             dev.inner.lock().irq.handlers[0].get_masked(),
             "the vector was not put back under the mask it asked for"
         );
         assert!(silenced(&dev), "and the card goes quiet");
+
+        // Silenced, the card can no longer be the one asserting the line.
+        line.handle();
+        assert_eq!(
+            ran.load(Ordering::SeqCst),
+            1,
+            "a silenced card was called again"
+        );
     }
 
-    /// Every card on the line is looked at, not just the first.
+    /// Every card on the line is looked at, not just the first -- and only the
+    /// cards that are actually interrupting are acted on.
+    ///
+    /// PCI Local Bus Spec 3.0 §6.2.3, Status bit 3 ("Interrupt Status") is how
+    /// software finds the source on a shared INTx line, and Zircon's
+    /// `SharedLegacyIrqHandler::Handler` (kernel/dev/pcie/pcie_irqs.cc) only
+    /// calls, or disables, devices with `INT_STS` set and `INT_DISABLE` clear.
+    /// This test used to require that a neighbour which never raised anything
+    /// be silenced: on a real machine that is the NIC turning off the USB
+    /// controller's interrupts the first time it fires.
     #[test]
     fn every_card_on_the_line_gets_its_turn() {
         let mut one_space = ConfigSpace::new();
-        let mut other_space = ConfigSpace::new();
+        let mut quiet_space = ConfigSpace::new();
+        let mut orphan_space = ConfigSpace::new();
         let one = a_card_in_legacy_mode(&mut one_space, 1);
-        let other = a_card(&mut other_space);
+        let quiet = a_card_in_legacy_mode(&mut quiet_space, 1);
+        let orphan = a_card(&mut orphan_space);
         let ran = Arc::new(AtomicUsize::new(0));
+        let quiet_ran = Arc::new(AtomicUsize::new(0));
         let counter = ran.clone();
         one.inner.lock().irq.handlers[0].set_handler(Some(alloc::boxed::Box::new(move || {
             counter.fetch_add(1, Ordering::SeqCst);
             0
         })));
+        let counter = quiet_ran.clone();
+        quiet.inner.lock().irq.handlers[0].set_handler(Some(alloc::boxed::Box::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            PCIE_IRQRET_MASK
+        })));
+        interrupting(&one);
+        interrupting(&orphan);
 
-        a_shared_line(&[one.clone(), other.clone()]).handle();
+        a_shared_line(&[one.clone(), quiet.clone(), orphan.clone()]).handle();
 
         assert_eq!(ran.load(Ordering::SeqCst), 1);
         assert!(!silenced(&one));
-        assert!(
-            silenced(&other),
-            "the second card on the line was never looked at"
+        assert_eq!(
+            quiet_ran.load(Ordering::SeqCst),
+            0,
+            "a card whose Status shows no interrupt had its handler called"
         );
+        assert!(
+            !silenced(&quiet),
+            "a card that raised nothing was silenced by its neighbour's interrupt"
+        );
+        assert!(
+            silenced(&orphan),
+            "the third card on the line was never looked at"
+        );
+    }
+
+    /// A card whose INTx is already disabled cannot be the one asserting the
+    /// line (PCI 3.0 §6.2.2, Command bit 10), even if its Status still shows a
+    /// pending interrupt: it is skipped, its handler is not called.
+    #[test]
+    fn a_card_with_int_disable_set_is_skipped() {
+        let mut space = ConfigSpace::new();
+        let dev = a_card_in_legacy_mode(&mut space, 1);
+        let ran = Arc::new(AtomicUsize::new(0));
+        let counter = ran.clone();
+        dev.inner.lock().irq.handlers[0].set_handler(Some(alloc::boxed::Box::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            0
+        })));
+        interrupting(&dev);
+        let cfg = dev.config().unwrap();
+        cfg.write16(PciReg16::Command, PCIE_CFG_COMMAND_INT_DISABLE);
+
+        a_shared_line(&[dev.clone()]).handle();
+
+        assert_eq!(ran.load(Ordering::SeqCst), 0, "a disabled card was called");
     }
 
     // ---------- Masking one card's legacy vector ----------
