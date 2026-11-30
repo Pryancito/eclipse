@@ -1186,6 +1186,10 @@ impl Syscall<'_> {
     /// `unix_stream_sendmsg` does for a caller that may block: every byte, or
     /// the count that went in before the error, and `SIGPIPE` with a bare
     /// `EPIPE` unless the call opted out.
+    ///
+    /// `fds` (`SCM_RIGHTS`) go with the first part of `data` that is queued,
+    /// in the same call (`Socket::send_msg`); an attempt that queued nothing
+    /// leaves them here for the next one.
     async fn send_all(
         &self,
         file_like: &Arc<dyn FileLike>,
@@ -1193,12 +1197,13 @@ impl Syscall<'_> {
         endpoint: Option<Endpoint>,
         mode: SendMode,
         theirs: Option<UserInPtr<u8>>,
+        fds: &mut Vec<Arc<dyn FileLike>>,
     ) -> SysResult {
         use crate::file::{after_write_error, sigpipe_due, AfterWriteError};
         let socket = file_like.as_socket()?;
         let mut sent = 0usize;
         loop {
-            match socket.write(&data[sent..], endpoint.clone()) {
+            match socket.send_msg(&data[sent..], endpoint.clone(), fds) {
                 Ok(n) => {
                     sent += n;
                     if !mode.wait || n == 0 || sent >= data.len() {
@@ -1278,7 +1283,14 @@ impl Syscall<'_> {
         // never sent were delivered, silently truncating the stream.
         let mode = self.send_mode_for(&file_like, flags);
         let written = self
-            .send_all(&file_like, buf.as_slice(len)?, endpoint, mode, Some(buf))
+            .send_all(
+                &file_like,
+                buf.as_slice(len)?,
+                endpoint,
+                mode,
+                Some(buf),
+                &mut Vec::new(),
+            )
             .await?;
         Ok(written)
     }
@@ -1434,7 +1446,7 @@ impl Syscall<'_> {
         };
 
         // SCM_RIGHTS: resolve any attached fds before queueing the bytes.
-        let passed_fds = if scm_control_action(
+        let mut passed_fds = if scm_control_action(
             self.cmsg_layout(),
             hdr.msg_control.is_null(),
             hdr.msg_controllen,
@@ -1455,37 +1467,30 @@ impl Syscall<'_> {
             None
         };
 
-        let socket_fl = file_like.clone();
-        let socket = socket_fl.as_socket()?;
         // Return the actual queued byte count (a TCP short write can queue less
         // than `data.len()`); reporting the full length silently drops the tail.
-        // Queue the SCM_RIGHTS fds BEFORE the bytes so they are tagged with the
-        // byte offset of the FIRST byte of this message. Linux delivers a passed
-        // fd together with the recvmsg that returns the first accompanying data
-        // byte; queueing after the write tagged the fds at the message's END, so
-        // a peer that reads a header first and the body second (seatd/libseat)
-        // got "Bad file descriptor" — the fd was withheld until the whole
-        // message had been read.
-        let fds_queued = !passed_fds.is_empty();
-        if fds_queued {
-            // Do not swallow the error: on a non-unix socket SCM_RIGHTS must
-            // fail the whole `sendmsg` (`EINVAL`), not queue nothing and
-            // still send the bytes.
-            socket.send_fds(passed_fds)?;
-        }
+        //
+        // The SCM_RIGHTS fds go in WITH the bytes, in one call under the
+        // target's lock, tagged with the byte offset of the FIRST byte of this
+        // message: Linux builds one skb holding both (`scm_send` before
+        // `skb_queue_tail` in `unix_dgram_sendmsg` / `unix_stream_sendmsg`)
+        // and delivers a passed fd with the recvmsg that returns the first
+        // accompanying data byte (seatd/libseat read a header first and the
+        // body second). They used to be queued by a call of their own on the
+        // connected peer before the write, which sent them to the wrong socket
+        // when a datagram named another address, failed with `ENOTCONN` on an
+        // unconnected one (`sd_notify` FDSTORE), and let another sender's
+        // message land where they were tagged.
+        //
+        // A message that does not go in keeps its descriptors (`send_msg`
+        // takes them only with the first byte), and they are dropped with
+        // `passed_fds` when this returns, as the skb they rode on is freed on
+        // Linux: the caller's retry of the same `sendmsg` (the normal answer
+        // to EAGAIN) delivers them once. On a socket that is not unix,
+        // SCM_RIGHTS fails the whole `sendmsg` with `EINVAL`.
         let mode = self.send_mode_for(&file_like, flags);
-        let sent = self.send_all(&file_like, &data, endpoint, mode, None).await;
-        // A message that did not go in takes its descriptors with it, as the
-        // skb they rode on is freed on Linux. Leaving them queued meant the
-        // caller's retry of the same `sendmsg` (the normal answer to EAGAIN
-        // on a non-blocking socket) delivered every fd twice, and the peer
-        // paired the duplicates with the next messages' requests.
-        if fds_queued && sent.is_err() {
-            if let Some(unix) = file_like.downcast_ref::<UnixSocketState>() {
-                unix.retract_fds();
-            }
-        }
-        sent
+        self.send_all(&file_like, &data, endpoint, mode, None, &mut passed_fds)
+            .await
     }
 
     /// receive messages from a socket

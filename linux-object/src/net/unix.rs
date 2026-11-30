@@ -376,24 +376,213 @@ impl UnixSocketState {
         }
     }
 
-    /// Take back the descriptors `send_fds` queued for a message that then
-    /// did not go in at all (`EAGAIN` on a non-blocking socket, `EPIPE`).
+    /// Queue one message, and the `SCM_RIGHTS` descriptors in `fds` with it,
+    /// on the socket it is addressed to: `sendto_endpoint` for a datagram
+    /// that names one, the connected peer otherwise.
     ///
-    /// The batch is the peer's last one and still sits at the byte offset
-    /// the failed message would have started at, which `write` did not
-    /// advance. A batch that a later message already rides on is left alone.
-    pub fn retract_fds(&self) {
-        let peer = self.inner.lock().live_peer();
-        if let Some(peer) = peer {
-            let mut pi = peer.lock();
-            if pi
-                .pending_fds
-                .back()
-                .is_some_and(|(offset, _, _)| *offset == pi.total_written)
-            {
-                pi.pending_fds.pop_back();
+    /// The descriptors go in under the SAME lock of the target as the bytes,
+    /// tagged with the offset of the message's first byte, as
+    /// `unix_dgram_sendmsg` / `unix_stream_sendmsg` put the fds on the skb
+    /// (`scm_send` -> `unix_scm_to_skb`) that carries the bytes. They used to
+    /// be queued by a separate call, on the connected peer only, before the
+    /// write: a socket with no peer sending by address got `ENOTCONN`, a
+    /// connected one sending elsewhere handed the fds to its peer, and with
+    /// several senders to one receiver another sender's message could slip
+    /// in at the tagged offset and carry them off. `SCM_CREDENTIALS` was
+    /// already stamped here, under this lock.
+    ///
+    /// `fds` is taken only once nothing can fail any more and the first byte
+    /// is going in; on any error (`EAGAIN`, `EMSGSIZE`, `EPIPE`, ...) it is
+    /// still the caller's, so `send_all`'s blocking retry sends it once. On a
+    /// stream the rest of a split message goes in with an empty `fds`: the
+    /// descriptors arrive with the first byte.
+    fn write_inner(
+        &self,
+        data: &[u8],
+        sendto_endpoint: Option<Endpoint>,
+        fds: &mut Vec<Arc<dyn FileLike>>,
+    ) -> SysResult {
+        // Counted and charged before any lock: past the sender's
+        // `RLIMIT_NOFILE` in flight is ETOOMANYREFS, as in Linux, and over
+        // its kernel memory quota ENOMEM. Dropped (uncharged) on any error.
+        let inflight = if fds.is_empty() {
+            None
+        } else {
+            Some(crate::kmem::InFlight::try_new(fds.len())?)
+        };
+        // Resolve the peer and release our own lock BEFORE taking the peer's, so
+        // two connected ends writing concurrently can't deadlock: holding
+        // self→peer here while the peer's `write` holds peer→self is a classic
+        // AB-BA lock cycle. Because `lock::Mutex` is an IRQ-disabling spinlock,
+        // that cycle hangs the whole machine — which is exactly what happened
+        // when a Wayland client (alacritty) and the compositor (labwc) flooded
+        // their socket bidirectionally. Mirrors `peer_pid`.
+        let (own_peer, message, sock_type, connected, own_name) = {
+            let inner = self.inner.lock();
+            if inner.write_closed {
+                return Err(LxError::EPIPE);
+            }
+            let message = matches!(
+                inner.sock_type,
+                SocketType::SOCK_SEQPACKET | SocketType::SOCK_DGRAM
+            );
+            // Only a datagram's receiver keeps who sent each message.
+            let own_name = (inner.sock_type == SocketType::SOCK_DGRAM).then(|| inner.path.clone());
+            // Upgraded under our lock, as before: no `Weak` clone per write.
+            (
+                inner.peer.as_ref().map(|w| w.upgrade()),
+                message,
+                inner.sock_type,
+                inner.connected,
+                own_name,
+            )
+        };
+        // Where the bytes go. A datagram sent with an address goes there,
+        // connected or not (`unix_dgram_sendmsg`); a stream refuses an
+        // address (`unix_stream_sendmsg`: `EISCONN` connected, `EOPNOTSUPP`
+        // not); a seqpacket ignores it (`unix_seqpacket_sendmsg` clears
+        // `msg_namelen`). The target is looked up with our lock released:
+        // its lock nests under none of ours.
+        let by_address = match (sock_type, sendto_endpoint) {
+            (SocketType::SOCK_DGRAM, Some(Endpoint::Unix(path))) => {
+                Some(Self::resolve_dgram(&path, &self.inner)?.inner.clone())
+            }
+            (SocketType::SOCK_DGRAM, Some(_)) => return Err(LxError::EINVAL),
+            (SocketType::SOCK_STREAM, Some(_)) => {
+                return Err(if connected {
+                    LxError::EISCONN
+                } else {
+                    LxError::EOPNOTSUPP
+                });
+            }
+            _ => None,
+        };
+        let peer = match by_address {
+            Some(target) => target,
+            None => match own_peer {
+                None => return Err(LxError::ENOTCONN),
+                // A datagram whose connected destination went away is
+                // `ECONNREFUSED` on Linux; a stream's is `EPIPE`.
+                Some(peer) => peer.ok_or(if sock_type == SocketType::SOCK_DGRAM {
+                    LxError::ECONNREFUSED
+                } else {
+                    LxError::EPIPE
+                })?,
+            },
+        };
+        let mut pi = peer.lock();
+        if pi.read_closed {
+            return Err(LxError::EPIPE);
+        }
+        // A full datagram target remembers us so that its drain can wake
+        // us: nothing else points from it back at a sender by address.
+        let full = |pi: &mut UnixInner| {
+            if sock_type == SocketType::SOCK_DGRAM {
+                let me = Arc::downgrade(&self.inner);
+                if pi.room_waiters.len() < ROOM_WAITERS_MAX
+                    && !pi.room_waiters.iter().any(|w| w.ptr_eq(&me))
+                {
+                    pi.room_waiters.push(me);
+                }
+            }
+        };
+        // Bound the peer's inbound buffer so a peer that never reads cannot grow
+        // it without limit and exhaust the fixed kernel heap (a local DoS). Write
+        // only what fits and return that count (correct stream semantics — the
+        // syscall layer already loops on short writes); return EAGAIN when the
+        // buffer is completely full. This method is synchronous and never blocked
+        // before, so no blocking behavior is lost.
+        let space = pi.send_space();
+        if space == 0 {
+            full(&mut pi);
+            drop(pi);
+            self.wait_for_room(&peer, 1);
+            return Err(LxError::EAGAIN);
+        }
+        // A message goes in whole or not at all: a short write would split
+        // one record into two. Too big for the queue ever is `EMSGSIZE`;
+        // too big for the room left now is `EAGAIN`, which `sendmsg` waits on
+        // for a blocking caller.
+        if message && data.len() > space {
+            if data.len() > UNIX_STREAM_BUF_MAX {
+                return Err(LxError::EMSGSIZE);
+            }
+            full(&mut pi);
+            drop(pi);
+            self.wait_for_room(&peer, data.len());
+            return Err(LxError::EAGAIN);
+        }
+        let n = data.len().min(space);
+        // The slot for the descriptors is reserved before the bytes are
+        // charged, so that once they are, nothing between here and the
+        // append can fail and leave one queued without the other.
+        if inflight.is_some() {
+            pi.pending_fds.try_reserve(1).map_err(|_| LxError::ENOMEM)?;
+        }
+        // Charged to the writer before anything is queued or stamped: over
+        // its kernel memory quota, or into the heap's reserve, the send is
+        // `ENOMEM` with nothing sent (`crate::kmem`).
+        pi.charges.charge(n)?;
+        let n_offset = pi.total_written;
+        // Tag the batch with the offset of the message's FIRST byte: the
+        // peer receives the fds on the recvmsg that reads past it (see
+        // `recv_fds`), as Linux hands a passed fd over with the first data
+        // byte. Taken here, under the lock the bytes go in under, so no other
+        // sender's message can be appended at this offset in between.
+        if let Some(inflight) = inflight {
+            pi.pending_fds
+                .push_back((n_offset, core::mem::take(fds), inflight));
+        }
+        // Stamp the writer's credentials onto this message before its bytes go
+        // in, so `total_written` is still the index of its FIRST byte -- the
+        // same tagging the descriptors use, and the same gate (`offset <
+        // total_read`) delivers both. Nothing is stamped when the kernel
+        // itself is writing: there is no process to name.
+        //
+        // A reader using plain `read` never drains these records, so retire the
+        // ones whose bytes it has already consumed once the queue grows past a
+        // handful: such a record can no longer be reported to anyone, and
+        // `last_creds` keeps the most recent of them as the fallback answer.
+        // Without this, writers alternating on a socket nobody calls `recvmsg`
+        // on would grow the queue without bound.
+        while pi.pending_creds.len() > PENDING_CREDS_SOFT_MAX {
+            match pi.pending_creds.front() {
+                Some((offset, _)) if *offset < pi.total_read => {
+                    let (_, rec) = pi.pending_creds.pop_front().unwrap();
+                    pi.last_creds = Some(rec);
+                }
+                _ => break,
             }
         }
+        if let Some((pid, uid, gid)) = crate::process::current_ucred() {
+            let mut rec = [0u8; 12];
+            for (i, w) in [pid as u32, uid, gid].iter().enumerate() {
+                rec[i * 4..i * 4 + 4].copy_from_slice(&w.to_ne_bytes());
+            }
+            if pi.pending_creds.back().map(|(_, c)| *c) != Some(rec) {
+                pi.pending_creds.push_back((n_offset, rec));
+            }
+        }
+        // `extend(&slice)` takes VecDeque's Copy-slice specialization (a pair
+        // of memcpys) instead of the element-wise TrustedLen loop.
+        if let Some(name) = own_name {
+            if n > 0
+                && pi
+                    .dgram_sources
+                    .back()
+                    .is_none_or(|(_, last)| *last != name)
+            {
+                pi.dgram_sources.push_back((n_offset, name));
+            }
+        }
+        pi.buffer.extend(&data[..n]);
+        pi.total_written += n;
+        if message && n > 0 {
+            let end = pi.total_written;
+            pi.records.push_back(end);
+        }
+        pi.eventbus.set(Event::READABLE);
+        Ok(n)
     }
 
     /// Return true if this socket has been marked as listening.
@@ -1064,164 +1253,18 @@ impl Socket for UnixSocketState {
     }
 
     fn write(&self, data: &[u8], sendto_endpoint: Option<Endpoint>) -> SysResult {
-        // Resolve the peer and release our own lock BEFORE taking the peer's, so
-        // two connected ends writing concurrently can't deadlock: holding
-        // self→peer here while the peer's `write` holds peer→self is a classic
-        // AB-BA lock cycle. Because `lock::Mutex` is an IRQ-disabling spinlock,
-        // that cycle hangs the whole machine — which is exactly what happened
-        // when a Wayland client (alacritty) and the compositor (labwc) flooded
-        // their socket bidirectionally. Mirrors `peer_pid`/`send_fds`.
-        let (own_peer, message, sock_type, connected, own_name) = {
-            let inner = self.inner.lock();
-            if inner.write_closed {
-                return Err(LxError::EPIPE);
-            }
-            let message = matches!(
-                inner.sock_type,
-                SocketType::SOCK_SEQPACKET | SocketType::SOCK_DGRAM
-            );
-            // Only a datagram's receiver keeps who sent each message.
-            let own_name = (inner.sock_type == SocketType::SOCK_DGRAM).then(|| inner.path.clone());
-            // Upgraded under our lock, as before: no `Weak` clone per write.
-            (
-                inner.peer.as_ref().map(|w| w.upgrade()),
-                message,
-                inner.sock_type,
-                inner.connected,
-                own_name,
-            )
-        };
-        // Where the bytes go. A datagram sent with an address goes there,
-        // connected or not (`unix_dgram_sendmsg`); a stream refuses an
-        // address (`unix_stream_sendmsg`: `EISCONN` connected, `EOPNOTSUPP`
-        // not); a seqpacket ignores it (`unix_seqpacket_sendmsg` clears
-        // `msg_namelen`). The target is looked up with our lock released:
-        // its lock nests under none of ours.
-        let by_address = match (sock_type, sendto_endpoint) {
-            (SocketType::SOCK_DGRAM, Some(Endpoint::Unix(path))) => {
-                Some(Self::resolve_dgram(&path, &self.inner)?.inner.clone())
-            }
-            (SocketType::SOCK_DGRAM, Some(_)) => return Err(LxError::EINVAL),
-            (SocketType::SOCK_STREAM, Some(_)) => {
-                return Err(if connected {
-                    LxError::EISCONN
-                } else {
-                    LxError::EOPNOTSUPP
-                });
-            }
-            _ => None,
-        };
-        let peer = match by_address {
-            Some(target) => target,
-            None => match own_peer {
-                None => return Err(LxError::ENOTCONN),
-                // A datagram whose connected destination went away is
-                // `ECONNREFUSED` on Linux; a stream's is `EPIPE`.
-                Some(peer) => peer.ok_or(if sock_type == SocketType::SOCK_DGRAM {
-                    LxError::ECONNREFUSED
-                } else {
-                    LxError::EPIPE
-                })?,
-            },
-        };
-        let mut pi = peer.lock();
-        if pi.read_closed {
-            return Err(LxError::EPIPE);
-        }
-        // A full datagram target remembers us so that its drain can wake
-        // us: nothing else points from it back at a sender by address.
-        let full = |pi: &mut UnixInner| {
-            if sock_type == SocketType::SOCK_DGRAM {
-                let me = Arc::downgrade(&self.inner);
-                if pi.room_waiters.len() < ROOM_WAITERS_MAX
-                    && !pi.room_waiters.iter().any(|w| w.ptr_eq(&me))
-                {
-                    pi.room_waiters.push(me);
-                }
-            }
-        };
-        // Bound the peer's inbound buffer so a peer that never reads cannot grow
-        // it without limit and exhaust the fixed kernel heap (a local DoS). Write
-        // only what fits and return that count (correct stream semantics — the
-        // syscall layer already loops on short writes); return EAGAIN when the
-        // buffer is completely full. This method is synchronous and never blocked
-        // before, so no blocking behavior is lost.
-        let space = pi.send_space();
-        if space == 0 {
-            full(&mut pi);
-            drop(pi);
-            self.wait_for_room(&peer, 1);
-            return Err(LxError::EAGAIN);
-        }
-        // A message goes in whole or not at all: a short write would split
-        // one record into two. Too big for the queue ever is `EMSGSIZE`;
-        // too big for the room left now is `EAGAIN`, which `sendmsg` waits on
-        // for a blocking caller.
-        if message && data.len() > space {
-            if data.len() > UNIX_STREAM_BUF_MAX {
-                return Err(LxError::EMSGSIZE);
-            }
-            full(&mut pi);
-            drop(pi);
-            self.wait_for_room(&peer, data.len());
-            return Err(LxError::EAGAIN);
-        }
-        let n = data.len().min(space);
-        // Charged to the writer before anything is queued or stamped: over
-        // its kernel memory quota, or into the heap's reserve, the send is
-        // `ENOMEM` with nothing sent (`crate::kmem`).
-        pi.charges.charge(n)?;
-        let n_offset = pi.total_written;
-        // Stamp the writer's credentials onto this message before its bytes go
-        // in, so `total_written` is still the index of its FIRST byte -- the
-        // same tagging `send_fds` uses, and the same gate (`offset <
-        // total_read`) delivers both. Nothing is stamped when the kernel
-        // itself is writing: there is no process to name.
-        //
-        // A reader using plain `read` never drains these records, so retire the
-        // ones whose bytes it has already consumed once the queue grows past a
-        // handful: such a record can no longer be reported to anyone, and
-        // `last_creds` keeps the most recent of them as the fallback answer.
-        // Without this, writers alternating on a socket nobody calls `recvmsg`
-        // on would grow the queue without bound.
-        while pi.pending_creds.len() > PENDING_CREDS_SOFT_MAX {
-            match pi.pending_creds.front() {
-                Some((offset, _)) if *offset < pi.total_read => {
-                    let (_, rec) = pi.pending_creds.pop_front().unwrap();
-                    pi.last_creds = Some(rec);
-                }
-                _ => break,
-            }
-        }
-        if let Some((pid, uid, gid)) = crate::process::current_ucred() {
-            let mut rec = [0u8; 12];
-            for (i, w) in [pid as u32, uid, gid].iter().enumerate() {
-                rec[i * 4..i * 4 + 4].copy_from_slice(&w.to_ne_bytes());
-            }
-            if pi.pending_creds.back().map(|(_, c)| *c) != Some(rec) {
-                pi.pending_creds.push_back((n_offset, rec));
-            }
-        }
-        // `extend(&slice)` takes VecDeque's Copy-slice specialization (a pair
-        // of memcpys) instead of the element-wise TrustedLen loop.
-        if let Some(name) = own_name {
-            if n > 0
-                && pi
-                    .dgram_sources
-                    .back()
-                    .is_none_or(|(_, last)| *last != name)
-            {
-                pi.dgram_sources.push_back((n_offset, name));
-            }
-        }
-        pi.buffer.extend(&data[..n]);
-        pi.total_written += n;
-        if message && n > 0 {
-            let end = pi.total_written;
-            pi.records.push_back(end);
-        }
-        pi.eventbus.set(Event::READABLE);
-        Ok(n)
+        // No descriptors: an empty `Vec` allocates nothing, so the plain
+        // read/write path every Wayland message takes costs what it did.
+        self.write_inner(data, sendto_endpoint, &mut Vec::new())
+    }
+
+    fn send_msg(
+        &self,
+        data: &[u8],
+        to: Option<Endpoint>,
+        fds: &mut Vec<Arc<dyn FileLike>>,
+    ) -> SysResult {
+        self.write_inner(data, to, fds)
     }
 
     // -----------------------------------------------------------------------
@@ -1504,38 +1547,6 @@ impl Socket for UnixSocketState {
     fn set_passcred(&self, on: bool) -> SysResult {
         self.inner.lock().passcred = on;
         Ok(0)
-    }
-
-    fn send_fds(&self, fds: Vec<Arc<dyn FileLike>>) -> SysResult {
-        if fds.is_empty() {
-            return Ok(0);
-        }
-        // Counted and charged before anything is queued: past the sender's
-        // `RLIMIT_NOFILE` in flight is ETOOMANYREFS, as in Linux, and over
-        // its kernel memory quota ENOMEM.
-        let inflight = crate::kmem::InFlight::try_new(fds.len())?;
-        // Append to the *peer's* queue, mirroring how `write` appends bytes to
-        // the peer's buffer.
-        let peer = {
-            let inner = self.inner.lock();
-            inner.peer.as_ref().and_then(|w| w.upgrade())
-        };
-        match peer {
-            Some(peer) => {
-                let mut pi = peer.lock();
-                // Tag the batch with the byte offset of the FIRST byte of the
-                // accompanying message. `sendmsg` now queues the fds BEFORE it
-                // appends this message's bytes, so `total_written` here is the
-                // index of that first byte. The peer receives the fds on the
-                // recvmsg that reads past this offset (see `recv_fds`), matching
-                // Linux, where a passed fd arrives with the first data byte.
-                let offset = pi.total_written;
-                pi.pending_fds.try_reserve(1).map_err(|_| LxError::ENOMEM)?;
-                pi.pending_fds.push_back((offset, fds, inflight));
-                Ok(0)
-            }
-            None => Err(LxError::ENOTCONN),
-        }
     }
 
     fn recv_fds(&self, max: usize) -> Vec<Arc<dyn FileLike>> {
@@ -2392,10 +2403,10 @@ mod fd_passing_tests {
         core::ptr::eq(Arc::as_ptr(x) as *const u8, Arc::as_ptr(y) as *const u8)
     }
 
-    /// Attach `fds` to the next message and send `bytes` with it.
-    fn send_with(from: &Arc<UnixSocketState>, fds: Vec<Arc<dyn FileLike>>, bytes: &[u8]) {
-        Socket::send_fds(&**from, fds).expect("send_fds");
-        Socket::write(&**from, bytes, None).expect("write");
+    /// Send `bytes` with `fds` attached.
+    fn send_with(from: &Arc<UnixSocketState>, mut fds: Vec<Arc<dyn FileLike>>, bytes: &[u8]) {
+        Socket::send_msg(&**from, bytes, None, &mut fds).expect("send_msg");
+        assert!(fds.is_empty());
     }
 
     /// Read `n` bytes on `at`.
@@ -2514,18 +2525,12 @@ mod fd_passing_tests {
         // Not a panic and not a silent success: the caller has to learn that
         // the file did not go anywhere.
         let lone = UnixSocketState::new();
+        let mut fds = vec![a_file()];
         assert!(matches!(
-            Socket::send_fds(&*lone, vec![a_file()]),
+            Socket::send_msg(&*lone, b"x", None, &mut fds),
             Err(LxError::ENOTCONN)
         ));
-    }
-
-    #[test]
-    fn passing_no_descriptors_is_a_no_op_even_without_a_peer() {
-        // `sendmsg` with a control buffer that holds no SCM_RIGHTS must not
-        // start failing because of it.
-        let lone = UnixSocketState::new();
-        assert!(Socket::send_fds(&*lone, Vec::new()).is_ok());
+        assert_eq!(fds.len(), 1, "still the caller's");
     }
 
     #[test]
@@ -2793,23 +2798,6 @@ mod write_room_tests {
         }
         assert_eq!(writer.await, total);
         assert_eq!(got, total);
-    }
-
-    #[test]
-    fn retracting_takes_back_the_batch_no_message_rode_on_and_only_that_one() {
-        let (a, b) = pair();
-        let file: Arc<dyn FileLike> = UnixSocketState::new();
-        Socket::send_fds(&*a, vec![file.clone()]).unwrap();
-        assert_eq!(b.inner.lock().pending_fds.len(), 1);
-        // The message failed outright: the fds go with it.
-        a.retract_fds();
-        assert_eq!(b.inner.lock().pending_fds.len(), 0);
-
-        // A batch whose message did go in is not ours to take back.
-        Socket::send_fds(&*a, vec![file]).unwrap();
-        Socket::write(&*a, b"hola", None).unwrap();
-        a.retract_fds();
-        assert_eq!(b.inner.lock().pending_fds.len(), 1);
     }
 }
 
@@ -3466,3 +3454,6 @@ mod dgram_address_tests {
 
 #[cfg(test)]
 mod sockopt_tests;
+
+#[cfg(test)]
+mod scm_dgram_tests;
