@@ -359,13 +359,14 @@ fn dup2_of_a_descriptor_onto_itself_changes_nothing_and_dup3_refuses_it() {
 }
 
 #[test]
-fn the_target_of_dup2_is_judged_as_the_whole_register() {
-    // `ksys_dup3` answers EBADF to a target at or past `RLIMIT_NOFILE`
-    // before it looks at anything else, and the check has to see the whole
-    // word: narrowing to an `int` first turned `1 << 32 | 1` into
-    // descriptor 1 -- which a shell has its stdout on -- and `-1` into a
-    // table entry at -1. Descriptor 1 is given something recognisable here
-    // so that a fold onto it is visible and not just EBADF.
+fn the_target_of_dup2_is_the_low_32_bits_of_its_register() {
+    // `SYSCALL_DEFINE2(dup2, unsigned int, oldfd, unsigned int, newfd)`, and
+    // `dup3`'s newfd is an `unsigned int` too: the `__se_sys` wrapper
+    // truncates the register, so `1 << 32 | 1` IS descriptor 1 and Linux
+    // dups onto it, and `ksys_dup3` only ever sees the truncated value.
+    // `-1` is 0xffffffff, past `RLIMIT_NOFILE`, so EBADF, and never a table
+    // entry at -1. (This test used to call the fold onto 1 a bug and want
+    // EBADF, which is not what Linux does.)
     let proc = a_process(47_384, "dup2-register", "dup2_register");
     on_a_thread(&proc, move |sys| {
         Box::pin(async move {
@@ -374,21 +375,31 @@ fn the_target_of_dup2_is_judged_as_the_whole_register() {
             let source = sys.sys_eventfd2(9, 0).unwrap();
 
             assert_eq!(
-                sys.sys_dup2(FileDesc::from(source), PAST_THE_REGISTER),
-                Err(LxError::EBADF)
-            );
-            assert_eq!(
                 sys.sys_dup2(FileDesc::from(source), MINUS_ONE),
                 Err(LxError::EBADF)
             );
+            assert_eq!(read_a_count(sys, 1).await, Ok(5), "fd 1 is the marker");
             assert_eq!(
-                sys.sys_dup3(FileDesc::from(source), PAST_THE_REGISTER, 0),
-                Err(LxError::EBADF)
+                sys.sys_dup2(FileDesc::from(source), PAST_THE_REGISTER),
+                Ok(1),
+                "the high half of the register was read as part of newfd"
             );
             assert_eq!(
                 read_a_count(sys, 1).await,
-                Ok(5),
-                "a target past 32 bits folded onto descriptor 1 and clobbered it"
+                Ok(9),
+                "fd 1 does not name the source after the dup2"
+            );
+            // dup3 the same way, and its `oldfd == newfd` EINVAL is asked of
+            // the truncated number too.
+            assert_eq!(sys.sys_dup2(FileDesc::from(marker), 1), Ok(1));
+            assert_eq!(
+                sys.sys_dup3(FileDesc::from(1usize), PAST_THE_REGISTER, 0),
+                Err(LxError::EINVAL),
+                "dup3 onto itself through the high half"
+            );
+            assert_eq!(
+                sys.sys_dup3(FileDesc::from(source), PAST_THE_REGISTER, 0),
+                Ok(1)
             );
         })
     });
