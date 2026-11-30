@@ -269,6 +269,23 @@ impl UnixInner {
         self.peer_closed || self.peer.as_ref().is_none_or(|w| w.strong_count() == 0)
     }
 
+    /// Take down `READABLE` and `CLOSED` when nothing backs them any more:
+    /// no bytes, no connection to accept, no shut read side and no lost
+    /// peer. The bus is latched and a subscription fires at once on a set
+    /// bit, so a stale bit turns every wait on it (a blocked `read`, a
+    /// `poll`) into a loop that never sleeps. They go stale when a datagram
+    /// socket forgets the peer whose `Drop` set them (`disconnect`, a new
+    /// `connect`), which resets `peer_closed` but not the bus.
+    fn clear_stale_readable(&mut self) {
+        if self.buffer.is_empty()
+            && self.accept_queue.is_empty()
+            && !self.read_closed
+            && !self.peer_gone()
+        {
+            self.eventbus.clear(Event::READABLE | Event::CLOSED);
+        }
+    }
+
     /// Whether `peer` points at `me`.
     fn peer_is(&self, me: &Arc<Mutex<UnixInner>>) -> bool {
         self.peer
@@ -581,7 +598,15 @@ impl UnixSocketState {
             let end = pi.total_written;
             pi.records.push_back(end);
         }
-        pi.eventbus.set(Event::READABLE);
+        // Only bytes make the peer readable. A zero-length send queues no
+        // record here (Linux would deliver an empty datagram; this queue
+        // has no way to hold one), so READABLE for it was a promise the
+        // read could not keep: the blocked reader found the buffer empty,
+        // parked on a bus that already said READABLE, woke at once, and
+        // went round that loop for ever without looking for a signal.
+        if n > 0 {
+            pi.eventbus.set(Event::READABLE);
+        }
         Ok(n)
     }
 
@@ -731,6 +756,8 @@ impl UnixSocketState {
         inner.peer = Some(Arc::downgrade(&target.inner));
         inner.peer_closed = false;
         inner.connected = true;
+        // The old peer's `Drop` may have left READABLE|CLOSED on the bus.
+        inner.clear_stale_readable();
         Ok(())
     }
 
@@ -1026,6 +1053,11 @@ impl Future for UnixPollWait<'_> {
                     inner.eventbus.unsubscribe(id);
                 }
             } else {
+                // Not readable: a READABLE/CLOSED left on the bus is stale,
+                // and the subscription below would fire on it at once.
+                if !readable {
+                    inner.clear_stale_readable();
+                }
                 // Not `sub_id.is_none()`: one-shot callback; see `EventBusFuture`.
                 // Without this a drained peer leaves poll/epoll Pending forever.
                 let live = this
@@ -1210,6 +1242,9 @@ impl Socket for UnixSocketState {
                 return (Err(LxError::EAGAIN), Endpoint::Unix(String::new()));
             }
             let until = until.of(&inner.patience.receive);
+            // Nothing to read and no EOF: a READABLE or CLOSED still on the
+            // bus is stale and would end the wait below at once, every time.
+            inner.clear_stale_readable();
 
             drop(inner);
             // Park on the eventbus until a peer write / shutdown / close flips
@@ -1302,6 +1337,8 @@ impl Socket for UnixSocketState {
         inner.peer = None;
         inner.peer_closed = false;
         inner.connected = false;
+        // As in `connect_dgram`: the EOF the old peer announced is gone.
+        inner.clear_stale_readable();
         Ok(0)
     }
 
@@ -3240,6 +3277,80 @@ mod signal_wake_tests {
         assert!(test_interrupt::parked_wait().is_some());
         drop(wait);
         assert_eq!(test_interrupt::parked_wait(), None);
+    }
+
+    /// A zero-length send queues no byte, so it must not say READABLE: a
+    /// blocked reader woke on it, found nothing, parked on a bus still
+    /// saying READABLE and went round for ever, deaf to signals.
+    #[test]
+    fn a_zero_length_send_leaves_a_blocked_reader_parked() {
+        let _restore = Restore;
+        test_interrupt::clear();
+        for ty in [
+            SocketType::SOCK_STREAM,
+            SocketType::SOCK_SEQPACKET,
+            SocketType::SOCK_DGRAM,
+        ] {
+            let (a, b) = (UnixSocketState::new(), UnixSocketState::new());
+            a.set_socket_type(ty);
+            b.set_socket_type(ty);
+            UnixSocketState::connect_pair(&a, &b);
+            assert_eq!(Socket::write(&*a, b"", None), Ok(0));
+            let (_count, waker) = counting_waker();
+            let mut cx = Context::from_waker(&waker);
+            let mut wait = read_wait(&b);
+            assert!(
+                matches!(Pin::new(&mut wait).poll(&mut cx), Poll::Pending),
+                "{:?}: an empty send woke the reader",
+                ty
+            );
+            let mut poll_in = UnixPollWait {
+                sock: &b,
+                events: PollEvents::IN,
+                sub_id: None,
+                until: None,
+                timer: None,
+            };
+            assert!(Pin::new(&mut poll_in).poll(&mut cx).is_pending());
+        }
+    }
+
+    /// The `READABLE | CLOSED` an old datagram peer's `Drop` left behind
+    /// goes with that peer when the socket disconnects or connects
+    /// elsewhere; it used to stay, and every read after spun on it.
+    #[test]
+    fn forgetting_a_datagram_peer_forgets_its_eof() {
+        let _restore = Restore;
+        test_interrupt::clear();
+        let bound = |path: &str| {
+            let s = UnixSocketState::new();
+            s.set_socket_type(SocketType::SOCK_DGRAM);
+            Socket::bind(&*s, Endpoint::Unix(path.into())).unwrap();
+            UnixSocketState::register(path.into(), s.clone()).unwrap();
+            s
+        };
+        let (_count, waker) = counting_waker();
+        let mut cx = Context::from_waker(&waker);
+        for reconnect in [false, true] {
+            let name = |x: &str| alloc::format!("/run/stale-{}{}", x, reconnect as u8);
+            let (a, b, c) = (bound(&name("a")), bound(&name("b")), bound(&name("c")));
+            a.connect_dgram(&b.bound_path()).unwrap();
+            b.connect_dgram(&a.bound_path()).unwrap();
+            drop(a);
+            assert!(b.inner.lock().eventbus.events().contains(Event::CLOSED));
+            if reconnect {
+                b.connect_dgram(&c.bound_path()).unwrap();
+            } else {
+                Socket::disconnect(&*b).unwrap();
+            }
+            let mut wait = read_wait(&b);
+            assert!(
+                matches!(Pin::new(&mut wait).poll(&mut cx), Poll::Pending),
+                "reconnect={}: the gone peer's EOF stayed on the bus",
+                reconnect
+            );
+            drop(c);
+        }
     }
 
     /// A context that takes no waker (a kernel task, a second wait of the
