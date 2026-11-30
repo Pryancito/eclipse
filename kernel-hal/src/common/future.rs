@@ -1,8 +1,9 @@
 use alloc::{boxed::Box, sync::Arc};
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll};
 use core::time::Duration;
 use core::{future::Future, pin::Pin};
-use zcore_drivers::scheme::DisplayScheme;
+use zcore_drivers::scheme::{DisplayScheme, UartScheme};
 
 use crate::timer;
 use crate::timer_waker::{self, TimerWakerSlot};
@@ -222,11 +223,52 @@ impl Future for SleepFuture {
 pub(super) struct SerialReadFuture<'a> {
     buf: &'a mut [u8],
     sub_id: Option<u64>,
+    /// True while the handler behind `sub_id` can still wake this reader:
+    /// cleared by the handler as it fires and by its drop. See [`Armed`].
+    armed: Arc<AtomicBool>,
 }
 
 impl<'a> SerialReadFuture<'a> {
     pub fn new(buf: &'a mut [u8]) -> Self {
-        Self { buf, sub_id: None }
+        Self {
+            buf,
+            sub_id: None,
+            armed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Up to `buf.len()` bytes the uart already holds.
+    fn take_bytes(buf: &mut [u8], uart: &Arc<dyn UartScheme>) -> usize {
+        let mut n = 0;
+        for slot in buf.iter_mut() {
+            if let Some(c) = uart.try_recv().unwrap_or(None) {
+                *slot = c;
+                n += 1;
+            } else {
+                break;
+            }
+        }
+        n
+    }
+}
+
+/// Moved into the subscription's handler, so the reader learns when that
+/// handler can no longer wake it.
+///
+/// The subscription is one-shot, and the driver's `EventListener` lets go of
+/// a one-shot handler in two ways: `trigger` drops it after its one call, and
+/// `subscribe` drops the oldest one, unrun, once it holds `MAX_ONCE_HANDLERS`.
+/// The reader used to keep the id and never subscribe again, so a wake that
+/// found no byte (another reader took it, or the interrupt was not for RX), or
+/// an eviction, left it parked with nothing to wake it: `zx_debug_read` hung
+/// on the serial console. The flag is cleared by the handler itself before it
+/// wakes, so a reader polled at once on another CPU already sees it spent, and
+/// by the drop for the eviction, which never calls it.
+struct Armed(Arc<AtomicBool>);
+
+impl Drop for Armed {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -258,25 +300,40 @@ impl Future for SerialReadFuture<'_> {
         } else {
             return Poll::Pending;
         };
-        let buf = &mut this.buf;
-        let mut n = 0;
-        for i in 0..buf.len() {
-            if let Some(c) = uart.try_recv().unwrap_or(None) {
-                buf[i] = c;
-                n += 1;
-            } else {
-                break;
+        let mut n = Self::take_bytes(this.buf, &uart);
+        // One live handler per wait, not one per poll: a handler still armed
+        // is kept. A spent or evicted one is replaced (its id unsubscribed
+        // first, which is a no-op for a handler the driver has already let
+        // go), and then the FIFO is looked at once more: a byte that landed
+        // after the look above and before the new handler was in place raised
+        // its interrupt with nobody to wake, and would otherwise sit there
+        // until the next keystroke.
+        if n == 0 && !this.armed.load(Ordering::Acquire) {
+            if let Some(id) = this.sub_id.take() {
+                uart.unsubscribe(id);
             }
+            let armed = Arc::new(AtomicBool::new(true));
+            this.armed = armed.clone();
+            let guard = Armed(armed);
+            let waker = cx.waker().clone();
+            this.sub_id = uart.subscribe(
+                Box::new(move |_| {
+                    guard.0.store(false, Ordering::Release);
+                    waker.wake_by_ref()
+                }),
+                true,
+            );
+            if this.sub_id.is_none() {
+                this.armed.store(false, Ordering::Release);
+            }
+            n = Self::take_bytes(this.buf, &uart);
         }
         if n > 0 {
             if let Some(id) = this.sub_id.take() {
                 uart.unsubscribe(id);
             }
+            this.armed.store(false, Ordering::Release);
             return Poll::Ready(n);
-        }
-        if this.sub_id.is_none() {
-            let waker = cx.waker().clone();
-            this.sub_id = uart.subscribe(Box::new(move |_| waker.wake_by_ref()), true);
         }
         Poll::Pending
     }
@@ -474,8 +531,22 @@ mod tests {
     ///
     /// `zcore_drivers::mock::MockUart` reads the process's real stdin and
     /// writes its real stdout, so it cannot answer a test.
+    ///
+    /// The handlers are kept and honoured the way the real driver's
+    /// `EventListener` honours them: [`Self::fire`] runs every one and drops
+    /// the one-shot ones, as `EventListener::trigger` does, and
+    /// [`Self::evict_one_shots`] drops them unrun, as `subscribe` does to the
+    /// oldest once it holds `MAX_ONCE_HANDLERS`. A fake that threw the handler
+    /// away could only count subscriptions that could never fire nor be used
+    /// up, so a reader whose one-shot had fired or been evicted, and which then
+    /// parked on it for ever, looked exactly like one still waiting on a live
+    /// handler.
     struct FakeUart {
         incoming: std::sync::Mutex<VecDeque<u8>>,
+        handlers: std::sync::Mutex<Vec<(u64, EventHandler<()>, bool)>>,
+        /// A byte to arrive while `subscribe` runs: the window between the
+        /// reader's last look at the FIFO and its handler being in place.
+        arrives_during_subscribe: std::sync::Mutex<Option<u8>>,
         subscribed: AtomicUsize,
         unsubscribed: AtomicUsize,
     }
@@ -484,6 +555,8 @@ mod tests {
         fn with(bytes: &[u8]) -> Arc<Self> {
             Arc::new(Self {
                 incoming: std::sync::Mutex::new(bytes.iter().copied().collect()),
+                handlers: std::sync::Mutex::new(Vec::new()),
+                arrives_during_subscribe: std::sync::Mutex::new(None),
                 subscribed: AtomicUsize::new(0),
                 unsubscribed: AtomicUsize::new(0),
             })
@@ -503,6 +576,44 @@ mod tests {
         fn unsubscribed(&self) -> usize {
             self.unsubscribed.load(Ordering::SeqCst)
         }
+
+        /// Handlers registered and not yet used up, evicted or taken back.
+        fn live_handlers(&self) -> usize {
+            self.handlers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len()
+        }
+
+        /// The uart's interrupt: every handler runs, the one-shot ones go.
+        fn fire(&self) {
+            let drained: Vec<_> = self
+                .handlers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain(..)
+                .collect();
+            let mut kept = Vec::new();
+            for (id, f, once) in drained {
+                f(&());
+                if !once {
+                    kept.push((id, f, once));
+                }
+            }
+            self.handlers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(kept);
+        }
+
+        /// Another subscriber filling the one-shot cap: the one-shot handlers
+        /// go, unrun.
+        fn evict_one_shots(&self) {
+            self.handlers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(_, _, once)| !*once);
+        }
     }
 
     impl Scheme for FakeUart {
@@ -514,14 +625,36 @@ mod tests {
     impl EventScheme for FakeUart {
         type Event = ();
 
-        fn trigger(&self, _event: ()) {}
-
-        fn subscribe(&self, _handler: EventHandler<()>, _once: bool) -> Option<u64> {
-            Some(self.subscribed.fetch_add(1, Ordering::SeqCst) as u64)
+        fn trigger(&self, _event: ()) {
+            self.fire();
         }
 
-        fn unsubscribe(&self, _id: u64) {
+        fn subscribe(&self, handler: EventHandler<()>, once: bool) -> Option<u64> {
+            if let Some(byte) = self
+                .arrives_during_subscribe
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                // Arrived, and its interrupt ran, before the handler was in
+                // the list: nobody is woken for it.
+                self.push(byte);
+                self.fire();
+            }
+            let id = self.subscribed.fetch_add(1, Ordering::SeqCst) as u64;
+            self.handlers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((id, handler, once));
+            Some(id)
+        }
+
+        fn unsubscribe(&self, id: u64) {
             self.unsubscribed.fetch_add(1, Ordering::SeqCst);
+            self.handlers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(item, _, _)| *item != id);
         }
     }
 
@@ -722,6 +855,87 @@ mod tests {
         uart.push(b'k');
         assert_eq!(poll_once(&mut f, &probe), Poll::Ready(1));
         assert_eq!(uart.unsubscribed(), 1);
+    }
+
+    /// The subscription is one-shot (`once = true`), so the interrupt that
+    /// wakes the reader also uses it up. A wake that finds no byte -- another
+    /// reader or the console took it, or the interrupt was not for RX -- has
+    /// to leave the reader with a fresh one. It used to keep the spent id and
+    /// never subscribe again, so `zx_debug_read` slept through every later
+    /// keystroke.
+    #[test]
+    fn a_wake_that_finds_no_byte_leaves_the_reader_subscribed_again() {
+        let uart = FakeUart::with(b"");
+        let _attached = Attached::new(&uart);
+        let probe = Probe::new();
+        let mut buf = [0u8; 4];
+        let mut f = SerialReadFuture::new(&mut buf);
+        assert_eq!(poll_once(&mut f, &probe), Poll::Pending);
+        assert_eq!(uart.live_handlers(), 1);
+
+        uart.fire();
+        assert_eq!(probe.wakes(), 1, "the interrupt did not wake the reader");
+        assert_eq!(poll_once(&mut f, &probe), Poll::Pending);
+        assert_eq!(
+            uart.live_handlers(),
+            1,
+            "the reader parked again with no handler left to wake it"
+        );
+
+        uart.push(b'k');
+        uart.fire();
+        assert_eq!(probe.wakes(), 2, "the byte's interrupt woke nobody");
+        assert_eq!(poll_once(&mut f, &probe), Poll::Ready(1));
+        drop(f);
+        assert_eq!(buf[0], b'k');
+        assert_eq!(uart.live_handlers(), 0, "a handler outlived its reader");
+    }
+
+    /// The driver drops the oldest one-shot handler, unrun, once it holds
+    /// `MAX_ONCE_HANDLERS`. A reader whose handler went that way is woken by
+    /// nothing, so the next time it is polled for any reason it must notice
+    /// and subscribe again rather than trust the id it kept.
+    #[test]
+    fn a_reader_whose_handler_was_evicted_subscribes_again() {
+        let uart = FakeUart::with(b"");
+        let _attached = Attached::new(&uart);
+        let probe = Probe::new();
+        let mut buf = [0u8; 4];
+        let mut f = SerialReadFuture::new(&mut buf);
+        assert_eq!(poll_once(&mut f, &probe), Poll::Pending);
+        uart.evict_one_shots();
+        assert_eq!(poll_once(&mut f, &probe), Poll::Pending);
+        assert_eq!(
+            uart.live_handlers(),
+            1,
+            "the reader kept an evicted subscription and has nothing to wake it"
+        );
+    }
+
+    /// A byte that arrives after the FIFO was found empty and before the
+    /// handler is in place raises its interrupt with nobody to wake. The
+    /// reader looks again once it has subscribed, or it sleeps until the
+    /// next keystroke with this one sitting in the FIFO.
+    #[test]
+    fn a_byte_that_arrives_while_the_reader_subscribes_is_not_slept_through() {
+        let uart = FakeUart::with(b"");
+        let _attached = Attached::new(&uart);
+        *uart
+            .arrives_during_subscribe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(b'k');
+        let probe = Probe::new();
+        let mut buf = [0u8; 4];
+        {
+            let mut f = SerialReadFuture::new(&mut buf);
+            assert_eq!(
+                poll_once(&mut f, &probe),
+                Poll::Ready(1),
+                "the byte that landed in the window was left in the FIFO"
+            );
+        }
+        assert_eq!(buf[0], b'k');
+        assert_eq!(uart.live_handlers(), 0, "a handler outlived its reader");
     }
 
     #[test]
