@@ -86,6 +86,11 @@ pub use nvidia::frontend as nvctl;
 /// cmdline parsing by way of `kernel_hal::drivers`.
 #[cfg(target_arch = "x86_64")]
 pub use nvidia::gem_vram::set_enabled as set_gem_vram_enabled;
+/// `VRAM | MAPPABLE` gets a CPU mapping (`nvidia.gem_mappable`, ON by
+/// default), reached from `zCore`'s cmdline parsing by way of
+/// `kernel_hal::drivers`.
+#[cfg(target_arch = "x86_64")]
+pub use nvidia::gem_vram::set_mappable_enabled as set_gem_mappable_enabled;
 /// `nvidia.registry=`: the RM's registry keys, `NVreg_RegistryDwords` of
 /// Linux, for `zCore`'s cmdline parsing by way of `kernel_hal::drivers`.
 /// Must run before the RM comes up. The keys taken.

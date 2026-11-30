@@ -216,3 +216,38 @@ fn with_the_rm_a_compressible_kind_takes_a_64_kib_vram_page_and_a_uvmm_client_ke
     }
     assert_eq!(live.delta(), 0);
 }
+
+/// NVK's `DEVICE_LOCAL | HOST_VISIBLE` memory comes as `VRAM | MAPPABLE`, and
+/// NVK mmaps it (`vkMapMemory`), which needs a `map_handle`. Without
+/// `nvidia.gem_vram` it lives in host memory, as `VRAM | GART` does; this
+/// gave it VRAM with no CPU address and `map_handle` 0, so the map failed
+/// (`VK_ERROR_MEMORY_MAP_FAILED`). `nvidia.gem_mappable=off` gives that back.
+#[test]
+fn gem_new_vram_mappable_is_cpu_mappable() {
+    let _g = LOCK.lock();
+    let live = LiveBytes::hold();
+    let gpu = gpu_rm();
+    let was = super::super::gem_vram::mappable_enabled();
+    let asked = nv::NOUVEAU_GEM_DOMAIN_VRAM | nv::NOUVEAU_GEM_DOMAIN_MAPPABLE;
+
+    super::super::gem_vram::set_mappable_enabled(true);
+    let mapped = gem_new_rm(&gpu, 4096, asked, A).unwrap();
+    assert_ne!(mapped.map_handle, 0, "vkMapMemory needs this");
+    assert_eq!(mapped.domain, nv::NOUVEAU_GEM_DOMAIN_GART, "where it is");
+    assert!(crate::scheme::gem_mmap::lookup_for(mapped.handle, A).is_some());
+    assert_eq!(
+        gem_info(&gpu, mapped.handle, A).map(|i| i.map_handle),
+        Ok(mapped.map_handle),
+        "GEM_INFO says the same"
+    );
+
+    super::super::gem_vram::set_mappable_enabled(false);
+    let old = gem_new_rm(&gpu, 4096, asked, A).unwrap();
+    assert_eq!(old.map_handle, 0, "nvidia.gem_mappable=off: as before");
+    assert_eq!(old.domain, nv::NOUVEAU_GEM_DOMAIN_VRAM);
+
+    super::super::gem_vram::set_mappable_enabled(was);
+    assert!(gpu.nouveau_gem_close(mapped.handle, A));
+    assert!(gpu.nouveau_gem_close(old.handle, A));
+    assert_eq!(live.delta(), 0);
+}

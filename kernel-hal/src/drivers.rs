@@ -531,6 +531,17 @@ pub fn set_gem_vram_enabled(v: bool) {
 #[cfg(not(target_arch = "x86_64"))]
 pub fn set_gem_vram_enabled(_v: bool) {}
 
+/// Gives a `VRAM | MAPPABLE` `GEM_NEW` object (NVK's host-visible device
+/// memory) a CPU mapping, as `VRAM | GART` has (`nvidia.gem_mappable`).
+/// Default ON; `nvidia.gem_mappable=off` only turns it off. See
+/// `drivers/src/display/nvidia/gem_vram.rs`.
+#[cfg(target_arch = "x86_64")]
+pub fn set_gem_mappable_enabled(v: bool) {
+    zcore_drivers::display::set_gem_mappable_enabled(v);
+}
+#[cfg(not(target_arch = "x86_64"))]
+pub fn set_gem_mappable_enabled(_v: bool) {}
+
 /// `nvidia.registry=Key=Value;...`: the NVIDIA RM's registry keys, as
 /// `NVreg_RegistryDwords` sets them on Linux. Read by the RM and handed to
 /// GSP-RM; empty unless set. The (key, value) pairs taken.
