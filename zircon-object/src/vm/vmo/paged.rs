@@ -1520,17 +1520,20 @@ impl VMObjectTrait for VMObjectPaged {
             // already refuse for exactly this reason; this is the third of the
             // three, and it was the one that did not. Asked first, over the
             // whole range, so a refused decommit leaves every page alone.
-            for i in 0..pages {
-                let pinned = inner
-                    .frames
-                    .get(&(start_page + i))
-                    .is_some_and(|frame| frame.pin_count != 0);
-                if pinned {
-                    return Err(ZxError::BAD_STATE);
-                }
+            //
+            // Only the committed pages are visited: a range of a huge
+            // reservation (a wasm heap, a JIT pool) is mostly holes, and a
+            // walk of every page index cost two tree lookups per hole.
+            let range = start_page..start_page + pages;
+            if inner
+                .frames
+                .range(range.clone())
+                .any(|(_, frame)| frame.pin_count != 0)
+            {
+                return Err(ZxError::BAD_STATE);
             }
-            for i in 0..pages {
-                inner.decommit(start_page + i, &mut graveyard);
+            while let Some(page) = inner.frames.range(range.clone()).next().map(|(k, _)| *k) {
+                inner.decommit(page, &mut graveyard);
             }
             // A page read from the source before this (a truncate, which
             // decommits past the new end) must not land after it.
@@ -1701,6 +1704,19 @@ impl VMObjectTrait for VMObjectPaged {
 
     fn is_borrower(&self) -> bool {
         self.get_inner().cache.is_some()
+    }
+
+    fn private_anon_mappings(&self) -> Option<Vec<Arc<VmMapping>>> {
+        let inner = self.get_inner();
+        if inner.parent.is_some()
+            || inner.source.is_some()
+            || inner.cache.is_some()
+            || inner.contiguous
+            || inner.pin_count != 0
+        {
+            return None;
+        }
+        Some(inner.mappings.iter().filter_map(|m| m.upgrade()).collect())
     }
 
     fn is_file_backed_or_borrower(&self) -> bool {

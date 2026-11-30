@@ -141,6 +141,16 @@ pub trait VMObjectTrait: Sync + Send {
     /// Remove a mapping from the VMO's mapping list.
     fn remove_mapping(&self, _mapping: Weak<VmMapping>) {}
 
+    /// The live mappings of this object when it is private anonymous memory:
+    /// paged RAM with no COW parent, no backing file, no borrowed page cache,
+    /// not contiguous and nothing pinned. Then a page no mapping shows is a
+    /// page nobody can ever read again, and its frame may go back to the
+    /// allocator (see [`VmObject::discard_unseen`]). `None` for every other
+    /// object, which keeps its frames.
+    fn private_anon_mappings(&self) -> Option<Vec<Arc<VmMapping>>> {
+        None
+    }
+
     /// Whether this object is demand-paged from a file or memfd (it has a
     /// `FrameFiller` source). Such an object is a shared page cache: other
     /// mappings and `read(2)` see its pages, so they are never zeroed by one
@@ -291,6 +301,17 @@ pub trait VMObjectTrait: Sync + Send {
 
     /// Mark as not contiguous
     fn unset_contiguous(&self) {}
+}
+
+/// What [`VmObject::discard_unseen`] did with a range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Discard {
+    /// The frames went back to the allocator; the pages read as zero.
+    Done,
+    /// Another mapping (or a clone) still shows the pages: left alone.
+    Seen,
+    /// Not private anonymous memory, or a page is pinned: left alone.
+    Refused,
 }
 
 /// Virtual memory containers
@@ -976,6 +997,40 @@ impl VmObject {
         // Saturating, not wrapping: the count going below zero would be a bug
         // in the pairing, and `0 - 1` on a `usize` is a kernel panic.
         inner.mapping_count = inner.mapping_count.saturating_sub(1);
+    }
+
+    /// Give back the frames of pages `[first, end)` when this is private
+    /// anonymous memory (see [`VMObjectTrait::private_anon_mappings`]) that
+    /// no live mapping other than `except` shows at those pages.
+    ///
+    /// What Linux does when a process lets memory go: `madvise(MADV_DONTNEED)`
+    /// or `MADV_FREE`, a `munmap` of part of a mapping, an `mmap(MAP_FIXED)`
+    /// over part of one. Without it the frames stayed with the object until
+    /// its LAST mapping went, so a browser that decommits continuously
+    /// (mozjemalloc, the JS GC, the JIT) only ever grew, until the OOM killer.
+    pub fn discard_unseen(&self, except: Option<&VmMapping>, first: usize, end: usize) -> Discard {
+        let end = end.min(self.len() / PAGE_SIZE);
+        if end <= first || self.is_shared_object() {
+            return Discard::Refused;
+        }
+        // A zircon-style clone reads through this object: its pages are seen.
+        if self.inner.lock().children.iter().any(|c| c.strong_count() != 0) {
+            return Discard::Seen;
+        }
+        let Some(maps) = self.trait_.private_anon_mappings() else {
+            return Discard::Refused;
+        };
+        let seen = maps.iter().any(|m| {
+            !except.is_some_and(|e| core::ptr::eq(e, &**m)) && m.shows_vmo_pages(first, end)
+        });
+        drop(maps);
+        if seen {
+            return Discard::Seen;
+        }
+        match self.trait_.decommit(first * PAGE_SIZE, (end - first) * PAGE_SIZE) {
+            Ok(()) => Discard::Done,
+            Err(_) => Discard::Refused,
+        }
     }
 
     /// Returns an estimate of the number of unique VmAspaces that this object
