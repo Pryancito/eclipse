@@ -133,19 +133,26 @@ fn getfb_hands_the_handle_to_the_master_or_root_only_and_as_the_callers_own() {
     };
     assert!(drm::fb_handle::set_fb_owner_for_test(fb_nv, 7));
     assert!(!gem_mmap::holds(nv, 41));
-    // The creator and the framebuffer itself hold it; the caller is next.
+    // The creator and the framebuffer itself hold it; the caller is next,
+    // with a reference per call (`handle_of` makes two: GETFB and GETFB2),
+    // each the file's own to close, as Linux makes a new handle per call.
     let held = gem_mmap::ref_count(nv).unwrap();
     assert_eq!(handle_of(&other, fb_nv), nv);
     assert!(gem_mmap::holds(nv, 41), "added as a holder");
-    assert_eq!(gem_mmap::ref_count(nv), Some(held + 1));
-    assert_eq!(handle_of(&other, fb_nv), nv);
-    assert_eq!(gem_mmap::ref_count(nv), Some(held + 1), "once");
+    assert_eq!(gem_mmap::ref_count(nv), Some(held + 2));
+    assert!(other.file_state().holds_handle(nv), "the file's own");
+    assert!(!master.file_state().holds_handle(nv));
     assert_eq!(handle_of(&master, fb_nv), 0);
     assert_eq!(
         gem_mmap::ref_count(nv),
-        Some(held + 1),
+        Some(held + 2),
         "a refusal takes nothing"
     );
+    // `drm.gem_per_file=0`: a holder's call takes nothing, as before.
+    drm::file_handles::set_gem_per_file_enabled(false);
+    assert_eq!(handle_of(&other, fb_nv), nv);
+    assert_eq!(gem_mmap::ref_count(nv), Some(held + 2), "once");
+    drm::file_handles::set_gem_per_file_enabled(true);
     assert!(gem_mmap::unregister(nv));
     assert_eq!(handle_of(&other, fb_nv), 0, "no table knows it any more");
     other.rmfb(fb_nv).unwrap();
