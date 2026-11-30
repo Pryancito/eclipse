@@ -2104,12 +2104,25 @@ pub(crate) fn input_class_props(
     if is_touch {
         s.push_str("ID_INPUT_TOUCHSCREEN=1\n");
     }
-    // If nothing matched but the device has keys, mark it a key device so
-    // libinput still assigns it a capability instead of ignoring it.
-    if !is_keyboard && !is_mouse && !is_tablet && !is_touch && key(1) {
+    // Any key at all makes a key device, whatever else the device is: udev's
+    // `input_id` `test_key()` sets `ID_INPUT_KEY` for a key below `BTN_MISC`
+    // or in `KEY_OK..BTN_TRIGGER_HAPPY`, independently of the other tags.
+    // libinput ignores a device with no `ID_INPUT_*` capability, so without
+    // this the Power Button, the lid and sleep buttons and a keyboard's
+    // Consumer Control interface (volume and media keys) did nothing. The
+    // fallback this replaces tested `KEY_ESC` again, which `is_keyboard` had
+    // already claimed, so it could never fire.
+    if !is_keyboard && has_any_key(key) {
         s.push_str("ID_INPUT_KEY=1\n");
     }
     s
+}
+
+/// systemd `udev-builtin-input_id.c` `test_key()`: any key code below
+/// `BTN_MISC` (0x100), or from `KEY_OK` (0x160) to below `BTN_TRIGGER_HAPPY`
+/// (0x2c0). The buttons in between are a mouse's or a joystick's, not keys.
+fn has_any_key(key: &dyn Fn(u16) -> bool) -> bool {
+    (1..0x100).any(key) || (0x160..0x2c0).any(key)
 }
 
 struct SysClassInputDirINode;
