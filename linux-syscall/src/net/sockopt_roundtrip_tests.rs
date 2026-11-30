@@ -351,6 +351,14 @@ fn the_tcp_options_of_a_tcp_socket() {
 
 /// `do_tcp_getsockopt` is TCP's: a datagram socket and an AF_UNIX stream
 /// one have no TCP options, and an option TCP has not is `ENOPROTOOPT`.
+///
+/// The first two are refused for the LEVEL, and Linux says so with
+/// `EOPNOTSUPP`: AF_UNIX has no `ops->getsockopt`, so `do_sock_getsockopt`
+/// answers `-EOPNOTSUPP`; a UDPv4 socket passes `SOL_TCP` on through
+/// `udp_getsockopt` to `do_ip_getsockopt`, which opens with
+/// `if (level != SOL_IP) return -EOPNOTSUPP;`. `ENOPROTOOPT` is for a name
+/// the level does not have. Both errnos are probed for apart, as "not
+/// supported on this kind of socket" against "unknown option".
 #[test]
 fn a_socket_that_is_not_tcp_has_no_tcp_options() {
     let proc = a_process(43_308);
@@ -361,7 +369,13 @@ fn a_socket_that_is_not_tcp_has_no_tcp_options() {
                 let fd = s.sys_socket(domain, ty, 0).unwrap();
                 assert_eq!(
                     get(&mut s, fd, IPPROTO_TCP, TCP_NODELAY),
-                    Err(LxError::ENOPROTOOPT),
+                    Err(LxError::EOPNOTSUPP),
+                    "{domain} {ty}"
+                );
+                // The level is refused before the name is looked at.
+                assert_eq!(
+                    get(&mut s, fd, IPPROTO_TCP, 999),
+                    Err(LxError::EOPNOTSUPP),
                     "{domain} {ty}"
                 );
             }

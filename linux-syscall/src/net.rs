@@ -1084,6 +1084,14 @@ impl Syscall<'_> {
                 }
             }
             Level::IPPROTO_TCP => {
+                let file_like = self.linux_process().get_file_like(sockfd.into())?;
+                let sock = file_like.as_socket()?;
+                // `do_tcp_getsockopt` — not STREAM alone (AF_UNIX is STREAM).
+                // A socket that is not TCP never gets as far as the name:
+                // its family refuses the level first ([`level_not_handled`]).
+                if !sock.is_tcp() {
+                    return Err(level_not_handled(sock, Level::IPPROTO_TCP as usize));
+                }
                 let optname = match TcpOptname::try_from(optname) {
                     Ok(optname) => optname,
                     Err(_) => {
@@ -1091,12 +1099,6 @@ impl Syscall<'_> {
                         return Err(LxError::ENOPROTOOPT);
                     }
                 };
-                let file_like = self.linux_process().get_file_like(sockfd.into())?;
-                let sock = file_like.as_socket()?;
-                // `do_tcp_getsockopt` — not STREAM alone (AF_UNIX is STREAM).
-                if !sock.is_tcp() {
-                    return Err(LxError::ENOPROTOOPT);
-                }
                 match optname {
                     TcpOptname::NODELAY => {
                         let on = sock.tcp_nodelay();
