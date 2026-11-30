@@ -15,8 +15,10 @@ use core::sync::atomic::AtomicBool;
 use rcore_fs_ramfs::RamFS;
 
 /// The pid the hook below is watching, so every other process's death
-/// costs the hook one comparison and nothing else.
-const DYING_PID: KoID = 46_301;
+/// costs the hook one comparison and nothing else. Its own: `reparenting_tests`
+/// keeps a live 46_301 for the rest of the run, which made both questions
+/// below answer yes whatever the code did.
+const DYING_PID: KoID = 46_302;
 
 static HOOK_RAN: AtomicBool = AtomicBool::new(false);
 static LISTED_AS_LIVE: AtomicBool = AtomicBool::new(false);

@@ -2,7 +2,9 @@
 //! they read is what the leader died with, the setters change it, and a
 //! pid whose leader exited before the rest of its group names that leader.
 //!
-//! Fixed pids live in 48_1xx here.
+//! Fixed pids live in 52_1xx here, each test its own: 48_1xx was shared
+//! with `file/xattr` and `file/dir` in the same binary, and one ROOT_JOB
+//! process left alive by a test answers for the pid in every later one.
 
 extern crate std;
 
@@ -61,7 +63,7 @@ fn reap(parent: &Arc<Process>, pid: KoID) {
 
 #[test]
 fn a_zombie_answers_the_sched_reads_with_what_its_leader_died_with() {
-    let parent = a_process_of(48_101, 0);
+    let parent = a_process_of(52_101, 0);
     // Its leader, so that it outlives the first call's thread.
     let keep = Thread::create_linux(&parent).unwrap();
     let pid = a_zombie(&parent, |leader| {
@@ -130,7 +132,7 @@ fn a_zombie_answers_the_sched_reads_with_what_its_leader_died_with() {
 
 #[test]
 fn the_setters_change_what_a_zombie_answers() {
-    let parent = a_process_of(48_102, 0);
+    let parent = a_process_of(52_102, 0);
     let pid = a_zombie(&parent, |leader| {
         leader.set_sched(SCHED_BATCH, 7, 0);
         leader.set_sched_reset_on_fork(true);
@@ -191,7 +193,7 @@ fn the_setters_change_what_a_zombie_answers() {
 
 #[test]
 fn a_zombie_s_io_priority_is_none_and_its_group_s_the_level_its_nice_is_served_at() {
-    let parent = a_process_of(48_103, 0);
+    let parent = a_process_of(52_103, 0);
     let pid = a_zombie(&parent, |leader| {
         leader.set_sched(SCHED_BATCH, 7, 0);
         leader.lock_linux().ioprio = best_effort(2);
@@ -224,8 +226,8 @@ fn a_zombie_s_io_priority_is_none_and_its_group_s_the_level_its_nice_is_served_a
 #[test]
 fn a_zombie_counts_in_its_parent_s_group_and_in_its_user_s_tasks() {
     // A user of its own, so that nothing else in this binary is theirs.
-    let uid = 48_104;
-    let parent = a_process_of(48_104, uid);
+    let uid = 52_104;
+    let parent = a_process_of(52_104, uid);
     let pid = a_zombie(&parent, |leader| leader.set_sched(SCHED_BATCH, -5, 0));
     let zombie = linux_object::process::find_task(pid).unwrap();
 
@@ -258,7 +260,7 @@ fn a_zombie_counts_in_its_parent_s_group_and_in_its_user_s_tasks() {
 
 #[test]
 fn a_pid_whose_leader_exited_first_names_that_leader() {
-    let parent = a_process_of(48_105, 0);
+    let parent = a_process_of(52_105, 0);
     let child = Process::fork_from(&parent).unwrap();
     let leader = Thread::create_linux(&child).unwrap();
     let worker = Thread::create_linux(&child).unwrap();
@@ -292,7 +294,7 @@ fn a_pid_whose_leader_exited_first_names_that_leader() {
 
 #[test]
 fn a_zombie_s_robust_list_is_an_empty_head_of_the_struct_s_length() {
-    let parent = a_process_of(48_106, 0);
+    let parent = a_process_of(52_106, 0);
     let pid = a_zombie(&parent, |leader| {
         leader.set_robust_list(UserInPtr::from(0x6000_0000usize), size_of::<RobustList>())
     });
@@ -317,18 +319,18 @@ fn a_zombie_s_robust_list_is_an_empty_head_of_the_struct_s_length() {
 
 #[test]
 fn another_user_may_not_read_where_a_task_keeps_its_robust_list() {
-    let root = a_process_of(48_107, 0);
+    let root = a_process_of(52_107, 0);
     let root_leader = Thread::create_linux(&root).unwrap();
     root_leader.set_robust_list(UserInPtr::from(0x6000_0000usize), size_of::<RobustList>());
     // The caller's own process made itself undumpable: its own tasks are
     // still its own to read (`same_thread_group`).
-    let stranger = a_process_of(48_108, 1000);
+    let stranger = a_process_of(52_108, 1000);
     let stranger_leader = Thread::create_linux(&stranger).unwrap();
     stranger.linux().set_dumpable(0);
-    let own = a_process_of(48_109, 1000);
+    let own = a_process_of(52_109, 1000);
     let own_leader = Thread::create_linux(&own).unwrap();
     // The same user's, made undumpable: out of reach like root's.
-    let hardened = a_process_of(48_112, 1000);
+    let hardened = a_process_of(52_114, 1000);
     let hardened_leader = Thread::create_linux(&hardened).unwrap();
     hardened.linux().set_dumpable(0);
     let pids = [&root, &own, &hardened, &stranger].map(|p| p.id() as i32);
@@ -363,7 +365,7 @@ fn another_user_may_not_read_where_a_task_keeps_its_robust_list() {
 /// old leader left something on file.
 #[test]
 fn a_new_leader_is_no_second_task_beside_what_the_old_one_left() {
-    let proc = a_process_of(48_110, 0);
+    let proc = a_process_of(52_110, 0);
     let leader = Thread::create_linux(&proc).unwrap();
     let worker = Thread::create_linux(&proc).unwrap();
     leader.set_sched(SCHED_BATCH, 7, 0);
@@ -390,7 +392,7 @@ fn a_new_leader_is_no_second_task_beside_what_the_old_one_left() {
 /// and is no task: `ESRCH`, not an answer made up from the defaults.
 #[test]
 fn a_process_with_no_leader_on_file_is_no_task() {
-    let parent = a_process_of(48_111, 0);
+    let parent = a_process_of(52_111, 0);
     let child = Process::fork_from(&parent).unwrap();
     let pid = child.id();
     child.exit(0);
@@ -408,7 +410,7 @@ fn a_process_with_no_leader_on_file_is_no_task() {
 /// group walk served the group at that word instead of at its nice.
 #[test]
 fn a_leader_that_exited_first_has_no_io_priority() {
-    let parent = a_process_of(48_112, 0);
+    let parent = a_process_of(52_112, 0);
     let child = Process::fork_from(&parent).unwrap();
     let leader = Thread::create_linux(&child).unwrap();
     let worker = Thread::create_linux(&child).unwrap();
@@ -449,7 +451,7 @@ fn a_leader_that_exited_first_has_no_io_priority() {
 /// I/O priority word it had set.
 #[test]
 fn a_zombie_is_its_leader_alone_while_its_other_threads_die() {
-    let parent = a_process_of(48_113, 0);
+    let parent = a_process_of(52_113, 0);
     let child = Process::fork_from(&parent).unwrap();
     let leader = Thread::create_linux(&child).unwrap();
     let worker = Thread::create_linux(&child).unwrap();
@@ -504,9 +506,9 @@ fn a_zombie_is_its_leader_alone_while_its_other_threads_die() {
 /// mask used to be `EINVAL` before anything was looked up.
 #[test]
 fn an_empty_affinity_mask_is_judged_after_the_target() {
-    let root = a_process_of(48_170, 0);
+    let root = a_process_of(52_170, 0);
     Thread::create_linux(&root).unwrap();
-    let stranger = a_process_of(48_171, 1000);
+    let stranger = a_process_of(52_171, 1000);
     let root_pid = root.id() as usize;
     let got = on_a_thread(&stranger, move |sys| {
         Box::pin(async move {

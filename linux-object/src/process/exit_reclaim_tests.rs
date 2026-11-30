@@ -87,7 +87,7 @@ fn a_process_holding_memory(pid: KoID) -> (Arc<Process>, Weak<VmObject>, usize) 
 
 #[test]
 fn an_exited_process_lets_go_of_every_page_it_wrote() {
-    let (proc, vmo, _) = a_process_holding_memory(47_101);
+    let (proc, vmo, _) = a_process_holding_memory(47_901);
     let process = Arc::downgrade(&proc);
     proc.exit(0);
     drop(proc);
@@ -101,7 +101,7 @@ fn an_exited_process_lets_go_of_every_page_it_wrote() {
 
 #[test]
 fn a_forked_child_and_its_parent_both_let_go_when_they_exit() {
-    let (parent, vmo, addr) = a_process_holding_memory(47_102);
+    let (parent, vmo, addr) = a_process_holding_memory(47_902);
     let child = Process::fork_from(&parent).unwrap();
     // The child writes every page, so each one is copied: the child holds
     // frames of its own, on top of the ones it shares with the parent.
