@@ -179,8 +179,18 @@ impl<M: IoMapper> DevicetreeDriverBuilder<M> {
         });
 
         // 注册中断
+        //
+        // Per device, as the parse above is: one device whose
+        // `interrupt-parent` names a controller this builder does not know,
+        // or whose unmask fails, is left without (some of) its interrupts
+        // and the rest of the tree goes on. A `?` here used to turn that one
+        // device into an `Err` for the whole board -- console, NIC and
+        // virtio gone with it. Linux resolves interrupts per device the same
+        // way (`of_irq_get` fails or defers for that device alone).
         for (device, interrupts) in &dev_list {
-            register_interrupts(&dev_list, &intc_map, device, interrupts)?;
+            if let Err(err) = register_interrupts(&dev_list, &intc_map, device, interrupts) {
+                warn!("{MODULE}: {device:?} left without its interrupts: {err:?}");
+            }
         }
 
         // 丢弃中断信息
@@ -1042,7 +1052,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unmask_that_fails_stops_the_whole_thing() {
+    fn an_unmask_that_fails_stops_that_device_s_walk() {
         let intc = FakeIntc::with_failing_unmask();
         let (dev_list, intc_map) = one_controller(
             intc.clone(),
@@ -1245,14 +1255,36 @@ mod tests {
     // ---- adopting a controller that is already running --------------------
 
     #[test]
-    fn a_tree_whose_controller_has_no_driver_here_cannot_be_walked_at_all() {
+    fn a_tree_whose_controller_has_no_driver_here_still_gives_its_devices() {
         // The contrast for the test below, and the position aarch64 is in
         // today: `parse_intc` has no arm for `arm,gic-400` on this host, so
-        // the node is turned down, nothing goes into the phandle map, and the
-        // UART that names phandle 1 takes the whole walk down with it. A tree
-        // of a real board is not partly usable: it is unusable.
+        // the node is turned down and nothing goes into the phandle map. The
+        // UART that names phandle 1 is left without its interrupt -- and only
+        // it: it used to take the whole walk down with it, so one device
+        // behind a controller this builder does not know (a GPIO expander, a
+        // second intc) cost the board its console, its NIC and its virtio.
+        // Linux resolves interrupts per device (`of_irq_get` fails, or
+        // defers, for that device alone), and the parse errors here already
+        // go the same way (`a_node_that_fails_to_parse_does_not_take_the_
+        // others_with_it`). The UART polls without its line.
         let root = soc(vec![a_gic_node(), a_uart_under_the_gic()]);
-        assert_eq!(build(root).err(), Some(DeviceError::InvalidParam));
+        let devs = build(root).expect("one device's interrupts took the tree down");
+        assert_eq!(devs.len(), 1);
+        assert!(matches!(devs[0], Device::Uart(_)));
+    }
+
+    #[test]
+    fn an_unmask_that_fails_costs_only_that_device_its_interrupt() {
+        let gic = FakeIntc::with_failing_unmask();
+        let devs = builder(
+            soc(vec![a_gic_node(), a_uart_under_the_gic()]),
+            vec![("arm,gic-400".to_string(), gic.clone() as Arc<dyn IrqScheme>)],
+        )
+        .build()
+        .expect("a failed unmask took the whole tree down");
+        assert_eq!(devs.len(), 2);
+        assert!(matches!(devs[0], Device::Irq(_)));
+        assert!(matches!(devs[1], Device::Uart(_)));
     }
 
     #[test]
@@ -1295,8 +1327,12 @@ mod tests {
             soc(vec![a_gic_node(), a_uart_under_the_gic()]),
             vec![("arm,gic-600".to_string(), gic.clone() as Arc<dyn IrqScheme>)],
         )
-        .build();
-        assert_eq!(built.err(), Some(DeviceError::InvalidParam));
+        .build()
+        .unwrap();
+        // Not adopted: the controller is not in the list, and the UART
+        // under it comes back without its interrupt.
+        assert_eq!(built.len(), 1);
+        assert!(matches!(built[0], Device::Uart(_)));
         assert_eq!(seen(&gic), (vec![], vec![]));
     }
 
@@ -1468,7 +1504,7 @@ mod tests {
     }
 
     #[test]
-    fn a_device_whose_interrupt_parent_was_never_parsed_stops_the_build() {
+    fn a_device_whose_interrupt_parent_was_never_parsed_does_not_stop_the_build() {
         // Every interrupt controller this builder knows how to make is behind
         // `cfg(target_arch = "riscv...")`, so on the host the walk finds none
         // and a node that names one is left pointing at nothing.
@@ -1493,6 +1529,9 @@ mod tests {
                 ],
             ),
         ]);
-        assert_eq!(build(root).unwrap_err(), DeviceError::InvalidParam);
+        // The UART is kept, without its interrupt; the build goes on.
+        let devs = build(root).expect("one bad interrupt-parent stopped the build");
+        assert_eq!(devs.len(), 1);
+        assert!(matches!(devs[0], Device::Uart(_)));
     }
 }
