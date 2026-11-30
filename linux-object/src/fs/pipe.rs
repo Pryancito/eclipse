@@ -59,8 +59,12 @@ pub struct PipeData {
     /// lets a waiting reader go all the same. One each for a `pipe2` pipe.
     r_counter: u64,
     w_counter: u64,
-    /// FIFO openers parked until the other side is opened.
-    partner_waiters: Vec<Waker>,
+    /// FIFO openers parked until the other side is opened, each under the
+    /// id its wait took from `next_partner_waiter`, by which the wait takes
+    /// itself off when it ends or is dropped (an open interrupted by a
+    /// signal).
+    partner_waiters: Vec<(u64, Waker)>,
+    next_partner_waiter: u64,
     /// Who the bytes in `buf` are charged to: their writers (`crate::kmem`).
     /// A pipe can hold up to its capacity, which `F_SETPIPE_SZ` raises, and
     /// a process can open as many pipes as it has descriptors.
@@ -78,6 +82,7 @@ impl PipeData {
             r_counter: ends as u64,
             w_counter: ends as u64,
             partner_waiters: Vec::new(),
+            next_partner_waiter: 0,
             charges: crate::kmem::ChargedBytes::new(),
         };
         // An empty pipe has room: a writer subscribing for `WRITABLE` before
