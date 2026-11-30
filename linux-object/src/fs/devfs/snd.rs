@@ -1647,12 +1647,22 @@ impl PcmDev {
             if st.state == STATE_PREPARED && self.queued_frames() > 0 {
                 self.start_running(&mut st);
             }
-            // Only a stream whose DMA is actually running can drain. Waiting
-            // on a paused one -- PulseAudio corks a sink and then drains it
-            // on the way out -- burns the whole timeout in a spin loop with
-            // nothing on the other end. Linux treats DRAIN on a stopped
-            // stream as immediately complete.
-            if st.state == STATE_PAUSED || !self.audio.is_playing() {
+            // A paused stream is resumed and then drained like any other:
+            // Linux `snd_pcm_drain` begins with `/* resume pause */ if
+            // (runtime->state == SNDRV_PCM_STATE_PAUSED) snd_pcm_pause(
+            // substream, false);`. This used to call a PAUSED stream drained
+            // at once and wipe it, so a player closing while paused (and
+            // PulseAudio draining a corked sink on the way out) lost the
+            // tail of its audio. Waiting on it without resuming would burn
+            // the whole timeout with nothing consuming the ring.
+            if st.state == STATE_PAUSED {
+                let _ = self.audio.resume();
+                st.state = STATE_RUNNING;
+                arm_playback_watchdog();
+            }
+            // Only a stream whose DMA is actually running can drain; one
+            // with nothing playing is complete at once.
+            if !self.audio.is_playing() {
                 let _ = self.audio.reset();
                 st.state = STATE_SETUP;
                 st.appl_ptr = 0;

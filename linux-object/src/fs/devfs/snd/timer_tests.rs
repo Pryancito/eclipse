@@ -623,36 +623,6 @@ pub(super) mod pcm_tests {
         assert!(xrun.write, "POLLOUT, so a client waiting to write wakes");
     }
 
-    /// DRAIN must not wait on a stream whose DMA is stopped: nothing is
-    /// going to consume the ring, and the caller's close(2) would block
-    /// for the whole timeout. Linux only waits while the substream runs.
-    #[test]
-    fn drain_does_not_wait_on_a_paused_stream() {
-        let audio = Arc::new(FakeAudio::new(8 * BYTES_PER_FRAME as usize));
-        let pcm = PcmDev::new(audio.clone(), 0);
-        pcm.st.lock().state = STATE_PREPARED;
-        let samples = [0u8; 4 * BYTES_PER_FRAME as usize];
-        let mut xfer = SndXferI {
-            result: 0,
-            buf: samples.as_ptr() as usize as u64,
-            frames: 4,
-        };
-        pcm.writei(&mut xfer, OpenFlags::NON_BLOCK).unwrap();
-        assert_eq!(audio.queued_bytes(), 4 * BYTES_PER_FRAME as usize);
-        pcm.st.lock().state = STATE_PAUSED;
-
-        let started = kernel_hal::timer::timer_now();
-        pcm.drain().unwrap();
-        let waited = kernel_hal::timer::timer_now().saturating_sub(started);
-        assert!(
-            waited < core::time::Duration::from_secs(1),
-            "drain spun on a paused stream for {:?}",
-            waited
-        );
-        assert_eq!(pcm.st.lock().state, STATE_SETUP);
-        assert_eq!(audio.queued_bytes(), 0, "the ring is wiped either way");
-    }
-
     /// `SNDRV_PCM_IOCTL_XRUN` is the client forcing its own underrun.
     /// Answering Ok without moving the state told it something had
     /// happened that had not.
