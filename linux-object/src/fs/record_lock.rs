@@ -104,18 +104,32 @@ pub struct ConflictInfo {
 /// not representable when `l_len` is `i64::MIN`. Linux answers `EOVERFLOW`;
 /// wrapping instead silently locks somewhere else entirely.
 ///
-/// And the end is **exclusive** here while Linux's `fl_end` is inclusive, so
-/// the `- 1` in its bounds checks does not appear.
+/// And the end is **exclusive** here while Linux's `fl_end` is inclusive.
+/// Linux's check is `if (l->l_len - 1 > OFFSET_MAX - start) return
+/// -EOVERFLOW;`: the last locked byte may be OFFSET_MAX itself, whose
+/// exclusive end, 2^63, is one past what an `i64` holds but still a `u64`.
+/// Checking `start + l_len` in `i64` refused exactly that range. A lock
+/// whose `fl_end` is OFFSET_MAX is also the lock to the end of the file
+/// (`posix_lock_to_flock` reports its `l_len` as 0), so it resolves to the
+/// same `u64::MAX` end as `l_len == 0`.
 pub fn resolve_range(base: i64, l_start: i64, l_len: i64) -> LxResult<(u64, u64)> {
     let start = base.checked_add(l_start).ok_or(LxError::EOVERFLOW)?;
     let (start, end) = if l_len == 0 {
         // To the end of the file, and anything appended to it later.
         (start, None)
     } else if l_len > 0 {
-        (
-            start,
-            Some(start.checked_add(l_len).ok_or(LxError::EOVERFLOW)?),
-        )
+        if start < 0 {
+            return Err(LxError::EINVAL);
+        }
+        // Both are in 0..=i64::MAX, so the sum fits a u64.
+        let end = start as u64 + l_len as u64;
+        if end > 1u64 << 63 {
+            return Err(LxError::EOVERFLOW);
+        }
+        if end == 1u64 << 63 {
+            return Ok((start as u64, u64::MAX));
+        }
+        (start, Some(end as i64))
     } else {
         // The range before `l_start`: [start + l_len, start).
         let first = start.checked_add(l_len).ok_or(LxError::EOVERFLOW)?;
@@ -610,14 +624,33 @@ mod range_tests {
             Err(LxError::EOVERFLOW)
         ));
         assert!(matches!(
-            resolve_range(0, i64::MAX - 1, 2),
+            resolve_range(0, i64::MAX, 2),
             Err(LxError::EOVERFLOW)
         ));
-        // One less and it fits exactly.
+        assert!(matches!(
+            resolve_range(0, i64::MAX - 1, 3),
+            Err(LxError::EOVERFLOW)
+        ));
         assert_eq!(
-            ok(0, i64::MAX - 1, 1),
-            ((i64::MAX - 1) as u64, i64::MAX as u64)
+            ok(0, i64::MAX - 2, 1),
+            ((i64::MAX - 2) as u64, (i64::MAX - 1) as u64)
         );
+    }
+
+    #[test]
+    fn a_range_whose_last_byte_is_offset_max_is_a_lock_to_the_end() {
+        // Linux `flock64_to_posix_lock`: `if (l->l_len - 1 > OFFSET_MAX -
+        // start) return -EOVERFLOW; fl_end = start + l_len - 1;`. The last
+        // locked byte may be OFFSET_MAX itself: start MAX-1 with len 2 is
+        // `1 > 1`, false, accepted. This used to answer EOVERFLOW, reading
+        // the exclusive end 2^63 as past an `off_t` when it is the end of
+        // the byte at OFFSET_MAX. And a lock with `fl_end == OFFSET_MAX` is
+        // the lock to the end of the file -- `posix_lock_to_flock` reports
+        // its `l_len` as 0 -- so it resolves to the same unbounded end.
+        assert_eq!(ok(0, i64::MAX - 1, 2), ((i64::MAX - 1) as u64, u64::MAX));
+        assert_eq!(ok(0, i64::MAX, 1), (i64::MAX as u64, u64::MAX));
+        assert_eq!(ok(0, 4096, i64::MAX - 4095), (4096, u64::MAX));
+        assert_eq!(ok(0, 4096, i64::MAX - 4095), ok(0, 4096, 0));
     }
 
     #[test]
