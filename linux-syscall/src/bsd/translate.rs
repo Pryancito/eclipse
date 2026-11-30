@@ -432,22 +432,36 @@ pub fn madvise_to_linux(bsd: usize) -> LxResult<usize> {
     })
 }
 
-/// The `msync(2)` flag pairs.
-const MSYNC_MAP: &[(i32, i32)] = &[
-    (msync::MS_ASYNC, lin_msync::MS_ASYNC),
-    (msync::MS_INVALIDATE, lin_msync::MS_INVALIDATE),
-    (msync::MS_SYNC, lin_msync::MS_SYNC),
-];
-
 /// FreeBSD `msync(2)` flags in Linux's spelling.
 ///
-/// `MS_SYNC` is `0x10` on FreeBSD and `4` on Linux, so passed through it was
-/// a flag Linux does not have: every `msync(addr, len, MS_SYNC)` from a
-/// FreeBSD program was `EINVAL`, and a database that fsyncs its mapped file
-/// that way believed the write never reached the disk. `MS_ASYNC` and
-/// `MS_INVALIDATE` happen to agree.
+/// FreeBSD's `MS_SYNC` is `0` (`sys/sys/mman.h`): the flush is synchronous
+/// whenever `MS_ASYNC` is clear, which is how `kern_msync` reads the word
+/// (`vm_map_sync(.., syncio = (flags & MS_ASYNC) == 0, ..)`). Linux's
+/// `MS_SYNC` is the bit `4`, and a Linux word of 0 asks for no writeback at
+/// all. So the translation adds `MS_SYNC` itself when `MS_ASYNC` is absent:
+/// passed through as 0, every `msync(addr, len, MS_SYNC)` from a FreeBSD
+/// database or mail spool answered success and left the data in memory.
+/// `MS_ASYNC` together with `MS_INVALIDATE` is `kern_msync`'s own `EINVAL`.
+/// `MS_ASYNC` and `MS_INVALIDATE` have the same numbers on both systems.
 pub fn msync_flags_to_linux(bsd: i32) -> LxResult<i32> {
-    sift(bsd, MSYNC_MAP, 0, 0)
+    const KNOWN: i32 = msync::MS_ASYNC | msync::MS_INVALIDATE | msync::MS_SYNC;
+    if bsd & !KNOWN != 0 {
+        // Not a flag on FreeBSD (Linux's 4 and Darwin's 0x10 among them).
+        return Err(LxError::EINVAL);
+    }
+    if bsd & (msync::MS_ASYNC | msync::MS_INVALIDATE) == msync::MS_ASYNC | msync::MS_INVALIDATE {
+        return Err(LxError::EINVAL);
+    }
+    let mut out = 0;
+    if bsd & msync::MS_INVALIDATE != 0 {
+        out |= lin_msync::MS_INVALIDATE;
+    }
+    out |= if bsd & msync::MS_ASYNC != 0 {
+        lin_msync::MS_ASYNC
+    } else {
+        lin_msync::MS_SYNC
+    };
+    Ok(out)
 }
 
 /// A FreeBSD `getrlimit(2)`/`setrlimit(2)` resource in Linux's numbering.
@@ -1058,10 +1072,18 @@ mod advice_tests {
         }
     }
 
+    /// FreeBSD's `MS_SYNC` is no bit at all (`sys/sys/mman.h`: `MS_SYNC
+    /// 0x0000`, `MS_ASYNC 0x0001`, `MS_INVALIDATE 0x0002`): a word without
+    /// `MS_ASYNC` is a synchronous flush, and `kern_msync` hands
+    /// `vm_map_sync` `syncio = (flags & MS_ASYNC) == 0`. Linux spells the
+    /// same request with a bit (4), and a word of 0 is its no-sync call, so
+    /// a FreeBSD `msync(addr, len, MS_SYNC)` passed through as 0 wrote
+    /// nothing back and answered success.
     #[test]
-    fn ms_sync_moves_from_bit_four_to_bit_two() {
-        assert_eq!(msync_flags_to_linux(msync::MS_SYNC), Ok(lin_msync::MS_SYNC));
+    fn a_word_without_ms_async_is_a_synchronous_flush() {
+        assert_eq!(msync::MS_SYNC, 0);
         assert_eq!(lin_msync::MS_SYNC, 4);
+        assert_eq!(msync_flags_to_linux(msync::MS_SYNC), Ok(lin_msync::MS_SYNC));
         assert_eq!(
             msync_flags_to_linux(msync::MS_SYNC | msync::MS_INVALIDATE),
             Ok(lin_msync::MS_SYNC | lin_msync::MS_INVALIDATE)
@@ -1070,13 +1092,24 @@ mod advice_tests {
             msync_flags_to_linux(msync::MS_ASYNC),
             Ok(lin_msync::MS_ASYNC)
         );
-        assert_eq!(msync_flags_to_linux(0), Ok(0));
+    }
+
+    /// `kern_msync`: `(flags & (MS_ASYNC | MS_INVALIDATE)) == (MS_ASYNC |
+    /// MS_INVALIDATE)` is `EINVAL`.
+    #[test]
+    fn ms_async_with_ms_invalidate_is_einval() {
+        assert_eq!(
+            msync_flags_to_linux(msync::MS_ASYNC | msync::MS_INVALIDATE),
+            Err(LxError::EINVAL)
+        );
     }
 
     #[test]
     fn a_bit_that_is_no_msync_flag_anywhere_is_einval() {
-        // Linux's own MS_SYNC bit is not a FreeBSD flag.
+        // Linux's own MS_SYNC bit is not a FreeBSD flag, and neither is
+        // Darwin's `MS_SYNC` (0x10).
         assert_eq!(msync_flags_to_linux(4), Err(LxError::EINVAL));
+        assert_eq!(msync_flags_to_linux(0x10), Err(LxError::EINVAL));
         assert_eq!(msync_flags_to_linux(0x100), Err(LxError::EINVAL));
     }
 }
@@ -1315,7 +1348,8 @@ mod benches {
     //! `sift` looked like the shape to watch: it walks the whole map on every
     //! call -- thirteen entries for `open` -- and rebuilds `known` out of the
     //! map as it goes although `known` is the same value every time. So the
-    //! rows come in map-size order: `msync` (two entries), `wait` (three),
+    //! rows come in map-size order: `msync` (two entries when this was
+    //! measured; now two tests and no map), `wait` (three),
     //! `at` (four), `mmap` (nine), `open` (thirteen), and the slope across
     //! them is the answer.
     //!
@@ -1386,8 +1420,8 @@ mod benches {
         b.iter(|| black_box(wait_options_to_linux(black_box(wait::WNOHANG))));
     }
 
-    /// Over a two-entry map: the smallest sift here, so it is the closest
-    /// thing to the fixed cost the others add their entries to.
+    /// Two tests and no map: the closest thing to the fixed cost the sifts
+    /// add their entries to.
     #[bench]
     fn msync_flags_of_ms_sync(b: &mut Bencher) {
         b.iter(|| black_box(msync_flags_to_linux(black_box(msync::MS_SYNC))));
