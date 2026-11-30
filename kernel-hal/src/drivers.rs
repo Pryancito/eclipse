@@ -531,6 +531,29 @@ pub fn set_gem_vram_enabled(v: bool) {
 #[cfg(not(target_arch = "x86_64"))]
 pub fn set_gem_vram_enabled(_v: bool) {}
 
+/// Gives a `VRAM | MAPPABLE` `GEM_NEW` object (NVK's host-visible device
+/// memory) a CPU mapping, as `VRAM | GART` has (`nvidia.gem_mappable`).
+/// Default ON; `nvidia.gem_mappable=off` only turns it off. See
+/// `drivers/src/display/nvidia/gem_vram.rs`.
+#[cfg(target_arch = "x86_64")]
+pub fn set_gem_mappable_enabled(v: bool) {
+    zcore_drivers::display::set_gem_mappable_enabled(v);
+}
+#[cfg(not(target_arch = "x86_64"))]
+pub fn set_gem_mappable_enabled(_v: bool) {}
+
+/// Holds `GEM_NEW`'s 256 MiB single-object cap to the placements that need
+/// one contiguous block (host memory, VRAM behind BAR1) and lets a VRAM-only
+/// object be as large as the card's limit (`nvidia.gem_vram_cap`). Default
+/// ON; `nvidia.gem_vram_cap=off` caps every domain again. See
+/// `drivers/src/display/nvidia/gem_quota.rs`.
+#[cfg(target_arch = "x86_64")]
+pub fn set_gem_vram_cap_enabled(v: bool) {
+    zcore_drivers::display::set_gem_vram_cap_enabled(v);
+}
+#[cfg(not(target_arch = "x86_64"))]
+pub fn set_gem_vram_cap_enabled(_v: bool) {}
+
 /// `nvidia.registry=Key=Value;...`: the NVIDIA RM's registry keys, as
 /// `NVreg_RegistryDwords` sets them on Linux. Read by the RM and handed to
 /// GSP-RM; empty unless set. The (key, value) pairs taken.
