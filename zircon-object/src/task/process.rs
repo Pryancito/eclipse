@@ -1435,6 +1435,39 @@ impl Process {
         Ok(new_handle_value)
     }
 
+    /// Replace a handle with a new one to the same object, its rights the
+    /// answer of `operation` on the old one's, and answer the new value.
+    ///
+    /// The old value goes and the new one comes under **one** hold of the
+    /// table's lock. `zx_handle_replace` used to duplicate and then remove
+    /// in two: a sibling thread that closed the old value in between made
+    /// the remove answer `BAD_HANDLE`, and the duplicate stayed installed
+    /// under a value the caller was never told -- a handle, and the object
+    /// behind it, that nothing could ever close before the process died.
+    ///
+    /// `operation` refusing leaves the table as it was. The old handle is
+    /// closed after the lock is let go (see [`Process::remove_handles`]).
+    pub fn replace_handle_operating_rights(
+        &self,
+        handle_value: HandleValue,
+        operation: impl FnOnce(Rights) -> ZxResult<Rights>,
+    ) -> ZxResult<HandleValue> {
+        let (new_value, old) = {
+            let mut inner = self.inner.lock();
+            let rights = match inner.handles.get(&handle_value) {
+                Some((h, _)) => h.rights,
+                None => return Err(ZxError::BAD_HANDLE),
+            };
+            let rights = operation(rights)?;
+            let old = inner.remove_handle(handle_value)?;
+            let mut new = old.clone();
+            new.rights = rights;
+            (inner.add_handle(new), old)
+        };
+        drop(old);
+        Ok(new_value)
+    }
+
     /// Get the kernel object corresponding to this `handle_value`,
     /// after checking that this handle has the `desired_rights`.
     pub fn get_object_with_rights<T: KernelObject>(
