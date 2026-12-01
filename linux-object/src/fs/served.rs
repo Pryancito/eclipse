@@ -330,6 +330,18 @@ struct Dirs {
     changes: u64,
 }
 
+/// The nodes of a mount by their paths, as they were when they were put
+/// here: an entry is only taken while its node is not removed and still
+/// has that path.
+struct Nodes {
+    by_path: BTreeMap<String, Weak<Node>>,
+    /// How many entries make the next put sweep out the dead ones.
+    sweep_at: usize,
+}
+
+/// The fewest entries [`Nodes`] sweeps at.
+const NODES_SWEEP_MIN: usize = 64;
+
 /// Who serves a mount: a link at a time, one per server.
 struct Server {
     link: Arc<Link>,
@@ -383,6 +395,9 @@ pub struct ServedFs {
     root: Arc<Node>,
     next_ino: AtomicU64,
     dirs: Mutex<Dirs>,
+    /// Every node known, by its path: what a listing that is not kept
+    /// ([`Self::listing`]) takes its nodes from. See [`Self::node_of`].
+    nodes: Mutex<Nodes>,
     /// The filesystem's numbers, once asked.
     info: Mutex<Option<Numbers>>,
     /// Something was written since: the free space is another number.
@@ -485,6 +500,10 @@ impl ServedFs {
                 dirtied: AtomicU64::new(0),
             }),
             next_ino: AtomicU64::new(2),
+            nodes: Mutex::new(Nodes {
+                by_path: BTreeMap::new(),
+                sweep_at: NODES_SWEEP_MIN,
+            }),
             dirs: Mutex::new(Dirs {
                 listed: BTreeMap::new(),
                 changing: 0,
@@ -516,8 +535,45 @@ impl ServedFs {
         }
     }
 
-    /// The node of the entry the server described, in the directory `dir`.
+    /// The node of the entry the server described, in the directory `dir`:
+    /// the one the kernel knows by that path already, when there is one.
+    ///
+    /// A listing made while a directory was being changed is not kept, and
+    /// made anew the next time: with a new node for each entry, a file had
+    /// two numbers and two page caches, a removal found the node with no
+    /// open file while the other had one, and a write went to a node of a
+    /// file that had been made again since.
     fn node_of(&self, dir: &str, entry: &Entry) -> Arc<Node> {
+        let path = join_path(dir, &entry.name);
+        let mut nodes = self.nodes.lock();
+        let known = nodes.by_path.get(&path).and_then(Weak::upgrade);
+        if let Some(node) = known.filter(|node| {
+            node.is_dir == entry.is_dir
+                && !node.is_gone()
+                && !node.unlinked.load(Ordering::Acquire)
+                && *node.path.lock() == path
+        }) {
+            return node;
+        }
+        let node = self.new_node(path.clone(), entry);
+        Self::put_node(&mut nodes, path, &node);
+        node
+    }
+
+    /// `node` is known by `path` from now on.
+    fn index(&self, path: &str, node: &Arc<Node>) {
+        Self::put_node(&mut self.nodes.lock(), path.to_string(), node);
+    }
+
+    fn put_node(nodes: &mut Nodes, path: String, node: &Arc<Node>) {
+        nodes.by_path.insert(path, Arc::downgrade(node));
+        if nodes.by_path.len() >= nodes.sweep_at {
+            nodes.by_path.retain(|_, node| node.strong_count() > 0);
+            nodes.sweep_at = (nodes.by_path.len() * 2).max(NODES_SWEEP_MIN);
+        }
+    }
+
+    fn new_node(&self, path: String, entry: &Entry) -> Arc<Node> {
         Arc::new(Node {
             ino: self.next_ino.fetch_add(1, Ordering::Relaxed),
             is_dir: entry.is_dir,
@@ -526,7 +582,7 @@ impl ServedFs {
             gid: AtomicU32::new(entry.gid),
             nlink: AtomicU32::new(entry.nlink),
             rdev: entry.rdev,
-            path: Mutex::new(join_path(dir, &entry.name)),
+            path: Mutex::new(path),
             size: AtomicU64::new(if entry.is_dir { 0 } else { entry.size }),
             mtime: AtomicI64::new(entry.mtime),
             atime: AtomicI64::new(entry.atime),
@@ -1458,8 +1514,15 @@ impl INode for ServedINode {
             .ok_or(FsError::EntryNotFound)?;
         drop(listing);
         // The other directory's entries too, so that what is replaced there
-        // is known to be.
-        self.fs.listing(&to_dir)?;
+        // is known to be, whether its listing is kept or not.
+        let to_listing = self.fs.listing(&to_dir)?;
+        let target_node = self
+            .fs
+            .position(&to_listing, new_name)
+            .and_then(|at| to_listing[at].clone())
+            .map(|slot| slot.node)
+            .filter(|target| !Arc::ptr_eq(target, &node));
+        drop(to_listing);
         let old_path = node.path();
         let new_path = join_path(&to_dir, new_name);
         if old_path == new_path {
@@ -1508,9 +1571,9 @@ impl INode for ServedINode {
                         },
                     );
                 }
-                // Nowhere to keep it: the next listing makes a new node of
-                // it, and this one must not go on as a second.
-                None => node.gone.store(true, Ordering::Release),
+                // Nowhere to keep it: the next listing finds it by its new
+                // path ([`ServedFs::node_of`]), and so does what it replaced.
+                None => replaced = target_node.clone(),
             }
             if let Some(replaced) = &replaced {
                 replaced.gone.store(true, Ordering::Release);
@@ -1519,6 +1582,7 @@ impl INode for ServedINode {
                 }
             }
             *node.path.lock() = new_path.clone();
+            self.fs.index(&new_path, &node);
             if node.is_dir {
                 // What was listed below it is below its new path.
                 let below: Vec<String> = dirs
@@ -1533,7 +1597,9 @@ impl INode for ServedINode {
                     };
                     let is = alloc::format!("{new_path}{}", &was[old_path.len()..]);
                     for slot in listing.iter().flatten() {
-                        *slot.node.path.lock() = join_path(&is, &slot.name);
+                        let path = join_path(&is, &slot.name);
+                        *slot.node.path.lock() = path.clone();
+                        self.fs.index(&path, &slot.node);
                     }
                     dirs.listed.insert(is, listing);
                 }

@@ -1748,3 +1748,32 @@ fn two_open_files_appending_to_one_served_log_lose_nothing() {
         assert!(record.iter().all(|b| *b == record[0]));
     }
 }
+
+/// A listing made while a directory is being changed is not kept, and is
+/// made again each time: its entries are still the nodes the kernel knows,
+/// one number and one size for each file, and a file renamed into a
+/// directory whose listing is not kept is still the file that is open.
+#[test]
+fn a_listing_that_is_not_kept_gives_the_nodes_that_are_known() {
+    let mount = Mount::new();
+    let root = mount.root();
+    let changing = mount.fs.changing_dirs();
+    let one = root.find("Readme.TXT").unwrap();
+    let two = root.find("Readme.TXT").unwrap();
+    assert!(mount.fs.dirs.lock().listed.is_empty());
+    assert_eq!(one.metadata().unwrap().inode, two.metadata().unwrap().inode);
+    assert_eq!(one.write_at(10_000, b"grown"), Ok(5));
+    assert_eq!(two.metadata().unwrap().size, 10_005);
+    // Renamed into a directory whose listing is not kept: the same file.
+    let docs = root.find("docs").unwrap();
+    root.move_("Readme.TXT", &docs, "moved").unwrap();
+    let moved = docs.find("moved").unwrap();
+    assert_eq!(
+        moved.metadata().unwrap().inode,
+        one.metadata().unwrap().inode
+    );
+    let mut buf = [0u8; 5];
+    assert_eq!(one.read_at(10_000, &mut buf), Ok(5));
+    assert_eq!(&buf, b"grown");
+    drop(changing);
+}
