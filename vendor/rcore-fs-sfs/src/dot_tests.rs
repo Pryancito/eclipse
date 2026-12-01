@@ -112,3 +112,33 @@ fn unlink_of_dot_or_dotdot_is_refused() -> Result<()> {
 
     sfs.sync()
 }
+
+/// A removed directory that something still holds (a cwd, an open fd) keeps
+/// its `..` entry, and that names a parent which may be gone as well: `rm -rf`
+/// of a tree under a shell sitting in it. Looking `..` up, or listing the
+/// directory, called `get_inode` on the parent's freed inode and died in its
+/// `assert!(!self.free_map.read()[id])`. A removed directory names nothing.
+#[test]
+fn a_removed_directory_names_nothing_even_when_its_parent_is_gone() -> Result<()> {
+    let sfs = _new_sfs();
+    let root = sfs.root_inode();
+    let parent = root.create("p", FileType::Dir, 0o777)?;
+    let child = parent.create("c", FileType::Dir, 0o777)?;
+    parent.unlink("c")?;
+    drop(parent);
+    root.unlink("p")?;
+
+    assert!(matches!(child.find(".."), Err(FsError::EntryNotFound)));
+    assert!(matches!(
+        child.get_entry_with_metadata(1),
+        Err(FsError::EntryNotFound)
+    ));
+    assert!(matches!(child.get_entry(0), Err(FsError::EntryNotFound)));
+    assert!(matches!(
+        child.create("x", FileType::File, 0o777),
+        Err(FsError::DirRemoved)
+    ));
+    // Still itself, the way a cwd that was removed still is.
+    assert_eq!(child.find(".")?.metadata()?.inode, child.metadata()?.inode);
+    Ok(())
+}

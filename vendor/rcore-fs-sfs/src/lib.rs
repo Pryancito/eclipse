@@ -599,6 +599,13 @@ impl INodeImpl {
         disk_inode.nlinks -= 1;
         self.write_through(&mut disk_inode);
     }
+    /// A directory that was removed while something still holds it. Its `.`
+    /// and `..` are still in it, and `..` names a parent that may have been
+    /// removed and freed as well, so it lists nothing and its `..` is not
+    /// looked up -- `get_inode` on a freed id is a panic.
+    fn removed(&self) -> bool {
+        self.disk_inode.read().nlinks == 0
+    }
     /// An inode loaded through a directory entry that says nothing links to
     /// it: an image written before link counts went to the device at once
     /// (see `nlinks_inc`), by a boot that never synced. Left at zero, its
@@ -1039,6 +1046,9 @@ impl vfs::INode for INodeImpl {
             return Err(FsError::NotDir);
         }
         let _namespace = self.fs.namespace.read();
+        if name == ".." && self.removed() {
+            return Err(FsError::EntryNotFound);
+        }
         let inode_id = self.get_file_inode_id(name).ok_or(FsError::EntryNotFound)?;
         Ok(self.fs.get_inode(inode_id))
     }
@@ -1046,7 +1056,7 @@ impl vfs::INode for INodeImpl {
         if self.disk_inode.read().type_ != FileType::Dir {
             return Err(FsError::NotDir);
         }
-        if id >= self.disk_inode.read().size as usize / DIRENT_SIZE {
+        if self.removed() || id >= self.disk_inode.read().size as usize / DIRENT_SIZE {
             return Err(FsError::EntryNotFound);
         };
         let entry = self.read_direntry(id)?;
@@ -1058,7 +1068,7 @@ impl vfs::INode for INodeImpl {
             return Err(FsError::NotDir);
         }
         let _namespace = self.fs.namespace.read();
-        if id >= self.disk_inode.read().size as usize / DIRENT_SIZE {
+        if self.removed() || id >= self.disk_inode.read().size as usize / DIRENT_SIZE {
             return Err(FsError::EntryNotFound);
         };
         let entry = self.read_direntry(id)?;
