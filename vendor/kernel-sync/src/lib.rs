@@ -62,7 +62,10 @@ cfg_if::cfg_if! {
         // other two kept their own (drifted) maps.
         pub use interrupt::{
             bogus_cpu_id_events, clear_logical_cpu_id, current_cpu_id, current_cpu_id_via_apic,
-            hardware_id_of, lock_depth, set_logical_cpu_id, with_ap_boot_logical,
+            hardware_id_of, lock_depth, set_logical_cpu_id, spin_lock_depth, with_ap_boot_logical,
+        };
+        pub use interrupt::{
+            give_spin_lock_depth, spin_lock_disown, spin_lock_reown, take_spin_lock_depth,
         };
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         pub use interrupt::{hardware_apic_id, set_phys_virt_offset};
@@ -86,7 +89,10 @@ cfg_if::cfg_if! {
         // other two kept their own (drifted) maps.
         pub use interrupt::{
             bogus_cpu_id_events, clear_logical_cpu_id, current_cpu_id, current_cpu_id_via_apic,
-            hardware_id_of, lock_depth, set_logical_cpu_id, with_ap_boot_logical,
+            hardware_id_of, lock_depth, set_logical_cpu_id, spin_lock_depth, with_ap_boot_logical,
+        };
+        pub use interrupt::{
+            give_spin_lock_depth, spin_lock_disown, spin_lock_reown, take_spin_lock_depth,
         };
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         pub use interrupt::{hardware_apic_id, set_phys_virt_offset};
@@ -157,6 +163,26 @@ cfg_if::cfg_if! {
         pub fn lock_depth() -> i32 {
             0
         }
+
+        /// Hosted twin of the bare-metal count of held `spin` locks. A hosted
+        /// `spin` reports to no kernel (see `vendor/spin/src/held.rs`), so 0.
+        pub fn spin_lock_depth() -> i32 {
+            0
+        }
+
+        /// Hosted no-op twin: there is no count to take a lock out of.
+        pub fn spin_lock_disown() {}
+
+        /// Hosted no-op twin of the bare-metal `spin_lock_reown`.
+        pub fn spin_lock_reown() {}
+
+        /// Hosted twin: no count, so a parked frame takes nothing with it.
+        pub fn take_spin_lock_depth() -> i32 {
+            0
+        }
+
+        /// Hosted no-op twin of the bare-metal `give_spin_lock_depth`.
+        pub fn give_spin_lock_depth(_held: i32) {}
 
         /// Hosted twin of the dense logical cpu id. Host test builds (e.g.
         /// `cargo test -p linux-object`, which links zcore-drivers) run on one

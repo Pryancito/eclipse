@@ -30,9 +30,10 @@
 //! reserved for the few conditions under which isolation is genuinely unsafe or
 //! impossible:
 //!
-//! - the CPU holds any kernel lock (`lock::lock_depth() != 0`): it was in the
-//!   middle of mutating shared state, and that lock would never be released.
-//!   This is the one hard, non-negotiable gate;
+//! - the CPU holds any lock: a kernel lock (`lock::lock_depth() != 0`) or a
+//!   `spin` lock (`lock::spin_lock_depth() != 0`). It was in the middle of
+//!   mutating shared state, and that lock would never be released. This is
+//!   the one hard, non-negotiable gate;
 //! - the fault is not on a coroutine stack at all (neither
 //!   `current_task_abandonable()` nor `current_executor_abandonable()`): there
 //!   is literally nothing to switch off of, so isolation is impossible. A fault
@@ -53,10 +54,18 @@
 //! that is exactly when staying up to name the culprit is most valuable, and
 //! the leak is bounded by [`MAX_CONTAINED`].
 //!
-//! The `lock_depth` gate is necessary, not sufficient: a handful of scheduler
-//! and console locks are external `spin::Mutex`es that do not count towards it.
-//! The case that matters — the kernel objects (process, thread, VMAR, files) —
-//! does use `lock::Mutex` and so is covered.
+//! The gate covers both kinds of lock the kernel takes. The kernel objects
+//! (process, thread, VMAR, files) use `lock::Mutex`, which counts itself in
+//! `lock_depth`. Everything else -- the vendored filesystems (sfs's
+//! `namespace` and `free_map`), the scheduler, the drivers -- uses the `spin`
+//! crate, and only since `vendor/spin` reports to `lock::spin_lock_depth` does
+//! the gate see those: before, a panic in sfs `get_inode` under `find()`'s
+//! `namespace.read()` was contained, the read lock leaked, and every CPU that
+//! later wanted the namespace for writing spun on it for good (CPUs lost on
+//! aarch64). Still invisible to it: the console's locks, which have a
+//! recovery of their own (a panic write steals them), and the `spin` 0.5 and
+//! 0.7 that `lazy_static`'s initializer and `buddy_system_allocator`'s
+//! `LockedHeap` (not the kernel heap, which has its own) bring in.
 //!
 //! `PANICONOOPS=1` on the kernel command line turns all of this off and
 //! restores the previous behaviour (halt on the first fault), which is what one
@@ -156,6 +165,39 @@ fn claim_fault_budget() -> Option<u32> {
     }
 }
 
+/// The locks this CPU holds, when they forbid containment.
+///
+/// Two counts, because the kernel takes two kinds of lock: its own
+/// (`lock::Mutex` & co., which mask interrupts and count in `lock_depth`) and
+/// the `spin` crate's (which do not, and count in `spin_lock_depth`). Either
+/// one non-zero forbids, `i32::MAX` included: that is a CPU with no id, which
+/// cannot say that it holds nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HeldLocks {
+    kernel: i32,
+    spin: i32,
+}
+
+impl HeldLocks {
+    fn forbid(kernel: i32, spin: i32) -> Option<Self> {
+        (kernel != 0 || spin != 0).then_some(Self { kernel, spin })
+    }
+}
+
+impl core::fmt::Display for HeldLocks {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        match (self.kernel, self.spin) {
+            (k, 0) => write!(f, "the CPU holds {} kernel lock(s)", k),
+            (0, s) => write!(f, "the CPU holds {} spin lock(s)", s),
+            (k, s) => write!(
+                f,
+                "the CPU holds {} kernel lock(s) and {} spin lock(s)",
+                k, s
+            ),
+        }
+    }
+}
+
 /// Try to contain the fault `what` by killing only whoever caused it.
 ///
 /// **Does not return** if it succeeds: the CPU goes back to the scheduler and
@@ -213,13 +255,13 @@ pub fn try_contain(what: &str, restore_kd: Option<u32>) {
         CONTAINING.fetch_and(!bit, Ordering::SeqCst);
     };
 
-    // HARD SAFETY GATE — the one condition that is never negotiable. A kernel
-    // object lock held here (process/thread/VMAR/file `lock::Mutex`) would never
-    // be released if we abandoned the coroutine, wedging every later waiter with
-    // interrupts off. Halting is strictly better than that.
-    let depth = lock::lock_depth();
-    if depth != 0 {
-        return decline(format_args!("the CPU holds {} kernel lock(s)", depth));
+    // HARD SAFETY GATE — the one condition that is never negotiable. A lock
+    // held here (a process/thread/VMAR/file `lock::Mutex`, a filesystem's
+    // `spin::RwLock`) would never be released if we abandoned the coroutine,
+    // wedging every later waiter, kernel locks with interrupts off. Halting is
+    // strictly better than that.
+    if let Some(held) = HeldLocks::forbid(lock::lock_depth(), lock::spin_lock_depth()) {
+        return decline(format_args!("{}", held));
     }
 
     // ── Heuristic attribution ────────────────────────────────────────────────
@@ -601,5 +643,67 @@ mod tests {
         }
         assert_eq!(seen, u64::MAX);
         assert_eq!(lock::MAX_CORE_NUM, 64, "the mask is sized to this");
+    }
+
+    #[test]
+    fn a_cpu_holding_no_lock_may_be_contained() {
+        assert_eq!(HeldLocks::forbid(0, 0), None);
+    }
+
+    /// Either kind of lock forbids, and so does a count that is not a count
+    /// (a CPU with no id answers `i32::MAX`; nothing should answer below 0).
+    #[test]
+    fn any_held_lock_of_either_kind_forbids_containment() {
+        for (kernel, spin) in [(1, 0), (0, 1), (2, 3), (0, -1), (i32::MAX, i32::MAX)] {
+            let held = HeldLocks::forbid(kernel, spin);
+            assert_eq!(held, Some(HeldLocks { kernel, spin }), "{kernel}/{spin}");
+        }
+    }
+
+    #[test]
+    fn the_refusal_names_the_kind_of_lock() {
+        extern crate std;
+        use std::string::ToString;
+        let say = |k, s| HeldLocks::forbid(k, s).unwrap().to_string();
+        assert_eq!(say(2, 0), "the CPU holds 2 kernel lock(s)");
+        assert_eq!(say(0, 1), "the CPU holds 1 spin lock(s)");
+        assert_eq!(
+            say(1, 1),
+            "the CPU holds 1 kernel lock(s) and 1 spin lock(s)"
+        );
+    }
+
+    /// The fault that lost CPUs on aarch64: sfs `find()` holds
+    /// `namespace.read()` and `get_inode` panics under it. With the `spin`
+    /// crate's accounting routed to a count of this thread's (what the kernel
+    /// keeps per CPU, see `lock::spin_lock_depth`), the gate must refuse while
+    /// the guard is alive -- it used to see 0 and contain, leaking the read
+    /// lock -- and admit again once it is gone.
+    #[test]
+    fn a_panic_under_a_held_spin_lock_is_not_contained() {
+        extern crate std;
+        use core::cell::Cell;
+        std::thread_local! {
+            static SPIN: Cell<i32> = const { Cell::new(0) };
+        }
+        static HOOKS: spin::held::HostHooks = spin::held::HostHooks {
+            acquiring: || SPIN.with(|c| c.set(c.get() + 1)),
+            released: || SPIN.with(|c| c.set(c.get() - 1)),
+        };
+        spin::held::set_host_hooks(Some(&HOOKS));
+        let gate = || HeldLocks::forbid(0, SPIN.with(|c| c.get()));
+
+        let namespace = spin::RwLock::new(());
+        let free_map = spin::Mutex::new(());
+        assert_eq!(gate(), None);
+        {
+            let _find = namespace.read();
+            assert_eq!(gate(), Some(HeldLocks { kernel: 0, spin: 1 }));
+            let _alloc = free_map.lock();
+            assert_eq!(gate(), Some(HeldLocks { kernel: 0, spin: 2 }));
+        }
+        assert_eq!(gate(), None, "a released lock still forbids");
+        let _rename = namespace.write();
+        assert!(gate().is_some());
     }
 }
