@@ -282,8 +282,8 @@ const _: () = assert!(executor::GUARD_SIZE != executor::TOP_GUARD_SIZE);
 
 // ── Page-table frames reserved for splitting huge mappings ───────────────────
 //
-// On riscv64 and aarch64 the kernel heap is a window of the physmap, and the
-// kernel page table covers the physmap with 2 MiB pages. A guard band inside
+// On riscv64 the kernel heap is a window of the physmap, and the kernel page
+// table covers the physmap with 2 MiB pages. A guard band inside
 // one of those cannot be taken away a page at a time: the smallest thing the
 // entry can describe is the whole 2 MiB. So `install` splits the covering
 // entry into 4 KiB ones first — same physical range, same flags, finer
@@ -303,7 +303,39 @@ const _: () = assert!(executor::GUARD_SIZE != executor::TOP_GUARD_SIZE);
 // regions that ever host one settles quickly. Running out is not a failure:
 // `install` refuses that band and the scheduler keeps its soft canary, which
 // is exactly what happened for every band before this existed.
+//
+// Not on aarch64: see [`SPLITS_LIVE_BLOCKS`].
 const SPLIT_POOL_FRAMES: usize = 128;
+
+/// Whether [`ensure_4k`] may split a huge entry of the live kernel page table.
+///
+/// **Never on aarch64.** Replacing a valid block descriptor with a table
+/// descriptor is a change of block size, and the ARM ARM ("Using
+/// break-before-make when updating translation table entries") requires
+/// break-before-make for it: invalidate the entry, TLBI broadcast, then write
+/// the table. Without that, a CPU that holds the 2 MiB translation in its TLB
+/// and walks the new 4 KiB one too may take a TLB conflict abort, or use an
+/// amalgamation of the two. And break-before-make itself is not an option
+/// here: these entries map the kernel heap, which every other CPU is using
+/// while `Executor::new` runs, so the "break" window would fault them on
+/// their own heap. FEAT_BBM level 2 lifts the requirement only in part (a
+/// conflict abort is still allowed, which is why Linux takes the relaxed path
+/// only on a list of cores known never to raise one), so it is not trusted
+/// either.
+///
+/// Nothing is lost by refusing: `vm::init_kernel_page_table` maps every RAM
+/// region with 4 KiB pages from the start, before any secondary CPU runs, so
+/// a coroutine stack -- heap, boot pool or `.bss` -- never lies under a block
+/// on aarch64, and this path was never taken there. If one ever does, the
+/// band is refused (the scheduler's soft canary, which is what every band had
+/// before hard guards), and said once, rather than the live block split.
+///
+/// riscv64 has no such rule (the privileged spec allows a superpage to be
+/// replaced by a table of the same translations followed by `sfence.vma`),
+/// and x86-64 allows a change of page size that keeps the frames and the
+/// attributes (Intel SDM vol. 3, "Details of TLB Use"), which is what a
+/// split does.
+const SPLITS_LIVE_BLOCKS: bool = !cfg!(target_arch = "aarch64");
 /// The reserve itself lives in `crate::phys_watch`, where every build compiles
 /// it.
 static SPLIT_POOL: FramePool<SPLIT_POOL_FRAMES> = FramePool::new();
@@ -324,6 +356,10 @@ static SPLIT_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 
 /// Reserve the page-table frames [`ensure_4k`] will need. Called from `init`.
 fn fill_split_pool() {
+    if !SPLITS_LIVE_BLOCKS {
+        // Nothing would ever draw on it: 512 KiB kept for the frame pool.
+        return;
+    }
     for _ in 0..SPLIT_POOL_FRAMES {
         let Some(frame) = PhysFrame::new_zero() else {
             break;
@@ -348,6 +384,9 @@ fn fill_split_pool() {
 /// a CPU in `Executor::new` waits for a few hundred stores at most. A frame
 /// that did not fit goes back to the allocator.
 pub fn refill_split_pool() -> usize {
+    if !SPLITS_LIVE_BLOCKS {
+        return 0;
+    }
     let want = SPLIT_POOL_FRAMES.saturating_sub(SPLIT_POOL.available());
     if want == 0 {
         return 0;
@@ -399,6 +438,17 @@ pub fn split_pool_stats() -> (usize, usize, usize) {
 /// leaves the mapping describing exactly the same memory, so a band that is
 /// refused afterwards costs nothing but the frames.
 fn ensure_4k(pt: &mut PageTable, base: usize, size: usize) -> Result<(), BandRefusal> {
+    ensure_4k_with(pt, base, size, SPLITS_LIVE_BLOCKS)
+}
+
+/// [`ensure_4k`] with [`SPLITS_LIVE_BLOCKS`] as a parameter, so the host can
+/// test the aarch64 answer too.
+fn ensure_4k_with(
+    pt: &mut PageTable,
+    base: usize,
+    size: usize,
+    may_split: bool,
+) -> Result<(), BandRefusal> {
     // Taken by spinning with the shootdown queue pumped, not with `lock()`:
     // the holder flushes every CPU before it lets go (below), and this runs
     // from `Executor::new` with interrupts off, so a waiter that only spun
@@ -415,6 +465,20 @@ fn ensure_4k(pt: &mut PageTable, base: usize, size: usize) -> Result<(), BandRef
         let vaddr = base + off;
         match pt.query(vaddr) {
             Ok((_, _, crate::vm::PageSize::Size4K)) => continue,
+            // Not on this architecture: see `SPLITS_LIVE_BLOCKS`.
+            Ok((_, _, size)) if !may_split => {
+                use core::sync::atomic::AtomicBool;
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Ordering::Relaxed) {
+                    warn!(
+                        "stack_guard: {:#x} is under a {:?} block of the live kernel page \
+                         table; not splitting it (ARMv8 wants break-before-make for that), \
+                         such bands keep the soft canary",
+                        vaddr, size
+                    );
+                }
+                return Err(guard_band::refuse_huge(size));
+            }
             // Anything bigger: split it, and the rest of the pages it covered
             // come back as 4 KiB on their own turn through this loop.
             Ok(_) => {}
@@ -609,12 +673,13 @@ fn install(guard_base: usize, guard_size: usize) -> bool {
     // left behind by lazy TLB.
     let mut pt = current_table();
 
-    // Huge mappings first. On riscv64 and aarch64 the kernel heap is part of
-    // the physmap, which the kernel page table covers with 2 MiB pages, so
-    // every band landed here as "band is covered by a 1 GiB PTE" / "2 MiB PTE"
-    // and every coroutine stack on those architectures ran with a soft canary
-    // and no hard guard. Splitting the covering entries into 4 KiB ones
-    // changes nothing about what is mapped where — see `SPLIT_POOL`.
+    // Huge mappings first. On riscv64 the kernel heap is part of the physmap,
+    // which the kernel page table covers with 2 MiB pages, so every band
+    // landed here as "band is covered by a 1 GiB PTE" / "2 MiB PTE" and every
+    // coroutine stack there ran with a soft canary and no hard guard.
+    // Splitting the covering entries into 4 KiB ones changes nothing about
+    // what is mapped where — see `SPLIT_POOL`. aarch64 maps its RAM with
+    // 4 KiB pages and never splits: see `SPLITS_LIVE_BLOCKS`.
     if let Err(reason) = ensure_4k(&mut pt, guard_base, guard_size) {
         return refuse(reason);
     }
@@ -776,9 +841,10 @@ pub fn quarantine_protect(usable_base: usize, size: usize) -> bool {
         return refuse(reason);
     }
     let mut pt = current_table();
-    // Split the covering huge entries first, exactly as `install` does. Without
-    // this the quarantine was silently unavailable on riscv64 and aarch64,
-    // where the kernel heap is a window of a physmap mapped with 2 MiB pages:
+    // Split the covering huge entries first, exactly as `install` does (and,
+    // as there, never on aarch64: see `SPLITS_LIVE_BLOCKS`). Without this the
+    // quarantine was silently unavailable on riscv64, where the kernel heap
+    // is a window of a physmap mapped with 2 MiB pages:
     // every region arrived covered by a huge PTE, every call returned `false`,
     // and the only outward sign was that the use-after-free writer was never
     // caught on those architectures.
@@ -1038,6 +1104,34 @@ mod tests {
         assert!(!is_guard_fault(huge));
         assert_eq!(entry(huge).map(|e| e.2), Some(PageSize::Size2M));
         assert!(split_pool_stats().2 > 0, "counted as a missing frame");
+    }
+
+    /// aarch64: a live block is never split (no break-before-make is
+    /// possible under other CPUs' heap). The band is refused as covered by
+    /// the block, the block is left as it was, and no frame is drawn.
+    #[test]
+    fn where_live_blocks_are_not_split_a_band_under_one_is_refused_untouched() {
+        let _g = fresh();
+        let huge = BASE + 0x3800_0000;
+        map_2m(huge, RW);
+        drain_split_pool();
+        assert_eq!(refill_split_pool(), SPLIT_POOL_FRAMES);
+        let (_, spent, _) = split_pool_stats();
+        let band = huge + 0x10_0000;
+        assert_eq!(
+            ensure_4k_with(&mut current_table(), band, executor::TOP_GUARD_SIZE, false),
+            Err(BandRefusal::Huge2M)
+        );
+        assert_eq!(entry(huge).map(|e| e.2), Some(PageSize::Size2M));
+        assert!(current_table().is_present(band));
+        assert_eq!(split_pool_stats().1, spent, "no frame drawn");
+        // Already 4 KiB: nothing to split, so nothing to refuse.
+        let fine = BASE + 0x3900_0000;
+        map_4k(fine, executor::TOP_GUARD_SIZE, RW);
+        assert_eq!(
+            ensure_4k_with(&mut current_table(), fine, executor::TOP_GUARD_SIZE, false),
+            Ok(())
+        );
     }
 
     #[test]

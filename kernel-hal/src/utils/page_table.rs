@@ -218,6 +218,13 @@ impl<L: PageTableLevel, PTE: GenericPTE> PageTableImpl<L, PTE> {
     /// The caller flushes the TLB — every CPU's, for a kernel mapping — before
     /// relying on the finer entries.
     ///
+    /// The parent is replaced in one store, with no break-before-make. That
+    /// is allowed on x86-64 and riscv64 for a split, which keeps the frames
+    /// and the attributes, but **not on aarch64**, where a change of block
+    /// size on a live entry needs break-before-make (TLB conflict aborts
+    /// otherwise). So no aarch64 caller may use this on a live table: the
+    /// one caller, `stack_guard::ensure_4k`, does not (`SPLITS_LIVE_BLOCKS`).
+    ///
     /// On a 3-level page table (Sv39) the 1 GiB leaves *are* top-level entries,
     /// and `pt_clone_kernel_space` copies those by value: splitting one after
     /// an address space has been cloned would be invisible to that clone. The
