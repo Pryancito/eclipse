@@ -77,6 +77,14 @@ pub trait IrqScheme: Scheme {
         unimplemented!()
     }
 
+    /// Ask that `irq_num` keep reaching *some* CPU while any one of them is
+    /// stuck: under the default `irq_routing=spread` it is delivered to every
+    /// online CPU instead of one. For the console, whose interrupt is the one
+    /// a person needs when something else has gone wrong. Call it before the
+    /// line is unmasked. A controller that routes everything to one place
+    /// ignores it.
+    fn route_to_every_cpu(&self, _irq_num: usize) {}
+
     /// Init irq for current cpu.
     /// Some IRQ hardware requires per-CPU initialization.
     fn init_hart(&self) {

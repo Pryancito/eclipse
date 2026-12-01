@@ -19,6 +19,13 @@ pub mod bcm2712_mip;
 /// entry, when an IOMMU remaps interrupts.
 pub mod remap;
 
+/// Which CPUs a shared device interrupt goes to (`irq_routing=`).
+pub mod routing;
+
+/// Who is told about each interrupt a controller dispatches, for the per-CPU
+/// counts in `/proc/interrupts`.
+pub mod observe;
+
 cfg_if::cfg_if! {
     if #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))] {
         mod riscv_intc;

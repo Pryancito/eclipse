@@ -82,6 +82,9 @@ pub(super) fn init() -> DeviceResult {
     }
     // Before the probe: a disk it finds may be one to leave alone.
     let cmdline = super::cmdline();
+    // Before the device-tree walk builds the PLIC, which reads it once.
+    crate::cmdline::apply_irq_routing(&cmdline);
+    crate::kstats::install_irq_observer();
     let (udriver, net_by_default) = crate::cmdline::user_devices(&cmdline);
     zcore_drivers::user::set_reservation(udriver, net_by_default);
     // The first virtio input devices, for their drivers in userspace,

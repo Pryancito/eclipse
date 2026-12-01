@@ -270,6 +270,31 @@ pub fn smp_limit(cmdline: &str) -> Option<usize> {
     Some(n.clamp(1, crate::config::MAX_CORE_NUM as u64) as usize)
 }
 
+/// `irq_routing=spread|all|boot`: which CPUs shared device interrupts go to
+/// (see `zcore_drivers::irq::routing`). `None` when unset or spelled wrong,
+/// which keeps the default, `spread`.
+///
+/// Honoured by the GICv2 (aarch64) and the PLIC (riscv64). x86_64 keeps
+/// sending every IOAPIC line and MSI to the boot processor whatever it says.
+pub fn irq_routing(cmdline: &str) -> Option<zcore_drivers::irq::routing::IrqRouting> {
+    value(cmdline, "irq_routing").and_then(zcore_drivers::irq::routing::parse)
+}
+
+/// Apply `irq_routing=` before the interrupt controller is built, and say
+/// what is in force. Called by the architectures that honour it.
+pub fn apply_irq_routing(cmdline: &str) {
+    use zcore_drivers::irq::routing;
+    if let Some(r) = irq_routing(cmdline) {
+        routing::set_routing(r);
+    } else if value(cmdline, "irq_routing").is_some() {
+        warn!(
+            "irq_routing: unknown value {:?}; keeping {:?} (spread|all|boot)",
+            value(cmdline, "irq_routing").unwrap_or(""),
+            routing::routing().name()
+        );
+    }
+}
+
 /// The command line out of a NUL-terminated byte string, which is the shape a
 /// device tree's `/chosen/bootargs` property has.
 ///
@@ -1189,5 +1214,27 @@ mod aarch64_boot_cmdline_tests {
             body.contains("super::cmdline()"),
             "probe_devicetree no longer takes the command line from the owned copy"
         );
+    }
+}
+
+#[cfg(test)]
+mod irq_routing_tests {
+    #[test]
+    fn irq_routing_reads_its_three_values_and_nothing_else() {
+        use zcore_drivers::irq::routing::IrqRouting;
+        assert_eq!(
+            super::irq_routing("LOG=warn:irq_routing=all"),
+            Some(IrqRouting::All)
+        );
+        assert_eq!(
+            super::irq_routing("irq_routing=boot:smp=4"),
+            Some(IrqRouting::Boot)
+        );
+        assert_eq!(
+            super::irq_routing("irq_routing=spread"),
+            Some(IrqRouting::Spread)
+        );
+        assert_eq!(super::irq_routing("irq_routing=nope"), None);
+        assert_eq!(super::irq_routing("LOG=warn"), None);
     }
 }

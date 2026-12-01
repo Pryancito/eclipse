@@ -8,7 +8,7 @@
 
 use crate::config::MAX_CORE_NUM;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 /// Number of interrupt vectors tracked individually (x86 IDT is 256 wide).
 const NVEC: usize = 256;
@@ -171,6 +171,11 @@ static TIMER_TICKS: AtomicU64 = AtomicU64::new(0);
 static TIMER_REARMS: AtomicU64 = AtomicU64::new(0);
 static IRQ_TOTAL: AtomicU64 = AtomicU64::new(0);
 static IRQ_COUNTS: [AtomicU64; NVEC] = [const { AtomicU64::new(0) }; NVEC];
+/// The same counts split by the CPU that took them, for `/proc/interrupts`:
+/// which core a device's interrupts land on is the whole question there.
+/// `u32`, as Linux's own per-CPU counts are; 64 KiB of `.bss`.
+static IRQ_PERCPU: [[AtomicU32; NVEC]; MAX_CORE_NUM] =
+    [const { [const { AtomicU32::new(0) }; NVEC] }; MAX_CORE_NUM];
 /// Idle-callback invocations and how many found deferred work pending. The
 /// scheduler only halts when the callback finds nothing, so a high "busy" ratio
 /// here means the idle path keeps finding work and the CPUs never sleep — the
@@ -1400,11 +1405,43 @@ pub fn nmi_rbp(cpu: usize) -> u64 {
 }
 
 /// Account one hardware interrupt on `vector`.
+///
+/// `vector` is the controller's own number: the IDT vector on x86_64, the GIC
+/// interrupt id on aarch64, the PLIC source on riscv64 (those two report
+/// through `zcore_drivers::irq::observe`, see [`install_irq_observer`]).
 pub fn note_irq(vector: usize) {
     IRQ_TOTAL.fetch_add(1, Relaxed);
     if vector < NVEC {
         IRQ_COUNTS[vector].fetch_add(1, Relaxed);
+        let cpu = crate::cpu::cpu_id() as usize;
+        if let Some(row) = IRQ_PERCPU.get(cpu) {
+            row[vector].fetch_add(1, Relaxed);
+        }
     }
+}
+
+/// Have the interrupt controllers in `zcore_drivers` report every interrupt
+/// they dispatch to [`note_irq`]. x86_64 counts at its own entry instead, so
+/// it does not call this.
+pub fn install_irq_observer() {
+    zcore_drivers::irq::observe::set_observer(note_irq);
+}
+
+/// `(vector, per-CPU counts for CPUs 0..ncpus)` for every vector that fired,
+/// in vector order: the body of `/proc/interrupts`.
+pub fn irq_percpu(ncpus: usize) -> Vec<(u16, Vec<u32>)> {
+    let ncpus = ncpus.min(MAX_CORE_NUM);
+    let mut rows = Vec::new();
+    for v in 0..NVEC {
+        let counts: Vec<u32> = IRQ_PERCPU[..ncpus]
+            .iter()
+            .map(|row| row[v].load(Relaxed))
+            .collect();
+        if counts.iter().any(|&c| c != 0) {
+            rows.push((v as u16, counts));
+        }
+    }
+    rows
 }
 
 /// A consistent-enough snapshot of the counters for rendering.
@@ -1707,6 +1744,25 @@ mod tests {
         }
         assert_eq!(irq_count(&snapshot(), V) - before, 5);
         assert!(snapshot().irq_total >= total_before + 5);
+    }
+
+    #[test]
+    fn note_irq_is_counted_against_the_cpu_that_took_it() {
+        // Vector 0xF3 is used by no other test.
+        const V: usize = 0xF3;
+        let Some(cpu) = current_slot() else { return };
+        let row = |s: &[(u16, Vec<u32>)]| {
+            s.iter()
+                .find(|(v, _)| *v as usize == V)
+                .map(|(_, c)| c.clone())
+                .unwrap_or_else(|| alloc::vec![0; cpu + 1])
+        };
+        let before = row(&irq_percpu(cpu + 1));
+        note_irq(V);
+        note_irq(V);
+        let after = row(&irq_percpu(cpu + 1));
+        assert_eq!(after[cpu] - before[cpu], 2);
+        assert_eq!(after.len(), cpu + 1, "one column per cpu asked for");
     }
 
     #[test]

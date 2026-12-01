@@ -359,6 +359,11 @@ fn register_interrupts(
             if irq_num != 0xffff_ffff {
                 info!("{MODULE}: register interrupts for {intc:?}: {device:?}, irq_num={irq_num}");
                 if irq.register_device(irq_num as _, device.inner()).is_ok() {
+                    // The console's interrupt is the one that has to keep
+                    // arriving when a CPU is stuck: see `irq::routing`.
+                    if matches!(device, Device::Uart(_)) {
+                        irq.route_to_every_cpu(irq_num as _);
+                    }
                     irq.unmask(irq_num as _)?;
                 } else {
                     // Used to be silent, and a device that never gets its
