@@ -2420,6 +2420,9 @@ impl StackLink {
     /// now and for the next stack when it comes. What goes is what only
     /// the process had: a connection it carried is over (`ENETDOWN`),
     /// for who was asleep on it too.
+    ///
+    /// Called with `pumping` held, so that no message of the stack is
+    /// halfway given to its sockets.
     fn gone(&self, turn: u64) {
         {
             let mut served = self.served.lock();
@@ -2465,7 +2468,17 @@ impl StackLink {
             handles: Vec::new(),
         };
         channel.write(msg).map_err(|_| {
-            self.gone(turn);
+            // The stack is gone, and it is let go of as the pump lets go
+            // of it: between two of its messages, never in the middle of
+            // one that is being given to its sockets, which would go on
+            // giving to a link with no stack (a connection made Open after
+            // its stack was forgotten, one accepted after the stack's
+            // numbers were). Whoever pumps now, this thread among them,
+            // finds the channel closed after what is left and lets go of
+            // it then; the link's task is woken by the close to do so.
+            if let Some(_pumping) = self.pumping.try_lock() {
+                self.gone(turn);
+            }
             LxError::ENETDOWN
         })
     }

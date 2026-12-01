@@ -2040,3 +2040,102 @@ fn a_ping_goes_past_any_backlog_and_its_answer_is_only_heard() {
     serving.pump();
     assert!(end.read().is_err(), "the kernel answers no ping");
 }
+
+/// A stream socket of `link` that does not wait.
+fn tcp_socket(link: &Arc<StackLink>) -> ServedTcpSocket {
+    let s = ServedTcpSocket::new(link.clone(), false).unwrap();
+    FileLike::set_flags(&s, OpenFlags::NON_BLOCK).unwrap();
+    s
+}
+
+fn tcp_read(s: &ServedTcpSocket, buf: &mut [u8]) -> SysResult {
+    async_std::task::block_on(Socket::read(s, buf)).0
+}
+
+/// `s` listens on `port`: its number, as the stack was told it.
+fn tcp_listens(stack: &Stack, s: &ServedTcpSocket, port: u16) -> u64 {
+    assert_eq!(Socket::bind(s, any(port)), Ok(0));
+    assert_eq!(Socket::listen(s), Ok(0));
+    let told = stack.told().unwrap();
+    let (op, sock) = parse_header(&told).unwrap();
+    assert_eq!(op, OP_LISTEN);
+    sock
+}
+
+/// The stack says `records`, in one message, and the kernel reads it.
+fn tcp_events(stack: &Stack, records: &[EventRecord<'_>]) {
+    let mut m = events_message();
+    for &(sock, what, number, bytes) in records {
+        push_event(&mut m, sock, what, number, bytes);
+    }
+    stack.say(m);
+}
+
+/// A stack that dies while the kernel is in the middle of what it said
+/// last: a write that finds it gone lets go of it only once that is all
+/// given. It let go at once, and the rest of the message was given to a
+/// link with no stack: a connect made Open with nobody to carry it (a read
+/// that waited for ever), and a connection accepted after the stack's
+/// numbers were forgotten (the next stack's same number reached it).
+#[test]
+fn a_stack_found_dead_in_the_middle_of_a_message_is_let_go_after_it() {
+    let _g = LOCK.lock();
+    let stack = stack();
+    let connecting = tcp_socket(&stack.link);
+    let to = Endpoint::Ip(at(HOST, 80));
+    assert_eq!(
+        async_std::task::block_on(Socket::connect(&connecting, to)),
+        Err(LxError::EINPROGRESS)
+    );
+    let (_, dialed) = parse_header(&stack.told().unwrap()).unwrap();
+    let listener = tcp_socket(&stack.link);
+    let listening = tcp_listens(&stack, &listener, 8090);
+    let (nobodys, new) = (ACCEPTED_BIT | 5, ACCEPTED_BIT | 6);
+    let mut m = events_message();
+    // For a listener that is gone: the kernel answers with a CLOSE, and
+    // that write finds the stack dead.
+    let bytes = accepted_bytes(nobodys, HOST, 40001);
+    push_event(&mut m, 999_999, EV_ACCEPTED, 500, &bytes);
+    let bytes = accepted_bytes(new, HOST, 40002);
+    push_event(&mut m, listening, EV_ACCEPTED, 500, &bytes);
+    push_event(&mut m, dialed, EV_CONNECTED, 100, &[]);
+    let Stack { link, end } = stack;
+    end.write(MessagePacket {
+        data: m,
+        handles: Vec::new(),
+    })
+    .unwrap();
+    drop(end);
+    link.pump();
+    assert!(link.is_down());
+    // What the dead stack had made is over with it.
+    let mut buf = [0u8; 8];
+    assert_eq!(tcp_read(&connecting, &mut buf), Err(LxError::ENETDOWN));
+    assert!(!link.table.lock().streams.contains_key(&new));
+    let (came, _) = async_std::task::block_on(Socket::accept(&listener)).unwrap();
+    let came = came.downcast_arc::<ServedTcpSocket>().ok().unwrap();
+    FileLike::set_flags(&*came, OpenFlags::NON_BLOCK).unwrap();
+    assert_eq!(tcp_read(&came, &mut buf), Err(LxError::ENETDOWN));
+}
+
+/// A connection the stack numbers with a number the kernel has for
+/// another is not kept, and the stack is told to close it rather than
+/// carry it for nobody. One without the stack's bit names no socket of
+/// the stack's, and nothing is told of it.
+#[test]
+fn an_accepted_connection_with_a_number_that_is_taken_is_closed() {
+    let _g = LOCK.lock();
+    let stack = stack();
+    let listener = tcp_socket(&stack.link);
+    let listening = tcp_listens(&stack, &listener, 8091);
+    let one = ACCEPTED_BIT | 1;
+    let bytes = accepted_bytes(one, HOST, 40001);
+    tcp_events(&stack, &[(listening, EV_ACCEPTED, 500, &bytes)]);
+    assert_eq!(stack.told(), None);
+    let again = accepted_bytes(one, HOST, 40002);
+    tcp_events(&stack, &[(listening, EV_ACCEPTED, 500, &again)]);
+    assert_eq!(stack.told(), Some(close_message(one)));
+    let kernels = accepted_bytes(77, HOST, 40003);
+    tcp_events(&stack, &[(listening, EV_ACCEPTED, 500, &kernels)]);
+    assert_eq!(stack.told(), None);
+}

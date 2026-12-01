@@ -533,17 +533,23 @@ impl StackLink {
                         return;
                     };
                     let mut table = self.table.lock();
-                    if new & ACCEPTED_BIT == 0 || table.streams.contains_key(&new) {
-                        warn!("user stack: an ACCEPTED with a number that is taken");
-                        return;
-                    }
                     let takes = stream.takes(&inner);
                     let theirs = if at.is_some() {
                         takes.six()
                     } else {
                         takes.four()
                     };
-                    if inner.waiting.len() >= WAITING_MAX || !theirs {
+                    if new & ACCEPTED_BIT == 0 {
+                        // A number of the kernel's, maybe another
+                        // socket's: nothing is said of it.
+                        warn!("user stack: an ACCEPTED with a number that is taken");
+                    } else if table.streams.contains_key(&new) {
+                        // The stack has the connection all the same: it is
+                        // told to close it, rather than carry it for
+                        // nobody.
+                        warn!("user stack: an ACCEPTED with a number that is taken");
+                        refuse = Some(close_message(new));
+                    } else if inner.waiting.len() >= WAITING_MAX || !theirs {
                         // Nobody accepts: the connection is not kept. Nor
                         // is one of IPv6 on a socket that is not, or one
                         // of IPv4 on a socket that is for IPv6 only.
