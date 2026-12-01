@@ -1,5 +1,4 @@
 use alloc::{boxed::Box, collections::VecDeque, string::String, sync::Arc};
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::sync::Mutex;
 
@@ -25,7 +24,19 @@ pub struct BufferedUart {
     inner: Arc<dyn UartScheme>,
     /// One drain at a time, so the interrupt and [`BufferedUart::poll`] on two
     /// CPUs cannot interleave their bytes in `buf`.
-    draining: AtomicBool,
+    ///
+    /// A lock that a second drain *waits* on, not a flag it gives up on. The
+    /// console's interrupt can be taken by several CPUs at once (it is routed
+    /// to every online one, see `irq::routing`), and a level line stays high
+    /// until the FIFO is empty: a CPU that found a drain under way and left
+    /// at once acknowledged an interrupt that was still asserted, took it
+    /// again, and again, for as long as the other CPU's drain lasted --
+    /// 6.4 KiB typed at the aarch64 console under QEMU came in as ~22 000
+    /// interrupts instead of ~110. Waiting, the second CPU finds the FIFO
+    /// empty, the line low, and leaves once. The lock masks interrupts while
+    /// held, so the interrupt cannot land on a CPU that is already draining
+    /// from [`BufferedUart::poll`] and wait for itself.
+    drain_lock: Mutex<()>,
     buf: Mutex<VecDeque<u8>>,
     listener: EventListener,
     name: String,
@@ -37,7 +48,7 @@ impl BufferedUart {
     pub fn new(uart: Arc<dyn UartScheme>) -> Arc<Self> {
         let ret = Arc::new(Self {
             inner: uart.clone(),
-            draining: AtomicBool::new(false),
+            drain_lock: Mutex::new(()),
             name: alloc::format!("{}-buffered", uart.name()),
             buf: Mutex::new(VecDeque::with_capacity(BUF_CAPACITY)),
             listener: EventListener::new(),
@@ -75,12 +86,8 @@ impl BufferedUart {
     }
 
     fn drain(&self) -> usize {
-        if self.draining.swap(true, Ordering::Acquire) {
-            return 0;
-        }
-        let n = self.drain_locked();
-        self.draining.store(false, Ordering::Release);
-        n
+        let _one_at_a_time = self.drain_lock.lock();
+        self.drain_locked()
     }
 
     fn drain_locked(&self) -> usize {

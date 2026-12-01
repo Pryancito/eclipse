@@ -971,6 +971,9 @@ pub fn clear_tty_intr_waker(waker: &core::task::Waker) {
     TTY_INTR_WAKERS.lock().retain(|w| !w.will_wake(waker));
 }
 
+/// Serialises the serial input subscriber in [`STDINS`]: see there.
+static SERIAL_RX_ORDER: Mutex<()> = Mutex::new(());
+
 lazy_static! {
     /// One [`Stdin`] per virtual terminal. Building this also wires keyboard /
     /// UART input to the active terminal.
@@ -984,6 +987,19 @@ lazy_static! {
         if let Some(uart) = kernel_hal::drivers::all_uart().first() {
             uart.clone().subscribe(
                 Box::new(move |_| {
+                    // One CPU at a time from the pop to the push. This runs
+                    // from the UART interrupt, and the interrupt is no longer
+                    // the boot CPU's alone (`irq_routing=`, see
+                    // `zcore_drivers::irq::routing`): it, and the periodic
+                    // drain, can run on two CPUs at once. Each `try_recv`
+                    // takes the next byte under the buffer's lock, but the
+                    // push happens after it is let go, so two CPUs popping
+                    // `a` then `b` could push `b` then `a` -- typed input
+                    // came out reordered under load (`edd` for `dd`, a
+                    // command line's tail landing on the next one). Whoever
+                    // waits here finds the bytes already delivered, in
+                    // order, and its loop ends at once.
+                    let _in_order = SERIAL_RX_ORDER.lock();
                     while let Some(c) = uart.try_recv().unwrap_or(None) {
                         trace!("UART received byte: 0x{:02x}", c);
                         // Route serial input to the serial-bound VT, not the raw

@@ -1,6 +1,7 @@
 use core::ops::Range;
 
 use crate::io::{Io, Mmio};
+use crate::irq::routing::{self, IrqRouting};
 use crate::prelude::IrqHandler;
 use crate::scheme::{IrqScheme, Scheme};
 use crate::sync::Mutex;
@@ -38,6 +39,31 @@ struct PlicUnlocked {
     enable_base: &'static mut Mmio<u32>,
     context_base: &'static mut Mmio<u32>,
     manager: IrqManager<1024>,
+    /// Sources something has unmasked and not masked since. The enable bits
+    /// in the PLIC are per hart and say where a source is *routed*; this is
+    /// whether it is on at all.
+    enabled: [u32; 1024 / 32],
+    /// Sources asked to reach every hart (`route_to_every_cpu`).
+    everywhere: [u32; 1024 / 32],
+    /// The harts that have been through `init_hart`, by hart id: what a source
+    /// may be routed to. Harts past 63 are not routed to.
+    online: u64,
+    /// The first hart to come up, which `irq_routing=boot` sends everything to.
+    boot: u64,
+    /// `irq_routing=`, as it was when the controller was built.
+    policy: IrqRouting,
+}
+
+fn bit_of(map: &[u32; 1024 / 32], irq: usize) -> bool {
+    map[irq / 32] & (1 << (irq % 32)) != 0
+}
+
+fn set_bit(map: &mut [u32; 1024 / 32], irq: usize, on: bool) {
+    if on {
+        map[irq / 32] |= 1 << (irq % 32);
+    } else {
+        map[irq / 32] &= !(1 << (irq % 32));
+    }
 }
 
 pub struct Plic {
@@ -45,7 +71,15 @@ pub struct Plic {
 }
 
 impl PlicUnlocked {
-    /// Toggle irq enable on the current hart.
+    /// Turn a source on or off, on every hart it is routed to.
+    ///
+    /// This used to set or clear the bit of the *calling* hart only. So a
+    /// source went wherever it was last unmasked from -- the boot hart for
+    /// everything enabled during bring-up, hart 1 for a userspace driver's
+    /// line acknowledged from hart 1 -- and a mask from any other hart left it
+    /// enabled where it was, delivering into a handler that had asked for
+    /// silence. Now the route is `irq_routing=`'s, and on and off are one
+    /// state that every hart's bit follows.
     fn toggle(&mut self, irq_num: usize, enable: bool) {
         // A real check, not a `debug_assert!`. Every one of these three methods
         // turns `irq_num` into an **address**, and the kernel is compiled in
@@ -54,14 +88,9 @@ impl PlicUnlocked {
         if !IRQ_RANGE.contains(&irq_num) {
             return;
         }
-        let hart_id = cpu_id() as usize;
-        let mmio = self
-            .enable_base
-            .add(PLIC_ENABLE_HART_OFFSET * hart_id + irq_num / 32);
-
-        let mask = 1 << (irq_num % 32);
+        set_bit(&mut self.enabled, irq_num, enable);
+        self.apply_route(irq_num);
         if enable {
-            mmio.write(mmio.read() | mask);
             // Have the PLIC look again at what is pending. QEMU's (8.2,
             // `hw/intc/sifive_plic.c`) re-evaluates on a write to a
             // priority, a threshold or a claim register, but not on one to
@@ -75,8 +104,48 @@ impl PlicUnlocked {
             // continuously.
             let priority = self.priority_base.add(irq_num);
             priority.write(priority.read());
+        }
+    }
+
+    /// The harts `irq_num` should be enabled on now.
+    fn route(&self, irq_num: usize) -> u64 {
+        routing::targets(
+            self.policy,
+            irq_num,
+            self.online,
+            self.boot,
+            bit_of(&self.everywhere, irq_num),
+        )
+    }
+
+    /// Bring every online hart's enable bit for `irq_num` in line with
+    /// whether it is on and where it is routed. Only bits that change are
+    /// written.
+    fn apply_route(&mut self, irq_num: usize) {
+        let want = if bit_of(&self.enabled, irq_num) {
+            self.route(irq_num)
         } else {
-            mmio.write(mmio.read() & !mask);
+            0
+        };
+        let mask = 1 << (irq_num % 32);
+        // The harts the route may name, and every hart that could still hold
+        // the bit from before: all online ones.
+        let mut harts = self.online | want;
+        while harts != 0 {
+            let hart = harts.trailing_zeros() as usize;
+            harts &= harts - 1;
+            let mmio = self
+                .enable_base
+                .add(PLIC_ENABLE_HART_OFFSET * hart + irq_num / 32);
+            let old = mmio.read();
+            let new = if want & (1 << hart) != 0 {
+                old | mask
+            } else {
+                old & !mask
+            };
+            if new != old {
+                mmio.write(new);
+            }
         }
     }
 
@@ -137,6 +206,21 @@ impl PlicUnlocked {
 
     fn init_hart(&mut self) {
         self.set_threshold(1);
+        let hart = cpu_id() as u32;
+        let Some(bit) = 1u64.checked_shl(hart) else {
+            return;
+        };
+        if self.boot == 0 {
+            self.boot = bit;
+        }
+        self.online |= bit;
+        // A hart joining moves `spread` routes, and is a target of `all` and
+        // of the console: route every source that is on again.
+        for irq in IRQ_RANGE {
+            if bit_of(&self.enabled, irq) {
+                self.apply_route(irq);
+            }
+        }
     }
 }
 
@@ -147,6 +231,11 @@ impl Plic {
             enable_base: unsafe { Mmio::<u32>::from_base(base + PLIC_ENABLE_BASE) },
             context_base: unsafe { Mmio::<u32>::from_base(base + PLIC_CONTEXT_BASE) },
             manager: IrqManager::new(IRQ_RANGE),
+            enabled: [0; 1024 / 32],
+            everywhere: [0; 1024 / 32],
+            online: 0,
+            boot: 0,
+            policy: routing::routing(),
         };
         inner.init_hart();
         Self {
@@ -192,6 +281,7 @@ impl Scheme for Plic {
                 }
             };
             trace!("riscv plic handle irq: {}", irq_num);
+            crate::irq::observe::note(irq_num);
             // The vtable and heap-smash gates live in `run_irq_handler`, once,
             // for all three architectures.
             if let Err(DeviceError::InvalidParam) = run_irq_handler(irq_num, handler) {
@@ -270,6 +360,15 @@ impl IrqScheme for Plic {
 
     fn init_hart(&self) {
         self.inner.lock().init_hart();
+    }
+
+    fn route_to_every_cpu(&self, irq_num: usize) {
+        if !self.is_valid_irq(irq_num) {
+            return;
+        }
+        let mut inner = self.inner.lock();
+        set_bit(&mut inner.everywhere, irq_num, true);
+        inner.apply_route(irq_num);
     }
 }
 
@@ -703,5 +802,97 @@ mod plic_tests {
         assert!(plic.unmask(IRQ_RANGE.end).is_err());
         assert!(plic.is_valid_irq(IRQ_RANGE.end - 1));
         assert!(plic.unmask(IRQ_RANGE.end - 1).is_ok());
+    }
+
+    /// A PLIC built on hart 0 under `policy`, with harts 1..`harts` brought
+    /// up after it.
+    fn routed(fake: &Fake, hart: &OnHart, policy: IrqRouting, harts: u8) -> Plic {
+        hart.now(0);
+        let plic = fake.plic();
+        plic.inner.lock().policy = policy;
+        for h in 1..harts {
+            hart.now(h);
+            plic.init_hart();
+        }
+        hart.now(0);
+        plic
+    }
+
+    fn enabled_on(fake: &Fake, irq: usize, harts: u8) -> Vec<u8> {
+        (0..harts)
+            .filter(|&h| fake.enables(h as usize, irq) & (1 << (irq % 32)) != 0)
+            .collect()
+    }
+
+    #[test]
+    fn a_source_goes_where_the_policy_says_not_where_it_was_unmasked_from() {
+        // The old bug: the enable bit set was the calling hart's, so a source
+        // unmasked from hart 2 went to hart 2 whatever anything else said.
+        let hart = OnHart::new(0);
+        let fake = Fake::new();
+        let plic = routed(&fake, &hart, IrqRouting::Boot, 4);
+        hart.now(2);
+        plic.unmask(41).unwrap();
+        assert_eq!(enabled_on(&fake, 41, 4), [0]);
+    }
+
+    #[test]
+    fn a_mask_from_any_hart_turns_the_source_off_everywhere() {
+        // And its other half: a mask only cleared the masking hart's bit, so
+        // a source enabled on hart 1 and masked from hart 3 stayed on, and
+        // kept interrupting a handler that had asked for silence.
+        let hart = OnHart::new(0);
+        let fake = Fake::new();
+        let plic = routed(&fake, &hart, IrqRouting::All, 4);
+        plic.unmask(41).unwrap();
+        assert_eq!(enabled_on(&fake, 41, 4), [0, 1, 2, 3]);
+        hart.now(3);
+        plic.mask(41).unwrap();
+        assert_eq!(enabled_on(&fake, 41, 4), [] as [u8; 0]);
+    }
+
+    #[test]
+    fn spread_gives_each_source_one_hart_round_robin() {
+        let hart = OnHart::new(0);
+        let fake = Fake::new();
+        let plic = routed(&fake, &hart, IrqRouting::Spread, 4);
+        for irq in 40..48 {
+            plic.unmask(irq).unwrap();
+            assert_eq!(enabled_on(&fake, irq, 4), [(irq % 4) as u8], "source {irq}");
+        }
+    }
+
+    #[test]
+    fn a_hart_coming_up_later_takes_its_share_of_what_is_already_on() {
+        // Everything the boot hart enabled during bring-up was enabled with
+        // only the boot hart up. A hart that joins afterwards must move the
+        // routes, or `spread` is `boot` with extra steps.
+        let hart = OnHart::new(0);
+        let fake = Fake::new();
+        let plic = routed(&fake, &hart, IrqRouting::Spread, 1);
+        plic.unmask(41).unwrap();
+        assert_eq!(enabled_on(&fake, 41, 2), [0]);
+        hart.now(1);
+        plic.init_hart();
+        assert_eq!(
+            enabled_on(&fake, 41, 2),
+            [1],
+            "41 % 2 is hart 1, and only it"
+        );
+        assert_eq!(
+            fake.enables(1, 40) & (1 << 8),
+            0,
+            "a source that is off stays off"
+        );
+    }
+
+    #[test]
+    fn the_console_reaches_every_hart_under_spread() {
+        let hart = OnHart::new(0);
+        let fake = Fake::new();
+        let plic = routed(&fake, &hart, IrqRouting::Spread, 4);
+        plic.route_to_every_cpu(10);
+        plic.unmask(10).unwrap();
+        assert_eq!(enabled_on(&fake, 10, 4), [0, 1, 2, 3]);
     }
 }

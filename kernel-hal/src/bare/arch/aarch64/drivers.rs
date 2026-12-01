@@ -19,11 +19,19 @@ pub fn init_early() {
     drivers::install_hotplug_sink();
     let uart = Pl011Uart::new(phys_to_virt(KCONFIG.uart_base));
     let uart = Arc::new(uart);
+    // Before the GIC is built: it reads the policy once, there.
+    crate::cmdline::apply_irq_routing(&super::cmdline());
+    crate::kstats::install_irq_observer();
     let gic = gic_400::init(
         phys_to_virt(KCONFIG.gic_base + 0x1_0000),
         phys_to_virt(KCONFIG.gic_base),
     );
     gic.irq_enable(30);
+    // The console: delivered to every online core under the default
+    // `irq_routing=spread`, so one core that stops taking interrupts does not
+    // take the serial console with it. Before the enable, so it is never
+    // routed anywhere narrower.
+    gic.route_to_every_cpu(33);
     gic.irq_enable(33);
     gic.irq_enable(IPI_SGI);
     gic.register_handler(33, Arc::new(handle_uart_irq)).ok();

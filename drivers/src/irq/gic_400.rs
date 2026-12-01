@@ -1,3 +1,4 @@
+use crate::irq::routing::{self, IrqRouting};
 use crate::prelude::IrqHandler;
 use crate::scheme::{IrqScheme, Scheme};
 use crate::sync::Mutex;
@@ -35,6 +36,16 @@ pub struct IntController {
     /// `utils::gic_banked`. Plain atomic rather than the `Mutex`: it is read
     /// from `init_hart`, which runs on a core that has no scheduler yet.
     banked: AtomicU32,
+    /// The CPU interfaces that have come up (`init_this_cpu`), as a
+    /// `GICD_ITARGETSR` byte: what an SPI may be routed to.
+    online: AtomicU32,
+    /// The boot core's CPU interface bit, which `irq_routing=boot` sends every
+    /// SPI to. Read from the distributor, not assumed to be bit 0.
+    boot_iface: AtomicU32,
+    /// SPIs asked to reach every CPU ([`IrqScheme::route_to_every_cpu`]).
+    everywhere: [AtomicU32; GIC_IRQ_COUNT / 32],
+    /// `irq_routing=`, as it was when the controller was built.
+    policy: IrqRouting,
 }
 
 struct GicDistIf {
@@ -63,6 +74,10 @@ impl IntController {
             // fine. riscv's PLIC already sizes its table to the controller.
             manager: Mutex::new(IrqManager::new(GIC_IRQ_RANGE)),
             banked: AtomicU32::new(BankedEnables::new().mask()),
+            online: AtomicU32::new(0),
+            boot_iface: AtomicU32::new(0),
+            everywhere: [const { AtomicU32::new(0) }; GIC_IRQ_COUNT / 32],
+            policy: routing::routing(),
         }
     }
 
@@ -86,16 +101,22 @@ impl IntController {
                     .write(GICD_ICENABLER + ((irq / 32) * 4), 0xffff_ffff);
             }
 
-            // Affine all SPIs to CPU0 and set priorities for all IRQs
+            // Every SPI to the boot core for now: the only CPU interface that
+            // is up. `init_this_cpu` below, and every core that comes online
+            // after it, re-routes them by `irq_routing=`.
+            //
+            // This used to OR bit 0 into each SPI's target byte and stop there:
+            // every SPI was routed to CPU interface 0 for the life of the
+            // machine, whatever the policy and however many cores came up --
+            // and on hardware, whose reset value of these bytes is UNKNOWN,
+            // to interface 0 *plus* whatever was already there.
+            let boot = self.this_cpu_iface();
+            self.boot_iface.store(boot, Ordering::Relaxed);
+            for irq in 32..self.spi_end() {
+                self.gicd.write_u8(GICD_ITARGETSR + irq, boot as u8);
+            }
+            // Priorities for all IRQs
             for irq in 0..self.gicd.nirqs {
-                if irq > 31 {
-                    let ext_offset = GICD_ITARGETSR + (4 * (irq / 4));
-                    let int_offset = irq % 4;
-                    let mut val = self.gicd.read(ext_offset);
-                    val |= 0b0000_0001 << (8 * int_offset);
-                    self.gicd.write(ext_offset, val);
-                }
-
                 let ext_offset = GICD_IPRIORITY + (4 * (irq / 4));
                 let int_offset = irq % 4;
                 let mut val = self.gicd.read(ext_offset);
@@ -163,6 +184,81 @@ impl IntController {
             self.gicc.write(GICC_CTLR, 1);
             self.gicc.write(GICC_PMR, 0xff);
         }
+        // Then join the set SPIs may be routed to, and route them again --
+        // after the interface is listening, so nothing is aimed at a core
+        // that would leave it pending.
+        self.online
+            .fetch_or(self.this_cpu_iface(), Ordering::AcqRel);
+        self.retarget_spis();
+    }
+
+    /// This core's CPU interface, as a one-bit `GICD_ITARGETSR` mask.
+    ///
+    /// `GICD_ITARGETSR0..7` (ids 0..32) are banked and read-only: each byte
+    /// reads as the mask of the interface that reads it. That is the number
+    /// an SPI target byte wants, which neither the logical CPU id nor (on a
+    /// multi-cluster part) `Aff0` is. A uniprocessor GIC reads it as zero, and
+    /// ignores target writes anyway; call that interface 0.
+    fn this_cpu_iface(&self) -> u32 {
+        let mine = unsafe { self.gicd.read(GICD_ITARGETSR) } & 0xff;
+        if mine == 0 {
+            1
+        } else {
+            mine
+        }
+    }
+
+    /// One past the last SPI this distributor implements.
+    fn spi_end(&self) -> u32 {
+        self.gicd.nirqs.min(GIC_IRQ_RANGE.end as u32)
+    }
+
+    /// The target byte `irq` should have now, by `irq_routing=`.
+    fn target_of(&self, irq: u32, online: u32) -> u8 {
+        routing::targets(
+            self.policy,
+            irq as usize,
+            online as u64,
+            self.boot_iface.load(Ordering::Relaxed) as u64,
+            self.is_everywhere(irq),
+        ) as u8
+    }
+
+    /// Write every SPI's target byte from the current online set.
+    ///
+    /// Byte writes: `GICD_ITARGETSR` is byte-accessible, so two cores doing
+    /// this at once cannot tear each other's neighbours the way a
+    /// read-modify-write of the word would. The loop is for the other race:
+    /// a core that read the online set, was overtaken by one that joined it,
+    /// and then finished writing the older answer. Whoever writes last checks
+    /// that the set it wrote from is still the set, and goes again if not.
+    fn retarget_spis(&self) {
+        loop {
+            let online = self.online.load(Ordering::Acquire);
+            for irq in 32..self.spi_end() {
+                let t = self.target_of(irq, online);
+                unsafe { self.gicd.write_u8(GICD_ITARGETSR + irq, t) };
+            }
+            if self.online.load(Ordering::Acquire) == online {
+                return;
+            }
+        }
+    }
+
+    fn is_everywhere(&self, irq: u32) -> bool {
+        let (word, bit) = (irq as usize / 32, irq % 32);
+        self.everywhere
+            .get(word)
+            .is_some_and(|w| w.load(Ordering::Relaxed) & (1 << bit) != 0)
+    }
+
+    /// The target byte the distributor holds for `irq`: for `/proc` and the
+    /// tests. `None` for a private id, whose target is fixed.
+    pub fn spi_target(&self, irq: u32) -> Option<u8> {
+        if !(32..self.spi_end()).contains(&irq) {
+            return None;
+        }
+        Some(unsafe { self.gicd.read_u8(GICD_ITARGETSR + irq) })
     }
 
     pub fn irq_eoi(&self, irq: u32) {
@@ -217,6 +313,7 @@ impl Scheme for IntController {
             // so a caller passing a bare id (every caller but the aarch64 trap
             // entry) is unaffected.
             let id = irq_num & 0x3ff;
+            crate::irq::observe::note(id);
             // CRITICAL: clone the handler out under the lock, then RELEASE the
             // lock before running it. This used to be one call through the
             // guard, which meant the handler ran with `self.manager` -- the one
@@ -284,6 +381,18 @@ impl IrqScheme for IntController {
     fn init_hart(&self) {
         self.init_this_cpu();
     }
+
+    fn route_to_every_cpu(&self, irq_num: usize) {
+        let Some(word) = self.everywhere.get(irq_num / 32) else {
+            return;
+        };
+        word.fetch_or(1 << (irq_num % 32), Ordering::Relaxed);
+        let irq = irq_num as u32;
+        if (32..self.spi_end()).contains(&irq) {
+            let t = self.target_of(irq, self.online.load(Ordering::Acquire));
+            unsafe { self.gicd.write_u8(GICD_ITARGETSR + irq, t) };
+        }
+    }
 }
 
 impl GicDistIf {
@@ -293,6 +402,14 @@ impl GicDistIf {
 
     unsafe fn write(&self, reg: u32, value: u32) {
         core::ptr::write_volatile((self.address + reg as usize) as *mut u32, value);
+    }
+
+    unsafe fn read_u8(&self, reg: u32) -> u8 {
+        core::ptr::read_volatile((self.address + reg as usize) as *const u8)
+    }
+
+    unsafe fn write_u8(&self, reg: u32, value: u8) {
+        core::ptr::write_volatile((self.address + reg as usize) as *mut u8, value);
     }
 }
 
@@ -672,6 +789,125 @@ mod tests {
                 "IAR {spurious:#x} is spurious"
             );
         }
+    }
+
+    /// A distributor with 64 interrupt ids (32 SPIs) and four CPU
+    /// interfaces, seen from the core whose interface is `iface`, under
+    /// `policy`.
+    fn with_spis(gic: &mut FakeGic, policy: IrqRouting) -> IntController {
+        // ITLinesNumber = 1 (64 ids), CPUNumber = 3 (four interfaces).
+        gic.gicd[GICD_TYPER as usize / 4] = 1 | (3 << 5);
+        gic.as_core(0b0001);
+        let mut ctrl = IntController::new(gic.gicc.as_ptr() as usize, gic.gicd.as_ptr() as usize);
+        ctrl.policy = policy;
+        ctrl.init();
+        ctrl
+    }
+
+    impl FakeGic {
+        /// Make the banked `GICD_ITARGETSR0` read as interface `iface`, the
+        /// way it does for the core that owns it.
+        fn as_core(&mut self, iface: u8) {
+            self.gicd[GICD_ITARGETSR as usize / 4] = u32::from_ne_bytes([iface; 4]);
+        }
+
+        fn target(&self, irq: u32) -> u8 {
+            self.gicd[(GICD_ITARGETSR + irq) as usize / 4].to_ne_bytes()[irq as usize % 4]
+        }
+    }
+
+    #[test]
+    fn with_only_the_boot_core_up_every_spi_targets_it() {
+        let mut gic = FakeGic::new();
+        let ctrl = with_spis(&mut gic, IrqRouting::Spread);
+        for irq in 32..64 {
+            assert_eq!(gic.target(irq), 0b0001, "spi {irq}");
+            assert_eq!(ctrl.spi_target(irq), Some(0b0001));
+        }
+        assert_eq!(ctrl.spi_target(30), None, "a PPI has no target byte");
+    }
+
+    #[test]
+    fn the_boot_core_is_whichever_interface_the_distributor_says() {
+        // Not bit 0 by assumption: a boot core on interface 2 gets interface
+        // 2's bit, or every SPI goes to a core that may not be there.
+        let mut gic = FakeGic::new();
+        gic.gicd[GICD_TYPER as usize / 4] = 1 | (3 << 5);
+        gic.as_core(0b0100);
+        let ctrl = gic.controller();
+        assert_eq!(ctrl.spi_target(40), Some(0b0100));
+    }
+
+    #[test]
+    fn under_spread_spis_go_round_the_online_cores_one_each() {
+        let mut gic = FakeGic::new();
+        let ctrl = with_spis(&mut gic, IrqRouting::Spread);
+        for iface in [0b0010, 0b0100, 0b1000] {
+            gic.as_core(iface);
+            ctrl.init_hart();
+        }
+        for irq in 32..64 {
+            assert_eq!(gic.target(irq), 1 << (irq % 4), "spi {irq}");
+        }
+    }
+
+    #[test]
+    fn the_console_spi_reaches_every_online_core_under_spread() {
+        let mut gic = FakeGic::new();
+        let ctrl = with_spis(&mut gic, IrqRouting::Spread);
+        ctrl.route_to_every_cpu(UART_SPI as usize);
+        assert_eq!(gic.target(UART_SPI), 0b0001, "only the boot core is up");
+        gic.as_core(0b0010);
+        ctrl.init_hart();
+        assert_eq!(gic.target(UART_SPI), 0b0011, "and now both");
+        assert_eq!(
+            gic.target(UART_SPI + 1).count_ones(),
+            1,
+            "its neighbour is not"
+        );
+    }
+
+    #[test]
+    fn boot_policy_keeps_every_spi_on_the_boot_core() {
+        let mut gic = FakeGic::new();
+        let ctrl = with_spis(&mut gic, IrqRouting::Boot);
+        ctrl.route_to_every_cpu(UART_SPI as usize);
+        for iface in [0b0010, 0b0100] {
+            gic.as_core(iface);
+            ctrl.init_hart();
+        }
+        for irq in 32..64 {
+            assert_eq!(gic.target(irq), 0b0001, "spi {irq}");
+        }
+    }
+
+    #[test]
+    fn all_policy_targets_every_online_core() {
+        let mut gic = FakeGic::new();
+        let ctrl = with_spis(&mut gic, IrqRouting::All);
+        gic.as_core(0b1000);
+        ctrl.init_hart();
+        for irq in 32..64 {
+            assert_eq!(gic.target(irq), 0b1001, "spi {irq}");
+        }
+    }
+
+    #[test]
+    fn a_dispatched_interrupt_is_reported_to_the_observer() {
+        // Whatever else is observing in this process (another test), this one
+        // only looks at its own id.
+        static SEEN: AtomicUsize = AtomicUsize::new(0);
+        fn obs(id: usize) {
+            if id == 61 {
+                SEEN.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        crate::irq::observe::set_observer(obs);
+        let mut gic = FakeGic::new();
+        let ctrl = gic.controller();
+        ctrl.handle_irq(61);
+        ctrl.handle_irq(usize::MAX);
+        assert_eq!(SEEN.load(Ordering::SeqCst), 1);
     }
 
     /// A handler that counts its calls.

@@ -42,6 +42,8 @@ mod hunter_net;
 mod hunter_proc;
 #[cfg(test)]
 mod hunter_proc_tests;
+/// `/proc/interrupts`: each interrupt's count on each CPU.
+mod interrupts;
 /// `/proc/<pid>/kmem` and `kmem_limit`: its kernel memory quota.
 mod kmem;
 /// The addresses of `/proc/<pid>/stat` and the `[heap]` and `[stack]` of
@@ -81,7 +83,7 @@ use present::proc_present_content;
 use status::{proc_pid_status, proc_task_status};
 use zcore_drivers::wire::{IpAddress, IpCidr};
 
-const PROC_ROOT_STATIC: [&str; 64] = [
+const PROC_ROOT_STATIC: [&str; 65] = [
     "net",
     "hung",
     "gpuready",
@@ -103,6 +105,7 @@ const PROC_ROOT_STATIC: [&str; 64] = [
     "stat",
     "loadavg",
     "diskstats",
+    "interrupts",
     "sys",
     "version",
     "perf",
@@ -833,6 +836,7 @@ impl INode for ProcRootINode {
             "stat" => Ok(PROC_STAT.clone()),
             "loadavg" => Ok(PROC_LOADAVG.clone()),
             "diskstats" => Ok(PROC_DISKSTATS.clone()),
+            "interrupts" => Ok(PROC_INTERRUPTS.clone()),
             "sys" => Ok(PROC_SYS_DIR.clone()),
             "version" => Ok(PROC_VERSION.clone()),
             "perf" => Ok(PROC_PERF_DIR.clone()),
@@ -4332,6 +4336,14 @@ lazy_static! {
     static ref PROC_GPULINK: Arc<dyn INode> = Arc::new(ProcSeqINode {
         inode: 1000,
         generate: || crate::fs::devfs::served::trips::report(kernel_hal::timer::timer_now().as_micros() as u64),
+    });
+}
+
+// A block of its own: the one below is at `lazy_static!`'s recursion limit.
+lazy_static! {
+    static ref PROC_INTERRUPTS: Arc<dyn INode> = Arc::new(ProcSeqINode {
+        inode: 169,
+        generate: interrupts::proc_interrupts_content,
     });
 }
 
