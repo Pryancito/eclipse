@@ -459,3 +459,107 @@ fn a_crafted_level_in_a_tree_block_is_refused_where_it_is_wrong() {
 
     let _ = std::fs::remove_file(&path);
 }
+
+/// A leaf boundary of a filled image whose separator sits in a level-1 node
+/// past slot 0: (that node, the slot, the first key of the leaf it names, the
+/// last key of the leaf before it).
+fn level1_boundary(e: &mut Engine) -> (u64, usize, Key, Key) {
+    let keys = e.all_keys();
+    for (i, k) in keys.iter().enumerate().skip(1) {
+        let (path, exact) = e.tree().search(FS_TREE, *k).unwrap();
+        assert!(exact, "{:?} came out of this tree", k);
+        if path.last().unwrap().slot != 0 || path.len() < 2 {
+            continue;
+        }
+        let parent = path[path.len() - 2];
+        if parent.level == 1 && parent.slot > 0 {
+            return (parent.bytenr, parent.slot, *k, keys[i - 1]);
+        }
+    }
+    panic!("no leaf boundary in a level-1 node past slot 0: the fs tree is one leaf");
+}
+
+/// Run `f` on a thread and wait for it a bounded time, so a walk that never
+/// ends fails the test instead of hanging the suite.
+fn within<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(60))
+        .unwrap_or_else(|_| panic!("{} did not come back: the walk does not end", what))
+}
+
+#[test]
+fn a_left_sibling_that_points_back_at_itself_is_an_error_not_a_walk_for_ever() {
+    // `prev_item`'s walk into the left sibling took each block's own level
+    // and followed its last pointer while that level was above zero, so a
+    // node whose last pointer names itself was walked for ever. The walk now
+    // expects one level less per step and refuses a block that disagrees.
+    let path = filled("prevloop");
+    let mut e = Engine::open(&path);
+    let (node_at, slot, hi, lo) = level1_boundary(&mut e);
+    let mid = just_below(hi)
+        .filter(|m| *m > lo)
+        .expect("a key between the two leaves");
+    let left = node::blockptr(&e.vol.read_block(node_at).unwrap(), slot - 1);
+    drop(e);
+
+    // The separator lowered to the probe, so the search lands at slot 0 of
+    // the leaf it names and the answer is only reachable through the left
+    // sibling (see the first test here) -- which now claims to be a node
+    // whose one child is itself.
+    craft(&path, node_at, |b| node::set_key(b, slot, &mid));
+    craft(&path, left, |b| {
+        header::set_level(b, 1);
+        header::set_nritems(b, 1);
+        node::set_blockptr(b, 0, left);
+    });
+
+    let p = path.clone();
+    let got = within("prev_item on a self-referencing sibling", move || {
+        let mut e = Engine::open(&p);
+        let r = e.tree().prev_item(FS_TREE, mid).map(|o| o.map(|(k, _)| k));
+        r
+    });
+    assert_eq!(got, Err(Error::Corrupt("tree level mismatch")));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn a_node_where_a_leaf_belongs_is_an_error_for_every_walk_that_descends() {
+    // `next_leaf` (range iteration), `insert_rec` and `delete_rec` each took
+    // the block one level above zero to point at a leaf without asking it,
+    // so a node pointer there had a node's slots read as leaf items: item
+    // extents made of key bytes, and a slice past the block. Point a
+    // level-1 node's child back at the node itself, and every one of them
+    // has to come back with the error `search` gives for the same lie.
+    let path = filled("nodeleaf");
+    let mut e = Engine::open(&path);
+    let (node_at, slot, hi, _) = level1_boundary(&mut e);
+    drop(e);
+    craft(&path, node_at, |b| node::set_blockptr(b, slot, node_at));
+
+    let mut e = Engine::open(&path);
+    let walked = e.tree().iter_from(FS_TREE, Key::MIN, |_, _| Ok(true));
+    assert_eq!(
+        walked,
+        Err(Error::Corrupt("tree level mismatch")),
+        "iterating across the crafted pointer"
+    );
+
+    let mut e = Engine::open(&path);
+    assert_eq!(
+        e.tree().insert(FS_TREE, hi, &[0u8; 8]),
+        Err(Error::Corrupt("tree level mismatch")),
+        "inserting below the crafted pointer"
+    );
+
+    let mut e = Engine::open(&path);
+    assert_eq!(
+        e.tree().delete(FS_TREE, hi),
+        Err(Error::Corrupt("tree level mismatch")),
+        "deleting below the crafted pointer"
+    );
+    let _ = std::fs::remove_file(&path);
+}
