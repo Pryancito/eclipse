@@ -195,3 +195,46 @@ fn the_load_is_given_only_the_interpreters_the_preflight_checked() {
     assert_eq!(checked.0.lookup()("/shut/ld").err(), Some(LxError::EACCES));
     assert!(checked.0.lookup()("/open/ld").is_ok());
 }
+
+/// `/name` in `proc`'s root, holding `bytes`, set-user-ID root.
+fn a_setuid_root_file(dir: &Arc<dyn INode>, name: &str, bytes: &[u8]) -> Arc<dyn INode> {
+    let file = dir.create(name, FileType::File, 0o755).unwrap();
+    file.write_at(0, bytes).unwrap();
+    let mut meta = file.metadata().unwrap();
+    (meta.mode, meta.uid, meta.gid) = (0o4755, 0, 0);
+    file.set_metadata(&meta).unwrap();
+    file
+}
+
+/// Whose set-user-ID bit an `execve` of `image` by `proc` honours.
+fn credentials_for(proc: &Arc<Process>, image: &Arc<dyn INode>) -> (usize, u16) {
+    let checked = execve_preflight(image, 0, proc).unwrap();
+    let (from, may_suid) =
+        exec_credentials_from(&image.metadata().unwrap(), true, &checked.0).unwrap();
+    assert!(may_suid, "nothing here is on a nosuid mount");
+    (from.inode, from.mode & 0o4000)
+}
+
+#[test]
+fn a_scripts_own_set_user_id_bit_grants_nothing_and_its_interpreters_does() {
+    // `bprm_creds_from_file` reads `bprm->file`, which `load_script` has
+    // made the interpreter: Linux ignores the bits of a `#!` script, and
+    // honours those of the program it ends at. They were the script's here.
+    let proc = a_process(44_208);
+    let root = proc.linux().root_inode().clone();
+    let open = root.lookup("open").unwrap();
+    let ld = open.lookup("ld").unwrap().metadata().unwrap().inode;
+    let suid_ld = a_setuid_root_file(&open, "suid-ld", &an_elf(None))
+        .metadata()
+        .unwrap()
+        .inode;
+    let suid_script = a_setuid_root_file(&root, "suid-script", b"#!/open/ld\n");
+    let via_suid_ld = a_file(&proc, "via-suid-ld", b"#!/open/suid-ld\n");
+    let suid_elf = a_setuid_root_file(&root, "suid-elf", &an_elf(None));
+    let suid_elf_ino = suid_elf.metadata().unwrap().inode;
+    a_user(&proc);
+
+    assert_eq!(credentials_for(&proc, &suid_script), (ld, 0));
+    assert_eq!(credentials_for(&proc, &via_suid_ld), (suid_ld, 0o4000));
+    assert_eq!(credentials_for(&proc, &suid_elf), (suid_elf_ino, 0o4000));
+}

@@ -435,6 +435,29 @@ fn execve_preflight(
     .map(ExecPreflight)
 }
 
+/// The file whose set-user-ID and set-group-ID bits an exec honours, as its
+/// metadata, and whether its mount lets them count (`mnt_may_suid`).
+///
+/// `begin_new_exec` -> `bprm_creds_from_file(bprm)` reads `bprm->file`,
+/// which for a script is the interpreter by then (`load_script` swapped it
+/// in): Linux ignores the bits of a `#!` script and honours those of the
+/// program it ends at, on that program's mount. Here the script's were
+/// honoured -- `chmod u+s` on a root-owned script any user could run made
+/// every run of it root, whatever its interpreter.
+///
+/// `image` and `image_may_suid` are those of the file the caller named, the
+/// answer when it is no script.
+fn exec_credentials_from(
+    image: &rcore_fs::vfs::Metadata,
+    image_may_suid: bool,
+    checked: &ExecChain,
+) -> LxResult<(rcore_fs::vfs::Metadata, bool)> {
+    match checked.program() {
+        Some((program, at)) => Ok((program.metadata()?, !linux_object::fs::path_is_nosuid(at))),
+        None => Ok((image.clone(), image_may_suid)),
+    }
+}
+
 /// Mark every thread of `proc` except `me` as dying, and hand them back so
 /// their deaths can be waited for.
 ///
@@ -1690,6 +1713,10 @@ impl Syscall<'_> {
         // multi-gigabyte data file with the execute bit -- is refused before
         // a byte more of it is copied into memory.
         let vmo = inode.read_as_vmo_cached()?;
+        // Whose set-user-ID bits count: the program a `#!` chain ends at,
+        // never the script. Asked here, while a failure is still an errno.
+        let (credentials_from, may_suid) =
+            exec_credentials_from(&metadata, may_suid, &past_every_check.0)?;
 
         // hunter: the exec gate and the integrity appraisal, on the image that
         // is about to be mapped (the same VMO, so a writer racing the check
@@ -1797,7 +1824,7 @@ impl Syscall<'_> {
             // and refuses the caller's LD_PRELOAD when it is set. Linux draws
             // the same order: `begin_new_exec()` commits the credentials, and
             // `create_elf_tables()` writes the aux vector afterwards.
-            let privileged = proc.apply_exec_metadata(&metadata, may_suid);
+            let privileged = proc.apply_exec_metadata(&credentials_from, may_suid);
             let loaded = LinuxElfLoader {
                 syscall_entry: self.syscall_entry,
                 stack_pages: USER_STACK_PAGES,

@@ -332,6 +332,9 @@ pub struct ExecChain {
     /// `#!` interpreters in chain order, then the `PT_INTERP`, each with the
     /// name it was asked for by and where the walk found it.
     interps: Vec<(String, Arc<dyn INode>, String)>,
+    /// How many of [`Self::interps`] are `#!` ones; the last of those is the
+    /// program the chain ends at.
+    scripts: usize,
 }
 
 impl ExecChain {
@@ -355,6 +358,18 @@ impl ExecChain {
                 }
             }
         })
+    }
+
+    /// The file the `#!` chain ends at -- the ELF the scripts lead to -- and
+    /// where it was found; `None` when the image was that ELF itself.
+    ///
+    /// Its set-user-ID bits, and the `nosuid` of its mount, are the ones an
+    /// exec honours: `begin_new_exec` takes the credentials from
+    /// `bprm->file`, which `load_script` has replaced with the interpreter by
+    /// then. A script's own bits grant nothing.
+    pub fn program(&self) -> Option<(&Arc<dyn INode>, &str)> {
+        let (_, file, at) = self.interps[..self.scripts].last()?;
+        Some((file, at.as_str()))
     }
 
     /// The interpreters, by the names they were looked up by, in order.
@@ -402,6 +417,7 @@ impl LinuxElfLoader {
             })?;
             opened_for_exec(&next, &at, creds)?;
             chain.interps.push((String::from(interp), next.clone(), at));
+            chain.scripts += 1;
             file = next;
         }
         unreachable!("the chain ends at a depth `MAX_INTERP_DEPTH` bounds")

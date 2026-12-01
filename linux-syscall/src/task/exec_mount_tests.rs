@@ -20,6 +20,7 @@ use rcore_fs::vfs::FileType;
 use rcore_fs_ramfs::RamFS;
 use zircon_object::task::ROOT_JOB;
 
+const MS_NOSUID: usize = 2;
 const MS_NOEXEC: usize = 8;
 const MNT_DETACH: usize = 2;
 const AT_EMPTY_PATH: usize = 0x1000;
@@ -76,13 +77,19 @@ fn ptr(s: &str) -> UserInPtr<u8> {
 
 /// A `noexec` tmpfs on `target`, holding `d/<name>` with `bytes` in it.
 async fn noexec_tmpfs_with(sys: &Syscall<'_>, target: &str, name: &str, bytes: &[u8]) {
+    tmpfs_with(sys, target, MS_NOEXEC, name, bytes).await;
+}
+
+/// A tmpfs mounted with `flags` on `target`, holding `d/<name>` with
+/// `bytes` in it, set-user-ID root.
+async fn tmpfs_with(sys: &Syscall<'_>, target: &str, flags: usize, name: &str, bytes: &[u8]) {
     let (source, target_c, fstype) = (c("xm"), c(target), c("tmpfs"));
     let got = sys
         .sys_mount(
             ptr(&source),
             ptr(&target_c),
             ptr(&fstype),
-            MS_NOEXEC,
+            flags,
             UserInPtr::from(0),
         )
         .await;
@@ -91,6 +98,9 @@ async fn noexec_tmpfs_with(sys: &Syscall<'_>, target: &str, name: &str, bytes: &
     let d = root.create("d", FileType::Dir, 0o755).unwrap();
     let file = d.create(name, FileType::File, 0o755).unwrap();
     file.write_at(0, bytes).unwrap();
+    let mut meta = file.metadata().unwrap();
+    (meta.mode, meta.uid, meta.gid) = (0o4755, 0, 0);
+    file.set_metadata(&meta).unwrap();
 }
 
 fn umount(sys: &Syscall<'_>, target: &str) {
@@ -200,4 +210,28 @@ fn interp_tests_elf(interp: &str) -> Vec<u8> {
     v[64..68].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
     v[96..104].copy_from_slice(&len.to_le_bytes()); // p_filesz
     v
+}
+
+/// The `nosuid` that counts is that of the program a `#!` chain ends at, on
+/// the mount it was found on, and not the script's: the script here is on
+/// no `nosuid` mount, and its set-user-ID interpreter is.
+#[test]
+fn the_nosuid_that_counts_is_the_interpreters() {
+    let proc = a_process(48_602, "xm_ns");
+    let root = proc.linux().root_inode().lookup("xm_ns").unwrap();
+    let script = root.create("script", FileType::File, 0o755).unwrap();
+    script.write_at(0, b"#!/xm_ns/x/d/ld\n").unwrap();
+    let got = on_a_thread(&proc, |sys| {
+        Box::pin(async move {
+            tmpfs_with(sys, "/xm_ns/x", MS_NOSUID, "ld", &an_elf()).await;
+            let lp = sys.linux_process();
+            let image = lp.lookup_inode("/xm_ns/script").unwrap();
+            let checked = execve_preflight(&image, 0, sys.zircon_process()).unwrap();
+            let got = exec_credentials_from(&image.metadata().unwrap(), true, &checked.0)
+                .map(|(from, may_suid)| (from.mode & 0o4000, may_suid));
+            umount(sys, "/xm_ns/x");
+            got
+        })
+    });
+    assert_eq!(got, Ok((0o4000, false)));
 }
