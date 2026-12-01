@@ -2312,3 +2312,42 @@ fn what_the_stack_keeps_is_refused_while_it_has_too_many_unread() {
     assert!(ServedIcmpSocket::new(stack.link.clone(), false).is_ok());
     assert_eq!(Socket::setsockopt(&member, 0, 35, &mreq), Ok(0));
 }
+
+/// A socket that closes while a stack that starts to serve is told of
+/// the sockets waits for that to be done: the stack is told of it and
+/// then of its close, never its close and then of it, which would leave
+/// it there for nobody (a port, a listener, a connection being made).
+#[test]
+fn a_close_waits_for_a_stack_being_told_of_the_sockets() {
+    let _g = LOCK.lock();
+    let stack = stack();
+    let a = stack.socket();
+    assert_eq!(Socket::bind(&a, any(7400)), Ok(0));
+    while stack.told().is_some() {}
+    let l = tcp_socket(&stack.link);
+    let listening = tcp_listens(&stack, &l, 7401);
+    let shut = tcp_socket(&stack.link);
+    let shut_listening = tcp_listens(&stack, &shut, 7402);
+    while stack.told().is_some() {}
+    let udp = a.sock;
+    for (sock, close) in [
+        (udp, Box::new(move || drop(a)) as Box<dyn FnOnce() + Send>),
+        (listening, Box::new(move || drop(l))),
+        (
+            shut_listening,
+            Box::new(move || {
+                Socket::shutdown(&shut, 0).unwrap();
+            }),
+        ),
+    ] {
+        std::thread::scope(|s| {
+            let telling = stack.link.telling.lock();
+            let closing = s.spawn(close);
+            std::thread::sleep(core::time::Duration::from_millis(200));
+            assert_eq!(stack.told(), None, "the close waits");
+            drop(telling);
+            closing.join().unwrap();
+        });
+        assert_eq!(stack.told(), Some(close_message(sock)));
+    }
+}

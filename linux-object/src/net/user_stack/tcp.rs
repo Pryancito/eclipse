@@ -977,6 +977,11 @@ impl ServedTcpSocket {
 
 impl Drop for ServedTcpSocket {
     fn drop(&mut self) {
+        // A stack that starts to serve is told of a listener, or of a
+        // connection the one before died while making, and then of its
+        // close, or of neither: never the close first, which left it
+        // listening or connecting for nobody.
+        let _telling = self.link.telling.lock();
         let (port, waiting, lingers, known) = {
             let mut inner = self.stream.inner.lock();
             // `tcp_close`: one that closes with something left to read
@@ -1353,6 +1358,9 @@ impl Socket for ServedTcpSocket {
 
     fn shutdown(&self, howto: usize) -> SysResult {
         let (rd, wr) = shutdown_sides(howto)?;
+        // A listener that stops is closed as one that is gone, and for
+        // the same reason (see `drop`).
+        let _telling = rd.then(|| self.link.telling.lock());
         let mut inner = self.stream.inner.lock();
         match inner.phase {
             // `inet_shutdown` on a listener: the read side stops it,

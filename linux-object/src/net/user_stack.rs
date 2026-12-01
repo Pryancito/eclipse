@@ -2549,8 +2549,12 @@ impl StackLink {
     }
 
     /// A socket is gone: its number and its port are free, and the stack
-    /// is told, if it was ever told of the socket (`told`).
+    /// is told, if it was ever told of the socket (`told`). Under
+    /// `telling`, as a bind is: a stack that starts to serve is told of
+    /// the socket and then of its close, or of neither, never of its
+    /// close and then of it, which left its port there for nobody.
     fn close(&self, sock: u64, port: Option<u16>, told: bool) {
+        let _telling = self.telling.lock();
         {
             let mut table = self.table.lock();
             table.socks.remove(&sock);
