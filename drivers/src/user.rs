@@ -246,11 +246,11 @@ pub enum ConfigRefused {
 }
 
 /// One access to configuration space at a time, of those the kernel makes
-/// for the drivers that are processes. The mechanism is the whole machine's:
-/// an address in one port, then its data in another. A driver's walk up to
-/// its root port is thousands of reads, and a write of another driver's
-/// that fell between the address of one and its data would land in the
-/// bridge being read.
+/// for the drivers that are processes: a read-modify-write of a driver's,
+/// or a bridge reset with its restore, is several accesses that another
+/// driver's must not fall between. Each single address-and-data pair is
+/// kept whole for the whole kernel by `crate::bus::pci::cf8`, which every
+/// access here also goes through.
 #[cfg(target_arch = "x86_64")]
 static CONFIG_ACCESS: lock::Mutex<()> = lock::Mutex::new(());
 

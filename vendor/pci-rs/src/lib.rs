@@ -55,6 +55,27 @@ pub trait PortOps {
     unsafe fn write8(&self, port: u16, val: u8);
     unsafe fn write16(&self, port: u16, val: u16);
     unsafe fn write32(&self, port: u32, val: u32);
+
+    /// One read through configuration mechanism #1: `address` into
+    /// CONFIG_ADDRESS (0xCF8), then the dword at CONFIG_DATA (0xCFC).
+    ///
+    /// The two are one access, and the ports are the whole machine's: an
+    /// address written by somebody else in between sends the data to, or
+    /// takes it from, another function's registers. An implementation whose
+    /// ports anything else drives overrides this (and
+    /// [`config_write32`](Self::config_write32)) to hold one lock across
+    /// both.
+    unsafe fn config_read32(&self, address: u32) -> u32 {
+        self.write32(CONFIG_ADDRESS as u32, address);
+        self.read32(CONFIG_DATA as u32)
+    }
+
+    /// One write through configuration mechanism #1; see
+    /// [`config_read32`](Self::config_read32).
+    unsafe fn config_write32(&self, address: u32, val: u32) {
+        self.write32(CONFIG_ADDRESS as u32, address);
+        self.write32(CONFIG_DATA as u32, val)
+    }
 }
 
 // I/O space: 0x0000 ~ 0xFFFF
@@ -94,13 +115,9 @@ impl CSpaceAccessMethod {
             "misaligned PCI configuration dword u32 read"
         );
         match self {
-            CSpaceAccessMethod::IO => {
-                ops.write32(
-                    CONFIG_ADDRESS as u32,
-                    loc.encode() | ((offset as u32) & 0b11111100),
-                );
-                ops.read32(CONFIG_DATA as u32).to_le()
-            }
+            CSpaceAccessMethod::IO => ops
+                .config_read32(loc.encode() | ((offset as u32) & 0b11111100))
+                .to_le(),
             CSpaceAccessMethod::MemoryMapped(ptr) => {
                 //    // FIXME: Clarify whether the rules for GEP/GEPi forbid using regular .offset() here.
                 //    ::core::intrinsics::volatile_load(::core::intrinsics::arith_offset(ptr, offset as usize))
@@ -154,11 +171,7 @@ impl CSpaceAccessMethod {
         );
         match self {
             CSpaceAccessMethod::IO => {
-                ops.write32(
-                    CONFIG_ADDRESS as u32,
-                    loc.encode() | (offset as u32 & 0b11111100),
-                );
-                ops.write32(CONFIG_DATA as u32, val.to_le())
+                ops.config_write32(loc.encode() | (offset as u32 & 0b11111100), val.to_le())
             }
             CSpaceAccessMethod::MemoryMapped(ptr) => {
                 //    // FIXME: Clarify whether the rules for GEP/GEPi forbid using regular .offset() here.

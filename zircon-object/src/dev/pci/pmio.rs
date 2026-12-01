@@ -10,52 +10,49 @@ pub fn pci_bdf_raw_addr(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
 
 cfg_if::cfg_if! {
 if #[cfg(all(target_arch = "x86_64", target_os = "none"))] {
-    use kernel_hal::x86_64::{Io, Pmio};
-    use lock::Mutex;
+    use kernel_hal::x86_64::cf8;
 
-    static PIO_LOCK: Mutex<()> = Mutex::new(());
-    const PCI_CONFIG_ADDR: u16 = 0xcf8;
-    const PCI_CONFIG_DATA: u16 = 0xcfc;
     const PCI_CONFIG_ENABLE: u32 = 1 << 31;
 
+    // The ports are the machine's: these go under the same lock as the
+    // kernel's bus driver, hot-plug poller and IOMMU (`cf8`), not a lock of
+    // their own, which kept two Zircon accesses apart and nothing else.
     pub fn pmio_config_read_addr(addr: u32, width: usize) -> ZxResult<u32> {
-        let mut port_cfg = Pmio::<u32>::new(PCI_CONFIG_ADDR);
-        let port_data = Pmio::<u32>::new(PCI_CONFIG_DATA);
-
-        let _lock = PIO_LOCK.lock();
         let shift = ((addr & 0x3) << 3) as usize;
         if shift + width > 32 {
             return Err(ZxError::INVALID_ARGS);
         }
-        port_cfg.write((addr & !0x3) | PCI_CONFIG_ENABLE);
-        let tmp_val = u32::from_le(port_data.read());
-        // Drop the IRQ-off window before returning; callers that poll config
-        // space in a tight loop (NVIDIA bring-up bridge walks) must also
-        // pump, but a yield here covers single-shot readers that nest under
-        // other spinlocks.
-        drop(_lock);
+        // SAFETY: configuration mechanism #1, under its lock.
+        let tmp_val = u32::from_le(unsafe { cf8::read32((addr & !0x3) | PCI_CONFIG_ENABLE) });
+        // The IRQ-off window is over; callers that poll config space in a
+        // tight loop (NVIDIA bring-up bridge walks) must also pump, but a
+        // yield here covers single-shot readers that nest under other
+        // spinlocks.
         lock::pump();
         Ok((tmp_val >> shift) & (((1u64 << width) - 1) as u32))
     }
     pub fn pmio_config_write_addr(addr: u32, val: u32, width: usize) -> ZxResult {
-        let mut port_cfg = Pmio::<u32>::new(PCI_CONFIG_ADDR);
-        let mut port_data = Pmio::<u32>::new(PCI_CONFIG_DATA);
-
-        let _lock = PIO_LOCK.lock();
         let shift = ((addr & 0x3) << 3) as usize;
         if shift + width > 32 {
             return Err(ZxError::INVALID_ARGS);
         }
-        port_cfg.write((addr & !0x3) | PCI_CONFIG_ENABLE);
+        let address = (addr & !0x3) | PCI_CONFIG_ENABLE;
         let width_mask = ((1u64 << width) - 1) as u32;
         let val = val & width_mask;
-        let tmp_val = if width < 32 {
-            (u32::from_le(port_data.read()) & !(width_mask << shift)) | (val << shift)
-        } else {
-            val
-        };
-        port_data.write(u32::to_le(tmp_val));
-        drop(_lock);
+        // One hold for the read and the write of a narrow write, so nobody
+        // changes the dword in between.
+        cf8::locked(|| {
+            // SAFETY: as above, with the lock held.
+            unsafe {
+                let tmp_val = if width < 32 {
+                    (u32::from_le(cf8::read32_unlocked(address)) & !(width_mask << shift))
+                        | (val << shift)
+                } else {
+                    val
+                };
+                cf8::write32_unlocked(address, u32::to_le(tmp_val));
+            }
+        });
         lock::pump();
         Ok(())
     }

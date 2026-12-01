@@ -16,7 +16,6 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use acpi::sdt::Signature;
 use lock::Mutex;
-use x86_64::instructions::port::Port;
 
 use crate::common::iommu::{DmaDomain, IommuUnit, PciRequester};
 use crate::common::vtd::{self, gcmd, reg, Caps, Dmar, TableMem};
@@ -39,11 +38,10 @@ pub(super) fn cfg_read(bus: u8, dev: u8, func: u8, off: u16) -> u8 {
         | ((func as u32) & 7) << 8
         | (off as u32 & 0xfc);
     // SAFETY: 0xcf8/0xcfc are the PC's configuration mechanism #1; a read
-    // of a function that is not there answers all ones.
-    let word = unsafe {
-        Port::<u32>::new(0xcf8).write(addr);
-        Port::<u32>::new(0xcfc).read()
-    };
+    // of a function that is not there answers all ones. Under the lock the
+    // bus driver's accesses take, or a pair of theirs between this address
+    // and its data would read another function.
+    let word = unsafe { zcore_drivers::bus::pci::cf8::read32(addr) };
     (word >> ((off & 3) * 8)) as u8
 }
 

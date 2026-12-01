@@ -31,6 +31,8 @@ const PCI_COMMAND_INTX_DISABLE: u16 = 0x0400;
 const PCI_CAP_ID_MSI: u8 = 0x05;
 const PCI_MAX_CAP_TRAVERSAL: usize = 64;
 
+#[cfg(all(target_arch = "x86_64", not(feature = "process")))]
+pub mod cf8;
 pub mod cfgwrite;
 pub mod flr;
 pub mod host;
@@ -156,6 +158,14 @@ impl PortOps for PortOpsImpl {
         unsafe {
             Port::new(port as u16).write(val);
         }
+    }
+    // Every configuration access, under the one lock every user of the
+    // ports takes (`cf8`).
+    unsafe fn config_read32(&self, address: u32) -> u32 {
+        unsafe { cf8::read32(address) }
+    }
+    unsafe fn config_write32(&self, address: u32, val: u32) {
+        unsafe { cf8::write32(address, val) }
     }
 }
 
