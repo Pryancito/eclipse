@@ -1760,12 +1760,15 @@ impl Syscall<'_> {
 
                 let file_like = proc.get_file_like(sockfd.into())?;
                 if let Ok(unix) = file_like.clone().downcast_arc::<UnixSocketState>() {
-                    // Refuse before `register`: otherwise a second bind to a
-                    // different path would claim two registry slots.
-                    if !unix.bound_path().is_empty() {
-                        return Err(LxError::EINVAL);
-                    }
-                    UnixSocketState::register(path.clone(), unix)?;
+                    // Checked, registered and recorded as one step, so two
+                    // concurrent binds of one socket cannot both take a
+                    // name; counted to the binder's user (`BindOwner`).
+                    let owner = BindOwner {
+                        uid: proc.euid(),
+                        privileged: proc.capable(linux_object::process::CAP_SYS_ADMIN),
+                    };
+                    unix.bind_path(path.clone(), owner)?;
+                    return Ok(0);
                 }
             }
         }

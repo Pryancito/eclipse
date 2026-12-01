@@ -17,19 +17,14 @@ use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use core::time::Duration;
-use hashbrown::HashMap;
-use lazy_static::lazy_static;
 use lock::Mutex;
 use zircon_object::object::*;
 
 pub mod gc;
+mod registry;
 
-lazy_static! {
-    static ref UNIX_SOCKETS: Mutex<HashMap<String, Weak<UnixSocketState>>> =
-        Mutex::new(HashMap::new());
-}
-
-const MAX_UNIX_SOCKET_REGISTRY: usize = 1024;
+use registry::REGISTRY;
+pub use registry::{BindOwner, MAX_BOUND_PER_UID, MAX_BOUND_PRIVILEGED};
 
 /// Bound on one end's inbound queue: what a peer that never reads can pin
 /// in the fixed kernel heap. Linux bounds the same thing by `sk_sndbuf`.
@@ -87,20 +82,16 @@ fn pulse_writable(bus: &mut EventBus) {
 /// `(path, strong reference count, is_listening)` per live entry, sorted by
 /// path so the listing is stable across reads.
 pub(crate) fn registry_snapshot() -> alloc::vec::Vec<(String, usize, bool)> {
-    let map = UNIX_SOCKETS.lock();
-    let mut rows: alloc::vec::Vec<(String, usize, bool)> = map
-        .iter()
-        .filter_map(|(path, weak)| {
-            weak.upgrade()
-                .map(|sock| (path.clone(), weak.strong_count(), sock.is_listening()))
-        })
-        .collect();
+    let (mut rows, socks): (alloc::vec::Vec<_>, alloc::vec::Vec<_>) = REGISTRY
+        .lock()
+        .live()
+        .map(|(path, count, sock)| ((path.clone(), count, sock.is_listening()), sock))
+        .unzip();
+    // A socket whose last reference was ours goes here, with the registry
+    // unlocked: its `Drop` unregisters it.
+    drop(socks);
     rows.sort();
     rows
-}
-
-fn purge_dead_registry(map: &mut HashMap<String, Weak<UnixSocketState>>) {
-    map.retain(|_, weak| weak.strong_count() > 0);
 }
 
 /// Unix domain socket (AF_UNIX / AF_LOCAL) implementation.
@@ -757,19 +748,30 @@ impl UnixSocketState {
         self.inner.lock().connected = true;
     }
 
-    /// Register this socket under `path` so that connect() can find it.
+    /// Register this socket under `path` so that connect() can find it,
+    /// counted to the kernel. `bind(2)` goes through [`Self::bind_path`].
     pub fn register(path: String, socket: Arc<Self>) -> LxResult<()> {
-        let mut map = UNIX_SOCKETS.lock();
-        purge_dead_registry(&mut map);
-        if let Some(w) = map.get(&path) {
-            if w.upgrade().is_some() {
-                return Err(LxError::EADDRINUSE);
-            }
+        REGISTRY.lock().insert(path, &socket, BindOwner::KERNEL)
+    }
+
+    /// `bind(2)` of an AF_UNIX name: `unix_bind`. Already bound is
+    /// `EINVAL`, a name a live socket holds `EADDRINUSE`, and a user at
+    /// its cap of bound names `ENOMEM` (see `registry`).
+    ///
+    /// The check that the socket is unbound, the registration and the
+    /// recording of the path are one step under the registry lock. They
+    /// were three, in `sys_bind`: two threads binding one socket to two
+    /// names both passed the check and both registered, and the loser's
+    /// `EINVAL` left its name in the registry pointing at the winner's
+    /// socket, with a slot of the cap gone for as long as it lived.
+    pub fn bind_path(self: &Arc<Self>, path: String, owner: BindOwner) -> LxResult<()> {
+        let mut registry = REGISTRY.lock();
+        let mut inner = self.inner.lock();
+        if !inner.path.is_empty() {
+            return Err(LxError::EINVAL);
         }
-        if map.len() >= MAX_UNIX_SOCKET_REGISTRY {
-            return Err(LxError::ENOMEM);
-        }
-        map.insert(path, Arc::downgrade(&socket));
+        registry.insert(path.clone(), self, owner)?;
+        inner.path = path;
         Ok(())
     }
 
@@ -879,15 +881,9 @@ impl UnixSocketState {
 
     /// Look up a registered socket by path.
     pub fn lookup(path: &String) -> Option<Arc<Self>> {
-        let mut map = UNIX_SOCKETS.lock();
-        purge_dead_registry(&mut map);
-        if let Some(w) = map.get(path) {
-            if let Some(arc) = w.upgrade() {
-                return Some(arc);
-            }
-            map.remove(path);
-        }
-        None
+        let mut registry = REGISTRY.lock();
+        registry.purge_dead();
+        registry.get(path)
     }
 
     /// Remove a registration, but ONLY if its socket is already dead.
@@ -905,11 +901,9 @@ impl UnixSocketState {
     /// equivalent to "entry is me (or stale)": the live listener's entry
     /// survives any same-path sibling's death.
     pub fn unregister(path: &str) {
-        let mut map = UNIX_SOCKETS.lock();
-        if let Some(w) = map.get(path) {
-            if w.upgrade().is_none() {
-                map.remove(path);
-            }
+        let mut registry = REGISTRY.lock();
+        if registry.is_dead(path) {
+            registry.remove(path);
         }
     }
 
@@ -1664,7 +1658,7 @@ impl Socket for UnixSocketState {
 
             // We need Arc<Self> to wire both ends.
             // Since connect() only has &self, we look ourselves up via the
-            // UNIX_SOCKETS registry (if we're bound) or build a temporary
+            // REGISTRY (if we're bound) or build a temporary
             // Arc by reconstructing from our KObjectBase id — but the simplest
             // approach is to create a fresh connected socket on the client side
             // and wire it. sys_connect already has the Arc and will call
@@ -2188,3 +2182,6 @@ mod peek_tests;
 
 #[cfg(test)]
 mod gc_tests;
+
+#[cfg(test)]
+mod registry_tests;
