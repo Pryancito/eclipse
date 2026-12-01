@@ -595,3 +595,142 @@ fn a_boot_report_takes_a_small_buffer() {
     assert_eq!(report_buffer(1024, false), 1024);
     assert_eq!(report_buffer(0, false), 1);
 }
+
+impl Fake {
+    /// A keyboard of device `slot` (made with [`Fake::device`]) on
+    /// endpoint `dci`, its buffers queued.
+    fn keyboard(&mut self, slot: u8, dci: u8) -> usize {
+        let d = self.x.device(slot).unwrap();
+        let mut ep = InEndpoint {
+            dci,
+            ring: self.x.ring_for(d).unwrap(),
+            mps: 8,
+            pending: Vec::new(),
+            stalled: false,
+        };
+        for _ in 0..IN_FLIGHT {
+            let (p, daddr) = self.x.take_for(d, 8, 64).unwrap();
+            queue_in(&mut ep, p, daddr);
+        }
+        self.x.hids.push(Some(Hid {
+            port: 1,
+            path: "1".into(),
+            slot,
+            iface: 0,
+            name: "kbd".into(),
+            id: [0; 3],
+            role: Role::Keyboard(Keyboard::default()),
+            ep,
+        }));
+        self.x.hids.len() - 1
+    }
+
+    fn transfer(&mut self, slot: u8, dci: u8, at: u64, cc: u32) {
+        self.post([
+            at as u32,
+            (at >> 32) as u32,
+            cc << 24,
+            EV_TRANSFER << 10 | (slot as u32) << 24 | (dci as u32) << 16,
+        ]);
+    }
+
+    /// Answer the command that goes at `at` once it is queued, from
+    /// another thread, as the controller would: for commands the driver
+    /// sends after it has taken every event there was.
+    fn answer_when_queued(&mut self, at: u64, cc: u32, slot: u8) -> std::thread::JoinHandle<()> {
+        let i = self.posted;
+        self.posted += 1;
+        let cycle = (i / EVENT_LEN).is_multiple_of(2) as u32;
+        let ev = self.x.events as usize + (i % EVENT_LEN) * 16;
+        let trb = at as usize;
+        std::thread::spawn(move || {
+            // SAFETY: the command's TRB and the event's entry, in memory
+            // the test keeps until it joins this thread.
+            unsafe {
+                let w3 = (trb as *const u32).add(3);
+                while trb_type(&[0, 0, 0, std::ptr::read_volatile(w3)]) == 0 {
+                    std::thread::yield_now();
+                }
+                let e = ev as *mut u32;
+                std::ptr::write_volatile(e, at as u32);
+                std::ptr::write_volatile(e.add(1), (at >> 32) as u32);
+                std::ptr::write_volatile(e.add(2), cc << 24);
+                fence(Ordering::SeqCst);
+                std::ptr::write_volatile(e.add(3), EV_COMMAND << 10 | (slot as u32) << 24 | cycle);
+            }
+        })
+    }
+
+    fn ep(&self, hid: usize) -> &InEndpoint {
+        &self.x.hids[hid].as_ref().unwrap().ep
+    }
+}
+
+#[test]
+fn a_transaction_error_resets_the_endpoint_and_requeues_everything() {
+    let mut f = fake(64 * 1024);
+    f.device(2);
+    let k = f.keyboard(2, 3);
+    let first = f.ep(k).pending[0].0;
+    // A USB Transaction Error: the endpoint is Halted. Reset Endpoint and
+    // Set TR Dequeue go to the controller, then every buffer is queued
+    // again past what the ring held.
+    f.transfer(2, 3, first, 4);
+    let reset = f.next_command();
+    let a = f.answer_when_queued(reset, CC_SUCCESS, 2);
+    let b = f.answer_when_queued(reset + 16, CC_SUCCESS, 2);
+    let found = f.x.service();
+    a.join().unwrap();
+    b.join().unwrap();
+    assert!(found.reports.is_empty());
+    let ep = f.ep(k);
+    assert_eq!(ep.pending.len(), IN_FLIGHT);
+    assert!(ep.pending.iter().all(|&(at, _, _)| at != 0 && at != first));
+    assert!(!ep.stalled);
+    // SAFETY: the two commands' entries of the command ring.
+    let (c0, c1) = unsafe {
+        let i = ((reset - f.x.cmd.daddr) / 16) as usize;
+        (f.x.cmd.ptr.add(i).read(), f.x.cmd.ptr.add(i + 1).read())
+    };
+    assert_eq!(trb_type(&c0), TRB_RESET_EP);
+    assert_eq!(trb_type(&c1), TRB_SET_TR_DEQUEUE);
+}
+
+#[test]
+fn an_endpoint_that_did_not_halt_keeps_its_live_transfers() {
+    let mut f = fake(64 * 1024);
+    f.device(2);
+    let k = f.keyboard(2, 3);
+    let live: Vec<u64> = f.ep(k).pending[1..].iter().map(|p| p.0).collect();
+    let first = f.ep(k).pending[0].0;
+    f.transfer(2, 3, first, 4);
+    let reset = f.next_command();
+    let a = f.answer_when_queued(reset, CC_CONTEXT_STATE, 2);
+    f.x.service();
+    a.join().unwrap();
+    let ep = f.ep(k);
+    // The seven still on the ring stay as they were; the one that ended
+    // is queued again.
+    assert_eq!(ep.pending.len(), IN_FLIGHT);
+    assert_eq!(
+        ep.pending[..IN_FLIGHT - 1]
+            .iter()
+            .map(|p| p.0)
+            .collect::<Vec<_>>(),
+        live
+    );
+    assert!(ep.pending[IN_FLIGHT - 1].0 > *live.last().unwrap());
+}
+
+#[test]
+fn a_missed_service_only_queues_the_buffer_again() {
+    let mut f = fake(64 * 1024);
+    f.device(2);
+    let k = f.keyboard(2, 3);
+    let first = f.ep(k).pending[0].0;
+    let cmd_before = f.next_command();
+    f.transfer(2, 3, first, 23);
+    f.x.service();
+    assert_eq!(f.next_command(), cmd_before, "no command for it");
+    assert_eq!(f.ep(k).pending.len(), IN_FLIGHT);
+}

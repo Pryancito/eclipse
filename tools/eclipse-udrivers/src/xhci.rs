@@ -128,6 +128,7 @@ const TRB_DIR_IN: u32 = 1 << 16;
 const CC_SUCCESS: u32 = 1;
 const CC_STALL: u32 = 6;
 const CC_SHORT: u32 = 13;
+const CC_CONTEXT_STATE: u32 = 19;
 const CC_CMD_RING_STOPPED: u32 = 24;
 
 /// Whether a transfer event's completion code leaves its endpoint Halted,
@@ -1438,16 +1439,23 @@ impl Xhci {
 
     /// A stalled endpoint `dci` of device `dev` running again: reset, and
     /// its ring started where the driver would queue next.
-    fn unstall(&mut self, dev: usize, dci: u8) -> Result<(), String> {
+    ///
+    /// `false` when the endpoint was not halted after all (Reset Endpoint
+    /// answers Context State Error: a code that halts most endpoints did
+    /// not halt this one): it runs on, its TRBs where they were.
+    fn unstall(&mut self, dev: usize, dci: u8) -> Result<bool, String> {
         let slot = self.devices[dev].slot;
         let at = (slot as u32) << 24 | (dci as u32) << 16;
-        self.command("reset endpoint", [0, 0, 0, TRB_RESET_EP << 10 | at])?;
+        let (cc, _) = self.command("reset endpoint", [0, 0, 0, TRB_RESET_EP << 10 | at])?;
+        if cc == CC_CONTEXT_STATE {
+            return Ok(false);
+        }
         let deq = if dci == 1 {
             self.devices[dev].ep0.dequeue()
         } else {
             match self.in_endpoint(slot, dci) {
                 Some(ep) => ep.ring.dequeue(),
-                None => return Ok(()),
+                None => return Ok(true),
             }
         };
         self.command(
@@ -1459,7 +1467,7 @@ impl Xhci {
                 TRB_SET_TR_DEQUEUE << 10 | at,
             ],
         )?;
-        Ok(())
+        Ok(true)
     }
 
     /// The interrupt IN endpoint `dci` of device `slot`: a HID's or a hub's
@@ -2711,8 +2719,8 @@ impl Xhci {
         self.events_read();
         for (slot, dci) in unstall {
             if let Some(dev) = self.device(slot) {
-                if self.unstall(dev, dci).is_ok() {
-                    self.requeue_stalled(slot, dci);
+                if let Ok(restarted) = self.unstall(dev, dci) {
+                    self.requeue_stalled(slot, dci, restarted);
                 }
             }
         }
@@ -2720,11 +2728,14 @@ impl Xhci {
     }
 
     /// The buffers a halt held back, queued again: a HID's or a hub's.
-    fn requeue_stalled(&mut self, slot: u8, dci: u8) {
+    /// `restarted`: whether the ring starts again past every TRB it held,
+    /// so that each buffer goes in again; else only the ones held back.
+    fn requeue_stalled(&mut self, slot: u8, dci: u8, restarted: bool) {
         if let Some(ep) = self.in_endpoint(slot, dci) {
-            // The ring starts again past every TRB it held: each buffer
-            // goes in again.
-            let held = std::mem::take(&mut ep.pending);
+            let (held, live): (Vec<_>, Vec<_>) = std::mem::take(&mut ep.pending)
+                .into_iter()
+                .partition(|&(at, _, _)| restarted || at == 0);
+            ep.pending = live;
             for (_, buf, daddr) in held {
                 queue_in(ep, buf, daddr);
             }
