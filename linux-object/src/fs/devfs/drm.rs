@@ -2348,7 +2348,7 @@ pub use driver_registry::*;
 
 pub mod file_handles;
 mod gem_names;
-pub use gem_names::{forget_gem_name_of_driver_handle, gem_flink, gem_open};
+pub use gem_names::{forget_gem_name_of_driver_handle, gem_flink, gem_open, GemOpenRefusal};
 
 mod prime_import;
 pub use prime_import::{

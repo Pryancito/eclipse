@@ -485,7 +485,7 @@ fn keep_fence_for_dependents(table: &mut SyncobjTable, handle: u32, binary_only:
         return;
     }
     let (point, was_in_flight) = (obj.point, in_flight);
-    let kept = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+    let kept = next_handle_locked(table);
     for dep in table
         .objects
         .iter_mut()
@@ -582,6 +582,61 @@ struct SyncobjTable {
 }
 
 static NEXT_HANDLE: AtomicU32 = AtomicU32::new(1);
+/// `NEXT_HANDLE` has gone round once: from then on a number it gives may
+/// still be in use, and [`next_handle_locked`] looks before handing it out.
+static HANDLES_WRAPPED: AtomicBool = AtomicBool::new(false);
+
+/// A fresh handle, the table held: never 0 (no handle in DRM), and never one
+/// the table still names -- an object (an orphan included), a fence in
+/// flight, a timeout mark, a link's source. The counter is a `u32` and wraps
+/// after four billion creations (Mesa makes and drops syncobjs every frame,
+/// so a long uptime gets there), and a wrapped counter used to hand out a
+/// handle a live object already had: two objects under one number, the
+/// first lookup winning. Until it has wrapped every number is new and
+/// nothing is looked at.
+fn next_handle_locked(table: &SyncobjTable) -> u32 {
+    loop {
+        let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+        if handle == u32::MAX {
+            HANDLES_WRAPPED.store(true, Ordering::Relaxed);
+        }
+        if handle == 0 {
+            continue;
+        }
+        if !HANDLES_WRAPPED.load(Ordering::Relaxed) || !handle_named_locked(table, handle) {
+            return handle;
+        }
+    }
+}
+
+/// Whether anything in the table still names `handle`.
+fn handle_named_locked(table: &SyncobjTable, handle: u32) -> bool {
+    table.objects.iter().any(|o| {
+        o.handle == handle
+            || o.links
+                .iter()
+                .any(|l| l.deps.iter().any(|&(src, _)| src == handle))
+    }) || table.pending.iter().any(|f| f.handle == handle)
+        || table.errored.iter().any(|e| e.handle == handle)
+}
+
+/// The most references one process may hold from `SYNCOBJ_CREATE`
+/// ([`try_create_for`]). Linux has no number of its own (the `idr` and
+/// the memory are the limit); NVK makes one syncobj per `VkSemaphore` and
+/// `VkFence` plus a few per queue, so a real client holds tens to a few
+/// hundred. Without a cap one client looping on CREATE grew the table
+/// until the kernel heap ran out (`alloc_error`, a panic), and every
+/// syncobj call in the system walks that table.
+pub const MAX_SYNCOBJS_PER_PID: usize = 65536;
+
+/// Why [`try_create_for`] made nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreateError {
+    /// The process already holds [`MAX_SYNCOBJS_PER_PID`].
+    TooMany,
+    /// The table could not grow.
+    NoMemory,
+}
 
 lazy_static::lazy_static! {
     static ref TABLE: Mutex<SyncobjTable> = Mutex::new(SyncobjTable {
@@ -1454,8 +1509,9 @@ pub fn table_len() -> usize {
 /// new handle.
 #[cfg(not(feature = "process"))]
 pub fn create(signaled: bool) -> u32 {
-    let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
-    TABLE.lock().objects.push(Syncobj {
+    let mut table = TABLE.lock();
+    let handle = next_handle_locked(&table);
+    table.objects.push(Syncobj {
         handle,
         point: if signaled { 1 } else { 0 },
         refs: 1,
@@ -1582,6 +1638,51 @@ pub fn create_for(pid: u64, signaled: bool) -> u32 {
         }
     }
     handle
+}
+
+/// `SYNCOBJ_CREATE` from process `pid`, as [`create_for`] but refused
+/// rather than grown without bound: [`CreateError::TooMany`] when `pid`
+/// already holds [`MAX_SYNCOBJS_PER_PID`] references, and
+/// [`CreateError::NoMemory`] when the table cannot grow (`try_reserve`,
+/// where a `push` was an `alloc_error` panic). One take of the table lock,
+/// so the count and the new object agree.
+#[cfg(not(feature = "process"))]
+pub fn try_create_for(pid: u64, signaled: bool) -> Result<u32, CreateError> {
+    try_create_capped(pid, signaled, MAX_SYNCOBJS_PER_PID)
+}
+
+/// [`try_create_for`] with the per-process ceiling `cap` (a test's own).
+#[cfg(not(feature = "process"))]
+fn try_create_capped(pid: u64, signaled: bool, cap: usize) -> Result<u32, CreateError> {
+    let mut table = TABLE.lock();
+    let mut holders = alloc::vec::Vec::new();
+    if pid != 0 {
+        let held: usize = table
+            .objects
+            .iter()
+            .map(|o| o.holders.iter().filter(|&&p| p == pid).count())
+            .sum();
+        if held >= cap {
+            return Err(CreateError::TooMany);
+        }
+        holders
+            .try_reserve_exact(1)
+            .map_err(|_| CreateError::NoMemory)?;
+        holders.push(pid);
+    }
+    table
+        .objects
+        .try_reserve(1)
+        .map_err(|_| CreateError::NoMemory)?;
+    let handle = next_handle_locked(&table);
+    table.objects.push(Syncobj {
+        handle,
+        point: if signaled { 1 } else { 0 },
+        refs: 1,
+        holders,
+        links: Vec::new(),
+    });
+    Ok(handle)
 }
 
 /// An opaque `SYNCOBJ_FD_TO_HANDLE` by process `pid`: [`add_ref`], with the
@@ -2218,10 +2319,10 @@ pub fn transfer(dst: u32, dst_point: u64, src: u32, src_point: u64) -> bool {
 /// frames -- a window that opens and closes in under a second.
 #[cfg(not(feature = "process"))]
 pub fn merge_fences(fences: &[(u32, u64)]) -> u32 {
-    let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
-    let deferred = {
+    let (handle, deferred) = {
         let mut table = TABLE.lock();
         let d = resolve_locked(&mut table);
+        let handle = next_handle_locked(&table);
         // Sources that no longer exist count as reached, the way [`destroy`]
         // releases a dependent whose source is gone for good.
         let deps: Vec<(u32, u64)> = fences
@@ -2250,7 +2351,7 @@ pub fn merge_fences(fences: &[(u32, u64)]) -> u32 {
         if tainted {
             mark_errored(&mut table, handle, 0, 1);
         }
-        d
+        (handle, d)
     };
     deferred.run();
     handle

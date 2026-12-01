@@ -33,13 +33,16 @@ pub(super) fn gem_flink(dev: &DrmDev, data: usize) -> Result<usize> {
 }
 
 /// `drm_gem_open_ioctl`, `DRM_AUTH`: ENOENT for a name nobody minted or
-/// whose object is gone; otherwise a handle of the caller's and the
+/// whose object is gone, ENOMEM for a full handle table; otherwise a handle of the caller's and the
 /// object's size.
 #[allow(unsafe_code)]
 pub(super) fn gem_open(dev: &DrmDev, data: usize) -> Result<usize> {
     dev.legacy_permit(false)?;
     let req = unsafe { &mut *(data as *mut DrmGemOpen) };
-    let (handle, size) = drm::gem_open(req.name).ok_or(FsError::EntryNotFound)?;
+    let (handle, size) = drm::gem_open(req.name).map_err(|r| match r {
+        drm::GemOpenRefusal::NoSuchName => FsError::EntryNotFound,
+        drm::GemOpenRefusal::NoRoom => FsError::NoMemory,
+    })?;
     // A nouveau object's OPEN took a reference of the caller's: this
     // file's to close (`drm::file_handles`).
     dev.file.note_handle(handle, drm::current_pid());

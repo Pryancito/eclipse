@@ -204,7 +204,7 @@ fn a_name_opens_from_another_process_and_names_a_nouveau_object_by_its_global_ha
     let (strangers, _) = gem_names::gem_open_for(name, STRANGER).expect("the name still stands");
     assert_ne!(strangers, theirs, "a handle of the stranger's own");
     assert!(gem_close(theirs));
-    let xwl_again = gem_names::gem_open_for(name, XWAYLAND).map(|(h, _)| h);
+    let xwl_again = gem_names::gem_open_for(name, XWAYLAND).ok().map(|(h, _)| h);
     assert_eq!(
         xwl_again.map(|h| h != strangers),
         Some(true),
@@ -213,7 +213,7 @@ fn a_name_opens_from_another_process_and_names_a_nouveau_object_by_its_global_ha
     assert!(gem_close(strangers));
     assert!(gem_close(xwl_again.unwrap()));
     assert_eq!(
-        gem_names::gem_open_for(name, STRANGER),
+        gem_names::gem_open_for(name, STRANGER).ok(),
         None,
         "the name died with the last handle"
     );
@@ -222,7 +222,7 @@ fn a_name_opens_from_another_process_and_names_a_nouveau_object_by_its_global_ha
     let exiting = import_dmabuf_for(0x9_0000, 4096, vmo.clone(), XWAYLAND);
     let name = gem_names::gem_flink_for(exiting, XWAYLAND).unwrap();
     assert!(release_process(XWAYLAND) >= 1);
-    assert_eq!(gem_names::gem_open_for(name, CLIENT), None);
+    assert_eq!(gem_names::gem_open_for(name, CLIENT).ok(), None);
 
     // A nouveau object: the global handle, plus a reference.
     use zcore_drivers::scheme::gem_mmap;
@@ -233,23 +233,30 @@ fn a_name_opens_from_another_process_and_names_a_nouveau_object_by_its_global_ha
     // The handle number is global and cannot be a new one, but the OPEN
     // is still a handle its caller will close: a holder gets a reference
     // per OPEN, so its first close does not take the object from it.
-    assert_eq!(gem_names::gem_open_for(name, CLIENT), Some((H, 8192)));
+    assert_eq!(gem_names::gem_open_for(name, CLIENT).ok(), Some((H, 8192)));
     assert_eq!(gem_mmap::ref_count(H), Some(2), "a reference per OPEN");
     assert!(matches!(
         gem_mmap::dec_ref(H, CLIENT),
         gem_mmap::DecRef::StillReferenced(1)
     ));
     assert!(gem_mmap::holds(H, CLIENT), "one close, one reference left");
-    assert_eq!(gem_names::gem_open_for(name, XWAYLAND), Some((H, 8192)));
+    assert_eq!(
+        gem_names::gem_open_for(name, XWAYLAND).ok(),
+        Some((H, 8192))
+    );
     assert!(gem_mmap::holds(H, XWAYLAND), "a new holder gets one");
     assert_eq!(gem_mmap::ref_count(H), Some(2));
     assert!(gem_mmap::unregister(H));
-    assert_eq!(gem_names::gem_open_for(name, STRANGER), None, "gone");
+    assert_eq!(gem_names::gem_open_for(name, STRANGER).ok(), None, "gone");
     assert!(!forget_gem_name_of_driver_handle(H), "already forgotten");
     // The handle id comes round again on a NEW object: the old name does
     // not come back with it.
     gem_mmap::register(H, 0x2000_0000, 8192, STRANGER);
-    assert_eq!(gem_names::gem_open_for(name, STRANGER), None, "forgotten");
+    assert_eq!(
+        gem_names::gem_open_for(name, STRANGER).ok(),
+        None,
+        "forgotten"
+    );
     assert!(gem_mmap::unregister(H));
 }
 
@@ -293,4 +300,48 @@ fn the_driver_frees_an_object_with_its_last_handle_and_only_then() {
     assert!(release_process(XWAYLAND) >= 1);
     assert_eq!(gpu.freed(), [opened, imported], "freed once, with the last");
     drop(gpu);
+}
+
+/// Every OPEN of a name mints a handle, so OPEN is bounded the way
+/// CREATE_DUMB is: once the table holds `MAX_LIVE_GEMS` handles the next
+/// OPEN is ENOMEM (`GemOpenRefusal::NoRoom`) and adds nothing, and a
+/// handle closed makes room again. A client looping on OPEN of one name
+/// grew the table without bound.
+#[test]
+fn opening_a_name_stops_at_the_handle_ceiling() {
+    let _serialised = super::test_globals::lock();
+    let own = 9_941;
+    let vmo = VmObject::new_paged(1);
+    DRM_STATE.lock().handles.push((
+        GemHandle {
+            id: own,
+            size: 4096,
+            phys_addr: 0xB_0000,
+        },
+        vmo.clone(),
+        CLIENT,
+    ));
+    let name = gem_names::gem_flink_for(own, CLIENT).unwrap();
+    let mut opened = Vec::new();
+    let refusal = loop {
+        match gem_names::gem_open_for(name, XWAYLAND) {
+            Ok((h, _)) => opened.push(h),
+            Err(r) => break r,
+        }
+        assert!(opened.len() <= MAX_LIVE_GEMS, "no ceiling");
+    };
+    assert_eq!(refusal, GemOpenRefusal::NoRoom);
+    assert_eq!(DRM_STATE.lock().handles.len(), MAX_LIVE_GEMS);
+    let last = opened.pop().unwrap();
+    assert!(gem_close(last));
+    let (again, _) = gem_names::gem_open_for(name, XWAYLAND).expect("room again");
+    opened.push(again);
+    assert_eq!(
+        gem_names::gem_open_for(0x7fff_fff0, XWAYLAND),
+        Err(GemOpenRefusal::NoSuchName)
+    );
+    for h in opened {
+        assert!(gem_close(h));
+    }
+    assert!(gem_close(own));
 }

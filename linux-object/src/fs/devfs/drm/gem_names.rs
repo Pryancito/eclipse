@@ -93,20 +93,31 @@ pub(super) fn gem_flink_for(handle: u32, pid: u64) -> Option<u32> {
     Some(name)
 }
 
+/// Why `GEM_OPEN` made no handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GemOpenRefusal {
+    /// A name nobody minted, or whose object is gone: ENOENT.
+    NoSuchName,
+    /// The handle table is full (`MAX_LIVE_GEMS`) or cannot grow: ENOMEM,
+    /// as `drm_gem_handle_create_tail` answers when `idr_alloc` fails.
+    NoRoom,
+}
+
 /// `drm_gem_open_ioctl`: `(handle, size)` of a new handle of the caller's
-/// over the object called `name`, or `None` (ENOENT) for a name nobody
-/// minted, or whose object is gone.
-pub fn gem_open(name: u32) -> Option<(u32, u64)> {
+/// over the object called `name`; ENOENT ([`GemOpenRefusal::NoSuchName`])
+/// for a name nobody minted, or whose object is gone.
+pub fn gem_open(name: u32) -> Result<(u32, u64), GemOpenRefusal> {
     gem_open_for(name, current_pid())
 }
 
-pub(super) fn gem_open_for(name: u32, pid: u64) -> Option<(u32, u64)> {
+pub(super) fn gem_open_for(name: u32, pid: u64) -> Result<(u32, u64), GemOpenRefusal> {
     let named = DRM_STATE
         .lock()
         .names
         .iter()
         .find(|(n, _)| *n == name)
-        .map(|(_, named)| named.clone())?;
+        .map(|(_, named)| named.clone())
+        .ok_or(GemOpenRefusal::NoSuchName)?;
     match named {
         GemNamed::Generic {
             vmo,
@@ -116,7 +127,16 @@ pub(super) fn gem_open_for(name: u32, pid: u64) -> Option<(u32, u64)> {
             // Not `import_dmabuf_for`, which answers a holder's existing
             // handle: that is PRIME's rule (`drm_prime_lookup_buf_handle`),
             // and OPEN has none.
+            // Every OPEN mints a handle, so a client looping on OPEN of
+            // one name grew the table without bound -- the table every
+            // GEM call walks, and whose infallible `push` was an
+            // `alloc_error` panic when the heap ran out. The same ceiling
+            // CREATE_DUMB has (`MAX_LIVE_GEMS`, which counts these handles
+            // too), and `try_reserve` for the push.
             let mut state = DRM_STATE.lock();
+            if state.handles.len() >= MAX_LIVE_GEMS || state.handles.try_reserve(1).is_err() {
+                return Err(GemOpenRefusal::NoRoom);
+            }
             let id = state.next_handle_id;
             state.next_handle_id += 1;
             let handle = GemHandle {
@@ -125,7 +145,7 @@ pub(super) fn gem_open_for(name: u32, pid: u64) -> Option<(u32, u64)> {
                 phys_addr,
             };
             state.handles.push((handle, vmo, pid));
-            Some((id, size as u64))
+            Ok((id, size as u64))
         }
         GemNamed::Driver(handle) => {
             // As `GETFB` hands out a nouveau handle (`fb_handle`): the
@@ -133,14 +153,14 @@ pub(super) fn gem_open_for(name: u32, pid: u64) -> Option<(u32, u64)> {
             let Some((_, size)) = gem_mmap::lookup(handle) else {
                 // `nouveau_release_process` freed it behind the name.
                 forget_gem_name_of_driver_handle(handle);
-                return None;
+                return Err(GemOpenRefusal::NoSuchName);
             };
             // A reference per OPEN, the holder's too: the handle number is
             // global here and cannot be a new one, but each OPEN is still a
             // handle the caller will close, and a holder whose second OPEN
             // took no reference lost the object to the first close.
-            gem_mmap::add_ref(handle, pid)?;
-            Some((handle, size))
+            gem_mmap::add_ref(handle, pid).ok_or(GemOpenRefusal::NoSuchName)?;
+            Ok((handle, size))
         }
     }
 }
