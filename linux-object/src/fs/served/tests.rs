@@ -1709,3 +1709,42 @@ fn a_cut_answered_after_a_write_done_later_leaves_the_servers_size() {
     assert_eq!(inode.metadata().unwrap().size, 9);
     assert_eq!(mount.asked(OP_LIST), lists);
 }
+
+/// Two open files of one served log, each `O_APPEND`, each `write(2)` with
+/// its turns as the syscall takes them: the size each reads is the one the
+/// other's last write left, so no record lands over another.
+#[test]
+fn two_open_files_appending_to_one_served_log_lose_nothing() {
+    use crate::fs::{File, FileLike, OpenFlags};
+    use async_std::task::block_on;
+    let _registry = crate::fs::file::REGISTRY_TEST_LOCK.lock();
+    let mount = Mount::new();
+    let log = mount.root().find("full.bin").unwrap();
+    let writers: Vec<_> = [b'a', b'b']
+        .iter()
+        .map(|&byte| {
+            let file = File::new(
+                log.clone(),
+                OpenFlags::WRONLY | OpenFlags::APPEND,
+                String::from("/mnt/full.bin"),
+            );
+            thread::spawn(move || {
+                for _ in 0..100 {
+                    block_on(async {
+                        let _turn = file.served_write_turn().await;
+                        assert_eq!(FileLike::write(&*file, &[byte; 7]), Ok(7));
+                    });
+                }
+            })
+        })
+        .collect();
+    for writer in writers {
+        writer.join().unwrap();
+    }
+    let bytes = mount.on_server("full.bin").unwrap();
+    assert_eq!(bytes.len(), 2 * 100 * 7);
+    assert_eq!(bytes.iter().filter(|b| **b == b'a').count(), 100 * 7);
+    for record in bytes.chunks(7) {
+        assert!(record.iter().all(|b| *b == record[0]));
+    }
+}
