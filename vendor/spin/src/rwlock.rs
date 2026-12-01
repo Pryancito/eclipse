@@ -286,6 +286,8 @@ impl<T: ?Sized, R> RwLock<T, R> {
     /// ```
     #[inline]
     pub fn try_read(&self) -> Option<RwLockReadGuard<T>> {
+        // Eclipse: counted from before the reader increment (`crate::held`).
+        crate::held::acquiring();
         let value = self.acquire_reader();
 
         // We check the UPGRADED bit here so that new readers are prevented when an UPGRADED lock is held.
@@ -293,6 +295,7 @@ impl<T: ?Sized, R> RwLock<T, R> {
         if value & (WRITER | UPGRADED) != 0 {
             // Lock is taken, undo.
             self.lock.fetch_sub(READER, Ordering::Release);
+            crate::held::released();
             None
         } else {
             Some(RwLockReadGuard {
@@ -337,6 +340,7 @@ impl<T: ?Sized, R> RwLock<T, R> {
     pub unsafe fn force_read_decrement(&self) {
         debug_assert!(self.lock.load(Ordering::Relaxed) & !WRITER > 0);
         self.lock.fetch_sub(READER, Ordering::Release);
+        crate::held::released();
     }
 
     /// Force unlock exclusive write access.
@@ -351,10 +355,12 @@ impl<T: ?Sized, R> RwLock<T, R> {
     pub unsafe fn force_write_unlock(&self) {
         debug_assert_eq!(self.lock.load(Ordering::Relaxed) & !(WRITER | UPGRADED), 0);
         self.lock.fetch_and(!(WRITER | UPGRADED), Ordering::Release);
+        crate::held::released();
     }
 
     #[inline(always)]
     fn try_write_internal(&self, strong: bool) -> Option<RwLockWriteGuard<T, R>> {
+        crate::held::acquiring();
         if compare_exchange(
             &self.lock,
             0,
@@ -371,6 +377,7 @@ impl<T: ?Sized, R> RwLock<T, R> {
                 data: unsafe { &mut *self.data.get() },
             })
         } else {
+            crate::held::released();
             None
         }
     }
@@ -402,6 +409,7 @@ impl<T: ?Sized, R> RwLock<T, R> {
     /// Tries to obtain an upgradeable lock guard.
     #[inline]
     pub fn try_upgradeable_read(&self) -> Option<RwLockUpgradableGuard<T, R>> {
+        crate::held::acquiring();
         if self.lock.fetch_or(UPGRADED, Ordering::Acquire) & (WRITER | UPGRADED) == 0 {
             Some(RwLockUpgradableGuard {
                 phantom: PhantomData,
@@ -411,6 +419,7 @@ impl<T: ?Sized, R> RwLock<T, R> {
         } else {
             // We can't unflip the UPGRADED bit back just yet as there is another upgradeable or write lock.
             // When they unlock, they will clear the bit.
+            crate::held::released();
             None
         }
     }
@@ -570,7 +579,9 @@ impl<'rwlock, T: ?Sized, R> RwLockUpgradableGuard<'rwlock, T, R> {
     /// assert_eq!(*readable, 1);
     /// ```
     pub fn downgrade(self) -> RwLockReadGuard<'rwlock, T> {
-        // Reserve the read guard for ourselves
+        // Reserve the read guard for ourselves. Eclipse: a hold of its own,
+        // counted before it is taken; `drop(self)` gives back the old one's.
+        crate::held::acquiring();
         self.inner.acquire_reader();
 
         let inner = self.inner;
@@ -629,7 +640,9 @@ impl<'rwlock, T: ?Sized, R> RwLockWriteGuard<'rwlock, T, R> {
     /// ```
     #[inline]
     pub fn downgrade(self) -> RwLockReadGuard<'rwlock, T> {
-        // Reserve the read guard for ourselves
+        // Reserve the read guard for ourselves. Eclipse: a hold of its own,
+        // counted before it is taken; `drop(self)` gives back the old one's.
+        crate::held::acquiring();
         self.inner.acquire_reader();
 
         let inner = self.inner;
@@ -742,6 +755,7 @@ impl<'rwlock, T: ?Sized> Drop for RwLockReadGuard<'rwlock, T> {
     fn drop(&mut self) {
         debug_assert!(self.lock.load(Ordering::Relaxed) & !(WRITER | UPGRADED) > 0);
         self.lock.fetch_sub(READER, Ordering::Release);
+        crate::held::released();
     }
 }
 
@@ -752,6 +766,7 @@ impl<'rwlock, T: ?Sized, R> Drop for RwLockUpgradableGuard<'rwlock, T, R> {
             UPGRADED
         );
         self.inner.lock.fetch_sub(UPGRADED, Ordering::AcqRel);
+        crate::held::released();
     }
 }
 
@@ -764,6 +779,7 @@ impl<'rwlock, T: ?Sized, R> Drop for RwLockWriteGuard<'rwlock, T, R> {
         self.inner
             .lock
             .fetch_and(!(WRITER | UPGRADED), Ordering::Release);
+        crate::held::released();
     }
 }
 

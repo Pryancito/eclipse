@@ -164,6 +164,8 @@ impl<T: ?Sized, R: RelaxStrategy> SpinMutex<T, R> {
     /// ```
     #[inline(always)]
     pub fn lock(&self) -> SpinMutexGuard<T> {
+        // Eclipse: counted from before the first attempt (see `crate::held`).
+        crate::held::acquiring();
         // Can fail to lock even if the spinlock is not locked. May be more efficient than `try_lock`
         // when called in a loop.
         while self
@@ -206,6 +208,7 @@ impl<T: ?Sized, R> SpinMutex<T, R> {
     #[inline(always)]
     pub unsafe fn force_unlock(&self) {
         self.lock.store(false, Ordering::Release);
+        crate::held::released();
     }
 
     /// Try to lock this [`SpinMutex`], returning a lock guard if successful.
@@ -226,6 +229,7 @@ impl<T: ?Sized, R> SpinMutex<T, R> {
     pub fn try_lock(&self) -> Option<SpinMutexGuard<T>> {
         // The reason for using a strong compare_exchange is explained here:
         // https://github.com/Amanieu/parking_lot/pull/207#issuecomment-575869107
+        crate::held::acquiring();
         if self
             .lock
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -236,6 +240,7 @@ impl<T: ?Sized, R> SpinMutex<T, R> {
                 data: unsafe { &mut *self.data.get() },
             })
         } else {
+            crate::held::released();
             None
         }
     }
@@ -334,6 +339,7 @@ impl<'a, T: ?Sized> Drop for SpinMutexGuard<'a, T> {
     /// The dropping of the MutexGuard will release the lock it was created from.
     fn drop(&mut self) {
         self.lock.store(false, Ordering::Release);
+        crate::held::released();
     }
 }
 

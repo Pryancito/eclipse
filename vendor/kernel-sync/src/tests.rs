@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use crate::cpuid::NO_CPU;
 use crate::interrupt::{
     bogus_cpu_id_events, current_cpu_id, current_cpu_id_via_apic, hardware_id_of, lock_depth,
-    set_logical_cpu_id, set_test_hw_id, set_test_published, with_ap_boot_logical,
+    set_logical_cpu_id, set_test_hw_id, set_test_published, spin_lock_depth, with_ap_boot_logical,
 };
 use crate::rwlock::RwLock;
 use crate::spin::SpinMutex;
@@ -1202,5 +1202,207 @@ fn a_spin_waiter_that_loses_an_acquire_counts_the_turn_it_lost() {
             contended > 0,
             "the two CPUs never collided, so this proved nothing"
         );
+    });
+}
+
+// ── the `spin` locks, counted on the CPU that holds them ─────────────────────
+//
+// `vendor/spin` reports every acquire and release to `__spin_lock_acquiring`
+// and `__spin_lock_released`; on bare metal it calls them by symbol, here the
+// tests route its host hooks to the very same functions. What the kernel's
+// panic containment needs from the count is that a CPU inside a `spin`
+// critical section reads non-zero and every other CPU reads what it holds.
+
+static KERNEL_SPIN_HOOKS: ::spin::held::HostHooks = ::spin::held::HostHooks {
+    acquiring: crate::interrupt::__spin_lock_acquiring,
+    released: crate::interrupt::__spin_lock_released,
+};
+
+/// [`on_a_cpu`], with the `spin` crate reporting to this crate, and the
+/// `spin` count checked on the way out as the interrupt depth is.
+fn on_a_cpu_with_spin_counted(body: impl FnOnce()) {
+    ::spin::held::set_host_hooks(Some(&KERNEL_SPIN_HOOKS));
+    on_a_cpu(|| {
+        assert_eq!(spin_lock_depth(), 0, "entered the test holding spin locks");
+        body();
+        assert_eq!(spin_lock_depth(), 0, "left the test holding spin locks");
+    });
+}
+
+/// The case that lost CPUs on aarch64: sfs `find()` holds
+/// `namespace.read()` and `get_inode` panics under it. That panic must read
+/// as "a lock is held" -- it used to read 0, was contained, and the read lock
+/// was never released.
+#[test]
+fn a_spin_read_lock_counts_while_held_and_not_after() {
+    on_a_cpu_with_spin_counted(|| {
+        let namespace = ::spin::RwLock::new(0u32);
+        let found = namespace.read();
+        assert_eq!(spin_lock_depth(), 1);
+        // A `spin` lock masks nothing, so it is not in the interrupt depth.
+        assert_eq!(lock_depth(), 0);
+        assert!(crate::interrupt::intr_get_for_test());
+        let again = namespace.read();
+        assert_eq!(spin_lock_depth(), 2);
+        drop(again);
+        drop(found);
+        assert_eq!(spin_lock_depth(), 0);
+        let w = namespace.write();
+        assert_eq!(spin_lock_depth(), 1);
+        drop(w);
+    });
+}
+
+#[test]
+fn a_spin_mutex_counts_and_a_refused_try_lock_does_not() {
+    on_a_cpu_with_spin_counted(|| {
+        let free_map = ::spin::Mutex::new(());
+        let g = free_map.lock();
+        assert_eq!(spin_lock_depth(), 1);
+        assert!(free_map.try_lock().is_none());
+        assert_eq!(spin_lock_depth(), 1, "the refused try_lock kept a level");
+        drop(g);
+        assert_eq!(spin_lock_depth(), 0);
+    });
+}
+
+#[test]
+fn spin_locks_and_kernel_locks_are_counted_apart() {
+    on_a_cpu_with_spin_counted(|| {
+        let kernel = TicketMutex::new(());
+        let fs = ::spin::Mutex::new(());
+        let k = kernel.lock();
+        let f = fs.lock();
+        assert_eq!((lock_depth(), spin_lock_depth()), (1, 1));
+        drop(k);
+        assert_eq!((lock_depth(), spin_lock_depth()), (0, 1));
+        drop(f);
+        assert_eq!((lock_depth(), spin_lock_depth()), (0, 0));
+    });
+}
+
+#[test]
+fn a_spin_lock_is_counted_on_its_holders_cpu_only() {
+    use std::sync::{mpsc, Arc};
+    ::spin::held::set_host_hooks(Some(&KERNEL_SPIN_HOOKS));
+    let lock = Arc::new(::spin::Mutex::new(()));
+    let (held_tx, held_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let holder = {
+        let lock = lock.clone();
+        std::thread::spawn(move || {
+            on_a_cpu_with_spin_counted(|| {
+                let g = lock.lock();
+                held_tx.send(spin_lock_depth()).unwrap();
+                go_rx.recv().unwrap();
+                drop(g);
+            })
+        })
+    };
+    assert_eq!(held_rx.recv().unwrap(), 1, "the holder's own count");
+    on_a_cpu_with_spin_counted(|| {
+        // Another CPU, while the first one is inside the critical section.
+        assert_eq!(spin_lock_depth(), 0);
+    });
+    go_tx.send(()).unwrap();
+    holder.join().unwrap();
+}
+
+#[test]
+fn a_cpu_nobody_registered_holds_spin_locks_as_far_as_anyone_can_tell() {
+    this_cpu();
+    set_test_published(None);
+    set_test_hw_id(0x7fff_0000);
+    assert_eq!(spin_lock_depth(), i32::MAX);
+    let me = this_cpu();
+    set_test_hw_id(hardware_id_of(me).unwrap());
+    set_test_published(Some(me));
+    assert_eq!(spin_lock_depth(), 0);
+}
+
+/// A release this CPU never saw the acquire of (taken before it had an id,
+/// or on another CPU) is not a lock this CPU holds; going to -1 would make
+/// every later fault on it look like one taken under a lock.
+#[test]
+fn a_release_this_cpu_never_saw_taken_does_not_go_below_zero() {
+    on_a_cpu_with_spin_counted(|| {
+        crate::interrupt::__spin_lock_released();
+        assert_eq!(spin_lock_depth(), 0);
+        let fs = ::spin::Mutex::new(());
+        let g = fs.lock();
+        crate::interrupt::__spin_lock_released();
+        assert_eq!(spin_lock_depth(), 0);
+        crate::interrupt::__spin_lock_acquiring();
+        drop(g);
+    });
+}
+
+/// A guard taken before this CPU had an id is counted nowhere, and its
+/// release must not leave the CPU, once registered, holding less than
+/// nothing.
+#[test]
+fn a_guard_taken_before_the_cpu_had_an_id_leaves_no_debt() {
+    on_a_cpu_with_spin_counted(|| {
+        let me = current_cpu_id();
+        let early = ::spin::Mutex::new(());
+        set_test_published(None);
+        set_test_hw_id(0x7fff_0000);
+        let g = early.lock();
+        set_test_hw_id(hardware_id_of(me).unwrap());
+        set_test_published(Some(me));
+        drop(g);
+        assert_eq!(spin_lock_depth(), 0);
+        let later = early.lock();
+        assert_eq!(spin_lock_depth(), 1);
+        drop(later);
+    });
+}
+
+/// The two locks every poll holds (the task's future, the thread's future)
+/// are released by containment itself, so they are not counted: a fault in
+/// any task would otherwise read as one taken under a lock.
+#[test]
+fn a_disowned_lock_is_not_counted_until_it_is_owned_again() {
+    on_a_cpu_with_spin_counted(|| {
+        let task_future = ::spin::Mutex::new(());
+        let g = task_future.lock();
+        crate::interrupt::spin_lock_disown();
+        assert_eq!(spin_lock_depth(), 0);
+        let fs = ::spin::RwLock::new(());
+        let r = fs.read();
+        assert_eq!(spin_lock_depth(), 1, "a lock taken inside the poll counts");
+        drop(r);
+        crate::interrupt::spin_lock_reown();
+        drop(g);
+        assert_eq!(spin_lock_depth(), 0);
+        // The containment path: the abandoned poll's guard is never dropped,
+        // its lock is forced open (after being owned again) and reclaimed.
+        let g = task_future.lock();
+        crate::interrupt::spin_lock_disown();
+        core::mem::forget(g);
+        crate::interrupt::spin_lock_reown();
+        unsafe { task_future.force_unlock() };
+        assert_eq!(spin_lock_depth(), 0);
+        assert!(task_future.try_lock().is_some());
+    });
+}
+
+/// A frame parked mid-poll takes its locks with it: what runs next on the
+/// CPU starts from 0, and the frame finds its count again when taken up.
+#[test]
+fn a_parked_frame_takes_its_locks_with_it() {
+    use crate::interrupt::{give_spin_lock_depth, take_spin_lock_depth};
+    on_a_cpu_with_spin_counted(|| {
+        let served_fs = ::spin::RwLock::new(());
+        let held_over_the_wait = served_fs.read();
+        assert_eq!(spin_lock_depth(), 1);
+        let parked = take_spin_lock_depth();
+        assert_eq!(parked, 1);
+        assert_eq!(spin_lock_depth(), 0, "the next frame inherits nothing");
+        // The next frame takes and releases a lock of its own meanwhile.
+        drop(::spin::Mutex::new(()).lock());
+        give_spin_lock_depth(parked);
+        assert_eq!(spin_lock_depth(), 1);
+        drop(held_over_the_wait);
     });
 }

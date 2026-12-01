@@ -2388,7 +2388,15 @@ impl Future for ThreadSwitchFuture {
             // polled; the guard drops (decrementing) as soon as the poll
             // returns, so a thread that parks on `Pending` stops counting.
             let _running = RunningGuard::new();
-            self.future.lock().as_mut().poll(cx)
+            let mut future = self.future.lock();
+            // Not one of the locks that forbid containing a fault in this
+            // poll: if one is contained, the scheduler's `Task::abandon`
+            // retires the future this one lives in, and nothing takes this
+            // lock again (`lock::spin_lock_disown`).
+            lock::spin_lock_disown();
+            let ret = future.as_mut().poll(cx);
+            lock::spin_lock_reown();
+            ret
         };
         let poll_end = kernel_hal::timer::timer_now();
         // What the thread waited put down inside this poll is not CPU time:

@@ -68,6 +68,7 @@ use core::sync::atomic;
 #[cfg(feature = "barrier")]
 #[cfg_attr(docsrs, doc(cfg(feature = "barrier")))]
 pub mod barrier;
+pub mod held;
 #[cfg(feature = "lazy")]
 #[cfg_attr(docsrs, doc(cfg(feature = "lazy")))]
 pub mod lazy;

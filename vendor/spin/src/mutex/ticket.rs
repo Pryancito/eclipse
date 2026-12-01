@@ -182,6 +182,9 @@ impl<T: ?Sized, R: RelaxStrategy> TicketMutex<T, R> {
     /// ```
     #[inline(always)]
     pub fn lock(&self) -> TicketMutexGuard<T> {
+        // Eclipse: counted from before the ticket is taken: a ticket nobody
+        // will ever serve wedges the lock as surely as a holder (`crate::held`).
+        crate::held::acquiring();
         let ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed);
 
         while self.next_serving.load(Ordering::Acquire) != ticket {
@@ -225,6 +228,7 @@ impl<T: ?Sized, R> TicketMutex<T, R> {
     #[inline(always)]
     pub unsafe fn force_unlock(&self) {
         self.next_serving.fetch_add(1, Ordering::Release);
+        crate::held::released();
     }
 
     /// Try to lock this [`TicketMutex`], returning a lock guard if successful.
@@ -243,6 +247,7 @@ impl<T: ?Sized, R> TicketMutex<T, R> {
     /// ```
     #[inline(always)]
     pub fn try_lock(&self) -> Option<TicketMutexGuard<T>> {
+        crate::held::acquiring();
         let ticket = self
             .next_ticket
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |ticket| {
@@ -252,6 +257,9 @@ impl<T: ?Sized, R> TicketMutex<T, R> {
                     None
                 }
             });
+        if ticket.is_err() {
+            crate::held::released();
+        }
 
         ticket.ok().map(|ticket| TicketMutexGuard {
             next_serving: &self.next_serving,
@@ -348,6 +356,7 @@ impl<'a, T: ?Sized> Drop for TicketMutexGuard<'a, T> {
     fn drop(&mut self) {
         let new_ticket = self.ticket + 1;
         self.next_serving.store(new_ticket, Ordering::Release);
+        crate::held::released();
     }
 }
 

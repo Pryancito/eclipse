@@ -1,4 +1,3 @@
-
 //! Synchronization primitives for one-time evaluation.
 
 use crate::{
@@ -214,6 +213,10 @@ impl<T, R: RelaxStrategy> Once<T, R> {
         let mut status = self.status.load(Ordering::Acquire);
 
         if status == Status::Incomplete {
+            // Eclipse: from here until the status leaves `Running`, every
+            // other caller spins on this CPU: count it as a lock holder
+            // (`crate::held`). The `Complete` fast path above counts nothing.
+            crate::held::acquiring();
             match self.status.compare_exchange(
                 Status::Incomplete,
                 Status::Running,
@@ -245,6 +248,7 @@ impl<T, R: RelaxStrategy> Once<T, R> {
                             // If an error occurs, clean up everything and leave.
                             core::mem::forget(finish);
                             self.status.store(Status::Incomplete, Ordering::Release);
+                            crate::held::released();
                             return Err(err);
                         }
                     };
@@ -275,13 +279,17 @@ impl<T, R: RelaxStrategy> Once<T, R> {
                     // And, we also know that the changes this thread has done will not magically
                     // disappear from our cache, so it does not need to be AcqRel.
                     self.status.store(Status::Complete, Ordering::Release);
+                    crate::held::released();
 
                     // This next line is mainly an optimization.
                     return unsafe { Ok(self.force_get()) };
                 }
                 // The compare-exchange failed, so we know for a fact that the status cannot be
                 // INCOMPLETE, or it would have succeeded.
-                Err(other_status) => status = other_status,
+                Err(other_status) => {
+                    crate::held::released();
+                    status = other_status
+                }
             }
         }
 
@@ -508,6 +516,8 @@ impl<'a> Drop for Finish<'a> {
         // not cause additional problems. SeqCst will therefore help guarding against such
         // bugs.
         self.status.store(Status::Panicked, Ordering::SeqCst);
+        // Eclipse: an unwound initializer is no longer running (`crate::held`).
+        crate::held::released();
     }
 }
 

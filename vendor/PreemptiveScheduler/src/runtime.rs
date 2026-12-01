@@ -3877,7 +3877,13 @@ fn park_current(waits_kick: bool) {
         // `[tlb-shootdown] WEDGED ack wait ... pending=0x1` on aarch64 and
         // riscv64, which have no NMI to fall back on.
         drop(runtime);
+        // So do the `spin` locks the frozen poll holds (`lock::spin_lock_depth`,
+        // what fault containment asks before it abandons a poll): they are
+        // the frame's, and whatever this CPU runs until the frame is taken
+        // up again must not be refused containment for them.
+        let held = lock::take_spin_lock_depth();
         keeping_interrupt_state(|| switch(executor_cx, runtime_cx));
+        lock::give_spin_lock_depth(held);
         // Taken up again, by the runtime that parked it and so on the same
         // CPU, with this executor as its current one.
         if waits_kick {

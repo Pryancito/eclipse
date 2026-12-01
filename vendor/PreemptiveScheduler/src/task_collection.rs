@@ -157,6 +157,11 @@ impl Task {
             return Poll::Ready(());
         }
         let mut f = crate::diag::diag_lock(&self.future);
+        // Held for the whole poll, and released by `abandon` if the poll is
+        // a fault that gets contained: not one of the locks that forbid
+        // containment (`lock::spin_lock_disown`), or every fault in a task
+        // would be refused for it.
+        lock::spin_lock_disown();
         // (Deliberately no vtable-sniffing "corruption check" here: reading a
         // trait object's {data, vtable} fields via transmute_copy assumes a
         // layout Rust doesn't guarantee, and on master this exact pattern
@@ -164,7 +169,9 @@ impl Task {
         // tasks -- 6,500-30,000 busy-polls/s and a deterministic labwc crash
         // at ~35s, fixed by removing it entirely (PR #759). Don't reintroduce
         // it via a future merge from master.)
-        f.as_mut().poll(cx)
+        let ready = f.as_mut().poll(cx);
+        lock::spin_lock_reown();
+        ready
     }
 
     /// Retire a future that was interrupted **in the middle of a poll** and
@@ -198,6 +205,8 @@ impl Task {
     /// abandoned poll still holds.
     pub unsafe fn abandon(&self) -> bool {
         // The panicking poll holds `future`'s lock and will never release it.
+        // `poll` stopped counting it; count it again for the release below.
+        lock::spin_lock_reown();
         self.future.force_unlock();
         let reclaimed = if abandon_lock_stolen() {
             None

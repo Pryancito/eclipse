@@ -9,6 +9,7 @@
 //! is tested on the host.
 
 use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicI32, Ordering};
 
 use crate::cpuid::{LogicalIdMap, PopError};
 
@@ -475,15 +476,17 @@ pub fn with_ap_boot_logical<R>(logical: u8, f: impl FnOnce() -> R) -> R {
 /// Per-CPU interrupt-disable depth, in its own cache line.
 pub use crate::cpuid::IrqDepth as Cpu;
 
+/// One CPU's slot: its interrupt-disable depth and, in the same cache line,
+/// how many `spin` locks it is holding or acquiring (see [`spin_lock_depth`]).
 #[repr(align(64))]
-pub struct CpuStorage(UnsafeCell<Cpu>);
+pub struct CpuStorage(UnsafeCell<Cpu>, AtomicI32);
 
 // SAFETY: each CPU only ever accesses CPUS[cpu_id()]; wrong ids are fixed at AP boot.
 unsafe impl Sync for CpuStorage {}
 
 impl CpuStorage {
     const fn new() -> Self {
-        Self(UnsafeCell::new(Cpu::new()))
+        Self(UnsafeCell::new(Cpu::new()), AtomicI32::new(0))
     }
 
     // Deliberate: hands out a `&mut Cpu` view of an `UnsafeCell` from `&self`.
@@ -547,6 +550,133 @@ pub fn lock_depth() -> i32 {
         return i32::MAX;
     }
     CPUS[id].get().noff
+}
+
+/// How many `spin` locks (the external `spin` crate's, not this crate's)
+/// this CPU is holding, or is in the middle of acquiring.
+///
+/// The `spin` crate this tree builds (`vendor/spin`, see its `held` module)
+/// reports every acquire and release to [`__spin_lock_acquiring`] and
+/// [`__spin_lock_released`], which keep this count. It is the twin of
+/// [`lock_depth`] for the locks that do not `push_off`: the vendored
+/// filesystems', the scheduler's, the drivers'. `zcore::oops` refuses to
+/// contain a fault while either is non-zero, because the coroutine it would
+/// abandon never runs another destructor and the lock would never be let go.
+///
+/// The count only ever over-states what is held: it goes up before an acquire
+/// starts and down after a release has finished, and a guard released on
+/// another CPU than the one that took it leaves this one counting it (and the
+/// other one at 0, see [`__spin_lock_released`]). So anything but 0 means "do
+/// not abandon this CPU's call chain". An unknown cpu id answers `i32::MAX`,
+/// like [`lock_depth`].
+#[inline]
+pub fn spin_lock_depth() -> i32 {
+    let id = cpu_id() as usize;
+    if id >= MAX_CORE_NUM {
+        return i32::MAX;
+    }
+    CPUS[id].1.load(Ordering::Relaxed)
+}
+
+/// This CPU's [`spin_lock_depth`] slot, if it has one.
+///
+/// The count is kept with a load and a store, not a `lock`ed read-modify-write:
+/// only this CPU writes its slot, and anything that interrupts between the two
+/// (an IRQ, an NMI) takes and releases its own locks in pairs, so the value it
+/// leaves is the value it found. Kernel code is not preempted from an
+/// interrupt, so the CPU that looks itself up is the one that stores.
+#[inline(always)]
+fn spin_slot() -> Option<&'static AtomicI32> {
+    CPUS.get(cpu_id() as usize).map(|slot| &slot.1)
+}
+
+/// `vendor/spin` calls this before every lock acquire (and every `Once`
+/// initializer). Not `no_mangle` off bare metal: the hosted `spin` calls no
+/// symbol, and a test binary has no business exporting one.
+#[cfg_attr(target_os = "none", no_mangle)]
+pub fn __spin_lock_acquiring() {
+    if let Some(count) = spin_slot() {
+        count.store(
+            count.load(Ordering::Relaxed).wrapping_add(1),
+            Ordering::Relaxed,
+        );
+    }
+}
+
+/// `vendor/spin` calls this after every lock release. See
+/// [`__spin_lock_acquiring`].
+///
+/// It stops at 0 rather than going negative. A release this slot never saw
+/// the acquire of is a guard taken under another cpu id: before this CPU had
+/// one (an AP before it is registered, whose acquires land on no slot), across
+/// the write that publishes it (`TPIDR_EL1`, GS), or on another CPU altogether
+/// (a guard held across an `.await` that migrated). In none of those does
+/// *this* CPU hold the lock, and a slot stuck at -1 would refuse every
+/// containment on it for the rest of the boot -- the boot CPU's, typically.
+#[cfg_attr(target_os = "none", no_mangle)]
+pub fn __spin_lock_released() {
+    if let Some(count) = spin_slot() {
+        let held = count.load(Ordering::Relaxed);
+        if held > 0 {
+            count.store(held - 1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Stop counting a `spin` lock this CPU has just taken, for a lock whose
+/// release on a contained fault is somebody else's job.
+///
+/// There are exactly two: the lock on the future of the task being polled
+/// (the scheduler's `Task::poll`), and the one on the thread future inside
+/// it (`zircon_object`'s `ThreadSwitchFuture`). Both are held for the whole
+/// of every poll, so counting them would make every fault in a task read as
+/// "a lock is held" and containment would never happen; and neither is
+/// leaked by it: `Task::abandon` force-unlocks the first and swaps out the
+/// future that holds the second, which is never touched again. Pair with
+/// [`spin_lock_reown`] before the guard is dropped.
+#[inline]
+pub fn spin_lock_disown() {
+    __spin_lock_released()
+}
+
+/// Count again a lock [`spin_lock_disown`] stopped counting, just before it
+/// is released (by its guard, or by a `force_unlock`).
+#[inline]
+pub fn spin_lock_reown() {
+    __spin_lock_acquiring()
+}
+
+/// Take this CPU's [`spin_lock_depth`] off it, for a coroutine frame that is
+/// about to be switched away from in the middle of a poll (the scheduler's
+/// park): the locks it holds go with the frame, not with the CPU, which goes
+/// on to run other frames meanwhile. Give it back with
+/// [`give_spin_lock_depth`] when the frame is taken up again.
+///
+/// Without it a fault in whatever ran next on this CPU read the parked
+/// frame's locks as its own -- a served filesystem's `SyncWait` parks with
+/// the filesystem's lock held -- and was refused containment for them.
+#[inline]
+pub fn take_spin_lock_depth() -> i32 {
+    match spin_slot() {
+        Some(count) => {
+            let held = count.load(Ordering::Relaxed);
+            count.store(0, Ordering::Relaxed);
+            held
+        }
+        None => 0,
+    }
+}
+
+/// Give back what [`take_spin_lock_depth`] took, on the CPU the frame is
+/// taken up on (added: whatever that CPU's current frame holds stays).
+#[inline]
+pub fn give_spin_lock_depth(held: i32) {
+    if let Some(count) = spin_slot() {
+        count.store(
+            count.load(Ordering::Relaxed).wrapping_add(held),
+            Ordering::Relaxed,
+        );
+    }
 }
 
 // push_off/pop_off are like intr_off()/intr_on() except that they are matched:
