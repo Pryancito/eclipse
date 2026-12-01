@@ -88,6 +88,9 @@ const PORT_CCS: u32 = 1;
 const PORT_PED: u32 = 1 << 1;
 const PORT_PR: u32 = 1 << 4;
 const PORT_PP: u32 = 1 << 9;
+/// Connect Status Change: CCS went one way or the other since it was last
+/// cleared.
+const PORT_CSC: u32 = 1 << 17;
 const PORT_PRC: u32 = 1 << 21;
 /// The bits that a write of 1 clears (the change bits) or that a write of
 /// 1 acts on (PED disables the port, PR and WPR reset it): never written
@@ -793,9 +796,36 @@ struct Device {
 #[derive(Default)]
 pub struct Found {
     pub reports: Vec<(usize, Vec<u8>)>,
-    pub ports: Vec<u8>,
+    /// Root ports that changed, each with whether its connection did (CSC):
+    /// a device can go and come back between two looks.
+    pub ports: Vec<(u8, bool)>,
     /// Hubs whose ports changed: the hub, and its status change bitmap.
     pub hubs: Vec<(usize, Vec<u8>)>,
+}
+
+/// What a root port's change asks of its device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortAction {
+    Nothing,
+    Attach,
+    Detach,
+    /// Detach what is driven, then attach what is there now: the device
+    /// went and came back (or another one came) between two looks, a KVM
+    /// switch, a device that reset itself, a USB 3 link that recovered.
+    /// Its slot names a device that is no longer addressed.
+    Reattach,
+}
+
+/// What to do about a root port that changed: whether a device is on it
+/// now (CCS), whether one is driven there, and whether its connection
+/// changed (CSC).
+pub fn port_action(connected: bool, attached: bool, csc: bool) -> PortAction {
+    match (connected, attached) {
+        (true, false) => PortAction::Attach,
+        (false, true) => PortAction::Detach,
+        (true, true) if csc => PortAction::Reattach,
+        _ => PortAction::Nothing,
+    }
 }
 
 /// HIDs a change of the devices added and took away.
@@ -2476,8 +2506,10 @@ impl Xhci {
                     if (1..=self.ports).contains(&port) {
                         let sc = self.portsc(port);
                         self.set_portsc(port, sc, sc & PORT_CHANGES);
-                        if !found.ports.contains(&port) {
-                            found.ports.push(port);
+                        let csc = sc & PORT_CSC != 0;
+                        match found.ports.iter_mut().find(|(p, _)| *p == port) {
+                            Some((_, c)) => *c |= csc,
+                            None => found.ports.push((port, csc)),
                         }
                     }
                 }

@@ -35,7 +35,7 @@ use udrivers::fifo::Fifo;
 use udrivers::served::Node;
 use udrivers::status;
 use udrivers::usbhid;
-use udrivers::xhci::{self, Role, Xhci};
+use udrivers::xhci::{self, PortAction, Role, Xhci};
 use udrivers::zx::{self, nr, Handle, Status};
 
 const NAME: &str = "udrv-xhci";
@@ -198,10 +198,9 @@ fn service(shared: &'static Shared) -> bool {
                 }
             }
         }
-        for port in found.ports {
-            if x.connected(port) && !x.attached(port) {
-                attach(shared, &mut x, port, &mut added);
-            } else if !x.connected(port) && x.attached(port) {
+        for (port, csc) in found.ports {
+            let action = xhci::port_action(x.connected(port), x.attached(port), csc);
+            if matches!(action, PortAction::Detach | PortAction::Reattach) {
                 let gone = x.detach(port);
                 gone_any = true;
                 let mut served = lock(&shared.served);
@@ -213,6 +212,9 @@ fn service(shared: &'static Shared) -> bool {
                         );
                     }
                 }
+            }
+            if matches!(action, PortAction::Attach | PortAction::Reattach) {
+                attach(shared, &mut x, port, &mut added);
             }
         }
         pending = x.pending();

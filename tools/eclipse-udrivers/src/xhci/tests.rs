@@ -466,3 +466,16 @@ fn the_ring_stopped_event_is_no_answer_to_a_command() {
         Ok((CC_SUCCESS, 5))
     );
 }
+
+#[test]
+fn a_device_that_went_and_came_back_is_driven_again() {
+    use PortAction::*;
+    assert_eq!(port_action(true, false, true), Attach);
+    assert_eq!(port_action(false, true, true), Detach);
+    // Still connected, but the connection changed since it was driven: its
+    // slot is a dead one.
+    assert_eq!(port_action(true, true, true), Reattach);
+    // Only another change (a reset's, an enable's) on a driven port.
+    assert_eq!(port_action(true, true, false), Nothing);
+    assert_eq!(port_action(false, false, true), Nothing);
+}
