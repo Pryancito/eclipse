@@ -37,6 +37,8 @@ compile_error!(
     "rcore-fs-sfs tests need `--features std`: cargo test -p rcore-fs-sfs --features std"
 );
 #[cfg(all(test, feature = "std"))]
+mod crash_tests;
+#[cfg(all(test, feature = "std"))]
 mod dot_tests;
 #[cfg(all(test, feature = "std"))]
 mod space_tests;
@@ -310,6 +312,8 @@ impl INodeImpl {
         let dirent_count = size / DIRENT_SIZE;
         self._resize(size + DIRENT_SIZE)?;
         self.write_direntry_slot(dirent_count, direntry, true)?;
+        // The size that makes the new slot an entry, after the slot itself.
+        self.write_through(&mut self.disk_inode.write());
         Ok(())
     }
     /// remove a direntry in middle of file and insert the last one here, useful for direntry remove
@@ -321,6 +325,12 @@ impl INodeImpl {
         let last_dirent = self.read_direntry(dirent_count - 1)?;
         self.write_direntry(id, &last_dirent)?;
         let resized = self._resize(size - DIRENT_SIZE);
+        if resized.is_ok() {
+            // Now, not at the next `sync`: until the smaller size is on the
+            // device, the last entry is there twice -- in the hole and in
+            // its old slot -- and two entries share one link.
+            self.write_through(&mut self.disk_inode.write());
+        }
         // The last slot is gone; whatever name the index still points there
         // (only when `id` WAS the last slot) goes with it.
         let mut index = self.dir_index.write();
@@ -565,13 +575,41 @@ impl INodeImpl {
         }
         Ok(cleaned)
     }
+    /// Link counts are written through, not left for `Drop` or `sync`.
+    ///
+    /// A directory entry goes to the device the moment it is written, and the
+    /// count was the only half of a link that waited in memory: a file
+    /// created by a process that kept it open (or a directory the kernel
+    /// keeps, like `/var/cache/apk`) sat on disk as the inode `new_inode_*`
+    /// wrote, with `nlinks == 0`, under an entry that named it. A boot that
+    /// ended without `sync` -- QEMU killed, a hang, power -- left it so, the
+    /// next boot loaded the inode, and dropping it freed its blocks while the
+    /// entry stayed: the next lookup of that name died in `get_inode`'s
+    /// `!free_map[id]`. Callers raise a count before writing the entry that
+    /// it counts and lower it after removing one, so a count on the device
+    /// can be too high (a leak) but never too low.
     fn nlinks_inc(&self) {
-        self.disk_inode.write().nlinks += 1;
+        let mut disk_inode = self.disk_inode.write();
+        disk_inode.nlinks += 1;
+        self.write_through(&mut disk_inode);
     }
     fn nlinks_dec(&self) {
         let mut disk_inode = self.disk_inode.write();
         assert!(disk_inode.nlinks > 0);
         disk_inode.nlinks -= 1;
+        self.write_through(&mut disk_inode);
+    }
+    /// Write the inode to its block now. A failure leaves it dirty, so the
+    /// next `sync_all` tries again.
+    fn write_through(&self, disk_inode: &mut Dirty<DiskINode>) {
+        if self
+            .fs
+            .device
+            .write_block(self.id, 0, disk_inode.as_buf())
+            .is_ok()
+        {
+            disk_inode.sync();
+        }
     }
 
     pub fn link_inodeimpl(&self, name: &str, other: &Arc<INodeImpl>) -> vfs::Result<()> {
@@ -594,15 +632,17 @@ impl INodeImpl {
         if child.metadata()?.type_ == vfs::FileType::Dir {
             return Err(FsError::IsDir);
         }
-        let entry = DiskEntry {
+        // Through `append_direntry` like `link`: this grew the directory by
+        // a whole block for one entry, which left `size / DIRENT_SIZE`
+        // counting fifteen slots of whatever the new block held.
+        child.nlinks_inc();
+        if let Err(e) = self.append_direntry(&DiskEntry {
             id: child.id as u32,
             name: Str256::from(name),
-        };
-        let old_size = self.disk_inode.read().size as usize;
-        *self.dir_index.write() = None;
-        self._resize(old_size + BLKSIZE)?;
-        self._write_at(old_size, entry.as_buf()).unwrap();
-        child.nlinks_inc();
+        }) {
+            child.nlinks_dec();
+            return Err(e);
+        }
         Ok(())
     }
 }
@@ -737,15 +777,23 @@ impl vfs::INode for INodeImpl {
             _ => return Err(vfs::FsError::InvalidParam),
         };
 
-        // Write new entry
-        self.append_direntry(&DiskEntry {
-            id: inode.id as u32,
-            name: Str256::from(name),
-        })?;
+        // Count the links before the entry exists (see `nlinks_inc`).
         inode.nlinks_inc();
         if type_ == vfs::FileType::Dir {
             inode.nlinks_inc(); //for .
             self.nlinks_inc(); //for ..
+        }
+        // Write new entry
+        if let Err(e) = self.append_direntry(&DiskEntry {
+            id: inode.id as u32,
+            name: Str256::from(name),
+        }) {
+            // Nothing names it: back to no links, so its `Drop` frees it.
+            inode.disk_inode.write().nlinks = 0;
+            if type_ == vfs::FileType::Dir {
+                self.nlinks_dec();
+            }
+            return Err(e);
         }
 
         Ok(inode)
@@ -773,11 +821,14 @@ impl vfs::INode for INodeImpl {
         if child.metadata()?.type_ == vfs::FileType::Dir {
             return Err(FsError::IsDir);
         }
-        self.append_direntry(&DiskEntry {
+        child.nlinks_inc();
+        if let Err(e) = self.append_direntry(&DiskEntry {
             id: child.id as u32,
             name: Str256::from(name),
-        })?;
-        child.nlinks_inc();
+        }) {
+            child.nlinks_dec();
+            return Err(e);
+        }
         Ok(())
     }
     fn unlink(&self, name: &str) -> vfs::Result<()> {
@@ -808,12 +859,13 @@ impl vfs::INode for INodeImpl {
                 return Err(FsError::DirNotEmpty);
             }
         }
+        // The entry goes first, then the links it counted (see `nlinks_inc`).
+        self.remove_direntry(entry_id)?;
         inode.nlinks_dec();
         if type_ == FileType::Dir {
             inode.nlinks_dec(); //for .
             self.nlinks_dec(); //for ..
         }
-        self.remove_direntry(entry_id)?;
 
         Ok(())
     }
@@ -891,16 +943,35 @@ impl vfs::INode for INodeImpl {
                 return Err(FsError::DirNotEmpty);
             }
         }
-        if let Some((replaced_id, replaced_entry)) = replaced {
+        let new_entry = DiskEntry {
+            id: inode_id as u32,
+            name: Str256::from(new_name),
+        };
+        // A directory changing parents: its ".." will name `dest`, so `dest`
+        // counts it before any entry changes, and `self` stops counting it
+        // only once it is gone from there (see `nlinks_inc`).
+        let reparent = info.inode != dest_info.inode && source_type == vfs::FileType::Dir;
+        if reparent {
+            dest.nlinks_inc();
+        }
+        let named = if let Some((_, replaced_entry)) = replaced {
             // Replace the destination entry in place before removing the source:
             // deleting it first can swap the source's entry into its slot.
-            dest.write_direntry(
-                replaced_entry,
-                &DiskEntry {
-                    id: inode_id as u32,
-                    name: Str256::from(new_name),
-                },
-            )?;
+            dest.write_direntry(replaced_entry, &new_entry)
+        } else if info.inode == dest_info.inode {
+            // rename: in place modify name
+            self.write_direntry(entry_id, &new_entry)
+        } else {
+            // move
+            dest.append_direntry(&new_entry)
+        };
+        if let Err(e) = named {
+            if reparent {
+                dest.nlinks_dec();
+            }
+            return Err(e);
+        }
+        if let Some((replaced_id, _)) = replaced {
             self.remove_direntry(entry_id)?;
             let replaced_inode = self.fs.get_inode(replaced_id);
             replaced_inode.nlinks_dec();
@@ -908,24 +979,10 @@ impl vfs::INode for INodeImpl {
                 replaced_inode.nlinks_dec(); // "."
                 dest.nlinks_dec(); // replaced directory's ".."
             }
-        } else if info.inode == dest_info.inode {
-            // rename: in place modify name
-            self.write_direntry(
-                entry_id,
-                &DiskEntry {
-                    id: inode_id as u32,
-                    name: Str256::from(new_name),
-                },
-            )?;
-        } else {
-            // move
-            dest.append_direntry(&DiskEntry {
-                id: inode_id as u32,
-                name: Str256::from(new_name),
-            })?;
+        } else if info.inode != dest_info.inode {
             self.remove_direntry(entry_id)?;
         }
-        if info.inode != dest_info.inode && source_type == vfs::FileType::Dir {
+        if reparent {
             inode.write_direntry(
                 1,
                 &DiskEntry {
@@ -934,7 +991,6 @@ impl vfs::INode for INodeImpl {
                 },
             )?;
             self.nlinks_dec();
-            dest.nlinks_inc();
         }
         Ok(())
     }
