@@ -117,6 +117,25 @@ const CC_SUCCESS: u32 = 1;
 const CC_STALL: u32 = 6;
 const CC_SHORT: u32 = 13;
 
+/// Whether a transfer event's completion code leaves its endpoint Halted,
+/// so that it runs again only after Reset Endpoint and Set TR Dequeue
+/// Pointer (xHCI 1.2 §4.8.3, table 6-90), as the kernel's xHCI driver has
+/// it (`cc_halts_endpoint` in drivers/src/usb/xhci_hid.rs). The codes that
+/// do not: success and a short packet, Ring Underrun and Overrun (14, 15,
+/// isochronous), Event Ring Full (21), Missed Service (23: a service
+/// interval skipped on a busy bus), and the answers to a command (24-28:
+/// a ring stopped, a command aborted, an endpoint stopped). Anything else
+/// -- a STALL, but also a Transaction Error (4: a cable, a hub's
+/// translator), Babble (3), a Split Transaction Error (36) or a code not
+/// known -- halts it: a doorbell on it then does nothing, and its
+/// transfers never come back.
+pub fn cc_halts_endpoint(cc: u32) -> bool {
+    !matches!(
+        cc,
+        CC_SUCCESS | CC_SHORT | 14 | 15 | 21 | 23 | 24 | 25 | 26 | 27 | 28
+    )
+}
+
 // Descriptors and requests.
 const DESC_DEVICE: u16 = 1;
 const DESC_CONFIG: u16 = 2;
@@ -1200,7 +1219,7 @@ impl Xhci {
                 return Ok(moved);
             }
             if cc != CC_SUCCESS && cc != CC_SHORT {
-                if cc == CC_STALL {
+                if cc_halts_endpoint(cc) {
                     self.unstall(dev, 1)?;
                 }
                 return Err(format!(
@@ -1228,13 +1247,8 @@ impl Xhci {
         let deq = if dci == 1 {
             self.devices[dev].ep0.dequeue()
         } else {
-            match self
-                .hids
-                .iter()
-                .flatten()
-                .find(|h| h.slot == slot && h.ep.dci == dci)
-            {
-                Some(h) => h.ep.ring.dequeue(),
+            match self.in_endpoint(slot, dci) {
+                Some(ep) => ep.ring.dequeue(),
                 None => return Ok(()),
             }
         };
@@ -1248,6 +1262,16 @@ impl Xhci {
             ],
         )?;
         Ok(())
+    }
+
+    /// The interrupt IN endpoint `dci` of device `slot`: a HID's or a hub's
+    /// status change endpoint.
+    fn in_endpoint(&mut self, slot: u8, dci: u8) -> Option<&mut InEndpoint> {
+        let hid = self.hids.iter_mut().flatten().map(|h| (h.slot, &mut h.ep));
+        let hub = self.hubs.iter_mut().flatten().map(|h| (h.slot, &mut h.ep));
+        hid.chain(hub)
+            .find(|(s, ep)| *s == slot && ep.dci == dci)
+            .map(|(_, ep)| ep)
     }
 
     /// Context `i` (0 the input control context) of an input context.
@@ -2334,8 +2358,14 @@ impl Xhci {
                                 let r = unsafe { std::slice::from_raw_parts(buf, n) }.to_vec();
                                 found.hubs.push((k, r));
                             }
-                            queue_in(&mut hub.ep, buf, daddr);
-                            self.regs.w32(self.db + 4 * slot as usize, dci as u32);
+                            if cc_halts_endpoint(cc) {
+                                // Rung again as it is, a halted endpoint
+                                // would never say a port changed again.
+                                hold_halted(&mut hub.ep, buf, daddr, slot, &mut unstall);
+                            } else {
+                                queue_in(&mut hub.ep, buf, daddr);
+                                self.regs.w32(self.db + 4 * slot as usize, dci as u32);
+                            }
                         }
                         continue;
                     }
@@ -2360,13 +2390,15 @@ impl Xhci {
                             queue_in(&mut h.ep, buf, daddr);
                             self.regs.w32(self.db + 4 * slot as usize, dci as u32);
                         }
-                        CC_STALL => {
-                            h.ep.stalled = true;
-                            h.ep.pending.push((0, buf, daddr));
-                            unstall.push((slot, dci));
+                        cc if cc_halts_endpoint(cc) => {
+                            // A STALL, or a transaction error, babble...:
+                            // the endpoint is halted and a doorbell does
+                            // nothing until it is reset.
+                            hold_halted(&mut h.ep, buf, daddr, slot, &mut unstall);
                         }
                         _ => {
-                            // A transfer lost; the others still run.
+                            // A transfer lost (a missed service interval);
+                            // the others still run.
                             queue_in(&mut h.ep, buf, daddr);
                             self.regs.w32(self.db + 4 * slot as usize, dci as u32);
                         }
@@ -2396,21 +2428,16 @@ impl Xhci {
         found
     }
 
-    /// The buffers a stall held back, queued again.
+    /// The buffers a halt held back, queued again: a HID's or a hub's.
     fn requeue_stalled(&mut self, slot: u8, dci: u8) {
-        if let Some(h) = self
-            .hids
-            .iter_mut()
-            .flatten()
-            .find(|h| h.slot == slot && h.ep.dci == dci)
-        {
+        if let Some(ep) = self.in_endpoint(slot, dci) {
             // The ring starts again past every TRB it held: each buffer
             // goes in again.
-            let held = std::mem::take(&mut h.ep.pending);
+            let held = std::mem::take(&mut ep.pending);
             for (_, buf, daddr) in held {
-                queue_in(&mut h.ep, buf, daddr);
+                queue_in(ep, buf, daddr);
             }
-            h.ep.stalled = false;
+            ep.stalled = false;
             self.ring_doorbell(slot, dci);
         }
     }
@@ -2426,6 +2453,23 @@ impl Xhci {
         self.devices
             .iter()
             .any(|d| d.port == port && d.parent.is_none())
+    }
+}
+
+/// The transfer into `buf` of interrupt IN endpoint `ep` of device `slot`
+/// ended with the endpoint halted: its buffer is held with the others
+/// until the endpoint is reset, which `unstall` asks for (once).
+fn hold_halted(
+    ep: &mut InEndpoint,
+    buf: *mut u8,
+    daddr: u64,
+    slot: u8,
+    unstall: &mut Vec<(u8, u8)>,
+) {
+    ep.stalled = true;
+    ep.pending.push((0, buf, daddr));
+    if !unstall.contains(&(slot, ep.dci)) {
+        unstall.push((slot, ep.dci));
     }
 }
 

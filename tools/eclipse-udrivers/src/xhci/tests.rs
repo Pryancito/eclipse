@@ -281,3 +281,17 @@ fn a_hub_that_stops_answering_ends_the_walk() {
     assert!(r.is_err());
     assert_eq!(looked, [1, 2]);
 }
+
+#[test]
+fn every_halting_completion_code_halts_and_the_routine_ones_do_not() {
+    // Stall, transaction error, babble, data buffer error, TRB error, split
+    // transaction error, and a code not known.
+    for cc in [CC_STALL, 4, 3, 2, 5, 36, 200] {
+        assert!(cc_halts_endpoint(cc), "{cc}");
+    }
+    // Success, short packet, ring underrun/overrun, event ring full, missed
+    // service, and the answers to a stop or an abort.
+    for cc in [CC_SUCCESS, CC_SHORT, 14, 15, 21, 23, 24, 25, 26, 27, 28] {
+        assert!(!cc_halts_endpoint(cc), "{cc}");
+    }
+}
