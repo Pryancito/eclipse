@@ -15,7 +15,9 @@ use super::*;
 pub struct SignalPark {
     thread: Arc<Thread>,
     object: Arc<dyn KernelObject>,
-    armed: bool,
+    /// Whether the deadline's timer has run, once one is armed: see
+    /// [`Self::park`].
+    armed: Option<Arc<AtomicBool>>,
     /// The deadline's timer, taken out when the park ends before it.
     timer: Option<kernel_hal::deadline::TimerId>,
     /// The number of its waker's place on the thread, once it has it: see
@@ -43,7 +45,7 @@ impl SignalPark {
         SignalPark {
             thread: thread.clone(),
             object: thread.clone(),
-            armed: false,
+            armed: None,
             timer: None,
             wait: None,
         }
@@ -56,8 +58,19 @@ impl SignalPark {
     }
 
     /// Wait for a signal queued to the thread, or for `deadline` (`None`:
-    /// only a signal ends the wait). The deadline timer is armed once per
-    /// park, on the first call that passes one.
+    /// only a signal ends the wait). The deadline timer is armed on the
+    /// first call that passes one, and armed again on a later call once it
+    /// has run.
+    ///
+    /// Again, because its run is not the caller's deadline on the caller's
+    /// clock. The timer runs on whichever CPU's clock reached the deadline,
+    /// and the clocks of two CPUs may disagree by up to the TSC skew this
+    /// kernel tolerates (a millisecond). A thread woken by the timer onto a
+    /// CPU whose clock is behind clears the bit in [`Self::prepare`], sees
+    /// the deadline not yet reached, and parks again: with the one timer
+    /// spent and nothing armed, `nanosleep` and every other timed wait here
+    /// slept until a signal came, if one ever did. Armed again, the timer
+    /// is due at once and wakes it until its own clock catches up.
     pub async fn park(&mut self, deadline: Option<core::time::Duration>) {
         // With no deadline, the waker goes in the thread's own place for
         // it, which every path that sets `SIGNAL_WAKE` wakes: no observer
@@ -68,14 +81,23 @@ impl SignalPark {
             return;
         }
         if let Some(deadline) = deadline {
-            if !self.armed {
-                self.armed = true;
+            let spent = self
+                .armed
+                .as_ref()
+                .is_none_or(|ran| ran.load(Ordering::Acquire));
+            if spent {
+                if let Some(timer) = self.timer.take() {
+                    kernel_hal::timer::timer_cancel(timer);
+                }
+                let ran = Arc::new(AtomicBool::new(false));
+                self.armed = Some(ran.clone());
                 // Weak: the timer must not keep a dead thread's object alive
                 // for the length of a long sleep.
                 let weak = Arc::downgrade(&self.thread);
                 self.timer = kernel_hal::timer::timer_set_cancellable(
                     deadline,
                     Box::new(move |_now| {
+                        ran.store(true, Ordering::Release);
                         if let Some(thread) = weak.upgrade() {
                             thread.signal_set(SLEEP_DEADLINE);
                         }
