@@ -193,9 +193,8 @@ struct Node {
     /// The open files of it (`crate::fs::File`s), which [`opened`] and
     /// [`closed`] count.
     opens: AtomicU32,
-    /// The changes to its bytes: how many are with the server now, and how
-    /// many there have been. See [`read_token`].
-    changes: Mutex<(u32, u64)>,
+    /// The changes to its bytes, and to its size. See [`Changes`].
+    changes: Mutex<Changes>,
     /// The mount's [`ServedFs::stamp`] when the server last answered a
     /// change to it (or, for a directory, to its entries): a `fsync` of it
     /// asks for nothing when the last sync began after that. See
@@ -212,6 +211,26 @@ impl Node {
         self.gone.load(Ordering::Acquire)
     }
 
+    /// The end of a change to the size ([`Changing::sizing`]): `apply` is
+    /// made with no other change to the size applied meanwhile. Whether the
+    /// server is to be asked for the size, which is then counted as a cut
+    /// on its way until this is called for it in turn.
+    fn end_sizing(&self, cut: bool, failed_cut: bool, apply: impl FnOnce(&AtomicU64)) -> bool {
+        let mut changes = self.changes.lock();
+        apply(&self.size);
+        // A cut that failed may have been made, or not.
+        changes.unsure |= failed_cut;
+        changes.sizing -= 1;
+        changes.cuts -= cut as u32;
+        if changes.sizing > 0 || !changes.unsure {
+            return false;
+        }
+        changes.unsure = false;
+        changes.sizing += 1;
+        changes.cuts += 1;
+        true
+    }
+
     /// The path to ask the server about: none once the node is removed.
     fn live_path(&self) -> Result<String> {
         if self.is_gone() {
@@ -221,6 +240,27 @@ impl Node {
     }
 }
 
+/// The changes to a file's bytes and to its size that the server is asked
+/// for.
+#[derive(Default)]
+struct Changes {
+    /// How many changes to its bytes are with the server now.
+    now: u32,
+    /// How many there have been: each counts when it is asked for and
+    /// when it is answered. See [`read_token`].
+    seen: u64,
+    /// How many changes to its size (writes and cuts) are with the server
+    /// now, and how many of those are cuts.
+    sizing: u32,
+    cuts: u32,
+    /// A cut was with the server together with another change to the size.
+    /// The answers say nothing of the size, and they come back in whatever
+    /// order: a cut to 0 answered after a write the server did after it
+    /// left the kernel believing 0 for good. So the size is asked of the
+    /// server once the last of them is answered (see [`sizing`]).
+    unsure: bool,
+}
+
 /// A change to a file's bytes, from before the server is asked for it
 /// until it has answered.
 struct Changing<'a>(&'a Node);
@@ -228,8 +268,22 @@ struct Changing<'a>(&'a Node);
 impl<'a> Changing<'a> {
     fn new(node: &'a Node) -> Self {
         let mut changes = node.changes.lock();
-        changes.0 += 1;
-        changes.1 += 1;
+        changes.now += 1;
+        changes.seen += 1;
+        Changing(node)
+    }
+
+    /// The same, for a change to the size too: a write (`cut` false), or a
+    /// cut. Its end is [`ServedFs::sized`].
+    fn sizing(node: &'a Node, cut: bool) -> Self {
+        let mut changes = node.changes.lock();
+        changes.now += 1;
+        changes.seen += 1;
+        if changes.sizing > 0 && (cut || changes.cuts > 0) {
+            changes.unsure = true;
+        }
+        changes.sizing += 1;
+        changes.cuts += cut as u32;
         Changing(node)
     }
 }
@@ -237,8 +291,8 @@ impl<'a> Changing<'a> {
 impl Drop for Changing<'_> {
     fn drop(&mut self) {
         let mut changes = self.0.changes.lock();
-        changes.0 -= 1;
-        changes.1 += 1;
+        changes.now -= 1;
+        changes.seen += 1;
     }
 }
 
@@ -427,7 +481,7 @@ impl ServedFs {
                 gone: AtomicBool::new(false),
                 unlinked: AtomicBool::new(false),
                 opens: AtomicU32::new(0),
-                changes: Mutex::new((0, 0)),
+                changes: Mutex::new(Changes::default()),
                 dirtied: AtomicU64::new(0),
             }),
             next_ino: AtomicU64::new(2),
@@ -480,7 +534,7 @@ impl ServedFs {
             gone: AtomicBool::new(false),
             unlinked: AtomicBool::new(false),
             opens: AtomicU32::new(0),
-            changes: Mutex::new((0, 0)),
+            changes: Mutex::new(Changes::default()),
             // Whatever was changed before it was known as this node, by
             // whichever node that was, is older than this.
             dirtied: AtomicU64::new(self.stamp.load(Ordering::SeqCst)),
@@ -877,6 +931,43 @@ impl ServedFs {
         }
     }
 
+    /// A change to `node`'s size that [`Changing::sizing`] began was
+    /// answered: `apply` (what it made of the size, `None` when it failed)
+    /// is applied in turn with the other changes', and when a cut went
+    /// together with another change, the last one asks the server for the
+    /// size ([`Changes::unsure`]). That ask is itself a change to the size,
+    /// and is made again if another went with it.
+    fn sized(&self, node: &Node, cut: bool, apply: Option<&dyn Fn(&AtomicU64)>) {
+        let failed_cut = cut && apply.is_none();
+        let mut ask = node.end_sizing(cut, failed_cut, |size| {
+            if let Some(apply) = apply {
+                apply(size)
+            }
+        });
+        while ask {
+            let size = self.size_on_server(node);
+            ask = node.end_sizing(true, false, |at| {
+                if let Some(size) = size {
+                    at.store(size, Ordering::Relaxed);
+                }
+            });
+        }
+    }
+
+    /// The size of `node`'s file as the server has it now: [`OP_STAT`], or
+    /// its directory's listing from a server that has no `OP_STAT`.
+    fn size_on_server(&self, node: &Node) -> Option<u64> {
+        let path = node.live_path().ok()?;
+        if let Ok(entry) = self
+            .call(OP_STAT, &path, 0, 0)
+            .and_then(|a| self.entry_of(a))
+        {
+            return Some(entry.size);
+        }
+        let (dir, name) = split_path(&path);
+        self.entry_named(dir, name).ok().map(|entry| entry.size)
+    }
+
     fn forget_pages(&self, node: &Arc<Node>) {
         if !node.is_dir {
             let inode: Arc<dyn INode> = Arc::new(self.inode(node.clone()));
@@ -1072,7 +1163,7 @@ impl INode for ServedINode {
         }
         let path = self.node.live_path()?;
         let _dirtying = Dirtying(&self.fs, &self.node);
-        let _changing = Changing::new(&self.node);
+        let _changing = Changing::sizing(&self.node, false);
         let mut done = 0;
         let mut failed = None;
         while done < buf.len() {
@@ -1104,10 +1195,17 @@ impl INode for ServedINode {
                 }
             }
         }
+        let end = (offset + done) as u64;
+        self.fs.sized(
+            &self.node,
+            false,
+            Some(&|size| {
+                if done > 0 {
+                    size.fetch_max(end, Ordering::Relaxed);
+                }
+            }),
+        );
         if done > 0 {
-            self.node
-                .size
-                .fetch_max((offset + done) as u64, Ordering::Relaxed);
             self.node.mtime.store(now(), Ordering::Relaxed);
             self.fs.info_stale.store(true, Ordering::Release);
         }
@@ -1185,9 +1283,13 @@ impl INode for ServedINode {
             return Ok(());
         }
         let _dirtying = Dirtying(&self.fs, &self.node);
-        let _changing = Changing::new(&self.node);
-        self.fs.call(OP_TRUNCATE, &path, len as u64, 0)?;
-        self.node.size.store(len as u64, Ordering::Relaxed);
+        let _changing = Changing::sizing(&self.node, true);
+        // The answer is let go of before the size may be asked.
+        let cut = self.fs.call(OP_TRUNCATE, &path, len as u64, 0).map(drop);
+        let store = |size: &AtomicU64| size.store(len as u64, Ordering::Relaxed);
+        let applied: Option<&dyn Fn(&AtomicU64)> = cut.is_ok().then_some(&store);
+        self.fs.sized(&self.node, true, applied);
+        cut?;
         self.node.mtime.store(now(), Ordering::Relaxed);
         self.fs.info_stale.store(true, Ordering::Release);
         Ok(())
@@ -1588,7 +1690,7 @@ pub(super) fn entry_at(inode: &dyn INode, at: usize) -> Option<Result<(Metadata,
 pub(super) fn read_token(inode: &dyn INode) -> Option<u64> {
     let inode = inode.downcast_ref::<ServedINode>()?;
     let changes = inode.node.changes.lock();
-    (changes.0 == 0).then_some(changes.1)
+    (changes.now == 0).then_some(changes.seen)
 }
 
 /// Run `keep`, which puts fetched bytes in the page cache, unless the file
@@ -1600,7 +1702,7 @@ pub(super) fn if_unchanged(inode: &dyn INode, token: u64, keep: impl FnOnce()) -
         return false;
     };
     let changes = inode.node.changes.lock();
-    let unchanged = *changes == (0, token);
+    let unchanged = changes.now == 0 && changes.seen == token;
     if unchanged {
         keep();
     }

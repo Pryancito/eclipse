@@ -181,67 +181,92 @@ fn server_with(
     dies_on: Option<DiesOn>,
     answers: Answers,
 ) -> (Arc<Link>, thread::JoinHandle<ZxError>) {
+    server_deferring(tree, asked, dies_on, answers, None)
+}
+
+/// [`server_with`], which answers a request `defer` once it has done it
+/// and answered the request after it: the answers come back in another
+/// order than the server did what was asked.
+fn server_deferring(
+    tree: &Arc<std::sync::Mutex<Tree>>,
+    asked: &Arc<[AtomicUsize; 16]>,
+    dies_on: Option<DiesOn>,
+    answers: Answers,
+    defer: Option<u32>,
+) -> (Arc<Link>, thread::JoinHandle<ZxError>) {
     let (ours, servers) = Fifo::create(SLOTS, MSG);
     let window = VmObject::new_paged((SLOTS * SLOT_LEN).div_ceil(4096));
     let link = Arc::new(Link::new(ours, window.clone()).unwrap());
     let (t, n) = (tree.clone(), asked.clone());
-    let server = thread::spawn(move || loop {
-        let mut m = [0u8; MSG];
-        match servers.read(MSG, &mut m, 1) {
-            Ok(_) => {}
-            Err(ZxError::SHOULD_WAIT) => {
-                thread::yield_now();
+    let server = thread::spawn(move || {
+        let mut deferred: Option<[u8; MSG]> = None;
+        loop {
+            let mut m = [0u8; MSG];
+            match servers.read(MSG, &mut m, 1) {
+                Ok(_) => {}
+                Err(ZxError::SHOULD_WAIT) => {
+                    thread::yield_now();
+                    continue;
+                }
+                // The kernel's end is gone: the mount is.
+                Err(e) => return e,
+            }
+            let op = u32::from_ne_bytes([m[0], m[1], m[2], m[3]]);
+            let request = wire::decode(&m);
+            let names = u32::from_ne_bytes([m[20], m[21], m[22], m[23]]) as usize;
+            let slot = (request.reqid as usize & (SLOTS - 1)) * SLOT_LEN;
+            let mut path = vec![0u8; names];
+            window.read(slot, &mut path).unwrap();
+            let path = core::str::from_utf8(&path).unwrap();
+            let mut sent = vec![
+                0u8;
+                if op == OP_WRITE {
+                    request.b as usize
+                } else {
+                    0
+                }
+            ];
+            window.read(slot + NAME_AREA, &mut sent).unwrap();
+            let dies = dies_on.filter(|d| d.op == op);
+            if dies.is_some_and(|d| d.hangs) {
+                // Its end of the FIFO stays open, as a process's does that is
+                // stopped or spins, until the kernel lets go of the other.
+                let mut closed = [0u8; MSG];
+                while servers.read(MSG, &mut closed, 1) != Err(ZxError::PEER_CLOSED) {
+                    thread::yield_now();
+                }
+                return ZxError::TIMED_OUT;
+            }
+            if dies.is_some_and(|d| !d.done_first) {
+                return ZxError::CANCELED;
+            }
+            n[op as usize].fetch_add(1, Ordering::Relaxed);
+            let (status, a, data) = answers(
+                &mut t.lock().unwrap(),
+                op,
+                path,
+                request.a,
+                request.b as usize,
+                &sent,
+            );
+            if dies.is_some() {
+                return ZxError::CANCELED;
+            }
+            window.write(slot + NAME_AREA, &data).unwrap();
+            m[8..16].copy_from_slice(&a.to_ne_bytes());
+            m[16..20].copy_from_slice(&(data.len() as u32).to_ne_bytes());
+            m[24..32].copy_from_slice(&status.to_ne_bytes());
+            if defer == Some(op) && deferred.is_none() {
+                deferred = Some(m);
                 continue;
             }
-            // The kernel's end is gone: the mount is.
-            Err(e) => return e,
-        }
-        let op = u32::from_ne_bytes([m[0], m[1], m[2], m[3]]);
-        let request = wire::decode(&m);
-        let names = u32::from_ne_bytes([m[20], m[21], m[22], m[23]]) as usize;
-        let slot = (request.reqid as usize & (SLOTS - 1)) * SLOT_LEN;
-        let mut path = vec![0u8; names];
-        window.read(slot, &mut path).unwrap();
-        let path = core::str::from_utf8(&path).unwrap();
-        let mut sent = vec![
-            0u8;
-            if op == OP_WRITE {
-                request.b as usize
-            } else {
-                0
+            servers.write(MSG, &m, 1).unwrap();
+            if let Some(m) = deferred.take() {
+                // Long enough for the kernel to be done with the answer before.
+                thread::sleep(std::time::Duration::from_millis(50));
+                servers.write(MSG, &m, 1).unwrap();
             }
-        ];
-        window.read(slot + NAME_AREA, &mut sent).unwrap();
-        let dies = dies_on.filter(|d| d.op == op);
-        if dies.is_some_and(|d| d.hangs) {
-            // Its end of the FIFO stays open, as a process's does that is
-            // stopped or spins, until the kernel lets go of the other.
-            let mut closed = [0u8; MSG];
-            while servers.read(MSG, &mut closed, 1) != Err(ZxError::PEER_CLOSED) {
-                thread::yield_now();
-            }
-            return ZxError::TIMED_OUT;
         }
-        if dies.is_some_and(|d| !d.done_first) {
-            return ZxError::CANCELED;
-        }
-        n[op as usize].fetch_add(1, Ordering::Relaxed);
-        let (status, a, data) = answers(
-            &mut t.lock().unwrap(),
-            op,
-            path,
-            request.a,
-            request.b as usize,
-            &sent,
-        );
-        if dies.is_some() {
-            return ZxError::CANCELED;
-        }
-        window.write(slot + NAME_AREA, &data).unwrap();
-        m[8..16].copy_from_slice(&a.to_ne_bytes());
-        m[16..20].copy_from_slice(&(data.len() as u32).to_ne_bytes());
-        m[24..32].copy_from_slice(&status.to_ne_bytes());
-        servers.write(MSG, &m, 1).unwrap();
     });
     (link, server)
 }
@@ -1647,4 +1672,40 @@ fn a_sync_that_failed_is_asked_for_again() {
     assert!(readme.sync_all().is_err());
     assert!(mount.fs.sync().is_err());
     assert_eq!(mount.asked(OP_SYNC), 3);
+}
+
+/// A cut and a write with the server at the same time, answered in another
+/// order than the server did them: the cut first, then the write, but the
+/// cut's answer last. The size the kernel keeps is the server's all the
+/// same, and not the 0 the cut's answer said last.
+#[test]
+fn a_cut_answered_after_a_write_done_later_leaves_the_servers_size() {
+    let tree = Arc::new(std::sync::Mutex::new(tree()));
+    let asked = Arc::new([const { AtomicUsize::new(0) }; 16]);
+    let (link, server) = server_deferring(&tree, &asked, None, serve, Some(OP_TRUNCATE));
+    let fs = ServedFs::new(link, true, false);
+    fs.mounted.store(true, Ordering::Release);
+    let mount = Mount {
+        fs,
+        tree,
+        asked,
+        servers: vec![server],
+    };
+    let inode = mount.root().find("big.bin").unwrap();
+    let cutter = {
+        let inode = inode.clone();
+        thread::spawn(move || inode.resize(0))
+    };
+    while !mount.on_server("big.bin").unwrap().is_empty() {
+        thread::yield_now();
+    }
+    assert_eq!(inode.write_at(0, b"after"), Ok(5));
+    cutter.join().unwrap().unwrap();
+    assert_eq!(mount.on_server("big.bin").unwrap(), b"after");
+    assert_eq!(inode.metadata().unwrap().size, 5);
+    // Writes alone, the usual case, ask the server for no size.
+    let lists = mount.asked(OP_LIST);
+    assert_eq!(inode.write_at(5, b"more"), Ok(4));
+    assert_eq!(inode.metadata().unwrap().size, 9);
+    assert_eq!(mount.asked(OP_LIST), lists);
 }
