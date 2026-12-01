@@ -2757,9 +2757,13 @@ impl CowFs {
         // none and its read skips that lookup.
         if i.size <= INLINE_MAX as u64 {
             if let Some(v) = self.inline_data(ino)? {
-                let o = offset as usize;
-                let avail = v.len().saturating_sub(o).min(n);
-                buf[..avail].copy_from_slice(&v[o..o + avail]);
+                // `v` is as long as the inline item and `i.size` as the
+                // inode says, two fields of a disk that need not agree: a
+                // read past the end of `v` is a hole, not `v[o..]` with
+                // `o > v.len()`.
+                let tail = v.get(offset as usize..).unwrap_or(&[]);
+                let avail = tail.len().min(n);
+                buf[..avail].copy_from_slice(&tail[..avail]);
                 buf[avail..n].fill(0);
                 return Ok(n);
             }
@@ -3262,6 +3266,11 @@ impl CowFs {
             return Err(Error::Invalid);
         }
         let inline = self.inline_data(s_ino)?;
+        // The inline bytes are grown to the inode's size below, and that
+        // size is the disk's word: an inline file is never past INLINE_MAX.
+        if inline.is_some() && si.size > INLINE_MAX as u64 {
+            return Err(Error::Corrupt("inline file size"));
+        }
         let s0 = src_off / BS;
         // What the source maps, counted while its subvolume is entered.
         let shared = match inline {
