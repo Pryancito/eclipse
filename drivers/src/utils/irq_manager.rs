@@ -98,6 +98,48 @@ impl<const IRQ_COUNT: usize> IrqManager<IRQ_COUNT> {
         Ok(irq_num)
     }
 
+    /// Take the first free id of `range` (clipped to this manager's), for
+    /// an owner that will register its handler later.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub fn reserve_first_free(&mut self, range: Range<usize>) -> DeviceResult<usize> {
+        let start = range.start.max(self.irq_range.start);
+        let end = range.end.min(self.irq_range.end);
+        let id = (start..end)
+            .find(|&id| !self.allocator.is_alloced(id))
+            .ok_or(DeviceError::NoResources)?;
+        self.allocator.alloc_fixed(id)?;
+        Ok(id)
+    }
+
+    /// Put `handler` on `irq_num`, an id already taken
+    /// ([`reserve_first_free`](Self::reserve_first_free)) that has none.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub fn set_reserved_handler(&mut self, irq_num: usize, handler: IrqHandler) -> DeviceResult {
+        if !self.allocator.is_alloced(irq_num) {
+            return Err(DeviceError::InvalidParam);
+        }
+        match self.table.get_mut(irq_num) {
+            Some(slot @ None) => {
+                *slot = Some(handler);
+                Ok(())
+            }
+            Some(Some(_)) => Err(DeviceError::AlreadyExists),
+            None => Err(DeviceError::InvalidParam),
+        }
+    }
+
+    /// Take the handler off `irq_num` and leave the id taken.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub fn clear_handler(&mut self, irq_num: usize) -> DeviceResult {
+        if !self.allocator.is_alloced(irq_num) {
+            return Err(DeviceError::InvalidParam);
+        }
+        if let Some(slot) = self.table.get_mut(irq_num) {
+            *slot = None;
+        }
+        Ok(())
+    }
+
     pub fn unregister_handler(&mut self, irq_num: usize) -> DeviceResult {
         info!("IRQ unregister handler {}", irq_num);
         if !self.allocator.is_alloced(irq_num) {

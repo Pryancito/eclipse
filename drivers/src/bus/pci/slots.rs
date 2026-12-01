@@ -360,6 +360,12 @@ fn take_down(slot: &mut Slot, remove: &mut dyn FnMut(&Device)) {
         for name in gone {
             info!("udriver: {name} is gone with its card");
         }
+        // A card still there (taken down by its button) is told to send no
+        // more messages before its vectors go to the next card.
+        if read16(loc, 0) != 0xffff {
+            crate::user::quiesce_function(|at| read32(loc, at), |at, v| write32(loc, at, v));
+        }
+        super::release_msi(loc);
     }
     // Its memory is the next card's: the firmware's windows come back too,
     // which the card that was there at the boot had.

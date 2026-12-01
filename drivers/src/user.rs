@@ -486,7 +486,10 @@ const PCI_MSIX_MASKALL: u32 = 1 << 30;
 /// the dword at an offset. Whether bus mastering reads back off; `false`
 /// for a function that is gone (all ones), which nothing is written to.
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-fn quiesce_function(read32: impl Fn(u16) -> u32, mut write32: impl FnMut(u16, u32)) -> bool {
+pub(crate) fn quiesce_function(
+    read32: impl Fn(u16) -> u32,
+    mut write32: impl FnMut(u16, u32),
+) -> bool {
     let cmd = read32(PCI_COMMAND);
     if cmd == u32::MAX {
         return false;

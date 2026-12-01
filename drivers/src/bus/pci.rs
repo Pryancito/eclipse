@@ -263,21 +263,99 @@ impl PortOps for PortOpsImpl {
     }
 }
 
-/// Enable the pci device and its interrupt
-/// Return assigned MSI interrupt number when applicable
-#[allow(dead_code)]
-// 23 and lower are used. Atomic, not `static mut`: device probe can run
-// concurrently, and a plain `+=` on a `static mut` is a data race (UB).
-//
-// Module scope, not inside `enable`, because the MSI-X path hands out numbers
-// from the same pool: a device that declares MSI-X and no MSI gets no number
-// out of `enable` and still needs one.
+/// Where the vectors of the MSIs the bus arms come from: the interrupt
+/// controller's own pool (x86's `Apic`), handed over before the scan
+/// ([`set_msi_vectors`]).
+static MSI_VECTORS: spin::Once<Arc<dyn crate::scheme::IrqScheme>> = spin::Once::new();
+
+/// Take the MSI vectors the bus arms from `irq`'s pool
+/// ([`IrqScheme::msi_reserve_vector`](crate::scheme::IrqScheme::msi_reserve_vector)).
+/// Before [`init`].
+pub fn set_msi_vectors(irq: Arc<dyn crate::scheme::IrqScheme>) {
+    MSI_VECTORS.call_once(|| irq);
+}
+
+/// With no controller handed over (riscv64; a host test): numbers from a
+/// counter, as there always were. 23 and lower are the I/O APIC's lines.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 static MSI_IRQ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(23);
 
-/// The next interrupt number for a message-signalled interrupt, MSI or MSI-X.
+/// The MSI numbers the bus armed, by function, to be given back when the
+/// function goes ([`release_msi`]).
+static ARMED: spin::Mutex<Vec<(Location, u32)>> = spin::Mutex::new(Vec::new());
+
+/// The next interrupt number for a message-signalled interrupt, MSI or
+/// MSI-X: its vector less 32 on x86. `None` when there is none left, and
+/// the function keeps its INTx line.
+///
+/// It used to be a bare counter from 23, never given back and known to
+/// nobody else: `msi_alloc_block` (Zircon's MSI) could hand the same vector
+/// to a second device, every hot plug took a fresh one, and past about 184
+/// the vectors ran into the local APIC's (timer, IPIs, spurious) and past
+/// 255 wrapped into the exception vectors. On x86 they are reserved from
+/// the `Apic`'s pool now, and given back when the function goes.
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
-fn next_msi_irq() -> u32 {
-    MSI_IRQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1
+fn next_msi_irq() -> Option<u32> {
+    use core::sync::atomic::Ordering;
+    if let Some(irq) = MSI_VECTORS.get() {
+        return match irq.msi_reserve_vector() {
+            Ok(vector) if vector >= 32 => Some(vector as u32 - 32),
+            Ok(vector) => {
+                let _ = irq.msi_release_vector(vector);
+                None
+            }
+            Err(e) => {
+                warn!("pci: no MSI vector left ({e:?}); the function keeps INTx");
+                None
+            }
+        };
+    }
+    // Never into the local APIC's vectors (0xf0 up), nor past 255.
+    let mut n = MSI_IRQ.load(Ordering::Relaxed);
+    loop {
+        let next = n + 1;
+        if next + 32 >= 0xf0 {
+            return None;
+        }
+        match MSI_IRQ.compare_exchange_weak(n, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Some(next),
+            Err(now) => n = now,
+        }
+    }
+}
+
+/// Note that `loc` has MSI number `irq` armed, for [`release_msi`].
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn note_armed(loc: Location, irq: u32) {
+    ARMED.lock().push((loc, irq));
+}
+
+/// Give back an MSI number [`next_msi_irq`] gave that was not armed after all.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn give_back(irq: u32) {
+    if let Some(host) = MSI_VECTORS.get() {
+        if let Err(e) = host.msi_release_vector(irq as usize + 32) {
+            warn!("pci: MSI vector {} not given back: {e:?}", irq + 32);
+        }
+    }
+}
+
+/// The function at `loc` is gone (a hot-plug card pulled out): the MSI
+/// vectors it was armed with go back to the pool, for the next card.
+pub fn release_msi(loc: Location) {
+    let mine: Vec<u32> = {
+        let mut armed = ARMED.lock();
+        let mine = armed
+            .iter()
+            .filter(|(l, _)| *l == loc)
+            .map(|&(_, i)| i)
+            .collect();
+        armed.retain(|(l, _)| *l != loc);
+        mine
+    };
+    for irq in mine {
+        give_back(irq);
+    }
 }
 
 /// Which APIC the messages must be addressed to.
@@ -336,15 +414,29 @@ unsafe fn enable_intx(loc: Location) -> Option<usize> {
 }
 
 #[cfg(target_arch = "aarch64")]
-unsafe fn enable(loc: Location, _paddr: u64) -> Option<usize> {
+unsafe fn enable(loc: Location, _paddr: u64, _wanted: bool) -> Option<usize> {
     // SAFETY: the caller's, as below.
     unsafe { enable_intx(loc) }
 }
 
+/// `wanted`: whether a driver (the kernel's, or one in a process) will
+/// take the function. One nobody takes -- a root port, a host bridge, an
+/// SMBus controller -- gets its decoding and bus mastering on as before,
+/// but no MSI armed: a vector of the pool is not spent on it, and it is not
+/// left free to write messages nobody handles.
 #[cfg(not(target_arch = "aarch64"))]
-unsafe fn enable(loc: Location, paddr: u64) -> Option<usize> {
+unsafe fn enable(loc: Location, paddr: u64, wanted: bool) -> Option<usize> {
+    if !wanted {
+        let (ops, am) = (&PortOpsImpl, PCI_ACCESS);
+        // SAFETY: this function's command register.
+        unsafe {
+            let cmd = am.read16(ops, loc, PCI_COMMAND);
+            cfgwrite::cfg_write16(ops, am, loc, PCI_COMMAND, cmd | 0x7);
+        }
+        return None;
+    }
     // SAFETY: same call as the body below, against the real config ports.
-    unsafe {
+    let irq = unsafe {
         enable_with(
             &PortOpsImpl,
             PCI_ACCESS,
@@ -353,12 +445,17 @@ unsafe fn enable(loc: Location, paddr: u64) -> Option<usize> {
             msi_dest(),
             next_msi_irq,
         )
+    };
+    if let Some(irq) = irq {
+        note_armed(loc, irq as u32);
     }
+    irq
 }
 
 /// The body of [`enable`], with everything only the machine can answer handed
 /// in: the config-space accessor, the APIC id the MSIs must be addressed to,
-/// and the source of MSI irq numbers.
+/// and the source of MSI irq numbers (`None` when it has none left: the
+/// function then keeps its INTx line).
 ///
 /// It is split out for the same reason as [`read_bar_addr`] and
 /// [`probe_bar_size`] above: `in`/`out` fault outside ring 0, so a fake
@@ -375,7 +472,7 @@ pub(crate) unsafe fn enable_with<T: PortOps>(
     loc: Location,
     paddr: u64,
     dest: u32,
-    mut next_irq: impl FnMut() -> u32,
+    mut next_irq: impl FnMut() -> Option<u32>,
 ) -> Option<usize> {
     unsafe {
         if paddr != 0 {
@@ -429,9 +526,15 @@ pub(crate) unsafe fn enable_with<T: PortOps>(
                 // All ones: the function is gone, or never answered.
                 break;
             }
-            if cap_id == PCI_CAP_ID_MSI {
+            // One MSI capability is armed; a second (which a function may
+            // not have) would take a second vector for nothing.
+            let irq = if cap_id == PCI_CAP_ID_MSI && !msi_found {
+                next_irq()
+            } else {
+                None
+            };
+            if let Some(irq) = irq {
                 let orig_ctrl = am.read32(ops, loc, cap_ptr + PCI_MSI_CTRL_CAP);
-                let irq = next_irq();
                 assigned_irq = Some(irq as usize);
                 // we offset all our irq numbers by 32. With interrupts
                 // remapped, the message names the IOMMU's entry for it.
@@ -563,7 +666,13 @@ pub(crate) fn arm_msix_now(
     mapper: &Option<Arc<dyn IoMapper>>,
     irq: Option<usize>,
 ) -> Option<usize> {
-    let irq = irq.map(|i| i as u32).unwrap_or_else(next_msi_irq);
+    // A number of its own only for a function that had none from MSI, and
+    // given back if MSI-X does not take.
+    let fresh = irq.is_none();
+    let irq = match irq {
+        Some(i) => i as u32,
+        None => next_msi_irq()?,
+    };
     let mut bar = MachineBar { loc, mapper };
     match unsafe {
         msix::bringup::arm_first_vector_sin_escotilla(
@@ -591,10 +700,16 @@ pub(crate) fn arm_msix_now(
                 armado.entrada[2],
                 armado.entrada[3],
             );
+            if fresh {
+                note_armed(loc, irq);
+            }
             Some(irq as usize)
         }
         Err(why) => {
             debug!("MSI-X not armed on {:?}: {:?}", loc, why);
+            if fresh {
+                give_back(irq);
+            }
             None
         }
     }
@@ -622,10 +737,19 @@ pub(crate) fn arm_msix_now(
 }
 
 pub fn init_driver(dev: &PCIDevice, mapper: &Option<Arc<dyn IoMapper>>) -> DeviceResult<Device> {
-    // Enable Memory Space and Bus Mastering
-    let irq = unsafe { enable(dev.loc, 0) };
+    // Whether anybody will take it, and so wants its interrupt.
+    let pci_id = (dev.id.vendor_id as u32) << 16 | dev.id.device_id as u32;
+    let wanted = crate::user::pci_id_wanted(pci_id)
+        || (dev.id.vendor_id == NVIDIA_VENDOR && dev.id.class == CLASS_DISPLAY)
+        || super::pci_drivers::any_driver_for(dev);
+    // Enable Memory Space and Bus Mastering, and MSI for a function wanted.
+    let irq = unsafe { enable(dev.loc, 0, wanted) };
     // And, if the hatch is open, MSI-X instead of the MSI that just got armed.
-    let irq = arm_msix(dev.loc, mapper, irq).or(irq);
+    let irq = if wanted {
+        arm_msix(dev.loc, mapper, irq).or(irq)
+    } else {
+        irq
+    };
 
     // A function the boot leaves to userspace by its identity
     // (`udriver=pci-VVVV-DDDD@N`): no kernel driver looks at it.
@@ -1304,7 +1428,7 @@ mod config_space_tests {
         unsafe {
             enable_with(c, IO, LOC, 0, dest, || {
                 n += 1;
-                n
+                Some(n)
             })
         }
     }
@@ -1536,7 +1660,7 @@ mod config_space_tests {
         let mut n = 0u32;
         let mut next = || {
             n += 1;
-            n
+            Some(n)
         };
         let a = FakeConfig::new();
         a.cap_list(MSI as u8);
@@ -1555,10 +1679,46 @@ mod config_space_tests {
     }
 
     #[test]
+    fn with_no_vector_left_msi_stays_off_and_the_line_is_used() {
+        let c = FakeConfig::new();
+        c.cap_list(MSI as u8);
+        c.msi_cap(MSI, 0, MSI_64BIT);
+        c.preset(PCI_INTERRUPT_LINE, 0x0100);
+        let irq = unsafe { enable_with(&c, IO, LOC, 0, 0, || None) };
+        assert_eq!(irq, None);
+        assert_eq!(
+            c.raw(MSI) & MSI_ENABLE_IN_DWORD,
+            0,
+            "MSI armed with no vector"
+        );
+        assert_eq!(
+            c.raw(PCI_INTERRUPT_LINE) & 0xff,
+            33,
+            "the INTx line instead"
+        );
+    }
+
+    #[test]
+    fn a_second_msi_capability_takes_no_second_vector() {
+        let c = FakeConfig::new();
+        c.cap_list(MSI as u8);
+        c.msi_cap(MSI, 0x60, MSI_64BIT);
+        c.msi_cap(0x60, 0, MSI_64BIT);
+        let mut taken = 0;
+        let irq = unsafe {
+            enable_with(&c, IO, LOC, 0, 0, || {
+                taken += 1;
+                Some(7)
+            })
+        };
+        assert_eq!((irq, taken), (Some(7), 1));
+    }
+
+    #[test]
     fn revealing_the_registers_keeps_only_the_page_aligned_part_of_the_address() {
         let c = FakeConfig::new();
         c.all_writable(BAR0);
-        let _ = unsafe { enable_with(&c, IO, LOC, 0xf000_0abc, 0, || 1) };
+        let _ = unsafe { enable_with(&c, IO, LOC, 0xf000_0abc, 0, || Some(1)) };
         assert_eq!(
             c.raw(BAR0),
             0xf000_0000,

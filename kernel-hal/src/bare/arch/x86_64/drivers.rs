@@ -549,6 +549,8 @@ pub(super) fn init() -> DeviceResult {
         // PCI init), so display drivers already have native-resolution info.
 
         boot_progress(84);
+        // The MSIs the bus arms take their vectors from the APIC's pool.
+        pci::set_msi_vectors(irq.clone());
         let pci_devs = pci::init(Some(Arc::new(IoMapperImpl)))?;
         // Do NOT drain deferred jobs here — e1000e PHY/MAC init runs in the idle
         // loop / NIC poll path so boot progress is not blocked at 84% or 87%.

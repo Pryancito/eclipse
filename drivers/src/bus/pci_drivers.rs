@@ -127,6 +127,12 @@ pub fn init_all() {
 ///
 /// Devuelve el primer error de verdad si algún driver que coincidía falló, y
 /// `Err(DeviceError::NotSupported)` si ninguno coincide o todos declinan.
+/// Whether any driver registered matches `dev`: whether
+/// [`probe_pci_device`] will try one at all.
+pub fn any_driver_for(dev: &PCIDevice) -> bool {
+    DRIVERS.lock().iter().any(|drv| drv.matched_dev(dev))
+}
+
 pub fn probe_pci_device(
     dev: &PCIDevice,
     mapper: &Option<Arc<dyn IoMapper>>,
