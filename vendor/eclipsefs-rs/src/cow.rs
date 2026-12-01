@@ -488,7 +488,12 @@ impl CowFs {
                 m.chunks.clear();
                 m.chunks.insert(0, vs.sys.clone());
             });
-            let mut mb = vec![0u8; vs.chunk_map_len as usize];
+            // Bounded by group 0 (`SuperV4::decode`); still asked for
+            // fallibly, since a kernel heap may not have even that.
+            let mut mb = Vec::new();
+            mb.try_reserve_exact(vs.chunk_map_len as usize)
+                .map_err(|_| Error::NoSpace)?;
+            mb.resize(vs.chunk_map_len as usize, 0);
             dev.read_at(vs.chunk_map * BS, &mut mb)?;
             let mut map = ChunkMap::decode(&mb);
             // A bad copy: try the others (unless it came from the journal).

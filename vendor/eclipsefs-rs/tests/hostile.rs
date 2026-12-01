@@ -177,3 +177,66 @@ fn forge_raw(disk: &MemDisk, from: &[u8], to: &[u8]) -> usize {
 fn a_v3_listing_leaves_out_names_that_are_not_one_path_component() {
     listing_after_forgery(fresh_v3(64 << 20), forge_raw);
 }
+
+/// Set the chunk map length of every v0.4 superblock on `disk` (block 0 of
+/// each device, and any copy elsewhere) and reseal it. Returns how many.
+fn forge_chunk_map_len(disk: &MemDisk, len: impl Fn(u64, u64) -> u32) -> usize {
+    let bytes = disk.bytes();
+    let mut n = 0;
+    for (i, b) in bytes.chunks(BLOCK).enumerate() {
+        if b.len() < BLOCK || &b[0..9] != eclipsefs::format::MAGIC || b[14] != 4 {
+            continue;
+        }
+        let mut blk = b.to_vec();
+        let le64 = |at: usize| u64::from_le_bytes(blk[at..at + 8].try_into().unwrap());
+        // `chunk_map` at 200, the system chunk's block count at 216 + 8.
+        let l = len(le64(200), le64(224));
+        blk[208..212].copy_from_slice(&l.to_le_bytes());
+        let c = crc32c(&blk[..508]);
+        blk[508..512].copy_from_slice(&c.to_le_bytes());
+        disk.write_at((i * BLOCK) as u64, &blk).unwrap();
+        n += 1;
+    }
+    n
+}
+
+#[test]
+fn a_chunk_map_longer_than_group_0_is_refused_before_it_is_allocated() {
+    use eclipsefs::{mkfs, Error, Profile};
+    let disks: Vec<Arc<MemDisk>> = (0..2).map(|_| MemDisk::new(64 << 20)).collect();
+    let devs = || {
+        disks
+            .iter()
+            .map(|d| d.clone() as Arc<dyn BlockDevice>)
+            .collect::<Vec<_>>()
+    };
+    mkfs::format_devices(&devs(), &opts(), Profile::Raid1, Profile::Raid1).unwrap();
+    let mut fs = EclipseFS::mount_devices(devs(), false).unwrap();
+    fs.set_clock(clock);
+    fs.sync().unwrap();
+    drop(fs);
+    let pristine: Vec<Vec<u8>> = disks.iter().map(|d| d.bytes()).collect();
+
+    // `chunk_map_len` is a u32 the mount allocated whole before reading the
+    // map: up to 4 GiB. The map is in group 0, so one block past the end of
+    // group 0 is the shortest length that cannot be a map, and u32::MAX the
+    // longest.
+    let cases: [(&str, fn(u64, u64) -> u32); 2] = [
+        ("one block past group 0", |at, sys| {
+            ((sys.min(32768) - at + 1) * BLOCK as u64) as u32
+        }),
+        ("u32::MAX", |_, _| u32::MAX),
+    ];
+    for (what, len) in cases {
+        for (d, p) in disks.iter().zip(&pristine) {
+            d.write_at(0, p).unwrap();
+            assert!(forge_chunk_map_len(d, len) > 0, "no superblock to forge");
+        }
+        assert_eq!(
+            EclipseFS::mount_devices(devs(), false).err(),
+            Some(Error::Corrupt("chunk map location")),
+            "a chunk map length of {}",
+            what
+        );
+    }
+}
