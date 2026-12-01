@@ -1,0 +1,19 @@
+[package]
+name = "acpi"
+version = "4.1.1"
+authors = ["Isaac Woods"]
+repository = "https://github.com/rust-osdev/acpi"
+description = "Library for parsing ACPI tables"
+categories = ["hardware-support", "no-std"]
+readme = "README.md"
+license = "MIT/Apache-2.0"
+edition = "2018"
+# Vendored from crates.io acpi 4.1.1 (MIT/Apache-2.0) and patched in the
+# workspace `[patch.crates-io]`: the MADT walk in `src/madt.rs` is what this
+# copy changes (see the comments there).
+publish = false
+
+[dependencies]
+log = "0.4"
+bit_field = "0.10"
+rsdp = "2"
