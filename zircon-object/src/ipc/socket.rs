@@ -3,6 +3,7 @@ use {
     alloc::collections::VecDeque,
     alloc::sync::{Arc, Weak},
     bitflags::bitflags,
+    core::sync::atomic::{AtomicUsize, Ordering},
     kernel_hal::sync::Mutex,
 };
 
@@ -17,6 +18,10 @@ pub struct Socket {
     peer: Weak<Socket>,
     flags: SocketFlags, // constant value
     inner: Mutex<SocketInner>,
+    /// Outside `inner`: it is looked at under the PEER's `inner`, which is
+    /// where the room it is compared with lives, and one socket lock at a
+    /// time is the rule (see `write`).
+    write_threshold: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -24,7 +29,6 @@ struct SocketInner {
     data: VecDeque<u8>,
     datagram_len: VecDeque<usize>,
     read_threshold: usize,
-    write_threshold: usize,
     read_disabled: bool,
 }
 
@@ -83,12 +87,14 @@ impl Socket {
             peer: Weak::default(),
             flags,
             inner: Default::default(),
+            write_threshold: AtomicUsize::new(0),
         });
         let end1 = Arc::new(Socket {
             base: KObjectBase::with_signal(starting_signals),
             peer: Arc::downgrade(&end0),
             flags,
             inner: Default::default(),
+            write_threshold: AtomicUsize::new(0),
         });
         // no other reference of `end0`
         unsafe { &mut *(Arc::as_ptr(&end0) as *mut Socket) }.peer = Arc::downgrade(&end1);
@@ -111,27 +117,17 @@ impl Socket {
             return Err(ZxError::BAD_STATE);
         }
         let peer = self.peer.upgrade().ok_or(ZxError::PEER_CLOSED)?;
-        let actual_count = peer.write_data(data)?;
-        if actual_count > 0 {
-            // One lock at a time, and the same goes for `read` and `get_info`.
-            // This used to hold the PEER's `inner` and then take its own, while
-            // `read` took its own and then the peer's: an endpoint being
-            // written by one thread and read by another (or the two ends used
-            // at the same time) left each thread holding the lock the other was
-            // waiting for. These are spin locks taken with interrupts off, so
-            // that is not a slow path, it is a CPU that never comes back.
-            let peer_rest_size = SOCKET_SIZE - peer.inner.lock().data.len();
-            let write_threshold = self.inner.lock().write_threshold;
-            let mut clear = Signal::empty();
-            if peer_rest_size == 0 {
-                clear |= Signal::WRITABLE;
-            }
-            if write_threshold > 0 && peer_rest_size < write_threshold {
-                clear |= Signal::SOCKET_WRITE_THRESHOLD;
-            }
-            self.base.signal_clear(clear);
-        }
-        Ok(actual_count)
+        // One socket lock at a time, and the same goes for `read` and
+        // `get_info`. This used to hold the PEER's `inner` and then take its
+        // own, while `read` took its own and then the peer's: an endpoint
+        // being written by one thread and read by another (or the two ends
+        // used at the same time) left each thread holding the lock the other
+        // was waiting for. These are spin locks taken with interrupts off, so
+        // that is not a slow path, it is a CPU that never comes back.
+        //
+        // The signals of BOTH ends that this write changes are changed under
+        // the peer's lock, the one that decided them: see `write_data`.
+        peer.write_data(data, Some(self))
     }
 
     /// Return the number of bytes a write would consume from the user buffer.
@@ -173,8 +169,16 @@ impl Socket {
     /// then on every `SOCKET_SIZE - data.len()` in `write`, `read` and
     /// `write_size` underflows, so the socket reports room for the rest of the
     /// address space and grows until the kernel heap is gone.
-    fn write_data(&self, data: &[u8]) -> ZxResult<usize> {
-        let (was_empty, actual_count) = {
+    ///
+    /// The signals the write changes -- this end's `READABLE` and
+    /// `SOCKET_READ_THRESHOLD`, and the `writer`'s `WRITABLE` and
+    /// `SOCKET_WRITE_THRESHOLD` -- are changed under the same hold, as
+    /// [`Fifo`](super::Fifo) does. They used to be changed after it was let
+    /// go, from values measured then: a `read` that made room in between and
+    /// set the writer's `WRITABLE` was overwritten by the late clear, and a
+    /// writer parked on `WRITABLE` slept for ever on a socket with room.
+    fn write_data(&self, data: &[u8], writer: Option<&Socket>) -> ZxResult<usize> {
+        {
             let mut inner = self.inner.lock();
             // Writes into this buffer are disabled exactly when this end will
             // read no more -- either it shut down its own read, or its peer
@@ -210,26 +214,31 @@ impl Socket {
             } else {
                 Self::write_stream(&mut inner, &data[..write_size])
             };
-            (was_empty, actual_count)
-        };
-        if actual_count > 0 {
-            let mut set = Signal::empty();
-            if was_empty {
-                set |= Signal::READABLE;
+            if actual_count > 0 {
+                let size = inner.data.len();
+                let mut set = Signal::empty();
+                if was_empty {
+                    set |= Signal::READABLE;
+                }
+                if inner.read_threshold > 0 && size >= inner.read_threshold {
+                    set |= Signal::SOCKET_READ_THRESHOLD;
+                }
+                self.base.signal_set(set);
+                if let Some(writer) = writer {
+                    let rest_size = SOCKET_SIZE - size;
+                    let write_threshold = writer.write_threshold.load(Ordering::Relaxed);
+                    let mut clear = Signal::empty();
+                    if rest_size == 0 {
+                        clear |= Signal::WRITABLE;
+                    }
+                    if write_threshold > 0 && rest_size < write_threshold {
+                        clear |= Signal::SOCKET_WRITE_THRESHOLD;
+                    }
+                    writer.base.signal_clear(clear);
+                }
             }
-            // Read the two values and let go: `signal_change` runs the
-            // observers' callbacks with its own lock held, and holding one of
-            // ours across that is how a re-entrant acquire happens.
-            let (size, read_threshold) = {
-                let inner = self.inner.lock();
-                (inner.data.len(), inner.read_threshold)
-            };
-            if read_threshold > 0 && size >= read_threshold {
-                set |= Signal::SOCKET_READ_THRESHOLD;
-            }
-            self.base.signal_set(set);
+            Ok(actual_count)
         }
-        Ok(actual_count)
     }
 
     /// Takes the guard its caller already holds: the measure and the push are
@@ -287,7 +296,12 @@ impl Socket {
         // socket it was quieter and still wrong: the read of an empty buffer
         // answered `Ok(0)` where the contract says `SHOULD_WAIT`, and a
         // userspace loop reads that as the end of the stream.
-        let (was_full, actual_count) = {
+        //
+        // The signals the read changes are changed under that same hold too,
+        // for the reason given at `write_data`: a `READABLE` cleared after
+        // the lock was let go wiped out the one a write had just set, and a
+        // reader parked on it slept for ever on a socket with data.
+        {
             let mut inner = self.inner.lock();
             if inner.data.is_empty() {
                 // `PEER_CLOSED` first, as before: a peer that is gone is the
@@ -306,50 +320,52 @@ impl Socket {
             } else {
                 Self::read_stream(&mut inner, data, peek)
             };
-            (was_full, actual_count)
-        };
-        if !peek && actual_count > 0 {
-            // One lock at a time: see the note in `write`.
-            let (self_size, read_threshold) = {
-                let inner = self.inner.lock();
-                (inner.data.len(), inner.read_threshold)
-            };
-            let mut clear = Signal::empty();
-            if read_threshold > 0 && self_size < read_threshold {
-                clear |= Signal::SOCKET_READ_THRESHOLD;
-            }
-            if self_size == 0 {
-                clear |= Signal::READABLE;
-            }
-            self.base.signal_clear(clear);
-            if let Some(peer) = self.peer.upgrade() {
-                let peer_write_threshold = peer.inner.lock().write_threshold;
-                let mut set = Signal::empty();
-                if peer_write_threshold > 0 && SOCKET_SIZE - self_size >= peer_write_threshold {
-                    set |= Signal::SOCKET_WRITE_THRESHOLD;
+            if !peek && actual_count > 0 {
+                let self_size = inner.data.len();
+                let mut clear = Signal::empty();
+                if inner.read_threshold > 0 && self_size < inner.read_threshold {
+                    clear |= Signal::SOCKET_READ_THRESHOLD;
                 }
-                peer.base.signal_set(set);
-                // Draining a full socket makes room, but room is not
-                // permission: once writing on that end is shut down,
-                // `WRITABLE` never comes back. This is the only place it is
-                // ever re-asserted, and it used to re-assert it regardless, so
-                // a peer parked on `WRITABLE` was woken to a `write` that can
-                // only answer `BAD_STATE`, over and over.
-                //
-                // The test belongs to the same hold of the signal lock as the
-                // change: reading the word, deciding, and then setting the bit
-                // is two holds, and a `shutdown` landing in between put
-                // `WRITABLE` back on an endpoint that had just lost it.
-                if was_full {
-                    peer.base.signal_change_unless(
-                        Signal::empty(),
-                        Signal::WRITABLE,
-                        Signal::SOCKET_WRITE_DISABLED,
-                    );
+                if self_size == 0 {
+                    clear |= Signal::READABLE;
                 }
+                self.base.signal_clear(clear);
+                Self::made_room(self_size, was_full, self.peer.upgrade());
             }
+            Ok(actual_count)
         }
-        Ok(actual_count)
+    }
+
+    /// What a read that left `self_size` bytes here tells the `peer` that
+    /// writes into this end. Called with this end's `inner` held.
+    fn made_room(self_size: usize, was_full: bool, peer: Option<Arc<Socket>>) {
+        let Some(peer) = peer else {
+            return;
+        };
+        let peer_write_threshold = peer.write_threshold.load(Ordering::Relaxed);
+        let mut set = Signal::empty();
+        if peer_write_threshold > 0 && SOCKET_SIZE - self_size >= peer_write_threshold {
+            set |= Signal::SOCKET_WRITE_THRESHOLD;
+        }
+        peer.base.signal_set(set);
+        // Draining a full socket makes room, but room is not
+        // permission: once writing on that end is shut down,
+        // `WRITABLE` never comes back. This is the only place it is
+        // ever re-asserted, and it used to re-assert it regardless, so
+        // a peer parked on `WRITABLE` was woken to a `write` that can
+        // only answer `BAD_STATE`, over and over.
+        //
+        // The test belongs to the same hold of the signal lock as the
+        // change: reading the word, deciding, and then setting the bit
+        // is two holds, and a `shutdown` landing in between put
+        // `WRITABLE` back on an endpoint that had just lost it.
+        if was_full {
+            peer.base.signal_change_unless(
+                Signal::empty(),
+                Signal::WRITABLE,
+                Signal::SOCKET_WRITE_DISABLED,
+            );
+        }
     }
 
     /// Takes the guard its caller already holds, which is what makes the two
@@ -548,13 +564,10 @@ impl Socket {
         if threshold > SOCKET_SIZE {
             return Err(ZxError::INVALID_ARGS);
         }
-        let queued = {
-            let mut inner = self.inner.lock();
-            inner.read_threshold = threshold;
-            inner.data.len()
-        };
-        // Outside the lock, as in `read` and `write_data`.
-        if threshold > 0 && queued >= threshold {
+        // Under the lock, as in `read` and `write_data`.
+        let mut inner = self.inner.lock();
+        inner.read_threshold = threshold;
+        if threshold > 0 && inner.data.len() >= threshold {
             self.base.signal_set(Signal::SOCKET_READ_THRESHOLD);
         } else {
             self.base.signal_clear(Signal::SOCKET_READ_THRESHOLD);
@@ -573,10 +586,13 @@ impl Socket {
         if threshold > SOCKET_SIZE {
             return Err(ZxError::INVALID_ARGS);
         }
-        self.inner.lock().write_threshold = threshold;
+        // Decided and changed under the peer's lock, where the room is and
+        // where `read` and `write_data` change this signal.
+        let peer_inner = peer.inner.lock();
+        self.write_threshold.store(threshold, Ordering::Relaxed);
         if threshold == 0 {
             self.base.signal_clear(Signal::SOCKET_WRITE_THRESHOLD);
-        } else if SOCKET_SIZE - peer.inner.lock().data.len() >= threshold {
+        } else if SOCKET_SIZE - peer_inner.data.len() >= threshold {
             self.base.signal_set(Signal::SOCKET_WRITE_THRESHOLD);
         } else {
             self.base.signal_clear(Signal::SOCKET_WRITE_THRESHOLD);
@@ -586,8 +602,8 @@ impl Socket {
 
     /// Get the read and write thresholds of the socket.
     pub fn get_rx_tx_threshold(&self) -> (usize, usize) {
-        let inner = self.inner.lock();
-        (inner.read_threshold, inner.write_threshold)
+        let read_threshold = self.inner.lock().read_threshold;
+        (read_threshold, self.write_threshold.load(Ordering::Relaxed))
     }
 }
 
@@ -1046,7 +1062,7 @@ mod tests {
 
         // What `end0.write` reaches once the shutdown is done, whatever it saw
         // of the signal word on its way here.
-        assert_eq!(end1.write_data(b"x").unwrap_err(), ZxError::BAD_STATE);
+        assert_eq!(end1.write_data(b"x", None).unwrap_err(), ZxError::BAD_STATE);
         assert_eq!(
             end1.read(false, &mut [0u8; 8]).unwrap_err(),
             ZxError::BAD_STATE,
@@ -1056,7 +1072,7 @@ mod tests {
         // And the reader's own shutdown closes the same door.
         let (end0, end1) = Socket::create(0).unwrap();
         end1.shutdown(true, false).unwrap();
-        assert_eq!(end1.write_data(b"x").unwrap_err(), ZxError::BAD_STATE);
+        assert_eq!(end1.write_data(b"x", None).unwrap_err(), ZxError::BAD_STATE);
         drop(end0);
     }
 
@@ -1208,6 +1224,70 @@ mod tests {
             for (i, w) in writers.into_iter().enumerate() {
                 assert!(w.join().is_ok(), "writer {} overran the socket", i);
             }
+        });
+    }
+
+    /// One writer that waits for `WRITABLE`, one reader that waits for
+    /// `READABLE`, each only ever woken by the other. `write` used to clear
+    /// the writer's `WRITABLE` after letting go of the lock that measured the
+    /// room, and `read` to clear `READABLE` after letting go of the one that
+    /// saw the buffer empty: a read (or a write) landing in between set the
+    /// signal, the late clear took it back, and each side then waited for a
+    /// signal that never came -- with room, or data, right there.
+    fn signals_follow_a_concurrent_reader_and_writer(prefill: usize, chunk: usize, read: usize) {
+        use std::time::{Duration, Instant};
+        // Racy by nature: on master this fails most runs at 100k.
+        const ROUNDS: usize = 400_000;
+        const STALL: Duration = Duration::from_secs(20);
+        let (writer, reader) = Socket::create(0).unwrap();
+        writer.write(&vec![0u8; prefill]).unwrap();
+        fn wait(socket: &Socket, signal: Signal, what: &str) {
+            let since = Instant::now();
+            while !socket.signal().contains(signal) {
+                if since.elapsed() > STALL {
+                    panic!("{}", what);
+                }
+                std::thread::yield_now();
+            }
+        }
+        let w = std::thread::spawn(move || {
+            let data = vec![0u8; chunk];
+            for _ in 0..ROUNDS {
+                wait(
+                    &writer,
+                    Signal::WRITABLE,
+                    "WRITABLE was lost with room in the socket",
+                );
+                writer.write(&data).unwrap();
+            }
+            writer
+        });
+        let mut buf = vec![0u8; read];
+        let mut total = 0;
+        while total < ROUNDS * chunk {
+            wait(
+                &reader,
+                Signal::READABLE,
+                "READABLE was lost with data in the socket",
+            );
+            total += reader.read(false, &mut buf).unwrap();
+        }
+        drop(w.join().expect("the writer"));
+    }
+
+    #[test]
+    fn a_write_that_fills_the_socket_does_not_take_back_writable_from_a_read() {
+        with_watchdog("the socket's signals wedged", || {
+            // Kept full: every write fills it, every read makes room.
+            signals_follow_a_concurrent_reader_and_writer(SOCKET_SIZE - 64, 64, 64)
+        });
+    }
+
+    #[test]
+    fn a_read_that_empties_the_socket_does_not_take_back_readable_from_a_write() {
+        with_watchdog("the socket's signals wedged", || {
+            // Kept empty: every read drains it, every write fills one byte.
+            signals_follow_a_concurrent_reader_and_writer(0, 1, 4096)
         });
     }
 
