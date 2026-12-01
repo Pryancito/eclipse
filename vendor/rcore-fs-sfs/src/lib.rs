@@ -599,6 +599,45 @@ impl INodeImpl {
         disk_inode.nlinks -= 1;
         self.write_through(&mut disk_inode);
     }
+    /// An inode loaded through a directory entry that says nothing links to
+    /// it: an image written before link counts went to the device at once
+    /// (see `nlinks_inc`), by a boot that never synced. Left at zero, its
+    /// `Drop` freed it under the entry still naming it, and the next lookup
+    /// of that name died in `get_inode`. Count the links it must have.
+    ///
+    /// Something names it, so a file has at least one; a directory has its
+    /// `.`, its entry in the parent, and the `..` of each subdirectory.
+    fn repair_nlinks(&self) {
+        let (type_, size) = {
+            let d = self.disk_inode.read();
+            (d.type_, d.size as usize)
+        };
+        let mut links = 1;
+        if type_ == FileType::Dir {
+            links = 2;
+            for slot in 2..size / DIRENT_SIZE {
+                let Ok(entry) = self.read_direntry(slot) else {
+                    continue;
+                };
+                let child = entry.id as usize;
+                if child == self.id || child >= self.fs.free_map.read().len() {
+                    continue;
+                }
+                if let Ok(d) = self.fs.device.load_struct::<DiskINode>(child) {
+                    if d.type_ == FileType::Dir {
+                        links += 1;
+                    }
+                }
+            }
+        }
+        warn!(
+            "sfs: inode {} ({:?}) is named but had no links on disk; repaired to {}",
+            self.id, type_, links
+        );
+        let mut d = self.disk_inode.write();
+        d.nlinks = links;
+        self.write_through(&mut d);
+    }
     /// Write the inode to its block now. A failure leaves it dirty, so the
     /// next `sync_all` tries again.
     fn write_through(&self, disk_inode: &mut Dirty<DiskINode>) {
@@ -1399,6 +1438,9 @@ impl SimpleFileSystem {
             resize_lock: Mutex::new(()),
             dir_index: RwLock::new(dir_index),
         });
+        if inode.disk_inode.read().nlinks == 0 {
+            inode.repair_nlinks();
+        }
         inodes.insert(id, Arc::downgrade(&inode));
         inode
     }

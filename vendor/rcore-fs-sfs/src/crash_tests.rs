@@ -119,3 +119,55 @@ fn an_unlink_without_sync_does_not_leave_an_entry_twice() -> Result<()> {
     std::mem::forget(sfs);
     Ok(())
 }
+
+/// Zero an inode's on-disk link count, the way images written before link
+/// counts went through were left by a boot that never synced.
+fn zero_nlinks(device: &Arc<Mutex<File>>, id: usize) {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut file = device.lock().unwrap();
+    file.seek(SeekFrom::Start((id * BLKSIZE + 6) as u64))
+        .unwrap();
+    file.write_all(&0u16.to_le_bytes()).unwrap();
+}
+
+/// Such images exist -- the aarch64 minimal image is one -- and booting them
+/// must not panic: an inode reached through an entry gets back the links it
+/// must have instead of being freed under that entry when dropped.
+#[test]
+fn a_named_inode_with_no_links_on_disk_is_repaired_not_freed() -> Result<()> {
+    let device = new_device();
+    let sfs = SimpleFileSystem::create(device.clone(), SIZE).expect("failed to create SFS");
+    let root = sfs.root_inode();
+    let file = root.create("cursor", FileType::File, 0o644)?;
+    let dir = root.create("apk", FileType::Dir, 0o755)?;
+    dir.create("sub", FileType::Dir, 0o755)?;
+    dir.create("f", FileType::File, 0o644)?;
+    let (file_id, dir_id) = (file.metadata()?.inode, dir.metadata()?.inode);
+    drop((root, file, dir));
+    drop(sfs);
+    zero_nlinks(&device, file_id);
+    zero_nlinks(&device, dir_id);
+
+    let sfs = SimpleFileSystem::open(device.clone()).expect("failed to reopen SFS");
+    let root = sfs.root_inode();
+    // Looked up, dropped, looked up again: the second used to panic.
+    assert_eq!(nlinks(&root.find("cursor")?), 1);
+    assert_eq!(nlinks(&root.find("cursor")?), 1);
+    let dir = root.find("apk")?;
+    assert_eq!(nlinks(&dir), 3);
+    dir.unlink("sub")?;
+    dir.unlink("f")?;
+    drop(dir);
+    root.unlink("apk")?;
+    root.unlink("cursor")?;
+    assert_eq!(root.list()?, [".", ".."]);
+    drop(root);
+    let free = sfs.info().bfree;
+    drop(sfs);
+
+    // The repair reached the device, and nothing was freed twice.
+    let sfs = SimpleFileSystem::open(device).expect("failed to reopen SFS");
+    assert_eq!(sfs.info().bfree, free);
+    assert_eq!(sfs.root_inode().list()?, [".", ".."]);
+    Ok(())
+}
