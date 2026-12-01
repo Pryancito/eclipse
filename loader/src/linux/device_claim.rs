@@ -558,6 +558,11 @@ impl Held {
         if self.device.pci_place().is_none() || self.device.holds_boot_framebuffer() {
             return;
         }
+        // Under libos the "devices" are the tests' stand-ins and the I/O
+        // ports are not the process's: an `in`/`out` there is a SIGSEGV.
+        if cfg!(feature = "libos") {
+            return;
+        }
         if self.device.quiesce_pci() {
             info!("udriver: {kind} #{index}: bus mastering and interrupts turned off");
         } else {
