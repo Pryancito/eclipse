@@ -586,6 +586,13 @@ impl UnixSocketState {
         // syscall layer already loops on short writes); return EAGAIN when the
         // buffer is completely full. This method is synchronous and never blocked
         // before, so no blocking behavior is lost.
+        // A message the queue could never hold is `EMSGSIZE` whatever the
+        // room now. Asked after the full-queue answer, as it was, it came
+        // back `EAGAIN` from a full queue and recorded a need for room no
+        // drain can make: the blocking sender slept for ever.
+        if message && data.len() > UNIX_STREAM_BUF_MAX {
+            return Err(LxError::EMSGSIZE);
+        }
         let space = pi.send_space();
         if space == 0 {
             if message {
@@ -601,9 +608,6 @@ impl UnixSocketState {
         // too big for the room left now is `EAGAIN`, which `sendmsg` waits on
         // for a blocking caller.
         if message && data.len() > space {
-            if data.len() > UNIX_STREAM_BUF_MAX {
-                return Err(LxError::EMSGSIZE);
-            }
             pi.msg_room_need = data.len();
             let listed = full(&mut pi);
             drop(pi);
@@ -3330,6 +3334,24 @@ mod record_tests {
             Socket::write(&*c, &vec![0u8; UNIX_STREAM_BUF_MAX + 1], None),
             Err(LxError::EMSGSIZE)
         );
+    }
+
+    /// Too big ever is `EMSGSIZE` on a full queue too. It used to be
+    /// `EAGAIN` there, with a need for more room than the queue has, so a
+    /// blocking `sendmsg` waited for a drain that could never make it.
+    #[test]
+    fn a_message_too_big_ever_is_emsgsize_on_a_full_queue_too() {
+        for ty in [SocketType::SOCK_SEQPACKET, SocketType::SOCK_DGRAM] {
+            let (a, b) = pair(ty);
+            Socket::write(&*a, &vec![0u8; UNIX_STREAM_BUF_MAX], None).unwrap();
+            assert_eq!(
+                Socket::write(&*a, &vec![0u8; UNIX_STREAM_BUF_MAX + 1], None),
+                Err(LxError::EMSGSIZE),
+                "{:?}",
+                ty
+            );
+            assert_eq!(b.inner.lock().msg_room_need, 0, "no need recorded");
+        }
     }
 }
 
