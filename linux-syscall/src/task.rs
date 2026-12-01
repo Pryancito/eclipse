@@ -1904,6 +1904,12 @@ impl Syscall<'_> {
         // exists. The other two halves ran before the swap
         // (`remove_cloexec_files`, `reset_signal_actions_for_exec`).
         proc.reset_for_exec(privileged);
+        // `would_dump`: an image the caller may run and not read -- an
+        // execute-only program, or an interpreter of one -- is not to be
+        // dumped, or attached to, by the user who could not read it.
+        if past_every_check.0.unreadable() {
+            proc.set_dumpable(linux_object::process::SUID_DUMP_DISABLE);
+        }
         // timer_create(2): POSIX timers are disarmed and deleted by an
         // execve. They fire at a pid, and this pid is a different program
         // now, so one left armed delivers its signal to an image that never

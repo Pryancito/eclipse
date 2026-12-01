@@ -42,7 +42,7 @@
 
 use super::*;
 use crate::error::LxError;
-use crate::process::{Credentials, LinuxProcess, ACCESS_EXEC};
+use crate::process::{Credentials, LinuxProcess, ACCESS_EXEC, ACCESS_READ};
 use rcore_fs::vfs::FileType;
 
 /// `e_machine` of the images this kernel runs: `elf_check_arch`.
@@ -255,14 +255,29 @@ fn read_full(file: &Arc<dyn INode>, offset: usize, buf: &mut [u8]) -> LxResult<u
 /// where the walk found the file: an interpreter on a `noexec` mount is
 /// refused like a program there is. It was not asked at all, so `noexec`
 /// on `/tmp` stopped `/tmp/x` but not `#!/tmp/x`, nor a `PT_INTERP` of it.
-fn opened_for_exec(file: &Arc<dyn INode>, at: &str, creds: &Credentials) -> LxResult<()> {
+fn opened_for_exec(
+    file: &Arc<dyn INode>,
+    at: &str,
+    creds: &Credentials,
+    chain: &mut ExecChain,
+) -> LxResult<()> {
     let m = file.metadata()?;
     let (uid, gid, is_dir) = (m.uid as u32, m.gid as u32, m.type_ == FileType::Dir);
     LinuxProcess::access_verdict(creds, uid, gid, m.mode, is_dir, ACCESS_EXEC, true)?;
     if m.type_ != FileType::File || crate::fs::path_is_noexec(at) {
         return Err(LxError::EACCES);
     }
+    note_if_unreadable(&m, creds, chain);
     Ok(())
+}
+
+/// `would_dump`: `if (inode_permission(.., MAY_READ) < 0)` the exec is
+/// marked not to be dumped. See [`ExecChain::unreadable`].
+fn note_if_unreadable(m: &rcore_fs::vfs::Metadata, creds: &Credentials, chain: &mut ExecChain) {
+    let (uid, gid) = (m.uid as u32, m.gid as u32);
+    if LinuxProcess::access_verdict(creds, uid, gid, m.mode, false, ACCESS_READ, true).is_err() {
+        chain.unreadable = true;
+    }
 }
 
 /// Check `file`, whose first bytes are `head`, as an image this machine can
@@ -335,6 +350,9 @@ pub struct ExecChain {
     /// How many of [`Self::interps`] are `#!` ones; the last of those is the
     /// program the chain ends at.
     scripts: usize,
+    /// Some file of the chain -- the image, a `#!` interpreter, the
+    /// `PT_INTERP` -- is one the caller may execute and not read.
+    unreadable: bool,
 }
 
 impl ExecChain {
@@ -372,6 +390,18 @@ impl ExecChain {
         Some((file, at.as_str()))
     }
 
+    /// Whether some file of the chain is one the caller may not read:
+    /// `would_dump`'s `BINPRM_FLAGS_ENFORCE_NONDUMP`, after which the new
+    /// image is not dumpable (`setup_new_exec`: `set_dumpable(mm,
+    /// suid_dumpable)`).
+    ///
+    /// An execute-only (`0711`) program stayed dumpable, so its owner's
+    /// secrecy was one `ptrace(PTRACE_ATTACH)` or `/proc/<pid>/mem` read
+    /// away for any user allowed to run it.
+    pub fn unreadable(&self) -> bool {
+        self.unreadable
+    }
+
     /// The interpreters, by the names they were looked up by, in order.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.interps.iter().map(|(name, _, _)| name.as_str())
@@ -394,6 +424,7 @@ impl LinuxElfLoader {
     /// [`lookup`](ExecChain::lookup) is what the load must be given.
     pub fn preflight(&self, image: &Arc<dyn INode>, creds: &Credentials) -> LxResult<ExecChain> {
         let mut chain = ExecChain::default();
+        note_if_unreadable(&image.metadata()?, creds, &mut chain);
         let mut file = image.clone();
         let mut buf = [0u8; 512];
         // `exec_binprm`: `if (depth > 5) return -ELOOP;`, asked before each
@@ -415,7 +446,7 @@ impl LinuxElfLoader {
             let (next, at) = self.lookup_interp_found(interp).inspect_err(|e| {
                 warn!("execve: interpreter {:?} does not resolve: {:?}", interp, e);
             })?;
-            opened_for_exec(&next, &at, creds)?;
+            opened_for_exec(&next, &at, creds, &mut chain)?;
             chain.interps.push((String::from(interp), next.clone(), at));
             chain.scripts += 1;
             file = next;
@@ -466,7 +497,7 @@ impl LinuxElfLoader {
         let (file, at) = self.lookup_interp_found(interp).inspect_err(|e| {
             warn!("execve: PT_INTERP {:?} does not resolve: {:?}", interp, e);
         })?;
-        opened_for_exec(&file, &at, creds)?;
+        opened_for_exec(&file, &at, creds, chain)?;
         chain.interps.push((String::from(interp), file.clone(), at));
         let mut head = [0u8; EHDR_SIZE];
         let read = read_full(&file, 0, &mut head)?;
@@ -668,6 +699,11 @@ mod tests {
 
         /// `execve` of `/name` by `creds`, as far as the preflight goes.
         fn exec_as(&self, name: &str, creds: &Credentials) -> LxResult<()> {
+            self.chain_as(name, creds).map(|_| ())
+        }
+
+        /// What the preflight of an `execve` of `/name` by `creds` found.
+        fn chain_as(&self, name: &str, creds: &Credentials) -> LxResult<ExecChain> {
             let image = self.root.lookup(name).unwrap();
             LinuxElfLoader {
                 syscall_entry: 0,
@@ -677,7 +713,6 @@ mod tests {
                 identity: Default::default(),
             }
             .preflight(&image, creds)
-            .map(|_| ())
         }
 
         /// A file holding `bytes`, executed.
@@ -1088,6 +1123,54 @@ mod tests {
             ..Credentials::default()
         };
         assert_eq!(fs.exec_as("script", &set_uid_root), Ok(()));
+    }
+
+    /// `would_dump`: an exec of a chain with a file in it the caller may run
+    /// and not read -- the program, a `#!` interpreter, the `PT_INTERP` --
+    /// is marked not to be dumped. Nothing was, so an execute-only program
+    /// could be read out of memory by any user allowed to run it.
+    #[test]
+    fn a_chain_with_a_file_the_caller_may_not_read_is_unreadable() {
+        let fs = Fs::new();
+        let execute_only = |name: &str, bytes: &[u8]| {
+            let f = fs.root.create(name, FileType::File, 0o711).unwrap();
+            f.write_at(0, bytes).unwrap();
+        };
+        execute_only("xo", &image(&[]));
+        execute_only("ld-xo", &image(&[]));
+        fs.file("ok", &image(&[]));
+        fs.file("via-xo", b"#!/xo\n");
+        fs.file("dyn-xo", &dynamic("/ld-xo"));
+        fs.file("dyn-ok", &dynamic("/ld.so"));
+        let stranger = Credentials {
+            ruid: 1000,
+            euid: 1000,
+            suid: 1000,
+            fsuid: 1000,
+            rgid: 1000,
+            egid: 1000,
+            sgid: 1000,
+            fsgid: 1000,
+            groups: vec![1000],
+            caps: crate::process::Capabilities::for_uids(1000, 1000, 1000),
+            ..Credentials::default()
+        };
+        let unreadable = |name: &str, creds: &Credentials| {
+            fs.chain_as(name, creds).map(|chain| chain.unreadable())
+        };
+        for name in ["xo", "via-xo", "dyn-xo"] {
+            assert_eq!(unreadable(name, &stranger), Ok(true), "{}", name);
+            // Root reads anything (`CAP_DAC_READ_SEARCH`).
+            assert_eq!(
+                unreadable(name, &Credentials::default()),
+                Ok(false),
+                "{}",
+                name
+            );
+        }
+        for name in ["ok", "dyn-ok"] {
+            assert_eq!(unreadable(name, &stranger), Ok(false), "{}", name);
+        }
     }
 
     /// Five scripts may stand in front of the ELF, as on Linux; the sixth is

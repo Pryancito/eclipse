@@ -151,7 +151,7 @@ fn holds_every_id_of(caller_uid: u32, caller_gid: u32, target: &Credentials) -> 
 }
 
 const NO_ID: u32 = u32::MAX;
-const ACCESS_READ: u16 = 0o4;
+pub(crate) const ACCESS_READ: u16 = 0o4;
 const ACCESS_WRITE: u16 = 0o2;
 pub(crate) const ACCESS_EXEC: u16 = 0o1;
 const MODE_PERM_MASK: u16 = 0o7777;
