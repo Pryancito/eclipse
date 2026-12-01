@@ -798,7 +798,7 @@ impl UnixSocketState {
     /// with no socket at all: every libpulse client, Firefox's cubeb
     /// included, got ENOENT on /run/pulse/native. With ENOENT here
     /// `pa_unix_socket_remove_stale()` returns 0 and the module binds.
-    pub fn resolve_listener(path: &String) -> LxResult<Arc<Self>> {
+    pub fn resolve_listener(path: &str) -> LxResult<Arc<Self>> {
         let Some(server) = Self::lookup(path) else {
             return Err(if path.starts_with('\0') {
                 LxError::ECONNREFUSED
@@ -819,7 +819,7 @@ impl UnixSocketState {
     /// explains), a socket of another type is `EPROTOTYPE`
     /// (`unix_find_other` matches the type), and one connected to somebody
     /// else is `EPERM` (`unix_may_send`).
-    fn resolve_dgram(path: &String, me: &Arc<Mutex<UnixInner>>) -> LxResult<Arc<Self>> {
+    fn resolve_dgram(path: &str, me: &Arc<Mutex<UnixInner>>) -> LxResult<Arc<Self>> {
         let Some(target) = Self::lookup(path) else {
             return Err(if path.starts_with('\0') {
                 LxError::ECONNREFUSED
@@ -880,7 +880,7 @@ impl UnixSocketState {
     }
 
     /// Look up a registered socket by path.
-    pub fn lookup(path: &String) -> Option<Arc<Self>> {
+    pub fn lookup(path: &str) -> Option<Arc<Self>> {
         let mut registry = REGISTRY.lock();
         registry.purge_dead();
         registry.get(path)
