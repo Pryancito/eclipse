@@ -1939,7 +1939,7 @@ fn arm_itimer(owner: KoID, which: usize, deadline: Duration, gen: u64) {
     if which == ITIMER_REAL {
         if let Some(proc) = ROOT_JOB.find_process(owner) {
             if let Some(lp) = proc.try_linux() {
-                lp.itimers().set_real_timer(id);
+                lp.itimers().set_real_timer(id, gen);
             }
         }
     }

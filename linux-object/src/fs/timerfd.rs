@@ -126,7 +126,15 @@ impl TimerInner {
                 }
             }),
         );
-        *self.pending.lock() = id;
+        // On record only while this arm is still the latest: an `arm` on
+        // another CPU may have bumped the generation and emptied the record
+        // since, and this id written over its own would never be cancelled.
+        let stale = crate::time::keep_if_current(&self.pending, id, || {
+            self.generation.load(SeqCst) == generation
+        });
+        if let Some(id) = stale {
+            kernel_hal::timer::timer_cancel(id);
+        }
     }
 
     /// The kernel timer scheduled for `deadline_ns` has fired, at `now_ns`.

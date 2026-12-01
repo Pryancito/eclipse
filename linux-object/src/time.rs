@@ -144,9 +144,16 @@ impl Drop for Itimers {
 }
 
 impl Itimers {
-    /// Record the kernel timer just set for ITIMER_REAL.
-    pub fn set_real_timer(&self, id: Option<kernel_hal::deadline::TimerId>) {
-        *self.real_timer.lock() = id;
+    /// Record the kernel timer just set for ITIMER_REAL, armed with
+    /// `generation`: on record if the slot still has it, taken out at once
+    /// if the slot was re-armed or disarmed since (see [`keep_if_current`]).
+    pub fn set_real_timer(&self, id: Option<kernel_hal::deadline::TimerId>, generation: u64) {
+        let stale = keep_if_current(&self.real_timer, id, || {
+            self.slots.lock()[0].generation == generation
+        });
+        if let Some(id) = stale {
+            kernel_hal::timer::timer_cancel(id);
+        }
     }
 
     /// Take out the kernel timer set for ITIMER_REAL, if one is on record:
@@ -761,6 +768,32 @@ pub fn posix_timer_clock(clock: usize) -> crate::error::LxResult<PosixTimerClock
         // as in `clock_nanosleep_base` applies to an absolute expiry.
         ClockId::ClockTai => ClockBase::Wall,
     }))
+}
+
+/// Put the kernel timer `id`, just set for an arm, on `record`, if
+/// `still_current` says that arm is still the timer's latest; otherwise hand
+/// it back, for the caller to take out.
+///
+/// The arm that set it and a re-arm on another CPU race: the re-arm takes
+/// what is on record out (to cancel it) and sets its own, and the first arm
+/// then wrote its id over the record -- or over the re-arm's. Either way one
+/// timer was on no record: never cancelled, it stayed queued on its CPU's
+/// heap until its deadline (it expired silently, by the generation), which
+/// is the growth the record exists to stop. `still_current` is asked under
+/// the record's lock, and a re-arm changes the generation before it takes
+/// that lock, so one of the two always sees the other.
+pub fn keep_if_current<T>(
+    record: &Mutex<Option<T>>,
+    id: Option<T>,
+    still_current: impl FnOnce() -> bool,
+) -> Option<T> {
+    let mut on_record = record.lock();
+    if still_current() {
+        *on_record = id;
+        None
+    } else {
+        id
+    }
 }
 
 /// The point on the **monotonic** timeline a timer armed with `value` must
@@ -1965,6 +1998,22 @@ mod time_tests {
             Ok(PosixTimerClock::Base(ClockBase::Monotonic))
         );
         assert_eq!(clock_nanosleep_base(7), Ok(ClockBase::Monotonic));
+    }
+}
+
+#[cfg(test)]
+mod keep_if_current_tests {
+    use super::*;
+
+    /// The arm that is still the latest goes on record; one a re-arm went
+    /// past is handed back, and the record keeps what the re-arm put there.
+    #[test]
+    fn a_timer_set_for_a_superseded_arm_is_handed_back() {
+        let record = Mutex::new(None);
+        assert_eq!(keep_if_current(&record, Some(1u32), || true), None);
+        assert_eq!(*record.lock(), Some(1));
+        assert_eq!(keep_if_current(&record, Some(2u32), || false), Some(2));
+        assert_eq!(*record.lock(), Some(1));
     }
 }
 
