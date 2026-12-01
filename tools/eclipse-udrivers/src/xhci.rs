@@ -931,9 +931,17 @@ pub enum PortAction {
 /// What to do about a root port that changed: whether a device is on it
 /// now (CCS), whether one is driven there, and whether its connection
 /// changed (CSC).
+///
+/// A device that is not driven is attached only when it has just come
+/// (CSC): one that could not be driven (a webcam, a device that did not
+/// answer) is not tried again on every later change of its port, the
+/// first of which is the reset that trying it causes. Each try resetting
+/// the port again, that went on for as long as the device was there,
+/// holding the controller in a loop that left the HIDs and the disks
+/// waiting on it.
 pub fn port_action(connected: bool, attached: bool, csc: bool) -> PortAction {
     match (connected, attached) {
-        (true, false) => PortAction::Attach,
+        (true, false) if csc => PortAction::Attach,
         (false, true) => PortAction::Detach,
         (true, true) if csc => PortAction::Reattach,
         _ => PortAction::Nothing,

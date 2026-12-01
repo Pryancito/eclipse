@@ -487,6 +487,15 @@ fn a_device_that_went_and_came_back_is_driven_again() {
 }
 
 #[test]
+fn a_device_not_driven_is_tried_again_only_when_it_comes_again() {
+    use PortAction::*;
+    // The reset that trying it caused (PRC, no CSC): not again.
+    assert_eq!(port_action(true, false, false), Nothing);
+    // Plugged in again.
+    assert_eq!(port_action(true, false, true), Attach);
+}
+
+#[test]
 fn memory_given_back_is_handed_out_again() {
     let mut a = Arena::new(64 * 1024);
     let ring = a.take(512, 64).unwrap();
