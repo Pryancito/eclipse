@@ -1777,3 +1777,134 @@ fn a_listing_that_is_not_kept_gives_the_nodes_that_are_known() {
     assert_eq!(&buf, b"grown");
     drop(changing);
 }
+
+/// The names of the server's hidden files.
+fn hidden_on(mount: &Mount) -> Vec<String> {
+    mount
+        .tree
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(p, _, _)| p.clone())
+        .filter(|p| split_path(p).1.starts_with(HIDDEN))
+        .collect()
+}
+
+/// A mapping of `name` made through an open file that is then closed, as
+/// `ld.so` maps a library: no page of it touched yet.
+fn mapped_and_closed(root: &Arc<dyn INode>, name: &str) -> Arc<VmObject> {
+    use crate::fs::{File, FileLike, OpenFlags};
+    let file = File::new(
+        root.find(name).unwrap(),
+        OpenFlags::RDONLY,
+        alloc::format!("/mnt/{name}"),
+    );
+    let vmo = FileLike::get_vmo(&*file, 0, 3 * 4096).unwrap();
+    drop(file);
+    vmo
+}
+
+/// A library mapped and closed, then removed: its pages are its bytes for
+/// as long as it is mapped, under a hidden name, which the server removes
+/// once the mapping is gone.
+#[test]
+fn a_removed_file_that_is_mapped_keeps_its_bytes_until_the_mapping_goes() {
+    let _registry = crate::fs::file::REGISTRY_TEST_LOCK.lock();
+    let mount = Mount::new();
+    let root = mount.root();
+    let vmo = mapped_and_closed(&root, "Readme.TXT");
+    root.unlink("Readme.TXT").unwrap();
+    assert!(root.find("Readme.TXT").is_err());
+    let hidden = hidden_on(&mount);
+    assert_eq!(hidden.len(), 1);
+    let mut page = vec![0u8; 4096];
+    vmo.read(4096, &mut page).unwrap();
+    assert_eq!(page, content(4096, 4096));
+    drop(vmo);
+    root.create("other", FileType::File, 0o600).unwrap();
+    assert!(hidden_on(&mount).is_empty());
+}
+
+/// A library mapped and closed, and a new version renamed over it, as a
+/// package upgrade does: the mapping reads the old bytes, the name the new.
+#[test]
+fn a_file_renamed_over_one_that_is_mapped_leaves_the_mapping_its_bytes() {
+    use crate::fs::{File, FileLike, OpenFlags};
+    let _registry = crate::fs::file::REGISTRY_TEST_LOCK.lock();
+    let mount = Mount::new();
+    let root = mount.root();
+    let vmo = mapped_and_closed(&root, "Readme.TXT");
+    let new = root.create("Readme.new", FileType::File, 0o644).unwrap();
+    assert_eq!(new.write_at(0, b"new version"), Ok(11));
+    root.move_("Readme.new", &root, "Readme.TXT").unwrap();
+    assert_eq!(mount.on_server("Readme.TXT").unwrap(), b"new version");
+    let mut page = vec![0u8; 4096];
+    vmo.read(8192, &mut page).unwrap();
+    assert_eq!(page[..10_000 - 8192], content(8192, 10_000 - 8192)[..]);
+    // An open file of the old one reads it too, while the name is the new.
+    let file = File::new(
+        root.find("Readme.TXT").unwrap(),
+        OpenFlags::RDONLY,
+        String::from("/mnt/Readme.TXT"),
+    );
+    let mut buf = [0u8; 11];
+    assert_eq!(
+        async_std::task::block_on(FileLike::read_at(&*file, 0, &mut buf)),
+        Ok(11)
+    );
+    assert_eq!(&buf, b"new version");
+    drop(file);
+    assert_eq!(hidden_on(&mount).len(), 1);
+    drop(vmo);
+    root.create("other", FileType::File, 0o600).unwrap();
+    assert!(hidden_on(&mount).is_empty());
+}
+
+/// Removed while open, then closed while still mapped: the hidden name
+/// stays for the mapping, and goes with it.
+#[test]
+fn a_hidden_file_stays_for_a_mapping_after_its_last_close() {
+    use crate::fs::{File, FileLike, OpenFlags};
+    let _registry = crate::fs::file::REGISTRY_TEST_LOCK.lock();
+    let mount = Mount::new();
+    let root = mount.root();
+    let file = File::new(
+        root.find("big.bin").unwrap(),
+        OpenFlags::RDONLY,
+        String::from("/mnt/big.bin"),
+    );
+    let vmo = FileLike::get_vmo(&*file, 0, 40 * 4096).unwrap();
+    root.unlink("big.bin").unwrap();
+    drop(file);
+    root.create("other", FileType::File, 0o600).unwrap();
+    assert_eq!(hidden_on(&mount).len(), 1);
+    let mut page = vec![0u8; 4096];
+    vmo.read(30 * 4096, &mut page).unwrap();
+    assert_eq!(page, content(30 * 4096, 4096));
+    drop(vmo);
+    root.create("other2", FileType::File, 0o600).unwrap();
+    assert!(hidden_on(&mount).is_empty());
+}
+
+/// An open of a file found before its removal that comes while the file is
+/// being removed outright waits for the removal, and is of a removed file.
+#[test]
+fn an_open_that_comes_while_the_file_is_removed_is_of_a_removed_file() {
+    use crate::fs::{File, OpenFlags};
+    let _registry = crate::fs::file::REGISTRY_TEST_LOCK.lock();
+    let mount = Mount::new();
+    let root = mount.root();
+    let inode = root.find("Readme.TXT").unwrap();
+    let node = inode.downcast_ref::<ServedINode>().unwrap().node.clone();
+    let claim = holds::claim(&mount.fs, &node);
+    assert!(matches!(claim, holds::Claim::Free(_)));
+    let opener = thread::spawn(move || {
+        let file = File::new(inode, OpenFlags::RDONLY, String::from("/mnt/Readme.TXT"));
+        removed(&*file.inode())
+    });
+    thread::sleep(std::time::Duration::from_millis(20));
+    assert!(!opener.is_finished());
+    node.gone.store(true, Ordering::SeqCst);
+    drop(claim);
+    assert!(opener.join().unwrap());
+}

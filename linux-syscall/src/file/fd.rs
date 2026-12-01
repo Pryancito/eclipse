@@ -929,6 +929,11 @@ impl Syscall<'_> {
                 opened
             };
             let file = File::new(inode, flags, abs_path);
+            // A served file being removed while this opened it: the open
+            // waited for the removal (`served::holds`), and comes after it.
+            if linux_object::fs::served::removed(&*file.inode()) {
+                return Err(LxError::ENOENT);
+            }
             let fd = proc.add_file(file)?;
             Ok(fd.into())
         })();
