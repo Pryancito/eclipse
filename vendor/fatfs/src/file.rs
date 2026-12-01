@@ -98,19 +98,27 @@ impl<'a, IO: ReadWriteSeek, TP, OCC> File<'a, IO, TP, OCC> {
             return None.into_iter().flatten();
         };
 
+        // The file's size ends it, not the chain: a chain longer than the
+        // file (or one that loops back into itself) is not followed past
+        // the last byte, so its extents are as many as its size needs.
         Some(
             core::iter::once(Ok(first))
                 .chain(fs.cluster_iter(first))
-                .map(move |cluster_err| match cluster_err {
-                    Ok(cluster) => {
-                        let size = cluster_size.min(bytes_left);
-                        bytes_left -= size;
-                        Ok(Extent {
-                            offset: fs.offset_from_cluster(cluster),
-                            size,
-                        })
+                .map_while(move |cluster_err| {
+                    if bytes_left == 0 {
+                        return None;
                     }
-                    Err(e) => Err(e),
+                    Some(match cluster_err {
+                        Ok(cluster) => {
+                            let size = cluster_size.min(bytes_left);
+                            bytes_left -= size;
+                            Ok(Extent {
+                                offset: fs.offset_from_cluster(cluster),
+                                size,
+                            })
+                        }
+                        Err(e) => Err(e),
+                    })
                 }),
         )
         .into_iter()

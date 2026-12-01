@@ -19,6 +19,10 @@ use crate::time::TimeProvider;
 
 const LFN_PADDING: u16 = 0xFFFF;
 
+/// Entries a directory holds at most (FAT specification: a directory is at
+/// most 2 MiB of 32-byte entries; Linux's `fat_add_entries` stops there).
+const MAX_DIR_ENTRIES: u32 = 65536;
+
 pub(crate) enum DirRawStream<'a, IO: ReadWriteSeek, TP, OCC> {
     File(File<'a, IO, TP, OCC>),
     Root(DiskSlice<FsIoAdapter<'a, IO, TP, OCC>, FsIoAdapter<'a, IO, TP, OCC>>),
@@ -467,6 +471,11 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
         let mut num_free: u32 = 0;
         let mut i: u32 = 0;
         loop {
+            if i >= MAX_DIR_ENTRIES {
+                // A directory holds 65536 entries at most; past that, a
+                // cluster chain that loops would be read for ever.
+                return Err(Error::NotEnoughSpace);
+            }
             let raw_entry = DirEntryData::deserialize(&mut stream)?;
             if raw_entry.is_end() {
                 // first unused entry - all remaining space can be used
@@ -639,6 +648,14 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC> DirIter<'a, IO, TP, OCC> {
         let mut offset = self.stream.seek(SeekFrom::Current(0))?;
         let mut begin_offset = offset;
         loop {
+            // A directory is 65536 entries at most (2 MiB). A chain that
+            // loops back into itself has no end-of-directory entry to stop
+            // at, and deleted entries are skipped here without returning,
+            // so without this a crafted directory is a loop no caller can
+            // break.
+            if offset >= u64::from(MAX_DIR_ENTRIES) * u64::from(DIR_ENTRY_SIZE) {
+                return Err(Error::CorruptedFileSystem);
+            }
             let raw_entry = DirEntryData::deserialize(&mut self.stream)?;
             offset += u64::from(DIR_ENTRY_SIZE);
             // Check if this is end of dir

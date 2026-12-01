@@ -972,6 +972,159 @@ mod tests {
         Volume::open(image, len).unwrap()
     }
 
+    /// Where a FAT16 image keeps its FAT copies and its clusters, read off
+    /// its boot sector.
+    struct Fat16 {
+        fats: Vec<usize>,
+        data: usize,
+        cluster: usize,
+    }
+
+    impl Fat16 {
+        fn of(image: &[u8]) -> Self {
+            let u16_at = |at: usize| u16::from_le_bytes([image[at], image[at + 1]]) as usize;
+            let bps = u16_at(11);
+            let reserved = u16_at(14);
+            let nfats = image[16] as usize;
+            let root_entries = u16_at(17);
+            let fat_sectors = u16_at(22);
+            Self {
+                fats: (0..nfats)
+                    .map(|i| (reserved + i * fat_sectors) * bps)
+                    .collect(),
+                data: (reserved + nfats * fat_sectors) * bps + root_entries * 32,
+                cluster: image[13] as usize * bps,
+            }
+        }
+
+        fn next(&self, image: &[u8], n: usize) -> usize {
+            let at = self.fats[0] + 2 * n;
+            u16::from_le_bytes([image[at], image[at + 1]]) as usize
+        }
+
+        /// Point cluster `n` at `to` in every FAT copy.
+        fn link(&self, image: &mut [u8], n: usize, to: usize) {
+            for fat in &self.fats {
+                image[fat + 2 * n..fat + 2 * n + 2].copy_from_slice(&(to as u16).to_le_bytes());
+            }
+        }
+
+        /// The chain from `first`, up to its end.
+        fn chain(&self, image: &[u8], first: usize) -> Vec<usize> {
+            let mut out = vec![first];
+            loop {
+                let n = self.next(image, *out.last().unwrap());
+                if !(2..0xFFF0).contains(&n) {
+                    return out;
+                }
+                out.push(n);
+            }
+        }
+
+        fn bytes(&self, n: usize) -> std::ops::Range<usize> {
+            let at = self.data + (n - 2) * self.cluster;
+            at..at + self.cluster
+        }
+    }
+
+    /// The first cluster of the entry whose short name is `sfn`.
+    fn first_cluster(image: &[u8], sfn: &[u8; 11]) -> usize {
+        let at = image
+            .windows(11)
+            .position(|w| w == sfn)
+            .unwrap_or_else(|| panic!("no entry {:?}", String::from_utf8_lossy(sfn)));
+        u16::from_le_bytes([image[at + 26], image[at + 27]]) as usize
+    }
+
+    /// `f` on a thread, given a bounded time: a walk that does not end fails
+    /// the test instead of hanging the suite.
+    fn within<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap_or_else(|_| panic!("{what} did not come back: the chain is followed for ever"))
+    }
+
+    /// An 8 MiB FAT16 image with a file of three clusters and a directory
+    /// of two, whose chains end each where they began: the file's last
+    /// cluster points back at its first, and so does the directory's, every
+    /// one of whose entries but `.` and `..` is deleted (none is the end).
+    fn looping() -> (Vec<u8>, Vec<u8>) {
+        let mut image = Cursor::new(vec![0u8; 8 << 20]);
+        fatfs::format_volume(
+            &mut StdIoWrapper::new(&mut image),
+            fatfs::FormatVolumeOptions::new()
+                .fat_type(fatfs::FatType::Fat16)
+                .bytes_per_cluster(1024),
+        )
+        .unwrap();
+        let geo = Fat16::of(image.get_ref());
+        let data: Vec<u8> = (0..3 * geo.cluster).map(|i| (i * 13 + 5) as u8).collect();
+        {
+            let fs = fatfs::FileSystem::new(&mut image, FsOptions::new()).unwrap();
+            let root = fs.root_dir();
+            root.create_file("LOOP.BIN")
+                .unwrap()
+                .write_all(&data)
+                .unwrap();
+            let dir = root.create_dir("LOOPDIR").unwrap();
+            let names: Vec<String> = (0..geo.cluster / 32 + 4)
+                .map(|i| format!("F{i:05}.DAT"))
+                .collect();
+            for name in &names {
+                dir.create_file(name).unwrap();
+            }
+            for name in &names {
+                dir.remove(name).unwrap();
+            }
+        }
+        let mut image = image.into_inner();
+
+        let file = geo.chain(&image, first_cluster(&image, b"LOOP    BIN"));
+        assert_eq!(file.len(), 3, "the file is three clusters");
+        geo.link(&mut image, file[2], file[0]);
+
+        let dir = geo.chain(&image, first_cluster(&image, b"LOOPDIR    "));
+        assert!(dir.len() >= 2, "the directory spans clusters");
+        for &n in &dir {
+            for entry in image[geo.bytes(n)].chunks_mut(32) {
+                if entry[0] == 0 {
+                    entry[0] = 0xE5;
+                }
+            }
+        }
+        geo.link(&mut image, *dir.last().unwrap(), dir[0]);
+        (image, data)
+    }
+
+    #[test]
+    fn a_file_whose_chain_loops_reads_what_its_size_holds() {
+        let (image, data) = looping();
+        let back = within("reading a file whose chain loops", move || {
+            let len = image.len() as u64;
+            let mut vol = Volume::open(image, len).unwrap();
+            let mut out = vec![0u8; data.len() + 100];
+            let n = vol.read("LOOP.BIN", 0, &mut out);
+            (n, out, data)
+        });
+        let (n, out, data) = back;
+        assert_eq!(n, Ok(data.len()));
+        assert_eq!(out[..data.len()], data[..]);
+    }
+
+    #[test]
+    fn a_directory_whose_chain_loops_is_an_error_not_a_listing_for_ever() {
+        let (image, _) = looping();
+        let listed = within("listing a directory whose chain loops", move || {
+            let len = image.len() as u64;
+            let mut vol = Volume::open(image, len).unwrap();
+            vol.entries("LOOPDIR").map(|e| e.len())
+        });
+        assert_eq!(listed, Err(libc::EIO));
+    }
+
     fn names(vol: &mut Volume<Vec<u8>>, path: &str) -> Vec<(String, bool, u64)> {
         let entries = vol.entries(path).unwrap();
         entries

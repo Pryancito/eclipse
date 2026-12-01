@@ -481,7 +481,9 @@ impl<IO: Read + Write + Seek, TP, OCC> FileSystem<IO, TP, OCC> {
         cluster: u32,
     ) -> ClusterIterator<impl ReadWriteSeek<Error = Error<IO::Error>> + '_, IO::Error> {
         let disk_slice = self.fat_slice();
-        ClusterIterator::new(disk_slice, self.fat_type, cluster)
+        // No chain of this volume is longer than its cluster count: one
+        // that is loops, and is refused rather than followed for ever.
+        ClusterIterator::new(disk_slice, self.fat_type, cluster).bounded(self.bpb.total_clusters())
     }
 
     pub(crate) fn truncate_cluster_chain(&self, cluster: u32) -> Result<(), Error<IO::Error>> {
