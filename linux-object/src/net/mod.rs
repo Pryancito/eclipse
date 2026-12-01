@@ -1778,6 +1778,12 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
         }
         self.write(data, to)
     }
+    /// Wait until a send of a `need`-byte message would not block, for a
+    /// blocking `sendmsg` that got `EAGAIN`. `None`: the socket has no wait
+    /// of its own, and `POLLOUT` is the answer.
+    async fn wait_send_room(&self, _need: usize) -> Option<LxResult<()>> {
+        None
+    }
     /// Take every file descriptor the peer attached via `SCM_RIGHTS` to the
     /// bytes read so far. What the caller does not install it drops, as
     /// `scm_detach_fds` does, with `MSG_CTRUNC`.

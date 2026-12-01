@@ -1215,19 +1215,24 @@ impl Syscall<'_> {
                     // `sk_stream_wait_memory` ended by a signal or by
                     // `SO_SNDTIMEO`: what went in before is the answer
                     // (`tcp_sendmsg`'s `do_error`), or else the error.
-                    AfterWriteError::Wait => match file_like.async_poll(PollEvents::OUT).await {
-                        // `data` may be the caller's own memory (`theirs`),
-                        // looked at before the wait: it is asked again
-                        // after it, since what was mapped then need not be
-                        // now, and the next copy has no fault fixup.
-                        Ok(_) => match theirs.as_ref().map(|p| p.as_slice(data.len())) {
-                            Some(Err(_)) if sent > 0 => return Ok(sent),
-                            Some(Err(e)) => return Err(e.into()),
-                            _ => {}
-                        },
-                        Err(_) if sent > 0 => return Ok(sent),
-                        Err(e) => return Err(e),
-                    },
+                    //
+                    // A socket that knows what room the rest of `data`
+                    // needs (a unix message socket) waits for that much.
+                    AfterWriteError::Wait => {
+                        match Self::wait_room(file_like, socket, data.len() - sent).await {
+                            // `data` may be the caller's own memory (`theirs`),
+                            // looked at before the wait: it is asked again
+                            // after it, since what was mapped then need not be
+                            // now, and the next copy has no fault fixup.
+                            Ok(_) => match theirs.as_ref().map(|p| p.as_slice(data.len())) {
+                                Some(Err(_)) if sent > 0 => return Ok(sent),
+                                Some(Err(e)) => return Err(e.into()),
+                                _ => {}
+                            },
+                            Err(_) if sent > 0 => return Ok(sent),
+                            Err(e) => return Err(e),
+                        }
+                    }
                     AfterWriteError::Partial => return Ok(sent),
                     AfterWriteError::Fail => {
                         if sigpipe_due(e, mode.sigpipe) {
@@ -1240,6 +1245,19 @@ impl Syscall<'_> {
                     }
                 },
             }
+        }
+    }
+
+    /// Wait until `need` more bytes may go into `socket` without blocking:
+    /// its own wait if it has one, `POLLOUT` otherwise.
+    async fn wait_room(
+        file_like: &Arc<dyn FileLike>,
+        socket: &dyn Socket,
+        need: usize,
+    ) -> LxResult<()> {
+        match socket.wait_send_room(need).await {
+            Some(waited) => waited,
+            None => file_like.async_poll(PollEvents::OUT).await.map(|_| ()),
         }
     }
 

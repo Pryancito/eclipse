@@ -41,8 +41,8 @@ struct PeerQueue {
     space: usize,
     /// The peer shut its receive side: a write answers `EPIPE` at once.
     read_closed: bool,
-    /// The size of the message a send last found too big for `space`
-    /// (`UnixInner::msg_room_need`), 0 if none is waiting.
+    /// The room the asker needs: the size of the message a blocking
+    /// `sendmsg` waits to send (`UnixPollWait::need`), 0 for any room.
     need: usize,
 }
 
@@ -237,12 +237,16 @@ struct UnixInner {
     /// string under its own lock, as it always did, instead of locking the
     /// peer for its name.
     peer_name: String,
-    /// The size of a message (`SOCK_SEQPACKET`, `SOCK_DGRAM`) that found
-    /// too little room in this end's queue, 0 if none. Until the queue has
-    /// that much room `POLLOUT` stays off for its writer, and the drain
-    /// that makes the room wakes it: a drain that does not start from a
-    /// full queue would wake nobody, and one byte of room is not enough.
-    /// `wait_for_room` keeps the same size for a sender by address.
+    /// The smallest message (`SOCK_SEQPACKET`, `SOCK_DGRAM`) a writer is
+    /// waiting to fit into this end's queue, 0 if none: the drain that
+    /// makes that much room wakes the writers, which a drain that does not
+    /// start from a full queue would not. Only the wake is decided here;
+    /// each waiting send checks the room against its own size
+    /// (`UnixPollWait::need`) and records itself again if it still does
+    /// not fit. A single size shared by every writer for both used to lose
+    /// waiters: a smaller send that went in cleared it, and a bigger one
+    /// that did not overwrote it, so a drain that made room for the first
+    /// message woke nobody.
     msg_room_need: usize,
 }
 
@@ -261,6 +265,14 @@ const ROOM_RETRY: Duration = Duration::from_millis(10);
 /// deep queue only happens when several processes alternate on one end.
 const PENDING_CREDS_SOFT_MAX: usize = 16;
 
+/// Record that a message of `need` bytes waits for room in `queue`,
+/// keeping the smallest such need (`UnixInner::msg_room_need`).
+fn note_room_need(queue: &mut UnixInner, need: usize) {
+    if queue.msg_room_need == 0 || need < queue.msg_room_need {
+        queue.msg_room_need = need;
+    }
+}
+
 impl UnixInner {
     /// Room left in this end's inbound queue.
     fn send_space(&self) -> usize {
@@ -272,7 +284,7 @@ impl UnixInner {
         PeerQueue {
             space: self.send_space(),
             read_closed: self.read_closed,
-            need: self.msg_room_need,
+            need: 0,
         }
     }
 
@@ -596,7 +608,7 @@ impl UnixSocketState {
         let space = pi.send_space();
         if space == 0 {
             if message {
-                pi.msg_room_need = data.len().max(1);
+                note_room_need(&mut pi, data.len().max(1));
             }
             let listed = full(&mut pi);
             drop(pi);
@@ -608,17 +620,13 @@ impl UnixSocketState {
         // too big for the room left now is `EAGAIN`, which `sendmsg` waits on
         // for a blocking caller.
         if message && data.len() > space {
-            pi.msg_room_need = data.len();
+            note_room_need(&mut pi, data.len());
             let listed = full(&mut pi);
             drop(pi);
             self.wait_for_room(&peer, data.len(), listed);
             return Err(LxError::EAGAIN);
         }
         let n = data.len().min(space);
-        // A message that waited for room has gone in.
-        if message && pi.msg_room_need != 0 {
-            pi.msg_room_need = 0;
-        }
         // The slot for the descriptors is reserved before the bytes are
         // charged, so that once they are, nothing between here and the
         // append can fail and leave one queued without the other.
@@ -1106,6 +1114,10 @@ struct UnixPollWait<'a> {
     until: Option<Duration>,
     /// What wakes the wait at `until`.
     timer: Option<kernel_hal::timer_waker::TimerWakerSlot>,
+    /// For `POLLOUT`: the room needed, the size of the message a blocking
+    /// `sendmsg` on a message socket waits to send (`wait_send_room`); 0
+    /// for any room, as `poll(2)` asks, which does not know the size.
+    need: usize,
 }
 
 impl Drop for UnixPollWait<'_> {
@@ -1191,11 +1203,23 @@ impl Future for UnixPollWait<'_> {
             };
             (ready, inner.write_closed, peer, retry_at)
         };
-        // POLLOUT with a live peer: ready once a write would not block.
+        // POLLOUT with a live peer: ready once a write would not block. A
+        // message that does not fit yet records itself on the peer, under
+        // the lock its drain takes, after our waker was parked: the drain
+        // that makes the room wakes us.
+        let need = this.need;
         let ready = ready
             || peer.is_some_and(|peer| {
-                let queue = peer.lock().as_peer_queue();
-                write_would_not_block(write_closed, Some(queue))
+                let mut pi = peer.lock();
+                let queue = PeerQueue {
+                    need,
+                    ..pi.as_peer_queue()
+                };
+                let fits = write_would_not_block(write_closed, Some(queue));
+                if !fits && need > queue.space {
+                    note_room_need(&mut pi, need);
+                }
+                fits
             });
         if !ready {
             let now = kernel_hal::timer::timer_now();
@@ -1448,6 +1472,36 @@ impl Socket for UnixSocketState {
         fds: &mut Vec<Arc<dyn FileLike>>,
     ) -> SysResult {
         self.write_inner(data, to, fds)
+    }
+
+    /// `POLLOUT` with the size of the message in it: a `SOCK_SEQPACKET` or
+    /// `SOCK_DGRAM` message goes in whole, so one byte of room is not room
+    /// for it, and a wait that took it for room went round `EAGAIN` ->
+    /// ready -> `EAGAIN` without sleeping. A stream takes what fits.
+    async fn wait_send_room(&self, need: usize) -> Option<LxResult<()>> {
+        let (until, need) = {
+            let inner = self.inner.lock();
+            let message = matches!(
+                inner.sock_type,
+                SocketType::SOCK_SEQPACKET | SocketType::SOCK_DGRAM
+            );
+            (
+                crate::net::sockopt_deadline(&inner.patience.send),
+                if message { need } else { 0 },
+            )
+        };
+        Some(
+            UnixPollWait {
+                sock: self,
+                events: PollEvents::OUT,
+                sub_id: None,
+                until,
+                timer: None,
+                need,
+            }
+            .await
+            .map(|_| ()),
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -1926,6 +1980,7 @@ impl FileLike for UnixSocketState {
             sub_id: None,
             until,
             timer: None,
+            need: 0,
         }
         .await
     }
@@ -2379,6 +2434,7 @@ mod tests {
             sub_id: None,
             until: None,
             timer: None,
+            need: 0,
         };
         match Pin::new(&mut fut).poll(&mut cx) {
             Poll::Pending => {}
@@ -2414,6 +2470,7 @@ mod tests {
             sub_id: None,
             until: None,
             timer: None,
+            need: 0,
         };
         match Pin::new(&mut fut_out).poll(&mut cx) {
             Poll::Ready(Ok(status)) => {
@@ -2452,6 +2509,7 @@ mod tests {
             sub_id: None,
             until: None,
             timer: None,
+            need: 0,
         };
         match Pin::new(&mut fut).poll(&mut cx) {
             Poll::Pending => {}
@@ -2756,12 +2814,22 @@ mod write_room_tests {
         sock: &'a UnixSocketState,
         waker: &Waker,
     ) -> (Poll<LxResult<PollStatus>>, UnixPollWait<'a>) {
+        wait_room(sock, 0, waker)
+    }
+
+    /// A blocking `sendmsg` of a `need`-byte message waiting for room.
+    fn wait_room<'a>(
+        sock: &'a UnixSocketState,
+        need: usize,
+        waker: &Waker,
+    ) -> (Poll<LxResult<PollStatus>>, UnixPollWait<'a>) {
         let mut fut = UnixPollWait {
             sock,
             events: PollEvents::OUT,
             sub_id: None,
             until: None,
             timer: None,
+            need,
         };
         let mut cx = Context::from_waker(waker);
         let polled = Pin::new(&mut fut).poll(&mut cx);
@@ -2809,25 +2877,22 @@ mod write_room_tests {
     }
 
     /// A `SOCK_SEQPACKET` message bigger than the room left is `EAGAIN`,
-    /// and `POLLOUT` used to call any room at all writable: a blocking
-    /// `sendmsg` went `EAGAIN`, poll ready, `EAGAIN` for ever without
-    /// sleeping. Now it parks until there is room for the message, and the
+    /// and the blocking `sendmsg` waited on `POLLOUT`, which calls any room
+    /// at all writable: it went `EAGAIN`, poll ready, `EAGAIN` for ever
+    /// without sleeping. Now it waits for room for its message, and the
     /// drain that makes it -- which does not start from full -- wakes it.
     #[test]
     fn a_message_bigger_than_the_room_left_parks_until_it_fits() {
-        let (a, b) = pair();
-        a.set_socket_type(SocketType::SOCK_SEQPACKET);
-        b.set_socket_type(SocketType::SOCK_SEQPACKET);
+        let (a, b) = seqpacket_pair();
         Socket::write(&*a, &[1u8; 16], None).unwrap();
         Socket::write(&*a, &vec![2u8; UNIX_STREAM_BUF_MAX - 16 - 10], None).unwrap();
         assert_eq!(Socket::write(&*a, &[3u8; 20], None), Err(LxError::EAGAIN));
-        assert!(
-            !Socket::poll(&*a, PollEvents::OUT).1,
-            "ten bytes of room for a twenty-byte message is no room"
-        );
         let (wakes, waker) = counting_waker();
-        let (polled, fut) = poll_out(&a, &waker);
-        assert!(polled.is_pending(), "the blocking sender must sleep");
+        let (polled, fut) = wait_room(&a, 20, &waker);
+        assert!(
+            polled.is_pending(),
+            "ten bytes of room is no room for twenty"
+        );
         let mut buf = [0u8; 16];
         assert_eq!(read_now(&b, &mut buf), 16);
         assert_eq!(
@@ -2842,6 +2907,79 @@ mod write_room_tests {
             Poll::Ready(Ok(PollStatus { write: true, .. }))
         ));
         assert_eq!(Socket::write(&*a, &[3u8; 20], None), Ok(20));
+    }
+
+    fn seqpacket_pair() -> (Arc<UnixSocketState>, Arc<UnixSocketState>) {
+        let (a, b) = pair();
+        a.set_socket_type(SocketType::SOCK_SEQPACKET);
+        b.set_socket_type(SocketType::SOCK_SEQPACKET);
+        (a, b)
+    }
+
+    /// Two writers on one end, and one need for room they used to share:
+    /// a smaller send that went in cleared it, and a bigger one that did
+    /// not overwrote it. Either way the drain that made room for the first
+    /// writer's message woke nobody, and that writer slept for ever.
+    #[test]
+    fn a_writer_waiting_for_room_is_not_forgotten_for_another_writer() {
+        for other_fits in [true, false] {
+            let (a, b) = seqpacket_pair();
+            Socket::write(&*a, &[1u8; 16], None).unwrap();
+            Socket::write(&*a, &vec![2u8; UNIX_STREAM_BUF_MAX - 16 - 15], None).unwrap();
+            // Fifteen bytes of room. The first writer's twenty do not fit.
+            assert_eq!(Socket::write(&*a, &[3u8; 20], None), Err(LxError::EAGAIN));
+            let (wakes, waker) = counting_waker();
+            let (polled, fut) = wait_room(&a, 20, &waker);
+            assert!(polled.is_pending());
+            if other_fits {
+                // Another thread's five bytes go in: ten bytes of room.
+                assert_eq!(Socket::write(&*a, &[4u8; 5], None), Ok(5));
+            } else {
+                // Another thread's message is far too big for now.
+                assert_eq!(
+                    Socket::write(&*a, &vec![4u8; 1 << 20], None),
+                    Err(LxError::EAGAIN)
+                );
+            }
+            // Room for twenty, not for a megabyte.
+            let mut buf = [0u8; 16];
+            assert_eq!(read_now(&b, &mut buf), 16);
+            assert_eq!(
+                wakes.0.load(Ordering::SeqCst),
+                1,
+                "other_fits={}: the first writer was not woken",
+                other_fits
+            );
+            let mut fut = fut;
+            let mut cx = Context::from_waker(&waker);
+            assert!(Pin::new(&mut fut).poll(&mut cx).is_ready());
+            assert_eq!(Socket::write(&*a, &[3u8; 20], None), Ok(20));
+        }
+    }
+
+    /// The big writer woken with the small one checks its own size, does
+    /// not fit, and is woken again by the drain that makes its room.
+    #[test]
+    fn a_writer_woken_for_another_writer_s_room_waits_again_for_its_own() {
+        let (a, b) = seqpacket_pair();
+        Socket::write(&*a, &[1u8; 16], None).unwrap();
+        Socket::write(&*a, &vec![2u8; UNIX_STREAM_BUF_MAX - 16 - 15], None).unwrap();
+        let (big_wakes, big_waker) = counting_waker();
+        let (polled, big) = wait_room(&a, 1 << 20, &big_waker);
+        assert!(polled.is_pending());
+        let (_small_wakes, small_waker) = counting_waker();
+        let (polled, _small) = wait_room(&a, 20, &small_waker);
+        assert!(polled.is_pending());
+        let mut buf = [0u8; 16];
+        assert_eq!(read_now(&b, &mut buf), 16);
+        let mut big = big;
+        let mut cx = Context::from_waker(&big_waker);
+        assert!(Pin::new(&mut big).poll(&mut cx).is_pending(), "31 bytes");
+        let woken = big_wakes.0.load(Ordering::SeqCst);
+        let mut rest = vec![0u8; UNIX_STREAM_BUF_MAX];
+        assert!(read_now(&b, &mut rest) > 0);
+        assert!(big_wakes.0.load(Ordering::SeqCst) > woken);
+        assert!(Pin::new(&mut big).poll(&mut cx).is_ready());
     }
 
     #[test]
@@ -3499,6 +3637,7 @@ mod signal_wake_tests {
                 sub_id: None,
                 until: None,
                 timer: None,
+                need: 0,
             };
             assert!(Pin::new(&mut poll_in).poll(&mut cx).is_pending());
         }
@@ -3797,6 +3936,7 @@ mod room_waiter_cap_tests {
             sub_id: None,
             until: None,
             timer: None,
+            need: 0,
         };
         assert!(Pin::new(&mut wait).poll(&mut cx).is_pending());
         assert!(wait.timer.is_some(), "nothing else would ever wake it");
