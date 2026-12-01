@@ -178,6 +178,22 @@ pub fn reset_when_process_exits(proc: Arc<Process>) {
 
 #[cfg(not(feature = "libos"))]
 pub fn wait_for_exit(proc: Option<Arc<Process>>) -> ! {
+    // Every CPU comes here holding no kernel lock, and every task it runs
+    // starts from that. A guard the boot path leaves alive in a frame that
+    // never returns (this function does not) is held for good: the CPU's
+    // `lock_depth` stays above 0, so every fault on it is refused containment
+    // and every guard dropped on it leaves interrupts masked. The boot CPU did
+    // that once, with `all_drm()`'s read guard in `primary_main`; say so if
+    // anything ever does it again.
+    let held = lock::lock_depth();
+    if held != 0 {
+        error!(
+            "cpu {} enters its scheduler loop holding {} kernel lock(s): a guard the boot \
+             path never dropped; faults on this CPU will not be contained",
+            kernel_hal::cpu::cpu_id(),
+            held
+        );
+    }
     kernel_hal::timer::timer_enable();
     // Executors call this when their CPU runs out of tasks, right before
     // halting: drain NIC/driver work pushed from IRQ context and flush stdin

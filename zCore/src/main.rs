@@ -1654,7 +1654,27 @@ fn primary_main(config: kernel_hal::KernelConfig) {
             // card is the only card, and the SEC2 STARTCPU store that can
             // wedge takes the whole machine with no second card to fall back
             // on. That box still opts in with `nvidia.console_gpu`.
-            let nvidia_cards = kernel_hal::drivers::all_drm().as_vec();
+            //
+            // The DRM list is read in a block of its own, so that its read
+            // guard is dropped at the closing brace. Bound to a `let` that a
+            // second `let` only shadowed, it lived to the end of this
+            // function, which never comes (`wait_for_exit` does not return):
+            // the boot CPU held `all_drm()`'s lock, and one level of
+            // `push_off`, for the rest of the boot. Every syscall on CPU 0 then
+            // read `lock::lock_depth() == 1`, so fault containment (which
+            // refuses with a lock held) never contained a fault there, a
+            // guard dropped on CPU 0 never opened interrupts again, and a DRM
+            // device added after boot would have waited on the lock forever.
+            let (drm_cards, drm_scanning) = {
+                let cards = kernel_hal::drivers::all_drm().as_vec();
+                (
+                    cards
+                        .iter()
+                        .filter(|d| d.is_console_gpu() || d.is_compute_gpu())
+                        .count(),
+                    cards.iter().filter(|d| d.is_console_gpu()).count(),
+                )
+            };
             // The GPUs left to udrv-nvidia count as the kernel's would: the
             // process brings them up as its own, and the console one through
             // this same task. They were left out while that bring-up left the
@@ -1664,13 +1684,8 @@ fn primary_main(config: kernel_hal::KernelConfig) {
             // Vulkan (2026-11-26), as with the driver in the kernel, so the
             // console GPU no longer needs `nvidia.console_gpu` there either.
             let (left, left_scanning) = kernel_hal::drivers::user::nvidia_left();
-            let console_cards =
-                nvidia_cards.iter().filter(|d| d.is_console_gpu()).count() + left_scanning;
-            let nvidia_cards = nvidia_cards
-                .iter()
-                .filter(|d| d.is_console_gpu() || d.is_compute_gpu())
-                .count()
-                + left;
+            let console_cards = drm_scanning + left_scanning;
+            let nvidia_cards = drm_cards + left;
             let verdict = multigpu_verdict(&options.cmdline, nvidia_cards, console_cards);
             let console_gpu_by_default = verdict.is_multigpu()
                 && !kernel_hal::cmdline::flag(&options.cmdline, "nvidia.noconsole_gpu");
