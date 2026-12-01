@@ -49,6 +49,13 @@
 
 #![no_std]
 #![deny(unsafe_op_in_unsafe_fn)]
+// Eclipse: style lints of today's clippy on upstream code this copy does not otherwise change.
+#![allow(
+    clippy::doc_lazy_continuation,
+    clippy::iter_cloned_collect,
+    clippy::unnecessary_cast,
+    clippy::missing_safety_doc
+)]
 
 extern crate alloc;
 #[cfg_attr(test, macro_use)]

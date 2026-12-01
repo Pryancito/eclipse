@@ -886,13 +886,15 @@ fn enumerate_aps(acpi_rsdp: usize) -> Option<Vec<u32>> {
         }
     };
 
+    // Every listed processor, the one the parser called the BSP included: it
+    // takes the first enabled entry, and the MADT cannot say which CPU is
+    // running this code. Ours is the one whose APIC id we read off the
+    // hardware, wherever firmware put it in the list.
     use acpi::platform::ProcessorState;
-    let ids: Vec<u32> = proc_info
-        .application_processors
-        .iter()
-        .filter(|p| p.state != ProcessorState::Disabled)
-        .map(|p| p.local_apic_id)
-        .collect();
+    let cpus = core::iter::once(&proc_info.boot_processor)
+        .chain(proc_info.application_processors.iter())
+        .map(|p| (p.local_apic_id, p.state != ProcessorState::Disabled));
+    let ids = crate::common::cpu_topology::startable_aps(cpus, raw_apic_id());
 
     Some(ids)
 }

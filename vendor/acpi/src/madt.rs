@@ -47,36 +47,27 @@ impl Madt {
     pub fn parse_interrupt_model(&self) -> Result<(InterruptModel, Option<ProcessorInfo>), AcpiError> {
         /*
          * We first do a pass through the MADT to determine which interrupt model is being used.
+         *
+         * Eclipse: any APIC-family entry anywhere in the table means the APIC model. Upstream
+         * returned on the FIRST entry and hit `unimplemented!()` (a kernel panic at boot) when that
+         * one happened to be an IO SAPIC, local SAPIC, platform interrupt source or GIC entry --
+         * none of which this kernel can use, and none of which should cost the boot.
          */
-        for entry in self.entries() {
-            match entry {
-                MadtEntry::LocalApic(_) |
-                MadtEntry::LocalX2Apic(_) |
-                MadtEntry::IoApic(_) |
-                MadtEntry::InterruptSourceOverride(_) |
-                MadtEntry::NmiSource(_) |   // TODO: is this one used by more than one model?
-                MadtEntry::LocalApicNmi(_) |
-                MadtEntry::X2ApicNmi(_) |
-                MadtEntry::LocalApicAddressOverride(_) => {
-                    return self.parse_apic_model();
-                }
-
-                MadtEntry::IoSapic(_) |
-                MadtEntry::LocalSapic(_) |
-                MadtEntry::PlatformInterruptSource(_) => {
-                    unimplemented!();
-                }
-
-                MadtEntry::Gicc(_) |
-                MadtEntry::Gicd(_) |
-                MadtEntry::GicMsiFrame(_) |
-                MadtEntry::GicRedistributor(_) |
-                MadtEntry::GicInterruptTranslationService(_) => {
-                    unimplemented!();
-                }
-
-                MadtEntry::MultiprocessorWakeup(_) => ()
-            }
+        let is_apic = self.entries().any(|entry| {
+            matches!(
+                entry,
+                MadtEntry::LocalApic(_)
+                    | MadtEntry::LocalX2Apic(_)
+                    | MadtEntry::IoApic(_)
+                    | MadtEntry::InterruptSourceOverride(_)
+                    | MadtEntry::NmiSource(_)
+                    | MadtEntry::LocalApicNmi(_)
+                    | MadtEntry::X2ApicNmi(_)
+                    | MadtEntry::LocalApicAddressOverride(_)
+            )
+        });
+        if is_apic {
+            return self.parse_apic_model();
         }
 
         Ok((InterruptModel::Unknown, None))
@@ -96,8 +87,8 @@ impl Madt {
                 MadtEntry::IoApic(_) => io_apic_count += 1,
                 MadtEntry::InterruptSourceOverride(_) => iso_count += 1,
                 MadtEntry::NmiSource(_) => nmi_source_count += 1,
-                MadtEntry::LocalApicNmi(_) => local_nmi_line_count += 1,
-                MadtEntry::LocalApic(_) => processor_count += 1,
+                MadtEntry::LocalApicNmi(_) | MadtEntry::X2ApicNmi(_) => local_nmi_line_count += 1,
+                MadtEntry::LocalApic(_) | MadtEntry::LocalX2Apic(_) => processor_count += 1,
                 _ => (),
             }
         }
@@ -109,60 +100,36 @@ impl Madt {
         let mut boot_processor = None;
         let mut application_processors = Vec::with_capacity(processor_count.saturating_sub(1)); // Subtract one for the BSP
 
+        /*
+         * Eclipse: the first ENABLED processor is taken as the BSP. Upstream took the first entry
+         * whatever its flags, so a disabled entry listed first became the "BSP" and the real one
+         * was demoted to an AP. The MADT cannot say which CPU is the BSP (the ACPI spec only asks
+         * firmware to list it first); a caller that can read its own APIC id should treat
+         * `boot_processor` and `application_processors` as one list and pick the BSP by id.
+         */
+        let mut add_processor = |processor_uid: u32, local_apic_id: u32, flags: u32| {
+            let is_disabled = !flags.get_bit(0);
+            let is_ap = is_disabled || boot_processor.is_some();
+            let state = match (is_ap, is_disabled) {
+                (_, true) => ProcessorState::Disabled,
+                (true, false) => ProcessorState::WaitingForSipi,
+                (false, false) => ProcessorState::Running,
+            };
+            let processor = Processor { processor_uid, local_apic_id, state, is_ap };
+            if is_ap {
+                application_processors.push(processor);
+            } else {
+                boot_processor = Some(processor);
+            }
+        };
+
         for entry in self.entries() {
             match entry {
                 MadtEntry::LocalApic(entry) => {
-                    /*
-                     * The first processor is the BSP. Subsequent ones are APs. If we haven't found
-                     * the BSP yet, this must be it.
-                     */
-                    let is_ap = boot_processor.is_some();
-                    let is_disabled = !{ entry.flags }.get_bit(0);
-
-                    let state = match (is_ap, is_disabled) {
-                        (_, true) => ProcessorState::Disabled,
-                        (true, false) => ProcessorState::WaitingForSipi,
-                        (false, false) => ProcessorState::Running,
-                    };
-
-                    let processor = Processor {
-                        processor_uid: entry.processor_id as u32,
-                        local_apic_id: entry.apic_id as u32,
-                        state,
-                        is_ap,
-                    };
-
-                    if is_ap {
-                        application_processors.push(processor);
-                    } else {
-                        boot_processor = Some(processor);
-                    }
+                    add_processor(entry.processor_id as u32, entry.apic_id as u32, entry.flags)
                 }
 
-                MadtEntry::LocalX2Apic(entry) => {
-                    let is_ap = boot_processor.is_some();
-                    let is_disabled = !{ entry.flags }.get_bit(0);
-
-                    let state = match (is_ap, is_disabled) {
-                        (_, true) => ProcessorState::Disabled,
-                        (true, false) => ProcessorState::WaitingForSipi,
-                        (false, false) => ProcessorState::Running,
-                    };
-                    log::info!("Found X2APIC in MADT!");
-
-                    let processor = Processor {
-                        processor_uid: entry.processor_uid,
-                        local_apic_id: entry.x2apic_id,
-                        state,
-                        is_ap,
-                    };
-
-                    if is_ap {
-                        application_processors.push(processor);
-                    } else {
-                        boot_processor = Some(processor);
-                    }
-                }
+                MadtEntry::LocalX2Apic(entry) => add_processor(entry.processor_uid, entry.x2apic_id, entry.flags),
 
                 MadtEntry::IoApic(entry) => {
                     io_apics.push(IoApic {
@@ -172,12 +139,21 @@ impl Madt {
                     });
                 }
 
+                /*
+                 * Eclipse: the entries below used to fail the whole parse when one of them was
+                 * malformed, and with it every I/O APIC and every AP. A firmware bug in one
+                 * override or NMI line now costs that entry alone.
+                 */
                 MadtEntry::InterruptSourceOverride(entry) => {
                     if entry.bus != 0 {
-                        return Err(AcpiError::InvalidMadt(MadtError::InterruptOverrideEntryHasInvalidBus));
+                        log::warn!("MADT: skipping interrupt source override on bus {}", entry.bus);
+                        continue;
                     }
 
-                    let (polarity, trigger_mode) = parse_mps_inti_flags(entry.flags)?;
+                    let Ok((polarity, trigger_mode)) = parse_mps_inti_flags(entry.flags) else {
+                        log::warn!("MADT: skipping interrupt source override with bad flags");
+                        continue;
+                    };
 
                     interrupt_source_overrides.push(InterruptSourceOverride {
                         isa_source: entry.irq,
@@ -188,7 +164,10 @@ impl Madt {
                 }
 
                 MadtEntry::NmiSource(entry) => {
-                    let (polarity, trigger_mode) = parse_mps_inti_flags(entry.flags)?;
+                    let Ok((polarity, trigger_mode)) = parse_mps_inti_flags(entry.flags) else {
+                        log::warn!("MADT: skipping NMI source with bad flags");
+                        continue;
+                    };
 
                     nmi_sources.push(NmiSource {
                         global_system_interrupt: entry.global_system_interrupt,
@@ -197,41 +176,53 @@ impl Madt {
                     });
                 }
 
-                MadtEntry::LocalApicNmi(entry) => local_apic_nmi_lines.push(NmiLine {
-                    processor: if entry.processor_id == 0xff {
-                        NmiProcessor::All
-                    } else {
-                        NmiProcessor::ProcessorUid(entry.processor_id as u32)
-                    },
-                    line: match entry.nmi_line {
-                        0 => LocalInterruptLine::Lint0,
-                        1 => LocalInterruptLine::Lint1,
-                        _ => return Err(AcpiError::InvalidMadt(MadtError::InvalidLocalNmiLine)),
-                    },
-                }),
+                MadtEntry::LocalApicNmi(entry) => {
+                    let Some(line) = local_interrupt_line(entry.nmi_line) else {
+                        log::warn!("MADT: skipping local APIC NMI on LINT{}", entry.nmi_line);
+                        continue;
+                    };
+                    local_apic_nmi_lines.push(NmiLine {
+                        processor: if entry.processor_id == 0xff {
+                            NmiProcessor::All
+                        } else {
+                            NmiProcessor::ProcessorUid(entry.processor_id as u32)
+                        },
+                        line,
+                    })
+                }
 
-                MadtEntry::X2ApicNmi(entry) => local_apic_nmi_lines.push(NmiLine {
-                    processor: if entry.processor_uid == 0xffffffff {
-                        NmiProcessor::All
-                    } else {
-                        NmiProcessor::ProcessorUid(entry.processor_uid)
-                    },
-                    line: match entry.nmi_line {
-                        0 => LocalInterruptLine::Lint0,
-                        1 => LocalInterruptLine::Lint1,
-                        _ => return Err(AcpiError::InvalidMadt(MadtError::InvalidLocalNmiLine)),
-                    },
-                }),
+                MadtEntry::X2ApicNmi(entry) => {
+                    let Some(line) = local_interrupt_line(entry.nmi_line) else {
+                        log::warn!("MADT: skipping x2APIC NMI on LINT{}", entry.nmi_line);
+                        continue;
+                    };
+                    local_apic_nmi_lines.push(NmiLine {
+                        processor: if entry.processor_uid == 0xffffffff {
+                            NmiProcessor::All
+                        } else {
+                            NmiProcessor::ProcessorUid(entry.processor_uid)
+                        },
+                        line,
+                    })
+                }
 
                 MadtEntry::LocalApicAddressOverride(entry) => {
                     local_apic_address = entry.local_apic_address;
                 }
 
-                _ => {
-                    return Err(AcpiError::InvalidMadt(MadtError::UnexpectedEntry));
-                }
+                /*
+                 * Eclipse: entry types this model has no use for (SAPIC, GIC, multiprocessor
+                 * wakeup...) are skipped. Upstream returned `UnexpectedEntry` for them, and with
+                 * it no I/O APICs and no APs: a machine whose MADT carries an ACPI 6.4 MP wakeup
+                 * structure (type 0x10) booted on one core with no PCI interrupts.
+                 */
+                _ => {}
             }
         }
+
+        // Eclipse: no enabled processor at all is "no processor info", not an `unwrap` panic.
+        let processor_info =
+            boot_processor.map(|boot_processor| ProcessorInfo { boot_processor, application_processors });
 
         Ok((
             InterruptModel::Apic(Apic {
@@ -242,20 +233,31 @@ impl Madt {
                 nmi_sources,
                 also_has_legacy_pics: self.supports_8259(),
             }),
-            Some(ProcessorInfo { boot_processor: boot_processor.unwrap(), application_processors }),
+            processor_info,
         ))
     }
 
-    pub fn entries(&self) -> MadtEntryIter {
+    pub fn entries(&self) -> MadtEntryIter<'_> {
         MadtEntryIter {
             pointer: unsafe { (self as *const Madt as *const u8).add(mem::size_of::<Madt>()) },
-            remaining_length: self.header.length - mem::size_of::<Madt>() as u32,
+            // Eclipse: saturating, so a header shorter than the fixed fields is an empty table and
+            // not a `u32` underflow into four gigabytes of "entries".
+            remaining_length: { self.header.length }.saturating_sub(mem::size_of::<Madt>() as u32),
             _phantom: PhantomData,
         }
     }
 
     pub fn supports_8259(&self) -> bool {
         { self.flags }.get_bit(0)
+    }
+}
+
+/// The LINT pin an NMI entry names, or `None` for a value the spec does not define.
+fn local_interrupt_line(nmi_line: u8) -> Option<LocalInterruptLine> {
+    match nmi_line {
+        0 => Some(LocalInterruptLine::Lint0),
+        1 => Some(LocalInterruptLine::Lint1),
+        _ => None,
     }
 }
 
@@ -293,12 +295,30 @@ impl<'a> Iterator for MadtEntryIter<'a> {
     type Item = MadtEntry<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        while self.remaining_length > 0 {
+        while self.remaining_length >= mem::size_of::<EntryHeader>() as u32 {
             let entry_pointer = self.pointer;
             let header = unsafe { *(self.pointer as *const EntryHeader) };
+            let length = header.length as u32;
 
-            self.pointer = unsafe { self.pointer.offset(header.length as isize) };
-            self.remaining_length -= header.length as u32;
+            /*
+             * Eclipse: an entry shorter than its own header, or one that runs past the end of the
+             * table, ends the walk. Upstream advanced by `length` unconditionally: a zero-length
+             * entry never advanced and hung the boot in this loop forever, and a length past the
+             * end underflowed `remaining_length` into a walk off the mapped table.
+             */
+            if length < mem::size_of::<EntryHeader>() as u32 || length > self.remaining_length {
+                log::warn!(
+                    "MADT: entry type {:#x} has length {} with {} bytes left; ignoring the rest of the table",
+                    header.entry_type,
+                    length,
+                    self.remaining_length
+                );
+                self.remaining_length = 0;
+                return None;
+            }
+
+            self.pointer = unsafe { self.pointer.add(length as usize) };
+            self.remaining_length -= length;
 
             macro_rules! construct_entry {
                 ($entry_type:expr,
@@ -307,10 +327,17 @@ impl<'a> Iterator for MadtEntryIter<'a> {
                 ) => {
                     match $entry_type {
                         $(
+                            /*
+                             * Eclipse: only an entry long enough for the structure it is read as.
+                             * A truncated one (an older revision of a structure that grew, or a
+                             * corrupt length) is skipped rather than read past its end.
+                             */
                             $value => {
-                                return Some($variant(unsafe {
-                                    &*($entry_pointer as *const $type)
-                                }))
+                                if length as usize >= mem::size_of::<$type>() {
+                                    return Some($variant(unsafe {
+                                        &*($entry_pointer as *const $type)
+                                    }));
+                                }
                             }
                          )*
 
@@ -563,4 +590,219 @@ fn parse_mps_inti_flags(flags: u16) -> Result<(Polarity, TriggerMode), AcpiError
     };
 
     Ok((polarity, trigger_mode))
+}
+
+/*
+ * Eclipse: host tests of the MADT walk, on tables built byte by byte. Upstream shipped none.
+ */
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec::Vec;
+
+    /// A MADT with the given raw entry bytes after its fixed fields.
+    struct Table(Vec<u8>);
+
+    impl Table {
+        fn new(entries: &[&[u8]]) -> Self {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(b"APIC");
+            bytes.extend_from_slice(&[0; 4]); // length, patched below
+            bytes.extend_from_slice(&[0; 28]); // rest of the SDT header
+            bytes.extend_from_slice(&0xfee0_0000u32.to_le_bytes());
+            bytes.extend_from_slice(&1u32.to_le_bytes()); // PCAT_COMPAT
+            for e in entries {
+                bytes.extend_from_slice(e);
+            }
+            let len = bytes.len() as u32;
+            bytes[4..8].copy_from_slice(&len.to_le_bytes());
+            Table(bytes)
+        }
+
+        fn madt(&self) -> &Madt {
+            assert!(self.0.len() >= mem::size_of::<Madt>());
+            // SAFETY: `Madt` is `repr(C, packed)` (alignment 1) and the buffer holds at least its
+            // fixed fields; `entries()` reads no further than the length written above.
+            unsafe { &*(self.0.as_ptr() as *const Madt) }
+        }
+
+        fn parse(&self) -> (InterruptModel, Option<ProcessorInfo>) {
+            self.madt().parse_interrupt_model().expect("parse_interrupt_model")
+        }
+    }
+
+    fn lapic(uid: u8, apic_id: u8, enabled: bool) -> Vec<u8> {
+        let mut e = vec![0x0, 8, uid, apic_id];
+        e.extend_from_slice(&(enabled as u32).to_le_bytes());
+        e
+    }
+
+    fn x2apic(uid: u32, x2apic_id: u32, enabled: bool) -> Vec<u8> {
+        let mut e = vec![0x9, 16, 0, 0];
+        e.extend_from_slice(&x2apic_id.to_le_bytes());
+        e.extend_from_slice(&(enabled as u32).to_le_bytes());
+        e.extend_from_slice(&uid.to_le_bytes());
+        e
+    }
+
+    fn ioapic(id: u8, addr: u32, gsi_base: u32) -> Vec<u8> {
+        let mut e = vec![0x1, 12, id, 0];
+        e.extend_from_slice(&addr.to_le_bytes());
+        e.extend_from_slice(&gsi_base.to_le_bytes());
+        e
+    }
+
+    /// An ACPI 6.4 multiprocessor wakeup structure (type 0x10, 16 bytes).
+    fn mp_wakeup() -> Vec<u8> {
+        let mut e = vec![0x10, 16, 0, 0, 0, 0, 0, 0];
+        e.extend_from_slice(&0x1000u64.to_le_bytes());
+        e
+    }
+
+    fn all_ids(info: &ProcessorInfo) -> Vec<u32> {
+        core::iter::once(&info.boot_processor)
+            .chain(info.application_processors.iter())
+            .map(|p| p.local_apic_id)
+            .collect()
+    }
+
+    fn io_apic_ids(model: &InterruptModel) -> Vec<u8> {
+        match model {
+            InterruptModel::Apic(apic) => apic.io_apics.iter().map(|i| i.id).collect(),
+            _ => panic!("expected the APIC model"),
+        }
+    }
+
+    #[test]
+    fn plain_table_parses() {
+        let t = Table::new(&[&lapic(0, 0, true), &lapic(1, 1, true), &ioapic(2, 0xfec0_0000, 0)]);
+        let (model, info) = t.parse();
+        let info = info.unwrap();
+        assert_eq!(info.boot_processor.local_apic_id, 0);
+        assert_eq!(info.boot_processor.state, ProcessorState::Running);
+        assert_eq!(all_ids(&info), [0, 1]);
+        assert_eq!(io_apic_ids(&model), [2]);
+    }
+
+    #[test]
+    fn zero_length_entry_ends_the_walk_instead_of_hanging() {
+        // Upstream never advanced past this entry: an infinite loop at boot.
+        let t = Table::new(&[&lapic(0, 0, true), &[0x0, 0, 0, 0, 0, 0, 0, 0], &lapic(1, 1, true)]);
+        assert_eq!(t.madt().entries().count(), 1);
+        let (_, info) = t.parse();
+        assert_eq!(all_ids(&info.unwrap()), [0]);
+    }
+
+    #[test]
+    fn length_one_and_overlong_entries_end_the_walk() {
+        let t = Table::new(&[&lapic(0, 0, true), &[0x0, 1]]);
+        assert_eq!(t.madt().entries().count(), 1);
+        // A length running past the end of the table: upstream underflowed `remaining_length`.
+        let t = Table::new(&[&lapic(0, 0, true), &[0x0, 200, 0, 0, 0, 0, 0, 0]]);
+        assert_eq!(t.madt().entries().count(), 1);
+        // A trailing single byte cannot hold an entry header.
+        let t = Table::new(&[&lapic(0, 0, true), &[0x0]]);
+        assert_eq!(t.madt().entries().count(), 1);
+    }
+
+    #[test]
+    fn unknown_and_unused_entry_types_are_skipped() {
+        // MP wakeup (0x10), a GICD (0xc, 24 bytes), an IO SAPIC (0x6, 16 bytes), a reserved
+        // type and an OEM type: upstream failed the whole parse with `UnexpectedEntry` on the
+        // first three, which cost every AP and every I/O APIC.
+        let mut gicd = vec![0xc, 24];
+        gicd.resize(24, 0);
+        let mut iosapic = vec![0x6, 16];
+        iosapic.resize(16, 0);
+        let t = Table::new(&[
+            &lapic(0, 0, true),
+            &mp_wakeup(),
+            &gicd,
+            &iosapic,
+            &[0x42, 4, 0, 0],
+            &[0x80, 3, 0],
+            &lapic(1, 4, true),
+            &ioapic(9, 0xfec0_0000, 0),
+        ]);
+        let (model, info) = t.parse();
+        assert_eq!(all_ids(&info.unwrap()), [0, 4]);
+        assert_eq!(io_apic_ids(&model), [9]);
+    }
+
+    #[test]
+    fn a_non_apic_entry_listed_first_does_not_panic() {
+        // Upstream hit `unimplemented!()` when the first entry was a SAPIC or GIC entry.
+        let mut iosapic = vec![0x6, 16];
+        iosapic.resize(16, 0);
+        let t = Table::new(&[&iosapic, &lapic(0, 0, true), &lapic(1, 1, true)]);
+        let (_, info) = t.parse();
+        assert_eq!(all_ids(&info.unwrap()), [0, 1]);
+        // And a table with nothing of the APIC model is `Unknown`, not a panic.
+        let t = Table::new(&[&iosapic]);
+        assert!(matches!(t.parse(), (InterruptModel::Unknown, None)));
+    }
+
+    #[test]
+    fn truncated_entry_is_skipped_not_read_past_its_end() {
+        // A 6-byte "local APIC" cannot hold the 8-byte structure.
+        let t = Table::new(&[&[0x0, 6, 3, 3, 1, 0], &lapic(0, 0, true)]);
+        let (_, info) = t.parse();
+        assert_eq!(all_ids(&info.unwrap()), [0]);
+    }
+
+    #[test]
+    fn no_processor_entries_is_none_not_a_panic() {
+        let t = Table::new(&[&ioapic(0, 0xfec0_0000, 0)]);
+        let (model, info) = t.parse();
+        assert!(info.is_none());
+        assert_eq!(io_apic_ids(&model), [0]);
+        // Only disabled ones: no BSP either.
+        let t = Table::new(&[&lapic(0, 0, false), &ioapic(0, 0xfec0_0000, 0)]);
+        assert!(t.parse().1.is_none());
+    }
+
+    #[test]
+    fn a_disabled_first_entry_is_not_the_bsp() {
+        let t = Table::new(&[&lapic(0, 7, false), &lapic(1, 0, true), &lapic(2, 1, true)]);
+        let info = t.parse().1.unwrap();
+        assert_eq!(info.boot_processor.local_apic_id, 0);
+        assert_eq!(info.application_processors[0].state, ProcessorState::Disabled);
+        assert_eq!(all_ids(&info), [0, 7, 1]);
+    }
+
+    #[test]
+    fn x2apic_entries_are_processors() {
+        let t = Table::new(&[&x2apic(0, 0x100, true), &x2apic(1, 0x101, true)]);
+        let info = t.parse().1.unwrap();
+        assert_eq!(all_ids(&info), [0x100, 0x101]);
+        assert_eq!(info.application_processors[0].state, ProcessorState::WaitingForSipi);
+    }
+
+    #[test]
+    fn malformed_override_or_nmi_costs_that_entry_only() {
+        // ISO on bus 1, ISO with reserved polarity 0b10, LAPIC NMI on LINT5.
+        let iso_bus1 = [0x2, 10, 1, 0, 0, 0, 0, 0, 0, 0];
+        let iso_bad_flags = [0x2, 10, 0, 9, 9, 0, 0, 0, 0b10, 0];
+        let iso_ok = [0x2, 10, 0, 0, 2, 0, 0, 0, 0, 0];
+        let nmi_bad = [0x4, 6, 0xff, 0, 0, 5];
+        let t =
+            Table::new(&[&lapic(0, 0, true), &iso_bus1, &iso_bad_flags, &iso_ok, &nmi_bad, &lapic(1, 1, true)]);
+        let (model, info) = t.parse();
+        assert_eq!(all_ids(&info.unwrap()), [0, 1]);
+        match model {
+            InterruptModel::Apic(apic) => {
+                assert_eq!(apic.interrupt_source_overrides.len(), 1);
+                assert_eq!(apic.interrupt_source_overrides[0].global_system_interrupt, 2);
+                assert!(apic.local_apic_nmi_lines.is_empty());
+            }
+            _ => panic!("expected the APIC model"),
+        }
+    }
+
+    #[test]
+    fn header_shorter_than_the_fixed_fields_is_empty() {
+        let mut t = Table::new(&[&lapic(0, 0, true)]);
+        t.0[4..8].copy_from_slice(&10u32.to_le_bytes());
+        assert_eq!(t.madt().entries().count(), 0);
+    }
 }

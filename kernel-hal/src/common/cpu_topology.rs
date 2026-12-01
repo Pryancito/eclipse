@@ -397,6 +397,29 @@ pub fn percpu_slot(cpu_id: usize) -> usize {
     }
 }
 
+/// The hardware ids of the CPUs to start, from a firmware CPU list.
+///
+/// `cpus` is every processor the firmware lists, in its order, as
+/// `(hardware id, enabled)`. The boot CPU is recognised by **its own id**
+/// (`boot_id`, read from the hardware by the caller), never by position: the
+/// ACPI spec only *asks* firmware to list the BSP first, and a parser that
+/// takes the first entry as the BSP never starts an AP that firmware listed
+/// ahead of it -- while the real BSP, now filed as an AP, would be sent an
+/// INIT. Disabled entries and repeats of an id are dropped, so no CPU is
+/// started twice.
+pub fn startable_aps(
+    cpus: impl IntoIterator<Item = (u32, bool)>,
+    boot_id: u32,
+) -> alloc::vec::Vec<u32> {
+    let mut ids = alloc::vec::Vec::new();
+    for (id, enabled) in cpus {
+        if enabled && id != boot_id && !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
 /// The bring-up registry is one of the two places a CPU id is decided (the
 /// other is [`ipi`](super::ipi), which then trusts it to index with), and
 /// neither has ever run in CI: the emulator boots one or two cores, and every
@@ -1119,5 +1142,38 @@ mod one_cpu_one_id_tests {
         assert_eq!(topo.siblings_mask(2), 1 << 3);
         assert!(topo.unregister(3));
         assert_eq!(topo.siblings_mask(2), 0);
+    }
+}
+
+#[cfg(test)]
+mod startable_aps_tests {
+    use super::startable_aps;
+
+    #[test]
+    fn the_bsp_is_found_by_id_not_by_position() {
+        // Firmware listed an AP (APIC 2) before the BSP (APIC 0): both APs start.
+        let cpus = [(2, true), (0, true), (4, true)];
+        assert_eq!(startable_aps(cpus, 0), [2, 4]);
+    }
+
+    #[test]
+    fn disabled_and_repeated_entries_are_dropped() {
+        let cpus = [(0, true), (1, false), (2, true), (2, true), (3, true)];
+        assert_eq!(startable_aps(cpus, 0), [2, 3]);
+    }
+
+    #[test]
+    fn a_bsp_absent_from_the_list_costs_nothing() {
+        assert_eq!(startable_aps([(1, true), (2, true)], 0), [1, 2]);
+        assert!(startable_aps([(0, true)], 0).is_empty());
+        assert!(startable_aps([], 0).is_empty());
+    }
+
+    #[test]
+    fn x2apic_ids_are_kept_whole() {
+        assert_eq!(
+            startable_aps([(0x100, true), (0x101, true)], 0x100),
+            [0x101]
+        );
     }
 }
