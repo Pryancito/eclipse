@@ -171,6 +171,92 @@ fn user_slice_ok_rejects_what_a_render_node_caller_must_not_reach() {
     assert!(!user_slice_ok::<[u8; 0x1_0000]>(0x1000, u32::MAX));
 }
 
+/// `copy_user_slice` is how GEM_PUSHBUF, EXEC and VM_BIND read their
+/// arrays: once, after `user_slice_ok`'s check, so a value checked is the
+/// value used. What it refuses is what `user_slice_ok` refuses (EFAULT);
+/// what it copies is the caller's array as it was, unaligned or not.
+#[test]
+fn copy_user_slice_reads_each_array_once_and_refuses_what_it_must() {
+    use super::super::nouveau_uapi as nv;
+    let pushes = [
+        nv::DrmNouveauGemPushbufPush {
+            bo_index: 1,
+            pad: 0,
+            offset: 0x40,
+            length: 0x100,
+        },
+        nv::DrmNouveauGemPushbufPush {
+            bo_index: 0,
+            pad: 0,
+            offset: 0,
+            length: 8,
+        },
+    ];
+    let copy = copy_user_slice::<nv::DrmNouveauGemPushbufPush>(pushes.as_ptr() as u64, 2).unwrap();
+    assert_eq!(copy.len(), 2);
+    assert_eq!(
+        (copy[0].bo_index, copy[0].offset, copy[0].length),
+        (1, 0x40, 0x100)
+    );
+    assert_eq!((copy[1].bo_index, copy[1].length), (0, 8));
+    // An array the caller does not have: EFAULT, nothing read.
+    assert_eq!(
+        copy_user_slice::<nv::DrmNouveauGemPushbufBo>(0, 1).err(),
+        Some(nv::EFAULT)
+    );
+    assert_eq!(
+        copy_user_slice::<nv::DrmNouveauGemPushbufReloc>(0xffff_8000_0000_0000, 1).err(),
+        Some(nv::EFAULT)
+    );
+    // No elements, no pointer needed.
+    assert!(copy_user_slice::<nv::DrmNouveauGemPushbufBo>(0, 0)
+        .unwrap()
+        .is_empty());
+    // Unaligned: a caller's array need not be.
+    let mut bytes = [0u8; 1 + 16];
+    bytes[1..5].copy_from_slice(&7u32.to_ne_bytes());
+    bytes[5..9].copy_from_slice(&9u32.to_ne_bytes());
+    let syncs = copy_user_slice::<[u32; 4]>(bytes[1..].as_ptr() as u64, 1).unwrap();
+    assert_eq!(syncs[0][..2], [7, 9]);
+}
+
+/// GEM_PUSHBUF works on a copy of its struct and writes back only the four
+/// fields it answers, and only those it changed: the caller's pointers and
+/// counts are never rewritten from the copy.
+#[test]
+fn gem_pushbuf_writes_back_only_the_fields_it_answers() {
+    use super::super::nouveau_uapi as nv;
+    let mut user = nv::DrmNouveauGemPushbuf {
+        channel: 3,
+        nr_buffers: 2,
+        buffers: 0x1000,
+        nr_relocs: 0,
+        nr_push: 1,
+        relocs: 0,
+        push: 0x2000,
+        suffix0: 0xdead,
+        suffix1: 0xbeef,
+        vram_available: 0,
+        gart_available: 0,
+    };
+    let arg = &mut user as *mut nv::DrmNouveauGemPushbuf as usize;
+    // SAFETY: `arg` is `user`, alive and writable.
+    let before: nv::DrmNouveauGemPushbuf = unsafe { read_arg(arg) };
+    let mut after = before;
+    after.suffix0 = 0;
+    after.suffix1 = 0;
+    after.vram_available = 8 << 30;
+    after.gart_available = nv::NOUVEAU_GART_AVAILABLE;
+    // What another thread of the caller did meanwhile stays as it did it.
+    user.buffers = 0x5000;
+    user.nr_push = 9;
+    pushbuf_answer_back(arg, &before, &after);
+    assert_eq!((user.suffix0, user.suffix1), (0, 0));
+    assert_eq!(user.vram_available, 8 << 30);
+    assert_eq!(user.gart_available, nv::NOUVEAU_GART_AVAILABLE);
+    assert_eq!((user.buffers, user.nr_push, user.push), (0x5000, 9, 0x2000));
+}
+
 /// The regression this guards. `page_flip`'s copy-engine path passed
 /// `fb.width * 4` and `fb.height` straight to the CE without ever comparing
 /// them against the mode, unlike `scanout_region`, which has always clipped

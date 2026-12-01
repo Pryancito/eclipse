@@ -206,6 +206,9 @@ pub(super) mod comptags;
 /// stays FFI-free and host-testable. Own files for the size ceiling.
 pub(super) mod pushbuf;
 mod pushbuf_submit;
+/// `access_ok()` and `copy_from_user()` for the ioctl arms.
+mod user_copy;
+use user_copy::{copy_user_slice, pushbuf_answer_back, read_arg, user_slice_ok};
 
 /// The GPU side of `/dev/nvidiactl` and `/dev/nvidia<N>` (hatch
 /// `nvidia.nvidiactl`, default off); own file for the size ceiling.
@@ -2836,18 +2839,6 @@ fn gem_usable_by(o: &super::nouveau_uapi::NouveauGemObject, pid: u64) -> bool {
     pid == 0
         || o.owner_pid == pid
         || (o.phys_addr.is_some() && crate::scheme::gem_mmap::holds(o.handle, pid))
-}
-
-/// `access_ok()` for a user array a nouveau ioctl is about to read directly:
-/// `count` `T`s at `ptr` must lie in the user half (a zero count needs no
-/// pointer at all, matching how the arms treat `*_count == 0`). Without this,
-/// `op_ptr`/`push_ptr`/`wait_ptr`/`sig_ptr` were kernel-side reads at any
-/// address the (0666) render node's caller chose.
-fn user_slice_ok<T>(ptr: u64, count: u32) -> bool {
-    match (count as usize).checked_mul(core::mem::size_of::<T>()) {
-        Some(bytes) => super::nouveau_uapi::user_range_ok(ptr as usize, bytes),
-        None => false,
-    }
 }
 
 /// The sync lists of an EXEC or a VM_BIND, checked the way `nouveau_job_submit`
@@ -12948,173 +12939,171 @@ impl NvidiaGpu {
                 // graphics object wedges FECS mid-RESTORE on the first 3D
                 // SET_OBJECT. Listing it as a blocker here sent an audit of
                 // whether Eclipse has hardware 3D down the wrong path.
-                let pb = unsafe { &mut *(arg as *mut nv::DrmNouveauGemPushbuf) };
-                // What `nouveau_gem_ioctl_pushbuf` checks before it submits
-                // anything, in its order: a client with a uvmm (`VM_INIT`)
-                // is on the other uAPI (ENOSYS, before the channel is even
-                // looked up); the channel has to be one of this client's
-                // (ENOENT, `abi16->channels`); the VRAM and GART budgets go
-                // back to the caller (`drm->gem.vram_available` and
-                // `gart_available`, the numbers GETPARAM FB_SIZE and
-                // AGP_SIZE give); a request with no pushes is done, with
-                // `suffix0`/`suffix1` zeroed as on every channel with an
-                // indirect buffer (all of Kepler and later); the counts are
-                // capped (EINVAL) before the arrays are copied (EFAULT for
-                // a null array with a count, `u_memcpya`); and every push
-                // has to name a buffer of the list (EINVAL, after the
-                // suffixes are written like any error past the copy). This
-                // looked at none of it: EOPNOTSUPP for everyone, a request
-                // with nothing to submit included, and a uvmm client's or
-                // another client's channel as good as the caller's own.
-                if self.nouveau_has_uvmm(owner_pid) {
+                // The struct is read ONCE, here, and the arm works on that
+                // copy; what it answers (`suffix0`/`suffix1` and the two
+                // budgets) is written back field by field afterwards. It
+                // used to be a `&mut` into the caller's memory, so a count
+                // or a pointer checked below could change before it was
+                // used, and with it the arrays the kernel read and wrote.
+                // SAFETY: `_IOC_SIZE` bytes of struct at `arg`.
+                let before: nv::DrmNouveauGemPushbuf = unsafe { read_arg(arg) };
+                let mut copy = before;
+                let pb = &mut copy;
+                let answered = (|| -> Result<usize, i32> {
+                    // What `nouveau_gem_ioctl_pushbuf` checks before it submits
+                    // anything, in its order: a client with a uvmm (`VM_INIT`)
+                    // is on the other uAPI (ENOSYS, before the channel is even
+                    // looked up); the channel has to be one of this client's
+                    // (ENOENT, `abi16->channels`); the VRAM and GART budgets go
+                    // back to the caller (`drm->gem.vram_available` and
+                    // `gart_available`, the numbers GETPARAM FB_SIZE and
+                    // AGP_SIZE give); a request with no pushes is done, with
+                    // `suffix0`/`suffix1` zeroed as on every channel with an
+                    // indirect buffer (all of Kepler and later); the counts are
+                    // capped (EINVAL) before the arrays are copied (EFAULT for
+                    // a null array with a count, `u_memcpya`); and every push
+                    // has to name a buffer of the list (EINVAL, after the
+                    // suffixes are written like any error past the copy). This
+                    // looked at none of it: EOPNOTSUPP for everyone, a request
+                    // with nothing to submit included, and a uvmm client's or
+                    // another client's channel as good as the caller's own.
+                    if self.nouveau_has_uvmm(owner_pid) {
+                        log::warn!(
+                            "[nouveau-uapi] GEM_PUSHBUF from a client with a uvmm (pid={}) -> ENOSYS",
+                            owner_pid
+                        );
+                        return Err(nv::ENOSYS);
+                    }
+                    let channel_of_caller = self.nouveau_channels.lock().iter().any(|c| {
+                        c.id == pb.channel as i32 && (owner_pid == 0 || c.owner_pid == owner_pid)
+                    });
+                    if !channel_of_caller {
+                        log::warn!(
+                            "[nouveau-uapi] GEM_PUSHBUF: no such channel {} (for pid={}) -> ENOENT",
+                            pb.channel,
+                            owner_pid
+                        );
+                        return Err(nv::ENOENT);
+                    }
+                    pb.vram_available =
+                        (self.effective_vram_mb() as u64).saturating_mul(1024 * 1024);
+                    pb.gart_available = nv::NOUVEAU_GART_AVAILABLE;
+                    if pb.nr_push == 0 {
+                        pb.suffix0 = 0;
+                        pb.suffix1 = 0;
+                        return Ok(0);
+                    }
+                    if !nv::pushbuf_counts_ok(pb.nr_push, pb.nr_buffers, pb.nr_relocs) {
+                        log::warn!(
+                            "[nouveau-uapi] GEM_PUSHBUF: nr_push={} nr_buffers={} nr_relocs={} past the caps ({}/{}/{}) -> EINVAL",
+                            pb.nr_push,
+                            pb.nr_buffers,
+                            pb.nr_relocs,
+                            nv::NOUVEAU_GEM_MAX_PUSH,
+                            nv::NOUVEAU_GEM_MAX_BUFFERS,
+                            nv::NOUVEAU_GEM_MAX_RELOCS
+                        );
+                        return Err(nv::EINVAL);
+                    }
+                    if pb.push == 0 || (pb.nr_buffers > 0 && pb.buffers == 0) {
+                        return Err(nv::EFAULT);
+                    }
+                    // Both arrays copied in before either is looked at, as
+                    // `u_memcpya` does (EFAULT for one the caller does not
+                    // have; the render node is 0666): the pushes were a
+                    // slice of whatever address the caller wrote, read
+                    // unchecked, and the buffer list one the submission
+                    // below wrote `presumed` through.
+                    let all_pushes =
+                        copy_user_slice::<nv::DrmNouveauGemPushbufPush>(pb.push, pb.nr_push)?;
+                    let mut all_bos =
+                        copy_user_slice::<nv::DrmNouveauGemPushbufBo>(pb.buffers, pb.nr_buffers)?;
+                    if let Some(i) = all_pushes.iter().position(|p| p.bo_index >= pb.nr_buffers) {
+                        log::warn!(
+                            "[nouveau-uapi] GEM_PUSHBUF: push {} buffer not in list (bo_index={} nr_buffers={}) -> EINVAL",
+                            i,
+                            all_pushes[i].bo_index,
+                            pb.nr_buffers
+                        );
+                        pb.suffix0 = 0;
+                        pb.suffix1 = 0;
+                        return Err(nv::EINVAL);
+                    }
+                    // Then the buffer list itself (`pushbuf_validate`), with the
+                    // suffixes written like any error past the copy.
+                    if let Err(e) = self.pushbuf_validate(&all_bos, owner_pid) {
+                        pb.suffix0 = 0;
+                        pb.suffix1 = 0;
+                        return Err(e);
+                    }
                     log::warn!(
-                        "[nouveau-uapi] GEM_PUSHBUF from a client with a uvmm (pid={}) -> ENOSYS",
-                        owner_pid
-                    );
-                    return Err(nv::ENOSYS);
-                }
-                let channel_of_caller = self.nouveau_channels.lock().iter().any(|c| {
-                    c.id == pb.channel as i32 && (owner_pid == 0 || c.owner_pid == owner_pid)
-                });
-                if !channel_of_caller {
-                    log::warn!(
-                        "[nouveau-uapi] GEM_PUSHBUF: no such channel {} (for pid={}) -> ENOENT",
+                        "[nouveau-uapi] GEM_PUSHBUF: channel={} nr_buffers={} nr_relocs={} \
+                         nr_push={} suffix0={:#x} suffix1={:#x} vram_avail={:#x} gart_avail={:#x}",
                         pb.channel,
-                        owner_pid
-                    );
-                    return Err(nv::ENOENT);
-                }
-                pb.vram_available = (self.effective_vram_mb() as u64).saturating_mul(1024 * 1024);
-                pb.gart_available = nv::NOUVEAU_GART_AVAILABLE;
-                if pb.nr_push == 0 {
-                    pb.suffix0 = 0;
-                    pb.suffix1 = 0;
-                    return Ok(0);
-                }
-                if !nv::pushbuf_counts_ok(pb.nr_push, pb.nr_buffers, pb.nr_relocs) {
-                    log::warn!(
-                        "[nouveau-uapi] GEM_PUSHBUF: nr_push={} nr_buffers={} nr_relocs={} past the caps ({}/{}/{}) -> EINVAL",
-                        pb.nr_push,
                         pb.nr_buffers,
                         pb.nr_relocs,
-                        nv::NOUVEAU_GEM_MAX_PUSH,
-                        nv::NOUVEAU_GEM_MAX_BUFFERS,
-                        nv::NOUVEAU_GEM_MAX_RELOCS
+                        pb.nr_push,
+                        pb.suffix0,
+                        pb.suffix1,
+                        pb.vram_available,
+                        pb.gart_available
                     );
-                    return Err(nv::EINVAL);
-                }
-                if pb.push == 0 || (pb.nr_buffers > 0 && pb.buffers == 0) {
-                    return Err(nv::EFAULT);
-                }
-                let all_pushes = unsafe {
-                    core::slice::from_raw_parts(
-                        pb.push as *const nv::DrmNouveauGemPushbufPush,
-                        pb.nr_push as usize,
-                    )
-                };
-                if let Some(i) = all_pushes.iter().position(|p| p.bo_index >= pb.nr_buffers) {
-                    log::warn!(
-                        "[nouveau-uapi] GEM_PUSHBUF: push {} buffer not in list (bo_index={} nr_buffers={}) -> EINVAL",
-                        i,
-                        all_pushes[i].bo_index,
-                        pb.nr_buffers
-                    );
-                    pb.suffix0 = 0;
-                    pb.suffix1 = 0;
-                    return Err(nv::EINVAL);
-                }
-                // Then the buffer list itself (`pushbuf_validate`), with the
-                // suffixes written like any error past the copy.
-                let all_bos = match pb.nr_buffers {
-                    0 => &[][..],
-                    n => unsafe {
-                        core::slice::from_raw_parts(
-                            pb.buffers as *const nv::DrmNouveauGemPushbufBo,
-                            n as usize,
-                        )
-                    },
-                };
-                if let Err(e) = self.pushbuf_validate(all_bos, owner_pid) {
-                    pb.suffix0 = 0;
-                    pb.suffix1 = 0;
-                    return Err(e);
-                }
-                log::warn!(
-                    "[nouveau-uapi] GEM_PUSHBUF: channel={} nr_buffers={} nr_relocs={} \
-                     nr_push={} suffix0={:#x} suffix1={:#x} vram_avail={:#x} gart_avail={:#x}",
-                    pb.channel,
-                    pb.nr_buffers,
-                    pb.nr_relocs,
-                    pb.nr_push,
-                    pb.suffix0,
-                    pb.suffix1,
-                    pb.vram_available,
-                    pb.gart_available
-                );
-                // Log a bounded prefix of each array so the trace shows the shape
-                // without flooding: which BOs (handle + domains) and which pushes
-                // (BO + offset/len) make up this submission. Bound reads too --
-                // never walk an unbounded user-supplied count.
-                const DUMP_MAX: usize = 8;
-                let nb = (pb.nr_buffers as usize).min(DUMP_MAX);
-                if pb.buffers != 0 && nb > 0 {
-                    let bos = unsafe {
-                        core::slice::from_raw_parts(
-                            pb.buffers as *const nv::DrmNouveauGemPushbufBo,
-                            nb,
-                        )
-                    };
-                    for (i, bo) in bos.iter().enumerate() {
-                        log::warn!(
-                            "[nouveau-uapi] GEM_PUSHBUF bo[{}/{}]: handle={} read_dom={:#x} \
-                             write_dom={:#x} valid_dom={:#x} presumed(valid={} dom={:#x} off={:#x})",
-                            i,
-                            pb.nr_buffers,
-                            bo.handle,
-                            bo.read_domains,
-                            bo.write_domains,
-                            bo.valid_domains,
-                            bo.presumed.valid,
-                            bo.presumed.domain,
-                            bo.presumed.offset
-                        );
+                    // Log a bounded prefix of each array so the trace shows the shape
+                    // without flooding: which BOs (handle + domains) and which pushes
+                    // (BO + offset/len) make up this submission. Bound reads too --
+                    // never walk an unbounded user-supplied count.
+                    const DUMP_MAX: usize = 8;
+                    let nb = all_bos.len().min(DUMP_MAX);
+                    if nb > 0 {
+                        for (i, bo) in all_bos[..nb].iter().enumerate() {
+                            log::warn!(
+                                "[nouveau-uapi] GEM_PUSHBUF bo[{}/{}]: handle={} read_dom={:#x} \
+                                 write_dom={:#x} valid_dom={:#x} presumed(valid={} dom={:#x} off={:#x})",
+                                i,
+                                pb.nr_buffers,
+                                bo.handle,
+                                bo.read_domains,
+                                bo.write_domains,
+                                bo.valid_domains,
+                                bo.presumed.valid,
+                                bo.presumed.domain,
+                                bo.presumed.offset
+                            );
+                        }
                     }
-                }
-                let np = (pb.nr_push as usize).min(DUMP_MAX);
-                if pb.push != 0 && np > 0 {
-                    let pushes = unsafe {
-                        core::slice::from_raw_parts(
-                            pb.push as *const nv::DrmNouveauGemPushbufPush,
-                            np,
-                        )
-                    };
-                    for (i, p) in pushes.iter().enumerate() {
-                        log::warn!(
-                            "[nouveau-uapi] GEM_PUSHBUF push[{}/{}]: bo_index={} offset={:#x} length={:#x}",
-                            i,
-                            pb.nr_push,
-                            p.bo_index,
-                            p.offset,
-                            p.length
-                        );
+                    let np = all_pushes.len().min(DUMP_MAX);
+                    if np > 0 {
+                        for (i, p) in all_pushes[..np].iter().enumerate() {
+                            log::warn!(
+                                "[nouveau-uapi] GEM_PUSHBUF push[{}/{}]: bo_index={} offset={:#x} length={:#x}",
+                                i,
+                                pb.nr_push,
+                                p.bo_index,
+                                p.offset,
+                                p.length
+                            );
+                        }
                     }
-                }
-                if !pushbuf::enabled() {
-                    log::warn!(
-                        "[nouveau-uapi] GEM_PUSHBUF: not submitted (nvidia.gem_pushbuf is \
-                         off); returning EOPNOTSUPP"
-                    );
+                    if !pushbuf::enabled() {
+                        log::warn!(
+                            "[nouveau-uapi] GEM_PUSHBUF: not submitted (nvidia.gem_pushbuf is \
+                             off); returning EOPNOTSUPP"
+                        );
+                        pb.suffix0 = 0;
+                        pb.suffix1 = 0;
+                        return Err(nv::EOPNOTSUPP);
+                    }
+                    // Real submission, from here down. Every failure writes the
+                    // suffixes first, like every error past the copy in
+                    // `nouveau_gem_ioctl_pushbuf`.
+                    let submitted =
+                        self.gem_pushbuf_submit(pb, &all_pushes, &mut all_bos, owner_pid);
                     pb.suffix0 = 0;
                     pb.suffix1 = 0;
-                    return Err(nv::EOPNOTSUPP);
-                }
-                // Real submission, from here down. Every failure writes the
-                // suffixes first, like every error past the copy in
-                // `nouveau_gem_ioctl_pushbuf`.
-                let submitted = self.gem_pushbuf_submit(pb, all_pushes, owner_pid);
-                pb.suffix0 = 0;
-                pb.suffix1 = 0;
-                submitted.map(|()| 0)
+                    submitted.map(|()| 0)
+                })();
+                pushbuf_answer_back(arg, &before, &copy);
+                answered
             }
 
             nv::NR_NVIF => self.nouveau_nvif(arg, size as usize, owner_pid),

@@ -1658,6 +1658,7 @@ pub(super) const fn pushbuf_counts_ok(nr_push: u32, nr_buffers: u32, nr_relocs: 
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 #[allow(dead_code)]
 pub(super) struct DrmNouveauGemPushbuf {
     pub channel: u32,
