@@ -1,0 +1,30 @@
+# Copyright (c) 2015 The Robigalia Project Developers
+#
+# Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+# http://www.apache.org/licenses/LICENSE-2.0> or the MIT license <LICENSE-MIT
+# or http://opensource.org/licenses/MIT>, at your option. All files in the
+# project carrying such notice may not be copied, modified, or distributed
+# except according to those terms.
+#
+# Vendored from https://github.com/elliott10/pci-rs at 8f33774b (the rev
+# `drivers`, `linux-object` and `tools/udrv-nvidia` named), and patched in
+# through the root `[patch]` so this tree's fixes apply everywhere:
+#
+# - the capability walk in `probe_function` is bounded (a function that
+#   reads all ones, or a cyclic list, used to loop forever growing a Vec);
+# - see the git history of this directory for the rest.
+
+[package]
+name = "pci"
+version = "0.0.1"
+edition = "2018"
+authors = ["Corey Richardson <corey@octayn.net>"]
+description = "Generic PCI scanning, configuration-space access, and header parsing"
+documentation = "https://doc.robigalia.org/pci"
+repository = "https://gitlab.com/robigalia/pci"
+readme = "README.md"
+license = "MIT/Apache-2.0"
+
+[dependencies]
+bitflags = "1.0.4"
+log = "0.4"

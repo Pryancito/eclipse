@@ -384,7 +384,7 @@ pub(crate) unsafe fn enable_with<T: PortOps>(
 
         // find MSI cap
         let mut msi_found = false;
-        let mut cap_ptr = am.read8(ops, loc, PCI_CAP_PTR) as u16;
+        let mut cap_ptr = am.read8(ops, loc, PCI_CAP_PTR) as u16 & 0xFC;
         let mut assigned_irq = None;
         let mut cap_steps = 0usize;
         let mut prev_cap_ptr = 0u16;
@@ -413,6 +413,10 @@ pub(crate) unsafe fn enable_with<T: PortOps>(
 
             cap_steps = cap_steps.saturating_add(1);
             let cap_id = am.read8(ops, loc, cap_ptr);
+            if cap_id == 0xFF {
+                // All ones: the function is gone, or never answered.
+                break;
+            }
             if cap_id == PCI_CAP_ID_MSI {
                 let orig_ctrl = am.read32(ops, loc, cap_ptr + PCI_MSI_CTRL_CAP);
                 let irq = next_irq();
@@ -444,7 +448,7 @@ pub(crate) unsafe fn enable_with<T: PortOps>(
             }
             debug!("PCI device has cap id {} at {:#X}", cap_id, cap_ptr);
             prev_cap_ptr = cap_ptr;
-            cap_ptr = am.read8(ops, loc, cap_ptr + 1) as u16;
+            cap_ptr = am.read8(ops, loc, cap_ptr + 1) as u16 & 0xFC;
         }
 
         if !msi_found {

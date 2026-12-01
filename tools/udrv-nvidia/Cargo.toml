@@ -93,3 +93,6 @@ rcore-console = { path = "../../vendor/rcore-console" }
 [patch."https://github.com/rcore-os/virtio-drivers"]
 virtio-drivers = { path = "../../vendor/virtio-drivers" }
 
+[patch."https://github.com/elliott10/pci-rs"]
+pci = { path = "../../vendor/pci-rs" }
+
