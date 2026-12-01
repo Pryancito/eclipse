@@ -605,6 +605,17 @@ impl StackLink {
                     inner.credit = (inner.credit + number as usize).min(CREDIT_MAX);
                     stream.sync(&inner, Event::WRITABLE);
                 }
+                // A connection for a socket that does not listen (any
+                // more: `shutdown(SHUT_RD)`, said before the stack read
+                // the CLOSE) is nobody's, as one for a listener that
+                // closed, and the stack is told so.
+                (EV_ACCEPTED | EV_ACCEPTED6, _) => {
+                    if let Some((new, ..)) = parse_accepted(what, bytes) {
+                        if new & ACCEPTED_BIT != 0 {
+                            refuse = Some(close_message(new));
+                        }
+                    }
+                }
                 // An event for a socket that is no longer where the event
                 // finds it: a CREDIT after a reset, a second CONNECTED.
                 _ => {}

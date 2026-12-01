@@ -2351,3 +2351,20 @@ fn a_close_waits_for_a_stack_being_told_of_the_sockets() {
         assert_eq!(stack.told(), Some(close_message(sock)));
     }
 }
+
+/// A connection that arrives for a listener that stopped (`SHUT_RD`) is
+/// nobody's, and the stack is told so, as for one that closed. It was
+/// kept by the stack for nobody.
+#[test]
+fn a_connection_for_a_listener_that_stopped_is_closed() {
+    let _g = LOCK.lock();
+    let stack = stack();
+    let l = tcp_socket(&stack.link);
+    let listening = tcp_listens(&stack, &l, 7500);
+    assert_eq!(Socket::shutdown(&l, 0), Ok(0));
+    assert_eq!(stack.told(), Some(close_message(listening)));
+    let new = ACCEPTED_BIT | 3;
+    let bytes = accepted_bytes(new, HOST, 40005);
+    tcp_events(&stack, &[(listening, EV_ACCEPTED, 500, &bytes)]);
+    assert_eq!(stack.told(), Some(close_message(new)));
+}
