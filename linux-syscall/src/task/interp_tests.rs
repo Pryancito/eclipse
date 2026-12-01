@@ -181,3 +181,17 @@ fn an_interpreter_that_is_a_link_is_followed_and_asked_about_on_the_way() {
         [Err(LxError::EACCES), Err(LxError::EACCES)]
     );
 }
+
+#[test]
+fn the_load_is_given_only_the_interpreters_the_preflight_checked() {
+    // The load used to look each interpreter up again, as the kernel, by the
+    // name in its own copy of the image -- which could be a cached copy from
+    // before the script was rewritten. `/shut/ld` is what that walk found
+    // for a user who may not search `/shut`.
+    let proc = a_process(44_207);
+    a_user(&proc);
+    let script = a_file(&proc, "s", b"#!/open/ld\n");
+    let checked = execve_preflight(&script, 0, &proc).unwrap();
+    assert_eq!(checked.0.lookup()("/shut/ld").err(), Some(LxError::EACCES));
+    assert!(checked.0.lookup()("/open/ld").is_ok());
+}

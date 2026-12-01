@@ -427,6 +427,7 @@ mod preflight;
 
 pub use abi::{ArgArea, AuxIdentity};
 pub use layout::{rename_images, ImageLayout};
+pub use preflight::ExecChain;
 
 /// What [`LinuxElfLoader::load`] hands back: the entry point, the stack
 /// pointer, the initial break, the path of the image that runs, its ABI,

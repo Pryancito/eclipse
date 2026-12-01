@@ -12,7 +12,7 @@ use kernel_hal::context::{UserContext, UserContextField};
 use linux_object::error::LxResult;
 use linux_object::fs::{FileLike, PidFd};
 use linux_object::fs::{INodeExt, Walker};
-use linux_object::loader::{interp_lookup_of, LinuxElfLoader};
+use linux_object::loader::{interp_lookup_of, ExecChain, LinuxElfLoader};
 use linux_object::process::{
     killable_on, prio_target, wait_child_any_interest, wait_child_any_reporting,
     wait_child_interest, wait_child_reporting, Capabilities, Credentials, LinuxProcess, PrioTarget,
@@ -399,8 +399,12 @@ fn comm_from_path(path: &str) -> &str {
 /// hundreds of lines apart, both are spelled as plain statements, and the
 /// cost of getting it backwards is not visible anywhere near the mistake --
 /// it is a program that answers `ENOENT` with its thread group already gone.
+///
+/// It also carries what the checks found, [`ExecChain`]: the interpreters,
+/// each looked up and opened for execution as the caller, which are then the
+/// only ones the load may run.
 #[must_use]
-struct ExecPreflight(());
+struct ExecPreflight(ExecChain);
 
 /// Refuse, while the caller is still whole, every `execve` of `image` the
 /// loader would fail on for a reason in the files themselves: see
@@ -427,8 +431,8 @@ fn execve_preflight(
         // the set-user-ID transition that decides it has not happened.
         identity: Default::default(),
     }
-    .preflight(image, &proc.linux().credentials())?;
-    Ok(ExecPreflight(()))
+    .preflight(image, &proc.linux().credentials())
+    .map(ExecPreflight)
 }
 
 /// Mark every thread of `proc` except `me` as dying, and hand them back so
@@ -1669,8 +1673,6 @@ impl Syscall<'_> {
         if args[0].is_empty() {
             warn!("execve: argv[0] is empty for path {:?}", path_str);
         }
-        let vmo = inode.read_as_vmo_cached()?;
-
         // Everything below `vmar.clear()` is past the point of no return: the
         // caller's address space is gone by then, so a failure after it cannot
         // be reported BACK to the caller -- the code that would receive the
@@ -1682,6 +1684,11 @@ impl Syscall<'_> {
         // the instruction after the syscall. Linux draws the same line: the
         // `bprm` is fully built before `begin_new_exec` commits.
         let past_every_check = execve_preflight(inode, self.syscall_entry, self.zircon_process())?;
+        // The whole image only now, once the preflight has read its headers
+        // and found a program: a file that is not one -- a block device, a
+        // multi-gigabyte data file with the execute bit -- is refused before
+        // a byte more of it is copied into memory.
+        let vmo = inode.read_as_vmo_cached()?;
 
         // hunter: the exec gate and the integrity appraisal, on the image that
         // is about to be mapped (the same VMO, so a writer racing the check
@@ -1794,11 +1801,14 @@ impl Syscall<'_> {
                 syscall_entry: self.syscall_entry,
                 stack_pages: USER_STACK_PAGES,
                 root_inode: proc.root_inode().clone(),
-                // The same files the preflight found, from the same working
-                // directory; asking the caller's question again could only
-                // refuse after the point of no return, with the credentials
-                // of a set-user-ID image already in place.
-                interp_lookup: Some(interp_lookup_of(self.zircon_process(), Walker::Kernel)),
+                // The files the preflight found and checked as the caller,
+                // and nothing else: not a second lookup, which would find
+                // whatever is at that name NOW, asking nobody (see
+                // `ExecChain`). An image whose bytes name another
+                // interpreter than the preflight saw is refused -- after the
+                // point of no return, so the process dies, as on any load
+                // failure; never with a file the caller was not checked for.
+                interp_lookup: Some(past_every_check.0.lookup()),
                 identity: proc.aux_identity(privileged),
             }
             .load(&vmar, &vmo, args.clone(), envs.clone(), path_str)
