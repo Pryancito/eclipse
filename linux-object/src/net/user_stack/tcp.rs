@@ -1169,7 +1169,7 @@ impl Socket for ServedTcpSocket {
             self.stream.inner.lock().redial = Some(connect.clone());
             // No stack, no way out of the machine: `ENETDOWN`, here and
             // not once more on what the socket does next.
-            if let Err(e) = self.link.tell(connect, true) {
+            if let Err(e) = self.link.admit(connect) {
                 let mut inner = self.stream.inner.lock();
                 inner.phase = Phase::Fresh;
                 inner.remote = None;
@@ -1329,7 +1329,21 @@ impl Socket for ServedTcpSocket {
         // With no stack to tell it listens all the same, for the programs
         // of this machine: the next stack is told when it comes.
         let listen = self.stream.listen_message(self.sock, port);
-        let _ = self.link.tell(listen, true);
+        if let Err(LxError::ENOBUFS) = self.link.admit(listen) {
+            // A stack with too much unread: it does not listen, here
+            // either. A program of this machine may have connected
+            // meanwhile, and is closed.
+            let waiting = {
+                let mut inner = self.stream.inner.lock();
+                inner.phase = Phase::Fresh;
+                let waiting = core::mem::take(&mut inner.waiting);
+                self.stream.sync(&inner, Event::empty());
+                waiting
+            };
+            self.stop_listening(Some(port));
+            self.unlisten(waiting);
+            return Err(LxError::ENOBUFS);
+        }
         Ok(0)
     }
 

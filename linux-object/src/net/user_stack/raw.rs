@@ -119,7 +119,7 @@ impl ServedRawSocket {
             table.socks.insert(sock, Arc::downgrade(&shared));
             sock
         };
-        link.hear(sock, shared.hears, six);
+        link.hear(sock, shared.hears, six)?;
         Ok(ServedRawSocket {
             base: KObjectBase::new(),
             link,

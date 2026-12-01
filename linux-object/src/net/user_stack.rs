@@ -449,6 +449,13 @@ pub const RX_QUEUE_BYTES: usize = 256 * 1024;
 /// (`ENOBUFS`): a program that sends faster than the stack reads would
 /// otherwise grow the channel without end.
 pub const SEND_BACKLOG: usize = 1024;
+/// The messages the stack may have unread before what would have it keep
+/// something for a socket -- a port (`BIND`), a listener, a connection, an
+/// ear for ICMP (`HEAR`), a group -- is refused (`ENOBUFS`). Those go past
+/// [`SEND_BACKLOG`], as what lets go of something does, but a program that
+/// made and closed sockets as fast as it could grew the channel without
+/// end with them; what lets go is never refused.
+pub const ADMIT_BACKLOG: usize = 4 * SEND_BACKLOG;
 
 /// Where ephemeral ports come from (the IANA dynamic range).
 const EPHEMERAL: core::ops::RangeInclusive<u16> = 49152..=65535;
@@ -2465,10 +2472,23 @@ impl StackLink {
     /// A message to the stack. `ENETDOWN` when there is none, `ENOBUFS`
     /// when it has [`SEND_BACKLOG`] unread and `urgent` is not set.
     fn tell(&self, data: Vec<u8>, urgent: bool) -> LxResult<()> {
+        self.tell_below(data, if urgent { usize::MAX } else { SEND_BACKLOG })
+    }
+
+    /// A message that has the stack keep something for a socket:
+    /// `ENOBUFS` when it has [`ADMIT_BACKLOG`] unread, and then the
+    /// caller keeps nothing of it either.
+    fn admit(&self, data: Vec<u8>) -> LxResult<()> {
+        self.tell_below(data, ADMIT_BACKLOG)
+    }
+
+    /// [`tell`](Self::tell), refused (`ENOBUFS`) when the stack has
+    /// `backlog` unread.
+    fn tell_below(&self, data: Vec<u8>, backlog: usize) -> LxResult<()> {
         let Some((channel, turn)) = self.current() else {
             return Err(self.down());
         };
-        if !urgent && channel.peer_pending() >= SEND_BACKLOG {
+        if backlog != usize::MAX && channel.peer_pending() >= backlog {
             return Err(LxError::ENOBUFS);
         }
         let msg = MessagePacket {
@@ -2496,7 +2516,8 @@ impl StackLink {
     /// socket was bound to, unless the socket is this machine's alone
     /// (bound `here`, within 127.0.0.0/8). `EADDRINUSE` when another has it for any of that
     /// or none is left. With no stack to tell, the port is the socket's
-    /// all the same: the next stack is told when it comes.
+    /// all the same: the next stack is told when it comes. With a stack
+    /// that has too much unread it is not (`ENOBUFS`, [`ADMIT_BACKLOG`]).
     fn bind(
         &self,
         sock: u64,
@@ -2517,7 +2538,12 @@ impl StackLink {
             port
         };
         if here.is_none() {
-            let _ = self.tell(bind_message(sock, port, takes, at), true);
+            if let Err(LxError::ENOBUFS) = self.admit(bind_message(sock, port, takes, at)) {
+                let mut table = self.table.lock();
+                table.ports.free(port, sock);
+                table.bound.remove(port, sock);
+                return Err(LxError::ENOBUFS);
+            }
         }
         Ok(port)
     }
@@ -2540,11 +2566,18 @@ impl StackLink {
 
     /// A socket that speaks ICMP is there, or ICMPv6 when `six`, or a
     /// raw one of another protocol: the stack is told to hear for it,
-    /// and the next stack when it comes.
-    fn hear(&self, sock: u64, hears: Hears, six: bool) {
+    /// and the next stack when it comes. `ENOBUFS` when the stack has too
+    /// much unread ([`ADMIT_BACKLOG`]): then the socket is not there.
+    fn hear(&self, sock: u64, hears: Hears, six: bool) -> LxResult<()> {
         let _telling = self.telling.lock();
         self.table.lock().hearing.insert(sock);
-        let _ = self.tell(hears.said(sock, six), true);
+        if let Err(LxError::ENOBUFS) = self.admit(hears.said(sock, six)) {
+            let mut table = self.table.lock();
+            table.hearing.remove(&sock);
+            table.socks.remove(&sock);
+            return Err(LxError::ENOBUFS);
+        }
+        Ok(())
     }
 
     /// A socket that speaks ICMP is gone: its number is free, and its

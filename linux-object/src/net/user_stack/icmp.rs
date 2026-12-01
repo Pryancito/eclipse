@@ -216,7 +216,7 @@ impl ServedIcmpSocket {
             table.socks.insert(sock, Arc::downgrade(&shared));
             sock
         };
-        link.hear(sock, shared.hears, six);
+        link.hear(sock, shared.hears, six)?;
         Ok(ServedIcmpSocket {
             base: KObjectBase::new(),
             link,

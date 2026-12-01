@@ -2232,3 +2232,83 @@ fn a_socket_that_pings_takes_one_identifier_however_many_ask_at_once() {
         assert_eq!(idents(&stack.link), 1);
     }
 }
+
+/// Fill what the stack has unread with messages that go past the
+/// backlog of sends, up to `ADMIT_BACKLOG`.
+fn swamp(stack: &Stack) {
+    let (channel, _) = stack.link.current().unwrap();
+    while channel.peer_pending() < ADMIT_BACKLOG {
+        stack.link.tell(tap_message(false), true).unwrap();
+    }
+}
+
+/// What makes the stack keep something for a socket -- a port, a
+/// listener, a connection, an ear for ICMP, a group -- is refused while
+/// the stack has too many messages unread (`ENOBUFS`), and nothing of it
+/// is kept here either. They went past every backlog, and a program that
+/// made and closed sockets fast grew the channel without end. What lets
+/// go of something is told all the same.
+#[test]
+fn what_the_stack_keeps_is_refused_while_it_has_too_many_unread() {
+    let _g = LOCK.lock();
+    let stack = stack();
+    let bound = stack.socket();
+    assert_eq!(Socket::bind(&bound, any(7300)), Ok(0));
+    let member = stack.socket();
+    let tcp_bound = tcp_socket(&stack.link);
+    assert_eq!(Socket::bind(&tcp_bound, any(7302)), Ok(0));
+    while stack.told().is_some() {}
+    swamp(&stack);
+
+    let a = stack.socket();
+    assert_eq!(Socket::bind(&a, any(7301)), Err(LxError::ENOBUFS));
+    assert_eq!(Socket::endpoint(&a).map(ip).map(|e| e.port), Some(0));
+    assert_eq!(a.autobind(), Err(LxError::ENOBUFS));
+    // This machine's alone: the stack is not told, so it is not refused.
+    let here = stack.socket();
+    let lo = Endpoint::Ip(at([127, 0, 0, 1], 7303));
+    assert_eq!(Socket::bind(&here, lo), Ok(0));
+
+    let s = tcp_socket(&stack.link);
+    let to = Endpoint::Ip(at(HOST, 80));
+    assert_eq!(
+        async_std::task::block_on(Socket::connect(&s, to.clone())),
+        Err(LxError::ENOBUFS)
+    );
+    assert_eq!(Socket::listen(&tcp_bound), Err(LxError::ENOBUFS));
+    assert!(!Socket::is_listening(&tcp_bound));
+    assert!(ServedIcmpSocket::new(stack.link.clone(), false).err() == Some(LxError::ENOBUFS));
+    // `IP_ADD_MEMBERSHIP`
+    let mreq = [239, 1, 2, 3, 0, 0, 0, 0];
+    assert_eq!(
+        Socket::setsockopt(&member, 0, 35, &mreq),
+        Err(LxError::ENOBUFS)
+    );
+    assert!(stack.link.groups().is_empty());
+
+    // A close goes all the same.
+    let (channel, _) = stack.link.current().unwrap();
+    let before = channel.peer_pending();
+    let closed = bound.sock;
+    drop(bound);
+    assert_eq!(channel.peer_pending(), before + 1);
+
+    // Once the stack has read them, all of it goes again.
+    let mut last = None;
+    while let Some(m) = stack.told() {
+        last = Some(m);
+    }
+    assert_eq!(last, Some(close_message(closed)));
+    assert_eq!(Socket::bind(&a, any(7301)), Ok(0));
+    assert_eq!(
+        stack.told(),
+        Some(bind_message(a.sock, 7301, Takes::Four, None))
+    );
+    assert_eq!(
+        async_std::task::block_on(Socket::connect(&s, to)),
+        Err(LxError::EINPROGRESS)
+    );
+    assert_eq!(Socket::listen(&tcp_bound), Ok(0));
+    assert!(ServedIcmpSocket::new(stack.link.clone(), false).is_ok());
+    assert_eq!(Socket::setsockopt(&member, 0, 35, &mreq), Ok(0));
+}
