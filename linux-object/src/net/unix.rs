@@ -41,6 +41,9 @@ struct PeerQueue {
     space: usize,
     /// The peer shut its receive side: a write answers `EPIPE` at once.
     read_closed: bool,
+    /// The room the asker needs: the size of the message a blocking
+    /// `sendmsg` waits to send (`UnixPollWait::need`), 0 for any room.
+    need: usize,
 }
 
 /// `unix_writable`: whether a write on this end would return without
@@ -52,10 +55,18 @@ struct PeerQueue {
 /// `write` on a full socket came back `EAGAIN` -- an errno only a
 /// non-blocking fd may see -- and `poll(POLLOUT)` said "go ahead" to a
 /// writer that could not.
+///
+/// For a message socket "room" is room for the message that is waiting,
+/// not for one byte: a `SOCK_SEQPACKET` or `SOCK_DGRAM` message goes in
+/// whole or not at all, so a queue with less space than it was still
+/// "writable", and a blocking `sendmsg` went round `EAGAIN` -> `POLLOUT`
+/// ready -> `EAGAIN` without ever sleeping.
 fn write_would_not_block(write_closed: bool, peer: Option<PeerQueue>) -> bool {
     match peer {
         None => true,
-        Some(peer) => write_closed || peer.read_closed || peer.space > 0,
+        Some(peer) => {
+            write_closed || peer.read_closed || (peer.space > 0 && peer.space >= peer.need)
+        }
     }
 }
 
@@ -210,6 +221,11 @@ struct UnixInner {
     /// target full: `POLLOUT` waits for that target's drain, which clears
     /// this, instead of answering at once and spinning `send_all`.
     waiting_room: bool,
+    /// A datagram sender that found its target full and could not be put
+    /// on its `room_waiters` (`ROOM_WAITERS_MAX`): no drain will wake it,
+    /// so it looks again at this time. Until then an unconnected sender is
+    /// not writable, and while it is set a `POLLOUT` wait ticks.
+    room_retry_at: Option<Duration>,
     /// For a datagram socket: the bound path of whoever sent each message
     /// in `buffer`, tagged with the offset of its first byte, as
     /// `pending_creds` is. `recvfrom` names the sender (`unix_copy_addr`
@@ -221,18 +237,41 @@ struct UnixInner {
     /// string under its own lock, as it always did, instead of locking the
     /// peer for its name.
     peer_name: String,
+    /// The smallest message (`SOCK_SEQPACKET`, `SOCK_DGRAM`) a writer is
+    /// waiting to fit into this end's queue, 0 if none: the drain that
+    /// makes that much room wakes the writers, which a drain that does not
+    /// start from a full queue would not. Only the wake is decided here;
+    /// each waiting send checks the room against its own size
+    /// (`UnixPollWait::need`) and records itself again if it still does
+    /// not fit. A single size shared by every writer for both used to lose
+    /// waiters: a smaller send that went in cleared it, and a bigger one
+    /// that did not overwrote it, so a drain that made room for the first
+    /// message woke nobody.
+    msg_room_need: usize,
 }
 
 /// How many datagram senders one full queue keeps a wake for. A sender left
-/// out polls again on its next `EAGAIN`, so the cap costs latency, not
-/// correctness.
+/// out has nobody to wake it and looks again every [`ROOM_RETRY`] instead
+/// (`room_retry_at`), so the cap costs latency, not correctness.
 const ROOM_WAITERS_MAX: usize = 64;
+
+/// How often a datagram sender left off a full target's `room_waiters`
+/// looks for room again.
+const ROOM_RETRY: Duration = Duration::from_millis(10);
 
 /// How many per-message credential records may pile up unclaimed before
 /// `write` starts retiring the ones whose bytes have already been read. Small
 /// on purpose: a socket with one writer only ever holds a single record, and a
 /// deep queue only happens when several processes alternate on one end.
 const PENDING_CREDS_SOFT_MAX: usize = 16;
+
+/// Record that a message of `need` bytes waits for room in `queue`,
+/// keeping the smallest such need (`UnixInner::msg_room_need`).
+fn note_room_need(queue: &mut UnixInner, need: usize) {
+    if queue.msg_room_need == 0 || need < queue.msg_room_need {
+        queue.msg_room_need = need;
+    }
+}
 
 impl UnixInner {
     /// Room left in this end's inbound queue.
@@ -245,6 +284,7 @@ impl UnixInner {
         PeerQueue {
             space: self.send_space(),
             read_closed: self.read_closed,
+            need: 0,
         }
     }
 
@@ -258,6 +298,18 @@ impl UnixInner {
         self.sock_type == SocketType::SOCK_DGRAM
     }
 
+    /// An unconnected datagram socket sends by address: writable unless
+    /// its last target was full, until that target drains (`waiting_room`)
+    /// or, for a sender it could not list, until its retry time.
+    fn may_send_by_address(&self) -> bool {
+        self.is_dgram()
+            && self.peer.is_none()
+            && !self.waiting_room
+            && self
+                .room_retry_at
+                .is_none_or(|t| kernel_hal::timer::timer_now() >= t)
+    }
+
     /// The other end is gone, which a read or a poll reports as EOF. An
     /// unconnected datagram socket has no other end to lose: it receives
     /// from whoever sends to its address, and waits like Linux's
@@ -267,6 +319,45 @@ impl UnixInner {
             return false;
         }
         self.peer_closed || self.peer.as_ref().is_none_or(|w| w.strong_count() == 0)
+    }
+
+    /// Take down `READABLE` and `CLOSED` when nothing backs them any more:
+    /// no bytes, no connection to accept, no shut read side and no lost
+    /// peer. The bus is latched and a subscription fires at once on a set
+    /// bit, so a stale bit turns every wait on it (a blocked `read`, a
+    /// `poll`) into a loop that never sleeps. They go stale when a datagram
+    /// socket forgets the peer whose `Drop` set them (`disconnect`, a new
+    /// `connect`), which resets `peer_closed` but not the bus.
+    fn clear_stale_readable(&mut self) {
+        if self.buffer.is_empty()
+            && self.accept_queue.is_empty()
+            && !self.read_closed
+            && !self.peer_gone()
+        {
+            self.eventbus.clear(Event::READABLE | Event::CLOSED);
+        }
+    }
+
+    /// Take the fd batches whose messages have been read into (see
+    /// `read_core`). Dropped by the caller with this lock released: the last
+    /// reference to a passed socket may be in there, and its `Drop` locks
+    /// its peer, which can be this very socket.
+    fn take_due_fds(&mut self) -> VecDeque<PendingFds> {
+        let read = self.total_read;
+        let due = self
+            .pending_fds
+            .iter()
+            .take_while(|(offset, _, _)| *offset < read)
+            .count();
+        if due == self.pending_fds.len() {
+            return core::mem::take(&mut self.pending_fds);
+        }
+        let mut out = VecDeque::new();
+        // No memory for the list: they go with the next read instead.
+        if out.try_reserve(due).is_ok() {
+            out.extend(self.pending_fds.drain(..due));
+        }
+        out
     }
 
     /// Whether `peer` points at `me`.
@@ -320,8 +411,10 @@ impl Default for UnixSocketState {
                 last_creds: None,
                 room_waiters: Vec::new(),
                 waiting_room: false,
+                room_retry_at: None,
                 dgram_sources: VecDeque::new(),
                 peer_name: String::new(),
+                msg_room_need: 0,
             })),
         }
     }
@@ -418,9 +511,13 @@ impl UnixSocketState {
         // when a Wayland client (alacritty) and the compositor (labwc) flooded
         // their socket bidirectionally. Mirrors `peer_pid`.
         let (own_peer, message, sock_type, connected, own_name) = {
-            let inner = self.inner.lock();
+            let mut inner = self.inner.lock();
             if inner.write_closed {
                 return Err(LxError::EPIPE);
+            }
+            // This is the look again that `room_retry_at` was waiting for.
+            if inner.room_retry_at.is_some() {
+                inner.room_retry_at = None;
             }
             let message = matches!(
                 inner.sock_type,
@@ -476,15 +573,24 @@ impl UnixSocketState {
         }
         // A full datagram target remembers us so that its drain can wake
         // us: nothing else points from it back at a sender by address.
-        let full = |pi: &mut UnixInner| {
-            if sock_type == SocketType::SOCK_DGRAM {
-                let me = Arc::downgrade(&self.inner);
-                if pi.room_waiters.len() < ROOM_WAITERS_MAX
-                    && !pi.room_waiters.iter().any(|w| w.ptr_eq(&me))
-                {
-                    pi.room_waiters.push(me);
+        // `false` when it could not: the list is at its cap.
+        let full = |pi: &mut UnixInner| -> bool {
+            if sock_type != SocketType::SOCK_DGRAM {
+                return true;
+            }
+            let me = Arc::downgrade(&self.inner);
+            if pi.room_waiters.iter().any(|w| w.ptr_eq(&me)) {
+                return true;
+            }
+            if pi.room_waiters.len() >= ROOM_WAITERS_MAX {
+                // Senders that went away hold places they will never use.
+                pi.room_waiters.retain(|w| w.strong_count() > 0);
+                if pi.room_waiters.len() >= ROOM_WAITERS_MAX {
+                    return false;
                 }
             }
+            pi.room_waiters.push(me);
+            true
         };
         // Bound the peer's inbound buffer so a peer that never reads cannot grow
         // it without limit and exhaust the fixed kernel heap (a local DoS). Write
@@ -492,11 +598,21 @@ impl UnixSocketState {
         // syscall layer already loops on short writes); return EAGAIN when the
         // buffer is completely full. This method is synchronous and never blocked
         // before, so no blocking behavior is lost.
+        // A message the queue could never hold is `EMSGSIZE` whatever the
+        // room now. Asked after the full-queue answer, as it was, it came
+        // back `EAGAIN` from a full queue and recorded a need for room no
+        // drain can make: the blocking sender slept for ever.
+        if message && data.len() > UNIX_STREAM_BUF_MAX {
+            return Err(LxError::EMSGSIZE);
+        }
         let space = pi.send_space();
         if space == 0 {
-            full(&mut pi);
+            if message {
+                note_room_need(&mut pi, data.len().max(1));
+            }
+            let listed = full(&mut pi);
             drop(pi);
-            self.wait_for_room(&peer, 1);
+            self.wait_for_room(&peer, 1, listed);
             return Err(LxError::EAGAIN);
         }
         // A message goes in whole or not at all: a short write would split
@@ -504,12 +620,10 @@ impl UnixSocketState {
         // too big for the room left now is `EAGAIN`, which `sendmsg` waits on
         // for a blocking caller.
         if message && data.len() > space {
-            if data.len() > UNIX_STREAM_BUF_MAX {
-                return Err(LxError::EMSGSIZE);
-            }
-            full(&mut pi);
+            note_room_need(&mut pi, data.len());
+            let listed = full(&mut pi);
             drop(pi);
-            self.wait_for_room(&peer, data.len());
+            self.wait_for_room(&peer, data.len(), listed);
             return Err(LxError::EAGAIN);
         }
         let n = data.len().min(space);
@@ -526,7 +640,7 @@ impl UnixSocketState {
         let n_offset = pi.total_written;
         // Tag the batch with the offset of the message's FIRST byte: the
         // peer receives the fds on the recvmsg that reads past it (see
-        // `recv_fds`), as Linux hands a passed fd over with the first data
+        // `read_core`), as Linux hands a passed fd over with the first data
         // byte. Taken here, under the lock the bytes go in under, so no other
         // sender's message can be appended at this offset in between.
         if let Some(inflight) = inflight {
@@ -581,7 +695,15 @@ impl UnixSocketState {
             let end = pi.total_written;
             pi.records.push_back(end);
         }
-        pi.eventbus.set(Event::READABLE);
+        // Only bytes make the peer readable. A zero-length send queues no
+        // record here (Linux would deliver an empty datagram; this queue
+        // has no way to hold one), so READABLE for it was a promise the
+        // read could not keep: the blocked reader found the buffer empty,
+        // parked on a bus that already said READABLE, woke at once, and
+        // went round that loop for ever without looking for a signal.
+        if n > 0 {
+            pi.eventbus.set(Event::READABLE);
+        }
         Ok(n)
     }
 
@@ -708,7 +830,15 @@ impl UnixSocketState {
     /// target's drain. Set, then checked against the target again, because
     /// the drain may have run between the failed send and the set, and its
     /// wake would then be lost under our late `true`.
-    fn wait_for_room(&self, target: &Arc<Mutex<UnixInner>>, need: usize) {
+    ///
+    /// A sender the target could not `listed` waits for no drain, which
+    /// would never wake it: it was left parked on a `WRITABLE` nobody
+    /// pulses. It looks again after [`ROOM_RETRY`] instead.
+    fn wait_for_room(&self, target: &Arc<Mutex<UnixInner>>, need: usize, listed: bool) {
+        if !listed {
+            self.inner.lock().room_retry_at = Some(kernel_hal::timer::deadline_after(ROOM_RETRY));
+            return;
+        }
         {
             let mut inner = self.inner.lock();
             if !inner.is_dgram() || inner.peer.is_some() {
@@ -731,6 +861,8 @@ impl UnixSocketState {
         inner.peer = Some(Arc::downgrade(&target.inner));
         inner.peer_closed = false;
         inner.connected = true;
+        // The old peer's `Drop` may have left READABLE|CLOSED on the bus.
+        inner.clear_stale_readable();
         Ok(())
     }
 
@@ -794,6 +926,173 @@ impl UnixSocketState {
     /// copies the listener's `sk_peer_cred` into the new socket).
     pub fn owner_pid(&self) -> i32 {
         self.inner.lock().owner_pid
+    }
+}
+
+impl UnixSocketState {
+    /// The read behind `Socket::read` and `recv_msg`. The fd batches whose
+    /// messages this read reaches are detached into `due` under the same
+    /// lock hold that consumes the bytes, so they belong to this call and
+    /// to no other: a second reader cannot take them, nor a later read
+    /// find them. The caller drops them (closing the files) with no lock
+    /// held, since a passed socket's `Drop` may lock this one.
+    async fn read_core(
+        &self,
+        data: &mut [u8],
+        due: &mut VecDeque<PendingFds>,
+    ) -> (LxResult<usize>, Endpoint) {
+        let mut until = Until::default();
+        loop {
+            let mut inner = self.inner.lock();
+            // Who sent a message is named where one is read; an EOF or an
+            // error names nobody (Linux leaves `msg_namelen` at 0 then).
+
+            // `unix_stream_read_generic`: `if (sk->sk_state != TCP_ESTABLISHED)
+            // return -EINVAL;` -- a socket that was never connected (or is a
+            // listener) has no stream to read from. Parking here instead, as
+            // this used to, was a hang: nothing can ever wake a reader on a
+            // socket with no peer to write to it. `connected` is set by every
+            // wiring path (`connect_pair`, `mark_connected`) and stays set
+            // after the peer goes away, so this only names the never-wired.
+            // A datagram socket is the exception: it receives from whoever
+            // sends to its address, connected or not.
+            if !inner.connected && !inner.is_dgram() {
+                return (Err(LxError::EINVAL), Endpoint::Unix(String::new()));
+            }
+
+            // Queued bytes come out before a receive-side shutdown is honoured:
+            // Linux only reports `RCV_SHUTDOWN` as EOF once the receive queue
+            // is empty (`unix_stream_read_generic` peeks the queue first). The
+            // old order answered `shutdown(SHUT_RD)` with 0 straight away and
+            // silently dropped whatever the peer had already sent.
+            if !inner.buffer.is_empty() {
+                // Records already read past are spent (a stream read before
+                // the type was known, say); drop them so the head is current.
+                while inner
+                    .records
+                    .front()
+                    .is_some_and(|end| *end <= inner.total_read)
+                {
+                    inner.records.pop_front();
+                }
+                let available = match inner.records.front() {
+                    Some(end) => (*end - inner.total_read).min(inner.buffer.len()),
+                    None => inner.buffer.len(),
+                };
+                let len = core::cmp::min(data.len(), available);
+                // Who sent this message, which `recvfrom` reports. A
+                // datagram's sender is in `dgram_sources`; a connected
+                // stream or seqpacket end's is its peer (`unix_copy_addr`).
+                let source = if inner.is_dgram() {
+                    let at = inner.total_read;
+                    while inner.dgram_sources.len() > 1 && inner.dgram_sources[1].0 <= at {
+                        inner.dgram_sources.pop_front();
+                    }
+                    let name = match inner.dgram_sources.front() {
+                        Some((offset, name)) if *offset <= at => name.clone(),
+                        _ => String::new(),
+                    };
+                    name
+                } else {
+                    inner.peer_name.clone()
+                };
+                // Bulk copy from the deque's two contiguous halves instead of a
+                // per-byte pop_front loop: every Wayland/D-Bus message crosses
+                // here, and the byte loop made each one O(n) branchy work under
+                // an IRQ-disabling lock.
+                let (front, back) = inner.buffer.as_slices();
+                if len <= front.len() {
+                    data[..len].copy_from_slice(&front[..len]);
+                } else {
+                    data[..front.len()].copy_from_slice(front);
+                    data[front.len()..len].copy_from_slice(&back[..len - front.len()]);
+                }
+                let was_full = inner.send_space() == 0;
+                inner.buffer.drain(..len);
+                inner.charges.release(len);
+                inner.total_read += len;
+                // The descriptors of every message this read reached:
+                // Linux hands `UNIXCB(skb).fp` to the read that consumes
+                // the skb (`unix_detach_fds`).
+                if inner
+                    .pending_fds
+                    .front()
+                    .is_some_and(|(offset, _, _)| *offset < inner.total_read)
+                {
+                    *due = inner.take_due_fds();
+                }
+                if inner.buffer.is_empty() {
+                    inner.eventbus.clear(Event::READABLE);
+                }
+                // A writer parks only once it has seen the queue full (its
+                // `write` got `EAGAIN`, `UnixPollWait` found no room), so a
+                // drain from full is the one that has anyone to wake. The
+                // wake goes to the *peer's* bus, after our lock is released.
+                // A message writer parks on less room than it needs instead,
+                // and is woken by the drain that makes that much.
+                let room_made =
+                    inner.msg_room_need != 0 && inner.send_space() >= inner.msg_room_need;
+                if room_made {
+                    inner.msg_room_need = 0;
+                }
+                let peer = if was_full || room_made {
+                    inner.live_peer()
+                } else {
+                    None
+                };
+                // A datagram that did not fit waits on any drain, full or
+                // not: it may have needed more room than was left.
+                let waiters = if inner.room_waiters.is_empty() {
+                    None
+                } else {
+                    Some(core::mem::take(&mut inner.room_waiters))
+                };
+                drop(inner);
+                if let Some(peer) = peer {
+                    pulse_writable(&mut peer.lock().eventbus);
+                }
+                if let Some(waiters) = waiters {
+                    wake_room_waiters(waiters);
+                }
+                return (Ok(len), Endpoint::Unix(source));
+            }
+
+            if inner.read_closed {
+                return (Ok(0), Endpoint::Unix(String::new()));
+            }
+
+            // EOF: peer gone
+            if inner.peer_gone() && inner.connected {
+                return (Ok(0), Endpoint::Unix(String::new()));
+            }
+
+            if inner.flags.contains(OpenFlags::NON_BLOCK) {
+                return (Err(LxError::EAGAIN), Endpoint::Unix(String::new()));
+            }
+            let until = until.of(&inner.patience.receive);
+            // Nothing to read and no EOF: a READABLE or CLOSED still on the
+            // bus is stale and would end the wait below at once, every time.
+            inner.clear_stale_readable();
+
+            drop(inner);
+            // Park on the eventbus until a peer write / shutdown / close flips
+            // READABLE (or CLOSED); the loop re-validates the condition after
+            // each wake. Event-driven, so a blocked reader resumes on the very
+            // write instead of on a retry timer.
+            if let Err(err) = (UnixEventWait {
+                inner: self.inner.clone(),
+                mask: Event::READABLE | Event::CLOSED,
+                sub_id: None,
+                timer: None,
+                signal: crate::sync::SignalWake::new(),
+                parked: false,
+                until,
+            })
+            .await
+            {
+                return (Err(err), Endpoint::Unix(self.inner.lock().path.clone()));
+            }
+        }
     }
 }
 
@@ -982,6 +1281,10 @@ struct UnixPollWait<'a> {
     until: Option<Duration>,
     /// What wakes the wait at `until`.
     timer: Option<kernel_hal::timer_waker::TimerWakerSlot>,
+    /// For `POLLOUT`: the room needed, the size of the message a blocking
+    /// `sendmsg` on a message socket waits to send (`wait_send_room`); 0
+    /// for any room, as `poll(2)` asks, which does not know the size.
+    need: usize,
 }
 
 impl Drop for UnixPollWait<'_> {
@@ -1006,12 +1309,10 @@ impl Future for UnixPollWait<'_> {
         // a lost wake (the pulse is a transition, not a latch); one that
         // lands after the park fires the waker, and one before it is seen by
         // the look.
-        let (ready, write_closed, peer) = {
+        let (ready, write_closed, peer, retry_at) = {
             let mut inner = this.sock.inner.lock();
             let peer_gone = inner.peer_gone();
-            // An unconnected datagram socket sends by address: writable
-            // unless its last target was full (`waiting_room`).
-            let free_dgram = inner.is_dgram() && inner.peer.is_none() && !inner.waiting_room;
+            let free_dgram = inner.may_send_by_address();
             let readable = !inner.buffer.is_empty()
                 || (inner.is_listening && !inner.accept_queue.is_empty())
                 || inner.read_closed
@@ -1026,6 +1327,11 @@ impl Future for UnixPollWait<'_> {
                     inner.eventbus.unsubscribe(id);
                 }
             } else {
+                // Not readable: a READABLE/CLOSED left on the bus is stale,
+                // and the subscription below would fire on it at once.
+                if !readable {
+                    inner.clear_stale_readable();
+                }
                 // Not `sub_id.is_none()`: one-shot callback; see `EventBusFuture`.
                 // Without this a drained peer leaves poll/epoll Pending forever.
                 let live = this
@@ -1057,20 +1363,57 @@ impl Future for UnixPollWait<'_> {
             } else {
                 None
             };
-            (ready, inner.write_closed, peer)
+            let retry_at = if want_write {
+                inner.room_retry_at
+            } else {
+                None
+            };
+            (ready, inner.write_closed, peer, retry_at)
         };
-        // POLLOUT with a live peer: ready once a write would not block.
+        // POLLOUT with a live peer: ready once a write would not block. A
+        // message that does not fit yet records itself on the peer, under
+        // the lock its drain takes, after our waker was parked: the drain
+        // that makes the room wakes us.
+        let need = this.need;
         let ready = ready
             || peer.is_some_and(|peer| {
-                let queue = peer.lock().as_peer_queue();
-                write_would_not_block(write_closed, Some(queue))
+                let mut pi = peer.lock();
+                let queue = PeerQueue {
+                    need,
+                    ..pi.as_peer_queue()
+                };
+                let fits = write_would_not_block(write_closed, Some(queue));
+                if !fits && need > queue.space {
+                    note_room_need(&mut pi, need);
+                }
+                fits
             });
         if !ready {
-            let Some(until) = this.until else {
-                return Poll::Pending;
+            let now = kernel_hal::timer::timer_now();
+            // A datagram sender its full target could not list has no drain
+            // to wake it: it looks again on a tick. Moved on under the lock
+            // once it has passed, so that every poll in between arms the
+            // same deadline rather than a new timer each.
+            let tick = retry_at.map(|t| {
+                if t > now {
+                    return t;
+                }
+                let next = kernel_hal::timer::deadline_after(ROOM_RETRY);
+                let mut inner = this.sock.inner.lock();
+                if inner.room_retry_at.is_some() {
+                    inner.room_retry_at = Some(next);
+                }
+                next
+            });
+            let deadline = match (this.until, tick) {
+                (Some(until), Some(tick)) => until.min(tick),
+                (until, tick) => match until.or(tick) {
+                    Some(deadline) => deadline,
+                    None => return Poll::Pending,
+                },
             };
-            if kernel_hal::timer::timer_now() < until {
-                if !kernel_hal::timer_waker::ensure_timer_waker(&mut this.timer, until, cx) {
+            if this.until.is_none_or(|until| now < until) {
+                if !kernel_hal::timer_waker::ensure_timer_waker(&mut this.timer, deadline, cx) {
                     cx.waker().wake_by_ref();
                 }
                 return Poll::Pending;
@@ -1102,134 +1445,35 @@ impl Socket for UnixSocketState {
     // read — dequeue bytes from our inbound buffer
     // -----------------------------------------------------------------------
     async fn read(&self, data: &mut [u8]) -> (LxResult<usize>, Endpoint) {
-        let mut until = Until::default();
-        loop {
-            let mut inner = self.inner.lock();
-            // Who sent a message is named where one is read; an EOF or an
-            // error names nobody (Linux leaves `msg_namelen` at 0 then).
+        let mut due = VecDeque::new();
+        let read = self.read_core(data, &mut due).await;
+        // Nobody collects them here: closed now, as `scm_destroy` closes
+        // what a read without a control buffer detached.
+        drop(due);
+        read
+    }
 
-            // `unix_stream_read_generic`: `if (sk->sk_state != TCP_ESTABLISHED)
-            // return -EINVAL;` -- a socket that was never connected (or is a
-            // listener) has no stream to read from. Parking here instead, as
-            // this used to, was a hang: nothing can ever wake a reader on a
-            // socket with no peer to write to it. `connected` is set by every
-            // wiring path (`connect_pair`, `mark_connected`) and stays set
-            // after the peer goes away, so this only names the never-wired.
-            // A datagram socket is the exception: it receives from whoever
-            // sends to its address, connected or not.
-            if !inner.connected && !inner.is_dgram() {
-                return (Err(LxError::EINVAL), Endpoint::Unix(String::new()));
-            }
-
-            // Queued bytes come out before a receive-side shutdown is honoured:
-            // Linux only reports `RCV_SHUTDOWN` as EOF once the receive queue
-            // is empty (`unix_stream_read_generic` peeks the queue first). The
-            // old order answered `shutdown(SHUT_RD)` with 0 straight away and
-            // silently dropped whatever the peer had already sent.
-            if !inner.buffer.is_empty() {
-                // Records already read past are spent (a stream read before
-                // the type was known, say); drop them so the head is current.
-                while inner
-                    .records
-                    .front()
-                    .is_some_and(|end| *end <= inner.total_read)
-                {
-                    inner.records.pop_front();
-                }
-                let available = match inner.records.front() {
-                    Some(end) => (*end - inner.total_read).min(inner.buffer.len()),
-                    None => inner.buffer.len(),
-                };
-                let len = core::cmp::min(data.len(), available);
-                // Who sent this message, which `recvfrom` reports. A
-                // datagram's sender is in `dgram_sources`; a connected
-                // stream or seqpacket end's is its peer (`unix_copy_addr`).
-                let source = if inner.is_dgram() {
-                    let at = inner.total_read;
-                    while inner.dgram_sources.len() > 1 && inner.dgram_sources[1].0 <= at {
-                        inner.dgram_sources.pop_front();
-                    }
-                    let name = match inner.dgram_sources.front() {
-                        Some((offset, name)) if *offset <= at => name.clone(),
-                        _ => String::new(),
-                    };
-                    name
-                } else {
-                    inner.peer_name.clone()
-                };
-                // Bulk copy from the deque's two contiguous halves instead of a
-                // per-byte pop_front loop: every Wayland/D-Bus message crosses
-                // here, and the byte loop made each one O(n) branchy work under
-                // an IRQ-disabling lock.
-                let (front, back) = inner.buffer.as_slices();
-                if len <= front.len() {
-                    data[..len].copy_from_slice(&front[..len]);
-                } else {
-                    data[..front.len()].copy_from_slice(front);
-                    data[front.len()..len].copy_from_slice(&back[..len - front.len()]);
-                }
-                let was_full = inner.send_space() == 0;
-                inner.buffer.drain(..len);
-                inner.charges.release(len);
-                inner.total_read += len;
-                if inner.buffer.is_empty() {
-                    inner.eventbus.clear(Event::READABLE);
-                }
-                // A writer parks only once it has seen the queue full (its
-                // `write` got `EAGAIN`, `UnixPollWait` found no room), so a
-                // drain from full is the one that has anyone to wake. The
-                // wake goes to the *peer's* bus, after our lock is released.
-                let peer = if was_full { inner.live_peer() } else { None };
-                // A datagram that did not fit waits on any drain, full or
-                // not: it may have needed more room than was left.
-                let waiters = if inner.room_waiters.is_empty() {
-                    None
-                } else {
-                    Some(core::mem::take(&mut inner.room_waiters))
-                };
-                drop(inner);
-                if let Some(peer) = peer {
-                    pulse_writable(&mut peer.lock().eventbus);
-                }
-                if let Some(waiters) = waiters {
-                    wake_room_waiters(waiters);
-                }
-                return (Ok(len), Endpoint::Unix(source));
-            }
-
-            if inner.read_closed {
-                return (Ok(0), Endpoint::Unix(String::new()));
-            }
-
-            // EOF: peer gone
-            if inner.peer_gone() && inner.connected {
-                return (Ok(0), Endpoint::Unix(String::new()));
-            }
-
-            if inner.flags.contains(OpenFlags::NON_BLOCK) {
-                return (Err(LxError::EAGAIN), Endpoint::Unix(String::new()));
-            }
-            let until = until.of(&inner.patience.receive);
-
-            drop(inner);
-            // Park on the eventbus until a peer write / shutdown / close flips
-            // READABLE (or CLOSED); the loop re-validates the condition after
-            // each wake. Event-driven, so a blocked reader resumes on the very
-            // write instead of on a retry timer.
-            if let Err(err) = (UnixEventWait {
-                inner: self.inner.clone(),
-                mask: Event::READABLE | Event::CLOSED,
-                sub_id: None,
-                timer: None,
-                signal: crate::sync::SignalWake::new(),
-                parked: false,
-                until,
-            })
-            .await
-            {
-                return (Err(err), Endpoint::Unix(self.inner.lock().path.clone()));
+    /// `recvmsg`: the bytes and, detached under the same lock hold, the
+    /// descriptors that came with them. `peek` is a read here, as it is for
+    /// `read` (the trait's default `peek`).
+    async fn recv_msg(
+        &self,
+        data: &mut [u8],
+        _peek: bool,
+    ) -> (LxResult<usize>, Endpoint, Vec<Arc<dyn FileLike>>) {
+        let mut due = VecDeque::new();
+        let (read, from) = self.read_core(data, &mut due).await;
+        let mut fds: Vec<Arc<dyn FileLike>> = Vec::new();
+        // Each batch's `InFlight` goes here, handing the charge back to
+        // its sender as the descriptors become the receiver's.
+        for (_, batch, _inflight) in due {
+            if fds.is_empty() {
+                fds = batch;
+            } else {
+                fds.extend(batch);
             }
         }
+        (read, from, fds)
     }
 
     // -----------------------------------------------------------------------
@@ -1267,6 +1511,36 @@ impl Socket for UnixSocketState {
         self.write_inner(data, to, fds)
     }
 
+    /// `POLLOUT` with the size of the message in it: a `SOCK_SEQPACKET` or
+    /// `SOCK_DGRAM` message goes in whole, so one byte of room is not room
+    /// for it, and a wait that took it for room went round `EAGAIN` ->
+    /// ready -> `EAGAIN` without sleeping. A stream takes what fits.
+    async fn wait_send_room(&self, need: usize) -> Option<LxResult<()>> {
+        let (until, need) = {
+            let inner = self.inner.lock();
+            let message = matches!(
+                inner.sock_type,
+                SocketType::SOCK_SEQPACKET | SocketType::SOCK_DGRAM
+            );
+            (
+                crate::net::sockopt_deadline(&inner.patience.send),
+                if message { need } else { 0 },
+            )
+        };
+        Some(
+            UnixPollWait {
+                sock: self,
+                events: PollEvents::OUT,
+                sub_id: None,
+                until,
+                timer: None,
+                need,
+            }
+            .await
+            .map(|_| ()),
+        )
+    }
+
     // -----------------------------------------------------------------------
     // connect — look up the server, enqueue ourselves, wire both ends
     // -----------------------------------------------------------------------
@@ -1302,6 +1576,8 @@ impl Socket for UnixSocketState {
         inner.peer = None;
         inner.peer_closed = false;
         inner.connected = false;
+        // As in `connect_dgram`: the EOF the old peer announced is gone.
+        inner.clear_stale_readable();
         Ok(0)
     }
 
@@ -1549,53 +1825,6 @@ impl Socket for UnixSocketState {
         Ok(0)
     }
 
-    fn recv_fds(&self, max: usize) -> Vec<Arc<dyn FileLike>> {
-        let mut inner = self.inner.lock();
-        let mut out: Vec<Arc<dyn FileLike>> = Vec::new();
-        // Deliver an fd batch once the reader has consumed at least the first
-        // byte of the message it was attached to (`offset` is that first byte's
-        // index, so the gate is strict `<`). This hands the fd to the same
-        // recvmsg that returns the message's leading bytes, as Linux does.
-        //
-        // A batch larger than the caller's fd budget used to be refused whole,
-        // and it sits at the HEAD of the queue: the fds never came out, and
-        // neither did any batch behind them — fd passing on that socket was
-        // over for good. A caller sizes its control buffer for the fds it
-        // expects, so one message carrying more than that wedged the
-        // connection. Now the budget takes what fits and the rest stays at the
-        // head, keeping its offset, for the next call.
-        //
-        // (Linux instead drops the leftovers and sets `MSG_CTRUNC`. Holding
-        // them is the more conservative divergence: nothing is lost, and a
-        // caller that asks again gets the rest.)
-        loop {
-            let room = max - out.len();
-            if room == 0 {
-                break;
-            }
-            let ready = match inner.pending_fds.front() {
-                Some((offset, _, _)) => *offset < inner.total_read,
-                None => false,
-            };
-            if !ready {
-                break;
-            }
-            let (offset, mut batch, mut inflight) = inner.pending_fds.pop_front().unwrap();
-            if batch.len() <= room {
-                // Received whole: `inflight` goes with this iteration and
-                // gives the batch back to its sender.
-                out.extend(batch);
-            } else {
-                let rest = batch.split_off(room);
-                inflight.received(batch.len());
-                out.extend(batch);
-                inner.pending_fds.push_front((offset, rest, inflight));
-                break;
-            }
-        }
-        out
-    }
-
     fn recv_creds(&self) -> Option<[u8; 12]> {
         let mut inner = self.inner.lock();
         // Every record whose message has been consumed (`offset` is its first
@@ -1631,7 +1860,7 @@ impl Socket for UnixSocketState {
                 || (inner.is_listening && !inner.accept_queue.is_empty())
                 || inner.peer_closed
                 || inner.read_closed;
-            let free_dgram = inner.is_dgram() && inner.peer.is_none() && !inner.waiting_room;
+            let free_dgram = inner.may_send_by_address();
             (readable, inner.write_closed, inner.live_peer(), free_dgram)
         };
         // POLLOUT is "a write would not block": a live peer with room, or one
@@ -1764,6 +1993,7 @@ impl FileLike for UnixSocketState {
             sub_id: None,
             until,
             timer: None,
+            need: 0,
         }
         .await
     }
@@ -2217,6 +2447,7 @@ mod tests {
             sub_id: None,
             until: None,
             timer: None,
+            need: 0,
         };
         match Pin::new(&mut fut).poll(&mut cx) {
             Poll::Pending => {}
@@ -2252,6 +2483,7 @@ mod tests {
             sub_id: None,
             until: None,
             timer: None,
+            need: 0,
         };
         match Pin::new(&mut fut_out).poll(&mut cx) {
             Poll::Ready(Ok(status)) => {
@@ -2290,6 +2522,7 @@ mod tests {
             sub_id: None,
             until: None,
             timer: None,
+            need: 0,
         };
         match Pin::new(&mut fut).poll(&mut cx) {
             Poll::Pending => {}
@@ -2409,10 +2642,18 @@ mod fd_passing_tests {
         assert!(fds.is_empty());
     }
 
-    /// Read `n` bytes on `at`.
+    /// Read `n` bytes on `at` with `read`, which takes no descriptors.
     async fn recv_bytes(at: &Arc<UnixSocketState>, n: usize) -> usize {
         let mut buf = vec![0u8; n];
         Socket::read(&**at, &mut buf).await.0.expect("read")
+    }
+
+    /// `recvmsg` of `n` bytes on `at`: how many came, and the descriptors
+    /// that came with them.
+    async fn recv_msg(at: &Arc<UnixSocketState>, n: usize) -> (usize, Vec<Arc<dyn FileLike>>) {
+        let mut buf = vec![0u8; n];
+        let (got, _, fds) = Socket::recv_msg(&**at, &mut buf, false).await;
+        (got.expect("recvmsg"), fds)
     }
 
     #[async_std::test]
@@ -2420,71 +2661,63 @@ mod fd_passing_tests {
         let (a, b) = pair();
         let f = a_file();
         send_with(&a, vec![f.clone()], b"hola");
-        // Before the receiver has read a byte of that message, the descriptor
-        // is not hers yet: Linux delivers it with the recvmsg that returns the
-        // message's first data byte.
-        assert!(Socket::recv_fds(&*b, 8).is_empty());
-        assert_eq!(recv_bytes(&b, 4).await, 4);
-        let got = Socket::recv_fds(&*b, 8);
-        assert_eq!(got.len(), 1);
+        assert_eq!(b.inner.lock().pending_fds.len(), 1, "queued with the bytes");
+        let (n, got) = recv_msg(&b, 4).await;
+        assert_eq!((n, got.len()), (4, 1));
         assert!(same(&got[0], &f));
+        assert!(b.inner.lock().pending_fds.is_empty());
     }
 
     #[async_std::test]
-    async fn a_batch_bigger_than_the_receivers_buffer_no_longer_wedges_the_socket() {
-        // This is the bug. With a control buffer sized for one descriptor, the
-        // three-descriptor batch used to come back empty every single time,
-        // for ever, and block everything queued behind it.
+    async fn a_batch_comes_out_whole_and_in_order() {
+        // However many the receiver has room for: what it cannot install is
+        // its to drop (`scm_detach_fds`, `MSG_CTRUNC`), not the next read's.
         let (a, b) = pair();
         let f: Vec<Arc<dyn FileLike>> = (0..3).map(|_| a_file()).collect();
         send_with(&a, f.clone(), b"hola");
-        assert_eq!(recv_bytes(&b, 4).await, 4);
-
-        let mut got: Vec<Arc<dyn FileLike>> = Vec::new();
-        for _ in 0..3 {
-            let round = Socket::recv_fds(&*b, 1);
-            assert_eq!(round.len(), 1, "one descriptor per call, and never zero");
-            got.extend(round);
-        }
-        assert!(Socket::recv_fds(&*b, 1).is_empty());
+        let (_, got) = recv_msg(&b, 4).await;
+        assert_eq!(got.len(), 3);
         for (want, have) in f.iter().zip(got.iter()) {
-            assert!(same(want, have), "and in the order they were sent");
+            assert!(same(want, have), "in the order they were sent");
         }
     }
 
     #[async_std::test]
-    async fn what_does_not_fit_stays_at_the_head_and_does_not_block_the_rest() {
+    async fn one_read_over_two_messages_takes_both_batches() {
         let (a, b) = pair();
         let first: Vec<Arc<dyn FileLike>> = (0..3).map(|_| a_file()).collect();
         let second = a_file();
         send_with(&a, first.clone(), b"uno");
         send_with(&a, vec![second.clone()], b"dos");
-        assert_eq!(recv_bytes(&b, 6).await, 6);
-
-        // Room for two: two of the first batch come out, the third stays put,
-        // and the later batch stays behind it rather than jumping the queue.
-        let got = Socket::recv_fds(&*b, 2);
-        assert_eq!(got.len(), 2);
-        assert!(same(&got[0], &first[0]) && same(&got[1], &first[1]));
-
-        let rest = Socket::recv_fds(&*b, 8);
-        assert_eq!(rest.len(), 2);
-        assert!(same(&rest[0], &first[2]));
-        assert!(same(&rest[1], &second));
+        let (n, got) = recv_msg(&b, 6).await;
+        assert_eq!((n, got.len()), (6, 4));
+        assert!(same(&got[0], &first[0]) && same(&got[2], &first[2]));
+        assert!(same(&got[3], &second));
     }
 
+    /// A read that does not collect the descriptors of the message it
+    /// reads into (a plain `read`, a `recvmsg` with no control buffer) is
+    /// the end of them, as `scm_destroy` is on Linux, and at once: they
+    /// used to wait at the head of the queue until the next read, holding
+    /// the passed file open and the sender's in-flight count up -- for
+    /// good, when the message read was the last one.
     #[async_std::test]
-    async fn a_receiver_with_no_room_takes_nothing_and_loses_nothing() {
-        // A recvmsg with no control buffer at all asks for zero descriptors.
-        // They must still be there for the call that does ask.
+    async fn descriptors_a_plain_read_reaches_are_closed_by_that_read() {
         let (a, b) = pair();
-        let f = a_file();
-        send_with(&a, vec![f.clone()], b"hola");
+        let one = a_file();
+        let two = a_file();
+        send_with(&a, vec![one.clone()], b"aaaa");
+        send_with(&a, vec![two.clone()], b"bbbb");
         assert_eq!(recv_bytes(&b, 4).await, 4);
-        assert!(Socket::recv_fds(&*b, 0).is_empty());
-        let got = Socket::recv_fds(&*b, 4);
-        assert_eq!(got.len(), 1);
-        assert!(same(&got[0], &f));
+        assert_eq!(Arc::strong_count(&one), 1, "closed by the read itself");
+        assert_eq!(
+            b.inner.lock().pending_fds.len(),
+            1,
+            "the next message's stay"
+        );
+        let (_, got) = recv_msg(&b, 4).await;
+        assert_eq!(got.len(), 1, "only the message just read brings its fds");
+        assert!(same(&got[0], &two));
     }
 
     #[async_std::test]
@@ -2498,13 +2731,11 @@ mod fd_passing_tests {
         send_with(&a, vec![one.clone()], b"aaaa");
         send_with(&a, vec![two.clone()], b"bbbb");
 
-        assert_eq!(recv_bytes(&b, 4).await, 4);
-        let got = Socket::recv_fds(&*b, 8);
+        let (_, got) = recv_msg(&b, 4).await;
         assert_eq!(got.len(), 1);
         assert!(same(&got[0], &one));
 
-        assert_eq!(recv_bytes(&b, 4).await, 4);
-        let got = Socket::recv_fds(&*b, 8);
+        let (_, got) = recv_msg(&b, 4).await;
         assert_eq!(got.len(), 1);
         assert!(same(&got[0], &two));
     }
@@ -2515,9 +2746,8 @@ mod fd_passing_tests {
         send_with(&a, vec![a_file()], b"aaaa");
         send_with(&a, vec![a_file()], b"bbbb");
         // Only the first message has been read, so only its descriptor is due.
-        assert_eq!(recv_bytes(&b, 4).await, 4);
-        assert_eq!(Socket::recv_fds(&*b, 8).len(), 1);
-        assert!(Socket::recv_fds(&*b, 8).is_empty());
+        assert_eq!(recv_msg(&b, 4).await.1.len(), 1);
+        assert_eq!(b.inner.lock().pending_fds.len(), 1);
     }
 
     #[test]
@@ -2533,10 +2763,12 @@ mod fd_passing_tests {
         assert_eq!(fds.len(), 1, "still the caller's");
     }
 
-    #[test]
-    fn a_socket_with_nothing_queued_hands_back_nothing() {
-        let (_a, b) = pair();
-        assert!(Socket::recv_fds(&*b, 8).is_empty());
+    #[async_std::test]
+    async fn a_message_without_descriptors_hands_back_none() {
+        let (a, b) = pair();
+        send_with(&a, Vec::new(), b"hola");
+        let (n, got) = recv_msg(&b, 4).await;
+        assert_eq!((n, got.len()), (4, 0));
     }
 }
 
@@ -2598,12 +2830,22 @@ mod write_room_tests {
         sock: &'a UnixSocketState,
         waker: &Waker,
     ) -> (Poll<LxResult<PollStatus>>, UnixPollWait<'a>) {
+        wait_room(sock, 0, waker)
+    }
+
+    /// A blocking `sendmsg` of a `need`-byte message waiting for room.
+    fn wait_room<'a>(
+        sock: &'a UnixSocketState,
+        need: usize,
+        waker: &Waker,
+    ) -> (Poll<LxResult<PollStatus>>, UnixPollWait<'a>) {
         let mut fut = UnixPollWait {
             sock,
             events: PollEvents::OUT,
             sub_id: None,
             until: None,
             timer: None,
+            need,
         };
         let mut cx = Context::from_waker(waker);
         let polled = Pin::new(&mut fut).poll(&mut cx);
@@ -2617,10 +2859,12 @@ mod write_room_tests {
         let room = PeerQueue {
             space: 1,
             read_closed: false,
+            need: 0,
         };
         let full = PeerQueue {
             space: 0,
             read_closed: false,
+            need: 0,
         };
         assert!(write_would_not_block(false, Some(room)));
         assert!(!write_would_not_block(false, Some(full)));
@@ -2632,8 +2876,126 @@ mod write_room_tests {
             Some(PeerQueue {
                 space: 0,
                 read_closed: true,
+                need: 0,
             })
         ));
+        // A message waiting for 20 bytes is not helped by 10.
+        let short = PeerQueue {
+            space: 10,
+            read_closed: false,
+            need: 20,
+        };
+        assert!(!write_would_not_block(false, Some(short)));
+        assert!(write_would_not_block(
+            false,
+            Some(PeerQueue { space: 20, ..short })
+        ));
+    }
+
+    /// A `SOCK_SEQPACKET` message bigger than the room left is `EAGAIN`,
+    /// and the blocking `sendmsg` waited on `POLLOUT`, which calls any room
+    /// at all writable: it went `EAGAIN`, poll ready, `EAGAIN` for ever
+    /// without sleeping. Now it waits for room for its message, and the
+    /// drain that makes it -- which does not start from full -- wakes it.
+    #[test]
+    fn a_message_bigger_than_the_room_left_parks_until_it_fits() {
+        let (a, b) = seqpacket_pair();
+        Socket::write(&*a, &[1u8; 16], None).unwrap();
+        Socket::write(&*a, &vec![2u8; UNIX_STREAM_BUF_MAX - 16 - 10], None).unwrap();
+        assert_eq!(Socket::write(&*a, &[3u8; 20], None), Err(LxError::EAGAIN));
+        let (wakes, waker) = counting_waker();
+        let (polled, fut) = wait_room(&a, 20, &waker);
+        assert!(
+            polled.is_pending(),
+            "ten bytes of room is no room for twenty"
+        );
+        let mut buf = [0u8; 16];
+        assert_eq!(read_now(&b, &mut buf), 16);
+        assert_eq!(
+            wakes.0.load(Ordering::SeqCst),
+            1,
+            "the drain that makes room for the message wakes its sender"
+        );
+        let mut fut = fut;
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(
+            Pin::new(&mut fut).poll(&mut cx),
+            Poll::Ready(Ok(PollStatus { write: true, .. }))
+        ));
+        assert_eq!(Socket::write(&*a, &[3u8; 20], None), Ok(20));
+    }
+
+    fn seqpacket_pair() -> (Arc<UnixSocketState>, Arc<UnixSocketState>) {
+        let (a, b) = pair();
+        a.set_socket_type(SocketType::SOCK_SEQPACKET);
+        b.set_socket_type(SocketType::SOCK_SEQPACKET);
+        (a, b)
+    }
+
+    /// Two writers on one end, and one need for room they used to share:
+    /// a smaller send that went in cleared it, and a bigger one that did
+    /// not overwrote it. Either way the drain that made room for the first
+    /// writer's message woke nobody, and that writer slept for ever.
+    #[test]
+    fn a_writer_waiting_for_room_is_not_forgotten_for_another_writer() {
+        for other_fits in [true, false] {
+            let (a, b) = seqpacket_pair();
+            Socket::write(&*a, &[1u8; 16], None).unwrap();
+            Socket::write(&*a, &vec![2u8; UNIX_STREAM_BUF_MAX - 16 - 15], None).unwrap();
+            // Fifteen bytes of room. The first writer's twenty do not fit.
+            assert_eq!(Socket::write(&*a, &[3u8; 20], None), Err(LxError::EAGAIN));
+            let (wakes, waker) = counting_waker();
+            let (polled, fut) = wait_room(&a, 20, &waker);
+            assert!(polled.is_pending());
+            if other_fits {
+                // Another thread's five bytes go in: ten bytes of room.
+                assert_eq!(Socket::write(&*a, &[4u8; 5], None), Ok(5));
+            } else {
+                // Another thread's message is far too big for now.
+                assert_eq!(
+                    Socket::write(&*a, &vec![4u8; 1 << 20], None),
+                    Err(LxError::EAGAIN)
+                );
+            }
+            // Room for twenty, not for a megabyte.
+            let mut buf = [0u8; 16];
+            assert_eq!(read_now(&b, &mut buf), 16);
+            assert_eq!(
+                wakes.0.load(Ordering::SeqCst),
+                1,
+                "other_fits={}: the first writer was not woken",
+                other_fits
+            );
+            let mut fut = fut;
+            let mut cx = Context::from_waker(&waker);
+            assert!(Pin::new(&mut fut).poll(&mut cx).is_ready());
+            assert_eq!(Socket::write(&*a, &[3u8; 20], None), Ok(20));
+        }
+    }
+
+    /// The big writer woken with the small one checks its own size, does
+    /// not fit, and is woken again by the drain that makes its room.
+    #[test]
+    fn a_writer_woken_for_another_writer_s_room_waits_again_for_its_own() {
+        let (a, b) = seqpacket_pair();
+        Socket::write(&*a, &[1u8; 16], None).unwrap();
+        Socket::write(&*a, &vec![2u8; UNIX_STREAM_BUF_MAX - 16 - 15], None).unwrap();
+        let (big_wakes, big_waker) = counting_waker();
+        let (polled, big) = wait_room(&a, 1 << 20, &big_waker);
+        assert!(polled.is_pending());
+        let (_small_wakes, small_waker) = counting_waker();
+        let (polled, _small) = wait_room(&a, 20, &small_waker);
+        assert!(polled.is_pending());
+        let mut buf = [0u8; 16];
+        assert_eq!(read_now(&b, &mut buf), 16);
+        let mut big = big;
+        let mut cx = Context::from_waker(&big_waker);
+        assert!(Pin::new(&mut big).poll(&mut cx).is_pending(), "31 bytes");
+        let woken = big_wakes.0.load(Ordering::SeqCst);
+        let mut rest = vec![0u8; UNIX_STREAM_BUF_MAX];
+        assert!(read_now(&b, &mut rest) > 0);
+        assert!(big_wakes.0.load(Ordering::SeqCst) > woken);
+        assert!(Pin::new(&mut big).poll(&mut cx).is_ready());
     }
 
     #[test]
@@ -3127,6 +3489,24 @@ mod record_tests {
             Err(LxError::EMSGSIZE)
         );
     }
+
+    /// Too big ever is `EMSGSIZE` on a full queue too. It used to be
+    /// `EAGAIN` there, with a need for more room than the queue has, so a
+    /// blocking `sendmsg` waited for a drain that could never make it.
+    #[test]
+    fn a_message_too_big_ever_is_emsgsize_on_a_full_queue_too() {
+        for ty in [SocketType::SOCK_SEQPACKET, SocketType::SOCK_DGRAM] {
+            let (a, b) = pair(ty);
+            Socket::write(&*a, &vec![0u8; UNIX_STREAM_BUF_MAX], None).unwrap();
+            assert_eq!(
+                Socket::write(&*a, &vec![0u8; UNIX_STREAM_BUF_MAX + 1], None),
+                Err(LxError::EMSGSIZE),
+                "{:?}",
+                ty
+            );
+            assert_eq!(b.inner.lock().msg_room_need, 0, "no need recorded");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3240,6 +3620,81 @@ mod signal_wake_tests {
         assert!(test_interrupt::parked_wait().is_some());
         drop(wait);
         assert_eq!(test_interrupt::parked_wait(), None);
+    }
+
+    /// A zero-length send queues no byte, so it must not say READABLE: a
+    /// blocked reader woke on it, found nothing, parked on a bus still
+    /// saying READABLE and went round for ever, deaf to signals.
+    #[test]
+    fn a_zero_length_send_leaves_a_blocked_reader_parked() {
+        let _restore = Restore;
+        test_interrupt::clear();
+        for ty in [
+            SocketType::SOCK_STREAM,
+            SocketType::SOCK_SEQPACKET,
+            SocketType::SOCK_DGRAM,
+        ] {
+            let (a, b) = (UnixSocketState::new(), UnixSocketState::new());
+            a.set_socket_type(ty);
+            b.set_socket_type(ty);
+            UnixSocketState::connect_pair(&a, &b);
+            assert_eq!(Socket::write(&*a, b"", None), Ok(0));
+            let (_count, waker) = counting_waker();
+            let mut cx = Context::from_waker(&waker);
+            let mut wait = read_wait(&b);
+            assert!(
+                matches!(Pin::new(&mut wait).poll(&mut cx), Poll::Pending),
+                "{:?}: an empty send woke the reader",
+                ty
+            );
+            let mut poll_in = UnixPollWait {
+                sock: &b,
+                events: PollEvents::IN,
+                sub_id: None,
+                until: None,
+                timer: None,
+                need: 0,
+            };
+            assert!(Pin::new(&mut poll_in).poll(&mut cx).is_pending());
+        }
+    }
+
+    /// The `READABLE | CLOSED` an old datagram peer's `Drop` left behind
+    /// goes with that peer when the socket disconnects or connects
+    /// elsewhere; it used to stay, and every read after spun on it.
+    #[test]
+    fn forgetting_a_datagram_peer_forgets_its_eof() {
+        let _restore = Restore;
+        test_interrupt::clear();
+        let bound = |path: &str| {
+            let s = UnixSocketState::new();
+            s.set_socket_type(SocketType::SOCK_DGRAM);
+            Socket::bind(&*s, Endpoint::Unix(path.into())).unwrap();
+            UnixSocketState::register(path.into(), s.clone()).unwrap();
+            s
+        };
+        let (_count, waker) = counting_waker();
+        let mut cx = Context::from_waker(&waker);
+        for reconnect in [false, true] {
+            let name = |x: &str| alloc::format!("/run/stale-{}{}", x, reconnect as u8);
+            let (a, b, c) = (bound(&name("a")), bound(&name("b")), bound(&name("c")));
+            a.connect_dgram(&b.bound_path()).unwrap();
+            b.connect_dgram(&a.bound_path()).unwrap();
+            drop(a);
+            assert!(b.inner.lock().eventbus.events().contains(Event::CLOSED));
+            if reconnect {
+                b.connect_dgram(&c.bound_path()).unwrap();
+            } else {
+                Socket::disconnect(&*b).unwrap();
+            }
+            let mut wait = read_wait(&b);
+            assert!(
+                matches!(Pin::new(&mut wait).poll(&mut cx), Poll::Pending),
+                "reconnect={}: the gone peer's EOF stayed on the bus",
+                reconnect
+            );
+            drop(c);
+        }
     }
 
     /// A context that takes no waker (a kernel task, a second wait of the
@@ -3449,6 +3904,71 @@ mod dgram_address_tests {
             Socket::write(&*tx, &[1u8; 16], to("/run/dgram-test-h")),
             Ok(16)
         );
+    }
+}
+
+/// Datagram senders past `ROOM_WAITERS_MAX` on one full target: nobody
+/// lists them, so no drain can wake them. They used to wait for one
+/// anyway (`waiting_room`, a park on a `WRITABLE` only that drain pulses)
+/// and never send again.
+#[cfg(test)]
+mod room_waiter_cap_tests {
+    use super::*;
+    use alloc::task::Wake;
+    use core::task::Waker;
+
+    struct Nop;
+
+    impl Wake for Nop {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    #[async_std::test]
+    async fn a_sender_the_full_target_could_not_list_still_sends_again() {
+        let path = "/run/dgram-test-cap";
+        let rx = UnixSocketState::new();
+        rx.set_socket_type(SocketType::SOCK_DGRAM);
+        Socket::bind(&*rx, Endpoint::Unix(path.into())).unwrap();
+        UnixSocketState::register(path.into(), rx.clone()).unwrap();
+        let to = || Some(Endpoint::Unix(path.into()));
+        let dgram = || {
+            let s = UnixSocketState::new();
+            s.set_socket_type(SocketType::SOCK_DGRAM);
+            s
+        };
+        let big = vec![7u8; UNIX_STREAM_BUF_MAX - 8];
+        assert_eq!(Socket::write(&*dgram(), &big, to()), Ok(big.len()));
+        let senders: Vec<_> = (0..ROOM_WAITERS_MAX + 1).map(|_| dgram()).collect();
+        for tx in &senders {
+            assert_eq!(Socket::write(&**tx, &[1u8; 16], to()), Err(LxError::EAGAIN));
+        }
+        let last = senders.last().unwrap();
+        // The one left off the list parks with a tick of its own.
+        let waker = Waker::from(Arc::new(Nop));
+        let mut cx = Context::from_waker(&waker);
+        let mut wait = UnixPollWait {
+            sock: last,
+            events: PollEvents::OUT,
+            sub_id: None,
+            until: None,
+            timer: None,
+            need: 0,
+        };
+        assert!(Pin::new(&mut wait).poll(&mut cx).is_pending());
+        assert!(wait.timer.is_some(), "nothing else would ever wake it");
+        drop(wait);
+
+        let mut buf = vec![0u8; big.len()];
+        assert_eq!(Socket::read(&*rx, &mut buf).await.0, Ok(big.len()));
+        async_std::task::sleep(ROOM_RETRY * 3).await;
+        for (i, tx) in senders.iter().enumerate() {
+            assert!(
+                Socket::poll(&**tx, PollEvents::OUT).1,
+                "sender {} is still waiting for a wake nobody owes it",
+                i
+            );
+            assert_eq!(Socket::write(&**tx, &[1u8; 16], to()), Ok(16));
+        }
     }
 }
 

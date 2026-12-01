@@ -44,6 +44,10 @@ struct Unit {
     tail: Mutex<usize>,
     stamp: AtomicU64,
     dids: Mutex<Vec<u16>>,
+    /// Every write of a device table entry: a domain going away reads the
+    /// entry and blocks it only if it is still its own, with nothing in
+    /// between ([`Unit::release`]).
+    entries: Mutex<()>,
     faults: AtomicU64,
     /// It remaps interrupts: the IVRS names an IOAPIC behind it
     /// ([`Ivhd::ioapic`](amdvi::Ivhd)).
@@ -93,9 +97,13 @@ impl Unit {
     /// one first, so the unit never pairs a new root with an old domain),
     /// and have the unit forget the old one.
     fn set_dte(&self, rid: u16, dte: [u64; 2], old_did: u16) {
-        let at = rid as usize * 32;
-        let frame = &self.devtab[at / PAGE_SIZE];
-        let va = phys_to_virt(frame.paddr()) + at % PAGE_SIZE;
+        let _entries = self.entries.lock();
+        self.write_dte(rid, dte, old_did);
+    }
+
+    /// [`set_dte`](Self::set_dte), with `entries` held.
+    fn write_dte(&self, rid: u16, dte: [u64; 2], old_did: u16) {
+        let va = self.dte_va(rid);
         // SAFETY: an entry of the device table.
         unsafe {
             write_volatile((va + 8) as *mut u64, dte[1]);
@@ -107,18 +115,67 @@ impl Unit {
         ]);
     }
 
+    /// Where `rid`'s device table entry is, through the linear map.
+    fn dte_va(&self, rid: u16) -> VirtAddr {
+        let at = rid as usize * 32;
+        let frame = &self.devtab[at / PAGE_SIZE];
+        phys_to_virt(frame.paddr()) + at % PAGE_SIZE
+    }
+
     /// Write the interrupt qword of `rid`'s device table entry, and have
     /// the unit forget the entry and its interrupt table.
     fn set_interrupts(&self, rid: u16, qword: u64) {
-        let at = rid as usize * 32;
-        let frame = &self.devtab[at / PAGE_SIZE];
-        let va = phys_to_virt(frame.paddr()) + at % PAGE_SIZE;
+        let _entries = self.entries.lock();
+        self.write_interrupts(rid, qword);
+    }
+
+    /// [`set_interrupts`](Self::set_interrupts), with `entries` held.
+    fn write_interrupts(&self, rid: u16, qword: u64) {
+        let va = self.dte_va(rid);
         // SAFETY: an entry of the device table.
         unsafe { write_volatile((va + 16) as *mut u64, qword) };
         self.run(&[
             amdvi::cmd_invalidate_dte(rid),
             amdvi::cmd_invalidate_interrupts(rid),
         ]);
+    }
+
+    /// Drop every interrupt of `rid` and block its DMA, but only while its
+    /// entry still names domain `did`. A domain can outlive its device's
+    /// release (a handle of its initiator kept elsewhere), and the device
+    /// may by then be its next driver's, in a domain of its own: blocking
+    /// that one would cut the new driver's DMA and interrupts. Either way
+    /// the unit forgets every translation of `did` before this returns, so
+    /// its tables can go and the id be given out again; and no interrupt
+    /// goes through `irt`, the domain's interrupt table if it had one.
+    /// Whether it blocked.
+    fn release(&self, rid: u16, did: u16, irt: Option<PhysAddr>) -> bool {
+        let _entries = self.entries.lock();
+        let va = self.dte_va(rid);
+        // SAFETY: an entry of the device table; every write to it is under
+        // `entries`, which is held.
+        let dte = unsafe {
+            [
+                read_volatile(va as *const u64),
+                read_volatile((va + 8) as *const u64),
+                read_volatile((va + 16) as *const u64),
+            ]
+        };
+        if amdvi::dte_domain([dte[0], dte[1]]) != Some(did) {
+            // The next domain's interrupts are its own only once it limited
+            // them; until then they still go through this one's table,
+            // which is about to be freed: dropped rather than read from
+            // freed memory.
+            if irt.is_some_and(|base| dte[2] == amdvi::dte_interrupts(base)) {
+                self.write_interrupts(rid, amdvi::dte_no_interrupts());
+            }
+            self.run(&[amdvi::cmd_invalidate_domain(did)]);
+            return false;
+        }
+        // No interrupts either, before the table they went through goes.
+        self.write_interrupts(rid, amdvi::dte_no_interrupts());
+        self.write_dte(rid, amdvi::dte_blocked(PASS_THROUGH_DID), did);
+        true
     }
 
     fn take_did(&self) -> Option<u16> {
@@ -177,6 +234,9 @@ struct Domain {
     tables: Mutex<Vec<PhysFrame>>,
     /// Its interrupt remapping table, once its interrupts are limited.
     interrupts: Mutex<Vec<PhysFrame>>,
+    /// The unity ranges mapped for the device's firmware DMA, which no
+    /// grant touches ([`DmaDomain::reserved`]).
+    reserved: Vec<(PhysAddr, usize)>,
 }
 
 /// The tables of one domain. The unit's walks are coherent (the control
@@ -220,6 +280,10 @@ impl Domain {
 }
 
 impl DmaDomain for Domain {
+    fn reserved(&self) -> &[(PhysAddr, usize)] {
+        &self.reserved
+    }
+
     fn map(&self, paddr: PhysAddr, len: usize, flags: MMUFlags) -> HalResult {
         let mut perms = 0;
         if flags.contains(MMUFlags::READ) {
@@ -279,22 +343,30 @@ impl DmaDomain for Domain {
 
 impl Drop for Domain {
     fn drop(&mut self) {
-        // No interrupts either, before the table they went through goes.
-        self.unit
-            .set_interrupts(self.rid, amdvi::dte_no_interrupts());
         // Blocked, not back to pass-through, before a single table frame
         // goes: the device must never walk a freed table, and one that had
         // a driver of its own never reaches every byte again. Its next
-        // driver gets a new domain.
-        self.unit
-            .set_dte(self.rid, amdvi::dte_blocked(PASS_THROUGH_DID), self.did);
+        // driver gets a new domain -- and when it already has one, that is
+        // left alone.
+        let irt = self.interrupts.lock().first().map(|f| f.paddr());
+        let blocked = self.unit.release(self.rid, self.did, irt);
         self.unit.give_did(self.did);
-        crate::klog_info!(
-            "iommu: {:02x}:{:02x}.{} blocked until its next driver",
-            self.rid >> 8,
-            (self.rid >> 3) & 0x1f,
-            self.rid & 7
-        );
+        if blocked {
+            crate::klog_info!(
+                "iommu: {:02x}:{:02x}.{} blocked until its next driver",
+                self.rid >> 8,
+                (self.rid >> 3) & 0x1f,
+                self.rid & 7
+            );
+        } else {
+            crate::klog_info!(
+                "iommu: {:02x}:{:02x}.{}: domain {} gone, after the device had moved on",
+                self.rid >> 8,
+                (self.rid >> 3) & 0x1f,
+                self.rid & 7,
+                self.did
+            );
+        }
     }
 }
 
@@ -324,8 +396,9 @@ impl IommuUnit for AmdVi {
             root: root_pa,
             tables: Mutex::new(alloc::vec![root]),
             interrupts: Mutex::new(Vec::new()),
+            reserved: self.ivrs.reserved_for(rid),
         };
-        for (start, len) in self.ivrs.reserved_for(rid) {
+        for &(start, len) in &domain.reserved {
             if domain
                 .map_pages(start, len, amdvi::READ | amdvi::WRITE)
                 .is_err()
@@ -389,6 +462,7 @@ fn bring_up(index: usize, base: u64, remaps: bool) -> Result<Unit, &'static str>
         tail: Mutex::new(0),
         stamp: AtomicU64::new(0),
         dids: Mutex::new(Vec::new()),
+        entries: Mutex::new(()),
         faults: AtomicU64::new(0),
         remaps,
     };

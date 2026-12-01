@@ -208,7 +208,7 @@ fn send_to_process(pid: usize, signal: LinuxSignal, how: SharedSend) -> LxResult
             if delivered {
                 wake_signal_sleeper(&thread);
                 // Wake waitpid(-1): PID 1 blocks on this zircon bit.
-                process.signal_set(Signal::SIGCHLD);
+                super::child_event(&process);
                 wake_for_job_control(&process, signal);
                 return Ok(());
             }
@@ -232,7 +232,7 @@ fn send_to_process(pid: usize, signal: LinuxSignal, how: SharedSend) -> LxResult
         }
         // Pulse even when every thread had the Linux signal blocked: waitpid
         // still needs to return so the waiter can notice the pending set.
-        process.signal_set(Signal::SIGCHLD);
+        super::child_event(&process);
         wake_for_job_control(&process, signal);
         Ok(())
     } else {

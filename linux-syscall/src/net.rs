@@ -1215,19 +1215,24 @@ impl Syscall<'_> {
                     // `sk_stream_wait_memory` ended by a signal or by
                     // `SO_SNDTIMEO`: what went in before is the answer
                     // (`tcp_sendmsg`'s `do_error`), or else the error.
-                    AfterWriteError::Wait => match file_like.async_poll(PollEvents::OUT).await {
-                        // `data` may be the caller's own memory (`theirs`),
-                        // looked at before the wait: it is asked again
-                        // after it, since what was mapped then need not be
-                        // now, and the next copy has no fault fixup.
-                        Ok(_) => match theirs.as_ref().map(|p| p.as_slice(data.len())) {
-                            Some(Err(_)) if sent > 0 => return Ok(sent),
-                            Some(Err(e)) => return Err(e.into()),
-                            _ => {}
-                        },
-                        Err(_) if sent > 0 => return Ok(sent),
-                        Err(e) => return Err(e),
-                    },
+                    //
+                    // A socket that knows what room the rest of `data`
+                    // needs (a unix message socket) waits for that much.
+                    AfterWriteError::Wait => {
+                        match Self::wait_room(file_like, socket, data.len() - sent).await {
+                            // `data` may be the caller's own memory (`theirs`),
+                            // looked at before the wait: it is asked again
+                            // after it, since what was mapped then need not be
+                            // now, and the next copy has no fault fixup.
+                            Ok(_) => match theirs.as_ref().map(|p| p.as_slice(data.len())) {
+                                Some(Err(_)) if sent > 0 => return Ok(sent),
+                                Some(Err(e)) => return Err(e.into()),
+                                _ => {}
+                            },
+                            Err(_) if sent > 0 => return Ok(sent),
+                            Err(e) => return Err(e),
+                        }
+                    }
                     AfterWriteError::Partial => return Ok(sent),
                     AfterWriteError::Fail => {
                         if sigpipe_due(e, mode.sigpipe) {
@@ -1240,6 +1245,19 @@ impl Syscall<'_> {
                     }
                 },
             }
+        }
+    }
+
+    /// Wait until `need` more bytes may go into `socket` without blocking:
+    /// its own wait if it has one, `POLLOUT` otherwise.
+    async fn wait_room(
+        file_like: &Arc<dyn FileLike>,
+        socket: &dyn Socket,
+        need: usize,
+    ) -> LxResult<()> {
+        match socket.wait_send_room(need).await {
+            Some(waited) => waited,
+            None => file_like.async_poll(PollEvents::OUT).await.map(|_| ()),
         }
     }
 
@@ -1527,11 +1545,10 @@ impl Syscall<'_> {
             file_like.set_flags(old_flags | OpenFlags::NON_BLOCK)?;
         }
         let socket = file_like.as_socket()?;
-        let (result, endpoint) = if (flags & MSG_PEEK) != 0 {
-            socket.peek(data.buf()).await
-        } else {
-            socket.read(data.buf()).await
-        };
+        // The descriptors come with the bytes, from the same lock hold of
+        // the socket: taken afterwards, a second reader could get between
+        // the two and take or drop them.
+        let (result, endpoint, fds) = socket.recv_msg(data.buf(), (flags & MSG_PEEK) != 0).await;
         if force_nonblock {
             let _ = file_like.set_flags(old_flags);
         }
@@ -1552,6 +1569,14 @@ impl Syscall<'_> {
             // when this end asked for credentials, and emit the cmsgs.
             let mut ctrl_written = 0usize;
             let mut ctrunc = false;
+            // The descriptors that came with what was just read are taken
+            // whether or not this call has room for them, as Linux detaches
+            // `UNIXCB(skb).fp` from the skb it consumes: what is not
+            // installed below is dropped -- closed -- with `MSG_CTRUNC`
+            // (`scm_recv` with no control buffer, `scm_detach_fds` with too
+            // small a one). Left on the socket they came out with the next
+            // read's, beside the wrong message, and stayed open meanwhile.
+            let mut fds = fds.into_iter();
             if !hdr.msg_control.is_null() && hdr.msg_controllen >= cmsg.hdr_len {
                 // Credentials, when wanted, are reserved out of the control
                 // buffer BEFORE the descriptors are counted: they are the
@@ -1577,17 +1602,29 @@ impl Syscall<'_> {
                 let creds_room = creds.map_or(0, |_| cmsg.align_up(cmsg.hdr_len + 12));
                 let fd_room = hdr.msg_controllen.saturating_sub(creds_room);
                 let max_fds = fd_room.saturating_sub(cmsg.hdr_len) / 4;
-                let fds = socket.recv_fds(max_fds);
-                let mut installed: Vec<i32> = Vec::with_capacity(fds.len());
-                if !fds.is_empty() {
+                let mut installed: Vec<i32> = Vec::with_capacity(fds.len().min(max_fds));
+                if fds.len() > 0 {
                     let proc = self.linux_process();
                     // Same case as `dup`/`pidfd_getfd`: a new descriptor onto
                     // an already-open description. `add_file` would copy
                     // `O_CLOEXEC` from the FileLike (the sender's bit);
                     // Linux keys it off `MSG_CMSG_CLOEXEC` alone.
                     let cloexec = scm_rights_cloexec(flags);
-                    for fl in fds {
-                        installed.push(proc.add_file_cloexec(fl, cloexec)?.into());
+                    for fl in fds.by_ref().take(max_fds) {
+                        match proc.add_file_cloexec(fl, cloexec) {
+                            Ok(fd) => installed.push(fd.into()),
+                            // Out of descriptors (`EMFILE`) half-way: the
+                            // bytes are already read and the first fds
+                            // installed, so failing the call would lose
+                            // both. `scm_detach_fds` stops there, reports
+                            // what went in, and drops the rest with
+                            // `MSG_CTRUNC` (below); `recvmsg` answers the
+                            // byte count.
+                            Err(_) => {
+                                ctrunc = true;
+                                break;
+                            }
+                        }
                     }
                 }
                 let mut cbuf = build_recv_cmsgs(cmsg, &installed, creds.as_ref());
@@ -1636,6 +1673,10 @@ impl Syscall<'_> {
             // `msg_flags`.
             if !hdr.msg_control.is_null() {
                 self.write_msg_controllen(msg_addr, ctrl_written)?;
+            }
+            if fds.len() > 0 {
+                ctrunc = true;
+                drop(fds);
             }
             // Report truncation (and any other recv flags) via msg_flags ---
             // at offset 24 for a 32-bit caller, where the native 48 is twenty
@@ -2657,6 +2698,125 @@ mod peercred_tests {
             words(peercred_bytes(Some(43_102))),
             [43_102, u32::MAX, u32::MAX]
         );
+    }
+}
+
+/// `recvmsg` running out of descriptors while it installs `SCM_RIGHTS`
+/// (`EMFILE`) used to fail the whole call after the bytes were consumed and
+/// the first fds installed: the message was lost and the installed fds
+/// leaked into a table the program did not know about. Linux's
+/// `scm_detach_fds` installs what fits, sets `MSG_CTRUNC` and drops the rest.
+#[cfg(test)]
+mod scm_rights_emfile_tests {
+    use super::*;
+    use crate::on_a_thread::on_a_thread;
+    use alloc::boxed::Box;
+    use linux_object::process::{RLimit, RLIMIT_NOFILE};
+    use rcore_fs_ramfs::RamFS;
+    use zircon_object::task::ROOT_JOB;
+
+    #[test]
+    fn running_out_of_descriptors_installs_what_fits_and_truncates() {
+        const AF_UNIX: usize = 1;
+        const SOCK_STREAM: usize = 1;
+        let proc = Process::create_with_fixed_id_ext(
+            &ROOT_JOB,
+            43_201,
+            "emfile",
+            LinuxProcess::new(RamFS::new(), 0),
+        )
+        .unwrap();
+        let (ret, flags, ctrl, controllen, sv) = on_a_thread(&proc, |sys| {
+            Box::pin(async move {
+                let mut own = Syscall {
+                    thread: sys.thread,
+                    thread_fn: sys.thread_fn,
+                    syscall_entry: sys.syscall_entry,
+                };
+                let mut sv = [0i32; 2];
+                let mut extra = [0i32; 2];
+                for out in [&mut sv, &mut extra] {
+                    own.sys_socketpair(
+                        AF_UNIX,
+                        SOCK_STREAM,
+                        0,
+                        UserOutPtr::from(out.as_mut_ptr() as usize),
+                    )
+                    .unwrap();
+                }
+                // One cmsg carrying three descriptors.
+                let mut cmsg = [0u8; 32];
+                cmsg[..8].copy_from_slice(&((CMSG_HDR_LEN + 12) as u64).to_ne_bytes());
+                cmsg[8..12].copy_from_slice(&(SOL_SOCKET as i32).to_ne_bytes());
+                cmsg[12..16].copy_from_slice(&SCM_RIGHTS.to_ne_bytes());
+                for (i, fd) in [extra[0], extra[1], sv[0]].iter().enumerate() {
+                    cmsg[16 + i * 4..20 + i * 4].copy_from_slice(&fd.to_ne_bytes());
+                }
+                let byte = [b'x'];
+                let iov = [byte.as_ptr() as usize, 1];
+                let hdr = [
+                    0,
+                    0,
+                    iov.as_ptr() as usize,
+                    1,
+                    cmsg.as_ptr() as usize,
+                    CMSG_HDR_LEN + 12,
+                    0,
+                ];
+                let sent = own
+                    .sys_sendmsg(sv[0] as usize, UserInPtr::from(hdr.as_ptr() as usize), 0)
+                    .await;
+                assert_eq!(sent, Ok(1));
+                // Room for exactly one more descriptor, by count (the
+                // sockets sit at 1000 and up, past the limit set here) and
+                // by number (the lowest free one is under it).
+                let open = own.linux_process().file_count() as u64;
+                let low = own.sys_dup(FileDesc::from(sv[1] as usize)).unwrap();
+                own.sys_close(FileDesc::from(low)).unwrap();
+                assert!((low as u64) < open);
+                own.linux_process()
+                    .rlimit(
+                        RLIMIT_NOFILE,
+                        Some(RLimit {
+                            cur: open + 1,
+                            max: 4096,
+                        }),
+                        false,
+                    )
+                    .unwrap();
+                let mut got = [0u8; 1];
+                let back = [got.as_mut_ptr() as usize, 1];
+                let mut ctrl = [0u8; 64];
+                let mut rhdr = [
+                    0,
+                    0,
+                    back.as_ptr() as usize,
+                    1,
+                    ctrl.as_mut_ptr() as usize,
+                    ctrl.len(),
+                    0,
+                ];
+                let ret = own
+                    .sys_recvmsg(
+                        sv[1] as usize,
+                        UserInOutPtr::from(rhdr.as_mut_ptr() as usize),
+                        0,
+                    )
+                    .await;
+                (ret, rhdr[6] as i32, ctrl, rhdr[5], sv)
+            })
+        });
+        assert_eq!(ret, Ok(1), "the byte read is the answer, not EMFILE");
+        assert_ne!(
+            flags & MSG_CTRUNC,
+            0,
+            "and the descriptors left out are said"
+        );
+        let cmsg_len = u64::from_ne_bytes(ctrl[..8].try_into().unwrap()) as usize;
+        assert_eq!(cmsg_len, CMSG_HDR_LEN + 4, "one descriptor went in");
+        assert!(controllen >= cmsg_len);
+        let fd = i32::from_ne_bytes(ctrl[16..20].try_into().unwrap());
+        assert!(fd >= 0 && !sv.contains(&fd), "a new descriptor: {}", fd);
     }
 }
 

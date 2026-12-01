@@ -546,6 +546,30 @@ impl Held {
         }
     }
 
+    /// A device that could not be reset, and stays out of use with what
+    /// its driver pinned: if it is a PCI function, it is taken off the bus
+    /// (bus mastering, INTx, MSI and MSI-X off), so whatever it was still
+    /// doing stops there rather than going on into memory or interrupts.
+    fn quiesce(&self) {
+        let (kind, index) = (self.device.kind, self.device.index);
+        // Not the GPU the boot screen is on: what the screen shows may be
+        // read from memory, and the picture would go with its bus
+        // mastering. It is left as it was, as before.
+        if self.device.pci_place().is_none() || self.device.holds_boot_framebuffer() {
+            return;
+        }
+        // Under libos the "devices" are the tests' stand-ins and the I/O
+        // ports are not the process's: an `in`/`out` there is a SIGSEGV.
+        if cfg!(feature = "libos") {
+            return;
+        }
+        if self.device.quiesce_pci() {
+            info!("udriver: {kind} #{index}: bus mastering and interrupts turned off");
+        } else {
+            warn!("udriver: {kind} #{index}: bus mastering could not be turned off");
+        }
+    }
+
     /// Whether this is the GPU the boot screen is on, kept behind an IOMMU
     /// domain of its own: it is given out again without a reset, which
     /// would take the picture with it.
@@ -580,6 +604,8 @@ impl Held {
             // can reach through its IOMMU domain is only what stays pinned.
             if self.device.reset() || self.shows_boot_screen() {
                 self.device.release();
+            } else {
+                self.quiesce();
             }
             core::mem::forget(self.bti);
             return;
@@ -600,6 +626,7 @@ impl Held {
             // It may still be writing to what it was given, so that stays
             // pinned for good, and nobody else gets a device in that state.
             warn!("udriver: {kind} #{index} lost its driver and could not be reset; it stays out of use");
+            self.quiesce();
             core::mem::forget(self.bti);
             return;
         }

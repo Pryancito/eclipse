@@ -50,11 +50,12 @@ fn tag_of(f: &Arc<dyn FileLike>) -> i32 {
         .owner_pid()
 }
 
-async fn read(at: &Arc<UnixSocketState>) -> Vec<u8> {
+/// `recvmsg`: a message, and the descriptors that came with it.
+async fn recvmsg(at: &Arc<UnixSocketState>) -> (Vec<u8>, Vec<Arc<dyn FileLike>>) {
     let mut buf = vec![0u8; 64];
-    let got = Socket::read(&**at, &mut buf).await.0.expect("read");
-    buf.truncate(got);
-    buf
+    let (got, _, fds) = Socket::recv_msg(&**at, &mut buf, false).await;
+    buf.truncate(got.expect("recvmsg"));
+    (buf, fds)
 }
 
 #[async_std::test]
@@ -67,8 +68,8 @@ async fn unconnected_dgram_passes_fds_by_address() {
         Ok(1)
     );
     assert!(fds.is_empty(), "the socket took them");
-    assert_eq!(read(&rx).await, b"x");
-    let got = Socket::recv_fds(&*rx, 8);
+    let (msg, got) = recvmsg(&rx).await;
+    assert_eq!(msg, b"x");
     assert_eq!(got.len(), 1);
     assert_eq!(tag_of(&got[0]), 7);
     UnixSocketState::unregister("/run/scm-dgram-a");
@@ -89,11 +90,12 @@ async fn connected_dgram_sendto_other_address_sends_fds_there() {
     // when it reads a message of its own afterwards.
     assert!(b.inner.lock().pending_fds.is_empty());
     assert_eq!(Socket::write(&*a, b"to-b", None), Ok(4));
-    assert_eq!(read(&b).await, b"to-b");
-    assert!(Socket::recv_fds(&*b, 8).is_empty());
+    let (msg, got) = recvmsg(&b).await;
+    assert_eq!(msg, b"to-b");
+    assert!(got.is_empty());
 
-    assert_eq!(read(&c).await, b"to-c");
-    let got = Socket::recv_fds(&*c, 8);
+    let (msg, got) = recvmsg(&c).await;
+    assert_eq!(msg, b"to-c");
     assert_eq!(got.len(), 1);
     assert_eq!(tag_of(&got[0]), 9);
     UnixSocketState::unregister("/run/scm-dgram-b");
@@ -118,17 +120,18 @@ async fn full_target_keeps_fds_for_retry() {
     assert!(rx.inner.lock().pending_fds.is_empty());
 
     let mut buf = vec![0u8; big.len()];
-    assert_eq!(Socket::read(&*rx, &mut buf).await.0, Ok(big.len()));
-    assert!(Socket::recv_fds(&*rx, 8).is_empty());
+    let (got, _, none) = Socket::recv_msg(&*rx, &mut buf, false).await;
+    assert_eq!(got, Ok(big.len()));
+    assert!(none.is_empty());
     assert_eq!(
         Socket::send_msg(&*tx, b"12345678", to("/run/scm-dgram-d"), &mut fds),
         Ok(8)
     );
-    assert_eq!(read(&rx).await, b"12345678");
-    let got = Socket::recv_fds(&*rx, 8);
+    let (msg, got) = recvmsg(&rx).await;
+    assert_eq!(msg, b"12345678");
     assert_eq!(got.len(), 1, "delivered exactly once");
     assert_eq!(tag_of(&got[0]), 3);
-    assert!(Socket::recv_fds(&*rx, 8).is_empty());
+    assert!(rx.inner.lock().pending_fds.is_empty());
     UnixSocketState::unregister("/run/scm-dgram-d");
 }
 
@@ -185,11 +188,10 @@ fn several_senders(path: &'static str, connected: bool) {
         let rx = rx.clone();
         std::thread::spawn(move || {
             for _ in 0..SENDERS * EACH {
-                let msg = async_std::task::block_on(read(&rx));
+                let (msg, got) = async_std::task::block_on(recvmsg(&rx));
                 assert_eq!(msg.len(), 4);
                 let tag = i32::from_ne_bytes(msg[..4].try_into().unwrap());
                 let id = tag / 10_000 - 1;
-                let got = Socket::recv_fds(&*rx, 8);
                 if id != SENDERS - 1 {
                     assert_eq!(got.len(), 1, "message {} lost its fd", tag);
                     assert_eq!(tag_of(&got[0]), tag, "message {} got another's fd", tag);
@@ -210,6 +212,48 @@ fn several_senders(path: &'static str, connected: bool) {
     reader.join().unwrap();
     assert!(rx.inner.lock().pending_fds.is_empty());
     UnixSocketState::unregister(path);
+}
+
+/// Several threads `recvmsg` on one socket at once, as the workers of a
+/// server sharing a listening fd's connection do. The descriptors used to
+/// be taken by a second call after the read, with the lock let go in
+/// between: another reader's read could get there first and close them (a
+/// read drops what an earlier read reached and nobody took), or its
+/// `recvmsg` could take them, beside the wrong message.
+#[test]
+fn several_readers_each_get_their_own_message_s_fds() {
+    const READERS: i32 = 4;
+    const EACH: i32 = 2000;
+    let rx = bound("/run/scm-dgram-h");
+    let readers: Vec<_> = (0..READERS)
+        .map(|_| {
+            let rx = rx.clone();
+            std::thread::spawn(move || {
+                for _ in 0..EACH {
+                    let (msg, got) = async_std::task::block_on(recvmsg(&rx));
+                    let tag = i32::from_ne_bytes(msg[..4].try_into().unwrap());
+                    assert_eq!(got.len(), 1, "message {} lost its fd", tag);
+                    assert_eq!(tag_of(&got[0]), tag, "message {} got another's fd", tag);
+                }
+            })
+        })
+        .collect();
+    let tx = dgram();
+    for tag in 0..READERS * EACH {
+        let mut fds = vec![tagged(tag)];
+        loop {
+            match Socket::send_msg(&*tx, &tag.to_ne_bytes(), to("/run/scm-dgram-h"), &mut fds) {
+                Ok(4) => break,
+                Err(LxError::EAGAIN) => std::thread::yield_now(),
+                other => panic!("send: {:?}", other),
+            }
+        }
+    }
+    for r in readers {
+        r.join().unwrap();
+    }
+    assert!(rx.inner.lock().pending_fds.is_empty());
+    UnixSocketState::unregister("/run/scm-dgram-h");
 }
 
 #[test]
@@ -236,14 +280,16 @@ async fn a_stream_hands_its_fds_to_the_first_part_only() {
     assert_eq!(Socket::send_msg(&*a, b"wxyz", None, &mut fds), Ok(2));
     assert!(fds.is_empty());
     let mut buf = vec![0u8; filler.len()];
-    assert_eq!(Socket::read(&*b, &mut buf).await.0, Ok(filler.len()));
-    assert!(Socket::recv_fds(&*b, 8).is_empty());
+    let (got, _, none) = Socket::recv_msg(&*b, &mut buf, false).await;
+    assert_eq!(got, Ok(filler.len()));
+    assert!(none.is_empty());
     assert_eq!(Socket::send_msg(&*a, b"yz", None, &mut fds), Ok(2));
     let mut two = [0u8; 2];
-    assert_eq!(Socket::read(&*b, &mut two).await.0, Ok(2));
-    let got = Socket::recv_fds(&*b, 8);
-    assert_eq!(got.len(), 1);
-    assert_eq!(tag_of(&got[0]), 5);
-    assert_eq!(Socket::read(&*b, &mut two).await.0, Ok(2));
-    assert!(Socket::recv_fds(&*b, 8).is_empty());
+    let (got, _, fds) = Socket::recv_msg(&*b, &mut two, false).await;
+    assert_eq!(got, Ok(2));
+    assert_eq!(fds.len(), 1);
+    assert_eq!(tag_of(&fds[0]), 5);
+    let (got, _, fds) = Socket::recv_msg(&*b, &mut two, false).await;
+    assert_eq!(got, Ok(2));
+    assert!(fds.is_empty());
 }

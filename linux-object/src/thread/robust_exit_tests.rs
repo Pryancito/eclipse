@@ -125,6 +125,51 @@ fn a_shared_lock_wakes_the_queue_a_shared_waiter_sleeps_on() {
     core::mem::forget(owner);
 }
 
+/// A PI robust mutex that is NOT process-shared but sits in a `MAP_SHARED`
+/// page: its waiters' `FUTEX_LOCK_PI | FUTEX_PRIVATE_FLAG` sleeps on the
+/// per-process table, while the death wakes with shared flags, which pick
+/// the shared futex for that page. Linux hands the lock over through its
+/// pi_state whatever the flags were; without one, the wake went to a queue
+/// the waiter was not on and its lock call slept forever.
+#[test]
+fn a_pi_lock_in_shared_memory_wakes_a_private_pi_waiter() {
+    let _serialised = shared_futex::serialised_for_test();
+    let owner = a_linux_process("robust-pi-private");
+    let dying = Thread::create_linux(&owner).unwrap();
+    let tid = dying.id() as u32;
+
+    let vmar = owner.vmar();
+    let (_vmo, user, frame) = shared_futex::map_shared_page_for_test(&vmar);
+    unsafe { hold_one_robust_lock(&dying, frame, user, tid) };
+    // Bit 0 of the pointer that names the entry: a PI lock.
+    unsafe { (*(frame as *const AtomicUsize)).store(user + NODE + 1, Ordering::SeqCst) };
+
+    // Where `sys_futex` puts a waiter that passed FUTEX_PRIVATE_FLAG.
+    let queue = owner.linux().get_futex(user + WORD).unwrap();
+    assert!(
+        !Arc::ptr_eq(
+            &queue,
+            &shared_futex::shared_futex_at(&vmar, user + WORD).unwrap()
+        ),
+        "the two flags name two different queues for this word"
+    );
+    let mut wait = Box::pin(queue.wait((tid | FUTEX_WAITERS) as i32));
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(Pin::new(&mut wait).poll(&mut cx).is_pending());
+
+    release_robust_locks_of(&dying);
+
+    assert_eq!(lock_word(frame), FUTEX_WAITERS | FUTEX_OWNER_DIED);
+    assert!(
+        matches!(Pin::new(&mut wait).poll(&mut cx), Poll::Ready(Ok(()))),
+        "the private PI waiter was never woken: its FUTEX_LOCK_PI sleeps \
+         for the life of the process"
+    );
+    // See `map_shared_page_for_test` for why the mapping is never undone.
+    core::mem::forget(owner);
+}
+
 #[test]
 fn a_private_lock_still_wakes_the_process_own_queue() {
     let owner = a_linux_process("robust-private");

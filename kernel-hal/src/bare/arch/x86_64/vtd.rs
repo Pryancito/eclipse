@@ -238,6 +238,38 @@ impl Unit {
     /// the unit never sees half of the old one and half of the new.
     fn set_context(&self, rid: u16, entry: [u64; 2], old_did: u16) {
         let _cmd = self.commands.lock();
+        self.write_context(rid, entry, old_did);
+    }
+
+    /// Block `rid` (no context entry: every request faults), but only while
+    /// its entry still names domain `did`. A domain can outlive its
+    /// device's release (a handle of its initiator kept elsewhere), and
+    /// the device may by then be its next driver's, in a domain of its
+    /// own: blocking that one would cut the new driver's DMA. Either way
+    /// the unit forgets every translation of `did` before this returns, so
+    /// its tables can go and the id be given out again. Whether it blocked.
+    fn release_context(&self, rid: u16, did: u16) -> bool {
+        let _cmd = self.commands.lock();
+        let table = self.contexts[(rid >> 8) as usize].paddr();
+        let at = phys_to_virt(table) + (rid & 0xff) as usize * 16;
+        // SAFETY: the entry of `rid`, through the linear map; every write
+        // to it is under `commands`, which is held.
+        let entry = unsafe {
+            [
+                read_volatile(at as *const u64),
+                read_volatile((at + 8) as *const u64),
+            ]
+        };
+        if vtd::context_did(entry) != Some(did) {
+            self.flush_iotlb(vtd::iotlb_domain(did));
+            return false;
+        }
+        self.write_context(rid, [0, 0], did);
+        true
+    }
+
+    /// [`set_context`](Self::set_context), with `commands` held.
+    fn write_context(&self, rid: u16, entry: [u64; 2], old_did: u16) {
         let table = self.contexts[(rid >> 8) as usize].paddr();
         let slot = (rid & 0xff) as usize;
         self.table_write(table, slot, &[0, 0]);
@@ -316,6 +348,9 @@ struct Domain {
     root: PhysAddr,
     /// Every table frame, the root first: freed with the domain.
     tables: Mutex<Vec<PhysFrame>>,
+    /// The RMRRs mapped for the device's firmware DMA, which no grant
+    /// touches ([`DmaDomain::reserved`]).
+    reserved: Vec<(PhysAddr, usize)>,
 }
 
 /// The second-level tables of one domain, as `common::vtd` walks them.
@@ -382,6 +417,10 @@ impl Domain {
 }
 
 impl DmaDomain for Domain {
+    fn reserved(&self) -> &[(PhysAddr, usize)] {
+        &self.reserved
+    }
+
     fn map(&self, paddr: PhysAddr, len: usize, flags: MMUFlags) -> HalResult {
         let mut perms = 0;
         if flags.contains(MMUFlags::READ) {
@@ -418,15 +457,25 @@ impl Drop for Domain {
         // pass-through, before a single table frame goes: the device must
         // never walk a freed table, and one that had a driver of its own
         // never reaches every byte again. Its next driver gets a new
-        // domain.
-        self.unit.set_context(self.rid, [0, 0], self.did);
+        // domain -- and when it already has one, that is left alone.
+        let blocked = self.unit.release_context(self.rid, self.did);
         self.unit.give_did(self.did);
-        crate::klog_info!(
-            "iommu: {:02x}:{:02x}.{} blocked until its next driver",
-            self.rid >> 8,
-            (self.rid >> 3) & 0x1f,
-            self.rid & 7
-        );
+        if blocked {
+            crate::klog_info!(
+                "iommu: {:02x}:{:02x}.{} blocked until its next driver",
+                self.rid >> 8,
+                (self.rid >> 3) & 0x1f,
+                self.rid & 7
+            );
+        } else {
+            crate::klog_info!(
+                "iommu: {:02x}:{:02x}.{}: domain {} gone, after the device had moved on",
+                self.rid >> 8,
+                (self.rid >> 3) & 0x1f,
+                self.rid & 7,
+                self.did
+            );
+        }
     }
 }
 
@@ -462,12 +511,12 @@ impl IommuUnit for VtD {
             did,
             root: root_pa,
             tables: Mutex::new(alloc::vec![root]),
+            reserved: self
+                .dmar
+                .reserved_for(r.segment, r.bus, r.device, r.function, cfg_read),
         };
         // What the firmware keeps doing DMA to for this device.
-        for (start, len) in self
-            .dmar
-            .reserved_for(r.segment, r.bus, r.device, r.function, cfg_read)
-        {
+        for &(start, len) in &domain.reserved {
             if domain
                 .map_pages(start, len, vtd::SL_READ | vtd::SL_WRITE)
                 .is_err()

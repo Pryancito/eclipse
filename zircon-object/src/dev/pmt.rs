@@ -658,6 +658,9 @@ mod domain_tests {
     struct Recorder {
         pages: Mutex<BTreeMap<PhysAddr, MMUFlags>>,
         refuse_after: Option<usize>,
+        /// Pages a map was refused at: the grant takes the whole failed
+        /// run back, these included, which the hardware passes over.
+        refused: Mutex<Vec<PhysAddr>>,
     }
 
     impl DmaDomain for Recorder {
@@ -665,6 +668,9 @@ mod domain_tests {
             let mut pages = self.pages.lock();
             for page in (paddr..paddr + len).step_by(PAGE_SIZE) {
                 if self.refuse_after.is_some_and(|n| pages.len() >= n) {
+                    self.refused
+                        .lock()
+                        .extend((page..paddr + len).step_by(PAGE_SIZE));
                     return Err(HalError);
                 }
                 pages.insert(page, flags);
@@ -676,7 +682,7 @@ mod domain_tests {
             let mut pages = self.pages.lock();
             for page in (paddr..paddr + len).step_by(PAGE_SIZE) {
                 assert!(
-                    pages.remove(&page).is_some(),
+                    pages.remove(&page).is_some() || self.refused.lock().contains(&page),
                     "unmap of {:#x}, never mapped",
                     page
                 );

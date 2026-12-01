@@ -662,6 +662,7 @@ impl NewChild for Process {
                 &linux_parent.syscall_redirect,
             ),
             kmem: linux_parent.kmem.forked(),
+            child_events: Default::default(),
             inner: Mutex::new(linux_parent_inner.forked_child(
                 parent_pgid,
                 parent_sid,
@@ -871,7 +872,7 @@ impl NewChild for Process {
                             // way: with nothing left to collect it comes back
                             // ECHILD, which is how POSIX says a `wait` ends
                             // when SIGCHLD is ignored.
-                            reaper.signal_set(Signal::SIGCHLD);
+                            child_event(&reaper);
                             if policy.autoreap {
                                 reaper_lp.forget_child(child.id());
                             } else {
@@ -1047,9 +1048,11 @@ pub async fn wait_child_reporting(
     reap: bool,
     interest: WaitInterest,
 ) -> LxResult<(ExitCode, ChildCpu, u32)> {
-    let mut looked_since_clear = false;
+    let mut park = WaitPark::new(nonblock);
     loop {
+        park.prepare();
         check_signals()?;
+        let seen = child_events_seen(proc);
         // One hold of the lock for both looks: a death recorded between them
         // moves the child from `children` to `reaped_children`, and two
         // holds saw it in neither and answered ECHILD for a child that was
@@ -1096,17 +1099,9 @@ pub async fn wait_child_reporting(
         if nonblock {
             return Err(LxError::EAGAIN);
         }
-        // Exit, stop and continue all pulse SIGCHLD on the parent. Cleared,
-        // and then everything above looked at once more before the park, so
-        // a pulse that came before the clear is not lost.
-        let proc_obj: Arc<dyn KernelObject> = proc.clone();
-        if !looked_since_clear {
-            proc_obj.signal_clear(Signal::SIGCHLD);
-            looked_since_clear = true;
-            continue;
-        }
-        looked_since_clear = false;
-        proc_obj.wait_signal(Signal::SIGCHLD).await;
+        // Exit, stop and continue all count an event at the parent, and one
+        // after `seen` ends the wait at once: see [`child_event`].
+        park.sleep(proc, seen).await;
     }
 }
 
@@ -1140,8 +1135,11 @@ pub async fn wait_child_any_reporting(
     interest: WaitInterest,
     pgid: Option<KoID>,
 ) -> LxResult<(KoID, ExitCode, ChildCpu, u32)> {
+    let mut park = WaitPark::new(nonblock);
     loop {
+        park.prepare();
         check_signals()?;
+        let seen = child_events_seen(proc);
         if let Some(result) = scan_waitable_children(proc, reap, interest, pgid) {
             return result;
         }
@@ -1166,14 +1164,9 @@ pub async fn wait_child_any_reporting(
         if nonblock {
             return Err(LxError::EAGAIN);
         }
-        let proc_obj: Arc<dyn KernelObject> = proc.clone();
-        proc_obj.signal_clear(Signal::SIGCHLD);
-        if let Some(result) = scan_waitable_children(proc, reap, interest, pgid) {
-            return result;
-        }
-        check_signals()?;
+        // An event after `seen` ends the wait at once: see [`child_event`].
         trace!("wait_child_any: waiting for SIGCHLD");
-        proc_obj.wait_signal(Signal::SIGCHLD).await;
+        park.sleep(proc, seen).await;
         trace!("wait_child_any: woke up from SIGCHLD");
     }
 }
@@ -1379,6 +1372,8 @@ pub struct LinuxProcess {
     syscall_redirect: syscall_redirect::RedirectSlot,
     /// Its kernel heap quota ([`crate::kmem`]), outside `inner` as hot.
     kmem: Arc<crate::kmem::KmemAccount>,
+    /// What a blocked `wait*` of this process sleeps on: see [`child_event`].
+    child_events: child_event::ChildEvents,
 }
 
 /// Linux process mut inner data
@@ -1935,6 +1930,7 @@ impl LinuxProcess {
             aspace_lock: Mutex::new(()),
             syscall_redirect: Default::default(),
             kmem: crate::kmem::KmemAccount::with_limit(0),
+            child_events: Default::default(),
             inner: Mutex::new(LinuxProcessInner {
                 files,
                 start_ns: monotonic_now_ns(),
@@ -4905,7 +4901,7 @@ fn notify_parent_child_state(child: &Arc<Process>) {
             None => return,
         },
     };
-    parent.signal_set(Signal::SIGCHLD);
+    child_event(&parent);
     if parent_wants_sigchld_for_stops(&parent) {
         let info = child.try_linux().map(|lp| {
             let (uid, status) = {
@@ -5369,7 +5365,7 @@ fn reparent_live_children_to_init(dying: &Arc<Process>) {
             adopter_inner.reaped_children.insert(pid, entry);
         }
     }
-    adopter.signal_set(Signal::SIGCHLD);
+    child_event(&adopter);
 }
 
 /// Whether a signal with its *default* disposition interrupts a blocking
@@ -5723,7 +5719,7 @@ fn wake_the_dying(thread: &Thread) {
     }
     thread.signal_set(SIGNAL_WAKE);
     wake_parked_wait(thread);
-    thread.proc().signal_set(Signal::SIGCHLD);
+    child_event(thread.proc());
     thread.proc().signal_set(JOB_CONTINUE_SIGNAL);
 }
 
@@ -6337,8 +6333,10 @@ use exit_path::ExitPathSummary;
 
 mod exit_handover;
 
+mod child_event;
 mod exited_leader;
 mod wait_children;
+use child_event::{child_event, child_events_seen, WaitPark};
 pub use exited_leader::{exited_leader_of, task_count, task_ids, task_of};
 use wait_children::eligible_child;
 pub use wait_children::WaitChildren;

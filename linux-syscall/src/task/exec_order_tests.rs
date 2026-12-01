@@ -166,13 +166,82 @@ fn de_thread_comes_back_with_the_caller_alone_in_the_list() {
     });
     let (tx, rx) = std::sync::mpsc::channel();
     let proc2 = proc.clone();
+    let caller = threads[1].clone();
     std::thread::spawn(move || {
-        async_std::task::block_on(de_thread(&proc2, me, &token));
-        let _ = tx.send(());
+        let _ = tx.send(async_std::task::block_on(de_thread(
+            &caller, &proc2, &token,
+        )));
     });
-    rx.recv_timeout(core::time::Duration::from_secs(5))
+    let got = rx
+        .recv_timeout(core::time::Duration::from_secs(5))
         .expect("de_thread never came back");
+    assert!(got.is_ok(), "nothing killed the caller: {:?}", got);
     assert_eq!(proc.thread_ids(), [me]);
+}
+
+/// Two threads of one process in `execve` at the same time each kill the
+/// other, then wait for the other to be gone. The wait has to end for a
+/// caller that is itself dying, as Linux's `TASK_KILLABLE` one does, or the
+/// two wait for each other for good: both unkillable, and the process with
+/// them. Here the caller is killed by the other exec while it waits, and the
+/// sibling it waits for never finishes (it is parked in its own `de_thread`).
+#[test]
+fn an_exec_killed_while_it_waits_for_its_siblings_gives_up() {
+    extern crate std;
+    let proc = a_process_with(43_396, 2);
+    let threads = proc.threads();
+    let caller = threads[0].clone();
+    let token = a_token(&proc);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (proc2, caller2) = (proc.clone(), caller.clone());
+    std::thread::spawn(move || {
+        let _ = tx.send(async_std::task::block_on(de_thread(
+            &caller2, &proc2, &token,
+        )));
+    });
+    // The other exec'ing thread, once the caller has killed it, kills the
+    // caller in turn -- and never signals THREAD_TERMINATED, because it is
+    // waiting for the caller.
+    let other = threads[1].clone();
+    while other.state() != ThreadState::Dying {
+        std::thread::sleep(core::time::Duration::from_millis(5));
+    }
+    zircon_object::task::Task::kill(caller.as_ref());
+
+    let got = rx
+        .recv_timeout(core::time::Duration::from_secs(5))
+        .expect("an exec killed by another exec waited for it forever");
+    assert_eq!(got, Err(LxError::EAGAIN));
+}
+
+/// The exec that comes second, already killed by the first, kills nobody:
+/// it would take down the thread that is about to run the new image.
+#[test]
+fn an_exec_whose_caller_is_already_dying_kills_nobody() {
+    extern crate std;
+    let proc = a_process_with(43_397, 2);
+    let threads = proc.threads();
+    let token = a_token(&proc);
+    zircon_object::task::Task::kill(threads[0].as_ref());
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (proc2, caller) = (proc.clone(), threads[0].clone());
+    std::thread::spawn(move || {
+        let _ = tx.send(async_std::task::block_on(de_thread(
+            &caller, &proc2, &token,
+        )));
+    });
+    let got = rx
+        .recv_timeout(core::time::Duration::from_secs(5))
+        .expect("a dying exec waited for the thread that killed it");
+
+    assert_eq!(got, Err(LxError::EAGAIN));
+    assert_ne!(
+        threads[1].state(),
+        ThreadState::Dying,
+        "the thread that won the race goes on with its exec"
+    );
 }
 
 /// The ordinary case: a shell forks and execs, single-threaded, and there is

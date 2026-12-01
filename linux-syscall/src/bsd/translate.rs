@@ -237,7 +237,7 @@ pub fn mmap_flags_to_linux(bsd: i32) -> LxResult<i32> {
         // pointer", refusing with `EINVAL` an `n` below `PAGE_SHIFT` or at
         // least `sizeof(void *) * NBBY`. Below a page used to be accepted
         // here as already true.
-        n if n < PAGE_SHIFT || n >= 64 => return Err(LxError::EINVAL),
+        n if !(PAGE_SHIFT..64).contains(&n) => return Err(LxError::EINVAL),
         // Every mapping this kernel hands out starts on a page boundary, so
         // a page is already true of it.
         PAGE_SHIFT => {}

@@ -564,6 +564,14 @@ pub fn context_entry(tt: u64, table: PhysAddr, aw: u64, did: u16) -> [u64; 2] {
     ]
 }
 
+/// The domain id a context entry names, `None` for one not present (a
+/// blocked device). What tells a domain going away whether the entry is
+/// still its own: the device may have been given to another driver, and
+/// another domain, while this one was still held somewhere.
+pub fn context_did(entry: [u64; 2]) -> Option<u16> {
+    (entry[0] & 1 != 0).then_some((entry[1] >> 8) as u16)
+}
+
 /// Second-level entry bits.
 pub const SL_READ: u64 = 1 << 0;
 pub const SL_WRITE: u64 = 1 << 1;
@@ -668,6 +676,20 @@ mod ir_tests {
         assert_eq!(lo, 0x23 | 1 << 13 | 1 << 15);
         assert_eq!(hi, 1 << 16 | 0x23 << 17);
         assert_eq!(ir::table_register(0x1234_5000), 0x1234_5007);
+    }
+
+    /// A domain going away reads the domain id back out of the context
+    /// entry to know whether the entry is still its own.
+    #[test]
+    fn the_context_entry_gives_back_the_domain_id_it_was_written_with() {
+        for did in [2, 0x00ff, 0x0100, 0xfffe] {
+            let e = context_entry(TT_TRANSLATE, 0x1234_5000, 2, did);
+            assert_eq!(context_did(e), Some(did));
+        }
+        let pt = context_entry(TT_PASS_THROUGH, 0, 2, 1);
+        assert_eq!(context_did(pt), Some(1));
+        assert_eq!(context_did([0, 0]), None, "blocked: no entry, no domain");
+        assert_eq!(context_did([0, 7 << 8]), None, "not present");
     }
 
     #[test]

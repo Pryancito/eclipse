@@ -41,6 +41,10 @@ pub(super) struct Smmu {
     evtq: PhysFrame,
     evtq_log2: u32,
     asids: Mutex<Vec<u16>>,
+    /// Every write of a stream table entry: a domain going away reads the
+    /// entry and aborts it only if it is still its own, with nothing in
+    /// between ([`Smmu::release_ste`]).
+    stes: Mutex<()>,
     faults: AtomicU64,
     /// The stream id of a requester id (the bridge's `iommu-map`).
     stream_of: fn(u16) -> Option<u32>,
@@ -147,6 +151,28 @@ impl Smmu {
     /// Replace stream `sid`'s entry: invalid first, so the unit never reads
     /// half of each, then the rest, then the word with the valid bit.
     fn set_ste(&self, sid: u32, ste: [u64; 8]) -> bool {
+        let _stes = self.stes.lock();
+        self.write_ste(sid, ste)
+    }
+
+    /// Leave stream `sid` aborting, but only while its entry still points
+    /// at the context descriptor `cd`. A domain can outlive its device's
+    /// release (a handle of its initiator kept elsewhere), and the stream
+    /// may by then be its next driver's, in a domain of its own: aborting
+    /// that one would cut the new driver's DMA. Whether it aborted.
+    fn release_ste(&self, sid: u32, cd: PhysAddr) -> bool {
+        let _stes = self.stes.lock();
+        let Some(at) = self.ste_at(sid) else {
+            return false;
+        };
+        // SAFETY: the entry `ste_at` found, through the linear map; every
+        // write to it is under `stes`, which is held.
+        let dw0 = unsafe { read_volatile(phys_to_virt(at) as *const u64) };
+        smmuv3::ste_is_s1_of(dw0, cd) && self.write_ste(sid, smmuv3::ste_abort())
+    }
+
+    /// [`set_ste`](Self::set_ste), with `stes` held.
+    fn write_ste(&self, sid: u32, ste: [u64; 8]) -> bool {
         let Some(at) = self.ste_at(sid) else {
             return false;
         };
@@ -193,7 +219,7 @@ struct Domain {
     sid: u32,
     asid: u16,
     root: PhysAddr,
-    _cd: PhysFrame,
+    cd: PhysFrame,
     tables: Mutex<Vec<PhysFrame>>,
 }
 
@@ -265,14 +291,23 @@ impl Drop for Domain {
     fn drop(&mut self) {
         // Aborting, not back to bypass, before a single table frame goes:
         // the device must never walk a freed table, and one that had a
-        // driver of its own never reaches every byte again.
-        self.smmu.set_ste(self.sid, smmuv3::ste_abort());
+        // driver of its own never reaches every byte again. When its next
+        // driver already has a domain of its own, that is left alone.
+        let aborted = self.smmu.release_ste(self.sid, self.cd.paddr());
         self.smmu.run(&[cmd::tlbi_asid(self.asid)]);
         self.smmu.give_asid(self.asid);
-        crate::klog_info!(
-            "iommu: stream {:#x} blocked until its next driver",
-            self.sid
-        );
+        if aborted {
+            crate::klog_info!(
+                "iommu: stream {:#x} blocked until its next driver",
+                self.sid
+            );
+        } else {
+            crate::klog_info!(
+                "iommu: stream {:#x}: asid {} gone, after the stream had moved on",
+                self.sid,
+                self.asid
+            );
+        }
     }
 }
 
@@ -291,8 +326,11 @@ impl IommuUnit for Smmu {
         }
         let smmu = unit()?;
         let asid = self.take_asid()?;
-        let root = PhysFrame::new_zero()?;
-        let cd = PhysFrame::new_zero()?;
+        // Out of frames, the id goes back: it was never in the unit.
+        let (Some(root), Some(cd)) = (PhysFrame::new_zero(), PhysFrame::new_zero()) else {
+            self.give_asid(asid);
+            return None;
+        };
         let ips = self.caps.oas.min(5);
         let desc = smmuv3::cd(root.paddr(), ips, asid);
         let cd_va = phys_to_virt(cd.paddr()) as *mut u64;
@@ -319,7 +357,7 @@ impl IommuUnit for Smmu {
             sid,
             asid,
             root: root_pa,
-            _cd: cd,
+            cd,
             tables: Mutex::new(alloc::vec![root]),
         }))
     }
@@ -399,6 +437,7 @@ pub(super) fn init(regs: VirtAddr, base: PhysAddr, stream_of: fn(u16) -> Option<
         evtq,
         evtq_log2: caps.evtq_log2.min(EVTQ_LOG2),
         asids: Mutex::new(Vec::new()),
+        stes: Mutex::new(()),
         faults: AtomicU64::new(0),
         stream_of,
     };

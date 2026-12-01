@@ -87,7 +87,7 @@ impl Pipe {
         // on it, so a reader parked until a writer comes would be woken by
         // a writer that went before it opened, over and over.
         d.eventbus.clear(Event::CLOSED);
-        for waker in d.partner_waiters.drain(..) {
+        for (_, waker) in d.partner_waiters.drain(..) {
             waker.wake();
         }
         let partner = match pipe.direction {
@@ -111,24 +111,75 @@ impl Pipe {
     /// `partner` was taken, even if it has been closed again.
     ///
     /// Not interruptible by itself: the open that waits wraps it in
-    /// `process::interruptible`, and dropping it leaves its waker behind
-    /// for the next open of the FIFO to wake and drop.
+    /// `process::interruptible`, which drops it for a signal. Dropped, it
+    /// takes its waker back off the pipe ([`PartnerWait`]); it used to
+    /// leave it there, holding the interrupted task, until some later open
+    /// of the FIFO woke it for nothing.
     pub fn partner(&self, partner: FifoPartner) -> impl Future<Output = ()> + '_ {
-        core::future::poll_fn(move |cx| {
-            let mut data = self.data.lock();
-            let opened = if self.reads() {
-                data.w_counter
-            } else {
-                data.r_counter
-            };
-            if opened != partner.seen {
-                return Poll::Ready(());
+        PartnerWait {
+            pipe: self,
+            seen: partner.seen,
+            id: None,
+        }
+    }
+}
+
+/// The wait behind [`Pipe::partner`].
+struct PartnerWait<'a> {
+    pipe: &'a Pipe,
+    seen: u64,
+    /// The id this wait's waker is listed under, while it may be listed.
+    id: Option<u64>,
+}
+
+impl Drop for PartnerWait<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.pipe
+                .data
+                .lock()
+                .partner_waiters
+                .retain(|(i, _)| *i != id);
+        }
+    }
+}
+
+impl Future for PartnerWait<'_> {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.as_mut().get_mut();
+        let mut data = this.pipe.data.lock();
+        let opened = if this.pipe.reads() {
+            data.w_counter
+        } else {
+            data.r_counter
+        };
+        if opened != this.seen {
+            if let Some(id) = this.id.take() {
+                data.partner_waiters.retain(|(i, _)| *i != id);
             }
-            if !data.partner_waiters.iter().any(|w| w.will_wake(cx.waker())) {
-                data.partner_waiters.push(cx.waker().clone());
+            return Poll::Ready(());
+        }
+        // Listed, or listed again: an open drains the whole list when it
+        // wakes it.
+        match this.id {
+            Some(id) => match data.partner_waiters.iter_mut().find(|(i, _)| *i == id) {
+                Some(slot) => {
+                    if !slot.1.will_wake(cx.waker()) {
+                        slot.1 = cx.waker().clone();
+                    }
+                }
+                None => data.partner_waiters.push((id, cx.waker().clone())),
+            },
+            None => {
+                let id = data.next_partner_waiter;
+                data.next_partner_waiter += 1;
+                data.partner_waiters.push((id, cx.waker().clone()));
+                this.id = Some(id);
             }
-            Poll::Pending
-        })
+        }
+        Poll::Pending
     }
 }
 
@@ -314,6 +365,30 @@ mod tests {
         assert!(wait.as_mut().poll(&mut cx).is_ready());
         assert_eq!(w.write_at(0, b"w"), Ok(1));
         assert_eq!(read(&r, 1).unwrap(), b"w");
+    }
+
+    /// An open that gives up waiting (a signal, which drops the wait) takes
+    /// its waker with it. It used to stay on the pipe, holding the task,
+    /// until the next open of the FIFO woke it for nothing.
+    #[test]
+    fn an_open_that_stops_waiting_leaves_no_waker_behind() {
+        let node = a_fifo();
+        // Somebody keeps the pipe alive meanwhile.
+        let (_r, keep) = open(&node, RD).unwrap();
+        let _keep = keep.expect("nobody at the other end");
+        let (count, waker) = counting();
+        let mut cx = Context::from_waker(&waker);
+        for _ in 0..3 {
+            let (r, partner) = open(&node, RD).unwrap();
+            let mut wait = Box::pin(r.partner(partner.expect("no writer")));
+            assert!(wait.as_mut().poll(&mut cx).is_pending());
+            assert!(wait.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(r.data.lock().partner_waiters.len(), 1);
+            drop(wait);
+            assert!(r.data.lock().partner_waiters.is_empty());
+        }
+        drop(now(&node, WR));
+        assert_eq!(woken(&count), 0, "nobody was left to wake");
     }
 
     /// `O_RDWR` opens at once, reads what it wrote, and is its own writer

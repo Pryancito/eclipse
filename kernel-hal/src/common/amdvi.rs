@@ -263,6 +263,14 @@ pub fn dte_blocked(did: u16) -> [u64; 2] {
     [DTE_V | DTE_TV, did as u64]
 }
 
+/// The domain id the first two qwords of a device table entry name, `None`
+/// for an entry not valid. What tells a domain going away whether the entry
+/// is still its own: the device may have been given to another driver, and
+/// another domain, while this one was still held somewhere.
+pub fn dte_domain(dte: [u64; 2]) -> Option<u16> {
+    (dte[0] & DTE_V != 0).then_some(dte[1] as u16)
+}
+
 /// The third qword of a device table entry: interrupts valid (IV), and
 /// how they are handled (IntCtl, bits 61:60 of the qword).
 const DTE_IV: u64 = 1 << 0;
@@ -601,6 +609,17 @@ mod tests {
                 address: 0x7654_3000
             }
         );
+    }
+
+    /// A domain going away reads the domain id back out of the entry to
+    /// know whether it is still its own.
+    #[test]
+    fn the_device_table_entry_gives_back_the_domain_id_it_was_written_with() {
+        assert_eq!(dte_domain(dte_translate(0xabc_d000, 7)), Some(7));
+        assert_eq!(dte_domain(dte_translate(0xabc_d000, 0xfffe)), Some(0xfffe));
+        assert_eq!(dte_domain(dte_blocked(1)), Some(1));
+        assert_eq!(dte_domain(dte_pass_through(1)), Some(1));
+        assert_eq!(dte_domain([0, 7]), None, "not valid");
     }
 
     #[derive(Default)]

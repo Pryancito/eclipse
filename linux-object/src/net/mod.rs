@@ -1778,9 +1778,28 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
         }
         self.write(data, to)
     }
-    /// Take up to `_max` file descriptors the peer attached via `SCM_RIGHTS`.
-    fn recv_fds(&self, _max: usize) -> alloc::vec::Vec<Arc<dyn FileLike>> {
-        alloc::vec::Vec::new()
+    /// Wait until a send of a `need`-byte message would not block, for a
+    /// blocking `sendmsg` that got `EAGAIN`. `None`: the socket has no wait
+    /// of its own, and `POLLOUT` is the answer.
+    async fn wait_send_room(&self, _need: usize) -> Option<LxResult<()>> {
+        None
+    }
+    /// `recvmsg`: read (or, with `peek`, peek) into `data`, and take the
+    /// file descriptors the peer attached via `SCM_RIGHTS` to what was
+    /// read, detached with the bytes so that no other read can take them.
+    /// What the caller does not install it drops, as `scm_detach_fds`
+    /// does, with `MSG_CTRUNC`.
+    async fn recv_msg(
+        &self,
+        data: &mut [u8],
+        peek: bool,
+    ) -> (SysResult, Endpoint, alloc::vec::Vec<Arc<dyn FileLike>>) {
+        let (read, from) = if peek {
+            self.peek(data).await
+        } else {
+            self.read(data).await
+        };
+        (read, from, alloc::vec::Vec::new())
     }
     /// Set a socket option.
     ///

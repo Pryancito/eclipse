@@ -460,15 +460,41 @@ fn kill_siblings(proc: &Arc<Process>, me: KoID) -> Vec<Arc<Thread>> {
 /// `THREAD_TERMINATED` a step before it takes the thread out of its process,
 /// and the leader's tid is about to be handed on (see
 /// `ThreadExt::successor_as_leader`).
-async fn de_thread(proc: &Arc<Process>, me: KoID, _past_every_check: &ExecPreflight) {
-    for t in kill_siblings(proc, me) {
+///
+/// `EAGAIN` -- Linux's `killed:` label -- when the caller is itself to die
+/// before its siblings are gone: `execve` must then stop where it is, and the
+/// run loop carries the death out on the way out of the syscall.
+async fn de_thread(
+    caller: &Arc<Thread>,
+    proc: &Arc<Process>,
+    _past_every_check: &ExecPreflight,
+) -> LxResult<()> {
+    // Two threads of one process in `execve` at once each kill the other.
+    // The one that comes second is already dying and must not kill anyone:
+    // Linux's `signal_group_exit()` check, under the lock that makes it
+    // exact. Without that lock the two can still cross; the killable waits
+    // below are what make that case end.
+    if linux_object::process::fatal_signal_pending(caller) {
+        return Err(LxError::EAGAIN);
+    }
+    for t in kill_siblings(proc, caller.id()) {
         let id = t.id();
         let obj: Arc<dyn KernelObject> = t;
-        obj.wait_signal(Signal::THREAD_TERMINATED).await;
+        // `TASK_KILLABLE`, as Linux's `de_thread` waits. A raw wait here was
+        // a pair of exec'ing threads that had killed each other, each asleep
+        // until the other was gone: both unkillable, and the process with
+        // them, for good.
+        killable_on(caller, obj.wait_signal(Signal::THREAD_TERMINATED))
+            .await
+            .ok_or(LxError::EAGAIN)?;
         while proc.thread_ids().contains(&id) {
+            if linux_object::process::fatal_signal_pending(caller) {
+                return Err(LxError::EAGAIN);
+            }
             kernel_hal::thread::yield_now().await;
         }
     }
+    Ok(())
 }
 
 /// The signal the parent is to get when this child exits, out of a legacy
@@ -1701,7 +1727,12 @@ impl Syscall<'_> {
         // longer the program that asked. Linux calls `de_thread()` from
         // `begin_new_exec()`, after the `bprm` is built, for this reason; see
         // [`ExecPreflight`], which is what makes the order hold.
-        de_thread(self.zircon_process(), self.thread.id(), &past_every_check).await;
+        de_thread(
+            &self.thread.inner(),
+            self.zircon_process(),
+            &past_every_check,
+        )
+        .await?;
         // `exec_mm_release()` -> `futex_exec_release()`: a robust lock this
         // thread holds in memory another process shares outlives the image
         // that took it, and nobody in the new one knows to unlock it. Before
