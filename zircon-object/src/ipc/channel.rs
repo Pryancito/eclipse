@@ -1,12 +1,12 @@
 use {
     crate::object::*,
-    alloc::collections::VecDeque,
+    alloc::collections::{BTreeMap, VecDeque},
     alloc::sync::{Arc, Weak},
     alloc::vec::Vec,
     core::convert::TryInto,
     core::future::Future,
     core::pin::Pin,
-    core::sync::atomic::{AtomicU32, Ordering},
+    core::sync::atomic::{AtomicBool, AtomicU32, Ordering},
     core::task::{Context, Poll, Waker},
     kernel_hal::sync::Mutex,
 };
@@ -31,7 +31,7 @@ pub struct Channel {
     base: KObjectBase,
     _counter: CountHelper,
     peer: Weak<Channel>,
-    recv_queue: Mutex<VecDeque<T>>,
+    recv_queue: Mutex<MsgQueue>,
     call_reply: Mutex<ReplyTable>,
     next_txid: AtomicU32,
 }
@@ -110,6 +110,52 @@ impl ReplyTable {
 
 type T = MessagePacket;
 type TxID = u32;
+
+/// An endpoint's unread messages and what they are charged to: see
+/// [`QueueAccount`]. Read through `Deref`; every change goes through the
+/// methods, which keep the two in step.
+#[derive(Default)]
+struct MsgQueue {
+    msgs: VecDeque<T>,
+    charges: ChargedRuns,
+}
+
+impl core::ops::Deref for MsgQueue {
+    type Target = VecDeque<T>;
+    fn deref(&self) -> &VecDeque<T> {
+        &self.msgs
+    }
+}
+
+impl MsgQueue {
+    /// Charge a message of `cost` about to be queued to `to`, or
+    /// `NO_MEMORY`. Uncharged messages (`to` is `None`) are counted too, so
+    /// what is read later is given back to the right account: see
+    /// `ChargedRuns`.
+    #[inline(always)]
+    fn charge(&mut self, to: Option<Arc<dyn QueueAccount>>, cost: usize) -> ZxResult {
+        self.charges.charge(to, cost)
+    }
+
+    /// Queue `msg`, charged by [`charge`](Self::charge) just before.
+    #[inline(always)]
+    fn push_back(&mut self, msg: T) {
+        self.msgs.push_back(msg);
+    }
+
+    #[inline(always)]
+    fn pop_front(&mut self) -> Option<T> {
+        let msg = self.msgs.pop_front()?;
+        self.charges.release(msg.cost());
+        Some(msg)
+    }
+
+    /// Every message, with every charge given back.
+    fn take_all(&mut self) -> VecDeque<T> {
+        self.charges.clear();
+        core::mem::take(&mut self.msgs)
+    }
+}
 
 /// How many messages one endpoint may hold unread before the writer that
 /// put one more there is told about it: Zircon's `kMaxPendingMessageCount`.
@@ -206,6 +252,47 @@ impl Channel {
     /// [`MAX_PENDING_MESSAGE_COUNT`]. A reply that a parked `call` took
     /// counts as nothing pending.
     pub fn write_counted(&self, msg: T) -> ZxResult<usize> {
+        self.write_below(msg, usize::MAX, None)
+    }
+
+    /// [`write_counted`](Self::write_counted), with the message charged to
+    /// `to` while it is queued (see [`QueueAccount`]): `NO_MEMORY`, and
+    /// nothing queued, when the account refuses it. A reply that a parked
+    /// `call` takes is queued nowhere and charged nothing.
+    pub fn write_charged(&self, msg: T, to: Option<Arc<dyn QueueAccount>>) -> ZxResult<usize> {
+        self.write_below(msg, usize::MAX, to)
+    }
+
+    /// Write a packet unless the peer already holds `limit` messages
+    /// unread, in which case nothing is queued and the answer is
+    /// `SHOULD_WAIT`. The look and the push are one hold of the peer's
+    /// queue lock, so concurrent writers cannot take it past `limit`.
+    ///
+    /// For a writer that has no thread to raise the
+    /// `ZX_EXCP_POLICY_CODE_CHANNEL_FULL_WRITE` exception on -- the Linux
+    /// gateway's `ECLIPSE_CHANNEL_REPLY_WAIT` -- and must still keep a peer
+    /// that never reads to [`MAX_PENDING_MESSAGE_COUNT`]. A reply that a
+    /// parked `call` takes is never refused: it queues nothing.
+    ///
+    /// The message is charged to `to` as by [`write_charged`](Self::write_charged).
+    pub fn write_within(
+        &self,
+        msg: T,
+        limit: usize,
+        to: Option<Arc<dyn QueueAccount>>,
+    ) -> ZxResult {
+        self.write_below(msg, limit, to).map(|_| ())
+    }
+
+    // Inlined so that the uncharged writers' `None` is a constant: no
+    // account to pass along or drop on the way.
+    #[inline(always)]
+    fn write_below(
+        &self,
+        msg: T,
+        limit: usize,
+        to: Option<Arc<dyn QueueAccount>>,
+    ) -> ZxResult<usize> {
         let peer = self.peer.upgrade().ok_or(ZxError::PEER_CLOSED)?;
         // check first 4 bytes: whether it is a call reply?
         let txid = msg.get_txid();
@@ -227,7 +314,7 @@ impl Channel {
         } else {
             msg
         };
-        peer.push_general(msg)
+        peer.push_general_below(msg, limit, to)
     }
 
     /// Send a message to a channel and await a reply.
@@ -261,7 +348,18 @@ impl Channel {
     #[allow(clippy::type_complexity)]
     pub fn call_counted(
         self: &Arc<Self>,
+        msg: T,
+    ) -> ZxResult<(usize, impl Future<Output = ZxResult<T>> + '_)> {
+        self.call_charged(msg, None)
+    }
+
+    /// [`call_counted`](Self::call_counted), with the request charged to
+    /// `to` while it is queued, as by [`write_charged`](Self::write_charged).
+    #[allow(clippy::type_complexity)]
+    pub fn call_charged(
+        self: &Arc<Self>,
         mut msg: T,
+        to: Option<Arc<dyn QueueAccount>>,
     ) -> ZxResult<(usize, impl Future<Output = ZxResult<T>> + '_)> {
         assert!(msg.data.len() >= 4);
         let peer = self.peer.upgrade().ok_or(ZxError::PEER_CLOSED)?;
@@ -278,7 +376,7 @@ impl Channel {
             txid,
             done: false,
         };
-        let pending = peer.push_general(msg)?;
+        let pending = peer.push_general_below(msg, usize::MAX, to)?;
         Ok((pending, reply))
     }
 
@@ -286,7 +384,32 @@ impl Channel {
     /// are queued with it, the limit included: see
     /// [`MAX_PENDING_MESSAGE_COUNT`] for why none is ever refused.
     fn push_general(&self, msg: T) -> ZxResult<usize> {
+        self.push_general_below(msg, usize::MAX, None)
+    }
+
+    /// [`push_general`](Self::push_general), refused with `SHOULD_WAIT`
+    /// when `limit` messages are already queued, and with `NO_MEMORY` when
+    /// `to` refuses its charge. A refused message is dropped -- its handles
+    /// closed, as a failed `zx_channel_write` closes them -- once the queue's
+    /// lock is let go.
+    #[inline(always)]
+    fn push_general_below(
+        &self,
+        msg: T,
+        limit: usize,
+        to: Option<Arc<dyn QueueAccount>>,
+    ) -> ZxResult<usize> {
         let mut send_queue = self.recv_queue.lock();
+        if send_queue.len() >= limit {
+            drop(send_queue);
+            drop(msg);
+            return Err(ZxError::SHOULD_WAIT);
+        }
+        if let Err(e) = send_queue.charge(to, msg.cost()) {
+            drop(send_queue);
+            drop(msg);
+            return Err(e);
+        }
         send_queue.push_back(msg);
         if send_queue.len() == 1 {
             self.base.signal_set(Signal::READABLE);
@@ -306,6 +429,15 @@ impl Channel {
     /// Is peer channel closed?
     fn peer_closed(&self) -> bool {
         self.peer.strong_count() == 0
+    }
+
+    /// Does a message on this endpoint carry a handle to a channel?
+    fn holds_channels(&self) -> bool {
+        self.recv_queue.lock().iter().any(|msg| {
+            msg.handles
+                .iter()
+                .any(|handle| handle.object.downcast_ref::<Channel>().is_some())
+        })
     }
 }
 
@@ -379,6 +511,10 @@ impl Drop for Channel {
             for waker in wakers {
                 waker.wake();
             }
+            // The survivor can be read no more by anything that has no
+            // handle to it, and it is peer-closed now: if every handle to it
+            // is in a queue nobody can read either, it is garbage.
+            collect_cycles(peer, 0);
         }
         // The messages nobody read go with this endpoint, and with them the
         // handles in flight in them. A handle that held the last reference
@@ -391,13 +527,229 @@ impl Drop for Channel {
         // messages join this loop, so the drop is as deep as one level
         // whatever the nesting. Only a close with handles in flight gets here;
         // reads and writes never do.
-        let mut unread: Vec<T> = {
+        let unread: Vec<T> = {
             let mut queue = self.recv_queue.lock();
             if queue.iter().all(|msg| msg.handles.is_empty()) {
                 return;
             }
-            core::mem::take(&mut *queue).into()
+            queue.take_all().into()
         };
+        drop_unread(unread);
+    }
+}
+
+// ---- Cycles of channels that only hold each other --------------------
+//
+// A handle in flight is a live `Handle`, so an endpoint whose handles all
+// sit in queues that only it -- or other endpoints in the same position --
+// could read is kept alive by itself: `write(a1, [c0])`, `write(c1, [a0])`,
+// close `a1` and `c1`, and `a0` and `c0` each hold the only handle to the
+// other, with whatever VMOs and channels their messages carry, for as long
+// as the kernel runs. The death of the process does not free them: they are
+// in no handle table. Zircon has the same leak.
+//
+// What follows finds such a set when it forms, and drains it. A set forms
+// at one of two moments: an endpoint's peer goes (`Channel::drop` calls
+// [`collect_cycles`] on the survivor), or a handle to a peer-closed endpoint
+// is closed while others remain (`Handle`'s drop calls [`handle_dropped`]).
+// Neither is on the path of a read or a write. The walk starts there and
+// goes only through peer-closed endpoints, whose queues can shrink but never
+// grow; an endpoint whose peer is still there is treated as reachable. It is
+// trial deletion over that subgraph: every endpoint with a reference from
+// outside it -- a `Handle` in a table, in a queue outside the walk, in a
+// parked call's reply, or a bare `Arc` some kernel code keeps -- is live, and
+// so is everything its queue reaches; what is left is garbage. The queue
+// lengths are taken again after the counts, and any change (a read, which
+// needs a handle from outside) calls the collection off: the cost of a race
+// is a cycle left, never a queue emptied under a reader.
+//
+// Limits, all on the side of leaking rather than freeing wrongly: a walk
+// past `CYCLE_WALK_MAX_*` is abandoned; a handle closed while another CPU is
+// collecting is looked at by that collection, which may still see the
+// closing handle's reference and keep the set.
+
+/// The most endpoints one collection walks before giving up.
+const CYCLE_WALK_MAX_NODES: usize = 1024;
+/// The most handles in flight one collection looks at before giving up.
+const CYCLE_WALK_MAX_HANDLES: usize = 1 << 16;
+
+/// Some CPU is in [`collect_cycles`]; candidates found meanwhile wait in
+/// [`CYCLE_CANDIDATES`] for it, which also keeps collections from nesting.
+static COLLECTING: AtomicBool = AtomicBool::new(false);
+static CYCLE_CANDIDATES: Mutex<Vec<Arc<Channel>>> = Mutex::new(Vec::new());
+
+/// Called by `Handle`'s drop, after the census has counted it out, with the
+/// handle's own reference to `object` still held.
+pub(crate) fn handle_dropped(object: &Arc<dyn KernelObject>) {
+    let Some(channel) = object.downcast_ref::<Channel>() else {
+        return;
+    };
+    // No handle left: nothing can be a cycle through it, and the last
+    // `Arc` going is `Channel::drop`'s business.
+    if !channel.peer_closed() || object.handle_count() == 0 {
+        return;
+    }
+    if let Ok(channel) = object.clone().downcast_arc::<Channel>() {
+        // One reference more than the walk can see: the dying handle's.
+        collect_cycles(channel, 1);
+    }
+}
+
+/// Find and drain the garbage reachable from `start`, which this call holds
+/// one reference to; `extra` more are held by the caller and are no
+/// reference from outside.
+fn collect_cycles(start: Arc<Channel>, extra: usize) {
+    if !start.peer_closed() || !start.holds_channels() {
+        return;
+    }
+    if COLLECTING
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        // Looked at by the collection under way, once the caller's own
+        // reference is gone if that collection is this CPU's.
+        CYCLE_CANDIDATES.lock().push(start);
+        return;
+    }
+    let mut next = Some((start, extra));
+    loop {
+        while let Some((channel, extra)) = next
+            .take()
+            .or_else(|| CYCLE_CANDIDATES.lock().pop().map(|c| (c, 0)))
+        {
+            let (garbage, walked) = find_garbage(channel, extra);
+            drop_unread(garbage);
+            // The walk's references go last: an endpoint freed here finds
+            // its queue empty.
+            drop(walked);
+        }
+        COLLECTING.store(false, Ordering::Release);
+        // A candidate pushed after the last pop and before the store.
+        if CYCLE_CANDIDATES.lock().is_empty()
+            || COLLECTING
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+    }
+}
+
+struct WalkNode {
+    channel: Arc<Channel>,
+    /// The queue's length when it was walked.
+    len: usize,
+    /// Handles to it found in the walked queues.
+    internal: usize,
+    /// The walked endpoints its queue holds handles to.
+    edges: Vec<usize>,
+    live: bool,
+}
+
+impl WalkNode {
+    fn new(channel: Arc<Channel>) -> Self {
+        WalkNode {
+            channel,
+            len: 0,
+            internal: 0,
+            edges: Vec::new(),
+            live: false,
+        }
+    }
+}
+
+/// The messages of the garbage reachable from `start`, taken out of their
+/// queues, and the walk's references, to be dropped after them.
+fn find_garbage(start: Arc<Channel>, extra: usize) -> (Vec<T>, Vec<WalkNode>) {
+    let key = |c: &Channel| c as *const Channel as usize;
+    let mut index = BTreeMap::new();
+    index.insert(key(&start), 0usize);
+    let mut nodes = alloc::vec![WalkNode::new(start)];
+    let mut handles_seen = 0;
+    let mut i = 0;
+    while i < nodes.len() {
+        let mut edges = Vec::new();
+        let channel = nodes[i].channel.clone();
+        let queue = channel.recv_queue.lock();
+        nodes[i].len = queue.len();
+        for handle in queue.iter().flat_map(|msg| msg.handles.iter()) {
+            handles_seen += 1;
+            if handles_seen > CYCLE_WALK_MAX_HANDLES {
+                drop(queue);
+                return (Vec::new(), nodes);
+            }
+            let Some(target) = handle.object.downcast_ref::<Channel>() else {
+                continue;
+            };
+            if !target.peer_closed() {
+                continue;
+            }
+            let j = match index.get(&key(target)) {
+                Some(&j) => j,
+                None => {
+                    if nodes.len() == CYCLE_WALK_MAX_NODES {
+                        drop(queue);
+                        return (Vec::new(), nodes);
+                    }
+                    let Ok(target) = handle.object.clone().downcast_arc::<Channel>() else {
+                        continue;
+                    };
+                    index.insert(key(&target), nodes.len());
+                    nodes.push(WalkNode::new(target));
+                    nodes.len() - 1
+                }
+            };
+            nodes[j].internal += 1;
+            edges.push(j);
+        }
+        drop(queue);
+        nodes[i].edges = edges;
+        i += 1;
+    }
+    // Referenced from outside the walk: more handles than the walk found,
+    // or more `Arc`s than those handles, the walk's own and the caller's.
+    // (`channel` above, the walk's second reference to each, is gone.)
+    let mut stack = Vec::new();
+    for (i, node) in nodes.iter_mut().enumerate() {
+        let allowed = node.internal + 1 + if i == 0 { extra } else { 0 };
+        if node.channel.base.handle_count() > node.internal
+            || Arc::strong_count(&node.channel) > allowed
+        {
+            node.live = true;
+            stack.push(i);
+        }
+    }
+    while let Some(i) = stack.pop() {
+        for k in 0..nodes[i].edges.len() {
+            let j = nodes[i].edges[k];
+            if !nodes[j].live {
+                nodes[j].live = true;
+                stack.push(j);
+            }
+        }
+    }
+    if nodes.iter().all(|node| node.live) {
+        return (Vec::new(), nodes);
+    }
+    // Nothing read in the meantime, or the counts above may be stale.
+    if nodes
+        .iter()
+        .any(|node| node.channel.recv_queue.lock().len() != node.len)
+    {
+        return (Vec::new(), nodes);
+    }
+    let mut garbage = Vec::new();
+    for node in nodes.iter().filter(|node| !node.live) {
+        garbage.extend(node.channel.recv_queue.lock().take_all());
+    }
+    (garbage, nodes)
+}
+
+/// Drop messages nobody will read, and the handles in flight in them,
+/// without recursing into the channels those handles kept alive: see
+/// `Channel::drop`.
+fn drop_unread(mut unread: Vec<T>) {
+    {
         while let Some(msg) = unread.pop() {
             for handle in msg.handles {
                 let object = handle.object.clone();
@@ -408,7 +760,10 @@ impl Drop for Channel {
                 };
                 if let Some(channel) = Arc::into_inner(channel) {
                     unread.extend(
-                        core::mem::take(&mut *channel.recv_queue.lock())
+                        channel
+                            .recv_queue
+                            .lock()
+                            .take_all()
                             .into_iter()
                             .filter(|msg| !msg.handles.is_empty()),
                     );
@@ -431,6 +786,15 @@ pub struct MessagePacket {
 }
 
 impl MessagePacket {
+    /// What this message costs the kernel's heap while it is queued, as it
+    /// is charged to its writer: its bytes, its handles and itself.
+    #[inline(always)]
+    pub fn cost(&self) -> usize {
+        self.data.len()
+            + self.handles.len() * core::mem::size_of::<Handle>()
+            + core::mem::size_of::<MessagePacket>()
+    }
+
     /// Set txid (the first 4 bytes)
     pub fn set_txid(&mut self, txid: TxID) {
         if self.data.len() >= core::mem::size_of::<TxID>() {
@@ -454,7 +818,6 @@ mod tests {
     use alloc::boxed::Box;
     use core::future::Future;
     use core::pin::Pin;
-    use core::sync::atomic::*;
     use core::task::{Context, Poll, Waker};
     use core::time::Duration;
 
@@ -788,6 +1151,100 @@ mod tests {
         );
     }
 
+    /// `write_within` refuses, and queues nothing, once the peer holds
+    /// `limit` messages; a reply a parked call takes is never refused.
+    #[test]
+    fn a_write_within_a_limit_is_refused_once_the_peer_holds_that_many() {
+        let (channel0, channel1) = Channel::create();
+        for _ in 0..3 {
+            channel0.write_within(message(b"fill"), 3, None).unwrap();
+        }
+        assert_eq!(
+            channel0.write_within(message(b"one too many"), 3, None),
+            Err(ZxError::SHOULD_WAIT)
+        );
+        assert_eq!(channel0.peer_pending(), 3, "nothing was queued");
+        channel1.read().unwrap();
+        channel0
+            .write_within(message(b"room again"), 3, None)
+            .unwrap();
+        assert_eq!(channel0.peer_pending(), 3);
+
+        let (caller, callee) = Channel::create();
+        callee.write_within(message(b"fill"), 1, None).unwrap();
+        let mut call: Pin<Box<dyn Future<Output = ZxResult<MessagePacket>>>> =
+            Box::pin(caller.call(message(b"call")));
+        assert!(call
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        let request = callee.read().unwrap();
+        assert_eq!(
+            callee.write_within(request, 1, None),
+            Ok(()),
+            "a reply the parked call takes queues nothing"
+        );
+        assert!(matches!(
+            call.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Ok(_))
+        ));
+    }
+
+    /// A charged write holds its message's cost on the writer's account
+    /// while it is queued: refused with `NO_MEMORY` (nothing queued, its
+    /// handles closed) past the account's limit, given back by the read,
+    /// and given back when the endpoint dies with it unread.
+    #[test]
+    fn a_charged_message_is_given_back_on_read_and_on_the_endpoints_death() {
+        use crate::object::test_account::TestAccount;
+        let cost = message(b"0123456789").cost();
+        let account = TestAccount::with_limit(3 * cost);
+        let to = || Some(account.clone() as Arc<dyn QueueAccount>);
+        let (writer, reader) = Channel::create();
+        for _ in 0..3 {
+            writer.write_charged(message(b"0123456789"), to()).unwrap();
+        }
+        assert_eq!(account.charged(), 3 * cost);
+        let event = crate::signal::Event::new();
+        let mut refused = message(b"0123456789");
+        refused
+            .handles
+            .push(Handle::new(event.clone(), Rights::DEFAULT_EVENT));
+        assert_eq!(
+            writer.write_charged(refused, to()),
+            Err(ZxError::NO_MEMORY),
+            "the quota, not the heap"
+        );
+        assert_eq!(reader.recv_queue.lock().len(), 3, "nothing was queued");
+        assert_eq!(
+            event.handle_count(),
+            0,
+            "the refused message's handle is closed"
+        );
+        // Uncharged messages between charged ones take nothing back early.
+        writer.write(message(b"free")).unwrap();
+        reader.read().unwrap();
+        assert_eq!(account.charged(), 2 * cost, "the read gives back");
+        writer.write_charged(message(b"0123456789"), to()).unwrap();
+        assert_eq!(account.charged(), 3 * cost);
+        drop(writer);
+        assert_eq!(account.charged(), 3 * cost, "unread, still held");
+        drop(reader);
+        assert_eq!(account.charged(), 0, "the endpoint's death gives back");
+
+        // And a reply a parked call takes is queued nowhere, charged nothing.
+        let (caller, callee) = Channel::create();
+        let mut call: Pin<Box<dyn Future<Output = ZxResult<MessagePacket>>>> =
+            Box::pin(caller.call(message(b"call")));
+        assert!(call
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        let request = callee.read().unwrap();
+        callee.write_charged(request, to()).unwrap();
+        assert_eq!(account.charged(), 0);
+    }
+
     /// A `call` is a write to the peer, and the one past the limit says so
     /// the same way: the count comes back before the reply is waited for,
     /// so the syscall layer can raise the policy exception that keeps a
@@ -988,6 +1445,132 @@ mod tests {
     /// hundred bytes of kernel stack a level: tens of thousands of levels
     /// went straight through any kernel stack. Run on a thread with a small
     /// stack, it crashed the test binary.
+    fn carrying(object: Arc<dyn KernelObject>) -> MessagePacket {
+        MessagePacket {
+            data: Vec::new(),
+            handles: alloc::vec![Handle::new(object, Rights::DEFAULT_CHANNEL)],
+        }
+    }
+
+    /// Whether `weak` is gone, given a moment: a collection that another
+    /// test's thread is running picks up the candidates found meanwhile.
+    fn freed<X>(weak: &Weak<X>) -> bool {
+        extern crate std;
+        for _ in 0..2000 {
+            if weak.strong_count() == 0 {
+                return true;
+            }
+            std::thread::sleep(core::time::Duration::from_millis(1));
+        }
+        false
+    }
+
+    /// `write(a, [b])` with `b` the peer of `a`: the handle lands in `b`'s
+    /// own queue. Once `a` closes, nothing but `b` holds `b`, nor what its
+    /// messages carry. (The syscall layer refuses this write; the object
+    /// must still not keep the pair alive if it is made.)
+    #[test]
+    fn an_endpoint_that_holds_its_only_handle_is_freed_when_its_peer_goes() {
+        let (a, b) = Channel::create();
+        let cargo = crate::signal::Event::new();
+        let cargo_weak = Arc::downgrade(&cargo);
+        b.write(carrying(cargo)).unwrap(); // lands on a
+        let b_weak = Arc::downgrade(&b);
+        a.write(carrying(b)).unwrap(); // b's handle on b's own queue
+        a.write(message(b"data")).unwrap();
+        assert!(b_weak.strong_count() == 1);
+        drop(a);
+        assert!(freed(&b_weak), "b kept itself alive");
+        assert!(freed(&cargo_weak));
+    }
+
+    /// The longer cycle: `a0`'s queue holds `c0`, `c0`'s queue holds `a0`,
+    /// and their peers close. Found when the second peer goes.
+    #[test]
+    fn two_endpoints_holding_each_other_are_freed_when_their_peers_go() {
+        for close_a_first in [true, false] {
+            let (a0, a1) = Channel::create();
+            let (c0, c1) = Channel::create();
+            let cargo = crate::signal::Event::new();
+            let cargo_weak = Arc::downgrade(&cargo);
+            a1.write(carrying(cargo)).unwrap();
+            let (a0_weak, c0_weak) = (Arc::downgrade(&a0), Arc::downgrade(&c0));
+            a1.write(carrying(c0)).unwrap();
+            c1.write(carrying(a0)).unwrap();
+            if close_a_first {
+                drop(a1);
+                assert!(a0_weak.strong_count() > 0);
+                drop(c1);
+            } else {
+                drop(c1);
+                assert!(a0_weak.strong_count() > 0);
+                drop(a1);
+            }
+            assert!(freed(&a0_weak) && freed(&c0_weak), "the pair kept itself");
+            assert!(freed(&cargo_weak), "and what it carried");
+        }
+    }
+
+    /// The same cycle with a handle to `a0` outside it: kept while that
+    /// handle is there -- its holder can still read `c0` out -- and freed
+    /// when it is closed.
+    #[test]
+    fn a_cycle_is_kept_while_a_handle_reaches_it_and_freed_when_it_closes() {
+        let (a0, a1) = Channel::create();
+        let (c0, c1) = Channel::create();
+        let outside = Handle::new(a0.clone(), Rights::DEFAULT_CHANNEL);
+        let (a0_weak, c0_weak) = (Arc::downgrade(&a0), Arc::downgrade(&c0));
+        a1.write(carrying(c0)).unwrap();
+        c1.write(carrying(a0)).unwrap();
+        drop((a1, c1));
+        extern crate std;
+        std::thread::sleep(core::time::Duration::from_millis(20));
+        assert!(
+            a0_weak.strong_count() > 0 && c0_weak.strong_count() > 0,
+            "a cycle a handle reaches was freed"
+        );
+        let a0 = a0_weak.upgrade().unwrap();
+        assert_eq!(a0.recv_queue.lock().len(), 1, "nor drained");
+        drop(a0);
+        drop(outside);
+        assert!(
+            freed(&a0_weak) && freed(&c0_weak),
+            "the cycle outlived its last outside handle"
+        );
+    }
+
+    /// An `Arc` kept by kernel code, without a handle, keeps the cycle: that
+    /// code may still read it.
+    #[test]
+    fn a_cycle_a_kernel_reference_reaches_is_kept() {
+        let (a0, a1) = Channel::create();
+        let (c0, c1) = Channel::create();
+        let kept = a0.clone();
+        a1.write(carrying(c0)).unwrap();
+        c1.write(carrying(a0)).unwrap();
+        drop((a1, c1));
+        let c0 = kept.read().expect("c0 is still there to read").handles;
+        assert_eq!(c0.len(), 1);
+    }
+
+    /// Three endpoints round a ring, found from whichever peer goes last.
+    #[test]
+    fn a_three_cycle_is_freed() {
+        let (a0, a1) = Channel::create();
+        let (b0, b1) = Channel::create();
+        let (c0, c1) = Channel::create();
+        let weaks = [
+            Arc::downgrade(&a0),
+            Arc::downgrade(&b0),
+            Arc::downgrade(&c0),
+        ];
+        a1.write(carrying(b0)).unwrap();
+        b1.write(carrying(c0)).unwrap();
+        c1.write(carrying(a0)).unwrap();
+        drop((a1, b1, c1));
+        assert!(weaks.iter().all(freed), "a three-cycle kept itself");
+    }
+
     #[test]
     fn closing_a_deep_nest_of_channels_does_not_recurse() {
         extern crate std;

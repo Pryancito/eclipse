@@ -1209,7 +1209,7 @@ fn pci_device_names() -> Vec<String> {
 
 /// The three numbers a PCI device is identified by, decoded once.
 ///
-/// They reach this tree as the `0x`-prefixed strings `scan_pci_devices` wrote,
+/// They reach this tree as the `0x`-prefixed strings `pci_dev_info` wrote,
 /// and three different places used to pick them apart again: `config` and
 /// `modalias` parsed them, `uevent` trimmed the prefix off and published the
 /// text as it stood. So the same decision was written three times and the odd
@@ -3231,73 +3231,52 @@ impl SysCpuNDirINode {
     }
 }
 
-/// PCI device list for `/sys`, scanned once and cached.
+/// PCI device list for `/sys`: the functions the kernel's bus scan recorded
+/// at the boot (and hot plug since), never a scan of its own.
 ///
-/// `scan_bus` probes every (bus, device, function) with config-space port I/O.
-/// Every trap is cheap on real hardware but murderous under QEMU's TCG (each
-/// `in`/`out` exits to the emulator), and this was re-run on **every** `/sys`
-/// path-component resolution — resolving one `card0/device` symlink triggered
-/// two full bus scans, and libdrm walks these paths dozens of times while
-/// enumerating the GPU. That was the whole multi-second-per-`readlink` sysfs
-/// stall (`readlink` 3.3s, `stat` 1.9s, `open` 0.6s) that kept the GL path from
-/// ever finishing GPU init — so the compositor never rendered. PCI topology is
-/// fixed after boot, so a scan-once cache is correct and collapses each of those
-/// syscalls to a small `Vec` clone.
+/// It used to be one: `pci::scan_bus`, run lazily on the first `/sys/bus/pci`
+/// lookup of any process. That scan *sizes* every BAR of every function --
+/// all ones written into the BAR and the old value back, with memory decoding
+/// still on -- and by then the NVMe, xHCI and GPU drivers are running: for
+/// the moment in between a BAR sits at the top of the address space, where a
+/// doorbell write of the driver's goes astray, and a 32-bit BAR of 32 MiB or
+/// more covers the 0xFEE00000 MSI window. The boot's scan already has every
+/// function's identity and class (`zcore_drivers::user::record_pci_function`),
+/// so this is a copy of that record -- a small `Vec` clone, as cheap as the
+/// scan-once cache that preceded it (libdrm resolves these paths dozens of
+/// times while enumerating the GPU).
 #[cfg(not(test))]
 fn get_pci_devices() -> Vec<PciDevInfo> {
-    PCI_DEVICES.clone()
-}
-
-/// The bus a test walks the tree over.
-///
-/// One seam covers the whole of `/sys`, because every directory here that
-/// names a PCI device asks this same question. It has to be a seam and not a
-/// fake bus: [`scan_pci_devices`] is `in`/`out` on the configuration ports,
-/// and off a real machine that is a fault, not an empty list, so without it
-/// the tree could not be walked outside a kernel at all -- which is why 2750
-/// lines of it had three tests.
-#[cfg(test)]
-fn get_pci_devices() -> Vec<PciDevInfo> {
-    test_bus::table()
-}
-
-#[cfg(not(test))]
-lazy_static! {
-    static ref PCI_DEVICES: Vec<PciDevInfo> = scan_pci_devices();
-}
-
-#[cfg(not(test))]
-fn scan_pci_devices() -> Vec<PciDevInfo> {
     #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
     {
-        let mut devs = Vec::new();
-        let ops = &zcore_drivers::bus::pci::PortOpsImpl;
-        let am = zcore_drivers::bus::pci::PCI_ACCESS;
-        let pci_iter = unsafe { pci::scan_bus(ops, am) };
-        for dev in pci_iter {
-            let name = format!(
-                "0000:{:02x}:{:02x}.{:x}",
-                dev.loc.bus, dev.loc.device, dev.loc.function
-            );
-            let vendor = format!("{:#06x}", dev.id.vendor_id);
-            let device = format!("{:#06x}", dev.id.device_id);
-            let class = format!(
-                "0x{:02x}{:02x}{:02x}",
-                dev.id.class, dev.id.subclass, dev.id.prog_if
-            );
-            devs.push(PciDevInfo {
-                name,
-                vendor,
-                device,
-                class,
-            });
-        }
-        devs
+        zcore_drivers::user::pci_functions()
+            .iter()
+            .map(pci_dev_info)
+            .collect()
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "riscv64")))]
     {
         Vec::new()
     }
+}
+
+/// `/sys`'s strings for a function the bus recorded.
+#[cfg_attr(
+    not(any(target_arch = "x86_64", target_arch = "riscv64", test)),
+    allow(dead_code)
+)]
+fn pci_dev_info(p: &zcore_drivers::user::PciPlace) -> PciDevInfo {
+    PciDevInfo {
+        name: format!("0000:{:02x}:{:02x}.{:x}", p.bus, p.device, p.function),
+        vendor: format!("{:#06x}", p.id >> 16),
+        device: format!("{:#06x}", p.id & 0xffff),
+        class: format!("{:#08x}", p.class),
+    }
+}
+
+#[cfg(test)]
+fn get_pci_devices() -> Vec<PciDevInfo> {
+    test_bus::table()
 }
 
 /// The PCI bus the tests build `/sys` over, in place of the configuration
@@ -3307,7 +3286,7 @@ pub(crate) mod test_bus {
     extern crate std;
 
     use super::PciDevInfo;
-    use alloc::{format, string::String, vec, vec::Vec};
+    use alloc::{string::String, vec, vec::Vec};
 
     /// The table is process-wide and cargo runs a crate's tests in threads, so
     /// every test that seeds a bus takes this first.
@@ -3349,13 +3328,20 @@ pub(crate) mod test_bus {
             .unwrap_or_default()
     }
 
+    /// The function at `name` (`0000:BB:DD.F`), as the kernel's bus record
+    /// would have it and `/sys` turns it into strings.
     pub(super) fn dev(name: &str, vendor: u16, device: u16, class: u32) -> PciDevInfo {
-        PciDevInfo {
-            name: String::from(name),
-            vendor: format!("{:#06x}", vendor),
-            device: format!("{:#06x}", device),
-            class: format!("{:#08x}", class),
-        }
+        let hex = |r: core::ops::Range<usize>| u8::from_str_radix(&name[r], 16).unwrap();
+        let info = super::pci_dev_info(&zcore_drivers::user::PciPlace {
+            bus: hex(5..7),
+            device: hex(8..10),
+            function: hex(11..12),
+            id: (vendor as u32) << 16 | device as u32,
+            class,
+            ..Default::default()
+        });
+        assert_eq!(info.name, name);
+        info
     }
 
     /// Moebius's machine: a host bridge, an NVMe disk, and the two RTX 2060

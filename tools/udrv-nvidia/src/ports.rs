@@ -472,6 +472,11 @@ mod tests {
         unsafe fn write32(&self, p: u32, v: u32) {
             self.0.write(p, 4, v)
         }
+        // As the driver's own `PortOpsImpl` (`process`): the BARs are kept
+        // here, so the probe leaves the command register alone.
+        fn bar_sizing_decode_off(&self) -> bool {
+            false
+        }
     }
 
     const GPU: Location = Location {

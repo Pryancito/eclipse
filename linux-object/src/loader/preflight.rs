@@ -42,7 +42,7 @@
 
 use super::*;
 use crate::error::LxError;
-use crate::process::{Credentials, LinuxProcess, ACCESS_EXEC};
+use crate::process::{Credentials, LinuxProcess, ACCESS_EXEC, ACCESS_READ};
 use rcore_fs::vfs::FileType;
 
 /// `e_machine` of the images this kernel runs: `elf_check_arch`.
@@ -250,14 +250,33 @@ fn read_full(file: &Arc<dyn INode>, offset: usize, buf: &mut [u8]) -> LxResult<u
 /// interpreter is refused like the image itself would be, and so is one the
 /// caller may not execute -- root included, when it has no execute bit at
 /// all. That half was missing: a `chmod -x` interpreter still ran.
-fn opened_for_exec(file: &Arc<dyn INode>, creds: &Credentials) -> LxResult<()> {
+///
+/// And `if (path_noexec(&file->f_path)) return -EACCES;`, asked of `at`,
+/// where the walk found the file: an interpreter on a `noexec` mount is
+/// refused like a program there is. It was not asked at all, so `noexec`
+/// on `/tmp` stopped `/tmp/x` but not `#!/tmp/x`, nor a `PT_INTERP` of it.
+fn opened_for_exec(
+    file: &Arc<dyn INode>,
+    at: &str,
+    creds: &Credentials,
+    chain: &mut ExecChain,
+) -> LxResult<()> {
     let m = file.metadata()?;
     let (uid, gid, is_dir) = (m.uid as u32, m.gid as u32, m.type_ == FileType::Dir);
     LinuxProcess::access_verdict(creds, uid, gid, m.mode, is_dir, ACCESS_EXEC, true)?;
-    if m.type_ == FileType::File {
-        Ok(())
-    } else {
-        Err(LxError::EACCES)
+    if m.type_ != FileType::File || crate::fs::path_is_noexec(at) {
+        return Err(LxError::EACCES);
+    }
+    note_if_unreadable(&m, creds, chain);
+    Ok(())
+}
+
+/// `would_dump`: `if (inode_permission(.., MAY_READ) < 0)` the exec is
+/// marked not to be dumped. See [`ExecChain::unreadable`].
+fn note_if_unreadable(m: &rcore_fs::vfs::Metadata, creds: &Credentials, chain: &mut ExecChain) {
+    let (uid, gid) = (m.uid as u32, m.gid as u32);
+    if LinuxProcess::access_verdict(creds, uid, gid, m.mode, false, ACCESS_READ, true).is_err() {
+        chain.unreadable = true;
     }
 }
 
@@ -307,6 +326,88 @@ fn image_phdrs(file: &Arc<dyn INode>, head: &[u8], bad: LxError) -> LxResult<(He
     Ok((header, phdrs))
 }
 
+/// Every interpreter [`LinuxElfLoader::preflight`] looked up and opened for
+/// execution as the caller: the only files the load that follows may run.
+///
+/// The load used to look each interpreter up again, by the name it found in
+/// its own copy of the image, and as the kernel -- no search permission, no
+/// execute bit, no `S_ISREG`. Its copy was read before the preflight and may
+/// come from the executable cache, so it was not even the bytes the preflight
+/// had judged: a script rewritten after one `execve` (same size, `mtime` put
+/// back) was preflighted on its new `#!/bin/sh` and loaded on its cached
+/// `#!/secret/elf`, which then ran, from a directory the caller could not
+/// search, with no execute bit -- or a block device, read whole into memory.
+///
+/// Linux opens each interpreter once (`open_exec`) and the load uses that
+/// open file. This is that: the load asks for the interpreters in the same
+/// order and by the same names, and is handed these inodes; a name the
+/// preflight did not check is refused.
+#[derive(Clone, Default)]
+pub struct ExecChain {
+    /// `#!` interpreters in chain order, then the `PT_INTERP`, each with the
+    /// name it was asked for by and where the walk found it.
+    interps: Vec<(String, Arc<dyn INode>, String)>,
+    /// How many of [`Self::interps`] are `#!` ones; the last of those is the
+    /// program the chain ends at.
+    scripts: usize,
+    /// Some file of the chain -- the image, a `#!` interpreter, the
+    /// `PT_INTERP` -- is one the caller may execute and not read.
+    unreadable: bool,
+}
+
+impl ExecChain {
+    /// The [`InterpLookup`] for the load: each call is answered with the next
+    /// file the preflight checked, if it is asked for by the same name, and
+    /// refused with `EACCES` otherwise.
+    pub fn lookup(&self) -> InterpLookup {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        let interps = self.interps.clone();
+        let next = AtomicUsize::new(0);
+        Arc::new(move |path: &str| {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            match interps.get(at) {
+                Some((name, file, at)) if name == path => Ok((file.clone(), at.clone())),
+                _ => {
+                    warn!(
+                        "execve: the image now names interpreter {:?}, which was not checked",
+                        path
+                    );
+                    Err(LxError::EACCES)
+                }
+            }
+        })
+    }
+
+    /// The file the `#!` chain ends at -- the ELF the scripts lead to -- and
+    /// where it was found; `None` when the image was that ELF itself.
+    ///
+    /// Its set-user-ID bits, and the `nosuid` of its mount, are the ones an
+    /// exec honours: `begin_new_exec` takes the credentials from
+    /// `bprm->file`, which `load_script` has replaced with the interpreter by
+    /// then. A script's own bits grant nothing.
+    pub fn program(&self) -> Option<(&Arc<dyn INode>, &str)> {
+        let (_, file, at) = self.interps[..self.scripts].last()?;
+        Some((file, at.as_str()))
+    }
+
+    /// Whether some file of the chain is one the caller may not read:
+    /// `would_dump`'s `BINPRM_FLAGS_ENFORCE_NONDUMP`, after which the new
+    /// image is not dumpable (`setup_new_exec`: `set_dumpable(mm,
+    /// suid_dumpable)`).
+    ///
+    /// An execute-only (`0711`) program stayed dumpable, so its owner's
+    /// secrecy was one `ptrace(PTRACE_ATTACH)` or `/proc/<pid>/mem` read
+    /// away for any user allowed to run it.
+    pub fn unreadable(&self) -> bool {
+        self.unreadable
+    }
+
+    /// The interpreters, by the names they were looked up by, in order.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.interps.iter().map(|(name, _, _)| name.as_str())
+    }
+}
+
 impl LinuxElfLoader {
     /// Refuse, with the errno Linux gives, every `execve` of `image` the
     /// loader would fail on for a reason in the files themselves -- without
@@ -318,7 +419,12 @@ impl LinuxElfLoader {
     /// `#!` chain is walked from it, every interpreter is looked up and
     /// checked as the loader will look it up, and the ELF at the end of it is
     /// checked together with its `PT_INTERP`.
-    pub fn preflight(&self, image: &Arc<dyn INode>, creds: &Credentials) -> LxResult<()> {
+    ///
+    /// What was checked comes back as an [`ExecChain`], whose
+    /// [`lookup`](ExecChain::lookup) is what the load must be given.
+    pub fn preflight(&self, image: &Arc<dyn INode>, creds: &Credentials) -> LxResult<ExecChain> {
+        let mut chain = ExecChain::default();
+        note_if_unreadable(&image.metadata()?, creds, &mut chain);
         let mut file = image.clone();
         let mut buf = [0u8; 512];
         // `exec_binprm`: `if (depth > 5) return -ELOOP;`, asked before each
@@ -332,14 +438,17 @@ impl LinuxElfLoader {
             let head = &buf[..n];
             if !head.starts_with(b"#!") {
                 let (header, phdrs) = image_phdrs(&file, head, LxError::ENOEXEC)?;
-                return self.preflight_pt_interp(&file, &header, &phdrs, creds);
+                self.preflight_pt_interp(&file, &header, &phdrs, creds, &mut chain)?;
+                return Ok(chain);
             }
             // `load_script`: "No interpreter name found".
             let interp = shebang_interp(head)?;
-            let next = self.lookup_interp(interp).inspect_err(|e| {
+            let (next, at) = self.lookup_interp_found(interp).inspect_err(|e| {
                 warn!("execve: interpreter {:?} does not resolve: {:?}", interp, e);
             })?;
-            opened_for_exec(&next, creds)?;
+            opened_for_exec(&next, &at, creds, &mut chain)?;
+            chain.interps.push((String::from(interp), next.clone(), at));
+            chain.scripts += 1;
             file = next;
         }
         unreachable!("the chain ends at a depth `MAX_INTERP_DEPTH` bounds")
@@ -354,6 +463,7 @@ impl LinuxElfLoader {
         header: &Header,
         phdrs: &[u8],
         creds: &Credentials,
+        chain: &mut ExecChain,
     ) -> LxResult<()> {
         // The first `PT_INTERP`, as `get_interpreter` finds it. `p_type` is at
         // offset 0 in both classes; the extent is not, which is what `header`
@@ -384,10 +494,11 @@ impl LinuxElfLoader {
             Ok(interp) if !interp.is_empty() => interp,
             _ => return Err(LxError::ENOENT),
         };
-        let file = self.lookup_interp(interp).inspect_err(|e| {
+        let (file, at) = self.lookup_interp_found(interp).inspect_err(|e| {
             warn!("execve: PT_INTERP {:?} does not resolve: {:?}", interp, e);
         })?;
-        opened_for_exec(&file, creds)?;
+        opened_for_exec(&file, &at, creds, chain)?;
+        chain.interps.push((String::from(interp), file.clone(), at));
         let mut head = [0u8; EHDR_SIZE];
         let read = read_full(&file, 0, &mut head)?;
         // `elf_read`: a short read is `EIO`. How much is short depends on the
@@ -588,6 +699,11 @@ mod tests {
 
         /// `execve` of `/name` by `creds`, as far as the preflight goes.
         fn exec_as(&self, name: &str, creds: &Credentials) -> LxResult<()> {
+            self.chain_as(name, creds).map(|_| ())
+        }
+
+        /// What the preflight of an `execve` of `/name` by `creds` found.
+        fn chain_as(&self, name: &str, creds: &Credentials) -> LxResult<ExecChain> {
             let image = self.root.lookup(name).unwrap();
             LinuxElfLoader {
                 syscall_entry: 0,
@@ -649,7 +765,12 @@ mod tests {
             interp_lookup: None,
             identity: Default::default(),
         };
-        assert_eq!(loader.preflight(&image, &Credentials::default()), Ok(()));
+        assert_eq!(
+            loader
+                .preflight(&image, &Credentials::default())
+                .map(|_| ()),
+            Ok(())
+        );
     }
 
     /// Every interpreter is looked up by the lookup the loader was given, a
@@ -672,6 +793,7 @@ mod tests {
                 identity: Default::default(),
             }
             .preflight(&fs.root.lookup(name).unwrap(), &Credentials::default())
+            .map(|_| ())
         };
         let refusing: InterpLookup = Arc::new(|path: &str| {
             assert_eq!(path, "as-interp", "the path reaches the lookup as written");
@@ -684,12 +806,76 @@ mod tests {
         assert_eq!(exec_with("dynamic", Some(refusing)), Err(LxError::EACCES));
 
         let ld = fs.root.lookup("ld.so").unwrap();
-        let finding: InterpLookup = Arc::new(move |_: &str| Ok(ld.clone()));
+        let finding: InterpLookup = Arc::new(move |_: &str| Ok((ld.clone(), "/ld.so".into())));
         assert_eq!(exec_with("script", Some(finding.clone())), Ok(()));
         assert_eq!(exec_with("dynamic", Some(finding)), Ok(()));
 
         assert_eq!(exec_with("script", None), Err(LxError::ENOENT));
         assert_eq!(exec_with("dynamic", None), Err(LxError::ENOENT));
+    }
+
+    /// The load is handed the interpreters the preflight checked, by the
+    /// names it checked them by and in the order it met them, and nothing
+    /// else: not the file a name leads to by the time the load asks, and not
+    /// a name the preflight never saw.
+    #[test]
+    fn the_load_gets_the_interpreters_the_preflight_checked_and_no_other() {
+        let fs = Fs::new();
+        fs.file("script", b"#!/ld.so\n");
+        let loader = LinuxElfLoader {
+            syscall_entry: 0,
+            stack_pages: 1,
+            root_inode: fs.root.clone(),
+            interp_lookup: None,
+            identity: Default::default(),
+        };
+        let script = fs.root.lookup("script").unwrap();
+        let chain = loader.preflight(&script, &Credentials::default()).unwrap();
+        assert_eq!(chain.names().collect::<Vec<_>>(), ["/ld.so"]);
+        let checked = fs.root.lookup("ld.so").unwrap().metadata().unwrap().inode;
+        fs.root.unlink("ld.so").unwrap();
+        fs.file("ld.so", &image(&[]));
+
+        let lookup = chain.lookup();
+        let (got, at) = lookup("/ld.so").unwrap();
+        assert_eq!(got.metadata().unwrap().inode, checked);
+        assert_eq!(at, "/ld.so");
+        // Asked once; a second time is a chain longer than the one checked.
+        assert_eq!(lookup("/ld.so").err(), Some(LxError::EACCES));
+        assert_eq!(chain.lookup()("/dir").err(), Some(LxError::EACCES));
+    }
+
+    /// The whole of the hole: an image whose bytes, by the time they are
+    /// loaded, name an interpreter the preflight never looked at -- a cached
+    /// copy of what the script said before it was rewritten -- has that
+    /// interpreter refused by the load, not looked up as the kernel and run.
+    #[test]
+    fn a_load_of_bytes_naming_an_unchecked_interpreter_is_refused() {
+        let fs = Fs::new();
+        fs.file("script", b"#!/ld.so\n");
+        fs.file("secret", &image(&[]));
+        let mut loader = LinuxElfLoader {
+            syscall_entry: 0,
+            stack_pages: 1,
+            root_inode: fs.root.clone(),
+            interp_lookup: None,
+            identity: Default::default(),
+        };
+        let script = fs.root.lookup("script").unwrap();
+        let chain = loader.preflight(&script, &Credentials::default()).unwrap();
+        loader.interp_lookup = Some(chain.lookup());
+
+        let stale = b"#!/secret\n";
+        let vmo = VmObject::new_paged(1);
+        vmo.write(0, stale).unwrap();
+        let loaded = loader.load(
+            &VmAddressRegion::new_root(),
+            &vmo,
+            vec!["script".into()],
+            Vec::new(),
+            "/script".into(),
+        );
+        assert_eq!(loaded.err(), Some(LxError::EACCES));
     }
 
     #[test]
@@ -939,6 +1125,54 @@ mod tests {
         assert_eq!(fs.exec_as("script", &set_uid_root), Ok(()));
     }
 
+    /// `would_dump`: an exec of a chain with a file in it the caller may run
+    /// and not read -- the program, a `#!` interpreter, the `PT_INTERP` --
+    /// is marked not to be dumped. Nothing was, so an execute-only program
+    /// could be read out of memory by any user allowed to run it.
+    #[test]
+    fn a_chain_with_a_file_the_caller_may_not_read_is_unreadable() {
+        let fs = Fs::new();
+        let execute_only = |name: &str, bytes: &[u8]| {
+            let f = fs.root.create(name, FileType::File, 0o711).unwrap();
+            f.write_at(0, bytes).unwrap();
+        };
+        execute_only("xo", &image(&[]));
+        execute_only("ld-xo", &image(&[]));
+        fs.file("ok", &image(&[]));
+        fs.file("via-xo", b"#!/xo\n");
+        fs.file("dyn-xo", &dynamic("/ld-xo"));
+        fs.file("dyn-ok", &dynamic("/ld.so"));
+        let stranger = Credentials {
+            ruid: 1000,
+            euid: 1000,
+            suid: 1000,
+            fsuid: 1000,
+            rgid: 1000,
+            egid: 1000,
+            sgid: 1000,
+            fsgid: 1000,
+            groups: vec![1000],
+            caps: crate::process::Capabilities::for_uids(1000, 1000, 1000),
+            ..Credentials::default()
+        };
+        let unreadable = |name: &str, creds: &Credentials| {
+            fs.chain_as(name, creds).map(|chain| chain.unreadable())
+        };
+        for name in ["xo", "via-xo", "dyn-xo"] {
+            assert_eq!(unreadable(name, &stranger), Ok(true), "{}", name);
+            // Root reads anything (`CAP_DAC_READ_SEARCH`).
+            assert_eq!(
+                unreadable(name, &Credentials::default()),
+                Ok(false),
+                "{}",
+                name
+            );
+        }
+        for name in ["ok", "dyn-ok"] {
+            assert_eq!(unreadable(name, &stranger), Ok(false), "{}", name);
+        }
+    }
+
     /// Five scripts may stand in front of the ELF, as on Linux; the sixth is
     /// ELOOP -- unless the interpreter it names is not there, which Linux
     /// finds out first.
@@ -1172,7 +1406,9 @@ mod tests {
         };
 
         assert_eq!(
-            loader.preflight(&image, &Credentials::default()),
+            loader
+                .preflight(&image, &Credentials::default())
+                .map(|_| ()),
             Err(LxError::EIO)
         );
     }

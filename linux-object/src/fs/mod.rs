@@ -2820,7 +2820,10 @@ pub fn dns_vfs_root() -> Option<Arc<dyn INode>> {
 /// binary is read once and shared thereafter. Every caller (ELF parsing + the
 /// loader's segment copy-*out*) treats the VMO as read-only, so handing the same
 /// `Arc<VmObject>` to many processes is safe. The key includes the file size and
-/// mtime, so rewriting the file changes the key and the next exec re-reads it.
+/// mtime, so a file replaced or rewritten behind the kernel's back is read
+/// again; but a rewrite of the same length with the mtime put back by
+/// `utimensat` keeps all four, so every change made through an open file also
+/// drops the file's entries ([`forget_cached_exec_image`]).
 type ElfVmoKey = (usize, usize, usize, i64, i32); // (dev, inode, size, mtime.sec, mtime.nsec)
 
 /// Skip caching files larger than this. Sized for Firefox content-process
@@ -2860,6 +2863,25 @@ impl ElfVmoCache {
         self.map.insert(key, vmo);
         self.bytes += size;
     }
+
+    /// Drop every entry of the file `(dev, ino)`, whatever size and `mtime`
+    /// it was cached at.
+    fn forget(&mut self, dev: usize, ino: usize) {
+        let first = (dev, ino, 0, i64::MIN, i32::MIN);
+        let last = (dev, ino, usize::MAX, i64::MAX, i32::MAX);
+        let stale: Vec<ElfVmoKey> = self.map.range(first..=last).map(|(k, _)| *k).collect();
+        for key in stale {
+            self.map.remove(&key);
+            self.fifo.retain(|k| *k != key);
+            self.bytes = self.bytes.saturating_sub(key.2);
+        }
+    }
+}
+
+/// The file `(dev, ino)` was written to or resized: no `execve` may load an
+/// image of it cached before. See `file::forget_exec_image`.
+pub(crate) fn forget_cached_exec_image(dev: usize, ino: usize) {
+    ELF_VMO_CACHE.lock().forget(dev, ino);
 }
 
 lazy_static! {
@@ -3019,7 +3041,19 @@ impl LinuxProcess {
         path: &str,
         follow: bool,
     ) -> LxResult<(Arc<dyn INode>, Walked)> {
-        let mut walked = self.walked_by(Walker::Caller);
+        self.lookup_inode_walked_by(dirfd, path, follow, Walker::Caller)
+    }
+
+    /// [`Self::lookup_inode_walked`], searching each directory on the way
+    /// as `walker` may.
+    pub fn lookup_inode_walked_by(
+        &self,
+        dirfd: FileDesc,
+        path: &str,
+        follow: bool,
+        walker: Walker,
+    ) -> LxResult<(Arc<dyn INode>, Walked)> {
+        let mut walked = self.walked_by(walker);
         let inode =
             self.lookup_inode_at_inner(dirfd, path, follow, FOLLOW_MAX_DEPTH, &mut walked)?;
         Ok((inode, walked))
@@ -3591,6 +3625,50 @@ mod tests {
     /// wiping every ELF image the kernel loaded (boot stuck at the logo with
     /// no shell or init). Spans several pages plus a partial tail page so both
     /// the whole-page and partial-page zeroing paths would show a regression.
+    /// The executable cache is keyed by `(dev, ino, size, mtime)`. A
+    /// rewrite of the same length with the `mtime` put back by `utimensat`
+    /// left the key as it was, and the next `execve` loaded the old bytes --
+    /// a script's old `#!` line among them. Every way a file's bytes change
+    /// through an open file (`write`, `ftruncate`) forgets what was cached.
+    #[test]
+    fn a_rewritten_file_is_not_served_from_the_exec_cache() {
+        use super::{File, FileLike, INodeExt, OpenFlags};
+        use rcore_fs::vfs::{FileSystem, FileType};
+        use rcore_fs_ramfs::RamFS;
+
+        let fs = RamFS::new();
+        let inode = fs
+            .root_inode()
+            .create("prog", FileType::File, 0o755)
+            .unwrap();
+        inode.write_at(0, b"#!/bin/sh\n").unwrap();
+        let bytes_of = |inode: &alloc::sync::Arc<dyn rcore_fs::vfs::INode>| {
+            let vmo = inode.read_as_vmo_cached().unwrap();
+            let mut back = alloc::vec![0u8; vmo.content_size()];
+            vmo.read(0, &mut back).unwrap();
+            back
+        };
+        assert_eq!(bytes_of(&inode), b"#!/bin/sh\n");
+        let before = inode.metadata().unwrap();
+        let put_mtime_back = || {
+            let mut m = inode.metadata().unwrap();
+            m.mtime = before.mtime;
+            inode.set_metadata(&m).unwrap();
+        };
+
+        let file = File::new(inode.clone(), OpenFlags::WRONLY, "/prog".into());
+        file.write_at(0, b"#!/sec/et\n").unwrap();
+        put_mtime_back();
+        assert_eq!(inode.metadata().unwrap().size, before.size);
+        assert_eq!(bytes_of(&inode), b"#!/sec/et\n");
+
+        // `ftruncate` down and back up: the same size, all zeros.
+        file.set_len(0).unwrap();
+        file.set_len(before.size as u64).unwrap();
+        put_mtime_back();
+        assert_eq!(bytes_of(&inode), alloc::vec![0u8; before.size]);
+    }
+
     #[test]
     fn read_as_vmo_keeps_file_bytes() {
         use super::INodeExt;
@@ -3845,137 +3923,7 @@ pub fn rescan_partitions(
 }
 
 #[cfg(test)]
-mod user_argument_tests {
-    //! The syscall ABI hands every argument over as a raw machine word, so a
-    //! value that is **signed** in the uAPI arrives here with no sign left:
-    //! `-1` reads as `0xFFFF_FFFF_FFFF_FFFF`. Linux checks each of these for
-    //! a negative value and returns `EINVAL` before it touches the file.
-    //! Letting one through means a `pwrite` at offset 2^64 - 1 or an
-    //! `ftruncate` to sixteen exabytes, and the filesystem below will try to
-    //! honour it.
-
-    use super::*;
-
-    #[test]
-    fn a_negative_offset_is_refused() {
-        // These are the bit patterns userspace gets from passing -1, -2 and
-        // LONG_MIN as an `off_t`.
-        assert!(user_offset(u64::MAX).is_err());
-        assert!(user_offset(u64::MAX - 1).is_err());
-        assert!(user_offset(1u64 << 63).is_err());
-    }
-
-    #[test]
-    fn a_window_that_starts_negative_is_einval_not_eoverflow() {
-        // The start is checked first, and with the same errno as everywhere
-        // else: `copy_file_range` with a negative offset is a bad argument,
-        // not an arithmetic accident.
-        assert!(matches!(user_offset_end(u64::MAX, 1), Err(LxError::EINVAL)));
-        assert!(matches!(
-            user_offset_end(1u64 << 63, 0),
-            Err(LxError::EINVAL)
-        ));
-    }
-
-    #[test]
-    fn a_window_whose_length_wraps_it_is_eoverflow() {
-        // This is the case `user_offset` alone cannot see: the start is a
-        // perfectly legal `off_t` and the *length* is what is hostile. Since
-        // the offset is already non-negative here, a sum that wraps a `u64`
-        // means a `count` with its top bit set -- the signed-argument hole
-        // again, moved from the offset to the length. Linux answers EOVERFLOW,
-        // a different errno on purpose: the offset was fine, the window is
-        // not.
-        assert!(matches!(
-            user_offset_end(4096, usize::MAX),
-            Err(LxError::EOVERFLOW)
-        ));
-        assert!(matches!(
-            user_offset_end(1, usize::MAX),
-            Err(LxError::EOVERFLOW)
-        ));
-        // Exactly no wrap is still accepted: the boundary is the wrap itself.
-        assert_eq!(user_offset_end(1, usize::MAX - 1).unwrap(), u64::MAX);
-    }
-
-    #[test]
-    fn a_huge_but_finite_window_is_not_refused() {
-        // Deliberately NOT stricter than Linux. `copy_file_range(.., &0, ..,
-        // &0, SIZE_MAX, 0)` passes `generic_copy_file_checks`' wrap test and
-        // has its count shortened to the input's size after it, so a window
-        // that ends above `i64::MAX` without wrapping has to be accepted
-        // here too. (`sendfile` refuses a count above `SSIZE_MAX` on its own,
-        // in `rw_verify_area`; that check is `user_len`, not this one.)
-        let start = i64::MAX as u64 - 4096;
-        assert!(user_offset_end(start, 1 << 20).is_ok());
-        assert!(user_offset_end(i64::MAX as u64, 1).is_ok());
-    }
-
-    #[test]
-    fn an_ordinary_window_comes_back_as_its_end() {
-        assert_eq!(user_offset_end(0, 0).unwrap(), 0);
-        assert_eq!(user_offset_end(0, 4096).unwrap(), 4096);
-        assert_eq!(user_offset_end(1000, 24).unwrap(), 1024);
-    }
-
-    #[test]
-    fn the_refusal_is_einval() {
-        // `pread` returning the wrong errno sends libc down a different
-        // path; EBADF in particular would have a caller close the fd.
-        assert!(matches!(user_offset(u64::MAX), Err(LxError::EINVAL)));
-        assert!(matches!(user_len(usize::MAX), Err(LxError::EINVAL)));
-    }
-
-    #[test]
-    fn every_offset_a_file_can_really_have_is_accepted() {
-        // The boundary is the sign bit, not some smaller cap: a file offset
-        // is allowed all 63 bits.
-        assert_eq!(user_offset(0).unwrap(), 0);
-        assert_eq!(user_offset(1).unwrap(), 1);
-        assert_eq!(
-            user_offset(i64::MAX as u64).unwrap(),
-            i64::MAX as u64,
-            "the largest offset an off_t can name"
-        );
-        assert!(user_offset((1u64 << 63) - 1).is_ok());
-    }
-
-    #[test]
-    fn a_negative_length_is_refused() {
-        assert!(user_len(usize::MAX).is_err());
-        assert!(user_len(1usize << 63).is_err());
-    }
-
-    #[test]
-    fn a_zero_length_is_not_negative() {
-        // `ftruncate(fd, 0)` empties a file and is the single most common
-        // call; only `fallocate` treats zero as an error, and it does that
-        // itself.
-        assert_eq!(user_len(0).unwrap(), 0);
-    }
-
-    #[test]
-    fn every_length_a_file_can_really_have_is_accepted() {
-        assert_eq!(user_len(1).unwrap(), 1);
-        assert_eq!(user_len(isize::MAX as usize).unwrap(), isize::MAX as usize);
-    }
-
-    #[test]
-    fn the_two_checks_draw_the_line_in_the_same_place() {
-        // One is for `u64` and the other for `usize`, and on a 64-bit target
-        // they must agree, or a `pwrite` and an `ftruncate` would disagree
-        // about the same number.
-        for shift in 0..64u32 {
-            let v = 1u64 << shift;
-            assert_eq!(
-                user_offset(v).is_ok(),
-                user_len(v as usize).is_ok(),
-                "1 << {}",
-                shift
-            );
-        }
-    }
-}
+mod user_argument_tests;
 
 #[cfg(test)]
 mod memfd_registry_tests;

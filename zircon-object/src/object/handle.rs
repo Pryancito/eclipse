@@ -57,6 +57,9 @@ impl Drop for Handle {
     fn drop(&mut self) {
         self.wake_the_waits();
         self.object.handle_closed();
+        // A channel whose handles now all sit in queues nobody can read is
+        // garbage that holds itself: see `ipc::channel::collect_cycles`.
+        crate::ipc::handle_dropped(&self.object);
     }
 }
 

@@ -241,3 +241,505 @@ fn the_firmware_smis_go_off_and_the_reserved_bits_stay() {
     // What the earlier version wrote for the same register.
     assert_ne!(smis_off(from_bios), from_bios & 0xffff_0000 & !(0x7 << 13));
 }
+
+#[test]
+fn a_port_with_a_device_not_driven_leaves_the_hub_running() {
+    // Port 1 a webcam, port 2 never resets, port 3 the keyboard: the
+    // keyboard is driven, the other two only told.
+    let mut skipped = Vec::new();
+    let added = walk_hub_ports(
+        3,
+        |p| match p {
+            1 => Err(PortError::Port("no HID or disk interface".into())),
+            2 => Err(PortError::Port("the hub never reset the port".into())),
+            _ => Ok(Changes {
+                added: vec![7],
+                gone: Vec::new(),
+            }),
+        },
+        |p, _| skipped.push(p),
+    );
+    assert_eq!(added, Ok(vec![7]));
+    assert_eq!(skipped, [1, 2]);
+}
+
+#[test]
+fn a_hub_that_stops_answering_ends_the_walk() {
+    let mut looked = Vec::new();
+    let r = walk_hub_ports(
+        4,
+        |p| {
+            looked.push(p);
+            if p == 2 {
+                Err(PortError::Hub("no answer to a control transfer".into()))
+            } else {
+                Ok(Changes::default())
+            }
+        },
+        |_, _| {},
+    );
+    assert!(r.is_err());
+    assert_eq!(looked, [1, 2]);
+}
+
+#[test]
+fn every_halting_completion_code_halts_and_the_routine_ones_do_not() {
+    // Stall, transaction error, babble, data buffer error, TRB error, split
+    // transaction error, and a code not known.
+    for cc in [CC_STALL, 4, 3, 2, 5, 36, 200] {
+        assert!(cc_halts_endpoint(cc), "{cc}");
+    }
+    // Success, short packet, ring underrun/overrun, event ring full, missed
+    // service, and the answers to a stop or an abort.
+    for cc in [CC_SUCCESS, CC_SHORT, 14, 15, 21, 23, 24, 25, 26, 27, 28] {
+        assert!(!cc_halts_endpoint(cc), "{cc}");
+    }
+}
+
+/// A controller made of memory: registers that read back what was written,
+/// DMA memory the test owns, and nothing that answers on its own. What it
+/// would answer is put on its event ring by the test.
+struct Fake {
+    x: Xhci,
+    _regs: Vec<u64>,
+    _dma: Vec<u64>,
+    posted: usize,
+}
+
+const FAKE_OP: usize = 0x20;
+
+fn fake(dma_len: usize) -> Fake {
+    let mut regs = vec![0u64; 0x2000 / 8];
+    // Page-aligned, as the kernel's DMA memory is.
+    let mut dma = vec![0u64; (dma_len + 4096) / 8];
+    let base = dma.as_mut_ptr().cast::<u8>();
+    // SAFETY: inside `dma`, which has a page more than `dma_len`.
+    let ptr = unsafe { base.add(base.align_offset(4096)) };
+    let mut mem = Mem {
+        ptr,
+        daddr: ptr as u64,
+        arena: Arena::new(dma_len),
+    };
+    let dcbaa = mem.take(8 * (MAX_SLOTS as usize + 1), 64).unwrap().0;
+    let cmd = Ring::new(&mut mem, RING_LEN).unwrap();
+    let (events, events_daddr) = mem.take(EVENT_LEN * 16, 64).unwrap();
+    let x = Xhci {
+        regs: Regs(regs.as_mut_ptr().cast()),
+        op: FAKE_OP,
+        rt: 0x1000,
+        db: 0x1800,
+        ctx: 32,
+        ports: 0,
+        usb3: Vec::new(),
+        mem,
+        dcbaa: dcbaa.cast(),
+        cmd,
+        events: events.cast(),
+        events_daddr,
+        ev: Consumer {
+            len: EVENT_LEN,
+            deq: 0,
+            cycle: true,
+        },
+        stash: VecDeque::new(),
+        devices: Vec::new(),
+        hids: Vec::new(),
+        disks: Vec::new(),
+        hubs: Vec::new(),
+        fresh_disks: Vec::new(),
+        interrupts: false,
+    };
+    Fake {
+        x,
+        _regs: regs,
+        _dma: dma,
+        posted: 0,
+    }
+}
+
+impl Fake {
+    /// Where the next command goes.
+    fn next_command(&self) -> u64 {
+        self.x.cmd.daddr + self.x.cmd.at.enq as u64 * 16
+    }
+
+    /// Put an event on the event ring, as the controller would.
+    fn post(&mut self, mut ev: Trb) {
+        let i = self.posted;
+        self.posted += 1;
+        ev[3] = ev[3] & !TRB_CYCLE | (i / EVENT_LEN).is_multiple_of(2) as u32;
+        // SAFETY: entry `i` of the event ring, which the test owns.
+        unsafe { (self.x.events as *mut Trb).add(i % EVENT_LEN).write(ev) };
+    }
+
+    /// The answer to the command that goes at `at`.
+    fn answer(&mut self, at: u64, cc: u32, slot: u8) {
+        self.post([
+            at as u32,
+            (at >> 32) as u32,
+            cc << 24,
+            EV_COMMAND << 10 | (slot as u32) << 24,
+        ]);
+    }
+}
+
+impl Fake {
+    /// A device on root port 1 in `slot`, its memory taken as enumeration
+    /// takes it, and the DCBAA naming its output context.
+    fn device(&mut self, slot: u8) {
+        let ep0 = Ring::new(&mut self.x.mem, RING_LEN).unwrap();
+        let buf = self.x.mem.take(4096, 4096).unwrap();
+        let input_ctx = self.x.mem.take(33 * 32, 64).unwrap();
+        let out_ctx = self.x.mem.take(32 * 32, 64).unwrap();
+        let dma = vec![
+            (ep0.daddr, RING_LEN * 16),
+            (buf.1, 4096),
+            (input_ctx.1, 33 * 32),
+            (out_ctx.1, 32 * 32),
+        ];
+        // SAFETY: entry `slot` of the DCBAA.
+        unsafe { self.x.dcbaa.add(slot as usize).write(out_ctx.1) };
+        self.x.devices.push(Device {
+            port: 1,
+            slot,
+            path: "1".into(),
+            route: 0,
+            tier: 0,
+            parent: None,
+            tt: 0,
+            ep0,
+            buf,
+            input_ctx,
+            out_ctx,
+            speed: SPEED_FULL,
+            mps0: 64,
+            dma,
+        });
+    }
+
+    fn dcbaa(&self, slot: u8) -> u64 {
+        // SAFETY: entry `slot` of the DCBAA.
+        unsafe { self.x.dcbaa.add(slot as usize).read() }
+    }
+}
+
+#[test]
+fn a_slot_disabled_leaves_the_dcbaa_and_one_refused_does_not() {
+    let mut f = fake(64 * 1024);
+    f.device(2);
+    f.device(3);
+    let at = f.next_command();
+    f.answer(at, CC_SUCCESS, 2);
+    f.x.forget(2);
+    assert_eq!(f.dcbaa(2), 0);
+    // A Disable Slot refused: the controller may still have the slot's
+    // contexts, which the DCBAA goes on naming.
+    let named = f.dcbaa(3);
+    let at = f.next_command();
+    f.answer(at, 11, 3);
+    f.x.forget(3);
+    assert_eq!(f.dcbaa(3), named);
+    assert!(f.x.devices.is_empty());
+}
+
+#[test]
+fn a_command_that_never_answers_is_aborted_and_left_a_no_op() {
+    let mut f = fake(64 * 1024);
+    let at = f.x.cmd.push([0, 0, 0, TRB_DISABLE_SLOT << 10 | 3 << 24]);
+    f.x.abort_command(at);
+    let i = ((at - f.x.cmd.daddr) / 16) as usize;
+    // SAFETY: entry `i` of the command ring.
+    let t = unsafe { f.x.cmd.ptr.add(i).read() };
+    assert_eq!(trb_type(&t), TRB_CMD_NOOP);
+    assert_eq!(t[3] & TRB_CYCLE, 1, "its cycle bit stays the controller's");
+    // CRCR: Command Abort, with the pointer past the command and the
+    // ring's cycle, written whole.
+    let crcr =
+        f.x.regs.r32(FAKE_OP + CRCR) as u64 | (f.x.regs.r32(FAKE_OP + CRCR + 4) as u64) << 32;
+    assert_eq!(crcr, f.x.cmd.dequeue() | CRCR_CA);
+    assert_eq!(crcr & 0x30, 0, "a pointer of 64 bytes' alignment");
+    assert!(crcr & !0x3f > at);
+}
+
+#[test]
+fn the_ring_stopped_event_is_no_answer_to_a_command() {
+    let mut f = fake(64 * 1024);
+    let at = f.next_command();
+    f.answer(at, CC_CMD_RING_STOPPED, 0);
+    f.answer(at, CC_SUCCESS, 5);
+    assert_eq!(
+        f.x.command("enable slot", [0, 0, 0, TRB_ENABLE_SLOT << 10]),
+        Ok((CC_SUCCESS, 5))
+    );
+}
+
+#[test]
+fn a_device_that_went_and_came_back_is_driven_again() {
+    use PortAction::*;
+    assert_eq!(port_action(true, false, true), Attach);
+    assert_eq!(port_action(false, true, true), Detach);
+    // Still connected, but the connection changed since it was driven: its
+    // slot is a dead one.
+    assert_eq!(port_action(true, true, true), Reattach);
+    // Only another change (a reset's, an enable's) on a driven port.
+    assert_eq!(port_action(true, true, false), Nothing);
+    assert_eq!(port_action(false, false, true), Nothing);
+}
+
+#[test]
+fn a_device_not_driven_is_tried_again_only_when_it_comes_again() {
+    use PortAction::*;
+    // The reset that trying it caused (PRC, no CSC): not again.
+    assert_eq!(port_action(true, false, false), Nothing);
+    // Plugged in again.
+    assert_eq!(port_action(true, false, true), Attach);
+}
+
+#[test]
+fn memory_given_back_is_handed_out_again() {
+    let mut a = Arena::new(64 * 1024);
+    let ring = a.take(512, 64).unwrap();
+    let page = a.take(4096, 4096).unwrap();
+    assert_eq!(page % 4096, 0);
+    let used = a.used();
+    a.give(ring, 512);
+    a.give(page, 4096);
+    assert_eq!(a.used(), 0, "the padding before the page went back too");
+    assert_eq!(
+        a,
+        Arena::new(64 * 1024),
+        "all of it one untouched block again"
+    );
+    // The same pieces again land where they were.
+    assert_eq!(a.take(512, 64), Some(ring));
+    assert_eq!(a.take(4096, 4096), Some(page));
+    assert_eq!(a.used(), used);
+}
+
+#[test]
+fn a_piece_given_back_in_the_middle_is_the_best_fit() {
+    let mut a = Arena::new(64 * 1024);
+    let first = a.take(64, 64).unwrap();
+    let mid = a.take(512, 64).unwrap();
+    let last = a.take(64, 64).unwrap();
+    a.give(mid, 512);
+    // A small piece takes the start of the hole; the rest stays free.
+    assert_eq!(a.take(64, 64), Some(mid));
+    assert_eq!(a.take(448, 64), Some(mid + 64));
+    assert!(a.take(64, 64).unwrap() > last);
+    assert!(first < mid);
+}
+
+#[test]
+fn nothing_handed_out_crosses_a_page() {
+    let mut a = Arena::new(64 * 1024);
+    a.take(4000, 64).unwrap();
+    let ctx = a.take(33 * 64, 64).unwrap();
+    assert_eq!(ctx / 4096, (ctx + 33 * 64 - 1) / 4096);
+    assert_eq!(a.take(64 * 1024, 64), None, "no room");
+}
+
+#[test]
+fn plugging_a_device_in_and_out_forever_fits() {
+    // 64 KiB of controller memory, and a thousand plugs of a device that
+    // takes 6 KiB: each one's memory goes back with its slot.
+    let mut f = fake(64 * 1024);
+    let base = f.x.mem.arena.used();
+    for _ in 0..1000 {
+        f.device(4);
+        let d = f.x.device(4).unwrap();
+        let ring = f.x.ring_for(d).unwrap();
+        assert!(ring.daddr != 0);
+        for _ in 0..IN_FLIGHT {
+            f.x.take_for(d, 64, 64).unwrap();
+        }
+        let at = f.next_command();
+        f.answer(at, CC_SUCCESS, 4);
+        f.x.forget(4);
+    }
+    assert_eq!(f.x.mem.arena.used(), base);
+}
+
+#[test]
+fn a_slot_not_disabled_keeps_its_memory() {
+    let mut f = fake(64 * 1024);
+    let base = f.x.mem.arena.used();
+    f.device(4);
+    let at = f.next_command();
+    f.answer(at, 11, 4);
+    f.x.forget(4);
+    assert!(
+        f.x.mem.arena.used() > base,
+        "the controller may still use it"
+    );
+}
+
+#[test]
+fn what_a_slot_said_before_it_went_is_no_news_of_the_next() {
+    let mut f = fake(64 * 1024);
+    f.device(4);
+    f.x.stash.push_back([
+        0,
+        0,
+        CC_SUCCESS << 24,
+        EV_TRANSFER << 10 | 4 << 24 | 3 << 16,
+    ]);
+    f.x.stash.push_back([
+        0,
+        0,
+        CC_SUCCESS << 24,
+        EV_TRANSFER << 10 | 5 << 24 | 3 << 16,
+    ]);
+    let at = f.next_command();
+    f.answer(at, CC_SUCCESS, 4);
+    f.x.forget(4);
+    assert_eq!(f.x.stash.len(), 1);
+    assert_eq!(f.x.stash[0][3] >> 24, 5);
+}
+
+#[test]
+fn a_boot_report_takes_a_small_buffer() {
+    assert_eq!(report_buffer(8, true), 8);
+    assert_eq!(report_buffer(1024, true), 64);
+    assert_eq!(report_buffer(1024, false), 1024);
+    assert_eq!(report_buffer(0, false), 1);
+}
+
+impl Fake {
+    /// A keyboard of device `slot` (made with [`Fake::device`]) on
+    /// endpoint `dci`, its buffers queued.
+    fn keyboard(&mut self, slot: u8, dci: u8) -> usize {
+        let d = self.x.device(slot).unwrap();
+        let mut ep = InEndpoint {
+            dci,
+            ring: self.x.ring_for(d).unwrap(),
+            mps: 8,
+            pending: Vec::new(),
+            stalled: false,
+        };
+        for _ in 0..IN_FLIGHT {
+            let (p, daddr) = self.x.take_for(d, 8, 64).unwrap();
+            queue_in(&mut ep, p, daddr);
+        }
+        self.x.hids.push(Some(Hid {
+            port: 1,
+            path: "1".into(),
+            slot,
+            iface: 0,
+            name: "kbd".into(),
+            id: [0; 3],
+            role: Role::Keyboard(Keyboard::default()),
+            ep,
+        }));
+        self.x.hids.len() - 1
+    }
+
+    fn transfer(&mut self, slot: u8, dci: u8, at: u64, cc: u32) {
+        self.post([
+            at as u32,
+            (at >> 32) as u32,
+            cc << 24,
+            EV_TRANSFER << 10 | (slot as u32) << 24 | (dci as u32) << 16,
+        ]);
+    }
+
+    /// Answer the command that goes at `at` once it is queued, from
+    /// another thread, as the controller would: for commands the driver
+    /// sends after it has taken every event there was.
+    fn answer_when_queued(&mut self, at: u64, cc: u32, slot: u8) -> std::thread::JoinHandle<()> {
+        let i = self.posted;
+        self.posted += 1;
+        let cycle = (i / EVENT_LEN).is_multiple_of(2) as u32;
+        let ev = self.x.events as usize + (i % EVENT_LEN) * 16;
+        let trb = at as usize;
+        std::thread::spawn(move || {
+            // SAFETY: the command's TRB and the event's entry, in memory
+            // the test keeps until it joins this thread.
+            unsafe {
+                let w3 = (trb as *const u32).add(3);
+                while trb_type(&[0, 0, 0, std::ptr::read_volatile(w3)]) == 0 {
+                    std::thread::yield_now();
+                }
+                let e = ev as *mut u32;
+                std::ptr::write_volatile(e, at as u32);
+                std::ptr::write_volatile(e.add(1), (at >> 32) as u32);
+                std::ptr::write_volatile(e.add(2), cc << 24);
+                fence(Ordering::SeqCst);
+                std::ptr::write_volatile(e.add(3), EV_COMMAND << 10 | (slot as u32) << 24 | cycle);
+            }
+        })
+    }
+
+    fn ep(&self, hid: usize) -> &InEndpoint {
+        &self.x.hids[hid].as_ref().unwrap().ep
+    }
+}
+
+#[test]
+fn a_transaction_error_resets_the_endpoint_and_requeues_everything() {
+    let mut f = fake(64 * 1024);
+    f.device(2);
+    let k = f.keyboard(2, 3);
+    let first = f.ep(k).pending[0].0;
+    // A USB Transaction Error: the endpoint is Halted. Reset Endpoint and
+    // Set TR Dequeue go to the controller, then every buffer is queued
+    // again past what the ring held.
+    f.transfer(2, 3, first, 4);
+    let reset = f.next_command();
+    let a = f.answer_when_queued(reset, CC_SUCCESS, 2);
+    let b = f.answer_when_queued(reset + 16, CC_SUCCESS, 2);
+    let found = f.x.service();
+    a.join().unwrap();
+    b.join().unwrap();
+    assert!(found.reports.is_empty());
+    let ep = f.ep(k);
+    assert_eq!(ep.pending.len(), IN_FLIGHT);
+    assert!(ep.pending.iter().all(|&(at, _, _)| at != 0 && at != first));
+    assert!(!ep.stalled);
+    // SAFETY: the two commands' entries of the command ring.
+    let (c0, c1) = unsafe {
+        let i = ((reset - f.x.cmd.daddr) / 16) as usize;
+        (f.x.cmd.ptr.add(i).read(), f.x.cmd.ptr.add(i + 1).read())
+    };
+    assert_eq!(trb_type(&c0), TRB_RESET_EP);
+    assert_eq!(trb_type(&c1), TRB_SET_TR_DEQUEUE);
+}
+
+#[test]
+fn an_endpoint_that_did_not_halt_keeps_its_live_transfers() {
+    let mut f = fake(64 * 1024);
+    f.device(2);
+    let k = f.keyboard(2, 3);
+    let live: Vec<u64> = f.ep(k).pending[1..].iter().map(|p| p.0).collect();
+    let first = f.ep(k).pending[0].0;
+    f.transfer(2, 3, first, 4);
+    let reset = f.next_command();
+    let a = f.answer_when_queued(reset, CC_CONTEXT_STATE, 2);
+    f.x.service();
+    a.join().unwrap();
+    let ep = f.ep(k);
+    // The seven still on the ring stay as they were; the one that ended
+    // is queued again.
+    assert_eq!(ep.pending.len(), IN_FLIGHT);
+    assert_eq!(
+        ep.pending[..IN_FLIGHT - 1]
+            .iter()
+            .map(|p| p.0)
+            .collect::<Vec<_>>(),
+        live
+    );
+    assert!(ep.pending[IN_FLIGHT - 1].0 > *live.last().unwrap());
+}
+
+#[test]
+fn a_missed_service_only_queues_the_buffer_again() {
+    let mut f = fake(64 * 1024);
+    f.device(2);
+    let k = f.keyboard(2, 3);
+    let first = f.ep(k).pending[0].0;
+    let cmd_before = f.next_command();
+    f.transfer(2, 3, first, 23);
+    f.x.service();
+    assert_eq!(f.next_command(), cmd_before, "no command for it");
+    assert_eq!(f.ep(k).pending.len(), IN_FLIGHT);
+}

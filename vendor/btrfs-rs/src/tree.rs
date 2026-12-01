@@ -7,6 +7,7 @@
 //! applied by the caller afterwards (see [`crate::alloc_ext`]).
 
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::alloc_ext::FreeSpace;
@@ -98,6 +99,24 @@ impl<'a> Tree<'a> {
 
     // -- search -------------------------------------------------------------
 
+    /// Read the block a descent reached, refusing it unless it is at the
+    /// `level` the descent expects there.
+    ///
+    /// A block's level is what decides whether its slots are read as node
+    /// pointers or as leaf items, and both come off the disk. Taking the
+    /// block's own word for it lets a crafted node point at itself (a walk
+    /// that never reaches a leaf) or at another node where a leaf belongs (a
+    /// node's bytes read as item extents, and a slice past the block). The
+    /// expected level drops by exactly one per step down from the root's,
+    /// so every descent that checks it ends within `root level + 1` reads.
+    fn read_at_level(&mut self, bytenr: u64, level: u8) -> Result<Arc<Vec<u8>>> {
+        let block = self.vol.read_block(bytenr)?;
+        if header::level(&block) != level {
+            return Err(Error::Corrupt("tree level mismatch"));
+        }
+        Ok(block)
+    }
+
     /// Descend from the root towards `key`. Returns the path (root..leaf) and
     /// whether the leaf contains `key` exactly; the leaf slot is the position
     /// of the match or the insertion point (possibly == nritems).
@@ -105,10 +124,7 @@ impl<'a> Tree<'a> {
         let (mut bytenr, mut level) = self.root(tree)?;
         let mut path = Vec::new();
         loop {
-            let block = self.vol.read_block(bytenr)?;
-            if header::level(&block) != level {
-                return Err(Error::Corrupt("tree level mismatch"));
-            }
+            let block = self.read_at_level(bytenr, level)?;
             let n = header::nritems(&block) as usize;
             if level == 0 {
                 // First slot with leaf_key >= key.
@@ -222,6 +238,9 @@ impl<'a> Tree<'a> {
             drop(block);
             path.push(elem);
             loop {
+                // Every block on the way down, the leaf included: the caller
+                // reads the last one as a leaf.
+                let b = self.read_at_level(bytenr, level)?;
                 if level == 0 {
                     path.push(PathElem {
                         bytenr,
@@ -230,7 +249,6 @@ impl<'a> Tree<'a> {
                     });
                     return Ok(Some(path));
                 }
-                let b = self.vol.read_block(bytenr)?;
                 path.push(PathElem {
                     bytenr,
                     slot: 0,
@@ -255,22 +273,28 @@ impl<'a> Tree<'a> {
             let k = leaf::key(&block, last.slot - 1);
             return Ok(Some((k, leaf::data(&block, last.slot - 1).to_vec())));
         }
-        // Walk to the rightmost item of the left sibling subtree.
+        // Walk to the rightmost item of the left sibling subtree. The level
+        // is the one the path says each block is at, not the block's own
+        // word: a node whose last pointer names itself would otherwise be
+        // walked for ever (and `read_block` caches, so not even slowly).
         for elem in path.iter().rev().skip(1) {
             if elem.slot > 0 {
-                let block = self.vol.read_block(elem.bytenr)?;
+                let block = self.read_at_level(elem.bytenr, elem.level)?;
                 let mut bytenr = node::blockptr(&block, elem.slot - 1);
+                // A path element above the leaf is a node, so level >= 1.
+                let mut level = elem.level - 1;
                 loop {
-                    let b = self.vol.read_block(bytenr)?;
+                    let b = self.read_at_level(bytenr, level)?;
                     let n = header::nritems(&b) as usize;
                     if n == 0 {
                         return Ok(None);
                     }
-                    if header::level(&b) == 0 {
+                    if level == 0 {
                         let k = leaf::key(&b, n - 1);
                         return Ok(Some((k, leaf::data(&b, n - 1).to_vec())));
                     }
                     bytenr = node::blockptr(&b, n - 1);
+                    level -= 1;
                 }
             }
         }
@@ -427,10 +451,13 @@ impl<'a> Tree<'a> {
         key: Key,
         data: &[u8],
     ) -> Result<Option<(Key, u64)>> {
+        // The level this descent expects, checked before the block is read
+        // as a leaf or as a node: see `read_at_level`.
+        let block = self.read_at_level(bytenr, level)?;
         if level == 0 {
+            drop(block);
             return self.leaf_insert(tree, bytenr, key, data);
         }
-        let block = self.vol.read_block(bytenr)?;
         let n = header::nritems(&block) as usize;
         let mut lo = 0usize;
         let mut hi = n;
@@ -578,7 +605,10 @@ impl<'a> Tree<'a> {
     }
 
     fn delete_rec(&mut self, tree: u64, bytenr: u64, level: u8, key: Key) -> Result<DeleteOutcome> {
+        // As in `insert_rec`: the expected level, before the block is read.
+        let block = self.read_at_level(bytenr, level)?;
         if level == 0 {
+            drop(block);
             let mut items = self.leaf_items(bytenr)?;
             let generation = {
                 let b = self.vol.read_block(bytenr)?;
@@ -595,7 +625,6 @@ impl<'a> Tree<'a> {
                 DeleteOutcome::Done
             });
         }
-        let block = self.vol.read_block(bytenr)?;
         let n = header::nritems(&block) as usize;
         let mut lo = 0usize;
         let mut hi = n;

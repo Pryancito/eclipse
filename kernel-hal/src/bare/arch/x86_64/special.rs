@@ -1,5 +1,8 @@
 //! Functions only available on x86 platforms.
 
+/// The legacy PCI configuration ports and the one lock around them, for
+/// everything outside `zcore_drivers` that reaches them.
+pub use zcore_drivers::bus::pci::cf8;
 pub use zcore_drivers::io::{Io, Pmio};
 
 /// Get physical address of `acpi_rsdp` and `smbios` on x86_64.

@@ -1492,7 +1492,7 @@ impl NvidiaGpu {
                     let vend = unsafe { PCI_ACCESS.read16(ops, loc, 0x00) };
                     if vend == 0xFFFF {
                         // Config-space miss still touched 0xcf8/0xcfc under
-                        // PIO_LOCK (IRQ-off). Pump so a shootdown peer is not
+                        // the `cf8` lock (IRQ-off). Pump so a shootdown peer is not
                         // starved across a full bus×dev×func walk.
                         lock::pump();
                         continue;

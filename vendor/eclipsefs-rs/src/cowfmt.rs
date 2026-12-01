@@ -355,6 +355,22 @@ impl SuperV4 {
                 sys: Chunk::decode_sys(&b[216..280])?,
             });
         }
+        if let Some(v) = &sb.vol {
+            // The chunk map lives in group 0 (`store_chunk_map`, and fsck
+            // checks it), and mount allocates `chunk_map_len` bytes for it
+            // before reading a byte: a u32 off the disk, so up to 4 GiB
+            // asked of whatever mounts the image. Bounded by where it can
+            // be, that is at most one group (128 MiB), and in practice the
+            // few blocks group 0 has after its journal.
+            let blocks = (v.chunk_map_len as u64).div_ceil(BLOCK_SIZE);
+            let group0 = v.sys.blocks.min(GROUP_BLOCKS);
+            if v.chunk_map
+                .checked_add(blocks)
+                .is_none_or(|end| end > group0)
+            {
+                return Err(Error::Corrupt("chunk map location"));
+            }
+        }
         if sb.total_blocks < MIN_GROUP_BLOCKS
             || sb.root.bytenr >= sb.total_blocks
             || sb.root.gen > sb.generation

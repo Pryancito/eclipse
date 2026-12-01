@@ -31,6 +31,8 @@ const PCI_COMMAND_INTX_DISABLE: u16 = 0x0400;
 const PCI_CAP_ID_MSI: u8 = 0x05;
 const PCI_MAX_CAP_TRAVERSAL: usize = 64;
 
+#[cfg(all(target_arch = "x86_64", not(feature = "process")))]
+pub mod cf8;
 pub mod cfgwrite;
 pub mod flr;
 pub mod host;
@@ -78,8 +80,6 @@ pub(crate) unsafe fn read_bar_addr<T: PortOps>(
 /// `!mask + 1` on the combined value then yields nonsense in the top 32 bits
 /// rather than the size. Returns 0 for an unimplemented BAR, whose mask is
 /// all zeros.
-#[cfg(target_arch = "x86_64")]
-#[allow(dead_code)]
 fn size_from_mask(mask: u64) -> u64 {
     mask.isolate_lowest_one()
 }
@@ -88,8 +88,6 @@ fn size_from_mask(mask: u64) -> u64 {
 /// Handles both 32-bit and 64-bit memory BARs.
 /// Temporarily disables Memory/IO decoding (per PCI spec) to avoid bus errors.
 /// Returns 0 if the BAR is not implemented or the size cannot be determined.
-#[cfg(target_arch = "x86_64")]
-#[allow(dead_code)]
 pub(crate) unsafe fn probe_bar_size<T: PortOps>(
     ops: &T,
     am: CSpaceAccessMethod,
@@ -157,6 +155,14 @@ impl PortOps for PortOpsImpl {
             Port::new(port as u16).write(val);
         }
     }
+    // Every configuration access, under the one lock every user of the
+    // ports takes (`cf8`).
+    unsafe fn config_read32(&self, address: u32) -> u32 {
+        unsafe { cf8::read32(address) }
+    }
+    unsafe fn config_write32(&self, address: u32, val: u32) {
+        unsafe { cf8::write32(address, val) }
+    }
 }
 
 // A driver built into a process (`udrv-nvidia`) cannot touch an I/O port:
@@ -187,6 +193,12 @@ impl PortOps for PortOpsImpl {
     }
     unsafe fn write32(&self, port: u32, val: u32) {
         unsafe { drivers_port_write(port, 4, val) }
+    }
+    // The process keeps its function's BARs itself (`udrv-nvidia`'s
+    // `ports`): sizing them never reaches the device, and turning the
+    // GPU's decoding off around it would be the only thing that did.
+    fn bar_sizing_decode_off(&self) -> bool {
+        false
     }
 }
 
@@ -251,21 +263,99 @@ impl PortOps for PortOpsImpl {
     }
 }
 
-/// Enable the pci device and its interrupt
-/// Return assigned MSI interrupt number when applicable
-#[allow(dead_code)]
-// 23 and lower are used. Atomic, not `static mut`: device probe can run
-// concurrently, and a plain `+=` on a `static mut` is a data race (UB).
-//
-// Module scope, not inside `enable`, because the MSI-X path hands out numbers
-// from the same pool: a device that declares MSI-X and no MSI gets no number
-// out of `enable` and still needs one.
+/// Where the vectors of the MSIs the bus arms come from: the interrupt
+/// controller's own pool (x86's `Apic`), handed over before the scan
+/// ([`set_msi_vectors`]).
+static MSI_VECTORS: spin::Once<Arc<dyn crate::scheme::IrqScheme>> = spin::Once::new();
+
+/// Take the MSI vectors the bus arms from `irq`'s pool
+/// ([`IrqScheme::msi_reserve_vector`](crate::scheme::IrqScheme::msi_reserve_vector)).
+/// Before [`init`].
+pub fn set_msi_vectors(irq: Arc<dyn crate::scheme::IrqScheme>) {
+    MSI_VECTORS.call_once(|| irq);
+}
+
+/// With no controller handed over (riscv64; a host test): numbers from a
+/// counter, as there always were. 23 and lower are the I/O APIC's lines.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 static MSI_IRQ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(23);
 
-/// The next interrupt number for a message-signalled interrupt, MSI or MSI-X.
+/// The MSI numbers the bus armed, by function, to be given back when the
+/// function goes ([`release_msi`]).
+static ARMED: spin::Mutex<Vec<(Location, u32)>> = spin::Mutex::new(Vec::new());
+
+/// The next interrupt number for a message-signalled interrupt, MSI or
+/// MSI-X: its vector less 32 on x86. `None` when there is none left, and
+/// the function keeps its INTx line.
+///
+/// It used to be a bare counter from 23, never given back and known to
+/// nobody else: `msi_alloc_block` (Zircon's MSI) could hand the same vector
+/// to a second device, every hot plug took a fresh one, and past about 184
+/// the vectors ran into the local APIC's (timer, IPIs, spurious) and past
+/// 255 wrapped into the exception vectors. On x86 they are reserved from
+/// the `Apic`'s pool now, and given back when the function goes.
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
-fn next_msi_irq() -> u32 {
-    MSI_IRQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1
+fn next_msi_irq() -> Option<u32> {
+    use core::sync::atomic::Ordering;
+    if let Some(irq) = MSI_VECTORS.get() {
+        return match irq.msi_reserve_vector() {
+            Ok(vector) if vector >= 32 => Some(vector as u32 - 32),
+            Ok(vector) => {
+                let _ = irq.msi_release_vector(vector);
+                None
+            }
+            Err(e) => {
+                warn!("pci: no MSI vector left ({e:?}); the function keeps INTx");
+                None
+            }
+        };
+    }
+    // Never into the local APIC's vectors (0xf0 up), nor past 255.
+    let mut n = MSI_IRQ.load(Ordering::Relaxed);
+    loop {
+        let next = n + 1;
+        if next + 32 >= 0xf0 {
+            return None;
+        }
+        match MSI_IRQ.compare_exchange_weak(n, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Some(next),
+            Err(now) => n = now,
+        }
+    }
+}
+
+/// Note that `loc` has MSI number `irq` armed, for [`release_msi`].
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn note_armed(loc: Location, irq: u32) {
+    ARMED.lock().push((loc, irq));
+}
+
+/// Give back an MSI number [`next_msi_irq`] gave that was not armed after all.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn give_back(irq: u32) {
+    if let Some(host) = MSI_VECTORS.get() {
+        if let Err(e) = host.msi_release_vector(irq as usize + 32) {
+            warn!("pci: MSI vector {} not given back: {e:?}", irq + 32);
+        }
+    }
+}
+
+/// The function at `loc` is gone (a hot-plug card pulled out): the MSI
+/// vectors it was armed with go back to the pool, for the next card.
+pub fn release_msi(loc: Location) {
+    let mine: Vec<u32> = {
+        let mut armed = ARMED.lock();
+        let mine = armed
+            .iter()
+            .filter(|(l, _)| *l == loc)
+            .map(|&(_, i)| i)
+            .collect();
+        armed.retain(|(l, _)| *l != loc);
+        mine
+    };
+    for irq in mine {
+        give_back(irq);
+    }
 }
 
 /// Which APIC the messages must be addressed to.
@@ -324,15 +414,29 @@ unsafe fn enable_intx(loc: Location) -> Option<usize> {
 }
 
 #[cfg(target_arch = "aarch64")]
-unsafe fn enable(loc: Location, _paddr: u64) -> Option<usize> {
+unsafe fn enable(loc: Location, _paddr: u64, _wanted: bool) -> Option<usize> {
     // SAFETY: the caller's, as below.
     unsafe { enable_intx(loc) }
 }
 
+/// `wanted`: whether a driver (the kernel's, or one in a process) will
+/// take the function. One nobody takes -- a root port, a host bridge, an
+/// SMBus controller -- gets its decoding and bus mastering on as before,
+/// but no MSI armed: a vector of the pool is not spent on it, and it is not
+/// left free to write messages nobody handles.
 #[cfg(not(target_arch = "aarch64"))]
-unsafe fn enable(loc: Location, paddr: u64) -> Option<usize> {
+unsafe fn enable(loc: Location, paddr: u64, wanted: bool) -> Option<usize> {
+    if !wanted {
+        let (ops, am) = (&PortOpsImpl, PCI_ACCESS);
+        // SAFETY: this function's command register.
+        unsafe {
+            let cmd = am.read16(ops, loc, PCI_COMMAND);
+            cfgwrite::cfg_write16(ops, am, loc, PCI_COMMAND, cmd | 0x7);
+        }
+        return None;
+    }
     // SAFETY: same call as the body below, against the real config ports.
-    unsafe {
+    let irq = unsafe {
         enable_with(
             &PortOpsImpl,
             PCI_ACCESS,
@@ -341,12 +445,17 @@ unsafe fn enable(loc: Location, paddr: u64) -> Option<usize> {
             msi_dest(),
             next_msi_irq,
         )
+    };
+    if let Some(irq) = irq {
+        note_armed(loc, irq as u32);
     }
+    irq
 }
 
 /// The body of [`enable`], with everything only the machine can answer handed
 /// in: the config-space accessor, the APIC id the MSIs must be addressed to,
-/// and the source of MSI irq numbers.
+/// and the source of MSI irq numbers (`None` when it has none left: the
+/// function then keeps its INTx line).
 ///
 /// It is split out for the same reason as [`read_bar_addr`] and
 /// [`probe_bar_size`] above: `in`/`out` fault outside ring 0, so a fake
@@ -363,7 +472,7 @@ pub(crate) unsafe fn enable_with<T: PortOps>(
     loc: Location,
     paddr: u64,
     dest: u32,
-    mut next_irq: impl FnMut() -> u32,
+    mut next_irq: impl FnMut() -> Option<u32>,
 ) -> Option<usize> {
     unsafe {
         if paddr != 0 {
@@ -384,7 +493,7 @@ pub(crate) unsafe fn enable_with<T: PortOps>(
 
         // find MSI cap
         let mut msi_found = false;
-        let mut cap_ptr = am.read8(ops, loc, PCI_CAP_PTR) as u16;
+        let mut cap_ptr = am.read8(ops, loc, PCI_CAP_PTR) as u16 & 0xFC;
         let mut assigned_irq = None;
         let mut cap_steps = 0usize;
         let mut prev_cap_ptr = 0u16;
@@ -413,9 +522,19 @@ pub(crate) unsafe fn enable_with<T: PortOps>(
 
             cap_steps = cap_steps.saturating_add(1);
             let cap_id = am.read8(ops, loc, cap_ptr);
-            if cap_id == PCI_CAP_ID_MSI {
+            if cap_id == 0xFF {
+                // All ones: the function is gone, or never answered.
+                break;
+            }
+            // One MSI capability is armed; a second (which a function may
+            // not have) would take a second vector for nothing.
+            let irq = if cap_id == PCI_CAP_ID_MSI && !msi_found {
+                next_irq()
+            } else {
+                None
+            };
+            if let Some(irq) = irq {
                 let orig_ctrl = am.read32(ops, loc, cap_ptr + PCI_MSI_CTRL_CAP);
-                let irq = next_irq();
                 assigned_irq = Some(irq as usize);
                 // we offset all our irq numbers by 32. With interrupts
                 // remapped, the message names the IOMMU's entry for it.
@@ -444,7 +563,7 @@ pub(crate) unsafe fn enable_with<T: PortOps>(
             }
             debug!("PCI device has cap id {} at {:#X}", cap_id, cap_ptr);
             prev_cap_ptr = cap_ptr;
-            cap_ptr = am.read8(ops, loc, cap_ptr + 1) as u16;
+            cap_ptr = am.read8(ops, loc, cap_ptr + 1) as u16 & 0xFC;
         }
 
         if !msi_found {
@@ -547,7 +666,13 @@ pub(crate) fn arm_msix_now(
     mapper: &Option<Arc<dyn IoMapper>>,
     irq: Option<usize>,
 ) -> Option<usize> {
-    let irq = irq.map(|i| i as u32).unwrap_or_else(next_msi_irq);
+    // A number of its own only for a function that had none from MSI, and
+    // given back if MSI-X does not take.
+    let fresh = irq.is_none();
+    let irq = match irq {
+        Some(i) => i as u32,
+        None => next_msi_irq()?,
+    };
     let mut bar = MachineBar { loc, mapper };
     match unsafe {
         msix::bringup::arm_first_vector_sin_escotilla(
@@ -575,10 +700,16 @@ pub(crate) fn arm_msix_now(
                 armado.entrada[2],
                 armado.entrada[3],
             );
+            if fresh {
+                note_armed(loc, irq);
+            }
             Some(irq as usize)
         }
         Err(why) => {
             debug!("MSI-X not armed on {:?}: {:?}", loc, why);
+            if fresh {
+                give_back(irq);
+            }
             None
         }
     }
@@ -606,10 +737,19 @@ pub(crate) fn arm_msix_now(
 }
 
 pub fn init_driver(dev: &PCIDevice, mapper: &Option<Arc<dyn IoMapper>>) -> DeviceResult<Device> {
-    // Enable Memory Space and Bus Mastering
-    let irq = unsafe { enable(dev.loc, 0) };
+    // Whether anybody will take it, and so wants its interrupt.
+    let pci_id = (dev.id.vendor_id as u32) << 16 | dev.id.device_id as u32;
+    let wanted = crate::user::pci_id_wanted(pci_id)
+        || (dev.id.vendor_id == NVIDIA_VENDOR && dev.id.class == CLASS_DISPLAY)
+        || super::pci_drivers::any_driver_for(dev);
+    // Enable Memory Space and Bus Mastering, and MSI for a function wanted.
+    let irq = unsafe { enable(dev.loc, 0, wanted) };
     // And, if the hatch is open, MSI-X instead of the MSI that just got armed.
-    let irq = arm_msix(dev.loc, mapper, irq).or(irq);
+    let irq = if wanted {
+        arm_msix(dev.loc, mapper, irq).or(irq)
+    } else {
+        irq
+    };
 
     // A function the boot leaves to userspace by its identity
     // (`udriver=pci-VVVV-DDDD@N`): no kernel driver looks at it.
@@ -637,17 +777,16 @@ fn reserve_by_id(dev: &PCIDevice, mapper: &Option<Arc<dyn IoMapper>>, irq: Optio
     if !crate::user::pci_id_wanted(pci_id) {
         return false;
     }
-    let (addr, len) = dev
+    let place = place_of(dev);
+    // The first memory BAR, at the length the scan found for it (the `pci`
+    // crate's own is 2 short, and 4 GiB at most).
+    let (addr, len) = place
         .bars
         .iter()
-        .find_map(|bar| match bar {
-            Some(BAR::Memory(addr, len, _, _)) if *addr != 0 => {
-                Some((*addr as usize, *len as usize))
-            }
-            _ => None,
-        })
+        .copied()
+        .find(|&(addr, _)| addr != 0)
         .unwrap_or((0, 0));
-    crate::user::reserve_pci_by_id(pci_id, Some(place_of(dev)), addr != 0, addr, len, || {
+    crate::user::reserve_pci_by_id(pci_id, Some(place), addr != 0, addr, len, || {
         crate::user::Wiring {
             irq: crate::pci_disks::vector(irq),
             vaddr: mapper.as_ref().and_then(|m| m.query_or_map(addr, len)),
@@ -655,7 +794,6 @@ fn reserve_by_id(dev: &PCIDevice, mapper: &Option<Arc<dyn IoMapper>>, irq: Optio
     })
 }
 
-/// `dev`'s place on the bus and its memory BARs, as a claim hands them on.
 /// The length of a memory BAR the `pci` crate decoded. It computes
 /// `!(mask + 1)` where the size is `!mask + 1`, so it comes out 2 short (a
 /// 16 MiB BAR reads 0xfffffe); a BAR's size is a power of two, and the
@@ -670,11 +808,57 @@ fn bar_len(decoded: u32) -> usize {
     }
 }
 
+/// `dev`'s place on the bus and its memory BARs, as a claim hands them on.
+///
+/// What the boot's scan (or the hot plug that brought the function) recorded
+/// when there is a record of this function: the lengths are found once,
+/// before any driver runs, and never again under one. Otherwise they are
+/// found now ([`place_with`]), which is only ever before the function's
+/// driver has it: the scan itself, and a hot plug's bring-up.
 fn place_of(dev: &PCIDevice) -> crate::user::PciPlace {
+    let id = (dev.id.vendor_id as u32) << 16 | dev.id.device_id as u32;
+    if let Some(place) = crate::user::pci_function_at(dev.loc.bus, dev.loc.device, dev.loc.function)
+    {
+        if place.id == id {
+            return place;
+        }
+    }
+    // SAFETY: the configuration space of a function the scan just found,
+    // which no driver has yet.
+    unsafe { place_with(&PortOpsImpl, PCI_ACCESS, dev) }
+}
+
+/// [`place_of`] through any configuration space, sizing the 64-bit BARs.
+///
+/// The `pci` crate keeps a BAR's length in a `u32` and sizes only its low
+/// half, so a 64-bit BAR of 4 GiB or more -- a GPU's VRAM aperture with
+/// Resizable BAR, 8 or 16 GiB, or a data-center card's 32 GiB -- came out
+/// as exactly 4 GiB, which `OP_BAR`, `OP_BAR_LEN` and the claim's pin
+/// checks then handed on. A 64-bit BAR is sized here over both halves,
+/// with decoding off ([`probe_bar_size`]); a 32-bit one keeps the crate's
+/// length, rounded to the power of two it came 2 short of ([`bar_len`]).
+///
+/// SAFETY: `ops` must reach `dev`'s configuration space through `am`, and no
+/// driver may be using its BARs.
+pub(crate) unsafe fn place_with<T: PortOps>(
+    ops: &T,
+    am: CSpaceAccessMethod,
+    dev: &PCIDevice,
+) -> crate::user::PciPlace {
     let mut bars = [(0, 0); 6];
-    for (slot, bar) in bars.iter_mut().zip(dev.bars.iter()) {
-        if let Some(BAR::Memory(addr, len, _, _)) = bar {
-            *slot = (*addr as usize, bar_len(*len));
+    for (i, (slot, bar)) in bars.iter_mut().zip(dev.bars.iter()).enumerate() {
+        if let Some(BAR::Memory(addr, len, _, kind)) = bar {
+            let len = match kind {
+                Type::Bits64 => {
+                    let reg = BAR0 + 4 * i as u16;
+                    match unsafe { probe_bar_size(ops, am, dev.loc, reg) } {
+                        0 => bar_len(*len),
+                        size => size as usize,
+                    }
+                }
+                Type::Bits32 => bar_len(*len),
+            };
+            *slot = (*addr as usize, len);
         }
     }
     crate::user::PciPlace {
@@ -779,23 +963,58 @@ pub fn init(mapper: Option<Arc<dyn IoMapper>>) -> DeviceResult<Vec<Device>> {
     Ok(dev_list)
 }
 
-pub fn find_device(vendor: u16, product: u16) -> Option<Location> {
-    let pci_iter = unsafe { scan_bus(&PortOpsImpl, PCI_ACCESS) };
-    for dev in pci_iter {
-        if dev.id.vendor_id == vendor && dev.id.device_id == product {
-            return Some(dev.loc);
+/// The first function whose identity `want` takes, by `(vendor, device)`.
+///
+/// A walk of the bus that reads the identity dword of each function (and
+/// the header type of function 0) and nothing else. `scan_bus` is not one:
+/// it sizes every BAR on the way, all ones written into it and the old value
+/// back, which the boot's scan does once before any driver runs and which
+/// must never happen under a driver using the BAR -- and a probe that asks
+/// "is there such a card?" runs while earlier functions' drivers are up.
+pub fn find_function(mut want: impl FnMut(u16, u16) -> bool) -> Option<Location> {
+    // SAFETY: reads of configuration space, which answer all ones where
+    // there is no function.
+    unsafe { find_function_with(&PortOpsImpl, PCI_ACCESS, &mut want) }
+}
+
+/// [`find_function`] over any configuration space.
+///
+/// SAFETY: `ops` must reach configuration space through `am`.
+pub(crate) unsafe fn find_function_with<T: PortOps>(
+    ops: &T,
+    am: CSpaceAccessMethod,
+    want: &mut dyn FnMut(u16, u16) -> bool,
+) -> Option<Location> {
+    for bus in 0..=255u8 {
+        for device in 0..32u8 {
+            for function in 0..8u8 {
+                let loc = Location {
+                    bus,
+                    device,
+                    function,
+                };
+                let id = unsafe { am.read32(ops, loc, 0) };
+                if id as u16 == 0xFFFF {
+                    if function == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                if want(id as u16, (id >> 16) as u16) {
+                    return Some(loc);
+                }
+                // A function 0 that is not of several devices ends it.
+                if function == 0 && unsafe { am.read8(ops, loc, 0x0E) } & 0x80 == 0 {
+                    break;
+                }
+            }
         }
     }
     None
 }
 
-pub fn get_bar0_mem(loc: Location) -> Option<(usize, usize)> {
-    unsafe { probe_function(&PortOpsImpl, loc, PCI_ACCESS) }
-        .and_then(|dev| dev.bars[0])
-        .map(|bar| match bar {
-            BAR::Memory(addr, len, _, _) => (addr as usize, len as usize),
-            _ => unimplemented!(),
-        })
+pub fn find_device(vendor: u16, product: u16) -> Option<Location> {
+    find_function(|v, d| (v, d) == (vendor, product))
 }
 
 #[cfg(all(test, target_arch = "x86_64"))]
@@ -1209,7 +1428,7 @@ mod config_space_tests {
         unsafe {
             enable_with(c, IO, LOC, 0, dest, || {
                 n += 1;
-                n
+                Some(n)
             })
         }
     }
@@ -1441,7 +1660,7 @@ mod config_space_tests {
         let mut n = 0u32;
         let mut next = || {
             n += 1;
-            n
+            Some(n)
         };
         let a = FakeConfig::new();
         a.cap_list(MSI as u8);
@@ -1460,15 +1679,76 @@ mod config_space_tests {
     }
 
     #[test]
+    fn with_no_vector_left_msi_stays_off_and_the_line_is_used() {
+        let c = FakeConfig::new();
+        c.cap_list(MSI as u8);
+        c.msi_cap(MSI, 0, MSI_64BIT);
+        c.preset(PCI_INTERRUPT_LINE, 0x0100);
+        let irq = unsafe { enable_with(&c, IO, LOC, 0, 0, || None) };
+        assert_eq!(irq, None);
+        assert_eq!(
+            c.raw(MSI) & MSI_ENABLE_IN_DWORD,
+            0,
+            "MSI armed with no vector"
+        );
+        assert_eq!(
+            c.raw(PCI_INTERRUPT_LINE) & 0xff,
+            33,
+            "the INTx line instead"
+        );
+    }
+
+    #[test]
+    fn a_second_msi_capability_takes_no_second_vector() {
+        let c = FakeConfig::new();
+        c.cap_list(MSI as u8);
+        c.msi_cap(MSI, 0x60, MSI_64BIT);
+        c.msi_cap(0x60, 0, MSI_64BIT);
+        let mut taken = 0;
+        let irq = unsafe {
+            enable_with(&c, IO, LOC, 0, 0, || {
+                taken += 1;
+                Some(7)
+            })
+        };
+        assert_eq!((irq, taken), (Some(7), 1));
+    }
+
+    #[test]
     fn revealing_the_registers_keeps_only_the_page_aligned_part_of_the_address() {
         let c = FakeConfig::new();
         c.all_writable(BAR0);
-        let _ = unsafe { enable_with(&c, IO, LOC, 0xf000_0abc, 0, || 1) };
+        let _ = unsafe { enable_with(&c, IO, LOC, 0xf000_0abc, 0, || Some(1)) };
         assert_eq!(
             c.raw(BAR0),
             0xf000_0000,
             "a BAR holds a base address, and the low bits of one are type flags"
         );
+    }
+
+    /// What a claim is told of each BAR's length ([`place_with`]).
+    #[test]
+    fn a_64_bit_bar_of_4_gib_or_more_keeps_its_length() {
+        let c = FakeConfig::new();
+        c.preset(0x00, 0x2489_10de);
+        c.preset(0x08, 0x0300_00a1);
+        c.preset(0x04, 0x0010_0007);
+        // BAR0 16 MiB of registers, BAR1 a 16 GiB VRAM aperture (Resizable
+        // BAR), BAR3 32 MiB, both 64-bit prefetchable.
+        c.bar(0x10, 0xf600_0000, 16 << 20, 0x0);
+        c.bar(0x14, 0x40_0000_0000, 16 << 30, 0xc);
+        c.bar(0x1c, 0x60_0000_0000, 32 << 20, 0xc);
+        let dev = unsafe { probe_function(&c, LOC, IO) }.unwrap();
+        let p = unsafe { place_with(&c, IO, &dev) };
+        assert_eq!(p.bars[0], (0xf600_0000, 16 << 20));
+        assert_eq!(p.bars[1], (0x40_0000_0000, 16 << 30));
+        assert_eq!(p.bars[2], (0, 0), "the upper half of BAR 1");
+        assert_eq!(p.bars[3], (0x60_0000_0000, 32 << 20));
+        // Sized with decoding off, and the BARs and command are as they were.
+        assert_eq!(c.decoding_while_probing(), 0);
+        assert_eq!(c.raw(0x14), 0x0000_000c);
+        assert_eq!(c.raw(0x18), 0x40);
+        assert_eq!(c.raw(0x04) & 0xffff, 0x0007);
     }
 }
 
@@ -1484,5 +1764,110 @@ mod bar_len_tests {
         // An exact one stays as it is, and none is none.
         assert_eq!(bar_len(0x1000), 0x1000);
         assert_eq!(bar_len(0), 0);
+    }
+}
+
+#[cfg(test)]
+mod find_function_tests {
+    //! [`find_function_with`] against a bus of a few functions, through the
+    //! legacy ports: what it finds, and that it never writes anything but
+    //! the address latch (a BAR sizing is a write of all ones).
+    use super::*;
+    use alloc::collections::BTreeMap;
+    use core::cell::{Cell, RefCell};
+
+    struct Bus {
+        /// `(bus, device, function)` -> (identity dword, header type byte).
+        functions: BTreeMap<(u8, u8, u8), (u32, u8)>,
+        latched: Cell<u32>,
+        data_writes: Cell<usize>,
+        reads: RefCell<usize>,
+    }
+
+    impl Bus {
+        fn new(functions: &[((u8, u8, u8), u32, u8)]) -> Self {
+            Self {
+                functions: functions.iter().map(|&(l, id, h)| (l, (id, h))).collect(),
+                latched: Cell::new(0),
+                data_writes: Cell::new(0),
+                reads: RefCell::new(0),
+            }
+        }
+    }
+
+    impl PortOps for Bus {
+        unsafe fn read8(&self, _: u16) -> u8 {
+            unreachable!()
+        }
+        unsafe fn read16(&self, _: u16) -> u16 {
+            unreachable!()
+        }
+        unsafe fn read32(&self, _port: u32) -> u32 {
+            *self.reads.borrow_mut() += 1;
+            let a = self.latched.get();
+            let at = ((a >> 16) as u8, (a >> 11) as u8 & 0x1f, (a >> 8) as u8 & 7);
+            match (self.functions.get(&at), a & 0xfc) {
+                (None, _) => !0,
+                (Some(&(id, _)), 0) => id,
+                (Some(&(_, header)), 0x0c) => (header as u32) << 16,
+                (Some(_), _) => 0,
+            }
+        }
+        unsafe fn write8(&self, _: u16, _: u8) {
+            unreachable!()
+        }
+        unsafe fn write16(&self, _: u16, _: u16) {
+            unreachable!()
+        }
+        unsafe fn write32(&self, port: u32, val: u32) {
+            if port == 0xCF8 {
+                self.latched.set(val);
+            } else {
+                self.data_writes.set(self.data_writes.get() + 1);
+            }
+        }
+    }
+
+    fn find(bus: &Bus, vendor: u16, device: u16) -> Option<(u8, u8, u8)> {
+        let mut want = |v, d| (v, d) == (vendor, device);
+        unsafe { find_function_with(bus, CSpaceAccessMethod::IO, &mut want) }
+            .map(|l| (l.bus, l.device, l.function))
+    }
+
+    #[test]
+    fn a_function_is_found_by_its_identity_and_nothing_is_written() {
+        let bus = Bus::new(&[
+            ((0, 0, 0), 0x2918_8086, 0x00),
+            // Several functions, the one wanted on function 2.
+            ((0, 3, 0), 0x1000_1af4, 0x80),
+            ((0, 3, 2), 0x1041_1af4, 0x00),
+            ((2, 0, 0), 0x10d3_8086, 0x00),
+        ]);
+        assert_eq!(find(&bus, 0x1af4, 0x1041), Some((0, 3, 2)));
+        assert_eq!(find(&bus, 0x8086, 0x10d3), Some((2, 0, 0)));
+        assert_eq!(find(&bus, 0x10de, 0x1f06), None);
+        assert_eq!(
+            bus.data_writes.get(),
+            0,
+            "a walk of identities writes nothing"
+        );
+    }
+
+    #[test]
+    fn a_function_0_of_one_function_ends_its_device() {
+        // A device that answers on every function number with the same
+        // identity (it decodes only the device bits): only function 0 is it.
+        let mut functions = Vec::new();
+        for f in 0..8 {
+            functions.push(((0, 5, f), 0x1234_8086, 0x00));
+        }
+        let bus = Bus::new(&functions);
+        let mut seen = Vec::new();
+        let mut want = |v: u16, d: u16| {
+            seen.push((v, d));
+            false
+        };
+        unsafe { find_function_with(&bus, CSpaceAccessMethod::IO, &mut want) };
+        assert_eq!(seen, [(0x8086, 0x1234)]);
     }
 }

@@ -422,9 +422,14 @@ fn made_when_read(inode: &Arc<dyn INode>) -> bool {
 }
 
 fn cache_key(inode: &Arc<dyn INode>) -> (usize, usize) {
+    cache_key_from(inode, inode.metadata().ok().as_ref())
+}
+
+/// [`cache_key`], from metadata already asked for.
+fn cache_key_from(inode: &Arc<dyn INode>, md: Option<&Metadata>) -> (usize, usize) {
     let by_pointer = (Arc::as_ptr(inode) as *const () as usize, usize::MAX);
-    match inode.metadata() {
-        Ok(md) if md.inode != 0 && md.type_ == FileType::File => {
+    match md {
+        Some(md) if md.inode != 0 && md.type_ == FileType::File => {
             let fs = inode.fs();
             if rcore_fs::vfs::is_no_fs(&fs) {
                 by_pointer
@@ -857,7 +862,16 @@ pub(crate) fn cache_overlay_write(inode: &Arc<dyn INode>, offset: usize, buf: &[
     if buf.is_empty() {
         return;
     }
-    let Some(vmo) = cache_vmo_of(inode) else {
+    // One question to the inode for both caches: on a network filesystem it
+    // is a round trip.
+    let md = inode.metadata().ok();
+    forget_exec_image(md.as_ref());
+    let key = cache_key_from(inode, md.as_ref());
+    let Some(vmo) = SHARED_FILE_VMOS
+        .lock()
+        .get(&key)
+        .map(|(vmo, _, _)| vmo.clone())
+    else {
         return;
     };
     // The inode has the bytes now; a page of the cache being read from it
@@ -884,6 +898,7 @@ pub(crate) fn cache_reload(inode: &Arc<dyn INode>, offset: usize, len: usize) {
     if len == 0 {
         return;
     }
+    forget_exec_image(inode.metadata().ok().as_ref());
     let Some(vmo) = cache_vmo_of(inode) else {
         return;
     };
@@ -954,6 +969,7 @@ pub(crate) fn cache_flush(inode: &Arc<dyn INode>, offset: usize, len: usize) {
 /// back over a file that had been rewritten in the meantime
 /// (`firefox-probe`: "O_TRUNC rewrite of a once-mapped file survives").
 pub fn cache_truncate(inode: &Arc<dyn INode>, new_len: usize) {
+    forget_exec_image(inode.metadata().ok().as_ref());
     let Some(vmo) = cache_vmo_of(inode) else {
         return;
     };
@@ -1092,7 +1108,23 @@ fn writeback_shared_vmo(vmo: &Arc<VmObject>, inode: &Arc<dyn INode>) {
         }
         // Best effort: a read-only filesystem, or an inode that no longer
         // accepts writes, must not turn eviction into a failure.
-        let _ = inode.write_at(offset, &buf[..n]);
+        if inode.write_at(offset, &buf[..n]).is_ok() {
+            forget_exec_image(inode.metadata().ok().as_ref());
+        }
+    }
+}
+
+/// The bytes of the file `md` describes changed (a write, a truncate, a
+/// writeback, a range swapped underneath): an executable image cached from
+/// the old ones is not this file any more.
+///
+/// The executable cache is keyed by `(dev, ino, size, mtime)`, and a write
+/// of the same length followed by `utimensat` putting the `mtime` back left
+/// all four as they were, so the next `execve` ran the bytes the file used
+/// to hold.
+fn forget_exec_image(md: Option<&Metadata>) {
+    if let Some(md) = md.filter(|md| md.type_ == FileType::File) {
+        super::forget_cached_exec_image(md.dev, md.inode);
     }
 }
 

@@ -14,6 +14,12 @@ use core::ops::Range;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 const IOAPIC_IRQ_RANGE: Range<usize> = X86_INT_BASE..X86_INT_LOCAL_APIC_BASE;
+/// Where the vectors the PCI bus reserves for the MSIs it arms start: above
+/// the 24 lines of the first I/O APIC, whose GSIs take the vectors from
+/// `X86_INT_BASE` up (`IoApic::init`) when they are registered, which may be
+/// after the bus has armed its devices. The same 56 the bus's old counter
+/// started at (irq 24, vector irq + 32).
+const MSI_RESERVE_RANGE: Range<usize> = X86_INT_BASE + 24..X86_INT_LOCAL_APIC_BASE;
 const LAPIC_IRQ_RANGE: Range<usize> = 0..16;
 
 type Phys2VirtFn = fn(paddr: PhysAddr) -> VirtAddr;
@@ -25,6 +31,10 @@ pub struct Apic {
     manager_lapic: Mutex<IrqManager<16>>,
     /// The lines `configure` was told are level triggered, by number.
     level_lines: Bits,
+    /// The vectors [`IrqScheme::msi_reserve_vector`] handed out: taken in
+    /// `manager_ioapic` whether a handler is on them or not. Read and
+    /// written with `manager_ioapic` held.
+    reserved: Bits,
     /// The vectors whose end of interrupt is written after the handler; see
     /// [`Bits`].
     late_eoi: Bits,
@@ -78,6 +88,7 @@ impl Apic {
             manager_lapic: Mutex::new(IrqManager::new(LAPIC_IRQ_RANGE)),
             level_lines: Bits::default(),
             late_eoi: Bits::default(),
+            reserved: Bits::default(),
         }
     }
 
@@ -305,10 +316,13 @@ impl IrqScheme for Apic {
                 error!("interrupt vector {gsi} is outside the MSI vector range");
                 return Err(DeviceError::InvalidParam);
             }
-            self.manager_ioapic
-                .lock()
-                .register_handler(gsi, handler)
-                .map(|_| ())
+            let mut manager = self.manager_ioapic.lock();
+            // A vector the bus reserved is taken already: its handler goes
+            // on it, once.
+            if self.reserved.get(gsi) {
+                return manager.set_reserved_handler(gsi, handler);
+            }
+            manager.register_handler(gsi, handler).map(|_| ())
         }
     }
 
@@ -322,7 +336,13 @@ impl IrqScheme for Apic {
         // was silent, and the stale handler stays reachable if the vector is
         // raised again.
         if self.is_msi_vector(gsi) {
-            return self.manager_ioapic.lock().unregister_handler(gsi);
+            let mut manager = self.manager_ioapic.lock();
+            // Reserved: the device still has it armed, so it stays taken
+            // until the bus releases it (`msi_release_vector`).
+            if self.reserved.get(gsi) {
+                return manager.clear_handler(gsi);
+            }
+            return manager.unregister_handler(gsi);
         }
         let gsi = gsi as u32;
         self.with_ioapic(gsi, |apic| {
@@ -376,6 +396,23 @@ impl IrqScheme for Apic {
             return Err(DeviceError::InvalidParam);
         }
         self.manager_ioapic.lock().free_block(block.start, len)
+    }
+
+    fn msi_reserve_vector(&self) -> DeviceResult<usize> {
+        let mut manager = self.manager_ioapic.lock();
+        let vector = manager.reserve_first_free(MSI_RESERVE_RANGE)?;
+        self.reserved.set(vector, true);
+        Ok(vector)
+    }
+
+    fn msi_release_vector(&self, vector: usize) -> DeviceResult {
+        let mut manager = self.manager_ioapic.lock();
+        if !self.reserved.get(vector) {
+            return Err(DeviceError::InvalidParam);
+        }
+        self.reserved.set(vector, false);
+        self.late_eoi.set(vector, false);
+        manager.unregister_handler(vector)
     }
 
     fn msi_register_handler(
@@ -455,6 +492,67 @@ mod tests {
 
     fn nop() -> IrqHandler {
         Arc::new(|| {})
+    }
+
+    // ---- the vectors the PCI bus reserves ---------------------------------
+
+    #[test]
+    fn a_reserved_vector_is_nobody_else_s_until_it_is_released() {
+        let a = apic();
+        let v = a.msi_reserve_vector().unwrap();
+        assert_eq!(
+            v, MSI_RESERVE_RANGE.start,
+            "above the first I/O APIC's lines"
+        );
+        // Not handed out again, by itself or by a block.
+        let w = a.msi_reserve_vector().unwrap();
+        assert_ne!(v, w);
+        while let Ok(block) = a.msi_alloc_block(1) {
+            assert!(!block.contains(&v) && !block.contains(&w));
+        }
+        // A handler goes on it once; unregistering leaves it taken.
+        let (h, hits) = counter();
+        a.register_handler(v, h).unwrap();
+        assert_eq!(
+            a.register_handler(v, nop()),
+            Err(DeviceError::AlreadyExists)
+        );
+        a.handle_irq(v);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        a.unregister(v).unwrap();
+        a.handle_irq(v);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "no handler after unregister"
+        );
+        a.register_handler(v, nop()).unwrap();
+        // Released: free for the next device, handler and all gone.
+        a.msi_release_vector(v).unwrap();
+        assert_eq!(a.msi_release_vector(v), Err(DeviceError::InvalidParam));
+        assert_eq!(a.msi_reserve_vector(), Ok(v));
+    }
+
+    #[test]
+    fn reserving_stops_at_the_local_apic_s_vectors() {
+        let a = apic();
+        let mut got = alloc::vec::Vec::new();
+        while let Ok(v) = a.msi_reserve_vector() {
+            got.push(v);
+        }
+        assert_eq!(got.len(), MSI_RESERVE_RANGE.len());
+        assert!(got.iter().all(|v| MSI_RESERVE_RANGE.contains(v)));
+        assert!(got.iter().all(|&v| v < X86_INT_LOCAL_APIC_BASE));
+    }
+
+    #[test]
+    fn a_vector_not_reserved_cannot_be_released() {
+        let a = apic();
+        a.register_handler(0x60, nop()).unwrap();
+        assert_eq!(a.msi_release_vector(0x60), Err(DeviceError::InvalidParam));
+        // ...and unregistering it still frees it, as before.
+        a.unregister(0x60).unwrap();
+        a.register_handler(0x60, nop()).unwrap();
     }
 
     // ---- taking a vector and giving it back -------------------------------

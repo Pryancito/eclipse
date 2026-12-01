@@ -12,7 +12,7 @@ use kernel_hal::context::{UserContext, UserContextField};
 use linux_object::error::LxResult;
 use linux_object::fs::{FileLike, PidFd};
 use linux_object::fs::{INodeExt, Walker};
-use linux_object::loader::{interp_lookup_of, LinuxElfLoader};
+use linux_object::loader::{interp_lookup_of, ExecChain, LinuxElfLoader};
 use linux_object::process::{
     killable_on, prio_target, wait_child_any_interest, wait_child_any_reporting,
     wait_child_interest, wait_child_reporting, Capabilities, Credentials, LinuxProcess, PrioTarget,
@@ -399,8 +399,12 @@ fn comm_from_path(path: &str) -> &str {
 /// hundreds of lines apart, both are spelled as plain statements, and the
 /// cost of getting it backwards is not visible anywhere near the mistake --
 /// it is a program that answers `ENOENT` with its thread group already gone.
+///
+/// It also carries what the checks found, [`ExecChain`]: the interpreters,
+/// each looked up and opened for execution as the caller, which are then the
+/// only ones the load may run.
 #[must_use]
-struct ExecPreflight(());
+struct ExecPreflight(ExecChain);
 
 /// Refuse, while the caller is still whole, every `execve` of `image` the
 /// loader would fail on for a reason in the files themselves: see
@@ -427,8 +431,31 @@ fn execve_preflight(
         // the set-user-ID transition that decides it has not happened.
         identity: Default::default(),
     }
-    .preflight(image, &proc.linux().credentials())?;
-    Ok(ExecPreflight(()))
+    .preflight(image, &proc.linux().credentials())
+    .map(ExecPreflight)
+}
+
+/// The file whose set-user-ID and set-group-ID bits an exec honours, as its
+/// metadata, and whether its mount lets them count (`mnt_may_suid`).
+///
+/// `begin_new_exec` -> `bprm_creds_from_file(bprm)` reads `bprm->file`,
+/// which for a script is the interpreter by then (`load_script` swapped it
+/// in): Linux ignores the bits of a `#!` script and honours those of the
+/// program it ends at, on that program's mount. Here the script's were
+/// honoured -- `chmod u+s` on a root-owned script any user could run made
+/// every run of it root, whatever its interpreter.
+///
+/// `image` and `image_may_suid` are those of the file the caller named, the
+/// answer when it is no script.
+fn exec_credentials_from(
+    image: &rcore_fs::vfs::Metadata,
+    image_may_suid: bool,
+    checked: &ExecChain,
+) -> LxResult<(rcore_fs::vfs::Metadata, bool)> {
+    match checked.program() {
+        Some((program, at)) => Ok((program.metadata()?, !linux_object::fs::path_is_nosuid(at))),
+        None => Ok((image.clone(), image_may_suid)),
+    }
 }
 
 /// Mark every thread of `proc` except `me` as dying, and hand them back so
@@ -1599,9 +1626,10 @@ impl Syscall<'_> {
         if metadata.type_ != rcore_fs::vfs::FileType::File {
             return Err(LxError::EACCES);
         }
-        // Both mount questions are asked of the file's own path, through every
-        // link (`ExecTarget::absolute`), because both are decided by which
-        // mount the file is on.
+        // Both mount questions are asked of where the walk that found the
+        // file ended (`ExecTarget::mount_at`), because both are decided by
+        // which mount the file is on -- not of a second walk of its name,
+        // which a link swapped in between would send somewhere else.
         // `do_open_execat`: `if (path_noexec(&file->f_path)) return -EACCES;`.
         // Before the `bprm` is built and long before the address space is
         // touched, so a refusal comes back to the caller as an ordinary errno.
@@ -1612,12 +1640,12 @@ impl Syscall<'_> {
         // `/proc/self/exe` busybox re-executes for every applet, `fexecve`'s
         // `/proc/self/fd/N` -- would be judged by `/proc`'s mount, and the
         // file it leads to is somewhere else.
-        if linux_object::fs::path_is_noexec(absolute) {
+        if linux_object::fs::path_is_noexec(&target.mount_at) {
             return Err(LxError::EACCES);
         }
         // `mnt_may_suid(bprm->file->f_path.mnt)`: a set-user-ID bit on a file
         // that lives on a `nosuid` mount grants nothing.
-        let may_suid = !linux_object::fs::path_is_nosuid(absolute);
+        let may_suid = !linux_object::fs::path_is_nosuid(&target.mount_at);
 
         // Only now the two arrays: since Linux 6.8 `do_execveat_common`
         // opens the executable (`alloc_bprm` -> `do_open_execat`: the
@@ -1669,8 +1697,6 @@ impl Syscall<'_> {
         if args[0].is_empty() {
             warn!("execve: argv[0] is empty for path {:?}", path_str);
         }
-        let vmo = inode.read_as_vmo_cached()?;
-
         // Everything below `vmar.clear()` is past the point of no return: the
         // caller's address space is gone by then, so a failure after it cannot
         // be reported BACK to the caller -- the code that would receive the
@@ -1682,6 +1708,15 @@ impl Syscall<'_> {
         // the instruction after the syscall. Linux draws the same line: the
         // `bprm` is fully built before `begin_new_exec` commits.
         let past_every_check = execve_preflight(inode, self.syscall_entry, self.zircon_process())?;
+        // The whole image only now, once the preflight has read its headers
+        // and found a program: a file that is not one -- a block device, a
+        // multi-gigabyte data file with the execute bit -- is refused before
+        // a byte more of it is copied into memory.
+        let vmo = inode.read_as_vmo_cached()?;
+        // Whose set-user-ID bits count: the program a `#!` chain ends at,
+        // never the script. Asked here, while a failure is still an errno.
+        let (credentials_from, may_suid) =
+            exec_credentials_from(&metadata, may_suid, &past_every_check.0)?;
 
         // hunter: the exec gate and the integrity appraisal, on the image that
         // is about to be mapped (the same VMO, so a writer racing the check
@@ -1789,16 +1824,19 @@ impl Syscall<'_> {
             // and refuses the caller's LD_PRELOAD when it is set. Linux draws
             // the same order: `begin_new_exec()` commits the credentials, and
             // `create_elf_tables()` writes the aux vector afterwards.
-            let privileged = proc.apply_exec_metadata(&metadata, may_suid);
+            let privileged = proc.apply_exec_metadata(&credentials_from, may_suid);
             let loaded = LinuxElfLoader {
                 syscall_entry: self.syscall_entry,
                 stack_pages: USER_STACK_PAGES,
                 root_inode: proc.root_inode().clone(),
-                // The same files the preflight found, from the same working
-                // directory; asking the caller's question again could only
-                // refuse after the point of no return, with the credentials
-                // of a set-user-ID image already in place.
-                interp_lookup: Some(interp_lookup_of(self.zircon_process(), Walker::Kernel)),
+                // The files the preflight found and checked as the caller,
+                // and nothing else: not a second lookup, which would find
+                // whatever is at that name NOW, asking nobody (see
+                // `ExecChain`). An image whose bytes name another
+                // interpreter than the preflight saw is refused -- after the
+                // point of no return, so the process dies, as on any load
+                // failure; never with a file the caller was not checked for.
+                interp_lookup: Some(past_every_check.0.lookup()),
                 identity: proc.aux_identity(privileged),
             }
             .load(&vmar, &vmo, args.clone(), envs.clone(), path_str)
@@ -1866,6 +1904,12 @@ impl Syscall<'_> {
         // exists. The other two halves ran before the swap
         // (`remove_cloexec_files`, `reset_signal_actions_for_exec`).
         proc.reset_for_exec(privileged);
+        // `would_dump`: an image the caller may run and not read -- an
+        // execute-only program, or an interpreter of one -- is not to be
+        // dumped, or attached to, by the user who could not read it.
+        if past_every_check.0.unreadable() {
+            proc.set_dumpable(linux_object::process::SUID_DUMP_DISABLE);
+        }
         // timer_create(2): POSIX timers are disarmed and deleted by an
         // execve. They fire at a pid, and this pid is a different program
         // now, so one left armed delivers its signal to an image that never
@@ -3631,75 +3675,7 @@ mod wait4_finish_tests {
 }
 
 #[cfg(test)]
-mod waitid_report_tests {
-    //! The two out-pointers of `waitid(2)`. The fifth argument, `struct
-    //! rusage *`, was never read by the dispatcher, so `waitid` could not
-    //! report a child's CPU time; and `infop` was written only when a child
-    //! was found, so a `WNOHANG` that found nothing handed the caller back
-    //! whatever the previous call had left there.
-
-    use super::*;
-    use linux_object::process::ChildCpu;
-    use linux_object::signal::Signal as LinuxSignal;
-
-    fn word(info: &SigInfo, at: usize) -> i32 {
-        let b = info.as_bytes();
-        i32::from_ne_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
-    }
-
-    /// `sys_waitid` in `kernel/exit.c` writes `si_signo`, `si_errno`,
-    /// `si_code`, `si_pid`, `si_uid` and `si_status` whatever
-    /// `kernel_waitid` found; when it found nothing they are all zero, and
-    /// `si_pid == 0` is how `waitid(2)` says to tell.
-    #[test]
-    fn nothing_found_zeroes_infop_and_leaves_rusage_alone() {
-        let report = waitid_report(None);
-        assert!(report.info.as_bytes().iter().all(|&b| b == 0));
-        assert_eq!(word(&report.info, 16), 0, "si_pid");
-        assert!(report.rusage.is_none());
-    }
-
-    /// A child found is a `SIGCHLD` `siginfo_t` with its pid where glibc
-    /// reads `si_pid`, and its CPU time, context switches, minor faults and
-    /// peak resident size in the `rusage`.
-    #[test]
-    fn a_reported_child_carries_its_pid_and_its_cpu_time() {
-        let cpu = ChildCpu {
-            utime_ns: 1_500_000_000,
-            stime_ns: 250_000,
-            voluntary_switches: 26,
-            involuntary_switches: 3,
-            minor_faults: 1_027,
-            max_rss_bytes: 1_572 * 1024,
-        };
-        let report = waitid_report(Some((4242, 1000, 7 << 8, cpu)));
-        assert_eq!(report.info.signo, LinuxSignal::SIGCHLD as i32);
-        assert_eq!(word(&report.info, 16), 4242, "si_pid");
-        assert_eq!(word(&report.info, 20), 1000, "si_uid");
-        assert_eq!(word(&report.info, 24), 7, "si_status");
-        let rusage = report.rusage.expect("a child was reported");
-        assert_eq!((rusage.utime.sec, rusage.utime.usec), (1, 500_000));
-        assert_eq!((rusage.stime.sec, rusage.stime.usec), (0, 250));
-        assert_eq!((rusage.nvcsw, rusage.nivcsw), (26, 3));
-        assert_eq!(rusage.minflt, 1_027);
-        assert_eq!(rusage.maxrss, 1_572, "in kB");
-    }
-
-    /// The same struct `wait4` writes: `time(1)` over either call agrees.
-    #[test]
-    fn waitid_and_wait4_hand_out_the_same_rusage() {
-        let cpu = ChildCpu {
-            utime_ns: 3_000_000_000,
-            stime_ns: 2_000_000_000,
-            ..Default::default()
-        };
-        let via_wait4 = child_rusage(cpu);
-        let via_waitid = waitid_report(Some((1, 0, 0, cpu))).rusage.unwrap();
-        assert_eq!(via_wait4.utime.sec, via_waitid.utime.sec);
-        assert_eq!(via_wait4.stime.sec, via_waitid.stime.sec);
-        assert_eq!(via_wait4.stime.sec, 2);
-    }
-}
+mod waitid_report_tests;
 
 #[cfg(test)]
 mod extensible_struct_tests;
@@ -3991,3 +3967,6 @@ mod exec_argv32_wiring_tests;
 
 #[cfg(test)]
 mod vfork_wiring_tests;
+
+#[cfg(test)]
+mod exec_mount_tests;

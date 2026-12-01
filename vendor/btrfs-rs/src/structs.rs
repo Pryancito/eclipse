@@ -708,12 +708,31 @@ impl FileExtent {
                 if b.len() < FILE_EXTENT_REG_LEN {
                     return None;
                 }
+                let disk_bytenr = get_u64(b, 21);
+                let offset = get_u64(b, 37);
+                let num_bytes = get_u64(b, 45);
+                let ram_bytes = get_u64(b, 8);
+                // `offset` and `num_bytes` come off the disk and become
+                // indices: into the decompressed extent (compressed) or onto
+                // `disk_bytenr` (plain). Linux's tree-checker refuses a sum
+                // that overflows; a compressed mapping past the end of what
+                // the extent decompresses to is refused too, because that
+                // is the buffer it indexes. Wrapped, either one used to make
+                // `from > to` in `read_compressed_extent` and a slice panic,
+                // or a read or write at a wrapped disk address.
+                let end = offset.checked_add(num_bytes)?;
+                if disk_bytenr != 0 {
+                    disk_bytenr.checked_add(end)?;
+                    if compression != COMPRESS_NONE && end > ram_bytes {
+                        return None;
+                    }
+                }
                 Some(FileExtent::Regular {
-                    disk_bytenr: get_u64(b, 21),
+                    disk_bytenr,
                     disk_num_bytes: get_u64(b, 29),
-                    offset: get_u64(b, 37),
-                    num_bytes: get_u64(b, 45),
-                    ram_bytes: get_u64(b, 8),
+                    offset,
+                    num_bytes,
+                    ram_bytes,
                     compression,
                 })
             }
@@ -779,6 +798,18 @@ impl DirEntryRaw {
 
 /// Iterate the (possibly multiple, on hash collision) entries packed in one
 /// DIR_ITEM/DIR_INDEX item. Returns (byte_range_in_item, entry).
+/// Whether a directory entry's on-disk name may be handed to a VFS as one
+/// path component: not empty, not `.` or `..`, and holding no `/` or NUL.
+///
+/// Every one of those comes off the disk as freely as any other byte, and
+/// a listing is where a VFS takes names on trust: `..` or `a/../../etc` in
+/// a readdir of a USB stick is a path out of the mount for whatever walks
+/// the listing (`rm -rf`, `cp -r`, a file manager). The served-filesystem
+/// wire format in the kernel refuses the same names.
+pub fn is_component_name(name: &[u8]) -> bool {
+    !name.is_empty() && name != b"." && name != b".." && !name.contains(&b'/') && !name.contains(&0)
+}
+
 pub fn parse_dir_entries(b: &[u8]) -> Vec<(core::ops::Range<usize>, DirEntryRaw)> {
     let mut out = Vec::new();
     let mut off = 0usize;

@@ -49,6 +49,19 @@ pub const MAX_NAME_LEN: usize = 255;
 /// Longest symlink target accepted (PATH_MAX).
 pub const MAX_SYMLINK_LEN: usize = 4096;
 
+/// Whether a directory entry's on-disk name may be handed to a VFS as one
+/// path component: not empty, not `.` or `..`, and holding no `/` or NUL --
+/// the names `create` refuses to write (`check_name`), checked again on
+/// the way out because they come off the disk as freely as any other byte.
+///
+/// A listing is where a VFS takes names on trust: `..` or `a/../../etc` in
+/// a readdir of a USB stick is a path out of the mount for whatever walks
+/// it (`rm -rf`, `cp -r`, a file manager). The served-filesystem wire
+/// format in the kernel refuses the same names.
+pub fn is_component_name(name: &[u8]) -> bool {
+    !name.is_empty() && name != b"." && name != b".." && !name.contains(&b'/') && !name.contains(&0)
+}
+
 /// Inode flag: the content lives in the record's inline area.
 pub const INODE_FLAG_INLINE: u8 = 0x01;
 /// Bytes available inline in an inode record (extents or data).

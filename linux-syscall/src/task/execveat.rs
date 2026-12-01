@@ -43,9 +43,20 @@ pub(super) struct ExecTarget {
     /// a descriptor, as `bprm->filename` is.
     pub(super) name: String,
     /// Where the file is, from the root and through no link (`d_path`): what
-    /// `/proc/self/exe` says, and what the `noexec` and `nosuid` questions
-    /// are asked of, since it is that file's mount that answers them.
+    /// `/proc/self/exe` says.
     pub(super) absolute: String,
+    /// Where the walk that found [`Self::inode`] ended -- or, for a
+    /// descriptor, where the walk that opened it did: what the `noexec` and
+    /// `nosuid` questions are asked of, since it is the mount the file was
+    /// found on that answers them (`path_noexec(&file->f_path)`,
+    /// `mnt_may_suid(file->f_path.mnt)`).
+    ///
+    /// Not [`Self::absolute`], which is the path walked a second time, link
+    /// by link, and falls back to the path as written when a step fails: a
+    /// link swapped between the two walks -- from a `nosuid` mount to a file
+    /// elsewhere and back -- had the set-user-ID file judged by a mount it
+    /// is not on.
+    pub(super) mount_at: String,
     /// `AT_EMPTY_PATH`: the descriptor is the file, and there is no name to
     /// cut `comm` from but the file's own.
     by_descriptor: bool,
@@ -84,11 +95,12 @@ pub(super) fn exec_target(
             inode,
             name: absolute.clone(),
             absolute,
+            mount_at: opened_as,
             by_descriptor: true,
         });
     }
     let follow = !flags.contains(AtFlags::SYMLINK_NOFOLLOW);
-    let inode = proc.lookup_inode_at(dirfd, path, follow)?;
+    let (inode, walked_to) = proc.lookup_inode_walked(dirfd, path, follow)?;
     // `O_NOFOLLOW` on the last component: a link there is `ELOOP`.
     if !follow && inode.metadata()?.type_ == FileType::SymLink {
         return Err(LxError::ELOOP);
@@ -121,6 +133,7 @@ pub(super) fn exec_target(
         inode,
         name,
         absolute,
+        mount_at: walked_to.path(),
         by_descriptor: false,
     })
 }

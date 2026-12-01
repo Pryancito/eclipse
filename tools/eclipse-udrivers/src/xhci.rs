@@ -42,8 +42,13 @@ const EVENT_LEN: usize = 128;
 const IN_FLIGHT: usize = 8;
 /// Slots asked for: more devices than a machine has on its root ports.
 const MAX_SLOTS: u32 = 32;
-/// How long a command or a control transfer may take.
+/// How long a control transfer may take.
 const DEADLINE_NS: u64 = 1_000_000_000;
+/// How long a command may take before it is aborted, and how long the
+/// abort may take: Linux's `XHCI_CMD_DEFAULT_TIMEOUT`. A controller busy
+/// with a hub's worth of devices answers an Address Device or a Configure
+/// Endpoint in more than a second now and then.
+const COMMAND_DEADLINE_NS: u64 = 5_000_000_000;
 
 // Capability registers.
 const CAPLENGTH: usize = 0x00;
@@ -56,6 +61,9 @@ const RTSOFF: usize = 0x18;
 const USBCMD: usize = 0x00;
 const USBSTS: usize = 0x04;
 const CRCR: usize = 0x18;
+/// CRCR's Command Abort and Command Ring Running.
+const CRCR_CA: u64 = 1 << 2;
+const CRCR_CRR: u32 = 1 << 3;
 const DCBAAP: usize = 0x30;
 const CONFIG: usize = 0x38;
 const PORTSC: usize = 0x400;
@@ -80,6 +88,9 @@ const PORT_CCS: u32 = 1;
 const PORT_PED: u32 = 1 << 1;
 const PORT_PR: u32 = 1 << 4;
 const PORT_PP: u32 = 1 << 9;
+/// Connect Status Change: CCS went one way or the other since it was last
+/// cleared.
+const PORT_CSC: u32 = 1 << 17;
 const PORT_PRC: u32 = 1 << 21;
 /// The bits that a write of 1 clears (the change bits) or that a write of
 /// 1 acts on (PED disables the port, PR and WPR reset it): never written
@@ -102,6 +113,7 @@ const TRB_RESET_EP: u32 = 14;
 const TRB_STOP_EP: u32 = 15;
 const TRB_SET_TR_DEQUEUE: u32 = 16;
 const TRB_NOOP: u32 = 8;
+const TRB_CMD_NOOP: u32 = 23;
 const EV_TRANSFER: u32 = 32;
 const EV_COMMAND: u32 = 33;
 const EV_PORT: u32 = 34;
@@ -116,6 +128,27 @@ const TRB_DIR_IN: u32 = 1 << 16;
 const CC_SUCCESS: u32 = 1;
 const CC_STALL: u32 = 6;
 const CC_SHORT: u32 = 13;
+const CC_CONTEXT_STATE: u32 = 19;
+const CC_CMD_RING_STOPPED: u32 = 24;
+
+/// Whether a transfer event's completion code leaves its endpoint Halted,
+/// so that it runs again only after Reset Endpoint and Set TR Dequeue
+/// Pointer (xHCI 1.2 §4.8.3, table 6-90), as the kernel's xHCI driver has
+/// it (`cc_halts_endpoint` in drivers/src/usb/xhci_hid.rs). The codes that
+/// do not: success and a short packet, Ring Underrun and Overrun (14, 15,
+/// isochronous), Event Ring Full (21), Missed Service (23: a service
+/// interval skipped on a busy bus), and the answers to a command (24-28:
+/// a ring stopped, a command aborted, an endpoint stopped). Anything else
+/// -- a STALL, but also a Transaction Error (4: a cable, a hub's
+/// translator), Babble (3), a Split Transaction Error (36) or a code not
+/// known -- halts it: a doorbell on it then does nothing, and its
+/// transfers never come back.
+pub fn cc_halts_endpoint(cc: u32) -> bool {
+    !matches!(
+        cc,
+        CC_SUCCESS | CC_SHORT | 14 | 15 | 21 | 23 | 24 | 25 | 26 | 27 | 28
+    )
+}
 
 // Descriptors and requests.
 const DESC_DEVICE: u16 = 1;
@@ -212,28 +245,120 @@ impl Regs {
     }
 }
 
-/// DMA memory handed out from one block, for the life of the process.
+const PAGE: usize = 4096;
+
+/// Where `len` bytes aligned to `align` go at or after offset `at`: inside
+/// one page when they fit one, as the spec wants of contexts (xHCI 1.2
+/// table 6-1) and keeps rings inside their 64 KiB.
+fn place(at: usize, len: usize, align: usize) -> usize {
+    let a = at.next_multiple_of(align);
+    if len <= PAGE && a / PAGE != (a + len - 1) / PAGE {
+        a.next_multiple_of(PAGE)
+    } else {
+        a
+    }
+}
+
+/// The offsets of a block of DMA memory handed out and given back: what was
+/// given back is handed out again before the block's untouched end is, the
+/// best fit first, and pieces given back next to one another are one. A
+/// device plugged in and out takes and gives back the same pieces, so that
+/// any number of plugs fits in the block.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Arena {
+    len: usize,
+    /// Where the part never handed out starts.
+    next: usize,
+    /// What was given back, by offset: (offset, length), none touching.
+    free: Vec<(usize, usize)>,
+}
+
+impl Arena {
+    pub fn new(len: usize) -> Arena {
+        Arena {
+            len,
+            ..Arena::default()
+        }
+    }
+
+    /// The offset of `len` bytes aligned to `align`, or `None` when there
+    /// is no room.
+    pub fn take(&mut self, len: usize, align: usize) -> Option<usize> {
+        let mut best: Option<(usize, usize, usize)> = None;
+        for (i, &(off, n)) in self.free.iter().enumerate() {
+            let at = place(off, len, align);
+            if at + len <= off + n && best.is_none_or(|(_, _, spare)| n - len < spare) {
+                best = Some((i, at, n - len));
+            }
+        }
+        if let Some((i, at, _)) = best {
+            let (off, n) = self.free.remove(i);
+            self.give(off, at - off);
+            self.give(at + len, off + n - at - len);
+            return Some(at);
+        }
+        let at = place(self.next, len, align);
+        if at + len > self.len {
+            return None;
+        }
+        let (before, padding) = (self.next, at - self.next);
+        self.next = at + len;
+        self.give(before, padding);
+        Some(at)
+    }
+
+    /// `len` bytes at `off`, handed out by [`Arena::take`], back.
+    pub fn give(&mut self, off: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let i = self.free.partition_point(|&(o, _)| o < off);
+        self.free.insert(i, (off, len));
+        if i + 1 < self.free.len() && off + len == self.free[i + 1].0 {
+            self.free[i].1 += self.free.remove(i + 1).1;
+        }
+        if i > 0 && self.free[i - 1].0 + self.free[i - 1].1 == off {
+            self.free[i - 1].1 += self.free.remove(i).1;
+        }
+        // What ends where the untouched part starts is part of it again.
+        if let Some(&(o, n)) = self.free.last() {
+            if o + n == self.next {
+                self.next = o;
+                self.free.pop();
+            }
+        }
+    }
+
+    /// How many bytes are handed out.
+    pub fn used(&self) -> usize {
+        self.next - self.free.iter().map(|&(_, n)| n).sum::<usize>()
+    }
+}
+
+/// DMA memory handed out from one block, which the process has for good:
+/// what a device had goes back when its slot is disabled.
 struct Mem {
     ptr: *mut u8,
     daddr: u64,
-    len: usize,
-    next: usize,
+    arena: Arena,
 }
 
 impl Mem {
-    /// `len` zeroed bytes aligned to `align` (which also keeps them inside
-    /// one page when they fit one, as the spec wants of rings and contexts).
+    /// `len` zeroed bytes aligned to `align`, inside one page when they fit
+    /// one.
     fn take(&mut self, len: usize, align: usize) -> Result<(*mut u8, u64), String> {
-        let at = self.next.next_multiple_of(align);
-        if at + len > self.len {
-            return Err("out of DMA memory".into());
-        }
-        self.next = at + len;
+        let at = self.arena.take(len, align).ok_or("out of DMA memory")?;
         // SAFETY: inside the block, which is this process's for good.
         let p = unsafe { self.ptr.add(at) };
-        // SAFETY: as above; nothing has these bytes yet.
+        // SAFETY: as above; nothing has these bytes now.
         unsafe { p.write_bytes(0, len) };
         Ok((p, self.daddr + at as u64))
+    }
+
+    /// `len` bytes at `daddr`, which [`Mem::take`] handed out and the
+    /// controller no longer reaches for, back.
+    fn give(&mut self, daddr: u64, len: usize) {
+        self.arena.give((daddr - self.daddr) as usize, len);
     }
 }
 
@@ -304,12 +429,16 @@ struct Ring {
 
 impl Ring {
     fn new(mem: &mut Mem, len: usize) -> Result<Ring, String> {
-        let (p, daddr) = mem.take(len * 16, 64)?;
-        Ok(Ring {
+        mem.take(len * 16, 64).map(|p| Ring::at(p, len))
+    }
+
+    /// A ring of `len` TRBs in memory already taken.
+    fn at((p, daddr): (*mut u8, u64), len: usize) -> Ring {
+        Ring {
             ptr: p.cast(),
             daddr,
             at: Producer::new(len),
-        })
+        }
     }
 
     fn write(&self, i: usize, t: Trb) {
@@ -419,6 +548,18 @@ fn first_ep0_packet(speed: u32) -> u32 {
         SPEED_LOW => 8,
         SPEED_FULL | SPEED_HIGH => 64,
         _ => 512,
+    }
+}
+
+/// The bytes of each buffer queued on a HID's interrupt IN endpoint whose
+/// packets are `mps` bytes at most: a boot protocol report is 8 bytes (a
+/// keyboard's) or fewer, so a high-speed endpoint's 1024 need not be kept
+/// [`IN_FLIGHT`] times over for it.
+pub fn report_buffer(mps: usize, boot_protocol: bool) -> usize {
+    if boot_protocol {
+        mps.clamp(1, 64)
+    } else {
+        mps.max(1)
     }
 }
 
@@ -757,6 +898,9 @@ struct Device {
     out_ctx: (*mut u8, u64),
     speed: u32,
     mps0: u32,
+    /// The DMA memory it has (its endpoints', its buffers'), as device
+    /// address and length: given back once its slot is disabled.
+    dma: Vec<(u64, usize)>,
 }
 
 /// What [`Xhci::service`] found: reports, by the index of their HID, and
@@ -764,9 +908,44 @@ struct Device {
 #[derive(Default)]
 pub struct Found {
     pub reports: Vec<(usize, Vec<u8>)>,
-    pub ports: Vec<u8>,
+    /// Root ports that changed, each with whether its connection did (CSC):
+    /// a device can go and come back between two looks.
+    pub ports: Vec<(u8, bool)>,
     /// Hubs whose ports changed: the hub, and its status change bitmap.
     pub hubs: Vec<(usize, Vec<u8>)>,
+}
+
+/// What a root port's change asks of its device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortAction {
+    Nothing,
+    Attach,
+    Detach,
+    /// Detach what is driven, then attach what is there now: the device
+    /// went and came back (or another one came) between two looks, a KVM
+    /// switch, a device that reset itself, a USB 3 link that recovered.
+    /// Its slot names a device that is no longer addressed.
+    Reattach,
+}
+
+/// What to do about a root port that changed: whether a device is on it
+/// now (CCS), whether one is driven there, and whether its connection
+/// changed (CSC).
+///
+/// A device that is not driven is attached only when it has just come
+/// (CSC): one that could not be driven (a webcam, a device that did not
+/// answer) is not tried again on every later change of its port, the
+/// first of which is the reset that trying it causes. Each try resetting
+/// the port again, that went on for as long as the device was there,
+/// holding the controller in a loop that left the HIDs and the disks
+/// waiting on it.
+pub fn port_action(connected: bool, attached: bool, csc: bool) -> PortAction {
+    match (connected, attached) {
+        (true, false) if csc => PortAction::Attach,
+        (false, true) => PortAction::Detach,
+        (true, true) if csc => PortAction::Reattach,
+        _ => PortAction::Nothing,
+    }
 }
 
 /// HIDs a change of the devices added and took away.
@@ -774,6 +953,35 @@ pub struct Found {
 pub struct Changes {
     pub added: Vec<usize>,
     pub gone: Vec<usize>,
+}
+
+/// Why a hub's port was not looked at to the end: a request to the hub
+/// itself failed, or what is on the port could not be driven.
+#[derive(Debug, PartialEq, Eq)]
+enum PortError {
+    Hub(String),
+    Port(String),
+}
+
+/// The HIDs on ports `1..=ports` of a hub just started, each looked at by
+/// `look`. What one port has (a device this driver does not drive, one that
+/// never answers) is that port's business, told to `skip`: the keyboard on
+/// the next one is driven all the same. Only the hub itself failing a
+/// request ends the walk.
+fn walk_hub_ports(
+    ports: u8,
+    mut look: impl FnMut(u8) -> Result<Changes, PortError>,
+    mut skip: impl FnMut(u8, &str),
+) -> Result<Vec<usize>, String> {
+    let mut added = Vec::new();
+    for p in 1..=ports {
+        match look(p) {
+            Ok(c) => added.extend(c.added),
+            Err(PortError::Port(e)) => skip(p, &e),
+            Err(PortError::Hub(e)) => return Err(e),
+        }
+    }
+    Ok(added)
 }
 
 /// A hub being driven.
@@ -923,8 +1131,7 @@ impl Xhci {
         let mut mem = Mem {
             ptr: dma.ptr,
             daddr: dma.daddr,
-            len: dma.len,
-            next: 0,
+            arena: Arena::new(dma.len),
         };
         regs.w32(op + CONFIG, slots);
         let (dcbaa, dcbaa_daddr) = mem.take(8 * (MAX_SLOTS as usize + 1), 64)?;
@@ -1100,14 +1307,62 @@ impl Xhci {
         }
     }
 
-    /// Run a command: its completion code and the slot it names.
+    /// Run a command: its completion code and the slot it names. One that
+    /// does not answer in time is aborted, so that the controller is not
+    /// still running it when what it names is taken back.
     fn command(&mut self, what: &str, t: Trb) -> Result<(u32, u8), String> {
         let at = self.cmd.push(t);
         self.ring_doorbell(0, 0);
-        let ev = self.wait_event(what, |e| {
-            trb_type(e) == EV_COMMAND && (e[0] as u64 | (e[1] as u64) << 32) == at
-        })?;
-        Ok((ev[2] >> 24, (ev[3] >> 24) as u8))
+        // A Command Ring Stopped event names the TRB the ring stopped at,
+        // which can be this one: it is no answer to it.
+        let answer = self.wait_event_for(what, COMMAND_DEADLINE_NS, |e| {
+            trb_type(e) == EV_COMMAND
+                && (e[0] as u64 | (e[1] as u64) << 32) == at
+                && e[2] >> 24 != CC_CMD_RING_STOPPED
+        });
+        match answer {
+            Ok(ev) => Ok((ev[2] >> 24, (ev[3] >> 24) as u8)),
+            Err(e) => {
+                self.abort_command(at);
+                Err(e)
+            }
+        }
+    }
+
+    /// Abort the command at `at`, which never answered (xHCI 1.2
+    /// §4.6.1.2), as Linux's `xhci_abort_cmd_ring`: CRCR.CA, written with
+    /// all 64 bits pointing past the command (were the ring to stop before
+    /// the high half is written, a pointer of 0 there would be taken; were
+    /// it not 64-byte aligned, the controller would drop its low bits and
+    /// run earlier commands again), then
+    /// wait for Command Ring Stopped. The command itself becomes a no-op,
+    /// in case the ring starts again at it with the next doorbell.
+    fn abort_command(&mut self, at: u64) {
+        let i = ((at - self.cmd.daddr) / 16) as usize;
+        // SAFETY: entry `i` of the command ring, where the command went.
+        let w3 = unsafe { ptr::read_volatile(self.cmd.ptr.add(i).cast::<u32>().add(3)) };
+        self.cmd
+            .write(i, [0, 0, 0, TRB_CMD_NOOP << 10 | (w3 & TRB_CYCLE)]);
+        // CRCR takes a pointer of 64 bytes' alignment: no-ops up to one, so
+        // that the pointer is exactly where the next command goes, whether
+        // the controller takes it or runs on through them.
+        while !self.cmd.at.enq.is_multiple_of(4) {
+            self.cmd.push([0, 0, 0, TRB_CMD_NOOP << 10]);
+        }
+        self.regs.w64(self.op + CRCR, self.cmd.dequeue() | CRCR_CA);
+        let start = now_ns();
+        while self.regs.r32(self.op + CRCR) & CRCR_CRR != 0 {
+            if now_ns() - start > COMMAND_DEADLINE_NS {
+                println!("udrv-xhci: the controller never stopped its command ring");
+                return;
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        // Its Command Ring Stopped event, so that it is not taken for the
+        // answer to a later command; a ring that was not running has none.
+        let _ = self.wait_event_for("a command abort", 100_000_000, |e| {
+            trb_type(e) == EV_COMMAND && e[2] >> 24 == CC_CMD_RING_STOPPED
+        });
     }
 
     fn command_ok(&mut self, what: &str, t: Trb) -> Result<u8, String> {
@@ -1171,7 +1426,7 @@ impl Xhci {
                 return Ok(moved);
             }
             if cc != CC_SUCCESS && cc != CC_SHORT {
-                if cc == CC_STALL {
+                if cc_halts_endpoint(cc) {
                     self.unstall(dev, 1)?;
                 }
                 return Err(format!(
@@ -1192,21 +1447,23 @@ impl Xhci {
 
     /// A stalled endpoint `dci` of device `dev` running again: reset, and
     /// its ring started where the driver would queue next.
-    fn unstall(&mut self, dev: usize, dci: u8) -> Result<(), String> {
+    ///
+    /// `false` when the endpoint was not halted after all (Reset Endpoint
+    /// answers Context State Error: a code that halts most endpoints did
+    /// not halt this one): it runs on, its TRBs where they were.
+    fn unstall(&mut self, dev: usize, dci: u8) -> Result<bool, String> {
         let slot = self.devices[dev].slot;
         let at = (slot as u32) << 24 | (dci as u32) << 16;
-        self.command("reset endpoint", [0, 0, 0, TRB_RESET_EP << 10 | at])?;
+        let (cc, _) = self.command("reset endpoint", [0, 0, 0, TRB_RESET_EP << 10 | at])?;
+        if cc == CC_CONTEXT_STATE {
+            return Ok(false);
+        }
         let deq = if dci == 1 {
             self.devices[dev].ep0.dequeue()
         } else {
-            match self
-                .hids
-                .iter()
-                .flatten()
-                .find(|h| h.slot == slot && h.ep.dci == dci)
-            {
-                Some(h) => h.ep.ring.dequeue(),
-                None => return Ok(()),
+            match self.in_endpoint(slot, dci) {
+                Some(ep) => ep.ring.dequeue(),
+                None => return Ok(true),
             }
         };
         self.command(
@@ -1218,7 +1475,30 @@ impl Xhci {
                 TRB_SET_TR_DEQUEUE << 10 | at,
             ],
         )?;
-        Ok(())
+        Ok(true)
+    }
+
+    /// The interrupt IN endpoint `dci` of device `slot`: a HID's or a hub's
+    /// status change endpoint.
+    fn in_endpoint(&mut self, slot: u8, dci: u8) -> Option<&mut InEndpoint> {
+        let hid = self.hids.iter_mut().flatten().map(|h| (h.slot, &mut h.ep));
+        let hub = self.hubs.iter_mut().flatten().map(|h| (h.slot, &mut h.ep));
+        hid.chain(hub)
+            .find(|(s, ep)| *s == slot && ep.dci == dci)
+            .map(|(_, ep)| ep)
+    }
+
+    /// DMA memory for device `dev`, given back with its slot.
+    fn take_for(&mut self, dev: usize, len: usize, align: usize) -> Result<(*mut u8, u64), String> {
+        let p = self.mem.take(len, align)?;
+        self.devices[dev].dma.push((p.1, len));
+        Ok(p)
+    }
+
+    /// A transfer ring for device `dev`, given back with its slot.
+    fn ring_for(&mut self, dev: usize) -> Result<Ring, String> {
+        self.take_for(dev, RING_LEN * 16, 64)
+            .map(|p| Ring::at(p, RING_LEN))
     }
 
     /// Context `i` (0 the input control context) of an input context.
@@ -1274,10 +1554,32 @@ impl Xhci {
     ) -> Result<Vec<usize>, String> {
         let slot = self.command_ok("enable slot", [0, 0, 0, TRB_ENABLE_SLOT << 10])?;
 
-        let ep0 = Ring::new(&mut self.mem, RING_LEN)?;
-        let buf = self.mem.take(4096, 4096)?;
-        let input_ctx = self.mem.take(33 * self.ctx, 64)?;
-        let out_ctx = self.mem.take(32 * self.ctx, 64)?;
+        let mut dma = Vec::new();
+        let mut got = Vec::new();
+        for (len, align) in [
+            (RING_LEN * 16, 64),
+            (PAGE, PAGE),
+            (33 * self.ctx, 64),
+            (32 * self.ctx, 64),
+        ] {
+            match self.mem.take(len, align) {
+                Ok(p) => {
+                    dma.push((p.1, len));
+                    got.push(p);
+                }
+                Err(e) => {
+                    for (daddr, len) in dma {
+                        self.mem.give(daddr, len);
+                    }
+                    let _ = self.command(
+                        "disable slot",
+                        [0, 0, 0, TRB_DISABLE_SLOT << 10 | (slot as u32) << 24],
+                    );
+                    return Err(format!("{path}: {e}"));
+                }
+            }
+        }
+        let (ep0, buf, input_ctx, out_ctx) = (Ring::at(got[0], RING_LEN), got[1], got[2], got[3]);
         let mps0 = first_ep0_packet(speed);
         self.devices.push(Device {
             port,
@@ -1293,6 +1595,7 @@ impl Xhci {
             out_ctx,
             speed,
             mps0,
+            dma,
         });
         let dev = self.devices.len() - 1;
         match self.enumerate(dev) {
@@ -1406,6 +1709,9 @@ impl Xhci {
                 length: 0,
             };
             let boot = f.subclass == 1;
+            // Whether it was put in the boot protocol, whose reports are
+            // a few bytes whatever its endpoint's packets could be.
+            let mut boot_protocol = true;
             let role = if boot && f.protocol == 1 {
                 self.control(dev, class(HID_SET_PROTOCOL, 0), &[])?;
                 Role::Keyboard(Keyboard::default())
@@ -1424,7 +1730,10 @@ impl Xhci {
                     .ok()
                     .and_then(|d| usbhid::parse_pointer(&d));
                 match parsed {
-                    Some(p) => Role::Pointer(p),
+                    Some(p) => {
+                        boot_protocol = false;
+                        Role::Pointer(p)
+                    }
                     None if boot && f.protocol == 2 => {
                         self.control(dev, class(HID_SET_PROTOCOL, 0), &[])?;
                         Role::Pointer(usbhid::boot_mouse())
@@ -1435,7 +1744,7 @@ impl Xhci {
             // Reports only when something changes; a device that will not
             // is driven all the same.
             let _ = self.control(dev, class(HID_SET_IDLE, 0), &[]);
-            roles.push((*f, role));
+            roles.push((*f, role, boot_protocol));
         }
         if roles.is_empty() && disk.is_none() {
             return Err(format!(
@@ -1448,10 +1757,10 @@ impl Xhci {
         let mut add = 1u32;
         let mut last = 1u8;
         let mut eps = Vec::new();
-        for (f, _) in &roles {
+        for (f, _, boot_protocol) in &roles {
             let (addr, mps, b_interval) = f.endpoint;
             let dci = (addr & 0xf) * 2 + 1;
-            let ring = Ring::new(&mut self.mem, RING_LEN)?;
+            let ring = self.ring_for(dev)?;
             let deq = ring.dequeue();
             let c = self.input(dev, dci as usize + 1);
             let mps = mps.max(1) as u32;
@@ -1462,14 +1771,14 @@ impl Xhci {
             self.set(c, 4, mps | mps << 16);
             add |= 1 << dci;
             last = last.max(dci);
-            eps.push((dci, ring, mps as usize));
+            eps.push((dci, ring, report_buffer(mps as usize, *boot_protocol)));
         }
         // A disk's two bulk endpoints.
         let mut bulk = Vec::new();
         if let Some(f) = disk {
             for ((addr, mps), kind) in [(f.bulk_in, 6u32), (f.bulk_out, 2u32)] {
                 let dci = (addr & 0xf) * 2 + (addr >> 7);
-                let ring = Ring::new(&mut self.mem, RING_LEN)?;
+                let ring = self.ring_for(dev)?;
                 let deq = ring.dequeue();
                 let c = self.input(dev, dci as usize + 1);
                 self.set(c, 1, 3 << 1 | kind << 3 | (mps.max(8) as u32) << 16);
@@ -1497,7 +1806,7 @@ impl Xhci {
         )?;
 
         let mut added = Vec::new();
-        for ((f, role), (dci, ring, mps)) in roles.into_iter().zip(eps) {
+        for ((f, role, _), (dci, ring, mps)) in roles.into_iter().zip(eps) {
             let mut ep = InEndpoint {
                 dci,
                 ring,
@@ -1506,7 +1815,7 @@ impl Xhci {
                 stalled: false,
             };
             for _ in 0..IN_FLIGHT {
-                let buf = self.mem.take(mps, 64)?;
+                let buf = self.take_for(dev, mps, 64)?;
                 queue_in(&mut ep, buf.0, buf.1);
             }
             self.ring_doorbell(slot, dci);
@@ -1527,8 +1836,8 @@ impl Xhci {
             let (Some(bulk_in), Some(bulk_out)) = (bulk.next(), bulk.next()) else {
                 return Err("a disk without its two endpoints".into());
             };
-            let cbw = self.mem.take(64, 64)?;
-            let csw = self.mem.take(64, 64)?;
+            let cbw = self.take_for(dev, 64, 64)?;
+            let csw = self.take_for(dev, 64, 64)?;
             self.disks.push(Some(Disk {
                 port,
                 path: path.clone(),
@@ -1543,16 +1852,10 @@ impl Xhci {
                 cbw,
                 csw,
             }));
-            let k = self.disks.len() - 1;
-            match self.disk_start(k, dev) {
-                Ok(()) => self.fresh_disks.push(k),
-                Err(e) => {
-                    self.disks[k] = None;
-                    if added.is_empty() {
-                        return Err(format!("\"{name}\": {e}"));
-                    }
-                }
-            }
+            // Whoever serves it brings it up ([`Xhci::disk_ready`],
+            // [`Xhci::disk_size`]): a disk can take seconds to become
+            // ready, which are not to be spent holding the controller.
+            self.fresh_disks.push(self.disks.len() - 1);
         }
         Ok(added)
     }
@@ -1600,7 +1903,9 @@ impl Xhci {
 
     /// A bulk transfer of `len` bytes at `daddr` on disk `k`'s IN or OUT
     /// endpoint, waited for: how many bytes it moved, or the completion
-    /// code it ended with.
+    /// code it ended with (0 when it never ended: its endpoint is then
+    /// stopped and its ring started past it, so that the transfer cannot
+    /// still move data into or out of `daddr` once that is someone else's).
     fn bulk(&mut self, k: usize, device_in: bool, daddr: u64, len: usize) -> Result<usize, u32> {
         let slot = self.disks[k].as_ref().ok_or(0u32)?.slot;
         let (dci, at) = self
@@ -1609,13 +1914,14 @@ impl Xhci {
         self.ring_doorbell(slot, dci);
         let last = at.last().map(|a| a.0);
         loop {
-            let ev = self
-                .wait_event_for("a bulk transfer", 10 * DEADLINE_NS, |e| {
-                    trb_type(e) == EV_TRANSFER
-                        && (e[3] >> 24) as u8 == slot
-                        && (e[3] >> 16 & 0x1f) as u8 == dci
-                })
-                .map_err(|_| 0u32)?;
+            let Ok(ev) = self.wait_event_for("a bulk transfer", 10 * DEADLINE_NS, |e| {
+                trb_type(e) == EV_TRANSFER
+                    && (e[3] >> 24) as u8 == slot
+                    && (e[3] >> 16 & 0x1f) as u8 == dci
+            }) else {
+                self.bulk_restart(k, device_in);
+                return Err(0);
+            };
             let ptr = ev[0] as u64 | (ev[1] as u64) << 32;
             let cc = ev[2] >> 24;
             let left = (ev[2] & 0xff_ffff) as usize;
@@ -1634,9 +1940,31 @@ impl Xhci {
 
     /// A stalled bulk endpoint of disk `k` running again.
     fn bulk_unstall(&mut self, k: usize, device_in: bool) {
-        let Some(d) = self.disks[k].as_ref() else {
+        let Some((slot, dci)) = self.bulk_restart(k, device_in) else {
             return;
         };
+        if let Some(dev) = self.device(slot) {
+            // CLEAR_FEATURE(ENDPOINT_HALT) on the device's side too.
+            let addr = (dci / 2) | if device_in { 0x80 } else { 0 };
+            let _ = self.control(
+                dev,
+                Setup {
+                    request_type: 0x02,
+                    request: 1,
+                    value: 0,
+                    index: addr as u16,
+                    length: 0,
+                },
+                &[],
+            );
+        }
+    }
+
+    /// Disk `k`'s bulk IN or OUT endpoint stopped, with nothing left on its
+    /// ring (the kernel's `reset_endpoint_and_dequeue` after a bulk
+    /// timeout): its slot and endpoint.
+    fn bulk_restart(&mut self, k: usize, device_in: bool) -> Option<(u8, u8)> {
+        let d = self.disks.get(k)?.as_ref()?;
         let (slot, ep) = (d.slot, if device_in { &d.bulk_in } else { &d.bulk_out });
         let (dci, deq) = (ep.dci, ep.ring.dequeue());
         let at = (slot as u32) << 24 | (dci as u32) << 16;
@@ -1653,21 +1981,7 @@ impl Xhci {
                 TRB_SET_TR_DEQUEUE << 10 | at,
             ],
         );
-        if let Some(dev) = self.device(slot) {
-            // CLEAR_FEATURE(ENDPOINT_HALT) on the device's side too.
-            let addr = (dci / 2) | if device_in { 0x80 } else { 0 };
-            let _ = self.control(
-                dev,
-                Setup {
-                    request_type: 0x02,
-                    request: 1,
-                    value: 0,
-                    index: addr as u16,
-                    length: 0,
-                },
-                &[],
-            );
-        }
+        Some((slot, dci))
     }
 
     /// SCSI command `cdb` on disk `k`, with `len` bytes of data at
@@ -1694,14 +2008,22 @@ impl Xhci {
                 self.disk_reset(k);
                 return Err("the disk refused a command block".into());
             }
-            Err(cc) => return Err(format!("command block: completion code {cc}")),
+            Err(cc) => {
+                // Whatever it was (a transaction error, no answer), the
+                // disk and both endpoints start again from nothing.
+                self.disk_reset(k);
+                return Err(format!("command block: completion code {cc}"));
+            }
         }
         let mut moved = 0;
         if len > 0 {
             match self.bulk(k, device_in, daddr, len) {
                 Ok(n) => moved = n,
                 Err(CC_STALL) => self.bulk_unstall(k, device_in),
-                Err(cc) => return Err(format!("data: completion code {cc}")),
+                Err(cc) => {
+                    self.disk_reset(k);
+                    return Err(format!("data: completion code {cc}"));
+                }
             }
         }
         let mut tries = 0;
@@ -1840,24 +2162,29 @@ impl Xhci {
         self.bulk_unstall(k, false);
     }
 
-    /// Bring disk `k` up: ready, and its size. Its data goes through the
-    /// page of device `dev`.
-    fn disk_start(&mut self, k: usize, dev: usize) -> Result<(), String> {
-        let (buf, daddr) = self.devices[dev].buf;
-        let start = now_ns();
-        loop {
-            let (status, _) = self.scsi(k, &[0; 6], false, 0, 0)?;
-            if status == 0 {
-                break;
-            }
-            // Whatever it has to say (a medium changed, becoming ready) is
-            // taken, as REQUEST SENSE does.
+    /// One look at whether disk `k` is ready (TEST UNIT READY); when it is
+    /// not, what it has to say (a medium changed, becoming ready) is taken,
+    /// as REQUEST SENSE does. To be asked again a while later, without the
+    /// controller held meanwhile.
+    pub fn disk_ready(&mut self, k: usize) -> Result<bool, String> {
+        let (status, _) = self.scsi(k, &[0; 6], false, 0, 0)?;
+        if status != 0 {
+            let daddr = self.disk_page(k)?.1;
             self.scsi(k, &[0x03, 0, 0, 0, 18, 0], true, daddr, 18)?;
-            if now_ns() - start > 10 * DEADLINE_NS {
-                return Err("the disk never became ready".into());
-            }
-            std::thread::sleep(Duration::from_millis(100));
         }
+        Ok(status == 0)
+    }
+
+    /// The page of the device of disk `k`, which its replies go through.
+    fn disk_page(&self, k: usize) -> Result<(*mut u8, u64), String> {
+        let slot = self.disks[k].as_ref().ok_or("the disk is gone")?.slot;
+        let dev = self.device(slot).ok_or("the disk is gone")?;
+        Ok(self.devices[dev].buf)
+    }
+
+    /// The size of disk `k`, ready, in sectors of [`SECTOR`] bytes.
+    pub fn disk_size(&mut self, k: usize) -> Result<u64, String> {
+        let (buf, daddr) = self.disk_page(k)?;
         let read_capacity = |x: &mut Xhci, sixteen: bool| -> Result<(u64, u32), String> {
             let (cdb, len) = if sixteen {
                 (
@@ -1897,7 +2224,19 @@ impl Xhci {
         if let Some(d) = self.disks[k].as_mut() {
             d.sectors = last + 1;
         }
-        Ok(())
+        Ok(last + 1)
+    }
+
+    /// Disk `k` could not be brought up: it goes, and its device with it
+    /// when the disk was all this driver drove of it, as one that has
+    /// nothing this driver drives.
+    pub fn disk_failed(&mut self, k: usize) {
+        let Some(slot) = self.disks.get_mut(k).and_then(|d| d.take()).map(|d| d.slot) else {
+            return;
+        };
+        if !self.hids.iter().flatten().any(|h| h.slot == slot) {
+            self.forget(slot);
+        }
     }
 
     /// Disks added since this was last asked.
@@ -1977,12 +2316,31 @@ impl Xhci {
         for child in children {
             gone.extend(self.forget(child));
         }
-        let _ = self.command(
-            "disable slot",
-            [0, 0, 0, TRB_DISABLE_SLOT << 10 | (slot as u32) << 24],
+        let disabled = matches!(
+            self.command(
+                "disable slot",
+                [0, 0, 0, TRB_DISABLE_SLOT << 10 | (slot as u32) << 24],
+            ),
+            Ok((CC_SUCCESS, _))
         );
-        // SAFETY: entry `slot` of the DCBAA.
-        unsafe { self.dcbaa.add(slot as usize).write_volatile(0) };
+        if disabled {
+            // SAFETY: entry `slot` of the DCBAA.
+            unsafe { self.dcbaa.add(slot as usize).write_volatile(0) };
+            // The controller has let go of the slot's rings and contexts
+            // (xHCI 1.2 §4.6.4): they go back, for the next device. What it
+            // said of them before is no news of the next one.
+            if let Some(d) = self.device(slot) {
+                for (daddr, len) in std::mem::take(&mut self.devices[d].dma) {
+                    self.mem.give(daddr, len);
+                }
+            }
+            self.stash
+                .retain(|e| !(trb_type(e) == EV_TRANSFER && (e[3] >> 24) as u8 == slot));
+        } else {
+            // The controller may still hold the slot, and its contexts
+            // with it: they stay where they are, as does what they name.
+            println!("udrv-xhci: slot {slot} was not disabled: its memory is left to it");
+        }
         self.devices.retain(|d| d.slot != slot);
         for d in self.disks.iter_mut() {
             if d.as_ref().is_some_and(|d| d.slot == slot) {
@@ -2098,7 +2456,7 @@ impl Xhci {
         // says how long its translator thinks.
         self.clear_input(dev);
         let dci = (addr & 0xf) * 2 + 1;
-        let ring = Ring::new(&mut self.mem, RING_LEN)?;
+        let ring = self.ring_for(dev)?;
         let deq = ring.dequeue();
         let c = self.input(dev, dci as usize + 1);
         let mps = mps.max(1) as u32;
@@ -2139,7 +2497,7 @@ impl Xhci {
             stalled: false,
         };
         for _ in 0..2 {
-            let buf = self.mem.take(mps as usize, 64)?;
+            let buf = self.take_for(dev, mps as usize, 64)?;
             queue_in(&mut ep, buf.0, buf.1);
         }
         self.ring_doorbell(slot, dci);
@@ -2155,16 +2513,17 @@ impl Xhci {
             self.hub_request(dev, REQ_SET_FEATURE, HUB_PORT_POWER, p)?;
         }
         std::thread::sleep(power_good);
-        let mut added = Vec::new();
-        for p in 1..=ports {
-            added.extend(self.hub_port(h, p)?.added);
-        }
-        Ok(added)
+        walk_hub_ports(
+            ports,
+            |p| self.hub_port(h, p),
+            |p, e| println!("udrv-xhci: \"{name}\" port {p}: {e}"),
+        )
     }
 
     /// Port `p` of hub `h` may have changed: what is on it now is
     /// enumerated, what left it is forgotten.
-    fn hub_port(&mut self, h: usize, p: u8) -> Result<Changes, String> {
+    fn hub_port(&mut self, h: usize, p: u8) -> Result<Changes, PortError> {
+        use PortError::{Hub, Port};
         let mut out = Changes::default();
         let Some((hub_slot, super_speed)) = self
             .hubs
@@ -2174,10 +2533,11 @@ impl Xhci {
         else {
             return Ok(out);
         };
-        let dev = self.device(hub_slot).ok_or("the hub is gone")?;
-        let (status, change) = self.hub_port_status(dev, p)?;
+        let dev = self.device(hub_slot).ok_or(Hub("the hub is gone".into()))?;
+        let (status, change) = self.hub_port_status(dev, p).map_err(Hub)?;
         for f in hub_change_features(change, super_speed) {
-            self.hub_request(dev, REQ_CLEAR_FEATURE, f, p)?;
+            self.hub_request(dev, REQ_CLEAR_FEATURE, f, p)
+                .map_err(Hub)?;
         }
         let child = self
             .devices
@@ -2198,20 +2558,22 @@ impl Xhci {
         let (root, route, tier, speed, tt) = (d.port, d.route, d.tier, d.speed, d.tt);
         let path = format!("{}.{p}", d.path);
         let Some(child_route) = child_route(route, tier, p) else {
-            return Err(format!("{path}: too many hubs deep"));
+            return Err(Port(format!("{path}: too many hubs deep")));
         };
-        self.hub_request(dev, REQ_SET_FEATURE, HUB_PORT_RESET, p)?;
+        self.hub_request(dev, REQ_SET_FEATURE, HUB_PORT_RESET, p)
+            .map_err(Hub)?;
         let start = now_ns();
         let status = loop {
-            let (status, change) = self.hub_port_status(dev, p)?;
+            let (status, change) = self.hub_port_status(dev, p).map_err(Hub)?;
             if change & HUB_CHANGE_RESET != 0 {
                 for f in hub_change_features(change & !HUB_CHANGE_CONNECTION, super_speed) {
-                    self.hub_request(dev, REQ_CLEAR_FEATURE, f, p)?;
+                    self.hub_request(dev, REQ_CLEAR_FEATURE, f, p)
+                        .map_err(Hub)?;
                 }
                 break status;
             }
             if now_ns() - start > DEADLINE_NS {
-                return Err(format!("{path}: the hub never reset the port"));
+                return Err(Port(format!("{path}: the hub never reset the port")));
             }
             std::thread::sleep(Duration::from_millis(10));
         };
@@ -2223,15 +2585,17 @@ impl Xhci {
         } else {
             tt
         };
-        out.added = self.add_device(
-            root,
-            path,
-            child_route,
-            tier + 1,
-            Some((hub_slot, p)),
-            child_tt,
-            child_speed,
-        )?;
+        out.added = self
+            .add_device(
+                root,
+                path,
+                child_route,
+                tier + 1,
+                Some((hub_slot, p)),
+                child_tt,
+                child_speed,
+            )
+            .map_err(Port)?;
         Ok(out)
     }
 
@@ -2247,7 +2611,9 @@ impl Xhci {
                     out.added.extend(c.added);
                     out.gone.extend(c.gone);
                 }
-                Err(e) => println!("udrv-xhci: hub port {p}: {e}"),
+                Err(PortError::Hub(e) | PortError::Port(e)) => {
+                    println!("udrv-xhci: hub port {p}: {e}")
+                }
             }
         }
         out
@@ -2297,8 +2663,14 @@ impl Xhci {
                                 let r = unsafe { std::slice::from_raw_parts(buf, n) }.to_vec();
                                 found.hubs.push((k, r));
                             }
-                            queue_in(&mut hub.ep, buf, daddr);
-                            self.regs.w32(self.db + 4 * slot as usize, dci as u32);
+                            if cc_halts_endpoint(cc) {
+                                // Rung again as it is, a halted endpoint
+                                // would never say a port changed again.
+                                hold_halted(&mut hub.ep, buf, daddr, slot, &mut unstall);
+                            } else {
+                                queue_in(&mut hub.ep, buf, daddr);
+                                self.regs.w32(self.db + 4 * slot as usize, dci as u32);
+                            }
                         }
                         continue;
                     }
@@ -2323,13 +2695,15 @@ impl Xhci {
                             queue_in(&mut h.ep, buf, daddr);
                             self.regs.w32(self.db + 4 * slot as usize, dci as u32);
                         }
-                        CC_STALL => {
-                            h.ep.stalled = true;
-                            h.ep.pending.push((0, buf, daddr));
-                            unstall.push((slot, dci));
+                        cc if cc_halts_endpoint(cc) => {
+                            // A STALL, or a transaction error, babble...:
+                            // the endpoint is halted and a doorbell does
+                            // nothing until it is reset.
+                            hold_halted(&mut h.ep, buf, daddr, slot, &mut unstall);
                         }
                         _ => {
-                            // A transfer lost; the others still run.
+                            // A transfer lost (a missed service interval);
+                            // the others still run.
                             queue_in(&mut h.ep, buf, daddr);
                             self.regs.w32(self.db + 4 * slot as usize, dci as u32);
                         }
@@ -2340,8 +2714,10 @@ impl Xhci {
                     if (1..=self.ports).contains(&port) {
                         let sc = self.portsc(port);
                         self.set_portsc(port, sc, sc & PORT_CHANGES);
-                        if !found.ports.contains(&port) {
-                            found.ports.push(port);
+                        let csc = sc & PORT_CSC != 0;
+                        match found.ports.iter_mut().find(|(p, _)| *p == port) {
+                            Some((_, c)) => *c |= csc,
+                            None => found.ports.push((port, csc)),
                         }
                     }
                 }
@@ -2351,29 +2727,27 @@ impl Xhci {
         self.events_read();
         for (slot, dci) in unstall {
             if let Some(dev) = self.device(slot) {
-                if self.unstall(dev, dci).is_ok() {
-                    self.requeue_stalled(slot, dci);
+                if let Ok(restarted) = self.unstall(dev, dci) {
+                    self.requeue_stalled(slot, dci, restarted);
                 }
             }
         }
         found
     }
 
-    /// The buffers a stall held back, queued again.
-    fn requeue_stalled(&mut self, slot: u8, dci: u8) {
-        if let Some(h) = self
-            .hids
-            .iter_mut()
-            .flatten()
-            .find(|h| h.slot == slot && h.ep.dci == dci)
-        {
-            // The ring starts again past every TRB it held: each buffer
-            // goes in again.
-            let held = std::mem::take(&mut h.ep.pending);
+    /// The buffers a halt held back, queued again: a HID's or a hub's.
+    /// `restarted`: whether the ring starts again past every TRB it held,
+    /// so that each buffer goes in again; else only the ones held back.
+    fn requeue_stalled(&mut self, slot: u8, dci: u8, restarted: bool) {
+        if let Some(ep) = self.in_endpoint(slot, dci) {
+            let (held, live): (Vec<_>, Vec<_>) = std::mem::take(&mut ep.pending)
+                .into_iter()
+                .partition(|&(at, _, _)| restarted || at == 0);
+            ep.pending = live;
             for (_, buf, daddr) in held {
-                queue_in(&mut h.ep, buf, daddr);
+                queue_in(ep, buf, daddr);
             }
-            h.ep.stalled = false;
+            ep.stalled = false;
             self.ring_doorbell(slot, dci);
         }
     }
@@ -2389,6 +2763,23 @@ impl Xhci {
         self.devices
             .iter()
             .any(|d| d.port == port && d.parent.is_none())
+    }
+}
+
+/// The transfer into `buf` of interrupt IN endpoint `ep` of device `slot`
+/// ended with the endpoint halted: its buffer is held with the others
+/// until the endpoint is reset, which `unstall` asks for (once).
+fn hold_halted(
+    ep: &mut InEndpoint,
+    buf: *mut u8,
+    daddr: u64,
+    slot: u8,
+    unstall: &mut Vec<(u8, u8)>,
+) {
+    ep.stalled = true;
+    ep.pending.push((0, buf, daddr));
+    if !unstall.contains(&(slot, ep.dci)) {
+        unstall.push((slot, ep.dci));
     }
 }
 

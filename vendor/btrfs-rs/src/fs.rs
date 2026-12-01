@@ -107,6 +107,14 @@ const READ_CACHE_FILES: usize = 32;
 /// a field we read straight off the disk.
 const MAX_COMPRESSED_EXTENT: u64 = 1 << 20;
 
+/// Longest symlink target read or rewritten: Linux's `PATH_MAX`, as
+/// EclipseFS's `MAX_SYMLINK_LEN`. A symlink's `size` comes off the disk and
+/// is what its target buffer is allocated to, so a crafted one asked for
+/// any length at all (a capacity-overflow panic at 2^64, an allocation the
+/// kernel cannot satisfy well before that). This driver writes no target
+/// longer than `MAX_NAME_LEN * 16`, which is below it.
+const MAX_SYMLINK_LEN: u64 = 4096;
+
 /// Inflate one compressed extent payload.
 ///
 /// `ram_bytes` is what the extent item claims the result is, and doubles as
@@ -867,6 +875,13 @@ impl Btrfs {
                 if e.location.item_type != INODE_ITEM_KEY {
                     continue;
                 }
+                if !is_component_name(&e.name) {
+                    warn!(
+                        "btrfs: dir {}: an entry name that is no path component is left out: {:x?}",
+                        dir, e.name
+                    );
+                    continue;
+                }
                 out.push(DirEntry {
                     ino: e.location.objectid,
                     name: String::from_utf8_lossy(&e.name).into_owned(),
@@ -1141,6 +1156,7 @@ impl Btrfs {
 
     pub fn symlink(&mut self, dir: u64, name: &str, target: &[u8]) -> Result<u64> {
         if target.is_empty()
+            || target.len() as u64 > MAX_SYMLINK_LEN
             || target.len() + FILE_EXTENT_HDR_LEN + ITEM_SIZE > self.vol.nodesize - HEADER_SIZE
         {
             return Err(Error::Invalid);
@@ -1166,6 +1182,9 @@ impl Btrfs {
         let mut inode = self.read_inode(ino)?;
         if inode.kind() != FileKind::Symlink {
             return Err(Error::Invalid);
+        }
+        if inode.size > MAX_SYMLINK_LEN {
+            return Err(Error::Corrupt("symlink too long"));
         }
         let mut target = alloc::vec![0u8; inode.size as usize];
         self.read(ino, 0, &mut target)?;
@@ -1196,6 +1215,9 @@ impl Btrfs {
         let inode = self.read_inode(ino)?;
         if inode.kind() != FileKind::Symlink {
             return Err(Error::Invalid);
+        }
+        if inode.size > MAX_SYMLINK_LEN {
+            return Err(Error::Corrupt("symlink too long"));
         }
         let mut buf = alloc::vec![0u8; inode.size as usize];
         let n = self.read(ino, 0, &mut buf)?;
@@ -1396,6 +1418,14 @@ impl Btrfs {
                 // fills with zeros, so an encrypted or truncated extent used
                 // to read back as silent garbage. Fail the read instead.
                 match FileExtent::parse(data) {
+                    // Where a mapping ends in the file is `key.offset +
+                    // num_bytes`, which every reader of this list computes:
+                    // a sum that wraps is no extent of any file.
+                    Some(FileExtent::Regular { num_bytes, .. })
+                        if key.offset.checked_add(num_bytes).is_none() =>
+                    {
+                        return Err(Error::Corrupt("file extent end"))
+                    }
                     Some(ext) => out.push((key.offset, ext, data.to_vec())),
                     None => return Err(Error::Corrupt("file extent")),
                 }
@@ -1747,7 +1777,10 @@ impl Btrfs {
                                 ..
                             }) => {
                                 if disk_bytenr != 0 {
-                                    covered = key.offset + num_bytes;
+                                    covered = key
+                                        .offset
+                                        .checked_add(num_bytes)
+                                        .ok_or(Error::Corrupt("file extent end"))?;
                                     break;
                                 }
                                 // Hole extent (disk_bytenr == 0): keep scanning
@@ -2661,6 +2694,198 @@ mod compressed_tests {
             "an extent claiming one byte past the ceiling was inflated anyway"
         );
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_compressed_mapping_whose_offset_wraps_is_corrupt_not_a_slice_panic() {
+        let path = tmpfile("wrapoff", 64 * 1024 * 1024);
+        let dev = open_dev(&path);
+        mkfs::format(&*dev, &opts()).unwrap();
+        let mut fs = Btrfs::mount(dev, false).unwrap();
+        let root = fs.root_ino();
+
+        // An honest stream, and an item whose `offset` into what it
+        // decompresses to is 4 KiB short of 2^64. `from` was that offset and
+        // `to` was `from + len`, which wraps below `from`: a slice with its
+        // start past its end, and a panic inside whatever parses the image.
+        let plain = payload(16 * 1024);
+        let z = zlib(&plain);
+        let sector = fs.vol.sectorsize as u64;
+        let disk_len = (z.len() as u64).div_ceil(sector) * sector;
+        fs.ensure_data_space(disk_len).unwrap();
+        let (bytenr, got) = fs.alloc.alloc_data(disk_len).unwrap();
+        assert_eq!(got, disk_len, "allocator split the extent");
+        let mut sectors = alloc::vec![0u8; disk_len as usize];
+        sectors[..z.len()].copy_from_slice(&z);
+        fs.vol.write_logical(bytenr, &sectors).unwrap();
+        fs.alloc.note_data_extent(bytenr, disk_len, FS_TREE, 0, 0);
+        let ino = fs
+            .create(root, "wrap", FileKind::Regular, 0o644, 0)
+            .unwrap();
+        let item = encode_compressed_regular(
+            fs.generation,
+            bytenr,
+            disk_len,
+            0u64.wrapping_sub(4096),
+            plain.len() as u64,
+            plain.len() as u64,
+        );
+        fs.tree()
+            .insert(FS_TREE, Key::new(ino, EXTENT_DATA_KEY, 0), &item)
+            .unwrap();
+        fs.apply_pending().unwrap();
+        install_csums(&mut fs, bytenr, &sectors);
+        let mut inode = fs.read_inode(ino).unwrap();
+        inode.size = plain.len() as u64;
+        inode.nbytes = plain.len() as u64;
+        inode.flags &= !(INODE_NODATASUM | INODE_NODATACOW);
+        fs.write_inode(ino, &inode).unwrap();
+        fs.commit(true).unwrap();
+        drop(fs);
+
+        let mut fs = Btrfs::mount(open_dev(&path), true).unwrap();
+        let mut back = alloc::vec![0u8; 8192];
+        assert_eq!(
+            fs.read(ino, 0, &mut back),
+            Err(Error::Corrupt("file extent"))
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_mapping_whose_end_in_the_file_wraps_is_corrupt_not_a_read_of_zeros() {
+        let path = tmpfile("wrapend", 64 * 1024 * 1024);
+        let dev = open_dev(&path);
+        mkfs::format(&*dev, &opts()).unwrap();
+        let mut fs = Btrfs::mount(dev, false).unwrap();
+        let root = fs.root_ino();
+        let ino = fs.create(root, "far", FileKind::Regular, 0o644, 0).unwrap();
+
+        // A plain extent keyed 8 KiB short of 2^64 and 16 KiB long: where it
+        // ends in the file, `key.offset + num_bytes`, wraps to 8 KiB, so the
+        // read took it for an extent entirely before the window and served
+        // zeros -- and a write through it would land wherever the wrapped
+        // arithmetic pointed.
+        let at = 0u64.wrapping_sub(8192);
+        let item = FileExtent::encode_regular(fs.generation, 13 * 1024 * 1024, 16384, 0, 16384);
+        fs.tree()
+            .insert(FS_TREE, Key::new(ino, EXTENT_DATA_KEY, at), &item)
+            .unwrap();
+        let mut inode = fs.read_inode(ino).unwrap();
+        inode.size = u64::MAX;
+        fs.write_inode(ino, &inode).unwrap();
+        fs.commit(true).unwrap();
+        drop(fs);
+
+        let mut fs = Btrfs::mount(open_dev(&path), true).unwrap();
+        let mut back = alloc::vec![0u8; 4096];
+        assert_eq!(
+            fs.read(ino, at, &mut back),
+            Err(Error::Corrupt("file extent end"))
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_symlink_whose_size_is_past_path_max_is_corrupt_not_an_allocation() {
+        let path = tmpfile("biglink", 64 * 1024 * 1024);
+        let dev = open_dev(&path);
+        mkfs::format(&*dev, &opts()).unwrap();
+        let mut fs = Btrfs::mount(dev, false).unwrap();
+        let root = fs.root_ino();
+        let ok = fs
+            .symlink(root, "ok", &[b'a'; MAX_SYMLINK_LEN as usize])
+            .unwrap();
+        assert_eq!(
+            fs.symlink(root, "over", &[b'a'; MAX_SYMLINK_LEN as usize + 1]),
+            Err(Error::Invalid),
+            "a target this driver would refuse to read back was written"
+        );
+        let ino = fs.symlink(root, "big", b"target").unwrap();
+        // The target buffer is allocated to the inode's size before a byte
+        // of it is read: 2^64 - 1 was a capacity-overflow panic.
+        let mut inode = fs.read_inode(ino).unwrap();
+        inode.size = u64::MAX;
+        fs.write_inode(ino, &inode).unwrap();
+        fs.commit(true).unwrap();
+        drop(fs);
+
+        let mut fs = Btrfs::mount(open_dev(&path), false).unwrap();
+        assert_eq!(fs.read_link(ino), Err(Error::Corrupt("symlink too long")));
+        assert_eq!(
+            fs.write_symlink(ino, 0, b"x"),
+            Err(Error::Corrupt("symlink too long"))
+        );
+        // PATH_MAX itself is a length, not the first one refused.
+        assert_eq!(
+            fs.read_link(ok).unwrap(),
+            alloc::vec![b'a'; MAX_SYMLINK_LEN as usize]
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+// What a directory listing hands a VFS: names, each taken as one path
+// component by whatever walks the listing.
+#[cfg(all(test, feature = "std"))]
+mod dir_name_tests {
+    use super::compressed_tests::{open_dev, opts, tmpfile};
+    use super::*;
+    use crate::mkfs;
+
+    #[test]
+    fn a_listing_leaves_out_names_that_are_not_one_path_component() {
+        let path = tmpfile("names", 64 * 1024 * 1024);
+        let dev = open_dev(&path);
+        mkfs::format(&*dev, &opts()).unwrap();
+        let mut fs = Btrfs::mount(dev, false).unwrap();
+        let root = fs.root_ino();
+        fs.create(root, "keep", FileKind::Regular, 0o644, 0)
+            .unwrap();
+        // Each created under an honest name of the same length, then
+        // rewritten in its DIR_INDEX item the way a prepared image has it.
+        let crafted: [(&str, &[u8]); 4] = [
+            ("pp", b".."),
+            ("q", b"."),
+            ("aqb", b"a/b"),
+            ("cqd", b"c\0d"),
+        ];
+        for (honest, _) in crafted {
+            fs.create(root, honest, FileKind::Dir, 0o755, 0).unwrap();
+        }
+        let mut keys = Vec::new();
+        fs.tree()
+            .iter_from(FS_TREE, Key::new(root, DIR_INDEX_KEY, 0), |k, data| {
+                if k.objectid != root || k.item_type != DIR_INDEX_KEY {
+                    return Ok(false);
+                }
+                let (_, e) = &parse_dir_entries(data)[0];
+                keys.push((*k, e.name.clone()));
+                Ok(true)
+            })
+            .unwrap();
+        for (k, name) in keys {
+            let Some((_, to)) = crafted.iter().find(|(h, _)| h.as_bytes() == name) else {
+                continue;
+            };
+            fs.tree()
+                .update_in_place(FS_TREE, k, |d| {
+                    d[DIR_ITEM_HDR_LEN..DIR_ITEM_HDR_LEN + to.len()].copy_from_slice(to)
+                })
+                .unwrap();
+        }
+        fs.commit(true).unwrap();
+        drop(fs);
+
+        let mut fs = Btrfs::mount(open_dev(&path), true).unwrap();
+        let names: Vec<String> = fs
+            .readdir(fs.root_ino())
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(names, ["keep"], "the listing handed on a crafted name");
         let _ = std::fs::remove_file(&path);
     }
 }

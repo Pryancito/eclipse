@@ -48,6 +48,10 @@ members = [
     # `zircon-object`, so it was built on every kernel build and **no `cargo
     # test`, `cargo fmt` or `cargo clippy` line in the tree ever named it**.
     "vendor/region-allocator",
+    # The PCI header parser every bus scan goes through (`pci`, upstream
+    # elliott10/pci-rs at 8f33774b), with its capability walk bounded; see
+    # its Cargo.toml and the `[patch]` below.
+    "vendor/pci-rs",
     # EclipseFS: the on-disk filesystem ported from eclipse-old's
     # `eclipsefs-lib`, with the same interface as `vendor/btrfs-rs`.
     "vendor/eclipsefs-rs",
@@ -175,3 +179,9 @@ rcore-console = { path = "vendor/rcore-console" }
 # (damage-rectangle flush) that has never been built and has no caller.
 [patch."https://github.com/rcore-os/virtio-drivers"]
 virtio-drivers = { path = "vendor/virtio-drivers" }
+
+# The `pci` crate every PCI scan in the tree goes through: the kernel's
+# (`drivers`), `/sys`'s (`linux-object`) and the NVIDIA process's. Vendored
+# for the fixes listed in its Cargo.toml.
+[patch."https://github.com/elliott10/pci-rs"]
+pci = { path = "vendor/pci-rs" }

@@ -1479,3 +1479,152 @@ fn a_handle_without_the_duplicate_right_is_not_duplicated() {
         Box::pin(async move { drop(ct) })
     });
 }
+
+/// `zx_handle_replace` duplicated the handle and then removed the old value
+/// in a second hold of the table. A sibling thread closing the old value in
+/// between made the call answer `BAD_HANDLE` with the duplicate still
+/// installed under a value the caller never learned: a handle nothing could
+/// close. Raced here from a second OS thread; every round must end with no
+/// handle to the event left but the one the replace answered, if any.
+#[test]
+fn a_replace_racing_a_close_leaves_no_handle_behind() {
+    with_test_thread(|ct| {
+        let base = map_user_memory(&ct);
+        let sc = Syscall {
+            thread: &ct,
+            thread_fn: finish_thread,
+        };
+        let proc = ct.proc().clone();
+        // The closer waits for the moment the table holds two handles to the
+        // event -- the duplicate is in, the old value not yet out -- and
+        // closes the old value right then. An atomic replace never shows
+        // two, and the closer gives up once the replace has answered.
+        let (to_closer, values) = std::sync::mpsc::channel::<(u32, u64)>();
+        let (closed, closes) = std::sync::mpsc::channel::<()>();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let closer = {
+            let proc = proc.clone();
+            let done = done.clone();
+            std::thread::spawn(move || {
+                for (value, koid) in values {
+                    while !done.load(std::sync::atomic::Ordering::Acquire)
+                        && proc.count_handles_to(koid) != 2
+                    {
+                        std::hint::spin_loop();
+                    }
+                    let _ = proc.remove_handle(value);
+                    closed.send(()).unwrap();
+                }
+            })
+        };
+        let rights = Rights::SAME_RIGHTS.bits();
+        for _ in 0..20_000 {
+            let event = Event::new();
+            let koid = event.id();
+            let value = proc
+                .add_handle(Handle::new(event, Rights::DEFAULT_EVENT))
+                .unwrap();
+            done.store(false, std::sync::atomic::Ordering::Release);
+            to_closer.send((value, koid)).unwrap();
+            let replaced = sc.sys_handle_replace(value, rights, base.into());
+            done.store(true, std::sync::atomic::Ordering::Release);
+            closes.recv().unwrap();
+            if replaced.is_ok() {
+                let new = unsafe { (base as *const u32).read() };
+                proc.remove_handle(new).unwrap();
+            }
+            assert_eq!(
+                proc.count_handles_to(koid),
+                0,
+                "a replace that lost to a close left a handle nobody can name"
+            );
+        }
+        drop(to_closer);
+        closer.join().unwrap();
+        Box::pin(async move { drop(ct) })
+    });
+}
+
+/// `zx_handle_close_many` closes every valid value in the list even when
+/// one of them is bad, and answers `BAD_HANDLE` (Zircon's `RemoveHandles`).
+/// It used to stop at the bad value and leave the rest open.
+#[test]
+fn close_many_closes_the_rest_after_a_bad_value() {
+    with_test_thread(|ct| {
+        let base = map_user_memory(&ct);
+        let sc = Syscall {
+            thread: &ct,
+            thread_fn: finish_thread,
+        };
+        let proc = ct.proc();
+        let a = proc
+            .add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT))
+            .unwrap();
+        let b = proc
+            .add_handle(Handle::new(Event::new(), Rights::DEFAULT_EVENT))
+            .unwrap();
+        let list = [a, 0, 0xdead_0003u32, b];
+        unsafe { core::ptr::copy_nonoverlapping(list.as_ptr(), base as *mut u32, list.len()) };
+        assert_eq!(
+            sc.sys_handle_close_many(base.into(), list.len()),
+            Err(ZxError::BAD_HANDLE)
+        );
+        assert!(proc.get_handle_info(a).is_err(), "the one before is closed");
+        assert!(
+            proc.get_handle_info(b).is_err(),
+            "the one after the bad value is closed too"
+        );
+        Box::pin(async move { drop(ct) })
+    });
+}
+
+/// A handle to the channel endpoint being written, or to its peer, is
+/// refused with `NOT_SUPPORTED` whatever its value. The self check compared
+/// handle VALUES, so a duplicate of the written endpoint went through, and
+/// so did its peer -- whose handle then sat in the peer's own queue, holding
+/// the peer and everything on it alive for good once the other end closed.
+#[test]
+fn a_channel_cannot_carry_its_own_endpoint_or_its_peer() {
+    with_test_thread(|ct| {
+        let base = map_user_memory(&ct);
+        let sc = Syscall {
+            thread: &ct,
+            thread_fn: finish_thread,
+        };
+        let proc = ct.proc().clone();
+        let (a, b) = Channel::create();
+        let (a_koid, b_koid) = (a.id(), b.id());
+        let a = proc
+            .add_handle(Handle::new(a, Rights::DEFAULT_CHANNEL))
+            .unwrap();
+        let b_value = proc
+            .add_handle(Handle::new(b, Rights::DEFAULT_CHANNEL))
+            .unwrap();
+        let write_one = |sc: &Syscall<'_>, handle: u32| {
+            unsafe { (base as *mut u32).write(handle) };
+            let mut f = Box::pin(sc.sys_channel_write(a, 0, base.into(), 0, base.into(), 1));
+            match f.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                Poll::Ready(r) => r,
+                Poll::Pending => panic!("a write does not wait"),
+            }
+        };
+        // A second handle to the written endpoint.
+        let a_dup = proc
+            .dup_handle_operating_rights(a, |rights| Ok(rights))
+            .unwrap();
+        assert_eq!(write_one(&sc, a_dup), Err(ZxError::NOT_SUPPORTED));
+        assert_eq!(
+            proc.count_handles_to(a_koid),
+            1,
+            "the moved handle is consumed"
+        );
+        // The peer.
+        assert_eq!(write_one(&sc, b_value), Err(ZxError::NOT_SUPPORTED));
+        assert_eq!(
+            proc.count_handles_to(b_koid),
+            0,
+            "the moved handle is consumed"
+        );
+        Box::pin(async move { drop(ct) })
+    });
+}

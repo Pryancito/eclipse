@@ -92,9 +92,11 @@ impl CowFs {
         if i.size <= INLINE_MAX as u64 {
             if let Some(d) = self.st.get_shared(root, &Self::ext_key(ino, 0))? {
                 if let FileExtent::Inline(v) = FileExtent::decode(&d)? {
-                    let o = offset as usize;
-                    let avail = v.len().saturating_sub(o).min(n);
-                    buf[..avail].copy_from_slice(&v[o..o + avail]);
+                    // As in `read_inode_data`: past the inline bytes is a
+                    // hole, whatever the inode's size says.
+                    let tail = v.get(offset as usize..).unwrap_or(&[]);
+                    let avail = tail.len().min(n);
+                    buf[..avail].copy_from_slice(&tail[..avail]);
                     buf[avail..].fill(0);
                     return Ok(Some(n));
                 }

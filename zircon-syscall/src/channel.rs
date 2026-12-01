@@ -153,7 +153,7 @@ impl Syscall<'_> {
             num_handles,
             false,
         )?;
-        let pending = channel.write_counted(message)?;
+        let pending = channel.write_charged(message, queue_account(proc))?;
         self.report_channel_full(pending).await;
         Ok(())
     }
@@ -223,7 +223,7 @@ impl Syscall<'_> {
         // well as on the close, which made the test a coin flip decided by
         // which of the two happened within the millisecond.
         let cancel_token = channel.on_handle_lost();
-        let (pending, future) = channel.call_counted(message)?;
+        let (pending, future) = channel.call_charged(message, queue_account(proc))?;
         // The request is on the peer's queue before the wait, so the one
         // that went past the limit owes the exception now, as a write would.
         self.report_channel_full(pending).await;
@@ -293,7 +293,7 @@ impl Syscall<'_> {
         // well as on the close, which made the test a coin flip decided by
         // which of the two happened within the millisecond.
         let cancel_token = channel.on_handle_lost();
-        let (pending, future) = channel.call_counted(message)?;
+        let (pending, future) = channel.call_charged(message, queue_account(proc))?;
         // The request is on the peer's queue before the wait, so the one
         // that went past the limit owes the exception now, as a write would.
         self.report_channel_full(pending).await;
@@ -391,7 +391,7 @@ impl Syscall<'_> {
             num_handles,
             false,
         )?;
-        let pending = channel.write_counted(message)?;
+        let pending = channel.write_charged(message, queue_account(proc))?;
         self.report_channel_full(pending).await;
         Ok(())
     }
@@ -490,12 +490,30 @@ struct TakenHandles {
 }
 
 impl TakenHandles {
-    fn finish(mut self, proc: &Process, channel: HandleValue) -> ZxResult<Vec<Handle>> {
+    fn finish(
+        mut self,
+        proc: &Process,
+        channel: HandleValue,
+        object: &Channel,
+    ) -> ZxResult<Vec<Handle>> {
+        // The endpoint written and the one the message lands on, by koid:
+        // see `handle_check`. Not looked up for a message without handles.
+        let endpoints = if self.handles.is_empty() {
+            (0, 0)
+        } else {
+            (object.id(), object.related_koid())
+        };
         let mut first_error = None;
         let mut handles = Vec::with_capacity(self.handles.len());
         for (disposition, handle) in self.dispositions.iter_mut().zip(self.handles) {
             let result = handle.and_then(|mut handle| {
-                handle_check(disposition, &handle.object, handle.rights, channel)?;
+                handle_check(
+                    disposition,
+                    &handle.object,
+                    handle.rights,
+                    channel,
+                    endpoints,
+                )?;
                 if disposition.rights != Rights::SAME_RIGHTS.bits() {
                     handle.rights =
                         Rights::from_bits(disposition.rights).ok_or(ZxError::INVALID_ARGS)?;
@@ -562,7 +580,7 @@ fn prepare_message(
     if is_call && data.len() < core::mem::size_of::<u32>() {
         return Err(ZxError::INVALID_ARGS);
     }
-    let handles = handles.finish(proc, channel)?;
+    let handles = handles.finish(proc, channel, &object)?;
     Ok((object, MessagePacket { data, handles }))
 }
 
@@ -654,15 +672,31 @@ fn write_received_handles(
     )
 }
 
+/// `endpoints` are the koids of the channel endpoint written and of its peer
+/// (0 when the peer is gone).
+///
+/// A handle to either is `NOT_SUPPORTED`, compared by object and not only by
+/// handle value. A second handle to the written endpoint (a duplicate, or
+/// `ZX_HANDLE_OP_DUP`) went through, and so did its peer: written into this
+/// endpoint, the peer's handle lands in the peer's own queue, where only a
+/// read of the peer -- through that very handle -- could ever take it out.
+/// Close the other end and the peer, every message on it and every VMO and
+/// channel in them, are held by nothing but themselves, for good: not even
+/// the death of the process frees them. Zircon refuses the written endpoint
+/// by dispatcher; the peer is refused here too for the cycle it makes.
 fn handle_check(
     disposition: &HandleDisposition,
     object: &Arc<dyn KernelObject>,
     src_rights: Rights,
     handle_value: HandleValue,
+    endpoints: (KoID, KoID),
 ) -> ZxResult {
     if !src_rights.contains(Rights::TRANSFER) {
         Err(ZxError::ACCESS_DENIED)
-    } else if disposition.handle == handle_value {
+    } else if disposition.handle == handle_value
+        || object.id() == endpoints.0
+        || (endpoints.1 != 0 && object.id() == endpoints.1)
+    {
         Err(ZxError::NOT_SUPPORTED)
     } else if disposition.type_ != 0 && disposition.type_ != obj_type(object) {
         Err(ZxError::WRONG_TYPE)

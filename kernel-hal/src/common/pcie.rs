@@ -27,7 +27,14 @@ use core::convert::TryInto;
 use crate::PhysAddr;
 
 /// One ECAM window of the MCFG table: configuration space of `start_bus`
-/// to `end_bus` of `segment`, 4 KiB per function, at `base`.
+/// to `end_bus` of `segment`, 4 KiB per function.
+///
+/// `base` is where bus **0** of the segment would be, whatever `start_bus`
+/// is: the PCI Firmware Specification (3.x, MCFG table, "Base Address")
+/// gives the ECAM base of the segment, and a window starting at bus N has
+/// its first page N MiB above it. Linux reads it the same way
+/// (`PCI_MMCFG_BUS_OFFSET(bus)` added to `cfg->address` for the absolute
+/// bus number, the start bus only bounding the range).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ecam {
     pub base: PhysAddr,
@@ -48,8 +55,8 @@ impl Ecam {
         {
             return None;
         }
-        let at =
-            ((bus - self.start_bus) as usize) << 20 | (dev as usize) << 15 | (func as usize) << 12;
+        // Relative to bus 0, not to `start_bus`: see the type's doc.
+        let at = (bus as usize) << 20 | (dev as usize) << 15 | (func as usize) << 12;
         Some(self.base + at)
     }
 }
@@ -83,6 +90,34 @@ pub fn window_for(windows: &[Ecam], segment: u16, bus: u8) -> Option<&Ecam> {
     windows
         .iter()
         .find(|w| w.segment == segment && (w.start_bus..=w.end_bus).contains(&bus))
+}
+
+/// The bridges from a root bus down to `bus`, top first, given `walk(root)`:
+/// the path a walk down from `root` finds, or `None` when it does not end at
+/// `bus`.
+///
+/// A machine may have more than one root bus: one per socket, or per I/O
+/// die (EPYC, Threadripper, multi-socket Xeon), each with no bridge above
+/// it. A device under a root other than bus 0 used to be looked for from
+/// bus 0 alone, found under no bridge, and so given no ACS above it and no
+/// conventional-bridge alias. Each candidate at or below `bus` (a bus's
+/// ancestors all have smaller numbers) is walked from, and the longest path
+/// that arrives wins: a walk from a bus partway down the real path arrives
+/// too, with the bridges above it missing.
+pub fn path_from_roots<P>(
+    roots: &[u8],
+    bus: u8,
+    mut walk: impl FnMut(u8) -> Option<Vec<P>>,
+) -> Vec<P> {
+    let mut best: Option<Vec<P>> = None;
+    for &root in roots.iter().filter(|&&r| r <= bus) {
+        if let Some(path) = walk(root) {
+            if best.as_ref().is_none_or(|b| path.len() > b.len()) {
+                best = Some(path);
+            }
+        }
+    }
+    best.unwrap_or_default()
 }
 
 /// One function's 4 KiB of configuration space.
@@ -305,5 +340,62 @@ mod tests {
         assert_eq!(window_for(&w, 0, 5), Some(&w[0]));
         t[0] = b'X';
         assert!(parse_mcfg(&t).is_none());
+    }
+
+    /// A two-root machine: bus 0 with a root port to bus 1, and a second
+    /// root, bus 0x40, with a root port to 0x41 and a switch below it to
+    /// 0x43. A walk is the bridges from `from` to `to` in this tree.
+    fn two_roots(from: u8, to: u8) -> Option<Vec<u8>> {
+        // (bridge's own bus, the bus it leads to)
+        let bridges = [(0x00, 0x01), (0x40, 0x41), (0x41, 0x42), (0x42, 0x43)];
+        let mut at = from;
+        let mut path = Vec::new();
+        while at != to {
+            let &(b, next) = bridges.iter().find(|&&(b, n)| b == at && n <= to)?;
+            path.push(b);
+            at = next;
+        }
+        Some(path)
+    }
+
+    #[test]
+    fn a_device_under_a_second_root_finds_every_bridge_above_it() {
+        let roots = [0x00, 0x01, 0x40, 0x41, 0x42, 0x43];
+        assert_eq!(
+            path_from_roots(&roots, 0x43, |r| two_roots(r, 0x43)),
+            [0x40, 0x41, 0x42]
+        );
+        assert_eq!(
+            path_from_roots(&roots, 0x01, |r| two_roots(r, 0x01)),
+            [0x00]
+        );
+        // A root itself has none, and from bus 0 alone (the old walk) the
+        // second root's devices had none either.
+        assert!(path_from_roots(&roots, 0x40, |r| two_roots(r, 0x40)).is_empty());
+        assert!(path_from_roots(&[0], 0x43, |r| two_roots(r, 0x43)).is_empty());
+        // Candidates above the bus are not even walked from.
+        let mut walked = Vec::new();
+        path_from_roots(&roots, 0x41, |r| {
+            walked.push(r);
+            two_roots(r, 0x41)
+        });
+        assert_eq!(walked, [0x00, 0x01, 0x40, 0x41]);
+    }
+
+    #[test]
+    fn a_window_that_starts_past_bus_0_is_still_based_at_bus_0() {
+        // The second root of a two-socket machine: segment 0, buses 0x80 to
+        // 0xff, its base where bus 0 would be.
+        let w = Ecam {
+            base: 0xe000_0000,
+            segment: 0,
+            start_bus: 0x80,
+            end_bus: 0xff,
+        };
+        assert_eq!(
+            w.function(0, 0x81, 2, 1),
+            Some(0xe000_0000 + (0x81 << 20) + (2 << 15) + (1 << 12))
+        );
+        assert_eq!(w.function(0, 0x7f, 0, 0), None, "below its first bus");
     }
 }

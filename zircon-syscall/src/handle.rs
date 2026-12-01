@@ -70,12 +70,18 @@ impl Syscall<'_> {
             handles, num_handles,
         );
         let proc = self.thread.proc();
-        for handle in handles.as_slice(num_handles)? {
-            if *handle != INVALID_HANDLE {
-                proc.remove_handle(*handle)?;
-            }
-        }
-        Ok(())
+        // Every valid value is closed whatever the ones before it were, and
+        // a bad one only decides the answer: Zircon's `RemoveHandles`. This
+        // used to stop at the first bad value, so the handles after it stayed
+        // open while the caller, told the call failed, had no way to know
+        // which ones.
+        let values: alloc::vec::Vec<HandleValue> = handles
+            .as_slice(num_handles)?
+            .iter()
+            .copied()
+            .filter(|&value| value != INVALID_HANDLE)
+            .collect();
+        proc.remove_handles(&values).map(drop)
     }
 
     /// Creates a replacement for handle.
@@ -96,10 +102,14 @@ impl Syscall<'_> {
         // The old handle goes away below, so a bad `out` used to leave the
         // caller with no handle to the object at all.
         check_out(proc, &out)?;
-        let new_value = proc.dup_handle_operating_rights(handle_value, |handle_rights| {
+        // One step: see `replace_handle_operating_rights` for the leak the
+        // duplicate-then-remove pair had. `out` was checked above, so only
+        // a mapping torn down by a sibling between that check and the write
+        // below can still lose the handle, as in Zircon, where the old
+        // handle is gone whatever happens to the new one.
+        let new_value = proc.replace_handle_operating_rights(handle_value, |handle_rights| {
             replacement_rights(handle_rights, rights)
         })?;
-        proc.remove_handle(handle_value)?;
         install_handle_value(proc, new_value, &mut out)
     }
 }

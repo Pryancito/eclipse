@@ -427,6 +427,7 @@ mod preflight;
 
 pub use abi::{ArgArea, AuxIdentity};
 pub use layout::{rename_images, ImageLayout};
+pub use preflight::ExecChain;
 
 /// What [`LinuxElfLoader::load`] hands back: the entry point, the stack
 /// pointer, the initial break, the path of the image that runs, its ABI,
@@ -457,9 +458,12 @@ pub type Loaded = (
 /// `/etc/alternatives`) was `ELOOP` where Linux runs it.
 const INTERP_FOLLOW: usize = crate::fs::FOLLOW_MAX_DEPTH;
 
-/// How an interpreter's path is turned into a file: see
-/// [`LinuxElfLoader::interp_lookup`].
-pub type InterpLookup = Arc<dyn Fn(&str) -> LxResult<Arc<dyn INode>> + Send + Sync>;
+/// How an interpreter's path is turned into a file, and where the walk found
+/// it from the root, through no link (`d_path`): see
+/// [`LinuxElfLoader::interp_lookup`]. The second half is what the `noexec`
+/// and `nosuid` of the file are asked of, since it is the mount the file was
+/// found on that answers them, and not whatever its name leads to later.
+pub type InterpLookup = Arc<dyn Fn(&str) -> LxResult<(Arc<dyn INode>, String)> + Send + Sync>;
 
 /// The [`InterpLookup`] of a process: `open_exec`, which is
 /// `do_open_execat(AT_FDCWD, name, 0)` -- a relative interpreter starts at
@@ -479,9 +483,58 @@ pub fn interp_lookup_of(
     use crate::process::ProcessExt;
     let proc = proc.clone();
     Arc::new(move |path: &str| {
-        proc.linux()
-            .lookup_inode_at_by(crate::fs::FileDesc::CWD, path, true, walker)
+        let (file, walked) =
+            proc.linux()
+                .lookup_inode_walked_by(crate::fs::FileDesc::CWD, path, true, walker)?;
+        Ok((file, walked.path()))
     })
+}
+
+/// A VMO mapped into the kernel's address space for the loader to read, and
+/// unmapped again when this is dropped.
+///
+/// The PT_INTERP path mapped its interpreter, then had six `?`s before the
+/// `unmap` at the bottom -- a `parse_checked_elf` of a corrupt `ld.so`, a
+/// `vmar.allocate` that ran out of room, a failed segment load -- and each of
+/// them left the mapping in `KERNEL_ASPACE` for good, with the reference to
+/// the VMO it holds. A loop of `fork` + `execve` of such a program leaked one
+/// per round. As a guard there is no exit that forgets it.
+struct KernelView {
+    addr: usize,
+    size: usize,
+    len: usize,
+}
+
+impl KernelView {
+    /// Map `vmo`, read-only as far as the loader is concerned.
+    fn of(vmo: &Arc<VmObject>) -> LxResult<Self> {
+        let size = zircon_object::vm::roundup_pages(vmo.len());
+        let addr =
+            KERNEL_ASPACE.map(None, vmo.clone(), 0, size, MMUFlags::READ | MMUFlags::WRITE)?;
+        Ok(Self {
+            addr,
+            size,
+            len: vmo.len(),
+        })
+    }
+
+    /// The VMO's bytes, for as long as the mapping lives.
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: `addr .. addr + len` is mapped readable by `of` and stays
+        // mapped until `self` is dropped, and the slice cannot outlive `self`.
+        unsafe { core::slice::from_raw_parts(self.addr as *const u8, self.len) }
+    }
+}
+
+impl Drop for KernelView {
+    fn drop(&mut self) {
+        if let Err(e) = KERNEL_ASPACE.unmap(self.addr, self.size) {
+            error!(
+                "loader: unmapping {:#x} from the kernel failed: {:?}",
+                self.addr, e
+            );
+        }
+    }
 }
 
 /// Linux ELF Program Loader.
@@ -523,30 +576,26 @@ impl LinuxElfLoader {
         envs: Vec<String>,
         path: String,
     ) -> LxResult<Loaded> {
-        let size = zircon_object::vm::roundup_pages(vmo.len());
-        let virt_addr = zircon_object::vm::KERNEL_ASPACE.map(
-            None,
-            vmo.clone(),
-            0,
-            size,
-            zircon_object::vm::MMUFlags::READ | zircon_object::vm::MMUFlags::WRITE,
-        )?;
-        let data = unsafe { core::slice::from_raw_parts(virt_addr as *const u8, vmo.len()) };
+        let view = KernelView::of(vmo)?;
+        self.load_impl(vmar, view.bytes(), args, envs, path, 0, Some(vmo))
+    }
 
-        let res = self.load_impl(vmar, data, args, envs, path, 0, Some(vmo));
-
-        zircon_object::vm::KERNEL_ASPACE.unmap(virt_addr, size)?;
-        res
+    /// The file an interpreter's path names, and where it was found: see
+    /// [`Self::interp_lookup`].
+    fn lookup_interp_found(&self, interp: &str) -> LxResult<(Arc<dyn INode>, String)> {
+        match &self.interp_lookup {
+            Some(lookup) => lookup(interp),
+            None => {
+                let relative = interp.trim_start_matches('/');
+                let file = self.root_inode.lookup_follow(relative, INTERP_FOLLOW)?;
+                Ok((file, String::from("/") + relative))
+            }
+        }
     }
 
     /// The file an interpreter's path names: see [`Self::interp_lookup`].
     fn lookup_interp(&self, interp: &str) -> LxResult<Arc<dyn INode>> {
-        match &self.interp_lookup {
-            Some(lookup) => lookup(interp),
-            None => Ok(self
-                .root_inode
-                .lookup_follow(interp.trim_start_matches('/'), INTERP_FOLLOW)?),
-        }
+        Ok(self.lookup_interp_found(interp)?.0)
     }
 
     /// How deep a `#!` chain may go: the file at depth `d` is the one the
@@ -647,16 +696,7 @@ impl LinuxElfLoader {
             }
             // Trusted only once both gates agreed, never before.
             hunter::learn_exec(interp);
-            let interp_size = zircon_object::vm::roundup_pages(interp_vmo.len());
-            let interp_virt = zircon_object::vm::KERNEL_ASPACE.map(
-                None,
-                interp_vmo.clone(),
-                0,
-                interp_size,
-                zircon_object::vm::MMUFlags::READ | zircon_object::vm::MMUFlags::WRITE,
-            )?;
-            let interp_data =
-                unsafe { core::slice::from_raw_parts(interp_virt as *const u8, interp_vmo.len()) };
+            let interp_view = KernelView::of(&interp_vmo)?;
 
             let interp_path: String = interp.into();
             let mut new_args = vec![interp_path.clone()];
@@ -665,18 +705,15 @@ impl LinuxElfLoader {
             }
             new_args.push(path);
             new_args.extend_from_slice(args.get(1..).unwrap_or_default());
-            let res = self.load_impl(
+            return self.load_impl(
                 vmar,
-                interp_data,
+                interp_view.bytes(),
                 new_args,
                 envs,
                 interp_path,
                 recursion + 1,
                 Some(&interp_vmo),
             );
-
-            zircon_object::vm::KERNEL_ASPACE.unmap(interp_virt, interp_size)?;
-            return res;
         }
 
         // `xmas_elf` slices the header, the two header tables and every
@@ -756,18 +793,11 @@ impl LinuxElfLoader {
             }
             // Trusted only once both gates agreed, never before.
             hunter::learn_exec(interp);
-            let interp_size_aligned = zircon_object::vm::roundup_pages(interp_vmo.len());
-            let interp_virt = zircon_object::vm::KERNEL_ASPACE.map(
-                None,
-                interp_vmo.clone(),
-                0,
-                interp_size_aligned,
-                zircon_object::vm::MMUFlags::READ | zircon_object::vm::MMUFlags::WRITE,
-            )?;
-            let interp_data =
-                unsafe { core::slice::from_raw_parts(interp_virt as *const u8, interp_vmo.len()) };
+            // Every `?` from here to the end of the interpreter's load leaves
+            // by this guard, which gives the mapping back; see `KernelView`.
+            let interp_view = KernelView::of(&interp_vmo)?;
 
-            let interp_elf = parse_checked_elf(interp_data).inspect_err(|&e| {
+            let interp_elf = parse_checked_elf(interp_view.bytes()).inspect_err(|&e| {
                 error!("elf: cannot parse interp {:?}: {:?}", interp, e);
             })?;
             let interp_size = interp_elf.load_segment_size();
@@ -822,10 +852,6 @@ impl LinuxElfLoader {
                         "elf: PT_INTERP {:?} is e_type {:?}, neither ET_EXEC nor ET_DYN",
                         interp, other
                     );
-                    // The interpreter's image is mapped into the kernel's own
-                    // address space a few lines above, to be read; give it back
-                    // before leaving by this door.
-                    zircon_object::vm::KERNEL_ASPACE.unmap(interp_virt, interp_size_aligned)?;
                     return Err(LxError::ELIBBAD);
                 }
             };
@@ -876,7 +902,7 @@ impl LinuxElfLoader {
                     })?;
             }
 
-            zircon_object::vm::KERNEL_ASPACE.unmap(interp_virt, interp_size_aligned)?;
+            drop(interp_view);
 
             let stack_vmo = VmObject::new_paged(self.stack_pages);
             let stack_flags = stack_mmu_flags(&elf);
@@ -2949,6 +2975,72 @@ mod elf_bounds_tests {
         let mut buf = [0u8; 4];
         image.read_memory(image.addr() + at, &mut buf).unwrap();
         assert_eq!(buf, image.addr().to_ne_bytes()[..4]);
+    }
+
+    /// A program whose `PT_INTERP` names `/ld`, in a file system whose `/ld`
+    /// is `ld`, loaded with no preflight (as the first process is): what the
+    /// kernel's own address space holds afterwards, against before.
+    fn kernel_mappings_after_loading_with(ld: &[u8]) -> (usize, usize, bool) {
+        use rcore_fs::vfs::{FileSystem, FileType};
+        let fs = rcore_fs_ramfs::RamFS::new();
+        let file = fs.root_inode().create("ld", FileType::File, 0o755).unwrap();
+        file.write_at(0, ld).unwrap();
+        let mut elf = Elf::new();
+        let interp = elf.blob(b"/ld\0");
+        let code = elf.blob(&[0x90; 4]);
+        let elf = elf
+            .phdr(Phdr {
+                p_type: 1,    // PT_LOAD
+                flags: 0b101, // R+X
+                offset: payload_at(2) + code,
+                virtual_addr: own_window() as u64,
+                file_size: 4,
+                mem_size: 0x1000,
+                ..Default::default()
+            })
+            .phdr(Phdr {
+                p_type: 3, // PT_INTERP
+                offset: payload_at(2) + interp,
+                file_size: 4,
+                mem_size: 4,
+                ..Default::default()
+            });
+        let image = elf.build();
+        let vmo = VmObject::new_paged(pages(image.len()));
+        vmo.write(0, &image).unwrap();
+        let loader = LinuxElfLoader {
+            syscall_entry: 0,
+            stack_pages: 1,
+            root_inode: fs.root_inode(),
+            interp_lookup: None,
+            identity: Default::default(),
+        };
+        let before = KERNEL_ASPACE.mappings_dump().len();
+        let loaded = loader.load(
+            &VmAddressRegion::new_root(),
+            &vmo,
+            vec!["p".into()],
+            Vec::new(),
+            "/p".into(),
+        );
+        (before, KERNEL_ASPACE.mappings_dump().len(), loaded.is_ok())
+    }
+
+    /// The interpreter is mapped into the kernel's own address space to be
+    /// read. An `ld.so` the parser then refuses left by a `?` that skipped
+    /// the `unmap`, so every such exec kept one mapping of it there for good,
+    /// and the reference to its VMO with it.
+    #[test]
+    fn a_refused_interpreter_leaves_nothing_mapped_in_the_kernel() {
+        // An ELF header that ends where its program headers should start.
+        let mut ld = vec![0u8; 64];
+        ld[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        ld[32..40].copy_from_slice(&0x1000u64.to_le_bytes()); // e_phoff
+        ld[54..56].copy_from_slice(&(PHDR_SIZE as u16).to_le_bytes());
+        ld[56..58].copy_from_slice(&1u16.to_le_bytes());
+        let (before, after, loaded) = kernel_mappings_after_loading_with(&ld);
+        assert!(!loaded);
+        assert_eq!(after, before, "the interpreter's kernel mapping leaked");
     }
 }
 

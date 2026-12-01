@@ -54,6 +54,10 @@ struct PortInner {
 struct QueuedPacket {
     packet: PortPacket,
     observer: Option<u64>,
+    /// What a user packet costs its writer's account while it is queued:
+    /// see [`Port::push_user_charged`]. Given back when it is dropped --
+    /// read, cancelled, or freed with the port.
+    _charge: QueueCharge,
 }
 
 #[derive(Debug)]
@@ -121,6 +125,7 @@ impl Port {
         self.inner.lock().queue.push_back(QueuedPacket {
             packet: packet.into(),
             observer: None,
+            _charge: QueueCharge::none(),
         });
         // Asserted only once `inner` is released: see `announce`.
         self.announce();
@@ -152,6 +157,17 @@ impl Port {
 
     /// Push a `User` type `packet` into the port.
     pub fn push_user(&self, packet: impl Into<PortPacket>) -> ZxResult<()> {
+        self.push_user_charged(packet, None)
+    }
+
+    /// [`push_user`](Self::push_user), with the packet charged to `to` while
+    /// it is queued (see [`QueueAccount`]): `NO_MEMORY`, and nothing queued,
+    /// when it refuses.
+    pub fn push_user_charged(
+        &self,
+        packet: impl Into<PortPacket>,
+        to: Option<Arc<dyn QueueAccount>>,
+    ) -> ZxResult<()> {
         let mut packet = packet.into();
         // Zircon's `PortDispatcher::QueueUser` does the same: whatever type the
         // caller wrote, a queued packet is a user packet.
@@ -161,9 +177,11 @@ impl Port {
             if inner.queue.len() >= MAX_ALLOCATED_PACKET_COUNT_PER_PORT {
                 return Err(ZxError::SHOULD_WAIT);
             }
+            let charge = QueueCharge::try_new(to, core::mem::size_of::<QueuedPacket>())?;
             inner.queue.push_back(QueuedPacket {
                 packet,
                 observer: None,
+                _charge: charge,
             });
         }
         self.announce();
@@ -285,6 +303,7 @@ impl Port {
         inner.queue.push_back(QueuedPacket {
             packet,
             observer: Some(id),
+            _charge: QueueCharge::none(),
         });
         drop(inner);
         self.announce();
@@ -432,6 +451,38 @@ bitflags! {
 
 #[cfg(test)]
 mod tests {
+    /// A user packet charged to its writer's account holds it while queued:
+    /// `NO_MEMORY` past the limit, given back when it is read, cancelled,
+    /// or freed with the port.
+    #[async_std::test]
+    async fn a_charged_user_packet_is_given_back_when_it_goes() {
+        use super::*;
+        use crate::object::test_account::TestAccount;
+        let cost = core::mem::size_of::<QueuedPacket>();
+        let account = TestAccount::with_limit(2 * cost);
+        let to = || Some(account.clone() as Arc<dyn QueueAccount>);
+        let packet = |key| PortPacketRepr {
+            key,
+            status: 0,
+            data: PayloadRepr::User([0; 32]),
+        };
+        let port = Port::new(0).unwrap();
+        port.push_user_charged(packet(1), to()).unwrap();
+        port.push_user_charged(packet(2), to()).unwrap();
+        assert_eq!(
+            port.push_user_charged(packet(3), to()),
+            Err(ZxError::NO_MEMORY)
+        );
+        assert_eq!(account.charged(), 2 * cost);
+        assert_eq!(port.wait().await.key, 1);
+        assert_eq!(account.charged(), cost, "a read gives back");
+        port.cancel(None, 2).unwrap();
+        assert_eq!(account.charged(), 0, "a cancel gives back");
+        port.push_user_charged(packet(4), to()).unwrap();
+        drop(port);
+        assert_eq!(account.charged(), 0, "the port's death gives back");
+    }
+
     /// A port asked to watch itself used to be accepted, and then the first
     /// packet queued to it wedged the CPU for good: every path that queues
     /// held `inner` across the `signal_set` that tells the observers, and

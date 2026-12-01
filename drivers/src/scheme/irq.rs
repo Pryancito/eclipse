@@ -65,6 +65,25 @@ pub trait IrqScheme: Scheme {
         unimplemented!()
     }
 
+    /// Reserve one vector for a message-signalled interrupt the PCI bus arms
+    /// itself (`bus::pci`), before anybody registers a handler on it: the
+    /// vector is taken from the pool [`msi_alloc_block`](Self::msi_alloc_block)
+    /// and every other caller draws on, so no second device is given it, and
+    /// it stays taken across [`unregister`](Self::unregister) (the device
+    /// still has it armed) until [`msi_release_vector`](Self::msi_release_vector).
+    /// A handler is registered on it with
+    /// [`register_handler`](Self::register_handler), once at a time.
+    fn msi_reserve_vector(&self) -> DeviceResult<usize> {
+        Err(crate::DeviceError::NotSupported)
+    }
+
+    /// Give back a vector [`msi_reserve_vector`](Self::msi_reserve_vector)
+    /// handed out, with whatever handler is on it: the device it was armed
+    /// on is gone, or no longer has it armed.
+    fn msi_release_vector(&self, _vector: usize) -> DeviceResult {
+        Err(crate::DeviceError::NotSupported)
+    }
+
     /// Register a handler function for a given msi_id within an msi_block_t. Passing a
     /// NULL handler will effectively unregister a handler for a given msi_id within the
     /// block.

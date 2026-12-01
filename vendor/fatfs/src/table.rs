@@ -582,6 +582,10 @@ pub(crate) struct ClusterIterator<B, E, S = B> {
     fat_type: FatType,
     cluster: Option<u32>,
     err: bool,
+    /// Links of the chain still allowed to be followed: a chain on the
+    /// disk can point back into itself, and a loop is followed for ever
+    /// unless something counts. See [`bounded`](Self::bounded).
+    left: u32,
     // phantom is needed to add type bounds on the storage type
     phantom_s: PhantomData<S>,
     phantom_e: PhantomData<E>,
@@ -600,9 +604,18 @@ where
             fat_type,
             cluster: Some(cluster),
             err: false,
+            left: u32::MAX,
             phantom_s: PhantomData,
             phantom_e: PhantomData,
         }
+    }
+
+    /// Follow at most `clusters` links: a chain longer than the volume has
+    /// clusters visits one twice, so it is a loop, and the iterator ends
+    /// with [`Error::CorruptedFileSystem`] instead of following it.
+    pub(crate) fn bounded(mut self, clusters: u32) -> Self {
+        self.left = clusters;
+        self
     }
 
     pub(crate) fn truncate(&mut self) -> Result<u32, Error<E>> {
@@ -643,6 +656,12 @@ where
             return None;
         }
         if let Some(current_cluster) = self.cluster {
+            if self.left == 0 {
+                self.err = true;
+                self.cluster = None;
+                return Some(Err(Error::CorruptedFileSystem));
+            }
+            self.left -= 1;
             self.cluster = match get_next_cluster(self.fat.borrow_mut(), self.fat_type, current_cluster) {
                 Ok(next_cluster) => next_cluster,
                 Err(err) => {
@@ -746,6 +765,30 @@ mod tests {
             0x00, 0x00, 0x00, 0x00, 0xF7, 0xFF, 0x00, 0x00, 0x00, 0x00,
         ];
         test_fat(FatType::Fat16, StdIoWrapper::new(Cursor::<Vec<u8>>::new(fat)));
+    }
+
+    fn walk_loop<S: Read + Write + Seek>(mut cur: S, bound: u32) -> Vec<Result<u32, Error<S::Error>>>
+    where
+        S::Error: IoError,
+        Error<S::Error>: From<S::Error>,
+    {
+        ClusterIterator::<&mut S, S::Error, S>::new(&mut cur, FatType::Fat16, 2)
+            .bounded(bound)
+            .take(100)
+            .collect()
+    }
+
+    #[test]
+    fn a_chain_that_loops_ends_at_its_bound_with_an_error() {
+        // FAT16, clusters 2 -> 3 -> 2: no end of chain, ever. Bounded by a
+        // volume of 4 clusters, the iterator follows 4 links and then says
+        // the chain is corrupt, instead of following it for ever.
+        let fat: Vec<u8> = vec![0xF8, 0xFF, 0xFF, 0xFF, 0x03, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let got = walk_loop(StdIoWrapper::new(Cursor::<Vec<u8>>::new(fat)), 4);
+        let clusters: Vec<_> = got.iter().filter_map(|r| r.as_ref().ok().copied()).collect();
+        assert_eq!(clusters, [3, 2, 3, 2]);
+        assert_eq!(got.len(), 5, "one error after the bound, then nothing");
+        assert!(matches!(got[4], Err(Error::CorruptedFileSystem)));
     }
 
     #[test]

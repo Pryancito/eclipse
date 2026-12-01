@@ -246,11 +246,11 @@ pub enum ConfigRefused {
 }
 
 /// One access to configuration space at a time, of those the kernel makes
-/// for the drivers that are processes. The mechanism is the whole machine's:
-/// an address in one port, then its data in another. A driver's walk up to
-/// its root port is thousands of reads, and a write of another driver's
-/// that fell between the address of one and its data would land in the
-/// bridge being read.
+/// for the drivers that are processes: a read-modify-write of a driver's,
+/// or a bridge reset with its restore, is several accesses that another
+/// driver's must not fall between. Each single address-and-data pair is
+/// kept whole for the whole kernel by `crate::bus::pci::cf8`, which every
+/// access here also goes through.
 #[cfg(target_arch = "x86_64")]
 static CONFIG_ACCESS: lock::Mutex<()> = lock::Mutex::new(());
 
@@ -486,7 +486,10 @@ const PCI_MSIX_MASKALL: u32 = 1 << 30;
 /// the dword at an offset. Whether bus mastering reads back off; `false`
 /// for a function that is gone (all ones), which nothing is written to.
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-fn quiesce_function(read32: impl Fn(u16) -> u32, mut write32: impl FnMut(u16, u32)) -> bool {
+pub(crate) fn quiesce_function(
+    read32: impl Fn(u16) -> u32,
+    mut write32: impl FnMut(u16, u32),
+) -> bool {
     let cmd = read32(PCI_COMMAND);
     if cmd == u32::MAX {
         return false;
@@ -766,6 +769,26 @@ pub fn record_pci_function(place: PciPlace) {
     if !all.contains(&place) {
         all.push(place);
     }
+}
+
+/// Every PCI function the bus found at the boot, and hot plug since, in
+/// bus order: what `/sys/bus/pci` lists. A copy of the record and not a
+/// scan of the bus: scanning sizes every BAR (all ones written into it and
+/// back), which the boot does once, before any driver runs, and which must
+/// not happen again under a driver that is using the BAR.
+pub fn pci_functions() -> Vec<PciPlace> {
+    let mut all = PCI_FUNCTIONS.lock().clone();
+    all.sort_by_key(|p| (p.bus, p.device, p.function));
+    all
+}
+
+/// The function the bus recorded at `bus:device.function`, if any.
+pub fn pci_function_at(bus: u8, device: u8, function: u8) -> Option<PciPlace> {
+    PCI_FUNCTIONS
+        .lock()
+        .iter()
+        .copied()
+        .find(|p| (p.bus, p.device, p.function) == (bus, device, function))
 }
 
 /// What is told of a device left to userspace that comes or goes after the

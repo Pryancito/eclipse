@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use std::process::exit;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use udrivers::blk::{self, Backend, Io, Msg};
 use udrivers::claim::{self, Dma};
@@ -35,7 +35,7 @@ use udrivers::fifo::Fifo;
 use udrivers::served::Node;
 use udrivers::status;
 use udrivers::usbhid;
-use udrivers::xhci::{self, Role, Xhci};
+use udrivers::xhci::{self, PortAction, Role, Xhci};
 use udrivers::zx::{self, nr, Handle, Status};
 
 const NAME: &str = "udrv-xhci";
@@ -198,10 +198,9 @@ fn service(shared: &'static Shared) -> bool {
                 }
             }
         }
-        for port in found.ports {
-            if x.connected(port) && !x.attached(port) {
-                attach(shared, &mut x, port, &mut added);
-            } else if !x.connected(port) && x.attached(port) {
+        for (port, csc) in found.ports {
+            let action = xhci::port_action(x.connected(port), x.attached(port), csc);
+            if matches!(action, PortAction::Detach | PortAction::Reattach) {
                 let gone = x.detach(port);
                 gone_any = true;
                 let mut served = lock(&shared.served);
@@ -213,6 +212,9 @@ fn service(shared: &'static Shared) -> bool {
                         );
                     }
                 }
+            }
+            if matches!(action, PortAction::Attach | PortAction::Reattach) {
+                attach(shared, &mut x, port, &mut added);
             }
         }
         pending = x.pending();
@@ -257,57 +259,67 @@ impl Backend for UsbDisk {
         true
     }
 
+    /// Each request (or run of requests that follow one another) takes
+    /// the controller on its own, and what the HIDs said meanwhile is
+    /// given out before the next: a batch of 16 on a slow disk is not
+    /// minutes without a key. Once one fails on the way (no answer, the
+    /// disk gone) the rest fail at once, without waiting on it again.
     fn run(&mut self, ios: &[Io], done: &mut [bool]) -> Result<(), Status> {
-        let mut gone = false;
-        let pending;
-        {
-            let mut x = lock(&self.shared.xhci);
-            x.quiet(true);
-            let mut i = 0;
-            while i < ios.len() && !gone {
-                let io = &ios[i];
-                // Requests that follow one another on the disk and in the
-                // window go as one command.
-                let mut n = 1;
-                let mut len = io.len();
-                if !io.is_flush() {
-                    while let Some(next) = ios.get(i + n) {
-                        let follows = next.is_read() == io.is_read()
-                            && !next.is_flush()
-                            && next.sector() == io.sector() + (len / blk::SECTOR) as u64
-                            && next.off() == io.off() + len
-                            && len + next.len() <= blk::DATA_MAX;
-                        if !follows {
-                            break;
-                        }
-                        len += next.len();
-                        n += 1;
+        let mut groups = Vec::new();
+        let mut i = 0;
+        while i < ios.len() {
+            let io = &ios[i];
+            // Requests that follow one another on the disk and in the
+            // window go as one command.
+            let mut n = 1;
+            let mut len = io.len();
+            if !io.is_flush() {
+                while let Some(next) = ios.get(i + n) {
+                    let follows = next.is_read() == io.is_read()
+                        && !next.is_flush()
+                        && next.sector() == io.sector() + (len / blk::SECTOR) as u64
+                        && next.off() == io.off() + len
+                        && len + next.len() <= blk::DATA_MAX;
+                    if !follows {
+                        break;
                     }
+                    len += next.len();
+                    n += 1;
                 }
-                let (sectors, at) = if io.is_flush() {
-                    (0, 0)
-                } else {
-                    ((len / blk::SECTOR) as u32, self.daddr + io.off() as u64)
-                };
-                let write = !io.is_read() && !io.is_flush();
-                let ok = match x.disk_io(self.disk, write, io.sector(), sectors, at) {
-                    Ok(ok) => ok,
+            }
+            groups.push((i, n, len));
+            i += n;
+        }
+        let gone = run_batch(&groups, done, |(i, _, len)| {
+            let io = &ios[i];
+            let (sectors, at) = if io.is_flush() {
+                (0, 0)
+            } else {
+                ((len / blk::SECTOR) as u32, self.daddr + io.off() as u64)
+            };
+            let write = !io.is_read() && !io.is_flush();
+            let (outcome, pending) = {
+                let mut x = lock(&self.shared.xhci);
+                x.quiet(true);
+                let outcome = match x.disk_io(self.disk, write, io.sector(), sectors, at) {
+                    Ok(ok) => Outcome::Done(ok),
                     Err(e) => {
                         println!("{NAME}: disk {}: {e}", self.disk);
-                        gone = x.disks.get(self.disk).is_none_or(|d| d.is_none());
-                        false
+                        Outcome::Failed {
+                            gone: x.disks.get(self.disk).is_none_or(|d| d.is_none()),
+                        }
                     }
                 };
-                done[i..i + n].fill(ok);
-                i += n;
+                x.quiet(false);
+                (outcome, x.pending())
+            };
+            // What came while the disk had the controller waits in its
+            // stash.
+            if pending {
+                while service(self.shared) {}
             }
-            x.quiet(false);
-            pending = x.pending();
-        }
-        // What came while the disk had the controller waits in its stash.
-        if pending {
-            while service(self.shared) {}
-        }
+            outcome
+        });
         if gone {
             return Err(Status::PEER_CLOSED);
         }
@@ -315,9 +327,106 @@ impl Backend for UsbDisk {
     }
 }
 
+/// How one request of a batch went: done (and whether the disk took it),
+/// or failed on the way, the disk maybe gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome {
+    Done(bool),
+    Failed { gone: bool },
+}
+
+/// Run a batch, request group by request group (`(first, count, bytes)`),
+/// each by `one`, into `done`. After the first that failed on the way, the
+/// rest fail without being tried: a disk that did not answer one takes
+/// its whole timeout again for each, and holds every request behind it.
+/// Whether the disk is gone.
+fn run_batch(
+    groups: &[(usize, usize, usize)],
+    done: &mut [bool],
+    mut one: impl FnMut((usize, usize, usize)) -> Outcome,
+) -> bool {
+    let mut failed = None;
+    for &(i, n, len) in groups {
+        let ok = match failed {
+            Some(_) => false,
+            None => match one((i, n, len)) {
+                Outcome::Done(ok) => ok,
+                Outcome::Failed { gone } => {
+                    failed = Some(gone);
+                    false
+                }
+            },
+        };
+        done[i..i + n].fill(ok);
+    }
+    failed == Some(true)
+}
+
 /// Serve disk `k` of the controller to the kernel, from a thread of its
-/// own, until it goes.
+/// own, until it goes: first brought up, which can take seconds.
 fn serve_disk(
+    shared: &'static Shared,
+    k: usize,
+    name: String,
+    port: String,
+    unit: usize,
+    iface: u8,
+) {
+    std::thread::spawn(move || {
+        let sectors = match bring_up(shared, k) {
+            Ok(s) => s,
+            Err(e) => {
+                println!("{NAME}: disk on port {port} \"{name}\": {e}");
+                lock(&shared.xhci).disk_failed(k);
+                return;
+            }
+        };
+        serve_ready_disk(shared, k, name, sectors, &port, unit, iface);
+    });
+}
+
+/// How long a disk may take to become ready.
+const READY_WITHIN: Duration = Duration::from_secs(10);
+
+/// Disk `k` ready, and its size: TEST UNIT READY until it says so, each
+/// look with the controller taken and every wait between them without,
+/// so that a keyboard is not frozen while a disk spins up.
+fn bring_up(shared: &'static Shared, k: usize) -> Result<u64, String> {
+    let start = Instant::now();
+    loop {
+        let (ready, pending) = {
+            let mut x = lock(&shared.xhci);
+            x.quiet(true);
+            let ready = x.disk_ready(k);
+            x.quiet(false);
+            (ready, x.pending())
+        };
+        if pending {
+            while service(shared) {}
+        }
+        if ready? {
+            break;
+        }
+        if start.elapsed() > READY_WITHIN {
+            return Err("the disk never became ready".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let (size, pending) = {
+        let mut x = lock(&shared.xhci);
+        x.quiet(true);
+        let size = x.disk_size(k);
+        x.quiet(false);
+        (size, x.pending())
+    };
+    if pending {
+        while service(shared) {}
+    }
+    size
+}
+
+/// Serve disk `k`, ready, of `sectors` sectors.
+fn serve_ready_disk(
     shared: &'static Shared,
     k: usize,
     name: String,
@@ -334,10 +443,22 @@ fn serve_disk(
         }
     };
     let window = dma.window.expect("asked for above");
+    // The window's memory back to the kernel: the controller's pin on it
+    // and this process's mapping. Only once nothing can be moving data in
+    // or out of it: every transfer of the disk ended or stopped
+    // (`Xhci::disk_io` returns with none on its rings).
+    let (ptr, len, pmt) = (dma.ptr as usize, dma.len, dma.pmt);
+    let release = move || {
+        if let Err(e) = Dma::release(ptr as *mut u8, len, pmt) {
+            println!("{NAME}: a disk's window: {e}");
+        }
+    };
     let (fifo, kernels) = match Fifo::<Msg>::create(blk::FIFO_DEPTH) {
         Ok(f) => f,
         Err(e) => {
             println!("{NAME}: disk on port {port}: fifo_create: {e}");
+            zx::close(window);
+            release();
             return;
         }
     };
@@ -358,6 +479,7 @@ fn serve_disk(
         )
     } {
         println!("{NAME}: disk on port {port}: block_serve: {e}");
+        release();
         return;
     }
     let place = format!("xhci@{}-{port}.{iface}", shared.index);
@@ -372,22 +494,21 @@ fn serve_disk(
         ],
     );
     println!("{NAME}: {place} \"{name}\" is a disk of {sectors} sectors");
-    // The window is mapped for good (`Dma` unmaps nothing): the kernel may
-    // still use it after the disk goes.
     let daddr = dma.daddr;
-    std::thread::spawn(move || {
-        let mut disk = UsbDisk {
-            shared,
-            disk: k,
-            sectors,
-            daddr,
-        };
-        let why = serve_until_gone(&mut disk, &fifo);
-        println!("{NAME}: {place}: stopped serving: {why}");
-        // The FIFO goes with this thread: the kernel waits for a driver of
-        // this disk again, and drops it when none comes.
-        drop(fifo);
-    });
+    let mut disk = UsbDisk {
+        shared,
+        disk: k,
+        sectors,
+        daddr,
+    };
+    let why = serve_until_gone(&mut disk, &fifo);
+    println!("{NAME}: {place}: stopped serving: {why}");
+    // The FIFO goes with this thread: the kernel waits for a driver of this
+    // disk again, and drops it when none comes. The window it holds keeps
+    // its pages for as long as it does; the controller's pin and this
+    // mapping go, or every plug of a disk kept 1 MiB.
+    drop(fifo);
+    release();
 }
 
 /// The threads serving disks, to wake with [`KICK`] when a disk may have
@@ -487,21 +608,14 @@ fn serve_new_disks(shared: &'static Shared) {
         let ks = x.new_disks();
         ks.into_iter()
             .filter_map(|k| {
-                x.disks[k].as_ref().map(|d| {
-                    (
-                        k,
-                        d.name.clone(),
-                        d.sectors,
-                        d.path.clone(),
-                        d.unit,
-                        d.iface,
-                    )
-                })
+                x.disks[k]
+                    .as_ref()
+                    .map(|d| (k, d.name.clone(), d.path.clone(), d.unit, d.iface))
             })
             .collect()
     };
-    for (k, name, sectors, path, unit, iface) in fresh {
-        serve_disk(shared, k, name, sectors, &path, unit, iface);
+    for (k, name, path, unit, iface) in fresh {
+        serve_disk(shared, k, name, path, unit, iface);
     }
 }
 
@@ -596,5 +710,48 @@ fn main() {
             }
             None => std::thread::sleep(Duration::from_millis(5)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn after_a_request_fails_on_the_way_the_rest_fail_untried() {
+        let groups = [(0, 2, 8192), (2, 1, 4096), (3, 1, 4096), (4, 1, 4096)];
+        let mut done = [true; 5];
+        let mut tried = Vec::new();
+        let gone = run_batch(&groups, &mut done, |(i, _, _)| {
+            tried.push(i);
+            match i {
+                0 => Outcome::Done(true),
+                2 => Outcome::Failed { gone: false },
+                _ => Outcome::Done(true),
+            }
+        });
+        assert!(!gone);
+        assert_eq!(tried, [0, 2], "nothing waited on after the failure");
+        assert_eq!(done, [true, true, false, false, false]);
+    }
+
+    #[test]
+    fn a_disk_gone_ends_the_batch_and_says_so() {
+        let mut done = [true; 2];
+        let gone = run_batch(&[(0, 1, 512), (1, 1, 512)], &mut done, |_| {
+            Outcome::Failed { gone: true }
+        });
+        assert!(gone);
+        assert_eq!(done, [false, false]);
+    }
+
+    #[test]
+    fn a_request_refused_does_not_stop_the_rest() {
+        let mut done = [true; 2];
+        let gone = run_batch(&[(0, 1, 512), (1, 1, 512)], &mut done, |(i, _, _)| {
+            Outcome::Done(i == 1)
+        });
+        assert!(!gone);
+        assert_eq!(done, [false, true]);
     }
 }
