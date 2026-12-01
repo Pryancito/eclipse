@@ -193,6 +193,26 @@ fn make(names: &[u8], a: u64, options: &[u8], take_over: bool) -> i64 {
     }
 }
 
+/// The Zircon gateway is off on this boot (none of `zircon.gateway=1`,
+/// `udriver=`, a device left to userspace or a card lent turned it on), so
+/// the kernel will never ask a process for mounts: FAT and NFS are `ENODEV`
+/// and the rest are the kernel's own, as with no helper at all.
+///
+/// Said once, and then this process stays, asleep. It is a `respawn`
+/// service of init: exiting -- with any status -- only had init start it
+/// again, to fail the same way, for as long as the machine ran (the
+/// `eclipse-mountd: fifo_create: -38` loop of every boot without the
+/// gateway). The gateway cannot be turned on without a reboot.
+fn no_gateway() -> ! {
+    eprintln!(
+        "{NAME}: the Zircon gateway is off on this boot (zircon.gateway=1 turns it on); \
+         mount(2) of FAT and NFS is ENODEV, the others are the kernel's own"
+    );
+    loop {
+        std::thread::park();
+    }
+}
+
 /// The tries [`register`] makes while the helper before this one is still
 /// there, a tenth of a second apart: the one that was killed is gone for
 /// the kernel once its process is.
@@ -202,8 +222,13 @@ const TRIES: u32 = 20;
 fn register() -> (Fifo<Msg>, *mut u8) {
     let mut tries = 0;
     loop {
-        let (fifo, kernels) =
-            Fifo::<Msg>::create(SLOTS).unwrap_or_else(|e| die(format_args!("fifo_create: {e}")));
+        let (fifo, kernels) = match Fifo::<Msg>::create(SLOTS) {
+            Ok(ends) => ends,
+            // The very first gateway call: this is where a boot without the
+            // gateway shows, not at `ECLIPSE_MOUNT_HELP` below.
+            Err(Status::NO_GATEWAY) => no_gateway(),
+            Err(e) => die(format_args!("fifo_create: {e}")),
+        };
         // A window of a try that is refused stays mapped, and is never
         // touched: a megabyte of addresses, not of memory.
         let (base, kernels_window) = zx::shared_memory(SLOTS * SLOT_LEN).unwrap_or_else(|e| die(e));
@@ -220,7 +245,7 @@ fn register() -> (Fifo<Msg>, *mut u8) {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            Err(Status::NO_GATEWAY) => die("this kernel does not ask a process for mounts"),
+            Err(Status::NO_GATEWAY) => no_gateway(),
             Err(Status::ACCESS_DENIED) => die("mounting needs root"),
             Err(Status::ALREADY_BOUND) => die("there is a mount helper already"),
             Err(e) => die(format_args!("eclipse_mount_help: {e}")),
