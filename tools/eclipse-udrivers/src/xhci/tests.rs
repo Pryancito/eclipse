@@ -241,3 +241,43 @@ fn the_firmware_smis_go_off_and_the_reserved_bits_stay() {
     // What the earlier version wrote for the same register.
     assert_ne!(smis_off(from_bios), from_bios & 0xffff_0000 & !(0x7 << 13));
 }
+
+#[test]
+fn a_port_with_a_device_not_driven_leaves_the_hub_running() {
+    // Port 1 a webcam, port 2 never resets, port 3 the keyboard: the
+    // keyboard is driven, the other two only told.
+    let mut skipped = Vec::new();
+    let added = walk_hub_ports(
+        3,
+        |p| match p {
+            1 => Err(PortError::Port("no HID or disk interface".into())),
+            2 => Err(PortError::Port("the hub never reset the port".into())),
+            _ => Ok(Changes {
+                added: vec![7],
+                gone: Vec::new(),
+            }),
+        },
+        |p, _| skipped.push(p),
+    );
+    assert_eq!(added, Ok(vec![7]));
+    assert_eq!(skipped, [1, 2]);
+}
+
+#[test]
+fn a_hub_that_stops_answering_ends_the_walk() {
+    let mut looked = Vec::new();
+    let r = walk_hub_ports(
+        4,
+        |p| {
+            looked.push(p);
+            if p == 2 {
+                Err(PortError::Hub("no answer to a control transfer".into()))
+            } else {
+                Ok(Changes::default())
+            }
+        },
+        |_, _| {},
+    );
+    assert!(r.is_err());
+    assert_eq!(looked, [1, 2]);
+}

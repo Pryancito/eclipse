@@ -776,6 +776,35 @@ pub struct Changes {
     pub gone: Vec<usize>,
 }
 
+/// Why a hub's port was not looked at to the end: a request to the hub
+/// itself failed, or what is on the port could not be driven.
+#[derive(Debug, PartialEq, Eq)]
+enum PortError {
+    Hub(String),
+    Port(String),
+}
+
+/// The HIDs on ports `1..=ports` of a hub just started, each looked at by
+/// `look`. What one port has (a device this driver does not drive, one that
+/// never answers) is that port's business, told to `skip`: the keyboard on
+/// the next one is driven all the same. Only the hub itself failing a
+/// request ends the walk.
+fn walk_hub_ports(
+    ports: u8,
+    mut look: impl FnMut(u8) -> Result<Changes, PortError>,
+    mut skip: impl FnMut(u8, &str),
+) -> Result<Vec<usize>, String> {
+    let mut added = Vec::new();
+    for p in 1..=ports {
+        match look(p) {
+            Ok(c) => added.extend(c.added),
+            Err(PortError::Port(e)) => skip(p, &e),
+            Err(PortError::Hub(e)) => return Err(e),
+        }
+    }
+    Ok(added)
+}
+
 /// A hub being driven.
 struct Hub {
     slot: u8,
@@ -2155,16 +2184,17 @@ impl Xhci {
             self.hub_request(dev, REQ_SET_FEATURE, HUB_PORT_POWER, p)?;
         }
         std::thread::sleep(power_good);
-        let mut added = Vec::new();
-        for p in 1..=ports {
-            added.extend(self.hub_port(h, p)?.added);
-        }
-        Ok(added)
+        walk_hub_ports(
+            ports,
+            |p| self.hub_port(h, p),
+            |p, e| println!("udrv-xhci: \"{name}\" port {p}: {e}"),
+        )
     }
 
     /// Port `p` of hub `h` may have changed: what is on it now is
     /// enumerated, what left it is forgotten.
-    fn hub_port(&mut self, h: usize, p: u8) -> Result<Changes, String> {
+    fn hub_port(&mut self, h: usize, p: u8) -> Result<Changes, PortError> {
+        use PortError::{Hub, Port};
         let mut out = Changes::default();
         let Some((hub_slot, super_speed)) = self
             .hubs
@@ -2174,10 +2204,11 @@ impl Xhci {
         else {
             return Ok(out);
         };
-        let dev = self.device(hub_slot).ok_or("the hub is gone")?;
-        let (status, change) = self.hub_port_status(dev, p)?;
+        let dev = self.device(hub_slot).ok_or(Hub("the hub is gone".into()))?;
+        let (status, change) = self.hub_port_status(dev, p).map_err(Hub)?;
         for f in hub_change_features(change, super_speed) {
-            self.hub_request(dev, REQ_CLEAR_FEATURE, f, p)?;
+            self.hub_request(dev, REQ_CLEAR_FEATURE, f, p)
+                .map_err(Hub)?;
         }
         let child = self
             .devices
@@ -2198,20 +2229,22 @@ impl Xhci {
         let (root, route, tier, speed, tt) = (d.port, d.route, d.tier, d.speed, d.tt);
         let path = format!("{}.{p}", d.path);
         let Some(child_route) = child_route(route, tier, p) else {
-            return Err(format!("{path}: too many hubs deep"));
+            return Err(Port(format!("{path}: too many hubs deep")));
         };
-        self.hub_request(dev, REQ_SET_FEATURE, HUB_PORT_RESET, p)?;
+        self.hub_request(dev, REQ_SET_FEATURE, HUB_PORT_RESET, p)
+            .map_err(Hub)?;
         let start = now_ns();
         let status = loop {
-            let (status, change) = self.hub_port_status(dev, p)?;
+            let (status, change) = self.hub_port_status(dev, p).map_err(Hub)?;
             if change & HUB_CHANGE_RESET != 0 {
                 for f in hub_change_features(change & !HUB_CHANGE_CONNECTION, super_speed) {
-                    self.hub_request(dev, REQ_CLEAR_FEATURE, f, p)?;
+                    self.hub_request(dev, REQ_CLEAR_FEATURE, f, p)
+                        .map_err(Hub)?;
                 }
                 break status;
             }
             if now_ns() - start > DEADLINE_NS {
-                return Err(format!("{path}: the hub never reset the port"));
+                return Err(Port(format!("{path}: the hub never reset the port")));
             }
             std::thread::sleep(Duration::from_millis(10));
         };
@@ -2223,15 +2256,17 @@ impl Xhci {
         } else {
             tt
         };
-        out.added = self.add_device(
-            root,
-            path,
-            child_route,
-            tier + 1,
-            Some((hub_slot, p)),
-            child_tt,
-            child_speed,
-        )?;
+        out.added = self
+            .add_device(
+                root,
+                path,
+                child_route,
+                tier + 1,
+                Some((hub_slot, p)),
+                child_tt,
+                child_speed,
+            )
+            .map_err(Port)?;
         Ok(out)
     }
 
@@ -2247,7 +2282,9 @@ impl Xhci {
                     out.added.extend(c.added);
                     out.gone.extend(c.gone);
                 }
-                Err(e) => println!("udrv-xhci: hub port {p}: {e}"),
+                Err(PortError::Hub(e) | PortError::Port(e)) => {
+                    println!("udrv-xhci: hub port {p}: {e}")
+                }
             }
         }
         out
