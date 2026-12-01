@@ -49,7 +49,13 @@ pub fn subtract_range(
             continue;
         }
         let left = r.start..align_down(cut.start).max(r.start);
-        let right = align_up(cut.end).min(r.end)..r.end;
+        // Round the cut's end up only when it ends inside the region: a cut
+        // running to the top of the address space would overflow `align_up`.
+        let right = if cut.end < r.end {
+            align_up(cut.end).min(r.end)..r.end
+        } else {
+            r.end..r.end
+        };
         for piece in [left, right] {
             if piece.start < piece.end {
                 out.push(piece);
@@ -68,6 +74,12 @@ mod subtract_tests {
     fn a_cut_inside_a_region_splits_it_on_page_bounds() {
         let r = subtract_range(vec![0x8000_0000..0x9000_0000], &(0x8100_0800..0x8200_0001));
         assert_eq!(r, vec![0x8000_0000..0x8100_0000, 0x8200_1000..0x9000_0000]);
+    }
+
+    #[test]
+    fn a_cut_to_the_top_of_the_address_space_leaves_only_the_left_piece() {
+        let r = subtract_range(vec![0x8000_0000..0x9000_0000], &(0x8800_0000..usize::MAX));
+        assert_eq!(r, vec![0x8000_0000..0x8800_0000]);
     }
 
     #[test]

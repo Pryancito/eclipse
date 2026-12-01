@@ -652,10 +652,15 @@ impl Devicetree {
             .prop_u32("#size-cells")
             .or_else(|_| self.0.root.prop_u32("#size-cells"))
             .unwrap_or(1);
-        let tuple = (a + s) as usize;
-        if tuple == 0 {
-            return regions;
-        }
+        // Cell counts come from the firmware: an absurd one must not overflow
+        // the tuple width or slice past an entry.
+        let tuple = match a.checked_add(s) {
+            Some(t) if t != 0 && a <= 4 && s <= 4 => t as usize,
+            _ => {
+                warn!("device-tree: /reserved-memory has #address-cells {a}, #size-cells {s}; ignored");
+                return regions;
+            }
+        };
         for child in &node.children {
             if child
                 .prop_str("status")
@@ -1747,6 +1752,20 @@ mod tests {
         );
         let bare = Devicetree::from_root(node("", Vec::new(), Vec::new()));
         assert!(bare.reserved_regions().is_empty());
+    }
+
+    #[test]
+    fn absurd_reserved_memory_cell_counts_are_ignored_not_a_panic() {
+        let resv = node(
+            "reserved-memory",
+            vec![
+                prop("#address-cells", cells(&[0xffff_ffff])),
+                prop("#size-cells", cells(&[2])),
+            ],
+            vec![leaf("fw@0", vec![prop("reg", cells(&[0x4000_0000]))])],
+        );
+        let root = node("", Vec::new(), vec![resv]);
+        assert!(Devicetree::from_root(root).reserved_regions().is_empty());
     }
 
     // ---- `/chosen` and `/cpus` --------------------------------------------
