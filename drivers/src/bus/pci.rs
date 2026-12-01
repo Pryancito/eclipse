@@ -80,8 +80,6 @@ pub(crate) unsafe fn read_bar_addr<T: PortOps>(
 /// `!mask + 1` on the combined value then yields nonsense in the top 32 bits
 /// rather than the size. Returns 0 for an unimplemented BAR, whose mask is
 /// all zeros.
-#[cfg(target_arch = "x86_64")]
-#[allow(dead_code)]
 fn size_from_mask(mask: u64) -> u64 {
     mask.isolate_lowest_one()
 }
@@ -90,8 +88,6 @@ fn size_from_mask(mask: u64) -> u64 {
 /// Handles both 32-bit and 64-bit memory BARs.
 /// Temporarily disables Memory/IO decoding (per PCI spec) to avoid bus errors.
 /// Returns 0 if the BAR is not implemented or the size cannot be determined.
-#[cfg(target_arch = "x86_64")]
-#[allow(dead_code)]
 pub(crate) unsafe fn probe_bar_size<T: PortOps>(
     ops: &T,
     am: CSpaceAccessMethod,
@@ -657,17 +653,16 @@ fn reserve_by_id(dev: &PCIDevice, mapper: &Option<Arc<dyn IoMapper>>, irq: Optio
     if !crate::user::pci_id_wanted(pci_id) {
         return false;
     }
-    let (addr, len) = dev
+    let place = place_of(dev);
+    // The first memory BAR, at the length the scan found for it (the `pci`
+    // crate's own is 2 short, and 4 GiB at most).
+    let (addr, len) = place
         .bars
         .iter()
-        .find_map(|bar| match bar {
-            Some(BAR::Memory(addr, len, _, _)) if *addr != 0 => {
-                Some((*addr as usize, *len as usize))
-            }
-            _ => None,
-        })
+        .copied()
+        .find(|&(addr, _)| addr != 0)
         .unwrap_or((0, 0));
-    crate::user::reserve_pci_by_id(pci_id, Some(place_of(dev)), addr != 0, addr, len, || {
+    crate::user::reserve_pci_by_id(pci_id, Some(place), addr != 0, addr, len, || {
         crate::user::Wiring {
             irq: crate::pci_disks::vector(irq),
             vaddr: mapper.as_ref().and_then(|m| m.query_or_map(addr, len)),
@@ -675,7 +670,6 @@ fn reserve_by_id(dev: &PCIDevice, mapper: &Option<Arc<dyn IoMapper>>, irq: Optio
     })
 }
 
-/// `dev`'s place on the bus and its memory BARs, as a claim hands them on.
 /// The length of a memory BAR the `pci` crate decoded. It computes
 /// `!(mask + 1)` where the size is `!mask + 1`, so it comes out 2 short (a
 /// 16 MiB BAR reads 0xfffffe); a BAR's size is a power of two, and the
@@ -690,11 +684,57 @@ fn bar_len(decoded: u32) -> usize {
     }
 }
 
+/// `dev`'s place on the bus and its memory BARs, as a claim hands them on.
+///
+/// What the boot's scan (or the hot plug that brought the function) recorded
+/// when there is a record of this function: the lengths are found once,
+/// before any driver runs, and never again under one. Otherwise they are
+/// found now ([`place_with`]), which is only ever before the function's
+/// driver has it: the scan itself, and a hot plug's bring-up.
 fn place_of(dev: &PCIDevice) -> crate::user::PciPlace {
+    let id = (dev.id.vendor_id as u32) << 16 | dev.id.device_id as u32;
+    if let Some(place) = crate::user::pci_function_at(dev.loc.bus, dev.loc.device, dev.loc.function)
+    {
+        if place.id == id {
+            return place;
+        }
+    }
+    // SAFETY: the configuration space of a function the scan just found,
+    // which no driver has yet.
+    unsafe { place_with(&PortOpsImpl, PCI_ACCESS, dev) }
+}
+
+/// [`place_of`] through any configuration space, sizing the 64-bit BARs.
+///
+/// The `pci` crate keeps a BAR's length in a `u32` and sizes only its low
+/// half, so a 64-bit BAR of 4 GiB or more -- a GPU's VRAM aperture with
+/// Resizable BAR, 8 or 16 GiB, or a data-center card's 32 GiB -- came out
+/// as exactly 4 GiB, which `OP_BAR`, `OP_BAR_LEN` and the claim's pin
+/// checks then handed on. A 64-bit BAR is sized here over both halves,
+/// with decoding off ([`probe_bar_size`]); a 32-bit one keeps the crate's
+/// length, rounded to the power of two it came 2 short of ([`bar_len`]).
+///
+/// SAFETY: `ops` must reach `dev`'s configuration space through `am`, and no
+/// driver may be using its BARs.
+pub(crate) unsafe fn place_with<T: PortOps>(
+    ops: &T,
+    am: CSpaceAccessMethod,
+    dev: &PCIDevice,
+) -> crate::user::PciPlace {
     let mut bars = [(0, 0); 6];
-    for (slot, bar) in bars.iter_mut().zip(dev.bars.iter()) {
-        if let Some(BAR::Memory(addr, len, _, _)) = bar {
-            *slot = (*addr as usize, bar_len(*len));
+    for (i, (slot, bar)) in bars.iter_mut().zip(dev.bars.iter()).enumerate() {
+        if let Some(BAR::Memory(addr, len, _, kind)) = bar {
+            let len = match kind {
+                Type::Bits64 => {
+                    let reg = BAR0 + 4 * i as u16;
+                    match unsafe { probe_bar_size(ops, am, dev.loc, reg) } {
+                        0 => bar_len(*len),
+                        size => size as usize,
+                    }
+                }
+                Type::Bits32 => bar_len(*len),
+            };
+            *slot = (*addr as usize, len);
         }
     }
     crate::user::PciPlace {
@@ -1524,6 +1564,31 @@ mod config_space_tests {
             0xf000_0000,
             "a BAR holds a base address, and the low bits of one are type flags"
         );
+    }
+
+    /// What a claim is told of each BAR's length ([`place_with`]).
+    #[test]
+    fn a_64_bit_bar_of_4_gib_or_more_keeps_its_length() {
+        let c = FakeConfig::new();
+        c.preset(0x00, 0x2489_10de);
+        c.preset(0x08, 0x0300_00a1);
+        c.preset(0x04, 0x0010_0007);
+        // BAR0 16 MiB of registers, BAR1 a 16 GiB VRAM aperture (Resizable
+        // BAR), BAR3 32 MiB, both 64-bit prefetchable.
+        c.bar(0x10, 0xf600_0000, 16 << 20, 0x0);
+        c.bar(0x14, 0x40_0000_0000, 16 << 30, 0xc);
+        c.bar(0x1c, 0x60_0000_0000, 32 << 20, 0xc);
+        let dev = unsafe { probe_function(&c, LOC, IO) }.unwrap();
+        let p = unsafe { place_with(&c, IO, &dev) };
+        assert_eq!(p.bars[0], (0xf600_0000, 16 << 20));
+        assert_eq!(p.bars[1], (0x40_0000_0000, 16 << 30));
+        assert_eq!(p.bars[2], (0, 0), "the upper half of BAR 1");
+        assert_eq!(p.bars[3], (0x60_0000_0000, 32 << 20));
+        // Sized with decoding off, and the BARs and command are as they were.
+        assert_eq!(c.decoding_while_probing(), 0);
+        assert_eq!(c.raw(0x14), 0x0000_000c);
+        assert_eq!(c.raw(0x18), 0x40);
+        assert_eq!(c.raw(0x04) & 0xffff, 0x0007);
     }
 }
 
