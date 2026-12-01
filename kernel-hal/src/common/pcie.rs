@@ -27,7 +27,14 @@ use core::convert::TryInto;
 use crate::PhysAddr;
 
 /// One ECAM window of the MCFG table: configuration space of `start_bus`
-/// to `end_bus` of `segment`, 4 KiB per function, at `base`.
+/// to `end_bus` of `segment`, 4 KiB per function.
+///
+/// `base` is where bus **0** of the segment would be, whatever `start_bus`
+/// is: the PCI Firmware Specification (3.x, MCFG table, "Base Address")
+/// gives the ECAM base of the segment, and a window starting at bus N has
+/// its first page N MiB above it. Linux reads it the same way
+/// (`PCI_MMCFG_BUS_OFFSET(bus)` added to `cfg->address` for the absolute
+/// bus number, the start bus only bounding the range).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ecam {
     pub base: PhysAddr,
@@ -48,8 +55,8 @@ impl Ecam {
         {
             return None;
         }
-        let at =
-            ((bus - self.start_bus) as usize) << 20 | (dev as usize) << 15 | (func as usize) << 12;
+        // Relative to bus 0, not to `start_bus`: see the type's doc.
+        let at = (bus as usize) << 20 | (dev as usize) << 15 | (func as usize) << 12;
         Some(self.base + at)
     }
 }
@@ -305,5 +312,22 @@ mod tests {
         assert_eq!(window_for(&w, 0, 5), Some(&w[0]));
         t[0] = b'X';
         assert!(parse_mcfg(&t).is_none());
+    }
+
+    #[test]
+    fn a_window_that_starts_past_bus_0_is_still_based_at_bus_0() {
+        // The second root of a two-socket machine: segment 0, buses 0x80 to
+        // 0xff, its base where bus 0 would be.
+        let w = Ecam {
+            base: 0xe000_0000,
+            segment: 0,
+            start_bus: 0x80,
+            end_bus: 0xff,
+        };
+        assert_eq!(
+            w.function(0, 0x81, 2, 1),
+            Some(0xe000_0000 + (0x81 << 20) + (2 << 15) + (1 << 12))
+        );
+        assert_eq!(w.function(0, 0x7f, 0, 0), None, "below its first bus");
     }
 }
