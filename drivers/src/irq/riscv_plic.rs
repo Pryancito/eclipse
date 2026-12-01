@@ -45,10 +45,19 @@ struct PlicUnlocked {
     enabled: [u32; 1024 / 32],
     /// Sources asked to reach every hart (`route_to_every_cpu`).
     everywhere: [u32; 1024 / 32],
-    /// The harts that have been through `init_hart`, by hart id: what a source
-    /// may be routed to. Harts past 63 are not routed to.
+    /// The raw hart id of each hart that has been through `init_hart`, by
+    /// *slot*: slot 0 is the first to come up (the boot hart), slot 1 the
+    /// next, and so on. Routing sets are masks of slots, not of hart ids:
+    /// RISC-V hart ids may be sparse (`kernel-hal`'s `cpu.rs` maps them to
+    /// dense ids for the same reason), and a mask of raw ids could not name a
+    /// hart past 63 at all -- a boot hart numbered 64 was never routed to,
+    /// and every source fell back to hart 0's context.
+    harts: [u8; 64],
+    /// How many slots of `harts` are filled.
+    nharts: usize,
+    /// The slots that are online: what a source may be routed to.
     online: u64,
-    /// The first hart to come up, which `irq_routing=boot` sends everything to.
+    /// The boot hart's slot bit, which `irq_routing=boot` sends everything to.
     boot: u64,
     /// `irq_routing=`, as it was when the controller was built.
     policy: IrqRouting,
@@ -90,21 +99,6 @@ impl PlicUnlocked {
         }
         set_bit(&mut self.enabled, irq_num, enable);
         self.apply_route(irq_num);
-        if enable {
-            // Have the PLIC look again at what is pending. QEMU's (8.2,
-            // `hw/intc/sifive_plic.c`) re-evaluates on a write to a
-            // priority, a threshold or a claim register, but not on one to
-            // an enable: a level source that went up while it was masked
-            // then stays pending, enabled and undelivered until something
-            // else happens to touch the PLIC. A driver that masks its line
-            // in the handler and unmasks it when it next waits -- the
-            // userspace driver's interrupt, `udriver=` -- hung on exactly
-            // that, the request done and nobody told. Writing the priority
-            // back as it is changes nothing on hardware, which evaluates
-            // continuously.
-            let priority = self.priority_base.add(irq_num);
-            priority.write(priority.read());
-        }
     }
 
     /// The harts `irq_num` should be enabled on now.
@@ -128,25 +122,51 @@ impl PlicUnlocked {
             0
         };
         let mask = 1 << (irq_num % 32);
-        // The harts the route may name, and every hart that could still hold
-        // the bit from before: all online ones.
-        let mut harts = self.online | want;
-        while harts != 0 {
-            let hart = harts.trailing_zeros() as usize;
-            harts &= harts - 1;
-            let mmio = self
-                .enable_base
-                .add(PLIC_ENABLE_HART_OFFSET * hart + irq_num / 32);
+        let mut newly_enabled = false;
+        // Every online slot: the ones the route names, and every one that
+        // could still hold the bit from before.
+        let mut slots = self.online;
+        while slots != 0 {
+            let slot = slots.trailing_zeros() as usize;
+            slots &= slots - 1;
+            let mmio = self.enable_word(self.harts[slot] as usize, irq_num);
             let old = mmio.read();
-            let new = if want & (1 << hart) != 0 {
+            let new = if want & (1 << slot) != 0 {
                 old | mask
             } else {
                 old & !mask
             };
             if new != old {
                 mmio.write(new);
+                newly_enabled |= new & mask != 0;
             }
         }
+        if newly_enabled {
+            // Have the PLIC look again at what is pending. QEMU's (8.2,
+            // `hw/intc/sifive_plic.c`) re-evaluates on a write to a
+            // priority, a threshold or a claim register, but not on one to
+            // an enable: a level source that went up while it was masked --
+            // or while it was routed to another hart -- then stays pending,
+            // enabled and undelivered until something else happens to touch
+            // the PLIC. A driver that masks its line in the handler and
+            // unmasks it when it next waits -- the userspace driver's
+            // interrupt, `udriver=` -- hung on exactly that, the request
+            // done and nobody told. Here, after *every* route change and not
+            // only an unmask, so a source a joining hart or the console's
+            // route moves onto a new hart is not left sitting either.
+            // Writing the priority back as it is changes nothing on
+            // hardware, which evaluates continuously.
+            let priority = self.priority_base.add(irq_num);
+            priority.write(priority.read());
+            #[cfg(all(test, not(any(target_arch = "riscv32", target_arch = "riscv64"))))]
+            test_hooks::REEVALUATED.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// The enable word holding `irq_num`'s bit in `hart`'s context.
+    fn enable_word(&mut self, hart: usize, irq_num: usize) -> &mut Mmio<u32> {
+        self.enable_base
+            .add(PLIC_ENABLE_HART_OFFSET * hart + irq_num / 32)
     }
 
     /// Ask the PLIC what type of interrupt is occurred on the current hart.
@@ -173,11 +193,45 @@ impl PlicUnlocked {
     /// The completion goes to a fixed address -- the hart's own claim register --
     /// so any value is safe to write, and a source the PLIC claimed has to be
     /// completed whatever its number, or the PLIC never stops offering it.
+    ///
+    /// And it has to be completed with the source *enabled* in this hart's
+    /// context: the PLIC spec has a completion for a source that is not
+    /// enabled for the target silently ignored, which leaves its gateway
+    /// waiting for a completion that never comes and the device never
+    /// interrupts again. The handler runs with the lock released, so by now
+    /// the source may well be off here: the handler masked its own line (the
+    /// storm limiter does), another hart masked it, or a hart joining moved
+    /// its `spread` route elsewhere. So the bit is turned on for the
+    /// completion and put back right after, under the lock, so no route
+    /// change can land in between. (QEMU 8.2 does not check, which is why
+    /// this never showed there.)
     fn eoi(&mut self, irq_num: usize) {
         let hart_id = cpu_id() as usize;
+        let in_range = IRQ_RANGE.contains(&irq_num);
+        let mask = 1u32 << (irq_num % 32);
+        let restore = if in_range {
+            let word = self.enable_word(hart_id, irq_num);
+            let old = word.read();
+            if old & mask == 0 {
+                word.write(old | mask);
+                Some(old)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        #[cfg(all(test, not(any(target_arch = "riscv32", target_arch = "riscv64"))))]
+        if in_range {
+            let on = self.enable_word(hart_id, irq_num).read() & mask != 0;
+            test_hooks::COMPLETED_ENABLED.store(on, Ordering::SeqCst);
+        }
         self.context_base
             .add(PLIC_CONTEXT_CLAIM + PLIC_CONTEXT_CLAIM_HART_OFFSET * hart_id)
             .write(irq_num as _);
+        if let Some(old) = restore {
+            self.enable_word(hart_id, irq_num).write(old);
+        }
     }
 
     /// Set the priority for the irq_num. See [`toggle`](Self::toggle) on the
@@ -206,10 +260,19 @@ impl PlicUnlocked {
 
     fn init_hart(&mut self) {
         self.set_threshold(1);
-        let hart = cpu_id() as u32;
-        let Some(bit) = 1u64.checked_shl(hart) else {
-            return;
+        let hart = cpu_id();
+        let slot = match self.harts[..self.nharts].iter().position(|&h| h == hart) {
+            Some(slot) => slot,
+            None if self.nharts < self.harts.len() => {
+                self.harts[self.nharts] = hart;
+                self.nharts += 1;
+                self.nharts - 1
+            }
+            // More harts than a routing set can name: this one takes no
+            // shared interrupts, which is still a working machine.
+            None => return,
         };
+        let bit = 1u64 << slot;
         if self.boot == 0 {
             self.boot = bit;
         }
@@ -233,6 +296,8 @@ impl Plic {
             manager: IrqManager::new(IRQ_RANGE),
             enabled: [0; 1024 / 32],
             everywhere: [0; 1024 / 32],
+            harts: [0; 64],
+            nharts: 0,
             online: 0,
             boot: 0,
             policy: routing::routing(),
@@ -398,6 +463,18 @@ fn cpu_id() -> u8 {
 
 #[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
 static HOST_HART: AtomicU8 = AtomicU8::new(0);
+
+/// What the host tests cannot see in a memory fake: the moment of a
+/// completion, and a write of a register with the value it already holds.
+#[cfg(all(test, not(any(target_arch = "riscv32", target_arch = "riscv64"))))]
+mod test_hooks {
+    use core::sync::atomic::{AtomicBool, AtomicUsize};
+    /// Whether the source's enable bit was set in the completing hart's
+    /// context when the last completion was written.
+    pub static COMPLETED_ENABLED: AtomicBool = AtomicBool::new(false);
+    /// Pending re-evaluations forced after a route change.
+    pub static REEVALUATED: AtomicUsize = AtomicUsize::new(0);
+}
 
 /// The PLIC had no tests, because it is `cfg`-ed to riscv and nothing that runs
 /// tests builds it (see `irq/mod.rs`). What that hid is the two kinds of thing a
@@ -894,5 +971,129 @@ mod plic_tests {
         plic.route_to_every_cpu(10);
         plic.unmask(10).unwrap();
         assert_eq!(enabled_on(&fake, 10, 4), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_source_masked_while_its_handler_ran_is_still_completed_with_it_enabled() {
+        // The PLIC ignores a completion for a source not enabled in the
+        // completing context, and the gateway then never forwards that source
+        // again. The handler runs with the lock released and may mask its
+        // own line; the completion must still count.
+        let hart = OnHart::new(0);
+        let mut fake = Fake::new();
+        let plic = Arc::new(routed(&fake, &hart, IrqRouting::Spread, 1));
+        let back = Arc::downgrade(&plic);
+        plic.register_handler(
+            44,
+            Arc::new(move || {
+                back.upgrade().unwrap().mask(44).unwrap();
+            }),
+        )
+        .unwrap();
+        plic.unmask(44).unwrap();
+        fake.offer(0, 44);
+        test_hooks::COMPLETED_ENABLED.store(false, Ordering::SeqCst);
+        plic.handle_irq(0);
+        assert!(
+            test_hooks::COMPLETED_ENABLED.load(Ordering::SeqCst),
+            "completed in a context where the source was disabled"
+        );
+        assert_eq!(fake.claim(0), 44, "and completed");
+        assert_eq!(
+            enabled_on(&fake, 44, 1),
+            [] as [u8; 0],
+            "and the mask the handler asked for is back in place"
+        );
+    }
+
+    #[test]
+    fn a_source_routed_away_is_completed_on_the_hart_that_claimed_it() {
+        // The other way to lose the bit: a hart joins while the handler runs
+        // and `spread` moves the source to it.
+        let hart = OnHart::new(0);
+        let mut fake = Fake::new();
+        let plic = Arc::new(routed(&fake, &hart, IrqRouting::Spread, 1));
+        let back = Arc::downgrade(&plic);
+        let h = Arc::new(AtomicUsize::new(0));
+        let seen = h.clone();
+        plic.register_handler(
+            41,
+            Arc::new(move || {
+                if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                    // Hart 1 comes up (its init runs on hart 1).
+                    HOST_HART.store(1, Ordering::Relaxed);
+                    back.upgrade().unwrap().init_hart();
+                    HOST_HART.store(0, Ordering::Relaxed);
+                }
+            }),
+        )
+        .unwrap();
+        plic.unmask(41).unwrap();
+        fake.offer(0, 41);
+        test_hooks::COMPLETED_ENABLED.store(false, Ordering::SeqCst);
+        plic.handle_irq(0);
+        assert!(test_hooks::COMPLETED_ENABLED.load(Ordering::SeqCst));
+        assert_eq!(
+            enabled_on(&fake, 41, 2),
+            [1],
+            "41 % 2: the route stays moved"
+        );
+    }
+
+    #[test]
+    fn a_sparse_hart_id_past_63_still_gets_the_interrupts() {
+        // Routing sets are dense slots, not raw hart ids: a boot hart
+        // numbered 100 used to be left out of every set, and everything fell
+        // back to hart 0's context, which no hart was reading.
+        let hart = OnHart::new(100);
+        let fake = Fake::new();
+        let plic = fake.plic();
+        plic.inner.lock().policy = IrqRouting::Boot;
+        plic.unmask(41).unwrap();
+        assert_eq!(
+            fake.enables(100, 41) & (1 << 9),
+            1 << 9,
+            "hart 100's context"
+        );
+        assert_eq!(fake.enables(0, 41), 0, "not hart 0's");
+        // And a second, also sparse, hart under spread.
+        plic.inner.lock().policy = IrqRouting::Spread;
+        hart.now(130);
+        plic.init_hart();
+        hart.now(100);
+        plic.unmask(40).unwrap();
+        plic.unmask(41).unwrap();
+        assert_eq!(
+            fake.enables(100, 40) & (1 << 8),
+            1 << 8,
+            "slot 0 is hart 100"
+        );
+        assert_eq!(
+            fake.enables(130, 41) & (1 << 9),
+            1 << 9,
+            "slot 1 is hart 130"
+        );
+        assert_eq!(fake.enables(100, 41) & (1 << 9), 0);
+    }
+
+    #[test]
+    fn moving_a_source_to_a_new_hart_has_the_plic_look_again() {
+        // QEMU does not re-evaluate pending sources on an enable write, so a
+        // pending source moved onto a joining hart sat undelivered.
+        let hart = OnHart::new(0);
+        let fake = Fake::new();
+        let plic = routed(&fake, &hart, IrqRouting::Spread, 1);
+        plic.unmask(41).unwrap();
+        let before = test_hooks::REEVALUATED.load(Ordering::SeqCst);
+        hart.now(1);
+        plic.init_hart();
+        assert!(
+            test_hooks::REEVALUATED.load(Ordering::SeqCst) > before,
+            "the route moved and nothing told the PLIC"
+        );
+        hart.now(0);
+        let before = test_hooks::REEVALUATED.load(Ordering::SeqCst);
+        plic.route_to_every_cpu(41);
+        assert!(test_hooks::REEVALUATED.load(Ordering::SeqCst) > before);
     }
 }
