@@ -640,7 +640,7 @@ fn an_exec_with_more_acquires_than_the_ring_holds_waits_for_the_rest_on_the_cpu_
         sig_ptr: 0,
         push_ptr: big.as_ptr() as u64,
     };
-    assert_eq!(gpu.exec_fast(1, A, &r, &big, &[]), Err(nv::EINVAL));
+    assert_eq!(gpu.exec_fast(1, A, &r, &big, &[], &[]), Err(nv::EINVAL));
     drop(tick);
     assert!(!nv::ctx_is_wedged(1));
     assert_eq!(userd(&c), (1, 2), "nothing was written over the ring");
@@ -649,6 +649,73 @@ fn an_exec_with_more_acquires_than_the_ring_holds_waits_for_the_rest_on_the_cpu_
         assert!(syncobj::destroy(s));
     }
     assert!(syncobj::destroy(out));
+    gpu.nouveau_release_process(A);
+    assert_eq!(FAKE_RM.lock().bad, 0);
+}
+
+/// EXEC reads its struct and its three arrays once, by value: nothing in
+/// them has to be aligned (they were references into the caller's memory,
+/// and a reference has to be), and the direct submission attaches its
+/// fence to the sig list the arm copied and checked, not to whatever
+/// `sig_ptr` says when it gets there.
+#[test]
+fn exec_reads_its_struct_and_arrays_once_by_value() {
+    let _g = LOCK.lock();
+    let _live = LiveBytes::hold();
+    let gpu = gpu_rm_fast();
+    let ch = client_with_pushbuf(&gpu, A);
+    with_uvmm(&gpu, A);
+    let out = syncobj::create(false);
+    let size = core::mem::size_of::<nv::DrmNouveauExec>();
+    let (push_len, sync_len) = (16usize, 16usize);
+    // One byte off every alignment the structs have.
+    let mut bytes = alloc::vec![0u8; 1 + size + push_len + sync_len];
+    let base = bytes.as_mut_ptr() as usize + 1;
+    let (arg, push_at, sig_at) = (base, base + size, base + size + push_len);
+    let r = nv::DrmNouveauExec {
+        channel: ch,
+        push_count: 1,
+        wait_count: 0,
+        sig_count: 1,
+        wait_ptr: 0,
+        sig_ptr: sig_at as u64,
+        push_ptr: push_at as u64,
+    };
+    // SAFETY: each store is inside `bytes`, unaligned as the reads are.
+    unsafe {
+        core::ptr::write_unaligned(arg as *mut nv::DrmNouveauExec, r);
+        core::ptr::write_unaligned(push_at as *mut nv::DrmNouveauExecPush, push(PUSH_VA, 16));
+        core::ptr::write_unaligned(sig_at as *mut nv::DrmNouveauSync, sync(out));
+    }
+    assert_eq!(
+        gpu.nouveau_ioctl(wr::<nv::DrmNouveauExec>(nv::NR_EXEC), arg, A),
+        Ok(0)
+    );
+    assert_eq!(
+        syncobj::query(out),
+        Some(0),
+        "the fence is attached, pending"
+    );
+    // `exec_fast` signals the list it is handed: a `sig_ptr` that points
+    // anywhere else (here at the kernel half, which nothing may read on a
+    // caller's word) is not looked at again.
+    let out2 = syncobj::create(false);
+    let bogus = nv::DrmNouveauExec {
+        channel: ch,
+        push_count: 1,
+        wait_count: 0,
+        sig_count: 1,
+        wait_ptr: 0,
+        sig_ptr: 0xffff_8000_0000_0000,
+        push_ptr: 0,
+    };
+    assert_eq!(
+        gpu.exec_fast(1, A, &bogus, &[push(PUSH_VA, 16)], &[sync(out2)], &[]),
+        Ok(0)
+    );
+    assert_eq!(syncobj::query(out2), Some(0));
+    assert!(syncobj::destroy(out));
+    assert!(syncobj::destroy(out2));
     gpu.nouveau_release_process(A);
     assert_eq!(FAKE_RM.lock().bad, 0);
 }

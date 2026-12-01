@@ -6031,8 +6031,10 @@ impl DrmScheme for NvidiaGpu {
 
     fn exec_cpu_waits(&self, arg: usize, owner_pid: u64) -> Option<(Vec<u32>, Vec<u64>)> {
         use super::nouveau_uapi as nv;
-        // SAFETY: the caller checked `EXEC_REQUEST_BYTES` readable.
-        let req = unsafe { &*(arg as *const nv::DrmNouveauExec) };
+        // SAFETY: the caller checked `EXEC_REQUEST_BYTES` readable. One read,
+        // as the EXEC arm makes (`read_arg`).
+        let req_copy: nv::DrmNouveauExec = unsafe { read_arg(arg) };
+        let req = &req_copy;
         // The refusals the arm makes before it waits, in its order, made
         // quietly: the arm says why when it refuses, and this must not wait
         // for a request it is about to refuse.
@@ -6049,17 +6051,8 @@ impl DrmScheme for NvidiaGpu {
         {
             return None;
         }
-        if !user_slice_ok::<nv::DrmNouveauSync>(req.wait_ptr, req.wait_count) {
-            return None;
-        }
-        // SAFETY: the caller checked the array readable, and its length is
-        // in range.
-        let waits = unsafe {
-            core::slice::from_raw_parts(
-                req.wait_ptr as *const nv::DrmNouveauSync,
-                req.wait_count as usize,
-            )
-        };
+        // Copied in once: the types checked below are the ones waited on.
+        let waits = copy_user_slice::<nv::DrmNouveauSync>(req.wait_ptr, req.wait_count).ok()?;
         if waits.iter().any(|s| {
             let t = s.flags & nv::SYNC_TYPE_MASK;
             t != nv::SYNC_SYNCOBJ && t != nv::SYNC_TIMELINE_SYNCOBJ
@@ -9050,6 +9043,7 @@ impl NvidiaGpu {
         owner_pid: u64,
         req: &super::nouveau_uapi::DrmNouveauExec,
         pushes: &[super::nouveau_uapi::DrmNouveauExecPush],
+        sigs: &[super::nouveau_uapi::DrmNouveauSync],
         acquires: &[(u64, u32)],
     ) -> Result<usize, i32> {
         use super::nouveau_uapi as nv;
@@ -9059,14 +9053,8 @@ impl NvidiaGpu {
                 nv::EXEC_FAST_SUBMITS.fetch_add(1, Ordering::Relaxed);
                 if let Some((fence_va, fence_gpu_va, payload)) = fence {
                     nv::EXEC_FAST_FENCED.fetch_add(1, Ordering::Relaxed);
-                    // `sig_ptr`/`sig_count` were range-checked by the EXEC arm
-                    // before it dispatched here (see `user_slice_ok`).
-                    let sigs = unsafe {
-                        core::slice::from_raw_parts(
-                            req.sig_ptr as *const nv::DrmNouveauSync,
-                            req.sig_count as usize,
-                        )
-                    };
+                    // `sigs` is the EXEC arm's copy of the caller's list,
+                    // the one `nouveau_syncs_ok` checked.
                     for sig in sigs {
                         let timeline = sig.flags & nv::SYNC_TYPE_MASK == nv::SYNC_TIMELINE_SYNCOBJ;
                         let target = if timeline { sig.timeline_value } else { 1 };
@@ -11305,7 +11293,12 @@ impl NvidiaGpu {
                 // `device_instance` is taken, just below. The ladder is then
                 // required only of whoever really ends up on context 0, once
                 // the context is known.
-                let req = unsafe { &*(arg as *const nv::DrmNouveauVmBind) };
+                // One read of the caller's struct: every count and pointer
+                // below is this copy's, so none can change between the
+                // check and the use (`read_arg`).
+                // SAFETY: `_IOC_SIZE` bytes of struct at `arg`.
+                let req_copy: nv::DrmNouveauVmBind = unsafe { read_arg(arg) };
+                let req = &req_copy;
                 // NVK's bind context (`vkQueueBindSparse`) submits every
                 // sparse bind as an ASYNC VM_BIND carrying the semaphores
                 // it waits for and the fence it signals; the ops themselves
@@ -11368,36 +11361,21 @@ impl NvidiaGpu {
                     );
                     return Err(nv::EINVAL);
                 }
-                let ops = if req.op_count > 0 {
-                    unsafe {
-                        core::slice::from_raw_parts(
-                            req.op_ptr as *const nv::DrmNouveauVmBindOp,
-                            req.op_count as usize,
-                        )
-                    }
-                } else {
-                    &[]
-                };
+                // The three lists copied in once, where they were first read:
+                // each op is checked and then applied, each sync's handle
+                // checked as the caller's and then waited for or signaled,
+                // and a walk of the caller's memory at each step let another
+                // of its threads swap an entry in between.
+                let op_buf = copy_user_slice::<nv::DrmNouveauVmBindOp>(req.op_ptr, req.op_count)?;
+                let wait_buf = copy_user_slice::<nv::DrmNouveauSync>(req.wait_ptr, req.wait_count)?;
+                let sig_buf = copy_user_slice::<nv::DrmNouveauSync>(req.sig_ptr, req.sig_count)?;
+                let ops = if req.op_count > 0 { &op_buf[..] } else { &[] };
                 let waits = if req.wait_count > 0 {
-                    unsafe {
-                        core::slice::from_raw_parts(
-                            req.wait_ptr as *const nv::DrmNouveauSync,
-                            req.wait_count as usize,
-                        )
-                    }
+                    &wait_buf[..]
                 } else {
                     &[]
                 };
-                let sigs = if req.sig_count > 0 {
-                    unsafe {
-                        core::slice::from_raw_parts(
-                            req.sig_ptr as *const nv::DrmNouveauSync,
-                            req.sig_count as usize,
-                        )
-                    }
-                } else {
-                    &[]
-                };
+                let sigs = if req.sig_count > 0 { &sig_buf[..] } else { &[] };
                 // Every sig and wait handle must be the CALLER'S and live
                 // BEFORE anything is waited for, bound or signaled (Linux
                 // looks the whole list up in the caller's file,
@@ -11532,7 +11510,12 @@ impl NvidiaGpu {
                     // before the channel is looked up.
                     return Err(nv::ENOSYS);
                 }
-                let req = unsafe { &*(arg as *const nv::DrmNouveauExec) };
+                // One read of the caller's struct: `sig_ptr`, `wait_ptr` and
+                // the counts below are this copy's, so none can change
+                // between the check and the use (`read_arg`).
+                // SAFETY: `_IOC_SIZE` bytes of struct at `arg`.
+                let req_copy: nv::DrmNouveauExec = unsafe { read_arg(arg) };
+                let req = &req_copy;
                 const MAX_EXEC_PUSH: u32 = 64;
                 // `nouveau_exec_ioctl_exec`, in its order: the channel in the
                 // caller's own list (ENOENT when it is not there, ENODEV for
@@ -11595,6 +11578,15 @@ impl NvidiaGpu {
                 {
                     return Err(nv::EFAULT);
                 }
+                // The three arrays are copied in once, each where it was
+                // first read: a push is measured and then submitted, a
+                // sync's handle is checked as the caller's and then waited
+                // for or signaled, and re-reading the caller's memory at
+                // each step let another of its threads swap an entry in
+                // between (a sig checked as its own, then a compositor's
+                // signaled).
+                let push_buf =
+                    copy_user_slice::<nv::DrmNouveauExecPush>(req.push_ptr, req.push_count)?;
                 // The pushes are measured HERE, with the arrays copied and
                 // before the syncs are looked up: `nouveau_exec_job_init`
                 // measures every push while it builds the job, and only
@@ -11607,12 +11599,7 @@ impl NvidiaGpu {
                 // pushes after the syncs, so a bad push behind a stranger's
                 // sig answered ENOENT.
                 let pushes: &[nv::DrmNouveauExecPush] = if req.push_count > 0 {
-                    unsafe {
-                        core::slice::from_raw_parts(
-                            req.push_ptr as *const nv::DrmNouveauExecPush,
-                            req.push_count as usize,
-                        )
-                    }
+                    &push_buf[..]
                 } else {
                     &[]
                 };
@@ -11655,24 +11642,16 @@ impl NvidiaGpu {
                 // process's handle is ENOENT, whether it was going to be
                 // waited for or signaled. Before this a client could signal
                 // the compositor's release timeline with its own EXEC.
+                let wait_buf = copy_user_slice::<nv::DrmNouveauSync>(req.wait_ptr, req.wait_count)?;
+                let sig_buf = copy_user_slice::<nv::DrmNouveauSync>(req.sig_ptr, req.sig_count)?;
                 {
                     let sigs = if req.sig_count > 0 && req.sig_ptr != 0 {
-                        unsafe {
-                            core::slice::from_raw_parts(
-                                req.sig_ptr as *const nv::DrmNouveauSync,
-                                req.sig_count as usize,
-                            )
-                        }
+                        &sig_buf[..]
                     } else {
                         &[]
                     };
                     let waits = if req.wait_count > 0 && req.wait_ptr != 0 {
-                        unsafe {
-                            core::slice::from_raw_parts(
-                                req.wait_ptr as *const nv::DrmNouveauSync,
-                                req.wait_count as usize,
-                            )
-                        }
+                        &wait_buf[..]
                     } else {
                         &[]
                     };
@@ -11730,12 +11709,7 @@ impl NvidiaGpu {
                     // not signaled yet. Same bounded wait, same EIO-on-timeout
                     // contract as a real submission.
                     if req.wait_count > 0 && req.wait_ptr != 0 {
-                        let waits = unsafe {
-                            core::slice::from_raw_parts(
-                                req.wait_ptr as *const nv::DrmNouveauSync,
-                                req.wait_count as usize,
-                            )
-                        };
+                        let waits = &wait_buf[..];
                         let handles: Vec<u32> = waits.iter().map(|s| s.handle).collect();
                         let points: Vec<u64> = waits
                             .iter()
@@ -11811,12 +11785,7 @@ impl NvidiaGpu {
                             }
                             match self.fast_submit(ctx_idx, &[], with_fence, &acquires) {
                                 Ok(Some((fence_va, fence_gpu_va, payload))) => {
-                                    let sigs = unsafe {
-                                        core::slice::from_raw_parts(
-                                            req.sig_ptr as *const nv::DrmNouveauSync,
-                                            req.sig_count as usize,
-                                        )
-                                    };
+                                    let sigs = &sig_buf[..];
                                     for sig in sigs {
                                         let timeline = sig.flags & nv::SYNC_TYPE_MASK
                                             == nv::SYNC_TIMELINE_SYNCOBJ;
@@ -11867,12 +11836,7 @@ impl NvidiaGpu {
                         }
                     }
                     if req.sig_count > 0 && req.sig_ptr != 0 {
-                        let sigs = unsafe {
-                            core::slice::from_raw_parts(
-                                req.sig_ptr as *const nv::DrmNouveauSync,
-                                req.sig_count as usize,
-                            )
-                        };
+                        let sigs = &sig_buf[..];
                         // The sigs of an empty EXEC mean "everything this
                         // channel had queued has run": Linux puts the empty
                         // job on the channel's scheduler queue behind the
@@ -11980,12 +11944,7 @@ impl NvidiaGpu {
                 let mut hw_acquires: alloc::vec::Vec<(u64, u32)> = alloc::vec::Vec::new();
                 let t_waits = crate::scheme::times::now();
                 if req.wait_count > 0 {
-                    let waits = unsafe {
-                        core::slice::from_raw_parts(
-                            req.wait_ptr as *const nv::DrmNouveauSync,
-                            req.wait_count as usize,
-                        )
-                    };
+                    let waits = &wait_buf[..];
                     let handles: Vec<u32> = waits.iter().map(|s| s.handle).collect();
                     let points: Vec<u64> = waits
                         .iter()
@@ -12161,7 +12120,7 @@ impl NvidiaGpu {
                 crate::scheme::times::note(crate::scheme::times::EXEC_REAP, t);
                 if self.fast_ctx_ready(device_instance, ctx_idx) {
                     let t = crate::scheme::times::now();
-                    let r = self.exec_fast(ctx_idx, owner_pid, req, pushes, &hw_acquires);
+                    let r = self.exec_fast(ctx_idx, owner_pid, req, pushes, &sig_buf, &hw_acquires);
                     crate::scheme::times::note(crate::scheme::times::EXEC_SUBMIT, t);
                     return r;
                 }
@@ -12298,12 +12257,7 @@ impl NvidiaGpu {
                             && r.fence_submit_status == 0
                             && r.fence_wait_status == 0 =>
                     {
-                        let sigs = unsafe {
-                            core::slice::from_raw_parts(
-                                req.sig_ptr as *const nv::DrmNouveauSync,
-                                req.sig_count as usize,
-                            )
-                        };
+                        let sigs = &sig_buf[..];
                         for sig in sigs {
                             let timeline =
                                 sig.flags & nv::SYNC_TYPE_MASK == nv::SYNC_TIMELINE_SYNCOBJ;
