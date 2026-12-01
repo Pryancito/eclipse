@@ -808,8 +808,18 @@ impl Process {
             if inner.status != Status::Init {
                 return Err(ZxError::BAD_STATE);
             }
+            // A process not yet started holds next to no handles; the cap
+            // is checked all the same, before anything changes.
+            handle_value = match arg1.map(|handle| inner.add_handle(handle)) {
+                None => INVALID_HANDLE,
+                Some(Ok(value)) => value,
+                Some(Err(handle)) => {
+                    drop(inner);
+                    drop(handle);
+                    return Err(ZxError::NO_RESOURCES);
+                }
+            };
             inner.status = Status::Running;
-            handle_value = arg1.map_or(INVALID_HANDLE, |handle| inner.add_handle(handle));
         }
         thread.set_first_thread();
         let res = thread.start_with(
@@ -1283,7 +1293,11 @@ impl Process {
             drop(handle);
             return Err(ZxError::BAD_STATE);
         }
-        Ok(inner.add_handle(handle))
+        inner.add_handle(handle).map_err(|handle| {
+            drop(inner);
+            drop(handle);
+            ZxError::NO_RESOURCES
+        })
     }
 
     /// Add all handles to the process, or none of them: `BAD_STATE`, and
@@ -1295,7 +1309,15 @@ impl Process {
             drop(handles);
             return Err(ZxError::BAD_STATE);
         }
-        Ok(handles.into_iter().map(|h| inner.add_handle(h)).collect())
+        if inner.handles.len() + handles.len() > MAX_HANDLE_COUNT {
+            drop(inner);
+            drop(handles);
+            return Err(ZxError::NO_RESOURCES);
+        }
+        Ok(handles
+            .into_iter()
+            .map(|h| inner.add_handle(h).expect("room checked above"))
+            .collect())
     }
 
     /// Remove a handle from the process
@@ -1430,9 +1452,20 @@ impl Process {
         // No exit check needed: `exit` takes the table under this lock in the
         // same hold that sets the status, so after it there is no source to
         // duplicate and this is `BAD_HANDLE` above.
-        handle.rights = operation(handle.rights)?;
-        let new_handle_value = inner.add_handle(handle);
-        Ok(new_handle_value)
+        let rights = match operation(handle.rights) {
+            Ok(rights) => rights,
+            Err(e) => {
+                drop(inner);
+                return Err(e);
+            }
+        };
+        handle.rights = rights;
+        inner.add_handle(handle).map_err(|handle| {
+            // The duplicate goes with the lock let go: see `remove_handles`.
+            drop(inner);
+            drop(handle);
+            ZxError::NO_RESOURCES
+        })
     }
 
     /// Replace a handle with a new one to the same object, its rights the
@@ -1462,7 +1495,8 @@ impl Process {
             let old = inner.remove_handle(handle_value)?;
             let mut new = old.clone();
             new.rights = rights;
-            (inner.add_handle(new), old)
+            // The old one is out, so there is room for the new one.
+            (inner.add_handle(new).expect("a slot was just freed"), old)
         };
         drop(old);
         Ok(new_value)
@@ -1860,6 +1894,12 @@ impl Task for Process {
 /// Handle ids are 30 bits: a value is `(id << 2) | 3`.
 const HANDLE_ID_MASK: u32 = (1 << 30) - 1;
 
+/// The most handles one process's table holds: Zircon's `kMaxHandleCount`
+/// (256 Ki). Past it an install answers `NO_RESOURCES`, so a process that
+/// duplicates handles in a loop runs out of handles before the kernel runs
+/// out of heap.
+pub const MAX_HANDLE_COUNT: usize = 256 * 1024;
+
 impl ProcessInner {
     /// Take out of the thread list every entry that cannot be a live object,
     /// and say so, loudly, for each one.
@@ -1950,8 +1990,13 @@ impl ProcessInner {
         matches!(self.status, Status::Exited(_))
     }
 
-    /// Add a handle to the process
-    fn add_handle(&mut self, handle: Handle) -> HandleValue {
+    /// Add a handle to the process, or hand it back when the table holds
+    /// [`MAX_HANDLE_COUNT`] already -- for the caller to drop once the lock
+    /// is let go (see [`Process::remove_handles`]).
+    fn add_handle(&mut self, handle: Handle) -> Result<HandleValue, Handle> {
+        if self.handles.len() >= MAX_HANDLE_COUNT {
+            return Err(handle);
+        }
         // A handle value is a 30-bit id shifted up two, with the low bits
         // set so no value is 0 (`INVALID_HANDLE`). The id used to be a
         // counter that was never masked: after `2^30` handles in a process's
@@ -1974,7 +2019,7 @@ impl ProcessInner {
         let mut handle = handle;
         handle.attach();
         self.handles.insert(key, (handle, CancelQueue::default()));
-        key
+        Ok(key)
     }
 
     /// Whether `thread` is in this process.
@@ -2333,6 +2378,54 @@ mod tests {
 
         assert_eq!(proc.related_koid(), root_job.id());
         assert!(Arc::ptr_eq(&root_job, &proc.job()));
+    }
+
+    /// A table holds at most `MAX_HANDLE_COUNT` handles, whichever way they
+    /// arrive: past it every install is `NO_RESOURCES` and the handle that
+    /// did not fit is closed, not left anywhere. It had no limit at all, so
+    /// `zx_handle_duplicate` in a loop took the kernel heap.
+    #[test]
+    fn a_handle_table_holds_at_most_max_handle_count() {
+        let proc = Process::create(&Job::root(), "proc").unwrap();
+        let event = Event::new();
+        let first = proc
+            .add_handle(Handle::new(event.clone(), Rights::DEFAULT_EVENT))
+            .unwrap();
+        let rest: Vec<Handle> = (1..MAX_HANDLE_COUNT - 1)
+            .map(|_| Handle::new(event.clone(), Rights::DEFAULT_EVENT))
+            .collect();
+        proc.add_handles(rest).unwrap();
+        // One slot left: a pair does not fit, and neither half goes in.
+        let pair = alloc::vec![
+            Handle::new(event.clone(), Rights::DEFAULT_EVENT),
+            Handle::new(event.clone(), Rights::DEFAULT_EVENT),
+        ];
+        assert_eq!(proc.add_handles(pair).err(), Some(ZxError::NO_RESOURCES));
+        assert_eq!(event.handle_count(), MAX_HANDLE_COUNT - 1);
+        // The last slot, then nothing more by any way in.
+        let last = proc
+            .dup_handle_operating_rights(first, Ok)
+            .expect("the last slot");
+        assert_eq!(
+            proc.add_handle(Handle::new(event.clone(), Rights::DEFAULT_EVENT))
+                .err(),
+            Some(ZxError::NO_RESOURCES)
+        );
+        assert_eq!(
+            proc.dup_handle_operating_rights(first, Ok).err(),
+            Some(ZxError::NO_RESOURCES)
+        );
+        assert_eq!(
+            event.handle_count(),
+            MAX_HANDLE_COUNT,
+            "the refused handles were closed"
+        );
+        // A replace needs no room: it frees the slot it fills.
+        proc.replace_handle_operating_rights(last, Ok).unwrap();
+        // And a close makes room again.
+        proc.remove_handle(first).unwrap();
+        proc.add_handle(Handle::new(event.clone(), Rights::DEFAULT_EVENT))
+            .unwrap();
     }
 
     /// After `2^30` handles the value counter wrapped through the shift and
@@ -3628,121 +3721,10 @@ mod ext_and_lifecycle_tests {
 }
 
 #[cfg(test)]
-mod process_info_layout_tests {
-    use super::*;
-    use core::mem::{align_of, offset_of, size_of};
-
-    /// `ProcessInfo` is what `object_get_info(ZX_INFO_PROCESS)` copies into
-    /// the caller's buffer, so its sixteen bytes and the order of the three
-    /// flags are the ABI. Nothing else in the crate pinned them: every read
-    /// and write goes through a field name, so swapping two adjacent `bool`s
-    /// compiles cleanly, leaves `size_of` at sixteen, and passes the whole
-    /// suite while a debugger reads "has it started" out of the byte that
-    /// says "has it exited".
-    ///
-    /// Worth spelling out here rather than deriving from today's header:
-    /// upstream Zircon later folded these three bools into a single `flags`
-    /// word, so the current `zx_info_process_t` no longer describes what this
-    /// kernel writes. The layout below is the earlier form, and keeping it is
-    /// ours alone.
-    ///
-    /// The reserved tail is five bytes, and the size alone cannot say so:
-    /// eleven bytes of fields plus anything from one to five bytes of tail all
-    /// round up to the same sixteen under an alignment of eight. Its exact
-    /// length is held by the byte test below, whose constructor spells
-    /// `[0; 5]`, so shrinking the tail stops compiling rather than failing an
-    /// assert. What the size catches is the element type: a tail of `u16`
-    /// pushes the whole struct to twenty-four.
-    #[test]
-    fn zx_info_process_t_is_two_words() {
-        assert_eq!(size_of::<ProcessInfo>(), 16);
-        assert_eq!(align_of::<ProcessInfo>(), 8);
-        assert_eq!(offset_of!(ProcessInfo, return_code), 0);
-
-        let info = ProcessInfo::default();
-        assert_eq!(info.padding1.len(), 5);
-        assert!(
-            info.padding1.iter().all(|&b| b == 0),
-            "the reserved tail is copied to userspace, so Default has to zero it",
-        );
-    }
-
-    #[test]
-    fn the_three_flags_are_started_then_exited_then_debugger_attached() {
-        assert_eq!(offset_of!(ProcessInfo, started), 8);
-        assert_eq!(offset_of!(ProcessInfo, has_exited), 9);
-        assert_eq!(offset_of!(ProcessInfo, debugger_attached), 10);
-        assert_eq!(offset_of!(ProcessInfo, padding1), 11);
-    }
-
-    /// The sixteen bytes read back as bytes, which is how a debugger actually
-    /// reads them: this notices two flags trading places even where their
-    /// offsets are not read one by one.
-    #[test]
-    #[allow(unsafe_code)]
-    fn the_sixteen_bytes_are_the_fields_that_wrote_them() {
-        let info = ProcessInfo {
-            return_code: -7,
-            started: true,
-            has_exited: false,
-            debugger_attached: true,
-            padding1: [0; 5],
-        };
-        let bytes: [u8; 16] =
-            unsafe { core::ptr::read_unaligned(&info as *const _ as *const [u8; 16]) };
-        assert_eq!(&bytes[0..8], &(-7i64).to_le_bytes());
-        assert_eq!(&bytes[8..11], &[1, 0, 1]);
-        assert_eq!(&bytes[11..16], &[0; 5]);
-    }
-}
+mod process_info_layout_tests;
 
 #[cfg(test)]
-mod init_pid_tests {
-    use super::*;
-    use crate::object::KernelObject;
-    use crate::signal::Event;
-
-    /// The init process is born as PID 1, and nothing else is.
-    ///
-    /// PID 1 is not a label. `getppid` answering 1 is how a daemon learns it
-    /// was reparented after its parent died, `kill(1, ...)` is how a shutdown
-    /// is asked for, and `/proc/1` is what a process manager reads first. The
-    /// number lived inside `create_init_with_vmar`'s body, where no test
-    /// could name it, and the Linux personality's loader writes the same
-    /// number again on its own side.
-    #[test]
-    fn the_init_process_is_born_as_pid_one() {
-        assert_eq!(INIT_PID, 1);
-        let root_job = Job::root();
-        let init = Process::create_init_with_ext(&root_job, "init", ())
-            .expect("failed to create the init process");
-        assert_eq!(
-            init.id(),
-            INIT_PID,
-            "this is the koid getppid, kill(1, ..) and /proc/1 name"
-        );
-        assert_eq!(init.id(), 1);
-    }
-
-    /// No ordinary object is ever handed the init koid.
-    ///
-    /// `create_init_*` is the only path that forces a koid; everything else
-    /// takes the next one from the global counter, which starts above it. A
-    /// constructor that stopped forcing it would hand init whatever number
-    /// happened to be next.
-    ///
-    /// Asked of an `Event` rather than of a second process on purpose: a
-    /// `Process` holds a root VMAR, which with `aspace-separate` takes one of
-    /// only 127 hosted address-space windows, and this suite already runs at
-    /// the edge of that limit at 16 threads. The invariant is about the
-    /// counter, not about processes, so it can be asked for free.
-    #[test]
-    fn no_ordinary_object_is_handed_the_init_koid() {
-        let obj = Event::new();
-        assert_ne!(obj.id(), INIT_PID);
-        assert!(obj.id() > INIT_PID, "the counter starts above PID 1");
-    }
-}
+mod init_pid_tests;
 
 /// Asking a process for its threads, which eight walks in the two Linux
 /// crates do on paths a program hits constantly.
