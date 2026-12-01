@@ -198,6 +198,12 @@ impl PortOps for PortOpsImpl {
     unsafe fn write32(&self, port: u32, val: u32) {
         unsafe { drivers_port_write(port, 4, val) }
     }
+    // The process keeps its function's BARs itself (`udrv-nvidia`'s
+    // `ports`): sizing them never reaches the device, and turning the
+    // GPU's decoding off around it would be the only thing that did.
+    fn bar_sizing_decode_off(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -793,23 +799,58 @@ pub fn init(mapper: Option<Arc<dyn IoMapper>>) -> DeviceResult<Vec<Device>> {
     Ok(dev_list)
 }
 
-pub fn find_device(vendor: u16, product: u16) -> Option<Location> {
-    let pci_iter = unsafe { scan_bus(&PortOpsImpl, PCI_ACCESS) };
-    for dev in pci_iter {
-        if dev.id.vendor_id == vendor && dev.id.device_id == product {
-            return Some(dev.loc);
+/// The first function whose identity `want` takes, by `(vendor, device)`.
+///
+/// A walk of the bus that reads the identity dword of each function (and
+/// the header type of function 0) and nothing else. `scan_bus` is not one:
+/// it sizes every BAR on the way, all ones written into it and the old value
+/// back, which the boot's scan does once before any driver runs and which
+/// must never happen under a driver using the BAR -- and a probe that asks
+/// "is there such a card?" runs while earlier functions' drivers are up.
+pub fn find_function(mut want: impl FnMut(u16, u16) -> bool) -> Option<Location> {
+    // SAFETY: reads of configuration space, which answer all ones where
+    // there is no function.
+    unsafe { find_function_with(&PortOpsImpl, PCI_ACCESS, &mut want) }
+}
+
+/// [`find_function`] over any configuration space.
+///
+/// SAFETY: `ops` must reach configuration space through `am`.
+pub(crate) unsafe fn find_function_with<T: PortOps>(
+    ops: &T,
+    am: CSpaceAccessMethod,
+    want: &mut dyn FnMut(u16, u16) -> bool,
+) -> Option<Location> {
+    for bus in 0..=255u8 {
+        for device in 0..32u8 {
+            for function in 0..8u8 {
+                let loc = Location {
+                    bus,
+                    device,
+                    function,
+                };
+                let id = unsafe { am.read32(ops, loc, 0) };
+                if id as u16 == 0xFFFF {
+                    if function == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                if want(id as u16, (id >> 16) as u16) {
+                    return Some(loc);
+                }
+                // A function 0 that is not of several devices ends it.
+                if function == 0 && unsafe { am.read8(ops, loc, 0x0E) } & 0x80 == 0 {
+                    break;
+                }
+            }
         }
     }
     None
 }
 
-pub fn get_bar0_mem(loc: Location) -> Option<(usize, usize)> {
-    unsafe { probe_function(&PortOpsImpl, loc, PCI_ACCESS) }
-        .and_then(|dev| dev.bars[0])
-        .map(|bar| match bar {
-            BAR::Memory(addr, len, _, _) => (addr as usize, len as usize),
-            _ => unimplemented!(),
-        })
+pub fn find_device(vendor: u16, product: u16) -> Option<Location> {
+    find_function(|v, d| (v, d) == (vendor, product))
 }
 
 #[cfg(all(test, target_arch = "x86_64"))]
@@ -1498,5 +1539,110 @@ mod bar_len_tests {
         // An exact one stays as it is, and none is none.
         assert_eq!(bar_len(0x1000), 0x1000);
         assert_eq!(bar_len(0), 0);
+    }
+}
+
+#[cfg(test)]
+mod find_function_tests {
+    //! [`find_function_with`] against a bus of a few functions, through the
+    //! legacy ports: what it finds, and that it never writes anything but
+    //! the address latch (a BAR sizing is a write of all ones).
+    use super::*;
+    use alloc::collections::BTreeMap;
+    use core::cell::{Cell, RefCell};
+
+    struct Bus {
+        /// `(bus, device, function)` -> (identity dword, header type byte).
+        functions: BTreeMap<(u8, u8, u8), (u32, u8)>,
+        latched: Cell<u32>,
+        data_writes: Cell<usize>,
+        reads: RefCell<usize>,
+    }
+
+    impl Bus {
+        fn new(functions: &[((u8, u8, u8), u32, u8)]) -> Self {
+            Self {
+                functions: functions.iter().map(|&(l, id, h)| (l, (id, h))).collect(),
+                latched: Cell::new(0),
+                data_writes: Cell::new(0),
+                reads: RefCell::new(0),
+            }
+        }
+    }
+
+    impl PortOps for Bus {
+        unsafe fn read8(&self, _: u16) -> u8 {
+            unreachable!()
+        }
+        unsafe fn read16(&self, _: u16) -> u16 {
+            unreachable!()
+        }
+        unsafe fn read32(&self, _port: u32) -> u32 {
+            *self.reads.borrow_mut() += 1;
+            let a = self.latched.get();
+            let at = ((a >> 16) as u8, (a >> 11) as u8 & 0x1f, (a >> 8) as u8 & 7);
+            match (self.functions.get(&at), a & 0xfc) {
+                (None, _) => !0,
+                (Some(&(id, _)), 0) => id,
+                (Some(&(_, header)), 0x0c) => (header as u32) << 16,
+                (Some(_), _) => 0,
+            }
+        }
+        unsafe fn write8(&self, _: u16, _: u8) {
+            unreachable!()
+        }
+        unsafe fn write16(&self, _: u16, _: u16) {
+            unreachable!()
+        }
+        unsafe fn write32(&self, port: u32, val: u32) {
+            if port == 0xCF8 {
+                self.latched.set(val);
+            } else {
+                self.data_writes.set(self.data_writes.get() + 1);
+            }
+        }
+    }
+
+    fn find(bus: &Bus, vendor: u16, device: u16) -> Option<(u8, u8, u8)> {
+        let mut want = |v, d| (v, d) == (vendor, device);
+        unsafe { find_function_with(bus, CSpaceAccessMethod::IO, &mut want) }
+            .map(|l| (l.bus, l.device, l.function))
+    }
+
+    #[test]
+    fn a_function_is_found_by_its_identity_and_nothing_is_written() {
+        let bus = Bus::new(&[
+            ((0, 0, 0), 0x2918_8086, 0x00),
+            // Several functions, the one wanted on function 2.
+            ((0, 3, 0), 0x1000_1af4, 0x80),
+            ((0, 3, 2), 0x1041_1af4, 0x00),
+            ((2, 0, 0), 0x10d3_8086, 0x00),
+        ]);
+        assert_eq!(find(&bus, 0x1af4, 0x1041), Some((0, 3, 2)));
+        assert_eq!(find(&bus, 0x8086, 0x10d3), Some((2, 0, 0)));
+        assert_eq!(find(&bus, 0x10de, 0x1f06), None);
+        assert_eq!(
+            bus.data_writes.get(),
+            0,
+            "a walk of identities writes nothing"
+        );
+    }
+
+    #[test]
+    fn a_function_0_of_one_function_ends_its_device() {
+        // A device that answers on every function number with the same
+        // identity (it decodes only the device bits): only function 0 is it.
+        let mut functions = Vec::new();
+        for f in 0..8 {
+            functions.push(((0, 5, f), 0x1234_8086, 0x00));
+        }
+        let bus = Bus::new(&functions);
+        let mut seen = Vec::new();
+        let mut want = |v: u16, d: u16| {
+            seen.push((v, d));
+            false
+        };
+        unsafe { find_function_with(&bus, CSpaceAccessMethod::IO, &mut want) };
+        assert_eq!(seen, [(0x8086, 0x1234)]);
     }
 }

@@ -1379,7 +1379,6 @@ dependencies = [
  "log",
  "nfs3",
  "numeric-enum-macro",
- "pci",
  "rcore-fs",
  "rcore-fs-devfs",
  "rcore-fs-mountfs",

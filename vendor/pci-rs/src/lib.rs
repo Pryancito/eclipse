@@ -70,6 +70,17 @@ pub trait PortOps {
         self.read32(CONFIG_DATA as u32)
     }
 
+    /// Whether [`probe_function`] turns a function's memory and I/O decoding
+    /// off while it sizes the BARs, as the PCI spec asks and Linux does
+    /// (`__pci_read_base`): while a BAR holds all ones it decodes the top of
+    /// the address space, over whatever is there (the MSI window at
+    /// 0xFEE00000, for a 32-bit BAR of 32 MiB or more). `false` only for an
+    /// implementation where BAR writes never reach the device, so that
+    /// touching the command register would be the only effect.
+    fn bar_sizing_decode_off(&self) -> bool {
+        true
+    }
+
     /// One write through configuration mechanism #1; see
     /// [`config_read32`](Self::config_read32).
     unsafe fn config_write32(&self, address: u32, val: u32) {
@@ -801,12 +812,27 @@ pub unsafe fn probe_function<T: PortOps>(
     }
 
     let mut bars = [None, None, None, None, None, None];
+    // Decoding off while the BARs hold all ones (see
+    // `PortOps::bar_sizing_decode_off`), but not on a host bridge, which
+    // Linux leaves alone too (`mmio_always_on`): some stop forwarding the
+    // CPU's accesses to memory when told to. The command register is
+    // written as a whole dword with zeros in Status, whose bits are
+    // write-one-to-clear.
+    let decode = command.bits() & 0x3;
+    let host_bridge = class == 0x06 && subclass == 0x00;
+    let decode_off = max > 0 && decode != 0 && !host_bridge && ops.bar_sizing_decode_off();
+    if decode_off {
+        am.write32(ops, loc, 0x04, (command.bits() & !0x3) as u32);
+    }
     let mut i = 0;
     while i < max {
         let (bar, next) = BAR::decode(ops, loc, am, i as u16);
         debug!("BAR[{}]: {:x?}", i, bar);
         bars[i] = bar;
         i = next;
+    }
+    if decode_off {
+        am.write32(ops, loc, 0x04, command.bits() as u32);
     }
 
     Some(PCIDevice {
@@ -850,6 +876,8 @@ mod tests {
         space: RefCell<[u8; 256]>,
         latched: Cell<u32>,
         reads: Cell<usize>,
+        /// The command register's decode bits at every BAR write, or-ed.
+        decode_at_bar_write: Cell<u8>,
     }
 
     impl Fake {
@@ -863,6 +891,7 @@ mod tests {
                 space: RefCell::new(space),
                 latched: Cell::new(0),
                 reads: Cell::new(0),
+                decode_at_bar_write: Cell::new(0),
             }
         }
 
@@ -896,9 +925,20 @@ mod tests {
                 self.latched.set(val);
             } else {
                 let at = (self.latched.get() & 0xFC) as usize;
-                // BARs read back as unimplemented whatever is written.
-                if !(0x10..0x28).contains(&at) {
-                    self.space.borrow_mut()[at..at + 4].copy_from_slice(&val.to_le_bytes());
+                let mut space = self.space.borrow_mut();
+                if (0x10..0x28).contains(&at) {
+                    // BARs read back as unimplemented whatever is written.
+                    let d = self.decode_at_bar_write.get() | (space[4] & 0x3);
+                    self.decode_at_bar_write.set(d);
+                } else if at == 4 {
+                    // Command, and Status's write-one-to-clear bits.
+                    let b = val.to_le_bytes();
+                    space[4] = b[0];
+                    space[5] = b[1];
+                    space[6] &= !b[2];
+                    space[7] &= !b[3];
+                } else {
+                    space[at..at + 4].copy_from_slice(&val.to_le_bytes());
                 }
             }
         }
@@ -987,17 +1027,41 @@ mod tests {
     }
 
     #[test]
+    fn bars_are_sized_with_decoding_off_and_it_comes_back_on() {
+        let f = Fake::new();
+        f.set(4, 0x07);
+        // Status: a capability list, and a master abort the driver has not
+        // cleared yet, which the probe must not clear for it.
+        f.set(7, 0x20);
+        caps(&f);
+        assert_eq!(f.decode_at_bar_write.get(), 0);
+        let s = f.space.borrow();
+        assert_eq!((s[4], s[5], s[6], s[7]), (0x07, 0x00, 0x10, 0x20));
+    }
+
+    #[test]
+    fn a_host_bridge_keeps_decoding_while_sized() {
+        let f = Fake::new();
+        f.set(4, 0x06);
+        f.set(0x0B, 0x06); // class: bridge
+        f.set(0x0A, 0x00); // subclass: host
+        caps(&f);
+        assert_eq!(f.decode_at_bar_write.get(), 0x2);
+        assert_eq!(f.space.borrow()[4], 0x06);
+    }
+
+    #[test]
     fn a_byte_and_a_word_write_land_where_they_are_aimed() {
         let f = Fake::new();
         let am = CSpaceAccessMethod::IO;
         unsafe {
             am.write8(&f, LOC, 0x3C, 0x0B);
             am.write8(&f, LOC, 0x3F, 0xA5);
-            am.write16(&f, LOC, 0x06, 0xBEEF);
-            am.write16(&f, LOC, 0x04, 0x0007);
+            am.write16(&f, LOC, 0x42, 0xBEEF);
+            am.write16(&f, LOC, 0x40, 0x0007);
         }
         let s = f.space.borrow();
         assert_eq!((s[0x3C], s[0x3D], s[0x3E], s[0x3F]), (0x0B, 0, 0, 0xA5));
-        assert_eq!(&s[4..8], &[0x07, 0x00, 0xEF, 0xBE]);
+        assert_eq!(&s[0x40..0x44], &[0x07, 0x00, 0xEF, 0xBE]);
     }
 }

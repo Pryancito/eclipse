@@ -64,27 +64,31 @@ fn user_driver_unasked(device_id: u16) -> bool {
 
 /// Whether the machine has a virtio network card on PCI: the card the
 /// stack process takes before any other.
+///
+/// Asked while the boot's scan is still going, with the drivers of the
+/// functions before this one already running: so a walk of the identities
+/// alone (`find_function`), never `pci::scan_bus`, which sizes every BAR it
+/// passes, under those drivers.
 fn virtio_net_on_the_bus() -> bool {
-    use crate::bus::pci::{PortOpsImpl, PCI_ACCESS};
-    // SAFETY: the configuration space the bus's own scan reads.
-    unsafe { pci::scan_bus(&PortOpsImpl, PCI_ACCESS) }
-        .any(|dev| dev.id.vendor_id == 0x1af4 && matches!(dev.id.device_id, 0x1000 | 0x1041))
+    crate::bus::pci::find_function(|vendor, device| {
+        vendor == 0x1af4 && matches!(device, 0x1000 | 0x1041)
+    })
+    .is_some()
 }
 
 /// Whether the machine has a card the stack process takes before a PCnet:
 /// a virtio one, or an e1000e its userspace driver takes and the boot
 /// leaves it.
 pub(crate) fn stack_has_another() -> bool {
-    use crate::bus::pci::{PortOpsImpl, PCI_ACCESS};
     if virtio_net_on_the_bus() {
         return true;
     }
     if !crate::user::first_e1000e_unasked() {
         return false;
     }
-    // SAFETY: the configuration space the bus's own scan reads.
-    unsafe { pci::scan_bus(&PortOpsImpl, PCI_ACCESS) }
-        .any(|dev| dev.id.vendor_id == 0x8086 && user_driver_takes(dev.id.device_id))
+    // Identities only, as above.
+    crate::bus::pci::find_function(|vendor, device| vendor == 0x8086 && user_driver_takes(device))
+        .is_some()
 }
 
 /// Count this card among the e1000e's and answer whether the boot leaves

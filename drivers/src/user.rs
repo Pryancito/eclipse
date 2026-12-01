@@ -768,6 +768,26 @@ pub fn record_pci_function(place: PciPlace) {
     }
 }
 
+/// Every PCI function the bus found at the boot, and hot plug since, in
+/// bus order: what `/sys/bus/pci` lists. A copy of the record and not a
+/// scan of the bus: scanning sizes every BAR (all ones written into it and
+/// back), which the boot does once, before any driver runs, and which must
+/// not happen again under a driver that is using the BAR.
+pub fn pci_functions() -> Vec<PciPlace> {
+    let mut all = PCI_FUNCTIONS.lock().clone();
+    all.sort_by_key(|p| (p.bus, p.device, p.function));
+    all
+}
+
+/// The function the bus recorded at `bus:device.function`, if any.
+pub fn pci_function_at(bus: u8, device: u8, function: u8) -> Option<PciPlace> {
+    PCI_FUNCTIONS
+        .lock()
+        .iter()
+        .copied()
+        .find(|p| (p.bus, p.device, p.function) == (bus, device, function))
+}
+
 /// What is told of a device left to userspace that comes or goes after the
 /// boot: the action (`add`, `remove`) and its line of `/proc/udevices`
 /// ([`described`]). The Linux side makes a uevent of it, which is how init
