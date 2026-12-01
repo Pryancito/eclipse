@@ -2487,6 +2487,13 @@ impl CowFs {
                 None => e.name,
                 Some(keys) => encrypt::shown_name(keys.as_deref(), &e.name)?,
             };
+            if !crate::format::is_component_name(&name) {
+                warn!(
+                    "eclipsefs: dir {}: an entry name that is no path component is left out: {:x?}",
+                    dir, name
+                );
+                continue;
+            }
             out.push(DirEntry {
                 ino: e.ino,
                 name: String::from_utf8(name).map_err(|_| Error::Corrupt("entry name"))?,

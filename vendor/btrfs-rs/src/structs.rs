@@ -798,6 +798,18 @@ impl DirEntryRaw {
 
 /// Iterate the (possibly multiple, on hash collision) entries packed in one
 /// DIR_ITEM/DIR_INDEX item. Returns (byte_range_in_item, entry).
+/// Whether a directory entry's on-disk name may be handed to a VFS as one
+/// path component: not empty, not `.` or `..`, and holding no `/` or NUL.
+///
+/// Every one of those comes off the disk as freely as any other byte, and
+/// a listing is where a VFS takes names on trust: `..` or `a/../../etc` in
+/// a readdir of a USB stick is a path out of the mount for whatever walks
+/// the listing (`rm -rf`, `cp -r`, a file manager). The served-filesystem
+/// wire format in the kernel refuses the same names.
+pub fn is_component_name(name: &[u8]) -> bool {
+    !name.is_empty() && name != b"." && name != b".." && !name.contains(&b'/') && !name.contains(&0)
+}
+
 pub fn parse_dir_entries(b: &[u8]) -> Vec<(core::ops::Range<usize>, DirEntryRaw)> {
     let mut out = Vec::new();
     let mut off = 0usize;

@@ -107,3 +107,73 @@ fn inline_data_shorter_than_the_inode_size_reads_as_zeros_not_a_panic() {
     assert_eq!(&whole[..777], &data[..]);
     assert!(whole[777..].iter().all(|&b| b == 0));
 }
+
+/// Names a forger writes into a directory, each over an honest name of the
+/// same length, distinctive enough to occur nowhere else on the image.
+const FORGED: [(&str, &[u8]); 3] = [
+    ("\u{e9}", b".."),
+    ("x\u{2603}\u{2603}x", b"x/../../"),
+    ("q\u{2603}q", b"q\0\0\0\0"),
+];
+
+/// Create `keep` and the honest names of [`FORGED`] in the root, forge
+/// them with `forge_on`, and require the listing to hold `keep` alone.
+fn listing_after_forgery(
+    (disk, mut fs): (Arc<MemDisk>, EclipseFS),
+    forge_on: fn(&MemDisk, &[u8], &[u8]) -> usize,
+) {
+    let root = fs.root_ino();
+    fs.create(root, "keep", FileKind::Regular, 0o644, 0)
+        .unwrap();
+    for (honest, to) in FORGED {
+        assert_eq!(honest.len(), to.len());
+        fs.create(root, honest, FileKind::Dir, 0o755, 0).unwrap();
+    }
+    fs.sync().unwrap();
+    drop(fs);
+    for (honest, to) in FORGED {
+        assert!(
+            forge_on(&disk, honest.as_bytes(), to) > 0,
+            "{:?} was not found to forge",
+            honest
+        );
+    }
+
+    let mut fs = mount(&disk, true);
+    let names: Vec<String> = fs
+        .readdir(fs.root_ino())
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(names, ["keep"], "the listing handed on a forged name");
+}
+
+#[test]
+fn a_listing_leaves_out_names_that_are_not_one_path_component() {
+    listing_after_forgery(fresh(64 << 20), forge);
+}
+
+/// [`forge`] over every block, for the v0.3 format, whose directory blocks
+/// carry no checksum.
+fn forge_raw(disk: &MemDisk, from: &[u8], to: &[u8]) -> usize {
+    let mut bytes = disk.bytes();
+    let mut n = 0;
+    let mut at = 0;
+    while at + from.len() <= bytes.len() {
+        if &bytes[at..at + from.len()] == from {
+            bytes[at..at + from.len()].copy_from_slice(to);
+            n += 1;
+            at += from.len();
+        } else {
+            at += 1;
+        }
+    }
+    disk.write_at(0, &bytes).unwrap();
+    n
+}
+
+#[test]
+fn a_v3_listing_leaves_out_names_that_are_not_one_path_component() {
+    listing_after_forgery(fresh_v3(64 << 20), forge_raw);
+}

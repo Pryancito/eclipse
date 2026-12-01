@@ -875,6 +875,13 @@ impl Btrfs {
                 if e.location.item_type != INODE_ITEM_KEY {
                     continue;
                 }
+                if !is_component_name(&e.name) {
+                    warn!(
+                        "btrfs: dir {}: an entry name that is no path component is left out: {:x?}",
+                        dir, e.name
+                    );
+                    continue;
+                }
                 out.push(DirEntry {
                     ino: e.location.objectid,
                     name: String::from_utf8_lossy(&e.name).into_owned(),
@@ -2815,6 +2822,70 @@ mod compressed_tests {
             fs.read_link(ok).unwrap(),
             alloc::vec![b'a'; MAX_SYMLINK_LEN as usize]
         );
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+// What a directory listing hands a VFS: names, each taken as one path
+// component by whatever walks the listing.
+#[cfg(all(test, feature = "std"))]
+mod dir_name_tests {
+    use super::compressed_tests::{open_dev, opts, tmpfile};
+    use super::*;
+    use crate::mkfs;
+
+    #[test]
+    fn a_listing_leaves_out_names_that_are_not_one_path_component() {
+        let path = tmpfile("names", 64 * 1024 * 1024);
+        let dev = open_dev(&path);
+        mkfs::format(&*dev, &opts()).unwrap();
+        let mut fs = Btrfs::mount(dev, false).unwrap();
+        let root = fs.root_ino();
+        fs.create(root, "keep", FileKind::Regular, 0o644, 0)
+            .unwrap();
+        // Each created under an honest name of the same length, then
+        // rewritten in its DIR_INDEX item the way a prepared image has it.
+        let crafted: [(&str, &[u8]); 4] = [
+            ("pp", b".."),
+            ("q", b"."),
+            ("aqb", b"a/b"),
+            ("cqd", b"c\0d"),
+        ];
+        for (honest, _) in crafted {
+            fs.create(root, honest, FileKind::Dir, 0o755, 0).unwrap();
+        }
+        let mut keys = Vec::new();
+        fs.tree()
+            .iter_from(FS_TREE, Key::new(root, DIR_INDEX_KEY, 0), |k, data| {
+                if k.objectid != root || k.item_type != DIR_INDEX_KEY {
+                    return Ok(false);
+                }
+                let (_, e) = &parse_dir_entries(data)[0];
+                keys.push((*k, e.name.clone()));
+                Ok(true)
+            })
+            .unwrap();
+        for (k, name) in keys {
+            let Some((_, to)) = crafted.iter().find(|(h, _)| h.as_bytes() == name) else {
+                continue;
+            };
+            fs.tree()
+                .update_in_place(FS_TREE, k, |d| {
+                    d[DIR_ITEM_HDR_LEN..DIR_ITEM_HDR_LEN + to.len()].copy_from_slice(to)
+                })
+                .unwrap();
+        }
+        fs.commit(true).unwrap();
+        drop(fs);
+
+        let mut fs = Btrfs::mount(open_dev(&path), true).unwrap();
+        let names: Vec<String> = fs
+            .readdir(fs.root_ino())
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(names, ["keep"], "the listing handed on a crafted name");
         let _ = std::fs::remove_file(&path);
     }
 }

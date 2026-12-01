@@ -948,9 +948,12 @@ impl EclipseFsV3 {
     /// Entries of `dir` in creation order, without `.` and `..`.
     pub fn readdir(&mut self, dir: u64) -> Result<Vec<DirEntry>> {
         self.load_dir(dir)?;
+        // Names that are no single path component are left out of the
+        // listing: see `is_component_name`.
         let mut list: Vec<(u64, DirEntry)> = self.dirs[&dir]
             .entries
             .iter()
+            .filter(|(name, _)| is_component_name(name.as_bytes()))
             .map(|(name, s)| {
                 (
                     s.off,
