@@ -119,7 +119,7 @@ fn nth_bit(mut mask: u64, n: usize) -> u64 {
     for _ in 0..n {
         mask &= mask - 1;
     }
-    mask & mask.wrapping_neg()
+    mask.isolate_lowest_one()
 }
 
 #[cfg(test)]
