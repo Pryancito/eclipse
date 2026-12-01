@@ -1674,11 +1674,17 @@ async fn run_user(thread: CurrentThread) {
         // CPU clock count this CPU time; a signal one of them sends is taken
         // before the thread goes back.
         linux_syscall::run_cpu_timers(&thread);
+        // The raw number, never `trap_reason()`: on aarch64 that reads
+        // GICC_IAR, which ACKNOWLEDGES the interrupt, and `handle_user_trap`
+        // reads it again. With `LOG=debug` the second read found nothing
+        // (1023), the EOI went to the spurious id, and the first interrupt
+        // stayed active for good: a CPU that took no further interrupt of
+        // that priority -- no tick, no TLB-shootdown SGI -- ever again.
         debug!(
-            "back from user: tid = {} pc = {:x} trap reason = {:?}",
+            "back from user: tid = {} pc = {:x} trap = {:#x}",
             thread.id(),
             ctx.get_field(UserContextField::InstrPointer),
-            ctx.trap_reason(),
+            ctx.raw_trap_reason(),
         );
         trace!("ctx = {:#x?}", ctx);
         // handle trap/interrupt/syscall

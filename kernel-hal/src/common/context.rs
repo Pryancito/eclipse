@@ -1555,6 +1555,11 @@ impl UserContext {
     }
 
     /// Returns [`TrapReason`] according to the context.
+    ///
+    /// Call it ONCE per trap. On aarch64 an interrupt's number comes from
+    /// GICC_IAR, and reading that register acknowledges the interrupt: a
+    /// second call answers 1023 (spurious) and the interrupt the first one
+    /// took is never ended. Log [`raw_trap_reason`](Self::raw_trap_reason).
     pub fn trap_reason(&self) -> TrapReason {
         cfg_if! {
             if #[cfg(target_arch = "x86_64")] {
