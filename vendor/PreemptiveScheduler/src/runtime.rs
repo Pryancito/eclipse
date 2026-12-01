@@ -73,6 +73,30 @@ fn mark_executor_ready(cpu: usize) {
     }
 }
 
+/// CPUs whose tasks are polled with interrupts open: those that have
+/// entered [`run_until_idle`]. Not [`EXECUTOR_READY`], which starts with the
+/// boot CPU's bit set so it can be handed tasks before it gets there, and
+/// whose mask nothing before that point may open. See
+/// `executor::open_interrupts_for_poll`.
+static POLLS_OPEN: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn polls_open(cpu: usize) -> bool {
+    cpu < MAX_CORE_NUM && POLLS_OPEN.load(Ordering::Relaxed) & (1u64 << cpu) != 0
+}
+
+#[inline]
+pub(crate) fn mark_polls_open(cpu: usize) {
+    if cpu < MAX_CORE_NUM {
+        POLLS_OPEN.fetch_or(1u64 << cpu, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_polls_open_mask_for_test(mask: u64) -> u64 {
+    POLLS_OPEN.swap(mask, Ordering::SeqCst)
+}
+
 /// One past the highest ready logical cpu id (for `take(n)` style scans).
 /// Prefer [`is_executor_ready`] / [`executor_ready_mask`] when skipping holes.
 #[inline]
@@ -3080,6 +3104,8 @@ pub fn run_until_idle() -> bool {
     }
     // Make this CPU eligible for task placement and work stealing.
     mark_executor_ready(cpu);
+    // And from here on its tasks are polled with interrupts open.
+    mark_polls_open(cpu);
     loop {
         crate::executor::note_cpu_quiescent(cpu);
         let mut runtime = get_current_runtime();
@@ -3838,8 +3864,20 @@ fn park_current(waits_kick: bool) {
         if waits_kick {
             executor.set_waits_kick(true);
         }
+        // The interrupt state goes with the frozen poll, not with the CPU.
+        // `switch` saves registers, not `DAIF`/`IF`/`sstatus.SIE`: the frame
+        // came back with whatever the code that took it up had, and that is
+        // the runtime's loop or a halt, masked as often as not. A system call
+        // that parks here (every `SyncWait`: a served file system, a served
+        // block device, a driver in another process) then went on masked
+        // from the middle of its body, which is meant to run open -- and a
+        // masked CPU takes no TLB-shootdown IPI. Spinning there on a lock
+        // that does not pump the shootdown queue (the vendored filesystems'
+        // `spin` locks) left the initiator waiting with no end:
+        // `[tlb-shootdown] WEDGED ack wait ... pending=0x1` on aarch64 and
+        // riscv64, which have no NMI to fall back on.
         drop(runtime);
-        switch(executor_cx, runtime_cx);
+        keeping_interrupt_state(|| switch(executor_cx, runtime_cx));
         // Taken up again, by the runtime that parked it and so on the same
         // CPU, with this executor as its current one.
         if waits_kick {
@@ -3847,6 +3885,39 @@ fn park_current(waits_kick: bool) {
                 executor.set_waits_kick(false);
             }
         }
+    }
+}
+
+/// Run `f` -- a switch away from this frame and back -- and give the frame
+/// the interrupt state it had before, whatever the code that resumed it had.
+#[inline(always)]
+fn keeping_interrupt_state<R>(f: impl FnOnce() -> R) -> R {
+    let was_on = crate::arch::intr_get();
+    let r = f();
+    if was_on {
+        crate::arch::intr_on();
+    } else {
+        crate::arch::intr_off();
+    }
+    r
+}
+
+#[cfg(test)]
+mod park_interrupt_tests {
+    use super::keeping_interrupt_state;
+
+    #[test]
+    fn a_parked_poll_is_resumed_with_the_interrupt_state_it_parked_with() {
+        let _restore = crate::InterruptGuard::new(crate::arch::intr_get());
+        // Parked open, resumed by a runtime loop that runs masked: the system
+        // call it froze goes on open, able to take the shootdown IPI.
+        crate::arch::intr_on();
+        keeping_interrupt_state(crate::arch::intr_off);
+        assert!(crate::arch::intr_get());
+        // Parked masked (a caller that wants that), resumed open: masked.
+        crate::arch::intr_off();
+        keeping_interrupt_state(crate::arch::intr_on);
+        assert!(!crate::arch::intr_get());
     }
 }
 

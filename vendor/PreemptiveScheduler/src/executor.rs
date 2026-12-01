@@ -461,6 +461,60 @@ pub fn sched_stats() -> (u64, u64, u64) {
     )
 }
 
+/// Polls that would have started with interrupts masked, and that
+/// [`open_interrupts_for_poll`] opened them for.
+static MASKED_POLLS_OPENED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// How many task polls found interrupts masked on the way in and had them
+/// opened, since boot. Each is a poll that used to run masked because of
+/// whatever ran before it on that CPU.
+pub fn masked_polls_opened() -> u64 {
+    MASKED_POLLS_OPENED.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a poll about to start should have interrupts opened first: the
+/// CPU's scheduler loop is live (`ready`), they are masked (`!enabled`), and
+/// no kernel lock is held (`lock_depth == 0`) -- a held lock's mask is its
+/// guard's to give back, and nobody else's.
+pub(crate) fn poll_should_open_interrupts(ready: bool, enabled: bool, lock_depth: i32) -> bool {
+    ready && !enabled && lock_depth == 0
+}
+
+/// Every task is polled with interrupts open once this CPU runs its
+/// scheduler loop (`run_until_idle`, where it also becomes a TLB-shootdown
+/// target that has to be able to take the IPI).
+///
+/// Nothing between two polls said what the state was. A poll that returns
+/// `Pending` leaves the CPU as it was at the await, and the thread future
+/// awaits with interrupts masked all the time: everything after a return
+/// from user mode runs masked (the exception entry sets the mask), and only
+/// a system call body is opened, by `run_with_irq_enable!`, on its first
+/// poll and no other. So a time-slice yield, a wake-up preemption on the way
+/// out of a call or a fault that waits handed the executor a masked CPU, and
+/// the next task it polled ran masked -- a system call resumed after its own
+/// first await, say, which was meant to run open. The boot CPU, which no
+/// `secondary_init` opens, ran its loop masked until some poll left it open.
+///
+/// A masked CPU takes no timer tick and no TLB-shootdown IPI. x86_64
+/// escalates a shootdown to an NMI; aarch64 and riscv64 have nothing above
+/// the mask, so a resumed call spinning there on a lock that does not pump
+/// the shootdown queue (the `spin` locks of the vendored filesystems: sfs
+/// leaks its namespace lock when a panic in `get_inode` is contained) kept
+/// the initiator waiting for good: `[tlb-shootdown] WEDGED ack wait ...
+/// pending=0x1`, the boot CPU every time, and a shell that stopped
+/// answering once the other CPUs had queued up behind the initiator.
+#[inline]
+pub(crate) fn open_interrupts_for_poll(cpu: usize) {
+    if poll_should_open_interrupts(
+        crate::runtime::polls_open(cpu),
+        crate::arch::intr_get(),
+        lock::lock_depth(),
+    ) {
+        MASKED_POLLS_OPENED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        crate::arch::intr_on();
+    }
+}
+
 /// Idle stack blocks (pool + overflow list) that [`trim_idle_stacks`] saw on
 /// its previous call.
 static IDLE_AT_LAST_TRIM: AtomicUsize = AtomicUsize::new(0);
@@ -2700,6 +2754,9 @@ impl Executor {
                     .store(Arc::as_ptr(&task).cast_mut(), Ordering::Release);
                 crate::sync_wake::clear();
                 critical.set(false);
+                // After `critical` drops: an interrupt may land in the poll,
+                // and that is where the mask is opened.
+                open_interrupts_for_poll(cpu);
                 let ret = task.poll(&mut cx);
                 critical.set(true);
                 self.current_task
@@ -3369,6 +3426,77 @@ pub unsafe fn push_stack<T>(stack_top: usize, val: T) -> usize {
 /// needs a real coroutine stack; the decisions live in
 /// [`retire_stack_after_grace`] and [`observe_cpu_quiescent_locked`], and they
 /// are what is exercised here. They share the module's globals, so they lock.
+/// The interrupt state a task is polled with. `Executor::run` needs a real
+/// coroutine stack, so these drive the call it makes before each poll.
+#[cfg(test)]
+mod poll_interrupt_tests {
+    use super::{masked_polls_opened, open_interrupts_for_poll, poll_should_open_interrupts};
+    use crate::runtime::{resched_test_lock, set_polls_open_mask_for_test};
+
+    /// Puts the open-poll mask and this thread's interrupt state back.
+    struct Restore {
+        mask: u64,
+        _intr: crate::InterruptGuard,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            set_polls_open_mask_for_test(self.mask);
+        }
+    }
+    fn with_open_mask(mask: u64) -> Restore {
+        Restore {
+            _intr: crate::InterruptGuard::new(crate::arch::intr_get()),
+            mask: set_polls_open_mask_for_test(mask),
+        }
+    }
+
+    #[test]
+    fn only_a_masked_poll_on_a_live_cpu_with_no_lock_held_is_opened() {
+        assert!(poll_should_open_interrupts(true, false, 0));
+        assert!(!poll_should_open_interrupts(true, true, 0), "already open");
+        assert!(
+            !poll_should_open_interrupts(false, false, 0),
+            "a CPU that has not reached its scheduler loop keeps its mask"
+        );
+        assert!(
+            !poll_should_open_interrupts(true, false, 1),
+            "a kernel lock's mask is its guard's to give back"
+        );
+    }
+
+    #[test]
+    fn a_poll_after_one_that_left_interrupts_masked_runs_with_them_open() {
+        // The previous poll returned `Pending` with them masked, as the
+        // thread future does after every trap from user mode. The next task
+        // on this CPU must still be able to take the TLB-shootdown IPI.
+        let _l = resched_test_lock();
+        let cpu = crate::arch::cpu_id() as usize;
+        let _r = with_open_mask(1u64 << cpu);
+        crate::arch::intr_off();
+        let before = masked_polls_opened();
+        open_interrupts_for_poll(cpu);
+        assert!(crate::arch::intr_get(), "the poll would have run masked");
+        assert_eq!(masked_polls_opened(), before + 1);
+        open_interrupts_for_poll(cpu);
+        assert!(crate::arch::intr_get());
+        assert_eq!(
+            masked_polls_opened(),
+            before + 1,
+            "an open poll is not counted"
+        );
+    }
+
+    #[test]
+    fn a_cpu_still_coming_up_is_polled_as_it_is() {
+        let _l = resched_test_lock();
+        let cpu = crate::arch::cpu_id() as usize;
+        let _r = with_open_mask(!(1u64 << cpu));
+        crate::arch::intr_off();
+        open_interrupts_for_poll(cpu);
+        assert!(!crate::arch::intr_get());
+    }
+}
+
 #[cfg(test)]
 mod resume_claim_tests {
     use super::ResumeClaim;

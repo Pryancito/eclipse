@@ -938,8 +938,13 @@ pub fn kernel_report() -> String {
     let _ = writeln!(
         out,
         "sched: {} task polls ({:.0}/s), {} weak-exec yields ({:.0}/s), \
-         {} weak turns with work still queued",
-        sched_polled, polls_per_s, sched_weak, weak_per_s, sched_weak_turns
+         {} weak turns with work still queued, {} polls opened that would have run masked",
+        sched_polled,
+        polls_per_s,
+        sched_weak,
+        weak_per_s,
+        sched_weak_turns,
+        kernel_hal::kstats::masked_polls_opened()
     );
     {
         let (scans, probed, ok, aff_empty, rebalance, skipped, rescue) =

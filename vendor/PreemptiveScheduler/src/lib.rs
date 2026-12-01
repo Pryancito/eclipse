@@ -65,7 +65,6 @@ mod sync_wake;
 mod task_collection;
 mod waker_page;
 
-pub use executor::sched_stats;
 pub use executor::{
     alloc_overlaps_live_stack, hard_guard_executor_counts, overlapping_live_stack,
     poison_bound_counts, resume_claim_slips, set_stack_alloc_hooks, set_stack_dirty_depth_hook,
@@ -75,6 +74,7 @@ pub use executor::{
     trim_idle_stacks, trimmed_stacks, untracked_alloc_stacks, untracked_live_stacks,
     unwatched_spine_slots, SpineSmash, StackLeakStats, GUARD_SIZE, STACK_SIZE, TOP_GUARD_SIZE,
 };
+pub use executor::{masked_polls_opened, sched_stats};
 pub use runtime::{
     abandon_current_executor, abandon_current_task, abandon_executor_chain,
     abandon_executor_for_sp, affinity_changed, attribute_fault_stack_ptrs, begin_voluntary_yield,
