@@ -206,6 +206,24 @@ impl Channel {
     /// [`MAX_PENDING_MESSAGE_COUNT`]. A reply that a parked `call` took
     /// counts as nothing pending.
     pub fn write_counted(&self, msg: T) -> ZxResult<usize> {
+        self.write_below(msg, usize::MAX)
+    }
+
+    /// Write a packet unless the peer already holds `limit` messages
+    /// unread, in which case nothing is queued and the answer is
+    /// `SHOULD_WAIT`. The look and the push are one hold of the peer's
+    /// queue lock, so concurrent writers cannot take it past `limit`.
+    ///
+    /// For a writer that has no thread to raise the
+    /// `ZX_EXCP_POLICY_CODE_CHANNEL_FULL_WRITE` exception on -- the Linux
+    /// gateway's `ECLIPSE_CHANNEL_REPLY_WAIT` -- and must still keep a peer
+    /// that never reads to [`MAX_PENDING_MESSAGE_COUNT`]. A reply that a
+    /// parked `call` takes is never refused: it queues nothing.
+    pub fn write_within(&self, msg: T, limit: usize) -> ZxResult {
+        self.write_below(msg, limit).map(|_| ())
+    }
+
+    fn write_below(&self, msg: T, limit: usize) -> ZxResult<usize> {
         let peer = self.peer.upgrade().ok_or(ZxError::PEER_CLOSED)?;
         // check first 4 bytes: whether it is a call reply?
         let txid = msg.get_txid();
@@ -227,7 +245,7 @@ impl Channel {
         } else {
             msg
         };
-        peer.push_general(msg)
+        peer.push_general_below(msg, limit)
     }
 
     /// Send a message to a channel and await a reply.
@@ -286,7 +304,16 @@ impl Channel {
     /// are queued with it, the limit included: see
     /// [`MAX_PENDING_MESSAGE_COUNT`] for why none is ever refused.
     fn push_general(&self, msg: T) -> ZxResult<usize> {
+        self.push_general_below(msg, usize::MAX)
+    }
+
+    /// [`push_general`](Self::push_general), refused with `SHOULD_WAIT`
+    /// when `limit` messages are already queued.
+    fn push_general_below(&self, msg: T, limit: usize) -> ZxResult<usize> {
         let mut send_queue = self.recv_queue.lock();
+        if send_queue.len() >= limit {
+            return Err(ZxError::SHOULD_WAIT);
+        }
         send_queue.push_back(msg);
         if send_queue.len() == 1 {
             self.base.signal_set(Signal::READABLE);
@@ -786,6 +813,43 @@ mod tests {
             0,
             "a reply the parked call takes is not pending on the endpoint"
         );
+    }
+
+    /// `write_within` refuses, and queues nothing, once the peer holds
+    /// `limit` messages; a reply a parked call takes is never refused.
+    #[test]
+    fn a_write_within_a_limit_is_refused_once_the_peer_holds_that_many() {
+        let (channel0, channel1) = Channel::create();
+        for _ in 0..3 {
+            channel0.write_within(message(b"fill"), 3).unwrap();
+        }
+        assert_eq!(
+            channel0.write_within(message(b"one too many"), 3),
+            Err(ZxError::SHOULD_WAIT)
+        );
+        assert_eq!(channel0.peer_pending(), 3, "nothing was queued");
+        channel1.read().unwrap();
+        channel0.write_within(message(b"room again"), 3).unwrap();
+        assert_eq!(channel0.peer_pending(), 3);
+
+        let (caller, callee) = Channel::create();
+        callee.write_within(message(b"fill"), 1).unwrap();
+        let mut call: Pin<Box<dyn Future<Output = ZxResult<MessagePacket>>>> =
+            Box::pin(caller.call(message(b"call")));
+        assert!(call
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        let request = callee.read().unwrap();
+        assert_eq!(
+            callee.write_within(request, 1),
+            Ok(()),
+            "a reply the parked call takes queues nothing"
+        );
+        assert!(matches!(
+            call.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Ok(_))
+        ));
     }
 
     /// A `call` is a write to the peer, and the one past the limit says so

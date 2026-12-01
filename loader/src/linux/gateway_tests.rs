@@ -640,6 +640,29 @@ fn reply_wait_writes_the_reply_and_needs_read_and_write() {
     assert_eq!(reply_then(&proc, &args).err(), Some(ZxError::ACCESS_DENIED));
 }
 
+#[test]
+fn reply_wait_obeys_the_channel_pending_limit() {
+    let proc = a_process();
+    let mut reply = *b"pong";
+    let mut actual = 7u32;
+    let (value, peer) = a_channel(&proc, Rights::DEFAULT_CHANNEL);
+    let args = [value as usize, ptr(&mut reply), 4, 0, 0, ptr(&mut actual)];
+    for _ in 0..zircon_object::ipc::MAX_PENDING_MESSAGE_COUNT {
+        assert!(reply_then(&proc, &args).is_ok());
+    }
+    assert_eq!(
+        reply_then(&proc, &args).err(),
+        Some(ZxError::SHOULD_WAIT),
+        "a peer that never reads must not grow its queue without end"
+    );
+    let mut queued = 0;
+    while peer.read().is_ok() {
+        queued += 1;
+    }
+    assert_eq!(queued, zircon_object::ipc::MAX_PENDING_MESSAGE_COUNT);
+    assert!(reply_then(&proc, &args).is_ok(), "room again once it reads");
+}
+
 #[async_std::test]
 async fn reply_wait_reads_the_next_message_into_the_buffer() {
     let proc = a_process();

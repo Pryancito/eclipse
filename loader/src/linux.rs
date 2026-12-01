@@ -908,10 +908,17 @@ fn reply_then(
         let data = UserInPtr::<u8>::from(args[1])
             .read_array(len)
             .map_err(|_| ZxError::INVALID_ARGS)?;
-        channel.write(zircon_object::ipc::MessagePacket {
-            data,
-            handles: Vec::new(),
-        })?;
+        // The gateway caller is a Linux thread with no Zircon exception to
+        // raise past the pending limit, so the reply that would take the
+        // peer past it is refused instead (`SHOULD_WAIT`), and a client
+        // that never reads cannot grow its queue without end.
+        channel.write_within(
+            zircon_object::ipc::MessagePacket {
+                data,
+                handles: Vec::new(),
+            },
+            zircon_object::ipc::MAX_PENDING_MESSAGE_COUNT,
+        )?;
     }
     Ok(channel)
 }
