@@ -91,6 +91,7 @@ pub(super) fn a_process() -> LinuxProcess {
         futexes: Default::default(),
         itimers: Default::default(),
         aspace_lock: Mutex::new(()),
+        exec_gate: Default::default(),
         syscall_redirect: Default::default(),
         kmem: crate::kmem::KmemAccount::with_limit(0),
         child_events: Default::default(),

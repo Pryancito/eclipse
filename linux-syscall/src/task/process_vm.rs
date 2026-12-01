@@ -78,6 +78,9 @@ impl Syscall<'_> {
             return Err(LxError::ESRCH);
         }
         let target_linux = target.try_linux().ok_or(LxError::ESRCH)?;
+        // Before the check: an `execve` that starts after this is an image
+        // the check below was not made for (see `copy`).
+        let image = target_linux.exec_gate().seq();
         let caller = self.linux_process();
         if !LinuxProcess::may_attach_to(
             &caller.credentials(),
@@ -92,11 +95,20 @@ impl Syscall<'_> {
         if to_remote && !hunter::check_process_write(self.zircon_process().id(), target.id()) {
             return Err(LxError::EPERM);
         }
-        let copied = copy(&target.vmar(), &local, &remote, to_remote);
-        if copied == 0 {
-            return Err(LxError::EFAULT);
+        let (copied, stop) = copy(
+            &target.vmar(),
+            Image(target_linux, image),
+            &local,
+            &remote,
+            to_remote,
+        );
+        match (copied, stop) {
+            // The process the caller was allowed into is gone: what it now
+            // runs is another image, maybe a set-user-ID one.
+            (0, Stop::Exec) => Err(LxError::ESRCH),
+            (0, _) => Err(LxError::EFAULT),
+            (n, _) => Ok(n),
         }
-        Ok(copied)
     }
 }
 
@@ -114,53 +126,87 @@ fn iovecs(ptr: UserInPtr<IoVecIn>, count: usize) -> LxResult<Vec<(usize, usize)>
     Ok(iovecs.iter().map(|v| (v.addr(), v.len())).collect())
 }
 
+/// The target as the permission check saw it: its Linux half, and how many
+/// `execve`s it had begun ([`ExecGate::seq`](linux_object::process::exec_gate::ExecGate::seq)) before the check.
+struct Image<'a>(&'a LinuxProcess, u64);
+
+/// Why a [`copy`] stopped.
+#[derive(Debug, PartialEq, Eq)]
+enum Stop {
+    /// Every byte either side asked for, or the shorter side ran out.
+    Done,
+    /// A page on either side could not be copied.
+    Fault,
+    /// The target began an `execve` after the permission check.
+    Exec,
+}
+
 /// Copy between the caller's `local` iovecs and `vmar`'s `remote` ones, in
 /// the direction `to_remote` says, until either side runs out or a page on
-/// either side cannot be copied. Returns the bytes copied.
+/// either side cannot be copied. Returns the bytes copied, and why it
+/// stopped.
+///
+/// `execve` keeps the root VMAR and loads the new image into it, so the
+/// VMAR alone cannot tell the image the caller was allowed into from a
+/// set-user-ID one that replaced it while a slow buffer of the caller's was
+/// being read. Each page of the target's is copied through its
+/// [`ExecGate`](linux_object::process::exec_gate::ExecGate), so a page is copied to or from the image the check was
+/// made for, or not at all. The caller's own buffer is touched outside the
+/// gate: it may fault, and an exec of the target waits for the gate.
 fn copy(
     vmar: &VmAddressRegion,
+    image: Image<'_>,
     local: &[(usize, usize)],
     remote: &[(usize, usize)],
     to_remote: bool,
-) -> usize {
+) -> (usize, Stop) {
+    let Image(target, seen) = image;
     let mut buf = alloc::vec![0u8; PAGE_SIZE];
     let mut copied = 0;
     let mut here = local.iter().copied().filter(|&(_, len)| len != 0);
     let Some(mut at) = here.next() else {
-        return 0;
+        return (0, Stop::Done);
     };
     for &(mut there, mut left) in remote {
         while left != 0 {
             if at.1 == 0 {
                 match here.next() {
                     Some(next) => at = next,
-                    None => return copied,
+                    None => return (copied, Stop::Done),
                 }
             }
             let n = left.min(at.1).min(PAGE_SIZE - there % PAGE_SIZE);
             let done = if to_remote {
                 let Ok(bytes) = UserInPtr::<u8>::from(at.0).read_array(n) else {
-                    return copied;
+                    return (copied, Stop::Fault);
+                };
+                let Some(_inside) = target.exec_gate().enter(seen) else {
+                    return (copied, Stop::Exec);
                 };
                 remote_memory::write(vmar, there, &bytes)
             } else {
-                let got = remote_memory::read(vmar, there, &mut buf[..n]);
+                let got = {
+                    let Some(_inside) = target.exec_gate().enter(seen) else {
+                        return (copied, Stop::Exec);
+                    };
+                    remote_memory::read(vmar, there, &mut buf[..n])
+                };
                 let mut out = UserOutPtr::<u8>::from(at.0);
                 if out.write_array(&buf[..got]).is_err() {
-                    return copied;
+                    return (copied, Stop::Fault);
                 }
                 got
             };
             copied += done;
             if done < n {
-                return copied;
+                return (copied, Stop::Fault);
             }
             at = (at.0 + n, at.1 - n);
             there += n;
             left -= n;
         }
     }
-    copied
+    (copied, Stop::Done)
 }
 
 #[cfg(test)]

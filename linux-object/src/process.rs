@@ -35,6 +35,7 @@ use zircon_object::{
 
 /// Where a process's arguments and environment are in its own memory.
 mod arg_area;
+pub mod exec_gate;
 /// The thread a child was forked by, and what its exit tells the child.
 mod forking_thread;
 pub mod remote_memory;
@@ -658,6 +659,7 @@ impl NewChild for Process {
             futexes: Default::default(),
             itimers: crate::time::Itimers::forked(&linux_parent_inner.limits),
             aspace_lock: Mutex::new(()),
+            exec_gate: Default::default(),
             syscall_redirect: syscall_redirect::RedirectSlot::forked(
                 &linux_parent.syscall_redirect,
             ),
@@ -1367,6 +1369,9 @@ pub struct LinuxProcess {
     /// layout — so a fault on another thread cannot deadlock against a fork
     /// holding this.
     aspace_lock: Mutex<()>,
+    /// `exec_update_lock`: what keeps a remote access checked against one
+    /// image out of the next (see [`exec_gate`]).
+    exec_gate: exec_gate::ExecGate,
     /// Where this process's redirected syscalls go, if anywhere: see
     /// [`syscall_redirect`]. Outside `inner` because every syscall reads it.
     syscall_redirect: syscall_redirect::RedirectSlot,
@@ -1928,6 +1933,7 @@ impl LinuxProcess {
             futexes: Default::default(),
             itimers: Default::default(),
             aspace_lock: Mutex::new(()),
+            exec_gate: Default::default(),
             syscall_redirect: Default::default(),
             kmem: crate::kmem::KmemAccount::with_limit(0),
             child_events: Default::default(),
@@ -1961,6 +1967,12 @@ impl LinuxProcess {
     /// address-space copy. Taken BEFORE `inner` wherever both are needed.
     pub fn aspace_lock(&self) -> &Mutex<()> {
         &self.aspace_lock
+    }
+
+    /// The gate between a remote access to this process's memory or files
+    /// and the `execve` that replaces its image (see [`exec_gate`]).
+    pub fn exec_gate(&self) -> &exec_gate::ExecGate {
+        &self.exec_gate
     }
 
     /// Interval-timer slots (`setitimer(2)`), indexed by

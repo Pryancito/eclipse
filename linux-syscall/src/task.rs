@@ -1733,6 +1733,12 @@ impl Syscall<'_> {
             &past_every_check,
         )
         .await?;
+        // `exec_update_lock`: whoever checked its right to reach into this
+        // process before now checked it against the image going away, and
+        // the new one may be set-user-ID. From here no such check opens it,
+        // and no page copied on the strength of one is still in flight
+        // (`process_vm_readv`/`writev`, `pidfd_getfd`; see `ExecGate`).
+        proc.exec_gate().begin_exec().await;
         // `exec_mm_release()` -> `futex_exec_release()`: a robust lock this
         // thread holds in memory another process shares outlives the image
         // that took it, and nobody in the new one knows to unlock it. Before
