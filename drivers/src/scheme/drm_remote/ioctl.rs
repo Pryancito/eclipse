@@ -89,6 +89,20 @@ pub fn exec_cmd() -> u32 {
     (3 << 30) | (size << 16) | (0x64 << 8) | (0x40 + 0x12)
 }
 
+/// The handle a successful `DRM_NOUVEAU_GEM_NEW` made, from the driver's
+/// answer `back` ([`answer`]'s: the result, then the struct, whose first
+/// field is `info.handle`); `None` for any other command or a failure.
+pub fn gem_new_handle(cmd: u32, back: &[u8]) -> Option<u32> {
+    // DRM_COMMAND_BASE + DRM_NOUVEAU_GEM_NEW, in DRM's type.
+    if cmd & 0xff != 0x40 + 0x40 || (cmd >> 8) & 0xff != 0x64 || ioc_size(cmd) < 4 {
+        return None;
+    }
+    if (u64_at(back, 0)? as i64) < 0 {
+        return None;
+    }
+    u32_at(back, 8)
+}
+
 /// The arrays of command `cmd`'s struct, none for most.
 pub fn nested(cmd: u32) -> &'static [Array] {
     let nr = cmd & 0xff;

@@ -6,6 +6,41 @@ use super::Scheme;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+lazy_static::lazy_static! {
+    /// The handles `GEM_NEW` calls have just made, as `(pid, arg, handle)`: the
+    /// pid and argument the DRM core called the driver with, and the handle
+    /// the driver made. The core notes the handle on the file the call came on
+    /// ([`take_gem_new_made`]); it used to read it back out of the caller's
+    /// struct after the call, where another thread of the caller could have put
+    /// any number by then (another process's handle included). Bounded: an
+    /// entry nobody takes (a caller that is not the DRM core, a copy-out that
+    /// faulted) is dropped once [`GEM_NEW_MADE_MAX`] newer ones are kept.
+    static ref GEM_NEW_MADE: lock::Mutex<Vec<(u64, usize, u32)>> = lock::Mutex::new(Vec::new());
+}
+
+/// How many made-but-not-taken `GEM_NEW` handles are kept: far above the
+/// calls in flight at once (one per thread in the ioctl).
+pub const GEM_NEW_MADE_MAX: usize = 256;
+
+/// A driver's `GEM_NEW` for `pid` on argument `arg` made `handle`.
+pub fn gem_new_made(pid: u64, arg: usize, handle: u32) {
+    let mut made = GEM_NEW_MADE.lock();
+    if made.len() >= GEM_NEW_MADE_MAX {
+        made.remove(0);
+    }
+    if made.try_reserve(1).is_ok() {
+        made.push((pid, arg, handle));
+    }
+}
+
+/// The handle the driver made for the `GEM_NEW` by `pid` on `arg` that
+/// just returned, taken (the oldest such, if there are several).
+pub fn take_gem_new_made(pid: u64, arg: usize) -> Option<u32> {
+    let mut made = GEM_NEW_MADE.lock();
+    let i = made.iter().position(|&(p, a, _)| p == pid && a == arg)?;
+    Some(made.remove(i).2)
+}
+
 /// Result of [`DrmScheme::compute_launch`]: a structured stand-in for the
 /// `/proc/gpustep23` / `/proc/gpubench` text so userspace can drive compute
 /// through a DRM ioctl instead of `cat`.
@@ -1329,5 +1364,40 @@ mod tests {
         };
         assert_eq!(plane.plane_type, 1, "1 is the primary plane");
         assert_eq!(plane.possible_crtcs.count_ones(), 2);
+    }
+
+    /// The handle a `GEM_NEW` made goes to the core by the pid and argument
+    /// of the call, once, and the table stays bounded whoever never takes.
+    #[test]
+    fn a_gem_new_handle_is_taken_once_by_the_call_that_made_it() {
+        const P: u64 = 0x6e_0001;
+        gem_new_made(P, 0x1000, 7);
+        gem_new_made(P, 0x2000, 8);
+        assert_eq!(take_gem_new_made(P + 1, 0x1000), None, "another pid's");
+        assert_eq!(take_gem_new_made(P, 0x2000), Some(8));
+        assert_eq!(take_gem_new_made(P, 0x2000), None, "taken once");
+        assert_eq!(take_gem_new_made(P, 0x1000), Some(7));
+        const Q: u64 = 0x6e_0002;
+        for i in 0..(GEM_NEW_MADE_MAX as u32 + 8) {
+            gem_new_made(Q, 0x3000, i);
+        }
+        assert!(GEM_NEW_MADE.lock().len() <= GEM_NEW_MADE_MAX);
+        while take_gem_new_made(Q, 0x3000).is_some() {}
+    }
+
+    /// The kernel's end of a served card reads the handle out of the
+    /// driver's answer: the result, then the struct, handle first.
+    #[test]
+    fn the_served_answer_of_a_gem_new_carries_its_handle() {
+        use super::super::drm_remote::ioctl::gem_new_handle;
+        const GEM_NEW: u32 = 0xC030_6480;
+        let mut back = vec![0u8; 8 + 48];
+        back[8..12].copy_from_slice(&0xbfff_0042u32.to_le_bytes());
+        assert_eq!(gem_new_handle(GEM_NEW, &back), Some(0xbfff_0042));
+        back[..8].copy_from_slice(&(-22i64).to_le_bytes());
+        assert_eq!(gem_new_handle(GEM_NEW, &back), None, "a failure made none");
+        back[..8].copy_from_slice(&0i64.to_le_bytes());
+        assert_eq!(gem_new_handle(0xC030_6481, &back), None, "not GEM_NEW");
+        assert_eq!(gem_new_handle(GEM_NEW, &back[..10]), None, "short");
     }
 }

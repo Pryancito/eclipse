@@ -12716,6 +12716,11 @@ impl NvidiaGpu {
                     !sysmem,
                 );
                 req.info.handle = handle;
+                // The DRM core notes `handle` on the caller's file from here,
+                // not from the caller's struct (`scheme::drm::gem_new_made`).
+                // In udrv-nvidia the kernel's end of the link reports it.
+                #[cfg(not(feature = "process"))]
+                crate::scheme::drm::gem_new_made(file_ctx::pid_of(owner_pid), arg, handle);
                 req.info.size = size;
                 req.info.tile_flags = tile_flags;
                 // Report the domain actually used, not the one requested:

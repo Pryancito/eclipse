@@ -292,3 +292,37 @@ fn the_single_object_cap_is_only_for_memory_that_must_be_contiguous() {
 
     gem_quota::set_cap_by_placement(was);
 }
+
+/// `GEM_NEW` reports the handle it made, by the pid and the argument it
+/// was called with, for the DRM core to note on the caller's file
+/// (`scheme::drm::take_gem_new_made`): the core no longer reads it back
+/// out of the caller's struct, which the caller may have rewritten.
+#[test]
+fn gem_new_reports_the_handle_it_made_for_the_core_to_note() {
+    let _g = LOCK.lock();
+    let _live = LiveBytes::hold();
+    let gpu = gpu_rm();
+    let mut r = nv::DrmNouveauGemNew {
+        info: nv::DrmNouveauGemInfo {
+            handle: 0,
+            domain: nv::NOUVEAU_GEM_DOMAIN_GART,
+            size: 4096,
+            offset: 0,
+            map_handle: 0,
+            tile_mode: 0,
+            tile_flags: 0,
+        },
+        channel_hint: 0,
+        align: 0,
+    };
+    let arg = &mut r as *mut nv::DrmNouveauGemNew as usize;
+    assert_eq!(
+        call(&gpu, wr::<nv::DrmNouveauGemNew>(nv::NR_GEM_NEW), &mut r, A),
+        Ok(0)
+    );
+    let made = r.info.handle;
+    assert_ne!(made, 0);
+    assert_eq!(crate::scheme::drm::take_gem_new_made(A, arg), Some(made));
+    assert_eq!(crate::scheme::drm::take_gem_new_made(A, arg), None);
+    gpu.nouveau_release_process(A);
+}
