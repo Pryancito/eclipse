@@ -2309,8 +2309,7 @@ pub fn nouveau_cpu_vmo(handle: u32, phys_addr: u64, size: usize) -> Arc<VmObject
 /// holds a clone keeps its frames: every `new_physical` pins its range
 /// (`kernel_hal::dma_pin`), and the driver's free of those frames is held
 /// until the last pin goes (`drivers_dma_dealloc`, and `PhysFrame`'s drop for
-/// the contiguous VMO of a driver in a process). Let go outside the lock: it
-/// may be the last pin.
+/// a driver process's contiguous VMO). Let go outside the lock (last pin).
 pub fn nouveau_cpu_vmo_forget(handle: u32) {
     let gone = NOUVEAU_CPU_VMOS.lock().remove(&handle);
     drop(gone);
