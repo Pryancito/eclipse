@@ -1396,6 +1396,14 @@ impl Btrfs {
                 // fills with zeros, so an encrypted or truncated extent used
                 // to read back as silent garbage. Fail the read instead.
                 match FileExtent::parse(data) {
+                    // Where a mapping ends in the file is `key.offset +
+                    // num_bytes`, which every reader of this list computes:
+                    // a sum that wraps is no extent of any file.
+                    Some(FileExtent::Regular { num_bytes, .. })
+                        if key.offset.checked_add(num_bytes).is_none() =>
+                    {
+                        return Err(Error::Corrupt("file extent end"))
+                    }
                     Some(ext) => out.push((key.offset, ext, data.to_vec())),
                     None => return Err(Error::Corrupt("file extent")),
                 }
@@ -1747,7 +1755,10 @@ impl Btrfs {
                                 ..
                             }) => {
                                 if disk_bytenr != 0 {
-                                    covered = key.offset + num_bytes;
+                                    covered = key
+                                        .offset
+                                        .checked_add(num_bytes)
+                                        .ok_or(Error::Corrupt("file extent end"))?;
                                     break;
                                 }
                                 // Hole extent (disk_bytenr == 0): keep scanning
@@ -2661,6 +2672,96 @@ mod compressed_tests {
             "an extent claiming one byte past the ceiling was inflated anyway"
         );
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_compressed_mapping_whose_offset_wraps_is_corrupt_not_a_slice_panic() {
+        let path = tmpfile("wrapoff", 64 * 1024 * 1024);
+        let dev = open_dev(&path);
+        mkfs::format(&*dev, &opts()).unwrap();
+        let mut fs = Btrfs::mount(dev, false).unwrap();
+        let root = fs.root_ino();
+
+        // An honest stream, and an item whose `offset` into what it
+        // decompresses to is 4 KiB short of 2^64. `from` was that offset and
+        // `to` was `from + len`, which wraps below `from`: a slice with its
+        // start past its end, and a panic inside whatever parses the image.
+        let plain = payload(16 * 1024);
+        let z = zlib(&plain);
+        let sector = fs.vol.sectorsize as u64;
+        let disk_len = (z.len() as u64).div_ceil(sector) * sector;
+        fs.ensure_data_space(disk_len).unwrap();
+        let (bytenr, got) = fs.alloc.alloc_data(disk_len).unwrap();
+        assert_eq!(got, disk_len, "allocator split the extent");
+        let mut sectors = alloc::vec![0u8; disk_len as usize];
+        sectors[..z.len()].copy_from_slice(&z);
+        fs.vol.write_logical(bytenr, &sectors).unwrap();
+        fs.alloc.note_data_extent(bytenr, disk_len, FS_TREE, 0, 0);
+        let ino = fs
+            .create(root, "wrap", FileKind::Regular, 0o644, 0)
+            .unwrap();
+        let item = encode_compressed_regular(
+            fs.generation,
+            bytenr,
+            disk_len,
+            0u64.wrapping_sub(4096),
+            plain.len() as u64,
+            plain.len() as u64,
+        );
+        fs.tree()
+            .insert(FS_TREE, Key::new(ino, EXTENT_DATA_KEY, 0), &item)
+            .unwrap();
+        fs.apply_pending().unwrap();
+        install_csums(&mut fs, bytenr, &sectors);
+        let mut inode = fs.read_inode(ino).unwrap();
+        inode.size = plain.len() as u64;
+        inode.nbytes = plain.len() as u64;
+        inode.flags &= !(INODE_NODATASUM | INODE_NODATACOW);
+        fs.write_inode(ino, &inode).unwrap();
+        fs.commit(true).unwrap();
+        drop(fs);
+
+        let mut fs = Btrfs::mount(open_dev(&path), true).unwrap();
+        let mut back = alloc::vec![0u8; 8192];
+        assert_eq!(
+            fs.read(ino, 0, &mut back),
+            Err(Error::Corrupt("file extent"))
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_mapping_whose_end_in_the_file_wraps_is_corrupt_not_a_read_of_zeros() {
+        let path = tmpfile("wrapend", 64 * 1024 * 1024);
+        let dev = open_dev(&path);
+        mkfs::format(&*dev, &opts()).unwrap();
+        let mut fs = Btrfs::mount(dev, false).unwrap();
+        let root = fs.root_ino();
+        let ino = fs.create(root, "far", FileKind::Regular, 0o644, 0).unwrap();
+
+        // A plain extent keyed 8 KiB short of 2^64 and 16 KiB long: where it
+        // ends in the file, `key.offset + num_bytes`, wraps to 8 KiB, so the
+        // read took it for an extent entirely before the window and served
+        // zeros -- and a write through it would land wherever the wrapped
+        // arithmetic pointed.
+        let at = 0u64.wrapping_sub(8192);
+        let item = FileExtent::encode_regular(fs.generation, 13 * 1024 * 1024, 16384, 0, 16384);
+        fs.tree()
+            .insert(FS_TREE, Key::new(ino, EXTENT_DATA_KEY, at), &item)
+            .unwrap();
+        let mut inode = fs.read_inode(ino).unwrap();
+        inode.size = u64::MAX;
+        fs.write_inode(ino, &inode).unwrap();
+        fs.commit(true).unwrap();
+        drop(fs);
+
+        let mut fs = Btrfs::mount(open_dev(&path), true).unwrap();
+        let mut back = alloc::vec![0u8; 4096];
+        assert_eq!(
+            fs.read(ino, at, &mut back),
+            Err(Error::Corrupt("file extent end"))
+        );
         let _ = std::fs::remove_file(&path);
     }
 }
