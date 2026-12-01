@@ -1937,6 +1937,8 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
             if let Some(driver) = devfs::drm::get_primary_driver() {
                 driver.nouveau_release_process(pid);
             }
+            // What that freed leaves no CPU-map cache entry pinning it.
+            devfs::drm::nouveau_cpu_vmos_sweep();
         }
         zircon_object::task::set_process_exit_hook(drm_release_on_exit);
 

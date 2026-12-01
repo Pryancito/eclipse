@@ -2305,9 +2305,42 @@ pub fn nouveau_cpu_vmo(handle: u32, phys_addr: u64, size: usize) -> Arc<VmObject
     vmo
 }
 
-/// Drop the cached CPU VMO for a handle (best-effort; live Arc clones keep the pin).
+/// Drop the cached CPU VMO for a handle. A mapping or dma-buf that still
+/// holds a clone keeps its frames: every `new_physical` pins its range
+/// (`kernel_hal::dma_pin`), and the driver's free of those frames is held
+/// until the last pin goes (`drivers_dma_dealloc`, and `PhysFrame`'s drop for
+/// the contiguous VMO of a driver in a process). Let go outside the lock: it
+/// may be the last pin.
 pub fn nouveau_cpu_vmo_forget(handle: u32) {
-    NOUVEAU_CPU_VMOS.lock().remove(&handle);
+    let gone = NOUVEAU_CPU_VMOS.lock().remove(&handle);
+    drop(gone);
+}
+
+/// Drop the cached CPU VMO of every handle whose object is gone from
+/// `gem_mmap`. A cached VMO pins its frames for as long as it lives, so an
+/// entry left behind by a free that did not come through `GEM_CLOSE` (a
+/// process exit, the last framebuffer or dma-buf reference) held its memory
+/// out of the pool for the rest of the boot. A handle is never handed out
+/// twice, so one gone from the table is never mapped again.
+pub fn nouveau_cpu_vmos_sweep() -> usize {
+    let cached: Vec<u32> = NOUVEAU_CPU_VMOS.lock().keys().copied().collect();
+    let gone: Vec<u32> = cached
+        .into_iter()
+        .filter(|&h| zcore_drivers::scheme::gem_mmap::lookup(h).is_none())
+        .collect();
+    let dropped: Vec<Arc<VmObject>> = {
+        let mut map = NOUVEAU_CPU_VMOS.lock();
+        gone.iter().filter_map(|h| map.remove(h)).collect()
+    };
+    dropped.len()
+}
+
+/// [`nouveau_cpu_vmo_forget`] for an object that a release just freed, and
+/// only then: a handle still in `gem_mmap` keeps its shared VMO.
+fn nouveau_cpu_vmo_forget_if_gone(handle: u32) {
+    if zcore_drivers::scheme::gem_mmap::lookup(handle).is_none() {
+        nouveau_cpu_vmo_forget(handle);
+    }
 }
 
 mod driver_registry;
@@ -2969,6 +3002,7 @@ pub fn dmabuf_drop_gem_ref(handle_id: u32) {
             zcore_drivers::scheme::gem_mmap::dec_ref(handle_id, DMABUF_HOLDER);
         }
     }
+    nouveau_cpu_vmo_forget_if_gone(handle_id);
 }
 
 /// The holder id a KMS framebuffer's own reference on a nouveau GEM object is
@@ -3039,6 +3073,7 @@ fn fb_drop_gem_ref(handle_id: u32) {
             zcore_drivers::scheme::gem_mmap::dec_ref(handle_id, KMS_FB_HOLDER);
         }
     }
+    nouveau_cpu_vmo_forget_if_gone(handle_id);
 }
 
 /// Import a dma-buf (PRIME): the GEM handle the calling process already
