@@ -80,7 +80,7 @@ async fn connected_dgram_sendto_other_address_sends_fds_there() {
     let b = bound("/run/scm-dgram-b");
     let c = bound("/run/scm-dgram-c");
     let a = dgram();
-    a.connect_dgram(&"/run/scm-dgram-b".into()).unwrap();
+    a.connect_dgram("/run/scm-dgram-b").unwrap();
     let mut fds = vec![tagged(9)];
     assert_eq!(
         Socket::send_msg(&*a, b"to-c", to("/run/scm-dgram-c"), &mut fds),
@@ -162,7 +162,7 @@ fn several_senders(path: &'static str, connected: bool) {
         threads.push(std::thread::spawn(move || {
             let tx = dgram();
             if connected {
-                tx.connect_dgram(&path.into()).unwrap();
+                tx.connect_dgram(path).unwrap();
             }
             let dest = if connected { None } else { to(path) };
             for seq in 0..EACH {

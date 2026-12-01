@@ -39,9 +39,9 @@ async fn two_senders_reach_one_bound_socket_by_address() {
 async fn connect_names_the_destination_and_the_receiver_is_not_told() {
     let rx = bound("/run/dgram-test-b", SocketType::SOCK_DGRAM);
     let tx = dgram();
-    tx.connect_dgram(&"/run/dgram-test-b".into()).unwrap();
+    tx.connect_dgram("/run/dgram-test-b").unwrap();
     // Connecting again is allowed: there is no EISCONN for datagrams.
-    tx.connect_dgram(&"/run/dgram-test-b".into()).unwrap();
+    tx.connect_dgram("/run/dgram-test-b").unwrap();
     assert_eq!(Socket::write(&*tx, b"hola", None), Ok(4));
     assert!(rx.inner.lock().peer.is_none());
     assert_eq!(read(&rx).await, b"hola");
@@ -68,7 +68,7 @@ fn who_is_not_there_answers_as_linux() {
         Err(LxError::EPROTOTYPE)
     );
     assert_eq!(
-        tx.connect_dgram(&"/run/dgram-test-c".into()),
+        tx.connect_dgram("/run/dgram-test-c"),
         Err(LxError::EPROTOTYPE)
     );
     // No address and no destination.
@@ -79,14 +79,14 @@ fn who_is_not_there_answers_as_linux() {
 fn a_socket_connected_elsewhere_refuses_others() {
     let rx = bound("/run/dgram-test-d", SocketType::SOCK_DGRAM);
     let other = bound("/run/dgram-test-e", SocketType::SOCK_DGRAM);
-    rx.connect_dgram(&"/run/dgram-test-e".into()).unwrap();
+    rx.connect_dgram("/run/dgram-test-e").unwrap();
     let tx = dgram();
     assert_eq!(
         Socket::write(&*tx, b"x", to("/run/dgram-test-d")),
         Err(LxError::EPERM)
     );
     // Its own peer may still send to it.
-    other.connect_dgram(&"/run/dgram-test-d".into()).unwrap();
+    other.connect_dgram("/run/dgram-test-d").unwrap();
     assert_eq!(Socket::write(&*other, b"x", None), Ok(1));
 }
 
