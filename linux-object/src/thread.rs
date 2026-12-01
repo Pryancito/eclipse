@@ -712,6 +712,23 @@ fn release_robust_locks_of(thread: &Thread) {
                     }
                     if wake {
                         futex.wake(1);
+                        // A PI waiter is on whichever queue ITS flags chose,
+                        // and `FUTEX_LOCK_PI | FUTEX_PRIVATE_FLAG` on a word
+                        // in shared memory -- a non-pshared PI mutex that
+                        // happens to live in a `MAP_SHARED` page -- sleeps on
+                        // the per-process table, not the shared futex woken
+                        // above. Linux reaches it through the lock's
+                        // pi_state whatever the flags; with none here, wake
+                        // that queue too when it is a different one. A
+                        // second woken waiter only loses the retry and
+                        // sleeps again.
+                        if lock.pi {
+                            if let Some(private) = proc.linux().get_futex(lock.addr) {
+                                if !Arc::ptr_eq(&private, &futex) {
+                                    private.wake(1);
+                                }
+                            }
+                        }
                     }
                     break;
                 }
