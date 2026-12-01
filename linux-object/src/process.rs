@@ -1919,6 +1919,7 @@ impl LinuxProcess {
         files.insert(2.into(), stderr);
 
         ensure_a_kill_wakes_the_waits();
+        crate::kmem_zircon::install();
         note_process_created();
         LinuxProcess {
             root_inode: RwLock::new(root_inode),

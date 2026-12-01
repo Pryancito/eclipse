@@ -68,7 +68,7 @@ impl Syscall<'_> {
             "port.queue: handle={:#x}, packet={:?}",
             handle_value, packet
         );
-        port.push_user(packet)?;
+        port.push_user_charged(packet, queue_account(proc))?;
         Ok(())
     }
 }

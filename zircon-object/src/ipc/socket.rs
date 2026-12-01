@@ -30,6 +30,9 @@ struct SocketInner {
     datagram_len: VecDeque<usize>,
     read_threshold: usize,
     read_disabled: bool,
+    /// Who the bytes in `data` are charged to, in order: see
+    /// [`Socket::write_charged`].
+    charges: ChargedRuns,
 }
 
 const SOCKET_SIZE: usize = 128 * 2048;
@@ -113,6 +116,14 @@ impl Socket {
     /// **ZxError::SHOULD_WAIT**. Attempting to write a packet larger than the datagram socket's
     /// capacity will fail with **ZxError::OUT_OF_RANGE**.
     pub fn write(&self, data: &[u8]) -> ZxResult<usize> {
+        self.write_charged(data, None)
+    }
+
+    /// [`write`](Self::write), with the bytes written charged to `to` while
+    /// they are in the peer's buffer (see [`QueueAccount`]): `NO_MEMORY`,
+    /// and nothing written, when it refuses them. They are given back as
+    /// they are read, and all at once when the buffer is freed.
+    pub fn write_charged(&self, data: &[u8], to: Option<Arc<dyn QueueAccount>>) -> ZxResult<usize> {
         if self.base.signal().contains(Signal::SOCKET_WRITE_DISABLED) {
             return Err(ZxError::BAD_STATE);
         }
@@ -127,7 +138,7 @@ impl Socket {
         //
         // The signals of BOTH ends that this write changes are changed under
         // the peer's lock, the one that decided them: see `write_data`.
-        peer.write_data(data, Some(self))
+        peer.write_data(data, Some(self), to)
     }
 
     /// Return the number of bytes a write would consume from the user buffer.
@@ -177,7 +188,12 @@ impl Socket {
     /// go, from values measured then: a `read` that made room in between and
     /// set the writer's `WRITABLE` was overwritten by the late clear, and a
     /// writer parked on `WRITABLE` slept for ever on a socket with room.
-    fn write_data(&self, data: &[u8], writer: Option<&Socket>) -> ZxResult<usize> {
+    fn write_data(
+        &self,
+        data: &[u8],
+        writer: Option<&Socket>,
+        to: Option<Arc<dyn QueueAccount>>,
+    ) -> ZxResult<usize> {
         {
             let mut inner = self.inner.lock();
             // Writes into this buffer are disabled exactly when this end will
@@ -203,13 +219,17 @@ impl Socket {
                 return Err(ZxError::SHOULD_WAIT);
             }
             let write_size = data.len().min(rest_size);
-            let actual_count = if self.flags.contains(SocketFlags::DATAGRAM) {
+            if self.flags.contains(SocketFlags::DATAGRAM) {
                 if data.len() > SOCKET_SIZE {
                     return Err(ZxError::OUT_OF_RANGE);
                 }
                 if data.len() > rest_size {
                     return Err(ZxError::SHOULD_WAIT);
                 }
+            }
+            // Charged before anything goes in, so a refusal writes nothing.
+            inner.charges.charge(to, write_size)?;
+            let actual_count = if self.flags.contains(SocketFlags::DATAGRAM) {
                 Self::write_datagram(&mut inner, &data[..write_size])?
             } else {
                 Self::write_stream(&mut inner, &data[..write_size])
@@ -389,6 +409,10 @@ impl Socket {
             }
         };
         let read_size = data.len().min(datagram_len);
+        if !peek {
+            // The whole datagram goes, however much of it fits.
+            inner.charges.release(datagram_len);
+        }
         if peek {
             for (i, x) in inner.data.iter().take(read_size).enumerate() {
                 data[i] = *x;
@@ -404,6 +428,9 @@ impl Socket {
     /// Takes the guard its caller already holds; see [`Socket::read`].
     fn read_stream(inner: &mut SocketInner, data: &mut [u8], peek: bool) -> usize {
         let read_size = data.len().min(inner.data.len());
+        if !peek {
+            inner.charges.release(read_size);
+        }
         if peek {
             for (i, x) in inner.data.iter().take(read_size).enumerate() {
                 data[i] = *x;
@@ -1062,7 +1089,10 @@ mod tests {
 
         // What `end0.write` reaches once the shutdown is done, whatever it saw
         // of the signal word on its way here.
-        assert_eq!(end1.write_data(b"x", None).unwrap_err(), ZxError::BAD_STATE);
+        assert_eq!(
+            end1.write_data(b"x", None, None).unwrap_err(),
+            ZxError::BAD_STATE
+        );
         assert_eq!(
             end1.read(false, &mut [0u8; 8]).unwrap_err(),
             ZxError::BAD_STATE,
@@ -1072,7 +1102,10 @@ mod tests {
         // And the reader's own shutdown closes the same door.
         let (end0, end1) = Socket::create(0).unwrap();
         end1.shutdown(true, false).unwrap();
-        assert_eq!(end1.write_data(b"x", None).unwrap_err(), ZxError::BAD_STATE);
+        assert_eq!(
+            end1.write_data(b"x", None, None).unwrap_err(),
+            ZxError::BAD_STATE
+        );
         drop(end0);
     }
 
@@ -1289,6 +1322,41 @@ mod tests {
             // Kept empty: every read drains it, every write fills one byte.
             signals_follow_a_concurrent_reader_and_writer(0, 1, 4096)
         });
+    }
+
+    /// Bytes charged to their writer's account are held while they are in
+    /// the buffer: `NO_MEMORY` and nothing written past the limit, given
+    /// back as they are read (a datagram whole, however much of it fits),
+    /// and given back with the buffer when its endpoint dies.
+    #[test]
+    fn charged_bytes_are_given_back_on_read_and_on_the_endpoints_death() {
+        use crate::object::test_account::TestAccount;
+        let account = TestAccount::with_limit(100);
+        let to = || Some(account.clone() as Arc<dyn QueueAccount>);
+        let (writer, reader) = Socket::create(0).unwrap();
+        assert_eq!(writer.write_charged(&[1; 60], to()), Ok(60));
+        assert_eq!(
+            writer.write_charged(&[2; 60], to()),
+            Err(ZxError::NO_MEMORY)
+        );
+        assert_eq!(reader.get_info().rx_buf_size, 60, "nothing was written");
+        writer.write(&[3; 10]).unwrap();
+        let mut buf = [0u8; 50];
+        assert_eq!(reader.read(true, &mut buf), Ok(50));
+        assert_eq!(account.charged(), 60, "a peek gives nothing back");
+        assert_eq!(reader.read(false, &mut buf), Ok(50));
+        assert_eq!(account.charged(), 10, "a read gives back what it took");
+        assert_eq!(reader.read(false, &mut buf), Ok(20));
+        assert_eq!(account.charged(), 0);
+        writer.write_charged(&[4; 30], to()).unwrap();
+        drop(reader);
+        assert_eq!(account.charged(), 0, "the endpoint's death gives back");
+
+        let (writer, reader) = Socket::create(SocketFlags::DATAGRAM.bits()).unwrap();
+        writer.write_charged(&[5; 40], to()).unwrap();
+        let mut small = [0u8; 4];
+        assert_eq!(reader.read(false, &mut small), Ok(4));
+        assert_eq!(account.charged(), 0, "a datagram goes whole");
     }
 
     #[test]

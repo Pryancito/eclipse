@@ -62,7 +62,8 @@ impl Syscall<'_> {
                 MMUFlags::WRITE,
             )?;
         }
-        let actual_count = socket.write(user_bytes.as_slice(write_size)?)?;
+        let actual_count =
+            socket.write_charged(user_bytes.as_slice(write_size)?, queue_account(proc))?;
         actual_count_ptr.write_if_not_null(actual_count)?;
         Ok(())
     }

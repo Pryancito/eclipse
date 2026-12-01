@@ -153,7 +153,7 @@ impl Syscall<'_> {
             num_handles,
             false,
         )?;
-        let pending = channel.write_counted(message)?;
+        let pending = channel.write_charged(message, queue_account(proc))?;
         self.report_channel_full(pending).await;
         Ok(())
     }
@@ -223,7 +223,7 @@ impl Syscall<'_> {
         // well as on the close, which made the test a coin flip decided by
         // which of the two happened within the millisecond.
         let cancel_token = channel.on_handle_lost();
-        let (pending, future) = channel.call_counted(message)?;
+        let (pending, future) = channel.call_charged(message, queue_account(proc))?;
         // The request is on the peer's queue before the wait, so the one
         // that went past the limit owes the exception now, as a write would.
         self.report_channel_full(pending).await;
@@ -293,7 +293,7 @@ impl Syscall<'_> {
         // well as on the close, which made the test a coin flip decided by
         // which of the two happened within the millisecond.
         let cancel_token = channel.on_handle_lost();
-        let (pending, future) = channel.call_counted(message)?;
+        let (pending, future) = channel.call_charged(message, queue_account(proc))?;
         // The request is on the peer's queue before the wait, so the one
         // that went past the limit owes the exception now, as a write would.
         self.report_channel_full(pending).await;
@@ -391,7 +391,7 @@ impl Syscall<'_> {
             num_handles,
             false,
         )?;
-        let pending = channel.write_counted(message)?;
+        let pending = channel.write_charged(message, queue_account(proc))?;
         self.report_channel_full(pending).await;
         Ok(())
     }

@@ -640,6 +640,129 @@ fn reply_wait_writes_the_reply_and_needs_read_and_write() {
     assert_eq!(reply_then(&proc, &args).err(), Some(ZxError::ACCESS_DENIED));
 }
 
+// ---- what a Linux process queues in Zircon objects is charged ----------
+
+/// A Linux process filling a channel nobody reads is stopped by its own
+/// kernel memory quota -- `NO_MEMORY`, nothing queued -- and not by the
+/// kernel heap. What it queued comes back as it is read, and the rest when
+/// the reading end dies with it unread.
+#[test]
+fn a_linux_process_filling_a_channel_hits_its_quota() {
+    use zircon_object::object::queue_account;
+    let proc = a_process();
+    let kmem = proc.linux().kmem().clone();
+    kmem.set_limit(kmem.charged() + 64 * 1024);
+    let before = kmem.charged();
+    let msg = || MessagePacket {
+        data: alloc::vec![0; 1024],
+        handles: Vec::new(),
+    };
+    let cost = msg().cost();
+    let (writer, reader) = Channel::create();
+    let mut queued = 0;
+    let refused = loop {
+        match writer.write_charged(msg(), queue_account(&proc)) {
+            Ok(_) => queued += 1,
+            Err(e) => break e,
+        }
+        assert!(queued < 1000, "never refused");
+    };
+    assert_eq!(refused, ZxError::NO_MEMORY);
+    assert!(queued > 10, "{} messages before the quota", queued);
+    assert_eq!(kmem.charged() - before, queued * cost);
+    reader.read().unwrap();
+    assert_eq!(
+        kmem.charged() - before,
+        (queued - 1) * cost,
+        "a read gives back"
+    );
+    drop(reader);
+    assert_eq!(
+        kmem.charged(),
+        before,
+        "the reader's death gives back the rest"
+    );
+    drop(writer);
+
+    // The gateway's own reply path is charged the same way.
+    let mut reply = [0u8; 1024];
+    let mut actual = 0u32;
+    let (value, peer) = a_channel(&proc, Rights::DEFAULT_CHANNEL);
+    let args = [
+        value as usize,
+        ptr(&mut reply),
+        1024,
+        0,
+        0,
+        ptr(&mut actual),
+    ];
+    let mut sent = 0;
+    let refused = loop {
+        match reply_then(&proc, &args) {
+            Ok(_) => sent += 1,
+            Err(e) => break e,
+        }
+        assert!(sent < 1000, "never refused");
+    };
+    assert_eq!(refused, ZxError::NO_MEMORY);
+    drop(peer);
+    assert_eq!(kmem.charged(), before, "and given back with the queue");
+}
+
+/// The same for a socket's bytes and a port's user packets.
+#[test]
+fn a_linux_process_is_charged_for_socket_bytes_and_port_packets() {
+    use zircon_object::ipc::Socket;
+    use zircon_object::object::queue_account;
+    use zircon_object::signal::{PayloadRepr, Port, PortPacketRepr};
+    let proc = a_process();
+    let kmem = proc.linux().kmem().clone();
+    kmem.set_limit(kmem.charged() + 16 * 1024);
+    let before = kmem.charged();
+
+    let (writer, reader) = Socket::create(0).unwrap();
+    assert_eq!(
+        writer.write_charged(&[0; 12 * 1024], queue_account(&proc)),
+        Ok(12 * 1024)
+    );
+    assert_eq!(
+        writer.write_charged(&[0; 8 * 1024], queue_account(&proc)),
+        Err(ZxError::NO_MEMORY)
+    );
+    let mut buf = alloc::vec![0u8; 4096];
+    reader.read(false, &mut buf).unwrap();
+    assert_eq!(kmem.charged() - before, 8 * 1024, "a read gives back");
+    drop(reader);
+    assert_eq!(kmem.charged(), before, "the reader's death gives back");
+    drop(writer);
+
+    let port = Port::new(0).unwrap();
+    let mut packets = 0;
+    let refused = loop {
+        let packet = PortPacketRepr {
+            key: packets,
+            status: 0,
+            data: PayloadRepr::User([0; 32]),
+        };
+        match port.push_user_charged(packet, queue_account(&proc)) {
+            Ok(()) => packets += 1,
+            Err(e) => break e,
+        }
+        assert!(packets < 100_000, "never refused");
+    };
+    assert_eq!(refused, ZxError::NO_MEMORY);
+    drop(port);
+    assert_eq!(kmem.charged(), before, "the port's death gives back");
+}
+
+/// A Zircon process has no Linux account and is charged nothing.
+#[test]
+fn a_zircon_process_is_not_charged() {
+    let _linux = a_process(); // the hook is in place
+    let proc = Process::create(&zircon_object::task::ROOT_JOB.clone(), "zircon").unwrap();
+    assert!(zircon_object::object::queue_account(&proc).is_none());
+}
+
 #[test]
 fn reply_wait_obeys_the_channel_pending_limit() {
     let proc = a_process();

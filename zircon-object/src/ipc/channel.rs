@@ -31,7 +31,7 @@ pub struct Channel {
     base: KObjectBase,
     _counter: CountHelper,
     peer: Weak<Channel>,
-    recv_queue: Mutex<VecDeque<T>>,
+    recv_queue: Mutex<MsgQueue>,
     call_reply: Mutex<ReplyTable>,
     next_txid: AtomicU32,
 }
@@ -110,6 +110,52 @@ impl ReplyTable {
 
 type T = MessagePacket;
 type TxID = u32;
+
+/// An endpoint's unread messages and what they are charged to: see
+/// [`QueueAccount`]. Read through `Deref`; every change goes through the
+/// methods, which keep the two in step.
+#[derive(Default)]
+struct MsgQueue {
+    msgs: VecDeque<T>,
+    charges: ChargedRuns,
+}
+
+impl core::ops::Deref for MsgQueue {
+    type Target = VecDeque<T>;
+    fn deref(&self) -> &VecDeque<T> {
+        &self.msgs
+    }
+}
+
+impl MsgQueue {
+    /// Charge a message of `cost` about to be queued to `to`, or
+    /// `NO_MEMORY`. Uncharged messages (`to` is `None`) are counted too, so
+    /// what is read later is given back to the right account: see
+    /// `ChargedRuns`.
+    #[inline(always)]
+    fn charge(&mut self, to: Option<Arc<dyn QueueAccount>>, cost: usize) -> ZxResult {
+        self.charges.charge(to, cost)
+    }
+
+    /// Queue `msg`, charged by [`charge`](Self::charge) just before.
+    #[inline(always)]
+    fn push_back(&mut self, msg: T) {
+        self.msgs.push_back(msg);
+    }
+
+    #[inline(always)]
+    fn pop_front(&mut self) -> Option<T> {
+        let msg = self.msgs.pop_front()?;
+        self.charges.release(msg.cost());
+        Some(msg)
+    }
+
+    /// Every message, with every charge given back.
+    fn take_all(&mut self) -> VecDeque<T> {
+        self.charges.clear();
+        core::mem::take(&mut self.msgs)
+    }
+}
 
 /// How many messages one endpoint may hold unread before the writer that
 /// put one more there is told about it: Zircon's `kMaxPendingMessageCount`.
@@ -206,7 +252,15 @@ impl Channel {
     /// [`MAX_PENDING_MESSAGE_COUNT`]. A reply that a parked `call` took
     /// counts as nothing pending.
     pub fn write_counted(&self, msg: T) -> ZxResult<usize> {
-        self.write_below(msg, usize::MAX)
+        self.write_below(msg, usize::MAX, None)
+    }
+
+    /// [`write_counted`](Self::write_counted), with the message charged to
+    /// `to` while it is queued (see [`QueueAccount`]): `NO_MEMORY`, and
+    /// nothing queued, when the account refuses it. A reply that a parked
+    /// `call` takes is queued nowhere and charged nothing.
+    pub fn write_charged(&self, msg: T, to: Option<Arc<dyn QueueAccount>>) -> ZxResult<usize> {
+        self.write_below(msg, usize::MAX, to)
     }
 
     /// Write a packet unless the peer already holds `limit` messages
@@ -219,11 +273,26 @@ impl Channel {
     /// gateway's `ECLIPSE_CHANNEL_REPLY_WAIT` -- and must still keep a peer
     /// that never reads to [`MAX_PENDING_MESSAGE_COUNT`]. A reply that a
     /// parked `call` takes is never refused: it queues nothing.
-    pub fn write_within(&self, msg: T, limit: usize) -> ZxResult {
-        self.write_below(msg, limit).map(|_| ())
+    ///
+    /// The message is charged to `to` as by [`write_charged`](Self::write_charged).
+    pub fn write_within(
+        &self,
+        msg: T,
+        limit: usize,
+        to: Option<Arc<dyn QueueAccount>>,
+    ) -> ZxResult {
+        self.write_below(msg, limit, to).map(|_| ())
     }
 
-    fn write_below(&self, msg: T, limit: usize) -> ZxResult<usize> {
+    // Inlined so that the uncharged writers' `None` is a constant: no
+    // account to pass along or drop on the way.
+    #[inline(always)]
+    fn write_below(
+        &self,
+        msg: T,
+        limit: usize,
+        to: Option<Arc<dyn QueueAccount>>,
+    ) -> ZxResult<usize> {
         let peer = self.peer.upgrade().ok_or(ZxError::PEER_CLOSED)?;
         // check first 4 bytes: whether it is a call reply?
         let txid = msg.get_txid();
@@ -245,7 +314,7 @@ impl Channel {
         } else {
             msg
         };
-        peer.push_general_below(msg, limit)
+        peer.push_general_below(msg, limit, to)
     }
 
     /// Send a message to a channel and await a reply.
@@ -279,7 +348,18 @@ impl Channel {
     #[allow(clippy::type_complexity)]
     pub fn call_counted(
         self: &Arc<Self>,
+        msg: T,
+    ) -> ZxResult<(usize, impl Future<Output = ZxResult<T>> + '_)> {
+        self.call_charged(msg, None)
+    }
+
+    /// [`call_counted`](Self::call_counted), with the request charged to
+    /// `to` while it is queued, as by [`write_charged`](Self::write_charged).
+    #[allow(clippy::type_complexity)]
+    pub fn call_charged(
+        self: &Arc<Self>,
         mut msg: T,
+        to: Option<Arc<dyn QueueAccount>>,
     ) -> ZxResult<(usize, impl Future<Output = ZxResult<T>> + '_)> {
         assert!(msg.data.len() >= 4);
         let peer = self.peer.upgrade().ok_or(ZxError::PEER_CLOSED)?;
@@ -296,7 +376,7 @@ impl Channel {
             txid,
             done: false,
         };
-        let pending = peer.push_general(msg)?;
+        let pending = peer.push_general_below(msg, usize::MAX, to)?;
         Ok((pending, reply))
     }
 
@@ -304,15 +384,31 @@ impl Channel {
     /// are queued with it, the limit included: see
     /// [`MAX_PENDING_MESSAGE_COUNT`] for why none is ever refused.
     fn push_general(&self, msg: T) -> ZxResult<usize> {
-        self.push_general_below(msg, usize::MAX)
+        self.push_general_below(msg, usize::MAX, None)
     }
 
     /// [`push_general`](Self::push_general), refused with `SHOULD_WAIT`
-    /// when `limit` messages are already queued.
-    fn push_general_below(&self, msg: T, limit: usize) -> ZxResult<usize> {
+    /// when `limit` messages are already queued, and with `NO_MEMORY` when
+    /// `to` refuses its charge. A refused message is dropped -- its handles
+    /// closed, as a failed `zx_channel_write` closes them -- once the queue's
+    /// lock is let go.
+    #[inline(always)]
+    fn push_general_below(
+        &self,
+        msg: T,
+        limit: usize,
+        to: Option<Arc<dyn QueueAccount>>,
+    ) -> ZxResult<usize> {
         let mut send_queue = self.recv_queue.lock();
         if send_queue.len() >= limit {
+            drop(send_queue);
+            drop(msg);
             return Err(ZxError::SHOULD_WAIT);
+        }
+        if let Err(e) = send_queue.charge(to, msg.cost()) {
+            drop(send_queue);
+            drop(msg);
+            return Err(e);
         }
         send_queue.push_back(msg);
         if send_queue.len() == 1 {
@@ -436,7 +532,7 @@ impl Drop for Channel {
             if queue.iter().all(|msg| msg.handles.is_empty()) {
                 return;
             }
-            core::mem::take(&mut *queue).into()
+            queue.take_all().into()
         };
         drop_unread(unread);
     }
@@ -644,7 +740,7 @@ fn find_garbage(start: Arc<Channel>, extra: usize) -> (Vec<T>, Vec<WalkNode>) {
     }
     let mut garbage = Vec::new();
     for node in nodes.iter().filter(|node| !node.live) {
-        garbage.extend(core::mem::take(&mut *node.channel.recv_queue.lock()));
+        garbage.extend(node.channel.recv_queue.lock().take_all());
     }
     (garbage, nodes)
 }
@@ -664,7 +760,10 @@ fn drop_unread(mut unread: Vec<T>) {
                 };
                 if let Some(channel) = Arc::into_inner(channel) {
                     unread.extend(
-                        core::mem::take(&mut *channel.recv_queue.lock())
+                        channel
+                            .recv_queue
+                            .lock()
+                            .take_all()
                             .into_iter()
                             .filter(|msg| !msg.handles.is_empty()),
                     );
@@ -687,6 +786,15 @@ pub struct MessagePacket {
 }
 
 impl MessagePacket {
+    /// What this message costs the kernel's heap while it is queued, as it
+    /// is charged to its writer: its bytes, its handles and itself.
+    #[inline(always)]
+    pub fn cost(&self) -> usize {
+        self.data.len()
+            + self.handles.len() * core::mem::size_of::<Handle>()
+            + core::mem::size_of::<MessagePacket>()
+    }
+
     /// Set txid (the first 4 bytes)
     pub fn set_txid(&mut self, txid: TxID) {
         if self.data.len() >= core::mem::size_of::<TxID>() {
@@ -1049,19 +1157,21 @@ mod tests {
     fn a_write_within_a_limit_is_refused_once_the_peer_holds_that_many() {
         let (channel0, channel1) = Channel::create();
         for _ in 0..3 {
-            channel0.write_within(message(b"fill"), 3).unwrap();
+            channel0.write_within(message(b"fill"), 3, None).unwrap();
         }
         assert_eq!(
-            channel0.write_within(message(b"one too many"), 3),
+            channel0.write_within(message(b"one too many"), 3, None),
             Err(ZxError::SHOULD_WAIT)
         );
         assert_eq!(channel0.peer_pending(), 3, "nothing was queued");
         channel1.read().unwrap();
-        channel0.write_within(message(b"room again"), 3).unwrap();
+        channel0
+            .write_within(message(b"room again"), 3, None)
+            .unwrap();
         assert_eq!(channel0.peer_pending(), 3);
 
         let (caller, callee) = Channel::create();
-        callee.write_within(message(b"fill"), 1).unwrap();
+        callee.write_within(message(b"fill"), 1, None).unwrap();
         let mut call: Pin<Box<dyn Future<Output = ZxResult<MessagePacket>>>> =
             Box::pin(caller.call(message(b"call")));
         assert!(call
@@ -1070,7 +1180,7 @@ mod tests {
             .is_pending());
         let request = callee.read().unwrap();
         assert_eq!(
-            callee.write_within(request, 1),
+            callee.write_within(request, 1, None),
             Ok(()),
             "a reply the parked call takes queues nothing"
         );
@@ -1078,6 +1188,61 @@ mod tests {
             call.as_mut().poll(&mut Context::from_waker(Waker::noop())),
             Poll::Ready(Ok(_))
         ));
+    }
+
+    /// A charged write holds its message's cost on the writer's account
+    /// while it is queued: refused with `NO_MEMORY` (nothing queued, its
+    /// handles closed) past the account's limit, given back by the read,
+    /// and given back when the endpoint dies with it unread.
+    #[test]
+    fn a_charged_message_is_given_back_on_read_and_on_the_endpoints_death() {
+        use crate::object::test_account::TestAccount;
+        let cost = message(b"0123456789").cost();
+        let account = TestAccount::with_limit(3 * cost);
+        let to = || Some(account.clone() as Arc<dyn QueueAccount>);
+        let (writer, reader) = Channel::create();
+        for _ in 0..3 {
+            writer.write_charged(message(b"0123456789"), to()).unwrap();
+        }
+        assert_eq!(account.charged(), 3 * cost);
+        let event = crate::signal::Event::new();
+        let mut refused = message(b"0123456789");
+        refused
+            .handles
+            .push(Handle::new(event.clone(), Rights::DEFAULT_EVENT));
+        assert_eq!(
+            writer.write_charged(refused, to()),
+            Err(ZxError::NO_MEMORY),
+            "the quota, not the heap"
+        );
+        assert_eq!(reader.recv_queue.lock().len(), 3, "nothing was queued");
+        assert_eq!(
+            event.handle_count(),
+            0,
+            "the refused message's handle is closed"
+        );
+        // Uncharged messages between charged ones take nothing back early.
+        writer.write(message(b"free")).unwrap();
+        reader.read().unwrap();
+        assert_eq!(account.charged(), 2 * cost, "the read gives back");
+        writer.write_charged(message(b"0123456789"), to()).unwrap();
+        assert_eq!(account.charged(), 3 * cost);
+        drop(writer);
+        assert_eq!(account.charged(), 3 * cost, "unread, still held");
+        drop(reader);
+        assert_eq!(account.charged(), 0, "the endpoint's death gives back");
+
+        // And a reply a parked call takes is queued nowhere, charged nothing.
+        let (caller, callee) = Channel::create();
+        let mut call: Pin<Box<dyn Future<Output = ZxResult<MessagePacket>>>> =
+            Box::pin(caller.call(message(b"call")));
+        assert!(call
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        let request = callee.read().unwrap();
+        callee.write_charged(request, to()).unwrap();
+        assert_eq!(account.charged(), 0);
     }
 
     /// A `call` is a write to the peer, and the one past the limit says so

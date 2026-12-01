@@ -109,8 +109,9 @@ use {
     kernel_hal::sync::{HeldByCurrentCpu, Mutex},
 };
 
-pub use {super::*, clock::*, counter::*, handle::*, kick::*, rights::*, signal::*};
+pub use {super::*, charge::*, clock::*, counter::*, handle::*, kick::*, rights::*, signal::*};
 
+mod charge;
 mod clock;
 mod counter;
 mod handle;
