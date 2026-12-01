@@ -35,6 +35,7 @@ use zircon_object::{
 
 /// Where a process's arguments and environment are in its own memory.
 mod arg_area;
+pub mod exec_gate;
 /// The thread a child was forked by, and what its exit tells the child.
 mod forking_thread;
 pub mod remote_memory;
@@ -658,6 +659,7 @@ impl NewChild for Process {
             futexes: Default::default(),
             itimers: crate::time::Itimers::forked(&linux_parent_inner.limits),
             aspace_lock: Mutex::new(()),
+            exec_gate: Default::default(),
             syscall_redirect: syscall_redirect::RedirectSlot::forked(
                 &linux_parent.syscall_redirect,
             ),
@@ -1367,6 +1369,9 @@ pub struct LinuxProcess {
     /// layout — so a fault on another thread cannot deadlock against a fork
     /// holding this.
     aspace_lock: Mutex<()>,
+    /// `exec_update_lock`: what keeps a remote access checked against one
+    /// image out of the next (see [`exec_gate`]).
+    exec_gate: exec_gate::ExecGate,
     /// Where this process's redirected syscalls go, if anywhere: see
     /// [`syscall_redirect`]. Outside `inner` because every syscall reads it.
     syscall_redirect: syscall_redirect::RedirectSlot,
@@ -1928,6 +1933,7 @@ impl LinuxProcess {
             futexes: Default::default(),
             itimers: Default::default(),
             aspace_lock: Mutex::new(()),
+            exec_gate: Default::default(),
             syscall_redirect: Default::default(),
             kmem: crate::kmem::KmemAccount::with_limit(0),
             child_events: Default::default(),
@@ -1961,6 +1967,12 @@ impl LinuxProcess {
     /// address-space copy. Taken BEFORE `inner` wherever both are needed.
     pub fn aspace_lock(&self) -> &Mutex<()> {
         &self.aspace_lock
+    }
+
+    /// The gate between a remote access to this process's memory or files
+    /// and the `execve` that replaces its image (see [`exec_gate`]).
+    pub fn exec_gate(&self) -> &exec_gate::ExecGate {
+        &self.exec_gate
     }
 
     /// Interval-timer slots (`setitimer(2)`), indexed by
@@ -2969,10 +2981,12 @@ impl LinuxProcess {
                 .map(|f| inner.epoll_forget_plan(vec![(fd, f.clone())]));
             (removed, forget)
         };
+        // Dropped first: the plan's run may collect unix sockets (`gc`).
+        let closed = removed.map(drop).ok_or(LxError::EBADF);
         if let Some(forget) = forget {
             forget.run();
         }
-        removed.map(drop).ok_or(LxError::EBADF)
+        closed
     }
 
     /// Whether `pid` is a tracked child of this process (live or not yet reaped).
@@ -3014,13 +3028,13 @@ impl LinuxProcess {
             let forget = inner.epoll_forget_plan(removed.clone());
             (removed, forget)
         };
-        forget.run();
         for (fd, f) in removed {
             // DRM diagnostics: see fs::drm_fd_desc.
             if let Some(desc) = crate::fs::drm_fd_desc(&f) {
                 debug!("[drm] fd {:?} ({}) closed by close_range", fd, desc);
             }
         }
+        forget.run();
     }
 
     /// Get root INode of the process.
@@ -4169,7 +4183,6 @@ impl LinuxProcess {
             let forget = inner.epoll_forget_plan(removed.clone());
             (removed, forget, inner.execute_path.clone())
         };
-        forget.run();
         for (fd, f) in removed {
             // DRM diagnostics: removal of a DRM/dmabuf fd — see
             // fs::drm_fd_desc. debug level: this is NORMAL CLOEXEC behavior
@@ -4199,6 +4212,7 @@ impl LinuxProcess {
                 }
             }
         }
+        forget.run();
     }
 
     /// Insert a `SemArray` and return its ID
@@ -5913,113 +5927,6 @@ pub async fn killable_on<F: Future>(thread: &Arc<Thread>, future: F) -> Option<F
     }
 }
 
-/// The parking half of an interruptible wait on a Linux thread: wake when a
-/// signal is queued to `thread` -- blocked or not, which is what a
-/// `sigtimedwait` on a blocked set needs -- or when a deadline passes.
-///
-/// The protocol is two calls per pass, [`Self::prepare`] then
-/// [`Self::park`], with the caller's own look at its condition in between:
-/// `prepare` clears the wake bits BEFORE the look, so a signal queued after
-/// the look sets a bit again and the park returns at once. A stale deadline
-/// bit from an earlier pass only costs one spurious pass.
-pub struct SignalPark {
-    thread: Arc<Thread>,
-    object: Arc<dyn KernelObject>,
-    armed: bool,
-    /// The deadline's timer, taken out when the park ends before it.
-    timer: Option<kernel_hal::deadline::TimerId>,
-    /// The number of its waker's place on the thread, once it has it: see
-    /// [`Self::park`].
-    wait: Option<u64>,
-}
-
-impl Drop for SignalPark {
-    fn drop(&mut self) {
-        if let Some(timer) = self.timer.take() {
-            kernel_hal::timer::timer_cancel(timer);
-        }
-        if let Some(wait) = self.wait.take() {
-            use crate::thread::ThreadExt;
-            if let Some(ext) = self.thread.linux_ext() {
-                ext.unpark_waiter(wait);
-            }
-        }
-    }
-}
-
-impl SignalPark {
-    /// A park on `thread`.
-    pub fn new(thread: &Arc<Thread>) -> Self {
-        SignalPark {
-            thread: thread.clone(),
-            object: thread.clone(),
-            armed: false,
-            timer: None,
-            wait: None,
-        }
-    }
-
-    /// Clear the wake bits. Call this before looking at the condition the
-    /// park waits for, never after.
-    pub fn prepare(&self) {
-        self.object.signal_clear(SIGNAL_WAKE | SLEEP_DEADLINE);
-    }
-
-    /// Wait for a signal queued to the thread, or for `deadline` (`None`:
-    /// only a signal ends the wait). The deadline timer is armed once per
-    /// park, on the first call that passes one.
-    pub async fn park(&mut self, deadline: Option<core::time::Duration>) {
-        // With no deadline, the waker goes in the thread's own place for
-        // it, which every path that sets `SIGNAL_WAKE` wakes: no observer
-        // made, kept and swept on the thread object per park, which was
-        // most of what a blocking syscall cost to wait. Only when another
-        // wait of the thread has the place does it park on the bit.
-        if deadline.is_none() && self.park_in_place().await {
-            return;
-        }
-        if let Some(deadline) = deadline {
-            if !self.armed {
-                self.armed = true;
-                // Weak: the timer must not keep a dead thread's object alive
-                // for the length of a long sleep.
-                let weak = Arc::downgrade(&self.thread);
-                self.timer = kernel_hal::timer::timer_set_cancellable(
-                    deadline,
-                    Box::new(move |_now| {
-                        if let Some(thread) = weak.upgrade() {
-                            thread.signal_set(SLEEP_DEADLINE);
-                        }
-                    }),
-                );
-            }
-        }
-        self.object.wait_signal(SIGNAL_WAKE | SLEEP_DEADLINE).await;
-    }
-
-    /// [`Self::park`] on the thread's place for a waker: `false`, at once,
-    /// when another wait has it.
-    async fn park_in_place(&mut self) -> bool {
-        use crate::thread::ThreadExt;
-        let thread = self.thread.clone();
-        let Some(ext) = thread.linux_ext() else {
-            return false;
-        };
-        let wait = &mut self.wait;
-        core::future::poll_fn(|cx| {
-            // Parked before the look, so that a bit set after the look
-            // finds the waker.
-            if !ext.park_waiter(wait, cx.waker()) {
-                return core::task::Poll::Ready(false);
-            }
-            if thread.signal().intersects(SIGNAL_WAKE | SLEEP_DEADLINE) {
-                return core::task::Poll::Ready(true);
-            }
-            core::task::Poll::Pending
-        })
-        .await
-    }
-}
-
 /// Send a signal to a process by its KoID.
 /// Signals worth a kernel log line when delivered: the ones that end or
 /// stop a process. The periodic ones (SIGCHLD, SIGALRM, SIGWINCH, SIGIO, ...)
@@ -6313,8 +6220,11 @@ pub fn pending_after_send(mut pending: Sigset, signal: LinuxSignal) -> Sigset {
 }
 
 mod parked_wait;
+/// The park every interruptible wait here sleeps in.
+mod signal_park;
 use parked_wait::wake_parked_wait;
 pub use parked_wait::{check_signals_parking, unpark_wait};
+pub use signal_park::SignalPark;
 mod send_signal;
 pub use send_signal::*;
 mod hung_kill;

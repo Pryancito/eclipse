@@ -313,25 +313,36 @@ impl Syscall<'_> {
         // no business in that process should not be able to find out which of
         // its descriptors are open.
         let target_linux = target_proc.try_linux().ok_or(LxError::ESRCH)?;
-        if !LinuxProcess::may_attach_to(
-            &caller.credentials(),
-            &target_linux.credentials(),
-            target_proc.id() == self.zircon_process().id(),
-            target_linux.dumpable(),
-        ) {
-            return Err(LxError::EPERM);
-        }
-        // Like `dup`, this installs the target's own open file description
-        // here (`pidfd_getfd` calls `get_file`), so the two processes share
-        // the offset and the status flags. `pidfd_getfd(2)`: "the
-        // close-on-exec flag is set on the file descriptor" -- on THIS
-        // descriptor, not on the description the target is still using.
-        // `fget_task`: a negative number is no descriptor of the target's,
-        // `EBADF` like any other that is not open there.
-        if targetfd < 0 {
-            return Err(LxError::EBADF);
-        }
-        let file = target_linux.get_file_like(targetfd.into())?;
+        // `exec_update_lock`: the check and the lookup are about one image.
+        // An `execve` that began between them may have committed set-user-ID
+        // credentials and opened that image's own files under the number
+        // asked for, so the lookup is made through the exec gate, and the
+        // check again, against what runs now, when the gate says so.
+        let gate = target_linux.exec_gate();
+        let file = loop {
+            let image = gate.seq();
+            if !LinuxProcess::may_attach_to(
+                &caller.credentials(),
+                &target_linux.credentials(),
+                target_proc.id() == self.zircon_process().id(),
+                target_linux.dumpable(),
+            ) {
+                return Err(LxError::EPERM);
+            }
+            // Like `dup`, this installs the target's own open file description
+            // here (`pidfd_getfd` calls `get_file`), so the two processes share
+            // the offset and the status flags. `pidfd_getfd(2)`: "the
+            // close-on-exec flag is set on the file descriptor" -- on THIS
+            // descriptor, not on the description the target is still using.
+            // `fget_task`: a negative number is no descriptor of the target's,
+            // `EBADF` like any other that is not open there.
+            if targetfd < 0 {
+                return Err(LxError::EBADF);
+            }
+            if let Some(_inside) = gate.enter(image) {
+                break target_linux.get_file_like(targetfd.into())?;
+            }
+        };
         let new_fd = caller.add_file_cloexec(file, true)?;
         Ok(new_fd.into())
     }

@@ -1536,6 +1536,7 @@ pub(super) const NOUVEAU_GART_AVAILABLE: u64 = 1 << 49;
 pub(super) const NOUVEAU_VA_SPACE_END: u64 = 1 << 47;
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 #[allow(dead_code)] // not every field is read: `addr`/`range`/`handle`/`bo_offset` drive the map, the rest is validated
 pub(super) struct DrmNouveauVmBindOp {
     pub op: u32,
@@ -1560,6 +1561,7 @@ pub(super) struct DrmNouveauVmBind {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub(super) struct DrmNouveauSync {
     pub flags: u32,
     pub handle: u32,
@@ -1567,6 +1569,7 @@ pub(super) struct DrmNouveauSync {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 #[allow(dead_code)]
 pub(super) struct DrmNouveauExecPush {
     pub va: u64,
@@ -1658,6 +1661,7 @@ pub(super) const fn pushbuf_counts_ok(nr_push: u32, nr_buffers: u32, nr_relocs: 
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 #[allow(dead_code)]
 pub(super) struct DrmNouveauGemPushbuf {
     pub channel: u32,

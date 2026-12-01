@@ -373,6 +373,20 @@ pub(super) fn owns_memory(proc: &Arc<Process>, phys: u64, len: u64) -> Option<bo
 /// pin in one contiguous VMO.
 #[cfg(target_arch = "x86_64")]
 pub(super) fn pinned_slice(proc: &Arc<Process>, phys: u64, len: usize) -> Option<Arc<VmObject>> {
+    let (vmo, offset) = pinned_vmo(proc, phys, len)?;
+    vmo.create_slice(offset, len).ok()
+}
+
+/// The contiguous VMO `proc` pinned `len` bytes at `phys` in, through a
+/// device it holds, and where in it they start. Holding it keeps those
+/// pages from going back to the pool, whatever the driver unpins, unmaps
+/// or closes meanwhile (`gem_serve`). `None` for memory it did not pin, or
+/// did not pin in one contiguous VMO.
+pub(super) fn pinned_vmo(
+    proc: &Arc<Process>,
+    phys: u64,
+    len: usize,
+) -> Option<(Arc<VmObject>, usize)> {
     let id = proc.id();
     let pins: Vec<_> = PINS
         .lock()
@@ -381,8 +395,7 @@ pub(super) fn pinned_slice(proc: &Arc<Process>, phys: u64, len: usize) -> Option
         .filter_map(|(_, bti)| bti.upgrade())
         .collect();
     let phys = <usize as core::convert::TryFrom<u64>>::try_from(phys).ok()?;
-    let (vmo, offset) = pins.iter().find_map(|bti| bti.pinned_vmo(phys, len))?;
-    vmo.create_slice(offset, len).ok()
+    pins.iter().find_map(|bti| bti.pinned_vmo(phys, len))
 }
 
 /// Pages the kernel pinned, as runs of `(object, offset, length)` whose

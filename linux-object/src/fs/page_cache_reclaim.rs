@@ -36,6 +36,7 @@
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use rcore_fs::vfs::INode;
 use zircon_object::vm::VmObject;
 
@@ -133,7 +134,9 @@ pub fn scan(want: usize) -> usize {
             break;
         }
         let bytes = committed_bytes(&vmo);
-        if bytes == 0 || !may_evict(&inode_weak, ever_shared) {
+        // One with no resident page frees nothing, but goes too: it holds
+        // its file, and the file's blocks once it is removed (see `sweep`).
+        if !may_evict(&inode_weak, ever_shared) {
             continue;
         }
         planned += bytes;
@@ -190,6 +193,65 @@ fn still_unmapped(registry: &SharedVmoMap, key: &(usize, usize), vmo: &Arc<VmObj
         Some((cached, _, _)) => Arc::ptr_eq(cached, vmo) && Arc::strong_count(cached) == 2,
         None => false,
     }
+}
+
+/// How many caches have been made since the last [`sweep`], and how many
+/// make the next one: the registry's size at the last sweep, at least
+/// [`SWEEP_MIN`], so that a sweep costs a few refcount reads per cache made.
+static MADE: AtomicUsize = AtomicUsize::new(0);
+static SWEEP_AT: AtomicUsize = AtomicUsize::new(SWEEP_MIN);
+const SWEEP_MIN: usize = 64;
+
+/// A cache was made: every so often, the caches nothing can use any more
+/// go ([`sweep`]). With no registry lock held.
+pub(super) fn made() {
+    if MADE.fetch_add(1, Ordering::Relaxed) + 1 >= SWEEP_AT.load(Ordering::Relaxed) {
+        MADE.store(0, Ordering::Relaxed);
+        sweep();
+    }
+}
+
+/// Drop the private caches that nothing maps and that hold nothing, or
+/// whose file has no name left.
+///
+/// `take_prunable` keeps every private cache, for the next `exec` to find,
+/// and the reclaimer skipped those with no resident page. But a cache keeps
+/// its file alive (its page source holds the inode), so a file that was
+/// mapped and never touched, or cut to 0, then closed and removed, was kept
+/// with its blocks for good, one more each time: on a ramfs, its bytes. A
+/// cache with no page holds nothing worth keeping, and one of a file with
+/// no name can never be found again. Both are clean (nothing ever mapped
+/// them shared), so dropping them loses nothing: an open file of it makes
+/// another on its next read or `mmap`.
+pub(super) fn sweep() {
+    let mut drop_these: Vec<((usize, usize), Arc<VmObject>)> = Vec::new();
+    for (key, vmo, inode_weak, ever_shared) in candidates() {
+        if ever_shared {
+            continue;
+        }
+        let unreachable = committed_bytes(&vmo) == 0
+            || inode_weak
+                .upgrade()
+                .is_some_and(|inode| inode.metadata().is_ok_and(|m| m.nlinks == 0));
+        if unreachable {
+            drop_these.push((key, vmo));
+        }
+    }
+    let evicted: EvictedVmos = {
+        let mut taken = EvictedVmos::with_capacity(drop_these.len());
+        let mut registry = SHARED_FILE_VMOS.lock();
+        for (key, vmo) in drop_these.iter() {
+            if still_unmapped(&registry, key, vmo) {
+                if let Some(entry) = registry.remove(key) {
+                    taken.push(entry);
+                }
+            }
+        }
+        SWEEP_AT.store((registry.len()).max(SWEEP_MIN), Ordering::Relaxed);
+        taken
+    };
+    drop(drop_these);
+    finish_eviction(evicted);
 }
 
 /// The record the reclaim worker walks. DEFERRED, never direct: see the module

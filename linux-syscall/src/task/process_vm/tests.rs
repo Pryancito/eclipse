@@ -330,3 +330,31 @@ fn a_copy_of_several_pages_and_a_bad_buffer_of_the_caller_s() {
     target.exit(0);
     caller.exit(0);
 }
+
+/// `execve` keeps the root VMAR and loads the new image into it: a copy
+/// that was allowed into the old image must not reach the new one, which
+/// may be set-user-ID. Once the target has begun an exec since the check,
+/// not one more byte goes in or comes out, and a copy that had not started
+/// is `ESRCH` (the process the caller was allowed into is gone).
+#[test]
+fn a_copy_checked_against_one_image_does_not_reach_the_next() {
+    let target = a_process(47_618, 0);
+    let linux = target.linux();
+    let checked = linux.exec_gate().seq();
+    async_std::task::block_on(linux.exec_gate().begin_exec());
+    let mut mine = *b"EVIL";
+    let local = [(mine.as_mut_ptr() as usize, mine.len())];
+    let remote = [(BASE, 4)];
+    let vmar = target.vmar();
+    let wrote = copy(&vmar, Image(linux, checked), &local, &remote, true);
+    assert_eq!(wrote, (0, Stop::Exec));
+    assert_eq!(memory_of(&target, BASE, 4), b"abcd");
+    let read = copy(&vmar, Image(linux, checked), &local, &remote, false);
+    assert_eq!(read, (0, Stop::Exec));
+    assert_eq!(&mine, b"EVIL");
+    // Checked against the image that runs now, the copy goes through.
+    let now = Image(linux, linux.exec_gate().seq());
+    assert_eq!(copy(&vmar, now, &local, &remote, true), (4, Stop::Done));
+    assert_eq!(memory_of(&target, BASE, 4), b"EVIL");
+    target.exit(0);
+}

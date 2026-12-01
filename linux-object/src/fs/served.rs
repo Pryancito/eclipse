@@ -35,8 +35,11 @@
 
 mod extras;
 pub mod helper;
+mod holds;
 mod link;
 pub(crate) use extras::{copy_reflink, fallocate, ioctl, seek, xattr};
+pub use holds::removed;
+pub(crate) use holds::{held, released};
 pub(crate) use link::{between_looks, until_kicked};
 #[cfg(test)]
 mod tests;
@@ -193,9 +196,11 @@ struct Node {
     /// The open files of it (`crate::fs::File`s), which [`opened`] and
     /// [`closed`] count.
     opens: AtomicU32,
-    /// The changes to its bytes: how many are with the server now, and how
-    /// many there have been. See [`read_token`].
-    changes: Mutex<(u32, u64)>,
+    /// Its holders: the open files, and the page sources of its mappings.
+    /// See [`holds`].
+    holds: AtomicU32,
+    /// The changes to its bytes, and to its size. See [`Changes`].
+    changes: Mutex<Changes>,
     /// The mount's [`ServedFs::stamp`] when the server last answered a
     /// change to it (or, for a directory, to its entries): a `fsync` of it
     /// asks for nothing when the last sync began after that. See
@@ -212,6 +217,26 @@ impl Node {
         self.gone.load(Ordering::Acquire)
     }
 
+    /// The end of a change to the size ([`Changing::sizing`]): `apply` is
+    /// made with no other change to the size applied meanwhile. Whether the
+    /// server is to be asked for the size, which is then counted as a cut
+    /// on its way until this is called for it in turn.
+    fn end_sizing(&self, cut: bool, failed_cut: bool, apply: impl FnOnce(&AtomicU64)) -> bool {
+        let mut changes = self.changes.lock();
+        apply(&self.size);
+        // A cut that failed may have been made, or not.
+        changes.unsure |= failed_cut;
+        changes.sizing -= 1;
+        changes.cuts -= cut as u32;
+        if changes.sizing > 0 || !changes.unsure {
+            return false;
+        }
+        changes.unsure = false;
+        changes.sizing += 1;
+        changes.cuts += 1;
+        true
+    }
+
     /// The path to ask the server about: none once the node is removed.
     fn live_path(&self) -> Result<String> {
         if self.is_gone() {
@@ -221,6 +246,27 @@ impl Node {
     }
 }
 
+/// The changes to a file's bytes and to its size that the server is asked
+/// for.
+#[derive(Default)]
+struct Changes {
+    /// How many changes to its bytes are with the server now.
+    now: u32,
+    /// How many there have been: each counts when it is asked for and
+    /// when it is answered. See [`read_token`].
+    seen: u64,
+    /// How many changes to its size (writes and cuts) are with the server
+    /// now, and how many of those are cuts.
+    sizing: u32,
+    cuts: u32,
+    /// A cut was with the server together with another change to the size.
+    /// The answers say nothing of the size, and they come back in whatever
+    /// order: a cut to 0 answered after a write the server did after it
+    /// left the kernel believing 0 for good. So the size is asked of the
+    /// server once the last of them is answered (see [`sizing`]).
+    unsure: bool,
+}
+
 /// A change to a file's bytes, from before the server is asked for it
 /// until it has answered.
 struct Changing<'a>(&'a Node);
@@ -228,8 +274,22 @@ struct Changing<'a>(&'a Node);
 impl<'a> Changing<'a> {
     fn new(node: &'a Node) -> Self {
         let mut changes = node.changes.lock();
-        changes.0 += 1;
-        changes.1 += 1;
+        changes.now += 1;
+        changes.seen += 1;
+        Changing(node)
+    }
+
+    /// The same, for a change to the size too: a write (`cut` false), or a
+    /// cut. Its end is [`ServedFs::sized`].
+    fn sizing(node: &'a Node, cut: bool) -> Self {
+        let mut changes = node.changes.lock();
+        changes.now += 1;
+        changes.seen += 1;
+        if changes.sizing > 0 && (cut || changes.cuts > 0) {
+            changes.unsure = true;
+        }
+        changes.sizing += 1;
+        changes.cuts += cut as u32;
         Changing(node)
     }
 }
@@ -237,8 +297,8 @@ impl<'a> Changing<'a> {
 impl Drop for Changing<'_> {
     fn drop(&mut self) {
         let mut changes = self.0.changes.lock();
-        changes.0 -= 1;
-        changes.1 += 1;
+        changes.now -= 1;
+        changes.seen += 1;
     }
 }
 
@@ -275,6 +335,18 @@ struct Dirs {
     changing: u32,
     changes: u64,
 }
+
+/// The nodes of a mount by their paths, as they were when they were put
+/// here: an entry is only taken while its node is not removed and still
+/// has that path.
+struct Nodes {
+    by_path: BTreeMap<String, Weak<Node>>,
+    /// How many entries make the next put sweep out the dead ones.
+    sweep_at: usize,
+}
+
+/// The fewest entries [`Nodes`] sweeps at.
+const NODES_SWEEP_MIN: usize = 64;
 
 /// Who serves a mount: a link at a time, one per server.
 struct Server {
@@ -329,6 +401,9 @@ pub struct ServedFs {
     root: Arc<Node>,
     next_ino: AtomicU64,
     dirs: Mutex<Dirs>,
+    /// Every node known, by its path: what a listing that is not kept
+    /// ([`Self::listing`]) takes its nodes from. See [`Self::node_of`].
+    nodes: Mutex<Nodes>,
     /// The filesystem's numbers, once asked.
     info: Mutex<Option<Numbers>>,
     /// Something was written since: the free space is another number.
@@ -427,10 +502,15 @@ impl ServedFs {
                 gone: AtomicBool::new(false),
                 unlinked: AtomicBool::new(false),
                 opens: AtomicU32::new(0),
-                changes: Mutex::new((0, 0)),
+                holds: AtomicU32::new(0),
+                changes: Mutex::new(Changes::default()),
                 dirtied: AtomicU64::new(0),
             }),
             next_ino: AtomicU64::new(2),
+            nodes: Mutex::new(Nodes {
+                by_path: BTreeMap::new(),
+                sweep_at: NODES_SWEEP_MIN,
+            }),
             dirs: Mutex::new(Dirs {
                 listed: BTreeMap::new(),
                 changing: 0,
@@ -462,8 +542,45 @@ impl ServedFs {
         }
     }
 
-    /// The node of the entry the server described, in the directory `dir`.
+    /// The node of the entry the server described, in the directory `dir`:
+    /// the one the kernel knows by that path already, when there is one.
+    ///
+    /// A listing made while a directory was being changed is not kept, and
+    /// made anew the next time: with a new node for each entry, a file had
+    /// two numbers and two page caches, a removal found the node with no
+    /// open file while the other had one, and a write went to a node of a
+    /// file that had been made again since.
     fn node_of(&self, dir: &str, entry: &Entry) -> Arc<Node> {
+        let path = join_path(dir, &entry.name);
+        let mut nodes = self.nodes.lock();
+        let known = nodes.by_path.get(&path).and_then(Weak::upgrade);
+        if let Some(node) = known.filter(|node| {
+            node.is_dir == entry.is_dir
+                && !node.is_gone()
+                && !node.unlinked.load(Ordering::Acquire)
+                && *node.path.lock() == path
+        }) {
+            return node;
+        }
+        let node = self.new_node(path.clone(), entry);
+        Self::put_node(&mut nodes, path, &node);
+        node
+    }
+
+    /// `node` is known by `path` from now on.
+    fn index(&self, path: &str, node: &Arc<Node>) {
+        Self::put_node(&mut self.nodes.lock(), path.to_string(), node);
+    }
+
+    fn put_node(nodes: &mut Nodes, path: String, node: &Arc<Node>) {
+        nodes.by_path.insert(path, Arc::downgrade(node));
+        if nodes.by_path.len() >= nodes.sweep_at {
+            nodes.by_path.retain(|_, node| node.strong_count() > 0);
+            nodes.sweep_at = (nodes.by_path.len() * 2).max(NODES_SWEEP_MIN);
+        }
+    }
+
+    fn new_node(&self, path: String, entry: &Entry) -> Arc<Node> {
         Arc::new(Node {
             ino: self.next_ino.fetch_add(1, Ordering::Relaxed),
             is_dir: entry.is_dir,
@@ -472,7 +589,7 @@ impl ServedFs {
             gid: AtomicU32::new(entry.gid),
             nlink: AtomicU32::new(entry.nlink),
             rdev: entry.rdev,
-            path: Mutex::new(join_path(dir, &entry.name)),
+            path: Mutex::new(path),
             size: AtomicU64::new(if entry.is_dir { 0 } else { entry.size }),
             mtime: AtomicI64::new(entry.mtime),
             atime: AtomicI64::new(entry.atime),
@@ -480,7 +597,8 @@ impl ServedFs {
             gone: AtomicBool::new(false),
             unlinked: AtomicBool::new(false),
             opens: AtomicU32::new(0),
-            changes: Mutex::new((0, 0)),
+            holds: AtomicU32::new(0),
+            changes: Mutex::new(Changes::default()),
             // Whatever was changed before it was known as this node, by
             // whichever node that was, is older than this.
             dirtied: AtomicU64::new(self.stamp.load(Ordering::SeqCst)),
@@ -877,6 +995,58 @@ impl ServedFs {
         }
     }
 
+    /// A change to `node`'s size that [`Changing::sizing`] began was
+    /// answered: `apply` (what it made of the size, `None` when it failed)
+    /// is applied in turn with the other changes', and when a cut went
+    /// together with another change, the last one asks the server for the
+    /// size ([`Changes::unsure`]). That ask is itself a change to the size,
+    /// and is made again if another went with it.
+    fn sized(&self, node: &Node, cut: bool, apply: Option<&dyn Fn(&AtomicU64)>) {
+        let failed_cut = cut && apply.is_none();
+        let mut ask = node.end_sizing(cut, failed_cut, |size| {
+            if let Some(apply) = apply {
+                apply(size)
+            }
+        });
+        while ask {
+            let size = self.size_on_server(node);
+            ask = node.end_sizing(true, false, |at| {
+                if let Some(size) = size {
+                    at.store(size, Ordering::Relaxed);
+                }
+            });
+        }
+    }
+
+    /// The size of `node`'s file as the server has it now: [`OP_STAT`], or
+    /// its directory's listing from a server that has no `OP_STAT`.
+    fn size_on_server(&self, node: &Node) -> Option<u64> {
+        let path = node.live_path().ok()?;
+        if let Ok(entry) = self
+            .call(OP_STAT, &path, 0, 0)
+            .and_then(|a| self.entry_of(a))
+        {
+            return Some(entry.size);
+        }
+        let (dir, name) = split_path(&path);
+        self.entry_named(dir, name).ok().map(|entry| entry.size)
+    }
+
+    /// Rename the file of `node`, in the directory `dir`, to its hidden
+    /// name: removed, while it is held ([`holds`]).
+    fn hide(&self, node: &Node, dir: &str) -> Result<()> {
+        let hidden = join_path(dir, &alloc::format!("{HIDDEN}{}-{}", self.nonce, node.ino));
+        let names = alloc::format!("{}\0{hidden}", node.path());
+        match self.ask(OP_RENAME, names.as_bytes(), 0, 0, &[]) {
+            // The server that was asked first renamed it, and died.
+            (Err(FsError::EntryNotFound), true) => {}
+            (answer, _) => drop(answer?),
+        }
+        *node.path.lock() = hidden;
+        node.unlinked.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
     fn forget_pages(&self, node: &Arc<Node>) {
         if !node.is_dir {
             let inode: Arc<dyn INode> = Arc::new(self.inode(node.clone()));
@@ -1072,7 +1242,7 @@ impl INode for ServedINode {
         }
         let path = self.node.live_path()?;
         let _dirtying = Dirtying(&self.fs, &self.node);
-        let _changing = Changing::new(&self.node);
+        let _changing = Changing::sizing(&self.node, false);
         let mut done = 0;
         let mut failed = None;
         while done < buf.len() {
@@ -1104,10 +1274,17 @@ impl INode for ServedINode {
                 }
             }
         }
+        let end = (offset + done) as u64;
+        self.fs.sized(
+            &self.node,
+            false,
+            Some(&|size| {
+                if done > 0 {
+                    size.fetch_max(end, Ordering::Relaxed);
+                }
+            }),
+        );
         if done > 0 {
-            self.node
-                .size
-                .fetch_max((offset + done) as u64, Ordering::Relaxed);
             self.node.mtime.store(now(), Ordering::Relaxed);
             self.fs.info_stale.store(true, Ordering::Release);
         }
@@ -1185,9 +1362,13 @@ impl INode for ServedINode {
             return Ok(());
         }
         let _dirtying = Dirtying(&self.fs, &self.node);
-        let _changing = Changing::new(&self.node);
-        self.fs.call(OP_TRUNCATE, &path, len as u64, 0)?;
-        self.node.size.store(len as u64, Ordering::Relaxed);
+        let _changing = Changing::sizing(&self.node, true);
+        // The answer is let go of before the size may be asked.
+        let cut = self.fs.call(OP_TRUNCATE, &path, len as u64, 0).map(drop);
+        let store = |size: &AtomicU64| size.store(len as u64, Ordering::Relaxed);
+        let applied: Option<&dyn Fn(&AtomicU64)> = cut.is_ok().then_some(&store);
+        self.fs.sized(&self.node, true, applied);
+        cut?;
         self.node.mtime.store(now(), Ordering::Relaxed);
         self.fs.info_stale.store(true, Ordering::Release);
         Ok(())
@@ -1281,31 +1462,23 @@ impl INode for ServedINode {
         // The directory's change: the file removed is nobody's to sync.
         let _dirtying = Dirtying(&self.fs, &self.node);
         let _changing = self.fs.changing_dirs();
-        // A file that is open is renamed out of sight instead, and removed
-        // after its last close. Removed outright, the file was the server's
-        // to forget while it was still being read and written: SQLite's
-        // temporary files, opened and removed at once, were `disk I/O error`.
-        let held = !node.is_dir && node.opens.load(Ordering::Acquire) > 0;
+        // A file that is held -- open, or mapped -- is renamed out of sight
+        // instead, and removed after its last holder lets go (`holds`).
+        // Removed outright, the file was the server's to forget while it
+        // was still being read and written: SQLite's temporary files,
+        // opened and removed at once, were `disk I/O error`, and a library
+        // a program had mapped read as zeros.
+        let claim = (!node.is_dir).then(|| holds::claim(&self.fs, &node));
+        let held = matches!(claim, Some(holds::Claim::Held(_)));
         if held {
-            let hidden = join_path(
-                &dir,
-                &alloc::format!("{HIDDEN}{}-{}", self.fs.nonce, node.ino),
-            );
-            let names = alloc::format!("{path}\0{hidden}");
-            match self.fs.ask(OP_RENAME, names.as_bytes(), 0, 0, &[]) {
-                // The server that was asked first renamed it, and died.
-                (Err(FsError::EntryNotFound), true) => {}
-                (answer, _) => drop(answer?),
-            }
-            *node.path.lock() = hidden;
-            node.unlinked.store(true, Ordering::Release);
+            self.fs.hide(&node, &dir)?;
         } else {
             match self.fs.ask(OP_REMOVE, path.as_bytes(), 0, 0, &[]) {
                 // The server that was asked first removed it, and died.
                 (Err(FsError::EntryNotFound), true) => {}
                 (answer, _) => drop(answer?),
             }
-            node.gone.store(true, Ordering::Release);
+            node.gone.store(true, Ordering::SeqCst);
         }
         {
             let mut dirs = self.fs.dirs.lock();
@@ -1324,6 +1497,9 @@ impl INode for ServedINode {
                 dirs.listed.remove(&path);
             }
         }
+        // Out of the listing first: a hidden file's last holder may let go
+        // as soon as the claim does.
+        drop(claim);
         self.node.mtime.store(now(), Ordering::Relaxed);
         if !held {
             self.fs.forget_pages(&node);
@@ -1356,8 +1532,15 @@ impl INode for ServedINode {
             .ok_or(FsError::EntryNotFound)?;
         drop(listing);
         // The other directory's entries too, so that what is replaced there
-        // is known to be.
-        self.fs.listing(&to_dir)?;
+        // is known to be, whether its listing is kept or not.
+        let to_listing = self.fs.listing(&to_dir)?;
+        let target_node = self
+            .fs
+            .position(&to_listing, new_name)
+            .and_then(|at| to_listing[at].clone())
+            .map(|slot| slot.node)
+            .filter(|target| !Arc::ptr_eq(target, &node));
+        drop(to_listing);
         let old_path = node.path();
         let new_path = join_path(&to_dir, new_name);
         if old_path == new_path {
@@ -1373,10 +1556,42 @@ impl INode for ServedINode {
             Dirtying(&self.fs, &node),
         );
         let _changing = self.fs.changing_dirs();
-        let entry = match self.fs.ask(OP_RENAME, names.as_bytes(), 0, 0, &[]) {
+        // A file replaced that is held -- open, or mapped: a library a
+        // package upgrade renames its new version over -- is hidden first,
+        // as a removed one is, and keeps its bytes for its holders. The
+        // name is free on the server for a moment, but not to the kernel's
+        // own lookups, which go by the listing it keeps.
+        let claim = target_node
+            .as_ref()
+            .filter(|target| !target.is_dir)
+            .map(|target| holds::claim(&self.fs, target));
+        let hidden = match (&claim, &target_node) {
+            (Some(holds::Claim::Held(_)), Some(target)) => {
+                self.fs.hide(target, &to_dir)?;
+                Some(target)
+            }
+            _ => None,
+        };
+        let asked = match self.fs.ask(OP_RENAME, names.as_bytes(), 0, 0, &[]) {
             // The server that was asked first renamed it, and died.
-            (Err(FsError::EntryNotFound), true) => self.fs.entry_named(&to_dir, new_name)?,
-            (answer, _) => self.fs.entry_of(answer?)?,
+            (Err(FsError::EntryNotFound), true) => self.fs.entry_named(&to_dir, new_name),
+            (answer, _) => answer.and_then(|answer| self.fs.entry_of(answer)),
+        };
+        let entry = match asked {
+            Ok(entry) => entry,
+            Err(e) => {
+                // What was hidden for it is put back, while the claim keeps
+                // it from being let go of meanwhile.
+                if let Some(target) = hidden {
+                    let names = alloc::format!("{}\0{new_path}", target.path());
+                    if let (Ok(answer), _) = self.fs.ask(OP_RENAME, names.as_bytes(), 0, 0, &[]) {
+                        drop(answer);
+                        target.unlinked.store(false, Ordering::SeqCst);
+                        *target.path.lock() = new_path.clone();
+                    }
+                }
+                return Err(e);
+            }
         };
         let new_path = join_path(&to_dir, &entry.name);
 
@@ -1406,17 +1621,21 @@ impl INode for ServedINode {
                         },
                     );
                 }
-                // Nowhere to keep it: the next listing makes a new node of
-                // it, and this one must not go on as a second.
-                None => node.gone.store(true, Ordering::Release),
+                // Nowhere to keep it: the next listing finds it by its new
+                // path ([`ServedFs::node_of`]), and so does what it replaced.
+                None => replaced = target_node.clone(),
             }
             if let Some(replaced) = &replaced {
-                replaced.gone.store(true, Ordering::Release);
+                // A hidden one goes with its last holder.
+                if !replaced.unlinked.load(Ordering::SeqCst) {
+                    replaced.gone.store(true, Ordering::SeqCst);
+                }
                 if replaced.is_dir {
                     dirs.listed.remove(&new_path);
                 }
             }
             *node.path.lock() = new_path.clone();
+            self.fs.index(&new_path, &node);
             if node.is_dir {
                 // What was listed below it is below its new path.
                 let below: Vec<String> = dirs
@@ -1431,16 +1650,27 @@ impl INode for ServedINode {
                     };
                     let is = alloc::format!("{new_path}{}", &was[old_path.len()..]);
                     for slot in listing.iter().flatten() {
-                        *slot.node.path.lock() = join_path(&is, &slot.name);
+                        let path = join_path(&is, &slot.name);
+                        *slot.node.path.lock() = path.clone();
+                        self.fs.index(&path, &slot.node);
                     }
                     dirs.listed.insert(is, listing);
                 }
             }
         }
+        // Replaced, whatever listing it was in: removed when nothing held
+        // it, and gone before the claim lets an open of it go on.
+        if let (Some(holds::Claim::Free(_)), Some(target)) = (&claim, &target_node) {
+            target.gone.store(true, Ordering::SeqCst);
+            if replaced.is_none() {
+                replaced = Some(target.clone());
+            }
+        }
+        drop(claim);
         let at = now();
         self.node.mtime.store(at, Ordering::Relaxed);
         dest.node.mtime.store(at, Ordering::Relaxed);
-        if let Some(replaced) = replaced {
+        if let Some(replaced) = replaced.filter(|r| !r.unlinked.load(Ordering::SeqCst)) {
             self.fs.forget_pages(&replaced);
         }
         Ok(())
@@ -1526,26 +1756,29 @@ impl INode for ServedINode {
 }
 
 /// A [`crate::fs::File`] of `inode` was made: if it is a file of a served
-/// filesystem, it is open until [`closed`].
+/// filesystem, it is open, and holds it ([`holds`]), until [`closed`]. One
+/// made while the file is being removed waits for that, and is then of a
+/// removed file ([`removed`]).
 pub(super) fn opened(inode: &dyn INode) {
     if let Some(inode) = inode.downcast_ref::<ServedINode>() {
-        inode.node.opens.fetch_add(1, Ordering::AcqRel);
+        inode.node.opens.fetch_add(1, Ordering::SeqCst);
+        holds::hold(&inode.node, true);
     }
 }
 
-/// That file was closed, the last of its descriptors. The last close of a
-/// file removed while it was open leaves its hidden name to the server to
-/// remove, at the next change to a directory: the close may be anywhere,
-/// and a request from there could wait under a lock.
+/// That file was closed, the last of its descriptors. When it was the last
+/// open file of a removed one, the pages go: nothing can open it again,
+/// and a mapping keeps them on its own. The file's last holder leaves its
+/// hidden name to the server to remove ([`holds::release`]).
 pub(super) fn closed(inode: &dyn INode) {
     let Some(inode) = inode.downcast_ref::<ServedINode>() else {
         return;
     };
     let node = &inode.node;
-    if node.opens.fetch_sub(1, Ordering::AcqRel) == 1 && node.unlinked.load(Ordering::Acquire) {
-        node.gone.store(true, Ordering::Release);
-        inode.fs.reap.lock().push(node.path());
+    if node.opens.fetch_sub(1, Ordering::SeqCst) == 1 && node.unlinked.load(Ordering::SeqCst) {
+        inode.fs.forget_pages(node);
     }
+    holds::release(&inode.fs, node);
 }
 
 /// Whether `inode` is a file of a served filesystem: one whose `read(2)`
@@ -1588,7 +1821,7 @@ pub(super) fn entry_at(inode: &dyn INode, at: usize) -> Option<Result<(Metadata,
 pub(super) fn read_token(inode: &dyn INode) -> Option<u64> {
     let inode = inode.downcast_ref::<ServedINode>()?;
     let changes = inode.node.changes.lock();
-    (changes.0 == 0).then_some(changes.1)
+    (changes.now == 0).then_some(changes.seen)
 }
 
 /// Run `keep`, which puts fetched bytes in the page cache, unless the file
@@ -1600,7 +1833,7 @@ pub(super) fn if_unchanged(inode: &dyn INode, token: u64, keep: impl FnOnce()) -
         return false;
     };
     let changes = inode.node.changes.lock();
-    let unchanged = *changes == (0, token);
+    let unchanged = changes.now == 0 && changes.seen == token;
     if unchanged {
         keep();
     }

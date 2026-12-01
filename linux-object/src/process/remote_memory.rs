@@ -34,6 +34,20 @@ pub fn write(vmar: &VmAddressRegion, addr: usize, buf: &[u8]) -> usize {
         let Some(n) = room(vmar, addr, done, buf.len(), MMUFlags::WRITE) else {
             break;
         };
+        // `get_user_pages_remote(FOLL_WRITE)` faults the page in for
+        // writing first, and so does this. The write below goes into the
+        // VMO, and on a private page the target has only read so far that
+        // means a NEW frame: the read had mapped the shared zero frame, or
+        // the page cache's frame for a file, and the VMO hands out the copy
+        // without touching that read-only PTE -- the target went on reading
+        // the old frame and never saw the bytes. A write fault moves the PTE
+        // onto the private frame the write then fills.
+        if vmar
+            .handle_page_fault(addr + done, MMUFlags::WRITE)
+            .is_err()
+        {
+            break;
+        }
         match vmar.write_memory(addr + done, &buf[done..done + n]) {
             Ok(put) if put == n => done += n,
             _ => break,

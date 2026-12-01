@@ -38,9 +38,19 @@
 //! hands out an id outside it, which makes the global key unique again.
 #![cfg_attr(feature = "process", allow(dead_code))]
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::any::Any;
 use core::sync::atomic::{AtomicU32, Ordering};
 use lock::Mutex;
+
+/// What keeps the memory of an object alive for as long as the table names
+/// it: for an object a driver in a process registered in host RAM, the VMO
+/// it pinned that memory in (`loader`'s `gem_serve`). This crate cannot name
+/// a `VmObject`, and need not: it only holds it, and lets it go when the
+/// entry goes. The kernel's own driver frees an object only after its entry
+/// is gone (`dec_ref` answering `Freed`), and registers none of these.
+pub type KeepAlive = Arc<dyn Any + Send + Sync>;
 
 pub mod wire;
 
@@ -180,6 +190,14 @@ struct MappedGem {
     /// The range is a GPU's VRAM seen through its BAR1 ([`register_device_memory`]),
     /// not host RAM: mapped write-combining, never write-back.
     device_memory: bool,
+    /// What keeps the range's memory from being anyone else's while this
+    /// entry names it ([`register_kept`]): a KMS framebuffer or a dma-buf
+    /// that holds the object reads it by its physical address, and the
+    /// driver in a process that registered it could otherwise free it under
+    /// them. Empty for the kernel's own driver and for device memory. One
+    /// per distinct object a re-registration named, so that an address
+    /// taken before it stays good too.
+    kept: Vec<KeepAlive>,
 }
 
 /// Outcome of [`dec_ref`], so `GEM_CLOSE` can tell "still shared, keep it" from
@@ -296,7 +314,20 @@ pub const DMABUF_HOLDER: u64 = u64::MAX - 1;
 /// so a stray re-register can never resurrect a freed reference.
 #[cfg(not(feature = "process"))]
 pub fn register(handle: u32, phys_addr: u64, size: u64, owner_pid: u64) {
-    register_as(handle, phys_addr, size, owner_pid, false);
+    register_as(handle, phys_addr, size, owner_pid, false, None);
+}
+
+/// [`register`] for host RAM the registering driver could free on its own
+/// (a driver in a process): `keep` holds that memory, and the table holds
+/// `keep` for as long as the entry lives, so whatever reads the range by
+/// its address while it holds the object (a KMS framebuffer, a dma-buf)
+/// never reads memory that went to someone else. The entry going lets
+/// `keep` go, outside the table's lock: [`dec_ref`] and [`release_pid`]
+/// drop it, and [`unregister_taking`] and [`forget_where_taking`] hand it to
+/// the caller, who decides.
+#[cfg(not(feature = "process"))]
+pub fn register_kept(handle: u32, phys_addr: u64, size: u64, owner_pid: u64, keep: KeepAlive) {
+    register_as(handle, phys_addr, size, owner_pid, false, Some(keep));
 }
 
 /// [`register`] for an object whose range is VRAM behind a GPU's BAR1 rather
@@ -306,15 +337,29 @@ pub fn register(handle: u32, phys_addr: u64, size: u64, owner_pid: u64) {
 /// behaviour on x86. See [`is_device_memory`].
 #[cfg(not(feature = "process"))]
 pub fn register_device_memory(handle: u32, phys_addr: u64, size: u64, owner_pid: u64) {
-    register_as(handle, phys_addr, size, owner_pid, true);
+    register_as(handle, phys_addr, size, owner_pid, true, None);
 }
 
-fn register_as(handle: u32, phys_addr: u64, size: u64, owner_pid: u64, device_memory: bool) {
+fn register_as(
+    handle: u32,
+    phys_addr: u64,
+    size: u64,
+    owner_pid: u64,
+    device_memory: bool,
+    keep: Option<KeepAlive>,
+) {
     let mut table = MAPPINGS.lock();
     if let Some(e) = table.iter_mut().find(|e| e.handle == handle) {
         e.phys_addr = phys_addr;
         e.size = size;
         e.device_memory = device_memory;
+        // What the entry kept before stays kept: the old range may still be
+        // read by whoever took its address. The same object only once.
+        if let Some(keep) = keep {
+            if !e.kept.iter().any(|k| Arc::ptr_eq(k, &keep)) {
+                e.kept.push(keep);
+            }
+        }
     } else {
         table.push(MappedGem {
             handle,
@@ -323,8 +368,20 @@ fn register_as(handle: u32, phys_addr: u64, size: u64, owner_pid: u64, device_me
             holders: alloc::vec![owner_pid],
             host_pa_given: false,
             device_memory,
+            kept: keep.into_iter().collect(),
         });
     }
+}
+
+/// How many objects keep `handle`'s memory alive ([`register_kept`]), or
+/// `None` if it is not tracked here.
+#[cfg(not(feature = "process"))]
+pub fn kept_count(handle: u32) -> Option<usize> {
+    MAPPINGS
+        .lock()
+        .iter()
+        .find(|e| e.handle == handle)
+        .map(|e| e.kept.len())
 }
 
 /// Whether `handle`'s range is device memory (VRAM through BAR1), which a CPU
@@ -423,7 +480,11 @@ pub fn dec_ref(handle: u32, pid: u64) -> DecRef {
     };
     e.holders.swap_remove(i);
     if e.holders.is_empty() {
-        table.remove(pos);
+        let gone = table.remove(pos);
+        // What kept its memory goes outside the lock: it may be the last
+        // reference to that memory, and freeing it is not the table's work.
+        drop(table);
+        drop(gone);
         DecRef::Freed
     } else {
         DecRef::StillReferenced(e.holders.len() as u32)
@@ -451,6 +512,7 @@ pub fn release_pid_where(pid: u64, mine: impl Fn(u32) -> bool) -> Vec<(u32, bool
     NO_SHARE
         .lock()
         .retain(|&(h, owner)| owner != pid || !mine(h));
+    let mut kept = Vec::new();
     let mut table = MAPPINGS.lock();
     table.retain_mut(|e| {
         if !mine(e.handle) {
@@ -463,8 +525,14 @@ pub fn release_pid_where(pid: u64, mine: impl Fn(u32) -> bool) -> Vec<(u32, bool
         }
         let freed = e.holders.is_empty();
         out.push((e.handle, freed));
+        if freed {
+            kept.append(&mut e.kept);
+        }
         !freed
     });
+    // Let go outside the lock, as `dec_ref` does.
+    drop(table);
+    drop(kept);
     out
 }
 
@@ -554,24 +622,49 @@ pub fn rekey_pid_where(from: u64, to: u64, mine: impl Fn(u32) -> bool) -> usize 
 #[allow(dead_code)]
 #[cfg(not(feature = "process"))]
 pub fn unregister(handle: u32) -> bool {
+    unregister_taking(handle).is_some()
+}
+
+/// [`unregister`], handing back what kept the object's memory alive
+/// ([`register_kept`]) instead of letting it go: an entry dropped whoever
+/// holds it may still be read by its holders (a KMS framebuffer, a
+/// dma-buf), so whether that memory may go is the caller's to say. `None`
+/// if `handle` was not tracked here.
+#[cfg(not(feature = "process"))]
+pub fn unregister_taking(handle: u32) -> Option<Vec<KeepAlive>> {
     let mut table = MAPPINGS.lock();
-    if let Some(pos) = table.iter().position(|e| e.handle == handle) {
-        table.remove(pos);
-        true
-    } else {
-        false
-    }
+    let pos = table.iter().position(|e| e.handle == handle)?;
+    let mut gone = table.remove(pos);
+    drop(table);
+    Some(core::mem::take(&mut gone.kept))
 }
 
 /// Drops every entry and NO_SHARE record whose handle `mine` says yes to,
 /// whoever holds it: the driver of those objects is gone, and what they
 /// named is not to be mapped again. Returns how many objects went.
 pub fn forget_where(mine: impl Fn(u32) -> bool) -> usize {
+    forget_where_taking(mine).0
+}
+
+/// [`forget_where`], handing back what kept those objects' memory alive
+/// ([`register_kept`]), as [`unregister_taking`] does: their holders may
+/// still read it.
+pub fn forget_where_taking(mine: impl Fn(u32) -> bool) -> (usize, Vec<KeepAlive>) {
     NO_SHARE.lock().retain(|&(h, _)| !mine(h));
+    let mut kept = Vec::new();
     let mut table = MAPPINGS.lock();
     let before = table.len();
-    table.retain(|e| !mine(e.handle));
-    before - table.len()
+    table.retain_mut(|e| {
+        if mine(e.handle) {
+            kept.append(&mut e.kept);
+            false
+        } else {
+            true
+        }
+    });
+    let gone = before - table.len();
+    drop(table);
+    (gone, kept)
 }
 
 /// Looks up `handle`'s `(phys_addr, size)`, e.g. from `DrmDev::get_vmo`.
@@ -832,6 +925,116 @@ mod bookkeeping_edge_tests {
 /// These drive the pid-parameterised layer directly (`lookup_for`, `add_ref`,
 /// `dec_ref`, `release_pid`) because the uAPI entry points above read the
 /// caller from the current thread, which a host test does not have.
+/// What a driver in a process registers in host RAM is kept alive by the
+/// entry ([`register_kept`]), for as long as the entry lives and no longer.
+#[cfg(test)]
+mod keep_alive_tests {
+    use super::*;
+    use alloc::sync::Weak;
+
+    const OWNER: u64 = 78_001;
+    const OTHER: u64 = 78_002;
+
+    /// The memory, as the table sees it, and a way to tell whether anything
+    /// still holds it.
+    fn memory() -> (KeepAlive, Weak<u64>) {
+        let it = Arc::new(0u64);
+        let weak = Arc::downgrade(&it);
+        (it, weak)
+    }
+
+    #[test]
+    fn the_entry_keeps_the_memory_until_its_last_holder_lets_go() {
+        let _g = crate::test_globals::LOCK.lock();
+        let h = DRIVER_HANDLE_BASE + 0x21_0001;
+        let (keep, alive) = memory();
+        register_kept(h, 0x5_0000_0000, 0x2000, OWNER, keep);
+        // The driver lets go of its own reference (it unpinned and closed
+        // the VMO): the table still has the memory.
+        assert!(alive.upgrade().is_some());
+        assert_eq!(kept_count(h), Some(1));
+        assert_eq!(lookup(h), Some((0x5_0000_0000, 0x2000)));
+        // A second holder (a KMS framebuffer, a dma-buf) keeps it past the
+        // creator's close.
+        assert_eq!(add_ref(h, OTHER), Some(2));
+        assert_eq!(dec_ref(h, OWNER), DecRef::StillReferenced(1));
+        assert!(alive.upgrade().is_some(), "freed under a holder");
+        assert_eq!(dec_ref(h, OTHER), DecRef::Freed);
+        assert!(alive.upgrade().is_none(), "kept past the last holder");
+        assert_eq!(kept_count(h), None);
+    }
+
+    #[test]
+    fn a_process_exit_that_frees_the_object_lets_its_memory_go() {
+        let _g = crate::test_globals::LOCK.lock();
+        let h = DRIVER_HANDLE_BASE + 0x21_0002;
+        let (keep, alive) = memory();
+        register_kept(h, 0x5_0001_0000, 0x1000, OWNER, keep);
+        assert_eq!(add_ref(h, OTHER), Some(2));
+        assert_eq!(release_pid(OTHER), alloc::vec![(h, false)]);
+        assert!(alive.upgrade().is_some());
+        assert_eq!(release_pid(OWNER), alloc::vec![(h, true)]);
+        assert!(alive.upgrade().is_none());
+    }
+
+    #[test]
+    fn a_re_registration_keeps_what_was_kept_and_each_object_once() {
+        let _g = crate::test_globals::LOCK.lock();
+        let h = DRIVER_HANDLE_BASE + 0x21_0003;
+        let (first, first_alive) = memory();
+        let (second, second_alive) = memory();
+        register_kept(h, 0x5_0002_0000, 0x1000, OWNER, first.clone());
+        register_kept(h, 0x5_0002_0000, 0x1000, OWNER, first);
+        assert_eq!(kept_count(h), Some(1), "the same object twice");
+        register_kept(h, 0x5_0003_0000, 0x1000, OWNER, second);
+        // A plain or device re-registration takes nothing away either.
+        register_device_memory(h, 0xd0_0000_0000, 0x1000, OWNER);
+        assert_eq!(kept_count(h), Some(2));
+        assert_eq!(ref_count(h), Some(1), "a re-registration is no holder");
+        assert_eq!(dec_ref(h, OWNER), DecRef::Freed);
+        assert!(first_alive.upgrade().is_none() && second_alive.upgrade().is_none());
+    }
+
+    #[test]
+    fn dropping_an_entry_whoever_holds_it_hands_its_memory_to_the_caller() {
+        let _g = crate::test_globals::LOCK.lock();
+        let (a, b, c) = (
+            DRIVER_HANDLE_BASE + 0x21_0004,
+            DRIVER_HANDLE_BASE + 0x21_0005,
+            DRIVER_HANDLE_BASE + 0x21_0006,
+        );
+        let (keep_a, alive_a) = memory();
+        let (keep_b, alive_b) = memory();
+        register_kept(a, 0x5_0004_0000, 0x1000, OWNER, keep_a);
+        register_kept(b, 0x5_0005_0000, 0x1000, OWNER, keep_b);
+        register(c, 0x5_0006_0000, 0x1000, OWNER);
+        let taken = unregister_taking(a).expect("tracked");
+        assert_eq!(taken.len(), 1);
+        assert_eq!(lookup(a), None);
+        assert!(alive_a.upgrade().is_some(), "the caller has it");
+        drop(taken);
+        assert!(alive_a.upgrade().is_none());
+        assert!(unregister_taking(a).is_none(), "gone already");
+        let (gone, kept) = forget_where_taking(|h| h == b || h == c);
+        assert_eq!((gone, kept.len()), (2, 1));
+        assert!(alive_b.upgrade().is_some(), "the caller has it");
+        assert_eq!((lookup(b), lookup(c)), (None, None));
+        drop(kept);
+        assert!(alive_b.upgrade().is_none());
+    }
+
+    /// The kernel's own driver registers nothing to keep: its entries are as
+    /// they were.
+    #[test]
+    fn a_plain_registration_keeps_nothing() {
+        let _g = crate::test_globals::LOCK.lock();
+        let h = DRIVER_HANDLE_BASE + 0x21_0007;
+        register(h, 0x5_0007_0000, 0x1000, OWNER);
+        assert_eq!(kept_count(h), Some(0));
+        assert_eq!(unregister_taking(h).map(|k| k.len()), Some(0));
+    }
+}
+
 #[cfg(test)]
 mod one_pass_lookup_tests {
     use super::*;

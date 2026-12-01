@@ -973,6 +973,11 @@ impl Syscall<'_> {
     /// pending alarm, and the return value is the seconds that were left on
     /// the previous one (rounded up, so a live timer never reports 0).
     pub fn sys_alarm(&self, seconds: usize) -> SysResult {
+        // `alarm(unsigned int seconds)`: the register's upper half is not
+        // the caller's. Taken whole, `syscall(SYS_alarm, -1L)` overflowed
+        // `now + seconds` -- a panic with the itimer lock held, which oops
+        // containment refuses, so the machine halted.
+        let seconds = seconds as u32;
         info!("alarm: seconds={}", seconds);
         let now = kernel_hal::timer::timer_now();
         let owner = self.zircon_process().id();
@@ -980,7 +985,8 @@ impl Syscall<'_> {
             let mut slots = self.linux_process().itimers().lock();
             let slot = &mut slots[ITIMER_REAL];
             let remaining_secs = alarm_remaining_secs(slot_remaining(slot, now));
-            let deadline = (seconds != 0).then(|| now + Duration::from_secs(seconds as u64));
+            let deadline =
+                (seconds != 0).then(|| now.saturating_add(Duration::from_secs(seconds as u64)));
             let generation = rearm_itimer_slot(slot, deadline, Duration::ZERO);
             (
                 remaining_secs,
@@ -1933,7 +1939,7 @@ fn arm_itimer(owner: KoID, which: usize, deadline: Duration, gen: u64) {
     if which == ITIMER_REAL {
         if let Some(proc) = ROOT_JOB.find_process(owner) {
             if let Some(lp) = proc.try_linux() {
-                lp.itimers().set_real_timer(id);
+                lp.itimers().set_real_timer(id, gen);
             }
         }
     }
@@ -2497,6 +2503,9 @@ mod rusage_tests;
 
 #[cfg(test)]
 mod sigq_tests;
+
+#[cfg(test)]
+mod alarm_tests;
 
 #[cfg(test)]
 mod itimer_tests {

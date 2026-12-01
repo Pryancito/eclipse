@@ -219,3 +219,36 @@ fn a_client_exiting_does_not_retire_the_compositor_framebuffer_over_its_buffer()
     assert_eq!(DRM_STATE.lock().crtc_fb.panel(), 0);
     gem_mmap::unregister(shared);
 }
+
+fn cpu_vmo_cached(handle: u32) -> bool {
+    NOUVEAU_CPU_VMOS.lock().contains_key(&handle)
+}
+
+/// A cached CPU VMO pins its frames for as long as it lives, so an object
+/// freed by anything but `GEM_CLOSE` (a process exit, the last framebuffer
+/// or dma-buf reference) must not leave one behind: the sweep drops the
+/// entry of every object gone from `gem_mmap`, and only those.
+#[test]
+fn the_cpu_map_cache_lets_go_of_objects_that_are_gone_and_only_those() {
+    let _serialised = super::test_globals::lock();
+    let gone = gem_mmap::DRIVER_HANDLE_BASE + 0x5a;
+    let live = gem_mmap::DRIVER_HANDLE_BASE + 0x5b;
+    gem_mmap::register(gone, 0x2_0000, 4096, 1);
+    gem_mmap::register(live, 0x3_0000, 4096, 1);
+    let mapped = nouveau_cpu_vmo(gone, 0x2_0000, 4096);
+    let _ = nouveau_cpu_vmo(live, 0x3_0000, 4096);
+    assert!(cpu_vmo_cached(gone) && cpu_vmo_cached(live));
+    // Still in the table: kept.
+    nouveau_cpu_vmo_forget_if_gone(live);
+    assert!(cpu_vmo_cached(live));
+    // Freed (the last holder went) without a GEM_CLOSE.
+    assert_eq!(gem_mmap::dec_ref(gone, 1), gem_mmap::DecRef::Freed);
+    assert!(nouveau_cpu_vmos_sweep() >= 1);
+    assert!(!cpu_vmo_cached(gone), "the cache kept a freed object");
+    assert!(cpu_vmo_cached(live), "the cache dropped a live object");
+    // A mapping that still holds the VMO keeps it, whatever the cache does.
+    assert_eq!(mapped.len(), 4096);
+    gem_mmap::unregister(live);
+    nouveau_cpu_vmo_forget_if_gone(live);
+    assert!(!cpu_vmo_cached(live));
+}

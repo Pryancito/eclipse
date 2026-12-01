@@ -197,8 +197,12 @@ fn serve(device: &str, dir: &str, read_only: bool, take_over: bool, mounted: Opt
     // A mount is made of a volume that opens. One that is taken over was.
     let mut volume = (!take_over).then(|| open_volume(kept_at(own)));
 
-    let (fifo, kernels) =
-        Fifo::<Msg>::create(SLOTS).unwrap_or_else(|e| die(format_args!("fifo_create: {e}")));
+    let (fifo, kernels) = match Fifo::<Msg>::create(SLOTS) {
+        Ok(ends) => ends,
+        // The first gateway call, so where a boot without it shows.
+        Err(Status::NO_GATEWAY) => die("this kernel does not let a process serve a filesystem"),
+        Err(e) => die(format_args!("fifo_create: {e}")),
+    };
     let (base, kernels_window) = zx::shared_memory(SLOTS * SLOT_LEN).unwrap_or_else(|e| die(e));
     let window = Window { base };
     let names = format!("{dir}\0{device}\0vfat");

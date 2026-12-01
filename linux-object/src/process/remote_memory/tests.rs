@@ -112,3 +112,59 @@ fn an_address_that_wraps_reads_nothing() {
     assert_eq!(write(&proc.vmar(), usize::MAX - 3, &buf), 0);
     proc.exit(0);
 }
+
+/// What the target sees through its own page table after a remote write to
+/// a private file page it had only read (`MAP_PRIVATE` borrows the page
+/// cache's frame, mapped read-only): the bytes written, not the cache's
+/// frame it was reading before. The cache itself is left as it was.
+#[test]
+fn a_write_reaches_a_page_the_target_had_only_read() {
+    let proc = a_process(47_520);
+    let vmar = proc.vmar();
+    struct File;
+    impl zircon_object::vm::FrameFiller for File {
+        fn source_len(&self) -> usize {
+            PAGE_SIZE
+        }
+        fn fill_page(&self, _offset: usize, buf: &mut [u8]) {
+            buf.fill(b'f');
+        }
+    }
+    let cache = VmObject::new_paged_cache(1, Arc::new(File));
+    let vmo = VmObject::new_paged_borrowing(1, cache.clone(), 0);
+    // Mapped lazily, as `mmap` maps: nothing in the page table until a fault.
+    let at = vmar.map_ext(
+        Some(BASE),
+        vmo.clone(),
+        0,
+        PAGE_SIZE,
+        MMUFlags::RXW | MMUFlags::USER,
+        RW,
+        false,
+        false,
+        false,
+    );
+    assert_eq!(at, Ok(BASE));
+    // The target reads the page: a read-only PTE onto the cache's frame.
+    vmar.handle_page_fault(BASE, MMUFlags::READ | MMUFlags::USER)
+        .unwrap();
+    let mapping = vmar.find_mapping(BASE).unwrap();
+    assert_eq!(
+        mapping.query_vaddr(BASE).map(|q| q.0).ok(),
+        cache.committed_paddr(0)
+    );
+    assert_eq!(write(&vmar, BASE + 8, b"seen"), 4);
+    let (pte, _, _) = mapping.query_vaddr(BASE).unwrap();
+    assert_eq!(
+        Some(pte),
+        vmo.committed_paddr(0),
+        "the target still reads the frame it read before the write"
+    );
+    let mut through_pte = [0u8; 4];
+    kernel_hal::mem::pmem_read(pte + 8, &mut through_pte);
+    assert_eq!(&through_pte, b"seen");
+    let mut in_cache = [0u8; 4];
+    cache.read(8, &mut in_cache).unwrap();
+    assert_eq!(&in_cache, b"ffff");
+    proc.exit(0);
+}

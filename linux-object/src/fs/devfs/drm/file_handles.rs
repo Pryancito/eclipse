@@ -135,15 +135,20 @@ impl DrmFileState {
 
 /// A successful driver-private ioctl on `file`: a `GEM_NEW` hands the file
 /// a handle (`drm_gem_handle_create` in `nouveau_gem_ioctl_new`).
-/// `struct drm_nouveau_gem_new` starts with `drm_nouveau_gem_info`, whose
-/// first field is the handle.
-#[allow(unsafe_code)]
+///
+/// The handle is the one the driver made, as it reported it
+/// (`scheme::drm::gem_new_made`), not the first word of the caller's struct
+/// read back after the call: another thread of the caller could have put
+/// any number there by then, and the file would have noted a handle it was
+/// never given (another process's) and lost the one it was.
 pub fn after_driver_ioctl(file: &DrmFileState, cmd: u32, data: usize, pid: u64) {
     // DRM_COMMAND_BASE (0x40) + DRM_NOUVEAU_GEM_NEW (0x40), matched by
-    // number like every ioctl here; the 48-byte struct is frozen uAPI.
+    // number like every ioctl here.
     const NR_GEM_NEW: u32 = 0x80;
-    if cmd & 0xff == NR_GEM_NEW && (cmd >> 8) & 0xff == 0x64 && (cmd >> 16) & 0x3fff >= 4 {
-        file.note_handle(unsafe { *(data as *const u32) }, pid);
+    if cmd & 0xff == NR_GEM_NEW && (cmd >> 8) & 0xff == 0x64 {
+        if let Some(handle) = zcore_drivers::scheme::drm::take_gem_new_made(pid, data) {
+            file.note_handle(handle, pid);
+        }
     }
 }
 

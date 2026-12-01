@@ -995,3 +995,40 @@ fn the_arguments_arrive_in_the_order_the_syscall_table_names_them() {
         })
     });
 }
+
+/// `shmdt` detaches the segment only where it is still mapped: a program
+/// that `munmap`ed an attachment and mapped something else at the address
+/// gets EINVAL, and keeps what it mapped there.
+#[test]
+fn shmdt_leaves_alone_what_was_mapped_over_a_detached_segment() {
+    let proc = a_process(47_540, "shm-shmdt-remapped");
+    on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            let id = shmget(sys, 0, PAGE_SIZE, CREAT | EVERYBODY).unwrap();
+            let at = shmat(sys, id, 0, 0).unwrap();
+            let vmar = sys.zircon_process().vmar();
+            // munmap(at), then mmap(at, MAP_FIXED) of something else.
+            vmar.unmap(at, PAGE_SIZE).unwrap();
+            let other = zircon_object::vm::VmObject::new_paged(1);
+            let flags = MMUFlags::READ | MMUFlags::WRITE | MMUFlags::USER;
+            let mapped = vmar.map_ext(
+                Some(at - vmar.addr()),
+                other.clone(),
+                0,
+                PAGE_SIZE,
+                MMUFlags::RXW | MMUFlags::USER,
+                flags,
+                false,
+                false,
+                false,
+            );
+            assert_eq!(mapped, Ok(at));
+            assert_eq!(shmdt(sys, at), Err(LxError::EINVAL));
+            let there = vmar.find_mapping(at).map(|m| m.vmo().clone());
+            assert!(
+                there.is_some_and(|vmo| Arc::ptr_eq(&vmo, &other)),
+                "shmdt unmapped what the program had mapped over the segment"
+            );
+        })
+    });
+}

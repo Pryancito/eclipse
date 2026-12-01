@@ -203,6 +203,7 @@ pub fn drm_fd_desc(f: &alloc::sync::Arc<dyn FileLike>) -> Option<alloc::string::
 pub use eventfd::{wait_for_write_room, EventFd};
 pub use file::{
     cache_truncate, fs_grow_error, sync_shared_file_vmo, File, OpenFlags, PollEvents, SeekFrom,
+    WriteTurn,
 };
 pub use handle_fd::HandleFd;
 pub use inotify::{inotify_mask_contradiction, inotify_watch_lookup, Inotify, WatchLookup};
@@ -1936,6 +1937,8 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
             if let Some(driver) = devfs::drm::get_primary_driver() {
                 driver.nouveau_release_process(pid);
             }
+            // What that freed leaves no CPU-map cache entry pinning it.
+            devfs::drm::nouveau_cpu_vmos_sweep();
         }
         zircon_object::task::set_process_exit_hook(drm_release_on_exit);
 

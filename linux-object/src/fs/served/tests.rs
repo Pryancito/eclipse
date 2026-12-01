@@ -181,67 +181,92 @@ fn server_with(
     dies_on: Option<DiesOn>,
     answers: Answers,
 ) -> (Arc<Link>, thread::JoinHandle<ZxError>) {
+    server_deferring(tree, asked, dies_on, answers, None)
+}
+
+/// [`server_with`], which answers a request `defer` once it has done it
+/// and answered the request after it: the answers come back in another
+/// order than the server did what was asked.
+fn server_deferring(
+    tree: &Arc<std::sync::Mutex<Tree>>,
+    asked: &Arc<[AtomicUsize; 16]>,
+    dies_on: Option<DiesOn>,
+    answers: Answers,
+    defer: Option<u32>,
+) -> (Arc<Link>, thread::JoinHandle<ZxError>) {
     let (ours, servers) = Fifo::create(SLOTS, MSG);
     let window = VmObject::new_paged((SLOTS * SLOT_LEN).div_ceil(4096));
     let link = Arc::new(Link::new(ours, window.clone()).unwrap());
     let (t, n) = (tree.clone(), asked.clone());
-    let server = thread::spawn(move || loop {
-        let mut m = [0u8; MSG];
-        match servers.read(MSG, &mut m, 1) {
-            Ok(_) => {}
-            Err(ZxError::SHOULD_WAIT) => {
-                thread::yield_now();
+    let server = thread::spawn(move || {
+        let mut deferred: Option<[u8; MSG]> = None;
+        loop {
+            let mut m = [0u8; MSG];
+            match servers.read(MSG, &mut m, 1) {
+                Ok(_) => {}
+                Err(ZxError::SHOULD_WAIT) => {
+                    thread::yield_now();
+                    continue;
+                }
+                // The kernel's end is gone: the mount is.
+                Err(e) => return e,
+            }
+            let op = u32::from_ne_bytes([m[0], m[1], m[2], m[3]]);
+            let request = wire::decode(&m);
+            let names = u32::from_ne_bytes([m[20], m[21], m[22], m[23]]) as usize;
+            let slot = (request.reqid as usize & (SLOTS - 1)) * SLOT_LEN;
+            let mut path = vec![0u8; names];
+            window.read(slot, &mut path).unwrap();
+            let path = core::str::from_utf8(&path).unwrap();
+            let mut sent = vec![
+                0u8;
+                if op == OP_WRITE {
+                    request.b as usize
+                } else {
+                    0
+                }
+            ];
+            window.read(slot + NAME_AREA, &mut sent).unwrap();
+            let dies = dies_on.filter(|d| d.op == op);
+            if dies.is_some_and(|d| d.hangs) {
+                // Its end of the FIFO stays open, as a process's does that is
+                // stopped or spins, until the kernel lets go of the other.
+                let mut closed = [0u8; MSG];
+                while servers.read(MSG, &mut closed, 1) != Err(ZxError::PEER_CLOSED) {
+                    thread::yield_now();
+                }
+                return ZxError::TIMED_OUT;
+            }
+            if dies.is_some_and(|d| !d.done_first) {
+                return ZxError::CANCELED;
+            }
+            n[op as usize].fetch_add(1, Ordering::Relaxed);
+            let (status, a, data) = answers(
+                &mut t.lock().unwrap(),
+                op,
+                path,
+                request.a,
+                request.b as usize,
+                &sent,
+            );
+            if dies.is_some() {
+                return ZxError::CANCELED;
+            }
+            window.write(slot + NAME_AREA, &data).unwrap();
+            m[8..16].copy_from_slice(&a.to_ne_bytes());
+            m[16..20].copy_from_slice(&(data.len() as u32).to_ne_bytes());
+            m[24..32].copy_from_slice(&status.to_ne_bytes());
+            if defer == Some(op) && deferred.is_none() {
+                deferred = Some(m);
                 continue;
             }
-            // The kernel's end is gone: the mount is.
-            Err(e) => return e,
-        }
-        let op = u32::from_ne_bytes([m[0], m[1], m[2], m[3]]);
-        let request = wire::decode(&m);
-        let names = u32::from_ne_bytes([m[20], m[21], m[22], m[23]]) as usize;
-        let slot = (request.reqid as usize & (SLOTS - 1)) * SLOT_LEN;
-        let mut path = vec![0u8; names];
-        window.read(slot, &mut path).unwrap();
-        let path = core::str::from_utf8(&path).unwrap();
-        let mut sent = vec![
-            0u8;
-            if op == OP_WRITE {
-                request.b as usize
-            } else {
-                0
+            servers.write(MSG, &m, 1).unwrap();
+            if let Some(m) = deferred.take() {
+                // Long enough for the kernel to be done with the answer before.
+                thread::sleep(std::time::Duration::from_millis(50));
+                servers.write(MSG, &m, 1).unwrap();
             }
-        ];
-        window.read(slot + NAME_AREA, &mut sent).unwrap();
-        let dies = dies_on.filter(|d| d.op == op);
-        if dies.is_some_and(|d| d.hangs) {
-            // Its end of the FIFO stays open, as a process's does that is
-            // stopped or spins, until the kernel lets go of the other.
-            let mut closed = [0u8; MSG];
-            while servers.read(MSG, &mut closed, 1) != Err(ZxError::PEER_CLOSED) {
-                thread::yield_now();
-            }
-            return ZxError::TIMED_OUT;
         }
-        if dies.is_some_and(|d| !d.done_first) {
-            return ZxError::CANCELED;
-        }
-        n[op as usize].fetch_add(1, Ordering::Relaxed);
-        let (status, a, data) = answers(
-            &mut t.lock().unwrap(),
-            op,
-            path,
-            request.a,
-            request.b as usize,
-            &sent,
-        );
-        if dies.is_some() {
-            return ZxError::CANCELED;
-        }
-        window.write(slot + NAME_AREA, &data).unwrap();
-        m[8..16].copy_from_slice(&a.to_ne_bytes());
-        m[16..20].copy_from_slice(&(data.len() as u32).to_ne_bytes());
-        m[24..32].copy_from_slice(&status.to_ne_bytes());
-        servers.write(MSG, &m, 1).unwrap();
     });
     (link, server)
 }
@@ -1647,4 +1672,239 @@ fn a_sync_that_failed_is_asked_for_again() {
     assert!(readme.sync_all().is_err());
     assert!(mount.fs.sync().is_err());
     assert_eq!(mount.asked(OP_SYNC), 3);
+}
+
+/// A cut and a write with the server at the same time, answered in another
+/// order than the server did them: the cut first, then the write, but the
+/// cut's answer last. The size the kernel keeps is the server's all the
+/// same, and not the 0 the cut's answer said last.
+#[test]
+fn a_cut_answered_after_a_write_done_later_leaves_the_servers_size() {
+    let tree = Arc::new(std::sync::Mutex::new(tree()));
+    let asked = Arc::new([const { AtomicUsize::new(0) }; 16]);
+    let (link, server) = server_deferring(&tree, &asked, None, serve, Some(OP_TRUNCATE));
+    let fs = ServedFs::new(link, true, false);
+    fs.mounted.store(true, Ordering::Release);
+    let mount = Mount {
+        fs,
+        tree,
+        asked,
+        servers: vec![server],
+    };
+    let inode = mount.root().find("big.bin").unwrap();
+    let cutter = {
+        let inode = inode.clone();
+        thread::spawn(move || inode.resize(0))
+    };
+    while !mount.on_server("big.bin").unwrap().is_empty() {
+        thread::yield_now();
+    }
+    assert_eq!(inode.write_at(0, b"after"), Ok(5));
+    cutter.join().unwrap().unwrap();
+    assert_eq!(mount.on_server("big.bin").unwrap(), b"after");
+    assert_eq!(inode.metadata().unwrap().size, 5);
+    // Writes alone, the usual case, ask the server for no size.
+    let lists = mount.asked(OP_LIST);
+    assert_eq!(inode.write_at(5, b"more"), Ok(4));
+    assert_eq!(inode.metadata().unwrap().size, 9);
+    assert_eq!(mount.asked(OP_LIST), lists);
+}
+
+/// Two open files of one served log, each `O_APPEND`, each `write(2)` with
+/// its turns as the syscall takes them: the size each reads is the one the
+/// other's last write left, so no record lands over another.
+#[test]
+fn two_open_files_appending_to_one_served_log_lose_nothing() {
+    use crate::fs::{File, FileLike, OpenFlags};
+    use async_std::task::block_on;
+    let _registry = crate::fs::file::REGISTRY_TEST_LOCK.lock();
+    let mount = Mount::new();
+    let log = mount.root().find("full.bin").unwrap();
+    let writers: Vec<_> = [b'a', b'b']
+        .iter()
+        .map(|&byte| {
+            let file = File::new(
+                log.clone(),
+                OpenFlags::WRONLY | OpenFlags::APPEND,
+                String::from("/mnt/full.bin"),
+            );
+            thread::spawn(move || {
+                for _ in 0..100 {
+                    block_on(async {
+                        let _turn = file.served_write_turn().await;
+                        assert_eq!(FileLike::write(&*file, &[byte; 7]), Ok(7));
+                    });
+                }
+            })
+        })
+        .collect();
+    for writer in writers {
+        writer.join().unwrap();
+    }
+    let bytes = mount.on_server("full.bin").unwrap();
+    assert_eq!(bytes.len(), 2 * 100 * 7);
+    assert_eq!(bytes.iter().filter(|b| **b == b'a').count(), 100 * 7);
+    for record in bytes.chunks(7) {
+        assert!(record.iter().all(|b| *b == record[0]));
+    }
+}
+
+/// A listing made while a directory is being changed is not kept, and is
+/// made again each time: its entries are still the nodes the kernel knows,
+/// one number and one size for each file, and a file renamed into a
+/// directory whose listing is not kept is still the file that is open.
+#[test]
+fn a_listing_that_is_not_kept_gives_the_nodes_that_are_known() {
+    let mount = Mount::new();
+    let root = mount.root();
+    let changing = mount.fs.changing_dirs();
+    let one = root.find("Readme.TXT").unwrap();
+    let two = root.find("Readme.TXT").unwrap();
+    assert!(mount.fs.dirs.lock().listed.is_empty());
+    assert_eq!(one.metadata().unwrap().inode, two.metadata().unwrap().inode);
+    assert_eq!(one.write_at(10_000, b"grown"), Ok(5));
+    assert_eq!(two.metadata().unwrap().size, 10_005);
+    // Renamed into a directory whose listing is not kept: the same file.
+    let docs = root.find("docs").unwrap();
+    root.move_("Readme.TXT", &docs, "moved").unwrap();
+    let moved = docs.find("moved").unwrap();
+    assert_eq!(
+        moved.metadata().unwrap().inode,
+        one.metadata().unwrap().inode
+    );
+    let mut buf = [0u8; 5];
+    assert_eq!(one.read_at(10_000, &mut buf), Ok(5));
+    assert_eq!(&buf, b"grown");
+    drop(changing);
+}
+
+/// The names of the server's hidden files.
+fn hidden_on(mount: &Mount) -> Vec<String> {
+    mount
+        .tree
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(p, _, _)| p.clone())
+        .filter(|p| split_path(p).1.starts_with(HIDDEN))
+        .collect()
+}
+
+/// A mapping of `name` made through an open file that is then closed, as
+/// `ld.so` maps a library: no page of it touched yet.
+fn mapped_and_closed(root: &Arc<dyn INode>, name: &str) -> Arc<VmObject> {
+    use crate::fs::{File, FileLike, OpenFlags};
+    let file = File::new(
+        root.find(name).unwrap(),
+        OpenFlags::RDONLY,
+        alloc::format!("/mnt/{name}"),
+    );
+    let vmo = FileLike::get_vmo(&*file, 0, 3 * 4096).unwrap();
+    drop(file);
+    vmo
+}
+
+/// A library mapped and closed, then removed: its pages are its bytes for
+/// as long as it is mapped, under a hidden name, which the server removes
+/// once the mapping is gone.
+#[test]
+fn a_removed_file_that_is_mapped_keeps_its_bytes_until_the_mapping_goes() {
+    let _registry = crate::fs::file::REGISTRY_TEST_LOCK.lock();
+    let mount = Mount::new();
+    let root = mount.root();
+    let vmo = mapped_and_closed(&root, "Readme.TXT");
+    root.unlink("Readme.TXT").unwrap();
+    assert!(root.find("Readme.TXT").is_err());
+    let hidden = hidden_on(&mount);
+    assert_eq!(hidden.len(), 1);
+    let mut page = vec![0u8; 4096];
+    vmo.read(4096, &mut page).unwrap();
+    assert_eq!(page, content(4096, 4096));
+    drop(vmo);
+    root.create("other", FileType::File, 0o600).unwrap();
+    assert!(hidden_on(&mount).is_empty());
+}
+
+/// A library mapped and closed, and a new version renamed over it, as a
+/// package upgrade does: the mapping reads the old bytes, the name the new.
+#[test]
+fn a_file_renamed_over_one_that_is_mapped_leaves_the_mapping_its_bytes() {
+    use crate::fs::{File, FileLike, OpenFlags};
+    let _registry = crate::fs::file::REGISTRY_TEST_LOCK.lock();
+    let mount = Mount::new();
+    let root = mount.root();
+    let vmo = mapped_and_closed(&root, "Readme.TXT");
+    let new = root.create("Readme.new", FileType::File, 0o644).unwrap();
+    assert_eq!(new.write_at(0, b"new version"), Ok(11));
+    root.move_("Readme.new", &root, "Readme.TXT").unwrap();
+    assert_eq!(mount.on_server("Readme.TXT").unwrap(), b"new version");
+    let mut page = vec![0u8; 4096];
+    vmo.read(8192, &mut page).unwrap();
+    assert_eq!(page[..10_000 - 8192], content(8192, 10_000 - 8192)[..]);
+    // An open file of the old one reads it too, while the name is the new.
+    let file = File::new(
+        root.find("Readme.TXT").unwrap(),
+        OpenFlags::RDONLY,
+        String::from("/mnt/Readme.TXT"),
+    );
+    let mut buf = [0u8; 11];
+    assert_eq!(
+        async_std::task::block_on(FileLike::read_at(&*file, 0, &mut buf)),
+        Ok(11)
+    );
+    assert_eq!(&buf, b"new version");
+    drop(file);
+    assert_eq!(hidden_on(&mount).len(), 1);
+    drop(vmo);
+    root.create("other", FileType::File, 0o600).unwrap();
+    assert!(hidden_on(&mount).is_empty());
+}
+
+/// Removed while open, then closed while still mapped: the hidden name
+/// stays for the mapping, and goes with it.
+#[test]
+fn a_hidden_file_stays_for_a_mapping_after_its_last_close() {
+    use crate::fs::{File, FileLike, OpenFlags};
+    let _registry = crate::fs::file::REGISTRY_TEST_LOCK.lock();
+    let mount = Mount::new();
+    let root = mount.root();
+    let file = File::new(
+        root.find("big.bin").unwrap(),
+        OpenFlags::RDONLY,
+        String::from("/mnt/big.bin"),
+    );
+    let vmo = FileLike::get_vmo(&*file, 0, 40 * 4096).unwrap();
+    root.unlink("big.bin").unwrap();
+    drop(file);
+    root.create("other", FileType::File, 0o600).unwrap();
+    assert_eq!(hidden_on(&mount).len(), 1);
+    let mut page = vec![0u8; 4096];
+    vmo.read(30 * 4096, &mut page).unwrap();
+    assert_eq!(page, content(30 * 4096, 4096));
+    drop(vmo);
+    root.create("other2", FileType::File, 0o600).unwrap();
+    assert!(hidden_on(&mount).is_empty());
+}
+
+/// An open of a file found before its removal that comes while the file is
+/// being removed outright waits for the removal, and is of a removed file.
+#[test]
+fn an_open_that_comes_while_the_file_is_removed_is_of_a_removed_file() {
+    use crate::fs::{File, OpenFlags};
+    let _registry = crate::fs::file::REGISTRY_TEST_LOCK.lock();
+    let mount = Mount::new();
+    let root = mount.root();
+    let inode = root.find("Readme.TXT").unwrap();
+    let node = inode.downcast_ref::<ServedINode>().unwrap().node.clone();
+    let claim = holds::claim(&mount.fs, &node);
+    assert!(matches!(claim, holds::Claim::Free(_)));
+    let opener = thread::spawn(move || {
+        let file = File::new(inode, OpenFlags::RDONLY, String::from("/mnt/Readme.TXT"));
+        removed(&*file.inode())
+    });
+    thread::sleep(std::time::Duration::from_millis(20));
+    assert!(!opener.is_finished());
+    node.gone.store(true, Ordering::SeqCst);
+    drop(claim);
+    assert!(opener.join().unwrap());
 }

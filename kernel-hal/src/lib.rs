@@ -71,7 +71,8 @@ cfg_if! {
 mod bare_percpu;
 
 /// The coroutine stacks' guard bands, the same way. The split of a huge
-/// mapping they test is the path riscv64 and aarch64 take on every stack, and
+/// mapping they test is the path riscv64 takes on every stack (aarch64 never
+/// splits a live block: see `SPLITS_LIVE_BLOCKS` there), and
 /// the x86_64 emulator never does.
 #[cfg(all(test, feature = "libos", target_arch = "x86_64"))]
 #[path = "bare/stack_guard.rs"]

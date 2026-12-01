@@ -13,6 +13,7 @@ use zircon_object::vm::{pages, VmObject, PAGE_SIZE};
 use super::FileLike;
 use crate::error::{LxError, LxResult};
 
+mod append;
 mod fsize;
 use crate::sync::{TurnGate, TurnGuard};
 
@@ -299,6 +300,13 @@ pub struct File {
 
 impl_kobject!(File);
 
+/// What [`File::served_write_turn`] holds for a `write(2)`: the open file's
+/// turn, and an appending writer's turn at the file itself.
+pub struct WriteTurn<'a>(
+    #[allow(dead_code)] TurnGuard<'a>,
+    #[allow(dead_code)] Option<TurnGuard<'static>>,
+);
+
 impl Drop for File {
     /// The last close of this open file description: the `flock(2)` locks
     /// it holds go with it (see `fs::flock`), which is what lets a process
@@ -328,6 +336,29 @@ struct FileFrameFiller {
     /// a length frozen at creation left every page a file gained afterwards
     /// (ftruncate, write past EOF) reading as zero forever.
     max_len: usize,
+    /// It holds a served file, whose bytes then stay on the server while
+    /// it lives even when the file is removed (see `served::holds`).
+    held: bool,
+}
+
+impl FileFrameFiller {
+    fn new(inode: Arc<dyn INode>, file_offset: usize, max_len: usize) -> Self {
+        let held = super::served::held(&*inode);
+        FileFrameFiller {
+            inode,
+            file_offset,
+            max_len,
+            held,
+        }
+    }
+}
+
+impl Drop for FileFrameFiller {
+    fn drop(&mut self) {
+        if self.held {
+            super::served::released(&*self.inode);
+        }
+    }
 }
 
 /// Per-inode file-VMO registry — the PAGE CACHE. Entry: `(cache VMO, weak
@@ -592,11 +623,8 @@ fn inode_cache_vmo(
     // Miss. Build the cache VMO with NO lock held: `new_paged_cache` allocates,
     // and the registry lock runs with interrupts off.
     let vmo_len = file_size.max(end);
-    let source: Arc<dyn zircon_object::vm::FrameFiller> = Arc::new(FileFrameFiller {
-        inode: inode.clone(),
-        file_offset: 0,
-        max_len: usize::MAX,
-    });
+    let source: Arc<dyn zircon_object::vm::FrameFiller> =
+        Arc::new(FileFrameFiller::new(inode.clone(), 0, usize::MAX));
     let vmo = VmObject::new_paged_cache(pages(vmo_len), source);
     vmo.set_name(path);
 
@@ -621,7 +649,11 @@ fn inode_cache_vmo(
             }
         }
     };
+    let made = loser.is_none();
     drop(loser);
+    if made {
+        page_cache_reclaim::made();
+    }
 
     grow_cache_vmo(&winner, end).then_some(winner)
 }
@@ -1134,11 +1166,18 @@ impl zircon_object::vm::FrameFiller for FileFrameFiller {
 impl FileInner {
     /// write to file
     fn write(&mut self, buf: &[u8]) -> LxResult<usize> {
-        let offset = if self.flags.is_append() {
-            self.inode.metadata()?.size as u64
-        } else {
-            self.offset
-        };
+        if self.flags.is_append() {
+            // The size and the write under the file's append lock: another
+            // open file of it appending meanwhile would write at the same end.
+            let inode = self.inode.clone();
+            return append::locked(&*inode, |size| {
+                let offset = size.ok_or(LxError::EIO)?;
+                let len = self.write_at(offset, buf)?;
+                self.offset = offset + len as u64;
+                Ok(len)
+            });
+        }
+        let offset = self.offset;
         let len = self.write_at(offset, buf)?;
         self.offset = offset + len as u64;
         Ok(len)
@@ -1415,12 +1454,28 @@ impl File {
     /// set again with the lock let go, and a second writer of this open file
     /// between the two would write at the same place. `None` for every
     /// other file, whose write holds the lock throughout.
-    pub async fn served_write_turn(&self) -> Option<TurnGuard<'_>> {
-        let served = super::served::is_file(&*self.inner.read().inode);
-        match served {
-            true => Some(self.served_write.turn().await),
-            false => None,
+    ///
+    /// An `O_APPEND` writer also takes the file's append turn, which keeps
+    /// the writers of its OTHER open files from reading the same size (see
+    /// `append`).
+    pub async fn served_write_turn(&self) -> Option<WriteTurn<'_>> {
+        let (served, append, inode) = {
+            let inner = self.inner.read();
+            (
+                super::served::is_file(&*inner.inode),
+                inner.flags.is_append(),
+                inner.inode.clone(),
+            )
+        };
+        if !served {
+            return None;
         }
+        let own = self.served_write.turn().await;
+        let append = match append {
+            true => append::turn(&*inode).await,
+            false => None,
+        };
+        Some(WriteTurn(own, append))
     }
 
     /// Sync all data and metadata
@@ -2296,11 +2351,8 @@ impl FileLike for File {
                         source_len / (1024 * 1024),
                     );
                 }
-                let source: Arc<dyn zircon_object::vm::FrameFiller> = Arc::new(FileFrameFiller {
-                    inode: inner.inode.clone(),
-                    file_offset: offset,
-                    max_len: len,
-                });
+                let source: Arc<dyn zircon_object::vm::FrameFiller> =
+                    Arc::new(FileFrameFiller::new(inner.inode.clone(), offset, len));
                 // Name the VMO after the file it is paged from. The name is what
                 // `/proc/<pid>/maps` shows, and what turns a bare crash address
                 // into "<library>+<offset>" in the [exit]/[crash-bt] dumps — a
@@ -3157,11 +3209,7 @@ mod prefill_tests {
     }
 
     fn filler(inode: Arc<CountingInode>, file_offset: usize, max_len: usize) -> FileFrameFiller {
-        FileFrameFiller {
-            inode,
-            file_offset,
-            max_len,
-        }
+        FileFrameFiller::new(inode, file_offset, max_len)
     }
 
     /// The whole window in one read, and the bytes are the file's.

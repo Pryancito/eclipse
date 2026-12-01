@@ -267,6 +267,19 @@ pub fn sched_stats() -> (u64, u64, u64) {
     (0, 0, 0)
 }
 
+/// Task polls that found interrupts masked on the way in and had them opened
+/// (`executor::open_interrupts_for_poll`). Each one used to run masked, where
+/// no timer tick and, on aarch64 and riscv64, no TLB shootdown could reach it.
+#[cfg(target_os = "none")]
+pub fn masked_polls_opened() -> u64 {
+    executor::masked_polls_opened()
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn masked_polls_opened() -> u64 {
+    0
+}
+
 /// `(stacks bounded, stacks poisoned whole, 4 KiB pages of stores saved)`.
 ///
 /// `Executor::new` poisons the usable region of every coroutine stack it

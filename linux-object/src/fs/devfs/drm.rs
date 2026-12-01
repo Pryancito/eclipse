@@ -2305,9 +2305,41 @@ pub fn nouveau_cpu_vmo(handle: u32, phys_addr: u64, size: usize) -> Arc<VmObject
     vmo
 }
 
-/// Drop the cached CPU VMO for a handle (best-effort; live Arc clones keep the pin).
+/// Drop the cached CPU VMO for a handle. A mapping or dma-buf that still
+/// holds a clone keeps its frames: every `new_physical` pins its range
+/// (`kernel_hal::dma_pin`), and the driver's free of those frames is held
+/// until the last pin goes (`drivers_dma_dealloc`, and `PhysFrame`'s drop for
+/// a driver process's contiguous VMO). Let go outside the lock (last pin).
 pub fn nouveau_cpu_vmo_forget(handle: u32) {
-    NOUVEAU_CPU_VMOS.lock().remove(&handle);
+    let gone = NOUVEAU_CPU_VMOS.lock().remove(&handle);
+    drop(gone);
+}
+
+/// Drop the cached CPU VMO of every handle whose object is gone from
+/// `gem_mmap`. A cached VMO pins its frames for as long as it lives, so an
+/// entry left behind by a free that did not come through `GEM_CLOSE` (a
+/// process exit, the last framebuffer or dma-buf reference) held its memory
+/// out of the pool for the rest of the boot. A handle is never handed out
+/// twice, so one gone from the table is never mapped again.
+pub fn nouveau_cpu_vmos_sweep() -> usize {
+    let cached: Vec<u32> = NOUVEAU_CPU_VMOS.lock().keys().copied().collect();
+    let gone: Vec<u32> = cached
+        .into_iter()
+        .filter(|&h| zcore_drivers::scheme::gem_mmap::lookup(h).is_none())
+        .collect();
+    let dropped: Vec<Arc<VmObject>> = {
+        let mut map = NOUVEAU_CPU_VMOS.lock();
+        gone.iter().filter_map(|h| map.remove(h)).collect()
+    };
+    dropped.len()
+}
+
+/// [`nouveau_cpu_vmo_forget`] for an object that a release just freed, and
+/// only then: a handle still in `gem_mmap` keeps its shared VMO.
+fn nouveau_cpu_vmo_forget_if_gone(handle: u32) {
+    if zcore_drivers::scheme::gem_mmap::lookup(handle).is_none() {
+        nouveau_cpu_vmo_forget(handle);
+    }
 }
 
 mod driver_registry;
@@ -2315,7 +2347,7 @@ pub use driver_registry::*;
 
 pub mod file_handles;
 mod gem_names;
-pub use gem_names::{forget_gem_name_of_driver_handle, gem_flink, gem_open};
+pub use gem_names::{forget_gem_name_of_driver_handle, gem_flink, gem_open, GemOpenRefusal};
 
 mod prime_import;
 pub use prime_import::{
@@ -2969,6 +3001,7 @@ pub fn dmabuf_drop_gem_ref(handle_id: u32) {
             zcore_drivers::scheme::gem_mmap::dec_ref(handle_id, DMABUF_HOLDER);
         }
     }
+    nouveau_cpu_vmo_forget_if_gone(handle_id);
 }
 
 /// The holder id a KMS framebuffer's own reference on a nouveau GEM object is
@@ -3039,6 +3072,7 @@ fn fb_drop_gem_ref(handle_id: u32) {
             zcore_drivers::scheme::gem_mmap::dec_ref(handle_id, KMS_FB_HOLDER);
         }
     }
+    nouveau_cpu_vmo_forget_if_gone(handle_id);
 }
 
 /// Import a dma-buf (PRIME): the GEM handle the calling process already
@@ -6017,6 +6051,8 @@ enum PendingDrmTimer {
         /// the fd is still open (`drm_send_event_helper` signals `e->fence`
         /// before it looks at `file_priv`).
         out_fence: Option<u32>,
+        /// The process that queued it ([`cancel_events_for_exit`]).
+        pid: u64,
     },
     // `seq` is intentionally not stored: we recompute it from `vblank_seq_now()`
     // at delivery time so the event carries the sequence that actually just
@@ -6030,6 +6066,7 @@ enum PendingDrmTimer {
         due_seq: u32,
         file: Weak<DrmFileState>,
         _slot: file_state::EventSlot,
+        pid: u64,
     },
     /// A `CRTC_QUEUE_SEQUENCE` event: paced exactly like a vblank wait,
     /// delivered as a `DRM_EVENT_CRTC_SEQUENCE` (`user_data`, `time_ns`
@@ -6039,7 +6076,24 @@ enum PendingDrmTimer {
         due_seq: u32,
         file: Weak<DrmFileState>,
         _slot: file_state::EventSlot,
+        pid: u64,
     },
+}
+
+impl PendingDrmTimer {
+    fn file_ptr(&self) -> *const DrmFileState {
+        match self {
+            Self::Flip { file, .. } | Self::Vblank { file, .. } | Self::Sequence { file, .. } => {
+                file.as_ptr()
+            }
+        }
+    }
+
+    fn pid(&self) -> u64 {
+        match self {
+            Self::Flip { pid, .. } | Self::Vblank { pid, .. } | Self::Sequence { pid, .. } => *pid,
+        }
+    }
 }
 
 lazy_static::lazy_static! {
@@ -6138,6 +6192,7 @@ fn deliver_due_drm_timers() {
                 file,
                 event,
                 out_fence,
+                ..
             } => complete_flip(crtc_id, user_data, file, event, out_fence),
             PendingDrmTimer::Vblank { signal, file, .. } => {
                 if let Some(file) = file.upgrade() {
@@ -6262,6 +6317,7 @@ fn schedule_flip_completion(
             file: Arc::downgrade(file),
             event,
             out_fence,
+            pid: current_pid(),
         });
     }
     arm_coalesced_drm_timer_locked();
@@ -6300,6 +6356,7 @@ pub(crate) fn flush_pending_flip_completions() {
             file,
             event,
             out_fence,
+            ..
         } = job
         {
             complete_flip(crtc_id, user_data, file, event, out_fence);
@@ -6388,6 +6445,7 @@ pub fn schedule_vblank_event(signal: u64, due_seq: u32, file: &Arc<DrmFileState>
         due_seq,
         file: Arc::downgrade(file),
         _slot,
+        pid: current_pid(),
     });
     Some(())
 }
@@ -6403,6 +6461,7 @@ pub fn schedule_crtc_sequence_event(data: u64, due: u32, f: &Arc<DrmFileState>) 
         due_seq: due,
         file: Arc::downgrade(f),
         _slot,
+        pid: current_pid(),
     });
     Some(())
 }
@@ -6472,6 +6531,12 @@ fn send_pending_vblank_events_on_off() {
 
 /// Drain timer jobs that target a closing drm_file (by raw pointer identity).
 fn cancel_pending_timers_for_file(file_ptr: *const DrmFileState) {
+    cancel_pending_timers_where(|job| core::ptr::eq(job.file_ptr(), file_ptr));
+}
+
+/// Drain the timer jobs `doomed` picks, and only those: every other file's
+/// and process's stay queued, with their place.
+fn cancel_pending_timers_where(doomed: impl Fn(&PendingDrmTimer) -> bool) {
     let mut cleared_flip = 0usize;
     // The out-fences of the completions dropped here. Linux keeps the event
     // (`drm_events_release` only forgets its `file_priv`) and signals its
@@ -6482,12 +6547,7 @@ fn cancel_pending_timers_for_file(file_ptr: *const DrmFileState) {
     {
         let mut q = PENDING_DRM_TIMERS.lock();
         q.retain(|job| {
-            let job_ptr = match job {
-                PendingDrmTimer::Flip { file, .. } => file.as_ptr(),
-                PendingDrmTimer::Vblank { file, .. } => file.as_ptr(),
-                PendingDrmTimer::Sequence { file, .. } => file.as_ptr(),
-            };
-            if core::ptr::eq(job_ptr, file_ptr) {
+            if doomed(job) {
                 if let PendingDrmTimer::Flip { out_fence, .. } = job {
                     cleared_flip += 1;
                     orphaned_fences.extend(*out_fence);
@@ -6511,13 +6571,20 @@ fn cancel_pending_timers_for_file(file_ptr: *const DrmFileState) {
 /// compositor must not leave a timer that later feeds a reader with a stale
 /// `user_data`, but an unrelated DRM client's exit must never swallow a live
 /// compositor's completion.
+///
+/// Only the jobs `pid` queued go, through the path a file's close takes
+/// (out-fences signaled, the flip count given back one by one). This used
+/// to clear the whole queue: every other file's `WAIT_VBLANK` and
+/// `CRTC_QUEUE_SEQUENCE` events gone unsent, another client's flip
+/// out-fence never signaled, and the in-flight count forced to zero under
+/// a flip still being delivered.
 pub fn cancel_events_for_exit(pid: u64) {
     if pid != 0 && LAST_FLIP_PID.load(Ordering::Relaxed) == pid {
         kernel_hal::klog_info!(
-            "[drm] pid={} exited with its flip completion pending -- cancelling events",
+            "[drm] pid={} exited with its flip completion pending -- cancelling its events",
             pid
         );
-        cancel_pending_events();
+        cancel_pending_timers_where(|job| job.pid() == pid);
     }
 }
 

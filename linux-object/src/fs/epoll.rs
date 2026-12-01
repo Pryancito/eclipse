@@ -407,6 +407,8 @@ impl EpollInner {
     /// watched before.
     /// Says whether it replaced an entry.
     fn watch(&mut self, fd: FileDesc, event: EpollEvent, file: Arc<dyn FileLike>) -> bool {
+        // The entry it replaces leaves (see `forget_one`).
+        let _change = crate::net::unix::gc::EdgeChange::begin();
         let key = Self::description_key(&file);
         self.armed.remove(&fd);
         let old = self.interest_list.insert(fd, (event, file));
@@ -422,6 +424,7 @@ impl EpollInner {
 
     /// Stop watching `fd`, and hand back what it watched.
     fn unwatch(&mut self, fd: FileDesc) -> Option<(EpollEvent, Arc<dyn FileLike>)> {
+        let _change = crate::net::unix::gc::EdgeChange::begin();
         let entry = self.interest_list.remove(&fd)?;
         self.armed.remove(&fd);
         self.by_file.remove(&(Self::description_key(&entry.1), fd));
@@ -448,7 +451,12 @@ impl EpollInner {
     /// Drop one entry that watches the description at `key`, and say
     /// whether there was one. The pair leaves the index first, so a loop on
     /// this ends even if the two had come apart.
+    ///
+    /// An entry is a reference the unix socket collector counts as this
+    /// epoll's (an epoll sent in flight that watches the socket it rides
+    /// in is a cycle), so taking one out is an `EdgeChange`.
     fn forget_one(&mut self, key: usize) -> bool {
+        let _change = crate::net::unix::gc::EdgeChange::begin();
         let Some(&(_, fd)) = self
             .by_file
             .range((key, FileDesc(i32::MIN))..=(key, FileDesc(i32::MAX)))
@@ -669,6 +677,23 @@ impl Epoll {
             gone += 1;
         }
         gone
+    }
+
+    /// A reference to each watched file `keep` accepts, one per entry: what
+    /// the unix socket collector follows through an epoll
+    /// (`crate::net::unix::gc`).
+    pub(crate) fn watched_files_where(
+        &self,
+        keep: impl Fn(&Arc<dyn FileLike>) -> bool,
+    ) -> Vec<Arc<dyn FileLike>> {
+        let inner = self.inner.lock();
+        inner
+            .interest_list
+            .values()
+            .map(|(_, file)| file)
+            .filter(|file| keep(file))
+            .cloned()
+            .collect()
     }
 
     /// The file watched under `fd`, as `kcmp(KCMP_EPOLL_TFD)` asks for it:

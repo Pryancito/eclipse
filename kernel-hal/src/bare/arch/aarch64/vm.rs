@@ -102,6 +102,17 @@ fn init_kernel_page_table() -> PagingResult<PageTable> {
         MMUFlags::READ | MMUFlags::WRITE | MMUFlags::DEVICE,
     )?;
     // physical frames
+    //
+    // With 4 KiB pages, deliberately: no `HUGE_PAGE` here. The kernel heap
+    // and every coroutine stack live in these regions, and `stack_guard`
+    // takes single pages away from them at run time (guard bands, the
+    // freed-stack quarantine). Under a 2 MiB or 1 GiB block that would mean
+    // splitting a live block into a table, which ARMv8 allows only with
+    // break-before-make -- impossible on memory other CPUs are using -- so
+    // `stack_guard` refuses to (`SPLITS_LIVE_BLOCKS`) and such a stack would
+    // only get the soft canary. Mapping them finely here, before any
+    // secondary CPU runs, is what makes every band a plain 4 KiB edit. The
+    // cost is the tables (2 MiB of them per GiB of RAM) and TLB reach.
     for r in crate::mem::free_pmem_regions() {
         map_range(
             phys_to_virt(r.start),

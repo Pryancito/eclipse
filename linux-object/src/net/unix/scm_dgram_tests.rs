@@ -53,7 +53,7 @@ fn tag_of(f: &Arc<dyn FileLike>) -> i32 {
 /// `recvmsg`: a message, and the descriptors that came with it.
 async fn recvmsg(at: &Arc<UnixSocketState>) -> (Vec<u8>, Vec<Arc<dyn FileLike>>) {
     let mut buf = vec![0u8; 64];
-    let (got, _, fds) = Socket::recv_msg(&**at, &mut buf, false).await;
+    let (got, _, fds) = Socket::recv_msg(&**at, &mut buf, RecvFlags::NONE).await;
     buf.truncate(got.expect("recvmsg"));
     (buf, fds)
 }
@@ -80,7 +80,7 @@ async fn connected_dgram_sendto_other_address_sends_fds_there() {
     let b = bound("/run/scm-dgram-b");
     let c = bound("/run/scm-dgram-c");
     let a = dgram();
-    a.connect_dgram(&"/run/scm-dgram-b".into()).unwrap();
+    a.connect_dgram("/run/scm-dgram-b").unwrap();
     let mut fds = vec![tagged(9)];
     assert_eq!(
         Socket::send_msg(&*a, b"to-c", to("/run/scm-dgram-c"), &mut fds),
@@ -120,7 +120,7 @@ async fn full_target_keeps_fds_for_retry() {
     assert!(rx.inner.lock().pending_fds.is_empty());
 
     let mut buf = vec![0u8; big.len()];
-    let (got, _, none) = Socket::recv_msg(&*rx, &mut buf, false).await;
+    let (got, _, none) = Socket::recv_msg(&*rx, &mut buf, RecvFlags::NONE).await;
     assert_eq!(got, Ok(big.len()));
     assert!(none.is_empty());
     assert_eq!(
@@ -162,7 +162,7 @@ fn several_senders(path: &'static str, connected: bool) {
         threads.push(std::thread::spawn(move || {
             let tx = dgram();
             if connected {
-                tx.connect_dgram(&path.into()).unwrap();
+                tx.connect_dgram(path).unwrap();
             }
             let dest = if connected { None } else { to(path) };
             for seq in 0..EACH {
@@ -280,16 +280,16 @@ async fn a_stream_hands_its_fds_to_the_first_part_only() {
     assert_eq!(Socket::send_msg(&*a, b"wxyz", None, &mut fds), Ok(2));
     assert!(fds.is_empty());
     let mut buf = vec![0u8; filler.len()];
-    let (got, _, none) = Socket::recv_msg(&*b, &mut buf, false).await;
+    let (got, _, none) = Socket::recv_msg(&*b, &mut buf, RecvFlags::NONE).await;
     assert_eq!(got, Ok(filler.len()));
     assert!(none.is_empty());
     assert_eq!(Socket::send_msg(&*a, b"yz", None, &mut fds), Ok(2));
     let mut two = [0u8; 2];
-    let (got, _, fds) = Socket::recv_msg(&*b, &mut two, false).await;
+    let (got, _, fds) = Socket::recv_msg(&*b, &mut two, RecvFlags::NONE).await;
     assert_eq!(got, Ok(2));
     assert_eq!(fds.len(), 1);
     assert_eq!(tag_of(&fds[0]), 5);
-    let (got, _, fds) = Socket::recv_msg(&*b, &mut two, false).await;
+    let (got, _, fds) = Socket::recv_msg(&*b, &mut two, RecvFlags::NONE).await;
     assert_eq!(got, Ok(2));
     assert!(fds.is_empty());
 }

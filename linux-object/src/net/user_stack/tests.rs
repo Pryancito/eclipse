@@ -2040,3 +2040,421 @@ fn a_ping_goes_past_any_backlog_and_its_answer_is_only_heard() {
     serving.pump();
     assert!(end.read().is_err(), "the kernel answers no ping");
 }
+
+/// A stream socket of `link` that does not wait.
+fn tcp_socket(link: &Arc<StackLink>) -> ServedTcpSocket {
+    let s = ServedTcpSocket::new(link.clone(), false).unwrap();
+    FileLike::set_flags(&s, OpenFlags::NON_BLOCK).unwrap();
+    s
+}
+
+fn tcp_read(s: &ServedTcpSocket, buf: &mut [u8]) -> SysResult {
+    async_std::task::block_on(Socket::read(s, buf)).0
+}
+
+/// `s` listens on `port`: its number, as the stack was told it.
+fn tcp_listens(stack: &Stack, s: &ServedTcpSocket, port: u16) -> u64 {
+    assert_eq!(Socket::bind(s, any(port)), Ok(0));
+    assert_eq!(Socket::listen(s), Ok(0));
+    let told = stack.told().unwrap();
+    let (op, sock) = parse_header(&told).unwrap();
+    assert_eq!(op, OP_LISTEN);
+    sock
+}
+
+/// The stack says `records`, in one message, and the kernel reads it.
+fn tcp_events(stack: &Stack, records: &[EventRecord<'_>]) {
+    let mut m = events_message();
+    for &(sock, what, number, bytes) in records {
+        push_event(&mut m, sock, what, number, bytes);
+    }
+    stack.say(m);
+}
+
+/// A stack that dies while the kernel is in the middle of what it said
+/// last: a write that finds it gone lets go of it only once that is all
+/// given. It let go at once, and the rest of the message was given to a
+/// link with no stack: a connect made Open with nobody to carry it (a read
+/// that waited for ever), and a connection accepted after the stack's
+/// numbers were forgotten (the next stack's same number reached it).
+#[test]
+fn a_stack_found_dead_in_the_middle_of_a_message_is_let_go_after_it() {
+    let _g = LOCK.lock();
+    let stack = stack();
+    let connecting = tcp_socket(&stack.link);
+    let to = Endpoint::Ip(at(HOST, 80));
+    assert_eq!(
+        async_std::task::block_on(Socket::connect(&connecting, to)),
+        Err(LxError::EINPROGRESS)
+    );
+    let (_, dialed) = parse_header(&stack.told().unwrap()).unwrap();
+    let listener = tcp_socket(&stack.link);
+    let listening = tcp_listens(&stack, &listener, 8090);
+    let (nobodys, new) = (ACCEPTED_BIT | 5, ACCEPTED_BIT | 6);
+    let mut m = events_message();
+    // For a listener that is gone: the kernel answers with a CLOSE, and
+    // that write finds the stack dead.
+    let bytes = accepted_bytes(nobodys, HOST, 40001);
+    push_event(&mut m, 999_999, EV_ACCEPTED, 500, &bytes);
+    let bytes = accepted_bytes(new, HOST, 40002);
+    push_event(&mut m, listening, EV_ACCEPTED, 500, &bytes);
+    push_event(&mut m, dialed, EV_CONNECTED, 100, &[]);
+    let Stack { link, end } = stack;
+    end.write(MessagePacket {
+        data: m,
+        handles: Vec::new(),
+    })
+    .unwrap();
+    drop(end);
+    link.pump();
+    assert!(link.is_down());
+    // What the dead stack had made is over with it.
+    let mut buf = [0u8; 8];
+    assert_eq!(tcp_read(&connecting, &mut buf), Err(LxError::ENETDOWN));
+    assert!(!link.table.lock().streams.contains_key(&new));
+    let (came, _) = async_std::task::block_on(Socket::accept(&listener)).unwrap();
+    let came = came.downcast_arc::<ServedTcpSocket>().ok().unwrap();
+    FileLike::set_flags(&*came, OpenFlags::NON_BLOCK).unwrap();
+    assert_eq!(tcp_read(&came, &mut buf), Err(LxError::ENETDOWN));
+}
+
+/// A connection the stack numbers with a number the kernel has for
+/// another is not kept, and the stack is told to close it rather than
+/// carry it for nobody. One without the stack's bit names no socket of
+/// the stack's, and nothing is told of it.
+#[test]
+fn an_accepted_connection_with_a_number_that_is_taken_is_closed() {
+    let _g = LOCK.lock();
+    let stack = stack();
+    let listener = tcp_socket(&stack.link);
+    let listening = tcp_listens(&stack, &listener, 8091);
+    let one = ACCEPTED_BIT | 1;
+    let bytes = accepted_bytes(one, HOST, 40001);
+    tcp_events(&stack, &[(listening, EV_ACCEPTED, 500, &bytes)]);
+    assert_eq!(stack.told(), None);
+    let again = accepted_bytes(one, HOST, 40002);
+    tcp_events(&stack, &[(listening, EV_ACCEPTED, 500, &again)]);
+    assert_eq!(stack.told(), Some(close_message(one)));
+    let kernels = accepted_bytes(77, HOST, 40003);
+    tcp_events(&stack, &[(listening, EV_ACCEPTED, 500, &kernels)]);
+    assert_eq!(stack.told(), None);
+}
+
+/// The holds on ports that the sockets of `sock` have.
+fn holds(ports: &Ports, sock: u64) -> usize {
+    ports
+        .taken
+        .values()
+        .flatten()
+        .filter(|hold| hold.sock == sock)
+        .count()
+}
+
+/// Two that take a port for one datagram socket at once give it one: the
+/// second finds the first's. Each took one, and the one left over was
+/// nobody's for ever.
+#[test]
+fn a_datagram_socket_takes_one_port_however_many_ask_at_once() {
+    let _g = LOCK.lock();
+    let stack = stack();
+    let a = stack.socket();
+    let (one, two) = std::thread::scope(|s| {
+        // A stack being told of every socket: both wait for it.
+        let telling = stack.link.telling.lock();
+        let one = s.spawn(|| a.autobind());
+        let two = s.spawn(|| a.autobind());
+        std::thread::sleep(core::time::Duration::from_millis(200));
+        drop(telling);
+        (one.join().unwrap(), two.join().unwrap())
+    });
+    assert_eq!(one, two);
+    assert_eq!(holds(&stack.link.table.lock().ports, a.sock), 1);
+    let binds = core::iter::from_fn(|| stack.told())
+        .filter(|m| parse_header(m).map(|(op, _)| op) == Some(OP_BIND))
+        .count();
+    assert_eq!(binds, 1);
+
+    // And two binds: one has the port, the other is told it has one.
+    let b = stack.socket();
+    let (one, two) = std::thread::scope(|s| {
+        let telling = stack.link.telling.lock();
+        let one = s.spawn(|| Socket::bind(&b, any(0)));
+        let two = s.spawn(|| Socket::bind(&b, any(0)));
+        std::thread::sleep(core::time::Duration::from_millis(200));
+        drop(telling);
+        (one.join().unwrap(), two.join().unwrap())
+    });
+    let einval = Err(LxError::EINVAL);
+    assert!((one == Ok(0) && two == einval) || (one == einval && two == Ok(0)));
+    assert_eq!(holds(&stack.link.table.lock().ports, b.sock), 1);
+}
+
+/// The same of the identifier of a socket that pings, of either family.
+#[test]
+fn a_socket_that_pings_takes_one_identifier_however_many_ask_at_once() {
+    let _g = LOCK.lock();
+    let stack = stack();
+    let idents = |link: &StackLink| link.table.lock().idents.taken.values().flatten().count();
+    let ping = ServedIcmpSocket::new(stack.link.clone(), false).unwrap();
+    let (one, two) = std::thread::scope(|s| {
+        let table = stack.link.table.lock();
+        let one = s.spawn(|| ping.autobind());
+        let two = s.spawn(|| ping.autobind());
+        std::thread::sleep(core::time::Duration::from_millis(200));
+        drop(table);
+        (one.join().unwrap(), two.join().unwrap())
+    });
+    assert_eq!(one, two);
+    assert_eq!(idents(&stack.link), 1);
+    for six in [false, true] {
+        let ping = if six {
+            ServedIcmpSocket::new6(stack.link.clone(), false).unwrap()
+        } else {
+            ServedIcmpSocket::new(stack.link.clone(), false).unwrap()
+        };
+        let anywhere = if six {
+            Endpoint::Ip(at6("::", 0))
+        } else {
+            any(0)
+        };
+        let (one, two) = std::thread::scope(|s| {
+            let table = stack.link.table.lock();
+            let one = s.spawn(|| Socket::bind(&ping, anywhere.clone()));
+            let two = s.spawn(|| Socket::bind(&ping, anywhere.clone()));
+            std::thread::sleep(core::time::Duration::from_millis(200));
+            drop(table);
+            (one.join().unwrap(), two.join().unwrap())
+        });
+        let einval = Err(LxError::EINVAL);
+        assert!((one == Ok(0) && two == einval) || (one == einval && two == Ok(0)));
+        assert_eq!(idents(&stack.link), 2);
+        drop(ping);
+        assert_eq!(idents(&stack.link), 1);
+    }
+}
+
+/// Fill what the stack has unread with messages that go past the
+/// backlog of sends, up to `ADMIT_BACKLOG`.
+fn swamp(stack: &Stack) {
+    let (channel, _) = stack.link.current().unwrap();
+    while channel.peer_pending() < ADMIT_BACKLOG {
+        stack.link.tell(tap_message(false), true).unwrap();
+    }
+}
+
+/// What makes the stack keep something for a socket -- a port, a
+/// listener, a connection, an ear for ICMP, a group -- is refused while
+/// the stack has too many messages unread (`ENOBUFS`), and nothing of it
+/// is kept here either. They went past every backlog, and a program that
+/// made and closed sockets fast grew the channel without end. What lets
+/// go of something is told all the same.
+#[test]
+fn what_the_stack_keeps_is_refused_while_it_has_too_many_unread() {
+    let _g = LOCK.lock();
+    let stack = stack();
+    let bound = stack.socket();
+    assert_eq!(Socket::bind(&bound, any(7300)), Ok(0));
+    let member = stack.socket();
+    let tcp_bound = tcp_socket(&stack.link);
+    assert_eq!(Socket::bind(&tcp_bound, any(7302)), Ok(0));
+    while stack.told().is_some() {}
+    swamp(&stack);
+
+    let a = stack.socket();
+    assert_eq!(Socket::bind(&a, any(7301)), Err(LxError::ENOBUFS));
+    assert_eq!(Socket::endpoint(&a).map(ip).map(|e| e.port), Some(0));
+    assert_eq!(a.autobind(), Err(LxError::ENOBUFS));
+    // This machine's alone: the stack is not told, so it is not refused.
+    let here = stack.socket();
+    let lo = Endpoint::Ip(at([127, 0, 0, 1], 7303));
+    assert_eq!(Socket::bind(&here, lo), Ok(0));
+
+    let s = tcp_socket(&stack.link);
+    let to = Endpoint::Ip(at(HOST, 80));
+    assert_eq!(
+        async_std::task::block_on(Socket::connect(&s, to.clone())),
+        Err(LxError::ENOBUFS)
+    );
+    assert_eq!(Socket::listen(&tcp_bound), Err(LxError::ENOBUFS));
+    assert!(!Socket::is_listening(&tcp_bound));
+    assert!(ServedIcmpSocket::new(stack.link.clone(), false).err() == Some(LxError::ENOBUFS));
+    // `IP_ADD_MEMBERSHIP`
+    let mreq = [239, 1, 2, 3, 0, 0, 0, 0];
+    assert_eq!(
+        Socket::setsockopt(&member, 0, 35, &mreq),
+        Err(LxError::ENOBUFS)
+    );
+    assert!(stack.link.groups().is_empty());
+
+    // A close goes all the same.
+    let (channel, _) = stack.link.current().unwrap();
+    let before = channel.peer_pending();
+    let closed = bound.sock;
+    drop(bound);
+    assert_eq!(channel.peer_pending(), before + 1);
+
+    // Once the stack has read them, all of it goes again.
+    let mut last = None;
+    while let Some(m) = stack.told() {
+        last = Some(m);
+    }
+    assert_eq!(last, Some(close_message(closed)));
+    assert_eq!(Socket::bind(&a, any(7301)), Ok(0));
+    assert_eq!(
+        stack.told(),
+        Some(bind_message(a.sock, 7301, Takes::Four, None))
+    );
+    assert_eq!(
+        async_std::task::block_on(Socket::connect(&s, to)),
+        Err(LxError::EINPROGRESS)
+    );
+    assert_eq!(Socket::listen(&tcp_bound), Ok(0));
+    assert!(ServedIcmpSocket::new(stack.link.clone(), false).is_ok());
+    assert_eq!(Socket::setsockopt(&member, 0, 35, &mreq), Ok(0));
+}
+
+/// A socket that closes while a stack that starts to serve is told of
+/// the sockets waits for that to be done: the stack is told of it and
+/// then of its close, never its close and then of it, which would leave
+/// it there for nobody (a port, a listener, a connection being made).
+#[test]
+fn a_close_waits_for_a_stack_being_told_of_the_sockets() {
+    let _g = LOCK.lock();
+    let stack = stack();
+    let a = stack.socket();
+    assert_eq!(Socket::bind(&a, any(7400)), Ok(0));
+    while stack.told().is_some() {}
+    let l = tcp_socket(&stack.link);
+    let listening = tcp_listens(&stack, &l, 7401);
+    let shut = tcp_socket(&stack.link);
+    let shut_listening = tcp_listens(&stack, &shut, 7402);
+    while stack.told().is_some() {}
+    let udp = a.sock;
+    for (sock, close) in [
+        (udp, Box::new(move || drop(a)) as Box<dyn FnOnce() + Send>),
+        (listening, Box::new(move || drop(l))),
+        (
+            shut_listening,
+            Box::new(move || {
+                Socket::shutdown(&shut, 0).unwrap();
+            }),
+        ),
+    ] {
+        std::thread::scope(|s| {
+            let telling = stack.link.telling.lock();
+            let closing = s.spawn(close);
+            std::thread::sleep(core::time::Duration::from_millis(200));
+            assert_eq!(stack.told(), None, "the close waits");
+            drop(telling);
+            closing.join().unwrap();
+        });
+        assert_eq!(stack.told(), Some(close_message(sock)));
+    }
+}
+
+/// A connection that arrives for a listener that stopped (`SHUT_RD`) is
+/// nobody's, and the stack is told so, as for one that closed. It was
+/// kept by the stack for nobody.
+#[test]
+fn a_connection_for_a_listener_that_stopped_is_closed() {
+    let _g = LOCK.lock();
+    let stack = stack();
+    let l = tcp_socket(&stack.link);
+    let listening = tcp_listens(&stack, &l, 7500);
+    assert_eq!(Socket::shutdown(&l, 0), Ok(0));
+    assert_eq!(stack.told(), Some(close_message(listening)));
+    let new = ACCEPTED_BIT | 3;
+    let bytes = accepted_bytes(new, HOST, 40005);
+    tcp_events(&stack, &[(listening, EV_ACCEPTED, 500, &bytes)]);
+    assert_eq!(stack.told(), Some(close_message(new)));
+}
+
+/// A connection that came in on a listener and outlived its stack lets
+/// go of its part of the port with it: the next stack gives its numbers
+/// again, and the one that has the number now keeps its part. The first
+/// to close let go of both, and the port was free while a connection on
+/// it still lived.
+#[test]
+fn a_connection_lost_with_its_stack_does_not_take_the_ports_of_the_next() {
+    let _g = LOCK.lock();
+    let stack = stack();
+    let l = tcp_socket(&stack.link);
+    let listening = tcp_listens(&stack, &l, 7600);
+    let one = ACCEPTED_BIT | 1;
+    let accept = |l: &ServedTcpSocket| {
+        let (s, _) = async_std::task::block_on(Socket::accept(l)).unwrap();
+        s.downcast_arc::<ServedTcpSocket>().ok().unwrap()
+    };
+    let bytes = accepted_bytes(one, HOST, 40001);
+    tcp_events(&stack, &[(listening, EV_ACCEPTED, 500, &bytes)]);
+    let first = accept(&l);
+    let Stack { link, end } = stack;
+    drop(end);
+    link.pump();
+    assert!(link.is_down());
+    let next = stack_of(&link);
+    while next.told().is_some() {}
+    let bytes = accepted_bytes(one, HOST, 40002);
+    tcp_events(&next, &[(listening, EV_ACCEPTED, 500, &bytes)]);
+    let second = accept(&l);
+    drop(first);
+    drop(l);
+    // The second still has the port.
+    let other = tcp_socket(&link);
+    assert_eq!(Socket::bind(&other, any(7600)), Err(LxError::EADDRINUSE));
+    drop(second);
+    a_minute_passes(&link, 7600);
+    assert_eq!(Socket::bind(&other, any(7600)), Ok(0));
+}
+
+/// Forget what TIME_WAIT keeps of `port`.
+fn a_minute_passes(link: &StackLink, port: u16) {
+    let then = kernel_hal::timer::timer_now() + core::time::Duration::from_secs(3600);
+    link.table.lock().stream_ports.sweep(port, then);
+}
+
+/// The link reads so many of the stack's messages at a time, and the
+/// rest at the next: its channel is still readable, so its task is run
+/// again. It read them all, however many, with interrupts off.
+#[test]
+fn the_link_reads_so_many_messages_at_a_time() {
+    let _g = LOCK.lock();
+    let stack = stack();
+    let a = stack.socket();
+    assert_eq!(Socket::bind(&a, any(7700)), Ok(0));
+    for _ in 0..PUMP_BATCH + 1 {
+        let mut m = data_message();
+        push_record(&mut m, a.sock, HOST, 1, b"x");
+        stack
+            .end
+            .write(MessagePacket {
+                data: m,
+                handles: Vec::new(),
+            })
+            .unwrap();
+    }
+    let (channel, _) = stack.link.current().unwrap();
+    stack.link.pump();
+    assert_eq!(a.shared.inner.lock().queue.len(), PUMP_BATCH);
+    assert!(channel.signal().contains(Signal::READABLE));
+    stack.link.pump();
+    assert_eq!(a.shared.inner.lock().queue.len(), PUMP_BATCH + 1);
+    assert!(!channel.signal().contains(Signal::READABLE));
+
+    // A stack that starts to serve finds the one before dead however
+    // much it left unread.
+    let link = stack.link.clone();
+    for _ in 0..PUMP_BATCH * 3 {
+        let mut m = data_message();
+        push_record(&mut m, a.sock, HOST, 1, b"x");
+        stack
+            .end
+            .write(MessagePacket {
+                data: m,
+                handles: Vec::new(),
+            })
+            .unwrap();
+    }
+    drop(stack);
+    let _next = stack_of(&link);
+}

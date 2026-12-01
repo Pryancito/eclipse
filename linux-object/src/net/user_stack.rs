@@ -449,6 +449,16 @@ pub const RX_QUEUE_BYTES: usize = 256 * 1024;
 /// (`ENOBUFS`): a program that sends faster than the stack reads would
 /// otherwise grow the channel without end.
 pub const SEND_BACKLOG: usize = 1024;
+/// The messages the stack may have unread before what would have it keep
+/// something for a socket -- a port (`BIND`), a listener, a connection, an
+/// ear for ICMP (`HEAR`), a group -- is refused (`ENOBUFS`). Those go past
+/// [`SEND_BACKLOG`], as what lets go of something does, but a program that
+/// made and closed sockets as fast as it could grew the channel without
+/// end with them; what lets go is never refused.
+pub const ADMIT_BACKLOG: usize = 4 * SEND_BACKLOG;
+/// The stack's messages the link reads at once, with interrupts off: a
+/// burst of them is read in turns, each short.
+pub const PUMP_BATCH: usize = 64;
 
 /// Where ephemeral ports come from (the IANA dynamic range).
 const EPHEMERAL: core::ops::RangeInclusive<u16> = 49152..=65535;
@@ -983,6 +993,13 @@ struct Shared {
     /// One that was told to carry IPv6 alone (`IPV6_V6ONLY`), which it
     /// can be told until it has a port.
     only6: AtomicBool,
+    /// Held while the socket takes its port (its identifier, for one
+    /// that pings), from the look at whether it has one to the keeping
+    /// of the one it took: two that take one at once, a send and a
+    /// connect, give it one, and the second finds it. Each took its own,
+    /// and the one that was not kept was nobody's for ever. Taken before
+    /// the link's locks.
+    binding: Mutex<()>,
 }
 
 /// What is queued on a socket.
@@ -1123,6 +1140,7 @@ impl Shared {
             hears,
             v6,
             only6: AtomicBool::new(false),
+            binding: Mutex::new(()),
         })
     }
 
@@ -1812,7 +1830,9 @@ impl Serving {
     }
 
     /// Read what the stack has sent: each datagram and event to its
-    /// socket.
+    /// socket, [`PUMP_BATCH`] messages at most. The channel is still
+    /// readable when more are left, so who waits on it is not kept
+    /// waiting for them.
     pub fn pump(&self) {
         self.link.pump_on(&self.channel, self.turn);
     }
@@ -2022,8 +2042,8 @@ impl StackLink {
             return Err(ZxError::INVALID_ARGS);
         }
         // The one before may have died a moment ago, with nobody there
-        // yet to say so: ask its channel.
-        self.pump();
+        // yet to say so: ask its channel, after all it left unread.
+        while self.pump_some() {}
         let _telling = self.telling.lock();
         let turn = {
             let mut served = self.served.lock();
@@ -2187,22 +2207,40 @@ impl StackLink {
     /// then the program has it without sleeping, without that task's turn
     /// and without being woken.
     pub fn pump(&self) {
-        if let Some((channel, turn)) = self.current() {
-            self.pump_on(&channel, turn);
+        self.pump_some();
+    }
+
+    /// [`pump`](Self::pump): whether it stopped at [`PUMP_BATCH`], with
+    /// more maybe left.
+    fn pump_some(&self) -> bool {
+        match self.current() {
+            Some((channel, turn)) => self.pump_on(&channel, turn),
+            None => false,
         }
     }
 
     /// Read what the stack of that turn has sent: each datagram onto its
-    /// socket's queue, each event to its socket.
-    fn pump_on(&self, channel: &Arc<Channel>, turn: u64) {
+    /// socket's queue, each event to its socket. [`PUMP_BATCH`] messages
+    /// at most, with `pumping` held, which keeps interrupts off: the
+    /// rest is the next call's, and the link's task makes it at once,
+    /// since its channel is still readable (or closed). Whether it
+    /// stopped there.
+    fn pump_on(&self, channel: &Arc<Channel>, turn: u64) -> bool {
         let _pumping = self.pumping.lock();
-        while self.serves(turn) {
+        for _ in 0..PUMP_BATCH {
+            if !self.serves(turn) {
+                return false;
+            }
             match channel.read() {
                 Ok(msg) => self.take(&msg.data),
-                Err(ZxError::SHOULD_WAIT) => return,
-                Err(_) => self.gone(turn),
+                Err(ZxError::SHOULD_WAIT) => return false,
+                Err(_) => {
+                    self.gone(turn);
+                    return false;
+                }
             }
         }
+        true
     }
 
     fn take(&self, m: &[u8]) {
@@ -2420,6 +2458,9 @@ impl StackLink {
     /// now and for the next stack when it comes. What goes is what only
     /// the process had: a connection it carried is over (`ENETDOWN`),
     /// for who was asleep on it too.
+    ///
+    /// Called with `pumping` held, so that no message of the stack is
+    /// halfway given to its sockets.
     fn gone(&self, turn: u64) {
         {
             let mut served = self.served.lock();
@@ -2439,13 +2480,28 @@ impl StackLink {
         }
         self.forget_cards();
         warn!("user stack: the process is gone");
-        let streams: Vec<Arc<tcp::Stream>> = {
+        let (streams, numbered) = {
             let mut table = self.table.lock();
-            let streams = table.streams.values().filter_map(Weak::upgrade).collect();
+            let streams: Vec<Arc<tcp::Stream>> =
+                table.streams.values().filter_map(Weak::upgrade).collect();
+            let numbered: Vec<(u64, Arc<tcp::Stream>)> = table
+                .streams
+                .iter()
+                .filter(|(sock, _)| *sock & ACCEPTED_BIT != 0)
+                .filter_map(|(sock, stream)| Some((*sock, stream.upgrade()?)))
+                .collect();
             // The numbers the process gave out are the next one's to give.
             table.streams.retain(|sock, _| sock & ACCEPTED_BIT == 0);
-            streams
+            (streams, numbered)
         };
+        // And so is what a connection it numbered had of its listener's
+        // port: the next stack's connection of the same number has its
+        // own, which the first of the two to close took with it.
+        for (sock, stream) in numbered {
+            if let Some(port) = stream.let_go_of_port() {
+                self.table.lock().stream_ports.free(port, sock);
+            }
+        }
         for stream in streams {
             stream.lose();
         }
@@ -2454,10 +2510,23 @@ impl StackLink {
     /// A message to the stack. `ENETDOWN` when there is none, `ENOBUFS`
     /// when it has [`SEND_BACKLOG`] unread and `urgent` is not set.
     fn tell(&self, data: Vec<u8>, urgent: bool) -> LxResult<()> {
+        self.tell_below(data, if urgent { usize::MAX } else { SEND_BACKLOG })
+    }
+
+    /// A message that has the stack keep something for a socket:
+    /// `ENOBUFS` when it has [`ADMIT_BACKLOG`] unread, and then the
+    /// caller keeps nothing of it either.
+    fn admit(&self, data: Vec<u8>) -> LxResult<()> {
+        self.tell_below(data, ADMIT_BACKLOG)
+    }
+
+    /// [`tell`](Self::tell), refused (`ENOBUFS`) when the stack has
+    /// `backlog` unread.
+    fn tell_below(&self, data: Vec<u8>, backlog: usize) -> LxResult<()> {
         let Some((channel, turn)) = self.current() else {
             return Err(self.down());
         };
-        if !urgent && channel.peer_pending() >= SEND_BACKLOG {
+        if backlog != usize::MAX && channel.peer_pending() >= backlog {
             return Err(LxError::ENOBUFS);
         }
         let msg = MessagePacket {
@@ -2465,7 +2534,17 @@ impl StackLink {
             handles: Vec::new(),
         };
         channel.write(msg).map_err(|_| {
-            self.gone(turn);
+            // The stack is gone, and it is let go of as the pump lets go
+            // of it: between two of its messages, never in the middle of
+            // one that is being given to its sockets, which would go on
+            // giving to a link with no stack (a connection made Open after
+            // its stack was forgotten, one accepted after the stack's
+            // numbers were). Whoever pumps now, this thread among them,
+            // finds the channel closed after what is left and lets go of
+            // it then; the link's task is woken by the close to do so.
+            if let Some(_pumping) = self.pumping.try_lock() {
+                self.gone(turn);
+            }
             LxError::ENETDOWN
         })
     }
@@ -2475,7 +2554,8 @@ impl StackLink {
     /// socket was bound to, unless the socket is this machine's alone
     /// (bound `here`, within 127.0.0.0/8). `EADDRINUSE` when another has it for any of that
     /// or none is left. With no stack to tell, the port is the socket's
-    /// all the same: the next stack is told when it comes.
+    /// all the same: the next stack is told when it comes. With a stack
+    /// that has too much unread it is not (`ENOBUFS`, [`ADMIT_BACKLOG`]).
     fn bind(
         &self,
         sock: u64,
@@ -2496,14 +2576,23 @@ impl StackLink {
             port
         };
         if here.is_none() {
-            let _ = self.tell(bind_message(sock, port, takes, at), true);
+            if let Err(LxError::ENOBUFS) = self.admit(bind_message(sock, port, takes, at)) {
+                let mut table = self.table.lock();
+                table.ports.free(port, sock);
+                table.bound.remove(port, sock);
+                return Err(LxError::ENOBUFS);
+            }
         }
         Ok(port)
     }
 
     /// A socket is gone: its number and its port are free, and the stack
-    /// is told, if it was ever told of the socket (`told`).
+    /// is told, if it was ever told of the socket (`told`). Under
+    /// `telling`, as a bind is: a stack that starts to serve is told of
+    /// the socket and then of its close, or of neither, never of its
+    /// close and then of it, which left its port there for nobody.
     fn close(&self, sock: u64, port: Option<u16>, told: bool) {
+        let _telling = self.telling.lock();
         {
             let mut table = self.table.lock();
             table.socks.remove(&sock);
@@ -2519,11 +2608,18 @@ impl StackLink {
 
     /// A socket that speaks ICMP is there, or ICMPv6 when `six`, or a
     /// raw one of another protocol: the stack is told to hear for it,
-    /// and the next stack when it comes.
-    fn hear(&self, sock: u64, hears: Hears, six: bool) {
+    /// and the next stack when it comes. `ENOBUFS` when the stack has too
+    /// much unread ([`ADMIT_BACKLOG`]): then the socket is not there.
+    fn hear(&self, sock: u64, hears: Hears, six: bool) -> LxResult<()> {
         let _telling = self.telling.lock();
         self.table.lock().hearing.insert(sock);
-        let _ = self.tell(hears.said(sock, six), true);
+        if let Err(LxError::ENOBUFS) = self.admit(hears.said(sock, six)) {
+            let mut table = self.table.lock();
+            table.hearing.remove(&sock);
+            table.socks.remove(&sock);
+            return Err(LxError::ENOBUFS);
+        }
+        Ok(())
     }
 
     /// A socket that speaks ICMP is gone: its number is free, and its
@@ -2755,6 +2851,10 @@ impl ServedUdpSocket {
         if let Some(port) = self.shared.inner.lock().port {
             return Ok(port);
         }
+        let _binding = self.shared.binding.lock();
+        if let Some(port) = self.shared.inner.lock().port {
+            return Ok(port);
+        }
         let port = self.link.bind(
             self.sock,
             0,
@@ -2772,6 +2872,7 @@ impl ServedUdpSocket {
     /// for what it carries (`do_ipv6_setsockopt`).
     fn set_only6(&self, data: &[u8]) -> SysResult {
         let only6 = icmp6::flag(data)?;
+        let _binding = self.shared.binding.lock();
         let inner = self.shared.inner.lock();
         if inner.port.is_some() {
             return Err(LxError::EINVAL);
@@ -3017,6 +3118,7 @@ impl Socket for ServedUdpSocket {
             _ => None,
         };
         // `inet_bind`: a socket that has a port is `EINVAL`.
+        let _binding = self.shared.binding.lock();
         if self.shared.inner.lock().port.is_some() {
             return Err(LxError::EINVAL);
         }

@@ -280,7 +280,7 @@ fn a_clean_filesystem_is_left_alone() {
 fn a_read_only_mount_cannot_repair() {
     let (disk, _, _) = setup();
     let mut fs = EclipseFS::mount(disk.clone(), true).unwrap();
-    assert!(matches!(fs.repair(), Err(Error::Unsupported(_))));
+    assert!(matches!(fs.repair(), Err(Error::ReadOnly)));
 }
 
 #[test]

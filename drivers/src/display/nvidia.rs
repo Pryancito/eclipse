@@ -206,6 +206,9 @@ pub(super) mod comptags;
 /// stays FFI-free and host-testable. Own files for the size ceiling.
 pub(super) mod pushbuf;
 mod pushbuf_submit;
+/// `access_ok()` and `copy_from_user()` for the ioctl arms.
+mod user_copy;
+use user_copy::{copy_user_slice, pushbuf_answer_back, read_arg, user_slice_ok};
 
 /// The GPU side of `/dev/nvidiactl` and `/dev/nvidia<N>` (hatch
 /// `nvidia.nvidiactl`, default off); own file for the size ceiling.
@@ -2836,18 +2839,6 @@ fn gem_usable_by(o: &super::nouveau_uapi::NouveauGemObject, pid: u64) -> bool {
     pid == 0
         || o.owner_pid == pid
         || (o.phys_addr.is_some() && crate::scheme::gem_mmap::holds(o.handle, pid))
-}
-
-/// `access_ok()` for a user array a nouveau ioctl is about to read directly:
-/// `count` `T`s at `ptr` must lie in the user half (a zero count needs no
-/// pointer at all, matching how the arms treat `*_count == 0`). Without this,
-/// `op_ptr`/`push_ptr`/`wait_ptr`/`sig_ptr` were kernel-side reads at any
-/// address the (0666) render node's caller chose.
-fn user_slice_ok<T>(ptr: u64, count: u32) -> bool {
-    match (count as usize).checked_mul(core::mem::size_of::<T>()) {
-        Some(bytes) => super::nouveau_uapi::user_range_ok(ptr as usize, bytes),
-        None => false,
-    }
 }
 
 /// The sync lists of an EXEC or a VM_BIND, checked the way `nouveau_job_submit`
@@ -6040,8 +6031,10 @@ impl DrmScheme for NvidiaGpu {
 
     fn exec_cpu_waits(&self, arg: usize, owner_pid: u64) -> Option<(Vec<u32>, Vec<u64>)> {
         use super::nouveau_uapi as nv;
-        // SAFETY: the caller checked `EXEC_REQUEST_BYTES` readable.
-        let req = unsafe { &*(arg as *const nv::DrmNouveauExec) };
+        // SAFETY: the caller checked `EXEC_REQUEST_BYTES` readable. One read,
+        // as the EXEC arm makes (`read_arg`).
+        let req_copy: nv::DrmNouveauExec = unsafe { read_arg(arg) };
+        let req = &req_copy;
         // The refusals the arm makes before it waits, in its order, made
         // quietly: the arm says why when it refuses, and this must not wait
         // for a request it is about to refuse.
@@ -6058,17 +6051,8 @@ impl DrmScheme for NvidiaGpu {
         {
             return None;
         }
-        if !user_slice_ok::<nv::DrmNouveauSync>(req.wait_ptr, req.wait_count) {
-            return None;
-        }
-        // SAFETY: the caller checked the array readable, and its length is
-        // in range.
-        let waits = unsafe {
-            core::slice::from_raw_parts(
-                req.wait_ptr as *const nv::DrmNouveauSync,
-                req.wait_count as usize,
-            )
-        };
+        // Copied in once: the types checked below are the ones waited on.
+        let waits = copy_user_slice::<nv::DrmNouveauSync>(req.wait_ptr, req.wait_count).ok()?;
         if waits.iter().any(|s| {
             let t = s.flags & nv::SYNC_TYPE_MASK;
             t != nv::SYNC_SYNCOBJ && t != nv::SYNC_TIMELINE_SYNCOBJ
@@ -9059,6 +9043,7 @@ impl NvidiaGpu {
         owner_pid: u64,
         req: &super::nouveau_uapi::DrmNouveauExec,
         pushes: &[super::nouveau_uapi::DrmNouveauExecPush],
+        sigs: &[super::nouveau_uapi::DrmNouveauSync],
         acquires: &[(u64, u32)],
     ) -> Result<usize, i32> {
         use super::nouveau_uapi as nv;
@@ -9068,14 +9053,8 @@ impl NvidiaGpu {
                 nv::EXEC_FAST_SUBMITS.fetch_add(1, Ordering::Relaxed);
                 if let Some((fence_va, fence_gpu_va, payload)) = fence {
                     nv::EXEC_FAST_FENCED.fetch_add(1, Ordering::Relaxed);
-                    // `sig_ptr`/`sig_count` were range-checked by the EXEC arm
-                    // before it dispatched here (see `user_slice_ok`).
-                    let sigs = unsafe {
-                        core::slice::from_raw_parts(
-                            req.sig_ptr as *const nv::DrmNouveauSync,
-                            req.sig_count as usize,
-                        )
-                    };
+                    // `sigs` is the EXEC arm's copy of the caller's list,
+                    // the one `nouveau_syncs_ok` checked.
                     for sig in sigs {
                         let timeline = sig.flags & nv::SYNC_TYPE_MASK == nv::SYNC_TIMELINE_SYNCOBJ;
                         let target = if timeline { sig.timeline_value } else { 1 };
@@ -11314,7 +11293,12 @@ impl NvidiaGpu {
                 // `device_instance` is taken, just below. The ladder is then
                 // required only of whoever really ends up on context 0, once
                 // the context is known.
-                let req = unsafe { &*(arg as *const nv::DrmNouveauVmBind) };
+                // One read of the caller's struct: every count and pointer
+                // below is this copy's, so none can change between the
+                // check and the use (`read_arg`).
+                // SAFETY: `_IOC_SIZE` bytes of struct at `arg`.
+                let req_copy: nv::DrmNouveauVmBind = unsafe { read_arg(arg) };
+                let req = &req_copy;
                 // NVK's bind context (`vkQueueBindSparse`) submits every
                 // sparse bind as an ASYNC VM_BIND carrying the semaphores
                 // it waits for and the fence it signals; the ops themselves
@@ -11377,36 +11361,21 @@ impl NvidiaGpu {
                     );
                     return Err(nv::EINVAL);
                 }
-                let ops = if req.op_count > 0 {
-                    unsafe {
-                        core::slice::from_raw_parts(
-                            req.op_ptr as *const nv::DrmNouveauVmBindOp,
-                            req.op_count as usize,
-                        )
-                    }
-                } else {
-                    &[]
-                };
+                // The three lists copied in once, where they were first read:
+                // each op is checked and then applied, each sync's handle
+                // checked as the caller's and then waited for or signaled,
+                // and a walk of the caller's memory at each step let another
+                // of its threads swap an entry in between.
+                let op_buf = copy_user_slice::<nv::DrmNouveauVmBindOp>(req.op_ptr, req.op_count)?;
+                let wait_buf = copy_user_slice::<nv::DrmNouveauSync>(req.wait_ptr, req.wait_count)?;
+                let sig_buf = copy_user_slice::<nv::DrmNouveauSync>(req.sig_ptr, req.sig_count)?;
+                let ops = if req.op_count > 0 { &op_buf[..] } else { &[] };
                 let waits = if req.wait_count > 0 {
-                    unsafe {
-                        core::slice::from_raw_parts(
-                            req.wait_ptr as *const nv::DrmNouveauSync,
-                            req.wait_count as usize,
-                        )
-                    }
+                    &wait_buf[..]
                 } else {
                     &[]
                 };
-                let sigs = if req.sig_count > 0 {
-                    unsafe {
-                        core::slice::from_raw_parts(
-                            req.sig_ptr as *const nv::DrmNouveauSync,
-                            req.sig_count as usize,
-                        )
-                    }
-                } else {
-                    &[]
-                };
+                let sigs = if req.sig_count > 0 { &sig_buf[..] } else { &[] };
                 // Every sig and wait handle must be the CALLER'S and live
                 // BEFORE anything is waited for, bound or signaled (Linux
                 // looks the whole list up in the caller's file,
@@ -11541,7 +11510,12 @@ impl NvidiaGpu {
                     // before the channel is looked up.
                     return Err(nv::ENOSYS);
                 }
-                let req = unsafe { &*(arg as *const nv::DrmNouveauExec) };
+                // One read of the caller's struct: `sig_ptr`, `wait_ptr` and
+                // the counts below are this copy's, so none can change
+                // between the check and the use (`read_arg`).
+                // SAFETY: `_IOC_SIZE` bytes of struct at `arg`.
+                let req_copy: nv::DrmNouveauExec = unsafe { read_arg(arg) };
+                let req = &req_copy;
                 const MAX_EXEC_PUSH: u32 = 64;
                 // `nouveau_exec_ioctl_exec`, in its order: the channel in the
                 // caller's own list (ENOENT when it is not there, ENODEV for
@@ -11604,6 +11578,15 @@ impl NvidiaGpu {
                 {
                     return Err(nv::EFAULT);
                 }
+                // The three arrays are copied in once, each where it was
+                // first read: a push is measured and then submitted, a
+                // sync's handle is checked as the caller's and then waited
+                // for or signaled, and re-reading the caller's memory at
+                // each step let another of its threads swap an entry in
+                // between (a sig checked as its own, then a compositor's
+                // signaled).
+                let push_buf =
+                    copy_user_slice::<nv::DrmNouveauExecPush>(req.push_ptr, req.push_count)?;
                 // The pushes are measured HERE, with the arrays copied and
                 // before the syncs are looked up: `nouveau_exec_job_init`
                 // measures every push while it builds the job, and only
@@ -11616,12 +11599,7 @@ impl NvidiaGpu {
                 // pushes after the syncs, so a bad push behind a stranger's
                 // sig answered ENOENT.
                 let pushes: &[nv::DrmNouveauExecPush] = if req.push_count > 0 {
-                    unsafe {
-                        core::slice::from_raw_parts(
-                            req.push_ptr as *const nv::DrmNouveauExecPush,
-                            req.push_count as usize,
-                        )
-                    }
+                    &push_buf[..]
                 } else {
                     &[]
                 };
@@ -11664,24 +11642,16 @@ impl NvidiaGpu {
                 // process's handle is ENOENT, whether it was going to be
                 // waited for or signaled. Before this a client could signal
                 // the compositor's release timeline with its own EXEC.
+                let wait_buf = copy_user_slice::<nv::DrmNouveauSync>(req.wait_ptr, req.wait_count)?;
+                let sig_buf = copy_user_slice::<nv::DrmNouveauSync>(req.sig_ptr, req.sig_count)?;
                 {
                     let sigs = if req.sig_count > 0 && req.sig_ptr != 0 {
-                        unsafe {
-                            core::slice::from_raw_parts(
-                                req.sig_ptr as *const nv::DrmNouveauSync,
-                                req.sig_count as usize,
-                            )
-                        }
+                        &sig_buf[..]
                     } else {
                         &[]
                     };
                     let waits = if req.wait_count > 0 && req.wait_ptr != 0 {
-                        unsafe {
-                            core::slice::from_raw_parts(
-                                req.wait_ptr as *const nv::DrmNouveauSync,
-                                req.wait_count as usize,
-                            )
-                        }
+                        &wait_buf[..]
                     } else {
                         &[]
                     };
@@ -11739,12 +11709,7 @@ impl NvidiaGpu {
                     // not signaled yet. Same bounded wait, same EIO-on-timeout
                     // contract as a real submission.
                     if req.wait_count > 0 && req.wait_ptr != 0 {
-                        let waits = unsafe {
-                            core::slice::from_raw_parts(
-                                req.wait_ptr as *const nv::DrmNouveauSync,
-                                req.wait_count as usize,
-                            )
-                        };
+                        let waits = &wait_buf[..];
                         let handles: Vec<u32> = waits.iter().map(|s| s.handle).collect();
                         let points: Vec<u64> = waits
                             .iter()
@@ -11820,12 +11785,7 @@ impl NvidiaGpu {
                             }
                             match self.fast_submit(ctx_idx, &[], with_fence, &acquires) {
                                 Ok(Some((fence_va, fence_gpu_va, payload))) => {
-                                    let sigs = unsafe {
-                                        core::slice::from_raw_parts(
-                                            req.sig_ptr as *const nv::DrmNouveauSync,
-                                            req.sig_count as usize,
-                                        )
-                                    };
+                                    let sigs = &sig_buf[..];
                                     for sig in sigs {
                                         let timeline = sig.flags & nv::SYNC_TYPE_MASK
                                             == nv::SYNC_TIMELINE_SYNCOBJ;
@@ -11876,12 +11836,7 @@ impl NvidiaGpu {
                         }
                     }
                     if req.sig_count > 0 && req.sig_ptr != 0 {
-                        let sigs = unsafe {
-                            core::slice::from_raw_parts(
-                                req.sig_ptr as *const nv::DrmNouveauSync,
-                                req.sig_count as usize,
-                            )
-                        };
+                        let sigs = &sig_buf[..];
                         // The sigs of an empty EXEC mean "everything this
                         // channel had queued has run": Linux puts the empty
                         // job on the channel's scheduler queue behind the
@@ -11989,12 +11944,7 @@ impl NvidiaGpu {
                 let mut hw_acquires: alloc::vec::Vec<(u64, u32)> = alloc::vec::Vec::new();
                 let t_waits = crate::scheme::times::now();
                 if req.wait_count > 0 {
-                    let waits = unsafe {
-                        core::slice::from_raw_parts(
-                            req.wait_ptr as *const nv::DrmNouveauSync,
-                            req.wait_count as usize,
-                        )
-                    };
+                    let waits = &wait_buf[..];
                     let handles: Vec<u32> = waits.iter().map(|s| s.handle).collect();
                     let points: Vec<u64> = waits
                         .iter()
@@ -12170,7 +12120,7 @@ impl NvidiaGpu {
                 crate::scheme::times::note(crate::scheme::times::EXEC_REAP, t);
                 if self.fast_ctx_ready(device_instance, ctx_idx) {
                     let t = crate::scheme::times::now();
-                    let r = self.exec_fast(ctx_idx, owner_pid, req, pushes, &hw_acquires);
+                    let r = self.exec_fast(ctx_idx, owner_pid, req, pushes, &sig_buf, &hw_acquires);
                     crate::scheme::times::note(crate::scheme::times::EXEC_SUBMIT, t);
                     return r;
                 }
@@ -12307,12 +12257,7 @@ impl NvidiaGpu {
                             && r.fence_submit_status == 0
                             && r.fence_wait_status == 0 =>
                     {
-                        let sigs = unsafe {
-                            core::slice::from_raw_parts(
-                                req.sig_ptr as *const nv::DrmNouveauSync,
-                                req.sig_count as usize,
-                            )
-                        };
+                        let sigs = &sig_buf[..];
                         for sig in sigs {
                             let timeline =
                                 sig.flags & nv::SYNC_TYPE_MASK == nv::SYNC_TIMELINE_SYNCOBJ;
@@ -12771,6 +12716,11 @@ impl NvidiaGpu {
                     !sysmem,
                 );
                 req.info.handle = handle;
+                // The DRM core notes `handle` on the caller's file from here,
+                // not from the caller's struct (`scheme::drm::gem_new_made`).
+                // In udrv-nvidia the kernel's end of the link reports it.
+                #[cfg(not(feature = "process"))]
+                crate::scheme::drm::gem_new_made(file_ctx::pid_of(owner_pid), arg, handle);
                 req.info.size = size;
                 req.info.tile_flags = tile_flags;
                 // Report the domain actually used, not the one requested:
@@ -12948,173 +12898,171 @@ impl NvidiaGpu {
                 // graphics object wedges FECS mid-RESTORE on the first 3D
                 // SET_OBJECT. Listing it as a blocker here sent an audit of
                 // whether Eclipse has hardware 3D down the wrong path.
-                let pb = unsafe { &mut *(arg as *mut nv::DrmNouveauGemPushbuf) };
-                // What `nouveau_gem_ioctl_pushbuf` checks before it submits
-                // anything, in its order: a client with a uvmm (`VM_INIT`)
-                // is on the other uAPI (ENOSYS, before the channel is even
-                // looked up); the channel has to be one of this client's
-                // (ENOENT, `abi16->channels`); the VRAM and GART budgets go
-                // back to the caller (`drm->gem.vram_available` and
-                // `gart_available`, the numbers GETPARAM FB_SIZE and
-                // AGP_SIZE give); a request with no pushes is done, with
-                // `suffix0`/`suffix1` zeroed as on every channel with an
-                // indirect buffer (all of Kepler and later); the counts are
-                // capped (EINVAL) before the arrays are copied (EFAULT for
-                // a null array with a count, `u_memcpya`); and every push
-                // has to name a buffer of the list (EINVAL, after the
-                // suffixes are written like any error past the copy). This
-                // looked at none of it: EOPNOTSUPP for everyone, a request
-                // with nothing to submit included, and a uvmm client's or
-                // another client's channel as good as the caller's own.
-                if self.nouveau_has_uvmm(owner_pid) {
+                // The struct is read ONCE, here, and the arm works on that
+                // copy; what it answers (`suffix0`/`suffix1` and the two
+                // budgets) is written back field by field afterwards. It
+                // used to be a `&mut` into the caller's memory, so a count
+                // or a pointer checked below could change before it was
+                // used, and with it the arrays the kernel read and wrote.
+                // SAFETY: `_IOC_SIZE` bytes of struct at `arg`.
+                let before: nv::DrmNouveauGemPushbuf = unsafe { read_arg(arg) };
+                let mut copy = before;
+                let pb = &mut copy;
+                let answered = (|| -> Result<usize, i32> {
+                    // What `nouveau_gem_ioctl_pushbuf` checks before it submits
+                    // anything, in its order: a client with a uvmm (`VM_INIT`)
+                    // is on the other uAPI (ENOSYS, before the channel is even
+                    // looked up); the channel has to be one of this client's
+                    // (ENOENT, `abi16->channels`); the VRAM and GART budgets go
+                    // back to the caller (`drm->gem.vram_available` and
+                    // `gart_available`, the numbers GETPARAM FB_SIZE and
+                    // AGP_SIZE give); a request with no pushes is done, with
+                    // `suffix0`/`suffix1` zeroed as on every channel with an
+                    // indirect buffer (all of Kepler and later); the counts are
+                    // capped (EINVAL) before the arrays are copied (EFAULT for
+                    // a null array with a count, `u_memcpya`); and every push
+                    // has to name a buffer of the list (EINVAL, after the
+                    // suffixes are written like any error past the copy). This
+                    // looked at none of it: EOPNOTSUPP for everyone, a request
+                    // with nothing to submit included, and a uvmm client's or
+                    // another client's channel as good as the caller's own.
+                    if self.nouveau_has_uvmm(owner_pid) {
+                        log::warn!(
+                            "[nouveau-uapi] GEM_PUSHBUF from a client with a uvmm (pid={}) -> ENOSYS",
+                            owner_pid
+                        );
+                        return Err(nv::ENOSYS);
+                    }
+                    let channel_of_caller = self.nouveau_channels.lock().iter().any(|c| {
+                        c.id == pb.channel as i32 && (owner_pid == 0 || c.owner_pid == owner_pid)
+                    });
+                    if !channel_of_caller {
+                        log::warn!(
+                            "[nouveau-uapi] GEM_PUSHBUF: no such channel {} (for pid={}) -> ENOENT",
+                            pb.channel,
+                            owner_pid
+                        );
+                        return Err(nv::ENOENT);
+                    }
+                    pb.vram_available =
+                        (self.effective_vram_mb() as u64).saturating_mul(1024 * 1024);
+                    pb.gart_available = nv::NOUVEAU_GART_AVAILABLE;
+                    if pb.nr_push == 0 {
+                        pb.suffix0 = 0;
+                        pb.suffix1 = 0;
+                        return Ok(0);
+                    }
+                    if !nv::pushbuf_counts_ok(pb.nr_push, pb.nr_buffers, pb.nr_relocs) {
+                        log::warn!(
+                            "[nouveau-uapi] GEM_PUSHBUF: nr_push={} nr_buffers={} nr_relocs={} past the caps ({}/{}/{}) -> EINVAL",
+                            pb.nr_push,
+                            pb.nr_buffers,
+                            pb.nr_relocs,
+                            nv::NOUVEAU_GEM_MAX_PUSH,
+                            nv::NOUVEAU_GEM_MAX_BUFFERS,
+                            nv::NOUVEAU_GEM_MAX_RELOCS
+                        );
+                        return Err(nv::EINVAL);
+                    }
+                    if pb.push == 0 || (pb.nr_buffers > 0 && pb.buffers == 0) {
+                        return Err(nv::EFAULT);
+                    }
+                    // Both arrays copied in before either is looked at, as
+                    // `u_memcpya` does (EFAULT for one the caller does not
+                    // have; the render node is 0666): the pushes were a
+                    // slice of whatever address the caller wrote, read
+                    // unchecked, and the buffer list one the submission
+                    // below wrote `presumed` through.
+                    let all_pushes =
+                        copy_user_slice::<nv::DrmNouveauGemPushbufPush>(pb.push, pb.nr_push)?;
+                    let mut all_bos =
+                        copy_user_slice::<nv::DrmNouveauGemPushbufBo>(pb.buffers, pb.nr_buffers)?;
+                    if let Some(i) = all_pushes.iter().position(|p| p.bo_index >= pb.nr_buffers) {
+                        log::warn!(
+                            "[nouveau-uapi] GEM_PUSHBUF: push {} buffer not in list (bo_index={} nr_buffers={}) -> EINVAL",
+                            i,
+                            all_pushes[i].bo_index,
+                            pb.nr_buffers
+                        );
+                        pb.suffix0 = 0;
+                        pb.suffix1 = 0;
+                        return Err(nv::EINVAL);
+                    }
+                    // Then the buffer list itself (`pushbuf_validate`), with the
+                    // suffixes written like any error past the copy.
+                    if let Err(e) = self.pushbuf_validate(&all_bos, owner_pid) {
+                        pb.suffix0 = 0;
+                        pb.suffix1 = 0;
+                        return Err(e);
+                    }
                     log::warn!(
-                        "[nouveau-uapi] GEM_PUSHBUF from a client with a uvmm (pid={}) -> ENOSYS",
-                        owner_pid
-                    );
-                    return Err(nv::ENOSYS);
-                }
-                let channel_of_caller = self.nouveau_channels.lock().iter().any(|c| {
-                    c.id == pb.channel as i32 && (owner_pid == 0 || c.owner_pid == owner_pid)
-                });
-                if !channel_of_caller {
-                    log::warn!(
-                        "[nouveau-uapi] GEM_PUSHBUF: no such channel {} (for pid={}) -> ENOENT",
+                        "[nouveau-uapi] GEM_PUSHBUF: channel={} nr_buffers={} nr_relocs={} \
+                         nr_push={} suffix0={:#x} suffix1={:#x} vram_avail={:#x} gart_avail={:#x}",
                         pb.channel,
-                        owner_pid
-                    );
-                    return Err(nv::ENOENT);
-                }
-                pb.vram_available = (self.effective_vram_mb() as u64).saturating_mul(1024 * 1024);
-                pb.gart_available = nv::NOUVEAU_GART_AVAILABLE;
-                if pb.nr_push == 0 {
-                    pb.suffix0 = 0;
-                    pb.suffix1 = 0;
-                    return Ok(0);
-                }
-                if !nv::pushbuf_counts_ok(pb.nr_push, pb.nr_buffers, pb.nr_relocs) {
-                    log::warn!(
-                        "[nouveau-uapi] GEM_PUSHBUF: nr_push={} nr_buffers={} nr_relocs={} past the caps ({}/{}/{}) -> EINVAL",
-                        pb.nr_push,
                         pb.nr_buffers,
                         pb.nr_relocs,
-                        nv::NOUVEAU_GEM_MAX_PUSH,
-                        nv::NOUVEAU_GEM_MAX_BUFFERS,
-                        nv::NOUVEAU_GEM_MAX_RELOCS
+                        pb.nr_push,
+                        pb.suffix0,
+                        pb.suffix1,
+                        pb.vram_available,
+                        pb.gart_available
                     );
-                    return Err(nv::EINVAL);
-                }
-                if pb.push == 0 || (pb.nr_buffers > 0 && pb.buffers == 0) {
-                    return Err(nv::EFAULT);
-                }
-                let all_pushes = unsafe {
-                    core::slice::from_raw_parts(
-                        pb.push as *const nv::DrmNouveauGemPushbufPush,
-                        pb.nr_push as usize,
-                    )
-                };
-                if let Some(i) = all_pushes.iter().position(|p| p.bo_index >= pb.nr_buffers) {
-                    log::warn!(
-                        "[nouveau-uapi] GEM_PUSHBUF: push {} buffer not in list (bo_index={} nr_buffers={}) -> EINVAL",
-                        i,
-                        all_pushes[i].bo_index,
-                        pb.nr_buffers
-                    );
-                    pb.suffix0 = 0;
-                    pb.suffix1 = 0;
-                    return Err(nv::EINVAL);
-                }
-                // Then the buffer list itself (`pushbuf_validate`), with the
-                // suffixes written like any error past the copy.
-                let all_bos = match pb.nr_buffers {
-                    0 => &[][..],
-                    n => unsafe {
-                        core::slice::from_raw_parts(
-                            pb.buffers as *const nv::DrmNouveauGemPushbufBo,
-                            n as usize,
-                        )
-                    },
-                };
-                if let Err(e) = self.pushbuf_validate(all_bos, owner_pid) {
-                    pb.suffix0 = 0;
-                    pb.suffix1 = 0;
-                    return Err(e);
-                }
-                log::warn!(
-                    "[nouveau-uapi] GEM_PUSHBUF: channel={} nr_buffers={} nr_relocs={} \
-                     nr_push={} suffix0={:#x} suffix1={:#x} vram_avail={:#x} gart_avail={:#x}",
-                    pb.channel,
-                    pb.nr_buffers,
-                    pb.nr_relocs,
-                    pb.nr_push,
-                    pb.suffix0,
-                    pb.suffix1,
-                    pb.vram_available,
-                    pb.gart_available
-                );
-                // Log a bounded prefix of each array so the trace shows the shape
-                // without flooding: which BOs (handle + domains) and which pushes
-                // (BO + offset/len) make up this submission. Bound reads too --
-                // never walk an unbounded user-supplied count.
-                const DUMP_MAX: usize = 8;
-                let nb = (pb.nr_buffers as usize).min(DUMP_MAX);
-                if pb.buffers != 0 && nb > 0 {
-                    let bos = unsafe {
-                        core::slice::from_raw_parts(
-                            pb.buffers as *const nv::DrmNouveauGemPushbufBo,
-                            nb,
-                        )
-                    };
-                    for (i, bo) in bos.iter().enumerate() {
-                        log::warn!(
-                            "[nouveau-uapi] GEM_PUSHBUF bo[{}/{}]: handle={} read_dom={:#x} \
-                             write_dom={:#x} valid_dom={:#x} presumed(valid={} dom={:#x} off={:#x})",
-                            i,
-                            pb.nr_buffers,
-                            bo.handle,
-                            bo.read_domains,
-                            bo.write_domains,
-                            bo.valid_domains,
-                            bo.presumed.valid,
-                            bo.presumed.domain,
-                            bo.presumed.offset
-                        );
+                    // Log a bounded prefix of each array so the trace shows the shape
+                    // without flooding: which BOs (handle + domains) and which pushes
+                    // (BO + offset/len) make up this submission. Bound reads too --
+                    // never walk an unbounded user-supplied count.
+                    const DUMP_MAX: usize = 8;
+                    let nb = all_bos.len().min(DUMP_MAX);
+                    if nb > 0 {
+                        for (i, bo) in all_bos[..nb].iter().enumerate() {
+                            log::warn!(
+                                "[nouveau-uapi] GEM_PUSHBUF bo[{}/{}]: handle={} read_dom={:#x} \
+                                 write_dom={:#x} valid_dom={:#x} presumed(valid={} dom={:#x} off={:#x})",
+                                i,
+                                pb.nr_buffers,
+                                bo.handle,
+                                bo.read_domains,
+                                bo.write_domains,
+                                bo.valid_domains,
+                                bo.presumed.valid,
+                                bo.presumed.domain,
+                                bo.presumed.offset
+                            );
+                        }
                     }
-                }
-                let np = (pb.nr_push as usize).min(DUMP_MAX);
-                if pb.push != 0 && np > 0 {
-                    let pushes = unsafe {
-                        core::slice::from_raw_parts(
-                            pb.push as *const nv::DrmNouveauGemPushbufPush,
-                            np,
-                        )
-                    };
-                    for (i, p) in pushes.iter().enumerate() {
-                        log::warn!(
-                            "[nouveau-uapi] GEM_PUSHBUF push[{}/{}]: bo_index={} offset={:#x} length={:#x}",
-                            i,
-                            pb.nr_push,
-                            p.bo_index,
-                            p.offset,
-                            p.length
-                        );
+                    let np = all_pushes.len().min(DUMP_MAX);
+                    if np > 0 {
+                        for (i, p) in all_pushes[..np].iter().enumerate() {
+                            log::warn!(
+                                "[nouveau-uapi] GEM_PUSHBUF push[{}/{}]: bo_index={} offset={:#x} length={:#x}",
+                                i,
+                                pb.nr_push,
+                                p.bo_index,
+                                p.offset,
+                                p.length
+                            );
+                        }
                     }
-                }
-                if !pushbuf::enabled() {
-                    log::warn!(
-                        "[nouveau-uapi] GEM_PUSHBUF: not submitted (nvidia.gem_pushbuf is \
-                         off); returning EOPNOTSUPP"
-                    );
+                    if !pushbuf::enabled() {
+                        log::warn!(
+                            "[nouveau-uapi] GEM_PUSHBUF: not submitted (nvidia.gem_pushbuf is \
+                             off); returning EOPNOTSUPP"
+                        );
+                        pb.suffix0 = 0;
+                        pb.suffix1 = 0;
+                        return Err(nv::EOPNOTSUPP);
+                    }
+                    // Real submission, from here down. Every failure writes the
+                    // suffixes first, like every error past the copy in
+                    // `nouveau_gem_ioctl_pushbuf`.
+                    let submitted =
+                        self.gem_pushbuf_submit(pb, &all_pushes, &mut all_bos, owner_pid);
                     pb.suffix0 = 0;
                     pb.suffix1 = 0;
-                    return Err(nv::EOPNOTSUPP);
-                }
-                // Real submission, from here down. Every failure writes the
-                // suffixes first, like every error past the copy in
-                // `nouveau_gem_ioctl_pushbuf`.
-                let submitted = self.gem_pushbuf_submit(pb, all_pushes, owner_pid);
-                pb.suffix0 = 0;
-                pb.suffix1 = 0;
-                submitted.map(|()| 0)
+                    submitted.map(|()| 0)
+                })();
+                pushbuf_answer_back(arg, &before, &copy);
+                answered
             }
 
             nv::NR_NVIF => self.nouveau_nvif(arg, size as usize, owner_pid),

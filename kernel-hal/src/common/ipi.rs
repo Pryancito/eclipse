@@ -2622,8 +2622,15 @@ mod ipi_tests {
         tlb_shootdown_ack_on(1);
         wait_until("the shootdown to finish", || done.load(Ordering::SeqCst));
         t.join().unwrap();
+        // The same page once per entry the drain found: the initiator re-sends
+        // its request every `2^REKICK_SHIFT` spins, and on a loaded host (the
+        // whole suite on every core) that many spins pass before the ack above
+        // runs, so the drain can find the request twice. Asking for exactly one
+        // flush failed about one run in fifteen like that.
+        let mut flushes = flush_probe::flushes();
+        flushes.dedup();
         assert_eq!(
-            flush_probe::flushes(),
+            flushes,
             vec![Some(VA & !0xfff)],
             "the vpn travels in the queue entry, so the target can invlpg it"
         );

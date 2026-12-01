@@ -1591,6 +1591,44 @@ fn net_ioctl_held(
 
 // ============= Util =============
 
+/// What a `recv`/`recvfrom`/`recvmsg` asks of the read besides its bytes:
+/// the `MSG_PEEK` and `MSG_TRUNC` bits of its `flags`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecvFlags {
+    /// `MSG_PEEK`: what is read stays queued -- bytes, record boundaries and
+    /// `SCM_RIGHTS` descriptors, which the caller gets copies of.
+    pub peek: bool,
+    /// `MSG_TRUNC`: on a datagram or seqpacket socket, answer the length of
+    /// the whole message even when the buffer is shorter
+    /// (`unix_dgram_recvmsg`: `err = (flags & MSG_TRUNC) ? skb->len - skip :
+    /// size`), which is how `recv(fd, NULL, 0, MSG_PEEK | MSG_TRUNC)` sizes
+    /// the next datagram.
+    pub trunc: bool,
+}
+
+impl RecvFlags {
+    /// A plain read.
+    pub const NONE: Self = Self {
+        peek: false,
+        trunc: false,
+    };
+    /// `MSG_PEEK` alone.
+    pub const PEEK: Self = Self {
+        peek: true,
+        trunc: false,
+    };
+
+    /// The bits of a `recv*` `flags` argument that the read itself honours.
+    pub fn from_msg_flags(flags: usize) -> Self {
+        const MSG_PEEK: usize = 0x2;
+        const MSG_TRUNC: usize = 0x20;
+        Self {
+            peek: flags & MSG_PEEK != 0,
+            trunc: flags & MSG_TRUNC != 0,
+        }
+    }
+}
+
 #[allow(unsafe_code)]
 /// Copy a C interface name from a user pointer into an owned string.
 ///
@@ -1789,12 +1827,16 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
     /// read, detached with the bytes so that no other read can take them.
     /// What the caller does not install it drops, as `scm_detach_fds`
     /// does, with `MSG_CTRUNC`.
+    ///
+    /// `flags.trunc` (`MSG_TRUNC`) is a request a socket may ignore: only a
+    /// message socket that keeps its records whole answers with a record's
+    /// full length.
     async fn recv_msg(
         &self,
         data: &mut [u8],
-        peek: bool,
+        flags: RecvFlags,
     ) -> (SysResult, Endpoint, alloc::vec::Vec<Arc<dyn FileLike>>) {
-        let (read, from) = if peek {
+        let (read, from) = if flags.peek {
             self.peek(data).await
         } else {
             self.read(data).await

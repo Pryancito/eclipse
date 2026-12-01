@@ -93,3 +93,33 @@ async fn a_deadline_with_nobody_waking_still_times_out() {
     assert!(futex.is_idle(), "the timed-out waiter left the queue");
     assert_eq!(futex.wake(1), 0, "and a later wake finds nobody");
 }
+
+/// A wait dropped before it ends -- what a caller racing it against
+/// something else does when the other side wins -- leaves the thread as it
+/// found it: in its old state, and with no killer left behind.
+#[async_std::test]
+async fn a_wait_dropped_mid_way_puts_the_thread_back() {
+    let proc = Process::create(&Job::root(), "proc").expect("a process");
+    let thread = CurrentThread(Thread::create(&proc, "thread").expect("a thread"));
+    let futex = Futex::new(futex_word());
+    {
+        let wait = thread.blocking_run::<_, (), _>(
+            futex.wait(0),
+            ThreadState::BlockedFutex,
+            kernel_hal::timer::timer_now() + Duration::from_secs(3600),
+            None,
+        );
+        let mut wait = Box::pin(wait);
+        assert!(futures::poll!(wait.as_mut()).is_pending());
+        assert_eq!(thread.state(), ThreadState::BlockedFutex);
+    }
+    assert_eq!(
+        thread.state(),
+        ThreadState::New,
+        "the dropped wait left the thread blocked"
+    );
+    assert!(
+        thread.lock_inner().killer.is_none(),
+        "the dropped wait left its killer"
+    );
+}

@@ -1897,6 +1897,16 @@ impl CurrentThread {
             inner.change_state(state, &self.base);
             (old_state, receiver)
         };
+        // Put back on every way out, a drop of this future in mid-wait
+        // included: a caller that races the wait against something else
+        // (`interruptible()` around a Zircon syscall made through the Linux
+        // gateway) drops it when the other side wins, and the thread was
+        // left in `state` for good, with a killer nobody would answer.
+        let _restore = BlockingRunRestore {
+            thread: self,
+            state,
+            old_state,
+        };
         let mut future = future.fuse();
         let ret = if let Some(cancel_token) = cancel_token {
             select_biased! {
@@ -1926,13 +1936,6 @@ impl CurrentThread {
             },
             ret => ret,
         };
-        let mut inner = self.lock_inner();
-        inner.killer = None;
-        if inner.state() == ThreadState::Dying {
-            return ret;
-        }
-        assert_eq!(inner.state, state);
-        inner.change_state(old_state, &self.base);
         ret
     }
 
@@ -2042,6 +2045,31 @@ impl CurrentThread {
         select_biased! {
             ret = future.fuse() => ret.into_result(),
             _ = killed.fuse() => Err(ZxError::STOP),
+        }
+    }
+}
+
+/// What [`Thread::blocking_run`] undoes when it ends, however it ends: the
+/// killer goes, and the thread is back in the state it was in before the
+/// wait, unless it started dying meanwhile.
+struct BlockingRunRestore<'a> {
+    thread: &'a Thread,
+    state: ThreadState,
+    old_state: ThreadState,
+}
+
+impl Drop for BlockingRunRestore<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.thread.lock_inner();
+        inner.killer = None;
+        if inner.state() == ThreadState::Dying {
+            return;
+        }
+        // Only the wait's own state is put back: a drop is no place to
+        // panic, and anything else is a change this wait did not make.
+        debug_assert_eq!(inner.state, self.state);
+        if inner.state == self.state {
+            inner.change_state(self.old_state, &self.thread.base);
         }
     }
 }

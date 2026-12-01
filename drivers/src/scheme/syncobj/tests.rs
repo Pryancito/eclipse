@@ -3154,3 +3154,60 @@ fn the_stall_reporter_writes_its_budget_and_then_falls_silent() {
         "spent for the rest of the boot"
     );
 }
+
+/// `SYNCOBJ_CREATE` has a per-process ceiling: past it the create is
+/// refused (ENOMEM in the ioctl) and nothing is added, another process is
+/// not counted against it, and a reference given back makes room again.
+#[test]
+fn a_process_creates_syncobjs_up_to_its_ceiling_and_no_further() {
+    let _g = test_lock();
+    const P: u64 = 0x5c_0001;
+    const Q: u64 = 0x5c_0002;
+    let a = try_create_capped(P, false, 2).unwrap();
+    let b = try_create_capped(P, true, 2).unwrap();
+    assert_ne!(a, b);
+    assert!(held_by(P, a) && held_by(P, b));
+    assert_eq!(query(b), Some(1), "SIGNALED is honoured");
+    let before = table_len();
+    assert_eq!(try_create_capped(P, false, 2), Err(CreateError::TooMany));
+    assert_eq!(table_len(), before, "a refused create adds nothing");
+    // Another process has a count of its own.
+    let c = try_create_capped(Q, false, 2).unwrap();
+    // A reference given back is room for one more.
+    assert!(destroy_for(P, a));
+    let d = try_create_capped(P, false, 2).unwrap();
+    assert!(held_by(P, d));
+    // The ceiling the ioctl uses is far above what a real client holds.
+    assert!(MAX_SYNCOBJS_PER_PID >= 65536);
+    assert_eq!(release_owner(P), 2);
+    assert_eq!(release_owner(Q), 1);
+    assert_eq!(query(c), None);
+}
+
+/// The handle counter is a `u32`: once it has gone round, a number still
+/// in use is skipped, and 0 is never a handle. It used to hand out a live
+/// object's number to a second object.
+#[test]
+fn a_wrapped_handle_counter_skips_the_handles_still_in_use() {
+    let _g = test_lock();
+    let saved = NEXT_HANDLE.load(Ordering::Relaxed);
+    let live = create(false);
+    NEXT_HANDLE.store(u32::MAX, Ordering::Relaxed);
+    let last = create(false);
+    assert_eq!(last, u32::MAX);
+    assert!(HANDLES_WRAPPED.load(Ordering::Relaxed));
+    // Round again onto the live one: it, and 0, are passed over.
+    NEXT_HANDLE.store(live, Ordering::Relaxed);
+    let next = try_create_for(0, false).unwrap();
+    assert_ne!(next, live, "a live object's handle handed out again");
+    assert_ne!(next, 0);
+    assert_eq!(query(live), Some(0));
+    NEXT_HANDLE.store(0, Ordering::Relaxed);
+    let after_zero = create(false);
+    assert_ne!(after_zero, 0, "0 is no handle");
+    for h in [live, last, next, after_zero] {
+        assert!(destroy(h));
+    }
+    NEXT_HANDLE.store(saved.max(next + 1).max(after_zero + 1), Ordering::Relaxed);
+    HANDLES_WRAPPED.store(false, Ordering::Relaxed);
+}

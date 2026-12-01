@@ -216,7 +216,7 @@ impl ServedIcmpSocket {
             table.socks.insert(sock, Arc::downgrade(&shared));
             sock
         };
-        link.hear(sock, shared.hears, six);
+        link.hear(sock, shared.hears, six)?;
         Ok(ServedIcmpSocket {
             base: KObjectBase::new(),
             link,
@@ -238,6 +238,10 @@ impl ServedIcmpSocket {
     /// The identifier of a socket that pings, giving it any when it has
     /// none: what a send or a connect on an unbound socket does.
     pub(super) fn autobind(&self) -> LxResult<u16> {
+        if let Some(ident) = self.shared.inner.lock().port {
+            return Ok(ident);
+        }
+        let _binding = self.shared.binding.lock();
         if let Some(ident) = self.shared.inner.lock().port {
             return Ok(ident);
         }
@@ -371,6 +375,7 @@ impl Socket for ServedIcmpSocket {
             return Ok(0);
         }
         // `ping_bind`: a socket that has an identifier is `EINVAL`.
+        let _binding = self.shared.binding.lock();
         if self.shared.inner.lock().port.is_some() {
             return Err(LxError::EINVAL);
         }

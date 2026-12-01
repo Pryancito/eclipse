@@ -66,9 +66,10 @@ pub enum BandRefusal {
     NotMapped,
     /// A huge entry covers the band and there was no frame left to split it.
     NoSplitFrames,
-    /// A 2 MiB entry covers the band. On riscv64 and aarch64 the kernel heap
-    /// is a window of the physmap, which is mapped with 2 MiB pages, so every
-    /// band arrived like this until the callers learned to split first.
+    /// A 2 MiB entry covers the band. On riscv64 the kernel heap is a window
+    /// of the physmap, which is mapped with 2 MiB pages, so every band arrived
+    /// like this until the callers learned to split first. On aarch64, which
+    /// never splits a live block, it is the answer for any band under one.
     Huge2M,
     /// A 1 GiB entry covers the band.
     Huge1G,

@@ -3990,7 +3990,7 @@ mod dev_full_tests;
 /// `File::served_write_turn`), none for anything else.
 async fn served_write_turn(
     file_like: &Arc<dyn FileLike>,
-) -> Option<linux_object::sync::TurnGuard<'_>> {
+) -> Option<linux_object::fs::WriteTurn<'_>> {
     match file_like.downcast_ref::<linux_object::fs::File>() {
         Some(file) => file.served_write_turn().await,
         None => None,

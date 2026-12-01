@@ -16,8 +16,19 @@
 //!   window onto a range of a BAR before it takes it
 //!   (`user::window::map`): it reads those objects where they are.
 //!
+//! An object in host RAM is held by the table, not only named: its entry
+//! keeps the contiguous VMO the driver pinned it in (`gem_mmap::KeepAlive`),
+//! for as long as the entry lives. A KMS framebuffer or a dma-buf holds the
+//! object and reads it by its physical address; a driver that unpinned and
+//! freed that memory while they did would hand them pages that went to
+//! someone else. A driver that frees an object after the table let it go
+//! (the last `DEC_REF`, as `udrv-nvidia` does) is not changed by this: the
+//! table's reference is gone by then.
+//!
 //! When it is gone, its objects leave the table, and what it pinned stays
-//! pinned for good (`device_claim`): a client may still have one mapped.
+//! pinned for good (`device_claim`), with what the table kept of it: a
+//! client may still have one mapped, or a framebuffer still show it. The
+//! same for an object it drops whoever holds it (`UNREGISTER`).
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -26,7 +37,7 @@ use zircon_object::object::{KernelObject, KoID};
 use zircon_object::task::Process;
 use zircon_object::ZxError;
 
-use super::device_claim::{holds_gpu, owns_memory};
+use super::device_claim::{holds_gpu, owns_memory, pinned_vmo};
 
 /// `eclipse_gem(op, a, b, c, d, out)`: op `op` of `gem_mmap::wire` with
 /// the words `a`..`d`, its answer's words written to `out` (as many as
@@ -59,7 +70,10 @@ pub(super) fn driver_gone(id: KoID) -> bool {
         return false;
     }
     SLICES.lock().retain(|(holder, _)| *holder != id);
-    gem_mmap::forget_where(|h| mine.iter().any(|s| s.contains(h))) > 0
+    let (gone, kept) = gem_mmap::forget_where_taking(|h| mine.iter().any(|s| s.contains(h)));
+    // Their holders may still read them: kept for good, as its pins are.
+    core::mem::forget(kept);
+    gone > 0
 }
 
 /// Make sure the kernel's own window onto the device memory at
@@ -67,6 +81,13 @@ pub(super) fn driver_gone(id: KoID) -> bool {
 /// reads an object a driver placed there. Whether it is.
 fn kernel_window(phys: u64, len: u64) -> bool {
     kernel_hal::drivers::user::window::map(phys, len, kernel_hal::mem::phys_to_virt)
+}
+
+/// An object the table let go of: the kernel's shared CPU mapping of it
+/// goes from its cache too, which would otherwise keep the pages pinned
+/// for the rest of the boot (mappings that hold it keep them, until unmapped).
+fn forget_cpu_vmo(handle: u32) {
+    linux_object::fs::devfs::drm::nouveau_cpu_vmo_forget(handle);
 }
 
 /// [`ECLIPSE_GEM`].
@@ -134,7 +155,20 @@ fn gem_op(proc: &Arc<Process>, args: &[usize; 6]) -> Result<u64, ZxError> {
                 }
                 gem_mmap::register_device_memory(handle, b, c, d);
             } else if op == wire::REGISTER {
-                gem_mmap::register(handle, b, c, d);
+                // Host RAM: the table holds the VMO it is in, so it is never
+                // anyone else's while the table names it. What the driver
+                // pinned in pieces (no contiguous VMO) it cannot hold, and
+                // does not take.
+                let len = <usize as core::convert::TryFrom<u64>>::try_from(c)
+                    .map_err(|_| ZxError::ACCESS_DENIED)?;
+                let Some((vmo, _)) = pinned_vmo(proc, b, len) else {
+                    warn!(
+                        "[gem] {:#x}: refused, {:#x}+{:#x} is not in one contiguous VMO the driver pinned",
+                        handle, b, c
+                    );
+                    return Err(ZxError::ACCESS_DENIED);
+                };
+                gem_mmap::register_kept(handle, b, c, d, vmo);
             } else {
                 return Err(ZxError::ACCESS_DENIED);
             }
@@ -142,7 +176,21 @@ fn gem_op(proc: &Arc<Process>, args: &[usize; 6]) -> Result<u64, ZxError> {
         }
         wire::UNREGISTER => {
             own()?;
-            yes(gem_mmap::unregister(handle))
+            // Dropped whoever holds it: a holder may still read it by its
+            // address, so what the table kept of it is kept for good.
+            match gem_mmap::unregister_taking(handle) {
+                Some(kept) => {
+                    if !kept.is_empty() {
+                        warn!(
+                            "[gem] {:#x}: dropped with holders; its memory stays kept",
+                            handle
+                        );
+                    }
+                    core::mem::forget(kept);
+                    Ok(1)
+                }
+                None => Ok(0),
+            }
         }
         wire::ADD_REF => {
             own()?;
@@ -152,7 +200,11 @@ fn gem_op(proc: &Arc<Process>, args: &[usize; 6]) -> Result<u64, ZxError> {
         }
         wire::DEC_REF => {
             own()?;
-            Ok(wire::dec_ref_word(gem_mmap::dec_ref(handle, b)))
+            let r = gem_mmap::dec_ref(handle, b);
+            if r == gem_mmap::DecRef::Freed {
+                forget_cpu_vmo(handle);
+            }
+            Ok(wire::dec_ref_word(r))
         }
         wire::HOLDS => {
             own()?;
@@ -186,6 +238,11 @@ fn gem_op(proc: &Arc<Process>, args: &[usize; 6]) -> Result<u64, ZxError> {
         wire::RELEASE_PID => list(
             gem_mmap::release_pid_where(a, is_mine)
                 .into_iter()
+                .inspect(|&(h, freed)| {
+                    if freed {
+                        forget_cpu_vmo(h);
+                    }
+                })
                 .map(|(h, freed)| wire::released_word(h, freed))
                 .collect(),
         ),

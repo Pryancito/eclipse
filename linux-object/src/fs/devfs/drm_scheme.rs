@@ -3328,17 +3328,20 @@ impl DrmDev {
                 }
                 // Owned by the calling process: given back when it dies
                 // (`release_process`), and a `DESTROY` from any other
-                // process is ENOENT.
-                let handle = zcore_drivers::scheme::syncobj::create_for(
+                // process is ENOENT. ENOMEM (`idr_alloc` failing) past
+                // `MAX_SYNCOBJS_PER_PID` or when the table cannot grow: a
+                // client looping on CREATE grew the table without bound.
+                let handle = zcore_drivers::scheme::syncobj::try_create_for(
                     drm::current_pid(),
                     req.flags & DRM_SYNCOBJ_CREATE_SIGNALED != 0,
-                );
+                )
+                .map_err(|_| FsError::NoMemory)?;
                 req.handle = handle;
                 // Bounded probe (first N this boot), VISIBLE on hardware. Answers
                 // the one thing the "failed to create timeline semaphore" spam
                 // cannot: does NVK actually reach the kernel to create the syncobj
-                // a timeline VkSemaphore is backed by? The create itself always
-                // succeeds here, so a `SYNCOBJ_CREATE` line right before zink's
+                // a timeline VkSemaphore is backed by? The create itself all but
+                // always succeeds here, so a `SYNCOBJ_CREATE` line right before zink's
                 // error proves the failure is DOWNSTREAM of the syncobj (NVK
                 // internal / device already wedged), not in it. NO line before the
                 // error means NVK never got here — it bailed in userspace (cf. the

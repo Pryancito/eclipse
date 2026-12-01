@@ -912,8 +912,17 @@ impl<T: Transport> DrmScheme for Remote<T> {
         file: usize,
     ) -> Result<usize, i32> {
         let send = |msg: &[u8]| {
-            self.call(op::IOCTL, request as u64, owner_pid, msg)
-                .map(|(_, back)| back)
+            let back = self
+                .call(op::IOCTL, request as u64, owner_pid, msg)
+                .map(|(_, back)| back)?;
+            // The handle a `GEM_NEW` made, from the driver's answer: the
+            // DRM core notes it on the caller's file
+            // (`scheme::drm::gem_new_made`), not from the caller's struct,
+            // which is the caller's to rewrite by then.
+            if let Some(handle) = ioctl::gem_new_handle(request, &back) {
+                crate::scheme::drm::gem_new_made(owner_pid, arg, handle);
+            }
+            Ok(back)
         };
         ioctl::call(&self.to, send, request, arg, file)
     }

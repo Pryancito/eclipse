@@ -134,3 +134,24 @@ fn pause_returns_eintr_the_moment_a_caught_signal_arrives() {
         "the signal must still be pending for delivery"
     );
 }
+
+/// A thread woken by its deadline timer onto a CPU whose clock is behind
+/// the one that ran it clears the bit, finds the deadline not reached on
+/// its own clock, and parks again. The park arms the timer again for that:
+/// the one it had is spent, and nothing else would end the wait.
+#[test]
+fn a_park_woken_early_by_its_spent_timer_is_woken_again() {
+    let (_proc, first, _second) = two_blocking_threads(43_431);
+    let mut park = SignalPark::new(&first);
+    let deadline = kernel_hal::timer::timer_now() + Duration::from_millis(20);
+    park.prepare();
+    async_std::task::block_on(park.park(Some(deadline)));
+    // What the lagging CPU does next: clear the bits, see `now < deadline`
+    // on its own clock, park again with the same deadline.
+    park.prepare();
+    let again = async_std::task::block_on(async_std::future::timeout(
+        Duration::from_secs(2),
+        park.park(Some(deadline)),
+    ));
+    assert!(again.is_ok(), "the second park slept with no timer armed");
+}

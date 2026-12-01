@@ -1436,6 +1436,7 @@ fn the_gem_table_takes_a_gpu_holder_at_its_word_on_its_own(
         gem(driver, wire::LOOKUP_BY_PHYS_WITHIN, phys + 16, 0, 0, 0, 0),
         h as isize
     );
+    the_gem_table_holds_the_memory_of_a_gpu_holder_s_objects(driver, &bti, base, &gem);
     let left = the_syncobj_table_reads_only_a_gpu_holder_s_own_memory(driver, other, phys);
     // Gone: its objects leave the table.
     driver.exit(0);
@@ -1447,6 +1448,67 @@ fn the_gem_table_takes_a_gpu_holder_at_its_word_on_its_own(
     use kernel_hal::drivers::scheme::syncobj;
     eventually("its fence is abandoned", || syncobj::query(left) == Some(1));
     syncobj::destroy(left);
+}
+
+/// An object a GPU's holder registers in host RAM: the table holds the VMO
+/// it pinned it in, so whatever the driver unpins and closes, those pages
+/// are nobody else's while the table names the object; the last holder
+/// letting go lets them go. Memory it pinned in pieces it does not take.
+fn the_gem_table_holds_the_memory_of_a_gpu_holder_s_objects(
+    driver: &Arc<Process>,
+    bti: &Arc<zircon_object::dev::BusTransactionInitiator>,
+    base: u32,
+    gem: &dyn Fn(&Arc<Process>, u32, u64, u64, u64, u64, usize) -> isize,
+) {
+    use kernel_hal::drivers::scheme::gem_mmap::{self, wire, DecRef};
+    use zircon_object::dev::IommuPerms;
+    let page = kernel_hal::PAGE_SIZE as u64;
+    let pinned = |vmo: &Arc<VmObject>| {
+        let pmt = bti
+            .pin(vmo.clone(), 0, kernel_hal::PAGE_SIZE, IommuPerms::PERM_READ)
+            .unwrap();
+        let phys = pmt.encode_addrs(false, false).unwrap()[0] as u64;
+        (pmt, phys)
+    };
+    let contiguous =
+        || VmObject::new_contiguous(1, kernel_hal::PAGE_SIZE.trailing_zeros() as usize).unwrap();
+    let h = base as u64 + 3;
+    // Registered, then unpinned and closed by the driver: still there.
+    let vmo = contiguous();
+    let alive = Arc::downgrade(&vmo);
+    let (pmt, phys) = pinned(&vmo);
+    assert_eq!(gem(driver, wire::REGISTER, h, phys, page, 7, 0), 0);
+    assert_eq!(gem_mmap::kept_count(h as u32), Some(1));
+    pmt.unpin();
+    drop((pmt, vmo));
+    assert!(alive.upgrade().is_some(), "freed under the table");
+    // A framebuffer's reference outlives the creator's close.
+    assert_eq!(gem_mmap::add_ref(h as u32, u64::MAX), Some(2));
+    assert_eq!(gem(driver, wire::DEC_REF, h, 7, 0, 0, 0), 3 + 1);
+    assert!(alive.upgrade().is_some(), "freed under a holder");
+    assert_eq!(gem_mmap::dec_ref(h as u32, u64::MAX), DecRef::Freed);
+    assert!(alive.upgrade().is_none(), "kept past its last holder");
+    // Dropped whoever holds it: kept for good, as the driver's pins are
+    // once it is gone.
+    let vmo = contiguous();
+    let alive = Arc::downgrade(&vmo);
+    let (pmt, phys) = pinned(&vmo);
+    assert_eq!(gem(driver, wire::REGISTER, h, phys, page, 7, 0), 0);
+    pmt.unpin();
+    drop((pmt, vmo));
+    assert_eq!(gem(driver, wire::UNREGISTER, h, 0, 0, 0, 0), 1);
+    assert_eq!(gem_mmap::lookup(h as u32), None);
+    assert!(alive.upgrade().is_some(), "freed under whoever held it");
+    assert_eq!(gem(driver, wire::UNREGISTER, h, 0, 0, 0, 0), 0);
+    // Pinned, but not in a contiguous VMO: nothing the table could hold.
+    let paged = VmObject::new_paged(1);
+    let (pmt, phys) = pinned(&paged);
+    assert_eq!(
+        gem(driver, wire::REGISTER, h, phys, page, 7, 0),
+        zx(ZxError::ACCESS_DENIED)
+    );
+    assert_eq!(gem_mmap::lookup(h as u32), None);
+    pmt.unpin();
 }
 
 /// `eclipse_syncobj`, for the holder of a GPU: fences in memory it pinned,

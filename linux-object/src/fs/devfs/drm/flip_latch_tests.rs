@@ -29,6 +29,7 @@ fn queue_one(file: &Arc<DrmFileState>) {
         file: Arc::downgrade(file),
         event: true,
         out_fence: None,
+        pid: 0,
     });
 }
 
@@ -131,6 +132,7 @@ fn a_flushed_flip_whose_file_is_gone_leaves_the_population_too() {
             file: Weak::new(),
             event: true,
             out_fence: None,
+            pid: 0,
         });
     }
     flush_pending_flip_completions();
@@ -434,6 +436,7 @@ fn an_out_fence_signals_when_the_completion_is_delivered_event_or_not() {
             file: Arc::downgrade(&file),
             event: false,
             out_fence: Some(fence),
+            pid: 0,
         });
     }
     assert_eq!(syncobj::query(fence), Some(0), "not before the delivery");
@@ -456,6 +459,7 @@ fn an_out_fence_signals_when_the_completion_is_delivered_event_or_not() {
             file: Arc::downgrade(&file),
             event: true,
             out_fence: Some(fence),
+            pid: 0,
         });
     }
     deliver_pending_drm_timer();
@@ -478,6 +482,7 @@ fn an_out_fence_signals_when_the_completion_is_delivered_event_or_not() {
             file: Weak::new(),
             event: true,
             out_fence: Some(fence),
+            pid: 0,
         });
     }
     flush_pending_flip_completions();
@@ -507,6 +512,7 @@ fn closing_the_drm_file_signals_the_out_fence_of_its_dropped_completion() {
             file: Arc::downgrade(&file),
             event: false,
             out_fence: Some(fence),
+            pid: 0,
         });
     }
     drop(file);
@@ -703,5 +709,83 @@ fn a_delivery_that_never_finishes_is_ebusy_not_a_hang() {
         page_flip(0x77, SYNTH_CRTC_ID, 0, true, &file),
         Err(FlipError::Busy)
     );
+    reset();
+}
+
+/// The flipping process exiting takes ITS queued jobs with it, and only
+/// those (`cancel_events_for_exit`): another file's `WAIT_VBLANK` and
+/// `CRTC_QUEUE_SEQUENCE` events stay queued, another client's flip
+/// completion and its out-fence stay owed, and the in-flight count drops
+/// by the one flip it had. It used to clear the whole queue, so those
+/// events never came and that out-fence never signaled.
+#[test]
+fn the_flipping_process_exiting_cancels_only_its_own_jobs() {
+    use zcore_drivers::scheme::syncobj;
+    let _serialised = super::test_globals::lock();
+    reset();
+    const DEAD: u64 = 0x7e57_0001;
+    const ALIVE: u64 = 0x7e57_0002;
+    let (dead, alive) = (DrmFileState::new(), DrmFileState::new());
+    let (dead_fence, alive_fence) = (syncobj::create(false), syncobj::create(false));
+    let far = vblank_seq_now().wrapping_add(1_000);
+    {
+        let mut q = PENDING_DRM_TIMERS.lock();
+        FLIPS_IN_FLIGHT.fetch_add(2, Ordering::AcqRel);
+        FLIP_EVENT_PENDING.store(true, Ordering::Release);
+        for (file, fence, pid) in [(&dead, dead_fence, DEAD), (&alive, alive_fence, ALIVE)] {
+            q.push_back(PendingDrmTimer::Flip {
+                crtc_id: SYNTH_CRTC_ID,
+                user_data: pid,
+                file: Arc::downgrade(file),
+                event: true,
+                out_fence: Some(fence),
+                pid,
+            });
+            q.push_back(PendingDrmTimer::Vblank {
+                signal: pid,
+                due_seq: far,
+                file: Arc::downgrade(file),
+                _slot: file.reserve_event().unwrap(),
+                pid,
+            });
+            q.push_back(PendingDrmTimer::Sequence {
+                user_data: pid,
+                due_seq: far,
+                file: Arc::downgrade(file),
+                _slot: file.reserve_event().unwrap(),
+                pid,
+            });
+        }
+    }
+    LAST_FLIP_PID.store(DEAD, Ordering::Relaxed);
+    cancel_events_for_exit(DEAD);
+    {
+        let q = PENDING_DRM_TIMERS.lock();
+        assert_eq!(q.len(), 3, "the living client's three jobs stay");
+        assert!(q.iter().all(|j| j.pid() == ALIVE));
+    }
+    assert_eq!(syncobj::query(dead_fence), Some(1), "the dead flip's fence");
+    assert_eq!(
+        syncobj::query(alive_fence),
+        Some(0),
+        "still owed, not dropped"
+    );
+    assert_eq!(FLIPS_IN_FLIGHT.load(Ordering::Acquire), 1);
+    assert!(
+        FLIP_EVENT_PENDING.load(Ordering::Acquire),
+        "a flip is still out"
+    );
+    // Another pid's exit, not the flipper's, cancels nothing.
+    cancel_events_for_exit(0x7e57_0003);
+    assert_eq!(PENDING_DRM_TIMERS.lock().len(), 3);
+    // And the living client's flip completes as it would have.
+    flush_pending_flip_completions();
+    assert_eq!(syncobj::query(alive_fence), Some(1));
+    assert!(alive.has_events());
+    assert!(!dead.has_events());
+    assert_eq!(FLIPS_IN_FLIGHT.load(Ordering::Acquire), 0);
+    syncobj::destroy(dead_fence);
+    syncobj::destroy(alive_fence);
+    LAST_FLIP_PID.store(0, Ordering::Relaxed);
     reset();
 }

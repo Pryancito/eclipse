@@ -293,6 +293,7 @@ fn a_forked_child_sees_its_parent_hole() {
             futexes: Default::default(),
             itimers: Default::default(),
             aspace_lock: Mutex::new(()),
+            exec_gate: Default::default(),
             syscall_redirect: Default::default(),
             kmem: crate::kmem::KmemAccount::with_limit(0),
             child_events: Default::default(),

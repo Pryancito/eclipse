@@ -335,6 +335,18 @@ impl Stream {
         self.sync(&inner, Event::READABLE | Event::WRITABLE | Event::ERROR);
     }
 
+    /// The stack that numbered this connection is gone, and the next may
+    /// give its number to another: what it has of its port here is no
+    /// longer under that number. The port it held, if it held one, for
+    /// the caller to free.
+    pub(super) fn let_go_of_port(&self) -> Option<u16> {
+        let mut inner = self.inner.lock();
+        if !core::mem::take(&mut inner.holds_port) {
+            return None;
+        }
+        inner.port
+    }
+
     /// The `CONNECT` to tell a stack that starts to serve, for a
     /// connection the last one died while making ([`lose`](Self::lose)).
     pub(super) fn redial_now(&self) -> Option<Vec<u8>> {
@@ -533,17 +545,23 @@ impl StackLink {
                         return;
                     };
                     let mut table = self.table.lock();
-                    if new & ACCEPTED_BIT == 0 || table.streams.contains_key(&new) {
-                        warn!("user stack: an ACCEPTED with a number that is taken");
-                        return;
-                    }
                     let takes = stream.takes(&inner);
                     let theirs = if at.is_some() {
                         takes.six()
                     } else {
                         takes.four()
                     };
-                    if inner.waiting.len() >= WAITING_MAX || !theirs {
+                    if new & ACCEPTED_BIT == 0 {
+                        // A number of the kernel's, maybe another
+                        // socket's: nothing is said of it.
+                        warn!("user stack: an ACCEPTED with a number that is taken");
+                    } else if table.streams.contains_key(&new) {
+                        // The stack has the connection all the same: it is
+                        // told to close it, rather than carry it for
+                        // nobody.
+                        warn!("user stack: an ACCEPTED with a number that is taken");
+                        refuse = Some(close_message(new));
+                    } else if inner.waiting.len() >= WAITING_MAX || !theirs {
                         // Nobody accepts: the connection is not kept. Nor
                         // is one of IPv6 on a socket that is not, or one
                         // of IPv4 on a socket that is for IPv6 only.
@@ -598,6 +616,17 @@ impl StackLink {
                 (EV_CREDIT, Phase::Open) => {
                     inner.credit = (inner.credit + number as usize).min(CREDIT_MAX);
                     stream.sync(&inner, Event::WRITABLE);
+                }
+                // A connection for a socket that does not listen (any
+                // more: `shutdown(SHUT_RD)`, said before the stack read
+                // the CLOSE) is nobody's, as one for a listener that
+                // closed, and the stack is told so.
+                (EV_ACCEPTED | EV_ACCEPTED6, _) => {
+                    if let Some((new, ..)) = parse_accepted(what, bytes) {
+                        if new & ACCEPTED_BIT != 0 {
+                            refuse = Some(close_message(new));
+                        }
+                    }
                 }
                 // An event for a socket that is no longer where the event
                 // finds it: a CREDIT after a reset, a second CONNECTED.
@@ -971,6 +1000,11 @@ impl ServedTcpSocket {
 
 impl Drop for ServedTcpSocket {
     fn drop(&mut self) {
+        // A stack that starts to serve is told of a listener, or of a
+        // connection the one before died while making, and then of its
+        // close, or of neither: never the close first, which left it
+        // listening or connecting for nobody.
+        let _telling = self.link.telling.lock();
         let (port, waiting, lingers, known) = {
             let mut inner = self.stream.inner.lock();
             // `tcp_close`: one that closes with something left to read
@@ -1163,7 +1197,7 @@ impl Socket for ServedTcpSocket {
             self.stream.inner.lock().redial = Some(connect.clone());
             // No stack, no way out of the machine: `ENETDOWN`, here and
             // not once more on what the socket does next.
-            if let Err(e) = self.link.tell(connect, true) {
+            if let Err(e) = self.link.admit(connect) {
                 let mut inner = self.stream.inner.lock();
                 inner.phase = Phase::Fresh;
                 inner.remote = None;
@@ -1323,7 +1357,21 @@ impl Socket for ServedTcpSocket {
         // With no stack to tell it listens all the same, for the programs
         // of this machine: the next stack is told when it comes.
         let listen = self.stream.listen_message(self.sock, port);
-        let _ = self.link.tell(listen, true);
+        if let Err(LxError::ENOBUFS) = self.link.admit(listen) {
+            // A stack with too much unread: it does not listen, here
+            // either. A program of this machine may have connected
+            // meanwhile, and is closed.
+            let waiting = {
+                let mut inner = self.stream.inner.lock();
+                inner.phase = Phase::Fresh;
+                let waiting = core::mem::take(&mut inner.waiting);
+                self.stream.sync(&inner, Event::empty());
+                waiting
+            };
+            self.stop_listening(Some(port));
+            self.unlisten(waiting);
+            return Err(LxError::ENOBUFS);
+        }
         Ok(0)
     }
 
@@ -1333,6 +1381,9 @@ impl Socket for ServedTcpSocket {
 
     fn shutdown(&self, howto: usize) -> SysResult {
         let (rd, wr) = shutdown_sides(howto)?;
+        // A listener that stops is closed as one that is gone, and for
+        // the same reason (see `drop`).
+        let _telling = rd.then(|| self.link.telling.lock());
         let mut inner = self.stream.inner.lock();
         match inner.phase {
             // `inet_shutdown` on a listener: the read side stops it,

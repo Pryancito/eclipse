@@ -382,6 +382,7 @@ impl super::NvidiaGpu {
         &self,
         pb: &nv::DrmNouveauGemPushbuf,
         pushes: &[nv::DrmNouveauGemPushbufPush],
+        bos: &mut [nv::DrmNouveauGemPushbufBo],
         owner_pid: u64,
     ) -> Result<(), i32> {
         let Some(device_instance) = *self.rm_device_instance.lock() else {
@@ -405,19 +406,9 @@ impl super::NvidiaGpu {
                 None => return Err(nv::ENOENT),
             }
         };
-        // SAFETY: the arm checked `pb.buffers` is non-null whenever
-        // `nr_buffers` is non-zero, and `nr_buffers` is within
-        // `NOUVEAU_GEM_MAX_BUFFERS`.
-        let bos: &mut [nv::DrmNouveauGemPushbufBo] = if pb.nr_buffers == 0 {
-            &mut []
-        } else {
-            unsafe {
-                core::slice::from_raw_parts_mut(
-                    pb.buffers as *mut nv::DrmNouveauGemPushbufBo,
-                    pb.nr_buffers as usize,
-                )
-            }
-        };
+        // `bos` is the arm's copy of the caller's list (`copy_user_slice`),
+        // `pushes` likewise; `presumed` goes back into the caller's list
+        // below, and nothing else of it is written.
         let resolved = self.pushbuf_resolve_bos(device_instance, ctx_idx, owner_pid, bos)?;
         for (bo, r) in bos.iter_mut().zip(resolved.iter()) {
             // `valid` tells Mesa its guess was right. It is 1 here because
@@ -432,18 +423,25 @@ impl super::NvidiaGpu {
                 nv::NOUVEAU_GEM_DOMAIN_GART
             };
         }
+        let user_bos = pb.buffers as *mut nv::DrmNouveauGemPushbufBo;
+        for (i, bo) in bos.iter().enumerate() {
+            // SAFETY: the arm copied `bos` from these `nr_buffers` entries
+            // at `pb.buffers` (`copy_user_slice`, which checked them in the
+            // user half); only the `presumed` field of each is stored.
+            unsafe {
+                core::ptr::addr_of_mut!((*user_bos.add(i)).presumed).write_unaligned(bo.presumed);
+            }
+        }
         if pb.nr_relocs > 0 {
             if pb.relocs == 0 {
                 return Err(nv::EFAULT);
             }
-            // SAFETY: as for `buffers`, with `NOUVEAU_GEM_MAX_RELOCS`.
-            let relocs = unsafe {
-                core::slice::from_raw_parts(
-                    pb.relocs as *const nv::DrmNouveauGemPushbufReloc,
-                    pb.nr_relocs as usize,
-                )
-            };
-            self.pushbuf_apply_relocs(relocs, bos, &resolved, owner_pid)?;
+            // Copied in once and checked (EFAULT), as the arm does the
+            // pushes and the buffers: `nr_relocs` is within
+            // `NOUVEAU_GEM_MAX_RELOCS`, the address was the caller's word.
+            let relocs =
+                super::copy_user_slice::<nv::DrmNouveauGemPushbufReloc>(pb.relocs, pb.nr_relocs)?;
+            self.pushbuf_apply_relocs(&relocs, bos, &resolved, owner_pid)?;
         }
         self.pushbuf_submit_pushes(device_instance, ctx_idx, pushes, &resolved)
     }

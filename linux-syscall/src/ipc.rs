@@ -12,6 +12,16 @@ mod mq;
 
 /// `shmat(2)` attach flags (`linux/shm.h`).
 const SHM_RDONLY: usize = 0o10000;
+
+/// The most an attach may ever be `mprotect`ed to: without `WRITE` for a
+/// `SHM_RDONLY` one.
+fn shmat_ceiling(shmflg: usize) -> MMUFlags {
+    if shmflg & SHM_RDONLY != 0 {
+        MMUFlags::RXW - MMUFlags::WRITE
+    } else {
+        MMUFlags::RXW
+    }
+}
 const SHM_RND: usize = 0o20000;
 /// Replace any mapping already at `shmaddr`. Requires a non-NULL address
 /// (`do_shmat`); with NULL it is EINVAL, not a silent "anywhere" attach.
@@ -862,7 +872,10 @@ impl Syscall<'_> {
             vmo.clone(),
             0,
             vmo.len(),
-            MMUFlags::RXW,
+            // The ceiling, which `mprotect` cannot pass: a `SHM_RDONLY`
+            // attach was checked for read permission only, so it must never
+            // become writable (`do_shmat` leaves `VM_MAYWRITE` off).
+            shmat_ceiling(shmflg),
             flags,
             false,
             true,
@@ -926,11 +939,27 @@ impl Syscall<'_> {
         // parallel munmap/teardown then trips over. Unmap first, best-effort
         // (the addr came from our own attach record), then account the
         // detach.
-        let size = shm_identifier.guard.lock().shared_guard.len();
-        let _ = self
-            .zircon_process()
-            .vmar()
-            .unmap(shm_identifier.addr, size);
+        //
+        // But only if the segment is still what is mapped there. `do_shmdt`
+        // looks for the segment's own VMA at `addr` (its file, at offset 0);
+        // the record here outlives a `munmap` of the attachment, and an
+        // unmap of `(addr, segment size)` taken on the record's word alone
+        // tore down whatever the program had mapped there since -- its heap,
+        // a file, another segment. That is EINVAL, and nothing changes.
+        let (segment, size) = {
+            let shm = shm_identifier.guard.lock();
+            (shm.shared_guard.clone(), shm.shared_guard.len())
+        };
+        let vmar = self.zircon_process().vmar();
+        let still_there = vmar
+            .find_mapping(addr)
+            .and_then(|mapping| mapping.vmo_and_offset(addr))
+            .is_some_and(|(vmo, offset)| Arc::ptr_eq(&vmo, &segment) && offset == 0);
+        if !still_there {
+            proc.shm_attach(id, shm_identifier.guard, addr);
+            return Err(LxError::EINVAL);
+        }
+        let _ = vmar.unmap(shm_identifier.addr, size);
         shm_identifier
             .guard
             .lock()
@@ -2530,6 +2559,8 @@ mod ipc_access_tests {
     fn a_read_only_attach_asks_for_less_than_a_writable_one() {
         assert_eq!(shmat_access(0), IPC_R | IPC_W);
         assert_eq!(shmat_access(SHM_RDONLY), IPC_R);
+        assert!(!shmat_ceiling(SHM_RDONLY).contains(MMUFlags::WRITE));
+        assert!(shmat_ceiling(0).contains(MMUFlags::WRITE));
         assert_eq!(shmat_access(SHM_RDONLY | SHM_RND), IPC_R);
         assert_eq!(shmat_access(SHM_RND), IPC_R | IPC_W);
     }

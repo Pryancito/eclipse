@@ -41,6 +41,11 @@ struct GemNew {
 
 const _: () = assert!(core::mem::size_of::<GemNew>() == 48);
 
+/// The caller's struct rewritten after the driver's store (see
+/// `ioctl_file`), and the number written there.
+static REWRITE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+const OTHER: u32 = 0xbfff_00a0;
+
 /// A GPU that does nouveau's GEM bookkeeping and nothing else.
 struct Nouveau;
 
@@ -74,6 +79,12 @@ impl DrmScheme for Nouveau {
         gem_mmap::register(H, 0x3000_0000, 4096, pid);
         req.handle = H;
         req.size = 4096;
+        zcore_drivers::scheme::drm::gem_new_made(pid, arg, H);
+        // What another thread of the caller can do between the driver's
+        // store and the core's look: put another number there.
+        if REWRITE.load(core::sync::atomic::Ordering::Relaxed) {
+            req.handle = OTHER;
+        }
         Ok(0)
     }
     fn nouveau_gem_close(&self, handle: u32, pid: u64) -> bool {
@@ -294,4 +305,29 @@ fn with_the_switch_off_closes_are_counted_by_pid_as_before() {
     drop(b);
     assert_eq!(gem_close(&a, 0), Err(FsError::InvalidParam));
     assert_eq!(gem_mmap::ref_count(H), Some(1), "nothing at file close");
+}
+
+/// The file notes the handle the driver made, not whatever the caller's
+/// struct holds once the call is back: another of its threads may have
+/// rewritten it (to another process's handle), and the file noted that
+/// number and lost the one it was given.
+#[test]
+fn gem_new_notes_the_handle_the_driver_made_not_the_one_in_the_callers_struct() {
+    let _serialised = drm::test_globals::lock();
+    let _card = Card::attach();
+    let b = Client::open(0);
+    REWRITE.store(true, core::sync::atomic::Ordering::Relaxed);
+    let mut req = GemNew::default();
+    let r = b.ioctl(GEM_NEW, &mut req);
+    REWRITE.store(false, core::sync::atomic::Ordering::Relaxed);
+    assert_eq!(r, Ok(0));
+    assert_eq!(req.handle, OTHER, "the caller's struct was rewritten");
+    assert!(b.file_state().holds_handle(H), "the handle made is noted");
+    assert!(
+        !b.file_state().holds_handle(OTHER),
+        "the rewritten one is not"
+    );
+    assert_eq!(gem_close(&b, OTHER), Err(FsError::InvalidParam));
+    assert_eq!(gem_close(&b, H), Ok(0));
+    assert_eq!(gem_mmap::ref_count(H), None);
 }

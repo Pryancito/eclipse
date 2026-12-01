@@ -123,6 +123,22 @@ fn gem_pushbuf_checks_what_linux_checks_before_it_submits() {
     let mut r = pushbuf_req(c, 1, push, 2, 0);
     assert_eq!(pushbuf(&gpu, &mut r, A), Err(nv::EFAULT), "null buffers");
     assert_eq!((r.suffix0, r.suffix1), dead);
+    // So is one the caller could never have: the render node is 0666, and
+    // a kernel-half address was a slice the kernel read (and wrote
+    // `presumed` through) on the caller's word.
+    const KERNEL: u64 = 0xffff_8000_0000_0000;
+    let mut r = pushbuf_req(c, 1, KERNEL, 2, buffers);
+    assert_eq!(pushbuf(&gpu, &mut r, A), Err(nv::EFAULT), "kernel pushes");
+    let mut r = pushbuf_req(c, 1, push, 2, KERNEL);
+    assert_eq!(pushbuf(&gpu, &mut r, A), Err(nv::EFAULT), "kernel buffers");
+    // A list that runs past the user half is refused whole.
+    let mut r = pushbuf_req(c, 1, push, 2, 0x0000_8000_0000_0000 - 40);
+    assert_eq!(
+        pushbuf(&gpu, &mut r, A),
+        Err(nv::EFAULT),
+        "straddling buffers"
+    );
+    assert_eq!((r.suffix0, r.suffix1), dead);
 
     // Every push names a buffer of the list; the list itself is two
     // objects of the caller's (`pushbuf_validate` reads it next).
@@ -639,6 +655,11 @@ fn gem_pushbuf_relocs_patch_the_words_through_the_cpu_mapping_before_any_push() 
     r.nr_relocs = 1;
     assert_eq!(pushbuf(&gpu, &mut r, A), Err(nv::EFAULT), "null relocs");
     assert_eq!((r.suffix0, r.suffix1), (0, 0));
+    let mut r = pushbuf_req(ch, 1, ptr_of(&pushes), 3, bos.as_mut_ptr() as u64);
+    r.nr_relocs = 1;
+    r.relocs = 0xffff_8000_0000_0000;
+    assert_eq!(pushbuf(&gpu, &mut r, A), Err(nv::EFAULT), "kernel relocs");
+    assert_eq!((r.suffix0, r.suffix1), (0, 0));
     assert_eq!(FAKE_RM.lock().submits_of_ctx(ctx).len(), 1);
 }
 
@@ -821,7 +842,7 @@ fn the_submission_helpers_refuse_what_the_arm_cannot_have_checked() {
 
     let unknown = pushbuf_req(ch + 0x1000, 0, 0, 0, 0);
     assert_eq!(
-        gpu.gem_pushbuf_submit(&unknown, &[], A),
+        gpu.gem_pushbuf_submit(&unknown, &[], &mut [], A),
         Err(nv::ENOENT),
         "a channel the bookkeeping never allocated"
     );
@@ -829,7 +850,7 @@ fn the_submission_helpers_refuse_what_the_arm_cannot_have_checked() {
     let before = FAKE_RM.lock().calls.len();
     let empty = pushbuf_req(ch, 0, 0, 0, 0);
     assert_eq!(
-        gpu.gem_pushbuf_submit(&empty, &[], A),
+        gpu.gem_pushbuf_submit(&empty, &[], &mut [], A),
         Ok(()),
         "nothing to map, nothing to push"
     );

@@ -40,6 +40,7 @@ fn the_event_names_the_vblank_in_nanoseconds_waits_for_it_and_dies_with_its_file
             due_seq: seq_before,
             file: Arc::downgrade(&file),
             _slot: file.reserve_event().unwrap(),
+            pid: 0,
         });
     deliver_pending_drm_timer();
     let (seq_after, time_after) = vblank_seq_and_time_now();
@@ -87,6 +88,7 @@ fn the_event_names_the_vblank_in_nanoseconds_waits_for_it_and_dies_with_its_file
             due_seq: seq_after.wrapping_add(1_000),
             file: Arc::downgrade(&file),
             _slot: file.reserve_event().unwrap(),
+            pid: 0,
         });
     deliver_pending_drm_timer();
     assert!(!file.has_events(), "an event before its vblank");
@@ -143,6 +145,7 @@ fn the_crtc_going_off_sends_the_waiting_events_with_the_count_there_is() {
             due_seq: far,
             file: Arc::downgrade(&file),
             _slot: file.reserve_event().unwrap(),
+            pid: 0,
         });
         q.push_back(PendingDrmTimer::Flip {
             crtc_id: SYNTH_CRTC_ID,
@@ -150,12 +153,14 @@ fn the_crtc_going_off_sends_the_waiting_events_with_the_count_there_is() {
             file: Arc::downgrade(&file),
             event: true,
             out_fence: None,
+            pid: 0,
         });
         q.push_back(PendingDrmTimer::Sequence {
             user_data: 0x0FF0_0003,
             due_seq: far,
             file: Arc::downgrade(&file),
             _slot: file.reserve_event().unwrap(),
+            pid: 0,
         });
     }
     assert_eq!(pending_jobs(), (1, 1, 1));
@@ -201,6 +206,7 @@ fn the_crtc_going_off_sends_the_waiting_events_with_the_count_there_is() {
             due_seq: far,
             file: Arc::downgrade(&file),
             _slot: file.reserve_event().unwrap(),
+            pid: 0,
         });
     set_crtc_blanked(true);
     assert_eq!(pending_jobs(), (1, 1, 0), "no transition, nothing sent");

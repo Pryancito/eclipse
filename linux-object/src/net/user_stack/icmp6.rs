@@ -410,6 +410,7 @@ impl ServedIcmpSocket {
             return Ok(0);
         }
         // `ping_bind`: a socket that has an identifier is `EINVAL`.
+        let _binding = self.shared.binding.lock();
         if self.shared.inner.lock().port.is_some() {
             return Err(LxError::EINVAL);
         }

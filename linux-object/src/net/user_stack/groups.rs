@@ -112,8 +112,10 @@ impl StackLink {
     }
 
     /// A socket became a member of `group`: the stack is told when it is
-    /// the first, and the next stack when it comes.
-    fn join_group(&self, group: Ipv4Address) {
+    /// the first, and the next stack when it comes. `ENOBUFS` when the
+    /// stack has too much unread to be told ([`ADMIT_BACKLOG`]): then
+    /// the machine is no member.
+    fn join_group(&self, group: Ipv4Address) -> LxResult<()> {
         let _telling = self.telling.lock();
         let first = {
             let mut table = self.table.lock();
@@ -122,8 +124,12 @@ impl StackLink {
             *members == 1
         };
         if first {
-            let _ = self.tell(join_message(group.0), true);
+            if let Err(LxError::ENOBUFS) = self.admit(join_message(group.0)) {
+                self.table.lock().groups.remove(&group);
+                return Err(LxError::ENOBUFS);
+            }
         }
+        Ok(())
     }
 
     /// A socket is a member of `group` no more: the stack is told when
@@ -204,7 +210,11 @@ impl ServedUdpSocket {
             }
         }
         if join {
-            self.link.join_group(asked.group);
+            if let Err(e) = self.link.join_group(asked.group) {
+                let mut inner = self.shared.inner.lock();
+                inner.groups.retain(|group| *group != asked.group);
+                return Err(e);
+            }
         } else {
             self.link.leave_group(asked.group);
         }
