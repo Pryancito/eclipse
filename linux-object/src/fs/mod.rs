@@ -2046,8 +2046,20 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
 
     warn!("[boot] create_root_fs: devfs ready");
 
-    // Add block devices at `/dev/` using Linux naming conventions
-    let blocks = drivers::all_block().as_vec();
+    // Add block devices at `/dev/` using Linux naming conventions: the fixed
+    // disks first, so a USB stick that was in at boot does not take the
+    // letter `ROOT=` names (`boot_disk_order`).
+    let blocks = {
+        let found = drivers::all_block().as_vec();
+        let names: Vec<&str> = found.iter().map(|b| b.name()).collect();
+        devfs::blockdev::boot_disk_order(&names)
+            .into_iter()
+            .map(|i| found[i].clone())
+            .collect::<Vec<_>>()
+    };
+    // The `/dev` names of the removable disks and their partitions: the
+    // root auto-detection tries them last.
+    let mut removable_nodes: Vec<String> = Vec::new();
     warn!(
         "[boot] create_root_fs: scanning {} block device(s)",
         blocks.len()
@@ -2076,6 +2088,9 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
             warn!("failed to mknod /dev/{}: {:?}", &fname, e);
         } else {
             eclipsefs_mount::register_block_device(&fname, block.clone());
+            if devfs::blockdev::is_removable_disk(name) {
+                removable_nodes.push(fname.clone());
+            }
             block_candidates.push((fname.clone(), dev_dyn));
         }
 
@@ -2122,6 +2137,9 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
                     "Registered partition /dev/{} (start: {}, count: {})",
                     part_name, start_block, block_count
                 );
+                if devfs::blockdev::is_removable_disk(name) {
+                    removable_nodes.push(part_name.clone());
+                }
                 block_candidates.push((part_name.clone(), part_dyn));
             }
         }
@@ -2161,7 +2179,7 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
         warn!("[boot] create_root_fs: ROOTKEEP=1, keeping boot medium as /");
         None
     } else {
-        determine_real_root(&boot_root, &block_candidates)
+        determine_real_root(&boot_root, &block_candidates, &removable_nodes)
     };
     let (rootfs, root_source, root_fstype) = match pivot {
         Some((fs, source, fstype)) => {
@@ -2454,7 +2472,9 @@ fn dress_root(
 ///    EclipseFS or btrfs superblock probe and mounts cleanly (typically `/dev/sda2` on an
 ///    AHCI install with EFI on `sda1`).  We intentionally avoid walking
 ///    installed root directories here — that has stalled some VBox/VDI
-///    setups.
+///    setups. The fixed disks are tried before the `removable` ones (a USB
+///    stick in a port at boot), so a stick only becomes `/` when no fixed
+///    disk has a root on it.
 ///
 /// An unresolved `ROOT=` (for instance the unpatched placeholder baked into a
 /// live medium's `rboot.conf`) is ignored and we fall through to auto-detection
@@ -2465,6 +2485,7 @@ fn dress_root(
 fn determine_real_root(
     boot_root: &Arc<MNode>,
     candidates: &[(String, Arc<dyn INode>)],
+    removable: &[String],
 ) -> Option<(Arc<dyn FileSystem>, String, &'static str)> {
     // 1. An explicit `ROOT=<dev>` that resolves to a real device wins.
     let cmdline = kernel_hal::boot::cmdline();
@@ -2494,7 +2515,7 @@ fn determine_real_root(
 
     // 3. First mountable EclipseFS/btrfs partition (vfat EFI on sda1 fails the
     //    probes).
-    for (name, inode) in root_mount_candidates(candidates) {
+    for (name, inode) in root_mount_candidates(candidates, removable) {
         warn!("[boot] determine_real_root: probe /dev/{}", name);
         if let Some((fs, fstype)) = open_block_root(inode.clone()) {
             warn!(
@@ -2524,16 +2545,28 @@ fn is_partition_candidate(name: &str) -> bool {
 }
 
 /// Prefer partition devices when GPT/MBR children exist; probing whole disks is
-/// slow and often matches garbage superblocks on protective-MBR layouts.
-fn root_mount_candidates(
-    candidates: &[(String, Arc<dyn INode>)],
-) -> impl Iterator<Item = &(String, Arc<dyn INode>)> {
-    let prefer_partitions = candidates
-        .iter()
-        .any(|(name, _)| is_partition_candidate(name));
-    candidates
-        .iter()
-        .filter(move |(name, _)| !prefer_partitions || is_partition_candidate(name))
+/// slow and often matches garbage superblocks on protective-MBR layouts. The
+/// nodes named in `removable` (a USB stick's) go after all the others.
+fn root_mount_candidates<'a>(
+    candidates: &'a [(String, Arc<dyn INode>)],
+    removable: &[String],
+) -> impl Iterator<Item = &'a (String, Arc<dyn INode>)> {
+    let names: Vec<&str> = candidates.iter().map(|(n, _)| n.as_str()).collect();
+    auto_root_order(&names, removable)
+        .into_iter()
+        .map(move |i| &candidates[i])
+}
+
+/// The order in which the root auto-detection probes the nodes `names`, by
+/// index: partitions only when there are any, the nodes not in `removable`
+/// before the ones that are, each group in its own order.
+fn auto_root_order(names: &[&str], removable: &[String]) -> Vec<usize> {
+    let prefer_partitions = names.iter().any(|n| is_partition_candidate(n));
+    let probed = |i: &usize| !prefer_partitions || is_partition_candidate(names[*i]);
+    let is_removable = |i: &usize| removable.iter().any(|r| r.as_str() == names[*i]);
+    let fixed = (0..names.len()).filter(probed).filter(|i| !is_removable(i));
+    let rest = (0..names.len()).filter(probed).filter(is_removable);
+    fixed.chain(rest).collect()
 }
 
 /// Find a registered block device whose name matches the basename of `dev`
@@ -3939,3 +3972,6 @@ mod root_probe_tests;
 
 #[cfg(test)]
 mod unmount_tests;
+
+#[cfg(test)]
+mod auto_root_tests;
