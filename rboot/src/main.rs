@@ -172,7 +172,13 @@ fn efi_main(image: Handle, mut st: SystemTable<Boot>) -> Status {
     step(&graphic_info, 45);
 
     let max_mmap_size = st.boot_services().memory_map_size().map_size;
-    let mmap_storage = Box::leak(vec![0u8; max_mmap_size * 2].into_boxed_slice());
+    // `u64` words, so the descriptors read out of it after ExitBootServices
+    // are aligned (`rboot::memmap::collect` refuses a misaligned one).
+    let mmap_words = Box::leak(vec![0u64; (max_mmap_size * 2).div_ceil(8)].into_boxed_slice());
+    // SAFETY: the same leaked allocation, viewed as bytes.
+    let mmap_storage: &'static mut [u8] = unsafe {
+        core::slice::from_raw_parts_mut(mmap_words.as_mut_ptr().cast::<u8>(), mmap_words.len() * 8)
+    };
     let max_phys_addr = {
         let mmap = st
             .boot_services()
@@ -275,7 +281,10 @@ fn efi_main(image: Handle, mut st: SystemTable<Boot>) -> Status {
 
     //info!("exit boot services");
 
-    let mut memory_map = Vec::with_capacity(256);
+    // Sized for the whole `mmap_storage` buffer while the allocator still
+    // works: the list is filled after ExitBootServices, where a `Vec` that had
+    // to grow would reallocate through dead firmware. See `rboot::memmap`.
+    let mut memory_map = Vec::with_capacity(rboot::memmap::capacity_for(mmap_storage.len()));
     // Pre-allocate BootInfo on the heap while boot services are still available.
     // We'll fill it with the real memory map after ExitBootServices.
     let mut bootinfo_box = Box::new(BootInfo {
@@ -303,19 +312,11 @@ fn efi_main(image: Handle, mut st: SystemTable<Boot>) -> Status {
     step(&graphic_info, 49);
     debug!("ExitBootServices ok, collecting memory map...");
 
-    // Reinterpret the raw memory map buffer as `MemoryDescriptor` entries.
-    // SAFETY: `mmap_storage` is leaked, and UEFI guarantees the memory map layout.
-    let entry_size = desc_size;
-    let len = map_size / entry_size;
-    for i in 0..len {
-        let p = unsafe { mmap_storage.as_ptr().add(i * entry_size) } as *const MemoryDescriptor;
-        // Some firmware leaves unused tail bytes; stop on obviously empty descriptors.
-        let d = unsafe { &*p };
-        if d.page_count == 0 {
-            break;
-        }
-        memory_map.push(d);
-    }
+    // Reinterpret the raw memory map buffer as `MemoryDescriptor` entries,
+    // into the `Vec` sized above: this allocates nothing.
+    // SAFETY-relevant: `mmap_storage` is leaked, so the references are 'static.
+    let mmap_storage: &'static [u8] = mmap_storage;
+    rboot::memmap::collect(mmap_storage, map_size, desc_size, &mut memory_map);
     step(&graphic_info, 49);
 
     bootinfo_box.memory_map = memory_map;
