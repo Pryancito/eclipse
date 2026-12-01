@@ -2139,3 +2139,96 @@ fn an_accepted_connection_with_a_number_that_is_taken_is_closed() {
     tcp_events(&stack, &[(listening, EV_ACCEPTED, 500, &kernels)]);
     assert_eq!(stack.told(), None);
 }
+
+/// The holds on ports that the sockets of `sock` have.
+fn holds(ports: &Ports, sock: u64) -> usize {
+    ports
+        .taken
+        .values()
+        .flatten()
+        .filter(|hold| hold.sock == sock)
+        .count()
+}
+
+/// Two that take a port for one datagram socket at once give it one: the
+/// second finds the first's. Each took one, and the one left over was
+/// nobody's for ever.
+#[test]
+fn a_datagram_socket_takes_one_port_however_many_ask_at_once() {
+    let _g = LOCK.lock();
+    let stack = stack();
+    let a = stack.socket();
+    let (one, two) = std::thread::scope(|s| {
+        // A stack being told of every socket: both wait for it.
+        let telling = stack.link.telling.lock();
+        let one = s.spawn(|| a.autobind());
+        let two = s.spawn(|| a.autobind());
+        std::thread::sleep(core::time::Duration::from_millis(200));
+        drop(telling);
+        (one.join().unwrap(), two.join().unwrap())
+    });
+    assert_eq!(one, two);
+    assert_eq!(holds(&stack.link.table.lock().ports, a.sock), 1);
+    let binds = core::iter::from_fn(|| stack.told())
+        .filter(|m| parse_header(m).map(|(op, _)| op) == Some(OP_BIND))
+        .count();
+    assert_eq!(binds, 1);
+
+    // And two binds: one has the port, the other is told it has one.
+    let b = stack.socket();
+    let (one, two) = std::thread::scope(|s| {
+        let telling = stack.link.telling.lock();
+        let one = s.spawn(|| Socket::bind(&b, any(0)));
+        let two = s.spawn(|| Socket::bind(&b, any(0)));
+        std::thread::sleep(core::time::Duration::from_millis(200));
+        drop(telling);
+        (one.join().unwrap(), two.join().unwrap())
+    });
+    let einval = Err(LxError::EINVAL);
+    assert!((one == Ok(0) && two == einval) || (one == einval && two == Ok(0)));
+    assert_eq!(holds(&stack.link.table.lock().ports, b.sock), 1);
+}
+
+/// The same of the identifier of a socket that pings, of either family.
+#[test]
+fn a_socket_that_pings_takes_one_identifier_however_many_ask_at_once() {
+    let _g = LOCK.lock();
+    let stack = stack();
+    let idents = |link: &StackLink| link.table.lock().idents.taken.values().flatten().count();
+    let ping = ServedIcmpSocket::new(stack.link.clone(), false).unwrap();
+    let (one, two) = std::thread::scope(|s| {
+        let table = stack.link.table.lock();
+        let one = s.spawn(|| ping.autobind());
+        let two = s.spawn(|| ping.autobind());
+        std::thread::sleep(core::time::Duration::from_millis(200));
+        drop(table);
+        (one.join().unwrap(), two.join().unwrap())
+    });
+    assert_eq!(one, two);
+    assert_eq!(idents(&stack.link), 1);
+    for six in [false, true] {
+        let ping = if six {
+            ServedIcmpSocket::new6(stack.link.clone(), false).unwrap()
+        } else {
+            ServedIcmpSocket::new(stack.link.clone(), false).unwrap()
+        };
+        let anywhere = if six {
+            Endpoint::Ip(at6("::", 0))
+        } else {
+            any(0)
+        };
+        let (one, two) = std::thread::scope(|s| {
+            let table = stack.link.table.lock();
+            let one = s.spawn(|| Socket::bind(&ping, anywhere.clone()));
+            let two = s.spawn(|| Socket::bind(&ping, anywhere.clone()));
+            std::thread::sleep(core::time::Duration::from_millis(200));
+            drop(table);
+            (one.join().unwrap(), two.join().unwrap())
+        });
+        let einval = Err(LxError::EINVAL);
+        assert!((one == Ok(0) && two == einval) || (one == einval && two == Ok(0)));
+        assert_eq!(idents(&stack.link), 2);
+        drop(ping);
+        assert_eq!(idents(&stack.link), 1);
+    }
+}

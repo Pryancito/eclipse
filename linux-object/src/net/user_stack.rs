@@ -983,6 +983,13 @@ struct Shared {
     /// One that was told to carry IPv6 alone (`IPV6_V6ONLY`), which it
     /// can be told until it has a port.
     only6: AtomicBool,
+    /// Held while the socket takes its port (its identifier, for one
+    /// that pings), from the look at whether it has one to the keeping
+    /// of the one it took: two that take one at once, a send and a
+    /// connect, give it one, and the second finds it. Each took its own,
+    /// and the one that was not kept was nobody's for ever. Taken before
+    /// the link's locks.
+    binding: Mutex<()>,
 }
 
 /// What is queued on a socket.
@@ -1123,6 +1130,7 @@ impl Shared {
             hears,
             v6,
             only6: AtomicBool::new(false),
+            binding: Mutex::new(()),
         })
     }
 
@@ -2768,6 +2776,10 @@ impl ServedUdpSocket {
         if let Some(port) = self.shared.inner.lock().port {
             return Ok(port);
         }
+        let _binding = self.shared.binding.lock();
+        if let Some(port) = self.shared.inner.lock().port {
+            return Ok(port);
+        }
         let port = self.link.bind(
             self.sock,
             0,
@@ -2785,6 +2797,7 @@ impl ServedUdpSocket {
     /// for what it carries (`do_ipv6_setsockopt`).
     fn set_only6(&self, data: &[u8]) -> SysResult {
         let only6 = icmp6::flag(data)?;
+        let _binding = self.shared.binding.lock();
         let inner = self.shared.inner.lock();
         if inner.port.is_some() {
             return Err(LxError::EINVAL);
@@ -3030,6 +3043,7 @@ impl Socket for ServedUdpSocket {
             _ => None,
         };
         // `inet_bind`: a socket that has a port is `EINVAL`.
+        let _binding = self.shared.binding.lock();
         if self.shared.inner.lock().port.is_some() {
             return Err(LxError::EINVAL);
         }

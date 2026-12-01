@@ -241,6 +241,10 @@ impl ServedIcmpSocket {
         if let Some(ident) = self.shared.inner.lock().port {
             return Ok(ident);
         }
+        let _binding = self.shared.binding.lock();
+        if let Some(ident) = self.shared.inner.lock().port {
+            return Ok(ident);
+        }
         let ident = self.link.ident(0)?;
         self.shared.inner.lock().port = Some(ident);
         Ok(ident)
@@ -371,6 +375,7 @@ impl Socket for ServedIcmpSocket {
             return Ok(0);
         }
         // `ping_bind`: a socket that has an identifier is `EINVAL`.
+        let _binding = self.shared.binding.lock();
         if self.shared.inner.lock().port.is_some() {
             return Err(LxError::EINVAL);
         }
