@@ -458,9 +458,12 @@ pub type Loaded = (
 /// `/etc/alternatives`) was `ELOOP` where Linux runs it.
 const INTERP_FOLLOW: usize = crate::fs::FOLLOW_MAX_DEPTH;
 
-/// How an interpreter's path is turned into a file: see
-/// [`LinuxElfLoader::interp_lookup`].
-pub type InterpLookup = Arc<dyn Fn(&str) -> LxResult<Arc<dyn INode>> + Send + Sync>;
+/// How an interpreter's path is turned into a file, and where the walk found
+/// it from the root, through no link (`d_path`): see
+/// [`LinuxElfLoader::interp_lookup`]. The second half is what the `noexec`
+/// and `nosuid` of the file are asked of, since it is the mount the file was
+/// found on that answers them, and not whatever its name leads to later.
+pub type InterpLookup = Arc<dyn Fn(&str) -> LxResult<(Arc<dyn INode>, String)> + Send + Sync>;
 
 /// The [`InterpLookup`] of a process: `open_exec`, which is
 /// `do_open_execat(AT_FDCWD, name, 0)` -- a relative interpreter starts at
@@ -480,8 +483,10 @@ pub fn interp_lookup_of(
     use crate::process::ProcessExt;
     let proc = proc.clone();
     Arc::new(move |path: &str| {
-        proc.linux()
-            .lookup_inode_at_by(crate::fs::FileDesc::CWD, path, true, walker)
+        let (file, walked) =
+            proc.linux()
+                .lookup_inode_walked_by(crate::fs::FileDesc::CWD, path, true, walker)?;
+        Ok((file, walked.path()))
     })
 }
 
@@ -575,14 +580,22 @@ impl LinuxElfLoader {
         self.load_impl(vmar, view.bytes(), args, envs, path, 0, Some(vmo))
     }
 
-    /// The file an interpreter's path names: see [`Self::interp_lookup`].
-    fn lookup_interp(&self, interp: &str) -> LxResult<Arc<dyn INode>> {
+    /// The file an interpreter's path names, and where it was found: see
+    /// [`Self::interp_lookup`].
+    fn lookup_interp_found(&self, interp: &str) -> LxResult<(Arc<dyn INode>, String)> {
         match &self.interp_lookup {
             Some(lookup) => lookup(interp),
-            None => Ok(self
-                .root_inode
-                .lookup_follow(interp.trim_start_matches('/'), INTERP_FOLLOW)?),
+            None => {
+                let relative = interp.trim_start_matches('/');
+                let file = self.root_inode.lookup_follow(relative, INTERP_FOLLOW)?;
+                Ok((file, String::from("/") + relative))
+            }
         }
+    }
+
+    /// The file an interpreter's path names: see [`Self::interp_lookup`].
+    fn lookup_interp(&self, interp: &str) -> LxResult<Arc<dyn INode>> {
+        Ok(self.lookup_interp_found(interp)?.0)
     }
 
     /// How deep a `#!` chain may go: the file at depth `d` is the one the

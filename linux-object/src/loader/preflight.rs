@@ -250,15 +250,19 @@ fn read_full(file: &Arc<dyn INode>, offset: usize, buf: &mut [u8]) -> LxResult<u
 /// interpreter is refused like the image itself would be, and so is one the
 /// caller may not execute -- root included, when it has no execute bit at
 /// all. That half was missing: a `chmod -x` interpreter still ran.
-fn opened_for_exec(file: &Arc<dyn INode>, creds: &Credentials) -> LxResult<()> {
+///
+/// And `if (path_noexec(&file->f_path)) return -EACCES;`, asked of `at`,
+/// where the walk found the file: an interpreter on a `noexec` mount is
+/// refused like a program there is. It was not asked at all, so `noexec`
+/// on `/tmp` stopped `/tmp/x` but not `#!/tmp/x`, nor a `PT_INTERP` of it.
+fn opened_for_exec(file: &Arc<dyn INode>, at: &str, creds: &Credentials) -> LxResult<()> {
     let m = file.metadata()?;
     let (uid, gid, is_dir) = (m.uid as u32, m.gid as u32, m.type_ == FileType::Dir);
     LinuxProcess::access_verdict(creds, uid, gid, m.mode, is_dir, ACCESS_EXEC, true)?;
-    if m.type_ == FileType::File {
-        Ok(())
-    } else {
-        Err(LxError::EACCES)
+    if m.type_ != FileType::File || crate::fs::path_is_noexec(at) {
+        return Err(LxError::EACCES);
     }
+    Ok(())
 }
 
 /// Check `file`, whose first bytes are `head`, as an image this machine can
@@ -326,8 +330,8 @@ fn image_phdrs(file: &Arc<dyn INode>, head: &[u8], bad: LxError) -> LxResult<(He
 #[derive(Clone, Default)]
 pub struct ExecChain {
     /// `#!` interpreters in chain order, then the `PT_INTERP`, each with the
-    /// name it was asked for by.
-    interps: Vec<(String, Arc<dyn INode>)>,
+    /// name it was asked for by and where the walk found it.
+    interps: Vec<(String, Arc<dyn INode>, String)>,
 }
 
 impl ExecChain {
@@ -341,7 +345,7 @@ impl ExecChain {
         Arc::new(move |path: &str| {
             let at = next.fetch_add(1, Ordering::Relaxed);
             match interps.get(at) {
-                Some((name, file)) if name == path => Ok(file.clone()),
+                Some((name, file, at)) if name == path => Ok((file.clone(), at.clone())),
                 _ => {
                     warn!(
                         "execve: the image now names interpreter {:?}, which was not checked",
@@ -355,7 +359,7 @@ impl ExecChain {
 
     /// The interpreters, by the names they were looked up by, in order.
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.interps.iter().map(|(name, _)| name.as_str())
+        self.interps.iter().map(|(name, _, _)| name.as_str())
     }
 }
 
@@ -393,11 +397,11 @@ impl LinuxElfLoader {
             }
             // `load_script`: "No interpreter name found".
             let interp = shebang_interp(head)?;
-            let next = self.lookup_interp(interp).inspect_err(|e| {
+            let (next, at) = self.lookup_interp_found(interp).inspect_err(|e| {
                 warn!("execve: interpreter {:?} does not resolve: {:?}", interp, e);
             })?;
-            opened_for_exec(&next, creds)?;
-            chain.interps.push((String::from(interp), next.clone()));
+            opened_for_exec(&next, &at, creds)?;
+            chain.interps.push((String::from(interp), next.clone(), at));
             file = next;
         }
         unreachable!("the chain ends at a depth `MAX_INTERP_DEPTH` bounds")
@@ -443,11 +447,11 @@ impl LinuxElfLoader {
             Ok(interp) if !interp.is_empty() => interp,
             _ => return Err(LxError::ENOENT),
         };
-        let file = self.lookup_interp(interp).inspect_err(|e| {
+        let (file, at) = self.lookup_interp_found(interp).inspect_err(|e| {
             warn!("execve: PT_INTERP {:?} does not resolve: {:?}", interp, e);
         })?;
-        opened_for_exec(&file, creds)?;
-        chain.interps.push((String::from(interp), file.clone()));
+        opened_for_exec(&file, &at, creds)?;
+        chain.interps.push((String::from(interp), file.clone(), at));
         let mut head = [0u8; EHDR_SIZE];
         let read = read_full(&file, 0, &mut head)?;
         // `elf_read`: a short read is `EIO`. How much is short depends on the
@@ -751,7 +755,7 @@ mod tests {
         assert_eq!(exec_with("dynamic", Some(refusing)), Err(LxError::EACCES));
 
         let ld = fs.root.lookup("ld.so").unwrap();
-        let finding: InterpLookup = Arc::new(move |_: &str| Ok(ld.clone()));
+        let finding: InterpLookup = Arc::new(move |_: &str| Ok((ld.clone(), "/ld.so".into())));
         assert_eq!(exec_with("script", Some(finding.clone())), Ok(()));
         assert_eq!(exec_with("dynamic", Some(finding)), Ok(()));
 
@@ -782,8 +786,9 @@ mod tests {
         fs.file("ld.so", &image(&[]));
 
         let lookup = chain.lookup();
-        let got = lookup("/ld.so").unwrap();
+        let (got, at) = lookup("/ld.so").unwrap();
         assert_eq!(got.metadata().unwrap().inode, checked);
+        assert_eq!(at, "/ld.so");
         // Asked once; a second time is a chain longer than the one checked.
         assert_eq!(lookup("/ld.so").err(), Some(LxError::EACCES));
         assert_eq!(chain.lookup()("/dir").err(), Some(LxError::EACCES));

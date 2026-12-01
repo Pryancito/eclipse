@@ -1603,9 +1603,10 @@ impl Syscall<'_> {
         if metadata.type_ != rcore_fs::vfs::FileType::File {
             return Err(LxError::EACCES);
         }
-        // Both mount questions are asked of the file's own path, through every
-        // link (`ExecTarget::absolute`), because both are decided by which
-        // mount the file is on.
+        // Both mount questions are asked of where the walk that found the
+        // file ended (`ExecTarget::mount_at`), because both are decided by
+        // which mount the file is on -- not of a second walk of its name,
+        // which a link swapped in between would send somewhere else.
         // `do_open_execat`: `if (path_noexec(&file->f_path)) return -EACCES;`.
         // Before the `bprm` is built and long before the address space is
         // touched, so a refusal comes back to the caller as an ordinary errno.
@@ -1616,12 +1617,12 @@ impl Syscall<'_> {
         // `/proc/self/exe` busybox re-executes for every applet, `fexecve`'s
         // `/proc/self/fd/N` -- would be judged by `/proc`'s mount, and the
         // file it leads to is somewhere else.
-        if linux_object::fs::path_is_noexec(absolute) {
+        if linux_object::fs::path_is_noexec(&target.mount_at) {
             return Err(LxError::EACCES);
         }
         // `mnt_may_suid(bprm->file->f_path.mnt)`: a set-user-ID bit on a file
         // that lives on a `nosuid` mount grants nothing.
-        let may_suid = !linux_object::fs::path_is_nosuid(absolute);
+        let may_suid = !linux_object::fs::path_is_nosuid(&target.mount_at);
 
         // Only now the two arrays: since Linux 6.8 `do_execveat_common`
         // opens the executable (`alloc_bprm` -> `do_open_execat`: the
@@ -4001,3 +4002,6 @@ mod exec_argv32_wiring_tests;
 
 #[cfg(test)]
 mod vfork_wiring_tests;
+
+#[cfg(test)]
+mod exec_mount_tests;

@@ -3041,7 +3041,19 @@ impl LinuxProcess {
         path: &str,
         follow: bool,
     ) -> LxResult<(Arc<dyn INode>, Walked)> {
-        let mut walked = self.walked_by(Walker::Caller);
+        self.lookup_inode_walked_by(dirfd, path, follow, Walker::Caller)
+    }
+
+    /// [`Self::lookup_inode_walked`], searching each directory on the way
+    /// as `walker` may.
+    pub fn lookup_inode_walked_by(
+        &self,
+        dirfd: FileDesc,
+        path: &str,
+        follow: bool,
+        walker: Walker,
+    ) -> LxResult<(Arc<dyn INode>, Walked)> {
+        let mut walked = self.walked_by(walker);
         let inode =
             self.lookup_inode_at_inner(dirfd, path, follow, FOLLOW_MAX_DEPTH, &mut walked)?;
         Ok((inode, walked))
