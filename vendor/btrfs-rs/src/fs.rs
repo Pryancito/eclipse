@@ -107,6 +107,14 @@ const READ_CACHE_FILES: usize = 32;
 /// a field we read straight off the disk.
 const MAX_COMPRESSED_EXTENT: u64 = 1 << 20;
 
+/// Longest symlink target read or rewritten: Linux's `PATH_MAX`, as
+/// EclipseFS's `MAX_SYMLINK_LEN`. A symlink's `size` comes off the disk and
+/// is what its target buffer is allocated to, so a crafted one asked for
+/// any length at all (a capacity-overflow panic at 2^64, an allocation the
+/// kernel cannot satisfy well before that). This driver writes no target
+/// longer than `MAX_NAME_LEN * 16`, which is below it.
+const MAX_SYMLINK_LEN: u64 = 4096;
+
 /// Inflate one compressed extent payload.
 ///
 /// `ram_bytes` is what the extent item claims the result is, and doubles as
@@ -1141,6 +1149,7 @@ impl Btrfs {
 
     pub fn symlink(&mut self, dir: u64, name: &str, target: &[u8]) -> Result<u64> {
         if target.is_empty()
+            || target.len() as u64 > MAX_SYMLINK_LEN
             || target.len() + FILE_EXTENT_HDR_LEN + ITEM_SIZE > self.vol.nodesize - HEADER_SIZE
         {
             return Err(Error::Invalid);
@@ -1166,6 +1175,9 @@ impl Btrfs {
         let mut inode = self.read_inode(ino)?;
         if inode.kind() != FileKind::Symlink {
             return Err(Error::Invalid);
+        }
+        if inode.size > MAX_SYMLINK_LEN {
+            return Err(Error::Corrupt("symlink too long"));
         }
         let mut target = alloc::vec![0u8; inode.size as usize];
         self.read(ino, 0, &mut target)?;
@@ -1196,6 +1208,9 @@ impl Btrfs {
         let inode = self.read_inode(ino)?;
         if inode.kind() != FileKind::Symlink {
             return Err(Error::Invalid);
+        }
+        if inode.size > MAX_SYMLINK_LEN {
+            return Err(Error::Corrupt("symlink too long"));
         }
         let mut buf = alloc::vec![0u8; inode.size as usize];
         let n = self.read(ino, 0, &mut buf)?;
@@ -2761,6 +2776,44 @@ mod compressed_tests {
         assert_eq!(
             fs.read(ino, at, &mut back),
             Err(Error::Corrupt("file extent end"))
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_symlink_whose_size_is_past_path_max_is_corrupt_not_an_allocation() {
+        let path = tmpfile("biglink", 64 * 1024 * 1024);
+        let dev = open_dev(&path);
+        mkfs::format(&*dev, &opts()).unwrap();
+        let mut fs = Btrfs::mount(dev, false).unwrap();
+        let root = fs.root_ino();
+        let ok = fs
+            .symlink(root, "ok", &[b'a'; MAX_SYMLINK_LEN as usize])
+            .unwrap();
+        assert_eq!(
+            fs.symlink(root, "over", &[b'a'; MAX_SYMLINK_LEN as usize + 1]),
+            Err(Error::Invalid),
+            "a target this driver would refuse to read back was written"
+        );
+        let ino = fs.symlink(root, "big", b"target").unwrap();
+        // The target buffer is allocated to the inode's size before a byte
+        // of it is read: 2^64 - 1 was a capacity-overflow panic.
+        let mut inode = fs.read_inode(ino).unwrap();
+        inode.size = u64::MAX;
+        fs.write_inode(ino, &inode).unwrap();
+        fs.commit(true).unwrap();
+        drop(fs);
+
+        let mut fs = Btrfs::mount(open_dev(&path), false).unwrap();
+        assert_eq!(fs.read_link(ino), Err(Error::Corrupt("symlink too long")));
+        assert_eq!(
+            fs.write_symlink(ino, 0, b"x"),
+            Err(Error::Corrupt("symlink too long"))
+        );
+        // PATH_MAX itself is a length, not the first one refused.
+        assert_eq!(
+            fs.read_link(ok).unwrap(),
+            alloc::vec![b'a'; MAX_SYMLINK_LEN as usize]
         );
         let _ = std::fs::remove_file(&path);
     }
