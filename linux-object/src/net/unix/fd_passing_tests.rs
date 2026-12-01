@@ -1,4 +1,3 @@
-
 use super::*;
 
 /// Two connected endpoints: bytes written to `.0` arrive at `.1`.
@@ -36,7 +35,7 @@ async fn recv_bytes(at: &Arc<UnixSocketState>, n: usize) -> usize {
 /// that came with them.
 async fn recv_msg(at: &Arc<UnixSocketState>, n: usize) -> (usize, Vec<Arc<dyn FileLike>>) {
     let mut buf = vec![0u8; n];
-    let (got, _, fds) = Socket::recv_msg(&**at, &mut buf, false).await;
+    let (got, _, fds) = Socket::recv_msg(&**at, &mut buf, RecvFlags::NONE).await;
     (got.expect("recvmsg"), fds)
 }
 

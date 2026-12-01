@@ -2,7 +2,7 @@ use super::user_stack::{Patience, Until};
 use crate::fs::{FileLike, OpenFlags, PollEvents, PollStatus};
 use crate::{
     error::{LxError, LxResult},
-    net::{Domain, Endpoint, Socket, SocketType, SysResult},
+    net::{Domain, Endpoint, RecvFlags, Socket, SocketType, SysResult},
     sync::{Event, EventBus},
 };
 use alloc::{
@@ -930,16 +930,24 @@ impl UnixSocketState {
 }
 
 impl UnixSocketState {
-    /// The read behind `Socket::read` and `recv_msg`. The fd batches whose
-    /// messages this read reaches are detached into `due` under the same
-    /// lock hold that consumes the bytes, so they belong to this call and
-    /// to no other: a second reader cannot take them, nor a later read
-    /// find them. The caller drops them (closing the files) with no lock
-    /// held, since a passed socket's `Drop` may lock this one.
+    /// The read behind `Socket::read`, `peek` and `recv_msg`. The fd
+    /// batches whose messages this read reaches are detached into `due`
+    /// under the same lock hold that consumes the bytes, so they belong to
+    /// this call and to no other: a second reader cannot take them, nor a
+    /// later read find them. The caller drops them (closing the files) with
+    /// no lock held, since a passed socket's `Drop` may lock this one.
+    ///
+    /// With `flags.peek` nothing is consumed: the bytes, the record and
+    /// the descriptors stay queued, and `peeked` gets a second reference to
+    /// each descriptor the read reaches, which `recvmsg` installs as new
+    /// descriptors of the caller (`unix_peek_fds`: `scm_fp_dup`). The plain
+    /// path pays one untaken branch for it.
     async fn read_core(
         &self,
         data: &mut [u8],
+        flags: RecvFlags,
         due: &mut VecDeque<PendingFds>,
+        peeked: &mut Vec<Arc<dyn FileLike>>,
     ) -> (LxResult<usize>, Endpoint) {
         let mut until = Until::default();
         loop {
@@ -980,6 +988,15 @@ impl UnixSocketState {
                     None => inner.buffer.len(),
                 };
                 let len = core::cmp::min(data.len(), available);
+                // `MSG_TRUNC` on a message: the answer is the whole
+                // message, and a read (not a peek) takes all of it, as
+                // `unix_dgram_recvmsg` frees the skb whatever it copied. A
+                // stream has no message to measure and ignores the flag,
+                // as `unix_stream_read_generic` does.
+                let whole = flags.trunc
+                    && inner.sock_type != SocketType::SOCK_STREAM
+                    && !inner.records.is_empty();
+                let answer = if whole { available } else { len };
                 // Who sent this message, which `recvfrom` reports. A
                 // datagram's sender is in `dgram_sources`; a connected
                 // stream or seqpacket end's is its peer (`unix_copy_addr`).
@@ -1007,6 +1024,24 @@ impl UnixSocketState {
                     data[..front.len()].copy_from_slice(front);
                     data[front.len()..len].copy_from_slice(&back[..len - front.len()]);
                 }
+                if flags.peek {
+                    // The descriptors this read would have taken -- those of
+                    // every message whose first byte it reaches -- copied,
+                    // and left where they are.
+                    let reach = inner.total_read + len;
+                    for (_, batch, _) in inner
+                        .pending_fds
+                        .iter()
+                        .take_while(|(offset, _, _)| *offset < reach)
+                    {
+                        if peeked.try_reserve(batch.len()).is_err() {
+                            break;
+                        }
+                        peeked.extend(batch.iter().cloned());
+                    }
+                    return (Ok(answer), Endpoint::Unix(source));
+                }
+                let len = answer;
                 let was_full = inner.send_space() == 0;
                 inner.buffer.drain(..len);
                 inner.charges.release(len);
@@ -1446,23 +1481,41 @@ impl Socket for UnixSocketState {
     // -----------------------------------------------------------------------
     async fn read(&self, data: &mut [u8]) -> (LxResult<usize>, Endpoint) {
         let mut due = VecDeque::new();
-        let read = self.read_core(data, &mut due).await;
+        let read = self
+            .read_core(data, RecvFlags::NONE, &mut due, &mut Vec::new())
+            .await;
         // Nobody collects them here: closed now, as `scm_destroy` closes
         // what a read without a control buffer detached.
         drop(due);
         read
     }
 
+    /// `recv(MSG_PEEK)`: the bytes, left queued.
+    async fn peek(&self, data: &mut [u8]) -> (LxResult<usize>, Endpoint) {
+        let mut peeked = Vec::new();
+        let read = self
+            .read_core(data, RecvFlags::PEEK, &mut VecDeque::new(), &mut peeked)
+            .await;
+        drop(peeked);
+        read
+    }
+
     /// `recvmsg`: the bytes and, detached under the same lock hold, the
-    /// descriptors that came with them. `peek` is a read here, as it is for
-    /// `read` (the trait's default `peek`).
+    /// descriptors that came with them. With `MSG_PEEK` the bytes and the
+    /// descriptors stay queued and the caller gets copies of the
+    /// descriptors, as `unix_peek_fds` dups them. It used to be a read:
+    /// a peek took the message, and its fds, away from the next `recvmsg`.
     async fn recv_msg(
         &self,
         data: &mut [u8],
-        _peek: bool,
+        flags: RecvFlags,
     ) -> (LxResult<usize>, Endpoint, Vec<Arc<dyn FileLike>>) {
         let mut due = VecDeque::new();
-        let (read, from) = self.read_core(data, &mut due).await;
+        let mut peeked = Vec::new();
+        let (read, from) = self.read_core(data, flags, &mut due, &mut peeked).await;
+        if flags.peek {
+            return (read, from, peeked);
+        }
         let mut fds: Vec<Arc<dyn FileLike>> = Vec::new();
         // Each batch's `InFlight` goes here, handing the charge back to
         // its sender as the descriptors become the receiver's.
@@ -2066,3 +2119,6 @@ mod sockopt_tests;
 
 #[cfg(test)]
 mod scm_dgram_tests;
+
+#[cfg(test)]
+mod peek_tests;

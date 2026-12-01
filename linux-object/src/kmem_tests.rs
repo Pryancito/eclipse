@@ -356,7 +356,11 @@ mod queues {
             assert_eq!(acct.inflight(), 3);
             let before = charged(acct);
             let mut byte = [0u8; 1];
-            let (r, _, got) = async_std::task::block_on(Socket::recv_msg(&*b, &mut byte, false));
+            let (r, _, got) = async_std::task::block_on(Socket::recv_msg(
+                &*b,
+                &mut byte,
+                crate::net::RecvFlags::NONE,
+            ));
             assert_eq!(r, Ok(1));
             // Out of the queue together: what the receiver does not
             // install it drops, as `scm_detach_fds` does.

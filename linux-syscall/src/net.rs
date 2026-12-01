@@ -27,6 +27,7 @@ use hunter::firewall::Direction as NetDirection;
 const MSG_DONTWAIT: usize = 0x40;
 /// `MSG_WAITFORONE`: `recvmmsg` stops waiting once one datagram is in.
 const MSG_WAITFORONE: usize = 0x1_0000;
+#[cfg_attr(not(test), allow(dead_code))]
 const MSG_PEEK: usize = 0x2;
 const MSG_NOSIGNAL: usize = 0x4000;
 /// Close-on-exec for fds installed from `SCM_RIGHTS` (`linux/socket.h`).
@@ -1341,11 +1342,14 @@ impl Syscall<'_> {
         // machine down under heap pressure from a multi-GB download.
         let mut data = crate::RecvBuf::new(cap_len)?;
         let socket = file_like.as_socket()?;
-        let (result, endpoint) = if (flags & MSG_PEEK) != 0 {
-            socket.peek(data.buf()).await
-        } else {
-            socket.read(data.buf()).await
-        };
+        // Through `recv_msg`, which honours `MSG_TRUNC` as well as
+        // `MSG_PEEK`: `recv(fd, NULL, 0, MSG_PEEK | MSG_TRUNC)` is how a
+        // program sizes the next datagram. Descriptors that came with the
+        // bytes have nowhere to go without a control buffer and are closed
+        // here, as `scm_destroy` does after a `recvfrom`.
+        let (result, endpoint, _fds) = socket
+            .recv_msg(data.buf(), RecvFlags::from_msg_flags(flags))
+            .await;
         if force_nonblock {
             let _ = file_like.set_flags(old_flags);
         }
@@ -1548,7 +1552,9 @@ impl Syscall<'_> {
         // The descriptors come with the bytes, from the same lock hold of
         // the socket: taken afterwards, a second reader could get between
         // the two and take or drop them.
-        let (result, endpoint, fds) = socket.recv_msg(data.buf(), (flags & MSG_PEEK) != 0).await;
+        let (result, endpoint, fds) = socket
+            .recv_msg(data.buf(), RecvFlags::from_msg_flags(flags))
+            .await;
         if force_nonblock {
             let _ = file_like.set_flags(old_flags);
         }
