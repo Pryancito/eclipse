@@ -939,11 +939,27 @@ impl Syscall<'_> {
         // parallel munmap/teardown then trips over. Unmap first, best-effort
         // (the addr came from our own attach record), then account the
         // detach.
-        let size = shm_identifier.guard.lock().shared_guard.len();
-        let _ = self
-            .zircon_process()
-            .vmar()
-            .unmap(shm_identifier.addr, size);
+        //
+        // But only if the segment is still what is mapped there. `do_shmdt`
+        // looks for the segment's own VMA at `addr` (its file, at offset 0);
+        // the record here outlives a `munmap` of the attachment, and an
+        // unmap of `(addr, segment size)` taken on the record's word alone
+        // tore down whatever the program had mapped there since -- its heap,
+        // a file, another segment. That is EINVAL, and nothing changes.
+        let (segment, size) = {
+            let shm = shm_identifier.guard.lock();
+            (shm.shared_guard.clone(), shm.shared_guard.len())
+        };
+        let vmar = self.zircon_process().vmar();
+        let still_there = vmar
+            .find_mapping(addr)
+            .and_then(|mapping| mapping.vmo_and_offset(addr))
+            .is_some_and(|(vmo, offset)| Arc::ptr_eq(&vmo, &segment) && offset == 0);
+        if !still_there {
+            proc.shm_attach(id, shm_identifier.guard, addr);
+            return Err(LxError::EINVAL);
+        }
+        let _ = vmar.unmap(shm_identifier.addr, size);
         shm_identifier
             .guard
             .lock()
