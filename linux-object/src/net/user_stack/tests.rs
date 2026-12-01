@@ -2368,3 +2368,47 @@ fn a_connection_for_a_listener_that_stopped_is_closed() {
     tcp_events(&stack, &[(listening, EV_ACCEPTED, 500, &bytes)]);
     assert_eq!(stack.told(), Some(close_message(new)));
 }
+
+/// A connection that came in on a listener and outlived its stack lets
+/// go of its part of the port with it: the next stack gives its numbers
+/// again, and the one that has the number now keeps its part. The first
+/// to close let go of both, and the port was free while a connection on
+/// it still lived.
+#[test]
+fn a_connection_lost_with_its_stack_does_not_take_the_ports_of_the_next() {
+    let _g = LOCK.lock();
+    let stack = stack();
+    let l = tcp_socket(&stack.link);
+    let listening = tcp_listens(&stack, &l, 7600);
+    let one = ACCEPTED_BIT | 1;
+    let accept = |l: &ServedTcpSocket| {
+        let (s, _) = async_std::task::block_on(Socket::accept(l)).unwrap();
+        s.downcast_arc::<ServedTcpSocket>().ok().unwrap()
+    };
+    let bytes = accepted_bytes(one, HOST, 40001);
+    tcp_events(&stack, &[(listening, EV_ACCEPTED, 500, &bytes)]);
+    let first = accept(&l);
+    let Stack { link, end } = stack;
+    drop(end);
+    link.pump();
+    assert!(link.is_down());
+    let next = stack_of(&link);
+    while next.told().is_some() {}
+    let bytes = accepted_bytes(one, HOST, 40002);
+    tcp_events(&next, &[(listening, EV_ACCEPTED, 500, &bytes)]);
+    let second = accept(&l);
+    drop(first);
+    drop(l);
+    // The second still has the port.
+    let other = tcp_socket(&link);
+    assert_eq!(Socket::bind(&other, any(7600)), Err(LxError::EADDRINUSE));
+    drop(second);
+    a_minute_passes(&link, 7600);
+    assert_eq!(Socket::bind(&other, any(7600)), Ok(0));
+}
+
+/// Forget what TIME_WAIT keeps of `port`.
+fn a_minute_passes(link: &StackLink, port: u16) {
+    let then = kernel_hal::timer::timer_now() + core::time::Duration::from_secs(3600);
+    link.table.lock().stream_ports.sweep(port, then);
+}

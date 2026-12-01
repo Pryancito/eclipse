@@ -335,6 +335,18 @@ impl Stream {
         self.sync(&inner, Event::READABLE | Event::WRITABLE | Event::ERROR);
     }
 
+    /// The stack that numbered this connection is gone, and the next may
+    /// give its number to another: what it has of its port here is no
+    /// longer under that number. The port it held, if it held one, for
+    /// the caller to free.
+    pub(super) fn let_go_of_port(&self) -> Option<u16> {
+        let mut inner = self.inner.lock();
+        if !core::mem::take(&mut inner.holds_port) {
+            return None;
+        }
+        inner.port
+    }
+
     /// The `CONNECT` to tell a stack that starts to serve, for a
     /// connection the last one died while making ([`lose`](Self::lose)).
     pub(super) fn redial_now(&self) -> Option<Vec<u8>> {

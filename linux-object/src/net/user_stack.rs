@@ -2457,13 +2457,28 @@ impl StackLink {
         }
         self.forget_cards();
         warn!("user stack: the process is gone");
-        let streams: Vec<Arc<tcp::Stream>> = {
+        let (streams, numbered) = {
             let mut table = self.table.lock();
-            let streams = table.streams.values().filter_map(Weak::upgrade).collect();
+            let streams: Vec<Arc<tcp::Stream>> =
+                table.streams.values().filter_map(Weak::upgrade).collect();
+            let numbered: Vec<(u64, Arc<tcp::Stream>)> = table
+                .streams
+                .iter()
+                .filter(|(sock, _)| *sock & ACCEPTED_BIT != 0)
+                .filter_map(|(sock, stream)| Some((*sock, stream.upgrade()?)))
+                .collect();
             // The numbers the process gave out are the next one's to give.
             table.streams.retain(|sock, _| sock & ACCEPTED_BIT == 0);
-            streams
+            (streams, numbered)
         };
+        // And so is what a connection it numbered had of its listener's
+        // port: the next stack's connection of the same number has its
+        // own, which the first of the two to close took with it.
+        for (sock, stream) in numbered {
+            if let Some(port) = stream.let_go_of_port() {
+                self.table.lock().stream_ports.free(port, sock);
+            }
+        }
         for stream in streams {
             stream.lose();
         }
