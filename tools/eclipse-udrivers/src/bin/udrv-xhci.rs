@@ -336,10 +336,22 @@ fn serve_disk(
         }
     };
     let window = dma.window.expect("asked for above");
+    // The window's memory back to the kernel: the controller's pin on it
+    // and this process's mapping. Only once nothing can be moving data in
+    // or out of it: every transfer of the disk ended or stopped
+    // (`Xhci::disk_io` returns with none on its rings).
+    let (ptr, len, pmt) = (dma.ptr as usize, dma.len, dma.pmt);
+    let release = move || {
+        if let Err(e) = Dma::release(ptr as *mut u8, len, pmt) {
+            println!("{NAME}: a disk's window: {e}");
+        }
+    };
     let (fifo, kernels) = match Fifo::<Msg>::create(blk::FIFO_DEPTH) {
         Ok(f) => f,
         Err(e) => {
             println!("{NAME}: disk on port {port}: fifo_create: {e}");
+            zx::close(window);
+            release();
             return;
         }
     };
@@ -360,6 +372,7 @@ fn serve_disk(
         )
     } {
         println!("{NAME}: disk on port {port}: block_serve: {e}");
+        release();
         return;
     }
     let place = format!("xhci@{}-{port}.{iface}", shared.index);
@@ -374,8 +387,6 @@ fn serve_disk(
         ],
     );
     println!("{NAME}: {place} \"{name}\" is a disk of {sectors} sectors");
-    // The window is mapped for good (`Dma` unmaps nothing): the kernel may
-    // still use it after the disk goes.
     let daddr = dma.daddr;
     std::thread::spawn(move || {
         let mut disk = UsbDisk {
@@ -387,8 +398,11 @@ fn serve_disk(
         let why = serve_until_gone(&mut disk, &fifo);
         println!("{NAME}: {place}: stopped serving: {why}");
         // The FIFO goes with this thread: the kernel waits for a driver of
-        // this disk again, and drops it when none comes.
+        // this disk again, and drops it when none comes. The window it
+        // holds keeps its pages for as long as it does; the controller's
+        // pin and this mapping go, or every plug of a disk kept 1 MiB.
         drop(fifo);
+        release();
     });
 }
 

@@ -318,8 +318,7 @@ fn fake(dma_len: usize) -> Fake {
     let mut mem = Mem {
         ptr,
         daddr: ptr as u64,
-        len: dma_len,
-        next: 0,
+        arena: Arena::new(dma_len),
     };
     let dcbaa = mem.take(8 * (MAX_SLOTS as usize + 1), 64).unwrap().0;
     let cmd = Ring::new(&mut mem, RING_LEN).unwrap();
@@ -392,6 +391,12 @@ impl Fake {
         let buf = self.x.mem.take(4096, 4096).unwrap();
         let input_ctx = self.x.mem.take(33 * 32, 64).unwrap();
         let out_ctx = self.x.mem.take(32 * 32, 64).unwrap();
+        let dma = vec![
+            (ep0.daddr, RING_LEN * 16),
+            (buf.1, 4096),
+            (input_ctx.1, 33 * 32),
+            (out_ctx.1, 32 * 32),
+        ];
         // SAFETY: entry `slot` of the DCBAA.
         unsafe { self.x.dcbaa.add(slot as usize).write(out_ctx.1) };
         self.x.devices.push(Device {
@@ -408,6 +413,7 @@ impl Fake {
             out_ctx,
             speed: SPEED_FULL,
             mps0: 64,
+            dma,
         });
     }
 
@@ -478,4 +484,114 @@ fn a_device_that_went_and_came_back_is_driven_again() {
     // Only another change (a reset's, an enable's) on a driven port.
     assert_eq!(port_action(true, true, false), Nothing);
     assert_eq!(port_action(false, false, true), Nothing);
+}
+
+#[test]
+fn memory_given_back_is_handed_out_again() {
+    let mut a = Arena::new(64 * 1024);
+    let ring = a.take(512, 64).unwrap();
+    let page = a.take(4096, 4096).unwrap();
+    assert_eq!(page % 4096, 0);
+    let used = a.used();
+    a.give(ring, 512);
+    a.give(page, 4096);
+    assert_eq!(a.used(), 0, "the padding before the page went back too");
+    assert_eq!(
+        a,
+        Arena::new(64 * 1024),
+        "all of it one untouched block again"
+    );
+    // The same pieces again land where they were.
+    assert_eq!(a.take(512, 64), Some(ring));
+    assert_eq!(a.take(4096, 4096), Some(page));
+    assert_eq!(a.used(), used);
+}
+
+#[test]
+fn a_piece_given_back_in_the_middle_is_the_best_fit() {
+    let mut a = Arena::new(64 * 1024);
+    let first = a.take(64, 64).unwrap();
+    let mid = a.take(512, 64).unwrap();
+    let last = a.take(64, 64).unwrap();
+    a.give(mid, 512);
+    // A small piece takes the start of the hole; the rest stays free.
+    assert_eq!(a.take(64, 64), Some(mid));
+    assert_eq!(a.take(448, 64), Some(mid + 64));
+    assert!(a.take(64, 64).unwrap() > last);
+    assert!(first < mid);
+}
+
+#[test]
+fn nothing_handed_out_crosses_a_page() {
+    let mut a = Arena::new(64 * 1024);
+    a.take(4000, 64).unwrap();
+    let ctx = a.take(33 * 64, 64).unwrap();
+    assert_eq!(ctx / 4096, (ctx + 33 * 64 - 1) / 4096);
+    assert_eq!(a.take(64 * 1024, 64), None, "no room");
+}
+
+#[test]
+fn plugging_a_device_in_and_out_forever_fits() {
+    // 64 KiB of controller memory, and a thousand plugs of a device that
+    // takes 6 KiB: each one's memory goes back with its slot.
+    let mut f = fake(64 * 1024);
+    let base = f.x.mem.arena.used();
+    for _ in 0..1000 {
+        f.device(4);
+        let d = f.x.device(4).unwrap();
+        let ring = f.x.ring_for(d).unwrap();
+        assert!(ring.daddr != 0);
+        for _ in 0..IN_FLIGHT {
+            f.x.take_for(d, 64, 64).unwrap();
+        }
+        let at = f.next_command();
+        f.answer(at, CC_SUCCESS, 4);
+        f.x.forget(4);
+    }
+    assert_eq!(f.x.mem.arena.used(), base);
+}
+
+#[test]
+fn a_slot_not_disabled_keeps_its_memory() {
+    let mut f = fake(64 * 1024);
+    let base = f.x.mem.arena.used();
+    f.device(4);
+    let at = f.next_command();
+    f.answer(at, 11, 4);
+    f.x.forget(4);
+    assert!(
+        f.x.mem.arena.used() > base,
+        "the controller may still use it"
+    );
+}
+
+#[test]
+fn what_a_slot_said_before_it_went_is_no_news_of_the_next() {
+    let mut f = fake(64 * 1024);
+    f.device(4);
+    f.x.stash.push_back([
+        0,
+        0,
+        CC_SUCCESS << 24,
+        EV_TRANSFER << 10 | 4 << 24 | 3 << 16,
+    ]);
+    f.x.stash.push_back([
+        0,
+        0,
+        CC_SUCCESS << 24,
+        EV_TRANSFER << 10 | 5 << 24 | 3 << 16,
+    ]);
+    let at = f.next_command();
+    f.answer(at, CC_SUCCESS, 4);
+    f.x.forget(4);
+    assert_eq!(f.x.stash.len(), 1);
+    assert_eq!(f.x.stash[0][3] >> 24, 5);
+}
+
+#[test]
+fn a_boot_report_takes_a_small_buffer() {
+    assert_eq!(report_buffer(8, true), 8);
+    assert_eq!(report_buffer(1024, true), 64);
+    assert_eq!(report_buffer(1024, false), 1024);
+    assert_eq!(report_buffer(0, false), 1);
 }

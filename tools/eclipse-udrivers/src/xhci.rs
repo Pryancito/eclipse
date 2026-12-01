@@ -244,28 +244,120 @@ impl Regs {
     }
 }
 
-/// DMA memory handed out from one block, for the life of the process.
+const PAGE: usize = 4096;
+
+/// Where `len` bytes aligned to `align` go at or after offset `at`: inside
+/// one page when they fit one, as the spec wants of contexts (xHCI 1.2
+/// table 6-1) and keeps rings inside their 64 KiB.
+fn place(at: usize, len: usize, align: usize) -> usize {
+    let a = at.next_multiple_of(align);
+    if len <= PAGE && a / PAGE != (a + len - 1) / PAGE {
+        a.next_multiple_of(PAGE)
+    } else {
+        a
+    }
+}
+
+/// The offsets of a block of DMA memory handed out and given back: what was
+/// given back is handed out again before the block's untouched end is, the
+/// best fit first, and pieces given back next to one another are one. A
+/// device plugged in and out takes and gives back the same pieces, so that
+/// any number of plugs fits in the block.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Arena {
+    len: usize,
+    /// Where the part never handed out starts.
+    next: usize,
+    /// What was given back, by offset: (offset, length), none touching.
+    free: Vec<(usize, usize)>,
+}
+
+impl Arena {
+    pub fn new(len: usize) -> Arena {
+        Arena {
+            len,
+            ..Arena::default()
+        }
+    }
+
+    /// The offset of `len` bytes aligned to `align`, or `None` when there
+    /// is no room.
+    pub fn take(&mut self, len: usize, align: usize) -> Option<usize> {
+        let mut best: Option<(usize, usize, usize)> = None;
+        for (i, &(off, n)) in self.free.iter().enumerate() {
+            let at = place(off, len, align);
+            if at + len <= off + n && best.is_none_or(|(_, _, spare)| n - len < spare) {
+                best = Some((i, at, n - len));
+            }
+        }
+        if let Some((i, at, _)) = best {
+            let (off, n) = self.free.remove(i);
+            self.give(off, at - off);
+            self.give(at + len, off + n - at - len);
+            return Some(at);
+        }
+        let at = place(self.next, len, align);
+        if at + len > self.len {
+            return None;
+        }
+        let (before, padding) = (self.next, at - self.next);
+        self.next = at + len;
+        self.give(before, padding);
+        Some(at)
+    }
+
+    /// `len` bytes at `off`, handed out by [`Arena::take`], back.
+    pub fn give(&mut self, off: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let i = self.free.partition_point(|&(o, _)| o < off);
+        self.free.insert(i, (off, len));
+        if i + 1 < self.free.len() && off + len == self.free[i + 1].0 {
+            self.free[i].1 += self.free.remove(i + 1).1;
+        }
+        if i > 0 && self.free[i - 1].0 + self.free[i - 1].1 == off {
+            self.free[i - 1].1 += self.free.remove(i).1;
+        }
+        // What ends where the untouched part starts is part of it again.
+        if let Some(&(o, n)) = self.free.last() {
+            if o + n == self.next {
+                self.next = o;
+                self.free.pop();
+            }
+        }
+    }
+
+    /// How many bytes are handed out.
+    pub fn used(&self) -> usize {
+        self.next - self.free.iter().map(|&(_, n)| n).sum::<usize>()
+    }
+}
+
+/// DMA memory handed out from one block, which the process has for good:
+/// what a device had goes back when its slot is disabled.
 struct Mem {
     ptr: *mut u8,
     daddr: u64,
-    len: usize,
-    next: usize,
+    arena: Arena,
 }
 
 impl Mem {
-    /// `len` zeroed bytes aligned to `align` (which also keeps them inside
-    /// one page when they fit one, as the spec wants of rings and contexts).
+    /// `len` zeroed bytes aligned to `align`, inside one page when they fit
+    /// one.
     fn take(&mut self, len: usize, align: usize) -> Result<(*mut u8, u64), String> {
-        let at = self.next.next_multiple_of(align);
-        if at + len > self.len {
-            return Err("out of DMA memory".into());
-        }
-        self.next = at + len;
+        let at = self.arena.take(len, align).ok_or("out of DMA memory")?;
         // SAFETY: inside the block, which is this process's for good.
         let p = unsafe { self.ptr.add(at) };
-        // SAFETY: as above; nothing has these bytes yet.
+        // SAFETY: as above; nothing has these bytes now.
         unsafe { p.write_bytes(0, len) };
         Ok((p, self.daddr + at as u64))
+    }
+
+    /// `len` bytes at `daddr`, which [`Mem::take`] handed out and the
+    /// controller no longer reaches for, back.
+    fn give(&mut self, daddr: u64, len: usize) {
+        self.arena.give((daddr - self.daddr) as usize, len);
     }
 }
 
@@ -336,12 +428,16 @@ struct Ring {
 
 impl Ring {
     fn new(mem: &mut Mem, len: usize) -> Result<Ring, String> {
-        let (p, daddr) = mem.take(len * 16, 64)?;
-        Ok(Ring {
+        mem.take(len * 16, 64).map(|p| Ring::at(p, len))
+    }
+
+    /// A ring of `len` TRBs in memory already taken.
+    fn at((p, daddr): (*mut u8, u64), len: usize) -> Ring {
+        Ring {
             ptr: p.cast(),
             daddr,
             at: Producer::new(len),
-        })
+        }
     }
 
     fn write(&self, i: usize, t: Trb) {
@@ -451,6 +547,18 @@ fn first_ep0_packet(speed: u32) -> u32 {
         SPEED_LOW => 8,
         SPEED_FULL | SPEED_HIGH => 64,
         _ => 512,
+    }
+}
+
+/// The bytes of each buffer queued on a HID's interrupt IN endpoint whose
+/// packets are `mps` bytes at most: a boot protocol report is 8 bytes (a
+/// keyboard's) or fewer, so a high-speed endpoint's 1024 need not be kept
+/// [`IN_FLIGHT`] times over for it.
+pub fn report_buffer(mps: usize, boot_protocol: bool) -> usize {
+    if boot_protocol {
+        mps.clamp(1, 64)
+    } else {
+        mps.max(1)
     }
 }
 
@@ -789,6 +897,9 @@ struct Device {
     out_ctx: (*mut u8, u64),
     speed: u32,
     mps0: u32,
+    /// The DMA memory it has (its endpoints', its buffers'), as device
+    /// address and length: given back once its slot is disabled.
+    dma: Vec<(u64, usize)>,
 }
 
 /// What [`Xhci::service`] found: reports, by the index of their HID, and
@@ -1011,8 +1122,7 @@ impl Xhci {
         let mut mem = Mem {
             ptr: dma.ptr,
             daddr: dma.daddr,
-            len: dma.len,
-            next: 0,
+            arena: Arena::new(dma.len),
         };
         regs.w32(op + CONFIG, slots);
         let (dcbaa, dcbaa_daddr) = mem.take(8 * (MAX_SLOTS as usize + 1), 64)?;
@@ -1362,6 +1472,19 @@ impl Xhci {
             .map(|(_, ep)| ep)
     }
 
+    /// DMA memory for device `dev`, given back with its slot.
+    fn take_for(&mut self, dev: usize, len: usize, align: usize) -> Result<(*mut u8, u64), String> {
+        let p = self.mem.take(len, align)?;
+        self.devices[dev].dma.push((p.1, len));
+        Ok(p)
+    }
+
+    /// A transfer ring for device `dev`, given back with its slot.
+    fn ring_for(&mut self, dev: usize) -> Result<Ring, String> {
+        self.take_for(dev, RING_LEN * 16, 64)
+            .map(|p| Ring::at(p, RING_LEN))
+    }
+
     /// Context `i` (0 the input control context) of an input context.
     fn input(&self, dev: usize, i: usize) -> *mut u32 {
         // SAFETY: the input context holds 33 contexts.
@@ -1415,10 +1538,32 @@ impl Xhci {
     ) -> Result<Vec<usize>, String> {
         let slot = self.command_ok("enable slot", [0, 0, 0, TRB_ENABLE_SLOT << 10])?;
 
-        let ep0 = Ring::new(&mut self.mem, RING_LEN)?;
-        let buf = self.mem.take(4096, 4096)?;
-        let input_ctx = self.mem.take(33 * self.ctx, 64)?;
-        let out_ctx = self.mem.take(32 * self.ctx, 64)?;
+        let mut dma = Vec::new();
+        let mut got = Vec::new();
+        for (len, align) in [
+            (RING_LEN * 16, 64),
+            (PAGE, PAGE),
+            (33 * self.ctx, 64),
+            (32 * self.ctx, 64),
+        ] {
+            match self.mem.take(len, align) {
+                Ok(p) => {
+                    dma.push((p.1, len));
+                    got.push(p);
+                }
+                Err(e) => {
+                    for (daddr, len) in dma {
+                        self.mem.give(daddr, len);
+                    }
+                    let _ = self.command(
+                        "disable slot",
+                        [0, 0, 0, TRB_DISABLE_SLOT << 10 | (slot as u32) << 24],
+                    );
+                    return Err(format!("{path}: {e}"));
+                }
+            }
+        }
+        let (ep0, buf, input_ctx, out_ctx) = (Ring::at(got[0], RING_LEN), got[1], got[2], got[3]);
         let mps0 = first_ep0_packet(speed);
         self.devices.push(Device {
             port,
@@ -1434,6 +1579,7 @@ impl Xhci {
             out_ctx,
             speed,
             mps0,
+            dma,
         });
         let dev = self.devices.len() - 1;
         match self.enumerate(dev) {
@@ -1547,6 +1693,9 @@ impl Xhci {
                 length: 0,
             };
             let boot = f.subclass == 1;
+            // Whether it was put in the boot protocol, whose reports are
+            // a few bytes whatever its endpoint's packets could be.
+            let mut boot_protocol = true;
             let role = if boot && f.protocol == 1 {
                 self.control(dev, class(HID_SET_PROTOCOL, 0), &[])?;
                 Role::Keyboard(Keyboard::default())
@@ -1565,7 +1714,10 @@ impl Xhci {
                     .ok()
                     .and_then(|d| usbhid::parse_pointer(&d));
                 match parsed {
-                    Some(p) => Role::Pointer(p),
+                    Some(p) => {
+                        boot_protocol = false;
+                        Role::Pointer(p)
+                    }
                     None if boot && f.protocol == 2 => {
                         self.control(dev, class(HID_SET_PROTOCOL, 0), &[])?;
                         Role::Pointer(usbhid::boot_mouse())
@@ -1576,7 +1728,7 @@ impl Xhci {
             // Reports only when something changes; a device that will not
             // is driven all the same.
             let _ = self.control(dev, class(HID_SET_IDLE, 0), &[]);
-            roles.push((*f, role));
+            roles.push((*f, role, boot_protocol));
         }
         if roles.is_empty() && disk.is_none() {
             return Err(format!(
@@ -1589,10 +1741,10 @@ impl Xhci {
         let mut add = 1u32;
         let mut last = 1u8;
         let mut eps = Vec::new();
-        for (f, _) in &roles {
+        for (f, _, boot_protocol) in &roles {
             let (addr, mps, b_interval) = f.endpoint;
             let dci = (addr & 0xf) * 2 + 1;
-            let ring = Ring::new(&mut self.mem, RING_LEN)?;
+            let ring = self.ring_for(dev)?;
             let deq = ring.dequeue();
             let c = self.input(dev, dci as usize + 1);
             let mps = mps.max(1) as u32;
@@ -1603,14 +1755,14 @@ impl Xhci {
             self.set(c, 4, mps | mps << 16);
             add |= 1 << dci;
             last = last.max(dci);
-            eps.push((dci, ring, mps as usize));
+            eps.push((dci, ring, report_buffer(mps as usize, *boot_protocol)));
         }
         // A disk's two bulk endpoints.
         let mut bulk = Vec::new();
         if let Some(f) = disk {
             for ((addr, mps), kind) in [(f.bulk_in, 6u32), (f.bulk_out, 2u32)] {
                 let dci = (addr & 0xf) * 2 + (addr >> 7);
-                let ring = Ring::new(&mut self.mem, RING_LEN)?;
+                let ring = self.ring_for(dev)?;
                 let deq = ring.dequeue();
                 let c = self.input(dev, dci as usize + 1);
                 self.set(c, 1, 3 << 1 | kind << 3 | (mps.max(8) as u32) << 16);
@@ -1638,7 +1790,7 @@ impl Xhci {
         )?;
 
         let mut added = Vec::new();
-        for ((f, role), (dci, ring, mps)) in roles.into_iter().zip(eps) {
+        for ((f, role, _), (dci, ring, mps)) in roles.into_iter().zip(eps) {
             let mut ep = InEndpoint {
                 dci,
                 ring,
@@ -1647,7 +1799,7 @@ impl Xhci {
                 stalled: false,
             };
             for _ in 0..IN_FLIGHT {
-                let buf = self.mem.take(mps, 64)?;
+                let buf = self.take_for(dev, mps, 64)?;
                 queue_in(&mut ep, buf.0, buf.1);
             }
             self.ring_doorbell(slot, dci);
@@ -1668,8 +1820,8 @@ impl Xhci {
             let (Some(bulk_in), Some(bulk_out)) = (bulk.next(), bulk.next()) else {
                 return Err("a disk without its two endpoints".into());
             };
-            let cbw = self.mem.take(64, 64)?;
-            let csw = self.mem.take(64, 64)?;
+            let cbw = self.take_for(dev, 64, 64)?;
+            let csw = self.take_for(dev, 64, 64)?;
             self.disks.push(Some(Disk {
                 port,
                 path: path.clone(),
@@ -2147,6 +2299,16 @@ impl Xhci {
         if disabled {
             // SAFETY: entry `slot` of the DCBAA.
             unsafe { self.dcbaa.add(slot as usize).write_volatile(0) };
+            // The controller has let go of the slot's rings and contexts
+            // (xHCI 1.2 §4.6.4): they go back, for the next device. What it
+            // said of them before is no news of the next one.
+            if let Some(d) = self.device(slot) {
+                for (daddr, len) in std::mem::take(&mut self.devices[d].dma) {
+                    self.mem.give(daddr, len);
+                }
+            }
+            self.stash
+                .retain(|e| !(trb_type(e) == EV_TRANSFER && (e[3] >> 24) as u8 == slot));
         } else {
             // The controller may still hold the slot, and its contexts
             // with it: they stay where they are, as does what they name.
@@ -2267,7 +2429,7 @@ impl Xhci {
         // says how long its translator thinks.
         self.clear_input(dev);
         let dci = (addr & 0xf) * 2 + 1;
-        let ring = Ring::new(&mut self.mem, RING_LEN)?;
+        let ring = self.ring_for(dev)?;
         let deq = ring.dequeue();
         let c = self.input(dev, dci as usize + 1);
         let mps = mps.max(1) as u32;
@@ -2308,7 +2470,7 @@ impl Xhci {
             stalled: false,
         };
         for _ in 0..2 {
-            let buf = self.mem.take(mps as usize, 64)?;
+            let buf = self.take_for(dev, mps as usize, 64)?;
             queue_in(&mut ep, buf.0, buf.1);
         }
         self.ring_doorbell(slot, dci);
