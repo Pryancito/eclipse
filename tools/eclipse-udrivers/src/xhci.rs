@@ -42,8 +42,13 @@ const EVENT_LEN: usize = 128;
 const IN_FLIGHT: usize = 8;
 /// Slots asked for: more devices than a machine has on its root ports.
 const MAX_SLOTS: u32 = 32;
-/// How long a command or a control transfer may take.
+/// How long a control transfer may take.
 const DEADLINE_NS: u64 = 1_000_000_000;
+/// How long a command may take before it is aborted, and how long the
+/// abort may take: Linux's `XHCI_CMD_DEFAULT_TIMEOUT`. A controller busy
+/// with a hub's worth of devices answers an Address Device or a Configure
+/// Endpoint in more than a second now and then.
+const COMMAND_DEADLINE_NS: u64 = 5_000_000_000;
 
 // Capability registers.
 const CAPLENGTH: usize = 0x00;
@@ -56,6 +61,9 @@ const RTSOFF: usize = 0x18;
 const USBCMD: usize = 0x00;
 const USBSTS: usize = 0x04;
 const CRCR: usize = 0x18;
+/// CRCR's Command Abort and Command Ring Running.
+const CRCR_CA: u64 = 1 << 2;
+const CRCR_CRR: u32 = 1 << 3;
 const DCBAAP: usize = 0x30;
 const CONFIG: usize = 0x38;
 const PORTSC: usize = 0x400;
@@ -102,6 +110,7 @@ const TRB_RESET_EP: u32 = 14;
 const TRB_STOP_EP: u32 = 15;
 const TRB_SET_TR_DEQUEUE: u32 = 16;
 const TRB_NOOP: u32 = 8;
+const TRB_CMD_NOOP: u32 = 23;
 const EV_TRANSFER: u32 = 32;
 const EV_COMMAND: u32 = 33;
 const EV_PORT: u32 = 34;
@@ -116,6 +125,7 @@ const TRB_DIR_IN: u32 = 1 << 16;
 const CC_SUCCESS: u32 = 1;
 const CC_STALL: u32 = 6;
 const CC_SHORT: u32 = 13;
+const CC_CMD_RING_STOPPED: u32 = 24;
 
 /// Whether a transfer event's completion code leaves its endpoint Halted,
 /// so that it runs again only after Reset Endpoint and Set TR Dequeue
@@ -1148,14 +1158,62 @@ impl Xhci {
         }
     }
 
-    /// Run a command: its completion code and the slot it names.
+    /// Run a command: its completion code and the slot it names. One that
+    /// does not answer in time is aborted, so that the controller is not
+    /// still running it when what it names is taken back.
     fn command(&mut self, what: &str, t: Trb) -> Result<(u32, u8), String> {
         let at = self.cmd.push(t);
         self.ring_doorbell(0, 0);
-        let ev = self.wait_event(what, |e| {
-            trb_type(e) == EV_COMMAND && (e[0] as u64 | (e[1] as u64) << 32) == at
-        })?;
-        Ok((ev[2] >> 24, (ev[3] >> 24) as u8))
+        // A Command Ring Stopped event names the TRB the ring stopped at,
+        // which can be this one: it is no answer to it.
+        let answer = self.wait_event_for(what, COMMAND_DEADLINE_NS, |e| {
+            trb_type(e) == EV_COMMAND
+                && (e[0] as u64 | (e[1] as u64) << 32) == at
+                && e[2] >> 24 != CC_CMD_RING_STOPPED
+        });
+        match answer {
+            Ok(ev) => Ok((ev[2] >> 24, (ev[3] >> 24) as u8)),
+            Err(e) => {
+                self.abort_command(at);
+                Err(e)
+            }
+        }
+    }
+
+    /// Abort the command at `at`, which never answered (xHCI 1.2
+    /// §4.6.1.2), as Linux's `xhci_abort_cmd_ring`: CRCR.CA, written with
+    /// all 64 bits pointing past the command (were the ring to stop before
+    /// the high half is written, a pointer of 0 there would be taken; were
+    /// it not 64-byte aligned, the controller would drop its low bits and
+    /// run earlier commands again), then
+    /// wait for Command Ring Stopped. The command itself becomes a no-op,
+    /// in case the ring starts again at it with the next doorbell.
+    fn abort_command(&mut self, at: u64) {
+        let i = ((at - self.cmd.daddr) / 16) as usize;
+        // SAFETY: entry `i` of the command ring, where the command went.
+        let w3 = unsafe { ptr::read_volatile(self.cmd.ptr.add(i).cast::<u32>().add(3)) };
+        self.cmd
+            .write(i, [0, 0, 0, TRB_CMD_NOOP << 10 | (w3 & TRB_CYCLE)]);
+        // CRCR takes a pointer of 64 bytes' alignment: no-ops up to one, so
+        // that the pointer is exactly where the next command goes, whether
+        // the controller takes it or runs on through them.
+        while !self.cmd.at.enq.is_multiple_of(4) {
+            self.cmd.push([0, 0, 0, TRB_CMD_NOOP << 10]);
+        }
+        self.regs.w64(self.op + CRCR, self.cmd.dequeue() | CRCR_CA);
+        let start = now_ns();
+        while self.regs.r32(self.op + CRCR) & CRCR_CRR != 0 {
+            if now_ns() - start > COMMAND_DEADLINE_NS {
+                println!("udrv-xhci: the controller never stopped its command ring");
+                return;
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        // Its Command Ring Stopped event, so that it is not taken for the
+        // answer to a later command; a ring that was not running has none.
+        let _ = self.wait_event_for("a command abort", 100_000_000, |e| {
+            trb_type(e) == EV_COMMAND && e[2] >> 24 == CC_CMD_RING_STOPPED
+        });
     }
 
     fn command_ok(&mut self, what: &str, t: Trb) -> Result<u8, String> {
@@ -2030,12 +2088,21 @@ impl Xhci {
         for child in children {
             gone.extend(self.forget(child));
         }
-        let _ = self.command(
-            "disable slot",
-            [0, 0, 0, TRB_DISABLE_SLOT << 10 | (slot as u32) << 24],
+        let disabled = matches!(
+            self.command(
+                "disable slot",
+                [0, 0, 0, TRB_DISABLE_SLOT << 10 | (slot as u32) << 24],
+            ),
+            Ok((CC_SUCCESS, _))
         );
-        // SAFETY: entry `slot` of the DCBAA.
-        unsafe { self.dcbaa.add(slot as usize).write_volatile(0) };
+        if disabled {
+            // SAFETY: entry `slot` of the DCBAA.
+            unsafe { self.dcbaa.add(slot as usize).write_volatile(0) };
+        } else {
+            // The controller may still hold the slot, and its contexts
+            // with it: they stay where they are, as does what they name.
+            println!("udrv-xhci: slot {slot} was not disabled: its memory is left to it");
+        }
         self.devices.retain(|d| d.slot != slot);
         for d in self.disks.iter_mut() {
             if d.as_ref().is_some_and(|d| d.slot == slot) {
