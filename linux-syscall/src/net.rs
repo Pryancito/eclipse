@@ -1545,11 +1545,10 @@ impl Syscall<'_> {
             file_like.set_flags(old_flags | OpenFlags::NON_BLOCK)?;
         }
         let socket = file_like.as_socket()?;
-        let (result, endpoint) = if (flags & MSG_PEEK) != 0 {
-            socket.peek(data.buf()).await
-        } else {
-            socket.read(data.buf()).await
-        };
+        // The descriptors come with the bytes, from the same lock hold of
+        // the socket: taken afterwards, a second reader could get between
+        // the two and take or drop them.
+        let (result, endpoint, fds) = socket.recv_msg(data.buf(), (flags & MSG_PEEK) != 0).await;
         if force_nonblock {
             let _ = file_like.set_flags(old_flags);
         }
@@ -1577,7 +1576,7 @@ impl Syscall<'_> {
             // (`scm_recv` with no control buffer, `scm_detach_fds` with too
             // small a one). Left on the socket they came out with the next
             // read's, beside the wrong message, and stayed open meanwhile.
-            let mut fds = socket.recv_fds().into_iter();
+            let mut fds = fds.into_iter();
             if !hdr.msg_control.is_null() && hdr.msg_controllen >= cmsg.hdr_len {
                 // Credentials, when wanted, are reserved out of the control
                 // buffer BEFORE the descriptors are counted: they are the

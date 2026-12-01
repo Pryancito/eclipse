@@ -1784,11 +1784,22 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
     async fn wait_send_room(&self, _need: usize) -> Option<LxResult<()>> {
         None
     }
-    /// Take every file descriptor the peer attached via `SCM_RIGHTS` to the
-    /// bytes read so far. What the caller does not install it drops, as
-    /// `scm_detach_fds` does, with `MSG_CTRUNC`.
-    fn recv_fds(&self) -> alloc::vec::Vec<Arc<dyn FileLike>> {
-        alloc::vec::Vec::new()
+    /// `recvmsg`: read (or, with `peek`, peek) into `data`, and take the
+    /// file descriptors the peer attached via `SCM_RIGHTS` to what was
+    /// read, detached with the bytes so that no other read can take them.
+    /// What the caller does not install it drops, as `scm_detach_fds`
+    /// does, with `MSG_CTRUNC`.
+    async fn recv_msg(
+        &self,
+        data: &mut [u8],
+        peek: bool,
+    ) -> (SysResult, Endpoint, alloc::vec::Vec<Arc<dyn FileLike>>) {
+        let (read, from) = if peek {
+            self.peek(data).await
+        } else {
+            self.read(data).await
+        };
+        (read, from, alloc::vec::Vec::new())
     }
     /// Set a socket option.
     ///

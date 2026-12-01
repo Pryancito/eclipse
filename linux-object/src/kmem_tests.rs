@@ -356,11 +356,11 @@ mod queues {
             assert_eq!(acct.inflight(), 3);
             let before = charged(acct);
             let mut byte = [0u8; 1];
-            let (r, _) = async_std::task::block_on(Socket::read(&*b, &mut byte));
+            let (r, _, got) = async_std::task::block_on(Socket::recv_msg(&*b, &mut byte, false));
             assert_eq!(r, Ok(1));
             // Out of the queue together: what the receiver does not
             // install it drops, as `scm_detach_fds` does.
-            assert_eq!(Socket::recv_fds(&*b).len(), 3);
+            assert_eq!(got.len(), 3);
             assert_eq!(acct.inflight(), 0, "received, none in flight");
             assert_eq!(
                 charged(acct),
@@ -368,6 +368,29 @@ mod queues {
             );
             drop((a, b));
             assert_eq!((acct.inflight(), charged(acct)), (0, 0));
+        });
+    }
+
+    /// A plain `read` of the message they came with closes them and gives
+    /// them back to their sender at once. They used to stay queued, open and
+    /// charged, until the next read -- for good when it was the last
+    /// message, short of closing the socket.
+    #[test]
+    fn passed_descriptors_a_plain_read_reaches_go_back_at_once() {
+        as_a_process_limited_to(45_210, 0, |acct| {
+            let a = UnixSocketState::new();
+            let b = UnixSocketState::new();
+            UnixSocketState::connect_pair(&a, &b);
+            let passed: Arc<dyn crate::fs::FileLike> = UnixSocketState::new();
+            let mut fds = alloc::vec![passed.clone()];
+            assert_eq!(Socket::send_msg(&*a, b"x", None, &mut fds), Ok(1));
+            assert_eq!(acct.inflight(), 1);
+            let mut byte = [0u8; 1];
+            let (r, _) = async_std::task::block_on(Socket::read(&*b, &mut byte));
+            assert_eq!(r, Ok(1));
+            assert_eq!(acct.inflight(), 0, "nothing in flight after the read");
+            assert_eq!(Arc::strong_count(&passed), 1, "the passed file is closed");
+            drop((a, b));
         });
     }
 
