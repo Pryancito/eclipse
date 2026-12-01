@@ -345,3 +345,44 @@ fn the_bytes_reported_are_the_ones_that_came_out() {
         "a pass that took nothing out still reported bytes"
     );
 }
+
+/// A cache nothing maps that holds no page, or whose file has no name any
+/// more, goes on the next sweep, and lets its file go with it: mapped and
+/// never touched (or cut to 0), closed and removed, a file was kept for
+/// good, one more each time. A cache with pages of a file that has a name
+/// is the page cache, and stays.
+#[test]
+fn caches_with_nothing_in_them_or_no_name_go_and_let_their_files_go() {
+    let _g = REGISTRY_TEST_LOCK.lock();
+    // Mapped, never touched, removed.
+    let (root, node, wrapper, _) = probe_file(b"never touched");
+    let size = wrapper.metadata().unwrap().size;
+    drop(inode_cache_vmo(&wrapper, "empty", size, 0, PAGE_SIZE, false).unwrap());
+    drop(wrapper);
+    root.unlink("f").unwrap();
+    let empty = Arc::downgrade(&node);
+    drop(node);
+    // Read, removed.
+    let (root, node, wrapper, _) = probe_file(b"read once");
+    cache_one_page(&wrapper, false, None);
+    drop(wrapper);
+    root.unlink("f").unwrap();
+    let nameless = Arc::downgrade(&node);
+    drop(node);
+    // Read, still there.
+    let (_root, _node, kept, _) = probe_file(b"a library");
+    cache_one_page(&kept, false, None);
+    let kept_key = crate::fs::file::cache_key(&kept);
+
+    // Caches made one after another, as programs start, sweep in time.
+    for _ in 0..4096 {
+        if empty.strong_count() == 0 && nameless.strong_count() == 0 {
+            break;
+        }
+        let (_root, _node, wrapper, _) = probe_file(b"x");
+        drop(inode_cache_vmo(&wrapper, "x", 1, 0, PAGE_SIZE, false).unwrap());
+    }
+    assert_eq!(empty.strong_count(), 0, "an empty cache kept its file");
+    assert_eq!(nameless.strong_count(), 0, "a removed file's cache kept it");
+    assert!(SHARED_FILE_VMOS.lock().contains_key(&kept_key));
+}

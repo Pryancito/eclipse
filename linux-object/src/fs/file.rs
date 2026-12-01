@@ -649,7 +649,11 @@ fn inode_cache_vmo(
             }
         }
     };
+    let made = loser.is_none();
     drop(loser);
+    if made {
+        page_cache_reclaim::made();
+    }
 
     grow_cache_vmo(&winner, end).then_some(winner)
 }
