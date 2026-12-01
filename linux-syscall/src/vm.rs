@@ -522,6 +522,13 @@ impl Syscall<'_> {
             // hunter::check_mprotect (Report mode by default) — it just isn't
             // enforced by capping the mapping here.
             let ceiling = MMUFlags::RXW | MMUFlags::USER;
+            // `VM_MAYWRITE` (`do_mmap`): a shared mapping of a file not open
+            // for writing can never become writable. Without this,
+            // `mmap(PROT_READ, MAP_SHARED)` of a read-only fd and then
+            // `mprotect(PROT_WRITE)` wrote straight into the file's page
+            // cache -- the one `read(2)` and every `execve` of it borrow
+            // from -- and on to disk: any user could rewrite `/usr/bin/su`.
+            let ceiling = shared_file_ceiling(ceiling, shared, file_like.flags());
             // nv-mmap.c: a mapping the RM granted read-only (an NVIDIA open's)
             // is installed read-only whatever was asked, and can never be
             // made writable, so WRITE leaves the ceiling too.
@@ -1776,6 +1783,23 @@ fn served_map(
 /// and written through the mapping, and the shared VMO's writeback carried
 /// the stores to the file; and an `O_WRONLY` descriptor mapped where Linux
 /// says `EACCES`.
+/// The ceiling of a file mapping without `WRITE` when it is shared and the
+/// file is not open for writing: Linux's `VM_MAYWRITE`, cleared in
+/// `do_mmap` for a `MAP_SHARED` mapping of a file without `FMODE_WRITE`, so
+/// `mprotect` answers `EACCES`. A private mapping keeps it: writing one
+/// copies the page, the file never sees it.
+fn shared_file_ceiling(
+    ceiling: MMUFlags,
+    shared: bool,
+    open: linux_object::fs::OpenFlags,
+) -> MMUFlags {
+    if shared && !open.writable() {
+        ceiling - MMUFlags::WRITE
+    } else {
+        ceiling
+    }
+}
+
 fn mmap_file_access(
     shared: bool,
     want_write: bool,
@@ -2414,6 +2438,12 @@ mod mmap_file_access_tests {
             );
         }
         assert_eq!(mmap_file_access(false, false, OpenFlags::RDONLY), Ok(()));
+        // `VM_MAYWRITE`: a read-only file's shared mapping can never be
+        // made writable; a private one, or a file open for writing, can.
+        let full = MMUFlags::RXW | MMUFlags::USER;
+        assert!(!shared_file_ceiling(full, true, OpenFlags::RDONLY).contains(MMUFlags::WRITE));
+        assert!(shared_file_ceiling(full, false, OpenFlags::RDONLY).contains(MMUFlags::WRITE));
+        assert!(shared_file_ceiling(full, true, OpenFlags::RDWR).contains(MMUFlags::WRITE));
         assert_eq!(
             mmap_file_access(true, true, OpenFlags::RDWR | OpenFlags::APPEND),
             Ok(())

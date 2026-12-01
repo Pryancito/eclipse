@@ -12,6 +12,16 @@ mod mq;
 
 /// `shmat(2)` attach flags (`linux/shm.h`).
 const SHM_RDONLY: usize = 0o10000;
+
+/// The most an attach may ever be `mprotect`ed to: without `WRITE` for a
+/// `SHM_RDONLY` one.
+fn shmat_ceiling(shmflg: usize) -> MMUFlags {
+    if shmflg & SHM_RDONLY != 0 {
+        MMUFlags::RXW - MMUFlags::WRITE
+    } else {
+        MMUFlags::RXW
+    }
+}
 const SHM_RND: usize = 0o20000;
 /// Replace any mapping already at `shmaddr`. Requires a non-NULL address
 /// (`do_shmat`); with NULL it is EINVAL, not a silent "anywhere" attach.
@@ -862,7 +872,10 @@ impl Syscall<'_> {
             vmo.clone(),
             0,
             vmo.len(),
-            MMUFlags::RXW,
+            // The ceiling, which `mprotect` cannot pass: a `SHM_RDONLY`
+            // attach was checked for read permission only, so it must never
+            // become writable (`do_shmat` leaves `VM_MAYWRITE` off).
+            shmat_ceiling(shmflg),
             flags,
             false,
             true,
@@ -2530,6 +2543,8 @@ mod ipc_access_tests {
     fn a_read_only_attach_asks_for_less_than_a_writable_one() {
         assert_eq!(shmat_access(0), IPC_R | IPC_W);
         assert_eq!(shmat_access(SHM_RDONLY), IPC_R);
+        assert!(!shmat_ceiling(SHM_RDONLY).contains(MMUFlags::WRITE));
+        assert!(shmat_ceiling(0).contains(MMUFlags::WRITE));
         assert_eq!(shmat_access(SHM_RDONLY | SHM_RND), IPC_R);
         assert_eq!(shmat_access(SHM_RND), IPC_R | IPC_W);
     }
