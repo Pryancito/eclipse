@@ -66,7 +66,12 @@ impl TimerInner {
             kernel_hal::timer::timer_now(),
             kernel_hal::timer::wall_clock_now(),
         );
-        self.schedule(deadline.as_nanos() as u64, generation);
+        // A relative value near `u64::MAX` ns put after `now` is past what
+        // a u64 holds: `as u64` wrapped it to a deadline already gone by,
+        // and a timer meant for the end of time fired at once. Never is
+        // the latest a u64 says.
+        let deadline_ns = u64::try_from(deadline.as_nanos()).unwrap_or(u64::MAX);
+        self.schedule(deadline_ns, generation);
     }
 
     /// Publish readiness from the expiration count, which is the only thing
@@ -405,6 +410,20 @@ mod tests {
             "remaining {} should be the decades a monotonic reading gives",
             remaining
         );
+    }
+
+    /// A relative value as long as a u64 holds is a timer for the end of
+    /// time. Put after `now`, its deadline no longer fit in a u64, wrapped
+    /// to a moment already gone by, and the timer fired at once.
+    #[test]
+    fn a_relative_value_past_the_end_of_time_does_not_fire_at_once() {
+        let fd = tfd(nonblock());
+        fd.set_time(u64::MAX, 0, false);
+        assert_eq!(fd.inner.next_deadline_ns.load(SeqCst), u64::MAX);
+        let (_, remaining) = fd.get_time();
+        const TEN_YEARS: u64 = 10 * 365 * 24 * 3600 * 1_000_000_000;
+        assert!(remaining > TEN_YEARS, "remaining {}", remaining);
+        assert_eq!(read8(&fd), Err(LxError::EAGAIN));
     }
 
     /// A wall-clock deadline already gone by fires at once, the same as a
