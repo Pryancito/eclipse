@@ -1741,7 +1741,9 @@ impl Xhci {
 
     /// A bulk transfer of `len` bytes at `daddr` on disk `k`'s IN or OUT
     /// endpoint, waited for: how many bytes it moved, or the completion
-    /// code it ended with.
+    /// code it ended with (0 when it never ended: its endpoint is then
+    /// stopped and its ring started past it, so that the transfer cannot
+    /// still move data into or out of `daddr` once that is someone else's).
     fn bulk(&mut self, k: usize, device_in: bool, daddr: u64, len: usize) -> Result<usize, u32> {
         let slot = self.disks[k].as_ref().ok_or(0u32)?.slot;
         let (dci, at) = self
@@ -1750,13 +1752,14 @@ impl Xhci {
         self.ring_doorbell(slot, dci);
         let last = at.last().map(|a| a.0);
         loop {
-            let ev = self
-                .wait_event_for("a bulk transfer", 10 * DEADLINE_NS, |e| {
-                    trb_type(e) == EV_TRANSFER
-                        && (e[3] >> 24) as u8 == slot
-                        && (e[3] >> 16 & 0x1f) as u8 == dci
-                })
-                .map_err(|_| 0u32)?;
+            let Ok(ev) = self.wait_event_for("a bulk transfer", 10 * DEADLINE_NS, |e| {
+                trb_type(e) == EV_TRANSFER
+                    && (e[3] >> 24) as u8 == slot
+                    && (e[3] >> 16 & 0x1f) as u8 == dci
+            }) else {
+                self.bulk_restart(k, device_in);
+                return Err(0);
+            };
             let ptr = ev[0] as u64 | (ev[1] as u64) << 32;
             let cc = ev[2] >> 24;
             let left = (ev[2] & 0xff_ffff) as usize;
@@ -1775,9 +1778,31 @@ impl Xhci {
 
     /// A stalled bulk endpoint of disk `k` running again.
     fn bulk_unstall(&mut self, k: usize, device_in: bool) {
-        let Some(d) = self.disks[k].as_ref() else {
+        let Some((slot, dci)) = self.bulk_restart(k, device_in) else {
             return;
         };
+        if let Some(dev) = self.device(slot) {
+            // CLEAR_FEATURE(ENDPOINT_HALT) on the device's side too.
+            let addr = (dci / 2) | if device_in { 0x80 } else { 0 };
+            let _ = self.control(
+                dev,
+                Setup {
+                    request_type: 0x02,
+                    request: 1,
+                    value: 0,
+                    index: addr as u16,
+                    length: 0,
+                },
+                &[],
+            );
+        }
+    }
+
+    /// Disk `k`'s bulk IN or OUT endpoint stopped, with nothing left on its
+    /// ring (the kernel's `reset_endpoint_and_dequeue` after a bulk
+    /// timeout): its slot and endpoint.
+    fn bulk_restart(&mut self, k: usize, device_in: bool) -> Option<(u8, u8)> {
+        let d = self.disks.get(k)?.as_ref()?;
         let (slot, ep) = (d.slot, if device_in { &d.bulk_in } else { &d.bulk_out });
         let (dci, deq) = (ep.dci, ep.ring.dequeue());
         let at = (slot as u32) << 24 | (dci as u32) << 16;
@@ -1794,21 +1819,7 @@ impl Xhci {
                 TRB_SET_TR_DEQUEUE << 10 | at,
             ],
         );
-        if let Some(dev) = self.device(slot) {
-            // CLEAR_FEATURE(ENDPOINT_HALT) on the device's side too.
-            let addr = (dci / 2) | if device_in { 0x80 } else { 0 };
-            let _ = self.control(
-                dev,
-                Setup {
-                    request_type: 0x02,
-                    request: 1,
-                    value: 0,
-                    index: addr as u16,
-                    length: 0,
-                },
-                &[],
-            );
-        }
+        Some((slot, dci))
     }
 
     /// SCSI command `cdb` on disk `k`, with `len` bytes of data at
@@ -1835,14 +1846,22 @@ impl Xhci {
                 self.disk_reset(k);
                 return Err("the disk refused a command block".into());
             }
-            Err(cc) => return Err(format!("command block: completion code {cc}")),
+            Err(cc) => {
+                // Whatever it was (a transaction error, no answer), the
+                // disk and both endpoints start again from nothing.
+                self.disk_reset(k);
+                return Err(format!("command block: completion code {cc}"));
+            }
         }
         let mut moved = 0;
         if len > 0 {
             match self.bulk(k, device_in, daddr, len) {
                 Ok(n) => moved = n,
                 Err(CC_STALL) => self.bulk_unstall(k, device_in),
-                Err(cc) => return Err(format!("data: completion code {cc}")),
+                Err(cc) => {
+                    self.disk_reset(k);
+                    return Err(format!("data: completion code {cc}"));
+                }
             }
         }
         let mut tries = 0;
