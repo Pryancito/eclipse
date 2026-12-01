@@ -92,6 +92,34 @@ pub fn window_for(windows: &[Ecam], segment: u16, bus: u8) -> Option<&Ecam> {
         .find(|w| w.segment == segment && (w.start_bus..=w.end_bus).contains(&bus))
 }
 
+/// The bridges from a root bus down to `bus`, top first, given `walk(root)`:
+/// the path a walk down from `root` finds, or `None` when it does not end at
+/// `bus`.
+///
+/// A machine may have more than one root bus: one per socket, or per I/O
+/// die (EPYC, Threadripper, multi-socket Xeon), each with no bridge above
+/// it. A device under a root other than bus 0 used to be looked for from
+/// bus 0 alone, found under no bridge, and so given no ACS above it and no
+/// conventional-bridge alias. Each candidate at or below `bus` (a bus's
+/// ancestors all have smaller numbers) is walked from, and the longest path
+/// that arrives wins: a walk from a bus partway down the real path arrives
+/// too, with the bridges above it missing.
+pub fn path_from_roots<P>(
+    roots: &[u8],
+    bus: u8,
+    mut walk: impl FnMut(u8) -> Option<Vec<P>>,
+) -> Vec<P> {
+    let mut best: Option<Vec<P>> = None;
+    for &root in roots.iter().filter(|&&r| r <= bus) {
+        if let Some(path) = walk(root) {
+            if best.as_ref().is_none_or(|b| path.len() > b.len()) {
+                best = Some(path);
+            }
+        }
+    }
+    best.unwrap_or_default()
+}
+
 /// One function's 4 KiB of configuration space.
 pub trait Config {
     fn read32(&self, offset: u16) -> u32;
@@ -312,6 +340,46 @@ mod tests {
         assert_eq!(window_for(&w, 0, 5), Some(&w[0]));
         t[0] = b'X';
         assert!(parse_mcfg(&t).is_none());
+    }
+
+    /// A two-root machine: bus 0 with a root port to bus 1, and a second
+    /// root, bus 0x40, with a root port to 0x41 and a switch below it to
+    /// 0x43. A walk is the bridges from `from` to `to` in this tree.
+    fn two_roots(from: u8, to: u8) -> Option<Vec<u8>> {
+        // (bridge's own bus, the bus it leads to)
+        let bridges = [(0x00, 0x01), (0x40, 0x41), (0x41, 0x42), (0x42, 0x43)];
+        let mut at = from;
+        let mut path = Vec::new();
+        while at != to {
+            let &(b, next) = bridges.iter().find(|&&(b, n)| b == at && n <= to)?;
+            path.push(b);
+            at = next;
+        }
+        Some(path)
+    }
+
+    #[test]
+    fn a_device_under_a_second_root_finds_every_bridge_above_it() {
+        let roots = [0x00, 0x01, 0x40, 0x41, 0x42, 0x43];
+        assert_eq!(
+            path_from_roots(&roots, 0x43, |r| two_roots(r, 0x43)),
+            [0x40, 0x41, 0x42]
+        );
+        assert_eq!(
+            path_from_roots(&roots, 0x01, |r| two_roots(r, 0x01)),
+            [0x00]
+        );
+        // A root itself has none, and from bus 0 alone (the old walk) the
+        // second root's devices had none either.
+        assert!(path_from_roots(&roots, 0x40, |r| two_roots(r, 0x40)).is_empty());
+        assert!(path_from_roots(&[0], 0x43, |r| two_roots(r, 0x43)).is_empty());
+        // Candidates above the bus are not even walked from.
+        let mut walked = Vec::new();
+        path_from_roots(&roots, 0x41, |r| {
+            walked.push(r);
+            two_roots(r, 0x41)
+        });
+        assert_eq!(walked, [0x00, 0x01, 0x40, 0x41]);
     }
 
     #[test]

@@ -53,10 +53,26 @@ const HEADER_TYPE: u16 = 0x0e;
 const SECONDARY_BUS: u16 = 0x19;
 const SUBORDINATE_BUS: u16 = 0x1a;
 
-/// The bridges from bus 0 down to `bus`, top first: each `(bus, dev, func)`.
+/// The bridges from its root bus down to `bus`, top first: each
+/// `(bus, dev, func)`. Every bus that may be a root is walked from
+/// ([`pcie::path_from_roots`]): bus 0, the first bus of each MCFG window
+/// (one per root complex, on a machine with several), and every bus the
+/// boot's scan found a function on (a root with no ECAM window of its own
+/// is one of those).
 fn ports_above(bus: u8) -> Vec<(u8, u8, u8)> {
+    let mut roots = alloc::vec![0u8];
+    roots.extend(windows().iter().map(|w| w.start_bus));
+    roots.extend(zcore_drivers::user::pci_buses());
+    roots.sort_unstable();
+    roots.dedup();
+    pcie::path_from_roots(&roots, bus, |root| walk_down(root, bus))
+}
+
+/// The bridges from `from` down to `bus`, top first, when there is a way
+/// down from one to the other.
+fn walk_down(from: u8, bus: u8) -> Option<Vec<(u8, u8, u8)>> {
     let mut path = Vec::new();
-    let mut at = 0u8;
+    let mut at = from;
     // A bus is at most 255 bridges deep; each step goes one bus down.
     while at != bus && path.len() < 256 {
         let mut next = None;
@@ -88,7 +104,7 @@ fn ports_above(bus: u8) -> Vec<(u8, u8, u8)> {
         path.push((at, dev, func));
         at = sec;
     }
-    path
+    (at == bus).then_some(path)
 }
 
 /// Close what `r` could do around its domain. Nothing when the firmware
