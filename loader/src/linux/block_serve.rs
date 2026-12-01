@@ -1144,10 +1144,11 @@ impl ServedDisk {
     }
 }
 
-/// The lock depth every task runs at, with no lock of its own: measured on
-/// x86_64, 1 in a plain `getpid` as in a `read` of a disk node and in a
-/// kernel task, so a request at 1 holds nothing it took itself.
-const TASK_LOCK_DEPTH: i32 = 1;
+/// The lock depth every task runs at, with no lock of its own: 0, on every
+/// CPU. It was measured as 1 once, on the boot CPU, which held a DRM list
+/// read guard that `primary_main` never dropped; the other CPUs were at 0
+/// all along, so a request there with one lock held went unreported.
+const TASK_LOCK_DEPTH: i32 = 0;
 
 /// How many callers [`ServedDisk::note_held_locks`] names: enough to get
 /// past the block layer to whoever holds the lock.
