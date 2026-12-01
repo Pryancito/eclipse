@@ -2069,6 +2069,32 @@ pub fn disk_suffix(mut index: usize) -> alloc::string::String {
     alloc::string::String::from_utf8_lossy(&out[at..]).into_owned()
 }
 
+/// Whether a disk the kernel drives at boot is one a person plugs in and
+/// takes out again: a USB disk or stick (`usbdisk-N`, the kernel's xHCI
+/// mass-storage driver). The kernel only drives one at boot when the root
+/// is on an `sd` node (`ROOT=/dev/sda2`), and then it keeps every xHCI
+/// controller, not only the root's.
+pub fn is_removable_disk(own_name: &str) -> bool {
+    own_name.starts_with("usbdisk")
+}
+
+/// The order in which boot names the disks of `all_block()`, given their
+/// drivers' names: the fixed disks first, then the removable ones
+/// ([`is_removable_disk`]), each group in the order it was found.
+///
+/// On an installed system whose root is on a SATA disk the installer wrote
+/// `ROOT=/dev/sda2`. Naming in `all_block()` order, a stick that was in a
+/// port at boot and was found before the AHCI disk took `sda`, the disk
+/// moved to `sdb`, and `ROOT=` named the stick: with btrfs or EclipseFS on
+/// its second partition (another Eclipse stick) it became `/`. A stick
+/// plugged in after boot already comes after every boot disk
+/// (`blockhotplug`); this gives one that was in at boot the same place.
+pub fn boot_disk_order(names: &[&str]) -> alloc::vec::Vec<usize> {
+    let fixed = (0..names.len()).filter(|&i| !is_removable_disk(names[i]));
+    let removable = (0..names.len()).filter(|&i| is_removable_disk(names[i]));
+    fixed.chain(removable).collect()
+}
+
 /// El nombre que le toca en `/dev` al disco que está en la posición `i` de
 /// `all_block()`, por la convención de Linux.
 ///
@@ -2187,6 +2213,34 @@ mod naming_tests {
         // familias no se estorban.
         assert_eq!(disk_node_name(&["nvme0"], "usbdisk-1"), "sda");
         assert_eq!(disk_node_name(&["nvme0", "ahci"], "usbdisk-1"), "sdb");
+    }
+
+    #[test]
+    fn un_pendrive_del_arranque_no_le_quita_la_letra_al_disco_fijo() {
+        // The stick was found first: it still names after the SATA disk.
+        let names = ["usbdisk-1", "ahci", "nvme0"];
+        let order = boot_disk_order(&names);
+        assert_eq!(order, [1, 2, 0]);
+        let mut before: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
+        let mut named = alloc::vec::Vec::new();
+        for i in order {
+            named.push(disk_node_name(&before, names[i]));
+            before.push(names[i]);
+        }
+        assert_eq!(named, ["sda", "nvme0n1", "sdb"]);
+    }
+
+    #[test]
+    fn el_orden_del_arranque_conserva_el_de_cada_grupo() {
+        assert_eq!(
+            boot_disk_order(&["usbdisk-2", "ahci", "usbdisk-1", "ahci"]),
+            [1, 3, 0, 2]
+        );
+        assert_eq!(boot_disk_order(&["ahci", "virtio-blk"]), [0, 1]);
+        assert!(boot_disk_order(&[]).is_empty());
+        assert!(is_removable_disk("usbdisk-7"));
+        assert!(!is_removable_disk("ahci"));
+        assert!(!is_removable_disk("nvme0"));
     }
 
     #[test]
