@@ -868,7 +868,7 @@ impl UnixSocketState {
     /// destination, one way. The target is not told and keeps receiving
     /// from anyone, and connecting again just changes the destination
     /// (`unix_dgram_connect` has no `EISCONN`).
-    pub fn connect_dgram(&self, path: &String) -> LxResult<()> {
+    pub fn connect_dgram(&self, path: &str) -> LxResult<()> {
         let target = Self::resolve_dgram(path, &self.inner)?;
         let mut inner = self.inner.lock();
         inner.peer = Some(Arc::downgrade(&target.inner));
