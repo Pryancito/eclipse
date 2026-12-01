@@ -485,6 +485,14 @@ impl Devicetree {
         })
     }
 
+    /// A tree from a root node and a memory reservation block. Only for tests.
+    #[cfg(test)]
+    pub fn from_parts(root: Node, reserved: Vec<(u64, u64)>) -> Self {
+        let mut dt = Self::from_root(root);
+        dt.0.reserved = reserved;
+        dt
+    }
+
     /// El nodo raiz, para poder colgarle algo. Solo para los tests.
     #[cfg(test)]
     pub fn root_mut(&mut self) -> &mut Node {
@@ -591,6 +599,84 @@ impl Devicetree {
             return None;
         }
         Some(start..end)
+    }
+
+    /// Physical memory the kernel must not hand out, though a `/memory` node
+    /// covers it: the entries of the blob's memory reservation block
+    /// (`/memreserve/`) and the `reg` of every enabled child of
+    /// `/reserved-memory`.
+    ///
+    /// Firmware puts itself and what it shares with the kernel there: an SBI
+    /// implementation, a co-processor's firmware, a framebuffer the boot
+    /// loader is still scanning out of, the memory the loader put the device
+    /// tree in. A frame allocator that took `/memory` alone handed those out
+    /// as free RAM, and the first page it zeroed there corrupted whoever was
+    /// using it -- or faulted, for a region the firmware protects with PMP.
+    ///
+    /// A `/reserved-memory` child with only a `size` (an allocation the OS is
+    /// asked to make, not a fixed region) has nothing to reserve and is
+    /// skipped, as are empty entries and ones that run off the end of the
+    /// address space. `reusable` regions are reserved too: nothing here knows
+    /// how to lend them out and take them back.
+    pub fn reserved_regions(&self) -> Vec<Range<PhysAddr>> {
+        let mut regions = Vec::new();
+        let mut push = |what: &str, addr: u64, size: u64| {
+            if size == 0 {
+                return;
+            }
+            match addr.checked_add(size) {
+                Some(end) if end <= usize::MAX as u64 => regions.push(addr as usize..end as usize),
+                _ => warn!(
+                    "device-tree: reserved {what} runs off the end of the address space: {addr:#x} + {size:#x}"
+                ),
+            }
+        };
+        // The block's terminator is an all-zero entry, which `size == 0` drops.
+        for &(addr, size) in &self.0.reserved {
+            push("memreserve entry", addr, size);
+        }
+        let Some(node) = self
+            .0
+            .root
+            .children
+            .iter()
+            .find(|n| n.name == "reserved-memory")
+        else {
+            return regions;
+        };
+        let a = node
+            .prop_u32("#address-cells")
+            .or_else(|_| self.0.root.prop_u32("#address-cells"))
+            .unwrap_or(2);
+        let s = node
+            .prop_u32("#size-cells")
+            .or_else(|_| self.0.root.prop_u32("#size-cells"))
+            .unwrap_or(1);
+        let tuple = (a + s) as usize;
+        if tuple == 0 {
+            return regions;
+        }
+        for child in &node.children {
+            if child
+                .prop_str("status")
+                .is_ok_and(|st| st != "okay" && st != "ok")
+            {
+                continue;
+            }
+            let Ok(reg) = child.prop_cells("reg") else {
+                continue;
+            };
+            for entry in reg.chunks_exact(tuple) {
+                match (from_cells(entry, a), from_cells(&entry[a as usize..], s)) {
+                    (Ok(addr), Ok(size)) => push(&child.name, addr, size),
+                    _ => warn!(
+                        "device-tree: unreadable reg in /reserved-memory/{}",
+                        child.name
+                    ),
+                }
+            }
+        }
+        regions
     }
 
     /// Returns the physical memory regions specified in the `/memory` nodes.
@@ -1573,6 +1659,94 @@ mod tests {
             Devicetree::from_root(root).memory_regions().unwrap(),
             vec![0x4000_0000..0x4000_1000, 0x8000_0000..0x8000_1000]
         );
+    }
+
+    #[test]
+    fn reserved_regions_come_from_memreserve_and_reserved_memory() {
+        let resv = node(
+            "reserved-memory",
+            vec![
+                prop("#address-cells", cells(&[2])),
+                prop("#size-cells", cells(&[2])),
+                prop("ranges", Vec::new()),
+            ],
+            vec![
+                // OpenSBI, as QEMU's `virt` and real boards describe it.
+                leaf(
+                    "mmode_resv0@80000000",
+                    vec![
+                        prop("reg", cells(&[0, 0x8000_0000, 0, 0x4_0000])),
+                        prop("no-map", Vec::new()),
+                    ],
+                ),
+                // Two windows in one `reg`.
+                leaf(
+                    "e24@c0000000",
+                    vec![prop(
+                        "reg",
+                        cells(&[0, 0xc000_0000, 0, 0x10_0000, 1, 0, 0, 0x1000]),
+                    )],
+                ),
+                // An allocation request, not a region.
+                leaf("linux,cma", vec![prop("size", cells(&[0, 0x100_0000]))]),
+                leaf(
+                    "off@d0000000",
+                    vec![
+                        prop("reg", cells(&[0, 0xd000_0000, 0, 0x1000])),
+                        prop("status", strs(&["disabled"])),
+                    ],
+                ),
+                // Runs off the end of the address space.
+                leaf(
+                    "bad@ffffffffffff0000",
+                    vec![prop("reg", cells(&[0xffff_ffff, 0xffff_0000, 0, 0x2_0000]))],
+                ),
+            ],
+        );
+        let root = node(
+            "",
+            vec![
+                prop("#address-cells", cells(&[2])),
+                prop("#size-cells", cells(&[2])),
+            ],
+            vec![resv],
+        );
+        let dt = Devicetree::from_parts(root, vec![(0x8800_0000, 0x2000), (0, 0)]);
+        assert_eq!(
+            dt.reserved_regions(),
+            vec![
+                0x8800_0000..0x8800_2000,
+                0x8000_0000..0x8004_0000,
+                0xc000_0000..0xc010_0000,
+                0x1_0000_0000..0x1_0000_1000,
+            ]
+        );
+    }
+
+    #[test]
+    fn reserved_memory_cells_default_to_the_roots() {
+        let resv = node(
+            "reserved-memory",
+            Vec::new(),
+            vec![leaf(
+                "fw@40000000",
+                vec![prop("reg", cells(&[0x4000_0000, 0x8000]))],
+            )],
+        );
+        let root = node(
+            "",
+            vec![
+                prop("#address-cells", cells(&[1])),
+                prop("#size-cells", cells(&[1])),
+            ],
+            vec![resv],
+        );
+        assert_eq!(
+            Devicetree::from_root(root).reserved_regions(),
+            vec![0x4000_0000..0x4000_8000]
+        );
+        let bare = Devicetree::from_root(node("", Vec::new(), Vec::new()));
+        assert!(bare.reserved_regions().is_empty());
     }
 
     // ---- `/chosen` and `/cpus` --------------------------------------------
