@@ -1,27 +1,9 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use crate::addr::{align_down, align_up};
+use crate::addr::{align_down, align_up, subtract_range};
 use crate::utils::init_once::InitOnce;
 use crate::{PhysAddr, KCONFIG, PAGE_SIZE};
-
-fn cut_off(total: Range<PhysAddr>, cut: &Range<PhysAddr>) -> Vec<Range<PhysAddr>> {
-    let mut regions = Vec::new();
-    // no overlap at all
-    if cut.end <= total.start || total.end <= cut.start {
-        regions.push(total);
-    } else {
-        // no overlap on the left
-        if total.start < cut.start {
-            regions.push(total.start..align_down(cut.start));
-        }
-        // no overlap on the right
-        if cut.end < total.end {
-            regions.push(align_up(cut.end)..total.end);
-        }
-    }
-    regions
-}
 
 pub fn free_pmem_regions() -> Vec<Range<PhysAddr>> {
     extern "C" {
@@ -30,26 +12,27 @@ pub fn free_pmem_regions() -> Vec<Range<PhysAddr>> {
 
     static FREE_PMEM_REGIONS: InitOnce<Vec<Range<PhysAddr>>> = InitOnce::new();
     FREE_PMEM_REGIONS.init_once(|| {
-        let initrd = super::INITRD_REGION.as_ref();
-        let dtb = Range::<PhysAddr> {
-            start: KCONFIG.dtb_paddr,
-            end: KCONFIG.dtb_paddr + KCONFIG.dtb_size,
-        };
+        let dtb = KCONFIG.dtb_paddr..KCONFIG.dtb_paddr + KCONFIG.dtb_size;
         let min_start =
             align_up(end as *const () as usize + PAGE_SIZE) - KCONFIG.phys_to_virt_offset;
 
-        let mut regions = Vec::new();
-        for r in super::MEMORY_REGIONS.iter() {
-            let base = align_up(r.start.max(min_start))..align_down(r.end);
-            let mut no_dtb = cut_off(base, &dtb);
-            if let Some(initrd) = initrd {
-                for range in no_dtb {
-                    let mut no_initrd = cut_off(range, initrd);
-                    regions.append(&mut no_initrd);
-                }
-            } else {
-                regions.append(&mut no_dtb);
-            }
+        let mut regions: Vec<Range<PhysAddr>> = super::MEMORY_REGIONS
+            .iter()
+            .map(|r| align_up(r.start.max(min_start))..align_down(r.end))
+            .filter(|r| r.start < r.end)
+            .collect();
+        regions = subtract_range(regions, &dtb);
+        if let Some(initrd) = super::INITRD_REGION.as_ref() {
+            regions = subtract_range(regions, initrd);
+        }
+        // What the firmware keeps for itself or shares with us (`/memreserve/`
+        // and `/reserved-memory`): an SBI implementation above the kernel, a
+        // co-processor's firmware, a boot framebuffer. These used to be handed
+        // out as free frames -- and mapped into the kernel's direct map with
+        // them, which for a PMP-protected region is a fault waiting for the
+        // first access.
+        for r in super::RESERVED_REGIONS.iter() {
+            regions = subtract_range(regions, r);
         }
         regions
     });

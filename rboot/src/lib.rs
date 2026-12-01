@@ -21,6 +21,7 @@ pub mod frames;
 pub mod logo;
 #[cfg(any(feature = "boot-ui", test))]
 pub mod measure;
+pub mod memmap;
 #[cfg(any(feature = "boot-ui", test))]
 pub mod page_table;
 #[cfg(any(feature = "boot-ui", test))]

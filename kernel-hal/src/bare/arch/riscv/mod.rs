@@ -18,6 +18,8 @@ use zcore_drivers::utils::devicetree::Devicetree;
 static CMDLINE: InitOnce<String> = InitOnce::new_with_default(String::new());
 static INITRD_REGION: InitOnce<Option<Range<PhysAddr>>> = InitOnce::new_with_default(None);
 static MEMORY_REGIONS: InitOnce<Vec<Range<PhysAddr>>> = InitOnce::new_with_default(Vec::new());
+/// `/memreserve/` and `/reserved-memory`: inside `MEMORY_REGIONS`, not free.
+static RESERVED_REGIONS: InitOnce<Vec<Range<PhysAddr>>> = InitOnce::new_with_default(Vec::new());
 
 /// Set once the primary hart's device-tree walk has registered every device.
 ///
@@ -71,6 +73,11 @@ pub fn primary_init_early() {
     if let Ok(regions) = dt.memory_regions() {
         info!("Load memory regions from DTB: {:#x?}", regions);
         MEMORY_REGIONS.init_once_by(regions);
+    }
+    let reserved = dt.reserved_regions();
+    if !reserved.is_empty() {
+        info!("Reserved memory regions from DTB: {:#x?}", reserved);
+        RESERVED_REGIONS.init_once_by(reserved);
     }
 }
 

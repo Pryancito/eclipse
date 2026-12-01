@@ -61,6 +61,9 @@ members = [
     # filesystems, the scheduler and the drivers take `spin` locks, and a
     # kernel panic contained while one is held would leak it for good.
     "vendor/spin",
+    # acpi 4.1.1 with a MADT walk that cannot hang or drop SMP on a modern
+    # table: both the I/O APIC probe and AP enumeration go through it.
+    "vendor/acpi",
     "hunter",
     # Host-testable cmdline parsers extracted from zCore (binary stays test=false).
     "zcore-boot-opts",
@@ -123,6 +126,11 @@ buddy_system_allocator = { path = "vendor/buddy_system_allocator" }
 # not contain: the lock would never be released) from one taken without.
 # See `vendor/spin/src/held.rs`.
 spin = { path = "vendor/spin" }
+# acpi 4.1.1 with the MADT walk fixed (see `vendor/acpi/src/madt.rs`): the
+# upstream iterator looped forever on a zero-length entry, and
+# `platform_info()` failed outright on any entry type it did not parse
+# (IO SAPIC, GIC, MP wakeup...), which cost the I/O APICs and every AP.
+acpi = { path = "vendor/acpi" }
 
 # kernel-sync (`lock`) vendorizado en vendor/kernel-sync: añade el mapeo
 # APIC ID -> id lógico denso para que los arrays per-CPU no se desborden bajo SMP.

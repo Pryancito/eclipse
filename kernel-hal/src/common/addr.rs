@@ -31,6 +31,88 @@ pub const fn page_offset(addr: usize) -> usize {
     addr & (PAGE_SIZE - 1)
 }
 
+/// `regions` with `cut` taken out, at page granularity: what is left of a
+/// region on either side of the cut is shrunk to whole pages that do not
+/// touch it, and nothing empty is kept.
+///
+/// `regions` are expected page-aligned (free memory always is by the time it
+/// gets here); `cut` need not be -- a device tree, an initrd or a firmware
+/// reservation ends wherever it ends, and the page it ends in is not free.
+pub fn subtract_range(
+    regions: alloc::vec::Vec<core::ops::Range<PhysAddr>>,
+    cut: &core::ops::Range<PhysAddr>,
+) -> alloc::vec::Vec<core::ops::Range<PhysAddr>> {
+    let mut out = alloc::vec::Vec::with_capacity(regions.len() + 1);
+    for r in regions {
+        if cut.start >= cut.end || cut.end <= r.start || r.end <= cut.start {
+            out.push(r);
+            continue;
+        }
+        let left = r.start..align_down(cut.start).max(r.start);
+        // Round the cut's end up only when it ends inside the region: a cut
+        // running to the top of the address space would overflow `align_up`.
+        let right = if cut.end < r.end {
+            align_up(cut.end).min(r.end)..r.end
+        } else {
+            r.end..r.end
+        };
+        for piece in [left, right] {
+            if piece.start < piece.end {
+                out.push(piece);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod subtract_tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn a_cut_inside_a_region_splits_it_on_page_bounds() {
+        let r = subtract_range(vec![0x8000_0000..0x9000_0000], &(0x8100_0800..0x8200_0001));
+        assert_eq!(r, vec![0x8000_0000..0x8100_0000, 0x8200_1000..0x9000_0000]);
+    }
+
+    #[test]
+    fn a_cut_to_the_top_of_the_address_space_leaves_only_the_left_piece() {
+        let r = subtract_range(vec![0x8000_0000..0x9000_0000], &(0x8800_0000..usize::MAX));
+        assert_eq!(r, vec![0x8000_0000..0x8800_0000]);
+    }
+
+    #[test]
+    fn cuts_at_the_edges_and_outside() {
+        let regions = vec![0x1000..0x5000, 0x8000..0x9000];
+        assert_eq!(subtract_range(regions.clone(), &(0..0x1000)), regions);
+        assert_eq!(subtract_range(regions.clone(), &(0x5000..0x8000)), regions);
+        assert_eq!(
+            subtract_range(regions.clone(), &(0..0x2000)),
+            vec![0x2000..0x5000, 0x8000..0x9000]
+        );
+        assert_eq!(
+            subtract_range(regions.clone(), &(0x4fff..0x8001)),
+            vec![0x1000..0x4000]
+        );
+        // An empty cut is no cut.
+        assert_eq!(subtract_range(regions.clone(), &(0x3000..0x3000)), regions);
+    }
+
+    #[test]
+    fn a_cut_covering_a_whole_region_removes_it() {
+        assert_eq!(
+            subtract_range(vec![0x1000..0x3000], &(0x800..0x3800)),
+            vec![]
+        );
+        // Both ends inside one page of the region: that page goes, nothing empty stays.
+        assert_eq!(
+            subtract_range(vec![0x1000..0x2000], &(0x1100..0x1200)),
+            vec![]
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
