@@ -1836,16 +1836,10 @@ impl Xhci {
                 cbw,
                 csw,
             }));
-            let k = self.disks.len() - 1;
-            match self.disk_start(k, dev) {
-                Ok(()) => self.fresh_disks.push(k),
-                Err(e) => {
-                    self.disks[k] = None;
-                    if added.is_empty() {
-                        return Err(format!("\"{name}\": {e}"));
-                    }
-                }
-            }
+            // Whoever serves it brings it up ([`Xhci::disk_ready`],
+            // [`Xhci::disk_size`]): a disk can take seconds to become
+            // ready, which are not to be spent holding the controller.
+            self.fresh_disks.push(self.disks.len() - 1);
         }
         Ok(added)
     }
@@ -2152,24 +2146,29 @@ impl Xhci {
         self.bulk_unstall(k, false);
     }
 
-    /// Bring disk `k` up: ready, and its size. Its data goes through the
-    /// page of device `dev`.
-    fn disk_start(&mut self, k: usize, dev: usize) -> Result<(), String> {
-        let (buf, daddr) = self.devices[dev].buf;
-        let start = now_ns();
-        loop {
-            let (status, _) = self.scsi(k, &[0; 6], false, 0, 0)?;
-            if status == 0 {
-                break;
-            }
-            // Whatever it has to say (a medium changed, becoming ready) is
-            // taken, as REQUEST SENSE does.
+    /// One look at whether disk `k` is ready (TEST UNIT READY); when it is
+    /// not, what it has to say (a medium changed, becoming ready) is taken,
+    /// as REQUEST SENSE does. To be asked again a while later, without the
+    /// controller held meanwhile.
+    pub fn disk_ready(&mut self, k: usize) -> Result<bool, String> {
+        let (status, _) = self.scsi(k, &[0; 6], false, 0, 0)?;
+        if status != 0 {
+            let daddr = self.disk_page(k)?.1;
             self.scsi(k, &[0x03, 0, 0, 0, 18, 0], true, daddr, 18)?;
-            if now_ns() - start > 10 * DEADLINE_NS {
-                return Err("the disk never became ready".into());
-            }
-            std::thread::sleep(Duration::from_millis(100));
         }
+        Ok(status == 0)
+    }
+
+    /// The page of the device of disk `k`, which its replies go through.
+    fn disk_page(&self, k: usize) -> Result<(*mut u8, u64), String> {
+        let slot = self.disks[k].as_ref().ok_or("the disk is gone")?.slot;
+        let dev = self.device(slot).ok_or("the disk is gone")?;
+        Ok(self.devices[dev].buf)
+    }
+
+    /// The size of disk `k`, ready, in sectors of [`SECTOR`] bytes.
+    pub fn disk_size(&mut self, k: usize) -> Result<u64, String> {
+        let (buf, daddr) = self.disk_page(k)?;
         let read_capacity = |x: &mut Xhci, sixteen: bool| -> Result<(u64, u32), String> {
             let (cdb, len) = if sixteen {
                 (
@@ -2209,7 +2208,19 @@ impl Xhci {
         if let Some(d) = self.disks[k].as_mut() {
             d.sectors = last + 1;
         }
-        Ok(())
+        Ok(last + 1)
+    }
+
+    /// Disk `k` could not be brought up: it goes, and its device with it
+    /// when the disk was all this driver drove of it, as one that has
+    /// nothing this driver drives.
+    pub fn disk_failed(&mut self, k: usize) {
+        let Some(slot) = self.disks.get_mut(k).and_then(|d| d.take()).map(|d| d.slot) else {
+            return;
+        };
+        if !self.hids.iter().flatten().any(|h| h.slot == slot) {
+            self.forget(slot);
+        }
     }
 
     /// Disks added since this was last asked.
