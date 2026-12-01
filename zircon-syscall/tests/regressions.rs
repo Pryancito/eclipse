@@ -1577,3 +1577,54 @@ fn close_many_closes_the_rest_after_a_bad_value() {
         Box::pin(async move { drop(ct) })
     });
 }
+
+/// A handle to the channel endpoint being written, or to its peer, is
+/// refused with `NOT_SUPPORTED` whatever its value. The self check compared
+/// handle VALUES, so a duplicate of the written endpoint went through, and
+/// so did its peer -- whose handle then sat in the peer's own queue, holding
+/// the peer and everything on it alive for good once the other end closed.
+#[test]
+fn a_channel_cannot_carry_its_own_endpoint_or_its_peer() {
+    with_test_thread(|ct| {
+        let base = map_user_memory(&ct);
+        let sc = Syscall {
+            thread: &ct,
+            thread_fn: finish_thread,
+        };
+        let proc = ct.proc().clone();
+        let (a, b) = Channel::create();
+        let (a_koid, b_koid) = (a.id(), b.id());
+        let a = proc
+            .add_handle(Handle::new(a, Rights::DEFAULT_CHANNEL))
+            .unwrap();
+        let b_value = proc
+            .add_handle(Handle::new(b, Rights::DEFAULT_CHANNEL))
+            .unwrap();
+        let write_one = |sc: &Syscall<'_>, handle: u32| {
+            unsafe { (base as *mut u32).write(handle) };
+            let mut f = Box::pin(sc.sys_channel_write(a, 0, base.into(), 0, base.into(), 1));
+            match f.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                Poll::Ready(r) => r,
+                Poll::Pending => panic!("a write does not wait"),
+            }
+        };
+        // A second handle to the written endpoint.
+        let a_dup = proc
+            .dup_handle_operating_rights(a, |rights| Ok(rights))
+            .unwrap();
+        assert_eq!(write_one(&sc, a_dup), Err(ZxError::NOT_SUPPORTED));
+        assert_eq!(
+            proc.count_handles_to(a_koid),
+            1,
+            "the moved handle is consumed"
+        );
+        // The peer.
+        assert_eq!(write_one(&sc, b_value), Err(ZxError::NOT_SUPPORTED));
+        assert_eq!(
+            proc.count_handles_to(b_koid),
+            0,
+            "the moved handle is consumed"
+        );
+        Box::pin(async move { drop(ct) })
+    });
+}
