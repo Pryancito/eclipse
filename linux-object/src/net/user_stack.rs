@@ -456,6 +456,9 @@ pub const SEND_BACKLOG: usize = 1024;
 /// made and closed sockets as fast as it could grew the channel without
 /// end with them; what lets go is never refused.
 pub const ADMIT_BACKLOG: usize = 4 * SEND_BACKLOG;
+/// The stack's messages the link reads at once, with interrupts off: a
+/// burst of them is read in turns, each short.
+pub const PUMP_BATCH: usize = 64;
 
 /// Where ephemeral ports come from (the IANA dynamic range).
 const EPHEMERAL: core::ops::RangeInclusive<u16> = 49152..=65535;
@@ -1827,7 +1830,9 @@ impl Serving {
     }
 
     /// Read what the stack has sent: each datagram and event to its
-    /// socket.
+    /// socket, [`PUMP_BATCH`] messages at most. The channel is still
+    /// readable when more are left, so who waits on it is not kept
+    /// waiting for them.
     pub fn pump(&self) {
         self.link.pump_on(&self.channel, self.turn);
     }
@@ -2037,8 +2042,8 @@ impl StackLink {
             return Err(ZxError::INVALID_ARGS);
         }
         // The one before may have died a moment ago, with nobody there
-        // yet to say so: ask its channel.
-        self.pump();
+        // yet to say so: ask its channel, after all it left unread.
+        while self.pump_some() {}
         let _telling = self.telling.lock();
         let turn = {
             let mut served = self.served.lock();
@@ -2202,22 +2207,40 @@ impl StackLink {
     /// then the program has it without sleeping, without that task's turn
     /// and without being woken.
     pub fn pump(&self) {
-        if let Some((channel, turn)) = self.current() {
-            self.pump_on(&channel, turn);
+        self.pump_some();
+    }
+
+    /// [`pump`](Self::pump): whether it stopped at [`PUMP_BATCH`], with
+    /// more maybe left.
+    fn pump_some(&self) -> bool {
+        match self.current() {
+            Some((channel, turn)) => self.pump_on(&channel, turn),
+            None => false,
         }
     }
 
     /// Read what the stack of that turn has sent: each datagram onto its
-    /// socket's queue, each event to its socket.
-    fn pump_on(&self, channel: &Arc<Channel>, turn: u64) {
+    /// socket's queue, each event to its socket. [`PUMP_BATCH`] messages
+    /// at most, with `pumping` held, which keeps interrupts off: the
+    /// rest is the next call's, and the link's task makes it at once,
+    /// since its channel is still readable (or closed). Whether it
+    /// stopped there.
+    fn pump_on(&self, channel: &Arc<Channel>, turn: u64) -> bool {
         let _pumping = self.pumping.lock();
-        while self.serves(turn) {
+        for _ in 0..PUMP_BATCH {
+            if !self.serves(turn) {
+                return false;
+            }
             match channel.read() {
                 Ok(msg) => self.take(&msg.data),
-                Err(ZxError::SHOULD_WAIT) => return,
-                Err(_) => self.gone(turn),
+                Err(ZxError::SHOULD_WAIT) => return false,
+                Err(_) => {
+                    self.gone(turn);
+                    return false;
+                }
             }
         }
+        true
     }
 
     fn take(&self, m: &[u8]) {

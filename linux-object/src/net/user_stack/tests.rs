@@ -2412,3 +2412,49 @@ fn a_minute_passes(link: &StackLink, port: u16) {
     let then = kernel_hal::timer::timer_now() + core::time::Duration::from_secs(3600);
     link.table.lock().stream_ports.sweep(port, then);
 }
+
+/// The link reads so many of the stack's messages at a time, and the
+/// rest at the next: its channel is still readable, so its task is run
+/// again. It read them all, however many, with interrupts off.
+#[test]
+fn the_link_reads_so_many_messages_at_a_time() {
+    let _g = LOCK.lock();
+    let stack = stack();
+    let a = stack.socket();
+    assert_eq!(Socket::bind(&a, any(7700)), Ok(0));
+    for _ in 0..PUMP_BATCH + 1 {
+        let mut m = data_message();
+        push_record(&mut m, a.sock, HOST, 1, b"x");
+        stack
+            .end
+            .write(MessagePacket {
+                data: m,
+                handles: Vec::new(),
+            })
+            .unwrap();
+    }
+    let (channel, _) = stack.link.current().unwrap();
+    stack.link.pump();
+    assert_eq!(a.shared.inner.lock().queue.len(), PUMP_BATCH);
+    assert!(channel.signal().contains(Signal::READABLE));
+    stack.link.pump();
+    assert_eq!(a.shared.inner.lock().queue.len(), PUMP_BATCH + 1);
+    assert!(!channel.signal().contains(Signal::READABLE));
+
+    // A stack that starts to serve finds the one before dead however
+    // much it left unread.
+    let link = stack.link.clone();
+    for _ in 0..PUMP_BATCH * 3 {
+        let mut m = data_message();
+        push_record(&mut m, a.sock, HOST, 1, b"x");
+        stack
+            .end
+            .write(MessagePacket {
+                data: m,
+                handles: Vec::new(),
+            })
+            .unwrap();
+    }
+    drop(stack);
+    let _next = stack_of(&link);
+}
