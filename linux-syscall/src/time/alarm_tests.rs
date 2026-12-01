@@ -23,13 +23,21 @@ fn an_alarm_with_the_upper_half_set_takes_the_low_32_bits() {
             let first = sys.sys_alarm(usize::MAX);
             // Asking again cancels it and answers what was left of it.
             let second = sys.sys_alarm(0);
-            // Upper half only: the low 32 bits are 0, so this cancels.
-            let third = sys.sys_alarm(1usize << 32);
-            (first, second, third)
+            // Upper half and 5 in the low half: an alarm 5 s away, so the
+            // next call reports 5 left -- not the saturated deadline a
+            // missing truncation would give.
+            let third = sys.sys_alarm((1usize << 32) | 5);
+            let fourth = sys.sys_alarm(0);
+            (first, second, third, fourth)
         })
     });
     assert_eq!(got.0, Ok(0));
     let left = got.1.unwrap();
-    assert!(left >= u32::MAX as usize - 5, "left {}", left);
+    assert!(
+        (u32::MAX as usize - 5..=u32::MAX as usize).contains(&left),
+        "left {}",
+        left
+    );
     assert_eq!(got.2, Ok(0));
+    assert!(matches!(got.3, Ok(4..=5)), "{:?}", got.3);
 }
