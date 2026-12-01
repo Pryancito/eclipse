@@ -22,6 +22,8 @@ use lazy_static::lazy_static;
 use lock::Mutex;
 use zircon_object::object::*;
 
+pub mod gc;
+
 lazy_static! {
     static ref UNIX_SOCKETS: Mutex<HashMap<String, Weak<UnixSocketState>>> =
         Mutex::new(HashMap::new());
@@ -113,8 +115,14 @@ pub struct UnixSocketState {
 }
 
 /// One SCM_RIGHTS batch in flight: the stream offset it rides at, the fds,
-/// and their charge.
-type PendingFds = (usize, Vec<Arc<dyn FileLike>>, crate::kmem::InFlight);
+/// their charge, and the in-flight count of the sockets and epolls among
+/// them that the garbage collector follows ([`gc`]).
+type PendingFds = (
+    usize,
+    Vec<Arc<dyn FileLike>>,
+    crate::kmem::InFlight,
+    Option<gc::InFlightNodes>,
+);
 
 #[derive(Debug)]
 struct UnixInner {
@@ -347,7 +355,7 @@ impl UnixInner {
         let due = self
             .pending_fds
             .iter()
-            .take_while(|(offset, _, _)| *offset < read)
+            .take_while(|(offset, ..)| *offset < read)
             .count();
         if due == self.pending_fds.len() {
             return core::mem::take(&mut self.pending_fds);
@@ -501,7 +509,10 @@ impl UnixSocketState {
         let inflight = if fds.is_empty() {
             None
         } else {
-            Some(crate::kmem::InFlight::try_new(fds.len())?)
+            Some((
+                crate::kmem::InFlight::try_new(fds.len())?,
+                gc::InFlightNodes::of(fds)?,
+            ))
         };
         // Resolve the peer and release our own lock BEFORE taking the peer's, so
         // two connected ends writing concurrently can't deadlock: holding
@@ -643,9 +654,9 @@ impl UnixSocketState {
         // `read_core`), as Linux hands a passed fd over with the first data
         // byte. Taken here, under the lock the bytes go in under, so no other
         // sender's message can be appended at this offset in between.
-        if let Some(inflight) = inflight {
+        if let Some((inflight, nodes)) = inflight {
             pi.pending_fds
-                .push_back((n_offset, core::mem::take(fds), inflight));
+                .push_back((n_offset, core::mem::take(fds), inflight, nodes));
         }
         // Stamp the writer's credentials onto this message before its bytes go
         // in, so `total_written` is still the index of its FIRST byte -- the
@@ -920,6 +931,37 @@ impl UnixSocketState {
         self.inner.lock().path.clone()
     }
 
+    /// The sockets and epolls this socket holds, for the collector: the
+    /// ones in its queued `SCM_RIGHTS` batches and its unaccepted
+    /// connections, one entry per reference.
+    fn held_nodes(&self) -> Vec<Arc<dyn FileLike>> {
+        let inner = self.inner.lock();
+        let mut out: Vec<Arc<dyn FileLike>> = Vec::new();
+        for (_, batch, _, nodes) in &inner.pending_fds {
+            if nodes.is_some() {
+                out.extend(batch.iter().filter(|f| gc::is_node(f)).cloned());
+            }
+        }
+        out.extend(
+            inner
+                .accept_queue
+                .iter()
+                .map(|c| c.clone() as Arc<dyn FileLike>),
+        );
+        out
+    }
+
+    /// Empty what a garbage socket holds (`unix_gc`'s `hitlist`): the
+    /// batches in its queue and its unaccepted connections. Handed back to
+    /// be dropped with no lock held.
+    fn purge_for_gc(&self) -> (VecDeque<PendingFds>, VecDeque<Arc<UnixSocketState>>) {
+        let mut inner = self.inner.lock();
+        (
+            core::mem::take(&mut inner.pending_fds),
+            core::mem::take(&mut inner.accept_queue),
+        )
+    }
+
     /// The pid recorded by [`Self::set_owner_pid`]. `connect` copies a
     /// listener's into the server end it builds, so the client's
     /// `SO_PEERCRED` names the server process (Linux: `unix_stream_connect`
@@ -1029,11 +1071,18 @@ impl UnixSocketState {
                     // every message whose first byte it reaches -- copied,
                     // and left where they are.
                     let reach = inner.total_read + len;
-                    for (_, batch, _) in inner
-                        .pending_fds
-                        .iter()
-                        .take_while(|(offset, _, _)| *offset < reach)
-                    {
+                    let reached = || {
+                        inner
+                            .pending_fds
+                            .iter()
+                            .take_while(move |(offset, ..)| *offset < reach)
+                    };
+                    // A copy of a queued socket is a reference the collector
+                    // must not miss (`unix_peek_fds` takes `unix_gc_lock`).
+                    let _change = reached()
+                        .any(|(.., nodes)| nodes.is_some())
+                        .then(gc::EdgeChange::begin);
+                    for (_, batch, ..) in reached() {
                         if peeked.try_reserve(batch.len()).is_err() {
                             break;
                         }
@@ -1052,8 +1101,17 @@ impl UnixSocketState {
                 if inner
                     .pending_fds
                     .front()
-                    .is_some_and(|(offset, _, _)| *offset < inner.total_read)
+                    .is_some_and(|(offset, ..)| *offset < inner.total_read)
                 {
+                    // Sockets or epolls leaving a queue for this reader:
+                    // the collector must not count them in both places.
+                    let read = inner.total_read;
+                    let _change = inner
+                        .pending_fds
+                        .iter()
+                        .take_while(|(offset, ..)| *offset < read)
+                        .any(|(.., nodes)| nodes.is_some())
+                        .then(gc::EdgeChange::begin);
                     *due = inner.take_due_fds();
                 }
                 if inner.buffer.is_empty() {
@@ -1519,7 +1577,7 @@ impl Socket for UnixSocketState {
         let mut fds: Vec<Arc<dyn FileLike>> = Vec::new();
         // Each batch's `InFlight` goes here, handing the charge back to
         // its sender as the descriptors become the receiver's.
-        for (_, batch, _inflight) in due {
+        for (_, batch, _inflight, _nodes) in due {
             if fds.is_empty() {
                 fds = batch;
             } else {
@@ -1704,7 +1762,12 @@ impl Socket for UnixSocketState {
         let mut until = Until::default();
         loop {
             let mut inner = self.inner.lock();
-            if let Some(server_side) = inner.accept_queue.pop_front() {
+            // The connection leaves a place the collector counts as held
+            // by this listener for the caller's fd table.
+            let change = (!inner.accept_queue.is_empty()).then(gc::EdgeChange::begin);
+            let popped = inner.accept_queue.pop_front();
+            drop(change);
+            if let Some(server_side) = popped {
                 if inner.accept_queue.is_empty() {
                     inner.eventbus.clear(Event::READABLE);
                 }
@@ -2122,3 +2185,6 @@ mod scm_dgram_tests;
 
 #[cfg(test)]
 mod peek_tests;
+
+#[cfg(test)]
+mod gc_tests;

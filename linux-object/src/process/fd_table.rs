@@ -194,6 +194,8 @@ impl EpollForgetPlan {
                 }
             }
         }
+        // The closed files go before anybody counts references to them.
+        drop(self);
         forget_released();
     }
 }
@@ -244,10 +246,22 @@ fn defer_forget(file: &Arc<dyn FileLike>, epolls: &[Arc<crate::fs::Epoll>]) -> b
     true
 }
 
+/// What every close path runs once its files are dropped, with no table
+/// lock held: tell the epolls about every deferred description no table
+/// holds any more, and, when unix sockets or epolls are in flight in
+/// `SCM_RIGHTS` queues, look for ones that only those queues keep alive
+/// (`crate::net::unix::gc`, as Linux's `unix_release_sock` runs
+/// `unix_gc`). Nothing is in flight in the common case, and that costs one
+/// atomic load.
+pub(crate) fn forget_released() {
+    forget_deferred();
+    crate::net::unix::gc::after_close();
+}
+
 /// Tell the epolls about every deferred description no table holds any
 /// more. Run with no table lock held, after the dropped files are gone: the
 /// entries removed here may be a description's last references.
-pub(crate) fn forget_released() {
+fn forget_deferred() {
     if !DEFERRED_DUE.swap(false, Ordering::AcqRel) {
         return;
     }

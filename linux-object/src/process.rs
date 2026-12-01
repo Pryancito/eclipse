@@ -2969,10 +2969,12 @@ impl LinuxProcess {
                 .map(|f| inner.epoll_forget_plan(vec![(fd, f.clone())]));
             (removed, forget)
         };
+        // Dropped first: the plan's run may collect unix sockets (`gc`).
+        let closed = removed.map(drop).ok_or(LxError::EBADF);
         if let Some(forget) = forget {
             forget.run();
         }
-        removed.map(drop).ok_or(LxError::EBADF)
+        closed
     }
 
     /// Whether `pid` is a tracked child of this process (live or not yet reaped).
@@ -3014,13 +3016,13 @@ impl LinuxProcess {
             let forget = inner.epoll_forget_plan(removed.clone());
             (removed, forget)
         };
-        forget.run();
         for (fd, f) in removed {
             // DRM diagnostics: see fs::drm_fd_desc.
             if let Some(desc) = crate::fs::drm_fd_desc(&f) {
                 debug!("[drm] fd {:?} ({}) closed by close_range", fd, desc);
             }
         }
+        forget.run();
     }
 
     /// Get root INode of the process.
@@ -4169,7 +4171,6 @@ impl LinuxProcess {
             let forget = inner.epoll_forget_plan(removed.clone());
             (removed, forget, inner.execute_path.clone())
         };
-        forget.run();
         for (fd, f) in removed {
             // DRM diagnostics: removal of a DRM/dmabuf fd — see
             // fs::drm_fd_desc. debug level: this is NORMAL CLOEXEC behavior
@@ -4199,6 +4200,7 @@ impl LinuxProcess {
                 }
             }
         }
+        forget.run();
     }
 
     /// Insert a `SemArray` and return its ID
