@@ -52,6 +52,7 @@ pub trait DmaDomain: Send + Sync {
     /// address `paddr`, for the accesses in `flags` (`READ`, `WRITE`). Only
     /// once this answers `Ok` may the device be told the address. An `Err`
     /// may leave some of the pages mapped: the caller unmaps the range.
+    /// The caller never asks for a page of [`reserved`](Self::reserved).
     fn map(&self, paddr: PhysAddr, len: usize, flags: MMUFlags) -> HalResult;
 
     /// Take `len` bytes at `paddr` out of the device's view. When this
@@ -59,6 +60,7 @@ pub trait DmaDomain: Send + Sync {
     /// have been invalidated), so the frames may go back to the pool. Pages
     /// in the range that are not mapped are passed over: this is also how
     /// what a failed [`map`](Self::map) wrote before it failed is taken out.
+    /// The caller never asks for a page of [`reserved`](Self::reserved).
     fn unmap(&self, paddr: PhysAddr, len: usize);
 
     /// Let the device raise only the interrupts whose vectors are in
@@ -70,6 +72,17 @@ pub trait DmaDomain: Send + Sync {
     fn limit_interrupts(&self, vectors: &[u8]) -> bool {
         let _ = vectors;
         false
+    }
+
+    /// The ranges `(start, len)`, whole pages, that the firmware keeps
+    /// mapped in this domain for its own DMA (VT-d RMRRs, AMD-Vi unity
+    /// ranges), read and write, from [`IommuUnit::domain_for`] until the
+    /// domain goes. No grant put them there: a grant over one of their
+    /// pages must neither write it (the device already reaches it, for
+    /// every access) nor take it out when it ends or fails, or the
+    /// firmware's DMA there starts to fault.
+    fn reserved(&self) -> &[(PhysAddr, usize)] {
+        &[]
     }
 }
 

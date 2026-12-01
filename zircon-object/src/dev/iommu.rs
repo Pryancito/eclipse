@@ -24,6 +24,14 @@ pub struct Iommu {
     granted: Mutex<BTreeMap<PhysAddr, (usize, MMUFlags)>>,
 }
 
+/// Whether `page` is in one of the ranges a domain's firmware keeps mapped
+/// ([`DmaDomain::reserved`]): never written by a grant, never taken out.
+fn reserved(ranges: &[(PhysAddr, usize)], page: PhysAddr) -> bool {
+    ranges
+        .iter()
+        .any(|&(start, len)| page >= start && page - start < len)
+}
+
 /// Consecutive pages that want the same thing done, as one call.
 fn runs(pages: impl Iterator<Item = (PhysAddr, MMUFlags)>) -> Vec<(PhysAddr, usize, MMUFlags)> {
     let mut runs: Vec<(PhysAddr, usize, MMUFlags)> = Vec::new();
@@ -101,17 +109,20 @@ impl Iommu {
             return Ok((addr, len));
         };
         let flags = commit_flags(perms);
+        let held = domain.reserved();
         let mut granted = self.granted.lock();
         // What the hardware has to be told: pages new to the domain, and
         // pages already there that this grant lets the device do more to.
-        let wanted =
-            (addr..addr + len)
-                .step_by(PAGE_SIZE)
-                .filter_map(|page| match granted.get(&page) {
-                    Some(&(_, had)) if had.contains(flags) => None,
-                    Some(&(_, had)) => Some((page, had | flags)),
-                    None => Some((page, flags)),
-                });
+        // Not a page the firmware keeps mapped: it is there, read and
+        // write, already, and no grant is what put it there.
+        let wanted = (addr..addr + len)
+            .step_by(PAGE_SIZE)
+            .filter(|&page| !reserved(held, page))
+            .filter_map(|page| match granted.get(&page) {
+                Some(&(_, had)) if had.contains(flags) => None,
+                Some(&(_, had)) => Some((page, had | flags)),
+                None => Some((page, flags)),
+            });
         let wanted = runs(wanted);
         for (i, &(start, run, run_flags)) in wanted.iter().enumerate() {
             if domain.map(start, run, run_flags).is_err() {
@@ -120,7 +131,10 @@ impl Iommu {
                 // The run that failed too: a backend maps page by page and
                 // can run out of table frames halfway, leaving the pages
                 // before that in the device's view while the caller unpins
-                // them. Taking out a page that never went in is harmless.
+                // them. Every page of `wanted` that no grant holds was out
+                // of the domain before this call (reserved pages are not
+                // in it), so taking out the ones the map never reached
+                // takes out nothing that was there.
                 for &(start, run, _) in &wanted[..=i] {
                     for page in (start..start + run).step_by(PAGE_SIZE) {
                         if !granted.contains_key(&page) {
@@ -147,6 +161,7 @@ impl Iommu {
         let Some(domain) = &self.domain else {
             return;
         };
+        let held = domain.reserved();
         let mut granted = self.granted.lock();
         let mut gone = Vec::new();
         for page in (addr..addr + len).step_by(PAGE_SIZE) {
@@ -154,7 +169,11 @@ impl Iommu {
                 Some(entry) if entry.0 > 1 => entry.0 -= 1,
                 Some(_) => {
                     granted.remove(&page);
-                    gone.push((page, MMUFlags::empty()));
+                    // The firmware's pages stay in the domain: the grant
+                    // ending was never what put them there.
+                    if !reserved(held, page) {
+                        gone.push((page, MMUFlags::empty()));
+                    }
                 }
                 None => warn!("iommu: unmap of {page:#x}, which no grant names"),
             }
@@ -411,6 +430,9 @@ mod tests {
     struct Halfway {
         pages: Mutex<BTreeMap<PhysAddr, MMUFlags>>,
         room: usize,
+        /// What the firmware keeps mapped: in `pages` from the start, as
+        /// `domain_for` puts an RMRR or a unity range in.
+        firmware: Vec<(PhysAddr, usize)>,
     }
 
     impl DmaDomain for Halfway {
@@ -431,13 +453,90 @@ mod tests {
                 pages.remove(&page);
             }
         }
+
+        fn reserved(&self) -> &[(PhysAddr, usize)] {
+            &self.firmware
+        }
     }
 
     fn halfway(room: usize) -> Arc<Halfway> {
         Arc::new(Halfway {
             pages: Mutex::new(BTreeMap::new()),
             room,
+            firmware: Vec::new(),
         })
+    }
+
+    /// A domain with room for `room` more pages and the firmware's
+    /// `(start, len)` mapped, read and write, from the start.
+    fn with_firmware(room: usize, start: PhysAddr, len: usize) -> Arc<Halfway> {
+        let pages: BTreeMap<_, _> = (start..start + len)
+            .step_by(PAGE_SIZE)
+            .map(|p| (p, MMUFlags::READ | MMUFlags::WRITE))
+            .collect();
+        Arc::new(Halfway {
+            room: room + pages.len(),
+            pages: Mutex::new(pages),
+            firmware: alloc::vec![(start, len)],
+        })
+    }
+
+    /// A grant that fails leaves the firmware's pages in the domain, even
+    /// those in the part of the failed run the map never reached: they were
+    /// in no grant, and taking out "every page no grant holds" took them.
+    #[test]
+    fn a_failed_grant_over_a_reserved_page_leaves_it_mapped() {
+        with_window(|vmo, paddr| {
+            // Page 3 is the firmware's; the map runs out after one page.
+            let firmware = paddr + 3 * PAGE_SIZE;
+            let domain = with_firmware(1, firmware, PAGE_SIZE);
+            let iommu = Iommu::with_domain(domain.clone());
+            assert_eq!(
+                iommu
+                    .map_contiguous(vmo, 0, 4 * PAGE_SIZE, IommuPerms::PERM_READ)
+                    .err(),
+                Some(ZxError::NO_RESOURCES)
+            );
+            assert_eq!(
+                domain
+                    .pages
+                    .lock()
+                    .iter()
+                    .map(|(&p, &f)| (p, f))
+                    .collect::<Vec<_>>(),
+                [(firmware, MMUFlags::READ | MMUFlags::WRITE)],
+                "the firmware's page, as it was, and nothing of the grant"
+            );
+            assert_eq!(iommu.granted_pages(), 0);
+        });
+    }
+
+    /// A grant over the firmware's page neither rewrites it (a read-only
+    /// grant would have taken its write away) nor takes it out when it
+    /// ends.
+    #[test]
+    fn a_grant_over_a_reserved_page_neither_narrows_nor_removes_it() {
+        with_window(|vmo, paddr| {
+            let firmware = paddr + PAGE_SIZE;
+            let domain = with_firmware(4, firmware, PAGE_SIZE);
+            let iommu = Iommu::with_domain(domain.clone());
+            let (addr, len) = iommu
+                .map_contiguous(vmo, 0, 2 * PAGE_SIZE, IommuPerms::PERM_READ)
+                .unwrap();
+            assert_eq!(
+                domain.pages.lock().get(&firmware),
+                Some(&(MMUFlags::READ | MMUFlags::WRITE)),
+                "still read and write"
+            );
+            assert_eq!(domain.pages.lock().get(&paddr), Some(&MMUFlags::READ));
+            iommu.unmap(addr, len);
+            assert_eq!(
+                domain.pages.lock().keys().copied().collect::<Vec<_>>(),
+                [firmware],
+                "the grant's page went, the firmware's stayed"
+            );
+            assert_eq!(iommu.granted_pages(), 0);
+        });
     }
 
     /// A run the domain takes only half of leaves none of it reachable:

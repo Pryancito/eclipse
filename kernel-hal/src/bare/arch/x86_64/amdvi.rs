@@ -234,6 +234,9 @@ struct Domain {
     tables: Mutex<Vec<PhysFrame>>,
     /// Its interrupt remapping table, once its interrupts are limited.
     interrupts: Mutex<Vec<PhysFrame>>,
+    /// The unity ranges mapped for the device's firmware DMA, which no
+    /// grant touches ([`DmaDomain::reserved`]).
+    reserved: Vec<(PhysAddr, usize)>,
 }
 
 /// The tables of one domain. The unit's walks are coherent (the control
@@ -277,6 +280,10 @@ impl Domain {
 }
 
 impl DmaDomain for Domain {
+    fn reserved(&self) -> &[(PhysAddr, usize)] {
+        &self.reserved
+    }
+
     fn map(&self, paddr: PhysAddr, len: usize, flags: MMUFlags) -> HalResult {
         let mut perms = 0;
         if flags.contains(MMUFlags::READ) {
@@ -389,8 +396,9 @@ impl IommuUnit for AmdVi {
             root: root_pa,
             tables: Mutex::new(alloc::vec![root]),
             interrupts: Mutex::new(Vec::new()),
+            reserved: self.ivrs.reserved_for(rid),
         };
-        for (start, len) in self.ivrs.reserved_for(rid) {
+        for &(start, len) in &domain.reserved {
             if domain
                 .map_pages(start, len, amdvi::READ | amdvi::WRITE)
                 .is_err()

@@ -348,6 +348,9 @@ struct Domain {
     root: PhysAddr,
     /// Every table frame, the root first: freed with the domain.
     tables: Mutex<Vec<PhysFrame>>,
+    /// The RMRRs mapped for the device's firmware DMA, which no grant
+    /// touches ([`DmaDomain::reserved`]).
+    reserved: Vec<(PhysAddr, usize)>,
 }
 
 /// The second-level tables of one domain, as `common::vtd` walks them.
@@ -414,6 +417,10 @@ impl Domain {
 }
 
 impl DmaDomain for Domain {
+    fn reserved(&self) -> &[(PhysAddr, usize)] {
+        &self.reserved
+    }
+
     fn map(&self, paddr: PhysAddr, len: usize, flags: MMUFlags) -> HalResult {
         let mut perms = 0;
         if flags.contains(MMUFlags::READ) {
@@ -504,12 +511,12 @@ impl IommuUnit for VtD {
             did,
             root: root_pa,
             tables: Mutex::new(alloc::vec![root]),
+            reserved: self
+                .dmar
+                .reserved_for(r.segment, r.bus, r.device, r.function, cfg_read),
         };
         // What the firmware keeps doing DMA to for this device.
-        for (start, len) in self
-            .dmar
-            .reserved_for(r.segment, r.bus, r.device, r.function, cfg_read)
-        {
+        for &(start, len) in &domain.reserved {
             if domain
                 .map_pages(start, len, vtd::SL_READ | vtd::SL_WRITE)
                 .is_err()
