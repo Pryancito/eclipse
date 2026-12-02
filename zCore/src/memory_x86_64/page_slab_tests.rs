@@ -223,3 +223,22 @@ fn a_class_keeps_up_to_its_empty_pages_for_the_next_burst() {
         unsafe { c.alloc(i, || panic!("took a frame with pages kept")) }.unwrap();
     }
 }
+
+#[test]
+fn only_an_object_start_of_the_right_class_is_an_object() {
+    let mut pages = Pages::new();
+    let mut c = Class::with_keep(1);
+    let o = unsafe { c.alloc(2, || pages.take()) }.unwrap();
+    let page = o & !(PAGE - 1);
+    unsafe {
+        assert!(is_object(o, 2));
+        assert!(!is_object(o, 3), "another class");
+        assert!(!is_object(o + 8, 2), "inside an object");
+        assert!(is_object(page + 64, 2));
+        assert!(
+            !is_object(page + 64 * per_page(2), 2),
+            "the header end of the page"
+        );
+        assert!(!is_object(o, CLASSES), "no such class");
+    }
+}
