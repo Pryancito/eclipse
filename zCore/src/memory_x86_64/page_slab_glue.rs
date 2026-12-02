@@ -1,10 +1,21 @@
 //! The glue of [`super::page_slab`] in the bare-metal allocator: its pages
-//! are frames from the frame allocator, seen through the linear map; a
-//! bitmap over frames says which are slab pages; one lock per class.
+//! are 4 KiB blocks of the buddy heap itself, in the static arena or in a
+//! region the heap grew into; two bitmaps (the arena's pages, the frames
+//! of the linear map) say which are slab pages; one lock per class.
+//!
+//! Pages from the buddy, not from the frame allocator: a slab of frames
+//! beside a 512 MiB arena left the arena idle while small objects took
+//! RAM the processes needed, and the heap's ceiling and its gate on mmap
+//! (`kmem::admit_heap`) counted the idle arena as room. A process filling
+//! the kernel heap then ran the machine out of frames before the gate
+//! said no, and the shell died with it. Inside the buddy the slab is under
+//! the same ceiling, growth and gate as every other block.
 
 use super::page_slab::{self, Class, Owned};
 use super::{HeldByCurrentCpu, Mutex};
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::alloc::Layout;
+use core::ptr::NonNull;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// Off until boot turns it on (`main`), once the frame allocator
 /// and the linear map are up: an allocation before that took a
@@ -15,19 +26,47 @@ static ON: AtomicBool = AtomicBool::new(false);
 static CLASSES: [Mutex<Class>; page_slab::CLASSES] =
     [const { Mutex::new(Class::new()) }; page_slab::CLASSES];
 
+/// Slab pages in regions the heap grew into, by frame.
 static OWNED: Owned = Owned::new();
+
+/// Slab pages in the static arena, by page of the arena: its pages are
+/// in the kernel image's mapping, not the linear map.
+static ARENA_OWNED: Owned = Owned::new();
+/// One bit more than the arena's pages: an arena not aligned to a page
+/// touches one page more.
+static ARENA_WORDS: [AtomicU64; super::KERNEL_HEAP_SIZE / page_slab::PAGE / 64 + 1] =
+    [const { AtomicU64::new(0) }; super::KERNEL_HEAP_SIZE / page_slab::PAGE / 64 + 1];
+
+/// This CPU is taking a frame for a slab page (see [`alloc`]).
+static REFILLING: [AtomicBool; kernel_hal::cpu_topology::PERCPU_SLOTS] =
+    [const { AtomicBool::new(false) }; kernel_hal::cpu_topology::PERCPU_SLOTS];
 
 /// Slab pages held, all classes.
 static PAGES: AtomicUsize = AtomicUsize::new(0);
 
+/// Bytes of the objects out of their pages, all classes: live ones and
+/// the ones the per-CPU front cache holds. Counted here, on the slab's
+/// own path (a front-cache miss or overflow), and not on every
+/// allocation: a bitmap test and two counters there cost the heap's
+/// hottest path 4 % of the kernel's instructions on fork and mmap.
+static OUT: AtomicUsize = AtomicUsize::new(0);
+
 /// Frees refused as not a block of a slab page (leaked).
 pub static REFUSED: AtomicUsize = AtomicUsize::new(0);
 
-/// On only once its bitmap is in: one bit per frame up to the
-/// end of RAM, on frames of its own (2 MiB for 64 GiB).
+/// On only once its bitmaps are in: one bit per page of the arena
+/// (16 KiB, static), one per frame up to the end of RAM, on frames
+/// of its own (2 MiB for 64 GiB).
 pub fn set_enabled(on: bool) -> bool {
     if on && !OWNED.installed() && !install_bitmap() {
         return false;
+    }
+    if on {
+        ARENA.store(
+            super::HEAP_ARENA_START.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        ARENA_OWNED.install(&ARENA_WORDS);
     }
     ON.store(on, Ordering::Relaxed);
     true
@@ -69,10 +108,38 @@ pub fn bytes() -> usize {
     PAGES.load(Ordering::Relaxed) * page_slab::PAGE
 }
 
+/// Bytes of objects out of their pages (see [`OUT`]).
+pub fn out_bytes() -> usize {
+    OUT.load(Ordering::Relaxed)
+}
+
 /// The linear map's offset, kept here when the bitmap goes in:
 /// asked on every allocation and free, and the HAL's own is a
 /// call through its config.
 static BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// The arena's first byte, kept here with [`BASE`].
+static ARENA: AtomicUsize = AtomicUsize::new(0);
+
+/// The page of the arena `addr` is in, counted from the page its first
+/// byte is in: the arena is an array of words, aligned to 8 and not to a
+/// page, so its pages are the machine's, not 4 KiB steps from its start.
+/// Counted from its start, one buddy page straddled two bits, and the
+/// buddy blocks on the page after a slab page passed for its objects.
+fn arena_page_of(addr: usize) -> Option<usize> {
+    let start = ARENA.load(Ordering::Relaxed);
+    let off = addr.checked_sub(start)?;
+    (off < super::KERNEL_HEAP_SIZE)
+        .then_some((addr >> super::PAGE_BITS) - (start >> super::PAGE_BITS))
+}
+
+/// The bitmap and bit of the page `addr` is in.
+fn bit_of(addr: usize) -> Option<(&'static Owned, usize)> {
+    match arena_page_of(addr) {
+        Some(p) => Some((&ARENA_OWNED, p)),
+        None => frame_of(addr).map(|f| (&OWNED, f)),
+    }
+}
 
 fn frame_of(addr: usize) -> Option<usize> {
     let base = BASE.load(Ordering::Relaxed);
@@ -86,41 +153,111 @@ pub fn owns(addr: usize) -> bool {
     // Asked on every free from the first one, before the HAL has
     // its config: the linear map's offset is not readable then,
     // and nothing can be a slab page before the bitmap is in.
-    OWNED.installed() && frame_of(addr).is_some_and(|f| OWNED.test(f))
+    ARENA_OWNED.installed() && bit_of(addr).is_some_and(|(b, i)| b.test(i))
+}
+
+fn page_layout() -> Layout {
+    // SAFETY: a power of two, aligned to itself.
+    unsafe { Layout::from_size_align_unchecked(page_slab::PAGE, page_slab::PAGE) }
+}
+
+/// A 4 KiB block of the buddy, or `None`: none free, or this CPU
+/// holds the heap lock. Not grown here: a small object the slab
+/// cannot place goes to the buddy, whose refusal grows the heap.
+fn take_page() -> Option<usize> {
+    let heap = &super::HEAP_ALLOCATOR.0;
+    if heap.held_by_current_cpu() {
+        return None;
+    }
+    heap.lock()
+        .alloc(page_layout())
+        .ok()
+        .map(|p| p.as_ptr() as usize)
+}
+
+/// A slab page back to the buddy, cleared from its bitmap first. One
+/// this CPU cannot give back (it holds the heap lock) is leaked, with
+/// a line.
+fn give_page(page: usize) {
+    if let Some((b, i)) = bit_of(page) {
+        b.clear(i);
+    }
+    PAGES.fetch_sub(1, Ordering::Relaxed);
+    let heap = &super::HEAP_ALLOCATOR.0;
+    if heap.held_by_current_cpu() {
+        return refuse(page, "empty page, heap lock held by this CPU");
+    }
+    // SAFETY: a block `take_page` had from the buddy, of this layout,
+    // off every class list.
+    unsafe {
+        heap.lock()
+            .dealloc(NonNull::new_unchecked(page as *mut u8), page_layout());
+    }
 }
 
 /// An object of class `i`, or null: off, the class lock is this
-/// CPU's already, or no frame. The caller falls back to the buddy.
+/// CPU's already, or no page. The caller falls back to the buddy.
 pub fn alloc(i: usize) -> *mut u8 {
     if !enabled() || CLASSES[i].held_by_current_cpu() {
         return core::ptr::null_mut();
     }
     // SAFETY (both `alloc`s): the class's pages are its own
-    // (`free`), and a new page is a frame just taken, marked a
-    // slab page before its first object leaves.
+    // (`free`), and a new page is a buddy block just taken, marked
+    // a slab page before its first object leaves.
     if let Some(o) = unsafe { CLASSES[i].lock().alloc(i, || None) } {
+        OUT.fetch_add(page_slab::class_size(i), Ordering::Relaxed);
         return o as *mut u8;
     }
-    // No partial page. The frame is taken OFF the class lock: a
-    // frame allocator short of frames runs the shrinkers, and
-    // what they free may be objects of this very class.
-    let Some(pa) = super::frame_alloc(1, 0) else {
+    // No partial page. The page is taken OFF the class lock, so the
+    // class lock is never held while the heap lock is taken, and
+    // once per CPU at a time, so nothing under it can come back
+    // here for another page. A nested one goes to the buddy.
+    let slot = super::percpu_counter::this_slot();
+    if REFILLING[slot].swap(true, Ordering::Acquire) {
+        return core::ptr::null_mut();
+    }
+    let got = take_page();
+    REFILLING[slot].store(false, Ordering::Release);
+    let Some(page) = got else {
         return core::ptr::null_mut();
     };
-    let mut fresh = Some(pa);
+    let Some((bits, bit)) = bit_of(page).filter(|_| page % page_slab::PAGE == 0) else {
+        // Neither the arena nor the linear map, or not a whole
+        // page: not one the bitmaps can name, so not one a free
+        // could find.
+        PAGES.fetch_add(1, Ordering::Relaxed);
+        give_page(page);
+        return core::ptr::null_mut();
+    };
+    let mut fresh = Some(page);
     let obj = unsafe {
         CLASSES[i].lock().alloc(i, || {
-            let pa = fresh.take()?;
-            OWNED.set(pa >> super::PAGE_BITS);
+            let page = fresh.take()?;
+            bits.set(bit);
             PAGES.fetch_add(1, Ordering::Relaxed);
-            Some(kernel_hal::mem::phys_to_virt(pa))
+            Some(page)
         })
     };
-    // Another CPU filled the list in between: the frame goes back.
-    if let Some(pa) = fresh {
-        super::frame_dealloc(pa);
+    // Another CPU filled the list in between: the page goes back.
+    if let Some(page) = fresh {
+        PAGES.fetch_add(1, Ordering::Relaxed);
+        give_page(page);
     }
-    obj.map_or(core::ptr::null_mut(), |o| o as *mut u8)
+    obj.map_or(core::ptr::null_mut(), |o| {
+        OUT.fetch_add(page_slab::class_size(i), Ordering::Relaxed);
+        o as *mut u8
+    })
+}
+
+/// Whether `addr`, inside a slab page, is the start of an object of
+/// `size` bytes, a power of two: the buddy's rounding of a block, and
+/// the front cache's class. Without [`page_slab::class_of`]'s
+/// rounding: asked on every free and every front-cache pop.
+pub fn is_object_pow2(addr: usize, size: usize) -> bool {
+    let i = (size.trailing_zeros() as usize).wrapping_sub(page_slab::MIN_SHIFT);
+    // SAFETY: `owns(addr)`, checked by the caller. A class out of
+    // range is refused here.
+    i < page_slab::CLASSES && unsafe { page_slab::is_object(addr, i) }
 }
 
 /// Give back a block of a slab page. A block that is not an
@@ -140,14 +277,14 @@ pub fn free(ptr: *mut u8) {
     let mut gone = None;
     // SAFETY: as above. A page given up is off the class's list
     // when the lock goes, so nothing can take an object of it;
-    // its frame goes back off the lock, cleared from the bitmap
-    // first.
+    // it goes back to the buddy off the lock, cleared from the
+    // bitmap first.
     let r = unsafe { CLASSES[i].lock().free(i, addr, |page| gone = Some(page)) };
+    if r.is_ok() {
+        OUT.fetch_sub(page_slab::class_size(i), Ordering::Relaxed);
+    }
     if let Some(page) = gone {
-        let pa = kernel_hal::mem::virt_to_phys(page);
-        OWNED.clear(pa >> super::PAGE_BITS);
-        PAGES.fetch_sub(1, Ordering::Relaxed);
-        super::frame_dealloc(pa);
+        give_page(page);
     }
     if let Err(fault) = r {
         refuse(

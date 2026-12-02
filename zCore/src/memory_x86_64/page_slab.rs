@@ -1,31 +1,31 @@
-//! Small kernel objects on whole pages taken straight from the frame
-//! allocator: Linux's slab, in its simplest shape.
+//! Small kernel objects packed on whole 4 KiB pages: Linux's slab, in its
+//! simplest shape.
 //!
 //! The buddy heap is one arena that grows in chunks up to a ceiling (RAM/8,
-//! between 2 and 8 GiB). Everything small went there, so a burst of small
-//! objects (a `VmMapping` is 336 bytes, and a program can make a million of
-//! them) ran the arena to its ceiling while the machine still had RAM, and
-//! the next allocation was a panic. Linux has no such arena: `kmalloc-512`
-//! takes a page from the page allocator when its slabs are full and gives it
-//! back when the page is empty again.
+//! between 2 and 8 GiB). Every small block went straight into it, so a
+//! burst of small objects (a `VmMapping` is 336 bytes, and a program can
+//! make a million of them) left free bytes scattered between live ones
+//! when it ended: no block big enough for the next large request, and no
+//! grown region whole enough to give back. Linux keeps `kmalloc-512` on
+//! pages of their own for that reason.
 //!
 //! This does the same for the classes 16..=512 bytes. A slab is one 4 KiB
-//! page; its objects start at offset 0, naturally aligned, and a 32-byte
-//! [`Header`] sits at the end of the page. Free objects are an intrusive
-//! list inside the page. A class keeps a list of its partial pages; a full
-//! page is on no list (its objects find it by address), and an empty page
-//! goes back to the frame allocator unless it is the one empty page the class
-//! keeps for the next allocation.
+//! page, a block of the buddy itself (see the glue for why not frames); its
+//! objects start at offset 0, naturally aligned, and a 32-byte [`Header`]
+//! sits at the end of the page. Free objects are an intrusive list inside
+//! the page. A class keeps a list of its partial pages; a full page is on
+//! no list (its objects find it by address), and an empty page goes back to
+//! the buddy, whole, unless the class keeps it for its next allocations.
 //!
-//! The per-CPU front cache (`slab` in `memory_x86_64.rs`) still sits in
-//! front: an object freed there is reused without coming here.
+//! The per-CPU front cache (`front_cache.rs`) still sits in front: an
+//! object freed there is reused without coming here.
 //!
-//! Which pages are slab pages is a bitmap over physical frames
-//! ([`Owned`]), so that a free can be routed without trusting the page's own
-//! bytes, and a pointer into some other page can never be taken for one.
+//! Which pages are slab pages is a bitmap ([`Owned`]), so that a free can be
+//! routed without trusting the page's own bytes, and a pointer into some
+//! other page can never be taken for one.
 //!
 //! The page logic below works on addresses and is tested on the host; the
-//! glue (frames, locks, the bitmap) is in `memory_x86_64.rs`.
+//! glue (pages, locks, the bitmaps) is in `page_slab_glue.rs`.
 
 use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
@@ -108,7 +108,7 @@ pub struct Class {
 
 /// Empty pages a class keeps for its next allocations instead of giving
 /// them back (64 KiB a class, 384 KiB in all). With one, every fork took
-/// and gave back a run of frames (its objects come and go together), and
+/// and gave back a run of pages (its objects come and go together), and
 /// laid out each page again: fork measured 11 % slower than the buddy.
 pub const KEEP_EMPTY: usize = 16;
 
@@ -301,7 +301,28 @@ pub unsafe fn class_of_page(addr: usize) -> Option<usize> {
     ((*h).magic == MAGIC).then_some((*h).class as usize)
 }
 
-/// One bit per physical frame: set while the frame is a slab page.
+/// Whether `addr` is the start of an object of class `i` on its slab page:
+/// the page's header names class `i`, and `addr` is on an object boundary
+/// inside the object area (not in the header). What a free is checked
+/// against before anything reads or writes the block, the front cache
+/// included: the bitmap only says the page is a slab page.
+///
+/// # Safety
+/// The page is a live slab page.
+pub unsafe fn is_object(addr: usize, i: usize) -> bool {
+    if i >= CLASSES || class_of_page(addr) != Some(i) {
+        return false;
+    }
+    // Masks, not `%` and `/`: asked on every free and every front-cache
+    // pop of a slab object. The same as "a multiple of the size, below
+    // `per_page` objects": the sizes are powers of two.
+    let size = class_size(i);
+    let off = addr & (PAGE - 1);
+    off & (size - 1) == 0 && off + size <= PAGE - HDR
+}
+
+/// One bit per page (a frame, or a page of the arena): set while the page
+/// is a slab page.
 ///
 /// Its words are installed once at boot ([`Owned::install`]), sized to the
 /// machine's RAM: a `static` big enough for the 64 GiB the frame allocator

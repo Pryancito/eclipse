@@ -75,7 +75,10 @@ pub const FREES_PER_CPU: usize = 256;
 /// and only the alignment is left: an aligned wild link is then
 /// followed, as every link used to be.
 fn owns(addr: usize, size: usize) -> bool {
-    super::page_slab_glue::owns(addr) || heap_regions::check(addr, size, size).is_none()
+    if super::page_slab_glue::owns(addr) {
+        return super::page_slab_glue::is_object_pow2(addr, size);
+    }
+    heap_regions::check(addr, size, size).is_none()
 }
 
 /// What [`try_free`] did with a block.
