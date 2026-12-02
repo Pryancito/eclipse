@@ -1594,6 +1594,10 @@ cfg_if! {
         /// allocation had just been refused.
         static HEAP_ROUNDED: BatchedCounter<{ 64 * 1024 }> = BatchedCounter::new();
 
+        /// The part of [`HEAP_ROUNDED`] on slab pages (`page_slab`): not in
+        /// the buddy's arena, so not what its growth is measured on.
+        static SLAB_ROUNDED: BatchedCounter<{ 64 * 1024 }> = BatchedCounter::new();
+
         /// [`HEAP_ROUNDED`], for the diagnostics.
         #[allow(dead_code)]
         pub fn heap_used_rounded() -> usize {
@@ -1613,14 +1617,16 @@ cfg_if! {
             heap_used_rounded().max(heap_used())
         }
 
+        /// The buddy's arena and growth, plus the slab pages (`page_slab`):
+        /// everything the heap holds.
         pub fn heap_total() -> usize {
-            HEAP_TOTAL.load(Ordering::Relaxed)
+            HEAP_TOTAL.load(Ordering::Relaxed) + heap_slab_bytes()
         }
 
         /// Bytes the heap has taken from the frame allocator past its static
         /// arena: frames that are heap now, counted as used frames by [`stats`].
         pub fn heap_grown() -> usize {
-            heap_total().saturating_sub(KERNEL_HEAP_SIZE)
+            HEAP_TOTAL.load(Ordering::Relaxed).saturating_sub(KERNEL_HEAP_SIZE)
         }
 
         /// The most the heap can reach from here: what it holds now, plus
@@ -1648,12 +1654,18 @@ cfg_if! {
         /// The heap's size now plus the RAM it may grow into while `pct`
         /// percent of RAM stays free, up to [`heap_max_total`].
         fn heap_reach_leaving(pct: usize) -> usize {
-            let total = heap_total();
+            let total = HEAP_TOTAL.load(Ordering::Relaxed);
+            let slab = heap_slab_bytes();
             let ram = TOTAL_MEMORY.load(Ordering::Relaxed);
             let room = ram
                 .saturating_sub(FRAMES_USED.get())
                 .saturating_sub(ram / 100 * pct);
-            total.saturating_add(room).min(heap_max_total()).max(total)
+            // Slab pages come from RAM with no ceiling: with the slab on,
+            // all the room is reachable (by small objects at least).
+            if page_slab_on() {
+                return total.saturating_add(slab).saturating_add(room);
+            }
+            total.saturating_add(room).min(heap_max_total()).max(total) + slab
         }
 
         // ── Elastic heap ────────────────────────────────────────────────────
@@ -2227,6 +2239,11 @@ cfg_if! {
                 return;
             }
             slab::drain(|block, size| {
+                // A block of a slab page goes back to its page.
+                if page_slab_glue::owns(block) {
+                    page_slab_glue::free(block as *mut u8);
+                    return;
+                }
                 // SAFETY: a cached block is one the buddy handed out, of
                 // exactly this class; `size` is its power-of-two size and its
                 // alignment, which is how the buddy rounded it.
@@ -2670,204 +2687,61 @@ cfg_if! {
         // Only enabled in the default build. `mem-debug` wants real buddy
         // round-trips for its canary/poison forensics, so it bypasses the cache.
         #[cfg(not(feature = "mem-debug"))]
-        mod slab {
-            use super::{
-                free_lists::{self, SlabCache},
-                free_ring, heap_regions, Mutex,
-            };
-            use core::alloc::Layout;
-            use kernel_hal::cpu_topology::PERCPU_SLOTS;
+        #[path = "memory_x86_64/front_cache.rs"]
+        mod slab;
 
-            /// One cache per CPU, and the reason this module exists at all.
-            ///
-            /// It used to be a single `Mutex<SlabCache>` for the whole machine,
-            /// and that is the shape that stops being a cache exactly when it
-            /// is needed. Both the alloc and the free path take it with
-            /// `try_lock` (see below), so under contention the loser does not
-            /// wait -- it takes a *cache miss* and falls through to the buddy,
-            /// which is the one global lock the cache exists to keep away from.
-            /// Measured on the host against `buddy_system_allocator 0.8` with a
-            /// fork-shaped mix (400 000 ops/thread, 16 B..4 KiB):
-            ///
-            /// ```text
-            /// design      1 thread   8 threads   buddy touches @8
-            /// buddy only      50 ns     1554 ns         6 400 000
-            /// one cache       20 ns      558 ns         2 054 884   <- was
-            /// per-CPU         20 ns       21 ns            31 945   <- is
-            /// ```
-            ///
-            /// At 8 threads two thirds of the traffic was reaching the buddy
-            /// anyway. Per-CPU it is 1 %: 27x the throughput and 64x less
-            /// traffic to the global lock. SMP is on by default, so the
-            /// 8-thread column is the one that describes a boot.
-            ///
-            /// Per-CPU *with a lock*, not a lock-free per-CPU slot, because
-            /// the lock is doing a second job: `Mutex` here is the IRQ-off
-            /// ticket mutex, so holding it is what keeps an interrupt -- and
-            /// therefore a migration -- out of the middle of a list splice.
-            /// That is Linux's `local_lock` in SLUB, for the same reason. The
-            /// cost is an uncontended acquire, which is what the single cache
-            /// already paid on its best day.
-            ///
-            /// Indexed by [`percpu_slot`], the dense slot the rest of the
-            /// kernel indexes per-CPU tables with (`ipi.rs` does the same), so
-            /// a `cpu_id()` that names no CPU lands in the quarantine slot
-            /// rather than out of bounds or in CPU 0's cache.
-            ///
-            /// A block freed on one CPU and never reallocated there stays in
-            /// that CPU's list; the CPU that wants it takes a miss and goes to
-            /// the buddy, as it would have anyway. What is NOT allowed is a
-            /// block in two lists, and nothing can put it there: a block is in
-            /// a list only between its free and its next alloc, and only the
-            /// CPU that freed it put it in one.
-            static SLAB: [Mutex<SlabCache>; PERCPU_SLOTS] =
-                [const { Mutex::new(SlabCache::new()) }; PERCPU_SLOTS];
+        // ── Page slab ───────────────────────────────────────────────────────
+        //
+        // The glue of `page_slab`: its pages are frames from the frame
+        // allocator, seen through the linear map; a bitmap over frames says
+        // which are slab pages; one lock per class. See `page_slab` for why.
 
-            /// Who freed each cached block, newest last, one ring per CPU. See
-            /// [`free_ring`].
-            ///
-            /// Per CPU for the same reason as the cache: one machine-wide ring
-            /// put a `fetch_add` on its shared cursor, and seven stores into a
-            /// slot another CPU had just written, on every cached free. A ring
-            /// per CPU is also the one that holds the answer: a block is
-            /// cached, and so popped and checked, on the CPU that freed it.
-            pub static FREES: [free_ring::FreeRing<FREES_PER_CPU>; PERCPU_SLOTS] =
-                [const { free_ring::FreeRing::new() }; PERCPU_SLOTS];
+        #[cfg(not(feature = "mem-debug"))]
+        #[path = "memory_x86_64/page_slab_glue.rs"]
+        mod page_slab_glue;
 
-            /// Frees each CPU's ring remembers. The old shared ring held 4096,
-            /// about 512 per CPU on an eight-core machine; 256 keeps the 65
-            /// rings under 1 MiB of BSS (56 bytes a slot).
-            pub const FREES_PER_CPU: usize = 256;
-
-            /// Whether a link may be followed: a block of `size` bytes, aligned
-            /// to it, inside the heap. Before `init`, or once the registry has
-            /// lost track of a growth, [`heap_regions::check`] has no opinion
-            /// and only the alignment is left: an aligned wild link is then
-            /// followed, as every link used to be.
-            fn owns(addr: usize, size: usize) -> bool {
-                heap_regions::check(addr, size, size).is_none()
+        /// Bytes of slab pages the kernel holds (`page_slab`), 0 when it is
+        /// off or in a `mem-debug` build.
+        pub fn heap_slab_bytes() -> usize {
+            #[cfg(not(feature = "mem-debug"))]
+            {
+                page_slab_glue::bytes()
             }
-
-            /// What [`try_free`] did with a block.
-            pub enum Freed {
-                /// In the cache.
-                Cached,
-                /// The caller must hand it to the buddy.
-                ToBuddy,
-                /// Already free: reported and not freed again. The caller must
-                /// not count it either -- its first free already did.
-                Refused,
+            #[cfg(feature = "mem-debug")]
+            {
+                0
             }
+        }
 
-            /// Serve `layout` from the front cache, or null on a miss. A pure
-            /// block-provider — the caller owns the live-heap accounting.
-            ///
-            /// Uses `try_lock` instead of `lock` so that re-entrant callers
-            /// (e.g. an interrupt that fires while the same CPU already holds
-            /// SLAB) get a cache miss and fall through to the buddy allocator
-            /// rather than spinning forever on a lock they already own.
-            #[inline]
-            pub fn try_alloc(slot: usize, layout: Layout) -> *mut u8 {
-                let Some(i) = free_lists::cache_slot(layout) else {
-                    return core::ptr::null_mut();
-                };
-                let Some(mut c) = SLAB[slot].try_lock() else {
-                    return core::ptr::null_mut();
-                };
-                match unsafe { c.pop(i, owns) } {
-                    Ok(Some(block)) => block as *mut u8,
-                    Ok(None) => core::ptr::null_mut(),
-                    Err(broken) => {
-                        // Off the lock first: the report formats, and whatever
-                        // it allocates must find the cache usable.
-                        drop(c);
-                        super::report_broken_free_block(broken, free_lists::class_size(i));
-                        core::ptr::null_mut()
-                    }
-                }
+        /// Bytes of live objects on slab pages, rounded to their class.
+        pub fn heap_slab_live() -> usize {
+            SLAB_ROUNDED.get()
+        }
+
+        /// Whether small blocks go to slab pages (`page_slab`).
+        fn page_slab_on() -> bool {
+            #[cfg(not(feature = "mem-debug"))]
+            {
+                page_slab_glue::enabled()
             }
-
-            /// Return a freed block to the front cache, leaving `rets` in
-            /// [`FREES`] when it is cached. `ToBuddy` means the class is out of
-            /// range, the cache is full, or the lock is already held -- in all
-            /// cases the caller must hand the block to the buddy.
-            ///
-            /// Uses `try_lock` instead of `lock` for the same re-entrancy safety
-            /// reason as `try_alloc`.
-            #[inline]
-            /// Empty every CPU's cache, handing each block to `give` with its
-            /// class size. A cache whose lock is held right now (its CPU is in
-            /// the middle of an alloc or a free) is skipped rather than waited
-            /// on; the next drain gets it.
-            ///
-            /// `give` runs under that cache's lock. Taking the buddy's lock
-            /// there is safe: nothing holds the buddy's lock and then asks for
-            /// a cache's, since both paths use the cache with `try_lock` and
-            /// let go of it before they touch the buddy.
-            pub fn drain(mut give: impl FnMut(usize, usize)) {
-                for cache in SLAB.iter() {
-                    let mut broken = None;
-                    if let Some(mut c) = cache.try_lock() {
-                        'classes: for i in 0..free_lists::NUM_CLASSES {
-                            loop {
-                                match unsafe { c.pop(i, owns) } {
-                                    Ok(Some(block)) => give(block, free_lists::class_size(i)),
-                                    Ok(None) => break,
-                                    Err(b) => {
-                                        broken = Some((b, free_lists::class_size(i)));
-                                        break 'classes;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    // Off the lock, as in `try_alloc`: the report formats.
-                    if let Some((b, size)) = broken {
-                        super::report_broken_free_block(b, size);
-                    }
-                }
+            #[cfg(feature = "mem-debug")]
+            {
+                false
             }
+        }
 
-            /// Bytes every CPU's cache holds, the caches busy right now left
-            /// out. Counted as free by the heap's figures, and as in use by
-            /// the buddy, which cannot merge them.
-            pub fn cached_bytes() -> usize {
-                SLAB.iter()
-                    .filter_map(|c| c.try_lock())
-                    .map(|c| {
-                        (0..free_lists::NUM_CLASSES)
-                            .map(|i| c.count(i) as usize * free_lists::class_size(i))
-                            .sum::<usize>()
-                    })
-                    .sum()
+        /// `SLAB=0`: every small block from the buddy heap, as before.
+        /// Whether it took (the bitmap needs frames of its own).
+        #[allow(dead_code)]
+        pub fn set_page_slab(on: bool) -> bool {
+            #[cfg(not(feature = "mem-debug"))]
+            {
+                page_slab_glue::set_enabled(on)
             }
-
-            pub fn try_free(
-                slot: usize,
-                ptr: *mut u8,
-                layout: Layout,
-                rets: [usize; free_ring::DEPTH],
-            ) -> Freed {
-                let Some(i) = free_lists::cache_slot(layout) else {
-                    return Freed::ToBuddy;
-                };
-                let Some(mut c) = SLAB[slot].try_lock() else {
-                    return Freed::ToBuddy;
-                };
-                match unsafe { c.push(i, ptr as usize) } {
-                    Ok(true) => {
-                        // Under the lock: nothing can pop the block, write into
-                        // it and be caught before its freer is on record.
-                        FREES[slot].note(ptr as usize, rets);
-                        Freed::Cached
-                    }
-                    Ok(false) => Freed::ToBuddy,
-                    Err(broken) => {
-                        drop(c);
-                        super::report_broken_free_block(broken, free_lists::class_size(i));
-                        Freed::Refused
-                    }
-                }
+            #[cfg(feature = "mem-debug")]
+            {
+                let _ = on;
+                false
             }
         }
 
@@ -3075,6 +2949,15 @@ cfg_if! {
                 #[cfg(not(feature = "mem-debug"))]
                 let p = {
                     let cached = slab::try_alloc(slot, ext);
+                    // A miss: a small block from a slab page, off the buddy
+                    // and its ceiling (`page_slab`). Null (off, no frame)
+                    // falls through to the buddy.
+                    let cached = if cached.is_null() {
+                        page_slab::class_of(ext.size(), ext.align())
+                            .map_or(core::ptr::null_mut(), page_slab_glue::alloc)
+                    } else {
+                        cached
+                    };
                     if cached.is_null() {
                         // See `report_heap_reentrancy`: asked BEFORE a ticket is
                         // drawn, because a drawn ticket can never be given back.
@@ -3192,9 +3075,15 @@ cfg_if! {
                     HEAP_USED.add_on(slot, sz as isize);
                     let used = HEAP_USED.approx();
                     HEAP_ROUNDED.add_on(slot, buddy_block_size(ext) as isize);
+                    #[cfg(not(feature = "mem-debug"))]
+                    if page_slab_glue::owns(p as usize) {
+                        SLAB_ROUNDED.add_on(slot, buddy_block_size(ext) as isize);
+                    }
                     HEAP_LIVE.add_on(slot, bucket_of(sz), 1);
                     hot_track(slot, sz, 1);
-                    try_grow_heap(HEAP_ROUNDED.approx());
+                    // What the buddy holds: a slab object is on a page of its
+                    // own and does not fill the arena the growth is for.
+                    try_grow_heap(HEAP_ROUNDED.approx().saturating_sub(SLAB_ROUNDED.approx()));
                     note_heap_pressure(used, p as usize, sz);
                     if sz >= BIG_ALLOC_MIN {
                         track_big_alloc(p as usize, sz);
@@ -3248,8 +3137,15 @@ cfg_if! {
                 //
                 // Leaking the block is the right refusal: a leak is bytes, and
                 // the alternative is the machine.
-                if let Some(fault) =
-                    heap_regions::check(ptr as usize, sz + REDZONE, layout.align())
+                // A block of a slab page is not in the buddy's regions: the
+                // slab checks it against its page instead (`page_slab`).
+                #[cfg(not(feature = "mem-debug"))]
+                let from_pages = page_slab_glue::owns(ptr as usize);
+                #[cfg(feature = "mem-debug")]
+                let from_pages = false;
+                if let Some(fault) = (!from_pages)
+                    .then(|| heap_regions::check(ptr as usize, sz + REDZONE, layout.align()))
+                    .flatten()
                 {
                     report_wild_block("dealloc", fault, ptr as usize, sz, layout.align());
                     return;
@@ -3298,6 +3194,9 @@ cfg_if! {
                 }
                 HEAP_USED.add_on(slot, (sz as isize).wrapping_neg());
                 HEAP_ROUNDED.add_on(slot, (buddy_block_size(ext) as isize).wrapping_neg());
+                if from_pages {
+                    SLAB_ROUNDED.add_on(slot, (buddy_block_size(ext) as isize).wrapping_neg());
+                }
                 HEAP_LIVE.add_on(slot, bucket_of(sz), -1);
                 if sz >= BIG_ALLOC_MIN {
                     untrack_big_alloc(ptr as usize);
@@ -3309,7 +3208,10 @@ cfg_if! {
                     // allocator, i.e. once the kernel is already reporting a
                     // bug); a wedged CPU holding the heap lock with IRQs off is
                     // not.
-                    if self.0.held_by_current_cpu() {
+                    if from_pages {
+                        #[cfg(not(feature = "mem-debug"))]
+                        page_slab_glue::free(ptr);
+                    } else if self.0.held_by_current_cpu() {
                         report_heap_reentrancy("dealloc (block leaked)", sz);
                     } else {
                         self.0.lock().dealloc(NonNull::new_unchecked(ptr), ext);
@@ -3494,6 +3396,13 @@ mod table_walk_tests;
 #[cfg_attr(feature = "libos", allow(dead_code))]
 #[path = "memory_x86_64/heap_regions.rs"]
 pub mod heap_regions;
+
+/// Small objects on whole pages from the frame allocator (Linux's slab).
+/// The page logic, tested on the host; the glue is the bare-metal
+/// allocator's (`page_slab_glue`), so in a libos or `mem-debug` build nothing calls it.
+#[cfg_attr(any(feature = "libos", feature = "mem-debug"), allow(dead_code))]
+#[path = "memory_x86_64/page_slab.rs"]
+pub mod page_slab;
 
 /// Regions the kernel heap owns right now, for `/proc/kheap`.
 #[allow(dead_code)]

@@ -577,6 +577,18 @@ impl KernelHandler for ZcoreKernelHandler {
             "KernelHeapFrontCache: {:>5} kB",
             memory::heap_front_cached() / 1024
         );
+        // Slab pages (`memory::page_slab`): what they hold, and the part of
+        // that in live objects. A big gap is pages pinned by a few objects.
+        let _ = writeln!(
+            s,
+            "KernelHeapSlab: {:>11} kB",
+            memory::heap_slab_bytes() / 1024
+        );
+        let _ = writeln!(
+            s,
+            "KernelHeapSlabLive: {:>7} kB",
+            memory::heap_slab_live() / 1024
+        );
         let _ = writeln!(s, "KernelHeapGrown: {:>10} kB", memory::heap_grown() / 1024);
         let _ = writeln!(
             s,

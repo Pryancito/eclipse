@@ -419,6 +419,17 @@ fn primary_main(config: kernel_hal::KernelConfig) {
         // loaded and no thread running through it (see
         // `kernel_hal::set_lazy_tlb`): on by default; `LAZYTLB=0` has them
         // interrupted for each one, as they were.
+        // Small kernel objects on slab pages taken from RAM (see
+        // `memory::page_slab`): on by default on x86_64; `SLAB=0` sends them
+        // to the buddy heap and its ceiling, as before.
+        #[cfg(all(target_arch = "x86_64", not(feature = "libos")))]
+        if kernel_hal::cmdline::is_off(&options.cmdline, "SLAB") {
+            klog_info!("Eclipse: small kernel objects from the buddy heap only (SLAB=0)");
+        } else if !memory::set_page_slab(true) {
+            klog_info!(
+                "Eclipse: no frames for the slab bitmap: small kernel objects from the buddy heap"
+            );
+        }
         if kernel_hal::cmdline::is_off(&options.cmdline, "LAZYTLB") {
             kernel_hal::set_lazy_tlb(false);
             klog_info!("Eclipse: every flush interrupts the CPUs with no thread too (LAZYTLB=0)");
