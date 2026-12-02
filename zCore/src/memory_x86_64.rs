@@ -1615,11 +1615,26 @@ cfg_if! {
         /// measures against: the heap's size now says nothing on a machine
         /// that has not needed to grow it yet. Allocates nothing.
         pub fn heap_limit() -> usize {
+            heap_reach_leaving(HEAP_LEAVE_FREE_PCT)
+        }
+
+        /// The most the heap can still grow to when it has to: what an
+        /// allocation the buddy refused may take, down to the last
+        /// [`HEAP_EMERGENCY_FREE_PCT`] of RAM. What `reclaimd` watches, so
+        /// that it kills before the heap is out of options (and not merely
+        /// out of the room it grows into ahead of demand). Allocates nothing.
+        pub fn heap_limit_emergency() -> usize {
+            heap_reach_leaving(HEAP_EMERGENCY_FREE_PCT)
+        }
+
+        /// The heap's size now plus the RAM it may grow into while `pct`
+        /// percent of RAM stays free, up to [`heap_max_total`].
+        fn heap_reach_leaving(pct: usize) -> usize {
             let total = heap_total();
             let ram = TOTAL_MEMORY.load(Ordering::Relaxed);
             let room = ram
                 .saturating_sub(FRAMES_USED.get())
-                .saturating_sub(ram / 100 * HEAP_LEAVE_FREE_PCT);
+                .saturating_sub(ram / 100 * pct);
             total.saturating_add(room).min(heap_max_total()).max(total)
         }
 
@@ -3308,6 +3323,11 @@ cfg_if! {
 
         #[allow(dead_code)]
         pub fn heap_limit() -> usize {
+            0
+        }
+
+        #[allow(dead_code)]
+        pub fn heap_limit_emergency() -> usize {
             0
         }
 

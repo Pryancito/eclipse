@@ -1561,6 +1561,13 @@ pub fn heap_limit() -> usize {
     heap_total()
 }
 
+/// The most the heap can reach in an emergency (mirrors
+/// `memory_x86_64::heap_limit_emergency`). This build's heap does not grow.
+#[allow(dead_code)]
+pub fn heap_limit_emergency() -> usize {
+    heap_total()
+}
+
 /// The heap's growth for the OOM report (mirrors
 /// `memory_x86_64::heap_grow_status`). This build's heap does not grow.
 #[allow(dead_code)]

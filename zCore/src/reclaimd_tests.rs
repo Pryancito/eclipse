@@ -215,3 +215,33 @@ fn both_lines_sit_above_the_frames_userspace_may_not_take() {
     // A machine whose processes have stopped at the reserve is an OOM.
     assert!(out_of_memory(total - reserve, total, 0));
 }
+
+/// A heap far from what it can reach is not short, and a hosted build (reach
+/// unknown, zero) never is.
+#[test]
+fn a_heap_with_room_is_not_short() {
+    assert!(!heap_short(100 * MIB, 8192 * MIB));
+    assert!(!heap_short(8192 * MIB, 0));
+}
+
+/// Within its headroom of the most it can reach, the heap is short: the kill
+/// must come while the kill itself can still allocate.
+#[test]
+fn a_heap_near_what_it_can_reach_is_short() {
+    let reach = 8192 * MIB;
+    assert_eq!(heap_headroom(reach), 256 * MIB);
+    assert!(heap_short(reach - 255 * MIB, reach));
+    assert!(!heap_short(reach - 257 * MIB, reach));
+    // `used` past `reach` (both move) is the same case, not an underflow.
+    assert!(heap_short(reach + MIB, reach));
+}
+
+/// The headroom scales with the heap, within its bounds, and never eats more
+/// than a quarter of a small fixed heap (aarch64, riscv64).
+#[test]
+fn the_headroom_is_bounded() {
+    assert_eq!(heap_headroom(2048 * MIB), 64 * MIB);
+    assert_eq!(heap_headroom(4096 * MIB), 128 * MIB);
+    assert_eq!(heap_headroom(64 * 1024 * MIB), 256 * MIB);
+    assert_eq!(heap_headroom(128 * MIB), 32 * MIB);
+}

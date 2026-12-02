@@ -385,3 +385,23 @@ async fn a_blocking_writer_gets_every_byte_through_a_slow_reader() {
     assert_eq!(writer.await, total);
     assert_eq!(got, total);
 }
+
+/// A queue that once held megabytes gives the block back when it is read
+/// empty: the old one kept it, uncharged, for as long as the socket lived,
+/// and a browser keeps dozens of such IPC channels open.
+#[test]
+fn a_drained_queue_gives_its_big_block_back() {
+    let (a, b) = pair();
+    fill(&a);
+    assert!(b.inner.lock().buffer.capacity() >= UNIX_STREAM_BUF_MAX);
+    let mut buf = vec![0u8; 1 << 20];
+    while !b.inner.lock().buffer.is_empty() {
+        read_now(&b, &mut buf);
+    }
+    let cap = b.inner.lock().buffer.capacity();
+    assert!(cap <= BUFFER_KEPT, "an empty queue kept {} bytes", cap);
+    // And the socket still works after the shrink.
+    assert_eq!(Socket::write(&*a, b"hola", None).unwrap(), 4);
+    assert_eq!(read_now(&b, &mut buf), 4);
+    assert_eq!(&buf[..4], b"hola");
+}
