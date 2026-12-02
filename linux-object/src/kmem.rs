@@ -282,6 +282,38 @@ pub fn default_limit() -> usize {
     kernel_hal::mem::kernel_heap_limit().max(total) / DEFAULT_SHARE_DIV
 }
 
+/// Whether the heap may take `n` more bytes for work that is not charged to
+/// any account, such as a new mapping (a `VmMapping` and its VMO): only the
+/// kernel's reserve applies, the [`RESERVE_DIV`]th every charge stays out of.
+///
+/// Without it, a program that maps without end (a thousand processes of
+/// 65 000 one-page mappings each, all under `vm.max_map_count`) filled the
+/// heap past its reserve and the kernel panicked on its next allocation.
+/// Linux fails that `mmap` with `ENOMEM` once the slab it needs is not there;
+/// this refuses it while the kernel still has its reserve to run on.
+pub fn admit_heap(n: usize) -> Result<(), Refusal> {
+    let (used, total) = kernel_hal::mem::kernel_heap_usage_approx();
+    let ok = heap_admits(n, used, total, kernel_hal::mem::kernel_heap_limit);
+    if !ok {
+        REFUSED.fetch_add(1, Ordering::Relaxed);
+        return Err(Refusal::Reserve);
+    }
+    Ok(())
+}
+
+/// [`admit_heap`] on given figures. `reach` is asked only near the edge.
+fn heap_admits(n: usize, used: usize, total: usize, reach: impl FnOnce() -> usize) -> bool {
+    if total == 0 {
+        return true;
+    }
+    let after = used.saturating_add(n);
+    if after <= total - total / RESERVE_DIV {
+        return true;
+    }
+    let reach = reach().max(total);
+    after <= reach - reach / RESERVE_DIV
+}
+
 /// Charges refused since boot, all processes and both reasons.
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 

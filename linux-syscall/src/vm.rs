@@ -10,6 +10,13 @@ use zircon_object::vm::{
     USER_ASPACE_BASE, USER_ASPACE_SIZE,
 };
 
+/// What a new mapping is taken to cost the kernel heap when it is admitted
+/// (`kmem::admit_heap`): about a `VmMapping`, a VMO and their bookkeeping.
+const MMAP_HEAP_COST: usize = 4096;
+
+/// `mmap` calls [`MMAP_HEAP_COST`] refused since boot.
+static MMAP_HEAP_REFUSED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// The largest length a single `mmap` / `brk` growth may ask for: what Linux
 /// refuses, and nothing more.
 ///
@@ -293,6 +300,24 @@ impl Syscall<'_> {
             return Err(LxError::EINVAL);
         }
         let len = roundup_pages(len);
+        // A new mapping takes kernel heap nobody is charged for (its
+        // `VmMapping`, its VMO, their page bookkeeping): refused, as Linux
+        // refuses it when the slab is gone, once the heap is into the
+        // kernel's reserve. A program that maps without end gets `ENOMEM`
+        // instead of taking the kernel down (`kmem::admit_heap`).
+        if linux_object::kmem::admit_heap(MMAP_HEAP_COST).is_err() {
+            // One line per power of two of them: a program that retries
+            // must not flood the console the shortage is read on.
+            let n = MMAP_HEAP_REFUSED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                error!(
+                    "mmap: len={:#x} refused with ENOMEM: the kernel heap is into its \
+                     reserve ({} such refusals since boot)",
+                    len, n
+                );
+            }
+            return Err(LxError::ENOMEM);
+        }
         // `offset` is the sixth raw machine word from userspace, and nothing
         // below treats it as anything but a trustworthy byte offset -- see
         // `validate_mmap_offset` for what that cost.

@@ -253,6 +253,28 @@ fn descriptors_in_flight_stop_past_the_limit_and_come_back_when_received() {
 }
 
 /// The queues themselves, written by a process whose limit is `limit`.
+#[test]
+fn a_mapping_is_admitted_out_of_the_reserve_without_asking_the_reach() {
+    // 1 GiB heap, 100 MiB used: far from the reserve.
+    assert!(heap_admits(4096, 100 << 20, 1 << 30, || panic!(
+        "reach asked"
+    )));
+    // No heap figures (the host build): nothing to refuse on.
+    assert!(heap_admits(usize::MAX, usize::MAX, 0, || panic!(
+        "reach asked"
+    )));
+}
+
+#[test]
+fn a_mapping_into_the_reserve_of_a_heap_that_cannot_grow_is_refused() {
+    let total = 1140 << 20;
+    // The heap at 1000 of 1140 MiB, nowhere to grow (reach = total): past
+    // the eighth kept for the kernel.
+    assert!(!heap_admits(4096, 1000 << 20, total, || total));
+    // The same heap with RAM left to grow into is not short.
+    assert!(heap_admits(4096, 1000 << 20, total, || 2 * total));
+}
+
 mod queues {
     extern crate std;
 
