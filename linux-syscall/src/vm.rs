@@ -399,6 +399,10 @@ impl Syscall<'_> {
             // any parent-child counter page) silently stopped sharing.
             if shared {
                 vmo.set_share_on_fork();
+            } else {
+                // Only its mappings reach it: what they all let go of goes
+                // back to the allocator (`VmObject::discard_unseen`).
+                vmo.set_anon_private();
             }
             // Demand-page anonymous memory (`map_range = false`) instead of
             // committing a zero frame for every page up front. Linux mmap does

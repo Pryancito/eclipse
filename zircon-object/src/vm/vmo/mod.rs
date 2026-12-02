@@ -342,6 +342,13 @@ pub struct VmObject {
     /// a field of `inner` because `clone_map` reads it with no other reason to
     /// take the object lock.
     share_on_fork: core::sync::atomic::AtomicBool,
+    /// `true` for the object of a Linux `mmap(MAP_PRIVATE | MAP_ANONYMOUS)`,
+    /// and only for it: nothing but its mappings reaches it (no handle, no
+    /// file, no loader keeping it to map again), so a page none of them
+    /// shows can never be read again and its frame may go back
+    /// ([`VmObject::discard_unseen`]). Every other object -- an ELF image,
+    /// a handle's VMO a process can map or read later -- keeps its frames.
+    anon_private: core::sync::atomic::AtomicBool,
     /// Byte offset into the backing FILE at which this object's contents
     /// start. A private file mapping bakes the `mmap` offset into its
     /// demand-paging source and maps the object at `vmo_offset == 0`, so
@@ -492,6 +499,7 @@ impl VmObject {
             kind: account_new(VmoKind::Paged, pages * PAGE_SIZE),
             accounted_bytes: pages * PAGE_SIZE,
             share_on_fork: core::sync::atomic::AtomicBool::new(false),
+            anon_private: core::sync::atomic::AtomicBool::new(false),
             file_offset: core::sync::atomic::AtomicUsize::new(0),
             trait_: VMObjectPaged::new(pages),
             inner: Mutex::new(VmObjectInner {
@@ -516,6 +524,7 @@ impl VmObject {
             kind: account_new(VmoKind::PagedSource, pages * PAGE_SIZE),
             accounted_bytes: pages * PAGE_SIZE,
             share_on_fork: core::sync::atomic::AtomicBool::new(false),
+            anon_private: core::sync::atomic::AtomicBool::new(false),
             file_offset: core::sync::atomic::AtomicUsize::new(0),
             unbounded: false,
             trait_: VMObjectPaged::new_with_source(pages, source),
@@ -541,6 +550,7 @@ impl VmObject {
             kind: account_new(VmoKind::PagedSource, pages * PAGE_SIZE),
             accounted_bytes: pages * PAGE_SIZE,
             share_on_fork: core::sync::atomic::AtomicBool::new(false),
+            anon_private: core::sync::atomic::AtomicBool::new(false),
             file_offset: core::sync::atomic::AtomicUsize::new(0),
             unbounded: false,
             trait_,
@@ -570,6 +580,7 @@ impl VmObject {
             kind: account_new(VmoKind::PagedSource, pages * PAGE_SIZE),
             accounted_bytes: pages * PAGE_SIZE,
             share_on_fork: core::sync::atomic::AtomicBool::new(false),
+            anon_private: core::sync::atomic::AtomicBool::new(false),
             file_offset: core::sync::atomic::AtomicUsize::new(0),
             unbounded: false,
             trait_: VMObjectPaged::new_borrowing(pages, cache, base_offset),
@@ -593,6 +604,7 @@ impl VmObject {
             kind: account_new(VmoKind::PagedSource, pages * PAGE_SIZE),
             accounted_bytes: pages * PAGE_SIZE,
             share_on_fork: core::sync::atomic::AtomicBool::new(false),
+            anon_private: core::sync::atomic::AtomicBool::new(false),
             file_offset: core::sync::atomic::AtomicUsize::new(0),
             unbounded: false,
             trait_: VMObjectPaged::new_borrowing_capped(pages, cache, base_offset, visible),
@@ -617,6 +629,7 @@ impl VmObject {
             kind: account_new(VmoKind::Physical, pages * PAGE_SIZE),
             accounted_bytes: pages * PAGE_SIZE,
             share_on_fork: core::sync::atomic::AtomicBool::new(false),
+            anon_private: core::sync::atomic::AtomicBool::new(false),
             file_offset: core::sync::atomic::AtomicUsize::new(0),
             trait_: VMObjectPhysical::new(paddr, pages),
             inner: Mutex::new(VmObjectInner::default()),
@@ -658,6 +671,7 @@ impl VmObject {
             kind: account_new(VmoKind::Contiguous, pages * PAGE_SIZE),
             accounted_bytes: pages * PAGE_SIZE,
             share_on_fork: core::sync::atomic::AtomicBool::new(false),
+            anon_private: core::sync::atomic::AtomicBool::new(false),
             file_offset: core::sync::atomic::AtomicUsize::new(0),
             trait_: VMObjectPaged::new_contiguous(pages, align_log2)?,
             inner: Mutex::new(VmObjectInner::default()),
@@ -683,6 +697,7 @@ impl VmObject {
             kind: account_new(VmoKind::Child, len),
             accounted_bytes: len,
             share_on_fork: core::sync::atomic::AtomicBool::new(false),
+            anon_private: core::sync::atomic::AtomicBool::new(false),
             file_offset: core::sync::atomic::AtomicUsize::new(0),
             trait_,
             inner: Mutex::new(VmObjectInner {
@@ -724,6 +739,7 @@ impl VmObject {
             kind: account_new(VmoKind::Child, size),
             accounted_bytes: size,
             share_on_fork: core::sync::atomic::AtomicBool::new(false),
+            anon_private: core::sync::atomic::AtomicBool::new(false),
             file_offset: core::sync::atomic::AtomicUsize::new(0),
             trait_: VMObjectSlice::new(self.trait_.clone(), offset, size),
             inner: Mutex::new(VmObjectInner {
@@ -898,6 +914,13 @@ impl VmObject {
         self.trait_.set_shared();
     }
 
+    /// Mark this object as the private anonymous memory of one Linux
+    /// `mmap`, reached only through its mappings (see the field).
+    pub fn set_anon_private(&self) {
+        self.anon_private
+            .store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Record the file offset this object's contents start at (see the
     /// field). Set once by the file mapping code right after creation.
     pub fn set_file_offset(&self, offset: usize) {
@@ -1010,11 +1033,22 @@ impl VmObject {
     /// (mozjemalloc, the JS GC, the JIT) only ever grew, until the OOM killer.
     pub fn discard_unseen(&self, except: Option<&VmMapping>, first: usize, end: usize) -> Discard {
         let end = end.min(self.len() / PAGE_SIZE);
-        if end <= first || self.is_shared_object() {
+        if end <= first
+            || self.is_shared_object()
+            || !self
+                .anon_private
+                .load(core::sync::atomic::Ordering::Relaxed)
+        {
             return Discard::Refused;
         }
         // A zircon-style clone reads through this object: its pages are seen.
-        if self.inner.lock().children.iter().any(|c| c.strong_count() != 0) {
+        if self
+            .inner
+            .lock()
+            .children
+            .iter()
+            .any(|c| c.strong_count() != 0)
+        {
             return Discard::Seen;
         }
         let Some(maps) = self.trait_.private_anon_mappings() else {
@@ -1027,7 +1061,10 @@ impl VmObject {
         if seen {
             return Discard::Seen;
         }
-        match self.trait_.decommit(first * PAGE_SIZE, (end - first) * PAGE_SIZE) {
+        match self
+            .trait_
+            .decommit(first * PAGE_SIZE, (end - first) * PAGE_SIZE)
+        {
             Ok(()) => Discard::Done,
             Err(_) => Discard::Refused,
         }
@@ -1128,6 +1165,7 @@ impl VmObject {
             kind: account_new(VmoKind::Paged, len),
             accounted_bytes: len,
             share_on_fork: core::sync::atomic::AtomicBool::new(false),
+            anon_private: core::sync::atomic::AtomicBool::new(false),
             file_offset: core::sync::atomic::AtomicUsize::new(0),
             unbounded: false,
             trait_,

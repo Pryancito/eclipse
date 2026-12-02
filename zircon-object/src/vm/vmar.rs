@@ -1,8 +1,8 @@
 use super::page_flags::PageFlags;
-#[path = "vmar/top_down.rs"]
-mod top_down;
 #[path = "vmar/discard.rs"]
 mod discard;
+#[path = "vmar/top_down.rs"]
+mod top_down;
 #[path = "vmar_vm_size.rs"]
 mod vmar_vm_size;
 use vmar_vm_size::VmSizeMeter;
