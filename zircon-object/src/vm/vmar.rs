@@ -1312,7 +1312,7 @@ impl VmAddressRegion {
                     inner.note_grown(delta);
                 } else {
                     // Anonymous tail, demand-paged: zero on first touch.
-                    let tail_vmo = VmObject::new_paged(pages(delta));
+                    let tail_vmo = discard::paged_like(&mapping.vmo, pages(delta));
                     let tail = VmMapping::new(
                         old_end,
                         delta,
@@ -1380,9 +1380,10 @@ impl VmAddressRegion {
         // pay one page fault each; untouched pages keep demand-faulting exactly
         // like they did at the old address. Same approach as the fork path.
         moved.map_committed()?;
+        let source = moved.vmo.clone();
         inner.insert_mapping(moved);
         if vmo_window < new_len {
-            let tail_vmo = VmObject::new_paged(pages(new_len - vmo_window));
+            let tail_vmo = discard::paged_like(&source, pages(new_len - vmo_window));
             let tail = VmMapping::new(
                 new_addr + vmo_window,
                 new_len - vmo_window,
@@ -4046,7 +4047,7 @@ impl VmMapping {
                 // `size`, so its last page has no backing store and faults
                 // as unmapped memory the moment it is touched -- a
                 // heap/library region that simply ends early in the child.
-                let new_vmo = VmObject::new_paged(pages(len));
+                let new_vmo = discard::paged_like(&self.vmo, pages(len));
                 let mut buf = vec![0u8; PAGE_SIZE];
                 let mut off = 0;
                 while off < len {

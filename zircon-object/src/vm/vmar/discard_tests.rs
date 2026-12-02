@@ -202,3 +202,91 @@ fn an_object_not_from_anonymous_mmap_keeps_its_frames() {
     );
     assert_eq!(vmo.discard_unseen(None, 1, 3), Discard::Refused);
 }
+
+#[test]
+/// The runs of a range no window covers.
+fn unseen_runs_subtract_the_windows() {
+    use super::super::vmo::unseen_runs;
+    assert_eq!(unseen_runs(0, 8, &[]), [(0, 8)]);
+    assert_eq!(unseen_runs(0, 8, &[(0, 1)]), [(1, 8)]);
+    assert_eq!(unseen_runs(0, 8, &[(6, 20), (2, 3)]), [(0, 2), (3, 6)]);
+    assert!(unseen_runs(2, 4, &[(0, 10)]).is_empty());
+    assert_eq!(unseen_runs(2, 6, &[(3, 4), (3, 5)]), [(2, 3), (5, 6)]);
+}
+
+#[test]
+/// An `mremap` that moves and shrinks keeps one page in a new mapping: only
+/// that page stays, the rest of the old range goes back.
+fn a_window_showing_part_of_the_range_keeps_only_that_part() {
+    let (vmar, vmo, base) = anon(4);
+    vmar.remap(
+        base,
+        4 * PAGE_SIZE,
+        PAGE_SIZE,
+        true,
+        Some(base + 8 * PAGE_SIZE),
+    )
+    .unwrap();
+    assert_eq!(vmo.test_read(0), 1, "the moved page lost its bytes");
+    for page in 1..4 {
+        assert!(
+            vmo.committed_paddr(page).is_none(),
+            "page {} kept its frame",
+            page
+        );
+    }
+}
+
+#[test]
+/// A fork's independent copy of private anonymous memory is the child's
+/// private anonymous memory; an unmarked object stays unmarked.
+fn a_fork_copy_keeps_the_marker() {
+    let vmo = anon_vmo(2);
+    vmo.test_write(0, 9);
+    assert!(vmo.fork_copy().unwrap().is_anon_private());
+    let plain = VmObject::new_paged(2);
+    assert!(!plain.fork_copy().unwrap().is_anon_private());
+}
+
+#[test]
+/// Grown in place by `mremap`: the new tail is private anonymous too.
+fn an_mremap_tail_is_marked() {
+    let (vmar, _vmo, base) = anon(2);
+    let at = vmar
+        .remap(base, 2 * PAGE_SIZE, 4 * PAGE_SIZE, false, None)
+        .unwrap();
+    assert_eq!(at, base);
+    vmar.madv_dontneed(base + 2 * PAGE_SIZE, 2 * PAGE_SIZE);
+    let inner = vmar.inner.lock();
+    let tail = inner
+        .as_ref()
+        .unwrap()
+        .mappings
+        .values()
+        .find(|m| m.inner.lock().addr == base + 2 * PAGE_SIZE)
+        .cloned();
+    drop(inner);
+    let tail = tail.expect("the grow made no tail mapping");
+    assert!(
+        tail.vmo.is_anon_private(),
+        "the grown tail is not reclaimable"
+    );
+}
+
+#[test]
+/// Under a zircon-style snapshot clone, DONTNEED still makes the caller's
+/// pages read as zero, and the clone keeps its snapshot.
+fn dontneed_under_a_clone_zeroes_the_parent_and_keeps_the_clone() {
+    let (vmar, vmo, base) = anon(2);
+    let clone = vmo.create_child(false, 0, 2 * PAGE_SIZE).unwrap();
+    vmo.test_write(1, 7);
+    vmar.madv_dontneed(base, 2 * PAGE_SIZE);
+    assert_eq!(vmo.test_read(0), 0, "page 0 kept its bytes after DONTNEED");
+    assert_eq!(vmo.test_read(1), 0, "page 1 kept its bytes after DONTNEED");
+    assert_eq!(clone.test_read(0), 1, "the clone lost its snapshot");
+    assert_eq!(
+        clone.test_read(1),
+        2,
+        "the clone saw the parent's later write"
+    );
+}

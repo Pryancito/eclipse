@@ -308,8 +308,12 @@ pub trait VMObjectTrait: Sync + Send {
 pub enum Discard {
     /// The frames went back to the allocator; the pages read as zero.
     Done,
-    /// Another mapping (or a clone) still shows the pages: left alone.
+    /// Another mapping still shows every page of the range: left alone.
     Seen,
+    /// A zircon-style clone (a `FORKCOW` child) reads through this object:
+    /// its frames stay, and the caller zeroes its own view with the
+    /// copy-on-write aware [`VMObjectTrait::zero`].
+    Cloned,
     /// Not private anonymous memory, or a page is pinned: left alone.
     Refused,
 }
@@ -1049,25 +1053,41 @@ impl VmObject {
             .iter()
             .any(|c| c.strong_count() != 0)
         {
-            return Discard::Seen;
+            return Discard::Cloned;
         }
         let Some(maps) = self.trait_.private_anon_mappings() else {
             return Discard::Refused;
         };
-        let seen = maps.iter().any(|m| {
-            !except.is_some_and(|e| core::ptr::eq(e, &**m)) && m.shows_vmo_pages(first, end)
-        });
+        // The pages of the range no other live mapping shows. A mapping that
+        // shows only part of it (an `mremap` that moved and shrank, keeping
+        // one page) protects that part, not the whole range.
+        let shown: Vec<(usize, usize)> = maps
+            .iter()
+            .filter(|m| !except.is_some_and(|e| core::ptr::eq(e, &***m)))
+            .filter_map(|m| m.vmo_pages())
+            .collect();
         drop(maps);
-        if seen {
+        let unseen = unseen_runs(first, end, &shown);
+        if unseen.is_empty() {
             return Discard::Seen;
         }
-        match self
-            .trait_
-            .decommit(first * PAGE_SIZE, (end - first) * PAGE_SIZE)
-        {
-            Ok(()) => Discard::Done,
-            Err(_) => Discard::Refused,
+        for (a, b) in unseen {
+            if self
+                .trait_
+                .decommit(a * PAGE_SIZE, (b - a) * PAGE_SIZE)
+                .is_err()
+            {
+                return Discard::Refused;
+            }
         }
+        Discard::Done
+    }
+
+    /// Whether this object is the private anonymous memory of one Linux
+    /// `mmap` (see [`VmObject::set_anon_private`]).
+    pub fn is_anon_private(&self) -> bool {
+        self.anon_private
+            .load(core::sync::atomic::Ordering::Relaxed)
     }
 
     /// Returns an estimate of the number of unique VmAspaces that this object
@@ -1165,7 +1185,9 @@ impl VmObject {
             kind: account_new(VmoKind::Paged, len),
             accounted_bytes: len,
             share_on_fork: core::sync::atomic::AtomicBool::new(false),
-            anon_private: core::sync::atomic::AtomicBool::new(false),
+            // An independent copy of the parent's private anonymous memory
+            // is the child's private anonymous memory.
+            anon_private: core::sync::atomic::AtomicBool::new(self.is_anon_private()),
             file_offset: core::sync::atomic::AtomicUsize::new(0),
             unbounded: false,
             trait_,
@@ -1612,4 +1634,31 @@ mod tests {
         let b = VmObject::new_paged_borrowing(1, cache, 0);
         assert!(b.create_child(false, 0, PAGE_SIZE).is_err());
     }
+}
+
+/// The runs of `[first, end)` none of the windows `shown` (each a
+/// `[start, end)` of pages) covers, in order.
+pub(crate) fn unseen_runs(
+    first: usize,
+    end: usize,
+    shown: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    let mut covered: Vec<(usize, usize)> = shown
+        .iter()
+        .map(|&(a, b)| (a.max(first), b.min(end)))
+        .filter(|&(a, b)| a < b)
+        .collect();
+    covered.sort_unstable();
+    let mut runs = Vec::new();
+    let mut at = first;
+    for (a, b) in covered {
+        if a > at {
+            runs.push((at, a));
+        }
+        at = at.max(b);
+    }
+    if at < end {
+        runs.push((at, end));
+    }
+    runs
 }

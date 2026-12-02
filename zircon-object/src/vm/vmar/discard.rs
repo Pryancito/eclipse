@@ -21,14 +21,14 @@
 use super::*;
 
 impl VmMapping {
-    /// Whether this mapping shows any of the VMO pages `[first, end)`.
-    pub(crate) fn shows_vmo_pages(&self, first: usize, end: usize) -> bool {
+    /// The VMO pages `[start, end)` this mapping shows, `None` when empty.
+    pub(crate) fn vmo_pages(&self) -> Option<(usize, usize)> {
         let inner = self.inner.lock();
         if inner.size == 0 {
-            return false;
+            return None;
         }
         let start = inner.vmo_offset / PAGE_SIZE;
-        start < end && first < start + pages(inner.size)
+        Some((start, start + pages(inner.size)))
     }
 
     /// The VMO pages `[first, end)` this mapping shows for the addresses
@@ -51,11 +51,20 @@ impl VmMapping {
 
     /// `MADV_DONTNEED` on the private anonymous VMO pages `[first, end)` of
     /// this mapping, after its PTEs went: the frames go back when nobody
-    /// else shows the pages, else the pages are zeroed in place as before (a
-    /// COW child, a pinned page). Pages another mapping shows are left alone.
+    /// else shows the pages; under a COW clone the pages are zeroed through
+    /// the copy-on-write aware `zero`; otherwise (a pinned page) they are
+    /// zeroed in place as before. Pages another mapping shows are left alone.
     pub(super) fn dontneed_private(&self, first: usize, end: usize) {
         match self.vmo.discard_unseen(Some(self), first, end) {
             Discard::Done | Discard::Seen => {}
+            Discard::Cloned => {
+                // The clone keeps reading its snapshot; this object's own
+                // pages read as zero again, as DONTNEED promises.
+                let end = end.min(self.vmo.len() / PAGE_SIZE);
+                if end > first {
+                    let _ = self.vmo.zero(first * PAGE_SIZE, (end - first) * PAGE_SIZE);
+                }
+            }
             Discard::Refused => {
                 if self.vmo.is_shared_object() || self.vmo.share_count() > 1 {
                     return;
@@ -69,6 +78,17 @@ impl VmMapping {
             }
         }
     }
+}
+
+/// A new demand-paged object of `pages` pages that stands for memory of
+/// `source`'s kind: an `mremap` tail or a fork copy of private anonymous
+/// memory is private anonymous memory too, and may give its frames back.
+pub(super) fn paged_like(source: &VmObject, pages: usize) -> Arc<VmObject> {
+    let vmo = VmObject::new_paged(pages);
+    if source.is_anon_private() {
+        vmo.set_anon_private();
+    }
+    vmo
 }
 
 /// After `unmap_inner_why` cut `windows` out of their mappings: give back
