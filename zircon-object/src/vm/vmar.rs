@@ -1,4 +1,6 @@
 use super::page_flags::PageFlags;
+#[path = "vmar/discard.rs"]
+mod discard;
 #[path = "vmar/top_down.rs"]
 mod top_down;
 #[path = "vmar_vm_size.rs"]
@@ -1004,10 +1006,12 @@ impl VmAddressRegion {
             inner.vm_size.room_for(1)?;
         }
         let mut new_maps = Vec::new();
+        let mut windows = Vec::with_capacity(keys.len());
         for key in keys {
             let map = inner
                 .remove_mapping(key)
                 .expect("overlapping key must be present");
+            windows.extend(map.cut_window(begin, end));
             match map.cut(begin, end) {
                 Ok(Some(new)) => new_maps.push(new),
                 Ok(None) => {}
@@ -1030,6 +1034,7 @@ impl VmAddressRegion {
         for new in new_maps {
             inner.insert_mapping(new);
         }
+        discard::release_cut_windows(windows);
         for vmar in core::mem::take(&mut inner.children) {
             if vmar.within(begin, end) {
                 vmar.destroy_internal()?;
@@ -1307,7 +1312,7 @@ impl VmAddressRegion {
                     inner.note_grown(delta);
                 } else {
                     // Anonymous tail, demand-paged: zero on first touch.
-                    let tail_vmo = VmObject::new_paged(pages(delta));
+                    let tail_vmo = discard::paged_like(&mapping.vmo, pages(delta));
                     let tail = VmMapping::new(
                         old_end,
                         delta,
@@ -1375,9 +1380,10 @@ impl VmAddressRegion {
         // pay one page fault each; untouched pages keep demand-faulting exactly
         // like they did at the old address. Same approach as the fork path.
         moved.map_committed()?;
+        let source = moved.vmo.clone();
         inner.insert_mapping(moved);
         if vmo_window < new_len {
-            let tail_vmo = VmObject::new_paged(pages(new_len - vmo_window));
+            let tail_vmo = discard::paged_like(&source, pages(new_len - vmo_window));
             let tail = VmMapping::new(
                 new_addr + vmo_window,
                 new_len - vmo_window,
@@ -3492,15 +3498,9 @@ impl VmMapping {
                     .vmo
                     .decommit(first * PAGE_SIZE, (last - first) * PAGE_SIZE);
             }
-        } else if !shared {
-            let mut va = start;
-            while va < end {
-                let vmo_page = first_vmo_page + (va - start) / PAGE_SIZE;
-                if let Some(pa) = self.vmo.committed_paddr(vmo_page) {
-                    kernel_hal::mem::pmem_zero(pa, PAGE_SIZE);
-                }
-                va += PAGE_SIZE;
-            }
+        } else {
+            // Private anonymous: the frames go back (`vmar/discard.rs`).
+            self.dontneed_private(first_vmo_page, first_vmo_page + (end - start) / PAGE_SIZE);
         }
     }
 
@@ -4047,7 +4047,7 @@ impl VmMapping {
                 // `size`, so its last page has no backing store and faults
                 // as unmapped memory the moment it is touched -- a
                 // heap/library region that simply ends early in the child.
-                let new_vmo = VmObject::new_paged(pages(len));
+                let new_vmo = discard::paged_like(&self.vmo, pages(len));
                 let mut buf = vec![0u8; PAGE_SIZE];
                 let mut off = 0;
                 while off < len {

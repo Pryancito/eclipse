@@ -745,6 +745,86 @@ static int case_mmap_churn(void) {
     return !(WIFEXITED(st) && WEXITSTATUS(st) == 0);
 }
 
+/* Memory a process lets go of comes back at once, as on Linux: the frames of
+ * private anonymous pages after MADV_DONTNEED, after a munmap of part of a
+ * mapping and under an mmap(MAP_FIXED) over part of one. A browser decommits
+ * like that all the time (mozjemalloc purges, the JS GC, the JIT pool); when
+ * the frames stayed with the mapping until its last page went, it only grew
+ * until the OOM killer. Each phase wants back at least 3/4 of what it let go. */
+static int decommit_check(const char *what, long before_kib, long let_go_kib) {
+    long back = meminfo("MemFree") - before_kib;
+    int ok = back >= let_go_kib * 3 / 4;
+    say("  decommit: %s: %ld of %ld KiB back%s", what, back, let_go_kib, ok ? "" : "  <-- KEPT");
+    return ok;
+}
+static int case_decommit(void) {
+    long mib = arg_n ? arg_n : 256;
+    size_t len = mib * MIB;
+    int bad = 0;
+
+    /* 1. MADV_DONTNEED over the whole range; the pages read back as zero. */
+    char *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) { say("  decommit: mmap: %s", strerror(errno)); return 1; }
+    memset(p, 0xa5, len);
+    long touched = meminfo("MemFree");
+    if (madvise(p, len, MADV_DONTNEED)) { say("  decommit: madvise: %s", strerror(errno)); return 1; }
+    bad += !decommit_check("MADV_DONTNEED", touched, mib * 1024);
+    for (size_t o = 0; o < len; o += PAGE)
+        if (p[o]) { say("  decommit: byte %zu reads %d after DONTNEED", o, p[o]); bad++; break; }
+    munmap(p, len);
+
+    /* 2. munmap of all but the last page, four times the RAM's worth of
+     *    rounds if they all stayed (each round keeps one page mapped). */
+    long before = meminfo("MemFree");
+    long rounds = 4 * (before / 1024) / mib + 1;
+    for (long r = 0; r < rounds; r++) {
+        char *q = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (q == MAP_FAILED) { say("  decommit: round %ld mmap: %s", r, strerror(errno)); return 1; }
+        memset(q, 0x5a, len);
+        long full = meminfo("MemFree");
+        munmap(q, len - PAGE);
+        if (r == 0) bad += !decommit_check("munmap of all but one page", full, mib * 1024 - 4);
+    }
+    say("  decommit: %ld partial munmaps of %ld MiB: %ld KiB free (was %ld)", rounds, mib,
+        meminfo("MemFree"), before);
+
+    /* 3. mmap(MAP_FIXED, PROT_NONE) over all but the last page, the way
+     *    jemalloc and the JS engines decommit a chunk they keep reserved. */
+    char *f = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (f == MAP_FAILED) { say("  decommit: mmap: %s", strerror(errno)); return 1; }
+    memset(f, 0x3c, len);
+    touched = meminfo("MemFree");
+    if (mmap(f, len - PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) {
+        say("  decommit: MAP_FIXED: %s", strerror(errno));
+        return 1;
+    }
+    bad += !decommit_check("mmap(MAP_FIXED, PROT_NONE)", touched, mib * 1024 - 4);
+    if (f[len - PAGE] != 0x3c) { say("  decommit: the kept page lost its bytes"); bad++; }
+
+    /* 4. The same pages seen by a forked child are not taken from it. */
+    char *s = mmap(NULL, 16 * MIB, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    memset(s, 0x77, 16 * MIB);
+    int fd[2];
+    if (pipe(fd)) return 1;
+    pid_t c = fork();
+    if (c == 0) {
+        char x;
+        close(fd[1]);
+        if (read(fd[0], &x, 1) != 1) _exit(4);
+        for (size_t o = 0; o < 16 * MIB; o += PAGE)
+            if (s[o] != 0x77) _exit(3);
+        _exit(0);
+    }
+    madvise(s, 16 * MIB, MADV_DONTNEED);
+    munmap(s, 8 * MIB);
+    close(fd[0]);
+    if (write(fd[1], "g", 1) != 1) return 1;
+    int st;
+    waitpid(c, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st)) { say("  decommit: the forked child lost its pages (status %#x)", st); bad++; }
+    return bad != 0;
+}
+
 /* The page cache side: a memfd grown until the kernel refuses, then a sparse
  * ftruncate far past RAM (must not allocate anything). */
 static int case_memfd(void) {
@@ -858,6 +938,7 @@ static const struct tcase cases[] = {
     {"sysv", case_sysv, 300, "System V queues and shm until refused"},
     {"vmas", case_vmas, 600, "split mappings until refused, 3 rounds"},
     {"mmap_churn", case_mmap_churn, 300, "8 threads map/unmap + forks"},
+    {"decommit", case_decommit, 300, "DONTNEED / partial munmap / MAP_FIXED give memory back"},
     {"memfd", case_memfd, 600, "memfd grown until refused, sparse 1 TiB truncate"},
     {"served", case_served, 300, "64 readers of a served file with memory nearly gone"},
 };

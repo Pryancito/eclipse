@@ -35,7 +35,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CASES = [
     "anon", "policy", "many_small", "fork_flat", "fork_bomb", "threads",
     "thread_churn", "pipes", "unix", "fdpass", "tcp", "udp", "fdobjs", "fdexit", "sysv",
-    "vmas", "mmap_churn", "memfd", "served",
+    "vmas", "mmap_churn", "decommit", "memfd", "served",
 ]
 
 PROMPT = re.compile(r"/ # ")

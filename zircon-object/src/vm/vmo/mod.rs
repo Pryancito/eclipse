@@ -141,6 +141,16 @@ pub trait VMObjectTrait: Sync + Send {
     /// Remove a mapping from the VMO's mapping list.
     fn remove_mapping(&self, _mapping: Weak<VmMapping>) {}
 
+    /// The live mappings of this object when it is private anonymous memory:
+    /// paged RAM with no COW parent, no backing file, no borrowed page cache,
+    /// not contiguous and nothing pinned. Then a page no mapping shows is a
+    /// page nobody can ever read again, and its frame may go back to the
+    /// allocator (see [`VmObject::discard_unseen`]). `None` for every other
+    /// object, which keeps its frames.
+    fn private_anon_mappings(&self) -> Option<Vec<Arc<VmMapping>>> {
+        None
+    }
+
     /// Whether this object is demand-paged from a file or memfd (it has a
     /// `FrameFiller` source). Such an object is a shared page cache: other
     /// mappings and `read(2)` see its pages, so they are never zeroed by one
@@ -293,6 +303,21 @@ pub trait VMObjectTrait: Sync + Send {
     fn unset_contiguous(&self) {}
 }
 
+/// What [`VmObject::discard_unseen`] did with a range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Discard {
+    /// The frames went back to the allocator; the pages read as zero.
+    Done,
+    /// Another mapping still shows every page of the range: left alone.
+    Seen,
+    /// A zircon-style clone (a `FORKCOW` child) reads through this object:
+    /// its frames stay, and the caller zeroes its own view with the
+    /// copy-on-write aware [`VMObjectTrait::zero`].
+    Cloned,
+    /// Not private anonymous memory, or a page is pinned: left alone.
+    Refused,
+}
+
 /// Virtual memory containers
 ///
 /// ## SYNOPSIS
@@ -321,6 +346,13 @@ pub struct VmObject {
     /// a field of `inner` because `clone_map` reads it with no other reason to
     /// take the object lock.
     share_on_fork: core::sync::atomic::AtomicBool,
+    /// `true` for the object of a Linux `mmap(MAP_PRIVATE | MAP_ANONYMOUS)`,
+    /// and only for it: nothing but its mappings reaches it (no handle, no
+    /// file, no loader keeping it to map again), so a page none of them
+    /// shows can never be read again and its frame may go back
+    /// ([`VmObject::discard_unseen`]). Every other object -- an ELF image,
+    /// a handle's VMO a process can map or read later -- keeps its frames.
+    anon_private: core::sync::atomic::AtomicBool,
     /// Byte offset into the backing FILE at which this object's contents
     /// start. A private file mapping bakes the `mmap` offset into its
     /// demand-paging source and maps the object at `vmo_offset == 0`, so
@@ -471,6 +503,7 @@ impl VmObject {
             kind: account_new(VmoKind::Paged, pages * PAGE_SIZE),
             accounted_bytes: pages * PAGE_SIZE,
             share_on_fork: core::sync::atomic::AtomicBool::new(false),
+            anon_private: core::sync::atomic::AtomicBool::new(false),
             file_offset: core::sync::atomic::AtomicUsize::new(0),
             trait_: VMObjectPaged::new(pages),
             inner: Mutex::new(VmObjectInner {
@@ -495,6 +528,7 @@ impl VmObject {
             kind: account_new(VmoKind::PagedSource, pages * PAGE_SIZE),
             accounted_bytes: pages * PAGE_SIZE,
             share_on_fork: core::sync::atomic::AtomicBool::new(false),
+            anon_private: core::sync::atomic::AtomicBool::new(false),
             file_offset: core::sync::atomic::AtomicUsize::new(0),
             unbounded: false,
             trait_: VMObjectPaged::new_with_source(pages, source),
@@ -520,6 +554,7 @@ impl VmObject {
             kind: account_new(VmoKind::PagedSource, pages * PAGE_SIZE),
             accounted_bytes: pages * PAGE_SIZE,
             share_on_fork: core::sync::atomic::AtomicBool::new(false),
+            anon_private: core::sync::atomic::AtomicBool::new(false),
             file_offset: core::sync::atomic::AtomicUsize::new(0),
             unbounded: false,
             trait_,
@@ -549,6 +584,7 @@ impl VmObject {
             kind: account_new(VmoKind::PagedSource, pages * PAGE_SIZE),
             accounted_bytes: pages * PAGE_SIZE,
             share_on_fork: core::sync::atomic::AtomicBool::new(false),
+            anon_private: core::sync::atomic::AtomicBool::new(false),
             file_offset: core::sync::atomic::AtomicUsize::new(0),
             unbounded: false,
             trait_: VMObjectPaged::new_borrowing(pages, cache, base_offset),
@@ -572,6 +608,7 @@ impl VmObject {
             kind: account_new(VmoKind::PagedSource, pages * PAGE_SIZE),
             accounted_bytes: pages * PAGE_SIZE,
             share_on_fork: core::sync::atomic::AtomicBool::new(false),
+            anon_private: core::sync::atomic::AtomicBool::new(false),
             file_offset: core::sync::atomic::AtomicUsize::new(0),
             unbounded: false,
             trait_: VMObjectPaged::new_borrowing_capped(pages, cache, base_offset, visible),
@@ -596,6 +633,7 @@ impl VmObject {
             kind: account_new(VmoKind::Physical, pages * PAGE_SIZE),
             accounted_bytes: pages * PAGE_SIZE,
             share_on_fork: core::sync::atomic::AtomicBool::new(false),
+            anon_private: core::sync::atomic::AtomicBool::new(false),
             file_offset: core::sync::atomic::AtomicUsize::new(0),
             trait_: VMObjectPhysical::new(paddr, pages),
             inner: Mutex::new(VmObjectInner::default()),
@@ -637,6 +675,7 @@ impl VmObject {
             kind: account_new(VmoKind::Contiguous, pages * PAGE_SIZE),
             accounted_bytes: pages * PAGE_SIZE,
             share_on_fork: core::sync::atomic::AtomicBool::new(false),
+            anon_private: core::sync::atomic::AtomicBool::new(false),
             file_offset: core::sync::atomic::AtomicUsize::new(0),
             trait_: VMObjectPaged::new_contiguous(pages, align_log2)?,
             inner: Mutex::new(VmObjectInner::default()),
@@ -662,6 +701,7 @@ impl VmObject {
             kind: account_new(VmoKind::Child, len),
             accounted_bytes: len,
             share_on_fork: core::sync::atomic::AtomicBool::new(false),
+            anon_private: core::sync::atomic::AtomicBool::new(false),
             file_offset: core::sync::atomic::AtomicUsize::new(0),
             trait_,
             inner: Mutex::new(VmObjectInner {
@@ -703,6 +743,7 @@ impl VmObject {
             kind: account_new(VmoKind::Child, size),
             accounted_bytes: size,
             share_on_fork: core::sync::atomic::AtomicBool::new(false),
+            anon_private: core::sync::atomic::AtomicBool::new(false),
             file_offset: core::sync::atomic::AtomicUsize::new(0),
             trait_: VMObjectSlice::new(self.trait_.clone(), offset, size),
             inner: Mutex::new(VmObjectInner {
@@ -877,6 +918,13 @@ impl VmObject {
         self.trait_.set_shared();
     }
 
+    /// Mark this object as the private anonymous memory of one Linux
+    /// `mmap`, reached only through its mappings (see the field).
+    pub fn set_anon_private(&self) {
+        self.anon_private
+            .store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Record the file offset this object's contents start at (see the
     /// field). Set once by the file mapping code right after creation.
     pub fn set_file_offset(&self, offset: usize) {
@@ -978,6 +1026,70 @@ impl VmObject {
         inner.mapping_count = inner.mapping_count.saturating_sub(1);
     }
 
+    /// Give back the frames of pages `[first, end)` when this is private
+    /// anonymous memory (see [`VMObjectTrait::private_anon_mappings`]) that
+    /// no live mapping other than `except` shows at those pages.
+    ///
+    /// What Linux does when a process lets memory go: `madvise(MADV_DONTNEED)`
+    /// or `MADV_FREE`, a `munmap` of part of a mapping, an `mmap(MAP_FIXED)`
+    /// over part of one. Without it the frames stayed with the object until
+    /// its LAST mapping went, so a browser that decommits continuously
+    /// (mozjemalloc, the JS GC, the JIT) only ever grew, until the OOM killer.
+    pub fn discard_unseen(&self, except: Option<&VmMapping>, first: usize, end: usize) -> Discard {
+        let end = end.min(self.len() / PAGE_SIZE);
+        if end <= first
+            || self.is_shared_object()
+            || !self
+                .anon_private
+                .load(core::sync::atomic::Ordering::Relaxed)
+        {
+            return Discard::Refused;
+        }
+        // A zircon-style clone reads through this object: its pages are seen.
+        if self
+            .inner
+            .lock()
+            .children
+            .iter()
+            .any(|c| c.strong_count() != 0)
+        {
+            return Discard::Cloned;
+        }
+        let Some(maps) = self.trait_.private_anon_mappings() else {
+            return Discard::Refused;
+        };
+        // The pages of the range no other live mapping shows. A mapping that
+        // shows only part of it (an `mremap` that moved and shrank, keeping
+        // one page) protects that part, not the whole range.
+        let shown: Vec<(usize, usize)> = maps
+            .iter()
+            .filter(|m| !except.is_some_and(|e| core::ptr::eq(e, &***m)))
+            .filter_map(|m| m.vmo_pages())
+            .collect();
+        drop(maps);
+        let unseen = unseen_runs(first, end, &shown);
+        if unseen.is_empty() {
+            return Discard::Seen;
+        }
+        for (a, b) in unseen {
+            if self
+                .trait_
+                .decommit(a * PAGE_SIZE, (b - a) * PAGE_SIZE)
+                .is_err()
+            {
+                return Discard::Refused;
+            }
+        }
+        Discard::Done
+    }
+
+    /// Whether this object is the private anonymous memory of one Linux
+    /// `mmap` (see [`VmObject::set_anon_private`]).
+    pub fn is_anon_private(&self) -> bool {
+        self.anon_private
+            .load(core::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Returns an estimate of the number of unique VmAspaces that this object
     /// is mapped into.
     pub fn share_count(&self) -> usize {
@@ -1073,6 +1185,9 @@ impl VmObject {
             kind: account_new(VmoKind::Paged, len),
             accounted_bytes: len,
             share_on_fork: core::sync::atomic::AtomicBool::new(false),
+            // An independent copy of the parent's private anonymous memory
+            // is the child's private anonymous memory.
+            anon_private: core::sync::atomic::AtomicBool::new(self.is_anon_private()),
             file_offset: core::sync::atomic::AtomicUsize::new(0),
             unbounded: false,
             trait_,
@@ -1519,4 +1634,31 @@ mod tests {
         let b = VmObject::new_paged_borrowing(1, cache, 0);
         assert!(b.create_child(false, 0, PAGE_SIZE).is_err());
     }
+}
+
+/// The runs of `[first, end)` none of the windows `shown` (each a
+/// `[start, end)` of pages) covers, in order.
+pub(crate) fn unseen_runs(
+    first: usize,
+    end: usize,
+    shown: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    let mut covered: Vec<(usize, usize)> = shown
+        .iter()
+        .map(|&(a, b)| (a.max(first), b.min(end)))
+        .filter(|&(a, b)| a < b)
+        .collect();
+    covered.sort_unstable();
+    let mut runs = Vec::new();
+    let mut at = first;
+    for (a, b) in covered {
+        if a > at {
+            runs.push((at, a));
+        }
+        at = at.max(b);
+    }
+    if at < end {
+        runs.push((at, end));
+    }
+    runs
 }
