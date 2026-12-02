@@ -683,7 +683,11 @@ pub fn heap_used() -> usize {
 /// CPU. What a check on every queued byte reads (`linux_object::kmem`).
 #[allow(dead_code)]
 pub fn heap_used_approx() -> usize {
-    HEAP_USED.approx()
+    // The blocks, not the bytes asked for: the buddy rounds every request up
+    // to a power of two, and a heap of 336-byte `VmMapping`s at 763 MiB
+    // requested had 1140 MiB of blocks taken and nothing left. The kernel
+    // reserve (`linux_object::kmem`) read the smaller number and never held.
+    HEAP_USED.approx().max(heap_rounded_approx())
 }
 
 cfg_if! {
@@ -1594,6 +1598,11 @@ cfg_if! {
         #[allow(dead_code)]
         pub fn heap_used_rounded() -> usize {
             HEAP_ROUNDED.get()
+        }
+
+        /// [`HEAP_ROUNDED`] as one load (see [`heap_used_approx`]).
+        fn heap_rounded_approx() -> usize {
+            HEAP_ROUNDED.approx()
         }
 
         /// What the heap's blocks take, rounded up to the buddy's power-of-two
@@ -3342,6 +3351,10 @@ cfg_if! {
 
         #[allow(dead_code)]
         pub fn heap_occupied() -> usize {
+            0
+        }
+
+        fn heap_rounded_approx() -> usize {
             0
         }
 

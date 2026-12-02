@@ -10,6 +10,37 @@ use zircon_object::vm::{
     USER_ASPACE_BASE, USER_ASPACE_SIZE,
 };
 
+/// What a new mapping is taken to cost the kernel heap when it is admitted
+/// (`kmem::admit_heap`): about a `VmMapping`, a VMO and their bookkeeping.
+const MMAP_HEAP_COST: usize = 4096;
+
+/// A new mapping takes kernel heap nobody is charged for (its `VmMapping`,
+/// its VMO, their page bookkeeping): refused, as Linux refuses it when the
+/// slab is gone, once the heap is into the kernel's reserve. A program that
+/// maps without end gets `ENOMEM` instead of taking the kernel down
+/// (`kmem::admit_heap`). Asked after every check that allocates nothing, so
+/// `EOVERFLOW`, `EEXIST`, `EACCES` and the rest still win, and before the
+/// first allocation.
+fn mmap_heap_admit(len: usize) -> LxResult<()> {
+    if linux_object::kmem::admit_heap(MMAP_HEAP_COST).is_ok() {
+        return Ok(());
+    }
+    // One line per power of two of them: a program that retries must not
+    // flood the console the shortage is read on.
+    let n = MMAP_HEAP_REFUSED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        error!(
+            "mmap: len={:#x} refused with ENOMEM: the kernel heap is into its \
+             reserve ({} such refusals since boot)",
+            len, n
+        );
+    }
+    Err(LxError::ENOMEM)
+}
+
+/// `mmap` calls [`MMAP_HEAP_COST`] refused since boot.
+static MMAP_HEAP_REFUSED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// The largest length a single `mmap` / `brk` growth may ask for: what Linux
 /// refuses, and nothing more.
 ///
@@ -392,6 +423,7 @@ impl Syscall<'_> {
         let replaced = (placement == Placement::Fixed).then_some((addr, addr.saturating_add(len)));
         if flags.contains(MmapFlags::ANONYMOUS) {
             self.as_rlimit_allows(&vmar, len, replaced)?;
+            mmap_heap_admit(len)?;
             let vmo = VmObject::new_paged(pages(len));
             // MAP_SHARED | MAP_ANONYMOUS: the region must be one object shared
             // with every future child, not a per-process copy. Without the
@@ -445,6 +477,7 @@ impl Syscall<'_> {
         } else {
             let file_like = self.linux_process().get_open_file_like(fd)?;
             mmap_file_access(shared, want_write, file_like.flags())?;
+            mmap_heap_admit(len)?;
             // After the descriptor's own errors, as in Linux, where `EBADF`
             // and `EACCES` come before `mmap_region()` looks at the limit.
             self.as_rlimit_allows(&vmar, len, replaced)?;
