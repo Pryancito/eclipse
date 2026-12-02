@@ -166,6 +166,21 @@ unsafe impl GlobalAlloc for LockedHeap {
                     }
                     other => other,
                 };
+                // Still out: ask the caches for memory (the page cache, the
+                // ELF cache) and try once more, as `memory_x86_64` does before
+                // its OOM path. Then ask reclaimd for a kill: this allocation
+                // may still fail, but the next one finds memory.
+                #[cfg(not(feature = "libos"))]
+                let first = match first {
+                    Err(_) if kernel_hal::shrinker::shrink(padded.size().max(4 << 20)) > 0 => {
+                        self.0.lock().allocate_layout(padded)
+                    }
+                    Err(e) => {
+                        crate::oom::request_kill();
+                        Err(e)
+                    }
+                    ok => ok,
+                };
                 first
             }
         };
@@ -1457,28 +1472,69 @@ mod quarantine {
     }
 }
 
-/// No reserve kept from userspace here: only x86_64 has one.
+/// RAM userspace may not take: what the kernel keeps for its own heap, page
+/// tables and coroutine stacks once processes have eaten the rest. Linux's
+/// `min_free_kbytes`, sized like `memory_x86_64::frame_reserve`: 1/64 of
+/// RAM between 16 and 64 MiB, never more than 1/8.
+///
+/// Here it matters more than on x86_64: the heap and the user frames are
+/// the SAME buddy, so without it a process that commits memory could take
+/// the block the next kernel `Box` needed, and that `Box` is a panic. With
+/// it a user page is refused first, the fault path's OOM killer picks a
+/// victim, and the kernel keeps the RAM it needs to do that.
 #[allow(dead_code)]
 pub fn frame_reserve() -> usize {
-    0
+    reserve_for(TOTAL_MEMORY.load(Ordering::Relaxed))
 }
 
-/// [`frame_reserve`] for a given total; none here. Only `reclaimd` asks,
-/// and a zircon-only kernel (the core tests) does not build it.
+/// [`frame_reserve`] for `total` bytes of RAM; reclaimd sizes its
+/// watermarks from the same `total` it was handed.
 #[allow(dead_code)]
-pub fn reserve_for(_total: usize) -> usize {
-    0
+pub fn reserve_for(total: usize) -> usize {
+    const MIB: usize = 1 << 20;
+    (total / 64).clamp(16 * MIB, 64 * MIB).min(total / 8)
 }
 
-/// [`frame_alloc`] for one user frame; no reserve on this architecture.
+/// User frame allocations refused to keep the reserve, since boot.
+static USER_FRAME_REFUSALS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Free RAM: the buddy serves heap and frames alike, and [`USED_MEMORY`]
+/// counts both.
+fn frames_free() -> usize {
+    TOTAL_MEMORY
+        .load(Ordering::Relaxed)
+        .saturating_sub(USED_MEMORY.load(Ordering::Relaxed))
+}
+
+/// Whether a user page may be taken with `free` bytes free and `reserve`
+/// kept for the kernel. Pure, for the tests.
+fn user_page_fits(free: usize, reserve: usize) -> bool {
+    free >= reserve.saturating_add(1 << PAGE_BITS)
+}
+
+/// One frame for a user mapping or a page cache page: [`frame_alloc`], except
+/// that it will not take RAM out of the [`frame_reserve`]. A refusal reclaims
+/// first, then asks reclaimd for the reserve, as `memory_x86_64` does: the
+/// caller (the page fault) then goes to the OOM killer while the kernel still
+/// has memory to run it.
 pub fn frame_alloc_user() -> Option<PhysAddr> {
+    let reserve = frame_reserve();
+    if !user_page_fits(frames_free(), reserve) {
+        let need = reserve + (1 << PAGE_BITS);
+        kernel_hal::shrinker::shrink(need.saturating_sub(frames_free()));
+        if !user_page_fits(frames_free(), reserve) {
+            USER_FRAME_REFUSALS.fetch_add(1, Ordering::Relaxed);
+            kernel_hal::shrinker::request(reserve);
+            return None;
+        }
+    }
     frame_alloc(1, 0)
 }
 
-/// No reserve, so nothing is ever refused for it.
+/// User frame allocations refused since boot, for `/proc/kheap`.
 #[allow(dead_code)]
 pub fn user_frame_refusals() -> u64 {
-    0
+    USER_FRAME_REFUSALS.load(Ordering::Relaxed)
 }
 
 pub fn stats() -> (usize, usize) {
@@ -1558,6 +1614,20 @@ pub fn heap_used_approx() -> usize {
 /// build's heap does not grow, so it is the heap.
 #[allow(dead_code)]
 pub fn heap_limit() -> usize {
+    heap_total()
+}
+
+/// What the heap's blocks take (mirrors `memory_x86_64::heap_occupied`).
+/// This build's counter already counts the blocks the buddy hands out.
+#[allow(dead_code)]
+pub fn heap_occupied() -> usize {
+    heap_used()
+}
+
+/// The most the heap can reach in an emergency (mirrors
+/// `memory_x86_64::heap_limit_emergency`). This build's heap does not grow.
+#[allow(dead_code)]
+pub fn heap_limit_emergency() -> usize {
     heap_total()
 }
 
@@ -2124,5 +2194,32 @@ mod heap_tests {
     fn this_build_reports_no_re_entrancy_refusals() {
         let _alone = alone_with_the_heap();
         assert_eq!(heap_reentrancy_events(), 0);
+    }
+}
+
+/// The user-frame reserve on the architectures whose heap and frames are one
+/// buddy: a user page stops at the reserve, the kernel does not.
+#[cfg(test)]
+mod reserve_tests {
+    use super::*;
+
+    const MIB: usize = 1 << 20;
+
+    #[test]
+    fn the_reserve_is_a_64th_of_ram_within_its_bounds() {
+        assert_eq!(reserve_for(512 * MIB), 16 * MIB);
+        assert_eq!(reserve_for(2048 * MIB), 32 * MIB);
+        assert_eq!(reserve_for(64 * 1024 * MIB), 64 * MIB);
+        // Never more than an eighth of a tiny machine.
+        assert_eq!(reserve_for(64 * MIB), 8 * MIB);
+    }
+
+    #[test]
+    fn a_user_page_stops_at_the_reserve() {
+        let reserve = 16 * MIB;
+        assert!(user_page_fits(reserve + 4096, reserve));
+        assert!(!user_page_fits(reserve + 4095, reserve));
+        assert!(!user_page_fits(0, reserve));
+        assert!(user_page_fits(4096, 0));
     }
 }

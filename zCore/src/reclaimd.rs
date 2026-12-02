@@ -71,6 +71,45 @@ const WATERMARK_FLOOR: usize = 8 * 1024 * 1024;
 /// the shortage that is coming, not for a free-memory target.
 const WATERMARK_CEILING: usize = 64 * 1024 * 1024;
 
+/// While the kernel heap is short (see [`heap_short`]) the worker looks this
+/// often instead of every [`PERIOD_MS`]: a browser can take the last of the
+/// heap's room in well under 200 ms, and the kill has to land before the
+/// emergency reserve is gone, not after.
+const SHORT_PERIOD_MS: u64 = 20;
+
+/// The kernel heap's headroom, as a share of the most it can reach: under a
+/// thirty-second of it the worker kills before the heap runs out.
+const HEAP_HEADROOM_DIV: usize = 32;
+
+/// ... clamped to these bytes: four emergency reserves at the least, and no
+/// more than a quarter of a gigabyte on the largest machine.
+const HEAP_HEADROOM_MIN: usize = 64 * 1024 * 1024;
+const HEAP_HEADROOM_MAX: usize = 256 * 1024 * 1024;
+
+/// The room the kernel heap must keep, for a heap that can reach `reach`.
+fn heap_headroom(reach: usize) -> usize {
+    (reach / HEAP_HEADROOM_DIV)
+        .clamp(HEAP_HEADROOM_MIN, HEAP_HEADROOM_MAX)
+        .min(reach / 4)
+}
+
+/// Whether the kernel heap, `used` of the most it can reach `reach`, is
+/// short: under its headroom.
+///
+/// The kernel heap running out is a panic, not an error: the allocation that
+/// fails may hold any lock, so neither the OOM killer nor the oops path can
+/// help from there, and the emergency reserve buys one allocation. A
+/// misbehaving program that makes the kernel allocate for it (a browser
+/// committing gigabytes, each page a few bytes of kernel bookkeeping) used to
+/// take the machine down exactly like that. So the worker watches the heap
+/// the way it watches free frames, and kills by badness while there is still
+/// room -- as Linux's OOM killer does when slab can no longer be had, long
+/// before any allocation is out of options. `reach` of zero is a heap of
+/// unknown size (a hosted build): never short.
+fn heap_short(used: usize, reach: usize) -> bool {
+    reach != 0 && reach.saturating_sub(used) < heap_headroom(reach)
+}
+
 /// The low watermark for a machine of `total` bytes.
 ///
 /// Clamped by `total / 4` as well, so that on a machine smaller than the floor
@@ -142,8 +181,9 @@ pub fn start() {
             kernel_hal::klog_info!("reclaimd: no deferred caches registered, not starting");
             return;
         }
+        let mut period = PERIOD_MS;
         loop {
-            kernel_hal::thread::sleep_until(timer_now() + Duration::from_millis(PERIOD_MS)).await;
+            kernel_hal::thread::sleep_until(timer_now() + Duration::from_millis(period)).await;
             // The page-table frames that let a coroutine stack get unmapped
             // guard bands. Spent, every new stack got a soft canary instead
             // and was leaked when it retired, 2.6 MiB at a time, until the
@@ -209,6 +249,27 @@ pub fn start() {
                     ),
                 }
             }
+            // The heap near the most it can reach, after the trims above gave
+            // back what they could: kill now, while the kill itself still has
+            // heap to run on (see `heap_short`).
+            let heap_used = crate::memory::heap_occupied();
+            let heap_reach = crate::memory::heap_limit_emergency();
+            let short = heap_short(heap_used, heap_reach);
+            if short {
+                log::warn!(
+                    "[oom] kernel heap short: {} MiB used of {} MiB it can reach \
+                     (headroom {} MiB)",
+                    heap_used >> 20,
+                    heap_reach >> 20,
+                    heap_headroom(heap_reach) >> 20,
+                );
+                linux_object::process::kill_worst("kernel heap short");
+            }
+            period = if short || crate::oom::kill_pending() {
+                SHORT_PERIOD_MS
+            } else {
+                PERIOD_MS
+            };
             if crate::memory::rearm_oom_reserve() {
                 let (_, spent) = crate::memory::oom_reserve_status();
                 log::warn!(
