@@ -647,7 +647,14 @@ impl UnixSocketState {
         // Charged to the writer before anything is queued or stamped: over
         // its kernel memory quota, or into the heap's reserve, the send is
         // `ENOMEM` with nothing sent (`crate::kmem`).
-        pi.charges.charge(n)?;
+        if let Err(e) = pi.charges.charge(n) {
+            // Refused: the block just reserved must not stay behind on an
+            // empty queue, uncharged (the same rule the drain keeps).
+            if pi.buffer.is_empty() && pi.buffer.capacity() > BUFFER_KEPT {
+                pi.buffer = VecDeque::new();
+            }
+            return Err(e.into());
+        }
         let n_offset = pi.total_written;
         // Tag the batch with the offset of the message's FIRST byte: the
         // peer receives the fds on the recvmsg that reads past it (see
@@ -1122,8 +1129,11 @@ impl UnixSocketState {
                     // A queue that once held megabytes kept its block for as
                     // long as the socket lived, uncharged: a browser's IPC
                     // channels, each a few MiB of kernel heap at rest.
+                    // Dropped whole rather than shrunk: `shrink_to` allocates
+                    // the smaller block first, under this lock, on a heap
+                    // that may be short; an empty queue allocates nothing.
                     if inner.buffer.capacity() > BUFFER_KEPT {
-                        inner.buffer.shrink_to(BUFFER_KEPT);
+                        inner.buffer = VecDeque::new();
                     }
                 }
                 // A writer parks only once it has seen the queue full (its

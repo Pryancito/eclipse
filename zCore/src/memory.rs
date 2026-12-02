@@ -1617,6 +1617,13 @@ pub fn heap_limit() -> usize {
     heap_total()
 }
 
+/// What the heap's blocks take (mirrors `memory_x86_64::heap_occupied`).
+/// This build's counter already counts the blocks the buddy hands out.
+#[allow(dead_code)]
+pub fn heap_occupied() -> usize {
+    heap_used()
+}
+
 /// The most the heap can reach in an emergency (mirrors
 /// `memory_x86_64::heap_limit_emergency`). This build's heap does not grow.
 #[allow(dead_code)]

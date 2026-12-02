@@ -252,7 +252,7 @@ pub fn start() {
             // The heap near the most it can reach, after the trims above gave
             // back what they could: kill now, while the kill itself still has
             // heap to run on (see `heap_short`).
-            let heap_used = crate::memory::heap_used();
+            let heap_used = crate::memory::heap_occupied();
             let heap_reach = crate::memory::heap_limit_emergency();
             let short = heap_short(heap_used, heap_reach);
             if short {

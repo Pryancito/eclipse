@@ -1596,6 +1596,14 @@ cfg_if! {
             HEAP_ROUNDED.get()
         }
 
+        /// What the heap's blocks take, rounded up to the buddy's power-of-two
+        /// sizes: the occupancy `reclaimd` compares with what the heap can
+        /// reach ([`heap_used`] counts requested bytes and undercounts).
+        #[cfg_attr(not(feature = "linux"), allow(dead_code))]
+        pub fn heap_occupied() -> usize {
+            heap_used_rounded().max(heap_used())
+        }
+
         pub fn heap_total() -> usize {
             HEAP_TOTAL.load(Ordering::Relaxed)
         }
@@ -1623,6 +1631,7 @@ cfg_if! {
         /// [`HEAP_EMERGENCY_FREE_PCT`] of RAM. What `reclaimd` watches, so
         /// that it kills before the heap is out of options (and not merely
         /// out of the room it grows into ahead of demand). Allocates nothing.
+        #[cfg_attr(not(feature = "linux"), allow(dead_code))]
         pub fn heap_limit_emergency() -> usize {
             heap_reach_leaving(HEAP_EMERGENCY_FREE_PCT)
         }
@@ -3328,6 +3337,11 @@ cfg_if! {
 
         #[allow(dead_code)]
         pub fn heap_limit_emergency() -> usize {
+            0
+        }
+
+        #[allow(dead_code)]
+        pub fn heap_occupied() -> usize {
             0
         }
 
