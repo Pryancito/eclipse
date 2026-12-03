@@ -478,7 +478,20 @@ impl Drop for VmAddressRegion {
         // are ours to take back (`new_root_at` is also called with addresses
         // that have nothing to do with them).
         if self.parent.is_none() {
-            aspace_window::give_back(self.addr, self.size);
+            // Drop glue would drop `inner` -- the children and mappings --
+            // only after this returns, and each mapping unmaps its range from
+            // the one host address space as it goes. A window given back
+            // first can be taken by a new root on another thread, map its
+            // first page, and lose it to that late unmap. So tear the tree
+            // down first, and give the window back only when nothing else can
+            // unmap from it: every mapping holds the page table, and one that
+            // outlives its root (somebody kept its `Arc`) keeps the window.
+            // A window kept that way is never reused, which is safe.
+            let inner = self.inner.lock().take();
+            drop(inner);
+            if Arc::strong_count(&self.page_table) == 1 {
+                aspace_window::give_back(self.addr, self.size);
+            }
         }
     }
 }
@@ -5335,6 +5348,9 @@ mod tests {
 
 #[cfg(test)]
 mod released_frames_tests;
+
+#[cfg(all(test, feature = "aspace-separate"))]
+mod window_reuse_tests;
 
 #[cfg(test)]
 mod range_is_free_tests;
