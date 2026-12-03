@@ -97,7 +97,7 @@ fn an_option_with_a_space_cannot_split_the_line() {
     let t = table(&[("none", "/mnt", "tmpfs", "rw,x=a b")]);
     assert_eq!(
         lines(&mounts_text(&t)),
-        ["none /mnt tmpfs rw,x=a\\040b 0 0"]
+        ["none /mnt tmpfs rw,relatime,x=a\\040b 0 0"]
     );
     let info = render(&t, |_| 0);
     assert!(info.ends_with(" - tmpfs none rw,x=a\\040b\n"), "{}", info);
@@ -226,7 +226,7 @@ fn a_bind_shows_the_source_and_type_of_what_it_took() {
             "tmpfs2".into(),
             "tmpfs".into(),
             "/".into(),
-            "rw,nosuid".into()
+            "rw,nosuid,relatime".into()
         ))
     );
     assert_eq!(origin_in(&t, "/tmp/p55"), None);
@@ -237,13 +237,16 @@ fn a_bind_shows_the_source_and_type_of_what_it_took() {
             "tmpfs2".into(),
             "tmpfs".into(),
             "/d/e".into(),
-            "rw,nosuid".into()
+            "rw,nosuid,relatime".into()
         ))
     );
     assert_eq!(origin_in(&t, "/tmp/p55/cd"), None, "not inside /tmp/p55/c");
     // And no word of its own: `bind` is what the call did.
-    assert_eq!(build_options_string(MS_BIND | MS_RDONLY, ""), "ro");
-    assert_eq!(build_options_string(MS_BIND, "nosuid"), "rw,nosuid");
+    assert_eq!(build_options_string(MS_BIND | MS_RDONLY, ""), "ro,relatime");
+    assert_eq!(
+        build_options_string(MS_BIND, "nosuid"),
+        "rw,nosuid,relatime"
+    );
 }
 
 #[test]
@@ -260,7 +263,7 @@ fn a_bind_of_a_directory_inside_a_bind_has_the_two_roots_joined() {
             "/dev/vda".into(),
             "ext4".into(),
             "/etc/x".into(),
-            "rw".into()
+            "rw,relatime".into()
         ))
     );
     assert_eq!(origin_in(&t, "/").unwrap().2, "/");
@@ -273,7 +276,12 @@ fn a_bind_of_a_directory_inside_a_bind_has_the_two_roots_joined() {
     record_mount(&mut t, bind);
     assert_eq!(
         origin_in(&t, "/run/s59/b/x"),
-        Some(("s59a".into(), "tmpfs".into(), "/s59d/x".into(), "rw".into()))
+        Some((
+            "s59a".into(),
+            "tmpfs".into(),
+            "/s59d/x".into(),
+            "rw,relatime".into()
+        ))
     );
     assert_eq!(origin_in(&t, "/run/s59/b").unwrap().2, "/s59d");
     // A move takes the root with it.
@@ -281,7 +289,7 @@ fn a_bind_of_a_directory_inside_a_bind_has_the_two_roots_joined() {
     assert_eq!(t[2].root, "/s59d");
     assert!(render(&t, |_| 0)
         .lines()
-        .any(|l| l.contains(" 0:0 /s59d /run/s59/c rw - tmpfs s59a rw")));
+        .any(|l| l.contains(" 0:0 /s59d /run/s59/c rw,relatime - tmpfs s59a rw")));
 }
 
 #[test]

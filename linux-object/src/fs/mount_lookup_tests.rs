@@ -79,7 +79,7 @@ fn a_remount_moves_the_state_the_filesystem_is_enforcing() {
         !state.is_nosuid(),
         "nosuid outlived a remount that dropped it"
     );
-    assert_eq!(table[0].options, "ro");
+    assert_eq!(table[0].options, "ro,relatime");
 }
 
 #[test]
@@ -95,7 +95,7 @@ fn a_remount_where_two_are_stacked_moves_the_top_one() {
     remount_entry(&mut table, "/tmp", 0, "ro,noexec").unwrap();
     assert_eq!(
         (table[0].options.as_str(), table[1].options.as_str()),
-        ("rw", "ro,noexec")
+        ("rw,relatime", "ro,noexec,relatime")
     );
     assert!(table[1].state.is_noexec() && !table[0].state.is_noexec());
     let flagged = table

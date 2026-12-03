@@ -504,6 +504,12 @@ impl FileSystem for RamFS {
             ftype: rcore_fs::vfs::TMPFS_MAGIC,
         }
     }
+
+    /// A read moves the access time here, under the mode it is given
+    /// ([`INode::read_at_atime`]).
+    fn updates_atime(&self) -> bool {
+        true
+    }
 }
 
 impl RamFS {
@@ -727,15 +733,27 @@ impl LockedINode {
 
 impl INode for LockedINode {
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
+        self.read_at_atime(offset, buf, AtimeMode::Relatime)
+    }
+
+    fn read_at_atime(&self, offset: usize, buf: &mut [u8], atime: AtimeMode) -> Result<usize> {
         let file = self.0.read();
         if file.extra.type_ == FileType::Dir {
             return Err(FsError::IsDir);
         }
         let n = file.content.read_at(offset, buf);
-        // `touch_atime()` under `relatime`: most reads move nothing, so the
-        // write lock is only taken for the one after a change.
+        // `touch_atime()`: nothing on a `noatime` mount or through an
+        // `O_NOATIME` descriptor, everything under `strictatime` but a time
+        // that is already now, and under `relatime` (the default) most reads
+        // move nothing, so the write lock is only taken for the one after a
+        // change.
         let at = now();
-        if read_moves_atime(&file.extra, at) {
+        let moves = match atime {
+            AtimeMode::Never => false,
+            AtimeMode::Strict => file.extra.atime != at,
+            AtimeMode::Relatime => read_moves_atime(&file.extra, at),
+        };
+        if moves {
             drop(file);
             self.0.write().extra.atime = at;
         }
@@ -1209,6 +1227,27 @@ mod tests {
         assert!(later(a1, m1), "the read after the write is an access");
         f.read_at(0, &mut buf).unwrap();
         assert_eq!(times(&f).0, a1, "and the next one is not, under relatime");
+    }
+
+    #[test]
+    fn a_noatime_read_moves_nothing_and_a_strictatime_read_moves_every_time() {
+        ticking_clock();
+        let fs = RamFS::new();
+        assert!(fs.updates_atime());
+        let f = file_at(&fs.root_inode(), "f");
+        f.write_at(0, b"hi").unwrap();
+        let mut buf = [0u8; 2];
+        let (a0, m0, _) = times(&f);
+        assert!(!later(a0, m0));
+        // Relatime would move this one (atime <= mtime); noatime does not.
+        f.read_at_atime(0, &mut buf, AtimeMode::Never).unwrap();
+        assert_eq!(times(&f).0, a0, "noatime moved the atime");
+        f.read_at(0, &mut buf).unwrap();
+        let a1 = times(&f).0;
+        assert!(later(a1, m0));
+        // Relatime would not move it again; strictatime does.
+        f.read_at_atime(0, &mut buf, AtimeMode::Strict).unwrap();
+        assert!(later(times(&f).0, a1), "strictatime moved nothing");
     }
 
     #[test]

@@ -16,7 +16,7 @@ use core::pin::Pin;
 
 use delegate::delegate;
 use rcore_fs::vfs::{
-    FileSystem, FileType, FsError, FsInfo, INode, MMapArea, Metadata, PollStatus, Result,
+    AtimeMode, FileSystem, FileType, FsError, FsInfo, INode, MMapArea, Metadata, PollStatus, Result,
 };
 
 use super::mount_state::MountState;
@@ -71,6 +71,7 @@ impl FileSystem for FlaggedFs {
         to self.inner {
             fn sync(&self) -> Result<()>;
             fn info(&self) -> FsInfo;
+            fn updates_atime(&self) -> bool;
         }
     }
 
@@ -112,6 +113,10 @@ impl INode for FlaggedINode {
     delegate! {
         to self.inner {
             fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize>;
+            // The access-time rule is the reader's, from the mount table and
+            // the descriptor (`File::read`): forwarded so it reaches the
+            // filesystem through a bind.
+            fn read_at_atime(&self, offset: usize, buf: &mut [u8], atime: AtimeMode) -> Result<usize>;
             fn metadata(&self) -> Result<Metadata>;
             fn sync_all(&self) -> Result<()>;
             fn sync_data(&self) -> Result<()>;

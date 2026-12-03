@@ -13,6 +13,16 @@ pub const MS_BIND: usize = 4096;
 pub const MS_MOVE: usize = 8192;
 #[allow(dead_code)]
 pub const MS_REC: usize = 16384;
+/// The access-time bits. `MS_RELATIME` is named for completeness: since
+/// Linux 2.6.30 `path_mount()` makes every mount relatime unless it is asked
+/// for `MS_NOATIME` or `MS_STRICTATIME`, so the bit itself changes nothing.
+pub const MS_NOATIME: usize = 1024;
+pub const MS_NODIRATIME: usize = 2048;
+#[allow(dead_code)]
+pub const MS_RELATIME: usize = 1 << 21;
+pub const MS_STRICTATIME: usize = 1 << 24;
+
+pub use rcore_fs::vfs::AtimeMode;
 
 /// umount2(2) flags. `MNT_EXPIRE` and `UMOUNT_NOFOLLOW` are named so that the
 /// word can be *validated*: `umount2` rejects anything outside these four with
@@ -29,6 +39,10 @@ pub const ST_RDONLY: usize = 0x0001;
 pub const ST_NOSUID: usize = 0x0002;
 pub const ST_NODEV: usize = 0x0004;
 pub const ST_NOEXEC: usize = 0x0008;
+/// And the three access-time ones (`flags_by_mnt()`).
+pub const ST_NOATIME: usize = 0x0400;
+pub const ST_NODIRATIME: usize = 0x0800;
+pub const ST_RELATIME: usize = 0x1000;
 /// `f_flags` is filled in. Without it glibc's `statvfs` does not believe the
 /// word and looks for the mount's line in `/proc/mounts` instead.
 pub const ST_VALID: usize = 0x0020;
@@ -90,6 +104,21 @@ pub struct MountState {
     /// answered 0 and changed only the line left `/proc/mounts` saying `rw`
     /// over a filesystem that refused every write.
     opened_read_only: AtomicBool,
+    /// How a read here moves an access time: `relatime` unless asked for
+    /// `noatime` or `strictatime`, as `path_mount()` decides it.
+    ///
+    /// It used to be kept nowhere: `MS_NOATIME`, which is how util-linux
+    /// sends `-o noatime`, was dropped on the floor, `statfs` never set an
+    /// atime bit, and ramfs, the one filesystem here that moves access
+    /// times, did `relatime` whatever the mount said.
+    atime: Mutex<AtimeMode>,
+    /// `MS_NODIRATIME`. Nothing here moves a directory's access time (ramfs
+    /// does not on a listing), so it is only reported.
+    nodiratime: Mutex<bool>,
+    /// The filesystem under this mount never writes an access time back
+    /// (`FileSystem::updates_atime`), so the mount is `noatime` whatever
+    /// it is asked: that is what it does, and what it says.
+    keeps_no_atime: AtomicBool,
 }
 
 impl MountState {
@@ -105,7 +134,53 @@ impl MountState {
             noexec: Mutex::new(flags_noexec(flags, data)),
             nodev: Mutex::new(flags_nodev(flags, data)),
             opened_read_only: AtomicBool::new(false),
+            atime: Mutex::new(flags_atime(flags, data)),
+            nodiratime: Mutex::new(flags_nodiratime(flags, data)),
+            keeps_no_atime: AtomicBool::new(false),
         }
+    }
+
+    /// Records that the filesystem under this mount keeps no access times:
+    /// from now on the mount is `noatime`, and a remount cannot change it.
+    pub fn set_keeps_no_atime(&self) {
+        self.keeps_no_atime.store(true, Ordering::Relaxed);
+    }
+
+    /// The access-time half of `other`, as `clone_mnt` copies `mnt_flags` to
+    /// a bind: through the line alone a `strictatime` mount, which has no
+    /// word, would come out relatime.
+    pub fn take_atime_from(&self, other: &MountState) {
+        *self.atime.lock() = *other.atime.lock();
+        *self.nodiratime.lock() = other.is_nodiratime();
+        if other.keeps_no_atime() {
+            self.set_keeps_no_atime();
+        }
+    }
+
+    /// Whether [`set_keeps_no_atime`](Self::set_keeps_no_atime) was said.
+    pub fn keeps_no_atime(&self) -> bool {
+        self.keeps_no_atime.load(Ordering::Relaxed)
+    }
+
+    /// How a read on this mount moves an access time.
+    pub fn atime(&self) -> AtimeMode {
+        if self.keeps_no_atime() {
+            return AtimeMode::Never;
+        }
+        *self.atime.lock()
+    }
+
+    pub fn is_nodiratime(&self) -> bool {
+        *self.nodiratime.lock()
+    }
+
+    /// `options`, a line of `/proc/mounts`, with the access-time words this
+    /// mount has in the place `show_mnt_opts` puts them, and no others: the
+    /// line the kernel recorded for one of its own mounts, or the one a
+    /// remount built, says what the mount does, which a filesystem that
+    /// keeps no access times can decide over the caller.
+    pub fn line(&self, options: &str) -> alloc::string::String {
+        with_atime_words(options, self.atime(), self.is_nodiratime())
     }
 
     /// Records that the filesystem under this mount was opened read-only.
@@ -160,6 +235,13 @@ impl MountState {
             | bit(self.is_nosuid(), ST_NOSUID)
             | bit(self.is_nodev(), ST_NODEV)
             | bit(self.is_noexec(), ST_NOEXEC)
+            | bit(self.is_nodiratime(), ST_NODIRATIME)
+            | match self.atime() {
+                AtimeMode::Never => ST_NOATIME,
+                AtimeMode::Relatime => ST_RELATIME,
+                // `MNT_RELATIME` and `MNT_NOATIME` both clear: no bit.
+                AtimeMode::Strict => 0,
+            }
     }
 
     /// Adopt a new set of options, the way `do_remount()` does: the flags it
@@ -172,7 +254,78 @@ impl MountState {
         self.set_nosuid(flags_nosuid(flags, data));
         self.set_noexec(flags_noexec(flags, data));
         self.set_nodev(flags_nodev(flags, data));
+        *self.atime.lock() = flags_atime(flags, data);
+        *self.nodiratime.lock() = flags_nodiratime(flags, data);
     }
+}
+
+/// The access-time mode a `mount(2)` asks for, from the bits or the words,
+/// as `path_mount()` reads the bits: relatime by default, `MS_NOATIME` over
+/// it, and `MS_STRICTATIME` over both (`mnt_flags &= ~(MNT_RELATIME |
+/// MNT_NOATIME)`).
+pub fn flags_atime(flags: usize, data: &str) -> AtimeMode {
+    if flags & MS_STRICTATIME != 0 || parse_option_flag(data, "strictatime") {
+        AtimeMode::Strict
+    } else if flags & MS_NOATIME != 0 || parse_option_flag(data, "noatime") {
+        AtimeMode::Never
+    } else {
+        AtimeMode::Relatime
+    }
+}
+
+/// `MS_NODIRATIME`, from the flag word or the data string.
+pub fn flags_nodiratime(flags: usize, data: &str) -> bool {
+    flags & MS_NODIRATIME != 0 || parse_option_flag(data, "nodiratime")
+}
+
+/// Every word a line may carry about access times. They are all taken out
+/// and the mount's own put back: `strictatime` has no word of its own in
+/// `/proc/mounts`, and a caller's `relatime` on a mount that is `noatime`
+/// is not what the mount is.
+const ATIME_WORDS: [&str; 8] = [
+    "atime",
+    "noatime",
+    "relatime",
+    "norelatime",
+    "strictatime",
+    "nostrictatime",
+    "diratime",
+    "nodiratime",
+];
+
+/// What `show_mnt_opts` prints before the access-time words: `ro` or `rw`,
+/// the superblock's flags, then `nosuid`, `nodev` and `noexec`.
+const BEFORE_ATIME: [&str; 9] = [
+    "rw", "ro", "sync", "dirsync", "mand", "lazytime", "nosuid", "nodev", "noexec",
+];
+
+/// `line` with its access-time words replaced by the ones of `atime` and
+/// `nodiratime`, in `show_mnt_opts` order: `noatime`, `nodiratime`,
+/// `relatime`; nothing for strictatime.
+fn with_atime_words(line: &str, atime: AtimeMode, nodiratime: bool) -> alloc::string::String {
+    use alloc::vec::Vec;
+    let words: Vec<&str> = line
+        .split(',')
+        .map(str::trim)
+        .filter(|w| !w.is_empty() && !ATIME_WORDS.contains(w))
+        .collect();
+    let at = words
+        .iter()
+        .take_while(|w| BEFORE_ATIME.contains(w))
+        .count();
+    let mut out: Vec<&str> = Vec::with_capacity(words.len() + 2);
+    out.extend_from_slice(&words[..at]);
+    if atime == AtimeMode::Never {
+        out.push("noatime");
+    }
+    if nodiratime {
+        out.push("nodiratime");
+    }
+    if atime == AtimeMode::Relatime {
+        out.push("relatime");
+    }
+    out.extend_from_slice(&words[at..]);
+    out.join(",")
 }
 
 pub fn flags_read_only(flags: usize, data: &str) -> bool {
@@ -267,7 +420,13 @@ pub fn build_options_string(flags: usize, data: &str) -> alloc::string::String {
         opts.push(',');
         opts.push_str(part);
     }
-    opts
+    // The access-time words last of the mount's own, as Linux prints them:
+    // `relatime` for every mount that asked for nothing, which is most.
+    with_atime_words(
+        &opts,
+        flags_atime(flags, data),
+        flags_nodiratime(flags, data),
+    )
 }
 
 #[cfg(test)]
@@ -368,9 +527,12 @@ mod mount_option_tests {
         // `mount -o remount,ro` reaches the kernel with MS_RDONLY set AND an
         // `ro` in the data string, because util-linux passes both. Appending
         // the data whole left `ro,ro` in `/proc/mounts`.
-        assert_eq!(build_options_string(MS_RDONLY, "ro"), "ro");
-        assert_eq!(build_options_string(0, "rw"), "rw");
-        assert_eq!(build_options_string(MS_NOSUID, "nosuid"), "rw,nosuid");
+        assert_eq!(build_options_string(MS_RDONLY, "ro"), "ro,relatime");
+        assert_eq!(build_options_string(0, "rw"), "rw,relatime");
+        assert_eq!(
+            build_options_string(MS_NOSUID, "nosuid"),
+            "rw,nosuid,relatime"
+        );
         assert_eq!(
             build_options_string(MS_NOSUID | MS_NODEV, "nosuid,nodev,relatime"),
             "rw,nosuid,nodev,relatime"
@@ -384,10 +546,10 @@ mod mount_option_tests {
         // say which subvolume or which codepage a mount was given.
         assert_eq!(
             build_options_string(0, "subvol=/@,compress=zstd"),
-            "rw,subvol=/@,compress=zstd"
+            "rw,relatime,subvol=/@,compress=zstd"
         );
-        assert_eq!(build_options_string(MS_RDONLY, ""), "ro");
-        assert_eq!(build_options_string(0, ""), "rw");
+        assert_eq!(build_options_string(MS_RDONLY, ""), "ro,relatime");
+        assert_eq!(build_options_string(0, ""), "rw,relatime");
     }
 
     #[test]
@@ -395,7 +557,7 @@ mod mount_option_tests {
         // `ro` and `rw` are one slot. A data string saying `rw` next to a
         // flag word saying MS_RDONLY is a contradiction, and the flag is the
         // one the write path is enforcing, so it is the one that gets said.
-        assert_eq!(build_options_string(MS_RDONLY, "rw"), "ro");
+        assert_eq!(build_options_string(MS_RDONLY, "rw"), "ro,relatime");
     }
 
     #[test]
@@ -490,8 +652,11 @@ mod mount_option_tests {
     #[test]
     /// The line says each of them once, whichever way they were asked for.
     fn the_options_line_says_the_new_options_once() {
-        assert_eq!(build_options_string(MS_NOEXEC, "noexec"), "rw,noexec");
-        assert_eq!(build_options_string(MS_NODEV, "nodev"), "rw,nodev");
+        assert_eq!(
+            build_options_string(MS_NOEXEC, "noexec"),
+            "rw,noexec,relatime"
+        );
+        assert_eq!(build_options_string(MS_NODEV, "nodev"), "rw,nodev,relatime");
         assert_eq!(
             build_options_string(0, "rw,nosuid,nodev,noexec,relatime"),
             "rw,nosuid,nodev,noexec,relatime"
@@ -500,6 +665,114 @@ mod mount_option_tests {
             build_options_string(MS_NOSUID | MS_NODEV | MS_NOEXEC, "relatime"),
             "rw,nosuid,nodev,noexec,relatime"
         );
+    }
+
+    // The atime half of the mount, written with the numbers rather than the
+    // names: `include/uapi/linux/mount.h` (`MS_NOATIME` 1024, `MS_NODIRATIME`
+    // 2048, `MS_RELATIME` 1 << 21, `MS_STRICTATIME` 1 << 24) and
+    // `include/linux/statfs.h` (`ST_NOATIME` 0x400, `ST_NODIRATIME` 0x800,
+    // `ST_RELATIME` 0x1000).
+
+    #[test]
+    /// `path_mount()`: "Default to relatime unless overriden". `statfs` and
+    /// the line both say so, as Linux's do for every plain mount.
+    fn a_plain_mount_is_relatime() {
+        let state = MountState::from_options(0, "");
+        assert_eq!(state.statfs_flags() & 0x1c00, 0x1000);
+        assert_eq!(build_options_string(0, ""), "rw,relatime");
+        assert_eq!(build_options_string(MS_RDONLY, ""), "ro,relatime");
+        // `show_mnt_opts` order: nosuid, nodev, noexec, then the atime word,
+        // then what the filesystem prints.
+        assert_eq!(
+            build_options_string(MS_NOSUID | MS_NODEV, "size=1m"),
+            "rw,nosuid,nodev,relatime,size=1m"
+        );
+    }
+
+    #[test]
+    /// util-linux sends `-o noatime` as `MS_NOATIME` and not as the word, so
+    /// the bit has to be read: it was dropped, and the line and `statfs` said
+    /// nothing of a mount the caller had asked to keep no access times.
+    fn ms_noatime_is_read_from_the_bit_and_from_the_word() {
+        for (flags, data) in [(1024usize, ""), (0, "noatime"), (0, "rw,noatime")] {
+            let state = MountState::from_options(flags, data);
+            assert_eq!(
+                state.statfs_flags() & 0x1c00,
+                0x400,
+                "({:#x}, {:?})",
+                flags,
+                data
+            );
+            let line = build_options_string(flags, data);
+            assert!(line.split(',').any(|o| o == "noatime"), "{:?}", line);
+            assert!(!line.split(',').any(|o| o == "relatime"), "{:?}", line);
+        }
+        assert_eq!(
+            build_options_string(1024 | MS_NOSUID, ""),
+            "rw,nosuid,noatime"
+        );
+    }
+
+    #[test]
+    /// `MS_STRICTATIME` clears relatime and noatime both (`mnt_flags &=
+    /// ~(MNT_RELATIME | MNT_NOATIME)`), and `show_mnt_opts` has no word for
+    /// it: the line says neither.
+    fn strictatime_is_neither_word_and_neither_bit() {
+        for (flags, data) in [
+            (1usize << 24, ""),
+            (0, "strictatime"),
+            ((1 << 24) | 1024, ""),
+            (1 << 24, "relatime"),
+        ] {
+            let state = MountState::from_options(flags, data);
+            assert_eq!(
+                state.statfs_flags() & 0x1400,
+                0,
+                "({:#x}, {:?})",
+                flags,
+                data
+            );
+            assert_eq!(
+                build_options_string(flags, data),
+                "rw",
+                "({:#x}, {:?})",
+                flags,
+                data
+            );
+        }
+        // `MS_RELATIME` itself is the default, asked for or not.
+        assert_eq!(build_options_string(1 << 21, ""), "rw,relatime");
+        assert_eq!(build_options_string(0, "relatime"), "rw,relatime");
+    }
+
+    #[test]
+    /// `MNT_NODIRATIME` is a flag of its own, printed after `noatime` and
+    /// before `relatime`.
+    fn nodiratime_is_its_own_flag() {
+        let state = MountState::from_options(2048, "");
+        assert_eq!(state.statfs_flags() & 0x1c00, 0x800 | 0x1000);
+        assert_eq!(build_options_string(2048, ""), "rw,nodiratime,relatime");
+        assert_eq!(
+            build_options_string(0, "nodiratime"),
+            "rw,nodiratime,relatime"
+        );
+        assert_eq!(
+            build_options_string(1024 | 2048, ""),
+            "rw,noatime,nodiratime"
+        );
+    }
+
+    #[test]
+    /// A remount moves the atime mode with the rest: the flags it is given
+    /// replace the mount's.
+    fn a_remount_moves_the_atime_mode() {
+        let state = MountState::from_options(0, "");
+        state.apply_options(1024, "");
+        assert_eq!(state.statfs_flags() & 0x1c00, 0x400);
+        state.apply_options(0, "");
+        assert_eq!(state.statfs_flags() & 0x1c00, 0x1000);
+        state.apply_options(0, "nodiratime");
+        assert_eq!(state.statfs_flags() & 0x1c00, 0x1800);
     }
 
     #[test]

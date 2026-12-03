@@ -204,6 +204,13 @@ pub(crate) fn prepare_fs(
     if state.is_read_only() {
         state.set_opened_read_only();
     }
+    // EclipseFS, btrfs and every served filesystem never move an access
+    // time on a read, so their mounts are `noatime`: that is what they do.
+    // It is also what a btrfs user picks anyway, since on a copy-on-write
+    // filesystem every atime write is a metadata write per read.
+    if !fs.updates_atime() {
+        state.set_keeps_no_atime();
+    }
     let wrapped = wrap_fs(fs, state.clone());
     (wrapped, state)
 }
@@ -254,7 +261,10 @@ pub fn mount_fs(
     if is_virtual_fstype(fstype) {
         let opts = build_options_string(flags, data);
         let source = source.unwrap_or("none");
-        super::register_line(source, &target_norm, fstype, &opts);
+        // With its state read from the call and not from the line, which
+        // has no word for strictatime.
+        let state = Arc::new(mount_state::MountState::from_options(flags, data));
+        super::register_line_with(source, &target_norm, fstype, &opts, state);
         return Ok(());
     }
 
@@ -657,6 +667,19 @@ fn bind_from(root: &Arc<MNode>, table: &Table, source: &str, target: &str) -> Lx
     });
     // Its own copy: a remount of the bind changes the bind, not its source.
     let state = Arc::new(mount_state::MountState::from_options(0, &opts));
+    // `clone_mnt` copies the access-time flags with the rest. Not through
+    // the line, which has no word for strictatime; and what the filesystem
+    // cannot do is copied too, so a remount of the bind cannot make it say
+    // otherwise.
+    if let Some(from) = super::mount_at(
+        source,
+        table
+            .lock()
+            .iter()
+            .map(|m| (m.target.as_str(), m.state.clone())),
+    ) {
+        state.take_atime_from(&from);
+    }
     let fs = wrap_fs_at(
         source_node.backing_fs(),
         source_node.backing_inode(),

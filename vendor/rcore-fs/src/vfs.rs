@@ -12,6 +12,21 @@ pub trait INode: Any + Sync + Send {
     /// Read bytes at `offset` into `buf`, return the number of bytes read.
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize>;
 
+    /// [`INode::read_at`] under the access-time rule `atime`: what
+    /// `touch_atime()` decides on Linux from the mount (`MNT_NOATIME`,
+    /// `MNT_RELATIME`, neither for strictatime) and the descriptor
+    /// (`O_NOATIME`), which the inode cannot know.
+    ///
+    /// The default ignores the rule and reads: right for every filesystem
+    /// that never moves an access time on a read (see
+    /// [`FileSystem::updates_atime`]). One that does overrides this, and a
+    /// wrapper forwards it, or the rule stops at the wrapper and the read
+    /// below it is a plain `read_at`.
+    fn read_at_atime(&self, offset: usize, buf: &mut [u8], atime: AtimeMode) -> Result<usize> {
+        let _ = atime;
+        self.read_at(offset, buf)
+    }
+
     /// Write bytes at `offset` from `buf`, return the number of bytes written.
     fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize>;
 
@@ -687,6 +702,31 @@ pub trait FileSystem: Sync + Send {
 
     /// Get the file system information
     fn info(&self) -> FsInfo;
+
+    /// Whether a read here moves the file's access time at all.
+    ///
+    /// The mount reports what the filesystem does with it: a mount of one
+    /// that never writes an access time back (an EclipseFS or btrfs volume,
+    /// a filesystem served by a process) is `noatime` in `statfs(2)` and in
+    /// `/proc/mounts` whatever it was asked for, because that is what it is.
+    /// The default is `false`, so a filesystem is not taken to keep access
+    /// times until it says it does; a wrapper forwards the question.
+    fn updates_atime(&self) -> bool {
+        false
+    }
+}
+
+/// How a read moves an access time: the three modes of a Linux mount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtimeMode {
+    /// `relatime`, the default (`path_mount()`): only when the access time
+    /// is not later than the modification or change time, or is a day old
+    /// (`relatime_need_update()`).
+    Relatime,
+    /// `strictatime`: on every read.
+    Strict,
+    /// `noatime`, or an `O_NOATIME` descriptor, or a read-only mount: never.
+    Never,
 }
 
 /// The file system reported by inodes that have none. One shared instance,
