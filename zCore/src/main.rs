@@ -1789,6 +1789,21 @@ fn primary_main(config: kernel_hal::KernelConfig) {
 
             kernel_hal::console::early_progress_bar(95);
 
+            // The controlling terminal, enforced as Linux enforces it, ON by
+            // default: `/dev/tty` is the caller's terminal (ENXIO with none),
+            // TIOCSCTTY/TIOCNOTTY/TIOCGSID/TIOCSPGRP answer EPERM/ENOTTY where
+            // Linux does, and a session leader's exit or a closed terminal
+            // window hangs the session up. `tty.ctty=0` puts back the old
+            // answers (every one of those ioctls Ok, /dev/tty guessed from fds
+            // 0-2) in case a terminal loses its job control on real hardware.
+            // Set before the shells below are started.
+            if kernel_hal::cmdline::is_off(&options.cmdline, "tty.ctty") {
+                linux_object::fs::ctty::set_strict(false);
+                klog_info!(
+                    "Eclipse: tty.ctty=0 -- el terminal de control no se impone (ioctls y \
+                     /dev/tty como antes)"
+                );
+            }
             // Whose exit takes the system down: INIT (PID 1) if present, else
             // the primary terminal's shell.
             let lifetime_proc = if !shell_args.is_empty() {

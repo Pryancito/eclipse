@@ -85,6 +85,9 @@ const VEOL2: usize = 16;
 struct TtyState {
     termios: Mutex<Termios>,
     fg_pgrp: AtomicI32,
+    /// The session this VT is the controlling terminal of, 0 for none. See
+    /// [`super::ctty`].
+    session: AtomicU64,
     /// VT switch signalling mode (`VT_GETMODE` / `VT_SETMODE`).
     vt_mode: Mutex<VtMode>,
     /// Keyboard translation mode (`KDGKBMODE` / `KDSKBMODE`). When an X server
@@ -118,6 +121,7 @@ lazy_static! {
         .map(|_| TtyState {
             termios: Mutex::new(Termios::default_tty()),
             fg_pgrp: AtomicI32::new(0),
+            session: AtomicU64::new(0),
             vt_mode: Mutex::new(VtMode::auto()),
             kbd_mode: AtomicI32::new(K_XLATE),
             kbd_leds: AtomicU8::new(0),
@@ -156,6 +160,11 @@ pub(super) fn caller_process() -> Option<Arc<zircon_object::task::Process>> {
 
 fn tty_fg_pgrp(vt: usize) -> &'static AtomicI32 {
     &TTY_STATES[vt_clamp(vt)].fg_pgrp
+}
+
+/// See [`TtyState::session`].
+pub(super) fn vt_session(vt: usize) -> &'static AtomicU64 {
+    &TTY_STATES[vt_clamp(vt)].session
 }
 
 fn tty_vt_mode(vt: usize) -> &'static Mutex<VtMode> {
@@ -2146,6 +2155,13 @@ fn tty_handle_outgoing(vt: usize, data: &[u8]) {
 pub struct Stdout {
     /// Index of the virtual terminal this stdout belongs to.
     vt: usize,
+}
+
+impl Stdout {
+    /// Index of the virtual terminal this stdout belongs to.
+    pub fn vt(&self) -> usize {
+        self.vt
+    }
 }
 
 impl INode for Stdin {

@@ -633,6 +633,18 @@ impl Syscall<'_> {
             // and busybox spins forever on `killpg(0, SIGTTIN)` (a CPU-burning busy
             // loop on every spare VT — the dominant idle heat once the signal
             // self-deadlock is fixed).
+            // With the controlling terminal recorded (`ctty::strict`), it is
+            // simply that, and `ENXIO` for a process that has none
+            // (`tty_open_current_tty`): sudo, ssh and pinentry take that
+            // answer as "ask some other way" instead of prompting on a VT
+            // nobody is looking at. Below is the guess from before, which
+            // `tty.ctty=0` keeps.
+            if open_file && path == "/dev/tty" && linux_object::fs::ctty::strict() {
+                let inode = linux_object::fs::ctty::controlling_inode(proc)?;
+                let file = File::new(inode, flags, String::from("/dev/tty"));
+                let fd = proc.add_file(file)?;
+                return Ok(fd.into());
+            }
             if open_file && path == "/dev/tty" {
                 // A process RUNNING ON A PTY (the shell inside foot/alacritty) must
                 // get its own pts back, not the VT. busybox ash opens /dev/tty for
@@ -642,7 +654,7 @@ impl Syscall<'_> {
                 // shell then saw that stale pid from tcgetpgrp(), never matched its
                 // own pgrp, and spun forever in killpg(0, SIGTTIN) without printing
                 // a prompt — foot worked exactly once per boot, then never again.
-                // There is no session/ctty tracking to consult (setsid is a stub),
+                // Only `tty.ctty=0` gets here, where the record is not trusted,
                 // so use the fds: stdin/stdout/stderr on a pts means the caller's
                 // controlling terminal is that pty.
                 let pts = (0i32..3).find_map(|n| {
@@ -928,11 +940,16 @@ impl Syscall<'_> {
             } else {
                 opened
             };
-            let file = File::new(inode, flags, abs_path);
+            let file = File::new(inode, flags, abs_path.clone());
             // A served file being removed while this opened it: the open
             // waited for the removal (`served::holds`), and comes after it.
             if linux_object::fs::served::removed(&*file.inode()) {
                 return Err(LxError::ENOENT);
+            }
+            // A session leader with no terminal takes the first one it opens
+            // (`tty_open_proc_set_tty`); `O_NOCTTY` and `O_PATH` take none.
+            if !flags.is_path() {
+                linux_object::fs::ctty::on_open(self.zircon_process(), &*file, flags, &abs_path);
             }
             let fd = proc.add_file(file)?;
             Ok(fd.into())

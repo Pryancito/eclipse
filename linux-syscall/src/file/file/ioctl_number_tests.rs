@@ -17,6 +17,7 @@
 //! the header.
 
 use super::*;
+use linux_object::fs::ioctl::TIOCSCTTY;
 
 /// `_IO(ty, nr)` from `<asm-generic/ioctl.h>`: direction `_IOC_NONE`, no
 /// size, so just the magic letter and the command number.

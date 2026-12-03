@@ -371,6 +371,10 @@ fn the_foreground_group_is_one_of_the_caller_s_session() {
         Box::pin(async move {
             let (_master, name) = a_pair(sys).await;
             let slave = open(sys, &name).unwrap();
+            // Opened `O_NOCTTY`: it has to be made the caller's terminal
+            // first, or every answer below is `ENOTTY` (`tiocspgrp`).
+            const TIOCSCTTY: usize = 0x540E;
+            sys.sys_ioctl(slave, TIOCSCTTY, 0, 0, 0).await.unwrap();
             let mut answers = Vec::new();
             for pgid in [-1i32, 987_654, 45_675, 45_674] {
                 answers.push(

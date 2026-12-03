@@ -2,6 +2,7 @@
 
 mod block_mount;
 mod btrfs_mount;
+pub mod ctty;
 pub(crate) mod dcache;
 pub mod devfs;
 mod dmabuf;

@@ -14,7 +14,7 @@ use linux_object::error::LxResult;
 use linux_object::fs::devfs::DspDev;
 use linux_object::fs::ioctl::{
     FIOASYNC, FIOCLEX, FIONBIO, FIONCLEX, FIONREAD, FIOQSIZE, TCGETS2, TCSETS2, TCSETSF2, TCSETSW2,
-    TIOCGPTPEER, TIOCGWINSZ, TIOCSCTTY, TIOCSPGRP,
+    TIOCGPTPEER, TIOCGWINSZ,
 };
 use linux_object::fs::wait_for_write_room;
 use linux_object::{process::FsInfo, thread::ThreadExt, time::TimeSpec};
@@ -2492,36 +2492,10 @@ impl Syscall<'_> {
                 }
             }
         }
-        // `TIOCSCTTY` on a pts: adopt the pty as the controlling terminal.
-        // Linux sets the tty's foreground process group to the caller's pgrp
-        // (`tty_jobctrl.c`), which is what makes a `login_tty()`'d shell's very
-        // FIRST `tcgetpgrp()` see itself as the foreground job and go straight
-        // to the prompt instead of looping in busybox ash's
-        // `killpg(0, SIGTTIN)` background wait. The pty inode's own ioctl
-        // handler cannot do this — it has no process context — so seed it here.
-        if cmd == TIOCSCTTY {
-            if let Some(file) = file_like.downcast_ref::<linux_object::fs::File>() {
-                let inode = file.inode();
-                if let Some(slave) = inode
-                    .as_any_ref()
-                    .downcast_ref::<linux_object::fs::pty::PtySlave>()
-                {
-                    if let Ok(pgid) =
-                        linux_object::process::get_process_pgid(self.zircon_process().id())
-                    {
-                        slave.set_fg_pgrp(pgid as i32);
-                    }
-                    return Ok(0);
-                }
-            }
-        }
-        // `tcsetpgrp(3)`: the group must exist and be in the caller's
-        // session (`tiocspgrp`). The terminal stores whatever it is handed
-        // and has no process context to ask, so it is asked here; a file that
-        // is no terminal goes on and answers `ENOTTY` itself.
-        if cmd == TIOCSPGRP && file_like.is_terminal() {
-            let pgid = UserInPtr::<i32>::from(arg1).read()?;
-            linux_object::process::foreground_group_verdict(self.zircon_process(), pgid)?;
+        // The controlling-terminal ioctls ask about the CALLER, which the
+        // terminal's own `io_control` cannot: see `ctty.rs`.
+        if let Some(done) = super::ctty::ioctl(self.zircon_process(), &file_like, cmd, arg1) {
+            return done;
         }
         // `TIOCGPTPEER` on a pty master: open its slave end and return a NEW
         // fd (Linux 4.13+). Needs the fd table, so it lives here rather than
@@ -2552,6 +2526,7 @@ impl Syscall<'_> {
                     let flags = super::open_flags(arg1)?;
                     let path = alloc::format!("/dev/pts/{}", master.pty_id());
                     let peer = linux_object::fs::File::new(slave, flags, path);
+                    linux_object::fs::ctty::on_open(self.zircon_process(), &*peer, flags, "");
                     let fd = proc.add_file(peer)?;
                     return Ok(fd.into());
                 }

@@ -32,8 +32,9 @@ pub fn get_process_pgid(pid: KoID) -> LxResult<KoID> {
 /// `tcsetpgrp(3)` (`TIOCSPGRP`): whether the caller may make `pgid` the
 /// foreground group of its terminal, as `tiocspgrp` decides: a negative
 /// number is `EINVAL`, one no live process is in is `ESRCH`, and a group of
-/// another session is `EPERM`. (Whether the terminal is the caller's
-/// controlling one is not asked: no controlling terminal is recorded.)
+/// another session is `EPERM`. Whether the terminal is the caller's
+/// controlling one, which `tiocspgrp` asks between the first two, is
+/// `crate::fs::ctty::tiocspgrp_verdict`'s question.
 pub fn foreground_group_verdict(caller: &Arc<Process>, pgid: i32) -> LxResult<()> {
     if pgid < 0 {
         return Err(LxError::EINVAL);
@@ -54,13 +55,14 @@ pub fn foreground_group_verdict(caller: &Arc<Process>, pgid: i32) -> LxResult<()
 ///
 /// Linux `tiocgsid()` (drivers/tty/tty_jobctrl.c) answers
 /// `pid_vnr(tty->session)`, and `ENOTTY` (`None` here) when the tty has no
-/// session. No controlling terminal is recorded in this kernel, so the tty's
-/// session is found through its foreground group instead: `tiocspgrp` only
-/// ever accepts a group of the tty's own session ([`foreground_group_verdict`]),
-/// so any live member of that group names it. With no foreground group, or
-/// none of its members left, the answer is the caller's own session -- the
-/// same assumption `TIOCGPGRP`'s fallback makes, that the caller is asking
-/// about its own controlling terminal. Both ioctls used to answer the
+/// session. That is `crate::fs::ctty::tiocgsid` now; this guess is what the
+/// terminals still answer with `tty.ctty=0`, from before the controlling
+/// terminal was recorded. The tty's session is found through its foreground
+/// group: `tiocspgrp` only ever accepts a group of the tty's own session
+/// ([`foreground_group_verdict`]), so any live member of that group names it.
+/// With no foreground group, or none of its members left, the answer is the
+/// caller's own session -- the same assumption `TIOCGPGRP`'s fallback makes,
+/// that the caller is asking about its own controlling terminal. Both ioctls used to answer the
 /// foreground GROUP here, so `tcgetsid(fd) != getsid(0)` as soon as a shell
 /// put a job in the foreground.
 pub fn terminal_session(fg_pgrp: i32, caller: Option<&Arc<Process>>) -> Option<KoID> {

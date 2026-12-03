@@ -363,6 +363,8 @@ impl ProcessExt for Process {
                     let orphan_candidates = groups_this_death_could_orphan(&proc);
                     reparent_live_children_to_init(&proc);
                     wake_orphaned_stopped_groups(&orphan_candidates);
+                    // A session leader's death hangs up its terminal.
+                    crate::fs::ctty::on_exit(&proc);
                     // Record locks die with the process (same as the
                     // fork path below; see `record_lock::release_owner`).
                     crate::fs::record_lock::release_owner(proc.id());
@@ -797,6 +799,7 @@ impl NewChild for Process {
                     let orphan_candidates = groups_this_death_could_orphan(&child);
                     reparent_live_children_to_init(&child);
                     wake_orphaned_stopped_groups(&orphan_candidates);
+                    crate::fs::ctty::on_exit(&child);
                     // POSIX record locks die with the process, eagerly: the
                     // lazy liveness prune in `record_lock` cannot tell a dead
                     // owner from a recycled pid (see `release_owner`).
@@ -1493,6 +1496,9 @@ struct LinuxProcessInner {
     /// parent's *effective* sid (children stay in the parent's session);
     /// `setsid` starts a fresh session with `sid == pgid == pid`.
     sid: u64,
+    /// The controlling terminal (`signal->tty`, `tty_old_pgrp`): see
+    /// [`crate::fs::ctty`]. A fork copies it, `setsid` clears it.
+    ctty: crate::fs::ctty::Link,
     /// Whether this process has already `execve`'d since the `fork` that
     /// created it -- the INVERSE of Linux's `PF_FORKNOEXEC`, which
     /// `copy_process` sets on every new task and `begin_new_exec` clears.
@@ -2020,6 +2026,13 @@ impl LinuxProcess {
         let mut inner = self.inner.lock();
         inner.sid = pid;
         inner.pgid = pid;
+        inner.ctty = Default::default();
+    }
+
+    /// Run `f` on the controlling-terminal record, under this process's lock:
+    /// `f` must call nothing that takes a tty's or another process's.
+    pub(crate) fn with_ctty<R>(&self, f: impl FnOnce(&mut crate::fs::ctty::Link) -> R) -> R {
+        f(&mut self.inner.lock().ctty)
     }
 
     /// Enter a job-control stop caused by `sig`. Notifies the parent with
@@ -4672,6 +4685,7 @@ impl LinuxProcessInner {
             searches: Default::default(),
             pgid,
             sid,
+            ctty: self.ctty.forked(),
             // fork(2)/prctl(2) inheritance: no_new_privs, dumpable, the
             // execution domain and THP setting carry over.
             no_new_privs: self.no_new_privs,
