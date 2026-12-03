@@ -322,7 +322,71 @@ fn select_and_kill(reason: &str) -> Kill {
     // Best effort: a process that has exited between the census and here is
     // one whose memory is already coming back, which is what was wanted.
     let _ = send_signal_to_process(victim.pid as usize, LinuxSignal::SIGKILL);
+    // Its job goes with it (see `job_of`).
+    let members = live.iter().filter_map(|p| {
+        let lp = p.try_linux()?;
+        Some(JobMember {
+            pid: p.id(),
+            pgid: lp.pgid_raw(),
+            sid: lp.sid_raw(),
+            killable: !oom_unkillable(p.id(), lp.oom_adj().adj),
+        })
+    });
+    let job = job_of(victim.pid, members);
+    if !job.is_empty() {
+        zcore_drivers::klog_warn!(
+            "[oom] and {} more of pid {}'s process group",
+            job.len(),
+            victim.pid
+        );
+    }
+    for pid in job {
+        let _ = send_signal_to_process(pid as usize, LinuxSignal::SIGKILL);
+    }
     Kill::Killed(victim)
+}
+
+/// A live process, as [`job_of`] sees it: its ids as stored (`0` is its own
+/// pid) and whether the killer may take it at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobMember {
+    /// The process id.
+    pub pid: KoID,
+    /// Its process group, `0` for its own pid.
+    pub pgid: KoID,
+    /// Its session, `0` for its own pid.
+    pub sid: KoID,
+    /// Not init, not at `OOM_SCORE_ADJ_MIN`.
+    pub killable: bool,
+}
+
+/// Whom the victim's death takes with it: the rest of its process group,
+/// the job a shell started, `memory.oom.group` in Linux. Killed one at a
+/// time, a program that spreads itself over 300 children was killed 13 and
+/// 48 times in QEMU while it kept filling the heap, and services that needed
+/// memory meanwhile failed.
+///
+/// Never a session leader (a shell, a compositor, the main process of a
+/// service, which init starts in a session of its own): a job started from
+/// it shares its group when the shell has no job control, and the leader is
+/// not the job. Never a process the killer may not take. Not the victim,
+/// who is killed already.
+pub fn job_of(victim: KoID, members: impl IntoIterator<Item = JobMember>) -> Vec<KoID> {
+    let members: Vec<JobMember> = members.into_iter().collect();
+    let own = |id: KoID, pid: KoID| if id == 0 { pid } else { id };
+    let Some(group) = members
+        .iter()
+        .find(|m| m.pid == victim)
+        .map(|m| own(m.pgid, m.pid))
+    else {
+        return Vec::new();
+    };
+    members
+        .iter()
+        .filter(|m| m.pid != victim && m.killable)
+        .filter(|m| own(m.pgid, m.pid) == group && own(m.sid, m.pid) != m.pid)
+        .map(|m| m.pid)
+        .collect()
 }
 
 #[cfg(test)]
