@@ -1329,6 +1329,18 @@ fn primary_main(config: kernel_hal::KernelConfig) {
                      dibujado (puede aparecer tearing)"
                 );
             }
+            // The binary model of `drm_syncobj.c`, ON by default: a binary
+            // wait on a timeline waits for its newest submitted point (not
+            // for point 1), QUERY reads 0 off a binary syncobj, and
+            // TIMELINE_WAIT above 0 on one is EINVAL. `drm.syncobj_binary=off`
+            // gives back the old answers.
+            if kernel_hal::cmdline::is_off(&options.cmdline, "drm.syncobj_binary") {
+                kernel_hal::drivers::scheme::syncobj::set_binary_shape_enabled(false);
+                klog_info!(
+                    "Eclipse: drm.syncobj_binary=off -- un syncobj binario vuelve a ser el \
+                     punto 1 del contador (QUERY lee 1, una espera binaria pasa en el 1)"
+                );
+            }
             // GEM handles per open file, ON by default: a GEM_CLOSE closes a
             // reference of the file it comes on (EINVAL for one that file does
             // not hold, as Linux answers), and a closed file's handles are
