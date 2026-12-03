@@ -57,14 +57,14 @@ fn take<G>(mut try_: impl FnMut() -> Option<G>) -> G {
 }
 
 /// A [`Mutex`] that gives the CPU away while it waits.
-pub(crate) struct YieldingMutex<T>(Mutex<T>);
+pub struct YieldingMutex<T>(Mutex<T>);
 
 impl<T> YieldingMutex<T> {
-    pub(crate) fn new(value: T) -> Self {
+    pub fn new(value: T) -> Self {
         Self(Mutex::new(value))
     }
 
-    pub(crate) fn lock(&self) -> MutexGuard<'_, T> {
+    pub fn lock(&self) -> MutexGuard<'_, T> {
         take(|| self.0.try_lock())
     }
 }
