@@ -178,3 +178,20 @@ fn a_fault_waits_for_a_kill_and_gives_up_only_with_nobody_to_kill() {
 fn a_fault_gives_up_after_its_retries() {
     assert_eq!(pagefault_out_of_memory(FAULT_OOM_RETRIES), FaultOom::GiveUp);
 }
+
+/// An `mmap` that waits for the heap gives up sooner than a fault: it
+/// still has its `ENOMEM` to answer with.
+#[test]
+fn an_mmap_waiting_for_the_heap_gives_up_after_its_retries() {
+    assert_eq!(heap_out_of_memory(HEAP_OOM_RETRIES), FaultOom::GiveUp);
+    assert!(HEAP_OOM_RETRIES < FAULT_OOM_RETRIES);
+}
+
+/// init and the servers at -1000 are the ones the heap's reserve is for.
+#[test]
+fn only_init_and_minus_1000_may_use_the_heap_reserve() {
+    assert!(oom_unkillable(INIT_PID, 0));
+    assert!(oom_unkillable(4242, OOM_SCORE_ADJ_MIN));
+    assert!(!oom_unkillable(4242, 0));
+    assert!(!oom_unkillable(4242, -999));
+}
