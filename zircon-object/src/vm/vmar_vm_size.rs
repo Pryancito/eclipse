@@ -93,7 +93,6 @@ impl VmSizeMeter {
     }
 
     /// Mappings across the tree now (`map_count`).
-    #[cfg(test)]
     pub(super) fn count(&self) -> usize {
         self.count.load(Ordering::Relaxed)
     }
@@ -118,5 +117,18 @@ impl VmSizeMeter {
     pub(super) fn reset_peak_to_live(&self) {
         self.peak
             .store(self.live.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+}
+
+impl super::VmAddressRegion {
+    /// Mappings in the address space now (`mm->map_count`), across the
+    /// VMAR tree. Each is kernel heap (a `VmMapping`, its VMO, a tree
+    /// node) that no page counts: what the OOM killer adds for a process
+    /// that maps without touching. A destroyed region reports 0.
+    pub fn map_count(&self) -> usize {
+        self.inner
+            .lock()
+            .as_ref()
+            .map_or(0, |inner| inner.vm_size.count())
     }
 }

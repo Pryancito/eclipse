@@ -292,13 +292,18 @@ pub fn default_limit() -> usize {
 /// Linux fails that `mmap` with `ENOMEM` once the slab it needs is not there;
 /// this refuses it while the kernel still has its reserve to run on.
 pub fn admit_heap(n: usize) -> Result<(), Refusal> {
-    let (used, total) = kernel_hal::mem::kernel_heap_usage_approx();
-    let ok = heap_admits(n, used, total, kernel_hal::mem::kernel_heap_limit);
-    if !ok {
+    if !heap_has_room(n) {
         REFUSED.fetch_add(1, Ordering::Relaxed);
         return Err(Refusal::Reserve);
     }
     Ok(())
+}
+
+/// What [`admit_heap`] would answer, without counting a refusal: asked by
+/// whoever waits for the OOM killer to make room before it asks for real.
+pub fn heap_has_room(n: usize) -> bool {
+    let (used, total) = kernel_hal::mem::kernel_heap_usage_approx();
+    heap_admits(n, used, total, kernel_hal::mem::kernel_heap_limit)
 }
 
 /// [`admit_heap`] on given figures. `reach` is asked only near the edge.

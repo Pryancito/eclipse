@@ -93,6 +93,19 @@ pub fn worst_of(rows: impl IntoIterator<Item = Victim>) -> Option<Victim> {
         .max_by_key(|v| (v.score, v.held_bytes, v.pid))
 }
 
+/// Kernel heap one mapping costs, about: a `VmMapping` (336 bytes) on a
+/// 512-byte block, its VMO and the VMAR tree's node. Counted in the badness
+/// (see [`select_and_kill`]); the slab's classes, not a measurement of each.
+pub const MAPPING_HEAP_BYTES: u64 = 1024;
+
+/// Whether the OOM killer never picks the process: init, or one at
+/// `OOM_SCORE_ADJ_MIN` (the drivers and servers init starts). Such a process
+/// may use the kernel heap's reserve: nobody can be killed to make room for
+/// it, and its death is the machine's.
+pub fn oom_unkillable(pid: KoID, adj: i16) -> bool {
+    oom_badness(pid, adj, 0, 1) == 0
+}
+
 /// The pid [`kill_worst`] last signalled, or 0.
 ///
 /// `TIF_MEMDIE` in Linux, and for the same reason: the kill is asynchronous --
@@ -197,6 +210,30 @@ pub fn pagefault_out_of_memory(attempt: u32) -> FaultOom {
     }
 }
 
+/// How many times an `mmap` waits for the killer to bring the kernel heap
+/// out of its reserve: about 1 s with the 20 ms the caller waits between
+/// tries. Then the `mmap` fails with `ENOMEM`, as it did before.
+pub const HEAP_OOM_RETRIES: u32 = 50;
+
+/// [`pagefault_out_of_memory`] for the kernel heap: a system call that
+/// needs heap (an `mmap`: a mapping and its VMO) found it in its reserve.
+///
+/// Before, the call failed with `ENOMEM`, whoever held the heap: on a real
+/// machine every Firefox process whose `malloc` hit it died of a null
+/// dereference, the network stack with them, and under a heap filler in
+/// QEMU so did init. Linux does not fail a small kernel allocation there:
+/// the OOM killer frees memory by badness and the allocation is tried
+/// again. Same here, from the system call, which holds no kernel lock yet.
+pub fn heap_out_of_memory(attempt: u32) -> FaultOom {
+    if attempt >= HEAP_OOM_RETRIES {
+        return FaultOom::GiveUp;
+    }
+    match locked_kill("kernel heap into its reserve") {
+        Some(outcome) => fault_oom_after(outcome),
+        None => FaultOom::Retry,
+    }
+}
+
 /// The decision of [`pagefault_out_of_memory`] once the killer has run.
 fn fault_oom_after(outcome: Kill) -> FaultOom {
     match outcome {
@@ -219,8 +256,15 @@ fn select_and_kill(reason: &str) -> Kill {
         // process holding a gigabyte in unread socket buffers is the one to
         // kill, though its own pages are few.
         let kmem = proc.try_linux().map_or(0, |lp| lp.kmem().charged()) as u64;
-        let held =
-            stats.private_bytes() + stats.shared_bytes() + vmar.page_table_bytes() as u64 + kmem;
+        // And its mappings, which are kernel heap no page shows: a process
+        // of 65 000 untouched one-page mappings held ~0 pages and scored like
+        // an empty one, so a heap filler was the last to be picked.
+        let maps = vmar.map_count() as u64 * MAPPING_HEAP_BYTES;
+        let held = stats.private_bytes()
+            + stats.shared_bytes()
+            + vmar.page_table_bytes() as u64
+            + kmem
+            + maps;
         Victim {
             pid: proc.id(),
             score: oom_badness(

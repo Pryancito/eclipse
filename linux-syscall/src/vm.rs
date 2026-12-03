@@ -374,6 +374,11 @@ impl Syscall<'_> {
         // below runs under it, so a concurrent `fork` can never clone a
         // half-updated mapping list. Taken before any `inner` access (fd
         // lookups in the file-backed arm) — that is the global lock order.
+        // The kernel heap in its reserve: have the OOM killer make room
+        // and wait for it, before any lock is taken. Whether the mapping
+        // may go in is still `mmap_heap_admit`'s answer, below, in the
+        // order Linux gives its errors.
+        self.wait_for_heap_room().await;
         let _aspace = self.linux_process().aspace_lock().lock();
         // `MAP_FIXED_NOREPLACE` is placed like `MAP_FIXED` and replaces
         // nothing. The range is read under `aspace_lock`, which every layout
@@ -423,7 +428,9 @@ impl Syscall<'_> {
         let replaced = (placement == Placement::Fixed).then_some((addr, addr.saturating_add(len)));
         if flags.contains(MmapFlags::ANONYMOUS) {
             self.as_rlimit_allows(&vmar, len, replaced)?;
-            mmap_heap_admit(len)?;
+            if !self.heap_reserve_is_ours() {
+                mmap_heap_admit(len)?;
+            }
             let vmo = VmObject::new_paged(pages(len));
             // MAP_SHARED | MAP_ANONYMOUS: the region must be one object shared
             // with every future child, not a per-process copy. Without the
@@ -477,7 +484,9 @@ impl Syscall<'_> {
         } else {
             let file_like = self.linux_process().get_open_file_like(fd)?;
             mmap_file_access(shared, want_write, file_like.flags())?;
-            mmap_heap_admit(len)?;
+            if !self.heap_reserve_is_ours() {
+                mmap_heap_admit(len)?;
+            }
             // After the descriptor's own errors, as in Linux, where `EBADF`
             // and `EACCES` come before `mmap_region()` looks at the limit.
             self.as_rlimit_allows(&vmar, len, replaced)?;
@@ -772,6 +781,44 @@ impl Syscall<'_> {
         }
         info!("mmap: {:#x} more bytes would pass RLIMIT_AS", len);
         Err(LxError::ENOMEM)
+    }
+
+    /// Whether this process may map into the kernel heap's reserve: init
+    /// and the servers at `oom_score_adj` -1000, whom the killer never
+    /// picks. Under a heap filler in QEMU init's `mmap` was refused, its
+    /// `malloc` answered NULL, and init died of it.
+    fn heap_reserve_is_ours(&self) -> bool {
+        linux_object::process::oom_unkillable(
+            self.zircon_process().id(),
+            self.linux_process().oom_adj().adj,
+        )
+    }
+
+    /// Wait while the kernel heap is in its reserve and the OOM killer
+    /// frees it (`heap_out_of_memory`), up to about a second. Answers at
+    /// once when there is room, which is every time but under pressure.
+    async fn wait_for_heap_room(&self) {
+        use linux_object::process::{heap_out_of_memory, is_oom_victim, FaultOom};
+        let pid = self.zircon_process().id();
+        if self.heap_reserve_is_ours() {
+            return;
+        }
+        let mut attempt = 0;
+        while !linux_object::kmem::heap_has_room(MMAP_HEAP_COST) {
+            if heap_out_of_memory(attempt) == FaultOom::GiveUp {
+                return;
+            }
+            attempt += 1;
+            kernel_hal::thread::sleep_until(
+                kernel_hal::timer::timer_now() + core::time::Duration::from_millis(20),
+            )
+            .await;
+            // This process was the one chosen: its SIGKILL ends it on the way
+            // out of the call.
+            if is_oom_victim(pid) {
+                return;
+            }
+        }
     }
 
     /// Change the location of the program break
