@@ -87,13 +87,16 @@ fn a_heap_of_unknown_size_applies_only_an_explicit_limit() {
 #[test]
 fn a_refused_charge_charges_nothing_and_is_counted() {
     let acct = KmemAccount::with_limit(0);
-    assert_eq!(acct.try_charge_on(MIB, heap(0, 64 * MIB, 64 * MIB)), Ok(()));
     assert_eq!(
-        acct.try_charge_on(MIB, heap(60 * MIB, 64 * MIB, 64 * MIB)),
+        acct.try_charge_on(MIB, heap(0, 64 * MIB, 64 * MIB), || false),
+        Ok(())
+    );
+    assert_eq!(
+        acct.try_charge_on(MIB, heap(60 * MIB, 64 * MIB, 64 * MIB), || false),
         Err(Refusal::Reserve)
     );
     assert_eq!(
-        acct.try_charge_on(16 * MIB, heap(0, 64 * MIB, 64 * MIB)),
+        acct.try_charge_on(16 * MIB, heap(0, 64 * MIB, 64 * MIB), || false),
         Err(Refusal::Quota)
     );
     assert_eq!(acct.charged(), MIB);
@@ -102,6 +105,38 @@ fn a_refused_charge_charges_nothing_and_is_counted() {
     acct.uncharge(MIB);
     assert_eq!(acct.charged(), 0);
     assert_eq!(acct.peak(), MIB);
+}
+
+/// The network stack's answer to the kernel's `PING` is charged to it: in
+/// the heap's reserve it goes in all the same, up to its own limit, and the
+/// question of whose reserve it is comes only once the heap said no.
+#[test]
+fn the_reserve_owner_charges_into_the_reserve_up_to_its_limit() {
+    let acct = KmemAccount::with_limit(4 * MIB);
+    let full = || heap(60 * MIB, 64 * MIB, 64 * MIB);
+    assert_eq!(acct.try_charge_on(MIB, full(), || true), Ok(()));
+    assert_eq!(
+        acct.try_charge_on(4 * MIB, full(), || true),
+        Err(Refusal::Quota)
+    );
+    assert_eq!(
+        acct.try_charge_on(MIB, full(), || false),
+        Err(Refusal::Reserve)
+    );
+    let asked = core::cell::Cell::new(false);
+    let roomy = heap(0, 64 * MIB, 64 * MIB);
+    assert_eq!(
+        acct.try_charge_on(MIB, roomy, || {
+            asked.set(true);
+            true
+        }),
+        Ok(())
+    );
+    assert!(
+        !asked.get(),
+        "asked whose reserve it is with the heap not in it"
+    );
+    assert_eq!(acct.charged(), 2 * MIB);
 }
 
 #[test]
