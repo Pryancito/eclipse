@@ -30,13 +30,26 @@
 //!   keeps the pair's state alive and not its master file, as `tty_kref`
 //!   does; nothing on the terminal points back at processes, so there is no
 //!   cycle.
-//! - **On each terminal**, an atomic session id, 0 for none: in the VT's
-//!   `TtyState` and in `Pty`. Every tty-side word is atomic, so no tty lock
-//!   is ever taken.
+//! - **On each terminal**, an [`Owner`]: the session id, 0 for none, and a
+//!   generation; in the VT's `TtyState` and in `Pty`. Both words are atomic,
+//!   so a reader takes no lock; every writer holds [`TTY_LOCK`].
 //!
-//! Lock order: a process's `inner` is never held while a terminal or the
-//! census is asked anything. `LinuxProcess::with_ctty` runs a closure under
-//! the lock and every closure here only copies the [`Link`] in or out.
+//! Lock order: [`TTY_LOCK`] (Linux's `tty_lock` and the session's
+//! `siglock` in one), then a process's `inner`. Every change of which
+//! session has which terminal -- a claim and the link that goes with it, a
+//! release, a hangup, a steal -- is made under `TTY_LOCK`, so the check that
+//! a leader has no terminal and the claim that follows are one step. A
+//! process's `inner` is never held while a terminal or the census is asked
+//! anything: `LinuxProcess::with_ctty` runs a closure under it and every
+//! closure here only copies the [`Link`] in or out. No signal is sent and no
+//! census is taken or dropped under `TTY_LOCK` (a signal can end a process,
+//! and an exit comes back here).
+//!
+//! A `fork` copies its parent's link before the child is in the job tree,
+//! where a teardown's walk over the session cannot see it. So a link also
+//! carries the terminal's generation, which every teardown bumps: a link
+//! made before the terminal was last taken away is no link at all
+//! ([`Link::current`]), wherever it was copied to.
 //!
 //! Not covered: a serial line (`/dev/ttyS*`) has no foreground group in this
 //! kernel at all, so it is not a terminal here and its ctty ioctls stay
@@ -53,21 +66,46 @@
 //! The terminal is still recorded, so `/proc/<pid>/stat` is right either way.
 
 use super::pty::{Pty, PtyMaster, PtySlave};
-use super::stdio::{self, CurrentVtTty, Stdin, Stdout};
+use super::stdio::{self, Stdin, Stdout};
 use super::{File, FileLike, OpenFlags};
 use crate::error::{LxError, LxResult};
 use crate::process::{
-    all_live_processes, effective_pgid, effective_sid, find_task, foreground_group_verdict,
+    all_live_processes, effective_pgid, effective_sid, foreground_group_verdict,
     send_signal_to_process, LinuxProcess, ProcessExt, CAP_SYS_ADMIN,
 };
 use crate::signal::Signal;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use rcore_fs::vfs::INode;
+use kernel_hal::sync::Mutex;
+use rcore_fs::vfs::{make_rdev, FileType, INode, Metadata, PollStatus, Timespec};
 use zircon_object::object::{KernelObject, KoID};
 use zircon_object::task::Process;
 
 static STRICT: AtomicBool = AtomicBool::new(true);
+
+/// See the module documentation: `tty_lock` + `siglock`.
+static TTY_LOCK: Mutex<()> = Mutex::new(());
+
+/// What a terminal keeps of the session it is the controlling terminal of:
+/// `tty->ctrl.session` (0 for none), and how many times a session has lost
+/// it, which a [`Link`] is checked against.
+#[derive(Default)]
+pub struct Owner {
+    session: AtomicU64,
+    generation: AtomicU64,
+}
+
+impl Owner {
+    /// No session, never had one.
+    pub const fn new() -> Self {
+        Owner {
+            session: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
+        }
+    }
+}
 
 /// `tty.ctty`: on (the default), the controlling terminal is enforced as
 /// Linux enforces it; off, the ioctls and `/dev/tty` answer as they did
@@ -115,7 +153,7 @@ const TTY_MAJOR: u64 = 4;
 const PTS_MAJOR: u64 = 136;
 
 impl Ctty {
-    fn session_cell(&self) -> &AtomicU64 {
+    fn owner(&self) -> &Owner {
         match self {
             Ctty::Vt(n) => stdio::vt_session(*n as usize),
             Ctty::Pty(p) => p.session_cell(),
@@ -124,21 +162,42 @@ impl Ctty {
 
     /// The session this terminal is the controlling terminal of, 0 for none.
     pub fn session(&self) -> KoID {
-        self.session_cell().load(Ordering::Acquire)
+        self.owner().session.load(Ordering::Acquire)
     }
 
-    /// Give the terminal to `sid` if no session has it.
+    fn generation(&self) -> u64 {
+        self.owner().generation.load(Ordering::Acquire)
+    }
+
+    /// Give the terminal to `sid` if no session has it. Under [`TTY_LOCK`].
     fn claim(&self, sid: KoID) -> bool {
-        self.session_cell()
+        self.owner()
+            .session
             .compare_exchange(0, sid, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
 
-    /// Take the terminal away from `sid`, if it is still that session's.
+    /// Take the terminal away from `sid`, if it is still that session's,
+    /// and with it every link to it made so far. Under [`TTY_LOCK`].
     fn release(&self, sid: KoID) -> bool {
-        self.session_cell()
+        let owner = self.owner();
+        let done = owner
+            .session
             .compare_exchange(sid, 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+            .is_ok();
+        if done {
+            owner.generation.fetch_add(1, Ordering::AcqRel);
+        }
+        done
+    }
+
+    /// Give the terminal to `sid` whoever had it, and void every link to it
+    /// made so far (a steal, or a console handed to its shell). Under
+    /// [`TTY_LOCK`].
+    fn hand_over(&self, sid: KoID) {
+        let owner = self.owner();
+        owner.generation.fetch_add(1, Ordering::AcqRel);
+        owner.session.store(sid, Ordering::Release);
     }
 
     /// The foreground process group, 0 for none.
@@ -177,7 +236,8 @@ fn new_encode_dev(major: u64, minor: u64) -> u64 {
 /// `signal->tty_old_pgrp`.
 #[derive(Default)]
 pub struct Link {
-    tty: Option<Ctty>,
+    /// The terminal, and its generation when the link was made.
+    tty: Option<(Ctty, u64)>,
     /// The foreground group when a hangup took the terminal away; hung up in
     /// turn when this (leader) process exits.
     old_pgrp: i32,
@@ -188,15 +248,40 @@ impl Link {
     /// `sig->tty = tty_kref_get(current->signal->tty)`) and no old group.
     pub(crate) fn forked(&self) -> Self {
         Link {
-            tty: self.tty.clone(),
+            tty: self
+                .current()
+                .and(self.tty.as_ref())
+                .map(|(tty, generation)| (tty.clone(), *generation)),
             old_pgrp: 0,
         }
+    }
+
+    /// The terminal, unless it was taken away from the session since this
+    /// link was made (see the module documentation).
+    fn current(&self) -> Option<&Ctty> {
+        match &self.tty {
+            Some((tty, generation)) if tty.generation() == *generation => Some(tty),
+            _ => None,
+        }
+    }
+
+    /// Link to `tty` as it is now. Under [`TTY_LOCK`].
+    fn set(&mut self, tty: Ctty) {
+        let generation = tty.generation();
+        self.tty = Some((tty, generation));
+        self.old_pgrp = 0;
+    }
+
+    fn take(&mut self) -> Option<Ctty> {
+        let tty = self.current().cloned();
+        self.tty = None;
+        tty
     }
 }
 
 /// The controlling terminal of `lp`, if any.
 pub fn of_process(lp: &LinuxProcess) -> Option<Ctty> {
-    lp.with_ctty(|l| l.tty.clone())
+    lp.with_ctty(|l| l.current().cloned())
 }
 
 /// Whether `proc` leads its session (`signal->leader`): an unset sid
@@ -214,15 +299,17 @@ pub fn of_file(file: &dyn FileLike) -> Option<(Ctty, bool)> {
 }
 
 fn of_inode(inode: &Arc<dyn INode>) -> Option<(Ctty, bool)> {
+    // `/dev/tty0` and `/dev/console` route their ioctls to the VT on screen.
+    // Asked first and by identity: the node hands out its inner `Stdin`
+    // (VT 0) to every downcast.
+    if stdio::is_current_vt_tty(&**inode) {
+        return Some((Ctty::Vt(active_vt() as u8), false));
+    }
     if let Some(stdin) = inode.downcast_ref::<Stdin>() {
         return Some((Ctty::Vt(stdin.vt() as u8), false));
     }
     if let Some(stdout) = inode.downcast_ref::<Stdout>() {
         return Some((Ctty::Vt(stdout.vt() as u8), false));
-    }
-    // `/dev/tty0` and `/dev/console` route their ioctls to the VT on screen.
-    if inode.downcast_ref::<CurrentVtTty>().is_some() {
-        return Some((Ctty::Vt(kernel_hal::console::active_vt() as u8), false));
     }
     if let Some(slave) = inode.downcast_ref::<PtySlave>() {
         return Some((Ctty::Pty(slave.pair().clone()), false));
@@ -233,16 +320,29 @@ fn of_inode(inode: &Arc<dyn INode>) -> Option<(Ctty, bool)> {
     None
 }
 
+/// The VT on screen, which `/dev/tty0` and `/dev/console` stand for.
+fn active_vt() -> usize {
+    #[cfg(test)]
+    if let Some(vt) = tests::active_vt() {
+        return vt;
+    }
+    kernel_hal::console::active_vt()
+}
+
+/// `TIOCGPGRP` or `TIOCSPGRP` carried out on VT `n` itself: the VT the
+/// checks were made on, which a `/dev/tty0` or `/dev/console` would
+/// otherwise pick again (the active one, which may have changed since).
+pub fn vt_ioctl(n: u8, cmd: u32, arg: usize) -> LxResult<usize> {
+    Ok(stdio::tty_ioctl(n as usize, cmd, arg)?)
+}
+
 /// Make `tty` the controlling terminal of `proc`'s session, which `proc`
 /// leads (`__proc_set_tty`): the terminal's session is `sid` already, and
-/// its foreground group becomes `proc`'s group.
+/// its foreground group becomes `proc`'s group. Under [`TTY_LOCK`].
 fn set_ctty(proc: &Arc<Process>, tty: &Ctty) {
     tty.set_fg_pgrp(effective_pgid(proc) as i32);
     if let Some(lp) = proc.try_linux() {
-        lp.with_ctty(|l| {
-            l.tty = Some(tty.clone());
-            l.old_pgrp = 0;
-        });
+        lp.with_ctty(|l| l.set(tty.clone()));
     }
 }
 
@@ -252,20 +352,23 @@ fn set_ctty(proc: &Arc<Process>, tty: &Ctty) {
 /// no terminal and no job control.
 pub fn attach_console(proc: &Arc<Process>, vt: usize) {
     let tty = Ctty::Vt(vt as u8);
-    tty.session_cell()
-        .store(effective_sid(proc), Ordering::Release);
+    let _locked = TTY_LOCK.lock();
+    tty.hand_over(effective_sid(proc));
     if let Some(lp) = proc.try_linux() {
-        lp.with_ctty(|l| {
-            l.tty = Some(tty);
-            l.old_pgrp = 0;
-        });
+        lp.with_ctty(|l| l.set(tty));
     }
 }
 
 /// An open that may take a controlling terminal (`tty_open_proc_set_tty`):
 /// the caller leads its session and has none, the open is not `O_NOCTTY`
 /// and can read, the file is a terminal no session has, and it is not one
-/// of the names that only ever stand for one (`path`).
+/// of the names that only ever stand for one (`path`, and `/dev/tty0` and
+/// `/dev/console` by whatever name). The check and the claim are one step
+/// under [`TTY_LOCK`]: two threads of one leader opening two terminals at
+/// once take one of them, not both.
+///
+/// Called once the descriptor is installed, so an open that fails takes
+/// nothing.
 pub fn on_open(proc: &Arc<Process>, file: &dyn FileLike, flags: OpenFlags, path: &str) {
     if flags.contains(OpenFlags::NOCTTY) || !flags.readable() {
         return;
@@ -280,7 +383,7 @@ pub fn on_open(proc: &Arc<Process>, file: &dyn FileLike, flags: OpenFlags, path:
         return;
     };
     let inode = file.inode();
-    if inode.downcast_ref::<CurrentVtTty>().is_some() {
+    if stdio::is_current_vt_tty(&*inode) || inode.downcast_ref::<DevTty>().is_some() {
         return;
     }
     let Some((tty, false)) = of_inode(&inode) else {
@@ -289,11 +392,77 @@ pub fn on_open(proc: &Arc<Process>, file: &dyn FileLike, flags: OpenFlags, path:
     let Some(lp) = proc.try_linux() else {
         return;
     };
-    if !is_leader(proc) || lp.with_ctty(|l| l.tty.is_some()) {
+    let _locked = TTY_LOCK.lock();
+    if !is_leader(proc) || lp.with_ctty(|l| l.current().is_some()) {
         return;
     }
     if tty.claim(proc.id()) {
         set_ctty(proc, &tty);
+    }
+}
+
+/// The `/dev/tty` node (5:0). It is no terminal of its own: an open of it,
+/// by any name (`/dev/tty`, `openat(dev_fd, "tty")`, a link), is the
+/// opener's controlling terminal ([`controlling_inode`]), which the open
+/// path finds by asking [`is_dev_tty`] of the node its walk reached. Only an
+/// `O_PATH` descriptor or a `stat` ever sees the node itself; its I/O goes to
+/// VT 0, which is what this node was before.
+pub struct DevTty {
+    vt0: Arc<Stdin>,
+}
+
+/// The node `/dev/tty` is made with.
+pub fn dev_tty_node() -> Arc<dyn INode> {
+    Arc::new(DevTty {
+        vt0: stdio::vt_stdin(0),
+    })
+}
+
+/// Whether `inode` is `/dev/tty`, which an open must resolve per caller.
+pub fn is_dev_tty(inode: &dyn INode) -> bool {
+    inode.as_any_ref().downcast_ref::<DevTty>().is_some()
+}
+
+impl INode for DevTty {
+    fn read_at(&self, offset: usize, buf: &mut [u8]) -> rcore_fs::vfs::Result<usize> {
+        self.vt0.read_at(offset, buf)
+    }
+
+    fn write_at(&self, offset: usize, buf: &[u8]) -> rcore_fs::vfs::Result<usize> {
+        self.vt0.write_at(offset, buf)
+    }
+
+    fn poll(&self) -> rcore_fs::vfs::Result<PollStatus> {
+        self.vt0.poll()
+    }
+
+    fn io_control(&self, cmd: u32, data: usize) -> rcore_fs::vfs::Result<usize> {
+        self.vt0.io_control(cmd, data)
+    }
+
+    fn metadata(&self) -> rcore_fs::vfs::Result<Metadata> {
+        let zero = Timespec { sec: 0, nsec: 0 };
+        Ok(Metadata {
+            dev: 1,
+            inode: 99,
+            size: 0,
+            blk_size: 0,
+            blocks: 0,
+            atime: zero,
+            mtime: zero,
+            ctime: zero,
+            type_: FileType::CharDevice,
+            mode: 0o666,
+            nlinks: 1,
+            uid: 0,
+            gid: 0,
+            // TTYAUX_MAJOR, 0.
+            rdev: make_rdev(5, 0),
+        })
+    }
+
+    fn as_any_ref(&self) -> &dyn Any {
+        self
     }
 }
 
@@ -307,19 +476,21 @@ pub fn controlling_inode(lp: &LinuxProcess) -> LxResult<Arc<dyn INode>> {
     }
 }
 
-/// Every process of session `sid` whose terminal is `tty` loses it
-/// (`session_clear_tty`). One process lock at a time.
-fn clear_session(sid: KoID, tty: &Ctty) {
-    for p in all_live_processes() {
-        if effective_sid(&p) != sid {
+/// Every process of session `sid` in `everyone` whose terminal is `tty`
+/// loses it (`session_clear_tty`). One process lock at a time. A process
+/// `everyone` missed (a fork not yet in the job tree) holds a link the
+/// generation bump that goes with this already voided.
+fn clear_session(everyone: &[Arc<Process>], sid: KoID, tty: &Ctty) {
+    for p in everyone {
+        if effective_sid(p) != sid {
             continue;
         }
         if let Some(lp) = p.try_linux() {
-            lp.with_ctty(|l| {
-                if l.tty.as_ref() == Some(tty) {
-                    l.tty = None;
-                }
+            let gone = lp.with_ctty(|l| match &l.tty {
+                Some((t, _)) if t == tty => l.tty.take(),
+                _ => None,
             });
+            drop(gone);
         }
     }
 }
@@ -346,35 +517,40 @@ fn disassociate(proc: &Arc<Process>, on_exit: bool) {
         return;
     };
     let sid = proc.id();
-    let (tty, old_pgrp) = lp.with_ctty(|l| (l.tty.take(), core::mem::take(&mut l.old_pgrp)));
-    match tty {
-        Some(tty) => {
-            let ours = tty.session() == sid;
-            if ours && strict() {
-                let fg = tty.fg_pgrp();
-                // On a pty the exit hangs up the foreground group, and so
-                // does TIOCNOTTY (with a SIGCONT to wake a stopped job). On
-                // a VT Linux hangs the terminal up instead, which this
-                // kernel does not do (see the module docs).
-                let pty = matches!(tty, Ctty::Pty(_));
-                if !on_exit || pty {
-                    signal_group(fg, sid, Signal::SIGHUP);
-                    if !on_exit {
-                        signal_group(fg, sid, Signal::SIGCONT);
+    let everyone = all_live_processes();
+    // The group to hang up, and whether it is woken too; sent unlocked.
+    let mut hup: Option<(i32, bool)> = None;
+    {
+        let _locked = TTY_LOCK.lock();
+        let (tty, old_pgrp) = lp.with_ctty(|l| (l.take(), core::mem::take(&mut l.old_pgrp)));
+        match tty {
+            Some(tty) => {
+                let ours = tty.session() == sid;
+                if ours && strict() {
+                    // On a pty the exit hangs up the foreground group, and
+                    // so does TIOCNOTTY (with a SIGCONT to wake a stopped
+                    // job). On a VT Linux hangs the terminal up instead,
+                    // which this kernel does not do (see the module docs).
+                    let pty = matches!(tty, Ctty::Pty(_));
+                    if !on_exit || pty {
+                        hup = Some((tty.fg_pgrp(), !on_exit));
                     }
+                    tty.set_fg_pgrp(0);
                 }
-                tty.set_fg_pgrp(0);
+                if ours {
+                    tty.release(sid);
+                }
+                clear_session(&everyone, sid, &tty);
             }
-            if ours {
-                tty.release(sid);
-            }
-            clear_session(sid, &tty);
+            None if on_exit && strict() => hup = Some((old_pgrp, true)),
+            None => {}
         }
-        None if on_exit && strict() => {
-            signal_group(old_pgrp, sid, Signal::SIGHUP);
-            signal_group(old_pgrp, sid, Signal::SIGCONT);
+    }
+    if let Some((pgrp, cont)) = hup {
+        signal_group(pgrp, sid, Signal::SIGHUP);
+        if cont {
+            signal_group(pgrp, sid, Signal::SIGCONT);
         }
-        None => {}
     }
 }
 
@@ -396,25 +572,35 @@ pub fn on_exit(proc: &Arc<Process>) {
 /// (`tty_signal_session_leader`), and the session loses the terminal.
 pub fn hangup(pty: &Arc<Pty>) {
     let tty = Ctty::Pty(pty.clone());
-    let fg = tty.fg_pgrp();
+    let everyone = all_live_processes();
+    let (fg, sid, leader) = {
+        let _locked = TTY_LOCK.lock();
+        let fg = tty.fg_pgrp();
+        let sid = tty.session();
+        let mut leader = false;
+        if sid != 0 {
+            if strict() {
+                if let Some(lp) = everyone
+                    .iter()
+                    .find(|p| p.id() == sid)
+                    .and_then(|p| p.try_linux())
+                {
+                    lp.with_ctty(|l| l.old_pgrp = fg);
+                    leader = true;
+                }
+            }
+            clear_session(&everyone, sid, &tty);
+            tty.release(sid);
+        }
+        (fg, sid, leader)
+    };
     if fg > 0 {
         let _ = crate::process::send_signal_to_pgrp(fg as usize, Signal::SIGHUP);
     }
-    let sid = tty.session();
-    if sid == 0 {
-        return;
+    if leader {
+        let _ = send_signal_to_process(sid as usize, Signal::SIGHUP);
+        let _ = send_signal_to_process(sid as usize, Signal::SIGCONT);
     }
-    if strict() {
-        if let Some(leader) = find_task(sid) {
-            if let Some(lp) = leader.try_linux() {
-                lp.with_ctty(|l| l.old_pgrp = fg);
-            }
-            let _ = send_signal_to_process(sid as usize, Signal::SIGHUP);
-            let _ = send_signal_to_process(sid as usize, Signal::SIGCONT);
-        }
-    }
-    clear_session(sid, &tty);
-    tty.release(sid);
 }
 
 /// `tiocsctty`: make `tty` the controlling terminal of the caller.
@@ -424,13 +610,19 @@ pub fn tiocsctty(proc: &Arc<Process>, tty: &Ctty, readable: bool, steal: bool) -
     let lp = proc.linux();
     let sid = effective_sid(proc);
     let leader = sid == proc.id();
+    let admin = lp.capable(CAP_SYS_ADMIN);
+    let everyone = if steal && admin {
+        all_live_processes()
+    } else {
+        Vec::new()
+    };
+    let _locked = TTY_LOCK.lock();
     if leader && tty.session() == sid {
         return Ok(());
     }
-    if !leader || lp.with_ctty(|l| l.tty.is_some()) {
+    if !leader || lp.with_ctty(|l| l.current().is_some()) {
         return Err(LxError::EPERM);
     }
-    let admin = lp.capable(CAP_SYS_ADMIN);
     // "Don't let a process that only has write access to the tty obtain the
     // privileges associated with having a tty as controlling terminal."
     if !readable && !admin {
@@ -441,8 +633,8 @@ pub fn tiocsctty(proc: &Arc<Process>, tty: &Ctty, readable: bool, steal: bool) -
             return Err(LxError::EPERM);
         }
         let other = tty.session();
-        clear_session(other, tty);
-        tty.session_cell().store(sid, Ordering::Release);
+        tty.hand_over(sid);
+        clear_session(&everyone, other, tty);
     }
     set_ctty(proc, tty);
     Ok(())
