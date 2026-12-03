@@ -36,8 +36,10 @@ pub fn set_unwind_enabled(on: bool) {
 /// work come out right (a MAP then an UNMAP of the same range: the UNMAP's
 /// removal is undone first, then the MAP's addition).
 pub(super) enum BindChange {
-    /// A mapping put in the table: `(va, size)` of the caller's.
-    Added(u64, u64),
+    /// A mapping put in the table: its RM handle, and `(va, size)`. The
+    /// handle is what the unwind takes out, so a mapping another thread put
+    /// at the same range since is not.
+    Added { h_virt: u32, va: u64, size: u64 },
     /// A mapping taken out of the table whole, as it was.
     Removed(Piece),
 }
@@ -52,6 +54,20 @@ pub(super) struct Piece {
     size: u64,
     bo_offset: u64,
     pte_kind: u32,
+}
+
+impl Piece {
+    /// The whole of mapping `m`, as it is.
+    pub(super) fn of(m: &nouveau_uapi::NouveauVmMapping) -> Self {
+        Piece {
+            gem_handle: m.gem_handle,
+            ctx_idx: m.ctx_idx,
+            va: m.va,
+            size: m.size,
+            bo_offset: m.bo_offset,
+            pte_kind: m.pte_kind,
+        }
+    }
 }
 
 impl NvidiaGpu {
@@ -101,16 +117,7 @@ impl NvidiaGpu {
             }
         }
         if let Some(log) = journal.as_deref_mut() {
-            log.extend(taken.iter().map(|m| {
-                BindChange::Removed(Piece {
-                    gem_handle: m.gem_handle,
-                    ctx_idx: m.ctx_idx,
-                    va: m.va,
-                    size: m.size,
-                    bo_offset: m.bo_offset,
-                    pte_kind: m.pte_kind,
-                })
-            }));
+            log.extend(taken.iter().map(|m| BindChange::Removed(Piece::of(m))));
         }
         self.rm_unmap_mappings(context, taken);
         for (gem_handle, va, size, bo_offset, pte_kind) in kept {
@@ -123,16 +130,16 @@ impl NvidiaGpu {
                 pte_kind,
             };
             match self.map_piece(device_instance, owner_pid, piece) {
-                true => {
+                Some(h_virt) => {
                     if let Some(log) = journal.as_deref_mut() {
-                        log.push(BindChange::Added(va, size));
+                        log.push(BindChange::Added { h_virt, va, size });
                     }
                     log::info!(
                         "[nouveau-uapi] {}: kept VA={:#x}+{:#x} of the split mapping (handle={} bo_offset={:#x})",
                         context, va, size, gem_handle, bo_offset
                     );
                 }
-                false => {
+                None => {
                     crate::klog_warn!(
                         "[nouveau-uapi] {}: the part VA={:#x}+{:#x} outside the range (handle={} bo_offset={:#x}) could not be mapped again -- that part of the object is now UNMAPPED",
                         context, va, size, gem_handle, bo_offset
@@ -144,11 +151,11 @@ impl NvidiaGpu {
     }
 
     /// Map `piece` of its object into its context's VAS and record it in
-    /// the table, as the split above keeps a head or a tail: `false` when
-    /// the object is gone or the RM refuses. The owning context rides with
-    /// the handle: the rebind's dup has to source from the client that
-    /// actually holds the object.
-    fn map_piece(&self, device_instance: u32, owner_pid: u64, piece: Piece) -> bool {
+    /// the table, as the split above keeps a head or a tail: the new
+    /// mapping's RM handle, `None` when the object is gone or the RM
+    /// refuses. The owning context rides with the handle: the rebind's dup
+    /// has to source from the client that actually holds the object.
+    fn map_piece(&self, device_instance: u32, owner_pid: u64, piece: Piece) -> Option<u32> {
         let Piece {
             gem_handle,
             ctx_idx,
@@ -162,9 +169,15 @@ impl NvidiaGpu {
             .lock()
             .iter()
             .find(|o| o.handle == gem_handle)
-            .map(|o| (o.h_memory, o.owner_ctx));
+            .map(|o| {
+                (
+                    o.h_memory,
+                    o.owner_ctx,
+                    comptags::honour_for_bind(pte_kind, o),
+                )
+            });
         let mapped = h_memory
-            .and_then(|(h, owner_ctx)| {
+            .and_then(|(h, owner_ctx, honour_compressed)| {
                 nvidia_rm_sys::rm_init::vm_bind_map(
                     device_instance,
                     ctx_idx,
@@ -174,16 +187,15 @@ impl NvidiaGpu {
                     va,
                     bo_offset,
                     pte_kind,
-                    // No GEM record here, so the placement is unknown
-                    // and a compressed kind always downgrades, as before.
-                    false,
+                    // The object's placement decides, as on the MAP that
+                    // made the mapping: a compressed piece mapped back
+                    // uncompressed reads its compressed bytes as garbage.
+                    honour_compressed,
                 )
                 .ok()
             })
             .filter(|b| b.map_status == 0);
-        let Some(b) = mapped else {
-            return false;
-        };
+        let b = mapped?;
         self.nouveau_vm_mappings
             .lock()
             .push(nouveau_uapi::NouveauVmMapping {
@@ -197,7 +209,7 @@ impl NvidiaGpu {
                 bo_offset,
                 pte_kind,
             });
-        true
+        Some(b.h_virt)
     }
 
     /// Walk a `VM_BIND`'s undo log back after one of its ops failed, so the
@@ -218,14 +230,29 @@ impl NvidiaGpu {
         let mut whole = true;
         for change in log.into_iter().rev() {
             match change {
-                BindChange::Added(va, size) => {
+                BindChange::Added { h_virt, va, size } => {
                     let taken = self.take_vm_mappings(|m| {
-                        m.owner_pid == owner_pid && m.va == va && m.size == size
+                        m.owner_pid == owner_pid
+                            && m.h_virt == h_virt
+                            && m.va == va
+                            && m.size == size
                     });
                     self.rm_unmap_mappings("VM_BIND unwind", taken);
                 }
+                BindChange::Removed(piece) if self.range_taken(piece) => {
+                    // Another bind of this VA space put a mapping there
+                    // since; it stays, as Linux's would (its binds are
+                    // serialised, so the later one wins).
+                    whole = false;
+                    crate::klog_warn!(
+                        "[nouveau-uapi] VM_BIND unwind: VA={:#x}+{:#x} (handle={}) not mapped back -- another bind holds that range now",
+                        piece.va,
+                        piece.size,
+                        piece.gem_handle
+                    );
+                }
                 BindChange::Removed(piece) => {
-                    if self.map_piece(device_instance, owner_pid, piece) {
+                    if self.map_piece(device_instance, owner_pid, piece).is_some() {
                         log::info!(
                             "[nouveau-uapi] VM_BIND unwind: VA={:#x}+{:#x} (handle={}) mapped back",
                             piece.va,
@@ -246,6 +273,14 @@ impl NvidiaGpu {
             }
         }
         whole
+    }
+
+    /// Whether a mapping in the table overlaps `piece` in its VA space.
+    fn range_taken(&self, piece: Piece) -> bool {
+        let end = piece.va.wrapping_add(piece.size);
+        self.nouveau_vm_mappings.lock().iter().any(|m| {
+            m.ctx_idx == piece.ctx_idx && m.va < end && piece.va < m.va.wrapping_add(m.size)
+        })
     }
 
     /// Take every mapping `matches` out of the table, in order, without
@@ -667,7 +702,11 @@ impl NvidiaGpu {
                             pte_kind: rm_pte_kind,
                         });
                         if let Some(log) = journal {
-                            log.push(BindChange::Added(b.actual_va, op.range));
+                            log.push(BindChange::Added {
+                                h_virt: b.h_virt,
+                                va: b.actual_va,
+                                size: op.range,
+                            });
                         }
                         log::info!(
                             "[nouveau-uapi] VM_BIND MAP handle={} -> VA={:#x} ({} bytes)",
