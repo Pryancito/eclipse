@@ -1,6 +1,8 @@
 use super::page_flags::PageFlags;
 #[path = "vmar/discard.rs"]
 mod discard;
+#[path = "vmar/free_area.rs"]
+mod free_area;
 #[path = "vmar/mapping_query.rs"]
 mod mapping_query;
 #[path = "vmar/top_down.rs"]
@@ -300,6 +302,8 @@ struct VmarInner {
     /// map's last entry. The move-to-front hack the linear scans grew is gone;
     /// the tree subsumes it.
     mappings: BTreeMap<VirtAddr, Arc<VmMapping>>,
+    /// Where the next bottom-up search may start (`free_area::FreeHint`).
+    free_hint: core::cell::Cell<free_area::FreeHint>,
     /// Ring buffer of the most recent ranges removed from this VMAR, for the
     /// open "userspace faults on memory mmap successfully installed" bug.
     ///
@@ -360,6 +364,7 @@ impl VmarInner {
     /// [`clear`](VmAddressRegion::clear) once the whole tree is emptied.
     fn take_mappings(&mut self) -> BTreeMap<VirtAddr, Arc<VmMapping>> {
         let taken = core::mem::take(&mut self.mappings);
+        self.free_hint.take();
         let freed: usize = taken.values().map(|m| m.size()).sum();
         self.vm_size.shrank(freed);
         self.vm_size.unmapped(taken.len());
@@ -982,6 +987,7 @@ impl VmAddressRegion {
             return Err(ZxError::ACCESS_DENIED);
         }
         // Allocation-free ring write (see `VmarInner::recent_unmaps`).
+        free_area::hole_at(inner, addr);
         inner.recent_unmaps[inner.unmap_head] = (addr, len, why);
         inner.unmap_head = (inner.unmap_head + 1) % UNMAP_HISTORY;
 
@@ -1490,6 +1496,7 @@ impl VmAddressRegion {
             let mut guard = parent.inner.lock();
             let inner = guard.as_mut().unwrap();
             inner.children.retain(|vmar| !Arc::ptr_eq(self, vmar));
+            free_area::hole_at(inner, self.addr);
         }
         Ok(())
     }
@@ -2008,118 +2015,6 @@ impl VmAddressRegion {
             return false;
         }
         true
-    }
-
-    /// Find a free area with `len`, at or above `min_offset` (the caller's
-    /// floor — see `determine_offset`'s `MMAP_MIN_ADDR`; pass 0 for no floor).
-    ///
-    /// The old implementation tried every mapping's end address as a candidate
-    /// start and `test_map`'d each — O(n) candidates times an O(n) overlap scan,
-    /// the inner half of the `mmap` O(n²). This keeps the two behaviours that
-    /// matter (never below the floor, reuse holes left by `munmap`) but reaches
-    /// the common case in O(log n):
-    ///
-    /// * Fast path — because mappings never overlap, the entry with the greatest
-    ///   start also has the greatest end, so the slot just past it is free of
-    ///   every mapping. That is where an upward-growing workload (Mesa maps
-    ///   thousands of anonymous regions) belongs, and the tree hands back its
-    ///   last entry in O(log n) with no walk of the packed low space. Only a
-    ///   child sub-VMAR can sit above the top mapping, so that is all this has to
-    ///   exclude.
-    /// * Fallback — the top is full or a child blocks it: first-fit from the
-    ///   floor, jumping the cursor past each occupied range (a straddling
-    ///   mapping, a blocking child, or the next mapping starting inside the
-    ///   window) in address order until a `len`-sized hole opens.
-    fn find_free_area(
-        &self,
-        inner: &VmarInner,
-        min_offset: usize,
-        len: usize,
-        align: usize,
-        max_offset: usize,
-    ) -> Option<usize> {
-        // TODO: randomize
-        debug_assert!(check_aligned(min_offset, align));
-        debug_assert!(page_aligned(len));
-        let base = self.addr;
-        // `max_offset` is the mirror of `min_offset`: a CEILING the whole
-        // range has to fit under, which the Linux mmap path uses to keep a
-        // 32-bit process's mappings inside the address space it can
-        // address. Clamped to this region, so a caller that does not care
-        // passes `self.size` (or anything larger) and nothing changes.
-        let limit = base + max_offset.min(self.size);
-        let floor = base + min_offset;
-
-        // Fast path: just above the highest mapping OR child region (or the
-        // floor, if higher). The children count: a thread stack is a child
-        // VMAR with a mapping inside, so after a few hundred threads the top
-        // mapping of THIS region sits far below the top child, and a
-        // candidate taken from the mappings alone collided every time. The
-        // fallback below then jumps past the children one at a time, each
-        // jump a scan of all of them, so one allocation cost O(children^2):
-        // `RseqTest.ManyConcurrent` (2048 stacks) spent its whole timeout in
-        // here at 100% CPU.
-        let top_mapping = inner
-            .mappings
-            .values()
-            .next_back()
-            .map(|m| m.end_addr())
-            .unwrap_or(base);
-        let top_child = inner
-            .children
-            .iter()
-            .map(|ch| ch.end_addr())
-            .max()
-            .unwrap_or(base);
-        let cand = floor
-            .max(top_mapping)
-            .max(top_child)
-            .next_multiple_of(align);
-        if cand.checked_add(len).is_some_and(|e| e <= limit)
-            && !inner
-                .children
-                .iter()
-                .any(|ch| ch.addr() < cand + len && ch.end_addr() > cand)
-        {
-            debug_assert!(self.test_map(inner, cand - base, len, align));
-            return Some(cand - base);
-        }
-
-        // Fallback: first-fit from the floor. Each iteration advances the cursor
-        // strictly past one occupied range and re-probes, so it terminates.
-        let mut cursor = floor;
-        loop {
-            match cursor.checked_add(len) {
-                Some(e) if e <= limit => {}
-                _ => return None,
-            }
-            // A mapping straddling the cursor (starts at/before it, ends after).
-            if let Some((_, m)) = inner.mappings.range(..=cursor).next_back() {
-                if m.end_addr() > cursor {
-                    cursor = m.end_addr().next_multiple_of(align);
-                    continue;
-                }
-            }
-            // A child overlapping [cursor, cursor+len): jump past the farthest.
-            if let Some(end) = inner
-                .children
-                .iter()
-                .filter(|ch| ch.addr() < cursor + len && ch.end_addr() > cursor)
-                .map(|ch| ch.end_addr())
-                .max()
-            {
-                cursor = end.next_multiple_of(align);
-                continue;
-            }
-            // A mapping starting inside the window: the hole is too small.
-            if let Some((_, m)) = inner.mappings.range(cursor..cursor + len).next() {
-                cursor = m.end_addr().next_multiple_of(align);
-                continue;
-            }
-            // Clear of mappings and children.
-            debug_assert!(self.test_map(inner, cursor - base, len, align));
-            return Some(cursor - base);
-        }
     }
 
     /// Get the end address (base + size) of this VMAR.
