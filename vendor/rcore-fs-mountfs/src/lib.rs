@@ -525,12 +525,22 @@ impl FileSystem for MountFS {
     fn info(&self) -> FsInfo {
         self.inner.info()
     }
+
+    fn updates_atime(&self) -> bool {
+        self.inner.updates_atime()
+    }
 }
 
 impl INode for MNode {
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
         self.check_poison("read_at")?;
         self.inode.read_at(offset, buf)
+    }
+
+    /// Forwarded, or the mount's access-time rule would stop here.
+    fn read_at_atime(&self, offset: usize, buf: &mut [u8], atime: AtimeMode) -> Result<usize> {
+        self.check_poison("read_at")?;
+        self.inode.read_at_atime(offset, buf, atime)
     }
 
     fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize> {

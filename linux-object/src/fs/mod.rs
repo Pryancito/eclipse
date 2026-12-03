@@ -501,6 +501,23 @@ pub(crate) fn register_line(source: &str, target: &str, fstype: &str, options: &
     );
 }
 
+/// [`register_line`] with the state the mount was asked for.
+pub(crate) fn register_line_with(
+    source: &str,
+    target: &str,
+    fstype: &str,
+    options: &str,
+    state: Arc<mount_state::MountState>,
+) {
+    record_mount(
+        &mut MOUNT_TABLE.lock(),
+        MountEntry {
+            backed: false,
+            ..new_mount_entry(source, target, fstype, options, Some(state))
+        },
+    );
+}
+
 /// The entry [`register_line`] records.
 fn line_entry(source: &str, target: &str, fstype: &str, options: &str) -> MountEntry {
     MountEntry {
@@ -525,6 +542,8 @@ fn new_mount_entry(
     options: &str,
     state: Option<Arc<mount_state::MountState>>,
 ) -> MountEntry {
+    let state =
+        state.unwrap_or_else(|| Arc::new(mount_state::MountState::from_options(0, options)));
     MountEntry {
         id: mountinfo::next_id(),
         parent: mountinfo::ROOT_PARENT,
@@ -532,8 +551,12 @@ fn new_mount_entry(
         target: target.to_string(),
         root: String::from("/"),
         fstype: fstype.to_string(),
-        options: options.to_string(),
-        state: state.unwrap_or_else(|| Arc::new(mount_state::MountState::from_options(0, options))),
+        // With the access-time word the mount has: the kernel's own mounts
+        // are written `rw,nosuid,nodev,...` and Linux prints `relatime` on
+        // every one of them; one whose filesystem keeps no access times says
+        // `noatime` (`MountState::line`).
+        options: state.line(options),
+        state,
         backed: true,
     }
 }
@@ -664,7 +687,9 @@ fn remount_entry(
     // why `mount -o remount` reads the current line out of `/proc/mounts` and
     // passes the whole set back. Both bits move together with the line.
     entry.state.apply_options(flags, data);
-    entry.options = mount_state::build_options_string(flags, data);
+    entry.options = entry
+        .state
+        .line(&mount_state::build_options_string(flags, data));
     Ok(())
 }
 
@@ -754,6 +779,21 @@ pub fn statfs_flags_at(path: &str) -> usize {
     let mounts = MOUNT_TABLE.lock();
     let on = mount_at(path, mounts.iter().map(|m| (m.target.as_str(), &m.state)));
     mount_state::ST_VALID | on.map_or(0, |state| state.statfs_flags())
+}
+
+/// How a read of a file at `path` moves its access time, from the mount it
+/// is on: `atime_needs_update()`'s `MNT_NOATIME` and relatime questions, and
+/// its `__mnt_is_readonly()` one, a read-only mount moving nothing. Off any
+/// listed mount, relatime, the default.
+pub fn atime_mode_at(path: &str) -> mount_state::AtimeMode {
+    use mount_state::AtimeMode;
+    let mounts = MOUNT_TABLE.lock();
+    let on = mount_at(path, mounts.iter().map(|m| (m.target.as_str(), &m.state)));
+    match on {
+        Some(state) if state.is_read_only() => AtimeMode::Never,
+        Some(state) => state.atime(),
+        None => AtimeMode::Relatime,
+    }
 }
 
 /// Ask one mount flag of the mount `path` is on.
@@ -1963,7 +2003,14 @@ fn dress_root(
     warn!("[boot] create_root_fs: root inode");
     let root = rootfs.mountpoint_root_inode();
     reset_mount_table();
-    register_mount(root_source, "/", root_fstype, "rw", None);
+    // The root reports what its filesystem does with access times like
+    // any other mount: the boot medium and an installed EclipseFS or btrfs
+    // root keep none, and say `noatime`.
+    let root_state = Arc::new(mount_state::MountState::from_options(0, "rw"));
+    if !rootfs.updates_atime() {
+        root_state.set_keeps_no_atime();
+    }
+    register_mount(root_source, "/", root_fstype, "rw", Some(root_state));
 
     // mount DevFS at /dev
     let dev = resolve_mount_dir(rootfs, &root, root_fstype, "dev", 0o666);

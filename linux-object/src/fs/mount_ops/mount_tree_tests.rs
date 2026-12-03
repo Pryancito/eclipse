@@ -537,7 +537,7 @@ fn a_bind_is_what_the_mount_it_is_taken_from_is() {
     let w = with_d_as("rw,nosuid,nodev,noexec,size=1m");
     bind_from(&w.root, &w.table, "/a/d", "/b").unwrap();
     let line = line_at(&w, "/b");
-    assert_eq!(line.options, "rw,nosuid,nodev,noexec,size=1m");
+    assert_eq!(line.options, "rw,nosuid,nodev,noexec,relatime,size=1m");
     assert!(line.state.is_nosuid(), "nosuid");
     assert!(line.state.is_nodev(), "nodev");
     assert!(line.state.is_noexec(), "noexec");
@@ -548,7 +548,7 @@ fn a_bind_is_what_the_mount_it_is_taken_from_is() {
 fn a_bind_of_a_read_only_mount_cannot_be_written_through() {
     let w = with_d_as("ro");
     bind_from(&w.root, &w.table, "/a/d", "/b").unwrap();
-    assert_eq!(line_at(&w, "/b").options, "ro");
+    assert_eq!(line_at(&w, "/b").options, "ro,relatime");
     let b = resolve_from(&w.root, "/b").unwrap();
     assert_eq!(
         b.create("new", FileType::File, 0o644).err(),
@@ -572,7 +572,7 @@ fn a_remount_of_a_bind_changes_the_bind_and_not_its_mount() {
     assert!(line_at(&w, "/b").state.is_read_only());
     let a = line_at(&w, "/a");
     assert!(!a.state.is_read_only(), "the remount reached the mount");
-    assert_eq!(a.options, "rw,nosuid");
+    assert_eq!(a.options, "rw,nosuid,relatime");
     let made = resolve_from(&w.root, "/b")
         .unwrap()
         .create("new", FileType::File, 0o644);
@@ -587,7 +587,7 @@ fn a_bind_of_a_bind_takes_the_flags_on() {
     let line = line_at(&w, "/c");
     assert_eq!(
         (line.options.as_str(), line.root.as_str()),
-        ("rw,noexec", "/d")
+        ("rw,noexec,relatime", "/d")
     );
     assert!(line.state.is_noexec());
 }
@@ -597,7 +597,7 @@ fn a_bind_of_a_whole_mount_takes_its_flags() {
     let w = with_d_as("rw,nosuid,nodev");
     bind_from(&w.root, &w.table, "/a", "/b").unwrap();
     let line = line_at(&w, "/b");
-    assert_eq!(line.options, "rw,nosuid,nodev");
+    assert_eq!(line.options, "rw,nosuid,nodev,relatime");
     assert!(line.state.is_nosuid() && line.state.is_nodev());
 }
 
@@ -616,7 +616,7 @@ fn a_bind_from_where_no_mount_is_listed_is_a_plain_one() {
             line.root.as_str(),
             line.options.as_str()
         ),
-        ("/a/d", "none", "/", "rw")
+        ("/a/d", "none", "/", "rw,relatime")
     );
     assert!(!line.state.is_read_only() && !line.state.is_noexec());
 }
@@ -641,7 +641,10 @@ fn a_remount_read_write_of_a_filesystem_opened_read_only_is_erofs() {
         Err(LxError::EROFS)
     );
     let line = line_at(&w, "/a");
-    assert_eq!(line.options, "ro", "the refused remount changed the line");
+    assert_eq!(
+        line.options, "ro,relatime",
+        "the refused remount changed the line"
+    );
     assert!(line.state.is_read_only(), "and the flag");
     // Staying read-only is a remount that can be done.
     assert_eq!(
@@ -666,4 +669,103 @@ fn a_remount_of_a_filesystem_opened_read_write_goes_both_ways() {
     assert!(line_at(&w, "/a").state.is_read_only());
     remount_entry(&mut w.table.lock(), "/a", MS_REMOUNT, "rw").unwrap();
     assert!(!line_at(&w, "/a").state.is_read_only());
+}
+
+/// An EclipseFS volume on a RAM disk, as the kernel opens one.
+fn an_eclipsefs() -> Arc<dyn FileSystem> {
+    use super::super::block_mount::MountBackend;
+    use super::super::eclipsefs_mount::{testdisk::formatted, EclipseMountFs};
+    EclipseMountFs::open(&MountBackend::Block(formatted(4 * 1024 * 1024)), false).unwrap()
+}
+
+/// EclipseFS never writes an access time back: a read moves nothing on it,
+/// whatever the mount says. A mount of it that called itself `relatime` --
+/// as every mount does by default -- was a promise nothing kept, so it is
+/// `noatime` in `statfs` and in `/proc/mounts`, which is what it does.
+#[test]
+fn a_filesystem_that_keeps_no_access_times_is_mounted_noatime() {
+    let w = world();
+    let (fs, state) = super::prepare_fs(an_eclipsefs(), 0, "");
+    resolve_from(&w.root, "/a").unwrap().mount(fs).unwrap();
+    record_mount(
+        &mut w.table.lock(),
+        new_mount_entry("/dev/sdb1", "/a", "eclipsefs", "rw", Some(state)),
+    );
+    let line = line_at(&w, "/a");
+    assert_eq!(line.state.statfs_flags() & 0x1c00, 0x400, "ST_NOATIME");
+    assert_eq!(line.options, "rw,noatime");
+    // And a remount cannot talk it into keeping them.
+    remount_entry(&mut w.table.lock(), "/a", MS_REMOUNT, "relatime").unwrap();
+    let line = line_at(&w, "/a");
+    assert_eq!(
+        line.state.statfs_flags() & 0x1c00,
+        0x400,
+        "after the remount"
+    );
+    assert_eq!(line.options, "rw,noatime");
+    // A bind of it is what it is.
+    resolve_from(&w.root, "/a")
+        .unwrap()
+        .create("d", FileType::Dir, 0o755)
+        .unwrap();
+    bind_from(&w.root, &w.table, "/a/d", "/b").unwrap();
+    let bind = line_at(&w, "/b");
+    assert_eq!(bind.state.statfs_flags() & 0x1c00, 0x400, "the bind");
+    assert_eq!(bind.options, "rw,noatime");
+}
+
+/// A ramfs keeps them, under relatime: its mount is `relatime`, the default.
+#[test]
+fn a_filesystem_that_keeps_access_times_is_mounted_relatime() {
+    let (_, state) = super::prepare_fs(RamFS::new(), 0, "");
+    assert_eq!(state.statfs_flags() & 0x1c00, 0x1000, "ST_RELATIME");
+    let (_, state) = super::prepare_fs(RamFS::new(), 1024, "");
+    assert_eq!(state.statfs_flags() & 0x1c00, 0x400, "asked for noatime");
+}
+
+/// The kernel's own mounts are recorded with the options it wrote for them,
+/// and their line says `relatime` where Linux's does: `/proc/mounts` of a
+/// plain tmpfs on Linux 6.18 is `rw,nosuid,nodev,relatime,size=...`.
+#[test]
+fn the_line_of_a_kernel_mount_says_relatime() {
+    let w = world();
+    w.mount_as("tmpfs", "/a", fs_with("out"), "rw,nosuid,nodev,size=1m");
+    assert_eq!(
+        line_at(&w, "/a").options,
+        "rw,nosuid,nodev,relatime,size=1m"
+    );
+    // One that already says it says it once, where `show_mnt_opts` puts it.
+    w.mount_as(
+        "proc",
+        "/p",
+        fs_with("x"),
+        "rw,nosuid,nodev,noexec,relatime",
+    );
+    assert_eq!(line_at(&w, "/p").options, "rw,nosuid,nodev,noexec,relatime");
+}
+
+/// `clone_mnt` copies a strictatime mount's flags to a bind of it. The line
+/// has no word for strictatime, so a bind that read its mode off the line
+/// came out relatime.
+#[test]
+fn a_bind_of_a_strictatime_mount_is_strictatime() {
+    use super::super::mount_state::{MountState, MS_STRICTATIME};
+    let w = world();
+    resolve_from(&w.root, "/a")
+        .unwrap()
+        .mount(fs_with("out"))
+        .unwrap();
+    let state = Arc::new(MountState::from_options(MS_STRICTATIME, ""));
+    record_mount(
+        &mut w.table.lock(),
+        new_mount_entry("tmpfs", "/a", "tmpfs", "rw", Some(state)),
+    );
+    resolve_from(&w.root, "/a")
+        .unwrap()
+        .create("d", FileType::Dir, 0o755)
+        .unwrap();
+    bind_from(&w.root, &w.table, "/a/d", "/b").unwrap();
+    let bind = line_at(&w, "/b");
+    assert_eq!(bind.options, "rw");
+    assert_eq!(bind.state.statfs_flags() & 0x1c00, 0, "no atime bit");
 }

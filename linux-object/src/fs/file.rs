@@ -14,6 +14,7 @@ use super::FileLike;
 use crate::error::{LxError, LxResult};
 
 mod append;
+mod atime;
 mod fsize;
 use crate::sync::{TurnGate, TurnGuard};
 
@@ -1879,12 +1880,13 @@ impl FileLike for File {
             }
         }
 
+        let atime = atime::read_atime(&inode, &self.path, flags);
         let len = if !flags.non_block() {
             // block
             loop {
                 let read = {
                     let _turn = disk_read_turn(&inode).await;
-                    inode.read_at(offset as usize, buf)
+                    inode.read_at_atime(offset as usize, buf, atime)
                 };
                 match read {
                     Ok(read_len) => break read_len,
@@ -1911,7 +1913,7 @@ impl FileLike for File {
             }
         } else {
             let _turn = disk_read_turn(&inode).await;
-            inode.read_at(offset as usize, buf)?
+            inode.read_at_atime(offset as usize, buf, atime)?
         };
         cache_overlay_read(&inode, offset as usize, &mut buf[..len]);
 
@@ -2026,12 +2028,13 @@ impl FileLike for File {
             }
         }
 
+        let atime = atime::read_atime(&inode, &self.path, flags);
         if !flags.non_block() {
             // block
             loop {
                 let read = {
                     let _turn = disk_read_turn(&inode).await;
-                    inode.read_at(offset as usize, buf)
+                    inode.read_at_atime(offset as usize, buf, atime)
                 };
                 match read {
                     Ok(read_len) => {
@@ -2057,7 +2060,7 @@ impl FileLike for File {
         }
         let len = {
             let _turn = disk_read_turn(&inode).await;
-            inode.read_at(offset as usize, buf)?
+            inode.read_at_atime(offset as usize, buf, atime)?
         };
         cache_overlay_read(&inode, offset as usize, &mut buf[..len]);
         Ok(len)

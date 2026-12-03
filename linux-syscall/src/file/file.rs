@@ -3449,6 +3449,8 @@ fn setfl_pipe_direct(file_like: &Arc<dyn FileLike>, next: OpenFlags) -> LxResult
 }
 
 #[cfg(test)]
+mod atime_tests;
+#[cfg(test)]
 mod not_a_file_tests;
 #[cfg(test)]
 mod setfl_pipe_direct_tests;

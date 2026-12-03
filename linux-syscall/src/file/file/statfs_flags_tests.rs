@@ -1,6 +1,7 @@
 //! The mount flags `statfs(2)` and `fstatfs(2)` report in `f_flags`, as
 //! Linux 6.18 reports them (measured there with glibc and musl):
-//! `ST_VALID`, and read-only, nosuid, nodev and noexec from the mount the
+//! `ST_VALID`, `ST_RELATIME` (the default every one of these mounts has),
+//! and read-only, nosuid, nodev and noexec from the mount the
 //! path is on -- through links, from the working directory, and for a bind
 //! remounted read-only apart from its source.
 //!
@@ -32,6 +33,9 @@ const ST_NOSUID: usize = 0x0002;
 const ST_NODEV: usize = 0x0004;
 const ST_NOEXEC: usize = 0x0008;
 const ST_VALID: usize = 0x0020;
+/// Every mount here is asked for no access-time mode, which `path_mount()`
+/// makes relatime: Linux reports it on all of them (see `atime_tests`).
+const ST_RELATIME: usize = 0x1000;
 
 /// A root process whose root holds, under `/<top>`, the directories `n`,
 /// `r`, `e` and `b`, each with a file `f` and a directory `d`, and a link
@@ -149,7 +153,7 @@ fn statfs_of_a_nosuid_nodev_noexec_mount_says_so() {
             got
         })
     });
-    let want = Ok(ST_VALID | ST_NOSUID | ST_NODEV | ST_NOEXEC);
+    let want = Ok(ST_VALID | ST_RELATIME | ST_NOSUID | ST_NODEV | ST_NOEXEC);
     assert_eq!(got.0, want, "a file");
     assert_eq!(got.1, want, "a directory");
 }
@@ -165,8 +169,12 @@ fn statfs_of_a_read_only_mount_has_st_rdonly_and_a_plain_one_none() {
             got
         })
     });
-    assert_eq!(got.0, Ok(ST_VALID | ST_RDONLY), "the read-only mount");
-    assert_eq!(got.1, Ok(ST_VALID), "the plain mount");
+    assert_eq!(
+        got.0,
+        Ok(ST_VALID | ST_RELATIME | ST_RDONLY),
+        "the read-only mount"
+    );
+    assert_eq!(got.1, Ok(ST_VALID | ST_RELATIME), "the plain mount");
 }
 
 #[test]
@@ -185,10 +193,13 @@ fn fstatfs_says_what_statfs_says() {
             got
         })
     });
-    assert_eq!(got.0, Ok(ST_VALID | ST_NOSUID | ST_NODEV | ST_NOEXEC));
+    assert_eq!(
+        got.0,
+        Ok(ST_VALID | ST_RELATIME | ST_NOSUID | ST_NODEV | ST_NOEXEC)
+    );
     assert_eq!(
         got.1,
-        Ok(ST_VALID | ST_RDONLY),
+        Ok(ST_VALID | ST_RELATIME | ST_RDONLY),
         "a directory on the read-only mount"
     );
 }
@@ -207,8 +218,8 @@ fn a_bind_remounted_read_only_is_st_rdonly_and_its_source_is_not() {
         })
     });
     assert_eq!((got.0, got.1), (Ok(0), Ok(0)), "the bind and its remount");
-    assert_eq!(got.2 .0, Ok(ST_VALID | ST_RDONLY), "the bind");
-    assert_eq!(got.2 .1, Ok(ST_VALID), "its source");
+    assert_eq!(got.2 .0, Ok(ST_VALID | ST_RELATIME | ST_RDONLY), "the bind");
+    assert_eq!(got.2 .1, Ok(ST_VALID | ST_RELATIME), "its source");
 }
 
 #[test]
@@ -222,7 +233,7 @@ fn statfs_through_a_link_is_of_the_mount_it_leads_to() {
             got
         })
     });
-    let want = Ok(ST_VALID | ST_NOSUID | ST_NODEV | ST_NOEXEC);
+    let want = Ok(ST_VALID | ST_RELATIME | ST_NOSUID | ST_NODEV | ST_NOEXEC);
     assert_eq!(got.0, want, "through the link");
     assert_eq!(got.1, want, "the link itself, which statfs follows");
 }
@@ -241,8 +252,8 @@ fn statfs_of_a_relative_path_is_of_the_working_directorys_mount() {
             got
         })
     });
-    assert_eq!(got.0, Ok(ST_VALID | ST_RDONLY), "f");
-    assert_eq!(got.1, Ok(ST_VALID | ST_RDONLY), ".");
+    assert_eq!(got.0, Ok(ST_VALID | ST_RELATIME | ST_RDONLY), "f");
+    assert_eq!(got.1, Ok(ST_VALID | ST_RELATIME | ST_RDONLY), ".");
 }
 
 #[test]
@@ -262,9 +273,9 @@ fn nosuid_nodev_and_noexec_are_each_their_own_bit() {
     assert_eq!(
         got,
         [
-            Ok(ST_VALID | ST_NOSUID),
-            Ok(ST_VALID | ST_NODEV),
-            Ok(ST_VALID | ST_NOEXEC)
+            Ok(ST_VALID | ST_RELATIME | ST_NOSUID),
+            Ok(ST_VALID | ST_RELATIME | ST_NODEV),
+            Ok(ST_VALID | ST_RELATIME | ST_NOEXEC)
         ]
     );
 }
