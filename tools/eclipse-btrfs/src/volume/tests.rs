@@ -137,6 +137,7 @@ on_both!(
     a_read_only_volume_changes_nothing,
     a_server_that_dies_anywhere_after_a_change_leaves_it_made,
     the_changes_since_the_trees_were_written_are_made_again_by_the_next_server,
+    a_name_that_is_not_utf8_is_its_bytes_on_the_disk_and_on_the_wire,
 );
 
 /// A page of memory, aligned as a mapping's.
@@ -176,8 +177,11 @@ fn listing<F: Tree>(v: &mut Volume<F, Platter>, path: &str) -> Vec<(String, u32,
             let name_len = u16::from_ne_bytes([out[at + 2], out[at + 3]]) as usize;
             let mode = u32::from_ne_bytes(out[at + 4..at + 8].try_into().unwrap());
             let size = u64::from_ne_bytes(out[at + 8..at + 16].try_into().unwrap());
-            let name = std::str::from_utf8(&out[at + RECORD_HEAD..at + RECORD_HEAD + name_len]);
-            all.push((name.unwrap().to_string(), mode, size));
+            // Bytes on the wire, as the kernel reads them (`wire::records`).
+            let name = crate::path_bytes::bytes_to_path(
+                &out[at + RECORD_HEAD..at + RECORD_HEAD + name_len],
+            );
+            all.push((name.into_owned(), mode, size));
             at += rec_len;
         }
         next = after;
@@ -646,4 +650,32 @@ fn a_served_btrfs_answers_no_ioctl_and_keeps_no_attribute() {
     let data = ioctl_data(eclipsefs::ioctl::FS_IOC_GETFLAGS, 0, 0, &[0; 4]);
     assert_eq!(v.ioctl("", &data, &mut out), Err(libc::ENOTTY));
     assert_eq!(v.xattr("\0user.a", 0, &[], &mut out), Err(libc::EOPNOTSUPP));
+}
+
+/// A name that is not UTF-8 comes from the kernel as its bytes, which
+/// [`crate::serve`] carries in a `str` (`path_bytes`): it goes onto the disk
+/// as those bytes, comes back in a listing as them, and a server that comes
+/// after a dead one makes the same name again from the log. A name sent or
+/// stored as the escapes, not the bytes, would read back as another name.
+fn a_name_that_is_not_utf8_is_its_bytes_on_the_disk_and_on_the_wire<F: Made>() {
+    use crate::path_bytes::bytes_to_path;
+    let (platter, mut held) = (F::platter(), Held::new());
+    let mut out = vec![0u8; 4096];
+    let name = bytes_to_path(b"caf\xe9").into_owned();
+    let other = bytes_to_path(b"\xff\xfe").into_owned();
+    {
+        let mut v = open::<F>(&platter, &mut held);
+        v.create(&name, 0o100644, &mut out).unwrap();
+        v.write(&name, 0, b"hola").unwrap();
+        assert_eq!(listing(&mut v, ""), [(name.clone(), 0o100644, 4)]);
+        v.rename(&name, &other, &mut out).unwrap();
+        assert_eq!(v.read(&name, 0, &mut out), Err(libc::ENOENT));
+        // Dropped without a flush: the next server makes it again from
+        // the log.
+    }
+    let mut v = open::<F>(&platter, &mut held);
+    assert_eq!(listing(&mut v, ""), [(other.clone(), 0o100644, 4)]);
+    assert_eq!(read_all(&mut v, &other, 10), b"hola");
+    v.remove(&other).unwrap();
+    assert!(listing(&mut v, "").is_empty());
 }

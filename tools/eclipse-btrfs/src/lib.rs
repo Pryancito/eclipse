@@ -20,8 +20,15 @@
 //! to the end of a file waits in that memory too ([`tail`]), and is handed
 //! to the filesystem a mebibyte at a time.
 
+extern crate alloc;
+
 pub mod dev;
 pub mod log;
+/// A name's bytes carried in a `str`, as the kernel's VFS carries them: the
+/// one map, the kernel's own file (`rcore_fs::path_bytes`), so the server
+/// and the kernel cannot disagree on it.
+#[path = "../../../vendor/rcore-fs/src/path_bytes.rs"]
+pub mod path_bytes;
 pub mod serve;
 pub mod tail;
 pub mod tree;
