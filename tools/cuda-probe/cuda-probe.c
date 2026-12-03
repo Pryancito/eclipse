@@ -1012,6 +1012,18 @@ static int deep_peer(CUdevice d0, CUdevice d1, int can_peer)
         deep_begin("peer (GPU 1 context and memory)");
         ok = ok && deep_call("cuCtxCreate", d_ctx_create(&c1, 0, d1)) &&
              deep_call("cuMemAlloc", d_alloc(&a1, DEEP_BYTES));
+        // The same 64 MiB moved by the probe itself with both contexts
+        // alive, GPU 0 to the host and the host to GPU 1: what libcuda's
+        // copy through system memory does, without its own machinery. If
+        // this passes and cuMemcpyPeer hangs, the hang is in that machinery.
+        deep_begin("peer (both contexts, copied by hand)");
+        memset(back, 0, DEEP_BYTES);
+        ok = ok && deep_call("cuCtxSetCurrent", d_ctx_set(c0)) && deep_call("DtoH", d_dtoh(back, a0, DEEP_BYTES)) &&
+             deep_call("cuCtxSetCurrent", d_ctx_set(c1)) && deep_call("HtoD", d_htod(a1, back, DEEP_BYTES));
+        memset(back, 0, DEEP_BYTES);
+        ok = ok && deep_call("DtoH", d_dtoh(back, a1, DEEP_BYTES)) && deep_same(back, h, DEEP_WORDS);
+        if (ok)
+            printf("  peer       both contexts at once, 64 MiB copied by hand through the host  ok\n");
     }
     for (int direct = 0; ok && direct <= can_peer; direct++) {
         if (direct)
