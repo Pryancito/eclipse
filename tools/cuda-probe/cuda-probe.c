@@ -38,7 +38,7 @@
 //             products (dp4a, a decoded token), int8 and f16 tensor cores
 //             (mma, a prompt), and a CUDA graph (how llama.cpp decodes).
 //   latency   what a launch costs, and a launch and the wait for it.
-//   peer      with two GPUs or more, before the last one's run: 64 MiB
+//   peer      with two GPUs or more, the very last check: 64 MiB
 //             GPU 0 -> GPU 1 with cuMemcpyPeer, and again with peer access
 //             when the RM gives it.
 //   sleeping  a launch and a wait that sleeps (CU_EVENT_BLOCKING_SYNC)
@@ -897,8 +897,8 @@ static int deep_latency(struct deep *g)
 // CU_EVENT_BLOCKING_SYNC the waiter sleeps until the driver wakes it, where
 // every wait above spins on memory. The wake comes from the GPU's
 // interrupt, so this is the one wait that needs the interrupt to reach the
-// driver. The very last check, on the last GPU only, since a wake that never
-// comes ends the run.
+// driver. Run once, on the last GPU, after every single-GPU check: a wake
+// that never comes ends the run.
 static int deep_sleeping(struct deep *g)
 {
     enum { ROUNDS = 10 };
@@ -1062,8 +1062,8 @@ static int deep_peer(CUdevice d0, CUdevice d1, int can_peer)
     return ok;
 }
 
-// The sleeping wait, on a context of its own on `dev`: the very last check,
-// since a wake that never comes ends the run.
+// The sleeping wait, on a context of its own on `dev`, before the peer copy:
+// a wake that never comes ends the run.
 static int deep_last_sleep(CUdevice dev)
 {
     struct deep g;
@@ -1105,17 +1105,19 @@ static int deep_all(int gpus, CUresult (*get)(CUdevice *, int))
         if (!deep_call("cuDeviceGet", get(&dev, i)) || !deep_gpu(dev, i))
             failed++;
     }
-    // Both GPUs at once, after each has run alone: a hang here does not
-    // hide whether GPU 1 works by itself.
+    // The sleeping wait (an OS event woken by the nonstall interrupt) runs
+    // before the peer copy: libcuda's host-staged cuMemcpyPeer may wait the
+    // same way, so this tells whether blocking waits work at all.
+    if (gpus > 0) {
+        printf("[deep GPU %d, sleeping wait]\n", gpus - 1);
+        if (!deep_last_sleep(dev))
+            failed++;
+    }
+    // Both GPUs at once, last: a hang here ends the probe, but every
+    // single-GPU check has already reported.
     if (peers_known) {
         printf("[deep GPU 0 -> GPU 1]\n");
         if (!deep_peer(d0, d1, peer != 0))
-            failed++;
-    }
-    // Last of all, on the last GPU: a wake that never comes ends the probe.
-    if (gpus > 0) {
-        printf("[deep GPU %d, last]\n", gpus - 1);
-        if (!deep_last_sleep(dev))
             failed++;
     }
     alarm(0);
