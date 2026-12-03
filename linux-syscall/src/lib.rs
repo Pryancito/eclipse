@@ -573,9 +573,10 @@ impl Syscall<'_> {
             // A write that fails for want of heap waits for the killer
             // (`heap_room`): one that fails has written nothing.
             Sys::WRITE => {
-                self.after_heap_oom(a2.min(SYSCALL_IO_MAX), || {
-                    self.sys_write(a0.into(), a1.into(), a2)
-                })
+                self.after_heap_oom(
+                    || a2.min(SYSCALL_IO_MAX),
+                    || self.sys_write(a0.into(), a1.into(), a2),
+                )
                 .await
             }
             Sys::OPENAT => self.sys_openat_waiting(a0.into(), a1.into(), a2, a3).await,
@@ -591,8 +592,11 @@ impl Syscall<'_> {
             Sys::PWRITE64 => self.sys_pwrite(a0.into(), a1.into(), a2, a3 as _).await,
             Sys::READV => self.sys_readv(a0.into(), a1.into(), a2).await,
             Sys::WRITEV => {
-                self.after_heap_oom(SYSCALL_IO_MAX, || self.sys_writev(a0.into(), a1.into(), a2))
-                    .await
+                self.after_heap_oom(
+                    || SYSCALL_IO_MAX,
+                    || self.sys_writev(a0.into(), a1.into(), a2),
+                )
+                .await
             }
             // Positional vectored I/O. The kernel ABI splits the offset into
             // (pos_l, pos_h) halves; on 64-bit both musl and glibc put the whole
@@ -820,7 +824,7 @@ impl Syscall<'_> {
             // ENOSYS is the correct, safe behaviour — sys_clone3 below stays
             // implemented for when that is fixed.
             Sys::CLONE3 => {
-                self.after_heap_oom(self.fork_heap_cost(), || self.sys_clone3(a0.into(), a1))
+                self.after_heap_oom(|| self.fork_heap_cost(), || self.sys_clone3(a0.into(), a1))
                     .await
             }
             Sys::EXIT => self.sys_exit(a0 as _),
@@ -1207,9 +1211,10 @@ impl Syscall<'_> {
         debug!("aarch6464_syscall: {:?}, args: {:?}", sys_type, args);
         match sys_type {
             Sys::CLONE => {
-                self.after_heap_oom(self.fork_heap_cost(), || {
-                    self.sys_clone(a0, a1, a2.into(), a3, a4.into())
-                })
+                self.after_heap_oom(
+                    || self.fork_heap_cost(),
+                    || self.sys_clone(a0, a1, a2.into(), a3, a4.into()),
+                )
                 .await
             }
             _ => self.unknown_syscall(sys_type),
@@ -1237,13 +1242,12 @@ impl Syscall<'_> {
             Sys::FORK => {
                 // `sys_fork` is not async: the wait for the OOM killer that
                 // `clone` makes itself is made here, for the whole copy.
-                let need = self.fork_heap_cost();
-                self.wait_for_heap_room(need).await;
-                self.after_heap_oom(need, || async { self.sys_fork(0, 0) })
+                self.wait_for_heap_room(self.fork_heap_cost()).await;
+                self.after_heap_oom(|| self.fork_heap_cost(), || async { self.sys_fork(0, 0) })
                     .await
             }
             Sys::VFORK => {
-                self.after_heap_oom(self.fork_heap_cost(), || self.sys_vfork(0, 0))
+                self.after_heap_oom(|| self.fork_heap_cost(), || self.sys_vfork(0, 0))
                     .await
             }
             Sys::RENAME => self.sys_rename(a0.into(), a1.into()),
@@ -1262,9 +1266,10 @@ impl Syscall<'_> {
             Sys::ARCH_PRCTL => self.sys_arch_prctl(a0 as _, a1),
             Sys::TIME => self.sys_time(a0.into()),
             Sys::CLONE => {
-                self.after_heap_oom(self.fork_heap_cost(), || {
-                    self.sys_clone(a0, a1, a2.into(), a4, a3.into())
-                })
+                self.after_heap_oom(
+                    || self.fork_heap_cost(),
+                    || self.sys_clone(a0, a1, a2.into(), a4, a3.into()),
+                )
                 .await
             }
             Sys::EPOLL_CREATE => self.sys_epoll_create(a0),
@@ -1282,9 +1287,10 @@ impl Syscall<'_> {
         match sys_type {
             //Sys::OPEN => self.sys_open(a0.into(), a1, a2),
             Sys::CLONE => {
-                self.after_heap_oom(self.fork_heap_cost(), || {
-                    self.sys_clone(a0, a1, a2.into(), a3, a4.into())
-                })
+                self.after_heap_oom(
+                    || self.fork_heap_cost(),
+                    || self.sys_clone(a0, a1, a2.into(), a3, a4.into()),
+                )
                 .await
             }
             _ => self.unknown_syscall(sys_type),

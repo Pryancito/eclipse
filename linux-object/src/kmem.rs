@@ -204,7 +204,9 @@ impl KmemAccount {
         reserve: impl FnOnce() -> bool,
     ) -> Result<(), Refusal> {
         self.charge_by(n, |after, own| match admit(after, n, own, heap) {
-            Err(Refusal::Reserve) if reserve() => in_reserve(after, own),
+            // `admit` answers `Reserve` only once the quota let the bytes
+            // in, so nothing is left to ask: no second reading of the heap.
+            Err(Refusal::Reserve) if reserve() => Ok(()),
             decided => decided,
         })
     }

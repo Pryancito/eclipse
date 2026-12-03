@@ -83,7 +83,7 @@ impl Syscall<'_> {
     }
 
     /// Run `call` and, while it fails with `ENOMEM` because the kernel heap
-    /// is short of `need` bytes, wait for the killer and run it again.
+    /// is short of `need()` bytes, wait for the killer and run it again.
     ///
     /// Only for calls that do nothing when they fail with `ENOMEM` (a `fork`,
     /// a `write` that wrote nothing), so running one again is not doing it
@@ -91,23 +91,28 @@ impl Syscall<'_> {
     /// so does one for init and the -1000 servers, who may use the reserve
     /// and whose failure is not for want of it, and one for a thread on its
     /// way out.
-    pub(crate) async fn after_heap_oom<F, Fut>(&self, need: usize, mut call: F) -> SysResult
+    pub(crate) async fn after_heap_oom<N, F, Fut>(&self, need: N, mut call: F) -> SysResult
     where
+        N: Fn() -> usize,
         F: FnMut() -> Fut,
         Fut: Future<Output = SysResult>,
     {
         let mut tries = 0;
         loop {
             let ret = call().await;
+            // Asked again each time: a fork's cost moves with what its
+            // other threads map meanwhile.
+            let mut now = 0;
             if !heap_short_retry(&ret, tries, || {
+                now = need();
                 !self.heap_reserve_is_ours()
                     && !self.killed()
-                    && !linux_object::kmem::heap_has_room(need)
+                    && !linux_object::kmem::heap_has_room(now)
             }) {
                 return ret;
             }
             tries += 1;
-            self.wait_for_heap_room(need).await;
+            self.wait_for_heap_room(now).await;
         }
     }
 }
