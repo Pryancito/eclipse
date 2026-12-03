@@ -149,9 +149,13 @@ impl MountState {
     /// The access-time half of `other`, as `clone_mnt` copies `mnt_flags` to
     /// a bind: through the line alone a `strictatime` mount, which has no
     /// word, would come out relatime.
+    /// `other` is read first and its locks let go before `self` is written,
+    /// so no two states are ever locked at once.
     pub fn take_atime_from(&self, other: &MountState) {
-        *self.atime.lock() = *other.atime.lock();
-        *self.nodiratime.lock() = other.is_nodiratime();
+        let atime = *other.atime.lock();
+        let nodiratime = other.is_nodiratime();
+        *self.atime.lock() = atime;
+        *self.nodiratime.lock() = nodiratime;
         if other.keeps_no_atime() {
             self.set_keeps_no_atime();
         }
