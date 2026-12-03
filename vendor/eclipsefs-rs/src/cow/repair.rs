@@ -175,7 +175,9 @@ fn valid_name(s: &Scan, dir: u64, name: &[u8]) -> bool {
     if s.contexts.contains(&dir) {
         name.len() >= 16
     } else {
-        core::str::from_utf8(name).is_ok_and(|n| check_name(n).is_ok())
+        // Bytes, as `create()` takes them: a name that is not UTF-8 is a
+        // name, and repair dropped every such entry as damage.
+        check_name(name).is_ok()
     }
 }
 

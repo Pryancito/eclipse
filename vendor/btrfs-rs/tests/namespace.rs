@@ -412,3 +412,52 @@ fn a_mount_dropped_between_syncs_comes_back_as_the_last_sync_left_it() {
     let after = fs.lookup(root, "after").unwrap();
     assert_eq!(contents(&mut fs, after), b"after the cut");
 }
+
+/// A name is bytes, as on Linux: one that is not UTF-8 (a Latin-1 `café`
+/// from an old tarball) is made, listed as its bytes, looked up, renamed,
+/// linked and removed. `readdir` used to give only a lossy copy, U+FFFD and
+/// all, which no lookup could find, so the file could not even be deleted.
+#[test]
+fn a_name_that_is_not_utf8_is_made_listed_renamed_and_removed() {
+    let (mut fs, img) = fresh("bytes");
+    let root = fs.root_ino();
+    let f = fs
+        .create(root, &b"caf\xe9"[..], FileKind::Regular, 0o644, 0)
+        .unwrap();
+    assert_eq!(fs.write(f, 0, b"hola").unwrap(), 4);
+    let d = fs
+        .create(root, &b"d\xff"[..], FileKind::Dir, 0o755, 0)
+        .unwrap();
+    fs.sync().unwrap();
+    drop(fs);
+    let mut fs = remount(&img);
+    let mut listed: Vec<Vec<u8>> = fs
+        .readdir(root)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name_bytes)
+        .collect();
+    listed.sort();
+    assert_eq!(listed, [b"caf\xe9".to_vec(), b"d\xff".to_vec()]);
+    assert_eq!(fs.lookup(root, &b"caf\xe9"[..]).unwrap(), f);
+    assert_eq!(fs.lookup(root, "caf\u{fffd}"), Err(Error::NotFound));
+
+    fs.rename(root, &b"caf\xe9"[..], d, &b"\xfe"[..]).unwrap();
+    assert_eq!(fs.lookup(d, &b"\xfe"[..]).unwrap(), f);
+    fs.link(root, &b"l\x80"[..], f).unwrap();
+    fs.symlink(root, &b"s\x81"[..], b"d\xff/\xfe").unwrap();
+    assert_eq!(contents(&mut fs, f), b"hola");
+    fs.sync().unwrap();
+    drop(fs);
+    check(&img);
+
+    let mut fs = remount(&img);
+    fs.unlink(d, &b"\xfe"[..]).unwrap();
+    fs.unlink(root, &b"l\x80"[..]).unwrap();
+    fs.unlink(root, &b"s\x81"[..]).unwrap();
+    fs.unlink(root, &b"d\xff"[..]).unwrap();
+    assert!(fs.readdir(root).unwrap().is_empty());
+    fs.sync().unwrap();
+    drop(fs);
+    check(&img);
+}

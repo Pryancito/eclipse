@@ -30,9 +30,12 @@ use fuser::{
     ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow,
 };
 use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
+// A name is bytes, on Linux and on the disk alike: a Latin-1 name is made,
+// found and listed as the bytes it is, not refused for not being UTF-8.
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::{mpsc, Arc, Mutex, RwLock};
@@ -290,7 +293,7 @@ impl Fuse {
         mode: u32,
         rdev: u64,
     ) -> Result<FileAttr, i32> {
-        let name = name.to_str().ok_or(libc::EINVAL)?;
+        let name = name.as_bytes();
         let mut fs = self.fs.write().unwrap();
         let ino = fs
             .create(self.ino(parent), name, kind, mode & 0o7777, rdev)
@@ -321,9 +324,7 @@ impl Filesystem for Fuse {
     }
 
     fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
-        let Some(name) = name.to_str() else {
-            return reply.error(libc::ENOENT);
-        };
+        let name = name.as_bytes();
         let mut fs = self.fs.write().unwrap();
         match fs
             .lookup(self.ino(parent), name)
@@ -450,9 +451,7 @@ impl Filesystem for Fuse {
     }
 
     fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
-        let Some(name) = name.to_str() else {
-            return reply.error(libc::ENOENT);
-        };
+        let name = name.as_bytes();
         let dir = self.ino(parent);
         let mut fs = self.fs.write().unwrap();
         let before = fs.lookup(dir, name).and_then(|ino| fs.stat(ino));
@@ -485,10 +484,7 @@ impl Filesystem for Fuse {
         target: &Path,
         reply: ReplyEntry,
     ) {
-        use std::os::unix::ffi::OsStrExt;
-        let Some(name) = link_name.to_str() else {
-            return reply.error(libc::EINVAL);
-        };
+        let name = link_name.as_bytes();
         let mut fs = self.fs.write().unwrap();
         let r = fs
             .symlink(self.ino(parent), name, target.as_os_str().as_bytes())
@@ -517,9 +513,7 @@ impl Filesystem for Fuse {
         if flags != 0 {
             return reply.error(libc::EINVAL);
         }
-        let (Some(name), Some(newname)) = (name.to_str(), newname.to_str()) else {
-            return reply.error(libc::EINVAL);
-        };
+        let (name, newname) = (name.as_bytes(), newname.as_bytes());
         let (from, to) = (self.ino(parent), self.ino(newparent));
         match self.fs.write().unwrap().rename(from, name, to, newname) {
             Ok(()) => reply.ok(),
@@ -535,9 +529,7 @@ impl Filesystem for Fuse {
         newname: &OsStr,
         reply: ReplyEntry,
     ) {
-        let Some(newname) = newname.to_str() else {
-            return reply.error(libc::EINVAL);
-        };
+        let newname = newname.as_bytes();
         let ino = self.ino(ino);
         let mut fs = self.fs.write().unwrap();
         let r = fs
@@ -654,14 +646,14 @@ impl Filesystem for Fuse {
         };
         let parent = fs.parent(dir).unwrap_or(dir);
         let dots = [
-            (dir, FileType::Directory, ".".to_string()),
-            (parent, FileType::Directory, "..".to_string()),
+            (dir, FileType::Directory, OsString::from(".")),
+            (parent, FileType::Directory, OsString::from("..")),
         ];
         let all = dots.into_iter().chain(
             entries
                 .into_iter()
-                .filter(|e| e.name != "." && e.name != "..")
-                .map(|e| (e.ino, file_type(e.kind), e.name)),
+                .filter(|e| e.name_bytes != b"." && e.name_bytes != b"..")
+                .map(|e| (e.ino, file_type(e.kind), OsString::from_vec(e.name_bytes))),
         );
         for (i, (ino, kind, name)) in all.enumerate().skip(offset as usize) {
             if reply.add(self.fuse_ino(ino), i as i64 + 1, kind, name) {

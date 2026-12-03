@@ -9,6 +9,7 @@ use core::convert::{TryFrom, TryInto};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use btrfs::{Btrfs, Error as BtrfsError, FileKind};
+use kernel_hal::user_path::{bytes_to_path, path_to_bytes as on_disk};
 use lock::Mutex;
 
 use super::yielding::YieldingMutex;
@@ -381,8 +382,11 @@ impl BtrfsMountFs {
             let entries = fs.readdir(dir).map_err(map_err)?;
             let mut cached = Vec::with_capacity(entries.len());
             for entry in entries {
+                // The name as the VFS carries it: one that is not UTF-8 with
+                // `user_path`'s escapes, which `on_disk` turns back into its
+                // bytes. The lossy `entry.name` named no file.
                 cached.push(CachedDirEntry {
-                    name: entry.name,
+                    name: bytes_to_path(&entry.name_bytes).into_owned(),
                     ino: entry.ino,
                 });
             }
@@ -701,7 +705,7 @@ impl INode for BtrfsMountINode {
             name => {
                 let ino = {
                     let mut fs = self.fs.inner.lock();
-                    fs.lookup(self.ino, name).map_err(map_err)?
+                    fs.lookup(self.ino, &*on_disk(name)).map_err(map_err)?
                 };
                 Ok(self.fs.inode(ino))
             }
@@ -743,7 +747,7 @@ impl INode for BtrfsMountINode {
             // Flush any buffered file before mutating the namespace, so its data
             // is durable before another file/operation depends on it.
             self.fs.flush_any(&mut fs)?;
-            fs.create(self.ino, name, kind, mode, data as u64)
+            fs.create(self.ino, &*on_disk(name), kind, mode, data as u64)
                 .map_err(map_err)?
         };
         self.fs.invalidate_dir(self.ino);
@@ -754,7 +758,7 @@ impl INode for BtrfsMountINode {
         {
             let mut fs = self.fs.inner.lock();
             self.fs.flush_any(&mut fs)?;
-            fs.unlink(self.ino, name).map_err(map_err)?;
+            fs.unlink(self.ino, &*on_disk(name)).map_err(map_err)?;
         }
         self.fs.invalidate_dir(self.ino);
         Ok(())
@@ -770,7 +774,8 @@ impl INode for BtrfsMountINode {
         {
             let mut fs = self.fs.inner.lock();
             self.fs.flush_any(&mut fs)?;
-            fs.link(self.ino, name, other.ino).map_err(map_err)?;
+            fs.link(self.ino, &*on_disk(name), other.ino)
+                .map_err(map_err)?;
         }
         self.fs.invalidate_dir(self.ino);
         Ok(())
@@ -786,8 +791,13 @@ impl INode for BtrfsMountINode {
         {
             let mut fs = self.fs.inner.lock();
             self.fs.flush_any(&mut fs)?;
-            fs.rename(self.ino, old_name, target.ino, new_name)
-                .map_err(map_err)?;
+            fs.rename(
+                self.ino,
+                &*on_disk(old_name),
+                target.ino,
+                &*on_disk(new_name),
+            )
+            .map_err(map_err)?;
         }
         self.fs.invalidate_dir(self.ino);
         self.fs.invalidate_dir(target.ino);
@@ -1682,5 +1692,84 @@ mod mount_glue_tests {
             0,
             "past it"
         );
+    }
+}
+
+#[cfg(test)]
+mod byte_name_tests {
+    //! A name that is not UTF-8, through the VFS onto a btrfs disk and back.
+
+    use super::*;
+    use crate::fs::eclipsefs_mount::testdisk::RamDisk;
+    use kernel_hal::user_path::bytes_to_path;
+
+    struct Formatter(Arc<RamDisk>);
+
+    impl btrfs::device::BlockDevice for Formatter {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> btrfs::Result<()> {
+            let d = self.0.bytes.lock();
+            let o = offset as usize;
+            buf.copy_from_slice(&d[o..o + buf.len()]);
+            Ok(())
+        }
+        fn write_at(&self, offset: u64, buf: &[u8]) -> btrfs::Result<()> {
+            let mut d = self.0.bytes.lock();
+            let o = offset as usize;
+            d[o..o + buf.len()].copy_from_slice(buf);
+            Ok(())
+        }
+        fn sync(&self) -> btrfs::Result<()> {
+            Ok(())
+        }
+        fn size(&self) -> u64 {
+            self.0.bytes.lock().len() as u64
+        }
+    }
+
+    /// A Latin-1 name goes onto the disk as its bytes, and one made there by
+    /// Linux is listed, found, renamed and removed through the VFS. `readdir`
+    /// used to give a lossy copy (U+FFFD) that no lookup could find, so such
+    /// a file showed in `ls` and could not be opened or deleted.
+    #[test]
+    fn a_name_that_is_not_utf8_is_its_bytes_on_the_disk() {
+        let disk = Arc::new(RamDisk {
+            bytes: Mutex::new(alloc::vec![0u8; 32 * 1024 * 1024]),
+        });
+        let opts = btrfs::mkfs::MkfsOptions {
+            label: "B".into(),
+            fsid: [9; 16],
+            chunk_uuid: [1; 16],
+            dev_uuid: [2; 16],
+            subvol_uuid: [3; 16],
+            now: (1_700_000_000, 0),
+        };
+        btrfs::mkfs::format(&Formatter(disk.clone()), &opts).unwrap();
+        let fs = BtrfsMountFs::open(&MountBackend::Block(disk), false).unwrap();
+        let root = fs.root_inode();
+        let made = bytes_to_path(b"caf\xe9").into_owned();
+        root.create(&made, FileType::File, 0o644).unwrap();
+        let top = fs.inner.lock().root_ino();
+        assert!(fs.inner.lock().lookup(top, &b"caf\xe9"[..]).is_ok());
+        fs.inner
+            .lock()
+            .create(top, &b"\xff"[..], FileKind::Regular, 0o644, 0)
+            .unwrap();
+        fs.invalidate_dir(top);
+        let theirs = bytes_to_path(b"\xff").into_owned();
+        let mut names = Vec::new();
+        let mut i = 2;
+        while let Ok(n) = root.get_entry(i) {
+            names.push(n);
+            i += 1;
+        }
+        names.sort();
+        assert_eq!(names, [made.clone(), theirs.clone()]);
+        root.find(&theirs).unwrap();
+        let to = bytes_to_path(b"\xfe").into_owned();
+        root.move_(&theirs, &root, &to).unwrap();
+        assert!(fs.inner.lock().lookup(top, &b"\xfe"[..]).is_ok());
+        root.unlink(&to).unwrap();
+        root.unlink(&made).unwrap();
+        assert_eq!(root.get_entry(2).unwrap_err(), FsError::EntryNotFound);
     }
 }

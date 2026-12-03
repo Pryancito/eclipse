@@ -41,10 +41,16 @@
 //! `"\u{10FFC3}\u{10FFA9}"`: its bytes are `"é"`, which comes back as `"é"`.
 //! Every name from user space or off a disk goes through [`bytes_to_path`],
 //! so such a string can only be one the kernel made up itself.
+//!
+//! Who uses it: the kernel (`kernel_hal::user_path`, at every syscall that
+//! takes or gives a name, and the served-filesystem wire), this crate's walk
+//! (a symlink's target), and the btrfs/EclipseFS server process
+//! (`tools/eclipse-btrfs`, which compiles this very file), so all of them
+//! agree on the one map.
 
 use alloc::{borrow::Cow, string::String, vec::Vec};
 
-/// The escape for byte `0x80`; byte `b` is `ESCAPE_BASE + b`.
+/// What the escapes count from: byte `b`'s is `ESCAPE_BASE + b`.
 const ESCAPE_BASE: u32 = 0x10_FF00;
 /// The first escape: the one for byte `0x80`.
 pub const ESCAPE_FIRST: char = '\u{10FF80}';

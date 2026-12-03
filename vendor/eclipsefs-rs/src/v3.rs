@@ -957,11 +957,7 @@ impl EclipseFsV3 {
             .map(|(name, s)| {
                 (
                     s.off,
-                    DirEntry {
-                        ino: s.ino,
-                        name: name.clone(),
-                        kind: s.kind,
-                    },
+                    DirEntry::new(s.ino, name.clone().into_bytes(), s.kind),
                 )
             })
             .collect();

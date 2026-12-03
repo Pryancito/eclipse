@@ -33,8 +33,32 @@ pub const COMMIT_OPS: u32 = 64;
 #[derive(Debug, Clone)]
 pub struct DirEntry {
     pub ino: u64,
+    /// The name as text, for showing it: [`name_bytes`](Self::name_bytes)
+    /// when that is UTF-8, else a lossy copy that names no file.
     pub name: String,
+    /// The name as it is on the disk. On Linux a name is bytes (anything but
+    /// `/` and NUL), and this is the one to look the entry up by.
+    pub name_bytes: Vec<u8>,
     pub kind: FileKind,
+}
+
+impl DirEntry {
+    /// The entry named `name_bytes`.
+    pub fn new(ino: u64, name_bytes: Vec<u8>, kind: FileKind) -> Self {
+        let name = String::from_utf8_lossy(&name_bytes).into_owned();
+        DirEntry {
+            ino,
+            name,
+            name_bytes,
+            kind,
+        }
+    }
+}
+
+/// A name for the v0.3 format, whose `&str` API takes only UTF-8: a name
+/// that is not is no file of it (`NotFound` to look up, `Invalid` to make).
+fn v3_name(name: &[u8], or: Error) -> Result<&str> {
+    core::str::from_utf8(name).map_err(|_| or)
 }
 
 /// Inode attributes.
@@ -565,8 +589,12 @@ impl EclipseFS {
         dispatch!(self, fs => fs.set_attr(ino, mode, uid, gid, atime, mtime))
     }
 
-    pub fn lookup(&mut self, dir: u64, name: &str) -> Result<u64> {
-        dispatch!(self, fs => fs.lookup(dir, name))
+    pub fn lookup(&mut self, dir: u64, name: &(impl AsRef<[u8]> + ?Sized)) -> Result<u64> {
+        let name = name.as_ref();
+        match &mut self.driver {
+            Driver::V3(fs) => fs.lookup(dir, v3_name(name, Error::NotFound)?),
+            Driver::V4(fs) => fs.lookup(dir, name),
+        }
     }
 
     /// Entries of `dir` in creation order, without `.` and `..`.
@@ -577,16 +605,29 @@ impl EclipseFS {
     pub fn create(
         &mut self,
         dir: u64,
-        name: &str,
+        name: &(impl AsRef<[u8]> + ?Sized),
         kind: FileKind,
         mode: u32,
         rdev: u64,
     ) -> Result<u64> {
-        dispatch!(self, fs => fs.create(dir, name, kind, mode, rdev))
+        let name = name.as_ref();
+        match &mut self.driver {
+            Driver::V3(fs) => fs.create(dir, v3_name(name, Error::Invalid)?, kind, mode, rdev),
+            Driver::V4(fs) => fs.create(dir, name, kind, mode, rdev),
+        }
     }
 
-    pub fn symlink(&mut self, dir: u64, name: &str, target: &[u8]) -> Result<u64> {
-        dispatch!(self, fs => fs.symlink(dir, name, target))
+    pub fn symlink(
+        &mut self,
+        dir: u64,
+        name: &(impl AsRef<[u8]> + ?Sized),
+        target: &[u8],
+    ) -> Result<u64> {
+        let name = name.as_ref();
+        match &mut self.driver {
+            Driver::V3(fs) => fs.symlink(dir, v3_name(name, Error::Invalid)?, target),
+            Driver::V4(fs) => fs.symlink(dir, name, target),
+        }
     }
 
     pub fn write_symlink(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<usize> {
@@ -602,22 +643,39 @@ impl EclipseFS {
         dispatch!(self, fs => fs.parent(ino))
     }
 
-    pub fn link(&mut self, dir: u64, name: &str, ino: u64) -> Result<()> {
-        dispatch!(self, fs => fs.link(dir, name, ino))
+    pub fn link(&mut self, dir: u64, name: &(impl AsRef<[u8]> + ?Sized), ino: u64) -> Result<()> {
+        let name = name.as_ref();
+        match &mut self.driver {
+            Driver::V3(fs) => fs.link(dir, v3_name(name, Error::Invalid)?, ino),
+            Driver::V4(fs) => fs.link(dir, name, ino),
+        }
     }
 
-    pub fn unlink(&mut self, dir: u64, name: &str) -> Result<()> {
-        dispatch!(self, fs => fs.unlink(dir, name))
+    pub fn unlink(&mut self, dir: u64, name: &(impl AsRef<[u8]> + ?Sized)) -> Result<()> {
+        let name = name.as_ref();
+        match &mut self.driver {
+            Driver::V3(fs) => fs.unlink(dir, v3_name(name, Error::NotFound)?),
+            Driver::V4(fs) => fs.unlink(dir, name),
+        }
     }
 
     pub fn rename(
         &mut self,
         old_dir: u64,
-        old_name: &str,
+        old_name: &(impl AsRef<[u8]> + ?Sized),
         new_dir: u64,
-        new_name: &str,
+        new_name: &(impl AsRef<[u8]> + ?Sized),
     ) -> Result<()> {
-        dispatch!(self, fs => fs.rename(old_dir, old_name, new_dir, new_name))
+        let (old_name, new_name) = (old_name.as_ref(), new_name.as_ref());
+        match &mut self.driver {
+            Driver::V3(fs) => fs.rename(
+                old_dir,
+                v3_name(old_name, Error::NotFound)?,
+                new_dir,
+                v3_name(new_name, Error::Invalid)?,
+            ),
+            Driver::V4(fs) => fs.rename(old_dir, old_name, new_dir, new_name),
+        }
     }
 
     pub fn read(&mut self, ino: u64, offset: u64, buf: &mut [u8]) -> Result<usize> {
@@ -667,7 +725,11 @@ impl EclipseFS {
 
     /// New empty subvolume named `name` in `dir`; returns its root
     /// directory (btrfs `subvolume create`).
-    pub fn create_subvolume(&mut self, dir: u64, name: &str) -> Result<u64> {
+    pub fn create_subvolume(
+        &mut self,
+        dir: u64,
+        name: &(impl AsRef<[u8]> + ?Sized),
+    ) -> Result<u64> {
         self.cow()?.create_subvolume(dir, name)
     }
 
@@ -675,13 +737,19 @@ impl EclipseFS {
     /// in `dir`; returns its root directory. It shares every block with the
     /// source until either changes. Subvolumes nested in the source are not
     /// part of it (as on btrfs).
-    pub fn snapshot(&mut self, src: u64, dir: u64, name: &str, read_only: bool) -> Result<u64> {
+    pub fn snapshot(
+        &mut self,
+        src: u64,
+        dir: u64,
+        name: &(impl AsRef<[u8]> + ?Sized),
+        read_only: bool,
+    ) -> Result<u64> {
         self.cow()?.snapshot(src, dir, name, read_only)
     }
 
     /// Delete the subvolume named `name` in `dir`, whatever it holds (but
     /// not while other subvolumes are nested in it).
-    pub fn delete_subvolume(&mut self, dir: u64, name: &str) -> Result<()> {
+    pub fn delete_subvolume(&mut self, dir: u64, name: &(impl AsRef<[u8]> + ?Sized)) -> Result<()> {
         self.cow()?.delete_subvolume(dir, name)
     }
 

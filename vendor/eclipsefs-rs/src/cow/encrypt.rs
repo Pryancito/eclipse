@@ -330,7 +330,7 @@ impl CowFs {
     pub(super) fn disk_name<'a>(
         &mut self,
         dir: u64,
-        name: &'a str,
+        name: &'a [u8],
         how: NameUse,
     ) -> Result<Cow<'a, [u8]>> {
         let plain = check_name(name)?;
