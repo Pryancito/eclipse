@@ -113,7 +113,7 @@ pub fn forget_where(which: &dyn Fn(&Arc<dyn INode>) -> bool) {
             .map
             .iter()
             .filter(|(_, slot)| match slot {
-                Slot::Found(e) => which(&e.inode) || e.gates.iter().any(|g| which(g)),
+                Slot::Found(e) => which(&e.inode) || e.gates.iter().any(which),
                 Slot::Absent { .. } => false,
             })
             .map(|(k, _)| k.clone())
