@@ -5,9 +5,9 @@
 //! Linux keeps both in `struct file` (`f_owner`): they are per open file
 //! description, so a `fork` or a `dup` shares them. The owner is who `SIGIO`
 //! and `SIGURG` go to when `O_ASYNC` is on, and the signal is what is sent
-//! in place of `SIGIO` when it is not 0. Eclipse sends neither yet, so this
-//! keeps the owner and the signal and gives them back, which is what a
-//! program that sets them and never relies on the signal needs.
+//! in place of `SIGIO` when it is not 0. `SIGIO` is sent: see [`sigio`],
+//! which watches each `O_ASYNC` description for its readiness edges.
+//! `SIGURG` (TCP out-of-band data) is not.
 //!
 //! nginx is one: its master gives each worker a channel (a socketpair)
 //! and does `FIOASYNC` and then `F_SETOWN` on it, and a failed `F_SETOWN`
@@ -28,8 +28,11 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use kernel_hal::user::{UserInPtr, UserOutPtr};
 use linux_object::error::{LxError, LxResult};
-use linux_object::fs::FileLike;
+use linux_object::fs::{FileLike, OpenFlags};
+use linux_object::process::LinuxProcess;
 use lock::Mutex;
+
+mod sigio;
 
 /// `F_SETOWN`.
 pub(super) const F_SETOWN: usize = 8;
@@ -95,24 +98,41 @@ struct Fown {
     id: i32,
     /// `F_SETSIG`'s signal; 0 for plain `SIGIO`.
     signum: u8,
+    /// The real and effective uid of whoever set the owner, at that moment
+    /// (`f_modown`): what `sigio_perm` holds against the owner each time a
+    /// signal is due, so a file handed to another user cannot be made to
+    /// signal on the first user's behalf.
+    uid: u32,
+    euid: u32,
 }
 
 const NOBODY: Fown = Fown {
     kind: Kind::Tid,
     id: 0,
     signum: 0,
+    uid: 0,
+    euid: 0,
 };
 
 /// `fcntl`'s owner and signal commands: `None` when `cmd` is none of them,
 /// so the caller goes on with its own.
-pub(super) fn fcntl(file: &Arc<dyn FileLike>, cmd: usize, arg: usize) -> Option<LxResult<usize>> {
+pub(super) fn fcntl(
+    file: &Arc<dyn FileLike>,
+    proc: &LinuxProcess,
+    cmd: usize,
+    arg: usize,
+) -> Option<LxResult<usize>> {
     let exists = |id: u64| {
         linux_object::process::find_task(id).is_some()
             || linux_object::process::find_thread(id).is_some()
     };
+    let setter = || {
+        let cred = proc.credentials();
+        (cred.ruid, cred.euid)
+    };
     Some(match cmd {
         F_GETOWN => Ok(owner(file) as isize as usize),
-        F_SETOWN => set_owner(file, arg as i32, exists).map(|_| 0),
+        F_SETOWN => set_owner(file, arg as i32, exists, setter).map(|_| 0),
         F_GETOWN_EX => {
             // `f_getown_ex`: the kind and the id, the id never negative.
             let fown = get(file);
@@ -128,7 +148,7 @@ pub(super) fn fcntl(file: &Arc<dyn FileLike>, cmd: usize, arg: usize) -> Option<
         F_SETOWN_EX => UserInPtr::<FOwnerEx>::from(arg)
             .read()
             .map_err(Into::into)
-            .and_then(|ex| set_owner_ex(file, ex, exists))
+            .and_then(|ex| set_owner_ex(file, ex, exists, setter))
             .map(|_| 0),
         F_GETSIG => Ok(get(file).signum as usize),
         // `valid_signal(argi)`: the argument is taken as an int, so a
@@ -155,6 +175,28 @@ fn same(entry: &Weak<dyn FileLike>, file: &Arc<dyn FileLike>) -> bool {
     core::ptr::addr_eq(entry.as_ptr(), Arc::as_ptr(file))
 }
 
+/// `F_SETFL` and `FIOASYNC`: `file.set_flags(flags)`, and then `setfl`'s
+/// `->fasync` call when `O_ASYNC` went on or off, which starts or stops the
+/// watch that sends the owner its signal. `fd` is the descriptor the flag
+/// was set through, which an `F_SETSIG` signal reports in `si_fd`: Linux
+/// records it at this moment too (`fasync_helper`).
+///
+/// `O_ASYNC` given to `open(2)` starts nothing, here as in Linux
+/// (`open(2)`, BUGS): only these two calls reach `->fasync`.
+pub(super) fn set_flags(
+    file: &Arc<dyn FileLike>,
+    fd: linux_object::fs::FileDesc,
+    flags: OpenFlags,
+) -> LxResult<()> {
+    file.set_flags(flags)?;
+    sigio::fasync(
+        file,
+        usize::from(fd) as i32,
+        flags.contains(OpenFlags::ASYNC),
+    );
+    Ok(())
+}
+
 fn get(file: &Arc<dyn FileLike>) -> Fown {
     OWNERS
         .lock()
@@ -174,9 +216,12 @@ fn update(file: &Arc<dyn FileLike>, change: impl FnOnce(&mut Fown)) {
         .map_or(NOBODY, |&(_, fown)| fown);
     change(&mut fown);
     owners.retain(|(entry, _)| entry.strong_count() > 0 && !same(entry, file));
-    if fown.id != 0 || fown.signum != 0 || fown.kind != Kind::Tid {
+    let owned = fown.id != 0;
+    if owned || fown.signum != 0 || fown.kind != Kind::Tid {
         owners.push((Arc::downgrade(file), fown));
     }
+    drop(owners);
+    sigio::owner_changed(file, owned);
 }
 
 /// The owner `file` was given, 0 for none (`F_GETOWN`): `f_getown`
@@ -197,6 +242,7 @@ pub(super) fn set_owner(
     file: &Arc<dyn FileLike>,
     who: i32,
     exists: impl Fn(u64) -> bool,
+    setter: impl FnOnce() -> (u32, u32),
 ) -> LxResult<()> {
     if who == i32::MIN {
         return Err(LxError::EINVAL);
@@ -206,9 +252,12 @@ pub(super) fn set_owner(
     }
     // `f_setown`: `PIDTYPE_TGID`, or `PIDTYPE_PGID` for a negative number.
     let kind = if who < 0 { Kind::Pgrp } else { Kind::Pid };
+    let (uid, euid) = setter();
     update(file, |fown| {
         fown.kind = kind;
         fown.id = who.abs();
+        fown.uid = uid;
+        fown.euid = euid;
     });
     Ok(())
 }
@@ -220,18 +269,24 @@ fn set_owner_ex(
     file: &Arc<dyn FileLike>,
     ex: FOwnerEx,
     exists: impl Fn(u64) -> bool,
+    setter: impl FnOnce() -> (u32, u32),
 ) -> LxResult<()> {
     let kind = Kind::from_ex(ex.kind).ok_or(LxError::EINVAL)?;
     // `find_vpid` of a negative number finds nothing.
     if ex.pid != 0 && (ex.pid < 0 || !exists(ex.pid as u64)) {
         return Err(LxError::ESRCH);
     }
+    let (uid, euid) = setter();
     update(file, |fown| {
         fown.kind = kind;
         fown.id = ex.pid;
+        fown.uid = uid;
+        fown.euid = euid;
     });
     Ok(())
 }
 
+#[cfg(test)]
+mod sigio_tests;
 #[cfg(test)]
 mod tests;

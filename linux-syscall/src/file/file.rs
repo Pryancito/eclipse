@@ -2378,7 +2378,7 @@ impl Syscall<'_> {
                 let on = on.read()? != 0;
                 let mut flags = file_like.flags();
                 flags.set(OpenFlags::ASYNC, on);
-                file_like.set_flags(flags)?;
+                super::fown::set_flags(&file_like, fd, flags)?;
                 return Ok(0);
             }
             // Close-on-exec lives in the per-process fd table, exactly like
@@ -2693,7 +2693,7 @@ impl Syscall<'_> {
                 .fcntl_record_lock(&file_like, get, wait, ofd, arg)
                 .await;
         }
-        if let Some(done) = super::fown::fcntl(&file_like, cmd, arg) {
+        if let Some(done) = super::fown::fcntl(&file_like, proc, cmd, arg) {
             return done;
         }
         // Pipe capacity (fcntl(2), F_SETPIPE_SZ/F_GETPIPE_SZ): valid only on
@@ -2737,7 +2737,7 @@ impl Syscall<'_> {
                     let next = OpenFlags::after_setfl(file_like.flags(), requested);
                     // Same policy as `pipe2`: no packet mode on pipes.
                     setfl_pipe_direct(&file_like, next)?;
-                    file_like.set_flags(next)?;
+                    super::fown::set_flags(&file_like, fd, next)?;
                     Ok(0)
                 }
                 FcntlCmd::DUPFD | FcntlCmd::DUPFD_CLOEXEC => {
