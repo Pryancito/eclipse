@@ -8,6 +8,51 @@
 use super::super::nouveau_uapi;
 use super::{comptag_caps, comptags, gem_usable_by, NvidiaGpu};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+/// `nvidia.vm_bind_unwind`, ON by default: a `VM_BIND` whose op the RM
+/// refuses puts back what its earlier ops (and its own replace) changed
+/// ([`NvidiaGpu::vm_bind_unwind`]). `nvidia.vm_bind_unwind=off` leaves
+/// them applied, as before: op[0..i] stay, and a MAP the RM refuses after
+/// it took the overlapped mapping out leaves the range unmapped.
+static UNWIND: AtomicBool = AtomicBool::new(true);
+
+pub fn unwind_enabled() -> bool {
+    UNWIND.load(Ordering::Relaxed)
+}
+
+pub fn set_unwind_enabled(on: bool) {
+    UNWIND.store(on, Ordering::Relaxed);
+}
+
+/// One change a `VM_BIND` op made to the caller's VA space, in the order it
+/// made them: the undo log of one ioctl. Linux's
+/// `nouveau_uvmm_bind_job_submit` prepares every op before it writes a PTE
+/// and, when op *i* fails, walks ops 0..i back with
+/// `nouveau_uvmm_sm_*_prepare_unwind`. Here every op is applied in the RM
+/// as it goes, so the log is what has to be walked back instead: in
+/// reverse, a mapping that was added is unmapped and one that was taken out
+/// is mapped again. Reverse order is what makes an op over an earlier op's
+/// work come out right (a MAP then an UNMAP of the same range: the UNMAP's
+/// removal is undone first, then the MAP's addition).
+pub(super) enum BindChange {
+    /// A mapping put in the table: `(va, size)` of the caller's.
+    Added(u64, u64),
+    /// A mapping taken out of the table whole, as it was.
+    Removed(Piece),
+}
+
+/// What it takes to map a piece of an object again: the object, where, how
+/// much of it from where, and with which kind, in which context.
+#[derive(Clone, Copy)]
+pub(super) struct Piece {
+    gem_handle: u32,
+    ctx_idx: u32,
+    va: u64,
+    size: u64,
+    bo_offset: u64,
+    pte_kind: u32,
+}
 
 impl NvidiaGpu {
     /// Takes the caller's mappings that overlap `[addr, addr + range)` out
@@ -31,6 +76,7 @@ impl NvidiaGpu {
         addr: u64,
         range: u64,
         context: &str,
+        mut journal: Option<&mut Vec<BindChange>>,
     ) -> usize {
         let end = addr.wrapping_add(range);
         let taken = self.take_vm_mappings(|m| {
@@ -54,55 +100,39 @@ impl NvidiaGpu {
                 ));
             }
         }
+        if let Some(log) = journal.as_deref_mut() {
+            log.extend(taken.iter().map(|m| {
+                BindChange::Removed(Piece {
+                    gem_handle: m.gem_handle,
+                    ctx_idx: m.ctx_idx,
+                    va: m.va,
+                    size: m.size,
+                    bo_offset: m.bo_offset,
+                    pte_kind: m.pte_kind,
+                })
+            }));
+        }
         self.rm_unmap_mappings(context, taken);
         for (gem_handle, va, size, bo_offset, pte_kind) in kept {
-            // The owning context rides with the handle: the rebind's dup has
-            // to source from the client that actually holds the object.
-            let h_memory = self
-                .nouveau_gem
-                .lock()
-                .iter()
-                .find(|o| o.handle == gem_handle)
-                .map(|o| (o.h_memory, o.owner_ctx));
-            let mapped = h_memory
-                .and_then(|(h, owner_ctx)| {
-                    nvidia_rm_sys::rm_init::vm_bind_map(
-                        device_instance,
-                        ctx_idx,
-                        owner_ctx,
-                        h,
-                        size,
-                        va,
-                        bo_offset,
-                        pte_kind,
-                        // No GEM record here, so the placement is unknown
-                        // and a compressed kind always downgrades, as before.
-                        false,
-                    )
-                    .ok()
-                })
-                .filter(|b| b.map_status == 0);
-            match mapped {
-                Some(b) => {
-                    self.nouveau_vm_mappings
-                        .lock()
-                        .push(nouveau_uapi::NouveauVmMapping {
-                            gem_handle,
-                            h_virt: b.h_virt,
-                            h_dup: b.h_dup,
-                            ctx_idx,
-                            owner_pid,
-                            va: b.actual_va,
-                            size,
-                            bo_offset,
-                            pte_kind,
-                        });
+            let piece = Piece {
+                gem_handle,
+                ctx_idx,
+                va,
+                size,
+                bo_offset,
+                pte_kind,
+            };
+            match self.map_piece(device_instance, owner_pid, piece) {
+                true => {
+                    if let Some(log) = journal.as_deref_mut() {
+                        log.push(BindChange::Added(va, size));
+                    }
                     log::info!(
                         "[nouveau-uapi] {}: kept VA={:#x}+{:#x} of the split mapping (handle={} bo_offset={:#x})",
                         context, va, size, gem_handle, bo_offset
                     );
                 }
-                None => {
+                false => {
                     crate::klog_warn!(
                         "[nouveau-uapi] {}: the part VA={:#x}+{:#x} outside the range (handle={} bo_offset={:#x}) could not be mapped again -- that part of the object is now UNMAPPED",
                         context, va, size, gem_handle, bo_offset
@@ -111,6 +141,111 @@ impl NvidiaGpu {
             }
         }
         count
+    }
+
+    /// Map `piece` of its object into its context's VAS and record it in
+    /// the table, as the split above keeps a head or a tail: `false` when
+    /// the object is gone or the RM refuses. The owning context rides with
+    /// the handle: the rebind's dup has to source from the client that
+    /// actually holds the object.
+    fn map_piece(&self, device_instance: u32, owner_pid: u64, piece: Piece) -> bool {
+        let Piece {
+            gem_handle,
+            ctx_idx,
+            va,
+            size,
+            bo_offset,
+            pte_kind,
+        } = piece;
+        let h_memory = self
+            .nouveau_gem
+            .lock()
+            .iter()
+            .find(|o| o.handle == gem_handle)
+            .map(|o| (o.h_memory, o.owner_ctx));
+        let mapped = h_memory
+            .and_then(|(h, owner_ctx)| {
+                nvidia_rm_sys::rm_init::vm_bind_map(
+                    device_instance,
+                    ctx_idx,
+                    owner_ctx,
+                    h,
+                    size,
+                    va,
+                    bo_offset,
+                    pte_kind,
+                    // No GEM record here, so the placement is unknown
+                    // and a compressed kind always downgrades, as before.
+                    false,
+                )
+                .ok()
+            })
+            .filter(|b| b.map_status == 0);
+        let Some(b) = mapped else {
+            return false;
+        };
+        self.nouveau_vm_mappings
+            .lock()
+            .push(nouveau_uapi::NouveauVmMapping {
+                gem_handle,
+                h_virt: b.h_virt,
+                h_dup: b.h_dup,
+                ctx_idx,
+                owner_pid,
+                va: b.actual_va,
+                size,
+                bo_offset,
+                pte_kind,
+            });
+        true
+    }
+
+    /// Walk a `VM_BIND`'s undo log back after one of its ops failed, so the
+    /// caller's VA space is what it was before the ioctl: what Linux's
+    /// `nouveau_uvmm_sm_*_prepare_unwind` gives for ops 0..i. In reverse, a
+    /// mapping an op added is unmapped, and one an op took out (an UNMAP's,
+    /// a split's, the overlapped mapping a MAP replaced) is mapped again
+    /// whole. Linux cannot fail here: its PTEs are written only after every
+    /// op was prepared. Here the RM can refuse the re-map too; then the
+    /// rest is still walked, the hole is said loudly, and `false` comes
+    /// back -- no worse than leaving it, which is what happened before.
+    pub(super) fn vm_bind_unwind(
+        &self,
+        device_instance: u32,
+        owner_pid: u64,
+        log: Vec<BindChange>,
+    ) -> bool {
+        let mut whole = true;
+        for change in log.into_iter().rev() {
+            match change {
+                BindChange::Added(va, size) => {
+                    let taken = self.take_vm_mappings(|m| {
+                        m.owner_pid == owner_pid && m.va == va && m.size == size
+                    });
+                    self.rm_unmap_mappings("VM_BIND unwind", taken);
+                }
+                BindChange::Removed(piece) => {
+                    if self.map_piece(device_instance, owner_pid, piece) {
+                        log::info!(
+                            "[nouveau-uapi] VM_BIND unwind: VA={:#x}+{:#x} (handle={}) mapped back",
+                            piece.va,
+                            piece.size,
+                            piece.gem_handle
+                        );
+                    } else {
+                        whole = false;
+                        crate::klog_warn!(
+                            "[nouveau-uapi] VM_BIND unwind: VA={:#x}+{:#x} (handle={} bo_offset={:#x}) could not be mapped back -- VA space left partially unbound",
+                            piece.va,
+                            piece.size,
+                            piece.gem_handle,
+                            piece.bo_offset
+                        );
+                    }
+                }
+            }
+        }
+        whole
     }
 
     /// Take every mapping `matches` out of the table, in order, without
@@ -310,13 +445,17 @@ impl NvidiaGpu {
     /// Applies a single `VM_BIND` op (`MAP` or `UNMAP`) the `VM_BIND` arm
     /// has already passed through [`Self::vm_bind_check_op`] -- the only
     /// caller, which runs that over the whole list first. Factored out so
-    /// the arm can loop it over an `op_count > 1` array.
+    /// the arm can loop it over an `op_count > 1` array. Every change it
+    /// makes to the table goes into `journal` when there is one, the
+    /// overlapped mappings a failed MAP took out included, for
+    /// [`Self::vm_bind_unwind`].
     pub(super) fn vm_bind_op(
         &self,
         device_instance: u32,
         ctx_idx: u32,
         owner_pid: u64,
         op: &nouveau_uapi::DrmNouveauVmBindOp,
+        mut journal: Option<&mut Vec<BindChange>>,
     ) -> Result<(), i32> {
         use nouveau_uapi as nv;
         // Sparse regions have no GEM object behind them (`handle` is 0), so the
@@ -476,6 +615,7 @@ impl NvidiaGpu {
                         op.addr,
                         op.range
                     ),
+                    journal.as_deref_mut(),
                 );
                 if replaced > 0 {
                     crate::klog_warn!(
@@ -526,6 +666,9 @@ impl NvidiaGpu {
                             bo_offset: op.bo_offset,
                             pte_kind: rm_pte_kind,
                         });
+                        if let Some(log) = journal {
+                            log.push(BindChange::Added(b.actual_va, op.range));
+                        }
                         log::info!(
                             "[nouveau-uapi] VM_BIND MAP handle={} -> VA={:#x} ({} bytes)",
                             op.handle,
@@ -588,6 +731,7 @@ impl NvidiaGpu {
                     op.addr,
                     op.range,
                     &alloc::format!("VM_BIND UNMAP VA={:#x}+{:#x}", op.addr, op.range),
+                    journal,
                 );
                 Ok(())
             }

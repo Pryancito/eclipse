@@ -1630,6 +1630,17 @@ fn primary_main(config: kernel_hal::KernelConfig) {
                      mapeo de CPU (vkMapMemory falla en esa memoria)"
                 );
             }
+            // A VM_BIND whose op the RM refuses part-way puts back what its
+            // earlier ops (and the failed MAP's own replace) changed, ON by
+            // default, as nouveau's uvmm unwinds. `nvidia.vm_bind_unwind=off`
+            // leaves them applied, as before.
+            if kernel_hal::cmdline::is_off(&options.cmdline, "nvidia.vm_bind_unwind") {
+                kernel_hal::drivers::set_vm_bind_unwind_enabled(false);
+                klog_info!(
+                    "Eclipse: nvidia.vm_bind_unwind=off -- un VM_BIND que el RM rechaza a \
+                     medias deja aplicadas las ops anteriores"
+                );
+            }
             // GEM_NEW's 256 MiB single-object cap, ON by default only for
             // memory that must be one block (host memory, VRAM behind BAR1):
             // a VRAM-only object is the RM's scattered vidmem, bounded by the

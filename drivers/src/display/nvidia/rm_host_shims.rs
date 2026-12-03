@@ -1213,6 +1213,12 @@ pub(super) struct FakeRm {
     /// the object exists but the CPU cannot map it.
     pub map_cpu_elsewhere: bool,
     pub refuse_map: bool,
+    /// The next this many `vm_bind_map`s are refused as `refuse_map`
+    /// refuses them, and the ones after go through: a bind that fails
+    /// part-way and an unwind that can still map back.
+    pub fail_next_maps: u32,
+    /// With `fail_next_maps`: this many `vm_bind_map`s go through first.
+    pub maps_before_failing: u32,
     pub refuse_class: bool,
     /// The GPFIFO has no room: `submit_status = NV_ERR_BUSY_RETRY`.
     pub ring_full: bool,
@@ -1404,6 +1410,8 @@ const EMPTY_RM: FakeRm = FakeRm {
     fail_gem_alloc: false,
     map_cpu_elsewhere: false,
     refuse_map: false,
+    fail_next_maps: 0,
+    maps_before_failing: 0,
     refuse_class: false,
     ring_full: false,
     fence_stalls: false,
@@ -1465,6 +1473,19 @@ pub(super) fn reset_fake_rm() {
 }
 
 impl FakeRm {
+    /// Whether this `vm_bind_map` is one `fail_next_maps` refuses,
+    /// counting it off `maps_before_failing` or `fail_next_maps`.
+    fn next_map_fails(&mut self) -> bool {
+        if self.fail_next_maps == 0 {
+            return false;
+        }
+        if self.maps_before_failing > 0 {
+            self.maps_before_failing -= 1;
+            return false;
+        }
+        self.fail_next_maps -= 1;
+        true
+    }
     /// One line of RM narration for `call`, when the knob says so.
     fn narrate(&self, call: &str) {
         if self.narrates {
@@ -1889,7 +1910,7 @@ extern "C" fn eclipse_rm_vm_bind_map(
             h_dup: 0,
             actual_va: 0,
         }
-    } else if f.refuse_map || f.va_taken(ctx_idx, va, size) {
+    } else if f.refuse_map || f.next_map_fails() || f.va_taken(ctx_idx, va, size) {
         VmBind {
             virt_status: RM_VA_TAKEN,
             map_status: RM_VA_TAKEN,

@@ -542,6 +542,17 @@ pub fn set_gem_mappable_enabled(v: bool) {
 #[cfg(not(target_arch = "x86_64"))]
 pub fn set_gem_mappable_enabled(_v: bool) {}
 
+/// A `VM_BIND` whose op the RM refuses part-way puts back what its earlier
+/// ops changed (`nvidia.vm_bind_unwind`). Default ON;
+/// `nvidia.vm_bind_unwind=off` only turns it off. See
+/// `drivers/src/display/nvidia/vm_bind.rs`.
+#[cfg(target_arch = "x86_64")]
+pub fn set_vm_bind_unwind_enabled(v: bool) {
+    zcore_drivers::display::set_vm_bind_unwind_enabled(v);
+}
+#[cfg(not(target_arch = "x86_64"))]
+pub fn set_vm_bind_unwind_enabled(_v: bool) {}
+
 /// Holds `GEM_NEW`'s 256 MiB single-object cap to the placements that need
 /// one contiguous block (host memory, VRAM behind BAR1) and lets a VRAM-only
 /// object be as large as the card's limit (`nvidia.gem_vram_cap`). Default

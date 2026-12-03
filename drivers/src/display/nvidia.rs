@@ -208,8 +208,9 @@ pub(super) mod pushbuf;
 mod pushbuf_submit;
 /// `access_ok()` and `copy_from_user()` for the ioctl arms.
 mod user_copy;
-/// The `VM_BIND` ops, one at a time, and the mappings a range overlaps.
-mod vm_bind;
+/// The `VM_BIND` ops, one at a time, the mappings a range overlaps, and
+/// the undo log of a bind that fails part-way (`nvidia.vm_bind_unwind`).
+pub(super) mod vm_bind;
 use user_copy::{copy_user_slice, pushbuf_answer_back, read_arg, user_slice_ok};
 
 /// The GPU side of `/dev/nvidiactl` and `/dev/nvidia<N>` (hatch
@@ -10874,12 +10875,11 @@ impl NvidiaGpu {
                 // Ops are applied in order, one real RM call each. Every op
                 // passed `vm_bind_check_op` above, so what can still fail
                 // here is the RM itself (a VA it will not reserve, memory it
-                // has not got) -- and THAT is not unwound: if op[i] fails in
-                // the RM, op[0..i] stay applied and op[i+1..] never run,
-                // where Linux would roll the VA space back
-                // (`nouveau_uvmm_sm_*_prepare_unwind`). A replaced mapping
-                // cannot be put back once the RM has unmapped it, so the
-                // honest thing is to say so in the log.
+                // has not got). If op[i] fails, op[i+1..] never run, and
+                // op[0..i] -- with what op[i] itself took out before the RM
+                // refused it -- are walked back from the undo log, as Linux
+                // rolls the VA space back (`nouveau_uvmm_sm_*_prepare_unwind`).
+                // `nvidia.vm_bind_unwind=off` leaves them applied, as before.
                 //
                 // Sticky ctx-0 owner (F-M15): do not re-infer from live channels —
                 // a throwaway CHANNEL_FREE must not rebuild a client context for
@@ -10898,12 +10898,19 @@ impl NvidiaGpu {
                     );
                     return Err(nv::ENODEV);
                 }
+                let mut undo = vm_bind::unwind_enabled().then(Vec::new);
                 for (i, op) in ops.iter().enumerate() {
-                    if let Err(e) = self.vm_bind_op(device_instance, ctx_idx, owner_pid, op) {
-                        if req.op_count > 1 {
+                    if let Err(e) =
+                        self.vm_bind_op(device_instance, ctx_idx, owner_pid, op, undo.as_mut())
+                    {
+                        let whole = undo.take().is_some_and(|log| {
+                            self.vm_bind_unwind(device_instance, owner_pid, log)
+                        });
+                        if req.op_count > 1 || whole {
                             log::warn!(
-                                "[nouveau-uapi] VM_BIND: op[{}] of {} failed in the RM, stopping ({} earlier op(s) already applied, not unwound)",
-                                i, req.op_count, i
+                                "[nouveau-uapi] VM_BIND: op[{}] of {} failed in the RM, stopping ({} earlier op(s) {})",
+                                i, req.op_count, i,
+                                if whole { "put back" } else { "not all put back" }
                             );
                         }
                         return Err(e);

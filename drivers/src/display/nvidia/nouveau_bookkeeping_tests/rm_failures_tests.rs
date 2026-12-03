@@ -173,10 +173,13 @@ fn an_undefined_vm_bind_op_is_einval_and_a_map_the_rm_call_refuses_is_eio_and_le
 }
 
 /// Ops are applied in order and the first one the RM refuses stops the
-/// bind: the ops before it STAY applied (there is no unwind, as the
-/// comment in the loop says), the ops after it never run.
+/// bind: the ops after it never run, and the ops before it are PUT BACK
+/// from the undo log, as nouveau's uvmm unwinds ops 0..i
+/// (`nouveau_uvmm_sm_*_prepare_unwind`). Here op[0], an UNMAP, had taken
+/// the mapping at PUSH_VA; it is mapped again, whole. Before the unwind it
+/// stayed unmapped.
 #[test]
-fn a_bind_the_rm_refuses_part_way_keeps_the_ops_before_it_and_runs_none_after() {
+fn a_bind_the_rm_refuses_part_way_puts_the_ops_before_it_back() {
     let _g = LOCK.lock();
     let _live = LiveBytes::hold();
     let gpu = gpu_rm();
@@ -188,7 +191,8 @@ fn a_bind_the_rm_refuses_part_way_keeps_the_ops_before_it_and_runs_none_after() 
         .handle;
     const VA2: u64 = PUSH_VA + 0x10_0000;
     assert_eq!(vm_bind_ops(&gpu, A, &mut [map(h, PUSH_VA, 65536)]), Ok(0));
-    FAKE_RM.lock().refuse_map = true;
+    FAKE_RM.lock().fail_next_maps = 1;
+    let before = FAKE_RM.lock().calls.len();
     assert_eq!(
         vm_bind_ops(
             &gpu,
@@ -196,23 +200,134 @@ fn a_bind_the_rm_refuses_part_way_keeps_the_ops_before_it_and_runs_none_after() 
             &mut [
                 unmap(PUSH_VA, 65536),
                 map(h2, VA2, 65536),
-                map(h, PUSH_VA, 65536)
+                map(h, PUSH_VA + 0x20_0000, 65536)
             ]
         ),
         Err(nv::EIO)
     );
-    FAKE_RM.lock().refuse_map = false;
+    let calls = rm_calls_since(before);
+    assert_eq!(
+        calls.iter().filter(|c| **c == "vm_bind_map").count(),
+        2,
+        "op[1], refused, and the map back of what op[0] took; op[2] never ran: {calls:?}"
+    );
     let maps = gpu.nouveau_vm_mappings.lock();
     assert!(
-        maps.iter().all(|m| m.va != PUSH_VA),
-        "op[0], the unmap, stays applied: nothing is put back"
+        maps.iter()
+            .any(|m| m.va == PUSH_VA && m.size == 65536 && m.gem_handle == h),
+        "op[0], the unmap, is put back"
     );
     assert!(maps.iter().all(|m| m.va != VA2), "op[1] was refused");
+    assert_eq!(maps.len(), 1);
     drop(maps);
     assert_eq!(
         FAKE_RM.lock().maps.len(),
-        0,
-        "and op[2] never reached the RM"
+        1,
+        "the RM holds what the table does"
+    );
+    gpu.nouveau_release_process(A);
+    assert_eq!(FAKE_RM.lock().bad, 0);
+}
+
+/// A MAP over a live range takes the overlapped mapping out before it asks
+/// the RM ("last binder wins"); when the RM then refuses the new one, the
+/// old one is mapped back instead of leaving the range empty. A MAP over
+/// the middle of a mapping that the RM refuses gets the old mapping back
+/// whole, not its head and tail.
+#[test]
+fn a_map_over_a_live_range_that_the_rm_refuses_keeps_the_old_mapping() {
+    let _g = LOCK.lock();
+    let _live = LiveBytes::hold();
+    let gpu = gpu_rm();
+    let h = gem_new_rm(&gpu, 3 * 65536, nv::NOUVEAU_GEM_DOMAIN_GART, A)
+        .unwrap()
+        .handle;
+    let h2 = gem_new_rm(&gpu, 65536, nv::NOUVEAU_GEM_DOMAIN_GART, A)
+        .unwrap()
+        .handle;
+    assert_eq!(vm_bind_ops(&gpu, A, &mut [map(h, PUSH_VA, 65536)]), Ok(0));
+    FAKE_RM.lock().fail_next_maps = 1;
+    assert_eq!(
+        vm_bind_ops(&gpu, A, &mut [map(h2, PUSH_VA, 65536)]),
+        Err(nv::EIO)
+    );
+    {
+        let maps = gpu.nouveau_vm_mappings.lock();
+        assert_eq!(maps.len(), 1);
+        assert_eq!(
+            (maps[0].gem_handle, maps[0].va, maps[0].size),
+            (h, PUSH_VA, 65536)
+        );
+    }
+    // The middle of a three-page mapping: the split keeps head and tail,
+    // and the unwind takes them out again and maps the whole back.
+    const MID: u64 = PUSH_VA + 0x100_0000;
+    assert_eq!(vm_bind_ops(&gpu, A, &mut [map(h, MID, 3 * 65536)]), Ok(0));
+    // The split's two re-maps (head and tail) go through; the new mapping
+    // is refused.
+    {
+        let mut f = FAKE_RM.lock();
+        f.maps_before_failing = 2;
+        f.fail_next_maps = 1;
+    }
+    assert_eq!(
+        vm_bind_ops(&gpu, A, &mut [map(h2, MID + 65536, 65536)]),
+        Err(nv::EIO)
+    );
+    assert_eq!(FAKE_RM.lock().fail_next_maps, 0, "the refusal was used");
+    let maps = gpu.nouveau_vm_mappings.lock();
+    let mut at_mid: Vec<_> = maps
+        .iter()
+        .filter(|m| m.va >= MID)
+        .map(|m| (m.gem_handle, m.va, m.size, m.bo_offset))
+        .collect();
+    at_mid.sort();
+    assert_eq!(
+        at_mid,
+        [(h, MID, 3 * 65536, 0)],
+        "the whole mapping is back"
+    );
+    drop(maps);
+    assert_eq!(
+        FAKE_RM.lock().maps.len(),
+        2,
+        "the RM holds what the table does"
+    );
+    gpu.nouveau_release_process(A);
+    assert_eq!(FAKE_RM.lock().bad, 0);
+}
+
+/// `nvidia.vm_bind_unwind=off`: as before the undo log, op[0] stays
+/// applied, and a MAP the RM refuses after its replace leaves the range
+/// unmapped.
+#[test]
+fn without_the_unwind_a_bind_that_fails_part_way_leaves_its_earlier_ops() {
+    struct UnwindOn;
+    impl Drop for UnwindOn {
+        fn drop(&mut self) {
+            super::super::vm_bind::set_unwind_enabled(true);
+        }
+    }
+    let _g = LOCK.lock();
+    let _live = LiveBytes::hold();
+    let _on = UnwindOn;
+    super::super::vm_bind::set_unwind_enabled(false);
+    let gpu = gpu_rm();
+    let h = gem_new_rm(&gpu, 65536, nv::NOUVEAU_GEM_DOMAIN_GART, A)
+        .unwrap()
+        .handle;
+    let h2 = gem_new_rm(&gpu, 65536, nv::NOUVEAU_GEM_DOMAIN_GART, A)
+        .unwrap()
+        .handle;
+    assert_eq!(vm_bind_ops(&gpu, A, &mut [map(h, PUSH_VA, 65536)]), Ok(0));
+    FAKE_RM.lock().fail_next_maps = 1;
+    assert_eq!(
+        vm_bind_ops(&gpu, A, &mut [map(h2, PUSH_VA, 65536)]),
+        Err(nv::EIO)
+    );
+    assert!(
+        gpu.nouveau_vm_mappings.lock().is_empty(),
+        "the replaced mapping is lost, as before"
     );
     gpu.nouveau_release_process(A);
     assert_eq!(FAKE_RM.lock().bad, 0);
