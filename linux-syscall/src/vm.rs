@@ -587,14 +587,18 @@ impl Syscall<'_> {
             // (`EPERM`), and a shared mapping of it loses `VM_MAYWRITE`, so
             // `mprotect` cannot make it writable later (`EACCES`). Without
             // this a sealed buffer a receiver trusts could change under it.
-            let write_sealed = shared
-                && file_like
-                    .downcast_ref::<linux_object::fs::File>()
-                    .is_some_and(|f| !linux_object::fs::memfd_write_allowed(&f.inode()));
-            if write_sealed && want_write {
-                return Err(LxError::EPERM);
-            }
-            let ceiling = match write_sealed {
+            // An unsealed one that may be written is held as pending until
+            // this mapping is in, so `F_SEAL_WRITE` cannot slip in between.
+            let may_write = ceiling.contains(MMUFlags::WRITE);
+            let memfd_map = match file_like.downcast_ref::<linux_object::fs::File>() {
+                Some(f) if shared => Some(linux_object::fs::memfd_shared_map(
+                    &f.inode(),
+                    want_write,
+                    may_write,
+                )?),
+                _ => None,
+            };
+            let ceiling = match memfd_map.as_ref().is_some_and(|m| m.write_sealed) {
                 true => ceiling - MMUFlags::WRITE,
                 false => ceiling,
             };

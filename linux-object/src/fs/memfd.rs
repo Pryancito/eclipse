@@ -44,20 +44,21 @@ pub(super) const MEMFD_PRUNE_MIN: usize = 64;
 /// the registry lock and allocates nothing (`retain` works in place), which
 /// is the rule for that lock: see `new_memfd`.
 fn prune_dead_memfds(live: &mut Vec<MemfdEntry>) {
-    live.retain(|(_, w, _)| w.strong_count() > 0);
+    live.retain(|(_, w, ..)| w.strong_count() > 0);
     MEMFD_PRUNE_AT.store(
         (live.len() * 2).max(MEMFD_PRUNE_MIN),
         core::sync::atomic::Ordering::Relaxed,
     );
 }
 
-/// One live memfd: its creation sequence, a weak ref to its inode, and its
-/// seals.
+/// One live memfd: its creation sequence, a weak ref to its inode, its
+/// seals, and how many `mmap`s that may write it are under way (see
+/// [`memfd_shared_map`]).
 ///
 /// Seals belong to the file, not to a descriptor: `dup`, `fork` and an fd sent
 /// over `SCM_RIGHTS` must all observe the same set, which is why they live
 /// beside the inode here rather than in the `File`.
-type MemfdEntry = (usize, alloc::sync::Weak<dyn INode>, u32);
+type MemfdEntry = (usize, alloc::sync::Weak<dyn INode>, u32, u32);
 
 /// `fcntl(2)` file seals (`linux/fcntl.h`).
 pub const F_SEAL_SEAL: u32 = 0x0001;
@@ -88,7 +89,7 @@ pub fn memfd_seals(inode: &Arc<dyn INode>) -> Option<u32> {
     }
     let live = MEMFD_LIVE.lock();
     live.iter()
-        .find_map(|(_, w, seals)| w.upgrade().filter(|i| same_inode(i, inode)).map(|_| *seals))
+        .find_map(|(_, w, seals, _)| w.upgrade().filter(|i| same_inode(i, inode)).map(|_| *seals))
 }
 
 /// Whether `inode` can be a memfd at all: a regular file of [`MEMFD_FS`].
@@ -113,16 +114,49 @@ fn is_memfd_inode(inode: &Arc<dyn INode>) -> bool {
 /// Add seals to a memfd, with Linux's rules: unknown bits and non-memfds are
 /// `EINVAL`, and a file already carrying `F_SEAL_SEAL` refuses everything with
 /// `EPERM`.
+///
+/// `F_SEAL_WRITE` is also `EBUSY` while the file may be written through a
+/// mapping: `memfd_add_seals` (mm/memfd.c) calls `mapping_deny_writable()`,
+/// which fails while `i_mmap_writable` -- the count of `VM_SHARED |
+/// VM_MAYWRITE` mappings -- is above zero. Here every mapping of a memfd's
+/// page cache VMO is a shared one (`MAP_PRIVATE` maps a borrowing copy of
+/// its own), and a mapping whose ceiling holds `WRITE` is the
+/// `VM_MAYWRITE` one, so a `PROT_READ` view of a descriptor open for
+/// writing counts too: `mprotect` could make it writable later. An `mmap`
+/// that has checked the seals and not yet installed its mapping counts as
+/// well (the entry's pending count), or the seal could go on between the
+/// two and the mapping land after it. Without this a sender could keep a
+/// writable view and change the "sealed" buffer under a receiver that
+/// trusts the seal (journald, sd-bus, a browser's IPC).
+///
+/// Pages pinned for I/O (`memfd_wait_for_pins`, which waits a while for
+/// GUP pins to drop and then answers `EBUSY` too) are not looked at: a
+/// `Pmt` pin of the cache is not tracked per file.
+///
+/// `F_SEAL_FUTURE_WRITE` leaves existing mappings alone and is never busy.
+///
+/// Lock order: the registry, then `SHARED_FILE_VMOS` (`cache_vmo_of`), then
+/// the VMO's own lock; nothing takes them the other way round. The mapping
+/// list is copied out of the VMO under its lock, the one allocation made
+/// under the registry's; the OOM reports only `try_lock` the registry, so
+/// they skip it rather than wait on it.
 pub fn memfd_add_seals(inode: &Arc<dyn INode>, add: u32) -> LxResult {
     if add & !F_SEAL_ALL != 0 {
         return Err(LxError::EINVAL);
     }
     let mut live = MEMFD_LIVE.lock();
-    for (_, w, seals) in live.iter_mut() {
+    for (_, w, seals, pending) in live.iter_mut() {
         match w.upgrade() {
             Some(i) if same_inode(&i, inode) => {
                 if *seals & F_SEAL_SEAL != 0 {
                     return Err(LxError::EPERM);
+                }
+                if add & F_SEAL_WRITE != 0
+                    && *seals & F_SEAL_WRITE == 0
+                    && (*pending > 0
+                        || super::file::cache_vmo_of(&i).is_some_and(|v| v.has_writable_mapping()))
+                {
+                    return Err(LxError::EBUSY);
                 }
                 *seals |= add;
                 return Ok(());
@@ -131,6 +165,73 @@ pub fn memfd_add_seals(inode: &Arc<dyn INode>, add: u32) -> LxResult {
         }
     }
     Err(LxError::EINVAL)
+}
+
+/// An `mmap(MAP_SHARED)` of a memfd between its seal check and the moment
+/// its mapping is installed: see [`memfd_shared_map`].
+pub struct MemfdSharedMap {
+    /// Whether the file is sealed against writes: the mapping's ceiling
+    /// must then lose `WRITE`.
+    pub write_sealed: bool,
+    /// The registry sequence of the memfd whose pending count this holds up,
+    /// `None` when it holds up none.
+    pending_on: Option<usize>,
+}
+
+impl Drop for MemfdSharedMap {
+    fn drop(&mut self) {
+        let Some(seq) = self.pending_on else {
+            return;
+        };
+        let mut live = MEMFD_LIVE.lock();
+        if let Some((.., pending)) = live.iter_mut().find(|(s, ..)| *s == seq) {
+            *pending = pending.saturating_sub(1);
+        }
+    }
+}
+
+/// The seal side of `mmap(MAP_SHARED)` of `inode`, for a mapping whose
+/// ceiling would hold `WRITE` when `may_write` (`VM_MAYWRITE`) and that asks
+/// for it now when `want_write` (`VM_WRITE`).
+///
+/// `seal_check_write` (include/linux/mm.h, from `shmem_mmap`): a memfd
+/// sealed with `F_SEAL_WRITE` or `F_SEAL_FUTURE_WRITE` cannot be mapped
+/// shared and writable (`EPERM`), and a shared mapping of it loses
+/// `VM_MAYWRITE` (`write_sealed`), so `mprotect` cannot make it writable
+/// later (`EACCES`). Otherwise a mapping that may write counts as pending
+/// until the returned value is dropped -- which the caller does once its
+/// mapping is installed and visible to [`memfd_add_seals`] -- so a
+/// concurrent `F_SEAL_WRITE` is `EBUSY` instead of slipping in between.
+/// Linux gets the same from `mapping_map_writable()` in `mmap_region`,
+/// taken before the VMA is linked in. Not a memfd: nothing to do.
+pub fn memfd_shared_map(
+    inode: &Arc<dyn INode>,
+    want_write: bool,
+    may_write: bool,
+) -> LxResult<MemfdSharedMap> {
+    let mut map = MemfdSharedMap {
+        write_sealed: false,
+        pending_on: None,
+    };
+    if !is_memfd_inode(inode) {
+        return Ok(map);
+    }
+    let mut live = MEMFD_LIVE.lock();
+    let entry = live
+        .iter_mut()
+        .find(|(_, w, ..)| w.upgrade().is_some_and(|i| same_inode(&i, inode)));
+    if let Some((seq, _, seals, pending)) = entry {
+        if *seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+            if want_write {
+                return Err(LxError::EPERM);
+            }
+            map.write_sealed = true;
+        } else if may_write {
+            *pending += 1;
+            map.pending_on = Some(*seq);
+        }
+    }
+    Ok(map)
 }
 
 /// Whether a resize of `inode` to `new_len` is allowed by its seals.
@@ -192,7 +293,10 @@ pub fn memfd_counts() -> (usize, usize) {
     let Some(live) = MEMFD_LIVE.try_lock() else {
         return (created, 0);
     };
-    let count = live.iter().filter(|(_, w, _)| w.strong_count() > 0).count();
+    let count = live
+        .iter()
+        .filter(|(_, w, ..)| w.strong_count() > 0)
+        .count();
     (created, count)
 }
 
@@ -210,10 +314,10 @@ pub fn memfd_stats() -> (usize, usize, usize) {
         Some(guard) => guard,
         None => return (created, 0, 0),
     };
-    live.retain(|(_, w, _)| w.strong_count() > 0);
+    live.retain(|(_, w, ..)| w.strong_count() > 0);
     let mut bytes = 0usize;
     let count = live.len();
-    for (_, w, _) in live.iter() {
+    for (_, w, ..) in live.iter() {
         if let Some(inode) = w.upgrade() {
             if let Ok(m) = inode.metadata() {
                 bytes += m.size;
@@ -244,10 +348,12 @@ pub fn memfd_dump_live(max: usize) {
     };
     let (created, count) = (
         MEMFD_SEQ.load(core::sync::atomic::Ordering::Relaxed),
-        live.iter().filter(|(_, w, _)| w.strong_count() > 0).count(),
+        live.iter()
+            .filter(|(_, w, ..)| w.strong_count() > 0)
+            .count(),
     );
     warn!("[memfd] created={} live={}", created, count);
-    for (seq, w, _) in live.iter().rev().take(max) {
+    for (seq, w, ..) in live.iter().rev().take(max) {
         if let Some(inode) = w.upgrade() {
             let size = inode.metadata().map(|m| m.size).unwrap_or(0);
             // strong_count includes our temporary upgrade — report without it.
@@ -349,7 +455,7 @@ pub fn new_memfd(name: &str, flags: usize) -> LxResult<Arc<File>> {
         } else {
             F_SEAL_SEAL
         };
-        let mut elem = Some((seq, alloc::sync::Arc::downgrade(&inode), initial));
+        let mut elem = Some((seq, alloc::sync::Arc::downgrade(&inode), initial, 0));
         loop {
             let cap = {
                 let mut live = MEMFD_LIVE.lock();
