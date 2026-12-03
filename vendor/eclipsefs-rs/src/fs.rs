@@ -17,8 +17,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::compress::Compression;
-use crate::cow::EncryptionPolicy;
 use crate::cow::{CowFs, OpenCheck, SendStats};
+use crate::cow::{EncryptionPolicy, KeyStatus};
 use crate::device::BlockDevice;
 use crate::format::{FileKind, BLOCK_SIZE, MAGIC};
 use crate::v3::EclipseFsV3;
@@ -911,16 +911,47 @@ impl EclipseFS {
         self.cow()?.add_encryption_key(key)
     }
 
-    /// Forget a master key and every key derived from it
-    /// (`FS_IOC_REMOVE_ENCRYPTION_KEY`).
-    pub fn remove_encryption_key(&mut self, id: &[u8; 16]) -> Result<()> {
+    /// Remove a master key (`FS_IOC_REMOVE_ENCRYPTION_KEY`): the keys of the
+    /// files not open go with it, open ones keep theirs to their last
+    /// close. Whether any do (`FILES_BUSY`).
+    pub fn remove_encryption_key(&mut self, id: &[u8; 16]) -> Result<bool> {
         self.cow()?.remove_encryption_key(id)
     }
 
-    /// Whether master key `id` has been added
-    /// (`FS_IOC_GET_ENCRYPTION_KEY_STATUS`).
+    /// Whether master key `id` has been added.
     pub fn encryption_key_present(&mut self, id: &[u8; 16]) -> Result<bool> {
         Ok(self.cow()?.encryption_key_present(id))
+    }
+
+    /// Where master key `id` stands (`FS_IOC_GET_ENCRYPTION_KEY_STATUS`).
+    pub fn encryption_key_status(&mut self, id: &[u8; 16]) -> Result<KeyStatus> {
+        Ok(self.cow()?.encryption_key_status(id))
+    }
+
+    /// Let go of the keys of removed masters that closed files held;
+    /// whether a removed master is still in use. For whoever mounted, after
+    /// files close (see [`CowFs::release_closed_keys`]).
+    pub fn release_closed_keys(&mut self) -> bool {
+        match &mut self.driver {
+            Driver::V3(_) => false,
+            Driver::V4(fs) => fs.release_closed_keys(),
+        }
+    }
+
+    /// The handles of the inodes holding keys derived from master `id`.
+    pub fn encryption_key_users(&mut self, id: &[u8; 16]) -> Vec<u64> {
+        match &mut self.driver {
+            Driver::V3(_) => Vec::new(),
+            Driver::V4(fs) => fs.encryption_key_users(id),
+        }
+    }
+
+    /// The handles of the inodes still holding keys of removed masters.
+    pub fn removed_key_users(&mut self) -> Vec<u64> {
+        match &mut self.driver {
+            Driver::V3(_) => Vec::new(),
+            Driver::V4(fs) => fs.removed_key_users(),
+        }
     }
 
     /// Encrypt empty directory `dir` with `policy`, whose key must have

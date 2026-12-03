@@ -209,6 +209,14 @@ impl SiginfoFields {
         self.pad[8..8 + core::mem::size_of::<usize>()].copy_from_slice(&value.to_ne_bytes());
     }
 
+    /// `_sigpoll`: `si_band`, a `long`, and `si_fd` after it, what
+    /// `send_sigio_to_task` fills in for an `F_SETSIG` signal.
+    fn write_sigpoll(&mut self, band: isize, fd: i32) {
+        let long = core::mem::size_of::<isize>();
+        self.pad[..long].copy_from_slice(&band.to_ne_bytes());
+        self.pad[long..long + 4].copy_from_slice(&fd.to_ne_bytes());
+    }
+
     /// `_sigfault`: `si_addr`, the address the fault was at.
     fn write_fault(&mut self, addr: usize) {
         self.pad[..core::mem::size_of::<usize>()].copy_from_slice(&addr.to_ne_bytes());
@@ -362,6 +370,22 @@ impl SigInfo {
             ..Self::default()
         };
         info.field.write_rt(timerid, overrun as u32, value);
+        info
+    }
+
+    /// The `siginfo_t` of a signal an `O_ASYNC` file sends its owner in place
+    /// of `SIGIO` (`F_SETSIG`, `send_sigio_to_task` in `fs/fcntl.c`): one of
+    /// the `POLL_*` codes for what happened, the `poll` bits it stands for in
+    /// `si_band`, and the descriptor in `si_fd`. `si_errno` is 0 and there is
+    /// no sender, as in Linux.
+    pub fn sigpoll(signal: Signal, code: SignalCode, band: isize, fd: i32) -> Self {
+        let mut info = SigInfo {
+            signo: signal as i32,
+            errno: 0,
+            code,
+            ..Self::default()
+        };
+        info.field.write_sigpoll(band, fd);
         info
     }
 
@@ -523,6 +547,18 @@ impl SignalCode {
     pub const USER: SignalCode = SignalCode(0);
     /// from kernel
     pub const KERNEL: SignalCode = SignalCode(128);
+    /// `SIGIO`/`SIGPOLL`, or an `F_SETSIG` signal: data to read.
+    pub const POLL_IN: SignalCode = SignalCode(1);
+    /// ... room to write.
+    pub const POLL_OUT: SignalCode = SignalCode(2);
+    /// ... an input message.
+    pub const POLL_MSG: SignalCode = SignalCode(3);
+    /// ... an I/O error.
+    pub const POLL_ERR: SignalCode = SignalCode(4);
+    /// ... high-priority input.
+    pub const POLL_PRI: SignalCode = SignalCode(5);
+    /// ... the device was disconnected.
+    pub const POLL_HUP: SignalCode = SignalCode(6);
     /// `SIGCHLD`: child called `_exit`
     pub const CLD_EXITED: SignalCode = SignalCode(1);
     /// `SIGCHLD`: child killed by a signal.

@@ -85,6 +85,9 @@ const VEOL2: usize = 16;
 struct TtyState {
     termios: Mutex<Termios>,
     fg_pgrp: AtomicI32,
+    /// The session this VT is the controlling terminal of, 0 for none. See
+    /// [`super::ctty`].
+    session: super::ctty::Owner,
     /// VT switch signalling mode (`VT_GETMODE` / `VT_SETMODE`).
     vt_mode: Mutex<VtMode>,
     /// Keyboard translation mode (`KDGKBMODE` / `KDSKBMODE`). When an X server
@@ -118,6 +121,7 @@ lazy_static! {
         .map(|_| TtyState {
             termios: Mutex::new(Termios::default_tty()),
             fg_pgrp: AtomicI32::new(0),
+            session: super::ctty::Owner::new(),
             vt_mode: Mutex::new(VtMode::auto()),
             kbd_mode: AtomicI32::new(K_XLATE),
             kbd_leds: AtomicU8::new(0),
@@ -156,6 +160,11 @@ pub(super) fn caller_process() -> Option<Arc<zircon_object::task::Process>> {
 
 fn tty_fg_pgrp(vt: usize) -> &'static AtomicI32 {
     &TTY_STATES[vt_clamp(vt)].fg_pgrp
+}
+
+/// See [`TtyState::session`].
+pub(super) fn vt_session(vt: usize) -> &'static super::ctty::Owner {
+    &TTY_STATES[vt_clamp(vt)].session
 }
 
 fn tty_vt_mode(vt: usize) -> &'static Mutex<VtMode> {
@@ -446,7 +455,7 @@ fn cc_match(cc: &[u8; 19], idx: usize, c: u8) -> bool {
 /// Shared TTY/console ioctl handling for every VT-backed device node
 /// (`/dev/tty`, `/dev/tty[0-9]`, `/dev/console`, stdin and stdout). `vt` is the
 /// virtual terminal the file refers to.
-fn tty_ioctl(vt: usize, cmd: u32, data: usize) -> Result<usize> {
+pub(super) fn tty_ioctl(vt: usize, cmd: u32, data: usize) -> Result<usize> {
     match cmd as usize {
         TIOCGWINSZ => {
             user_copy(UserOutPtr::<ConsoleWinSize>::from(data).write(console::console_win_size()))?;
@@ -1963,6 +1972,48 @@ impl Stdin {
         }
     }
 
+    /// The terminal's publication counter for `events` (see
+    /// `FileLike::readiness_seq`), for the edge an `O_ASYNC` owner is
+    /// signalled on (`crate::fs::sigio_edge`). Not offered to `epoll`, whose
+    /// `EPOLLET` on a terminal stays level-reported as it was.
+    ///
+    /// `flush_ready_flag` first, for the reason
+    /// [`Stdin::subscribe_readiness`] gives: a byte `push` could only leave
+    /// in `data_ready` has not moved the counter yet.
+    pub fn readiness_seq(&self, events: crate::fs::PollEvents) -> u64 {
+        self.flush_ready_flag();
+        let mask = crate::fs::poll_events_to_bus_mask(events);
+        self.eventbus.lock().seq_for(mask)
+    }
+
+    /// Park `waker` for the next byte published on this terminal, or fire at
+    /// once if one was since `seen` (see `FileLike::subscribe_edge`). The
+    /// unsubscribe goes back through `vt_stdin`, as
+    /// [`Stdin::subscribe_readiness`]'s does.
+    pub fn subscribe_edge(
+        &self,
+        events: crate::fs::PollEvents,
+        waker: &core::task::Waker,
+        seen: u64,
+    ) -> crate::sync::ReadinessSub {
+        self.flush_ready_flag();
+        let mask = crate::fs::poll_events_to_bus_mask(events);
+        let id = self.eventbus.lock().subscribe_edge(mask, waker, seen);
+        match id {
+            Some(id) => {
+                let vt = self.vt;
+                crate::sync::ReadinessSub::try_new(move || {
+                    vt_stdin(vt).eventbus.lock().unsubscribe(id);
+                })
+                .unwrap_or_else(|| {
+                    vt_stdin(vt).eventbus.lock().unsubscribe(id);
+                    crate::sync::ReadinessSub::noop()
+                })
+            }
+            None => crate::sync::ReadinessSub::noop(),
+        }
+    }
+
     /// pop a byte from the Stdin buffer
     pub fn pop(&self) -> u8 {
         self.flush_ready_flag();
@@ -2146,6 +2197,13 @@ fn tty_handle_outgoing(vt: usize, data: &[u8]) {
 pub struct Stdout {
     /// Index of the virtual terminal this stdout belongs to.
     vt: usize,
+}
+
+impl Stdout {
+    /// Index of the virtual terminal this stdout belongs to.
+    pub fn vt(&self) -> usize {
+        self.vt
+    }
 }
 
 impl INode for Stdin {
@@ -2505,12 +2563,27 @@ impl INode for CurrentVtTty {
     }
 }
 
+lazy_static! {
+    /// The one control node: [`is_current_vt_tty`] knows it by address.
+    static ref CURRENT_VT_TTY: Arc<CurrentVtTty> = Arc::new(CurrentVtTty {
+        inner: STDINS[0].clone(),
+    });
+}
+
 /// The `/dev/tty0` and `/dev/console` control node: I/O backed by the first VT's
 /// stdin, but VT-management ioctls follow the active VT (see [`CurrentVtTty`]).
 pub fn current_vt_tty() -> Arc<dyn INode> {
-    Arc::new(CurrentVtTty {
-        inner: STDINS[0].clone(),
-    })
+    CURRENT_VT_TTY.clone()
+}
+
+/// Whether `inode` is the [`current_vt_tty`] node. Asked by address because
+/// the node's `as_any_ref` answers as its inner `Stdin` (VT 0), so no
+/// downcast can tell `/dev/console` from `/dev/tty1`.
+pub fn is_current_vt_tty(inode: &dyn INode) -> bool {
+    core::ptr::eq(
+        inode as *const dyn INode as *const u8,
+        Arc::as_ptr(&*CURRENT_VT_TTY) as *const u8,
+    )
 }
 
 impl INode for Stdout {

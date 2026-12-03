@@ -363,6 +363,8 @@ fn a_new_pair_is_locked_until_unlockpt() {
 /// `EPERM`. The terminal took any number and signalled it at the next Ctrl-C.
 #[test]
 fn the_foreground_group_is_one_of_the_caller_s_session() {
+    // The TIOCSCTTY below counts on `tty.ctty` being on.
+    let _strict = crate::file::ctty::tests::strict_held();
     const TIOCSPGRP: usize = 0x5410;
     let proc = a_process(45_674, "pts_fg");
     let other = a_process(45_675, "pts_fg_other");
@@ -371,6 +373,10 @@ fn the_foreground_group_is_one_of_the_caller_s_session() {
         Box::pin(async move {
             let (_master, name) = a_pair(sys).await;
             let slave = open(sys, &name).unwrap();
+            // Opened `O_NOCTTY`: it has to be made the caller's terminal
+            // first, or every answer below is `ENOTTY` (`tiocspgrp`).
+            const TIOCSCTTY: usize = 0x540E;
+            sys.sys_ioctl(slave, TIOCSCTTY, 0, 0, 0).await.unwrap();
             let mut answers = Vec::new();
             for pgid in [-1i32, 987_654, 45_675, 45_674] {
                 answers.push(

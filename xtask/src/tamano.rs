@@ -91,7 +91,12 @@ const PASADOS: &[(&str, usize)] = &[
     // 13500: BAJADO el 28-oct-2026 por la limpieza del codigo muerto (los
     // pasos gpustep2-4 y 11-13, la rama quiet del arranque del GSP), que lo
     // dejo en 13472.
-    ("drivers/src/display/nvidia.rs", 13500),
+    //
+    // 13000: BAJADO el 3-dic-2026: los helpers de `VM_BIND` (las
+    // comprobaciones de cada op, la op misma y el reparto de los mapeos que
+    // pisa un rango) salieron a `nvidia/vm_bind.rs` tal cual, y quedo en
+    // 12866.
+    ("drivers/src/display/nvidia.rs", 13000),
     (
         "drivers/src/display/nvidia/nouveau_bookkeeping_tests.rs",
         9500,

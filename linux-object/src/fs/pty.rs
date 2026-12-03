@@ -144,6 +144,9 @@ pub struct Pty {
     slave_bus: Arc<Mutex<EventBus>>,
     /// Foreground process group of the terminal (for signal delivery).
     fg_pgrp: AtomicI32,
+    /// The session this pty is the controlling terminal of (`tty->ctrl.session`),
+    /// 0 for none. See [`super::ctty`].
+    session: super::ctty::Owner,
     /// Double-Ctrl-C arm: first VINTR for a pgrp stores it here; a second
     /// VINTR for the same pgrp escalates to SIGKILL (see
     /// [`crate::process::interrupt_or_force_pgrp`]).
@@ -172,6 +175,30 @@ pub struct Pty {
 }
 
 impl Pty {
+    /// The pty number, the `N` of `/dev/pts/N`.
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// The session this pty is the controlling terminal of; for [`super::ctty`].
+    pub(super) fn session_cell(&self) -> &super::ctty::Owner {
+        &self.session
+    }
+
+    /// The foreground process group, 0 for none.
+    pub fn fg_pgrp(&self) -> i32 {
+        self.fg_pgrp.load(Ordering::Relaxed)
+    }
+
+    /// Make `pgid` the foreground group, and disarm a pending second Ctrl-C
+    /// if the group changed, as `TIOCSPGRP` does.
+    pub fn set_fg_pgrp(&self, pgid: i32) {
+        let old = self.fg_pgrp.swap(pgid, Ordering::Relaxed);
+        if old != pgid {
+            crate::process::clear_interrupt_arm(&self.ctrl_c_armed_pgid);
+        }
+    }
+
     fn wake_master(&self) {
         self.master_bus.lock().set(Event::READABLE);
     }
@@ -982,7 +1009,10 @@ impl Pty {
                     // ctty IMPLICITLY (setsid + first slave open, Linux
                     // `tty_open` semantics) without ever issuing TIOCSCTTY, so
                     // the explicit seeding in the syscall layer never fires —
-                    // unlike foot/alacritty, whose login_tty() does.
+                    // unlike foot/alacritty, whose login_tty() does. Since the
+                    // controlling terminal is recorded (`ctty::on_open`), that
+                    // implicit acquisition seeds the group too, so this only
+                    // still matters with `tty.ctty=0` or after a hangup.
                     use zircon_object::object::KernelObject;
                     if let Some(arc) = kernel_hal::thread::get_current_thread() {
                         if let Ok(thread) = arc.downcast::<zircon_object::task::Thread>() {
@@ -1266,6 +1296,7 @@ pub fn alloc_ptmx(uid: u32) -> Arc<dyn INode> {
         master_bus: Arc::new(Mutex::new(EventBus::default())),
         slave_bus: Arc::new(Mutex::new(EventBus::default())),
         fg_pgrp: AtomicI32::new(0),
+        session: super::ctty::Owner::new(),
         ctrl_c_armed_pgid: AtomicI32::new(0),
         slave_open: AtomicI32::new(0),
         slave_ever_open: AtomicBool::new(false),
@@ -1342,6 +1373,11 @@ impl PtyMaster {
         open_pts(self.pty.id)
     }
 
+    /// The pair this is the master of.
+    pub fn pair(&self) -> &Arc<Pty> {
+        &self.pty
+    }
+
     /// Park `waker` on the master-side event bus (see
     /// `FileLike::subscribe_readiness`; reached through `File`'s inode
     /// downcast). Safe to gate a long poll backstop on: every
@@ -1354,6 +1390,14 @@ impl PtyMaster {
     ) -> crate::sync::ReadinessSub {
         let mask = crate::fs::poll_events_to_bus_mask(events);
         crate::sync::subscribe_readiness_on(&self.pty.master_bus, mask, waker)
+    }
+
+    /// The master side's bus, for the edge an `O_ASYNC` owner is signalled
+    /// on (`crate::fs::sigio_edge`): every byte the slave writes sets
+    /// `READABLE` on it, which moves its counter even when the master was
+    /// readable already.
+    pub(crate) fn bus(&self) -> &Arc<Mutex<EventBus>> {
+        &self.pty.master_bus
     }
 }
 
@@ -1373,29 +1417,36 @@ impl PtySlave {
         crate::sync::subscribe_readiness_on(&self.pty.slave_bus, mask, waker)
     }
 
+    /// Slave-side counterpart of [`PtyMaster::bus`].
+    pub(crate) fn bus(&self) -> &Arc<Mutex<EventBus>> {
+        &self.pty.slave_bus
+    }
+
     /// Set the terminal's foreground process group. Used by the syscall layer's
     /// `TIOCSCTTY` handling: adopting a controlling terminal sets its foreground
     /// group to the caller's pgrp (Linux `tty_jobctrl.c` semantics), which the
     /// inode-level ioctl cannot do itself — it has no process context.
     pub fn set_fg_pgrp(&self, pgid: i32) {
-        let old = self.pty.fg_pgrp.swap(pgid, Ordering::Relaxed);
-        if old != pgid {
-            crate::process::clear_interrupt_arm(&self.pty.ctrl_c_armed_pgid);
-        }
+        self.pty.set_fg_pgrp(pgid)
+    }
+
+    /// The pair this is the slave of.
+    pub fn pair(&self) -> &Arc<Pty> {
+        &self.pty
     }
 }
 
 impl Drop for PtyMaster {
     fn drop(&mut self) {
         self.pty.master_closed.store(true, Ordering::Relaxed);
-        // Hang up the session and wake any slave reader so it observes EOF.
-        // SIGHUP goes to the foreground process GROUP: the shell's current
-        // foreground job (a running `top`) must be hung up along with it, not
-        // survive as an orphan writing into a dead pty.
-        let pgrp = self.pty.fg_pgrp.load(Ordering::Relaxed);
-        if pgrp > 0 {
-            let _ = crate::process::send_signal_to_pgrp(pgrp as usize, Signal::SIGHUP);
-        }
+        // Hang up the session (`pty_close` -> `tty_vhangup` of the slave) and
+        // wake any slave reader so it observes EOF. SIGHUP goes to the
+        // foreground process GROUP: the shell's current foreground job (a
+        // running `top`) must be hung up along with it, not survive as an
+        // orphan writing into a dead pty. The session leader is hung up too
+        // when the pty is somebody's controlling terminal; see
+        // `ctty::hangup`.
+        super::ctty::hangup(&self.pty);
         self.pty.wake_slave();
         PTYS.lock().remove(&self.pty.id);
     }
@@ -1950,6 +2001,7 @@ mod tests {
             master_bus: Arc::new(Mutex::new(EventBus::default())),
             slave_bus: Arc::new(Mutex::new(EventBus::default())),
             fg_pgrp: AtomicI32::new(0),
+            session: crate::fs::ctty::Owner::new(),
             ctrl_c_armed_pgid: AtomicI32::new(0),
             slave_open: AtomicI32::new(1),
             slave_ever_open: AtomicBool::new(true),

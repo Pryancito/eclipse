@@ -336,8 +336,17 @@ fn spawn(
     // succeeded — so a process that fails to load never leaves the VT pointing
     // at a pid that never started. Skipped for a non-interactive init that
     // shares vt 0 with the primary shell (see `foreground` above).
+    //
+    // And the VT is its CONTROLLING terminal, as a getty's `setsid` + open
+    // makes the console a login shell's on Linux: the process leads a
+    // session of its own (its sid is unset, which resolves to its pid), and
+    // `/dev/tty`, `tcsetpgrp` and `tcgetsid` ask that record
+    // (`linux_object::fs::ctty`). A shell without it would have no `/dev/tty`
+    // (ENXIO) and every job-control ioctl would be ENOTTY. INIT is not given
+    // one, as PID 1 has none on Linux.
     if foreground {
         linux_object::fs::stdio::set_vt_foreground_pgrp(vt, pid as i32);
+        linux_object::fs::ctty::attach_console(&proc, vt);
     }
 
     // Entry register convention differs by ABI. FreeBSD/amd64 passes a pointer

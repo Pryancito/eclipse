@@ -1329,6 +1329,18 @@ fn primary_main(config: kernel_hal::KernelConfig) {
                      dibujado (puede aparecer tearing)"
                 );
             }
+            // The binary model of `drm_syncobj.c`, ON by default: a binary
+            // wait on a timeline waits for its newest submitted point (not
+            // for point 1), QUERY reads 0 off a binary syncobj, and
+            // TIMELINE_WAIT above 0 on one is EINVAL. `drm.syncobj_binary=off`
+            // gives back the old answers.
+            if kernel_hal::cmdline::is_off(&options.cmdline, "drm.syncobj_binary") {
+                kernel_hal::drivers::scheme::syncobj::set_binary_shape_enabled(false);
+                klog_info!(
+                    "Eclipse: drm.syncobj_binary=off -- un syncobj binario vuelve a ser el \
+                     punto 1 del contador (QUERY lee 1, una espera binaria pasa en el 1)"
+                );
+            }
             // GEM handles per open file, ON by default: a GEM_CLOSE closes a
             // reference of the file it comes on (EINVAL for one that file does
             // not hold, as Linux answers), and a closed file's handles are
@@ -1618,6 +1630,17 @@ fn primary_main(config: kernel_hal::KernelConfig) {
                      mapeo de CPU (vkMapMemory falla en esa memoria)"
                 );
             }
+            // A VM_BIND whose op the RM refuses part-way puts back what its
+            // earlier ops (and the failed MAP's own replace) changed, ON by
+            // default, as nouveau's uvmm unwinds. `nvidia.vm_bind_unwind=off`
+            // leaves them applied, as before.
+            if kernel_hal::cmdline::is_off(&options.cmdline, "nvidia.vm_bind_unwind") {
+                kernel_hal::drivers::set_vm_bind_unwind_enabled(false);
+                klog_info!(
+                    "Eclipse: nvidia.vm_bind_unwind=off -- un VM_BIND que el RM rechaza a \
+                     medias deja aplicadas las ops anteriores"
+                );
+            }
             // GEM_NEW's 256 MiB single-object cap, ON by default only for
             // memory that must be one block (host memory, VRAM behind BAR1):
             // a VRAM-only object is the RM's scattered vidmem, bounded by the
@@ -1789,6 +1812,21 @@ fn primary_main(config: kernel_hal::KernelConfig) {
 
             kernel_hal::console::early_progress_bar(95);
 
+            // The controlling terminal, enforced as Linux enforces it, ON by
+            // default: `/dev/tty` is the caller's terminal (ENXIO with none),
+            // TIOCSCTTY/TIOCNOTTY/TIOCGSID/TIOCSPGRP answer EPERM/ENOTTY where
+            // Linux does, and a session leader's exit or a closed terminal
+            // window hangs the session up. `tty.ctty=0` puts back the old
+            // answers (every one of those ioctls Ok, /dev/tty guessed from fds
+            // 0-2) in case a terminal loses its job control on real hardware.
+            // Set before the shells below are started.
+            if kernel_hal::cmdline::is_off(&options.cmdline, "tty.ctty") {
+                linux_object::fs::ctty::set_strict(false);
+                klog_info!(
+                    "Eclipse: tty.ctty=0 -- el terminal de control no se impone (ioctls y \
+                     /dev/tty como antes)"
+                );
+            }
             // Whose exit takes the system down: INIT (PID 1) if present, else
             // the primary terminal's shell.
             let lifetime_proc = if !shell_args.is_empty() {

@@ -312,6 +312,7 @@ impl DrmDev {
         if !zcore_drivers::display::nouveau_uapi_enabled() {
             return Ok(());
         }
+        wait_snapshot::forget();
         // A request the sync arm will refuse, or answer without waiting, is
         // not slept on. `data` is the caller's own pointer here, so the struct
         // is checked before it is read (`read_syncobj_wait` does not).
@@ -337,10 +338,19 @@ impl DrmDev {
         // good), and a signal landing meanwhile turned it into a success.
         if flags & (DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE)
             == 0
-            && zcore_drivers::scheme::syncobj::without_fence(&handles, points.as_deref()).is_some()
+            && (zcore_drivers::scheme::syncobj::without_fence(&handles, points.as_deref())
+                .is_some()
+                || points.as_deref().is_some_and(|p| {
+                    zcore_drivers::scheme::syncobj::chain_refuses(&handles, p).is_some()
+                }))
         {
             return Ok(());
         }
+        // Point 0 on a timeline is its newest submitted point, taken now and
+        // kept for the arm too (`wait_snapshot`), as Linux takes the fence once.
+        let targets = zcore_drivers::scheme::syncobj::wait_targets(&handles, points.as_deref());
+        wait_snapshot::keep(&handles, points.as_deref(), targets.clone());
+        let points = Some(targets);
         let deadline_us = (timeout_nsec.max(0) as u64) / 1000;
         let wait_all = flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL != 0;
         let available_only = flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE != 0;
@@ -3585,11 +3595,9 @@ impl DrmDev {
                 ucheck_n::<u64>(req.points as usize, req.count_handles as usize)?;
                 let mut first_pt = 0u64;
                 for (i, handle) in handles.into_iter().enumerate() {
-                    let looked_up = if last_submitted {
-                        zcore_drivers::scheme::syncobj::query_submitted(handle)
-                    } else {
-                        zcore_drivers::scheme::syncobj::query(handle)
-                    };
+                    // 0 off a slot that holds no chain, as Linux answers.
+                    let looked_up =
+                        zcore_drivers::scheme::syncobj::query_point(handle, last_submitted);
                     let Some(point) = looked_up else {
                         return Err(FsError::EntryNotFound);
                     };
@@ -3661,8 +3669,15 @@ impl DrmDev {
                         | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE)
                     == 0
                 {
+                    // And a point above 0 on a binary syncobj: EINVAL from
+                    // `dma_fence_chain_find_seqno`, signaled or not.
                     if let Some(i) =
                         zcore_drivers::scheme::syncobj::without_fence(&handles, points.as_deref())
+                            .or_else(|| {
+                                points.as_deref().and_then(|p| {
+                                    zcore_drivers::scheme::syncobj::chain_refuses(&handles, p)
+                                })
+                            })
                     {
                         syncobj_wait_klog(
                             timeline,
@@ -3692,6 +3707,8 @@ impl DrmDev {
                 } else {
                     zcore_drivers::scheme::syncobj::wait
                 };
+                // The targets the sleeper waited for, not a newer chain head.
+                let points = wait_snapshot::take(&handles, points.as_deref()).or(points);
                 match wait_fn(&handles, points.as_deref(), wait_all, deadline_us) {
                     zcore_drivers::scheme::syncobj::WaitOutcome::Signaled {
                         first_signaled_index,
@@ -3981,6 +3998,8 @@ use pre_wait_account::PreWaitAccount;
 mod console_bringup_wait;
 /// The sleep ahead of an `EXEC`'s CPU waits; own file for the size ceiling.
 mod exec_wait_sleep;
+/// The sleeper's wait targets, handed to the arm.
+mod wait_snapshot;
 /// The sleep behind a blocking `WAIT_VBLANK`; own file for the size ceiling.
 mod wait_vblank_sleep;
 use legacy_disable_trace::{

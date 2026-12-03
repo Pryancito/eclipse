@@ -580,6 +580,36 @@ impl Syscall<'_> {
         self.openat(dir_fd, path, flags, mode, None)
     }
 
+    /// What an open of `/dev/tty`, by any name, opens: the caller's
+    /// controlling terminal, and `ENXIO` with none (`tty_open_current_tty`):
+    /// sudo, ssh and pinentry take that answer as "ask some other way"
+    /// instead of prompting on a VT nobody is looking at.
+    ///
+    /// With `tty.ctty=0` the record is not trusted and the guess from before
+    /// comes back. A process RUNNING ON A PTY (the shell inside
+    /// foot/alacritty) must get its own pts back, not the VT: busybox ash
+    /// opens /dev/tty for job control, and handing it the VT read and wrote
+    /// ANOTHER terminal's foreground pgrp (the first pty shell's tcsetpgrp()
+    /// stamped its pid into the VT's fg_pgrp, and every later pty shell spun
+    /// in killpg(0, SIGTTIN) without a prompt). So stdin/stdout/stderr on a
+    /// pts means that pty; anything else is the caller's own VT, never the
+    /// active one (a background-VT shell's `tcgetpgrp` would never match its
+    /// own group, and busybox spun on `SIGTTIN` on every spare VT).
+    fn dev_tty_inode(&self) -> LxResult<Arc<dyn INode>> {
+        let proc = self.linux_process();
+        if linux_object::fs::ctty::strict() {
+            return linux_object::fs::ctty::controlling_inode(proc);
+        }
+        let pts = (0i32..3).find_map(|n| {
+            let f = proc.get_file_like(FileDesc::from(n)).ok()?;
+            let file = f.downcast_ref::<File>()?;
+            let inode = file.inode();
+            let slave = inode.as_any_ref().downcast_ref::<pty::PtySlave>()?;
+            pty::reopen_pts(slave.pty_id())
+        });
+        Ok(pts.unwrap_or_else(|| linux_object::fs::stdio::vt_stdin(proc.vt())))
+    }
+
     /// [`sys_openat`](Self::sys_openat), which hands a FIFO end that has to
     /// wait for the other side to `waits`, when there is one, instead of
     /// opening it.
@@ -627,40 +657,11 @@ impl Syscall<'_> {
                 let fd = proc.add_file(file)?;
                 return Ok(fd.into());
             }
-            // `/dev/tty` is the *controlling terminal* of the calling process, which
-            // for our per-VT shells is that process's own virtual terminal. Resolve
-            // it per-caller instead of through a single shared node: otherwise a
-            // background-VT shell's job-control query — `tcgetpgrp("/dev/tty")` —
-            // returns the *active* VT's foreground pgrp, never equals its own pgrp,
-            // and busybox spins forever on `killpg(0, SIGTTIN)` (a CPU-burning busy
-            // loop on every spare VT — the dominant idle heat once the signal
-            // self-deadlock is fixed).
+            // `/dev/tty` by its own name: the caller's terminal, without a
+            // walk ([`Self::dev_tty_inode`]). Any other name of the node
+            // comes to the same answer after the walk, below.
             if open_file && path == "/dev/tty" {
-                // A process RUNNING ON A PTY (the shell inside foot/alacritty) must
-                // get its own pts back, not the VT. busybox ash opens /dev/tty for
-                // job control, and handing it the VT reads/writes ANOTHER
-                // terminal's foreground pgrp: the first pty shell's tcsetpgrp()
-                // stamped its pid into the VT's global fg_pgrp, and every LATER pty
-                // shell then saw that stale pid from tcgetpgrp(), never matched its
-                // own pgrp, and spun forever in killpg(0, SIGTTIN) without printing
-                // a prompt — foot worked exactly once per boot, then never again.
-                // There is no session/ctty tracking to consult (setsid is a stub),
-                // so use the fds: stdin/stdout/stderr on a pts means the caller's
-                // controlling terminal is that pty.
-                let pts = (0i32..3).find_map(|n| {
-                    let f = proc.get_file_like(FileDesc::from(n)).ok()?;
-                    let file = f.downcast_ref::<File>()?;
-                    let inode = file.inode();
-                    let slave = inode.as_any_ref().downcast_ref::<pty::PtySlave>()?;
-                    pty::reopen_pts(slave.pty_id())
-                });
-                if let Some(inode) = pts {
-                    let file = File::new(inode, flags, String::from("/dev/tty"));
-                    let fd = proc.add_file(file)?;
-                    return Ok(fd.into());
-                }
-                let inode = linux_object::fs::stdio::vt_stdin(proc.vt());
-                let file = File::new(inode, flags, String::from("/dev/tty"));
+                let file = File::new(self.dev_tty_inode()?, flags, String::from("/dev/tty"));
                 let fd = proc.add_file(file)?;
                 return Ok(fd.into());
             }
@@ -910,8 +911,13 @@ impl Syscall<'_> {
             }
             // `f_op->open` is not called for an `O_PATH` descriptor, so the
             // cloning and single-client devices are not claimed by one.
+            // `/dev/tty` reached by any name is the caller's terminal
+            // (`tty_open_current_tty`), never a terminal it takes.
+            let dev_tty = !flags.is_path() && linux_object::fs::ctty::is_dev_tty(&*inode);
             let inode = if flags.is_path() {
                 inode
+            } else if dev_tty {
+                self.dev_tty_inode()?
             } else if let Some(served) = inode.downcast_ref::<linux_object::fs::devfs::ServedNode>()
             {
                 // A node a process serves: every open is the server's to
@@ -930,13 +936,20 @@ impl Syscall<'_> {
             } else {
                 opened
             };
-            let file = File::new(inode, flags, abs_path);
+            let file = File::new(inode, flags, abs_path.clone());
             // A served file being removed while this opened it: the open
             // waited for the removal (`served::holds`), and comes after it.
             if linux_object::fs::served::removed(&*file.inode()) {
                 return Err(LxError::ENOENT);
             }
-            let fd = proc.add_file(file)?;
+            let fd = proc.add_file(file.clone())?;
+            // A session leader with no terminal takes the first one it opens
+            // (`tty_open_proc_set_tty`); `O_NOCTTY` and `O_PATH` take none.
+            // Once the descriptor is in: an open that fails (`EMFILE`) must
+            // not have taken a terminal.
+            if !flags.is_path() && !dev_tty {
+                linux_object::fs::ctty::on_open(self.zircon_process(), &*file, flags, &abs_path);
+            }
             Ok(fd.into())
         })();
 

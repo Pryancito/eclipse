@@ -165,6 +165,32 @@ fn everything_the_layout_does_not_name_is_zero() {
 }
 
 #[test]
+fn an_f_setsig_signal_carries_its_band_and_its_fd_where_i386_reads_them() {
+    // `_sigpoll`: `long si_band; int si_fd;`. The `long` is four bytes to a
+    // 32-bit program, so `si_fd` comes four bytes earlier there than it does
+    // natively (8 after the band), and copying the two as `int`s would hand
+    // it the high half of the band as its descriptor.
+    let info = SigInfo::sigpoll(Signal::SIGRT40, SignalCode::POLL_IN, 0x41, 7);
+    assert_eq!(siginfo_layout(info.signo, info.code), SiginfoLayout::Poll);
+    let native = info.as_bytes();
+    assert_eq!(word(native, 16), 0x41, "si_band natively");
+    assert_eq!(word(native, 24), 7, "si_fd natively, after an 8-byte long");
+    let b = info.to_i386_bytes();
+    assert_eq!(header(&b), (Signal::SIGRT40 as i32, 0, 1));
+    assert_eq!((word(&b, 12), word(&b, 16)), (0x41, 7));
+    // Plain `SIGIO` with a `POLL_*` code has the same layout; a `SIGIO` sent
+    // by `kill` keeps `_kill`.
+    assert_eq!(
+        siginfo_layout(Signal::SIGIO as i32, SignalCode::POLL_OUT),
+        SiginfoLayout::Poll
+    );
+    assert_eq!(
+        siginfo_layout(Signal::SIGIO as i32, SignalCode::USER),
+        SiginfoLayout::Kill
+    );
+}
+
+#[test]
 fn the_signal_is_half_of_the_question_and_the_code_the_other_half() {
     // The mutation this pins: dropping the signal from `siginfo_layout` and
     // keying on `si_code` alone. Code 1 is three different members.

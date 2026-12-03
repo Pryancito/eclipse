@@ -117,12 +117,27 @@ pub(super) enum NameUse {
     Create,
 }
 
+/// Where a master key stands (`FS_IOC_GET_ENCRYPTION_KEY_STATUS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyStatus {
+    /// Never added, or removed and let go of by every file.
+    Absent,
+    Present,
+    /// Removed while files that use it were still open: they keep their
+    /// own keys until they close (`FSCRYPT_KEY_STATUS_INCOMPLETELY_REMOVED`).
+    IncompletelyRemoved,
+}
+
 /// Master keys and the per-inode keys derived from them (memory only).
 #[derive(Default)]
 pub(super) struct Keyring {
     masters: BTreeMap<[u8; KEY_ID_SIZE], Vec<u8>>,
     /// (subvolume, inode) -> keys, and the master key they come from.
     pub(super) files: BTreeMap<(u64, u64), (Arc<FileKeys>, [u8; KEY_ID_SIZE])>,
+    /// Masters removed while open files still held keys derived from them
+    /// (Linux's "incompletely removed" keys). The master itself is gone;
+    /// the id stays here for as long as some entry of `files` comes from it.
+    busy: BTreeSet<[u8; KEY_ID_SIZE]>,
 }
 
 impl Keyring {
@@ -134,6 +149,18 @@ impl Keyring {
         }
         self.files
             .retain(|&(sv, i), _| sv != subvol || ino.is_some_and(|n| n != i));
+        self.settle();
+    }
+
+    /// A removed master whose last file let go of its key is removed for
+    /// good.
+    fn settle(&mut self) {
+        if self.busy.is_empty() {
+            return;
+        }
+        let files = &self.files;
+        self.busy
+            .retain(|id| files.values().any(|(_, from)| from == id));
     }
 }
 
@@ -160,22 +187,99 @@ impl CowFs {
         }
         let id = crypt::key_identifier(key);
         self.keyring.masters.insert(id, key.to_vec());
+        // Back while incompletely removed: present again, and the files
+        // that kept their keys keep them (Linux reuses the same
+        // `fscrypt_master_key` and sets its secret again).
+        self.keyring.busy.remove(&id);
         Ok(id)
     }
 
-    /// Forget a master key and every key derived from it
-    /// (`FS_IOC_REMOVE_ENCRYPTION_KEY`).
-    pub fn remove_encryption_key(&mut self, id: &[u8; KEY_ID_SIZE]) -> Result<()> {
-        let mut k = self.keyring.masters.remove(id).ok_or(Error::NotFound)?;
-        k.fill(0);
-        self.keyring.files.retain(|_, (_, from)| from != id);
-        Ok(())
+    /// Remove a master key (`FS_IOC_REMOVE_ENCRYPTION_KEY`); whether files
+    /// still use it (`FSCRYPT_KEY_REMOVAL_STATUS_FLAG_FILES_BUSY`).
+    ///
+    /// As `fscrypt_ioctl_remove_key` -> `do_remove_key` (fs/crypto/keyring.c):
+    /// the master secret is wiped at once, so nothing can be opened, looked
+    /// up by name or created with it any more, and the keys derived from it
+    /// go with every file not open (`try_to_lock_encrypted_files`). A file
+    /// still open keeps its own key and goes on reading and writing until
+    /// its last close, when [`release_closed_keys`] lets the key go; until
+    /// then the master is "incompletely removed". Removing it again in that
+    /// state retries, as on Linux, instead of saying it is not there.
+    ///
+    /// Every key used to go at once, open files' with it: a program in the
+    /// middle of a file got `ENOKEY` on its next read, where Linux lets it
+    /// finish.
+    ///
+    /// [`release_closed_keys`]: Self::release_closed_keys
+    pub fn remove_encryption_key(&mut self, id: &[u8; KEY_ID_SIZE]) -> Result<bool> {
+        match self.keyring.masters.remove(id) {
+            Some(mut k) => k.fill(0),
+            None if self.keyring.busy.contains(id) => {}
+            None => return Err(Error::NotFound),
+        }
+        self.keyring.busy.insert(*id);
+        self.release_closed_keys();
+        Ok(self.keyring.busy.contains(id))
     }
 
-    /// Whether the master key `id` is present
-    /// (`FS_IOC_GET_ENCRYPTION_KEY_STATUS`).
+    /// Let go of the keys of removed masters held by files that are no
+    /// longer open (asked of the open check); whether any such master is
+    /// still busy. Whoever mounted calls it after files close (the kernel,
+    /// from its commit timer), as it does [`purge_orphans`].
+    ///
+    /// [`purge_orphans`]: Self::purge_orphans
+    pub fn release_closed_keys(&mut self) -> bool {
+        if self.keyring.busy.is_empty() {
+            return false;
+        }
+        let open = self.open_check.clone();
+        let busy = &self.keyring.busy;
+        self.keyring.files.retain(|&(sv, ino), (_, from)| {
+            !busy.contains(from) || open.as_ref().is_some_and(|f| f(handle(sv, ino)))
+        });
+        self.keyring.settle();
+        !self.keyring.busy.is_empty()
+    }
+
+    /// The handles of the inodes that hold keys derived from master `id`:
+    /// what may have plaintext cached above the filesystem.
+    pub fn encryption_key_users(&self, id: &[u8; KEY_ID_SIZE]) -> Vec<u64> {
+        self.key_users(|from| from == id)
+    }
+
+    /// The handles of the inodes that still hold keys of removed masters.
+    pub fn removed_key_users(&self) -> Vec<u64> {
+        if self.keyring.busy.is_empty() {
+            return Vec::new();
+        }
+        self.key_users(|from| self.keyring.busy.contains(from))
+    }
+
+    fn key_users(&self, of: impl Fn(&[u8; KEY_ID_SIZE]) -> bool) -> Vec<u64> {
+        self.keyring
+            .files
+            .iter()
+            .filter(|(_, (_, from))| of(from))
+            .map(|(&(sv, ino), _)| handle(sv, ino))
+            .collect()
+    }
+
+    /// Whether the master key `id` is present.
     pub fn encryption_key_present(&self, id: &[u8; KEY_ID_SIZE]) -> bool {
         self.keyring.masters.contains_key(id)
+    }
+
+    /// Where master key `id` stands (`FS_IOC_GET_ENCRYPTION_KEY_STATUS`),
+    /// after letting go of what closed files held.
+    pub fn encryption_key_status(&mut self, id: &[u8; KEY_ID_SIZE]) -> KeyStatus {
+        self.release_closed_keys();
+        if self.encryption_key_present(id) {
+            KeyStatus::Present
+        } else if self.keyring.busy.contains(id) {
+            KeyStatus::IncompletelyRemoved
+        } else {
+            KeyStatus::Absent
+        }
     }
 
     /// Encrypt directory `h`, which must be empty, with `policy`
@@ -291,6 +395,13 @@ impl CowFs {
         let c = self
             .context(dir)?
             .ok_or(Error::Corrupt("encrypted inode without context"))?;
+        // The master itself, not only the directory's own key: an open
+        // directory keeps that one after the master is removed, but the new
+        // inode's key is derived from the master (`fscrypt_prepare_new_inode`
+        // -> `fscrypt_setup_encryption_info` finds the secret gone: ENOKEY).
+        if !self.encryption_key_present(&c.policy.key_id) {
+            return Err(Error::NoKey);
+        }
         let ctx = Context {
             policy: c.policy,
             nonce: self.nonce()?,
@@ -574,5 +685,18 @@ mod tests {
         let mut k = Keyring::default();
         k.forget(5, None);
         assert!(k.files.is_empty());
+    }
+
+    /// A removed master stays "incompletely removed" while a file keeps a
+    /// key of it, and the last one to go -- the file removed, its subvolume
+    /// deleted -- removes it for good.
+    #[test]
+    fn a_busy_master_settles_when_its_last_file_is_forgotten() {
+        let mut k = keyring_with(&[(5, 300), (5, 301)]);
+        k.busy.insert([0; KEY_ID_SIZE]);
+        k.forget(5, Some(300));
+        assert!(k.busy.contains(&[0; KEY_ID_SIZE]), "a file still holds it");
+        k.forget(5, Some(301));
+        assert!(k.busy.is_empty());
     }
 }

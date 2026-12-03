@@ -591,29 +591,23 @@ fn proc_task_stat(proc: &Process, thread: Option<&Arc<Thread>>) -> String {
     };
 
     // Job-control ids (proc(5) fields 5-8): the effective pgid/sid resolve the
-    // "0 = own pid" convention, tty_nr encodes the per-process VT console as
-    // major 4 (TTY_MAJOR) + minor, and tpgid is the tty's foreground group.
-    // Keyed by the PROCESS id even on a thread's `stat`: a thread has no
-    // process group or session of its own, and `pid` above may be a tid.
+    // "0 = own pid" convention. Keyed by the PROCESS id even on a thread's
+    // `stat`: a thread has no process group or session of its own, and `pid`
+    // above may be a tid.
     let tgid = proc.id();
     let pgrp = crate::process::get_process_pgid(tgid).unwrap_or(tgid) as i64;
     let session = crate::process::get_process_sid(tgid).unwrap_or(tgid) as i64;
-    let tty_nr = proc
+    // tty_nr and tpgid are the process's CONTROLLING terminal and that
+    // terminal's foreground group, `(0, -1)` with none (`do_task_stat`). They
+    // were the VT the process was started on, for every process: daemons
+    // showed as `tty1`, a shell in foot as `tty1` and not `pts/0`, and `ps`
+    // with no arguments, which selects by the caller's tty, listed them all.
+    // `ps` prints `+` in its STAT column for the process whose pgrp equals
+    // its tty's tpgid, so both fields have to describe the same terminal.
+    let (tty_nr, tpgid) = proc
         .try_linux()
-        .map(|lp| (4 << 8) | (lp.vt() as i64 + 1))
-        .unwrap_or(0);
-    // The foreground group of THIS process's terminal, not of the one on
-    // screen. `get_foreground_pgrp()` reads the ACTIVE VT, so a process on the
-    // serial console was reported with the desktop's foreground group while the
-    // `tty_nr` on the line above already came from `lp.vt()`: the two fields
-    // described two different terminals. `ps` prints `+` in its STAT column for
-    // the process whose pgrp equals its tty's tpgid, and that is what procps and
-    // every "am I in the foreground" check compare, so a shell on a VT that was
-    // not on screen looked like a background job to its own tools.
-    let tpgid = proc
-        .try_linux()
-        .map(|lp| crate::fs::stdio::vt_foreground_pgrp(lp.vt()) as i64)
-        .unwrap_or(0);
+        .map(crate::fs::ctty::stat_fields)
+        .unwrap_or((0, -1));
 
     // Fields 5..=52 of /proc/[pid]/stat (proc(5)); 0 where not tracked. Indexed
     // by `field - 5` to keep the field numbers obvious.
