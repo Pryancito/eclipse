@@ -1050,3 +1050,63 @@ fn timeline_wait_at_point_1_on_a_binary_syncobj_is_einval() {
         destroy(&c, h);
     }
 }
+
+/// One `TIMELINE_WAIT` at point 0 waits for one chain head: the one its
+/// sleeper read when the wait began. Point 4 submitted while the sleeper
+/// was parked on point 2 used to become the arm's target, so the arm
+/// timed out (ETIME) with point 2 landed.
+#[test]
+fn the_arm_waits_for_the_head_its_sleeper_took() {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use zcore_drivers::scheme::syncobj;
+    let _serialised = drm::test_globals::lock();
+    let _hook = crate::fs::syncobj_eventfd::hardware_fence_tests::TEST_SERIAL.lock();
+    let _on = NouveauOn::new();
+    let c = Client::open(0);
+    let tl = create(&c, false);
+    let (first, later) = (AtomicU32::new(0), AtomicU32::new(0));
+    assert!(syncobj::attach_hw_fence(
+        tl,
+        2,
+        first.as_ptr() as usize,
+        0,
+        1,
+        0,
+        false
+    ));
+    let handles = [tl];
+    let points = [0u64];
+    // Deadline already passed: the sleeper takes its snapshot and returns.
+    let mut req = DrmSyncobjTimelineWait {
+        handles: handles.as_ptr() as u64,
+        points: points.as_ptr() as u64,
+        timeout_nsec: 0,
+        count_handles: 1,
+        flags: 0,
+        first_signaled: 0xdead,
+        pad: 0,
+    };
+    let data = &mut req as *mut DrmSyncobjTimelineWait as usize;
+    async_std::task::block_on(
+        c.dev()
+            .syncobj_wait_sleep(DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, data),
+    )
+    .expect("the sleeper");
+    assert!(syncobj::attach_hw_fence(
+        tl,
+        4,
+        later.as_ptr() as usize,
+        0,
+        1,
+        0,
+        false
+    ));
+    first.store(1, Ordering::SeqCst);
+    assert_eq!(
+        c.ioctl(DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &mut req),
+        Ok(0),
+        "point 2, the head the wait began on, has landed"
+    );
+    later.store(1, Ordering::SeqCst);
+    destroy(&c, tl);
+}

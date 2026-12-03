@@ -312,6 +312,7 @@ impl DrmDev {
         if !zcore_drivers::display::nouveau_uapi_enabled() {
             return Ok(());
         }
+        wait_snapshot::forget();
         // A request the sync arm will refuse, or answer without waiting, is
         // not slept on. `data` is the caller's own pointer here, so the struct
         // is checked before it is read (`read_syncobj_wait` does not).
@@ -346,11 +347,10 @@ impl DrmDev {
             return Ok(());
         }
         // Point 0 on a timeline is its newest submitted point, taken now and
-        // kept (`syncobj::wait_targets`), as Linux takes the fence once.
-        let points = Some(zcore_drivers::scheme::syncobj::wait_targets(
-            &handles,
-            points.as_deref(),
-        ));
+        // kept for the arm too (`wait_snapshot`), as Linux takes the fence once.
+        let targets = zcore_drivers::scheme::syncobj::wait_targets(&handles, points.as_deref());
+        wait_snapshot::keep(&handles, points.as_deref(), targets.clone());
+        let points = Some(targets);
         let deadline_us = (timeout_nsec.max(0) as u64) / 1000;
         let wait_all = flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL != 0;
         let available_only = flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE != 0;
@@ -3707,6 +3707,8 @@ impl DrmDev {
                 } else {
                     zcore_drivers::scheme::syncobj::wait
                 };
+                // The targets the sleeper waited for, not a newer chain head.
+                let points = wait_snapshot::take(&handles, points.as_deref()).or(points);
                 match wait_fn(&handles, points.as_deref(), wait_all, deadline_us) {
                     zcore_drivers::scheme::syncobj::WaitOutcome::Signaled {
                         first_signaled_index,
@@ -3996,6 +3998,8 @@ use pre_wait_account::PreWaitAccount;
 mod console_bringup_wait;
 /// The sleep ahead of an `EXEC`'s CPU waits; own file for the size ceiling.
 mod exec_wait_sleep;
+/// The sleeper's wait targets, handed to the arm.
+mod wait_snapshot;
 /// The sleep behind a blocking `WAIT_VBLANK`; own file for the size ceiling.
 mod wait_vblank_sleep;
 use legacy_disable_trace::{

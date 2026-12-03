@@ -1219,6 +1219,9 @@ pub(super) struct FakeRm {
     pub fail_next_maps: u32,
     /// With `fail_next_maps`: this many `vm_bind_map`s go through first.
     pub maps_before_failing: u32,
+    /// `(va, honour_compressed_kind)` of every `vm_bind_map` that went
+    /// through: whether a compressed kind was asked to stay compressed.
+    pub honoured: Vec<(u64, u32)>,
     pub refuse_class: bool,
     /// The GPFIFO has no room: `submit_status = NV_ERR_BUSY_RETRY`.
     pub ring_full: bool,
@@ -1412,6 +1415,7 @@ const EMPTY_RM: FakeRm = FakeRm {
     refuse_map: false,
     fail_next_maps: 0,
     maps_before_failing: 0,
+    honoured: Vec::new(),
     refuse_class: false,
     ring_full: false,
     fence_stalls: false,
@@ -1887,7 +1891,7 @@ extern "C" fn eclipse_rm_vm_bind_map(
     requested_va: u64,
     bo_offset: u64,
     pte_kind: u32,
-    _honour_compressed_kind: u32,
+    honour_compressed_kind: u32,
     out: *mut VmBind,
 ) -> u32 {
     let mut f = FAKE_RM.lock();
@@ -1930,6 +1934,7 @@ extern "C" fn eclipse_rm_vm_bind_map(
         f.maps.push((
             h_virt, ctx_idx, h_memory, va, size, bo_offset, pte_kind, h_dup,
         ));
+        f.honoured.push((va, honour_compressed_kind));
         VmBind {
             virt_status: 0,
             map_status: 0,

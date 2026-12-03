@@ -652,3 +652,143 @@ fn a_no_prefetch_push_through_the_rm_path_is_submitted_and_said_once() {
     gpu.nouveau_release_process(A);
     assert_eq!(FAKE_RM.lock().bad, 0);
 }
+
+/// The unwind maps a piece back with the kind it had, compression and
+/// all: with `nvidia.gem_comptags` on, a compressed VRAM mapping went back
+/// uncompressed (the re-map always passed `false`), and its compressed
+/// bytes read as garbage after a "successful" unwind. The split's head
+/// and tail keep it too.
+#[test]
+fn the_unwind_maps_a_compressed_mapping_back_compressed() {
+    use super::super::comptags::{self, COMPTAG_PAGE_SHIFT};
+    struct Off;
+    impl Drop for Off {
+        fn drop(&mut self) {
+            comptags::set_enabled(false);
+            comptags::set_caps(None);
+            comptags::reset_caps_asked();
+        }
+    }
+    let _g = LOCK.lock();
+    let _live = LiveBytes::hold();
+    let _off = Off;
+    let gpu = gpu_rm();
+    let h = gem_new_rm(&gpu, 3 * 65536, nv::NOUVEAU_GEM_DOMAIN_VRAM, A)
+        .unwrap()
+        .handle;
+    let h2 = gem_new_rm(&gpu, 65536, nv::NOUVEAU_GEM_DOMAIN_GART, A)
+        .unwrap()
+        .handle;
+    // The board's answer to the one caps query a bind makes: one-to-one,
+    // every precondition met.
+    comptags::set_enabled(true);
+    comptags::set_caps(None);
+    comptags::reset_caps_asked();
+    FAKE_RM.lock().comptag_caps = Some(nvidia_rm_sys::rm_init::RmComptagCaps {
+        one_to_one: 1,
+        one_to_four: 0,
+        raw_mode: 0,
+        compbit_backing_off: 0,
+        post_l2_off: 0,
+        scrub_on_free: 1,
+        vas_for_ce: 1,
+        compr_page_shift: COMPTAG_PAGE_SHIFT,
+    });
+    // VRAM, as the GEM record says, and the caps the GPU gave.
+    assert!(gpu
+        .nouveau_gem
+        .lock()
+        .iter()
+        .any(|o| o.handle == h && o.domain & nv::NOUVEAU_GEM_DOMAIN_VRAM != 0));
+    const MID: u64 = PUSH_VA + 0x100_0000;
+    const COMPRESSED: u32 = 0x0B;
+    let mut whole = map(h, MID, 3 * 65536);
+    whole.flags = COMPRESSED;
+    assert_eq!(vm_bind_ops(&gpu, A, &mut [whole]), Ok(0));
+    assert_eq!(
+        FAKE_RM.lock().honoured.last(),
+        Some(&(MID, 1)),
+        "the MAP itself keeps the compressed kind"
+    );
+    {
+        let mut f = FAKE_RM.lock();
+        f.honoured.clear();
+        f.maps_before_failing = 2;
+        f.fail_next_maps = 1;
+    }
+    assert_eq!(
+        vm_bind_ops(&gpu, A, &mut [map(h2, MID + 65536, 65536)]),
+        Err(nv::EIO)
+    );
+    let honoured = core::mem::take(&mut FAKE_RM.lock().honoured);
+    assert_eq!(
+        honoured,
+        [(MID, 1), (MID + 2 * 65536, 1), (MID, 1)],
+        "head, tail, then the whole mapped back: all compressed"
+    );
+    gpu.nouveau_release_process(A);
+    assert_eq!(FAKE_RM.lock().bad, 0);
+}
+
+/// The unwind takes out the mappings ITS bind added, by RM handle, and
+/// does not map a piece back over a range another bind holds now. A
+/// second bind of the same VA space that replaced the first one's mapping
+/// at the same VA and size used to be unmapped by the first one's unwind,
+/// which then put its own older mapping back in its place.
+#[test]
+fn the_unwind_leaves_a_mapping_another_bind_put_at_the_same_range() {
+    use super::super::vm_bind::{BindChange, Piece};
+    let _g = LOCK.lock();
+    let _live = LiveBytes::hold();
+    let gpu = gpu_rm();
+    let gem = |size| {
+        gem_new_rm(&gpu, size, nv::NOUVEAU_GEM_DOMAIN_GART, A)
+            .unwrap()
+            .handle
+    };
+    let (h1, h2, h3) = (gem(65536), gem(65536), gem(65536));
+    let at = |gpu: &NvidiaGpu| {
+        gpu.nouveau_vm_mappings
+            .lock()
+            .iter()
+            .find(|m| m.va == PUSH_VA)
+            .map(|m| (m.gem_handle, m.h_virt, Piece::of(m)))
+            .unwrap()
+    };
+    assert_eq!(vm_bind_ops(&gpu, A, &mut [map(h1, PUSH_VA, 65536)]), Ok(0));
+    let (_, _, first) = at(&gpu);
+    // The first bind's MAP replaced h1 with h2 ...
+    assert_eq!(vm_bind_ops(&gpu, A, &mut [map(h2, PUSH_VA, 65536)]), Ok(0));
+    let (_, h_virt2, _) = at(&gpu);
+    // ... a second bind replaced that with h3 ...
+    assert_eq!(vm_bind_ops(&gpu, A, &mut [map(h3, PUSH_VA, 65536)]), Ok(0));
+    // ... and then the first bind's later op failed: its log walked back.
+    let device_instance = gpu.rm_device_instance.lock().unwrap();
+    let whole = gpu.vm_bind_unwind(
+        device_instance,
+        A,
+        alloc::vec![
+            BindChange::Removed(first),
+            BindChange::Added {
+                h_virt: h_virt2,
+                va: PUSH_VA,
+                size: 65536
+            },
+        ],
+    );
+    assert!(
+        !whole,
+        "h1 could not go back: the range is the second bind's"
+    );
+    let maps = gpu.nouveau_vm_mappings.lock();
+    assert_eq!(maps.len(), 1);
+    assert_eq!(maps[0].gem_handle, h3, "the second bind's mapping stays");
+    drop(maps);
+    assert_eq!(
+        FAKE_RM.lock().maps.len(),
+        1,
+        "the RM holds what the table does"
+    );
+    gpu.nouveau_release_process(A);
+    assert_eq!(FAKE_RM.lock().bad, 0);
+}
