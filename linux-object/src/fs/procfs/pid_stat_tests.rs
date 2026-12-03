@@ -51,6 +51,8 @@ fn tpgid_is_the_foreground_group_of_the_processs_own_terminal() {
         LinuxProcess::new(RamFS::new(), 3),
     )
     .unwrap();
+    // As the boot code makes a per-VT shell: VT 3 is its terminal.
+    crate::fs::ctty::attach_console(&proc, 3);
     crate::fs::stdio::set_vt_foreground_pgrp(3, 777);
     // Another VT, with another foreground group, and it is the one on
     // screen in a default boot (VT 0).
@@ -59,6 +61,18 @@ fn tpgid_is_the_foreground_group_of_the_processs_own_terminal() {
     assert_eq!(field(&line, 8), 777, "{:?}", line);
     // And the tty it names is that same VT, so the two fields agree.
     assert_eq!(field(&line, 7), (4 << 8) | 4, "{:?}", line);
+    crate::fs::ctty::on_exit(&proc);
+}
+
+/// A process with no controlling terminal -- a daemon, anything after a
+/// `setsid` -- is `tty_nr` 0 and `tpgid` -1, whatever VT it was started on.
+/// Every process read as `tty1` with the VT's foreground group.
+#[test]
+fn a_process_with_no_terminal_has_tty_nr_0_and_tpgid_minus_1() {
+    let proc = a_process(4322);
+    crate::fs::stdio::set_vt_foreground_pgrp(0, 999);
+    let line = proc_pid_stat(&proc);
+    assert_eq!((field(&line, 7), field(&line, 8)), (0, -1), "{:?}", line);
 }
 
 /// Field 38 (`exit_signal`) is the signal the parent gets when the task
