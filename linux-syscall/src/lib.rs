@@ -1215,7 +1215,13 @@ impl Syscall<'_> {
             Sys::DUP2 => self.sys_dup2(a0.into(), a1),
             //            Sys::ALARM => self.unimplemented("alarm", Ok(0)),
             Sys::PAUSE => self.sys_pause().await,
-            Sys::FORK => self.sys_fork(0, 0),
+            Sys::FORK => {
+                // `sys_fork` is not async: the wait for the OOM killer that
+                // `clone` makes itself is made here.
+                self.wait_for_heap_room(linux_object::thread::THREAD_KMEM_COST)
+                    .await;
+                self.sys_fork(0, 0)
+            }
             Sys::VFORK => self.sys_vfork(0, 0).await,
             Sys::RENAME => self.sys_rename(a0.into(), a1.into()),
             Sys::MKDIR => self.sys_mkdir(a0.into(), a1),

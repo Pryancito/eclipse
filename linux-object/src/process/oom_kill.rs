@@ -210,10 +210,14 @@ pub fn pagefault_out_of_memory(attempt: u32) -> FaultOom {
     }
 }
 
-/// How many times an `mmap` waits for the killer to bring the kernel heap
-/// out of its reserve: about 1 s with the 20 ms the caller waits between
-/// tries. Then the `mmap` fails with `ENOMEM`, as it did before.
-pub const HEAP_OOM_RETRIES: u32 = 50;
+/// How many times an `mmap` or a `fork` waits for the killer to bring the
+/// kernel heap out of its reserve: about 4 s with the 20 ms the caller waits
+/// between tries, as long as a faulting thread waits. Then the call fails
+/// with `ENOMEM`, as it did before. It was 1 s, and in QEMU a `fork` that
+/// came in while other callers held the killer, and its victim was still
+/// leaving, used its second up and failed a second before the heap had
+/// room again.
+pub const HEAP_OOM_RETRIES: u32 = FAULT_OOM_RETRIES;
 
 /// [`pagefault_out_of_memory`] for the kernel heap: a system call that
 /// needs heap (an `mmap`: a mapping and its VMO) found it in its reserve.
@@ -242,6 +246,18 @@ fn fault_oom_after(outcome: Kill) -> FaultOom {
     }
 }
 
+/// What a process holds for its badness, in bytes: its pages, its page
+/// tables, what
+/// it has queued in the kernel's heap, and [`MAPPING_HEAP_BYTES`] for each
+/// of its mappings. Saturating: a sum that wrapped would make the process
+/// that holds the most look like one that holds nothing.
+pub fn held_bytes(page_bytes: u64, page_table_bytes: u64, kmem: u64, mappings: u64) -> u64 {
+    page_bytes
+        .saturating_add(page_table_bytes)
+        .saturating_add(kmem)
+        .saturating_add(mappings.saturating_mul(MAPPING_HEAP_BYTES))
+}
+
 fn select_and_kill(reason: &str) -> Kill {
     let live = live_processes();
     if still_dying(live.iter().map(|p| p.id())) {
@@ -259,12 +275,12 @@ fn select_and_kill(reason: &str) -> Kill {
         // And its mappings, which are kernel heap no page shows: a process
         // of 65 000 untouched one-page mappings held ~0 pages and scored like
         // an empty one, so a heap filler was the last to be picked.
-        let maps = vmar.map_count() as u64 * MAPPING_HEAP_BYTES;
-        let held = stats.private_bytes()
-            + stats.shared_bytes()
-            + vmar.page_table_bytes() as u64
-            + kmem
-            + maps;
+        let held = held_bytes(
+            stats.private_bytes() + stats.shared_bytes(),
+            vmar.page_table_bytes() as u64,
+            kmem,
+            vmar.map_count() as u64,
+        );
         Victim {
             pid: proc.id(),
             score: oom_badness(

@@ -378,7 +378,7 @@ impl Syscall<'_> {
         // and wait for it, before any lock is taken. Whether the mapping
         // may go in is still `mmap_heap_admit`'s answer, below, in the
         // order Linux gives its errors.
-        self.wait_for_heap_room().await;
+        self.wait_for_heap_room(MMAP_HEAP_COST).await;
         let _aspace = self.linux_process().aspace_lock().lock();
         // `MAP_FIXED_NOREPLACE` is placed like `MAP_FIXED` and replaces
         // nothing. The range is read under `aspace_lock`, which every layout
@@ -798,17 +798,27 @@ impl Syscall<'_> {
         )
     }
 
-    /// Wait while the kernel heap is in its reserve and the OOM killer
-    /// frees it (`heap_out_of_memory`), up to about a second. Answers at
-    /// once when there is room, which is every time but under pressure.
-    async fn wait_for_heap_room(&self) {
+    /// Wait while `n` more bytes would take the kernel heap into its
+    /// reserve and the OOM killer frees it (`heap_out_of_memory`), up to
+    /// about four seconds. Answers at once when there is room, which is every
+    /// time but under pressure.
+    ///
+    /// `mmap` asks for its mapping, and a `fork` or `clone` for the thread
+    /// it charges (`THREAD_KMEM_COST`): that charge reached the reserve
+    /// before any `mmap` did, and under a heap filler in QEMU every fork
+    /// failed with `ENOMEM` for the half second before the first kill --
+    /// init's respawns, and the shell scripts init runs as services, which
+    /// exit when their `fork` fails. Init and the -1000 servers do not
+    /// wait: their mappings and threads may go into the reserve.
+    pub(crate) async fn wait_for_heap_room(&self, n: usize) {
         use linux_object::process::{heap_out_of_memory, is_oom_victim, FaultOom};
         let pid = self.zircon_process().id();
+        // Theirs is the reserve, and nobody is killed to make room for them.
         if self.heap_reserve_is_ours() {
             return;
         }
         let mut attempt = 0;
-        while !linux_object::kmem::heap_has_room(MMAP_HEAP_COST) {
+        while !linux_object::kmem::heap_has_room(n) {
             if heap_out_of_memory(attempt) == FaultOom::GiveUp {
                 return;
             }

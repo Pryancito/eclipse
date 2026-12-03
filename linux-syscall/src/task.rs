@@ -836,6 +836,9 @@ impl Syscall<'_> {
         info!("vfork: newsp={:#x} newtls={:#x}", newsp, newtls);
         self.linux_process().may_start_task()?;
         words.check(self.linux_process())?;
+        // After the checks that allocate nothing; the thread's charge is next.
+        self.wait_for_heap_room(linux_object::thread::THREAD_KMEM_COST)
+            .await;
         let new_proc = if shares_memory {
             Process::vfork_from(self.zircon_process())?
         } else {
@@ -979,6 +982,9 @@ impl Syscall<'_> {
         // the CPU, at the child's first `wrmsr` -- in ring 0.
         #[cfg(target_arch = "x86_64")]
         clone_tls_checked(clone_flags, newtls)?;
+        // Every check above allocates nothing; the thread's charge is next.
+        self.wait_for_heap_room(linux_object::thread::THREAD_KMEM_COST)
+            .await;
         // Fork-like clones: if the THREAD bit is not set, the caller wants a
         // new process. This covers SIGCHLD (0x11), VFORK|VM|SIGCHLD (0x4111)
         // and other combinations used by musl/glibc fork/posix_spawn/system().

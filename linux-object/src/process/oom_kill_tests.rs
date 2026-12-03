@@ -179,12 +179,13 @@ fn a_fault_gives_up_after_its_retries() {
     assert_eq!(pagefault_out_of_memory(FAULT_OOM_RETRIES), FaultOom::GiveUp);
 }
 
-/// An `mmap` that waits for the heap gives up sooner than a fault: it
-/// still has its `ENOMEM` to answer with.
+/// An `mmap` or a `fork` that waits for the heap gives up when a fault
+/// would, and not before: a second was too short for a `fork` queued behind
+/// other waiters.
 #[test]
 fn an_mmap_waiting_for_the_heap_gives_up_after_its_retries() {
     assert_eq!(heap_out_of_memory(HEAP_OOM_RETRIES), FaultOom::GiveUp);
-    assert!(HEAP_OOM_RETRIES < FAULT_OOM_RETRIES);
+    assert_eq!(HEAP_OOM_RETRIES, FAULT_OOM_RETRIES);
 }
 
 /// init and the servers at -1000 are the ones the heap's reserve is for.
@@ -194,4 +195,33 @@ fn only_init_and_minus_1000_may_use_the_heap_reserve() {
     assert!(oom_unkillable(4242, OOM_SCORE_ADJ_MIN));
     assert!(!oom_unkillable(4242, 0));
     assert!(!oom_unkillable(4242, -999));
+}
+
+/// Each mapping is kernel heap, which no page shows: a process of 65 000
+/// mappings must outscore an empty process, and one holding the same 4 MiB
+/// of pages in fewer mappings.
+#[test]
+fn mappings_count_towards_what_a_process_holds() {
+    let total = (1u64 << 30) / BADNESS_PAGE;
+    let score = |held: u64| oom_badness(100, 0, held / BADNESS_PAGE, total);
+    let empty = held_bytes(0, 0, 0, 0);
+    let mapper = held_bytes(4 << 20, 0, 0, 65_000);
+    let few = held_bytes(4 << 20, 0, 0, 10);
+    assert_eq!(mapper, (4 << 20) + 65_000 * MAPPING_HEAP_BYTES);
+    let picked = worst_of([
+        v(1001, score(empty), empty),
+        v(1002, score(few), few),
+        v(1003, score(mapper), mapper),
+    ]);
+    assert_eq!(
+        picked.map(|w| w.pid),
+        Some(1003),
+        "the mapper was not picked"
+    );
+}
+
+#[test]
+fn what_a_process_holds_saturates_instead_of_wrapping() {
+    assert_eq!(held_bytes(u64::MAX, 1, 1, 1), u64::MAX);
+    assert_eq!(held_bytes(0, 0, 0, u64::MAX), u64::MAX);
 }
