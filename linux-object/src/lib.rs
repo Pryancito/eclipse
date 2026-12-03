@@ -9,6 +9,9 @@
 // never asks for the feature.
 #![cfg_attr(test, feature(test))]
 #![deny(warnings)]
+// Kani's own `assert!` ends in a `;`, which `const _: () = assert!(..)` turns
+// into this warning; only under `cargo kani` (docs/README-kani.md).
+#![cfg_attr(kani, allow(semicolon_in_expressions_from_non_local_macros))]
 // #![deny(missing_docs)] 形同虚设了
 #![allow(clippy::upper_case_acronyms)]
 #![allow(clippy::uninit_vec)]

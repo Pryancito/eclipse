@@ -35,3 +35,7 @@ version = "10"
 
 [target."cfg(target_arch = \"x86_64\")".dependencies.x86_64]
 version = "0.15.5"
+
+# `cargo kani` sets `cfg(kani)` (docs/README-kani.md).
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

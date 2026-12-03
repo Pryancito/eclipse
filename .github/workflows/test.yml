@@ -511,6 +511,29 @@ jobs:
             -Z build-std=core,alloc \
             -Z build-std-features=compiler-builtins-mem
 
+  formal-proofs:
+    name: Formal proofs (Kani)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      # Kani brings its own nightly (nightly-2026-08-21 for 0.68.0); `cargo
+      # kani setup` installs it. Pinned so a Kani release cannot turn this
+      # job red on its own. See docs/README-kani.md.
+      - name: Install Kani
+        run: |
+          cargo +stable install --locked kani-verifier --version 0.68.0
+          cargo kani setup
+
+      # Every harness under `kernel-hal/src/utils/pte/kani_proofs.rs`: the
+      # three page-table entry formats, for every frame, every flag set and
+      # every earlier word in the entry. About a minute.
+      - name: Page-table entries
+        run: |
+          cargo kani -p kernel-hal --features libos \
+            -Z unstable-options --ignore-global-asm \
+            --harness utils::pte::kani_proofs
+
   zircon-core-test-libos:
     name: Zircon Core Test Libos (${{ matrix.name }})
     runs-on: ${{ matrix.os }}

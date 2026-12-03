@@ -68,3 +68,7 @@ required-features = ["libos", "aspace-separate"]
 name = "ipc"
 harness = true
 required-features = ["libos", "aspace-separate"]
+
+# `cargo kani` sets `cfg(kani)` (docs/README-kani.md).
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

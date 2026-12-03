@@ -2,6 +2,9 @@
 
 #![cfg_attr(not(feature = "mock"), no_std)]
 #![deny(warnings)]
+// Kani's own `assert!` ends in a `;`, which `const _: () = assert!(..)` turns
+// into this warning; only under `cargo kani` (docs/README-kani.md).
+#![cfg_attr(kani, allow(semicolon_in_expressions_from_non_local_macros))]
 // The native `#[bench]` harness, asked for only in a test build. The rows
 // live in `#[cfg(test)] mod benches` next to the code they measure, the same
 // shape `linux-syscall` and `kernel-hal` use, because the interesting helpers

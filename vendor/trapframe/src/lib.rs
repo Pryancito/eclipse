@@ -1,5 +1,8 @@
 #![no_std]
 #![deny(warnings)]
+// Kani's own `assert!` ends in a `;`, which `const _: () = assert!(..)` turns
+// into this warning; only under `cargo kani` (docs/README-kani.md).
+#![cfg_attr(kani, allow(semicolon_in_expressions_from_non_local_macros))]
 #![cfg_attr(target_arch = "mips", feature(asm_experimental_arch))]
 #![cfg_attr(
     any(target_arch = "mips", target_arch = "riscv32", target_arch = "riscv64"),

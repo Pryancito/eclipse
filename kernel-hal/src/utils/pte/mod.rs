@@ -27,3 +27,9 @@ pub mod x86_64;
 // runs.
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests;
+
+// The same contract as `tests`, proved for every input instead of measured on
+// a few: run with `cargo kani -p kernel-hal --features libos` (see
+// docs/README-kani.md).
+#[cfg(all(kani, target_arch = "x86_64"))]
+mod kani_proofs;

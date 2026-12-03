@@ -111,8 +111,11 @@ clap_lex = { git = "https://github.com/clap-rs/clap", tag = "v4.4.18" }
 # `idna_adapter` >= 1.2.x usa edition 2024; fijamos a una versión compatible.
 idna_adapter = { git = "https://github.com/hsivonen/idna_adapter", tag = "v1.1.0" }
 # `x86_64` ≤0.15.4 no implementa `Step::{forward,backward}_overflowing`
-# (nightly ≥ 2026-07-10). 0.15.5 es el primer release compatible.
-x86_64 = { git = "https://github.com/rust-osdev/x86_64", tag = "v0.15.5" }
+# (nightly ≥ 2026-07-10). 0.15.5 es el primer release compatible, vendorizado
+# en vendor/x86_64 sin sus `#[cfg(not(kani))]` en esos dos métodos: suponían
+# que Kani traía un nightly anterior, pero Kani 0.68 trae nightly-2026-08-21,
+# cuyo `Step` sí los exige, y kernel-hal no compilaba bajo `cargo kani`.
+x86_64 = { path = "vendor/x86_64" }
 # Cargo 1.74 (toolchain nightly-2023-10-01) no soporta crates con edition 2024.
 # `time-core` >= 0.1.8 usa edition 2024; fijamos `time` a una versión anterior.
 time = { git = "https://github.com/time-rs/time", tag = "v0.3.36" }

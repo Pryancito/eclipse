@@ -18,6 +18,9 @@
 // #![feature(core_intrinsics)]
 #![allow(clippy::uninit_vec)]
 #![deny(warnings)]
+// Kani's own `assert!` ends in a `;`, which `const _: () = assert!(..)` turns
+// into this warning; only under `cargo kani` (docs/README-kani.md).
+#![cfg_attr(kani, allow(semicolon_in_expressions_from_non_local_macros))]
 #![allow(unsafe_code)]
 // JUST FOR DEBUG
 #![allow(dead_code)]

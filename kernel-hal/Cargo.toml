@@ -94,3 +94,7 @@ raw-cpuid = "9.0"
 x86-smpboot = { git = "https://github.com/rcore-os/x86-smpboot", rev = "1069df3" }
 x2apic = "0.5"
 acpi = "4.1"
+
+# `cargo kani` sets `cfg(kani)` (docs/README-kani.md).
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

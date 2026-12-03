@@ -248,7 +248,12 @@ impl<L: PageTableLevel, PTE: GenericPTE> PageTableImpl<L, PTE> {
             if entry.is_unused() {
                 return Err(PagingError::NotMapped);
             }
-            let base = entry.addr();
+            // Aligned down: on x86 a huge leaf keeps its PAT bit in bit 12,
+            // inside the address mask, and a write-combining 2 MiB leaf split
+            // from `addr()` as read would map every child 4 KiB too far --
+            // the last one into the next 2 MiB of someone else's memory.
+            // Found by Kani (`utils::pte::kani_proofs`).
+            let base = size.align_down(entry.addr());
             let flags = entry.flags();
             // The children are the same memory, so they are the same kind of
             // memory: a device window split stays uncounted, and the bytes
@@ -763,7 +768,8 @@ impl<L: PageTableLevel, PTE: GenericPTE> GenericPageTable for PageTableImpl<L, P
         if entry.is_unused() {
             return Err(PagingError::NotMapped);
         }
-        let paddr = entry.addr();
+        // Aligned down for the reason `split_huge_page` gives.
+        let paddr = size.align_down(entry.addr());
         let counted = !entry.is_special();
         entry.clear();
         if counted {
@@ -950,7 +956,8 @@ impl<L: PageTableLevel, PTE: GenericPTE> GenericPageTable for PageTableImpl<L, P
             return Err(PagingError::NotMapped);
         }
         let off = size.page_offset(vaddr);
-        let ret = (entry.addr() + off, entry.flags(), size);
+        // Aligned down for the reason `split_huge_page` gives.
+        let ret = (size.align_down(entry.addr()) + off, entry.flags(), size);
         trace!("PageTable query: {:x?} => {:x?}", vaddr, ret);
         Ok(ret)
     }
