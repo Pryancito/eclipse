@@ -2236,9 +2236,29 @@ mod interface_tests {
     }
 }
 
+/// The escapes whose second word [`escape_suffix`] names, as nv_escape.h
+/// numbers them (the C side reads the same three, by these names).
+const NV_ESC_RM_CONTROL: NvU32 = 0x2a;
+const NV_ESC_RM_ALLOC: NvU32 = 0x2b;
+const NV_ESC_RM_VID_HEAP_CONTROL: NvU32 = 0x4a;
+
 /// For an RM assert's line: the front-end call it fired in, as ` in escape
 /// 0x2b class 0x3e` (the class of an RM_ALLOC, the control of an RM_CONTROL,
 /// the function of an RM_VID_HEAP_CONTROL), or nothing outside one.
+fn escape_suffix(in_call: bool, cmd: NvU32, what: NvU32) -> alloc::string::String {
+    if !in_call {
+        return alloc::string::String::new();
+    }
+    let kind = match cmd {
+        NV_ESC_RM_ALLOC => "class",
+        NV_ESC_RM_CONTROL => "cmd",
+        NV_ESC_RM_VID_HEAP_CONTROL => "function",
+        _ => return alloc::format!(" in escape {cmd:#x}"),
+    };
+    alloc::format!(" in escape {cmd:#x} {kind} {what:#x}")
+}
+
+/// [`escape_suffix`] of the front-end call in flight now.
 #[cfg(nvrm_real)]
 fn escape_in_flight() -> alloc::string::String {
     extern "C" {
@@ -2247,23 +2267,34 @@ fn escape_in_flight() -> alloc::string::String {
     let (mut cmd, mut what) = (0, 0);
     // SAFETY: two plain words the C side writes, read under no lock: at
     // worst a call that just started or ended is named, which is a log line.
-    if unsafe { eclipse_rm_frontend_current(&mut cmd, &mut what) } == 0 {
-        return alloc::string::String::new();
-    }
-    let kind = match cmd {
-        0x2b => " class",
-        0x2a => " cmd",
-        0x4a => " function",
-        _ => "",
-    };
-    if kind.is_empty() {
-        alloc::format!(" in escape {cmd:#x}")
-    } else {
-        alloc::format!(" in escape {cmd:#x}{kind} {what:#x}")
-    }
+    let in_call = unsafe { eclipse_rm_frontend_current(&mut cmd, &mut what) } != 0;
+    escape_suffix(in_call, cmd, what)
 }
 
 #[cfg(not(nvrm_real))]
 fn escape_in_flight() -> alloc::string::String {
     alloc::string::String::new()
+}
+
+#[cfg(test)]
+mod escape_suffix_tests {
+    use super::*;
+
+    #[test]
+    fn an_assert_names_the_call_it_fired_in() {
+        assert_eq!(escape_suffix(false, NV_ESC_RM_ALLOC, 0x3e), "");
+        assert_eq!(
+            escape_suffix(true, NV_ESC_RM_ALLOC, 0x3e),
+            " in escape 0x2b class 0x3e"
+        );
+        assert_eq!(
+            escape_suffix(true, NV_ESC_RM_CONTROL, 0x2080012f),
+            " in escape 0x2a cmd 0x2080012f"
+        );
+        assert_eq!(
+            escape_suffix(true, NV_ESC_RM_VID_HEAP_CONTROL, 0x10),
+            " in escape 0x4a function 0x10"
+        );
+        assert_eq!(escape_suffix(true, 0x27, 7), " in escape 0x27");
+    }
 }
