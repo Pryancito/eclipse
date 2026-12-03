@@ -178,3 +178,37 @@ fn a_write_seal_and_a_future_write_seal_both_stop_a_write() {
 
     assert!(memfd_write_allowed(&not_a_memfd()));
 }
+
+/// An `mmap` that has passed the seal check but not yet installed its
+/// mapping holds `F_SEAL_WRITE` off (`EBUSY`), so the seal cannot go on
+/// between the two and the writable mapping land after it. Once the
+/// mapping is in (the guard dropped) the VMO's own mapping list answers.
+#[test]
+fn a_shared_map_under_way_holds_off_the_write_seal() {
+    let inode = sealable();
+    let under_way = memfd_shared_map(&inode, true, true).unwrap();
+    assert!(!under_way.write_sealed);
+    assert_eq!(memfd_add_seals(&inode, F_SEAL_WRITE), Err(LxError::EBUSY));
+    assert_eq!(memfd_seals(&inode), Some(0), "a refused seal was recorded");
+    // F_SEAL_FUTURE_WRITE does not care about mappings at all.
+    memfd_add_seals(&inode, F_SEAL_FUTURE_WRITE).unwrap();
+    drop(under_way);
+    memfd_add_seals(&inode, F_SEAL_WRITE).unwrap();
+
+    // A read-only mapping of a descriptor that cannot write holds nothing.
+    let other = sealable();
+    let read_only = memfd_shared_map(&other, false, false).unwrap();
+    memfd_add_seals(&other, F_SEAL_WRITE).unwrap();
+    drop(read_only);
+
+    // After the seal: a writable shared map is EPERM, a read-only one is
+    // told to drop WRITE from its ceiling.
+    assert_eq!(
+        memfd_shared_map(&other, true, true).err(),
+        Some(LxError::EPERM)
+    );
+    assert!(memfd_shared_map(&other, false, true).unwrap().write_sealed);
+    // And something that is not a memfd is left alone.
+    let none = memfd_shared_map(&not_a_memfd(), true, true).unwrap();
+    assert!(!none.write_sealed);
+}

@@ -16,11 +16,11 @@ use core::convert::TryInto;
 
 use super::nouveau_uapi;
 use super::nvidia::{
-    comptags, file_ctx, gem_quota, gem_vram, implicit_sync, nvkms_requested, pushbuf,
+    comptags, file_ctx, gem_quota, gem_vram, implicit_sync, nvkms_requested, pushbuf, vm_bind,
 };
 
 /// Each switch, and how it is read and set on this side.
-const SWITCHES: [(u64, fn() -> bool, fn(bool)); 16] = [
+const SWITCHES: [(u64, fn() -> bool, fn(bool)); 17] = [
     (
         NOUVEAU_UAPI,
         nouveau_uapi::requested,
@@ -76,6 +76,11 @@ const SWITCHES: [(u64, fn() -> bool, fn(bool)); 16] = [
         1 << 15,
         gem_quota::cap_by_placement,
         gem_quota::set_cap_by_placement,
+    ),
+    (
+        1 << 16,
+        vm_bind::unwind_enabled,
+        vm_bind::set_unwind_enabled,
     ),
 ];
 

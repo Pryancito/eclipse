@@ -660,7 +660,7 @@ impl NewChild for Process {
             _slot: crate::thread::ProcSlot::take(),
             futexes: Default::default(),
             itimers: crate::time::Itimers::forked(&linux_parent_inner.limits),
-            aspace_lock: Mutex::new(()),
+            aspace_lock: crate::fs::yielding::YieldingMutex::new(()),
             exec_gate: Default::default(),
             syscall_redirect: syscall_redirect::RedirectSlot::forked(
                 &linux_parent.syscall_redirect,
@@ -1371,7 +1371,15 @@ pub struct LinuxProcess {
     /// / inner access). Page FAULTS do not touch it — they never change the
     /// layout — so a fault on another thread cannot deadlock against a fork
     /// holding this.
-    aspace_lock: Mutex<()>,
+    ///
+    /// A waiter spins a little and then gives its CPU away
+    /// ([`crate::fs::yielding`]): the holder may be parked on this very CPU,
+    /// waiting for a server -- an `mmap` of a served device asks its driver
+    /// process with this lock held. A waiter that spun on it with
+    /// interrupts off kept the CPU from the parked holder for ever: Firefox
+    /// threads in `mprotect` and `munmap` stopped four CPUs of a real
+    /// machine ("DEADLOCK ... HOLDER cpu7 IS THE CPU PRINTING THIS").
+    aspace_lock: crate::fs::yielding::YieldingMutex<()>,
     /// `exec_update_lock`: what keeps a remote access checked against one
     /// image out of the next (see [`exec_gate`]).
     exec_gate: exec_gate::ExecGate,
@@ -1939,7 +1947,7 @@ impl LinuxProcess {
             _slot: crate::thread::ProcSlot::take(),
             futexes: Default::default(),
             itimers: Default::default(),
-            aspace_lock: Mutex::new(()),
+            aspace_lock: crate::fs::yielding::YieldingMutex::new(()),
             exec_gate: Default::default(),
             syscall_redirect: Default::default(),
             kmem: crate::kmem::KmemAccount::with_limit(0),
@@ -1972,7 +1980,7 @@ impl LinuxProcess {
     /// The process's `mmap_lock` (see the field doc): hold it across any
     /// address-space LAYOUT mutation, and across the whole of `fork`'s
     /// address-space copy. Taken BEFORE `inner` wherever both are needed.
-    pub fn aspace_lock(&self) -> &Mutex<()> {
+    pub fn aspace_lock(&self) -> &crate::fs::yielding::YieldingMutex<()> {
         &self.aspace_lock
     }
 

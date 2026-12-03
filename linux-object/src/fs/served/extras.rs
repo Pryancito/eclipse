@@ -263,6 +263,24 @@ impl ServedINode {
             BTRFS_IOC_DEFRAG | BTRFS_IOC_DEFRAG_RANGE => {
                 cache_flush(&inode, 0, self.node.size.load(Ordering::Relaxed) as usize);
             }
+            // A key is going, and the kernel's page caches of this mount
+            // may hold plaintext of the files it opens: the ones nothing maps
+            // go, written back first while the server can still encrypt the
+            // writes (Linux evicts the key's unused inodes and their pages,
+            // `try_to_lock_encrypted_files`). Which files are encrypted is
+            // the server's to know, so every unmapped cache of the mount goes;
+            // a key removal is rare, and a clean page comes back on its next
+            // read. The server keeps no table of open files, so it cannot
+            // keep an open file's key (`FILES_BUSY`): an EclipseFS mounted
+            // in the kernel does.
+            FS_IOC_REMOVE_ENCRYPTION_KEY | FS_IOC_REMOVE_ENCRYPTION_KEY_ALL_USERS => {
+                let fs = &self.fs;
+                crate::fs::file::page_cache_reclaim::forget_where(&|i| {
+                    (**i)
+                        .downcast_ref::<ServedINode>()
+                        .is_some_and(|i| Arc::ptr_eq(&i.fs, fs))
+                });
+            }
             _ => {}
         }
         let changes = changes_volume(cmd)

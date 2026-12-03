@@ -254,6 +254,47 @@ pub(super) fn sweep() {
     finish_eviction(evicted);
 }
 
+/// Drop the caches nothing maps whose file `which` picks, writing dirty
+/// pages back first; how many went. With no registry lock held, and never
+/// with a filesystem lock held either: the writeback is a filesystem write.
+///
+/// For the files whose encryption key is going (`FS_IOC_REMOVE_ENCRYPTION_KEY`):
+/// their pages are plaintext, and Linux evicts the page cache of the key's
+/// unused inodes with them (`try_to_lock_encrypted_files` ->
+/// `evict_dentries_for_decrypted_inodes`). A cache also holds its file (the
+/// page source has the inode), which the filesystem would otherwise count as
+/// a user of the key for ever. A mapped cache stays: its mapper is a user,
+/// on Linux too. One whose weak handle no longer upgrades cannot be asked
+/// about and stays as well (see [`may_evict`]).
+pub(crate) fn forget_where(which: &dyn Fn(&Arc<dyn INode>) -> bool) -> usize {
+    let mut drop_these: Vec<((usize, usize), Arc<VmObject>)> = Vec::new();
+    for (key, vmo, inode_weak, ever_shared) in candidates() {
+        let picked = inode_weak.upgrade().is_some_and(|inode| which(&inode));
+        if picked && may_evict(&inode_weak, ever_shared) {
+            drop_these.push((key, vmo));
+        }
+    }
+    if drop_these.is_empty() {
+        return 0;
+    }
+    let evicted: EvictedVmos = {
+        let mut taken = EvictedVmos::with_capacity(drop_these.len());
+        let mut registry = SHARED_FILE_VMOS.lock();
+        for (key, vmo) in drop_these.iter() {
+            if still_unmapped(&registry, key, vmo) {
+                if let Some(entry) = registry.remove(key) {
+                    taken.push(entry);
+                }
+            }
+        }
+        taken
+    };
+    let n = evicted.len();
+    drop(drop_these);
+    finish_eviction(evicted);
+    n
+}
+
 /// The record the reclaim worker walks. DEFERRED, never direct: see the module
 /// documentation for what evicting an entry runs.
 pub static RECLAIMER: kernel_hal::shrinker::Shrinker = kernel_hal::shrinker::Shrinker {

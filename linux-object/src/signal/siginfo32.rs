@@ -46,9 +46,9 @@ const NATIVE_FIELDS_AT: usize = 16;
 /// Which member of `_sifields` a `siginfo_t` carries.
 ///
 /// Linux's `enum siginfo_layout`, with the members this kernel builds. The
-/// ones it never produces (`SIL_FAULT_MCEERR`, `SIL_SYS`, `SIL_POLL`'s
-/// `si_band`, which is a `long`) are deliberately absent rather than guessed
-/// at: a layout nothing writes is a conversion nothing can test.
+/// ones it never produces (`SIL_FAULT_MCEERR`, `SIL_SYS`) are deliberately
+/// absent rather than guessed at: a layout nothing writes is a conversion
+/// nothing can test.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SiginfoLayout {
     /// `_kill`: `si_pid`, `si_uid`. Two `int`s, so only the offset moves.
@@ -62,6 +62,9 @@ pub enum SiginfoLayout {
     /// `_rt` and `_timer`, which share a shape: two `int`s and then a
     /// `sigval`, which is a pointer.
     Rt,
+    /// `_sigpoll`: `si_band`, a `long`, which halves like a pointer, and
+    /// `si_fd`. What an `O_ASYNC` file's `F_SETSIG` signal carries.
+    Poll,
 }
 
 /// Which member of the union `(si_signo, si_code)` says is live.
@@ -90,6 +93,15 @@ pub fn siginfo_layout(signo: i32, code: SignalCode) -> SiginfoLayout {
     {
         return SiginfoLayout::Fault;
     }
+    // `SIGIO`, and a real-time signal, with a `POLL_*` code: Linux's filter
+    // gives `SIGPOLL` `SIL_POLL` up to `NSIGPOLL`, and a signal past the
+    // filter (every real-time one) with a code up to `NSIGPOLL` gets it too.
+    // The one sender is an `O_ASYNC` file (`SigInfo::sigpoll`).
+    const NSIGPOLL: i32 = 6;
+    let rt_or_io = signo == Signal::SIGIO as i32 || signo >= Signal::SIGRT32 as i32;
+    if rt_or_io && code.0 <= NSIGPOLL {
+        return SiginfoLayout::Poll;
+    }
     // A positive code on a signal with no union member of its own: the two
     // `int`s are what Linux's `default` copies, and are what every sender in
     // this kernel wrote.
@@ -113,6 +125,7 @@ impl SiginfoLayout {
             SiginfoLayout::Chld => &[INT, INT, INT],
             SiginfoLayout::Fault => &[PTR],
             SiginfoLayout::Rt => &[INT, INT, PTR],
+            SiginfoLayout::Poll => &[PTR, INT],
         }
     }
 }

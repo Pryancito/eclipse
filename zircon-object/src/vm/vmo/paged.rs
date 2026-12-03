@@ -1610,6 +1610,13 @@ impl VMObjectTrait for VMObjectPaged {
         Ok(child?)
     }
 
+    fn any_mapping(&self, pred: &dyn Fn(&VmMapping) -> bool) -> bool {
+        // Collected first: `pred` runs with the family lock down, and the
+        // upgraded `Arc`s die out of it too (a last one runs `VmMapping`'s
+        // `Drop`, which takes this lock again).
+        self.live_mappings().iter().any(|m| pred(m))
+    }
+
     fn append_mapping(&self, mapping: Weak<VmMapping>) {
         let mut inner = self.get_inner_mut();
         inner.mappings.push(mapping.clone());

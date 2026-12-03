@@ -159,6 +159,12 @@ pub trait VMObjectTrait: Sync + Send {
         false
     }
 
+    /// Whether any live mapping of this object passes `pred`. Objects that
+    /// keep no list of their mappings answer `false`.
+    fn any_mapping(&self, _pred: &dyn Fn(&VmMapping) -> bool) -> bool {
+        false
+    }
+
     /// Whether this object borrows clean pages from a file page cache (the
     /// `MAP_PRIVATE` file-mapping shape).
     fn is_borrower(&self) -> bool {
@@ -992,6 +998,15 @@ impl VmObject {
     pub fn append_mapping(&self, mapping: Weak<VmMapping>) {
         self.inner.lock().mapping_count += 1;
         self.trait_.append_mapping(mapping);
+    }
+
+    /// Whether some live mapping of this object may be written through,
+    /// now or after an `mprotect`: its ceiling holds `WRITE`. The question
+    /// Linux's `mapping_writably_mapped()` answers for a file, which
+    /// `F_SEAL_WRITE` asks of a memfd's page cache before it goes on.
+    pub fn has_writable_mapping(&self) -> bool {
+        self.trait_
+            .any_mapping(&|m| m.permissions().contains(MMUFlags::WRITE))
     }
 
     /// Remove a mapping from the VMO's mapping list.

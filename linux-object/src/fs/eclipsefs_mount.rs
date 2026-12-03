@@ -382,6 +382,15 @@ impl EclipseMountFs {
                 if let Err(e) = inner.commit_if_due() {
                     warn!("eclipsefs: periodic commit failed: {:?}", e);
                 }
+                // A key removed while files used it: the ones closed since
+                // let go of it, and what the kernel still caches of the rest
+                // goes with the lock down (a cache holds its file, and the
+                // writeback of a dirty page is a filesystem write), so that
+                // they can let go of it on the next tick once they close.
+                inner.release_closed_keys();
+                let users = inner.removed_key_users();
+                drop(inner);
+                fs.drop_cached(&users);
             }
         });
     }
@@ -402,6 +411,27 @@ impl EclipseMountFs {
         let entries: Listing = Arc::new(entries.into_iter().map(|e| (e.name, e.ino)).collect());
         self.dir_cache.lock().insert(dir, entries.clone());
         Ok(entries)
+    }
+
+    /// What the kernel caches of inodes `inos` above the filesystem goes:
+    /// their cached paths, and their page caches nothing maps (dirty pages
+    /// written back first; an open file reads them again). For a key
+    /// that is being removed (`eclipsefs::ioctl::Caller::drop_cached`): the
+    /// pages are plaintext, and each cache holds its inode, which the open
+    /// check (`live`) would count as a user of the key for ever. Never with
+    /// `inner` held: the writeback goes through it.
+    pub(crate) fn drop_cached(&self, inos: &[u64]) {
+        if inos.is_empty() {
+            return;
+        }
+        let ours = |inode: &Arc<dyn INode>| {
+            inode
+                .as_any_ref()
+                .downcast_ref::<EclipseMountINode>()
+                .is_some_and(|e| core::ptr::eq(&*e.fs, self) && inos.contains(&e.ino))
+        };
+        super::dcache::forget_where(&ours);
+        super::file::page_cache_reclaim::forget_where(&ours);
     }
 
     pub(crate) fn invalidate_all_dirs(&self) {

@@ -261,6 +261,10 @@ impl Caller for Kernel<'_> {
         self.target.fs.invalidate_all_dirs();
     }
 
+    fn drop_cached(&self, inos: &[u64]) {
+        self.target.fs.drop_cached(inos);
+    }
+
     /// The device at `path` as a block device for the volume.
     fn device(&self, path: &str) -> Result<Arc<dyn eclipsefs::BlockDevice>, shared::Errno> {
         let open = || -> LxResult<Arc<dyn eclipsefs::BlockDevice>> {

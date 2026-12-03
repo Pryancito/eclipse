@@ -1972,6 +1972,48 @@ impl Stdin {
         }
     }
 
+    /// The terminal's publication counter for `events` (see
+    /// `FileLike::readiness_seq`), for the edge an `O_ASYNC` owner is
+    /// signalled on (`crate::fs::sigio_edge`). Not offered to `epoll`, whose
+    /// `EPOLLET` on a terminal stays level-reported as it was.
+    ///
+    /// `flush_ready_flag` first, for the reason
+    /// [`Stdin::subscribe_readiness`] gives: a byte `push` could only leave
+    /// in `data_ready` has not moved the counter yet.
+    pub fn readiness_seq(&self, events: crate::fs::PollEvents) -> u64 {
+        self.flush_ready_flag();
+        let mask = crate::fs::poll_events_to_bus_mask(events);
+        self.eventbus.lock().seq_for(mask)
+    }
+
+    /// Park `waker` for the next byte published on this terminal, or fire at
+    /// once if one was since `seen` (see `FileLike::subscribe_edge`). The
+    /// unsubscribe goes back through `vt_stdin`, as
+    /// [`Stdin::subscribe_readiness`]'s does.
+    pub fn subscribe_edge(
+        &self,
+        events: crate::fs::PollEvents,
+        waker: &core::task::Waker,
+        seen: u64,
+    ) -> crate::sync::ReadinessSub {
+        self.flush_ready_flag();
+        let mask = crate::fs::poll_events_to_bus_mask(events);
+        let id = self.eventbus.lock().subscribe_edge(mask, waker, seen);
+        match id {
+            Some(id) => {
+                let vt = self.vt;
+                crate::sync::ReadinessSub::try_new(move || {
+                    vt_stdin(vt).eventbus.lock().unsubscribe(id);
+                })
+                .unwrap_or_else(|| {
+                    vt_stdin(vt).eventbus.lock().unsubscribe(id);
+                    crate::sync::ReadinessSub::noop()
+                })
+            }
+            None => crate::sync::ReadinessSub::noop(),
+        }
+    }
+
     /// pop a byte from the Stdin buffer
     pub fn pop(&self) -> u8 {
         self.flush_ready_flag();

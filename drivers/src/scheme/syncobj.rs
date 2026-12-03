@@ -102,6 +102,30 @@ struct Syncobj {
     /// client's acquire point into its own timeline at a point it chooses, then
     /// waits on it, so a point that never arrives freezes that surface.
     links: Vec<Link>,
+    /// Whether the slot holds a `dma_fence_chain` -- a TIMELINE -- rather
+    /// than one binary fence (or none). Linux's `drm_syncobj` has no type:
+    /// it holds one fence, and a timeline is simply a chain in that slot.
+    /// `TIMELINE_SIGNAL` at a point, a timeline `EXEC` signal and a
+    /// `TRANSFER` to `dst_point > 0` add a chain node (`drm_syncobj_add_point`);
+    /// `SIGNAL`, `RESET`, a binary `EXEC` signal, a `sync_file` import and a
+    /// `TRANSFER` to point 0 replace the slot (`drm_syncobj_replace_fence`),
+    /// which then is no chain. Three answers follow from it
+    /// (`drm_syncobj.c`): `QUERY` reads 0 off anything that is not a chain
+    /// ([`query_point`]); a binary wait, or a `TIMELINE_WAIT` at point 0, on
+    /// a chain waits for its NEWEST submitted point, because
+    /// `dma_fence_chain_find_seqno(&fence, 0)` hands back the chain head
+    /// ([`wait_target_locked`]); and a `TIMELINE_WAIT` at a point above 0 on
+    /// something that is not a chain is EINVAL ([`chain_refuses`]).
+    ///
+    /// The counter is kept as it was -- binary is still point 1 of it -- and
+    /// this only says which of those answers applies. When in doubt it says
+    /// "chain": a driver's binary signal that goes through
+    /// [`timeline_signal`] at 1 marks one, and that only gives back today's
+    /// answers (QUERY reads the counter, and a pure binary's head IS 1). The
+    /// opposite mistake would read a Vulkan timeline semaphore as 0.
+    /// `drm.syncobj_binary=off` turns the three answers off
+    /// ([`set_binary_shape_enabled`]).
+    chain: bool,
 }
 
 impl Syncobj {
@@ -521,6 +545,9 @@ fn keep_fence_for_dependents(table: &mut SyncobjTable, handle: u32, binary_only:
         refs: 0,
         holders: alloc::vec::Vec::new(),
         links,
+        // Only links with points of their own name it: "chain" is the
+        // answer that changes nothing (see the field).
+        chain: true,
     });
     let n = FENCES_KEPT.fetch_add(1, Ordering::Relaxed);
     if (n as u32) < MAX_STALL_REPORTS {
@@ -1361,7 +1388,7 @@ pub fn attach_hw_fence(
     binary: bool,
 ) -> bool {
     if fence_landed(fence_va, payload) {
-        return timeline_signal(handle, point);
+        return signal_point(handle, point, Some(!binary));
     }
     let deferred = {
         let mut table = TABLE.lock();
@@ -1379,6 +1406,14 @@ pub fn attach_hw_fence(
             return false;
         };
         let cur = obj.point;
+        // A timeline signal adds a chain node, a binary one in binary range
+        // replaces the slot (see [`Syncobj::chain`]). A binary signal on a
+        // handle already driven past 1 is left as it stands, as below.
+        if !binary {
+            obj.chain = true;
+        } else if cur <= 1 {
+            obj.chain = false;
+        }
         if binary && cur <= 1 {
             // Whoever still waits on the fence this replaces keeps it.
             keep_fence_for_dependents(&mut table, handle, true);
@@ -1517,6 +1552,7 @@ pub fn create(signaled: bool) -> u32 {
         refs: 1,
         holders: alloc::vec::Vec::new(),
         links: Vec::new(),
+        chain: false,
     });
     handle
 }
@@ -1681,6 +1717,7 @@ fn try_create_capped(pid: u64, signaled: bool, cap: usize) -> Result<u32, Create
         refs: 1,
         holders,
         links: Vec::new(),
+        chain: false,
     });
     Ok(handle)
 }
@@ -1932,9 +1969,11 @@ pub fn without_fence(handles: &[u32], points: Option<&[u64]>) -> Option<usize> {
 }
 
 /// Binary signal (point = 1). Returns `false` if `handle` is unknown.
+/// `drm_syncobj_signal_ioctl` installs a signaled stub fence in the slot,
+/// so it holds no chain afterwards ([`Syncobj::chain`]).
 #[cfg(not(feature = "process"))]
 pub fn signal(handle: u32) -> bool {
-    timeline_signal(handle, 1)
+    signal_point(handle, 1, Some(false))
 }
 
 /// Sets a syncobj's timeline point directly (`SYNCOBJ_TIMELINE_SIGNAL`, and
@@ -1944,11 +1983,22 @@ pub fn signal(handle: u32) -> bool {
 /// later one). Returns `false` if `handle` is unknown.
 #[cfg(not(feature = "process"))]
 pub fn timeline_signal(handle: u32, point: u64) -> bool {
+    // A point adds a chain node (`drm_syncobj_add_point`). Point 0 is left
+    // as it always was here, and so is what the slot holds.
+    signal_point(handle, point, (point > 0).then_some(true))
+}
+
+/// [`timeline_signal`], and what the slot holds afterwards when `chain`
+/// says (see [`Syncobj::chain`]).
+fn signal_point(handle: u32, point: u64, chain: Option<bool>) -> bool {
     let (new_point, deferred) = {
         let mut table = TABLE.lock();
         let Some(obj) = table.objects.iter_mut().find(|o| o.handle == handle) else {
             return false;
         };
+        if let Some(chain) = chain {
+            obj.chain = chain;
+        }
         if point > obj.point {
             obj.point = point;
         }
@@ -2087,6 +2137,8 @@ pub fn import_snapshot(dst: u32, src: u32, target: u64) -> bool {
         };
         let had_link = !obj.links.is_empty();
         obj.links.clear();
+        // The import replaces the slot: no chain any more.
+        obj.chain = false;
         let adv = if reached {
             let before = obj.point;
             obj.point = obj.point.max(1);
@@ -2155,17 +2207,7 @@ pub fn transfer(dst: u32, dst_point: u64, src: u32, src_point: u64) -> bool {
             // the source still had work pending: Mesa's many-to-many
             // transfer moves its temporary timeline at point 0 into every
             // signal semaphore, and they signaled behind one wait of N.
-            let in_flight = table
-                .pending
-                .iter()
-                .filter(|f| f.handle == src)
-                .map(|f| f.point)
-                .max()
-                .unwrap_or(0);
-            src_eff
-                .max(in_flight)
-                .max(promised_point(&table, src))
-                .max(1)
+            head_point_locked(&table, src).unwrap_or(1)
         } else {
             src_point
         };
@@ -2229,6 +2271,10 @@ pub fn transfer(dst: u32, dst_point: u64, src: u32, src_point: u64) -> bool {
         if binary {
             obj.links.clear();
         }
+        // `drm_syncobj_transfer_to_binary` replaces the slot only for
+        // `dst_point` 0; any other point is a chain node, 1 included, which
+        // the counter here handles as the binary slot all the same.
+        obj.chain = dst_point > 0;
         // `signaled` = dst advanced (wake waiters on the landed point).
         // `submitted` = a HW fence was attached but has not landed yet — same
         // announcement [`attach_hw_fence`] makes, so SYNCOBJ_EVENTFD /
@@ -2347,6 +2393,8 @@ pub fn merge_fences(fences: &[(u32, u64)]) -> u32 {
                 ANY_LINKS.store(true, Ordering::Relaxed);
                 alloc::vec![Link { deps, dst_point: 1 }]
             },
+            // A `dma_fence_array`: one fence, not a chain.
+            chain: false,
         });
         if tainted {
             mark_errored(&mut table, handle, 0, 1);
@@ -2434,6 +2482,7 @@ pub fn reset(handle: u32) -> bool {
             return false;
         };
         obj.point = 0;
+        obj.chain = false;
         let dropped_link = !obj.links.is_empty();
         obj.links.clear();
         // Every fence, not just the ones inside binary range: `SYNCOBJ_RESET` is
@@ -2536,6 +2585,132 @@ fn query_inner(handle: u32, last_submitted: bool) -> Option<u64> {
     };
     deferred.run();
     r
+}
+
+/// The binary model of `drm_syncobj.c` ([`Syncobj::chain`]), ON by default.
+/// `drm.syncobj_binary=off` gives back the answers from before it: QUERY
+/// reads the counter whatever the slot holds, a wait at point 0 waits for
+/// point 1, and a `TIMELINE_WAIT` above 0 on a binary syncobj is a wait.
+static BINARY_SHAPE: AtomicBool = AtomicBool::new(true);
+
+/// `drm.syncobj_binary`: see [`BINARY_SHAPE`].
+pub fn set_binary_shape_enabled(on: bool) {
+    BINARY_SHAPE.store(on, Ordering::Relaxed);
+}
+
+fn binary_shape() -> bool {
+    BINARY_SHAPE.load(Ordering::Relaxed)
+}
+
+/// `SYNCOBJ_QUERY` as the ioctl answers it: [`query`] / [`query_submitted`],
+/// except that a syncobj whose slot holds no chain reads 0.
+/// `drm_syncobj_query_ioctl` takes the point off a `dma_fence_chain` and
+/// answers 0 for any other fence, signaled or not. Only for the ioctl: the
+/// rest of the tree asks [`query`] whether point 1 of a binary fence has been
+/// reached, and that question keeps its answer.
+#[cfg(not(feature = "process"))]
+pub fn query_point(handle: u32, last_submitted: bool) -> Option<u64> {
+    let point = query_inner(handle, last_submitted)?;
+    if !binary_shape() {
+        return Some(point);
+    }
+    let chain = TABLE
+        .lock()
+        .objects
+        .iter()
+        .find(|o| o.handle == handle)
+        .is_none_or(|o| o.chain);
+    Some(if chain { point } else { 0 })
+}
+
+/// The newest point `handle` has been given: reached, in flight on the GPU,
+/// or promised by a link -- the head of its chain, which is what
+/// `drm_syncobj_find_fence` at point 0 hands back. Floored at 1, the point
+/// of an unsignaled binary fence (see [`export_snapshot`]). `None` for an
+/// unknown handle. Callers hold the table lock, resolved.
+fn head_point_locked(table: &SyncobjTable, handle: u32) -> Option<u64> {
+    let reached = effective_point(table, handle, LINK_DEPTH)?;
+    let in_flight = table
+        .pending
+        .iter()
+        .filter(|f| f.handle == handle)
+        .map(|f| f.point)
+        .max()
+        .unwrap_or(0);
+    Some(
+        reached
+            .max(in_flight)
+            .max(promised_point(table, handle))
+            .max(1),
+    )
+}
+
+/// The point a wait on `handle` asks for, `point` being what the caller
+/// named (`None` for a binary `SYNCOBJ_WAIT`). Above 0 it is that point.
+/// At 0 it was always 1 here, the binary fence; but on a timeline Linux
+/// waits on the chain HEAD (`dma_fence_chain_find_seqno` at 0 leaves the
+/// fence alone), so the wait covers the newest submitted point. Reading 0
+/// as 1 on a timeline returned as soon as its first point had landed while
+/// later work was still running -- a wait that passed early, the one
+/// divergence of the old model in the unsafe direction. Callers hold the
+/// table lock, resolved.
+fn wait_target_locked(table: &SyncobjTable, handle: u32, point: Option<u64>) -> u64 {
+    match point {
+        Some(p) if p > 0 => p,
+        _ if binary_shape()
+            && table
+                .objects
+                .iter()
+                .find(|o| o.handle == handle)
+                .is_some_and(|o| o.chain) =>
+        {
+            head_point_locked(table, handle).unwrap_or(1)
+        }
+        _ => 1,
+    }
+}
+
+/// Every wait target of `handles` ([`wait_target_locked`]), taken once: the
+/// ioctl's sleeper waits for the chain head as it stood when the wait began,
+/// as Linux takes the fence once, not for a head that keeps moving while
+/// another thread submits.
+#[cfg(not(feature = "process"))]
+pub fn wait_targets(handles: &[u32], points: Option<&[u64]>) -> Vec<u64> {
+    let (r, deferred) = {
+        let mut table = TABLE.lock();
+        let d = resolve_locked(&mut table);
+        let r = handles
+            .iter()
+            .enumerate()
+            .map(|(i, &h)| wait_target_locked(&table, h, points.map(|p| p[i])))
+            .collect();
+        (r, d)
+    };
+    deferred.run();
+    r
+}
+
+/// `TIMELINE_WAIT` without `WAIT_FOR_SUBMIT` or `WAIT_AVAILABLE`: the first
+/// handle asked for a point above 0 whose slot holds no chain. Linux's
+/// `dma_fence_chain_find_seqno` is EINVAL for a point above 0 on a fence
+/// that is not a chain, so `drm_syncobj_array_wait_timeout` refuses it
+/// before waiting. Points above the counter already were EINVAL here (see
+/// [`without_fence`]); point 1 of a signaled binary syncobj passed. Not for
+/// a driver's own waits: `EXEC` names a binary sync at point 1.
+#[cfg(not(feature = "process"))]
+pub fn chain_refuses(handles: &[u32], points: &[u64]) -> Option<usize> {
+    if !binary_shape() {
+        return None;
+    }
+    let table = TABLE.lock();
+    handles.iter().zip(points).position(|(&h, &p)| {
+        p > 0
+            && table
+                .objects
+                .iter()
+                .find(|o| o.handle == h)
+                .is_some_and(|o| !o.chain)
+    })
 }
 
 pub enum WaitOutcome {
@@ -2658,7 +2833,10 @@ fn wait_ready_inner(
             // to recycle command buffers the GPU was still reading. Flooring to
             // 1 is what the rest of this module already does (`export_snapshot`,
             // `transfer`, the eventfd registry).
-            let target = points.map(|p| p[i]).unwrap_or(1).max(1);
+            //
+            // At 0 on a timeline the target is its newest submitted point,
+            // not 1: see [`wait_target_locked`].
+            let target = wait_target_locked(&table, h, points.map(|p| p[i]));
             let pending_covers = available_only && submitted_locked(&table, h, target, LINK_DEPTH);
             if point >= target || pending_covers {
                 signaled_count += 1;
@@ -2704,6 +2882,7 @@ fn wait_inner(
         }
     };
     let mut probes = 0u32;
+    let mut targets: Vec<u64> = Vec::with_capacity(handles.len());
     loop {
         WAIT_TABLE_PROBES.fetch_add(1, Ordering::Relaxed);
         let mut signaled_count = 0usize;
@@ -2730,7 +2909,14 @@ fn wait_inner(
                 // to recycle command buffers the GPU was still reading. Flooring to
                 // 1 is what the rest of this module already does (`export_snapshot`,
                 // `transfer`, the eventfd registry).
-                let target = points.map(|p| p[i]).unwrap_or(1).max(1);
+                //
+                // At 0 on a timeline the target is its newest submitted
+                // point, taken on the first look and kept: see
+                // [`wait_target_locked`] and [`wait_targets`].
+                if targets.len() <= i {
+                    targets.push(wait_target_locked(&table, h, points.map(|p| p[i])));
+                }
+                let target = targets[i];
                 let pending_covers =
                     available_only && submitted_locked(&table, h, target, LINK_DEPTH);
                 let ordered = match ordered_ctx {

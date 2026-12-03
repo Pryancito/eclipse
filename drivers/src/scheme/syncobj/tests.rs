@@ -15,6 +15,7 @@ fn pending_hw_fence(handle: u32, point: u64) -> Option<(usize, u64, u32, u32)> {
 }
 use crate::nvme::nvme_queue::test_clock;
 
+mod binary_shape;
 mod kept_fence;
 use core::cell::RefCell;
 

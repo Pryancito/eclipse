@@ -1329,6 +1329,18 @@ fn primary_main(config: kernel_hal::KernelConfig) {
                      dibujado (puede aparecer tearing)"
                 );
             }
+            // The binary model of `drm_syncobj.c`, ON by default: a binary
+            // wait on a timeline waits for its newest submitted point (not
+            // for point 1), QUERY reads 0 off a binary syncobj, and
+            // TIMELINE_WAIT above 0 on one is EINVAL. `drm.syncobj_binary=off`
+            // gives back the old answers.
+            if kernel_hal::cmdline::is_off(&options.cmdline, "drm.syncobj_binary") {
+                kernel_hal::drivers::scheme::syncobj::set_binary_shape_enabled(false);
+                klog_info!(
+                    "Eclipse: drm.syncobj_binary=off -- un syncobj binario vuelve a ser el \
+                     punto 1 del contador (QUERY lee 1, una espera binaria pasa en el 1)"
+                );
+            }
             // GEM handles per open file, ON by default: a GEM_CLOSE closes a
             // reference of the file it comes on (EINVAL for one that file does
             // not hold, as Linux answers), and a closed file's handles are
@@ -1616,6 +1628,17 @@ fn primary_main(config: kernel_hal::KernelConfig) {
                 klog_info!(
                     "Eclipse: nvidia.gem_mappable=off -- VRAM|MAPPABLE queda en VRAM sin \
                      mapeo de CPU (vkMapMemory falla en esa memoria)"
+                );
+            }
+            // A VM_BIND whose op the RM refuses part-way puts back what its
+            // earlier ops (and the failed MAP's own replace) changed, ON by
+            // default, as nouveau's uvmm unwinds. `nvidia.vm_bind_unwind=off`
+            // leaves them applied, as before.
+            if kernel_hal::cmdline::is_off(&options.cmdline, "nvidia.vm_bind_unwind") {
+                kernel_hal::drivers::set_vm_bind_unwind_enabled(false);
+                klog_info!(
+                    "Eclipse: nvidia.vm_bind_unwind=off -- un VM_BIND que el RM rechaza a \
+                     medias deja aplicadas las ops anteriores"
                 );
             }
             // GEM_NEW's 256 MiB single-object cap, ON by default only for
