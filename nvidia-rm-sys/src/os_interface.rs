@@ -1032,7 +1032,11 @@ fn log_raw_cstr(str_: *const c_char) {
             let eclipse_diag = s.contains("ECLIPSE-GR");
             if LIVE_ECHO.load(Ordering::Relaxed) || xid || assert_fresh {
                 if assert_fresh {
-                    log::error!("[nvidia-rm] {} (identical repeats suppressed)", s);
+                    log::error!(
+                        "[nvidia-rm] {} (identical repeats suppressed){}",
+                        s,
+                        escape_in_flight()
+                    );
                 } else {
                     log::error!("[nvidia-rm] {}", s);
                 }
@@ -2230,4 +2234,36 @@ mod interface_tests {
             );
         });
     }
+}
+
+/// For an RM assert's line: the front-end call it fired in, as ` in escape
+/// 0x2b class 0x3e` (the class of an RM_ALLOC, the control of an RM_CONTROL,
+/// the function of an RM_VID_HEAP_CONTROL), or nothing outside one.
+#[cfg(nvrm_real)]
+fn escape_in_flight() -> alloc::string::String {
+    extern "C" {
+        fn eclipse_rm_frontend_current(cmd: *mut NvU32, what: *mut NvU32) -> NvBool;
+    }
+    let (mut cmd, mut what) = (0, 0);
+    // SAFETY: two plain words the C side writes, read under no lock: at
+    // worst a call that just started or ended is named, which is a log line.
+    if unsafe { eclipse_rm_frontend_current(&mut cmd, &mut what) } == 0 {
+        return alloc::string::String::new();
+    }
+    let kind = match cmd {
+        0x2b => " class",
+        0x2a => " cmd",
+        0x4a => " function",
+        _ => "",
+    };
+    if kind.is_empty() {
+        alloc::format!(" in escape {cmd:#x}")
+    } else {
+        alloc::format!(" in escape {cmd:#x}{kind} {what:#x}")
+    }
+}
+
+#[cfg(not(nvrm_real))]
+fn escape_in_flight() -> alloc::string::String {
+    alloc::string::String::new()
 }
