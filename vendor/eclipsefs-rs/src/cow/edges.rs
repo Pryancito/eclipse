@@ -1054,6 +1054,69 @@ fn shared_reads_of_encrypted_blocks() {
     assert_eq!(buf, data);
 }
 
+/// `FS_IOC_REMOVE_ENCRYPTION_KEY` with a file still open: the master goes
+/// at once, so nothing new can be opened or created, but the open file
+/// keeps its own key and reads on (`try_to_lock_encrypted_files`,
+/// fs/crypto/keyring.c). The removal says `FILES_BUSY`, the key is
+/// "incompletely removed" until the file closes, and then it is gone.
+#[test]
+fn a_removed_key_stays_with_the_files_still_open() {
+    let (mut fs, dir, id) = vault();
+    let held = fs.create(dir, "held", FileKind::Regular, 0o600, 0).unwrap();
+    let idle = fs.create(dir, "idle", FileKind::Regular, 0o600, 0).unwrap();
+    let data: Vec<u8> = (0..2 * BS).map(|i| (i * 7) as u8).collect();
+    fs.write(held, 0, &data).unwrap();
+    fs.write(idle, 0, &data).unwrap();
+    // Only `held` is open (the directory is not).
+    let open = open_one(&mut fs, held);
+
+    assert_eq!(fs.remove_encryption_key(&id), Ok(true), "files busy");
+    assert_eq!(
+        fs.encryption_key_status(&id),
+        KeyStatus::IncompletelyRemoved
+    );
+    assert!(!fs.encryption_key_present(&id));
+    let mut buf = vec![0u8; data.len()];
+    assert_eq!(fs.read(held, 0, &mut buf).unwrap(), data.len());
+    assert_eq!(buf, data, "the open file lost its key");
+    assert_eq!(fs.read(idle, 0, &mut buf).err(), Some(Error::NoKey));
+    // The directory let its key go: no new name in it.
+    assert_eq!(
+        fs.create(dir, "new", FileKind::Regular, 0o600, 0).err(),
+        Some(Error::NoKey)
+    );
+    // Asking again while it is still open: still busy, not ENOKEY.
+    assert_eq!(fs.remove_encryption_key(&id), Ok(true));
+
+    // The last close finishes the removal.
+    open.store(0, core::sync::atomic::Ordering::Relaxed);
+    assert!(!fs.release_closed_keys(), "nothing is left busy");
+    assert_eq!(fs.encryption_key_status(&id), KeyStatus::Absent);
+    assert_eq!(fs.read(held, 0, &mut buf).err(), Some(Error::NoKey));
+    assert_eq!(fs.remove_encryption_key(&id), Err(Error::NotFound));
+
+    // Nothing open at all: removed outright.
+    fs.add_encryption_key(&[0x42; 64]).unwrap();
+    assert_eq!(fs.read(held, 0, &mut buf).unwrap(), data.len());
+    assert_eq!(fs.remove_encryption_key(&id), Ok(false));
+    assert_eq!(fs.encryption_key_status(&id), KeyStatus::Absent);
+}
+
+/// The key comes back while it is incompletely removed: present again, and
+/// the files keep the keys they had.
+#[test]
+fn a_key_added_back_while_busy_is_present_again() {
+    let (mut fs, dir, id) = vault();
+    let held = fs.create(dir, "held", FileKind::Regular, 0o600, 0).unwrap();
+    fs.write(held, 0, b"x").unwrap();
+    let _open = open_one(&mut fs, held);
+    assert_eq!(fs.remove_encryption_key(&id), Ok(true));
+    fs.add_encryption_key(&[0x42; 64]).unwrap();
+    assert_eq!(fs.encryption_key_status(&id), KeyStatus::Present);
+    assert_eq!(fs.encryption_key_users(&id), vec![held]);
+    fs.create(dir, "new", FileKind::Regular, 0o600, 0).unwrap();
+}
+
 #[test]
 fn a_subvolume_cannot_move_into_an_encrypted_directory() {
     let (mut fs, dir, _) = vault();

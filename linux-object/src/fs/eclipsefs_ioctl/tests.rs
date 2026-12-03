@@ -1917,35 +1917,40 @@ fn an_encrypted_directory_locks_and_unlocks_like_fscrypt() {
     assert_eq!(key_status(&ctx, top, &id), FSCRYPT_KEY_STATUS_PRESENT);
 
     let vault = root.create("vault", FileType::Dir, 0o700).unwrap();
-    let vfd = ctx.open(vault.clone(), OpenFlags::RDONLY);
-    ctx.ioctl(vfd, FS_IOC_SET_ENCRYPTION_POLICY, &mut policy_v2(&id))
+    // The vault and its file are opened by another process, which is gone
+    // before the lock: a file still open would keep its key (see
+    // `a_removed_key_stays_with_the_files_still_open`).
+    let held = Ctx::root();
+    let vfd = held.open(vault.clone(), OpenFlags::RDONLY);
+    held.ioctl(vfd, FS_IOC_SET_ENCRYPTION_POLICY, &mut policy_v2(&id))
         .unwrap();
     let mut ex = vec![0u8; 8 + FSCRYPT_POLICY_V2_SIZE];
     put64(&mut ex, 0, FSCRYPT_POLICY_V2_SIZE as u64);
-    ctx.ioctl(vfd, FS_IOC_GET_ENCRYPTION_POLICY_EX, &mut ex)
+    held.ioctl(vfd, FS_IOC_GET_ENCRYPTION_POLICY_EX, &mut ex)
         .unwrap();
     assert_eq!(get64(&ex, 0), FSCRYPT_POLICY_V2_SIZE as u64);
     assert_eq!(ex[8..], policy_v2(&id)[..]);
     // The old call cannot describe a v2 policy.
     assert_eq!(
-        ctx.ioctl(vfd, FS_IOC_GET_ENCRYPTION_POLICY, &mut [0u8; 12]),
+        held.ioctl(vfd, FS_IOC_GET_ENCRYPTION_POLICY, &mut [0u8; 12]),
         Err(LxError::EINVAL)
     );
     let mut flags = [0u8; 4];
-    ctx.ioctl(vfd, FS_IOC_GETFLAGS, &mut flags).unwrap();
+    held.ioctl(vfd, FS_IOC_GETFLAGS, &mut flags).unwrap();
     assert_ne!(u32::from_le_bytes(flags) & 0x800, 0);
 
     let data = pattern(20_000, 7);
     let f = file_with(&vault, "secret.txt", &data);
-    let ffd = ctx.open(f.clone(), OpenFlags::RDONLY);
+    let ffd = held.open(f.clone(), OpenFlags::RDONLY);
     let mut nonce = [0u8; 16];
-    ctx.ioctl(ffd, FS_IOC_GET_ENCRYPTION_NONCE, &mut nonce)
+    held.ioctl(ffd, FS_IOC_GET_ENCRYPTION_NONCE, &mut nonce)
         .unwrap();
     let mut dir_nonce = [0u8; 16];
-    ctx.ioctl(vfd, FS_IOC_GET_ENCRYPTION_NONCE, &mut dir_nonce)
+    held.ioctl(vfd, FS_IOC_GET_ENCRYPTION_NONCE, &mut dir_nonce)
         .unwrap();
     assert_ne!(nonce, dir_nonce);
     assert_eq!(names(&vault), ["secret.txt"]);
+    drop((held, f, vault));
 
     // Lock: names become no-key names, the data and new names need the
     // key.
@@ -1954,10 +1959,11 @@ fn an_encrypted_directory_locks_and_unlocks_like_fscrypt() {
         .unwrap();
     assert_eq!(get32(&rm, 40), 0);
     assert_eq!(key_status(&ctx, top, &id), FSCRYPT_KEY_STATUS_ABSENT);
+    let vault = root.find("vault").unwrap();
     let hidden = names(&vault);
     assert_eq!(hidden.len(), 1);
     assert_ne!(hidden[0], "secret.txt");
-    assert!(vault.find(&hidden[0]).is_ok());
+    let f = vault.find(&hidden[0]).unwrap();
     let mut buf = [0u8; 16];
     assert_eq!(f.read_at(0, &mut buf), Err(FsError::NoKey));
     assert_eq!(
@@ -1984,6 +1990,111 @@ fn an_encrypted_directory_locks_and_unlocks_like_fscrypt() {
     let fs = mount(&disk);
     let vault = fs.root_inode().find("vault").unwrap();
     assert!(vault.find("secret.txt").is_err());
+}
+
+/// `FS_IOC_REMOVE_ENCRYPTION_KEY` while a file is open, as
+/// `fscrypt_ioctl_remove_key` does it (Documentation/filesystems/fscrypt.rst):
+/// the call succeeds with `FILES_BUSY`, the open file reads on, the key is
+/// `INCOMPLETELY_REMOVED`, nothing else can be read, and the plaintext the
+/// kernel cached of the files nobody uses is dropped. Once the last user
+/// closes, removing again finishes it. Every key used to go at once, so an
+/// open file turned to ENOKEY in the middle of a read, the answer said no
+/// file was busy, and closed files' plaintext pages stayed in RAM.
+#[test]
+fn a_key_removed_under_an_open_file_is_incompletely_removed() {
+    use super::super::file::{cache_vmo_of, REGISTRY_TEST_LOCK};
+    let _registry = REGISTRY_TEST_LOCK.lock();
+    let disk = formatted(16 << 20);
+    let fs = mount(&disk);
+    let root = fs.root_inode();
+    let ctx = Ctx::root();
+    let top = ctx.open(root.clone(), OpenFlags::RDONLY);
+    let id = add_key(&ctx, top, &[0x44u8; 64]).unwrap();
+    let vault = root.create("vault", FileType::Dir, 0o700).unwrap();
+    let vfd = ctx.open(vault.clone(), OpenFlags::RDONLY);
+    ctx.ioctl(vfd, FS_IOC_SET_ENCRYPTION_POLICY, &mut policy_v2(&id))
+        .unwrap();
+    let data = pattern(3 * 4096, 9);
+    let f = file_with(&vault, "f", &data);
+    let open = Ctx::root();
+    open.open(f.clone(), OpenFlags::RDONLY);
+
+    // A sibling nobody has open, whose pages the kernel cached (a mapping
+    // that is gone): plaintext in RAM, and a cache that holds the file.
+    let g = file_with(&vault, "g", &data);
+    {
+        let gf = File::new(g.clone(), OpenFlags::RDWR, String::from("/efs-test/g"));
+        let (vmo, _) = gf.get_vmo_shared(0, data.len()).unwrap();
+        let mut page = vec![0u8; 4096];
+        vmo.read(0, &mut page).unwrap();
+        assert_eq!(page, data[..4096]);
+    }
+    assert!(cache_vmo_of(&g).is_some());
+    drop(g);
+
+    let mut rm = key_spec(&id, 64);
+    ctx.ioctl(top, FS_IOC_REMOVE_ENCRYPTION_KEY, &mut rm)
+        .unwrap();
+    assert_eq!(
+        get32(&rm, 40),
+        FSCRYPT_KEY_REMOVAL_STATUS_FLAG_FILES_BUSY,
+        "files still use the key"
+    );
+    assert_eq!(
+        key_status(&ctx, top, &id),
+        FSCRYPT_KEY_STATUS_INCOMPLETELY_REMOVED
+    );
+    assert_eq!(read_all(&f), data, "the open file lost its key");
+    let g = vault.find("g").unwrap();
+    assert!(
+        cache_vmo_of(&g).is_none(),
+        "the plaintext pages of a file nobody uses stayed cached"
+    );
+    let mut buf = [0u8; 16];
+    assert_eq!(g.read_at(0, &mut buf), Err(FsError::NoKey));
+    drop(g);
+
+    // The last users close (the file, and the directory, whose names are
+    // encrypted with a key of their own): removing again finishes it.
+    drop((open, f, vault));
+    ctx.files.lock().truncate(1);
+    let mut rm = key_spec(&id, 64);
+    ctx.ioctl(top, FS_IOC_REMOVE_ENCRYPTION_KEY, &mut rm)
+        .unwrap();
+    assert_eq!(get32(&rm, 40), 0);
+    assert_eq!(key_status(&ctx, top, &id), FSCRYPT_KEY_STATUS_ABSENT);
+    let vault = root.find("vault").unwrap();
+    assert_ne!(names(&vault), ["f", "g"]);
+}
+
+/// Without a second `REMOVE`: the status query itself sees that the last
+/// user closed, and says `ABSENT` (Linux drops the inode, and with it the
+/// key, at its last `iput`).
+#[test]
+fn an_incompletely_removed_key_is_absent_once_its_last_file_closes() {
+    let disk = formatted(16 << 20);
+    let fs = mount(&disk);
+    let root = fs.root_inode();
+    let ctx = Ctx::root();
+    let top = ctx.open(root.clone(), OpenFlags::RDONLY);
+    let id = add_key(&ctx, top, &[0x45u8; 64]).unwrap();
+    let vault = root.create("vault", FileType::Dir, 0o700).unwrap();
+    let vfd = ctx.open(vault.clone(), OpenFlags::RDONLY);
+    ctx.ioctl(vfd, FS_IOC_SET_ENCRYPTION_POLICY, &mut policy_v2(&id))
+        .unwrap();
+    let f = file_with(&vault, "f", b"secret");
+    drop(vault);
+    ctx.files.lock().truncate(1);
+    let mut rm = key_spec(&id, 64);
+    ctx.ioctl(top, FS_IOC_REMOVE_ENCRYPTION_KEY, &mut rm)
+        .unwrap();
+    assert_eq!(get32(&rm, 40), FSCRYPT_KEY_REMOVAL_STATUS_FLAG_FILES_BUSY);
+    assert_eq!(
+        key_status(&ctx, top, &id),
+        FSCRYPT_KEY_STATUS_INCOMPLETELY_REMOVED
+    );
+    drop(f);
+    assert_eq!(key_status(&ctx, top, &id), FSCRYPT_KEY_STATUS_ABSENT);
 }
 
 #[test]

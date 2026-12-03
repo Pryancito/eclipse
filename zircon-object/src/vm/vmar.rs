@@ -1,6 +1,8 @@
 use super::page_flags::PageFlags;
 #[path = "vmar/discard.rs"]
 mod discard;
+#[path = "vmar/mapping_query.rs"]
+mod mapping_query;
 #[path = "vmar/top_down.rs"]
 mod top_down;
 #[path = "vmar_vm_size.rs"]
@@ -2727,14 +2729,6 @@ pub struct VmMapping {
 /// Pages `VmMapping::map_committed` asks the object for, and installs, at
 /// a time: 128 is 5 KiB of kernel stack for the two arrays.
 const FORK_MAP_BATCH: usize = 128;
-
-impl VmMapping {
-    /// The VMO this mapping covers. Used by `msync` to write back shared
-    /// file-backed objects without walking internal VMAR state again.
-    pub fn vmo(&self) -> &Arc<VmObject> {
-        &self.vmo
-    }
-}
 
 #[derive(Debug, Clone)]
 struct VmMappingInner {

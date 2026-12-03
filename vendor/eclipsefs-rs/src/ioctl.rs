@@ -58,8 +58,8 @@ use core::convert::TryInto;
 
 use crate::cowfmt::{handle, split, FIRST_INO, FS_TREE};
 use crate::{
-    BlockDevice, Compression, EclipseFS, EncryptionPolicy, Error, FileKind, InodeStat, Profile,
-    Tier,
+    BlockDevice, Compression, EclipseFS, EncryptionPolicy, Error, FileKind, InodeStat, KeyStatus,
+    Profile, Tier,
 };
 
 /// A Linux `errno`, positive.
@@ -138,6 +138,9 @@ pub const FSCRYPT_ADD_KEY_ARG: usize = 80;
 pub const FSCRYPT_MAX_KEY_SIZE: usize = 64;
 pub const FSCRYPT_KEY_STATUS_ABSENT: u32 = 1;
 pub const FSCRYPT_KEY_STATUS_PRESENT: u32 = 2;
+pub const FSCRYPT_KEY_STATUS_INCOMPLETELY_REMOVED: u32 = 3;
+/// `removal_status_flags`: files still use the removed key.
+pub const FSCRYPT_KEY_REMOVAL_STATUS_FLAG_FILES_BUSY: u32 = 0x1;
 pub const FSCRYPT_KEY_STATUS_FLAG_ADDED_BY_SELF: u32 = 1;
 
 // btrfs (`include/uapi/linux/btrfs.h`).
@@ -283,6 +286,14 @@ pub trait Caller {
     /// What every directory's entries look like may have changed (a key
     /// came or went, and encrypted names with it).
     fn all_dirs_changed(&self) {}
+    /// The keys of inodes `inos` are about to go: what is cached of them
+    /// above the filesystem -- plaintext pages, looked-up names -- goes
+    /// first (dirty pages written back), except pages a mapping still
+    /// shows, so that the filesystem's open check sees only real users:
+    /// open files and mappings (Linux evicts the key's unused inodes and
+    /// their page cache in `try_to_lock_encrypted_files`). An open file
+    /// whose pages went reads them again through the key it keeps.
+    fn drop_cached(&self, _inos: &[u64]) {}
     /// The block device at `path`, to add to the volume.
     fn device(&self, _path: &str) -> Result<Arc<dyn BlockDevice>, Errno> {
         Err(EOPNOTSUPP)
@@ -905,24 +916,43 @@ fn fscrypt<C: Caller>(c: &C, ino: u64, cmd: u32, buf: &mut [u8]) -> Result<usize
             if buf[FSCRYPT_KEY_SPEC..].iter().any(|&b| b != 0) {
                 return Err(EINVAL);
             }
-            match run(c, |fs| fs.remove_encryption_key(&id)) {
+            let users = c.with(|fs| fs.encryption_key_users(&id));
+            c.drop_cached(&users);
+            let busy = match run(c, |fs| fs.remove_encryption_key(&id)) {
                 Err(ENOENT) => return Err(ENOKEY),
                 r => r?,
-            }
-            // `removal_status_flags`: every file let go of the key.
-            put32(buf, FSCRYPT_KEY_SPEC, 0);
+            };
+            // `removal_status_flags`: files still open keep the key until
+            // their last close (`FILES_BUSY`), or every file let go of it.
+            let flags = if busy {
+                FSCRYPT_KEY_REMOVAL_STATUS_FLAG_FILES_BUSY
+            } else {
+                0
+            };
+            put32(buf, FSCRYPT_KEY_SPEC, flags);
             c.all_dirs_changed();
         }
         FS_IOC_GET_ENCRYPTION_KEY_STATUS => {
             let id = key_identifier(buf)?;
-            let present = run(c, |fs| fs.encryption_key_present(&id))?;
+            // Files closed since the removal let go of their keys first.
+            let users = c.with(|fs| fs.removed_key_users());
+            if !users.is_empty() {
+                c.drop_cached(&users);
+            }
+            let status = run(c, |fs| fs.encryption_key_status(&id))?;
             buf[64..].fill(0);
-            if present {
-                put32(buf, 64, FSCRYPT_KEY_STATUS_PRESENT);
-                put32(buf, 68, FSCRYPT_KEY_STATUS_FLAG_ADDED_BY_SELF);
-                put32(buf, 72, 1);
-            } else {
-                put32(buf, 64, FSCRYPT_KEY_STATUS_ABSENT);
+            match status {
+                KeyStatus::Present => {
+                    put32(buf, 64, FSCRYPT_KEY_STATUS_PRESENT);
+                    put32(buf, 68, FSCRYPT_KEY_STATUS_FLAG_ADDED_BY_SELF);
+                    put32(buf, 72, 1);
+                }
+                // `fscrypt_ioctl_get_key_status`: the secret is gone, so no
+                // flags and no users, only the state.
+                KeyStatus::IncompletelyRemoved => {
+                    put32(buf, 64, FSCRYPT_KEY_STATUS_INCOMPLETELY_REMOVED);
+                }
+                KeyStatus::Absent => put32(buf, 64, FSCRYPT_KEY_STATUS_ABSENT),
             }
         }
         FS_IOC_GET_ENCRYPTION_NONCE => {

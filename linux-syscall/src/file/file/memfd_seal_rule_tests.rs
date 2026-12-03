@@ -21,6 +21,7 @@ use rcore_fs_ramfs::RamFS;
 use zircon_object::task::{Process, ROOT_JOB};
 
 const F_ADD_SEALS: usize = 1024 + 9;
+const F_GET_SEALS: usize = 1024 + 10;
 const MFD_ALLOW_SEALING: usize = 0x0002;
 
 fn a_process(pid: KoID, name: &str) -> Arc<Process> {
@@ -237,6 +238,75 @@ fn an_unsealed_memfd_maps_shared_and_writable() {
             assert!(sys.sys_mmap(0, 4096, RW, MAP_SHARED, fd, 0).await.is_ok());
             let shared = sys.sys_mmap(0, 4096, R, MAP_SHARED, fd, 0).await.unwrap();
             assert_eq!(sys.sys_mprotect(shared, 4096, RW), Ok(0));
+        })
+    });
+}
+
+/// `F_SEAL_WRITE` is refused with `EBUSY` while the file is mapped shared
+/// and writable, and goes on once that mapping is gone.
+///
+/// `memfd_add_seals` (mm/memfd.c) calls `mapping_deny_writable()`, which
+/// fails while `i_mmap_writable` -- the count of `VM_SHARED | VM_MAYWRITE`
+/// mappings -- is above zero. Accepting the seal there left a live view
+/// through which the "sealed" bytes kept changing.
+#[test]
+fn f_seal_write_is_ebusy_while_a_writable_shared_mapping_exists() {
+    let proc = a_process(45_738, "seal-busy");
+    on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            let fd = a_memfd_of(sys, 4096).await;
+            let map = sys.sys_mmap(0, 4096, RW, MAP_SHARED, fd, 0).await.unwrap();
+            assert_eq!(
+                sys.sys_fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE as usize).await,
+                Err(LxError::EBUSY),
+                "the write seal went on over a live writable shared mapping"
+            );
+            let seals = sys.sys_fcntl(fd, F_GET_SEALS, 0).await;
+            assert_eq!(seals, Ok(0), "a refused seal was still recorded");
+            assert_eq!(sys.sys_munmap(map, 4096), Ok(0));
+            assert_eq!(
+                sys.sys_fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE as usize).await,
+                Ok(0),
+                "the write seal is still refused after the mapping went"
+            );
+        })
+    });
+}
+
+/// `VM_MAYWRITE`, not `VM_WRITE`: a shared mapping of a descriptor open
+/// for writing could be `mprotect`ed writable at any time, so even a
+/// `PROT_READ` one blocks the seal. A private mapping is a copy and does
+/// not. `F_SEAL_FUTURE_WRITE` is not refused at all: it leaves the
+/// mappings that exist alone and only stops new ones.
+#[test]
+fn what_blocks_f_seal_write_and_what_does_not() {
+    let proc = a_process(45_739, "seal-busy-kinds");
+    on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            let fd = a_memfd_of(sys, 4096).await;
+            let ro = sys.sys_mmap(0, 4096, R, MAP_SHARED, fd, 0).await.unwrap();
+            assert_eq!(
+                sys.sys_fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE as usize).await,
+                Err(LxError::EBUSY),
+                "a PROT_READ shared mapping of an O_RDWR memfd may become writable"
+            );
+            assert_eq!(sys.sys_munmap(ro, 4096), Ok(0));
+
+            let private = sys.sys_mmap(0, 4096, RW, MAP_PRIVATE, fd, 0).await.unwrap();
+            let rw = sys.sys_mmap(0, 4096, RW, MAP_SHARED, fd, 0).await.unwrap();
+            let future = F_SEAL_FUTURE_WRITE as usize;
+            assert_eq!(
+                sys.sys_fcntl(fd, F_ADD_SEALS, future).await,
+                Ok(0),
+                "F_SEAL_FUTURE_WRITE leaves existing mappings alone"
+            );
+            assert_eq!(sys.sys_munmap(rw, 4096), Ok(0));
+            assert_eq!(
+                sys.sys_fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE as usize).await,
+                Ok(0),
+                "a private writable mapping blocked the write seal"
+            );
+            let _ = private;
         })
     });
 }
