@@ -5,6 +5,7 @@ use bitflags::bitflags;
 use linux_object::fs::vfs::{FileType, FsError};
 use linux_object::fs::*;
 
+mod ctty;
 mod dir;
 mod drm_prime;
 mod fd;

@@ -90,7 +90,7 @@ pub(super) fn a_process() -> LinuxProcess {
         _slot: crate::thread::ProcSlot::take(),
         futexes: Default::default(),
         itimers: Default::default(),
-        aspace_lock: Mutex::new(()),
+        aspace_lock: crate::fs::yielding::YieldingMutex::new(()),
         exec_gate: Default::default(),
         syscall_redirect: Default::default(),
         kmem: crate::kmem::KmemAccount::with_limit(0),

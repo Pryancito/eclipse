@@ -92,7 +92,7 @@ mod edges;
 mod encrypt;
 mod fsync_log;
 
-pub use encrypt::EncryptionPolicy;
+pub use encrypt::{EncryptionPolicy, KeyStatus};
 mod repair;
 mod resize;
 mod send;
