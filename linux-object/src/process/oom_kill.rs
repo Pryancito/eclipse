@@ -246,13 +246,14 @@ fn fault_oom_after(outcome: Kill) -> FaultOom {
     }
 }
 
-/// What a process holds for its badness: its pages, its page tables, what
+/// What a process holds for its badness, in bytes: its pages, its page
+/// tables, what
 /// it has queued in the kernel's heap, and [`MAPPING_HEAP_BYTES`] for each
 /// of its mappings. Saturating: a sum that wrapped would make the process
 /// that holds the most look like one that holds nothing.
-pub fn held_bytes(pages: u64, page_tables: u64, kmem: u64, mappings: u64) -> u64 {
-    pages
-        .saturating_add(page_tables)
+pub fn held_bytes(page_bytes: u64, page_table_bytes: u64, kmem: u64, mappings: u64) -> u64 {
+    page_bytes
+        .saturating_add(page_table_bytes)
         .saturating_add(kmem)
         .saturating_add(mappings.saturating_mul(MAPPING_HEAP_BYTES))
 }

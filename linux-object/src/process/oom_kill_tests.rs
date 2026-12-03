@@ -197,9 +197,9 @@ fn only_init_and_minus_1000_may_use_the_heap_reserve() {
     assert!(!oom_unkillable(4242, -999));
 }
 
-/// A process of 65 000 untouched one-page mappings holds next to no pages,
-/// but each mapping is kernel heap: it must outscore an empty process, and
-/// one of the same pages and fewer mappings.
+/// Each mapping is kernel heap, which no page shows: a process of 65 000
+/// mappings must outscore an empty process, and one holding the same 4 MiB
+/// of pages in fewer mappings.
 #[test]
 fn mappings_count_towards_what_a_process_holds() {
     let total = (1u64 << 30) / BADNESS_PAGE;

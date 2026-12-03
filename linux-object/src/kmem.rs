@@ -180,17 +180,29 @@ impl KmemAccount {
     /// the OOM killer never picks, so that no kill can make room for them
     /// (see [`caller_owns_reserve`]).
     pub fn try_charge_in_reserve(&self, n: usize) -> Result<(), Refusal> {
-        self.try_charge_on(
-            n,
-            Heap {
-                used: 0,
-                total: 0,
-                reach: || 0,
-            },
-        )
+        self.charge_by(n, |after, own| {
+            let quota = if own != 0 { own } else { default_limit() };
+            if quota != 0 && after > quota {
+                Err(Refusal::Quota)
+            } else {
+                Ok(())
+            }
+        })
     }
 
     fn try_charge_on<R: FnOnce() -> usize>(&self, n: usize, heap: Heap<R>) -> Result<(), Refusal> {
+        self.charge_by(n, |after, own| admit(after, n, own, heap))
+    }
+
+    /// Charge `n` bytes if `decide(after, limit)` lets them in, where
+    /// `after` is what the account would hold and `limit` its own setting
+    /// (`0`: the default share); otherwise count the refusal and charge
+    /// nothing.
+    fn charge_by(
+        &self,
+        n: usize,
+        decide: impl FnOnce(usize, usize) -> Result<(), Refusal>,
+    ) -> Result<(), Refusal> {
         if n == 0 {
             return Ok(());
         }
@@ -198,7 +210,7 @@ impl KmemAccount {
             .charged
             .fetch_add(n, Ordering::Relaxed)
             .saturating_add(n);
-        match admit(after, n, self.limit.load(Ordering::Relaxed), heap) {
+        match decide(after, self.limit.load(Ordering::Relaxed)) {
             Ok(()) => {
                 // A load first: the peak moves rarely, and a `fetch_max` is
                 // a locked read-modify-write on every queued byte otherwise.
@@ -361,7 +373,7 @@ pub fn caller_owns_reserve() -> bool {
         return false;
     };
     let proc = thread.proc();
-    proc.try_linux().map_or(false, |lp| {
+    proc.try_linux().is_some_and(|lp| {
         use zircon_object::object::KernelObject as _;
         crate::process::oom_unkillable(proc.id(), lp.oom_adj().adj)
     })

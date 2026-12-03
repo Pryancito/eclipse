@@ -836,6 +836,9 @@ impl Syscall<'_> {
         info!("vfork: newsp={:#x} newtls={:#x}", newsp, newtls);
         self.linux_process().may_start_task()?;
         words.check(self.linux_process())?;
+        // After the checks that allocate nothing; the thread's charge is next.
+        self.wait_for_heap_room(linux_object::thread::THREAD_KMEM_COST)
+            .await;
         let new_proc = if shares_memory {
             Process::vfork_from(self.zircon_process())?
         } else {
@@ -880,8 +883,6 @@ impl Syscall<'_> {
 
     /// `sys_vfork` creates a child process and blocks the parent until the child terminates or execs.
     pub async fn sys_vfork(&self, newsp: usize, newtls: usize) -> SysResult {
-        self.wait_for_heap_room(linux_object::thread::THREAD_KMEM_COST)
-            .await;
         self.vfork_impl(
             newsp,
             newtls,
