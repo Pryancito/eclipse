@@ -258,7 +258,11 @@ fn a_job_never_takes_what_the_killer_may_not() {
         ..member(401, 400, 1)
     };
     let job = job_of(402, [member(400, 400, 1), protected, member(402, 400, 1)]);
-    assert_eq!(job, vec![400], "only the killable member that leads no session");
+    assert_eq!(
+        job,
+        vec![400],
+        "only the killable member that leads no session"
+    );
     assert!(job_of(500, [member(500, 0, 1)]).is_empty());
     assert!(job_of(999, [member(500, 0, 1)]).is_empty(), "a victim gone");
 }

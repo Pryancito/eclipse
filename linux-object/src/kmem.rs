@@ -160,19 +160,31 @@ impl KmemAccount {
     }
 
     /// Charge `n` bytes, or refuse them and charge nothing.
+    ///
+    /// Into the heap's reserve only for the process that owns both this
+    /// account and the reserve ([`caller_owns_reserve`]), asked only once the
+    /// heap refused. Before, the network stack (-1000) had its answer to the
+    /// kernel's `PING` refused there under a heap filler in QEMU, and the
+    /// watch that sent it killed it as hung ten seconds later.
     pub fn try_charge(&self, n: usize) -> Result<(), Refusal> {
         // The cheap reading: a check on every queued byte must not sum a
         // counter over every CPU, and a few batches of slack on a reserve
         // of an eighth of the heap change nothing.
         let (used, total) = kernel_hal::mem::kernel_heap_usage_approx();
-        self.try_charge_on(
-            n,
-            Heap {
-                used,
-                total,
-                reach: kernel_hal::mem::kernel_heap_limit,
-            },
-        )
+        let heap = Heap {
+            used,
+            total,
+            reach: kernel_hal::mem::kernel_heap_limit,
+        };
+        self.try_charge_on(n, heap, || self.is_callers_with_reserve())
+    }
+
+    /// Whether this is the calling process's own account and that process
+    /// may use the heap's reserve: not a process charged for what another,
+    /// unkillable one does.
+    fn is_callers_with_reserve(&self) -> bool {
+        with_current(|lp| core::ptr::eq(Arc::as_ptr(lp.kmem()), self)).unwrap_or(false)
+            && caller_owns_reserve()
     }
 
     /// [`Self::try_charge`] that may go into the heap's reserve: only the
@@ -180,18 +192,23 @@ impl KmemAccount {
     /// the OOM killer never picks, so that no kill can make room for them
     /// (see [`caller_owns_reserve`]).
     pub fn try_charge_in_reserve(&self, n: usize) -> Result<(), Refusal> {
-        self.charge_by(n, |after, own| {
-            let quota = if own != 0 { own } else { default_limit() };
-            if quota != 0 && after > quota {
-                Err(Refusal::Quota)
-            } else {
-                Ok(())
-            }
-        })
+        self.charge_by(n, in_reserve)
     }
 
-    fn try_charge_on<R: FnOnce() -> usize>(&self, n: usize, heap: Heap<R>) -> Result<(), Refusal> {
-        self.charge_by(n, |after, own| admit(after, n, own, heap))
+    /// [`Self::try_charge`] on given figures; `reserve` is asked only once
+    /// the heap refused.
+    fn try_charge_on<R: FnOnce() -> usize>(
+        &self,
+        n: usize,
+        heap: Heap<R>,
+        reserve: impl FnOnce() -> bool,
+    ) -> Result<(), Refusal> {
+        self.charge_by(n, |after, own| match admit(after, n, own, heap) {
+            // `admit` answers `Reserve` only once the quota let the bytes
+            // in, so nothing is left to ask: no second reading of the heap.
+            Err(Refusal::Reserve) if reserve() => Ok(()),
+            decided => decided,
+        })
     }
 
     /// Charge `n` bytes if `decide(after, limit)` lets them in, where
@@ -386,6 +403,17 @@ fn with_current<R>(f: impl FnOnce(&crate::process::LinuxProcess) -> R) -> Option
     let thread = arc.downcast::<zircon_object::task::Thread>().ok()?;
     let proc = thread.proc();
     Some(f(proc.try_linux()?))
+}
+
+/// The decision on a charge that may go into the heap's reserve: only the
+/// account's limit, or the default one, stands in its way.
+fn in_reserve(after: usize, own: usize) -> Result<(), Refusal> {
+    let quota = if own != 0 { own } else { default_limit() };
+    if quota != 0 && after > quota {
+        Err(Refusal::Quota)
+    } else {
+        Ok(())
+    }
 }
 
 /// A run of queued bytes and who they are charged to.

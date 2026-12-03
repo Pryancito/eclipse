@@ -787,54 +787,6 @@ impl Syscall<'_> {
         Err(LxError::ENOMEM)
     }
 
-    /// Whether this process may map into the kernel heap's reserve: init
-    /// and the servers at `oom_score_adj` -1000, whom the killer never
-    /// picks. Under a heap filler in QEMU init's `mmap` was refused, its
-    /// `malloc` answered NULL, and init died of it.
-    fn heap_reserve_is_ours(&self) -> bool {
-        linux_object::process::oom_unkillable(
-            self.zircon_process().id(),
-            self.linux_process().oom_adj().adj,
-        )
-    }
-
-    /// Wait while `n` more bytes would take the kernel heap into its
-    /// reserve and the OOM killer frees it (`heap_out_of_memory`), up to
-    /// about four seconds. Answers at once when there is room, which is every
-    /// time but under pressure.
-    ///
-    /// `mmap` asks for its mapping, and a `fork` or `clone` for the thread
-    /// it charges (`THREAD_KMEM_COST`): that charge reached the reserve
-    /// before any `mmap` did, and under a heap filler in QEMU every fork
-    /// failed with `ENOMEM` for the half second before the first kill --
-    /// init's respawns, and the shell scripts init runs as services, which
-    /// exit when their `fork` fails. Init and the -1000 servers do not
-    /// wait: their mappings and threads may go into the reserve.
-    pub(crate) async fn wait_for_heap_room(&self, n: usize) {
-        use linux_object::process::{heap_out_of_memory, is_oom_victim, FaultOom};
-        let pid = self.zircon_process().id();
-        // Theirs is the reserve, and nobody is killed to make room for them.
-        if self.heap_reserve_is_ours() {
-            return;
-        }
-        let mut attempt = 0;
-        while !linux_object::kmem::heap_has_room(n) {
-            if heap_out_of_memory(attempt) == FaultOom::GiveUp {
-                return;
-            }
-            attempt += 1;
-            kernel_hal::thread::sleep_until(
-                kernel_hal::timer::timer_now() + core::time::Duration::from_millis(20),
-            )
-            .await;
-            // This process was the one chosen: its SIGKILL ends it on the way
-            // out of the call.
-            if is_oom_victim(pid) {
-                return;
-            }
-        }
-    }
-
     /// Change the location of the program break
     /// (see [linux man brk(2)](https://www.man7.org/linux/man-pages/man2/brk.2.html)).
     ///
