@@ -23,6 +23,9 @@ static PAT_WC: Mutex<()> = Mutex::new(());
 
 const FRAME: usize = 0x0012_3456_7000;
 const OTHER_FRAME: usize = 0x0007_6543_2000;
+/// A 2 MiB-aligned frame, the only kind the walker puts under a huge leaf
+/// (`map_cont` checks): on x86 bit 12 of a huge leaf is PAT, not address.
+const HUGE_FRAME: usize = 0x0012_3440_0000;
 /// The last frame of the smallest physical address space of the three:
 /// AArch64 is configured for 40 bits (`PA_1TB_BITS`), x86-64 masks 12..52 and
 /// RISC-V's PPN reaches bit 56. A mask one bit short is a frame silently
@@ -212,7 +215,8 @@ fn permissions_round_trip<P: GenericPTE>(zeroed: fn() -> P, arch: &str) {
         r | w | x | u,
     ] {
         for huge in [false, true] {
-            let e = a_leaf(zeroed(), FRAME, asked, huge);
+            let frame = if huge { HUGE_FRAME } else { FRAME };
+            let e = a_leaf(zeroed(), frame, asked, huge);
             assert_eq!(
                 e.flags(),
                 asked,
@@ -222,7 +226,7 @@ fn permissions_round_trip<P: GenericPTE>(zeroed: fn() -> P, arch: &str) {
                 e.flags(),
                 huge
             );
-            assert_eq!(e.addr(), FRAME, "{}: {:?} moved the frame", arch, asked);
+            assert_eq!(e.addr(), frame, "{}: {:?} moved the frame", arch, asked);
             assert!(e.is_present(), "{}: {:?} is not present", arch, asked);
         }
     }
@@ -425,8 +429,8 @@ fn the_x86_entry_is_the_one_the_cpu_walks() {
     assert_eq!(e.raw(), FRAME as u64 | X86_PRESENT);
 
     // A 2 MiB leaf sets PS, which is what tells the walker to stop.
-    let e = a_leaf(X86PTE::zeroed(), FRAME, MMUFlags::READ, true);
-    assert_eq!(e.raw(), FRAME as u64 | X86_PRESENT | X86_PS | X86_NX);
+    let e = a_leaf(X86PTE::zeroed(), HUGE_FRAME, MMUFlags::READ, true);
+    assert_eq!(e.raw(), HUGE_FRAME as u64 | X86_PRESENT | X86_PS | X86_NX);
 
     // No access at all is not present, whatever else was asked for: any
     // non-empty flag used to stamp PRESENT, and x86 then treated the page as
@@ -1156,4 +1160,36 @@ fn the_special_flag_alone_does_not_mark_an_entry() {
         a_leaf(X86PTE::zeroed(), FRAME, with, false).raw(),
         a_leaf(X86PTE::zeroed(), FRAME, rw(), false).raw()
     );
+}
+
+/// A valid AArch64 descriptor with attribute index 2..7 -- which the MAIR
+/// rboot programs leaves at 0x00, Device-nGnRnE -- reads back as device
+/// memory. It used to panic ("Invalid memory attribute index"), so reading
+/// the flags of a word the kernel had not written took it down. Kani found
+/// it (`kani_proofs::arm::set_addr_and_set_flags_touch_only_their_half`).
+#[test]
+fn an_unknown_aarch64_attribute_index_is_device_memory() {
+    for idx in 2u64..8 {
+        let e = AARCH64PTE::from_raw((FRAME as u64) | (idx << 2) | 0b11);
+        assert!(e.flags().contains(MMUFlags::DEVICE), "attr index {}", idx);
+    }
+}
+
+/// x86 keeps a huge leaf's PAT bit at bit 12, inside the address mask. A
+/// write-combining 2 MiB leaf rewritten as cached must not keep it (it would
+/// still select a PAT entry above 3), and the walker must not read it as an
+/// address bit. Kani found both
+/// (`kani_proofs::x86::set_addr_and_set_flags_touch_only_their_half`).
+#[test]
+fn an_x86_huge_leaf_drops_its_pat_bit_with_its_cache_policy() {
+    let _g = PAT_WC.lock();
+    let huge_frame = 0x4000_0000;
+    let wc = MMUFlags::from_bits_truncate(rw().bits() | 3);
+    x86_64::set_pat_wc_ready(true);
+    let mut e = a_leaf(X86PTE::zeroed(), huge_frame, wc, true);
+    assert_eq!(e.raw() & (1 << 12), 1 << 12, "WC huge leaf without PAT");
+    e.set_flags(rw(), true);
+    x86_64::set_pat_wc_ready(false);
+    assert_eq!(e.raw() & (1 << 12), 0, "cached huge leaf kept PAT");
+    assert_eq!(e.addr(), huge_frame);
 }

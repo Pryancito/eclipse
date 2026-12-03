@@ -128,6 +128,11 @@ const PHYS_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000; // 12..52
 /// SDM leaves to software in every paging-structure entry.
 const SPECIAL: u64 = PTF::BIT_9.bits();
 
+/// The PAT bit of a 2 MiB or 1 GiB leaf (bit 7 is PS there). Inside
+/// [`PHYS_ADDR_MASK`], so `addr()` of such a leaf includes it: the walker
+/// aligns a huge leaf's address down to its size before using it.
+const HUGE_PAT: u64 = 1 << 12;
+
 /// Page table entry on x86.
 #[derive(Clone, Copy)]
 #[repr(transparent)]
@@ -209,7 +214,17 @@ impl GenericPTE for X86PTE {
         if is_huge {
             flags |= PTF::HUGE_PAGE;
         }
-        let mut bits = self.addr() as u64 | flags.bits();
+        // A 2 MiB or 1 GiB leaf keeps its PAT bit in bit 12, which `addr()`
+        // cannot tell from an address bit (in a 4 KiB entry it is one). The
+        // frame of a huge leaf is at least 2 MiB aligned, so bit 12 is never
+        // part of it: drop it, or a write-combining huge leaf rewritten as
+        // cached would keep selecting PAT entry 4+.
+        let addr = if is_huge {
+            self.addr() as u64 & !HUGE_PAT
+        } else {
+            self.addr() as u64
+        };
+        let mut bits = addr | flags.bits();
         // WriteCombining selects PAT entry 7 (PAT|PCD|PWT). `From<MMUFlags>`
         // already contributed PCD|PWT; the PAT bit cannot live in `PTF`
         // because its position is level-dependent — bit 7 in a 4 KiB PTE,
@@ -218,7 +233,7 @@ impl GenericPTE for X86PTE {
         // UC and plain PCD|PWT (index 3, also UC) is the honest encoding.
         let cache_policy = (mmu_flags.bits() & 3) as u32;
         if cache_policy == CachePolicy::WriteCombining as u32 && pat_wc_ready() {
-            bits |= if is_huge { 1 << 12 } else { 1 << 7 };
+            bits |= if is_huge { HUGE_PAT } else { 1 << 7 };
         }
         // The store is a read-modify-write, and an ATOMIC one, because the
         // other writer of this `u64` is the CPU's own page-table walker.
@@ -283,7 +298,7 @@ impl Debug for X86PTE {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, kani))]
 impl X86PTE {
     /// A cleared entry, to build one from in a test.
     pub(crate) fn zeroed() -> Self {

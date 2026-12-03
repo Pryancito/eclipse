@@ -78,3 +78,7 @@ required-features = ["mock-disk"]
 name = "ipc"
 harness = true
 required-features = ["mock-disk"]
+
+# `cargo kani` sets `cfg(kani)` (docs/README-kani.md).
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

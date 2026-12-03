@@ -182,7 +182,7 @@ impl Debug for Rv64PTE {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, kani))]
 impl Rv64PTE {
     /// A cleared entry, to build one from in a test.
     pub(crate) fn zeroed() -> Self {
@@ -193,5 +193,12 @@ impl Rv64PTE {
     /// the RISC-V privileged spec.
     pub(crate) fn raw(&self) -> u64 {
         self.0
+    }
+
+    /// An entry this file did not write: whatever an earlier occupant of the
+    /// word, or the boot loader, left there.
+    #[allow(dead_code)] // only the Kani proofs build one
+    pub(crate) fn from_raw(bits: u64) -> Self {
+        Self(bits)
     }
 }

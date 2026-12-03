@@ -12,6 +12,9 @@
 // the host test build, so the kernel still compiles on a toolchain without it.
 #![cfg_attr(test, feature(test))]
 #![deny(warnings)]
+// Kani's own `assert!` ends in a `;`, which `const _: () = assert!(..)` turns
+// into this warning; only under `cargo kani` (docs/README-kani.md).
+#![cfg_attr(kani, allow(semicolon_in_expressions_from_non_local_macros))]
 #![allow(unexpected_cfgs)]
 // #![deny(missing_docs)] 形同虚设了
 

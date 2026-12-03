@@ -82,13 +82,18 @@ impl PTF {
         Self::from_bits_truncate(bits as usize)
     }
 
-    #[allow(dead_code)]
     fn mem_type(&self) -> MemType {
         let idx = (self.bits() as u64 & Self::ATTR_INDEX_MASK) >> 2;
         match idx {
             0 => MemType::Device,
             1 => MemType::Normal,
-            _ => panic!("Invalid memory attribute index"),
+            // Attr2..Attr7 are 0x00 in the MAIR rboot programs (0xff04),
+            // which is Device-nGnRnE: an entry with one of those indices
+            // maps device memory. This panicked, so reading the flags of an
+            // entry nobody here wrote -- a recycled table frame, a torn word
+            // -- took the kernel down instead of answering. Found by Kani
+            // (`utils::pte::kani_proofs`).
+            _ => MemType::Device,
         }
     }
 }
@@ -255,7 +260,7 @@ impl Debug for AARCH64PTE {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, kani))]
 impl AARCH64PTE {
     /// A cleared entry, to build one from in a test.
     pub(crate) fn zeroed() -> Self {
@@ -266,6 +271,13 @@ impl AARCH64PTE {
     /// the ARM ARM.
     pub(crate) fn raw(&self) -> u64 {
         self.0
+    }
+
+    /// An entry this file did not write: whatever an earlier occupant of the
+    /// word, or the boot loader, left there.
+    #[allow(dead_code)] // only the Kani proofs build one
+    pub(crate) fn from_raw(bits: u64) -> Self {
+        Self(bits)
     }
 }
 
