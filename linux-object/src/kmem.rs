@@ -175,6 +175,21 @@ impl KmemAccount {
         )
     }
 
+    /// [`Self::try_charge`] that may go into the heap's reserve: only the
+    /// limit applies. For what init and the servers at -1000 charge, whom
+    /// the OOM killer never picks, so that no kill can make room for them
+    /// (see [`caller_owns_reserve`]).
+    pub fn try_charge_in_reserve(&self, n: usize) -> Result<(), Refusal> {
+        self.try_charge_on(
+            n,
+            Heap {
+                used: 0,
+                total: 0,
+                reach: || 0,
+            },
+        )
+    }
+
     fn try_charge_on<R: FnOnce() -> usize>(&self, n: usize, heap: Heap<R>) -> Result<(), Refusal> {
         if n == 0 {
             return Ok(());
@@ -331,6 +346,25 @@ pub fn refused_total() -> u64 {
 /// work, which is never charged.
 pub fn current() -> Option<Arc<KmemAccount>> {
     with_current(|lp| lp.kmem().clone())
+}
+
+/// Whether the process making the call may use the heap's reserve: init,
+/// or a server at `OOM_SCORE_ADJ_MIN`, the processes the OOM killer never
+/// picks. The heap in its reserve is a wait for the killer for everybody
+/// else; for them there is nobody to wait for. Under a heap filler in QEMU
+/// init's forks failed with `ENOMEM` and it could not restart a service.
+pub fn caller_owns_reserve() -> bool {
+    let Some(arc) = kernel_hal::thread::get_current_thread() else {
+        return false;
+    };
+    let Ok(thread) = arc.downcast::<zircon_object::task::Thread>() else {
+        return false;
+    };
+    let proc = thread.proc();
+    proc.try_linux().map_or(false, |lp| {
+        use zircon_object::object::KernelObject as _;
+        crate::process::oom_unkillable(proc.id(), lp.oom_adj().adj)
+    })
 }
 
 /// `f` of the Linux process making the call; `None` for the kernel's own
@@ -502,9 +536,23 @@ impl Charge {
     /// Charge `n` bytes to `to` (`None`: the kernel's own, uncharged), or
     /// refuse them.
     pub fn try_to(to: Option<Arc<KmemAccount>>, n: usize) -> Result<Self, Refusal> {
+        Self::try_to_with(to, n, false)
+    }
+
+    /// [`Self::try_to`], into the heap's reserve when `in_reserve`
+    /// ([`KmemAccount::try_charge_in_reserve`]).
+    pub fn try_to_with(
+        to: Option<Arc<KmemAccount>>,
+        n: usize,
+        in_reserve: bool,
+    ) -> Result<Self, Refusal> {
         match to {
             Some(acct) if n != 0 => {
-                acct.try_charge(n)?;
+                if in_reserve {
+                    acct.try_charge_in_reserve(n)?;
+                } else {
+                    acct.try_charge(n)?;
+                }
                 Ok(Charge {
                     to: Some(acct),
                     bytes: n,

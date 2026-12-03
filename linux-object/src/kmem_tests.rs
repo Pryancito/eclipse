@@ -579,3 +579,24 @@ mod queues {
         });
     }
 }
+
+/// What init and the -1000 servers charge may go into the reserve, but not
+/// over their own limit.
+#[test]
+fn a_charge_in_the_reserve_still_keeps_to_its_limit() {
+    let acct = KmemAccount::with_limit(2 * MIB);
+    assert_eq!(acct.try_charge_in_reserve(MIB), Ok(()));
+    assert_eq!(acct.try_charge_in_reserve(2 * MIB), Err(Refusal::Quota));
+    assert_eq!(acct.charged(), MIB);
+    let charge = Charge::try_to_with(Some(acct.clone()), MIB, true).unwrap();
+    assert_eq!(acct.charged(), 2 * MIB);
+    drop(charge);
+    assert_eq!(acct.charged(), MIB);
+}
+
+/// The caller of a host test is no process at all, and so not one the
+/// reserve is for.
+#[test]
+fn the_kernels_own_work_does_not_own_the_reserve() {
+    assert!(!caller_owns_reserve());
+}

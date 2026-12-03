@@ -316,9 +316,12 @@ impl LinuxThreadExt {
 
     /// [`new`](Self::new), charged to `proc`'s account, or refused.
     fn charged_to(linux: LinuxThread, proc: &Process) -> ZxResult<Self> {
-        let charge = crate::kmem::Charge::try_to(
+        // Into the reserve when init or a -1000 server makes the thread,
+        // for its own process or for the child it forks.
+        let charge = crate::kmem::Charge::try_to_with(
             proc.try_linux().map(|lp| lp.kmem().clone()),
             THREAD_KMEM_COST,
+            crate::kmem::caller_owns_reserve(),
         )
         .map_err(|_| ZxError::NO_MEMORY)?;
         Ok(Self {
