@@ -1350,7 +1350,7 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
             warn!("failed to link /dev/{}: {:?}", name, e);
         }
     }
-    devfs_mknod(&devfs_root, "tty", stdio::STDIN.clone());
+    devfs_mknod(&devfs_root, "tty", ctty::dev_tty_node());
     // `/dev/tty0` (current VT) and `/dev/console`: an X server / seatd opens
     // `/dev/tty0` to query/allocate a VT (VT_OPENQRY) and to drive the whole
     // VT-switch handshake (VT_SETMODE(VT_PROCESS), KDSETMODE, VT_RELDISP).

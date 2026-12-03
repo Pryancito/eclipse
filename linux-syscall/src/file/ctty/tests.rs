@@ -11,6 +11,13 @@
 //!
 //! Fixed pids live in 42_6xx here; they are a global table, so every file
 //! that pins one has its own range.
+//!
+//! `tty.ctty` is one switch for the whole kernel, and the harness runs tests
+//! in parallel: every test here that counts on the strict answers holds
+//! [`strict_held`], and the one that turns it off holds [`Lenient`], which
+//! waits for all of them and puts the switch back however it ends.
+
+extern crate std;
 
 use crate::on_a_thread::on_a_thread;
 use crate::Syscall;
@@ -23,12 +30,47 @@ use kernel_hal::user::{UserInPtr, UserOutPtr};
 use linux_object::error::{LxError, LxResult};
 use linux_object::fs::ioctl::{TIOCGPGRP, TIOCGSID, TIOCNOTTY, TIOCSCTTY, TIOCSPGRP, TIOCSPTLCK};
 use linux_object::fs::FileDesc;
-use linux_object::process::{LinuxProcess, ProcessExt};
+use linux_object::process::{LinuxProcess, ProcessExt, RLimit, RLIMIT_NOFILE};
 use linux_object::signal::Signal as LinuxSignal;
 use linux_object::thread::ThreadExt;
 use rcore_fs_ramfs::RamFS;
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use zircon_object::object::{KernelObject, KoID};
 use zircon_object::task::{Process, Thread, ROOT_JOB};
+
+/// Who is using `tty.ctty` (see the module documentation).
+static STRICT: RwLock<()> = RwLock::new(());
+
+/// Held by a test that needs the strict answers (`tty.ctty` on, the
+/// default) for as long as it runs. Any test of the crate may take it.
+pub(crate) fn strict_held() -> RwLockReadGuard<'static, ()> {
+    STRICT
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// `tty.ctty=0` for as long as it lives, with no strict test running; the
+/// switch goes back on when it is dropped, a panic's unwinding included.
+pub(crate) struct Lenient {
+    _alone: RwLockWriteGuard<'static, ()>,
+}
+
+impl Lenient {
+    pub(crate) fn new() -> Self {
+        let alone = STRICT
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        linux_object::fs::ctty::set_strict(false);
+        Lenient { _alone: alone }
+    }
+}
+
+impl Drop for Lenient {
+    fn drop(&mut self) {
+        // Before the write lock is let go (fields drop after this body).
+        linux_object::fs::ctty::set_strict(true);
+    }
+}
 
 const O_RDWR: usize = 2;
 const O_NOCTTY: usize = 0o400;
@@ -92,6 +134,12 @@ async fn get_i32(sys: &Syscall<'_>, fd: FileDesc, cmd: usize) -> LxResult<i32> {
     Ok(v)
 }
 
+/// `TIOCSCTTY`, whose argument is the value itself (`arg == 1` steals), not
+/// a pointer to one.
+async fn sctty(sys: &Syscall<'_>, fd: FileDesc, arg: usize) -> LxResult<()> {
+    sys.sys_ioctl(fd, TIOCSCTTY, arg, 0, 0).await.map(|_| ())
+}
+
 async fn set_i32(sys: &Syscall<'_>, fd: FileDesc, cmd: usize, v: i32) -> LxResult<()> {
     sys.sys_ioctl(fd, cmd, &v as *const i32 as usize, 0, 0)
         .await
@@ -132,6 +180,7 @@ fn number(name: &str) -> u64 {
 /// the caller's session. Every process read `0x401` (tty1).
 #[test]
 fn a_session_leader_takes_the_first_pts_it_opens() {
+    let _strict = strict_held();
     let proc = a_plain_process(42_601);
     let pid = proc.id() as i64;
     let (name, stat, sid) = on_a_thread(&proc, |sys| {
@@ -152,6 +201,7 @@ fn a_session_leader_takes_the_first_pts_it_opens() {
 /// exempt from the question.
 #[test]
 fn a_pts_opened_with_o_noctty_is_not_the_caller_s_terminal() {
+    let _strict = strict_held();
     let proc = a_plain_process(42_602);
     let pgid = proc.id() as i32;
     let got = on_a_thread(&proc, move |sys| {
@@ -179,6 +229,7 @@ fn a_pts_opened_with_o_noctty_is_not_the_caller_s_terminal() {
 /// terminal of no other session, unless `arg == 1` from `CAP_SYS_ADMIN`.
 #[test]
 fn tiocsctty_is_only_for_a_leader_on_a_free_terminal() {
+    let _strict = strict_held();
     let owner = a_plain_process(42_603);
     let name = on_a_thread(&owner, |sys| {
         Box::pin(async move {
@@ -197,7 +248,7 @@ fn tiocsctty_is_only_for_a_leader_on_a_free_terminal() {
             let (_m, other) = a_pair(sys).await;
             let _ = free_name;
             let slave = open_flags(sys, &other, O_RDWR | O_NOCTTY).unwrap();
-            set_i32(sys, slave, TIOCSCTTY, 0).await
+            sctty(sys, slave, 0).await
         })
     });
     assert_eq!(
@@ -206,22 +257,49 @@ fn tiocsctty_is_only_for_a_leader_on_a_free_terminal() {
         "TIOCSCTTY from a non-leader"
     );
 
-    // A leader, on a terminal another session has.
-    let thief = a_plain_process(42_605);
+    // A leader without CAP_SYS_ADMIN, on a terminal another session has:
+    // `arg == 1` steals nothing.
+    let unprivileged = a_plain_process(42_605);
     let taken = name.clone();
-    let (plain, unprivileged) = on_a_thread(&thief, move |sys| {
+    let (plain, steal) = on_a_thread(&unprivileged, move |sys| {
         Box::pin(async move {
             let slave = open_flags(sys, &taken, O_RDWR | O_NOCTTY).unwrap();
-            let plain = set_i32(sys, slave, TIOCSCTTY, 0).await;
             sys.linux_process().set_resuid(1000, 1000, 1000).unwrap();
-            (plain, set_i32(sys, slave, TIOCSCTTY, 1).await)
+            (sctty(sys, slave, 0).await, sctty(sys, slave, 1).await)
         })
     });
     assert_eq!(plain, Err(LxError::EPERM), "another session's terminal");
     assert_eq!(
-        unprivileged,
+        steal,
         Err(LxError::EPERM),
         "stealing it without CAP_SYS_ADMIN"
+    );
+
+    // With CAP_SYS_ADMIN: `arg == 0` still does not take it, `arg == 1`
+    // does, and the session that had it loses it (`session_clear_tty`).
+    let admin = a_plain_process(42_630);
+    let admin_pid = admin.id() as i32;
+    let taken = name.clone();
+    let (plain, steal, sid) = on_a_thread(&admin, move |sys| {
+        Box::pin(async move {
+            let slave = open_flags(sys, &taken, O_RDWR | O_NOCTTY).unwrap();
+            let plain = sctty(sys, slave, 0).await;
+            let steal = sctty(sys, slave, 1).await;
+            (plain, steal, get_i32(sys, slave, TIOCGSID).await)
+        })
+    });
+    assert_eq!(plain, Err(LxError::EPERM), "arg 0 from CAP_SYS_ADMIN");
+    assert_eq!(steal, Ok(()), "arg 1 from CAP_SYS_ADMIN steals it");
+    assert_eq!(
+        sid,
+        Ok(admin_pid),
+        "the terminal is the thief's session's now"
+    );
+    let owner_sees = on_a_thread(&owner, |sys| Box::pin(async move { tty_fields(sys).await }));
+    assert_eq!(
+        owner_sees,
+        (0, -1),
+        "the old session still has the terminal"
     );
 
     // And the one that works: a leader, a free terminal.
@@ -231,7 +309,7 @@ fn tiocsctty_is_only_for_a_leader_on_a_free_terminal() {
         Box::pin(async move {
             let (_m, other) = a_pair(sys).await;
             let slave = open_flags(sys, &other, O_RDWR | O_NOCTTY).unwrap();
-            let ok = set_i32(sys, slave, TIOCSCTTY, 0).await;
+            let ok = sctty(sys, slave, 0).await;
             (ok, get_i32(sys, slave, TIOCGSID).await)
         })
     });
@@ -243,6 +321,7 @@ fn tiocsctty_is_only_for_a_leader_on_a_free_terminal() {
 /// other.
 #[test]
 fn tiocnotty_on_a_terminal_that_is_not_the_caller_s_is_enotty() {
+    let _strict = strict_held();
     let proc = a_plain_process(42_607);
     let got = on_a_thread(&proc, |sys| {
         Box::pin(async move {
@@ -260,6 +339,7 @@ fn tiocnotty_on_a_terminal_that_is_not_the_caller_s_is_enotty() {
 /// emulator's), so it is not the master closing that does it.
 #[test]
 fn a_dying_session_leader_hangs_up_its_foreground_job() {
+    let _strict = strict_held();
     let emulator = a_plain_process(42_610);
     let name = on_a_thread(&emulator, |sys| {
         Box::pin(async move { a_pair(sys).await.1 })
@@ -296,6 +376,7 @@ fn a_dying_session_leader_hangs_up_its_foreground_job() {
 /// background jobs. Only the foreground group heard of it.
 #[test]
 fn closing_the_master_hangs_up_the_session_leader() {
+    let _strict = strict_held();
     let emulator = a_plain_process(42_612);
     let (master, name) = on_a_thread(&emulator, |sys| Box::pin(async move { a_pair(sys).await }));
     let (shell, shell_thread) = a_leader(42_613);
@@ -330,6 +411,7 @@ fn closing_the_master_hangs_up_the_session_leader() {
 /// looking at. sudo, ssh and pinentry fall back on that answer.
 #[test]
 fn dev_tty_with_no_controlling_terminal_is_enxio() {
+    let _strict = strict_held();
     let proc = a_plain_process(42_614);
     let got = on_a_thread(&proc, |sys| {
         Box::pin(async move { open_flags(sys, "/dev/tty", O_RDWR).map(|_| ()) })
@@ -341,6 +423,7 @@ fn dev_tty_with_no_controlling_terminal_is_enxio() {
 /// shares the terminal until a `setsid` leaves it behind.
 #[test]
 fn a_fork_shares_the_terminal_and_setsid_leaves_it() {
+    let _strict = strict_held();
     let (shell, _spare) = a_leader(42_615);
     let (name, own) = on_a_thread(&shell, |sys| {
         Box::pin(async move {
@@ -374,6 +457,7 @@ fn a_fork_shares_the_terminal_and_setsid_leaves_it() {
 /// busybox ash takes before its first prompt on every text console.
 #[test]
 fn a_console_shell_keeps_job_control_on_its_vt() {
+    let _strict = strict_held();
     const VT: usize = 5;
     let lp = LinuxProcess::new(RamFS::new(), VT);
     let shell = Process::create_with_fixed_id_ext(&ROOT_JOB, 42_620, "sh", lp).unwrap();
@@ -408,6 +492,7 @@ fn a_console_shell_keeps_job_control_on_its_vt() {
 /// so ash's first `tcgetpgrp() == getpgrp()` and it prints its prompt.
 #[test]
 fn login_tty_gives_the_shell_its_pts_in_the_foreground() {
+    let _strict = strict_held();
     let emulator = a_plain_process(42_621);
     let name = on_a_thread(&emulator, |sys| {
         Box::pin(async move { a_pair(sys).await.1 })
@@ -419,7 +504,7 @@ fn login_tty_gives_the_shell_its_pts_in_the_foreground() {
         Box::pin(async move {
             sys.sys_setsid().unwrap();
             let slave = open_flags(sys, &name, O_RDWR | O_NOCTTY).unwrap();
-            let sctty = set_i32(sys, slave, TIOCSCTTY, 0).await;
+            let sctty = sctty(sys, slave, 0).await;
             (sctty, get_i32(sys, slave, TIOCGPGRP).await)
         })
     });
@@ -431,7 +516,7 @@ fn login_tty_gives_the_shell_its_pts_in_the_foreground() {
 /// terminal is the VT it was started on.
 #[test]
 fn with_the_switch_off_the_old_answers_come_back() {
-    linux_object::fs::ctty::set_strict(false);
+    let _lenient = Lenient::new();
     let member = a_plain_process(42_623);
     member.linux().become_session_leader(42_601);
     let got = on_a_thread(&member, |sys| {
@@ -439,12 +524,128 @@ fn with_the_switch_off_the_old_answers_come_back() {
             let (_master, name) = a_pair(sys).await;
             let slave = open_flags(sys, &name, O_RDWR | O_NOCTTY).unwrap();
             (
-                set_i32(sys, slave, TIOCSCTTY, 0).await,
+                sctty(sys, slave, 0).await,
                 set_i32(sys, slave, TIOCNOTTY, 0).await,
                 open_flags(sys, "/dev/tty", O_RDWR).map(|_| ()),
             )
         })
     });
-    linux_object::fs::ctty::set_strict(true);
     assert_eq!(got, (Ok(()), Ok(()), Ok(())));
+}
+
+/// The switch goes back on when the test that turned it off panics: the
+/// other tests of the binary keep running, and a `tty.ctty=0` left behind
+/// would turn every strict answer they check into the old one.
+#[test]
+fn the_switch_comes_back_on_after_a_panic_with_it_off() {
+    let unwound = std::panic::catch_unwind(|| {
+        let _lenient = Lenient::new();
+        assert!(!linux_object::fs::ctty::strict());
+        panic!("a test failing with the switch off");
+    });
+    assert!(unwound.is_err());
+    let _strict = strict_held();
+    assert!(linux_object::fs::ctty::strict(), "left off by a panic");
+}
+
+const O_DIRECTORY: usize = 0o200000;
+
+fn open_at(sys: &Syscall<'_>, dir: FileDesc, path: &str, flags: usize) -> LxResult<FileDesc> {
+    let path = c(path);
+    sys.sys_openat(dir, UserInPtr::from(path.as_ptr() as usize), flags, 0)
+        .map(fd)
+}
+
+/// `/dev/tty` is the caller's terminal by whatever name it is reached: from
+/// a descriptor of `/dev` and through a link as much as by its own path.
+/// Only the literal path used to be; the others opened VT 0 for a process
+/// with no terminal at all.
+#[test]
+fn dev_tty_by_any_name_is_the_caller_s_terminal() {
+    let _strict = strict_held();
+    let proc = a_plain_process(42_631);
+    let got = on_a_thread(&proc, |sys| {
+        Box::pin(async move {
+            let dev = open_at(sys, FileDesc::CWD, "/dev", O_DIRECTORY).unwrap();
+            let target = c("/dev/tty");
+            let link = c("/ctty-link");
+            sys.sys_symlinkat(
+                UserInPtr::from(target.as_ptr() as usize),
+                FileDesc::CWD,
+                UserInPtr::from(link.as_ptr() as usize),
+            )
+            .unwrap();
+            (
+                open_at(sys, dev, "tty", O_RDWR).map(|_| ()),
+                open_flags(sys, "/ctty-link", O_RDWR).map(|_| ()),
+            )
+        })
+    });
+    assert_eq!(got.0, Err(LxError::ENXIO), "openat(dev_fd, \"tty\")");
+    assert_eq!(got.1, Err(LxError::ENXIO), "a link to /dev/tty");
+
+    // With a terminal, that name is the terminal.
+    let (shell, _spare) = a_leader(42_632);
+    let pid = shell.id() as i32;
+    let sid = on_a_thread(&shell, |sys| {
+        Box::pin(async move {
+            let (_master, name) = a_pair(sys).await;
+            open_flags(sys, &name, O_RDWR).unwrap();
+            let dev = open_at(sys, FileDesc::CWD, "/dev", O_DIRECTORY).unwrap();
+            let tty = open_at(sys, dev, "tty", O_RDWR).unwrap();
+            get_i32(sys, tty, TIOCGSID).await
+        })
+    });
+    assert_eq!(sid, Ok(pid), "openat(dev_fd, \"tty\") of a pts's leader");
+}
+
+/// Make the next descriptor `EMFILE`; the limit it was, to put back.
+fn fill_the_table(sys: &Syscall<'_>) -> RLimit {
+    let lp = sys.linux_process();
+    let was = lp.rlimit(RLIMIT_NOFILE, None, false).unwrap();
+    let cur = lp.file_count() as u64;
+    lp.rlimit(RLIMIT_NOFILE, Some(RLimit { cur, max: was.max }), false)
+        .unwrap();
+    was
+}
+
+/// An open that fails takes no terminal: the descriptor is installed before
+/// the terminal is taken, so a full table (`EMFILE`) leaves the leader and
+/// the pts as they were -- by a path open and by `TIOCGPTPEER` alike.
+#[test]
+fn an_open_that_fails_with_emfile_takes_no_terminal() {
+    let _strict = strict_held();
+    for (pid, peer) in [(42_633, false), (42_634, true)] {
+        let proc = a_plain_process(pid);
+        let got = on_a_thread(&proc, move |sys| {
+            Box::pin(async move {
+                let (master, name) = a_pair(sys).await;
+                let was = fill_the_table(sys);
+                let opened = if peer {
+                    sys.sys_ioctl(master, linux_object::fs::ioctl::TIOCGPTPEER, O_RDWR, 0, 0)
+                        .await
+                        .map(|_| ())
+                } else {
+                    open_flags(sys, &name, O_RDWR).map(|_| ())
+                };
+                sys.linux_process()
+                    .rlimit(RLIMIT_NOFILE, Some(was), false)
+                    .unwrap();
+                (
+                    opened,
+                    get_i32(sys, master, TIOCGSID).await,
+                    tty_fields(sys).await,
+                )
+            })
+        });
+        let how = if peer { "TIOCGPTPEER" } else { "open" };
+        assert_eq!(got.0, Err(LxError::EMFILE), "{}", how);
+        assert_eq!(
+            got.1,
+            Err(LxError::ENOTTY),
+            "{}: the pts has a session",
+            how
+        );
+        assert_eq!(got.2, (0, -1), "{}: the leader has a terminal", how);
+    }
 }

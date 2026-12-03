@@ -146,7 +146,7 @@ pub struct Pty {
     fg_pgrp: AtomicI32,
     /// The session this pty is the controlling terminal of (`tty->ctrl.session`),
     /// 0 for none. See [`super::ctty`].
-    session: AtomicU64,
+    session: super::ctty::Owner,
     /// Double-Ctrl-C arm: first VINTR for a pgrp stores it here; a second
     /// VINTR for the same pgrp escalates to SIGKILL (see
     /// [`crate::process::interrupt_or_force_pgrp`]).
@@ -181,7 +181,7 @@ impl Pty {
     }
 
     /// The session this pty is the controlling terminal of; for [`super::ctty`].
-    pub(super) fn session_cell(&self) -> &AtomicU64 {
+    pub(super) fn session_cell(&self) -> &super::ctty::Owner {
         &self.session
     }
 
@@ -1296,7 +1296,7 @@ pub fn alloc_ptmx(uid: u32) -> Arc<dyn INode> {
         master_bus: Arc::new(Mutex::new(EventBus::default())),
         slave_bus: Arc::new(Mutex::new(EventBus::default())),
         fg_pgrp: AtomicI32::new(0),
-        session: AtomicU64::new(0),
+        session: super::ctty::Owner::new(),
         ctrl_c_armed_pgid: AtomicI32::new(0),
         slave_open: AtomicI32::new(0),
         slave_ever_open: AtomicBool::new(false),
@@ -2001,7 +2001,7 @@ mod tests {
             master_bus: Arc::new(Mutex::new(EventBus::default())),
             slave_bus: Arc::new(Mutex::new(EventBus::default())),
             fg_pgrp: AtomicI32::new(0),
-            session: AtomicU64::new(0),
+            session: crate::fs::ctty::Owner::new(),
             ctrl_c_armed_pgid: AtomicI32::new(0),
             slave_open: AtomicI32::new(1),
             slave_ever_open: AtomicBool::new(true),
