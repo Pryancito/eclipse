@@ -38,6 +38,7 @@ pub mod rcore_fs_wrapper;
 pub mod record_lock;
 mod search;
 pub mod served;
+pub mod sigio_edge;
 mod signalfd;
 pub mod stdio;
 mod syncobj_eventfd;

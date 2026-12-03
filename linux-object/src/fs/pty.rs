@@ -1355,6 +1355,14 @@ impl PtyMaster {
         let mask = crate::fs::poll_events_to_bus_mask(events);
         crate::sync::subscribe_readiness_on(&self.pty.master_bus, mask, waker)
     }
+
+    /// The master side's bus, for the edge an `O_ASYNC` owner is signalled
+    /// on (`crate::fs::sigio_edge`): every byte the slave writes sets
+    /// `READABLE` on it, which moves its counter even when the master was
+    /// readable already.
+    pub(crate) fn bus(&self) -> &Arc<Mutex<EventBus>> {
+        &self.pty.master_bus
+    }
 }
 
 impl PtySlave {
@@ -1371,6 +1379,11 @@ impl PtySlave {
     ) -> crate::sync::ReadinessSub {
         let mask = crate::fs::poll_events_to_bus_mask(events);
         crate::sync::subscribe_readiness_on(&self.pty.slave_bus, mask, waker)
+    }
+
+    /// Slave-side counterpart of [`PtyMaster::bus`].
+    pub(crate) fn bus(&self) -> &Arc<Mutex<EventBus>> {
+        &self.pty.slave_bus
     }
 
     /// Set the terminal's foreground process group. Used by the syscall layer's
