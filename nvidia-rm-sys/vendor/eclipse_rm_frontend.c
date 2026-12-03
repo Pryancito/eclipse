@@ -143,6 +143,46 @@ NvBool eclipse_rm_frontend_in_call(void)
 }
 
 /*
+ * What the call in flight asked: its escape, and the class (RM_ALLOC), the
+ * control (RM_CONTROL) or the function (RM_VID_HEAP_CONTROL) when it is one
+ * of those, 0 otherwise. The RM's asserts carry it into dmesg, which says
+ * which of a CUDA program's calls trips one.
+ */
+static NvU32 s_curCmd;
+static NvU32 s_curWhat;
+
+NvBool eclipse_rm_frontend_current(NvU32 *pCmd, NvU32 *pWhat)
+{
+    if (pCmd != NULL)
+    {
+        *pCmd = s_curCmd;
+    }
+    if (pWhat != NULL)
+    {
+        *pWhat = s_curWhat;
+    }
+    return s_bInCall;
+}
+
+static NvU32 _eclipse_rm_frontend_what(NvU32 cmd, const void *pData, NvU32 dataSize)
+{
+    switch (cmd)
+    {
+        case NV_ESC_RM_ALLOC:
+            return (dataSize >= sizeof(NVOS21_PARAMETERS)) ?
+                ((const NVOS21_PARAMETERS *)pData)->hClass : 0;
+        case NV_ESC_RM_CONTROL:
+            return (dataSize >= sizeof(NVOS54_PARAMETERS)) ?
+                ((const NVOS54_PARAMETERS *)pData)->cmd : 0;
+        case NV_ESC_RM_VID_HEAP_CONTROL:
+            return (dataSize >= sizeof(NVOS32_PARAMETERS)) ?
+                ((const NVOS32_PARAMETERS *)pData)->function : 0;
+        default:
+            return 0;
+    }
+}
+
+/*
  * The aperture window the RM mapped for the client during the call in
  * flight, waiting for RM_MAP_MEMORY to record it: the
  * nv_usermap_access_params_t os.c's osMapPciMemoryAreaUser leaves in
@@ -1477,6 +1517,8 @@ NV_STATUS eclipse_rm_frontend_escape(
     rmStatus = gpumgrThreadEnableExpandedGpuVisibility();
     if (rmStatus == NV_OK)
     {
+        s_curCmd = cmd;
+        s_curWhat = _eclipse_rm_frontend_what(cmd, pData, dataSize);
         s_bInCall = NV_TRUE;
         rmStatus = _eclipse_rm_frontend_dispatch(cmd, pData, dataSize,
                                                  bCtl ? NV_TRUE : NV_FALSE,
