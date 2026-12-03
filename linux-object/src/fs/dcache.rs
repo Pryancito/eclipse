@@ -98,6 +98,31 @@ pub fn invalidate() {
     EPOCH.fetch_add(1, Ordering::Release);
 }
 
+/// Drop now -- not at the next touch, as [`invalidate`] does -- every entry
+/// that holds an inode `which` picks (the inode found, or a directory on
+/// the way), so that the entry no longer keeps it alive. For a key that is
+/// being removed: Linux drops the key's unused dentries first
+/// (`shrink_dcache_sb` in `try_to_lock_encrypted_files`), and a cached path
+/// here would otherwise count as a user of the file for ever. The entries
+/// die with the lock down: an inode's `Drop` may take its filesystem's
+/// locks.
+pub fn forget_where(which: &dyn Fn(&Arc<dyn INode>) -> bool) {
+    let gone: Vec<Slot> = {
+        let mut c = CACHE.lock();
+        let keys: Vec<String> = c
+            .map
+            .iter()
+            .filter(|(_, slot)| match slot {
+                Slot::Found(e) => which(&e.inode) || e.gates.iter().any(|g| which(g)),
+                Slot::Absent { .. } => false,
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.iter().filter_map(|k| c.map.remove(k)).collect()
+    };
+    drop(gone);
+}
+
 /// The epoch now: while it stays the same, no name has changed.
 pub fn epoch() -> u64 {
     EPOCH.load(Ordering::Acquire)
