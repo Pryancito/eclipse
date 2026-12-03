@@ -264,12 +264,15 @@ fn covered(exts: &[Ext], from: u64, to: u64) -> u64 {
         .sum()
 }
 
-fn check_name(name: &str) -> Result<&[u8]> {
-    let b = name.as_bytes();
+/// A name is bytes, as on Linux: anything but `/` and NUL, not `.` or `..`,
+/// at most [`MAX_NAME_LEN`] long. It is not asked to be UTF-8, so a Latin-1
+/// name from an old tarball is made, listed and removed like any other.
+fn check_name<N: AsRef<[u8]> + ?Sized>(name: &N) -> Result<&[u8]> {
+    let b = name.as_ref();
     if b.is_empty() || b.len() > MAX_NAME_LEN || b.contains(&b'/') || b.contains(&0) {
         return Err(Error::Invalid);
     }
-    if name == "." || name == ".." {
+    if b == b"." || b == b".." {
         return Err(Error::Invalid);
     }
     Ok(b)
@@ -2465,12 +2468,9 @@ impl CowFs {
         self.commit()
     }
 
-    fn lookup_l(&mut self, dir: u64, name: &str) -> Result<u64> {
+    fn lookup_l(&mut self, dir: u64, name: &[u8]) -> Result<u64> {
         if self.sb.features & FEAT_ENCRYPT == 0 {
-            return Ok(self
-                .dir_lookup(dir, name.as_bytes())?
-                .ok_or(Error::NotFound)?
-                .ino);
+            return Ok(self.dir_lookup(dir, name)?.ok_or(Error::NotFound)?.ino);
         }
         let name = match self.disk_name(dir, name, encrypt::NameUse::Find) {
             Err(Error::Invalid) => return Err(Error::NotFound),
@@ -2499,11 +2499,10 @@ impl CowFs {
                 );
                 continue;
             }
-            out.push(DirEntry {
-                ino: e.ino,
-                name: String::from_utf8(name).map_err(|_| Error::Corrupt("entry name"))?,
-                kind: e.kind,
-            });
+            // The name is bytes, as Linux keeps it; one that is not UTF-8 is
+            // an ordinary name and not damage. It was `Corrupt("entry name")`,
+            // which made the whole directory EIO over one Latin-1 name.
+            out.push(DirEntry::new(e.ino, name, e.kind));
         }
         Ok(out)
     }
@@ -2511,7 +2510,7 @@ impl CowFs {
     fn create_l(
         &mut self,
         dir: u64,
-        name: &str,
+        name: &[u8],
         kind: FileKind,
         mode: u32,
         rdev: u64,
@@ -2549,7 +2548,7 @@ impl CowFs {
         Ok(ino)
     }
 
-    fn symlink_l(&mut self, dir: u64, name: &str, target: &[u8]) -> Result<u64> {
+    fn symlink_l(&mut self, dir: u64, name: &[u8], target: &[u8]) -> Result<u64> {
         if target.is_empty() || target.len() > MAX_SYMLINK_LEN {
             return Err(Error::Invalid);
         }
@@ -2637,7 +2636,7 @@ impl CowFs {
         }
     }
 
-    fn link_l(&mut self, dir: u64, name: &str, ino: u64) -> Result<()> {
+    fn link_l(&mut self, dir: u64, name: &[u8], ino: u64) -> Result<()> {
         let name = self.disk_name(dir, name, encrypt::NameUse::Create)?;
         let name = &name[..];
         self.growable()?;
@@ -2657,7 +2656,7 @@ impl CowFs {
         self.commit()
     }
 
-    fn unlink_l(&mut self, dir: u64, name: &str) -> Result<()> {
+    fn unlink_l(&mut self, dir: u64, name: &[u8]) -> Result<()> {
         let name = self.disk_name(dir, name, encrypt::NameUse::Find)?;
         let name = &name[..];
         self.writable()?;
@@ -2674,9 +2673,9 @@ impl CowFs {
     fn rename_l(
         &mut self,
         old_dir: u64,
-        old_name: &str,
+        old_name: &[u8],
         new_dir: u64,
-        new_name: &str,
+        new_name: &[u8],
     ) -> Result<()> {
         let old_name = self.disk_name(old_dir, old_name, encrypt::NameUse::Find)?;
         let old_name = &old_name[..];
@@ -2991,7 +2990,7 @@ impl CowFs {
     }
 
     /// Check `dir`/`name` can be created and enter `dir`'s subvolume.
-    fn new_name<'a>(&mut self, dir: u64, name: &'a str) -> Result<(u64, &'a [u8])> {
+    fn new_name<'a>(&mut self, dir: u64, name: &'a [u8]) -> Result<(u64, &'a [u8])> {
         let name = check_name(name)?;
         let d = self.at_rw(dir)?;
         self.growable()?;
@@ -3005,8 +3004,12 @@ impl CowFs {
         Ok((d, name))
     }
 
-    pub fn create_subvolume(&mut self, dir: u64, name: &str) -> Result<u64> {
-        let (d, name) = self.new_name(dir, name)?;
+    pub fn create_subvolume(
+        &mut self,
+        dir: u64,
+        name: &(impl AsRef<[u8]> + ?Sized),
+    ) -> Result<u64> {
+        let (d, name) = self.new_name(dir, name.as_ref())?;
         let id = self.new_subvol_id()?;
         let now = self.now();
         let mut root = self.st.create(&mut self.sp, id, 0)?;
@@ -3032,7 +3035,14 @@ impl CowFs {
         Ok(handle(id, FIRST_INO))
     }
 
-    pub fn snapshot(&mut self, src: u64, dir: u64, name: &str, read_only: bool) -> Result<u64> {
+    pub fn snapshot(
+        &mut self,
+        src: u64,
+        dir: u64,
+        name: &(impl AsRef<[u8]> + ?Sized),
+        read_only: bool,
+    ) -> Result<u64> {
+        let name = name.as_ref();
         let (src_sv, src_ino) = split(src);
         if src_ino != FIRST_INO {
             return Err(Error::Invalid);
@@ -3100,7 +3110,7 @@ impl CowFs {
         Ok(out)
     }
 
-    pub fn delete_subvolume(&mut self, dir: u64, name: &str) -> Result<()> {
+    pub fn delete_subvolume(&mut self, dir: u64, name: &(impl AsRef<[u8]> + ?Sized)) -> Result<()> {
         let name = check_name(name)?;
         let d = self.at_rw(dir)?;
         // Deleting a snapshot is how a device full of shared blocks gets
@@ -3192,7 +3202,8 @@ impl CowFs {
                 Some((p, e)) => (
                     p,
                     handle(p, e.ino),
-                    String::from_utf8(e.name).map_err(|_| Error::Corrupt("entry name"))?,
+                    // Bytes on the disk; shown here, lossily if it must be.
+                    String::from_utf8_lossy(&e.name).into_owned(),
                 ),
                 None => (0, 0, String::new()),
             };
@@ -4333,9 +4344,9 @@ impl CowFs {
         self.set_attr_l(ino, mode, uid, gid, atime, mtime)
     }
 
-    pub fn lookup(&mut self, dir: u64, name: &str) -> Result<u64> {
+    pub fn lookup(&mut self, dir: u64, name: &(impl AsRef<[u8]> + ?Sized)) -> Result<u64> {
         let d = self.at(dir)?;
-        let ino = self.lookup_l(d, name)?;
+        let ino = self.lookup_l(d, name.as_ref())?;
         Ok(self.out(ino))
     }
 
@@ -4351,19 +4362,24 @@ impl CowFs {
     pub fn create(
         &mut self,
         dir: u64,
-        name: &str,
+        name: &(impl AsRef<[u8]> + ?Sized),
         kind: FileKind,
         mode: u32,
         rdev: u64,
     ) -> Result<u64> {
         let d = self.at_rw(dir)?;
-        let ino = self.create_l(d, name, kind, mode, rdev)?;
+        let ino = self.create_l(d, name.as_ref(), kind, mode, rdev)?;
         Ok(self.out(ino))
     }
 
-    pub fn symlink(&mut self, dir: u64, name: &str, target: &[u8]) -> Result<u64> {
+    pub fn symlink(
+        &mut self,
+        dir: u64,
+        name: &(impl AsRef<[u8]> + ?Sized),
+        target: &[u8],
+    ) -> Result<u64> {
         let d = self.at_rw(dir)?;
-        let ino = self.symlink_l(d, name, target)?;
+        let ino = self.symlink_l(d, name.as_ref(), target)?;
         Ok(self.out(ino))
     }
 
@@ -4395,13 +4411,14 @@ impl CowFs {
         Ok(self.out(p))
     }
 
-    pub fn link(&mut self, dir: u64, name: &str, h: u64) -> Result<()> {
+    pub fn link(&mut self, dir: u64, name: &(impl AsRef<[u8]> + ?Sized), h: u64) -> Result<()> {
         Self::same_subvol(dir, h)?;
         let d = self.at_rw(dir)?;
-        self.link_l(d, name, split(h).1)
+        self.link_l(d, name.as_ref(), split(h).1)
     }
 
-    pub fn unlink(&mut self, dir: u64, name: &str) -> Result<()> {
+    pub fn unlink(&mut self, dir: u64, name: &(impl AsRef<[u8]> + ?Sized)) -> Result<()> {
+        let name = name.as_ref();
         let n = check_name(name)?;
         let d = self.at_rw(dir)?;
         if let Some(e) = self.dir_lookup(d, n)? {
@@ -4426,13 +4443,13 @@ impl CowFs {
     pub fn rename(
         &mut self,
         old_dir: u64,
-        old_name: &str,
+        old_name: &(impl AsRef<[u8]> + ?Sized),
         new_dir: u64,
-        new_name: &str,
+        new_name: &(impl AsRef<[u8]> + ?Sized),
     ) -> Result<()> {
         Self::same_subvol(old_dir, new_dir)?;
         let od = self.at_rw(old_dir)?;
-        self.rename_l(od, old_name, split(new_dir).1, new_name)
+        self.rename_l(od, old_name.as_ref(), split(new_dir).1, new_name.as_ref())
     }
 
     pub fn read(&mut self, h: u64, offset: u64, buf: &mut [u8]) -> Result<usize> {

@@ -360,6 +360,18 @@ impl Link {
         data: &[u8],
     ) -> Result<Answer, Fail> {
         let failed = Fail::Said(FsError::DeviceError);
+        // The names go to the server as the bytes they stand for: a name that
+        // is not UTF-8 is carried in the VFS with `user_path`'s escapes
+        // (`wire::records` made them from the server's listing, `as_c_path`
+        // from a program's pathname), and the server's filesystem knows it by
+        // its bytes. The names are always a `str`'s bytes (one path, or two
+        // with a NUL between, which the map keeps); anything else is sent as
+        // it is.
+        let path = match core::str::from_utf8(path) {
+            Ok(names) => kernel_hal::user_path::path_to_bytes(names),
+            Err(_) => alloc::borrow::Cow::Borrowed(path),
+        };
+        let path: &[u8] = &path;
         if path.len() > NAME_AREA {
             return Err(Fail::Said(FsError::NameTooLong));
         }

@@ -77,14 +77,19 @@ fn under(path: &str, dir: &str) -> bool {
 }
 
 /// The bytes the record of `name` takes.
+///
+/// A name goes to the kernel as the bytes it stands for (`path_bytes`):
+/// one that is not UTF-8 is carried here with escapes, and the kernel's
+/// `wire::records` reads the bytes back into the same escapes.
 pub fn record_len(name: &str) -> usize {
-    (RECORD_HEAD + name.len()).next_multiple_of(8)
+    (RECORD_HEAD + crate::path_bytes::path_byte_len(name)).next_multiple_of(8)
 }
 
 /// Write the record of the file `st` called `name` at the start of `out`,
 /// which holds it.
 pub fn put_record(name: &str, st: &Stat, out: &mut [u8]) {
     let len = record_len(name);
+    let name = crate::path_bytes::path_to_bytes(name);
     out[..len].fill(0);
     out[0..2].copy_from_slice(&(len as u16).to_ne_bytes());
     out[2..4].copy_from_slice(&(name.len() as u16).to_ne_bytes());
@@ -97,7 +102,7 @@ pub fn put_record(name: &str, st: &Stat, out: &mut [u8]) {
     out[44..48].copy_from_slice(&st.gid.to_ne_bytes());
     out[48..52].copy_from_slice(&st.nlink.to_ne_bytes());
     out[56..64].copy_from_slice(&st.rdev.to_ne_bytes());
-    out[RECORD_HEAD..RECORD_HEAD + name.len()].copy_from_slice(name.as_bytes());
+    out[RECORD_HEAD..RECORD_HEAD + name.len()].copy_from_slice(&name);
 }
 
 /// The kind of file a mode asks for.

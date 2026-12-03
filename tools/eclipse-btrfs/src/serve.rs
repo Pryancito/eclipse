@@ -17,6 +17,7 @@
 //! on. The serving is the FAT server's (`tools/eclipse-fatfs`); what is
 //! served differs.
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -72,7 +73,12 @@ struct Window {
 
 impl Window {
     /// The path of the request in `slot`, `len` bytes of it.
-    fn path(&self, slot: usize, len: usize) -> Option<&str> {
+    ///
+    /// Bytes, as a name on Linux is: one that is not UTF-8 is carried in a
+    /// `str` with `path_bytes`' escapes, which the filesystem gets back as
+    /// the bytes (`tree::Tree`). It was `EINVAL`, so a Latin-1 name the
+    /// kernel listed could not be opened, renamed or removed.
+    fn path(&self, slot: usize, len: usize) -> Option<Cow<'_, str>> {
         if len > NAME_AREA {
             return None;
         }
@@ -80,7 +86,7 @@ impl Window {
         // wrote it before it sent the message and leaves the slot alone
         // until the reply.
         let bytes = unsafe { std::slice::from_raw_parts(self.base.add(slot * SLOT_LEN), len) };
-        std::str::from_utf8(bytes).ok()
+        Some(crate::path_bytes::bytes_to_path(bytes))
     }
 
     /// The data area of the request in `slot`.
@@ -103,6 +109,7 @@ fn answer<F: Tree>(volume: &mut Volume<F, File>, window: &Window, msg: &mut Msg,
         msg.status = -libc::EINVAL as i64;
         return;
     };
+    let path: &str = &path;
     let data = window.data(slot);
     // One entry, as the record a listing has for it: one record, its
     // bytes.

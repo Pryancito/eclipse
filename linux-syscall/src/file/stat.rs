@@ -15,11 +15,14 @@ const STATX__RESERVED: u32 = 0x8000_0000;
 /// `getname_maybe_null`: the name of a `stat` call, where `AT_EMPTY_PATH`
 /// lets a NULL pointer stand for the empty name (Linux 6.11+). Without the
 /// flag a NULL name is a bad address like any other.
-fn name_maybe_null(name: &UserInPtr<u8>, raw_flags: usize) -> LxResult<&str> {
+fn name_maybe_null(
+    name: &UserInPtr<u8>,
+    raw_flags: usize,
+) -> LxResult<alloc::borrow::Cow<'static, str>> {
     if name.is_null() && raw_flags & AtFlags::EMPTY_PATH.bits() != 0 {
-        return Ok("");
+        return Ok(alloc::borrow::Cow::Borrowed(""));
     }
-    Ok(name.as_c_str()?)
+    Ok(name.as_c_path()?)
 }
 
 impl Syscall<'_> {
@@ -85,6 +88,7 @@ impl Syscall<'_> {
         // the flags, and under `AT_EMPTY_PATH` a NULL name is the empty one
         // (Linux 6.11+).
         let path = name_maybe_null(&path, flags)?;
+        let path: &str = &path;
         let flags = at_flags(flags, FSTATAT_FLAGS)?;
         info!(
             "fstatat: dirfd={:?}, path={:?}, flags={:?}",
@@ -129,6 +133,7 @@ impl Syscall<'_> {
         // a reserved mask bit and both sync types at once, and then
         // `vfs_statx` the flags.
         let path = name_maybe_null(&pathname, flags)?;
+        let path: &str = &path;
         if mask & STATX__RESERVED != 0 || flags & AT_STATX_SYNC_TYPE == AT_STATX_SYNC_TYPE {
             return Err(LxError::EINVAL);
         }

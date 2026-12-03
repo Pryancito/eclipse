@@ -1575,9 +1575,10 @@ impl Syscall<'_> {
         envp: UserInPtr<UserInPtr<u8>>,
         flags: usize,
     ) -> SysResult {
-        let path_str = path.as_c_str().inspect_err(|&e| {
-            error!("execve: path.as_c_str() failed: {:?}", e);
+        let path_str = path.as_c_path().inspect_err(|&e| {
+            error!("execve: path.as_c_path() failed: {:?}", e);
         })?;
+        let path_str: &str = &path_str;
         // Normal program launch — keep at debug so shells / fork+exec loops
         // don't pay a synchronous serial write per exec at the default LOG=warn.
         debug!("EXECVE: path={:?}", path_str);
@@ -3040,7 +3041,7 @@ impl Syscall<'_> {
 
     /// `chmod` changes the mode of the file specified by path.
     pub fn sys_chmod(&self, path: UserInPtr<u8>, mode: usize) -> SysResult {
-        let path = path.as_c_str()?;
+        let path = &*path.as_c_path()?;
         debug!("chmod: path={:?}, mode={:#o}", path, mode);
         let proc = self.linux_process();
         let inode = proc.lookup_inode(path)?;

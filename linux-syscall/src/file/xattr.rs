@@ -105,7 +105,7 @@ impl Syscall<'_> {
         let proc = self.linux_process();
         let (inode, path) = match target {
             XattrTarget::Path(path, follow) => {
-                let path = path.as_c_str()?;
+                let path = &*path.as_c_path()?;
                 let inode = proc.lookup_inode_at(FileDesc::CWD, path, follow)?;
                 let path = if path.starts_with('/') {
                     String::from(path)

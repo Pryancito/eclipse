@@ -323,7 +323,9 @@ const FOLLOW_MAX_LINKS: usize = 40;
 fn dangling_link_target(link: &Arc<dyn INode>, dir_path: &str) -> LxResult<String> {
     let mut buf = [0u8; 4096];
     let len = link.read_at(0, &mut buf)?;
-    let target = core::str::from_utf8(&buf[..len]).map_err(|_| LxError::ENOENT)?;
+    // The bytes as the walk reads them (`rcore_fs::path_bytes`).
+    let target = kernel_hal::user_path::bytes_to_path(&buf[..len]);
+    let target: &str = &target;
     if target.is_empty() {
         return Err(LxError::ENOENT);
     }
@@ -620,7 +622,7 @@ impl Syscall<'_> {
         mut waits: Option<&mut Option<(Arc<File>, FifoPartner)>>,
     ) -> SysResult {
         let proc = self.linux_process();
-        let path = path.as_c_str()?;
+        let path = &*path.as_c_path()?;
         let flags = openat_flags(flags)?;
         info!(
             "openat: dir_fd={:?}, path={:?}, flags={:?}, mode={:#o}",
@@ -1326,7 +1328,7 @@ impl Syscall<'_> {
         let inotify = file
             .downcast_arc::<linux_object::fs::Inotify>()
             .map_err(|_| LxError::EINVAL)?;
-        let path = pathname.as_c_str()?;
+        let path = &*pathname.as_c_path()?;
         let inode = proc.lookup_inode_at(FileDesc::CWD, path, lookup.follow)?;
         let metadata = inode.metadata()?;
         if lookup.only_dir && metadata.type_ != FileType::Dir {

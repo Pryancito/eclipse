@@ -460,8 +460,9 @@ impl CowFs {
         if crc32c(&h) != crc || flags & !FLAG_INCREMENTAL != 0 {
             return Err(BAD);
         }
-        let name = core::str::from_utf8(&rest[..nlen]).map_err(|_| BAD)?;
-        let name = check_name(name)?.to_vec();
+        // A name is bytes (`check_name`): one that is not UTF-8 is sent
+        // and received like any other.
+        let name = check_name(&rest[..nlen])?.to_vec();
         let next_ino = u64::from_le_bytes(rest[nlen..nlen + 8].try_into().unwrap());
         if self.dir_lookup(d, &name)?.is_some() {
             return Err(Error::Exists);
@@ -590,7 +591,7 @@ impl CowFs {
                 let ino = r.ino()?;
                 let kind = FileKind::from_disk(r.u8()?).ok_or(BAD)?;
                 let name = r.rest();
-                let name = check_name(core::str::from_utf8(name).map_err(|_| BAD)?)?;
+                let name = check_name(name)?;
                 if self.inode(ino)?.kind() != kind {
                     return Err(BAD);
                 }

@@ -53,9 +53,10 @@ impl Syscall<'_> {
         let source = if source.is_null() {
             None
         } else {
-            Some(source.as_c_str()?)
+            Some(source.as_c_path()?)
         };
-        let target = target.as_c_str()?;
+        let source = source.as_deref();
+        let target = &*target.as_c_path()?;
         let no_type = fstype.is_null();
         let fstype = if no_type { "" } else { fstype.as_c_str()? };
         let data = if data.is_null() { "" } else { data.as_c_str()? };
@@ -116,7 +117,7 @@ impl Syscall<'_> {
         // does not know is `EINVAL` whether or not the path is there; then
         // `user_path_at`, and only `path_umount` asks `may_mount`.
         check_umount_flags(flags)?;
-        let target = target.as_c_str()?;
+        let target = &*target.as_c_path()?;
         info!("umount2: target={:?}, flags={:#x}", target, flags);
         let follow = flags & UMOUNT_NOFOLLOW == 0;
         let target = mount_path(self.linux_process(), target, follow)?;

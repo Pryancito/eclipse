@@ -246,7 +246,10 @@ impl From<Endpoint> for SockAddr {
                 sun_family: AddressFamily::Unix.into(),
                 sun_path: [0; 108],
             };
-            let bytes = path.as_bytes();
+            // The bytes the name stands for: a `sun_path` that was not UTF-8
+            // comes in carried with `user_path`'s escapes (below) and goes back
+            // out in `getsockname`/`accept` as itself.
+            let bytes = kernel_hal::user_path::path_to_bytes(&path);
             // `sun_path` is 108 bytes, but how many of them a name may use
             // depends on which kind of name it is. A PATHNAME socket is
             // NUL-terminated inside `sun_path`, so at most 107 characters fit.
@@ -329,7 +332,10 @@ pub fn sockaddr_to_endpoint(addr: SockAddr, len: usize) -> Result<Endpoint, LxEr
                         // server.
                         let name = &sun_path[1..];
                         let mut s = alloc::string::String::from("\0");
-                        s.push_str(&alloc::string::String::from_utf8_lossy(name));
+                        // Bytes, as Linux compares them (`unix_find_abstract`):
+                        // a lossy copy made two names that differ in a byte
+                        // that is not UTF-8 one socket.
+                        s.push_str(&kernel_hal::user_path::bytes_to_path(name));
                         s
                     } else {
                         // Pathname socket: NUL-terminated within `sun_path`.
@@ -337,7 +343,9 @@ pub fn sockaddr_to_endpoint(addr: SockAddr, len: usize) -> Result<Endpoint, LxEr
                             .iter()
                             .position(|&b| b == 0)
                             .unwrap_or(sun_path.len());
-                        alloc::string::String::from_utf8_lossy(&sun_path[..actual_len]).into_owned()
+                        // A pathname, as `as_c_path` reads one: a lossy copy
+                        // bound a socket at a name that is not the one asked.
+                        kernel_hal::user_path::bytes_to_path(&sun_path[..actual_len]).into_owned()
                     }
                 };
                 Ok(Endpoint::Unix(path))

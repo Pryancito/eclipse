@@ -14,8 +14,18 @@ pub struct Pseudo {
 
 impl Pseudo {
     /// create a Pseudo INode
+    ///
+    /// A link's text is a pathname, and is kept as the bytes it stands for
+    /// (`path_to_bytes`): `/proc/<pid>/cwd`, `exe` and `fd/N` of a file with
+    /// a name that is not UTF-8 read back as that name's bytes, and the walk
+    /// that follows them reads them back into the same `str`.
     pub fn new(s: &str, type_: FileType) -> Self {
-        Self::new_bytes(Vec::from(s.as_bytes()), type_)
+        let bytes = if type_ == FileType::SymLink {
+            kernel_hal::user_path::path_to_bytes(s).into_owned()
+        } else {
+            Vec::from(s.as_bytes())
+        };
+        Self::new_bytes(bytes, type_)
     }
 
     /// create a Pseudo INode with binary content

@@ -15,6 +15,7 @@ use eclipsefs::ioctl::{XattrReply, XattrRequest};
 use fatserve::disk::Blocks;
 
 use crate::dev::Dev;
+use crate::path_bytes::{bytes_to_path, path_to_bytes as on_disk};
 use crate::volume::Errno;
 
 /// The kind of a file.
@@ -156,6 +157,11 @@ fn wall_clock() -> (u64, u32) {
 
 /// The calls both crates have alike, in the terms of [`Tree`]: `$fs` is
 /// the crate.
+///
+/// A name is carried here as the kernel carries it, in a `str` with
+/// `path_bytes`' escapes for what is not UTF-8, and the crates take and give
+/// it as the bytes it is (`on_disk`, `name_bytes`): on the disk a Latin-1
+/// name made by Linux and one made here are the same bytes.
 macro_rules! common {
     ($fs:ident) => {
         fn root_ino(&self) -> u64 {
@@ -163,7 +169,7 @@ macro_rules! common {
         }
 
         fn lookup(&mut self, dir: u64, name: &str) -> Result<u64, Errno> {
-            self.lookup(dir, name).map_err(errno)
+            self.lookup(dir, &*on_disk(name)).map_err(errno)
         }
 
         fn stat(&mut self, ino: u64) -> Result<Stat, Errno> {
@@ -198,7 +204,7 @@ macro_rules! common {
                 .into_iter()
                 .map(|e| Entry {
                     ino: e.ino,
-                    name: e.name,
+                    name: bytes_to_path(&e.name_bytes).into_owned(),
                 })
                 .collect())
         }
@@ -229,15 +235,17 @@ macro_rules! common {
                 Kind::Socket => K::Socket,
                 Kind::Device => return Err(libc::EOPNOTSUPP),
             };
-            self.create(dir, name, kind, perms, 0).map_err(errno)
+            self.create(dir, &*on_disk(name), kind, perms, 0)
+                .map_err(errno)
         }
 
         fn unlink(&mut self, dir: u64, name: &str) -> Result<(), Errno> {
-            self.unlink(dir, name).map_err(errno)
+            self.unlink(dir, &*on_disk(name)).map_err(errno)
         }
 
         fn rename(&mut self, from: u64, name: &str, to: u64, to_name: &str) -> Result<(), Errno> {
-            self.rename(from, name, to, to_name).map_err(errno)
+            self.rename(from, &*on_disk(name), to, &*on_disk(to_name))
+                .map_err(errno)
         }
 
         fn truncate(&mut self, ino: u64, len: u64) -> Result<(), Errno> {

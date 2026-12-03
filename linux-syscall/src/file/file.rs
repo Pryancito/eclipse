@@ -1140,7 +1140,7 @@ impl Syscall<'_> {
 
     /// cause the regular file named by path to be truncated to a size of precisely length bytes.
     pub fn sys_truncate(&self, path: UserInPtr<u8>, len: usize) -> SysResult {
-        let path = path.as_c_str()?;
+        let path = &*path.as_c_path()?;
         info!("truncate: path={:?}, len={}", path, len);
         let len = linux_object::fs::user_len(len)?;
         let proc = self.linux_process();
@@ -2912,7 +2912,7 @@ impl Syscall<'_> {
         // `do_faccessat`: the mode, then the flags, then the name.
         let requested = Self::access_mode(mode)?;
         let flags = super::dir::at_flags(flags, super::dir::FACCESSAT_FLAGS)?;
-        let path = path.as_c_str()?;
+        let path = &*path.as_c_path()?;
         info!(
             "faccessat: dirfd={:?}, path={:?}, mode={:#o}, flags={:?}",
             dirfd, path, mode, flags
@@ -2959,7 +2959,7 @@ impl Syscall<'_> {
     ) -> SysResult {
         // The flags are judged before the name is read.
         let flags = super::dir::at_flags(flags, super::dir::FCHMODAT_FLAGS)?;
-        let path = path.as_c_str()?;
+        let path = &*path.as_c_path()?;
         let follow = !flags.contains(AtFlags::SYMLINK_NOFOLLOW);
         let proc = self.linux_process();
         // `AT_EMPTY_PATH` names the file `dirfd` is open on (`do_fchmodat`
@@ -3004,7 +3004,7 @@ impl Syscall<'_> {
     ) -> SysResult {
         // The flags are judged before the name is read.
         let flags = super::dir::at_flags(flags, super::dir::FCHOWNAT_FLAGS)?;
-        let path = path.as_c_str()?;
+        let path = &*path.as_c_path()?;
         let follow = !flags.contains(AtFlags::SYMLINK_NOFOLLOW);
         let proc = self.linux_process();
         // `AT_EMPTY_PATH` names the file `dirfd` is open on (`do_fchownat`
@@ -3042,7 +3042,7 @@ impl Syscall<'_> {
         // (`compat_sys_utimes` -> `get_old_timeval32` twice).
         let times = crate::narrow::narrow_get_array_if_not_null(self.narrow_abi(), &times)?;
         let request = utimes_times(times, TimeSpec::now())?;
-        let path = pathname.as_c_str()?;
+        let path = &*pathname.as_c_path()?;
         let inode = self.linux_process().lookup_inode(path)?;
         self.apply_utimes(&inode, request)
     }
@@ -3095,7 +3095,7 @@ impl Syscall<'_> {
             info!("futimens: fd: {:?}, times: {:?}", dirfd, times);
             proc.get_open_file(dirfd)?.inode()
         } else {
-            let pathname = pathname.as_c_str()?;
+            let pathname = &*pathname.as_c_path()?;
             info!(
                 "utimensat: dirfd: {:?}, pathname: {:?}, times: {:?}, flags: {:#x}",
                 dirfd, pathname, times, flags
@@ -3149,7 +3149,7 @@ impl Syscall<'_> {
     /// `path` is the pathname of **any file** within the mounted filesystem.
     /// `buf` is a pointer to a `StatFs` structure.
     pub fn sys_statfs(&self, path: UserInPtr<u8>, mut buf: UserOutPtr<StatFs>) -> SysResult {
-        let path = path.as_c_str()?;
+        let path = &*path.as_c_path()?;
         info!("statfs: path={:?}, buf={:?}", path, buf);
 
         // `user_path_at(AT_FDCWD, pathname, LOOKUP_FOLLOW)`, and where the walk

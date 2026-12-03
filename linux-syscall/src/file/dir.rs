@@ -23,12 +23,22 @@ use linux_object::fs::File;
 /// `len` cannot hold it. It used to return the buffer's address, which is
 /// what the glibc wrapper hands back to C, not what the kernel does: Go's
 /// `syscall.Getwd` checks the number against the buffer and gave `EINVAL`.
+///
+/// The path goes out as the bytes it stands for (`path_to_bytes`): a
+/// directory with a name that is not UTF-8 is carried in the kernel with
+/// `user_path`'s escapes, and its length and its bytes are the original's.
 pub(crate) fn getcwd_into(cwd: &str, mut buf: UserOutPtr<u8>, len: usize) -> SysResult {
+    let cwd = kernel_hal::user_path::path_to_bytes(cwd);
     let with_nul = cwd.len() + 1;
     if with_nul > len {
         return Err(LxError::ERANGE);
     }
-    buf.write_cstring(cwd)?;
+    let mut out = alloc::vec::Vec::new();
+    out.try_reserve_exact(with_nul)
+        .map_err(|_| LxError::ENOMEM)?;
+    out.extend_from_slice(&cwd);
+    out.push(0);
+    buf.write_array(&out)?;
     Ok(with_nul)
 }
 
@@ -49,6 +59,11 @@ mod wiring_tests;
 #[cfg(test)]
 mod refusal_tests;
 
+/// Names that are bytes and not UTF-8, made, listed, renamed and removed,
+/// and `getcwd` and `readlink` giving the same bytes back.
+#[cfg(test)]
+mod byte_name_tests;
+
 impl Syscall<'_> {
     /// return a null-terminated string containing an absolute pathname
     /// that is the current working directory of the calling process.
@@ -65,7 +80,7 @@ impl Syscall<'_> {
     /// Change the current directory.
     /// - `path` – pointer to string with name of path
     pub fn sys_chdir(&self, path: UserInPtr<u8>) -> SysResult {
-        let path = path.as_c_str()?;
+        let path = &*path.as_c_path()?;
         info!("chdir: path={:?}", path);
 
         let proc = self.linux_process();
@@ -83,7 +98,7 @@ impl Syscall<'_> {
     /// Change the root directory.
     /// - `path` – pointer to string with name of path
     pub fn sys_chroot(&self, path: UserInPtr<u8>) -> SysResult {
-        let path = path.as_c_str()?;
+        let path = &*path.as_c_path()?;
         info!("chroot: path={:?}", path);
 
         let proc = self.linux_process();
@@ -116,7 +131,7 @@ impl Syscall<'_> {
 
     /// create directory relative to directory file descriptor
     pub fn sys_mkdirat(&self, dirfd: FileDesc, path: UserInPtr<u8>, mode: usize) -> SysResult {
-        let path = path.as_c_str()?;
+        let path = &*path.as_c_path()?;
         // TODO: check pathname
         info!(
             "mkdirat: dirfd={:?}, path={:?}, mode={:#o}",
@@ -163,7 +178,7 @@ impl Syscall<'_> {
         mode: usize,
         dev: usize,
     ) -> SysResult {
-        let path = path.as_c_str()?;
+        let path = &*path.as_c_path()?;
         info!(
             "mknodat: dirfd={:?}, path={:?}, mode={:#o}, dev={:#x}",
             dirfd, path, mode, dev
@@ -275,8 +290,8 @@ impl Syscall<'_> {
         // Flags first, as Linux does: a bad flag word is EINVAL whatever the
         // paths are.
         let flags = at_flags(flags, LINKAT_FLAGS)?;
-        let oldpath = oldpath.as_c_str()?;
-        let newpath = newpath.as_c_str()?;
+        let oldpath = &*oldpath.as_c_path()?;
+        let newpath = &*newpath.as_c_path()?;
         info!(
             "linkat: olddirfd={:?}, oldpath={:?}, newdirfd={:?}, newpath={:?}, flags={:?}",
             olddirfd, oldpath, newdirfd, newpath, flags
@@ -326,7 +341,7 @@ impl Syscall<'_> {
     /// remove directory entry relative to directory file descriptor
     /// The unlinkat() system call operates in exactly the same way as either unlink or rmdir.
     pub fn sys_unlinkat(&self, dirfd: FileDesc, path: UserInPtr<u8>, flags: usize) -> SysResult {
-        let path = path.as_c_str()?;
+        let path = &*path.as_c_path()?;
         let remove_dir = unlinkat_removes_a_directory(flags)?;
         info!(
             "unlinkat: dirfd={:?}, path={:?}, remove_dir={}",
@@ -396,8 +411,8 @@ impl Syscall<'_> {
         newpath: UserInPtr<u8>,
         flags: usize,
     ) -> SysResult {
-        let oldpath = oldpath.as_c_str()?;
-        let newpath = newpath.as_c_str()?;
+        let oldpath = &*oldpath.as_c_path()?;
+        let newpath = &*newpath.as_c_path()?;
         info!(
             "renameat2: olddirfd={:?}, oldpath={:?}, newdirfd={:?}, newpath={:?}, flags={:#x}",
             olddirfd, oldpath, newdirfd, newpath, flags
@@ -473,7 +488,7 @@ impl Syscall<'_> {
     ) -> SysResult {
         // `do_readlinkat`: `bufsiz <= 0` is EINVAL before the path is read.
         let len = crate::intarg::readlink_bufsiz(len)?;
-        let path = path.as_c_str()?;
+        let path = &*path.as_c_path()?;
         info!(
             "readlinkat: dirfd={:?}, path={:?}, base={:?}, len={}",
             dirfd, path, base, len
@@ -534,8 +549,8 @@ impl Syscall<'_> {
         newdirfd: FileDesc,
         linkpath: UserInPtr<u8>,
     ) -> SysResult {
-        let target = target.as_c_str()?;
-        let linkpath = linkpath.as_c_str()?;
+        let target = &*target.as_c_path()?;
+        let linkpath = &*linkpath.as_c_path()?;
         info!(
             "symlinkat: target={:?}, newdirfd={:?}, linkpath={:?}",
             target, newdirfd, linkpath
@@ -564,7 +579,10 @@ impl Syscall<'_> {
             .create(file_name, FileType::SymLink, mode as u32)
             .map_err(no_such_dir_op)?;
         proc.initialize_created_metadata(&symlink_inode, Some(&dir_metadata), mode, false)?;
-        symlink_inode.write_at(0, target.as_bytes())?;
+        // The target is kept as the bytes the caller gave (`page_symlink`),
+        // not as the escapes it was carried in: `readlink` hands back exactly
+        // what is stored.
+        symlink_inode.write_at(0, &kernel_hal::user_path::path_to_bytes(target))?;
         linux_object::fs::dcache_invalidate();
         Ok(0)
     }
@@ -944,7 +962,12 @@ impl<'a> DirentBufWriter<'a> {
 
     /// write data; `offset` is the entry's `d_off`, the directory position
     /// that follows it.
+    ///
+    /// The name is written as the bytes it stands for: one that is not UTF-8
+    /// is carried in the kernel with `user_path`'s escapes, and `d_name` is
+    /// the original bytes, as Linux's `filldir64` copies them.
     fn try_write(&mut self, inode: u64, offset: u64, type_: u8, name: &str) -> bool {
+        let name = kernel_hal::user_path::path_to_bytes(name);
         let len = core::mem::size_of::<LinuxDirent64>() + name.len() + 1;
         let len = len.div_ceil(8) * 8; // align up
         if self.rest_size < len {

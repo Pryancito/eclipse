@@ -34,6 +34,7 @@ use zcore_drivers::scheme::BlockScheme;
 
 use super::block_mount::{backend_size, device_from_backend, MountBackend};
 use super::btrfs_mount::DevAdapter;
+use kernel_hal::user_path::{bytes_to_path, path_to_bytes as on_disk};
 
 fn map_err(e: EfsError) -> FsError {
     match e {
@@ -408,7 +409,14 @@ impl EclipseMountFs {
             return Ok(entries.clone());
         }
         let entries = self.inner.lock().readdir(dir).map_err(map_err)?;
-        let entries: Listing = Arc::new(entries.into_iter().map(|e| (e.name, e.ino)).collect());
+        // The names as the VFS carries them: one that is not UTF-8 with
+        // `user_path`'s escapes, which `on_disk` turns back into its bytes.
+        let entries: Listing = Arc::new(
+            entries
+                .into_iter()
+                .map(|e| (bytes_to_path(&e.name_bytes).into_owned(), e.ino))
+                .collect(),
+        );
         self.dir_cache.lock().insert(dir, entries.clone());
         Ok(entries)
     }
@@ -457,7 +465,7 @@ fn mount_root(fs: &mut EclipseFS, opts: &EfsOptions) -> Result<u64> {
     }
     if let Some(path) = &opts.subvol {
         for name in path.split('/').filter(|c| !c.is_empty() && *c != ".") {
-            root = fs.lookup(root, name).map_err(map_err)?;
+            root = fs.lookup(root, &*on_disk(name)).map_err(map_err)?;
         }
     }
     let st = fs.stat(root).map_err(map_err)?;
@@ -668,7 +676,7 @@ impl INode for EclipseMountINode {
                 .fs
                 .inner
                 .lock()
-                .lookup(self.ino, name)
+                .lookup(self.ino, &*on_disk(name))
                 .map_err(map_err)?,
         };
         Ok(self.fs.inode(ino))
@@ -702,7 +710,13 @@ impl INode for EclipseMountINode {
             .fs
             .inner
             .lock()
-            .create(self.ino, name, efs_kind(type_), mode, data as u64)
+            .create(
+                self.ino,
+                &*on_disk(name),
+                efs_kind(type_),
+                mode,
+                data as u64,
+            )
             .map_err(map_err)?;
         self.fs.invalidate_dir(self.ino);
         Ok(self.fs.inode(ino))
@@ -712,7 +726,7 @@ impl INode for EclipseMountINode {
         self.fs
             .inner
             .lock()
-            .unlink(self.ino, name)
+            .unlink(self.ino, &*on_disk(name))
             .map_err(map_err)?;
         self.fs.invalidate_dir(self.ino);
         Ok(())
@@ -723,7 +737,7 @@ impl INode for EclipseMountINode {
         self.fs
             .inner
             .lock()
-            .link(self.ino, name, other.ino)
+            .link(self.ino, &*on_disk(name), other.ino)
             .map_err(map_err)?;
         self.fs.invalidate_dir(self.ino);
         Ok(())
@@ -734,7 +748,12 @@ impl INode for EclipseMountINode {
         self.fs
             .inner
             .lock()
-            .rename(self.ino, old_name, target.ino, new_name)
+            .rename(
+                self.ino,
+                &*on_disk(old_name),
+                target.ino,
+                &*on_disk(new_name),
+            )
             .map_err(map_err)?;
         self.fs.invalidate_dir(self.ino);
         self.fs.invalidate_dir(target.ino);
@@ -1517,6 +1536,46 @@ mod tests {
         from.move_("b", &to, "moved").unwrap();
         assert_eq!(names(&from), ["a"]);
         assert_eq!(names(&to), ["moved"], "the name arrived where it was sent");
+    }
+
+    /// A name that is not UTF-8 goes onto the disk as its bytes, and one
+    /// that is on the disk (made by Linux) is listed, found, renamed and
+    /// removed through the VFS, which carries it with `user_path` escapes.
+    #[test]
+    fn a_name_that_is_not_utf8_is_its_bytes_on_the_disk() {
+        use kernel_hal::user_path::bytes_to_path;
+        let disk = formatted(8 * 1024 * 1024);
+        let fs = EclipseMountFs::open(&MountBackend::Block(disk), false).unwrap();
+        let root = fs.root_inode();
+        let made = bytes_to_path(b"caf\xe9").into_owned();
+        root.create(&made, FileType::File, 0o644).unwrap();
+        let top = fs.inner.lock().root_ino();
+        assert!(fs.inner.lock().lookup(top, &b"caf\xe9"[..]).is_ok());
+        // One the other way: on the disk first.
+        fs.inner
+            .lock()
+            .create(top, &b"\xff"[..], FileKind::Regular, 0o644, 0)
+            .unwrap();
+        let theirs = bytes_to_path(b"\xff").into_owned();
+        let mut names = Vec::new();
+        let mut i = 2;
+        while let Ok(n) = root.get_entry(i) {
+            names.push(n);
+            i += 1;
+        }
+        names.sort();
+        assert_eq!(names, [made.clone(), theirs.clone()]);
+        root.find(&theirs).unwrap();
+        let to = bytes_to_path(b"\xfe\xf4\x8f\xbe\x81").into_owned();
+        root.move_(&theirs, &root, &to).unwrap();
+        assert!(fs
+            .inner
+            .lock()
+            .lookup(top, &b"\xfe\xf4\x8f\xbe\x81"[..])
+            .is_ok());
+        root.unlink(&to).unwrap();
+        root.unlink(&made).unwrap();
+        assert_eq!(root.get_entry(2).unwrap_err(), FsError::EntryNotFound);
     }
 
     /// What `poll(2)` says about a file and about a directory.

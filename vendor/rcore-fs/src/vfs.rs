@@ -364,7 +364,12 @@ fn read_symlink(inode: &dyn INode) -> Result<String> {
         return Err(FsError::NameTooLong);
     }
     content.truncate(len);
-    String::from_utf8(content).map_err(|_| FsError::NotDir)
+    // The target is bytes, as Linux keeps it (`page_get_link`), and is
+    // walked as the name those bytes are: one that is not UTF-8 is carried
+    // with `path_bytes`' escapes, the same `str` a pathname with those bytes
+    // gets from `as_c_path`. Refusing it as `ENOTDIR` made a link to a
+    // Latin-1 name lead nowhere.
+    Ok(crate::path_bytes::bytes_to_path(&content).into_owned())
 }
 
 fn lookup_with_budget(
@@ -1106,6 +1111,20 @@ mod lookup_tests {
         inode.lookup_walked("shut/f", 0, Some(&mut walked)).unwrap();
         assert_eq!(walked.gates.len(), 1);
         assert!(inode.lookup("shut/f").is_ok());
+    }
+
+    /// A link's target is bytes, as on Linux: one that is not UTF-8 is
+    /// followed to the name those bytes are (`path_bytes`), where reading it
+    /// as UTF-8 made every such link `ENOTDIR`.
+    #[test]
+    fn a_symlink_target_that_is_not_utf8_is_followed() {
+        let tree = tree();
+        let root = &tree.root;
+        let dir_name = crate::path_bytes::bytes_to_path(b"caf\xe9").into_owned();
+        let file = root.dir(&dir_name).file("f", b"");
+        root.add("l", node(FileType::SymLink, b"caf\xe9/f"));
+        let hit = (&**root as &dyn INode).lookup_follow("l", 4).unwrap();
+        assert!(same(&hit, &file));
     }
 
     #[test]

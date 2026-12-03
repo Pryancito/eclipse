@@ -185,6 +185,9 @@ fn escape_is_mangle() {
     assert_eq!(escape("a\nb"), "a\\012b");
     assert_eq!(escape("size=1024k,mode=700"), "size=1024k,mode=700");
     assert_eq!(escape("/mnt/año"), "/mnt/año");
+    // A byte that is not UTF-8 goes out as the `\ooo` libmount reads back.
+    let latin1 = kernel_hal::user_path::bytes_to_path(b"/mnt/a\xf1o");
+    assert_eq!(escape(&latin1), "/mnt/a\\361o");
 }
 
 #[test]

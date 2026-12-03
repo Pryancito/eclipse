@@ -186,9 +186,9 @@ pub(crate) fn real_path(proc: &LinuxProcess, path: &str) -> String {
         let Ok(len) = inode.read_at(0, &mut target) else {
             return given();
         };
-        let Ok(target) = core::str::from_utf8(&target[..len]) else {
-            return given();
-        };
+        // The bytes as the walk reads them (`rcore_fs::path_bytes`).
+        let target = kernel_hal::user_path::bytes_to_path(&target[..len]);
+        let target: &str = &target;
         if links > MAX_LINKS || target.is_empty() {
             return given();
         }

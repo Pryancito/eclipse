@@ -29,7 +29,13 @@ const SUPERBLOCK_COMMIT_INTERVAL: u32 = 32;
 #[derive(Debug, Clone)]
 pub struct DirEntry {
     pub ino: u64,
+    /// The name as text, for showing it: [`name_bytes`](Self::name_bytes)
+    /// when that is UTF-8, else a lossy copy that names no file (a lookup of
+    /// it is `NotFound`).
     pub name: String,
+    /// The name as it is on the disk. On Linux a name is bytes, and this is
+    /// the one to look the entry up by.
+    pub name_bytes: Vec<u8>,
     pub kind: FileKind,
 }
 
@@ -833,7 +839,7 @@ impl Btrfs {
     // Directories
     // ------------------------------------------------------------------
 
-    pub fn lookup(&mut self, dir: u64, name: &str) -> Result<u64> {
+    pub fn lookup(&mut self, dir: u64, name: &(impl AsRef<[u8]> + ?Sized)) -> Result<u64> {
         let name = check_name(name)?;
         let hash = crate::crc::name_hash(name);
         let mut t = self.tree();
@@ -885,6 +891,7 @@ impl Btrfs {
                 out.push(DirEntry {
                     ino: e.location.objectid,
                     name: String::from_utf8_lossy(&e.name).into_owned(),
+                    name_bytes: e.name.clone(),
                     kind: match e.dir_type {
                         FT_DIR => FileKind::Dir,
                         FT_SYMLINK => FileKind::Symlink,
@@ -1090,7 +1097,7 @@ impl Btrfs {
     pub fn create(
         &mut self,
         dir: u64,
-        name: &str,
+        name: &(impl AsRef<[u8]> + ?Sized),
         kind: FileKind,
         mode: u32,
         rdev: u64,
@@ -1154,7 +1161,12 @@ impl Btrfs {
         Ok(ino)
     }
 
-    pub fn symlink(&mut self, dir: u64, name: &str, target: &[u8]) -> Result<u64> {
+    pub fn symlink(
+        &mut self,
+        dir: u64,
+        name: &(impl AsRef<[u8]> + ?Sized),
+        target: &[u8],
+    ) -> Result<u64> {
         if target.is_empty()
             || target.len() as u64 > MAX_SYMLINK_LEN
             || target.len() + FILE_EXTENT_HDR_LEN + ITEM_SIZE > self.vol.nodesize - HEADER_SIZE
@@ -1240,7 +1252,7 @@ impl Btrfs {
         parent.ok_or(Error::NotFound)
     }
 
-    pub fn link(&mut self, dir: u64, name: &str, ino: u64) -> Result<()> {
+    pub fn link(&mut self, dir: u64, name: &(impl AsRef<[u8]> + ?Sized), ino: u64) -> Result<()> {
         let name = check_name(name)?;
         self.prepare_mutation()?;
         let mut inode = self.read_inode(ino)?;
@@ -1257,7 +1269,7 @@ impl Btrfs {
         self.commit(false)
     }
 
-    pub fn unlink(&mut self, dir: u64, name: &str) -> Result<()> {
+    pub fn unlink(&mut self, dir: u64, name: &(impl AsRef<[u8]> + ?Sized)) -> Result<()> {
         let name = check_name(name)?;
         self.prepare_mutation()?;
         let ino = self.lookup_raw(dir, name)?.ok_or(Error::NotFound)?;
@@ -1320,9 +1332,9 @@ impl Btrfs {
     pub fn rename(
         &mut self,
         old_dir: u64,
-        old_name: &str,
+        old_name: &(impl AsRef<[u8]> + ?Sized),
         new_dir: u64,
-        new_name: &str,
+        new_name: &(impl AsRef<[u8]> + ?Sized),
     ) -> Result<()> {
         let old_name = check_name(old_name)?;
         let new_name = check_name(new_name)?;
@@ -2261,12 +2273,15 @@ fn undo_item(t: &mut Tree<'_>, key: Key, was: Option<&[u8]>) {
     };
 }
 
-fn check_name(name: &str) -> Result<&[u8]> {
-    let b = name.as_bytes();
+/// A name is bytes, as on Linux (`btrfs_lookup` compares them): anything
+/// but `/` and NUL, not `.` or `..`. It is not asked to be UTF-8, so a
+/// Latin-1 name made by Linux is found, renamed and removed here too.
+fn check_name<N: AsRef<[u8]> + ?Sized>(name: &N) -> Result<&[u8]> {
+    let b = name.as_ref();
     if b.is_empty() || b.len() > MAX_NAME_LEN || b.contains(&b'/') || b.contains(&0) {
         return Err(Error::Invalid);
     }
-    if name == "." || name == ".." {
+    if b == b"." || b == b".." {
         return Err(Error::Invalid);
     }
     Ok(b)
