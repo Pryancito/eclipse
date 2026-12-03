@@ -2,7 +2,7 @@
 //! Raw pointer from user land.
 
 use crate::{MMUFlags, VirtAddr, PAGE_SIZE};
-use alloc::{string::String, vec::Vec};
+use alloc::{borrow::Cow, string::String, vec::Vec};
 use core::{
     fmt::{Debug, Formatter},
     marker::PhantomData,
@@ -468,17 +468,42 @@ impl<P: Read> UserPtr<u8, P> {
     /// `PROT_NONE` page) without its `'\0'` was a kernel page fault: an
     /// `open` of it took the machine. Linux's `strncpy_from_user` answers
     /// `EFAULT` there.
+    ///
+    /// This is for strings that are text (an xattr name, a filesystem type,
+    /// a message queue name): bytes that are not UTF-8 are
+    /// [`Error::InvalidUtf8`]. A pathname is not text but bytes, and is read
+    /// with [`as_c_path`](Self::as_c_path).
     pub fn as_c_str(&self) -> Result<&'static str> {
+        let bytes = self.as_c_bytes()?;
+        core::str::from_utf8(bytes).map_err(|_| Error::InvalidUtf8)
+    }
+
+    /// The bytes of a zero-terminated string, without the NUL, scanned as
+    /// [`as_c_str`](Self::as_c_str) describes.
+    pub fn as_c_bytes(&self) -> Result<&'static [u8]> {
         for i in 0..MAX_C_STR_LEN {
             let at = self.add(i);
             if at.starts_a_page(i) {
                 at.check_len_for(1, MMUFlags::READ)?;
             }
             if unsafe { *at.0 } == 0 {
-                return self.as_str(i);
+                return self.as_slice(i);
             }
         }
         Err(Error::InvalidLength)
+    }
+
+    /// A zero-terminated pathname, as the `str` the VFS names files with.
+    ///
+    /// Linux takes any bytes but NUL in a pathname (`getname()` ->
+    /// `strncpy_from_user`); one that is not UTF-8 is carried with the
+    /// escapes of [`user_path`](crate::user_path), which give its bytes back
+    /// where it leaves the kernel. A valid name is borrowed as it is, so
+    /// nothing changes for it. This used to be `as_c_str`, and every name
+    /// that was not UTF-8 was `EINVAL`: `tar` could not make the Latin-1 file
+    /// of an old archive, and nobody could `rm` one that was already there.
+    pub fn as_c_path(&self) -> Result<Cow<'static, str>> {
+        Ok(crate::user_path::bytes_to_path(self.as_c_bytes()?))
     }
 }
 
@@ -526,14 +551,27 @@ impl ArgBudget {
 }
 
 /// One string of an `argv`/`envp` copied fallibly, after the budget took it.
-fn copy_arg(s: &str, pointer: usize, budget: &mut ArgBudget, out: &mut Vec<String>) -> Result<()> {
-    budget.take(s.len(), pointer)?;
+///
+/// The string is bytes, as Linux's `copy_strings` takes it: one that is not
+/// UTF-8 is carried with the escapes of [`user_path`](crate::user_path) and
+/// written back onto the new program's stack as the bytes it was (the
+/// loader's `push_str`). The budget counts the bytes, not the escapes.
+/// Asking for UTF-8 here made `execve` of `find -exec rm {}` over a Latin-1
+/// name `EINVAL`.
+fn copy_arg(
+    bytes: &[u8],
+    pointer: usize,
+    budget: &mut ArgBudget,
+    out: &mut Vec<String>,
+) -> Result<()> {
+    budget.take(bytes.len(), pointer)?;
+    let s = crate::user_path::bytes_to_path(bytes);
     out.try_reserve(1).map_err(|_| Error::NoMemory)?;
     let mut owned = String::new();
     owned
         .try_reserve_exact(s.len())
         .map_err(|_| Error::NoMemory)?;
-    owned.push_str(s);
+    owned.push_str(&s);
     out.push(owned);
     Ok(())
 }
@@ -567,7 +605,7 @@ impl<P: 'static + Read> UserPtr<UserPtr<u8, P>, P> {
                 return Ok(result);
             }
             copy_arg(
-                sptr.as_c_str()?,
+                sptr.as_c_bytes()?,
                 core::mem::size_of::<usize>(),
                 budget,
                 &mut result,
@@ -617,7 +655,7 @@ impl<P: 'static + Read> UserPtr<UserPtr<u8, P>, P> {
                 return Ok(result);
             }
             let string: UserPtr<u8, P> = UserPtr::from(sptr as usize);
-            copy_arg(string.as_c_str()?, 4, budget, &mut result)?;
+            copy_arg(string.as_c_bytes()?, 4, budget, &mut result)?;
         }
         Err(Error::InvalidLength)
     }
@@ -1527,6 +1565,42 @@ mod tests {
         let argv: Vec<usize> = vec![a.as_ptr() as usize, b.as_ptr() as usize, 0];
         let p = UserInPtr::<UserInPtr<u8>>::from(argv.as_ptr() as usize);
         assert_eq!(p.read_cstring_array().unwrap(), vec!["uno", "dos"]);
+    }
+
+    /// A pathname is bytes: `as_c_path` takes one that is not UTF-8 and
+    /// carries it as `user_path` escapes, where `as_c_str` (text) refuses it.
+    #[test]
+    fn as_c_path_takes_bytes_that_are_not_utf8() {
+        init_handler();
+        let bad = b"/tmp/caf\xe9\0";
+        let p = UserInPtr::<u8>::from(bad.as_ptr() as usize);
+        let path = p.as_c_path().unwrap();
+        assert_eq!(path, "/tmp/caf\u{10FFE9}");
+        assert_eq!(&*crate::user_path::path_to_bytes(&path), b"/tmp/caf\xe9");
+        let good = b"/tmp/a\0";
+        let p = UserInPtr::<u8>::from(good.as_ptr() as usize);
+        assert!(matches!(
+            p.as_c_path().unwrap(),
+            alloc::borrow::Cow::Borrowed("/tmp/a")
+        ));
+    }
+
+    /// `execve` takes any bytes in `argv` and `envp` (`copy_strings`), and
+    /// counts them against `ARG_MAX` as the bytes they are.
+    #[test]
+    fn read_cstring_array_takes_bytes_that_are_not_utf8() {
+        init_handler();
+        let a = b"\xff\0";
+        let b = b"ok\0";
+        let argv: Vec<usize> = vec![a.as_ptr() as usize, b.as_ptr() as usize, 0];
+        let p = UserInPtr::<UserInPtr<u8>>::from(argv.as_ptr() as usize);
+        let mut budget = ArgBudget {
+            max_str: usize::MAX,
+            left: 100,
+        };
+        let got = p.read_cstring_array_within(&mut budget).unwrap();
+        assert_eq!(got, vec!["\u{10FFFF}", "ok"]);
+        assert_eq!(budget.left, 100 - (2 + 8) - (3 + 8), "one byte, not four");
     }
 
     // ---- iovecs ---------------------------------------------------------

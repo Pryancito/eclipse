@@ -1286,6 +1286,7 @@ dependencies = [
  "nix",
  "numeric-enum-macro",
  "raw-cpuid 9.1.1",
+ "rcore-fs",
  "riscv 0.10.1",
  "sbi-rt",
  "spin 0.9.4",

@@ -312,9 +312,16 @@ impl Stack {
     }
 
     /// push str into stack
+    ///
+    /// As the bytes it stands for (`path_to_bytes`): an argument or an
+    /// environment string that was not UTF-8 is carried in the kernel with
+    /// `user_path`'s escapes, and the new program finds the bytes its parent
+    /// passed, as Linux's `copy_strings` puts them. `/proc/<pid>/cmdline`
+    /// and `environ` read this memory, so they show the same bytes. The
+    /// sizes above count the `str`, which is never shorter than its bytes.
     fn push_str(&mut self, s: &str) {
         self.push_slice(b"\0");
-        self.push_slice(s.as_bytes());
+        self.push_slice(&kernel_hal::user_path::path_to_bytes(s));
     }
 
     /// Overwrite already-pushed bytes at absolute user address `addr`.
@@ -749,6 +756,34 @@ mod initial_stack_tests {
         assert_eq!(argc, 3);
         assert_eq!(args, vec!["/bin/sh", "-c", "echo hola"]);
         assert_eq!(envs, vec!["PATH=/usr/bin", "HOME=/root"]);
+    }
+
+    /// An argument that was not UTF-8 reaches the new program as the bytes
+    /// its parent passed (`copy_strings`), not as the escapes the kernel
+    /// carried it in, and `/proc/<pid>/cmdline` reads the same bytes.
+    #[test]
+    fn an_argument_that_is_not_utf8_is_the_bytes_it_was() {
+        let arg = kernel_hal::user_path::bytes_to_path(b"caf\xe9").into_owned();
+        let env = kernel_hal::user_path::bytes_to_path(b"X=\xff").into_owned();
+        let info = ProcInitInfo {
+            args: vec!["/bin/true".to_string(), arg],
+            envs: vec![env],
+            auxv: auxv_of(&[(AT_PAGESZ as u8, 4096)]),
+        };
+        let stack = info.push_at(TOP);
+        let img = Image {
+            sp: TOP - stack.len(),
+            bytes: stack.to_vec(),
+        };
+        let area = stack.arg_area().unwrap();
+        assert_eq!(
+            img.bytes_at(area.arg_start, area.arg_end - area.arg_start),
+            b"/bin/true\0caf\xe9\0"
+        );
+        assert_eq!(
+            img.bytes_at(area.env_start, area.env_end - area.env_start),
+            b"X=\xff\0"
+        );
     }
 
     #[test]

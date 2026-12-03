@@ -282,10 +282,12 @@ fn statx_takes_the_descriptor_for_a_null_or_empty_pathname_only() {
     assert_eq!(null, named, "a null pathname with AT_EMPTY_PATH is the fd");
     assert_eq!(empty, named, "and so is an empty one");
     assert_eq!(null.map(|(t, _)| t), Ok(REG));
+    // Bytes that are not UTF-8 are a name like any other (Linux takes any
+    // byte but NUL), looked up from the descriptor, which is a file.
     assert_eq!(
         not_utf8,
-        Err(LxError::EINVAL),
-        "an unreadable pathname is refused, not dropped"
+        Err(LxError::ENOTDIR),
+        "a pathname that is there is looked up, not dropped"
     );
 }
 

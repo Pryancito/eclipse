@@ -50,12 +50,24 @@ pub(super) fn parent_of<'a>(target: &str, mounts: impl Iterator<Item = &'a Mount
 
 /// `mangle()`: a space, a tab, a newline and a backslash as `\ooo`, which
 /// is what `getmntent` and libmount turn back into the character.
+///
+/// A byte of a path that is not UTF-8 (carried as a `user_path` escape) is
+/// written as `\ooo` too: Linux prints the raw byte, which a `String` cannot
+/// hold, and `\ooo` is what the same readers turn back into that byte.
 pub(super) fn escape(field: &str) -> String {
     let mut out = String::with_capacity(field.len());
     for c in field.chars() {
         match c {
             ' ' | '\t' | '\n' | '\\' => {
                 let _ = write!(out, "\\{:03o}", c as u32);
+            }
+            c if (kernel_hal::user_path::ESCAPE_FIRST..=kernel_hal::user_path::ESCAPE_LAST)
+                .contains(&c) =>
+            {
+                let mut buf = [0u8; 4];
+                for &b in kernel_hal::user_path::path_to_bytes(c.encode_utf8(&mut buf)).iter() {
+                    let _ = write!(out, "\\{:03o}", b);
+                }
             }
             _ => out.push(c),
         }

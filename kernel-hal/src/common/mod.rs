@@ -44,5 +44,6 @@ pub mod stop_screen;
 pub mod timer_waker;
 pub mod tsc_cal;
 pub mod user;
+pub mod user_path;
 pub mod vtd;
 pub mod watchpoint;

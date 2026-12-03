@@ -232,7 +232,10 @@ pub fn fd_target(file: Arc<dyn FileLike>) -> (Arc<dyn INode>, String) {
 
 impl INode for FdLink {
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
-        let rest = self.name.as_bytes().get(offset..).unwrap_or(&[]);
+        // The name as the bytes it stands for: `readlink` of a descriptor
+        // open on a file whose name is not UTF-8 gives that name.
+        let name = kernel_hal::user_path::path_to_bytes(&self.name);
+        let rest = name.get(offset..).unwrap_or(&[]);
         let len = rest.len().min(buf.len());
         buf[..len].copy_from_slice(&rest[..len]);
         Ok(len)

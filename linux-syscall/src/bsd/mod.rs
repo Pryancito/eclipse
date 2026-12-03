@@ -497,9 +497,9 @@ impl Syscall<'_> {
     ) -> BsdRet {
         let follow = flags as i32 & consts::lin_oflags::AT_SYMLINK_NOFOLLOW == 0;
         let meta = path
-            .as_c_str()
+            .as_c_path()
             .map_err(LxError::from)
-            .and_then(|p| self.linux_process().lookup_inode_at(dirfd, p, follow))
+            .and_then(|p| self.linux_process().lookup_inode_at(dirfd, &p, follow))
             .and_then(|inode| inode.metadata().map_err(LxError::from));
         match meta {
             Ok(meta) => self.write_bsd_stat(buf, &meta),

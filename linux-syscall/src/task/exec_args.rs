@@ -114,7 +114,8 @@ pub(super) fn arg_budget(proc: &LinuxProcess, filename: &str) -> LxResult<ArgBud
 pub(super) fn budget_for(limit: usize, filename: &str) -> ArgBudget {
     ArgBudget {
         max_str: MAX_ARG_STRLEN,
-        left: limit.saturating_sub(filename.len() + 1),
+        // The name as the bytes it stands for, as `bprm->filename` counts.
+        left: limit.saturating_sub(kernel_hal::user_path::path_byte_len(filename) + 1),
     }
 }
 

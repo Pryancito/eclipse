@@ -197,6 +197,8 @@ impl BsdDirentWriter {
     /// `d_off`: the directory position that follows it, where an `lseek`
     /// resumes.
     pub fn try_push(&mut self, ino: u64, off: u64, dtype: u8, name: &str) -> bool {
+        // The bytes the name stands for, as `getdents64` writes it.
+        let name = kernel_hal::user_path::path_to_bytes(name);
         let namlen = name.len();
         let reclen = dirsiz(namlen);
         if self.buf.len() + reclen > self.cap {
@@ -210,7 +212,7 @@ impl BsdDirentWriter {
         self.buf.push(0); // d_pad0
         self.buf.extend_from_slice(&(namlen as u16).to_le_bytes()); // d_namlen
         self.buf.extend_from_slice(&0u16.to_le_bytes()); // d_pad1
-        self.buf.extend_from_slice(name.as_bytes());
+        self.buf.extend_from_slice(&name);
         // Pad (including the NUL terminator) out to reclen.
         self.buf.resize(start + reclen, 0);
         true
