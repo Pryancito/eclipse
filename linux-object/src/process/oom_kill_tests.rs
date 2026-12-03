@@ -225,3 +225,40 @@ fn what_a_process_holds_saturates_instead_of_wrapping() {
     assert_eq!(held_bytes(u64::MAX, 1, 1, 1), u64::MAX);
     assert_eq!(held_bytes(0, 0, 0, u64::MAX), u64::MAX);
 }
+
+fn member(pid: KoID, pgid: KoID, sid: KoID) -> JobMember {
+    JobMember {
+        pid,
+        pgid,
+        sid,
+        killable: true,
+    }
+}
+
+/// A heap filler and its children share its process group: they go with it.
+/// The shell that started it leads the session, and stays, even when it has
+/// no job control and the job shares its group.
+#[test]
+fn the_victims_job_goes_with_it_but_not_its_session_leader() {
+    let shell = member(100, 0, 0);
+    let filler = member(200, 100, 100);
+    let child_a = member(201, 100, 100);
+    let child_b = member(202, 100, 100);
+    let other_job = member(300, 300, 100);
+    let mut job = job_of(201, [shell, filler, child_a, child_b, other_job]);
+    job.sort();
+    assert_eq!(job, vec![200, 202]);
+}
+
+/// init, a -1000 server, and a victim alone in its group take nobody.
+#[test]
+fn a_job_never_takes_what_the_killer_may_not() {
+    let protected = JobMember {
+        killable: false,
+        ..member(401, 400, 1)
+    };
+    let job = job_of(402, [member(400, 400, 1), protected, member(402, 400, 1)]);
+    assert_eq!(job, vec![400], "only the killable member that leads no session");
+    assert!(job_of(500, [member(500, 0, 1)]).is_empty());
+    assert!(job_of(999, [member(500, 0, 1)]).is_empty(), "a victim gone");
+}
