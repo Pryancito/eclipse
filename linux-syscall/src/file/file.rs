@@ -2526,8 +2526,9 @@ impl Syscall<'_> {
                     let flags = super::open_flags(arg1)?;
                     let path = alloc::format!("/dev/pts/{}", master.pty_id());
                     let peer = linux_object::fs::File::new(slave, flags, path);
+                    let fd = proc.add_file(peer.clone())?;
+                    // Taken once the fd is in, so an `EMFILE` takes nothing.
                     linux_object::fs::ctty::on_open(self.zircon_process(), &*peer, flags, "");
-                    let fd = proc.add_file(peer)?;
                     return Ok(fd.into());
                 }
             }

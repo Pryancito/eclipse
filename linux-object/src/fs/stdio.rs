@@ -87,7 +87,7 @@ struct TtyState {
     fg_pgrp: AtomicI32,
     /// The session this VT is the controlling terminal of, 0 for none. See
     /// [`super::ctty`].
-    session: AtomicU64,
+    session: super::ctty::Owner,
     /// VT switch signalling mode (`VT_GETMODE` / `VT_SETMODE`).
     vt_mode: Mutex<VtMode>,
     /// Keyboard translation mode (`KDGKBMODE` / `KDSKBMODE`). When an X server
@@ -121,7 +121,7 @@ lazy_static! {
         .map(|_| TtyState {
             termios: Mutex::new(Termios::default_tty()),
             fg_pgrp: AtomicI32::new(0),
-            session: AtomicU64::new(0),
+            session: super::ctty::Owner::new(),
             vt_mode: Mutex::new(VtMode::auto()),
             kbd_mode: AtomicI32::new(K_XLATE),
             kbd_leds: AtomicU8::new(0),
@@ -163,7 +163,7 @@ fn tty_fg_pgrp(vt: usize) -> &'static AtomicI32 {
 }
 
 /// See [`TtyState::session`].
-pub(super) fn vt_session(vt: usize) -> &'static AtomicU64 {
+pub(super) fn vt_session(vt: usize) -> &'static super::ctty::Owner {
     &TTY_STATES[vt_clamp(vt)].session
 }
 
@@ -455,7 +455,7 @@ fn cc_match(cc: &[u8; 19], idx: usize, c: u8) -> bool {
 /// Shared TTY/console ioctl handling for every VT-backed device node
 /// (`/dev/tty`, `/dev/tty[0-9]`, `/dev/console`, stdin and stdout). `vt` is the
 /// virtual terminal the file refers to.
-fn tty_ioctl(vt: usize, cmd: u32, data: usize) -> Result<usize> {
+pub(super) fn tty_ioctl(vt: usize, cmd: u32, data: usize) -> Result<usize> {
     match cmd as usize {
         TIOCGWINSZ => {
             user_copy(UserOutPtr::<ConsoleWinSize>::from(data).write(console::console_win_size()))?;
@@ -2521,12 +2521,27 @@ impl INode for CurrentVtTty {
     }
 }
 
+lazy_static! {
+    /// The one control node: [`is_current_vt_tty`] knows it by address.
+    static ref CURRENT_VT_TTY: Arc<CurrentVtTty> = Arc::new(CurrentVtTty {
+        inner: STDINS[0].clone(),
+    });
+}
+
 /// The `/dev/tty0` and `/dev/console` control node: I/O backed by the first VT's
 /// stdin, but VT-management ioctls follow the active VT (see [`CurrentVtTty`]).
 pub fn current_vt_tty() -> Arc<dyn INode> {
-    Arc::new(CurrentVtTty {
-        inner: STDINS[0].clone(),
-    })
+    CURRENT_VT_TTY.clone()
+}
+
+/// Whether `inode` is the [`current_vt_tty`] node. Asked by address because
+/// the node's `as_any_ref` answers as its inner `Stdin` (VT 0), so no
+/// downcast can tell `/dev/console` from `/dev/tty1`.
+pub fn is_current_vt_tty(inode: &dyn INode) -> bool {
+    core::ptr::eq(
+        inode as *const dyn INode as *const u8,
+        Arc::as_ptr(&*CURRENT_VT_TTY) as *const u8,
+    )
 }
 
 impl INode for Stdout {

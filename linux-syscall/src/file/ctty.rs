@@ -98,12 +98,25 @@ impl Call<'_> {
                 UserOutPtr::<i32>::from(self.arg).write(sid as i32)?;
                 Ok(0)
             })),
-            TIOCGPGRP => check(ctty::check_own(lp, self.tty, self.master)),
-            TIOCSPGRP => check(
+            TIOCGPGRP => self.on_the_vt(cmd, ctty::check_own(lp, self.tty, self.master)),
+            TIOCSPGRP => self.on_the_vt(
+                cmd,
                 read_pgid(self.arg)
                     .and_then(|pgid| ctty::tiocspgrp_verdict(self.proc, self.tty, pgid)),
             ),
             _ => None,
+        }
+    }
+
+    /// A group ioctl whose checks gave `verdict`: on a VT it is carried out
+    /// here, on the VT the checks were made on (`/dev/tty0` and
+    /// `/dev/console` would pick the active VT again, and it may have
+    /// changed); a pty's own `io_control` goes on.
+    fn on_the_vt(&self, cmd: usize, verdict: LxResult<()>) -> Answer {
+        match (verdict, self.tty) {
+            (Err(e), _) => Some(Err(e)),
+            (Ok(()), Ctty::Vt(n)) => Some(ctty::vt_ioctl(*n, cmd as u32, self.arg)),
+            (Ok(()), Ctty::Pty(_)) => None,
         }
     }
 
@@ -133,4 +146,4 @@ impl Call<'_> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
