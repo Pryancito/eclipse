@@ -337,10 +337,20 @@ impl DrmDev {
         // good), and a signal landing meanwhile turned it into a success.
         if flags & (DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE)
             == 0
-            && zcore_drivers::scheme::syncobj::without_fence(&handles, points.as_deref()).is_some()
+            && (zcore_drivers::scheme::syncobj::without_fence(&handles, points.as_deref())
+                .is_some()
+                || points.as_deref().is_some_and(|p| {
+                    zcore_drivers::scheme::syncobj::chain_refuses(&handles, p).is_some()
+                }))
         {
             return Ok(());
         }
+        // Point 0 on a timeline is its newest submitted point, taken now and
+        // kept (`syncobj::wait_targets`), as Linux takes the fence once.
+        let points = Some(zcore_drivers::scheme::syncobj::wait_targets(
+            &handles,
+            points.as_deref(),
+        ));
         let deadline_us = (timeout_nsec.max(0) as u64) / 1000;
         let wait_all = flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL != 0;
         let available_only = flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE != 0;
@@ -3585,11 +3595,9 @@ impl DrmDev {
                 ucheck_n::<u64>(req.points as usize, req.count_handles as usize)?;
                 let mut first_pt = 0u64;
                 for (i, handle) in handles.into_iter().enumerate() {
-                    let looked_up = if last_submitted {
-                        zcore_drivers::scheme::syncobj::query_submitted(handle)
-                    } else {
-                        zcore_drivers::scheme::syncobj::query(handle)
-                    };
+                    // 0 off a slot that holds no chain, as Linux answers.
+                    let looked_up =
+                        zcore_drivers::scheme::syncobj::query_point(handle, last_submitted);
                     let Some(point) = looked_up else {
                         return Err(FsError::EntryNotFound);
                     };
@@ -3661,8 +3669,15 @@ impl DrmDev {
                         | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE)
                     == 0
                 {
+                    // And a point above 0 on a binary syncobj: EINVAL from
+                    // `dma_fence_chain_find_seqno`, signaled or not.
                     if let Some(i) =
                         zcore_drivers::scheme::syncobj::without_fence(&handles, points.as_deref())
+                            .or_else(|| {
+                                points.as_deref().and_then(|p| {
+                                    zcore_drivers::scheme::syncobj::chain_refuses(&handles, p)
+                                })
+                            })
                     {
                         syncobj_wait_klog(
                             timeline,

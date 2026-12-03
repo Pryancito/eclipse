@@ -142,7 +142,9 @@ fn the_deadline_sized_waits_nvk_probes_with_succeed_on_a_signaled_syncobj() {
         "reply copied back to the client"
     );
 
-    let points = [1u64];
+    // Point 0, the binary wait: point 1 of a binary syncobj is EINVAL in
+    // Linux (`dma_fence_chain_find_seqno` on a fence that is no chain).
+    let points = [0u64];
     let mut req = TimelineWaitDeadline {
         wait: DrmSyncobjTimelineWait {
             handles: h.as_ptr() as u64,
@@ -177,9 +179,11 @@ fn the_array_ioctls_take_more_than_sixty_four_handles() {
     const N: usize = 100;
     let handles: alloc::vec::Vec<u32> = (0..N).map(|_| create(&c, true)).collect();
     assert_eq!(wait(&c, &handles, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL), Ok(0));
-    let ones = alloc::vec![1u64; N];
+    // Mesa's wait value for a binary fence is 0 (`vk_sync_wait_many`);
+    // point 1 of a binary syncobj is EINVAL, as in Linux.
+    let zeros = alloc::vec![0u64; N];
     assert_eq!(
-        timeline_wait(&c, &handles, &ones, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL),
+        timeline_wait(&c, &handles, &zeros, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL),
         Ok(0)
     );
     // RESET all: nothing is signaled any more, whichever is asked.
@@ -205,7 +209,9 @@ fn the_array_ioctls_take_more_than_sixty_four_handles() {
         timeline_array(&c, DRM_IOCTL_SYNCOBJ_QUERY, &handles, &mut points),
         Ok(0)
     );
-    assert!(points.iter().all(|&p| p == 1), "{:?}", points);
+    // A binary fence is no chain: QUERY reads 0 off it, signaled or not
+    // (`drm_syncobj_query_ioctl`).
+    assert!(points.iter().all(|&p| p == 0), "{:?}", points);
     // TIMELINE_SIGNAL all to 5: the query and the wait see every one.
     let mut fives = alloc::vec![5u64; N];
     assert_eq!(
@@ -676,11 +682,10 @@ fn transfer_reads_its_padding_and_flags_and_wants_a_submitted_source() {
         };
         c.ioctl(DRM_IOCTL_SYNCOBJ_TRANSFER, &mut req)
     };
-    let point = |handle: u32| {
-        let mut points = [0xdeadu64];
-        timeline_array(&c, DRM_IOCTL_SYNCOBJ_QUERY, &[handle], &mut points).expect("QUERY");
-        points[0]
-    };
+    // Whether the binary fence the transfer put on `dst` has signaled: the
+    // table's own counter, since the ioctl's QUERY reads 0 off any binary
+    // fence, as Linux's does.
+    let point = |handle: u32| zcore_drivers::scheme::syncobj::query(handle).expect("a live handle");
     let einval = Err(FsError::InvalidParam);
 
     assert_eq!(transfer(dst, signaled, 0, 0, 1), einval, "padding");
@@ -993,4 +998,55 @@ fn the_sleep_ahead_of_the_arm_does_not_park_on_a_handle_without_a_fence() {
     );
     assert!(kernel_hal::timer::timer_now() - now < Duration::from_millis(200));
     destroy(&c, fresh);
+}
+
+/// `TIMELINE_WAIT` at point 1 on a binary syncobj is EINVAL in Linux,
+/// signaled or not: `dma_fence_chain_find_seqno` refuses a point above 0
+/// on a fence that is no chain. It passed here once the binary had
+/// signaled. Point 0 on it is the binary wait, and WAIT_FOR_SUBMIT is
+/// left as it was. `drm.syncobj_binary=off` lets point 1 pass again.
+#[test]
+fn timeline_wait_at_point_1_on_a_binary_syncobj_is_einval() {
+    let _serialised = drm::test_globals::lock();
+    let _hook = crate::fs::syncobj_eventfd::hardware_fence_tests::TEST_SERIAL.lock();
+    let _on = NouveauOn::new();
+    let c = Client::open(0);
+    let bin = create(&c, true);
+    let tl = create(&c, false);
+    assert_eq!(
+        timeline_array(&c, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &[tl], &mut [1]),
+        Ok(0)
+    );
+    assert_eq!(
+        timeline_wait(&c, &[bin], &[1], 0),
+        Err(FsError::InvalidParam)
+    );
+    assert_eq!(
+        timeline_wait(&c, &[tl, bin], &[1, 1], DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL),
+        Err(FsError::InvalidParam),
+        "checked for every handle"
+    );
+    assert_eq!(timeline_wait(&c, &[bin], &[0], 0), Ok(0));
+    assert_eq!(
+        timeline_wait(&c, &[tl], &[1], 0),
+        Ok(0),
+        "a timeline at 1 is a timeline"
+    );
+    let mut points = [0xdead_u64; 2];
+    assert_eq!(
+        timeline_array(&c, DRM_IOCTL_SYNCOBJ_QUERY, &[tl, bin], &mut points),
+        Ok(0)
+    );
+    assert_eq!(points, [1, 0]);
+    zcore_drivers::scheme::syncobj::set_binary_shape_enabled(false);
+    let old = timeline_wait(&c, &[bin], &[1], 0);
+    let mut old_points = [0xdead_u64; 2];
+    let old_query = timeline_array(&c, DRM_IOCTL_SYNCOBJ_QUERY, &[tl, bin], &mut old_points);
+    zcore_drivers::scheme::syncobj::set_binary_shape_enabled(true);
+    assert_eq!(old, Ok(0), "drm.syncobj_binary=off");
+    assert_eq!(old_query, Ok(0));
+    assert_eq!(old_points, [1, 1], "drm.syncobj_binary=off");
+    for h in [bin, tl] {
+        destroy(&c, h);
+    }
 }
