@@ -38,6 +38,9 @@ fn tree() -> Tree {
 }
 
 fn record(name: &str, mode: u32, size: u64) -> Vec<u8> {
+    // The tree keeps names as the kernel carries them; on the wire they are
+    // the bytes they stand for, as a real server's disk has them.
+    let name = kernel_hal::user_path::path_to_bytes(name);
     let rec_len = (RECORD_HEAD + name.len()).next_multiple_of(8);
     let mut r = vec![0u8; rec_len];
     r[0..2].copy_from_slice(&(rec_len as u16).to_ne_bytes());
@@ -45,7 +48,7 @@ fn record(name: &str, mode: u32, size: u64) -> Vec<u8> {
     r[4..8].copy_from_slice(&mode.to_ne_bytes());
     r[8..16].copy_from_slice(&size.to_ne_bytes());
     r[16..24].copy_from_slice(&1_700_000_000i64.to_ne_bytes());
-    r[RECORD_HEAD..RECORD_HEAD + name.len()].copy_from_slice(name.as_bytes());
+    r[RECORD_HEAD..RECORD_HEAD + name.len()].copy_from_slice(&name);
     r
 }
 
@@ -217,7 +220,11 @@ fn server_deferring(
             let slot = (request.reqid as usize & (SLOTS - 1)) * SLOT_LEN;
             let mut path = vec![0u8; names];
             window.read(slot, &mut path).unwrap();
-            let path = core::str::from_utf8(&path).unwrap();
+            // Bytes on the wire, read back into the `str` the tree keeps.
+            // A name sent as escapes rather than as its bytes would read back
+            // as another name, and not be found.
+            let path = kernel_hal::user_path::bytes_to_path(&path).into_owned();
+            let path = path.as_str();
             let mut sent = vec![
                 0u8;
                 if op == OP_WRITE {
@@ -417,6 +424,30 @@ fn a_name_matches_whatever_its_case_and_keeps_the_directorys_spelling() {
     // One file, however it was asked for: the same inode number.
     assert_eq!(a.inode, b.inode);
     assert_eq!(a.dev, b.dev);
+}
+
+/// A name the server has as bytes that are not UTF-8 is listed, opened,
+/// renamed and removed: the listing carries it as `user_path` escapes and
+/// every request sends it back as its bytes (the fake reads the wire as
+/// bytes, so a name sent as escapes would be another name it does not have).
+#[test]
+fn a_name_that_is_not_utf8_is_listed_opened_renamed_and_removed() {
+    let mount = Mount::new();
+    let root = mount.root();
+    let name = kernel_hal::user_path::bytes_to_path(b"caf\xe9").into_owned();
+    root.create(&name, FileType::File, 0o644).unwrap();
+    let names: Vec<String> = (0..9).filter_map(|i| root.get_entry(i).ok()).collect();
+    assert!(names.contains(&name), "{:?}", names);
+    let file = root.find(&name).unwrap();
+    file.write_at(0, b"hola").unwrap();
+    let mut buf = [0u8; 4];
+    assert_eq!(file.read_at(0, &mut buf).unwrap(), 4);
+    let to = kernel_hal::user_path::bytes_to_path(b"\xff\xfe").into_owned();
+    root.move_(&name, &root, &to).unwrap();
+    assert_eq!(root.find(&name).err(), Some(FsError::EntryNotFound));
+    assert!(root.find(&to).is_ok());
+    root.unlink(&to).unwrap();
+    assert_eq!(root.find(&to).err(), Some(FsError::EntryNotFound));
 }
 
 #[test]
