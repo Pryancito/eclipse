@@ -2851,3 +2851,8 @@ mod walker_tests {
         }
     }
 }
+
+// The walker over real x86-64 entries whose huge leaves carry the PAT bit.
+#[cfg(all(test, target_arch = "x86_64"))]
+#[path = "page_table_pat_tests.rs"]
+mod pat_tests;
