@@ -89,9 +89,9 @@ cualquier combinación de lectura, escritura, ejecución y usuario:
 | Prueba | Qué garantiza |
 | --- | --- |
 | `an_address_splits_into_four_indices_exactly` | Toda dirección de usuario es exactamente sus 4 índices y su desplazamiento: dos páginas distintas difieren en algún índice |
-| `every_index::p1..p4::map_maps_that_page_and_no_other` | Con el índice de ese nivel libre (cualquiera de los 512): `map` mapea esa página a ese marco, cada byte de ella, y ninguna otra página de ese nivel queda mapeada |
+| `every_index::p1..p4::map_maps_that_page_and_no_other` | Con el índice de ese nivel libre (cualquiera de los 512): `map` mapea esa página a ese marco, cada byte de ella, y ninguna otra página de ese nivel queda mapeada; la hoja que leería la MMU (recorriendo las tablas por los bits de la arquitectura, sin el código del recorrido) es esa |
 | `edges::p1..p4::*_map_over_a_mapping_is_refused` | En la primera y la última entrada de cada nivel: un segundo `map` se rechaza y no cambia nada |
-| `edges::p1..p4::*_update_and_unmap_change_only_that_page` | En la primera y la última entrada de cada nivel: `update` cambia marco, permisos o ambos solo de esa página; `unmap` devuelve el marco y deja la página sin mapear; un `update` después no la resucita |
+| `edges::p1..p4::*_update_and_unmap_change_only_that_page` | En la primera y la última entrada de cada nivel, con un vecino ya mapeado en la misma tabla de ese nivel: `update` cambia marco, permisos o ambos (solo marco conserva los permisos) solo de esa página; `unmap` devuelve el marco y deja la página sin mapear; un `update` después se rechaza y no la resucita; el vecino no cambia en ningún paso |
 
 Las de `edges` tienen el índice fijo: con el índice libre no caben en 16 GB.
 Lo que hacen con la entrada no depende del índice, y `every_index` demuestra
@@ -101,7 +101,7 @@ la correcta para cualquier índice.
 Para que CBMC pueda seguir el recorrido, bajo `cfg(kani)` (solo ahí; el
 núcleo compila igual que antes):
 
-- las tablas viven en 4 marcos estáticos de `utils/kani_pmem.rs` en vez de en
+- las tablas viven en 7 marcos estáticos de `utils/kani_pmem.rs` en vez de en
   el fichero mapeado de `libos`, y el recorrido llega a ellas por un único
   punto, `table_ptr`;
 - `PhysFrame::new` toma marcos de ahí, sin pasar por `KHANDLER`;

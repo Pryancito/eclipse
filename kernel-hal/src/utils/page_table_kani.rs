@@ -22,9 +22,13 @@
 //! 3. [`edges`]: for each level, the first and the last entry of its table
 //!    (index 0 and 511 there), any frame and any permissions: a second `map`
 //!    is refused and changes nothing; `update` changes the frame, the
-//!    permissions or both of that page only; `unmap` hands back the frame it
-//!    mapped and leaves the page unmapped; nothing updates it back into
-//!    existence. The index here is fixed: with it free, these do not fit in
+//!    permissions or both of that page only, and a mapped neighbour in the
+//!    same table at that level keeps its frame and permissions; `unmap`
+//!    hands back the frame it mapped, leaves the page unmapped and the
+//!    neighbour as it was; nothing updates it back into existence.
+//!
+//! Every proof that maps also reads the leaf the MMU would use, walking the
+//! tables by the architectural bit fields without the walker's code. The index here is fixed: with it free, these do not fit in
 //!    16 GB. What they do to the entry does not depend on the index, and (2)
 //!    shows the entry is the right one for any index.
 
@@ -95,6 +99,21 @@ fn an_address_splits_into_four_indices_exactly() {
     );
 }
 
+/// The leaf entry the MMU would use for `vaddr`, found without the walker:
+/// the indices are the architectural bit fields, written out here rather
+/// than taken from `p4_index` and friends, and every step must be a present
+/// table entry, not a leaf. So a walker that read its indices in the wrong
+/// order, or a `query` that agreed with a `map` on the wrong entry, fails.
+fn mmu_leaf(pt: &Pt, vaddr: VirtAddr) -> X86PTE {
+    let mut table = pt.table_phys();
+    for shift in [39, 30, 21] {
+        let e = table_of::<X86PTE>(table)[(vaddr >> shift) & 0x1ff];
+        assert!(e.is_present() && !e.is_leaf(), "the MMU's walk breaks");
+        table = e.addr();
+    }
+    table_of::<X86PTE>(table)[(vaddr >> 12) & 0x1ff]
+}
+
 /// `map`, then `query` of that page, of any byte in it, and of another page
 /// differing at the same level.
 fn map_maps_that_page_and_no_other(shift: u32) {
@@ -105,6 +124,8 @@ fn map_maps_that_page_and_no_other(shift: u32) {
     pt.map(Page::new_aligned(vaddr, PageSize::Size4K), paddr, flags)
         .expect("a fresh table has room for one page");
     assert!(matches!(pt.query(vaddr), Ok(q) if q == (paddr, flags, PageSize::Size4K)));
+    let leaf = mmu_leaf(&pt, vaddr);
+    assert!(leaf.is_present() && leaf.addr() == paddr && leaf.flags() == flags);
 
     let off: usize = kani::any();
     kani::assume(off < K);
@@ -127,42 +148,69 @@ fn map_over_a_mapping_is_refused(vaddr: VirtAddr) {
         Err(PagingError::AlreadyMapped)
     ));
     assert!(matches!(pt.query(vaddr), Ok(q) if q == (paddr, flags, PageSize::Size4K)));
+    let leaf = mmu_leaf(&pt, vaddr);
+    assert!(leaf.is_present() && leaf.addr() == paddr && leaf.flags() == flags);
 }
 
-/// `update` changes the permissions, the frame, or both, of that page only
-/// (`neighbour` shares its table); `unmap` hands back the frame it mapped,
-/// leaves the page unmapped, and nothing updates it back into existence.
+/// `update` changes the permissions, the frame, or both, of that page only;
+/// `unmap` hands back the frame it mapped and leaves the page unmapped;
+/// nothing updates it back into existence. `neighbour` is a live mapping
+/// in the same table as `vaddr` at the level being checked, and both
+/// leave it exactly as it was.
 fn update_and_unmap_change_only_that_page(vaddr: VirtAddr, neighbour: VirtAddr) {
     let mut pt = a_table();
-    let paddr = any_frame();
+    let n_paddr = any_frame();
+    let n_flags = any_access();
     pt.map(
-        Page::new_aligned(vaddr, PageSize::Size4K),
-        paddr,
-        any_access(),
+        Page::new_aligned(neighbour, PageSize::Size4K),
+        n_paddr,
+        n_flags,
     )
     .unwrap();
+    let neighbour_intact =
+        |pt: &Pt| matches!(pt.query(neighbour), Ok(q) if q == (n_paddr, n_flags, PageSize::Size4K));
+
+    let paddr = any_frame();
+    let flags = any_access();
+    pt.map(Page::new_aligned(vaddr, PageSize::Size4K), paddr, flags)
+        .unwrap();
 
     let new_paddr = if kani::any() { Some(any_frame()) } else { None };
-    let new_flags = any_access();
+    let new_flags = if kani::any() {
+        Some(any_access())
+    } else {
+        None
+    };
     assert!(matches!(
-        pt.update_no_shootdown(vaddr, new_paddr, Some(new_flags)),
+        pt.update_no_shootdown(vaddr, new_paddr, new_flags),
         Ok(PageSize::Size4K)
     ));
     let want = new_paddr.unwrap_or(paddr);
-    assert!(matches!(pt.query(vaddr), Ok(q) if q == (want, new_flags, PageSize::Size4K)));
-    assert!(pt.query(neighbour).is_err(), "update mapped another page");
+    let want_flags = new_flags.unwrap_or(flags);
+    assert!(matches!(pt.query(vaddr), Ok(q) if q == (want, want_flags, PageSize::Size4K)));
+    let leaf = mmu_leaf(&pt, vaddr);
+    assert!(leaf.is_present() && leaf.addr() == want && leaf.flags() == want_flags);
+    assert!(neighbour_intact(&pt), "update changed another page");
 
     assert!(matches!(pt.unmap_no_shootdown(vaddr), Ok(u) if u == (want, PageSize::Size4K)));
     assert!(matches!(pt.query(vaddr), Err(PagingError::NotMapped)));
+    assert!(!mmu_leaf(&pt, vaddr).is_present());
+    assert!(neighbour_intact(&pt), "unmap changed another page");
+
     assert!(matches!(
         pt.update_no_shootdown(vaddr, None, Some(any_access())),
         Err(PagingError::NotMapped)
     ));
-    assert!(pt.query(neighbour).is_err(), "unmap mapped another page");
+    assert!(matches!(pt.query(vaddr), Err(PagingError::NotMapped)));
+    assert!(!mmu_leaf(&pt, vaddr).is_present());
+    assert!(
+        neighbour_intact(&pt),
+        "a refused update changed another page"
+    );
 }
 
-// Every proof below unwinds to 5: dropping the table at the end walks its
-// list of 3 intermediate frames.
+// Every proof below unwinds to 8: dropping the table at the end walks its
+// list of intermediate frames, up to 6 with a neighbour in another branch.
 
 /// Group 2. Run WITHOUT `--max-field-sensitivity-array-size`.
 mod every_index {
@@ -170,7 +218,7 @@ mod every_index {
         ($name:ident, $shift:expr) => {
             mod $name {
                 #[kani::proof]
-                #[kani::unwind(5)]
+                #[kani::unwind(8)]
                 fn map_maps_that_page_and_no_other() {
                     super::super::map_maps_that_page_and_no_other($shift);
                 }
@@ -196,25 +244,25 @@ mod edges {
                 use super::*;
 
                 #[kani::proof]
-                #[kani::unwind(5)]
+                #[kani::unwind(8)]
                 fn first_entry_map_over_a_mapping_is_refused() {
                     map_over_a_mapping_is_refused(page_at($shift, 0));
                 }
 
                 #[kani::proof]
-                #[kani::unwind(5)]
+                #[kani::unwind(8)]
                 fn last_entry_map_over_a_mapping_is_refused() {
                     map_over_a_mapping_is_refused(page_at($shift, ENTRY_COUNT - 1));
                 }
 
                 #[kani::proof]
-                #[kani::unwind(5)]
+                #[kani::unwind(8)]
                 fn first_entry_update_and_unmap_change_only_that_page() {
                     update_and_unmap_change_only_that_page(page_at($shift, 0), page_at($shift, 1));
                 }
 
                 #[kani::proof]
-                #[kani::unwind(5)]
+                #[kani::unwind(8)]
                 fn last_entry_update_and_unmap_change_only_that_page() {
                     update_and_unmap_change_only_that_page(
                         page_at($shift, ENTRY_COUNT - 1),
