@@ -11,6 +11,9 @@ pub(crate) mod test_frames;
 #[cfg(all(kani, feature = "libos"))]
 pub(crate) mod kani_pmem;
 
+#[cfg(all(kani, feature = "libos"))]
+mod frame_bitmap_kani;
+
 pub(crate) mod init_once;
 
 pub mod deferred_job;
