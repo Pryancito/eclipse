@@ -16,7 +16,14 @@ pub struct PhysFrame {
 impl PhysFrame {
     /// Allocate one physical frame.
     pub fn new() -> Option<Self> {
-        KHANDLER.frame_alloc().map(|paddr| Self {
+        // Under Kani the frames come from `kani_pmem`: `KHANDLER` is a
+        // `spin::Once` whose lock accounting alone is more than CBMC can
+        // carry through a proof.
+        #[cfg(all(kani, feature = "libos"))]
+        let paddr = crate::utils::kani_pmem::frame_alloc();
+        #[cfg(not(all(kani, feature = "libos")))]
+        let paddr = KHANDLER.frame_alloc();
+        paddr.map(|paddr| Self {
             paddr,
             allocated: true,
             contiguous: false,
@@ -140,6 +147,7 @@ impl Drop for PhysFrame {
         if self.contiguous && crate::imp::stack_guard::dma_hold_if_pinned(self.paddr, 1) {
             return;
         }
+        #[cfg(not(all(kani, feature = "libos")))]
         KHANDLER.frame_dealloc(self.paddr)
     }
 }

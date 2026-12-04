@@ -985,14 +985,27 @@ const fn p1_index(vaddr: usize) -> usize {
     (vaddr >> 12) & (ENTRY_COUNT - 1)
 }
 
+/// Where the table in frame `paddr` lives: the one place the walker turns a
+/// physical address into memory it reads and writes.
+///
+/// In every kernel build this is `phys_to_virt`, as it always was. Under Kani
+/// it is a pointer into the frames of `kani_pmem`, which the verifier can
+/// follow; a pointer rebuilt from an integer it cannot, so with
+/// `phys_to_virt` no proof about the walker got off the ground.
+#[inline(always)]
+fn table_ptr<E>(paddr: PhysAddr) -> *mut E {
+    #[cfg(all(kani, feature = "libos"))]
+    return crate::utils::kani_pmem::frame_ptr(paddr) as *mut E;
+    #[cfg(not(all(kani, feature = "libos")))]
+    return crate::mem::phys_to_virt(paddr) as *mut E;
+}
+
 fn table_of<'a, E>(paddr: PhysAddr) -> &'a [E] {
-    let ptr = crate::mem::phys_to_virt(paddr) as *const E;
-    unsafe { slice::from_raw_parts(ptr, ENTRY_COUNT) }
+    unsafe { slice::from_raw_parts(table_ptr::<E>(paddr), ENTRY_COUNT) }
 }
 
 fn table_of_mut<'a, E>(paddr: PhysAddr) -> &'a mut [E] {
-    let ptr = crate::mem::phys_to_virt(paddr) as *mut E;
-    unsafe { slice::from_raw_parts_mut(ptr, ENTRY_COUNT) }
+    unsafe { slice::from_raw_parts_mut(table_ptr::<E>(paddr), ENTRY_COUNT) }
 }
 
 fn next_table_mut<'a, E: GenericPTE>(entry: &E) -> PagingResult<&'a mut [E]> {
@@ -2856,3 +2869,9 @@ mod walker_tests {
 #[cfg(all(test, target_arch = "x86_64"))]
 #[path = "page_table_pat_tests.rs"]
 mod pat_tests;
+
+// Proofs of the walker on the x86-64 entry format: run with
+// `cargo kani -p kernel-hal --features libos` (docs/README-kani.md).
+#[cfg(all(kani, feature = "libos", target_arch = "x86_64"))]
+#[path = "page_table_kani.rs"]
+mod kani_proofs;

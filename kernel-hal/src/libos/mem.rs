@@ -86,6 +86,11 @@ hal_fn_impl! {
         fn pmem_zero(paddr: PhysAddr, len: usize) {
             trace!("pmem_zero: addr={:#x}, len={:#x}", paddr, len);
             assert!(paddr + len <= PMEM_SIZE);
+            // Under Kani a frame is one of `kani_pmem`'s: the 4 GiB file
+            // mapping is more than CBMC can model.
+            #[cfg(kani)]
+            crate::utils::kani_pmem::zero(paddr, len);
+            #[cfg(not(kani))]
             unsafe { core::ptr::write_bytes(MOCK_PHYS_MEM.as_mut_ptr::<u8>(paddr), 0, len) };
         }
 

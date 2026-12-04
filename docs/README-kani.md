@@ -43,6 +43,18 @@ cargo kani -p kernel-hal --features libos \
   -Z unstable-options --ignore-global-asm -Z concrete-playback \
   --concrete-playback=print \
   --harness utils::pte::kani_proofs::x86::leaf_maps_its_frame_with_the_asked_permissions
+
+# El recorrido de tablas de páginas de x86_64 (unos 15 min en total).
+# Dos ejecuciones: el ajuste de CBMC que hace pequeñas las pruebas de índice
+# fijo hace demasiado grandes las de índice libre.
+cargo kani -p kernel-hal --features libos \
+  -Z unstable-options --ignore-global-asm \
+  --harness utils::page_table::kani_proofs::an_address \
+  --harness utils::page_table::kani_proofs::every_index
+cargo kani -p kernel-hal --features libos \
+  -Z unstable-options --ignore-global-asm \
+  --harness utils::page_table::kani_proofs::edges \
+  --cbmc-args --max-field-sensitivity-array-size 512
 ```
 
 El trabajo `Formal proofs (Kani)` de `.github/workflows/test.yml` corre las
@@ -69,6 +81,36 @@ hubiera antes en la entrada**:
 | `address_always_aligned_and_in_range` | Ninguna palabra hace que el recorrido siga una dirección desalineada o fuera del espacio físico del formato |
 | `leaf_maps_its_frame_with_the_asked_permissions` | Una hoja apunta exactamente a su marco; nunca concede escritura, ejecución ni usuario sin pedirlo (solo puede añadir lectura, que ningún formato sabe quitar); con lectura pedida da exactamente lo pedido; sin acceso no está presente; nada de la palabra anterior se filtra |
 | `set_addr_and_set_flags_touch_only_their_half` | `set_addr` no toca permisos, presencia ni la marca SPECIAL; `set_flags` no mueve el marco ni pierde SPECIAL |
+
+`kernel-hal/src/utils/page_table_kani.rs`, sobre una tabla de 4 niveles real
+con entradas `X86PTE` reales, cualquier marco que x86_64 pueda direccionar y
+cualquier combinación de lectura, escritura, ejecución y usuario:
+
+| Prueba | Qué garantiza |
+| --- | --- |
+| `an_address_splits_into_four_indices_exactly` | Toda dirección de usuario es exactamente sus 4 índices y su desplazamiento: dos páginas distintas difieren en algún índice |
+| `every_index::p1..p4::map_maps_that_page_and_no_other` | Con el índice de ese nivel libre (cualquiera de los 512): `map` mapea esa página a ese marco, cada byte de ella, y ninguna otra página de ese nivel queda mapeada; la hoja que leería la MMU (recorriendo las tablas por los bits de la arquitectura, sin el código del recorrido) es esa |
+| `edges::p1..p4::*_map_over_a_mapping_is_refused` | En la primera y la última entrada de cada nivel: un segundo `map` se rechaza y no cambia nada |
+| `edges::p1..p4::*_update_and_unmap_change_only_that_page` | En la primera y la última entrada de cada nivel, con un vecino ya mapeado en la misma tabla de ese nivel: `update` cambia marco, permisos o ambos (solo marco conserva los permisos) solo de esa página; `unmap` devuelve el marco y deja la página sin mapear; un `update` después se rechaza y no la resucita; el vecino no cambia en ningún paso |
+
+Las de `edges` tienen el índice fijo: con el índice libre no caben en 16 GB.
+Lo que hacen con la entrada no depende del índice, y `every_index` demuestra
+que la entrada que encuentran (por el mismo `get_entry_mut` que `query`) es
+la correcta para cualquier índice.
+
+Para que CBMC pueda seguir el recorrido, bajo `cfg(kani)` (solo ahí; el
+núcleo compila igual que antes):
+
+- las tablas viven en 7 marcos estáticos de `utils/kani_pmem.rs` en vez de en
+  el fichero mapeado de `libos`, y el recorrido llega a ellas por un único
+  punto, `table_ptr`;
+- `PhysFrame::new` toma marcos de ahí, sin pasar por `KHANDLER`;
+- `pmem_zero` borra un marco con una sola escritura;
+- `trace!` y `debug!` de `kernel-hal` no generan código (el verificador no
+  sabe que el nivel de log está apagado y seguía el formateo bit a bit);
+- `X86PTE::set_flags` y `set_special` escriben la entrada directamente en vez
+  de con un bucle `compare_exchange`: una prueba es un solo hilo, sin la CPU
+  marcando A o D, así que el bucle siempre da una vuelta.
 
 ## Fallos que encontró
 
