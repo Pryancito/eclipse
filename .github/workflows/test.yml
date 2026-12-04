@@ -513,7 +513,11 @@ jobs:
 
   formal-proofs:
     name: Formal proofs (Kani)
-    runs-on: ubuntu-latest
+    # Pinned: Kani's C models of malloc/realloc/free are built with the
+    # host's C headers, and on ubuntu-latest (26.04) every walker proof
+    # failed inside `Vec::push` with an invalid heap pointer, while the
+    # same commit, Kani and CBMC pass on 24.04.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
 
