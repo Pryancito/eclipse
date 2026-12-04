@@ -61,6 +61,11 @@ cargo kani -p kernel-hal --features libos \
 cargo kani -p kernel-hal --features libos \
   -Z unstable-options --ignore-global-asm \
   --harness common::user::kani_proofs
+
+# El bitmap del asignador de marcos (12 pruebas, ~20 min)
+cargo kani -p kernel-hal --features libos \
+  -Z unstable-options --ignore-global-asm \
+  --harness utils::frame_bitmap_kani
 ```
 
 El trabajo `Formal proofs (Kani)` de `.github/workflows/test.yml` corre las
@@ -139,6 +144,38 @@ Comprobado que fallan con el código roto: con `wrapping_add` en
 recorte de `MAX_RW_COUNT`, las pruebas correspondientes fallan. No está aquí
 `KHANDLER.check_user_access`/`check_user_range` (si las páginas están
 mapeadas y permiten el acceso), que preguntan al espacio de direcciones.
+
+`kernel-hal/src/utils/frame_bitmap_kani.rs`, el bitmap del que zCore saca
+cada marco físico (`bitmap_allocator::BitAlloc16M`, la misma revisión que
+usa `kernel-hal` bajo `libos`). Cada prueba parte de **cualquier** estado
+(cualquier conjunto de bits libres) y lleva su propia lista de bits libres,
+escrita sin el asignador:
+
+| Prueba | Qué garantiza |
+| --- | --- |
+| `leaf::*`, `cascade::*` `insert_frees_exactly_its_range` / `remove_takes_exactly_its_range` | Liberan o toman exactamente su rango y nada más |
+| `leaf::*`, `cascade::*` `alloc_takes_the_lowest_free_bit` | Da el bit libre más bajo, solo toma ese, y `None` solo si no queda ninguno: nunca da un marco ya dado |
+| `leaf::*`, `cascade::*` `dealloc_frees_exactly_that_bit` | Devolver un bit dado libera exactamente ese |
+| `leaf::*`, `cascade::*` `next_is_the_lowest_free_bit_from_key` | `next(k)` es el bit libre más bajo desde `k` |
+| `contiguous::leaf`, `contiguous::cascade_over_one_bit` | `alloc_contiguous(n, a)` da la base alineada más baja con `n` bits libres seguidos, dentro del bitmap, y toma exactamente esos; si dice que no, no hay ninguna y no cambió nada |
+
+`BitAlloc16M` es `BitAllocCascade16` cinco veces sobre la hoja de 16 bits,
+y la cascada es un único código genérico. `leaf` es la hoja (16 bits) y
+`cascade` un nivel de cascada sobre ella (`BitAlloc256`, 256 bits), con
+todos sus 2^256 estados. La búsqueda de `alloc_contiguous` recorre todo el
+bitmap y con 256 bits no cabe en 15 GB, así que se demuestra en la hoja y en
+una cascada sobre una hoja de 1 bit escrita en la prueba (16 bits; con 2 bits
+ya no cabe), y sus dos piezas, `next` y `remove`, en `BitAlloc256`. Todo
+bucle de las pruebas es de 16 pasos como mucho: CBMC desenrolla un bucle con
+inicio simbólico hasta el límite, así que uno de 256 en cualquier sitio
+hacía de 256 también los de la biblioteca.
+
+Comprobado que fallan con el código roto (copiando la crate y apuntando
+`kernel-hal` a la copia, porque Cargo no recompila una dependencia git
+editada en su sitio): si `alloc` de la cascada deja marcado como no vacío un
+hijo vacío, o la búsqueda contigua no realinea tras un bit ocupado, fallan.
+No está demostrado lo que zCore pone encima (las listas por CPU de `pcp.rs`
+ni el recuento de marcos usados).
 
 Una trampa de Kani 0.68 al escribir modelos así: un `static` mutable cuyos
 bytes iniciales coinciden con una constante de la prueba puede acabar siendo

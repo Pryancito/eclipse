@@ -561,6 +561,16 @@ jobs:
             -Z unstable-options --ignore-global-asm \
             --harness common::user::kani_proofs
 
+      # The bitmap zCore hands out every physical frame from
+      # (`kernel-hal/src/utils/frame_bitmap_kani.rs`): alloc, dealloc,
+      # insert, remove, next and alloc_contiguous, from any state. About
+      # 20 minutes, most of it the 256-bit cascade.
+      - name: Frame allocator bitmap
+        run: |
+          cargo kani -p kernel-hal --features libos \
+            -Z unstable-options --ignore-global-asm \
+            --harness utils::frame_bitmap_kani
+
   zircon-core-test-libos:
     name: Zircon Core Test Libos (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
