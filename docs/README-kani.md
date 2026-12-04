@@ -55,6 +55,12 @@ cargo kani -p kernel-hal --features libos \
   -Z unstable-options --ignore-global-asm \
   --harness utils::page_table::kani_proofs::edges \
   --cbmc-args --max-field-sensitivity-array-size 512
+
+# Las comprobaciones de punteros de usuario en la entrada de syscalls
+# (11 pruebas, ~1 min)
+cargo kani -p kernel-hal --features libos \
+  -Z unstable-options --ignore-global-asm \
+  --harness common::user::kani_proofs
 ```
 
 El trabajo `Formal proofs (Kani)` de `.github/workflows/test.yml` corre las
@@ -111,6 +117,28 @@ núcleo compila igual que antes):
 - `X86PTE::set_flags` y `set_special` escriben la entrada directamente en vez
   de con un bucle `compare_exchange`: una prueba es un solo hilo, sin la CPU
   marcando A o D, así que el bucle siempre da una vuelta.
+
+`kernel-hal/src/common/user/kani_proofs.rs`, las comprobaciones por las que
+pasa todo argumento de syscall que nombra memoria de usuario, antes de que el
+núcleo la toque. Cada prueba escribe la regla con aritmética que no puede
+desbordar (`u128`), sin llamar al código, y demuestra que el código coincide
+para **toda** dirección, longitud y presupuesto:
+
+| Prueba | Qué garantiza |
+| --- | --- |
+| `range_within_is_exact` | Un rango se acepta exactamente cuando termina en el límite o antes, sin dar la vuelta por arriba del espacio de direcciones |
+| `bare_metal_bound_is_the_user_half` | En bare metal, `[addr, addr + bytes)` pasa exactamente cuando cada byte está por debajo de `USER_MAX`: ninguna dirección del núcleo pasa, sea cual sea la longitud (bajo `libos` el límite se levanta a propósito) |
+| `user_bytes::of_*` | Para `T` de 1, 4, 8, 13 y 24 bytes y cualquier alineación pedida: `count` elementos dan `count * size_of::<T>()` bytes exactamente cuando el tamaño no desborda y el puntero no es nulo, está alineado y todo el rango está en la mitad de usuario; si el tamaño desborda es `InvalidLength`, si no `InvalidPointer` |
+| `arg_budget_take_is_exact` | El presupuesto de `argv`/`envp` acepta una cadena exactamente cuando ella y su puntero caben, descuenta exactamente eso, y un `E2BIG` lo deja como estaba |
+| `iovecs::checked_count_is_iov_max` | Más de `IOV_MAX` (1024) entradas es `InvalidLength`, y nada más |
+| `iovecs::validate_refuses_exactly_an_overflowing_total` | Con hasta 3 entradas de cualquier longitud: se rechaza exactamente la lista cuyo total desborda, y no se cambia ninguna longitud |
+| `iovecs::linux_limits_shorten_from_the_back_to_max_rw_count` | Con hasta 3 entradas: se rechaza exactamente una longitud negativa como `ssize_t`; si no, ninguna longitud crece, queda exactamente `min(total, MAX_RW_COUNT)` y, una vez recortada una entrada, las siguientes quedan vacías |
+
+Comprobado que fallan con el código roto: con `wrapping_add` en
+`range_within`, en el coste de `ArgBudget::take` o con un byte de más en el
+recorte de `MAX_RW_COUNT`, las pruebas correspondientes fallan. No está aquí
+`KHANDLER.check_user_access`/`check_user_range` (si las páginas están
+mapeadas y permiten el acceso), que preguntan al espacio de direcciones.
 
 Una trampa de Kani 0.68 al escribir modelos así: un `static` mutable cuyos
 bytes iniciales coinciden con una constante de la prueba puede acabar siendo

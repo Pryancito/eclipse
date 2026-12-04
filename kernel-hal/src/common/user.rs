@@ -2021,6 +2021,9 @@ mod tests {
 #[cfg(test)]
 mod access_tests;
 
+#[cfg(kani)]
+mod kani_proofs;
+
 #[cfg(test)]
 mod benches {
     //! What the copies cost.
