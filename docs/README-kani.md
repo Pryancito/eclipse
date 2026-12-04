@@ -173,7 +173,12 @@ hacía de 256 también los de la biblioteca.
 Comprobado que fallan con el código roto (copiando la crate y apuntando
 `kernel-hal` a la copia, porque Cargo no recompila una dependencia git
 editada en su sitio): si `alloc` de la cascada deja marcado como no vacío un
-hijo vacío, o la búsqueda contigua no realinea tras un bit ocupado, fallan.
+hijo vacío, o la búsqueda contigua no realinea tras un bit ocupado, o
+`remove` nunca borra el bit resumen de un hijo que vació, fallan. Ese bit
+resumen (uno por hijo: "este hijo tiene algún bit libre") no lo leen `test`
+ni `is_empty`, así que tras cada operación cada prueba quita todo lo que hay
+por debajo de un hijo cualquiera y comprueba que `alloc` da el bit libre más
+bajo desde él.
 No está demostrado lo que zCore pone encima (las listas por CPU de `pcp.rs`
 ni el recuento de marcos usados).
 

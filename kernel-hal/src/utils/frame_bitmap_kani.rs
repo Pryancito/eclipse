@@ -84,6 +84,24 @@ fn agrees<B: BitAlloc, const N: usize>(ba: &B, free: &[bool; N]) {
     assert_eq!(ba.is_empty(), !any);
 }
 
+/// A cascade keeps one summary bit per child, "this child has a free bit",
+/// and `alloc` trusts it: a set bit over an empty child is an `unwrap` panic,
+/// a clear bit over a non-empty child hides its frames. `test` and
+/// `is_empty` never read those bits, so [`agrees`] cannot see them. Here: for
+/// any child `c`, take everything below it (`remove` recomputes those
+/// children's bits) and `alloc` must give the lowest free bit from `c` on,
+/// which it finds by `c`'s own summary bit and those above.
+fn summaries_agree<B: BitAlloc, const N: usize>(mut ba: B, free: &[bool; N]) {
+    let child = N / 16;
+    let c: usize = kani::any();
+    kani::assume(c < 16);
+    let base = c * child;
+    if base > 0 {
+        ba.remove(0..base);
+    }
+    assert_eq!(ba.alloc(), first::<N>(|i| i >= base && free[i]));
+}
+
 /// Any non-empty range inside the bitmap. (Every caller in zCore skips an
 /// empty one; the cascade panics on it.)
 fn any_range<const N: usize>() -> core::ops::Range<usize> {
@@ -99,6 +117,7 @@ fn insert_frees_exactly_its_range<B: BitAlloc, const N: usize>() {
     ba.insert(r.clone());
     each::<N>(|i| free[i] |= r.contains(&i));
     agrees(&ba, &free);
+    summaries_agree(ba, &free);
 }
 
 fn remove_takes_exactly_its_range<B: BitAlloc, const N: usize>() {
@@ -107,6 +126,7 @@ fn remove_takes_exactly_its_range<B: BitAlloc, const N: usize>() {
     ba.remove(r.clone());
     each::<N>(|i| free[i] &= !r.contains(&i));
     agrees(&ba, &free);
+    summaries_agree(ba, &free);
 }
 
 fn alloc_takes_the_lowest_free_bit<B: BitAlloc, const N: usize>() {
@@ -117,6 +137,7 @@ fn alloc_takes_the_lowest_free_bit<B: BitAlloc, const N: usize>() {
         free[i] = false;
     }
     agrees(&ba, &free);
+    summaries_agree(ba, &free);
 }
 
 fn dealloc_frees_exactly_that_bit<B: BitAlloc, const N: usize>() {
@@ -126,6 +147,7 @@ fn dealloc_frees_exactly_that_bit<B: BitAlloc, const N: usize>() {
     ba.dealloc(k);
     free[k] = true;
     agrees(&ba, &free);
+    summaries_agree(ba, &free);
 }
 
 fn next_is_the_lowest_free_bit_from_key<B: BitAlloc, const N: usize>() {
@@ -134,6 +156,7 @@ fn next_is_the_lowest_free_bit_from_key<B: BitAlloc, const N: usize>() {
     kani::assume(key < N);
     assert_eq!(ba.next(key), first::<N>(|i| i >= key && free[i]));
     agrees(&ba, &free);
+    summaries_agree(ba, &free);
 }
 
 fn alloc_contiguous_takes_the_first_aligned_free_run<B: BitAlloc, const N: usize>(
@@ -163,6 +186,7 @@ fn alloc_contiguous_takes_the_first_aligned_free_run<B: BitAlloc, const N: usize
         each::<N>(|i| free[i] &= !(base..base + size).contains(&i));
     }
     agrees(&ba, &free);
+    summaries_agree(ba, &free);
 }
 
 /// A 1-bit leaf, written as plainly as it can be, to put a cascade over:
