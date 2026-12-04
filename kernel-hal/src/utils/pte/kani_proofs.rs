@@ -117,6 +117,13 @@ fn leaf_contract<P: GenericPTE>(raw: fn(u64) -> P, phys_bits: u32) {
     }
     if !asked.intersects(MMUFlags::RXW) {
         assert!(!e.is_present(), "a no-access leaf is present");
+    } else {
+        // Checked on its own, not only against `clean` below: an encoder
+        // that dropped VALID or PS would make both equally unusable.
+        assert!(e.is_present(), "an accessible leaf is not present");
+        if huge {
+            assert!(e.is_leaf(), "an accessible huge leaf is not a leaf");
+        }
     }
     // Nothing of the earlier occupant survives into what the walker reads,
     // except the SPECIAL mark, which `set_flags` carries on purpose.

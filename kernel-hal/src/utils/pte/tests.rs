@@ -19,7 +19,7 @@ use crate::MMUFlags;
 /// `pat_wc_ready` is a process-wide flag, and a test that drives both sides
 /// of the branch it guards has to have it to itself: the suite runs with
 /// `--test-threads=1` today, which would hide a second test taking it.
-static PAT_WC: Mutex<()> = Mutex::new(());
+pub(crate) static PAT_WC: Mutex<()> = Mutex::new(());
 
 const FRAME: usize = 0x0012_3456_7000;
 const OTHER_FRAME: usize = 0x0007_6543_2000;

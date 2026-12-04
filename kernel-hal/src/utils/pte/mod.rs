@@ -26,7 +26,7 @@ pub mod x86_64;
 // shared contract below runs on an x86_64 host. That is where `cargo test`
 // runs.
 #[cfg(all(test, target_arch = "x86_64"))]
-mod tests;
+pub(crate) mod tests;
 
 // The same contract as `tests`, proved for every input instead of measured on
 // a few: run with `cargo kani -p kernel-hal --features libos` (see
