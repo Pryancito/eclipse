@@ -551,6 +551,16 @@ jobs:
             --harness utils::page_table::kani_proofs::edges \
             --cbmc-args --max-field-sensitivity-array-size 512
 
+      # The checks every syscall argument that names user memory goes
+      # through (`kernel-hal/src/common/user/kani_proofs.rs`): ranges, the
+      # user-half bound, element counts, the argv budget, iovec limits.
+      # About a minute.
+      - name: User pointers at syscall entry
+        run: |
+          cargo kani -p kernel-hal --features libos \
+            -Z unstable-options --ignore-global-asm \
+            --harness common::user::kani_proofs
+
   zircon-core-test-libos:
     name: Zircon Core Test Libos (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
