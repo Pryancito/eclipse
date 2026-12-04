@@ -44,16 +44,17 @@ cargo kani -p kernel-hal --features libos \
   --concrete-playback=print \
   --harness utils::pte::kani_proofs::x86::leaf_maps_its_frame_with_the_asked_permissions
 
-# El recorrido de tablas de páginas de x86_64 (unos 15 min en total).
-# Dos ejecuciones: el ajuste de CBMC que hace pequeñas las pruebas de índice
+# El recorrido de tablas de páginas, por arquitectura (x86, aarch64, riscv):
+# unos 15 min cada una de 4 niveles, 10 la de 3. Dos ejecuciones por
+# arquitectura: el ajuste de CBMC que hace pequeñas las pruebas de índice
 # fijo hace demasiado grandes las de índice libre.
 cargo kani -p kernel-hal --features libos \
   -Z unstable-options --ignore-global-asm \
   --harness utils::page_table::kani_proofs::an_address \
-  --harness utils::page_table::kani_proofs::every_index
+  --harness utils::page_table::kani_proofs::x86::every_index
 cargo kani -p kernel-hal --features libos \
   -Z unstable-options --ignore-global-asm \
-  --harness utils::page_table::kani_proofs::edges \
+  --harness utils::page_table::kani_proofs::x86::edges \
   --cbmc-args --max-field-sensitivity-array-size 512
 
 # Las comprobaciones de punteros de usuario en la entrada de syscalls
@@ -93,16 +94,23 @@ hubiera antes en la entrada**:
 | `leaf_maps_its_frame_with_the_asked_permissions` | Una hoja apunta exactamente a su marco; nunca concede escritura, ejecución ni usuario sin pedirlo (solo puede añadir lectura, que ningún formato sabe quitar); con lectura pedida da exactamente lo pedido; sin acceso no está presente; nada de la palabra anterior se filtra |
 | `set_addr_and_set_flags_touch_only_their_half` | `set_addr` no toca permisos, presencia ni la marca SPECIAL; `set_flags` no mueve el marco ni pierde SPECIAL |
 
-`kernel-hal/src/utils/page_table_kani.rs`, sobre una tabla de 4 niveles real
-con entradas `X86PTE` reales, cualquier marco que x86_64 pueda direccionar y
-cualquier combinación de lectura, escritura, ejecución y usuario:
+`kernel-hal/src/utils/page_table_kani.rs`, para cada arquitectura (`x86`,
+`aarch64`, `riscv`), sobre una tabla real como la que usa
+`bare/arch/*/vm.rs`: 4 niveles con `X86PTE`, 4 con `AARCH64PTE`, 3 (Sv39)
+con `Rv64PTE`; con cualquier marco que el formato pueda direccionar (52, 40 y
+56 bits) y cualquier combinación de lectura, escritura, ejecución y usuario.
+En riscv no hay `p4`:
 
 | Prueba | Qué garantiza |
 | --- | --- |
-| `an_address_splits_into_four_indices_exactly` | Toda dirección de usuario es exactamente sus 4 índices y su desplazamiento: dos páginas distintas difieren en algún índice |
-| `every_index::p1..p4::map_maps_that_page_and_no_other` | Con el índice de ese nivel libre (cualquiera de los 512): `map` mapea esa página a ese marco, cada byte de ella, y ninguna otra página de ese nivel queda mapeada; la hoja que leería la MMU (recorriendo las tablas por los bits de la arquitectura, sin el código del recorrido) es esa |
-| `edges::p1..p4::*_map_over_a_mapping_is_refused` | En la primera y la última entrada de cada nivel: un segundo `map` se rechaza y no cambia nada |
-| `edges::p1..p4::*_update_and_unmap_change_only_that_page` | En la primera y la última entrada de cada nivel, con un vecino ya mapeado en la misma tabla de ese nivel: `update` cambia marco, permisos o ambos (solo marco conserva los permisos) solo de esa página; `unmap` devuelve el marco y deja la página sin mapear; un `update` después se rechaza y no la resucita; el vecino no cambia en ningún paso |
+| `an_address_splits_into_four_indices_exactly` | Toda dirección de 48 bits (la mitad baja de AArch64, que contiene las de x86_64 y Sv39) es exactamente sus 4 índices y su desplazamiento: dos páginas distintas difieren en algún índice |
+| `<arch>::every_index::p1..p4::map_maps_that_page_and_no_other` | Con el índice de ese nivel libre (cualquiera de los 512): `map` mapea esa página a ese marco, cada byte de ella, y ninguna otra página de ese nivel queda mapeada; la hoja que leería la MMU (recorriendo las tablas por los bits de la arquitectura, sin el código del recorrido) es esa |
+| `<arch>::edges::p1..p4::*_map_over_a_mapping_is_refused` | En la primera y la última entrada de cada nivel: un segundo `map` se rechaza y no cambia nada |
+| `<arch>::edges::p1..p4::*_update_and_unmap_change_only_that_page` | En la primera y la última entrada de cada nivel, con un vecino ya mapeado en la misma tabla de ese nivel: `update` cambia marco, permisos o ambos (solo marco conserva los permisos) solo de esa página; `unmap` devuelve el marco y deja la página sin mapear; un `update` después se rechaza y no la resucita; el vecino no cambia en ningún paso |
+
+Comprobado que fallan con el código roto: una entrada de tabla de riscv64
+con el bit de lectura (que la convierte en hoja) o una de aarch64 sin el bit
+de tabla hacen fallar la prueba de esa arquitectura.
 
 Las de `edges` tienen el índice fijo: con el índice libre no caben en 16 GB.
 Lo que hacen con la entrada no depende del índice, y `every_index` demuestra
