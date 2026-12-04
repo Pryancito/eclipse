@@ -72,6 +72,7 @@ fn any_access() -> MMUFlags {
 }
 
 fn a_table() -> Pt {
+    crate::utils::kani_pmem::reset();
     Pt::try_new().expect("kani_pmem has a root frame")
 }
 

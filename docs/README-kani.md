@@ -112,6 +112,15 @@ núcleo compila igual que antes):
   de con un bucle `compare_exchange`: una prueba es un solo hilo, sin la CPU
   marcando A o D, así que el bucle siempre da una vuelta.
 
+Una trampa de Kani 0.68 al escribir modelos así: un `static` mutable cuyos
+bytes iniciales coinciden con una constante de la prueba puede acabar siendo
+el mismo objeto que esa constante. Un contador que empezaba en 0 compartía
+memoria con el 0 de capacidad de `Vec::new()`, y cada `Vec` nuevo nacía con
+capacidad 1 y sin buffer. Pasa o no según el hash del crate, que cambia con
+`CI=true` (GitHub siempre la define): para reproducir CI en local, correr con
+`CI=true`. Los estáticos de `kani_pmem.rs` empiezan por eso con valores que
+no tiene nada más.
+
 ## Fallos que encontró
 
 - **aarch64**: `flags()` de un descriptor válido con índice de atributo 2..7

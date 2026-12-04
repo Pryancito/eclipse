@@ -22,18 +22,30 @@ pub(crate) const BASE: PhysAddr = 0x10_0000;
 // the walker reads), so a write to one table is a write to one 512-entry
 // object, not to all of them. A single arena of all four, or frames typed
 // as `X86PTE`, made the solver's problem two to three times larger.
-static mut F0: [u64; PAGE_SIZE / 8] = [0; PAGE_SIZE / 8];
-static mut F1: [u64; PAGE_SIZE / 8] = [0; PAGE_SIZE / 8];
-static mut F2: [u64; PAGE_SIZE / 8] = [0; PAGE_SIZE / 8];
-static mut F3: [u64; PAGE_SIZE / 8] = [0; PAGE_SIZE / 8];
-static mut F4: [u64; PAGE_SIZE / 8] = [0; PAGE_SIZE / 8];
-static mut F5: [u64; PAGE_SIZE / 8] = [0; PAGE_SIZE / 8];
-static mut F6: [u64; PAGE_SIZE / 8] = [0; PAGE_SIZE / 8];
+//
+// None of these statics starts as zero, and no two start alike. With Kani
+// 0.68 a mutable static whose initial bytes equal a constant elsewhere in
+// the proof could end up as the same object as that constant: a counter
+// that started at 0 shared its memory with the `0` capacity `Vec::new()`
+// reads, so handing out the first frame gave every new `Vec` a capacity of
+// 1 and no buffer. Whether it happened depended on the crate's hash (which
+// `CI=true` changes), so the proofs passed on one machine and not on
+// another. Every frame is zeroed by `zero` before it is used.
+const fn fill(frame: u64) -> [u64; PAGE_SIZE / 8] {
+    [0x6b61_6e69_0000_0000 | frame; PAGE_SIZE / 8]
+}
+static mut F0: [u64; PAGE_SIZE / 8] = fill(0xf0);
+static mut F1: [u64; PAGE_SIZE / 8] = fill(0xf1);
+static mut F2: [u64; PAGE_SIZE / 8] = fill(0xf2);
+static mut F3: [u64; PAGE_SIZE / 8] = fill(0xf3);
+static mut F4: [u64; PAGE_SIZE / 8] = fill(0xf4);
+static mut F5: [u64; PAGE_SIZE / 8] = fill(0xf5);
+static mut F6: [u64; PAGE_SIZE / 8] = fill(0xf6);
 
-/// Frames handed out so far. Not called `NEXT`: with Kani 0.68 a static of
-/// that name here clashed with another symbol of the proof, and writing it
-/// made every later heap allocation read as an invalid pointer.
-static FRAMES_GIVEN: AtomicUsize = AtomicUsize::new(0);
+/// Where [`FRAMES_GIVEN`] counts from, for the reason above.
+const COUNT_FROM: usize = 0x6b61_6e69_c0de_0000;
+/// [`COUNT_FROM`] plus the frames handed out so far.
+static FRAMES_GIVEN: AtomicUsize = AtomicUsize::new(COUNT_FROM);
 
 /// The first byte of frame `paddr`, as a pointer the verifier
 /// can follow (taken from its static, never rebuilt from an integer). Any
@@ -56,10 +68,16 @@ pub(crate) fn frame_ptr(paddr: PhysAddr) -> *mut u8 {
     }
 }
 
+/// Starts a proof with every frame free. Every proof calls it first, so
+/// none depends on the counter's initial value.
+pub(crate) fn reset() {
+    FRAMES_GIVEN.store(COUNT_FROM, Ordering::Relaxed);
+}
+
 /// The next free frame, or `None` once it is used up.
 /// [`crate::mem::PhysFrame::new`] calls this directly under Kani.
 pub(crate) fn frame_alloc() -> Option<PhysAddr> {
-    let i = FRAMES_GIVEN.fetch_add(1, Ordering::Relaxed);
+    let i = FRAMES_GIVEN.fetch_add(1, Ordering::Relaxed) - COUNT_FROM;
     (i < FRAMES).then(|| BASE + i * PAGE_SIZE)
 }
 
