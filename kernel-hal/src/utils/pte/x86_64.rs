@@ -196,12 +196,24 @@ impl GenericPTE for X86PTE {
     /// live, and a plain read-modify-write would lose a dirty bit the CPU
     /// set in between.
     fn set_special(&mut self, special: bool) {
-        // SAFETY: as in `set_flags`.
-        let cell = unsafe { &*(self as *mut Self as *const AtomicU64) };
-        if special {
-            cell.fetch_or(SPECIAL, Ordering::AcqRel);
-        } else {
-            cell.fetch_and(!SPECIAL, Ordering::AcqRel);
+        // Plain under Kani, for the reason `set_flags` gives.
+        #[cfg(kani)]
+        {
+            if special {
+                self.0 |= SPECIAL;
+            } else {
+                self.0 &= !SPECIAL;
+            }
+        }
+        #[cfg(not(kani))]
+        {
+            // SAFETY: as in `set_flags`.
+            let cell = unsafe { &*(self as *mut Self as *const AtomicU64) };
+            if special {
+                cell.fetch_or(SPECIAL, Ordering::AcqRel);
+            } else {
+                cell.fetch_and(!SPECIAL, Ordering::AcqRel);
+            }
         }
     }
 
@@ -261,21 +273,33 @@ impl GenericPTE for X86PTE {
         // it: it says what kind of memory the entry maps, which a change of
         // permissions does not change.
         const HW: u64 = PTF::ACCESSED.bits() | PTF::DIRTY.bits() | SPECIAL;
-        // SAFETY: `X86PTE` is a `repr(transparent)` `u64`, so an `AtomicU64`
-        // describes the same object with the same layout; `&mut self` is
-        // exclusive as far as Rust is concerned, and the CPU -- which is the
-        // reason this has to be atomic at all -- is outside that model.
-        let cell = unsafe { &*(self as *mut Self as *const AtomicU64) };
-        let mut cur = cell.load(Ordering::Relaxed);
-        loop {
-            match cell.compare_exchange_weak(
-                cur,
-                bits | (cur & HW),
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(seen) => cur = seen,
+        // Under Kani the store is a plain one: a proof is one thread and has
+        // no CPU walker setting A or D behind it, so the loop below would
+        // always take one turn, and its atomic access to a table entry costs
+        // the solver more than the rest of a walk.
+        #[cfg(kani)]
+        {
+            self.0 = bits | (self.0 & HW);
+        }
+        #[cfg(not(kani))]
+        {
+            // SAFETY: `X86PTE` is a `repr(transparent)` `u64`, so an
+            // `AtomicU64` describes the same object with the same layout;
+            // `&mut self` is exclusive as far as Rust is concerned, and the
+            // CPU -- which is the reason this has to be atomic at all -- is
+            // outside that model.
+            let cell = unsafe { &*(self as *mut Self as *const AtomicU64) };
+            let mut cur = cell.load(Ordering::Relaxed);
+            loop {
+                match cell.compare_exchange_weak(
+                    cur,
+                    bits | (cur & HW),
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(seen) => cur = seen,
+                }
             }
         }
     }

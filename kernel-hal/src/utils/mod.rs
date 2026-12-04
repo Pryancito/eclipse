@@ -8,6 +8,9 @@ pub(crate) mod resident;
 #[cfg(test)]
 pub(crate) mod test_frames;
 
+#[cfg(all(kani, feature = "libos"))]
+pub(crate) mod kani_pmem;
+
 pub(crate) mod init_once;
 
 pub mod deferred_job;

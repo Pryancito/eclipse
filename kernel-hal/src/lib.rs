@@ -30,6 +30,19 @@ extern crate alloc;
 extern crate test;
 #[macro_use]
 extern crate log;
+/// Under Kani, `trace!` and `debug!` compile to nothing. The verifier does
+/// not know the run-time log level is off, so it would follow the
+/// formatting of every traced value bit by bit (a `Debug` of `MMUFlags`
+/// alone is a walk over its flag names), and a page-table proof ran out of
+/// memory doing that. Logging changes nothing a proof checks.
+#[cfg(kani)]
+macro_rules! trace {
+    ($($arg:tt)*) => {};
+}
+#[cfg(kani)]
+macro_rules! debug {
+    ($($arg:tt)*) => {};
+}
 #[macro_use]
 extern crate cfg_if;
 #[macro_use]
