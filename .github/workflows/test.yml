@@ -534,21 +534,45 @@ jobs:
             -Z unstable-options --ignore-global-asm \
             --harness utils::pte::kani_proofs
 
-      # The x86_64 walker itself (`kernel-hal/src/utils/page_table_kani.rs`):
-      # map, query, update and unmap on a real 4-level table. Two runs,
-      # because the CBMC setting that makes the fixed-index proofs small
-      # makes the free-index ones too large. About 15 minutes together.
-      - name: Page-table walker, every index
+      # The page-table walker itself (`kernel-hal/src/utils/page_table_kani.rs`):
+      # map, query, update and unmap on a real table of each architecture
+      # (x86_64 and AArch64 4 levels, RISC-V Sv39 3). Two runs per
+      # architecture, because the CBMC setting that makes the fixed-index
+      # proofs small makes the free-index ones too large. About 15 minutes
+      # each for x86_64 and AArch64, 10 for RISC-V.
+      - name: Page-table walker x86_64, every index
         run: |
           cargo kani -p kernel-hal --features libos \
             -Z unstable-options --ignore-global-asm \
             --harness utils::page_table::kani_proofs::an_address \
-            --harness utils::page_table::kani_proofs::every_index
-      - name: Page-table walker, first and last entries
+            --harness utils::page_table::kani_proofs::x86::every_index
+      - name: Page-table walker x86_64, first and last entries
         run: |
           cargo kani -p kernel-hal --features libos \
             -Z unstable-options --ignore-global-asm \
-            --harness utils::page_table::kani_proofs::edges \
+            --harness utils::page_table::kani_proofs::x86::edges \
+            --cbmc-args --max-field-sensitivity-array-size 512
+      - name: Page-table walker AArch64, every index
+        run: |
+          cargo kani -p kernel-hal --features libos \
+            -Z unstable-options --ignore-global-asm \
+            --harness utils::page_table::kani_proofs::aarch64::every_index
+      - name: Page-table walker AArch64, first and last entries
+        run: |
+          cargo kani -p kernel-hal --features libos \
+            -Z unstable-options --ignore-global-asm \
+            --harness utils::page_table::kani_proofs::aarch64::edges \
+            --cbmc-args --max-field-sensitivity-array-size 512
+      - name: Page-table walker RISC-V, every index
+        run: |
+          cargo kani -p kernel-hal --features libos \
+            -Z unstable-options --ignore-global-asm \
+            --harness utils::page_table::kani_proofs::riscv::every_index
+      - name: Page-table walker RISC-V, first and last entries
+        run: |
+          cargo kani -p kernel-hal --features libos \
+            -Z unstable-options --ignore-global-asm \
+            --harness utils::page_table::kani_proofs::riscv::edges \
             --cbmc-args --max-field-sensitivity-array-size 512
 
       # The checks every syscall argument that names user memory goes
