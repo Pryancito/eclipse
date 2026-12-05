@@ -5,7 +5,6 @@ use core::{
 };
 
 use futures::channel::oneshot::{self, Receiver, Sender};
-use hashbrown::HashMap;
 use kernel_hal::sync::Mutex;
 
 use super::exception::{ExceptionChannelType, Exceptionate};
@@ -534,7 +533,7 @@ impl CancelQueue {
 struct ProcessInner {
     status: Status,
     max_handle_id: u32,
-    handles: HashMap<HandleValue, (Handle, CancelQueue)>,
+    handles: HandleMap,
     threads: Vec<Arc<Thread>>,
 
     // special info
@@ -1309,15 +1308,15 @@ impl Process {
             drop(handles);
             return Err(ZxError::BAD_STATE);
         }
-        if inner.handles.len() + handles.len() > MAX_HANDLE_COUNT {
-            drop(inner);
-            drop(handles);
-            return Err(ZxError::NO_RESOURCES);
+        let table = &mut *inner;
+        match handle_table::add_all(&mut table.handles, &mut table.max_handle_id, handles) {
+            Ok(values) => Ok(values),
+            Err(handles) => {
+                drop(inner);
+                drop(handles);
+                Err(ZxError::NO_RESOURCES)
+            }
         }
-        Ok(handles
-            .into_iter()
-            .map(|h| inner.add_handle(h).expect("room checked above"))
-            .collect())
     }
 
     /// Remove a handle from the process
@@ -1345,22 +1344,16 @@ impl Process {
     pub fn remove_handles(&self, handle_values: &[HandleValue]) -> ZxResult<Vec<Handle>> {
         // A `collect()` into a `ZxResult<Vec<_>>` stopped at the first error and
         // left everything behind it installed, which is the opposite of what
-        // the contract above promises. Hence the explicit loop.
-        let mut removed = Vec::with_capacity(handle_values.len());
-        let mut error = None;
-        {
+        // the contract above promises. `take_all` is proved to try them all.
+        let (removed, all_named) = {
             let mut inner = self.inner.lock();
-            for value in handle_values {
-                match inner.remove_handle(*value) {
-                    Ok(handle) => removed.push(handle),
-                    Err(err) => error = error.or(Some(err)),
-                }
-            }
-        }
-        match error {
+            handle_table::take_all(&mut inner.handles, handle_values)
+        };
+        if all_named {
+            Ok(removed)
+        } else {
             // `removed` is dropped here, on the way out, with the lock let go.
-            Some(err) => Err(err),
-            None => Ok(removed),
+            Err(ZxError::BAD_HANDLE)
         }
     }
 
@@ -1445,27 +1438,29 @@ impl Process {
         operation: impl FnOnce(Rights) -> ZxResult<Rights>,
     ) -> ZxResult<HandleValue> {
         let mut inner = self.inner.lock();
-        let mut handle = match inner.handles.get(&handle_value) {
-            Some((h, _)) => h.clone(),
-            None => return Err(ZxError::BAD_HANDLE),
-        };
         // No exit check needed: `exit` takes the table under this lock in the
         // same hold that sets the status, so after it there is no source to
-        // duplicate and this is `BAD_HANDLE` above.
-        let rights = match operation(handle.rights) {
-            Ok(rights) => rights,
-            Err(e) => {
-                drop(inner);
-                return Err(e);
-            }
+        // duplicate and this is `BAD_HANDLE`.
+        let rights = match inner.handles.get(&handle_value) {
+            Some((h, _)) => operation(h.rights)?,
+            None => return Err(ZxError::BAD_HANDLE),
         };
-        handle.rights = rights;
-        inner.add_handle(handle).map_err(|handle| {
-            // The duplicate goes with the lock let go: see `remove_handles`.
-            drop(inner);
-            drop(handle);
-            ZxError::NO_RESOURCES
-        })
+        let table = &mut *inner;
+        match handle_table::duplicate(
+            &mut table.handles,
+            &mut table.max_handle_id,
+            handle_value,
+            rights.bits(),
+        ) {
+            Ok(value) => Ok(value),
+            Err(Refused::BadHandle) => Err(ZxError::BAD_HANDLE),
+            Err(Refused::Full(handle)) => {
+                // The duplicate goes with the lock let go: see `remove_handles`.
+                drop(inner);
+                drop(handle);
+                Err(ZxError::NO_RESOURCES)
+            }
+        }
     }
 
     /// Replace a handle with a new one to the same object, its rights the
@@ -1492,11 +1487,15 @@ impl Process {
                 None => return Err(ZxError::BAD_HANDLE),
             };
             let rights = operation(rights)?;
-            let old = inner.remove_handle(handle_value)?;
-            let mut new = old.clone();
-            new.rights = rights;
-            // The old one is out, so there is room for the new one.
-            (inner.add_handle(new).expect("a slot was just freed"), old)
+            let table = &mut *inner;
+            // The old one goes out and the new one in, so there is room.
+            handle_table::replace(
+                &mut table.handles,
+                &mut table.max_handle_id,
+                handle_value,
+                rights.bits(),
+            )
+            .ok_or(ZxError::BAD_HANDLE)?
         };
         drop(old);
         Ok(new_value)
@@ -1513,7 +1512,7 @@ impl Process {
         let object = object
             .downcast_arc::<T>()
             .map_err(|_| ZxError::WRONG_TYPE)?;
-        if !rights.contains(desired_rights) {
+        if !handle_table::has_rights(rights.bits(), desired_rights.bits()) {
             return Err(ZxError::ACCESS_DENIED);
         }
         Ok(object)
@@ -1540,7 +1539,7 @@ impl Process {
     ) -> ZxResult<Arc<dyn KernelObject>> {
         let (object, rights) = self.get_dyn_object_and_rights(handle_value)?;
         // check type before rights
-        if !rights.contains(desired_rights) {
+        if !handle_table::has_rights(rights.bits(), desired_rights.bits()) {
             return Err(ZxError::ACCESS_DENIED);
         }
         Ok(object)
@@ -1891,14 +1890,15 @@ impl Task for Process {
     }
 }
 
-/// Handle ids are 30 bits: a value is `(id << 2) | 3`.
-const HANDLE_ID_MASK: u32 = (1 << 30) - 1;
+/// Handle ids are 30 bits: a value is `(id << 2) | 3` (`handle_table::fresh`).
+#[cfg(test)]
+const HANDLE_ID_MASK: u32 = handle_table::ID_MASK;
 
 /// The most handles one process's table holds: Zircon's `kMaxHandleCount`
 /// (256 Ki). Past it an install answers `NO_RESOURCES`, so a process that
 /// duplicates handles in a loop runs out of handles before the kernel runs
 /// out of heap.
-pub const MAX_HANDLE_COUNT: usize = 256 * 1024;
+pub const MAX_HANDLE_COUNT: usize = handle_table::MAX_COUNT;
 
 impl ProcessInner {
     /// Take out of the thread list every entry that cannot be a live object,
@@ -1994,31 +1994,15 @@ impl ProcessInner {
     /// [`MAX_HANDLE_COUNT`] already -- for the caller to drop once the lock
     /// is let go (see [`Process::remove_handles`]).
     fn add_handle(&mut self, handle: Handle) -> Result<HandleValue, Handle> {
-        if self.handles.len() >= MAX_HANDLE_COUNT {
-            return Err(handle);
-        }
         // A handle value is a 30-bit id shifted up two, with the low bits
         // set so no value is 0 (`INVALID_HANDLE`). The id used to be a
         // counter that was never masked: after `2^30` handles in a process's
         // life the shift dropped its top bits and the next value was `3`
         // again, and `insert` silently replaced the handle still holding
-        // it, which the process went on using as if it were its own. Now
-        // the id wraps and skips the values still in use; a table that
-        // holds all `2^30` would have exhausted memory long before.
-        let key = loop {
-            let key = (self.max_handle_id << 2) | 0x3u32;
-            self.max_handle_id = (self.max_handle_id + 1) & HANDLE_ID_MASK;
-            if !self.handles.contains_key(&key) {
-                break key;
-            }
-        };
-        info!("add handle: {:#x}, {:?}", key, handle.object);
-        // Arriving from somewhere else rather than freshly created? Then this
-        // is the delivery of a transfer, and a call parked on the handle's old
-        // value ends here -- see `KObjectBase::on_handle_lost`.
-        let mut handle = handle;
-        handle.attach();
-        self.handles.insert(key, (handle, CancelQueue::default()));
+        // it. Now the id wraps and skips the values still in use, and
+        // `handle_table::add` is proved to answer a value no handle has.
+        let key = handle_table::add(&mut self.handles, &mut self.max_handle_id, handle)?;
+        info!("add handle: {:#x}", key);
         Ok(key)
     }
 
@@ -2028,21 +2012,8 @@ impl ProcessInner {
     }
 
     fn remove_handle(&mut self, handle_value: HandleValue) -> ZxResult<Handle> {
-        let (mut handle, queue) = self
-            .handles
-            .remove(&handle_value)
-            .ok_or(ZxError::BAD_HANDLE)?;
-        // The per-handle-value tokens (`zx_object_wait_one`) travel with the
-        // handle: a closed handle fires them when it is dropped, a moved one
-        // when it is read out of its channel into a table again. They used
-        // to go off here, which cancelled a wait at the WRITE of its handle
-        // into a channel, where Zircon keeps it blocked until the read
-        // (`HandleTransferTest.CancelsWait`).
-        handle.carry_waits(queue.senders);
-        // The handle itself lives on -- the caller may be moving it into a
-        // channel message -- so mark it as being between tables.
-        handle.detach();
-        Ok(handle)
+        // See `HandleMap::take` for what happens to the handle on the way out.
+        self.handles.take(handle_value).ok_or(ZxError::BAD_HANDLE)
     }
 
     fn get_cancel_token(&mut self, handle_value: HandleValue) -> ZxResult<Receiver<()>> {
@@ -2081,8 +2052,11 @@ pub struct ProcessInfo {
     pub padding1: [u8; 5],
 }
 
+mod handle_map;
 mod leader_sched;
+use self::handle_map::HandleMap;
 pub use self::leader_sched::SchedSnapshot;
+use handle_table::{Refused, Slots};
 
 #[cfg(test)]
 mod shared_space_tests;

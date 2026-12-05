@@ -7,10 +7,11 @@ con su especificación y sus pruebas al lado. Al compilar el núcleo, esas
 pruebas se borran: lo que queda es Rust normal y no cuesta nada en tiempo de
 ejecución.
 
-Es la fase 3 del plan de verificación formal del núcleo: la primera pieza en
-Verus es el recorrido de las tablas de páginas.
+Son las fases 3 y 4 del plan de verificación formal del núcleo. Hay dos
+piezas en Verus: el recorrido de las tablas de páginas y la tabla de handles
+de cada proceso.
 
-## Qué está demostrado
+## Qué está demostrado: el recorrido de las tablas de páginas
 
 `verified/page-walk` es el recorrido que usa `kernel-hal` en las tres
 arquitecturas (`utils/page_table.rs`). Sobre un árbol de tablas
@@ -29,6 +30,23 @@ camino apunta fuera de las tablas, y ninguna tabla se alcanza por dos caminos):
 Todas mantienen el árbol bien formado, así que las garantías se encadenan de
 una llamada a la siguiente.
 
+## Qué está demostrado: la tabla de handles
+
+`verified/handle-table` es todo cambio que `zircon-object` hace a la tabla
+de handles de un proceso (`task/process.rs`, por `task/process/handle_map.rs`)
+y las dos comprobaciones de permisos de las llamadas de handles:
+
+| Función | Qué garantiza |
+| --- | --- |
+| `install` | Pone la entrada en un valor que ningún handle de la tabla tenía, con los dos bits bajos a 1 (nunca 0), y **siempre termina**: con menos de 2^30 handles, de 2^30 ids seguidos alguno está libre |
+| `add` | Si cabe, la tabla gana exactamente un handle, en un valor nuevo, con los permisos y el objeto del que entró; si no cabe, no cambia y devuelve el handle |
+| `add_all` | Todos o ninguno: cada handle en un valor nuevo y distinto, en orden, y nada más cambia |
+| `take_all` | Quita **todos** los valores que existen aunque alguno falle, y dice si todos nombraban un handle una sola vez |
+| `duplicate` | Un handle más al mismo objeto con los permisos pedidos; los demás siguen igual |
+| `replace` | Quita el viejo y pone uno al mismo objeto con los permisos pedidos en un solo paso; con la tabla en su máximo o por debajo, nunca se queda sin sitio |
+| `replacement_rights` | Nunca da más permisos de los que tiene el handle; `SAME_RIGHTS` da exactamente los suyos |
+| `has_rights` | Es exactamente «tiene todos los permisos pedidos» |
+
 ## Qué se da por bueno, y quién lo comprueba
 
 Verus razona sobre las tablas a través del trait `Tables`. Su implementación
@@ -43,6 +61,24 @@ acepta sus contratos sin comprobarlos. Cada uno lo comprueba otra cosa:
 | `cleared` da una entrada sin usar | Kani, ídem |
 | `alloc` da un marco a cero que ninguna tabla usa | El asignador de marcos: Kani en `frame_bitmap_kani.rs` y `pcp_kani.rs` |
 | `read` y `write` leen y escriben el marco | `table_ptr`, la única puerta del recorrido a la memoria física |
+
+En la tabla de handles, Verus razona a través del trait `Slots`, que
+`HandleMap` implementa sobre un `HashMap`:
+
+| Contrato | Quién lo comprueba |
+| --- | --- |
+| `len`, `rights_at`, `try_insert` y `take` se portan como un mapa | `hashbrown`, y los tests de `task/process/handle_map.rs` |
+| `arrive`, `take`, `copy` y `copy_of` mantienen el objeto del handle y dan exactamente los permisos del contrato | Los tests de `task/process/handle_map.rs`; `copy_of` recibe siempre los `bits()` de un `Rights`, así que truncar no quita nada |
+
+`replace` pide además que la tabla no pase de `MAX_COUNT` handles. Lo
+cumple porque `add` y `add_all` son las únicas entradas y las dos se niegan
+antes de pasarlo.
+
+La tabla vive bajo el cerrojo del proceso, así que cada operación es
+atómica para los demás hilos. Lo que la llamada hace con el operando de
+permisos (`dup_handle_operating_rights`) sigue fuera: `zx_handle_duplicate`
+y `zx_handle_replace` usan `replacement_rights`, y `zx_vmo_replace_as_executable`
+añade `EXECUTE` a propósito, tras comprobar el recurso.
 
 Tampoco cubre la concurrencia: otro núcleo o el hardware leyendo las tablas a
 la vez. Eso es cosa de los cerrojos (loom) y del orden de las escrituras.
@@ -74,12 +110,14 @@ vargo build --release             # ~10 min: verifica su propia vstd
 ```sh
 ~/verus/source/target-verus/release/verus --crate-type=lib verified/page-walk/src/lib.rs
 # verification results:: 27 verified, 0 errors   (unos segundos)
+~/verus/source/target-verus/release/verus --crate-type=lib verified/handle-table/src/lib.rs
+# verification results:: 24 verified, 0 errors   (unos segundos)
 ```
 
 El trabajo `Formal proofs (Verus)` de `.github/workflows/test.yml` hace lo
 mismo en cada PR, con Verus en caché.
 
-## Al cambiar `verified/page-walk`
+## Al cambiar `verified/page-walk` o `verified/handle-table`
 
 - El código fuera de `verus!` no se verifica: todo va dentro.
 - Una función nueva que use el trait sin demostrar nada no aporta: pon su
@@ -87,5 +125,8 @@ mismo en cada PR, con Verus en caché.
   árbol.
 - Si cambias un contrato de `Tables`, cambia también la prueba de Kani que lo
   comprueba en `kernel-hal/src/utils/page_walk_kani.rs`.
-- Fuera de Verus, `page-walk` es una crate normal: `cargo build` y `cargo
-  test` del árbol la compilan con el nightly del núcleo, sin Verus instalado.
+- Los `use` que solo sirven a las pruebas van con `#[cfg(verus_keep_ghost)]`:
+  fuera de Verus se borran junto con ellas.
+- Fuera de Verus, `page-walk` y `handle-table` son crates normales: `cargo
+  build` y `cargo test` del árbol las compilan con el nightly del núcleo, sin
+  Verus instalado.
