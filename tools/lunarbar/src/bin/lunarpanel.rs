@@ -1466,6 +1466,11 @@ fn main() {
     };
     match args.first().map(String::as_str) {
         None | Some("--grupo") | Some("--instalar") => {}
+        // The beacon (`faro.service`): finds the Eclipse machines on the
+        // network and, when the Identidad page says so, announces this one.
+        Some("--faro") => lunarbar::faro::corre(std::path::Path::new(
+            lunarbar::identidad::FICHERO,
+        )),
         Some("--dump") => dump(
             &args
                 .get(1)
@@ -1475,7 +1480,7 @@ fn main() {
         ),
         Some(_) => {
             eprintln!(
-                "usage: lunarpanel [--grupo ID] | --instalar FILE.drv | --dump PATH:WxH [GRUPO[/instalar]]"
+                "usage: lunarpanel [--grupo ID] | --instalar FILE.drv | --dump PATH:WxH [GRUPO[/instalar]] | --faro"
             );
             std::process::exit(2);
         }

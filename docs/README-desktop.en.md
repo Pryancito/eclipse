@@ -525,8 +525,19 @@ The fingerprint is the first four bytes of the key's SHA-256 (`AFD7-7756`, to
 check it aloud) and the signature is 32 bars, one per byte of that SHA-256,
 `4 + 4·round(b/255·7)` px tall (the four gold ones are the fingerprint).
 REGENERATE, pressed twice, makes a new key; machines that knew the old one
-will no longer recognise it. Finding other machines on the network is the
-next step. Format in `tools/lunarbar/src/identidad.rs`.
+will no longer recognise it. Format in `tools/lunarbar/src/identidad.rs`.
+
+Eclipse machines find each other on the local network through the beacon
+(`lunarpanel --faro`, the `faro.service` service, `tools/lunarbar/src/faro.rs`),
+which speaks mDNS on 224.0.0.251:5353 as the service `_eclipse._udp.local`. A
+visible machine announces itself every 30 s and whenever it is asked, with a
+TXT record carrying its key, its name and its IPv4 address, signed with its
+own key; a listener only takes it when the signature holds and the address
+signed is the one it came from. What is heard goes to `/run/eclipse/faro`
+and expires after 120 s. "Visible on the network" (`visible = si` in
+`/etc/eclipse/faro`) starts off: listening needs nothing, announcing does.
+In "Machines nearby", Enter marks a machine as known
+(`/etc/eclipse/conocidas`).
 
 A change stays gold until `Enter` or APPLY; `Esc` or UNDO drops it. Typing
 searches every setting, in both languages. `lunarpanel --dump PATH:WxH

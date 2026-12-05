@@ -1145,6 +1145,24 @@ strings! {
     },
     /// `clave nueva · huella AFD7-7756`.
     panel_id_done => { es: "clave nueva · huella {}", en: "new key · fingerprint {}" },
+    panel_id_visible => { es: "Visible en la red", en: "Visible on the network" },
+    panel_id_visible_help => {
+        es: "se anuncia por mDNS, firmado; el QR no lleva dirección",
+        en: "announced over mDNS, signed; the QR carries no address",
+    },
+    panel_id_now_visible => { es: "esta máquina se anuncia en la red local", en: "this machine announces itself on the local network" },
+    panel_id_now_hidden => { es: "esta máquina ya no se anuncia", en: "this machine no longer announces itself" },
+    panel_id_near => { es: "MÁQUINAS CERCA", en: "MACHINES NEARBY" },
+    panel_id_none => { es: "ninguna máquina Eclipse a la vista", en: "no Eclipse machine in sight" },
+    panel_id_known => { es: "conocida", en: "known" },
+    panel_id_new => { es: "nueva", en: "new" },
+    /// `taller-rtx · conocida`, after Enter on a nearby machine.
+    panel_id_marked => { es: "{} · conocida", en: "{} · known" },
+    panel_id_unmarked => { es: "{} · ya no es conocida", en: "{} · no longer known" },
+    panel_id_near_help => {
+        es: "↑↓ elegir · Intro la marca como conocida o no",
+        en: "↑↓ pick · Enter marks it known or not",
+    },
     // The "Dispositivos y drivers" page (tools/lunarbar/src/dispositivos.rs).
     panel_dev_col_where => { es: "DÓNDE", en: "WHERE" },
     panel_dev_col_driver => { both: "DRIVER" },

@@ -8,12 +8,21 @@ fn panel() -> Panel {
     let mut cat = Catalogo::de_serie();
     // The identity page makes its key the first time it is shown: never in
     // the machine's /etc while testing.
+    // Each panel its own directory: the tests run at the same time.
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let k = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("lunarpanel-{}-{k}", std::process::id()));
     for c in cat.claves.iter_mut().filter(|c| c.tipo == Tipo::Identidad) {
-        let dir = std::env::temp_dir().join(format!("lunarpanel-{}", std::process::id()));
         c.fichero = Some(dir.join("identidad"));
     }
     let actual = cat.claves.iter().map(|c| c.normaliza(None)).collect();
-    Panel::new(cat, actual, Lang::Es)
+    let mut p = Panel::new(cat, actual, Lang::Es);
+    p.ident.rutas = ident::Rutas {
+        conf: dir.join("faro"),
+        cerca: dir.join("cerca"),
+        conocidas: dir.join("conocidas"),
+    };
+    p
 }
 
 #[test]
@@ -216,6 +225,27 @@ fn the_identity_page_fits_its_qr_and_column_in_the_body() {
         panic!("{:?}", p.ident.id)
     };
     let n = id.qr().len() as i32;
+    // Three machines heard, for the list.
+    let (a, b) = (
+        lunarbar::faro::Anuncio {
+            id: lunarbar::identidad::Identidad::de_semilla(&[1; 32]),
+            nombre: "taller".into(),
+            ip: [192, 168, 1, 2].into(),
+        },
+        lunarbar::faro::Anuncio {
+            id: lunarbar::identidad::Identidad::de_semilla(&[2; 32]),
+            nombre: "lab".into(),
+            ip: [192, 168, 1, 3].into(),
+        },
+    );
+    let ahora = lunarbar::faro::ahora();
+    let vistos: Vec<_> = [a.clone(), b]
+        .into_iter()
+        .map(|anuncio| lunarbar::faro::Visto { anuncio, visto: ahora })
+        .collect();
+    std::fs::write(&p.ident.rutas.cerca, lunarbar::faro::texto_cerca(&vistos)).unwrap();
+    p.ident.refresca();
+    assert_eq!(p.ident.cerca.len(), 2);
     for (w, h) in [(1600, 900), (1280, 720), (1024, 600)] {
         let l = layout(w, h, &p.cat, &p.shown(), p.top, p.lang);
         let il = ident::layout_ident(&l, &p, n);
@@ -225,12 +255,25 @@ fn the_identity_page_fits_its_qr_and_column_in_the_body() {
         assert_eq!(qw, (n + 8) * il.paso, "four modules of quiet zone");
         assert!(qx >= bx && qy >= by && qy + qh <= by + bh, "{w}x{h}");
         assert!(il.col >= qx + qw && il.col % 4 == 0 && il.val % 4 == 0);
-        let r = il.regenera;
-        assert!(
-            r.0 + r.2 <= bx + bw && r.1 + r.3 <= by + bh,
-            "{w}x{h}: {r:?}"
-        );
+        for r in [il.interruptor, il.regenera].iter().chain(&il.filas) {
+            assert!(
+                r.0 + r.2 <= bx + bw && r.1 + r.3 <= by + bh,
+                "{w}x{h}: {r:?}"
+            );
+        }
+        if h >= 720 {
+            assert!(il.ayudas && il.filas.len() == 2, "{w}x{h}: {}", il.filas.len());
+        }
+        draw(&mut Canvas::new(w as usize, h as usize), w, h, &p);
     }
+    // The switch writes at once; Enter on a machine marks it known.
+    assert!(!p.ident.visible);
+    p.alterna_visible();
+    assert!(lunarbar::faro::visible(&p.ident.rutas.conf));
+    p.alterna_conocida(0);
+    assert_eq!(p.ident.conocidas, vec![a.id]);
+    p.alterna_conocida(0);
+    assert!(p.ident.conocidas.is_empty());
     // A second visit reads the same key back.
     let antes = p.ident.id.clone();
     p.ident.id = None;

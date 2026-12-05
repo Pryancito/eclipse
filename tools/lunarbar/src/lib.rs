@@ -33,6 +33,7 @@ pub mod aperturas;
 pub mod dispositivos;
 pub mod servicios;
 pub mod draw;
+pub mod faro;
 pub mod files;
 pub mod fileops;
 pub mod hunter;

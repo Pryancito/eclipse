@@ -539,9 +539,19 @@ pantalla oscura. La huella son los cuatro primeros bytes del SHA-256 de la
 clave (`AFD7-7756`, para comprobarla de palabra) y la firma, 32 barras, una
 por byte de ese SHA-256, de `4 + 4·round(b/255·7)` px (las cuatro doradas
 son la huella). REGENERAR, pulsado dos veces, hace una clave nueva; las
-máquinas que conocían la anterior dejarán de reconocerla. Encontrar otras
-máquinas en la red es el paso siguiente. Formato en
+máquinas que conocían la anterior dejarán de reconocerla. Formato en
 `tools/lunarbar/src/identidad.rs`.
+
+Las máquinas Eclipse se encuentran en la red local con el faro
+(`lunarpanel --faro`, servicio `faro.service`, `tools/lunarbar/src/faro.rs`),
+que habla mDNS en 224.0.0.251:5353 con el servicio `_eclipse._udp.local`. Una
+máquina visible se anuncia cada 30 s y cuando se lo preguntan, con un TXT que
+lleva su clave, su nombre y su dirección IPv4, firmados con su propia clave;
+quien escucha solo lo acepta si la firma vale y la dirección firmada es de la
+que llegó. Lo oído va a `/run/eclipse/faro` y caduca a los 120 s. «Visible en
+la red» (`visible = si` en `/etc/eclipse/faro`) empieza apagado: escuchar no
+necesita nada, anunciarse sí. En «Máquinas cerca», Intro marca una máquina
+como conocida (`/etc/eclipse/conocidas`).
 
 Un cambio queda en dorado hasta `Intro` o APLICAR; `Esc` o DESHACER lo
 quita. Escribir busca entre todas las claves, en los dos idiomas.
