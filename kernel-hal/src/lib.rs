@@ -35,6 +35,11 @@ extern crate log;
 /// formatting of every traced value bit by bit (a `Debug` of `MMUFlags`
 /// alone is a walk over its flag names), and a page-table proof ran out of
 /// memory doing that. Logging changes nothing a proof checks.
+// zCore's per-CPU frame lists are compiled into this crate under Kani
+// (`utils/pcp_kani.rs`), and they name this crate as zCore does.
+#[cfg(all(kani, feature = "libos"))]
+extern crate self as kernel_hal;
+
 #[cfg(kani)]
 macro_rules! trace {
     ($($arg:tt)*) => {};

@@ -595,6 +595,17 @@ jobs:
             -Z unstable-options --ignore-global-asm \
             --harness utils::frame_bitmap_kani
 
+      # zCore's per-CPU frame lists in front of that bitmap, compiled from
+      # zCore/src/memory_x86_64/pcp.rs as it is (`kernel-hal/src/utils/pcp_kani.rs`):
+      # every frame stays in exactly one place. About 20 minutes.
+      - name: Per-CPU frame lists
+        run: |
+          cargo kani -p kernel-hal --features libos \
+            -Z unstable-options --ignore-global-asm -Z stubbing \
+            --harness utils::pcp_kani_small \
+            --harness utils::pcp_kani_full \
+            --cbmc-args --max-field-sensitivity-array-size 512
+
   zircon-core-test-libos:
     name: Zircon Core Test Libos (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
