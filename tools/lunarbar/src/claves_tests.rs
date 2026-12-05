@@ -40,6 +40,7 @@ fn every_shipped_block_is_used_and_none_is_left_out() {
             "red",
             "monitor",
             "seguridad",
+            "identidad",
             "sesion",
             "resolucion",
             "efectos",
@@ -81,7 +82,7 @@ fn every_shipped_block_is_used_and_none_is_left_out() {
         ]
     );
     let groups: Vec<&str> = c.grupos.iter().map(|g| g.id.as_str()).collect();
-    assert_eq!(groups, ["apariencia", "idioma", "fecha", "red", "sistema", "arranque", "escritorio", "fondo", "barra", "avanzado", "dispositivos", "servicios", "aperturas"]);
+    assert_eq!(groups, ["apariencia", "idioma", "fecha", "red", "sistema", "identidad", "arranque", "escritorio", "fondo", "barra", "avanzado", "dispositivos", "servicios", "aperturas"]);
     for k in &c.claves {
         assert!(!k.en.is_empty(), "[{}] has no English name", k.id);
         assert!(c.grupos.iter().any(|g| g.id == k.grupo && !g.en.is_empty()));

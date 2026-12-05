@@ -514,6 +514,20 @@ the driver installer) shows as fixed. Going back to the built-in program, or
 BUILT-IN, takes its line out of the file, and the rest of the file, comments
 included, stays as it was. Format in `tools/lunarbar/src/aperturas.rs`.
 
+The "Identity" page (a `tipo = identidad` block) is the machine's own. The
+first time it opens it makes an Ed25519 key and keeps only its seed in
+`/etc/eclipse/identidad` (mode 0600); everything else is computed from the
+public key. The code is `ECLIPSE:` and the key in base32: 60 alphanumeric
+characters, which make a version 3 QR (29×29) at correction level M, drawn
+with the same cell and gap as the window buttons and with the four modules
+of quiet zone the standard asks for, so a phone reads it off a dark screen.
+The fingerprint is the first four bytes of the key's SHA-256 (`AFD7-7756`, to
+check it aloud) and the signature is 32 bars, one per byte of that SHA-256,
+`4 + 4·round(b/255·7)` px tall (the four gold ones are the fingerprint).
+REGENERATE, pressed twice, makes a new key; machines that knew the old one
+will no longer recognise it. Finding other machines on the network is the
+next step. Format in `tools/lunarbar/src/identidad.rs`.
+
 A change stays gold until `Enter` or APPLY; `Esc` or UNDO drops it. Typing
 searches every setting, in both languages. `lunarpanel --dump PATH:WxH
 [group]` draws it without a compositor.

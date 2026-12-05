@@ -76,6 +76,10 @@ pub const DE_SERIE: &[(&str, &str)] = &[
         include_str!("../claves.d/40-sistema.claves"),
     ),
     (
+        "45-identidad.claves",
+        include_str!("../claves.d/45-identidad.claves"),
+    ),
+    (
         "50-arranque.claves",
         include_str!("../claves.d/50-arranque.claves"),
     ),
@@ -127,6 +131,9 @@ pub enum Tipo {
     /// The page of what opens each kind of file ([`crate::aperturas`]):
     /// `fichero` is `/etc/eclipse/openers`, `valores` the programs offered.
     Aperturas,
+    /// The page of the machine's identity ([`crate::identidad`]): its QR,
+    /// key, fingerprint and signature. `fichero` is where the seed lives.
+    Identidad,
 }
 
 /// What of the kernel command line a block edits (see the module notes).
@@ -252,7 +259,7 @@ impl Clave {
         match &self.tipo {
             Tipo::Elegir | Tipo::SiNo => self.valores.iter().any(|x| x.v == v),
             Tipo::Numero { min, max, .. } => v.parse::<i64>().is_ok_and(|n| n >= *min && n <= *max),
-            Tipo::Abrir | Tipo::Dispositivos | Tipo::Servicios | Tipo::Aperturas => false,
+            Tipo::Abrir | Tipo::Dispositivos | Tipo::Servicios | Tipo::Aperturas | Tipo::Identidad => false,
         }
     }
 
@@ -280,7 +287,7 @@ impl Clave {
                     .unwrap_or(*min);
                 n.clamp(*min, *max).to_string()
             }
-            Tipo::Abrir | Tipo::Dispositivos | Tipo::Servicios | Tipo::Aperturas => String::new(),
+            Tipo::Abrir | Tipo::Dispositivos | Tipo::Servicios | Tipo::Aperturas | Tipo::Identidad => String::new(),
         }
     }
 
@@ -300,7 +307,7 @@ impl Clave {
                 let n = v.parse::<i64>().unwrap_or(*min);
                 (n + dir as i64 * paso).clamp(*min, *max).to_string()
             }
-            Tipo::Abrir | Tipo::Dispositivos | Tipo::Servicios | Tipo::Aperturas => String::new(),
+            Tipo::Abrir | Tipo::Dispositivos | Tipo::Servicios | Tipo::Aperturas | Tipo::Identidad => String::new(),
         }
     }
 
@@ -399,6 +406,7 @@ fn clave(b: &Bloque) -> Result<Clave, String> {
         "dispositivos" => Tipo::Dispositivos,
         "servicios" => Tipo::Servicios,
         "aperturas" => Tipo::Aperturas,
+        "identidad" => Tipo::Identidad,
         t => return Err(format!("tipo desconocido «{t}»")),
     };
     let fichero = b.get("fichero").map(PathBuf::from);
@@ -413,7 +421,7 @@ fn clave(b: &Bloque) -> Result<Clave, String> {
         Some("palabra") => true,
         Some(f) => return Err(format!("formato desconocido «{f}»")),
     };
-    let sin_clave = matches!(tipo, Tipo::Servicios | Tipo::Aperturas);
+    let sin_clave = matches!(tipo, Tipo::Servicios | Tipo::Aperturas | Tipo::Identidad);
     if !matches!(tipo, Tipo::Abrir) && (fichero.is_none() || (key.is_none() && !palabra && !sin_clave)) {
         return Err("falta «fichero» o «clave»".into());
     }

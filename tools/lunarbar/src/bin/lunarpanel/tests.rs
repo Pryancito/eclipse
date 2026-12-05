@@ -5,7 +5,13 @@ fn page(p: &Panel) -> Layout {
 }
 
 fn panel() -> Panel {
-    let cat = Catalogo::de_serie();
+    let mut cat = Catalogo::de_serie();
+    // The identity page makes its key the first time it is shown: never in
+    // the machine's /etc while testing.
+    for c in cat.claves.iter_mut().filter(|c| c.tipo == Tipo::Identidad) {
+        let dir = std::env::temp_dir().join(format!("lunarpanel-{}", std::process::id()));
+        c.fichero = Some(dir.join("identidad"));
+    }
     let actual = cat.claves.iter().map(|c| c.normaliza(None)).collect();
     Panel::new(cat, actual, Lang::Es)
 }
@@ -194,4 +200,55 @@ fn a_held_boot_or_program_is_dropped_by_choosing_what_is_in_force() {
     // The driver installer is not one of the page's programs.
     p.aper.paso("drv", 1);
     assert!(!p.aper.pendiente.contains_key("drv"));
+}
+
+#[test]
+fn the_identity_page_fits_its_qr_and_column_in_the_body() {
+    let mut p = panel();
+    let g = p
+        .cat
+        .grupos
+        .iter()
+        .position(|g| g.id == "identidad")
+        .unwrap();
+    p.pagina(g);
+    let Some(Ok(id)) = p.ident.id else {
+        panic!("{:?}", p.ident.id)
+    };
+    let n = id.qr().len() as i32;
+    for (w, h) in [(1600, 900), (1280, 720), (1024, 600)] {
+        let l = layout(w, h, &p.cat, &p.shown(), p.top, p.lang);
+        let il = ident::layout_ident(&l, &p, n);
+        let (bx, by, bw, bh) = l.body;
+        let (qx, qy, qw, qh) = il.placa;
+        assert!(il.paso >= 3, "{w}x{h}: a module of {} px", il.paso);
+        assert_eq!(qw, (n + 8) * il.paso, "four modules of quiet zone");
+        assert!(qx >= bx && qy >= by && qy + qh <= by + bh, "{w}x{h}");
+        assert!(il.col >= qx + qw && il.col % 4 == 0 && il.val % 4 == 0);
+        let r = il.regenera;
+        assert!(
+            r.0 + r.2 <= bx + bw && r.1 + r.3 <= by + bh,
+            "{w}x{h}: {r:?}"
+        );
+    }
+    // A second visit reads the same key back.
+    let antes = p.ident.id.clone();
+    p.ident.id = None;
+    p.carga_ident();
+    assert_eq!(p.ident.id, antes);
+    // REGENERAR asks first, then makes another key.
+    p.regenera();
+    assert!(p.ident.confirma);
+    assert_eq!(p.ident.id, antes);
+    p.regenera();
+    assert!(!p.ident.confirma);
+    assert_ne!(p.ident.id, antes);
+    if let Some(f) = p
+        .cat
+        .claves
+        .iter()
+        .find_map(|c| c.fichero.clone().filter(|_| c.tipo == Tipo::Identidad))
+    {
+        let _ = std::fs::remove_dir_all(f.parent().unwrap());
+    }
 }

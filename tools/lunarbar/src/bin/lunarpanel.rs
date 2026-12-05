@@ -43,6 +43,8 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 
 #[path = "lunarpanel/disp.rs"]
 mod disp;
+#[path = "lunarpanel/ident.rs"]
+mod ident;
 #[path = "lunarpanel/tablas.rs"]
 mod tablas;
 
@@ -217,7 +219,7 @@ fn control(c: &Clave, x: i32, y: i32, room: i32, lang: Lang) -> Control {
                 caja: (after, y, VAL_W, CTRL_H),
             }
         }
-        Tipo::Abrir | Tipo::Dispositivos | Tipo::Servicios | Tipo::Aperturas => {
+        Tipo::Abrir | Tipo::Dispositivos | Tipo::Servicios | Tipo::Aperturas | Tipo::Identidad => {
             let w = up4(Canvas::text_width(lang.s(Key::panel_open_caps)) + 2 * PAD);
             Control::Boton((x, y, w, CTRL_H))
         }
@@ -337,6 +339,8 @@ struct Panel {
     serv: tablas::Serv,
     /// The openers page's.
     aper: tablas::Aper,
+    /// The identity page's.
+    ident: ident::Ident,
 }
 
 impl Panel {
@@ -356,6 +360,7 @@ impl Panel {
             disp: disp::Disp::default(),
             serv: tablas::Serv::default(),
             aper: tablas::Aper::default(),
+            ident: ident::Ident::default(),
         }
     }
 
@@ -406,6 +411,8 @@ impl Panel {
             self.busca.clear();
             self.carga_disp();
             self.carga_tablas();
+            self.ident.confirma = false;
+            self.carga_ident();
         }
     }
 
@@ -731,7 +738,12 @@ fn draw(cv: &mut Canvas, w: i32, h: i32, p: &Panel) {
             ink().muted,
         );
     }
-    for (k, f) in l.filas.iter().enumerate() {
+    // The identity page draws its own body; the foot is the panel's.
+    let ident_page = p.pagina_ident().is_some();
+    if ident_page {
+        ident::draw(cv, &l, p);
+    }
+    for (k, f) in l.filas.iter().enumerate().filter(|_| !ident_page) {
         let c = &p.cat.claves[f.clave];
         let held = p.pendiente[f.clave].is_some();
         let focused = p.top + k == p.foco;
@@ -963,7 +975,7 @@ impl State {
         let c = &self.panel.cat.claves[i];
         if matches!(
             c.tipo,
-            Tipo::Abrir | Tipo::Dispositivos | Tipo::Servicios | Tipo::Aperturas
+            Tipo::Abrir | Tipo::Dispositivos | Tipo::Servicios | Tipo::Aperturas | Tipo::Identidad
         ) {
             return;
         }
@@ -974,7 +986,7 @@ impl State {
     fn activate(&mut self) {
         let Some(i) = self.focused() else { return };
         match self.panel.cat.claves[i].tipo {
-            Tipo::Abrir | Tipo::Dispositivos | Tipo::Servicios | Tipo::Aperturas => self.open(i),
+            Tipo::Abrir | Tipo::Dispositivos | Tipo::Servicios | Tipo::Aperturas | Tipo::Identidad => self.open(i),
             Tipo::SiNo => self.step(1),
             _ => self.apply(),
         }
@@ -984,7 +996,7 @@ impl State {
         // A block that is a page of its own, found by a search: its page.
         if matches!(
             self.panel.cat.claves[i].tipo,
-            Tipo::Dispositivos | Tipo::Servicios | Tipo::Aperturas
+            Tipo::Dispositivos | Tipo::Servicios | Tipo::Aperturas | Tipo::Identidad
         ) {
             let g = self.panel.cat.claves[i].grupo.clone();
             let g = group_index(&self.panel.cat, Some(&g));
@@ -1003,7 +1015,8 @@ impl State {
     fn key(&mut self, key: u32) {
         let propia = (self.panel.pagina_disp().is_some() && self.disp_key(key))
             || (self.panel.pagina_serv().is_some() && self.serv_key(key))
-            || (self.panel.pagina_aper().is_some() && self.aper_key(key));
+            || (self.panel.pagina_aper().is_some() && self.aper_key(key))
+            || (self.panel.pagina_ident().is_some() && self.ident_key(key));
         if propia {
             self.render();
             return;
@@ -1065,7 +1078,8 @@ impl State {
         }
         let propia = (self.panel.pagina_disp().is_some() && self.disp_click(x, y))
             || (self.panel.pagina_serv().is_some() && self.serv_click(x, y))
-            || (self.panel.pagina_aper().is_some() && self.aper_click(x, y));
+            || (self.panel.pagina_aper().is_some() && self.aper_click(x, y))
+            || (self.panel.pagina_ident().is_some() && self.ident_click(x, y));
         if propia {
             self.render();
             return;
@@ -1325,6 +1339,9 @@ fn sample(grupo: Option<&str>) -> Panel {
         p.elige(i, "no".into());
     }
     tablas::muestra(&mut p);
+    if p.pagina_ident().is_some() {
+        ident::muestra(&mut p);
+    }
     if p.pagina_disp().is_some() {
         disp::muestra(&mut p);
         if instalar {
@@ -1490,6 +1507,7 @@ fn main() {
     let mut montaje = monta_aparte(montar);
     panel.grupo = group_index(&panel.cat, arg("--grupo").as_deref());
     panel.carga_disp();
+    panel.carga_ident();
     panel.carga_tablas();
     if let Some(path) = instalar {
         let path = std::fs::canonicalize(&path).unwrap_or(path);
