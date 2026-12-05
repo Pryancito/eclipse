@@ -155,7 +155,7 @@ pub trait Bits: Sized {
 }
 
 /// 16 bits: the leaves of the tree.
-pub struct Leaf(pub u16);
+pub struct Leaf(u16);
 
 proof fn lemma_clear(x: u16, i: u16, j: u16)
     requires
@@ -250,11 +250,11 @@ impl Bits for Leaf {
         true
     }
 
-    open spec fn view(&self) -> Seq<bool> {
+    closed spec fn view(&self) -> Seq<bool> {
         Seq::new(16, |i: int| bit(self.0, i))
     }
 
-    open spec fn wf(&self) -> bool {
+    closed spec fn wf(&self) -> bool {
         true
     }
 
@@ -399,8 +399,8 @@ impl Bits for Leaf {
 /// A node over 16 children: bit `i` of `bitset` is set while child `i`
 /// still has a free bit.
 pub struct Cascade<T> {
-    pub bitset: u16,
-    pub sub: [T; 16],
+    bitset: u16,
+    sub: [T; 16],
 }
 
 /// The 16-bit leaf, by its `bitmap-allocator` name.
@@ -605,7 +605,7 @@ impl<T: Bits> Cascade<T> {
     }
 
     /// `set_range`'s progress: children before `i` done, the rest untouched.
-    pub open spec fn progress(&self, before: Self, i: int, start: int, end: int, val: bool) -> bool {
+    closed spec fn progress(&self, before: Self, i: int, start: int, end: int, val: bool) -> bool {
         &&& self.wf()
         &&& forall|j: int|
             0 <= j < i ==> #[trigger] self.sub[j].view() == with_range(
@@ -717,14 +717,14 @@ impl<T: Bits> Bits for Cascade<T> {
         T::cap_ok() && 16 * T::cap() <= 0x1000_0000
     }
 
-    open spec fn view(&self) -> Seq<bool> {
+    closed spec fn view(&self) -> Seq<bool> {
         Seq::new(
             16 * T::cap(),
             |m: int| self.sub[m / (T::cap() as int)].view()[m % (T::cap() as int)],
         )
     }
 
-    open spec fn wf(&self) -> bool {
+    closed spec fn wf(&self) -> bool {
         forall|i: int|
             #![trigger self.sub[i]]
             0 <= i < 16 ==> self.sub[i].wf() && bit(self.bitset, i) == !none_set(
@@ -1414,14 +1414,9 @@ pub proof fn lemma_sizes()
 {
 }
 
-/// The state [`Shape::DEFAULT`] builds: every summary and leaf 0.
-pub open spec fn zeroed_leaf(l: Leaf) -> bool {
-    l.0 == 0
-}
-
 impl Leaf {
     /// All bits used, and the (trivial) invariant holds.
-    pub proof fn lemma_zeroed(&self)
+    proof fn lemma_zeroed(&self)
         requires
             self.0 == 0,
         ensures
@@ -1435,7 +1430,7 @@ impl Leaf {
 impl<T: Bits> Cascade<T> {
     /// A node whose summary is 0 over children with no free bit holds its
     /// invariant: the `DEFAULT` tree, built from 0s, is a good tree.
-    pub proof fn lemma_zeroed(&self)
+    proof fn lemma_zeroed(&self)
         requires
             self.bitset == 0,
             T::cap() > 0,
