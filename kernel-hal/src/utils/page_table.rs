@@ -1048,9 +1048,11 @@ impl<PTE: GenericPTE, A: FnMut() -> Option<PhysAddr>> Walk<PTE, A> {
         #[cfg(not(any(feature = "libos", kani)))]
         let table = (self.virt + t) as *mut PTE;
         #[cfg(any(feature = "libos", kani))]
-        let table = table_ptr::<PTE>(t);
-        debug_assert!(i < ENTRY_COUNT);
-        unsafe { table.add(i & (ENTRY_COUNT - 1)) }
+        return &mut table_of_mut::<PTE>(t)[i & (ENTRY_COUNT - 1)];
+        #[cfg(not(any(feature = "libos", kani)))]
+        unsafe {
+            table.add(i & (ENTRY_COUNT - 1))
+        }
     }
 }
 
