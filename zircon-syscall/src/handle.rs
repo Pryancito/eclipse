@@ -13,14 +13,14 @@ use {super::*, core::convert::TryFrom};
 /// mixed with it fall through to the subset check below, where it is refused
 /// because no source handle has bit 31. Testing it with `contains` -- as both
 /// callers did -- quietly accepted `SAME_RIGHTS | READ`.
+///
+/// `handle_table::replacement_rights` is proved never to answer more than the
+/// handle holds. What it answers is the handle's rights or `requested`, so the
+/// truncation keeps every bit.
 fn replacement_rights(handle_rights: Rights, requested: Rights) -> ZxResult<Rights> {
-    if requested == Rights::SAME_RIGHTS {
-        return Ok(handle_rights);
-    }
-    if (handle_rights & requested).bits() != requested.bits() {
-        return Err(ZxError::INVALID_ARGS);
-    }
-    Ok(requested)
+    handle_table::replacement_rights(handle_rights.bits(), requested.bits())
+        .map(Rights::from_bits_truncate)
+        .ok_or(ZxError::INVALID_ARGS)
 }
 
 impl Syscall<'_> {

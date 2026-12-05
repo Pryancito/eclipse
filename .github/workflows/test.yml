@@ -659,6 +659,15 @@ jobs:
           ~/verus/source/target-verus/release/verus --crate-type=lib \
             "$GITHUB_WORKSPACE/verified/page-walk/src/lib.rs"
 
+      # Every function of `verified/handle-table`: how zircon-object installs,
+      # closes, duplicates and replaces a process's handles, and the rights
+      # checks of the handle syscalls.
+      - name: Handle table
+        run: |
+          cd ~/verus
+          ~/verus/source/target-verus/release/verus --crate-type=lib \
+            "$GITHUB_WORKSPACE/verified/handle-table/src/lib.rs"
+
   zircon-core-test-libos:
     name: Zircon Core Test Libos (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
