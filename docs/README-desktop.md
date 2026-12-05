@@ -528,6 +528,21 @@ drivers) sale como fijo. Volver al programa de serie, o DE SERIE, quita su
 línea del fichero, y el resto del fichero, comentarios incluidos, se queda
 como estaba. Formato en `tools/lunarbar/src/aperturas.rs`.
 
+La página «Identidad» (bloque `tipo = identidad`) es la de la propia
+máquina. La primera vez que se abre crea una clave Ed25519 y guarda solo su
+semilla en `/etc/eclipse/identidad` (modo 0600); todo lo demás se calcula de
+la clave pública. El código es `ECLIPSE:` y la clave en base32: 60 caracteres
+alfanuméricos, que dan un QR versión 3 (29×29) con corrección M, dibujado con
+la misma celda y hueco que los botones de las ventanas y con los cuatro
+módulos de margen que pide la norma, para que un móvil lo lea de una
+pantalla oscura. La huella son los cuatro primeros bytes del SHA-256 de la
+clave (`AFD7-7756`, para comprobarla de palabra) y la firma, 32 barras, una
+por byte de ese SHA-256, de `4 + 4·round(b/255·7)` px (las cuatro doradas
+son la huella). REGENERAR, pulsado dos veces, hace una clave nueva; las
+máquinas que conocían la anterior dejarán de reconocerla. Encontrar otras
+máquinas en la red es el paso siguiente. Formato en
+`tools/lunarbar/src/identidad.rs`.
+
 Un cambio queda en dorado hasta `Intro` o APLICAR; `Esc` o DESHACER lo
 quita. Escribir busca entre todas las claves, en los dos idiomas.
 `lunarpanel --dump RUTA:AnchoxAlto [grupo]` lo dibuja sin compositor.

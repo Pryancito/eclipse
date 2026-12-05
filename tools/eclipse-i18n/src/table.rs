@@ -1128,6 +1128,23 @@ strings! {
     panel_on_reboot => { es: "se verá al reiniciar", en: "takes effect after a restart" },
     /// `sin aplicar · antes: tecno`: what a held change replaces.
     panel_was => { es: "antes:", en: "was:" },
+    // The "Identidad" page (tools/lunarbar/src/identidad.rs).
+    panel_id_key => { es: "Clave pública", en: "Public key" },
+    panel_id_fingerprint => { es: "Huella", en: "Fingerprint" },
+    panel_id_fp_help => { es: "compruébala en voz alta al emparejar", en: "check it aloud when pairing" },
+    panel_id_signature => { es: "Firma", en: "Signature" },
+    panel_id_regen => { es: "Regenerar clave", en: "New key" },
+    panel_id_regen_caps => { es: "REGENERAR", en: "REGENERATE" },
+    panel_id_regen_help => {
+        es: "quien te conoce dejará de reconocerte",
+        en: "machines that know you will not recognise you",
+    },
+    panel_id_confirm => {
+        es: "pulsa REGENERAR otra vez para confirmar · Esc cancela",
+        en: "press REGENERATE again to confirm · Esc cancels",
+    },
+    /// `clave nueva · huella AFD7-7756`.
+    panel_id_done => { es: "clave nueva · huella {}", en: "new key · fingerprint {}" },
     // The "Dispositivos y drivers" page (tools/lunarbar/src/dispositivos.rs).
     panel_dev_col_where => { es: "DÓNDE", en: "WHERE" },
     panel_dev_col_driver => { both: "DRIVER" },

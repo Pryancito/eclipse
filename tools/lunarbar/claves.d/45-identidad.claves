@@ -1,0 +1,17 @@
+# Eclipse OS: la identidad de la máquina. Una clave Ed25519 hecha una vez;
+# la página dibuja su QR, su huella y su firma, todo calculado de la clave
+# pública (tools/lunarbar/src/identidad.rs). La semilla no sale del fichero.
+# Formato: tools/lunarbar/src/claves.rs.
+
+[grupo:identidad]
+es = Identidad
+en = Identity
+
+[identidad]
+grupo   = identidad
+tipo    = identidad
+fichero = /etc/eclipse/identidad
+es      = Identidad de la máquina
+en      = Machine identity
+ayuda   = código ECLIPSE:, QR, huella y firma de esta máquina
+ayuda.en = ECLIPSE: code, QR, fingerprint and signature of this machine
