@@ -398,6 +398,7 @@ Both games failed on real hardware for different reasons, and both are fixed:
 | `Alt+F4` | Close window |
 | `Super+↑` | Maximise / restore |
 | `Super+←` / `Super+→` | Snap to half the screen |
+| `Ctrl+Super+←` / `→` / `↑` / `↓` | Computed grid: master (7 of 12 columns, 12·φ), stack, top and bottom half of the stack (`xtask/src/linux/desktop/rejilla.rs`) |
 | `Super+1..4` | Go to desktop N |
 | `Super+Shift+1..4` | Move window to desktop N |
 

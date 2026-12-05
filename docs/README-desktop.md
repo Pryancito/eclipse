@@ -398,6 +398,7 @@ resueltas:
 | `Alt+F4` | Cerrar ventana |
 | `Super+↑` | Maximizar / restaurar |
 | `Super+←` / `Super+→` | Anclar a media pantalla |
+| `Ctrl+Super+←` / `→` / `↑` / `↓` | Rejilla calculada: maestro (7 de 12 columnas, 12·φ), pila, mitad de arriba y de abajo de la pila (`xtask/src/linux/desktop/rejilla.rs`) |
 | `Super+1..4` | Ir al escritorio N |
 | `Super+Shift+1..4` | Mover ventana al escritorio N |
 

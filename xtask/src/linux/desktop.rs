@@ -35,6 +35,7 @@ use std::{fs, path::Path};
 mod firefox;
 mod locale;
 mod look;
+mod rejilla;
 mod tecno;
 mod upstream;
 
@@ -2337,7 +2338,7 @@ fn write_labwc_rc(rootfs: &Path) {
        client. labwc built with Xwayland support exports DISPLAY to its own
        children by itself, so terminals launched from the session inherit it;
        nothing else pins it (see write_labwc_environment). -->
-  <core><gap>0</gap><xwaylandPersistence>yes</xwaylandPersistence></core>
+  <core><gap>8</gap><xwaylandPersistence>yes</xwaylandPersistence></core>
   <theme>
     <!-- Switched in place by `eclipse-look` (Tecno-Dark / Eclipse-Dark /
          Breeze-Dark / Win11-Dark). Tecno-Dark is the shipped default. -->
@@ -2347,8 +2348,14 @@ fn write_labwc_rc(rootfs: &Path) {
     <font place="InactiveWindow"><name>DejaVu Sans Mono</name><size>10</size></font>
     <font place="MenuItem"><name>DejaVu Sans Mono</name><size>10</size></font>
     <font place="OnScreenDisplay"><name>DejaVu Sans Mono</name><size>11</size></font>
+    <!-- labwc >= 0.8: shade (roll the window up into its title) before
+         the usual three. Older builds ignore the block. -->
+    <titlebar><layout>icon:shade,iconify,max,close</layout><showTitle>yes</showTitle></titlebar>
   </theme>
-  <desktops number="4"/>
+  <!-- The window grid, computed in xtask/src/linux/desktop/rejilla.rs:
+       12 columns, the master takes round(12 x 0.618) = 7, the stack the
+       rest; the gap above is two 4 px grid units. Ctrl+Super+arrows. -->
+<!--REJILLA-->  <desktops number="4"/>
   <!-- Alt+Tab: every window of every desktop, one row each with its icon,
        its desktop, its application and its title (labwc >= 0.9 field names;
        the look's themerc gives the plate its colours and measures). -->
@@ -2414,7 +2421,7 @@ fn write_labwc_rc(rootfs: &Path) {
     <keybind key="W-Up"><action name="ToggleMaximize"/></keybind>
     <keybind key="W-Left"><action name="SnapToEdge"><direction>left</direction></action></keybind>
     <keybind key="W-Right"><action name="SnapToEdge"><direction>right</direction></action></keybind>
-    <!-- Workspaces -->
+<!--REJILLA-TECLAS-->    <!-- Workspaces -->
     <!-- Ctrl+F1..F4 are KDE's desktop keys; Super+1..4 stay as Eclipse had them. -->
     <keybind key="C-F1"><action name="GoToDesktop"><to>1</to></action></keybind>
     <keybind key="C-F2"><action name="GoToDesktop"><to>2</to></action></keybind>
@@ -2448,7 +2455,11 @@ fn write_labwc_rc(rootfs: &Path) {
   </mouse>
 </labwc_config>
 "#;
-    assert_xml_comments_parse(rc, "labwc rc.xml");
+    let rc = std::str::from_utf8(rc)
+        .unwrap()
+        .replace("<!--REJILLA-->\n", &rejilla::regiones_xml())
+        .replace("<!--REJILLA-TECLAS-->\n", &rejilla::teclas_xml());
+    assert_xml_comments_parse(rc.as_bytes(), "labwc rc.xml");
     fs::write(cfg.join("rc.xml"), rc).unwrap();
 }
 

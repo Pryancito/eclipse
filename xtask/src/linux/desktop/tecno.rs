@@ -134,34 +134,14 @@ fn write_theme(rootfs: &Path) {
           window.inactive.shadow.color: #000000 30\n",
     )
     .unwrap();
-    // The buttons: square frames with the glyph inside, as XBM so they need
-    // no librsvg (see `upstream.rs`) and take their colour from the keys
-    // above. 16x16, drawn 1:1 by labwc and centred in its 26px button.
-    for (name, bits) in BUTTONS {
-        fs::write(dir.join(name), bits).unwrap();
+    // The buttons: glyphs of cells on a 5x5 lattice, the cell of the
+    // bar's meters, computed in `rejilla.rs`. XBM so they need no librsvg
+    // (see `upstream.rs`) and take their colour from the keys above; 16x16,
+    // drawn 1:1 by labwc.
+    for name in super::rejilla::BOTONES {
+        fs::write(dir.join(format!("{name}.xbm")), super::rejilla::xbm(name)).unwrap();
     }
 }
-
-/// The window buttons of the "Orbital HUD" mockup: a 1px square with the
-/// glyph inside it. Generated once and vendored under `xtask/assets`.
-pub(super) const BUTTONS: &[(&str, &[u8])] = &[
-    (
-        "close.xbm",
-        include_bytes!("../../../assets/tecno-buttons/close.xbm"),
-    ),
-    (
-        "iconify.xbm",
-        include_bytes!("../../../assets/tecno-buttons/iconify.xbm"),
-    ),
-    (
-        "max.xbm",
-        include_bytes!("../../../assets/tecno-buttons/max.xbm"),
-    ),
-    (
-        "max_toggled.xbm",
-        include_bytes!("../../../assets/tecno-buttons/max_toggled.xbm"),
-    ),
-];
 
 /// `foot.tecno.ini`, which `eclipse-look` copies over `foot.ini` when the
 /// look is switched. A terminal left in the previous look's palette is the
@@ -238,22 +218,21 @@ mod tests {
     }
 
     /// labwc reads `<button>.xbm` beside the themerc. Each one has to be a
-    /// real 16x16 XBM with its frame drawn: a missing or empty file falls
-    /// back to labwc's built-in glyph and the frames silently disappear.
+    /// real 16x16 XBM with ink in it: a missing or empty file falls back to
+    /// labwc's built-in glyph and the cell look silently disappears.
     #[test]
-    fn the_window_buttons_are_framed_xbm_glyphs() {
+    fn the_window_buttons_are_cell_xbm_glyphs() {
         let root = rootfs("buttons");
         write_theme(&root);
         let dir = root.join("usr/share/themes/Tecno-Dark/openbox-3");
-        for name in ["close", "iconify", "max", "max_toggled"] {
+        for name in ["close", "iconify", "max", "max_toggled", "shade"] {
             let xbm = fs::read_to_string(dir.join(format!("{name}.xbm"))).unwrap();
             assert!(xbm.contains(&format!("#define {name}_width 16")), "{name}");
             assert!(xbm.contains(&format!("#define {name}_height 16")), "{name}");
-            // The first two bytes are the top row of the frame: all set.
-            let first = xbm.split('{').nth(1).unwrap();
+            let body = xbm.split('{').nth(1).unwrap();
             assert!(
-                first.trim_start().starts_with("0xff, 0xff"),
-                "{name} has no frame"
+                body.split(',').any(|b| !b.contains("0x00")),
+                "{name} is empty"
             );
         }
         let rc = fs::read_to_string(dir.join("themerc")).unwrap();
