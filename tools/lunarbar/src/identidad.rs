@@ -131,6 +131,31 @@ impl Identidad {
     }
 }
 
+/// The seed in `path`, `None` when there is none yet: what the beacon
+/// signs its announcements with. Nothing else reads it.
+pub fn semilla(path: &Path) -> io::Result<Option<[u8; 32]>> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => semilla_de(&t)
+            .map(Some)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "semilla no válida")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// `msg` signed with the key `semilla` makes (Ed25519, deterministic).
+pub fn firma(semilla: &[u8; 32], msg: &[u8]) -> [u8; 64] {
+    let kp = ed25519_compact::KeyPair::from_seed(ed25519_compact::Seed::new(*semilla));
+    *kp.sk.sign(msg, None)
+}
+
+/// Whether `sig` is `msg` signed by the key whose public half is `id`.
+pub fn verifica(id: &Identidad, msg: &[u8], sig: &[u8; 64]) -> bool {
+    ed25519_compact::PublicKey::new(id.publica)
+        .verify(msg, &ed25519_compact::Signature::new(*sig))
+        .is_ok()
+}
+
 /// Height in px of the signature bar for byte `b`: 4 to 32, on the 4 px grid.
 pub fn alto_barra(b: u8) -> i32 {
     4 + 4 * (b as f64 / 255.0 * 7.0).round() as i32
@@ -148,13 +173,7 @@ fn semilla_de(texto: &str) -> Option<[u8; 32]> {
 
 /// The identity in `path`, `None` when there is no file yet.
 pub fn carga(path: &Path) -> io::Result<Option<Identidad>> {
-    match std::fs::read_to_string(path) {
-        Ok(t) => semilla_de(&t)
-            .map(|s| Some(Identidad::de_semilla(&s)))
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "semilla no válida")),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
+    Ok(semilla(path)?.map(|s| Identidad::de_semilla(&s)))
 }
 
 /// Makes a new identity from `/dev/urandom` and writes it to `path`
@@ -174,7 +193,7 @@ fn escribe(path: &Path, semilla: &[u8; 32]) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("nueva");
+    let tmp = path.with_extension(format!("nueva.{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     let mut f = std::fs::OpenOptions::new()
         .write(true)
@@ -258,6 +277,15 @@ mod tests {
     }
 
     #[test]
+    fn a_signature_verifies_only_for_its_key_and_message() {
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        let sig = firma(&a, b"hola");
+        assert!(verifica(&Identidad::de_semilla(&a), b"hola", &sig));
+        assert!(!verifica(&Identidad::de_semilla(&a), b"hola!", &sig));
+        assert!(!verifica(&Identidad::de_semilla(&b), b"hola", &sig));
+    }
+
+    #[test]
     fn the_code_is_sixty_alphanumerics_and_a_version_3_qr() {
         let id = Identidad::de_semilla(&[7; 32]);
         let c = id.codigo();
@@ -307,7 +335,9 @@ mod tests {
         assert_eq!(carga_o_crea(&path).unwrap(), a, "made once, then read");
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
-        assert!(!path.with_extension("nueva").exists());
+        assert!(!path
+            .with_extension(format!("nueva.{}", std::process::id()))
+            .exists());
         let b = crea(&path).unwrap();
         assert_ne!(a, b, "regenerating makes another key");
         assert_eq!(carga(&path).unwrap(), Some(b));

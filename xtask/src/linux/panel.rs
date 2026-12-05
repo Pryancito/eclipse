@@ -60,6 +60,42 @@ pub(super) fn write_panel(rootfs: &Path) {
     );
     write_entorno(&localbin);
     write_udriver(&localbin);
+    write_faro(&localbin, &rootfs.join("etc/eclipse/services"));
+}
+
+/// The beacon (`lunarpanel --faro`, tools/lunarbar/src/faro.rs): finds the
+/// Eclipse machines on the local network over mDNS and, when the panel's
+/// "Identidad" page turns it on, announces this one. Its wrapper sleeps
+/// instead of exiting when the image has no lunarpanel: a respawn service
+/// that exits at once is a crash to eclipse-init.
+fn write_faro(localbin: &Path, svc_dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = localbin.join("eclipse-faro");
+    fs::write(
+        &script,
+        b"#!/bin/sh\n\
+          # Eclipse OS: the beacon. Listens on 224.0.0.251:5353 for the other\n\
+          # Eclipse machines (-> /run/eclipse/faro) and announces this one when\n\
+          # /etc/eclipse/faro says visible = si. See tools/lunarbar/src/faro.rs.\n\
+          if command -v lunarpanel >/dev/null 2>&1; then\n\
+          \x20 exec lunarpanel --faro\n\
+          fi\n\
+          echo 'eclipse-faro: no lunarpanel; nothing to run' >&2\n\
+          exec sleep 2147483647\n",
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = fs::create_dir_all(svc_dir);
+    fs::write(
+        svc_dir.join("faro.service"),
+        b"# The beacon: the Eclipse machines on the local network, and this one\n\
+          # announced when the panel's Identidad page says so.\n\
+          exec = /usr/local/bin/eclipse-faro\n\
+          type = respawn\n\
+          after = network\n\
+          log = /tmp/faro.log\n",
+    )
+    .unwrap();
 }
 
 /// `eclipse-udriver instalar VVVV DDDD FICHERO` and `eclipse-udriver quitar
@@ -196,6 +232,24 @@ fn install_claves(from: &Path, to: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_beacon_is_a_service_that_runs_the_panel_after_the_network() {
+        let tmp = std::env::temp_dir().join(format!("xtask-faro-{}", std::process::id()));
+        let (bin, svc) = (tmp.join("bin"), tmp.join("services"));
+        fs::create_dir_all(&bin).unwrap();
+        write_faro(&bin, &svc);
+        let s = fs::read_to_string(svc.join("faro.service")).unwrap();
+        assert!(s.contains("exec = /usr/local/bin/eclipse-faro\n"));
+        assert!(s.contains("type = respawn\n") && s.contains("after = network\n"));
+        let w = fs::read_to_string(bin.join("eclipse-faro")).unwrap();
+        assert!(w.contains("exec lunarpanel --faro\n"));
+        // The flag is one lunarpanel knows.
+        let panel =
+            fs::read_to_string(PROJECT_DIR.join("tools/lunarbar/src/bin/lunarpanel.rs")).unwrap();
+        assert!(panel.contains("Some(\"--faro\") => lunarbar::faro::corre("));
+        let _ = fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn the_shipped_claves_are_installed_and_stale_ones_removed() {
