@@ -135,31 +135,25 @@ impl<L: PageTableLevel, PTE: GenericPTE> PageTableImpl<L, PTE> {
         Some(paddr)
     }
 
+    /// The level the root table is at in `page_walk`'s numbering (0 holds
+    /// the 4 KiB entries).
+    fn top() -> usize {
+        L::LEVEL - 1
+    }
+
+    /// The entry that decides what `vaddr` maps: the first leaf on the way
+    /// down, or the 4 KiB entry. Walked by `page_walk::leaf_slot`, proved
+    /// with Verus (`verified/page-walk`).
     fn get_entry_mut(&self, vaddr: VirtAddr) -> PagingResult<(&mut PTE, PageSize)> {
-        let p3 = if L::LEVEL == 3 {
-            table_of_mut::<PTE>(self.table_phys())
-        } else if L::LEVEL == 4 {
-            let p4 = table_of_mut::<PTE>(self.table_phys());
-            let p4e = &mut p4[p4_index(vaddr)];
-            next_table_mut(p4e)?
-        } else {
-            unreachable!()
-        };
-
-        let p3e = &mut p3[p3_index(vaddr)];
-        if p3e.is_leaf() {
-            return Ok((p3e, PageSize::Size1G));
-        }
-
-        let p2 = next_table_mut(p3e)?;
-        let p2e = &mut p2[p2_index(vaddr)];
-        if p2e.is_leaf() {
-            return Ok((p2e, PageSize::Size2M));
-        }
-
-        let p1 = next_table_mut(p2e)?;
-        let p1e = &mut p1[p1_index(vaddr)];
-        Ok((p1e, PageSize::Size4K))
+        let (t, i, l, _) = page_walk::leaf_slot(
+            &Walk::<PTE, _>::reading(),
+            self.table_phys(),
+            Self::top(),
+            vaddr,
+            MAX_LEAF_LEVEL,
+        )
+        .map_err(paging_error)?;
+        Ok((&mut table_of_mut::<PTE>(t)[i], level_size(l)))
     }
 
     /// The table of 4 KiB entries that holds the one for `vaddr`, read only.
@@ -168,36 +162,28 @@ impl<L: PageTableLevel, PTE: GenericPTE> PageTableImpl<L, PTE> {
     /// such table — the same spelling [`next_table_mut`] uses for "something
     /// is mapped here, but it is not a table".
     fn p1_table_of(&self, vaddr: VirtAddr) -> PagingResult<&[PTE]> {
-        let p3 = if L::LEVEL == 3 {
-            table_of_mut::<PTE>(self.table_phys())
-        } else if L::LEVEL == 4 {
-            let p4 = table_of_mut::<PTE>(self.table_phys());
-            let p4e = &p4[p4_index(vaddr)];
-            next_table_mut(p4e)?
-        } else {
-            unreachable!()
-        };
-        let p3e = &p3[p3_index(vaddr)];
-        let p2 = next_table_mut(p3e)?;
-        let p2e = &p2[p2_index(vaddr)];
-        Ok(next_table_mut(p2e)?)
+        let t = page_walk::table_for(
+            &Walk::<PTE, _>::reading(),
+            self.table_phys(),
+            Self::top(),
+            vaddr,
+            0,
+        )
+        .map_err(paging_error)?;
+        Ok(table_of(t))
     }
 
     /// [`Self::p1_table_of`], to write an entry of it.
     fn p1_table_of_mut(&mut self, vaddr: VirtAddr) -> PagingResult<&mut [PTE]> {
-        let p3 = if L::LEVEL == 3 {
-            table_of_mut::<PTE>(self.table_phys())
-        } else if L::LEVEL == 4 {
-            let p4 = table_of_mut::<PTE>(self.table_phys());
-            let p4e = &p4[p4_index(vaddr)];
-            next_table_mut(p4e)?
-        } else {
-            unreachable!()
-        };
-        let p3e = &p3[p3_index(vaddr)];
-        let p2 = next_table_mut(p3e)?;
-        let p2e = &p2[p2_index(vaddr)];
-        next_table_mut(p2e)
+        let t = page_walk::table_for(
+            &Walk::<PTE, _>::reading(),
+            self.table_phys(),
+            Self::top(),
+            vaddr,
+            0,
+        )
+        .map_err(paging_error)?;
+        Ok(table_of_mut(t))
     }
 
     /// Replace the huge leaf that describes `vaddr` with a table of
@@ -309,48 +295,14 @@ impl<L: PageTableLevel, PTE: GenericPTE> PageTableImpl<L, PTE> {
 
     /// The table of 4 KiB entries for `vaddr`, made (with the tables above
     /// it) when there is none. `AlreadyMapped` when a huge leaf covers it.
+    /// `page_walk::table_for_or_create` proves that making them changes no
+    /// translation.
     fn p1_table_or_create<'a>(&mut self, vaddr: VirtAddr) -> PagingResult<&'a mut [PTE]> {
-        let p3 = if L::LEVEL == 3 {
-            table_of_mut::<PTE>(self.table_phys())
-        } else if L::LEVEL == 4 {
-            let p4 = table_of_mut::<PTE>(self.table_phys());
-            let p4e = &mut p4[p4_index(vaddr)];
-            next_table_mut_or_create(p4e, || self.alloc_intrm_table())?
-        } else {
-            unreachable!()
-        };
-        let p3e = &mut p3[p3_index(vaddr)];
-        let p2 = next_table_mut_or_create(p3e, || self.alloc_intrm_table())?;
-        let p2e = &mut p2[p2_index(vaddr)];
-        next_table_mut_or_create(p2e, || self.alloc_intrm_table())
-    }
-
-    fn get_entry_mut_or_create(&mut self, page: Page) -> PagingResult<&mut PTE> {
-        let vaddr = page.vaddr;
-        let p3 = if L::LEVEL == 3 {
-            table_of_mut::<PTE>(self.table_phys())
-        } else if L::LEVEL == 4 {
-            let p4 = table_of_mut::<PTE>(self.table_phys());
-            let p4e = &mut p4[p4_index(vaddr)];
-            next_table_mut_or_create(p4e, || self.alloc_intrm_table())?
-        } else {
-            unreachable!()
-        };
-
-        let p3e = &mut p3[p3_index(vaddr)];
-        if page.size == PageSize::Size1G {
-            return Ok(p3e);
-        }
-
-        let p2 = next_table_mut_or_create(p3e, || self.alloc_intrm_table())?;
-        let p2e = &mut p2[p2_index(vaddr)];
-        if page.size == PageSize::Size2M {
-            return Ok(p2e);
-        }
-
-        let p1 = next_table_mut_or_create(p2e, || self.alloc_intrm_table())?;
-        let p1e = &mut p1[p1_index(vaddr)];
-        Ok(p1e)
+        let root = self.table_phys();
+        let mut walk = Walk::<PTE, _>::new(|| self.alloc_intrm_table());
+        let t = page_walk::table_for_or_create(&mut walk, root, Self::top(), vaddr, 0)
+            .map_err(paging_error)?;
+        Ok(table_of_mut(t))
     }
 
     /// The level [`Self::walk`] labels this tree's ROOT with. It names levels
@@ -608,15 +560,25 @@ impl<L: PageTableLevel, PTE: GenericPTE> GenericPageTable for PageTableImpl<L, P
     }
 
     fn map(&mut self, page: Page, paddr: PhysAddr, flags: MMUFlags) -> PagingResult {
-        let entry = self.get_entry_mut_or_create(page)?;
-        if !entry.is_unused() {
-            return Err(PagingError::AlreadyMapped);
-        }
-        // The mark goes on first, while the entry is still empty and no walker
-        // can be reading it; `set_addr` and `set_flags` keep it from there.
-        entry.set_special(flags.contains(MMUFlags::SPECIAL));
-        entry.set_addr(page.size.align_down(paddr));
-        entry.set_flags(flags, page.size.is_huge());
+        // `page_walk::map` (proved with Verus): the tables made where there
+        // are none, the entry filled only if it was unused, and then exactly
+        // the addresses of that page map it. The entry is built whole by
+        // `Walk::make` and stored once.
+        let root = self.table_phys();
+        let mut walk = Walk::<PTE, _>::new(|| self.alloc_intrm_table());
+        let args = EntryArgs {
+            paddr: Some(paddr),
+            flags: Some(flags),
+        };
+        let (_, _, entry) = page_walk::map(
+            &mut walk,
+            root,
+            Self::top(),
+            page.vaddr,
+            size_level(page.size),
+            &args,
+        )
+        .map_err(paging_error)?;
         // Asked of the entry, not of `flags`: the count out in
         // `unmap_no_shootdown` can only ask the entry, and the two answers
         // have to be the same one.
@@ -764,14 +726,20 @@ impl<L: PageTableLevel, PTE: GenericPTE> GenericPageTable for PageTableImpl<L, P
         // purpose: an entry that turns out to be absent owes nothing, but an
         // extra flush costs one IPI and a missed one costs silent corruption.
         self.gather_pending |= self.gather > 0;
-        let (entry, size) = self.get_entry_mut(vaddr)?;
-        if entry.is_unused() {
-            return Err(PagingError::NotMapped);
-        }
+        // `page_walk::unmap` (proved with Verus): the entry that maps `vaddr`
+        // cleared, and then exactly the addresses under it map nothing.
+        let (entry, level) = page_walk::unmap(
+            &mut Walk::<PTE, _>::reading(),
+            self.table_phys(),
+            Self::top(),
+            vaddr,
+            MAX_LEAF_LEVEL,
+        )
+        .map_err(paging_error)?;
+        let size = level_size(level);
         // Aligned down for the reason `split_huge_page` gives.
         let paddr = size.align_down(entry.addr());
         let counted = !entry.is_special();
-        entry.clear();
         if counted {
             self.resident.sub(size as usize);
         }
@@ -806,7 +774,6 @@ impl<L: PageTableLevel, PTE: GenericPTE> GenericPageTable for PageTableImpl<L, P
         // See `unmap_no_shootdown`: inside a gather window this records the
         // shootdown the swallowed `remote_flush_all` would have performed.
         self.gather_pending |= self.gather > 0;
-        let (entry, size) = self.get_entry_mut(vaddr)?;
         // Symmetric with `unmap_no_shootdown`/`query`: an update must never
         // resurrect a decommitted leaf. `get_entry_mut` returns a leaf as long
         // as the intermediate P4..P1 tables are present, even if the leaf
@@ -819,23 +786,22 @@ impl<L: PageTableLevel, PTE: GenericPTE> GenericPageTable for PageTableImpl<L, P
         // Returning NotMapped lets the `.ignore()` at the mprotect/range_change
         // call sites be the true no-op they assume, so the page stays unmapped
         // and re-faults cleanly into `handle_page_fault`.
-        if entry.is_unused() {
-            return Err(PagingError::NotMapped);
-        }
-        let counted_before = !entry.is_special();
-        if let Some(paddr) = paddr {
-            entry.set_addr(paddr);
-        }
-        if let Some(flags) = flags {
-            entry.set_flags(flags, size.is_huge());
-            // A new frame AND new flags is a new page in an old slot -- the
-            // write fault that replaces the zero frame with the private copy
-            // (`wp_page_copy`) -- so the mark is the new page's. New flags
-            // alone are an `mprotect`, and the page is what it was.
-            if paddr.is_some() {
-                entry.set_special(flags.contains(MMUFlags::SPECIAL));
-            }
-        }
+        //
+        // `page_walk::update` (proved with Verus) refuses an unused entry
+        // with `NotMapped`, and otherwise changes exactly the addresses under
+        // the leaf; the new entry is built whole by `Walk::remake`.
+        let args = EntryArgs { paddr, flags };
+        let (old, level, _, _, entry) = page_walk::update(
+            &mut Walk::<PTE, _>::reading(),
+            self.table_phys(),
+            Self::top(),
+            vaddr,
+            MAX_LEAF_LEVEL,
+            &args,
+        )
+        .map_err(paging_error)?;
+        let size = level_size(level);
+        let counted_before = !old.is_special();
         match (counted_before, !entry.is_special()) {
             (true, false) => self.resident.sub(size as usize),
             (false, true) => self.resident.add(size as usize),
@@ -1018,8 +984,8 @@ fn next_table_mut<'a, E: GenericPTE>(entry: &E) -> PagingResult<&'a mut [E]> {
     // that was supposed to catch it was absent exactly where it mattered.
     //
     // `AlreadyMapped` rather than `NotMapped`: something IS mapped over that
-    // address, and `map` -- the only path that can reach a leaf here, through
-    // `get_entry_mut_or_create` -- is the only caller that can act on it.
+    // address, and `map` is the only caller that can act on it.
+    // (`page_walk` answers the same for the walks it does.)
     // Checked before `is_present`, because a PROT_NONE huge leaf (`x86` keeps
     // the PS bit and drops PRESENT) is just as much of a mapping.
     if entry.is_leaf() {
@@ -1031,16 +997,178 @@ fn next_table_mut<'a, E: GenericPTE>(entry: &E) -> PagingResult<&'a mut [E]> {
     Ok(table_of_mut(entry.addr()))
 }
 
-fn next_table_mut_or_create<'a, E: GenericPTE>(
-    entry: &mut E,
-    mut allocator: impl FnMut() -> Option<PhysAddr>,
-) -> PagingResult<&'a mut [E]> {
-    if entry.is_unused() {
-        let paddr = allocator().ok_or(PagingError::NoMemory)?;
-        entry.set_table(paddr);
-        Ok(table_of_mut(paddr))
-    } else {
-        next_table_mut(entry)
+/// The tables as `page_walk` reads and writes them: the trusted edge of the
+/// walk proved with Verus in `verified/page-walk`.
+///
+/// Every method here makes a promise `page_walk::Tables` states and Verus
+/// takes on trust, so each one is a line or two over [`GenericPTE`] (whose
+/// encodings Kani checks against the manuals, `utils/pte/kani_proofs.rs`)
+/// and the frames under [`table_ptr`]. `alloc` gives a zeroed frame no table
+/// uses, which is what [`PhysFrame::new_zero`] and the frame allocator
+/// (proved in `utils/frame_bitmap_kani.rs` and `utils/pcp_kani.rs`) promise.
+pub(super) struct Walk<PTE, A> {
+    alloc: A,
+    /// Where frame 0 sits in the kernel's view of physical memory, looked up
+    /// once per walk: [`table_ptr`] asks `phys_to_virt`, which goes through
+    /// an `InitOnce` on every call, and a walk makes several.
+    virt: usize,
+    _pte: PhantomData<PTE>,
+}
+
+/// A walk that never makes a table: `alloc` is never called by the reading
+/// walks, and `unmap`/`update` only write the entry they found.
+type Reading<PTE> = Walk<PTE, fn() -> Option<PhysAddr>>;
+
+impl<PTE: GenericPTE> Reading<PTE> {
+    pub(super) fn reading() -> Self {
+        Walk::new(|| None)
+    }
+}
+
+impl<PTE: GenericPTE, A: FnMut() -> Option<PhysAddr>> Walk<PTE, A> {
+    fn new(alloc: A) -> Self {
+        Walk {
+            alloc,
+            // Unused where `slot` keeps asking `table_ptr` (Kani's frames do
+            // not include frame 0).
+            #[cfg(not(any(feature = "libos", kani)))]
+            virt: crate::mem::phys_to_virt(0),
+            #[cfg(any(feature = "libos", kani))]
+            virt: 0,
+            _pte: PhantomData,
+        }
+    }
+
+    /// Entry `i` of the table in frame `t`. Bare metal maps all physical
+    /// memory at one offset, so this is [`table_ptr`] without the lookup;
+    /// `libos` (whose `phys_to_virt` checks the address) and Kani (whose
+    /// frames are not at one offset) keep asking it.
+    #[inline(always)]
+    fn slot(&self, t: PhysAddr, i: usize) -> *mut PTE {
+        #[cfg(not(any(feature = "libos", kani)))]
+        let table = (self.virt + t) as *mut PTE;
+        #[cfg(any(feature = "libos", kani))]
+        let table = table_ptr::<PTE>(t);
+        debug_assert!(i < ENTRY_COUNT);
+        unsafe { table.add(i & (ENTRY_COUNT - 1)) }
+    }
+}
+
+/// What `map` and `update` put in an entry: a frame, flags, or both.
+pub(super) struct EntryArgs {
+    pub(super) paddr: Option<PhysAddr>,
+    pub(super) flags: Option<MMUFlags>,
+}
+
+impl<PTE: GenericPTE, A: FnMut() -> Option<PhysAddr>> page_walk::Tables for Walk<PTE, A> {
+    type E = PTE;
+    type Args = EntryArgs;
+
+    #[inline(always)]
+    fn is_leaf(e: &PTE) -> bool {
+        e.is_leaf()
+    }
+
+    #[inline(always)]
+    fn is_present(e: &PTE) -> bool {
+        e.is_present()
+    }
+
+    #[inline(always)]
+    fn is_unused(e: &PTE) -> bool {
+        e.is_unused()
+    }
+
+    #[inline(always)]
+    fn addr(e: &PTE) -> usize {
+        e.addr()
+    }
+
+    fn alloc(&mut self) -> Option<usize> {
+        (self.alloc)()
+    }
+
+    fn link(&mut self, t: usize, i: usize, c: usize) {
+        unsafe { (*self.slot(t, i)).set_table(c) };
+    }
+
+    #[inline(always)]
+    fn write(&mut self, t: usize, i: usize, e: PTE) {
+        unsafe { *self.slot(t, i) = e };
+    }
+
+    /// `map`'s entry: the mark first, then the frame aligned to the page,
+    /// then the flags, as `map` has always set them, but on a copy that is
+    /// stored whole.
+    fn make(&self, old: &PTE, args: &EntryArgs, level: usize) -> PTE {
+        let size = level_size(level);
+        let mut e = *old;
+        if let (Some(paddr), Some(flags)) = (args.paddr, args.flags) {
+            e.set_special(flags.contains(MMUFlags::SPECIAL));
+            e.set_addr(size.align_down(paddr));
+            e.set_flags(flags, size.is_huge());
+        }
+        e
+    }
+
+    /// `update`'s entry: a new frame, new flags, or both; with both it is a
+    /// new page in an old slot -- the write fault that replaces the zero
+    /// frame with the private copy (`wp_page_copy`) -- so the mark is the new
+    /// page's. New flags alone are an `mprotect`, and the page is what it was.
+    fn remake(&self, old: &PTE, args: &EntryArgs, level: usize) -> PTE {
+        let size = level_size(level);
+        let mut e = *old;
+        if let Some(paddr) = args.paddr {
+            e.set_addr(paddr);
+        }
+        if let Some(flags) = args.flags {
+            e.set_flags(flags, size.is_huge());
+            if args.paddr.is_some() {
+                e.set_special(flags.contains(MMUFlags::SPECIAL));
+            }
+        }
+        e
+    }
+
+    fn cleared(e: &PTE) -> PTE {
+        let mut c = *e;
+        c.clear();
+        c
+    }
+
+    #[inline(always)]
+    fn read(&self, t: usize, i: usize) -> PTE {
+        unsafe { *self.slot(t, i) }
+    }
+}
+
+/// The highest level the kernel maps a leaf at (1 GiB). A leaf above it is
+/// `AlreadyMapped`, as `next_table_mut` has always called it.
+const MAX_LEAF_LEVEL: usize = 2;
+
+/// The size of a leaf at `level` (0 holds the 4 KiB entries).
+fn level_size(level: usize) -> PageSize {
+    match level {
+        0 => PageSize::Size4K,
+        1 => PageSize::Size2M,
+        _ => PageSize::Size1G,
+    }
+}
+
+/// The level a leaf of `size` sits at.
+fn size_level(size: PageSize) -> usize {
+    match size {
+        PageSize::Size4K => 0,
+        PageSize::Size2M => 1,
+        PageSize::Size1G => 2,
+    }
+}
+
+fn paging_error(e: page_walk::WalkError) -> PagingError {
+    match e {
+        page_walk::WalkError::NotMapped => PagingError::NotMapped,
+        page_walk::WalkError::AlreadyMapped => PagingError::AlreadyMapped,
+        page_walk::WalkError::NoMemory => PagingError::NoMemory,
     }
 }
 

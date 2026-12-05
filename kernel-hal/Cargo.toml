@@ -53,6 +53,9 @@ git-version = "0.3"
 numeric-enum-macro = "0.2"
 lazy_static = { version = "1.4", features = ["spin_no_std"] }
 zcore-drivers = { path = "../drivers", features = ["virtio", "xhci-usb-hid"] }
+# The page-table walk, proved with Verus; ordinary Rust once the proofs are
+# erased (`utils/page_table.rs`).
+page-walk = { path = "../verified/page-walk" }
 lock = { git = "https://github.com/DeathWish5/kernel-sync", rev = "8486b8" }
 # Only for `rcore_fs::path_bytes`, the map between a pathname's bytes and the
 # `str` the VFS carries it in (`user_path`); rcore-fs is `no_std` and needs
