@@ -230,7 +230,10 @@ mod tests {
             assert!(xbm.contains(&format!("#define {name}_width 16")), "{name}");
             assert!(xbm.contains(&format!("#define {name}_height 16")), "{name}");
             let body = xbm.split('{').nth(1).unwrap();
-            assert!(body.split(',').any(|b| !b.contains("0x00")), "{name} is empty");
+            assert!(
+                body.split(',').any(|b| !b.contains("0x00")),
+                "{name} is empty"
+            );
         }
         let rc = fs::read_to_string(dir.join("themerc")).unwrap();
         assert!(rc.contains("window.active.button.close.unpressed.image.color: #ff8a5c"));
