@@ -110,7 +110,11 @@ En riscv no hay `p4`:
 
 Comprobado que fallan con el código roto: una entrada de tabla de riscv64
 con el bit de lectura (que la convierte en hoja) o una de aarch64 sin el bit
-de tabla hacen fallar la prueba de esa arquitectura.
+de tabla hacen fallar la prueba de esa arquitectura. La hoja que leería la
+MMU se comprueba con los bits que dicta cada manual (`Arch::is_table` por
+encima del último nivel, `Arch::is_page` en él), no con `is_present` /
+`is_leaf` del formato: una página de aarch64 sin el bit 1 (0b01 en el último
+nivel, que la MMU rechaza) también falla.
 
 Las de `edges` tienen el índice fijo: con el índice libre no caben en 16 GB.
 Lo que hacen con la entrada no depende del índice, y `every_index` demuestra

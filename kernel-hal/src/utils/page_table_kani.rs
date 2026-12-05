@@ -54,6 +54,13 @@ trait Arch {
     const FIXED: VirtAddr;
     /// Frames the entry can name are below `1 << PHYS_BITS`.
     const PHYS_BITS: u32;
+    /// The descriptor's bits, as the MMU reads them.
+    fn raw(e: &Self::P) -> u64;
+    /// What the architecture manual says a pointer to the next table is,
+    /// above the last level, read from the bits alone.
+    fn is_table(raw: u64) -> bool;
+    /// What it says a valid 4 KiB page is, at the last level.
+    fn is_page(raw: u64) -> bool;
 }
 
 /// x86_64: 4 levels, 52-bit frames.
@@ -63,6 +70,17 @@ impl Arch for X86 {
     type P = X86PTE;
     const FIXED: VirtAddr = (1 << 39) | (2 << 30) | (3 << 21) | (4 << 12);
     const PHYS_BITS: u32 = 52;
+    fn raw(e: &X86PTE) -> u64 {
+        e.raw()
+    }
+    /// Intel SDM 4.5: P (bit 0) set and PS (bit 7) clear.
+    fn is_table(raw: u64) -> bool {
+        raw & 1 != 0 && raw & (1 << 7) == 0
+    }
+    /// P set (bit 7 is PAT at this level, not PS).
+    fn is_page(raw: u64) -> bool {
+        raw & 1 != 0
+    }
 }
 
 /// AArch64 with 4 KiB granule: 4 levels, 40-bit output addresses.
@@ -72,6 +90,18 @@ impl Arch for Aarch64 {
     type P = AARCH64PTE;
     const FIXED: VirtAddr = (1 << 39) | (2 << 30) | (3 << 21) | (4 << 12);
     const PHYS_BITS: u32 = 40;
+    fn raw(e: &AARCH64PTE) -> u64 {
+        e.raw()
+    }
+    /// ARM ARM D8.3: a table descriptor at levels 0..2 is bits[1:0] = 0b11
+    /// (0b01 is a block).
+    fn is_table(raw: u64) -> bool {
+        raw & 0b11 == 0b11
+    }
+    /// At level 3 only 0b11 is a page; 0b01 is reserved and faults.
+    fn is_page(raw: u64) -> bool {
+        raw & 0b11 == 0b11
+    }
 }
 
 /// RISC-V Sv39: 3 levels, 56-bit frames.
@@ -81,6 +111,17 @@ impl Arch for Riscv {
     type P = Rv64PTE;
     const FIXED: VirtAddr = (2 << 30) | (3 << 21) | (4 << 12);
     const PHYS_BITS: u32 = 56;
+    fn raw(e: &Rv64PTE) -> u64 {
+        e.raw()
+    }
+    /// Privileged spec 4.3.2: V (bit 0) set and R, W, X (bits 1..3) clear.
+    fn is_table(raw: u64) -> bool {
+        raw & 1 != 0 && raw & 0b1110 == 0
+    }
+    /// V set, R or X set, and not W without R (reserved).
+    fn is_page(raw: u64) -> bool {
+        raw & 1 != 0 && raw & 0b1010 != 0 && !(raw & 0b0100 != 0 && raw & 0b0010 == 0)
+    }
 }
 
 type Pt<A> = PageTableImpl<<A as Arch>::L, <A as Arch>::P>;
@@ -148,9 +189,11 @@ fn an_address_splits_into_four_indices_exactly() {
 
 /// The leaf entry the MMU would use for `vaddr`, found without the walker:
 /// the indices are the architectural bit fields, written out here rather
-/// than taken from `p4_index` and friends, and every step must be a present
-/// table entry, not a leaf. So a walker that read its indices in the wrong
+/// than taken from `p4_index` and friends, and every step must be a table
+/// descriptor by the architecture's own bits ([`Arch::is_table`]), not the
+/// format's `is_leaf`. So a walker that read its indices in the wrong
 /// order, or a `query` that agreed with a `map` on the wrong entry, fails.
+/// A caller that expects a mapping checks [`Arch::is_page`] on the result.
 fn mmu_leaf<A: Arch>(pt: &Pt<A>, vaddr: VirtAddr) -> A::P {
     let mut table = pt.table_phys();
     let shifts: &[u32] = if A::L::LEVEL == 4 {
@@ -160,7 +203,7 @@ fn mmu_leaf<A: Arch>(pt: &Pt<A>, vaddr: VirtAddr) -> A::P {
     };
     for &shift in shifts {
         let e = table_of::<A::P>(table)[(vaddr >> shift) & 0x1ff];
-        assert!(e.is_present() && !e.is_leaf(), "the MMU's walk breaks");
+        assert!(A::is_table(A::raw(&e)), "the MMU's walk breaks");
         table = e.addr();
     }
     table_of::<A::P>(table)[(vaddr >> 12) & 0x1ff]
@@ -177,7 +220,7 @@ fn map_maps_that_page_and_no_other<A: Arch>(shift: u32) {
         .expect("a fresh table has room for one page");
     assert!(matches!(pt.query(vaddr), Ok(q) if q == (paddr, flags, PageSize::Size4K)));
     let leaf = mmu_leaf::<A>(&pt, vaddr);
-    assert!(leaf.is_present() && leaf.addr() == paddr && leaf.flags() == flags);
+    assert!(A::is_page(A::raw(&leaf)) && leaf.addr() == paddr && leaf.flags() == flags);
 
     let off: usize = kani::any();
     kani::assume(off < K);
@@ -201,7 +244,7 @@ fn map_over_a_mapping_is_refused<A: Arch>(vaddr: VirtAddr) {
     ));
     assert!(matches!(pt.query(vaddr), Ok(q) if q == (paddr, flags, PageSize::Size4K)));
     let leaf = mmu_leaf::<A>(&pt, vaddr);
-    assert!(leaf.is_present() && leaf.addr() == paddr && leaf.flags() == flags);
+    assert!(A::is_page(A::raw(&leaf)) && leaf.addr() == paddr && leaf.flags() == flags);
 }
 
 /// `update` changes the permissions, the frame, or both, of that page only;
@@ -244,12 +287,12 @@ fn update_and_unmap_change_only_that_page<A: Arch>(vaddr: VirtAddr, neighbour: V
     let want_flags = new_flags.unwrap_or(flags);
     assert!(matches!(pt.query(vaddr), Ok(q) if q == (want, want_flags, PageSize::Size4K)));
     let leaf = mmu_leaf::<A>(&pt, vaddr);
-    assert!(leaf.is_present() && leaf.addr() == want && leaf.flags() == want_flags);
+    assert!(A::is_page(A::raw(&leaf)) && leaf.addr() == want && leaf.flags() == want_flags);
     assert!(neighbour_intact(&pt), "update changed another page");
 
     assert!(matches!(pt.unmap_no_shootdown(vaddr), Ok(u) if u == (want, PageSize::Size4K)));
     assert!(matches!(pt.query(vaddr), Err(PagingError::NotMapped)));
-    assert!(!mmu_leaf::<A>(&pt, vaddr).is_present());
+    assert!(!A::is_page(A::raw(&mmu_leaf::<A>(&pt, vaddr))));
     assert!(neighbour_intact(&pt), "unmap changed another page");
 
     assert!(matches!(
@@ -257,7 +300,7 @@ fn update_and_unmap_change_only_that_page<A: Arch>(vaddr: VirtAddr, neighbour: V
         Err(PagingError::NotMapped)
     ));
     assert!(matches!(pt.query(vaddr), Err(PagingError::NotMapped)));
-    assert!(!mmu_leaf::<A>(&pt, vaddr).is_present());
+    assert!(!A::is_page(A::raw(&mmu_leaf::<A>(&pt, vaddr))));
     assert!(
         neighbour_intact(&pt),
         "a refused update changed another page"
