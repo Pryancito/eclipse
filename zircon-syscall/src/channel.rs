@@ -1,4 +1,5 @@
 use crate::user_memory::{validate_optional_user_range, validate_user_range};
+use handle_table::Refusal;
 use {
     super::*,
     alloc::vec::Vec,
@@ -497,50 +498,37 @@ impl TakenHandles {
         object: &Channel,
     ) -> ZxResult<Vec<Handle>> {
         // The endpoint written and the one the message lands on, by koid:
-        // see `handle_check`. Not looked up for a message without handles.
+        // see `travel`. Not looked up for a message without handles.
         let endpoints = if self.handles.is_empty() {
             (0, 0)
         } else {
             (object.id(), object.related_koid())
         };
-        let mut first_error = None;
-        let mut handles = Vec::with_capacity(self.handles.len());
-        for (disposition, handle) in self.dispositions.iter_mut().zip(self.handles) {
-            let result = handle.and_then(|mut handle| {
-                handle_check(
-                    disposition,
-                    &handle.object,
-                    handle.rights,
-                    channel,
-                    endpoints,
-                )?;
-                if disposition.rights != Rights::SAME_RIGHTS.bits() {
-                    handle.rights =
-                        Rights::from_bits(disposition.rights).ok_or(ZxError::INVALID_ARGS)?;
-                }
-                Ok(handle)
-            });
-            match result {
-                Ok(handle) => handles.push(handle),
-                Err(error) => {
-                    disposition.result = error as i32;
-                    first_error.get_or_insert(error);
-                }
+        // Every disposition gets its own answer, so the sender can see which
+        // handles were refused; then the message takes all of them or none.
+        // In place: the batch already holds one result per disposition.
+        for (disposition, slot) in self.dispositions.iter_mut().zip(self.handles.iter_mut()) {
+            let taken = core::mem::replace(slot, Err(ZxError::BAD_STATE));
+            *slot = taken.and_then(|handle| travel(disposition, handle, channel, endpoints));
+            if let Err(error) = *slot {
+                disposition.result = error as i32;
             }
         }
-        if let Some(error) = first_error {
-            if let HandleBuffer::Dispositions(addr) = self.buffer {
-                validate_user_range(
-                    proc,
-                    addr,
-                    self.dispositions.len() * core::mem::size_of::<HandleDisposition>(),
-                    MMUFlags::WRITE,
-                )?;
-                UserOutPtr::<HandleDisposition>::from(addr).write_array(&self.dispositions)?;
-            }
-            return Err(error);
+        let error = match handle_table::all_or_none(self.handles) {
+            Ok(handles) => return Ok(handles),
+            // Every handle taken for the message is closed on the way here.
+            Err(error) => error,
+        };
+        if let HandleBuffer::Dispositions(addr) = self.buffer {
+            validate_user_range(
+                proc,
+                addr,
+                self.dispositions.len() * core::mem::size_of::<HandleDisposition>(),
+                MMUFlags::WRITE,
+            )?;
+            UserOutPtr::<HandleDisposition>::from(addr).write_array(&self.dispositions)?;
         }
-        Ok(handles)
+        Err(error)
     }
 }
 
@@ -672,6 +660,11 @@ fn write_received_handles(
     )
 }
 
+/// The handle as it travels in the message, or why it may not:
+/// `handle_table::transfer_rights`, proved never to let a handle travel
+/// without `TRANSFER`, with more rights than it had, as a duplicate without
+/// `DUPLICATE`, or into its own channel.
+///
 /// `endpoints` are the koids of the channel endpoint written and of its peer
 /// (0 when the peer is gone).
 ///
@@ -684,36 +677,37 @@ fn write_received_handles(
 /// channel in them, are held by nothing but themselves, for good: not even
 /// the death of the process frees them. Zircon refuses the written endpoint
 /// by dispatcher; the peer is refused here too for the cycle it makes.
-fn handle_check(
+fn travel(
     disposition: &HandleDisposition,
-    object: &Arc<dyn KernelObject>,
-    src_rights: Rights,
+    mut handle: Handle,
     handle_value: HandleValue,
     endpoints: (KoID, KoID),
-) -> ZxResult {
-    if !src_rights.contains(Rights::TRANSFER) {
-        Err(ZxError::ACCESS_DENIED)
-    } else if disposition.handle == handle_value
-        || object.id() == endpoints.0
-        || (endpoints.1 != 0 && object.id() == endpoints.1)
-    {
-        Err(ZxError::NOT_SUPPORTED)
-    } else if disposition.type_ != 0 && disposition.type_ != obj_type(object) {
-        Err(ZxError::WRONG_TYPE)
-    } else if disposition.op != ZX_HANDLE_OP_MOVE && disposition.op != ZX_HANDLE_OP_DUP
-        || disposition.rights != Rights::SAME_RIGHTS.bits()
-            && (!src_rights.bits() & disposition.rights) != 0
-    {
-        Err(ZxError::INVALID_ARGS)
-    } else if disposition.op == ZX_HANDLE_OP_DUP && !src_rights.contains(Rights::DUPLICATE) {
-        Err(ZxError::ACCESS_DENIED)
-    } else {
-        Ok(())
-    }
+) -> ZxResult<Handle> {
+    let koid = handle.object.id();
+    let names_endpoint = disposition.handle == handle_value
+        || koid == endpoints.0
+        || (endpoints.1 != 0 && koid == endpoints.1);
+    let type_ok = disposition.type_ == 0 || disposition.type_ == obj_type(&handle.object);
+    let rights = handle_table::transfer_rights(
+        handle.rights.bits(),
+        disposition.op,
+        disposition.rights,
+        names_endpoint,
+        type_ok,
+    )
+    .map_err(|refusal| match refusal {
+        Refusal::AccessDenied => ZxError::ACCESS_DENIED,
+        Refusal::NotSupported => ZxError::NOT_SUPPORTED,
+        Refusal::WrongType => ZxError::WRONG_TYPE,
+        Refusal::InvalidArgs => ZxError::INVALID_ARGS,
+    })?;
+    // Proved no more than the handle's own rights, so every bit is a right.
+    handle.rights = Rights::from_bits_truncate(rights);
+    Ok(handle)
 }
 
-const ZX_HANDLE_OP_MOVE: u32 = 0;
-const ZX_HANDLE_OP_DUP: u32 = 1;
+const ZX_HANDLE_OP_MOVE: u32 = handle_table::OP_MOVE;
+const ZX_HANDLE_OP_DUP: u32 = handle_table::OP_DUP;
 
 #[repr(C)]
 struct ChannelIoVec {

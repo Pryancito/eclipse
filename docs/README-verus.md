@@ -46,6 +46,13 @@ y las dos comprobaciones de permisos de las llamadas de handles:
 | `replace` | Quita el viejo y pone uno al mismo objeto con los permisos pedidos en un solo paso; con la tabla en su máximo o por debajo, nunca se queda sin sitio |
 | `replacement_rights` | Nunca da más permisos de los que tiene el handle; `SAME_RIGHTS` da exactamente los suyos |
 | `has_rights` | Es exactamente «tiene todos los permisos pedidos» |
+| `transfer_rights` | Un handle solo viaja en un mensaje de canal con `TRANSFER`, nunca con más permisos de los que tenía, nunca como duplicado sin `DUPLICATE` y nunca dentro de su propio canal; cada error sale en el orden de Zircon |
+| `all_or_none` | El mensaje lleva todos los handles, en orden, o ninguno: con un solo handle rechazado, todos se cierran y el error es el primero |
+
+`zx_channel_write`, `zx_channel_write_etc` y `zx_channel_call` deciden con
+`transfer_rights` y `all_or_none` (`zircon-syscall/src/channel.rs`, en
+`travel` y `TakenHandles::finish`). Al leer, los handles entran con
+`add_all`, y si no se pueden entregar, salen con `take_all`.
 
 ## Qué se da por bueno, y quién lo comprueba
 
@@ -73,6 +80,11 @@ En la tabla de handles, Verus razona a través del trait `Slots`, que
 `replace` pide además que la tabla no pase de `MAX_COUNT` handles. Lo
 cumple porque `add` y `add_all` son las únicas entradas y las dos se niegan
 antes de pasarlo.
+
+En los canales, `travel` calcula fuera de Verus si el handle es el canal
+escrito o uno de sus extremos (por valor y por koid) y si el tipo pedido es
+el del objeto: son comparaciones directas que `transfer_rights` recibe ya
+hechas.
 
 La tabla vive bajo el cerrojo del proceso, así que cada operación es
 atómica para los demás hilos. Lo que la llamada hace con el operando de
@@ -111,7 +123,7 @@ vargo build --release             # ~10 min: verifica su propia vstd
 ~/verus/source/target-verus/release/verus --crate-type=lib verified/page-walk/src/lib.rs
 # verification results:: 27 verified, 0 errors   (unos segundos)
 ~/verus/source/target-verus/release/verus --crate-type=lib verified/handle-table/src/lib.rs
-# verification results:: 24 verified, 0 errors   (unos segundos)
+# verification results:: 33 verified, 0 errors   (unos segundos)
 ```
 
 El trabajo `Formal proofs (Verus)` de `.github/workflows/test.yml` hace lo

@@ -660,8 +660,9 @@ jobs:
             "$GITHUB_WORKSPACE/verified/page-walk/src/lib.rs"
 
       # Every function of `verified/handle-table`: how zircon-object installs,
-      # closes, duplicates and replaces a process's handles, and the rights
-      # checks of the handle syscalls.
+      # closes, duplicates and replaces a process's handles, the rights
+      # checks of the handle syscalls, and what a handle may travel as in a
+      # channel message.
       - name: Handle table
         run: |
           cd ~/verus
