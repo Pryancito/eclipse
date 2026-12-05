@@ -14,6 +14,16 @@ pub(crate) mod kani_pmem;
 #[cfg(all(kani, feature = "libos"))]
 mod frame_bitmap_kani;
 
+#[cfg(all(kani, feature = "libos"))]
+#[macro_use]
+mod pcp_kani;
+#[cfg(all(kani, feature = "libos"))]
+mod pcp_kani_full;
+#[cfg(all(kani, feature = "libos"))]
+mod pcp_kani_refill;
+#[cfg(all(kani, feature = "libos"))]
+mod pcp_kani_small;
+
 pub(crate) mod init_once;
 
 pub mod deferred_job;
