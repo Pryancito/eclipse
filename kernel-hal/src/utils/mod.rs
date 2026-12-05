@@ -13,6 +13,8 @@ pub(crate) mod kani_pmem;
 
 #[cfg(all(kani, feature = "libos"))]
 mod frame_bitmap_kani;
+#[cfg(all(kani, feature = "libos"))]
+mod page_walk_kani;
 
 #[cfg(all(kani, feature = "libos"))]
 #[macro_use]

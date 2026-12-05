@@ -17,6 +17,8 @@ members = [
     "zCore",
     "z-config",
     "xtask",
+    # The page-table walk, proved with Verus (docs/README-verus.md).
+    "verified/page-walk",
     # Workspace members so their unit tests can run (`cargo test -p
     # rcore-fs-sfs` and friends); the `[patch]` below is what makes the rest of
     # the tree use these copies. `rcore-fs-mountfs` has no choice about it:

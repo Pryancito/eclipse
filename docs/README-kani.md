@@ -74,6 +74,11 @@ cargo kani -p kernel-hal --features libos \
   --harness utils::pcp_kani_small --harness utils::pcp_kani_full \
   --harness utils::pcp_kani_refill \
   --cbmc-args --max-field-sensitivity-array-size 512
+
+# Lo que el recorrido demostrado con Verus da por bueno de kernel-hal (15 pruebas, ~1 min)
+cargo kani -p kernel-hal --features libos \
+  -Z unstable-options --ignore-global-asm \
+  --harness utils::page_walk_kani
 ```
 
 El trabajo `Formal proofs (Kani)` de `.github/workflows/test.yml` corre las
@@ -229,6 +234,18 @@ capacidad 1 y sin buffer. Pasa o no según el hash del crate, que cambia con
 `CI=true` (GitHub siempre la define): para reproducir CI en local, correr con
 `CI=true`. Los estáticos de `kani_pmem.rs` empiezan por eso con valores que
 no tiene nada más.
+
+`kernel-hal/src/utils/page_walk_kani.rs`, para cada uno de los tres formatos:
+los contratos que `verified/page-walk` (demostrado con Verus,
+[README-verus.md](README-verus.md)) toma de `kernel-hal` sin comprobarlos.
+
+| Prueba | Qué garantiza |
+| --- | --- |
+| `unused_entries_are_empty` | Cualquier palabra que `is_unused` dé por libre no es hoja ni está presente |
+| `a_linked_entry_names_its_table` | `set_table` deja una entrada presente, que no es hoja y nombra exactamente su tabla, sea cual sea la palabra de antes |
+| `map_never_makes_a_table_entry` | La entrada que `map` construye sobre una libre, por encima del nivel 0, es hoja o no está presente: el recorrido nunca baja por ella |
+| `update_never_makes_a_table_entry` | Lo mismo con la que `update` construye sobre una hoja, con o sin marco nuevo y con o sin permisos nuevos |
+| `a_cleared_entry_is_unused` | `clear` deja la entrada libre |
 
 ## Fallos que encontró
 

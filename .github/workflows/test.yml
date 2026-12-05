@@ -607,6 +607,58 @@ jobs:
             --harness utils::pcp_kani_refill \
             --cbmc-args --max-field-sensitivity-array-size 512
 
+      # The promises `verified/page-walk` takes on trust from kernel-hal
+      # (`kernel-hal/src/utils/page_walk_kani.rs`): what an unused, linked,
+      # mapped, updated and cleared entry is, for every word on all three
+      # formats. About a minute.
+      - name: Trusted edge of the Verus walk
+        run: |
+          cargo kani -p kernel-hal --features libos \
+            -Z unstable-options --ignore-global-asm \
+            --harness utils::page_walk_kani
+
+  verus-proofs:
+    name: Formal proofs (Verus)
+    runs-on: ubuntu-latest
+    env:
+      # The Verus whose `vstd` is the one on crates.io that
+      # `verified/page-walk` builds against (0.0.0-2026-11-29-0413). Its
+      # rolling releases are deleted as new ones come out, so it is built
+      # from this commit. See docs/README-verus.md.
+      VERUS_REV: f823b28ad5034dfc7cd88674241558cf543682e0
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Cache Verus
+        id: cache-verus
+        uses: actions/cache@v4
+        with:
+          path: ~/verus
+          key: verus-${{ env.VERUS_REV }}
+
+      # About ten minutes the first time: the toolchain Verus pins, Z3, and
+      # Verus itself, which verifies its own `vstd` as it builds.
+      - name: Build Verus
+        if: steps.cache-verus.outputs.cache-hit != 'true'
+        run: |
+          git init ~/verus
+          cd ~/verus
+          git fetch --depth 1 https://github.com/verus-lang/verus "$VERUS_REV"
+          git checkout FETCH_HEAD
+          rustup toolchain install
+          cd source
+          ./tools/get-z3.sh
+          source ../tools/activate
+          vargo build --release
+
+      # Every function of `verified/page-walk`: the walk kernel-hal uses to
+      # find, make and change page-table entries on all three architectures.
+      - name: Page-table walk
+        run: |
+          cd ~/verus && rustup toolchain install
+          ~/verus/source/target-verus/release/verus --crate-type=lib \
+            "$GITHUB_WORKSPACE/verified/page-walk/src/lib.rs"
+
   zircon-core-test-libos:
     name: Zircon Core Test Libos (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
