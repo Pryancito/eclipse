@@ -1182,6 +1182,7 @@ mod tests {
 
     #[test]
     fn a_new_file_has_its_three_times_and_its_directory_changes() {
+        let _g = shared();
         ticking_clock();
         let fs = RamFS::new();
         let root = fs.root_inode();
@@ -1197,6 +1198,7 @@ mod tests {
 
     #[test]
     fn a_write_or_a_truncate_moves_mtime_and_ctime_and_not_atime() {
+        let _g = shared();
         ticking_clock();
         let fs = RamFS::new();
         let f = file_at(&fs.root_inode(), "f");
@@ -1217,6 +1219,7 @@ mod tests {
 
     #[test]
     fn a_read_moves_atime_once_after_a_change_as_relatime_does() {
+        let _g = shared();
         ticking_clock();
         let fs = RamFS::new();
         let f = file_at(&fs.root_inode(), "f");
@@ -1231,6 +1234,7 @@ mod tests {
 
     #[test]
     fn a_noatime_read_moves_nothing_and_a_strictatime_read_moves_every_time() {
+        let _g = shared();
         ticking_clock();
         let fs = RamFS::new();
         assert!(fs.updates_atime());
@@ -1252,6 +1256,7 @@ mod tests {
 
     #[test]
     fn unlink_and_link_change_the_directory_and_the_inode() {
+        let _g = shared();
         ticking_clock();
         let fs = RamFS::new();
         let root = fs.root_inode();
@@ -1269,6 +1274,7 @@ mod tests {
 
     #[test]
     fn a_rename_changes_both_directories() {
+        let _g = shared();
         ticking_clock();
         let fs = RamFS::new();
         let root = fs.root_inode();
@@ -1358,6 +1364,7 @@ mod tests {
     /// capacity, whatever happened to it.
     #[test]
     fn the_slots_of_a_sparse_file_are_charged_and_given_back() {
+        let _g = shared();
         let mut p = PagedBytes::default();
         p.write_at(1000 * BLOCK, &[1u8]).unwrap();
         assert!(p.blocks.capacity() >= 1001);
@@ -1381,6 +1388,7 @@ mod tests {
 
     #[test]
     fn growing_a_file_exposes_a_hole_and_allocates_nothing() {
+        let _g = shared();
         let mut p = PagedBytes::default();
         p.resize(100 * BLOCK);
         assert_eq!(p.len(), 100 * BLOCK);
@@ -1395,6 +1403,7 @@ mod tests {
 
     #[test]
     fn a_hole_reads_back_as_zeros() {
+        let _g = shared();
         let mut p = PagedBytes::default();
         p.resize(4 * BLOCK);
         let mut buf = [0xffu8; 64];
@@ -1405,6 +1414,7 @@ mod tests {
 
     #[test]
     fn a_write_of_nothing_but_zeros_into_a_hole_leaves_it_a_hole() {
+        let _g = shared();
         let mut p = PagedBytes::default();
         p.resize(2 * BLOCK);
         p.write_at(0, &[0u8; BLOCK]).unwrap();
@@ -1421,6 +1431,7 @@ mod tests {
 
     #[test]
     fn a_write_of_one_nonzero_byte_materializes_only_its_own_block() {
+        let _g = shared();
         let mut p = PagedBytes::default();
         p.resize(10 * BLOCK);
         p.write_at(5 * BLOCK + 3, b"x").unwrap();
@@ -1432,6 +1443,7 @@ mod tests {
 
     #[test]
     fn a_write_past_the_end_leaves_the_gap_between_a_hole() {
+        let _g = shared();
         let mut p = PagedBytes::default();
         p.write_at(0, b"a").unwrap();
         p.write_at(3 * BLOCK, b"b").unwrap();
@@ -1444,6 +1456,7 @@ mod tests {
 
     #[test]
     fn a_write_that_spans_three_blocks_reads_back_whole() {
+        let _g = shared();
         let mut p = PagedBytes::default();
         let data: Vec<u8> = (0..2 * BLOCK + 4).map(|i| (i % 251) as u8).collect();
         p.write_at(BLOCK - 2, &data).unwrap();
@@ -1458,6 +1471,7 @@ mod tests {
 
     #[test]
     fn a_block_written_end_to_end_reads_back_end_to_end() {
+        let _g = shared();
         let mut p = PagedBytes::default();
         p.write_at(0, &[7u8; BLOCK]).unwrap();
         assert_eq!(p.len(), BLOCK);
@@ -1468,6 +1482,7 @@ mod tests {
 
     #[test]
     fn a_read_is_clipped_to_the_length_and_not_to_the_blocks() {
+        let _g = shared();
         let mut p = PagedBytes::default();
         p.write_at(0, b"hello").unwrap();
         let mut buf = [0xffu8; 10];
@@ -1478,6 +1493,7 @@ mod tests {
 
     #[test]
     fn a_read_starting_past_the_end_reads_nothing() {
+        let _g = shared();
         let mut p = PagedBytes::default();
         p.write_at(0, b"hello").unwrap();
         let mut buf = [0xffu8; 4];
@@ -1488,6 +1504,7 @@ mod tests {
 
     #[test]
     fn shrinking_then_growing_does_not_resurrect_the_old_tail() {
+        let _g = shared();
         let mut p = PagedBytes::default();
         p.write_at(0, &[0xaau8; 10]).unwrap();
         p.resize(4);
@@ -1505,6 +1522,7 @@ mod tests {
 
     #[test]
     fn shrinking_frees_the_blocks_past_the_new_end() {
+        let _g = shared();
         let mut p = PagedBytes::default();
         p.write_at(0, b"first").unwrap();
         p.write_at(3 * BLOCK, b"last").unwrap();
@@ -1516,6 +1534,7 @@ mod tests {
 
     #[test]
     fn shrinking_to_nothing_frees_everything() {
+        let _g = shared();
         let mut p = PagedBytes::default();
         p.write_at(0, &[1u8; 3 * BLOCK]).unwrap();
         assert_eq!(allocated(&p), 3);
@@ -1529,6 +1548,7 @@ mod tests {
 
     #[test]
     fn the_root_inode_number_is_a_counter_value_and_not_its_own_address() {
+        let _g = shared();
         let fs = RamFS::new();
         let root = fs.root_inode();
         let child = file_at(&root, "f");
@@ -1551,6 +1571,7 @@ mod tests {
 
     #[test]
     fn the_root_and_its_children_are_freed_with_the_filesystem() {
+        let _g = shared();
         let fs = RamFS::new();
         let root_weak = Arc::downgrade(&fs.root);
         let child = file_at(&fs.root_inode(), "f");
@@ -1571,6 +1592,7 @@ mod tests {
 
     #[test]
     fn every_inode_of_a_filesystem_has_an_id_of_its_own() {
+        let _g = shared();
         let fs = RamFS::new();
         let root = fs.root_inode();
         let a = dir_at(&root, "a");
@@ -1592,6 +1614,7 @@ mod tests {
 
     #[test]
     fn a_created_file_is_found_under_its_name() {
+        let _g = shared();
         let fs = RamFS::new();
         let root = fs.root_inode();
         let f = file_at(&root, "f");
@@ -1603,6 +1626,7 @@ mod tests {
 
     #[test]
     fn a_created_directory_is_a_directory_and_starts_empty() {
+        let _g = shared();
         let fs = RamFS::new();
         let d = dir_at(&fs.root_inode(), "d");
         assert_eq!(kind(&d), FileType::Dir);
@@ -1611,6 +1635,7 @@ mod tests {
 
     #[test]
     fn creating_a_name_that_is_taken_is_refused() {
+        let _g = shared();
         let fs = RamFS::new();
         let root = fs.root_inode();
         file_at(&root, "f");
@@ -1622,6 +1647,7 @@ mod tests {
 
     #[test]
     fn dot_and_dotdot_can_never_be_created() {
+        let _g = shared();
         let fs = RamFS::new();
         let root = fs.root_inode();
         assert_eq!(
@@ -1636,6 +1662,7 @@ mod tests {
 
     #[test]
     fn creating_inside_a_file_is_refused() {
+        let _g = shared();
         let fs = RamFS::new();
         let f = file_at(&fs.root_inode(), "f");
         assert_eq!(
@@ -1646,6 +1673,7 @@ mod tests {
 
     #[test]
     fn create2_puts_its_data_in_the_raw_device_id() {
+        let _g = shared();
         let fs = RamFS::new();
         let root = fs.root_inode();
         let node = root
@@ -1657,6 +1685,7 @@ mod tests {
 
     #[test]
     fn a_new_child_belongs_to_the_filesystem_that_created_it() {
+        let _g = shared();
         let fs = RamFS::new();
         let root = fs.root_inode();
         let deep = file_at(&dir_at(&root, "a"), "b");
@@ -1670,6 +1699,7 @@ mod tests {
 
     #[test]
     fn dot_is_the_directory_itself_and_dotdot_is_its_parent() {
+        let _g = shared();
         let fs = RamFS::new();
         let root = fs.root_inode();
         let d = dir_at(&root, "d");
@@ -1679,6 +1709,7 @@ mod tests {
 
     #[test]
     fn the_root_is_its_own_parent() {
+        let _g = shared();
         let fs = RamFS::new();
         let root = fs.root_inode();
         assert_eq!(ino(&root.find("..").unwrap()), ino(&root));
@@ -1687,6 +1718,7 @@ mod tests {
 
     #[test]
     fn a_name_that_is_not_there_is_not_found() {
+        let _g = shared();
         let fs = RamFS::new();
         assert_eq!(
             fs.root_inode().find("nope").err(),
@@ -1696,6 +1728,7 @@ mod tests {
 
     #[test]
     fn find_inside_a_file_is_refused() {
+        let _g = shared();
         let fs = RamFS::new();
         let f = file_at(&fs.root_inode(), "f");
         assert_eq!(f.find("x").err(), Some(FsError::NotDir));
@@ -1706,6 +1739,7 @@ mod tests {
 
     #[test]
     fn a_directory_lists_dot_dotdot_and_then_its_children_in_order() {
+        let _g = shared();
         let fs = RamFS::new();
         let root = fs.root_inode();
         file_at(&root, "beta");
@@ -1719,6 +1753,7 @@ mod tests {
 
     #[test]
     fn listing_a_file_is_refused() {
+        let _g = shared();
         let fs = RamFS::new();
         let f = file_at(&fs.root_inode(), "f");
         assert_eq!(f.get_entry(0).err(), Some(FsError::NotDir));
@@ -1728,6 +1763,7 @@ mod tests {
 
     #[test]
     fn what_was_written_is_what_is_read_back() {
+        let _g = shared();
         let fs = RamFS::new();
         let f = file_at(&fs.root_inode(), "f");
         assert_eq!(f.write_at(0, b"hola").unwrap(), 4);
@@ -1739,6 +1775,7 @@ mod tests {
 
     #[test]
     fn reading_or_writing_a_directory_is_refused() {
+        let _g = shared();
         let fs = RamFS::new();
         let d = dir_at(&fs.root_inode(), "d");
         assert_eq!(d.read_at(0, &mut [0u8; 4]).err(), Some(FsError::IsDir));
@@ -1748,6 +1785,7 @@ mod tests {
 
     #[test]
     fn a_file_is_always_ready_and_never_hung_up() {
+        let _g = shared();
         let fs = RamFS::new();
         let f = file_at(&fs.root_inode(), "f");
         let p = f.poll().unwrap();
@@ -1757,6 +1795,7 @@ mod tests {
 
     #[test]
     fn resizing_a_directory_is_refused() {
+        let _g = shared();
         let fs = RamFS::new();
         let d = dir_at(&fs.root_inode(), "d");
         assert_eq!(d.resize(0).err(), Some(FsError::NotFile));
@@ -1764,6 +1803,7 @@ mod tests {
 
     #[test]
     fn resize_moves_the_size_the_metadata_reports() {
+        let _g = shared();
         let fs = RamFS::new();
         let f = file_at(&fs.root_inode(), "f");
         f.resize(5000).unwrap();
@@ -1774,6 +1814,7 @@ mod tests {
 
     #[test]
     fn set_metadata_changes_the_owner_and_the_mode_and_nothing_else() {
+        let _g = shared();
         let fs = RamFS::new();
         let f = file_at(&fs.root_inode(), "f");
         let mut want = f.metadata().unwrap();
@@ -1795,6 +1836,7 @@ mod tests {
     /// made in it is on it: `/tmp`, `/run` and `/dev/shm` were all device 0.
     #[test]
     fn a_ramfs_is_a_device_of_its_own_and_all_of_it_is_on_it() {
+        let _g = shared();
         let (one, two) = (RamFS::new(), RamFS::new());
         let root = one.root_inode();
         let dev = root.metadata().unwrap().dev;
@@ -1816,6 +1858,7 @@ mod tests {
 
     #[test]
     fn linking_a_directory_into_itself_is_refused_instead_of_spinning_forever() {
+        let _g = shared();
         within("`ln <dir> <dir>/self`", || {
             let fs = RamFS::new();
             let d = dir_at(&fs.root_inode(), "d");
@@ -1830,6 +1873,7 @@ mod tests {
 
     #[test]
     fn linking_the_root_into_itself_is_refused_instead_of_spinning_forever() {
+        let _g = shared();
         within("`ln / //self`", || {
             let fs = RamFS::new();
             let root = fs.root_inode();
@@ -1839,6 +1883,7 @@ mod tests {
 
     #[test]
     fn a_hard_link_to_a_directory_is_refused() {
+        let _g = shared();
         let fs = RamFS::new();
         let root = fs.root_inode();
         let d = dir_at(&root, "d");
@@ -1847,6 +1892,7 @@ mod tests {
 
     #[test]
     fn a_hard_link_gives_one_inode_two_names_and_two_links() {
+        let _g = shared();
         let fs = RamFS::new();
         let root = fs.root_inode();
         let f = file_at(&root, "f");
@@ -1862,6 +1908,7 @@ mod tests {
 
     #[test]
     fn linking_into_a_file_is_refused() {
+        let _g = shared();
         let fs = RamFS::new();
         let root = fs.root_inode();
         let a = file_at(&root, "a");
@@ -1871,6 +1918,7 @@ mod tests {
 
     #[test]
     fn linking_over_a_name_that_is_taken_is_refused() {
+        let _g = shared();
         let fs = RamFS::new();
         let root = fs.root_inode();
         let f = file_at(&root, "f");
@@ -1885,6 +1933,7 @@ mod tests {
 
     #[test]
     fn linking_across_filesystems_is_refused() {
+        let _g = shared();
         let one = RamFS::new();
         let two = RamFS::new();
         let f = file_at(&two.root_inode(), "f");
@@ -1899,6 +1948,7 @@ mod tests {
 
     #[test]
     fn an_inode_linked_out_of_a_dropped_filesystem_would_have_no_filesystem() {
+        let _g = shared();
         // Why the refusal above matters: `fs` is a `Weak`, and `fs()` unwraps
         // it. The link kept the inode alive; it did not keep the ramfs it named
         // alive, so the surviving name pointed at a filesystem that was gone.
@@ -1919,6 +1969,7 @@ mod tests {
 
     #[test]
     fn unlinking_drops_the_name_and_the_link_count() {
+        let _g = shared();
         let fs = RamFS::new();
         let root = fs.root_inode();
         let f = file_at(&root, "f");
@@ -1931,6 +1982,7 @@ mod tests {
 
     #[test]
     fn unlinking_a_name_that_is_not_there_is_refused() {
+        let _g = shared();
         let fs = RamFS::new();
         assert_eq!(
             fs.root_inode().unlink("nope").err(),
@@ -1940,6 +1992,7 @@ mod tests {
 
     #[test]
     fn unlinking_a_directory_that_still_holds_something_is_refused() {
+        let _g = shared();
         let fs = RamFS::new();
         let root = fs.root_inode();
         let d = dir_at(&root, "d");
@@ -1955,6 +2008,7 @@ mod tests {
     /// (`ENOENT`), as Linux answers for a dead directory.
     #[test]
     fn a_removed_directory_takes_nothing_in() {
+        let _g = shared();
         let fs = RamFS::new();
         let root = fs.root_inode();
         let gone = dir_at(&root, "gone");
@@ -1979,6 +2033,7 @@ mod tests {
     /// the refusal above is the removal's and not the calls'.
     #[test]
     fn a_directory_that_is_there_takes_all_of_it() {
+        let _g = shared();
         let fs = RamFS::new();
         let root = fs.root_inode();
         let here = dir_at(&root, "here");
@@ -1995,6 +2050,7 @@ mod tests {
 
     #[test]
     fn unlinking_inside_a_file_is_refused() {
+        let _g = shared();
         let fs = RamFS::new();
         let f = file_at(&fs.root_inode(), "f");
         assert_eq!(f.unlink("x").err(), Some(FsError::NotDir));
@@ -2002,6 +2058,7 @@ mod tests {
 
     #[test]
     fn dot_and_dotdot_cannot_be_unlinked() {
+        let _g = shared();
         let fs = RamFS::new();
         let root = fs.root_inode();
         assert_eq!(root.unlink(".").err(), Some(FsError::DirNotEmpty));
@@ -2012,6 +2069,7 @@ mod tests {
 
     #[test]
     fn lock_multiple_hands_its_guards_back_in_the_order_it_was_asked() {
+        let _g = shared();
         let fs = RamFS::new();
         let root = fs.root_inode();
         let a = dir_at(&root, "a");
@@ -2032,6 +2090,7 @@ mod tests {
 
     #[test]
     fn renaming_a_file_within_one_directory_moves_the_name() {
+        let _g = shared();
         let fs = RamFS::new();
         let root = fs.root_inode();
         let f = file_at(&root, "old");
@@ -2043,6 +2102,7 @@ mod tests {
 
     #[test]
     fn renaming_a_file_into_another_directory_moves_it() {
+        let _g = shared();
         let fs = RamFS::new();
         let root = fs.root_inode();
         let to = dir_at(&root, "to");
@@ -2054,6 +2114,7 @@ mod tests {
 
     #[test]
     fn renaming_over_an_existing_file_replaces_it() {
+        let _g = shared();
         let fs = RamFS::new();
         let root = fs.root_inode();
         let src = file_at(&root, "src");
@@ -2068,6 +2129,7 @@ mod tests {
 
     #[test]
     fn renaming_a_name_onto_itself_is_a_no_op() {
+        let _g = shared();
         let fs = RamFS::new();
         let root = fs.root_inode();
         let f = file_at(&root, "f");
@@ -2077,6 +2139,7 @@ mod tests {
 
     #[test]
     fn renaming_something_that_is_not_there_is_refused() {
+        let _g = shared();
         let fs = RamFS::new();
         let root = fs.root_inode();
         assert_eq!(
@@ -2089,6 +2152,7 @@ mod tests {
 
     #[test]
     fn renaming_a_directory_moves_it_instead_of_answering_that_it_is_a_directory() {
+        let _g = shared();
         within("`mv /old /new` on a directory", || {
             let fs = RamFS::new();
             let root = fs.root_inode();
@@ -2107,6 +2171,7 @@ mod tests {
 
     #[test]
     fn a_directory_moved_to_another_parent_takes_its_subtree_with_it() {
+        let _g = shared();
         let fs = RamFS::new();
         let root = fs.root_inode();
         let from = dir_at(&root, "from");
@@ -2125,6 +2190,7 @@ mod tests {
 
     #[test]
     fn a_moved_directory_points_its_dotdot_at_its_new_parent() {
+        let _g = shared();
         let fs = RamFS::new();
         let root = fs.root_inode();
         let from = dir_at(&root, "from");
@@ -2141,6 +2207,7 @@ mod tests {
 
     #[test]
     fn a_directory_renamed_in_place_keeps_its_parent() {
+        let _g = shared();
         within("`mv /p/old /p/new` on a directory", || {
             let fs = RamFS::new();
             let root = fs.root_inode();
@@ -2154,6 +2221,7 @@ mod tests {
 
     #[test]
     fn a_directory_cannot_be_moved_into_itself() {
+        let _g = shared();
         within("`mv /d /d/inside`", || {
             let fs = RamFS::new();
             let root = fs.root_inode();
@@ -2174,6 +2242,7 @@ mod tests {
 
     #[test]
     fn a_directory_cannot_be_moved_into_its_own_child() {
+        let _g = shared();
         let fs = RamFS::new();
         let root = fs.root_inode();
         let d = dir_at(&root, "d");
@@ -2188,6 +2257,7 @@ mod tests {
 
     #[test]
     fn a_directory_cannot_be_moved_into_its_own_grandchild() {
+        let _g = shared();
         let fs = RamFS::new();
         let root = fs.root_inode();
         let d = dir_at(&root, "d");
@@ -2200,6 +2270,7 @@ mod tests {
 
     #[test]
     fn moving_a_directory_up_to_the_root_terminates() {
+        let _g = shared();
         // The walk that refuses a cycle climbs `parent` from the destination,
         // and the root is its own parent: without a stop there it walks in
         // place forever with the rename lock held.
@@ -2216,6 +2287,7 @@ mod tests {
 
     #[test]
     fn moving_a_directory_onto_a_name_held_by_a_full_directory_is_refused() {
+        let _g = shared();
         let fs = RamFS::new();
         let root = fs.root_inode();
         let src = dir_at(&root, "src");
@@ -2231,6 +2303,7 @@ mod tests {
 
     #[test]
     fn moving_a_directory_over_an_empty_directory_replaces_it() {
+        let _g = shared();
         within("`mv /src /dst` over an empty directory", || {
             let fs = RamFS::new();
             let root = fs.root_inode();
@@ -2247,6 +2320,7 @@ mod tests {
 
     #[test]
     fn moving_a_directory_into_something_that_is_not_a_directory_is_refused() {
+        let _g = shared();
         let fs = RamFS::new();
         let root = fs.root_inode();
         let d = dir_at(&root, "d");
@@ -2257,6 +2331,7 @@ mod tests {
 
     #[test]
     fn moving_a_directory_out_of_a_tree_leaves_its_siblings_alone() {
+        let _g = shared();
         let fs = RamFS::new();
         let root = fs.root_inode();
         let from = dir_at(&root, "from");
@@ -2275,6 +2350,7 @@ mod tests {
 
     #[test]
     fn renaming_a_directory_to_its_own_name_is_a_no_op() {
+        let _g = shared();
         let fs = RamFS::new();
         let root = fs.root_inode();
         let d = dir_at(&root, "d");
@@ -2286,6 +2362,7 @@ mod tests {
 
     #[test]
     fn renaming_into_another_filesystem_is_refused_and_leaves_the_source_alone() {
+        let _g = shared();
         let one = RamFS::new();
         let two = RamFS::new();
         let root = one.root_inode();
@@ -2310,6 +2387,7 @@ mod tests {
 
     #[test]
     fn a_missing_source_is_not_found_even_across_filesystems() {
+        let _g = shared();
         let one = RamFS::new();
         let two = RamFS::new();
         // `renameat(2)` reports ENOENT for a source that is not there, whatever
@@ -2324,6 +2402,7 @@ mod tests {
 
     #[test]
     fn a_fresh_filesystem_is_an_empty_writable_root() {
+        let _g = shared();
         let fs = RamFS::new();
         let root = fs.root_inode();
         assert_eq!(kind(&root), FileType::Dir);
@@ -2334,10 +2413,22 @@ mod tests {
         assert!(root.sync_data().is_ok());
     }
 
+    /// The live-bytes counter, the ceiling and the page backend are shared
+    /// by every test of the binary. A test that changes them holds this lock
+    /// alone ([`with_ramfs_accounting`]); every other test holds it shared
+    /// ([`shared`]), so none writes while another has lowered the ceiling
+    /// under it (`NoDeviceSpace`) or counts its pages.
+    static ACCOUNTING: spin::RwLock<()> = spin::RwLock::new(());
+
+    /// Run alongside other ordinary tests, never during one that changes
+    /// the shared accounting.
+    fn shared() -> spin::RwLockReadGuard<'static, ()> {
+        ACCOUNTING.read()
+    }
+
     /// Serialize tests that mutate the shared live-bytes / cap counters.
     fn with_ramfs_accounting<R>(f: impl FnOnce() -> R) -> R {
-        static LOCK: spin::Mutex<()> = spin::Mutex::new(());
-        let _g = LOCK.lock();
+        let _g = ACCOUNTING.write();
         f()
     }
 
@@ -2454,6 +2545,7 @@ mod tests {
 
     #[test]
     fn a_ramfs_inode_supports_neither_ioctl_nor_mmap() {
+        let _g = shared();
         let fs = RamFS::new();
         let f = file_at(&fs.root_inode(), "f");
         assert_eq!(f.io_control(0, 0).err(), Some(FsError::NotSupported));
@@ -2469,6 +2561,7 @@ mod tests {
 
     #[test]
     fn a_big_sparse_file_costs_nothing_until_it_is_written() {
+        let _g = shared();
         let fs = RamFS::new();
         let f = file_at(&fs.root_inode(), "pool");
         // What foot does to its wl_shm pool. The eager version allocated 131072
