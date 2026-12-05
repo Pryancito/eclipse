@@ -116,8 +116,8 @@ impl Counter {
 macro_rules! pcp_world {
     ($bitmap:ty, $n:expr, $fill:expr, $steps:expr, $harness:ident, $unwind:expr) => {
         use super::pcp_kani::{Counter, Mutex, COUNT_FROM, PAGE_BITS};
-        use bitmap_allocator::BitAlloc;
         use core::sync::atomic::AtomicUsize;
+        use frame_bitmap::BitAlloc;
 
         const N: usize = $n;
 

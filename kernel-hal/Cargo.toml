@@ -16,7 +16,7 @@ libos = [
   "nix",
   "tempfile",
   "async-std",
-  "bitmap-allocator",
+  "frame-bitmap",
   "zcore-drivers/mock",
 ]
 # TODO
@@ -64,7 +64,7 @@ rcore-fs = { git = "https://github.com/rcore-os/rcore-fs", rev = "1a3246b" }
 nix = { version = "0.23", optional = true }
 tempfile = { version = "3", optional = true }
 async-std = { version = "1.10", optional = true }
-bitmap-allocator = { git = "https://github.com/rcore-os/bitmap-allocator.git", rev = "88e871a5", optional = true }
+frame-bitmap = { path = "../verified/frame-bitmap", optional = true }
 
 # Bare-metal mode
 [target.'cfg(target_os = "none")'.dependencies]

@@ -126,6 +126,10 @@ jobs:
           # the while.
           cargo test -p z-config
           cargo test -p zcore-boot-opts
+          # The crates Verus proves, as the kernel compiles them (proofs
+          # erased): frame-bitmap's tests run the old bitmap-allocator tests
+          # and a random walk against a plain list of free bits.
+          cargo test -p frame-bitmap -p handle-table -p page-walk
           # `default-members = ["xtask"]` in the workspace manifest means the
           # bare `cargo test` above builds ONLY xtask, so these two crates'
           # unit tests -- the DRM/KMS present path, the NVIDIA decode helpers,
@@ -668,6 +672,15 @@ jobs:
           cd ~/verus
           ~/verus/source/target-verus/release/verus --crate-type=lib \
             "$GITHUB_WORKSPACE/verified/handle-table/src/lib.rs"
+      # The frame allocator's bitmap: alloc gives the lowest free frame,
+      # dealloc/insert/remove change exactly what they name, and
+      # alloc_contiguous takes the first aligned free run, for every size of
+      # tree.
+      - name: Frame allocator bitmap
+        run: |
+          cd ~/verus
+          ~/verus/source/target-verus/release/verus --crate-type=lib \
+            "$GITHUB_WORKSPACE/verified/frame-bitmap/src/lib.rs"
 
   zircon-core-test-libos:
     name: Zircon Core Test Libos (${{ matrix.name }})

@@ -100,7 +100,7 @@ rcore-fs-sfs = { git = "https://github.com/rcore-os/rcore-fs", rev = "1a3246b", 
 [target.'cfg(not(target_os = "none"))'.dependencies]
 async-std = { version = "1.10", optional = true }
 chrono = { version = "0.4", optional = true }
-bitmap-allocator = { git = "https://github.com/rcore-os/bitmap-allocator", rev = "88e871a5" }
+frame-bitmap = { path = "../verified/frame-bitmap" }
 rcore-fs-hostfs = { git = "https://github.com/rcore-os/rcore-fs", rev = "1a3246b", optional = true }
 
 # RISC-V
@@ -117,7 +117,7 @@ rayboot = { git = "https://github.com/Luchangcheng2333/rayboot", rev = "b19c6c3"
 
 # Bare-metal mode on x86_64
 [target.'cfg(all(target_os = "none", target_arch = "x86_64"))'.dependencies]
-bitmap-allocator = { git = "https://github.com/rcore-os/bitmap-allocator", rev = "88e871a5" }
+frame-bitmap = { path = "../verified/frame-bitmap" }
 buddy_system_allocator = "0.8"
 rboot = { path = "../rboot", default-features = false }
 # rvm = { git = "https://github.com/rcore-os/RVM", rev = "e91d625", optional = true }
