@@ -7,7 +7,7 @@
 //! handed to. A list that lost one leaks RAM until reboot; one that kept a
 //! frame it also gave back hands it to two owners.
 //!
-//! The file is compiled here as it is, unchanged (`#[path]`), twice, each
+//! The file is compiled here as it is, unchanged (`#[path]`), three times, each
 //! time with what it takes from zCore supplied around it: the bitmap, the
 //! lock, the counter of parked bytes and `note_frames_level`. The bitmap is
 //! smaller than zCore's `BitAlloc16M`: the lists only call `alloc` and
@@ -18,7 +18,12 @@
 //!   them free, then any 2 operations: `alloc`, `free` of any frame
 //!   the caller holds (and to the bitmap itself when `free` says no, as
 //!   `frame_dealloc` does), or `drain_all`. This covers a refill that finds
-//!   the bitmap empty, partly empty or full, and every order of two of the three.
+//!   the bitmap empty or short of a batch, and every order of two of the
+//!   three.
+//! - `pcp_kani_refill::a_refill_takes_a_whole_batch`: 48 frames, any of them
+//!   free and the lists empty, then any one operation: an `alloc` here
+//!   refills from a bitmap that may hold a whole batch (32) or more, and
+//!   parks all but the one it hands out.
 //! - `pcp_kani_full::a_full_list_gives_a_batch_back`: 256 frames, a list filled to
 //!   its `CAPACITY` by `free`, then one more `free`, which
 //!   gives a batch back to the bitmap first, then any free frames and any
@@ -58,7 +63,7 @@ impl<T> Mutex<T> {
         }
     }
     pub fn try_lock(&self) -> Option<Guard<'_, T>> {
-        (self.state.swap(HELD, Ordering::Acquire) == FREE).then_some(Guard(self))
+        (self.state.swap(HELD, Ordering::Acquire) == FREE).then(|| Guard(self))
     }
     pub fn lock(&self) -> Guard<'_, T> {
         self.try_lock().expect("a lock this thread already holds")

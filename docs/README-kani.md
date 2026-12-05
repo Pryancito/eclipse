@@ -68,10 +68,11 @@ cargo kani -p kernel-hal --features libos \
   -Z unstable-options --ignore-global-asm \
   --harness utils::frame_bitmap_kani
 
-# Las listas de marcos por CPU de zCore (2 pruebas, ~20 min)
+# Las listas de marcos por CPU de zCore (3 pruebas, ~45 min)
 cargo kani -p kernel-hal --features libos \
   -Z unstable-options --ignore-global-asm -Z stubbing \
   --harness utils::pcp_kani_small --harness utils::pcp_kani_full \
+  --harness utils::pcp_kani_refill \
   --cbmc-args --max-field-sensitivity-array-size 512
 ```
 
@@ -212,11 +213,13 @@ lista o en manos de quien lo pidió.
 | --- | --- |
 | `pcp_kani_small::any_steps_keep_every_frame_in_one_place` | Con 16 marcos, cualquier subconjunto libre y 2 operaciones cualesquiera (`alloc`, `free` de cualquier marco que se tenga, devolviéndolo al bitmap si la lista dice que no, o `drain_all`): `alloc` nunca da un marco que no estaba libre, y tras vaciar las listas cada marco está exactamente una vez en manos de alguien o libre, y el contador de bytes aparcados era exactamente lo que se movió |
 | `pcp_kani_full::a_full_list_gives_a_batch_back` | Lo mismo con 256 marcos, partiendo de una lista llena (128) y un `free` más, que devuelve un lote al bitmap antes de aparcarlo, y luego una operación cualquiera |
+| `pcp_kani_refill::a_refill_takes_a_whole_batch` | Lo mismo con 48 marcos y las listas vacías: un `alloc` rellena la lista desde un bitmap que puede tener un lote entero (32) o más, entrega uno y aparca el resto |
 
 Con 3 operaciones, o sin `--max-field-sensitivity-array-size`, no cabe en
 15 GB. Comprobado que fallan con el código roto: si `alloc` aparca también
 el marco que entrega, o si una lista llena olvida devolver al bitmap el
-lote que saca, fallan.
+lote que saca, o si un relleno de 32 pierde el último marco del lote,
+fallan.
 
 Una trampa de Kani 0.68 al escribir modelos así: un `static` mutable cuyos
 bytes iniciales coinciden con una constante de la prueba puede acabar siendo

@@ -20,6 +20,8 @@ mod pcp_kani;
 #[cfg(all(kani, feature = "libos"))]
 mod pcp_kani_full;
 #[cfg(all(kani, feature = "libos"))]
+mod pcp_kani_refill;
+#[cfg(all(kani, feature = "libos"))]
 mod pcp_kani_small;
 
 pub(crate) mod init_once;
