@@ -6,7 +6,7 @@
 mod pcp;
 
 pcp_world!(
-    bitmap_allocator::BitAlloc256,
+    frame_bitmap::BitAlloc256,
     48,
     false,
     1,

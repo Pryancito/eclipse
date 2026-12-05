@@ -1,8 +1,11 @@
 //! The frame allocator's bitmap, proved with Kani.
 //!
-//! zCore hands out every physical frame from a `bitmap_allocator::BitAlloc16M`
-//! (`zCore/src/memory_x86_64.rs`), the same crate and revision this crate
-//! uses under `libos`. A frame handed out twice has two owners, and nothing
+//! zCore hands out every physical frame from a `frame_bitmap::BitAlloc16M`
+//! (`zCore/src/memory_x86_64.rs`), the same crate this crate uses under
+//! `libos`. Verus proves `verified/frame-bitmap` for every size of tree
+//! (`docs/README-verus.md`); these proofs check the same operations again on
+//! the Rust that is compiled once the proofs are erased, through the
+//! `BitAlloc` interface the kernel calls. A frame handed out twice has two owners, and nothing
 //! after that can be trusted; a frame never handed back is a leak. So each
 //! proof keeps its own list of which bits are free, written without the
 //! allocator, and shows every operation changes exactly what it should:
@@ -31,7 +34,7 @@
 //! CBMC unrolls a loop whose start is symbolic to the full unwind bound, so
 //! one 256-step loop anywhere makes the library's 16-step loops 256 too.
 
-use bitmap_allocator::{BitAlloc, BitAlloc16, BitAlloc256, BitAllocCascade16};
+use frame_bitmap::{BitAlloc, BitAlloc16, BitAlloc256, BitAllocCascade16, Bits, Shape};
 
 /// `f(i)` for every bit `i` below `N`, in order, in loops of at most 16.
 fn each<const N: usize>(mut f: impl FnMut(usize)) {
@@ -195,39 +198,14 @@ fn alloc_contiguous_takes_the_first_aligned_free_run<B: BitAlloc, const N: usize
 #[derive(Default)]
 pub struct One(bool);
 
-impl BitAlloc for One {
+impl Shape for One {
     const CAP: usize = 1;
     const DEFAULT: Self = One(false);
+}
 
-    fn alloc(&mut self) -> Option<usize> {
-        let was = self.0;
-        self.0 = false;
-        was.then_some(0)
-    }
-    fn alloc_contiguous(&mut self, _size: usize, _align_log2: usize) -> Option<usize> {
-        unreachable!("the cascade searches itself")
-    }
-    fn next(&self, key: usize) -> Option<usize> {
-        (key == 0 && self.0).then_some(0)
-    }
-    fn dealloc(&mut self, key: usize) {
-        assert!(key == 0 && !self.0);
-        self.0 = true;
-    }
-    fn insert(&mut self, range: core::ops::Range<usize>) {
-        assert!(range.end <= 1);
-        if !range.is_empty() {
-            self.0 = true;
-        }
-    }
-    fn remove(&mut self, range: core::ops::Range<usize>) {
-        assert!(range.end <= 1);
-        if !range.is_empty() {
-            self.0 = false;
-        }
-    }
-    fn any(&self) -> bool {
-        self.0
+impl Bits for One {
+    fn capacity() -> usize {
+        1
     }
     fn is_empty(&self) -> bool {
         !self.0
@@ -235,6 +213,28 @@ impl BitAlloc for One {
     fn test(&self, key: usize) -> bool {
         assert!(key == 0);
         self.0
+    }
+    fn alloc(&mut self) -> Option<usize> {
+        let was = self.0;
+        self.0 = false;
+        was.then_some(0)
+    }
+    fn next(&self, key: usize) -> Option<usize> {
+        (key == 0 && self.0).then_some(0)
+    }
+    fn dealloc(&mut self, key: usize) -> bool {
+        if key == 0 && !self.0 {
+            self.0 = true;
+            true
+        } else {
+            false
+        }
+    }
+    fn set_range(&mut self, start: usize, end: usize, val: bool) {
+        assert!(start <= end && end <= 1);
+        if start < end {
+            self.0 = val;
+        }
     }
 }
 

@@ -7,11 +7,11 @@
 //! Do not `transfer()` raw UEFI regions into the kernel heap at early boot: the buddy
 //! allocator touches those pages and can hang before the kernel reaches 60% progress.
 
-use bitmap_allocator::BitAlloc;
 use core::ops::Range;
 #[cfg(feature = "mem-debug")]
 use core::sync::atomic::AtomicU64;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use frame_bitmap::BitAlloc;
 use kernel_hal::sync::Mutex;
 use kernel_hal::PhysAddr;
 use percpu_counter::{BatchedCounter, PerCpuCounter};
@@ -39,7 +39,7 @@ static FRAMES_USED: PerCpuCounter = PerCpuCounter::new();
 #[cfg(not(feature = "mem-debug"))]
 static FRAMES_CACHED: PerCpuCounter = PerCpuCounter::new();
 
-type FrameAlloc = bitmap_allocator::BitAlloc16M; // max 64G
+type FrameAlloc = frame_bitmap::BitAlloc16M; // max 64G
 
 const PAGE_BITS: usize = 12;
 const MAX_MANAGED_PADDR_EXCLUSIVE: PhysAddr = 1usize << (PAGE_BITS + 24); // 64GiB
@@ -102,7 +102,7 @@ fn track_mark_free(idx: usize) {
 /// `frame_alloc(1, 0)` is the single hottest path in the memory system -- every
 /// demand-paged page and every page a `fork` commits -- and it went through one
 /// global `Mutex<FrameAlloc>`. Measured on the host against the bitmap crate
-/// this kernel uses (`bitmap-allocator`, 4 GiB managed, single-frame
+/// this kernel used then (`bitmap-allocator`, now `frame-bitmap`; 4 GiB managed, single-frame
 /// alloc/free):
 ///
 /// ```text
@@ -517,7 +517,7 @@ fn frame_dealloc_run(start: PhysAddr, count: usize) {
     }
     #[cfg(not(feature = "mem-debug"))]
     {
-        use bitmap_allocator::BitAlloc;
+        use frame_bitmap::BitAlloc;
         const BATCH: usize = 512;
         let first = phys_addr_to_frame_idx(start);
         let mut done = 0;
@@ -3379,7 +3379,7 @@ mod frame_tests;
 ///
 /// The heap half below is `#[cfg(not(feature = "libos"))]` and **cannot** be
 /// opened the way `lang.rs` and `oops.rs` were: `buddy_system_allocator` and
-/// `bitmap-allocator` are `target_os = "none"` dependencies, and `LockedHeap`'s
+/// `frame-bitmap` are `target_os = "none"` dependencies, and `LockedHeap`'s
 /// mutex comes from kernel-sync, which gates its impl on the same cfg -- so it
 /// has no `lock()` on a host build. Opening it means changing a vendored crate,
 /// not a cfg.

@@ -4,12 +4,12 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::sync::Mutex;
-use bitmap_allocator::BitAlloc;
+use frame_bitmap::BitAlloc;
 
 use super::mock_mem::MockMemory;
 use crate::{PhysAddr, VirtAddr, PAGE_SIZE};
 
-type FrameAlloc = bitmap_allocator::BitAlloc1M;
+type FrameAlloc = frame_bitmap::BitAlloc1M;
 
 /// Map physical memory from here.
 ///

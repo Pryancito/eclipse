@@ -1,7 +1,7 @@
 //! The per-CPU frame lists; see the note on `mod pcp` in `memory_x86_64.rs`.
 
 use super::{Mutex, FRAMES_CACHED, FRAME_ALLOCATOR, PAGE_BITS};
-use bitmap_allocator::BitAlloc;
+use frame_bitmap::BitAlloc;
 use kernel_hal::cpu_topology::{percpu_slot, PERCPU_SLOTS};
 
 /// `pcp->high`: frames one CPU may park. 65 slots x 128 frames is 32 MiB

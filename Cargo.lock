@@ -323,14 +323,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b588b76d00fde79687d7646a9b5bdf3cc0f655e0bbd080335a95d7e96f3587da"
 
 [[package]]
-name = "bitmap-allocator"
-version = "0.1.0"
-source = "git+https://github.com/rcore-os/bitmap-allocator?rev=88e871a5#88e871a54f28a3d6795478f237466b3332e2fb1d"
-dependencies = [
- "bit_field",
-]
-
-[[package]]
 name = "bitvec"
 version = "0.22.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -948,6 +940,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "frame-bitmap"
+version = "0.1.0"
+dependencies = [
+ "vstd",
+]
+
+[[package]]
 name = "funty"
 version = "1.2.0"
 source = "git+https://github.com/ferrilab/funty?rev=7ef0d89#7ef0d890fbcd8b3def1635ac1a877fc298488446"
@@ -1310,10 +1309,10 @@ dependencies = [
  "acpi",
  "async-std",
  "bitflags 1.3.2",
- "bitmap-allocator",
  "cfg-if 1.0.0",
  "cortex-a",
  "executor",
+ "frame-bitmap",
  "git-version",
  "lazy_static",
  "lock",
@@ -3093,13 +3092,13 @@ name = "zcore"
 version = "0.1.0"
 dependencies = [
  "async-std",
- "bitmap-allocator",
  "buddy_system_allocator",
  "cfg-if 1.0.0",
  "chrono",
  "customizable-buddy",
  "dtb-walker",
  "executor",
+ "frame-bitmap",
  "hunter",
  "kernel-hal",
  "linux-object",
@@ -3131,12 +3130,12 @@ dependencies = [
  "acpi",
  "async-std",
  "bitflags 1.3.2",
- "bitmap-allocator",
  "cfg-if 1.0.0",
  "cortex-a",
  "crc32fast",
  "d1-pac",
  "device_tree",
+ "frame-bitmap",
  "isomorphic_drivers",
  "lazy_static",
  "lock",

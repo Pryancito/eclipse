@@ -170,8 +170,10 @@ recorte de `MAX_RW_COUNT`, las pruebas correspondientes fallan. No está aquí
 mapeadas y permiten el acceso), que preguntan al espacio de direcciones.
 
 `kernel-hal/src/utils/frame_bitmap_kani.rs`, el bitmap del que zCore saca
-cada marco físico (`bitmap_allocator::BitAlloc16M`, la misma revisión que
-usa `kernel-hal` bajo `libos`). Cada prueba parte de **cualquier** estado
+cada marco físico (`frame_bitmap::BitAlloc16M`, el mismo crate que usa
+`kernel-hal` bajo `libos`). Verus lo demuestra para todo tamaño
+(`docs/README-verus.md`); estas pruebas comprueban otra vez el Rust que se
+compila, ya sin las pruebas de Verus. Cada prueba parte de **cualquier** estado
 (cualquier conjunto de bits libres) y lleva su propia lista de bits libres,
 escrita sin el asignador:
 

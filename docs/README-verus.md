@@ -7,9 +7,9 @@ con su especificación y sus pruebas al lado. Al compilar el núcleo, esas
 pruebas se borran: lo que queda es Rust normal y no cuesta nada en tiempo de
 ejecución.
 
-Son las fases 3 y 4 del plan de verificación formal del núcleo. Hay dos
-piezas en Verus: el recorrido de las tablas de páginas y la tabla de handles
-de cada proceso.
+Son las fases 3, 4 y 5 del plan de verificación formal del núcleo. Hay tres
+piezas en Verus: el recorrido de las tablas de páginas, la tabla de handles
+de cada proceso y el mapa de bits del asignador de marcos físicos.
 
 ## Qué está demostrado: el recorrido de las tablas de páginas
 
@@ -53,6 +53,34 @@ y las dos comprobaciones de permisos de las llamadas de handles:
 `transfer_rights` y `all_or_none` (`zircon-syscall/src/channel.rs`, en
 `travel` y `TakenHandles::finish`). Al leer, los handles entran con
 `add_all`, y si no se pueden entregar, salen con `take_all`.
+
+## Qué está demostrado: el asignador de marcos
+
+`verified/frame-bitmap` es el mapa de bits del que zCore saca cada marco
+físico en x86_64 (`zCore/src/memory_x86_64.rs`, `BitAlloc16M`: 64 GiB), el
+de `kernel-hal` en libos y el de los ids de `drivers` (`utils/id_allocator.rs`).
+Sustituye al crate `bitmap-allocator` con la misma forma (un árbol de nodos de
+16 hijos sobre hojas de 16 bits, cada nodo con un resumen de qué hijos tienen
+algo libre) y la misma interfaz `BitAlloc`.
+
+La hoja y el nodo genérico se demuestran una vez; el nodo, suponiendo solo el
+contrato de su hijo, así que vale para todos los tamaños (`BitAlloc256` …
+`BitAlloc256M`; `lemma_sizes` comprueba que caben). Para todo estado:
+
+| Función | Qué garantiza |
+| --- | --- |
+| `alloc` | Da el bit libre **más bajo** y solo cambia ese bit; si no da nada, no había ninguno libre y nada cambia |
+| `dealloc` | Libera exactamente ese bit; un bit fuera del mapa o ya libre se rechaza sin cambiar nada (y `BitAlloc::dealloc` entra en pánico, como antes) |
+| `next` | Es el bit libre más bajo a partir de `key`, o ninguno si no lo hay |
+| `test`, `is_empty` | Son exactamente «el bit está libre» y «no hay ninguno libre» |
+| `set_range` (`insert`, `remove`) | Exactamente los bits del rango pasan a libres o usados, y ningún otro cambia |
+| `find_contiguous`, `alloc_contiguous` | Dan el **primer** inicio múltiplo de `2^align_log2` con `size` bits libres seguidos dentro del mapa, y toman exactamente esos; si no dan nada, no existe tal tramo (o `size` es 0, o la alineación es mayor que el mapa) y nada cambia |
+
+Todas mantienen los resúmenes de cada nodo de acuerdo con lo que hay debajo,
+así que las garantías se encadenan. Lo único fuera de Verus es el valor
+inicial: `Shape::DEFAULT` es todo ceros, y `lemma_zeroed` demuestra que ese
+árbol es correcto y no tiene nada libre. Kani vuelve a comprobar las mismas
+operaciones sobre el Rust compilado (`kernel-hal/src/utils/frame_bitmap_kani.rs`).
 
 ## Qué se da por bueno, y quién lo comprueba
 
@@ -124,12 +152,14 @@ vargo build --release             # ~10 min: verifica su propia vstd
 # verification results:: 27 verified, 0 errors   (unos segundos)
 ~/verus/source/target-verus/release/verus --crate-type=lib verified/handle-table/src/lib.rs
 # verification results:: 33 verified, 0 errors   (unos segundos)
+~/verus/source/target-verus/release/verus --crate-type=lib verified/frame-bitmap/src/lib.rs
+# verification results:: 78 verified, 0 errors   (unos segundos)
 ```
 
 El trabajo `Formal proofs (Verus)` de `.github/workflows/test.yml` hace lo
 mismo en cada PR, con Verus en caché.
 
-## Al cambiar `verified/page-walk` o `verified/handle-table`
+## Al cambiar `verified/page-walk`, `verified/handle-table` o `verified/frame-bitmap`
 
 - El código fuera de `verus!` no se verifica: todo va dentro.
 - Una función nueva que use el trait sin demostrar nada no aporta: pon su
@@ -139,6 +169,6 @@ mismo en cada PR, con Verus en caché.
   comprueba en `kernel-hal/src/utils/page_walk_kani.rs`.
 - Los `use` que solo sirven a las pruebas van con `#[cfg(verus_keep_ghost)]`:
   fuera de Verus se borran junto con ellas.
-- Fuera de Verus, `page-walk` y `handle-table` son crates normales: `cargo
+- Fuera de Verus, `page-walk`, `handle-table` y `frame-bitmap` son crates normales: `cargo
   build` y `cargo test` del árbol las compilan con el nightly del núcleo, sin
   Verus instalado.

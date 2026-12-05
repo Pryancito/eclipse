@@ -1,4 +1,4 @@
-use bitmap_allocator::BitAlloc;
+use frame_bitmap::BitAlloc;
 
 use super::mem::FRAME_ALLOCATOR;
 use crate::kernel_handler::{DummyKernelHandler, KernelHandler};
