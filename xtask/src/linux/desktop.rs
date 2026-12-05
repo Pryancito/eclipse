@@ -2338,7 +2338,7 @@ fn write_labwc_rc(rootfs: &Path) {
        client. labwc built with Xwayland support exports DISPLAY to its own
        children by itself, so terminals launched from the session inherit it;
        nothing else pins it (see write_labwc_environment). -->
-  <core><gap>8</gap><xwaylandPersistence>yes</xwaylandPersistence></core>
+  <core><gap>@HUECO@</gap><xwaylandPersistence>yes</xwaylandPersistence></core>
   <theme>
     <!-- Switched in place by `eclipse-look` (Tecno-Dark / Eclipse-Dark /
          Breeze-Dark / Win11-Dark). Tecno-Dark is the shipped default. -->
@@ -2457,6 +2457,7 @@ fn write_labwc_rc(rootfs: &Path) {
 "#;
     let rc = std::str::from_utf8(rc)
         .unwrap()
+        .replace("@HUECO@", &rejilla::hueco().to_string())
         .replace("<!--REJILLA-->\n", &rejilla::regiones_xml())
         .replace("<!--REJILLA-TECLAS-->\n", &rejilla::teclas_xml());
     assert_xml_comments_parse(rc.as_bytes(), "labwc rc.xml");
