@@ -648,4 +648,175 @@ pub fn has_rights(have: u32, want: u32) -> (b: bool)
     have & want == want
 }
 
+/// `ZX_RIGHT_DUPLICATE`.
+pub const RIGHT_DUPLICATE: u32 = 1 << 0;
+
+/// `ZX_RIGHT_TRANSFER`.
+pub const RIGHT_TRANSFER: u32 = 1 << 1;
+
+/// `ZX_HANDLE_OP_MOVE`: the handle leaves the sender's table.
+pub const OP_MOVE: u32 = 0;
+
+/// `ZX_HANDLE_OP_DUP`: a duplicate travels, the sender keeps its handle.
+pub const OP_DUP: u32 = 1;
+
+/// Why a handle may not travel in a channel message.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refusal {
+    /// No `TRANSFER`, or a `DUP` without `DUPLICATE`.
+    AccessDenied,
+    /// The handle is the channel written, or either of its endpoints.
+    NotSupported,
+    /// The type the sender named is not the object's.
+    WrongType,
+    /// An unknown operation, or rights the handle does not hold.
+    InvalidArgs,
+}
+
+/// What a handle with rights `src` may travel as, checked in Zircon's
+/// order: the rights it arrives with, or why it may not go.
+pub open spec fn transfer_spec(
+    src: u32,
+    op: u32,
+    requested: u32,
+    names_endpoint: bool,
+    type_ok: bool,
+) -> Result<u32, Refusal> {
+    if !within(RIGHT_TRANSFER, src) {
+        Err(Refusal::AccessDenied)
+    } else if names_endpoint {
+        Err(Refusal::NotSupported)
+    } else if !type_ok {
+        Err(Refusal::WrongType)
+    } else if (op != OP_MOVE && op != OP_DUP) || (requested != SAME_RIGHTS && !within(requested, src)) {
+        Err(Refusal::InvalidArgs)
+    } else if op == OP_DUP && !within(RIGHT_DUPLICATE, src) {
+        Err(Refusal::AccessDenied)
+    } else if requested == SAME_RIGHTS {
+        Ok(src)
+    } else {
+        Ok(requested)
+    }
+}
+
+/// The rights a handle with `src` travels with in a channel message, or
+/// why it may not travel. `names_endpoint`: the handle is the channel being
+/// written or one of its two endpoints; `type_ok`: the sender named no type,
+/// or the object's.
+///
+/// A handle only travels with `TRANSFER`, never with more rights than it
+/// had, never as a duplicate without `DUPLICATE`, and never into its own
+/// channel.
+#[inline(always)]
+pub fn transfer_rights(
+    src: u32,
+    op: u32,
+    requested: u32,
+    names_endpoint: bool,
+    type_ok: bool,
+) -> (r: Result<u32, Refusal>)
+    ensures
+        r == transfer_spec(src, op, requested, names_endpoint, type_ok),
+        r is Ok ==> {
+            &&& within(r->Ok_0, src)
+            &&& within(RIGHT_TRANSFER, src)
+            &&& op == OP_MOVE || (op == OP_DUP && within(RIGHT_DUPLICATE, src))
+            &&& !names_endpoint
+            &&& type_ok
+        },
+{
+    proof {
+        lemma_and_comm(src, src);
+    }
+    if !has_rights(src, RIGHT_TRANSFER) {
+        Err(Refusal::AccessDenied)
+    } else if names_endpoint {
+        Err(Refusal::NotSupported)
+    } else if !type_ok {
+        Err(Refusal::WrongType)
+    } else if (op != OP_MOVE && op != OP_DUP) || (requested != SAME_RIGHTS && !has_rights(src, requested)) {
+        Err(Refusal::InvalidArgs)
+    } else if op == OP_DUP && !has_rights(src, RIGHT_DUPLICATE) {
+        Err(Refusal::AccessDenied)
+    } else if requested == SAME_RIGHTS {
+        Ok(src)
+    } else {
+        Ok(requested)
+    }
+}
+
+/// Every handle of a message, or none: the handles in order when every
+/// item is one, else the first error, with every handle dropped -- closed --
+/// on the way out.
+#[inline(always)]
+pub fn all_or_none<H, E>(items: Vec<Result<H, E>>) -> (r: Result<Vec<H>, E>)
+    ensures
+        match r {
+            Ok(hs) => {
+                &&& hs.len() == items.len()
+                &&& forall|i: int| #![trigger items[i]] 0 <= i < items.len() ==> items[i] == Ok::<H, E>(hs[i])
+            },
+            Err(e) => exists|i: int|
+                #![trigger items[i]]
+                0 <= i < items.len() && items[i] == Err::<H, E>(e) && forall|j: int|
+                    #![trigger items[j]]
+                    0 <= j < i ==> items[j] is Ok,
+        },
+{
+    let ghost all = items@;
+    let n = items.len();
+    let mut out: Vec<H> = Vec::with_capacity(n);
+    let mut it = items.into_iter();
+    loop
+        invariant
+            it.obeys_prophetic_iter_laws(),
+            all == items@,
+            n == all.len(),
+            out.len() <= n,
+            it.remaining() == all.subrange(out.len() as int, n as int),
+            forall|i: int| #![trigger all[i]] 0 <= i < out.len() ==> all[i] == Ok::<H, E>(out[i]),
+        ensures
+            out.len() == n,
+            forall|i: int| #![trigger all[i]] 0 <= i < out.len() ==> all[i] == Ok::<H, E>(out[i]),
+        decreases it.remaining().len(),
+    {
+        let ghost rem = it.remaining();
+        match it.next() {
+            None => {
+                assert(rem.len() == n - out.len());
+                break;
+            },
+            Some(Ok(h)) => {
+                let ghost i = out.len() as int;
+                out.push(h);
+                proof {
+                    assert forall|j: int| #![trigger all[j]] 0 <= j < out.len() implies all[j] == Ok::<H, E>(out[j]) by {
+                        if j < i {
+                        } else {
+                            assert(all[i] == rem[0]);
+                        }
+                    }
+                }
+            },
+            Some(Err(e)) => {
+                proof {
+                    let i = out.len() as int;
+                    assert(all[i] == rem[0]);
+                    assert forall|j: int| #![trigger items@[j]] 0 <= j < i implies items@[j] is Ok by {
+                        assert(all[j] == Ok::<H, E>(out[j]));
+                    }
+                    assert(items@[i] == Err::<H, E>(e));
+                }
+                return Err(e);
+            },
+        }
+    }
+    proof {
+        assert forall|i: int| #![trigger items@[i]] 0 <= i < items.len() implies items@[i] == Ok::<H, E>(out[i]) by {
+            assert(all[i] == Ok::<H, E>(out[i]));
+        }
+    }
+    Ok(out)
+}
+
 } // verus!
