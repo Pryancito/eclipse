@@ -1128,32 +1128,46 @@ strings! {
     panel_on_reboot => { es: "se verá al reiniciar", en: "takes effect after a restart" },
     /// `sin aplicar · antes: tecno`: what a held change replaces.
     panel_was => { es: "antes:", en: "was:" },
-    // The "Identidad" page (tools/lunarbar/src/identidad.rs).
-    panel_id_algo => { es: "Algoritmo", en: "Algorithm" },
-    panel_id_algo_help => {
-        es: "FIPS 204 · firmas de 4627 B",
-        en: "FIPS 204 · 4627 B signatures",
+    // The "Identidad" page (tools/lunarbar/src/identidad.rs, llaves.rs).
+    panel_id_identity => { es: "Identidad", en: "Identity" },
+    panel_id_identity_help => {
+        es: "huella SHA-384 de la raíz · fija al rotar",
+        en: "SHA-384 fingerprint of the root · fixed across renewals",
     },
-    panel_id_where => { es: "Guardadas en", en: "Kept in" },
-    panel_id_where_help => {
-        es: "llévatelas con EXPORTAR",
-        en: "take them along with EXPORT",
-    },
-    panel_id_fingerprint => { es: "Huella", en: "Fingerprint" },
-    panel_id_fp_help => { es: "compárala", en: "compare it" },
     panel_id_signature => { es: "Firma", en: "Signature" },
-    panel_id_keys => { es: "Claves", en: "Keys" },
+    panel_id_keys => { es: "LLAVES", en: "KEYS" },
+    panel_id_root => { es: "RAÍZ", en: "ROOT" },
+    panel_id_sign => { es: "FIRMA", en: "SIGNING" },
+    panel_id_enc => { es: "CIFRADO", en: "ENCRYPTION" },
+    panel_id_here => { es: "en este equipo", en: "on this machine" },
+    panel_id_away => { es: "apartada", en: "put away" },
+    panel_id_root_help => {
+        es: "la identidad · solo firma las otras dos",
+        en: "the identity · only signs the other two",
+    },
+    panel_id_sign_help => {
+        es: "responde a los retos del faro · caduca a los 90 días",
+        en: "answers the beacon's challenges · runs out after 90 days",
+    },
+    panel_id_enc_help => {
+        es: "para un chat o envío de ficheros · aún sin uso",
+        en: "for a chat or file transfer · not used yet",
+    },
+    /// `serie 3`: a key's serial number.
+    panel_id_serial => { es: "serie {}", en: "serial {}" },
+    /// `71 días` left before a key runs out.
+    panel_id_days => { es: "{} días", en: "{} days" },
+    panel_id_expired => { es: "caducada", en: "expired" },
+    panel_id_no_key => { es: "sin llave", en: "no key" },
+    panel_id_renew_soon => {
+        es: "caduca pronto: IMPORTAR la raíz y RENOVAR",
+        en: "runs out soon: IMPORT the root and RENEW",
+    },
     panel_id_export_caps => { es: "EXPORTAR", en: "EXPORT" },
     panel_id_import_caps => { es: "IMPORTAR", en: "IMPORT" },
-    panel_id_regen_caps => { es: "REGENERAR", en: "REGENERATE" },
-    panel_id_keys_help => {
-        es: "semilla de 32 B · código de 55 letras",
-        en: "32 B seed · 55-letter code",
-    },
-    panel_id_confirm => {
-        es: "pulsa REGENERAR otra vez: quien te conoce dejará de reconocerte · Esc cancela",
-        en: "press REGENERATE again: machines that know you will not recognise you · Esc cancels",
-    },
+    panel_id_away_caps => { es: "APARTAR", en: "PUT AWAY" },
+    panel_id_renew_caps => { es: "RENOVAR", en: "RENEW" },
+    panel_id_rotate_caps => { es: "ROTAR", en: "ROTATE" },
     panel_id_export_confirm => {
         es: "pulsa EXPORTAR otra vez: quien vea el código ES esta máquina · Esc cancela",
         en: "press EXPORT again: whoever sees the code IS this machine · Esc cancels",
@@ -1171,13 +1185,36 @@ strings! {
         en: "the code is not valid: check the letters",
     },
     panel_id_import_confirm => {
-        es: "Intro otra vez: tu clave actual se sustituye · Esc cancela",
-        en: "Enter again: your current key is replaced · Esc cancels",
+        es: "Intro otra vez: tu raíz actual se sustituye · Esc cancela",
+        en: "Enter again: your current root is replaced · Esc cancels",
     },
     /// `identidad importada · huella AFD7-7756-…`.
     panel_id_imported => { es: "identidad importada · huella {}", en: "identity imported · fingerprint {}" },
-    /// `clave nueva · huella AFD7-7756`.
-    panel_id_done => { es: "clave nueva · huella {}", en: "new key · fingerprint {}" },
+    panel_id_away_first => {
+        es: "antes EXPORTAR: apunta la copia de la raíz",
+        en: "EXPORT first: write the root's copy down",
+    },
+    panel_id_away_confirm => {
+        es: "pulsa APARTAR otra vez: la raíz se borra de este equipo · Esc cancela",
+        en: "press PUT AWAY again: the root is erased from this machine · Esc cancels",
+    },
+    panel_id_away_done => {
+        es: "raíz apartada: las otras llaves valen hasta que caduquen",
+        en: "root put away: the other keys hold until they run out",
+    },
+    panel_id_away_needs => {
+        es: "la raíz está apartada: impórtala para eso",
+        en: "the root is put away: import it for that",
+    },
+    /// `pulsa RENOVAR otra vez…`.
+    panel_id_renew_confirm => {
+        es: "pulsa {} otra vez: serie nueva, la anterior queda revocada · Esc cancela",
+        en: "press {} again: a new serial, the one before is revoked · Esc cancels",
+    },
+    /// `FIRMA · serie 4`, after a key is renewed.
+    panel_id_renewed => { es: "{} · serie {}", en: "{} · serial {}" },
+    /// `revocada (serie 1)`: a nearby machine that showed an old key.
+    panel_id_revoked => { es: "revocada ({})", en: "revoked ({})" },
     panel_id_visible => { es: "Visible en la red", en: "Visible on the network" },
     panel_id_visible_help => {
         es: "se anuncia por mDNS y lo prueba con su firma; el QR no lleva dirección",
@@ -1191,8 +1228,8 @@ strings! {
         en: "only in the network {}",
     },
     panel_id_cloned => {
-        es: "esta clave se hizo en otra máquina: regenérala",
-        en: "this key was made on another machine: regenerate it",
+        es: "esta raíz se hizo en otra máquina",
+        en: "this root was made on another machine",
     },
     panel_id_no_network => {
         es: "sin red: conéctate antes de hacerte visible",

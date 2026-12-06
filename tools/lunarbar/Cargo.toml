@@ -56,6 +56,7 @@ wayland-protocols = { version = "0.32", features = ["client", "staging", "unstab
 # system dependencies, so the binaries stay static; the seed comes from
 # /dev/urandom, read by hand, so no `getrandom` either.
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc"] }
+ml-kem = { version = "0.3.4", default-features = false }
 sha2 = { version = "0.10", default-features = false }
 qrcodegen = "1.8"
 

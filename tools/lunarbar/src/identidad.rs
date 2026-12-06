@@ -19,14 +19,17 @@
 //! - The **signature** is 48 bars, one per byte; bar `i` is
 //!   `4 + 4·round(h[i]/255·7)` px, so every height sits on the 4 px grid.
 //!
-//! The keys live in `~/.e-keys/` (mode 0700): `ml-dsa-87` holds only the
+//! This key is the **root** of the machine's keys ([`crate::llaves`]): it
+//! is what the machine is known by, and it only signs the other two. It
+//! lives in `~/.e-keys/` (mode 0700): `raiz.ml-dsa-87` holds only the
 //! 32-byte seed FIPS 204 derives the whole key from (mode 0600), and
-//! `ml-dsa-87.pub` the public key, written for other programs to read. The
-//! seed can be copied out as a 55-letter code ([`copia`]) and typed back
-//! after a reinstall ([`importa`]) to keep the same identity. Beside the
-//! seed the file keeps the network card it was made or imported on
-//! (`maquina`), so a disk copied to another machine says so instead of
-//! quietly giving both the same identity.
+//! `raiz.ml-dsa-87.pub` the public key, written for other programs to read
+//! and kept when the seed is put away. The seed can be copied out as a
+//! 55-letter code ([`copia`]) and typed back after a reinstall
+//! ([`importa`]) to keep the same identity. Beside the seed the file keeps
+//! the network card it was made or imported on (`maquina`), so a disk
+//! copied to another machine says so instead of quietly giving both the
+//! same identity.
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -39,8 +42,12 @@ use sha2::{Digest, Sha384};
 
 /// The keys' folder, in the home folder.
 pub const CARPETA: &str = ".e-keys";
-/// The algorithm, and the name of its files there.
+/// The algorithm, as the public key's line names it.
 pub const ALGORITMO: &str = "ml-dsa-87";
+/// The root key's file there.
+pub const RAIZ: &str = "raiz.ml-dsa-87";
+/// Where the key was before it was the root of three.
+pub const VIEJA: &str = "ml-dsa-87";
 /// Bytes of a public key and of a signature (FIPS 204, ML-DSA-87).
 pub const PUBLICA: usize = 2592;
 pub const FIRMA: usize = 4627;
@@ -63,9 +70,21 @@ pub fn carpeta() -> PathBuf {
     Path::new(&home).join(CARPETA)
 }
 
-/// Where the seed lives: `~/.e-keys/ml-dsa-87`.
+/// Where the root's seed lives: `~/.e-keys/raiz.ml-dsa-87`.
 pub fn fichero() -> PathBuf {
-    carpeta().join(ALGORITMO)
+    carpeta().join(RAIZ)
+}
+
+/// `path` with `sufijo` after its name: `raiz.ml-dsa-87` → `raiz.ml-dsa-87.pub`.
+pub fn con_sufijo(path: &Path, sufijo: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(sufijo);
+    PathBuf::from(s)
+}
+
+/// Where the public key beside the seed in `path` is.
+pub fn fichero_pub(path: &Path) -> PathBuf {
+    con_sufijo(path, ".pub")
 }
 
 /// SHA-384 of a public key: what a machine is known by.
@@ -241,6 +260,28 @@ pub fn base64(bytes: &[u8]) -> String {
     out
 }
 
+/// The bytes of a base64 text with padding; `None` when it is not one.
+pub fn de_base64(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim().as_bytes();
+    if !s.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::new();
+    for c in s.chunks(4) {
+        let relleno = c.iter().rev().take_while(|&&b| b == b'=').count();
+        if relleno > 2 || c[..4 - relleno].contains(&b'=') {
+            return None;
+        }
+        let mut n = 0u32;
+        for &b in c {
+            let v = if b == b'=' { 0 } else { B64.iter().position(|&x| x == b)? as u32 };
+            n = n << 6 | v;
+        }
+        out.extend_from_slice(&n.to_be_bytes()[1..4 - relleno]);
+    }
+    Some(out)
+}
+
 /// `bytes` in upper hex, four digits to a group.
 fn hex_en_grupos(bytes: &[u8]) -> String {
     bytes
@@ -275,22 +316,46 @@ pub fn de_copia(s: &str) -> Option<[u8; 32]> {
 /// The seed in `path`, `None` when there is none yet: what the beacon
 /// signs with. Nothing else reads it.
 pub fn semilla(path: &Path) -> io::Result<Option<[u8; 32]>> {
+    semilla_de(path)
+}
+
+/// The seed of `N` bytes in the file `path` (a `semilla = BASE32` line),
+/// `None` when there is no file.
+pub fn semilla_de<const N: usize>(path: &Path) -> io::Result<Option<[u8; N]>> {
     match std::fs::read_to_string(path) {
-        Ok(t) => semilla_de(&t)
+        Ok(t) => t
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .find(|(k, _)| k.trim() == "semilla")
+            .and_then(|(_, v)| de_base32(v.trim()))
+            .and_then(|b| b.try_into().ok())
             .map(Some)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "semilla no válida")),
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("{}: semilla no válida", path.display()))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
 }
 
-fn semilla_de(texto: &str) -> Option<[u8; 32]> {
-    texto
-        .lines()
-        .filter_map(|l| l.split_once('='))
-        .find(|(k, _)| k.trim() == "semilla")
-        .and_then(|(_, v)| de_base32(v.trim()))
-        .and_then(|b| b.try_into().ok())
+/// The root's public key: from its seed, or from the `.pub` beside it when
+/// the seed was put away. `None` when there is neither.
+pub fn publica(path: &Path) -> io::Result<Option<Identidad>> {
+    if let Some(s) = semilla(path)? {
+        return Ok(Some(Identidad::de_semilla(&s)));
+    }
+    match std::fs::read_to_string(fichero_pub(path)) {
+        Ok(t) => {
+            let mut w = t.split_whitespace();
+            let id = (w.next() == Some(ALGORITMO))
+                .then(|| w.next())
+                .flatten()
+                .and_then(de_base64)
+                .and_then(|b| Identidad::de_bytes(&b));
+            id.map(Some)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "clave pública no válida"))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// The identity in `path`, `None` when there is no file yet.
@@ -319,40 +384,44 @@ pub fn importa(path: &Path, codigo: &str) -> io::Result<Identidad> {
     Ok(Identidad::de_semilla(&semilla))
 }
 
-/// Writes `semilla` to `path` (mode 0600, in a folder of mode 0700,
-/// through a file beside it renamed over, so a machine never ends up with
-/// half a key), and the public key beside it as `path.pub`.
+/// Writes `semilla` to `path` ([`escribe_privado`]), and the public key
+/// beside it as `path.pub`.
 fn escribe(path: &Path, semilla: &[u8; 32], maquina: Option<&str>) -> io::Result<()> {
+    let mut texto = format!(
+        "# Eclipse OS: la llave raíz ML-DSA-87 de esta máquina (FIPS 204). No\n\
+         # la compartas: quien tenga esta semilla puede hacerse pasar por ella.\n\
+         # El panel de control (Identidad) la crea, la copia, la importa y la\n\
+         # aparta.\n\
+         semilla = {}\n",
+        base32(semilla)
+    );
+    if let Some(m) = maquina {
+        texto += &format!("maquina = {m}\n");
+    }
+    escribe_privado(path, &texto)?;
+    let id = Identidad::de_semilla(semilla);
+    let publica = format!("{ALGORITMO} {} {}\n", base64(&id.publica[..]), nombre());
+    escribe_privado(&fichero_pub(path), &publica)
+}
+
+/// Writes `texto` to `path`, mode 0600, in a folder of mode 0700, through
+/// a file beside it renamed over: a machine never ends up with half a key.
+pub fn escribe_privado(path: &Path, texto: &str) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
-    let tmp = path.with_extension(format!("nueva.{}", std::process::id()));
+    let tmp = con_sufijo(path, &format!(".nueva.{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&tmp)?;
-    write!(
-        f,
-        "# Eclipse OS: la clave ML-DSA-87 de esta máquina (FIPS 204). No la\n\
-         # compartas: quien tenga esta semilla puede hacerse pasar por ella.\n\
-         # El panel de control (Identidad) la crea, la copia y la importa.\n\
-         semilla = {}\n",
-        base32(semilla)
-    )?;
-    if let Some(m) = maquina {
-        writeln!(f, "maquina = {m}")?;
-    }
+    f.write_all(texto.as_bytes())?;
     f.sync_all()?;
     f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    std::fs::rename(&tmp, path)?;
-    let id = Identidad::de_semilla(semilla);
-    let publica = format!("{ALGORITMO} {} {}\n", base64(&id.publica[..]), nombre());
-    let tmp = path.with_extension(format!("pub.nueva.{}", std::process::id()));
-    std::fs::write(&tmp, publica)?;
-    std::fs::rename(&tmp, path.with_extension("pub"))
+    std::fs::rename(&tmp, path)
 }
 
 /// The identity in `path`, made the first time it is asked for.
@@ -369,7 +438,7 @@ pub fn maquina() -> Option<String> {
     maquina_en(Path::new("/sys/class/net"))
 }
 
-fn maquina_en(dir: &Path) -> Option<String> {
+pub(crate) fn maquina_en(dir: &Path) -> Option<String> {
     let mut cards: Vec<_> = std::fs::read_dir(dir)
         .ok()?
         .flatten()

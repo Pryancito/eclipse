@@ -1,9 +1,10 @@
 //! The "Identidad" page: a group whose block is of type `identidad` draws
-//! this machine's QR, algorithm, fingerprint and signature bars, whether it
-//! announces itself on the network, the buttons that copy, bring back and
-//! remake its key, and the Eclipse machines the beacon has proven there,
-//! instead of rows of settings. What is drawn comes from
-//! `lunarbar::identidad` and `lunarbar::faro`; the sizes are computed here
+//! this machine's QR, fingerprint and signature bars, whether it announces
+//! itself on the network, its three keys with the buttons that copy,
+//! bring back and put away the root and renew the other two, and the
+//! Eclipse machines the beacon has proven there, instead of rows of
+//! settings. What is drawn comes from `lunarbar::identidad`,
+//! `lunarbar::llaves` and `lunarbar::faro`; the sizes are computed here
 //! from the room the page has, like the rest of the panel.
 //!
 //! The QR is a plate of light modules with the dark ones drawn as cells:
@@ -15,6 +16,7 @@
 use super::*;
 use lunarbar::faro::{self, Visto};
 use lunarbar::identidad::{self, Huella, Identidad};
+use lunarbar::llaves::{self, Aval, Llavero, Uso};
 use std::path::PathBuf;
 
 /// The quiet zone round the QR, in modules (ISO/IEC 18004).
@@ -37,8 +39,15 @@ const ORO_MINI: usize = 4;
 /// Room between the QR and the column beside it.
 const SEPARA: i32 = 40;
 const FILA: i32 = 28;
+/// A key's row: its line, and the line under it.
+const LLAVE_H: i32 = 2 * GLYPH_H + 12;
+/// How long the bar of a key's days left is, and how tall.
+const VIDA_W: i32 = 88;
+const VIDA_H: i32 = 4;
 /// A nearby machine's row.
 const CERCA_ROW_H: i32 = 24;
+/// A section's title: the keys', the nearby machines'.
+const TITULO_H: i32 = 24;
 /// The buttons' gap.
 const BOTON_HUECO: i32 = 8;
 /// The longest copy code typed: 55 letters and some to spare.
@@ -61,49 +70,91 @@ impl Default for Rutas {
     }
 }
 
-/// What a second press confirms.
+/// The page's buttons, in focus order, and what a second press confirms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Pide {
     Exportar,
     Importar,
-    Regenerar,
+    Apartar,
+    Renovar,
+    Rotar,
+}
+
+const PIDES: [Pide; 5] = [Pide::Exportar, Pide::Importar, Pide::Apartar, Pide::Renovar, Pide::Rotar];
+
+impl Pide {
+    fn etiqueta(self) -> Key {
+        match self {
+            Pide::Exportar => Key::panel_id_export_caps,
+            Pide::Importar => Key::panel_id_import_caps,
+            Pide::Apartar => Key::panel_id_away_caps,
+            Pide::Renovar => Key::panel_id_renew_caps,
+            Pide::Rotar => Key::panel_id_rotate_caps,
+        }
+    }
+
+    /// The key a button renews.
+    fn uso(self) -> Option<Uso> {
+        match self {
+            Pide::Renovar => Some(Uso::Firma),
+            Pide::Rotar => Some(Uso::Cifrado),
+            _ => None,
+        }
+    }
+
+    /// Its key's row: 0 the root, 1 signing, 2 encryption.
+    fn fila(self) -> usize {
+        match self {
+            Pide::Renovar => 1,
+            Pide::Rotar => 2,
+            _ => 0,
+        }
+    }
 }
 
 /// The page's state.
 #[derive(Default)]
 pub(super) struct Ident {
-    /// The identity, or why it could not be read or made. `None` until the
+    /// The keys, or why they could not be read or made. `None` until the
     /// page is first shown.
-    pub id: Option<Result<Identidad, String>>,
+    pub llavero: Option<Result<Llavero, String>>,
     pub nombre: String,
     /// A button pressed once: the next press does it.
     pub confirma: Option<Pide>,
-    /// The copy of the seed, while it is shown.
+    /// The copy of the root's seed, while it is shown.
     pub copia: Option<String>,
+    /// The copy was shown on this visit: the root may be put away.
+    pub exportada: bool,
     /// A copy being typed in, while IMPORTAR waits for it.
     pub tecleo: Option<String>,
     /// This machine announces itself, and in which network.
     pub visible: bool,
     pub red: Option<faro::Red>,
-    /// The key was made on another machine (a copied disk).
+    /// The root was made on another machine (a copied disk).
     pub otra: bool,
     /// The machines the beacon proved, and which of them are known.
     pub cerca: Vec<Visto>,
     pub conocidas: Vec<(Huella, String)>,
-    /// 0 the switch, 1 EXPORTAR, 2 IMPORTAR, 3 REGENERAR, 4.. the nearby
-    /// machines.
+    /// 0 the switch, 1..=5 the buttons ([`PIDES`]), [`PRIMERA`].. the
+    /// nearby machines.
     pub foco: usize,
     /// The first nearby machine in view.
     pub top: usize,
     pub rutas: Rutas,
+    /// What the dates are measured against: the clock, or a test's.
+    pub hoy: Option<u64>,
 }
 
 /// The focus of the first nearby machine.
-pub(super) const PRIMERA: usize = 4;
+pub(super) const PRIMERA: usize = 1 + PIDES.len();
 
 impl Ident {
     fn conocida(&self, v: &Visto) -> bool {
         self.conocidas.iter().any(|(h, _)| *h == v.huella)
+    }
+
+    fn ahora(&self) -> u64 {
+        self.hoy.unwrap_or_else(faro::ahora)
     }
 
     /// Reads what the beacon and the files say now.
@@ -122,6 +173,10 @@ impl Ident {
         self.copia = None;
         self.tecleo = None;
     }
+
+    fn llaves(&self) -> Option<&Llavero> {
+        self.llavero.as_ref().and_then(|l| l.as_ref().ok())
+    }
 }
 
 /// Where the page's parts are.
@@ -134,17 +189,21 @@ pub(super) struct IL {
     pub val: i32,
     /// The rows of the column, top to bottom.
     pub y_nombre: i32,
-    pub y_algo: i32,
-    pub y_donde: i32,
     pub y_huella: i32,
     pub y_firma: i32,
     /// The signature's bar pitch and gap: full or half size.
     pub barra: (i32, i32),
     pub interruptor: Rect,
-    /// EXPORTAR, IMPORTAR, REGENERAR, and whether their label is beside
-    /// them.
-    pub botones: [Rect; 3],
-    pub con_etiqueta: bool,
+    /// The keys: their title, the top of each row, and where in a row the
+    /// algorithm, fingerprint and state start.
+    pub y_llaves: i32,
+    pub llaves: [i32; 3],
+    pub c_algo: i32,
+    pub c_huella: i32,
+    pub c_estado: i32,
+    pub con_algo: bool,
+    /// The buttons, in [`PIDES`] order, each on its key's row.
+    pub botones: [Rect; 5],
     /// The nearby machines' title and rows.
     pub y_cerca: i32,
     pub filas: Vec<Rect>,
@@ -164,11 +223,7 @@ pub(super) fn layout_ident(l: &Layout, p: &Panel, n: i32) -> IL {
     }
 }
 
-const BOTONES: [Key; 3] = [
-    Key::panel_id_export_caps,
-    Key::panel_id_import_caps,
-    Key::panel_id_regen_caps,
-];
+const NOMBRES: [Key; 3] = [Key::panel_id_root, Key::panel_id_sign, Key::panel_id_enc];
 
 fn layout_con(l: &Layout, p: &Panel, n: i32, ayudas: bool) -> IL {
     let (bx, by, bw, bh) = l.body;
@@ -176,27 +231,23 @@ fn layout_con(l: &Layout, p: &Panel, n: i32, ayudas: bool) -> IL {
     let rw = bw - 2 * PAD - 8;
     let right = bx + bw - PAD;
     let top = by + PAD / 2 + NAV_ROW_H + 8;
-    // The QR takes at most half the height under the title, so the nearby
-    // machines keep the rest, and two fifths of the width, so the column
-    // beside it keeps its room.
-    let lado = ((bh - (top - by)) / 2).min(rw * 2 / 5);
+    let lang = p.lang;
+    // A row with a help line under it is taller when the help is drawn.
+    let ayuda = if ayudas { GLYPH_H + 6 } else { 0 };
+    let alto = identidad::alto_barra(255);
+    // The column beside the QR, top to bottom: name, fingerprint, bars,
+    // switch. The QR is as tall as it, within half the height under the
+    // title and two fifths of the width.
+    let alto_col = FILA + FILA + ayuda + alto + PAD + SWITCH_H + ayuda;
+    let lado = alto_col.min((bh - (top - by)) / 2).min(rw * 2 / 5);
     let paso = (lado / (n + 2 * MARGEN_QR).max(1)).clamp(PASO_MIN, PASO_MAX);
     let w = (n + 2 * MARGEN_QR) * paso;
     let col = up4(rx + w + SEPARA);
-    let lang = p.lang;
-    let lw = [
-        Key::file_col_name,
-        Key::panel_id_algo,
-        Key::panel_id_where,
-        Key::panel_id_fingerprint,
-        Key::panel_id_signature,
-        Key::panel_id_visible,
-        Key::panel_id_keys,
-    ]
-    .iter()
-    .map(|k| Canvas::text_width(lang.s(*k)))
-    .max()
-    .unwrap_or(0);
+    let lw = [Key::file_col_name, Key::panel_id_identity, Key::panel_id_signature, Key::panel_id_visible]
+        .iter()
+        .map(|k| Canvas::text_width(lang.s(*k)))
+        .max()
+        .unwrap_or(0);
     let val = up4(col + lw + PAD);
     let room = right - val;
     // The widest bars that fit: 6 px cells, 4 px ones, or half size.
@@ -204,39 +255,52 @@ fn layout_con(l: &Layout, p: &Panel, n: i32, ayudas: bool) -> IL {
         .into_iter()
         .find(|(paso, _)| identidad::BARRAS as i32 * paso <= room)
         .unwrap_or((MINI_PASO, MINI_HUECO));
-    // A row with a help line under it is taller when the help is drawn.
-    let ayuda = if ayudas { GLYPH_H + 6 } else { 0 };
 
     let y_nombre = top + 4;
-    let y_algo = y_nombre + FILA;
-    let y_donde = y_algo + FILA + ayuda;
-    let y_huella = y_donde + FILA;
-    let y_firma = y_huella + FILA;
-    let alto = identidad::alto_barra(255);
-    let y_interruptor = y_firma + alto + PAD + if ayudas { 8 } else { 4 };
+    let y_huella = y_nombre + FILA;
+    let y_firma = y_huella + FILA + ayuda;
+    let y_interruptor = y_firma + alto + PAD;
     let interruptor = (val, y_interruptor, SWITCH_W, SWITCH_H);
-    let yb = y_interruptor + if ayudas { 2 * FILA } else { FILA + 4 };
-    let anchos = BOTONES.map(|k| up4(Canvas::text_width(lang.s(k)) + 2 * PAD));
-    let total: i32 = anchos.iter().sum::<i32>() + 2 * BOTON_HUECO;
-    // The buttons beside their label when they fit there, from the label's
-    // column, without it, when they do not.
-    let con_etiqueta = val + total <= right;
-    let mut x = if con_etiqueta { val } else { col };
-    let botones = anchos.map(|w| {
-        let r = (x, yb, w, CTRL_H);
-        x += w + BOTON_HUECO;
-        r
-    });
 
+    // The keys under both, across the whole width.
     let bajo_qr = top + w + 12 + GLYPH_H;
-    // The line under the buttons is kept even without help: it is where
-    // a copy is shown and typed.
-    let y_cerca = up4(bajo_qr.max(yb + CTRL_H + 8 + GLYPH_H) + PAD);
-    let y0 = y_cerca + NAV_ROW_H;
-    let caben = ((by + bh - PAD / 2 - y0) / CERCA_ROW_H).max(0) as usize;
+    let y_llaves = up4(bajo_qr.max(y_interruptor + SWITCH_H + ayuda) + 4);
+    let y0 = y_llaves + TITULO_H;
+    let llaves = [0, 1, 2].map(|k| y0 + k * LLAVE_H);
+    // Name (indented under the root), algorithm, fingerprint, state.
+    let nw = NOMBRES.iter().map(|k| Canvas::text_width(lang.s(*k))).max().unwrap_or(0);
+    let c_algo = up4(rx + 2 * GLYPH_W + nw + PAD);
+    // Each row's buttons from the right edge, on its first line.
+    let mut botones = [(0, 0, 0, 0); 5];
+    let mut x = [right; 3];
+    for (i, pide) in PIDES.iter().enumerate().rev() {
+        let bw = up4(Canvas::text_width(lang.s(pide.etiqueta())) + PAD);
+        let f = pide.fila();
+        x[f] -= bw;
+        botones[i] = (x[f], llaves[f] - (CTRL_H - GLYPH_H) / 2, bw, CTRL_H);
+        x[f] -= BOTON_HUECO;
+    }
+    // The algorithm's column while the root's state keeps room beside its
+    // buttons; without it when not.
+    let estado_min = Canvas::text_width(lang.s(Key::panel_id_here));
+    let con_algo = up4(c_algo + Canvas::text_width("ML-KEM-1024") + PAD)
+        + up4(Canvas::text_width("AFD7-7756") + PAD)
+        + estado_min
+        + PAD
+        <= botones[0].0;
+    let c_huella = if con_algo {
+        up4(c_algo + Canvas::text_width("ML-KEM-1024") + PAD)
+    } else {
+        c_algo
+    };
+    let c_estado = up4(c_huella + Canvas::text_width("AFD7-7756") + PAD);
+
+    let y_cerca = up4(y0 + 3 * LLAVE_H);
+    let y1 = y_cerca + TITULO_H;
+    let caben = ((by + bh - PAD / 2 - y1) / CERCA_ROW_H).max(0) as usize;
     let y_cerca = if caben > 0 { y_cerca } else { by + bh };
     let filas = (0..caben.min(p.ident.cerca.len().saturating_sub(p.ident.top)))
-        .map(|k| (rx, y0 + k as i32 * CERCA_ROW_H, right - rx, CERCA_ROW_H))
+        .map(|k| (rx, y1 + k as i32 * CERCA_ROW_H, right - rx, CERCA_ROW_H))
         .collect();
     IL {
         placa: (rx, top, w, w),
@@ -244,14 +308,17 @@ fn layout_con(l: &Layout, p: &Panel, n: i32, ayudas: bool) -> IL {
         col,
         val,
         y_nombre,
-        y_algo,
-        y_donde,
         y_huella,
         y_firma,
         barra,
         interruptor,
+        y_llaves,
+        llaves,
+        c_algo,
+        c_huella,
+        c_estado,
+        con_algo,
         botones,
-        con_etiqueta,
         y_cerca,
         filas,
         caben,
@@ -270,81 +337,77 @@ impl Panel {
             .find(|&i| self.cat.claves[i].tipo == Tipo::Identidad)
     }
 
-    /// Where the seed is: the block's `fichero` when it has one (a test's),
-    /// `~/.e-keys/ml-dsa-87` when not.
-    fn fichero_ident(&self, i: usize) -> std::path::PathBuf {
-        self.cat.claves[i]
-            .fichero
-            .clone()
-            .unwrap_or_else(identidad::fichero)
+    /// Where the keys are: the block's `fichero` when it has one (a
+    /// test's), `~/.e-keys` when not.
+    fn carpeta_ident(&self) -> Option<PathBuf> {
+        let i = self.pagina_ident()?;
+        Some(self.cat.claves[i].fichero.clone().unwrap_or_else(identidad::carpeta))
     }
 
-    /// Reads the identity once the page is shown, making it the first time,
-    /// and what the beacon proved every time.
+    /// Reads the keys once the page is shown, making and renewing them as
+    /// they need, and what the beacon proved every time.
     pub(super) fn carga_ident(&mut self) {
-        let Some(i) = self.pagina_ident() else { return };
+        let Some(dir) = self.carpeta_ident() else { return };
         self.ident.refresca();
-        if self.ident.id.is_some() {
+        if self.ident.llavero.is_some() {
             return;
         }
-        let f = self.fichero_ident(i);
-        self.ident.id =
-            Some(identidad::carga_o_crea(&f).map_err(|e| format!("{}: {e}", f.display())));
-        self.ident.otra = identidad::de_otra_maquina(&f);
+        self.relee_llaves(&dir);
         self.ident.nombre = identidad::nombre();
     }
 
+    /// Prepares and reads the keys in `dir` again.
+    fn relee_llaves(&mut self, dir: &std::path::Path) {
+        let ll = llaves::prepara(dir, self.ident.ahora()).map_err(|e| format!("{}: {e}", dir.display()));
+        self.ident.llavero = Some(ll);
+        self.ident.otra = identidad::de_otra_maquina(&dir.join(identidad::RAIZ));
+    }
+
     /// Whether this is the second press of `b`; the first one asks.
-    fn segunda(&mut self, b: Pide, pregunta: Key) -> bool {
+    fn segunda(&mut self, b: Pide, pregunta: &str) -> bool {
         if self.ident.confirma == Some(b) {
             self.ident.confirma = None;
             return true;
         }
         self.ident.suelta();
         self.ident.confirma = Some(b);
-        self.status = self.lang.s(pregunta).into();
+        self.status = pregunta.into();
         self.tono = Tono::Mal;
         false
     }
 
-    fn ya_tiene(&mut self, id: Identidad, k: Key) {
-        self.status = self.lang.s(k).replace("{}", &id.huella().larga());
-        self.tono = Tono::Bien;
-        self.ident.id = Some(Ok(id));
-        self.ident.otra = false;
+    fn di(&mut self, texto: String, tono: Tono) {
+        self.status = texto;
+        self.tono = tono;
     }
 
     fn falla(&mut self, f: &std::path::Path, e: std::io::Error) {
-        self.status = format!("{}: {e}", f.display());
-        self.tono = Tono::Mal;
+        self.di(format!("{}: {e}", f.display()), Tono::Mal);
     }
 
-    /// REGENERAR: the first press asks, the second makes the new key.
-    pub(super) fn regenera(&mut self) {
-        let Some(i) = self.pagina_ident() else { return };
-        if !self.segunda(Pide::Regenerar, Key::panel_id_confirm) {
-            return;
+    /// Whether the root is here; says so when it is not.
+    fn con_raiz(&mut self) -> bool {
+        let aqui = self.ident.llaves().is_some_and(|l| l.raiz_aqui);
+        if !aqui {
+            self.ident.suelta();
+            self.di(self.lang.s(Key::panel_id_away_needs).into(), Tono::Mal);
         }
-        let f = self.fichero_ident(i);
-        match identidad::crea(&f) {
-            Ok(id) => self.ya_tiene(id, Key::panel_id_done),
-            Err(e) => self.falla(&f, e),
-        }
+        aqui
     }
 
     /// EXPORTAR: the first press warns, the second shows the copy of the
-    /// seed until Esc or the focus moves.
+    /// root's seed until Esc or the focus moves.
     pub(super) fn exporta(&mut self) {
-        let Some(i) = self.pagina_ident() else { return };
-        if !self.segunda(Pide::Exportar, Key::panel_id_export_confirm) {
+        let Some(dir) = self.carpeta_ident() else { return };
+        if !self.con_raiz() || !self.segunda(Pide::Exportar, self.lang.s(Key::panel_id_export_confirm)) {
             return;
         }
-        let f = self.fichero_ident(i);
+        let f = dir.join(identidad::RAIZ);
         match identidad::semilla(&f) {
             Ok(Some(s)) => {
                 self.ident.copia = Some(identidad::copia(&s));
-                self.status = self.lang.s(Key::panel_id_export_shown).into();
-                self.tono = Tono::Mal;
+                self.ident.exportada = true;
+                self.di(self.lang.s(Key::panel_id_export_shown).into(), Tono::Mal);
             }
             Ok(None) => self.falla(&f, std::io::ErrorKind::NotFound.into()),
             Err(e) => self.falla(&f, e),
@@ -355,32 +418,79 @@ impl Panel {
     pub(super) fn abre_importa(&mut self) {
         self.ident.suelta();
         self.ident.tecleo = Some(String::new());
-        self.status = self.lang.s(Key::panel_id_import_type).into();
-        self.tono = Tono::Plano;
+        self.di(self.lang.s(Key::panel_id_import_type).into(), Tono::Plano);
     }
 
     /// Enter on the copy typed: a bad one says so, a good one asks once,
-    /// then replaces the key with it.
+    /// then makes it the root, with keys of its own.
     pub(super) fn importa(&mut self) {
-        let Some(i) = self.pagina_ident() else { return };
+        let Some(dir) = self.carpeta_ident() else { return };
         let Some(t) = self.ident.tecleo.clone() else { return };
         if identidad::de_copia(&t).is_none() {
             self.ident.confirma = None;
-            self.status = self.lang.s(Key::panel_id_import_bad).into();
-            self.tono = Tono::Mal;
+            self.di(self.lang.s(Key::panel_id_import_bad).into(), Tono::Mal);
             return;
         }
         if self.ident.confirma != Some(Pide::Importar) {
             self.ident.confirma = Some(Pide::Importar);
-            self.status = self.lang.s(Key::panel_id_import_confirm).into();
-            self.tono = Tono::Mal;
+            self.di(self.lang.s(Key::panel_id_import_confirm).into(), Tono::Mal);
             return;
         }
         self.ident.suelta();
-        let f = self.fichero_ident(i);
+        let f = dir.join(identidad::RAIZ);
         match identidad::importa(&f, &t) {
-            Ok(id) => self.ya_tiene(id, Key::panel_id_imported),
+            Ok(id) => {
+                self.relee_llaves(&dir);
+                let t = self.lang.s(Key::panel_id_imported).replace("{}", &id.huella().larga());
+                self.di(t, Tono::Bien);
+            }
             Err(e) => self.falla(&f, e),
+        }
+    }
+
+    /// APARTAR: only once the copy was shown; the first press warns, the
+    /// second takes the root's seed off this machine.
+    pub(super) fn aparta(&mut self) {
+        let Some(dir) = self.carpeta_ident() else { return };
+        if !self.con_raiz() {
+            return;
+        }
+        if !self.ident.exportada {
+            self.ident.suelta();
+            self.di(self.lang.s(Key::panel_id_away_first).into(), Tono::Mal);
+            return;
+        }
+        if !self.segunda(Pide::Apartar, self.lang.s(Key::panel_id_away_confirm)) {
+            return;
+        }
+        match llaves::aparta(&dir) {
+            Ok(()) => {
+                self.relee_llaves(&dir);
+                self.di(self.lang.s(Key::panel_id_away_done).into(), Tono::Bien);
+            }
+            Err(e) => self.falla(&dir, e),
+        }
+    }
+
+    /// RENOVAR or ROTAR: the first press says what happens, the second
+    /// makes the key's next serial.
+    pub(super) fn renueva(&mut self, b: Pide) {
+        let (Some(dir), Some(uso)) = (self.carpeta_ident(), b.uso()) else { return };
+        if !self.con_raiz() {
+            return;
+        }
+        let pregunta = self.lang.s(Key::panel_id_renew_confirm).replace("{}", self.lang.s(b.etiqueta()));
+        if !self.segunda(b, &pregunta) {
+            return;
+        }
+        match llaves::renueva(&dir, uso, self.ident.ahora()) {
+            Ok(a) => {
+                self.relee_llaves(&dir);
+                let nombre = self.lang.s(NOMBRES[b.fila()]);
+                let t = self.lang.s(Key::panel_id_renewed).replacen("{}", nombre, 1).replacen("{}", &a.serie.to_string(), 1);
+                self.di(t, Tono::Bien);
+            }
+            Err(e) => self.falla(&dir, e),
         }
     }
 
@@ -390,8 +500,7 @@ impl Panel {
         // Visible in the network it is turned on in, and nowhere else.
         let red = faro::redes().first().copied();
         if si && red.is_none() {
-            self.status = self.lang.s(Key::panel_id_no_network).into();
-            self.tono = Tono::Mal;
+            self.di(self.lang.s(Key::panel_id_no_network).into(), Tono::Mal);
             return;
         }
         match faro::pon_visible(&self.ident.rutas.conf, si, red) {
@@ -403,12 +512,11 @@ impl Panel {
                 } else {
                     Key::panel_id_now_hidden
                 };
-                self.status = self.lang.s(k).into();
-                self.tono = Tono::Bien;
+                self.di(self.lang.s(k).into(), Tono::Bien);
             }
             Err(e) => {
-                self.status = format!("{}: {e}", self.ident.rutas.conf.display());
-                self.tono = Tono::Mal;
+                let t = format!("{}: {e}", self.ident.rutas.conf.display());
+                self.di(t, Tono::Mal);
             }
         }
     }
@@ -423,13 +531,12 @@ impl Panel {
                 } else {
                     Key::panel_id_unmarked
                 };
-                self.status = self.lang.s(key).replace("{}", &v.nombre);
-                self.tono = Tono::Bien;
+                self.di(self.lang.s(key).replace("{}", &v.nombre), Tono::Bien);
                 self.ident.conocidas = faro::conocidas(&self.ident.rutas.conocidas);
             }
             Err(e) => {
-                self.status = format!("{}: {e}", self.ident.rutas.conocidas.display());
-                self.tono = Tono::Mal;
+                let t = format!("{}: {e}", self.ident.rutas.conocidas.display());
+                self.di(t, Tono::Mal);
             }
         }
     }
@@ -438,10 +545,13 @@ impl Panel {
     fn ident_accion(&mut self) {
         match self.ident.foco {
             0 => self.alterna_visible(),
-            1 => self.exporta(),
-            2 if self.ident.tecleo.is_some() => self.importa(),
-            2 => self.abre_importa(),
-            3 => self.regenera(),
+            k if k < PRIMERA => match PIDES[k - 1] {
+                Pide::Exportar => self.exporta(),
+                Pide::Importar if self.ident.tecleo.is_some() => self.importa(),
+                Pide::Importar => self.abre_importa(),
+                Pide::Apartar => self.aparta(),
+                b => self.renueva(b),
+            },
             k => self.alterna_conocida(k - PRIMERA),
         }
     }
@@ -477,10 +587,29 @@ fn en_grupos(texto: &str) -> String {
         .join(" ")
 }
 
+/// A key's state: its serial and days left, coloured by how soon it runs
+/// out, and how full its bar is (`None`: no bar, the clock is not set).
+fn estado(lang: Lang, a: Option<&Aval>, ahora: u64) -> (String, Rgb, Option<f32>) {
+    let Some(a) = a else {
+        return (lang.s(Key::panel_id_no_key).into(), ink().warn, None);
+    };
+    let serie = lang.s(Key::panel_id_serial).replace("{}", &a.serie.to_string());
+    match a.queda(ahora) {
+        None => (serie, ink().text, None),
+        Some(0) => (format!("{serie} · {}", lang.s(Key::panel_id_expired)), ink().warn, Some(0.0)),
+        Some(q) => {
+            let dias = q.div_ceil(86_400);
+            let t = format!("{serie} · {}", lang.s(Key::panel_id_days).replace("{}", &dias.to_string()));
+            let c = if q < llaves::AVISO { ink().gold } else { ink().text };
+            (t, c, Some(q as f32 / llaves::VIDA as f32))
+        }
+    }
+}
+
 pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel) {
     let lang = p.lang;
-    let id = match &p.ident.id {
-        Some(Ok(id)) => id,
+    let ll = match &p.ident.llavero {
+        Some(Ok(ll)) => ll,
         Some(Err(e)) => {
             let (bx, by, bw, _) = l.body;
             let t = fit(e, bw - 2 * PAD - 8);
@@ -489,12 +618,13 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel) {
         }
         None => return,
     };
-    let huella = id.huella();
+    let huella = ll.raiz.huella();
     let qr = huella.qr();
     let n = qr.len() as i32;
     let il = layout_ident(l, p, n);
     let (qx, qy, qw, _) = il.placa;
     let right = l.body.0 + l.body.2 - PAD;
+    let ahora = p.ident.ahora();
 
     // The plate, then a cell per dark module.
     cv.fill_rect_a(qx, qy, qw, qw, ink().text, 1.0);
@@ -534,36 +664,19 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel) {
         cv.text(&fit(&p.ident.nombre, room), il.val, il.y_nombre, ink().cyan);
     }
 
-    etiqueta(cv, Key::panel_id_algo, il.y_algo);
-    let aw = cv.text("ML-DSA-87", il.val, il.y_algo, ink().text);
-    let tag = "CNSA 2.0";
-    let tr = (il.val + aw + PAD, il.y_algo - 4, Canvas::text_width(tag) + 12, GLYPH_H + 8);
-    if tr.0 + tr.2 <= right {
-        frame(cv, tr, ink().gold);
-        cv.text(tag, tr.0 + 6, il.y_algo, ink().gold);
-    }
+    etiqueta(cv, Key::panel_id_identity, il.y_huella);
+    cv.text_bold(&fit(&huella.larga(), room), il.val, il.y_huella, ink().gold);
     if il.ayudas {
-        let t = fit(lang.s(Key::panel_id_algo_help), room);
-        cv.text(&t, il.val, il.y_algo + GLYPH_H + 8, ink().dim);
+        let t = fit(lang.s(Key::panel_id_identity_help), room);
+        cv.text(&t, il.val, il.y_huella + GLYPH_H + 8, ink().dim);
     }
-
-    etiqueta(cv, Key::panel_id_where, il.y_donde);
-    let carpeta = format!("~/{}/", identidad::CARPETA);
-    let cw = cv.text(&carpeta, il.val, il.y_donde, ink().cyan);
-    let t = fit(lang.s(Key::panel_id_where_help), room - cw - PAD);
-    cv.text(&t, il.val + cw + PAD, il.y_donde, ink().dim);
-
-    etiqueta(cv, Key::panel_id_fingerprint, il.y_huella);
-    let hw = cv.text_bold(&huella.larga(), il.val, il.y_huella, ink().gold);
-    let help = fit(lang.s(Key::panel_id_fp_help), room - hw - PAD);
-    cv.text(&help, il.val + hw + PAD, il.y_huella, ink().dim);
 
     let alto = identidad::alto_barra(255);
     etiqueta(cv, Key::panel_id_signature, il.y_firma + (alto - GLYPH_H) / 2);
     barras(cv, &huella.0, il.val, il.y_firma, il.barra, 1, ORO, 1.0);
 
     let r = il.interruptor;
-    cv.hline(il.col, r.1 - PAD, right - il.col, ink().hairline, 1.0);
+    cv.hline(il.col, r.1 - PAD / 2, right - il.col, ink().hairline, 1.0);
     let cy = r.1 + (r.3 - GLYPH_H) / 2;
     etiqueta(cv, Key::panel_id_visible, cy);
     let on = p.ident.visible;
@@ -587,52 +700,120 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel) {
         cv.text(&fit(&t, room), il.val, r.1 + r.3 + 8, ink().dim);
     }
 
-    let b0 = il.botones[0];
-    if il.con_etiqueta {
-        etiqueta(cv, Key::panel_id_keys, b0.1 + (CTRL_H - GLYPH_H) / 2);
-    }
-    let cual = [Pide::Exportar, Pide::Importar, Pide::Regenerar];
-    for ((r, k), pide) in il.botones.iter().zip(BOTONES).zip(cual) {
-        let encendido = p.ident.confirma == Some(pide)
-            || (pide == Pide::Exportar && p.ident.copia.is_some())
-            || (pide == Pide::Importar && p.ident.tecleo.is_some());
-        if r.0 + r.2 <= right {
-            button(cv, *r, lang.s(k), encendido);
+    // The keys.
+    let rx = qx;
+    titulo(cv, lang.s(Key::panel_id_keys), &format!("~/{}/", identidad::CARPETA), rx, il.y_llaves, right, ink().cyan);
+    for (k, &y) in il.llaves.iter().enumerate() {
+        let aval = match k {
+            0 => None,
+            1 => ll.firma.as_ref(),
+            _ => ll.cifrado.as_ref(),
+        };
+        let y2 = y + GLYPH_H + 6;
+        // The name, the two under the root hung off it.
+        let nx = if k == 0 {
+            rx
+        } else {
+            let tx = rx + GLYPH_W / 2;
+            cv.fill_rect_a(tx, y - 6, 1, GLYPH_H / 2 + 6, ink().hairline, 1.0);
+            cv.hline(tx, y + GLYPH_H / 2, GLYPH_W, ink().hairline, 1.0);
+            rx + 2 * GLYPH_W
+        };
+        let nc = if k == 0 { ink().gold } else { ink().text };
+        cv.text_bold(lang.s(NOMBRES[k]), nx, y, nc);
+        let algo = if k == 0 { "ML-DSA-87" } else { [Uso::Firma, Uso::Cifrado][k - 1].algoritmo() };
+        if il.con_algo {
+            cv.text(algo, il.c_algo, y, ink().text);
+        }
+        let (h, hc) = match (k, aval) {
+            (0, _) => (Some(huella), ink().gold),
+            (_, a) => (a.map(|a| a.huella()), ink().cyan),
+        };
+        if let Some(h) = h {
+            cv.text(&h.corta(), il.c_huella, y, hc);
+        }
+        // The state, up to the row's first button.
+        let hasta = il
+            .botones
+            .iter()
+            .zip(PIDES)
+            .filter(|(_, b)| b.fila() == k)
+            .map(|(r, _)| r.0)
+            .min()
+            .unwrap_or(right)
+            - PAD;
+        let ew = hasta - il.c_estado;
+        let (texto, color, lleno) = if k == 0 {
+            let (key, c) = if ll.raiz_aqui {
+                (Key::panel_id_here, ink().ok)
+            } else {
+                (Key::panel_id_away, ink().gold)
+            };
+            (lang.s(key).to_string(), c, None)
+        } else {
+            estado(lang, aval, ahora)
+        };
+        if ew > 0 {
+            cv.text(&fit(&texto, ew), il.c_estado, y, color);
+        }
+        // The line under it: for the root a copy shown or typed, or help;
+        // for the others the days left and help, or a warning.
+        let sub_w = right - il.c_algo;
+        let mut sx = il.c_algo;
+        if k == 0 {
+            if let Some(c) = &p.ident.copia {
+                cv.text_bold(&fit(&en_grupos(c), sub_w), sx, y2, ink().warn);
+                continue;
+            }
+            if let Some(t) = &p.ident.tecleo {
+                let w = cv.text(&fit(&en_grupos(t), sub_w - GLYPH_W), sx, y2, ink().text);
+                cv.fill_rect_a(sx + w + 2, y2, 2, GLYPH_H, ink().gold, 1.0);
+                continue;
+            }
+        } else if let Some(f) = lleno {
+            let by = y2 + (GLYPH_H - VIDA_H) / 2;
+            cv.fill_rect_a(sx, by, VIDA_W, VIDA_H, ink().well, 1.0);
+            let bc = if color == ink().text { ink().cyan } else { color };
+            cv.fill_rect_a(sx, by, (VIDA_W as f32 * f.clamp(0.0, 1.0)).round() as i32, VIDA_H, bc, 1.0);
+            sx += VIDA_W + PAD;
+        }
+        let poco = aval.and_then(|a| a.queda(ahora)).is_some_and(|q| q < llaves::AVISO);
+        let (ayuda, c) = if k > 0 && poco && !ll.raiz_aqui {
+            (lang.s(Key::panel_id_renew_soon).to_string(), ink().warn)
+        } else {
+            (lang.s([Key::panel_id_root_help, Key::panel_id_sign_help, Key::panel_id_enc_help][k]).to_string(), ink().dim)
+        };
+        cv.text(&fit(&ayuda, right - sx), sx, y2, c);
+        if k < 2 {
+            cv.hline(rx, y + LLAVE_H - 5, right - rx, ink().hairline, 0.5);
         }
     }
-    // Under the buttons: the copy shown, the copy being typed, or help.
-    let (xl, yl) = (b0.0, b0.1 + CTRL_H + 8);
-    let rl = right - xl;
-    if let Some(c) = &p.ident.copia {
-        cv.text_bold(&fit(&en_grupos(c), rl), xl, yl, ink().warn);
-    } else if let Some(t) = &p.ident.tecleo {
-        let w = cv.text(&fit(&en_grupos(t), rl - GLYPH_W), xl, yl, ink().text);
-        cv.fill_rect_a(xl + w + 2, yl, 2, GLYPH_H, ink().gold, 1.0);
-    } else if il.ayudas {
-        cv.text(&fit(lang.s(Key::panel_id_keys_help), rl), xl, yl, ink().dim);
+    for (i, (r, b)) in il.botones.iter().zip(PIDES).enumerate() {
+        let encendido = p.ident.confirma == Some(b)
+            || (b == Pide::Exportar && p.ident.copia.is_some())
+            || (b == Pide::Importar && p.ident.tecleo.is_some());
+        if r.0 >= il.c_estado {
+            button(cv, *r, lang.s(b.etiqueta()), encendido);
+        }
+        if p.ident.foco == i + 1 {
+            foco(cv, *r);
+        }
     }
-    match p.ident.foco {
-        0 => foco(cv, il.interruptor),
-        k @ 1..=3 => foco(cv, il.botones[k - 1]),
-        _ => {}
+    if p.ident.foco == 0 {
+        foco(cv, il.interruptor);
     }
 
     // The machines the beacon proved, when a row of them fits.
     if il.caben == 0 {
         return;
     }
-    let rx = qx;
-    let ty = il.y_cerca + (NAV_ROW_H - GLYPH_H) / 2;
-    let tw = cv.text_bold(lang.s(Key::panel_id_near), rx, ty, ink().text);
     let cuantas = format!("{:02}", p.ident.cerca.len());
-    let cw = Canvas::text_width(&cuantas);
-    cv.hline(rx + tw + 12, ty + GLYPH_H / 2, right - rx - tw - cw - 24, ink().hairline, 1.0);
-    cv.text(&cuantas, right - cw, ty, ink().muted);
+    titulo(cv, lang.s(Key::panel_id_near), &cuantas, rx, il.y_cerca, right, ink().muted);
     if p.ident.cerca.is_empty() {
-        cv.text(lang.s(Key::panel_id_none), rx, il.y_cerca + NAV_ROW_H + 4, ink().dim);
+        cv.text(lang.s(Key::panel_id_none), rx, il.y_cerca + TITULO_H + 4, ink().dim);
         return;
     }
-    let mini = identidad::BARRAS as i32 * MINI_PASO;
+    let mini = identidad::BARRAS as i32 * MINI_PASO / 3;
     let c_nombre = rx + mini + PAD;
     let c_huella = up4(c_nombre + 16 * GLYPH_W);
     let c_ip = up4(c_huella + 12 * GLYPH_W);
@@ -641,19 +822,22 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel) {
         let i = p.ident.top + k;
         let v = &p.ident.cerca[i];
         let y = f.1 + (CERCA_ROW_H - GLYPH_H) / 2;
-        barras(cv, &v.huella.0, rx, f.1 + 4, (MINI_PASO, MINI_HUECO), 2, ORO_MINI, 0.85);
+        barras(cv, &v.huella.0[..16], rx, f.1 + 4, (MINI_PASO, MINI_HUECO), 2, ORO_MINI, 0.85);
         cv.text(&fit(&v.nombre, c_huella - c_nombre - PAD), c_nombre, y, ink().text);
         cv.text(&v.huella.corta(), c_huella, y, ink().gold);
         cv.text(&v.ip.to_string(), c_ip, y, ink().dim);
-        let (w, c) = if p.ident.conocida(v) {
-            (Key::panel_id_known, ink().cyan)
+        let serie = lang.s(Key::panel_id_serial).replace("{}", &v.serie.to_string());
+        let (w, c) = if v.revocada {
+            (lang.s(Key::panel_id_revoked).replace("{}", &serie), ink().warn)
+        } else if p.ident.conocida(v) {
+            (format!("{} · {serie}", lang.s(Key::panel_id_known)), ink().cyan)
         } else if faro::suplanta(v, &p.ident.conocidas) {
-            (Key::panel_id_impostor, ink().warn)
+            (lang.s(Key::panel_id_impostor).to_string(), ink().warn)
         } else {
-            (Key::panel_id_new, ink().gold)
+            (format!("{} · {serie}", lang.s(Key::panel_id_new)), ink().gold)
         };
         if c_estado < right {
-            cv.text(&fit(lang.s(w), right - c_estado), c_estado, y, c);
+            cv.text(&fit(&w, right - c_estado), c_estado, y, c);
         }
         if p.ident.foco == i + PRIMERA {
             foco(cv, (f.0, f.1 + 2, f.2, f.3 - 4));
@@ -675,40 +859,50 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel) {
     }
 }
 
+/// A section's title: bold on the left, a hairline, `der` on the right.
+#[allow(clippy::too_many_arguments)]
+fn titulo(cv: &mut Canvas, texto: &str, der: &str, x: i32, y: i32, right: i32, c: Rgb) {
+    let ty = y + (TITULO_H - GLYPH_H) / 2 - 2;
+    let tw = cv.text_bold(texto, x, ty, ink().text);
+    let dw = Canvas::text_width(der);
+    cv.hline(x + tw + 12, ty + GLYPH_H / 2, right - x - tw - dw - 24, ink().hairline, 1.0);
+    cv.text(der, right - dw, ty, c);
+}
+
 impl State {
-    /// The page's own keys: ↑↓ move between the switch, the buttons and
-    /// the nearby machines, ←→ flip the switch or move along the buttons,
-    /// Enter or Space acts on the one in focus, Esc takes back a first
-    /// press or hides a copy shown. While a copy is typed every key is the
-    /// page's. Everything else is the panel's. Any key reads the beacon's
-    /// list again.
+    /// The page's own keys: ↑↓ move between the switch, the rows of keys
+    /// and the nearby machines, ←→ flip the switch or move along the
+    /// root's buttons, Enter or Space acts on the one in focus, Esc takes
+    /// back a first press or hides a copy shown. While a copy is typed
+    /// every key is the page's. Everything else is the panel's. Any key
+    /// reads the beacon's list again.
     pub(super) fn ident_key(&mut self, key: u32) -> bool {
         self.panel.ident.refresca();
         if self.panel.ident.tecleo.is_some() {
             return self.ident_tecleo(key);
         }
         let n = self.panel.ident.cerca.len() + PRIMERA;
-        let caben = match &self.panel.ident.id {
-            Some(Ok(id)) => {
-                let q = id.huella().qr().len() as i32;
+        let caben = match self.panel.ident.llaves() {
+            Some(ll) => {
+                let q = ll.raiz.huella().qr().len() as i32;
                 layout_ident(&self.layout(), &self.panel, q).caben.max(1)
             }
-            _ => 1,
+            None => 1,
         };
+        // 1..=3 the root's buttons, 4 RENOVAR, 5 ROTAR.
         let foco = self.panel.ident.foco;
         match key {
             KEY_UP_WL => {
                 self.panel.ident.foco = match foco {
                     1..=3 => 0,
-                    PRIMERA => 1,
+                    4 => 1,
                     f => f.saturating_sub(1),
                 }
             }
             KEY_DOWN_WL => {
                 self.panel.ident.foco = match foco {
                     0 => 1,
-                    1..=3 if n > PRIMERA => PRIMERA,
-                    1..=3 => foco,
+                    1..=3 => 4,
                     f => (f + 1).min(n - 1),
                 }
             }
@@ -774,10 +968,10 @@ impl State {
 
     pub(super) fn ident_click(&mut self, x: i32, y: i32) -> bool {
         self.panel.ident.refresca();
-        let Some(Ok(id)) = &self.panel.ident.id else {
+        let Some(ll) = self.panel.ident.llaves() else {
             return false;
         };
-        let n = id.huella().qr().len() as i32;
+        let n = ll.raiz.huella().qr().len() as i32;
         let il = layout_ident(&self.layout(), &self.panel, n);
         let antes = self.panel.ident.foco;
         if hit(il.interruptor, x, y) {
@@ -804,31 +998,38 @@ impl State {
     }
 }
 
-/// What `--dump` draws: a key from a fixed seed and three made-up
-/// neighbours, nothing read or written.
+/// What `--dump` draws: keys from fixed seeds and two made-up neighbours,
+/// nothing read or written.
 pub(super) fn muestra(p: &mut Panel) {
-    p.ident.id = Some(Ok(Identidad::de_semilla(&[0x5e; 32])));
+    let hoy = faro::ahora();
+    let dia = 86_400;
+    let raiz = [0x5e; 32];
+    let firma = Aval::firmado(&raiz, Uso::Firma, 3, hoy - 19 * dia, llaves::publica_firma(&[0x6f; 32]));
+    let cifrado = Aval::firmado(&raiz, Uso::Cifrado, 1, hoy - 2 * dia, llaves::publica_cifrado(&[0x70; 64]));
+    p.ident.llavero = Some(Ok(Llavero {
+        raiz: Identidad::de_semilla(&raiz),
+        raiz_aqui: true,
+        firma: Some(firma),
+        cifrado: Some(cifrado),
+    }));
+    p.ident.hoy = Some(hoy);
     p.ident.nombre = "eclipse".into();
     p.ident.visible = true;
-    let ahora = faro::ahora();
     let h = |s: u8| Identidad::de_semilla(&[s; 32]).huella();
     p.ident.cerca = [
-        ("taller-rtx", 0x31, [192, 168, 1, 23]),
-        ("portatil-lab", 0x42, [192, 168, 1, 41]),
-        ("eclipse-qemu", 0x53, [10, 0, 2, 15]),
+        ("taller-rtx", 0x31, [192, 168, 1, 23], 2, false),
+        ("portatil-lab", 0x42, [192, 168, 1, 41], 1, true),
     ]
     .iter()
-    .map(|&(n, s, ip)| Visto {
+    .map(|&(n, s, ip, serie, revocada)| Visto {
         huella: h(s),
         nombre: n.into(),
         ip: ip.into(),
-        visto: ahora,
+        visto: hoy,
+        serie,
+        revocada,
     })
     .collect();
     p.ident.red = faro::Red::de_texto("192.168.1.0/24");
-    // A known machine, a new one, and a new key under a known name.
-    p.ident.conocidas = vec![
-        (p.ident.cerca[0].huella, "taller-rtx".into()),
-        (h(0x64), "eclipse-qemu".into()),
-    ];
+    p.ident.conocidas = vec![(p.ident.cerca[0].huella, "taller-rtx".into())];
 }

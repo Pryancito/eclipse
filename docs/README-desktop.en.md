@@ -514,40 +514,71 @@ the driver installer) shows as fixed. Going back to the built-in program, or
 BUILT-IN, takes its line out of the file, and the rest of the file, comments
 included, stays as it was. Format in `tools/lunarbar/src/aperturas.rs`.
 
-The "Identity" page (a `tipo = identidad` block) is the machine's own. The
-first time it opens it makes an ML-DSA-87 key (FIPS 204, the signature
-CNSA 2.0 asks for) and keeps its 32-byte seed in `~/.e-keys/ml-dsa-87`
-(mode 0600, folder 0700, written to a new file then renamed), together with
-the MAC of the first network card; beside it goes the public key, in
-`ml-dsa-87.pub`. Everything else is computed from the SHA-384 of the public
-key (2592 bytes), which is what names the machine: the `ECLIPSE2:` code
-carries that SHA-384 and two check bytes in base32 (89 characters, a
-version 4 QR of 33×33 at correction level M, drawn with the same cell and
-gap as the window buttons and the four modules of quiet zone the standard
-asks for); a mistyped letter is refused. The fingerprint is its first ten
-bytes (`XXXX-XXXX-XXXX-XXXX-XXXX`, 80 bits) and the signature 48 bars, one
-per byte, `4 + 4·round(b/255·7)` px tall. EXPORT, pressed twice, shows the
-seed as a 55-letter code with a check; IMPORT lets it be typed (Enter
-twice) and brings the same identity back, after a reinstall for example.
-REGENERATE, pressed twice, makes a new key; machines that knew the old one
-will no longer recognise it. If the MAC kept is not this machine's (a cloned
-disk), the page says so. Format in `tools/lunarbar/src/identidad.rs`.
+The "Identity" page (a `tipo = identidad` block) is the machine's own,
+and the machine has three keys in `~/.e-keys/` (folder 0700, each seed in
+mode 0600, written to a new file then renamed;
+`tools/lunarbar/src/llaves.rs`):
+
+- The **root**, ML-DSA-87 (FIPS 204, the signature CNSA 2.0 asks for): its
+  32-byte seed is in `raiz.ml-dsa-87`, together with the MAC of the first
+  network card, and its public key in `raiz.ml-dsa-87.pub`. It is the
+  identity: it only vouches for the other two and never goes on the
+  network. The key of before, `ml-dsa-87`, becomes the root on update:
+  same ID, same QR.
+- The **signing** key, ML-DSA-87 (`firma.ml-dsa-87`): answers the beacon's
+  challenges.
+- The **encryption** key, ML-KEM-1024 (FIPS 203, a 64-byte seed in
+  `cifrado.ml-kem-1024`): made and vouched for now, for a chat or file
+  transfer that does not exist yet.
+
+The root vouches for each with an **aval** (`firma.aval`, `cifrado.aval`):
+its ML-DSA-87 signature over `eclipse-aval-1`, the use, the serial, from,
+until (90 days) and the public key. RENEW and ROTATE, pressed twice, make
+the key with the next serial; who has seen serial 4 of a machine does not
+take serial 3 again, so renewing revokes the one before, and the ID and QR
+stay the same. A machine that never saw serial 4 would take serial 3 until
+it runs out: that is why keys run out. While the root is on the machine,
+the panel and the beacon renew by themselves those with less than 14 days
+left. With the clock not set (before 2026) nothing is turned down for its
+dates, only for its serial.
+
+Everything shown is computed from the SHA-384 of the root's public key
+(2592 bytes), which is what names the machine: the `ECLIPSE2:` code carries
+that SHA-384 and two check bytes in base32 (89 characters, a version 4 QR
+of 33×33 at correction level M, drawn with the same cell and gap as the
+window buttons and the four modules of quiet zone the standard asks for); a
+mistyped letter is refused. The fingerprint is its first ten bytes
+(`XXXX-XXXX-XXXX-XXXX-XXXX`, 80 bits) and the signature 48 bars, one per
+byte, `4 + 4·round(b/255·7)` px tall. EXPORT, pressed twice, shows the
+root's seed as a 55-letter code with a check; IMPORT lets it be typed
+(Enter twice) and brings the same identity back, after a reinstall for
+example. PUT AWAY, only after EXPORT and pressed twice, erases the root's
+seed from the machine: the `.pub` and the avals stay, the beacon keeps
+answering with the signing key until it runs out, and renewing it needs the
+root IMPORTed again (the page says so when less than 14 days are left). If
+the MAC kept is not this machine's (a cloned disk), the page says so.
+Format in `tools/lunarbar/src/identidad.rs`.
 
 Eclipse machines find each other on the local network through the beacon
 (`lunarpanel --faro`, the `faro.service` service, `tools/lunarbar/src/faro.rs`).
-An ML-DSA-87 key and its signature (4627 bytes) do not fit in an mDNS
+ML-DSA-87 keys and their signatures (4627 bytes) do not fit in an mDNS
 packet, so finding and proving are two steps:
 
 1. A visible machine announces itself over mDNS on 224.0.0.251:5353
    (`_eclipse._udp.local`) every 30 s and whenever it is asked, with its
-   SHA-384, its name and the challenge's TCP port (5380). The announcement
-   is not signed: it only says whom to ask.
+   root's SHA-384, its name and the challenge's TCP port (5380). The
+   announcement is not signed: it only says whom to ask.
 2. A listener opens a TCP connection to that address and sends 32 random
-   bytes; the machine answers with its name, its public key (unless the
-   listener already has it) and the ML-DSA-87 signature of the challenge,
-   the name and both addresses. It is taken only when the SHA-384 of the key
-   is the one announced and the signature holds. A fresh challenge every
-   time makes a copied answer worthless, with no clock to agree on.
+   bytes, saying whether it holds the root and which serial of the signing
+   key it holds. The machine answers with its name, the root's public key
+   and its signing key's aval when they are missing, the serial, and the
+   signing key's ML-DSA-87 signature over the challenge, the name, both
+   addresses and the serial. It is taken only when the SHA-384 of the root
+   is the one announced, the root vouches for the signing key, its dates
+   hold and the signature holds. A fresh challenge every time makes a
+   copied answer worthless. The first answer is about 14 KB; after it,
+   4.6 KB. A serial lower than the highest seen of that machine
+   (`~/.e-keys/series`) is listed as revoked.
 
 A machine still heard is challenged again every 60 s; a goodbye (TTL 0)
 only makes it be challenged at once, and one that does not answer leaves

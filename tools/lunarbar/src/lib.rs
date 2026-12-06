@@ -38,6 +38,7 @@ pub mod files;
 pub mod fileops;
 pub mod hunter;
 pub mod identidad;
+pub mod llaves;
 pub mod hunter_export;
 pub mod hunter_notify;
 pub mod hunter_media;

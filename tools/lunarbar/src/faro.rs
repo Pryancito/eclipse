@@ -1,7 +1,8 @@
 //! The beacon: how Eclipse machines on the same network find each other,
-//! and prove who they are with their ML-DSA-87 key.
+//! and prove who they are: their root key ([`crate::llaves`]) vouches for
+//! a signing key, and the signing key signs the challenge.
 //!
-//! An ML-DSA-87 key (2592 bytes) and signature (4627) do not fit in an mDNS
+//! ML-DSA-87 keys (2592 bytes) and signatures (4627) do not fit in an mDNS
 //! packet, so finding and proving are two steps:
 //!
 //! 1. **Announcement**, mDNS (RFC 6762, DNS-SD names of RFC 6763) on
@@ -10,17 +11,25 @@
 //!
 //!    ```text
 //!    PTR  _eclipse._udp.local         → AFD77756._eclipse._udp.local
-//!    TXT  AFD77756._eclipse._udp.local  v=4 h=<SHA-384 of the key> n=<name> p=<port>
+//!    TXT  AFD77756._eclipse._udp.local  v=5 h=<SHA-384 of the root> n=<name> p=<port>
 //!    ```
 //!
 //! 2. **Challenge**, TCP to the address the announcement came from, port
-//!    `p` ([`PUERTO_RETO`]). The listener sends 32 random bytes; the
-//!    machine answers with its name, its public key (unless the listener
-//!    already has it) and the ML-DSA-87 signature of [`mensaje`]: the
-//!    challenge, the name, its own address and the listener's. The
-//!    listener takes the machine only when SHA-384 of the key is the `h`
-//!    announced and the signature holds. A fresh challenge every time
-//!    makes a copied answer worthless, with no clock to agree on.
+//!    `p` ([`PUERTO_RETO`]). The listener sends 32 random bytes, and says
+//!    whether it holds the root's public key and which serial of the
+//!    signing key it holds. The machine answers with its name, the root's
+//!    public key and the signing key's aval when the listener lacks them,
+//!    the signing key's serial, and the signing key's ML-DSA-87 signature
+//!    of [`mensaje`]: the challenge, the name, its own address, the
+//!    listener's and the serial. The listener takes the machine only when
+//!    SHA-384 of the root is the `h` announced, the root vouches for the
+//!    signing key, its dates hold, and the signature holds. A fresh
+//!    challenge every time makes a copied answer worthless. The first
+//!    answer is about 14 KB; once the root and the aval are held, 4.7 KB.
+//!
+//!    A serial lower than the highest seen of that machine (kept in
+//!    `~/.e-keys/series`) is a key renewed since: the machine is listed
+//!    as revoked, not proven.
 //!
 //! Every [`REVISA`] a machine heard again is challenged again; a goodbye
 //! (TTL 0) is only a reason to challenge at once, since anyone can send
@@ -44,17 +53,19 @@
 //! Listening needs no setting.
 //!
 //! The daemon is `lunarpanel --faro`, run by eclipse-init (`faro.service`),
-//! with the seed in `~/.e-keys/ml-dsa-87` ([`crate::identidad`]).
+//! with the keys in `~/.e-keys/` ([`crate::llaves`]); while the root is
+//! there it renews the signing and encryption keys before they run out.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::identidad::{self, base32, de_base32, Huella, Identidad};
+use crate::llaves::{self, Aval, Uso};
 
 /// The mDNS group and port.
 pub const GRUPO: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
@@ -111,12 +122,13 @@ impl Anuncio {
 }
 
 /// What a challenge's answer signs: the challenge, the name, the address
-/// of the machine that answers and of the one that asked, so an answer
-/// is good for one challenge, from one machine, to one machine.
-pub fn mensaje(reto: &[u8; 32], nombre: &str, de: Ipv4Addr, para: Ipv4Addr) -> Vec<u8> {
-    let mut m = b"eclipse-faro-4\n".to_vec();
+/// of the machine that answers and of the one that asked, and the signing
+/// key's serial, so an answer is good for one challenge, from one machine,
+/// to one machine, with one key.
+pub fn mensaje(reto: &[u8; 32], nombre: &str, de: Ipv4Addr, para: Ipv4Addr, serie: u32) -> Vec<u8> {
+    let mut m = b"eclipse-faro-5\n".to_vec();
     m.extend_from_slice(reto);
-    m.extend_from_slice(format!("\n{nombre}\n{de}\n{para}").as_bytes());
+    m.extend_from_slice(format!("\n{nombre}\n{de}\n{para}\n{serie}").as_bytes());
     m
 }
 
@@ -206,7 +218,7 @@ pub fn paquete_anuncio(a: &Anuncio, ttl: u32) -> Vec<u8> {
     registro(&mut p, &SERVICIO, T_PTR, C_IN, ttl, &ptr);
     let mut txt = Vec::new();
     for s in [
-        "v=4".to_string(),
+        "v=5".to_string(),
         format!("h={}", base32(&a.huella.0)),
         format!("n={}", a.nombre),
         format!("p={}", a.puerto),
@@ -293,7 +305,7 @@ fn anuncio_de_txt(d: &[u8]) -> Option<Anuncio> {
             campos.insert(k, v);
         }
     }
-    if campos.get("v") != Some(&"4") {
+    if campos.get("v") != Some(&"5") {
         return None;
     }
     let huella = Huella(de_base32(campos.get("h")?)?.try_into().ok()?);
@@ -342,59 +354,122 @@ pub fn lee(p: &[u8]) -> Option<Lectura> {
 
 // ── the challenge ────────────────────────────────────────────────────────────
 
-const PIDE: &[u8; 4] = b"EF4?";
-const DA: &[u8; 4] = b"EF4!";
+const PIDE: &[u8; 4] = b"EF5?";
+const DA: &[u8; 4] = b"EF5!";
+const LARGO_PIDE: usize = 41;
 
-/// A challenge: [`PIDE`], 32 random bytes, and 1 when the key is wanted.
-pub fn pide(reto: &[u8; 32], con_clave: bool) -> Vec<u8> {
+/// A challenge: [`PIDE`], 32 random bytes, 1 when the root's public key is
+/// wanted, and the serial of the signing key already held (0: none).
+pub fn pide(reto: &[u8; 32], con_raiz: bool, tengo: u32) -> Vec<u8> {
     let mut p = PIDE.to_vec();
     p.extend_from_slice(reto);
-    p.push(con_clave as u8);
+    p.push(con_raiz as u8);
+    p.extend_from_slice(&tengo.to_be_bytes());
     p
 }
 
-fn lee_pide(p: &[u8; 37]) -> Option<([u8; 32], bool)> {
-    (p[..4] == *PIDE && p[36] <= 1).then(|| (p[4..36].try_into().unwrap(), p[36] == 1))
+fn lee_pide(p: &[u8; LARGO_PIDE]) -> Option<([u8; 32], bool, u32)> {
+    (p[..4] == *PIDE && p[36] <= 1).then(|| {
+        let reto = p[4..36].try_into().unwrap();
+        (reto, p[36] == 1, u32::from_be_bytes(p[37..41].try_into().unwrap()))
+    })
+}
+
+/// What a visible machine answers with: its signing key's seed and aval,
+/// its root's public key, its name, and the networks it answers in.
+#[derive(Clone)]
+pub struct Yo {
+    pub semilla: [u8; 32],
+    pub aval: Aval,
+    pub raiz: Identidad,
+    pub nombre: String,
+    pub redes: Vec<Red>,
+}
+
+/// `None` when this machine is not visible.
+pub type Respondo = Option<Yo>;
+
+/// What a listener holds of a machine already: its root, and the aval of
+/// its signing key.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ya {
+    pub raiz: Option<Identidad>,
+    pub aval: Option<Aval>,
+}
+
+/// What an answer proves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Probado {
+    pub raiz: Identidad,
+    pub aval: Aval,
+    pub nombre: String,
 }
 
 /// The answer to challenge `reto`, from `de` to `para`: [`DA`], the name
-/// (one byte of length), 1 and the key or 0, and the signature (two bytes
-/// of length).
-pub fn responde(semilla: &[u8; 32], nombre: &str, reto: &[u8; 32], con_clave: bool, de: Ipv4Addr, para: Ipv4Addr) -> Vec<u8> {
-    let nombre = nombre_limpio(nombre);
+/// (one byte of length), 1 and the root's public key or 0, the serial, 1
+/// and the aval or 0 (left out when the listener holds that serial), and
+/// the signature (two bytes of length).
+pub fn responde(yo: &Yo, reto: &[u8; 32], con_raiz: bool, tengo: u32, de: Ipv4Addr, para: Ipv4Addr) -> Vec<u8> {
+    let nombre = nombre_limpio(&yo.nombre);
     let mut p = DA.to_vec();
     p.push(nombre.len() as u8);
     p.extend_from_slice(nombre.as_bytes());
-    p.push(con_clave as u8);
-    if con_clave {
-        p.extend_from_slice(&Identidad::de_semilla(semilla).publica[..]);
+    p.push(con_raiz as u8);
+    if con_raiz {
+        p.extend_from_slice(&yo.raiz.publica[..]);
     }
-    let firma = identidad::firma(semilla, &mensaje(reto, &nombre, de, para));
+    p.extend_from_slice(&yo.aval.serie.to_be_bytes());
+    let con_aval = tengo != yo.aval.serie;
+    p.push(con_aval as u8);
+    if con_aval {
+        p.extend_from_slice(&yo.aval.bytes());
+    }
+    let firma = identidad::firma(&yo.semilla, &mensaje(reto, &nombre, de, para, yo.aval.serie));
     p.extend_from_slice(&(firma.len() as u16).to_be_bytes());
     p.extend_from_slice(&firma);
     p
 }
 
-/// Reads an answer off `r`, bounded: the name, the key if it came, the
-/// signature.
-fn lee_respuesta(r: &mut impl Read) -> Option<(String, Option<Identidad>, Vec<u8>)> {
-    let mut cab = [0u8; 5];
-    r.read_exact(&mut cab).ok()?;
-    if cab[..4] != *DA || cab[4] as usize > 63 {
+/// An answer as read: the name, the root if it came, the serial, the aval
+/// if it came, the signature.
+type Respuesta = (String, Option<Identidad>, u32, Option<Aval>, Vec<u8>);
+
+/// Reads an answer off `r`, bounded.
+fn lee_respuesta(r: &mut impl Read) -> Option<Respuesta> {
+    let mut byte = || -> Option<u8> {
+        let mut b = [0u8; 1];
+        r.read_exact(&mut b).ok()?;
+        Some(b[0])
+    };
+    let mut cab = [0u8; 4];
+    for c in cab.iter_mut() {
+        *c = byte()?;
+    }
+    let largo = byte()? as usize;
+    if cab != *DA || largo > 63 {
         return None;
     }
-    let mut nombre = vec![0u8; cab[4] as usize];
+    let mut nombre = vec![0u8; largo];
     r.read_exact(&mut nombre).ok()?;
     let nombre = String::from_utf8(nombre).ok()?;
     let mut f = [0u8; 1];
     r.read_exact(&mut f).ok()?;
-    let id = match f[0] {
+    let raiz = match f[0] {
         0 => None,
         1 => {
             let mut k = vec![0u8; identidad::PUBLICA];
             r.read_exact(&mut k).ok()?;
             Some(Identidad::de_bytes(&k)?)
         }
+        _ => return None,
+    };
+    let mut serie = [0u8; 4];
+    r.read_exact(&mut serie).ok()?;
+    let serie = u32::from_be_bytes(serie);
+    r.read_exact(&mut f).ok()?;
+    let aval = match f[0] {
+        0 => None,
+        1 => Some(Aval::lee(r)?),
         _ => return None,
     };
     let mut l = [0u8; 2];
@@ -404,26 +479,36 @@ fn lee_respuesta(r: &mut impl Read) -> Option<(String, Option<Identidad>, Vec<u8
     }
     let mut firma = vec![0u8; identidad::FIRMA];
     r.read_exact(&mut firma).ok()?;
-    Some((nombre, id, firma))
+    Some((nombre, raiz, serie, aval, firma))
 }
 
-/// What an answer proves: the key and the name of the machine at `de`,
-/// when the key is the fingerprint `h` announced (the one in `ya` when the
-/// answer left it out) and it signed this challenge, from `de` to `para`.
+/// What an answer proves, at `ahora`: the root and signing key of the
+/// machine at `de`, when the root is the fingerprint `h` announced (the
+/// one in `ya` when the answer left it out), it vouches for the signing
+/// key (the aval in `ya` when the answer left it out), whose dates hold,
+/// and that key signed this challenge, from `de` to `para`.
+#[allow(clippy::too_many_arguments)]
 pub fn comprueba(
     respuesta: &mut impl Read,
     h: Huella,
-    ya: Option<&Identidad>,
+    ya: &Ya,
     reto: &[u8; 32],
     de: Ipv4Addr,
     para: Ipv4Addr,
-) -> Option<(Identidad, String)> {
-    let (nombre, id, firma) = lee_respuesta(respuesta)?;
-    let id = id.or_else(|| ya.cloned())?;
-    (id.huella() == h
+    ahora: u64,
+) -> Option<Probado> {
+    let (nombre, raiz, serie, aval, firma) = lee_respuesta(respuesta)?;
+    let raiz = raiz.or_else(|| ya.raiz.clone())?;
+    let aval = aval.or_else(|| ya.aval.clone().filter(|a| a.serie == serie))?;
+    let clave = Identidad::de_bytes(&aval.publica)?;
+    (raiz.huella() == h
         && nombre == nombre_limpio(&nombre)
-        && identidad::verifica(&id, &mensaje(reto, &nombre, de, para), &firma))
-    .then_some((id, nombre))
+        && aval.uso == Uso::Firma
+        && aval.serie == serie
+        && aval.vigente(ahora)
+        && aval.de_raiz(&raiz)
+        && identidad::verifica(&clave, &mensaje(reto, &nombre, de, para, serie), &firma))
+    .then_some(Probado { raiz, aval, nombre })
 }
 
 fn v4(a: SocketAddr) -> Option<Ipv4Addr> {
@@ -441,19 +526,16 @@ fn azar() -> io::Result<[u8; 32]> {
 }
 
 /// Challenges the machine that announced `h` from `de`, on port `puerto`.
-pub fn reta(de: Ipv4Addr, puerto: u16, h: Huella, ya: Option<&Identidad>) -> Option<(Identidad, String)> {
+pub fn reta(de: Ipv4Addr, puerto: u16, h: Huella, ya: &Ya) -> Option<Probado> {
     let reto = azar().ok()?;
     let mut s = TcpStream::connect_timeout(&SocketAddr::from((de, puerto)), ESPERA).ok()?;
     s.set_read_timeout(Some(ESPERA)).ok()?;
     s.set_write_timeout(Some(ESPERA)).ok()?;
     let para = v4(s.local_addr().ok()?)?;
-    s.write_all(&pide(&reto, ya.is_none())).ok()?;
-    comprueba(&mut s, h, ya, &reto, de, para)
+    let tengo = ya.aval.as_ref().map_or(0, |a| a.serie);
+    s.write_all(&pide(&reto, ya.raiz.is_none(), tengo)).ok()?;
+    comprueba(&mut s, h, ya, &reto, de, para, ahora())
 }
-
-/// What a visible machine answers with: its seed and name, and the
-/// networks it answers in. `None` when it is not visible.
-pub type Respondo = Option<([u8; 32], String, Vec<Red>)>;
 
 /// Counts of answers per address, ten seconds at a time.
 #[derive(Default)]
@@ -484,37 +566,42 @@ impl Cupo {
 /// Answers one challenge on `s`, if this machine is visible in a network
 /// both ends are in and `ip` has not asked too often.
 pub fn atiende(s: &mut TcpStream, yo: &Respondo, cupo: &mut Cupo) -> Option<()> {
-    let (semilla, nombre, redes) = yo.as_ref()?;
+    let yo = yo.as_ref()?;
     let de = v4(s.local_addr().ok()?)?;
     let para = v4(s.peer_addr().ok()?)?;
-    if !redes.iter().any(|r| r.contiene(de) && r.contiene(para)) || !cupo.cabe(para, ahora()) {
+    if !yo.redes.iter().any(|r| r.contiene(de) && r.contiene(para)) || !cupo.cabe(para, ahora()) {
         return None;
     }
     s.set_read_timeout(Some(ESPERA)).ok()?;
     s.set_write_timeout(Some(ESPERA)).ok()?;
-    let mut p = [0u8; 37];
+    let mut p = [0u8; LARGO_PIDE];
     s.read_exact(&mut p).ok()?;
-    let (reto, con_clave) = lee_pide(&p)?;
-    s.write_all(&responde(semilla, nombre, &reto, con_clave, de, para)).ok()
+    let (reto, con_raiz, tengo) = lee_pide(&p)?;
+    s.write_all(&responde(yo, &reto, con_raiz, tengo, de, para)).ok()
 }
 
 // ── what is taken ────────────────────────────────────────────────────────────
 
-/// A machine proven, where, and when (seconds since the epoch).
+/// A machine proven, where, and when (seconds since the epoch), with the
+/// serial of its signing key; `revocada` when that serial is lower than
+/// one seen of it before.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Visto {
     pub huella: Huella,
     pub nombre: String,
     pub ip: Ipv4Addr,
     pub visto: u64,
+    pub serie: u32,
+    pub revocada: bool,
 }
 
-/// What the beacon has proven, the keys it proved them with, and the
-/// counts that keep a flood out.
+/// What the beacon has proven, the keys it proved them with, the highest
+/// serial seen of each machine, and the counts that keep a flood out.
 #[derive(Default)]
 pub struct Oyente {
     pub vistos: Vec<Visto>,
-    claves: HashMap<Huella, Identidad>,
+    claves: HashMap<Huella, Ya>,
+    pub series: HashMap<Huella, u32>,
     /// Packets taken this second, per address.
     cupo: HashMap<Ipv4Addr, (u64, u32)>,
 }
@@ -555,21 +642,33 @@ impl Oyente {
         }
     }
 
-    /// The key already proven for `h`, so it need not travel again.
-    pub fn clave(&self, h: &Huella) -> Option<&Identidad> {
-        self.claves.get(h)
+    /// What is held of `h` already, so it need not travel again.
+    pub fn ya(&self, h: &Huella) -> Ya {
+        self.claves.get(h).cloned().unwrap_or_default()
     }
 
-    /// A challenge answered: `id` is at `ip`, called `nombre`.
-    pub fn probado(&mut self, id: Identidad, nombre: String, ip: Ipv4Addr, ahora: u64) {
-        let huella = id.huella();
+    /// A challenge answered at `ip`. A serial lower than the highest seen
+    /// of that machine is listed as revoked. Returns whether the highest
+    /// serials changed, to be kept.
+    pub fn probado(&mut self, p: Probado, ip: Ipv4Addr, ahora: u64) -> bool {
+        let huella = p.raiz.huella();
         let estaba = self.vistos.iter().any(|v| v.huella == huella);
         if !estaba && self.vistos.len() >= MAX_MAQUINAS {
-            return;
+            return false;
+        }
+        let serie = p.aval.serie;
+        let maxima = self.series.get(&huella).copied().unwrap_or(0);
+        let revocada = serie < maxima;
+        let cabe = self.series.len() < MAX_RECUERDO || self.series.contains_key(&huella);
+        let sube = serie > maxima && cabe;
+        if sube {
+            self.series.insert(huella, serie);
         }
         self.vistos.retain(|v| v.huella != huella);
-        self.vistos.push(Visto { huella, nombre, ip, visto: ahora });
-        self.claves.insert(huella, id);
+        self.vistos.push(Visto { huella, nombre: p.nombre, ip, visto: ahora, serie, revocada });
+        let aval = (!revocada).then_some(p.aval);
+        self.claves.insert(huella, Ya { raiz: Some(p.raiz), aval });
+        sube
     }
 
     /// A challenge not answered: the machine is not at `ip` any more.
@@ -588,11 +687,13 @@ impl Oyente {
 
 // ── what is kept ─────────────────────────────────────────────────────────────
 
-/// [`CERCA`]'s text: `CÓDIGO<TAB>nombre<TAB>ip<TAB>probado`, one per line.
+/// [`CERCA`]'s text: `CÓDIGO<TAB>nombre<TAB>ip<TAB>probado<TAB>serie<TAB>estado`,
+/// one per line; the state is `ok` or `revocada`.
 pub fn texto_cerca(vistos: &[Visto]) -> String {
     let mut s = String::from("# lunarpanel --faro: las máquinas Eclipse probadas en la red.\n");
     for v in vistos {
-        s += &format!("{}\t{}\t{}\t{}\n", v.huella.codigo(), v.nombre, v.ip, v.visto);
+        let estado = if v.revocada { "revocada" } else { "ok" };
+        s += &format!("{}\t{}\t{}\t{}\t{}\t{estado}\n", v.huella.codigo(), v.nombre, v.ip, v.visto, v.serie);
     }
     s
 }
@@ -608,6 +709,8 @@ pub fn lee_cerca(texto: &str) -> Vec<Visto> {
                 nombre: nombre_limpio(c.next()?),
                 ip: c.next()?.parse().ok()?,
                 visto: c.next()?.parse().ok()?,
+                serie: c.next().and_then(|x| x.parse().ok()).unwrap_or(0),
+                revocada: c.next() == Some("revocada"),
             })
         })
         .collect()
@@ -898,10 +1001,63 @@ fn servidor(yo: Arc<Mutex<Respondo>>) {
     }
 }
 
+/// How often the daemon renews the keys that are running out.
+const RENUEVA: Duration = Duration::from_secs(3600);
+
+/// This machine's keys as the daemon uses them: read again when one of
+/// their files changes, and renewed every [`RENUEVA`] while the root is
+/// there.
+struct Mias {
+    dir: PathBuf,
+    marca: Vec<Option<SystemTime>>,
+    firma: Option<([u8; 32], Aval, Identidad)>,
+    propia: Option<Huella>,
+    renovado: Option<Instant>,
+}
+
+impl Mias {
+    fn new(dir: &Path) -> Self {
+        Mias { dir: dir.to_path_buf(), marca: Vec::new(), firma: None, propia: None, renovado: None }
+    }
+
+    fn al_dia(&mut self) {
+        let raiz = self.dir.join(identidad::RAIZ);
+        if self.renovado.is_none_or(|t| t.elapsed() >= RENUEVA) {
+            self.renovado = Some(Instant::now());
+            // Only keys there are: the root is the panel's to make.
+            if raiz.exists() || self.dir.join(identidad::VIEJA).exists() {
+                if let Err(e) = llaves::prepara(&self.dir, ahora()) {
+                    eprintln!("faro: {}: {e}", self.dir.display());
+                }
+            }
+        }
+        let ficheros = [
+            raiz.clone(),
+            identidad::fichero_pub(&raiz),
+            self.dir.join(Uso::Firma.fichero()),
+            self.dir.join(Uso::Firma.fichero_aval()),
+        ];
+        let marca: Vec<_> = ficheros
+            .iter()
+            .map(|f| std::fs::metadata(f).and_then(|m| m.modified()).ok())
+            .collect();
+        if marca != self.marca {
+            self.marca = marca;
+            self.firma = llaves::para_firmar(&self.dir).unwrap_or_else(|e| {
+                eprintln!("faro: {}: {e}", self.dir.display());
+                None
+            });
+            self.propia = self.firma.as_ref().map(|f| f.2.huella());
+        }
+    }
+}
+
 /// The daemon: listens for ever, announces and answers where [`CONF`]
-/// says, with the seed in `fichero_id`. Never returns; a network that is
-/// not there yet is waited for.
-pub fn corre(fichero_id: &Path) -> ! {
+/// says, with the keys in `dir`. Never returns; a network that is not
+/// there yet is waited for.
+pub fn corre(dir: &Path) -> ! {
+    let mut mias = Mias::new(dir);
+    let fichero_series = dir.join(llaves::SERIES);
     let yo: Arc<Mutex<Respondo>> = Arc::new(Mutex::new(None));
     {
         let yo = yo.clone();
@@ -920,8 +1076,11 @@ pub fn corre(fichero_id: &Path) -> ! {
         let mut unidas = Vec::new();
         une(&s, &redes(), &mut unidas);
         let _ = s.send_to(&paquete_pregunta(), SocketAddrV4::new(GRUPO, PUERTO));
-        let mut oyente = Oyente::default();
-        let (tx, rx) = mpsc::channel::<(Huella, Ipv4Addr, Option<(Identidad, String)>)>();
+        let mut oyente = Oyente {
+            series: llaves::lee_series(&std::fs::read_to_string(&fichero_series).unwrap_or_default()),
+            ..Oyente::default()
+        };
+        let (tx, rx) = mpsc::channel::<(Huella, Ipv4Addr, Option<Probado>)>();
         let mut pendientes: HashSet<Ipv4Addr> = HashSet::new();
         // What was announced, and where: what a goodbye is owed for.
         let mut anunciado: Vec<(Anuncio, Red)> = Vec::new();
@@ -931,8 +1090,8 @@ pub fn corre(fichero_id: &Path) -> ! {
         loop {
             let redes = redes();
             une(&s, &redes, &mut unidas);
-            let mio = identidad::semilla(fichero_id).ok().flatten();
-            let propia = mio.map(|m| Identidad::de_semilla(&m).huella());
+            mias.al_dia();
+            let propia = mias.propia;
             let nombre = nombre_limpio(&identidad::nombre());
             let donde = anunciables(&conf(Path::new(CONF)), &redes);
             let quiero: Vec<(Anuncio, Red)> = match propia {
@@ -946,8 +1105,14 @@ pub fn corre(fichero_id: &Path) -> ! {
                 None => Vec::new(),
             };
             if let Ok(mut y) = yo.lock() {
-                *y = match (mio, donde.is_empty()) {
-                    (Some(sem), false) => Some((sem, nombre.clone(), donde.clone())),
+                *y = match (&mias.firma, donde.is_empty()) {
+                    (Some((semilla, aval, raiz)), false) => Some(Yo {
+                        semilla: *semilla,
+                        aval: aval.clone(),
+                        raiz: raiz.clone(),
+                        nombre: nombre.clone(),
+                        redes: donde.clone(),
+                    }),
                     _ => None,
                 };
             }
@@ -996,9 +1161,9 @@ pub fn corre(fichero_id: &Path) -> ! {
                         }
                         pendientes.insert(from);
                         retos.fetch_add(1, Ordering::AcqRel);
-                        let (tx, retos, ya) = (tx.clone(), retos.clone(), oyente.clave(&a.huella).cloned());
+                        let (tx, retos, ya) = (tx.clone(), retos.clone(), oyente.ya(&a.huella));
                         std::thread::spawn(move || {
-                            let r = reta(from, a.puerto, a.huella, ya.as_ref());
+                            let r = reta(from, a.puerto, a.huella, &ya);
                             retos.fetch_sub(1, Ordering::AcqRel);
                             let _ = tx.send((a.huella, from, r));
                         });
@@ -1013,7 +1178,13 @@ pub fn corre(fichero_id: &Path) -> ! {
             for (h, ip, r) in rx.try_iter() {
                 pendientes.remove(&ip);
                 match r {
-                    Some((id, nombre)) => oyente.probado(id, nombre, ip, ahora()),
+                    Some(p) => {
+                        if oyente.probado(p, ip, ahora()) {
+                            if let Err(e) = escribe_atomico(&fichero_series, &llaves::texto_series(&oyente.series)) {
+                                eprintln!("faro: {}: {e}", fichero_series.display());
+                            }
+                        }
+                    }
                     None => oyente.fallido(h, ip),
                 }
             }

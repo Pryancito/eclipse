@@ -131,9 +131,9 @@ pub enum Tipo {
     /// The page of what opens each kind of file ([`crate::aperturas`]):
     /// `fichero` is `/etc/eclipse/openers`, `valores` the programs offered.
     Aperturas,
-    /// The page of the machine's identity ([`crate::identidad`]): its QR,
-    /// key, fingerprint and signature. `fichero`, when given, is where the seed
-    /// lives instead of `~/.e-keys/ml-dsa-87`.
+    /// The page of the machine's identity ([`crate::identidad`],
+    /// [`crate::llaves`]): its QR, fingerprint, signature and three keys.
+    /// `fichero`, when given, is the keys' folder instead of `~/.e-keys`.
     Identidad,
 }
 
