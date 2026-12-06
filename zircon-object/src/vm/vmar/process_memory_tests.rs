@@ -75,3 +75,28 @@ fn a_destroyed_region_answers_lookups_as_an_empty_one() {
         Err(ZxError::NOT_FOUND)
     );
 }
+
+/// A write into a page shared with a fork (`/proc/pid/mem`, ptrace) copies
+/// it and unmaps the old frame from every mapping of the object, the one
+/// written through included: `write_memory` held that mapping's lock across
+/// the write and waited on itself for ever.
+#[test]
+fn a_write_into_a_shared_page_through_the_mapping_copies_it() {
+    let root = VmAddressRegion::new_root();
+    let vmo = VmObject::new_paged(1);
+    vmo.test_write(0, 9);
+    let at = root
+        .map(
+            None,
+            vmo.clone(),
+            0,
+            PAGE_SIZE,
+            MMUFlags::READ | MMUFlags::WRITE,
+        )
+        .unwrap();
+    let fork = vmo.fork_share().unwrap();
+    assert_eq!(root.write_memory(at, &[4]), Ok(1));
+    let mut byte = [0u8; 1];
+    assert_eq!(root.read_memory(at, &mut byte), Ok(1));
+    assert_eq!((byte[0], fork.test_read(0)), (4, 9));
+}

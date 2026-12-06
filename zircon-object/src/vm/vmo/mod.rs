@@ -252,22 +252,26 @@ pub trait VMObjectTrait: Sync + Send {
         None
     }
 
-    /// The committed pages of `start..end`, in order, as `(page, paddr)`
-    /// into `out` until it is full: how many it holds, and the page to go
-    /// on from (`end` when there is nothing left). One look at the object
-    /// for many pages, where [`committed_paddr`](Self::committed_paddr)
+    /// The committed pages of `start..end`, in order, as `(page, paddr,
+    /// shared)` into `out` until it is full: how many it holds, and the page
+    /// to go on from (`end` when there is nothing left). One look at the
+    /// object for many pages, where [`committed_paddr`](Self::committed_paddr)
     /// takes its lock for each. Never commits.
+    ///
+    /// `shared`: a frame a flat copy-on-write fork shares with another
+    /// object, which must be mapped without `WRITE` (a write copies it);
+    /// one that [`committed_paddr`](Self::committed_paddr) does not answer for.
     fn committed_paddrs(
         &self,
         start: usize,
         end: usize,
-        out: &mut [(usize, PhysAddr)],
+        out: &mut [(usize, PhysAddr, bool)],
     ) -> (usize, usize) {
         let mut n = 0;
         let mut at = start;
         while at < end && n < out.len() {
             if let Some(paddr) = self.committed_paddr(at) {
-                out[n] = (at, paddr);
+                out[n] = (at, paddr, false);
                 n += 1;
             }
             at += 1;
@@ -281,6 +285,12 @@ pub trait VMObjectTrait: Sync + Send {
     /// guarantee those semantics return `NOT_SUPPORTED` and the caller falls
     /// back to an eager full copy.
     fn fork_copy(&self) -> ZxResult<Arc<dyn VMObjectTrait>> {
+        Err(ZxError::NOT_SUPPORTED)
+    }
+
+    /// [`fork_copy`](Self::fork_copy) that shares the committed frames
+    /// copy-on-write instead of copying them (`vmo/paged/flat_cow.rs`).
+    fn fork_share(&self) -> ZxResult<Arc<dyn VMObjectTrait>> {
         Err(ZxError::NOT_SUPPORTED)
     }
 
@@ -1181,7 +1191,7 @@ impl VmObject {
         &self,
         start: usize,
         end: usize,
-        out: &mut [(usize, PhysAddr)],
+        out: &mut [(usize, PhysAddr, bool)],
     ) -> (usize, usize) {
         self.trait_.committed_paddrs(start, end, out)
     }
@@ -1191,7 +1201,17 @@ impl VmObject {
     /// `NOT_SUPPORTED` when the backing object cannot provide those semantics,
     /// in which case the caller must do an eager full copy.
     pub fn fork_copy(self: &Arc<Self>) -> ZxResult<Arc<Self>> {
-        let trait_ = self.trait_.fork_copy()?;
+        self.forked(self.trait_.fork_copy()?)
+    }
+
+    /// [`Self::fork_copy`] sharing the committed frames copy-on-write (see
+    /// [`VMObjectTrait::fork_share`]).
+    pub fn fork_share(self: &Arc<Self>) -> ZxResult<Arc<Self>> {
+        self.forked(self.trait_.fork_share()?)
+    }
+
+    /// The child of a fork of this object, over `trait_`.
+    fn forked(self: &Arc<Self>, trait_: Arc<dyn VMObjectTrait>) -> ZxResult<Arc<Self>> {
         let len = trait_.len();
         Ok(Arc::new(VmObject {
             base: KObjectBase::with_signal(Signal::VMO_ZERO_CHILDREN),

@@ -92,6 +92,22 @@ pub fn cow_fork_enabled() -> bool {
     COW_FORK.load(Ordering::Relaxed)
 }
 
+/// Flat copy-on-write `fork` (`FORKCOW=flat`): the frames are shared and
+/// counted, with no tree (`vmo/paged/flat_cow.rs`). Off by default until it
+/// has run on real machines. Never on in libos, which has no page faults to
+/// copy a page on.
+static FLAT_COW_FORK: AtomicBool = AtomicBool::new(false);
+
+/// Turn flat copy-on-write `fork` on or off. Called once at boot.
+pub fn set_flat_cow_fork(enabled: bool) {
+    FLAT_COW_FORK.store(enabled && !cfg!(feature = "libos"), Ordering::Relaxed);
+}
+
+/// Whether flat copy-on-write `fork` is on.
+pub fn flat_cow_fork_enabled() -> bool {
+    FLAT_COW_FORK.load(Ordering::Relaxed)
+}
+
 /// Master switch for batching a fork's cross-CPU TLB shootdowns into one,
 /// settable from the kernel command line (`FORKGATHER=0`). Off, every mapping
 /// pays its own shootdown exactly as before — so the two behaviours can be
@@ -2528,10 +2544,17 @@ impl VmAddressRegion {
         if crate::task::is_vdso_vmo(map.vmo.id()) {
             return Err(ZxError::ACCESS_DENIED);
         }
-        let map_inner = map.inner.lock();
-        let vmo_offset = vaddr - map_inner.addr + map_inner.vmo_offset;
-        let size_limit = map_inner.addr + map_inner.size - vaddr;
-        let actual_size = buf.len().min(size_limit);
+        // The mapping's lock is let go of before the write: a write that
+        // copies a shared page unmaps the old one from every mapping of the
+        // object, this one included, and takes this lock to do it.
+        let (vmo_offset, actual_size) = {
+            let map_inner = map.inner.lock();
+            let size_limit = map_inner.addr + map_inner.size - vaddr;
+            (
+                vaddr - map_inner.addr + map_inner.vmo_offset,
+                buf.len().min(size_limit),
+            )
+        };
         map.vmo.write(vmo_offset, &buf[0..actual_size])?;
         Ok(actual_size)
     }
@@ -2869,14 +2892,20 @@ impl VmMapping {
         let page_num = inner.size / PAGE_SIZE;
         let vmo_offset = inner.vmo_offset / PAGE_SIZE;
         let end = vmo_offset + page_num;
-        let mut found = [(0usize, 0 as PhysAddr); FORK_MAP_BATCH];
+        let mut found = [(0usize, 0 as PhysAddr, false); FORK_MAP_BATCH];
         let mut batch = [(0 as VirtAddr, 0 as PhysAddr, MMUFlags::empty()); FORK_MAP_BATCH];
         let mut at = vmo_offset;
         while at < end {
             let (n, next) = self.vmo.committed_paddrs(at, end, &mut found);
-            for (slot, &(page, paddr)) in batch.iter_mut().zip(&found[..n]) {
+            for (slot, &(page, paddr, shared)) in batch.iter_mut().zip(&found[..n]) {
                 let i = page - vmo_offset;
-                *slot = (inner.addr + i * PAGE_SIZE, paddr, inner.flags[i]);
+                let mut flags = inner.flags[i];
+                // A frame shared copy-on-write: the first write faults and
+                // copies it (`vmo/paged/flat_cow.rs`).
+                if shared {
+                    flags.remove(MMUFlags::WRITE);
+                }
+                *slot = (inner.addr + i * PAGE_SIZE, paddr, flags);
             }
             page_table
                 .map_pages(&batch[..n])
@@ -3930,8 +3959,16 @@ impl VmMapping {
         FORK_EAGER_MAPPINGS.fetch_add(1, Ordering::Relaxed);
         FORK_EAGER_BYTES.fetch_add(self.vmo.len() as u64, Ordering::Relaxed);
         let _eager = EagerPhase(eager_t0);
-        Ok(match self.vmo.fork_copy() {
+        let forked = if FLAT_COW_FORK.load(Ordering::Relaxed) {
+            self.vmo.fork_share()
+        } else {
+            self.vmo.fork_copy()
+        };
+        Ok(match forked {
             Ok(vmo) => vmo,
+            // No frame (or no heap) for it: the full copy below would need
+            // more of both.
+            Err(ZxError::NO_MEMORY) => return Err(ZxError::NO_MEMORY),
             Err(_) => {
                 // Eager full copy fallback (slices, contiguous, clone trees,
                 // pinned or non-Origin vmos). `read` commits / fills from the
