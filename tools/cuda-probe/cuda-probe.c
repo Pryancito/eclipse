@@ -39,8 +39,10 @@
 //             (mma, a prompt), and a CUDA graph (how llama.cpp decodes).
 //   latency   what a launch costs, and a launch and the wait for it.
 //   peer      with two GPUs or more, the very last check: 64 MiB
-//             GPU 0 -> GPU 1 with cuMemcpyPeer, and again with peer access
-//             when the RM gives it.
+//             GPU 0 -> GPU 1 by hand, then the pieces libcuda stages a peer
+//             copy with (a pinned buffer both contexts use, an event of
+//             GPU 0 that GPU 1 waits on), then cuMemcpyPeer of 4 KiB and
+//             of 64 MiB, and again with peer access when the RM gives it.
 //   sleeping  a launch and a wait that sleeps (CU_EVENT_BLOCKING_SYNC)
 //             instead of spinning: the wake needs the GPU's nonstall
 //             interrupt, which the kernel polls for while somebody waits
@@ -295,6 +297,8 @@ static CUresult (*d_ctx_set)(CUcontext);
 static CUresult (*d_copy_peer)(CUdeviceptr, CUcontext, CUdeviceptr, CUcontext, size_t);
 static CUresult (*d_enable_peer)(CUcontext, unsigned);
 static CUresult (*d_disable_peer)(CUcontext);
+static CUresult (*d_host_alloc)(void **, size_t, unsigned);
+static CUresult (*d_stream_wait)(CUstream, CUevent, unsigned);
 
 #define DEEP_SYM(var, name) (var = (__typeof__(var))sym(name)) != NULL
 
@@ -325,7 +329,8 @@ static int deep_symbols(void)
            DEEP_SYM(d_set_access, "cuMemSetAccess") && DEEP_SYM(d_alloc_managed, "cuMemAllocManaged") &&
            DEEP_SYM(d_advise, "cuMemAdvise") && DEEP_SYM(d_prefetch, "cuMemPrefetchAsync") &&
            DEEP_SYM(d_ctx_set, "cuCtxSetCurrent") && DEEP_SYM(d_copy_peer, "cuMemcpyPeer") &&
-           DEEP_SYM(d_enable_peer, "cuCtxEnablePeerAccess") && DEEP_SYM(d_disable_peer, "cuCtxDisablePeerAccess");
+           DEEP_SYM(d_enable_peer, "cuCtxEnablePeerAccess") && DEEP_SYM(d_disable_peer, "cuCtxDisablePeerAccess") &&
+           DEEP_SYM(d_host_alloc, "cuMemHostAlloc") && DEEP_SYM(d_stream_wait, "cuStreamWaitEvent");
 }
 
 // The check under way, for the watchdog to name.
@@ -1001,6 +1006,9 @@ static int deep_peer(CUdevice d0, CUdevice d1, int can_peer)
     deep_begin("peer");
     CUcontext c0 = NULL, c1 = NULL;
     CUdeviceptr a0 = 0, a1 = 0;
+    CUstream s0 = NULL, s1 = NULL;
+    CUevent e0 = NULL;
+    void *pin = NULL;
     unsigned *h = malloc(DEEP_BYTES), *back = malloc(DEEP_BYTES);
     int ok = h && back;
     if (!ok)
@@ -1027,12 +1035,63 @@ static int deep_peer(CUdevice d0, CUdevice d1, int can_peer)
         ok = ok && deep_call("DtoH", d_dtoh(back, a1, DEEP_BYTES)) && deep_same(back, h, DEEP_WORDS);
         if (ok)
             printf("  peer       both contexts at once, 64 MiB copied by hand through the host  ok\n");
+        // What libcuda does instead when the RM gives no peer access: GPU 0
+        // copies into a pinned buffer every context can use, records an
+        // event, and GPU 1's stream waits on that event before it copies
+        // out. Each piece alone, so a hang names it. GPU 1's buffer already
+        // holds the data from the copy above, so every check below clears it
+        // first: a copy that did nothing would pass otherwise.
+        deep_begin("peer (pinned buffer both contexts use)");
+        memset(back, 0, DEEP_BYTES);
+        ok = ok && deep_call("cuCtxSetCurrent", d_ctx_set(c0)) &&
+             deep_call("cuMemHostAlloc", d_host_alloc(&pin, DEEP_BYTES, 1 /* PORTABLE */)) &&
+             deep_call("DtoH", d_dtoh(pin, a0, DEEP_BYTES)) && deep_call("cuCtxSetCurrent", d_ctx_set(c1)) &&
+             deep_call("HtoD (clear)", d_htod(a1, back, DEEP_BYTES)) &&
+             deep_call("HtoD", d_htod(a1, pin, DEEP_BYTES));
+        memset(back, 0, DEEP_BYTES);
+        ok = ok && deep_call("DtoH", d_dtoh(back, a1, DEEP_BYTES)) && deep_same(back, h, DEEP_WORDS);
+        if (ok)
+            printf("  peer       a pinned buffer used by both contexts  ok\n");
+        deep_begin("peer (GPU 1 waits on an event of GPU 0)");
+        if (pin)
+            memset(pin, 0, DEEP_BYTES);
+        memset(back, 0, DEEP_BYTES);
+        ok = ok && deep_call("cuCtxSetCurrent", d_ctx_set(c1)) &&
+             deep_call("HtoD (clear)", d_htod(a1, back, DEEP_BYTES)) &&
+             deep_call("cuCtxSetCurrent", d_ctx_set(c0)) &&
+             deep_call("cuStreamCreate", d_stream_create(&s0, 0)) &&
+             deep_call("cuEventCreate", d_event_create(&e0, 2 /* DISABLE_TIMING */)) &&
+             deep_call("cuCtxSetCurrent", d_ctx_set(c1)) &&
+             deep_call("cuStreamCreate", d_stream_create(&s1, 0)) &&
+             deep_call("cuCtxSetCurrent", d_ctx_set(c0)) &&
+             deep_call("DtoH async", d_dtoh_async(pin, a0, DEEP_BYTES, s0)) &&
+             deep_call("cuEventRecord", d_event_record(e0, s0)) &&
+             deep_call("cuCtxSetCurrent", d_ctx_set(c1)) &&
+             deep_call("cuStreamWaitEvent", d_stream_wait(s1, e0, 0)) &&
+             deep_call("HtoD async", d_htod_async(a1, pin, DEEP_BYTES, s1)) &&
+             deep_call("cuStreamSynchronize", d_stream_sync(s1));
+        memset(back, 0, DEEP_BYTES);
+        ok = ok && deep_call("DtoH", d_dtoh(back, a1, DEEP_BYTES)) && deep_same(back, h, DEEP_WORDS);
+        if (ok)
+            printf("  peer       GPU 1's stream waited on GPU 0's event  ok\n");
+        // A one-page cuMemcpyPeer before the 64 MiB one: whether the hang
+        // needs a big copy or not.
+        deep_begin("peer (cuMemcpyPeer 4 KiB)");
+        memset(back, 0, 4096);
+        ok = ok && deep_call("cuCtxSetCurrent", d_ctx_set(c1)) && deep_call("HtoD", d_htod(a1, back, 4096)) &&
+             deep_call("cuMemcpyPeer", d_copy_peer(a1, c1, a0, c0, 4096)) && deep_call("sync", d_ctx_sync()) &&
+             deep_call("DtoH", d_dtoh(back, a1, 4096)) && deep_same(back, h, 1024);
+        if (ok)
+            printf("  peer       4 KiB with cuMemcpyPeer  ok\n");
     }
     for (int direct = 0; ok && direct <= can_peer; direct++) {
         if (direct)
             ok = deep_call("cuCtxEnablePeerAccess", d_enable_peer(c0, 0));
         memset(back, 0, DEEP_BYTES);
         deep_begin("peer (cuMemcpyPeer)");
+        ok = ok && deep_call("cuCtxSetCurrent", d_ctx_set(c1)) &&
+             deep_call("HtoD (clear)", d_htod(a1, back, DEEP_BYTES)) &&
+             deep_call("sync", d_ctx_sync()); // a pageable HtoD may still be in flight
         double t0 = now_us();
         ok = ok && deep_call("cuMemcpyPeer", d_copy_peer(a1, c1, a0, c0, DEEP_BYTES)) &&
              deep_call("sync", d_ctx_sync());
@@ -1047,10 +1106,20 @@ static int deep_peer(CUdevice d0, CUdevice d1, int can_peer)
             d_disable_peer(c0);
     }
     deep_begin("peer (teardown)");
-    if (a1) {
+    if (s1 || a1)
         d_ctx_set(c1);
+    if (s1)
+        d_stream_destroy(s1);
+    if (a1)
         d_free(a1);
-    }
+    if (c0)
+        d_ctx_set(c0);
+    if (e0)
+        d_event_destroy(e0);
+    if (s0)
+        d_stream_destroy(s0);
+    if (pin)
+        d_free_host(pin);
     if (c1)
         d_ctx_destroy(c1);
     if (a0) {
