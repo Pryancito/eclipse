@@ -67,6 +67,9 @@ pub const MAX_POR_IP: u32 = 5;
 pub const MAX_POR_PAQUETE: usize = 4;
 /// Machines kept.
 pub const MAX_MAQUINAS: usize = 64;
+/// At most this many keys' last times, and this many addresses counted in
+/// one second: past it, what is new waits.
+pub const MAX_RECUERDO: usize = 1024;
 /// Whether, and in which network, this machine announces itself.
 pub const CONF: &str = "/etc/eclipse/faro";
 /// The machines heard, for the panel.
@@ -91,15 +94,17 @@ pub struct Anuncio {
 }
 
 impl Anuncio {
-    /// What is signed: the key, the name, the address and the time, one
-    /// per line.
-    pub fn mensaje(&self) -> Vec<u8> {
+    /// What is signed: the key, the name, the address, the time and
+    /// whether it is a goodbye, one per line. The goodbye is signed so that
+    /// an announcement replayed with its TTL set to 0 takes nobody off.
+    pub fn mensaje(&self, adios: bool) -> Vec<u8> {
         format!(
-            "eclipse-faro-2\n{}\n{}\n{}\n{}",
+            "eclipse-faro-3\n{}\n{}\n{}\n{}\n{}",
             base32(&self.id.publica),
             self.nombre,
             self.ip,
-            self.t
+            self.t,
+            if adios { "adios" } else { "hola" }
         )
         .into_bytes()
     }
@@ -186,7 +191,7 @@ fn registro(out: &mut Vec<u8>, nombre: &[&str], tipo: u16, clase: u16, ttl: u32,
 }
 
 /// The announcement of `a`, signed `firma`, as an mDNS response. A TTL of
-/// 0 says the machine is leaving.
+/// 0 says the machine is leaving, and `firma` must sign that too.
 pub fn paquete_anuncio(a: &Anuncio, firma: &[u8; 64], ttl: u32) -> Vec<u8> {
     let inst = a.instancia();
     let nombre_inst = [inst.as_str(), SERVICIO[0], SERVICIO[1], SERVICIO[2]];
@@ -196,7 +201,7 @@ pub fn paquete_anuncio(a: &Anuncio, firma: &[u8; 64], ttl: u32) -> Vec<u8> {
     registro(&mut p, &SERVICIO, T_PTR, C_IN, ttl, &ptr);
     let mut txt = Vec::new();
     for s in [
-        "v=2".to_string(),
+        "v=3".to_string(),
         format!("k={}", base32(&a.id.publica)),
         format!("n={}", a.nombre),
         format!("a={}", a.ip),
@@ -274,8 +279,8 @@ pub struct Lectura {
 }
 
 /// The announcement in a TXT record's data, if it is one and it is signed
-/// by the key it carries.
-fn anuncio_de_txt(d: &[u8]) -> Option<Anuncio> {
+/// by the key it carries, as a goodbye when `ttl` is 0.
+fn anuncio_de_txt(d: &[u8], ttl: u32) -> Option<Anuncio> {
     let mut campos: HashMap<&str, &str> = HashMap::new();
     let mut i = 0;
     while i < d.len() {
@@ -286,7 +291,7 @@ fn anuncio_de_txt(d: &[u8]) -> Option<Anuncio> {
             campos.insert(k, v);
         }
     }
-    if campos.get("v") != Some(&"2") {
+    if campos.get("v") != Some(&"3") {
         return None;
     }
     let publica: [u8; 32] = de_base32(campos.get("k")?)?.try_into().ok()?;
@@ -297,7 +302,7 @@ fn anuncio_de_txt(d: &[u8]) -> Option<Anuncio> {
         ip: campos.get("a")?.parse().ok()?,
         t: campos.get("t")?.parse().ok()?,
     };
-    (an.nombre == nombre_limpio(&an.nombre) && identidad::verifica(&an.id, &an.mensaje(), &firma))
+    (an.nombre == nombre_limpio(&an.nombre) && identidad::verifica(&an.id, &an.mensaje(ttl == 0), &firma))
         .then_some(an)
 }
 
@@ -328,7 +333,7 @@ pub fn lee(p: &[u8]) -> Option<Lectura> {
         let del_servicio = n.len() == SERVICIO.len() + 1 && es_servicio(&n[1..]);
         if tipo == T_TXT && del_servicio && comprobados < MAX_POR_PAQUETE {
             comprobados += 1;
-            if let Some(a) = anuncio_de_txt(datos) {
+            if let Some(a) = anuncio_de_txt(datos, ttl) {
                 if n[0].eq_ignore_ascii_case(&a.instancia()) {
                     out.anuncios.push((a, ttl));
                 }
@@ -351,7 +356,8 @@ pub struct Visto {
 #[derive(Default)]
 pub struct Oyente {
     pub vistos: Vec<Visto>,
-    /// The last time signed taken, per key: what makes a replay fail.
+    /// The last time signed taken, per key: what makes a replay fail. Kept
+    /// while that time is still inside [`VENTANA`], at most [`MAX_RECUERDO`].
     ultimo_t: HashMap<[u8; 32], u64>,
     /// Packets taken this second, per address.
     cupo: HashMap<Ipv4Addr, (u64, u32)>,
@@ -364,8 +370,13 @@ impl Oyente {
         if !redes.iter().any(|r| r.contiene(from)) {
             return false;
         }
-        if self.cupo.len() > 1024 {
-            self.cupo.clear();
+        if self.cupo.len() >= MAX_RECUERDO && !self.cupo.contains_key(&from) {
+            // Only the counts of seconds gone may go: forgetting this
+            // second's would let an address past its limit.
+            self.cupo.retain(|_, c| c.0 == ahora);
+            if self.cupo.len() >= MAX_RECUERDO {
+                return false;
+            }
         }
         let c = self.cupo.entry(from).or_insert((ahora, 0));
         if c.0 != ahora {
@@ -392,8 +403,13 @@ impl Oyente {
         if !estaba && !adios && self.vistos.len() >= MAX_MAQUINAS {
             return false;
         }
-        if self.ultimo_t.len() > 4 * MAX_MAQUINAS {
-            self.ultimo_t.retain(|k, _| self.vistos.iter().any(|v| v.anuncio.id.publica == *k));
+        if ultimo.is_none() && self.ultimo_t.len() >= MAX_RECUERDO {
+            // A time can be forgotten once it is outside the window: a
+            // replay of it is refused by the window itself.
+            self.ultimo_t.retain(|_, t| t.saturating_add(VENTANA) >= ahora);
+            if self.ultimo_t.len() >= MAX_RECUERDO {
+                return false;
+            }
         }
         self.ultimo_t.insert(a.id.publica, a.t);
         self.vistos.retain(|v| v.anuncio.id != a.id);
@@ -476,8 +492,8 @@ fn escribe_atomico(path: &Path, texto: &str) -> io::Result<()> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Conf {
     pub visible: bool,
-    /// The network it was made visible in; `None` in a file from before
-    /// this was kept, which announces in every network.
+    /// The network it was made visible in. Visible is never without one:
+    /// a file from before it was kept reads as hidden.
     pub red: Option<Red>,
 }
 
@@ -489,9 +505,10 @@ pub fn conf(path: &Path) -> Conf {
             .find(|(a, _)| a.trim() == k)
             .map(|(_, v)| v.trim().to_string())
     };
+    let red = get("red").and_then(|r| Red::de_texto(&r));
     Conf {
-        visible: matches!(get("visible").as_deref(), Some("si" | "sí")),
-        red: get("red").and_then(|r| Red::de_texto(&r)),
+        visible: red.is_some() && matches!(get("visible").as_deref(), Some("si" | "sí")),
+        red,
     }
 }
 
@@ -500,8 +517,12 @@ pub fn visible(path: &Path) -> bool {
     conf(path).visible
 }
 
-/// Turns announcing on, in network `red`, or off.
+/// Turns announcing on, in network `red`, or off. On needs a network: with
+/// none it would announce in whichever came next.
 pub fn pon_visible(path: &Path, si: bool, red: Option<Red>) -> io::Result<()> {
+    if si && red.is_none() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "sin red"));
+    }
     let mut t = format!(
         "# Eclipse OS: si esta máquina se anuncia en la red local (lunarpanel --faro),\n\
          # y en qué red: fuera de ella no se anuncia.\n\
@@ -521,9 +542,18 @@ pub fn anunciables(c: &Conf, redes: &[Red]) -> Vec<Red> {
     }
     redes
         .iter()
-        .filter(|r| c.red.is_none_or(|m| m.misma(r)))
+        .filter(|r| c.red.is_some_and(|m| m.misma(r)))
         .copied()
         .collect()
+}
+
+/// A key as [`CONOCIDAS`] keeps it: a code, or the `ECLIPSE:` code of
+/// before the check bytes, which a file written then still has.
+fn id_guardado(s: &str) -> Option<Identidad> {
+    Identidad::de_codigo(s).or_else(|| {
+        let publica = de_base32(s.strip_prefix("ECLIPSE:")?)?.try_into().ok()?;
+        Some(Identidad { publica })
+    })
 }
 
 /// The keys in [`CONOCIDAS`] and the names they were known by: one code
@@ -534,7 +564,7 @@ pub fn conocidas(path: &Path) -> Vec<(Identidad, String)> {
         .lines()
         .filter_map(|l| {
             let mut w = l.split_whitespace();
-            let id = Identidad::de_codigo(w.next()?)?;
+            let id = id_guardado(w.next()?)?;
             Some((id, w.next().map(nombre_limpio).unwrap_or_default()))
         })
         .collect()
@@ -548,7 +578,7 @@ pub fn alterna_conocida(path: &Path, a: &Anuncio) -> io::Result<bool> {
     let es = |l: &str| {
         l.split_whitespace()
             .next()
-            .and_then(Identidad::de_codigo)
+            .and_then(id_guardado)
             .is_some_and(|i| i == a.id)
     };
     let estaba = texto.lines().any(es);
@@ -613,7 +643,8 @@ pub fn redes() -> Vec<Red> {
 }
 
 /// A UDP socket on 0.0.0.0:5353 with SO_REUSEADDR (an Avahi on the same
-/// machine keeps working), member of the mDNS group.
+/// machine keeps working). It joins the mDNS group card by card: see
+/// [`une`].
 fn socket() -> io::Result<UdpSocket> {
     use std::os::fd::FromRawFd;
     // SAFETY: plain socket calls on a descriptor this function owns.
@@ -651,10 +682,29 @@ fn socket() -> io::Result<UdpSocket> {
     if r != 0 {
         return Err(io::Error::last_os_error());
     }
-    s.join_multicast_v4(&GRUPO, &Ipv4Addr::UNSPECIFIED)?;
     s.set_multicast_ttl_v4(255)?;
     s.set_read_timeout(Some(Duration::from_secs(1)))?;
     Ok(s)
+}
+
+/// Keeps `s` in the mDNS group on every card of `redes`, and on no other:
+/// one membership hears only one card. `unidas` is where it is now.
+fn une(s: &UdpSocket, redes: &[Red], unidas: &mut Vec<Ipv4Addr>) {
+    unidas.retain(|ip| {
+        let sigue = redes.iter().any(|r| r.ip == *ip);
+        if !sigue {
+            let _ = s.leave_multicast_v4(&GRUPO, ip);
+        }
+        sigue
+    });
+    for r in redes {
+        if !unidas.contains(&r.ip) {
+            match s.join_multicast_v4(&GRUPO, &r.ip) {
+                Ok(()) => unidas.push(r.ip),
+                Err(e) => eprintln!("faro: grupo en {}: {e}", r.ip),
+            }
+        }
+    }
 }
 
 /// Sends what follows out of the card with address `ip`.
@@ -688,7 +738,7 @@ fn envia(s: &UdpSocket, sem: &[u8; 32], red: Red, ttl: u32) -> io::Result<()> {
         ip: red.ip,
         t: ahora(),
     };
-    let f = identidad::firma(sem, &a.mensaje());
+    let f = identidad::firma(sem, &a.mensaje(ttl == 0));
     por_tarjeta(s, red.ip)?;
     s.send_to(&paquete_anuncio(&a, &f, ttl), SocketAddrV4::new(GRUPO, PUERTO))
         .map(|_| ())
@@ -706,6 +756,8 @@ pub fn corre(fichero_id: &Path) -> ! {
                 continue;
             }
         };
+        let mut unidas = Vec::new();
+        une(&s, &redes(), &mut unidas);
         let _ = s.send_to(&paquete_pregunta(), SocketAddrV4::new(GRUPO, PUERTO));
         let mut oyente = Oyente::default();
         // What was announced, and where: what a goodbye is owed for.
@@ -715,6 +767,7 @@ pub fn corre(fichero_id: &Path) -> ! {
         let mut escrito = String::new();
         loop {
             let redes = redes();
+            une(&s, &redes, &mut unidas);
             let mio = identidad::semilla(fichero_id).ok().flatten();
             let quiero: Vec<([u8; 32], Red)> = match mio {
                 Some(sem) => anunciables(&conf(Path::new(CONF)), &redes)
