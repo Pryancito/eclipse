@@ -423,12 +423,14 @@ fn made_when_read(inode: &Arc<dyn INode>) -> bool {
 }
 
 fn cache_key(inode: &Arc<dyn INode>) -> (usize, usize) {
-    cache_key_from(inode, inode.metadata().ok().as_ref())
+    cache_key_from(&**inode, inode.metadata().ok().as_ref())
 }
 
 /// [`cache_key`], from metadata already asked for.
-fn cache_key_from(inode: &Arc<dyn INode>, md: Option<&Metadata>) -> (usize, usize) {
-    let by_pointer = (Arc::as_ptr(inode) as *const () as usize, usize::MAX);
+/// By reference, so `read_as_vmo` finds the same cache: the pointer key is
+/// the inode's address, which is what `Arc::as_ptr` gives.
+fn cache_key_from(inode: &dyn INode, md: Option<&Metadata>) -> (usize, usize) {
+    let by_pointer = (inode as *const dyn INode as *const () as usize, usize::MAX);
     match md {
         Some(md) if md.inode != 0 && md.type_ == FileType::File => {
             let fs = inode.fs();
@@ -486,6 +488,23 @@ lazy_static::lazy_static! {
 /// whichever test lost the race rather than anything that was broken.
 #[cfg(test)]
 pub(super) static REGISTRY_TEST_LOCK: lock::Mutex<()> = lock::Mutex::new(());
+
+/// A store through a `MAP_SHARED` mapping of `inode`: in its page cache, not
+/// the inode. Hands back the mapping and the registry lock (no pruning).
+#[cfg(test)]
+pub(crate) fn store_through_mapping(
+    inode: &Arc<dyn INode>,
+    offset: usize,
+    bytes: &[u8],
+) -> (Arc<VmObject>, lock::MutexGuard<'static, ()>) {
+    let guard = REGISTRY_TEST_LOCK.lock();
+    let size = inode.metadata().unwrap().size;
+    let vmo = inode_cache_vmo(inode, "mapped", size, 0, size, true)
+        .expect("the cache vmo should have been created");
+    vmo.write(offset, bytes)
+        .expect("storing through the mapping failed");
+    (vmo, guard)
+}
 
 /// Entry count and committed bytes held by the MAP_SHARED file-VMO registry.
 ///
@@ -687,13 +706,18 @@ fn grow_cache_vmo(vmo: &Arc<VmObject>, end: usize) -> bool {
 
 /// The page cache of `inode`, if one exists. Never creates one.
 pub(super) fn cache_vmo_of(inode: &Arc<dyn INode>) -> Option<Arc<VmObject>> {
+    cache_vmo_of_ref(&**inode)
+}
+
+/// [`cache_vmo_of`], for a reader that holds the inode only by reference.
+fn cache_vmo_of_ref(inode: &dyn INode) -> Option<Arc<VmObject>> {
     // The key first, with no lock held: it asks the inode for its
     // metadata, which on a network filesystem (or a served one) is a
     // question to somebody else that gives the CPU away while it waits.
     // Asked inside the lock, the next task to look a cache up spun on a
     // lock whose holder was waiting for a reply: the kernel stopped at the
     // second write of a `cp` onto an NFS mount.
-    let key = cache_key(inode);
+    let key = cache_key_from(inode, inode.metadata().ok().as_ref());
     SHARED_FILE_VMOS
         .lock()
         .get(&key)
@@ -709,11 +733,17 @@ pub(super) fn cache_vmo_of(inode: &Arc<dyn INode>) -> Option<Arc<VmObject>> {
 /// Without this, mmap and read were two copies of the file: a store through
 /// a mapping was invisible to `pread` until the cache was evicted
 /// (`firefox-probe`: "pread() sees stores made through a mapping").
-pub(crate) fn cache_overlay_read(inode: &Arc<dyn INode>, offset: usize, buf: &mut [u8]) {
+///
+/// `execve` reads the image through here too (`read_as_vmo` and the
+/// loader's preflight): a linker that writes its output through a
+/// `MAP_SHARED` mapping (`lld` does by default) leaves the program in the
+/// page cache, and the inode alone still held the zeros of the `ftruncate`,
+/// so the exec answered ENOEXEC and the shell ran the binary as a script.
+pub(crate) fn cache_overlay_read(inode: &dyn INode, offset: usize, buf: &mut [u8]) {
     if buf.is_empty() {
         return;
     }
-    let Some(vmo) = cache_vmo_of(inode) else {
+    let Some(vmo) = cache_vmo_of_ref(inode) else {
         return;
     };
     let end = offset + buf.len();
@@ -867,7 +897,7 @@ pub(crate) fn cache_overlay_write(inode: &Arc<dyn INode>, offset: usize, buf: &[
     // is a round trip.
     let md = inode.metadata().ok();
     forget_exec_image(md.as_ref());
-    let key = cache_key_from(inode, md.as_ref());
+    let key = cache_key_from(&**inode, md.as_ref());
     let Some(vmo) = SHARED_FILE_VMOS
         .lock()
         .get(&key)
@@ -1915,7 +1945,7 @@ impl FileLike for File {
             let _turn = disk_read_turn(&inode).await;
             inode.read_at_atime(offset as usize, buf, atime)?
         };
-        cache_overlay_read(&inode, offset as usize, &mut buf[..len]);
+        cache_overlay_read(&*inode, offset as usize, &mut buf[..len]);
 
         let mut inner = self.inner.write();
         inner.offset += len as u64;
@@ -2038,7 +2068,7 @@ impl FileLike for File {
                 };
                 match read {
                     Ok(read_len) => {
-                        cache_overlay_read(&inode, offset as usize, &mut buf[..read_len]);
+                        cache_overlay_read(&*inode, offset as usize, &mut buf[..read_len]);
                         return Ok(read_len);
                     }
                     Err(FsError::Again) => {
@@ -2062,7 +2092,7 @@ impl FileLike for File {
             let _turn = disk_read_turn(&inode).await;
             inode.read_at_atime(offset as usize, buf, atime)?
         };
-        cache_overlay_read(&inode, offset as usize, &mut buf[..len]);
+        cache_overlay_read(&*inode, offset as usize, &mut buf[..len]);
         Ok(len)
     }
 

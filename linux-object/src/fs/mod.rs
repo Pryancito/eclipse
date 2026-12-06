@@ -204,6 +204,9 @@ pub fn drm_fd_desc(f: &alloc::sync::Arc<dyn FileLike>) -> Option<alloc::string::
     None
 }
 pub use eventfd::{wait_for_write_room, EventFd};
+pub(crate) use file::cache_overlay_read;
+#[cfg(test)]
+pub(crate) use file::store_through_mapping;
 pub use file::{
     cache_truncate, fs_grow_error, sync_shared_file_vmo, File, OpenFlags, PollEvents, SeekFrom,
     WriteTurn,
@@ -2665,6 +2668,10 @@ impl INodeExt for dyn INode {
         while offset < size {
             let len = (size - offset).min(buf.len());
             let read_len = self.read_at(offset, &mut buf[..len])?;
+            // What the file holds is what its page cache holds: bytes stored
+            // through a `MAP_SHARED` mapping (a linker's output) live there
+            // until written back, and `read(2)` already sees them.
+            file::cache_overlay_read(self, offset, &mut buf[..read_len]);
             // A mid-file EOF used to return a VMO whose tail was still demand
             // zero. Exec then borrowed that image: the ELF header and early
             // `.text` were fine, but later `.rodata` (busybox ash's
@@ -3197,7 +3204,7 @@ mod tests {
 
         let tty: Arc<dyn INode> = Arc::new(Tty);
         let mut buf = [0u8; 16];
-        super::file::cache_overlay_read(&tty, 0, &mut buf);
+        super::file::cache_overlay_read(&*tty, 0, &mut buf);
         super::file::cache_overlay_write(&tty, 0, b"hello, world");
         super::file::cache_truncate(&tty, 0);
         assert_eq!(buf, [0u8; 16]);
@@ -3393,6 +3400,35 @@ mod tests {
         let mut back = alloc::vec![0u8; data.len()];
         vmo.read(0, &mut back).unwrap();
         assert!(back == data, "read_as_vmo returned different bytes");
+    }
+
+    /// The image `execve` copies is the file as `read(2)` sees it, page
+    /// cache included. `lld` writes its output through a `MAP_SHARED`
+    /// mapping of a file it `ftruncate`d: until that is written back the
+    /// program is in the cache and the inode still holds zeros, and an exec
+    /// copied the zeros. Compiling Eclipse inside Eclipse failed on that,
+    /// the shell running the freshly linked `xtask` as a script.
+    #[test]
+    fn read_as_vmo_sees_stores_through_a_mapping() {
+        use super::INodeExt;
+        use rcore_fs::vfs::{FileSystem, FileType};
+        use rcore_fs_ramfs::RamFS;
+
+        let fs = RamFS::new();
+        let file = fs
+            .root_inode()
+            .create("linked", FileType::File, 0o755)
+            .unwrap();
+        file.resize(2 * 4096 + 100).unwrap();
+        let (_mapping, _lock) = super::store_through_mapping(&file, 4096 - 2, b"\x7fELF");
+        let mut inode_bytes = [0u8; 4];
+        file.read_at(4096 - 2, &mut inode_bytes).unwrap();
+        assert_eq!(inode_bytes, [0; 4], "the store reached the inode itself");
+
+        let vmo = file.read_as_vmo().unwrap();
+        let mut back = [0u8; 4];
+        vmo.read(4096 - 2, &mut back).unwrap();
+        assert_eq!(&back, b"\x7fELF", "exec copied the inode, not the file");
     }
 
     /// Mid-file EOF must fail the exec image read, not hand back a VMO whose
