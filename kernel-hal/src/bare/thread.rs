@@ -30,6 +30,14 @@ hal_fn_impl! {
             percpu::current().current_thread.get().as_ref().cloned()
         }
 
+        fn entering_user() {
+            executor::note_cpu_entering_user()
+        }
+
+        fn left_user() {
+            executor::note_cpu_left_user()
+        }
+
         fn take_need_resched() -> bool {
             executor::take_need_resched()
         }

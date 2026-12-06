@@ -298,7 +298,14 @@ fn only_a_block_poisoned_whole_is_marked_clean() {
     static SEEN_SIZE: AtomicUsize = AtomicUsize::new(0);
     /// Calls that found a word of the region that was not poison yet.
     static TOO_EARLY: AtomicUsize = AtomicUsize::new(0);
+    /// This test's buffer. The hook is global, and a test elsewhere that
+    /// builds an `Executor` at the same time poisons its own block whole and
+    /// calls it too: counted, that call failed this test now and then.
+    static MINE: AtomicUsize = AtomicUsize::new(0);
     fn clean(base: usize, size: usize) {
+        if base != MINE.load(Ordering::SeqCst) {
+            return;
+        }
         CALLS.fetch_add(1, Ordering::SeqCst);
         SEEN_BASE.store(base, Ordering::SeqCst);
         SEEN_SIZE.store(size, Ordering::SeqCst);
@@ -320,6 +327,7 @@ fn only_a_block_poisoned_whole_is_marked_clean() {
     let mut buf = block(4);
     let base = buf.as_mut_ptr() as usize;
     let size = buf.len() * 8;
+    MINE.store(base, Ordering::SeqCst);
 
     let g = with_dirty_depth_hook(Some(everything));
     super::set_mark_clean_hook_for_test(Some(clean));
