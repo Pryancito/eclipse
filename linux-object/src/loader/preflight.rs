@@ -239,6 +239,10 @@ fn read_full(file: &Arc<dyn INode>, offset: usize, buf: &mut [u8]) -> LxResult<u
         if n == 0 {
             break;
         }
+        // The page cache over the inode, as `read(2)` and the load see it: a
+        // program a linker has just written through a mapping is there and
+        // not yet in the inode (see `cache_overlay_read`).
+        crate::fs::cache_overlay_read(&**file, offset + done, &mut buf[done..done + n]);
         done += n;
     }
     Ok(done)
@@ -948,6 +952,22 @@ mod tests {
         assert_eq!(fs.run(&v), Ok(()));
         put16(&mut v, 56, fits as u16 + 1);
         assert_eq!(fs.run(&v), Err(LxError::ENOEXEC));
+    }
+
+    /// A program a linker has just written through a `MAP_SHARED` mapping
+    /// is in the page cache and not yet in the inode, which holds the zeros
+    /// of the `ftruncate` before it. The preflight read the inode, found no
+    /// ELF and answered ENOEXEC, and the shell ran the binary as a script
+    /// ("line 1: syntax error: unexpected \")\""). It reads what `read(2)`
+    /// reads.
+    #[test]
+    fn a_program_still_in_the_page_cache_is_a_program() {
+        let fs = Fs::new();
+        let whole = image(&[]);
+        let f = fs.root.create("linked", FileType::File, 0o755).unwrap();
+        f.resize(whole.len()).unwrap();
+        let (_mapping, _lock) = crate::fs::store_through_mapping(&f, 0, &whole);
+        assert_eq!(fs.exec("linked"), Ok(()));
     }
 
     /// A truncated binary -- an interrupted copy -- used to be killed by
