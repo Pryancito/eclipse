@@ -46,6 +46,9 @@
 //             interrupt, which the kernel polls for while somebody waits
 //             (`dmesg | grep nonstall`). Last GPU only, at the very end.
 //
+// `cuda-probe -v` (video) then checks NVDEC and NVENC on every GPU (see
+// video_all below).
+//
 // A wrong answer prints where it went wrong; a GPU that never finishes is
 // named after 60 s instead of hanging the probe. Its kernels are
 // kernels.cu, carried as PTX in kernels_ptx.h.
@@ -1129,15 +1132,283 @@ static int deep_all(int gpus, CUresult (*get)(CUdevice *, int))
     return 0;
 }
 
+// -v: NVDEC and NVENC on every GPU, through NVIDIA's libnvcuvid and
+// libnvidia-encode (what ffmpeg's -hwaccel cuda and h264_nvenc load). No
+// headers: the few structs it needs are written out below, as the Video
+// Codec SDK 13.0 lays them out (the API the 580 driver serves).
+//
+//   decode    cuvidGetDecoderCaps for H.264, HEVC, VP9 and AV1 (8-bit
+//             4:2:0): GSP-RM answers what the NVDEC engine can do.
+//   encode    NvEncodeAPICreateInstance, then an encode session opened on
+//             the GPU's CUDA context (the RM allocates an NVENC channel
+//             there), and the codecs that session lists.
+
+// cuviddec.h's CUVIDDECODECAPS.
+typedef struct {
+    int eCodecType;
+    int eChromaFormat;
+    unsigned nBitDepthMinus8;
+    unsigned reserved1[3];
+    unsigned char bIsSupported;
+    unsigned char nNumNVDECs;
+    unsigned short nOutputFormatMask;
+    unsigned nMaxWidth;
+    unsigned nMaxHeight;
+    unsigned nMaxMBCount;
+    unsigned short nMinWidth;
+    unsigned short nMinHeight;
+    unsigned char bIsHistogramSupported;
+    unsigned char nCounterBitDepth;
+    unsigned short nMaxHistogramBins;
+    unsigned reserved3[10];
+} CuvidDecodeCaps;
+
+// nvEncodeAPI.h 13.0: NVENCAPI_VERSION and NVENCAPI_STRUCT_VERSION.
+#define NVENC_API_VERSION 13u
+#define NVENC_STRUCT_VERSION(v) (NVENC_API_VERSION | ((uint32_t)(v) << 16) | (0x7u << 28))
+
+typedef struct {
+    uint32_t Data1;
+    uint16_t Data2;
+    uint16_t Data3;
+    uint8_t Data4[8];
+} NvGuid;
+
+// NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS.
+typedef struct {
+    uint32_t version;
+    uint32_t deviceType; // NV_ENC_DEVICE_TYPE_CUDA = 1
+    void *device;
+    void *reserved;
+    uint32_t apiVersion;
+    uint32_t reserved1[253];
+    void *reserved2[64];
+} NvEncOpenSessionParams;
+
+// NV_ENCODE_API_FUNCTION_LIST: version, reserved, then the entry points in
+// the header's order. Only the ones used here are named.
+typedef struct {
+    uint32_t version;
+    uint32_t reserved;
+    void *open;                                                   // nvEncOpenEncodeSession
+    int (*guid_count)(void *, uint32_t *);                        // nvEncGetEncodeGUIDCount
+    void *profile_guid_count, *profile_guids;
+    int (*guids)(void *, NvGuid *, uint32_t, uint32_t *);         // nvEncGetEncodeGUIDs
+    void *before_destroy[22];                                     // nvEncGetInputFormatCount .. nvEncUnmapInputResource
+    int (*destroy)(void *);                                       // nvEncDestroyEncoder
+    void *invalidate_ref_frames;
+    int (*open_ex)(NvEncOpenSessionParams *, void **);            // nvEncOpenEncodeSessionEx
+    void *after_open_ex[13];                                      // nvEncRegisterResource .. nvEncLookaheadPicture
+    void *reserved2[275];
+} NvEncFunctions;
+
+static const struct {
+    const char *name;
+    int codec;
+} video_codecs[] = {{"H.264", 4}, {"HEVC", 8}, {"VP9", 10}, {"AV1", 11}};
+
+static const struct {
+    const char *name;
+    NvGuid guid;
+} encode_codecs[] = {
+    {"H.264", {0x6bc82762, 0x4e63, 0x4ca4, {0xaa, 0x85, 0x1e, 0x50, 0xf3, 0x21, 0xf6, 0xbf}}},
+    {"HEVC", {0x790cdc88, 0x4522, 0x4d7b, {0x94, 0x25, 0xbd, 0xa9, 0x97, 0x5f, 0x76, 0x03}}},
+    {"AV1", {0x0a352289, 0x0aa7, 0x4759, {0x86, 0x2d, 0x5d, 0x15, 0xcd, 0x16, 0xd2, 0x54}}},
+};
+
+// What NVENC's NVENCSTATUS values mean, the ones a broken path gives.
+static const char *nvenc_status(int s)
+{
+    static const char *const names[] = {
+        "SUCCESS", "NO_ENCODE_DEVICE", "UNSUPPORTED_DEVICE", "INVALID_ENCODERDEVICE",
+        "INVALID_DEVICE", "DEVICE_NOT_EXIST", "INVALID_PTR", "INVALID_EVENT",
+        "INVALID_PARAM", "INVALID_CALL", "OUT_OF_MEMORY", "ENCODER_NOT_INITIALIZED",
+        "UNSUPPORTED_PARAM", "LOCK_BUSY", "NOT_ENOUGH_BUFFER", "INVALID_VERSION",
+        "MAP_FAILED", "NEED_MORE_INPUT", "ENCODER_BUSY", "EVENT_NOT_REGISTERD",
+        "GENERIC", "INCOMPATIBLE_CLIENT_KEY", "UNIMPLEMENTED", "RESOURCE_REGISTER_FAILED",
+        "RESOURCE_NOT_REGISTERED", "RESOURCE_NOT_MAPPED",
+    };
+    return s >= 0 && s < (int)(sizeof names / sizeof names[0]) ? names[s] : "?";
+}
+
+static int video_nvenc_failed(const char *what, int s)
+{
+    printf("  encode     FAILED: %s: NV_ENC_ERR %d %s\n", what, s, nvenc_status(s));
+    return 0;
+}
+
+// One GPU: its decoder caps and an encode session. Returns whether both work.
+static int video_gpu(int index, CUdevice dev, CUresult (*decoder_caps)(CuvidDecodeCaps *),
+                     NvEncFunctions *enc)
+{
+    printf("[video GPU %d]\n", index);
+    deep_step = "context";
+    CUcontext ctx = 0;
+    if (!deep_call("cuCtxCreate", d_ctx_create(&ctx, 0, dev)))
+        return 0;
+    int ok = 1;
+
+    if (decoder_caps) {
+        int any = 0;
+        deep_begin("decode");
+        for (size_t i = 0; i < sizeof video_codecs / sizeof video_codecs[0]; i++) {
+            CuvidDecodeCaps caps;
+            memset(&caps, 0, sizeof caps);
+            caps.eCodecType = video_codecs[i].codec;
+            caps.eChromaFormat = 1; // cudaVideoChromaFormat_420
+            CUresult r = decoder_caps(&caps);
+            if (r != 0) {
+                deep_call(video_codecs[i].name, r);
+                ok = 0;
+                break;
+            }
+            if (caps.bIsSupported) {
+                any = 1;
+                printf("  decode     %-5s up to %ux%u, %u NVDEC(s)\n", video_codecs[i].name,
+                       caps.nMaxWidth, caps.nMaxHeight, caps.nNumNVDECs);
+            } else {
+                printf("  decode     %-5s not on this GPU\n", video_codecs[i].name);
+            }
+        }
+        if (ok && !any) {
+            printf("  decode     FAILED: the RM says this GPU decodes nothing\n");
+            ok = 0;
+        }
+    }
+
+    if (enc) {
+        deep_begin("encode");
+        NvEncOpenSessionParams params;
+        memset(&params, 0, sizeof params);
+        params.version = NVENC_STRUCT_VERSION(1);
+        params.deviceType = 1;
+        params.device = ctx;
+        params.apiVersion = NVENC_API_VERSION;
+        void *session = NULL;
+        int s = enc->open_ex(&params, &session);
+        if (s != 0) {
+            ok = video_nvenc_failed("nvEncOpenEncodeSessionEx", s);
+        } else {
+            uint32_t count = 0;
+            NvGuid guids[16];
+            s = enc->guid_count(session, &count);
+            if (s == 0 && count > 16)
+                count = 16;
+            if (s == 0)
+                s = enc->guids(session, guids, count, &count);
+            if (s != 0) {
+                ok = video_nvenc_failed("nvEncGetEncodeGUIDs", s);
+            } else {
+                for (size_t i = 0; i < sizeof encode_codecs / sizeof encode_codecs[0]; i++) {
+                    int has = 0;
+                    for (uint32_t j = 0; j < count; j++)
+                        has |= memcmp(&guids[j], &encode_codecs[i].guid, sizeof(NvGuid)) == 0;
+                    printf("  encode     %-5s %s\n", encode_codecs[i].name, has ? "yes" : "not on this GPU");
+                }
+                if (count == 0) {
+                    printf("  encode     FAILED: the session lists no codec\n");
+                    ok = 0;
+                }
+            }
+            s = enc->destroy(session);
+            if (s != 0)
+                ok = video_nvenc_failed("nvEncDestroyEncoder", s);
+        }
+    }
+    alarm(0);
+    deep_step = "context";
+    deep_call("cuCtxDestroy", d_ctx_destroy(ctx));
+    return ok;
+}
+
+static int video_all(int gpus, CUresult (*get)(CUdevice *, int))
+{
+    if (!deep_symbols()) {
+        printf("[video] FAILED: libcuda is missing an entry point\n");
+        return 1;
+    }
+    signal(SIGALRM, deep_hung);
+    printf("[video]\n");
+    int failed = 0;
+
+    CUresult (*decoder_caps)(CuvidDecodeCaps *) = NULL;
+    void *cuvid = dlopen("libnvcuvid.so.1", RTLD_NOW);
+    if (!cuvid) {
+        printf("  libnvcuvid FAILED: %s\n", dlerror());
+        printf("             NVDEC needs libnvcuvid 580 (libnvidia-decode) in the rootfs\n");
+        failed = 1;
+    } else if (!(decoder_caps = (CUresult(*)(CuvidDecodeCaps *))dlsym(cuvid, "cuvidGetDecoderCaps"))) {
+        printf("  libnvcuvid FAILED: no cuvidGetDecoderCaps\n");
+        failed = 1;
+    } else {
+        printf("  libnvcuvid ok\n");
+    }
+
+    static NvEncFunctions functions;
+    NvEncFunctions *enc = NULL;
+    void *nvenc = dlopen("libnvidia-encode.so.1", RTLD_NOW);
+    if (!nvenc) {
+        printf("  libnvidia-encode FAILED: %s\n", dlerror());
+        printf("             NVENC needs libnvidia-encode 580 in the rootfs\n");
+        failed = 1;
+    } else {
+        int (*max_version)(uint32_t *) = (int (*)(uint32_t *))dlsym(nvenc, "NvEncodeAPIGetMaxSupportedVersion");
+        int (*create)(NvEncFunctions *) = (int (*)(NvEncFunctions *))dlsym(nvenc, "NvEncodeAPICreateInstance");
+        uint32_t max = 0;
+        int s;
+        if (!max_version || !create) {
+            printf("  libnvidia-encode FAILED: no NvEncodeAPICreateInstance\n");
+            failed = 1;
+        } else if ((s = max_version(&max)) != 0) {
+            video_nvenc_failed("NvEncodeAPIGetMaxSupportedVersion", s);
+            failed = 1;
+        } else if (max < (NVENC_API_VERSION << 4)) {
+            printf("  libnvidia-encode FAILED: serves API %u.%u, this probe needs 13.0\n", max >> 4, max & 15);
+            failed = 1;
+        } else {
+            functions.version = NVENC_STRUCT_VERSION(2);
+            if ((s = create(&functions)) != 0 || !functions.open_ex || !functions.guid_count || !functions.guids ||
+                !functions.destroy) {
+                video_nvenc_failed("NvEncodeAPICreateInstance", s);
+                failed = 1;
+            } else {
+                printf("  libnvidia-encode ok (API %u.%u)\n", max >> 4, max & 15);
+                enc = &functions;
+            }
+        }
+    }
+
+    int bad = 0;
+    for (int i = 0; i < gpus && (decoder_caps || enc); i++) {
+        CUdevice dev;
+        deep_step = "device";
+        if (!deep_call("cuDeviceGet", get(&dev, i)) || !video_gpu(i, dev, decoder_caps, enc))
+            bad++;
+    }
+    alarm(0);
+    if (failed || bad) {
+        printf("VIDEO FAILED on %d of %d GPU(s)%s; the FAILED line names the step.\n"
+               "  What the RM refused: dmesg | grep -E 'nvidia|NVRM'\n",
+               bad, gpus, failed ? " (and a library is missing or too old)" : "");
+        return 1;
+    }
+    printf("VIDEO OK on %d GPU(s): NVDEC and NVENC answer (ffmpeg -hwaccel cuda, -c:v h264_nvenc)\n", gpus);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    int video = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--deep") == 0) {
             quiet = 1;
+        } else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--video") == 0) {
+            video = 1;
         } else {
-            printf("usage: cuda-probe [-d|--deep]\n"
+            printf("usage: cuda-probe [-d|--deep] [-v|--video]\n"
                    "  -d  the basic steps print only failures; then every GPU gets the\n"
-                   "      deep checks (copies, kernels, tensor cores, graphs, latency)\n");
+                   "      deep checks (copies, kernels, tensor cores, graphs, latency)\n"
+                   "  -v  then NVDEC and NVENC on every GPU (libnvcuvid, libnvidia-encode)\n");
             return 2;
         }
     }
@@ -1268,8 +1539,14 @@ int main(int argc, char **argv)
         return fail("launch");
 
     printf("OK: CUDA works on GPU 0 (init, memory, launch)\n");
+    int status = 0;
     if (quiet)
-        return deep_all(n, get);
-    printf("Deeper (every GPU, what Ollama's runner does, with timings): cuda-probe -d\n");
-    return 0;
+        status = deep_all(n, get);
+    if (video)
+        status |= video_all(n, get);
+    if (!quiet)
+        printf("Deeper (every GPU, what Ollama's runner does, with timings): cuda-probe -d\n");
+    if (!video)
+        printf("Video engines (NVDEC/NVENC on every GPU): cuda-probe -v\n");
+    return status;
 }

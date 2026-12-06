@@ -35,9 +35,11 @@ que coincidir con el `libcuda.so` del rootfs.
 `cargo image` instala (salvo `ECLIPSE_NVIDIA_USERSPACE=0`):
 
 - `libcuda.so.1`, `libnvidia-ptxjitcompiler`, `libnvidia-ml`, `nvidia-smi`
+- `libnvcuvid` (NVDEC), `libnvidia-opticalflow`, `libnvidia-encode` (NVENC)
 - glibc Ubuntu 26.10 + `/lib64/ld-linux-x86-64.so.2` (libcuda es glibc)
 - `/usr/bin/cuda-probe` — `cuInit` → devices → context → alloc/memset → **launch PTX**
 - `/usr/bin/cuda-status` — hatch + nodos + libcuda (`-p` lanza el probe)
+- `cuda-probe -v` — NVDEC y NVENC en cada GPU (ver «Vídeo» abajo)
 
 No hace falta cuBLAS del sistema: el runner de Ollama trae sus libs CUDA y
 habla con este `libcuda` (driver API).
@@ -84,6 +86,18 @@ le pide al RM que atienda las interrupciones nonstall pendientes (el mismo
 `intrServiceNonStall_HAL` de `rm_isr`): cada 100 µs justo tras empezar a
 esperar, alargando hasta cada 4 ms si no llega ninguna. `dmesg | grep nonstall`
 dice la primera que atendió, o que alguien esperó 2 s sin ver ninguna.
+
+**Vídeo (NVDEC/NVENC):** la imagen trae `libnvcuvid` (NVDEC, con
+`libnvidia-opticalflow`) y `libnvidia-encode` (NVENC), de los paquetes de
+Ubuntu `libnvidia-decode-580` y `libnvidia-encode-580` de la misma versión que
+el RM, como libcuda. Solo necesitan glibc y hablan con el RM por
+`/dev/nvidiactl`: los motores NVDEC/NVENC los reparte GSP-RM, así que el
+kernel no necesita nada más. Sin GPU NVIDIA, o sin `nvidia.cuda` en la
+cmdline, no hacen nada. `libvdpau_nvidia` no se incluye porque necesita X11.
+`cuda-probe -v` lo comprueba en cada GPU: pide a NVDEC sus capacidades
+(H.264, HEVC, VP9, AV1) y abre una sesión NVENC en el contexto CUDA de la GPU.
+Es lo que usan `ffmpeg -hwaccel cuda` y `-c:v h264_nvenc`/`hevc_nvenc`
+(`apt-get install ffmpeg`).
 
 **Aún no:** page tables UVM propias / GPU page faults / HMM; el resto de ioctls
 UVM → `ENOSYS` (una línea en dmesg la primera vez).
