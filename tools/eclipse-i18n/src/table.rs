@@ -1161,6 +1161,10 @@ strings! {
         es: "esta clave se hizo en otra máquina: regenérala",
         en: "this key was made on another machine: regenerate it",
     },
+    panel_id_no_network => {
+        es: "sin red: conéctate antes de hacerte visible",
+        en: "no network: connect before turning visible",
+    },
     panel_id_impostor => { es: "¡impostora!", en: "impostor!" },
     panel_id_near => { es: "MÁQUINAS CERCA", en: "MACHINES NEARBY" },
     panel_id_none => { es: "ninguna máquina Eclipse a la vista", en: "no Eclipse machine in sight" },
