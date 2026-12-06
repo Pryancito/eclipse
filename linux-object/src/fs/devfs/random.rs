@@ -52,16 +52,15 @@ impl INode for RandomINode {
         Ok(buf.len())
     }
 
-    /// A write is accepted and contributes nothing.
+    /// A write is mixed into the generator, as on Linux.
     ///
     /// Linux takes a write on either device as a contribution to the entropy
-    /// pool and answers with the byte count. There is no pool here to add to,
-    /// but refusing the write is not the way to say so: `rngd` and `haveged`
-    /// exist to feed this device and treat a failed write as a fatal error, so
-    /// `NotSupported` stopped them at start-up instead of letting them run
-    /// harmlessly. `dd of=/dev/urandom`, which init scripts use to restore a
-    /// saved seed at boot, failed the same way.
+    /// pool and answers with the byte count. `rngd` and `haveged` exist to
+    /// feed this device, and `dd of=/dev/urandom` is how init scripts restore
+    /// a seed saved at shutdown. Bytes an attacker writes cannot make the
+    /// generator worse: they are mixed into the key, never put in its place.
     fn write_at(&self, _offset: usize, buf: &[u8]) -> Result<usize> {
+        kernel_hal::rand::add_entropy(buf);
         Ok(buf.len())
     }
 

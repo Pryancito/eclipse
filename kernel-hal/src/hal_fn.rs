@@ -403,6 +403,12 @@ hal_fn_def! {
         pub fn fill_random(buf: &mut [u8]) {
             common::rand::fill_random(buf)
         }
+
+        /// Mix bytes user space wrote to `/dev/random` or `/dev/urandom`
+        /// into the generator.
+        pub fn add_entropy(buf: &[u8]) {
+            common::rand::add_entropy(buf)
+        }
     }
 
     /// VDSO constants.
