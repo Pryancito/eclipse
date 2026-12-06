@@ -1476,6 +1476,8 @@ fn main() {
             lunarbar::eshell::sesion::sirve(&lunarbar::identidad::carpeta())
         }
         Some("--eshell") => std::process::exit(lunarbar::eshell::sesion::cliente(&args[1..])),
+        // eshell --wayland, on the screen's side: run by the server.
+        Some("--eshell-pantalla") => std::process::exit(lunarbar::eshell::pantalla::captura::corre()),
         Some("--dump") => dump(
             &args
                 .get(1)

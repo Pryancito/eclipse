@@ -641,6 +641,11 @@ threat model: [eshell.en.md](eshell.en.md).
   the session from this end.
 - **Record**: `/var/log/eshell.log`; `lunarmon` shows it in the ACCESS tab
   (`lunarmon --accesos`) with the open sessions.
+- **Screen**: `eshell --wayland taller-rtx` brings the other machine's
+  desktop into a window, with keyboard and mouse (click to lend the
+  keyboard, Ctrl+Alt+End to take it back, F11 full screen). Same "may
+  come in" permission; a minimal Eclipse answers it offers no screen.
+  Details: [eshell.en.md](eshell.en.md#the-screen-eshell---wayland).
 
 ## The panel and system stability
 

@@ -33,6 +33,7 @@ use sha2::{Digest, Sha384};
 use crate::identidad::{self, Huella, Identidad};
 use crate::llaves::{self, Aval, Uso};
 
+pub mod pantalla;
 pub mod sesion;
 
 /// The TCP port.

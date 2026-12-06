@@ -1,7 +1,8 @@
 # eshell: el canal entre máquinas Eclipse
 
 `eshell taller-rtx` abre una terminal en otra máquina Eclipse de la red
-local; `eshell taller-rtx -- orden` ejecuta una orden y devuelve su salida.
+local; `eshell taller-rtx -- orden` ejecuta una orden y devuelve su salida;
+`eshell --wayland taller-rtx` trae su escritorio a una ventana.
 Sin terminal delante (`echo ls | eshell taller-rtx`), el otro lado lee lo
 que llega como un guion. `~.` justo tras Intro corta la sesión desde aquí,
 como en ssh.
@@ -105,10 +106,42 @@ A (cliente)                                      B (servidor)
 
 Un fallo en el saludo cierra la conexión sin decir por qué al otro lado; el
 registro sí lo dice. Tras el saludo, ya dentro del canal cifrado, A pide con
-`ABRE` una terminal (modo 0), una orden (1) o la pantalla (2, reservado
-para `eshell --wayland`), y B contesta `RESPUESTA`: 0 si entra, o por qué
+`ABRE` una terminal (modo 0), una orden (1) o la pantalla (2,
+`eshell --wayland`), y B contesta `RESPUESTA`: 0 si entra, o por qué
 no (1 no conocida, 2 sin «puede entrar», 3 sesiones llenas, 4 no se abrió,
 5 no ofrece pantalla: una Eclipse minimal sin Wayland). Solo quien ha probado ser quien dice llega a saberlo.
+
+## La pantalla: `eshell --wayland`
+
+`eshell --wayland taller-rtx` abre en una ventana el escritorio de la otra
+máquina y le presta el teclado y el ratón; sin `--wayland`, eshell es
+consola, como ssh. Va por el mismo canal y con el mismo permiso: basta con
+que la otra te tenga como conocida y con «puede entrar». No pide aceptar al
+otro lado. Una Eclipse minimal (sin Wayland) contesta «no ofrece pantalla».
+
+- **Al otro lado**: el servidor busca el escritorio en
+  `/run/user/<uid>/wayland-N` (primero el de root) y arranca allí
+  `lunarpanel --eshell-pantalla`, que captura la salida con
+  `ext-image-copy-capture` (labwc ≥ 0.9) o, si no lo hay,
+  `wlr-screencopy`, y escribe con `zwp_virtual_keyboard_v1` y
+  `wlr-virtual-pointer`. Al teclado le da el mapa de teclas de este lado.
+- **Por el canal**: solo las zonas que cambian (teselas de 64 px dentro del
+  daño que dice el compositor, a lo sumo 64 por cuadro), en BGRA comprimido
+  con LZ4. El siguiente cuadro sale cuando el visor ha pintado el anterior,
+  así que una red lenta da menos cuadros, no retraso.
+- **El visor**: una ventana Wayland normal, con la pantalla ajustada debajo
+  de una barra con nombre, huella, salida, escala, cuadros por segundo y
+  Mb/s. Hacer clic presta el teclado; Ctrl+Alt+Fin lo devuelve; F11 pone
+  pantalla completa. Al perder el foco suelta las teclas que hubiera
+  pulsadas. Cerrar la ventana cierra la sesión.
+- **Todavía no**: vídeo por la GPU (NVENC H.264/AV1), portapapeles, sonido,
+  varias pantallas (va la primera salida) y pedir permiso al otro lado.
+
+Mensajes dentro de `DATOS` (tipo de 1 byte, longitud de 32 bits, contenido):
+`Salida`, `Zona`, `Cuadro`, `Aviso` y `Teclado` de B a A; `Tecla`, `Mods`,
+`Puntero`, `Boton`, `Rueda` y `Listo` de A a B. Las medidas se comprueban
+(lado ≤ 8192, zona dentro de la salida, LZ4 que da justo el tamaño dicho)
+antes de tocar memoria.
 
 ## Registro
 

@@ -2,7 +2,8 @@
 
 `eshell taller-rtx` opens a terminal on another Eclipse machine on the local
 network; `eshell taller-rtx -- command` runs one command and returns its
-output. With no terminal in front (`echo ls | eshell taller-rtx`), the other
+output; `eshell --wayland taller-rtx` brings its desktop into a window.
+With no terminal in front (`echo ls | eshell taller-rtx`), the other
 side reads what comes as a script. `~.` right after Enter cuts the session
 from this end, as in ssh. All the cryptography is CNSA 2.0: ML-KEM-1024, ML-DSA-87, SHA-384
 and AES-256. OpenSSH stays in the image for machines that are not Eclipse
@@ -104,11 +105,43 @@ A (client)                                       B (server)
 A failure in the handshake closes the connection without telling the other
 side why; the record does say it. After the handshake, inside the encrypted
 channel, A asks with `ABRE` for a terminal (mode 0), a command (1) or the
-screen (2, reserved for `eshell --wayland`) and B answers `RESPUESTA`: 0 if
+screen (2, `eshell --wayland`) and B answers `RESPUESTA`: 0 if
 it may come in, or why not (1 not known, 2 without "may come in", 3
 sessions full, 4 could not open, 5 no screen offered: a minimal Eclipse
 without Wayland). Only one who has proven who
 it is gets to learn that.
+
+## The screen: `eshell --wayland`
+
+`eshell --wayland taller-rtx` opens the other machine's desktop in a window
+and lends it this keyboard and mouse; without `--wayland`, eshell is a
+console, like ssh. It goes over the same channel with the same permission:
+the other machine must know you and have you marked "may come in". The other
+side is not asked to accept. A minimal Eclipse (no Wayland) answers "no
+screen offered".
+
+- **On the other side**: the server looks for the desktop in
+  `/run/user/<uid>/wayland-N` (root's first) and starts
+  `lunarpanel --eshell-pantalla` there, which captures the output with
+  `ext-image-copy-capture` (labwc ≥ 0.9) or, failing that,
+  `wlr-screencopy`, and types with `zwp_virtual_keyboard_v1` and
+  `wlr-virtual-pointer`. The keyboard gets this side's keymap.
+- **Over the channel**: only the zones that change (64 px tiles inside the
+  damage the compositor reports, at most 64 per frame), in BGRA compressed
+  with LZ4. The next frame leaves once the viewer has painted the previous
+  one, so a slow network gives fewer frames, not lag.
+- **The viewer**: a plain Wayland window, the screen fitted under a bar with
+  name, fingerprint, output, scale, frames per second and Mb/s. A click lends
+  the keyboard; Ctrl+Alt+End gives it back; F11 toggles full screen. Losing
+  focus releases any held keys. Closing the window ends the session.
+- **Not yet**: GPU video (NVENC H.264/AV1), clipboard, sound, several
+  screens (the first output goes) and asking the other side for permission.
+
+Messages inside `DATOS` (1-byte type, 32-bit length, content): `Salida`,
+`Zona`, `Cuadro`, `Aviso` and `Teclado` from B to A; `Tecla`, `Mods`,
+`Puntero`, `Boton`, `Rueda` and `Listo` from A to B. Sizes are checked (side
+≤ 8192, zone inside the output, LZ4 giving exactly the stated size) before
+any memory is touched.
 
 ## Record
 
