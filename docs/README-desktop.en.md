@@ -537,7 +537,7 @@ Eclipse machines find each other on the local network through the beacon
 which speaks mDNS on 224.0.0.251:5353 as the service `_eclipse._udp.local`. A
 visible machine announces itself every 30 s and whenever it is asked, once
 per card, with a TXT record carrying its key, its name, that card's IPv4
-address and the time, all signed with its own key. A listener:
+address and the time, all signed with its own key; the goodbye is signed too. A listener:
 
 - only reads packets from an address in its own networks, at most 5 a
   second from each;
@@ -549,7 +549,7 @@ address and the time, all signed with its own key. A listener:
 
 What is heard goes to `/run/eclipse/faro`. "Visible on the network"
 (`visible = si` in `/etc/eclipse/faro`) starts off and stays in the network
-it was turned on in (`red = 192.168.1.0/24`): on another network the machine
+it was turned on in (`red = 192.168.1.0/24`), and without a network it does not turn on: on another network the machine
 listens but does not announce. Turning it off or changing network sends a
 goodbye. In "Machines nearby", Enter marks a machine as known
 (`/etc/eclipse/conocidas`); another key under a known machine's name is

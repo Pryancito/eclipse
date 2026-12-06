@@ -552,7 +552,7 @@ Las máquinas Eclipse se encuentran en la red local con el faro
 que habla mDNS en 224.0.0.251:5353 con el servicio `_eclipse._udp.local`. Una
 máquina visible se anuncia cada 30 s y cuando se lo preguntan, una vez por
 tarjeta, con un TXT que lleva su clave, su nombre, la dirección IPv4 de esa
-tarjeta y la hora, todo firmado con su propia clave. Quien escucha:
+tarjeta y la hora, todo firmado con su propia clave; la despedida también va firmada. Quien escucha:
 
 - solo lee paquetes de una dirección de sus propias redes, y como mucho
   5 por segundo de cada una;
@@ -564,7 +564,7 @@ tarjeta y la hora, todo firmado con su propia clave. Quien escucha:
 
 Lo oído va a `/run/eclipse/faro`. «Visible en la red» (`visible = si` en
 `/etc/eclipse/faro`) empieza apagado y se queda en la red donde se encendió
-(`red = 192.168.1.0/24`): en otra red, la máquina escucha pero no se anuncia.
+(`red = 192.168.1.0/24`), y sin red no se enciende: en otra red, la máquina escucha pero no se anuncia.
 Al apagarlo o cambiar de red se despide. En «Máquinas cerca», Intro marca una
 máquina como conocida (`/etc/eclipse/conocidas`); otra clave con el nombre de
 una conocida sale marcada como impostora. Solo IPv4 por ahora.

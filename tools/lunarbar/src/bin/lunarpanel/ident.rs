@@ -258,6 +258,11 @@ impl Panel {
         let si = !self.ident.visible;
         // Visible in the network it is turned on in, and nowhere else.
         let red = faro::redes().first().copied();
+        if si && red.is_none() {
+            self.status = self.lang.s(Key::panel_id_no_network).into();
+            self.tono = Tono::Mal;
+            return;
+        }
         match faro::pon_visible(&self.ident.rutas.conf, si, red) {
             Ok(()) => {
                 self.ident.visible = si;
@@ -369,10 +374,15 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel) {
     let room = right - il.val;
     let etiqueta = |cv: &mut Canvas, k: Key, y: i32| cv.text(lang.s(k), il.col, y, ink().muted);
     etiqueta(cv, Key::file_col_name, il.y_nombre);
-    let nw = cv.text(&fit(&p.ident.nombre, room), il.val, il.y_nombre, ink().cyan);
     if p.ident.otra {
-        let t = fit(lang.s(Key::panel_id_cloned), room - nw - PAD);
-        cv.text(&t, il.val + nw + PAD, il.y_nombre, ink().warn);
+        // The warning first: a long name gives way, it does not.
+        let aviso = lang.s(Key::panel_id_cloned);
+        let min = 8 * GLYPH_W;
+        let aw = (aviso.chars().count() as i32 * GLYPH_W).min(room - min - PAD);
+        let nw = cv.text(&fit(&p.ident.nombre, room - aw - PAD), il.val, il.y_nombre, ink().cyan);
+        cv.text(&fit(aviso, aw), il.val + nw + PAD, il.y_nombre, ink().warn);
+    } else {
+        cv.text(&fit(&p.ident.nombre, room), il.val, il.y_nombre, ink().cyan);
     }
 
     etiqueta(cv, Key::panel_id_key, il.y_clave);

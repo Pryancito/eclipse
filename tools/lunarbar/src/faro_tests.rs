@@ -3,6 +3,10 @@ use super::*;
 const AHORA: u64 = 1_800_000_000;
 
 fn firmado(sem: u8, nombre: &str, ip: [u8; 4], t: u64) -> (Anuncio, [u8; 64]) {
+    firmado_como(sem, nombre, ip, t, false)
+}
+
+fn firmado_como(sem: u8, nombre: &str, ip: [u8; 4], t: u64, adios: bool) -> (Anuncio, [u8; 64]) {
     let s = [sem; 32];
     let a = Anuncio {
         id: Identidad::de_semilla(&s),
@@ -10,7 +14,7 @@ fn firmado(sem: u8, nombre: &str, ip: [u8; 4], t: u64) -> (Anuncio, [u8; 64]) {
         ip: ip.into(),
         t,
     };
-    let f = identidad::firma(&s, &a.mensaje());
+    let f = identidad::firma(&s, &a.mensaje(adios));
     (a, f)
 }
 
@@ -39,8 +43,12 @@ fn an_announcement_reads_back_only_when_its_signature_holds() {
     ] {
         assert!(lee(&paquete_anuncio(&otro, &f, 120)).unwrap().anuncios.is_empty());
     }
-    // A goodbye carries its TTL of 0.
-    assert_eq!(lee(&paquete_anuncio(&a, &f, 0)).unwrap().anuncios[0].1, 0);
+    // A goodbye carries its TTL of 0, and says so under the signature: an
+    // announcement replayed with its TTL set to 0 is dropped.
+    assert!(lee(&paquete_anuncio(&a, &f, 0)).unwrap().anuncios.is_empty());
+    let (_, adios) = firmado_como(3, "taller-rtx", [192, 168, 1, 23], AHORA, true);
+    assert_eq!(lee(&paquete_anuncio(&a, &adios, 0)).unwrap().anuncios, vec![(a.clone(), 0)]);
+    assert!(lee(&paquete_anuncio(&a, &adios, 120)).unwrap().anuncios.is_empty());
 }
 
 #[test]
@@ -112,6 +120,19 @@ fn one_address_gets_a_few_packets_a_second() {
     assert_eq!(n, MAX_POR_IP as usize);
     assert!(o.admite(ip, AHORA + 1, &casa()), "the next second");
     assert!(o.admite([192, 168, 1, 67].into(), AHORA, &casa()), "another address");
+
+    // A crowd of addresses in the same second does not reset its count.
+    let mut o = Oyente::default();
+    let red = vec![Red { ip: [10, 0, 0, 1].into(), prefijo: 16 }];
+    let ip: Ipv4Addr = [10, 0, 0, 2].into();
+    for _ in 0..MAX_POR_IP {
+        assert!(o.admite(ip, AHORA, &red));
+    }
+    for k in 0..2000u32 {
+        o.admite(Ipv4Addr::from(u32::from(Ipv4Addr::new(10, 0, 8, 0)) + k), AHORA, &red);
+    }
+    assert!(!o.admite(ip, AHORA, &red), "still over its limit");
+    assert!(o.admite(ip, AHORA + 1, &red), "and counted again the next second");
 }
 
 #[test]
@@ -133,6 +154,18 @@ fn a_replay_an_old_time_or_another_address_is_refused() {
     let (yo, _) = firmado(6, "yo", ip.octets(), AHORA);
     assert!(!o.oye(yo.clone(), 120, ip, AHORA, Some(yo.id)), "this machine");
     assert_eq!(o.vistos.len(), 1);
+
+    // A crowd of fresh keys saying goodbye does not make it forget the
+    // last time: the first announcement replayed is still refused.
+    let mut o2 = Oyente::default();
+    assert!(o2.oye(a.clone(), 120, ip, AHORA, None));
+    for k in 0..(MAX_RECUERDO + 50) as u32 {
+        let s = [k.to_le_bytes(), [9; 4], [9; 4], [9; 4], [9; 4], [9; 4], [9; 4], [9; 4]].concat();
+        let otro = Anuncio { id: Identidad::de_semilla(&s.try_into().unwrap()), nombre: "x".into(), ip, t: AHORA };
+        o2.oye(otro, 0, ip, AHORA, None);
+    }
+    o2.caduca(AHORA + CADUCA + 1);
+    assert!(!o2.oye(a.clone(), 120, ip, AHORA + CADUCA + 1, None), "replayed after the crowd");
 
     // A goodbye in the same second takes it off the list.
     let (g, _) = firmado(3, "taller", ip.octets(), AHORA + 30);
@@ -173,9 +206,12 @@ fn visible_stays_in_the_network_it_was_turned_on_in() {
     assert_eq!(anunciables(&c, &[cafe, casa[0]]), casa);
     pon_visible(&f, false, Some(casa[0])).unwrap();
     assert!(anunciables(&conf(&f), &casa).is_empty());
-    // A file from before the network was kept announces everywhere.
+    // Visible needs a network: none is refused, and a file from before
+    // the network was kept reads as hidden instead of announcing anywhere.
+    assert!(pon_visible(&f, true, None).is_err());
     std::fs::write(&f, "visible = si\n").unwrap();
-    assert_eq!(anunciables(&conf(&f), &[cafe]), vec![cafe]);
+    assert!(!conf(&f).visible);
+    assert!(anunciables(&conf(&f), &[cafe]).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -200,6 +236,14 @@ fn the_list_and_the_known_machines_round_trip() {
     assert!(suplanta(&b, &conocidas(&con)));
     assert!(!suplanta(&a, &conocidas(&con)));
     assert!(!alterna_conocida(&con, &a).unwrap());
+    assert!(conocidas(&con).is_empty());
+
+    // A file written before the check bytes keeps its machines.
+    let viejo = format!("ECLIPSE:{} eclipse-qemu\n", identidad::base32(&a.id.publica));
+    std::fs::write(&con, viejo).unwrap();
+    assert_eq!(conocidas(&con), vec![(a.id, "eclipse-qemu".into())]);
+    assert!(suplanta(&b, &conocidas(&con)));
+    assert!(!alterna_conocida(&con, &a).unwrap(), "and unmarks it");
     assert!(conocidas(&con).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }

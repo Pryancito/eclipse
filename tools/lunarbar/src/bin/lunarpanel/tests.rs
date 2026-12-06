@@ -271,7 +271,10 @@ fn the_identity_page_fits_its_qr_and_column_in_the_body() {
     // The switch writes at once; Enter on a machine marks it known.
     assert!(!p.ident.visible);
     p.alterna_visible();
-    assert!(lunarbar::faro::visible(&p.ident.rutas.conf));
+    // Only with a network to stay in: without one it is refused.
+    let hay_red = !lunarbar::faro::redes().is_empty();
+    assert_eq!(lunarbar::faro::visible(&p.ident.rutas.conf), hay_red);
+    assert_eq!(p.ident.visible, hay_red);
     p.alterna_conocida(0);
     assert_eq!(p.ident.conocidas, vec![(a.id, "taller".to_string())]);
     p.alterna_conocida(0);
