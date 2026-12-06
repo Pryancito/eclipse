@@ -66,13 +66,14 @@ mod task_collection;
 mod waker_page;
 
 pub use executor::{
-    alloc_overlaps_live_stack, hard_guard_executor_counts, note_cpu_entering_user, note_cpu_left_user, overlapping_live_stack,
-    poison_bound_counts, resume_claim_slips, set_stack_alloc_hooks, set_stack_dirty_depth_hook,
-    set_stack_guard_hooks, set_stack_mark_clean_hook, set_stack_quarantine_enabled,
-    set_stack_quarantine_hooks, soft_stack_retire_stats, spine_gen, spine_owner_of, spine_sample,
-    spine_snapshot, spine_verify, stack_guard_hooks_registered, stack_leak_stats, stack_pool_stats,
-    trim_idle_stacks, trimmed_stacks, untracked_alloc_stacks, untracked_live_stacks,
-    unwatched_spine_slots, SpineSmash, StackLeakStats, GUARD_SIZE, STACK_SIZE, TOP_GUARD_SIZE,
+    alloc_overlaps_live_stack, hard_guard_executor_counts, note_cpu_entering_user,
+    note_cpu_left_user, overlapping_live_stack, poison_bound_counts, resume_claim_slips,
+    set_stack_alloc_hooks, set_stack_dirty_depth_hook, set_stack_guard_hooks,
+    set_stack_mark_clean_hook, set_stack_quarantine_enabled, set_stack_quarantine_hooks,
+    soft_stack_retire_stats, spine_gen, spine_owner_of, spine_sample, spine_snapshot, spine_verify,
+    stack_guard_hooks_registered, stack_leak_stats, stack_pool_stats, trim_idle_stacks,
+    trimmed_stacks, untracked_alloc_stacks, untracked_live_stacks, unwatched_spine_slots,
+    SpineSmash, StackLeakStats, GUARD_SIZE, STACK_SIZE, TOP_GUARD_SIZE,
 };
 pub use executor::{masked_polls_opened, sched_stats};
 pub use runtime::{
