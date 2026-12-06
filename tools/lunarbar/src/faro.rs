@@ -6,27 +6,45 @@
 //!
 //! ```text
 //! PTR  _eclipse._udp.local          → AFD77756._eclipse._udp.local
-//! TXT  AFD77756._eclipse._udp.local   v=1 k=<key> n=<name> a=<IPv4> s=<signature>
+//! TXT  AFD77756._eclipse._udp.local   v=2 k=<key> n=<name> a=<IPv4> t=<time> s=<signature>
 //! ```
 //!
-//! The instance is the fingerprint without its dash; `k` is the public key
-//! in base32, as in the machine's code; `s` is the Ed25519 signature of
-//! [`Anuncio::mensaje`] (key, name and address) with the machine's own key.
-//! A listener keeps an announcement only when the signature holds and the
-//! address signed is the one it came from: nobody can announce a key that
-//! is not theirs, nor replay someone else's from another address.
+//! The instance is the short fingerprint without its dash; `k` is the
+//! public key in base32; `t` the sender's clock, in seconds since the
+//! epoch; `s` the Ed25519 signature of [`Anuncio::mensaje`] (key, name,
+//! address and time) with the machine's own key. A TTL of 0 is a goodbye:
+//! the machine stopped announcing itself there, or changed its key.
+//!
+//! What a listener takes ([`Oyente::oye`]):
+//!
+//! - only from an address of a network this machine is on, and only when
+//!   the address signed is the one it came from: nothing from beyond the
+//!   router, and nobody announces a key that is not theirs nor replays
+//!   someone else's from another address;
+//! - only when the time signed is within [`VENTANA`] of this machine's
+//!   clock and later than the last one taken for that key: an announcement
+//!   copied off the network cannot be sent again;
+//! - at most [`MAX_POR_IP`] packets a second from one address, at most
+//!   [`MAX_POR_PAQUETE`] announcements checked in one packet, and at most
+//!   [`MAX_MAQUINAS`] machines: generating keys costs nothing, so a flood
+//!   of valid announcements is capped before it costs memory or CPU.
 //!
 //! What is heard goes to [`CERCA`], one line per machine, which the control
 //! panel's "Identidad" page lists; a machine not heard for [`CADUCA`] drops
-//! out. Whether this machine announces itself is `visible = si` in
-//! [`CONF`] (off until the panel turns it on: a laptop on a café's network
-//! does not shout its name by default). Listening needs no setting, and
+//! out. Whether this machine announces itself is [`CONF`]: `visible = si`
+//! and `red = 192.168.1.0/24`, the network it was turned on in. It is off
+//! until the panel turns it on, and it stays in that network: a laptop made
+//! visible at home does not announce its key and name on a café's network,
+//! where they would let it be followed from one network to another. It
+//! announces itself once per network card that is in that network, each
+//! time signing that card's address. Listening needs no setting, and
 //! asking who is there says nothing about who asks.
 //!
 //! The daemon is `lunarpanel --faro`, run by eclipse-init (`faro.service`).
 
+use std::collections::HashMap;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -41,7 +59,15 @@ pub const SERVICIO: [&str; 3] = ["_eclipse", "_udp", "local"];
 pub const PERIODO: Duration = Duration::from_secs(30);
 /// How long an announcement holds: four periods, its TTL.
 pub const CADUCA: u64 = 120;
-/// Whether this machine announces itself.
+/// How far the time signed may be from this machine's clock, s.
+pub const VENTANA: u64 = 24 * 3600;
+/// Packets a second taken from one address.
+pub const MAX_POR_IP: u32 = 5;
+/// Announcements checked in one packet.
+pub const MAX_POR_PAQUETE: usize = 4;
+/// Machines kept.
+pub const MAX_MAQUINAS: usize = 64;
+/// Whether, and in which network, this machine announces itself.
 pub const CONF: &str = "/etc/eclipse/faro";
 /// The machines heard, for the panel.
 pub const CERCA: &str = "/run/eclipse/faro";
@@ -60,21 +86,25 @@ pub struct Anuncio {
     pub id: Identidad,
     pub nombre: String,
     pub ip: Ipv4Addr,
+    /// When it was signed, seconds since the epoch.
+    pub t: u64,
 }
 
 impl Anuncio {
-    /// What is signed: the key, the name and the address, one per line.
+    /// What is signed: the key, the name, the address and the time, one
+    /// per line.
     pub fn mensaje(&self) -> Vec<u8> {
         format!(
-            "eclipse-faro-1\n{}\n{}\n{}",
+            "eclipse-faro-2\n{}\n{}\n{}\n{}",
             base32(&self.id.publica),
             self.nombre,
-            self.ip
+            self.ip,
+            self.t
         )
         .into_bytes()
     }
 
-    /// The DNS-SD instance: the fingerprint without its dash.
+    /// The DNS-SD instance: the short fingerprint without its dash.
     pub fn instancia(&self) -> String {
         self.id.huella().replace('-', "")
     }
@@ -92,6 +122,47 @@ pub fn nombre_limpio(s: &str) -> String {
         "eclipse".into()
     } else {
         t
+    }
+}
+
+/// An IPv4 network: an address of it and its prefix length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Red {
+    pub ip: Ipv4Addr,
+    pub prefijo: u8,
+}
+
+impl Red {
+    fn mascara(&self) -> u32 {
+        if self.prefijo == 0 {
+            0
+        } else {
+            u32::MAX << (32 - self.prefijo.min(32) as u32)
+        }
+    }
+
+    pub fn contiene(&self, ip: Ipv4Addr) -> bool {
+        u32::from(ip) & self.mascara() == u32::from(self.ip) & self.mascara()
+    }
+
+    /// The same network, whatever address of it each names.
+    pub fn misma(&self, otra: &Red) -> bool {
+        self.prefijo == otra.prefijo && self.contiene(otra.ip)
+    }
+
+    /// `192.168.1.0/24`.
+    pub fn texto(&self) -> String {
+        let base = Ipv4Addr::from(u32::from(self.ip) & self.mascara());
+        format!("{base}/{}", self.prefijo)
+    }
+
+    pub fn de_texto(s: &str) -> Option<Red> {
+        let (ip, p) = s.trim().split_once('/')?;
+        let prefijo: u8 = p.parse().ok()?;
+        (prefijo <= 32).then_some(Red {
+            ip: ip.parse().ok()?,
+            prefijo,
+        })
     }
 }
 
@@ -125,10 +196,11 @@ pub fn paquete_anuncio(a: &Anuncio, firma: &[u8; 64], ttl: u32) -> Vec<u8> {
     registro(&mut p, &SERVICIO, T_PTR, C_IN, ttl, &ptr);
     let mut txt = Vec::new();
     for s in [
-        "v=1".to_string(),
+        "v=2".to_string(),
         format!("k={}", base32(&a.id.publica)),
         format!("n={}", a.nombre),
         format!("a={}", a.ip),
+        format!("t={}", a.t),
         format!("s={}", base32(firma)),
     ] {
         txt.push(s.len() as u8);
@@ -180,6 +252,10 @@ fn u16_en(p: &[u8], i: usize) -> Option<u16> {
     Some(u16::from_be_bytes([*p.get(i)?, *p.get(i + 1)?]))
 }
 
+fn u32_en(p: &[u8], i: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(p.get(i..i + 4)?.try_into().ok()?))
+}
+
 fn es_servicio(labels: &[String]) -> bool {
     labels.len() == SERVICIO.len()
         && labels
@@ -193,43 +269,40 @@ fn es_servicio(labels: &[String]) -> bool {
 pub struct Lectura {
     /// Somebody asked who offers the service.
     pub pregunta: bool,
-    /// The announcements in it whose signature holds.
-    pub anuncios: Vec<Anuncio>,
+    /// The announcements in it whose signature holds, with their TTL.
+    pub anuncios: Vec<(Anuncio, u32)>,
 }
 
 /// The announcement in a TXT record's data, if it is one and it is signed
 /// by the key it carries.
 fn anuncio_de_txt(d: &[u8]) -> Option<Anuncio> {
-    let (mut k, mut n, mut a, mut s, mut v) = (None, None, None, None, None);
+    let mut campos: HashMap<&str, &str> = HashMap::new();
     let mut i = 0;
     while i < d.len() {
         let len = d[i] as usize;
         let t = std::str::from_utf8(d.get(i + 1..i + 1 + len)?).ok()?;
         i += 1 + len;
-        match t.split_once('=') {
-            Some(("k", x)) => k = Some(x),
-            Some(("n", x)) => n = Some(x),
-            Some(("a", x)) => a = Some(x),
-            Some(("s", x)) => s = Some(x),
-            Some(("v", x)) => v = Some(x),
-            _ => {}
+        if let Some((k, v)) = t.split_once('=') {
+            campos.insert(k, v);
         }
     }
-    if v != Some("1") {
+    if campos.get("v") != Some(&"2") {
         return None;
     }
-    let publica: [u8; 32] = de_base32(k?)?.try_into().ok()?;
-    let firma: [u8; 64] = de_base32(s?)?.try_into().ok()?;
+    let publica: [u8; 32] = de_base32(campos.get("k")?)?.try_into().ok()?;
+    let firma: [u8; 64] = de_base32(campos.get("s")?)?.try_into().ok()?;
     let an = Anuncio {
         id: Identidad { publica },
-        nombre: n?.to_string(),
-        ip: a?.parse().ok()?,
+        nombre: campos.get("n")?.to_string(),
+        ip: campos.get("a")?.parse().ok()?,
+        t: campos.get("t")?.parse().ok()?,
     };
     (an.nombre == nombre_limpio(&an.nombre) && identidad::verifica(&an.id, &an.mensaje(), &firma))
         .then_some(an)
 }
 
-/// What packet `p` holds for the beacon; `None` when it is not DNS.
+/// What packet `p` holds for the beacon; `None` when it is not DNS. At
+/// most [`MAX_POR_PAQUETE`] signatures are checked.
 pub fn lee(p: &[u8]) -> Option<Lectura> {
     let qd = u16_en(p, 4)?;
     let registros = u16_en(p, 6)? as usize + u16_en(p, 8)? as usize + u16_en(p, 10)? as usize;
@@ -244,17 +317,20 @@ pub fn lee(p: &[u8]) -> Option<Lectura> {
             out.pregunta = true;
         }
     }
+    let mut comprobados = 0;
     for _ in 0..registros {
         let n = lee_nombre(p, &mut pos)?;
         let tipo = u16_en(p, pos)?;
+        let ttl = u32_en(p, pos + 4)?;
         let len = u16_en(p, pos + 8)? as usize;
         let datos = p.get(pos + 10..pos + 10 + len)?;
         pos += 10 + len;
         let del_servicio = n.len() == SERVICIO.len() + 1 && es_servicio(&n[1..]);
-        if tipo == T_TXT && del_servicio {
+        if tipo == T_TXT && del_servicio && comprobados < MAX_POR_PAQUETE {
+            comprobados += 1;
             if let Some(a) = anuncio_de_txt(datos) {
                 if n[0].eq_ignore_ascii_case(&a.instancia()) {
-                    out.anuncios.push(a);
+                    out.anuncios.push((a, ttl));
                 }
             }
         }
@@ -262,7 +338,7 @@ pub fn lee(p: &[u8]) -> Option<Lectura> {
     Some(out)
 }
 
-// ── what is kept ─────────────────────────────────────────────────────────────
+// ── what is taken ────────────────────────────────────────────────────────────
 
 /// A machine heard, and when (seconds since the epoch).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -271,15 +347,82 @@ pub struct Visto {
     pub visto: u64,
 }
 
-/// [`CERCA`]'s text: `CÓDIGO<TAB>nombre<TAB>ip<TAB>cuándo`, one per line.
+/// What the beacon has heard, and the counts that keep a flood out.
+#[derive(Default)]
+pub struct Oyente {
+    pub vistos: Vec<Visto>,
+    /// The last time signed taken, per key: what makes a replay fail.
+    ultimo_t: HashMap<[u8; 32], u64>,
+    /// Packets taken this second, per address.
+    cupo: HashMap<Ipv4Addr, (u64, u32)>,
+}
+
+impl Oyente {
+    /// Whether a packet from `from` may be read at all: [`MAX_POR_IP`] a
+    /// second from each address of a network this machine is on.
+    pub fn admite(&mut self, from: Ipv4Addr, ahora: u64, redes: &[Red]) -> bool {
+        if !redes.iter().any(|r| r.contiene(from)) {
+            return false;
+        }
+        if self.cupo.len() > 1024 {
+            self.cupo.clear();
+        }
+        let c = self.cupo.entry(from).or_insert((ahora, 0));
+        if c.0 != ahora {
+            *c = (ahora, 0);
+        }
+        c.1 += 1;
+        c.1 <= MAX_POR_IP
+    }
+
+    /// Takes an announcement heard from `from`, signature already checked.
+    /// Returns whether the list changed.
+    pub fn oye(&mut self, a: Anuncio, ttl: u32, from: Ipv4Addr, ahora: u64, propia: Option<Identidad>) -> bool {
+        if a.ip != from || Some(a.id) == propia || a.t.abs_diff(ahora) > VENTANA {
+            return false;
+        }
+        let ultimo = self.ultimo_t.get(&a.id.publica).copied();
+        let adios = ttl == 0;
+        // A goodbye may come in the same second as the announcement before
+        // it; an announcement must be later than the last one.
+        if ultimo.is_some_and(|u| if adios { a.t < u } else { a.t <= u }) {
+            return false;
+        }
+        let estaba = self.vistos.iter().any(|v| v.anuncio.id == a.id);
+        if !estaba && !adios && self.vistos.len() >= MAX_MAQUINAS {
+            return false;
+        }
+        if self.ultimo_t.len() > 4 * MAX_MAQUINAS {
+            self.ultimo_t.retain(|k, _| self.vistos.iter().any(|v| v.anuncio.id.publica == *k));
+        }
+        self.ultimo_t.insert(a.id.publica, a.t);
+        self.vistos.retain(|v| v.anuncio.id != a.id);
+        if !adios {
+            self.vistos.push(Visto { anuncio: a, visto: ahora });
+        }
+        true
+    }
+
+    /// Drops what was not heard for [`CADUCA`].
+    pub fn caduca(&mut self, ahora: u64) {
+        self.vistos.retain(|v| v.visto + CADUCA >= ahora);
+        self.vistos.sort_by(|a, b| a.anuncio.nombre.cmp(&b.anuncio.nombre));
+    }
+}
+
+// ── what is kept ─────────────────────────────────────────────────────────────
+
+/// [`CERCA`]'s text: `CÓDIGO<TAB>nombre<TAB>ip<TAB>firmado<TAB>oído`, one
+/// per line.
 pub fn texto_cerca(vistos: &[Visto]) -> String {
     let mut s = String::from("# lunarpanel --faro: las máquinas Eclipse oídas en la red.\n");
     for v in vistos {
         s += &format!(
-            "{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\n",
             v.anuncio.id.codigo(),
             v.anuncio.nombre,
             v.anuncio.ip,
+            v.anuncio.t,
             v.visto
         );
     }
@@ -295,12 +438,14 @@ pub fn lee_cerca(texto: &str) -> Vec<Visto> {
             let id = Identidad::de_codigo(c.next()?)?;
             let nombre = nombre_limpio(c.next()?);
             let ip = c.next()?.parse().ok()?;
+            let t = c.next()?.parse().ok()?;
             let visto = c.next()?.parse().ok()?;
             Some(Visto {
-                anuncio: Anuncio { id, nombre, ip },
+                anuncio: Anuncio { id, nombre, ip, t },
                 visto,
             })
         })
+        .take(MAX_MAQUINAS)
         .collect()
 }
 
@@ -322,37 +467,76 @@ fn escribe_atomico(path: &Path, texto: &str) -> io::Result<()> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }
-    let tmp = path.with_extension("nuevo");
+    let tmp = path.with_extension(format!("nuevo.{}", std::process::id()));
     std::fs::write(&tmp, texto)?;
     std::fs::rename(&tmp, path)
 }
 
+/// What [`CONF`] says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Conf {
+    pub visible: bool,
+    /// The network it was made visible in; `None` in a file from before
+    /// this was kept, which announces in every network.
+    pub red: Option<Red>,
+}
+
+pub fn conf(path: &Path) -> Conf {
+    let t = std::fs::read_to_string(path).unwrap_or_default();
+    let get = |k: &str| {
+        t.lines()
+            .filter_map(|l| l.split_once('='))
+            .find(|(a, _)| a.trim() == k)
+            .map(|(_, v)| v.trim().to_string())
+    };
+    Conf {
+        visible: matches!(get("visible").as_deref(), Some("si" | "sí")),
+        red: get("red").and_then(|r| Red::de_texto(&r)),
+    }
+}
+
 /// Whether [`CONF`] says `visible = si`.
 pub fn visible(path: &Path) -> bool {
+    conf(path).visible
+}
+
+/// Turns announcing on, in network `red`, or off.
+pub fn pon_visible(path: &Path, si: bool, red: Option<Red>) -> io::Result<()> {
+    let mut t = format!(
+        "# Eclipse OS: si esta máquina se anuncia en la red local (lunarpanel --faro),\n\
+         # y en qué red: fuera de ella no se anuncia.\n\
+         visible = {}\n",
+        if si { "si" } else { "no" }
+    );
+    if let (true, Some(r)) = (si, red) {
+        t += &format!("red = {}\n", r.texto());
+    }
+    escribe_atomico(path, &t)
+}
+
+/// The cards of this machine's networks that `c` says to announce on.
+pub fn anunciables(c: &Conf, redes: &[Red]) -> Vec<Red> {
+    if !c.visible {
+        return Vec::new();
+    }
+    redes
+        .iter()
+        .filter(|r| c.red.is_none_or(|m| m.misma(r)))
+        .copied()
+        .collect()
+}
+
+/// The keys in [`CONOCIDAS`] and the names they were known by: one code
+/// per line, a name after it.
+pub fn conocidas(path: &Path) -> Vec<(Identidad, String)> {
     std::fs::read_to_string(path)
         .unwrap_or_default()
         .lines()
-        .filter_map(|l| l.split_once('='))
-        .any(|(k, v)| k.trim() == "visible" && matches!(v.trim(), "si" | "sí"))
-}
-
-pub fn pon_visible(path: &Path, si: bool) -> io::Result<()> {
-    escribe_atomico(
-        path,
-        &format!(
-            "# Eclipse OS: si esta máquina se anuncia en la red local (lunarpanel --faro).\n\
-             visible = {}\n",
-            if si { "si" } else { "no" }
-        ),
-    )
-}
-
-/// The keys in [`CONOCIDAS`]: one code per line, a name after it.
-pub fn conocidas(path: &Path) -> Vec<Identidad> {
-    std::fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| Identidad::de_codigo(l.split_whitespace().next()?))
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            let id = Identidad::de_codigo(w.next()?)?;
+            Some((id, w.next().map(nombre_limpio).unwrap_or_default()))
+        })
         .collect()
 }
 
@@ -383,30 +567,42 @@ pub fn alterna_conocida(path: &Path, a: &Anuncio) -> io::Result<bool> {
     Ok(!estaba)
 }
 
+/// Whether `a`, not known itself, goes by the name of a machine that is:
+/// somebody else's key under a known name.
+pub fn suplanta(a: &Anuncio, conocidas: &[(Identidad, String)]) -> bool {
+    !conocidas.iter().any(|(id, _)| *id == a.id)
+        && conocidas.iter().any(|(_, n)| n.eq_ignore_ascii_case(&a.nombre))
+}
+
 // ── the daemon ───────────────────────────────────────────────────────────────
 
-/// This machine's first IPv4 address that is not loopback.
-fn mi_ip() -> Option<Ipv4Addr> {
+/// This machine's IPv4 networks, loopback left out, one per card address.
+pub fn redes() -> Vec<Red> {
     let mut ifs: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs fills `ifs` with a list freed below.
     if unsafe { libc::getifaddrs(&mut ifs) } != 0 {
-        return None;
+        return Vec::new();
     }
+    let mut out = Vec::new();
     let mut cur = ifs;
-    let mut out = None;
+    let v4 = |sa: *const libc::sockaddr| -> Option<Ipv4Addr> {
+        // SAFETY: a non-null sockaddr from getifaddrs; AF_INET ones are
+        // sockaddr_in.
+        unsafe {
+            if sa.is_null() || (*sa).sa_family as i32 != libc::AF_INET {
+                return None;
+            }
+            let sin = &*(sa as *const libc::sockaddr_in);
+            Some(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)))
+        }
+    };
     while !cur.is_null() {
         // SAFETY: `cur` is a node of the list getifaddrs returned.
         let ifa = unsafe { &*cur };
-        if !ifa.ifa_addr.is_null()
-            // SAFETY: a non-null ifa_addr points at a sockaddr.
-            && unsafe { (*ifa.ifa_addr).sa_family } as i32 == libc::AF_INET
-        {
-            // SAFETY: an AF_INET sockaddr is a sockaddr_in.
-            let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
-            let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-            if !ip.is_loopback() && !ip.is_unspecified() {
-                out = Some(ip);
-                break;
+        if let Some(ip) = v4(ifa.ifa_addr) {
+            let prefijo = v4(ifa.ifa_netmask).map_or(32, |m| u32::from(m).count_ones() as u8);
+            if !ip.is_loopback() && !ip.is_unspecified() && !out.iter().any(|r: &Red| r.ip == ip) {
+                out.push(Red { ip, prefijo });
             }
         }
         cur = ifa.ifa_next;
@@ -461,10 +657,46 @@ fn socket() -> io::Result<UdpSocket> {
     Ok(s)
 }
 
-/// The daemon: listens for ever, announces while [`CONF`] says so.
-/// Never returns; a network that is not there yet is waited for.
+/// Sends what follows out of the card with address `ip`.
+fn por_tarjeta(s: &UdpSocket, ip: Ipv4Addr) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let a = libc::in_addr {
+        s_addr: u32::from(ip).to_be(),
+    };
+    // SAFETY: an in_addr option of the size given, on our socket.
+    let r = unsafe {
+        libc::setsockopt(
+            s.as_raw_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_MULTICAST_IF,
+            &a as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::in_addr>() as libc::socklen_t,
+        )
+    };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Announces `sem`'s key on the card `red`, or says goodbye there.
+fn envia(s: &UdpSocket, sem: &[u8; 32], red: Red, ttl: u32) -> io::Result<()> {
+    let a = Anuncio {
+        id: Identidad::de_semilla(sem),
+        nombre: nombre_limpio(&identidad::nombre()),
+        ip: red.ip,
+        t: ahora(),
+    };
+    let f = identidad::firma(sem, &a.mensaje());
+    por_tarjeta(s, red.ip)?;
+    s.send_to(&paquete_anuncio(&a, &f, ttl), SocketAddrV4::new(GRUPO, PUERTO))
+        .map(|_| ())
+}
+
+/// The daemon: listens for ever, announces where [`CONF`] says. Never
+/// returns; a network that is not there yet is waited for.
 pub fn corre(fichero_id: &Path) -> ! {
-    let destino = SocketAddrV4::new(GRUPO, PUERTO);
     loop {
         let s = match socket() {
             Ok(s) => s,
@@ -474,52 +706,62 @@ pub fn corre(fichero_id: &Path) -> ! {
                 continue;
             }
         };
-        let _ = s.send_to(&paquete_pregunta(), destino);
-        let mut vistos: Vec<Visto> = Vec::new();
+        let _ = s.send_to(&paquete_pregunta(), SocketAddrV4::new(GRUPO, PUERTO));
+        let mut oyente = Oyente::default();
+        // What was announced, and where: what a goodbye is owed for.
+        let mut anunciado: Vec<([u8; 32], Red)> = Vec::new();
         let mut ultimo: Option<Instant> = None;
         let mut buf = [0u8; 9000];
         let mut escrito = String::new();
         loop {
-            let vis = visible(Path::new(CONF));
+            let redes = redes();
             let mio = identidad::semilla(fichero_id).ok().flatten();
-            let anuncia = |s: &UdpSocket| -> io::Result<()> {
-                let (Some(sem), Some(ip)) = (mio, mi_ip()) else {
-                    return Ok(());
-                };
-                let a = Anuncio {
-                    id: Identidad::de_semilla(&sem),
-                    nombre: nombre_limpio(&identidad::nombre()),
-                    ip,
-                };
-                let f = identidad::firma(&sem, &a.mensaje());
-                s.send_to(&paquete_anuncio(&a, &f, CADUCA as u32), destino)
-                    .map(|_| ())
+            let quiero: Vec<([u8; 32], Red)> = match mio {
+                Some(sem) => anunciables(&conf(Path::new(CONF)), &redes)
+                    .into_iter()
+                    .map(|r| (sem, r))
+                    .collect(),
+                None => Vec::new(),
             };
-            if vis && ultimo.is_none_or(|t| t.elapsed() >= PERIODO) {
-                if let Err(e) = anuncia(&s) {
-                    eprintln!("faro: {e}");
-                    break;
+            // Goodbye where it announced and no longer does: turned off,
+            // another network, another key.
+            for (sem, red) in anunciado.iter().filter(|x| !quiero.contains(x)) {
+                if let Err(e) = envia(&s, sem, *red, 0) {
+                    eprintln!("faro: adiós en {}: {e}", red.ip);
                 }
+            }
+            let nuevo = quiero.iter().any(|x| !anunciado.contains(x));
+            anunciado = quiero;
+            let toca = nuevo || ultimo.is_none_or(|t| t.elapsed() >= PERIODO);
+            let anuncia = |s: &UdpSocket| {
+                for (sem, red) in &anunciado {
+                    if let Err(e) = envia(s, sem, *red, CADUCA as u32) {
+                        eprintln!("faro: en {}: {e}", red.ip);
+                    }
+                }
+            };
+            if toca && !anunciado.is_empty() {
+                anuncia(&s);
                 ultimo = Some(Instant::now());
             }
             match s.recv_from(&mut buf) {
                 Ok((n, from)) => {
+                    let IpAddr::V4(from) = from.ip() else { continue };
+                    let t = ahora();
+                    if !oyente.admite(from, t, &redes) {
+                        continue;
+                    }
                     let Some(l) = lee(&buf[..n]) else { continue };
-                    if l.pregunta && vis && ultimo.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
-                        let _ = anuncia(&s);
+                    if l.pregunta
+                        && !anunciado.is_empty()
+                        && ultimo.is_none_or(|u| u.elapsed() >= Duration::from_secs(1))
+                    {
+                        anuncia(&s);
                         ultimo = Some(Instant::now());
                     }
                     let propia = mio.map(|m| Identidad::de_semilla(&m));
-                    for a in l.anuncios {
-                        // The address signed must be the one it came from.
-                        if std::net::IpAddr::V4(a.ip) != from.ip() || Some(a.id) == propia {
-                            continue;
-                        }
-                        vistos.retain(|v| v.anuncio.id != a.id);
-                        vistos.push(Visto {
-                            anuncio: a,
-                            visto: ahora(),
-                        });
+                    for (a, ttl) in l.anuncios {
+                        oyente.oye(a, ttl, from, t, propia);
                     }
                 }
                 Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
@@ -528,10 +770,8 @@ pub fn corre(fichero_id: &Path) -> ! {
                     break;
                 }
             }
-            let t = ahora();
-            vistos.retain(|v| v.visto + CADUCA >= t);
-            vistos.sort_by(|a, b| a.anuncio.nombre.cmp(&b.anuncio.nombre));
-            let texto = texto_cerca(&vistos);
+            oyente.caduca(ahora());
+            let texto = texto_cerca(&oyente.vistos);
             if texto != escrito {
                 match escribe_atomico(Path::new(CERCA), &texto) {
                     Ok(()) => escrito = texto,
@@ -544,109 +784,5 @@ pub fn corre(fichero_id: &Path) -> ! {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn firmado(sem: u8, nombre: &str, ip: [u8; 4]) -> (Anuncio, [u8; 64]) {
-        let s = [sem; 32];
-        let a = Anuncio {
-            id: Identidad::de_semilla(&s),
-            nombre: nombre.into(),
-            ip: ip.into(),
-        };
-        let f = identidad::firma(&s, &a.mensaje());
-        (a, f)
-    }
-
-    #[test]
-    fn an_announcement_reads_back_only_when_its_signature_holds() {
-        let (a, f) = firmado(3, "taller-rtx", [192, 168, 1, 23]);
-        let p = paquete_anuncio(&a, &f, 120);
-        assert!(p.len() < 512, "one small datagram: {}", p.len());
-        let l = lee(&p).unwrap();
-        assert!(!l.pregunta);
-        assert_eq!(l.anuncios, vec![a.clone()]);
-
-        // Another address, name or key under the same signature: dropped.
-        for otro in [
-            Anuncio { ip: [10, 0, 0, 9].into(), ..a.clone() },
-            Anuncio { nombre: "otra".into(), ..a.clone() },
-            Anuncio { id: Identidad::de_semilla(&[4; 32]), ..a.clone() },
-        ] {
-            assert!(lee(&paquete_anuncio(&otro, &f, 120)).unwrap().anuncios.is_empty());
-        }
-    }
-
-    #[test]
-    fn the_query_is_asked_and_heard() {
-        let q = paquete_pregunta();
-        assert_eq!(&q[..12], &[0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(&q[12..21], b"\x08_eclipse");
-        let l = lee(&q).unwrap();
-        assert!(l.pregunta && l.anuncios.is_empty());
-        assert!(lee(&[0, 1, 2]).is_none());
-    }
-
-    #[test]
-    fn compressed_names_from_other_responders_are_followed() {
-        // A response the way Avahi writes it: the TXT owner points back at
-        // the PTR's `_eclipse._udp.local`.
-        let (a, f) = firmado(5, "portatil", [192, 168, 1, 41]);
-        let plano = paquete_anuncio(&a, &f, 120);
-        let mut p = plano[..12].to_vec();
-        let inicio_servicio = p.len() as u16;
-        let mut pos = 12;
-        // Copy the PTR record as it is.
-        lee_nombre(&plano, &mut pos).unwrap();
-        let len = u16_en(&plano, pos + 8).unwrap() as usize;
-        p.extend_from_slice(&plano[12..pos + 10 + len]);
-        pos += 10 + len;
-        // The TXT owner as `AFD77756` + pointer.
-        let inst = a.instancia();
-        p.push(inst.len() as u8);
-        p.extend_from_slice(inst.as_bytes());
-        p.extend_from_slice(&(0xc000 | inicio_servicio).to_be_bytes());
-        lee_nombre(&plano, &mut pos).unwrap();
-        p.extend_from_slice(&plano[pos..]);
-        assert_eq!(lee(&p).unwrap().anuncios, vec![a]);
-        // A pointer loop is refused, not followed for ever.
-        let mut bucle = vec![0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0];
-        bucle.extend_from_slice(&[0xc0, 12]);
-        assert!(lee(&bucle).is_none());
-    }
-
-    #[test]
-    fn the_list_and_the_known_machines_round_trip() {
-        let (a, _) = firmado(6, "eclipse-qemu", [10, 0, 2, 15]);
-        let v = vec![Visto { anuncio: a.clone(), visto: 1000 }];
-        assert_eq!(lee_cerca(&texto_cerca(&v)), v);
-
-        let dir = std::env::temp_dir().join(format!("faro-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let cerca_f = dir.join("cerca");
-        escribe_atomico(&cerca_f, &texto_cerca(&v)).unwrap();
-        assert_eq!(cerca(&cerca_f, 1000 + CADUCA), v);
-        assert!(cerca(&cerca_f, 1001 + CADUCA).is_empty(), "too old");
-
-        let conf = dir.join("faro");
-        assert!(!visible(&conf), "off until said");
-        pon_visible(&conf, true).unwrap();
-        assert!(visible(&conf));
-        pon_visible(&conf, false).unwrap();
-        assert!(!visible(&conf));
-
-        let con = dir.join("conocidas");
-        assert!(alterna_conocida(&con, &a).unwrap());
-        assert_eq!(conocidas(&con), vec![a.id]);
-        assert!(!alterna_conocida(&con, &a).unwrap());
-        assert!(conocidas(&con).is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_name_is_only_what_a_label_can_carry() {
-        assert_eq!(nombre_limpio("mi máquina\t1"), "mimquina1");
-        assert_eq!(nombre_limpio(""), "eclipse");
-        assert_eq!(nombre_limpio(&"a".repeat(99)).len(), 63);
-    }
-}
+#[path = "faro_tests.rs"]
+mod tests;

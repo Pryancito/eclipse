@@ -1,19 +1,25 @@
 //! The machine's identity: an Ed25519 key made once, and everything the
 //! control panel shows of it COMPUTED from its public half.
 //!
-//! - The **code** is `ECLIPSE:` and the public key in base32 (RFC 4648, no
-//!   padding): 60 characters, all in the QR alphanumeric set, so the QR is
-//!   version 3 (29x29) at correction level M.
-//! - The **fingerprint** is the first four bytes of SHA-256(key), in hex, to
-//!   be read aloud: `AFD7-7756`.
+//! - The **code** is `ECLIPSE1:` (the format's version) and, in base32
+//!   (RFC 4648, no padding), the public key followed by the first two bytes
+//!   of SHA-256(key) as a check: 64 characters, all in the QR alphanumeric
+//!   set, so the QR is version 4 (33x33) at correction level M. A typo in a
+//!   code typed by hand fails the check instead of naming another machine.
+//! - The **short fingerprint** is the first four bytes of SHA-256(key), in
+//!   hex: `AFD7-7756`. It tells machines apart in a list; 32 bits can be
+//!   matched by brute force in hours, so it proves nothing.
+//! - The **fingerprint** to check aloud is the first ten bytes (80 bits):
+//!   `AFD7-7756-1C2B-9E40-55A1`.
 //! - The **signature** is 32 bars, one per byte of SHA-256(key); bar `i` is
 //!   `4 + 4·round(h[i]/255·7)` px, so every height sits on the 4 px grid. The
 //!   first four are the fingerprint's bytes.
 //!
 //! The secret half never leaves [`FICHERO`] (mode 0600): only its seed is
 //! stored, and the public key is derived from it every time it is read.
-//! Finding other machines on the network is a later step; this module only
-//! knows this machine.
+//! Beside it the file keeps the network card the key was made on
+//! (`maquina`), so a disk copied to another machine says so instead of
+//! quietly giving both the same identity.
 
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -24,7 +30,9 @@ use sha2::{Digest, Sha256};
 /// Where the seed lives.
 pub const FICHERO: &str = "/etc/eclipse/identidad";
 /// What every code starts with.
-pub const PREFIJO: &str = "ECLIPSE:";
+pub const PREFIJO: &str = "ECLIPSE1:";
+/// Bytes of SHA-256(key) a code carries as its check.
+const CHECK: usize = 2;
 /// How many bars the signature has: one per byte of SHA-256.
 pub const BARRAS: usize = 32;
 
@@ -81,9 +89,11 @@ impl Identidad {
         Identidad { publica: *kp.pk }
     }
 
-    /// `ECLIPSE:` + the public key in base32.
+    /// `ECLIPSE1:` + the public key and its check, in base32.
     pub fn codigo(&self) -> String {
-        format!("{PREFIJO}{}", base32(&self.publica))
+        let mut b = self.publica.to_vec();
+        b.extend_from_slice(&self.resumen()[..CHECK]);
+        format!("{PREFIJO}{}", base32(&b))
     }
 
     /// The identity a code names, if it is one: what another machine's code
@@ -94,8 +104,12 @@ impl Identidad {
             .get(..PREFIJO.len())
             .filter(|p| p.eq_ignore_ascii_case(PREFIJO))
             .map(|_| &t[PREFIJO.len()..])?;
-        let publica: [u8; 32] = de_base32(resto)?.try_into().ok()?;
-        Some(Identidad { publica })
+        let b = de_base32(resto)?;
+        let (k, check) = (b.get(..32)?, b.get(32..)?);
+        let id = Identidad {
+            publica: k.try_into().ok()?,
+        };
+        (check == &id.resumen()[..CHECK]).then_some(id)
     }
 
     /// SHA-256 of the public key: the signature's bars.
@@ -103,10 +117,15 @@ impl Identidad {
         Sha256::digest(self.publica).into()
     }
 
-    /// The first four bytes of [`Identidad::resumen`]: `AFD7-7756`.
+    /// The first four bytes of [`Identidad::resumen`]: `AFD7-7756`. A
+    /// name for a list, not a proof.
     pub fn huella(&self) -> String {
-        let h = self.resumen();
-        format!("{:02X}{:02X}-{:02X}{:02X}", h[0], h[1], h[2], h[3])
+        hex_en_grupos(&self.resumen()[..4])
+    }
+
+    /// The first ten bytes, 80 bits: what is compared aloud.
+    pub fn huella_larga(&self) -> String {
+        hex_en_grupos(&self.resumen()[..10])
     }
 
     /// The public key in base32, in groups of four characters.
@@ -129,6 +148,15 @@ impl Identidad {
             .map(|y| (0..n).map(|x| q.get_module(x, y)).collect())
             .collect()
     }
+}
+
+/// `bytes` in upper hex, four digits to a group.
+fn hex_en_grupos(bytes: &[u8]) -> String {
+    bytes
+        .chunks(2)
+        .map(|c| c.iter().map(|b| format!("{b:02X}")).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("-")
 }
 
 /// The seed in `path`, `None` when there is none yet: what the beacon
@@ -185,11 +213,11 @@ pub fn crea(path: &Path) -> io::Result<Identidad> {
     if semilla.iter().all(|&b| b == 0) {
         return Err(io::Error::other("/dev/urandom dio ceros"));
     }
-    escribe(path, &semilla)?;
+    escribe(path, &semilla, maquina().as_deref())?;
     Ok(Identidad::de_semilla(&semilla))
 }
 
-fn escribe(path: &Path, semilla: &[u8; 32]) -> io::Result<()> {
+fn escribe(path: &Path, semilla: &[u8; 32], maquina: Option<&str>) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -208,6 +236,9 @@ fn escribe(path: &Path, semilla: &[u8; 32]) -> io::Result<()> {
          semilla = {}\n",
         base32(semilla)
     )?;
+    if let Some(m) = maquina {
+        writeln!(f, "maquina = {m}")?;
+    }
     f.sync_all()?;
     f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     std::fs::rename(&tmp, path)
@@ -219,6 +250,46 @@ pub fn carga_o_crea(path: &Path) -> io::Result<Identidad> {
         Some(id) => Ok(id),
         None => crea(path),
     }
+}
+
+/// The address of this machine's first network card, lowest name first,
+/// loopback and all-zero ones left out: what a key is tied to.
+pub fn maquina() -> Option<String> {
+    maquina_en(Path::new("/sys/class/net"))
+}
+
+fn maquina_en(dir: &Path) -> Option<String> {
+    let mut cards: Vec<_> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().is_some_and(|n| n != "lo"))
+        .collect();
+    cards.sort();
+    cards.iter().find_map(|c| {
+        let a = std::fs::read_to_string(c.join("address")).ok()?;
+        let a = a.trim().to_ascii_lowercase();
+        (a.len() == 17 && a != "00:00:00:00:00:00").then_some(a)
+    })
+}
+
+/// Whether the key in `path` was made on another machine: its `maquina`
+/// is not this machine's card. A file without one, or a machine whose card
+/// cannot be read, is taken as its own.
+pub fn de_otra_maquina(path: &Path) -> bool {
+    let Ok(t) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    otra(&t, maquina().as_deref())
+}
+
+fn otra(texto: &str, aqui: Option<&str>) -> bool {
+    let guardada = texto
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .find(|(k, _)| k.trim() == "maquina")
+        .map(|(_, v)| v.trim().to_string());
+    matches!((guardada, aqui), (Some(g), Some(a)) if g != a)
 }
 
 /// The machine's name, as the kernel has it.
@@ -286,25 +357,42 @@ mod tests {
     }
 
     #[test]
-    fn the_code_is_sixty_alphanumerics_and_a_version_3_qr() {
+    fn the_code_is_versioned_checked_and_a_version_4_qr() {
         let id = Identidad::de_semilla(&[7; 32]);
         let c = id.codigo();
-        assert_eq!(c.len(), 60);
+        assert_eq!(c.len(), 64);
         assert!(c.starts_with(PREFIJO));
-        assert!(c
+        assert!(c[PREFIJO.len()..]
             .bytes()
-            .all(|b| b.is_ascii_uppercase() || b"234567:".contains(&b)));
+            .all(|b| b.is_ascii_uppercase() || b"234567".contains(&b)));
         assert_eq!(Identidad::de_codigo(&c), Some(id));
         assert_eq!(Identidad::de_codigo(&c.to_lowercase()), Some(id));
-        assert_eq!(Identidad::de_codigo("ECLIPSE:AAAA"), None);
+        assert_eq!(Identidad::de_codigo("ECLIPSE1:AAAA"), None);
         assert_eq!(Identidad::de_codigo(&c[1..]), None);
+        // The old unversioned code is not a code any more.
+        let viejo = format!("ECLIPSE:{}", base32(&id.publica));
+        assert_eq!(Identidad::de_codigo(&viejo), None);
+        // Every single-character typo is caught (2^-16 slips through by
+        // chance; none of these do).
+        let cuerpo = PREFIJO.len();
+        for i in cuerpo..c.len() - 1 {
+            for sust in ['A', 'Q', '7'] {
+                let mut m: Vec<char> = c.chars().collect();
+                if m[i] == sust {
+                    continue;
+                }
+                m[i] = sust;
+                let m: String = m.into_iter().collect();
+                assert_eq!(Identidad::de_codigo(&m), None, "{m}");
+            }
+        }
         let q = id.qr();
-        assert_eq!(q.len(), 29);
-        assert!(q.iter().all(|r| r.len() == 29));
+        assert_eq!(q.len(), 33);
+        assert!(q.iter().all(|r| r.len() == 33));
         // The three finder patterns' dark corners.
-        assert!(q[0][0] && q[0][28] && q[28][0] && !q[7][7]);
+        assert!(q[0][0] && q[0][32] && q[32][0] && !q[7][7]);
         assert_eq!(id.grupos().len(), 13);
-        assert_eq!(id.grupos().concat(), &c[PREFIJO.len()..]);
+        assert!(c[cuerpo..].starts_with(&id.grupos().concat()[..51]));
     }
 
     #[test]
@@ -312,6 +400,8 @@ mod tests {
         // SHA-256 of 32 zero bytes starts 66687AAD.
         let id = Identidad { publica: [0; 32] };
         assert_eq!(id.huella(), "6668-7AAD");
+        assert_eq!(id.huella_larga().len(), 24);
+        assert!(id.huella_larga().starts_with("6668-7AAD-"));
         assert_eq!(id.resumen()[..4], [0x66, 0x68, 0x7a, 0xad]);
     }
 
@@ -341,8 +431,27 @@ mod tests {
         let b = crea(&path).unwrap();
         assert_ne!(a, b, "regenerating makes another key");
         assert_eq!(carga(&path).unwrap(), Some(b));
+        assert!(!de_otra_maquina(&path), "made here");
         std::fs::write(&path, "semilla = NO-VALE\n").unwrap();
         assert!(carga(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_key_made_on_another_card_says_so() {
+        let t = "semilla = X\nmaquina = 52:54:00:12:34:56\n";
+        assert!(!otra(t, Some("52:54:00:12:34:56")));
+        assert!(otra(t, Some("52:54:00:aa:bb:cc")));
+        assert!(!otra(t, None), "a card that cannot be read proves nothing");
+        assert!(!otra("semilla = X\n", Some("52:54:00:aa:bb:cc")), "older files");
+
+        let dir = std::env::temp_dir().join(format!("maquina-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (n, a) in [("lo", "00:00:00:00:00:00"), ("eth1", "02:00:00:00:00:02"), ("eth0", "02:00:00:00:00:01")] {
+            std::fs::create_dir_all(dir.join(n)).unwrap();
+            std::fs::write(dir.join(n).join("address"), format!("{a}\n")).unwrap();
+        }
+        assert_eq!(maquina_en(&dir).as_deref(), Some("02:00:00:00:00:01"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1131,7 +1131,7 @@ strings! {
     // The "Identidad" page (tools/lunarbar/src/identidad.rs).
     panel_id_key => { es: "Clave pública", en: "Public key" },
     panel_id_fingerprint => { es: "Huella", en: "Fingerprint" },
-    panel_id_fp_help => { es: "compruébala en voz alta al emparejar", en: "check it aloud when pairing" },
+    panel_id_fp_help => { es: "compruébala entera en voz alta", en: "check all of it aloud" },
     panel_id_signature => { es: "Firma", en: "Signature" },
     panel_id_regen => { es: "Regenerar clave", en: "New key" },
     panel_id_regen_caps => { es: "REGENERAR", en: "REGENERATE" },
@@ -1152,6 +1152,16 @@ strings! {
     },
     panel_id_now_visible => { es: "esta máquina se anuncia en la red local", en: "this machine announces itself on the local network" },
     panel_id_now_hidden => { es: "esta máquina ya no se anuncia", en: "this machine no longer announces itself" },
+    /// `solo en la red 192.168.1.0/24`, under the switch when it is on.
+    panel_id_visible_in => {
+        es: "solo en la red {}",
+        en: "only in the network {}",
+    },
+    panel_id_cloned => {
+        es: "esta clave se hizo en otra máquina: regenérala",
+        en: "this key was made on another machine: regenerate it",
+    },
+    panel_id_impostor => { es: "¡impostora!", en: "impostor!" },
     panel_id_near => { es: "MÁQUINAS CERCA", en: "MACHINES NEARBY" },
     panel_id_none => { es: "ninguna máquina Eclipse a la vista", en: "no Eclipse machine in sight" },
     panel_id_known => { es: "conocida", en: "known" },

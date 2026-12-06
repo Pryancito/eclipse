@@ -515,29 +515,45 @@ BUILT-IN, takes its line out of the file, and the rest of the file, comments
 included, stays as it was. Format in `tools/lunarbar/src/aperturas.rs`.
 
 The "Identity" page (a `tipo = identidad` block) is the machine's own. The
-first time it opens it makes an Ed25519 key and keeps only its seed in
-`/etc/eclipse/identidad` (mode 0600); everything else is computed from the
-public key. The code is `ECLIPSE:` and the key in base32: 60 alphanumeric
-characters, which make a version 3 QR (29×29) at correction level M, drawn
-with the same cell and gap as the window buttons and with the four modules
-of quiet zone the standard asks for, so a phone reads it off a dark screen.
-The fingerprint is the first four bytes of the key's SHA-256 (`AFD7-7756`, to
-check it aloud) and the signature is 32 bars, one per byte of that SHA-256,
-`4 + 4·round(b/255·7)` px tall (the four gold ones are the fingerprint).
-REGENERATE, pressed twice, makes a new key; machines that knew the old one
-will no longer recognise it. Format in `tools/lunarbar/src/identidad.rs`.
+first time it opens it makes an Ed25519 key and keeps its seed in
+`/etc/eclipse/identidad` (mode 0600, written to a new file then renamed),
+together with the MAC of the first network card; everything else is computed
+from the public key. If the MAC is no longer this machine's (a cloned disk),
+the page says so: two machines with the same key cannot be told apart, and
+REGENERATE fixes it. The code is `ECLIPSE1:`, the key and two check bytes
+(the first two of its SHA-256) in base32: 64 characters, which make a
+version 4 QR (33×33) at correction level M, drawn with the same cell and gap
+as the window buttons and with the four modules of quiet zone the standard
+asks for. A mistyped letter does not give another key: the check fails and
+the code is refused. The fingerprint is the first ten bytes of the key's
+SHA-256 (`XXXX-XXXX-XXXX-XXXX-XXXX`, 80 bits, which cannot be made to order;
+check all of it) and the signature is 32 bars, one per byte of that SHA-256,
+`4 + 4·round(b/255·7)` px tall. REGENERATE, pressed twice, makes a new key;
+machines that knew the old one will no longer recognise it. Format in
+`tools/lunarbar/src/identidad.rs`.
 
 Eclipse machines find each other on the local network through the beacon
 (`lunarpanel --faro`, the `faro.service` service, `tools/lunarbar/src/faro.rs`),
 which speaks mDNS on 224.0.0.251:5353 as the service `_eclipse._udp.local`. A
-visible machine announces itself every 30 s and whenever it is asked, with a
-TXT record carrying its key, its name and its IPv4 address, signed with its
-own key; a listener only takes it when the signature holds and the address
-signed is the one it came from. What is heard goes to `/run/eclipse/faro`
-and expires after 120 s. "Visible on the network" (`visible = si` in
-`/etc/eclipse/faro`) starts off: listening needs nothing, announcing does.
-In "Machines nearby", Enter marks a machine as known
-(`/etc/eclipse/conocidas`).
+visible machine announces itself every 30 s and whenever it is asked, once
+per card, with a TXT record carrying its key, its name, that card's IPv4
+address and the time, all signed with its own key. A listener:
+
+- only reads packets from an address in its own networks, at most 5 a
+  second from each;
+- checks at most 4 signatures per packet and remembers 64 machines;
+- takes an announcement when the signature holds, the address signed is the
+  one it came from, the time is within a day of its own and newer than the
+  last one for that key (a repeated packet does nothing);
+- drops the machine on its goodbye (TTL 0) or after 120 s without hearing it.
+
+What is heard goes to `/run/eclipse/faro`. "Visible on the network"
+(`visible = si` in `/etc/eclipse/faro`) starts off and stays in the network
+it was turned on in (`red = 192.168.1.0/24`): on another network the machine
+listens but does not announce. Turning it off or changing network sends a
+goodbye. In "Machines nearby", Enter marks a machine as known
+(`/etc/eclipse/conocidas`); another key under a known machine's name is
+flagged as an impostor. IPv4 only for now.
 
 A change stays gold until `Enter` or APPLY; `Esc` or UNDO drops it. Typing
 searches every setting, in both languages. `lunarpanel --dump PATH:WxH

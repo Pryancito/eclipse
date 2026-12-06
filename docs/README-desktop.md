@@ -529,29 +529,45 @@ línea del fichero, y el resto del fichero, comentarios incluidos, se queda
 como estaba. Formato en `tools/lunarbar/src/aperturas.rs`.
 
 La página «Identidad» (bloque `tipo = identidad`) es la de la propia
-máquina. La primera vez que se abre crea una clave Ed25519 y guarda solo su
-semilla en `/etc/eclipse/identidad` (modo 0600); todo lo demás se calcula de
-la clave pública. El código es `ECLIPSE:` y la clave en base32: 60 caracteres
-alfanuméricos, que dan un QR versión 3 (29×29) con corrección M, dibujado con
+máquina. La primera vez que se abre crea una clave Ed25519 y guarda su
+semilla en `/etc/eclipse/identidad` (modo 0600, escrita en un fichero nuevo
+que luego se renombra), junto con la MAC de la primera tarjeta de red; todo
+lo demás se calcula de la clave pública. Si la MAC ya no es la de esta
+máquina (un disco clonado), la página lo avisa: dos máquinas con la misma
+clave no se distinguen, y REGENERAR lo arregla. El código es `ECLIPSE1:`, la
+clave y dos bytes de comprobación (los dos primeros de su SHA-256) en base32:
+64 caracteres, que dan un QR versión 4 (33×33) con corrección M, dibujado con
 la misma celda y hueco que los botones de las ventanas y con los cuatro
-módulos de margen que pide la norma, para que un móvil lo lea de una
-pantalla oscura. La huella son los cuatro primeros bytes del SHA-256 de la
-clave (`AFD7-7756`, para comprobarla de palabra) y la firma, 32 barras, una
-por byte de ese SHA-256, de `4 + 4·round(b/255·7)` px (las cuatro doradas
-son la huella). REGENERAR, pulsado dos veces, hace una clave nueva; las
-máquinas que conocían la anterior dejarán de reconocerla. Formato en
+módulos de margen que pide la norma. Una letra mal copiada no da otra clave:
+la comprobación falla y el código se rechaza. La huella son los diez primeros
+bytes del SHA-256 de la clave (`XXXX-XXXX-XXXX-XXXX-XXXX`, 80 bits, que no
+se pueden fabricar a medida; hay que comprobarla entera) y la firma, 32
+barras, una por byte de ese SHA-256, de `4 + 4·round(b/255·7)` px.
+REGENERAR, pulsado dos veces, hace una clave nueva; las máquinas que
+conocían la anterior dejarán de reconocerla. Formato en
 `tools/lunarbar/src/identidad.rs`.
 
 Las máquinas Eclipse se encuentran en la red local con el faro
 (`lunarpanel --faro`, servicio `faro.service`, `tools/lunarbar/src/faro.rs`),
 que habla mDNS en 224.0.0.251:5353 con el servicio `_eclipse._udp.local`. Una
-máquina visible se anuncia cada 30 s y cuando se lo preguntan, con un TXT que
-lleva su clave, su nombre y su dirección IPv4, firmados con su propia clave;
-quien escucha solo lo acepta si la firma vale y la dirección firmada es de la
-que llegó. Lo oído va a `/run/eclipse/faro` y caduca a los 120 s. «Visible en
-la red» (`visible = si` en `/etc/eclipse/faro`) empieza apagado: escuchar no
-necesita nada, anunciarse sí. En «Máquinas cerca», Intro marca una máquina
-como conocida (`/etc/eclipse/conocidas`).
+máquina visible se anuncia cada 30 s y cuando se lo preguntan, una vez por
+tarjeta, con un TXT que lleva su clave, su nombre, la dirección IPv4 de esa
+tarjeta y la hora, todo firmado con su propia clave. Quien escucha:
+
+- solo lee paquetes de una dirección de sus propias redes, y como mucho
+  5 por segundo de cada una;
+- comprueba como mucho 4 firmas por paquete y recuerda 64 máquinas;
+- acepta un anuncio si la firma vale, la dirección firmada es de la que
+  llegó, la hora está a menos de un día de la suya y es más nueva que la
+  última de esa clave (un paquete repetido no sirve);
+- quita la máquina al oír su despedida (TTL 0) o a los 120 s sin oírla.
+
+Lo oído va a `/run/eclipse/faro`. «Visible en la red» (`visible = si` en
+`/etc/eclipse/faro`) empieza apagado y se queda en la red donde se encendió
+(`red = 192.168.1.0/24`): en otra red, la máquina escucha pero no se anuncia.
+Al apagarlo o cambiar de red se despide. En «Máquinas cerca», Intro marca una
+máquina como conocida (`/etc/eclipse/conocidas`); otra clave con el nombre de
+una conocida sale marcada como impostora. Solo IPv4 por ahora.
 
 Un cambio queda en dorado hasta `Intro` o APLICAR; `Esc` o DESHACER lo
 quita. Escribir busca entre todas las claves, en los dos idiomas.
