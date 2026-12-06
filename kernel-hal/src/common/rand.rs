@@ -73,7 +73,12 @@ pub fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64
     }
     s[12] = counter;
     for i in 0..3 {
-        s[13 + i] = u32::from_le_bytes([nonce[4 * i], nonce[4 * i + 1], nonce[4 * i + 2], nonce[4 * i + 3]]);
+        s[13 + i] = u32::from_le_bytes([
+            nonce[4 * i],
+            nonce[4 * i + 1],
+            nonce[4 * i + 2],
+            nonce[4 * i + 3],
+        ]);
     }
     let start = s;
     for _ in 0..10 {
@@ -124,7 +129,12 @@ fn nonce(tag: u32, a: u32, b: u32) -> [u8; 12] {
 impl Crng {
     pub const fn new() -> Self {
         Crng {
-            key: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+            key: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
             requests: AtomicU64::new(0),
             seeded: AtomicU8::new(0),
         }
@@ -297,7 +307,8 @@ pub fn fill_random(buf: &mut [u8]) {
     // A little more on every request: the clock, the call count and, where
     // the CPU has one, a hardware word.
     let mut more = [0u8; 24];
-    more[..8].copy_from_slice(&(crate::timer::timer_now().as_nanos() as u64 ^ cycles()).to_le_bytes());
+    more[..8]
+        .copy_from_slice(&(crate::timer::timer_now().as_nanos() as u64 ^ cycles()).to_le_bytes());
     more[8..16].copy_from_slice(&CALLS.fetch_add(1, Ordering::Relaxed).to_le_bytes());
     #[cfg(target_arch = "x86_64")]
     {
@@ -404,7 +415,8 @@ mod x86 {
             2 => true,
             _ => {
                 let max = core::arch::x86_64::__cpuid(0).eax;
-                let present = max >= 7 && core::arch::x86_64::__cpuid_count(7, 0).ebx & (1 << 18) != 0;
+                let present =
+                    max >= 7 && core::arch::x86_64::__cpuid_count(7, 0).ebx & (1 << 18) != 0;
                 HAS_SEED.store(if present { 2 } else { 1 }, Ordering::Relaxed);
                 present
             }
@@ -440,10 +452,11 @@ mod tests {
         let n = [0, 0, 0, 9, 0, 0, 0, 0x4a, 0, 0, 0, 0];
         let out = chacha20_block(&key, 1, &n);
         let want: [u8; 64] = [
-            0x10, 0xf1, 0xe7, 0xe4, 0xd1, 0x3b, 0x59, 0x15, 0x50, 0x0f, 0xdd, 0x1f, 0xa3, 0x20, 0x71, 0xc4,
-            0xc7, 0xd1, 0xf4, 0xc7, 0x33, 0xc0, 0x68, 0x03, 0x04, 0x22, 0xaa, 0x9a, 0xc3, 0xd4, 0x6c, 0x4e,
-            0xd2, 0x82, 0x64, 0x46, 0x07, 0x9f, 0xaa, 0x09, 0x14, 0xc2, 0xd7, 0x05, 0xd9, 0x8b, 0x02, 0xa2,
-            0xb5, 0x12, 0x9c, 0xd1, 0xde, 0x16, 0x4e, 0xb9, 0xcb, 0xd0, 0x83, 0xe8, 0xa2, 0x50, 0x3c, 0x4e,
+            0x10, 0xf1, 0xe7, 0xe4, 0xd1, 0x3b, 0x59, 0x15, 0x50, 0x0f, 0xdd, 0x1f, 0xa3, 0x20,
+            0x71, 0xc4, 0xc7, 0xd1, 0xf4, 0xc7, 0x33, 0xc0, 0x68, 0x03, 0x04, 0x22, 0xaa, 0x9a,
+            0xc3, 0xd4, 0x6c, 0x4e, 0xd2, 0x82, 0x64, 0x46, 0x07, 0x9f, 0xaa, 0x09, 0x14, 0xc2,
+            0xd7, 0x05, 0xd9, 0x8b, 0x02, 0xa2, 0xb5, 0x12, 0x9c, 0xd1, 0xde, 0x16, 0x4e, 0xb9,
+            0xcb, 0xd0, 0x83, 0xe8, 0xa2, 0x50, 0x3c, 0x4e,
         ];
         assert_eq!(out, want);
     }
@@ -457,7 +470,10 @@ mod tests {
         g.fill(&mut a);
         let k1 = g.snapshot();
         assert_ne!(k0, k1, "the key was not erased");
-        assert!(a.windows(32).all(|w| w != k1), "the new key is in the output");
+        assert!(
+            a.windows(32).all(|w| w != k1),
+            "the new key is in the output"
+        );
         let mut b = [0u8; 64];
         g.fill(&mut b);
         assert_ne!(a, b);
@@ -720,5 +736,4 @@ mod tests {
     fn an_empty_fill_through_the_public_entry_writes_nothing() {
         fill_random(&mut []);
     }
-
 }

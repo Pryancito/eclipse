@@ -208,7 +208,10 @@ fn con_include(texto: &str) -> String {
 /// `texto` with each of `lineas` added at the end when it is not there.
 fn con_lineas(texto: &str, lineas: &[&str]) -> String {
     let mut out = texto.to_string();
-    let faltan: Vec<&&str> = lineas.iter().filter(|l| !texto.lines().any(|t| t.trim() == **l)).collect();
+    let faltan: Vec<&&str> = lineas
+        .iter()
+        .filter(|l| !texto.lines().any(|t| t.trim() == **l))
+        .collect();
     if faltan.is_empty() {
         return out;
     }
@@ -231,9 +234,15 @@ mod tests {
 
     #[test]
     fn the_server_only_speaks_post_quantum_and_only_takes_keys() {
-        let kex = SSHD_CONFIG.lines().find(|l| l.starts_with("KexAlgorithms")).unwrap();
+        let kex = SSHD_CONFIG
+            .lines()
+            .find(|l| l.starts_with("KexAlgorithms"))
+            .unwrap();
         for k in kex.split_whitespace().nth(1).unwrap().split(',') {
-            assert!(k.starts_with("mlkem") || k.starts_with("sntrup"), "{k} is not post-quantum");
+            assert!(
+                k.starts_with("mlkem") || k.starts_with("sntrup"),
+                "{k} is not post-quantum"
+            );
         }
         assert!(SSHD_CONFIG.contains("\nPasswordAuthentication no\n"));
         assert!(SSHD_CONFIG.contains("\nKbdInteractiveAuthentication no\n"));
@@ -246,9 +255,17 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("xtask-ssh-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("etc/ssh")).unwrap();
-        fs::write(tmp.join("etc/ssh/ssh_config"), "Host *\n    ForwardX11 no\n").unwrap();
+        fs::write(
+            tmp.join("etc/ssh/ssh_config"),
+            "Host *\n    ForwardX11 no\n",
+        )
+        .unwrap();
         fs::create_dir_all(tmp.join("etc/hunter")).unwrap();
-        fs::write(tmp.join("etc/hunter/ports"), "expect tcp 80 /usr/sbin/httpd").unwrap();
+        fs::write(
+            tmp.join("etc/hunter/ports"),
+            "expect tcp 80 /usr/sbin/httpd",
+        )
+        .unwrap();
         write_ssh(&tmp);
         write_ssh(&tmp);
         let c = fs::read_to_string(tmp.join("etc/ssh/ssh_config")).unwrap();
@@ -289,10 +306,9 @@ mod tests {
         assert!(w.contains("exec lunarpanel --eshell-servidor\n"));
         let p = fs::read_to_string(tmp.join("etc/hunter/ports")).unwrap();
         assert_eq!(p.matches("expect tcp 5381 /bin/lunarpanel").count(), 1);
-        let panel = fs::read_to_string(
-            crate::PROJECT_DIR.join("tools/lunarbar/src/bin/lunarpanel.rs"),
-        )
-        .unwrap();
+        let panel =
+            fs::read_to_string(crate::PROJECT_DIR.join("tools/lunarbar/src/bin/lunarpanel.rs"))
+                .unwrap();
         assert!(panel.contains("Some(\"--eshell\") =>"));
         assert!(panel.contains("Some(\"--eshell-servidor\") =>"));
         // Turned on: a rebuild keeps it on.
@@ -315,7 +331,10 @@ mod tests {
         }
         for l in FIREWALL {
             let w: Vec<&str> = l.split_whitespace().collect();
-            assert!(w.len() == 3 && w[0] == "allow" && w[1].starts_with('/'), "{l}");
+            assert!(
+                w.len() == 3 && w[0] == "allow" && w[1].starts_with('/'),
+                "{l}"
+            );
             assert!(["in", "out", "both"].contains(&w[2]), "{l}");
         }
     }
