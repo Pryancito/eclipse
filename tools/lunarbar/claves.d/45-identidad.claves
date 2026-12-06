@@ -13,5 +13,5 @@ tipo    = identidad
 fichero = /etc/eclipse/identidad
 es      = Identidad de la máquina
 en      = Machine identity
-ayuda   = código ECLIPSE:, QR, huella y firma de esta máquina
-ayuda.en = ECLIPSE: code, QR, fingerprint and signature of this machine
+ayuda   = código ECLIPSE1:, QR, huella y firma de esta máquina
+ayuda.en = ECLIPSE1: code, QR, fingerprint and signature of this machine

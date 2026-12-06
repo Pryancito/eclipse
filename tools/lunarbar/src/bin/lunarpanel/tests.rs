@@ -231,11 +231,13 @@ fn the_identity_page_fits_its_qr_and_column_in_the_body() {
             id: lunarbar::identidad::Identidad::de_semilla(&[1; 32]),
             nombre: "taller".into(),
             ip: [192, 168, 1, 2].into(),
+            t: 0,
         },
         lunarbar::faro::Anuncio {
             id: lunarbar::identidad::Identidad::de_semilla(&[2; 32]),
             nombre: "lab".into(),
             ip: [192, 168, 1, 3].into(),
+            t: 0,
         },
     );
     let ahora = lunarbar::faro::ahora();
@@ -271,7 +273,7 @@ fn the_identity_page_fits_its_qr_and_column_in_the_body() {
     p.alterna_visible();
     assert!(lunarbar::faro::visible(&p.ident.rutas.conf));
     p.alterna_conocida(0);
-    assert_eq!(p.ident.conocidas, vec![a.id]);
+    assert_eq!(p.ident.conocidas, vec![(a.id, "taller".to_string())]);
     p.alterna_conocida(0);
     assert!(p.ident.conocidas.is_empty());
     // A second visit reads the same key back.

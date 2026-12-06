@@ -60,11 +60,14 @@ pub(super) struct Ident {
     pub nombre: String,
     /// REGENERAR was pressed once: the next press makes a new key.
     pub confirma: bool,
-    /// This machine announces itself.
+    /// This machine announces itself, and in which network.
     pub visible: bool,
+    pub red: Option<faro::Red>,
+    /// The key was made on another machine (a copied disk).
+    pub otra: bool,
     /// The machines the beacon heard, and which of them are known.
     pub cerca: Vec<Visto>,
-    pub conocidas: Vec<Identidad>,
+    pub conocidas: Vec<(Identidad, String)>,
     /// 0 the switch, 1 REGENERAR, 2.. the nearby machines.
     pub foco: usize,
     /// The first nearby machine in view.
@@ -74,12 +77,14 @@ pub(super) struct Ident {
 
 impl Ident {
     fn conocida(&self, v: &Visto) -> bool {
-        self.conocidas.contains(&v.anuncio.id)
+        self.conocidas.iter().any(|(id, _)| *id == v.anuncio.id)
     }
 
     /// Reads what the beacon and the files say now.
     pub fn refresca(&mut self) {
-        self.visible = faro::visible(&self.rutas.conf);
+        let c = faro::conf(&self.rutas.conf);
+        self.visible = c.visible;
+        self.red = c.red;
         self.cerca = faro::cerca(&self.rutas.cerca, faro::ahora());
         self.conocidas = faro::conocidas(&self.rutas.conocidas);
         self.foco = self.foco.min(self.cerca.len() + 1);
@@ -219,6 +224,7 @@ impl Panel {
         let f = self.fichero_ident(i);
         self.ident.id =
             Some(identidad::carga_o_crea(&f).map_err(|e| format!("{}: {e}", f.display())));
+        self.ident.otra = identidad::de_otra_maquina(&f);
         self.ident.nombre = identidad::nombre();
     }
 
@@ -238,6 +244,7 @@ impl Panel {
                 self.status = self.lang.s(Key::panel_id_done).replace("{}", &id.huella());
                 self.tono = Tono::Bien;
                 self.ident.id = Some(Ok(id));
+                self.ident.otra = false;
             }
             Err(e) => {
                 self.status = format!("{}: {e}", f.display());
@@ -249,9 +256,12 @@ impl Panel {
     /// The switch: written at once, the beacon reads it within a second.
     pub(super) fn alterna_visible(&mut self) {
         let si = !self.ident.visible;
-        match faro::pon_visible(&self.ident.rutas.conf, si) {
+        // Visible in the network it is turned on in, and nowhere else.
+        let red = faro::redes().first().copied();
+        match faro::pon_visible(&self.ident.rutas.conf, si, red) {
             Ok(()) => {
                 self.ident.visible = si;
+                self.ident.red = red.filter(|_| si);
                 let k = if si {
                     Key::panel_id_now_visible
                 } else {
@@ -335,14 +345,17 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel) {
     // The plate, then a cell per dark module.
     cv.fill_rect_a(qx, qy, qw, qw, ink().text, 1.0);
     let o = MARGEN_QR * il.paso;
+    // The gap between cells only where a module is big enough to keep
+    // most of itself: below 5 px a phone reads whole modules better.
+    let hueco = if il.paso >= 5 { 1 } else { 0 };
     for (y, fila) in qr.iter().enumerate() {
         for (x, &oscuro) in fila.iter().enumerate() {
             if oscuro {
                 cv.fill_rect_a(
                     qx + o + x as i32 * il.paso,
                     qy + o + y as i32 * il.paso,
-                    il.paso - 1,
-                    il.paso - 1,
+                    il.paso - hueco,
+                    il.paso - hueco,
                     ink().ground,
                     1.0,
                 );
@@ -356,7 +369,11 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel) {
     let room = right - il.val;
     let etiqueta = |cv: &mut Canvas, k: Key, y: i32| cv.text(lang.s(k), il.col, y, ink().muted);
     etiqueta(cv, Key::file_col_name, il.y_nombre);
-    cv.text(&fit(&p.ident.nombre, room), il.val, il.y_nombre, ink().cyan);
+    let nw = cv.text(&fit(&p.ident.nombre, room), il.val, il.y_nombre, ink().cyan);
+    if p.ident.otra {
+        let t = fit(lang.s(Key::panel_id_cloned), room - nw - PAD);
+        cv.text(&t, il.val + nw + PAD, il.y_nombre, ink().warn);
+    }
 
     etiqueta(cv, Key::panel_id_key, il.y_clave);
     for (k, linea) in id.grupos().chunks(il.por_linea).enumerate() {
@@ -365,7 +382,7 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel) {
     }
 
     etiqueta(cv, Key::panel_id_fingerprint, il.y_huella);
-    let hw = cv.text_bold(&id.huella(), il.val, il.y_huella, ink().gold);
+    let hw = cv.text_bold(&id.huella_larga(), il.val, il.y_huella, ink().gold);
     let help = fit(lang.s(Key::panel_id_fp_help), room - hw - PAD);
     cv.text(&help, il.val + hw + PAD, il.y_huella, ink().dim);
 
@@ -391,7 +408,11 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel) {
     };
     cv.text(word, r.0 + r.2 + 12, cy, col);
     if il.ayudas {
-        let help = fit(lang.s(Key::panel_id_visible_help), right - il.val);
+        let t = match (on, p.ident.red) {
+            (true, Some(red)) => lang.s(Key::panel_id_visible_in).replace("{}", &red.texto()),
+            _ => lang.s(Key::panel_id_visible_help).to_string(),
+        };
+        let help = fit(&t, right - il.val);
         cv.text(&help, il.val, r.1 + r.3 + 8, ink().dim);
     }
 
@@ -440,6 +461,8 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel) {
         cv.text(&a.ip.to_string(), c_ip, y, ink().dim);
         let (w, c) = if p.ident.conocida(v) {
             (Key::panel_id_known, ink().cyan)
+        } else if faro::suplanta(a, &p.ident.conocidas) {
+            (Key::panel_id_impostor, ink().warn)
         } else {
             (Key::panel_id_new, ink().gold)
         };
@@ -556,9 +579,15 @@ pub(super) fn muestra(p: &mut Panel) {
             id: Identidad::de_semilla(&[s; 32]),
             nombre: n.into(),
             ip: ip.into(),
+            t: ahora,
         },
         visto: ahora,
     })
     .collect();
-    p.ident.conocidas = vec![p.ident.cerca[0].anuncio.id, p.ident.cerca[2].anuncio.id];
+    p.ident.red = faro::Red::de_texto("192.168.1.0/24");
+    // A known machine, a new one, and a new key under a known name.
+    p.ident.conocidas = vec![
+        (p.ident.cerca[0].anuncio.id, "taller-rtx".into()),
+        (Identidad::de_semilla(&[0x64; 32]), "eclipse-qemu".into()),
+    ];
 }
