@@ -192,6 +192,7 @@ pub(crate) fn wipe_stack_pool_for_test() {
     *RETIRED_STACKS.lock() = [RetiredStack::EMPTY; RETIRED_STACKS_CAP];
     RETIRED_OCCUPIED.store(0, Ordering::SeqCst);
     RETIRED_PENDING_CPUS.store(0, Ordering::SeqCst);
+    CPUS_IN_USER.store(0, Ordering::SeqCst);
     for slot in STACK_POOL.iter() {
         slot.store(0, Ordering::SeqCst);
     }
@@ -1577,6 +1578,89 @@ fn reclaim_batch(batch: &mut ReclaimBatch) {
 /// after that was leaked whole (`[stack-retire] retired-stack table full`).
 #[inline]
 pub(crate) fn note_cpu_quiescent_between_polls(cpu: usize) {
+    note_cpu_quiescent_if_waited_on(cpu)
+}
+
+/// CPUs running a thread in user mode right now, set by
+/// [`note_cpu_entering_user`] and cleared by [`note_cpu_left_user`].
+///
+/// User mode is a quiescent state for the retired-stack grace period, as it
+/// is for Linux's RCU (`rcu_user_enter`, context tracking): a CPU there holds
+/// no reference to any parked frame. A block retired while a CPU is in it is
+/// not made to wait for that CPU at all ([`retire_stack_after_grace`]),
+/// because that CPU may stay there for good: a program that makes no system
+/// call, on a CPU with nobody else to run, takes no turn back to the
+/// scheduler, and with the tick stopped not even an interrupt. Waited for
+/// like any other CPU, it held every stack freed meanwhile: compiling Eclipse
+/// on itself (one `cc1` busy per CPU, thousands of short processes parking on
+/// the served root) filled the vmap window and then the kernel heap with
+/// ~2900 of them, and the kernel stopped on an allocation of one more.
+///
+/// One cache line per CPU: every system call enters and leaves user mode, so
+/// a shared word would be written by every CPU on every one of them. Only a
+/// retirement reads them all.
+static CPUS_IN_USER: InUser =
+    InUser([const { InUserFlag(core::sync::atomic::AtomicBool::new(false)) }; 64]);
+
+#[repr(align(64))]
+struct InUserFlag(core::sync::atomic::AtomicBool);
+
+struct InUser([InUserFlag; 64]);
+
+impl InUser {
+    /// The CPUs in user mode now, as a mask.
+    fn load(&self, order: Ordering) -> u64 {
+        self.0
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.0.load(order))
+            .fold(0, |mask, (cpu, _)| mask | 1u64 << cpu)
+    }
+
+    /// Put exactly the CPUs of `mask` in user mode (tests).
+    #[cfg(test)]
+    fn store(&self, mask: u64, order: Ordering) {
+        for (cpu, f) in self.0.iter().enumerate() {
+            f.0.store(mask & (1u64 << cpu) != 0, order);
+        }
+    }
+}
+
+/// A thread of this CPU is about to enter user mode: a quiescent point (see
+/// [`CPUS_IN_USER`]), and from here until [`note_cpu_left_user`] one that
+/// newly retired stacks do not wait for.
+///
+/// Sound for the reason the top of `Executor::run`'s loop is: the CPU
+/// stands on the stack of the executor polling the thread, which it holds
+/// claimed (a claimed stack is never a retired one), holds no reference to
+/// any other parked frame, and only resumes one through the `switch` in
+/// `run_until_idle`, which it has left. The bit is set with `SeqCst` after
+/// that point, and a retiring CPU reads it with `SeqCst` after the block
+/// became unreachable: a CPU seen in user mode then passed a quiescent state
+/// after it.
+#[inline]
+pub fn note_cpu_entering_user() {
+    let cpu = crate::arch::cpu_id() as usize;
+    note_cpu_quiescent_if_waited_on(cpu);
+    if let Some(flag) = CPUS_IN_USER.0.get(cpu) {
+        flag.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The thread [`note_cpu_entering_user`] announced is back in the kernel:
+/// newly retired stacks wait for this CPU again. Coming back is a quiescent
+/// point too, the same one.
+#[inline]
+pub fn note_cpu_left_user() {
+    let cpu = crate::arch::cpu_id() as usize;
+    if let Some(flag) = CPUS_IN_USER.0.get(cpu) {
+        flag.0.store(false, Ordering::SeqCst);
+    }
+    note_cpu_quiescent_if_waited_on(cpu);
+}
+
+#[inline]
+fn note_cpu_quiescent_if_waited_on(cpu: usize) {
     if cpu < 64
         && RETIRED_PENDING_CPUS.load(core::sync::atomic::Ordering::Relaxed) & (1u64 << cpu) != 0
     {
@@ -1658,7 +1742,8 @@ fn retire_stack_after_grace(
     use core::sync::atomic::Ordering;
 
     let cpu = crate::arch::cpu_id() as usize;
-    let mut pending = crate::runtime::executor_ready_mask();
+    // Not the CPUs in user mode: see [`CPUS_IN_USER`].
+    let mut pending = crate::runtime::executor_ready_mask() & !CPUS_IN_USER.load(Ordering::SeqCst);
     if cpu < 64 {
         pending &= !(1u64 << cpu);
     }

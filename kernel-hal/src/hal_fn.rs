@@ -302,6 +302,16 @@ hal_fn_def! {
         /// refuse the task. No-op on hosted (libos) builds.
         pub fn affinity_changed(_mask: u64) {}
 
+        /// A thread of this CPU is about to enter user mode: a quiescent
+        /// point for the scheduler's retired-stack grace period, which does
+        /// not wait for this CPU until [`left_user`]. No-op on hosted (libos)
+        /// builds.
+        pub fn entering_user() {}
+
+        /// The thread [`entering_user`] announced is back in the kernel.
+        /// No-op on hosted (libos) builds.
+        pub fn left_user() {}
+
         /// Set tid and pid of current task.
         pub fn set_current_thread(thread: Option<Arc<dyn Any + Send + Sync>>) {}
 

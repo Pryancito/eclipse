@@ -1682,7 +1682,11 @@ async fn run_user(thread: CurrentThread) {
         // separately, per syscall, by linux_object::perf). checked_sub because a
         // cross-CPU migration over the entry can see unsynchronised TSCs.
         let uspace_start = kernel_hal::timer::timer_now();
+        // User mode is a quiescent state for the scheduler's retired stacks:
+        // see `executor::CPUS_IN_USER`.
+        kernel_hal::thread::entering_user();
         ctx.enter_uspace();
+        kernel_hal::thread::left_user();
         let user_ns = kernel_hal::timer::timer_now()
             .checked_sub(uspace_start)
             .unwrap_or_default()

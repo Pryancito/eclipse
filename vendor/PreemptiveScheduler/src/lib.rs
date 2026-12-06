@@ -66,7 +66,7 @@ mod task_collection;
 mod waker_page;
 
 pub use executor::{
-    alloc_overlaps_live_stack, hard_guard_executor_counts, overlapping_live_stack,
+    alloc_overlaps_live_stack, hard_guard_executor_counts, note_cpu_entering_user, note_cpu_left_user, overlapping_live_stack,
     poison_bound_counts, resume_claim_slips, set_stack_alloc_hooks, set_stack_dirty_depth_hook,
     set_stack_guard_hooks, set_stack_mark_clean_hook, set_stack_quarantine_enabled,
     set_stack_quarantine_hooks, soft_stack_retire_stats, spine_gen, spine_owner_of, spine_sample,

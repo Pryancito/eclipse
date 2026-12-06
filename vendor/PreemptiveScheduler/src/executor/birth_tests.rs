@@ -49,6 +49,7 @@ impl Drop for Fresh {
 fn wipe() {
     *RETIRED_STACKS.lock() = [RetiredStack::EMPTY; RETIRED_STACKS_CAP];
     RETIRED_OCCUPIED.store(0, Ordering::SeqCst);
+    CPUS_IN_USER.store(0, Ordering::SeqCst);
     for slot in STACK_POOL.iter() {
         slot.store(0, Ordering::SeqCst);
     }
@@ -496,6 +497,74 @@ fn a_block_retired_with_peers_online_waits_for_every_one_of_them() {
             .find(|s| s.load(Ordering::SeqCst) != 0)
             .map(|s| s.load(Ordering::SeqCst)),
         Some(alloc_base)
+    );
+}
+
+/// **A CPU in user mode is not waited for.**
+///
+/// User mode is a quiescent state (Linux's RCU treats it the same way): a
+/// CPU there holds no parked frame. And it may stay there for good -- a
+/// program with no system calls, alone on its CPU, takes no turn back to the
+/// scheduler. Waited for, it held every stack retired meanwhile: compiling
+/// Eclipse on itself filled the heap with ~2900 of them and the kernel
+/// stopped. Here CPU 2 is in user mode when the block retires, so only CPU 1
+/// has to pass a quiescent point.
+#[test]
+fn a_block_retired_while_a_cpu_is_in_user_mode_does_not_wait_for_it() {
+    let _f = fresh(0b111);
+    hooks::reset();
+    unsafe { set_stack_guard_hooks(hooks::install_ok, hooks::remove) };
+    CPUS_IN_USER.store(0b100, Ordering::SeqCst);
+
+    drop(Executor::new(collection()));
+    assert_eq!(stack_pool_stats(), (0, 0), "CPU 1 has not passed one yet");
+    crate::executor::note_cpu_quiescent(1);
+    assert_eq!(
+        stack_pool_stats(),
+        (1, 0),
+        "the block waited for the CPU in user mode"
+    );
+    assert_eq!(RETIRED_OCCUPIED.load(Ordering::SeqCst), 0);
+}
+
+/// **Entering user mode is a quiescent point, and leaving it ends the
+/// exemption.**
+///
+/// A block retired while this CPU was in the kernel waits for it; entering
+/// user mode is the CPU saying it has passed one. Back in the kernel, the
+/// next block waits for it again.
+#[test]
+fn entering_user_mode_is_a_quiescent_point_and_leaving_it_ends_the_exemption() {
+    let me = crate::arch::cpu_id() as usize;
+    let other = if me == 0 { 1 } else { 0 };
+    let _f = fresh((1 << me) | (1 << other));
+    hooks::reset();
+    unsafe { set_stack_guard_hooks(hooks::install_ok, hooks::remove) };
+
+    // Retired here, it waits for `other`; make it wait for `me` instead, as
+    // a retirement on `other` would have.
+    drop(Executor::new(collection()));
+    assert_eq!(RETIRED_OCCUPIED.load(Ordering::SeqCst), 1);
+    for slot in RETIRED_STACKS
+        .lock()
+        .iter_mut()
+        .filter(|s| s.alloc_base != 0)
+    {
+        slot.pending_cpus = 1 << me;
+    }
+    RETIRED_PENDING_CPUS.fetch_or(1 << me, Ordering::SeqCst);
+    note_cpu_entering_user();
+    assert_eq!(
+        RETIRED_OCCUPIED.load(Ordering::SeqCst),
+        0,
+        "entering user mode passed no point"
+    );
+    assert_eq!(CPUS_IN_USER.load(Ordering::SeqCst), 1 << me);
+    note_cpu_left_user();
+    assert_eq!(
+        CPUS_IN_USER.load(Ordering::SeqCst),
+        0,
+        "still exempt back in the kernel"
     );
 }
 

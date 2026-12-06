@@ -693,7 +693,9 @@ async fn run_user(thread: CurrentThread) {
         // The code will enter a magic zone from here.
         // `enter_uspace` will be executed into a wrapped library where context switching takes place.
         // The details are available in the `trapframe` crate on crates.io.
+        kernel_hal::thread::entering_user();
         ctx.enter_uspace();
+        kernel_hal::thread::left_user();
 
         // Back from the userspace
         let time = kernel_hal::timer::timer_now().as_nanos() - tmp_time;
