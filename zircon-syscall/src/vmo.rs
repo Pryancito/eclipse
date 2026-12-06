@@ -406,10 +406,10 @@ fn flush_committed(vmo: &VmObject, offset: usize, len: usize) {
     }
     let mut at = offset / PAGE_SIZE;
     let end = (offset + len).div_ceil(PAGE_SIZE);
-    let mut pages = [(0, 0); 64];
+    let mut pages = [(0, 0, false); 64];
     while at < end {
         let (n, next) = vmo.committed_paddrs(at, end, &mut pages);
-        for &(_, paddr) in &pages[..n] {
+        for &(_, paddr, _) in &pages[..n] {
             kernel_hal::mem::frame_flush(paddr);
         }
         if next <= at {

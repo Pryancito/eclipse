@@ -153,7 +153,7 @@ impl Drop for DecommitGuard<'_> {
 ///
 /// Every frame the inner helpers remove goes here instead, and the caller
 /// drops the vector once its unmap passes have returned.
-type Graveyard = Vec<PhysFrame>;
+type Graveyard = Vec<PageFrame>;
 
 fn apply_deferred_range_changes(range_changes: Vec<DeferredRangeChange>) {
     for range_change in range_changes {
@@ -553,11 +553,14 @@ struct VMObjectPagedInner {
     /// and tripped the >8 s deadlock detector as pathological contention. The
     /// bounds check now reads this stored length, holding only one lock.
     cache: Option<(Arc<VmObject>, usize, usize)>,
+    /// Whether a flat copy-on-write fork ever shared a frame of this object
+    /// (`flat_cow`). Never cleared: it only refuses the hidden-node tree.
+    shares_frames: bool,
 }
 
 /// Page state in VMO.
 struct PageState {
-    frame: PhysFrame,
+    frame: PageFrame,
     tag: PageStateTag,
     pin_count: u8,
 }
@@ -589,6 +592,9 @@ impl PageStateTag {
 
 impl PageState {
     fn new(frame: PhysFrame) -> Self {
+        Self::with(PageFrame::Own(frame))
+    }
+    fn with(frame: PageFrame) -> Self {
         VMO_PAGE_ALLOC.add(1);
         PageState {
             frame,
@@ -597,11 +603,22 @@ impl PageState {
         }
     }
     #[allow(unsafe_code)]
-    fn take(self) -> PhysFrame {
+    fn take(self) -> PageFrame {
         let frame = unsafe { core::mem::transmute_copy(&self.frame) };
         VMO_PAGE_DEALLOC.add(1);
         core::mem::forget(self);
         frame
+    }
+    /// [`Self::take`] as a frame of its own, copying a shared one: for the
+    /// hidden-node tree, which only ever holds frames of its own (an object
+    /// with shared frames is refused a child, `validate_create_child`).
+    fn take_own(self) -> ZxResult<PhysFrame> {
+        let mut frame = self.take();
+        frame.unshare()?;
+        match frame {
+            PageFrame::Own(frame) => Ok(frame),
+            PageFrame::Cow(_) => unreachable!("unshare leaves a frame of its own"),
+        }
     }
     fn swap(&mut self, t: &mut Self) {
         core::mem::swap(&mut self.frame, &mut t.frame);
@@ -634,6 +651,7 @@ impl VMObjectPaged {
                 pin_count: 0,
                 source: None,
                 cache: None,
+                shares_frames: false,
             },
             None,
         )
@@ -657,6 +675,7 @@ impl VMObjectPaged {
                 pin_count: 0,
                 source: Some(source),
                 cache: None,
+                shares_frames: false,
             },
             None,
         )
@@ -701,6 +720,7 @@ impl VMObjectPaged {
                 pin_count: 0,
                 source: None,
                 cache: Some((cache, base, cache_len)),
+                shares_frames: false,
             },
             None,
         )
@@ -752,6 +772,7 @@ impl VMObjectPaged {
                 // untouched pages must go on reading file bytes, exactly as
                 // `source` is carried for the demand-paged case.
                 cache: inner.cache.clone(),
+                shares_frames: false,
             },
             None,
         ))
@@ -1827,7 +1848,9 @@ impl VMObjectTrait for VMObjectPaged {
                 // commits as it pins, under the one lock, so the page is
                 // brought back here: as a page of this object's own, the way
                 // a pinned page has to be, which is what a write would get.
-                if !inner.frames.contains_key(&i) {
+                // A shared frame (`flat_cow`) is copied first, as a write
+                // would: a device must not write into the other side's page.
+                if inner.frames.get(&i).is_none_or(|s| s.frame.is_shared()) {
                     inner.commit_page(i, MMUFlags::WRITE, range_changes)?;
                 }
                 let frame = inner.frames.get(&i).ok_or(ZxError::BAD_STATE)?;
@@ -1893,14 +1916,18 @@ impl VMObjectTrait for VMObjectPaged {
 
     fn committed_paddr(&self, page_idx: usize) -> Option<PhysAddr> {
         let inner = self.get_inner();
-        inner.frames.get(&page_idx).map(|s| s.frame.paddr())
+        inner
+            .frames
+            .get(&page_idx)
+            .filter(|s| !s.frame.is_shared())
+            .map(|s| s.frame.paddr())
     }
 
     fn committed_paddrs(
         &self,
         start: usize,
         end: usize,
-        out: &mut [(usize, PhysAddr)],
+        out: &mut [(usize, PhysAddr, bool)],
     ) -> (usize, usize) {
         if start >= end || out.is_empty() {
             return (0, end.max(start));
@@ -1911,7 +1938,7 @@ impl VMObjectTrait for VMObjectPaged {
             if n == out.len() {
                 return (n, page);
             }
-            out[n] = (page, state.frame.paddr());
+            out[n] = (page, state.frame.paddr(), state.frame.is_shared());
             n += 1;
         }
         (n, end)
@@ -1923,6 +1950,10 @@ impl VMObjectTrait for VMObjectPaged {
 
     fn fork_copy(&self) -> ZxResult<Arc<dyn VMObjectTrait>> {
         VMObjectPaged::fork_copy(self).map(|v| v as Arc<dyn VMObjectTrait>)
+    }
+
+    fn fork_share(&self) -> ZxResult<Arc<dyn VMObjectTrait>> {
+        VMObjectPaged::fork_share(self).map(|v| v as Arc<dyn VMObjectTrait>)
     }
 
     fn as_mut_buf(&self) -> ZxResult<(MutexGuard<'_, ()>, &mut [u8])> {
@@ -1987,6 +2018,12 @@ impl VMObjectPagedInner {
         // Refusing here makes COW-fork (`try_cow_child`) fall back to the
         // eager `fork_copy`, which carries the borrow correctly.
         if self.cache.is_some() {
+            return Err(ZxError::NOT_SUPPORTED);
+        }
+        // Nor one that shares frames with a flat copy-on-write fork
+        // (`flat_cow`): the tree moves frames between its nodes as frames of
+        // their own.
+        if self.shares_frames {
             return Err(ZxError::NOT_SUPPORTED);
         }
         Ok(())
@@ -2354,7 +2391,7 @@ impl VMObjectPagedInner {
                         page_idx >= start && page_idx < end
                     };
                     if !in_range {
-                        Some(self.frames.remove(&page_idx).unwrap().take())
+                        Some(self.frames.remove(&page_idx).unwrap())
                     } else {
                         if need_unmap {
                             other_inner.collect_range_change(
@@ -2370,8 +2407,8 @@ impl VMObjectPagedInner {
                 // Defer BEFORE the possible early return: on both paths this is
                 // a possibly-last ref dying under the family lock.
                 stash_defer(arc_other);
-                if let Some(frame) = early_return {
-                    return Ok(CommitResult::Moved(frame, need_unmap));
+                if let Some(state) = early_return {
+                    return Ok(CommitResult::Moved(state.take_own()?, need_unmap));
                 }
             }
             // Sibling VMO already dropped (fork/COW tree reshaped): skip hidden
@@ -2387,10 +2424,19 @@ impl VMObjectPagedInner {
         // used to hand a frame to the other side while that leaf's cousin
         // still read it (see `readers_below`).
         if child_tag.is_split() && !self.side_reads(child_tag.negate(), page_idx) {
-            let target_frame = self.frames.remove(&page_idx).unwrap().take();
+            let target_frame = self.frames.remove(&page_idx).unwrap().take_own()?;
             return Ok(CommitResult::Moved(target_frame, need_unmap));
         }
         let frame = self.frames.get_mut(&page_idx).unwrap();
+        // A frame a flat copy-on-write fork shares: a write makes it this
+        // object's own first (`flat_cow`).
+        if flags.contains(MMUFlags::WRITE) && frame.frame.unshare()? {
+            let paddr = frame.frame.paddr();
+            // Every mapping of this object still maps the other side's
+            // frame here: gone before the caller maps the copy.
+            self.collect_mapping_range_changes(page_idx, 1, RangeChangeOp::Unmap, range_changes);
+            return Ok(CommitResult::Ref(paddr));
+        }
         if flags.contains(MMUFlags::WRITE) && child_tag.is_split() {
             // copy-on-write
             let target_frame = PhysFrame::new_user().ok_or(ZxError::NO_MEMORY)?;
@@ -2707,6 +2753,7 @@ impl VMObjectPagedInner {
                 // shared hidden parent (which carries the source), not directly.
                 source: None,
                 cache: None,
+                shares_frames: false,
             },
             Some(lock_ref.clone()),
         );
@@ -2732,6 +2779,7 @@ impl VMObjectPagedInner {
                 // it must keep demand-paging the file: hand the source over to it.
                 source: self.source.take(),
                 cache: None,
+                shares_frames: false,
             },
             Some(lock_ref.clone()),
         );
@@ -3353,6 +3401,9 @@ fn new_owner_id() -> u64 {
 }
 
 const VM_PAGE_OBJECT_MAX_PIN_COUNT: u8 = 31;
+
+mod flat_cow;
+use flat_cow::PageFrame;
 
 #[cfg(test)]
 mod tests;

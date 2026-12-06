@@ -519,7 +519,12 @@ fn primary_main(config: kernel_hal::KernelConfig) {
         // fixed by the shootdown spin-pump — root cause and re-validation recorded
         // there. `FORKCOW=0` is the kill-switch; `FORKCOW=1` stays accepted so
         // existing command lines keep meaning what they say.
-        if kernel_hal::cmdline::flag(&options.cmdline, "FORKCOW") {
+        // `FORKCOW=flat`: Linux's copy-on-write fork, frames shared and
+        // counted with no tree (`zircon-object/src/vm/vmo/paged/flat_cow.rs`).
+        if kernel_hal::cmdline::value(&options.cmdline, "FORKCOW") == Some("flat") {
+            zircon_object::vm::set_flat_cow_fork(true);
+            klog_info!("Eclipse: flat copy-on-write fork ENABLED (FORKCOW=flat)");
+        } else if kernel_hal::cmdline::flag(&options.cmdline, "FORKCOW") {
             zircon_object::vm::set_cow_fork(true);
             klog_info!("Eclipse: copy-on-write fork ENABLED (FORKCOW=1)");
         }

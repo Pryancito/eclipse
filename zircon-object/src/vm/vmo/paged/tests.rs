@@ -907,17 +907,17 @@ fn committed_pages_are_handed_out_a_buffer_at_a_time() {
     }
     assert!(vmo.committed_paddr(2).is_none());
     let one = |p| vmo.committed_paddr(p).unwrap();
-    let mut out = [(0, 0); 2];
+    let mut out = [(0, 0, false); 2];
     assert_eq!(vmo.committed_paddrs(0, 16, &mut out), (2, 4));
-    assert_eq!(out, [(1, one(1)), (3, one(3))]);
+    assert_eq!(out, [(1, one(1), false), (3, one(3), false)]);
     assert_eq!(vmo.committed_paddrs(4, 16, &mut out), (2, 15));
-    assert_eq!(out, [(4, one(4)), (9, one(9))]);
+    assert_eq!(out, [(4, one(4), false), (9, one(9), false)]);
     assert_eq!(vmo.committed_paddrs(15, 16, &mut out).0, 1);
     assert_eq!(vmo.committed_paddrs(15, 16, &mut out), (1, 16));
     // A window that stops short leaves out what is past it.
-    let mut wide = [(0, 0); 8];
+    let mut wide = [(0, 0, false); 8];
     assert_eq!(vmo.committed_paddrs(2, 9, &mut wide), (2, 9));
-    assert_eq!(&wide[..2], &[(3, one(3)), (4, one(4))]);
+    assert_eq!(&wide[..2], &[(3, one(3), false), (4, one(4), false)]);
     assert_eq!(vmo.committed_paddrs(5, 9, &mut wide), (0, 9));
     assert_eq!(vmo.committed_paddrs(9, 9, &mut wide), (0, 9));
 }
