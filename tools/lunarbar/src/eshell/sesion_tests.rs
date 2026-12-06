@@ -11,12 +11,12 @@ fn carpeta(n: &str) -> PathBuf {
 #[test]
 fn what_is_opened_reads_back_and_term_is_only_a_name() {
     for a in [
-        Abre { orden: None, filas: 40, columnas: 120, term: "xterm-256color".into() },
-        Abre { orden: Some("df -h /".into()), filas: 24, columnas: 80, term: "".into() },
+        Abre { pantalla: false, orden: None, filas: 40, columnas: 120, term: "xterm-256color".into() },
+        Abre { pantalla: false, orden: Some("df -h /".into()), filas: 24, columnas: 80, term: "".into() },
     ] {
         assert_eq!(Abre::de(&a.bytes()), Some(a));
     }
-    let malo = Abre { orden: None, filas: 1, columnas: 1, term: "x\nLD_PRELOAD=/tmp/a".into() };
+    let malo = Abre { pantalla: false, orden: None, filas: 1, columnas: 1, term: "x\nLD_PRELOAD=/tmp/a".into() };
     assert_eq!(Abre::de(&malo.bytes()), None);
     assert_eq!(Abre::de(&[0, 0, 1, 0, 1, 0, b'x']), None, "a terminal with a command after it");
     assert_eq!(Abre::de(&[7, 0, 1, 0, 1, 0]), None);
@@ -84,6 +84,8 @@ impl Prueba {
             entran: base.join("entran"),
             registro: base.join("eshell.log"),
             sesiones: base.join("sesiones"),
+            wayland: base.join("run-user"),
+            programa: None,
         };
         std::fs::create_dir_all(&rutas.sesiones).unwrap();
         Prueba { dir_a, dir_b, rutas }
@@ -132,7 +134,7 @@ impl Prueba {
 }
 
 fn orden(o: &str) -> Abre {
-    Abre { orden: Some(o.into()), filas: 24, columnas: 80, term: "dumb".into() }
+    Abre { pantalla: false, orden: Some(o.into()), filas: 24, columnas: 80, term: "dumb".into() }
 }
 
 /// Reads until the end: what came out, what came on stderr, the code.
@@ -203,7 +205,7 @@ fn taking_the_mark_off_cuts_the_session_at_once() {
 fn a_terminal_opens_on_a_pty() {
     let p = Prueba::new("pty");
     p.conoce_y_deja(true, true);
-    let abre = Abre { orden: None, filas: 30, columnas: 100, term: "dumb".into() };
+    let abre = Abre { pantalla: false, orden: None, filas: 30, columnas: 100, term: "dumb".into() };
     let (s, mut e, mut r, resp, servidor) = p.abre(&abre);
     if resp != [0] {
         // No pty in this sandbox: said, not hidden.
@@ -251,26 +253,6 @@ fn the_record_takes_no_control_character() {
 }
 
 #[test]
-fn asking_for_the_screen_gets_a_clear_no() {
-    let p = Prueba::new("pantalla");
-    p.conoce_y_deja(true, true);
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let puerto = l.local_addr().unwrap().port();
-    let (dir_b, rutas) = (p.dir_b.clone(), p.rutas.clone());
-    let servidor = std::thread::spawn(move || {
-        let (s, _) = l.accept().unwrap();
-        atiende(s, &dir_b, &Mutex::new(Cuenta::default()), &Mutex::new(Saludos::default()), 1, &rutas);
-    });
-    let s = TcpStream::connect(("127.0.0.1", puerto)).unwrap();
-    let b = Mias::de(&p.dir_b).unwrap().unwrap();
-    let hecho = saluda(&mut &s, &p.a(), &b.huella(), faro::ahora(), &HashMap::new(), &mut Urandom).unwrap();
-    let (mut e, mut r) = hecho.canal.parte();
-    e.envia(&mut &s, Tipo::Abre, &[MODO_PANTALLA, 0, 24, 0, 80, 0]).unwrap();
-    assert_eq!(r.recibe(&mut &s).unwrap(), (Tipo::Respuesta, vec![No::SinPantalla as u8]));
-    servidor.join().unwrap();
-}
-
-#[test]
 fn the_cut_works_while_the_child_does_not_read_its_input() {
     let p = Prueba::new("atasco");
     p.conoce_y_deja(true, true);
@@ -289,4 +271,119 @@ fn the_cut_works_while_the_child_does_not_read_its_input() {
     assert!(t.elapsed() < Duration::from_secs(6), "{:?}", t.elapsed());
     assert_eq!(p.registro().last().unwrap().que, "cortada");
     assert!(std::fs::read_dir(&p.rutas.sesiones).unwrap().next().is_none());
+}
+
+/// `eshell --wayland` whole: two compositors with no screen (labwc's
+/// headless backend), the server running the real `lunarpanel
+/// --eshell-pantalla` inside one, the viewer's window in the other, and
+/// that one captured to see the window is there. Skipped, and said, without
+/// labwc or a built lunarpanel.
+#[test]
+fn the_screen_of_one_compositor_shows_in_a_window_of_another() {
+    use super::super::pantalla::{self, tests::Labwc};
+    let lunarpanel = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/lunarpanel");
+    if !pantalla::tests::hay_labwc() || !lunarpanel.exists() {
+        eprintln!("SALTADA: hacen falta labwc y target/debug/lunarpanel");
+        return;
+    }
+    let _solo = crate::proc::CON_HIJOS.lock().unwrap_or_else(|e| e.into_inner());
+    let (Some(remota), Some(local)) = (Labwc::arranca("remota"), Labwc::arranca("local")) else {
+        eprintln!("SALTADA: labwc no arrancó sin pantalla");
+        return;
+    };
+    // Something on the other screen.
+    // Reaped on the way out, whatever happens: a zombie left here fails the
+    // process-wide check in `proc`.
+    struct Recoge(Option<std::process::Child>);
+    impl Drop for Recoge {
+        fn drop(&mut self) {
+            if let Some(c) = &mut self.0 {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+    let _foot = Recoge(Command::new("foot")
+        .args(["-e", "sh", "-c", "echo eshell --wayland; uname -srm; sleep 30"])
+        .env("WAYLAND_DISPLAY", remota.socket())
+        .env("XDG_RUNTIME_DIR", &remota.dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok());
+    let mut p = Prueba::new("pantalla-real");
+    p.conoce_y_deja(true, true);
+    let run = p.dir_a.parent().unwrap().join("run-user");
+    std::fs::create_dir_all(&run).unwrap();
+    std::os::unix::fs::symlink(&remota.dir, run.join("0")).unwrap();
+    p.rutas.wayland = run;
+    p.rutas.programa = Some(lunarpanel);
+    std::thread::sleep(Duration::from_millis(800));
+    let abre = Abre { pantalla: true, orden: None, filas: 0, columnas: 0, term: String::new() };
+    let (s, e, r, resp, servidor) = p.abre(&abre);
+    assert_eq!(resp, [0]);
+    let conn = wayland_client::Connection::from_socket(std::os::unix::net::UnixStream::connect(local.socket()).unwrap()).unwrap();
+    let s2 = s.try_clone().unwrap();
+    let visor = std::thread::spawn(move || pantalla::visor::visor_en(conn, &s2, Arc::new(Mutex::new(e)), r, "remota", "A0B1-BDA3"));
+    std::thread::sleep(Duration::from_secs(3));
+    if visor.is_finished() {
+        panic!("the viewer ended early: {:?}", visor.join());
+    }
+
+    // The local screen, captured the same way.
+    let conn = wayland_client::Connection::from_socket(std::os::unix::net::UnixStream::connect(local.socket()).unwrap()).unwrap();
+    let (mut pide, entrada) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (salida, mut lee) = std::os::unix::net::UnixStream::pair().unwrap();
+    let foto = std::thread::spawn(move || pantalla::captura::sirve(conn, entrada, salida));
+    lee.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut l = pantalla::Lector::default();
+    let (mut ancho, mut alto, mut cuadro) = (0, 0, Vec::new());
+    'fuera: loop {
+        let mut b = vec![0u8; 1 << 16];
+        let n = lee.read(&mut b).unwrap();
+        assert!(n > 0);
+        l.mete(&b[..n]);
+        while let Some(m) = l.saca().unwrap() {
+            match m {
+                pantalla::Mensaje::Salida { ancho: w, alto: h, .. } => {
+                    (ancho, alto) = (w, h);
+                    cuadro = vec![0; (w * h * 4) as usize];
+                }
+                pantalla::Mensaje::Zona { x, y, w, h, lz4 } => pantalla::aplica(&mut cuadro, ancho, alto, x, y, w, h, &lz4).unwrap(),
+                pantalla::Mensaje::Cuadro => break 'fuera,
+                _ => {}
+            }
+        }
+    }
+    drop(pide.write_all(b""));
+    drop(pide);
+    let _ = foto.join();
+    if let Ok(f) = std::env::var("ESHELL_FOTO") {
+        std::fs::write(format!("{f}-{ancho}x{alto}.bgra"), &cuadro).unwrap();
+    }
+    // The window is there: the bar's plate colour is on the local screen.
+    let barra = crate::glass::ink().surface;
+    let hay_barra = cuadro.chunks_exact(4).filter(|px| px[..3] == [barra.2, barra.1, barra.0]).count();
+    assert!(hay_barra > 1000, "the viewer's bar is not on screen ({hay_barra} px)");
+
+    // Taking the mark off ends it all.
+    alterna_entra(&p.rutas.entran, &p.a().huella(), "portatil").unwrap();
+    let codigo = visor.join().unwrap();
+    servidor.join().unwrap();
+    assert!(codigo.is_ok(), "{codigo:?}");
+    let reg = p.registro();
+    assert_eq!(reg[0].resto, "pantalla");
+    assert_eq!(reg.last().unwrap().que, "cortada");
+    drop(s);
+}
+
+#[test]
+fn a_machine_without_a_desktop_says_it_has_no_screen() {
+    let p = Prueba::new("sin-pantalla");
+    p.conoce_y_deja(true, true);
+    let abre = Abre { pantalla: true, orden: None, filas: 0, columnas: 0, term: String::new() };
+    assert_eq!(Abre::de(&abre.bytes()), Some(abre.clone()));
+    let (_s, _e, _r, resp, servidor) = p.abre(&abre);
+    servidor.join().unwrap();
+    assert_eq!(resp, [No::SinPantalla as u8]);
 }

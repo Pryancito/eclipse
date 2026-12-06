@@ -653,6 +653,11 @@ clave nueva cada 1 GiB o 1 h. Protocolo y modelo de amenazas:
   sesión desde aquí.
 - **Registro**: `/var/log/eshell.log`; `lunarmon` lo enseña en la pestaña
   ACCESOS (`lunarmon --accesos`) con las sesiones abiertas.
+- **Pantalla**: `eshell --wayland taller-rtx` trae el escritorio de la otra
+  en una ventana, con teclado y ratón (clic para prestar el teclado,
+  Ctrl+Alt+Fin para devolverlo, F11 pantalla completa). Mismo permiso
+  «puede entrar»; una Eclipse minimal contesta que no ofrece pantalla.
+  Detalles: [eshell.md](eshell.md#la-pantalla-eshell---wayland).
 
 ## El panel y la estabilidad del sistema
 

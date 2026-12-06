@@ -72,7 +72,7 @@ fn the_rust_client_talks_to_the_openssl_server() {
     let hecho = saluda(&mut &s, &a, &b.huella(), faro::ahora(), &HashMap::new(), &mut Urandom).unwrap();
     assert_eq!(hecho.otra, b.cred);
     let (mut e, mut r) = hecho.canal.parte();
-    e.envia(&mut &s, Tipo::Abre, &Abre { orden: Some("uname".into()), filas: 24, columnas: 80, term: "dumb".into() }.bytes())
+    e.envia(&mut &s, Tipo::Abre, &Abre { pantalla: false, orden: Some("uname".into()), filas: 24, columnas: 80, term: "dumb".into() }.bytes())
         .unwrap();
     assert_eq!(r.recibe(&mut &s).unwrap(), (Tipo::Respuesta, vec![0]));
     assert_eq!(r.recibe(&mut &s).unwrap(), (Tipo::Datos, b"py:uname".to_vec()));

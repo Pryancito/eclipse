@@ -139,6 +139,10 @@ pub struct Rutas {
     pub entran: PathBuf,
     pub registro: PathBuf,
     pub sesiones: PathBuf,
+    /// Where the desktop's Wayland socket is looked for (`/run/user`).
+    pub wayland: PathBuf,
+    /// What runs the screen: this program (`lunarpanel`) unless a test says.
+    pub programa: Option<PathBuf>,
 }
 
 impl Default for Rutas {
@@ -148,6 +152,8 @@ impl Default for Rutas {
             entran: ENTRAN.into(),
             registro: REGISTRO.into(),
             sesiones: SESIONES.into(),
+            wayland: super::pantalla::RUNTIME.into(),
+            programa: None,
         }
     }
 }
@@ -258,6 +264,9 @@ impl Write for ConFin<'_> {
 pub struct Abre {
     /// `None`: a terminal. `Some`: this command, through `sh -c`.
     pub orden: Option<String>,
+    /// The screen ([`MODO_PANTALLA`], `eshell --wayland`): no terminal, no
+    /// command.
+    pub pantalla: bool,
     pub filas: u16,
     pub columnas: u16,
     pub term: String,
@@ -265,13 +274,20 @@ pub struct Abre {
 
 impl Abre {
     pub fn bytes(&self) -> Vec<u8> {
-        let mut b = vec![self.orden.is_some() as u8];
+        let modo = if self.pantalla {
+            MODO_PANTALLA
+        } else if self.orden.is_some() {
+            MODO_ORDEN
+        } else {
+            MODO_TERMINAL
+        };
+        let mut b = vec![modo];
         b.extend_from_slice(&self.filas.to_be_bytes());
         b.extend_from_slice(&self.columnas.to_be_bytes());
         let term = &self.term.as_bytes()[..self.term.len().min(64)];
         b.push(term.len() as u8);
         b.extend_from_slice(term);
-        if let Some(o) = &self.orden {
+        if let (Some(o), false) = (&self.orden, self.pantalla) {
             b.extend_from_slice(o.as_bytes());
         }
         b
@@ -290,11 +306,11 @@ impl Abre {
         }
         let resto = b.get(6 + l..)?;
         let orden = match modo {
-            MODO_TERMINAL if resto.is_empty() => None,
+            MODO_TERMINAL | MODO_PANTALLA if resto.is_empty() => None,
             MODO_ORDEN => Some(String::from_utf8(resto.to_vec()).ok()?),
             _ => return None,
         };
-        Some(Abre { orden, filas, columnas, term: term.into() })
+        Some(Abre { orden, pantalla: modo == MODO_PANTALLA, filas, columnas, term: term.into() })
     }
 }
 
@@ -452,7 +468,6 @@ fn atiende(s: TcpStream, dir: &Path, cuenta: &Mutex<Cuenta>, saludos: &Mutex<Sal
             // A whole record: the start of one split in two, never sent
             // by a client that checks its length.
             Ok((Tipo::Abre, b)) if b.len() >= MAX_DATOS => None,
-            Ok((Tipo::Abre, b)) if b.first() == Some(&MODO_PANTALLA) => return di_no(No::SinPantalla),
             Ok((Tipo::Abre, b)) => Abre::de(&b),
             _ => None,
         }
@@ -462,7 +477,17 @@ fn atiende(s: TcpStream, dir: &Path, cuenta: &Mutex<Cuenta>, saludos: &Mutex<Sal
         let _ = s.shutdown(Shutdown::Both);
         return;
     };
-    let hijo = match lanza(&abre) {
+    // The screen, where there is a desktop to show: the minimal edition,
+    // or nobody logged in, says so.
+    let wayland = if abre.pantalla {
+        match super::pantalla::socket(&rutas.wayland) {
+            Some(w) => Some(w),
+            None => return di_no(No::SinPantalla),
+        }
+    } else {
+        None
+    };
+    let hijo = match lanza(&abre, wayland.as_deref(), rutas.programa.as_deref()) {
         Ok(h) => h,
         Err(e) => {
             registra(rutas, &linea_registro(faro::ahora(), "rechazada", &nombre, Some(&h), ip, &format!("no se abrió: {e}")));
@@ -473,7 +498,11 @@ fn atiende(s: TcpStream, dir: &Path, cuenta: &Mutex<Cuenta>, saludos: &Mutex<Sal
     };
     let _ = envia.lock().map(|mut e| e.envia(&mut &s, Tipo::Respuesta, &[0]));
     let desde = faro::ahora();
-    let que = abre.orden.as_deref().map_or("terminal".to_string(), |o| format!("orden: {o}"));
+    let que = match (&abre.orden, abre.pantalla) {
+        (_, true) => "pantalla".to_string(),
+        (Some(o), _) => format!("orden: {o}"),
+        (None, _) => "terminal".to_string(),
+    };
     registra(rutas, &linea_registro(desde, "entra", &nombre, Some(&h), ip, &que));
     let fichero = rutas.sesiones.join(id.to_string());
     let _ = std::fs::write(&fichero, linea_registro(desde, "abierta", &nombre, Some(&h), ip, &que));
@@ -535,8 +564,35 @@ fn shell() -> String {
         .to_string()
 }
 
-fn lanza(abre: &Abre) -> io::Result<Hijo> {
+fn lanza(abre: &Abre, wayland: Option<&Path>, programa: Option<&Path>) -> io::Result<Hijo> {
     let term = if abre.term.is_empty() { "xterm-256color" } else { &abre.term };
+    if let Some(w) = wayland {
+        // The screen: this same program, as a command on pipes, inside the
+        // desktop's session.
+        let mut cmd = Command::new(match programa {
+            Some(p) => p.to_path_buf(),
+            None => std::env::current_exe()?,
+        });
+        cmd.arg("--eshell-pantalla")
+            .env("WAYLAND_DISPLAY", w)
+            .env("XDG_RUNTIME_DIR", w.parent().unwrap_or(Path::new("/")))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // SAFETY: only async-signal-safe calls between fork and exec.
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn()?;
+        let entrada = child.stdin.take().map(|w| Box::new(w) as Box<dyn Write + Send>);
+        let out = child.stdout.take().map(|r| (Tipo::Datos, Box::new(r) as Box<dyn Read + Send>));
+        let err = child.stderr.take().map(|r| (Tipo::Error, Box::new(r) as Box<dyn Read + Send>));
+        return Ok(Hijo { child, pty: None, entrada, salidas: out.into_iter().chain(err).collect() });
+    }
     match &abre.orden {
         Some(orden) => {
             let mut cmd = Command::new("/bin/sh");
@@ -924,13 +980,21 @@ fn tamano_terminal() -> (u16, u16) {
     }
 }
 
-/// `eshell NAME` or `eshell NAME -- ORDER...`: returns the exit code.
+/// `eshell [--wayland] NAME` or `eshell NAME -- ORDER...`: returns the exit
+/// code.
 pub fn cliente(args: &[String]) -> i32 {
     let uso = || {
-        eprintln!("uso: eshell MÁQUINA [-- ORDEN...]");
+        eprintln!("uso: eshell MÁQUINA [-- ORDEN...]\n     eshell --wayland MÁQUINA");
         2
     };
     let corte = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let pantalla = args[..corte].iter().any(|a| a == "--wayland");
+    let args: Vec<String> = args.iter().enumerate().filter(|(k, a)| !(*k < corte && *a == "--wayland")).map(|(_, a)| a.clone()).collect();
+    let corte = corte - pantalla as usize;
+    if pantalla && corte < args.len() {
+        eprintln!("✗ eshell: --wayland abre la pantalla; una orden va sin él");
+        return 2;
+    }
     let [quien] = &args[..corte] else { return uso() };
     if quien.starts_with('-') {
         return uso();
@@ -939,7 +1003,7 @@ pub fn cliente(args: &[String]) -> i32 {
     // No terminal to type in (`echo ls | eshell taller`): the shell reads
     // what comes, as a script, and ends when it ends.
     // SAFETY: isatty on stdin.
-    if orden.is_none() && unsafe { libc::isatty(0) } == 0 {
+    if orden.is_none() && !pantalla && unsafe { libc::isatty(0) } == 0 {
         orden = Some("exec sh -s".into());
     }
     let cerca = faro::cerca(Path::new(faro::CERCA), faro::ahora());
@@ -966,7 +1030,7 @@ pub fn cliente(args: &[String]) -> i32 {
         .ok()
         .filter(|t| t.len() <= 64 && t.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.+".contains(&c)))
         .unwrap_or_default();
-    let abre = Abre { orden, filas, columnas, term };
+    let abre = Abre { orden, pantalla, filas, columnas, term };
     // One record: a longer command would arrive cut.
     if abre.bytes().len() >= MAX_DATOS {
         eprintln!("✗ eshell: la orden es demasiado larga (más de {} KiB); pásala como fichero", MAX_DATOS / 1024);
@@ -1007,6 +1071,16 @@ fn conecta(d: &Destino, mias: &Mias, series: &HashMap<Huella, u32>, abre: &Abre)
     s.set_write_timeout(None).map_err(|e| e.to_string())?;
     vivo(&s);
     let otra = &hecho.otra;
+    if abre.pantalla {
+        eprintln!(
+            "\x1b[33m◆ eshell\x1b[0m \x1b[1m{}\x1b[0m  \x1b[33m{}\x1b[0m  {}:{PUERTO} · pantalla\n  \
+             sesión 3×ML-KEM-1024 · HKDF-SHA-384 · AES-256-GCM · CNSA 2.0",
+            d.nombre,
+            d.huella.corta(),
+            d.ip,
+        );
+        return super::pantalla::visor::visor(&s, Arc::new(Mutex::new(envia)), recibe, &d.nombre, &d.huella.corta());
+    }
     eprintln!(
         "\x1b[33m◆ eshell\x1b[0m \x1b[1m{}\x1b[0m  \x1b[33m{}\x1b[0m  {}:{PUERTO}\r\n  \
          firma ML-DSA-87 serie {} · cifrado ML-KEM-1024 serie {}\r\n  \

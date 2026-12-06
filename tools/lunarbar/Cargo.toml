@@ -50,6 +50,11 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 # cursor-shape-v1 (staging): a proper arrow/hand pointer over the bar without
 # shipping cursor themes. Already in the tree via wayland-protocols-wlr.
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+# eshell --wayland: the virtual keyboard (zwp_virtual_keyboard_v1) the
+# remote screen types with; the pointer is wlr's, above.
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+# eshell --wayland: the changed parts of a frame, compressed. Pure Rust.
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 # The machine's identity (src/identidad.rs): an ML-DSA-87 key (FIPS 204,
 # what CNSA 2.0 asks for), the SHA-384 its code, fingerprint and signature
 # bars come from, and the QR code it is shown as. All pure Rust with no

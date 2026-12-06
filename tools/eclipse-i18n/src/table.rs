@@ -1054,6 +1054,10 @@ strings! {
     // The HEAP tab: the kernel heap, from /proc/kheap.
     mon_heap => { both: "HEAP" },
     mon_kernel_heap => { es: "heap del núcleo", en: "kernel heap" },
+    // eshell --wayland's viewer bar.
+    esh_waiting => { es: "esperando la primera imagen…", en: "waiting for the first frame…" },
+    esh_release_kbd => { es: "Ctrl+Alt+Fin suelta el teclado · F11 pantalla completa", en: "Ctrl+Alt+End releases the keyboard · F11 full screen" },
+    esh_click_capture => { es: "teclado suelto · clic en la pantalla para devolverlo", en: "keyboard released · click the screen to send it again" },
     // The monitor's ACCESOS tab: who came in by eshell.
     mon_access => { es: "ACCESOS", en: "ACCESS" },
     mon_access_open => { es: "SESIONES ABIERTAS", en: "OPEN SESSIONS" },

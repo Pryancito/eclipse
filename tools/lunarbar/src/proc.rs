@@ -247,6 +247,12 @@ fn fork_detached(c: &std::ffi::CStr) {
     }
 }
 
+/// Held by every test that keeps children alive for a while (a whole
+/// compositor, say), and by the one below that checks there are none: the
+/// check is process-wide, so it would see the other test's children.
+#[cfg(test)]
+pub(crate) static CON_HIJOS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,6 +425,7 @@ mod tests {
     /// fail at random.
     #[test]
     fn a_detached_launch_leaves_no_zombie_and_does_not_wait_for_the_program() {
+        let _solo = super::CON_HIJOS.lock().unwrap_or_else(|e| e.into_inner());
         let unreaped = || {
             let mut st = 0;
             let r = unsafe { libc::waitpid(-1, &mut st, libc::WNOHANG) };
