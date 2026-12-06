@@ -160,7 +160,7 @@ impl Aval {
     /// The root `raiz` vouching for `publica` as serial `serie` from
     /// `desde` for [`VIDA`].
     pub fn firmado(raiz: &[u8; 32], uso: Uso, serie: u32, desde: u64, publica: Vec<u8>) -> Aval {
-        let hasta = desde + VIDA;
+        let hasta = desde.saturating_add(VIDA);
         let firma = identidad::firma(raiz, &Aval::mensaje(uso, serie, desde, hasta, &publica));
         Aval { uso, serie, desde, hasta, publica, firma }
     }
@@ -169,13 +169,14 @@ impl Aval {
     pub fn de_raiz(&self, raiz: &Identidad) -> bool {
         self.publica.len() == self.uso.largo()
             && self.desde <= self.hasta
+            && self.hasta - self.desde <= VIDA
             && identidad::verifica(raiz, &Aval::mensaje(self.uso, self.serie, self.desde, self.hasta, &self.publica), &self.firma)
     }
 
     /// Whether `ahora` is inside its dates, give or take [`MARGEN`]; always
     /// when the clock is not set.
     pub fn vigente(&self, ahora: u64) -> bool {
-        ahora < FIABLE || (self.desde <= ahora + MARGEN && ahora <= self.hasta + MARGEN)
+        ahora < FIABLE || (self.desde <= ahora.saturating_add(MARGEN) && ahora <= self.hasta.saturating_add(MARGEN))
     }
 
     /// Seconds left, 0 when it ran out; `None` when the clock is not set.
@@ -336,8 +337,14 @@ pub fn carga(dir: &Path) -> io::Result<Option<Llavero>> {
 /// key made when there is none and renewed when less than [`AVISO`] is
 /// left.
 pub fn prepara(dir: &Path, ahora: u64) -> io::Result<Llavero> {
+    let _cerrojo = cerrojo(dir)?;
     migra(dir)?;
     let f = raiz(dir);
+    // A root being put away when the machine stopped: finish the job.
+    let fuera = identidad::con_sufijo(&f, ".apartada");
+    if fuera.exists() {
+        borra(&fuera)?;
+    }
     if identidad::publica(&f)?.is_none() {
         identidad::crea(&f)?;
     }
@@ -348,9 +355,14 @@ pub fn prepara(dir: &Path, ahora: u64) -> io::Result<Llavero> {
     }
     if ll.raiz_aqui {
         for uso in Uso::TODOS {
-            let gastada = ll.aval(uso).is_none_or(|a| a.queda(ahora).is_some_and(|q| q < AVISO));
+            // Also one dated in the future: made while the clock ran ahead,
+            // which machines with the right time turn down, and which
+            // `queda` alone would keep for years.
+            let gastada = ll.aval(uso).is_none_or(|a| {
+                a.queda(ahora).is_some_and(|q| q < AVISO) || (ahora >= FIABLE && a.desde > ahora.saturating_add(MARGEN))
+            });
             if gastada {
-                renueva(dir, uso, ahora)?;
+                renueva_sin_cerrojo(dir, uso, ahora)?;
             }
         }
     }
@@ -363,18 +375,70 @@ fn escribe_pub(f: &Path, raiz: &Identidad) -> io::Result<()> {
     identidad::escribe_privado(&identidad::fichero_pub(f), &linea)
 }
 
+/// Holds `dir/.cerrojo` locked while it lives: the panel and the beacon
+/// both renew keys, and two renewals at once could leave a seed beside
+/// the other's aval, or two keys with one serial.
+pub fn cerrojo(dir: &Path) -> io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::create_dir_all(dir)?;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join(".cerrojo"))?;
+    // SAFETY: flock on a descriptor this function owns.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        let e = io::Error::last_os_error();
+        // A kernel without flock: no worse than before the lock.
+        if e.raw_os_error() != Some(libc::ENOSYS) {
+            return Err(e);
+        }
+    }
+    Ok(f)
+}
+
+/// The serial a new key for `uso` takes: after the one there was, and
+/// never below the hours since [`FIABLE`]. The floor is what keeps the
+/// serial going up when the aval is lost: a reinstall and an import of
+/// the root would otherwise start again at 1, and every machine that saw
+/// a higher one would list this one as revoked.
+pub fn serie_nueva(previa: u32, ahora: u64) -> u32 {
+    let piso = if ahora >= FIABLE { ((ahora - FIABLE) / 3600).min(u32::MAX as u64) as u32 } else { 0 };
+    previa.saturating_add(1).max(piso)
+}
+
 /// Makes a new key for `uso` with the serial after the one there was, and
 /// has the root vouch for it from `ahora`. Needs the root here.
 pub fn renueva(dir: &Path, uso: Uso, ahora: u64) -> io::Result<Aval> {
+    let _cerrojo = cerrojo(dir)?;
+    renueva_sin_cerrojo(dir, uso, ahora)
+}
+
+fn renueva_sin_cerrojo(dir: &Path, uso: Uso, ahora: u64) -> io::Result<Aval> {
     let r = identidad::semilla(&raiz(dir))?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "la llave raíz está apartada"))?;
-    let serie = aval_en(dir, uso).map_or(0, |a| a.serie).saturating_add(1);
+    // An aval there that does not read is not a reason to start the
+    // serial again: that is for whoever looks at it to decide.
+    let fichero_aval = dir.join(uso.fichero_aval());
+    let previa = match std::fs::read_to_string(&fichero_aval) {
+        Ok(t) => Aval::de_texto(&t)
+            .filter(|a| a.uso == uso)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("{}: aval ilegible", fichero_aval.display())))?
+            .serie,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e),
+    };
+    let serie = serie_nueva(previa, ahora);
     let (semilla, publica) = match uso {
         Uso::Firma => {
-            let s = azar::<32>()?;
+            let s = identidad::azar::<32>(b"firma")?;
             (s.to_vec(), publica_firma(&s))
         }
         Uso::Cifrado => {
-            let s = azar::<64>()?;
+            let s = identidad::azar::<64>(b"cifrado")?;
             (s.to_vec(), publica_cifrado(&s))
         }
     };
@@ -393,19 +457,11 @@ pub fn renueva(dir: &Path, uso: Uso, ahora: u64) -> io::Result<Aval> {
     Ok(aval)
 }
 
-fn azar<const N: usize>() -> io::Result<[u8; N]> {
-    let mut b = [0u8; N];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
-    if b.iter().all(|&x| x == 0) {
-        return Err(io::Error::other("/dev/urandom dio ceros"));
-    }
-    Ok(b)
-}
-
 /// Puts the root away: its seed is overwritten and removed, its public key
 /// and the avals stay, so the machine keeps its identity and its keys
 /// until they run out. Only when both keys are there to keep it working.
 pub fn aparta(dir: &Path) -> io::Result<()> {
+    let _cerrojo = cerrojo(dir)?;
     let ll = carga(dir)?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "sin llave raíz"))?;
     if !ll.raiz_aqui {
         return Err(io::Error::new(io::ErrorKind::NotFound, "la llave raíz ya está apartada"));
@@ -417,9 +473,32 @@ pub fn aparta(dir: &Path) -> io::Result<()> {
     // The .pub is what the identity is read from once the seed is gone:
     // written again from the seed, whatever it held.
     escribe_pub(&f, &ll.raiz)?;
-    let largo = std::fs::metadata(&f)?.len() as usize;
-    std::fs::write(&f, vec![0u8; largo])?;
-    std::fs::remove_file(&f)
+    // Renamed away first, in one step: whatever happens after, the root
+    // reads as put away, never as a broken seed that stops the panel and
+    // the beacon. Then overwritten where it lies (not truncated, which
+    // would only free the old blocks), flushed and removed. On a disk
+    // that copies on write the old blocks may still hold it: best effort.
+    let fuera = identidad::con_sufijo(&f, ".apartada");
+    std::fs::rename(&f, &fuera)?;
+    borra(&fuera)
+}
+
+/// Overwrites `f` with zeros in place, flushes it and removes it.
+fn borra(f: &Path) -> io::Result<()> {
+    use std::io::Write;
+    let largo = std::fs::metadata(f)?.len() as usize;
+    {
+        let mut h = std::fs::OpenOptions::new().write(true).open(f)?;
+        h.write_all(&vec![0u8; largo])?;
+        h.sync_all()?;
+    }
+    std::fs::remove_file(f)?;
+    if let Some(d) = f.parent() {
+        if let Ok(d) = std::fs::File::open(d) {
+            let _ = d.sync_all();
+        }
+    }
+    Ok(())
 }
 
 /// The signing key's seed and aval, for the beacon: `None` when there is no
