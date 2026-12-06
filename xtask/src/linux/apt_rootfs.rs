@@ -874,7 +874,7 @@ fn copy_one_bin(stage: &Path, root: &Path, rel: &str) {
     if let Some(parent) = dst.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let _ = fs::copy(&src, &dst);
+    copy_loud(&src, &dst);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1308,6 +1308,17 @@ fn cache_has_any_deb(cache: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether `dir` holds no file and no symlink, at any depth.
+fn tree_is_empty(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return true;
+    };
+    entries.flatten().all(|e| {
+        let p = e.path();
+        !p.is_symlink() && p.is_dir() && tree_is_empty(&p)
+    })
+}
+
 /// Per-package outcome of [`extract_debs`].
 ///
 /// This used to be a bare `bool`: one `.deb` out of 68 unpacking was enough to
@@ -1395,6 +1406,12 @@ fn extract_debs(cache: &Path, packages: &[&str], stage: &Path) -> ExtractReport 
             .arg(&tmp)
             .output();
         let failure = match &out {
+            // A clean exit that left nothing behind is a failure too: the
+            // report would otherwise call the package "extracted" and blame
+            // the merge for files that never came out of the archive.
+            Ok(o) if o.status.success() && tree_is_empty(&tmp) => {
+                Some("`dpkg-deb -x` salio con 0 pero no dejo ningun fichero".into())
+            }
             Ok(o) if o.status.success() => None,
             Ok(o) => Some(first_line(&String::from_utf8_lossy(&o.stderr))),
             Err(e) => Some(e.to_string()),
@@ -1576,7 +1593,7 @@ fn merge_usrmerge_tree(from: &Path, stage: &Path) {
                                 continue;
                             }
                             let _ = fs::remove_file(&dst);
-                            let _ = std::os::unix::fs::symlink(target, &dst);
+                            symlink_loud(&target, &dst);
                         }
                     }
                 } else if src.is_file() {
@@ -1584,10 +1601,36 @@ fn merge_usrmerge_tree(from: &Path, stage: &Path) {
                         let _ = fs::create_dir_all(parent);
                     }
                     let _ = fs::remove_file(&dst);
-                    let _ = fs::copy(&src, &dst);
+                    copy_loud(&src, &dst);
                 }
             }
         }
+    }
+}
+
+/// `fs::copy` that says when it fails. Every copy into the rootfs used to
+/// drop its error, so a copy that failed (building Eclipse on Eclipse, the
+/// bootstrap lost `/usr/bin/apt` and `/usr/bin/hello`) only surfaced much
+/// later as "falta /usr/bin/apt", with nothing pointing at the copy.
+fn copy_loud(src: &Path, dst: &Path) {
+    if let Err(e) = fs::copy(src, dst) {
+        eprintln!(
+            "warning: apt merge: no pude copiar {} a {}: {e}",
+            src.display(),
+            dst.display()
+        );
+    }
+}
+
+/// [`copy_loud`] for the symlinks of a merged tree.
+#[cfg(unix)]
+fn symlink_loud(target: &Path, dst: &Path) {
+    if let Err(e) = std::os::unix::fs::symlink(target, dst) {
+        eprintln!(
+            "warning: apt merge: no pude crear el enlace {} -> {}: {e}",
+            dst.display(),
+            target.display()
+        );
     }
 }
 
@@ -1607,7 +1650,7 @@ fn copy_tree(from: &Path, to: &Path) {
             let _ = fs::create_dir_all(parent);
         }
         let _ = fs::remove_file(to);
-        let _ = fs::copy(from, to);
+        copy_loud(from, to);
         return;
     }
     let Ok(entries) = fs::read_dir(from) else {
@@ -1624,12 +1667,12 @@ fn copy_tree(from: &Path, to: &Path) {
             {
                 if let Ok(target) = fs::read_link(&src) {
                     let _ = fs::remove_file(&dst);
-                    let _ = std::os::unix::fs::symlink(target, &dst);
+                    symlink_loud(&target, &dst);
                 }
             }
         } else {
             let _ = fs::remove_file(&dst);
-            let _ = fs::copy(&src, &dst);
+            copy_loud(&src, &dst);
         }
     }
 }
@@ -2006,6 +2049,19 @@ mod tests {
     /// And the merge itself, measured rather than asserted from the list: a
     /// staging root shaped like the two `.deb`s (engine in `usr/games`, wads
     /// in `usr/share/games/doom`) has to land BOTH halves in the rootfs.
+    /// Un `dpkg-deb -x` que sale con 0 sin dejar nada cuenta como fallo: un
+    /// arbol de directorios vacios no es una extraccion.
+    #[test]
+    fn un_arbol_solo_de_directorios_cuenta_como_vacio() {
+        let base = tempfile_dir("apt-tree-empty");
+        fs::create_dir_all(base.join("usr/bin")).unwrap();
+        assert!(tree_is_empty(&base));
+        fs::write(base.join("usr/bin/apt"), b"ELF").unwrap();
+        assert!(!tree_is_empty(&base));
+        assert!(tree_is_empty(&base.join("no-existe")));
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn merge_stage_trae_el_motor_y_los_wads() {
         let base = tempfile_dir("apt-merge-doom");
