@@ -598,6 +598,28 @@ A change stays gold until `Enter` or APPLY; `Esc` or UNDO drops it. Typing
 searches every setting, in both languages. `lunarpanel --dump PATH:WxH
 [group]` draws it without a compositor.
 
+## SSH (OpenSSH)
+
+OpenSSH ships in the image (`openssh`, `openssh-keygen`) for talking to
+machines that are not Eclipse. `xtask/src/linux/ssh.rs` sets it up:
+
+- **Post-quantum session**: key exchange is only `mlkem768x25519-sha256`
+  (ML-KEM-768 + X25519) or `sntrup761x25519-sha512`, on the server and the
+  client. A server that speaks neither does not connect.
+- **Ed25519 keys only, never a password**: `PasswordAuthentication no`,
+  `KbdInteractiveAuthentication no`.
+- **Server off by default**: `sshd.service.off`; the panel's Services page
+  turns it on. `eclipse-sshd` makes the Ed25519 host key the first time and
+  runs `sshd -f /etc/ssh/sshd_config.eclipse`, a whole configuration that
+  nothing else loosens.
+- **Client**: `/etc/ssh/ssh_config.d/eclipse.conf`, included first from
+  `/etc/ssh/ssh_config`.
+- **hunter**: `/etc/hunter/ports` expects sshd on 22 and the beacon on UDP
+  5353 and TCP 5380, and `/etc/hunter/firewall` lets them listen.
+
+OpenSSH cannot meet CNSA 2.0 (it has no ML-KEM-1024 and no ML-DSA): between
+Eclipse machines the channel will be eshell.
+
 ## The panel and system stability
 
 The panel is `lunarbar`, a native Wayland client (wl_shm, no GTK, no GL), so it

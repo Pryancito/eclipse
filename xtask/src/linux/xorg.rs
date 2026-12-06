@@ -395,6 +395,13 @@ const DEFAULT_PACKAGES: &[&str] = &[
     // panel's "Dispositivos" page reads it for each card's maker, model and
     // class (tools/lunarbar/src/dispositivos.rs). Data only, no program.
     "hwdata-pci",
+    // ── SSH ─────────────────────────────────────────────────────────────────
+    // OpenSSH (client, server, sftp) and ssh-keygen, set up by
+    // xtask/src/linux/ssh.rs for post-quantum key exchange and keys only.
+    // The server is off until the panel turns it on. Between Eclipse
+    // machines the channel is eshell (CNSA 2.0), which OpenSSH cannot be.
+    "openssh",
+    "openssh-keygen",
     // ── The image viewer ────────────────────────────────────────────────────
     // Until this was here, lunarfile's opener table pointed every image format
     // at `eclipse-firefox`: a PNG opened a browser tab, with the whole engine
@@ -2383,6 +2390,12 @@ mod tests {
             DEFAULT_PACKAGES.contains(&"pciutils"),
             "lspci: the driver guide and the devices page point people at `lspci -n`"
         );
+    }
+
+    #[test]
+    fn openssh_is_in_the_image() {
+        assert!(DEFAULT_PACKAGES.contains(&"openssh"));
+        assert!(DEFAULT_PACKAGES.contains(&"openssh-keygen"));
     }
 
     #[test]

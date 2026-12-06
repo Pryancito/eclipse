@@ -609,6 +609,28 @@ Un cambio queda en dorado hasta `Intro` o APLICAR; `Esc` o DESHACER lo
 quita. Escribir busca entre todas las claves, en los dos idiomas.
 `lunarpanel --dump RUTA:AnchoxAlto [grupo]` lo dibuja sin compositor.
 
+## SSH (OpenSSH)
+
+OpenSSH viene en la imagen (`openssh`, `openssh-keygen`) para hablar con
+máquinas que no son Eclipse. `xtask/src/linux/ssh.rs` lo deja preparado:
+
+- **Sesión postcuántica**: el intercambio de claves es solo
+  `mlkem768x25519-sha256` (ML-KEM-768 + X25519) o `sntrup761x25519-sha512`,
+  en el servidor y en el cliente. Un servidor que no los habla no conecta.
+- **Solo llaves Ed25519, nunca contraseña**: `PasswordAuthentication no`,
+  `KbdInteractiveAuthentication no`.
+- **Servidor apagado por defecto**: `sshd.service.off`; se enciende en el
+  panel, página Servicios. `eclipse-sshd` crea la llave de host Ed25519 la
+  primera vez y arranca `sshd -f /etc/ssh/sshd_config.eclipse`, una
+  configuración completa que nada más relaja.
+- **Cliente**: `/etc/ssh/ssh_config.d/eclipse.conf`, incluido el primero
+  desde `/etc/ssh/ssh_config`.
+- **hunter**: `/etc/hunter/ports` espera sshd en el 22 y el faro en UDP 5353
+  y TCP 5380, y `/etc/hunter/firewall` los deja escuchar.
+
+OpenSSH no puede cumplir CNSA 2.0 (no tiene ML-KEM-1024 ni ML-DSA): entre
+máquinas Eclipse el canal será eshell.
+
 ## El panel y la estabilidad del sistema
 
 El panel es `lunarbar`, un cliente Wayland nativo (wl_shm, sin GTK, sin GL),

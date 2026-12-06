@@ -21,6 +21,7 @@ mod os_release;
 mod panel;
 mod portal;
 mod signal_probe;
+mod ssh;
 mod test;
 mod tree_image;
 mod udriver;
@@ -1959,6 +1960,8 @@ impl LinuxRootfs {
                 ollama_cuda::remove(dir, "Ollama not in the default image");
             }
         }
+        // After apk: the client's include goes into the packaged ssh_config.
+        ssh::write_ssh(dir);
         // Needs the firefox package on disk, i.e. after xorg::install.
         desktop::write_firefox_default_prefs(dir);
         desktop::write_firefox_desktop_override(dir);
