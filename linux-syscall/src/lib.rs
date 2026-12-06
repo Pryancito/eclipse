@@ -580,6 +580,7 @@ impl Syscall<'_> {
                 .await
             }
             Sys::OPENAT => self.sys_openat_waiting(a0.into(), a1.into(), a2, a3).await,
+            Sys::OPENAT2 => self.sys_openat2(a0.into(), a1.into(), a2.into(), a3).await,
             Sys::CLOSE => {
                 self.sync_dsp_before_close(a0.into()).await;
                 self.sys_close(a0.into())

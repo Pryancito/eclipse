@@ -552,8 +552,22 @@ impl Syscall<'_> {
         flags: usize,
         mode: usize,
     ) -> SysResult {
+        let path = path.as_c_path()?;
+        self.openat_path_waiting(dir_fd, &path, flags, mode).await
+    }
+
+    /// [`sys_openat_waiting`](Self::sys_openat_waiting) of a path already
+    /// read from the caller: what `openat2` opens once it has judged the
+    /// walk (see `openat2`).
+    pub(super) async fn openat_path_waiting(
+        &self,
+        dir_fd: FileDesc,
+        path: &str,
+        flags: usize,
+        mode: usize,
+    ) -> SysResult {
         let mut waits = None;
-        let ret = self.openat(dir_fd, path, flags, mode, Some(&mut waits));
+        let ret = self.openat_path(dir_fd, path, flags, mode, Some(&mut waits));
         let Some((file, partner)) = waits else {
             return ret;
         };
@@ -619,10 +633,22 @@ impl Syscall<'_> {
         path: UserInPtr<u8>,
         flags: usize,
         mode: usize,
+        waits: Option<&mut Option<(Arc<File>, FifoPartner)>>,
+    ) -> SysResult {
+        let path = path.as_c_path()?;
+        self.openat_path(dir_fd, &path, flags, mode, waits)
+    }
+
+    /// [`openat`](Self::openat) of a path already read from the caller.
+    fn openat_path(
+        &self,
+        dir_fd: FileDesc,
+        path: &str,
+        flags: usize,
+        mode: usize,
         mut waits: Option<&mut Option<(Arc<File>, FifoPartner)>>,
     ) -> SysResult {
         let proc = self.linux_process();
-        let path = &*path.as_c_path()?;
         let flags = openat_flags(flags)?;
         info!(
             "openat: dir_fd={:?}, path={:?}, flags={:?}, mode={:#o}",

@@ -11,6 +11,7 @@ mod drm_prime;
 mod fd;
 mod fown;
 mod hunter_gate;
+mod openat2;
 /// The `struct itimerspec` of the `timerfd` calls, shared with the i386
 /// compat layer: `timerfd_gettime64`/`timerfd_settime64` pass the SAME
 /// structure at the native width from a 32-bit process, so they reach the
