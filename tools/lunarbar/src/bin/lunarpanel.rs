@@ -1470,6 +1470,12 @@ fn main() {
         // network and, when the Identidad page says so, announces this one
         // and proves it with the key in ~/.e-keys.
         Some("--faro") => lunarbar::faro::corre(&lunarbar::identidad::carpeta()),
+        // eshell (docs/eshell.md): the server (`eshell.service`) and the
+        // client (`/usr/local/bin/eshell MÁQUINA [-- ORDEN]`).
+        Some("--eshell-servidor") => {
+            lunarbar::eshell::sesion::sirve(&lunarbar::identidad::carpeta())
+        }
+        Some("--eshell") => std::process::exit(lunarbar::eshell::sesion::cliente(&args[1..])),
         Some("--dump") => dump(
             &args
                 .get(1)

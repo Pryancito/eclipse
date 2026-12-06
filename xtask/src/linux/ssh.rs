@@ -16,7 +16,12 @@
 //!   and may listen, and so are the beacon's ports (UDP 5353, TCP 5380).
 //!
 //! OpenSSH cannot do CNSA 2.0 (no ML-KEM-1024, no ML-DSA): it is for the rest
-//! of the world. Between Eclipse machines the channel is eshell.
+//! of the world. Between Eclipse machines the channel is eshell
+//! (tools/lunarbar/src/eshell.rs, docs/eshell.md), written here too:
+//!
+//! * `/usr/local/bin/eshell`: the client, `eshell MÁQUINA [-- ORDEN]`.
+//! * `eclipse-eshell` and `eshell.service.off`: the server on TCP 5381, OFF
+//!   until the panel's Servicios page turns it on.
 
 use std::fs;
 use std::path::Path;
@@ -77,6 +82,7 @@ const PORTS: &[&str] = &[
     "expect tcp 22 /usr/sbin/sshd",
     "expect udp 5353 /bin/lunarpanel",
     "expect tcp 5380 /bin/lunarpanel",
+    "expect tcp 5381 /bin/lunarpanel",
 ];
 
 /// What the firewall lets listen (`hunter::firewall`).
@@ -133,12 +139,61 @@ pub(super) fn write_ssh(rootfs: &Path) {
         .unwrap();
     }
 
+    write_eshell(&localbin, &svc);
+
     let hunter = rootfs.join("etc/hunter");
     fs::create_dir_all(&hunter).unwrap();
     for (f, lineas) in [("ports", PORTS), ("firewall", FIREWALL)] {
         let p = hunter.join(f);
         let antes = fs::read_to_string(&p).unwrap_or_default();
         fs::write(&p, con_lineas(&antes, lineas)).unwrap();
+    }
+}
+
+/// eshell, Eclipse's own CNSA 2.0 channel between Eclipse machines: the
+/// client command and the server's service, off by default. Both wrappers
+/// run lunarpanel, which carries the code (tools/lunarbar/src/eshell.rs);
+/// the server's sleeps instead of exiting when the image has no lunarpanel,
+/// like the beacon's.
+fn write_eshell(localbin: &Path, svc: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    for (nombre, texto) in [
+        (
+            "eshell",
+            "#!/bin/sh\n\
+             # Eclipse OS: eshell MÁQUINA [-- ORDEN]. A terminal (or one command)\n\
+             # on another Eclipse machine over CNSA 2.0 (ML-KEM-1024, ML-DSA-87,\n\
+             # AES-256-GCM). See docs/eshell.md.\n\
+             exec lunarpanel --eshell \"$@\"\n",
+        ),
+        (
+            "eclipse-eshell",
+            "#!/bin/sh\n\
+             # Eclipse OS: the eshell server on TCP 5381. Lets in only the known\n\
+             # machines marked \"puede entrar\" (/etc/eclipse/entran); records\n\
+             # every access in /var/log/eshell.log. See docs/eshell.md.\n\
+             if command -v lunarpanel >/dev/null 2>&1; then\n\
+             \x20 exec lunarpanel --eshell-servidor\n\
+             fi\n\
+             echo 'eclipse-eshell: no lunarpanel; nothing to run' >&2\n\
+             exec sleep 2147483647\n",
+        ),
+    ] {
+        let p = localbin.join(nombre);
+        fs::write(&p, texto).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    if !svc.join("eshell.service").exists() {
+        fs::write(
+            svc.join("eshell.service.off"),
+            "# eshell: the CNSA 2.0 channel between Eclipse machines (TCP 5381).\n\
+             # Off by default: the panel's Servicios page turns it on.\n\
+             exec = /usr/local/bin/eclipse-eshell\n\
+             type = respawn\n\
+             after = network\n\
+             log = /tmp/eshell.log\n",
+        )
+        .unwrap();
     }
 }
 
@@ -215,6 +270,35 @@ mod tests {
         .unwrap();
         write_ssh(&tmp);
         assert!(!tmp.join("etc/eclipse/services/sshd.service.off").exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn eshell_comes_off_by_default_and_its_flags_are_lunarpanels() {
+        let tmp = std::env::temp_dir().join(format!("xtask-eshell-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        write_ssh(&tmp);
+        let svc = tmp.join("etc/eclipse/services");
+        let s = fs::read_to_string(svc.join("eshell.service.off")).unwrap();
+        assert!(s.contains("exec = /usr/local/bin/eclipse-eshell\n"));
+        assert!(!svc.join("eshell.service").exists());
+        let bin = tmp.join("usr/local/bin");
+        let c = fs::read_to_string(bin.join("eshell")).unwrap();
+        assert!(c.contains("exec lunarpanel --eshell \"$@\"\n"));
+        let w = fs::read_to_string(bin.join("eclipse-eshell")).unwrap();
+        assert!(w.contains("exec lunarpanel --eshell-servidor\n"));
+        let p = fs::read_to_string(tmp.join("etc/hunter/ports")).unwrap();
+        assert_eq!(p.matches("expect tcp 5381 /bin/lunarpanel").count(), 1);
+        let panel = fs::read_to_string(
+            crate::PROJECT_DIR.join("tools/lunarbar/src/bin/lunarpanel.rs"),
+        )
+        .unwrap();
+        assert!(panel.contains("Some(\"--eshell\") =>"));
+        assert!(panel.contains("Some(\"--eshell-servidor\") =>"));
+        // Turned on: a rebuild keeps it on.
+        fs::rename(svc.join("eshell.service.off"), svc.join("eshell.service")).unwrap();
+        write_ssh(&tmp);
+        assert!(!svc.join("eshell.service.off").exists());
         let _ = fs::remove_dir_all(&tmp);
     }
 

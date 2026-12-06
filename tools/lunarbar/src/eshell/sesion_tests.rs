@@ -1,0 +1,219 @@
+use super::*;
+use crate::faro::Visto;
+
+fn carpeta(n: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("eshell-{n}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+#[test]
+fn what_is_opened_reads_back_and_term_is_only_a_name() {
+    for a in [
+        Abre { orden: None, filas: 40, columnas: 120, term: "xterm-256color".into() },
+        Abre { orden: Some("df -h /".into()), filas: 24, columnas: 80, term: "".into() },
+    ] {
+        assert_eq!(Abre::de(&a.bytes()), Some(a));
+    }
+    let malo = Abre { orden: None, filas: 1, columnas: 1, term: "x\nLD_PRELOAD=/tmp/a".into() };
+    assert_eq!(Abre::de(&malo.bytes()), None);
+    assert_eq!(Abre::de(&[0, 0, 1, 0, 1, 0, b'x']), None, "a terminal with a command after it");
+    assert_eq!(Abre::de(&[7, 0, 1, 0, 1, 0]), None);
+    assert_eq!(Abre::de(&[]), None);
+}
+
+#[test]
+fn only_known_machines_marked_may_come_in_and_the_mark_toggles() {
+    let d = carpeta("listas");
+    let (conocidas, entran_f) = (d.join("conocidas"), d.join("entran"));
+    let h = Identidad::de_semilla(&[4; 32]).huella();
+    assert_eq!(admitida(&h, &conocidas, &entran_f), Some(No::Desconocida));
+    std::fs::write(&conocidas, format!("{} taller\n", h.codigo())).unwrap();
+    assert_eq!(admitida(&h, &conocidas, &entran_f), Some(No::NoEntra));
+    assert!(alterna_entra(&entran_f, &h, "taller").unwrap());
+    assert_eq!(admitida(&h, &conocidas, &entran_f), None);
+    assert!(!alterna_entra(&entran_f, &h, "taller").unwrap());
+    assert_eq!(admitida(&h, &conocidas, &entran_f), Some(No::NoEntra));
+    // Marked but forgotten as known: out.
+    alterna_entra(&entran_f, &h, "taller").unwrap();
+    std::fs::write(&conocidas, "").unwrap();
+    assert_eq!(admitida(&h, &conocidas, &entran_f), Some(No::Desconocida));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn the_client_goes_only_to_known_machines_the_beacon_proved() {
+    let h = Identidad::de_semilla(&[4; 32]).huella();
+    let v = |nombre: &str, revocada| Visto { huella: h, nombre: nombre.into(), ip: [192, 168, 1, 23].into(), visto: 0, serie: 3, revocada };
+    let cerca = [v("taller", false)];
+    assert!(busca("taller", &cerca, &[]).unwrap_err().contains("no es una máquina conocida"));
+    let conocidas = [(h, "taller".to_string())];
+    assert_eq!(busca("taller", &cerca, &conocidas).unwrap().ip, Ipv4Addr::new(192, 168, 1, 23));
+    assert!(busca("192.168.1.23", &cerca, &conocidas).is_ok());
+    assert!(busca("otra", &cerca, &conocidas).unwrap_err().contains("no está en la red"));
+    assert!(busca("taller", &[v("taller", true)], &conocidas).unwrap_err().contains("revocada"));
+}
+
+#[test]
+fn the_record_reads_back_and_cannot_be_split_by_what_it_carries() {
+    let l = linea_registro(5, "entra", "taller", None, "10.0.0.2".parse().unwrap(), "orden: a\tb\nc");
+    let s = lee_registro(&l);
+    assert_eq!(s.len(), 1);
+    assert_eq!(s[0].resto, "orden: a b c");
+    assert_eq!(s[0].que, "entra");
+}
+
+/// Both ends over TCP on loopback, with real key folders: the server's
+/// `atiende` and a client speaking the protocol by hand.
+pub(super) struct Prueba {
+    pub(super) dir_a: PathBuf,
+    pub(super) dir_b: PathBuf,
+    pub(super) rutas: Rutas,
+}
+
+impl Prueba {
+    pub(super) fn new(n: &str) -> Prueba {
+        let base = carpeta(n);
+        let (dir_a, dir_b) = (base.join("a"), base.join("b"));
+        let ahora = faro::ahora();
+        llaves::prepara(&dir_a, ahora).unwrap();
+        llaves::prepara(&dir_b, ahora).unwrap();
+        let rutas = Rutas {
+            conocidas: base.join("conocidas"),
+            entran: base.join("entran"),
+            registro: base.join("eshell.log"),
+            sesiones: base.join("sesiones"),
+        };
+        std::fs::create_dir_all(&rutas.sesiones).unwrap();
+        Prueba { dir_a, dir_b, rutas }
+    }
+
+    pub(super) fn a(&self) -> Mias {
+        Mias::de(&self.dir_a).unwrap().unwrap()
+    }
+
+    pub(super) fn conoce_y_deja(&self, conoce: bool, deja: bool) {
+        let h = self.a().huella();
+        if conoce {
+            std::fs::write(&self.rutas.conocidas, format!("{} portatil\n", h.codigo())).unwrap();
+        }
+        if deja {
+            alterna_entra(&self.rutas.entran, &h, "portatil").unwrap();
+        }
+    }
+
+    /// Starts the server on one connection; returns the client's socket and
+    /// channel after asking for `abre`, and the answer.
+    fn abre(&self, abre: &Abre) -> (TcpStream, Envia, Recibe, Vec<u8>, std::thread::JoinHandle<()>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let puerto = l.local_addr().unwrap().port();
+        let (dir_b, rutas) = (self.dir_b.clone(), self.rutas.clone());
+        let servidor = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let cuenta = Mutex::new(Cuenta::default());
+            let saludos = AtomicUsize::new(1);
+            atiende(s, &dir_b, &cuenta, &saludos, 1, &rutas);
+        });
+        let s = TcpStream::connect(("127.0.0.1", puerto)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let b = Mias::de(&self.dir_b).unwrap().unwrap();
+        let hecho = saluda(&mut &s, &self.a(), &b.huella(), faro::ahora(), &HashMap::new(), &mut Urandom).unwrap();
+        let (mut e, mut r) = hecho.canal.parte();
+        e.envia(&mut &s, Tipo::Abre, &abre.bytes()).unwrap();
+        let (t, resp) = r.recibe(&mut &s).unwrap();
+        assert_eq!(t, Tipo::Respuesta);
+        (s, e, r, resp, servidor)
+    }
+
+    fn registro(&self) -> Vec<Suceso> {
+        lee_registro(&std::fs::read_to_string(&self.rutas.registro).unwrap_or_default())
+    }
+}
+
+fn orden(o: &str) -> Abre {
+    Abre { orden: Some(o.into()), filas: 24, columnas: 80, term: "dumb".into() }
+}
+
+/// Reads until the end: what came out, what came on stderr, the code.
+fn hasta_el_fin(s: &TcpStream, r: &mut Recibe) -> (Vec<u8>, Vec<u8>, Option<i32>) {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    loop {
+        match r.recibe(&mut &*s) {
+            Ok((Tipo::Datos, d)) => out.extend(d),
+            Ok((Tipo::Error, d)) => err.extend(d),
+            Ok((Tipo::Fin, d)) => return (out, err, Some(i32::from_be_bytes(d.try_into().unwrap()))),
+            Ok(_) => {}
+            Err(_) => return (out, err, None),
+        }
+    }
+}
+
+#[test]
+fn a_known_machine_marked_runs_a_command_and_gets_its_output_and_code() {
+    let p = Prueba::new("orden");
+    p.conoce_y_deja(true, true);
+    let (s, mut e, mut r, resp, servidor) = p.abre(&orden("read x; echo \"hola $x\"; echo mal >&2; exit 3"));
+    assert_eq!(resp, [0]);
+    e.envia(&mut &s, Tipo::Datos, b"mundo\n").unwrap();
+    e.envia(&mut &s, Tipo::Fin, &[]).unwrap();
+    let (out, err, codigo) = hasta_el_fin(&s, &mut r);
+    servidor.join().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out), "hola mundo\n");
+    assert_eq!(String::from_utf8_lossy(&err), "mal\n");
+    assert_eq!(codigo, Some(3));
+    let q: Vec<String> = p.registro().iter().map(|x| x.que.clone()).collect();
+    assert_eq!(q, ["entra", "sale"]);
+    assert!(std::fs::read_dir(&p.rutas.sesiones).unwrap().next().is_none(), "the session's file is gone");
+}
+
+#[test]
+fn unknown_or_unmarked_machines_are_told_no_and_recorded() {
+    for (conoce, deja, no) in [(false, false, No::Desconocida), (true, false, No::NoEntra)] {
+        let p = Prueba::new(&format!("no-{}", no as u8));
+        p.conoce_y_deja(conoce, deja);
+        let (_s, _e, _r, resp, servidor) = p.abre(&orden("true"));
+        servidor.join().unwrap();
+        assert_eq!(resp, [no as u8]);
+        let reg = p.registro();
+        assert_eq!(reg.len(), 1);
+        assert_eq!(reg[0].que, "rechazada");
+    }
+}
+
+#[test]
+fn taking_the_mark_off_cuts_the_session_at_once() {
+    let p = Prueba::new("corta");
+    p.conoce_y_deja(true, true);
+    let (s, _e, mut r, resp, servidor) = p.abre(&orden("sleep 30"));
+    assert_eq!(resp, [0]);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(std::fs::read_dir(&p.rutas.sesiones).unwrap().count(), 1, "the session is listed");
+    let t = Instant::now();
+    alterna_entra(&p.rutas.entran, &p.a().huella(), "portatil").unwrap();
+    let (_, _, _) = hasta_el_fin(&s, &mut r);
+    servidor.join().unwrap();
+    assert!(t.elapsed() < Duration::from_secs(6), "{:?}", t.elapsed());
+    let reg = p.registro();
+    assert_eq!(reg.last().unwrap().que, "cortada");
+    assert!(reg.last().unwrap().resto.contains("sin «puede entrar»"));
+}
+
+#[test]
+fn a_terminal_opens_on_a_pty() {
+    let p = Prueba::new("pty");
+    p.conoce_y_deja(true, true);
+    let abre = Abre { orden: None, filas: 30, columnas: 100, term: "dumb".into() };
+    let (s, mut e, mut r, resp, servidor) = p.abre(&abre);
+    if resp != [0] {
+        // No pty in this sandbox: said, not hidden.
+        servidor.join().unwrap();
+        eprintln!("no pty here: {resp:?}");
+        return;
+    }
+    e.envia(&mut &s, Tipo::Datos, b"stty size; exit 4\n").unwrap();
+    let (out, _, codigo) = hasta_el_fin(&s, &mut r);
+    servidor.join().unwrap();
+    assert!(String::from_utf8_lossy(&out).contains("30 100"), "{}", String::from_utf8_lossy(&out));
+    assert_eq!(codigo, Some(4));
+}

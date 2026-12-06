@@ -1054,6 +1054,23 @@ strings! {
     // The HEAP tab: the kernel heap, from /proc/kheap.
     mon_heap => { both: "HEAP" },
     mon_kernel_heap => { es: "heap del núcleo", en: "kernel heap" },
+    // The monitor's ACCESOS tab: who came in by eshell.
+    mon_access => { es: "ACCESOS", en: "ACCESS" },
+    mon_access_open => { es: "SESIONES ABIERTAS", en: "OPEN SESSIONS" },
+    mon_access_open_2 => { es: "abiertas", en: "open" },
+    mon_access_open_word => { es: "abierta", en: "open" },
+    mon_access_in_today => { es: "entradas hoy", en: "in today" },
+    mon_access_refused_today => { es: "rechazadas hoy", en: "refused today" },
+    mon_access_record => { es: "REGISTRO", en: "RECORD" },
+    mon_access_none_open => { es: "ninguna máquina dentro ahora", en: "no machine inside now" },
+    mon_access_none => {
+        es: "nadie ha llamado por eshell (el servidor se enciende en Panel › Servicios)",
+        en: "nobody has called by eshell (the server is turned on in Panel › Services)",
+    },
+    mon_access_in => { es: "entra", en: "in" },
+    mon_access_out => { es: "sale", en: "out" },
+    mon_access_refused => { es: "rechazada", en: "refused" },
+    mon_access_cut => { es: "cortada", en: "cut" },
     mon_heap_in_use => { es: "EN USO", en: "IN USE" },
     mon_heap_rounded => { es: "redondeado", en: "rounded" },
     mon_heap_growth => { es: "CRECIMIENTO", en: "GROWTH" },
@@ -1150,8 +1167,8 @@ strings! {
         en: "answers the beacon's challenges · runs out after 90 days",
     },
     panel_id_enc_help => {
-        es: "para un chat o envío de ficheros · aún sin uso",
-        en: "for a chat or file transfer · not used yet",
+        es: "abre las sesiones eshell con las otras Eclipse",
+        en: "opens the eshell sessions with the other Eclipses",
     },
     /// `serie 3`: a key's serial number.
     panel_id_serial => { es: "serie {}", en: "serial {}" },
@@ -1244,8 +1261,19 @@ strings! {
     panel_id_marked => { es: "{} · conocida", en: "{} · known" },
     panel_id_unmarked => { es: "{} · ya no es conocida", en: "{} · no longer known" },
     panel_id_near_help => {
-        es: "↑↓ elegir · Intro la marca como conocida o no",
-        en: "↑↓ pick · Enter marks it known or not",
+        es: "↑↓ elegir · Intro la marca como conocida o no · E puede entrar por eshell",
+        en: "↑↓ pick · Enter marks it known or not · E may come in by eshell",
+    },
+    /// The cell at the end of a known machine's row: it may come in by eshell.
+    panel_id_enter_caps => { es: "ENTRA", en: "ENTERS" },
+    panel_id_enter_on => { es: "{} · puede entrar por eshell", en: "{} · may come in by eshell" },
+    panel_id_enter_off => {
+        es: "{} · ya no entra: sus sesiones abiertas se cortan",
+        en: "{} · no longer comes in: its open sessions are cut",
+    },
+    panel_id_enter_known_first => {
+        es: "{}: márcala antes como conocida (Intro)",
+        en: "{}: mark it known first (Enter)",
     },
     // The "Dispositivos y drivers" page (tools/lunarbar/src/dispositivos.rs).
     panel_dev_col_where => { es: "DÓNDE", en: "WHERE" },

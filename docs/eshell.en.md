@@ -1,0 +1,113 @@
+# eshell: the channel between Eclipse machines
+
+`eshell taller-rtx` opens a terminal on another Eclipse machine on the local
+network; `eshell taller-rtx -- command` runs one command and returns its
+output. All the cryptography is CNSA 2.0: ML-KEM-1024, ML-DSA-87, SHA-384
+and AES-256. OpenSSH stays in the image for machines that are not Eclipse
+([README-desktop](README-desktop.en.md#ssh-openssh)); it cannot be CNSA 2.0.
+
+Spanish: [eshell.md](eshell.md).
+
+Code: `tools/lunarbar/src/eshell.rs` (protocol) and
+`tools/lunarbar/src/eshell/` (server, client, terminal). The server is
+`lunarpanel --eshell-servidor` (service `eshell`, off by default); the
+client is `lunarpanel --eshell` behind the wrapper `/usr/local/bin/eshell`.
+
+## Threat model
+
+### What it protects
+
+- **Who comes in**: only a **known** machine (`/etc/eclipse/conocidas`)
+  that the owner marked **"may come in"** (`/etc/eclipse/entran`), proven
+  by its ML-DSA-87 root. Taking the mark off cuts its sessions at once.
+- **Who is spoken to**: the client goes on only if the other machine is the
+  known fingerprint it asked for; a host that spoofs its IP or name does
+  not have its root.
+- **What travels**: confidentiality and integrity of every byte, also
+  against a future quantum computer that recorded the traffic today.
+- **The past**: one ephemeral ML-KEM-1024 key per session; stealing both
+  machines' keys later does not decrypt what was recorded (forward secrecy).
+
+### Against whom
+
+| Attacker | Can | Stopped by |
+|---|---|---|
+| Someone on the local network (read, change, inject, replay) | see and touch packets | ML-KEM-1024 ×3, ML-DSA-87 signatures over the whole transcript, AES-256-GCM with a counter |
+| An Eclipse machine not known, or known without "may come in" | complete the handshake | the server checks the lists before opening anything |
+| Whoever stole an old signing key | sign as that machine | serial lower than the one seen: revoked; expired aval: out |
+| Whoever records today to decrypt with a quantum computer | keep the traffic | the whole exchange is post-quantum, no X25519 to depend on |
+| Flooding (connections, half handshakes, sessions) | spend CPU and memory | 10 s for the whole handshake, 8 sessions, 2 per machine, 30 min idle, frames of 64 KiB at most |
+| Replaying a recorded session | resend it | both sides' nonces and the ephemeral key: another transcript, other keys |
+
+### What it does not protect
+
+- **A machine already compromised**: root on either end reads the terminal
+  in the clear. eshell does not isolate root from itself.
+- **Randomness**: the keys are as unpredictable as `/dev/urandom`
+  (ChaCha20 in the kernel since #3058; RDSEED/RDRAND where present).
+- **Hiding that there is traffic**: who talks to whom, when and how much is
+  visible on the network.
+- **Library bugs**: RustCrypto's are used (`ml-kem`, `ml-dsa`, `sha2`,
+  `hkdf`, `aes-gcm`); the tests cross them with another implementation
+  (OpenSSL through Python's `cryptography`,
+  `tools/lunarbar/tests/eshell_par.py`): an OpenSSL client against the Rust
+  server and a Rust client against an OpenSSL server that changes keys
+  midway. Without python3 and `cryptography` ≥ 46 those two tests are
+  skipped and say so.
+- **Timing side channels** in ML-KEM/ML-DSA/AES beyond what those libraries
+  give (software AES is constant time in `aes`).
+
+## Protocol `eshell-1`
+
+TCP 5381. Each frame: length (u32, big endian) and content. A three-message
+handshake, Noise KK pattern with an ephemeral key, with KEM instead of DH:
+
+```
+A (client)                                       B (server)
+1 HELLO    "ESH" 1 | fingerprint A | fingerprint B | nA (32) | ekE (1568)
+           | credential A                              ─────▶
+2 ANSWER   "ESH" 1 | nB (32) | credential B
+           | ctE = Encaps(ekE)        → sE
+           | ctA = Encaps(cifrado A)  → sA
+           | signature B (ML-DSA-87, h₂)        ◀─────
+3 FINISH   ctB = Encaps(cifrado B)    → sB
+           | signature A (ML-DSA-87, h₃)           ─────▶
+```
+
+- **Credential**: public root (2592 bytes), signing aval and encryption aval
+  ([`llaves`](../tools/lunarbar/src/llaves.rs)). Checked: SHA-384 of the
+  root = the fingerprint; both avales signed by that root, for the right
+  use, current; serial no lower than the highest seen.
+- **Transcript**: `h` = SHA-384 of `"eshell-1"` and of each part as it
+  travelled, in order, each preceded by its length. `h₂` closes it after
+  message 2 without the signature; `h₃`, after message 3 without the
+  signature.
+- **Signatures**: with the signing key of its aval, over
+  `"eshell-1 firma B\n" ‖ h₂` and `"eshell-1 firma A\n" ‖ h₃`. The prefixes
+  differ from the beacon's (`eclipse-faro-5`) and the avales'
+  (`eclipse-aval-1`).
+- **Keys**: `prk = HKDF-Extract(salt = h₃, sE ‖ sA ‖ sB)`; 48-byte traffic
+  secrets `HKDF-Expand(prk, "eshell-1 a>b" | "eshell-1 b>a")`. Each gives
+  its AES-256 key (`"clave"`) and the next secret (`"siguiente"`).
+- **Records**: AES-256-GCM, nonce = 4 zero bytes ‖ 64-bit counter, never
+  repeated; associated data = the length. Content: type (1 byte) and data.
+  Types: `ABRE` (1), `RESPUESTA` (2), `DATOS` (3), `ERROR` (4), `TAMAÑO`
+  (5), `FIN` (6), `NUEVA_CLAVE` (7).
+- **New key**: every 1 GiB, 2²⁰ records or 1 h, the sender sends
+  `NUEVA_CLAVE` and moves to the next secret; the counter goes back to 0.
+- **Version**: if B does not speak A's version it answers `"ESH?"` and its
+  own, and closes; A says which one each speaks.
+
+A failure in the handshake closes the connection without telling the other
+side why; the record does say it. After the handshake, inside the encrypted
+channel, A asks with `ABRE` for a terminal or a command and B answers
+`RESPUESTA`: 0 if it may come in, or why not (1 not known, 2 without "may
+come in", 3 sessions full, 4 could not open). Only one who has proven who
+it is gets to learn that.
+
+## Record
+
+`/var/log/eshell.log`, one tab-separated line per event, with time, event
+(`entra`, `sale`, `rechazada`, `cortada`), name, fingerprint, IP and the
+reason or the duration. `lunarmon` shows it in the ACCESS tab with the open
+sessions (`/run/eclipse/eshell`).

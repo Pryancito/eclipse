@@ -618,7 +618,28 @@ machines that are not Eclipse. `xtask/src/linux/ssh.rs` sets it up:
   5353 and TCP 5380, and `/etc/hunter/firewall` lets them listen.
 
 OpenSSH cannot meet CNSA 2.0 (it has no ML-KEM-1024 and no ML-DSA): between
-Eclipse machines the channel will be eshell.
+Eclipse machines the channel is eshell.
+
+## eshell (between Eclipse machines, CNSA 2.0)
+
+`eshell taller-rtx` opens a terminal on another Eclipse machine on the
+network; `eshell taller-rtx -- df -h /` runs a command and returns its
+output and exit code. All of it is CNSA 2.0: ML-KEM-1024 (three
+encapsulations, one ephemeral), ML-DSA-87 signatures over the transcript,
+HKDF-SHA-384 and AES-256-GCM with a new key every 1 GiB or 1 h. Protocol and
+threat model: [eshell.en.md](eshell.en.md).
+
+- **Who comes in**: only a **known** machine marked **ENTERS** in the
+  panel, Identity › Nearby machines (`E` or a click on the cell). Taking
+  the mark off cuts its open sessions at once.
+- **Where it goes**: the client only calls known machines the beacon has
+  proven, and goes on only if the other one is the fingerprint asked for.
+- **Server off by default**: `eshell.service.off`; the panel's Services
+  page turns it on. It listens on TCP 5381 (`/etc/hunter/ports` expects it).
+- **Limits**: 10 s for the handshake, 8 sessions, 2 per machine, 30 min
+  without traffic.
+- **Record**: `/var/log/eshell.log`; `lunarmon` shows it in the ACCESS tab
+  with the open sessions.
 
 ## The panel and system stability
 
