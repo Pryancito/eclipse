@@ -529,45 +529,54 @@ línea del fichero, y el resto del fichero, comentarios incluidos, se queda
 como estaba. Formato en `tools/lunarbar/src/aperturas.rs`.
 
 La página «Identidad» (bloque `tipo = identidad`) es la de la propia
-máquina. La primera vez que se abre crea una clave Ed25519 y guarda su
-semilla en `/etc/eclipse/identidad` (modo 0600, escrita en un fichero nuevo
-que luego se renombra), junto con la MAC de la primera tarjeta de red; todo
-lo demás se calcula de la clave pública. Si la MAC ya no es la de esta
-máquina (un disco clonado), la página lo avisa: dos máquinas con la misma
-clave no se distinguen, y REGENERAR lo arregla. El código es `ECLIPSE1:`, la
-clave y dos bytes de comprobación (los dos primeros de su SHA-256) en base32:
-64 caracteres, que dan un QR versión 4 (33×33) con corrección M, dibujado con
-la misma celda y hueco que los botones de las ventanas y con los cuatro
-módulos de margen que pide la norma. Una letra mal copiada no da otra clave:
-la comprobación falla y el código se rechaza. La huella son los diez primeros
-bytes del SHA-256 de la clave (`XXXX-XXXX-XXXX-XXXX-XXXX`, 80 bits, que no
-se pueden fabricar a medida; hay que comprobarla entera) y la firma, 32
-barras, una por byte de ese SHA-256, de `4 + 4·round(b/255·7)` px.
-REGENERAR, pulsado dos veces, hace una clave nueva; las máquinas que
-conocían la anterior dejarán de reconocerla. Formato en
-`tools/lunarbar/src/identidad.rs`.
+máquina. La primera vez que se abre crea una clave ML-DSA-87 (FIPS 204, la
+firma que pide CNSA 2.0) y guarda su semilla de 32 bytes en
+`~/.e-keys/ml-dsa-87` (modo 0600, carpeta 0700, escrita en un fichero nuevo
+que luego se renombra), junto con la MAC de la primera tarjeta de red; al
+lado deja la clave pública en `ml-dsa-87.pub`. Todo lo demás se calcula del
+SHA-384 de la clave pública (2592 bytes), que es lo que identifica a la
+máquina: el código `ECLIPSE2:` lleva ese SHA-384 y dos bytes de
+comprobación en base32 (89 caracteres, QR versión 4 de 33×33 con
+corrección M, dibujado con la misma celda y hueco que los botones de las
+ventanas y los cuatro módulos de margen que pide la norma); una letra mal
+copiada se rechaza. La huella son sus diez primeros bytes
+(`XXXX-XXXX-XXXX-XXXX-XXXX`, 80 bits) y la firma, 48 barras, una por byte,
+de `4 + 4·round(b/255·7)` px. EXPORTAR, pulsado dos veces, muestra la
+semilla como un código de 55 letras con comprobación; IMPORTAR deja
+escribirlo (Intro dos veces) y devuelve la misma identidad, por ejemplo
+después de reinstalar. REGENERAR, pulsado dos veces, hace una clave nueva;
+las máquinas que conocían la anterior dejarán de reconocerla. Si la MAC
+guardada no es la de esta máquina (un disco clonado), la página lo avisa.
+Formato en `tools/lunarbar/src/identidad.rs`.
 
 Las máquinas Eclipse se encuentran en la red local con el faro
-(`lunarpanel --faro`, servicio `faro.service`, `tools/lunarbar/src/faro.rs`),
-que habla mDNS en 224.0.0.251:5353 con el servicio `_eclipse._udp.local`. Una
-máquina visible se anuncia cada 30 s y cuando se lo preguntan, una vez por
-tarjeta, con un TXT que lleva su clave, su nombre, la dirección IPv4 de esa
-tarjeta y la hora, todo firmado con su propia clave; la despedida también va firmada. Quien escucha:
+(`lunarpanel --faro`, servicio `faro.service`, `tools/lunarbar/src/faro.rs`).
+Una clave ML-DSA-87 y su firma (4627 bytes) no caben en un paquete mDNS, así
+que encontrar y probar son dos pasos:
 
-- solo lee paquetes de una dirección de sus propias redes, y como mucho
-  5 por segundo de cada una;
-- comprueba como mucho 4 firmas por paquete y recuerda 64 máquinas;
-- acepta un anuncio si la firma vale, la dirección firmada es de la que
-  llegó, la hora está a menos de un día de la suya y es más nueva que la
-  última de esa clave (un paquete repetido no sirve);
-- quita la máquina al oír su despedida (TTL 0) o a los 120 s sin oírla.
+1. Una máquina visible se anuncia por mDNS en 224.0.0.251:5353
+   (`_eclipse._udp.local`) cada 30 s y cuando se lo preguntan, con su
+   SHA-384, su nombre y el puerto TCP del reto (5380). El anuncio no va
+   firmado: solo dice a quién preguntar.
+2. Quien lo oye abre una conexión TCP a esa dirección y manda un reto de
+   32 bytes al azar; la máquina responde con su nombre, su clave pública
+   (si quien pregunta no la tiene ya) y la firma ML-DSA-87 del reto, el
+   nombre y las direcciones de las dos. Solo se acepta si el SHA-384 de la
+   clave es el anunciado y la firma vale. Como cada reto es nuevo, una
+   respuesta copiada no sirve, sin depender del reloj.
 
-Lo oído va a `/run/eclipse/faro`. «Visible en la red» (`visible = si` en
-`/etc/eclipse/faro`) empieza apagado y se queda en la red donde se encendió
-(`red = 192.168.1.0/24`), y sin red no se enciende: en otra red, la máquina escucha pero no se anuncia.
-Al apagarlo o cambiar de red se despide. En «Máquinas cerca», Intro marca una
-máquina como conocida (`/etc/eclipse/conocidas`); otra clave con el nombre de
-una conocida sale marcada como impostora. Solo IPv4 por ahora.
+Cada 60 s se vuelve a retar a quien se sigue oyendo; una despedida (TTL 0)
+solo hace retar en el acto, y quien no responde sale de la lista, como quien
+no se prueba en 150 s. Límites: solo paquetes de las redes de esta máquina,
+5 por segundo y dirección, 4 anuncios por paquete, un reto a la vez por
+dirección y 8 en total, 2 s por reto, 64 máquinas; una máquina visible
+responde como mucho 4 retos por dirección cada 10 s y solo dentro de su red.
+Lo probado va a `/run/eclipse/faro`. «Visible en la red» (`visible = si` en
+`/etc/eclipse/faro`) empieza apagado, se queda en la red donde se encendió
+(`red = 192.168.1.0/24`) y sin red no se enciende. En «Máquinas cerca»,
+Intro marca una máquina como conocida (`/etc/eclipse/conocidas`); otra
+clave con el nombre de una conocida sale como impostora. Solo IPv4 por
+ahora.
 
 Un cambio queda en dorado hasta `Intro` o APLICAR; `Esc` o DESHACER lo
 quita. Escribir busca entre todas las claves, en los dos idiomas.

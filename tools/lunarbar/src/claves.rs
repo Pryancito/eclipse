@@ -132,7 +132,8 @@ pub enum Tipo {
     /// `fichero` is `/etc/eclipse/openers`, `valores` the programs offered.
     Aperturas,
     /// The page of the machine's identity ([`crate::identidad`]): its QR,
-    /// key, fingerprint and signature. `fichero` is where the seed lives.
+    /// key, fingerprint and signature. `fichero`, when given, is where the seed
+    /// lives instead of `~/.e-keys/ml-dsa-87`.
     Identidad,
 }
 
@@ -422,7 +423,7 @@ fn clave(b: &Bloque) -> Result<Clave, String> {
         Some(f) => return Err(format!("formato desconocido «{f}»")),
     };
     let sin_clave = matches!(tipo, Tipo::Servicios | Tipo::Aperturas | Tipo::Identidad);
-    if !matches!(tipo, Tipo::Abrir) && (fichero.is_none() || (key.is_none() && !palabra && !sin_clave)) {
+    if !matches!(tipo, Tipo::Abrir | Tipo::Identidad) && (fichero.is_none() || (key.is_none() && !palabra && !sin_clave)) {
         return Err("falta «fichero» o «clave»".into());
     }
     let montar = b.get("montar").map(PathBuf::from);

@@ -1,7 +1,8 @@
-# Eclipse OS: la identidad de la máquina. Una clave Ed25519 hecha una vez;
-# la página dibuja su QR, su huella y su firma, todo calculado de la clave
-# pública (tools/lunarbar/src/identidad.rs). La semilla no sale del fichero.
-# Formato: tools/lunarbar/src/claves.rs.
+# Eclipse OS: la identidad de la máquina. Una clave ML-DSA-87 (FIPS 204)
+# hecha una vez en ~/.e-keys; la página dibuja su QR, su huella y su firma,
+# todo calculado del SHA-384 de la clave pública
+# (tools/lunarbar/src/identidad.rs). La semilla no sale del fichero salvo
+# con EXPORTAR. Formato: tools/lunarbar/src/claves.rs.
 
 [grupo:identidad]
 es = Identidad
@@ -10,8 +11,7 @@ en = Identity
 [identidad]
 grupo   = identidad
 tipo    = identidad
-fichero = /etc/eclipse/identidad
 es      = Identidad de la máquina
 en      = Machine identity
-ayuda   = código ECLIPSE1:, QR, huella y firma de esta máquina
-ayuda.en = ECLIPSE1: code, QR, fingerprint and signature of this machine
+ayuda   = código ECLIPSE2:, QR, huella y firma ML-DSA-87 de esta máquina
+ayuda.en = ECLIPSE2: code, QR, fingerprint and ML-DSA-87 signature of this machine

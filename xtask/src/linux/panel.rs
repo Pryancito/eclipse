@@ -76,7 +76,8 @@ fn write_faro(localbin: &Path, svc_dir: &Path) {
         b"#!/bin/sh\n\
           # Eclipse OS: the beacon. Listens on 224.0.0.251:5353 for the other\n\
           # Eclipse machines (-> /run/eclipse/faro) and announces this one when\n\
-          # /etc/eclipse/faro says visible = si. See tools/lunarbar/src/faro.rs.\n\
+          # /etc/eclipse/faro says visible = si; each one proves its ML-DSA-87\n\
+          # key through a challenge on TCP 5380. See tools/lunarbar/src/faro.rs.\n\
           if command -v lunarpanel >/dev/null 2>&1; then\n\
           \x20 exec lunarpanel --faro\n\
           fi\n\

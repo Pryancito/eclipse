@@ -1129,26 +1129,59 @@ strings! {
     /// `sin aplicar · antes: tecno`: what a held change replaces.
     panel_was => { es: "antes:", en: "was:" },
     // The "Identidad" page (tools/lunarbar/src/identidad.rs).
-    panel_id_key => { es: "Clave pública", en: "Public key" },
+    panel_id_algo => { es: "Algoritmo", en: "Algorithm" },
+    panel_id_algo_help => {
+        es: "FIPS 204 · firmas de 4627 B",
+        en: "FIPS 204 · 4627 B signatures",
+    },
+    panel_id_where => { es: "Guardadas en", en: "Kept in" },
+    panel_id_where_help => {
+        es: "llévatelas con EXPORTAR",
+        en: "take them along with EXPORT",
+    },
     panel_id_fingerprint => { es: "Huella", en: "Fingerprint" },
-    panel_id_fp_help => { es: "compruébala entera en voz alta", en: "check all of it aloud" },
+    panel_id_fp_help => { es: "compárala", en: "compare it" },
     panel_id_signature => { es: "Firma", en: "Signature" },
-    panel_id_regen => { es: "Regenerar clave", en: "New key" },
+    panel_id_keys => { es: "Claves", en: "Keys" },
+    panel_id_export_caps => { es: "EXPORTAR", en: "EXPORT" },
+    panel_id_import_caps => { es: "IMPORTAR", en: "IMPORT" },
     panel_id_regen_caps => { es: "REGENERAR", en: "REGENERATE" },
-    panel_id_regen_help => {
-        es: "quien te conoce dejará de reconocerte",
-        en: "machines that know you will not recognise you",
+    panel_id_keys_help => {
+        es: "semilla de 32 B · código de 55 letras",
+        en: "32 B seed · 55-letter code",
     },
     panel_id_confirm => {
-        es: "pulsa REGENERAR otra vez para confirmar · Esc cancela",
-        en: "press REGENERATE again to confirm · Esc cancels",
+        es: "pulsa REGENERAR otra vez: quien te conoce dejará de reconocerte · Esc cancela",
+        en: "press REGENERATE again: machines that know you will not recognise you · Esc cancels",
     },
+    panel_id_export_confirm => {
+        es: "pulsa EXPORTAR otra vez: quien vea el código ES esta máquina · Esc cancela",
+        en: "press EXPORT again: whoever sees the code IS this machine · Esc cancels",
+    },
+    panel_id_export_shown => {
+        es: "apúntalo y guárdalo; Esc lo oculta",
+        en: "write it down and keep it; Esc hides it",
+    },
+    panel_id_import_type => {
+        es: "escribe el código de 55 letras e Intro · Esc cancela",
+        en: "type the 55-letter code and Enter · Esc cancels",
+    },
+    panel_id_import_bad => {
+        es: "el código no es válido: revisa las letras",
+        en: "the code is not valid: check the letters",
+    },
+    panel_id_import_confirm => {
+        es: "Intro otra vez: tu clave actual se sustituye · Esc cancela",
+        en: "Enter again: your current key is replaced · Esc cancels",
+    },
+    /// `identidad importada · huella AFD7-7756-…`.
+    panel_id_imported => { es: "identidad importada · huella {}", en: "identity imported · fingerprint {}" },
     /// `clave nueva · huella AFD7-7756`.
     panel_id_done => { es: "clave nueva · huella {}", en: "new key · fingerprint {}" },
     panel_id_visible => { es: "Visible en la red", en: "Visible on the network" },
     panel_id_visible_help => {
-        es: "se anuncia por mDNS, firmado; el QR no lleva dirección",
-        en: "announced over mDNS, signed; the QR carries no address",
+        es: "se anuncia por mDNS y lo prueba con su firma; el QR no lleva dirección",
+        en: "announced over mDNS and proven with its signature; the QR carries no address",
     },
     panel_id_now_visible => { es: "esta máquina se anuncia en la red local", en: "this machine announces itself on the local network" },
     panel_id_now_hidden => { es: "esta máquina ya no se anuncia", en: "this machine no longer announces itself" },
