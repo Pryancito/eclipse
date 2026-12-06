@@ -43,6 +43,7 @@ use lunarbar::keys::{
 };
 use lunarbar::proc::{self as lproc, map_shm_pool};
 use lunarbar::servers::{self, Gives, Said, Server};
+use lunarbar::eshell::sesion::{self, Suceso};
 use lunarbar::sysinfo;
 use lunarbar::sysmon::{self, Mem, ProcStat, Svc, Verb};
 use wayland_client::{
@@ -94,17 +95,20 @@ enum Tab {
     Servers,
     /// The kernel heap, from `/proc/kheap`.
     Heap,
+    /// Who came in by eshell: the sessions open now and the record.
+    Accesos,
 }
 
 impl Tab {
-    const ALL: [Tab; 4] = [Tab::Procs, Tab::Svcs, Tab::Servers, Tab::Heap];
+    const ALL: [Tab; 5] = [Tab::Procs, Tab::Svcs, Tab::Servers, Tab::Heap, Tab::Accesos];
 
     fn next(self) -> Tab {
         match self {
             Tab::Procs => Tab::Svcs,
             Tab::Svcs => Tab::Servers,
             Tab::Servers => Tab::Heap,
-            Tab::Heap => Tab::Procs,
+            Tab::Heap => Tab::Accesos,
+            Tab::Accesos => Tab::Procs,
         }
     }
 }
@@ -183,6 +187,9 @@ struct Mon {
     /// `(used, total)` of the kernel heap at each sample, oldest first.
     kheap_hist: std::collections::VecDeque<(u64, u64)>,
     log: Vec<String>,
+    /// eshell: the sessions open now, and the record's last lines.
+    abiertas: Vec<Suceso>,
+    accesos: Vec<Suceso>,
     sort: Sort,
     filter: String,
     /// The process selected, by PID, so a refresh does not move it.
@@ -208,6 +215,8 @@ impl Mon {
             kheap: sysmon::Kheap::default(),
             kheap_hist: std::collections::VecDeque::new(),
             log: Vec::new(),
+            abiertas: Vec::new(),
+            accesos: Vec::new(),
             sort: Sort::Cpu,
             filter: String::new(),
             sel_pid: None,
@@ -311,7 +320,7 @@ impl Mon {
                     self.reload_log();
                 }
             }
-            Tab::Heap => {}
+            Tab::Heap | Tab::Accesos => {}
         }
     }
 
@@ -513,6 +522,7 @@ impl Mon {
         );
         self.fold_servers(&servers::read_dir(Path::new(servers::DIR)), &servers::Kernel::read());
         self.fold_kheap(sysmon::parse_kheap(&read("/proc/kheap")));
+        self.read_accesos(Path::new(sesion::REGISTRO), Path::new(sesion::SESIONES));
         self.m.root_pct = sysinfo::disk_root_percent();
         self.m.uptime = read("/proc/uptime")
             .split_whitespace()
@@ -535,6 +545,25 @@ impl Mon {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         self.reload_log();
+    }
+}
+
+/// Lines of the eshell record read back.
+const ACCESOS_LINES: usize = 200;
+
+impl Mon {
+    /// The eshell record's last lines, and one file per open session.
+    fn read_accesos(&mut self, registro: &Path, sesiones: &Path) {
+        self.accesos = sesion::lee_registro(&sysmon::log_tail(registro, ACCESOS_LINES).join("\n"));
+        let mut abiertas: Vec<Suceso> = std::fs::read_dir(sesiones)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+            .flat_map(|t| sesion::lee_registro(&t))
+            .collect();
+        abiertas.sort_by_key(|s| s.cuando);
+        self.abiertas = abiertas;
     }
 }
 
@@ -602,7 +631,7 @@ fn hit(r: Rect, x: i32, y: i32) -> bool {
     x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3
 }
 
-fn tabs(w: i32) -> [Rect; 4] {
+fn tabs(w: i32) -> [Rect; 5] {
     let _ = w;
     let x = PAD + 96;
     let y = (HEAD_H - TAB_H) / 2;
@@ -689,7 +718,13 @@ fn draw(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
     // Head.
     let hy = (HEAD_H - GLYPH_H) / 2;
     cv.text_bold("MONITOR", PAD, hy, ink().cyan);
-    let labels = [m.lang.s(Key::mon_processes), m.lang.s(Key::mon_services), m.lang.s(Key::mon_servers), m.lang.s(Key::mon_heap)];
+    let labels = [
+        m.lang.s(Key::mon_processes),
+        m.lang.s(Key::mon_services),
+        m.lang.s(Key::mon_servers),
+        m.lang.s(Key::mon_heap),
+        m.lang.s(Key::mon_access),
+    ];
     for ((r, label), tab) in tabs(w).iter().zip(labels).zip(Tab::ALL) {
         let on = tab == m.tab;
         glass::cell(cv, r.0, r.1, r.2, r.3, if on { ink().cyan } else { ink().well }, if on { 0.16 } else { 1.0 });
@@ -737,8 +772,20 @@ fn draw(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
             sysmon::fmt_kib(m.kheap.used, m.lang),
             sysmon::fmt_kib(m.kheap.total, m.lang)
         ),
+        Tab::Accesos => {
+            let hoy = |q: &str| m.accesos.iter().filter(|s| s.que == q && m.now_wall.saturating_sub(s.cuando) < 86_400).count();
+            format!(
+                "{} {} · {} {} · {} {}",
+                m.abiertas.len(),
+                m.lang.s(Key::mon_access_open_2),
+                hoy("entra"),
+                m.lang.s(Key::mon_access_in_today),
+                hoy("rechazada"),
+                m.lang.s(Key::mon_access_refused_today)
+            )
+        }
     };
-    let room = w - (tabs(w)[3].0 + TAB_W) - 2 * PAD;
+    let room = w - (tabs(w)[4].0 + TAB_W) - 2 * PAD;
     let summary = fit(&summary, room);
     text_right(cv, &summary, w - PAD, hy, ink().muted);
     cv.hline(0, HEAD_H - 1, w, ink().hairline, 1.0);
@@ -748,6 +795,60 @@ fn draw(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
         Tab::Svcs => draw_svcs(cv, w, h, m),
         Tab::Servers => draw_servers(cv, w, h, m),
         Tab::Heap => draw_heap(cv, w, h, m),
+        Tab::Accesos => draw_accesos(cv, w, h, m),
+    }
+}
+
+/// The ACCESOS tab: the eshell sessions open now, then the record, the
+/// newest first. Who came in, who was refused and why, who was cut.
+fn draw_accesos(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
+    let l = m.lang;
+    let line = GLYPH_H + 8;
+    let c_name = PAD + 10 * GLYPH_W;
+    let c_code = c_name + 18 * GLYPH_W;
+    let c_ip = c_code + 12 * GLYPH_W;
+    let c_rest = c_ip + 18 * GLYPH_W;
+    let ago = |t: u64| l.s(Key::mon_death_ago).replace("{}", &sysmon::fmt_secs(m.now_wall.saturating_sub(t)));
+    let row = |cv: &mut Canvas, y: i32, first: &str, s: &Suceso, col: Rgb, rest: &str| {
+        cv.text(&fit(first, c_name - PAD - GLYPH_W), PAD, y, col);
+        cv.text(&fit(&s.nombre, c_code - c_name - GLYPH_W), c_name, y, ink().text);
+        cv.text(&fit(&s.codigo, c_ip - c_code - GLYPH_W), c_code, y, ink().gold);
+        cv.text(&fit(&s.ip, c_rest - c_ip - GLYPH_W), c_ip, y, ink().dim);
+        cv.text(&fit(rest, w - PAD - c_rest), c_rest, y, ink().muted);
+    };
+    let mut y = HEAD_H + PAD;
+    plate_head(cv, PAD, y, w - 2 * PAD, l.s(Key::mon_access_open), &format!("{:02}", m.abiertas.len()));
+    y += line;
+    if m.abiertas.is_empty() {
+        cv.text(&fit(l.s(Key::mon_access_none_open), w - 2 * PAD), PAD, y, ink().dim);
+        y += line;
+    }
+    for s in m.abiertas.iter().take(sesion::MAX_SESIONES) {
+        let since = format!("{} · {}", s.resto, ago(s.cuando));
+        row(cv, y, l.s(Key::mon_access_open_word), s, ink().ok, &since);
+        y += line;
+    }
+    y += PAD / 2;
+    cv.hline(0, y, w, ink().hairline, 1.0);
+    y += PAD;
+    plate_head(cv, PAD, y, w - 2 * PAD, l.s(Key::mon_access_record), sesion::REGISTRO);
+    y += line;
+    if m.accesos.is_empty() {
+        cv.text(&fit(l.s(Key::mon_access_none), w - 2 * PAD), PAD, y, ink().dim);
+        return;
+    }
+    let rows = ((h - y - PAD) / line).max(0) as usize;
+    for s in m.accesos.iter().rev().take(rows) {
+        let (word, col) = match s.que.as_str() {
+            "entra" => (l.s(Key::mon_access_in), ink().ok),
+            "sale" => (l.s(Key::mon_access_out), ink().muted),
+            "rechazada" => (l.s(Key::mon_access_refused), ink().warn),
+            "cortada" => (l.s(Key::mon_access_cut), ink().gold),
+            q => (q, ink().muted),
+        };
+        let rest = if s.resto.is_empty() { ago(s.cuando) } else { format!("{} · {}", s.resto, ago(s.cuando)) };
+        row(cv, y, word, s, col, &rest);
+        y += line;
     }
 }
 
@@ -1408,7 +1509,7 @@ impl Mon {
                     }
                 }
             }
-            Tab::Heap => {}
+            Tab::Heap | Tab::Accesos => {}
             Tab::Servers => {
                 for (r, v) in b.iter().zip([Verb::Start, Verb::Restart, Verb::Stop]) {
                     if hit(*r, x, y) {
@@ -1601,7 +1702,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 match st.mon.tab {
                     Tab::Procs => st.mon.scroll(if value > 0.0 { 3 } else { -3 }, n),
                     Tab::Svcs | Tab::Servers => st.mon.move_sel(if value > 0.0 { 1 } else { -1 }, n),
-                    Tab::Heap => {}
+                    Tab::Heap | Tab::Accesos => {}
                 }
                 st.render();
             }
@@ -1699,6 +1800,24 @@ fn sample_mon(lang: Lang) -> Mon {
         "ntpd: reply from 162.159.200.123: offset:+0.0029".into(),
         "ntpd: adjusting clock by 0.003s".into(),
     ];
+    // eshell: one session open, and a morning's record.
+    let t = m.now_wall;
+    let ip = "192.168.1.23".parse().unwrap();
+    let h = |s: u8| lunarbar::identidad::Identidad::de_semilla(&[s; 32]).huella();
+    let (rtx, lab, x) = (h(0x31), h(0x42), h(0x77));
+    m.abiertas = sesion::lee_registro(&sesion::linea_registro(t - 134, "abierta", "taller-rtx", Some(&rtx), ip, "terminal"));
+    m.accesos = sesion::lee_registro(
+        &[
+            sesion::linea_registro(t - 5400, "entra", "taller-rtx", Some(&rtx), ip, "orden: df -h /"),
+            sesion::linea_registro(t - 5399, "sale", "taller-rtx", Some(&rtx), ip, "1 s"),
+            sesion::linea_registro(t - 3000, "rechazada", "-", None, "192.168.1.77".parse().unwrap(), "saludo: no es la máquina que se buscaba"),
+            sesion::linea_registro(t - 2400, "rechazada", "visita", Some(&x), "192.168.1.77".parse().unwrap(), "no conocida"),
+            sesion::linea_registro(t - 1900, "entra", "portatil-lab", Some(&lab), "192.168.1.41".parse().unwrap(), "terminal"),
+            sesion::linea_registro(t - 700, "cortada", "portatil-lab", Some(&lab), "192.168.1.41".parse().unwrap(), "sin «puede entrar» · 20 min"),
+            sesion::linea_registro(t - 134, "entra", "taller-rtx", Some(&rtx), ip, "terminal"),
+        ]
+        .concat(),
+    );
     // The heap as a desktop that grew once and gave most of it back.
     for k in 0..30u64 {
         m.fold_kheap(sysmon::parse_kheap(&format!(
@@ -1731,6 +1850,7 @@ fn dump(spec: &str) -> ! {
     match parts.next() {
         Some("servicios") => m.tab = Tab::Svcs,
         Some("heap") => m.tab = Tab::Heap,
+        Some("accesos") => m.tab = Tab::Accesos,
         Some("servidores") => {
             m.tab = Tab::Servers;
             m.sel_srv = m.servers.iter().position(|s| s.service == "unet").unwrap_or(0);
@@ -1759,9 +1879,9 @@ fn main() {
     match args.next().as_deref() {
         None => {}
         Some("--dump") => dump(&args.next().unwrap_or_else(|| "lunarmon.raw".into())),
-        Some("--servicios" | "--servidores" | "--heap") => {}
+        Some("--servicios" | "--servidores" | "--heap" | "--accesos") => {}
         Some(_) => {
-            eprintln!("usage: lunarmon [--servicios | --servidores | --heap | --dump PATH:WxH[:servicios|:servidores|:heap]]");
+            eprintln!("usage: lunarmon [--servicios | --servidores | --heap | --accesos | --dump PATH:WxH[:servicios|:servidores|:heap|:accesos]]");
             std::process::exit(2);
         }
     }
@@ -1771,6 +1891,7 @@ fn main() {
         Some("--servicios") => mon.tab = Tab::Svcs,
         Some("--servidores") => mon.tab = Tab::Servers,
         Some("--heap") => mon.tab = Tab::Heap,
+        Some("--accesos") => mon.tab = Tab::Accesos,
         _ => {}
     }
     let mut prev = Prev::default();
@@ -2018,6 +2139,8 @@ mod tests {
         assert_eq!(asked, vec![Pending::Service("unet".into(), Verb::Restart)]);
         m.key(KEY_TAB_WL, false, 10, &mut nothing);
         assert_eq!(m.tab, Tab::Heap);
+        m.key(KEY_TAB_WL, false, 10, &mut nothing);
+        assert_eq!(m.tab, Tab::Accesos);
         m.key(KEY_TAB_WL, false, 10, &mut nothing);
         assert_eq!(m.tab, Tab::Procs);
     }

@@ -21,6 +21,7 @@ fn panel() -> Panel {
         conf: dir.join("faro"),
         cerca: dir.join("cerca"),
         conocidas: dir.join("conocidas"),
+        entran: dir.join("entran"),
     };
     p
 }
@@ -291,8 +292,28 @@ fn the_identity_page_fits_its_qr_and_column_in_the_body() {
     assert_eq!(p.ident.visible, hay_red);
     p.alterna_conocida(0);
     assert_eq!(p.ident.conocidas, vec![(vistos[0].huella, "taller".to_string())]);
+    // "Puede entrar" only for a known machine; forgetting it takes it off.
+    p.alterna_entra(0);
+    assert_eq!(p.ident.entran, vec![vistos[0].huella]);
+    p.alterna_entra(0);
+    assert!(p.ident.entran.is_empty());
+    p.alterna_entra(0);
     p.alterna_conocida(0);
     assert!(p.ident.conocidas.is_empty());
+    assert!(p.ident.entran.is_empty(), "forgotten as known, it does not come in");
+    p.alterna_entra(0);
+    assert!(p.ident.entran.is_empty(), "an unknown machine is not let in");
+    // A revoked machine is not let in, but a mark it has can be taken off.
+    p.alterna_conocida(0);
+    p.ident.cerca[0].revocada = true;
+    p.alterna_entra(0);
+    assert!(p.ident.entran.is_empty(), "a revoked machine is not let in");
+    p.ident.cerca[0].revocada = false;
+    p.alterna_entra(0);
+    p.ident.cerca[0].revocada = true;
+    p.alterna_entra(0);
+    assert!(p.ident.entran.is_empty(), "its mark comes off");
+    p.alterna_conocida(0);
     // A second visit reads the same keys back.
     let antes = p.ident.llavero.clone();
     p.ident.llavero = None;

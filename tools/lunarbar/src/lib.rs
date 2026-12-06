@@ -31,6 +31,7 @@ pub mod calc;
 pub mod claves;
 pub mod aperturas;
 pub mod dispositivos;
+pub mod eshell;
 pub mod servicios;
 pub mod draw;
 pub mod faro;

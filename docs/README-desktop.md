@@ -629,7 +629,30 @@ máquinas que no son Eclipse. `xtask/src/linux/ssh.rs` lo deja preparado:
   y TCP 5380, y `/etc/hunter/firewall` los deja escuchar.
 
 OpenSSH no puede cumplir CNSA 2.0 (no tiene ML-KEM-1024 ni ML-DSA): entre
-máquinas Eclipse el canal será eshell.
+máquinas Eclipse el canal es eshell.
+
+## eshell (entre máquinas Eclipse, CNSA 2.0)
+
+`eshell taller-rtx` abre una terminal en otra máquina Eclipse de la red;
+`eshell taller-rtx -- df -h /` ejecuta una orden y devuelve su salida y su
+código. Todo es CNSA 2.0: ML-KEM-1024 (tres encapsulados, uno efímero),
+firmas ML-DSA-87 sobre la transcripción, HKDF-SHA-384 y AES-256-GCM con
+clave nueva cada 1 GiB o 1 h. Protocolo y modelo de amenazas:
+[eshell.md](eshell.md).
+
+- **Quién entra**: solo una máquina **conocida** y marcada **ENTRA** en el
+  panel, página Identidad › Máquinas cerca (`E` o clic en la casilla).
+  Quitar la marca corta al momento sus sesiones abiertas.
+- **A dónde se va**: el cliente solo llama a máquinas conocidas que el faro
+  ha probado, y sigue solo si la otra es la huella que se pidió.
+- **Servidor apagado por defecto**: `eshell.service.off`; se enciende en el
+  panel, página Servicios. Escucha en TCP 5381 (`/etc/hunter/ports` lo
+  espera).
+- **Límites**: 10 s para el saludo, 2 saludos a la vez por dirección, 8
+  sesiones, 2 por máquina, 30 min sin tráfico. `~.` tras Intro corta la
+  sesión desde aquí.
+- **Registro**: `/var/log/eshell.log`; `lunarmon` lo enseña en la pestaña
+  ACCESOS (`lunarmon --accesos`) con las sesiones abiertas.
 
 ## El panel y la estabilidad del sistema
 

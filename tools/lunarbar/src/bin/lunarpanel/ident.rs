@@ -58,6 +58,8 @@ pub(super) struct Rutas {
     pub conf: PathBuf,
     pub cerca: PathBuf,
     pub conocidas: PathBuf,
+    /// The known machines that may come in by eshell.
+    pub entran: PathBuf,
 }
 
 impl Default for Rutas {
@@ -66,6 +68,7 @@ impl Default for Rutas {
             conf: faro::CONF.into(),
             cerca: faro::CERCA.into(),
             conocidas: faro::CONOCIDAS.into(),
+            entran: lunarbar::eshell::sesion::ENTRAN.into(),
         }
     }
 }
@@ -135,6 +138,8 @@ pub(super) struct Ident {
     /// The machines the beacon proved, and which of them are known.
     pub cerca: Vec<Visto>,
     pub conocidas: Vec<(Huella, String)>,
+    /// The known machines marked "puede entrar" (eshell).
+    pub entran: Vec<Huella>,
     /// 0 the switch, 1..=5 the buttons ([`PIDES`]), [`PRIMERA`].. the
     /// nearby machines.
     pub foco: usize,
@@ -153,6 +158,10 @@ impl Ident {
         self.conocidas.iter().any(|(h, _)| *h == v.huella)
     }
 
+    fn entra(&self, v: &Visto) -> bool {
+        self.conocida(v) && self.entran.contains(&v.huella)
+    }
+
     fn ahora(&self) -> u64 {
         self.hoy.unwrap_or_else(faro::ahora)
     }
@@ -164,6 +173,7 @@ impl Ident {
         self.red = c.red;
         self.cerca = faro::cerca(&self.rutas.cerca, faro::ahora());
         self.conocidas = faro::conocidas(&self.rutas.conocidas);
+        self.entran = lunarbar::eshell::sesion::entran(&self.rutas.entran);
         self.foco = self.foco.min(self.cerca.len() + PRIMERA - 1);
     }
 
@@ -533,9 +543,48 @@ impl Panel {
                 };
                 self.di(self.lang.s(key).replace("{}", &v.nombre), Tono::Bien);
                 self.ident.conocidas = faro::conocidas(&self.ident.rutas.conocidas);
+                // Forgotten as known, it may not come in either: a mark left
+                // behind would let it in again the day it is known again.
+                if !es && self.ident.entran.contains(&v.huella) {
+                    if let Err(e) = lunarbar::eshell::sesion::alterna_entra(&self.ident.rutas.entran, &v.huella, &v.nombre) {
+                        let t = format!("{}: {e}", self.ident.rutas.entran.display());
+                        self.di(t, Tono::Mal);
+                    }
+                    self.ident.entran = lunarbar::eshell::sesion::entran(&self.ident.rutas.entran);
+                }
             }
             Err(e) => {
                 let t = format!("{}: {e}", self.ident.rutas.conocidas.display());
+                self.di(t, Tono::Mal);
+            }
+        }
+    }
+
+    /// Lets the known nearby machine `k` come in by eshell, or takes the
+    /// mark off: an open session of it is cut at once (the server watches
+    /// the list).
+    pub(super) fn alterna_entra(&mut self, k: usize) {
+        let Some(v) = self.ident.cerca.get(k).cloned() else { return };
+        // Taking the mark off is always allowed; putting it on, only on a
+        // known machine whose key holds.
+        if !self.ident.entran.contains(&v.huella) {
+            if !self.ident.conocida(&v) {
+                self.di(self.lang.s(Key::panel_id_enter_known_first).replace("{}", &v.nombre), Tono::Mal);
+                return;
+            }
+            if v.revocada {
+                self.di(self.lang.s(Key::panel_id_enter_revoked).replace("{}", &v.nombre), Tono::Mal);
+                return;
+            }
+        }
+        match lunarbar::eshell::sesion::alterna_entra(&self.ident.rutas.entran, &v.huella, &v.nombre) {
+            Ok(es) => {
+                let key = if es { Key::panel_id_enter_on } else { Key::panel_id_enter_off };
+                self.di(self.lang.s(key).replace("{}", &v.nombre), Tono::Bien);
+                self.ident.entran = lunarbar::eshell::sesion::entran(&self.ident.rutas.entran);
+            }
+            Err(e) => {
+                let t = format!("{}: {e}", self.ident.rutas.entran.display());
                 self.di(t, Tono::Mal);
             }
         }
@@ -836,8 +885,21 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel) {
         } else {
             (format!("{} · {serie}", lang.s(Key::panel_id_new)), ink().gold)
         };
-        if c_estado < right {
-            cv.text(&fit(&w, right - c_estado), c_estado, y, c);
+        // A known machine's row ends in its ENTRA cell.
+        let fin = if con_celda(p, v) {
+            let r = celda_entra(*f, lang);
+            let on = p.ident.entra(v);
+            let col = if on { ink().ok } else { ink().muted };
+            glass::cell(cv, r.0, r.1, r.2, r.3, if on { col } else { ink().well }, if on { 0.14 } else { 1.0 });
+            glass::outline(cv, r.0, r.1, r.2, r.3, if on { col } else { ink().hairline });
+            let t = lang.s(Key::panel_id_enter_caps);
+            cv.text(t, r.0 + (r.2 - Canvas::text_width(t)) / 2, r.1 + (r.3 - GLYPH_H) / 2, col);
+            r.0 - PAD
+        } else {
+            right
+        };
+        if c_estado < fin {
+            cv.text(&fit(&w, fin - c_estado), c_estado, y, c);
         }
         if p.ident.foco == i + PRIMERA {
             foco(cv, (f.0, f.1 + 2, f.2, f.3 - 4));
@@ -859,6 +921,26 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel) {
     }
 }
 
+/// Whether a nearby machine's row has the ENTRA cell: a known one whose key
+/// holds, or one still marked (so the mark can be taken off).
+fn con_celda(p: &Panel, v: &Visto) -> bool {
+    p.ident.conocida(v) && (!v.revocada || p.ident.entran.contains(&v.huella))
+}
+
+/// The focus moved to where the machine `h` is now in the beacon's list,
+/// which may have changed since it was drawn.
+fn sigue(id: &mut Ident, h: Option<Huella>) {
+    if let Some(i) = h.and_then(|h| id.cerca.iter().position(|v| v.huella == h)) {
+        id.foco = i + PRIMERA;
+    }
+}
+
+/// The ENTRA cell at the right end of a nearby machine's row `f`.
+pub(super) fn celda_entra(f: Rect, lang: Lang) -> Rect {
+    let w = up4(Canvas::text_width(lang.s(Key::panel_id_enter_caps)) + 2 * PAD);
+    (f.0 + f.2 - w, f.1 + 2, w, f.3 - 4)
+}
+
 /// A section's title: bold on the left, a hairline, `der` on the right.
 #[allow(clippy::too_many_arguments)]
 fn titulo(cv: &mut Canvas, texto: &str, der: &str, x: i32, y: i32, right: i32, c: Rgb) {
@@ -877,7 +959,10 @@ impl State {
     /// every key is the page's. Everything else is the panel's. Any key
     /// reads the beacon's list again.
     pub(super) fn ident_key(&mut self, key: u32) -> bool {
+        // The machine in focus, by its key: the list may change under it.
+        let antes = self.panel.ident.foco.checked_sub(PRIMERA).and_then(|k| self.panel.ident.cerca.get(k)).map(|v| v.huella);
         self.panel.ident.refresca();
+        sigue(&mut self.panel.ident, antes);
         if self.panel.ident.tecleo.is_some() {
             return self.ident_tecleo(key);
         }
@@ -910,6 +995,9 @@ impl State {
             KEY_LEFT_WL if (2..=3).contains(&foco) => self.panel.ident.foco -= 1,
             KEY_RIGHT_WL if (1..=2).contains(&foco) => self.panel.ident.foco += 1,
             KEY_ENTER_WL | KEY_KPENTER_WL => self.panel.ident_accion(),
+            k if foco >= PRIMERA && key_char(k) == Some('e') && self.panel.busca.is_empty() => {
+                self.panel.alterna_entra(foco - PRIMERA)
+            }
             KEY_SPACE if self.panel.busca.is_empty() => self.panel.ident_accion(),
             KEY_ESC_WL if self.panel.ident.confirma.is_some() || self.panel.ident.copia.is_some() => {
                 self.panel.ident.suelta();
@@ -967,7 +1055,12 @@ impl State {
     }
 
     pub(super) fn ident_click(&mut self, x: i32, y: i32) -> bool {
+        // The rows as drawn, before the beacon's list is read again.
+        let dibujadas: Vec<Huella> = self.panel.ident.cerca.iter().map(|v| v.huella).collect();
+        let antes_top = self.panel.ident.top;
+        let foco_h = self.panel.ident.foco.checked_sub(PRIMERA).and_then(|k| dibujadas.get(k)).copied();
         self.panel.ident.refresca();
+        sigue(&mut self.panel.ident, foco_h);
         let Some(ll) = self.panel.ident.llaves() else {
             return false;
         };
@@ -985,9 +1078,18 @@ impl State {
             self.panel.ident.foco = b + 1;
             self.panel.ident_accion();
         } else if let Some(k) = il.filas.iter().position(|r| hit(*r, x, y)) {
-            let i = self.panel.ident.top + k;
+            // The machine that was drawn there, wherever it is now.
+            let Some(i) = dibujadas
+                .get(antes_top + k)
+                .and_then(|h| self.panel.ident.cerca.iter().position(|v| v.huella == *h))
+            else {
+                return true;
+            };
             self.panel.ident.suelta();
-            if antes == i + PRIMERA {
+            let en_celda = hit(celda_entra(il.filas[k], self.panel.lang), x, y);
+            if en_celda && self.panel.ident.cerca.get(i).is_some_and(|v| con_celda(&self.panel, v)) {
+                self.panel.alterna_entra(i);
+            } else if antes == i + PRIMERA {
                 self.panel.alterna_conocida(i);
             }
             self.panel.ident.foco = i + PRIMERA;
@@ -1032,4 +1134,5 @@ pub(super) fn muestra(p: &mut Panel) {
     .collect();
     p.ident.red = faro::Red::de_texto("192.168.1.0/24");
     p.ident.conocidas = vec![(p.ident.cerca[0].huella, "taller-rtx".into())];
+    p.ident.entran = vec![p.ident.cerca[0].huella];
 }
