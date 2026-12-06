@@ -588,6 +588,7 @@ pub(super) fn bootstrap(root: &Path, arch: &str) {
     }
     let _ = fs::remove_dir_all(&stage);
     fix_common_alternatives(root);
+    retire_applets_ubuntu_replaces(root);
     if report_bootstrap_gaps(root, &cache, &report) == 0 {
         println!("apt bootstrap: smoke OK — apt, dpkg y hello estan en la rootfs");
     }
@@ -975,12 +976,41 @@ pub(super) fn install_packages(root: &Path, arch: &str, packages: &[String]) {
         copy_one_bin(&stage, root, p);
     }
     fix_common_alternatives(root);
+    retire_applets_ubuntu_replaces(root);
     let _ = fs::remove_dir_all(&stage);
     println!(
         "apt install: merged {} package tree(s) into {}",
         packages.len(),
         root.display()
     );
+}
+
+/// Busybox applets that Ubuntu's real tool replaces once it is in the rootfs.
+///
+/// The guest's PATH has `/bin` (busybox's links) before `/usr/bin`, so a
+/// busybox applet hides the Ubuntu binary of the same name. For these that is
+/// a broken tool, not a smaller one: busybox `xz` only decompresses (`xz -ce`
+/// fails, and nvidia-rm-sys's build script needs it), and busybox `dpkg-deb`
+/// knows no zstd, so `dpkg-deb -x` of apt's `.deb` exits 0 and unpacks
+/// nothing. Both broke building Eclipse on Eclipse.
+pub(super) const APPLETS_UBUNTU_REPLACES: &[&str] = &[
+    "xz", "unxz", "xzcat", "lzma", "unlzma", "lzcat", "dpkg", "dpkg-deb",
+];
+
+/// Drop the `/bin` busybox link of every [`APPLETS_UBUNTU_REPLACES`] name
+/// whose Ubuntu binary is in `usr/bin`. Only a symlink to busybox goes: a
+/// real file in `/bin` was put there on purpose.
+pub(super) fn retire_applets_ubuntu_replaces(root: &Path) {
+    for name in APPLETS_UBUNTU_REPLACES {
+        let link = root.join("bin").join(name);
+        let is_busybox = fs::read_link(&link)
+            .map(|t| t.file_name().is_some_and(|f| f == "busybox"))
+            .unwrap_or(false);
+        let ubuntu = root.join("usr/bin").join(name);
+        if is_busybox && ubuntu.is_file() {
+            let _ = fs::remove_file(&link);
+        }
+    }
 }
 
 fn download_packages(cache: &Path, deb: &str, packages: &[&str]) -> bool {
@@ -2049,6 +2079,41 @@ mod tests {
     /// And the merge itself, measured rather than asserted from the list: a
     /// staging root shaped like the two `.deb`s (engine in `usr/games`, wads
     /// in `usr/share/games/doom`) has to land BOTH halves in the rootfs.
+    /// El `xz` y el `dpkg-deb` de Ubuntu ganan al applet de busybox: el de
+    /// busybox no comprime (`xz -ce`) ni entiende zstd (`dpkg-deb -x`), y con
+    /// `/bin` antes que `/usr/bin` en el PATH tapaba al bueno.
+    #[cfg(unix)]
+    #[test]
+    fn el_xz_y_el_dpkg_deb_de_ubuntu_tapan_al_applet() {
+        let root = tempfile_dir("apt-applet-shadow");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::create_dir_all(root.join("usr/bin")).unwrap();
+        fs::write(root.join("bin/busybox"), b"ELF").unwrap();
+        for name in ["xz", "dpkg-deb", "unxz", "ls"] {
+            std::os::unix::fs::symlink("busybox", root.join("bin").join(name)).unwrap();
+        }
+        fs::write(root.join("usr/bin/xz"), b"ELF").unwrap();
+        fs::write(root.join("usr/bin/dpkg-deb"), b"ELF").unwrap();
+        fs::write(root.join("usr/bin/ls"), b"ELF").unwrap();
+        // Un fichero real en /bin se queda aunque /usr/bin tenga otro.
+        fs::write(root.join("bin/dpkg"), b"ELF").unwrap();
+        fs::write(root.join("usr/bin/dpkg"), b"ELF").unwrap();
+
+        retire_applets_ubuntu_replaces(&root);
+
+        assert!(
+            !root.join("bin/xz").is_symlink(),
+            "xz de busybox sigue tapando"
+        );
+        assert!(!root.join("bin/dpkg-deb").is_symlink());
+        // Sin el binario de Ubuntu, el applet es lo unico que hay: se queda.
+        assert!(root.join("bin/unxz").is_symlink());
+        // Fuera de la lista, busybox sigue siendo el de /bin.
+        assert!(root.join("bin/ls").is_symlink());
+        assert!(root.join("bin/dpkg").is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// Un `dpkg-deb -x` que sale con 0 sin dejar nada cuenta como fallo: un
     /// arbol de directorios vacios no es una extraccion.
     #[test]

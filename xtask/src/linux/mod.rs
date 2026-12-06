@@ -1739,6 +1739,11 @@ impl LinuxRootfs {
                 let _ = std::os::unix::fs::symlink("busybox", &link);
             }
         }
+        // Not over the Ubuntu tools that replace a busybox applet: see
+        // `apt_rootfs::APPLETS_UBUNTU_REPLACES`.
+        if let Some(rootfs) = bin.parent() {
+            apt_rootfs::retire_applets_ubuntu_replaces(rootfs);
+        }
 
         // `/usr/bin/env`, which is NOT one of the applet links above because
         // those all live in /bin.
