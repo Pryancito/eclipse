@@ -16,7 +16,9 @@ fn base32_and_base64_are_rfc4648() {
         assert_eq!(base64(t.as_bytes()), e64);
         assert_eq!(de_base32(e32).unwrap(), t.as_bytes());
         assert_eq!(de_base32(&e32.to_lowercase()).unwrap(), t.as_bytes());
+        assert_eq!(de_base64(e64).unwrap(), t.as_bytes());
     }
+    assert!(de_base64("Zg=").is_none() && de_base64("Z=g=").is_none() && de_base64("Zm9*").is_none());
     assert!(de_base32("MZ1").is_none(), "1 is not base32");
     assert!(de_base32("MZ").is_none(), "leftover bits must be zero");
 }
@@ -128,7 +130,7 @@ fn carpeta_de_prueba(n: &str) -> PathBuf {
 #[test]
 fn the_seed_is_written_private_and_read_back() {
     let dir = carpeta_de_prueba("e-keys");
-    let path = dir.join(CARPETA).join(ALGORITMO);
+    let path = dir.join(CARPETA).join(RAIZ);
     assert_eq!(carga(&path).unwrap(), None);
     let a = carga_o_crea(&path).unwrap();
     assert_eq!(carga_o_crea(&path).unwrap(), a, "made once, then read");
@@ -136,14 +138,20 @@ fn the_seed_is_written_private_and_read_back() {
     assert_eq!(modo(&path), 0o600);
     assert_eq!(modo(path.parent().unwrap()), 0o700);
     // The public key beside it, as one line.
-    let publica = std::fs::read_to_string(path.with_extension("pub")).unwrap();
-    let mut w = publica.split_whitespace();
+    let linea = std::fs::read_to_string(fichero_pub(&path)).unwrap();
+    let mut w = linea.split_whitespace();
     assert_eq!(w.next(), Some(ALGORITMO));
     assert_eq!(w.next().unwrap(), base64(&a.publica[..]));
     assert!(!std::fs::read_dir(path.parent().unwrap())
         .unwrap()
         .flatten()
         .any(|e| e.file_name().to_string_lossy().contains("nueva")));
+    // Without the seed, the public key is read from the .pub.
+    let sem = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(publica(&path).unwrap(), Some(a.clone()));
+    assert_eq!(carga(&path).unwrap(), None);
+    std::fs::write(&path, sem).unwrap();
     let b = crea(&path).unwrap();
     assert_ne!(a, b, "regenerating makes another key");
     assert_eq!(carga(&path).unwrap(), Some(b.clone()));
@@ -180,6 +188,7 @@ fn a_key_made_on_another_card_says_so() {
 
 #[test]
 fn the_keys_live_in_the_home_folder() {
-    assert!(fichero().ends_with(".e-keys/ml-dsa-87"));
+    assert!(fichero().ends_with(".e-keys/raiz.ml-dsa-87"));
+    assert!(fichero_pub(&fichero()).ends_with(".e-keys/raiz.ml-dsa-87.pub"));
     assert_eq!(fichero().parent().unwrap(), carpeta());
 }

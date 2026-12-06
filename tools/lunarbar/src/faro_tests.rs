@@ -21,6 +21,18 @@ fn h(sem: u8) -> Huella {
     Identidad::de_semilla(&[sem; 32]).huella()
 }
 
+/// A machine whose root is the seed `sem`, with signing key `serie`
+/// vouched for from `desde`.
+fn yo_con(sem: u8, serie: u32, desde: u64, nombre: &str, redes: Vec<Red>) -> Yo {
+    let semilla = [sem.wrapping_add(serie as u8).wrapping_add(100); 32];
+    let aval = Aval::firmado(&[sem; 32], Uso::Firma, serie, desde, llaves::publica_firma(&semilla));
+    Yo { semilla, aval, raiz: Identidad::de_semilla(&[sem; 32]), nombre: nombre.into(), redes }
+}
+
+fn probado(yo: &Yo) -> Probado {
+    Probado { raiz: yo.raiz.clone(), aval: yo.aval.clone(), nombre: yo.nombre.clone() }
+}
+
 #[test]
 fn an_announcement_is_one_small_datagram_and_reads_back() {
     let a = anuncio(3, "taller-rtx");
@@ -90,40 +102,56 @@ fn compressed_names_from_other_responders_are_followed() {
 
 #[test]
 fn an_answer_proves_the_key_only_for_its_challenge_and_addresses() {
-    let s = [9u8; 32];
-    let id = Identidad::de_semilla(&s);
+    let yo = yo_con(9, 1, AHORA, "taller", casa());
+    let raiz = yo.raiz.huella();
     let (de, para): (Ipv4Addr, Ipv4Addr) = ([192, 168, 1, 23].into(), [192, 168, 1, 10].into());
     let reto = [0x42; 32];
-    let r = responde(&s, "taller", &reto, true, de, para);
-    assert!(r.len() < 8000, "{}", r.len());
-    let ok = comprueba(&mut &r[..], id.huella(), None, &reto, de, para);
-    assert_eq!(ok, Some((id.clone(), "taller".into())));
+    let nada = Ya::default();
+    let r = responde(&yo, &reto, true, 0, de, para);
+    assert!(r.len() < 15_000, "{}", r.len());
+    let ok = comprueba(&mut &r[..], raiz, &nada, &reto, de, para, AHORA);
+    assert_eq!(ok, Some(probado(&yo)));
 
-    // Another fingerprint, challenge or pair of addresses: not proven.
-    assert!(comprueba(&mut &r[..], h(8), None, &reto, de, para).is_none());
-    assert!(comprueba(&mut &r[..], id.huella(), None, &[0x43; 32], de, para).is_none());
-    assert!(comprueba(&mut &r[..], id.huella(), None, &reto, para, de).is_none());
-    assert!(comprueba(&mut &r[..], id.huella(), None, &reto, de, [192, 168, 1, 99].into()).is_none());
+    // Another fingerprint, challenge, pair of addresses or time: not proven.
+    assert!(comprueba(&mut &r[..], h(8), &nada, &reto, de, para, AHORA).is_none());
+    assert!(comprueba(&mut &r[..], raiz, &nada, &[0x43; 32], de, para, AHORA).is_none());
+    assert!(comprueba(&mut &r[..], raiz, &nada, &reto, para, de, AHORA).is_none());
+    assert!(comprueba(&mut &r[..], raiz, &nada, &reto, de, [192, 168, 1, 99].into(), AHORA).is_none());
+    let tarde = AHORA + llaves::VIDA + 2 * 86_400;
+    assert!(comprueba(&mut &r[..], raiz, &nada, &reto, de, para, tarde).is_none(), "run out");
     // Any byte changed: not proven.
-    for i in [6, 20, 3000, r.len() - 1] {
+    for i in [6, 20, 3000, 2600 + 30, 6000, 9000, r.len() - 1] {
         let mut m = r.clone();
         m[i] ^= 1;
-        assert!(comprueba(&mut &m[..], id.huella(), None, &reto, de, para).is_none(), "{i}");
+        assert!(comprueba(&mut &m[..], raiz, &nada, &reto, de, para, AHORA).is_none(), "{i}");
     }
     // Cut short: not proven.
-    assert!(comprueba(&mut &r[..r.len() - 1], id.huella(), None, &reto, de, para).is_none());
+    assert!(comprueba(&mut &r[..r.len() - 1], raiz, &nada, &reto, de, para, AHORA).is_none());
 
-    // Without the key, only the key already held can prove it.
-    let sin = responde(&s, "taller", &reto, false, de, para);
-    assert!(sin.len() < r.len() - 2000);
-    assert!(comprueba(&mut &sin[..], id.huella(), None, &reto, de, para).is_none());
-    assert_eq!(comprueba(&mut &sin[..], id.huella(), Some(&id), &reto, de, para), Some((id.clone(), "taller".into())));
-    let otra = Identidad::de_semilla(&[10; 32]);
-    assert!(comprueba(&mut &sin[..], id.huella(), Some(&otra), &reto, de, para).is_none());
+    // Without the root and the aval, only those already held prove it.
+    let corta = responde(&yo, &reto, false, 1, de, para);
+    assert!(corta.len() < 4700, "{}", corta.len());
+    assert!(comprueba(&mut &corta[..], raiz, &nada, &reto, de, para, AHORA).is_none());
+    let tengo = Ya { raiz: Some(yo.raiz.clone()), aval: Some(yo.aval.clone()) };
+    assert_eq!(comprueba(&mut &corta[..], raiz, &tengo, &reto, de, para, AHORA), Some(probado(&yo)));
+    let otra = Ya { raiz: Some(Identidad::de_semilla(&[10; 32])), ..tengo.clone() };
+    assert!(comprueba(&mut &corta[..], raiz, &otra, &reto, de, para, AHORA).is_none());
+    // An aval held of another serial does not stand in for this one.
+    let vieja = Ya { aval: Some(yo_con(9, 2, AHORA, "taller", casa()).aval), ..tengo.clone() };
+    assert!(comprueba(&mut &corta[..], raiz, &vieja, &reto, de, para, AHORA).is_none());
+
+    // A signing key another root vouches for: not this machine's.
+    let ajena = Yo { aval: yo_con(10, 1, AHORA, "taller", casa()).aval, ..yo.clone() };
+    let r = responde(&ajena, &reto, true, 0, de, para);
+    assert!(comprueba(&mut &r[..], raiz, &nada, &reto, de, para, AHORA).is_none());
+    // The root signing the challenge itself, with no aval: not either.
+    let sin_aval = Yo { semilla: [9; 32], ..yo.clone() };
+    let r = responde(&sin_aval, &reto, true, 0, de, para);
+    assert!(comprueba(&mut &r[..], raiz, &nada, &reto, de, para, AHORA).is_none());
 
     // The challenge itself.
-    let p: [u8; 37] = pide(&reto, true).try_into().unwrap();
-    assert_eq!(lee_pide(&p), Some((reto, true)));
+    let p: [u8; LARGO_PIDE] = pide(&reto, true, 7).try_into().unwrap();
+    assert_eq!(lee_pide(&p), Some((reto, true, 7)));
     let mut q = p;
     q[36] = 7;
     assert_eq!(lee_pide(&q), None);
@@ -131,16 +159,17 @@ fn an_answer_proves_the_key_only_for_its_challenge_and_addresses() {
 
 #[test]
 fn a_challenge_over_tcp_is_answered_only_when_visible_and_in_the_network() {
-    let s = [11u8; 32];
-    let id = Identidad::de_semilla(&s);
     let lo = vec![Red { ip: [127, 0, 0, 1].into(), prefijo: 8 }];
+    let hoy = ahora();
+    let yo = yo_con(11, 1, hoy, "taller", lo.clone());
+    let raiz = yo.raiz.huella();
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let puerto = l.local_addr().unwrap().port();
-    let visible: Respondo = Some((s, "taller".into(), lo.clone()));
+    let visible: Respondo = Some(yo.clone());
     let estados: Vec<Respondo> = vec![
         visible.clone(),
         None,
-        Some((s, "taller".into(), casa())),
+        Some(Yo { redes: casa(), ..yo.clone() }),
         visible.clone(),
         visible.clone(),
         visible.clone(),
@@ -154,17 +183,38 @@ fn a_challenge_over_tcp_is_answered_only_when_visible_and_in_the_network() {
         }
     });
     let ip: Ipv4Addr = [127, 0, 0, 1].into();
-    let taller = Some((id.clone(), "taller".to_string()));
-    assert_eq!(reta(ip, puerto, id.huella(), None), taller);
-    assert_eq!(reta(ip, puerto, id.huella(), None), None, "not visible");
-    assert_eq!(reta(ip, puerto, id.huella(), None), None, "visible in another network");
-    // The key held is not sent again.
-    assert_eq!(reta(ip, puerto, id.huella(), Some(&id)), taller);
-    assert_eq!(reta(ip, puerto, h(12), None), None, "not the machine announced");
-    assert_eq!(reta(ip, puerto, id.huella(), None), taller);
+    let taller = Some(probado(&yo));
+    let nada = Ya::default();
+    assert_eq!(reta(ip, puerto, raiz, &nada), taller);
+    assert_eq!(reta(ip, puerto, raiz, &nada), None, "not visible");
+    assert_eq!(reta(ip, puerto, raiz, &nada), None, "visible in another network");
+    // The root and aval held are not sent again.
+    let tengo = Ya { raiz: Some(yo.raiz.clone()), aval: Some(yo.aval.clone()) };
+    assert_eq!(reta(ip, puerto, raiz, &tengo), taller);
+    assert_eq!(reta(ip, puerto, h(12), &nada), None, "not the machine announced");
+    assert_eq!(reta(ip, puerto, raiz, &nada), taller);
     // Four answers to one address in ten seconds.
-    assert_eq!(reta(ip, puerto, id.huella(), None), None, "too often");
+    assert_eq!(reta(ip, puerto, raiz, &nada), None, "too often");
     servidor.join().unwrap();
+}
+
+#[test]
+fn a_lower_serial_is_a_revoked_key() {
+    let mut o = Oyente::default();
+    let ip: Ipv4Addr = [192, 168, 1, 23].into();
+    let (dos, tres) = (yo_con(3, 2, AHORA, "taller", casa()), yo_con(3, 3, AHORA, "taller", casa()));
+    assert!(o.probado(probado(&dos), ip, AHORA), "a serial to keep");
+    assert!(!o.vistos[0].revocada);
+    assert!(o.probado(probado(&tres), ip, AHORA));
+    assert_eq!(o.series[&dos.raiz.huella()], 3);
+    assert_eq!(o.ya(&tres.raiz.huella()).aval, Some(tres.aval.clone()));
+    // Serial 2 again, from a stolen disk: listed, as revoked.
+    assert!(!o.probado(probado(&dos), ip, AHORA + 1));
+    assert_eq!(o.vistos.len(), 1);
+    assert!(o.vistos[0].revocada);
+    assert_eq!(o.vistos[0].serie, 2);
+    assert_eq!(o.ya(&dos.raiz.huella()).aval, None, "its aval is not kept");
+    assert_eq!(o.series[&dos.raiz.huella()], 3);
 }
 
 #[test]
@@ -217,8 +267,8 @@ fn who_is_challenged_and_when() {
     assert!(o.toca_retar(&a, ip, 120, AHORA, None), "new");
     assert!(!o.toca_retar(&a, ip, 0, AHORA, None), "a goodbye from nobody known");
     assert!(!o.toca_retar(&a, ip, 120, AHORA, Some(a.huella)), "this machine");
-    o.probado(Identidad::de_semilla(&[3; 32]), "taller".into(), ip, AHORA);
-    assert_eq!(o.clave(&a.huella).map(|i| i.huella()), Some(a.huella));
+    o.probado(probado(&yo_con(3, 1, AHORA, "taller", casa())), ip, AHORA);
+    assert_eq!(o.ya(&a.huella).raiz.map(|i| i.huella()), Some(a.huella));
     assert!(!o.toca_retar(&a, ip, 120, AHORA + 10, None), "proven a moment ago");
     assert!(o.toca_retar(&a, ip, 120, AHORA + REVISA, None), "proven long ago");
     assert!(o.toca_retar(&a, ip, 0, AHORA + 10, None), "a goodbye: check at once");
@@ -229,16 +279,17 @@ fn who_is_challenged_and_when() {
     assert_eq!(o.vistos.len(), 1);
     o.fallido(a.huella, ip);
     assert!(o.vistos.is_empty());
-    assert!(o.clave(&a.huella).is_none());
+    assert_eq!(o.ya(&a.huella), Ya::default());
 }
 
 #[test]
 fn the_list_is_capped_and_empties_when_they_go_quiet() {
     let mut o = Oyente::default();
     for k in 0..(MAX_MAQUINAS + 6) {
-        let s = [(k % 251) as u8, (k / 251) as u8, 1, 2].repeat(8);
-        let id = Identidad::de_semilla(&s.try_into().unwrap());
-        o.probado(id, "x".into(), [10, 0, 0, k as u8].into(), AHORA);
+        let s: [u8; 32] = [(k % 251) as u8, (k / 251) as u8, 1, 2].repeat(8).try_into().unwrap();
+        let raiz = Identidad::de_semilla(&s);
+        let aval = Aval::firmado(&s, Uso::Firma, 1, AHORA, raiz.publica.to_vec());
+        o.probado(Probado { raiz, aval, nombre: "x".into() }, [10, 0, 0, k as u8].into(), AHORA);
     }
     assert_eq!(o.vistos.len(), MAX_MAQUINAS);
     let a = anuncio(200, "otra");
@@ -279,8 +330,12 @@ fn visible_stays_in_the_network_it_was_turned_on_in() {
 
 #[test]
 fn the_list_and_the_known_machines_round_trip() {
-    let v = Visto { huella: h(6), nombre: "eclipse-qemu".into(), ip: [10, 0, 2, 15].into(), visto: 1000 };
-    assert_eq!(lee_cerca(&texto_cerca(std::slice::from_ref(&v))), vec![v.clone()]);
+    let v = Visto { huella: h(6), nombre: "eclipse-qemu".into(), ip: [10, 0, 2, 15].into(), visto: 1000, serie: 2, revocada: false };
+    let r = Visto { huella: h(5), serie: 1, revocada: true, ..v.clone() };
+    assert_eq!(lee_cerca(&texto_cerca(&[v.clone(), r.clone()])), vec![v.clone(), r]);
+    // A line of before, without serial.
+    let antes = format!("{}\teclipse-qemu\t10.0.2.15\t1000\n", h(6).codigo());
+    assert_eq!(lee_cerca(&antes), vec![Visto { serie: 0, ..v.clone() }]);
 
     let dir = std::env::temp_dir().join(format!("faro-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

@@ -1469,7 +1469,7 @@ fn main() {
         // The beacon (`faro.service`): finds the Eclipse machines on the
         // network and, when the Identidad page says so, announces this one
         // and proves it with the key in ~/.e-keys.
-        Some("--faro") => lunarbar::faro::corre(&lunarbar::identidad::fichero()),
+        Some("--faro") => lunarbar::faro::corre(&lunarbar::identidad::carpeta()),
         Some("--dump") => dump(
             &args
                 .get(1)

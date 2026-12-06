@@ -211,10 +211,18 @@ fn a_held_boot_or_program_is_dropped_by_choosing_what_is_in_force() {
     assert!(!p.aper.pendiente.contains_key("drv"));
 }
 
+fn raiz(p: &Panel) -> lunarbar::llaves::Llavero {
+    match &p.ident.llavero {
+        Some(Ok(ll)) => ll.clone(),
+        e => panic!("{e:?}"),
+    }
+}
+
 #[test]
 fn the_identity_page_fits_its_qr_and_column_in_the_body() {
     use lunarbar::faro::Visto;
     use lunarbar::identidad::{self, Identidad};
+    use lunarbar::llaves;
     let mut p = panel();
     let g = p
         .cat
@@ -223,20 +231,26 @@ fn the_identity_page_fits_its_qr_and_column_in_the_body() {
         .position(|g| g.id == "identidad")
         .unwrap();
     p.pagina(g);
-    let Some(Ok(id)) = p.ident.id.clone() else {
-        panic!("{:?}", p.ident.id)
+    let Some(Ok(ll)) = p.ident.llavero.clone() else {
+        panic!("{:?}", p.ident.llavero)
     };
-    let n = id.huella().qr().len() as i32;
+    // The root and its two keys, made the first time.
+    assert!(ll.raiz_aqui);
+    let (f1, c1) = (ll.firma.clone().unwrap(), ll.cifrado.clone().unwrap());
+    assert_eq!((f1.serie, c1.serie), (1, 1));
+    let n = ll.raiz.huella().qr().len() as i32;
     assert_eq!(n, 33);
-    // Two machines proven, for the list.
+    // Two machines proven, one with a key renewed since, for the list.
     let ahora = lunarbar::faro::ahora();
-    let visto = |s: u8, nombre: &str, ip: [u8; 4]| Visto {
+    let visto = |s: u8, nombre: &str, ip: [u8; 4], revocada: bool| Visto {
         huella: Identidad::de_semilla(&[s; 32]).huella(),
         nombre: nombre.into(),
         ip: ip.into(),
         visto: ahora,
+        serie: 1,
+        revocada,
     };
-    let vistos = vec![visto(1, "taller", [192, 168, 1, 2]), visto(2, "lab", [192, 168, 1, 3])];
+    let vistos = vec![visto(1, "taller", [192, 168, 1, 2], false), visto(2, "lab", [192, 168, 1, 3], true)];
     std::fs::write(&p.ident.rutas.cerca, lunarbar::faro::texto_cerca(&vistos)).unwrap();
     p.ident.refresca();
     assert_eq!(p.ident.cerca.len(), 2);
@@ -251,12 +265,17 @@ fn the_identity_page_fits_its_qr_and_column_in_the_body() {
         assert!(il.col >= qx + qw && il.col % 4 == 0 && il.val % 4 == 0);
         let bars = identidad::BARRAS as i32 * il.barra.0;
         assert!(il.val + bars <= bx + bw, "{w}x{h}: the signature's 48 bars");
+        assert!(il.y_llaves >= qy + qh, "{w}x{h}: the keys under the QR");
         for r in [il.interruptor].iter().chain(&il.botones).chain(&il.filas) {
             assert!(
-                r.0 + r.2 <= bx + bw && r.1 + r.3 <= by + bh,
+                r.0 >= bx && r.0 + r.2 <= bx + bw && r.1 + r.3 <= by + bh,
                 "{w}x{h}: {r:?}"
             );
         }
+        // The root's buttons in a row, clear of its state column.
+        assert!(il.botones[0].0 > il.c_estado + 8 * GLYPH_W, "{w}x{h}: {:?}", il.botones[0]);
+        assert_eq!(il.con_algo, w >= 1280, "{w}x{h}");
+        assert!(il.botones[0].0 + il.botones[0].2 < il.botones[1].0);
         if h >= 720 {
             assert!(il.ayudas && il.filas.len() == 2, "{w}x{h}: {}", il.filas.len());
         }
@@ -273,13 +292,17 @@ fn the_identity_page_fits_its_qr_and_column_in_the_body() {
     assert_eq!(p.ident.conocidas, vec![(vistos[0].huella, "taller".to_string())]);
     p.alterna_conocida(0);
     assert!(p.ident.conocidas.is_empty());
-    // A second visit reads the same key back.
-    let antes = p.ident.id.clone();
-    p.ident.id = None;
+    // A second visit reads the same keys back.
+    let antes = p.ident.llavero.clone();
+    p.ident.llavero = None;
     p.carga_ident();
-    assert_eq!(p.ident.id, antes);
+    assert_eq!(p.ident.llavero, antes);
 
-    // EXPORTAR asks first, then shows the copy of the seed.
+    // APARTAR before the copy was shown is refused.
+    p.aparta();
+    assert!(p.ident.confirma.is_none());
+    assert!(raiz(&p).raiz_aqui);
+    // EXPORTAR asks first, then shows the copy of the root's seed.
     p.exporta();
     assert!(p.ident.copia.is_none());
     p.exporta();
@@ -287,30 +310,57 @@ fn the_identity_page_fits_its_qr_and_column_in_the_body() {
     assert_eq!(copia.len(), 55);
     draw(&mut Canvas::new(1280, 720), 1280, 720, &p);
 
-    // REGENERAR asks first, then makes another key, and hides the copy.
-    p.regenera();
-    assert_eq!(p.ident.confirma, Some(ident::Pide::Regenerar));
+    // RENOVAR asks first, then makes the next serial: same identity.
+    p.renueva(ident::Pide::Renovar);
+    assert_eq!(p.ident.confirma, Some(ident::Pide::Renovar));
     assert!(p.ident.copia.is_none());
-    assert_eq!(p.ident.id, antes);
-    p.regenera();
-    assert!(p.ident.confirma.is_none());
-    assert_ne!(p.ident.id, antes);
+    p.renueva(ident::Pide::Renovar);
+    let r = raiz(&p);
+    assert_eq!(r.raiz, ll.raiz);
+    assert_eq!(r.firma.as_ref().unwrap().serie, 2);
+    assert_eq!(r.cifrado, ll.cifrado);
+    p.renueva(ident::Pide::Rotar);
+    p.renueva(ident::Pide::Rotar);
+    assert_eq!(raiz(&p).cifrado.unwrap().serie, 2);
 
-    // IMPORTAR with that copy brings the first key back: a bad copy is
+    // APARTAR asks, then takes the root off: the same identity and keys,
+    // and nothing that needs the root works.
+    p.aparta();
+    assert_eq!(p.ident.confirma, Some(ident::Pide::Apartar));
+    p.aparta();
+    let fuera = raiz(&p);
+    assert!(!fuera.raiz_aqui);
+    assert_eq!((fuera.raiz.clone(), fuera.firma.clone()), (r.raiz.clone(), r.firma.clone()));
+    draw(&mut Canvas::new(1280, 720), 1280, 720, &p);
+    for b in [ident::Pide::Renovar, ident::Pide::Rotar] {
+        p.renueva(b);
+        p.renueva(b);
+    }
+    p.exporta();
+    assert!(p.ident.copia.is_none() && p.ident.confirma.is_none());
+    assert_eq!(raiz(&p), fuera);
+    // Nearly run out with the root away: the page says what to do.
+    let tarde = p.ident.hoy.unwrap_or_else(lunarbar::faro::ahora) + llaves::VIDA - llaves::AVISO / 2;
+    p.ident.hoy = Some(tarde);
+    draw(&mut Canvas::new(1280, 720), 1280, 720, &p);
+    p.ident.hoy = None;
+
+    // IMPORTAR with that copy brings the root back: a bad copy is
     // refused, a good one asks once.
     p.abre_importa();
     p.ident.tecleo = Some("abcde".into());
     p.importa();
     assert!(p.ident.confirma.is_none());
-    assert_ne!(p.ident.id, antes);
+    assert!(!raiz(&p).raiz_aqui);
     p.ident.tecleo = Some(copia.to_lowercase());
     draw(&mut Canvas::new(1280, 720), 1280, 720, &p);
     p.importa();
     assert_eq!(p.ident.confirma, Some(ident::Pide::Importar));
-    assert_ne!(p.ident.id, antes);
     p.importa();
-    assert_eq!(p.ident.id, antes);
     assert!(p.ident.tecleo.is_none());
+    let de_vuelta = raiz(&p);
+    assert!(de_vuelta.raiz_aqui);
+    assert_eq!((de_vuelta.raiz, de_vuelta.firma), (r.raiz, r.firma));
 
     if let Some(f) = p
         .cat

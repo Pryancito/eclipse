@@ -529,41 +529,68 @@ línea del fichero, y el resto del fichero, comentarios incluidos, se queda
 como estaba. Formato en `tools/lunarbar/src/aperturas.rs`.
 
 La página «Identidad» (bloque `tipo = identidad`) es la de la propia
-máquina. La primera vez que se abre crea una clave ML-DSA-87 (FIPS 204, la
-firma que pide CNSA 2.0) y guarda su semilla de 32 bytes en
-`~/.e-keys/ml-dsa-87` (modo 0600, carpeta 0700, escrita en un fichero nuevo
-que luego se renombra), junto con la MAC de la primera tarjeta de red; al
-lado deja la clave pública en `ml-dsa-87.pub`. Todo lo demás se calcula del
-SHA-384 de la clave pública (2592 bytes), que es lo que identifica a la
-máquina: el código `ECLIPSE2:` lleva ese SHA-384 y dos bytes de
-comprobación en base32 (89 caracteres, QR versión 4 de 33×33 con
-corrección M, dibujado con la misma celda y hueco que los botones de las
-ventanas y los cuatro módulos de margen que pide la norma); una letra mal
-copiada se rechaza. La huella son sus diez primeros bytes
-(`XXXX-XXXX-XXXX-XXXX-XXXX`, 80 bits) y la firma, 48 barras, una por byte,
-de `4 + 4·round(b/255·7)` px. EXPORTAR, pulsado dos veces, muestra la
-semilla como un código de 55 letras con comprobación; IMPORTAR deja
-escribirlo (Intro dos veces) y devuelve la misma identidad, por ejemplo
-después de reinstalar. REGENERAR, pulsado dos veces, hace una clave nueva;
-las máquinas que conocían la anterior dejarán de reconocerla. Si la MAC
-guardada no es la de esta máquina (un disco clonado), la página lo avisa.
-Formato en `tools/lunarbar/src/identidad.rs`.
+máquina, que tiene tres llaves en `~/.e-keys/` (carpeta 0700, cada semilla
+en modo 0600, escrita en un fichero nuevo que luego se renombra;
+`tools/lunarbar/src/llaves.rs`):
+
+- La **raíz**, ML-DSA-87 (FIPS 204, la firma que pide CNSA 2.0): su semilla
+  de 32 bytes va en `raiz.ml-dsa-87`, junto con la MAC de la primera
+  tarjeta de red, y su clave pública en `raiz.ml-dsa-87.pub`. Es la
+  identidad: solo avala a las otras dos y nunca sale a la red. La clave de
+  antes, `ml-dsa-87`, pasa a ser la raíz al actualizar: mismo ID y mismo QR.
+- La de **firma**, ML-DSA-87 (`firma.ml-dsa-87`): responde a los retos del
+  faro.
+- La de **cifrado**, ML-KEM-1024 (FIPS 203, semilla de 64 bytes en
+  `cifrado.ml-kem-1024`): se crea y se avala ya, para un chat o envío de
+  ficheros que aún no existe.
+
+La raíz avala cada una con un **aval** (`firma.aval`, `cifrado.aval`): su
+firma ML-DSA-87 sobre `eclipse-aval-1`, el uso, la serie, desde, hasta (90
+días) y la clave pública. RENOVAR y ROTAR, pulsados dos veces, hacen la
+llave con la serie siguiente; quien ya vio la serie 4 de una máquina no
+vuelve a aceptar la 3, así que renovar revoca la anterior, y el ID y el QR
+no cambian. Una máquina que nunca vio la 4 aceptaría la 3 hasta que caduque:
+por eso caducan. Mientras la raíz está en el equipo, el panel y el faro
+renuevan solas las que les quedan menos de 14 días. Con el reloj sin poner
+(antes de 2026) no se rechaza nada por fecha, solo por serie.
+
+Todo lo que se ve se calcula del SHA-384 de la clave pública de la raíz
+(2592 bytes), que es lo que identifica a la máquina: el código `ECLIPSE2:`
+lleva ese SHA-384 y dos bytes de comprobación en base32 (89 caracteres, QR
+versión 4 de 33×33 con corrección M, dibujado con la misma celda y hueco
+que los botones de las ventanas y los cuatro módulos de margen que pide la
+norma); una letra mal copiada se rechaza. La huella son sus diez primeros
+bytes (`XXXX-XXXX-XXXX-XXXX-XXXX`, 80 bits) y la firma, 48 barras, una por
+byte, de `4 + 4·round(b/255·7)` px. EXPORTAR, pulsado dos veces, muestra la
+semilla de la raíz como un código de 55 letras con comprobación; IMPORTAR
+deja escribirlo (Intro dos veces) y devuelve la misma identidad, por ejemplo
+después de reinstalar. APARTAR, solo después de EXPORTAR y pulsado dos
+veces, borra la semilla de la raíz del equipo: la `.pub` y los avales se
+quedan, el faro sigue respondiendo con la llave de firma hasta que caduque,
+y para renovarla hay que volver a IMPORTAR la raíz (la página lo avisa
+cuando faltan menos de 14 días). Si la MAC guardada no es la de esta
+máquina (un disco clonado), la página lo avisa. Formato en
+`tools/lunarbar/src/identidad.rs`.
 
 Las máquinas Eclipse se encuentran en la red local con el faro
 (`lunarpanel --faro`, servicio `faro.service`, `tools/lunarbar/src/faro.rs`).
-Una clave ML-DSA-87 y su firma (4627 bytes) no caben en un paquete mDNS, así
-que encontrar y probar son dos pasos:
+Las claves ML-DSA-87 y sus firmas (4627 bytes) no caben en un paquete mDNS,
+así que encontrar y probar son dos pasos:
 
 1. Una máquina visible se anuncia por mDNS en 224.0.0.251:5353
-   (`_eclipse._udp.local`) cada 30 s y cuando se lo preguntan, con su
-   SHA-384, su nombre y el puerto TCP del reto (5380). El anuncio no va
-   firmado: solo dice a quién preguntar.
+   (`_eclipse._udp.local`) cada 30 s y cuando se lo preguntan, con el
+   SHA-384 de su raíz, su nombre y el puerto TCP del reto (5380). El
+   anuncio no va firmado: solo dice a quién preguntar.
 2. Quien lo oye abre una conexión TCP a esa dirección y manda un reto de
-   32 bytes al azar; la máquina responde con su nombre, su clave pública
-   (si quien pregunta no la tiene ya) y la firma ML-DSA-87 del reto, el
-   nombre y las direcciones de las dos. Solo se acepta si el SHA-384 de la
-   clave es el anunciado y la firma vale. Como cada reto es nuevo, una
-   respuesta copiada no sirve, sin depender del reloj.
+   32 bytes al azar, y dice si ya tiene la raíz y qué serie de la llave de
+   firma tiene. La máquina responde con su nombre, la clave pública de la
+   raíz y el aval de su llave de firma si faltan, la serie, y la firma
+   ML-DSA-87 de la llave de firma sobre el reto, el nombre, las direcciones
+   de las dos y la serie. Solo se acepta si el SHA-384 de la raíz es el
+   anunciado, la raíz avala la llave de firma, sus fechas valen y la firma
+   vale. Como cada reto es nuevo, una respuesta copiada no sirve. La
+   primera respuesta ocupa unos 14 KB; después, 4,6 KB. Una serie menor que
+   la más alta vista de esa máquina (`~/.e-keys/series`) sale como revocada.
 
 Cada 60 s se vuelve a retar a quien se sigue oyendo; una despedida (TTL 0)
 solo hace retar en el acto, y quien no responde sale de la lista, como quien
