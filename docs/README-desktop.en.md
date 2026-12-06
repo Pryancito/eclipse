@@ -600,8 +600,8 @@ searches every setting, in both languages. `lunarpanel --dump PATH:WxH
 
 ## SSH (OpenSSH)
 
-OpenSSH ships in the image (`openssh`, `openssh-keygen`) for talking to
-machines that are not Eclipse. `xtask/src/linux/ssh.rs` sets it up:
+OpenSSH 10.5p1 ships in the image (`openssh-client` and `openssh-server`
+from Ubuntu 26.10) for talking to machines that are not Eclipse. `xtask/src/linux/ssh.rs` sets it up:
 
 - **Post-quantum session**: key exchange is only `mlkem768x25519-sha256`
   (ML-KEM-768 + X25519) or `sntrup761x25519-sha512`, on the server and the

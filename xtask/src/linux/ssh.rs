@@ -1,7 +1,9 @@
 //! OpenSSH in the image, set up for Eclipse's cryptography.
 //!
-//! The packages (`openssh`, `openssh-keygen`) come from `DEFAULT_PACKAGES`;
-//! this writes what makes them Eclipse's:
+//! The packages are `openssh-client` and `openssh-server` from Ubuntu 26.10
+//! (OpenSSH 10.5p1; `apt_rootfs::DESKTOP_UBUNTU`), or `openssh` and
+//! `openssh-keygen` where the image is still built with apk
+//! (`xorg::DEFAULT_PACKAGES`). This writes what makes them Eclipse's:
 //!
 //! * `/etc/ssh/sshd_config.eclipse`: the server's whole configuration, read
 //!   with `sshd -f` so no packaged default can loosen it. Key exchange is
@@ -11,7 +13,9 @@
 //!   client, included first from `/etc/ssh/ssh_config`.
 //! * `eclipse-sshd` and `sshd.service.off`: the server is OFF until the
 //!   panel's Servicios page turns it on. The wrapper makes the Ed25519 host
-//!   key the first time, and only that one.
+//!   key the first time, and only that one, and the `sshd` privilege
+//!   separation user that the .deb's postinst (not run: the image unpacks
+//!   packages with `dpkg-deb -x`) would have made.
 //! * `/etc/hunter/ports` and `/etc/hunter/firewall`: sshd on 22 is expected
 //!   and may listen, and so are the beacon's ports (UDP 5353, TCP 5380).
 //!
@@ -107,7 +111,11 @@ pub(super) fn write_ssh(rootfs: &Path) {
          \x20 echo 'eclipse-sshd: no /usr/sbin/sshd' >&2\n\
          \x20 exec sleep 2147483647\n\
          fi\n\
+         # The privilege separation user and its empty root: the .deb's\n\
+         # postinst makes them, and the image does not run postinsts.\n\
+         grep -q '^sshd:' /etc/passwd || echo 'sshd:x:74:65534:sshd:/run/sshd:/bin/false' >> /etc/passwd\n\
          mkdir -p /var/empty /run/sshd\n\
+         chmod 0755 /run/sshd\n\
          if [ ! -s /etc/ssh/ssh_host_ed25519_key ]; then\n\
          \x20 ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key || exit 1\n\
          fi\n\
@@ -207,6 +215,7 @@ mod tests {
         let w = fs::read_to_string(tmp.join("usr/local/bin/eclipse-sshd")).unwrap();
         assert!(w.contains("-f /etc/ssh/sshd_config.eclipse"));
         assert!(w.contains("-t ed25519"));
+        assert!(w.contains("grep -q '^sshd:' /etc/passwd"));
         // Turned on by the panel: a rebuild does not turn it off again.
         fs::rename(
             tmp.join("etc/eclipse/services/sshd.service.off"),
@@ -216,6 +225,13 @@ mod tests {
         write_ssh(&tmp);
         assert!(!tmp.join("etc/eclipse/services/sshd.service.off").exists());
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn openssh_comes_from_ubuntu_on_the_apt_image() {
+        let ubuntu = super::super::apt_rootfs::desktop_packages_ubuntu();
+        assert!(ubuntu.iter().any(|p| p == "openssh-client"));
+        assert!(ubuntu.iter().any(|p| p == "openssh-server"));
     }
 
     #[test]

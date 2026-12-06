@@ -1823,6 +1823,10 @@ const DESKTOP_UBUNTU: &[&str] = &[
     "ca-certificates",
     "libpci3",
     "swayimg",
+    // OpenSSH (10.5p1 in stonking): ssh, ssh-keygen and sshd, set up by
+    // xtask/src/linux/ssh.rs for post-quantum key exchange and keys only.
+    "openssh-client",
+    "openssh-server",
 ];
 
 /// Verify helpers for `verify.rs`.

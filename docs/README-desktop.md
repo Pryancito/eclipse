@@ -611,8 +611,8 @@ quita. Escribir busca entre todas las claves, en los dos idiomas.
 
 ## SSH (OpenSSH)
 
-OpenSSH viene en la imagen (`openssh`, `openssh-keygen`) para hablar con
-máquinas que no son Eclipse. `xtask/src/linux/ssh.rs` lo deja preparado:
+OpenSSH 10.5p1 viene en la imagen (`openssh-client` y `openssh-server` de
+Ubuntu 26.10) para hablar con máquinas que no son Eclipse. `xtask/src/linux/ssh.rs` lo deja preparado:
 
 - **Sesión postcuántica**: el intercambio de claves es solo
   `mlkem768x25519-sha256` (ML-KEM-768 + X25519) o `sntrup761x25519-sha512`,
