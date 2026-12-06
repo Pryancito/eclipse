@@ -515,45 +515,53 @@ BUILT-IN, takes its line out of the file, and the rest of the file, comments
 included, stays as it was. Format in `tools/lunarbar/src/aperturas.rs`.
 
 The "Identity" page (a `tipo = identidad` block) is the machine's own. The
-first time it opens it makes an Ed25519 key and keeps its seed in
-`/etc/eclipse/identidad` (mode 0600, written to a new file then renamed),
-together with the MAC of the first network card; everything else is computed
-from the public key. If the MAC is no longer this machine's (a cloned disk),
-the page says so: two machines with the same key cannot be told apart, and
-REGENERATE fixes it. The code is `ECLIPSE1:`, the key and two check bytes
-(the first two of its SHA-256) in base32: 64 characters, which make a
-version 4 QR (33×33) at correction level M, drawn with the same cell and gap
-as the window buttons and with the four modules of quiet zone the standard
-asks for. A mistyped letter does not give another key: the check fails and
-the code is refused. The fingerprint is the first ten bytes of the key's
-SHA-256 (`XXXX-XXXX-XXXX-XXXX-XXXX`, 80 bits, which cannot be made to order;
-check all of it) and the signature is 32 bars, one per byte of that SHA-256,
-`4 + 4·round(b/255·7)` px tall. REGENERATE, pressed twice, makes a new key;
-machines that knew the old one will no longer recognise it. Format in
-`tools/lunarbar/src/identidad.rs`.
+first time it opens it makes an ML-DSA-87 key (FIPS 204, the signature
+CNSA 2.0 asks for) and keeps its 32-byte seed in `~/.e-keys/ml-dsa-87`
+(mode 0600, folder 0700, written to a new file then renamed), together with
+the MAC of the first network card; beside it goes the public key, in
+`ml-dsa-87.pub`. Everything else is computed from the SHA-384 of the public
+key (2592 bytes), which is what names the machine: the `ECLIPSE2:` code
+carries that SHA-384 and two check bytes in base32 (89 characters, a
+version 4 QR of 33×33 at correction level M, drawn with the same cell and
+gap as the window buttons and the four modules of quiet zone the standard
+asks for); a mistyped letter is refused. The fingerprint is its first ten
+bytes (`XXXX-XXXX-XXXX-XXXX-XXXX`, 80 bits) and the signature 48 bars, one
+per byte, `4 + 4·round(b/255·7)` px tall. EXPORT, pressed twice, shows the
+seed as a 55-letter code with a check; IMPORT lets it be typed (Enter
+twice) and brings the same identity back, after a reinstall for example.
+REGENERATE, pressed twice, makes a new key; machines that knew the old one
+will no longer recognise it. If the MAC kept is not this machine's (a cloned
+disk), the page says so. Format in `tools/lunarbar/src/identidad.rs`.
 
 Eclipse machines find each other on the local network through the beacon
-(`lunarpanel --faro`, the `faro.service` service, `tools/lunarbar/src/faro.rs`),
-which speaks mDNS on 224.0.0.251:5353 as the service `_eclipse._udp.local`. A
-visible machine announces itself every 30 s and whenever it is asked, once
-per card, with a TXT record carrying its key, its name, that card's IPv4
-address and the time, all signed with its own key; the goodbye is signed too. A listener:
+(`lunarpanel --faro`, the `faro.service` service, `tools/lunarbar/src/faro.rs`).
+An ML-DSA-87 key and its signature (4627 bytes) do not fit in an mDNS
+packet, so finding and proving are two steps:
 
-- only reads packets from an address in its own networks, at most 5 a
-  second from each;
-- checks at most 4 signatures per packet and remembers 64 machines;
-- takes an announcement when the signature holds, the address signed is the
-  one it came from, the time is within a day of its own and newer than the
-  last one for that key (a repeated packet does nothing);
-- drops the machine on its goodbye (TTL 0) or after 120 s without hearing it.
+1. A visible machine announces itself over mDNS on 224.0.0.251:5353
+   (`_eclipse._udp.local`) every 30 s and whenever it is asked, with its
+   SHA-384, its name and the challenge's TCP port (5380). The announcement
+   is not signed: it only says whom to ask.
+2. A listener opens a TCP connection to that address and sends 32 random
+   bytes; the machine answers with its name, its public key (unless the
+   listener already has it) and the ML-DSA-87 signature of the challenge,
+   the name and both addresses. It is taken only when the SHA-384 of the key
+   is the one announced and the signature holds. A fresh challenge every
+   time makes a copied answer worthless, with no clock to agree on.
 
-What is heard goes to `/run/eclipse/faro`. "Visible on the network"
-(`visible = si` in `/etc/eclipse/faro`) starts off and stays in the network
-it was turned on in (`red = 192.168.1.0/24`), and without a network it does not turn on: on another network the machine
-listens but does not announce. Turning it off or changing network sends a
-goodbye. In "Machines nearby", Enter marks a machine as known
-(`/etc/eclipse/conocidas`); another key under a known machine's name is
-flagged as an impostor. IPv4 only for now.
+A machine still heard is challenged again every 60 s; a goodbye (TTL 0)
+only makes it be challenged at once, and one that does not answer leaves
+the list, as does one not proven for 150 s. Limits: packets only from this
+machine's networks, 5 a second per address, 4 announcements per packet,
+one challenge at a time per address and 8 in all, 2 s per challenge, 64
+machines; a visible machine answers at most 4 challenges per address every
+10 s, and only inside its network. What is proven goes to
+`/run/eclipse/faro`. "Visible on the network" (`visible = si` in
+`/etc/eclipse/faro`) starts off, stays in the network it was turned on in
+(`red = 192.168.1.0/24`) and does not turn on without one. In "Machines
+nearby", Enter marks a machine as known (`/etc/eclipse/conocidas`); another
+key under a known machine's name is flagged as an impostor. IPv4 only for
+now.
 
 A change stays gold until `Enter` or APPLY; `Esc` or UNDO drops it. Typing
 searches every setting, in both languages. `lunarpanel --dump PATH:WxH

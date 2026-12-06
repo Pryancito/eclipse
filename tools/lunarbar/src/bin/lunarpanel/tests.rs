@@ -213,6 +213,8 @@ fn a_held_boot_or_program_is_dropped_by_choosing_what_is_in_force() {
 
 #[test]
 fn the_identity_page_fits_its_qr_and_column_in_the_body() {
+    use lunarbar::faro::Visto;
+    use lunarbar::identidad::{self, Identidad};
     let mut p = panel();
     let g = p
         .cat
@@ -221,30 +223,20 @@ fn the_identity_page_fits_its_qr_and_column_in_the_body() {
         .position(|g| g.id == "identidad")
         .unwrap();
     p.pagina(g);
-    let Some(Ok(id)) = p.ident.id else {
+    let Some(Ok(id)) = p.ident.id.clone() else {
         panic!("{:?}", p.ident.id)
     };
-    let n = id.qr().len() as i32;
-    // Three machines heard, for the list.
-    let (a, b) = (
-        lunarbar::faro::Anuncio {
-            id: lunarbar::identidad::Identidad::de_semilla(&[1; 32]),
-            nombre: "taller".into(),
-            ip: [192, 168, 1, 2].into(),
-            t: 0,
-        },
-        lunarbar::faro::Anuncio {
-            id: lunarbar::identidad::Identidad::de_semilla(&[2; 32]),
-            nombre: "lab".into(),
-            ip: [192, 168, 1, 3].into(),
-            t: 0,
-        },
-    );
+    let n = id.huella().qr().len() as i32;
+    assert_eq!(n, 33);
+    // Two machines proven, for the list.
     let ahora = lunarbar::faro::ahora();
-    let vistos: Vec<_> = [a.clone(), b]
-        .into_iter()
-        .map(|anuncio| lunarbar::faro::Visto { anuncio, visto: ahora })
-        .collect();
+    let visto = |s: u8, nombre: &str, ip: [u8; 4]| Visto {
+        huella: Identidad::de_semilla(&[s; 32]).huella(),
+        nombre: nombre.into(),
+        ip: ip.into(),
+        visto: ahora,
+    };
+    let vistos = vec![visto(1, "taller", [192, 168, 1, 2]), visto(2, "lab", [192, 168, 1, 3])];
     std::fs::write(&p.ident.rutas.cerca, lunarbar::faro::texto_cerca(&vistos)).unwrap();
     p.ident.refresca();
     assert_eq!(p.ident.cerca.len(), 2);
@@ -257,7 +249,9 @@ fn the_identity_page_fits_its_qr_and_column_in_the_body() {
         assert_eq!(qw, (n + 8) * il.paso, "four modules of quiet zone");
         assert!(qx >= bx && qy >= by && qy + qh <= by + bh, "{w}x{h}");
         assert!(il.col >= qx + qw && il.col % 4 == 0 && il.val % 4 == 0);
-        for r in [il.interruptor, il.regenera].iter().chain(&il.filas) {
+        let bars = identidad::BARRAS as i32 * il.barra.0;
+        assert!(il.val + bars <= bx + bw, "{w}x{h}: the signature's 48 bars");
+        for r in [il.interruptor].iter().chain(&il.botones).chain(&il.filas) {
             assert!(
                 r.0 + r.2 <= bx + bw && r.1 + r.3 <= by + bh,
                 "{w}x{h}: {r:?}"
@@ -276,7 +270,7 @@ fn the_identity_page_fits_its_qr_and_column_in_the_body() {
     assert_eq!(lunarbar::faro::visible(&p.ident.rutas.conf), hay_red);
     assert_eq!(p.ident.visible, hay_red);
     p.alterna_conocida(0);
-    assert_eq!(p.ident.conocidas, vec![(a.id, "taller".to_string())]);
+    assert_eq!(p.ident.conocidas, vec![(vistos[0].huella, "taller".to_string())]);
     p.alterna_conocida(0);
     assert!(p.ident.conocidas.is_empty());
     // A second visit reads the same key back.
@@ -284,13 +278,40 @@ fn the_identity_page_fits_its_qr_and_column_in_the_body() {
     p.ident.id = None;
     p.carga_ident();
     assert_eq!(p.ident.id, antes);
-    // REGENERAR asks first, then makes another key.
+
+    // EXPORTAR asks first, then shows the copy of the seed.
+    p.exporta();
+    assert!(p.ident.copia.is_none());
+    p.exporta();
+    let copia = p.ident.copia.clone().expect("the copy shown");
+    assert_eq!(copia.len(), 55);
+    draw(&mut Canvas::new(1280, 720), 1280, 720, &p);
+
+    // REGENERAR asks first, then makes another key, and hides the copy.
     p.regenera();
-    assert!(p.ident.confirma);
+    assert_eq!(p.ident.confirma, Some(ident::Pide::Regenerar));
+    assert!(p.ident.copia.is_none());
     assert_eq!(p.ident.id, antes);
     p.regenera();
-    assert!(!p.ident.confirma);
+    assert!(p.ident.confirma.is_none());
     assert_ne!(p.ident.id, antes);
+
+    // IMPORTAR with that copy brings the first key back: a bad copy is
+    // refused, a good one asks once.
+    p.abre_importa();
+    p.ident.tecleo = Some("abcde".into());
+    p.importa();
+    assert!(p.ident.confirma.is_none());
+    assert_ne!(p.ident.id, antes);
+    p.ident.tecleo = Some(copia.to_lowercase());
+    draw(&mut Canvas::new(1280, 720), 1280, 720, &p);
+    p.importa();
+    assert_eq!(p.ident.confirma, Some(ident::Pide::Importar));
+    assert_ne!(p.ident.id, antes);
+    p.importa();
+    assert_eq!(p.ident.id, antes);
+    assert!(p.ident.tecleo.is_none());
+
     if let Some(f) = p
         .cat
         .claves

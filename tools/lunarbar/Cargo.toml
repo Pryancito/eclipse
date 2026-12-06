@@ -50,11 +50,12 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 # cursor-shape-v1 (staging): a proper arrow/hand pointer over the bar without
 # shipping cursor themes. Already in the tree via wayland-protocols-wlr.
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
-# The machine's identity (src/identidad.rs): an Ed25519 key, the SHA-256
-# its fingerprint and signature bars come from, and the QR code it is shown
-# as. All pure Rust with no system dependencies, so the binaries stay static;
-# the seed comes from /dev/urandom, read by hand, so no `getrandom` either.
-ed25519-compact = { version = "2.1", default-features = false, features = ["std"] }
+# The machine's identity (src/identidad.rs): an ML-DSA-87 key (FIPS 204,
+# what CNSA 2.0 asks for), the SHA-384 its code, fingerprint and signature
+# bars come from, and the QR code it is shown as. All pure Rust with no
+# system dependencies, so the binaries stay static; the seed comes from
+# /dev/urandom, read by hand, so no `getrandom` either.
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc"] }
 sha2 = { version = "0.10", default-features = false }
 qrcodegen = "1.8"
 

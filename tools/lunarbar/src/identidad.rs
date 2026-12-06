@@ -1,47 +1,187 @@
-//! The machine's identity: an Ed25519 key made once, and everything the
-//! control panel shows of it COMPUTED from its public half.
+//! The machine's identity: an ML-DSA-87 key (FIPS 204, the signature
+//! CNSA 2.0 asks for) made once, and everything the control panel shows of
+//! it COMPUTED from its public half.
 //!
-//! - The **code** is `ECLIPSE1:` (the format's version) and, in base32
-//!   (RFC 4648, no padding), the public key followed by the first two bytes
-//!   of SHA-256(key) as a check: 64 characters, all in the QR alphanumeric
-//!   set, so the QR is version 4 (33x33) at correction level M. A typo in a
-//!   code typed by hand fails the check instead of naming another machine.
-//! - The **short fingerprint** is the first four bytes of SHA-256(key), in
-//!   hex: `AFD7-7756`. It tells machines apart in a list; 32 bits can be
-//!   matched by brute force in hours, so it proves nothing.
-//! - The **fingerprint** to check aloud is the first ten bytes (80 bits):
-//!   `AFD7-7756-1C2B-9E40-55A1`.
-//! - The **signature** is 32 bars, one per byte of SHA-256(key); bar `i` is
-//!   `4 + 4·round(h[i]/255·7)` px, so every height sits on the 4 px grid. The
-//!   first four are the fingerprint's bytes.
+//! An ML-DSA-87 public key is 2592 bytes and a signature 4627, too big for
+//! a QR or an mDNS packet, so what a machine is known by is its
+//! **fingerprint**: SHA-384 of the public key. The key itself travels only
+//! when it is asked for ([`crate::faro`]), and is checked against it.
 //!
-//! The secret half never leaves [`FICHERO`] (mode 0600): only its seed is
-//! stored, and the public key is derived from it every time it is read.
-//! Beside it the file keeps the network card the key was made on
+//! - The **code** is `ECLIPSE2:` (the format's version) and, in base32
+//!   (RFC 4648, no padding), the 48 bytes of the fingerprint followed by
+//!   the first two bytes of SHA-384(fingerprint) as a check: 89 characters,
+//!   all in the QR alphanumeric set, so the QR is version 4 (33x33) at
+//!   correction level M. A typo fails the check instead of naming another
+//!   machine.
+//! - The **short fingerprint** is its first four bytes, in hex:
+//!   `AFD7-7756`. It tells machines apart in a list and proves nothing.
+//! - The **fingerprint to check aloud** is the first ten bytes (80 bits).
+//! - The **signature** is 48 bars, one per byte; bar `i` is
+//!   `4 + 4·round(h[i]/255·7)` px, so every height sits on the 4 px grid.
+//!
+//! The keys live in `~/.e-keys/` (mode 0700): `ml-dsa-87` holds only the
+//! 32-byte seed FIPS 204 derives the whole key from (mode 0600), and
+//! `ml-dsa-87.pub` the public key, written for other programs to read. The
+//! seed can be copied out as a 55-letter code ([`copia`]) and typed back
+//! after a reinstall ([`importa`]) to keep the same identity. Beside the
+//! seed the file keeps the network card it was made or imported on
 //! (`maquina`), so a disk copied to another machine says so instead of
 //! quietly giving both the same identity.
 
+use std::fmt;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use sha2::{Digest, Sha256};
+use ml_dsa::signature::{Keypair, Signer, Verifier};
+use ml_dsa::{MlDsa87, Seed, Signature, SigningKey, VerifyingKey};
+use sha2::{Digest, Sha384};
 
-/// Where the seed lives.
-pub const FICHERO: &str = "/etc/eclipse/identidad";
+/// The keys' folder, in the home folder.
+pub const CARPETA: &str = ".e-keys";
+/// The algorithm, and the name of its files there.
+pub const ALGORITMO: &str = "ml-dsa-87";
+/// Bytes of a public key and of a signature (FIPS 204, ML-DSA-87).
+pub const PUBLICA: usize = 2592;
+pub const FIRMA: usize = 4627;
 /// What every code starts with.
-pub const PREFIJO: &str = "ECLIPSE1:";
-/// Bytes of SHA-256(key) a code carries as its check.
+pub const PREFIJO: &str = "ECLIPSE2:";
+/// Bytes of check a code, and a copy of the seed, carry.
 const CHECK: usize = 2;
-/// How many bars the signature has: one per byte of SHA-256.
-pub const BARRAS: usize = 32;
+/// How many bars the signature has: one per byte of SHA-384.
+pub const BARRAS: usize = 48;
 
 const B32: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-/// This machine's key, public half.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// `~/.e-keys`: `$HOME`'s, or root's when there is none (the desktop and
+/// the beacon run as root).
+pub fn carpeta() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "/root".into());
+    Path::new(&home).join(CARPETA)
+}
+
+/// Where the seed lives: `~/.e-keys/ml-dsa-87`.
+pub fn fichero() -> PathBuf {
+    carpeta().join(ALGORITMO)
+}
+
+/// SHA-384 of a public key: what a machine is known by.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Huella(pub [u8; 48]);
+
+impl fmt::Debug for Huella {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Huella({})", self.larga())
+    }
+}
+
+fn sha384(b: &[u8]) -> [u8; 48] {
+    Sha384::digest(b).into()
+}
+
+impl Huella {
+    pub fn de_publica(publica: &[u8]) -> Self {
+        Huella(sha384(publica))
+    }
+
+    /// `ECLIPSE2:` + the fingerprint and its check, in base32.
+    pub fn codigo(&self) -> String {
+        let mut b = self.0.to_vec();
+        b.extend_from_slice(&sha384(&self.0)[..CHECK]);
+        format!("{PREFIJO}{}", base32(&b))
+    }
+
+    /// The fingerprint a code names, if it is one.
+    pub fn de_codigo(s: &str) -> Option<Self> {
+        let t = s.trim();
+        let resto = t
+            .get(..PREFIJO.len())
+            .filter(|p| p.eq_ignore_ascii_case(PREFIJO))
+            .map(|_| &t[PREFIJO.len()..])?;
+        let b = de_base32(resto)?;
+        let (h, check) = (b.get(..48)?, b.get(48..)?);
+        let h: [u8; 48] = h.try_into().ok()?;
+        (check == &sha384(&h)[..CHECK]).then_some(Huella(h))
+    }
+
+    /// The first four bytes: `AFD7-7756`. A name for a list, not a proof.
+    pub fn corta(&self) -> String {
+        hex_en_grupos(&self.0[..4])
+    }
+
+    /// The first ten bytes, 80 bits: what is compared aloud.
+    pub fn larga(&self) -> String {
+        hex_en_grupos(&self.0[..10])
+    }
+
+    /// The code as a QR: `size` rows of `size` modules, `true` is dark.
+    pub fn qr(&self) -> Vec<Vec<bool>> {
+        use qrcodegen::{QrCode, QrCodeEcc};
+        let Ok(q) = QrCode::encode_text(&self.codigo(), QrCodeEcc::Medium) else {
+            return Vec::new();
+        };
+        let n = q.size();
+        (0..n)
+            .map(|y| (0..n).map(|x| q.get_module(x, y)).collect())
+            .collect()
+    }
+}
+
+/// A public key.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Identidad {
-    pub publica: [u8; 32],
+    pub publica: Box<[u8; PUBLICA]>,
+}
+
+impl fmt::Debug for Identidad {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Identidad({})", self.huella().larga())
+    }
+}
+
+fn clave(semilla: &[u8; 32]) -> SigningKey<MlDsa87> {
+    SigningKey::<MlDsa87>::from_seed(&Seed::from(*semilla))
+}
+
+impl Identidad {
+    /// The identity a seed makes (FIPS 204, ML-DSA.KeyGen_internal).
+    pub fn de_semilla(semilla: &[u8; 32]) -> Self {
+        let pk = clave(semilla).verifying_key().encode();
+        let mut publica = Box::new([0u8; PUBLICA]);
+        publica.copy_from_slice(&pk);
+        Identidad { publica }
+    }
+
+    /// A public key as it came over the network, if it is one's size.
+    pub fn de_bytes(b: &[u8]) -> Option<Self> {
+        let publica: Box<[u8; PUBLICA]> = b.to_vec().into_boxed_slice().try_into().ok()?;
+        Some(Identidad { publica })
+    }
+
+    pub fn huella(&self) -> Huella {
+        Huella::de_publica(&self.publica[..])
+    }
+}
+
+/// `msg` signed with the key `semilla` makes: ML-DSA-87, deterministic,
+/// empty context.
+pub fn firma(semilla: &[u8; 32], msg: &[u8]) -> Vec<u8> {
+    let s: Signature<MlDsa87> = clave(semilla).sign(msg);
+    s.encode().to_vec()
+}
+
+/// Whether `sig` is `msg` signed by the key `id`.
+pub fn verifica(id: &Identidad, msg: &[u8], sig: &[u8]) -> bool {
+    let Ok(sig) = Signature::<MlDsa87>::try_from(sig) else {
+        return false;
+    };
+    let Ok(enc) = (&id.publica[..]).try_into() else {
+        return false;
+    };
+    VerifyingKey::<MlDsa87>::decode(enc).verify(msg, &sig).is_ok()
 }
 
 /// `bytes` in base32 without padding.
@@ -62,8 +202,9 @@ pub fn base32(bytes: &[u8]) -> String {
     out
 }
 
-/// The bytes of a base32 text without padding, case and spaces ignored;
-/// `None` when a character is not base32 or the leftover bits are not zero.
+/// The bytes of a base32 text without padding, case, spaces and dashes
+/// ignored; `None` when a character is not base32 or the leftover bits are
+/// not zero.
 pub fn de_base32(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let (mut acc, mut bits) = (0u32, 0u32);
@@ -82,72 +223,22 @@ pub fn de_base32(s: &str) -> Option<Vec<u8>> {
     (acc == 0).then_some(out)
 }
 
-impl Identidad {
-    /// The identity a seed makes.
-    pub fn de_semilla(semilla: &[u8; 32]) -> Self {
-        let kp = ed25519_compact::KeyPair::from_seed(ed25519_compact::Seed::new(*semilla));
-        Identidad { publica: *kp.pk }
+/// `bytes` in base64 with padding (RFC 4648 §4).
+pub fn base64(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for c in bytes.chunks(3) {
+        let n = (c[0] as u32) << 16
+            | (*c.get(1).unwrap_or(&0) as u32) << 8
+            | *c.get(2).unwrap_or(&0) as u32;
+        for k in 0..4 {
+            if k <= c.len() {
+                out.push(B64[(n >> (18 - 6 * k) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
     }
-
-    /// `ECLIPSE1:` + the public key and its check, in base32.
-    pub fn codigo(&self) -> String {
-        let mut b = self.publica.to_vec();
-        b.extend_from_slice(&self.resumen()[..CHECK]);
-        format!("{PREFIJO}{}", base32(&b))
-    }
-
-    /// The identity a code names, if it is one: what another machine's code
-    /// is read back as.
-    pub fn de_codigo(s: &str) -> Option<Self> {
-        let t = s.trim();
-        let resto = t
-            .get(..PREFIJO.len())
-            .filter(|p| p.eq_ignore_ascii_case(PREFIJO))
-            .map(|_| &t[PREFIJO.len()..])?;
-        let b = de_base32(resto)?;
-        let (k, check) = (b.get(..32)?, b.get(32..)?);
-        let id = Identidad {
-            publica: k.try_into().ok()?,
-        };
-        (check == &id.resumen()[..CHECK]).then_some(id)
-    }
-
-    /// SHA-256 of the public key: the signature's bars.
-    pub fn resumen(&self) -> [u8; 32] {
-        Sha256::digest(self.publica).into()
-    }
-
-    /// The first four bytes of [`Identidad::resumen`]: `AFD7-7756`. A
-    /// name for a list, not a proof.
-    pub fn huella(&self) -> String {
-        hex_en_grupos(&self.resumen()[..4])
-    }
-
-    /// The first ten bytes, 80 bits: what is compared aloud.
-    pub fn huella_larga(&self) -> String {
-        hex_en_grupos(&self.resumen()[..10])
-    }
-
-    /// The public key in base32, in groups of four characters.
-    pub fn grupos(&self) -> Vec<String> {
-        base32(&self.publica)
-            .as_bytes()
-            .chunks(4)
-            .map(|c| String::from_utf8_lossy(c).into_owned())
-            .collect()
-    }
-
-    /// The code as a QR: `size` rows of `size` modules, `true` is dark.
-    pub fn qr(&self) -> Vec<Vec<bool>> {
-        use qrcodegen::{QrCode, QrCodeEcc};
-        let Ok(q) = QrCode::encode_text(&self.codigo(), QrCodeEcc::Medium) else {
-            return Vec::new();
-        };
-        let n = q.size();
-        (0..n)
-            .map(|y| (0..n).map(|x| q.get_module(x, y)).collect())
-            .collect()
-    }
+    out
 }
 
 /// `bytes` in upper hex, four digits to a group.
@@ -159,8 +250,30 @@ fn hex_en_grupos(bytes: &[u8]) -> String {
         .join("-")
 }
 
+/// A bar's height for byte `b`: 4 to 32 px, on the 4 px grid.
+pub fn alto_barra(b: u8) -> i32 {
+    4 + 4 * (b as f32 / 255.0 * 7.0).round() as i32
+}
+
+/// The seed as a code to write down: base32 of the seed and two bytes of
+/// SHA-384(seed) as a check, 55 letters. Whoever has it IS this machine.
+pub fn copia(semilla: &[u8; 32]) -> String {
+    let mut b = semilla.to_vec();
+    b.extend_from_slice(&sha384(semilla)[..CHECK]);
+    base32(&b)
+}
+
+/// The seed a copy names, spaces, dashes and case ignored; `None` when it
+/// is not one or its check fails.
+pub fn de_copia(s: &str) -> Option<[u8; 32]> {
+    let b = de_base32(s)?;
+    let (sem, check) = (b.get(..32)?, b.get(32..)?);
+    let sem: [u8; 32] = sem.try_into().ok()?;
+    (check == &sha384(&sem)[..CHECK] && sem.iter().any(|&x| x != 0)).then_some(sem)
+}
+
 /// The seed in `path`, `None` when there is none yet: what the beacon
-/// signs its announcements with. Nothing else reads it.
+/// signs with. Nothing else reads it.
 pub fn semilla(path: &Path) -> io::Result<Option<[u8; 32]>> {
     match std::fs::read_to_string(path) {
         Ok(t) => semilla_de(&t)
@@ -171,25 +284,6 @@ pub fn semilla(path: &Path) -> io::Result<Option<[u8; 32]>> {
     }
 }
 
-/// `msg` signed with the key `semilla` makes (Ed25519, deterministic).
-pub fn firma(semilla: &[u8; 32], msg: &[u8]) -> [u8; 64] {
-    let kp = ed25519_compact::KeyPair::from_seed(ed25519_compact::Seed::new(*semilla));
-    *kp.sk.sign(msg, None)
-}
-
-/// Whether `sig` is `msg` signed by the key whose public half is `id`.
-pub fn verifica(id: &Identidad, msg: &[u8], sig: &[u8; 64]) -> bool {
-    ed25519_compact::PublicKey::new(id.publica)
-        .verify(msg, &ed25519_compact::Signature::new(*sig))
-        .is_ok()
-}
-
-/// Height in px of the signature bar for byte `b`: 4 to 32, on the 4 px grid.
-pub fn alto_barra(b: u8) -> i32 {
-    4 + 4 * (b as f64 / 255.0 * 7.0).round() as i32
-}
-
-/// The seed in a file's text: the `semilla = …` line.
 fn semilla_de(texto: &str) -> Option<[u8; 32]> {
     texto
         .lines()
@@ -204,9 +298,8 @@ pub fn carga(path: &Path) -> io::Result<Option<Identidad>> {
     Ok(semilla(path)?.map(|s| Identidad::de_semilla(&s)))
 }
 
-/// Makes a new identity from `/dev/urandom` and writes it to `path`
-/// (mode 0600, through a file beside it renamed over, so a machine never
-/// ends up with half a key). Replaces the one there was.
+/// Makes a new identity from `/dev/urandom` and writes it to `path`.
+/// Replaces the one there was.
 pub fn crea(path: &Path) -> io::Result<Identidad> {
     let mut semilla = [0u8; 32];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut semilla)?;
@@ -217,9 +310,22 @@ pub fn crea(path: &Path) -> io::Result<Identidad> {
     Ok(Identidad::de_semilla(&semilla))
 }
 
+/// Writes the seed a copy names to `path`, tied to this machine's card:
+/// the same identity after a reinstall.
+pub fn importa(path: &Path, codigo: &str) -> io::Result<Identidad> {
+    let semilla = de_copia(codigo)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "copia no válida"))?;
+    escribe(path, &semilla, maquina().as_deref())?;
+    Ok(Identidad::de_semilla(&semilla))
+}
+
+/// Writes `semilla` to `path` (mode 0600, in a folder of mode 0700,
+/// through a file beside it renamed over, so a machine never ends up with
+/// half a key), and the public key beside it as `path.pub`.
 fn escribe(path: &Path, semilla: &[u8; 32], maquina: Option<&str>) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
     let tmp = path.with_extension(format!("nueva.{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
@@ -230,9 +336,9 @@ fn escribe(path: &Path, semilla: &[u8; 32], maquina: Option<&str>) -> io::Result
         .open(&tmp)?;
     write!(
         f,
-        "# Eclipse OS: la clave de esta máquina. No la compartas: quien tenga\n\
-         # esta semilla puede hacerse pasar por ella. El panel de control\n\
-         # (Identidad) la crea y la regenera.\n\
+        "# Eclipse OS: la clave ML-DSA-87 de esta máquina (FIPS 204). No la\n\
+         # compartas: quien tenga esta semilla puede hacerse pasar por ella.\n\
+         # El panel de control (Identidad) la crea, la copia y la importa.\n\
          semilla = {}\n",
         base32(semilla)
     )?;
@@ -241,7 +347,12 @@ fn escribe(path: &Path, semilla: &[u8; 32], maquina: Option<&str>) -> io::Result
     }
     f.sync_all()?;
     f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    std::fs::rename(&tmp, path)
+    std::fs::rename(&tmp, path)?;
+    let id = Identidad::de_semilla(semilla);
+    let publica = format!("{ALGORITMO} {} {}\n", base64(&id.publica[..]), nombre());
+    let tmp = path.with_extension(format!("pub.nueva.{}", std::process::id()));
+    std::fs::write(&tmp, publica)?;
+    std::fs::rename(&tmp, path.with_extension("pub"))
 }
 
 /// The identity in `path`, made the first time it is asked for.
@@ -306,152 +417,5 @@ pub fn nombre() -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn base32_is_rfc4648_without_padding_and_reads_back() {
-        // RFC 4648 §10.
-        for (t, e) in [
-            ("", ""),
-            ("f", "MY"),
-            ("fo", "MZXQ"),
-            ("foo", "MZXW6"),
-            ("foob", "MZXW6YQ"),
-            ("fooba", "MZXW6YTB"),
-            ("foobar", "MZXW6YTBOI"),
-        ] {
-            assert_eq!(base32(t.as_bytes()), e);
-            assert_eq!(de_base32(e).unwrap(), t.as_bytes());
-            assert_eq!(de_base32(&e.to_lowercase()).unwrap(), t.as_bytes());
-        }
-        assert!(de_base32("MZ1").is_none(), "1 is not base32");
-        assert!(de_base32("MZ").is_none(), "leftover bits must be zero");
-    }
-
-    #[test]
-    fn the_public_key_is_ed25519_of_the_seed() {
-        // RFC 8032 §7.1, test 1.
-        let semilla: [u8; 32] = [
-            0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec,
-            0x2c, 0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03,
-            0x1c, 0xae, 0x7f, 0x60,
-        ];
-        let id = Identidad::de_semilla(&semilla);
-        assert_eq!(
-            id.publica[..4],
-            [0xd7, 0x5a, 0x98, 0x01],
-            "{:02x?}",
-            id.publica
-        );
-        assert_eq!(id.publica[28..], [0xf7, 0x07, 0x51, 0x1a]);
-    }
-
-    #[test]
-    fn a_signature_verifies_only_for_its_key_and_message() {
-        let (a, b) = ([1u8; 32], [2u8; 32]);
-        let sig = firma(&a, b"hola");
-        assert!(verifica(&Identidad::de_semilla(&a), b"hola", &sig));
-        assert!(!verifica(&Identidad::de_semilla(&a), b"hola!", &sig));
-        assert!(!verifica(&Identidad::de_semilla(&b), b"hola", &sig));
-    }
-
-    #[test]
-    fn the_code_is_versioned_checked_and_a_version_4_qr() {
-        let id = Identidad::de_semilla(&[7; 32]);
-        let c = id.codigo();
-        assert_eq!(c.len(), 64);
-        assert!(c.starts_with(PREFIJO));
-        assert!(c[PREFIJO.len()..]
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b"234567".contains(&b)));
-        assert_eq!(Identidad::de_codigo(&c), Some(id));
-        assert_eq!(Identidad::de_codigo(&c.to_lowercase()), Some(id));
-        assert_eq!(Identidad::de_codigo("ECLIPSE1:AAAA"), None);
-        assert_eq!(Identidad::de_codigo(&c[1..]), None);
-        // The old unversioned code is not a code any more.
-        let viejo = format!("ECLIPSE:{}", base32(&id.publica));
-        assert_eq!(Identidad::de_codigo(&viejo), None);
-        // Every single-character typo is caught (2^-16 slips through by
-        // chance; none of these do).
-        let cuerpo = PREFIJO.len();
-        for i in cuerpo..c.len() - 1 {
-            for sust in ['A', 'Q', '7'] {
-                let mut m: Vec<char> = c.chars().collect();
-                if m[i] == sust {
-                    continue;
-                }
-                m[i] = sust;
-                let m: String = m.into_iter().collect();
-                assert_eq!(Identidad::de_codigo(&m), None, "{m}");
-            }
-        }
-        let q = id.qr();
-        assert_eq!(q.len(), 33);
-        assert!(q.iter().all(|r| r.len() == 33));
-        // The three finder patterns' dark corners.
-        assert!(q[0][0] && q[0][32] && q[32][0] && !q[7][7]);
-        assert_eq!(id.grupos().len(), 13);
-        assert!(c[cuerpo..].starts_with(&id.grupos().concat()[..51]));
-    }
-
-    #[test]
-    fn the_fingerprint_is_the_first_bytes_of_sha256() {
-        // SHA-256 of 32 zero bytes starts 66687AAD.
-        let id = Identidad { publica: [0; 32] };
-        assert_eq!(id.huella(), "6668-7AAD");
-        assert_eq!(id.huella_larga().len(), 24);
-        assert!(id.huella_larga().starts_with("6668-7AAD-"));
-        assert_eq!(id.resumen()[..4], [0x66, 0x68, 0x7a, 0xad]);
-    }
-
-    #[test]
-    fn every_bar_is_on_the_grid_from_4_to_32() {
-        assert_eq!(alto_barra(0), 4);
-        assert_eq!(alto_barra(255), 32);
-        for b in 0..=255u8 {
-            let h = alto_barra(b);
-            assert!(h % 4 == 0 && (4..=32).contains(&h));
-        }
-    }
-
-    #[test]
-    fn the_seed_is_written_private_and_read_back() {
-        let dir = std::env::temp_dir().join(format!("identidad-{}", std::process::id()));
-        let path = dir.join("identidad");
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(carga(&path).unwrap(), None);
-        let a = carga_o_crea(&path).unwrap();
-        assert_eq!(carga_o_crea(&path).unwrap(), a, "made once, then read");
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-        assert!(!path
-            .with_extension(format!("nueva.{}", std::process::id()))
-            .exists());
-        let b = crea(&path).unwrap();
-        assert_ne!(a, b, "regenerating makes another key");
-        assert_eq!(carga(&path).unwrap(), Some(b));
-        assert!(!de_otra_maquina(&path), "made here");
-        std::fs::write(&path, "semilla = NO-VALE\n").unwrap();
-        assert!(carga(&path).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_key_made_on_another_card_says_so() {
-        let t = "semilla = X\nmaquina = 52:54:00:12:34:56\n";
-        assert!(!otra(t, Some("52:54:00:12:34:56")));
-        assert!(otra(t, Some("52:54:00:aa:bb:cc")));
-        assert!(!otra(t, None), "a card that cannot be read proves nothing");
-        assert!(!otra("semilla = X\n", Some("52:54:00:aa:bb:cc")), "older files");
-
-        let dir = std::env::temp_dir().join(format!("maquina-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        for (n, a) in [("lo", "00:00:00:00:00:00"), ("eth1", "02:00:00:00:00:02"), ("eth0", "02:00:00:00:00:01")] {
-            std::fs::create_dir_all(dir.join(n)).unwrap();
-            std::fs::write(dir.join(n).join("address"), format!("{a}\n")).unwrap();
-        }
-        assert_eq!(maquina_en(&dir).as_deref(), Some("02:00:00:00:00:01"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+#[path = "identidad_tests.rs"]
+mod tests;
