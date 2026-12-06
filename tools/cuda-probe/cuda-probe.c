@@ -1090,7 +1090,8 @@ static int deep_peer(CUdevice d0, CUdevice d1, int can_peer)
         memset(back, 0, DEEP_BYTES);
         deep_begin("peer (cuMemcpyPeer)");
         ok = ok && deep_call("cuCtxSetCurrent", d_ctx_set(c1)) &&
-             deep_call("HtoD (clear)", d_htod(a1, back, DEEP_BYTES));
+             deep_call("HtoD (clear)", d_htod(a1, back, DEEP_BYTES)) &&
+             deep_call("sync", d_ctx_sync()); // a pageable HtoD may still be in flight
         double t0 = now_us();
         ok = ok && deep_call("cuMemcpyPeer", d_copy_peer(a1, c1, a0, c0, DEEP_BYTES)) &&
              deep_call("sync", d_ctx_sync());
