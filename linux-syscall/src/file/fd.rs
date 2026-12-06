@@ -640,7 +640,7 @@ impl Syscall<'_> {
     }
 
     /// [`openat`](Self::openat) of a path already read from the caller.
-    fn openat_path(
+    pub(super) fn openat_path(
         &self,
         dir_fd: FileDesc,
         path: &str,

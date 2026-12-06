@@ -470,6 +470,13 @@ impl MNode {
         }
     }
 
+    /// Which mount this node was reached through: two nodes with the same
+    /// answer are on the same mount (a bind mount of the same filesystem is
+    /// another one). Only compared, never dereferenced.
+    pub fn mount_id(&self) -> usize {
+        Arc::as_ptr(&self.vfs) as usize
+    }
+
     /// Whether `self` and `other` are one node: the same inode of the same
     /// mounted filesystem. An inode number alone names a node only within its
     /// filesystem, and every filesystem here reports `dev` 0.
