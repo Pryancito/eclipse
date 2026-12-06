@@ -2,7 +2,9 @@
 
 `eshell taller-rtx` opens a terminal on another Eclipse machine on the local
 network; `eshell taller-rtx -- command` runs one command and returns its
-output. All the cryptography is CNSA 2.0: ML-KEM-1024, ML-DSA-87, SHA-384
+output. With no terminal in front (`echo ls | eshell taller-rtx`), the other
+side reads what comes as a script. `~.` right after Enter cuts the session
+from this end, as in ssh. All the cryptography is CNSA 2.0: ML-KEM-1024, ML-DSA-87, SHA-384
 and AES-256. OpenSSH stays in the image for machines that are not Eclipse
 ([README-desktop](README-desktop.en.md#ssh-openssh)); it cannot be CNSA 2.0.
 
@@ -36,7 +38,8 @@ client is `lunarpanel --eshell` behind the wrapper `/usr/local/bin/eshell`.
 | An Eclipse machine not known, or known without "may come in" | complete the handshake | the server checks the lists before opening anything |
 | Whoever stole an old signing key | sign as that machine | serial lower than the one seen: revoked; expired aval: out |
 | Whoever records today to decrypt with a quantum computer | keep the traffic | the whole exchange is post-quantum, no X25519 to depend on |
-| Flooding (connections, half handshakes, sessions) | spend CPU and memory | 10 s for the whole handshake, 8 sessions, 2 per machine, 30 min idle, frames of 64 KiB at most |
+| Flooding (connections, half handshakes, sessions) | spend CPU and memory, fill the record | 10 s for the whole handshake and 10 more to ask what to open, 8 handshakes at once and 2 per address, 8 sessions, 2 per machine, 30 min idle, frames of 64 KiB at most, one failed handshake recorded every 10 s at most |
+| Whoever sets the clock back (fake NTP) | pass an expired aval as current | with the clock before 2026 eshell does not handshake; the highest signing serial seen still holds |
 | Replaying a recorded session | resend it | both sides' nonces and the ephemeral key: another transcript, other keys |
 
 ### What it does not protect
@@ -77,11 +80,11 @@ A (client)                                       B (server)
 - **Credential**: public root (2592 bytes), signing aval and encryption aval
   ([`llaves`](../tools/lunarbar/src/llaves.rs)). Checked: SHA-384 of the
   root = the fingerprint; both avales signed by that root, for the right
-  use, current; serial no lower than the highest seen.
+  use, current; signing serial no lower than the highest the beacon saw.
 - **Transcript**: `h` = SHA-384 of `"eshell-1"` and of each part as it
-  travelled, in order, each preceded by its length. `h₂` closes it after
-  message 2 without the signature; `h₃`, after message 3 without the
-  signature.
+  travelled, in order, each preceded by its length: message 1, message 2
+  without the signature, B's signature, and `ctB`. `h₂` is the value after
+  message 2 without the signature; `h₃`, after `ctB`.
 - **Signatures**: with the signing key of its aval, over
   `"eshell-1 firma B\n" ‖ h₂` and `"eshell-1 firma A\n" ‖ h₃`. The prefixes
   differ from the beacon's (`eclipse-faro-5`) and the avales'
@@ -100,14 +103,17 @@ A (client)                                       B (server)
 
 A failure in the handshake closes the connection without telling the other
 side why; the record does say it. After the handshake, inside the encrypted
-channel, A asks with `ABRE` for a terminal or a command and B answers
-`RESPUESTA`: 0 if it may come in, or why not (1 not known, 2 without "may
-come in", 3 sessions full, 4 could not open). Only one who has proven who
+channel, A asks with `ABRE` for a terminal (mode 0), a command (1) or the
+screen (2, reserved for `eshell --wayland`) and B answers `RESPUESTA`: 0 if
+it may come in, or why not (1 not known, 2 without "may come in", 3
+sessions full, 4 could not open, 5 no screen offered: a minimal Eclipse
+without Wayland). Only one who has proven who
 it is gets to learn that.
 
 ## Record
 
 `/var/log/eshell.log`, one tab-separated line per event, with time, event
 (`entra`, `sale`, `rechazada`, `cortada`), name, fingerprint, IP and the
-reason or the duration. `lunarmon` shows it in the ACCESS tab with the open
-sessions (`/run/eclipse/eshell`).
+reason or the duration; only root reads it. `lunarmon` shows it in the
+ACCESS tab (`lunarmon --accesos`) with the open sessions
+(`/run/eclipse/eshell`).

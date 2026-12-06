@@ -797,7 +797,7 @@ pub fn ahora() -> u64 {
         .unwrap_or(0)
 }
 
-fn escribe_atomico(path: &Path, texto: &str) -> io::Result<()> {
+pub(crate) fn escribe_atomico(path: &Path, texto: &str) -> io::Result<()> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }

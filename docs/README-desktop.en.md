@@ -636,10 +636,11 @@ threat model: [eshell.en.md](eshell.en.md).
   proven, and goes on only if the other one is the fingerprint asked for.
 - **Server off by default**: `eshell.service.off`; the panel's Services
   page turns it on. It listens on TCP 5381 (`/etc/hunter/ports` expects it).
-- **Limits**: 10 s for the handshake, 8 sessions, 2 per machine, 30 min
-  without traffic.
+- **Limits**: 10 s for the handshake, 2 handshakes at once per address, 8
+  sessions, 2 per machine, 30 min without traffic. `~.` after Enter cuts
+  the session from this end.
 - **Record**: `/var/log/eshell.log`; `lunarmon` shows it in the ACCESS tab
-  with the open sessions.
+  (`lunarmon --accesos`) with the open sessions.
 
 ## The panel and system stability
 

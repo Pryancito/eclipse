@@ -112,7 +112,7 @@ impl Prueba {
         let servidor = std::thread::spawn(move || {
             let (s, _) = l.accept().unwrap();
             let cuenta = Mutex::new(Cuenta::default());
-            let saludos = AtomicUsize::new(1);
+            let saludos = Mutex::new(Saludos::default());
             atiende(s, &dir_b, &cuenta, &saludos, 1, &rutas);
         });
         let s = TcpStream::connect(("127.0.0.1", puerto)).unwrap();
@@ -216,4 +216,77 @@ fn a_terminal_opens_on_a_pty() {
     servidor.join().unwrap();
     assert!(String::from_utf8_lossy(&out).contains("30 100"), "{}", String::from_utf8_lossy(&out));
     assert_eq!(codigo, Some(4));
+}
+
+#[test]
+fn a_name_is_the_owners_label_first_and_never_an_unknown_ones() {
+    let (a, b, x) = (Identidad::de_semilla(&[4; 32]).huella(), Identidad::de_semilla(&[5; 32]).huella(), Identidad::de_semilla(&[6; 32]).huella());
+    let v = |h: Huella, nombre: &str, ip: [u8; 4]| Visto { huella: h, nombre: nombre.into(), ip: ip.into(), visto: 0, serie: 3, revocada: false };
+    // B announces A's name; an unknown X does too and sorts first.
+    let cerca = [v(x, "taller", [10, 0, 0, 9]), v(a, "taller", [10, 0, 0, 1]), v(b, "taller", [10, 0, 0, 2])];
+    let conocidas = [(a, "taller".to_string()), (b, "portatil".to_string())];
+    let d = busca("Taller", &cerca, &conocidas).unwrap();
+    assert_eq!((d.huella, d.nombre.as_str()), (a, "taller"));
+    assert_eq!(busca("portatil", &cerca, &conocidas).unwrap().huella, b);
+    // Two known ones answering to a name nobody labelled: said, not guessed.
+    let conocidas = [(a, "uno".to_string()), (b, "dos".to_string())];
+    assert!(busca("taller", &cerca, &conocidas).unwrap_err().contains("más de una"));
+    assert!(busca("10.0.0.9", &cerca, &conocidas).unwrap_err().contains("no es una máquina conocida"));
+}
+
+#[test]
+fn tilde_dot_after_enter_cuts_and_nowhere_else() {
+    let mut e = Escape::default();
+    assert!(!e.corta(b"ls ~.\r"));
+    assert!(e.corta(b"~."));
+    let mut e = Escape::default();
+    assert!(!e.corta(b"echo\r~"));
+    assert!(e.corta(b"."));
+}
+
+#[test]
+fn the_record_takes_no_control_character() {
+    let l = linea_registro(5, "entra", "taller", None, "10.0.0.2".parse().unwrap(), "orden: \x1b]0;x\x07\rrm");
+    assert!(!l.trim_end_matches('\n').chars().any(|c| c.is_control() && c != '\t'), "{l:?}");
+}
+
+#[test]
+fn asking_for_the_screen_gets_a_clear_no() {
+    let p = Prueba::new("pantalla");
+    p.conoce_y_deja(true, true);
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let puerto = l.local_addr().unwrap().port();
+    let (dir_b, rutas) = (p.dir_b.clone(), p.rutas.clone());
+    let servidor = std::thread::spawn(move || {
+        let (s, _) = l.accept().unwrap();
+        atiende(s, &dir_b, &Mutex::new(Cuenta::default()), &Mutex::new(Saludos::default()), 1, &rutas);
+    });
+    let s = TcpStream::connect(("127.0.0.1", puerto)).unwrap();
+    let b = Mias::de(&p.dir_b).unwrap().unwrap();
+    let hecho = saluda(&mut &s, &p.a(), &b.huella(), faro::ahora(), &HashMap::new(), &mut Urandom).unwrap();
+    let (mut e, mut r) = hecho.canal.parte();
+    e.envia(&mut &s, Tipo::Abre, &[MODO_PANTALLA, 0, 24, 0, 80, 0]).unwrap();
+    assert_eq!(r.recibe(&mut &s).unwrap(), (Tipo::Respuesta, vec![No::SinPantalla as u8]));
+    servidor.join().unwrap();
+}
+
+#[test]
+fn the_cut_works_while_the_child_does_not_read_its_input() {
+    let p = Prueba::new("atasco");
+    p.conoce_y_deja(true, true);
+    let (s, mut e, mut r, resp, servidor) = p.abre(&orden("sleep 60"));
+    assert_eq!(resp, [0]);
+    // More than a pipe holds: the server's writer blocks on it.
+    let bloque = vec![b'x'; MAX_DATOS];
+    for _ in 0..12 {
+        e.envia(&mut &s, Tipo::Datos, &bloque).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let t = Instant::now();
+    alterna_entra(&p.rutas.entran, &p.a().huella(), "portatil").unwrap();
+    let _ = hasta_el_fin(&s, &mut r);
+    servidor.join().unwrap();
+    assert!(t.elapsed() < Duration::from_secs(6), "{:?}", t.elapsed());
+    assert_eq!(p.registro().last().unwrap().que, "cortada");
+    assert!(std::fs::read_dir(&p.rutas.sesiones).unwrap().next().is_none());
 }

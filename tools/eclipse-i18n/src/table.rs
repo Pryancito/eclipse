@@ -1271,6 +1271,10 @@ strings! {
         es: "{} · ya no entra: sus sesiones abiertas se cortan",
         en: "{} · no longer comes in: its open sessions are cut",
     },
+    panel_id_enter_revoked => {
+        es: "{}: su llave está revocada; no puede entrar",
+        en: "{}: its key is revoked; it may not come in",
+    },
     panel_id_enter_known_first => {
         es: "{}: márcala antes como conocida (Intro)",
         en: "{}: mark it known first (Enter)",

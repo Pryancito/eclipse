@@ -3,9 +3,9 @@
 //!
 //! The server lets in a machine that is both known (`/etc/eclipse/conocidas`)
 //! and marked "puede entrar" (`/etc/eclipse/entran`), opens a terminal on a
-//! pty or runs one command, and cuts the session the moment the mark goes,
-//! after [`INACTIVIDAD`] with nothing either way, or when its keys stop
-//! holding. Every entry, refusal, exit and cut goes to [`REGISTRO`]; the
+//! pty or runs one command, and cuts the session the moment the mark goes
+//! (or the machine stops being known), or after [`INACTIVIDAD`] with nothing
+//! either way. Its keys are checked at the handshake. Every entry, refusal, exit and cut goes to [`REGISTRO`]; the
 //! sessions open are files in [`SESIONES`], for lunarmon.
 
 use std::collections::HashMap;
@@ -14,7 +14,7 @@ use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,6 +33,14 @@ pub const MAX_SESIONES: usize = 8;
 pub const MAX_POR_MAQUINA: usize = 2;
 /// A session with nothing either way for this long is cut.
 pub const INACTIVIDAD: Duration = Duration::from_secs(30 * 60);
+/// Handshakes at once from one address.
+pub const SALUDOS_POR_IP: usize = 2;
+/// What `ABRE` asks for: a terminal, a command, or the screen (Wayland;
+/// reserved for `eshell --wayland`: a server that has none says
+/// [`No::SinPantalla`]).
+pub const MODO_TERMINAL: u8 = 0;
+pub const MODO_ORDEN: u8 = 1;
+pub const MODO_PANTALLA: u8 = 2;
 
 /// Why the server said no, as the client is told (after the handshake,
 /// inside the channel: nobody who has not proven who they are learns it).
@@ -43,6 +51,7 @@ pub enum No {
     NoEntra = 2,
     Llena = 3,
     NoAbre = 4,
+    SinPantalla = 5,
 }
 
 impl No {
@@ -51,6 +60,7 @@ impl No {
             1 => No::Desconocida,
             2 => No::NoEntra,
             3 => No::Llena,
+            5 => No::SinPantalla,
             _ => No::NoAbre,
         }
     }
@@ -61,6 +71,7 @@ impl No {
             No::NoEntra => format!("{nombre} no te deja entrar"),
             No::Llena => format!("{nombre} tiene todas sus sesiones ocupadas"),
             No::NoAbre => format!("{nombre} no pudo abrir la terminal"),
+            No::SinPantalla => format!("{nombre} no ofrece su pantalla Wayland (edición minimal o sin escritorio)"),
         }
     }
 
@@ -70,6 +81,7 @@ impl No {
             No::NoEntra => "sin «puede entrar»",
             No::Llena => "sesiones llenas",
             No::NoAbre => "no se abrió",
+            No::SinPantalla => "pidió la pantalla",
         }
     }
 }
@@ -105,12 +117,7 @@ pub fn alterna_entra(path: &Path, h: &Huella, nombre: &str) -> io::Result<bool> 
     if !estaba {
         out += &format!("{} {}\n", h.codigo(), faro::nombre_limpio(nombre));
     }
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    let tmp = path.with_extension(format!("nuevo.{}", std::process::id()));
-    std::fs::write(&tmp, out)?;
-    std::fs::rename(&tmp, path)?;
+    faro::escribe_atomico(path, &out)?;
     Ok(!estaba)
 }
 
@@ -119,7 +126,10 @@ pub fn alterna_entra(path: &Path, h: &Huella, nombre: &str) -> io::Result<bool> 
 /// One line of [`REGISTRO`]: when, what, name, code, ip, and the rest.
 pub fn linea_registro(cuando: u64, que: &str, nombre: &str, h: Option<&Huella>, ip: IpAddr, resto: &str) -> String {
     let codigo = h.map(|h| h.corta()).unwrap_or_else(|| "-".into());
-    format!("{cuando}\t{que}\t{}\t{codigo}\t{ip}\t{}\n", faro::nombre_limpio(nombre), resto.replace(['\t', '\n'], " "))
+    // No control character: not a field or line of its own, and nothing a
+    // terminal reading the file takes as an order.
+    let resto: String = resto.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    format!("{cuando}\t{que}\t{}\t{codigo}\t{ip}\t{resto}\n", faro::nombre_limpio(nombre))
 }
 
 /// The files the server reads and writes: the real ones, or a test's.
@@ -143,11 +153,47 @@ impl Default for Rutas {
 }
 
 fn registra(rutas: &Rutas, linea: &str) {
+    use std::os::unix::fs::OpenOptionsExt;
     let _ = std::fs::create_dir_all(rutas.registro.parent().unwrap_or(Path::new("/")));
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&rutas.registro) {
+    // Root's only: it holds the commands run.
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(&rutas.registro) {
         let _ = f.write_all(linea.as_bytes());
     }
-    eprint!("eshell: {linea}");
+}
+
+/// Failed handshakes cost a line each to anyone who can connect: one every
+/// [`CALLA`] at most, with how many were kept quiet since.
+const CALLA: Duration = Duration::from_secs(10);
+
+fn registra_fallo(rutas: &Rutas, ip: IpAddr, e: &Fallo) {
+    static ULTIMO: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+    let mut u = ULTIMO.lock().unwrap_or_else(|e| e.into_inner());
+    let callados = match *u {
+        Some((t, n)) if t.elapsed() < CALLA => {
+            *u = Some((t, n + 1));
+            return;
+        }
+        Some((_, n)) => n,
+        None => 0,
+    };
+    *u = Some((Instant::now(), 0));
+    drop(u);
+    let mas = if callados > 0 { format!(" (+{callados} sin anotar)") } else { String::new() };
+    registra(rutas, &linea_registro(faro::ahora(), "rechazada", "-", None, ip, &format!("saludo: {e}{mas}")));
+}
+
+/// Keepalive on a session's socket: a peer gone without a word (powered
+/// off, cable pulled) is noticed in about a minute.
+fn vivo(s: &TcpStream) {
+    let fd = s.as_raw_fd();
+    let pon = |nivel, opcion, v: libc::c_int| {
+        // SAFETY: setsockopt on a socket this process owns, an int option.
+        unsafe { libc::setsockopt(fd, nivel, opcion, &v as *const _ as *const libc::c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t) };
+    };
+    pon(libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1);
+    pon(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 30);
+    pon(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 10);
+    pon(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 3);
 }
 
 /// A line of [`REGISTRO`] as read back.
@@ -244,8 +290,8 @@ impl Abre {
         }
         let resto = b.get(6 + l..)?;
         let orden = match modo {
-            0 if resto.is_empty() => None,
-            1 => Some(String::from_utf8(resto.to_vec()).ok()?),
+            MODO_TERMINAL if resto.is_empty() => None,
+            MODO_ORDEN => Some(String::from_utf8(resto.to_vec()).ok()?),
             _ => return None,
         };
         Some(Abre { orden, filas, columnas, term: term.into() })
@@ -265,10 +311,42 @@ struct Cuenta {
     total: usize,
 }
 
+/// Handshakes under way, in all and per address: the costly part, before
+/// anyone has proven anything.
+#[derive(Default)]
+pub(super) struct Saludos {
+    total: usize,
+    por_ip: HashMap<IpAddr, usize>,
+}
+
+impl Saludos {
+    fn entra(m: &Mutex<Saludos>, ip: IpAddr) -> bool {
+        let mut s = m.lock().unwrap_or_else(|e| e.into_inner());
+        let mio = s.por_ip.get(&ip).copied().unwrap_or(0);
+        if s.total >= MAX_SESIONES || mio >= SALUDOS_POR_IP {
+            return false;
+        }
+        s.total += 1;
+        *s.por_ip.entry(ip).or_default() += 1;
+        true
+    }
+
+    fn sale(m: &Mutex<Saludos>, ip: IpAddr) {
+        let mut s = m.lock().unwrap_or_else(|e| e.into_inner());
+        s.total = s.total.saturating_sub(1);
+        if let Some(n) = s.por_ip.get_mut(&ip) {
+            *n -= 1;
+            if *n == 0 {
+                s.por_ip.remove(&ip);
+            }
+        }
+    }
+}
+
 /// The server: never returns.
 pub fn sirve(dir: &Path) -> ! {
     let cuenta = Arc::new(Mutex::new(Cuenta::default()));
-    let saludos = Arc::new(AtomicUsize::new(0));
+    let saludos = Arc::new(Mutex::new(Saludos::default()));
     let ids = Arc::new(AtomicU64::new(1));
     let rutas = Rutas::default();
     let _ = std::fs::create_dir_all(&rutas.sesiones);
@@ -288,43 +366,55 @@ pub fn sirve(dir: &Path) -> ! {
             }
         };
         for s in l.incoming() {
-            let Ok(s) = s else { continue };
-            // Handshakes at once: the expensive part, before anyone has
-            // proven anything.
-            if saludos.load(Ordering::Acquire) >= MAX_SESIONES {
+            let s = match s {
+                Ok(s) => s,
+                Err(_) => {
+                    // Out of descriptors, say: not a loop at full speed.
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+            };
+            let Ok(ip) = s.peer_addr().map(|a| a.ip()) else { continue };
+            if !Saludos::entra(&saludos, ip) {
                 continue;
             }
-            saludos.fetch_add(1, Ordering::AcqRel);
-            let (dir, cuenta, saludos, ids, rutas) = (dir.to_path_buf(), cuenta.clone(), saludos.clone(), ids.clone(), rutas.clone());
-            std::thread::spawn(move || {
+            let (dir, cuenta, saludos2, ids, rutas) = (dir.to_path_buf(), cuenta.clone(), saludos.clone(), ids.clone(), rutas.clone());
+            let hilo = std::thread::Builder::new().name("eshell".into()).spawn(move || {
                 let id = ids.fetch_add(1, Ordering::Relaxed);
-                atiende(s, &dir, &cuenta, &saludos, id, &rutas);
+                atiende(s, &dir, &cuenta, &saludos2, id, &rutas);
             });
+            if hilo.is_err() {
+                Saludos::sale(&saludos, ip);
+            }
         }
     }
 }
 
 /// Takes one connection from the handshake to the end of its session.
-fn atiende(s: TcpStream, dir: &Path, cuenta: &Mutex<Cuenta>, saludos: &AtomicUsize, id: u64, rutas: &Rutas) {
+fn atiende(s: TcpStream, dir: &Path, cuenta: &Mutex<Cuenta>, saludos: &Mutex<Saludos>, id: u64, rutas: &Rutas) {
     let (conocidas, entran_f) = (rutas.conocidas.as_path(), rutas.entran.as_path());
     let ip = s.peer_addr().map(|a| a.ip()).unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     let _ = s.set_write_timeout(Some(PLAZO_SALUDO));
     let hecho = (|| {
+        // A clock not set would take any aval as current.
+        if faro::ahora() < llaves::FIABLE {
+            return Err(Fallo::Credencial("el reloj de esta máquina no está en hora"));
+        }
         let mias = Mias::de(dir).map_err(Fallo::Red)?.ok_or(Fallo::SinLlaves)?;
         let series = llaves::lee_series(&std::fs::read_to_string(dir.join(llaves::SERIES)).unwrap_or_default());
         let mut c = ConFin { s: &s, fin: Instant::now() + PLAZO_SALUDO };
         acoge(&mut c, &mias, faro::ahora(), &series, &mut Urandom)
     })();
-    saludos.fetch_sub(1, Ordering::AcqRel);
+    Saludos::sale(saludos, ip);
     let hecho = match hecho {
         Ok(h) => h,
         Err(e) => {
-            registra(rutas, &linea_registro(faro::ahora(), "rechazada", "-", None, ip, &format!("saludo: {e}")));
+            registra_fallo(rutas, ip, &e);
             let _ = s.shutdown(Shutdown::Both);
             return;
         }
     };
-    let _ = s.set_read_timeout(None);
+    vivo(&s);
     let _ = s.set_write_timeout(Some(Duration::from_secs(30)));
     let h = hecho.otra.raiz.huella();
     let nombre = faro::conocidas(conocidas)
@@ -343,7 +433,7 @@ fn atiende(s: TcpStream, dir: &Path, cuenta: &Mutex<Cuenta>, saludos: &AtomicUsi
         return di_no(no);
     }
     {
-        let mut c = cuenta.lock().unwrap();
+        let mut c = cuenta.lock().unwrap_or_else(|e| e.into_inner());
         let mia = c.por_maquina.get(&h).copied().unwrap_or(0);
         if c.total >= MAX_SESIONES || mia >= MAX_POR_MAQUINA {
             drop(c);
@@ -352,30 +442,29 @@ fn atiende(s: TcpStream, dir: &Path, cuenta: &Mutex<Cuenta>, saludos: &AtomicUsi
         c.total += 1;
         *c.por_maquina.entry(h).or_default() += 1;
     }
-    let libera = || {
-        let mut c = cuenta.lock().unwrap();
-        c.total -= 1;
-        if let Some(n) = c.por_maquina.get_mut(&h) {
-            *n -= 1;
-            if *n == 0 {
-                c.por_maquina.remove(&h);
-            }
+    // The place is given back however this ends, a panic included.
+    let mut plaza = Plaza { cuenta, h, fichero: None };
+    // What to open, within the handshake's time: a peer that says nothing
+    // does not hold a place.
+    let abre = {
+        let mut c = ConFin { s: &s, fin: Instant::now() + PLAZO_SALUDO };
+        match recibe.recibe(&mut c) {
+            // A whole record: the start of one split in two, never sent
+            // by a client that checks its length.
+            Ok((Tipo::Abre, b)) if b.len() >= MAX_DATOS => None,
+            Ok((Tipo::Abre, b)) if b.first() == Some(&MODO_PANTALLA) => return di_no(No::SinPantalla),
+            Ok((Tipo::Abre, b)) => Abre::de(&b),
+            _ => None,
         }
     };
-    let mut leido = &s;
-    let abre = match recibe.recibe(&mut leido) {
-        Ok((Tipo::Abre, b)) => Abre::de(&b),
-        _ => None,
-    };
+    let _ = s.set_read_timeout(None);
     let Some(abre) = abre else {
-        libera();
         let _ = s.shutdown(Shutdown::Both);
         return;
     };
     let hijo = match lanza(&abre) {
         Ok(h) => h,
         Err(e) => {
-            libera();
             registra(rutas, &linea_registro(faro::ahora(), "rechazada", &nombre, Some(&h), ip, &format!("no se abrió: {e}")));
             let _ = envia.lock().map(|mut e| e.envia(&mut &s, Tipo::Respuesta, &[No::NoAbre as u8]));
             let _ = s.shutdown(Shutdown::Both);
@@ -388,10 +477,10 @@ fn atiende(s: TcpStream, dir: &Path, cuenta: &Mutex<Cuenta>, saludos: &AtomicUsi
     registra(rutas, &linea_registro(desde, "entra", &nombre, Some(&h), ip, &que));
     let fichero = rutas.sesiones.join(id.to_string());
     let _ = std::fs::write(&fichero, linea_registro(desde, "abierta", &nombre, Some(&h), ip, &que));
+    plaza.fichero = Some(fichero);
 
     let motivo = sesion(&s, envia, &mut recibe, hijo, &h, conocidas, entran_f);
-    let _ = std::fs::remove_file(&fichero);
-    libera();
+    drop(plaza);
     let dura = faro::ahora().saturating_sub(desde);
     let (que, resto) = match &motivo {
         None => ("sale", format!("{dura} s")),
@@ -399,6 +488,30 @@ fn atiende(s: TcpStream, dir: &Path, cuenta: &Mutex<Cuenta>, saludos: &AtomicUsi
     };
     registra(rutas, &linea_registro(faro::ahora(), que, &nombre, Some(&h), ip, &resto));
     let _ = s.shutdown(Shutdown::Both);
+}
+
+/// A session's place in [`Cuenta`], and its file in [`SESIONES`]: both
+/// given back when it ends.
+struct Plaza<'a> {
+    cuenta: &'a Mutex<Cuenta>,
+    h: Huella,
+    fichero: Option<PathBuf>,
+}
+
+impl Drop for Plaza<'_> {
+    fn drop(&mut self) {
+        if let Some(f) = &self.fichero {
+            let _ = std::fs::remove_file(f);
+        }
+        let mut c = self.cuenta.lock().unwrap_or_else(|e| e.into_inner());
+        c.total = c.total.saturating_sub(1);
+        if let Some(n) = c.por_maquina.get_mut(&self.h) {
+            *n -= 1;
+            if *n == 0 {
+                c.por_maquina.remove(&self.h);
+            }
+        }
+    }
 }
 
 /// What runs for a session: a shell on a pty, or a command on pipes.
@@ -457,6 +570,12 @@ fn lanza(abre: &Abre) -> io::Result<Hijo> {
                 return Err(io::Error::last_os_error());
             }
             let (maestro, esclavo) = unsafe { (OwnedFd::from_raw_fd(m), OwnedFd::from_raw_fd(e)) };
+            // openpty leaves both inheritable: no other child gets them (the
+            // shell's 0, 1 and 2 are copies, made without the flag).
+            for fd in [m, e] {
+                // SAFETY: descriptors this function owns.
+                unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            }
             let sh = shell();
             let mut cmd = Command::new(&sh);
             cmd.arg("-l")
@@ -491,13 +610,29 @@ fn lanza(abre: &Abre) -> io::Result<Hijo> {
     }
 }
 
-/// Sends `sig` to the child and to its process group (it leads one: the
-/// session or the command was started with `setsid`).
+/// Sends `sig` to the child's process group (it leads one: the session or
+/// the command was started with `setsid`). Only the group: once the child
+/// is reaped its pid may be another process's, but a group id is not given
+/// out again while anyone is left in the group.
 fn senal(pid: i32, sig: i32) {
-    // SAFETY: signals to the process this session started and its group.
+    // SAFETY: a signal to the group this session started.
     unsafe {
         libc::kill(-pid, sig);
-        libc::kill(pid, sig);
+    }
+}
+
+/// SIGHUP to the group, and SIGKILL if the child is not gone in 2 s.
+fn acaba(pid: i32, acabado: &AtomicBool) {
+    if acabado.load(Ordering::Acquire) {
+        return;
+    }
+    senal(pid, libc::SIGHUP);
+    let t = Instant::now();
+    while !acabado.load(Ordering::Acquire) && t.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if !acabado.load(Ordering::Acquire) {
+        senal(pid, libc::SIGKILL);
     }
 }
 
@@ -568,6 +703,9 @@ fn sesion(
                     if let Some(s) = &s {
                         let _ = s.shutdown(Shutdown::Both);
                     }
+                    // The child goes from here: the loop below may be stuck
+                    // writing to a child that does not read.
+                    acaba(pid, &acabado);
                     break;
                 }
             }
@@ -611,22 +749,19 @@ fn sesion(
     drop(entrada);
     // The client went, or the session was cut: the child goes too, by
     // force if it does not listen.
-    if !acabado.load(Ordering::Acquire) {
-        senal(pid, libc::SIGHUP);
-        let t = Instant::now();
-        while !acabado.load(Ordering::Acquire) && t.elapsed() < Duration::from_secs(2) {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        if !acabado.load(Ordering::Acquire) {
-            senal(pid, libc::SIGKILL);
-        }
-    }
+    acaba(pid, &acabado);
     let estado = espera.join().ok().flatten();
     // Whatever is left of the group holds a pipe or the pty: gone too.
     senal(pid, libc::SIGKILL);
     drop(hijo.pty.take());
-    for t in salidas {
-        let _ = t.join();
+    // Something that left the group (setsid again) may still hold a pipe:
+    // its reader is not waited for past 2 s, and goes when it does.
+    let t = Instant::now();
+    while salidas.iter().any(|h| !h.is_finished()) && t.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for h in salidas.into_iter().filter(|h| h.is_finished()) {
+        let _ = h.join();
     }
     let codigo = estado.and_then(|e| e.code()).unwrap_or(255);
     let _ = envia.lock().map(|mut e| e.envia(&mut &*s, Tipo::Fin, &codigo.to_be_bytes()));
@@ -646,19 +781,71 @@ pub struct Destino {
 }
 
 /// `quien` (a name or an IP) among the machines the beacon proved, if it is
-/// a known one.
+/// a known one. A name is first this machine's own label for a known one
+/// (`conocidas`), then the name a known one announces; never the name an
+/// unknown one announces, which anyone can choose. Case does not count.
 pub fn busca(quien: &str, cerca: &[faro::Visto], conocidas: &[(Huella, String)]) -> Result<Destino, String> {
-    let v = cerca
-        .iter()
-        .find(|v| v.nombre == quien || v.ip.to_string() == quien)
-        .ok_or_else(|| format!("{quien} no está en la red (el faro no la ha visto)"))?;
-    if !conocidas.iter().any(|(h, _)| *h == v.huella) {
-        return Err(format!("{quien} ({}) no es una máquina conocida\n  márcala en Panel › Identidad › Máquinas cerca", v.huella.corta()));
+    let igual = |a: &str| a.eq_ignore_ascii_case(quien);
+    let conocida = |v: &faro::Visto| conocidas.iter().any(|(h, _)| *h == v.huella);
+    let por_ip: Vec<&faro::Visto> = cerca.iter().filter(|v| v.ip.to_string() == quien).collect();
+    let mias: Vec<Huella> = conocidas.iter().filter(|(_, n)| igual(n)).map(|(h, _)| *h).collect();
+    let mut vistas: Vec<&faro::Visto> = if !por_ip.is_empty() {
+        por_ip
+    } else if !mias.is_empty() {
+        cerca.iter().filter(|v| mias.contains(&v.huella)).collect()
+    } else {
+        cerca.iter().filter(|v| igual(&v.nombre) && conocida(v)).collect()
+    };
+    vistas.sort_by_key(|v| v.huella.0);
+    vistas.dedup_by_key(|v| v.huella);
+    match vistas.as_slice() {
+        [] => {
+            if let Some(v) = cerca.iter().find(|v| igual(&v.nombre) && !conocida(v)) {
+                return Err(format!(
+                    "{quien} ({}) no es una máquina conocida\n  márcala en Panel › Identidad › Máquinas cerca",
+                    v.huella.corta()
+                ));
+            }
+            Err(format!("{quien} no está en la red (el faro no la ha visto)"))
+        }
+        [v] => {
+            if !conocida(v) {
+                return Err(format!(
+                    "{quien} ({}) no es una máquina conocida\n  márcala en Panel › Identidad › Máquinas cerca",
+                    v.huella.corta()
+                ));
+            }
+            if v.revocada {
+                return Err(format!("{quien} ({}) usa una llave revocada", v.huella.corta()));
+            }
+            let nombre = conocidas.iter().find(|(h, _)| *h == v.huella).map_or(v.nombre.clone(), |(_, n)| n.clone());
+            Ok(Destino { nombre, ip: v.ip, huella: v.huella })
+        }
+        varias => Err(format!(
+            "{quien} es más de una máquina conocida: {}\n  ponles nombres distintos en /etc/eclipse/conocidas",
+            varias.iter().map(|v| v.huella.corta()).collect::<Vec<_>>().join(", ")
+        )),
     }
-    if v.revocada {
-        return Err(format!("{quien} ({}) usa una llave revocada", v.huella.corta()));
+}
+
+/// The terminal as it was, for whatever ends the client: a return, a
+/// panic (release builds abort, so no Drop runs) or SIGTERM/SIGHUP.
+static TERMINAL: std::sync::OnceLock<libc::termios> = std::sync::OnceLock::new();
+
+fn devuelve_terminal() {
+    if let Some(t) = TERMINAL.get() {
+        // SAFETY: tcsetattr is async-signal-safe; `t` is a saved copy.
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, t) };
     }
-    Ok(Destino { nombre: v.nombre.clone(), ip: v.ip, huella: v.huella })
+}
+
+extern "C" fn al_morir(sig: libc::c_int) {
+    devuelve_terminal();
+    // SAFETY: async-signal-safe: back to the default action, raised again.
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
 }
 
 /// The terminal in raw mode while it lives.
@@ -678,8 +865,19 @@ impl Crudo {
                 return None;
             }
             let antes = t;
+            let _ = TERMINAL.set(antes);
+            for sig in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT] {
+                libc::signal(sig, al_morir as *const () as usize);
+            }
+            let previo = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |i| {
+                devuelve_terminal();
+                previo(i);
+            }));
             libc::cfmakeraw(&mut t);
-            libc::tcsetattr(0, libc::TCSANOW, &t);
+            if libc::tcsetattr(0, libc::TCSANOW, &t) != 0 {
+                return None;
+            }
             Some(Crudo { antes })
         }
     }
@@ -688,6 +886,32 @@ impl Crudo {
 impl Drop for Crudo {
     fn drop(&mut self) {
         unsafe { libc::tcsetattr(0, libc::TCSANOW, &self.antes) };
+    }
+}
+
+/// Watches typed bytes for `~.` right after Enter (or at the start).
+struct Escape {
+    /// 0 at a line's start, 1 after its `~`, 2 inside a line.
+    estado: u8,
+}
+
+impl Default for Escape {
+    fn default() -> Self {
+        Escape { estado: 0 }
+    }
+}
+
+impl Escape {
+    fn corta(&mut self, b: &[u8]) -> bool {
+        for &c in b {
+            self.estado = match (self.estado, c) {
+                (1, b'.') => return true,
+                (_, b'\r' | b'\n') => 0,
+                (0, b'~') => 1,
+                _ => 2,
+            };
+        }
+        false
     }
 }
 
@@ -702,11 +926,22 @@ fn tamano_terminal() -> (u16, u16) {
 
 /// `eshell NAME` or `eshell NAME -- ORDER...`: returns the exit code.
 pub fn cliente(args: &[String]) -> i32 {
-    let Some(quien) = args.first() else {
+    let uso = || {
         eprintln!("uso: eshell MÁQUINA [-- ORDEN...]");
-        return 2;
+        2
     };
-    let orden = args.iter().position(|a| a == "--").map(|k| args[k + 1..].join(" ")).filter(|o| !o.is_empty());
+    let corte = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let [quien] = &args[..corte] else { return uso() };
+    if quien.starts_with('-') {
+        return uso();
+    }
+    let mut orden = args.get(corte + 1..).map(|o| o.join(" ")).filter(|o| !o.is_empty());
+    // No terminal to type in (`echo ls | eshell taller`): the shell reads
+    // what comes, as a script, and ends when it ends.
+    // SAFETY: isatty on stdin.
+    if orden.is_none() && unsafe { libc::isatty(0) } == 0 {
+        orden = Some("exec sh -s".into());
+    }
     let cerca = faro::cerca(Path::new(faro::CERCA), faro::ahora());
     let conocidas = faro::conocidas(Path::new(faro::CONOCIDAS));
     let destino = match busca(quien, &cerca, &conocidas) {
@@ -726,7 +961,21 @@ pub fn cliente(args: &[String]) -> i32 {
     };
     let series = llaves::lee_series(&std::fs::read_to_string(dir.join(llaves::SERIES)).unwrap_or_default());
     let (filas, columnas) = tamano_terminal();
-    let abre = Abre { orden, filas, columnas, term: std::env::var("TERM").unwrap_or_default() };
+    // The other side takes only a plain name: anything else, its default.
+    let term = std::env::var("TERM")
+        .ok()
+        .filter(|t| t.len() <= 64 && t.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.+".contains(&c)))
+        .unwrap_or_default();
+    let abre = Abre { orden, filas, columnas, term };
+    // One record: a longer command would arrive cut.
+    if abre.bytes().len() >= MAX_DATOS {
+        eprintln!("✗ eshell: la orden es demasiado larga (más de {} KiB); pásala como fichero", MAX_DATOS / 1024);
+        return 2;
+    }
+    if faro::ahora() < llaves::FIABLE {
+        eprintln!("✗ eshell: el reloj de esta máquina no está en hora");
+        return 1;
+    }
     match conecta(&destino, &mias, &series, &abre) {
         Ok(c) => c,
         Err(e) => {
@@ -753,11 +1002,16 @@ fn conecta(d: &Destino, mias: &Mias, series: &HashMap<Huella, u32>, abre: &Abre)
         Err(_) => return Err(format!("{} cerró la conexión", d.nombre)),
     }
     s.set_read_timeout(None).map_err(|e| e.to_string())?;
+    // A peer gone is noticed by keepalive; a peer slow to read is waited
+    // for, so no keystroke (^C either) is ever dropped.
+    s.set_write_timeout(None).map_err(|e| e.to_string())?;
+    vivo(&s);
     let otra = &hecho.otra;
     eprintln!(
         "\x1b[33m◆ eshell\x1b[0m \x1b[1m{}\x1b[0m  \x1b[33m{}\x1b[0m  {}:{PUERTO}\r\n  \
          firma ML-DSA-87 serie {} · cifrado ML-KEM-1024 serie {}\r\n  \
-         sesión 3×ML-KEM-1024 · HKDF-SHA-384 · AES-256-GCM · CNSA 2.0\r",
+         sesión 3×ML-KEM-1024 · HKDF-SHA-384 · AES-256-GCM · CNSA 2.0\r\n  \
+         ~. tras Intro corta la sesión\r",
         d.nombre,
         d.huella.corta(),
         d.ip,
@@ -769,9 +1023,13 @@ fn conecta(d: &Destino, mias: &Mias, series: &HashMap<Huella, u32>, abre: &Abre)
     // stdin and the terminal's size go out from their own thread.
     {
         let (envia_in, s_in) = (envia.clone(), s.try_clone().map_err(|e| e.to_string())?);
+        let terminal = abre.orden.is_none();
         std::thread::spawn(move || {
             let mut b = [0u8; 4096];
             let mut stdin = io::stdin().lock();
+            // ssh's escape: `~.` at the start of a line cuts the session
+            // here, whatever the other side does.
+            let mut escape = Escape::default();
             loop {
                 match stdin.read(&mut b) {
                     Ok(0) | Err(_) => {
@@ -779,6 +1037,10 @@ fn conecta(d: &Destino, mias: &Mias, series: &HashMap<Huella, u32>, abre: &Abre)
                         break;
                     }
                     Ok(n) => {
+                        if terminal && escape.corta(&b[..n]) {
+                            let _ = s_in.shutdown(Shutdown::Both);
+                            break;
+                        }
                         if envia_in.lock().map(|mut e| e.envia(&mut &s_in, Tipo::Datos, &b[..n])).map_or(true, |r| r.is_err()) {
                             break;
                         }

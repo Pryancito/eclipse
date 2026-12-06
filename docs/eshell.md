@@ -2,6 +2,9 @@
 
 `eshell taller-rtx` abre una terminal en otra máquina Eclipse de la red
 local; `eshell taller-rtx -- orden` ejecuta una orden y devuelve su salida.
+Sin terminal delante (`echo ls | eshell taller-rtx`), el otro lado lee lo
+que llega como un guion. `~.` justo tras Intro corta la sesión desde aquí,
+como en ssh.
 Todo el cifrado es CNSA 2.0: ML-KEM-1024, ML-DSA-87, SHA-384 y AES-256.
 OpenSSH sigue en la imagen para las máquinas que no son Eclipse
 ([README-desktop](README-desktop.md#ssh-openssh)); no puede ser CNSA 2.0.
@@ -36,7 +39,8 @@ cliente, `lunarpanel --eshell` tras el envoltorio `/usr/local/bin/eshell`.
 | Una máquina Eclipse no conocida, o conocida sin «puede entrar» | completar el saludo | el servidor comprueba las listas antes de abrir nada |
 | Quien robó una llave de firma vieja | firmar como esa máquina | serie más baja que la vista: revocada; aval caducado: fuera |
 | Quien graba hoy para descifrar con un ordenador cuántico | guardar el tráfico | todo el intercambio es postcuántico, sin X25519 del que depender |
-| Inundación (conexiones, saludos a medias, sesiones) | gastar CPU y memoria | 10 s para el saludo entero, 8 sesiones, 2 por máquina, 30 min de inactividad, tramas de 64 KiB como mucho |
+| Inundación (conexiones, saludos a medias, sesiones) | gastar CPU y memoria, llenar el registro | 10 s para el saludo entero y otros 10 para pedir qué abrir, 8 saludos a la vez y 2 por dirección, 8 sesiones, 2 por máquina, 30 min de inactividad, tramas de 64 KiB como mucho, un saludo fallido anotado cada 10 s como mucho |
+| Quien atrasa el reloj (NTP falso) | hacer pasar por vigente un aval caducado | con el reloj antes de 2026 eshell no saluda; la serie de firma más alta vista sigue valiendo |
 | Repetición de una sesión grabada | reenviarla | nonces de las dos partes y la efímera: otra transcripción, otras claves |
 
 ### Qué no protege
@@ -77,10 +81,11 @@ A (cliente)                                      B (servidor)
 - **Credencial**: raíz pública (2592 bytes), aval de firma y aval de cifrado
   ([`llaves`](../tools/lunarbar/src/llaves.rs)). Se comprueba: SHA-384 de la
   raíz = la huella; los dos avales firmados por esa raíz, del uso correcto,
-  al día; serie no más baja que la más alta vista.
+  al día; serie de firma no más baja que la más alta que vio el faro.
 - **Transcripción**: `h` = SHA-384 de `"eshell-1"` y de cada parte tal como
-  viajó, en orden, cada una precedida de su longitud. `h₂` la cierra tras el
-  mensaje 2 sin la firma; `h₃`, tras el 3 sin la firma.
+  viajó, en orden, cada una precedida de su longitud: el mensaje 1, el 2 sin
+  la firma, la firma de B, y `ctB`. `h₂` es el valor tras el mensaje 2 sin
+  la firma; `h₃`, tras `ctB`.
 - **Firmas**: con la llave de firma de su aval, sobre
   `"eshell-1 firma B\n" ‖ h₂` y `"eshell-1 firma A\n" ‖ h₃`. Los prefijos
   no coinciden con los del faro (`eclipse-faro-5`) ni con los de los avales
@@ -100,13 +105,14 @@ A (cliente)                                      B (servidor)
 
 Un fallo en el saludo cierra la conexión sin decir por qué al otro lado; el
 registro sí lo dice. Tras el saludo, ya dentro del canal cifrado, A pide con
-`ABRE` una terminal o una orden y B contesta `RESPUESTA`: 0 si entra, o por
-qué no (1 no conocida, 2 sin «puede entrar», 3 sesiones llenas, 4 no se
-abrió). Solo quien ha probado ser quien dice llega a saberlo.
+`ABRE` una terminal (modo 0), una orden (1) o la pantalla (2, reservado
+para `eshell --wayland`), y B contesta `RESPUESTA`: 0 si entra, o por qué
+no (1 no conocida, 2 sin «puede entrar», 3 sesiones llenas, 4 no se abrió,
+5 no ofrece pantalla: una Eclipse minimal sin Wayland). Solo quien ha probado ser quien dice llega a saberlo.
 
 ## Registro
 
 `/var/log/eshell.log`, una línea por suceso separada por tabuladores, con fecha, suceso
 (`entra`, `sale`, `rechazada`, `cortada`), nombre, huella, IP y el motivo o la
-duración. `lunarmon` lo muestra en la pestaña ACCESOS con las sesiones
-abiertas (`/run/eclipse/eshell`).
+duración; solo root lo lee. `lunarmon` lo muestra en la pestaña ACCESOS
+(`lunarmon --accesos`) con las sesiones abiertas (`/run/eclipse/eshell`).

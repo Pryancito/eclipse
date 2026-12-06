@@ -648,10 +648,11 @@ clave nueva cada 1 GiB o 1 h. Protocolo y modelo de amenazas:
 - **Servidor apagado por defecto**: `eshell.service.off`; se enciende en el
   panel, página Servicios. Escucha en TCP 5381 (`/etc/hunter/ports` lo
   espera).
-- **Límites**: 10 s para el saludo, 8 sesiones, 2 por máquina, 30 min sin
-  tráfico.
+- **Límites**: 10 s para el saludo, 2 saludos a la vez por dirección, 8
+  sesiones, 2 por máquina, 30 min sin tráfico. `~.` tras Intro corta la
+  sesión desde aquí.
 - **Registro**: `/var/log/eshell.log`; `lunarmon` lo enseña en la pestaña
-  ACCESOS con las sesiones abiertas.
+  ACCESOS (`lunarmon --accesos`) con las sesiones abiertas.
 
 ## El panel y la estabilidad del sistema
 

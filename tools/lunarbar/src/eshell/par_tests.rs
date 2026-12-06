@@ -99,7 +99,7 @@ fn the_openssl_client_runs_a_command_on_the_rust_server() {
     let servidor = std::thread::spawn(move || {
         let (s, _) = l.accept().unwrap();
         let cuenta = Mutex::new(Cuenta::default());
-        let saludos = AtomicUsize::new(1);
+        let saludos = Mutex::new(Saludos::default());
         atiende(s, &dir_b, &cuenta, &saludos, 1, &rutas);
     });
     let py = lanza_py("cliente", puerto, &entrada(&a, Some(&b.huella()), "echo \"desde $((40+2))\"; exit 5"));
