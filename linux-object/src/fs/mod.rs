@@ -177,6 +177,23 @@ pub use eclipsefs_ioctl::{
 };
 pub use epoll::{Epoll, EpollEvent};
 pub use proc_self::{fd_permission, FdObject};
+
+/// Which mount `inode` was reached through (`0` for a node outside the
+/// mount tree): `openat2`'s `RESOLVE_NO_XDEV` compares these, since every
+/// filesystem here reports `dev` 0.
+pub fn mount_id_of(inode: &Arc<dyn INode>) -> usize {
+    (&**inode as &dyn core::any::Any)
+        .downcast_ref::<MNode>()
+        .map_or(0, MNode::mount_id)
+}
+
+/// Whether `inode` is one of procfs's magic links: `/proc/<pid>/fd/N`,
+/// `exe`, `cwd` and `root`, which lead to an object and not to the path
+/// their text spells. `openat2`'s `RESOLVE_NO_MAGICLINKS` refuses these.
+pub fn is_magic_link(inode: &dyn INode) -> bool {
+    inode.downcast_ref::<proc_self::FdLink>().is_some()
+        || inode.downcast_ref::<proc_self::ProcessLink>().is_some()
+}
 pub(crate) use search::Searches;
 pub use search::{set_mode, Walker};
 
