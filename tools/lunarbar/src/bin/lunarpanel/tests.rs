@@ -237,7 +237,8 @@ fn the_identity_page_fits_its_qr_and_column_in_the_body() {
     // The root and its two keys, made the first time.
     assert!(ll.raiz_aqui);
     let (f1, c1) = (ll.firma.clone().unwrap(), ll.cifrado.clone().unwrap());
-    assert_eq!((f1.serie, c1.serie), (1, 1));
+    let primera = llaves::serie_nueva(0, lunarbar::faro::ahora());
+    assert!(f1.serie >= primera && c1.serie >= primera, "{} {}", f1.serie, c1.serie);
     let n = ll.raiz.huella().qr().len() as i32;
     assert_eq!(n, 33);
     // Two machines proven, one with a key renewed since, for the list.
@@ -317,11 +318,11 @@ fn the_identity_page_fits_its_qr_and_column_in_the_body() {
     p.renueva(ident::Pide::Renovar);
     let r = raiz(&p);
     assert_eq!(r.raiz, ll.raiz);
-    assert_eq!(r.firma.as_ref().unwrap().serie, 2);
+    assert_eq!(r.firma.as_ref().unwrap().serie, f1.serie + 1);
     assert_eq!(r.cifrado, ll.cifrado);
     p.renueva(ident::Pide::Rotar);
     p.renueva(ident::Pide::Rotar);
-    assert_eq!(raiz(&p).cifrado.unwrap().serie, 2);
+    assert_eq!(raiz(&p).cifrado.unwrap().serie, c1.serie + 1);
 
     // APARTAR asks, then takes the root off: the same identity and keys,
     // and nothing that needs the root works.

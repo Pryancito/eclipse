@@ -366,11 +366,7 @@ pub fn carga(path: &Path) -> io::Result<Option<Identidad>> {
 /// Makes a new identity from `/dev/urandom` and writes it to `path`.
 /// Replaces the one there was.
 pub fn crea(path: &Path) -> io::Result<Identidad> {
-    let mut semilla = [0u8; 32];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut semilla)?;
-    if semilla.iter().all(|&b| b == 0) {
-        return Err(io::Error::other("/dev/urandom dio ceros"));
-    }
+    let semilla = azar::<32>(b"raiz")?;
     escribe(path, &semilla, maquina().as_deref())?;
     Ok(Identidad::de_semilla(&semilla))
 }
@@ -421,7 +417,44 @@ pub fn escribe_privado(path: &Path, texto: &str) -> io::Result<()> {
     f.write_all(texto.as_bytes())?;
     f.sync_all()?;
     f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    std::fs::rename(&tmp, path)
+    std::fs::rename(&tmp, path)?;
+    // The rename is only on disk once the folder is: a power cut after it
+    // could otherwise bring back the file of before, or none.
+    if let Some(dir) = path.parent() {
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    Ok(())
+}
+
+/// `N` random bytes for `uso` (`raiz`, `firma`, `cifrado`, `reto`...).
+///
+/// Never the kernel's bytes as they come: they are hashed, SHA-384 of a
+/// label, the purpose, a counter and 64 bytes of `/dev/urandom`. On a
+/// kernel whose generator is not cryptographic (a counter run through a
+/// mixer, recoverable from one output) the raw bytes of a challenge sent
+/// in clear would give away the state, and with it the seeds drawn before
+/// and after; hashed they give away nothing. Hashing adds no entropy: the
+/// keys are only as unpredictable as what the kernel has.
+pub fn azar<const N: usize>(uso: &[u8]) -> io::Result<[u8; N]> {
+    let mut crudo = [0u8; 64];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut crudo)?;
+    if crudo.iter().all(|&b| b == 0) {
+        return Err(io::Error::other("/dev/urandom dio ceros"));
+    }
+    let mut out = [0u8; N];
+    for (i, trozo) in out.chunks_mut(48).enumerate() {
+        let mut h = Sha384::new();
+        h.update(b"eclipse-azar-1\0");
+        h.update((uso.len() as u32).to_be_bytes());
+        h.update(uso);
+        h.update((i as u32).to_be_bytes());
+        h.update(crudo);
+        trozo.copy_from_slice(&h.finalize()[..trozo.len()]);
+    }
+    crudo.fill(0);
+    Ok(out)
 }
 
 /// The identity in `path`, made the first time it is asked for.

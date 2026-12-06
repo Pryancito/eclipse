@@ -78,7 +78,8 @@ fn the_folder_is_prepared_renewed_and_the_root_put_away() {
     std::fs::remove_file(identidad::fichero_pub(&dir.join(identidad::RAIZ))).unwrap();
     prepara(&dir, HOY).unwrap();
     assert!(identidad::fichero_pub(&dir.join(identidad::RAIZ)).exists());
-    assert_eq!((f.serie, c.serie), (1, 1));
+    let primera = serie_nueva(0, HOY);
+    assert_eq!((f.serie, c.serie), (primera, primera));
     assert!(f.de_raiz(&ll.raiz) && c.de_raiz(&ll.raiz));
     let modo = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
     for uso in Uso::TODOS {
@@ -88,9 +89,10 @@ fn the_folder_is_prepared_renewed_and_the_root_put_away() {
     assert_eq!(prepara(&dir, HOY + DIA).unwrap(), ll);
     let tarde = prepara(&dir, HOY + VIDA - AVISO + 1).unwrap();
     assert_eq!(tarde.raiz, vieja, "the identity never changes");
-    assert_eq!(tarde.firma.as_ref().unwrap().serie, 2);
+    let segunda = serie_nueva(primera, HOY + VIDA - AVISO + 1);
+    assert_eq!(tarde.firma.as_ref().unwrap().serie, segunda);
     assert_ne!(tarde.firma.as_ref().unwrap().publica, f.publica);
-    assert_eq!(renueva(&dir, Uso::Cifrado, HOY).unwrap().serie, 3);
+    assert_eq!(renueva(&dir, Uso::Cifrado, HOY).unwrap().serie, segunda + 1);
     let ll = carga(&dir).unwrap().unwrap();
 
     // A key whose seed is not the one vouched for is not taken.
@@ -113,7 +115,7 @@ fn the_folder_is_prepared_renewed_and_the_root_put_away() {
     // Typed back, it renews again.
     identidad::importa(&dir.join(identidad::RAIZ), &copia).unwrap();
     assert!(carga(&dir).unwrap().unwrap().raiz_aqui);
-    assert_eq!(renueva(&dir, Uso::Firma, HOY).unwrap().serie, 3);
+    assert_eq!(renueva(&dir, Uso::Firma, HOY).unwrap().serie, segunda + 1);
 
     // Another root imported: the old keys are not its own, and are made
     // again with a higher serial.
@@ -121,7 +123,71 @@ fn the_folder_is_prepared_renewed_and_the_root_put_away() {
     let otra = carga(&dir).unwrap().unwrap();
     assert_eq!((otra.firma.clone(), otra.cifrado.clone()), (None, None));
     let otra = prepara(&dir, HOY).unwrap();
-    assert_eq!(otra.firma.unwrap().serie, 4);
+    assert_eq!(otra.firma.unwrap().serie, segunda + 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_serial_never_goes_back() {
+    // Lost with the aval (a reinstall and an import), the serial does not
+    // start again at 1: the hours since 2026 are its floor.
+    assert_eq!(serie_nueva(0, 1000), 1, "a clock not set");
+    assert_eq!(serie_nueva(5, FIABLE), 6);
+    assert_eq!(serie_nueva(5, FIABLE + 100 * 3600), 100);
+    assert_eq!(serie_nueva(500, FIABLE + 100 * 3600), 501);
+    assert_eq!(serie_nueva(u32::MAX, HOY), u32::MAX);
+    let dir = carpeta_de_prueba("serie");
+    identidad::crea(&dir.join(identidad::RAIZ)).unwrap();
+    let antes = prepara(&dir, HOY).unwrap().firma.unwrap().serie;
+    std::fs::remove_file(dir.join(Uso::Firma.fichero_aval())).unwrap();
+    let despues = prepara(&dir, HOY + 3600).unwrap().firma.unwrap().serie;
+    assert!(despues > antes, "{antes} -> {despues}");
+    // An aval there that does not read: an error, not serial 1.
+    std::fs::write(dir.join(Uso::Firma.fichero_aval()), "basura\n").unwrap();
+    assert!(renueva(&dir, Uso::Firma, HOY).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_key_dated_in_the_future_is_made_again() {
+    // Made while the clock ran five years ahead: with the clock right
+    // again, renewed, not kept for years that others turn down.
+    let dir = carpeta_de_prueba("futuro");
+    identidad::crea(&dir.join(identidad::RAIZ)).unwrap();
+    let lejos = HOY + 5 * 365 * DIA;
+    let adelantada = prepara(&dir, lejos).unwrap().firma.unwrap();
+    assert_eq!(adelantada.desde, lejos);
+    let hoy = prepara(&dir, HOY).unwrap().firma.unwrap();
+    assert_eq!(hoy.desde, HOY);
+    assert!(hoy.serie > adelantada.serie);
+    assert!(hoy.vigente(HOY));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dates_off_the_wire_do_not_overflow() {
+    let s = [3u8; 32];
+    let mut a = Aval::firmado(&s, Uso::Firma, 1, HOY, Identidad::de_semilla(&s).publica.to_vec());
+    a.hasta = u64::MAX;
+    assert!(a.vigente(HOY));
+    assert!(!a.de_raiz(&Identidad::de_semilla(&s)), "longer than VIDA, and not what was signed");
+    a.desde = u64::MAX;
+    assert!(!a.vigente(HOY));
+}
+
+#[test]
+fn a_root_half_put_away_is_finished_on_the_next_start() {
+    let dir = carpeta_de_prueba("mitad");
+    identidad::crea(&dir.join(identidad::RAIZ)).unwrap();
+    let ll = prepara(&dir, HOY).unwrap();
+    // Stopped right after the rename.
+    let f = dir.join(identidad::RAIZ);
+    let fuera = identidad::con_sufijo(&f, ".apartada");
+    std::fs::rename(&f, &fuera).unwrap();
+    let despues = prepara(&dir, HOY).unwrap();
+    assert!(!fuera.exists());
+    assert!(!despues.raiz_aqui);
+    assert_eq!(despues.raiz, ll.raiz);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

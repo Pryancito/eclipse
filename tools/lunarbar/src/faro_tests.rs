@@ -177,9 +177,9 @@ fn a_challenge_over_tcp_is_answered_only_when_visible_and_in_the_network() {
     ];
     let n = estados.len();
     let servidor = std::thread::spawn(move || {
-        let mut cupo = Cupo::default();
+        let cupo = std::sync::Mutex::new(Cupo::default());
         for (st, yo) in l.incoming().take(n).zip(estados) {
-            let _ = atiende(&mut st.unwrap(), &yo, &mut cupo);
+            let _ = atiende(&mut st.unwrap(), &yo, &cupo);
         }
     });
     let ip: Ipv4Addr = [127, 0, 0, 1].into();
@@ -376,4 +376,92 @@ fn a_network_is_its_address_and_prefix() {
     assert!(!r.misma(&Red { ip: [192, 168, 1, 5].into(), prefijo: 16 }));
     assert!(Red::de_texto("1.2.3.4/33").is_none());
     assert!(Red { ip: [1, 2, 3, 4].into(), prefijo: 0 }.contiene([9, 9, 9, 9].into()));
+}
+
+#[test]
+fn names_point_only_backwards_and_stay_short() {
+    // A pointer forward, to bytes not read yet: refused.
+    let adelante = [0xc0u8, 2, 1, b'a', 0];
+    assert_eq!(lee_nombre(&adelante, &mut 0), None);
+    // Backwards is fine.
+    let atras = [1u8, b'a', 0, 0xc0, 0];
+    let mut pos = 3;
+    assert_eq!(lee_nombre(&atras, &mut pos), Some(vec!["a".to_string()]));
+    assert_eq!(pos, 5);
+    // Longer than 255 bytes in all: refused.
+    let mut largo = Vec::new();
+    for _ in 0..5 {
+        largo.push(60u8);
+        largo.extend([b'x'; 60]);
+    }
+    largo.push(0);
+    assert_eq!(lee_nombre(&largo, &mut 0), None);
+    // Label lengths 0x40 and 0x80 are reserved.
+    assert_eq!(lee_nombre(&[0x41u8, b'a', 0], &mut 0), None);
+}
+
+#[test]
+fn one_address_cannot_fill_the_list() {
+    let mut o = Oyente::default();
+    let ip: Ipv4Addr = [192, 168, 1, 66].into();
+    for k in 0..(MAX_POR_DIRECCION as u8 + 3) {
+        o.probado(probado(&yo_con(40 + k, 1, AHORA, "x", casa())), ip, AHORA);
+    }
+    assert_eq!(o.vistos.len(), MAX_POR_DIRECCION);
+    assert!(!o.toca_retar(&anuncio(90, "y"), ip, 120, AHORA, None), "that address is full");
+    assert!(o.toca_retar(&anuncio(90, "y"), [192, 168, 1, 67].into(), 120, AHORA, None), "another is not");
+    // A known machine gets in even then.
+    o.fijas.insert(h(91));
+    assert!(o.toca_retar(&anuncio(91, "z"), ip, 120, AHORA, None));
+}
+
+#[test]
+fn goodbyes_do_not_set_off_a_stream_of_challenges() {
+    let mut o = Oyente::default();
+    let ip: Ipv4Addr = [192, 168, 1, 23].into();
+    let a = anuncio(3, "taller");
+    o.probado(probado(&yo_con(3, 1, AHORA, "taller", casa())), ip, AHORA);
+    assert!(!o.toca_retar(&a, ip, 0, AHORA + 1, None), "proven a second ago");
+    assert!(o.toca_retar(&a, ip, 0, AHORA + ESPERA_ADIOS, None));
+}
+
+#[test]
+fn a_known_machine_keeps_its_serial_when_strangers_fill_the_memory() {
+    let mut o = Oyente::default();
+    for k in 0..MAX_RECUERDO as u32 {
+        let mut b = [0u8; 48];
+        b[..4].copy_from_slice(&k.to_be_bytes());
+        o.series.insert(Huella(b), 1);
+    }
+    let conocida = yo_con(3, 5, AHORA, "taller", casa());
+    o.fijas.insert(conocida.raiz.huella());
+    assert!(o.probado(probado(&conocida), [192, 168, 1, 23].into(), AHORA));
+    assert_eq!(o.series.len(), MAX_RECUERDO);
+    assert_eq!(o.series[&conocida.raiz.huella()], 5);
+    // And a stranger still gets a place, in place of another stranger.
+    let otra = yo_con(4, 7, AHORA, "otra", casa());
+    assert!(o.probado(probado(&otra), [192, 168, 1, 24].into(), AHORA));
+    assert_eq!(o.series[&otra.raiz.huella()], 7);
+    assert_eq!(o.series[&conocida.raiz.huella()], 5);
+}
+
+#[test]
+fn a_slow_peer_cannot_hold_a_challenge() {
+    use std::net::TcpListener;
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let puerto = l.local_addr().unwrap().port();
+    let lento = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        // A byte every second, for longer than the deadline.
+        for _ in 0..12 {
+            if s.write_all(b"E").is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(900));
+        }
+    });
+    let t = Instant::now();
+    assert_eq!(reta([127, 0, 0, 1].into(), puerto, h(3), &Ya::default()), None);
+    assert!(t.elapsed() < 2 * ESPERA + Duration::from_secs(1), "{:?}", t.elapsed());
+    lento.join().unwrap();
 }

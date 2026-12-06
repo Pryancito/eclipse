@@ -94,6 +94,12 @@ pub const MAX_RECUERDO: usize = 1024;
 pub const MAX_RETOS: usize = 8;
 /// At most this many answers to one address every ten seconds.
 pub const MAX_RESPUESTAS: u32 = 4;
+/// Strangers on the list from one address, at most.
+pub const MAX_POR_DIRECCION: usize = 2;
+/// Seconds between two challenges a goodbye may set off for one machine.
+pub const ESPERA_ADIOS: u64 = 10;
+/// Challenges answered at once.
+pub const MAX_ATENDIDOS: usize = 4;
 /// How long a challenge may take, each way.
 pub const ESPERA: Duration = Duration::from_secs(2);
 pub const CONF: &str = "/etc/eclipse/faro";
@@ -246,10 +252,18 @@ fn lee_nombre(p: &[u8], pos: &mut usize) -> Option<Vec<String>> {
     let mut i = *pos;
     let mut saltos = 0;
     let mut fin = None;
+    // RFC 1035 §2.3.4: a name is at most 255 bytes. Without the limit a
+    // packet of questions all pointing into one long run of labels costs
+    // the loop thousands of strings each.
+    let mut total = 0usize;
     loop {
         let len = *p.get(i)? as usize;
         if len & 0xc0 == 0xc0 {
             let off = ((len & 0x3f) << 8) | *p.get(i + 1)? as usize;
+            // Only backwards, to something read before.
+            if off >= i {
+                return None;
+            }
             fin.get_or_insert(i + 2);
             saltos += 1;
             if saltos > 16 {
@@ -257,6 +271,13 @@ fn lee_nombre(p: &[u8], pos: &mut usize) -> Option<Vec<String>> {
             }
             i = off;
             continue;
+        }
+        if len & 0xc0 != 0 {
+            return None;
+        }
+        total += len + 1;
+        if total > 255 {
+            return None;
         }
         if len == 0 {
             *pos = fin.unwrap_or(i + 1);
@@ -505,8 +526,8 @@ pub fn comprueba(
         && nombre == nombre_limpio(&nombre)
         && aval.uso == Uso::Firma
         && aval.serie == serie
-        && aval.vigente(ahora)
         && aval.de_raiz(&raiz)
+        && aval.vigente(ahora)
         && identidad::verifica(&clave, &mensaje(reto, &nombre, de, para, serie), &firma))
     .then_some(Probado { raiz, aval, nombre })
 }
@@ -518,23 +539,36 @@ fn v4(a: SocketAddr) -> Option<Ipv4Addr> {
     }
 }
 
-/// 32 bytes from `/dev/urandom`.
-fn azar() -> io::Result<[u8; 32]> {
-    let mut b = [0u8; 32];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
-    Ok(b)
+/// A stream read against one deadline for the whole exchange, not one
+/// per read: with a timeout per read, a peer sending a byte every
+/// [`ESPERA`] less a little holds the exchange for hours.
+pub struct ConPlazo<'a> {
+    pub s: &'a TcpStream,
+    pub fin: Instant,
+}
+
+impl Read for ConPlazo<'_> {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        let queda = self
+            .fin
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))?;
+        self.s.set_read_timeout(Some(queda))?;
+        (&*self.s).read(b)
+    }
 }
 
 /// Challenges the machine that announced `h` from `de`, on port `puerto`.
 pub fn reta(de: Ipv4Addr, puerto: u16, h: Huella, ya: &Ya) -> Option<Probado> {
-    let reto = azar().ok()?;
+    let reto = identidad::azar::<32>(b"reto").ok()?;
     let mut s = TcpStream::connect_timeout(&SocketAddr::from((de, puerto)), ESPERA).ok()?;
-    s.set_read_timeout(Some(ESPERA)).ok()?;
     s.set_write_timeout(Some(ESPERA)).ok()?;
     let para = v4(s.local_addr().ok()?)?;
     let tengo = ya.aval.as_ref().map_or(0, |a| a.serie);
     s.write_all(&pide(&reto, ya.raiz.is_none(), tengo)).ok()?;
-    comprueba(&mut s, h, ya, &reto, de, para, ahora())
+    let mut r = io::BufReader::new(ConPlazo { s: &s, fin: Instant::now() + 2 * ESPERA });
+    comprueba(&mut r, h, ya, &reto, de, para, ahora())
 }
 
 /// Counts of answers per address, ten seconds at a time.
@@ -565,17 +599,16 @@ impl Cupo {
 
 /// Answers one challenge on `s`, if this machine is visible in a network
 /// both ends are in and `ip` has not asked too often.
-pub fn atiende(s: &mut TcpStream, yo: &Respondo, cupo: &mut Cupo) -> Option<()> {
+pub fn atiende(s: &mut TcpStream, yo: &Respondo, cupo: &Mutex<Cupo>) -> Option<()> {
     let yo = yo.as_ref()?;
     let de = v4(s.local_addr().ok()?)?;
     let para = v4(s.peer_addr().ok()?)?;
-    if !yo.redes.iter().any(|r| r.contiene(de) && r.contiene(para)) || !cupo.cabe(para, ahora()) {
+    if !yo.redes.iter().any(|r| r.contiene(de) && r.contiene(para)) || !cupo.lock().ok()?.cabe(para, ahora()) {
         return None;
     }
-    s.set_read_timeout(Some(ESPERA)).ok()?;
     s.set_write_timeout(Some(ESPERA)).ok()?;
     let mut p = [0u8; LARGO_PIDE];
-    s.read_exact(&mut p).ok()?;
+    ConPlazo { s, fin: Instant::now() + ESPERA }.read_exact(&mut p).ok()?;
     let (reto, con_raiz, tengo) = lee_pide(&p)?;
     s.write_all(&responde(yo, &reto, con_raiz, tengo, de, para)).ok()
 }
@@ -602,6 +635,9 @@ pub struct Oyente {
     pub vistos: Vec<Visto>,
     claves: HashMap<Huella, Ya>,
     pub series: HashMap<Huella, u32>,
+    /// The machines in [`CONOCIDAS`]: they always fit, in the list and in
+    /// the serials kept, whatever strangers fill them with.
+    pub fijas: HashSet<Huella>,
     /// Packets taken this second, per address.
     cupo: HashMap<Ipv4Addr, (u64, u32)>,
 }
@@ -637,9 +673,23 @@ impl Oyente {
             return false;
         }
         match self.vistos.iter().find(|v| v.huella == a.huella && v.ip == from) {
-            Some(v) => ttl == 0 || v.visto + REVISA <= ahora,
-            None => ttl != 0 && self.vistos.len() < MAX_MAQUINAS,
+            // A goodbye is not signed, and anybody can send one with this
+            // address: at most one challenge per [`ESPERA_ADIOS`] for it,
+            // under what the machine answers, or a stream of them makes it
+            // fail one and drop off the list.
+            Some(v) => (ttl == 0 && v.visto + ESPERA_ADIOS <= ahora) || v.visto + REVISA <= ahora,
+            None => ttl != 0 && self.cabe(&a.huella, from),
         }
+    }
+
+    /// Whether a machine not on the list may join it, from `ip`: a known
+    /// one always; a stranger while there is room and its address does not
+    /// hold [`MAX_POR_DIRECCION`] already, so one address cannot fill the
+    /// list with keys made for it.
+    fn cabe(&self, h: &Huella, ip: Ipv4Addr) -> bool {
+        self.fijas.contains(h)
+            || (self.vistos.len() < MAX_MAQUINAS
+                && self.vistos.iter().filter(|v| v.ip == ip).count() < MAX_POR_DIRECCION)
     }
 
     /// What is held of `h` already, so it need not travel again.
@@ -653,17 +703,33 @@ impl Oyente {
     pub fn probado(&mut self, p: Probado, ip: Ipv4Addr, ahora: u64) -> bool {
         let huella = p.raiz.huella();
         let estaba = self.vistos.iter().any(|v| v.huella == huella);
-        if !estaba && self.vistos.len() >= MAX_MAQUINAS {
+        if !estaba && !self.cabe(&huella, ip) {
             return false;
         }
         let serie = p.aval.serie;
         let maxima = self.series.get(&huella).copied().unwrap_or(0);
         let revocada = serie < maxima;
-        let cabe = self.series.len() < MAX_RECUERDO || self.series.contains_key(&huella);
-        let sube = serie > maxima && cabe;
+        let sube = serie > maxima;
         if sube {
+            if !self.series.contains_key(&huella) && self.series.len() >= MAX_RECUERDO {
+                // Full of strangers (keys cost nothing to make): one goes,
+                // never a known machine. A known machine always gets in.
+                let fuera = self.series.keys().find(|k| !self.fijas.contains(*k)).copied();
+                match fuera {
+                    Some(k) => {
+                        self.series.remove(&k);
+                    }
+                    None if self.fijas.contains(&huella) => {}
+                    None => return self.lista(p, huella, ip, ahora, serie, revocada, false),
+                }
+            }
             self.series.insert(huella, serie);
         }
+        self.lista(p, huella, ip, ahora, serie, revocada, sube)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lista(&mut self, p: Probado, huella: Huella, ip: Ipv4Addr, ahora: u64, serie: u32, revocada: bool, sube: bool) -> bool {
         self.vistos.retain(|v| v.huella != huella);
         self.vistos.push(Visto { huella, nombre: p.nombre, ip, visto: ahora, serie, revocada });
         let aval = (!revocada).then_some(p.aval);
@@ -736,7 +802,11 @@ fn escribe_atomico(path: &Path, texto: &str) -> io::Result<()> {
         std::fs::create_dir_all(d)?;
     }
     let tmp = path.with_extension(format!("nuevo.{}", std::process::id()));
-    std::fs::write(&tmp, texto)?;
+    let _ = std::fs::remove_file(&tmp);
+    // New, never through a link left at that name.
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    f.write_all(texto.as_bytes())?;
+    f.sync_all()?;
     std::fs::rename(&tmp, path)
 }
 
@@ -992,12 +1062,34 @@ fn servidor(yo: Arc<Mutex<Respondo>>) {
                 continue;
             }
         };
-        let mut cupo = Cupo::default();
+        // Each challenge on its own thread, [`MAX_ATENDIDOS`] at most: one
+        // slow peer must not keep the others' challenges waiting until
+        // they give up and drop this machine.
+        let cupo = Arc::new(Mutex::new(Cupo::default()));
+        let atendidos = Arc::new(AtomicUsize::new(0));
         for s in l.incoming() {
             let Ok(mut s) = s else { continue };
+            if atendidos.load(Ordering::Acquire) >= MAX_ATENDIDOS {
+                continue;
+            }
             let ahora_yo = yo.lock().map(|y| y.clone()).unwrap_or(None);
-            let _ = atiende(&mut s, &ahora_yo, &mut cupo);
+            atendidos.fetch_add(1, Ordering::AcqRel);
+            let (cupo, atendidos) = (cupo.clone(), atendidos.clone());
+            std::thread::spawn(move || {
+                let _cuenta = Cuenta(atendidos);
+                let _ = atiende(&mut s, &ahora_yo, &cupo);
+            });
         }
+    }
+}
+
+/// Takes one off its count when dropped, panic or not: a thread that died
+/// halfway must not keep its place for ever.
+struct Cuenta(Arc<AtomicUsize>);
+
+impl Drop for Cuenta {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -1152,8 +1244,12 @@ pub fn corre(dir: &Path) -> ! {
                         anuncia(&s);
                         ultimo = Some(Instant::now());
                     }
+                    oyente.fijas = conocidas(Path::new(CONOCIDAS)).into_iter().map(|(h, _)| h).collect();
                     for (a, ttl) in l.anuncios {
-                        if !oyente.toca_retar(&a, from, ttl, t, propia)
+                        // Only the beacon's port: an announcement must not
+                        // send this machine to knock on any port of the LAN.
+                        if a.puerto != PUERTO_RETO
+                            || !oyente.toca_retar(&a, from, ttl, t, propia)
                             || pendientes.contains(&from)
                             || retos.load(Ordering::Acquire) >= MAX_RETOS
                         {
@@ -1163,8 +1259,10 @@ pub fn corre(dir: &Path) -> ! {
                         retos.fetch_add(1, Ordering::AcqRel);
                         let (tx, retos, ya) = (tx.clone(), retos.clone(), oyente.ya(&a.huella));
                         std::thread::spawn(move || {
-                            let r = reta(from, a.puerto, a.huella, &ya);
-                            retos.fetch_sub(1, Ordering::AcqRel);
+                            let _cuenta = Cuenta(retos);
+                            // The answer goes back even if checking it panics,
+                            // or `from` would stay pending for ever.
+                            let r = std::panic::catch_unwind(|| reta(from, a.puerto, a.huella, &ya)).unwrap_or(None);
                             let _ = tx.send((a.huella, from, r));
                         });
                     }
@@ -1180,7 +1278,7 @@ pub fn corre(dir: &Path) -> ! {
                 match r {
                     Some(p) => {
                         if oyente.probado(p, ip, ahora()) {
-                            if let Err(e) = escribe_atomico(&fichero_series, &llaves::texto_series(&oyente.series)) {
+                            if let Err(e) = identidad::escribe_privado(&fichero_series, &llaves::texto_series(&oyente.series)) {
                                 eprintln!("faro: {}: {e}", fichero_series.display());
                             }
                         }
