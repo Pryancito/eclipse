@@ -753,6 +753,10 @@ ifeq ($(ARCH), x86_64)
     ifeq ($(ACCEL), 1)
       ifeq ($(shell uname), Darwin)
         qemu_opts += -accel hvf
+      else ifeq ($(wildcard /dev/kvm),)
+        # No /dev/kvm (e.g. building and running inside Eclipse OS, which has
+        # no KVM yet): fall back to TCG instead of failing in QEMU.
+        $(warning [qemu] /dev/kvm not found: running without -accel kvm (TCG, slow); ACCEL=0 hides this warning)
       else
         qemu_opts += -accel kvm -cpu host,migratable=no,+invtsc
       endif
