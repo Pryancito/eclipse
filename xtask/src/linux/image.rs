@@ -612,7 +612,7 @@ fn copy_test_suite_into_live(full: &Path, live: &Path) {
 /// boot-time fstab processing and `/dev`, `/proc`, `/sys` have somewhere to
 /// attach. The installer payloads are staged into `out/boot` by the caller.
 fn build_live_rootfs(full: &Path, out: &Path) {
-    let _ = fs::remove_dir_all(out);
+    clear_dir(out);
     fs::create_dir_all(out).unwrap();
     for rel in LIVE_KEEP {
         copy_tree_capped(&full.join(rel), &out.join(rel));
@@ -625,6 +625,34 @@ fn build_live_rootfs(full: &Path, out: &Path) {
     ] {
         let _ = fs::create_dir_all(out.join(d));
     }
+}
+
+/// Remove `dir` and everything under it, or stop the build saying why.
+///
+/// The live root is rebuilt from scratch on every image, and the previous
+/// build left in it the installer payloads (`boot/rootfs.*.gz`,
+/// `boot/efi.img.gz`) and the QEMU desktop (`usr`). A removal that failed was
+/// ignored, so all of it went into the next bootstrap initramfs: 1713 MiB on
+/// an ESP that holds 1020, and the build stopped at `efi_fat_size_for` with
+/// "strip zcore or raise PART1_SIZE_MIB", which named neither the leftovers
+/// nor the removal that had failed. Building inside Eclipse is where it was
+/// seen.
+fn clear_dir(dir: &Path) {
+    match fs::remove_dir_all(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => panic!(
+            "no se pudo vaciar {} para reconstruirlo: {e}. Lo que queda dentro de una \
+             compilacion anterior acabaria en la imagen; borralo a mano (`rm -rf`) y vuelve \
+             a lanzar la compilacion",
+            dir.display()
+        ),
+    }
+    assert!(
+        fs::symlink_metadata(dir).is_err(),
+        "{} sigue existiendo despues de borrarlo: lo que queda dentro acabaria en la imagen",
+        dir.display()
+    );
 }
 
 /// The drivers that run as processes, in `/bin`, by the start of their name.
