@@ -94,7 +94,7 @@ rustup target add x86_64-unknown-linux-musl
 | `python3` | regenerating SPIR-V headers (optional) | `python3` |
 | `mkfs.vfat`, `mmd`/`mcopy` | FAT32 ESP (`cargo image`, `make iso`) | `dosfstools`, `mtools` |
 | `gzip` | compressing `efi.img` / rootfs / home | `gzip` |
-| `qemu-system-x86_64`, `qemu-img` | `make qemu`, `make qcow2` | `qemu-system-x86`, `qemu-utils` |
+| `qemu-system-x86_64`, `qemu-img` | `make qemu`, `make qcow2` | `qemu-system-x86`, `qemu-system-gui` (window), `qemu-utils` |
 | `xorriso` | `make iso` | `xorriso` |
 
 The **musl** cross toolchain (`x86_64-linux-musl-gcc`, `…-strip`) is not
@@ -105,7 +105,7 @@ installed by hand: `cargo rootfs` downloads it into
 sudo apt update
 sudo apt install --no-install-recommends \
   build-essential git make gcc tar wget curl sed python3 \
-  dosfstools mtools gzip qemu-system-x86 qemu-utils xorriso
+  dosfstools mtools gzip qemu-system-x86 qemu-system-gui qemu-utils xorriso
 ```
 
 The same tools can be installed on Fedora or Arch
