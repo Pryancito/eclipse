@@ -130,6 +130,13 @@ pub fn decide_svm(vm_cr: u64, svm_ebx: u32, svm_edx: u32) -> Result<HwVirt, NoHw
     Ok(HwVirt::Svm { asids: svm_ebx })
 }
 
+/// Fold a wanted VMX control word into what its capability MSR allows:
+/// bits 31:0 of the MSR are the controls that must be 1, bits 63:32 the
+/// ones that may be 1. A wanted control the CPU lacks is dropped.
+pub fn vmx_adjust(wanted: u32, cap: u64) -> u32 {
+    (wanted | cap as u32) & (cap >> 32) as u32
+}
+
 /// The `/proc/cpuinfo` token, only for an extension the kernel can use.
 pub fn cpuinfo_flag(v: &Result<HwVirt, NoHwVirt>) -> Option<&'static str> {
     match v {
@@ -218,6 +225,13 @@ mod tests {
             Err(NoHwVirt::SvmDisabled)
         );
         assert_eq!(decide_svm(0, 0x8000, 0), Err(NoHwVirt::SvmNoNpt));
+    }
+
+    #[test]
+    fn adjust_forces_required_and_drops_forbidden_bits() {
+        // must-be-1 = 0x16, may-be-1 = 0xff: 0x100 is dropped, 0x16 forced.
+        let cap = (0xffu64 << 32) | 0x16;
+        assert_eq!(vmx_adjust(0x101, cap), 0x17);
     }
 
     #[test]

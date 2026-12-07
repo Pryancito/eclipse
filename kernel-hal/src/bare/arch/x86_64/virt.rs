@@ -10,9 +10,10 @@
 //!
 //! `kvm.selftest` on the command line runs a 6-byte guest
 //! (`mov eax, 0x1234; hlt`, 32-bit paged protected mode) on the boot CPU and prints whether it came back
-//! with the right value. Only the AMD side has a guest yet: QEMU's TCG
-//! emulates SVM with nested paging, so it can be tested without hardware;
-//! the Intel guest comes with the VMCS code of the next step.
+//! with the right value, on AMD (VMCB + NPT) and on Intel (VMCS + EPT).
+//! QEMU's TCG emulates SVM with nested paging, so the AMD side is tested
+//! without hardware; TCG has no VMX, so the Intel side needs a real CPU or
+//! nested KVM.
 
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
@@ -235,8 +236,10 @@ pub enum SelftestResult {
     Passed,
     /// The guest came back another way (exit code, guest RAX).
     WrongExit(u64, u64),
-    /// No guest for this extension yet (Intel, until the VMCS step).
-    NotYet,
+    /// A VMX instruction failed (`VMfailValid` carries the VM-instruction
+    /// error number; `VMfailInvalid` reads as 0). The first field names the
+    /// step.
+    VmxFailed(&'static str, u64),
     /// Could not switch the extension on.
     Enable(EnableError),
     /// No memory for the guest's pages.
@@ -254,7 +257,7 @@ pub fn selftest() -> SelftestResult {
         };
         let r = match v {
             HwVirt::Svm { .. } => unsafe { svm_selftest() },
-            HwVirt::Vmx { .. } => SelftestResult::NotYet,
+            HwVirt::Vmx { revision, .. } => unsafe { vmx_selftest(revision) },
         };
         if !was_on {
             disable_this_cpu();
@@ -423,5 +426,389 @@ pub fn selftest_at_boot(cmdline: &str) {
     match selftest() {
         SelftestResult::Passed => warn!("[kvm] selftest: guest ran and halted: PASS"),
         r => warn!("[kvm] selftest: FAIL {r:?}"),
+    }
+}
+
+/// VMCS field encodings used by the self-test (Intel SDM vol. 3, app. B).
+mod vmcs {
+    pub const PIN_CONTROLS: u64 = 0x4000;
+    pub const PROC_CONTROLS: u64 = 0x4002;
+    pub const EXCEPTION_BITMAP: u64 = 0x4004;
+    pub const CR3_TARGET_COUNT: u64 = 0x400a;
+    pub const EXIT_CONTROLS: u64 = 0x400c;
+    pub const EXIT_MSR_STORE_COUNT: u64 = 0x400e;
+    pub const EXIT_MSR_LOAD_COUNT: u64 = 0x4010;
+    pub const ENTRY_CONTROLS: u64 = 0x4012;
+    pub const ENTRY_MSR_LOAD_COUNT: u64 = 0x4014;
+    pub const ENTRY_INTR_INFO: u64 = 0x4016;
+    pub const PROC_CONTROLS2: u64 = 0x401e;
+    pub const VM_INSTRUCTION_ERROR: u64 = 0x4400;
+    pub const EXIT_REASON: u64 = 0x4402;
+    pub const CR0_MASK: u64 = 0x6000;
+    pub const CR4_MASK: u64 = 0x6002;
+    pub const CR0_SHADOW: u64 = 0x6004;
+    pub const CR4_SHADOW: u64 = 0x6006;
+    pub const EPT_POINTER: u64 = 0x201a;
+    pub const LINK_POINTER: u64 = 0x2800;
+    pub const GUEST_EFER: u64 = 0x2806;
+    pub const HOST_EFER: u64 = 0x2c02;
+
+    // Guest segments: selector 0x0800+2i, limit 0x4800+2i, access 0x4814+2i,
+    // base 0x6806+2i, for i = ES CS SS DS FS GS LDTR TR.
+    pub const GUEST_ES_SEL: u64 = 0x0800;
+    pub const GUEST_ES_LIMIT: u64 = 0x4800;
+    pub const GUEST_ES_AR: u64 = 0x4814;
+    pub const GUEST_ES_BASE: u64 = 0x6806;
+    pub const GUEST_GDTR_LIMIT: u64 = 0x4810;
+    pub const GUEST_IDTR_LIMIT: u64 = 0x4812;
+    pub const GUEST_GDTR_BASE: u64 = 0x6816;
+    pub const GUEST_IDTR_BASE: u64 = 0x6818;
+    pub const GUEST_INTERRUPTIBILITY: u64 = 0x4824;
+    pub const GUEST_ACTIVITY: u64 = 0x4826;
+    pub const GUEST_SYSENTER_CS: u64 = 0x482a;
+    pub const GUEST_CR0: u64 = 0x6800;
+    pub const GUEST_CR3: u64 = 0x6802;
+    pub const GUEST_CR4: u64 = 0x6804;
+    pub const GUEST_DR7: u64 = 0x681a;
+    pub const GUEST_RSP: u64 = 0x681c;
+    pub const GUEST_RIP: u64 = 0x681e;
+    pub const GUEST_RFLAGS: u64 = 0x6820;
+    pub const GUEST_PENDING_DBG: u64 = 0x6822;
+    pub const GUEST_SYSENTER_ESP: u64 = 0x6824;
+    pub const GUEST_SYSENTER_EIP: u64 = 0x6826;
+
+    pub const HOST_ES_SEL: u64 = 0x0c00;
+    pub const HOST_CS_SEL: u64 = 0x0c02;
+    pub const HOST_SS_SEL: u64 = 0x0c04;
+    pub const HOST_DS_SEL: u64 = 0x0c06;
+    pub const HOST_FS_SEL: u64 = 0x0c08;
+    pub const HOST_GS_SEL: u64 = 0x0c0a;
+    pub const HOST_TR_SEL: u64 = 0x0c0c;
+    pub const HOST_SYSENTER_CS: u64 = 0x4c00;
+    pub const HOST_CR0: u64 = 0x6c00;
+    pub const HOST_CR3: u64 = 0x6c02;
+    pub const HOST_CR4: u64 = 0x6c04;
+    pub const HOST_FS_BASE: u64 = 0x6c06;
+    pub const HOST_GS_BASE: u64 = 0x6c08;
+    pub const HOST_TR_BASE: u64 = 0x6c0a;
+    pub const HOST_GDTR_BASE: u64 = 0x6c0c;
+    pub const HOST_IDTR_BASE: u64 = 0x6c0e;
+    pub const HOST_SYSENTER_ESP: u64 = 0x6c10;
+    pub const HOST_SYSENTER_EIP: u64 = 0x6c12;
+    pub const HOST_RSP: u64 = 0x6c14;
+    pub const HOST_RIP: u64 = 0x6c16;
+
+    pub const PIN_EXT_INTR: u32 = 1 << 0;
+    pub const PIN_NMI: u32 = 1 << 3;
+    pub const PROC_HLT: u32 = 1 << 7;
+    pub const PROC_SECONDARY: u32 = 1 << 31;
+    pub const PROC2_EPT: u32 = 1 << 1;
+    pub const PROC2_UNRESTRICTED: u32 = 1 << 7;
+    pub const EXIT_HOST_64: u32 = 1 << 9;
+    pub const EXIT_SAVE_EFER: u32 = 1 << 20;
+    pub const EXIT_LOAD_EFER: u32 = 1 << 21;
+    pub const ENTRY_LOAD_EFER: u32 = 1 << 15;
+
+    pub const EXIT_REASON_HLT: u64 = 12;
+}
+
+const IA32_VMX_PINBASED_CTLS: u32 = 0x481;
+const IA32_VMX_EXIT_CTLS: u32 = 0x483;
+const IA32_VMX_ENTRY_CTLS: u32 = 0x484;
+const IA32_VMX_TRUE_PINBASED_CTLS: u32 = 0x48d;
+const IA32_VMX_TRUE_PROCBASED_CTLS: u32 = 0x48e;
+const IA32_VMX_TRUE_EXIT_CTLS: u32 = 0x48f;
+const IA32_VMX_TRUE_ENTRY_CTLS: u32 = 0x490;
+const IA32_VMX_EPT_VPID_CAP: u32 = 0x48c;
+const IA32_SYSENTER_CS: u32 = 0x174;
+const IA32_SYSENTER_ESP: u32 = 0x175;
+const IA32_SYSENTER_EIP: u32 = 0x176;
+const IA32_FS_BASE: u32 = 0xc000_0100;
+const IA32_GS_BASE: u32 = 0xc000_0101;
+
+/// Carry or zero flag after a VMX instruction = it failed.
+const VMX_FAIL_FLAGS: u64 = (1 << 0) | (1 << 6);
+
+unsafe fn vmwrite(field: u64, value: u64) -> Result<(), u64> {
+    let flags: u64;
+    core::arch::asm!(
+        "vmwrite {f}, {v}",
+        "pushfq",
+        "pop {fl}",
+        f = in(reg) field,
+        v = in(reg) value,
+        fl = lateout(reg) flags,
+    );
+    if flags & VMX_FAIL_FLAGS != 0 {
+        Err(field)
+    } else {
+        Ok(())
+    }
+}
+
+unsafe fn vmread(field: u64) -> u64 {
+    let value: u64;
+    core::arch::asm!("vmread {v}, {f}", f = in(reg) field, v = out(reg) value);
+    value
+}
+
+unsafe fn vmx_insn_error() -> u64 {
+    vmread(vmcs::VM_INSTRUCTION_ERROR)
+}
+
+#[repr(C, packed)]
+struct DescPtr {
+    limit: u16,
+    base: u64,
+}
+
+/// The guest's world on Intel: a VMCS, a 4-level EPT mapping guest pages
+/// 0x1000 (code) and 0x2000 (its page directory), and the same 32-bit paged
+/// guest as the AMD test. HLT, external interrupts, NMIs and every exception
+/// exit to us.
+unsafe fn vmx_selftest(revision: u32) -> SelftestResult {
+    let mut frames: [Option<PhysFrame>; 7] = Default::default();
+    for f in frames.iter_mut() {
+        match PhysFrame::new_zero() {
+            Some(x) => *f = Some(x),
+            None => return SelftestResult::NoMemory,
+        }
+    }
+    let pa = |i: usize| frames[i].as_ref().unwrap().paddr() as u64;
+    let (vmcs_pa, pml4, pdpt, pd, pt, code, guest_pd) =
+        (pa(0), pa(1), pa(2), pa(3), pa(4), pa(5), pa(6));
+
+    let ept_cap = rdmsr(IA32_VMX_EPT_VPID_CAP);
+    // Memory type: write-back when the CPU allows it in EPT, else uncached.
+    let mt: u64 = if ept_cap & (1 << 14) != 0 { 6 } else { 0 };
+    let put = |table: u64, index: usize, value: u64| {
+        ((phys_to_virt(table as PhysAddr) + index * 8) as *mut u64).write_volatile(value)
+    };
+    const RWX: u64 = 0b111;
+    put(pml4, 0, pdpt | RWX);
+    put(pdpt, 0, pd | RWX);
+    put(pd, 0, pt | RWX);
+    put(pt, (GUEST_CODE >> 12) as usize, code | RWX | (mt << 3));
+    put(pt, (GUEST_PD >> 12) as usize, guest_pd | RWX | (mt << 3));
+    (phys_to_virt(guest_pd as PhysAddr) as *mut u32).write_volatile(0x83);
+    core::ptr::copy_nonoverlapping(
+        GUEST_BYTES.as_ptr(),
+        phys_to_virt(code as PhysAddr) as *mut u8,
+        GUEST_BYTES.len(),
+    );
+
+    (phys_to_virt(vmcs_pa as PhysAddr) as *mut u32).write_volatile(revision);
+    let vmcs_ref: u64 = vmcs_pa;
+    let flags: u64;
+    core::arch::asm!(
+        "vmclear [{p}]",
+        "vmptrld [{p}]",
+        "pushfq",
+        "pop {fl}",
+        p = in(reg) &vmcs_ref,
+        fl = lateout(reg) flags,
+    );
+    if flags & VMX_FAIL_FLAGS != 0 {
+        return SelftestResult::VmxFailed("vmptrld", 0);
+    }
+
+    let r = vmx_setup_and_run(pml4, mt);
+
+    core::arch::asm!("vmclear [{p}]", p = in(reg) &vmcs_ref);
+    drop(frames);
+    r
+}
+
+unsafe fn vmx_setup_and_run(ept_root: u64, mt: u64) -> SelftestResult {
+    let true_ctls = rdmsr(IA32_VMX_BASIC) & (1 << 55) != 0;
+    let cap = |plain: u32, tru: u32| rdmsr(if true_ctls { tru } else { plain });
+    let pin = hwvirt::vmx_adjust(
+        vmcs::PIN_EXT_INTR | vmcs::PIN_NMI,
+        cap(IA32_VMX_PINBASED_CTLS, IA32_VMX_TRUE_PINBASED_CTLS),
+    );
+    let proc1 = hwvirt::vmx_adjust(
+        vmcs::PROC_HLT | vmcs::PROC_SECONDARY,
+        cap(IA32_VMX_PROCBASED_CTLS, IA32_VMX_TRUE_PROCBASED_CTLS),
+    );
+    let proc2 = hwvirt::vmx_adjust(
+        vmcs::PROC2_EPT | vmcs::PROC2_UNRESTRICTED,
+        rdmsr(IA32_VMX_PROCBASED_CTLS2),
+    );
+    let exit = hwvirt::vmx_adjust(
+        vmcs::EXIT_HOST_64 | vmcs::EXIT_SAVE_EFER | vmcs::EXIT_LOAD_EFER,
+        cap(IA32_VMX_EXIT_CTLS, IA32_VMX_TRUE_EXIT_CTLS),
+    );
+    let entry = hwvirt::vmx_adjust(
+        vmcs::ENTRY_LOAD_EFER,
+        cap(IA32_VMX_ENTRY_CTLS, IA32_VMX_TRUE_ENTRY_CTLS),
+    );
+
+    // Host state: what this CPU runs with right now.
+    let mut gdtr = DescPtr { limit: 0, base: 0 };
+    let mut idtr = DescPtr { limit: 0, base: 0 };
+    core::arch::asm!("sgdt [{}]", in(reg) &mut gdtr, options(nostack));
+    core::arch::asm!("sidt [{}]", in(reg) &mut idtr, options(nostack));
+    let (cs, ss, ds, es, fs, gs, tr): (u16, u16, u16, u16, u16, u16, u16);
+    core::arch::asm!(
+        "mov {0:x}, cs", "mov {1:x}, ss", "mov {2:x}, ds", "mov {3:x}, es",
+        "mov {4:x}, fs", "mov {5:x}, gs", "str {6:x}",
+        out(reg) cs, out(reg) ss, out(reg) ds, out(reg) es,
+        out(reg) fs, out(reg) gs, out(reg) tr,
+        options(nomem, nostack),
+    );
+    let gdt_base = gdtr.base;
+    let tr_desc = (gdt_base + (tr as u64 & !7)) as *mut u8;
+    let tr_base = (tr_desc.add(2) as *const u16).read_unaligned() as u64
+        | (tr_desc.add(4).read() as u64) << 16
+        | (tr_desc.add(7).read() as u64) << 24
+        | ((tr_desc.add(8) as *const u32).read_unaligned() as u64) << 32;
+    let tr_limit = (tr_desc as *const u16).read_unaligned() as u64
+        | ((tr_desc.add(6).read() & 0xf) as u64) << 16;
+    let (cr0, cr3, cr4): (u64, u64, u64);
+    core::arch::asm!(
+        "mov {}, cr0", "mov {}, cr3", "mov {}, cr4",
+        out(reg) cr0, out(reg) cr3, out(reg) cr4,
+        options(nomem, nostack),
+    );
+
+    // Guest CR0/CR4 must sit inside the fixed bits; unrestricted guest
+    // frees PE and PG, which this guest sets anyway.
+    let fix = |v: u64, f0: u32, f1: u32| (v | rdmsr(f0)) & rdmsr(f1);
+    let guest_cr0 = fix(0x8000_0031, IA32_VMX_CR0_FIXED0, IA32_VMX_CR0_FIXED1);
+    let guest_cr4 = fix(1 << 4, IA32_VMX_CR4_FIXED0, IA32_VMX_CR4_FIXED1);
+
+    let sel = |s: u16| (s & !7) as u64;
+    let fields: &[(u64, u64)] = &[
+        (vmcs::PIN_CONTROLS, pin as u64),
+        (vmcs::PROC_CONTROLS, proc1 as u64),
+        (vmcs::PROC_CONTROLS2, proc2 as u64),
+        (vmcs::EXIT_CONTROLS, exit as u64),
+        (vmcs::ENTRY_CONTROLS, entry as u64),
+        (vmcs::EXCEPTION_BITMAP, 0xffff_ffff),
+        (vmcs::CR3_TARGET_COUNT, 0),
+        (vmcs::EXIT_MSR_STORE_COUNT, 0),
+        (vmcs::EXIT_MSR_LOAD_COUNT, 0),
+        (vmcs::ENTRY_MSR_LOAD_COUNT, 0),
+        (vmcs::ENTRY_INTR_INFO, 0),
+        (vmcs::CR0_MASK, 0),
+        (vmcs::CR4_MASK, 0),
+        (vmcs::CR0_SHADOW, guest_cr0),
+        (vmcs::CR4_SHADOW, guest_cr4),
+        // EPT: memory type, 4-level walk (3 = levels - 1).
+        (vmcs::EPT_POINTER, ept_root | mt | (3 << 3)),
+        (vmcs::LINK_POINTER, u64::MAX),
+        // Host.
+        (vmcs::HOST_CR0, cr0),
+        (vmcs::HOST_CR3, cr3),
+        (vmcs::HOST_CR4, cr4),
+        (vmcs::HOST_CS_SEL, sel(cs)),
+        (vmcs::HOST_SS_SEL, sel(ss)),
+        (vmcs::HOST_DS_SEL, sel(ds)),
+        (vmcs::HOST_ES_SEL, sel(es)),
+        (vmcs::HOST_FS_SEL, sel(fs)),
+        (vmcs::HOST_GS_SEL, sel(gs)),
+        (vmcs::HOST_TR_SEL, sel(tr)),
+        (vmcs::HOST_FS_BASE, rdmsr(IA32_FS_BASE)),
+        (vmcs::HOST_GS_BASE, rdmsr(IA32_GS_BASE)),
+        (vmcs::HOST_TR_BASE, tr_base),
+        (vmcs::HOST_GDTR_BASE, gdtr.base),
+        (vmcs::HOST_IDTR_BASE, idtr.base),
+        (vmcs::HOST_SYSENTER_CS, rdmsr(IA32_SYSENTER_CS)),
+        (vmcs::HOST_SYSENTER_ESP, rdmsr(IA32_SYSENTER_ESP)),
+        (vmcs::HOST_SYSENTER_EIP, rdmsr(IA32_SYSENTER_EIP)),
+        (vmcs::HOST_EFER, rdmsr(IA32_EFER)),
+        // Guest: 32-bit flat protected mode with its own paging.
+        (vmcs::GUEST_CR0, guest_cr0),
+        (vmcs::GUEST_CR3, GUEST_PD),
+        (vmcs::GUEST_CR4, guest_cr4),
+        (vmcs::GUEST_EFER, 0),
+        (vmcs::GUEST_DR7, 0x400),
+        (vmcs::GUEST_RSP, 0),
+        (vmcs::GUEST_RIP, GUEST_CODE),
+        (vmcs::GUEST_RFLAGS, 0x2),
+        (vmcs::GUEST_PENDING_DBG, 0),
+        (vmcs::GUEST_INTERRUPTIBILITY, 0),
+        (vmcs::GUEST_ACTIVITY, 0),
+        (vmcs::GUEST_SYSENTER_CS, 0),
+        (vmcs::GUEST_SYSENTER_ESP, 0),
+        (vmcs::GUEST_SYSENTER_EIP, 0),
+        (vmcs::GUEST_GDTR_BASE, 0),
+        (vmcs::GUEST_GDTR_LIMIT, 0xffff),
+        (vmcs::GUEST_IDTR_BASE, 0),
+        (vmcs::GUEST_IDTR_LIMIT, 0xffff),
+    ];
+    for &(f, v) in fields {
+        if vmwrite(f, v).is_err() {
+            return SelftestResult::VmxFailed("vmwrite", f);
+        }
+    }
+    // ES CS SS DS FS GS LDTR TR: selector, limit, access rights, base 0.
+    // Access rights: access byte | D/B (bit 14) | G (bit 15); bit 16 =
+    // unusable.
+    let segs: [(u64, u64, u64); 8] = [
+        (0x10, 0xffff_ffff, 0xc093),
+        (0x08, 0xffff_ffff, 0xc09b),
+        (0x10, 0xffff_ffff, 0xc093),
+        (0x10, 0xffff_ffff, 0xc093),
+        (0x10, 0xffff_ffff, 0xc093),
+        (0x10, 0xffff_ffff, 0xc093),
+        (0, 0, 1 << 16),
+        (0x18, 0x67, 0x8b),
+    ];
+    for (i, &(s, limit, ar)) in segs.iter().enumerate() {
+        let i = i as u64 * 2;
+        for (f, v) in [
+            (vmcs::GUEST_ES_SEL + i, s),
+            (vmcs::GUEST_ES_LIMIT + i, limit),
+            (vmcs::GUEST_ES_AR + i, ar),
+            (vmcs::GUEST_ES_BASE + i, 0),
+        ] {
+            if vmwrite(f, v).is_err() {
+                return SelftestResult::VmxFailed("vmwrite", f);
+            }
+        }
+    }
+
+    // Enter. HOST_RSP/HOST_RIP are written right here so the exit lands
+    // on label 2 with this exact stack. The guest only touches RAX; VMX
+    // restores RSP/RIP and the state above, not the other registers.
+    let failed: u64;
+    let guest_rax: u64;
+    core::arch::asm!(
+        "lea {t}, [rip + 2f]",
+        "vmwrite {frip}, {t}",
+        "vmwrite {frsp}, rsp",
+        "xor eax, eax",
+        "vmlaunch",
+        "mov {t}, 1",
+        "jmp 3f",
+        "2:",
+        "xor {t}, {t}",
+        "3:",
+        t = out(reg) failed,
+        frip = in(reg) vmcs::HOST_RIP,
+        frsp = in(reg) vmcs::HOST_RSP,
+        out("rax") guest_rax,
+    );
+
+    // A VM exit leaves GDTR/IDTR limits at 0xffff and the TR limit at
+    // 0x67; this kernel's TSS carries an I/O bitmap past 0x67, so put
+    // the real limits back (TR: clear the busy bit, then reload).
+    core::arch::asm!("lgdt [{}]", in(reg) &gdtr, options(nostack));
+    core::arch::asm!("lidt [{}]", in(reg) &idtr, options(nostack));
+    if tr_limit > 0x67 {
+        let access = tr_desc.add(5);
+        access.write(access.read() & !0x02);
+        core::arch::asm!("ltr {0:x}", in(reg) tr, options(nostack));
+    }
+
+    if failed != 0 {
+        return SelftestResult::VmxFailed("vmlaunch", vmx_insn_error());
+    }
+    let reason = vmread(vmcs::EXIT_REASON);
+    if reason & 0xffff == vmcs::EXIT_REASON_HLT && guest_rax & 0xffff_ffff == 0x1234 {
+        SelftestResult::Passed
+    } else {
+        SelftestResult::WrongExit(reason, guest_rax)
     }
 }
