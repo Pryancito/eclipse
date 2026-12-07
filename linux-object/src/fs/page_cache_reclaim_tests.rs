@@ -60,20 +60,17 @@ type ProbeFile = (
 /// measures "the one entry I just made" has to start from a registry those
 /// leftovers are not still sitting in.
 fn drain_idle() {
-    let evicted = {
-        let mut registry = SHARED_FILE_VMOS.lock();
-        let keys: Vec<_> = registry
+    let picked: EvictedVmos = {
+        let registry = SHARED_FILE_VMOS.lock();
+        registry
             .iter()
             .filter(|(_, (vmo, inode_weak, _))| {
                 Arc::strong_count(vmo) <= 1 && inode_weak.strong_count() <= 1
             })
-            .map(|(key, _)| *key)
-            .collect();
-        keys.into_iter()
-            .filter_map(|key| registry.remove(&key))
+            .map(|(key, (vmo, _, _))| (*key, vmo.clone()))
             .collect()
     };
-    finish_eviction(evicted);
+    finish_eviction(picked);
 }
 
 /// A fresh ramfs holding one file of `content`.
@@ -327,23 +324,19 @@ fn the_bytes_reported_are_the_ones_that_came_out() {
     let vmo = crate::fs::file::cache_vmo_of(&wrapper).expect("not registered");
     let key = crate::fs::file::cache_key(&wrapper);
 
-    let kept = VmObject::new_paged(1);
-    let plan = alloc::vec![
-        (key, vmo.clone(), PAGE_SIZE),
-        ((usize::MAX, usize::MAX), kept, 4 * PAGE_SIZE),
-    ];
+    let plan = alloc::vec![(key, PAGE_SIZE), ((usize::MAX, usize::MAX), 4 * PAGE_SIZE)];
     // Only the first one came out.
-    let evicted: EvictedVmos = alloc::vec![(vmo, Weak::<ProbeInode>::new(), false)];
     assert_eq!(
-        freed_bytes(&plan, &evicted),
+        freed_bytes(&plan, &[key]),
         PAGE_SIZE,
         "bytes that stayed in the registry were reported as freed"
     );
     assert_eq!(
-        freed_bytes(&plan, &EvictedVmos::new()),
+        freed_bytes(&plan, &[]),
         0,
         "a pass that took nothing out still reported bytes"
     );
+    drop(vmo);
 }
 
 /// A cache nothing maps that holds no page, or whose file has no name any

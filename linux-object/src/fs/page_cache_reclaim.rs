@@ -146,49 +146,38 @@ pub fn scan(want: usize) -> usize {
         return 0;
     }
 
-    // Take them out of the registry, under the lock and nothing more. The
-    // refcount is re-checked here because the plan above ran unlocked: a
-    // mapping created in between raises it, and that entry stays. Two, not
-    // one -- the registry's reference and the clone in `plan`.
-    let evicted: EvictedVmos = {
-        let Some(mut registry) = SHARED_FILE_VMOS.try_lock() else {
-            return 0;
-        };
-        let mut taken = EvictedVmos::with_capacity(plan.len());
-        for (key, vmo, _) in plan.iter() {
-            if !still_unmapped(&registry, key, vmo) {
-                continue;
-            }
-            if let Some(entry) = registry.remove(key) {
-                taken.push(entry);
-            }
-        }
-        taken
-    };
-
-    let freed = freed_bytes(&plan, &evicted);
-    // Our own clones go first, so that `finish_eviction` holds the last
-    // reference and dropping it is what frees the frames.
-    drop(plan);
-    finish_eviction(evicted);
-    freed
+    // Write them back and take them out. `finish_eviction` re-checks each
+    // under the lock, because the plan above ran unlocked: a mapping created
+    // in between raises the refcount, and that entry stays.
+    // Moved, not cloned: the re-check counts exactly one holder besides the
+    // registry.
+    let sizes: Vec<((usize, usize), usize)> =
+        plan.iter().map(|(key, _, bytes)| (*key, *bytes)).collect();
+    let picked: EvictedVmos = plan.into_iter().map(|(key, vmo, _)| (key, vmo)).collect();
+    let removed = finish_eviction(picked);
+    freed_bytes(&sizes, &removed)
 }
 
 /// Bytes of `plan` that actually came out of the registry.
 ///
-/// What was freed is what `evicted` holds, never what was planned: the
-/// re-check under the lock leaves behind any entry that got mapped while the
-/// plan was being made, and counting those would report memory nobody can
-/// use -- the retry built on that figure fails a second time.
-fn freed_bytes(plan: &[((usize, usize), Arc<VmObject>, usize)], evicted: &EvictedVmos) -> usize {
+/// What was freed is what came out, never what was planned: the re-check
+/// under the lock leaves behind any entry that got mapped while the plan was
+/// being made, and counting those would report memory nobody can use -- the
+/// retry built on that figure fails a second time.
+fn freed_bytes(plan: &[((usize, usize), usize)], removed: &[(usize, usize)]) -> usize {
     plan.iter()
-        .filter(|(_, vmo, _)| evicted.iter().any(|(e, _, _)| Arc::ptr_eq(e, vmo)))
-        .map(|(_, _, bytes)| *bytes)
+        .filter(|(key, _)| removed.contains(key))
+        .map(|(_, bytes)| *bytes)
         .sum()
 }
 
 /// Is `key` still the entry we planned to evict, and does still nobody map it?
-fn still_unmapped(registry: &SharedVmoMap, key: &(usize, usize), vmo: &Arc<VmObject>) -> bool {
+/// `finish_eviction` asks this of every entry it is handed.
+pub(super) fn still_unmapped(
+    registry: &SharedVmoMap,
+    key: &(usize, usize),
+    vmo: &Arc<VmObject>,
+) -> bool {
     match registry.get(key) {
         Some((cached, _, _)) => Arc::ptr_eq(cached, vmo) && Arc::strong_count(cached) == 2,
         None => false,
@@ -224,7 +213,7 @@ pub(super) fn made() {
 /// them shared), so dropping them loses nothing: an open file of it makes
 /// another on its next read or `mmap`.
 pub(super) fn sweep() {
-    let mut drop_these: Vec<((usize, usize), Arc<VmObject>)> = Vec::new();
+    let mut drop_these: EvictedVmos = Vec::new();
     for (key, vmo, inode_weak, ever_shared) in candidates() {
         if ever_shared {
             continue;
@@ -237,21 +226,11 @@ pub(super) fn sweep() {
             drop_these.push((key, vmo));
         }
     }
-    let evicted: EvictedVmos = {
-        let mut taken = EvictedVmos::with_capacity(drop_these.len());
-        let mut registry = SHARED_FILE_VMOS.lock();
-        for (key, vmo) in drop_these.iter() {
-            if still_unmapped(&registry, key, vmo) {
-                if let Some(entry) = registry.remove(key) {
-                    taken.push(entry);
-                }
-            }
-        }
-        SWEEP_AT.store((registry.len()).max(SWEEP_MIN), Ordering::Relaxed);
-        taken
-    };
-    drop(drop_these);
-    finish_eviction(evicted);
+    // `finish_eviction` re-checks each under the lock: only one that still
+    // nobody but the registry and this list holds comes out.
+    finish_eviction(drop_these);
+    let left = SHARED_FILE_VMOS.lock().len();
+    SWEEP_AT.store(left.max(SWEEP_MIN), Ordering::Relaxed);
 }
 
 /// Drop the caches nothing maps whose file `which` picks, writing dirty
@@ -267,7 +246,7 @@ pub(super) fn sweep() {
 /// on Linux too. One whose weak handle no longer upgrades cannot be asked
 /// about and stays as well (see [`may_evict`]).
 pub(crate) fn forget_where(which: &dyn Fn(&Arc<dyn INode>) -> bool) -> usize {
-    let mut drop_these: Vec<((usize, usize), Arc<VmObject>)> = Vec::new();
+    let mut drop_these: EvictedVmos = Vec::new();
     for (key, vmo, inode_weak, ever_shared) in candidates() {
         let picked = inode_weak.upgrade().is_some_and(|inode| which(&inode));
         if picked && may_evict(&inode_weak, ever_shared) {
@@ -277,22 +256,7 @@ pub(crate) fn forget_where(which: &dyn Fn(&Arc<dyn INode>) -> bool) -> usize {
     if drop_these.is_empty() {
         return 0;
     }
-    let evicted: EvictedVmos = {
-        let mut taken = EvictedVmos::with_capacity(drop_these.len());
-        let mut registry = SHARED_FILE_VMOS.lock();
-        for (key, vmo) in drop_these.iter() {
-            if still_unmapped(&registry, key, vmo) {
-                if let Some(entry) = registry.remove(key) {
-                    taken.push(entry);
-                }
-            }
-        }
-        taken
-    };
-    let n = evicted.len();
-    drop(drop_these);
-    finish_eviction(evicted);
-    n
+    finish_eviction(drop_these).len()
 }
 
 /// The record the reclaim worker walks. DEFERRED, never direct: see the module
