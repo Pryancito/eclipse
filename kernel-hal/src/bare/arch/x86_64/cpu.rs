@@ -600,6 +600,11 @@ fn cpuinfo_flags_string() -> alloc::string::String {
     if ecx & (1 << 12) != 0 {
         push("fma");
     }
+    // `vmx` / `svm` only when the kernel can actually run a guest with it
+    // (firmware did not lock it off, nested paging present), as Linux does.
+    if let Some(tok) = super::virt::cpuinfo_flag() {
+        push(tok);
+    }
     if ecx & (1 << 13) != 0 {
         push("cx16");
     }
