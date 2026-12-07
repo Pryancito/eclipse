@@ -12,6 +12,8 @@ mod smp;
 mod trap;
 mod vtd;
 
+pub mod virt;
+
 pub mod config;
 pub mod cpu;
 pub mod interrupt;
@@ -158,6 +160,13 @@ pub fn primary_init() {
     // APs (each AP runs the same per-CPU setup from `secondary_init`). This is
     // what keeps the CPU from running hot at idle on real hardware.
     power::init();
+    // Read once whether this CPU can run guests (VT-x / AMD-V) and say so;
+    // `kvm.selftest` also runs a tiny guest. Nothing is switched on here.
+    {
+        let cmdline = cmdline();
+        virt::probe_at_boot(&cmdline);
+        virt::selftest_at_boot(&cmdline);
+    }
     smp::start_application_processors();
     warn!("[boot] smp init complete");
 }
