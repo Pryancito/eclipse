@@ -17,6 +17,7 @@ MEM_DEBUG ?=
 ULEAK_SCAN ?=
 TEST ?=
 GRAPHIC ?=
+DISPLAY_UI ?=
 DISK ?=
 DISK_SIZE ?= 512M
 HYPERVISOR ?=
@@ -676,6 +677,30 @@ ifeq ($(GRAPHIC), on)
       # GL=auto (default; -> gl-sw in QEMU), GL=0 (pixman) and GL=sw all scan out
       # through the plain 2D virtio GPU — no host virgl needed.
       qemu_opts += -vga virtio
+      # Which window QEMU opens. Distro QEMU (Ubuntu/Debian) ships its gtk and
+      # sdl windows as loadable modules in a SEPARATE package, qemu-system-gui,
+      # which is only a Recommends of qemu-system-x86 -- so an install with
+      # recommends off (the README's line, and Eclipse OS's own apt, which sets
+      # APT::Install-Recommends "false") has no window at all, and QEMU then
+      # runs headless on a VNC server at localhost:5900 WITHOUT saying so: the
+      # guest boots, the serial console works, and no window ever appears.
+      # So when there is a desktop to open a window on, ask QEMU which windows
+      # it has: pick gtk (else sdl) explicitly, so a window that cannot open
+      # fails loudly, and say what to install when it has neither. With no
+      # DISPLAY/WAYLAND_DISPLAY (CI, ssh) nothing changes. DISPLAY_UI=<name>
+      # forces one (`make qemu DISPLAY_UI=sdl`).
+      ifneq ($(DISPLAY_UI),)
+        qemu_opts += -display $(DISPLAY_UI)
+      else ifneq ($(WAYLAND_DISPLAY)$(DISPLAY),)
+        qemu_displays := $(shell $(qemu) -display help 2>/dev/null)
+        ifneq ($(filter gtk,$(qemu_displays)),)
+          qemu_opts += -display gtk
+        else ifneq ($(filter sdl,$(qemu_displays)),)
+          qemu_opts += -display sdl
+        else ifneq ($(filter run justrun debug,$(MAKECMDGOALS)),)
+          $(warning [qemu] $(qemu) has no gtk/sdl window (only: $(strip $(filter-out Available display backend types:,$(qemu_displays)))): it would run headless with VNC on localhost:5900. Install the window with: apt install qemu-system-gui (or make qemu DISPLAY_UI=curses))
+        endif
+      endif
     endif
   else ifeq ($(ARCH), riscv64)
     qemu_opts += \
