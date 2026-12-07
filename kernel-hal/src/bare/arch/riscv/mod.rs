@@ -7,6 +7,7 @@ pub mod interrupt;
 pub mod mem;
 pub mod sbi;
 pub mod timer;
+pub mod virt;
 pub mod vm;
 
 use crate::{mem::phys_to_virt, utils::init_once::InitOnce, PhysAddr};
@@ -66,6 +67,7 @@ pub fn primary_init_early() {
     let harts = dt.riscv_harts();
     cpu::init_vector(&harts);
     cpu::init_cbom(&harts);
+    virt::probe(&harts);
     if let Some(initrd_region) = dt.initrd_region() {
         info!("Load initrd regions from DTB: {:#x?}", initrd_region);
         INITRD_REGION.init_once_by(Some(initrd_region));
@@ -97,6 +99,13 @@ pub fn activate_kernel_page_table() {
 
 pub fn primary_init() {
     drivers::init().unwrap();
+    // One `[kvm]` line: whether the harts have H. `kvm.selftest` also runs
+    // a tiny VS-mode guest.
+    {
+        let cmdline = cmdline();
+        virt::report(&cmdline);
+        virt::selftest_at_boot(&cmdline);
+    }
     // Release the secondaries spinning in `secondary_init()`: the per-hart
     // `riscv-intc-cpuN` devices they look up exist only now.
     DRIVERS_READY.store(true, Ordering::Release);
