@@ -297,10 +297,7 @@ impl Syscall<'_> {
         let is_seekable = if len > chunk_size {
             if let Ok(file) = file_like.clone().downcast_arc::<linux_object::fs::File>() {
                 file.metadata()
-                    .map(|meta| {
-                        meta.type_ == linux_object::fs::vfs::FileType::File
-                            || meta.type_ == linux_object::fs::vfs::FileType::BlockDevice
-                    })
+                    .map(|meta| super::fills_read::fills_every_read(meta.type_, meta.rdev))
                     .unwrap_or(false)
             } else {
                 false
