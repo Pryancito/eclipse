@@ -619,7 +619,7 @@ fn inode_cache_vmo(
     // `take_prunable` for why nothing heavier may happen under this lock.
     let (hit, evicted) = {
         let mut registry = SHARED_FILE_VMOS.lock();
-        let evicted = take_prunable(&mut registry);
+        let evicted = take_prunable(&registry);
         let hit = registry
             .get_mut(&key)
             .map(|(vmo, inode_weak, ever_shared)| {
@@ -1028,14 +1028,15 @@ pub(crate) fn cache_forget(inode: &Arc<dyn INode>) {
     drop(forgotten);
 }
 
-/// Entries the registry no longer needs, REMOVED from it but still alive.
+/// Entries picked for eviction: each one's key and a clone of its VMO.
 ///
-/// Returned by `take_prunable` so that `finish_eviction` can do the work the
-/// registry lock must never cover.
-type EvictedVmos = alloc::vec::Vec<(Arc<VmObject>, alloc::sync::Weak<dyn INode>, bool)>;
+/// They are still IN the registry. [`finish_eviction`] writes their dirty
+/// pages back while they stay there, and only then takes them out.
+type EvictedVmos = alloc::vec::Vec<((usize, usize), Arc<VmObject>)>;
 
-/// Take unreachable `MAP_SHARED` entries OUT of the registry, without
-/// touching them further.
+/// Pick unreachable `MAP_SHARED` entries for eviction, without touching them
+/// further: each comes back as its key and a clone of its VMO, and stays in
+/// the registry until [`finish_eviction`] has written it back.
 ///
 /// A private file cache that nothing maps any more stays. It is the page
 /// cache: the next `exec` of a program that uses the same libraries faults
@@ -1052,7 +1053,7 @@ type EvictedVmos = alloc::vec::Vec<(Arc<VmObject>, alloc::sync::Weak<dyn INode>,
 /// ticket spinlock held with interrupts off.
 ///
 /// Called under the registry lock. That is why this does nothing but compare
-/// refcounts and move entries out: the version that pruned in place called
+/// refcounts and clone: the version that pruned in place called
 /// `writeback_shared_vmo` -- `inode.write_at`, a whole filesystem write, plus
 /// the page faults `vmo.read` triggers back into `inode.read_at` -- from
 /// inside the critical section, and dropped the evicted VMOs (and all their
@@ -1064,8 +1065,8 @@ type EvictedVmos = alloc::vec::Vec<(Arc<VmObject>, alloc::sync::Weak<dyn INode>,
 ///
 /// The returned vector is the only allocation left here, and only when there
 /// IS something to evict: an empty `collect` does not allocate.
-fn take_prunable(registry: &mut SharedVmoMap) -> EvictedVmos {
-    let dead: alloc::vec::Vec<(usize, usize)> = registry
+fn take_prunable(registry: &SharedVmoMap) -> EvictedVmos {
+    registry
         .iter()
         .filter(|(_, (vmo, inode_weak, ever_shared))| {
             // The cycle contributes exactly ONE strong reference to each, so
@@ -1074,17 +1075,87 @@ fn take_prunable(registry: &mut SharedVmoMap) -> EvictedVmos {
             // Private caches fail the `ever_shared` test and stay.
             *ever_shared && Arc::strong_count(vmo) <= 1 && inode_weak.strong_count() <= 1
         })
-        .map(|(key, _)| *key)
-        .collect();
-    dead.into_iter()
-        .filter_map(|key| registry.remove(&key))
+        .map(|(key, (vmo, _, _))| (*key, vmo.clone()))
         .collect()
 }
 
-/// Write back and drop what `take_prunable` removed. MUST be called with the
-/// registry lock down.
-fn finish_eviction(evicted: EvictedVmos) {
-    for (vmo, inode_weak, ever_shared) in evicted {
+/// One entry [`finish_eviction`] is writing back: its key, its VMO, its
+/// file, whether it had been shared out, and whether its pages reached the
+/// file.
+type InWriteback = (
+    (usize, usize),
+    Arc<VmObject>,
+    alloc::sync::Weak<dyn INode>,
+    bool,
+    bool,
+);
+
+/// What [`finish_eviction`] does with one picked entry once its pages are
+/// written back.
+enum AfterWriteback {
+    /// Nobody mapped it or shared it again: out of the registry.
+    Remove,
+    /// It was shared out again, or mapped: it stays, and if its dirty pages
+    /// had nowhere to go, it is marked shared again so that nothing drops
+    /// them as clean.
+    Keep { reshare: bool },
+    /// The entry is gone or is another VMO now: nothing to do.
+    Gone,
+}
+
+/// Write back, then take out of the registry, the entries `picked` names.
+/// Returns the keys that came out. MUST be called with the registry lock
+/// down.
+///
+/// The order is the point. Each entry stays registered while its dirty
+/// pages go to the file, so everybody who looks the file up in the
+/// meantime -- `read(2)` through `cache_overlay_read`, the next `mmap`, an
+/// `execve` -- still finds the cache and its bytes. The version that took
+/// the entry out FIRST and wrote it back after left a window in which the
+/// file read as whatever the inode held: on a served filesystem a writeback
+/// is one round trip per page, a freshly linked 5 MiB proc-macro `.so` is
+/// some 1300 of them, and the `rustc` that opened it in that window read
+/// the zeros of the linker's `ftruncate` for every page not yet written --
+/// the section table at the end first among them ("no `.rustc` section",
+/// E0786, compiling vstd inside Eclipse on real hardware). Worse, the cache
+/// it built from those zeros stayed, because the writeback writes the
+/// inode, not the new cache.
+///
+/// 1. Under the lock: each entry still held by the registry and our clone
+///    alone has its `ever_shared` cleared, so a new `MAP_SHARED` handout
+///    while the writeback runs shows up as the flag set again.
+/// 2. With the lock down: the pages of each entry that was shared go to its
+///    file, when it still has one with a name.
+/// 3. Under the lock: an entry nobody mapped or shared again in between comes
+///    out. One that was shared again keeps its flag and its pages, for a
+///    later pass; one whose pages had nowhere to go (a memfd that is still
+///    mapped) gets its flag back.
+fn finish_eviction(picked: EvictedVmos) -> alloc::vec::Vec<(usize, usize)> {
+    if picked.is_empty() {
+        return alloc::vec::Vec::new();
+    }
+    // Every vector this needs is sized up front, so nothing allocates under
+    // the lock, and every clone that may be the last reference is dropped
+    // after it: freeing frames goes through the heap.
+    let mut work: alloc::vec::Vec<InWriteback> = alloc::vec::Vec::with_capacity(picked.len());
+    let mut skipped: alloc::vec::Vec<Arc<VmObject>> = alloc::vec::Vec::with_capacity(picked.len());
+    {
+        let mut registry = SHARED_FILE_VMOS.lock();
+        for (key, vmo) in picked {
+            if !page_cache_reclaim::still_unmapped(&registry, &key, &vmo) {
+                skipped.push(vmo);
+                continue;
+            }
+            if let Some((_, inode_weak, ever_shared)) = registry.get_mut(&key) {
+                let was_shared = *ever_shared;
+                *ever_shared = false;
+                work.push((key, vmo, inode_weak.clone(), was_shared, false));
+            }
+        }
+    }
+    drop(skipped);
+
+    for (_, vmo, inode_weak, was_shared, wrote) in work.iter_mut() {
         // Writeback is only for durable (still-linked) files so a later open
         // sees MAP_SHARED writes.
         //
@@ -1092,17 +1163,55 @@ fn finish_eviction(evicted: EvictedVmos) {
         // densifying into ramfs first doubles residency (VMO frames still held
         // + one heap 4KiB block per page) and was the desktop-start OOM
         // (`4096B x ~99000`, leaktrace -> `PagedBytes::write_at`).
-        if ever_shared {
+        if *was_shared {
             if let Some(inode) = inode_weak.upgrade() {
                 let nlinks = inode.metadata().map(|m| m.nlinks).unwrap_or(0);
                 if nlinks > 0 {
-                    writeback_shared_vmo(&vmo, &inode);
+                    writeback_shared_vmo(vmo, &inode);
+                    *wrote = true;
                 }
             }
         }
-        // ... and the frames go back to the allocator here, lock-free.
-        drop(vmo);
     }
+
+    let mut removed = alloc::vec::Vec::with_capacity(work.len());
+    let mut taken = alloc::vec::Vec::with_capacity(work.len());
+    {
+        let mut registry = SHARED_FILE_VMOS.lock();
+        for (key, vmo, _, was_shared, wrote) in work.iter() {
+            let next = match registry.get(key) {
+                Some((cached, _, ever_shared)) if Arc::ptr_eq(cached, vmo) => {
+                    if page_cache_reclaim::still_unmapped(&registry, key, vmo) && !*ever_shared {
+                        AfterWriteback::Remove
+                    } else {
+                        AfterWriteback::Keep {
+                            reshare: *was_shared && !*wrote,
+                        }
+                    }
+                }
+                _ => AfterWriteback::Gone,
+            };
+            match next {
+                AfterWriteback::Remove => {
+                    if let Some(entry) = registry.remove(key) {
+                        taken.push(entry);
+                        removed.push(*key);
+                    }
+                }
+                AfterWriteback::Keep { reshare: true } => {
+                    if let Some((_, _, ever_shared)) = registry.get_mut(key) {
+                        *ever_shared = true;
+                    }
+                }
+                AfterWriteback::Keep { reshare: false } | AfterWriteback::Gone => {}
+            }
+        }
+    }
+    // Our clones first, so that `taken` holds the last references and
+    // dropping it is what frees the frames -- lock-free.
+    drop(work);
+    drop(taken);
+    removed
 }
 
 /// Flush a shared VMO's committed pages to its inode before the VMO is dropped.
@@ -3550,239 +3659,7 @@ mod prefill_tests {
 }
 
 #[cfg(test)]
-mod shared_vmo_registry_tests {
-    //! The registry lock is a ticket spinlock held with interrupts off, so
-    //! what may run under it is the whole story. A KERNEL STOP on real
-    //! hardware (build `c7bdfaf`) caught the holder of this lock parked in
-    //! `GlobalAlloc::dealloc` while eight other CPUs spun on `cache_vmo_of`:
-    //! eviction used to write back to the filesystem and free the evicted
-    //! VMO's frames from *inside* the critical section.
-    //!
-    //! These tests pin the two halves of the fix: the writeback still happens,
-    //! and it happens with the lock down.
-
-    use super::*;
-    use core::sync::atomic::{AtomicUsize, Ordering};
-    use rcore_fs::vfs::{FileSystem, FsError, Metadata, PollStatus};
-    use rcore_fs_ramfs::RamFS;
-
-    /// Serializes the tests of this module, with the page-cache reclaimer's
-    /// (see [`super::REGISTRY_TEST_LOCK`]).
-    use super::REGISTRY_TEST_LOCK;
-
-    /// What the probe saw, kept by the test: the probe inode itself must die
-    /// with the registry entry, so it cannot hold the counters.
-    #[derive(Default)]
-    struct Probe {
-        writes: AtomicUsize,
-        /// `write_at` calls that found the registry lock already held.
-        writes_under_lock: AtomicUsize,
-    }
-
-    /// A ramfs file that reports, on every `write_at`, whether the registry
-    /// lock was free at that moment.
-    struct ProbeInode {
-        inner: Arc<dyn INode>,
-        probe: Arc<Probe>,
-    }
-
-    impl INode for ProbeInode {
-        fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize, FsError> {
-            self.inner.read_at(offset, buf)
-        }
-
-        fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize, FsError> {
-            self.probe.writes.fetch_add(1, Ordering::SeqCst);
-            match SHARED_FILE_VMOS.try_lock() {
-                // Free: taking and releasing it here is exactly what a real
-                // filesystem write may end up doing underneath us.
-                Some(guard) => drop(guard),
-                None => {
-                    self.probe.writes_under_lock.fetch_add(1, Ordering::SeqCst);
-                }
-            }
-            self.inner.write_at(offset, buf)
-        }
-
-        fn poll(&self) -> Result<PollStatus, FsError> {
-            self.inner.poll()
-        }
-
-        fn metadata(&self) -> Result<Metadata, FsError> {
-            self.inner.metadata()
-        }
-
-        fn as_any_ref(&self) -> &dyn core::any::Any {
-            self
-        }
-    }
-
-    /// A fresh ramfs file of `content`. Returns the raw ramfs node (to read
-    /// back through, since the probe will be gone) and the probe wrapper.
-    fn probe_file(content: &[u8]) -> (Arc<dyn INode>, Arc<dyn INode>, Arc<Probe>) {
-        let fs = RamFS::new();
-        let root = fs.root_inode();
-        let node = root
-            .create("f", FileType::File, 0o777)
-            .expect("create failed");
-        node.resize(content.len()).expect("resize failed");
-        node.write_at(0, content).expect("write failed");
-        let probe = Arc::new(Probe::default());
-        let wrapper: Arc<dyn INode> = Arc::new(ProbeInode {
-            inner: node.clone(),
-            probe: probe.clone(),
-        });
-        (node, wrapper, probe)
-    }
-
-    /// Register a cache for `wrapper`, dirty its first page, and consume every
-    /// reference to it so the registry's own cycle is all that keeps it alive:
-    /// the state `take_prunable` evicts.
-    ///
-    /// Takes `wrapper` BY VALUE on purpose. The eviction rule is "nothing maps
-    /// the VMO and no fd is still open", and a second `Arc<dyn INode>` in the
-    /// test is indistinguishable from an open fd.
-    fn register_dirty_cache(wrapper: Arc<dyn INode>, dirty: &[u8]) {
-        let size = wrapper.metadata().unwrap().size;
-        let vmo = inode_cache_vmo(&wrapper, "probe", size, 0, PAGE_SIZE, true)
-            .expect("the cache vmo should have been created");
-        vmo.write(0, dirty).expect("dirtying the cache failed");
-        // Both handles go; the registry entry stays, holding the only strong
-        // reference to the VMO and -- through the VMO's FrameFiller -- the only
-        // strong reference to the inode.
-        drop(vmo);
-        drop(wrapper);
-    }
-
-    /// The evicted entry's dirty pages still reach the file. This is the whole
-    /// point of eviction-time writeback: a `MAP_SHARED` store must survive the
-    /// writer's `munmap`, which is what the wl_keyboard keymap depends on.
-    #[test]
-    fn eviction_writes_the_dirty_cache_back_to_the_file() {
-        let _g = REGISTRY_TEST_LOCK.lock();
-        let (node, wrapper, probe) = probe_file(b"old content, to be overwritten..");
-        register_dirty_cache(wrapper, b"NEW");
-
-        // Any later registry access prunes. Use an unrelated file so nothing
-        // about this call can resurrect the entry under test.
-        let (_other_node, other, _) = probe_file(b"x");
-        let _ = inode_cache_vmo(&other, "other", 1, 0, PAGE_SIZE, false);
-
-        assert!(
-            probe.writes.load(Ordering::SeqCst) > 0,
-            "writeback never called the inode"
-        );
-        let mut buf = [0u8; 3];
-        node.read_at(0, &mut buf).unwrap();
-        assert_eq!(&buf, b"NEW", "the evicted cache was not written back");
-    }
-
-    /// ... and no part of that writeback runs under the registry lock. This is
-    /// the regression: with the lock held, a filesystem write reaches inode
-    /// locks that `read(2)` and `write(2)` already hold when they come the
-    /// other way round through `cache_overlay_read` -- an AB-BA -- and any
-    /// allocation it makes parks the holder on the heap lock with interrupts
-    /// off.
-    #[test]
-    fn eviction_writeback_runs_with_the_registry_lock_down() {
-        let _g = REGISTRY_TEST_LOCK.lock();
-        let (_node, wrapper, probe) = probe_file(b"old content, to be overwritten..");
-        register_dirty_cache(wrapper, b"NEW");
-
-        let (_other_node, other, _) = probe_file(b"x");
-        let _ = inode_cache_vmo(&other, "other", 1, 0, PAGE_SIZE, false);
-
-        assert!(
-            probe.writes.load(Ordering::SeqCst) > 0,
-            "writeback never ran, so this test proved nothing"
-        );
-        assert_eq!(
-            probe.writes_under_lock.load(Ordering::SeqCst),
-            0,
-            "writeback ran inside the registry's critical section"
-        );
-    }
-
-    /// `take_prunable` keeps what is still in use and takes only the dead,
-    /// handing the entries out alive so the caller drops them outside the
-    /// lock.
-    #[test]
-    fn take_prunable_keeps_live_entries_and_hands_dead_ones_out_alive() {
-        let _g = REGISTRY_TEST_LOCK.lock();
-        let (_live_node, live, _) = probe_file(b"still mapped");
-        let live_vmo = inode_cache_vmo(&live, "live", 12, 0, PAGE_SIZE, false)
-            .expect("the cache vmo should have been created");
-
-        let (_dead_node, dead, dead_probe) = probe_file(b"nobody holds this");
-        register_dirty_cache(dead, b"Z");
-
-        let evicted = {
-            let mut registry = SHARED_FILE_VMOS.lock();
-            take_prunable(&mut registry)
-        };
-        // What is asserted is IDENTITY, not how many rows the registry had:
-        // another module's test may have left a dead entry of its own in it,
-        // and a count would make this test about that instead.
-        assert!(!evicted.is_empty(), "nothing was taken at all");
-        for (vmo, _, _) in &evicted {
-            assert_eq!(
-                Arc::strong_count(vmo),
-                1,
-                "the evicted VMO must still be alive, for the caller to drop"
-            );
-        }
-        finish_eviction(evicted);
-
-        // That THIS test's dead entry is one of the taken ones, asserted
-        // through its own probe: the writeback of an evicted entry goes to
-        // its inode, so a write the probe saw is that entry having been
-        // evicted and no other.
-        assert!(
-            dead_probe.writes.load(Ordering::SeqCst) > 0,
-            "the dead entry of this test was not among the ones taken"
-        );
-
-        // The live one is untouched and still registered.
-        assert!(
-            cache_vmo_of(&live).is_some(),
-            "a mapped cache was pruned out from under its mapper"
-        );
-        drop(live_vmo);
-    }
-
-    /// A library mapped `MAP_PRIVATE`, then unmapped when the process exits,
-    /// has to still be here for the next process. `take_prunable` runs on the
-    /// next `mmap`; dropping the cache there is a full re-read of every
-    /// shared object on every program start.
-    #[test]
-    fn an_idle_private_file_cache_is_kept() {
-        let _g = REGISTRY_TEST_LOCK.lock();
-        let (_node, wrapper, _) = probe_file(b"library bytes");
-        let size = wrapper.metadata().unwrap().size;
-        let key = cache_key(&wrapper);
-        let vmo = inode_cache_vmo(&wrapper, "libc.so", size, 0, PAGE_SIZE, false)
-            .expect("the cache vmo should have been created");
-        // Nothing maps it, and no fd holds the inode: the state a process
-        // leaves its libraries in when it exits.
-        drop(vmo);
-        drop(wrapper);
-
-        let evicted = {
-            let mut registry = SHARED_FILE_VMOS.lock();
-            let evicted = take_prunable(&mut registry);
-            assert!(
-                registry.contains_key(&key),
-                "an idle private file cache was dropped; the next exec re-reads it from disk"
-            );
-            evicted
-        };
-        finish_eviction(evicted);
-        assert!(
-            SHARED_FILE_VMOS.lock().contains_key(&key),
-            "dropping the shared entries that WERE pruned took the library cache with them"
-        );
-    }
-}
+mod shared_vmo_registry_tests;
 
 #[cfg(test)]
 mod terminal_subscription_tests {
