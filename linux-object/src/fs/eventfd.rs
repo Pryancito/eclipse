@@ -92,6 +92,25 @@ impl EventFd {
 }
 
 impl EventFd {
+    /// Add `n` to the counter from inside the kernel, as Linux's
+    /// `eventfd_signal`: never blocks; what would pass the ceiling is
+    /// dropped (the counter is already far from zero, so a reader still
+    /// wakes).
+    pub fn signal(&self, n: u64) {
+        let mut c = self.counter.load(Ordering::SeqCst);
+        loop {
+            let new = c.saturating_add(n).min(u64::MAX - 1);
+            match self
+                .counter
+                .compare_exchange(c, new, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => break,
+                Err(now) => c = now,
+            }
+        }
+        self.publish_readiness();
+    }
+
     /// Sleep until a read has lowered the counter since the last `write`
     /// that found no room, or a signal ends the wait.
     ///
