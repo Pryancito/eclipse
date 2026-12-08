@@ -1030,6 +1030,11 @@ fn log_raw_cstr(str_: *const c_char) {
             // lines: they are a handful per boot -- one golden verdict plus four
             // ctx-buffer map results per client -- not a flood.
             let eclipse_diag = s.contains("ECLIPSE-GR");
+            // At WARN, which the default LOG level keeps: the frontend's
+            // count of system memory asked write-combined and served cached
+            // (a line the first time, then one in 256), so `dmesg` shows
+            // whether it ever happens.
+            let eclipse_sysmem = s.contains("ECLIPSE-SYSMEM");
             if LIVE_ECHO.load(Ordering::Relaxed) || xid || assert_fresh {
                 if assert_fresh {
                     log::error!(
@@ -1040,6 +1045,8 @@ fn log_raw_cstr(str_: *const c_char) {
                 } else {
                     log::error!("[nvidia-rm] {}", s);
                 }
+            } else if eclipse_sysmem {
+                log::warn!("[nvidia-rm] {}", s);
             } else if eclipse_diag {
                 log::info!("[nvidia-rm] {}", s);
             } else {

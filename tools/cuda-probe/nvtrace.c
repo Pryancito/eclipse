@@ -6,8 +6,10 @@
 //   NVTRACE=/tmp/nv.txt LD_PRELOAD=/tmp/nvtrace.so /tmp/cuda-probe -d
 //
 // NVIDIA escapes (ioctl type 'F') are decoded: the escape number, and for
-// RM_CONTROL (0x2a) the control command, RM_ALLOC (0x2b) the class,
-// RM_FREE (0x29) the object. nvidia-uvm ioctls show their number. Every
+// RM_CONTROL (0x2a) the control command, RM_ALLOC (0x2b) the class (and a
+// memory class's attributes, before and after), RM_FREE (0x29) the object,
+// VID_HEAP_CONTROL (0x4a) an allocation's attributes, ALLOC_MEMORY (0x27)
+// and MAP_MEMORY (0x4e) their flags. nvidia-uvm ioctls show their number. Every
 // call is logged twice, on entry ("> ") and on return ("< " with the
 // result), so a call that never returns shows as an entry alone. cuda-probe's
 // steps show as "step ..." lines.
@@ -81,7 +83,36 @@ static void escape_detail(unsigned nr, void *arg, char *out, size_t len)
     case 0x29: // NVOS00: hRoot, hObjectParent, hObjectOld
         snprintf(out, len, " free %#x", p[2]);
         break;
+    case 0x27: // NVOS02 (+fd): hClass at 12, flags at 16
+        snprintf(out, len, " class %#x flags %#x", p[3], p[4]);
+        break;
+    case 0x4e: // NVOS33 (+fd): hMemory at 8, flags at 44
+        snprintf(out, len, " mem %#x flags %#x", p[2], p[11]);
+        break;
+    case 0x4a: // NVOS32: function at 8; ALLOC_SIZE(2)/_RANGE(14): type 48 flags 52 attr 56 attr2 144
+        if (p[2] == 2 || p[2] == 14)
+            snprintf(out, len, " heap fn %u type %u flags %#x attr %#x attr2 %#x", p[2], p[12], p[13],
+                     p[14], p[36]);
+        else
+            snprintf(out, len, " heap fn %u", p[2]);
+        break;
     }
+}
+
+// RM_ALLOC of a memory class: its NV_MEMORY_ALLOCATION_PARAMS (pointer at
+// byte 16 of NVOS21/64), whose attr (byte 24) says where the memory lives
+// (bits 26:25, 1 = system) and how the CPU caches it (bits 31:29: 0
+// uncached, 1 cached, 2 write-combined, 5 write-back).
+static void mem_attr(unsigned nr, void *arg, const char *when)
+{
+    const uint32_t *p = arg;
+    if (nr != 0x2b || !p || (p[3] != 0x3e && p[3] != 0x40))
+        return;
+    const uint32_t *m = *(uint32_t *const *)((const char *)arg + 16);
+    if (!m)
+        return;
+    say("%s mem class %#x type %u flags %#x attr %#x (location %u coherency %u) attr2 %#x", when, p[3], m[1],
+        m[2], m[6], (m[6] >> 25) & 3, m[6] >> 29, m[7]);
 }
 
 int ioctl(int fd, unsigned long req, ...)
@@ -92,15 +123,19 @@ int ioctl(int fd, unsigned long req, ...)
     va_end(ap);
     REAL(ioctl, int, int, unsigned long, void *);
     unsigned type = (req >> 8) & 0xff, nr = req & 0xff;
-    char detail[64] = "";
+    char detail[128] = "";
     if (type == 'F')
         escape_detail(nr, arg, detail, sizeof detail);
     if (type == 'F')
         say("> ioctl fd %d nv %#x%s", fd, nr, detail);
     else
         say("> ioctl fd %d req %#lx", fd, req);
+    if (type == 'F')
+        mem_attr(nr, arg, ">");
     int r = real_ioctl(fd, req, arg);
     int e = errno;
+    if (type == 'F')
+        mem_attr(nr, arg, "<");
     // RM_CONTROL/ALLOC/FREE carry their RM status in the parameters.
     if (type == 'F' && arg && (nr == 0x2a || nr == 0x2b || nr == 0x29)) {
         const uint32_t *p = arg;
