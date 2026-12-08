@@ -37,7 +37,9 @@ extern crate test;
 pub mod debuglog;
 pub mod dev;
 mod error;
-#[cfg(not(feature = "libos"))]
+// The kernel build only: a host build gets kernel-hal's libos half even
+// when this crate's own `libos` is off (linux-object's unit tests).
+#[cfg(target_os = "none")]
 pub mod hypervisor;
 pub mod ipc;
 pub mod object;

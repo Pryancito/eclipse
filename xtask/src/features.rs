@@ -84,6 +84,12 @@ const FUERA: &[(&str, &str)] = &[
          driver NVIDIA como proceso, un paquete aparte que make no construye); \
          el nucleo nunca la pide, y el CI la prueba en test-bare-metal",
     ),
+    (
+        "rayboot",
+        "el cargador UEFI de aarch64, traido de fuera (rayboot/VENDORED.md): \
+         lo construye `cargo image` con su propia toolchain y sus features \
+         fijas, no `make`",
+    ),
 ];
 
 /// La rejilla de interruptores que se le pregunta a `make`.
@@ -101,7 +107,6 @@ const REJILLA: &[&[&str]] = &[
     &["TEST=1"],
     &["MEM_DEBUG=1"],
     &["ULEAK_SCAN=1"],
-    &["HYPERVISOR=1"],
     &["NET=loopback"],
     &["PLATFORM=d1"],
     &["PLATFORM=fu740"],
@@ -147,7 +152,6 @@ pub(crate) const LIBRO: &[(&str, &str, Veredicto)] = &[
     ("zcore", "mem-debug", Construida),
     ("zcore", "uleak-scan", Construida),
     ("zcore", "baremetal-test", Construida),
-    ("zcore", "hypervisor", Construida),
     ("zcore", "loopback", Construida),
     ("zcore", "no-pci", Construida),
     ("zcore", "link-user-img", Construida),
@@ -290,24 +294,7 @@ pub(crate) const LIBRO: &[(&str, &str, Veredicto)] = &[
     ("zircon-object", "libos", Probada),
     ("zircon-object", "elf", Probada),
     ("zircon-object", "aspace-separate", Probada),
-    (
-        "zircon-object",
-        "hypervisor",
-        Nadie(
-            "zcore/hypervisor NO reenvia a esta, asi que HYPERVISOR=1 enciende \
-             la feature del binario y deja sin compilar el codigo de hipervisor \
-             de aqui. Es el mismo hueco que el de zircon-syscall",
-        ),
-    ),
     ("zircon-syscall", "libos", Probada),
-    (
-        "zircon-syscall",
-        "hypervisor",
-        Nadie(
-            "igual que la de zircon-object: zcore/hypervisor no reenvia, y aqui \
-             hay ocho usos en lib.rs que no compila nadie",
-        ),
-    ),
     (
         "zircon-syscall",
         "deny-page-fault",

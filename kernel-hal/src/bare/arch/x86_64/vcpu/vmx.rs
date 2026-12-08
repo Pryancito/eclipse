@@ -42,8 +42,10 @@ const EXIT_INTR_INFO: u64 = 0x4404;
 const IDT_VECTORING_INFO: u64 = 0x4408;
 const IDT_VECTORING_ERRCODE: u64 = 0x440a;
 const EXIT_INSTR_LEN: u64 = 0x440c;
+const EXIT_INSTR_INFO: u64 = 0x440e;
 
 // Controls not in `virt::vmcs`.
+const PROC_IRQ_WINDOW: u32 = 1 << 2;
 const PROC_CR3_LOAD: u32 = 1 << 15;
 const PROC_CR3_STORE: u32 = 1 << 16;
 const PROC_MWAIT: u32 = 1 << 10;
@@ -61,6 +63,7 @@ const ENTRY_LOAD_PAT: u32 = 1 << 14;
 const EXIT_EXCEPTION_NMI: u32 = 0;
 const EXIT_EXT_INTR: u32 = 1;
 const EXIT_TRIPLE_FAULT: u32 = 2;
+const EXIT_IRQ_WINDOW: u32 = 7;
 const EXIT_CPUID: u32 = 10;
 const EXIT_GETSEC: u32 = 11;
 const EXIT_HLT: u32 = 12;
@@ -131,6 +134,9 @@ struct Controls {
     invept_type: u64,
     cr0_fixed: (u64, u64),
     cr4_fixed: (u64, u64),
+    /// IA32_VMX_BASIC bit 54: INS/OUTS exits say their address size and
+    /// segment.
+    insn_info: bool,
 }
 
 impl Controls {
@@ -187,6 +193,7 @@ impl Controls {
             invept_type: if ept_cap & (1 << 25) != 0 { 1 } else { 2 },
             cr0_fixed: (rdmsr(IA32_VMX_CR0_FIXED0), rdmsr(IA32_VMX_CR0_FIXED1)),
             cr4_fixed: (rdmsr(IA32_VMX_CR4_FIXED0), rdmsr(IA32_VMX_CR4_FIXED1)),
+            insn_info: rdmsr(IA32_VMX_BASIC) & (1 << 54) != 0,
         })
     }
 
@@ -225,6 +232,8 @@ pub(super) struct Vmx {
     /// An event to deliver on the next entry: (interruption info, error
     /// code, instruction length).
     event: Option<(u32, u32, u32)>,
+    /// Exit as soon as the guest can take an interrupt.
+    pub(super) irq_window: bool,
 }
 
 extern "C" {
@@ -365,6 +374,7 @@ impl Vmx {
             rflags: 2,
             exit_len: 0,
             event: None,
+            irq_window: false,
         })
     }
 
@@ -465,6 +475,22 @@ impl Vmx {
         self.st.interruptibility &= !0x3;
     }
 
+    pub(super) fn event_pending(&self) -> bool {
+        self.event.is_some()
+    }
+
+    pub(super) fn inject_irq(&mut self, vector: u8) {
+        self.event = Some((vector as u32 | (1 << 31), 0, 0));
+    }
+
+    pub(super) fn shadow(&self) -> u8 {
+        (self.st.interruptibility & 3) as u8
+    }
+
+    pub(super) fn set_shadow(&mut self, shadow: u8) {
+        self.st.interruptibility = (self.st.interruptibility & !3) | (shadow as u64 & 3);
+    }
+
     pub(super) fn inject_exception(&mut self, vector: u8, error: Option<u32>) {
         let mut info = vector as u32 | (3 << 8) | (1 << 31);
         // No error code in real mode.
@@ -486,7 +512,10 @@ impl Vmx {
         let (info, err, len) = self.event.take().unwrap_or((0, 0, 0));
         for (f, v) in [
             (vmcs::PIN_CONTROLS, c.pin as u64),
-            (vmcs::PROC_CONTROLS, c.proc1 as u64),
+            (
+                vmcs::PROC_CONTROLS,
+                (c.proc1 | if self.irq_window { PROC_IRQ_WINDOW } else { 0 }) as u64,
+            ),
             (vmcs::PROC_CONTROLS2, c.proc2 as u64),
             (vmcs::EXIT_CONTROLS, c.exit as u64),
             (vmcs::ENTRY_CONTROLS, entry as u64),
@@ -722,6 +751,7 @@ impl Vmx {
         }
         match reason as u32 & 0xffff {
             EXIT_EXT_INTR => Raw::Done(Exit::Interrupt),
+            EXIT_IRQ_WINDOW => Raw::Window,
             EXIT_EXCEPTION_NMI => {
                 let info = vmread(EXIT_INTR_INFO) as u32;
                 if (info >> 8) & 7 == 2 {
@@ -755,19 +785,43 @@ impl Vmx {
             | EXIT_INVEPT
             | EXIT_INVVPID => Raw::Ud,
             EXIT_IO => {
-                if qual & (1 << 4) != 0 {
-                    // String I/O (INS/OUTS): not yet.
-                    return Raw::Done(Exit::Unhandled {
-                        code: reason,
-                        info: qual,
-                    });
-                }
                 let size = match qual & 7 {
                     0 => 1,
                     1 => 2,
                     _ => 4,
                 };
                 let out = qual & (1 << 3) == 0;
+                if qual & (1 << 4) != 0 {
+                    // INS / OUTS: the caller moves the data.
+                    let (addr_size, seg) = if self.ctl.insn_info {
+                        let info = vmread(EXIT_INSTR_INFO);
+                        let a = match (info >> 7) & 7 {
+                            0 => 2,
+                            1 => 4,
+                            _ => 8,
+                        };
+                        (a, ((info >> 15) & 7) as u8)
+                    } else {
+                        let cs = &self.st.segs[1];
+                        let a = if self.st.efer & EFER_LMA != 0 && cs.l != 0 {
+                            8
+                        } else if cs.db != 0 {
+                            4
+                        } else {
+                            2
+                        };
+                        (a, 3)
+                    };
+                    return Raw::Done(Exit::StringIo {
+                        port: (qual >> 16) as u16,
+                        size,
+                        out,
+                        rep: qual & (1 << 5) != 0,
+                        addr_size,
+                        seg,
+                        len: self.exit_len as u8,
+                    });
+                }
                 let value = (gprs.rax & 0xffff_ffff) as u32;
                 self.skip();
                 Raw::Done(Exit::Io {

@@ -33,6 +33,10 @@ use zircon_object::object::*;
 use zircon_object::vm::{VmObject, PAGE_SIZE};
 use zircon_object::ZxError;
 
+mod emulate;
+mod state;
+use emulate::Pending;
+
 /// The ioctl numbers (`KVMIO` = 0xAE).
 pub mod ioc {
     pub const GET_API_VERSION: u32 = 0xae00;
@@ -54,6 +58,17 @@ pub mod ioc {
     pub const SET_MSRS: u32 = 0x4008_ae89;
     pub const SET_CPUID2: u32 = 0x4008_ae90;
     pub const GET_CPUID2: u32 = 0xc008_ae91;
+    pub const INTERRUPT: u32 = 0x4004_ae86;
+    pub const GET_FPU: u32 = 0x81a0_ae8c;
+    pub const SET_FPU: u32 = 0x41a0_ae8d;
+    pub const GET_MP_STATE: u32 = 0x8004_ae98;
+    pub const SET_MP_STATE: u32 = 0x4004_ae99;
+    pub const GET_VCPU_EVENTS: u32 = 0x8040_ae9f;
+    pub const SET_VCPU_EVENTS: u32 = 0x4040_aea0;
+    pub const GET_XSAVE: u32 = 0x9000_aea4;
+    pub const SET_XSAVE: u32 = 0x5000_aea5;
+    pub const GET_XCRS: u32 = 0x8188_aea6;
+    pub const SET_XCRS: u32 = 0x4188_aea7;
 }
 
 /// `KVM_API_VERSION`.
@@ -77,6 +92,9 @@ fn check_extension(cap: usize) -> usize {
         10 => MAX_SLOTS as usize, // NR_MEMSLOTS
         19 => 1,                  // SET_TSS_ADDR
         29 => 1,                  // EXT_CPUID
+        41 => 1,                  // VCPU_EVENTS
+        55 => 1,                  // XSAVE
+        56 => 1,                  // XCRS
         66 => MAX_VCPUS,          // MAX_VCPUS
         _ => 0,
     }
@@ -345,7 +363,10 @@ impl VmFd {
             flags: Mutex::new(OpenFlags::RDWR | OpenFlags::CLOEXEC),
             vm: self.clone(),
             id: id as u32,
-            state: Mutex::new(Some(VcpuState { hw, io_in: None })),
+            state: Mutex::new(Some(VcpuState {
+                hw,
+                pending: Pending::None,
+            })),
             run,
         }))
     }
@@ -438,9 +459,8 @@ impl VmFd {
 
 struct VcpuState {
     hw: Vcpu,
-    /// The last exit was an `in` of this many bytes: its data is in the
-    /// I/O page when user space calls `KVM_RUN` again.
-    io_in: Option<u8>,
+    /// What the last exit left for the next `KVM_RUN` to finish.
+    pending: Pending,
 }
 
 /// A vCPU's descriptor.
@@ -459,7 +479,9 @@ impl_kobject!(VcpuFd);
 
 /// `struct kvm_run` offsets (x86).
 mod run {
+    pub const REQUEST_INTERRUPT_WINDOW: usize = 0;
     pub const IMMEDIATE_EXIT: usize = 1;
+    pub const READY_FOR_INTERRUPT_INJECTION: usize = 12;
     pub const EXIT_REASON: usize = 8;
     pub const IF_FLAG: usize = 13;
     pub const CR8: usize = 16;
@@ -470,6 +492,8 @@ mod run {
     pub const EXIT_UNKNOWN: u32 = 0;
     pub const EXIT_IO: u32 = 2;
     pub const EXIT_HLT: u32 = 5;
+    pub const EXIT_MMIO: u32 = 6;
+    pub const EXIT_IRQ_WINDOW_OPEN: u32 = 7;
     pub const EXIT_SHUTDOWN: u32 = 8;
     pub const EXIT_FAIL_ENTRY: u32 = 9;
     pub const EXIT_INTR: u32 = 10;
@@ -520,12 +544,10 @@ impl VcpuFd {
     }
 
     async fn run_loop(&self, st: &mut VcpuState) -> LxResult<usize> {
-        if let Some(size) = st.io_in.take() {
-            let mut b = [0u8; 4];
-            self.run.read(PIO_OFFSET, &mut b[..size as usize])?;
-            st.hw.complete_in(u32::from_le_bytes(b));
-        }
         let guest = self.vm.guest.clone();
+        self.finish_pending(st, &guest)?;
+        st.hw
+            .set_window_request(self.get8(run::REQUEST_INTERRUPT_WINDOW)? != 0);
         loop {
             if self.get8(run::IMMEDIATE_EXIT)? != 0 {
                 self.put32(run::EXIT_REASON, run::EXIT_INTR)?;
@@ -547,43 +569,122 @@ impl VcpuFd {
         }
     }
 
+    /// What the previous exit left: the data of an `in`, an MMIO read or
+    /// an INS, now that user space has put it in `kvm_run`.
+    fn finish_pending(&self, st: &mut VcpuState, guest: &Guest) -> LxResult {
+        match core::mem::replace(&mut st.pending, Pending::None) {
+            Pending::None => {}
+            Pending::IoIn(size) => {
+                let mut b = [0u8; 4];
+                self.run.read(PIO_OFFSET, &mut b[..size as usize])?;
+                st.hw.complete_in(u32::from_le_bytes(b));
+            }
+            p @ Pending::MmioRead { .. } => {
+                let mut b = [0u8; 8];
+                self.run.read(run::U + 8, &mut b)?;
+                emulate::finish_mmio_read(&mut st.hw, p, u64::from_le_bytes(b));
+            }
+            Pending::StringIn { lin, bytes } => {
+                let mut data = alloc::vec![0u8; bytes];
+                self.run.read(PIO_OFFSET, &mut data)?;
+                let s = st.hw.get_sregs();
+                if !emulate::write_linear(guest, &s, lin, &data) {
+                    warn!("[kvm] vcpu {}: INS to unmapped {:#x}", self.id, lin);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `struct kvm_run.io`: direction, size, port, count, data_offset.
+    fn put_io(&self, port: u16, size: u8, out: bool, count: u32) -> LxResult {
+        let mut io = [0u8; 16];
+        io[0] = out as u8;
+        io[1] = size;
+        io[2..4].copy_from_slice(&port.to_le_bytes());
+        io[4..8].copy_from_slice(&count.to_le_bytes());
+        io[8..16].copy_from_slice(&(PIO_OFFSET as u64).to_le_bytes());
+        self.run.write(run::U, &io)?;
+        self.put32(run::EXIT_REASON, run::EXIT_IO)
+    }
+
+    /// `KVM_EXIT_INTERNAL_ERROR` / `KVM_INTERNAL_ERROR_EMULATION`: an
+    /// instruction the kernel cannot emulate touched `gpa`.
+    fn emulation_failure(&self, gpa: u64, access: MMUFlags) -> LxResult<Step> {
+        self.put32(run::EXIT_REASON, run::EXIT_INTERNAL_ERROR)?;
+        self.put32(run::U, run::INTERNAL_EMULATION)?;
+        self.put32(run::U + 4, 2)?;
+        self.put64(run::U + 8, gpa)?;
+        self.put64(run::U + 16, access.bits() as u64)?;
+        Ok(Step::Exit)
+    }
+
     fn step(&self, st: &mut VcpuState, guest: &Guest, exit: Exit) -> LxResult<Step> {
         Ok(match exit {
             Exit::Fault { gpa, access } => match guest.handle_fault(gpa as usize, access) {
                 Ok(()) => Step::Again,
-                Err(e) => {
-                    // MMIO (nothing mapped) or a write to a read-only slot:
-                    // instruction emulation comes in phase 3b.
-                    let _ = e;
-                    self.put32(run::EXIT_REASON, run::EXIT_INTERNAL_ERROR)?;
-                    self.put32(run::U, run::INTERNAL_EMULATION)?;
-                    self.put32(run::U + 4, 2)?;
-                    self.put64(run::U + 8, gpa)?;
-                    self.put64(run::U + 16, access.bits() as u64)?;
+                // Nothing mapped there (MMIO), or a write to a read-only
+                // slot: emulate the access for user space.
+                Err(_) => match emulate::mmio(guest, &mut st.hw) {
+                    None => {
+                        let rip = st.hw.get_regs().rip;
+                        warn!(
+                            "[kvm] vcpu {}: cannot emulate the MMIO access at {:#x} (rip {:#x})",
+                            self.id, gpa, rip
+                        );
+                        return self.emulation_failure(gpa, access);
+                    }
+                    Some(emulate::Mmio::Write { data, len }) => {
+                        self.put_mmio(gpa, data, len, true)?;
+                        Step::Exit
+                    }
+                    Some(emulate::Mmio::Read { len, pending }) => {
+                        st.pending = pending;
+                        self.put_mmio(gpa, 0, len, false)?;
+                        Step::Exit
+                    }
+                },
+            },
+            Exit::StringIo {
+                port,
+                size,
+                out,
+                rep,
+                addr_size,
+                seg,
+                len,
+            } => match emulate::string_io(guest, &mut st.hw, size, out, rep, addr_size, seg, len) {
+                None => {
+                    let rip = st.hw.get_regs().rip;
+                    return self.emulation_failure(rip, MMUFlags::READ);
+                }
+                Some(c) if c.count == 0 => Step::Again,
+                Some(c) => {
+                    if out {
+                        self.run.write(PIO_OFFSET, &c.out_data)?;
+                    }
+                    st.pending = c.pending;
+                    self.put_io(port, size, out, c.count)?;
                     Step::Exit
                 }
             },
+            Exit::InterruptWindow => {
+                self.put32(run::EXIT_REASON, run::EXIT_IRQ_WINDOW_OPEN)?;
+                Step::Exit
+            }
             Exit::Io {
                 port,
                 size,
                 out,
                 value,
             } => {
-                // struct kvm_run.io: direction, size, port, count, data_offset.
-                let mut io = [0u8; 16];
-                io[0] = out as u8;
-                io[1] = size;
-                io[2..4].copy_from_slice(&port.to_le_bytes());
-                io[4..8].copy_from_slice(&1u32.to_le_bytes());
-                io[8..16].copy_from_slice(&(PIO_OFFSET as u64).to_le_bytes());
-                self.run.write(run::U, &io)?;
                 if out {
                     self.run
                         .write(PIO_OFFSET, &value.to_le_bytes()[..size as usize])?;
                 } else {
-                    st.io_in = Some(size);
+                    st.pending = Pending::IoIn(size);
                 }
-                self.put32(run::EXIT_REASON, run::EXIT_IO)?;
+                self.put_io(port, size, out, 1)?;
                 Step::Exit
             }
             Exit::Hlt => {
@@ -613,12 +714,27 @@ impl VcpuFd {
         })
     }
 
+    /// `struct kvm_run.mmio`: phys_addr, data[8], len, is_write.
+    fn put_mmio(&self, gpa: u64, data: u64, len: u8, write: bool) -> LxResult {
+        let mut m = [0u8; 24];
+        m[0..8].copy_from_slice(&gpa.to_le_bytes());
+        m[8..16].copy_from_slice(&data.to_le_bytes());
+        m[16..20].copy_from_slice(&(len as u32).to_le_bytes());
+        m[20] = write as u8;
+        self.run.write(run::U, &m)?;
+        self.put32(run::EXIT_REASON, run::EXIT_MMIO)
+    }
+
     /// The fields every exit carries: IF, CR8, APIC base.
     fn fill_common(&self, st: &VcpuState) -> LxResult {
         let regs = st.hw.get_regs();
         let sregs = st.hw.get_sregs();
         self.run
             .write(run::IF_FLAG, &[((regs.rflags >> 9) & 1) as u8])?;
+        self.run.write(
+            run::READY_FOR_INTERRUPT_INJECTION,
+            &[st.hw.ready_for_interrupt() as u8],
+        )?;
         self.put64(run::CR8, sregs.cr8)?;
         self.put64(run::APIC_BASE, sregs.apic_base)?;
         Ok(())
@@ -642,7 +758,7 @@ impl VcpuFd {
                 let r: Regs = UserInPtr::<Regs>::from(arg).read()?;
                 self.with(|st| {
                     st.hw.set_regs(&r);
-                    st.io_in = None;
+                    st.pending = Pending::None;
                     Ok(0)
                 })
             }
@@ -668,6 +784,101 @@ impl VcpuFd {
             ioc::GET_CPUID2 => {
                 let e = self.with(|st| Ok(st.hw.cpuid().to_vec()))?;
                 write_cpuid2(arg, &e)
+            }
+            ioc::INTERRUPT => {
+                let irq: u32 = UserInPtr::<u32>::from(arg).read()?;
+                if irq > 255 {
+                    return Err(LxError::EINVAL);
+                }
+                self.with(|st| {
+                    if st.hw.queue_interrupt(irq as u8) {
+                        Ok(0)
+                    } else {
+                        Err(LxError::EEXIST)
+                    }
+                })
+            }
+            ioc::GET_XSAVE => {
+                let area = self.with(|st| Ok(st.hw.fpu_area().to_vec()))?;
+                UserOutPtr::<u8>::from(arg).write_array(&area)?;
+                Ok(0)
+            }
+            ioc::SET_XSAVE => {
+                let area = UserInPtr::<u8>::from(arg).read_array(4096)?;
+                self.with(|st| {
+                    if st.hw.set_fpu_area(&area) {
+                        Ok(0)
+                    } else {
+                        Err(LxError::EINVAL)
+                    }
+                })
+            }
+            ioc::GET_FPU => {
+                let area = self.with(|st| Ok(st.hw.fpu_area().to_vec()))?;
+                UserOutPtr::<u8>::from(arg).write_array(&state::fpu_from_fxsave(&area))?;
+                Ok(0)
+            }
+            ioc::SET_FPU => {
+                let fpu = UserInPtr::<u8>::from(arg).read_array(state::KVM_FPU_SIZE)?;
+                self.with(|st| {
+                    let mut area = st.hw.fpu_area().to_vec();
+                    state::fpu_into_fxsave(&fpu, &mut area, st.hw.xsave_mask() != 0);
+                    if st.hw.set_fpu_area(&area) {
+                        Ok(0)
+                    } else {
+                        Err(LxError::EINVAL)
+                    }
+                })
+            }
+            ioc::GET_XCRS => {
+                let x = self.with(|st| Ok(st.hw.xcr0()))?;
+                UserOutPtr::<u8>::from(arg).write_array(&state::xcrs(x))?;
+                Ok(0)
+            }
+            ioc::SET_XCRS => {
+                let b = UserInPtr::<u8>::from(arg).read_array(state::KVM_XCRS_SIZE)?;
+                let list = state::parse_xcrs(&b).ok_or(LxError::EINVAL)?;
+                self.with(|st| {
+                    for (xcr, v) in list {
+                        if xcr != 0 || !st.hw.set_xcr0(v) {
+                            return Err(LxError::EINVAL);
+                        }
+                    }
+                    Ok(0)
+                })
+            }
+            ioc::GET_VCPU_EVENTS => {
+                let e = self.with(|st| {
+                    Ok(state::events(
+                        st.hw.pending_interrupt(),
+                        st.hw.interrupt_shadow(),
+                    ))
+                })?;
+                UserOutPtr::<u8>::from(arg).write_array(&e)?;
+                Ok(0)
+            }
+            ioc::SET_VCPU_EVENTS => {
+                let b = UserInPtr::<u8>::from(arg).read_array(state::KVM_EVENTS_SIZE)?;
+                let ev = state::parse_events(&b);
+                self.with(|st| {
+                    if let Some(shadow) = ev.shadow {
+                        st.hw.set_interrupt_shadow(shadow);
+                    }
+                    if let Some(v) = ev.interrupt {
+                        st.hw.queue_interrupt(v);
+                    }
+                    Ok(0)
+                })
+            }
+            // Without an in-kernel APIC every vCPU is RUNNABLE; user space
+            // keeps halted / INIT-received itself.
+            ioc::GET_MP_STATE => {
+                UserOutPtr::<u32>::from(arg).write(0)?;
+                Ok(0)
+            }
+            ioc::SET_MP_STATE => {
+                let _: u32 = UserInPtr::<u32>::from(arg).read()?;
+                Ok(0)
             }
             ioc::GET_MSRS => self.msrs(arg, false),
             ioc::SET_MSRS => self.msrs(arg, true),
