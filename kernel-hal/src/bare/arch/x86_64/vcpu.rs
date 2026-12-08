@@ -1075,9 +1075,9 @@ unsafe fn dr_enter(g: &GuestDr, own_dr6: bool) {
         write_dr(7, 0x400);
         touched = true;
     }
-    for i in 0..4 {
-        if read_dr(i) != g.db[i] {
-            write_dr(i, g.db[i]);
+    for (i, &v) in g.db.iter().enumerate() {
+        if read_dr(i) != v {
+            write_dr(i, v);
             touched = true;
         }
     }
@@ -1094,8 +1094,8 @@ unsafe fn dr_enter(g: &GuestDr, own_dr6: bool) {
 /// on exit; AMD-V is made to match) and no stale match bit in DR6, which
 /// the host's `#DB` handler would otherwise pin on its own watchpoints.
 unsafe fn dr_exit(g: &mut GuestDr, own_dr6: bool) {
-    for i in 0..4 {
-        g.db[i] = read_dr(i);
+    for (i, v) in g.db.iter_mut().enumerate() {
+        *v = read_dr(i);
     }
     let dr6 = read_dr(6);
     if own_dr6 {
