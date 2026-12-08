@@ -48,8 +48,8 @@
 //! Everything the device files ask of the RM is carried.
 
 use super::{
-    Caller, Card, ExternalMapping, MapFailure, MmapContext, MmapMemory, NonstallPoll, P2pCaps,
-    Pages, RawMmapContext, SkedRange, UserPages, CALLER_NAME_LEN, GPU_UUID_LEN,
+    Caller, Card, ExternalMapping, GpuCaching, MapFailure, MmapContext, MmapMemory, NonstallPoll,
+    P2pCaps, Pages, RawMmapContext, SkedRange, UserPages, CALLER_NAME_LEN, GPU_UUID_LEN,
 };
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -728,12 +728,12 @@ fn encode_external(m: &ExternalMapping) -> Vec<u8> {
     for w in [m.offset, m.base, m.length] {
         b.extend_from_slice(&w.to_le_bytes());
     }
-    b.extend_from_slice(&words(&[m.read_only as u32, 0]));
+    b.extend_from_slice(&words(&[m.read_only as u32, m.gpu_caching.to_raw()]));
     b
 }
 
 fn decode_external(b: &[u8]) -> Option<ExternalMapping> {
-    if b.len() != EXTERNAL_LEN || u32_at(b, 44) != 0 {
+    if b.len() != EXTERNAL_LEN {
         return None;
     }
     Some(ExternalMapping {
@@ -745,6 +745,7 @@ fn decode_external(b: &[u8]) -> Option<ExternalMapping> {
         base: u64_at(b, 24),
         length: u64_at(b, 32),
         read_only: flag(u32_at(b, 40))?,
+        gpu_caching: GpuCaching::from_raw(u32_at(b, 44))?,
     })
 }
 

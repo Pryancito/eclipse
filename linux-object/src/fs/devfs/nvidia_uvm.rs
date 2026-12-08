@@ -1129,6 +1129,7 @@ impl UvmOpen {
             base,
             length: pool.end - base,
             read_only: attrs.read_only,
+            gpu_caching: nvctl::GpuCaching::Default,
         };
         match self.rm.map(&by, &mapping) {
             Ok(h_virtual) => {
@@ -1249,8 +1250,9 @@ impl UvmOpen {
     ///
     /// The memory must be of the GPU VA space's own client: the mapping is
     /// made in that client, where Linux UVM dups the memory into its own.
-    /// A caching type, format or compression other than the default is
-    /// accepted and left to the RM, which takes them from the memory.
+    /// A caching type is honoured as Linux UVM does (`GpuCaching`); a format
+    /// or compression other than the default is accepted and left to the
+    /// RM, which takes them from the memory.
     fn map_external(&self, params: &[u8], who: Who) -> u32 {
         let base = u64_at(params, 0);
         let length = u64_at(params, 8);
@@ -1322,10 +1324,13 @@ impl UvmOpen {
             other_client(h_client, gpu_va_space.h_client);
             return NV_ERR_NOT_SUPPORTED;
         }
-        if attributes[20..ATTRIBUTES_SIZE].iter().any(|&b| b != 0) {
+        // `read_only` refused any caching type but 0, 1 and 2.
+        let gpu_caching =
+            nvctl::GpuCaching::from_raw(u32_at(attributes, 20)).unwrap_or_default();
+        if attributes[24..ATTRIBUTES_SIZE].iter().any(|&b| b != 0) {
             first_time(
                 &FIRST_KIND,
-                "UVM_MAP_EXTERNAL_ALLOCATION: a caching type, format or compression asked for is left to the RM",
+                "UVM_MAP_EXTERNAL_ALLOCATION: a format or compression asked for is left to the RM",
             );
         }
         self.unmap_in(va_space, range_base, &uuid, (base, end), who);
@@ -1342,6 +1347,7 @@ impl UvmOpen {
             base,
             length: end - base,
             read_only,
+            gpu_caching,
         };
         let h_virtual = match self.rm.map(&by, &mapping) {
             Ok(h_virtual) => h_virtual,

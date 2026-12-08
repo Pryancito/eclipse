@@ -242,6 +242,7 @@ fn cuctxcreate_gets_the_answers_it_goes_on_with() {
                 base,
                 length,
                 read_only: false,
+                gpu_caching: nvctl::GpuCaching::Default,
             }
         );
     }
@@ -397,6 +398,34 @@ fn a_read_only_mapping_is_mapped_read_only() {
         let mapped = process.rm.mapped();
         assert_eq!(mapped.len(), 1, "the one before was unmapped first");
         assert_eq!(mapped[0].read_only, read_only, "type {}", mapping);
+    }
+}
+
+/// The UvmGpuCachingType asked for reaches the RM: ForceUncached is how
+/// libcuda maps the semaphores one GPU releases and another acquires, and
+/// left GPU-cached the release would wait in the first GPU's L2.
+#[test]
+fn the_caching_type_asked_for_reaches_the_rm() {
+    let process = Process::new();
+    assert_eq!(process.register_gpu_va_space(&GPU0), NV_OK);
+    assert_eq!(process.create_external_range(0x10_0000, 0x4000), NV_OK);
+    for (caching, want) in [
+        (0u32, nvctl::GpuCaching::Default),
+        (1, nvctl::GpuCaching::ForceUncached),
+        (2, nvctl::GpuCaching::ForceCached),
+    ] {
+        let mut params = vec![0u8; MAP_SIZE];
+        params[..8].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        params[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+        params[MAP_ATTRIBUTES..][..16].copy_from_slice(&GPU0);
+        params[MAP_ATTRIBUTES + 20..][..4].copy_from_slice(&caching.to_le_bytes());
+        params[MAP_COUNT..][..8].copy_from_slice(&1u64.to_le_bytes());
+        params[MAP_CLIENT..][..4].copy_from_slice(&CLIENT.to_le_bytes());
+        params[MAP_MEMORY..][..4].copy_from_slice(&MEMORY.to_le_bytes());
+        assert_eq!(process.call(cmd::MAP_EXTERNAL_ALLOCATION, &mut params), NV_OK);
+        let mapped = process.rm.mapped();
+        assert_eq!(mapped.len(), 1);
+        assert_eq!(mapped[0].gpu_caching, want, "caching type {}", caching);
     }
 }
 

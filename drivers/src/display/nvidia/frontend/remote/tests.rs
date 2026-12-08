@@ -771,6 +771,7 @@ fn uvm_reaches_a_served_rm() {
         base: 0x2_0000_0000,
         length: 0x20_0000,
         read_only: true,
+        gpu_caching: GpuCaching::ForceUncached,
     };
     assert_eq!(uvm_map_external(&c, &m), Ok(0x7171));
     assert_eq!(*direct.0.mapped.lock(), Some(m));
@@ -870,7 +871,17 @@ fn uvm_calls_go_whole() {
         base: 0,
         length: 0,
         read_only: false,
+        gpu_caching: GpuCaching::Default,
     });
+    let mut no_such_caching = bad.clone();
+    m[44] = 3;
+    no_such_caching.extend_from_slice(&m);
+    assert_eq!(
+        answer(&rm, op::UVM_MAP_EXTERNAL, 0, &no_such_caching, &mut out),
+        Err(EINVAL),
+        "a UvmGpuCachingType past ForceCached"
+    );
+    m[44] = 0;
     m[40] = 2;
     bad.extend_from_slice(&m);
     assert_eq!(

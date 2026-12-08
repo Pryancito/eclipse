@@ -114,6 +114,7 @@ fn a_pool_is_mapped_at_its_address_on_every_gpu_va_space() {
                 base: POOL,
                 length: LENGTH,
                 read_only: false,
+                gpu_caching: nvctl::GpuCaching::Default,
             }
         );
     }

@@ -50,6 +50,7 @@ extern "C" {
         base: NvU64,
         length: NvU64,
         read_only: NvU32,
+        gpu_caching: NvU32,
         h_virtual: *mut NvU32,
     ) -> NV_STATUS;
     fn eclipse_rm_frontend_uvm_map_failure(out: *mut MapFailure) -> NvU32;
@@ -123,6 +124,7 @@ unsafe fn eclipse_rm_frontend_uvm_map(
     _base: NvU64,
     _length: NvU64,
     _read_only: NvU32,
+    _gpu_caching: NvU32,
     _h_virtual: *mut NvU32,
 ) -> NV_STATUS {
     NV_ERR_INVALID_CLIENT
@@ -285,6 +287,45 @@ pub struct ExternalMapping {
     pub base: u64,
     pub length: u64,
     pub read_only: bool,
+    /// Whether the GPU caches what it reads and writes through the mapping.
+    pub gpu_caching: GpuCaching,
+}
+
+/// `UvmGpuCachingType`: what a UVM external mapping asks of the GPU's cache.
+///
+/// `ForceUncached` makes the mapping volatile (`NVOS46_FLAGS_GPU_CACHEABLE_NO`,
+/// the PTE's VOL bit), as Linux UVM's `nvGpuOpsGetExternalAllocPtes` does.
+/// libcuda asks it for memory that another GPU or the CPU reads while this
+/// GPU writes it, such as the semaphores of a copy staged between two GPUs:
+/// left GPU-cached, a semaphore release stays in this GPU's L2 and the other
+/// GPU's acquire never sees it, until unrelated work flushes the L2.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GpuCaching {
+    /// What the memory was allocated with.
+    #[default]
+    Default,
+    ForceUncached,
+    ForceCached,
+}
+
+impl GpuCaching {
+    /// `UvmGpuCachingType` 0, 1 and 2; `None` for anything else.
+    pub fn from_raw(raw: u32) -> Option<GpuCaching> {
+        match raw {
+            0 => Some(GpuCaching::Default),
+            1 => Some(GpuCaching::ForceUncached),
+            2 => Some(GpuCaching::ForceCached),
+            _ => None,
+        }
+    }
+
+    pub fn to_raw(self) -> u32 {
+        match self {
+            GpuCaching::Default => 0,
+            GpuCaching::ForceUncached => 1,
+            GpuCaching::ForceCached => 2,
+        }
+    }
 }
 
 /// Mirror of `EclipseUvmMapFailure` (eclipse_rm_frontend.c): what the last
@@ -341,6 +382,7 @@ pub fn map_external(caller: &Caller, m: &ExternalMapping) -> Result<u32, NV_STAT
             m.base,
             m.length,
             m.read_only as NvU32,
+            m.gpu_caching.to_raw(),
             &mut h_virtual,
         )
     };
