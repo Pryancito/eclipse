@@ -20,6 +20,7 @@ const MAPPING: ExternalMapping = ExternalMapping {
     base: 0x2_0000_0000,
     length: 0x20_0000,
     read_only: false,
+    gpu_caching: GpuCaching::Default,
 };
 
 const SKED: SkedRange = SkedRange {

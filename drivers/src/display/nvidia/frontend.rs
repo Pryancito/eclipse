@@ -24,7 +24,7 @@ pub mod remote;
 pub use nvidia_rm_sys::frontend::events::{set_event_sink, UnixEvent, NV_ERR_INVALID_EVENT};
 pub use nvidia_rm_sys::frontend::user_pages::UserPages;
 pub use nvidia_rm_sys::frontend::uvm::{
-    ExternalMapping, MapFailure, P2pCaps, Pages, SkedRange, NV_ERR_INVALID_CLIENT,
+    ExternalMapping, GpuCaching, MapFailure, P2pCaps, Pages, SkedRange, NV_ERR_INVALID_CLIENT,
 };
 pub use nvidia_rm_sys::frontend::{
     caching, copy_version, layout_mismatch, rm_version, set_user_range_validator, version_check,
@@ -472,6 +472,7 @@ mod tests {
             base: 0x2_0000_0000,
             length: 0x20_0000,
             read_only: false,
+            gpu_caching: GpuCaching::Default,
         };
         assert_eq!(uvm_map_external(&caller, &mapping), Err(NV_ERR_NOT_READY));
         let sked = SkedRange {

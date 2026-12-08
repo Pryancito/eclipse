@@ -133,6 +133,7 @@ fn an_mmap_is_managed_memory_mapped_on_every_gpu() {
                 base: BASE,
                 length: LENGTH,
                 read_only: false,
+                gpu_caching: nvctl::GpuCaching::Default,
             }
         );
     }

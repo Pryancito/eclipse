@@ -273,6 +273,7 @@ impl UvmOpen {
             base,
             length: range.end - base,
             read_only: false,
+            gpu_caching: nvctl::GpuCaching::Default,
         };
         match self.rm.map(&by, &mapping) {
             Ok(h_virtual) => {

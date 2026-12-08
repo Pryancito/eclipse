@@ -2030,6 +2030,7 @@ NV_STATUS eclipse_rm_frontend_uvm_map(
     NvU64     base,
     NvU64     length,
     NvU32     bReadOnly,
+    NvU32     gpuCaching,
     NvHandle *phVirtual)
 {
     THREAD_STATE_NODE threadState;
@@ -2084,6 +2085,17 @@ NV_STATUS eclipse_rm_frontend_uvm_map(
                       DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE) |
                       (bSmallPages ? DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _4KB)
                                    : DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _DEFAULT));
+    /*
+     * UvmGpuCachingType, as nvGpuOpsGetExternalAllocPtes takes it: 1
+     * (ForceUncached) maps volatile, 2 (ForceCached) cached, and the default
+     * leaves it to the memory. libcuda forces uncached the semaphores one GPU
+     * releases and another acquires; cached, the release waits in the first
+     * GPU's L2 and the second never sees it.
+     */
+    if (gpuCaching == 1)
+        mapParams.flags |= DRF_DEF(OS46, _FLAGS, _GPU_CACHEABLE, _NO);
+    else if (gpuCaching == 2)
+        mapParams.flags |= DRF_DEF(OS46, _FLAGS, _GPU_CACHEABLE, _YES);
     /* Not _DMA_OFFSET_FIXED: relative to the virtual allocation, so its start. */
     mapParams.dmaOffset = 0;
 
