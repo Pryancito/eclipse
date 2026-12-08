@@ -20,7 +20,6 @@ GRAPHIC ?=
 DISPLAY_UI ?=
 DISK ?=
 DISK_SIZE ?= 512M
-HYPERVISOR ?=
 V ?=
 
 USER ?=
@@ -356,11 +355,6 @@ ifeq ($(GRAPHIC), on)
   features += graphic
 else ifeq ($(MAKECMDGOALS), vbox)
   features += graphic
-endif
-
-ifeq ($(HYPERVISOR), 1)
-  features += hypervisor
-  ACCEL := 1
 endif
 
 ifeq ($(NET), loopback)

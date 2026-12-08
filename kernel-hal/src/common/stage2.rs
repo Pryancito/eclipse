@@ -531,6 +531,16 @@ pub(crate) enum TestExit {
 /// a page the VMAR keeps "mapping" fails instead of hanging the boot.
 pub(crate) const MAX_TEST_EXITS: usize = 64;
 
+/// Let the host interrupt that ended a guest trip in, when the caller runs
+/// with interrupts off (`kvm.selftest` at boot): it stays pending otherwise,
+/// and every later entry exits on it at once. Seen on CI runners, where a
+/// timer interrupt lands during the test (slow TCG, nested KVM).
+pub(crate) fn take_pending_interrupt() {
+    crate::interrupt::intr_on();
+    core::hint::spin_loop();
+    crate::interrupt::intr_off();
+}
+
 /// The run loop every architecture's test guest shares: enter with
 /// interrupts off (`enter(flush)` runs the guest until its next exit),
 /// let a pending interrupt in, hand second-stage faults to `on_fault`.
@@ -552,7 +562,11 @@ pub(crate) fn run_test_loop(
         }
         match exit? {
             TestExit::Done(v) => return Ok(v),
-            TestExit::Interrupt => {}
+            TestExit::Interrupt => {
+                if !was_on {
+                    take_pending_interrupt();
+                }
+            }
             TestExit::Fault(gpa, access) => {
                 if !on_fault(gpa, access) {
                     return Err(GuestRunError::Unmapped(gpa));

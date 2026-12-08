@@ -362,9 +362,19 @@ unsafe fn svm_selftest() -> SelftestResult {
     );
 
     svm_vmcb_setup(vmcb_pa, pml4);
-    svm_enter(vmcb_pa, true);
     let base = phys_to_virt(vmcb_pa as PhysAddr);
     let r64 = |off: usize| ((base + off) as *const u64).read_volatile();
+    // A host interrupt during the test ends the trip early: take it and go
+    // back in.
+    let mut flush = true;
+    for _ in 0..crate::common::stage2::MAX_TEST_EXITS {
+        svm_enter(vmcb_pa, flush);
+        flush = false;
+        match r64(vmcb::EXITCODE) {
+            vmcb::EXIT_INTR | vmcb::EXIT_NMI => crate::common::stage2::take_pending_interrupt(),
+            _ => break,
+        }
+    }
     let exit = r64(vmcb::EXITCODE);
     let rax = r64(vmcb::RAX);
     drop(frames);
@@ -651,7 +661,19 @@ unsafe fn vmx_setup_and_run(ept_root: u64, mt: u64) -> SelftestResult {
         Ok(h) => h,
         Err(e) => return e,
     };
-    match vmx_enter(&host, false, 0) {
+    // A host interrupt during the test ends the trip early: take it and go
+    // back in (VMRESUME from there).
+    let mut r = vmx_enter(&host, false, 0);
+    for _ in 0..crate::common::stage2::MAX_TEST_EXITS {
+        match r {
+            Ok((reason, rax)) if reason & 0xffff == vmcs::EXIT_REASON_EXT_INTR => {
+                crate::common::stage2::take_pending_interrupt();
+                r = vmx_enter(&host, true, rax);
+            }
+            _ => break,
+        }
+    }
+    match r {
         Err(e) => e,
         Ok((reason, guest_rax)) => {
             if reason & 0xffff == vmcs::EXIT_REASON_HLT && guest_rax & 0xffff_ffff == 0x1234 {

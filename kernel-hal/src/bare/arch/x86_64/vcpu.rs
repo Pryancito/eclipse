@@ -22,6 +22,7 @@
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use core::convert::TryInto;
 
 use super::virt::{enable_this_cpu, rdmsr, support};
 use crate::common::hwvirt::HwVirt;
@@ -169,8 +170,26 @@ pub enum Exit {
         out: bool,
         value: u32,
     },
+    /// INS / OUTS (with or without REP): the caller emulates it -- moves
+    /// the data between guest memory and user space, updates RSI/RDI/RCX
+    /// and RIP (`len` is the instruction's length). RIP still points at it.
+    StringIo {
+        port: u16,
+        size: u8,
+        out: bool,
+        rep: bool,
+        /// Address size in bytes: 2, 4 or 8.
+        addr_size: u8,
+        /// The segment of the source of OUTS (0 ES, 1 CS, 2 SS, 3 DS, 4 FS,
+        /// 5 GS); INS always writes through ES.
+        seg: u8,
+        len: u8,
+    },
     /// HLT. RIP is already past it.
     Hlt,
+    /// The guest can take an interrupt now, and user space asked to be told
+    /// ([`Vcpu::set_window_request`]).
+    InterruptWindow,
     /// A second-stage fault: memory to map (the caller asks the guest's
     /// VMAR) or, when nothing is mapped there, MMIO.
     Fault { gpa: u64, access: MMUFlags },
@@ -266,6 +285,11 @@ pub struct Vcpu {
     msrs: BTreeMap<u32, u64>,
     /// The last exit was an `in` of this many bytes, still to be completed.
     pending_in: Option<u8>,
+    /// An external interrupt user space raised (`KVM_INTERRUPT`), delivered
+    /// as soon as the guest can take it.
+    pending_irq: Option<u8>,
+    /// User space wants [`Exit::InterruptWindow`] when the guest can take one.
+    want_window: bool,
 }
 
 enum Hw {
@@ -282,7 +306,11 @@ impl Vcpu {
         let fpu = PhysFrame::new_zero().ok_or(VcpuError::NoMemory)?;
         // MXCSR's reset value; the rest of the area is the initial state
         // (XSTATE_BV = 0).
-        unsafe { ((phys_to_virt(fpu.paddr()) + 24) as *mut u32).write(0x1f80) };
+        unsafe {
+            ((phys_to_virt(fpu.paddr()) + 24) as *mut u32).write(0x1f80);
+            // FCW's reset value, which XRSTOR's init state also gives.
+            (phys_to_virt(fpu.paddr()) as *mut u16).write(0x37f);
+        }
         let hw = match v {
             HwVirt::Svm { .. } => Hw::Svm(svm::Svm::new(root)?),
             HwVirt::Vmx { revision, .. } => {
@@ -297,6 +325,8 @@ impl Vcpu {
             cpuid: Vec::new(),
             msrs: BTreeMap::new(),
             pending_in: None,
+            pending_irq: None,
+            want_window: false,
         };
         vcpu.msrs
             .insert(MSR_APIC_BASE, 0xfee0_0000 | (1 << 11) | (1 << 8));
@@ -473,6 +503,17 @@ impl Vcpu {
     pub fn run(&mut self, root: PhysAddr, tlb: &GuestTlb) -> Exit {
         self.pending_in = None;
         loop {
+            if let Some(v) = self.pending_irq {
+                if self.can_inject() {
+                    self.hw_inject_irq(v);
+                    self.pending_irq = None;
+                }
+            }
+            let window = self.pending_irq.is_some() || self.want_window;
+            match &mut self.hw {
+                Hw::Svm(s) => s.set_irq_window(window),
+                Hw::Vmx(v) => v.irq_window = window,
+            }
             let raw = x86_64::instructions::interrupts::without_interrupts(|| {
                 // The thread may have moved to a CPU that has not used
                 // VT-x / AMD-V yet.
@@ -552,8 +593,131 @@ impl Vcpu {
                     }
                 }
                 Raw::Ud => self.inject(6, None),
+                Raw::Window => {
+                    if self.pending_irq.is_none() && self.want_window {
+                        return Exit::InterruptWindow;
+                    }
+                }
                 Raw::Again => {}
             }
+        }
+    }
+
+    /// `KVM_INTERRUPT`: raise external interrupt `vector`; it is delivered
+    /// once the guest has IF set and no interrupt shadow. `false` when one
+    /// is already waiting.
+    pub fn queue_interrupt(&mut self, vector: u8) -> bool {
+        if self.pending_irq.is_some() {
+            return false;
+        }
+        self.pending_irq = Some(vector);
+        true
+    }
+
+    /// `kvm_run.request_interrupt_window`.
+    pub fn set_window_request(&mut self, on: bool) {
+        self.want_window = on;
+    }
+
+    /// `kvm_run.ready_for_interrupt_injection`: `KVM_INTERRUPT` would be
+    /// delivered on the next entry.
+    pub fn ready_for_interrupt(&self) -> bool {
+        self.pending_irq.is_none() && self.can_inject()
+    }
+
+    /// The interrupt raised by [`queue_interrupt`](Self::queue_interrupt)
+    /// and not delivered yet (`kvm_vcpu_events.interrupt`).
+    pub fn pending_interrupt(&self) -> Option<u8> {
+        self.pending_irq
+    }
+
+    /// STI / MOV SS shadow: bit 0 and bit 1, as `KVM_X86_SHADOW_INT_*`.
+    pub fn interrupt_shadow(&self) -> u8 {
+        match &self.hw {
+            Hw::Svm(s) => s.shadow(),
+            Hw::Vmx(v) => v.shadow(),
+        }
+    }
+
+    pub fn set_interrupt_shadow(&mut self, shadow: u8) {
+        match &mut self.hw {
+            Hw::Svm(s) => s.set_shadow(shadow),
+            Hw::Vmx(v) => v.set_shadow(shadow),
+        }
+    }
+
+    /// The guest's XSAVE area (standard format, 4 KiB): `KVM_GET/SET_XSAVE`
+    /// and, from its legacy half, `KVM_GET/SET_FPU`.
+    pub fn fpu_area(&self) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(phys_to_virt(self.fpu.paddr()) as *const u8, 4096) }
+    }
+
+    /// Replace the guest's XSAVE area (`KVM_SET_XSAVE`, and `KVM_SET_FPU`
+    /// through it), only if XRSTOR would take it: an MXCSR with reserved
+    /// bits, a component this kernel does not save, the compacted format or
+    /// a non-zero reserved header would #GP in the kernel on the next entry.
+    pub fn set_fpu_area(&mut self, area: &[u8]) -> bool {
+        if area.len() < 4096 {
+            return false;
+        }
+        let u32_at = |o: usize| u32::from_le_bytes(area[o..o + 4].try_into().unwrap());
+        let u64_at = |o: usize| u64::from_le_bytes(area[o..o + 8].try_into().unwrap());
+        if u32_at(24) & !mxcsr_mask() != 0 {
+            return false;
+        }
+        if self.xsave_mask() != 0
+            && (u64_at(512) & !self.xsave_mask() != 0
+                || u64_at(520) != 0
+                || area[528..576].iter().any(|&b| b != 0))
+        {
+            return false;
+        }
+        let dst = unsafe {
+            core::slice::from_raw_parts_mut(phys_to_virt(self.fpu.paddr()) as *mut u8, 4096)
+        };
+        dst.copy_from_slice(&area[..4096]);
+        true
+    }
+
+    /// The XSAVE components the area holds (what XSTATE_BV may name).
+    pub fn xsave_mask(&self) -> u64 {
+        trapframe::xsave_components() as u64
+    }
+
+    pub fn xcr0(&self) -> u64 {
+        self.xcr0
+    }
+
+    /// `KVM_SET_XCRS`: as XSETBV would allow it.
+    pub fn set_xcr0(&mut self, v: u64) -> bool {
+        let host = host_xcr0();
+        if v & 1 != 0 && v & !host == 0 && (v & 4 == 0 || v & 2 != 0) {
+            self.xcr0 = v;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn rflags(&self) -> u64 {
+        match &self.hw {
+            Hw::Svm(s) => s.r64(svm::RFLAGS),
+            Hw::Vmx(v) => v.rflags,
+        }
+    }
+
+    fn can_inject(&self) -> bool {
+        let pending = match &self.hw {
+            Hw::Svm(s) => s.event_pending(),
+            Hw::Vmx(v) => v.event_pending(),
+        };
+        self.rflags() & (1 << 9) != 0 && self.interrupt_shadow() == 0 && !pending
+    }
+
+    fn hw_inject_irq(&mut self, vector: u8) {
+        match &mut self.hw {
+            Hw::Svm(s) => s.inject_irq(vector),
+            Hw::Vmx(v) => v.inject_irq(vector),
         }
     }
 
@@ -630,6 +794,8 @@ enum Raw {
     Xsetbv,
     /// An instruction the guest may not run here (MONITOR, VMRUN...): #UD.
     Ud,
+    /// The guest opened its interrupt window.
+    Window,
     /// Nothing to do: go back in (an exception injected, an NPF retried).
     Again,
 }
@@ -680,6 +846,22 @@ fn reset_sregs() -> Sregs {
         apic_base: 0xfee0_0000 | (1 << 11) | (1 << 8),
         ..Sregs::default()
     }
+}
+
+/// The MXCSR bits this CPU has (FXSAVE's MXCSR_MASK; 0xffbf when it says
+/// 0, as the SDM says to assume).
+pub fn mxcsr_mask() -> u32 {
+    static MASK: spin::Once<u32> = spin::Once::new();
+    *MASK.call_once(|| {
+        #[repr(C, align(16))]
+        struct Area([u8; 512]);
+        let mut a = Area([0; 512]);
+        unsafe { core::arch::asm!("fxsave [{}]", in(reg) a.0.as_mut_ptr(), options(nostack)) };
+        match u32::from_le_bytes(a.0[28..32].try_into().unwrap()) {
+            0 => 0xffbf,
+            m => m,
+        }
+    })
 }
 
 fn host_xcr0() -> u64 {
@@ -800,6 +982,10 @@ mod svm {
     const MISC1_NMI: u32 = 1 << 1;
     const MISC1_SMI: u32 = 1 << 2;
     const MISC1_INIT: u32 = 1 << 3;
+    const MISC1_VINTR: u32 = 1 << 4;
+    const INT_STATE: usize = 0x068;
+    const EXITINTINFO: usize = 0x088;
+    const EXIT_VINTR: u64 = 0x64;
     const MISC1_CPUID: u32 = 1 << 18;
     const MISC1_HLT: u32 = 1 << 24;
     const MISC1_IOIO: u32 = 1 << 27;
@@ -909,6 +1095,12 @@ mod svm {
         ret
     "
     );
+
+    /// CPUID 8000_000A EDX bit 7: the exit information carries the segment
+    /// of string I/O (and instruction bytes).
+    fn decode_assists() -> bool {
+        core::arch::x86_64::__cpuid(0x8000_000a).edx & (1 << 7) != 0
+    }
 
     fn seg_attrib(s: &Segment) -> u16 {
         let ar = s.ar();
@@ -1095,10 +1287,45 @@ mod svm {
             true
         }
 
+        /// Move RIP past an emulated instruction, and out of the STI /
+        /// MOV SS shadow it may have been in, as executing it would.
         pub(super) fn skip(&mut self, len: u64) {
             let nrip = self.r64(NRIP);
             let rip = if nrip != 0 { nrip } else { self.r64(RIP) + len };
             self.w64(RIP, rip);
+            self.set_shadow(0);
+        }
+
+        pub(super) fn event_pending(&self) -> bool {
+            self.r64(EVENTINJ) & (1 << 31) != 0
+        }
+
+        pub(super) fn inject_irq(&mut self, vector: u8) {
+            self.w64(EVENTINJ, vector as u64 | (1 << 31));
+        }
+
+        /// V_IRQ with the VINTR intercept: the guest exits as soon as it
+        /// could take an interrupt.
+        pub(super) fn set_irq_window(&mut self, on: bool) {
+            const BITS: u64 = (1 << 8) | (0xf << 16) | (1 << 20);
+            let v = self.r64(V_INTR);
+            let misc = unsafe { ((self.base() + INTERCEPT_MISC1) as *const u32).read_volatile() };
+            if on {
+                self.w64(V_INTR, v | BITS);
+                self.w32(INTERCEPT_MISC1, misc | MISC1_VINTR);
+            } else {
+                self.w64(V_INTR, v & !BITS);
+                self.w32(INTERCEPT_MISC1, misc & !MISC1_VINTR);
+            }
+        }
+
+        pub(super) fn shadow(&self) -> u8 {
+            (self.r64(INT_STATE) & 1) as u8
+        }
+
+        pub(super) fn set_shadow(&mut self, shadow: u8) {
+            let v = self.r64(INT_STATE) & !1;
+            self.w64(INT_STATE, v | (shadow != 0) as u64);
         }
 
         pub(super) fn inject_exception(&mut self, vector: u8, error: Option<u32>) {
@@ -1124,7 +1351,14 @@ mod svm {
             let code = self.r64(EXITCODE);
             let info1 = self.r64(EXITINFO1);
             let info2 = self.r64(EXITINFO2);
+            // An event whose delivery the exit interrupted is delivered
+            // again on the next entry (same layout as EVENTINJ).
+            let interrupted = self.r64(EXITINTINFO);
+            if interrupted & (1 << 31) != 0 {
+                self.w64(EVENTINJ, interrupted);
+            }
             match code {
+                EXIT_VINTR => Raw::Window,
                 EXIT_INTR | EXIT_NMI | EXIT_SMI | EXIT_INIT => Raw::Done(Exit::Interrupt),
                 EXIT_CPUID => Raw::Cpuid,
                 EXIT_MSR if info1 == 0 => Raw::Rdmsr,
@@ -1142,13 +1376,33 @@ mod svm {
                         2 => 2,
                         _ => 4,
                     };
-                    if info1 & (1 << 2) != 0 {
-                        // String I/O (INS/OUTS): not yet.
-                        return Raw::Done(Exit::Unhandled { code, info: info1 });
-                    }
                     let out = info1 & 1 == 0;
+                    if info1 & (1 << 2) != 0 {
+                        // INS / OUTS: the caller moves the data. Segment
+                        // bits are there with decode assists; DS otherwise.
+                        let addr_size = match (info1 >> 7) & 7 {
+                            1 => 2,
+                            2 => 4,
+                            _ => 8,
+                        };
+                        let seg = if decode_assists() {
+                            ((info1 >> 10) & 7) as u8
+                        } else {
+                            3
+                        };
+                        return Raw::Done(Exit::StringIo {
+                            port,
+                            size,
+                            out,
+                            rep: info1 & (1 << 3) != 0,
+                            addr_size,
+                            seg,
+                            len: info2.wrapping_sub(self.r64(RIP)) as u8,
+                        });
+                    }
                     let value = (self.r64(RAX) & 0xffff_ffff) as u32;
                     self.w64(RIP, info2);
+                    self.set_shadow(0);
                     Raw::Done(Exit::Io {
                         port,
                         size,
