@@ -1325,8 +1325,7 @@ impl UvmOpen {
             return NV_ERR_NOT_SUPPORTED;
         }
         // `read_only` refused any caching type but 0, 1 and 2.
-        let gpu_caching =
-            nvctl::GpuCaching::from_raw(u32_at(attributes, 20)).unwrap_or_default();
+        let gpu_caching = nvctl::GpuCaching::from_raw(u32_at(attributes, 20)).unwrap_or_default();
         if attributes[24..ATTRIBUTES_SIZE].iter().any(|&b| b != 0) {
             first_time(
                 &FIRST_KIND,

@@ -22,6 +22,14 @@ pub(super) enum Pending {
         size: u8,
         extend: Extend,
     },
+    /// A read-modify-write of MMIO at `gpa`: combine the data with `src`,
+    /// set the flags, and write the result back.
+    MmioRmw {
+        gpa: u64,
+        size: u8,
+        kind: AluKind,
+        src: u64,
+    },
     /// An ALU instruction reading MMIO: combine the data with `reg`.
     MmioAlu {
         reg: RegId,
@@ -211,10 +219,10 @@ pub(super) enum Mmio {
     Read { len: u8, pending: Pending },
 }
 
-/// Decode the instruction at the guest's RIP that touched MMIO, move RIP
-/// past it, and say what user space must do. `None` when it is not one the
-/// decoder knows (the caller reports an emulation failure).
-pub(super) fn mmio(guest: &Guest, hw: &mut Vcpu) -> Option<Mmio> {
+/// Decode the instruction at the guest's RIP that touched MMIO at `gpa`,
+/// move RIP past it, and say what user space must do. `None` when it is
+/// not one the decoder knows (the caller reports an emulation failure).
+pub(super) fn mmio(guest: &Guest, hw: &mut Vcpu, gpa: u64) -> Option<Mmio> {
     let mut regs = hw.get_regs();
     let s = hw.get_sregs();
     let m = mode(&s);
@@ -263,6 +271,18 @@ pub(super) fn mmio(guest: &Guest, hw: &mut Vcpu) -> Option<Mmio> {
                 mem_first,
             },
         },
+        Op::Rmw { size, kind, src } => Mmio::Read {
+            len: size,
+            pending: Pending::MmioRmw {
+                gpa,
+                size,
+                kind,
+                src: match src {
+                    Src::Reg(r) => x86_insn::read_reg(&g, r, size),
+                    Src::Imm(v) => v,
+                },
+            },
+        },
     };
     regs.rip = advance(&s, regs.rip, insn.len as u64);
     hw.set_regs(&regs);
@@ -270,8 +290,10 @@ pub(super) fn mmio(guest: &Guest, hw: &mut Vcpu) -> Option<Mmio> {
     Some(r)
 }
 
-/// Finish an MMIO read with the `data` user space supplied.
-pub(super) fn finish_mmio_read(hw: &mut Vcpu, p: Pending, data: u64) {
+/// Finish an MMIO read with the `data` user space supplied. A
+/// read-modify-write returns what to write back (to the same address, at
+/// the same size).
+pub(super) fn finish_mmio_read(hw: &mut Vcpu, p: Pending, data: u64) -> Option<u64> {
     match p {
         Pending::MmioRead {
             dst,
@@ -303,8 +325,18 @@ pub(super) fn finish_mmio_read(hw: &mut Vcpu, p: Pending, data: u64) {
             regs.rflags = (regs.rflags & !x86_insn::ALU_FLAGS) | flags;
             hw.set_regs(&regs);
         }
+        Pending::MmioRmw {
+            size, kind, src, ..
+        } => {
+            let mut regs = hw.get_regs();
+            let (result, flags) = x86_insn::alu(kind, data, src, size);
+            regs.rflags = (regs.rflags & !x86_insn::ALU_FLAGS) | flags;
+            hw.set_regs(&regs);
+            return kind.writes().then_some(result);
+        }
         _ => {}
     }
+    None
 }
 
 /// One chunk of INS / OUTS.

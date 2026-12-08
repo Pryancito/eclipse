@@ -6,7 +6,10 @@
 //! Also the ALU forms that only read memory: `add/or/and/sub/xor/cmp reg,
 //! [mem]`, `cmp [mem], reg` and `test [mem], reg` (a guest masking an APIC
 //! register with `and ecx, [rax]`, say), whose result and flags
-//! [`alu`] computes.
+//! [`alu`] computes. And the read-modify-write forms on memory:
+//! `add/or/and/sub/xor [mem], reg|imm`, `cmp [mem], imm` and
+//! `test [mem], imm` (`and dword [apic_lvt], 0xfffeffff` to unmask an
+//! APIC interrupt): [`Op::Rmw`], read first, then written back.
 //!
 //! Pure: bytes and CPU mode in, what the instruction does and its length
 //! out. Anything else (read-modify-write, string moves, SSE) is `None`, and
@@ -55,6 +58,9 @@ pub enum Op {
         kind: AluKind,
         mem_first: bool,
     },
+    /// Read `size` bytes from memory, combine them (left operand) with
+    /// `src`, and write the result back unless `kind` keeps only flags.
+    Rmw { size: u8, kind: AluKind, src: Src },
 }
 
 /// An ALU operation that reads its memory operand only.
@@ -299,6 +305,67 @@ pub fn decode(bytes: &[u8], mode: Mode) -> Option<Insn> {
                 after,
             )
         }
+        // add/or/and/sub/xor [mem], reg.
+        0x00 | 0x01 | 0x08 | 0x09 | 0x20 | 0x21 | 0x28 | 0x29 | 0x30 | 0x31 => {
+            let (reg, after) = modrm(bytes, i, asz)?;
+            let reg = reg | ((rex & 4) << 1);
+            let size = if op & 1 == 0 { 1 } else { osz };
+            let kind = match op & !1 {
+                0x00 => AluKind::Add,
+                0x08 => AluKind::Or,
+                0x20 => AluKind::And,
+                0x28 => AluKind::Sub,
+                _ => AluKind::Xor,
+            };
+            insn(
+                Op::Rmw {
+                    size,
+                    kind,
+                    src: Src::Reg(if size == 1 { byte_reg(reg) } else { reg }),
+                },
+                after,
+            )
+        }
+        // Group 1: add/or/and/sub/xor/cmp [mem], imm (no adc/sbb), and
+        // test [mem], imm.
+        0x80 | 0x81 | 0x83 | 0xf6 | 0xf7 => {
+            let (sub, after) = modrm(bytes, i, asz)?;
+            let size = if op & 1 == 0 && op != 0x83 { 1 } else { osz };
+            let kind = match (op, sub) {
+                (0xf6 | 0xf7, 0) => AluKind::Test,
+                (0xf6 | 0xf7, _) => return None,
+                (_, 0) => AluKind::Add,
+                (_, 1) => AluKind::Or,
+                (_, 4) => AluKind::And,
+                (_, 5) => AluKind::Sub,
+                (_, 6) => AluKind::Xor,
+                (_, 7) => AluKind::Cmp,
+                _ => return None,
+            };
+            // An imm8 (sign-extended for 83), else imm16/imm32 (imm32
+            // sign-extended at 8 bytes).
+            let n = if op == 0x83 || size == 1 {
+                1
+            } else if size == 8 {
+                4
+            } else {
+                size as usize
+            };
+            let imm = read_le(bytes, after, n)?;
+            let imm = match n {
+                1 => imm as u8 as i8 as i64 as u64,
+                2 => imm as u16 as i16 as i64 as u64,
+                _ => imm as u32 as i32 as i64 as u64,
+            };
+            insn(
+                Op::Rmw {
+                    size,
+                    kind,
+                    src: Src::Imm(imm),
+                },
+                after + n,
+            )
+        }
         0x0f => {
             let op2 = *bytes.get(i)?;
             i += 1;
@@ -484,6 +551,81 @@ mod tests {
         );
         // A register operand is no memory access.
         assert_eq!(decode(&[0x23, 0xc8], LONG), None);
+    }
+
+    #[test]
+    fn read_modify_write_forms() {
+        // and dword [rax], 0xfffeffff (the guest's `81 20 ff ff fe ff`)
+        let i = decode(&[0x81, 0x20, 0xff, 0xff, 0xfe, 0xff, 0x83], LONG).unwrap();
+        assert_eq!(i.len, 6);
+        assert_eq!(
+            i.op,
+            Op::Rmw {
+                size: 4,
+                kind: AluKind::And,
+                src: Src::Imm(0xffff_ffff_fffe_ffff)
+            }
+        );
+        // or dword [rax+0x10], 0x10 (83 /1 ib, sign-extended)
+        let i = decode(&[0x83, 0x48, 0x10, 0x10], LONG).unwrap();
+        assert_eq!(
+            (i.len, i.op),
+            (
+                4,
+                Op::Rmw {
+                    size: 4,
+                    kind: AluKind::Or,
+                    src: Src::Imm(0x10)
+                }
+            )
+        );
+        // or byte [rax], 0x80; test byte [rax], 1; or [rdi], ecx
+        let i = decode(&[0x80, 0x08, 0x80], LONG).unwrap();
+        assert_eq!(
+            i.op,
+            Op::Rmw {
+                size: 1,
+                kind: AluKind::Or,
+                src: Src::Imm(0xffff_ffff_ffff_ff80)
+            }
+        );
+        let i = decode(&[0xf6, 0x00, 0x01], LONG).unwrap();
+        assert_eq!(
+            (i.len, i.op),
+            (
+                3,
+                Op::Rmw {
+                    size: 1,
+                    kind: AluKind::Test,
+                    src: Src::Imm(1)
+                }
+            )
+        );
+        let i = decode(&[0x09, 0x0f], LONG).unwrap();
+        assert_eq!(
+            i.op,
+            Op::Rmw {
+                size: 4,
+                kind: AluKind::Or,
+                src: Src::Reg(1)
+            }
+        );
+        // 16-bit: and word [bx], 0x1234 in real mode.
+        let i = decode(&[0x81, 0x27, 0x34, 0x12], REAL).unwrap();
+        assert_eq!(
+            (i.len, i.op),
+            (
+                4,
+                Op::Rmw {
+                    size: 2,
+                    kind: AluKind::And,
+                    src: Src::Imm(0x1234)
+                }
+            )
+        );
+        // adc / sbb / not are not emulated.
+        assert_eq!(decode(&[0x81, 0x10, 1, 0, 0, 0], LONG), None);
+        assert_eq!(decode(&[0xf7, 0x10], LONG), None);
     }
 
     #[test]
@@ -681,7 +823,7 @@ mod tests {
     #[test]
     fn register_operands_and_unknown_opcodes_are_refused() {
         assert_eq!(decode(&[0x89, 0xc8], LONG), None); // mov eax, ecx
-        assert_eq!(decode(&[0x01, 0x08], LONG), None); // add [rax], ecx
+        assert_eq!(decode(&[0x11, 0x08], LONG), None); // adc [rax], ecx
         assert_eq!(decode(&[0xc7, 0x08, 0, 0, 0, 0], LONG), None); // C7 /1
         assert_eq!(decode(&[0x89], LONG), None); // truncated
     }

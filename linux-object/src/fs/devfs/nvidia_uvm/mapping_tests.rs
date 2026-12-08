@@ -422,7 +422,10 @@ fn the_caching_type_asked_for_reaches_the_rm() {
         params[MAP_COUNT..][..8].copy_from_slice(&1u64.to_le_bytes());
         params[MAP_CLIENT..][..4].copy_from_slice(&CLIENT.to_le_bytes());
         params[MAP_MEMORY..][..4].copy_from_slice(&MEMORY.to_le_bytes());
-        assert_eq!(process.call(cmd::MAP_EXTERNAL_ALLOCATION, &mut params), NV_OK);
+        assert_eq!(
+            process.call(cmd::MAP_EXTERNAL_ALLOCATION, &mut params),
+            NV_OK
+        );
         let mapped = process.rm.mapped();
         assert_eq!(mapped.len(), 1);
         assert_eq!(mapped[0].gpu_caching, want, "caching type {}", caching);

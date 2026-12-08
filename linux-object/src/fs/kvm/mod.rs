@@ -1557,7 +1557,12 @@ impl VcpuFd {
 
     async fn run_loop(&self, st: &mut VcpuState) -> LxResult<usize> {
         let guest = self.vm.guest.clone();
-        self.finish_pending(st, &guest)?;
+        if let Some((gpa, data, len)) = self.finish_pending(st, &guest)? {
+            // The write half of a read-modify-write, before going back in.
+            self.put_mmio(gpa, data, len, true)?;
+            self.fill_common(st)?;
+            return Ok(0);
+        }
         st.user_window = self.get8(run::REQUEST_INTERRUPT_WINDOW)? != 0;
         st.hw.set_window_request(st.user_window);
         let split = self.vm.lapic_in_kernel();
@@ -1600,8 +1605,14 @@ impl VcpuFd {
     }
 
     /// What the previous exit left: the data of an `in`, an MMIO read or
-    /// an INS, now that user space has put it in `kvm_run`.
-    fn finish_pending(&self, st: &mut VcpuState, guest: &Guest) -> LxResult {
+    /// an INS, now that user space has put it in `kvm_run`. A
+    /// read-modify-write of MMIO returns the write user space must do next
+    /// (address, data, length).
+    fn finish_pending(
+        &self,
+        st: &mut VcpuState,
+        guest: &Guest,
+    ) -> LxResult<Option<(u64, u64, u8)>> {
         match core::mem::replace(&mut st.pending, Pending::None) {
             Pending::None => {}
             Pending::IoIn(size) => {
@@ -1614,6 +1625,15 @@ impl VcpuFd {
                 self.run.read(run::U + 8, &mut b)?;
                 emulate::finish_mmio_read(&mut st.hw, p, u64::from_le_bytes(b));
             }
+            p @ Pending::MmioRmw { gpa, size, .. } => {
+                let mut b = [0u8; 8];
+                self.run.read(run::U + 8, &mut b)?;
+                if let Some(w) = emulate::finish_mmio_read(&mut st.hw, p, u64::from_le_bytes(b)) {
+                    if !self.vm.ioevent(false, gpa, size as u32, w) {
+                        return Ok(Some((gpa, w, size)));
+                    }
+                }
+            }
             Pending::StringIn { lin, bytes } => {
                 let mut data = alloc::vec![0u8; bytes];
                 self.run.read(PIO_OFFSET, &mut data)?;
@@ -1623,7 +1643,7 @@ impl VcpuFd {
                 }
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// `struct kvm_run.io`: direction, size, port, count, data_offset.
@@ -1736,7 +1756,7 @@ impl VcpuFd {
     /// The guest touched its local APIC's page.
     fn apic_mmio(&self, st: &mut VcpuState, guest: &Guest, gpa: u64) -> LxResult<Step> {
         let off = (gpa & 0xfff) as usize;
-        Ok(match emulate::mmio(guest, &mut st.hw) {
+        let data = match emulate::mmio(guest, &mut st.hw, gpa) {
             None => {
                 let rip = st.hw.get_regs().rip;
                 warn!(
@@ -1747,38 +1767,42 @@ impl VcpuFd {
             }
             Some(emulate::Mmio::Read { pending, .. }) => {
                 let v = self.apic.lock().read(off & !3, now_ns()) as u64;
-                emulate::finish_mmio_read(&mut st.hw, pending, v >> ((off & 3) * 8));
-                Step::Again
-            }
-            Some(emulate::Mmio::Write { data, .. }) => {
-                let effect = {
-                    let mut a = self.apic.lock();
-                    let e = a.write(off, data as u32, now_ns());
-                    if e == Effect::Timer {
-                        self.arm_timer(&a);
-                    }
-                    e
-                };
-                match effect {
-                    Effect::Ipi(m) => {
-                        self.vm.deliver(m, Some(self.id));
-                        Step::Again
-                    }
-                    Effect::Eoi {
-                        vector,
-                        level: true,
-                    } if self.vm.full() => {
-                        self.vm.ioapic_eoi(vector);
-                        Step::Again
-                    }
-                    Effect::Eoi { vector, level } if level && self.vm.ioapic_handles(vector) => {
-                        // The IOAPIC in user space re-checks its level pins.
-                        self.put32(run::EXIT_REASON, run::EXIT_IOAPIC_EOI)?;
-                        self.run.write(run::U, &[vector])?;
-                        Step::Exit
-                    }
-                    _ => Step::Again,
+                // A read-modify-write goes on to write.
+                match emulate::finish_mmio_read(&mut st.hw, pending, v >> ((off & 3) * 8)) {
+                    Some(w) => w,
+                    None => return Ok(Step::Again),
                 }
+            }
+            Some(emulate::Mmio::Write { data, .. }) => data,
+        };
+        Ok({
+            let effect = {
+                let mut a = self.apic.lock();
+                let e = a.write(off, data as u32, now_ns());
+                if e == Effect::Timer {
+                    self.arm_timer(&a);
+                }
+                e
+            };
+            match effect {
+                Effect::Ipi(m) => {
+                    self.vm.deliver(m, Some(self.id));
+                    Step::Again
+                }
+                Effect::Eoi {
+                    vector,
+                    level: true,
+                } if self.vm.full() => {
+                    self.vm.ioapic_eoi(vector);
+                    Step::Again
+                }
+                Effect::Eoi { vector, level } if level && self.vm.ioapic_handles(vector) => {
+                    // The IOAPIC in user space re-checks its level pins.
+                    self.put32(run::EXIT_REASON, run::EXIT_IOAPIC_EOI)?;
+                    self.run.write(run::U, &[vector])?;
+                    Step::Exit
+                }
+                _ => Step::Again,
             }
         })
     }
@@ -1787,7 +1811,7 @@ impl VcpuFd {
     fn ioapic_mmio(&self, st: &mut VcpuState, guest: &Guest, gpa: u64) -> LxResult<Step> {
         let base = self.vm.chips.lock().as_ref().map_or(0, |c| c.ioapic.base);
         let off = gpa.wrapping_sub(base);
-        Ok(match emulate::mmio(guest, &mut st.hw) {
+        let data = match emulate::mmio(guest, &mut st.hw, gpa) {
             None => {
                 let rip = st.hw.get_regs().rip;
                 warn!(
@@ -1803,21 +1827,24 @@ impl VcpuFd {
                     .lock()
                     .as_ref()
                     .map_or(0, |c| c.ioapic.read(off & !3)) as u64;
-                emulate::finish_mmio_read(&mut st.hw, pending, v >> ((off & 3) * 8));
-                Step::Again
-            }
-            Some(emulate::Mmio::Write { data, .. }) => {
-                let sent = self
-                    .vm
-                    .chips
-                    .lock()
-                    .as_mut()
-                    .and_then(|c| c.ioapic.write(off & !3, data as u32));
-                if let Some((p, m)) = sent {
-                    self.vm.send(alloc::vec![(Some(p), m)]);
+                match emulate::finish_mmio_read(&mut st.hw, pending, v >> ((off & 3) * 8)) {
+                    Some(w) => w,
+                    None => return Ok(Step::Again),
                 }
-                Step::Again
             }
+            Some(emulate::Mmio::Write { data, .. }) => data,
+        };
+        Ok({
+            let sent = self
+                .vm
+                .chips
+                .lock()
+                .as_mut()
+                .and_then(|c| c.ioapic.write(off & !3, data as u32));
+            if let Some((p, m)) = sent {
+                self.vm.send(alloc::vec![(Some(p), m)]);
+            }
+            Step::Again
         })
     }
 
@@ -1870,7 +1897,7 @@ impl VcpuFd {
                 Ok(()) => Step::Again,
                 // Nothing mapped there (MMIO), or a write to a read-only
                 // slot: emulate the access for user space.
-                Err(_) => match emulate::mmio(guest, &mut st.hw) {
+                Err(_) => match emulate::mmio(guest, &mut st.hw, gpa) {
                     None => {
                         let rip = st.hw.get_regs().rip;
                         warn!(
