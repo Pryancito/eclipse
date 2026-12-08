@@ -1874,7 +1874,6 @@ dependencies = [
 [[package]]
 name = "rayboot"
 version = "2.0.0"
-source = "git+https://github.com/Luchangcheng2333/rayboot?rev=b19c6c3#b19c6c3c8c43bf3a10bdefbe9c4a211f558d5555"
 dependencies = [
  "bit_field",
  "bitflags 1.3.2",
