@@ -89,9 +89,7 @@ impl Card {
         let data: Vec<u8> = (0..take * 2).flat_map(|_| v.to_le_bytes()).collect();
         let room = self.pcm.writable(&self.s);
         let n = (take.min(room) * 4) as usize;
-        let n = self.s.write(&data[..n]) as u64 / 4;
-        self.pcm.commit(&mut self.s, n)?;
-        Ok(n)
+        self.pcm.put(&mut self.s, &data[..n])
     }
 
     fn sync(&mut self, flags: u32, appl: u64) -> SndPcmSyncPtr {
@@ -565,4 +563,120 @@ fn the_next_driver_told_the_kept_setup_has_the_stream_set_up_and_prepared() {
     assert!(!next.s.running());
     assert_eq!(next.writei(1024, 7, false), Ok(1024));
     assert_eq!(next.pcm.state, STATE_RUNNING);
+}
+
+/// PulseAudio's sink: free-running, started by its first write.
+fn pulse_like(c: &mut Card) {
+    c.setup(|p| pin(p, IV_PERIOD_SIZE, 1024));
+    let mut sw: SndPcmSwParams = zeroed();
+    sw.avail_min = 1;
+    sw.start_threshold = 1;
+    sw.stop_threshold = c.pcm.boundary;
+    c.call(0x13, &sw).unwrap();
+}
+
+#[test]
+fn a_free_running_stream_that_ran_dry_catches_up_with_the_clock() {
+    let mut c = Card::new();
+    pulse_like(&mut c);
+    assert_eq!(c.writei(1024, 1, false), Ok(1024));
+    assert_eq!(c.pcm.state, STATE_RUNNING);
+    // All of it played, and 1000 frames of silence after it.
+    c.play_to(LEAD + 1024 * 4 + 1000 * 4);
+    assert_eq!(c.pcm.state, STATE_RUNNING);
+    // The writer comes late: the first 1000 frames it gives are the time
+    // it lost, taken and not played; the rest play, a LEAD after the
+    // controller, which the next write makes up for.
+    assert_eq!(c.writei(2000, 2, false), Ok(2000));
+    assert_eq!(c.s.queued_samples(), 1000 * 4);
+    let lead = LEAD as u64 / 4;
+    assert_eq!(
+        c.pcm.stats,
+        Stats {
+            dry_runs: 1,
+            dry_frames: 1000 + lead,
+            skipped_frames: 1000,
+            ..Stats::default()
+        }
+    );
+    assert_eq!(c.pcm.hw_ptr(&c.s), 3024 - 1000);
+    assert_eq!(c.writei(600, 3, false), Ok(600));
+    assert_eq!(c.s.queued_samples(), (1000 + 600 - lead as usize) * 4);
+    assert_eq!(c.pcm.stats.skipped_frames, 1000 + lead);
+    // Played in time from here on: nothing more is taken.
+    assert_eq!(c.writei(64, 4, false), Ok(64));
+    assert_eq!(c.pcm.stats.skipped_frames, 1000 + lead);
+}
+
+#[test]
+fn without_catchup_a_dry_stream_plays_everything_late() {
+    let mut c = Card::new();
+    c.pcm.catch_up = false;
+    pulse_like(&mut c);
+    c.writei(1024, 1, false).unwrap();
+    c.play_to(LEAD + 1024 * 4 + 1000 * 4);
+    assert_eq!(c.writei(2000, 2, false), Ok(2000));
+    assert_eq!(c.s.queued_samples(), 2000 * 4);
+    assert_eq!(c.pcm.stats, Stats::default());
+}
+
+#[test]
+fn a_stream_with_a_stop_threshold_does_not_skip() {
+    let mut c = Card::new();
+    c.setup(|p| pin(p, IV_PERIOD_SIZE, 1024));
+    c.writei(1024, 1, false).unwrap();
+    // Ran dry: an underrun, as before, and nothing skipped after PREPARE.
+    c.play_to(LEAD + 1024 * 4 + 1000 * 4);
+    assert_eq!(c.pcm.state, STATE_XRUN);
+    c.bare(0x40).unwrap();
+    assert_eq!(c.writei(512, 2, false), Ok(512));
+    assert_eq!(c.s.queued_samples(), 512 * 4);
+    assert_eq!(c.pcm.stats.skipped_frames, 0);
+}
+
+#[test]
+fn the_pointers_are_where_the_controller_is_not_where_the_last_tick_saw_it() {
+    let mut c = Card::new();
+    pulse_like(&mut c);
+    c.writei(2048, 1, false).unwrap();
+    // The controller played 1000 frames and no tick has looked.
+    c.s.out.pos = LEAD + 1000 * 4;
+    let sp = c.sync(SYNC_PTR_APPL, 0);
+    assert_eq!(sp.status.hw_ptr, 1000);
+    let st = c.call(0x20, &zeroed::<SndPcmStatus>()).unwrap();
+    assert_eq!(st.hw_ptr, 1000);
+}
+
+#[test]
+fn a_rewind_leaves_what_the_controller_may_have_fetched() {
+    let mut c = Card::new();
+    pulse_like(&mut c);
+    c.writei(2048, 1, false).unwrap();
+    c.s.out.pos = LEAD + 1000 * 4;
+    // A tick behind, PulseAudio asks for everything it wrote back.
+    let back = c.call(0x46, &2048u64).unwrap();
+    let lead = LEAD as u64 / 4;
+    assert_eq!(
+        back,
+        2048 - 1000 - lead,
+        "not what played, nor the LEAD past it"
+    );
+    assert_eq!(c.pcm.appl_ptr, 1000 + lead);
+    assert_eq!(c.pcm.hw_ptr(&c.s), 1000);
+    assert_eq!(
+        (
+            c.pcm.stats.rewinds,
+            c.pcm.stats.rewind_asked,
+            c.pcm.stats.rewound
+        ),
+        (1, 2048, back)
+    );
+}
+
+#[test]
+fn the_boot_line_turns_the_catchup_off_and_only_off() {
+    assert!(catch_up(""));
+    assert!(catch_up("ualsa.catchup=1"));
+    assert!(!catch_up("quiet ualsa.catchup=off"));
+    assert!(!catch_up("ualsa.catchup=0:LOG=warn"));
 }

@@ -218,9 +218,21 @@ impl<O: Output> Stream<O> {
     }
 
     /// Take back up to `bytes` of the samples written last and not yet
-    /// played. How many bytes that was.
+    /// played. How many bytes that was. The [`LEAD`] past the play
+    /// position is left alone: the controller may have fetched it already,
+    /// so what is written there again would never be heard, and the old
+    /// samples would play instead (Linux's HDA driver does not rewind into
+    /// its FIFO either).
     pub fn rewind(&mut self, bytes: usize) -> usize {
-        let n = bytes.min(self.ring.queued_samples()) / FRAME * FRAME;
+        self.follow();
+        let keep = if self.out.running() {
+            self.ring.played + LEAD as u64
+        } else {
+            self.ring.played
+        };
+        let floor = keep.max(self.ring.start);
+        let rewindable = self.ring.written.saturating_sub(floor) as usize;
+        let n = bytes.min(rewindable) / FRAME * FRAME;
         let end = self.ring.written - n as u64;
         self.zero(end, n);
         self.ring.written = end;
@@ -230,6 +242,7 @@ impl<O: Output> Stream<O> {
     /// Silence up to `bytes` of the samples that play next, which still
     /// take their time. How many bytes that was.
     pub fn forward(&mut self, bytes: usize) -> usize {
+        self.follow();
         let n = bytes.min(self.ring.queued_samples()) / FRAME * FRAME;
         let from = self.ring.played.max(self.ring.start);
         self.zero(from, n);

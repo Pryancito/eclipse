@@ -20,7 +20,7 @@
 //! No capture, no mmap of the samples, no timer: the kernel's
 //! `/dev/snd/timer` is not served.
 
-use crate::hda::{nearest_rate, FRAME};
+use crate::hda::{nearest_rate, FRAME, LEAD};
 use crate::served::{
     Device, Iov, Node, EAGAIN, EBUSY, EFAULT, EINVAL, ENOTTY, POLLERR, POLLOUT, SLOT_LEN,
 };
@@ -701,20 +701,58 @@ pub struct Pcm {
     /// both off, for the write of one round that took all or nothing
     /// ([`full_write`]).
     pub wake_at_avail_min: bool,
+    /// Whether a free-running stream (`stop_threshold` at the boundary,
+    /// PulseAudio's sink) that ran dry catches up with the time it lost
+    /// ([`Pcm::put`]), as Linux's does; `ualsa.catchup=off` on the boot
+    /// line turns it off.
+    pub catch_up: bool,
+    /// Frames the controller played as silence because the writer came
+    /// late, not yet made up for: that many of the next frames written are
+    /// taken and not played ([`Pcm::put`]).
+    debt: u64,
+    /// What happened to the stream since the driver started, for
+    /// `/run/eclipse-servers` ([`Pcm::stats`]).
+    pub stats: Stats,
     clock: fn() -> u64,
+}
+
+/// Counters of a PCM, since the driver started.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Times a running free-running stream ran dry before its writer came.
+    pub dry_runs: u64,
+    /// Frames of silence played for them (the gaps, and the [`LEAD`] a
+    /// late writer starts behind).
+    pub dry_frames: u64,
+    /// Frames written and not played, to catch up with that silence.
+    pub skipped_frames: u64,
+    /// `REWIND`s, the frames they asked for, and those they took back.
+    pub rewinds: u64,
+    pub rewind_asked: u64,
+    pub rewound: u64,
 }
 
 /// Whether the boot line leaves `ualsa.full_write` on, as the kernel reads
 /// it: `KEY=value` words split by `:` (or blanks), the first of a key
 /// counting, and only `0`, `off`, `false` or `no` turning it off.
 pub fn full_write(cmdline: &str) -> bool {
+    word_on(cmdline, "ualsa.full_write")
+}
+
+/// Whether the boot line leaves `ualsa.catchup` on ([`Pcm::catch_up`]),
+/// read as [`full_write`] reads its word.
+pub fn catch_up(cmdline: &str) -> bool {
+    word_on(cmdline, "ualsa.catchup")
+}
+
+fn word_on(cmdline: &str, key: &str) -> bool {
     let value = cmdline
         .split([':', ' ', '\t', '\n'])
         .filter_map(|w| {
             let mut kv = w.splitn(2, '=');
             Some((kv.next()?.trim(), kv.next().unwrap_or("").trim()))
         })
-        .find(|(k, _)| k.eq_ignore_ascii_case("ualsa.full_write"))
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
         .map(|(_, v)| v);
     !matches!(
         value.map(str::to_ascii_lowercase).as_deref(),
@@ -753,6 +791,9 @@ impl Pcm {
             card: 0,
             name: NAME,
             wake_at_avail_min: true,
+            catch_up: true,
+            debt: 0,
+            stats: Stats::default(),
             clock,
         };
         p.fresh();
@@ -761,13 +802,15 @@ impl Pcm {
 
     /// As a new open finds it.
     fn fresh(&mut self) {
-        let (open, next_fh, clock, card, name, wake_at_avail_min) = (
+        let (open, next_fh, clock, card, name, wake_at_avail_min, catch_up, stats) = (
             self.open,
             self.next_fh,
             self.clock,
             self.card,
             self.name,
             self.wake_at_avail_min,
+            self.catch_up,
+            self.stats,
         );
         *self = Pcm {
             open,
@@ -775,6 +818,8 @@ impl Pcm {
             clock,
             card,
             wake_at_avail_min,
+            catch_up,
+            stats,
             ..Pcm {
                 open: None,
                 next_fh: 1,
@@ -804,6 +849,9 @@ impl Pcm {
                 card,
                 name,
                 wake_at_avail_min,
+                catch_up,
+                debt: 0,
+                stats,
                 clock,
             }
         };
@@ -970,6 +1018,59 @@ impl Pcm {
         Ok(want.min(room))
     }
 
+    /// Queue `data`, whole frames the writer gave (no more than
+    /// [`Pcm::writable`]), and take them: how many frames were taken.
+    ///
+    /// A free-running stream (PulseAudio's sink: `stop_threshold` at the
+    /// boundary) that ran dry goes on playing silence, as Linux's does. On
+    /// Linux the hardware pointer goes on too, past the writer's, so what
+    /// the writer gives next is late by the time it lost and the stream
+    /// stays in time with the clock: an underrun is a gap. Here the ring
+    /// put the next samples [`LEAD`] ahead of where the controller was, and
+    /// the hardware pointer waited for them, so every underrun made the
+    /// sound that much longer: under load (a QEMU with six vCPUs beside
+    /// Firefox) PulseAudio came late again and again, and the music played
+    /// in slow motion. So the silence played for a late writer, and the
+    /// [`LEAD`], are made up for: that many of the next frames written are
+    /// taken and not played, at most a buffer of them.
+    pub fn put<O: Output>(&mut self, s: &mut Stream<O>, data: &[u8]) -> Result<u64, i32> {
+        let frames = data.len() as u64 / BYTES_PER_FRAME;
+        s.follow();
+        let fresh = s.ring.written == 0 && s.ring.played == 0;
+        if fresh {
+            self.debt = 0;
+        }
+        let free_running = self.catch_up
+            && self.stop_threshold >= self.boundary
+            && self.state == STATE_RUNNING
+            && s.running();
+        if free_running && !fresh && s.ring.written <= s.ring.played {
+            let gap = (s.ring.played - s.ring.written) / BYTES_PER_FRAME;
+            // Counted once: the ring is as if written up to here.
+            s.ring.written = s.ring.played;
+            self.debt = (self.debt + gap).min(self.buffer_size);
+            self.stats.dry_runs += 1;
+            self.stats.dry_frames += gap;
+        }
+        let skip = if free_running {
+            self.debt.min(frames)
+        } else {
+            0
+        };
+        self.debt -= skip;
+        self.stats.skipped_frames += skip;
+        let rest = &data[(skip * BYTES_PER_FRAME) as usize..(frames * BYTES_PER_FRAME) as usize];
+        let restart = !fresh && !rest.is_empty() && s.ring.written <= s.ring.played;
+        let n = s.write(rest) as u64 / BYTES_PER_FRAME;
+        if free_running && restart && n > 0 {
+            let lead = LEAD as u64 / BYTES_PER_FRAME;
+            self.debt = (self.debt + lead).min(self.buffer_size);
+            self.stats.dry_frames += lead;
+        }
+        self.commit(s, skip + n)?;
+        Ok(skip + n)
+    }
+
     fn commit<O: Output>(&mut self, s: &mut Stream<O>, frames: u64) -> Result<(), i32> {
         self.appl_ptr = (self.appl_ptr + frames) % self.boundary.max(1);
         self.stalled_since = None;
@@ -1025,6 +1126,10 @@ impl Pcm {
     }
 
     fn sync_ptr<O: Output>(&mut self, s: &mut Stream<O>, sp: &mut SndPcmSyncPtr) {
+        // Where the controller is now, not at the last tick: Linux's
+        // `SYNC_PTR` asks the hardware (`snd_pcm_hwsync`), and a pointer a
+        // tick old under load let PulseAudio rewind what had played.
+        s.follow();
         self.note_underrun(s);
         // A flag set: hand the node's copy back; clear: take the client's.
         if sp.flags & SYNC_PTR_APPL != 0 {
@@ -1044,6 +1149,7 @@ impl Pcm {
     }
 
     fn status<O: Output>(&mut self, s: &mut Stream<O>) -> SndPcmStatus {
+        s.follow();
         self.note_underrun(s);
         let mut st: SndPcmStatus = zeroed();
         st.state = self.state;
@@ -1203,6 +1309,7 @@ impl Pcm {
             }
             // DELAY
             0x21 => {
+                s.follow();
                 self.note_underrun(s);
                 if self.state == STATE_XRUN {
                     return Err(EPIPE);
@@ -1211,6 +1318,7 @@ impl Pcm {
             }
             // HWSYNC
             0x22 => {
+                s.follow();
                 self.note_underrun(s);
                 if self.state == STATE_XRUN {
                     return Err(EPIPE);
@@ -1307,6 +1415,9 @@ impl Pcm {
                 let frames: u64 = get(data)?;
                 let dropped =
                     s.rewind((frames * BYTES_PER_FRAME) as usize) as u64 / BYTES_PER_FRAME;
+                self.stats.rewinds += 1;
+                self.stats.rewind_asked += frames;
+                self.stats.rewound += dropped;
                 self.appl_ptr = (self.appl_ptr + self.boundary - dropped) % self.boundary.max(1);
                 ok(put(data, &dropped)?)
             }
@@ -1510,10 +1621,8 @@ impl<O: Output> Device for PcmNode<'_, O> {
                 return Err(self.pcm.no_room());
             }
             let n = self
-                .stream
-                .write(&ins[..(frames * BYTES_PER_FRAME) as usize]) as u64
-                / BYTES_PER_FRAME;
-            self.pcm.commit(self.stream, n)?;
+                .pcm
+                .put(self.stream, &ins[..(frames * BYTES_PER_FRAME) as usize])?;
             out[..8].copy_from_slice(&(n as i64).to_ne_bytes());
             Ok((0, 8))
         })();
@@ -1608,7 +1717,11 @@ impl Ctl {
                 info.card = self.card;
                 fill_cstr(&mut info.id, &format!("EclipseHDA{}", self.card));
                 fill_cstr(&mut info.driver, "eclipse-hda");
-                let name = if self.name.is_empty() { NAME } else { self.name };
+                let name = if self.name.is_empty() {
+                    NAME
+                } else {
+                    self.name
+                };
                 fill_cstr(&mut info.name, name);
                 fill_cstr(&mut info.longname, name);
                 fill_cstr(&mut info.mixername, "Eclipse Mixer");
