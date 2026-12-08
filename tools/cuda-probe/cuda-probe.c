@@ -41,8 +41,9 @@
 //   peer      with two GPUs or more, the very last check: 64 MiB
 //             GPU 0 -> GPU 1 by hand, then the pieces libcuda stages a peer
 //             copy with (a pinned buffer both contexts use, an event of
-//             GPU 0 that GPU 1 waits on), then cuMemcpyPeer of 4 KiB and
-//             of 64 MiB, and again with peer access when the RM gives it.
+//             GPU 0 that GPU 1 waits on, and the other way round), then
+//             cuMemcpyPeer from 4 KiB up to 64 MiB, and again with peer
+//             access when the RM gives it.
 //   sleeping  a launch and a wait that sleeps (CU_EVENT_BLOCKING_SYNC)
 //             instead of spinning: the wake needs the GPU's nonstall
 //             interrupt, which the kernel polls for while somebody waits
@@ -1007,7 +1008,7 @@ static int deep_peer(CUdevice d0, CUdevice d1, int can_peer)
     CUcontext c0 = NULL, c1 = NULL;
     CUdeviceptr a0 = 0, a1 = 0;
     CUstream s0 = NULL, s1 = NULL;
-    CUevent e0 = NULL;
+    CUevent e0 = NULL, e1 = NULL;
     void *pin = NULL;
     unsigned *h = malloc(DEEP_BYTES), *back = malloc(DEEP_BYTES);
     int ok = h && back;
@@ -1083,6 +1084,37 @@ static int deep_peer(CUdevice d0, CUdevice d1, int can_peer)
              deep_call("DtoH", d_dtoh(back, a1, 4096)) && deep_same(back, h, 1024);
         if (ok)
             printf("  peer       4 KiB with cuMemcpyPeer  ok\n");
+        // The other way round: GPU 0's stream waits on an event of GPU 1.
+        // A pipelined copy needs both, GPU 1 telling GPU 0 a staging buffer
+        // is free again.
+        deep_begin("peer (GPU 0 waits on an event of GPU 1)");
+        ok = ok && deep_call("cuCtxSetCurrent", d_ctx_set(c1)) &&
+             deep_call("cuEventCreate", d_event_create(&e1, 2 /* DISABLE_TIMING */)) &&
+             deep_call("cuEventRecord", d_event_record(e1, s1)) &&
+             deep_call("cuCtxSetCurrent", d_ctx_set(c0)) &&
+             deep_call("cuStreamWaitEvent", d_stream_wait(s0, e1, 0)) &&
+             deep_call("DtoH async", d_dtoh_async(pin, a0, 4096, s0)) &&
+             deep_call("cuStreamSynchronize", d_stream_sync(s0));
+        if (ok)
+            printf("  peer       GPU 0's stream waited on GPU 1's event  ok\n");
+        // Sizes between 4 KiB, which passes, and 64 MiB, which hangs: the
+        // first one that hangs says where libcuda's copy changes how it works.
+        static const size_t ladder[] = {64 << 10, 1 << 20, 2 << 20, 4 << 20, 8 << 20, 16 << 20, 32 << 20};
+        static char step[64];
+        for (unsigned i = 0; ok && i < sizeof ladder / sizeof ladder[0]; i++) {
+            size_t n = ladder[i];
+            snprintf(step, sizeof step, "peer (cuMemcpyPeer %zu KiB)", n >> 10);
+            deep_begin(step);
+            memset(back, 0, n);
+            ok = deep_call("cuCtxSetCurrent", d_ctx_set(c1)) && deep_call("HtoD (clear)", d_htod(a1, back, n)) &&
+                 deep_call("sync", d_ctx_sync());
+            double l0 = now_us();
+            ok = ok && deep_call("cuMemcpyPeer", d_copy_peer(a1, c1, a0, c0, n)) && deep_call("sync", d_ctx_sync());
+            double l1 = now_us();
+            ok = ok && deep_call("DtoH", d_dtoh(back, a1, n)) && deep_same(back, h, n / 4);
+            if (ok)
+                printf("  peer       %zu KiB with cuMemcpyPeer  %5.0f MB/s  ok\n", n >> 10, mbps(n, l1 - l0));
+        }
     }
     for (int direct = 0; ok && direct <= can_peer; direct++) {
         if (direct)
@@ -1108,6 +1140,8 @@ static int deep_peer(CUdevice d0, CUdevice d1, int can_peer)
     deep_begin("peer (teardown)");
     if (s1 || a1)
         d_ctx_set(c1);
+    if (e1)
+        d_event_destroy(e1);
     if (s1)
         d_stream_destroy(s1);
     if (a1)
