@@ -91,7 +91,9 @@
 #include "gpu/mem_mgr/vaspace_api.h"
 #include "mem_mgr/gpu_vaspace.h"   /* OBJGVASPACE: the ranges a failed map reports */
 #include "class/cl0040.h"      /* NV01_MEMORY_LOCAL_USER */
+#include "class/cl003e.h"      /* NV01_MEMORY_SYSTEM */
 #include "class/cl0071.h"      /* NV01_MEMORY_SYSTEM_OS_DESCRIPTOR */
+#include "os-interface.h"      /* os_memcpy_from_user / os_memcpy_to_user */
 #include "class/cl50a0.h"      /* NV50_MEMORY_VIRTUAL */
 #include "mem_mgr/mem.h"
 #include "rmapi/rs_utils.h"
@@ -619,6 +621,92 @@ static void _eclipse_rm_unmap_unrecorded(
 }
 
 /*
+ * System memory a client asks for write-combined (or write-through, or
+ * write-protected) is served cached instead.
+ *
+ * On Linux such pages are write-combined for the CPU twice over: in the
+ * client's mapping and in the kernel's own (nv_alloc_system_pages changes
+ * the direct map to match). Since the CPU then never caches them, the RM
+ * lets the GPU skip snooping CPU caches for them: their GPU mappings get the
+ * non-coherent system aperture (memdescGetCpuCacheAttrib != CACHED), on the
+ * client's side and, for what GSP maps itself (a channel's GPFIFO, USERD,
+ * pushbuffers), on GSP's, which is told the coherency in the ALLOC_MEMORY
+ * RPC.
+ *
+ * Eclipse maps every RM system allocation write-back for the CPU except an
+ * uncached one (MmapContext::cpu_caching, osAllocPagesInternal), so the two
+ * disagreed: the CPU wrote and read through its cache while the GPU read and
+ * wrote memory behind it. A GPU semaphore release could sit unseen behind a
+ * stale cache line that libcuda keeps spinning on, and the GPU could read a
+ * stale GPFIFO entry or pushbuffer word, until some unrelated activity
+ * evicted the line: cuMemcpyPeer's staged copies stalled for seconds or for
+ * ever, and finished at once when another program kept the CPU busy.
+ *
+ * Asking for cached memory makes everything agree: the RM, GSP and the
+ * client mapping all see write-back memory, and the GPU maps it with the
+ * coherent aperture, so every access it makes is snooped. Uncached requests
+ * are left alone: the kernel's mapping of them is uncached as well
+ * (drivers_dma_mark_uncached), so no cache can be stale. Video memory keeps
+ * whatever it asked for, as the coherency there is only the BAR mapping's.
+ */
+static NvU32 s_eclipse_wc_sysmem_served_cached;
+
+/* bSysmem: the class is system memory whatever _LOCATION says. */
+static NvBool _eclipse_rm_sysmem_coherency_to_cached(NvU32 *pAttr, NvBool bSysmem)
+{
+    NvU32 attr = *pAttr;
+
+    if (!bSysmem && !FLD_TEST_DRF(OS32, _ATTR, _LOCATION, _PCI, attr))
+        return NV_FALSE;
+    if (FLD_TEST_DRF(OS32, _ATTR, _COHERENCY, _UNCACHED, attr) ||
+        FLD_TEST_DRF(OS32, _ATTR, _COHERENCY, _CACHED, attr) ||
+        FLD_TEST_DRF(OS32, _ATTR, _COHERENCY, _WRITE_BACK, attr))
+        return NV_FALSE;
+
+    *pAttr = FLD_SET_DRF(OS32, _ATTR, _COHERENCY, _CACHED, attr);
+
+    s_eclipse_wc_sysmem_served_cached++;
+    if (s_eclipse_wc_sysmem_served_cached == 1 ||
+        (s_eclipse_wc_sysmem_served_cached % 256) == 0)
+    {
+        NV_PRINTF(LEVEL_ERROR,
+                  "[eclipse] system memory asked with coherency %u served cached "
+                  "(GPU snoops it, as the CPU caches it): %u so far\n",
+                  DRF_VAL(OS32, _ATTR, _COHERENCY, attr),
+                  s_eclipse_wc_sysmem_served_cached);
+    }
+    return NV_TRUE;
+}
+
+/*
+ * RM_ALLOC of a memory class: the attributes are in the client's
+ * NV_MEMORY_ALLOCATION_PARAMS, which the RM copies in itself. The changed
+ * attributes are written back to the client's copy before the call, where
+ * the RM reads them from (and where it writes the attributes it allocated
+ * anyway, attr being IN/OUT).
+ */
+static void _eclipse_rm_alloc_sysmem_cached(NvU32 hClass, NvP64 pAllocParms,
+                                            NvU32 paramsSize,
+                                            API_SECURITY_INFO secInfo)
+{
+    NV_MEMORY_ALLOCATION_PARAMS params;
+    void *pUser = NvP64_VALUE(pAllocParms);
+
+    if (hClass != NV01_MEMORY_SYSTEM && hClass != NV01_MEMORY_LOCAL_USER)
+        return;
+    if (secInfo.paramLocation != PARAM_LOCATION_USER || pUser == NULL)
+        return;
+    if (paramsSize != 0 && paramsSize != sizeof(params))
+        return;
+    if (os_memcpy_from_user(&params, pUser, sizeof(params)) != NV_OK)
+        return;
+    if (!_eclipse_rm_sysmem_coherency_to_cached(&params.attr,
+                                                hClass == NV01_MEMORY_SYSTEM))
+        return;
+    (void) os_memcpy_to_user(pUser, &params, sizeof(params));
+}
+
+/*
  * OS descriptors.
  *
  * libcuda hands the GPU memory it allocated itself (an anonymous mmap) as an
@@ -962,6 +1050,14 @@ static NV_STATUS _eclipse_rm_frontend_dispatch(
             }
 
             if (!bAccessApi)
+                _eclipse_rm_alloc_sysmem_cached(pApi->hClass, pApi->pAllocParms,
+                                                pApi->paramsSize, secInfo);
+            else
+                _eclipse_rm_alloc_sysmem_cached(pApiAccess->hClass,
+                                                pApiAccess->pAllocParms,
+                                                pApiAccess->paramsSize, secInfo);
+
+            if (!bAccessApi)
             {
                 Nv04AllocWithSecInfo(pApi, secInfo);
             }
@@ -1159,6 +1255,13 @@ static NV_STATUS _eclipse_rm_frontend_dispatch(
             /* escape.c: OS descriptor goes through RmCreateOsDescriptor;
              * every other heap function is Nv04VidHeapControlWithSecInfo
              * (cuMemAlloc's ALLOC_SIZE among them). */
+            if (pApi->function == NVOS32_FUNCTION_ALLOC_SIZE)
+                (void) _eclipse_rm_sysmem_coherency_to_cached(
+                           &pApi->data.AllocSize.attr, NV_FALSE);
+            else if (pApi->function == NVOS32_FUNCTION_ALLOC_SIZE_RANGE)
+                (void) _eclipse_rm_sysmem_coherency_to_cached(
+                           &pApi->data.AllocSizeRange.attr, NV_FALSE);
+
             if (pApi->function == NVOS32_FUNCTION_ALLOC_OS_DESCRIPTOR)
                 _eclipse_rm_create_os_descriptor(pApi, secInfo);
             else
