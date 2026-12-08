@@ -99,6 +99,17 @@ impl GuestTlb {
         });
     }
 
+    /// Make every CPU that is in this guest now leave it (an IPI each): how
+    /// a vCPU that was given an interrupt is made to look at it.
+    pub fn kick_running(&self) {
+        let mut bits = self.running.load(Ordering::SeqCst);
+        while bits != 0 {
+            let cpu = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let _ = crate::interrupt::send_ipi(cpu, IpiReason::GuestKick.into());
+        }
+    }
+
     /// [`invalidate`](Self::invalidate) with the IPI supplied, for the tests.
     pub(crate) fn invalidate_with(&self, mut kick: impl FnMut(usize)) {
         let gen = self.gen.fetch_add(1, Ordering::SeqCst) + 1;

@@ -295,6 +295,12 @@ pub struct Vcpu {
     pending_irq: Option<u8>,
     /// User space wants [`Exit::InterruptWindow`] when the guest can take one.
     want_window: bool,
+    /// Set by whoever gave this vCPU something to do (an interrupt for its
+    /// in-kernel APIC): checked after the CPU has said it is entering the
+    /// guest ([`GuestTlb::enter`]), so either the entry sees it, or the
+    /// sender sees the CPU as running and kicks it out with an IPI
+    /// ([`GuestTlb::kick_running`]).
+    kick: Option<alloc::sync::Arc<core::sync::atomic::AtomicBool>>,
 }
 
 enum Hw {
@@ -339,6 +345,7 @@ impl Vcpu {
             pending_in: None,
             pending_irq: None,
             want_window: false,
+            kick: None,
         };
         vcpu.msrs
             .insert(MSR_APIC_BASE, 0xfee0_0000 | (1 << 11) | (1 << 8));
@@ -537,6 +544,12 @@ impl Vcpu {
                 }
                 let cpu = crate::cpu::cpu_id() as usize;
                 let flush = tlb.enter(cpu, root);
+                if let Some(k) = &self.kick {
+                    if k.load(core::sync::atomic::Ordering::SeqCst) {
+                        tlb.exit(cpu);
+                        return Raw::Done(Exit::Interrupt);
+                    }
+                }
                 let fpu = phys_to_virt(self.fpu.paddr()) as *mut u8;
                 let host_xcr0 = unsafe { fpu_enter(fpu, self.xcr0) };
                 let r = match &mut self.hw {
@@ -623,6 +636,33 @@ impl Vcpu {
             return false;
         }
         self.pending_irq = Some(vector);
+        true
+    }
+
+    /// The flag that stops an entry: see the field `kick`.
+    pub fn set_kick(&mut self, flag: alloc::sync::Arc<core::sync::atomic::AtomicBool>) {
+        self.kick = Some(flag);
+    }
+
+    /// Inject an NMI on the next entry: `false` when another event is
+    /// already waiting to go in (try again after it). NMI blocking until
+    /// the guest's IRET is not tracked.
+    pub fn inject_nmi(&mut self) -> bool {
+        let pending = match &self.hw {
+            Hw::Svm(s) => s.event_pending(),
+            Hw::Vmx(v) => v.event_pending(),
+        };
+        let blocked = match &self.hw {
+            Hw::Svm(_) => false,
+            Hw::Vmx(v) => v.nmi_blocked(),
+        };
+        if pending || blocked || self.interrupt_shadow() & 2 != 0 {
+            return false;
+        }
+        match &mut self.hw {
+            Hw::Svm(s) => s.inject_nmi(),
+            Hw::Vmx(v) => v.inject_nmi(),
+        }
         true
     }
 
@@ -1314,6 +1354,10 @@ mod svm {
 
         pub(super) fn inject_irq(&mut self, vector: u8) {
             self.w64(EVENTINJ, vector as u64 | (1 << 31));
+        }
+
+        pub(super) fn inject_nmi(&mut self) {
+            self.w64(EVENTINJ, 2 | (2 << 8) | (1 << 31));
         }
 
         /// V_IRQ with the VINTR intercept: the guest exits as soon as it

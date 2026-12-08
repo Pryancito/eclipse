@@ -1,0 +1,711 @@
+//! A guest's local APIC, as KVM keeps it in the kernel (`kernel-irqchip=
+//! split`: the local APICs here, the PIC and the IOAPIC in user space).
+//!
+//! Pure state and rules, no locks and no clock: the caller passes the time
+//! (nanoseconds of the host's monotonic clock) and acts on what a write
+//! asks for ([`Effect`]). The register page is kept as the hardware lays it
+//! out, which is also `struct kvm_lapic_state` (the first KiB), so
+//! `KVM_GET_LAPIC` / `KVM_SET_LAPIC` copy it.
+//!
+//! The timer counts at 1 GHz before the divider, as KVM's
+//! (`APIC_BUS_CYCLE_NS` = 1). xAPIC only: x2APIC and the TSC-deadline mode
+//! are not offered in CPUID.
+
+/// Register offsets (bytes).
+pub mod reg {
+    pub const ID: usize = 0x20;
+    pub const VERSION: usize = 0x30;
+    pub const TPR: usize = 0x80;
+    pub const APR: usize = 0x90;
+    pub const PPR: usize = 0xa0;
+    pub const EOI: usize = 0xb0;
+    pub const RRD: usize = 0xc0;
+    pub const LDR: usize = 0xd0;
+    pub const DFR: usize = 0xe0;
+    pub const SVR: usize = 0xf0;
+    pub const ISR: usize = 0x100;
+    pub const TMR: usize = 0x180;
+    pub const IRR: usize = 0x200;
+    pub const ESR: usize = 0x280;
+    pub const LVT_CMCI: usize = 0x2f0;
+    pub const ICR: usize = 0x300;
+    pub const ICR2: usize = 0x310;
+    pub const LVT_TIMER: usize = 0x320;
+    pub const LVT_THERMAL: usize = 0x330;
+    pub const LVT_PERF: usize = 0x340;
+    pub const LVT_LINT0: usize = 0x350;
+    pub const LVT_LINT1: usize = 0x360;
+    pub const LVT_ERROR: usize = 0x370;
+    pub const TMICT: usize = 0x380;
+    pub const TMCCT: usize = 0x390;
+    pub const TDCR: usize = 0x3e0;
+}
+
+/// The bytes of `struct kvm_lapic_state`.
+pub const STATE_SIZE: usize = 1024;
+
+/// `IA32_APIC_BASE` bits.
+pub const BASE_BSP: u64 = 1 << 8;
+pub const BASE_X2APIC: u64 = 1 << 10;
+pub const BASE_ENABLE: u64 = 1 << 11;
+/// The default base address.
+pub const DEFAULT_BASE: u64 = 0xfee0_0000;
+
+const LVT_MASKED: u32 = 1 << 16;
+const SVR_ENABLED: u32 = 1 << 8;
+/// Version 0x14 (integrated), 6 LVT entries (max LVT index 5), as KVM.
+const VERSION: u32 = 0x14 | (5 << 16);
+
+/// Delivery modes (ICR, MSI data and LVT bits 8-10).
+pub mod mode {
+    pub const FIXED: u8 = 0;
+    pub const LOWEST: u8 = 1;
+    pub const SMI: u8 = 2;
+    pub const NMI: u8 = 4;
+    pub const INIT: u8 = 5;
+    pub const SIPI: u8 = 6;
+    pub const EXTINT: u8 = 7;
+}
+
+/// `kvm_mp_state` values.
+pub mod mp {
+    pub const RUNNABLE: u32 = 0;
+    pub const UNINITIALIZED: u32 = 1;
+    pub const INIT_RECEIVED: u32 = 2;
+    pub const HALTED: u32 = 3;
+    pub const SIPI_RECEIVED: u32 = 4;
+}
+
+/// An interrupt message on the way to one or more local APICs: an IPI from
+/// an ICR write, or an MSI (from a device, or the IOAPIC in user space).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Message {
+    pub vector: u8,
+    pub mode: u8,
+    /// Logical (not physical) destination.
+    pub logical: bool,
+    /// Level-triggered (sets the TMR bit, and its EOI goes to the IOAPIC).
+    pub level: bool,
+    /// ICR bits 18-19: 0 the destination field, 1 self, 2 all, 3 all but
+    /// self.
+    pub shorthand: u8,
+    pub dest: u32,
+    /// INIT level de-assert (ICR level bit clear with trigger level): an
+    /// old synchronisation message that does nothing now.
+    pub deassert: bool,
+}
+
+impl Message {
+    /// An MSI: address and data as the device wrote them.
+    pub fn msi(address: u64, data: u32) -> Self {
+        Message {
+            vector: data as u8,
+            mode: ((data >> 8) & 7) as u8,
+            logical: address & (1 << 2) != 0,
+            level: data & (1 << 15) != 0,
+            shorthand: 0,
+            dest: ((address >> 12) & 0xff) as u32,
+            deassert: false,
+        }
+    }
+}
+
+/// What a register write asks the caller to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    None,
+    /// An EOI ended `vector` (`level`: its TMR bit was set).
+    Eoi {
+        vector: u8,
+        level: bool,
+    },
+    /// Send this IPI.
+    Ipi(Message),
+    /// The timer was programmed: re-arm it ([`Lapic::timer_deadline`]).
+    Timer,
+}
+
+/// One local APIC.
+#[derive(Clone)]
+pub struct Lapic {
+    regs: [u32; STATE_SIZE / 4],
+    /// `IA32_APIC_BASE`.
+    pub base: u64,
+    /// The timer: when it started counting and how long one round lasts
+    /// (ns); `None` when stopped.
+    timer: Option<(u64, u64)>,
+    /// Bumped whenever the timer is re-programmed, so a host timer set for
+    /// an older programming can tell it is stale.
+    pub timer_gen: u64,
+    pub mp_state: u32,
+    pub sipi_vector: u8,
+    /// An NMI to inject.
+    pub nmi: bool,
+    /// An INIT to act on (reset the vCPU to wait for a SIPI).
+    pub init: bool,
+}
+
+fn r(off: usize) -> usize {
+    off / 4
+}
+
+impl Lapic {
+    /// The state at power-on of the vCPU with APIC id `id` (0: the BSP).
+    pub fn new(id: u32) -> Self {
+        let mut l = Lapic {
+            regs: [0; STATE_SIZE / 4],
+            base: DEFAULT_BASE | BASE_ENABLE | if id == 0 { BASE_BSP } else { 0 },
+            timer: None,
+            timer_gen: 0,
+            mp_state: if id == 0 {
+                mp::RUNNABLE
+            } else {
+                mp::UNINITIALIZED
+            },
+            sipi_vector: 0,
+            nmi: false,
+            init: false,
+        };
+        l.reset(id);
+        l
+    }
+
+    /// The register reset (INIT or power-on); `IA32_APIC_BASE` stays.
+    pub fn reset(&mut self, id: u32) {
+        self.regs = [0; STATE_SIZE / 4];
+        self.regs[r(reg::ID)] = id << 24;
+        self.regs[r(reg::VERSION)] = VERSION;
+        self.regs[r(reg::DFR)] = 0xffff_ffff;
+        self.regs[r(reg::SVR)] = 0xff;
+        for off in [
+            reg::LVT_TIMER,
+            reg::LVT_THERMAL,
+            reg::LVT_PERF,
+            reg::LVT_LINT0,
+            reg::LVT_LINT1,
+            reg::LVT_ERROR,
+            reg::LVT_CMCI,
+        ] {
+            self.regs[r(off)] = LVT_MASKED;
+        }
+        // KVM's LINT0_REENABLED quirk: the BSP takes the PIC's interrupts
+        // through LINT0 (ExtINT) from reset, as a BIOS would set it.
+        if self.base & BASE_BSP != 0 {
+            self.regs[r(reg::LVT_LINT0)] = (mode::EXTINT as u32) << 8;
+        }
+        self.timer = None;
+        self.timer_gen += 1;
+    }
+
+    pub fn id(&self) -> u32 {
+        self.regs[r(reg::ID)] >> 24
+    }
+
+    /// Enabled in `IA32_APIC_BASE` (the "hardware" enable).
+    pub fn hw_enabled(&self) -> bool {
+        self.base & BASE_ENABLE != 0
+    }
+
+    /// Enabled in the SVR too (the "software" enable).
+    pub fn sw_enabled(&self) -> bool {
+        self.regs[r(reg::SVR)] & SVR_ENABLED != 0
+    }
+
+    /// Where the register page is in guest-physical memory.
+    pub fn mmio_base(&self) -> u64 {
+        self.base & 0xf_ffff_f000
+    }
+
+    fn bit(&self, base: usize, v: u8) -> bool {
+        self.regs[r(base) + (v as usize / 32) * 4] & (1 << (v % 32)) != 0
+    }
+
+    fn set_bit(&mut self, base: usize, v: u8, on: bool) {
+        let w = &mut self.regs[r(base) + (v as usize / 32) * 4];
+        if on {
+            *w |= 1 << (v % 32);
+        } else {
+            *w &= !(1 << (v % 32));
+        }
+    }
+
+    /// The highest vector set in a 256-bit register (IRR, ISR, TMR).
+    fn highest(&self, base: usize) -> Option<u8> {
+        (0..8).rev().find_map(|i| {
+            let w = self.regs[r(base) + i * 4];
+            (w != 0).then(|| (i * 32 + 31 - w.leading_zeros() as usize) as u8)
+        })
+    }
+
+    fn update_ppr(&mut self) {
+        let tpr = self.regs[r(reg::TPR)] & 0xff;
+        let isrv = self.highest(reg::ISR).map_or(0, |v| v as u32);
+        let ppr = if (tpr & 0xf0) >= (isrv & 0xf0) {
+            tpr
+        } else {
+            isrv & 0xf0
+        };
+        self.regs[r(reg::PPR)] = ppr;
+    }
+
+    /// Accept a fixed interrupt: `false` when this APIC is disabled (it is
+    /// dropped, as the hardware drops it). Vectors 0-15 are illegal and
+    /// only set the error status.
+    pub fn set_irq(&mut self, vector: u8, level: bool) -> bool {
+        if !self.hw_enabled() {
+            return false;
+        }
+        if vector < 16 {
+            self.regs[r(reg::ESR)] |= 1 << 6; // received illegal vector
+            return false;
+        }
+        self.set_bit(reg::IRR, vector, true);
+        self.set_bit(reg::TMR, vector, level);
+        true
+    }
+
+    /// The vector to inject next, if one may interrupt what is in service
+    /// now (its priority class above the PPR's).
+    pub fn deliverable(&self) -> Option<u8> {
+        if !self.hw_enabled() {
+            return None;
+        }
+        let v = self.highest(reg::IRR)?;
+        ((v as u32 & 0xf0) > (self.regs[r(reg::PPR)] & 0xf0)).then_some(v)
+    }
+
+    /// The guest is taking `vector`: from requested to in service.
+    pub fn ack(&mut self, vector: u8) {
+        self.set_bit(reg::IRR, vector, false);
+        self.set_bit(reg::ISR, vector, true);
+        self.update_ppr();
+    }
+
+    /// Whether the PIC's interrupt (ExtINT through LINT0) gets in, as
+    /// KVM's `kvm_apic_accept_pic_intr`.
+    pub fn accepts_pic(&self) -> bool {
+        let lint0 = self.regs[r(reg::LVT_LINT0)];
+        !self.hw_enabled() || (lint0 & LVT_MASKED == 0 && ((lint0 >> 8) & 7) as u8 == mode::EXTINT)
+    }
+
+    /// Whether a message for `dest` reaches this APIC (the destination
+    /// field only; the shorthand is the sender's business).
+    pub fn matches(&self, dest: u32, logical: bool) -> bool {
+        if !self.hw_enabled() {
+            return false;
+        }
+        if !logical {
+            return dest == 0xff || dest == self.id();
+        }
+        let ldr = self.regs[r(reg::LDR)] >> 24;
+        if dest == 0xff {
+            return true;
+        }
+        match self.regs[r(reg::DFR)] >> 28 {
+            // Flat: one bit per APIC.
+            0xf => ldr & dest != 0,
+            // Cluster: high nibble is the cluster, low the APICs in it.
+            0x0 => (ldr >> 4) == (dest >> 4) && (ldr & dest & 0xf) != 0,
+            _ => false,
+        }
+    }
+
+    /// The timer's divider: TDCR bits 0, 1 and 3.
+    fn divide(&self) -> u64 {
+        let d = self.regs[r(reg::TDCR)];
+        let v = (d & 3) | ((d & 8) >> 1);
+        1 << ((v + 1) & 7)
+    }
+
+    fn timer_mode(&self) -> u32 {
+        (self.regs[r(reg::LVT_TIMER)] >> 17) & 3
+    }
+
+    /// When the timer next fires (host ns), if it is counting.
+    pub fn timer_deadline(&self, now: u64) -> Option<u64> {
+        let (start, period) = self.timer?;
+        if self.timer_mode() == 1 && now >= start {
+            // Periodic: the end of the round in progress.
+            let rounds = (now - start) / period + 1;
+            Some(start + rounds * period)
+        } else {
+            Some(start + period)
+        }
+    }
+
+    /// The host timer for generation `gen` ran at `now`: raise the timer
+    /// interrupt if it is due. Returns whether an interrupt was raised.
+    pub fn timer_fire(&mut self, gen: u64, now: u64) -> bool {
+        if gen != self.timer_gen {
+            return false;
+        }
+        let Some((start, period)) = self.timer else {
+            return false;
+        };
+        if now < start + period {
+            return false;
+        }
+        if self.timer_mode() == 1 {
+            // Next round from the deadline, not from now, so the period does
+            // not drift; rounds missed while the host was busy are dropped.
+            let rounds = (now - start) / period;
+            self.timer = Some((start + rounds * period, period));
+        } else {
+            self.timer = None;
+        }
+        let lvt = self.regs[r(reg::LVT_TIMER)];
+        if lvt & LVT_MASKED != 0 {
+            return false;
+        }
+        self.set_irq(lvt as u8, false)
+    }
+
+    fn start_timer(&mut self, now: u64) {
+        self.timer_gen += 1;
+        let count = self.regs[r(reg::TMICT)] as u64;
+        self.timer = if count == 0 || self.timer_mode() == 2 {
+            None
+        } else {
+            // At least 1 us, as KVM's lower bound against a guest that
+            // programs a period it cannot be given.
+            Some((now, (count * self.divide()).max(1000)))
+        };
+    }
+
+    /// TMCCT: what is left of the round in progress, in timer ticks.
+    fn current_count(&self, now: u64) -> u32 {
+        let Some((start, period)) = self.timer else {
+            return 0;
+        };
+        let elapsed = now.saturating_sub(start);
+        let left = if self.timer_mode() == 1 {
+            period - elapsed % period
+        } else if elapsed >= period {
+            return 0;
+        } else {
+            period - elapsed
+        };
+        (left / self.divide()).min(u32::MAX as u64) as u32
+    }
+
+    /// A guest read of the register at `off` (4-byte aligned, below 4 KiB).
+    pub fn read(&self, off: usize, now: u64) -> u32 {
+        if off >= STATE_SIZE {
+            return 0;
+        }
+        match off & !0xf {
+            reg::TMCCT => self.current_count(now),
+            reg::EOI => 0,
+            o => self.regs[r(o)],
+        }
+    }
+
+    /// A guest write of `val` to the register at `off`.
+    pub fn write(&mut self, off: usize, val: u32, now: u64) -> Effect {
+        let off = off & !0xf;
+        let lvt_mask = if self.sw_enabled() { 0 } else { LVT_MASKED };
+        match off {
+            reg::ID => self.regs[r(off)] = val & 0xff00_0000,
+            reg::TPR => {
+                self.regs[r(off)] = val & 0xff;
+                self.update_ppr();
+            }
+            reg::EOI => {
+                if let Some(v) = self.highest(reg::ISR) {
+                    self.set_bit(reg::ISR, v, false);
+                    let level = self.bit(reg::TMR, v);
+                    self.update_ppr();
+                    return Effect::Eoi { vector: v, level };
+                }
+            }
+            reg::LDR => self.regs[r(off)] = val & 0xff00_0000,
+            reg::DFR => self.regs[r(off)] = val | 0x0fff_ffff,
+            reg::SVR => {
+                self.regs[r(off)] = val & 0x13ff;
+                if val & SVR_ENABLED == 0 {
+                    // Software-disabled: every LVT entry masks.
+                    for o in [
+                        reg::LVT_TIMER,
+                        reg::LVT_THERMAL,
+                        reg::LVT_PERF,
+                        reg::LVT_LINT0,
+                        reg::LVT_LINT1,
+                        reg::LVT_ERROR,
+                        reg::LVT_CMCI,
+                    ] {
+                        self.regs[r(o)] |= LVT_MASKED;
+                    }
+                }
+            }
+            reg::ESR => self.regs[r(off)] = 0,
+            reg::ICR => {
+                self.regs[r(off)] = val & !(1 << 12); // delivery status: idle
+                let dest = self.regs[r(reg::ICR2)] >> 24;
+                let mode = ((val >> 8) & 7) as u8;
+                let level_trig = val & (1 << 15) != 0;
+                return Effect::Ipi(Message {
+                    vector: val as u8,
+                    mode,
+                    logical: val & (1 << 11) != 0,
+                    level: false,
+                    shorthand: ((val >> 18) & 3) as u8,
+                    dest,
+                    deassert: mode == mode::INIT && level_trig && val & (1 << 14) == 0,
+                });
+            }
+            reg::ICR2 => self.regs[r(off)] = val & 0xff00_0000,
+            reg::LVT_TIMER => {
+                let old_mode = self.timer_mode();
+                self.regs[r(off)] = (val & 0x700ff) | lvt_mask;
+                if self.timer_mode() != old_mode {
+                    self.timer = None;
+                    self.timer_gen += 1;
+                }
+                return Effect::Timer;
+            }
+            reg::LVT_THERMAL | reg::LVT_PERF | reg::LVT_CMCI => {
+                self.regs[r(off)] = (val & 0x107ff) | lvt_mask
+            }
+            reg::LVT_LINT0 | reg::LVT_LINT1 => self.regs[r(off)] = (val & 0x1a7ff) | lvt_mask,
+            reg::LVT_ERROR => self.regs[r(off)] = (val & 0x100ff) | lvt_mask,
+            reg::TMICT => {
+                self.regs[r(off)] = val;
+                self.start_timer(now);
+                return Effect::Timer;
+            }
+            reg::TDCR => {
+                self.regs[r(off)] = val & 0xb;
+                return Effect::Timer;
+            }
+            // Read-only, or reserved.
+            _ => {}
+        }
+        Effect::None
+    }
+
+    /// `KVM_GET_LAPIC`: the register page, TMCCT as of `now`.
+    pub fn state(&self, now: u64) -> [u8; STATE_SIZE] {
+        let mut out = [0u8; STATE_SIZE];
+        for (i, w) in self.regs.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        out[reg::TMCCT..reg::TMCCT + 4].copy_from_slice(&self.current_count(now).to_le_bytes());
+        out
+    }
+
+    /// `KVM_SET_LAPIC`: take the register page, restart the timer from
+    /// TMICT (as KVM does).
+    pub fn set_state(&mut self, s: &[u8; STATE_SIZE], now: u64) {
+        for (i, w) in self.regs.iter_mut().enumerate() {
+            *w = u32::from_le_bytes([s[i * 4], s[i * 4 + 1], s[i * 4 + 2], s[i * 4 + 3]]);
+        }
+        self.regs[r(reg::VERSION)] = VERSION;
+        self.regs[r(reg::TMCCT)] = 0;
+        self.update_ppr();
+        self.start_timer(now);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::convert::TryInto;
+
+    fn enabled(id: u32) -> Lapic {
+        let mut l = Lapic::new(id);
+        l.write(reg::SVR, 0x1ff, 0);
+        l
+    }
+
+    #[test]
+    fn reset_values() {
+        let l = Lapic::new(0);
+        assert_eq!(l.read(reg::ID, 0), 0);
+        assert_eq!(l.read(reg::VERSION, 0) & 0xff, 0x14);
+        assert_eq!(l.read(reg::DFR, 0), 0xffff_ffff);
+        assert_eq!(l.read(reg::SVR, 0), 0xff);
+        assert_eq!(l.read(reg::LVT_TIMER, 0), LVT_MASKED);
+        // The BSP's LINT0 is ExtINT, unmasked; an AP's is masked.
+        assert!(l.accepts_pic());
+        assert!(!Lapic::new(1).accepts_pic());
+        assert_eq!(Lapic::new(1).read(reg::ID, 0), 1 << 24);
+        assert_eq!(Lapic::new(1).mp_state, mp::UNINITIALIZED);
+        assert_eq!(l.mp_state, mp::RUNNABLE);
+    }
+
+    #[test]
+    fn priority_and_eoi() {
+        let mut l = enabled(0);
+        assert!(l.set_irq(0x31, false));
+        assert!(l.set_irq(0x52, true));
+        assert_eq!(l.deliverable(), Some(0x52));
+        l.ack(0x52);
+        assert_eq!(l.read(reg::PPR, 0), 0x50);
+        // 0x31 is a lower class than the one in service: it waits.
+        assert_eq!(l.deliverable(), None);
+        assert_eq!(
+            l.write(reg::EOI, 0, 0),
+            Effect::Eoi {
+                vector: 0x52,
+                level: true
+            }
+        );
+        assert_eq!(l.deliverable(), Some(0x31));
+        // TPR holds back classes at or below it.
+        l.write(reg::TPR, 0x30, 0);
+        assert_eq!(l.deliverable(), None);
+        l.write(reg::TPR, 0x20, 0);
+        assert_eq!(l.deliverable(), Some(0x31));
+        l.ack(0x31);
+        assert_eq!(
+            l.write(reg::EOI, 0, 0),
+            Effect::Eoi {
+                vector: 0x31,
+                level: false
+            }
+        );
+        // An EOI with nothing in service does nothing.
+        assert_eq!(l.write(reg::EOI, 0, 0), Effect::None);
+    }
+
+    #[test]
+    fn illegal_vector_and_disabled() {
+        let mut l = enabled(0);
+        assert!(!l.set_irq(3, false));
+        assert_ne!(l.read(reg::ESR, 0), 0);
+        l.base &= !BASE_ENABLE;
+        assert!(!l.set_irq(0x40, false));
+        assert_eq!(l.deliverable(), None);
+        // A hardware-disabled APIC lets the PIC straight in.
+        assert!(l.accepts_pic());
+    }
+
+    #[test]
+    fn destinations() {
+        let mut l = enabled(3);
+        assert!(l.matches(3, false));
+        assert!(l.matches(0xff, false));
+        assert!(!l.matches(2, false));
+        // Flat logical.
+        l.write(reg::LDR, 0x0400_0000, 0);
+        assert!(l.matches(0x04, true));
+        assert!(l.matches(0x06, true));
+        assert!(!l.matches(0x01, true));
+        // Cluster logical.
+        l.write(reg::DFR, 0x0fff_ffff, 0);
+        l.write(reg::LDR, 0x2100_0000, 0);
+        assert!(l.matches(0x23, true));
+        assert!(!l.matches(0x13, true));
+    }
+
+    #[test]
+    fn msi_decode() {
+        let m = Message::msi(0xfee0_3008, 0x8031);
+        assert_eq!(m.dest, 3);
+        assert!(!m.logical);
+        assert!(m.level);
+        assert_eq!(m.vector, 0x31);
+        assert_eq!(m.mode, mode::FIXED);
+        let m = Message::msi(0xfee0_1004, 0x0400);
+        assert!(m.logical);
+        assert_eq!(m.mode, mode::NMI);
+    }
+
+    #[test]
+    fn icr_sends() {
+        let mut l = enabled(0);
+        l.write(reg::ICR2, 0x0200_0000, 0);
+        match l.write(reg::ICR, 0x0000_4630, 0) {
+            Effect::Ipi(m) => {
+                assert_eq!(m.dest, 2);
+                assert_eq!(m.mode, mode::SIPI);
+                assert_eq!(m.vector, 0x30);
+                assert_eq!(m.shorthand, 0);
+            }
+            e => panic!("{:?}", e),
+        }
+        // INIT level de-assert.
+        match l.write(reg::ICR, 0x0000_8500, 0) {
+            Effect::Ipi(m) => assert!(m.deassert),
+            e => panic!("{:?}", e),
+        }
+        // All but self.
+        match l.write(reg::ICR, 0x000c_0040, 0) {
+            Effect::Ipi(m) => assert_eq!(m.shorthand, 3),
+            e => panic!("{:?}", e),
+        }
+        assert_eq!(l.read(reg::ICR, 0) & (1 << 12), 0);
+    }
+
+    #[test]
+    fn one_shot_timer() {
+        let mut l = enabled(0);
+        l.write(reg::TDCR, 0xb, 0); // divide by 1
+        l.write(reg::LVT_TIMER, 0xec, 0);
+        assert_eq!(l.write(reg::TMICT, 10_000, 100), Effect::Timer);
+        assert_eq!(l.timer_deadline(100), Some(10_100));
+        assert_eq!(l.read(reg::TMCCT, 5_100), 5_000);
+        let gen = l.timer_gen;
+        assert!(!l.timer_fire(gen, 9_000));
+        assert!(!l.timer_fire(gen - 1, 20_000));
+        assert!(l.timer_fire(gen, 10_100));
+        assert_eq!(l.deliverable(), Some(0xec));
+        assert_eq!(l.timer_deadline(20_000), None);
+        assert_eq!(l.read(reg::TMCCT, 20_000), 0);
+    }
+
+    #[test]
+    fn periodic_timer_and_divider() {
+        let mut l = enabled(0);
+        l.write(reg::TDCR, 0x3, 0); // divide by 16
+        l.write(reg::LVT_TIMER, (1 << 17) | 0xef, 0);
+        l.write(reg::TMICT, 1000, 0); // 16 us
+        assert_eq!(l.timer_deadline(0), Some(16_000));
+        assert_eq!(l.read(reg::TMCCT, 8_000), 500);
+        let gen = l.timer_gen;
+        assert!(l.timer_fire(gen, 16_500));
+        assert_eq!(l.timer_deadline(16_500), Some(32_000));
+        assert_eq!(l.read(reg::TMCCT, 24_000), 500);
+        // A masked timer still counts but raises nothing.
+        l.write(reg::LVT_TIMER, (1 << 17) | LVT_MASKED | 0xef, 0);
+        l.ack(0xef);
+        l.write(reg::EOI, 0, 0);
+        assert!(!l.timer_fire(gen, 32_000));
+        assert_eq!(l.deliverable(), None);
+        // Writing 0 to TMICT stops it.
+        l.write(reg::TMICT, 0, 40_000);
+        assert_eq!(l.timer_deadline(40_000), None);
+    }
+
+    #[test]
+    fn software_disable_masks_lvts() {
+        let mut l = enabled(0);
+        l.write(reg::LVT_TIMER, 0x40, 0);
+        assert_eq!(l.read(reg::LVT_TIMER, 0) & LVT_MASKED, 0);
+        l.write(reg::SVR, 0xff, 0);
+        assert_ne!(l.read(reg::LVT_TIMER, 0) & LVT_MASKED, 0);
+        // And they cannot be unmasked while it is.
+        l.write(reg::LVT_TIMER, 0x40, 0);
+        assert_ne!(l.read(reg::LVT_TIMER, 0) & LVT_MASKED, 0);
+    }
+
+    #[test]
+    fn state_round_trip() {
+        let mut l = enabled(2);
+        l.write(reg::TPR, 0x20, 0);
+        l.set_irq(0x41, false);
+        l.write(reg::LVT_TIMER, 0x30, 0);
+        l.write(reg::TMICT, 5000, 0);
+        let s = l.state(1000);
+        assert_eq!(
+            u32::from_le_bytes(s[0x390..0x394].try_into().unwrap()),
+            4500
+        );
+        let mut m = Lapic::new(2);
+        m.set_state(&s, 1000);
+        assert_eq!(m.read(reg::TPR, 0), 0x20);
+        assert_eq!(m.deliverable(), Some(0x41));
+        assert_eq!(m.id(), 2);
+        assert_eq!(m.timer_deadline(1000), Some(5000 * 2 + 1000));
+    }
+}
