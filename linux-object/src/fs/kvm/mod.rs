@@ -21,6 +21,7 @@
 //!
 //! x86_64 only for now, the first `/dev/kvm` port; AMD and Intel.
 
+use super::x86_irqchip::{Ioapic, Pic, Pit};
 use super::x86_lapic::{self as lapic, Effect, Lapic, Message};
 use super::*;
 use crate::sync::{Event, EventBus};
@@ -93,6 +94,13 @@ pub mod ioc {
     pub const TPR_ACCESS_REPORTING: u32 = 0xc028_ae92;
     pub const SET_VAPIC_ADDR: u32 = 0x4008_ae93;
     pub const SET_CLOCK: u32 = 0x4030_ae7b;
+    pub const CREATE_IRQCHIP: u32 = 0xae60;
+    pub const GET_IRQCHIP: u32 = 0xc208_ae62;
+    pub const SET_IRQCHIP: u32 = 0x8208_ae63;
+    pub const CREATE_PIT2: u32 = 0x4040_ae77;
+    pub const GET_PIT2: u32 = 0x8070_ae9f;
+    pub const SET_PIT2: u32 = 0x4070_aea0;
+    pub const REINJECT_CONTROL: u32 = 0xae71;
 }
 
 /// `KVM_API_VERSION`.
@@ -110,15 +118,15 @@ pub const MAX_SLOTS: u32 = 509;
 
 /// `KVM_CAP_*` this kernel answers yes to (and with what).
 ///
-/// `IRQCHIP` is answered for the split irqchip only (`KVM_ENABLE_CAP
-/// (KVM_CAP_SPLIT_IRQCHIP)`, QEMU's `kernel-irqchip=split`): the local
-/// APICs here ([`lapic`]), the PIC and the IOAPIC in user space. A full
-/// in-kernel irqchip (`KVM_CREATE_IRQCHIP`) is not there yet; QEMU's
-/// `kernel-irqchip=off` is refused by QEMU itself ("KVM does not support
-/// userspace APIC").
+/// Both in-kernel irqchips are there: the full one (`KVM_CREATE_IRQCHIP`,
+/// QEMU's default `kernel-irqchip=on`: local APICs ([`lapic`]), PICs,
+/// IOAPIC and PIT here, [`super::x86_irqchip`]) and the split one
+/// (`KVM_ENABLE_CAP(KVM_CAP_SPLIT_IRQCHIP)`, `kernel-irqchip=split`: only
+/// the local APICs here). QEMU's `kernel-irqchip=off` is refused by QEMU
+/// itself ("KVM does not support userspace APIC").
 fn check_extension(cap: usize) -> usize {
     match cap {
-        0 => 1,                   // IRQCHIP (split only, see below)
+        0 => 1,                   // IRQCHIP
         3 => 1,                   // USER_MEMORY
         4 => 1,                   // SET_TSS_ADDR
         7 => 1,                   // EXT_CPUID
@@ -128,6 +136,9 @@ fn check_extension(cap: usize) -> usize {
         21 => 1,                  // DESTROY_MEMORY_REGION_WORKS
         25 => MAX_ROUTES,         // IRQ_ROUTING (how many GSIs)
         32 => 1,                  // IRQFD
+        33 => 1,                  // PIT2
+        35 => 1,                  // PIT_STATE2
+        24 => 1,                  // REINJECT_CONTROL
         30 => 1,                  // JOIN_MEMORY_REGIONS_WORKS
         31 => MCE_BANKS as usize, // MCE
         36 => 1,                  // IOEVENTFD
@@ -148,6 +159,9 @@ fn check_extension(cap: usize) -> usize {
         _ => 0,
     }
 }
+
+/// The bytes of `struct kvm_irqchip`.
+const IRQCHIP_SIZE: usize = 520;
 
 /// GSIs a routing table may name (`KVM_MAX_IRQ_ROUTES`).
 const MAX_ROUTES: usize = 4096;
@@ -451,19 +465,72 @@ pub struct VmFd {
     clock_offset: Mutex<i64>,
     /// `KVM_CAP_SPLIT_IRQCHIP` is on: the local APICs are the kernel's.
     split: AtomicBool,
+    /// `KVM_CREATE_IRQCHIP`: the PICs and the IOAPIC (and the local APICs)
+    /// are the kernel's.
+    chips: Mutex<Option<Chips>>,
+    /// `chips` is there (read without its lock).
+    full: AtomicBool,
+    /// `KVM_CREATE_PIT2`: the PIT, and the host timer of its channel 0.
+    pit: Mutex<Option<Pit>>,
+    pit_timer: Mutex<Option<kernel_hal::deadline::TimerId>>,
     /// The IOAPIC's pins in user space: GSIs below this whose EOI user space
     /// must hear of (`KVM_EXIT_IOAPIC_EOI`).
     ioapic_pins: AtomicU32,
     /// Every vCPU, for interrupt delivery.
     vcpu_fds: Mutex<Vec<Weak<VcpuFd>>>,
-    /// `KVM_SET_GSI_ROUTING`: the MSIs each GSI sends (address, data).
-    routes: Mutex<BTreeMap<u32, Vec<(u64, u32)>>>,
+    /// `KVM_SET_GSI_ROUTING`: where each GSI goes.
+    routes: Mutex<BTreeMap<u32, Vec<Route>>>,
     /// `KVM_IRQFD`s: eventfd, GSI, and the hook on the eventfd.
     irqfds: Mutex<Vec<(Arc<crate::fs::eventfd::EventFd>, u32, u64)>>,
     me: Weak<VmFd>,
 }
 
 impl_kobject!(VmFd);
+
+impl Drop for VmFd {
+    fn drop(&mut self) {
+        if let Some(id) = self.pit_timer.get_mut().take() {
+            kernel_hal::timer::timer_cancel(id);
+        }
+    }
+}
+
+/// The full irqchip's PICs and IOAPIC.
+struct Chips {
+    pic: Pic,
+    ioapic: Ioapic,
+}
+
+/// One destination of a GSI (`struct kvm_irq_routing_entry`).
+#[derive(Clone, Copy)]
+enum Route {
+    /// `KVM_IRQ_ROUTING_MSI`: address, data.
+    Msi(u64, u32),
+    /// `KVM_IRQ_ROUTING_IRQCHIP` to a PIC pin (0-15).
+    Pic(u8),
+    /// `KVM_IRQ_ROUTING_IRQCHIP` to an IOAPIC pin.
+    Ioapic(u8),
+}
+
+/// Who drives a chip pin (each pin is the OR of its sources).
+const SRC_USER: u32 = 1 << 0;
+const SRC_PIT: u32 = 1 << 1;
+const SRC_IRQFD: u32 = 1 << 2;
+
+/// KVM's routing after `KVM_CREATE_IRQCHIP`: GSI n to PIC pin n (below 16)
+/// and to IOAPIC pin n.
+fn default_routes() -> BTreeMap<u32, Vec<Route>> {
+    (0..super::x86_irqchip::IOAPIC_PINS as u32)
+        .map(|g| {
+            let mut r = Vec::new();
+            if g < 16 {
+                r.push(Route::Pic(g as u8));
+            }
+            r.push(Route::Ioapic(g as u8));
+            (g, r)
+        })
+        .collect()
+}
 
 impl VmFd {
     /// `KVM_CREATE_VM` with machine type 0.
@@ -481,6 +548,10 @@ impl VmFd {
             ioevents: Mutex::new(Vec::new()),
             clock_offset: Mutex::new(0),
             split: AtomicBool::new(false),
+            chips: Mutex::new(None),
+            full: AtomicBool::new(false),
+            pit: Mutex::new(None),
+            pit_timer: Mutex::new(None),
             ioapic_pins: AtomicU32::new(0),
             vcpu_fds: Mutex::new(Vec::new()),
             routes: Mutex::new(BTreeMap::new()),
@@ -537,9 +608,14 @@ impl VmFd {
         Ok(v)
     }
 
-    /// The local APICs are in the kernel.
-    pub fn split(&self) -> bool {
-        self.split.load(Ordering::Relaxed)
+    /// The local APICs are in the kernel: a split or a full irqchip.
+    pub fn lapic_in_kernel(&self) -> bool {
+        self.split.load(Ordering::Relaxed) || self.full()
+    }
+
+    /// `KVM_CREATE_IRQCHIP` was done: PICs and IOAPIC here too.
+    fn full(&self) -> bool {
+        self.full.load(Ordering::Relaxed)
     }
 
     /// Send an interrupt message to the local APICs it is for; `from` is
@@ -574,21 +650,183 @@ impl VmFd {
         n
     }
 
-    /// GSI `gsi` was raised (`KVM_IRQ_LINE`, an irqfd): send its MSIs.
-    fn raise_gsi(&self, gsi: u32) -> usize {
-        let msis: Vec<(u64, u32)> = self.routes.lock().get(&gsi).cloned().unwrap_or_default();
-        msis.iter()
-            .map(|&(a, d)| self.deliver(Message::msi(a, d), None))
-            .sum()
+    /// `source` drives GSI `gsi` to `level`: its MSIs go out when it is
+    /// raised, its chip pins follow it. Returns how many local APICs took
+    /// an interrupt.
+    fn set_gsi(&self, gsi: u32, source: u32, level: bool) -> usize {
+        let routes: Vec<Route> = self.routes.lock().get(&gsi).cloned().unwrap_or_default();
+        let mut msgs: Vec<(Option<usize>, Message)> = Vec::new();
+        let mut pic_up = false;
+        {
+            let mut chips = self.chips.lock();
+            for r in routes {
+                match (r, chips.as_mut()) {
+                    (Route::Msi(a, d), _) => {
+                        if level {
+                            msgs.push((None, Message::msi(a, d)));
+                        }
+                    }
+                    (Route::Pic(pin), Some(c)) => pic_up |= c.pic.set_irq(pin, source, level),
+                    (Route::Ioapic(pin), Some(c)) => {
+                        if let Some((p, m)) = c.ioapic.set_irq(pin as usize, source, level) {
+                            msgs.push((Some(p), m));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if pic_up {
+            self.kick_pic();
+        }
+        self.send(msgs)
+    }
+
+    /// Deliver what the chips or MSIs sent; an IOAPIC interrupt no local
+    /// APIC took frees its pin.
+    fn send(&self, msgs: Vec<(Option<usize>, Message)>) -> usize {
+        let mut n = 0;
+        for (pin, m) in msgs {
+            let got = self.deliver(m, None);
+            if got == 0 {
+                if let (Some(p), Some(c)) = (pin, self.chips.lock().as_mut()) {
+                    c.ioapic.undelivered(p);
+                }
+            }
+            n += got;
+        }
+        n
+    }
+
+    /// The PIC's INTR went up: look at it, every vCPU whose LINT0 takes it.
+    fn kick_pic(&self) {
+        let vcpus: Vec<Arc<VcpuFd>> = self
+            .vcpu_fds
+            .lock()
+            .iter()
+            .filter_map(|w| w.upgrade())
+            .collect();
+        for v in vcpus {
+            if v.apic.lock().accepts_pic() {
+                v.kick_me();
+            }
+        }
+    }
+
+    /// `gpa` is in the IOAPIC's window.
+    fn ioapic_at(&self, gpa: u64) -> bool {
+        self.chips
+            .lock()
+            .as_ref()
+            .is_some_and(|c| c.ioapic.handles(gpa))
+    }
+
+    /// The PIC's INTR line (full irqchip).
+    fn pic_output(&self) -> bool {
+        self.chips.lock().as_ref().is_some_and(|c| c.pic.output())
+    }
+
+    /// INTA: the PIC's vector.
+    fn pic_ack(&self) -> Option<u8> {
+        self.chips.lock().as_mut().map(|c| c.pic.ack())
+    }
+
+    /// A local APIC ended a level-triggered `vector`: the IOAPIC here frees
+    /// its pins and sends again those still high.
+    fn ioapic_eoi(&self, vector: u8) {
+        let again: Vec<(Option<usize>, Message)> = match self.chips.lock().as_mut() {
+            Some(c) => c
+                .ioapic
+                .eoi(vector)
+                .into_iter()
+                .map(|(p, m)| (Some(p), m))
+                .collect(),
+            None => return,
+        };
+        self.send(again);
+    }
+
+    /// A guest access to the PICs' or the PIT's ports: the value of an
+    /// `in`, `None` when the port is not theirs (user space has it).
+    fn chip_io(&self, port: u16, out: bool, value: u8) -> Option<u8> {
+        if Pic::handles(port) && self.full() {
+            let (v, up) = {
+                let mut g = self.chips.lock();
+                let pic = &mut g.as_mut()?.pic;
+                if out {
+                    (0, pic.write(port, value))
+                } else {
+                    (pic.read(port), pic.output())
+                }
+            };
+            if up {
+                self.kick_pic();
+            }
+            return Some(v);
+        }
+        if Pit::handles(port) {
+            let mut g = self.pit.lock();
+            let pit = g.as_mut()?;
+            let now = now_ns();
+            if !out {
+                return Some(pit.read(port, now));
+            }
+            if pit.write(port, value, now) {
+                self.arm_pit(pit);
+            }
+            return Some(0);
+        }
+        None
+    }
+
+    /// Set the host timer of PIT channel 0 as `pit` has it now (call with
+    /// the PIT's lock held, so its generation is the current one).
+    fn arm_pit(&self, pit: &Pit) {
+        let old = self.pit_timer.lock().take();
+        if let Some(id) = old {
+            kernel_hal::timer::timer_cancel(id);
+        }
+        let Some(deadline) = pit.deadline(now_ns()) else {
+            return;
+        };
+        let gen = pit.gen;
+        let me = self.me.clone();
+        let id = kernel_hal::timer::timer_set_cancellable(
+            core::time::Duration::from_nanos(deadline),
+            alloc::boxed::Box::new(move |_| {
+                let Some(vm) = me.upgrade() else {
+                    return;
+                };
+                let fire = {
+                    let mut g = vm.pit.lock();
+                    let Some(p) = g.as_mut() else {
+                        return;
+                    };
+                    let fire = p.fire(gen);
+                    // Periodic: the next round (a one-shot has none).
+                    if fire {
+                        vm.arm_pit(p);
+                    }
+                    fire
+                };
+                if fire {
+                    vm.set_gsi(0, SRC_PIT, true);
+                    vm.set_gsi(0, SRC_PIT, false);
+                }
+            }),
+        );
+        *self.pit_timer.lock() = id;
     }
 
     /// The IOAPIC in user space must hear of the EOI of `vector`: a
     /// level-triggered route of one of its pins sends it.
     fn ioapic_handles(&self, vector: u8) -> bool {
         let pins = self.ioapic_pins.load(Ordering::Relaxed);
-        self.routes.lock().range(..pins).any(|(_, msis)| {
-            msis.iter()
-                .any(|&(_, d)| d & (1 << 15) != 0 && d as u8 == vector)
+        self.routes.lock().range(..pins).any(|(_, r)| {
+            r.iter().any(|r| match *r {
+                Route::Msi(_, d) => d & (1 << 15) != 0 && d as u8 == vector,
+                _ => false,
+            })
         })
     }
 
@@ -600,7 +838,7 @@ impl VmFd {
         efd: Option<Arc<crate::fs::eventfd::EventFd>>,
     ) -> LxResult<usize> {
         const DEASSIGN: u32 = 1;
-        if flags & !DEASSIGN != 0 || !self.split() || gsi as usize >= MAX_ROUTES {
+        if flags & !DEASSIGN != 0 || !self.lapic_in_kernel() || gsi as usize >= MAX_ROUTES {
             return Err(LxError::EINVAL);
         }
         let efd = efd.ok_or(LxError::EBADF)?;
@@ -623,7 +861,8 @@ impl VmFd {
         let hook: crate::fs::eventfd::Hook = Arc::new(move || {
             if let (Some(vm), Some(e)) = (vm.upgrade(), weak_efd.upgrade()) {
                 if e.take() != 0 {
-                    vm.raise_gsi(gsi);
+                    vm.set_gsi(gsi, SRC_IRQFD, true);
+                    vm.set_gsi(gsi, SRC_IRQFD, false);
                 }
             }
         });
@@ -815,7 +1054,7 @@ impl VmFd {
                     return Err(LxError::EINVAL);
                 }
                 // Before any vCPU, as KVM.
-                if !self.vcpus.lock().is_empty() || self.split() {
+                if !self.vcpus.lock().is_empty() || self.lapic_in_kernel() {
                     return Err(LxError::EINVAL);
                 }
                 self.ioapic_pins.store(pins as u32, Ordering::Relaxed);
@@ -834,44 +1073,51 @@ impl VmFd {
                 }
                 let words: Vec<u32> =
                     UserInPtr::<u32>::from(arg + 8).read_array(nr as usize * 12)?;
-                let mut routes: BTreeMap<u32, Vec<(u64, u32)>> = BTreeMap::new();
+                let full = self.full();
+                let mut routes: BTreeMap<u32, Vec<Route>> = BTreeMap::new();
                 for e in words.chunks(12) {
                     let (gsi, ty) = (e[0], e[1]);
                     if gsi as usize >= MAX_ROUTES {
                         return Err(LxError::EINVAL);
                     }
-                    match ty {
-                        // KVM_IRQ_ROUTING_IRQCHIP: the in-kernel PIC/IOAPIC
-                        // there is none of; nothing to send.
-                        1 => {}
-                        // KVM_IRQ_ROUTING_MSI.
-                        2 => routes
-                            .entry(gsi)
-                            .or_default()
-                            .push((e[4] as u64 | (e[5] as u64) << 32, e[6])),
+                    let route = match ty {
+                        // KVM_IRQ_ROUTING_IRQCHIP: irqchip (0 master PIC,
+                        // 1 slave, 2 IOAPIC), pin. With a split irqchip
+                        // those chips are user space's: nothing to do here.
+                        1 if !full => continue,
+                        1 => match (e[4], e[5]) {
+                            (0, p) if p < 8 => Route::Pic(p as u8),
+                            (1, p) if p < 8 => Route::Pic(p as u8 + 8),
+                            (2, p) if (p as usize) < super::x86_irqchip::IOAPIC_PINS => {
+                                Route::Ioapic(p as u8)
+                            }
+                            _ => return Err(LxError::EINVAL),
+                        },
+                        // KVM_IRQ_ROUTING_MSI: address_lo, address_hi, data.
+                        2 => Route::Msi(e[4] as u64 | (e[5] as u64) << 32, e[6]),
                         _ => return Err(LxError::EINVAL),
-                    }
+                    };
+                    routes.entry(gsi).or_default().push(route);
                 }
                 *self.routes.lock() = routes;
                 Ok(0)
             }
             ioc::IRQ_LINE => {
-                // `struct kvm_irq_level { u32 irq; u32 level; }`: the
-                // IOAPIC in user space raising a pin, through its route.
+                // `struct kvm_irq_level { u32 irq; u32 level; }`: a device
+                // line (full irqchip), or the IOAPIC in user space raising
+                // a pin (split), through the GSI's routes.
                 let l: [u32; 2] = UserInPtr::<[u32; 2]>::from(arg).read()?;
-                if !self.split() {
+                if !self.lapic_in_kernel() {
                     return Err(LxError::ENXIO);
                 }
-                if l[1] != 0 {
-                    self.raise_gsi(l[0]);
-                }
+                self.set_gsi(l[0], SRC_USER, l[1] != 0);
                 Ok(0)
             }
             ioc::SIGNAL_MSI => {
                 // `struct kvm_msi { u32 address_lo, address_hi, data,
                 // flags; u32 devid; u8 pad[12]; }`
                 let m: [u32; 4] = UserInPtr::<[u32; 4]>::from(arg).read()?;
-                if !self.split() {
+                if !self.lapic_in_kernel() {
                     return Err(LxError::ENXIO);
                 }
                 if m[3] != 0 {
@@ -894,6 +1140,110 @@ impl VmFd {
                 let d: [u64; 6] = UserInPtr::<[u64; 6]>::from(arg).read()?;
                 let now = kernel_hal::timer::timer_now().as_nanos() as i64;
                 *self.clock_offset.lock() = (d[0] as i64).wrapping_sub(now);
+                Ok(0)
+            }
+            ioc::CREATE_IRQCHIP => {
+                let mut chips = self.chips.lock();
+                if chips.is_some() || self.lapic_in_kernel() {
+                    return Err(LxError::EEXIST);
+                }
+                if !self.vcpus.lock().is_empty() {
+                    return Err(LxError::EINVAL);
+                }
+                *chips = Some(Chips {
+                    pic: Pic::new(),
+                    ioapic: Ioapic::new(),
+                });
+                *self.routes.lock() = default_routes();
+                self.full.store(true, Ordering::Relaxed);
+                Ok(0)
+            }
+            // `struct kvm_irqchip { u32 chip_id; u32 pad; union { char
+            // dummy[512]; kvm_pic_state; kvm_ioapic_state; } }`.
+            ioc::GET_IRQCHIP => {
+                let id: u32 = UserInPtr::<u32>::from(arg).read()?;
+                let mut out = [0u8; IRQCHIP_SIZE];
+                out[0..4].copy_from_slice(&id.to_le_bytes());
+                {
+                    let g = self.chips.lock();
+                    let c = g.as_ref().ok_or(LxError::ENXIO)?;
+                    match id {
+                        0 | 1 => out[8..8 + super::x86_irqchip::PIC_STATE_SIZE]
+                            .copy_from_slice(&c.pic.chips[id as usize].state()),
+                        2 => out[8..8 + super::x86_irqchip::IOAPIC_STATE_SIZE]
+                            .copy_from_slice(&c.ioapic.state()),
+                        _ => return Err(LxError::EINVAL),
+                    }
+                }
+                UserOutPtr::<u8>::from(arg).write_array(&out)?;
+                Ok(0)
+            }
+            ioc::SET_IRQCHIP => {
+                let b: Vec<u8> = UserInPtr::<u8>::from(arg).read_array(IRQCHIP_SIZE)?;
+                let id = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                let (up, msgs) = {
+                    let mut g = self.chips.lock();
+                    let c = g.as_mut().ok_or(LxError::ENXIO)?;
+                    match id {
+                        0 | 1 => {
+                            let mut st = [0u8; super::x86_irqchip::PIC_STATE_SIZE];
+                            let n = st.len();
+                            st.copy_from_slice(&b[8..8 + n]);
+                            (c.pic.set_chip_state(id as usize, &st), Vec::new())
+                        }
+                        2 => {
+                            let mut st = [0u8; super::x86_irqchip::IOAPIC_STATE_SIZE];
+                            let n = st.len();
+                            st.copy_from_slice(&b[8..8 + n]);
+                            let m: Vec<(Option<usize>, Message)> = c
+                                .ioapic
+                                .set_state(&st)
+                                .into_iter()
+                                .map(|(p, m)| (Some(p), m))
+                                .collect();
+                            (false, m)
+                        }
+                        _ => return Err(LxError::EINVAL),
+                    }
+                };
+                if up {
+                    self.kick_pic();
+                }
+                self.send(msgs);
+                Ok(0)
+            }
+            // `struct kvm_pit_config { u32 flags; u32 pad[15]; }`: no
+            // `KVM_PIT_SPEAKER_DUMMY`, port 0x61 is user space's anyway.
+            ioc::CREATE_PIT2 => {
+                let mut pit = self.pit.lock();
+                if pit.is_some() {
+                    return Err(LxError::EEXIST);
+                }
+                *pit = Some(Pit::new(now_ns()));
+                Ok(0)
+            }
+            ioc::GET_PIT2 => {
+                let st = self.pit.lock().as_ref().ok_or(LxError::ENXIO)?.state();
+                UserOutPtr::<u8>::from(arg).write_array(&st)?;
+                Ok(0)
+            }
+            ioc::SET_PIT2 => {
+                let b: Vec<u8> =
+                    UserInPtr::<u8>::from(arg).read_array(super::x86_irqchip::PIT_STATE_SIZE)?;
+                let mut st = [0u8; super::x86_irqchip::PIT_STATE_SIZE];
+                st.copy_from_slice(&b);
+                let mut g = self.pit.lock();
+                let pit = g.as_mut().ok_or(LxError::ENXIO)?;
+                pit.set_state(&st, now_ns());
+                self.arm_pit(pit);
+                Ok(0)
+            }
+            // Lost PIT ticks are never re-injected here (QEMU's
+            // `lost_tick_policy=discard`).
+            ioc::REINJECT_CONTROL => {
+                if self.pit.lock().is_none() {
+                    return Err(LxError::ENXIO);
+                }
                 Ok(0)
             }
             // Real-mode emulation scratch pages for old VT-x without
@@ -1177,7 +1527,7 @@ impl VcpuFd {
         self.finish_pending(st, &guest)?;
         st.user_window = self.get8(run::REQUEST_INTERRUPT_WINDOW)? != 0;
         st.hw.set_window_request(st.user_window);
-        let split = self.vm.split();
+        let split = self.vm.lapic_in_kernel();
         loop {
             if self.get8(run::IMMEDIATE_EXIT)? != 0 {
                 self.put32(run::EXIT_REASON, run::EXIT_INTR)?;
@@ -1294,7 +1644,14 @@ impl VcpuFd {
             st.hw.set_regs(&r);
             a.mp_state = lapic::mp::RUNNABLE;
         }
-        let ext = st.ext.is_some() && a.accepts_pic();
+        // The PIC's INTR: user space's vector (split) or the PIC here.
+        let full = self.vm.full();
+        let ext_up = if full {
+            self.vm.pic_output()
+        } else {
+            st.ext.is_some()
+        };
+        let ext = ext_up && a.accepts_pic();
         match a.mp_state {
             lapic::mp::UNINITIALIZED | lapic::mp::INIT_RECEIVED => return Prep::Wait,
             lapic::mp::HALTED => {
@@ -1311,7 +1668,12 @@ impl VcpuFd {
         }
         if st.hw.ready_for_interrupt() {
             if ext {
-                if let Some(v) = st.ext.take() {
+                let v = if full {
+                    self.vm.pic_ack()
+                } else {
+                    st.ext.take()
+                };
+                if let Some(v) = v {
                     st.hw.queue_interrupt(v);
                 }
             } else if let Some(v) = a.deliverable() {
@@ -1319,8 +1681,13 @@ impl VcpuFd {
                 st.hw.queue_interrupt(v);
             }
         }
+        let ext_up = if full {
+            self.vm.pic_output()
+        } else {
+            st.ext.is_some()
+        };
         let waiting = st.hw.pending_interrupt().is_none()
-            && ((st.ext.is_some() && a.accepts_pic()) || a.deliverable().is_some());
+            && ((ext_up && a.accepts_pic()) || a.deliverable().is_some());
         // User space's window only when its interrupt could go in then:
         // with one of its own still waiting, or LINT0 shut, the window exit
         // would only bounce off user space and back (KVM's
@@ -1361,6 +1728,13 @@ impl VcpuFd {
                         self.vm.deliver(m, Some(self.id));
                         Step::Again
                     }
+                    Effect::Eoi {
+                        vector,
+                        level: true,
+                    } if self.vm.full() => {
+                        self.vm.ioapic_eoi(vector);
+                        Step::Again
+                    }
                     Effect::Eoi { vector, level } if level && self.vm.ioapic_handles(vector) => {
                         // The IOAPIC in user space re-checks its level pins.
                         self.put32(run::EXIT_REASON, run::EXIT_IOAPIC_EOI)?;
@@ -1373,8 +1747,46 @@ impl VcpuFd {
         })
     }
 
+    /// The guest touched the IOAPIC's window (full irqchip).
+    fn ioapic_mmio(&self, st: &mut VcpuState, guest: &Guest, gpa: u64) -> LxResult<Step> {
+        let base = self.vm.chips.lock().as_ref().map_or(0, |c| c.ioapic.base);
+        let off = gpa.wrapping_sub(base);
+        Ok(match emulate::mmio(guest, &mut st.hw) {
+            None => {
+                let rip = st.hw.get_regs().rip;
+                warn!(
+                    "[kvm] vcpu {}: cannot emulate the IOAPIC access at {:#x} (rip {:#x})",
+                    self.id, gpa, rip
+                );
+                return self.emulation_failure(gpa, MMUFlags::READ);
+            }
+            Some(emulate::Mmio::Read { pending, .. }) => {
+                let v = self
+                    .vm
+                    .chips
+                    .lock()
+                    .as_ref()
+                    .map_or(0, |c| c.ioapic.read(off & !3)) as u64;
+                emulate::finish_mmio_read(&mut st.hw, pending, v >> ((off & 3) * 8));
+                Step::Again
+            }
+            Some(emulate::Mmio::Write { data, .. }) => {
+                let sent = self
+                    .vm
+                    .chips
+                    .lock()
+                    .as_mut()
+                    .and_then(|c| c.ioapic.write(off & !3, data as u32));
+                if let Some((p, m)) = sent {
+                    self.vm.send(alloc::vec![(Some(p), m)]);
+                }
+                Step::Again
+            }
+        })
+    }
+
     fn step(&self, st: &mut VcpuState, guest: &Guest, exit: Exit) -> LxResult<Step> {
-        if self.vm.split() {
+        if self.vm.lapic_in_kernel() {
             match exit {
                 Exit::Fault { gpa, .. } => {
                     let page = {
@@ -1384,10 +1796,26 @@ impl VcpuFd {
                     if page == Some(gpa & !0xfff) {
                         return self.apic_mmio(st, guest, gpa);
                     }
+                    if self.vm.full() && self.vm.ioapic_at(gpa) {
+                        return self.ioapic_mmio(st, guest, gpa);
+                    }
                 }
                 Exit::Hlt => {
                     self.apic.lock().mp_state = lapic::mp::HALTED;
                     return Ok(Step::Again);
+                }
+                Exit::Io {
+                    port,
+                    size: 1,
+                    out,
+                    value,
+                } => {
+                    if let Some(v) = self.vm.chip_io(port, out, value as u8) {
+                        if !out {
+                            st.hw.complete_in(v as u32);
+                        }
+                        return Ok(Step::Again);
+                    }
                 }
                 Exit::InterruptWindow => {
                     let ready = st.user_window
@@ -1527,7 +1955,7 @@ impl VcpuFd {
         let sregs = st.hw.get_sregs();
         self.run
             .write(run::IF_FLAG, &[((regs.rflags >> 9) & 1) as u8])?;
-        let (ready, cr8, apic_base) = if self.vm.split() {
+        let (ready, cr8, apic_base) = if self.vm.lapic_in_kernel() {
             let a = self.apic.lock();
             (
                 st.hw.ready_for_interrupt() && st.ext.is_none() && a.accepts_pic(),
@@ -1568,7 +1996,7 @@ impl VcpuFd {
             }
             ioc::GET_SREGS => {
                 let mut s = self.with(|st| Ok(st.hw.get_sregs()))?;
-                if self.vm.split() {
+                if self.vm.lapic_in_kernel() {
                     let a = self.apic.lock();
                     s.cr8 = (a.read(lapic::reg::TPR, 0) >> 4) as u64;
                     s.apic_base = a.base;
@@ -1578,7 +2006,7 @@ impl VcpuFd {
             }
             ioc::SET_SREGS => {
                 let s: Sregs = UserInPtr::<Sregs>::from(arg).read()?;
-                if self.vm.split() {
+                if self.vm.lapic_in_kernel() {
                     let mut a = self.apic.lock();
                     a.base = s.apic_base;
                     a.write(lapic::reg::TPR, ((s.cr8 & 0xf) << 4) as u32, now_ns());
@@ -1604,7 +2032,11 @@ impl VcpuFd {
                 if irq > 255 {
                     return Err(LxError::EINVAL);
                 }
-                let split = self.vm.split();
+                let split = self.vm.lapic_in_kernel();
+                // The PIC is here: user space has no vector to give.
+                if self.vm.full() {
+                    return Err(LxError::ENXIO);
+                }
                 self.with(|st| {
                     if split {
                         // The PIC's vector: in when LINT0 lets it.
@@ -1695,7 +2127,7 @@ impl VcpuFd {
             // Without an in-kernel APIC every vCPU is RUNNABLE; user space
             // keeps halted / INIT-received itself.
             ioc::GET_MP_STATE => {
-                let st = if self.vm.split() {
+                let st = if self.vm.lapic_in_kernel() {
                     self.apic.lock().mp_state
                 } else {
                     lapic::mp::RUNNABLE
@@ -1708,7 +2140,7 @@ impl VcpuFd {
                 if st > lapic::mp::SIPI_RECEIVED {
                     return Err(LxError::EINVAL);
                 }
-                if self.vm.split() {
+                if self.vm.lapic_in_kernel() {
                     self.apic.lock().mp_state = st;
                     self.kick_me();
                 }
@@ -1720,20 +2152,20 @@ impl VcpuFd {
             // alone).
             ioc::SET_VAPIC_ADDR => {
                 let _: u64 = UserInPtr::<u64>::from(arg).read()?;
-                if !self.vm.split() {
+                if !self.vm.lapic_in_kernel() {
                     return Err(LxError::ENXIO);
                 }
                 Ok(0)
             }
             ioc::TPR_ACCESS_REPORTING => {
                 let _: u32 = UserInPtr::<u32>::from(arg).read()?;
-                if !self.vm.split() {
+                if !self.vm.lapic_in_kernel() {
                     return Err(LxError::ENXIO);
                 }
                 Ok(0)
             }
             ioc::GET_LAPIC => {
-                if !self.vm.split() {
+                if !self.vm.lapic_in_kernel() {
                     return Err(LxError::ENXIO);
                 }
                 let st = self.apic.lock().state(now_ns());
@@ -1741,7 +2173,7 @@ impl VcpuFd {
                 Ok(0)
             }
             ioc::SET_LAPIC => {
-                if !self.vm.split() {
+                if !self.vm.lapic_in_kernel() {
                     return Err(LxError::ENXIO);
                 }
                 let b = UserInPtr::<u8>::from(arg).read_array(lapic::STATE_SIZE)?;
@@ -1756,7 +2188,7 @@ impl VcpuFd {
                 Ok(0)
             }
             ioc::NMI => {
-                if self.vm.split() {
+                if self.vm.lapic_in_kernel() {
                     self.apic.lock().nmi = true;
                     self.kick_me();
                     Ok(0)

@@ -52,6 +52,8 @@ mod timerfd;
 #[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
 pub mod x86_insn;
 #[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
+pub mod x86_irqchip;
+#[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
 pub mod x86_lapic;
 pub mod yielding;
 
