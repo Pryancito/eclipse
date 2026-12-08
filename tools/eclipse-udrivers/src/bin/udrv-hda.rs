@@ -161,6 +161,21 @@ struct Card {
 /// How often the stream is followed: a period of 256 frames at 48 kHz, the
 /// shortest an ALSA client is likely to ask for, is 5.3 ms.
 const TICK: Duration = Duration::from_millis(5);
+/// At most this often the counters go to `/run/eclipse-servers`.
+const STATS_NS: u64 = 2_000_000_000;
+
+/// The PCM's counters and the follower's worst lateness, as status lines.
+fn stats_fields(s: &alsa::Stats, late_max_us: u64) -> Vec<(&'static str, String)> {
+    vec![
+        ("dry_runs", s.dry_runs.to_string()),
+        ("dry_frames", s.dry_frames.to_string()),
+        ("skipped_frames", s.skipped_frames.to_string()),
+        ("rewinds", s.rewinds.to_string()),
+        ("rewind_asked", s.rewind_asked.to_string()),
+        ("rewound", s.rewound.to_string()),
+        ("tick_late_max_us", late_max_us.to_string()),
+    ]
+}
 
 /// Whether `hda@index` is an NVIDIA function, as `/proc/udevices` says.
 fn is_nvidia(index: usize) -> bool {
@@ -220,16 +235,23 @@ fn main() {
     let (card_no, [dsp_node, ctl_node, pcm_node]) = serve_card(first);
     let names = card_nodes(card_no).map(|(name, _, _)| format!("/dev/{name}"));
     let place = format!("hda@{index}");
-    status::publish(
-        &format!("driver.{place}"),
-        &[
-            ("program", NAME),
-            ("device", &place),
-            ("serves", &names.join(" ")),
-            ("card", &card_no.to_string()),
-            ("path", &path.describe()),
-        ],
-    );
+    let status_name = format!("driver.{place}");
+    let base: Vec<(&str, String)> = vec![
+        ("program", NAME.to_string()),
+        ("device", place.clone()),
+        ("serves", names.join(" ")),
+        ("card", card_no.to_string()),
+        ("path", path.describe()),
+    ];
+    let publish = |extra: &[(&str, String)]| {
+        let fields: Vec<(&str, &str)> = base
+            .iter()
+            .chain(extra.iter())
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect();
+        status::publish(&status_name, &fields);
+    };
+    publish(&[]);
     println!(
         "{NAME}: {place} is card {card_no} ({}), on {}",
         names.join(" "),
@@ -250,6 +272,10 @@ fn main() {
     if !card.pcm.wake_at_avail_min {
         println!("{NAME}: ualsa.full_write=off: a waiting write waits for all it asks");
     }
+    card.pcm.catch_up = alsa::catch_up(&cmdline);
+    if !card.pcm.catch_up {
+        println!("{NAME}: ualsa.catchup=off: a late writer's stream plays late");
+    }
     card.ctl.card = card_no as i32;
     let name = alsa::card_name(hdmi_only, is_nvidia(index));
     card.pcm.name = name;
@@ -260,17 +286,39 @@ fn main() {
     let woken = &Condvar::new();
     let (dsp_node, ctl_node, pcm_node) = (&dsp_node, &ctl_node, &pcm_node);
     let names = &names;
+    let publish = &publish;
     std::thread::scope(|s| {
-        s.spawn(move || loop {
-            let c = card.lock().unwrap_or_else(|p| p.into_inner());
-            let idle = |c: &mut Card| c.stream.owner.is_none() && !c.stream.running();
-            drop(woken.wait_while(c, idle).unwrap_or_else(|p| p.into_inner()));
-            std::thread::sleep(TICK);
-            let mut c = card.lock().unwrap_or_else(|p| p.into_inner());
-            let c = &mut *c;
-            match c.stream.owner {
-                Some(Owner::Pcm(_)) => c.pcm.tick(&mut c.stream, Some(pcm_node)),
-                _ => c.dsp.tick(&mut c.stream, Some(dsp_node)),
+        s.spawn(move || {
+            // How late the follower woke, at worst, and what the PCM went
+            // through: on /run/eclipse-servers every few seconds when it
+            // changed, for whoever asks why the sound was off.
+            let mut late_max_us = 0u64;
+            let mut said = (alsa::Stats::default(), 0u64);
+            let mut said_at = 0u64;
+            loop {
+                let c = card.lock().unwrap_or_else(|p| p.into_inner());
+                let idle = |c: &mut Card| c.stream.owner.is_none() && !c.stream.running();
+                drop(woken.wait_while(c, idle).unwrap_or_else(|p| p.into_inner()));
+                let before = udrivers::now_ns();
+                std::thread::sleep(TICK);
+                let now = udrivers::now_ns();
+                let late = now
+                    .saturating_sub(before)
+                    .saturating_sub(TICK.as_nanos() as u64);
+                late_max_us = late_max_us.max(late / 1000);
+                let mut guard = card.lock().unwrap_or_else(|p| p.into_inner());
+                let c = &mut *guard;
+                match c.stream.owner {
+                    Some(Owner::Pcm(_)) => c.pcm.tick(&mut c.stream, Some(pcm_node)),
+                    _ => c.dsp.tick(&mut c.stream, Some(dsp_node)),
+                }
+                let stats = c.pcm.stats;
+                drop(guard);
+                if (stats, late_max_us) != said && now.saturating_sub(said_at) >= STATS_NS {
+                    said = (stats, late_max_us);
+                    said_at = now;
+                    publish(&stats_fields(&stats, late_max_us));
+                }
             }
         });
         s.spawn(move || {
@@ -325,8 +373,14 @@ mod tests {
         assert!(!nvidia_in(listed, 0));
         assert!(nvidia_in(listed, 1));
         assert!(!nvidia_in(listed, 2));
-        assert_eq!(udrivers::alsa::card_name(true, true), "Eclipse HDMI (nvidia-hdmi) (udrv-hda)");
-        assert_eq!(udrivers::alsa::card_name(false, false), udrivers::alsa::NAME);
+        assert_eq!(
+            udrivers::alsa::card_name(true, true),
+            "Eclipse HDMI (nvidia-hdmi) (udrv-hda)"
+        );
+        assert_eq!(
+            udrivers::alsa::card_name(false, false),
+            udrivers::alsa::NAME
+        );
     }
 
     #[test]
