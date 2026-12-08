@@ -13,7 +13,6 @@ description = "Zircon kernel objects"
 [features]
 aspace-separate = []
 elf = ["xmas-elf"]
-hypervisor = []
 
 libos = [
     "kernel-hal/libos",
@@ -34,7 +33,6 @@ xmas-elf = { version = "0.7", optional = true }
 region-alloc = { path = "../vendor/region-allocator" }
 lazy_static = { version = "1.4", features = ["spin_no_std"] }
 cfg-if = "1.0"
-#rvm = { git = "https://github.com/rcore-os/RVM", rev = "382fc60", optional = true }
 lock = { git = "https://github.com/DeathWish5/kernel-sync", rev = "8486b8" }
 hunter = { path = "../hunter" }
 # The handle table's operations, proved with Verus (docs/README-verus.md).

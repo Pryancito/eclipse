@@ -32,7 +32,6 @@ allwinner-drivers = ["kernel-hal/allwinner-drivers"]
 fu740-drivers = ["kernel-hal/fu740-drivers"]
 # TODO
 loopback = ["kernel-hal/loopback"]
-hypervisor = []
 
 # Directly link the user image to the kernel image
 link-user-img = []

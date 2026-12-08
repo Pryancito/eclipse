@@ -288,18 +288,14 @@ mod tests {
         assert_eq!(obj_type_of_name(rust_name::<Clock>()), 30);
         assert_eq!(obj_type_of_name(rust_name::<Stream>()), 31);
         assert_eq!(obj_type_of_name(rust_name::<Counter>()), 34);
-        // `Guest` and `Vcpu` live behind the `hypervisor` feature, which
-        // does not build in this tree at all (its `rvm` dependency is
-        // commented out in Cargo.toml), which is why the misspelling here
-        // outlived the other two. Fixed by inspection, measured by nothing.
-        #[cfg(feature = "hypervisor")]
-        {
-            assert_eq!(
-                obj_type_of_name(rust_name::<crate::hypervisor::Guest>()),
-                20
-            );
-            assert_eq!(obj_type_of_name(rust_name::<crate::hypervisor::Vcpu>()), 21);
-        }
+        // `Guest` exists only in a kernel build (it needs hardware
+        // virtualization), and `Vcpu` comes with `/dev/kvm`: neither is in
+        // the host build these tests run in.
+        #[cfg(not(feature = "libos"))]
+        assert_eq!(
+            obj_type_of_name(rust_name::<crate::hypervisor::Guest>()),
+            20
+        );
     }
 
     /// The same numbers again, but from real objects: `obj_type` reads

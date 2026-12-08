@@ -3,7 +3,6 @@
 //! # Feature flags
 //!
 //! - `elf`: Enables `zircon_object::util::elf_loader`.
-//! - `hypervisor`: Enables `zircon_object::hypervisor` (`Guest` and `Vcpu`).
 
 #![no_std]
 // The `#[bench]` rows that live next to the code they measure need
@@ -38,7 +37,7 @@ extern crate test;
 pub mod debuglog;
 pub mod dev;
 mod error;
-#[cfg(feature = "hypervisor")]
+#[cfg(not(feature = "libos"))]
 pub mod hypervisor;
 pub mod ipc;
 pub mod object;

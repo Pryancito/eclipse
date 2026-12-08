@@ -9,7 +9,6 @@ description = "Zircon syscalls implementation"
 
 [features]
 libos = ["zircon-object/libos"]
-hypervisor = ["zircon-object/hypervisor"]
 deny-page-fault = []
 
 [dependencies]

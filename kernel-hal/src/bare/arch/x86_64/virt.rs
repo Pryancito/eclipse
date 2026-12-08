@@ -21,9 +21,11 @@ use x86_64::registers::control::{Cr4, Cr4Flags};
 use x86_64::registers::model_specific::Msr;
 
 use crate::common::cpu_topology::{percpu_slot, PERCPU_SLOTS};
+pub use crate::common::hwvirt::TestGuest;
 use crate::common::hwvirt::{self, HwVirt, NoHwVirt};
+use crate::common::stage2::{run_test_loop, GuestRunError, GuestTlb, Stage2Format, TestExit};
 use crate::mem::{phys_to_virt, PhysFrame};
-use crate::PhysAddr;
+use crate::{MMUFlags, PhysAddr};
 
 const IA32_FEATURE_CONTROL: u32 = 0x3a;
 const IA32_VMX_BASIC: u32 = 0x480;
@@ -309,7 +311,13 @@ mod vmcb {
     pub const MISC1_SHUTDOWN: u32 = 1 << 31;
     pub const MISC2_VMRUN: u32 = 1 << 0;
 
+    pub const EXITINFO1: usize = 0x078;
+    pub const EXITINFO2: usize = 0x080;
+
     pub const EXIT_HLT: u64 = 0x78;
+    pub const EXIT_INTR: u64 = 0x60;
+    pub const EXIT_NMI: u64 = 0x61;
+    pub const EXIT_NPF: u64 = 0x400;
 }
 
 /// The guest's world: a VMCB, a 4-level nested page table that maps guest
@@ -353,10 +361,27 @@ unsafe fn svm_selftest() -> SelftestResult {
         GUEST_BYTES.len(),
     );
 
+    svm_vmcb_setup(vmcb_pa, pml4);
+    svm_enter(vmcb_pa, true);
+    let base = phys_to_virt(vmcb_pa as PhysAddr);
+    let r64 = |off: usize| ((base + off) as *const u64).read_volatile();
+    let exit = r64(vmcb::EXITCODE);
+    let rax = r64(vmcb::RAX);
+    drop(frames);
+    if exit == vmcb::EXIT_HLT && rax & 0xffff_ffff == 0x1234 {
+        SelftestResult::Passed
+    } else {
+        SelftestResult::WrongExit(exit, rax)
+    }
+}
+
+/// Fill the VMCB at `vmcb_pa` for the 32-bit paged test guest (code at
+/// [`GUEST_CODE`], its page directory at [`GUEST_PD`]) on the nested table
+/// `n_cr3`. HLT, interrupts, NMIs and shutdown exit; RAX starts at 0.
+unsafe fn svm_vmcb_setup(vmcb_pa: u64, n_cr3: u64) {
     let base = phys_to_virt(vmcb_pa as PhysAddr);
     let w32 = |off: usize, v: u32| ((base + off) as *mut u32).write_volatile(v);
     let w64 = |off: usize, v: u64| ((base + off) as *mut u64).write_volatile(v);
-    let r64 = |off: usize| ((base + off) as *const u64).read_volatile();
     // selector, attrib (compressed access byte), limit, base
     let seg = |off: usize, attrib: u16, limit: u32| {
         ((base + off) as *mut u16).write_volatile(0);
@@ -371,9 +396,8 @@ unsafe fn svm_selftest() -> SelftestResult {
     );
     w32(vmcb::INTERCEPT_MISC2, vmcb::MISC2_VMRUN);
     w32(vmcb::GUEST_ASID, 1);
-    ((base + vmcb::TLB_CONTROL) as *mut u8).write_volatile(1); // flush everything
     w64(vmcb::NP_ENABLE, 1);
-    w64(vmcb::N_CR3, pml4);
+    w64(vmcb::N_CR3, n_cr3);
 
     // Flat 4 GiB segments: access byte | D/B (bit 10) | G (bit 11).
     seg(vmcb::CS, 0x0c9b, 0xffff_ffff);
@@ -395,10 +419,18 @@ unsafe fn svm_selftest() -> SelftestResult {
     w64(vmcb::RSP, 0);
     w64(vmcb::RAX, 0);
     w64(vmcb::G_PAT, 0x0007_0406_0007_0406);
+}
 
-    // Host FS/GS/TR/LDTR and the syscall MSRs stay loaded: without VMLOAD the
-    // guest never gets its own, and this guest touches none of them. GIF is
-    // cleared around VMRUN so no host interrupt lands between the two.
+/// Run the guest of the VMCB at `vmcb_pa` until its next exit, flushing the
+/// whole TLB first when `flush`. Interrupts must be off.
+///
+/// Host FS/GS/TR/LDTR and the syscall MSRs stay loaded: without VMLOAD the
+/// guest never gets its own, and this guest touches none of them. GIF is
+/// cleared around VMRUN so no host interrupt lands between the two; one that
+/// arrives in the guest makes it exit, and is taken once interrupts are on.
+unsafe fn svm_enter(vmcb_pa: u64, flush: bool) {
+    let base = phys_to_virt(vmcb_pa as PhysAddr);
+    ((base + vmcb::TLB_CONTROL) as *mut u8).write_volatile(flush as u8);
     core::arch::asm!(
         "clgi",
         "vmrun rax",
@@ -406,15 +438,6 @@ unsafe fn svm_selftest() -> SelftestResult {
         in("rax") vmcb_pa,
         clobber_abi("C"),
     );
-
-    let exit = r64(vmcb::EXITCODE);
-    let rax = r64(vmcb::RAX);
-    drop(frames);
-    if exit == vmcb::EXIT_HLT && rax & 0xffff_ffff == 0x1234 {
-        SelftestResult::Passed
-    } else {
-        SelftestResult::WrongExit(exit, rax)
-    }
 }
 
 /// `kvm.selftest` on the command line: run the self-test on the boot CPU and
@@ -510,6 +533,10 @@ mod vmcs {
     pub const ENTRY_LOAD_EFER: u32 = 1 << 15;
 
     pub const EXIT_REASON_HLT: u64 = 12;
+    pub const EXIT_REASON_EXT_INTR: u64 = 1;
+    pub const EXIT_REASON_EPT_VIOLATION: u64 = 48;
+    pub const EXIT_QUALIFICATION: u64 = 0x6400;
+    pub const GUEST_PHYS_ADDR: u64 = 0x2400;
 }
 
 const IA32_VMX_PINBASED_CTLS: u32 = 0x481;
@@ -620,6 +647,33 @@ unsafe fn vmx_selftest(revision: u32) -> SelftestResult {
 }
 
 unsafe fn vmx_setup_and_run(ept_root: u64, mt: u64) -> SelftestResult {
+    let host = match vmx_setup(ept_root, mt) {
+        Ok(h) => h,
+        Err(e) => return e,
+    };
+    match vmx_enter(&host, false, 0) {
+        Err(e) => e,
+        Ok((reason, guest_rax)) => {
+            if reason & 0xffff == vmcs::EXIT_REASON_HLT && guest_rax & 0xffff_ffff == 0x1234 {
+                SelftestResult::Passed
+            } else {
+                SelftestResult::WrongExit(reason, guest_rax)
+            }
+        }
+    }
+}
+
+/// What a VM exit clobbers of the host and [`vmx_enter`] puts back.
+struct VmxHost {
+    gdtr: DescPtr,
+    idtr: DescPtr,
+    tr: u16,
+    tr_desc: *mut u8,
+    tr_limit: u64,
+}
+
+/// Fill the current VMCS for the 32-bit paged test guest on `ept_root`.
+unsafe fn vmx_setup(ept_root: u64, mt: u64) -> Result<VmxHost, SelftestResult> {
     let true_ctls = rdmsr(IA32_VMX_BASIC) & (1 << 55) != 0;
     let cap = |plain: u32, tru: u32| rdmsr(if true_ctls { tru } else { plain });
     let pin = hwvirt::vmx_adjust(
@@ -739,7 +793,7 @@ unsafe fn vmx_setup_and_run(ept_root: u64, mt: u64) -> SelftestResult {
     ];
     for &(f, v) in fields {
         if vmwrite(f, v).is_err() {
-            return SelftestResult::VmxFailed("vmwrite", f);
+            return Err(SelftestResult::VmxFailed("vmwrite", f));
         }
     }
     // ES CS SS DS FS GS LDTR TR: selector, limit, access rights, base 0.
@@ -764,51 +818,223 @@ unsafe fn vmx_setup_and_run(ept_root: u64, mt: u64) -> SelftestResult {
             (vmcs::GUEST_ES_BASE + i, 0),
         ] {
             if vmwrite(f, v).is_err() {
-                return SelftestResult::VmxFailed("vmwrite", f);
+                return Err(SelftestResult::VmxFailed("vmwrite", f));
             }
         }
     }
 
-    // Enter. HOST_RSP/HOST_RIP are written right here so the exit lands
-    // on label 2 with this exact stack. The guest only touches RAX; VMX
-    // restores RSP/RIP and the state above, not the other registers.
+    Ok(VmxHost {
+        gdtr,
+        idtr,
+        tr,
+        tr_desc,
+        tr_limit,
+    })
+}
+
+/// Enter the guest of the current VMCS (`VMLAUNCH` the first time, then
+/// `VMRESUME`) with `rax`, and return the exit reason and the guest's RAX.
+///
+/// HOST_RSP/HOST_RIP are written right here so the exit lands on label 2
+/// with this exact stack. VMX restores RSP/RIP and the host state of the
+/// VMCS, not the other registers: the test guest touches RAX only.
+unsafe fn vmx_enter(
+    host: &VmxHost,
+    launched: bool,
+    rax: u64,
+) -> Result<(u64, u64), SelftestResult> {
     let failed: u64;
     let guest_rax: u64;
     core::arch::asm!(
         "lea {t}, [rip + 2f]",
         "vmwrite {frip}, {t}",
         "vmwrite {frsp}, rsp",
-        "xor eax, eax",
+        "test {l}, {l}",
+        "jnz 4f",
         "vmlaunch",
+        "jmp 5f",
+        "4:",
+        "vmresume",
+        "5:",
         "mov {t}, 1",
         "jmp 3f",
         "2:",
         "xor {t}, {t}",
         "3:",
         t = out(reg) failed,
+        l = in(reg) launched as u64,
         frip = in(reg) vmcs::HOST_RIP,
         frsp = in(reg) vmcs::HOST_RSP,
-        out("rax") guest_rax,
+        inout("rax") rax => guest_rax,
     );
 
     // A VM exit leaves GDTR/IDTR limits at 0xffff and the TR limit at
     // 0x67; this kernel's TSS carries an I/O bitmap past 0x67, so put
     // the real limits back (TR: clear the busy bit, then reload).
-    core::arch::asm!("lgdt [{}]", in(reg) &gdtr, options(nostack));
-    core::arch::asm!("lidt [{}]", in(reg) &idtr, options(nostack));
-    if tr_limit > 0x67 {
-        let access = tr_desc.add(5);
+    core::arch::asm!("lgdt [{}]", in(reg) &host.gdtr, options(nostack));
+    core::arch::asm!("lidt [{}]", in(reg) &host.idtr, options(nostack));
+    if host.tr_limit > 0x67 {
+        let access = host.tr_desc.add(5);
         access.write(access.read() & !0x02);
-        core::arch::asm!("ltr {0:x}", in(reg) tr, options(nostack));
+        core::arch::asm!("ltr {0:x}", in(reg) host.tr, options(nostack));
     }
 
     if failed != 0 {
-        return SelftestResult::VmxFailed("vmlaunch", vmx_insn_error());
+        return Err(SelftestResult::VmxFailed(
+            if launched { "vmresume" } else { "vmlaunch" },
+            vmx_insn_error(),
+        ));
     }
-    let reason = vmread(vmcs::EXIT_REASON);
-    if reason & 0xffff == vmcs::EXIT_REASON_HLT && guest_rax & 0xffff_ffff == 0x1234 {
-        SelftestResult::Passed
+    Ok((vmread(vmcs::EXIT_REASON), guest_rax))
+}
+
+// ------------------------------------------------------------------------
+// Phase 2: a guest whose memory is a second-stage table built by a VMAR.
+
+/// The second-stage format of this machine, or `None` without VT-x / AMD-V
+/// (or with `kvm=off`).
+pub fn stage2_format() -> Option<Stage2Format> {
+    match support() {
+        Ok(HwVirt::Vmx { .. }) => Some(Stage2Format::Ept4),
+        Ok(HwVirt::Svm { .. }) => Some(Stage2Format::Npt4),
+        Err(_) => None,
+    }
+}
+
+/// The memory test guest (`zircon_object::hypervisor::selftest`): 32-bit
+/// paged code at 0x1000 that loads the word at 0x3000 into EAX and halts,
+/// its page directory (one 4 MiB identity page) at 0x2000.
+pub const TEST_GUEST: TestGuest = TestGuest {
+    // mov eax, [0x3000]; hlt
+    code: &[0xa1, 0x00, 0x30, 0x00, 0x00, 0xf4],
+    code_gpa: GUEST_CODE as usize,
+    data_gpa: 0x3000,
+    aux: Some((GUEST_PD as usize, &[0x83, 0, 0, 0])),
+};
+
+/// Run [`TEST_GUEST`] on the second-stage table `root` until it halts, and
+/// return the EAX it halted with. Every second-stage fault goes to
+/// `on_fault(guest-physical address, access)`, which maps the page (or
+/// returns `false` to give up); the guest then retries the access.
+///
+/// The guest stays on this CPU from start to end (the caller runs it before
+/// the scheduler starts, or pinned), so the VMCS is loaded once.
+pub fn run_test_guest(
+    root: PhysAddr,
+    tlb: &GuestTlb,
+    on_fault: &mut dyn FnMut(usize, MMUFlags) -> bool,
+) -> Result<u64, GuestRunError> {
+    let v = x86_64::instructions::interrupts::without_interrupts(enable_this_cpu)
+        .map_err(|_| GuestRunError::Unsupported)?;
+    let frame = PhysFrame::new_zero().ok_or(GuestRunError::NoMemory)?;
+    let page = frame.paddr() as u64;
+    match v {
+        HwVirt::Svm { .. } => unsafe { svm_run_test(page, root as u64, tlb, on_fault) },
+        HwVirt::Vmx { revision, .. } => unsafe {
+            vmx_run_test(page, revision, root as u64, tlb, on_fault)
+        },
+    }
+}
+
+/// A second-stage fault's access, from bits that say write and fetch.
+fn access(write: bool, fetch: bool) -> MMUFlags {
+    if write {
+        MMUFlags::WRITE | MMUFlags::READ
+    } else if fetch {
+        MMUFlags::EXECUTE
     } else {
-        SelftestResult::WrongExit(reason, guest_rax)
+        MMUFlags::READ
     }
+}
+
+unsafe fn svm_run_test(
+    vmcb_pa: u64,
+    root: u64,
+    tlb: &GuestTlb,
+    on_fault: &mut dyn FnMut(usize, MMUFlags) -> bool,
+) -> Result<u64, GuestRunError> {
+    svm_vmcb_setup(vmcb_pa, root);
+    let base = phys_to_virt(vmcb_pa as PhysAddr);
+    let r64 = |off: usize| ((base + off) as *const u64).read_volatile();
+    run_test_loop(root as PhysAddr, tlb, on_fault, |flush| {
+        svm_enter(vmcb_pa, flush);
+        Ok(match r64(vmcb::EXITCODE) {
+            vmcb::EXIT_HLT => TestExit::Done(r64(vmcb::RAX)),
+            vmcb::EXIT_INTR | vmcb::EXIT_NMI => TestExit::Interrupt,
+            vmcb::EXIT_NPF => {
+                let err = r64(vmcb::EXITINFO1);
+                TestExit::Fault(
+                    r64(vmcb::EXITINFO2) as usize,
+                    access(err & 2 != 0, err & 16 != 0),
+                )
+            }
+            code => TestExit::Other(code, r64(vmcb::EXITINFO1)),
+        })
+    })
+}
+
+fn hw(e: SelftestResult) -> GuestRunError {
+    match e {
+        SelftestResult::VmxFailed(step, code) => GuestRunError::Hw(step, code),
+        SelftestResult::NoMemory => GuestRunError::NoMemory,
+        SelftestResult::WrongExit(a, b) => GuestRunError::Exit(a, b),
+        _ => GuestRunError::Hw("vmx", 0),
+    }
+}
+
+unsafe fn vmx_run_test(
+    vmcs_pa: u64,
+    revision: u32,
+    root: u64,
+    tlb: &GuestTlb,
+    on_fault: &mut dyn FnMut(usize, MMUFlags) -> bool,
+) -> Result<u64, GuestRunError> {
+    let ept_cap = rdmsr(IA32_VMX_EPT_VPID_CAP);
+    let mt: u64 = if ept_cap & (1 << 14) != 0 { 6 } else { 0 };
+    let eptp = root | mt | (3 << 3);
+    // INVEPT: single-context when the CPU has it, else all contexts.
+    let invept_type: u64 = if ept_cap & (1 << 25) != 0 { 1 } else { 2 };
+    let vmcs_ref: u64 = vmcs_pa;
+
+    let host = x86_64::instructions::interrupts::without_interrupts(|| {
+        (phys_to_virt(vmcs_pa as PhysAddr) as *mut u32).write_volatile(revision);
+        let flags: u64;
+        core::arch::asm!(
+            "vmclear [{p}]",
+            "vmptrld [{p}]",
+            "pushfq",
+            "pop {fl}",
+            p = in(reg) &vmcs_ref,
+            fl = lateout(reg) flags,
+        );
+        if flags & VMX_FAIL_FLAGS != 0 {
+            return Err(GuestRunError::Hw("vmptrld", 0));
+        }
+        vmx_setup(root, mt).map_err(hw)
+    })?;
+    let mut launched = false;
+    let mut rax = 0u64;
+    let r = run_test_loop(root as PhysAddr, tlb, on_fault, |flush| {
+        if flush {
+            let desc: [u64; 2] = [eptp, 0];
+            core::arch::asm!("invept {t}, [{d}]", t = in(reg) invept_type, d = in(reg) &desc);
+        }
+        let (reason, guest_rax) = vmx_enter(&host, launched, rax).map_err(hw)?;
+        launched = true;
+        rax = guest_rax;
+        Ok(match reason & 0xffff {
+            vmcs::EXIT_REASON_HLT => TestExit::Done(rax),
+            vmcs::EXIT_REASON_EXT_INTR => TestExit::Interrupt,
+            vmcs::EXIT_REASON_EPT_VIOLATION => {
+                let q = vmread(vmcs::EXIT_QUALIFICATION);
+                TestExit::Fault(
+                    vmread(vmcs::GUEST_PHYS_ADDR) as usize,
+                    access(q & 2 != 0, q & 4 != 0),
+                )
+            }
+            _ => TestExit::Other(reason, vmread(vmcs::EXIT_QUALIFICATION)),
+        })
+    });
+    core::arch::asm!("vmclear [{p}]", p = in(reg) &vmcs_ref);
+    r
 }
