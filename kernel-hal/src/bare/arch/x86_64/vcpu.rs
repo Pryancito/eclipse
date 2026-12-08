@@ -312,6 +312,8 @@ pub struct Vcpu {
     /// sender sees the CPU as running and kicks it out with an IPI
     /// ([`GuestTlb::kick_running`]).
     kick: Option<alloc::sync::Arc<core::sync::atomic::AtomicBool>>,
+    /// The guest's DR0-DR3 and DR6: see [`dr_enter`].
+    dr: GuestDr,
 }
 
 enum Hw {
@@ -357,6 +359,7 @@ impl Vcpu {
             pending_irq: None,
             want_window: false,
             kick: None,
+            dr: GuestDr::RESET,
         };
         vcpu.msrs
             .insert(MSR_APIC_BASE, 0xfee0_0000 | (1 << 11) | (1 << 8));
@@ -563,10 +566,14 @@ impl Vcpu {
                 }
                 let fpu = phys_to_virt(self.fpu.paddr()) as *mut u8;
                 let host_xcr0 = unsafe { fpu_enter(fpu, self.xcr0) };
+                // VT-x keeps the guest's DR6 nowhere: it lives in the CPU.
+                let own_dr6 = matches!(self.hw, Hw::Vmx(_));
+                unsafe { dr_enter(&self.dr, own_dr6) };
                 let r = match &mut self.hw {
                     Hw::Svm(s) => s.enter(&mut self.gprs, flush),
                     Hw::Vmx(v) => v.enter(&mut self.gprs, flush),
                 };
+                unsafe { dr_exit(&mut self.dr, own_dr6) };
                 unsafe { fpu_exit(fpu, host_xcr0) };
                 tlb.exit(cpu);
                 r
@@ -654,6 +661,32 @@ impl Vcpu {
     }
 
     /// The flag that stops an entry: see the field `kick`.
+    /// The guest's debug registers: DR0-DR3 and DR6, and DR7.
+    pub fn debug_regs(&self) -> (GuestDr, u64) {
+        match &self.hw {
+            Hw::Svm(s) => (
+                GuestDr {
+                    db: self.dr.db,
+                    dr6: s.r64(svm::DR6),
+                },
+                s.r64(svm::DR7),
+            ),
+            Hw::Vmx(v) => (self.dr, v.dr7()),
+        }
+    }
+
+    /// Set what [`Vcpu::debug_regs`] reads (`KVM_SET_DEBUGREGS`).
+    pub fn set_debug_regs(&mut self, dr: GuestDr, dr7: u64) {
+        self.dr = dr;
+        match &mut self.hw {
+            Hw::Svm(s) => {
+                s.w64(svm::DR6, dr.dr6);
+                s.w64(svm::DR7, dr7);
+            }
+            Hw::Vmx(v) => v.set_dr7(dr7),
+        }
+    }
+
     pub fn set_kick(&mut self, flag: alloc::sync::Arc<core::sync::atomic::AtomicBool>) {
         self.kick = Some(flag);
     }
@@ -972,6 +1005,110 @@ unsafe fn fpu_exit(area: *mut u8, host_xcr0: u64) {
     trapframe::fp_registers_clobbered();
 }
 
+/// The guest's debug registers that neither the VMCS nor the VMCB holds:
+/// DR0-DR3 always, and DR6 on VT-x (AMD-V keeps DR6 and DR7 in the VMCB,
+/// VT-x keeps DR7 in the VMCS).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestDr {
+    pub db: [u64; 4],
+    pub dr6: u64,
+}
+
+impl GuestDr {
+    /// DR0-DR3 zero, DR6 at its reset value.
+    pub const RESET: GuestDr = GuestDr {
+        db: [0; 4],
+        dr6: DR6_RESET,
+    };
+}
+
+/// DR6 with no breakpoint, single-step or task-switch bit set.
+const DR6_RESET: u64 = 0xffff_0ff0;
+/// DR7's L0-G3 enable bits.
+const DR7_ENABLES: u64 = 0xff;
+
+unsafe fn read_dr(i: usize) -> u64 {
+    let v: u64;
+    match i {
+        0 => core::arch::asm!("mov {}, dr0", out(reg) v, options(nomem, nostack, preserves_flags)),
+        1 => core::arch::asm!("mov {}, dr1", out(reg) v, options(nomem, nostack, preserves_flags)),
+        2 => core::arch::asm!("mov {}, dr2", out(reg) v, options(nomem, nostack, preserves_flags)),
+        3 => core::arch::asm!("mov {}, dr3", out(reg) v, options(nomem, nostack, preserves_flags)),
+        6 => core::arch::asm!("mov {}, dr6", out(reg) v, options(nomem, nostack, preserves_flags)),
+        _ => core::arch::asm!("mov {}, dr7", out(reg) v, options(nomem, nostack, preserves_flags)),
+    }
+    v
+}
+
+unsafe fn write_dr(i: usize, v: u64) {
+    match i {
+        0 => core::arch::asm!("mov dr0, {}", in(reg) v, options(nomem, nostack, preserves_flags)),
+        1 => core::arch::asm!("mov dr1, {}", in(reg) v, options(nomem, nostack, preserves_flags)),
+        2 => core::arch::asm!("mov dr2, {}", in(reg) v, options(nomem, nostack, preserves_flags)),
+        3 => core::arch::asm!("mov dr3, {}", in(reg) v, options(nomem, nostack, preserves_flags)),
+        6 => core::arch::asm!("mov dr6, {}", in(reg) v, options(nomem, nostack, preserves_flags)),
+        _ => core::arch::asm!("mov dr7, {}", in(reg) v, options(nomem, nostack, preserves_flags)),
+    }
+}
+
+/// Put the guest's DR0-DR3 (and, on VT-x, DR6) in the CPU right before the
+/// entry. Interrupts must be off.
+///
+/// The CPU has one set of debug registers, and neither VT-x nor AMD-V
+/// switches DR0-DR3: the guest ran with the host's, which this kernel keeps
+/// loaded with its executors' spine slots, and whatever the guest wrote
+/// there was left for the host to trap on. A guest Eclipse armed its own
+/// spine slots, took `#DB`s for addresses it never armed, reported four
+/// "smashes" of slots that still held the right value, stopped its timer
+/// callbacks, and then panicked on a `#DB` it could not place. The host is
+/// just as exposed: a guest controls what the host's watchpoints match.
+///
+/// The host's watchpoints go off first (DR7), so that no host instruction
+/// between here and the entry can match a guest address; the timer tick
+/// arms them again ([`crate::watchpoint::forget_this_cpu`]). A register
+/// that already holds the guest's value is not written: a write to a debug
+/// register serialises the CPU, and in the common case (a guest that set
+/// nothing, a CPU that entered it last) none is needed.
+unsafe fn dr_enter(g: &GuestDr, own_dr6: bool) {
+    let mut touched = false;
+    if read_dr(7) & DR7_ENABLES != 0 {
+        write_dr(7, 0x400);
+        touched = true;
+    }
+    for (i, &v) in g.db.iter().enumerate() {
+        if read_dr(i) != v {
+            write_dr(i, v);
+            touched = true;
+        }
+    }
+    if touched {
+        crate::watchpoint::forget_this_cpu();
+    }
+    if own_dr6 && read_dr(6) != g.dr6 {
+        write_dr(6, g.dr6);
+    }
+}
+
+/// Keep what the guest left in DR0-DR3 (and DR6 on VT-x), and leave the CPU
+/// safe for the host: no breakpoint enabled (VT-x already sets DR7 to 0x400
+/// on exit; AMD-V is made to match) and no stale match bit in DR6, which
+/// the host's `#DB` handler would otherwise pin on its own watchpoints.
+unsafe fn dr_exit(g: &mut GuestDr, own_dr6: bool) {
+    for (i, v) in g.db.iter_mut().enumerate() {
+        *v = read_dr(i);
+    }
+    let dr6 = read_dr(6);
+    if own_dr6 {
+        g.dr6 = dr6;
+    }
+    if read_dr(7) & DR7_ENABLES != 0 {
+        write_dr(7, 0x400);
+    }
+    if dr6 != DR6_RESET {
+        write_dr(6, DR6_RESET);
+    }
+}
+
 /// Contiguous frames, all bits set: the I/O and MSR permission maps every
 /// guest shares, which make every port and every MSR exit.
 fn all_ones(frames: usize) -> Option<Vec<PhysFrame>> {
@@ -1027,8 +1164,8 @@ mod svm {
     const CR4: usize = 0x548;
     const CR3: usize = 0x550;
     const CR0: usize = 0x558;
-    const DR7: usize = 0x560;
-    const DR6: usize = 0x568;
+    pub(super) const DR7: usize = 0x560;
+    pub(super) const DR6: usize = 0x568;
     pub(super) const RFLAGS: usize = 0x570;
     pub(super) const RIP: usize = 0x578;
     pub(super) const RSP: usize = 0x5d8;

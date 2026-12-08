@@ -30,7 +30,7 @@ use alloc::sync::Weak;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use kernel_hal::user::{UserInPtr, UserOutPtr};
-use kernel_hal::vcpu::{CpuidEntry, Exit, Regs, Sregs, Vcpu};
+use kernel_hal::vcpu::{CpuidEntry, Exit, GuestDr, Regs, Sregs, Vcpu};
 use kernel_hal::MMUFlags;
 use lock::Mutex;
 use zircon_object::hypervisor::Guest;
@@ -625,7 +625,6 @@ impl VmFd {
             })),
             run,
             run_sigmask: Mutex::new(None),
-            debugregs: Mutex::new(DEBUGREGS_RESET),
             apic: Mutex::new(Lapic::new(id as u32)),
             wake: EventBus::new(),
             kick,
@@ -1312,9 +1311,6 @@ pub struct VcpuFd {
     run: Arc<VmObject>,
     /// `KVM_SET_SIGNAL_MASK`: the signals blocked while `KVM_RUN` runs.
     run_sigmask: Mutex<Option<u64>>,
-    /// `struct kvm_debugregs` as user space last set it (db[4], dr6, dr7,
-    /// flags, reserved[9]). Kept, not loaded: no guest debugging yet.
-    debugregs: Mutex<[u64; 16]>,
     /// The local APIC (used when the VM's irqchip is split).
     apic: Mutex<Lapic>,
     /// Set (`READABLE`) when the vCPU has something to do: what a halted
@@ -1433,14 +1429,6 @@ enum Prep {
 
 /// `IA32_MCG_CAP`; `MCG_STATUS` and `MCG_CTL` follow it.
 const MSR_MCG_CAP: u32 = 0x179;
-
-/// DR6 and DR7 at reset; DR0-3 zero.
-const DEBUGREGS_RESET: [u64; 16] = {
-    let mut r = [0u64; 16];
-    r[4] = 0xffff_0ff0;
-    r[5] = 0x400;
-    r
-};
 
 impl VcpuFd {
     pub fn id(&self) -> u32 {
@@ -2342,7 +2330,11 @@ impl VcpuFd {
             // The guest's TSC is the host's (no offset or scaling yet).
             ioc::GET_TSC_KHZ => Ok((kernel_hal::cpu::tsc_hz() / 1000) as usize),
             ioc::GET_DEBUGREGS => {
-                let r = *self.debugregs.lock();
+                let (dr, dr7) = self.with(|st| Ok(st.hw.debug_regs()))?;
+                let mut r = [0u64; 16];
+                r[..4].copy_from_slice(&dr.db);
+                r[4] = dr.dr6;
+                r[5] = dr7;
                 UserOutPtr::<[u64; 16]>::from(arg).write(r)?;
                 Ok(0)
             }
@@ -2352,8 +2344,14 @@ impl VcpuFd {
                 if r[6] != 0 || r[4] >> 32 != 0 || r[5] >> 32 != 0 {
                     return Err(LxError::EINVAL);
                 }
-                *self.debugregs.lock() = r;
-                Ok(0)
+                let dr = GuestDr {
+                    db: [r[0], r[1], r[2], r[3]],
+                    dr6: r[4],
+                };
+                self.with(|st| {
+                    st.hw.set_debug_regs(dr, r[5]);
+                    Ok(0)
+                })
             }
             ioc::X86_SETUP_MCE => {
                 let cap: u64 = UserInPtr::<u64>::from(arg).read()?;
