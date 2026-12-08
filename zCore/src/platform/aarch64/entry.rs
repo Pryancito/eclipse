@@ -27,6 +27,11 @@ extern "C" fn rust_main(boot_info: &'static Aarch64BootInfo) -> ! {
         ap_fn: crate::secondary_main,
     };
     save_offset(boot_info.offset);
+    // The loader left a stub at EL2: take EL2 over now, before memory is set
+    // up and the loader's pages (where the stub lives) are reused.
+    if boot_info.el2_stub == rayboot::EL2_STUB_MAGIC {
+        kernel_hal::virt::take_el2(boot_info.offset);
+    }
     crate::primary_main(config);
     unreachable!()
 }

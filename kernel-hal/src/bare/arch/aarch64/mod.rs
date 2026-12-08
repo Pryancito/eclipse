@@ -7,6 +7,7 @@ pub mod smmuv3;
 pub mod smp;
 pub mod timer;
 pub mod trap;
+pub mod virt;
 pub mod vm;
 
 use crate::KCONFIG;
@@ -73,6 +74,13 @@ pub fn activate_kernel_page_table() {
 
 pub fn primary_init() {
     drivers::init();
+    // One `[kvm]` line: whether the kernel holds EL2. `kvm.selftest` also
+    // runs a tiny EL1 guest under stage 2.
+    {
+        let cmdline = cmdline();
+        virt::report(&cmdline);
+        virt::selftest_at_boot(&cmdline);
+    }
     // Bring up secondary cores now that the kernel page table and GIC are ready.
     smp::start_secondary_cores();
 }

@@ -1117,11 +1117,13 @@ impl super::LinuxRootfs {
 
             let boot_dir = inner.join("disk").join("EFI").join("Boot");
             dir::clear(&boot_dir).unwrap();
-            fs::copy(
-                fw_dir.join("aarch64_uefi.efi"),
-                boot_dir.join("bootaa64.efi"),
-            )
-            .unwrap();
+            // El cargador sale de `rayboot/` (en el repo): deja un stub en EL2
+            // para que el núcleo pueda usar la virtualización (KVM). Si no se
+            // puede compilar, se usa el precompilado 2.0.0, que arranca igual
+            // pero baja a EL1 sin stub: el núcleo dice entonces que no tiene EL2.
+            let loader = build_rayboot(&self.0.target().join("rayboot"))
+                .unwrap_or_else(|| fw_dir.join("aarch64_uefi.efi"));
+            fs::copy(loader, boot_dir.join("bootaa64.efi")).unwrap();
             fs::copy(fw_dir.join("Boot.json"), boot_dir.join("Boot.json")).unwrap();
         }
         // 生成镜像
@@ -1137,6 +1139,47 @@ impl super::LinuxRootfs {
             .arg(image)
             .arg("+5M")
             .invoke();
+    }
+}
+
+/// Compila el cargador UEFI de aarch64 desde `rayboot/` con su propio
+/// toolchain (`rayboot/rust-toolchain`). Devuelve la ruta del `.efi`, o `None`
+/// (con un aviso) si la compilación falla.
+fn build_rayboot(target_dir: &Path) -> Option<std::path::PathBuf> {
+    let src = PROJECT_DIR.join("rayboot");
+    let mut cmd = std::process::Command::new("cargo");
+    cmd.current_dir(&src)
+        // Las variables del cargo de fuera fijarían su toolchain y sus flags.
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .env_remove("RUSTC")
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env("KERNEL", "aarch64")
+        .args(["build", "--release", "--bin", "aarch64_uefi"])
+        .args(["--target", "aarch64-unknown-uefi"])
+        .args(["--features", "uefi_bin arm64 virt"])
+        .arg("-Zbuild-std=core,compiler_builtins,alloc")
+        .arg("-Zbuild-std-features=compiler-builtins-mem")
+        .arg("--target-dir")
+        .arg(target_dir);
+    match cmd.status() {
+        Ok(st) if st.success() => {
+            let efi = target_dir
+                .join("aarch64-unknown-uefi")
+                .join("release")
+                .join("aarch64_uefi.efi");
+            efi.exists().then_some(efi)
+        }
+        other => {
+            eprintln!(
+                "warning: rayboot could not be built ({other:?}); using the prebuilt \
+                 loader, which gives the kernel no EL2 (no KVM on aarch64)"
+            );
+            None
+        }
     }
 }
 

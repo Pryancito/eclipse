@@ -206,7 +206,7 @@ ISO_INITRAMFS := $(ARTIFACTS)/iso-initramfs$(VARIANT_SUFFIX).img
 # The variant's live SFS, which on aarch64 is what gets linked into the kernel
 # (`LinuxRootfs::live_image` in xtask writes exactly this path).
 LIVE_IMG := $(CURDIR)/zCore/$(ARCH)$(VARIANT_SUFFIX).img
-# The FAT tree `cargo image` stages for aarch64: the prebuilt rayboot and its
+# The FAT tree `cargo image` stages for aarch64: rayboot (built from rayboot/) and its
 # Boot.json, plus the `os` kernel that `make -C zCore build` drops beside them.
 AARCH64_DISK := $(CURDIR)/zCore/disk
 AARCH64_BOOT_DIR := $(AARCH64_DISK)/EFI/Boot
