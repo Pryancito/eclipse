@@ -641,6 +641,19 @@ fn clear_dir(dir: &Path) {
     match fs::remove_dir_all(dir) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        // What will not go can still be moved out of the way: the build
+        // goes on with an empty tree, and what was left is in a sibling for
+        // whoever wants to look at it. Seen building inside Eclipse, where
+        // the removal ended in ENOTEMPTY (os error 39).
+        Err(e) if move_aside(dir).is_some() => {
+            let aside = move_aside_name(dir);
+            eprintln!(
+                "warning: no se pudo vaciar {}: {e}; lo que quedaba esta ahora en {} \
+                 (borralo cuando quieras)",
+                dir.display(),
+                aside.display()
+            );
+        }
         Err(e) => panic!(
             "no se pudo vaciar {} para reconstruirlo: {e}. Lo que queda dentro de una \
              compilacion anterior acabaria en la imagen; borralo a mano (`rm -rf`) y vuelve \
@@ -653,6 +666,20 @@ fn clear_dir(dir: &Path) {
         "{} sigue existiendo despues de borrarlo: lo que queda dentro acabaria en la imagen",
         dir.display()
     );
+}
+
+/// Where [`move_aside`] puts `dir`: a sibling named after it and this process.
+fn move_aside_name(dir: &Path) -> std::path::PathBuf {
+    let name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    dir.with_file_name(format!("{name}.stale-{}", std::process::id()))
+}
+
+/// Rename `dir` to [`move_aside_name`], so a fresh one can be made in its place.
+fn move_aside(dir: &Path) -> Option<()> {
+    fs::rename(dir, move_aside_name(dir)).ok()
 }
 
 /// The drivers that run as processes, in `/bin`, by the start of their name.

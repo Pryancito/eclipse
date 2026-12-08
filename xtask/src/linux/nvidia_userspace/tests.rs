@@ -564,3 +564,42 @@ fn removing_takes_nvidias_files_and_links_and_leaves_the_rest() {
     );
     assert_eq!(remove_with(&f.rootfs, &f.plan), 0, "nothing left to take");
 }
+
+/// The pool's directory page is refused (403) now: the `Filename:` lines of
+/// a `Packages` index name the same files.
+#[test]
+fn the_package_index_names_the_deb_the_listing_used_to() {
+    let packages = "Package: libnvidia-compute-580\n\
+Version: 580.178.04-0ubuntu1\n\
+Filename: pool/restricted/n/nvidia-graphics-drivers-580/libnvidia-compute-580_580.178.04-0ubuntu1_amd64.deb\n\
+\n\
+Package: libnvidia-compute-580\n\
+Version: 580.178.04-0ubuntu2\n\
+Filename: pool/restricted/n/nvidia-graphics-drivers-580/libnvidia-compute-580_580.178.04-0ubuntu2_amd64.deb\n\
+\n\
+Package: libnvidia-compute-580\n\
+Filename: pool/restricted/n/nvidia-graphics-drivers-580/libnvidia-compute-580_580.95.05-0ubuntu1_amd64.deb\n\
+\n\
+Package: nvidia-utils-580\n\
+Filename: pool/restricted/n/nvidia-graphics-drivers-580/nvidia-utils-580_580.178.04-0ubuntu1_amd64.deb\n\
+\n\
+Package: libnvidia-compute-580\n\
+Filename: pool/restricted/n/nvidia-graphics-drivers-580-server/libnvidia-compute-580_580.178.04-0ubuntu1_amd64.deb\n";
+    assert_eq!(
+        indexed_debs(
+            packages,
+            "restricted/n/nvidia-graphics-drivers-580",
+            "libnvidia-compute-580_580.178.04-"
+        ),
+        vec![
+            "libnvidia-compute-580_580.178.04-0ubuntu1_amd64.deb".to_string(),
+            "libnvidia-compute-580_580.178.04-0ubuntu2_amd64.deb".to_string(),
+        ]
+    );
+    assert!(indexed_debs(
+        packages,
+        "restricted/n/nvidia-graphics-drivers-580",
+        "nvidia-smi_"
+    )
+    .is_empty());
+}
