@@ -143,6 +143,9 @@ pub struct Lapic {
     pub nmi: bool,
     /// An INIT to act on (reset the vCPU to wait for a SIPI).
     pub init: bool,
+    /// A SIPI (to `sipi_vector`) to act on once the vCPU is waiting for
+    /// one: it may arrive before the vCPU has acted on the INIT before it.
+    pub sipi: bool,
 }
 
 fn r(off: usize) -> usize {
@@ -165,6 +168,7 @@ impl Lapic {
             sipi_vector: 0,
             nmi: false,
             init: false,
+            sipi: false,
         };
         l.reset(id);
         l

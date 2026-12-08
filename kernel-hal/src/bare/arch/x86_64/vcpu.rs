@@ -197,6 +197,10 @@ pub enum Exit {
     Interrupt,
     /// The guest triple-faulted.
     Shutdown,
+    /// The guest wrote a KVM paravirtual clock MSR ([`pv_clock_msr`]):
+    /// the value is stored (and RIP past the WRMSR), the caller fills the
+    /// guest memory it names.
+    ClockMsr { msr: u32, value: u64 },
     /// The hardware refused the entry, or the guest did something not
     /// handled yet: the vendor's exit code and one more word.
     Unhandled { code: u64, info: u64 },
@@ -276,6 +280,13 @@ fn storable_msr(msr: u32) -> bool {
         | 0x179..=0x17b // MCG_CAP, MCG_STATUS, MCG_CTL
         | 0x400..=0x47f // machine-check banks
     )
+}
+
+/// KVM's paravirtual clock MSRs: the new and old wall clock and system
+/// time (`MSR_KVM_WALL_CLOCK_NEW` 0x4b564d00, `MSR_KVM_SYSTEM_TIME_NEW`
+/// 0x4b564d01, and 0x11 / 0x12): a write ends in [`Exit::ClockMsr`].
+pub fn pv_clock_msr(msr: u32) -> bool {
+    matches!(msr, 0x11 | 0x12 | 0x4b56_4d00 | 0x4b56_4d01)
 }
 
 /// One guest CPU. Use it from one thread at a time.
@@ -597,6 +608,9 @@ impl Vcpu {
                     let v = (self.gprs.rdx << 32) | (self.reg(Reg::Rax) & 0xffff_ffff);
                     if self.set_msr(msr, v) {
                         self.skip(2);
+                        if pv_clock_msr(msr) {
+                            return Exit::ClockMsr { msr, value: v };
+                        }
                     } else {
                         self.inject_gp();
                     }

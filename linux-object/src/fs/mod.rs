@@ -55,6 +55,8 @@ pub mod x86_insn;
 pub mod x86_irqchip;
 #[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
 pub mod x86_lapic;
+#[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
+pub mod x86_pvclock;
 pub mod yielding;
 
 #[cfg(feature = "mock-disk")]
