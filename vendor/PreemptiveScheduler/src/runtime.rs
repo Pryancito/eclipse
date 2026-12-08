@@ -933,11 +933,20 @@ pub fn kick_weak_turn(cpu: usize) {
         return;
     }
     WEAK_KICK[cpu].0.store(1, Ordering::SeqCst);
-    if SLEEPING_CPUS.load(Ordering::SeqCst) & (1 << cpu) != 0
-        && cpu != crate::arch::cpu_id() as usize
-    {
+    if cpu == crate::arch::cpu_id() as usize {
+        return;
+    }
+    if SLEEPING_CPUS.load(Ordering::SeqCst) & (1 << cpu) != 0 {
         WEAK_KICK_IPIS.fetch_add(1, Ordering::Relaxed);
         send_resched_ipi(cpu);
+    } else if !cpu_polling(cpu) {
+        // Busy with a task that computes -- a vCPU in its guest, a hog in
+        // user mode -- the CPU used to give the frame its turn only when
+        // that task's slice ran out: the answer to a disk or audio request
+        // sat there for a whole slice. A reschedule request makes it yield
+        // at its next trap, which the IPI brings now (coalesced, one per
+        // request still pending).
+        request_resched(cpu as u8);
     }
 }
 
@@ -6145,40 +6154,58 @@ mod resched_tests {
         assert!(found, "the poll sat out a second with a rescue pending");
     }
 
-    /// The kick of a parked frame's CPU: stored for a CPU that is awake,
-    /// which looks at it, and an interrupt for one that halted.
+    /// The kick of a parked frame's CPU: a reschedule request for a CPU
+    /// busy with a task, nothing more for one in the idle poll, which looks
+    /// at it, and an interrupt for one that halted.
     #[test]
-    fn a_weak_kick_interrupts_a_halted_cpu_and_only_that() {
+    fn a_weak_kick_interrupts_a_halted_cpu_and_asks_a_busy_one_to_yield() {
         let _g = fresh();
         let me = crate::arch::cpu_id() as usize;
         let peer = if me == 3 { 2 } else { 3 };
         WEAK_KICK[peer].0.store(0, Ordering::SeqCst);
         let (_, ipis_before) = weak_halt_stats();
-        // Busy: it sees the kick at the head of its loop.
+        // Busy computing (a vCPU in its guest): it is asked to yield at its
+        // next trap, and the IPI brings that trap now -- one IPI for any
+        // number of kicks while the request is pending.
         kick_weak_turn(peer);
         assert!(weak_kick_before_halt(peer), "the kick was not stored");
-        assert_eq!(kicks(), 0, "an IPI for a CPU that is running");
+        assert!(pending(peer), "a busy CPU was left to finish its slice");
+        assert_eq!(kicks(), 1, "no IPI for a busy CPU");
+        kick_weak_turn(peer);
+        assert_eq!(
+            kicks(),
+            1,
+            "a second IPI while the first request is pending"
+        );
+        assert_eq!(weak_halt_stats().1, ipis_before, "counted as a halt kick");
+        clear_need_resched(peer);
+        let base = kicks();
         // In the idle poll: the poll looks at the kick.
         WEAK_KICK[peer].0.store(0, Ordering::SeqCst);
         POLLING_CPUS.store(1 << peer, Ordering::SeqCst);
         kick_weak_turn(peer);
         assert!(weak_kick_before_halt(peer));
-        assert_eq!(kicks(), 0, "an IPI for a CPU polling before its halt");
+        assert_eq!(kicks(), base, "an IPI for a CPU polling before its halt");
         POLLING_CPUS.store(0, Ordering::SeqCst);
         // Halted: only an interrupt brings it out.
         WEAK_KICK[peer].0.store(0, Ordering::SeqCst);
         set_cpu_sleeping(peer, true);
         kick_weak_turn(peer);
         assert!(weak_kick_before_halt(peer));
-        assert_eq!(kicked(), 1 << peer, "a halted CPU slept through its kick");
-        assert_eq!(kicks(), 1);
+        assert_ne!(
+            kicked() & (1 << peer),
+            0,
+            "a halted CPU slept through its kick"
+        );
+        assert_eq!(kicks(), base + 1);
         assert_eq!(weak_halt_stats().1, ipis_before + 1);
         set_cpu_sleeping(peer, false);
         // From the CPU itself (an interrupt handler that ended its halt):
         // it is awake already.
         set_cpu_sleeping(me, true);
         kick_weak_turn(me);
-        assert_eq!(kicks(), 1, "a CPU sent itself an IPI");
+        assert_eq!(kicks(), base + 1, "a CPU sent itself an IPI");
+        clear_need_resched(peer);
         set_cpu_sleeping(me, false);
         WEAK_KICK[me].0.store(0, Ordering::SeqCst);
         WEAK_KICK[peer].0.store(0, Ordering::SeqCst);
