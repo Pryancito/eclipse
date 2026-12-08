@@ -670,7 +670,7 @@ static NvBool _eclipse_rm_sysmem_coherency_to_cached(NvU32 *pAttr, NvBool bSysme
         (s_eclipse_wc_sysmem_served_cached % 256) == 0)
     {
         NV_PRINTF(LEVEL_ERROR,
-                  "[eclipse] system memory asked with coherency %u served cached "
+                  "ECLIPSE-SYSMEM: system memory asked with coherency %u served cached "
                   "(GPU snoops it, as the CPU caches it): %u so far\n",
                   DRF_VAL(OS32, _ATTR, _COHERENCY, attr),
                   s_eclipse_wc_sysmem_served_cached);
