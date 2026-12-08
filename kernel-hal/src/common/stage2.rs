@@ -91,6 +91,18 @@ impl GuestTlb {
         self.running.fetch_and(!(1 << cpu), Ordering::SeqCst);
     }
 
+    /// CPU `cpu` called [`enter`](Self::enter) and then did NOT go into the
+    /// guest (a kick or a reschedule came first): leave, and forget that it
+    /// flushed. `enter` records the flush as done when it says one is due,
+    /// so an entry given up there must not keep that record, or the next
+    /// entry is told no flush is due and the guest runs on translations
+    /// that an `invalidate` in between took away (frames already free).
+    pub fn abort(&self, cpu: usize) {
+        self.flushed[cpu].store(u64::MAX, Ordering::SeqCst);
+        LAST_ROOT[cpu].store(0, Ordering::Relaxed);
+        self.exit(cpu);
+    }
+
     /// Make every CPU drop what it cached of this table before its next guest
     /// instruction, and return once no CPU can still use an old entry.
     pub fn invalidate(&self) {
@@ -320,17 +332,50 @@ mod tests {
 
     #[test]
     fn invalidate_kicks_a_running_cpu_and_waits_for_it() {
-        let t = GuestTlb::new();
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        let t = Arc::new(GuestTlb::new());
         t.enter(32, ROOT);
         let kicked = Cell::new(0u64);
-        // The "IPI" is the CPU leaving the guest: what the hardware does.
-        t.invalidate_with(|cpu| {
-            kicked.set(kicked.get() | 1 << cpu);
-            t.exit(cpu);
-        });
+        let left = Arc::new(AtomicBool::new(false));
+        // The "IPI" makes the CPU leave the guest a while later, on its own
+        // thread, as the hardware does: the wait has to see it go.
+        let cpu32 = {
+            let (t, left) = (t.clone(), left.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                left.store(true, Ordering::SeqCst);
+                t.exit(32);
+            })
+        };
+        t.invalidate_with(|cpu| kicked.set(kicked.get() | 1 << cpu));
+        assert!(
+            left.load(Ordering::SeqCst),
+            "invalidate returned while the CPU was still in the guest"
+        );
+        cpu32.join().unwrap();
         assert_eq!(kicked.get(), 1 << 32);
         assert!(t.enter(32, ROOT), "it flushes on the way back in");
         t.exit(32);
+    }
+
+    #[test]
+    fn an_entry_given_up_after_enter_still_flushes_next_time() {
+        let t = GuestTlb::new();
+        assert!(t.enter(36, ROOT));
+        t.exit(36);
+        t.invalidate_with(|_| panic!("no CPU is in the guest"));
+        // `enter` says a flush is due; the vCPU is kicked before it goes in.
+        assert!(t.enter(36, ROOT));
+        t.abort(36);
+        assert_eq!(t.running.load(Ordering::SeqCst) & 1 << 36, 0, "it left");
+        assert!(
+            t.enter(36, ROOT),
+            "the flush that was not done is still due on the real entry"
+        );
+        t.exit(36);
+        assert!(!t.enter(36, ROOT));
+        t.exit(36);
     }
 
     #[test]

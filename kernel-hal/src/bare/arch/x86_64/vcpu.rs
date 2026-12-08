@@ -558,11 +558,20 @@ impl Vcpu {
                 }
                 let cpu = crate::cpu::cpu_id() as usize;
                 let flush = tlb.enter(cpu, root);
-                if let Some(k) = &self.kick {
-                    if k.load(core::sync::atomic::Ordering::SeqCst) {
-                        tlb.exit(cpu);
-                        return Raw::Done(Exit::Interrupt);
-                    }
+                // Not going in after all: someone gave this vCPU something
+                // to look at, or a woken task waits for this CPU (a
+                // reschedule IPI taken while the vCPU was in the host, in
+                // `step` or a stage-2 fault, is otherwise forgotten, and the
+                // woken thread waits for the next tick that happens to land
+                // in the guest). `abort`, not `exit`: the flush `enter` asked
+                // for has not been done.
+                let kicked = self
+                    .kick
+                    .as_ref()
+                    .is_some_and(|k| k.load(core::sync::atomic::Ordering::SeqCst));
+                if kicked || crate::thread::need_resched_pending() {
+                    tlb.abort(cpu);
+                    return Raw::Done(Exit::Interrupt);
                 }
                 let fpu = phys_to_virt(self.fpu.paddr()) as *mut u8;
                 let host_xcr0 = unsafe { fpu_enter(fpu, self.xcr0) };
@@ -1547,9 +1556,17 @@ mod svm {
             unsafe { ((self.base() + TLB_CONTROL) as *mut u8).write_volatile(flush as u8) };
             self.w64(NRIP, 0);
             unsafe {
-                core::arch::asm!("clgi");
+                // With V_INTR_MASKING the host's interrupts reach (and end)
+                // the guest only if the host's IF was set at VMRUN: with it
+                // clear, a guest that never exits held its CPU for ever, deaf
+                // to ticks, kicks and shootdowns (a `jmp $` guest hung the
+                // whole machine once there were as many as CPUs). GIF=0 still
+                // keeps them off around VMRUN; they are taken once `stgi` and
+                // the caller's `without_interrupts` end. Linux's
+                // `__svm_vcpu_run` does the same.
+                core::arch::asm!("clgi", "sti");
                 eclipse_svm_run(gprs, self.vmcb.paddr() as u64, self.host.paddr() as u64);
-                core::arch::asm!("stgi");
+                core::arch::asm!("cli", "stgi");
             }
             self.decode()
         }
