@@ -358,6 +358,10 @@ static void deep_hung(int sig)
 static void deep_begin(const char *step)
 {
     deep_step = step;
+    // A mark for tools/cuda-probe/nvtrace.c, if it is preloaded; without
+    // it, a write to fd -1 does nothing.
+    if (write(-1, step, strlen(step)) < 0) {
+    }
     alarm(60);
 }
 

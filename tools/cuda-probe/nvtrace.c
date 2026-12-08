@@ -1,0 +1,190 @@
+// nvtrace: an LD_PRELOAD library that logs, with a timestamp and a thread
+// id, every ioctl, poll, sleep and yield a CUDA program makes, for a system
+// without ptrace (no strace). A test tool, so C.
+//
+//   cc -O2 -shared -fPIC -o /tmp/nvtrace.so tools/cuda-probe/nvtrace.c -ldl
+//   NVTRACE=/tmp/nv.txt LD_PRELOAD=/tmp/nvtrace.so /tmp/cuda-probe -d
+//
+// NVIDIA escapes (ioctl type 'F') are decoded: the escape number, and for
+// RM_CONTROL (0x2a) the control command, RM_ALLOC (0x2b) the class,
+// RM_FREE (0x29) the object. nvidia-uvm ioctls show their number. Every
+// call is logged twice, on entry ("> ") and on return ("< " with the
+// result), so a call that never returns shows as an entry alone. cuda-probe's
+// steps show as "step ..." lines.
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+
+static int log_fd = -1;
+
+static void say(const char *fmt, ...)
+{
+    if (log_fd == -2)
+        return;
+    if (log_fd == -1) {
+        const char *path = getenv("NVTRACE");
+        log_fd = open(path ? path : "/tmp/nvtrace.txt", O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
+        if (log_fd < 0) {
+            log_fd = -2;
+            return;
+        }
+    }
+    char line[256];
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    int n = snprintf(line, sizeof line, "%ld.%06ld %ld ", (long)t.tv_sec, t.tv_nsec / 1000, (long)syscall(SYS_gettid));
+    va_list ap;
+    va_start(ap, fmt);
+    n += vsnprintf(line + n, sizeof line - n, fmt, ap);
+    va_end(ap);
+    if (n > (int)sizeof line - 2)
+        n = sizeof line - 2;
+    line[n++] = '\n';
+    int saved = errno;
+    syscall(SYS_write, log_fd, line, n);
+    errno = saved;
+}
+
+// The real function behind `name`, looked up once.
+#define REAL(name, ret, ...)                                                                                 \
+    static ret (*real_##name)(__VA_ARGS__);                                                                  \
+    if (!real_##name)                                                                                        \
+        real_##name = (ret(*)(__VA_ARGS__))dlsym(RTLD_NEXT, #name);
+
+// What an NVIDIA escape is about: the control command, the class, or the
+// object, read from the start of its parameters.
+static void escape_detail(unsigned nr, void *arg, char *out, size_t len)
+{
+    const uint32_t *p = arg;
+    out[0] = 0;
+    if (!p)
+        return;
+    switch (nr) {
+    case 0x2a: // NVOS54: hClient, hObject, cmd
+        snprintf(out, len, " ctrl %#x obj %#x", p[2], p[1]);
+        break;
+    case 0x2b: // NVOS21/64: hRoot, hObjectParent, hObjectNew, hClass
+        snprintf(out, len, " class %#x new %#x", p[3], p[2]);
+        break;
+    case 0x29: // NVOS00: hRoot, hObjectParent, hObjectOld
+        snprintf(out, len, " free %#x", p[2]);
+        break;
+    }
+}
+
+int ioctl(int fd, unsigned long req, ...)
+{
+    va_list ap;
+    va_start(ap, req);
+    void *arg = va_arg(ap, void *);
+    va_end(ap);
+    REAL(ioctl, int, int, unsigned long, void *);
+    unsigned type = (req >> 8) & 0xff, nr = req & 0xff;
+    char detail[64] = "";
+    if (type == 'F')
+        escape_detail(nr, arg, detail, sizeof detail);
+    if (type == 'F')
+        say("> ioctl fd %d nv %#x%s", fd, nr, detail);
+    else
+        say("> ioctl fd %d req %#lx", fd, req);
+    int r = real_ioctl(fd, req, arg);
+    int e = errno;
+    // RM_CONTROL/ALLOC/FREE carry their RM status in the parameters.
+    if (type == 'F' && arg && (nr == 0x2a || nr == 0x2b || nr == 0x29)) {
+        const uint32_t *p = arg;
+        unsigned size = (req >> 16) & 0x3fff;
+        // NVOS54 and NVOS21 keep it at byte 28, NVOS64 (48 bytes) at 40,
+        // NVOS00 at 12.
+        uint32_t status = nr == 0x29 ? p[3] : nr == 0x2b && size >= 48 ? p[10] : p[7];
+        say("< ioctl fd %d nv %#x = %d status %#x", fd, nr, r, status);
+    } else {
+        say("< ioctl fd %d = %d%s", fd, r, r < 0 ? strerror(e) : "");
+    }
+    errno = e;
+    return r;
+}
+
+int poll(struct pollfd *fds, nfds_t n, int timeout)
+{
+    REAL(poll, int, struct pollfd *, nfds_t, int);
+    say("> poll n %lu fd0 %d timeout %d", (unsigned long)n, n ? fds[0].fd : -1, timeout);
+    int r = real_poll(fds, n, timeout);
+    int e = errno;
+    say("< poll = %d rev0 %#x", r, n ? fds[0].revents : 0);
+    errno = e;
+    return r;
+}
+
+int ppoll(struct pollfd *fds, nfds_t n, const struct timespec *t, const sigset_t *mask)
+{
+    REAL(ppoll, int, struct pollfd *, nfds_t, const struct timespec *, const sigset_t *);
+    say("> ppoll n %lu fd0 %d timeout %ld ms", (unsigned long)n, n ? fds[0].fd : -1,
+        t ? (long)(t->tv_sec * 1000 + t->tv_nsec / 1000000) : -1L);
+    int r = real_ppoll(fds, n, t, mask);
+    int e = errno;
+    say("< ppoll = %d rev0 %#x", r, n ? fds[0].revents : 0);
+    errno = e;
+    return r;
+}
+
+int nanosleep(const struct timespec *req, struct timespec *rem)
+{
+    REAL(nanosleep, int, const struct timespec *, struct timespec *);
+    say("> nanosleep %ld us", req ? (long)(req->tv_sec * 1000000 + req->tv_nsec / 1000) : -1L);
+    int r = real_nanosleep(req, rem);
+    say("< nanosleep = %d", r);
+    return r;
+}
+
+int clock_nanosleep(clockid_t clock, int flags, const struct timespec *req, struct timespec *rem)
+{
+    REAL(clock_nanosleep, int, clockid_t, int, const struct timespec *, struct timespec *);
+    say("> clock_nanosleep %ld us%s", req ? (long)(req->tv_sec * 1000000 + req->tv_nsec / 1000) : -1L,
+        flags ? " abs" : "");
+    int r = real_clock_nanosleep(clock, flags, req, rem);
+    say("< clock_nanosleep = %d", r);
+    return r;
+}
+
+int usleep(useconds_t us)
+{
+    REAL(usleep, int, useconds_t);
+    say("> usleep %u us", us);
+    int r = real_usleep(us);
+    say("< usleep = %d", r);
+    return r;
+}
+
+// A mark: cuda-probe writes each step's name to fd -1 (EBADF, nothing
+// happens without this library), so the steps show in the log.
+ssize_t write(int fd, const void *buf, size_t len)
+{
+    if (fd == -1) {
+        say("step %.*s", (int)(len > 100 ? 100 : len), (const char *)buf);
+        errno = EBADF;
+        return -1;
+    }
+    return syscall(SYS_write, fd, buf, len);
+}
+
+// sched_yield runs in tight loops: count it, log every 100000th.
+int sched_yield(void)
+{
+    REAL(sched_yield, int, void);
+    static unsigned long yields;
+    if (++yields % 100000 == 1)
+        say("sched_yield #%lu", yields);
+    return real_sched_yield();
+}
