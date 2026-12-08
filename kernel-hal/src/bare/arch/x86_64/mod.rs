@@ -12,6 +12,7 @@ mod smp;
 mod trap;
 mod vtd;
 
+pub mod vcpu;
 pub mod virt;
 
 pub mod config;

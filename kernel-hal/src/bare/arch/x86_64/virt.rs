@@ -28,19 +28,19 @@ use crate::mem::{phys_to_virt, PhysFrame};
 use crate::{MMUFlags, PhysAddr};
 
 const IA32_FEATURE_CONTROL: u32 = 0x3a;
-const IA32_VMX_BASIC: u32 = 0x480;
-const IA32_VMX_PROCBASED_CTLS: u32 = 0x482;
-const IA32_VMX_PROCBASED_CTLS2: u32 = 0x48b;
-const IA32_VMX_CR0_FIXED0: u32 = 0x486;
-const IA32_VMX_CR0_FIXED1: u32 = 0x487;
-const IA32_VMX_CR4_FIXED0: u32 = 0x488;
-const IA32_VMX_CR4_FIXED1: u32 = 0x489;
+pub(super) const IA32_VMX_BASIC: u32 = 0x480;
+pub(super) const IA32_VMX_PROCBASED_CTLS: u32 = 0x482;
+pub(super) const IA32_VMX_PROCBASED_CTLS2: u32 = 0x48b;
+pub(super) const IA32_VMX_CR0_FIXED0: u32 = 0x486;
+pub(super) const IA32_VMX_CR0_FIXED1: u32 = 0x487;
+pub(super) const IA32_VMX_CR4_FIXED0: u32 = 0x488;
+pub(super) const IA32_VMX_CR4_FIXED1: u32 = 0x489;
 const IA32_EFER: u32 = 0xc000_0080;
 const EFER_SVME: u64 = 1 << 12;
 const VM_CR: u32 = 0xc001_0114;
 const VM_HSAVE_PA: u32 = 0xc001_0117;
 
-fn rdmsr(msr: u32) -> u64 {
+pub(super) fn rdmsr(msr: u32) -> u64 {
     // SAFETY: every caller reads an MSR that CPUID said exists.
     unsafe { Msr::new(msr).read() }
 }
@@ -453,7 +453,7 @@ pub fn selftest_at_boot(cmdline: &str) {
 }
 
 /// VMCS field encodings used by the self-test (Intel SDM vol. 3, app. B).
-mod vmcs {
+pub(super) mod vmcs {
     pub const PIN_CONTROLS: u64 = 0x4000;
     pub const PROC_CONTROLS: u64 = 0x4002;
     pub const EXCEPTION_BITMAP: u64 = 0x4004;
@@ -539,14 +539,14 @@ mod vmcs {
     pub const GUEST_PHYS_ADDR: u64 = 0x2400;
 }
 
-const IA32_VMX_PINBASED_CTLS: u32 = 0x481;
-const IA32_VMX_EXIT_CTLS: u32 = 0x483;
-const IA32_VMX_ENTRY_CTLS: u32 = 0x484;
-const IA32_VMX_TRUE_PINBASED_CTLS: u32 = 0x48d;
-const IA32_VMX_TRUE_PROCBASED_CTLS: u32 = 0x48e;
-const IA32_VMX_TRUE_EXIT_CTLS: u32 = 0x48f;
-const IA32_VMX_TRUE_ENTRY_CTLS: u32 = 0x490;
-const IA32_VMX_EPT_VPID_CAP: u32 = 0x48c;
+pub(super) const IA32_VMX_PINBASED_CTLS: u32 = 0x481;
+pub(super) const IA32_VMX_EXIT_CTLS: u32 = 0x483;
+pub(super) const IA32_VMX_ENTRY_CTLS: u32 = 0x484;
+pub(super) const IA32_VMX_TRUE_PINBASED_CTLS: u32 = 0x48d;
+pub(super) const IA32_VMX_TRUE_PROCBASED_CTLS: u32 = 0x48e;
+pub(super) const IA32_VMX_TRUE_EXIT_CTLS: u32 = 0x48f;
+pub(super) const IA32_VMX_TRUE_ENTRY_CTLS: u32 = 0x490;
+pub(super) const IA32_VMX_EPT_VPID_CAP: u32 = 0x48c;
 const IA32_SYSENTER_CS: u32 = 0x174;
 const IA32_SYSENTER_ESP: u32 = 0x175;
 const IA32_SYSENTER_EIP: u32 = 0x176;
@@ -554,9 +554,9 @@ const IA32_FS_BASE: u32 = 0xc000_0100;
 const IA32_GS_BASE: u32 = 0xc000_0101;
 
 /// Carry or zero flag after a VMX instruction = it failed.
-const VMX_FAIL_FLAGS: u64 = (1 << 0) | (1 << 6);
+pub(super) const VMX_FAIL_FLAGS: u64 = (1 << 0) | (1 << 6);
 
-unsafe fn vmwrite(field: u64, value: u64) -> Result<(), u64> {
+pub(super) unsafe fn vmwrite(field: u64, value: u64) -> Result<(), u64> {
     let flags: u64;
     core::arch::asm!(
         "vmwrite {f}, {v}",
@@ -573,7 +573,7 @@ unsafe fn vmwrite(field: u64, value: u64) -> Result<(), u64> {
     }
 }
 
-unsafe fn vmread(field: u64) -> u64 {
+pub(super) unsafe fn vmread(field: u64) -> u64 {
     let value: u64;
     core::arch::asm!("vmread {v}, {f}", f = in(reg) field, v = out(reg) value);
     value
@@ -664,7 +664,7 @@ unsafe fn vmx_setup_and_run(ept_root: u64, mt: u64) -> SelftestResult {
 }
 
 /// What a VM exit clobbers of the host and [`vmx_enter`] puts back.
-struct VmxHost {
+pub(super) struct VmxHost {
     gdtr: DescPtr,
     idtr: DescPtr,
     tr: u16,
@@ -697,33 +697,7 @@ unsafe fn vmx_setup(ept_root: u64, mt: u64) -> Result<VmxHost, SelftestResult> {
         cap(IA32_VMX_ENTRY_CTLS, IA32_VMX_TRUE_ENTRY_CTLS),
     );
 
-    // Host state: what this CPU runs with right now.
-    let mut gdtr = DescPtr { limit: 0, base: 0 };
-    let mut idtr = DescPtr { limit: 0, base: 0 };
-    core::arch::asm!("sgdt [{}]", in(reg) &mut gdtr, options(nostack));
-    core::arch::asm!("sidt [{}]", in(reg) &mut idtr, options(nostack));
-    let (cs, ss, ds, es, fs, gs, tr): (u16, u16, u16, u16, u16, u16, u16);
-    core::arch::asm!(
-        "mov {0:x}, cs", "mov {1:x}, ss", "mov {2:x}, ds", "mov {3:x}, es",
-        "mov {4:x}, fs", "mov {5:x}, gs", "str {6:x}",
-        out(reg) cs, out(reg) ss, out(reg) ds, out(reg) es,
-        out(reg) fs, out(reg) gs, out(reg) tr,
-        options(nomem, nostack),
-    );
-    let gdt_base = gdtr.base;
-    let tr_desc = (gdt_base + (tr as u64 & !7)) as *mut u8;
-    let tr_base = (tr_desc.add(2) as *const u16).read_unaligned() as u64
-        | (tr_desc.add(4).read() as u64) << 16
-        | (tr_desc.add(7).read() as u64) << 24
-        | ((tr_desc.add(8) as *const u32).read_unaligned() as u64) << 32;
-    let tr_limit = (tr_desc as *const u16).read_unaligned() as u64
-        | ((tr_desc.add(6).read() & 0xf) as u64) << 16;
-    let (cr0, cr3, cr4): (u64, u64, u64);
-    core::arch::asm!(
-        "mov {}, cr0", "mov {}, cr3", "mov {}, cr4",
-        out(reg) cr0, out(reg) cr3, out(reg) cr4,
-        options(nomem, nostack),
-    );
+    let host = vmx_write_host().map_err(|f| SelftestResult::VmxFailed("vmwrite", f))?;
 
     // Guest CR0/CR4 must sit inside the fixed bits; unrestricted guest
     // frees PE and PG, which this guest sets anyway.
@@ -731,7 +705,6 @@ unsafe fn vmx_setup(ept_root: u64, mt: u64) -> Result<VmxHost, SelftestResult> {
     let guest_cr0 = fix(0x8000_0031, IA32_VMX_CR0_FIXED0, IA32_VMX_CR0_FIXED1);
     let guest_cr4 = fix(1 << 4, IA32_VMX_CR4_FIXED0, IA32_VMX_CR4_FIXED1);
 
-    let sel = |s: u16| (s & !7) as u64;
     let fields: &[(u64, u64)] = &[
         (vmcs::PIN_CONTROLS, pin as u64),
         (vmcs::PROC_CONTROLS, proc1 as u64),
@@ -751,26 +724,6 @@ unsafe fn vmx_setup(ept_root: u64, mt: u64) -> Result<VmxHost, SelftestResult> {
         // EPT: memory type, 4-level walk (3 = levels - 1).
         (vmcs::EPT_POINTER, ept_root | mt | (3 << 3)),
         (vmcs::LINK_POINTER, u64::MAX),
-        // Host.
-        (vmcs::HOST_CR0, cr0),
-        (vmcs::HOST_CR3, cr3),
-        (vmcs::HOST_CR4, cr4),
-        (vmcs::HOST_CS_SEL, sel(cs)),
-        (vmcs::HOST_SS_SEL, sel(ss)),
-        (vmcs::HOST_DS_SEL, sel(ds)),
-        (vmcs::HOST_ES_SEL, sel(es)),
-        (vmcs::HOST_FS_SEL, sel(fs)),
-        (vmcs::HOST_GS_SEL, sel(gs)),
-        (vmcs::HOST_TR_SEL, sel(tr)),
-        (vmcs::HOST_FS_BASE, rdmsr(IA32_FS_BASE)),
-        (vmcs::HOST_GS_BASE, rdmsr(IA32_GS_BASE)),
-        (vmcs::HOST_TR_BASE, tr_base),
-        (vmcs::HOST_GDTR_BASE, gdtr.base),
-        (vmcs::HOST_IDTR_BASE, idtr.base),
-        (vmcs::HOST_SYSENTER_CS, rdmsr(IA32_SYSENTER_CS)),
-        (vmcs::HOST_SYSENTER_ESP, rdmsr(IA32_SYSENTER_ESP)),
-        (vmcs::HOST_SYSENTER_EIP, rdmsr(IA32_SYSENTER_EIP)),
-        (vmcs::HOST_EFER, rdmsr(IA32_EFER)),
         // Guest: 32-bit flat protected mode with its own paging.
         (vmcs::GUEST_CR0, guest_cr0),
         (vmcs::GUEST_CR3, GUEST_PD),
@@ -823,6 +776,65 @@ unsafe fn vmx_setup(ept_root: u64, mt: u64) -> Result<VmxHost, SelftestResult> {
         }
     }
 
+    Ok(host)
+}
+
+/// Write this CPU's host state into the current VMCS, all of it but
+/// HOST_RSP and HOST_RIP, and return what a VM exit leaves wrong for
+/// [`vmx_restore_host`].
+pub(super) unsafe fn vmx_write_host() -> Result<VmxHost, u64> {
+    // Host state: what this CPU runs with right now.
+    let mut gdtr = DescPtr { limit: 0, base: 0 };
+    let mut idtr = DescPtr { limit: 0, base: 0 };
+    core::arch::asm!("sgdt [{}]", in(reg) &mut gdtr, options(nostack));
+    core::arch::asm!("sidt [{}]", in(reg) &mut idtr, options(nostack));
+    let (cs, ss, ds, es, fs, gs, tr): (u16, u16, u16, u16, u16, u16, u16);
+    core::arch::asm!(
+        "mov {0:x}, cs", "mov {1:x}, ss", "mov {2:x}, ds", "mov {3:x}, es",
+        "mov {4:x}, fs", "mov {5:x}, gs", "str {6:x}",
+        out(reg) cs, out(reg) ss, out(reg) ds, out(reg) es,
+        out(reg) fs, out(reg) gs, out(reg) tr,
+        options(nomem, nostack),
+    );
+    let gdt_base = gdtr.base;
+    let tr_desc = (gdt_base + (tr as u64 & !7)) as *mut u8;
+    let tr_base = (tr_desc.add(2) as *const u16).read_unaligned() as u64
+        | (tr_desc.add(4).read() as u64) << 16
+        | (tr_desc.add(7).read() as u64) << 24
+        | ((tr_desc.add(8) as *const u32).read_unaligned() as u64) << 32;
+    let tr_limit = (tr_desc as *const u16).read_unaligned() as u64
+        | ((tr_desc.add(6).read() & 0xf) as u64) << 16;
+    let (cr0, cr3, cr4): (u64, u64, u64);
+    core::arch::asm!(
+        "mov {}, cr0", "mov {}, cr3", "mov {}, cr4",
+        out(reg) cr0, out(reg) cr3, out(reg) cr4,
+        options(nomem, nostack),
+    );
+
+    let sel = |s: u16| (s & !7) as u64;
+    for (f, v) in [
+        (vmcs::HOST_CR0, cr0),
+        (vmcs::HOST_CR3, cr3),
+        (vmcs::HOST_CR4, cr4),
+        (vmcs::HOST_CS_SEL, sel(cs)),
+        (vmcs::HOST_SS_SEL, sel(ss)),
+        (vmcs::HOST_DS_SEL, sel(ds)),
+        (vmcs::HOST_ES_SEL, sel(es)),
+        (vmcs::HOST_FS_SEL, sel(fs)),
+        (vmcs::HOST_GS_SEL, sel(gs)),
+        (vmcs::HOST_TR_SEL, sel(tr)),
+        (vmcs::HOST_FS_BASE, rdmsr(IA32_FS_BASE)),
+        (vmcs::HOST_GS_BASE, rdmsr(IA32_GS_BASE)),
+        (vmcs::HOST_TR_BASE, tr_base),
+        (vmcs::HOST_GDTR_BASE, gdtr.base),
+        (vmcs::HOST_IDTR_BASE, idtr.base),
+        (vmcs::HOST_SYSENTER_CS, rdmsr(IA32_SYSENTER_CS)),
+        (vmcs::HOST_SYSENTER_ESP, rdmsr(IA32_SYSENTER_ESP)),
+        (vmcs::HOST_SYSENTER_EIP, rdmsr(IA32_SYSENTER_EIP)),
+        (vmcs::HOST_EFER, rdmsr(IA32_EFER)),
+    ] {
+        vmwrite(f, v)?;
+    }
     Ok(VmxHost {
         gdtr,
         idtr,
@@ -830,6 +842,19 @@ unsafe fn vmx_setup(ept_root: u64, mt: u64) -> Result<VmxHost, SelftestResult> {
         tr_desc,
         tr_limit,
     })
+}
+
+/// Put back what a VM exit leaves wrong: GDTR/IDTR limits (0xffff) and the
+/// TR limit (0x67; this kernel's TSS carries an I/O bitmap past it: clear
+/// the busy bit, then reload TR).
+pub(super) unsafe fn vmx_restore_host(host: &VmxHost) {
+    core::arch::asm!("lgdt [{}]", in(reg) &host.gdtr, options(nostack));
+    core::arch::asm!("lidt [{}]", in(reg) &host.idtr, options(nostack));
+    if host.tr_limit > 0x67 {
+        let access = host.tr_desc.add(5);
+        access.write(access.read() & !0x02);
+        core::arch::asm!("ltr {0:x}", in(reg) host.tr, options(nostack));
+    }
 }
 
 /// Enter the guest of the current VMCS (`VMLAUNCH` the first time, then
@@ -868,16 +893,7 @@ unsafe fn vmx_enter(
         inout("rax") rax => guest_rax,
     );
 
-    // A VM exit leaves GDTR/IDTR limits at 0xffff and the TR limit at
-    // 0x67; this kernel's TSS carries an I/O bitmap past 0x67, so put
-    // the real limits back (TR: clear the busy bit, then reload).
-    core::arch::asm!("lgdt [{}]", in(reg) &host.gdtr, options(nostack));
-    core::arch::asm!("lidt [{}]", in(reg) &host.idtr, options(nostack));
-    if host.tr_limit > 0x67 {
-        let access = host.tr_desc.add(5);
-        access.write(access.read() & !0x02);
-        core::arch::asm!("ltr {0:x}", in(reg) host.tr, options(nostack));
-    }
+    vmx_restore_host(host);
 
     if failed != 0 {
         return Err(SelftestResult::VmxFailed(
