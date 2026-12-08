@@ -80,6 +80,9 @@ default-members = ["xtask"]
 exclude = [
     "zircon-user",
     "rboot",
+    # aarch64 UEFI loader (vendored rayboot, built with its own pinned
+    # nightly: see rayboot/rust-toolchain).
+    "rayboot",
     "vendor/PreemptiveScheduler",
     # Path-patched vendor crates (see the `[patch]` tables below) that carry no
     # `[workspace]` table of their own. Without listing them here `cargo fmt

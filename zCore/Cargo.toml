@@ -113,7 +113,8 @@ sbi-rt = { version = "0.0.2", features = ["legacy"] }
 
 # Bare-metal mode on aarch64
 [target.'cfg(all(target_os = "none", target_arch = "aarch64"))'.dependencies]
-rayboot = { git = "https://github.com/Luchangcheng2333/rayboot", rev = "b19c6c3" }
+# Vendored (aarch64 UEFI loader, EL2 stub): only `Aarch64BootInfo` is used here.
+rayboot = { path = "../rayboot" }
 
 # Bare-metal mode on x86_64
 [target.'cfg(all(target_os = "none", target_arch = "x86_64"))'.dependencies]
