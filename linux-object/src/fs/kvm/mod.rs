@@ -69,6 +69,16 @@ pub mod ioc {
     pub const SET_XSAVE: u32 = 0x5000_aea5;
     pub const GET_XCRS: u32 = 0x8188_aea6;
     pub const SET_XCRS: u32 = 0x4188_aea7;
+    pub const SET_SIGNAL_MASK: u32 = 0x4004_ae8b;
+    pub const GET_TSC_KHZ: u32 = 0xaea3;
+    pub const GET_DEBUGREGS: u32 = 0x8080_aea1;
+    pub const SET_DEBUGREGS: u32 = 0x4080_aea2;
+    pub const X86_SETUP_MCE: u32 = 0x4008_ae9c;
+    pub const X86_GET_MCE_CAP_SUPPORTED: u32 = 0x8008_ae9d;
+    pub const IOEVENTFD: u32 = 0x4040_ae79;
+    pub const GET_DIRTY_LOG: u32 = 0x4010_ae42;
+    pub const GET_CLOCK: u32 = 0x8030_ae7c;
+    pub const SET_CLOCK: u32 = 0x4030_ae7b;
 }
 
 /// `KVM_API_VERSION`.
@@ -85,20 +95,46 @@ pub const MAX_VCPUS: usize = 64;
 pub const MAX_SLOTS: u32 = 509;
 
 /// `KVM_CAP_*` this kernel answers yes to (and with what).
+///
+/// No `IRQCHIP`: the PIC, the IOAPIC and the local APICs stay in user
+/// space (QEMU's `kernel-irqchip=off`), which QEMU picks by itself when the
+/// capability is missing. `SIGNAL_MSI` and `IRQ_ROUTING` are on QEMU's list
+/// of required capabilities but only used with an in-kernel irqchip.
 fn check_extension(cap: usize) -> usize {
     match cap {
         3 => 1,                   // USER_MEMORY
+        4 => 1,                   // SET_TSS_ADDR
+        7 => 1,                   // EXT_CPUID
         9 => MAX_VCPUS,           // NR_VCPUS
         10 => MAX_SLOTS as usize, // NR_MEMSLOTS
-        19 => 1,                  // SET_TSS_ADDR
-        29 => 1,                  // EXT_CPUID
+        14 => 1,                  // MP_STATE
+        21 => 1,                  // DESTROY_MEMORY_REGION_WORKS
+        25 => 1,                  // IRQ_ROUTING
+        30 => 1,                  // JOIN_MEMORY_REGIONS_WORKS
+        31 => MCE_BANKS as usize, // MCE
+        36 => 1,                  // IOEVENTFD
+        37 => 1,                  // SET_IDENTITY_MAP_ADDR
+        39 => 1,                  // ADJUST_CLOCK
+        40 => 1,                  // INTERNAL_ERROR_DATA
         41 => 1,                  // VCPU_EVENTS
+        50 => 1,                  // DEBUGREGS
+        51 => 1,                  // X86_ROBUST_SINGLESTEP
         55 => 1,                  // XSAVE
         56 => 1,                  // XCRS
+        61 => 1,                  // GET_TSC_KHZ
         66 => MAX_VCPUS,          // MAX_VCPUS
+        77 => 1,                  // SIGNAL_MSI
+        81 => 1,                  // READONLY_MEM
+        122 => 1,                 // IOEVENTFD_ANY_LENGTH
         _ => 0,
     }
 }
+
+/// Machine-check banks a guest may have (`KVM_MAX_MCE_BANKS`).
+const MCE_BANKS: u64 = 32;
+/// `MCG_CTL_P | MCG_SER_P`: what `KVM_X86_SETUP_MCE` accepts beyond the
+/// bank count, as KVM.
+const MCE_CAP_SUPPORTED: u64 = (1 << 8) | (1 << 24);
 
 // ------------------------------------------------------------- /dev/kvm
 
@@ -172,6 +208,10 @@ pub fn kvm_dev_ioctl(cmd: u32, arg: usize) -> LxResult<usize> {
         ioc::GET_VCPU_MMAP_SIZE => Ok(VCPU_MMAP_SIZE),
         ioc::GET_SUPPORTED_CPUID => write_cpuid2(arg, &supported_cpuid()),
         ioc::GET_MSR_INDEX_LIST => write_msr_list(arg, SAVED_MSRS),
+        ioc::X86_GET_MCE_CAP_SUPPORTED => {
+            UserOutPtr::<u64>::from(arg).write(MCE_CAP_SUPPORTED | MCE_BANKS)?;
+            Ok(0)
+        }
         _ => Err(LxError::ENOTTY),
     }
 }
@@ -281,6 +321,10 @@ fn supported_cpuid() -> Vec<CpuidEntry> {
                 e.ecx |= 1 << 31;
             }
             0x8000_0001 => e.ecx &= !(1 << 2), // SVM
+            // No virtual PMU: its counters are not saved or switched.
+            0xa => {
+                (e.eax, e.ebx, e.ecx, e.edx) = (0, 0, 0, 0);
+            }
             _ => {}
         }
     }
@@ -309,8 +353,68 @@ struct MemoryRegion {
     userspace_addr: u64,
 }
 
+/// `KVM_MEM_LOG_DIRTY_PAGES`: accepted, and every page of the slot is
+/// reported dirty (no write tracking yet): right for QEMU's display, which
+/// then redraws all of it, and for anything else only slower.
+const MEM_LOG_DIRTY_PAGES: u32 = 1 << 0;
 /// `KVM_MEM_READONLY`.
 const MEM_READONLY: u32 = 1 << 1;
+
+/// `struct kvm_ioeventfd`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct IoEventFdArgs {
+    pub datamatch: u64,
+    pub addr: u64,
+    pub len: u32,
+    pub fd: i32,
+    pub flags: u32,
+    pub pad: [u8; 36],
+}
+
+impl Default for IoEventFdArgs {
+    fn default() -> Self {
+        IoEventFdArgs {
+            datamatch: 0,
+            addr: 0,
+            len: 0,
+            fd: -1,
+            flags: 0,
+            pad: [0; 36],
+        }
+    }
+}
+
+/// `KVM_IOEVENTFD_FLAG_*`.
+const IOEVENTFD_DATAMATCH: u32 = 1 << 0;
+const IOEVENTFD_PIO: u32 = 1 << 1;
+const IOEVENTFD_DEASSIGN: u32 = 1 << 2;
+
+/// A guest write that signals an eventfd instead of stopping the vCPU
+/// (`KVM_IOEVENTFD`): how QEMU's virtio devices hear a queue notification
+/// on their own thread.
+struct IoEvent {
+    pio: bool,
+    addr: u64,
+    /// 0: any length.
+    len: u32,
+    datamatch: Option<u64>,
+    efd: Arc<crate::fs::eventfd::EventFd>,
+}
+
+impl IoEvent {
+    fn matches(&self, pio: bool, addr: u64, len: u32, value: u64) -> bool {
+        let mask = if len >= 8 {
+            u64::MAX
+        } else {
+            (1u64 << (len * 8)) - 1
+        };
+        self.pio == pio
+            && self.addr == addr
+            && (self.len == 0 || self.len == len)
+            && self.datamatch.is_none_or(|d| d & mask == value & mask)
+    }
+}
 
 /// A VM's descriptor.
 pub struct VmFd {
@@ -319,6 +423,10 @@ pub struct VmFd {
     guest: Arc<Guest>,
     slots: Mutex<BTreeMap<u32, Slot>>,
     vcpus: Mutex<Vec<u32>>,
+    ioevents: Mutex<Vec<IoEvent>>,
+    /// `KVM_SET_CLOCK`: what to add to the host's monotonic clock (ns) for
+    /// the guest's `kvmclock`.
+    clock_offset: Mutex<i64>,
 }
 
 impl_kobject!(VmFd);
@@ -336,6 +444,8 @@ impl VmFd {
             guest,
             slots: Mutex::new(BTreeMap::new()),
             vcpus: Mutex::new(Vec::new()),
+            ioevents: Mutex::new(Vec::new()),
+            clock_offset: Mutex::new(0),
         }))
     }
 
@@ -368,6 +478,8 @@ impl VmFd {
                 pending: Pending::None,
             })),
             run,
+            run_sigmask: Mutex::new(None),
+            debugregs: Mutex::new(DEBUGREGS_RESET),
         }))
     }
 
@@ -385,7 +497,7 @@ impl VmFd {
             r.userspace_addr as usize,
         );
         if (r.slot & 0xffff) >= MAX_SLOTS
-            || r.flags & !MEM_READONLY != 0
+            || r.flags & !(MEM_READONLY | MEM_LOG_DIRTY_PAGES) != 0
             || !gpa.is_multiple_of(PAGE_SIZE)
             || !size.is_multiple_of(PAGE_SIZE)
             || !uaddr.is_multiple_of(PAGE_SIZE)
@@ -443,10 +555,123 @@ impl VmFd {
         Ok(0)
     }
 
+    /// `KVM_IOEVENTFD`, with the eventfd its `fd` names already looked up
+    /// (`None` when that is not an eventfd).
+    pub fn ioeventfd(
+        &self,
+        a: &IoEventFdArgs,
+        efd: Option<Arc<crate::fs::eventfd::EventFd>>,
+    ) -> LxResult<usize> {
+        let pio = a.flags & IOEVENTFD_PIO != 0;
+        if a.flags & !(IOEVENTFD_DATAMATCH | IOEVENTFD_PIO | IOEVENTFD_DEASSIGN) != 0
+            || !matches!(a.len, 0 | 1 | 2 | 4 | 8)
+            // Any length cannot match data, and port I/O has a length.
+            || (a.len == 0 && (pio || a.flags & IOEVENTFD_DATAMATCH != 0))
+            || (pio && a.addr > 0xffff)
+            || a.addr.checked_add(a.len as u64).is_none()
+        {
+            return Err(LxError::EINVAL);
+        }
+        let efd = efd.ok_or(LxError::EBADF)?;
+        let datamatch = (a.flags & IOEVENTFD_DATAMATCH != 0).then_some(a.datamatch);
+        let mut list = self.ioevents.lock();
+        let same = |e: &IoEvent| {
+            e.pio == pio
+                && e.addr == a.addr
+                && e.len == a.len
+                && e.datamatch == datamatch
+                && Arc::ptr_eq(&e.efd, &efd)
+        };
+        if a.flags & IOEVENTFD_DEASSIGN != 0 {
+            let before = list.len();
+            list.retain(|e| !same(e));
+            return if list.len() < before {
+                Ok(0)
+            } else {
+                Err(LxError::ENOENT)
+            };
+        }
+        // Two registrations that one write could both match are refused,
+        // as in KVM.
+        if list.iter().any(|e| {
+            e.pio == pio
+                && e.addr == a.addr
+                && (e.len == 0 || a.len == 0 || e.len == a.len)
+                && (e.datamatch.is_none() || datamatch.is_none() || e.datamatch == datamatch)
+        }) {
+            return Err(LxError::EEXIST);
+        }
+        if list.len() >= 1000 {
+            return Err(LxError::ENOSPC);
+        }
+        list.push(IoEvent {
+            pio,
+            addr: a.addr,
+            len: a.len,
+            datamatch,
+            efd,
+        });
+        Ok(0)
+    }
+
+    /// Signal the eventfd a guest write is registered for: `true` when
+    /// one took it, and the vCPU goes on without user space.
+    fn ioevent(&self, pio: bool, addr: u64, len: u32, value: u64) -> bool {
+        let list = self.ioevents.lock();
+        match list.iter().find(|e| e.matches(pio, addr, len, value)) {
+            Some(e) => {
+                e.efd.signal(1);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// `KVM_GET_DIRTY_LOG`: `struct kvm_dirty_log { u32 slot; u32 pad;
+    /// u64 dirty_bitmap; }`. Every page reads as dirty (see
+    /// [`MEM_LOG_DIRTY_PAGES`]).
+    fn dirty_log(&self, arg: usize) -> LxResult<usize> {
+        let a: [u64; 2] = UserInPtr::<[u64; 2]>::from(arg).read()?;
+        let slot = a[0] as u32;
+        let size = self
+            .slots
+            .lock()
+            .get(&slot)
+            .map(|s| s.size)
+            .ok_or(LxError::ENOENT)?;
+        let pages = size / PAGE_SIZE;
+        let words = pages.div_ceil(64);
+        let mut bits: Vec<u64> = Vec::new();
+        bits.try_reserve_exact(words).map_err(|_| LxError::ENOMEM)?;
+        bits.resize(words, u64::MAX);
+        if !pages.is_multiple_of(64) {
+            bits[words - 1] = (1u64 << (pages % 64)) - 1;
+        }
+        UserOutPtr::<u64>::from(a[1] as usize).write_array(&bits)?;
+        Ok(0)
+    }
+
     /// The VM ioctls that need no fd table.
     fn vm_ioctl(&self, cmd: u32, arg: usize) -> LxResult<usize> {
         match cmd {
             ioc::CHECK_EXTENSION => Ok(check_extension(arg)),
+            ioc::GET_DIRTY_LOG => self.dirty_log(arg),
+            // `struct kvm_clock_data { u64 clock; u32 flags; u32 pad0; u64
+            // realtime; u64 host_tsc; u32 pad[4]; }`: flags 0 (no
+            // realtime, no host TSC), as an old KVM.
+            ioc::GET_CLOCK => {
+                let now = kernel_hal::timer::timer_now().as_nanos() as i64;
+                let mut d = [0u64; 6];
+                d[0] = now.wrapping_add(*self.clock_offset.lock()) as u64;
+                UserOutPtr::<[u64; 6]>::from(arg).write(d)?;
+                Ok(0)
+            }
+            ioc::SET_CLOCK => {
+                let d: [u64; 6] = UserInPtr::<[u64; 6]>::from(arg).read()?;
+                let now = kernel_hal::timer::timer_now().as_nanos() as i64;
+                *self.clock_offset.lock() = (d[0] as i64).wrapping_sub(now);
+                Ok(0)
+            }
             // Real-mode emulation scratch pages for old VT-x without
             // unrestricted guest; not needed here (it is required).
             ioc::SET_TSS_ADDR | ioc::SET_IDENTITY_MAP_ADDR => Ok(0),
@@ -473,6 +698,11 @@ pub struct VcpuFd {
     state: Mutex<Option<VcpuState>>,
     /// `struct kvm_run` and the I/O page.
     run: Arc<VmObject>,
+    /// `KVM_SET_SIGNAL_MASK`: the signals blocked while `KVM_RUN` runs.
+    run_sigmask: Mutex<Option<u64>>,
+    /// `struct kvm_debugregs` as user space last set it (db[4], dr6, dr7,
+    /// flags, reserved[9]). Kept, not loaded: no guest debugging yet.
+    debugregs: Mutex<[u64; 16]>,
 }
 
 impl_kobject!(VcpuFd);
@@ -513,9 +743,26 @@ enum Step {
     Yield,
 }
 
+/// `IA32_MCG_CAP`; `MCG_STATUS` and `MCG_CTL` follow it.
+const MSR_MCG_CAP: u32 = 0x179;
+
+/// DR6 and DR7 at reset; DR0-3 zero.
+const DEBUGREGS_RESET: [u64; 16] = {
+    let mut r = [0u64; 16];
+    r[4] = 0xffff_0ff0;
+    r[5] = 0x400;
+    r
+};
+
 impl VcpuFd {
     pub fn id(&self) -> u32 {
         self.id
+    }
+
+    /// The signal mask `KVM_RUN` runs with, if `KVM_SET_SIGNAL_MASK` set
+    /// one.
+    pub fn run_sigmask(&self) -> Option<u64> {
+        *self.run_sigmask.lock()
     }
 
     fn put32(&self, off: usize, v: u32) -> LxResult {
@@ -635,6 +882,9 @@ impl VcpuFd {
                         return self.emulation_failure(gpa, access);
                     }
                     Some(emulate::Mmio::Write { data, len }) => {
+                        if self.vm.ioevent(false, gpa, len as u32, data) {
+                            return Ok(Step::Again);
+                        }
                         self.put_mmio(gpa, data, len, true)?;
                         Step::Exit
                     }
@@ -678,6 +928,13 @@ impl VcpuFd {
                 out,
                 value,
             } => {
+                if out
+                    && self
+                        .vm
+                        .ioevent(true, port as u64, size as u32, value as u64)
+                {
+                    return Ok(Step::Again);
+                }
                 if out {
                     self.run
                         .write(PIO_OFFSET, &value.to_le_bytes()[..size as usize])?;
@@ -882,6 +1139,51 @@ impl VcpuFd {
             }
             ioc::GET_MSRS => self.msrs(arg, false),
             ioc::SET_MSRS => self.msrs(arg, true),
+            ioc::SET_SIGNAL_MASK => {
+                // `struct kvm_signal_mask { u32 len; u8 sigset[]; }`; NULL
+                // clears it.
+                if arg == 0 {
+                    *self.run_sigmask.lock() = None;
+                    return Ok(0);
+                }
+                let len: u32 = UserInPtr::<u32>::from(arg).read()?;
+                if len != 8 {
+                    return Err(LxError::EINVAL);
+                }
+                let b: [u8; 8] = UserInPtr::<[u8; 8]>::from(arg + 4).read()?;
+                *self.run_sigmask.lock() = Some(u64::from_le_bytes(b));
+                Ok(0)
+            }
+            // The guest's TSC is the host's (no offset or scaling yet).
+            ioc::GET_TSC_KHZ => Ok((kernel_hal::cpu::tsc_hz() / 1000) as usize),
+            ioc::GET_DEBUGREGS => {
+                let r = *self.debugregs.lock();
+                UserOutPtr::<[u64; 16]>::from(arg).write(r)?;
+                Ok(0)
+            }
+            ioc::SET_DEBUGREGS => {
+                let r: [u64; 16] = UserInPtr::<[u64; 16]>::from(arg).read()?;
+                // flags must be 0; DR6 and DR7 have no bits above 31.
+                if r[6] != 0 || r[4] >> 32 != 0 || r[5] >> 32 != 0 {
+                    return Err(LxError::EINVAL);
+                }
+                *self.debugregs.lock() = r;
+                Ok(0)
+            }
+            ioc::X86_SETUP_MCE => {
+                let cap: u64 = UserInPtr::<u64>::from(arg).read()?;
+                let banks = cap & 0xff;
+                if banks == 0 || banks > MCE_BANKS || cap & !(MCE_CAP_SUPPORTED | 0xff) != 0 {
+                    return Err(LxError::EINVAL);
+                }
+                self.with(|st| {
+                    st.hw.set_msr(MSR_MCG_CAP, cap);
+                    if cap & (1 << 8) != 0 {
+                        st.hw.set_msr(MSR_MCG_CAP + 2, u64::MAX); // MCG_CTL
+                    }
+                    Ok(0)
+                })
+            }
             _ => Err(LxError::ENOTTY),
         }
     }

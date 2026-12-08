@@ -270,6 +270,11 @@ fn storable_msr(msr: u32) -> bool {
         | 0x10a // ARCH_CAPABILITIES
         | 0xc001_0015 // AMD HWCR
         | 0xc001_1029 // AMD DE_CFG
+        | 0x3b // TSC_ADJUST
+        | 0x11 | 0x12 // KVM's old wall clock / system time
+        | 0x4b56_4d00..=0x4b56_4d07 // KVM paravirtual MSRs
+        | 0x179..=0x17b // MCG_CAP, MCG_STATUS, MCG_CTL
+        | 0x400..=0x47f // machine-check banks
     )
 }
 

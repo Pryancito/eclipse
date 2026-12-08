@@ -5,7 +5,10 @@
 //! is `linux_object::fs::kvm`.
 
 use super::*;
-use linux_object::fs::kvm::{self, ioc, KvmDev, VcpuFd, VmFd};
+use linux_object::fs::kvm::{self, ioc, IoEventFdArgs, KvmDev, VcpuFd, VmFd};
+use linux_object::fs::EventFd;
+use linux_object::signal::Sigset;
+use linux_object::thread::ThreadExt;
 
 impl Syscall<'_> {
     /// `Some` when `file_like` is `/dev/kvm`, a VM or a vCPU, with the
@@ -42,12 +45,43 @@ impl Syscall<'_> {
                 ioc::SET_USER_MEMORY_REGION => {
                     vm.set_memory_region(&self.zircon_process().vmar(), arg)
                 }
+                ioc::IOEVENTFD => {
+                    let a: IoEventFdArgs = match UserInPtr::<IoEventFdArgs>::from(arg).read() {
+                        Ok(a) => a,
+                        Err(e) => return Some(Err(e.into())),
+                    };
+                    let efd = self
+                        .linux_process()
+                        .get_file_like(FileDesc::from(a.fd))
+                        .ok()
+                        .and_then(|f| f.downcast_arc::<EventFd>().ok());
+                    vm.ioeventfd(&a, efd)
+                }
                 _ => vm.ioctl(request, arg, 0, 0),
             });
         }
         if let Some(vcpu) = file_like.downcast_ref::<VcpuFd>() {
             return Some(match cmd {
-                ioc::RUN => vcpu.run().await,
+                ioc::RUN => match vcpu.run_sigmask() {
+                    None => vcpu.run().await,
+                    // `KVM_SET_SIGNAL_MASK`: the guest runs with that mask,
+                    // and the thread's own comes back after, as in Linux. A
+                    // signal that ended the run stays pending (QEMU takes
+                    // its kick with `sigtimedwait`).
+                    Some(mask) => {
+                        let thread = alloc::sync::Arc::clone(self.thread);
+                        let old = {
+                            let mut lt = thread.lock_linux();
+                            let old = lt.signal_mask();
+                            lt.set_signal_mask(Sigset::new(mask));
+                            old
+                        };
+                        self.linux_process().pull_shared_pending_into(&thread);
+                        let r = vcpu.run().await;
+                        thread.lock_linux().set_signal_mask(old);
+                        r
+                    }
+                },
                 _ => vcpu.ioctl(request, arg, 0, 0),
             });
         }
