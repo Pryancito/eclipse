@@ -7,7 +7,7 @@
 //! page tables (32-bit, PAE, 4- and 5-level), as KVM's emulator does.
 
 use super::*;
-use crate::fs::x86_insn::{self, Extend, Mode, Op, RegId, Src};
+use crate::fs::x86_insn::{self, AluKind, Extend, Mode, Op, RegId, Src};
 
 /// What the last exit left for the next `KVM_RUN` to finish.
 #[derive(Debug, Clone, Copy)]
@@ -21,6 +21,13 @@ pub(super) enum Pending {
         dst_size: u8,
         size: u8,
         extend: Extend,
+    },
+    /// An ALU instruction reading MMIO: combine the data with `reg`.
+    MmioAlu {
+        reg: RegId,
+        size: u8,
+        kind: AluKind,
+        mem_first: bool,
     },
     /// An INS: `bytes` of the I/O page go to guest-linear `lin`.
     StringIn {
@@ -242,6 +249,20 @@ pub(super) fn mmio(guest: &Guest, hw: &mut Vcpu) -> Option<Mmio> {
                 extend,
             },
         },
+        Op::Alu {
+            size,
+            reg,
+            kind,
+            mem_first,
+        } => Mmio::Read {
+            len: size,
+            pending: Pending::MmioAlu {
+                reg,
+                size,
+                kind,
+                mem_first,
+            },
+        },
     };
     regs.rip = advance(&s, regs.rip, insn.len as u64);
     hw.set_regs(&regs);
@@ -251,18 +272,38 @@ pub(super) fn mmio(guest: &Guest, hw: &mut Vcpu) -> Option<Mmio> {
 
 /// Finish an MMIO read with the `data` user space supplied.
 pub(super) fn finish_mmio_read(hw: &mut Vcpu, p: Pending, data: u64) {
-    if let Pending::MmioRead {
-        dst,
-        dst_size,
-        size,
-        extend,
-    } = p
-    {
-        let mut regs = hw.get_regs();
-        let mut g = gprs(&regs);
-        x86_insn::write_load(&mut g, dst, dst_size, size, extend, data);
-        set_gprs(&mut regs, &g);
-        hw.set_regs(&regs);
+    match p {
+        Pending::MmioRead {
+            dst,
+            dst_size,
+            size,
+            extend,
+        } => {
+            let mut regs = hw.get_regs();
+            let mut g = gprs(&regs);
+            x86_insn::write_load(&mut g, dst, dst_size, size, extend, data);
+            set_gprs(&mut regs, &g);
+            hw.set_regs(&regs);
+        }
+        Pending::MmioAlu {
+            reg,
+            size,
+            kind,
+            mem_first,
+        } => {
+            let mut regs = hw.get_regs();
+            let mut g = gprs(&regs);
+            let r = x86_insn::read_reg(&g, reg, size);
+            let (a, b) = if mem_first { (data, r) } else { (r, data) };
+            let (result, flags) = x86_insn::alu(kind, a, b, size);
+            if kind.writes() {
+                x86_insn::write_load(&mut g, reg, size, size, Extend::None, result);
+                set_gprs(&mut regs, &g);
+            }
+            regs.rflags = (regs.rflags & !x86_insn::ALU_FLAGS) | flags;
+            hw.set_regs(&regs);
+        }
+        _ => {}
     }
 }
 

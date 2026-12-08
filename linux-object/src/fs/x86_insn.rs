@@ -3,6 +3,11 @@
 //! an unmapped page into `KVM_EXIT_MMIO` (see `kvm`), as Linux's KVM
 //! instruction emulator does for these.
 //!
+//! Also the ALU forms that only read memory: `add/or/and/sub/xor/cmp reg,
+//! [mem]`, `cmp [mem], reg` and `test [mem], reg` (a guest masking an APIC
+//! register with `and ecx, [rax]`, say), whose result and flags
+//! [`alu`] computes.
+//!
 //! Pure: bytes and CPU mode in, what the instruction does and its length
 //! out. Anything else (read-modify-write, string moves, SSE) is `None`, and
 //! the vCPU reports an emulation failure instead of guessing.
@@ -42,6 +47,84 @@ pub enum Op {
         dst_size: u8,
         extend: Extend,
     },
+    /// Read `size` bytes from memory and combine them with register `reg`
+    /// (`mem_first`: memory is the left operand, as `cmp [mem], reg`).
+    Alu {
+        size: u8,
+        reg: RegId,
+        kind: AluKind,
+        mem_first: bool,
+    },
+}
+
+/// An ALU operation that reads its memory operand only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AluKind {
+    Add,
+    Or,
+    And,
+    Sub,
+    Xor,
+    /// `sub` that keeps only the flags.
+    Cmp,
+    /// `and` that keeps only the flags.
+    Test,
+}
+
+impl AluKind {
+    /// The result goes back into the register.
+    pub fn writes(self) -> bool {
+        !matches!(self, AluKind::Cmp | AluKind::Test)
+    }
+}
+
+/// The arithmetic flags an ALU operation sets: CF PF AF ZF SF OF.
+pub const ALU_FLAGS: u64 = 0x8d5;
+
+/// `a OP b` at `size` bytes: the result and the arithmetic flags (the
+/// other bits of the returned flags are zero).
+pub fn alu(kind: AluKind, a: u64, b: u64, size: u8) -> (u64, u64) {
+    let bits = 8 * size as u32;
+    let mask = if bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    };
+    let sign = 1u64 << (bits - 1);
+    let (a, b) = (a & mask, b & mask);
+    let (r, cf, of) = match kind {
+        AluKind::Add => {
+            let r = a.wrapping_add(b) & mask;
+            (r, r < a, (!(a ^ b) & (a ^ r) & sign) != 0)
+        }
+        AluKind::Sub | AluKind::Cmp => {
+            let r = a.wrapping_sub(b) & mask;
+            (r, a < b, ((a ^ b) & (a ^ r) & sign) != 0)
+        }
+        AluKind::Or => (a | b, false, false),
+        AluKind::And | AluKind::Test => (a & b, false, false),
+        AluKind::Xor => (a ^ b, false, false),
+    };
+    let mut f = 0u64;
+    if cf {
+        f |= 1;
+    }
+    if (r as u8).count_ones().is_multiple_of(2) {
+        f |= 1 << 2;
+    }
+    if matches!(kind, AluKind::Add | AluKind::Sub | AluKind::Cmp) && (a ^ b ^ r) & 0x10 != 0 {
+        f |= 1 << 4;
+    }
+    if r == 0 {
+        f |= 1 << 6;
+    }
+    if r & sign != 0 {
+        f |= 1 << 7;
+    }
+    if of {
+        f |= 1 << 11;
+    }
+    (r, f)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,6 +273,32 @@ pub fn decode(bytes: &[u8], mode: Mode) -> Option<Insn> {
                 )
             }
         }
+        // add/or/and/sub/xor/cmp reg, r/m; cmp r/m, reg; test r/m, reg.
+        0x02 | 0x03 | 0x0a | 0x0b | 0x22 | 0x23 | 0x2a | 0x2b | 0x32 | 0x33 | 0x3a | 0x3b
+        | 0x38 | 0x39 | 0x84 | 0x85 => {
+            let (reg, after) = modrm(bytes, i, asz)?;
+            let reg = reg | ((rex & 4) << 1);
+            let size = if op & 1 == 0 { 1 } else { osz };
+            let (kind, mem_first) = match op & !1 {
+                0x02 => (AluKind::Add, false),
+                0x0a => (AluKind::Or, false),
+                0x22 => (AluKind::And, false),
+                0x2a => (AluKind::Sub, false),
+                0x32 => (AluKind::Xor, false),
+                0x3a => (AluKind::Cmp, false),
+                0x38 => (AluKind::Cmp, true),
+                _ => (AluKind::Test, true),
+            };
+            insn(
+                Op::Alu {
+                    size,
+                    reg: if size == 1 { byte_reg(reg) } else { reg },
+                    kind,
+                    mem_first,
+                },
+                after,
+            )
+        }
         0x0f => {
             let op2 = *bytes.get(i)?;
             i += 1;
@@ -324,6 +433,85 @@ mod tests {
         long: false,
         db: false,
     };
+
+    #[test]
+    fn and_reg_from_mmio() {
+        // and ecx, [rax] (the guest's `23 08` at an APIC LVT register)
+        let i = decode(&[0x23, 0x08, 0x44, 0x09], LONG).unwrap();
+        assert_eq!(i.len, 2);
+        assert_eq!(
+            i.op,
+            Op::Alu {
+                size: 4,
+                reg: 1,
+                kind: AluKind::And,
+                mem_first: false
+            }
+        );
+        // or r9, [rdx+8]; cmp [rax], al; test [rbx], ecx
+        let i = decode(&[0x4c, 0x0b, 0x4a, 0x08], LONG).unwrap();
+        assert_eq!(
+            (i.len, i.op),
+            (
+                4,
+                Op::Alu {
+                    size: 8,
+                    reg: 9,
+                    kind: AluKind::Or,
+                    mem_first: false
+                }
+            )
+        );
+        let i = decode(&[0x38, 0x00], LONG).unwrap();
+        assert_eq!(
+            i.op,
+            Op::Alu {
+                size: 1,
+                reg: 0,
+                kind: AluKind::Cmp,
+                mem_first: true
+            }
+        );
+        let i = decode(&[0x85, 0x0b], LONG).unwrap();
+        assert_eq!(
+            i.op,
+            Op::Alu {
+                size: 4,
+                reg: 1,
+                kind: AluKind::Test,
+                mem_first: true
+            }
+        );
+        // A register operand is no memory access.
+        assert_eq!(decode(&[0x23, 0xc8], LONG), None);
+    }
+
+    #[test]
+    fn alu_results_and_flags() {
+        const CF: u64 = 1;
+        const ZF: u64 = 1 << 6;
+        const SF: u64 = 1 << 7;
+        const OF: u64 = 1 << 11;
+        const PF: u64 = 1 << 2;
+        const AF: u64 = 1 << 4;
+        assert_eq!(
+            alu(AluKind::And, 0xffff_ff00, 0x0001_00ef, 4),
+            (0x0001_0000, PF)
+        );
+        assert_eq!(alu(AluKind::Xor, 5, 5, 4), (0, ZF | PF));
+        assert_eq!(alu(AluKind::Cmp, 1, 2, 4).1, CF | SF | PF | AF);
+        assert_eq!(alu(AluKind::Add, 0x7f, 1, 1), (0x80, SF | OF | AF));
+        assert_eq!(alu(AluKind::Add, 0xff, 1, 1), (0, CF | ZF | PF | AF));
+        assert_eq!(
+            alu(AluKind::Sub, 0x8000_0000, 1, 4),
+            (0x7fff_ffff, OF | AF | PF)
+        );
+        assert_eq!(
+            alu(AluKind::Or, 0, 0x8000_0000_0000_0000, 8),
+            (1 << 63, SF | PF)
+        );
+        assert!(!AluKind::Test.writes() && AluKind::Or.writes());
+    }
 
     #[test]
     fn mov_store_32_in_long_mode() {

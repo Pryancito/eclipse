@@ -1609,7 +1609,7 @@ impl VcpuFd {
                 self.run.read(PIO_OFFSET, &mut b[..size as usize])?;
                 st.hw.complete_in(u32::from_le_bytes(b));
             }
-            p @ Pending::MmioRead { .. } => {
+            p @ (Pending::MmioRead { .. } | Pending::MmioAlu { .. }) => {
                 let mut b = [0u8; 8];
                 self.run.read(run::U + 8, &mut b)?;
                 emulate::finish_mmio_read(&mut st.hw, p, u64::from_le_bytes(b));
