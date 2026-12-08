@@ -1469,6 +1469,55 @@ impl NvidiaGpu {
             role, self.pci_bus, self.pci_device, self.bar0_phys, self.bar1_phys, self.vram_size_mb
         );
         s.push_str(&self.dump_preboot_state("gpudump"));
+        s.push_str(&self.fifo_dump());
+        s
+    }
+
+    /// Raw host (FIFO) state, every line tagged `[gpufifo]`, for a GPU
+    /// channel that stops making progress: which channels the scheduler
+    /// holds and in what state (PCCSR, `0x800000 + 8 * chid`: instance
+    /// word, then status word), what each PBDMA is fetching or waiting on
+    /// (its first 0x200 bytes at `0x40000 + 0x2000 * i`: GP get/put,
+    /// semaphore address and payload, acquire state), and PFIFO's own
+    /// window (`0x2000..0x2800`: interrupts, engine and runlist status).
+    /// The open RM has no headers for these (GSP owns them), so the words
+    /// are printed raw, only the non-zero ones, and read by comparing a
+    /// snapshot taken while a copy hangs with one taken idle. Pure BAR0
+    /// reads; a unit that does not answer reads 0xbadXXXXX and is skipped.
+    fn fifo_dump(&self) -> String {
+        use core::fmt::Write;
+        let bar0 = self._bar0;
+        let rd =
+            |off: usize| -> u32 { unsafe { core::ptr::read_volatile((bar0 + off) as *const u32) } };
+        let bad = |v: u32| v == 0 || v == 0xffff_ffff || (v >> 20) == 0xbad;
+        let tag = alloc::format!("[gpufifo] {:02x}:{:02x}", self.pci_bus, self.pci_device);
+        let mut s = String::new();
+        for off in (0x2000..0x2800).step_by(4) {
+            let v = rd(off);
+            if !bad(v) {
+                let _ = writeln!(s, "{} pfifo +{:#06x} = {:#010x}", tag, off, v);
+            }
+        }
+        for chid in 0..512usize {
+            let inst = rd(0x80_0000 + chid * 8);
+            let status = rd(0x80_0004 + chid * 8);
+            if !bad(inst) || !bad(status) {
+                let _ = writeln!(
+                    s,
+                    "{} chan {:3} inst {:#010x} status {:#010x}",
+                    tag, chid, inst, status
+                );
+            }
+        }
+        for pbdma in 0..16usize {
+            let base = 0x4_0000 + pbdma * 0x2000;
+            for off in (0..0x200).step_by(4) {
+                let v = rd(base + off);
+                if !bad(v) {
+                    let _ = writeln!(s, "{} pbdma {:2} +{:#05x} = {:#010x}", tag, pbdma, off, v);
+                }
+            }
+        }
         s
     }
 
