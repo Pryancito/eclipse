@@ -199,9 +199,17 @@ unsafe fn vmxon(region: PhysAddr, revision: u32, lock: bool) -> Result<(), Enabl
             fc.write(v | hwvirt::feature_control::LOCK | hwvirt::feature_control::VMX_OUTSIDE_SMX);
         }
     }
-    let cr0: u64;
+    let mut cr0: u64;
     core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack));
     let (f0, f1) = (rdmsr(IA32_VMX_CR0_FIXED0), rdmsr(IA32_VMX_CR0_FIXED1));
+    // CR0.NE (bit 5) is the one fixed-to-1 bit a CPU may run without (an AP
+    // started by an older trampoline, or firmware that left it clear). Setting
+    // it only selects native x87 error reporting, which the kernel expects.
+    const CR0_NE: u64 = 1 << 5;
+    if f0 & CR0_NE != 0 && cr0 & CR0_NE == 0 {
+        cr0 |= CR0_NE;
+        core::arch::asm!("mov cr0, {}", in(reg) cr0, options(nostack));
+    }
     if cr0 & f0 != f0 || cr0 & !f1 != 0 {
         return Err(EnableError::FixedBits);
     }
