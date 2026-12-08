@@ -366,8 +366,37 @@ fn supported_cpuid() -> Vec<CpuidEntry> {
     }
     // Leaf 0xd sub-leaves that describe nothing are dropped.
     out.retain(|e| !(e.function == 0xd && e.index >= 2 && e.eax == 0));
+    // KVM's own leaves: the "KVMKVMKVM" signature and the paravirtual
+    // features offered: CLOCKSOURCE (0, kvmclock on the old MSRs),
+    // NOP_IO_DELAY (1), CLOCKSOURCE2 (3, the new MSRs) and
+    // CLOCKSOURCE_STABLE_BIT (24).
+    let sig = *b"KVMKVMKVM\0\0\0";
+    let word = |i: usize| u32::from_le_bytes([sig[i], sig[i + 1], sig[i + 2], sig[i + 3]]);
+    out.push(CpuidEntry {
+        function: KVM_CPUID_SIGNATURE,
+        index: 0,
+        flags: 0,
+        eax: KVM_CPUID_FEATURES,
+        ebx: word(0),
+        ecx: word(4),
+        edx: word(8),
+        padding: [0; 3],
+    });
+    out.push(CpuidEntry {
+        function: KVM_CPUID_FEATURES,
+        index: 0,
+        flags: 0,
+        eax: (1 << 0) | (1 << 1) | (1 << 3) | (1 << 24),
+        ebx: 0,
+        ecx: 0,
+        edx: 0,
+        padding: [0; 3],
+    });
     out
 }
+
+const KVM_CPUID_SIGNATURE: u32 = 0x4000_0000;
+const KVM_CPUID_FEATURES: u32 = 0x4000_0001;
 
 // ------------------------------------------------------------- a VM
 
@@ -592,6 +621,7 @@ impl VmFd {
                 pending: Pending::None,
                 ext: None,
                 user_window: false,
+                clock_version: 0,
             })),
             run,
             run_sigmask: Mutex::new(None),
@@ -1266,6 +1296,8 @@ struct VcpuState {
     ext: Option<u8>,
     /// `kvm_run.request_interrupt_window` of this `KVM_RUN`.
     user_window: bool,
+    /// The version of the last kvmclock record written (even).
+    clock_version: u32,
 }
 
 /// A vCPU's descriptor.
@@ -1430,10 +1462,11 @@ impl VcpuFd {
                     a.init = true;
                     true
                 }
-                // A SIPI counts only after an INIT.
-                lapic::mode::SIPI if a.mp_state == lapic::mp::INIT_RECEIVED => {
+                // Latched: it counts only once the vCPU has acted on an
+                // INIT (`prepare`), which may still be on its way.
+                lapic::mode::SIPI => {
                     a.sipi_vector = m.vector;
-                    a.mp_state = lapic::mp::SIPI_RECEIVED;
+                    a.sipi = true;
                     true
                 }
                 // SMI, ExtINT through a message: not modelled.
@@ -1632,6 +1665,9 @@ impl VcpuFd {
             st.ext = None;
             init_reset(&mut st.hw);
             self.arm_timer(&a);
+        }
+        if core::mem::take(&mut a.sipi) && a.mp_state == lapic::mp::INIT_RECEIVED {
+            a.mp_state = lapic::mp::SIPI_RECEIVED;
         }
         if a.mp_state == lapic::mp::SIPI_RECEIVED {
             let v = a.sipi_vector;
@@ -1911,6 +1947,10 @@ impl VcpuFd {
                 Step::Exit
             }
             Exit::Interrupt => Step::Yield,
+            Exit::ClockMsr { msr, value } => {
+                self.kvm_clock(st, guest, msr, value);
+                Step::Again
+            }
             Exit::Shutdown => {
                 let (r, sr) = (st.hw.get_regs(), st.hw.get_sregs());
                 warn!(
@@ -1936,6 +1976,59 @@ impl VcpuFd {
                 Step::Exit
             }
         })
+    }
+
+    /// The guest's clock now (ns): the host's monotonic clock plus what
+    /// `KVM_SET_CLOCK` asked for.
+    fn guest_clock_ns(&self) -> u64 {
+        now_ns().wrapping_add(*self.vm.clock_offset.lock() as u64)
+    }
+
+    /// The guest wrote a kvmclock MSR: fill the record it points at.
+    fn kvm_clock(&self, st: &mut VcpuState, guest: &Guest, msr: u32, value: u64) {
+        use super::x86_pvclock as pv;
+        st.clock_version = st.clock_version.wrapping_add(2) & !1;
+        let version = st.clock_version;
+        match msr {
+            // Wall clock: the wall time when the guest's clock read 0.
+            0x11 | 0x4b56_4d00 => {
+                let wall = kernel_hal::timer::wall_clock_now().as_nanos() as u64;
+                let at_zero = wall.saturating_sub(self.guest_clock_ns());
+                let rec = pv::wall_clock(
+                    version,
+                    (at_zero / 1_000_000_000) as u32,
+                    (at_zero % 1_000_000_000) as u32,
+                );
+                let _ = guest.vmar().write_memory(value as usize, &rec);
+            }
+            // System time: enabled by bit 0. One record for the whole run:
+            // the guest's TSC is the host's, and the host's TSCs agree.
+            _ => {
+                if value & 1 == 0 {
+                    return;
+                }
+                let gpa = (value & !1) as usize;
+                // Odd while it is being written, as KVM.
+                let _ = guest
+                    .vmar()
+                    .write_memory(gpa, &version.wrapping_sub(1).to_le_bytes());
+                let tsc = unsafe { core::arch::x86_64::_rdtsc() };
+                let now = self.guest_clock_ns();
+                let rec = pv::time_info(
+                    version,
+                    tsc,
+                    now,
+                    kernel_hal::cpu::tsc_hz(),
+                    pv::FLAG_TSC_STABLE,
+                );
+                if guest.vmar().write_memory(gpa, &rec).is_err() {
+                    warn!(
+                        "[kvm] vcpu {}: kvmclock at {:#x} is not guest RAM",
+                        self.id, gpa
+                    );
+                }
+            }
+        }
     }
 
     /// `struct kvm_run.mmio`: phys_addr, data[8], len, is_write.
