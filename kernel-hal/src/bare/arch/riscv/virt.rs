@@ -75,8 +75,9 @@ pub fn selftest() -> SelftestResult {
     if !available() {
         return SelftestResult::Unsupported;
     }
-    // Sv39x4: the root is 16 KiB (2048 entries) and 16 KiB aligned.
-    let root = PhysFrame::new_contiguous(4, 14);
+    // Sv39x4: the root is 16 KiB (2048 entries) and 16 KiB aligned. The
+    // alignment is log2 in PAGES (2 = four pages = 16 KiB), not in bytes.
+    let root = PhysFrame::new_contiguous(4, 2);
     let (l1, l0, code) = match (
         PhysFrame::new_zero(),
         PhysFrame::new_zero(),
