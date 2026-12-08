@@ -88,6 +88,17 @@ fn exit_group_ends_the_whole_process_however_many_threads_it_has() {
                 Some(i64::from(ANOTHER_CODE)),
                 "exit_group left the process running, or stored another code"
             );
+            // And the sibling goes with it: a process whose code is stored
+            // while another of its threads still runs is half dead.
+            assert!(
+                matches!(
+                    sibling.state(),
+                    zircon_object::task::ThreadState::Dying
+                        | zircon_object::task::ThreadState::Dead
+                ),
+                "exit_group left the sibling thread {:?}",
+                sibling.state()
+            );
         })
     });
 }

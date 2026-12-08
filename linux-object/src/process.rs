@@ -348,8 +348,11 @@ impl ProcessExt for Process {
         // resolve to whichever process happened to be enumerated first.)
         let proc = Process::create_with_fixed_id_ext(job, pid, "root", linux_proc)?;
         let weak_proc = Arc::downgrade(&proc);
-        proc.add_signal_callback(Box::new(move |signal| {
-            if signal.contains(Signal::PROCESS_TERMINATED) {
+        // Termination work, not a signal callback: it closes every file and
+        // signals the parent, too much for under the object's spin lock with
+        // interrupts off (see `Process::add_termination_work`).
+        proc.add_termination_work(Box::new(move || {
+            {
                 if let Some(proc) = weak_proc.upgrade() {
                     // Reparent any still-live children to INIT before tearing
                     // this process down, so they are not stranded on a dead
@@ -414,9 +417,7 @@ impl ProcessExt for Process {
                         fd_table::forget_released();
                     }
                 }
-                return true;
             }
-            false
         }));
         Ok(proc)
     }
@@ -786,8 +787,9 @@ impl NewChild for Process {
         // `reparent_live_children_to_init`.
         let parent = parent.clone();
         let weak_proc = Arc::downgrade(&new_proc);
-        new_proc.add_signal_callback(Box::new(move |signal| {
-            if signal.contains(Signal::PROCESS_TERMINATED) {
+        // Termination work, not a signal callback (see `create_linux`).
+        new_proc.add_termination_work(Box::new(move || {
+            {
                 if let Some(child) = weak_proc.upgrade() {
                     let exit_code = match child.status() {
                         Status::Exited(code) => code,
@@ -896,7 +898,7 @@ impl NewChild for Process {
                                 );
                             }
                             if !policy.notify {
-                                return true;
+                                return;
                             }
                             // The zircon bit above wakes a blocked `wait*`;
                             // the LINUX signal is what a SIGCHLD handler, a
@@ -928,9 +930,7 @@ impl NewChild for Process {
                         }
                     }
                 }
-                return true;
             }
-            false
         }));
         Ok(new_proc)
     }

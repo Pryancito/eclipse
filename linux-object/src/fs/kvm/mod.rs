@@ -828,20 +828,23 @@ impl VmFd {
                 };
                 let fire = {
                     let mut g = vm.pit.lock();
-                    let Some(p) = g.as_mut() else {
-                        return;
-                    };
-                    let fire = p.fire(gen);
-                    // Periodic: the next round (a one-shot has none).
-                    if fire {
-                        vm.arm_pit(p);
+                    match g.as_mut() {
+                        Some(p) => {
+                            let fire = p.fire(gen);
+                            // Periodic: the next round (a one-shot has none).
+                            if fire {
+                                vm.arm_pit(p);
+                            }
+                            fire
+                        }
+                        None => false,
                     }
-                    fire
                 };
                 if fire {
                     vm.set_gsi(0, SRC_PIT, true);
                     vm.set_gsi(0, SRC_PIT, false);
                 }
+                release_outside_irq(vm);
             }),
         );
         *self.pit_timer.lock() = id;
@@ -1299,6 +1302,20 @@ struct VcpuState {
     clock_version: u32,
 }
 
+/// Let go of a reference a timer callback took, in interrupt context.
+///
+/// The VM or vCPU can be closed while its timer fires: then the callback's
+/// reference is the last one, and its drop would run the object's whole
+/// teardown -- cancelling the timer that is calling, freeing the guest's
+/// memory and its page tables -- with interrupts off, inside the timer
+/// interrupt. The last reference is handed to a task instead, which drops
+/// it in task context like any other close.
+fn release_outside_irq<T: Send + Sync + 'static>(a: Arc<T>) {
+    if let Some(last) = Arc::into_inner(a) {
+        kernel_hal::thread::spawn(async move { drop(last) });
+    }
+}
+
 /// A vCPU's descriptor.
 pub struct VcpuFd {
     base: KObjectBase,
@@ -1507,6 +1524,7 @@ impl VcpuFd {
                 if raised {
                     v.kick_me();
                 }
+                release_outside_irq(v);
             }),
         );
         *self.timer.lock() = id;
