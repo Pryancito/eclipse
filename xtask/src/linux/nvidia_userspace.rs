@@ -48,6 +48,7 @@ use std::{
     process::Command,
 };
 
+use super::apt_rootfs::DISTRO;
 use crate::PROJECT_DIR;
 
 /// The environment variable that turns it off (`0`, `off`, `no` or `false`).
@@ -64,6 +65,7 @@ fn wanted_by(value: Option<&str>) -> bool {
     !value.is_some_and(super::xorg::knob_off)
 }
 
+const ARCHIVE: &str = "https://archive.ubuntu.com/ubuntu";
 const POOL: &str = "https://archive.ubuntu.com/ubuntu/pool";
 
 /// Where glibc's libraries go: the loader's first search directory that is
@@ -258,6 +260,50 @@ fn listed_debs(html: &str, prefix: &str) -> Vec<String> {
     found
 }
 
+/// The amd64 `.deb`s under `pool/<pool>/` whose names start with `prefix`,
+/// from the `Filename:` lines of a `Packages` index, in name order.
+fn indexed_debs(packages: &str, pool: &str, prefix: &str) -> Vec<String> {
+    let dir = format!("pool/{pool}/");
+    let mut found: Vec<String> = packages
+        .lines()
+        .filter_map(|line| line.strip_prefix("Filename:"))
+        .filter_map(|path| path.trim().strip_prefix(dir.as_str()))
+        .filter(|name| {
+            name.starts_with(prefix) && name.ends_with("_amd64.deb") && !name.contains('/')
+        })
+        .map(str::to_string)
+        .collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// The newest `.deb` of `pool` starting with `prefix` that the [`DISTRO`]
+/// package indexes list, in any pocket: what [`listed_debs`] answers from
+/// the pool's directory page, for when that page is refused.
+fn indexed_deb(pool: &str, prefix: &str, cache: &Path) -> Option<String> {
+    let component = pool.split('/').next()?;
+    let packed = cache.join("Packages.xz");
+    let mut found = Vec::new();
+    for pocket in ["", "-updates", "-security"] {
+        let url = format!("{ARCHIVE}/dists/{DISTRO}{pocket}/{component}/binary-amd64/Packages.xz");
+        if !wget(&url, &packed) {
+            continue;
+        }
+        let text = Command::new("xz")
+            .arg("-dc")
+            .arg(&packed)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        let _ = fs::remove_file(&packed);
+        found.extend(indexed_debs(&text.unwrap_or_default(), pool, prefix));
+    }
+    found.sort();
+    found.pop()
+}
+
 /// The file's SHA-256, by `sha256sum`.
 fn sha256_of(path: &Path) -> Option<String> {
     let out = Command::new("sha256sum").arg(path).output().ok()?;
@@ -289,14 +335,25 @@ fn download(deb: &Deb, cache: &Path) -> Result<(), String> {
         Deb::Pinned { file, .. } => file.to_string(),
         Deb::Release { prefix, .. } => {
             let index = cache.join("index.html");
-            if !wget(&format!("{base}/"), &index) {
-                return Err(format!("could not list {base}/"));
-            }
-            let html = fs::read_to_string(&index).unwrap_or_default();
+            let listed = if wget(&format!("{base}/"), &index) {
+                let html = fs::read_to_string(&index).unwrap_or_default();
+                listed_debs(&html, prefix)
+            } else {
+                Vec::new()
+            };
             let _ = fs::remove_file(&index);
-            listed_debs(&html, prefix)
-                .pop()
-                .ok_or_else(|| format!("{base}/ has no {prefix}*_amd64.deb"))?
+            // The archive answers 403 to a pool directory listing now
+            // (2026-12-08, seen from a browser too): the package indexes,
+            // which apt itself reads, say where the file is.
+            match listed.last() {
+                Some(file) => file.clone(),
+                None => indexed_deb(deb.pool(), prefix, cache).ok_or_else(|| {
+                    format!(
+                        "could not list {base}/, and no {prefix}*_amd64.deb in the \
+                         {DISTRO} package indexes"
+                    )
+                })?,
+            }
         }
     };
     println!("Downloading {file}...");

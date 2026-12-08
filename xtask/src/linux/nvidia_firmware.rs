@@ -220,6 +220,27 @@ fn newest_extract_script(work: &Path) -> Option<PathBuf> {
         }
         let path = work.join("extract-firmware-nouveau.py");
         fs::write(&path, &out.stdout).ok()?;
+        // The script on `main` imports helpers from its own directory
+        // (`extract_firmware_common.py`, split out after r580): without
+        // them beside it, it dies with `ModuleNotFoundError` before reading
+        // anything. Every Python file there comes along.
+        for module in sibling_modules(&git_lines(&[
+            "ls-tree",
+            "--name-only",
+            "FETCH_HEAD",
+            "nouveau/",
+        ])?) {
+            let out = Command::new("git")
+                .args(["show", &format!("FETCH_HEAD:{module}")])
+                .current_dir(submodule_dir())
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let name = Path::new(&module).file_name()?;
+            fs::write(work.join(name), &out.stdout).ok()?;
+        }
         Some(path)
     })();
 
@@ -243,6 +264,33 @@ fn newest_extract_script(work: &Path) -> Option<PathBuf> {
             None
         }
     }
+}
+
+/// The lines `git <args>` prints in the submodule, or `None` if it fails.
+fn git_lines(args: &[&str]) -> Option<Vec<String>> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(submodule_dir())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+/// The Python modules beside the extractor in a `ls-tree` of `nouveau/`:
+/// every `.py` but the script itself.
+fn sibling_modules(tree: &[String]) -> Vec<String> {
+    tree.iter()
+        .filter(|path| path.ends_with(".py") && !path.ends_with("/extract-firmware-nouveau.py"))
+        .cloned()
+        .collect()
 }
 
 /// Runs NVIDIA's own extractor, which downloads the matching `.run` installer
@@ -510,5 +558,28 @@ mod tests {
     fn version_check_rejects_a_non_elf() {
         let f = scratch("notelf.bin", b"580.178.04\0 but not an ELF at all");
         assert!(!looks_like_version(&f, "580.178.04"));
+    }
+
+    /// `main`'s extractor imports `extract_firmware_common` from its own
+    /// directory: that, and any other module there, travels with it.
+    #[test]
+    fn the_extractor_takes_its_helper_modules_along() {
+        let tree: Vec<String> = [
+            "nouveau/extract-firmware-nouveau.py",
+            "nouveau/extract-firmware-nouveau.txt",
+            "nouveau/extract-firmware-nova.py",
+            "nouveau/extract_firmware_common.py",
+            "nouveau/nouveau_firmware_layout.ods",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            sibling_modules(&tree),
+            vec![
+                "nouveau/extract-firmware-nova.py".to_string(),
+                "nouveau/extract_firmware_common.py".to_string(),
+            ]
+        );
     }
 }
