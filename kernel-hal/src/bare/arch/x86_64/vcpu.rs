@@ -1,0 +1,1185 @@
+//! A virtual CPU on x86_64: the state of one guest CPU and the world switch
+//! into it, for `/dev/kvm` (phase 3 of "Plan: KVM en Eclipse OS").
+//!
+//! The register layouts are Linux's KVM ABI (`struct kvm_regs`,
+//! `struct kvm_sregs`, `struct kvm_segment`), so the `/dev/kvm` ioctls copy
+//! them as they are.
+//!
+//! What a guest does that the kernel answers itself -- CPUID, the MSRs, XSETBV
+//! -- is handled inside [`Vcpu::run`]. What user space (QEMU) must answer --
+//! port I/O, HLT, a second-stage fault -- comes back as an [`Exit`]. A host
+//! interrupt comes back as [`Exit::Interrupt`] once it has been taken, so the
+//! caller can reschedule and look for signals.
+//!
+//! Guest FPU: the user thread's registers were saved on its way into the
+//! kernel and the kernel uses none, so the guest's area is loaded right
+//! before entry and saved right after, and the CPU is told its registers no
+//! longer match any thread's area (`trapframe::fp_registers_clobbered`).
+//!
+//! AMD (SVM): the VMCB holds most of the state; VMSAVE/VMLOAD switch the
+//! segment state VMRUN leaves alone (FS/GS/TR/LDTR, KernelGsBase, the syscall
+//! MSRs). Intel (VMX): see [`vmx`].
+
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+
+use super::virt::{enable_this_cpu, rdmsr, support};
+use crate::common::hwvirt::HwVirt;
+use crate::common::stage2::GuestTlb;
+use crate::mem::{phys_to_virt, PhysFrame};
+use crate::{MMUFlags, PhysAddr};
+
+/// `struct kvm_regs`.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Regs {
+    pub rax: u64,
+    pub rbx: u64,
+    pub rcx: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub rsp: u64,
+    pub rbp: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    pub rip: u64,
+    pub rflags: u64,
+}
+
+/// `struct kvm_segment`.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Segment {
+    pub base: u64,
+    pub limit: u32,
+    pub selector: u16,
+    pub type_: u8,
+    pub present: u8,
+    pub dpl: u8,
+    pub db: u8,
+    pub s: u8,
+    pub l: u8,
+    pub g: u8,
+    pub avl: u8,
+    pub unusable: u8,
+    pub padding: u8,
+}
+
+impl Segment {
+    /// The access-rights word both VMX (bits 0..15 of the AR field, with
+    /// "unusable" at 16) and SVM (packed into 12 bits) are made from.
+    fn ar(&self) -> u32 {
+        (self.type_ as u32 & 0xf)
+            | (self.s as u32 & 1) << 4
+            | (self.dpl as u32 & 3) << 5
+            | (self.present as u32 & 1) << 7
+            | (self.avl as u32 & 1) << 12
+            | (self.l as u32 & 1) << 13
+            | (self.db as u32 & 1) << 14
+            | (self.g as u32 & 1) << 15
+    }
+
+    fn from_ar(base: u64, limit: u32, selector: u16, ar: u32) -> Self {
+        let present = (ar >> 7) & 1;
+        Segment {
+            base,
+            limit,
+            selector,
+            type_: (ar & 0xf) as u8,
+            s: ((ar >> 4) & 1) as u8,
+            dpl: ((ar >> 5) & 3) as u8,
+            present: present as u8,
+            avl: ((ar >> 12) & 1) as u8,
+            l: ((ar >> 13) & 1) as u8,
+            db: ((ar >> 14) & 1) as u8,
+            g: ((ar >> 15) & 1) as u8,
+            unusable: (present == 0) as u8,
+            padding: 0,
+        }
+    }
+}
+
+/// `struct kvm_dtable`.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DTable {
+    pub base: u64,
+    pub limit: u16,
+    pub padding: [u16; 3],
+}
+
+/// `struct kvm_sregs`.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Sregs {
+    pub cs: Segment,
+    pub ds: Segment,
+    pub es: Segment,
+    pub fs: Segment,
+    pub gs: Segment,
+    pub ss: Segment,
+    pub tr: Segment,
+    pub ldt: Segment,
+    pub gdt: DTable,
+    pub idt: DTable,
+    pub cr0: u64,
+    pub cr2: u64,
+    pub cr3: u64,
+    pub cr4: u64,
+    pub cr8: u64,
+    pub efer: u64,
+    pub apic_base: u64,
+    pub interrupt_bitmap: [u64; 4],
+}
+
+/// `struct kvm_cpuid_entry2`.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CpuidEntry {
+    pub function: u32,
+    pub index: u32,
+    pub flags: u32,
+    pub eax: u32,
+    pub ebx: u32,
+    pub ecx: u32,
+    pub edx: u32,
+    pub padding: [u32; 3],
+}
+
+/// `KVM_CPUID_FLAG_SIGNIFCANT_INDEX`: the entry is for one `index` (ECX).
+pub const CPUID_FLAG_SIGNIFICANT_INDEX: u32 = 1;
+
+/// Why [`Vcpu::run`] came back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exit {
+    /// `in` or `out` of `size` bytes on `port` (not a string instruction).
+    /// For `out`, `value` is the data; for `in`, user space supplies it and
+    /// [`Vcpu::complete_in`] puts it in the guest's RAX. RIP is already past
+    /// the instruction.
+    Io {
+        port: u16,
+        size: u8,
+        out: bool,
+        value: u32,
+    },
+    /// HLT. RIP is already past it.
+    Hlt,
+    /// A second-stage fault: memory to map (the caller asks the guest's
+    /// VMAR) or, when nothing is mapped there, MMIO.
+    Fault { gpa: u64, access: MMUFlags },
+    /// A host interrupt arrived (and has been taken): go back in when ready.
+    Interrupt,
+    /// The guest triple-faulted.
+    Shutdown,
+    /// The hardware refused the entry, or the guest did something not
+    /// handled yet: the vendor's exit code and one more word.
+    Unhandled { code: u64, info: u64 },
+}
+
+/// [`Exit::Unhandled`] code: VT-x / AMD-V could not be switched on on the
+/// CPU the thread moved to.
+pub const UNHANDLED_ENABLE: u64 = u64::MAX;
+
+/// Why a [`Vcpu`] could not be made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VcpuError {
+    /// No VT-x / AMD-V here, or `kvm=off`, or it could not be switched on.
+    Unsupported,
+    NoMemory,
+}
+
+/// Guest registers the hardware does not keep for us, in the order the
+/// world-switch assembly loads and saves them: rbx rcx rdx rsi rdi rbp r8-r15
+/// (and, for VMX only, rax at the end: SVM keeps RAX in the VMCB).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+struct Gprs {
+    rbx: u64,
+    rcx: u64,
+    rdx: u64,
+    rsi: u64,
+    rdi: u64,
+    rbp: u64,
+    r8: u64,
+    r9: u64,
+    r10: u64,
+    r11: u64,
+    r12: u64,
+    r13: u64,
+    r14: u64,
+    r15: u64,
+    rax: u64,
+}
+
+const MSR_EFER: u32 = 0xc000_0080;
+const MSR_STAR: u32 = 0xc000_0081;
+const MSR_LSTAR: u32 = 0xc000_0082;
+const MSR_CSTAR: u32 = 0xc000_0083;
+const MSR_SFMASK: u32 = 0xc000_0084;
+const MSR_FS_BASE: u32 = 0xc000_0100;
+const MSR_GS_BASE: u32 = 0xc000_0101;
+const MSR_KERNEL_GS_BASE: u32 = 0xc000_0102;
+const MSR_SYSENTER_CS: u32 = 0x174;
+const MSR_SYSENTER_ESP: u32 = 0x175;
+const MSR_SYSENTER_EIP: u32 = 0x176;
+const MSR_PAT: u32 = 0x277;
+const MSR_TSC: u32 = 0x10;
+const MSR_APIC_BASE: u32 = 0x1b;
+const MSR_DEBUGCTL: u32 = 0x1d9;
+
+/// MSRs a guest may keep a value in without the kernel knowing what they
+/// do: MTRRs, MISC_ENABLE, TSC_AUX, and the few a Linux guest writes at boot.
+/// Anything else is #GP, as KVM does without `ignore_msrs`.
+fn storable_msr(msr: u32) -> bool {
+    matches!(
+        msr,
+        0xfe // MTRRcap
+        | 0x1a0 // MISC_ENABLE
+        | 0x200
+            ..=0x2ff // MTRRs
+        | 0x8b // BIOS_SIGN_ID (microcode)
+        | 0x3a // FEATURE_CONTROL
+        | 0xc000_0103 // TSC_AUX
+        | 0x48 // SPEC_CTRL
+        | 0x10a // ARCH_CAPABILITIES
+        | 0xc001_0015 // AMD HWCR
+        | 0xc001_1029 // AMD DE_CFG
+    )
+}
+
+/// One guest CPU. Use it from one thread at a time.
+pub struct Vcpu {
+    hw: Hw,
+    gprs: Gprs,
+    /// The guest's XSAVE (or FXSAVE) area.
+    fpu: PhysFrame,
+    /// The guest's XCR0 (1 = x87 only, its reset value).
+    xcr0: u64,
+    cpuid: Vec<CpuidEntry>,
+    msrs: BTreeMap<u32, u64>,
+    /// The last exit was an `in` of this many bytes, still to be completed.
+    pending_in: Option<u8>,
+}
+
+enum Hw {
+    Svm(svm::Svm),
+    Vmx(alloc::boxed::Box<vmx::Vmx>),
+}
+
+impl Vcpu {
+    /// A guest CPU in the state x86 resets to (real mode at F000:FFF0), on
+    /// the second-stage table whose root is `root`.
+    pub fn new(root: PhysAddr) -> Result<Self, VcpuError> {
+        let v = x86_64::instructions::interrupts::without_interrupts(enable_this_cpu)
+            .map_err(|_| VcpuError::Unsupported)?;
+        let fpu = PhysFrame::new_zero().ok_or(VcpuError::NoMemory)?;
+        // MXCSR's reset value; the rest of the area is the initial state
+        // (XSTATE_BV = 0).
+        unsafe { ((phys_to_virt(fpu.paddr()) + 24) as *mut u32).write(0x1f80) };
+        let hw = match v {
+            HwVirt::Svm { .. } => Hw::Svm(svm::Svm::new(root)?),
+            HwVirt::Vmx { revision, .. } => {
+                Hw::Vmx(alloc::boxed::Box::new(vmx::Vmx::new(root, revision)?))
+            }
+        };
+        let mut vcpu = Vcpu {
+            hw,
+            gprs: Gprs::default(),
+            fpu,
+            xcr0: 1,
+            cpuid: Vec::new(),
+            msrs: BTreeMap::new(),
+            pending_in: None,
+        };
+        vcpu.msrs
+            .insert(MSR_APIC_BASE, 0xfee0_0000 | (1 << 11) | (1 << 8));
+        vcpu.msrs.insert(MSR_PAT, 0x0007_0406_0007_0406);
+        vcpu.set_sregs(&reset_sregs());
+        let mut regs = Regs {
+            rip: 0xfff0,
+            rflags: 2,
+            ..Regs::default()
+        };
+        // EDX at reset: family/model/stepping.
+        regs.rdx = 0x600;
+        vcpu.set_regs(&regs);
+        Ok(vcpu)
+    }
+
+    pub fn get_regs(&self) -> Regs {
+        let g = &self.gprs;
+        let (rax, rsp, rip, rflags) = match &self.hw {
+            Hw::Svm(s) => (
+                s.r64(svm::RAX),
+                s.r64(svm::RSP),
+                s.r64(svm::RIP),
+                s.r64(svm::RFLAGS),
+            ),
+            Hw::Vmx(v) => (g.rax, v.rsp, v.rip, v.rflags),
+        };
+        Regs {
+            rax,
+            rbx: g.rbx,
+            rcx: g.rcx,
+            rdx: g.rdx,
+            rsi: g.rsi,
+            rdi: g.rdi,
+            rsp,
+            rbp: g.rbp,
+            r8: g.r8,
+            r9: g.r9,
+            r10: g.r10,
+            r11: g.r11,
+            r12: g.r12,
+            r13: g.r13,
+            r14: g.r14,
+            r15: g.r15,
+            rip,
+            rflags,
+        }
+    }
+
+    pub fn set_regs(&mut self, r: &Regs) {
+        self.gprs = Gprs {
+            rbx: r.rbx,
+            rcx: r.rcx,
+            rdx: r.rdx,
+            rsi: r.rsi,
+            rdi: r.rdi,
+            rbp: r.rbp,
+            r8: r.r8,
+            r9: r.r9,
+            r10: r.r10,
+            r11: r.r11,
+            r12: r.r12,
+            r13: r.r13,
+            r14: r.r14,
+            r15: r.r15,
+            rax: r.rax,
+        };
+        // RFLAGS bit 1 is always set.
+        let rflags = r.rflags | 2;
+        match &mut self.hw {
+            Hw::Svm(s) => {
+                s.w64(svm::RAX, r.rax);
+                s.w64(svm::RSP, r.rsp);
+                s.w64(svm::RIP, r.rip);
+                s.w64(svm::RFLAGS, rflags);
+            }
+            Hw::Vmx(v) => {
+                v.rsp = r.rsp;
+                v.rip = r.rip;
+                v.rflags = rflags;
+            }
+        }
+        self.pending_in = None;
+    }
+
+    pub fn get_sregs(&self) -> Sregs {
+        let mut s = match &self.hw {
+            Hw::Svm(s) => s.get_sregs(),
+            Hw::Vmx(v) => v.get_sregs(),
+        };
+        s.apic_base = self.msrs.get(&MSR_APIC_BASE).copied().unwrap_or(0);
+        s
+    }
+
+    pub fn set_sregs(&mut self, s: &Sregs) {
+        match &mut self.hw {
+            Hw::Svm(x) => x.set_sregs(s),
+            Hw::Vmx(x) => x.set_sregs(s),
+        }
+        self.msrs.insert(MSR_APIC_BASE, s.apic_base);
+    }
+
+    /// `KVM_SET_CPUID2`: what CPUID answers in this guest.
+    pub fn set_cpuid(&mut self, entries: &[CpuidEntry]) {
+        self.cpuid = entries.to_vec();
+    }
+
+    /// What `KVM_SET_CPUID2` last set.
+    pub fn cpuid(&self) -> &[CpuidEntry] {
+        &self.cpuid
+    }
+
+    /// An MSR as the guest would read it, or `None` when it has none.
+    pub fn get_msr(&self, msr: u32) -> Option<u64> {
+        match &self.hw {
+            Hw::Svm(s) => s.get_msr(msr),
+            Hw::Vmx(v) => v.get_msr(msr),
+        }
+        .or_else(|| match msr {
+            MSR_TSC => Some(unsafe { core::arch::x86_64::_rdtsc() }),
+            _ => self.msrs.get(&msr).copied(),
+        })
+        .or_else(|| storable_msr(msr).then_some(0))
+    }
+
+    /// Set an MSR as the guest's `wrmsr` would: `false` when the guest may
+    /// not (a #GP for the guest).
+    pub fn set_msr(&mut self, msr: u32, value: u64) -> bool {
+        let done = match &mut self.hw {
+            Hw::Svm(s) => s.set_msr(msr, value),
+            Hw::Vmx(v) => v.set_msr(msr, value),
+        };
+        if done {
+            return true;
+        }
+        match msr {
+            MSR_TSC => true, // the guest's TSC follows the host's for now
+            MSR_APIC_BASE => {
+                self.msrs.insert(msr, value);
+                true
+            }
+            m if storable_msr(m) => {
+                self.msrs.insert(m, value);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The data of the `in` the last [`Exit::Io`] asked for.
+    pub fn complete_in(&mut self, value: u32) {
+        if let Some(size) = self.pending_in.take() {
+            let mask: u64 = match size {
+                1 => 0xff,
+                2 => 0xffff,
+                _ => 0xffff_ffff,
+            };
+            let rax = self.get_regs().rax;
+            // A 32-bit write zeroes the upper half, as the CPU does.
+            let new = if size == 4 {
+                value as u64
+            } else {
+                (rax & !mask) | (value as u64 & mask)
+            };
+            match &mut self.hw {
+                Hw::Svm(s) => s.w64(svm::RAX, new),
+                Hw::Vmx(_) => self.gprs.rax = new,
+            }
+        }
+    }
+
+    /// Run the guest until something the caller must handle. Interrupts
+    /// must be on; they are off only around the entry itself.
+    pub fn run(&mut self, root: PhysAddr, tlb: &GuestTlb) -> Exit {
+        self.pending_in = None;
+        loop {
+            let raw = x86_64::instructions::interrupts::without_interrupts(|| {
+                // The thread may have moved to a CPU that has not used
+                // VT-x / AMD-V yet.
+                if enable_this_cpu().is_err() {
+                    return Raw::Done(Exit::Unhandled {
+                        code: UNHANDLED_ENABLE,
+                        info: 0,
+                    });
+                }
+                let cpu = crate::cpu::cpu_id() as usize;
+                let flush = tlb.enter(cpu, root);
+                let fpu = phys_to_virt(self.fpu.paddr()) as *mut u8;
+                let host_xcr0 = unsafe { fpu_enter(fpu, self.xcr0) };
+                let r = match &mut self.hw {
+                    Hw::Svm(s) => s.enter(&mut self.gprs, flush),
+                    Hw::Vmx(v) => v.enter(&mut self.gprs, flush),
+                };
+                unsafe { fpu_exit(fpu, host_xcr0) };
+                tlb.exit(cpu);
+                r
+            });
+            // Interrupts are on again: a host interrupt that ended the trip
+            // has been taken by now.
+            match raw {
+                Raw::Done(exit) => {
+                    if let Exit::Io {
+                        out: false, size, ..
+                    } = exit
+                    {
+                        self.pending_in = Some(size);
+                    }
+                    return exit;
+                }
+                Raw::Cpuid => {
+                    let (leaf, sub) = (self.reg(Reg::Rax) as u32, self.gprs.rcx as u32);
+                    let (a, b, c, d) = self.cpuid_answer(leaf, sub);
+                    self.set_reg(Reg::Rax, a as u64);
+                    self.gprs.rbx = b as u64;
+                    self.gprs.rcx = c as u64;
+                    self.gprs.rdx = d as u64;
+                    self.skip(2);
+                }
+                Raw::Rdmsr => {
+                    let msr = self.gprs.rcx as u32;
+                    match self.get_msr(msr) {
+                        Some(v) => {
+                            self.set_reg(Reg::Rax, v & 0xffff_ffff);
+                            self.gprs.rdx = v >> 32;
+                            self.skip(2);
+                        }
+                        None => self.inject_gp(),
+                    }
+                }
+                Raw::Wrmsr => {
+                    let msr = self.gprs.rcx as u32;
+                    let v = (self.gprs.rdx << 32) | (self.reg(Reg::Rax) & 0xffff_ffff);
+                    if self.set_msr(msr, v) {
+                        self.skip(2);
+                    } else {
+                        self.inject_gp();
+                    }
+                }
+                Raw::Xsetbv => {
+                    let v = (self.gprs.rdx << 32) | (self.reg(Reg::Rax) & 0xffff_ffff);
+                    let host = host_xcr0();
+                    // XCR0[0] must stay set, AVX needs SSE, and only what
+                    // the host has may be turned on.
+                    if self.gprs.rcx as u32 == 0
+                        && v & 1 != 0
+                        && v & !host == 0
+                        && (v & 4 == 0 || v & 2 != 0)
+                    {
+                        self.xcr0 = v;
+                        self.skip(3);
+                    } else {
+                        self.inject_gp();
+                    }
+                }
+                Raw::Ud => self.inject(6, None),
+                Raw::Again => {}
+            }
+        }
+    }
+
+    fn reg(&self, r: Reg) -> u64 {
+        match (r, &self.hw) {
+            (Reg::Rax, Hw::Svm(s)) => s.r64(svm::RAX),
+            (Reg::Rax, Hw::Vmx(_)) => self.gprs.rax,
+        }
+    }
+
+    fn set_reg(&mut self, r: Reg, v: u64) {
+        match (r, &mut self.hw) {
+            (Reg::Rax, Hw::Svm(s)) => s.w64(svm::RAX, v),
+            (Reg::Rax, Hw::Vmx(_)) => self.gprs.rax = v,
+        }
+    }
+
+    /// Move RIP past an instruction of `len` bytes the kernel emulated.
+    fn skip(&mut self, len: u64) {
+        match &mut self.hw {
+            Hw::Svm(s) => s.skip(len),
+            Hw::Vmx(v) => v.skip(),
+        }
+    }
+
+    fn inject_gp(&mut self) {
+        self.inject(13, Some(0))
+    }
+
+    fn inject(&mut self, vector: u8, error: Option<u32>) {
+        match &mut self.hw {
+            Hw::Svm(s) => s.inject_exception(vector, error),
+            Hw::Vmx(v) => v.inject_exception(vector, error),
+        }
+    }
+
+    /// CPUID from the table user space set; leaves it has no entry for read
+    /// as the highest basic leaf it has, as on real CPUs, or all zeros.
+    fn cpuid_answer(&self, leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
+        let find = |leaf: u32| {
+            self.cpuid.iter().find(|e| {
+                e.function == leaf
+                    && (e.flags & CPUID_FLAG_SIGNIFICANT_INDEX == 0 || e.index == sub)
+            })
+        };
+        let e = find(leaf).or_else(|| {
+            let max = if leaf >= 0x8000_0000 {
+                return None;
+            } else {
+                find(0).map(|e| e.eax)?
+            };
+            if leaf > max {
+                find(max)
+            } else {
+                None
+            }
+        });
+        e.map_or((0, 0, 0, 0), |e| (e.eax, e.ebx, e.ecx, e.edx))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Reg {
+    Rax,
+}
+
+/// What one trip into the guest came back with, before [`Vcpu::run`]
+/// handles what it can.
+enum Raw {
+    Done(Exit),
+    Cpuid,
+    Rdmsr,
+    Wrmsr,
+    Xsetbv,
+    /// An instruction the guest may not run here (MONITOR, VMRUN...): #UD.
+    Ud,
+    /// Nothing to do: go back in (an exception injected, an NPF retried).
+    Again,
+}
+
+/// The x86 reset state of the segment and control registers (SDM vol. 3,
+/// 10.1.1).
+fn reset_sregs() -> Sregs {
+    let data = Segment {
+        limit: 0xffff,
+        type_: 3,
+        present: 1,
+        s: 1,
+        ..Segment::default()
+    };
+    Sregs {
+        cs: Segment {
+            base: 0xffff_0000,
+            selector: 0xf000,
+            type_: 0xb,
+            ..data
+        },
+        ds: data,
+        es: data,
+        fs: data,
+        gs: data,
+        ss: data,
+        tr: Segment {
+            limit: 0xffff,
+            type_: 0xb,
+            present: 1,
+            ..Segment::default()
+        },
+        ldt: Segment {
+            limit: 0xffff,
+            type_: 2,
+            present: 1,
+            ..Segment::default()
+        },
+        gdt: DTable {
+            limit: 0xffff,
+            ..DTable::default()
+        },
+        idt: DTable {
+            limit: 0xffff,
+            ..DTable::default()
+        },
+        cr0: 0x6000_0010,
+        apic_base: 0xfee0_0000 | (1 << 11) | (1 << 8),
+        ..Sregs::default()
+    }
+}
+
+fn host_xcr0() -> u64 {
+    let m = trapframe::xsave_components() as u64;
+    if m == 0 {
+        0
+    } else {
+        unsafe { core::arch::x86_64::_xgetbv(0) }
+    }
+}
+
+/// Load the guest's FPU area (and XCR0) before entry; returns the host's
+/// XCR0 for [`fpu_exit`].
+unsafe fn fpu_enter(area: *mut u8, guest_xcr0: u64) -> u64 {
+    let mask = trapframe::xsave_components();
+    if mask == 0 {
+        core::arch::asm!("fxrstor [{}]", in(reg) area, options(nostack));
+        return 0;
+    }
+    let host = core::arch::x86_64::_xgetbv(0);
+    // Restore with the host's XCR0 (a superset of the guest's), then switch.
+    core::arch::asm!("xrstor [{}]", in(reg) area, in("eax") mask, in("edx") 0u32, options(nostack));
+    if guest_xcr0 != host {
+        core::arch::x86_64::_xsetbv(0, guest_xcr0);
+    }
+    host
+}
+
+/// Save the guest's FPU area, put the host's XCR0 back, and tell the CPU its
+/// FPU registers are nobody's any more.
+unsafe fn fpu_exit(area: *mut u8, host_xcr0: u64) {
+    let mask = trapframe::xsave_components();
+    if mask == 0 {
+        core::arch::asm!("fxsave [{}]", in(reg) area, options(nostack));
+    } else {
+        let guest = core::arch::x86_64::_xgetbv(0);
+        if guest != host_xcr0 {
+            core::arch::x86_64::_xsetbv(0, host_xcr0);
+        }
+        core::arch::asm!("xsave [{}]", in(reg) area, in("eax") mask, in("edx") 0u32, options(nostack));
+    }
+    trapframe::fp_registers_clobbered();
+}
+
+/// Contiguous frames, all bits set: the I/O and MSR permission maps every
+/// guest shares, which make every port and every MSR exit.
+fn all_ones(frames: usize) -> Option<Vec<PhysFrame>> {
+    let f = PhysFrame::new_contiguous(frames, 0);
+    if f.len() != frames {
+        return None;
+    }
+    unsafe {
+        core::ptr::write_bytes(phys_to_virt(f[0].paddr()) as *mut u8, 0xff, frames * 4096);
+    }
+    Some(f)
+}
+
+/// Whether this machine can run vCPUs (VT-x or AMD-V, not `kvm=off`).
+pub fn available() -> bool {
+    support().is_ok()
+}
+
+// ---------------------------------------------------------------- AMD SVM
+
+mod svm {
+    use super::*;
+
+    // Control area.
+    const INTERCEPT_EXCEPTIONS: usize = 0x008;
+    const INTERCEPT_MISC1: usize = 0x00c;
+    const INTERCEPT_MISC2: usize = 0x010;
+    const IOPM_BASE: usize = 0x040;
+    const MSRPM_BASE: usize = 0x048;
+    const GUEST_ASID: usize = 0x058;
+    const TLB_CONTROL: usize = 0x05c;
+    const V_INTR: usize = 0x060;
+    const EXITCODE: usize = 0x070;
+    const EXITINFO1: usize = 0x078;
+    const EXITINFO2: usize = 0x080;
+    const NP_ENABLE: usize = 0x090;
+    const EVENTINJ: usize = 0x0a8;
+    const N_CR3: usize = 0x0b0;
+    const NRIP: usize = 0x0c8;
+    // Save area.
+    const ES: usize = 0x400;
+    const CS: usize = 0x410;
+    const SS: usize = 0x420;
+    const DS: usize = 0x430;
+    const FS: usize = 0x440;
+    const GS: usize = 0x450;
+    const GDTR: usize = 0x460;
+    const LDTR: usize = 0x470;
+    const IDTR: usize = 0x480;
+    const TR: usize = 0x490;
+    const CPL: usize = 0x4cb;
+    const EFER: usize = 0x4d0;
+    const CR4: usize = 0x548;
+    const CR3: usize = 0x550;
+    const CR0: usize = 0x558;
+    const DR7: usize = 0x560;
+    const DR6: usize = 0x568;
+    pub(super) const RFLAGS: usize = 0x570;
+    pub(super) const RIP: usize = 0x578;
+    pub(super) const RSP: usize = 0x5d8;
+    pub(super) const RAX: usize = 0x5f8;
+    const STAR: usize = 0x600;
+    const LSTAR: usize = 0x608;
+    const CSTAR: usize = 0x610;
+    const SFMASK: usize = 0x618;
+    const KERNEL_GS_BASE: usize = 0x620;
+    const SYSENTER_CS: usize = 0x628;
+    const SYSENTER_ESP: usize = 0x630;
+    const SYSENTER_EIP: usize = 0x638;
+    const CR2: usize = 0x640;
+    const G_PAT: usize = 0x668;
+
+    const MISC1_INTR: u32 = 1 << 0;
+    const MISC1_NMI: u32 = 1 << 1;
+    const MISC1_SMI: u32 = 1 << 2;
+    const MISC1_INIT: u32 = 1 << 3;
+    const MISC1_CPUID: u32 = 1 << 18;
+    const MISC1_HLT: u32 = 1 << 24;
+    const MISC1_IOIO: u32 = 1 << 27;
+    const MISC1_MSR: u32 = 1 << 28;
+    const MISC1_SHUTDOWN: u32 = 1 << 31;
+    /// VMRUN VMMCALL VMLOAD VMSAVE STGI CLGI SKINIT, MONITOR MWAIT, XSETBV.
+    const MISC2: u32 = 0x7f | (1 << 10) | (1 << 11) | (1 << 13);
+
+    const EXIT_INTR: u64 = 0x60;
+    const EXIT_NMI: u64 = 0x61;
+    const EXIT_SMI: u64 = 0x62;
+    const EXIT_INIT: u64 = 0x63;
+    const EXIT_CPUID: u64 = 0x72;
+    const EXIT_HLT: u64 = 0x78;
+    const EXIT_IOIO: u64 = 0x7b;
+    const EXIT_MSR: u64 = 0x7c;
+    const EXIT_SHUTDOWN: u64 = 0x7f;
+    const EXIT_VMRUN: u64 = 0x80;
+    const EXIT_VMMCALL: u64 = 0x81;
+    const EXIT_VMLOAD: u64 = 0x82;
+    const EXIT_VMSAVE: u64 = 0x83;
+    const EXIT_STGI: u64 = 0x84;
+    const EXIT_CLGI: u64 = 0x85;
+    const EXIT_SKINIT: u64 = 0x86;
+    const EXIT_MONITOR: u64 = 0x8a;
+    const EXIT_MWAIT: u64 = 0x8b;
+    const EXIT_XSETBV: u64 = 0x8d;
+    const EXIT_NPF: u64 = 0x400;
+
+    const EFER_SVME: u64 = 1 << 12;
+
+    /// The maps every SVM guest shares: 12 KiB of I/O bits, 8 KiB of MSR bits.
+    static MAPS: spin::Once<Option<(Vec<PhysFrame>, Vec<PhysFrame>)>> = spin::Once::new();
+
+    pub(super) struct Svm {
+        vmcb: PhysFrame,
+        /// VMSAVE of the host's hidden segment state, put back after the trip.
+        host: PhysFrame,
+        iopm: PhysAddr,
+        msrpm: PhysAddr,
+    }
+
+    extern "C" {
+        fn eclipse_svm_run(gprs: *mut Gprs, vmcb: u64, host: u64);
+    }
+
+    // rdi = &mut Gprs, rsi = VMCB, rdx = host save area. Interrupts and GIF
+    // are the caller's: called between CLGI and STGI.
+    core::arch::global_asm!(
+        "
+        .global eclipse_svm_run
+    eclipse_svm_run:
+        push rbp
+        push rbx
+        push r12
+        push r13
+        push r14
+        push r15
+        push rdi
+        push rdx
+        push rsi
+        mov rax, rdx
+        vmsave rax
+        mov rax, rsi
+        vmload rax
+        mov rbx, [rdi + 0]
+        mov rcx, [rdi + 8]
+        mov rdx, [rdi + 16]
+        mov rsi, [rdi + 24]
+        mov rbp, [rdi + 40]
+        mov r8,  [rdi + 48]
+        mov r9,  [rdi + 56]
+        mov r10, [rdi + 64]
+        mov r11, [rdi + 72]
+        mov r12, [rdi + 80]
+        mov r13, [rdi + 88]
+        mov r14, [rdi + 96]
+        mov r15, [rdi + 104]
+        mov rdi, [rdi + 32]
+        vmrun rax
+        mov rax, [rsp + 16]
+        mov [rax + 0], rbx
+        mov [rax + 8], rcx
+        mov [rax + 16], rdx
+        mov [rax + 24], rsi
+        mov [rax + 32], rdi
+        mov [rax + 40], rbp
+        mov [rax + 48], r8
+        mov [rax + 56], r9
+        mov [rax + 64], r10
+        mov [rax + 72], r11
+        mov [rax + 80], r12
+        mov [rax + 88], r13
+        mov [rax + 96], r14
+        mov [rax + 104], r15
+        mov rax, [rsp]
+        vmsave rax
+        mov rax, [rsp + 8]
+        vmload rax
+        add rsp, 24
+        pop r15
+        pop r14
+        pop r13
+        pop r12
+        pop rbx
+        pop rbp
+        ret
+    "
+    );
+
+    fn seg_attrib(s: &Segment) -> u16 {
+        let ar = s.ar();
+        let present = if s.unusable != 0 { 0 } else { ar & 0x80 };
+        ((ar & 0x7f) | present | ((ar >> 4) & 0xf00)) as u16
+    }
+
+    impl Svm {
+        pub(super) fn new(root: PhysAddr) -> Result<Self, VcpuError> {
+            let maps = MAPS.call_once(|| Some((all_ones(3)?, all_ones(2)?)));
+            let (iopm, msrpm) = match maps {
+                Some((io, msr)) => (io[0].paddr(), msr[0].paddr()),
+                None => return Err(VcpuError::NoMemory),
+            };
+            let s = Svm {
+                vmcb: PhysFrame::new_zero().ok_or(VcpuError::NoMemory)?,
+                host: PhysFrame::new_zero().ok_or(VcpuError::NoMemory)?,
+                iopm,
+                msrpm,
+            };
+            s.w32(
+                INTERCEPT_MISC1,
+                MISC1_INTR
+                    | MISC1_NMI
+                    | MISC1_SMI
+                    | MISC1_INIT
+                    | MISC1_CPUID
+                    | MISC1_HLT
+                    | MISC1_IOIO
+                    | MISC1_MSR
+                    | MISC1_SHUTDOWN,
+            );
+            s.w32(INTERCEPT_MISC2, MISC2);
+            // #MC goes to the host.
+            s.w32(INTERCEPT_EXCEPTIONS, 1 << 18);
+            s.w64(IOPM_BASE, s.iopm as u64);
+            s.w64(MSRPM_BASE, s.msrpm as u64);
+            s.w32(GUEST_ASID, 1);
+            // V_INTR_MASKING: the guest's IF masks only virtual interrupts;
+            // the host's own arrive, and exit, whatever the guest does.
+            s.w64(V_INTR, 1 << 24);
+            s.w64(NP_ENABLE, 1);
+            s.w64(N_CR3, root as u64);
+            s.w64(G_PAT, 0x0007_0406_0007_0406);
+            s.w64(DR6, 0xffff_0ff0);
+            s.w64(DR7, 0x400);
+            s.w64(EFER, EFER_SVME);
+            Ok(s)
+        }
+
+        fn base(&self) -> usize {
+            phys_to_virt(self.vmcb.paddr())
+        }
+        pub(super) fn r64(&self, off: usize) -> u64 {
+            unsafe { ((self.base() + off) as *const u64).read_volatile() }
+        }
+        pub(super) fn w64(&self, off: usize, v: u64) {
+            unsafe { ((self.base() + off) as *mut u64).write_volatile(v) }
+        }
+        fn w32(&self, off: usize, v: u32) {
+            unsafe { ((self.base() + off) as *mut u32).write_volatile(v) }
+        }
+
+        fn get_seg(&self, off: usize) -> Segment {
+            let b = self.base() + off;
+            unsafe {
+                let sel = (b as *const u16).read_volatile();
+                let attrib = ((b + 2) as *const u16).read_volatile() as u32;
+                let limit = ((b + 4) as *const u32).read_volatile();
+                let base = ((b + 8) as *const u64).read_volatile();
+                let ar = (attrib & 0xff) | ((attrib & 0xf00) << 4);
+                Segment::from_ar(base, limit, sel, ar)
+            }
+        }
+
+        fn set_seg(&self, off: usize, s: &Segment) {
+            let b = self.base() + off;
+            unsafe {
+                (b as *mut u16).write_volatile(s.selector);
+                ((b + 2) as *mut u16).write_volatile(seg_attrib(s));
+                ((b + 4) as *mut u32).write_volatile(s.limit);
+                ((b + 8) as *mut u64).write_volatile(s.base);
+            }
+        }
+
+        fn get_dt(&self, off: usize) -> DTable {
+            DTable {
+                limit: self.get_seg(off).limit as u16,
+                base: self.get_seg(off).base,
+                padding: [0; 3],
+            }
+        }
+
+        fn set_dt(&self, off: usize, d: &DTable) {
+            let b = self.base() + off;
+            unsafe {
+                ((b + 4) as *mut u32).write_volatile(d.limit as u32);
+                ((b + 8) as *mut u64).write_volatile(d.base);
+            }
+        }
+
+        pub(super) fn get_sregs(&self) -> Sregs {
+            Sregs {
+                cs: self.get_seg(CS),
+                ds: self.get_seg(DS),
+                es: self.get_seg(ES),
+                fs: self.get_seg(FS),
+                gs: self.get_seg(GS),
+                ss: self.get_seg(SS),
+                tr: self.get_seg(TR),
+                ldt: self.get_seg(LDTR),
+                gdt: self.get_dt(GDTR),
+                idt: self.get_dt(IDTR),
+                cr0: self.r64(CR0),
+                cr2: self.r64(CR2),
+                cr3: self.r64(CR3),
+                cr4: self.r64(CR4),
+                cr8: self.r64(V_INTR) & 0xf,
+                efer: self.r64(EFER) & !EFER_SVME,
+                ..Sregs::default()
+            }
+        }
+
+        pub(super) fn set_sregs(&mut self, s: &Sregs) {
+            self.set_seg(CS, &s.cs);
+            self.set_seg(DS, &s.ds);
+            self.set_seg(ES, &s.es);
+            self.set_seg(FS, &s.fs);
+            self.set_seg(GS, &s.gs);
+            self.set_seg(SS, &s.ss);
+            self.set_seg(TR, &s.tr);
+            self.set_seg(LDTR, &s.ldt);
+            self.set_dt(GDTR, &s.gdt);
+            self.set_dt(IDTR, &s.idt);
+            // CPL is SS.DPL (0 in real mode, where DPL means nothing).
+            let cpl = if s.cr0 & 1 == 0 { 0 } else { s.ss.dpl };
+            unsafe { ((self.base() + CPL) as *mut u8).write_volatile(cpl) };
+            self.w64(CR0, s.cr0);
+            self.w64(CR2, s.cr2);
+            self.w64(CR3, s.cr3);
+            self.w64(CR4, s.cr4);
+            self.w64(V_INTR, (self.r64(V_INTR) & !0xf) | (s.cr8 & 0xf));
+            self.w64(EFER, s.efer | EFER_SVME);
+        }
+
+        pub(super) fn get_msr(&self, msr: u32) -> Option<u64> {
+            Some(match msr {
+                MSR_EFER => self.r64(EFER) & !EFER_SVME,
+                MSR_STAR => self.r64(STAR),
+                MSR_LSTAR => self.r64(LSTAR),
+                MSR_CSTAR => self.r64(CSTAR),
+                MSR_SFMASK => self.r64(SFMASK),
+                MSR_KERNEL_GS_BASE => self.r64(KERNEL_GS_BASE),
+                MSR_SYSENTER_CS => self.r64(SYSENTER_CS),
+                MSR_SYSENTER_ESP => self.r64(SYSENTER_ESP),
+                MSR_SYSENTER_EIP => self.r64(SYSENTER_EIP),
+                MSR_FS_BASE => self.get_seg(FS).base,
+                MSR_GS_BASE => self.get_seg(GS).base,
+                MSR_PAT => self.r64(G_PAT),
+                _ => return None,
+            })
+        }
+
+        pub(super) fn set_msr(&mut self, msr: u32, v: u64) -> bool {
+            let off = match msr {
+                MSR_EFER => {
+                    self.w64(EFER, v | EFER_SVME);
+                    return true;
+                }
+                MSR_STAR => STAR,
+                MSR_LSTAR => LSTAR,
+                MSR_CSTAR => CSTAR,
+                MSR_SFMASK => SFMASK,
+                MSR_KERNEL_GS_BASE => KERNEL_GS_BASE,
+                MSR_SYSENTER_CS => SYSENTER_CS,
+                MSR_SYSENTER_ESP => SYSENTER_ESP,
+                MSR_SYSENTER_EIP => SYSENTER_EIP,
+                MSR_FS_BASE => FS + 8,
+                MSR_GS_BASE => GS + 8,
+                MSR_PAT => G_PAT,
+                _ => return false,
+            };
+            self.w64(off, v);
+            true
+        }
+
+        pub(super) fn skip(&mut self, len: u64) {
+            let nrip = self.r64(NRIP);
+            let rip = if nrip != 0 { nrip } else { self.r64(RIP) + len };
+            self.w64(RIP, rip);
+        }
+
+        pub(super) fn inject_exception(&mut self, vector: u8, error: Option<u32>) {
+            let mut ev = vector as u64 | (3 << 8) | (1 << 31);
+            if let Some(e) = error {
+                ev |= (1 << 11) | ((e as u64) << 32);
+            }
+            self.w64(EVENTINJ, ev);
+        }
+
+        pub(super) fn enter(&mut self, gprs: &mut Gprs, flush: bool) -> Raw {
+            unsafe { ((self.base() + TLB_CONTROL) as *mut u8).write_volatile(flush as u8) };
+            self.w64(NRIP, 0);
+            unsafe {
+                core::arch::asm!("clgi");
+                eclipse_svm_run(gprs, self.vmcb.paddr() as u64, self.host.paddr() as u64);
+                core::arch::asm!("stgi");
+            }
+            self.decode()
+        }
+
+        fn decode(&mut self) -> Raw {
+            let code = self.r64(EXITCODE);
+            let info1 = self.r64(EXITINFO1);
+            let info2 = self.r64(EXITINFO2);
+            match code {
+                EXIT_INTR | EXIT_NMI | EXIT_SMI | EXIT_INIT => Raw::Done(Exit::Interrupt),
+                EXIT_CPUID => Raw::Cpuid,
+                EXIT_MSR if info1 == 0 => Raw::Rdmsr,
+                EXIT_MSR => Raw::Wrmsr,
+                EXIT_XSETBV => Raw::Xsetbv,
+                EXIT_HLT => {
+                    self.skip(1);
+                    Raw::Done(Exit::Hlt)
+                }
+                EXIT_IOIO => {
+                    let port = (info1 >> 16) as u16;
+                    let size = ((info1 >> 4) & 7) as u8;
+                    let size = match size {
+                        1 => 1,
+                        2 => 2,
+                        _ => 4,
+                    };
+                    if info1 & (1 << 2) != 0 {
+                        // String I/O (INS/OUTS): not yet.
+                        return Raw::Done(Exit::Unhandled { code, info: info1 });
+                    }
+                    let out = info1 & 1 == 0;
+                    let value = (self.r64(RAX) & 0xffff_ffff) as u32;
+                    self.w64(RIP, info2);
+                    Raw::Done(Exit::Io {
+                        port,
+                        size,
+                        out,
+                        value,
+                    })
+                }
+                EXIT_NPF => {
+                    let access = if info1 & 2 != 0 {
+                        MMUFlags::READ | MMUFlags::WRITE
+                    } else if info1 & 16 != 0 {
+                        MMUFlags::EXECUTE
+                    } else {
+                        MMUFlags::READ
+                    };
+                    Raw::Done(Exit::Fault { gpa: info2, access })
+                }
+                EXIT_SHUTDOWN => Raw::Done(Exit::Shutdown),
+                EXIT_VMRUN | EXIT_VMMCALL | EXIT_VMLOAD | EXIT_VMSAVE | EXIT_STGI | EXIT_CLGI
+                | EXIT_SKINIT | EXIT_MONITOR | EXIT_MWAIT => Raw::Ud,
+                _ => Raw::Done(Exit::Unhandled { code, info: info1 }),
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    fn _sizes() {
+        let _ = SS;
+    }
+}
+
+// ---------------------------------------------------------------- Intel VMX
+
+pub(crate) mod vmx;

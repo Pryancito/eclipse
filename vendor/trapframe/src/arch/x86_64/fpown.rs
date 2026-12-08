@@ -69,6 +69,12 @@ impl FpOwner {
         stamp != NO_STAMP && stamp == self.loaded
     }
 
+    /// The registers were overwritten by something that is no area's save (a
+    /// virtual machine's guest ran here): they hold no area any more.
+    pub(crate) fn forget(&mut self) {
+        self.loaded = NO_STAMP;
+    }
+
     /// The registers have just been saved: the stamp for the area they went
     /// into, which this CPU now holds.
     #[inline(always)]

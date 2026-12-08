@@ -3471,6 +3471,18 @@ impl VmMapping {
         Some((self.vmo.clone(), inner.vmo_offset + (vaddr - inner.addr)))
     }
 
+    /// [`vmo_and_offset`](Self::vmo_and_offset) plus how many bytes of this
+    /// mapping lie from `vaddr` to its end: what a guest's memory slot (KVM's
+    /// `SET_USER_MEMORY_REGION`) maps, one mapping at a time.
+    pub fn vmo_span(&self, vaddr: VirtAddr) -> Option<(Arc<VmObject>, usize, usize)> {
+        let inner = self.inner.lock();
+        if vaddr < inner.addr || vaddr >= inner.addr + inner.size {
+            return None;
+        }
+        let off = vaddr - inner.addr;
+        Some((self.vmo.clone(), inner.vmo_offset + off, inner.size - off))
+    }
+
     /// query vaddr's PhysAddr, PhysAddr, PageSize.
     pub fn query_vaddr(&self, vaddr: usize) -> PagingResult<(PhysAddr, MMUFlags, PageSize)> {
         self.page_table.lock().query(vaddr)

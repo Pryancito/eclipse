@@ -366,6 +366,20 @@ impl FpState {
     }
 }
 
+/// Something other than a user context's way out -- a virtual machine's
+/// guest -- wrote this CPU's x87/SSE/AVX registers: the next way out to user
+/// space on this CPU must load its area instead of trusting the registers.
+///
+/// # Safety
+///
+/// Call on the CPU whose registers were written, with interrupts off.
+#[cfg(any(target_os = "none", target_os = "uefi"))]
+pub unsafe fn fp_registers_clobbered() {
+    let mut owner = gdt::fp_owner();
+    owner.forget();
+    gdt::set_fp_owner(owner);
+}
+
 /// The `XSAVE` components this kernel saves and restores in [`FpState`]:
 /// the `XCR0` mask it hands to `XSAVE`/`XRSTOR`, or zero when it runs the
 /// `FXSAVE` path, in which case the legacy region is always current and the
