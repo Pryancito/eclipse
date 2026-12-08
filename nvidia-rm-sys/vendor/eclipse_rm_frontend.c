@@ -100,6 +100,9 @@
 #include "nv-unix-nvos-params-wrappers.h" /* nv_ioctl_nvos33_parameters_with_fd */
 #include "eclipse_rm_mem.h"
 #include "platform/p2p/p2p_caps.h" /* p2pGetCapsStatus */
+#include "gpu/gsp/kernel_gsp.h"   /* kgspRpcRecvEvents: the GSP event queue, polled */
+#include "gpu/falcon/kernel_falcon.h"
+#include "published/turing/tu102/dev_falcon_v4.h" /* NV_PFALCON_FALCON_IRQSTAT/IRQSCLR */
 #include "ctrl/ctrl0000/ctrl0000system.h" /* NV0000_P2P_CAPS_STATUS_* */
 #include "gpu/intr/intr.h"     /* intrServiceNonStall_HAL */
 
@@ -2475,6 +2478,45 @@ NV_STATUS eclipse_rm_frontend_uvm_free(
  *
  * `*pServicedMask` gets the GPU instances that had one pending.
  */
+/*
+ * The GSP's event queue, polled: what kgspService_TU102 does when the GSP
+ * raises SWGEN0 and the ISR runs on Linux. GSP-RM posts the events it owns
+ * (channel and semaphore notifications among them) to that queue and rings
+ * SWGEN0; this RM has no ISR, so before this they were only read when some
+ * RPC happened to drain the queue. libcuda's host-staged cuMemcpyPeer
+ * between two GPUs waits on such an event and asks for
+ * NV2080_CTRL_CMD_MC_SERVICE_INTERRUPTS once a second when nothing comes,
+ * so each staged chunk took about a second, or never ended. Called with
+ * the API lock and every GPU lock held. NV_TRUE if it read the queue.
+ */
+static NvBool _eclipse_rm_frontend_service_gsp_events(OBJGPU *pGpu)
+{
+    KernelGsp *pKernelGsp;
+    KernelFalcon *pKernelFalcon;
+    NvU32 pending;
+
+    if (!IS_GSP_CLIENT(pGpu))
+    {
+        return NV_FALSE;
+    }
+    pKernelGsp = GPU_GET_KERNEL_GSP(pGpu);
+    if ((pKernelGsp == NULL) || pKernelGsp->bInLockdown)
+    {
+        return NV_FALSE;
+    }
+    pKernelFalcon = staticCast(pKernelGsp, KernelFalcon);
+    pending = kflcnGetPendingHostInterrupts(pGpu, pKernelFalcon);
+    if (!(pending & DRF_DEF(_PFALCON, _FALCON_IRQSTAT, _SWGEN0, _TRUE)))
+    {
+        return NV_FALSE;
+    }
+    /* Edge triggered: clear BEFORE draining, as kgspService_TU102 does. */
+    kflcnRegWrite_HAL(pGpu, pKernelFalcon, NV_PFALCON_FALCON_IRQSCLR,
+                      DRF_DEF(_PFALCON, _FALCON_IRQSCLR, _SWGEN0, _SET));
+    kgspRpcRecvEvents(pGpu, pKernelGsp);
+    return NV_TRUE;
+}
+
 NV_STATUS eclipse_rm_frontend_service_nonstall(NvU32 *pServicedMask)
 {
     THREAD_STATE_NODE threadState;
@@ -2511,6 +2553,10 @@ NV_STATUS eclipse_rm_frontend_service_nonstall(NvU32 *pServicedMask)
                     bitVectorClrAll(&engines);
                     (void)intrServiceNonStall_HAL(pGpu, pIntr, &engines, &threadState);
                     if (!bitVectorTestAllCleared(&engines))
+                    {
+                        serviced |= NVBIT(pGpu->gpuInstance);
+                    }
+                    if (_eclipse_rm_frontend_service_gsp_events(pGpu))
                     {
                         serviced |= NVBIT(pGpu->gpuInstance);
                     }
