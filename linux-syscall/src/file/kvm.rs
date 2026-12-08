@@ -45,6 +45,20 @@ impl Syscall<'_> {
                 ioc::SET_USER_MEMORY_REGION => {
                     vm.set_memory_region(&self.zircon_process().vmar(), arg)
                 }
+                ioc::IRQFD => {
+                    // `struct kvm_irqfd { u32 fd; u32 gsi; u32 flags; u32
+                    // resamplefd; u8 pad[16]; }`
+                    let a: [u32; 4] = match UserInPtr::<[u32; 4]>::from(arg).read() {
+                        Ok(a) => a,
+                        Err(e) => return Some(Err(e.into())),
+                    };
+                    let efd = self
+                        .linux_process()
+                        .get_file_like(FileDesc::from(a[0] as i32))
+                        .ok()
+                        .and_then(|f| f.downcast_arc::<EventFd>().ok());
+                    vm.irqfd(a[1], a[2], efd)
+                }
                 ioc::IOEVENTFD => {
                     let a: IoEventFdArgs = match UserInPtr::<IoEventFdArgs>::from(arg).read() {
                         Ok(a) => a,

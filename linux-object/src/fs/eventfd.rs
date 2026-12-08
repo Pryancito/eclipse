@@ -25,7 +25,13 @@ pub struct EventFd {
     /// Behind a lock so `fcntl(F_SETFL)` can change it after creation.
     flags: Mutex<OpenFlags>,
     semaphore: bool,
+    /// Kernel consumers of the count (`KVM_IRQFD`): called, outside every
+    /// lock of this eventfd, whenever the counter is left above zero.
+    hooks: Mutex<Vec<(u64, Hook)>>,
 }
+
+/// What [`EventFd::add_hook`] runs.
+pub type Hook = Arc<dyn Fn() + Send + Sync>;
 
 impl_kobject!(EventFd);
 
@@ -45,6 +51,7 @@ impl EventFd {
             room: EventBus::new(),
             flags: Mutex::new(flags),
             semaphore,
+            hooks: Mutex::new(Vec::new()),
         };
         // A non-zero initial value is already an event to deliver.
         fd.publish_readiness();
@@ -76,18 +83,56 @@ impl EventFd {
     /// is followed by this call, so whichever of them publishes last read the
     /// counter after the other's change.
     fn publish_readiness(&self) {
-        let mut bus = self.eventbus.lock();
-        let counter = self.counter.load(Ordering::SeqCst);
+        let counter = {
+            let mut bus = self.eventbus.lock();
+            let counter = self.counter.load(Ordering::SeqCst);
+            if counter > 0 {
+                bus.set(Event::READABLE);
+            } else {
+                bus.clear(Event::READABLE);
+            }
+            if counter < u64::MAX - 1 {
+                bus.set(Event::WRITABLE);
+            } else {
+                bus.clear(Event::WRITABLE);
+            }
+            counter
+        };
         if counter > 0 {
-            bus.set(Event::READABLE);
-        } else {
-            bus.clear(Event::READABLE);
+            let hooks: Vec<Hook> = self.hooks.lock().iter().map(|(_, h)| h.clone()).collect();
+            for h in hooks {
+                h();
+            }
         }
-        if counter < u64::MAX - 1 {
-            bus.set(Event::WRITABLE);
-        } else {
-            bus.clear(Event::WRITABLE);
+    }
+
+    /// Run `hook` whenever the counter goes above zero (and now, if it
+    /// already is); it usually [`take`](Self::take)s the count. Returns
+    /// the id [`remove_hook`](Self::remove_hook) takes.
+    pub fn add_hook(&self, hook: Hook) -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.hooks.lock().push((id, hook.clone()));
+        if self.counter.load(Ordering::SeqCst) > 0 {
+            hook();
         }
+        id
+    }
+
+    pub fn remove_hook(&self, id: u64) {
+        self.hooks.lock().retain(|(i, _)| *i != id);
+    }
+
+    /// Read the counter down to zero from inside the kernel, as a reader
+    /// would, and return what it was.
+    pub fn take(&self) -> u64 {
+        let v = self.counter.swap(0, Ordering::SeqCst);
+        if v != 0 {
+            self.publish_readiness();
+            // A writer blocked on the ceiling has room now.
+            self.room.lock().set(Event::WRITABLE);
+        }
+        v
     }
 }
 

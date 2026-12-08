@@ -489,6 +489,15 @@ impl Vmx {
         self.event = Some((vector as u32 | (1 << 31), 0, 0));
     }
 
+    /// The guest is still in an NMI handler (VM entry refuses another).
+    pub(super) fn nmi_blocked(&self) -> bool {
+        self.st.interruptibility & 8 != 0
+    }
+
+    pub(super) fn inject_nmi(&mut self) {
+        self.event = Some((2 | (2 << 8) | (1 << 31), 0, 0));
+    }
+
     pub(super) fn shadow(&self) -> u8 {
         (self.st.interruptibility & 3) as u8
     }
