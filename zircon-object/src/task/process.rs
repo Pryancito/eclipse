@@ -88,6 +88,9 @@ pub fn set_process_exit_hook(f: ProcessExitHook) {
 /// [`Process::create()`]: Process::create
 /// [`Process::start()`]: Process::start
 /// [`Process::exit()`]: Process::exit
+/// What a process runs when it terminates ([`Process::add_termination_work`]).
+pub type TerminationWork = Box<dyn FnOnce() + Send + Sync>;
+
 #[allow(dead_code)]
 pub struct Process {
     base: KObjectBase,
@@ -106,6 +109,9 @@ pub struct Process {
     ext_born: [AtomicUsize; 2],
     exceptionate: Arc<Exceptionate>,
     debug_exceptionate: Arc<Exceptionate>,
+    /// Work to run once the process is terminated, with no lock held: see
+    /// [`Process::add_termination_work`]. `None` once it has run.
+    termination_work: Mutex<Option<Vec<TerminationWork>>>,
     /// CPU nanoseconds accumulated by threads that have already exited.
     /// Kept at process level so `getrusage`/`times` (and a parent reaping this
     /// process) still see the time of joined/terminated threads — Linux keeps
@@ -645,6 +651,7 @@ impl Process {
             exit_code_hint: AtomicI64::new(i64::MIN),
             exited: AtomicBool::new(false),
             futexes: Mutex::new(FutexTable::default()),
+            termination_work: Mutex::new(Some(Vec::new())),
             inner: Mutex::new(ProcessInner::default()),
         });
         proc.record_ext_birth();
@@ -683,6 +690,7 @@ impl Process {
             exit_code_hint: AtomicI64::new(i64::MIN),
             exited: AtomicBool::new(false),
             futexes: Mutex::new(FutexTable::default()),
+            termination_work: Mutex::new(Some(Vec::new())),
             inner: Mutex::new(ProcessInner::default()),
         });
         proc.record_ext_birth();
@@ -748,6 +756,7 @@ impl Process {
             exit_code_hint: AtomicI64::new(i64::MIN),
             exited: AtomicBool::new(false),
             futexes: Mutex::new(FutexTable::default()),
+            termination_work: Mutex::new(Some(Vec::new())),
             inner: Mutex::new(ProcessInner::default()),
         });
         proc.record_ext_birth();
@@ -989,6 +998,38 @@ impl Process {
         // `terminate()`.
         if self.has_ext() {
             self.base.signal_set(Signal::PROCESS_TERMINATED);
+            self.run_termination_work();
+        }
+    }
+
+    /// Run `work` once this process is terminated (at once if it already
+    /// is), on the CPU that terminates it, after `PROCESS_TERMINATED` is set
+    /// and with no lock of this process or its object held.
+    ///
+    /// For teardown that is too big for a signal callback. A callback runs
+    /// inside `signal_change`, under the object's spin lock, with interrupts
+    /// off; the Linux layer's teardown of a dead process (closing every file,
+    /// a QEMU's VM and vCPU fds with 12 GiB of guest memory among them,
+    /// detaching shared memory, reparenting, signalling the parent) ran
+    /// there, while the process's other threads were still alive on other
+    /// CPUs. Any of them, or anyone else, that sent this CPU an IPI and
+    /// waited for its answer (a TLB shootdown) waited for all of that.
+    pub fn add_termination_work(&self, work: TerminationWork) {
+        let mut slot = self.termination_work.lock();
+        match slot.as_mut() {
+            Some(list) => list.push(work),
+            None => {
+                drop(slot);
+                work();
+            }
+        }
+    }
+
+    /// The termination work, once: taken under its lock, run without it.
+    fn run_termination_work(&self) {
+        let list = self.termination_work.lock().take();
+        for work in list.into_iter().flatten() {
+            work();
         }
     }
 
@@ -1046,6 +1087,7 @@ impl Process {
         drop(hold);
 
         self.base.signal_set(Signal::PROCESS_TERMINATED);
+        self.run_termination_work();
         self.exceptionate.shutdown();
         self.debug_exceptionate.shutdown();
 
@@ -3364,6 +3406,37 @@ mod ext_and_lifecycle_tests {
         let _thread = Thread::create(&proc, "t").expect("thread");
         proc.exit(0);
         assert!(proc.signal().contains(Signal::PROCESS_TERMINATED));
+    }
+
+    /// Termination work runs once the signal is up, with the object's lock
+    /// let go: work that touches the process's own object (here, adding a
+    /// signal callback, which takes that lock) would wait for ever on its
+    /// own CPU if it ran under it, as a signal callback does.
+    #[test]
+    fn termination_work_runs_after_the_signal_and_outside_the_lock() {
+        use core::sync::atomic::AtomicUsize;
+        struct LinuxExt;
+        let root = Job::root();
+        let proc = Process::create_with_ext(&root, "linux", LinuxExt).expect("process");
+        let _thread = Thread::create(&proc, "t").expect("thread");
+        static RAN: AtomicUsize = AtomicUsize::new(0);
+        let weak = Arc::downgrade(&proc);
+        proc.add_termination_work(Box::new(move || {
+            let proc = weak.upgrade().expect("alive while it terminates");
+            assert!(proc.signal().contains(Signal::PROCESS_TERMINATED));
+            proc.add_signal_callback(Box::new(|_| true));
+            RAN.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(RAN.load(Ordering::SeqCst), 0, "not before the exit");
+        proc.exit(0);
+        assert_eq!(RAN.load(Ordering::SeqCst), 1);
+        proc.exit(0);
+        assert_eq!(RAN.load(Ordering::SeqCst), 1, "once");
+        // Asked for after the termination: at once.
+        proc.add_termination_work(Box::new(|| {
+            RAN.fetch_add(10, Ordering::SeqCst);
+        }));
+        assert_eq!(RAN.load(Ordering::SeqCst), 11);
     }
 
     /// A Zircon process is terminated when its last thread is gone, and its
