@@ -58,6 +58,13 @@ const EXIT_SAVE_PAT: u32 = 1 << 18;
 const EXIT_LOAD_PAT: u32 = 1 << 19;
 const ENTRY_IA32E: u32 = 1 << 9;
 const ENTRY_LOAD_PAT: u32 = 1 << 14;
+/// Exit saves the guest's DR7 and IA32_DEBUGCTL into the VMCS, and entry
+/// loads them from it. Without these two the guest ran on whatever DR7 the
+/// host had left in the CPU, with the host's DR0-DR3 (the spine-slot
+/// watchpoints), and its own writes to DR7 were lost at the next exit: a
+/// guest Eclipse got `#DB`s for addresses it never armed and panicked.
+const EXIT_SAVE_DEBUG: u32 = 1 << 2;
+const ENTRY_LOAD_DEBUG: u32 = 1 << 2;
 
 // Exit reasons.
 const EXIT_EXCEPTION_NMI: u32 = 0;
@@ -161,6 +168,7 @@ impl Controls {
         );
         let exit = hwvirt::vmx_adjust(
             vmcs::EXIT_HOST_64
+                | EXIT_SAVE_DEBUG
                 | vmcs::EXIT_SAVE_EFER
                 | vmcs::EXIT_LOAD_EFER
                 | EXIT_SAVE_PAT
@@ -168,7 +176,7 @@ impl Controls {
             cap(IA32_VMX_EXIT_CTLS, IA32_VMX_TRUE_EXIT_CTLS),
         );
         let entry = hwvirt::vmx_adjust(
-            vmcs::ENTRY_LOAD_EFER | ENTRY_LOAD_PAT,
+            vmcs::ENTRY_LOAD_EFER | ENTRY_LOAD_PAT | ENTRY_LOAD_DEBUG,
             cap(IA32_VMX_ENTRY_CTLS, IA32_VMX_TRUE_ENTRY_CTLS),
         ) & !ENTRY_IA32E;
         // A real-mode reset vector and a guest-owned EFER need these.
@@ -178,6 +186,8 @@ impl Controls {
             || exit & vmcs::EXIT_LOAD_EFER == 0
             || exit & vmcs::EXIT_SAVE_EFER == 0
             || entry & vmcs::ENTRY_LOAD_EFER == 0
+            || exit & EXIT_SAVE_DEBUG == 0
+            || entry & ENTRY_LOAD_DEBUG == 0
         {
             warn!(
                 "[kvm] vcpu: VT-x lacks a control it needs: pin {:#x} proc {:#x} \
@@ -588,6 +598,15 @@ impl Vmx {
             vmwrite(GUEST_PDPTE0 + 2 * i as u64, p)?;
         }
         Ok(())
+    }
+
+    /// The guest's DR7 (in the VMCS while it runs).
+    pub(super) fn dr7(&self) -> u64 {
+        self.st.dr7
+    }
+
+    pub(super) fn set_dr7(&mut self, dr7: u64) {
+        self.st.dr7 = dr7;
     }
 
     unsafe fn read_guest(&mut self) {

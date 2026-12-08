@@ -2196,6 +2196,26 @@ pub fn spine_sample(addr: usize) -> Option<(usize, u64)> {
     }
 }
 
+/// The value `addr` was registered with (what [`spine_verify`] expects it to
+/// hold), if it is a registered slot. Like [`spine_sample`], a busy registry
+/// answers `None` instead of waiting. The `#DB` handler compares it with the
+/// sampled word: a slot that still holds it was not written, whatever the
+/// debug registers said.
+pub fn spine_expected(addr: usize) -> Option<u64> {
+    crate::run_with_intr_saved_off! {
+        let _access = SPINE_ACCESS.try_lock()?;
+        if addr == 0 || addr == usize::MAX {
+            return None;
+        }
+        for i in 0..SPINE_SLOTS {
+            if SPINE_ADDR[i].load(Ordering::Acquire) == addr {
+                return Some(SPINE_VAL[i].load(Ordering::Relaxed));
+            }
+        }
+        return None;
+    }
+}
+
 /// One detected spine smash, for the caller (kernel-hal's timer tick) to
 /// print with its IRQ-safe spin serial writer — no logging happens here, so
 /// this is callable from IRQ context without touching the console lock.
@@ -5961,6 +5981,37 @@ mod spine_tests {
             Some((42, 0)),
             "and it is re-read on every ask: a snapshot taken at registration \
              would hide the very smash this exists to catch"
+        );
+    }
+
+    /// **The expected value is the registered one, and only for a slot.**
+    ///
+    /// The `#DB` handler drops a hit whose slot still holds this value: a
+    /// guest whose debug registers are not its own matched addresses it
+    /// never armed, and four such hits of intact slots stopped every timer
+    /// callback before the guest kernel panicked.
+    #[test]
+    fn the_expected_value_is_the_registered_one() {
+        let _c = clean();
+        let mut fake = Fake::new(16, 0, UNTOUCHED);
+        let slot = fake.at(4 * 8);
+        fake.set(slot, RETURN_INTO_RUN_EXECUTOR);
+        spine_register(slot, RETURN_INTO_RUN_EXECUTOR, 5, fake.base());
+        assert_eq!(spine_expected(slot), Some(RETURN_INTO_RUN_EXECUTOR));
+        fake.set(slot, 0);
+        assert_eq!(
+            spine_expected(slot),
+            Some(RETURN_INTO_RUN_EXECUTOR),
+            "a smash changes the word, not what it should be"
+        );
+        assert_eq!(spine_expected(slot + 8), None);
+        assert_eq!(spine_expected(0), None);
+        assert_eq!(spine_expected(usize::MAX), None);
+        spine_unregister(slot);
+        assert_eq!(
+            spine_expected(slot),
+            None,
+            "an unregistered slot expects nothing"
         );
     }
 

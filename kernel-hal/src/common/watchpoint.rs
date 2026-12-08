@@ -77,6 +77,14 @@ static WP_HITS: AtomicU64 = AtomicU64::new(0);
 /// attribution. Written only by the owning CPU's `sync`.
 static DR_ARMED: [[AtomicU64; 4]; MAX_CORE_NUM] =
     [const { [const { AtomicU64::new(0) }; 4] }; MAX_CORE_NUM];
+/// `#DB`s that named a spine slot still holding its registered value.
+static MISATTRIBUTED: AtomicU64 = AtomicU64::new(0);
+/// Kernel-mode `#DB`s that matched nothing this module armed.
+static STRAY_DB: AtomicU64 = AtomicU64::new(0);
+/// Generation a CPU records after [`forget_this_cpu`]: no real generation
+/// reaches it (and `u64::MAX` is the latched-off one), so the next `sync`
+/// always reprograms.
+const FORGOTTEN: u64 = u64::MAX - 1;
 /// Full spine-writer reports so far; arming stops after a few so a pathological
 /// hot slot cannot storm the console.
 static SPINE_TRAP_HITS: AtomicU64 = AtomicU64::new(0);
@@ -327,6 +335,49 @@ mod imp {
         SPINE_CPU_GEN[cpu].store(want_spine, Relaxed);
     }
 
+    /// A `#DB` named a spine slot that still holds its value: see the call
+    /// site. Reported a few times, then only counted.
+    fn note_misattributed(addr: u64, rip: u64, cpu: usize) {
+        let n = MISATTRIBUTED.fetch_add(1, Relaxed) + 1;
+        if n <= 4 {
+            crate::console::serial_write_fmt_spin(format_args!(
+                "[spine-writer] cpu{cpu}: #DB names slot {addr:#x}, which still holds its \
+                 value (rip {}): a debug register held another address — not a smash \
+                 ({n} so far)\n",
+                crate::ksyms::Addr(rip),
+            ));
+        }
+    }
+
+    /// This CPU's debug registers no longer hold what [`sync`] put there
+    /// (a guest's DR0-DR3 were loaded): record nothing as armed, so no
+    /// match is pinned on a slot, and make the next tick program them again.
+    pub(super) fn forget(cpu: usize) {
+        if cpu >= MAX_CORE_NUM {
+            return;
+        }
+        for r in DR_ARMED[cpu].iter() {
+            r.store(0, Relaxed);
+        }
+        WP_CPU_GEN[cpu].store(FORGOTTEN, Relaxed);
+        SPINE_CPU_GEN[cpu].store(FORGOTTEN, Relaxed);
+    }
+
+    /// A kernel-mode `#DB` that is none of ours: clear DR6 and say so, a few
+    /// times. The kernel never single-steps itself, so nothing is waiting on
+    /// it, and it used to fall through to `EXCEPTION: Breakpoint`, a panic.
+    pub(super) fn stray(rip: u64, cpu: usize) {
+        let dr6 = unsafe { read_dr6() };
+        unsafe { write_dr6(0xffff_0ff0) };
+        let n = STRAY_DB.fetch_add(1, Relaxed) + 1;
+        if n <= 4 {
+            crate::console::serial_write_fmt_spin(format_args!(
+                "[watchpoint] cpu{cpu}: stray #DB at {} (dr6 {dr6:#x}), ignored ({n} so far)\n",
+                crate::ksyms::Addr(rip),
+            ));
+        }
+    }
+
     /// Frame-pointer backtrace of the writer — the caller chain names the code
     /// path, not just the storing instruction (often an inlined memcpy).
     fn report_writer_chain(tag: &str, rbp: u64) {
@@ -433,6 +484,20 @@ mod imp {
             };
             // The trap is delivered AFTER the store retires, so the slot now
             // holds the corruptor's value, copied under the registry guard.
+            //
+            // Unless it still holds exactly what it held when it was
+            // registered: then nothing wrote it, and the match came from a
+            // register that held another address than `DR_ARMED` says. A
+            // guest under a hypervisor that does not switch DR0-DR3 (this
+            // kernel's own KVM did not) sees the host's addresses or another
+            // vCPU's: four such "hits" of intact slots once stopped every
+            // timer callback (`note_heap_smash_suspected`) and then the
+            // kernel. Say so once and drop it: a real smash still changes the
+            // word, and the tick's `spine_verify` sweep still catches it.
+            if ::executor::spine_expected(addr as usize) == Some(new_val) {
+                note_misattributed(addr, rip, cpu);
+                continue;
+            }
             let n = SPINE_TRAP_HITS.fetch_add(1, Relaxed) + 1;
             crate::console::serial_write_fmt_spin(format_args!(
                 "\n[spine-writer] HIT #{n}: executor id={exec_id} spine slot {addr:#x} \
@@ -461,6 +526,19 @@ mod imp {
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub fn sync_this_cpu() {
     imp::sync(crate::cpu::cpu_id() as usize);
+}
+
+/// This CPU's debug registers were loaded with someone else's values (a
+/// guest's, around a VM entry): see `imp::forget`. Interrupts must be off.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn forget_this_cpu() {
+    imp::forget(crate::cpu::cpu_id() as usize);
+}
+
+/// A kernel `#DB` [`handle_debug_trap`] did not claim; see `imp::stray`.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn stray_debug_trap(rip: u64) {
+    imp::stray(rip, crate::cpu::cpu_id() as usize);
 }
 
 /// Handle a debug exception; see `imp::handle_debug`.

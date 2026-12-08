@@ -19,6 +19,12 @@
 //                                          then KVM_INTERRUPT(0x20): its
 //                                          handler does out 0x18 and iret
 //           mov eax,[0x4000] / out 0x13,eax -> a value the host wrote, read back
+//           mov dr0,0xcafe00 / mov dr7,1 -> the guest's own breakpoint (on an
+//           out 0x1a                        address it never runs); the host
+//           mov eax,dr0 / out 0x1b,eax      sleeps 50 ms (its ticks re-arm its
+//           mov eax,dr7 / out 0x1c,eax      own watchpoints), and DR0 and DR7
+//                                           must come back as the guest left
+//                                           them, also in KVM_GET_DEBUGREGS
 //           hlt                          -> KVM_EXIT_HLT
 //
 // Prints "kvm-hello: PASS" or what went wrong. Test tool: C is fine here.
@@ -65,6 +71,15 @@ static const uint8_t code[] = {
     0x90, 0x90,                         // nop; nop
     0xa1, 0x00, 0x40, 0x00, 0x00,       // mov eax, [0x4000]
     0xe7, 0x13,                         // out 0x13, eax
+    0xb8, 0x00, 0xfe, 0xca, 0x00,       // mov eax, 0xcafe00
+    0x0f, 0x23, 0xc0,                   // mov dr0, eax
+    0xb8, 0x01, 0x00, 0x00, 0x00,       // mov eax, 1 (L0)
+    0x0f, 0x23, 0xf8,                   // mov dr7, eax
+    0xe6, 0x1a,                         // out 0x1a, al
+    0x0f, 0x21, 0xc0,                   // mov eax, dr0
+    0xe7, 0x1b,                         // out 0x1b, eax
+    0x0f, 0x21, 0xf8,                   // mov eax, dr7
+    0xe7, 0x1c,                         // out 0x1c, eax
     0xf4,                               // hlt
 };
 
@@ -220,6 +235,7 @@ int main(void) {
 
   int ok_out = 0, ok_in = 0, ok_read = 0;
   int ok_mmio_w = 0, ok_mmio_r = 0, ok_movzx = 0, ok_outs = 0, ok_irq = 0;
+  int ok_dr0 = 0, ok_dr7 = 0;
   int window = 0;
   for (int trips = 0; trips < 64; trips++) {
     if (ioctl(vcpu, KVM_RUN, 0) < 0)
@@ -252,6 +268,14 @@ int main(void) {
         printf("kvm-hello: interrupt handler ran (out 0x18 %#x)\n", data[0]);
       } else if (run->io.port == 0x19) {
         run->request_interrupt_window = 1;
+      } else if (run->io.port == 0x1a) {
+        usleep(50000);
+      } else if (run->io.port == 0x1b && run->io.size == 4) {
+        ok_dr0 = *(uint32_t *)data == 0xcafe00;
+        printf("kvm-hello: guest dr0 %#x\n", *(uint32_t *)data);
+      } else if (run->io.port == 0x1c && run->io.size == 4) {
+        ok_dr7 = (*(uint32_t *)data & 0xff) == 1;
+        printf("kvm-hello: guest dr7 %#x\n", *(uint32_t *)data);
       } else if (run->io.port == 0x13 && run->io.size == 4) {
         ok_read = *(uint32_t *)data == 0xcafe1234;
         printf("kvm-hello: out 0x13 %#x\n", *(uint32_t *)data);
@@ -298,14 +322,21 @@ int main(void) {
       msrs.e[0].index = 0xc0000080; // EFER
       int got = ioctl(vcpu, KVM_GET_MSRS, &msrs);
       int ok_ins = memcmp(mem + 0x6000, "abcd", 4) == 0;
+      struct kvm_debugregs dbg;
+      int ok_dbg = ioctl(vcpu, KVM_GET_DEBUGREGS, &dbg) == 0 &&
+                   dbg.db[0] == 0xcafe00 && (dbg.dr7 & 0xff) == 1;
+      printf("kvm-hello: KVM_GET_DEBUGREGS db0 %#llx dr7 %#llx\n",
+             (unsigned long long)dbg.db[0], (unsigned long long)dbg.dr7);
       int ok = ok_out && ok_in && ok_read && cpuid_ebx == 0x12345678 &&
                regs.rip == 0x1000 + sizeof(code) && got == 1 && ok_mmio_w &&
-               ok_mmio_r && ok_movzx && ok_outs && ok_ins && window && ok_irq;
+               ok_mmio_r && ok_movzx && ok_outs && ok_ins && window && ok_irq && ok_dr0 &&
+               ok_dr7 && ok_dbg;
       printf("kvm-hello: %s (out %d in %d read %d msrs %d efer %llx mmio w%d "
-             "r%d movzx %d outs %d ins %d window %d irq %d)\n",
+             "r%d movzx %d outs %d ins %d window %d irq %d dr0 %d dr7 %d "
+             "debugregs %d)\n",
              ok ? "PASS" : "FAIL", ok_out, ok_in, ok_read, got,
              (unsigned long long)msrs.e[0].data, ok_mmio_w, ok_mmio_r,
-             ok_movzx, ok_outs, ok_ins, window, ok_irq);
+             ok_movzx, ok_outs, ok_ins, window, ok_irq, ok_dr0, ok_dr7, ok_dbg);
       return ok ? 0 : 1;
     }
     default:

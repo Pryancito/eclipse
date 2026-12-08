@@ -915,9 +915,17 @@ pub extern "C" fn trap_handler(tf: &mut TrapFrame) {
     // store has already retired, so once the hit is reported the interrupted
     // code resumes. Checked before the generic breakpoint panic below, which
     // would otherwise kill the machine on the very fault we armed to observe.
-    if tf.trap_num == 0x1
-        && crate::watchpoint::handle_debug_trap(tf.rip as u64, tf.rsp as u64, tf.rbp as u64)
-    {
+    //
+    // Any other kernel-mode #DB is a stray (nothing in this kernel
+    // single-steps it or arms a register the watchpoint module does not
+    // know): a hypervisor that leaves the host's or another vCPU's DR0-DR3
+    // in the CPU produces exactly that. It used to fall through to
+    // `breakpoint()` below and panic the kernel on an exception that only
+    // reports and never needs handling; now DR6 is cleared and it is noted.
+    if tf.trap_num == 0x1 && tf.cs & 3 == 0 {
+        if !crate::watchpoint::handle_debug_trap(tf.rip as u64, tf.rsp as u64, tf.rbp as u64) {
+            crate::watchpoint::stray_debug_trap(tf.rip as u64);
+        }
         return;
     }
 
