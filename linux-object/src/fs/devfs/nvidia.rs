@@ -886,6 +886,10 @@ fn nonstall_waiter() -> bool {
 /// (`eclipse_rm_state_init`), so without this nothing ever posts that event
 /// and the wait never ends.
 ///
+/// Each look also reads the GSP's event queue when the GSP has rung for it
+/// (SWGEN0), which the ISR does on Linux: GSP-RM posts channel and semaphore
+/// events there, and a host-staged peer copy between two GPUs waits on them.
+///
 /// A kernel task asks the RM every [`NONSTALL_POLL`] while some poller is
 /// parked on an open with OS events registered, and stops when none is. It
 /// never waits for the RM: a look that finds another call inside it is
