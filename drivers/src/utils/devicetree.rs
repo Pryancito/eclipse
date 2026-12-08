@@ -747,6 +747,18 @@ fn from_cells(cells: &[u32], cell_num: u32) -> DeviceResult<u64> {
 /// inside a `z`/`s`/`x` name (`_zvl128b`, `_svpbmt`). Case does not matter:
 /// the spec says the string is lower case, some firmware shouts.
 pub fn isa_has_vector(isa: &str) -> bool {
+    isa_has_letter(isa, 'v')
+}
+
+/// Whether a `riscv,isa` string names the H (hypervisor) extension, by the
+/// same rules as [`isa_has_vector`].
+pub fn isa_has_hypervisor(isa: &str) -> bool {
+    isa_has_letter(isa, 'h')
+}
+
+/// Whether the single-letter extension `letter` is in a `riscv,isa` string
+/// (see [`isa_has_vector`] for the grammar).
+fn isa_has_letter(isa: &str, letter: char) -> bool {
     let isa = isa.trim();
     let base = isa
         .get(..4)
@@ -775,7 +787,7 @@ pub fn isa_has_vector(isa: &str) -> bool {
                 }
                 in_version = false;
                 after_digit = false;
-                if c.eq_ignore_ascii_case(&'v') {
+                if c.eq_ignore_ascii_case(&letter) {
                     return true;
                 }
             }
@@ -882,6 +894,18 @@ mod tests {
         assert!(!isa_has_vector("rv64imafdc_xtheadvector"));
         assert!(!isa_has_vector(""));
         assert!(!isa_has_vector("rv6"));
+    }
+
+    #[test]
+    fn isa_has_hypervisor_reads_the_h_letter_only() {
+        assert!(isa_has_hypervisor("rv64imafdch_zicbom_zicsr"));
+        assert!(isa_has_hypervisor("rv64imafdc_h"));
+        assert!(isa_has_hypervisor("RV64IMAFDCH"));
+        assert!(isa_has_hypervisor("rv64imafdch1p0v"));
+        assert!(!isa_has_hypervisor("rv64imafdcv_zihintpause"));
+        assert!(!isa_has_hypervisor("rv64imafdc_svpbmt_zhinx"));
+        assert!(!isa_has_hypervisor("rv64imafdc_xtheadh"));
+        assert!(!isa_has_hypervisor(""));
         assert!(!isa_has_vector("x86_64v"));
     }
 

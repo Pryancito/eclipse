@@ -785,6 +785,67 @@ jobs:
             tests/kernel.log
           if-no-files-found: warn
 
+  kvm-selftest:
+    # The self-test guest of `/dev/kvm` phase 1: once under TCG with AMD-V
+    # emulated, and once on this runner's own VT-x / AMD-V through nested
+    # KVM when the runner exposes it (TCG has no VMX, so this is the only
+    # place the Intel path runs before real hardware).
+    name: KVM self-test (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            qemu_package: qemu-system-x86
+          - arch: riscv64
+            qemu_package: qemu-system-misc
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: 'recursive'
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.rust_toolchain }}
+          components: rust-src, llvm-tools-preview
+
+      - name: Pull prebuilt images
+        run: make zircon-init
+
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ${{ matrix.qemu_package }}
+          command -v qemu-system-${{ matrix.arch }} || sudo apt-get install -y qemu-system-riscv
+
+      - name: Install cargo-binutils
+        if: matrix.arch == 'riscv64'
+        run: cargo install cargo-binutils --locked
+
+      - name: Let this user open /dev/kvm
+        if: matrix.arch == 'x86_64'
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+          ls -l /dev/kvm || true
+          grep -m1 'model name' /proc/cpuinfo
+          grep -owE 'vmx|svm' /proc/cpuinfo | sort | uniq -c || true
+
+      - name: Build
+        run: make -C zCore MODE=release LINUX=0 ZBI=core-tests TEST=1 BOOT_DISK_READONLY=on ARCH=${{ matrix.arch }} build
+
+      - name: Self-test
+        run: ARCH=${{ matrix.arch }} sh scripts/kvm_selftest.sh
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: kvm-selftest-logs-${{ matrix.arch }}
+          path: target/test-logs/kvm-selftest-${{ matrix.arch }}
+
   zircon-core-test:
     name: Zircon Core Test Baremetal (${{ matrix.arch }})
     runs-on: ubuntu-latest
