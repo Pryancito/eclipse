@@ -15,6 +15,7 @@
 
 pub mod aarch64;
 pub mod riscv64;
+pub mod stage2;
 
 // The x86 entry is spelled in terms of the `x86_64` crate's `PageTableFlags`,
 // and that crate is a dependency of this one only for `target_arch =

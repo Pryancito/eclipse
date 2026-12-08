@@ -19,8 +19,10 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::common::cmdline;
+pub use crate::common::hwvirt::TestGuest;
+use crate::common::stage2::{run_test_loop, GuestRunError, GuestTlb, Stage2Format, TestExit};
 use crate::mem::{phys_to_virt, PhysFrame};
-use crate::PhysAddr;
+use crate::{MMUFlags, PhysAddr};
 
 /// `x0` of the `hvc` that runs a guest (outside the PSCI ranges).
 const HVC_RUN_GUEST: u64 = 0x4b56_4d00;
@@ -35,10 +37,17 @@ eclipse_el2_vectors:
     b .
     .balign 128
     .endr
-    // Lower EL, AArch64, synchronous: an hvc from the kernel or a guest.
+    // Lower EL, AArch64, synchronous: an hvc from the kernel or a guest, or
+    // a guest's stage-2 fault.
     b eclipse_el2_sync
     .balign 128
-    .rept 7
+    // Lower EL, AArch64, IRQ and FIQ: only while a guest runs
+    // (HCR_EL2.IMO/FMO are set for the trip): the host's interrupt ends it.
+    b eclipse_el2_irq
+    .balign 128
+    b eclipse_el2_irq
+    .balign 128
+    .rept 5
     b .
     .balign 128
     .endr
@@ -57,7 +66,8 @@ eclipse_el2_sync:
     isb
     eret
 
-    // Run a guest: x1 = VTTBR_EL2, x2 = guest PC, x3 = VTCR_EL2.
+    // Run a guest: x1 = VTTBR_EL2, x2 = guest PC, x3 = VTCR_EL2,
+    // x4 = guest x0, x5 = flush the guest's TLB first when nonzero.
     // Saved: x9 SCTLR_EL1, x10 ELR_EL2, x11 SPSR_EL2, x13 HCR_EL2.
 2:  mrs x13, hcr_el2
     mrs x9, sctlr_el1
@@ -66,22 +76,31 @@ eclipse_el2_sync:
     msr vtcr_el2, x3
     msr S3_4_C2_C1_0, x1        // vttbr_el2
     isb
-    tlbi vmalls12e1
-    dsb nsh
-    movz x12, #0x0800           // SCTLR_EL1 RES1 bits: MMU, caches off
+    cbz x5, 4f
+    tlbi vmalls12e1is
+    dsb ish
+4:  movz x12, #0x0800           // SCTLR_EL1 RES1 bits: MMU, caches off
     movk x12, #0x30d0, lsl #16
     msr sctlr_el1, x12
-    movz x12, #1                // HCR_EL2: VM | RW
+    movz x12, #0x19             // HCR_EL2: VM | FMO | IMO | RW
     movk x12, #0x8000, lsl #16
     msr hcr_el2, x12
     msr elr_el2, x2
     mov x12, #0x3c5             // EL1h, D A I F masked
     msr spsr_el2, x12
+    mov x0, x4
     isb
     eret
 
-    // Back from the guest: x0 is the guest's, x1 = ESR_EL2.
+    // Back from the guest: x0 is the guest's, x1 = ESR_EL2 (all ones: an
+    // interrupt), x2 = HPFAR_EL2, x3 = the guest's PC, x4 = FAR_EL2.
+eclipse_el2_irq:
+    mov x1, #-1
+    b 5f
 3:  mrs x1, esr_el2
+5:  mrs x2, S3_4_C6_C0_4        // hpfar_el2
+    mrs x3, elr_el2
+    mrs x4, far_el2
     msr hcr_el2, x13
     msr sctlr_el1, x9
     msr elr_el2, x10
@@ -207,13 +226,7 @@ pub fn selftest() -> SelftestResult {
         let va = phys_to_virt(code as PhysAddr);
         clean_to_poc(va, va + 4096);
     }
-    // VTCR_EL2: RES1 bit 31, PS = the CPU's PA size (capped at 48 bits),
-    // SH0 inner, ORGN0/IRGN0 write-back, SL0 = 1 (start at level 1),
-    // T0SZ = 25 (39-bit guest physical space), 4 KiB granule.
-    let parange: u64;
-    unsafe { core::arch::asm!("mrs {}, id_aa64mmfr0_el1", out(reg) parange) };
-    let ps = (parange & 0xf).min(5);
-    let vtcr = (1u64 << 31) | (ps << 16) | (3 << 12) | (1 << 10) | (1 << 8) | (1 << 6) | 25;
+    let vtcr = vtcr();
     let vttbr = (1u64 << 48) | l1; // VMID 1
     let (x0, esr): (u64, u64);
     unsafe {
@@ -223,8 +236,10 @@ pub fn selftest() -> SelftestResult {
             "hvc #0",
             inout("x0") HVC_RUN_GUEST => x0,
             inout("x1") vttbr => esr,
-            in("x2") GUEST_CODE,
-            in("x3") vtcr,
+            inout("x2") GUEST_CODE => _,
+            inout("x3") vtcr => _,
+            inout("x4") 0u64 => _,
+            in("x5") 1u64,
             out("x9") _, out("x10") _, out("x11") _, out("x12") _, out("x13") _,
             out("x17") _,
         );
@@ -247,4 +262,92 @@ pub(super) fn selftest_at_boot(cmdline_str: &str) {
         SelftestResult::Passed => warn!("[kvm] selftest: guest ran and trapped back: PASS"),
         r => warn!("[kvm] selftest: FAIL {r:?}"),
     }
+}
+
+/// VTCR_EL2: RES1 bit 31, PS = the CPU's PA size (capped at 48 bits), SH0
+/// inner, ORGN0/IRGN0 write-back, SL0 = 1 (start at level 1), T0SZ = 25
+/// (39-bit guest physical space), 4 KiB granule: [`Stage2Format::ArmL1`].
+fn vtcr() -> u64 {
+    let parange: u64;
+    unsafe { core::arch::asm!("mrs {}, id_aa64mmfr0_el1", out(reg) parange) };
+    let ps = (parange & 0xf).min(5);
+    (1u64 << 31) | (ps << 16) | (3 << 12) | (1 << 10) | (1 << 8) | (1 << 6) | 25
+}
+
+/// The second-stage format of this machine, or `None` without EL2 (or with
+/// `kvm=off`).
+pub fn stage2_format() -> Option<Stage2Format> {
+    available().then_some(Stage2Format::ArmL1)
+}
+
+/// Make a frame just mapped into a guest safe to run with the guest's caches
+/// off: clean the data to the point of coherency and drop any instruction
+/// lines, as Linux's KVM does when it maps a page without FEAT_S2FWB.
+pub fn sync_guest_page(paddr: PhysAddr, len: usize) {
+    let va = phys_to_virt(paddr);
+    clean_to_poc(va, va + len);
+}
+
+/// The memory test guest (`zircon_object::hypervisor::selftest`): EL1 code
+/// at 0x1000, MMU off, that loads the word at 0x3000 into x0 and makes an
+/// `hvc #1`.
+pub const TEST_GUEST: TestGuest = TestGuest {
+    // movz x0, #0x3000; ldr w0, [x0]; hvc #1
+    code: &[
+        0x00, 0x00, 0x86, 0xd2, 0x00, 0x00, 0x40, 0xb9, 0x22, 0x00, 0x00, 0xd4,
+    ],
+    code_gpa: GUEST_CODE as usize,
+    data_gpa: 0x3000,
+    aux: None,
+};
+
+/// ESR_EL2.EC: instruction and data aborts from a lower EL.
+const EC_IABT_LOW: u64 = 0x20;
+const EC_DABT_LOW: u64 = 0x24;
+
+/// Run [`TEST_GUEST`] on the stage-2 table `root` until its `hvc`, and
+/// return its x0. Every stage-2 fault goes to `on_fault`, as on x86.
+pub fn run_test_guest(
+    root: PhysAddr,
+    tlb: &GuestTlb,
+    on_fault: &mut dyn FnMut(usize, MMUFlags) -> bool,
+) -> Result<u64, GuestRunError> {
+    if !available() {
+        return Err(GuestRunError::Unsupported);
+    }
+    let vtcr = vtcr();
+    let vttbr = (1u64 << 48) | root as u64; // VMID 1
+    let mut pc = GUEST_CODE;
+    let mut x0 = 0u64;
+    run_test_loop(root, tlb, on_fault, |flush| {
+        let (x0_out, esr, hpfar, elr, far): (u64, u64, u64, u64, u64);
+        unsafe {
+            core::arch::asm!(
+                "hvc #0",
+                inout("x0") HVC_RUN_GUEST => x0_out,
+                inout("x1") vttbr => esr,
+                inout("x2") pc => hpfar,
+                inout("x3") vtcr => elr,
+                inout("x4") x0 => far,
+                in("x5") flush as u64,
+                out("x9") _, out("x10") _, out("x11") _, out("x12") _, out("x13") _,
+                out("x17") _,
+            );
+        }
+        pc = elr;
+        x0 = x0_out;
+        if esr == u64::MAX {
+            return Ok(TestExit::Interrupt);
+        }
+        let gpa = (((hpfar >> 4) << 12) | (far & 0xfff)) as usize;
+        Ok(match (esr >> 26) & 0x3f {
+            EC_HVC64 => TestExit::Done(x0),
+            EC_IABT_LOW => TestExit::Fault(gpa, MMUFlags::EXECUTE),
+            EC_DABT_LOW if esr & (1 << 6) != 0 => {
+                TestExit::Fault(gpa, MMUFlags::READ | MMUFlags::WRITE)
+            }
+            EC_DABT_LOW => TestExit::Fault(gpa, MMUFlags::READ),
+            _ => TestExit::Other(esr, elr),
+        })
+    })
 }

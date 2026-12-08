@@ -1596,6 +1596,10 @@ pub enum IpiReason {
     TlbShutdown {
         vpn: usize,
     },
+    /// Make a CPU that runs a guest leave it, so that its next entry sees a
+    /// second-stage table change (`common::stage2`). The interrupt itself is
+    /// the message: the receiver only drains it.
+    GuestKick,
 }
 
 /// usize : 64bit
@@ -1607,6 +1611,7 @@ const TYPE_SHIFT: usize = 60;
 const TYPE_INVALID: usize = 0x0;
 const TYPE_MOCK_BLOCK: usize = 0x1;
 const TYPE_TLB_SHUTDOWN: usize = 0x2;
+const TYPE_GUEST_KICK: usize = 0x3;
 
 impl From<IpiEntry> for IpiReason {
     fn from(r: IpiEntry) -> Self {
@@ -1617,6 +1622,7 @@ impl From<IpiEntry> for IpiReason {
                 block_info: ipi_info,
             },
             TYPE_TLB_SHUTDOWN => Self::TlbShutdown { vpn: ipi_info },
+            TYPE_GUEST_KICK => Self::GuestKick,
             _ => Self::Invalid,
         }
     }
@@ -1627,6 +1633,7 @@ impl From<IpiReason> for IpiEntry {
         match reason {
             IpiReason::MockBlock { block_info: info } => (TYPE_MOCK_BLOCK << TYPE_SHIFT) | info,
             IpiReason::TlbShutdown { vpn: info } => (TYPE_TLB_SHUTDOWN << TYPE_SHIFT) | info,
+            IpiReason::GuestKick => TYPE_GUEST_KICK << TYPE_SHIFT,
             IpiReason::Invalid => 0,
         }
     }
@@ -1754,10 +1761,17 @@ mod ipi_tests {
         // that guessed `TlbShutdown` would have the drain invalidate an
         // arbitrary page, and one that guessed vpn 0 would full-flush on every
         // corrupt entry.
-        for ty in [0x3usize, 0x7, 0xf] {
+        for ty in [0x4usize, 0x7, 0xf] {
             let wire = (ty << TYPE_SHIFT) | 0x41;
             assert_eq!(IpiReason::from(wire), IpiReason::Invalid, "type {:#x}", ty);
         }
+    }
+
+    #[test]
+    fn a_guest_kick_round_trips_and_is_no_flush() {
+        let wire: IpiEntry = IpiReason::GuestKick.into();
+        assert_eq!(IpiReason::from(wire), IpiReason::GuestKick);
+        assert_ne!(IpiReason::from(wire), IpiReason::TlbShutdown { vpn: 0 });
     }
 
     #[test]

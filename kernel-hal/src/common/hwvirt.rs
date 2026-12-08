@@ -247,3 +247,16 @@ mod tests {
         assert_eq!(cpuinfo_flag(&Err(NoHwVirt::Absent)), None);
     }
 }
+
+/// A test guest an architecture provides for the memory self-test
+/// (`zircon_object::hypervisor::selftest`): code that loads the 32-bit word
+/// at `data_gpa` into its result register and stops (HLT, ECALL, HVC).
+#[derive(Debug, Clone, Copy)]
+pub struct TestGuest {
+    pub code: &'static [u8],
+    pub code_gpa: usize,
+    pub data_gpa: usize,
+    /// Another page the guest needs, and its first bytes (x86: the guest's
+    /// own page directory).
+    pub aux: Option<(usize, &'static [u8])>,
+}

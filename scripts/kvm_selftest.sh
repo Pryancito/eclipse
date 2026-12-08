@@ -31,7 +31,13 @@ run() { # name, extra qemu args, expected line
         ZBI=core-tests TEST=1 BOOT_DISK_READONLY=on ARCH=$arch SMP=1 ACCEL=0 \
         "CMDLINE=LOG=info:kvm.selftest" QEMU="$wrapper" justrun > "$out" 2>&1
     grep -a '\[kvm\]' "$out" | sed 's/\x1b\[[0-9;]*m//g'
-    grep -aq "${3:-selftest: guest ran and .*: PASS}" "$out"
+    if [ -n "${3:-}" ]; then
+        grep -aq "$3" "$out"
+    else
+        # The architecture's own guest, then the guest on memory from VMOs.
+        grep -aq "selftest: guest ran and .*: PASS" "$out" &&
+            grep -aq "memory selftest: .*: PASS" "$out"
+    fi
 }
 
 status=0

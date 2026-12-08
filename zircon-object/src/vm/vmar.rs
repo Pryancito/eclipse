@@ -597,21 +597,20 @@ impl VmAddressRegion {
         })
     }
 
-    /// Create a VMAR for guest physical memory.
-    #[cfg(feature = "hypervisor")]
-    pub fn new_guest() -> Arc<Self> {
-        let guest_vmar_base = crate::hypervisor::GUEST_PHYSICAL_ASPACE_BASE as usize;
-        let guest_vmar_size = crate::hypervisor::GUEST_PHYSICAL_ASPACE_SIZE as usize;
+    /// Create a VMAR for a guest's physical memory, `[0, size)`, whose page
+    /// table is the second-stage `table` (`crate::hypervisor::Guest`).
+    #[cfg(not(feature = "libos"))]
+    pub fn new_guest(table: kernel_hal::stage2::GuestPageTable, size: usize) -> Arc<Self> {
         Arc::new(VmAddressRegion {
             flags: VmarFlags::ROOT_FLAGS,
             base: KObjectBase::new(),
             _counter: CountHelper::new(),
-            addr: guest_vmar_base,
-            size: guest_vmar_size,
+            addr: 0,
+            size,
             parent: None,
             vdso_code: Arc::new(Mutex::new(None)),
             max_height: ROOT_VMAR_MAX_HEIGHT,
-            page_table: Arc::new(Mutex::new(crate::hypervisor::VmmPageTable::new())),
+            page_table: Arc::new(Mutex::new(table)),
             inner: Mutex::new(Some(VmarInner::default())),
         })
     }

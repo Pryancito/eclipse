@@ -41,6 +41,7 @@ pub mod rand;
 pub mod rtc;
 pub mod shrinker;
 pub mod smmuv3;
+pub mod stage2;
 pub mod stop_screen;
 pub mod timer_waker;
 pub mod tsc_cal;

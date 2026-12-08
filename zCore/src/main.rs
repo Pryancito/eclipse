@@ -847,6 +847,12 @@ fn primary_main(config: kernel_hal::KernelConfig) {
     }
     kernel_hal::console::early_progress_bar(80);
     kernel_hal::primary_init();
+    // The architecture's own `kvm.selftest` ran in `primary_init`; this one
+    // runs a guest on memory from VMOs (`zircon_object::hypervisor`).
+    #[cfg(not(feature = "libos"))]
+    if kernel_hal::cmdline::flag(&options.cmdline, "kvm.selftest") {
+        zircon_object::hypervisor::selftest_at_boot();
+    }
     // In-kernel memory self-tests on the real MMU, then power off: see ktest.rs.
     #[cfg(all(feature = "linux", not(feature = "libos")))]
     if ktest::wanted(&options.cmdline) {

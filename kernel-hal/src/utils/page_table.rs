@@ -20,6 +20,11 @@ impl PageTableLevel for PageTableLevel4 {
 }
 
 pub trait GenericPTE: Debug + Clone + Copy + Sync + Send {
+    /// Whether the host CPUs walk tables of this format, so that a change has
+    /// to flush the host's TLBs. `false` for a second-stage (guest-physical)
+    /// format, whose TLB entries the hypervisor invalidates its own way.
+    const HOST_TLB: bool = true;
+
     /// Returns the physical address mapped by this entry.
     fn addr(&self) -> PhysAddr;
     /// Returns the flags of this entry.
@@ -379,6 +384,25 @@ impl<L: PageTableLevel, PTE: GenericPTE> PageTableImpl<L, PTE> {
         crate::common::ipi::aspace_filter(self.table_phys(), crate::vm::kernel_vmtoken())
     }
 
+    /// This CPU's TLB, for a table the CPU walks itself. A second-stage
+    /// (guest) table is never loaded as the host's own (`GenericPTE::HOST_TLB`
+    /// is `false` for it): its owner invalidates the guest's TLB instead, and
+    /// a host flush would only cost time.
+    #[inline]
+    fn host_flush(vaddr: Option<VirtAddr>) {
+        if PTE::HOST_TLB {
+            crate::vm::flush_tlb(vaddr);
+        }
+    }
+
+    /// The other CPUs' TLBs, under the same rule as [`Self::host_flush`].
+    #[inline]
+    fn host_remote_flush(&self, vaddr: Option<VirtAddr>) {
+        if PTE::HOST_TLB {
+            crate::common::ipi::remote_flush_tlb_aspace(vaddr, self.aspace_filter());
+        }
+    }
+
     pub fn new() -> Self {
         Self::try_new().expect("failed to alloc frame")
     }
@@ -585,7 +609,7 @@ impl<L: PageTableLevel, PTE: GenericPTE> GenericPageTable for PageTableImpl<L, P
         if !entry.is_special() {
             self.resident.add(page.size as usize);
         }
-        crate::vm::flush_tlb(Some(page.vaddr));
+        Self::host_flush(Some(page.vaddr));
         trace!(
             "PageTable map: {:x?} -> {:x?}, flags={:?} in {:#x?}",
             page,
@@ -630,10 +654,10 @@ impl<L: PageTableLevel, PTE: GenericPTE> GenericPageTable for PageTableImpl<L, P
             done += 1;
         }
         if done > MAP_PAGES_FLUSH_ONE_BY_ONE {
-            crate::vm::flush_tlb(None);
+            Self::host_flush(None);
         } else {
             for &(vaddr, _, _) in &pages[..done] {
-                crate::vm::flush_tlb(Some(vaddr));
+                Self::host_flush(Some(vaddr));
             }
         }
         result
@@ -647,7 +671,7 @@ impl<L: PageTableLevel, PTE: GenericPTE> GenericPageTable for PageTableImpl<L, P
         // CPU. Range operations use `unmap_no_shootdown` in a loop plus one
         // `remote_flush_all` instead — a synchronous shootdown per page is
         // O(pages × ack-wait) and livelocks when a peer can't ack.
-        crate::common::ipi::remote_flush_tlb_aspace(Some(vaddr), self.aspace_filter());
+        self.host_remote_flush(Some(vaddr));
         Ok(ret)
     }
 
@@ -746,7 +770,7 @@ impl<L: PageTableLevel, PTE: GenericPTE> GenericPageTable for PageTableImpl<L, P
         // Gathered range ops pay one local flush when the window closes
         // (`remote_flush_tlb_aspace`); per-page INVLPG here is O(pages).
         if self.gather == 0 {
-            crate::vm::flush_tlb(Some(vaddr));
+            Self::host_flush(Some(vaddr));
         }
         trace!("PageTable unmap: {:x?} in {:#x?}", vaddr, self.table_phys());
         Ok((paddr, size))
@@ -761,7 +785,7 @@ impl<L: PageTableLevel, PTE: GenericPTE> GenericPageTable for PageTableImpl<L, P
         let size = self.update_no_shootdown(vaddr, paddr, flags)?;
         // Reducing permissions / repointing a live mapping (e.g. COW write
         // protect) must invalidate the stale entry on the other CPUs too.
-        crate::common::ipi::remote_flush_tlb_aspace(Some(vaddr), self.aspace_filter());
+        self.host_remote_flush(Some(vaddr));
         Ok(size)
     }
 
@@ -808,7 +832,7 @@ impl<L: PageTableLevel, PTE: GenericPTE> GenericPageTable for PageTableImpl<L, P
             _ => {}
         }
         if self.gather == 0 {
-            crate::vm::flush_tlb(Some(vaddr));
+            Self::host_flush(Some(vaddr));
         }
         trace!(
             "PageTable update: {:x?}, flags={:?} in {:#x?}",
@@ -832,7 +856,7 @@ impl<L: PageTableLevel, PTE: GenericPTE> GenericPageTable for PageTableImpl<L, P
             // leave a stale remote entry inside a window.
             return;
         }
-        crate::common::ipi::remote_flush_tlb_aspace(None, self.aspace_filter());
+        self.host_remote_flush(None);
     }
 
     /// Every table allocated below the root, and they are only freed with
