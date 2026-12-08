@@ -157,7 +157,12 @@ global_asm!(
     "  rdmsr",
     "  or   eax, (1 << 8) | (1 << 11)",
     "  wrmsr",
-    // CR0: PE(0) | MP(1) | WP(16) | PG(31)
+    // CR0: PE(0) | MP(1) | NE(5) | WP(16) | PG(31)
+    //
+    // NE (Numeric Error, bit 5) is required by VMX: IA32_VMX_CR0_FIXED0 has it
+    // set on Intel, so VMXON refuses a CPU without it. The BSP gets it from the
+    // firmware; without it here every AP failed to switch VT-x on and
+    // KVM_CREATE_VCPU returned ENODEV on any thread not running on the BSP.
     //
     // WP (Write Protect, bit 16) is LOAD-BEARING and must match the BSP, which
     // runs with WP=1 (rboot re-enables it before entering the kernel). With
@@ -174,7 +179,7 @@ global_asm!(
     // integrity hole against any AP-side write to shared RO pages (library
     // .text/.rodata), so the APs must carry WP=1 exactly like the BSP.
     "  mov  eax, cr0",
-    "  or   eax, (1 << 0) | (1 << 1) | (1 << 16) | (1 << 31)",
+    "  or   eax, (1 << 0) | (1 << 1) | (1 << 5) | (1 << 16) | (1 << 31)",
     "  mov  cr0, eax",
     // Temporary stack
     "  mov  esp, temp_stack_top",

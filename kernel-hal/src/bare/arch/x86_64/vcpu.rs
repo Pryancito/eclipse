@@ -301,8 +301,15 @@ impl Vcpu {
     /// A guest CPU in the state x86 resets to (real mode at F000:FFF0), on
     /// the second-stage table whose root is `root`.
     pub fn new(root: PhysAddr) -> Result<Self, VcpuError> {
-        let v = x86_64::instructions::interrupts::without_interrupts(enable_this_cpu)
-            .map_err(|_| VcpuError::Unsupported)?;
+        let v =
+            x86_64::instructions::interrupts::without_interrupts(enable_this_cpu).map_err(|e| {
+                warn!(
+                    "[kvm] vcpu: cannot switch VT-x / AMD-V on on cpu {}: {:?}",
+                    crate::cpu::cpu_id(),
+                    e
+                );
+                VcpuError::Unsupported
+            })?;
         let fpu = PhysFrame::new_zero().ok_or(VcpuError::NoMemory)?;
         // MXCSR's reset value; the rest of the area is the initial state
         // (XSTATE_BV = 0).

@@ -179,6 +179,11 @@ impl Controls {
             || exit & vmcs::EXIT_SAVE_EFER == 0
             || entry & vmcs::ENTRY_LOAD_EFER == 0
         {
+            warn!(
+                "[kvm] vcpu: VT-x lacks a control it needs: pin {:#x} proc {:#x} \
+                 proc2 {:#x} exit {:#x} entry {:#x}",
+                pin, proc1, proc2, exit, entry
+            );
             return Err(VcpuError::Unsupported);
         }
         let ept_cap = rdmsr(IA32_VMX_EPT_VPID_CAP);
@@ -339,6 +344,7 @@ impl Vmx {
                 vmptr("vmclear", vmcs.paddr() as u64)
             });
             if !ok {
+                warn!("[kvm] vcpu: VMCLEAR of a new VMCS failed");
                 return Err(VcpuError::Unsupported);
             }
         }
