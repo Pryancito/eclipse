@@ -222,9 +222,13 @@ impl MmapContext {
     /// allocation is write-back unless `osAllocPagesInternal` made it
     /// uncached, so the client gets the same type the kernel has and the two
     /// never disagree about the same page: uncached for an uncached
-    /// allocation, write-back for the rest. A write-combined request is
-    /// therefore write-back here, which orders stores more strongly, and
-    /// which the GPU sees anyway, PCIe reads of RAM being snooped.
+    /// allocation, write-back for the rest. A client's write-combined request
+    /// never gets this far: the frontend asks the RM for cached memory
+    /// instead (`_eclipse_rm_sysmem_coherency_to_cached`), so that the GPU
+    /// maps it with the coherent aperture and snoops the CPU's cache. Left
+    /// write-combined for the RM, the GPU would skip the cache this
+    /// write-back mapping fills, and each side would miss the other's
+    /// writes.
     pub fn cpu_caching(&self) -> CpuCaching {
         match self.memory {
             MmapMemory::Registers => CpuCaching::UncachedDevice,
