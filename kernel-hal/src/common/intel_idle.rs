@@ -150,7 +150,7 @@ pub fn acpi_idle_states() -> Vec<State> {
 
 /// `skx_is_pc6_disabled`.
 fn pc6_disabled(f: &CpuFacts) -> bool {
-    f.pkg_cst_config.map_or(false, |m| (m & 0x7) < 2)
+    f.pkg_cst_config.is_some_and(|m| (m & 0x7) < 2)
 }
 
 /// The per-model table updates of `intel_idle_init_cstates_icpu`, on a copy.
@@ -161,7 +161,7 @@ fn model_update(f: &CpuFacts, max_cstate: u32, t: &mut [TableState]) {
         0x5e => {
             if max_cstate > 7
                 && f.mwait_substates & (0xf << 28) != 0
-                && f.pkg_cst_config.map_or(false, |m| m & 0xf == 8)
+                && f.pkg_cst_config.is_some_and(|m| m & 0xf == 8)
                 && !f.sgx_enabled
                 && t.len() > 6
             {

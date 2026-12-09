@@ -225,6 +225,12 @@ pub struct DevState {
     pub poll_time_limit: bool,
 }
 
+impl Default for DevState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl DevState {
     pub const fn new() -> Self {
         DevState {
@@ -293,6 +299,12 @@ fn which_bucket(duration_ns: u64) -> usize {
         d if d < 10000 * NSEC_PER_USEC => 3,
         d if d < 100000 * NSEC_PER_USEC => 4,
         _ => 5,
+    }
+}
+
+impl Default for Menu {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -535,6 +547,12 @@ fn teo_decay(m: &mut u32) {
         *m -= delta;
     } else {
         *m = 0;
+    }
+}
+
+impl Default for Teo {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -902,7 +920,7 @@ pub fn cpu_registered(cpu: usize) -> bool {
     driver().is_some()
         && DEVICES
             .get(cpu)
-            .map_or(false, |d| d.registered.load(Ordering::Acquire))
+            .is_some_and(|d| d.registered.load(Ordering::Acquire))
 }
 
 pub fn governor() -> Governor {
