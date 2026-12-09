@@ -4,7 +4,8 @@ use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 
 use async_trait::async_trait;
 use core::sync::atomic::{AtomicU64, Ordering};
-use kernel_hal::sync::RwLock;
+
+use super::yielding::YieldingRwLock;
 
 use rcore_fs::vfs::{FileType, FsError, INode, Metadata, PollStatus, Timespec};
 use zircon_object::object::*;
@@ -290,8 +291,12 @@ pub struct File {
     base: KObjectBase,
     /// file path
     path: String,
-    /// file inner mut data
-    inner: RwLock<FileInner>,
+    /// file inner mut data. Held while its inode is asked something, and a
+    /// filesystem on a disk served from userspace parks the caller until
+    /// the driver answers: a lock that the park takes along, and that a
+    /// second user of this open file waits for giving the CPU away
+    /// (`super::yielding`).
+    inner: YieldingRwLock<FileInner>,
     /// The turn of a `write(2)` to a file served from userspace, which is
     /// made with `inner` let go (see [`File::write`]): what keeps two
     /// writers of this open file from taking the same offset, as Linux's
@@ -1528,7 +1533,7 @@ impl File {
         Arc::new(File {
             base: KObjectBase::new(),
             path,
-            inner: RwLock::new(FileInner {
+            inner: YieldingRwLock::new(FileInner {
                 offset: 0,
                 flags,
                 inode,
@@ -1969,7 +1974,8 @@ impl FileLike for File {
     /// for it (`d_path` of an unlinked dentry): a file unlinked while it is
     /// open, and a memfd, which no directory holds.
     fn link_name(&self) -> String {
-        match self.inner.read().inode.metadata() {
+        let inode = self.inner.read().inode.clone();
+        match inode.metadata() {
             Ok(m) if m.nlinks == 0 => alloc::format!("{} (deleted)", self.path),
             _ => self.path.clone(),
         }
@@ -2468,11 +2474,18 @@ impl FileLike for File {
 
     /// Returns the [`VmObject`] representing the file with given `offset` and `len`.
     fn get_vmo(&self, offset: usize, len: usize) -> LxResult<Arc<VmObject>> {
-        let inner = self.inner.read();
-        if made_when_read(&inner.inode) {
+        // The inode, with the file's lock let go: its metadata and its page
+        // cache are asked of the filesystem, which, on a disk served from
+        // userspace, parks the caller until the driver answers. Parked with
+        // this lock (a kernel lock, masking interrupts and counted on the
+        // CPU, not on the task) the CPU went on running other tasks at lock
+        // depth 1: an `mmap` of a library of an installed root did it on
+        // every boot.
+        let inode = self.inner.read().inode.clone();
+        if made_when_read(&inode) {
             return Err(LxError::ENODEV);
         }
-        match inner.inode.metadata()?.type_ {
+        match inode.metadata()?.type_ {
             FileType::File => {
                 // Back the file mapping with a *paged* (non-contiguous) VMO that
                 // is demand-paged from the file: each page is read in on the
@@ -2490,7 +2503,7 @@ impl FileLike for File {
                 //
                 // The source captures the file inode and the file offset; bytes
                 // past end-of-file stay zero (the BSS tail of a file mapping).
-                let file_size = inner.inode.metadata()?.size;
+                let file_size = inode.metadata()?.size;
 
                 // MAP_PRIVATE borrows from the per-inode page cache: clean
                 // pages resolve to the cache's frames (shared by every process
@@ -2507,7 +2520,7 @@ impl FileLike for File {
                 // fall back to the private demand-paged snapshot below.
                 if offset.is_multiple_of(PAGE_SIZE) {
                     if let Some(cache) =
-                        inode_cache_vmo(&inner.inode, &self.path, file_size, offset, len, false)
+                        inode_cache_vmo(&inode, &self.path, file_size, offset, len, false)
                     {
                         let vmo = VmObject::new_paged_borrowing(pages(len), cache, offset);
                         vmo.set_name(&self.path);
@@ -2526,7 +2539,7 @@ impl FileLike for File {
                     );
                 }
                 let source: Arc<dyn zircon_object::vm::FrameFiller> =
-                    Arc::new(FileFrameFiller::new(inner.inode.clone(), offset, len));
+                    Arc::new(FileFrameFiller::new(inode.clone(), offset, len));
                 // Name the VMO after the file it is paged from. The name is what
                 // `/proc/<pid>/maps` shows, and what turns a bare crash address
                 // into "<library>+<offset>" in the [exit]/[crash-bt] dumps — a
@@ -2542,20 +2555,19 @@ impl FileLike for File {
             }
             FileType::CharDevice => {
                 use super::devfs::{DrmDev, FbDev};
-                if let Some(fbdev) = inner.inode.downcast_ref::<FbDev>() {
+                if let Some(fbdev) = inode.downcast_ref::<FbDev>() {
                     fbdev.get_vmo(offset, len)
-                } else if let Some(drmdev) = inner.inode.downcast_ref::<DrmDev>() {
+                } else if let Some(drmdev) = inode.downcast_ref::<DrmDev>() {
                     drmdev.get_vmo(offset, len).map_err(Into::into)
                 } else {
                     #[cfg(target_arch = "x86_64")]
-                    if let Some(nvidia) = inner.inode.downcast_ref::<super::devfs::NvidiaOpen>() {
+                    if let Some(nvidia) = inode.downcast_ref::<super::devfs::NvidiaOpen>() {
                         return nvidia.get_vmo(offset, len);
                     }
                     // `uvm_mmap` takes only MAP_SHARED, which is
                     // `get_vmo_shared`'s.
                     #[cfg(target_arch = "x86_64")]
-                    if inner
-                        .inode
+                    if inode
                         .downcast_ref::<super::devfs::nvidia_uvm::UvmOpen>()
                         .is_some()
                     {
@@ -2564,8 +2576,7 @@ impl FileLike for File {
                     // `mmap_zero`: a mapping of /dev/zero is fresh anonymous
                     // memory, private or shared (`shmem_zero_setup` makes a
                     // new object per call, which a fork then shares).
-                    if inner
-                        .inode
+                    if inode
                         .downcast_ref::<rcore_fs_devfs::special::ZeroINode>()
                         .is_some()
                     {
@@ -2581,35 +2592,32 @@ impl FileLike for File {
     }
 
     fn get_vmo_shared(&self, offset: usize, len: usize) -> LxResult<(Arc<VmObject>, usize)> {
-        let inner = self.inner.read();
-        if inner.inode.metadata()?.type_ != FileType::File {
+        // With the file's lock let go, as in `get_vmo`.
+        let inode = self.inner.read().inode.clone();
+        if inode.metadata()?.type_ != FileType::File {
             // A semaphore pool of /dev/nvidia-uvm is the one device mapping
             // only MAP_SHARED reaches.
             #[cfg(target_arch = "x86_64")]
-            if let Some(uvm) = inner
-                .inode
-                .downcast_ref::<super::devfs::nvidia_uvm::UvmOpen>()
-            {
+            if let Some(uvm) = inode.downcast_ref::<super::devfs::nvidia_uvm::UvmOpen>() {
                 return uvm.get_vmo(offset, len).map(|vmo| (vmo, 0));
             }
             // Devices keep their own get_vmo (fb/drm are inherently shared).
-            drop(inner);
             return self.get_vmo(offset, len).map(|vmo| (vmo, 0));
         }
-        if made_when_read(&inner.inode) {
+        if made_when_read(&inode) {
             return Err(LxError::ENODEV);
         }
         if !offset.is_multiple_of(4096) {
             return Err(LxError::EINVAL);
         }
-        let file_size = inner.inode.metadata()?.size;
+        let file_size = inode.metadata()?.size;
         // One VMO per inode, shared with the MAP_PRIVATE borrowers; marking it
         // `shared` is what arms eviction-time writeback (a MAP_SHARED mapping
         // can dirty the cache's own pages; borrowers cannot). Held STRONG,
         // anchored to the inode's lifetime (see SHARED_FILE_VMOS) so MAP_SHARED
         // writes survive the writer's munmap — the wl_keyboard keymap depends
         // on this.
-        if let Some(vmo) = inode_cache_vmo(&inner.inode, &self.path, file_size, offset, len, true) {
+        if let Some(vmo) = inode_cache_vmo(&inode, &self.path, file_size, offset, len, true) {
             return Ok((vmo, offset));
         }
         // Mapping reaches past the cache VMO (file grew after creation). Rare;
@@ -2622,7 +2630,6 @@ impl FileLike for File {
             len,
             self.path()
         );
-        drop(inner);
         self.get_vmo(offset, len).map(|vmo| (vmo, 0))
     }
 }

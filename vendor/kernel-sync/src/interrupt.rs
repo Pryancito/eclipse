@@ -667,6 +667,52 @@ pub fn take_spin_lock_depth() -> i32 {
     }
 }
 
+/// Take this CPU's [`lock_depth`] off it -- the count and the interrupt
+/// state its first lock found -- for a coroutine frame that is about to be
+/// switched away from in the middle of a poll (the scheduler's park), as
+/// [`take_spin_lock_depth`] does for the `spin` locks. Give it back with
+/// [`give_lock_depth`] when the frame is taken up again. Call with
+/// interrupts off.
+///
+/// The kernel locks such a frame holds are the frame's, not the CPU's: left
+/// on the CPU, every task it ran until the frame was taken up again ran at
+/// that depth, so a fault in it was refused containment and a guard it
+/// dropped never opened interrupts again; and a frame taken up on a CPU
+/// whose count another parked frame had raised let go of its last lock
+/// without opening them either.
+#[inline]
+pub fn take_lock_depth() -> (i32, bool) {
+    let id = cpu_id() as usize;
+    if id >= MAX_CORE_NUM {
+        return (0, false);
+    }
+    let cpu = CPUS[id].get();
+    let held = (cpu.noff, cpu.interrupt_enable);
+    cpu.noff = 0;
+    held
+}
+
+/// Give back what [`take_lock_depth`] took, on the CPU the frame is taken
+/// up on. Added to whatever that CPU's current frame holds; the interrupt
+/// state the frame's first lock found is the one restored when it lets go
+/// of its last, unless the CPU already held a lock of its own.
+#[inline]
+pub fn give_lock_depth(held: (i32, bool)) {
+    let (noff, interrupt_enable) = held;
+    if noff <= 0 {
+        return;
+    }
+    let id = cpu_id() as usize;
+    if id >= MAX_CORE_NUM {
+        return;
+    }
+    let cpu = CPUS[id].get();
+    if cpu.noff == 0 {
+        cpu.interrupt_enable = interrupt_enable;
+    }
+    cpu.noff += noff;
+}
+
 /// Give back what [`take_spin_lock_depth`] took, on the CPU the frame is
 /// taken up on (added: whatever that CPU's current frame holds stays).
 #[inline]

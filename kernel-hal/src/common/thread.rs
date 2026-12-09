@@ -330,6 +330,7 @@ impl SyncWait {
                     self.since = crate::timer::timer_now();
                 }
             }
+            note_park_with_locks();
             if kicked {
                 executor::sched_yield_until_kicked();
             } else {
@@ -341,6 +342,64 @@ impl SyncWait {
         #[cfg(all(not(target_os = "none"), not(feature = "libos")))]
         core::hint::spin_loop();
     }
+}
+
+/// Say, the first few times, that a task gives its CPU away holding a
+/// kernel lock (`lock::Mutex`, `lock::RwLock`, ...).
+///
+/// Such a lock masks interrupts and counts in its **CPU's**
+/// `lock::lock_depth()`, and the park leaves both on the CPU: every task it
+/// runs until the parked one is taken up again runs at that depth, so a
+/// fault there is refused containment and a guard dropped there leaves
+/// interrupts masked, and a task there that spins on the lock hangs the CPU.
+/// A lock held across a wait for a served disk or filesystem must be a
+/// `spin` one, which the park takes along (`linux_object::fs::yielding`).
+/// The served disk's own warning reads the CPU's depth, so it may name the
+/// wrong caller; this names the one that parks.
+#[cfg(target_os = "none")]
+fn note_park_with_locks() {
+    use core::sync::atomic::AtomicUsize;
+    static TOLD: AtomicUsize = AtomicUsize::new(0);
+    let depth = lock::lock_depth();
+    if depth <= 0 || TOLD.fetch_add(1, Ordering::Relaxed) >= 4 {
+        return;
+    }
+    // The callers, by the frame pointers: only x86_64 keeps them.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+    let mut chain = alloc::string::String::new();
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::kaddr::{is_kernel_stack_qword, is_kernel_text};
+        use core::fmt::Write;
+        let mut rbp: u64;
+        // SAFETY: reads the frame pointer register.
+        unsafe { core::arch::asm!("mov {}, rbp", out(reg) rbp, options(nomem, nostack)) };
+        let mut n = 0;
+        while n < 16 && is_kernel_stack_qword(rbp) {
+            // SAFETY: a frame record of this thread's live stack, checked
+            // above and by the bound below.
+            let (next, ret) = unsafe {
+                (
+                    core::ptr::read_volatile(rbp as *const u64),
+                    core::ptr::read_volatile((rbp + 8) as *const u64),
+                )
+            };
+            if !is_kernel_text(ret) {
+                break;
+            }
+            let _ = write!(chain, "\n  from {}", crate::ksyms::Addr(ret));
+            n += 1;
+            if next <= rbp || next - rbp > 64 * 1024 {
+                break;
+            }
+            rbp = next;
+        }
+    }
+    error!(
+        "a task gives CPU {} away holding {depth} kernel lock(s): the CPU runs its other \
+         tasks at that depth until it is taken up again{chain}",
+        crate::cpu::cpu_id()
+    );
 }
 
 /// Tells a CPU that what a [`SyncWait`] on it waits for has come: taken

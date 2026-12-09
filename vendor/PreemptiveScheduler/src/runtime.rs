@@ -3900,7 +3900,12 @@ fn park_current(waits_kick: bool) {
         // the frame's, and whatever this CPU runs until the frame is taken
         // up again must not be refused containment for them.
         let held = lock::take_spin_lock_depth();
+        // And the kernel locks it holds (`lock::lock_depth`), with the
+        // interrupt state the first of them found, which every lock this CPU
+        // takes and lets go of meanwhile must neither count nor restore.
+        let kernel_held = lock::take_lock_depth();
         keeping_interrupt_state(|| switch(executor_cx, runtime_cx));
+        lock::give_lock_depth(kernel_held);
         lock::give_spin_lock_depth(held);
         // Taken up again, by the runtime that parked it and so on the same
         // CPU, with this executor as its current one.
