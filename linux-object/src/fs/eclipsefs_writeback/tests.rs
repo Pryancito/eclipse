@@ -1,0 +1,321 @@
+//! The write-back buffer against a disk that records every command.
+
+use super::*;
+use alloc::vec;
+use lock::Mutex;
+
+/// A RAM disk that counts its writes and can be told to refuse them.
+struct Disk {
+    bytes: Mutex<Vec<u8>>,
+    writes: Mutex<Vec<(u64, usize)>>,
+    syncs: Mutex<usize>,
+    fail_writes: Mutex<bool>,
+}
+
+impl Disk {
+    fn new(size: usize) -> Arc<Self> {
+        Arc::new(Self {
+            bytes: Mutex::new(vec![0u8; size]),
+            writes: Mutex::new(Vec::new()),
+            syncs: Mutex::new(0),
+            fail_writes: Mutex::new(false),
+        })
+    }
+
+    fn at(&self, offset: usize, len: usize) -> Vec<u8> {
+        self.bytes.lock()[offset..offset + len].to_vec()
+    }
+}
+
+impl BlockDevice for Disk {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let d = self.bytes.lock();
+        let o = offset as usize;
+        let src = d.get(o..o + buf.len()).ok_or(eclipsefs::Error::Io)?;
+        buf.copy_from_slice(src);
+        Ok(())
+    }
+
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
+        if *self.fail_writes.lock() {
+            return Err(eclipsefs::Error::Io);
+        }
+        let mut d = self.bytes.lock();
+        let o = offset as usize;
+        d.get_mut(o..o + buf.len())
+            .ok_or(eclipsefs::Error::Io)?
+            .copy_from_slice(buf);
+        self.writes.lock().push((offset, buf.len()));
+        Ok(())
+    }
+
+    fn sync(&self) -> Result<()> {
+        *self.syncs.lock() += 1;
+        Ok(())
+    }
+
+    fn size(&self) -> u64 {
+        self.bytes.lock().len() as u64
+    }
+}
+
+fn pair(size: usize) -> (Arc<Disk>, WriteBack) {
+    let disk = Disk::new(size);
+    let wb = WriteBack::new(disk.clone() as Arc<dyn BlockDevice>);
+    (disk, wb)
+}
+
+#[test]
+fn writes_wait_for_sync_and_reads_see_them_meanwhile() {
+    let (disk, wb) = pair(1 << 20);
+    wb.write_at(8192, &[7u8; 4096]).unwrap();
+    assert!(
+        disk.writes.lock().is_empty(),
+        "nothing reaches the disk before sync"
+    );
+    let mut back = [0u8; 4096];
+    wb.read_at(8192, &mut back).unwrap();
+    assert_eq!(back, [7u8; 4096]);
+    assert_eq!(disk.at(8192, 4096), vec![0u8; 4096]);
+    wb.sync().unwrap();
+    assert_eq!(disk.at(8192, 4096), vec![7u8; 4096]);
+    assert_eq!(*disk.syncs.lock(), 1);
+    assert_eq!(wb.dirty_bytes(), 0);
+}
+
+#[test]
+fn neighbouring_blocks_go_out_as_one_command_in_order() {
+    let (disk, wb) = pair(1 << 20);
+    // Written backwards and with a gap: blocks 3..=6 and 10.
+    for b in [6u64, 10, 4, 3, 5] {
+        wb.write_at(b * 4096, &[b as u8; 4096]).unwrap();
+    }
+    wb.sync().unwrap();
+    assert_eq!(
+        *disk.writes.lock(),
+        vec![(3 * 4096, 4 * 4096), (10 * 4096, 4096)]
+    );
+    for b in [3u64, 4, 5, 6, 10] {
+        assert_eq!(disk.at(b as usize * 4096, 4096), vec![b as u8; 4096]);
+    }
+}
+
+#[test]
+fn a_long_run_is_split_at_run_max() {
+    let (disk, wb) = pair(4 << 20);
+    for at in (0..RUN_MAX + 8192).step_by(8192) {
+        wb.write_at(at as u64, &[1u8; 8192]).unwrap();
+    }
+    wb.sync().unwrap();
+    assert_eq!(
+        *disk.writes.lock(),
+        vec![(0, RUN_MAX), (RUN_MAX as u64, 8192)]
+    );
+}
+
+#[test]
+fn a_write_of_a_whole_run_goes_straight_to_the_disk_over_what_it_replaces() {
+    let (disk, wb) = pair(4 << 20);
+    wb.write_at(4096, &[1u8; 4096]).unwrap();
+    wb.write_at(RUN_MAX as u64 + 4096, &[2u8; 4096]).unwrap();
+    wb.write_at(0, &vec![3u8; RUN_MAX]).unwrap();
+    assert_eq!(*disk.writes.lock(), vec![(0, RUN_MAX)], "at once, alone");
+    assert_eq!(wb.dirty_bytes(), 4096, "the block it covered is gone");
+    wb.sync().unwrap();
+    assert_eq!(disk.at(0, RUN_MAX), vec![3u8; RUN_MAX]);
+    assert_eq!(disk.at(RUN_MAX + 4096, 4096), vec![2u8; 4096]);
+}
+
+#[test]
+fn a_partial_block_keeps_the_rest_of_what_the_disk_holds() {
+    let (disk, wb) = pair(1 << 20);
+    disk.bytes.lock()[4096..8192].fill(9);
+    wb.write_at(4096 + 100, &[1u8; 50]).unwrap();
+    // Reads spanning buffered and unbuffered blocks.
+    let mut back = vec![0u8; 3 * 4096];
+    wb.read_at(0, &mut back).unwrap();
+    let mut want = vec![0u8; 3 * 4096];
+    want[4096..8192].fill(9);
+    want[4196..4246].fill(1);
+    assert_eq!(back, want);
+    wb.sync().unwrap();
+    assert_eq!(disk.at(0, 3 * 4096), want);
+}
+
+#[test]
+fn past_the_limit_the_buffer_is_written_out_without_a_sync() {
+    let (disk, wb) = pair(64 << 20);
+    let chunk = vec![3u8; 1 << 16];
+    for i in 0..(DIRTY_LIMIT >> 16) {
+        wb.write_at((i << 16) as u64, &chunk).unwrap();
+    }
+    assert!(disk.writes.lock().is_empty());
+    assert_eq!(wb.dirty_bytes(), DIRTY_LIMIT);
+    wb.write_at(DIRTY_LIMIT as u64, &chunk).unwrap();
+    assert!(
+        !disk.writes.lock().is_empty(),
+        "the limit wrote the buffer out"
+    );
+    assert_eq!(*disk.syncs.lock(), 0, "without a device flush");
+    assert_eq!(wb.dirty_bytes(), 1 << 16);
+}
+
+#[test]
+fn a_refused_write_stays_buffered_and_goes_out_at_the_next_sync() {
+    let (disk, wb) = pair(1 << 20);
+    wb.write_at(0, &[5u8; 4096]).unwrap();
+    wb.write_at(8 * 4096, &[6u8; 4096]).unwrap();
+    *disk.fail_writes.lock() = true;
+    assert_eq!(wb.sync(), Err(eclipsefs::Error::Io));
+    let mut back = [0u8; 4096];
+    wb.read_at(8 * 4096, &mut back).unwrap();
+    assert_eq!(back, [6u8; 4096], "still readable");
+    *disk.fail_writes.lock() = false;
+    wb.sync().unwrap();
+    assert_eq!(disk.at(0, 4096), vec![5u8; 4096]);
+    assert_eq!(disk.at(8 * 4096, 4096), vec![6u8; 4096]);
+}
+
+#[test]
+fn the_ragged_end_of_the_device_is_written_through_after_the_buffer() {
+    let (disk, wb) = pair(3 * 4096 + 512);
+    wb.write_at(2 * 4096, &[1u8; 4096]).unwrap();
+    wb.write_at(2 * 4096 + 2048, &[2u8; 2048 + 512]).unwrap();
+    // The second write reaches past the last whole block: buffer first,
+    // then it, so it lands on top.
+    assert_eq!(disk.at(2 * 4096, 2048), vec![1u8; 2048]);
+    assert_eq!(disk.at(2 * 4096 + 2048, 2048 + 512), vec![2u8; 2048 + 512]);
+    assert_eq!(wb.dirty_bytes(), 0);
+}
+
+#[test]
+fn dropping_it_writes_what_is_left() {
+    let (disk, wb) = pair(1 << 20);
+    wb.write_at(4096, &[4u8; 4096]).unwrap();
+    drop(wb);
+    assert_eq!(disk.at(4096, 4096), vec![4u8; 4096]);
+}
+
+/// Random writes, reads and syncs against a plain byte array.
+#[test]
+fn random_traffic_reads_like_a_plain_disk() {
+    const SIZE: usize = 2 << 20;
+    let (disk, wb) = pair(SIZE);
+    let mut model = vec![0u8; SIZE];
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    for round in 0..3000u32 {
+        let off = next(SIZE as u64 - 1) as usize;
+        let len = if next(20) == 0 {
+            min(SIZE - off, RUN_MAX + 4096)
+        } else {
+            1 + next(min(SIZE - off, 3 * 4096) as u64) as usize
+        };
+        match next(10) {
+            0..=5 => {
+                let byte = round as u8;
+                wb.write_at(off as u64, &vec![byte; len]).unwrap();
+                model[off..off + len].fill(byte);
+            }
+            6..=8 => {
+                let mut back = vec![0u8; len];
+                wb.read_at(off as u64, &mut back).unwrap();
+                assert_eq!(back, model[off..off + len], "round {}", round);
+            }
+            _ => {
+                wb.sync().unwrap();
+                assert_eq!(*disk.bytes.lock(), model, "round {}", round);
+            }
+        }
+    }
+    wb.sync().unwrap();
+    assert_eq!(*disk.bytes.lock(), model);
+}
+
+/// A fresh EclipseFS on a counting disk, mounted through the buffer with
+/// commits on a clock that never moves (so only `sync` and `fsync` write).
+fn mounted(size: usize) -> (Arc<Disk>, eclipsefs::EclipseFS) {
+    let disk = Disk::new(size);
+    let opts = eclipsefs::mkfs::MkfsOptions {
+        label: "WB".into(),
+        fsid: [3; 16],
+        chunk_uuid: [0; 16],
+        dev_uuid: [0; 16],
+        subvol_uuid: [0; 16],
+        now: (1_700_000_000, 0),
+    };
+    eclipsefs::mkfs::format(&*disk, &opts).unwrap();
+    disk.writes.lock().clear();
+    let wb: Arc<dyn BlockDevice> = Arc::new(WriteBack::new(disk.clone() as Arc<dyn BlockDevice>));
+    let mut fs = eclipsefs::EclipseFS::mount(wb, false).unwrap();
+    fs.set_clock(|| (1_700_000_000, 0));
+    fs.set_commit_interval(Some(5));
+    disk.writes.lock().clear();
+    (disk, fs)
+}
+
+#[test]
+fn unpacking_many_small_files_touches_the_disk_only_at_the_commit() {
+    let (disk, mut fs) = mounted(64 << 20);
+    let root = fs.root_ino();
+    for i in 0..300u32 {
+        let ino = fs
+            .create(
+                root,
+                &alloc::format!("f{i}"),
+                eclipsefs::FileKind::Regular,
+                0o644,
+                0,
+            )
+            .unwrap();
+        fs.write(ino, 0, &[i as u8; 3000]).unwrap();
+    }
+    assert_eq!(
+        disk.writes.lock().len(),
+        0,
+        "300 files, no device command yet"
+    );
+    fs.sync().unwrap();
+    let commands = disk.writes.lock().len();
+    assert!(commands < 40, "the commit wrote {} commands", commands);
+
+    // A fresh mount straight on the disk sees every file.
+    drop(fs);
+    let mut again =
+        eclipsefs::EclipseFS::mount(disk.clone() as Arc<dyn BlockDevice>, true).unwrap();
+    again.check().unwrap();
+    let root = again.root_ino();
+    for i in [0u32, 150, 299] {
+        let ino = again.lookup(root, &alloc::format!("f{i}")).unwrap();
+        let mut back = [0u8; 3000];
+        assert_eq!(again.read(ino, 0, &mut back).unwrap(), 3000);
+        assert_eq!(back, [i as u8; 3000]);
+    }
+}
+
+#[test]
+fn fsync_puts_the_file_on_the_disk_before_it_returns() {
+    let (disk, mut fs) = mounted(64 << 20);
+    let root = fs.root_ino();
+    let ino = fs
+        .create(root, "kept", eclipsefs::FileKind::Regular, 0o644, 0)
+        .unwrap();
+    fs.sync().unwrap();
+    fs.write(ino, 0, &[8u8; 10_000]).unwrap();
+    fs.fsync(ino).unwrap();
+    // The disk as a crash would leave it now, buffer and all lost.
+    let image = disk.bytes.lock().clone();
+    let crashed = Disk::new(0);
+    *crashed.bytes.lock() = image;
+    let mut after = eclipsefs::EclipseFS::mount(crashed as Arc<dyn BlockDevice>, false).unwrap();
+    let root = after.root_ino();
+    let ino = after.lookup(root, "kept").unwrap();
+    let mut back = vec![0u8; 10_000];
+    assert_eq!(after.read(ino, 0, &mut back).unwrap(), 10_000);
+    assert_eq!(back, vec![8u8; 10_000]);
+}

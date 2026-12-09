@@ -31,7 +31,6 @@ use kernel_hal::user::{UserInPtr, UserOutPtr};
 use rcore_fs::vfs::INode;
 
 use super::block_mount::MountBackend;
-use super::btrfs_mount::DevAdapter;
 use super::eclipsefs_mount::{EclipseMountFs, EclipseMountINode};
 use super::file::{cache_flush, cache_reload};
 use super::{File, FileLike, SeekFrom};
@@ -274,9 +273,7 @@ impl Caller for Kernel<'_> {
             if !matches!(backend, MountBackend::Block(_)) {
                 return Err(LxError::ENOTBLK);
             }
-            let size = super::block_mount::backend_size(&backend)?;
-            let device = super::block_mount::device_from_backend(&backend)?;
-            Ok(Arc::new(DevAdapter::new(device, size)))
+            Ok(super::eclipsefs_mount::adapter(&backend)?)
         };
         open().map_err(|e| e as isize as i32)
     }
