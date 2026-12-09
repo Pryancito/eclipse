@@ -59,12 +59,16 @@ extern crate test;
 
 mod context;
 mod diag;
+mod eclipse_rules;
 mod executor;
 mod runtime;
 mod sync_wake;
 mod task_collection;
 mod waker_page;
 
+pub use eclipse_rules::{
+    eclipse_rule_stats, eclipse_rules, flush_deferred_wake, set_eclipse_rules, set_wake_after_hook,
+};
 pub use executor::{
     alloc_overlaps_live_stack, hard_guard_executor_counts, note_cpu_entering_user,
     note_cpu_left_user, overlapping_live_stack, poison_bound_counts, resume_claim_slips,

@@ -2658,6 +2658,16 @@ impl Executor {
         // come out of the halt: they get one turn before it halts again,
         // which is the look at their deadlines (see the idle branch below).
         let mut weak_turn_owed = false;
+        // `SCHED=eclipse` rule 4: a steal scan this CPU let go by since its
+        // last one. A CPU never halts on a skipped scan: it scans once more
+        // first (see `eclipse_rules::steal_due`).
+        let mut steal_skipped = false;
+        // Rule 1: a wake this CPU's last poll kept from a halted CPU, which
+        // it still owes an interrupt unless it takes the task itself.
+        let mut kept_wake: Option<usize> = None;
+        let mut steal_forced = false;
+        // Rule 3: a halt's timer is armed for a deferred weak turn.
+        let mut weak_wake_armed = false;
         // Entry attribution (see `runtime::WAKE_ENTRY_RESUMED`): this CPU is
         // about to look at its run queue having just arrived on this stack,
         // which is neither "waited for an interrupt" nor "waited out someone
@@ -2804,14 +2814,33 @@ impl Executor {
                 }
             }
             last_rescued = task_info.is_some();
+            let mut sync_took = false;
             if task_info.is_none() && core::mem::take(&mut sync_after_block) {
-                task_info = crate::sync_wake::take_task();
+                task_info = crate::sync_wake::take_task(kept_wake.is_some());
+                sync_took = task_info.is_some();
+            }
+            if let Some(owner) = kept_wake.take() {
+                if !sync_took {
+                    crate::eclipse_rules::note_kept_late();
+                    crate::runtime::maybe_send_resched_ipi(owner as u8);
+                }
             }
             if task_info.is_none() {
                 task_info = self.task_collection.take_task();
             }
             if task_info.is_none() {
-                task_info = crate::runtime::steal_task_from_other_cpu();
+                let cpu = crate::arch::cpu_id() as usize;
+                if core::mem::take(&mut steal_forced)
+                    || crate::eclipse_rules::steal_due(cpu)
+                    || crate::runtime::rescue_kick_pending(cpu)
+                    || crate::runtime::resched_pending_for(cpu)
+                {
+                    task_info = crate::runtime::steal_task_from_other_cpu();
+                    crate::eclipse_rules::note_steal(cpu, task_info.is_some());
+                    steal_skipped = false;
+                } else {
+                    steal_skipped = true;
+                }
             }
             if let Some((key, task, mut waker_ref)) = task_info {
                 if let Some(prev) = set_aside.take() {
@@ -2858,6 +2887,7 @@ impl Executor {
                 self.current_task
                     .store(Arc::as_ptr(&task).cast_mut(), Ordering::Release);
                 crate::sync_wake::clear();
+                crate::eclipse_rules::poll_begin(cpu, task.id() as u64);
                 critical.set(false);
                 // After `critical` drops: an interrupt may land in the poll,
                 // and that is where the mask is opened.
@@ -2935,12 +2965,29 @@ impl Executor {
                 // Still runnable: preempted or yielded rather than blocked.
                 // Whether it was set aside is known only once the next pick
                 // is made. Only this case pays for the clone.
-                if waker_ref.waiting_for_cpu() {
+                let poll_blocked = !waker_ref.waiting_for_cpu();
+                if !poll_blocked {
                     set_aside = Some(waker_ref.clone());
                 } else {
                     // Blocked (or finished): whatever it woke on another CPU
                     // may follow it here.
                     sync_after_block = true;
+                }
+                // Rule 1: what this poll taught about its task's wakes, and
+                // a kept wake it still owes: taken by the sync pick below
+                // when the poll blocked, sent now when it did not or when
+                // this executor is about to end.
+                if let Some(owner) =
+                    crate::eclipse_rules::poll_end(crate::arch::cpu_id() as usize, poll_blocked)
+                {
+                    if poll_blocked
+                        && self.state.load(Ordering::Acquire) != ExecutorState::WEAK as u8
+                    {
+                        kept_wake = Some(owner);
+                    } else {
+                        crate::eclipse_rules::note_kept_late();
+                        crate::runtime::maybe_send_resched_ipi(owner as u8);
+                    }
                 }
                 polls_since_weak = polls_since_weak.saturating_add(1);
                 // The next scan is reached by a poll returning, so a wake it
@@ -2980,18 +3027,47 @@ impl Executor {
                 if weak_executor == 0 {
                     let _ = crate::runtime::take_weak_kick();
                 }
+                // `SCHED=eclipse` rule 3: frames parked here that only "go
+                // on" (no kick, no turn owed by a halt) and whose last turns
+                // found nothing are left until a short timer, instead of
+                // being turned through again and again with the CPU at full
+                // power. A kick or the halt's end gives them their turn.
+                let cpu_here = crate::arch::cpu_id() as usize;
+                let kicked = crate::runtime::weak_kick_pending();
+                let mut defer_weak = false;
+                if crate::eclipse_rules::weak_rule_on()
+                    && weak_executor != 0
+                    && !kicked
+                    && !weak_turn_owed
+                {
+                    if let crate::eclipse_rules::WeakPlan::HaltFor(ns) =
+                        crate::eclipse_rules::weak_plan(crate::eclipse_rules::weak_empty_streak(
+                            cpu_here,
+                        ))
+                    {
+                        if weak_wake_armed || crate::eclipse_rules::wake_after(ns) {
+                            if !weak_wake_armed {
+                                crate::eclipse_rules::note_weak_deferred();
+                            }
+                            weak_wake_armed = true;
+                            defer_weak = true;
+                        }
+                    }
+                }
                 // TODO: some cores may exit by mistake when we have multi-cores
                 if cfg!(feature = "baremetal-test") && task_num == 0 {
                     debug!("all done! exit and reboot");
                     critical.set(false);
                     crate::runtime::sched_yield();
                     critical.set(true);
-                } else if crate::runtime::idle_weak_turn_due(
-                    weak_executor,
-                    weak_wait_kick,
-                    crate::runtime::weak_kick_pending(),
-                    weak_turn_owed,
-                ) {
+                } else if !defer_weak
+                    && crate::runtime::idle_weak_turn_due(
+                        weak_executor,
+                        weak_wait_kick,
+                        kicked,
+                        weak_turn_owed,
+                    )
+                {
                     // A frame parked here can go on, or may: one that was
                     // preempted or gave a turn away, one that was kicked,
                     // one that has not looked since this CPU last halted.
@@ -3013,9 +3089,31 @@ impl Executor {
                     // would buy the next frame to park a turn before
                     // anything it waits for could have run.
                     let _ = crate::runtime::take_weak_kick();
+                    weak_wake_armed = false;
+                    let measure = crate::eclipse_rules::weak_rule_on();
+                    let t0 = if measure {
+                        crate::runtime::now_ns_pub()
+                    } else {
+                        None
+                    };
                     critical.set(false);
                     crate::runtime::sched_yield();
                     critical.set(true);
+                    if measure {
+                        let took = t0.and_then(|t| {
+                            crate::runtime::now_ns_pub().map(|n| n.saturating_sub(t))
+                        });
+                        let after = crate::runtime::get_current_runtime().weak_executor_num();
+                        crate::eclipse_rules::note_weak_turn(
+                            cpu_here,
+                            crate::eclipse_rules::weak_turn_productive(
+                                took,
+                                weak_executor,
+                                after,
+                                self.task_collection.has_ready(),
+                            ),
+                        );
+                    }
                 } else if crate::runtime::halt_poll(
                     crate::arch::cpu_id() as usize,
                     // A kick is as good as a task: what a parked frame
@@ -3067,6 +3165,11 @@ impl Executor {
                         }
                     }
                     debug!("no other tasks, wait for interrupt");
+                    // Rule 4: never halt on a scan let go by.
+                    if core::mem::take(&mut steal_skipped) {
+                        steal_forced = true;
+                        continue;
+                    }
                     // About to halt with an empty run queue: a quiescent
                     // point for the retired-stack grace period, and the
                     // ONLY one an idle CPU ever reaches.
@@ -3149,14 +3252,23 @@ impl Executor {
                         if weak_executor != 0 {
                             crate::runtime::note_weak_halt();
                         }
+                        let halt_from = if crate::eclipse_rules::spread_rule_on() {
+                            crate::runtime::now_ns_pub()
+                        } else {
+                            None
+                        };
                         critical.set(false);
                         crate::arch::wait_for_interrupt();
                         critical.set(true);
+                        if let (Some(from), Some(to)) = (halt_from, crate::runtime::now_ns_pub()) {
+                            crate::eclipse_rules::note_halt(cpu, from, to);
+                        }
                         // Whatever ended the halt, the frames parked here
                         // look once before the next: a wait's deadline is
                         // looked at by the frame that waits, and so is
                         // anything that nobody kicks for.
                         weak_turn_owed = weak_executor != 0;
+                        weak_wake_armed = false;
                         // Whatever this CPU serves next waited for an
                         // interrupt to end the halt. Published AFTER the halt
                         // returns, not before: a reason stored before `hlt`

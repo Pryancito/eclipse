@@ -1193,6 +1193,11 @@ impl UserContext {
 
     /// Switch to user mode.
     pub fn enter_uspace(&mut self) {
+        // A wake this thread's poll kept from a halted CPU, expecting it to
+        // block (`SCHED=eclipse` rule 1): it is going back to user mode
+        // instead, so the wake is sent now. One load when there is none.
+        #[cfg(target_os = "none")]
+        executor::flush_deferred_wake();
         cfg_if! {
             if #[cfg(feature = "libos")] {
                 // The two the host would refuse, answered here instead of
