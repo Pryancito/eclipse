@@ -8,6 +8,7 @@ pub mod devfs;
 mod dmabuf;
 mod eclipsefs_ioctl;
 mod eclipsefs_mount;
+mod eclipsefs_writeback;
 pub(crate) mod epoll;
 /// System-wide `epoll_wait(2)` usage counters, for `/proc/perf/kernel`.
 pub use epoll::stats as epoll_stats;
