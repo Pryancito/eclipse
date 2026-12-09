@@ -451,6 +451,14 @@ impl INode for PolicyAttrINode {
         Ok(buf.len())
     }
 
+    /// `>` in a shell opens with `O_TRUNC`; kernfs takes and drops it.
+    fn resize(&self, _len: usize) -> Result<()> {
+        if self.attr.mode() & 0o200 == 0 {
+            return Err(FsError::NotPermitted);
+        }
+        Ok(())
+    }
+
     fn poll(&self) -> Result<PollStatus> {
         Ok(PollStatus {
             read: true,
@@ -683,6 +691,14 @@ impl INode for GlobalAttrINode {
         let setting = parse_global(self.attr, text, &g)?;
         kernel_hal::cpu::cpufreq_update_global(setting).map_err(set_error)?;
         Ok(buf.len())
+    }
+
+    /// `>` in a shell opens with `O_TRUNC`; kernfs takes and drops it.
+    fn resize(&self, _len: usize) -> Result<()> {
+        if self.attr.mode() & 0o200 == 0 {
+            return Err(FsError::NotPermitted);
+        }
+        Ok(())
     }
 
     fn poll(&self) -> Result<PollStatus> {

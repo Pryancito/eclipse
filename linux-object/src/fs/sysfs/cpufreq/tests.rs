@@ -439,3 +439,31 @@ fn amd_pstate_global_files() {
         Err(FsError::InvalidParam)
     );
 }
+
+#[test]
+fn a_shell_redirect_truncates_writable_files_only() {
+    let w = PolicyAttrINode {
+        cpu: 0,
+        attr: Attr::ScalingGovernor,
+    };
+    assert_eq!(w.resize(0), Ok(()));
+    let r = PolicyAttrINode {
+        cpu: 0,
+        attr: Attr::CpuinfoMaxFreq,
+    };
+    assert_eq!(r.resize(0), Err(FsError::NotPermitted));
+    assert_eq!(
+        GlobalAttrINode {
+            attr: GAttr::Status
+        }
+        .resize(0),
+        Ok(())
+    );
+    assert_eq!(
+        GlobalAttrINode {
+            attr: GAttr::TurboPct
+        }
+        .resize(0),
+        Err(FsError::NotPermitted)
+    );
+}
