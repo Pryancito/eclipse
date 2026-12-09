@@ -76,6 +76,11 @@ const MSR_AMD_CPPC_CAP1: u32 = 0xC001_02B0;
 const MSR_AMD_CPPC_ENABLE: u32 = 0xC001_02B1;
 /// MSR_AMD_CPPC_REQUEST — Max[7:0] | Min[15:8] | Desired[23:16] | EPP[31:24].
 const MSR_AMD_CPPC_REQUEST: u32 = 0xC001_02B2;
+/// MSR_K7_HWCR — bit 25 turns Core Performance Boost off.
+const MSR_K7_HWCR: u32 = 0xC001_0015;
+const HWCR_CPB_DIS: u64 = 1 << 25;
+/// IA32_MISC_ENABLE — bit 38 turns turbo (IDA) off.
+const IA32_MISC_ENABLE: u32 = 0x1A0;
 
 // ── Tunables ────────────────────────────────────────────────────────────────
 //
@@ -124,7 +129,6 @@ fn epp_now() -> u8 {
 /// "turbo disabled" in `MSR_MISC_ENABLE[38]`, which `intel_pstate` reads the
 /// same way (`no_turbo` then reads 1).
 fn no_turbo() -> bool {
-    const IA32_MISC_ENABLE: u32 = 0x1A0;
     const TURBO_DISABLE: u64 = 1 << 38;
     // SAFETY: IA32_MISC_ENABLE exists on every Intel 64 part; only read there.
     cap_at_base_clock()
@@ -343,8 +347,8 @@ fn amd_has_cppc() -> bool {
 }
 
 // ── P-state programming (per logical CPU) ───────────────────────────────────
-/// Enable Intel HWP on this CPU and request hardware-autonomous scaling across
-/// the full [lowest, highest] range. Returns `(lowest, highest)` for logging.
+/// Enable Intel HWP on this CPU and hand it to `intel_pstate`. Returns
+/// `(lowest, ceiling, capped)` for the thermal governor and the log.
 ///
 /// SAFETY: writes IA32_PM_ENABLE / IA32_HWP_REQUEST, valid only when HWP is
 /// supported (checked by the caller).
@@ -358,39 +362,104 @@ unsafe fn enable_hwp(has_epp: bool) -> (u8, u8, bool) {
     // What firmware left in the preference field, before anything of ours is
     // written: the policy's `default` (`intel_pstate_hwp_enable`).
     let firmware_epp = (Msr::new(IA32_HWP_REQUEST).read() >> 24) as u8;
+    let (min_ratio, _) = super::cpufreq::platform_info();
     super::cpufreq::online(
-        false,
-        caps,
-        super::cpufreq::intel_scale(),
-        cap,
-        firmware_epp,
-        has_epp,
+        super::cpufreq::Online::IntelHwp {
+            caps,
+            min_ratio,
+            firmware_epp,
+            has_epp,
+            turbo_disabled: no_turbo(),
+        },
         epp_cmdline(),
     );
     (caps.lowest, max, cap)
 }
 
-/// Enable AMD CPPC on this CPU and request hardware-autonomous scaling across
-/// the full [lowest, highest] range. Returns `(lowest, highest)` for logging.
+/// `intel_pstate` without HWP: `IA32_PERF_CTL` ratios chosen by Linux's
+/// `powersave` algorithm. Returns `(min, max)` ratios for the log.
+///
+/// SAFETY: Intel family 6 `core_funcs` model with EIST (checked by the
+/// caller).
+unsafe fn enable_perf_ctl() -> (u8, u8) {
+    let pstates = super::cpufreq::intel_pstates();
+    super::cpufreq::online(
+        super::cpufreq::Online::IntelPerfCtl {
+            pstates,
+            turbo_disabled: no_turbo(),
+        },
+        epp_cmdline(),
+    );
+    let top = if no_turbo() {
+        pstates.max
+    } else {
+        pstates.turbo
+    };
+    (pstates.min, top)
+}
+
+/// Enable AMD CPPC on this CPU and hand it to `amd-pstate`. Returns
+/// `(lowest, ceiling, capped)` for the thermal governor and the log.
 ///
 /// SAFETY: writes the MSR_AMD_CPPC_* registers, valid only when CPPC is present
 /// (checked by the caller). Note the field order differs from Intel HWP.
 unsafe fn enable_amd_cppc() -> (u8, u8, bool) {
     Msr::new(MSR_AMD_CPPC_ENABLE).write(1);
 
-    let caps = cpu_power::cppc_caps(Msr::new(MSR_AMD_CPPC_CAP1).read());
+    let cap1 = Msr::new(MSR_AMD_CPPC_CAP1).read();
+    let caps = cpu_power::cppc_caps(cap1);
     let (max, cap) = cpu_power::ceiling(no_turbo(), caps);
     let firmware_epp = (Msr::new(MSR_AMD_CPPC_REQUEST).read() >> 24) as u8;
+    // `amd_pstate_init_boost_support`: CPB in CPUID and not turned off in
+    // HWCR by firmware -- nor by this kernel's `noturbo`, which caps the
+    // thermal governor's ceiling at the nominal point for the whole boot.
+    let cpb_in_cpuid =
+        __cpuid(0x8000_0000).eax >= 0x8000_0007 && __cpuid(0x8000_0007).edx & (1 << 9) != 0;
+    let cpb_off = Msr::new(MSR_K7_HWCR).read() & HWCR_CPB_DIS != 0;
+    let cpb = cpb_in_cpuid && !cpb_off && !no_turbo();
     super::cpufreq::online(
-        true,
-        caps,
-        super::cpufreq::amd_scale(caps.base),
-        cap,
-        firmware_epp,
-        true,
+        super::cpufreq::Online::AmdCppc {
+            caps,
+            nonlinear: ((cap1 >> 8) & 0xff) as u8,
+            firmware_epp,
+            cpb,
+            // Without boost the top is the nominal point.
+            no_boost: no_turbo() || !cpb_in_cpuid || cpb_off,
+        },
         epp_cmdline(),
     );
     (caps.lowest, max, cap)
+}
+
+/// `acpi-cpufreq` on this CPU, if the firmware's `_PSS` can be read.
+/// Returns the table's (lowest, highest) MHz for the log.
+///
+/// SAFETY: Intel with EIST or AMD with hardware P-states (checked by the
+/// caller), so the control MSR and the boost bit exist.
+unsafe fn enable_acpi(intel: bool) -> Option<(u32, u32)> {
+    let table = super::cpufreq::read_pss()?;
+    let (boost_supported, boost) = if intel {
+        (
+            __cpuid(6).eax & (1 << 1) != 0,
+            Msr::new(IA32_MISC_ENABLE).read() & (1 << 38) == 0,
+        )
+    } else {
+        (
+            __cpuid(0x8000_0000).eax >= 0x8000_0007 && __cpuid(0x8000_0007).edx & (1 << 9) != 0,
+            Msr::new(MSR_K7_HWCR).read() & HWCR_CPB_DIS == 0,
+        )
+    };
+    super::cpufreq::online(
+        super::cpufreq::Online::Acpi {
+            table,
+            boost_supported,
+            boost,
+        },
+        None,
+    );
+    let lo = table.iter().map(|s| s.khz).min()? / 1000;
+    let hi = table.iter().map(|s| s.khz).max()? / 1000;
+    Some((lo, hi))
 }
 
 /// The legacy Intel Energy-Performance Bias hint, as Linux's `intel_epb`
@@ -442,11 +511,48 @@ pub(super) fn init() {
     let has_hwp_epp = (leaf6.eax & (1 << 10)) != 0;
     let has_epb = intel && (leaf6.ecx & (1 << 3)) != 0;
 
-    let pstate = if has_hwp {
+    // Which `cpufreq` driver takes the CPU, as Linux decides it: HWP goes to
+    // `intel_pstate` unless `intel_pstate=disable`, or `=no_hwp` on a part
+    // whose firmware did not already turn HWP on (it cannot be turned off);
+    // a pre-HWP part Linux drives with `core_funcs` goes to `intel_pstate`
+    // through IA32_PERF_CTL (not with `hwp_only`); CPPC goes to `amd-pstate`
+    // unless `amd_pstate=disable`; anything else with EIST or hardware
+    // P-states to `acpi-cpufreq`, when the firmware's `_PSS` can be read.
+    let sw = super::cpufreq::switches();
+    let hwp_by_bios = has_hwp && unsafe { Msr::new(IA32_PM_ENABLE).read() } & HWP_ENABLE != 0;
+    let use_hwp = has_hwp && !sw.intel_disable && (!sw.no_hwp || hwp_by_bios);
+    let family = cpu_power::cpu_family(leaf1.eax);
+    let model = ((leaf1.eax >> 4) & 0xf) | (((leaf1.eax >> 16) & 0xf) << 4);
+    let eist = leaf1.ecx & (1 << 7) != 0;
+    let use_perf_ctl = intel
+        && !use_hwp
+        && !sw.intel_disable
+        && !sw.hwp_only
+        && eist
+        && leaf6.ecx & 1 != 0
+        && crate::common::cpufreq::intel_core_funcs_model(family, model);
+    let use_cppc = amd && amd_has_cppc() && sw.amd != Some(crate::common::cpufreq::Status::Off);
+    let hw_pstate =
+        amd && __cpuid(0x8000_0000).eax >= 0x8000_0007 && __cpuid(0x8000_0007).edx & (1 << 7) != 0;
+
+    let mut other: Option<(&'static str, u32, u32)> = None;
+    let pstate = if use_hwp {
         Some((PStateMech::IntelHwp, unsafe { enable_hwp(has_hwp_epp) }))
-    } else if amd && amd_has_cppc() {
+    } else if use_cppc {
         Some((PStateMech::AmdCppc, unsafe { enable_amd_cppc() }))
     } else {
+        if use_perf_ctl {
+            let (lo, hi) = unsafe { enable_perf_ctl() };
+            other = Some((
+                "intel_pstate (IA32_PERF_CTL)",
+                lo as u32 * 100,
+                hi as u32 * 100,
+            ));
+        } else if (intel && eist) || hw_pstate {
+            if let Some((lo, hi)) = unsafe { enable_acpi(intel) } {
+                other = Some(("acpi-cpufreq (_PSS)", lo, hi));
+            }
+        }
         None
     };
     if has_epb {
@@ -498,6 +604,16 @@ pub(super) fn init() {
                 epp_now(),
                 if has_epb { " +EPB" } else { "" },
             ),
+            None if other.is_some() => {
+                let (name, lo, hi) = other.unwrap();
+                info!(
+                    "power: cpufreq {} — {}..={} MHz{}",
+                    name,
+                    lo,
+                    hi,
+                    if has_epb { " +EPB" } else { "" },
+                )
+            }
             None => info!(
                 "power: no OS P-state control ({}); left to firmware{}",
                 if intel {
