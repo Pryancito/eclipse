@@ -1,5 +1,5 @@
 //! x86_64 CPU power management: P-state scaling (Intel HWP / EPB, AMD CPPC) and
-//! the idle entry the `cpuidle` governor picks (see `super::intel_idle`).
+//! a deeper idle entry (MONITOR/MWAIT).
 //!
 //! ## Why this module exists
 //!
@@ -39,10 +39,10 @@
 //! * **Energy-Performance Bias.** The legacy pre-HWP Intel hint (Sandy Bridge …
 //!   Broadwell, and HWP parts that lack the EPP field) nudges the package's
 //!   internal P-state and turbo decisions; kept in step with the EPP preference.
-//! * **C-states.** `cpuidle` (`super::intel_idle`, the `menu`/`teo`
-//!   governors) parks an idle core in the MWAIT C-state its expected sleep
-//!   pays for, as Linux's `intel_idle` does; states that would stop the LAPIC
-//!   timer are only used where ARAT says it keeps running.
+//! * **MWAIT idle.** Where supported, park in C1E via MONITOR/MWAIT instead of
+//!   `hlt`, shedding a little more idle voltage. C1/C1E never stop the LAPIC
+//!   timer, so this stays correct with the kernel's tickless-idle scheduler
+//!   tick (which relies on the LAPIC timer to wake an idle CPU).
 //!
 //! Everything is gated on CPUID and the CPU vendor, and is **bare-metal only**:
 //! under any hypervisor the host owns the physical power state, so the whole
@@ -51,7 +51,7 @@
 //! implement the backing MSR.
 
 use core::arch::x86_64::__cpuid;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use lock::Mutex;
 use x86_64::registers::model_specific::Msr;
 
@@ -76,11 +76,6 @@ const MSR_AMD_CPPC_CAP1: u32 = 0xC001_02B0;
 const MSR_AMD_CPPC_ENABLE: u32 = 0xC001_02B1;
 /// MSR_AMD_CPPC_REQUEST — Max[7:0] | Min[15:8] | Desired[23:16] | EPP[31:24].
 const MSR_AMD_CPPC_REQUEST: u32 = 0xC001_02B2;
-/// MSR_K7_HWCR — bit 25 turns Core Performance Boost off.
-const MSR_K7_HWCR: u32 = 0xC001_0015;
-const HWCR_CPB_DIS: u64 = 1 << 25;
-/// IA32_MISC_ENABLE — bit 38 turns turbo (IDA) off.
-const IA32_MISC_ENABLE: u32 = 0x1A0;
 
 // ── Tunables ────────────────────────────────────────────────────────────────
 //
@@ -96,24 +91,23 @@ const IA32_MISC_ENABLE: u32 = 0x1A0;
 // performance instead: ramp promptly to the ceiling under load, and let the
 // thermal governor — not a permanently throttled clock — handle heat.
 //
-// Energy-Performance Preference: since the `cpufreq` policies
-// (`super::cpufreq`), each CPU starts with the one firmware left in its
-// request register, as Linux's `intel_pstate` does (usually
-// `balance_performance`, 0x80), under the `powersave` governor; the
-// `performance` governor forces 0. `EPP=N` on the command line still sets
-// the starting value of every policy, and sysfs changes it at run time.
+// Energy-Performance Preference written into the HWP/CPPC request [31:24]:
+//   0x00 = maximum performance … 0xFF = maximum power saving.
+// To trade speed back for a cooler package without a rebuild, boot with
+// `EPP=128` (balanced: what Linux boots a desktop with) or anything up to
+// `EPP=255` (max saving), or with `noturbo` to shed the turbo bins alone (the
+// governor still walks the ceiling down when hot). The two can be combined.
+const EPP_PREF: u64 = 0x00;
 
-/// `EPP=N` from the kernel command line, if it says. Parsed once by `init`.
-fn epp_cmdline() -> Option<u8> {
-    static PREF: spin::Once<Option<u8>> = spin::Once::new();
-    *PREF.call_once(|| cpu_power::epp_wanted(&super::cmdline()).map(|v| v as u8))
-}
-
-/// The policy's preference on this CPU for the boot log (0 without one).
-fn epp_now() -> u8 {
-    super::cpufreq::policy(lock::current_cpu_id() as usize)
-        .map(|p| p.request_epp())
-        .unwrap_or(0)
+/// The preference this boot runs with: `EPP=N` from the kernel command line,
+/// [`EPP_PREF`] when it does not say.
+///
+/// Parsed once, by `init` on the first CPU to come through it: the governor
+/// asks again from the timer interrupt every time it moves a ceiling, and
+/// must find the answer already there.
+fn epp_pref() -> u64 {
+    static PREF: spin::Once<u64> = spin::Once::new();
+    *PREF.call_once(|| cpu_power::epp_wanted(&super::cmdline()).unwrap_or(EPP_PREF))
 }
 
 // Whether to cap the maximum P-state at the CPU's *guaranteed* (base) clock
@@ -125,16 +119,6 @@ fn epp_now() -> u8 {
 // and is worth 20-30% single-thread throughput on a typical desktop part, so
 // turbo is now the default. `noturbo` (or `turbo=off`) on the kernel cmdline
 // restores the old base-clock cap for machines with inadequate cooling.
-/// Turbo off for this boot: `noturbo` on the command line, or firmware's
-/// "turbo disabled" in `MSR_MISC_ENABLE[38]`, which `intel_pstate` reads the
-/// same way (`no_turbo` then reads 1).
-fn no_turbo() -> bool {
-    const TURBO_DISABLE: u64 = 1 << 38;
-    // SAFETY: IA32_MISC_ENABLE exists on every Intel 64 part; only read there.
-    cap_at_base_clock()
-        || (is_intel() && unsafe { Msr::new(IA32_MISC_ENABLE).read() } & TURBO_DISABLE != 0)
-}
-
 fn cap_at_base_clock() -> bool {
     // Parsed once; every logical CPU (BSP + APs) asks during its power init.
     static CAP: spin::Once<bool> = spin::Once::new();
@@ -149,6 +133,13 @@ fn cap_at_base_clock() -> bool {
                 == Some(false)
     })
 }
+
+// MWAIT idle hints (EAX). Bits [7:4] select the C-state, [3:0] the sub-state.
+// 0x00 = C1, 0x01 = C1E. We deliberately go no deeper than C1E: C3+ can gate
+// the LAPIC timer on parts without ARAT, and this kernel wakes idle CPUs from
+// that timer, so a deeper state risks an over-long sleep / missed tick.
+const MWAIT_HINT_C1: usize = 0x00;
+const MWAIT_HINT_C1E: usize = 0x01;
 
 /// Which P-state interface was enabled, for the boot log.
 #[derive(Clone, Copy)]
@@ -165,6 +156,21 @@ impl PStateMech {
         }
     }
 }
+
+// ── Idle state shared with `wait_for_interrupt` ─────────────────────────────
+/// Whether to idle via MONITOR/MWAIT (`true`) or fall back to `hlt` (`false`).
+static IDLE_USE_MWAIT: AtomicBool = AtomicBool::new(false);
+/// The MWAIT hint (C-state) chosen at init.
+static IDLE_MWAIT_HINT: AtomicUsize = AtomicUsize::new(MWAIT_HINT_C1);
+
+/// A cacheline that idle CPUs arm their MONITOR on. It is **never written**: we
+/// rely solely on interrupts to break MWAIT, so this just gives MONITOR a valid
+/// write-back address to watch. Aligned and padded to its own line so unrelated
+/// stores never spuriously trip the monitor. Many CPUs may monitor it at once;
+/// with no writes there are no store-wakeups, only the interrupt-wakeups we want.
+#[repr(align(64))]
+struct MonitorLine(AtomicU64);
+static IDLE_MONITOR: MonitorLine = MonitorLine(AtomicU64::new(0));
 
 /// Latches after the first CPU logs the power-management summary, so the APs
 /// (which all run identical hardware) don't repeat it N times.
@@ -325,8 +331,8 @@ fn amd_has_cppc() -> bool {
 }
 
 // ── P-state programming (per logical CPU) ───────────────────────────────────
-/// Enable Intel HWP on this CPU and hand it to `intel_pstate`. Returns
-/// `(lowest, ceiling, capped)` for the thermal governor and the log.
+/// Enable Intel HWP on this CPU and request hardware-autonomous scaling across
+/// the full [lowest, highest] range. Returns `(lowest, highest)` for logging.
 ///
 /// SAFETY: writes IA32_PM_ENABLE / IA32_HWP_REQUEST, valid only when HWP is
 /// supported (checked by the caller).
@@ -336,133 +342,54 @@ unsafe fn enable_hwp(has_epp: bool) -> (u8, u8, bool) {
     Msr::new(IA32_PM_ENABLE).write(HWP_ENABLE);
 
     let caps = cpu_power::hwp_caps(Msr::new(IA32_HWP_CAPABILITIES).read());
-    let (max, cap) = cpu_power::ceiling(no_turbo(), caps);
-    // What firmware left in the preference field, before anything of ours is
-    // written: the policy's `default` (`intel_pstate_hwp_enable`).
-    let firmware_epp = (Msr::new(IA32_HWP_REQUEST).read() >> 24) as u8;
-    let (min_ratio, _) = super::cpufreq::platform_info();
-    super::cpufreq::online(
-        super::cpufreq::Online::IntelHwp {
-            caps,
-            min_ratio,
-            firmware_epp,
-            has_epp,
-            turbo_disabled: no_turbo(),
-        },
-        epp_cmdline(),
-    );
+    // Cap the ceiling at the base clock to disable turbo.
+    let (max, cap) = cpu_power::ceiling(cap_at_base_clock(), caps);
+
+    // Minimum = lowest → an idle core may drop to its lowest P-state (coolest).
+    // Maximum = max    → the ceiling (base clock when turbo is capped).
+    // EPP only exists when CPUID.06H:EAX[10] is set; otherwise bits [31:24] are
+    // reserved-zero and IA32_ENERGY_PERF_BIAS provides the bias instead.
+    let epp = if has_epp { epp_pref() } else { 0 };
+    Msr::new(IA32_HWP_REQUEST).write(cpu_power::hwp_request(caps.lowest, max, epp));
+
     (caps.lowest, max, cap)
 }
 
-/// `intel_pstate` without HWP: `IA32_PERF_CTL` ratios chosen by Linux's
-/// `powersave` algorithm. Returns `(min, max)` ratios for the log.
-///
-/// SAFETY: Intel family 6 `core_funcs` model with EIST (checked by the
-/// caller).
-unsafe fn enable_perf_ctl() -> (u8, u8) {
-    let pstates = super::cpufreq::intel_pstates();
-    super::cpufreq::online(
-        super::cpufreq::Online::IntelPerfCtl {
-            pstates,
-            turbo_disabled: no_turbo(),
-        },
-        epp_cmdline(),
-    );
-    let top = if no_turbo() {
-        pstates.max
-    } else {
-        pstates.turbo
-    };
-    (pstates.min, top)
-}
-
-/// Enable AMD CPPC on this CPU and hand it to `amd-pstate`. Returns
-/// `(lowest, ceiling, capped)` for the thermal governor and the log.
+/// Enable AMD CPPC on this CPU and request hardware-autonomous scaling across
+/// the full [lowest, highest] range. Returns `(lowest, highest)` for logging.
 ///
 /// SAFETY: writes the MSR_AMD_CPPC_* registers, valid only when CPPC is present
 /// (checked by the caller). Note the field order differs from Intel HWP.
 unsafe fn enable_amd_cppc() -> (u8, u8, bool) {
     Msr::new(MSR_AMD_CPPC_ENABLE).write(1);
 
-    let cap1 = Msr::new(MSR_AMD_CPPC_CAP1).read();
-    let caps = cpu_power::cppc_caps(cap1);
-    let (max, cap) = cpu_power::ceiling(no_turbo(), caps);
-    let firmware_epp = (Msr::new(MSR_AMD_CPPC_REQUEST).read() >> 24) as u8;
-    // `amd_pstate_init_boost_support`: CPB in CPUID and not turned off in
-    // HWCR by firmware -- nor by this kernel's `noturbo`, which caps the
-    // thermal governor's ceiling at the nominal point for the whole boot.
-    let cpb_in_cpuid =
-        __cpuid(0x8000_0000).eax >= 0x8000_0007 && __cpuid(0x8000_0007).edx & (1 << 9) != 0;
-    let cpb_off = Msr::new(MSR_K7_HWCR).read() & HWCR_CPB_DIS != 0;
-    let cpb = cpb_in_cpuid && !cpb_off && !no_turbo();
-    super::cpufreq::online(
-        super::cpufreq::Online::AmdCppc {
-            caps,
-            nonlinear: ((cap1 >> 8) & 0xff) as u8,
-            firmware_epp,
-            cpb,
-            // Without boost the top is the nominal point.
-            no_boost: no_turbo() || !cpb_in_cpuid || cpb_off,
-        },
-        epp_cmdline(),
-    );
+    let caps = cpu_power::cppc_caps(Msr::new(MSR_AMD_CPPC_CAP1).read());
+    // Cap the ceiling at nominal (base) to disable Precision Boost.
+    let (max, cap) = cpu_power::ceiling(cap_at_base_clock(), caps);
+
+    // Out-of-range fields are clamped by hardware to [lowest, highest].
+    Msr::new(MSR_AMD_CPPC_REQUEST).write(cpu_power::cppc_request(caps.lowest, max, epp_pref()));
+
     (caps.lowest, max, cap)
 }
 
-/// `acpi-cpufreq` on this CPU, if the firmware's `_PSS` can be read.
-/// Returns the table's (lowest, highest) MHz for the log.
-///
-/// SAFETY: Intel with EIST or AMD with hardware P-states (checked by the
-/// caller), so the control MSR and the boost bit exist.
-unsafe fn enable_acpi(intel: bool) -> Option<(u32, u32)> {
-    let table = super::cpufreq::read_pss()?;
-    let (boost_supported, boost) = if intel {
-        (
-            __cpuid(6).eax & (1 << 1) != 0,
-            Msr::new(IA32_MISC_ENABLE).read() & (1 << 38) == 0,
-        )
-    } else {
-        (
-            __cpuid(0x8000_0000).eax >= 0x8000_0007 && __cpuid(0x8000_0007).edx & (1 << 9) != 0,
-            Msr::new(MSR_K7_HWCR).read() & HWCR_CPB_DIS == 0,
-        )
-    };
-    super::cpufreq::online(
-        super::cpufreq::Online::Acpi {
-            table,
-            boost_supported,
-            boost,
-        },
-        None,
-    );
-    let lo = table.iter().map(|s| s.khz).min()? / 1000;
-    let hi = table.iter().map(|s| s.khz).max()? / 1000;
-    Some((lo, hi))
-}
-
-/// The legacy Intel Energy-Performance Bias hint, as Linux's `intel_epb`
-/// sets it at boot: `EPP=N` asks for the hint that matches it; otherwise a
-/// firmware value of 0 (performance) becomes 6 (`ENERGY_PERF_BIAS_NORMAL`)
-/// and any other is left alone. Reserved bits are kept.
+/// Set the legacy Intel Energy-Performance Bias hint, preserving reserved bits.
+/// IA32_ENERGY_PERF_BIAS[3:0]: 0 = performance … 15 = power saving (max); kept
+/// in step with the preference byte, and only consulted on older parts
+/// without HWP-EPP.
 ///
 /// SAFETY: writes IA32_ENERGY_PERF_BIAS, valid only when CPUID.06H:ECX[3] is
 /// set (checked by the caller).
 unsafe fn set_energy_perf_bias() {
-    const ENERGY_PERF_BIAS_NORMAL: u64 = 6;
     let mut msr = Msr::new(IA32_ENERGY_PERF_BIAS);
-    let old = msr.read();
-    let hint = match epp_cmdline() {
-        Some(e) => cpu_power::epb_for(e as u64),
-        None if old & 0xf == 0 => ENERGY_PERF_BIAS_NORMAL,
-        None => return,
-    };
-    msr.write((old & !0xf) | hint);
+    let value = (msr.read() & !0xf) | cpu_power::epb_for(epp_pref());
+    msr.write(value);
 }
 
 // ── Public entry points ─────────────────────────────────────────────────────
 /// Configure CPU power management for the calling logical CPU. Safe to call on
 /// the BSP and on every AP — the HWP/CPPC/EPB MSRs are per-logical-CPU, so each
-/// core must run it. No-ops on
+/// core must run it; the MWAIT-idle decision is a global latched once. No-ops on
 /// a hypervisor or where CPUID reports the features absent.
 pub(super) fn init() {
     if hypervisor_present() {
@@ -472,8 +399,8 @@ pub(super) fn init() {
         return;
     }
 
-    // Latched here, before any policy is made from it.
-    let _ = epp_cmdline();
+    // Latched here, with interrupts yet to matter, for the governor to read.
+    let epp = epp_pref();
 
     let intel = is_intel();
     let amd = !intel && is_amd();
@@ -489,48 +416,11 @@ pub(super) fn init() {
     let has_hwp_epp = (leaf6.eax & (1 << 10)) != 0;
     let has_epb = intel && (leaf6.ecx & (1 << 3)) != 0;
 
-    // Which `cpufreq` driver takes the CPU, as Linux decides it: HWP goes to
-    // `intel_pstate` unless `intel_pstate=disable`, or `=no_hwp` on a part
-    // whose firmware did not already turn HWP on (it cannot be turned off);
-    // a pre-HWP part Linux drives with `core_funcs` goes to `intel_pstate`
-    // through IA32_PERF_CTL (not with `hwp_only`); CPPC goes to `amd-pstate`
-    // unless `amd_pstate=disable`; anything else with EIST or hardware
-    // P-states to `acpi-cpufreq`, when the firmware's `_PSS` can be read.
-    let sw = super::cpufreq::switches();
-    let hwp_by_bios = has_hwp && unsafe { Msr::new(IA32_PM_ENABLE).read() } & HWP_ENABLE != 0;
-    let use_hwp = has_hwp && !sw.intel_disable && (!sw.no_hwp || hwp_by_bios);
-    let family = cpu_power::cpu_family(leaf1.eax);
-    let model = ((leaf1.eax >> 4) & 0xf) | (((leaf1.eax >> 16) & 0xf) << 4);
-    let eist = leaf1.ecx & (1 << 7) != 0;
-    let use_perf_ctl = intel
-        && !use_hwp
-        && !sw.intel_disable
-        && !sw.hwp_only
-        && eist
-        && leaf6.ecx & 1 != 0
-        && crate::common::cpufreq::intel_core_funcs_model(family, model);
-    let use_cppc = amd && amd_has_cppc() && sw.amd != Some(crate::common::cpufreq::Status::Off);
-    let hw_pstate =
-        amd && __cpuid(0x8000_0000).eax >= 0x8000_0007 && __cpuid(0x8000_0007).edx & (1 << 7) != 0;
-
-    let mut other: Option<(&'static str, u32, u32)> = None;
-    let pstate = if use_hwp {
+    let pstate = if has_hwp {
         Some((PStateMech::IntelHwp, unsafe { enable_hwp(has_hwp_epp) }))
-    } else if use_cppc {
+    } else if amd && amd_has_cppc() {
         Some((PStateMech::AmdCppc, unsafe { enable_amd_cppc() }))
     } else {
-        if use_perf_ctl {
-            let (lo, hi) = unsafe { enable_perf_ctl() };
-            other = Some((
-                "intel_pstate (IA32_PERF_CTL)",
-                lo as u32 * 100,
-                hi as u32 * 100,
-            ));
-        } else if (intel && eist) || hw_pstate {
-            if let Some((lo, hi)) = unsafe { enable_acpi(intel) } {
-                other = Some(("acpi-cpufreq (_PSS)", lo, hi));
-            }
-        }
         None
     };
     if has_epb {
@@ -540,133 +430,145 @@ pub(super) fn init() {
     // Record this CPU's P-state bounds so the adaptive thermal governor can
     // walk its ceiling down/up at runtime (see `thermal_governor_tick`).
     governor_init_cpu(pstate, has_hwp_epp);
+    // What `/proc/perf/cpu` reads every second on this CPU (reads only).
+    trace_init_cpu(intel, leaf6.eax, leaf6.ecx);
 
-    log_summary_once(|| match pstate {
-        Some((mech, (lo, hi, capped))) => info!(
-            "power: {} enabled — autonomous P-state {}..={}{}, EPP={:#04x}{}",
-            mech.label(),
-            lo,
-            hi,
-            if capped {
-                " (noturbo: turbo/boost disabled)"
-            } else {
-                " (turbo/boost allowed)"
-            },
-            epp_now(),
-            if has_epb { " +EPB" } else { "" },
-        ),
-        None if other.is_some() => {
-            let (name, lo, hi) = other.unwrap();
-            info!(
-                "power: cpufreq {} — {}..={} MHz{}",
-                name,
+    // --- Idle C-state via MONITOR/MWAIT (cross-vendor) ---
+    let has_monitor = (leaf1.ecx & (1 << 3)) != 0;
+    let leaf5 = __cpuid(5);
+    let mwait_pm_ext = (leaf5.ecx & (1 << 0)) != 0; // MWAIT power-mgmt hints usable
+    let mwait_on = has_monitor && mwait_pm_ext;
+    if mwait_on {
+        // C1E lives as sub-state ≥1 of C1: only use it when CPUID.05H reports
+        // more than one C1 sub-state (EDX[7:4]); otherwise stick to plain C1.
+        let c1_substates = (leaf5.edx >> 4) & 0xf;
+        let hint = if c1_substates >= 2 {
+            MWAIT_HINT_C1E
+        } else {
+            MWAIT_HINT_C1
+        };
+        IDLE_MWAIT_HINT.store(hint, Ordering::Relaxed);
+        // MWAIT idle is left DISABLED: on real hardware the C-state it enters has
+        // been observed to stop the LAPIC, and with the kernel's tickless idle a
+        // timer-only wake is then lost — the machine hangs at boot right after
+        // the splash logo, before the shell prompt (QEMU never hit this because
+        // it idles via `hlt`). All idle paths therefore park in C1 via `hlt`,
+        // which never stops the LAPIC. Re-enabling MWAIT/C1E needs per-machine
+        // validation that the LAPIC keeps ticking.
+        //
+        // IDLE_USE_MWAIT.store(true, Ordering::Relaxed);  // intentionally off
+    }
+
+    log_summary_once(|| {
+        match pstate {
+            Some((mech, (lo, hi, capped))) => info!(
+                "power: {} enabled — autonomous P-state {}..={}{}, EPP={:#04x}{}",
+                mech.label(),
                 lo,
                 hi,
+                if capped {
+                    " (noturbo: turbo/boost disabled)"
+                } else {
+                    " (turbo/boost allowed)"
+                },
+                epp,
                 if has_epb { " +EPB" } else { "" },
-            )
+            ),
+            None => info!(
+                "power: no OS P-state control ({}); left to firmware{}",
+                if intel {
+                    "Intel without HWP"
+                } else if amd {
+                    "AMD without CPPC"
+                } else {
+                    "unknown CPU vendor"
+                },
+                if has_epb { ", EPB set" } else { "" },
+            ),
         }
-        None => info!(
-            "power: no OS P-state control ({}); left to firmware{}",
-            if intel {
-                "Intel without HWP"
-            } else if amd {
-                "AMD without CPPC"
-            } else {
-                "unknown CPU vendor"
-            },
-            if has_epb { ", EPB set" } else { "" },
-        ),
+        // Report the idle path that is *actually* used, not merely what the CPU
+        // could do. MWAIT/C1E is currently force-disabled (`IDLE_USE_MWAIT` is
+        // never set) because the deeper C-state stops the LAPIC on some real
+        // hardware and the tickless-idle wake is then lost (boot hangs right
+        // after the splash logo). Logging "MONITOR/MWAIT" while really halting
+        // via `hlt` would send any boot-hang investigation down the wrong path,
+        // so key the message on the live flag.
+        if IDLE_USE_MWAIT.load(Ordering::Relaxed) {
+            let hint = IDLE_MWAIT_HINT.load(Ordering::Relaxed);
+            info!(
+                "power: idle via MONITOR/MWAIT ({})",
+                if hint == MWAIT_HINT_C1E { "C1E" } else { "C1" },
+            );
+        } else if mwait_on {
+            info!("power: idle via HLT (C1) — MWAIT/C1E available but disabled (LAPIC-safe)");
+        } else {
+            info!("power: idle via HLT (C1)");
+        }
     });
 }
 
-/// One idle period of the calling CPU, with interrupts off on entry: ask the
-/// `cpuidle` governor for a state (Linux's `cpuidle_idle_call`), stop the
-/// tick if it says so, enter the state, and tell the governor how long the
-/// CPU really slept. Without a driver (`cpuidle.off`, `idle=halt`) this is
-/// the plain `sti; hlt` it always was; `idle=poll` never halts.
-///
-/// `seal` arms the idle stack seal around the halt (see `hal_cpu_idle`).
-#[inline(never)]
-fn idle_period(seal: Option<usize>) {
-    use super::intel_idle;
-    use x86_64::instructions::interrupts;
-
-    if intel_idle::idle_poll() {
-        // `cpu_idle_poll`: interrupts on, spin, back to the caller's loop.
-        interrupts::enable();
-        core::hint::spin_loop();
-        interrupts::disable();
-        return;
-    }
-    let cpu = super::cpu::cpu_id() as usize;
-    let no_driver = || {
-        // The idle callback already stretched the tick (`timer_idle_enter`).
-        intel_idle::halt_sealed(seal);
-    };
-    if crate::cpuidle::driver().is_none() {
-        no_driver();
-        return;
-    }
-    let (timing, armed_before, next_before) = crate::timer::idle_timing();
-    let Some(sel) = crate::cpuidle::select(cpu, timing) else {
-        no_driver();
-        return;
-    };
-    // `tick_nohz_idle_stop_tick` / `tick_nohz_idle_retain_tick`.
-    let armed = if sel.stop_tick && !timing.tick_stopped {
-        crate::timer::idle_stop_tick();
-        crate::timer::armed_ns()
-    } else {
-        armed_before
-    };
-    let start = crate::hal_fn::timer::timer_now().as_nanos() as u64;
-    let exit = intel_idle::enter(cpu, &sel, seal);
-    let residency = exit.end_ns.saturating_sub(start);
-    // `tick_nohz_idle_got_tick`: the wake came when the timer was armed to
-    // fire, and what it was armed for was the tick, not a deadline.
-    let tick_wakeup = armed != 0 && exit.end_ns >= armed && armed < next_before;
-    crate::cpuidle::reflect(cpu, sel.index, residency, exit.poll_time_limit, tick_wakeup);
-}
-
-/// Idle the calling CPU until the next interrupt (`wait_for_interrupt`).
-/// Restores the caller's interrupt-enable state.
+/// Idle the calling CPU until the next interrupt. Replaces a bare `sti; hlt`:
+/// parks in C1E via MONITOR/MWAIT when available (cooler), else halts. Restores
+/// the caller's interrupt-enable state, matching `enable_and_hlt` semantics.
 pub(super) fn cpu_idle() {
     use x86_64::instructions::interrupts;
 
     let was_enabled = interrupts::are_enabled();
     let idle_start = crate::hal_fn::timer::timer_now();
-    interrupts::disable();
     crate::kstats::set_cpu_idle(true);
-    idle_period(None);
-    super::cpufreq::apply_pending();
-    crate::kstats::set_cpu_idle(false);
-    if was_enabled {
-        interrupts::enable();
+
+    if IDLE_USE_MWAIT.load(Ordering::Relaxed) {
+        let hint = IDLE_MWAIT_HINT.load(Ordering::Relaxed);
+        // Arm the monitor with interrupts masked so nothing slips between the
+        // MONITOR and the MWAIT, then `sti; mwait`: the one-instruction shadow
+        // after STI guarantees MWAIT is entered before any interrupt is taken,
+        // and a pending/new interrupt then breaks MWAIT — so no wake is ever
+        // lost (the same guarantee `enable_and_hlt`'s `sti; hlt` relies on).
+        interrupts::disable();
+        let monitor_addr = &IDLE_MONITOR as *const _ as usize;
+        unsafe {
+            core::arch::asm!(
+                "monitor",
+                in("rax") monitor_addr,
+                in("rcx") 0,
+                in("rdx") 0,
+                options(nostack, preserves_flags),
+            );
+            core::arch::asm!(
+                "sti; mwait",
+                in("rax") hint,
+                in("rcx") 0,
+                options(nostack),
+            );
+        }
+    } else {
+        interrupts::enable_and_hlt();
     }
-    let idle_ns = crate::hal_fn::timer::timer_now()
-        .checked_sub(idle_start)
-        .unwrap_or_default()
-        .as_nanos() as u64;
-    crate::kstats::note_idle(idle_ns);
+
+    if !was_enabled {
+        interrupts::disable();
+    }
+    crate::kstats::set_cpu_idle(false);
+
+    crate::kstats::note_idle_span(idle_start, crate::hal_fn::timer::timer_now());
 }
 
 /// FFI entry used by the scheduler (`PreemptiveScheduler`) to idle the CPU. The
 /// scheduler can't depend on `kernel-hal` (that would be circular), so it calls
 /// this symbol — the same pattern as the `drivers_*` shims.
 ///
-/// The state comes from `cpuidle` ([`idle_period`]): C1 by HLT where there is
-/// no `intel_idle` table, the deeper MWAIT C-states where there is one. A
-/// state that would stop the LAPIC timer (deeper than C1 without ARAT) is
-/// never registered, because the tickless wake of this kernel rides on that
-/// timer: with it stopped the machine hung at boot right after the splash
-/// logo, the one time MWAIT was turned on unconditionally. Idle time is
-/// still accounted for `/proc/perf/kernel`.
+/// This deliberately parks in **C1 via a plain `sti; hlt`**, NOT the MONITOR/
+/// MWAIT C1E path: on some real hardware the deeper C-state MWAIT can enter
+/// stops the LAPIC, and with tickless idle a timer-only wake is then lost — the
+/// machine hangs at boot right after the splash logo, before the shell prompt
+/// ever appears (QEMU never hit this because it idles via `hlt`). C1 never stops
+/// the LAPIC, so the tickless wake is always delivered. Idle time is still
+/// accounted for `/proc/perf/kernel`.
 #[no_mangle]
 extern "C" fn hal_cpu_idle() {
     use x86_64::instructions::interrupts;
 
     let was_enabled = interrupts::are_enabled();
-    interrupts::disable();
     let start = crate::hal_fn::timer::timer_now();
     crate::kstats::set_cpu_idle(true);
     // Seal the stack window above this frame for the duration of the halt: the
@@ -681,26 +583,248 @@ extern "C" fn hal_cpu_idle() {
     // from the callee's RSP instead captured the outgoing-call slot and a
     // second wake IPI arriving mid-`call idle_stack_unseal` reported that
     // slot's legitimate re-push as corruption (see `idle_stack_seal`'s doc).
-    // `idle_period` and the state entry are calls, so their frames and
-    // locals are all below the anchor; the seal goes on and off around the
-    // halt instruction itself, inside them.
     let seal_anchor: u64 = 0;
-    idle_period(Some(&seal_anchor as *const u64 as usize));
-    // A policy written from another CPU kicked this one awake to apply it.
-    super::cpufreq::apply_pending();
+    super::trap::idle_stack_seal(&seal_anchor as *const u64 as usize);
+    interrupts::enable_and_hlt();
+    super::trap::idle_stack_unseal();
     // Keep the anchor's stack slot alive (and thus stable) across the sealed
     // window — without this the compiler may reuse it for a spill, putting a
     // legitimate write inside the sealed region.
     core::hint::black_box(&seal_anchor);
-    crate::kstats::set_cpu_idle(false);
-    if was_enabled {
-        interrupts::enable();
+    if !was_enabled {
+        interrupts::disable();
     }
-    let ns = crate::hal_fn::timer::timer_now()
-        .checked_sub(start)
-        .unwrap_or_default()
-        .as_nanos() as u64;
-    crate::kstats::note_idle(ns);
+    crate::kstats::set_cpu_idle(false);
+    crate::kstats::note_idle_span(start, crate::hal_fn::timer::timer_now());
+}
+
+// ── `/proc/perf/cpu`: what each core really did (measurement only) ─────────
+//
+// Read by each CPU from its own timer tick once a second (see
+// `crate::cpu_trace`). Nothing here sets a clock or an idle state; the only
+// MSR writes clear the sticky "throttled since" log bits of the thermal
+// status registers after reading them, as Linux's `therm_throt` does, so each
+// row says whether throttling happened in that second.
+
+/// IA32_MPERF / IA32_APERF: fixed-rate and actual clocks, counted in C0 only.
+const IA32_MPERF: u32 = 0xE7;
+const IA32_APERF: u32 = 0xE8;
+/// IA32_PERF_STATUS[15:8]: the ratio the core runs at this instant (Intel).
+const IA32_PERF_STATUS: u32 = 0x198;
+/// IA32_PACKAGE_THERM_STATUS: the package's own copy of IA32_THERM_STATUS.
+const IA32_PACKAGE_THERM_STATUS: u32 = 0x1B1;
+/// THERM_STATUS live bits: thermal (0), PROCHOT# (2), power limit (10).
+const THERM_NOW: u64 = 1 << 0 | 1 << 2;
+const POWER_NOW: u64 = 1 << 10;
+/// Their sticky logs: thermal (1), PROCHOT# (3), power limit (11).
+const THERM_LOG: u64 = 1 << 1 | 1 << 3;
+const POWER_LOG: u64 = 1 << 11;
+
+/// CPUID facts the sampler needs, latched by `trace_init_cpu` (the same on
+/// every CPU of one machine): bit 0 APERF/MPERF, 1 digital thermal sensor,
+/// 2 power-limit notification, 3 package thermal, 4 Intel.
+static TRACE_CAPS: AtomicU8 = AtomicU8::new(0);
+const TC_FREQ: u8 = 1 << 0;
+const TC_DTS: u8 = 1 << 1;
+const TC_PLN: u8 = 1 << 2;
+const TC_PTM: u8 = 1 << 3;
+const TC_INTEL: u8 = 1 << 4;
+
+const TRACE_CPUS: usize = crate::config::MAX_CORE_NUM;
+static TRACE_TSC: [AtomicU64; TRACE_CPUS] = [const { AtomicU64::new(0) }; TRACE_CPUS];
+static TRACE_APERF: [AtomicU64; TRACE_CPUS] = [const { AtomicU64::new(0) }; TRACE_CPUS];
+static TRACE_MPERF: [AtomicU64; TRACE_CPUS] = [const { AtomicU64::new(0) }; TRACE_CPUS];
+
+/// Latch what the sampler may read, and record this CPU's fixed facts (core
+/// type on a hybrid part, HWP/CPPC levels). Bare metal only.
+fn trace_init_cpu(intel: bool, leaf6_eax: u32, leaf6_ecx: u32) {
+    let mut caps = 0;
+    if leaf6_ecx & 1 != 0 {
+        caps |= TC_FREQ;
+    }
+    if intel {
+        caps |= TC_INTEL;
+        if leaf6_eax & (1 << 0) != 0 {
+            caps |= TC_DTS;
+        }
+        if leaf6_eax & (1 << 4) != 0 {
+            caps |= TC_PLN;
+        }
+        if leaf6_eax & (1 << 6) != 0 {
+            caps |= TC_PTM;
+        }
+    }
+    TRACE_CAPS.store(caps, Ordering::Relaxed);
+    let cpu = lock::current_cpu_id() as usize;
+    let core_type = if intel && __cpuid(0).eax >= 0x1A && __cpuid(7).edx & (1 << 15) != 0 {
+        (__cpuid(0x1A).eax >> 24) as u8
+    } else {
+        0
+    };
+    // SAFETY: each MSR is read only where `GOV_MECH` says this boot enabled
+    // the mechanism it belongs to, which `init` did after checking CPUID.
+    let levels = unsafe {
+        match GOV_MECH.load(Ordering::Relaxed) {
+            1 => {
+                // IA32_HWP_CAPABILITIES: highest, guaranteed, efficient, lowest.
+                let c = Msr::new(IA32_HWP_CAPABILITIES).read();
+                Some(((c >> 24) as u8, (c >> 16) as u8, (c >> 8) as u8, c as u8))
+            }
+            2 => {
+                // MSR_AMD_CPPC_CAP1: highest, nominal, lowest non-linear, lowest.
+                let c = Msr::new(MSR_AMD_CPPC_CAP1).read();
+                Some((c as u8, (c >> 8) as u8, (c >> 16) as u8, (c >> 24) as u8))
+            }
+            _ => None,
+        }
+    };
+    let (lowest, efficient, guaranteed, highest) = levels.unwrap_or((0, 0, 0, 0));
+    crate::cpu_trace::set_info(
+        cpu,
+        crate::cpu_trace::pack_info(core_type, lowest, efficient, guaranteed, highest),
+    );
+}
+
+/// The thermal status bits as [`crate::cpu_trace::thr`] wants them, shifted
+/// by `shift` (0 for the core, 4 for the package).
+fn trace_throttle_bits(v: u64, pln: bool, shift: u8) -> u8 {
+    let mut t = 0u8;
+    if v & THERM_NOW != 0 {
+        t |= 1;
+    }
+    if pln && v & POWER_NOW != 0 {
+        t |= 2;
+    }
+    if v & THERM_LOG != 0 {
+        t |= 4;
+    }
+    if pln && v & POWER_LOG != 0 {
+        t |= 8;
+    }
+    t << shift
+}
+
+/// Read a thermal status MSR and clear its sticky logs, keeping every other
+/// bit as read (the logs are write-0-to-clear, the rest read-only).
+///
+/// SAFETY: the MSR exists (gated by the caller on CPUID.06H).
+unsafe fn trace_read_clear(msr: u32, pln: bool) -> u64 {
+    let mut m = Msr::new(msr);
+    let v = m.read();
+    let mut logs = THERM_LOG;
+    if pln {
+        logs |= POWER_LOG;
+    }
+    if v & logs != 0 {
+        m.write(v & !logs);
+    }
+    v
+}
+
+/// One second of this CPU as the hardware saw it. Called from the CPU's own
+/// timer tick by `crate::cpu_trace::tick`, once a window has closed.
+pub(crate) fn trace_hw_sample() -> crate::cpu_trace::HwSample {
+    use crate::cpu_trace::HwSample;
+    let mut h = HwSample::default();
+    let caps = TRACE_CAPS.load(Ordering::Relaxed);
+    if caps == 0 {
+        return h; // a VM, or `init` not reached on this CPU yet
+    }
+    let cpu = lock::current_cpu_id() as usize;
+    if cpu >= TRACE_CPUS {
+        return h;
+    }
+    if let Some(mc) = cpu_temperature_mc() {
+        h.temp_c = (mc / 1000).clamp(-127, 127) as i8;
+    }
+    // SAFETY: every read is gated on the CPUID bit or the enabled mechanism
+    // that says the MSR is there (`trace_init_cpu`, `init`).
+    unsafe {
+        if caps & TC_FREQ != 0 {
+            let tsc = core::arch::x86_64::_rdtsc();
+            let mperf = Msr::new(IA32_MPERF).read();
+            let aperf = Msr::new(IA32_APERF).read();
+            let p_tsc = TRACE_TSC[cpu].swap(tsc, Ordering::Relaxed);
+            let p_mperf = TRACE_MPERF[cpu].swap(mperf, Ordering::Relaxed);
+            let p_aperf = TRACE_APERF[cpu].swap(aperf, Ordering::Relaxed);
+            if p_tsc != 0 {
+                let d_tsc = tsc.wrapping_sub(p_tsc);
+                let d_mperf = mperf.wrapping_sub(p_mperf);
+                let d_aperf = aperf.wrapping_sub(p_aperf);
+                if d_tsc != 0 {
+                    h.awake_pm = ((d_mperf as u128 * 1000) / d_tsc as u128).min(1000) as u16;
+                }
+                if d_mperf != 0 {
+                    let tsc_mhz = super::cpu::tsc_hz() as u128 / 1_000_000;
+                    h.mhz = (tsc_mhz * d_aperf as u128 / d_mperf as u128).min(u16::MAX as u128 - 1)
+                        as u16;
+                }
+            }
+        }
+        if caps & TC_INTEL != 0 {
+            h.ratio = (Msr::new(IA32_PERF_STATUS).read() >> 8) as u8;
+        }
+        match GOV_MECH.load(Ordering::Relaxed) {
+            1 => {
+                let r = Msr::new(IA32_HWP_REQUEST).read();
+                h.req_max = (r >> 8) as u8;
+                h.req_des = (r >> 16) as u8;
+                h.epp = (r >> 24) as u8;
+            }
+            2 => {
+                let r = Msr::new(MSR_AMD_CPPC_REQUEST).read();
+                h.req_max = r as u8;
+                h.req_des = (r >> 16) as u8;
+                h.epp = (r >> 24) as u8;
+            }
+            _ => {}
+        }
+        let pln = caps & TC_PLN != 0;
+        if caps & TC_DTS != 0 {
+            h.throttle |= trace_throttle_bits(trace_read_clear(IA32_THERM_STATUS, pln), pln, 0);
+        }
+        // The package register is one for all CPUs: only CPU 0 reads (and
+        // clears) it, so its log means "since CPU 0's last row".
+        if cpu == 0 && caps & TC_PTM != 0 {
+            h.throttle |=
+                trace_throttle_bits(trace_read_clear(IA32_PACKAGE_THERM_STATUS, pln), pln, 4);
+        }
+    }
+    h
+}
+
+/// One line on how this boot drives the clock, for `/proc/perf/cpu`.
+pub(crate) fn trace_policy_line() -> Option<alloc::string::String> {
+    if hypervisor_present() {
+        return None;
+    }
+    let mech = match GOV_MECH.load(Ordering::Relaxed) {
+        1 => "Intel HWP",
+        2 => "AMD CPPC",
+        _ => "firmware (no HWP/CPPC)",
+    };
+    let turbo_off_fw = TRACE_CAPS.load(Ordering::Relaxed) & TC_INTEL != 0
+        // SAFETY: IA32_MISC_ENABLE exists on every Intel 64 part.
+        && unsafe { Msr::new(0x1A0).read() } & (1 << 38) != 0;
+    let (throttled, ceil0, base0) = governor_summary().unwrap_or((0, 0, 0));
+    Some(alloc::format!(
+        "{} EPP={} turbo {} thermal-governor {} (cpu0 ceiling {} of {}, {} cpus held) idle {} tsc {} MHz",
+        mech,
+        epp_pref(),
+        if turbo_off_fw {
+            "OFF-in-firmware"
+        } else if cap_at_base_clock() {
+            "off(noturbo)"
+        } else {
+            "on"
+        },
+        if GOVERNOR_ENABLED { "on" } else { "off" },
+        ceil0,
+        base0,
+        throttled,
+        if IDLE_USE_MWAIT.load(Ordering::Relaxed) { "mwait" } else { "hlt" },
+        super::cpu::tsc_hz() / 1_000_000,
+    ))
 }
 
 // ── Thermal-adaptive P-state governor ───────────────────────────────────────
@@ -799,13 +923,26 @@ fn governor_temperature_mc() -> Option<i32> {
     }
 }
 
-/// The thermal governor's ceiling on `cpu`, for the `cpufreq` policy to
-/// hold its maximum under; 255 (none) before the governor knows the CPU.
-pub(super) fn thermal_ceiling(cpu: usize) -> u8 {
-    if cpu < GOV_MAX_CPUS && GOV_VALID[cpu].load(Ordering::Acquire) {
-        GOV_CEILING[cpu].load(Ordering::Relaxed)
-    } else {
-        u8::MAX
+/// Program a new P-state ceiling (max field) on the calling CPU, keeping the
+/// floor at `lowest` and the preference byte — same request layout as
+/// `enable_hwp` / `enable_amd_cppc`, just with an adjusted maximum.
+///
+/// SAFETY: writes IA32_HWP_REQUEST / MSR_AMD_CPPC_REQUEST; valid only when the
+/// matching mechanism is active (gated via `GOV_MECH` by the caller).
+unsafe fn governor_program_ceiling(mech: u8, lowest: u8, max: u8) {
+    match mech {
+        1 => {
+            let epp = if GOV_HAS_EPP.load(Ordering::Relaxed) {
+                epp_pref()
+            } else {
+                0
+            };
+            Msr::new(IA32_HWP_REQUEST).write(cpu_power::hwp_request(lowest, max, epp));
+        }
+        2 => {
+            Msr::new(MSR_AMD_CPPC_REQUEST).write(cpu_power::cppc_request(lowest, max, epp_pref()));
+        }
+        _ => {}
     }
 }
 
@@ -849,11 +986,8 @@ pub(crate) fn thermal_governor_tick() {
             None => return, // inside the band, or already at the end
         };
 
-    // The policy writes the request: its own limits and preference, held
-    // under the new ceiling.
+    unsafe { governor_program_ceiling(mech, lowest, new_ceiling) };
     GOV_CEILING[cpu].store(new_ceiling, Ordering::Relaxed);
-    super::cpufreq::program(cpu);
-    super::cpufreq::sugov_sync(cpu);
 
     let now_throttled = new_ceiling < ceil_max;
     let was_throttled = GOV_THROTTLED[cpu].swap(now_throttled, Ordering::Relaxed);

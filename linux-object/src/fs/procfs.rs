@@ -571,9 +571,13 @@ fn proc_task_stat(proc: &Process, thread: Option<&Arc<Thread>>) -> String {
     // `rss` is the page table's count, as `VmRSS:` is (see `status.rs`):
     // the committed pages of the objects mapped include cache this process
     // never touched.
+    // `vsize` is the size of the mappings, not what is committed in them:
+    // counting the committed pages of every object mapped made each read
+    // of this file cost in proportion to the address space, and a monitor
+    // (`top`, the `sysinfo` crate) reads it once per THREAD.
     let vmar = proc.vmar();
-    let stats = vmar.get_task_stats();
-    let (vsize, rss) = stat_memory_fields(stats.mapped_bytes(), vmar.resident_bytes() as u64);
+    let vsize_bytes = vmar.mapped_bytes_in(0, usize::MAX) as u64;
+    let (vsize, rss) = stat_memory_fields(vsize_bytes, vmar.resident_bytes() as u64);
 
     // Field 39 (processor): the CPU this task last ran on -- the thread's own
     // when one was named, the leader's otherwise.
@@ -2172,6 +2176,10 @@ fn proc_perf_kernel_content() -> String {
     crate::perf::kernel_report()
 }
 
+fn proc_perf_cpu_content() -> String {
+    crate::perf::cpu_trace_report()
+}
+
 fn proc_perf_ktop_content() -> String {
     crate::perf::ktop_report()
 }
@@ -2246,6 +2254,7 @@ impl INode for ProcPerfDirINode {
             "top" => Ok(PROC_PERF_TOP.clone()),
             "kernel" => Ok(PROC_PERF_KERNEL.clone()),
             "ktop" => Ok(PROC_PERF_KTOP.clone()),
+            "cpu" => Ok(PROC_PERF_CPU.clone()),
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -2258,6 +2267,7 @@ impl INode for ProcPerfDirINode {
             4 => Ok("top".into()),
             5 => Ok("kernel".into()),
             6 => Ok("ktop".into()),
+            7 => Ok("cpu".into()),
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -4621,6 +4631,10 @@ lazy_static! {
     static ref PROC_PERF_KTOP: Arc<dyn INode> = Arc::new(ProcSeqINode {
         inode: 113,
         generate: proc_perf_ktop_content,
+    });
+    static ref PROC_PERF_CPU: Arc<dyn INode> = Arc::new(ProcSeqINode {
+        inode: 172,
+        generate: proc_perf_cpu_content,
     });
     static ref PROC_VERSION: Arc<dyn INode> = Arc::new(ProcSeqINode {
         inode: 50,

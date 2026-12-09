@@ -139,29 +139,6 @@ pub(crate) fn idle_work_pending() -> bool {
     f()
 }
 
-/// Told when this CPU's idle poll starts (`true`) and when it ends with
-/// work found (`false`): the poll is part of the idle loop, as Linux's
-/// `cpuidle-haltpoll` polls inside the idle task, so the scheduler's load
-/// tracking counts it as idle. A poll that runs out goes on to the halt,
-/// still idle, and the halt's own way out says when the CPU is busy again.
-/// Registered by the kernel next to the idle callback.
-static IDLE_POLL_HOOK: AtomicUsize = AtomicUsize::new(0);
-
-pub fn set_idle_poll_hook(f: fn(bool)) {
-    IDLE_POLL_HOOK.store(f as usize, Ordering::Release);
-}
-
-#[inline]
-fn idle_poll_edge(polling: bool) {
-    let Some(f) = lock::fn_slot::live_fn(IDLE_POLL_HOOK.load(Ordering::Acquire)) else {
-        return;
-    };
-    // SAFETY: the word came from `set_idle_poll_hook`, which only takes a
-    // `fn(bool)`, and `live_fn` has judged it to be inside the kernel text.
-    let f: fn(bool) = unsafe { core::mem::transmute(f) };
-    f(polling)
-}
-
 pub(crate) fn run_idle_callback() -> bool {
     let f = IDLE_CALLBACK.load(Ordering::Acquire);
     if f != 0 {
@@ -1776,7 +1753,6 @@ pub(crate) fn halt_poll(cpu: usize, ready: impl Fn() -> bool, stop: impl Fn() ->
     // whole window. Put back before returning.
     let _interrupts = crate::InterruptGuard::new(true);
     let bit = 1u64 << cpu;
-    idle_poll_edge(true);
     POLLING_CPUS.fetch_or(bit, Ordering::SeqCst);
     let mut found = ready();
     let mut spins = 0u32;
@@ -1819,9 +1795,6 @@ pub(crate) fn halt_poll(cpu: usize, ready: impl Fn() -> bool, stop: impl Fn() ->
         }
     }
     POLLING_CPUS.fetch_and(!bit, Ordering::SeqCst);
-    if found {
-        idle_poll_edge(false);
-    }
     if found {
         HALT_POLL_HITS.fetch_add(1, Ordering::Relaxed);
     } else {
@@ -2624,6 +2597,15 @@ pub fn runnable_task_count() -> usize {
         }
     }
     total
+}
+
+/// Run-queue length of one CPU: the [`runnable_task_count`] figure for
+/// `cpu` alone, or `None` when its runtime is not built or its collection is
+/// locked right now (never spun on: called from that CPU's timer tick).
+pub fn cpu_runnable(cpu: usize) -> Option<usize> {
+    GLOBAL_RUNTIME
+        .try_lock_cpu(cpu)
+        .and_then(|rt| rt.placement_load())
 }
 
 /// Per-CPU scratch for the steal scan's victim list — deliberately NOT on the

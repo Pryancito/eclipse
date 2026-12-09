@@ -243,9 +243,6 @@ pub fn wait_for_exit(proc: Option<Arc<Process>>) -> ! {
     // `executor::set_idle_work_hook`): a deferred job waiting is work for the
     // callback above, so the poll stops and lets it run.
     executor::set_idle_work_hook(|| kernel_hal::deferred_job::pending_deferred_jobs() > 0);
-    // The idle poll is idle time for the scheduler's load tracking (PELT),
-    // as Linux's `cpuidle-haltpoll` polls inside the idle task.
-    executor::set_idle_poll_hook(kernel_hal::pelt::cpu_set_idle);
     info!("executor run!");
     // Build this CPU's lazily-constructed runtime (multi-MiB executor stack,
     // guard-page unmaps with their TLB shootdowns) BEFORE announcing IPI

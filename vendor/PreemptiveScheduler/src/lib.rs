@@ -79,7 +79,7 @@ pub use executor::{masked_polls_opened, sched_stats};
 pub use runtime::{
     abandon_current_executor, abandon_current_task, abandon_executor_chain,
     abandon_executor_for_sp, affinity_changed, attribute_fault_stack_ptrs, begin_voluntary_yield,
-    check_current_executor_canary, check_current_executor_stack_proximity,
+    check_current_executor_canary, check_current_executor_stack_proximity, cpu_runnable,
     current_cpu_halt_polling, current_executor_abandonable, current_stack_top_looks_null,
     current_task_abandonable, end_voluntary_yield, fault_sp_abandonable, halt_poll_fit_stats,
     halt_poll_stats, handle_timeout, handoff_enabled, handoff_stats, heap_smash_suspected,
@@ -88,14 +88,14 @@ pub use runtime::{
     quota_passed_urgent, resched_ipis_sent, run_until_idle, runnable_task_count,
     sched_rescue_kick_stats, sched_steal_stats, sched_tasks_moved, sched_weak_stats, sched_yield,
     sched_yield_until_kicked, set_halt_poll_fit, set_halt_poll_ns, set_handoff, set_idle_callback,
-    set_idle_poll_hook, set_idle_work_hook, set_now_ns_hook, set_resched_ipi_sender,
-    set_smt_siblings, set_wake_latency, set_wakeup_preempt, set_weak_halt, spawn,
-    spawn_with_affinity, stack_high_water, take_need_resched, wake_entry_stats,
-    wake_latency_enabled, wake_latency_stats, wakeup_preempt_enabled, wakeup_preempt_stats,
-    warm_runtimes, weak_halt_stats, FaultStackAttr, StackAttrHit, StackPtrRegion,
-    WAKE_ENTRY_AFTER_POLL, WAKE_ENTRY_HALT_KICKED, WAKE_ENTRY_HALT_POLLED, WAKE_ENTRY_HALT_TIMER,
-    WAKE_ENTRY_REASONS, WAKE_ENTRY_RESUMED, WAKE_ENTRY_SKIPPED_HALT, WAKE_ENTRY_UNKNOWN,
-    WAKE_LATENCY_BUCKETS, WAKE_SAMPLE_PERIOD,
+    set_idle_work_hook, set_now_ns_hook, set_resched_ipi_sender, set_smt_siblings,
+    set_wake_latency, set_wakeup_preempt, set_weak_halt, spawn, spawn_with_affinity,
+    stack_high_water, take_need_resched, wake_entry_stats, wake_latency_enabled,
+    wake_latency_stats, wakeup_preempt_enabled, wakeup_preempt_stats, warm_runtimes,
+    weak_halt_stats, FaultStackAttr, StackAttrHit, StackPtrRegion, WAKE_ENTRY_AFTER_POLL,
+    WAKE_ENTRY_HALT_KICKED, WAKE_ENTRY_HALT_POLLED, WAKE_ENTRY_HALT_TIMER, WAKE_ENTRY_REASONS,
+    WAKE_ENTRY_RESUMED, WAKE_ENTRY_SKIPPED_HALT, WAKE_ENTRY_UNKNOWN, WAKE_LATENCY_BUCKETS,
+    WAKE_SAMPLE_PERIOD,
 };
 pub use sync_wake::{set_sync_wake, sync_wake_enabled, sync_wake_stats};
 

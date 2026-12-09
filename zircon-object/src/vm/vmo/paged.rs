@@ -2572,10 +2572,23 @@ impl VMObjectPagedInner {
         let pages = self.size / PAGE_SIZE;
         let start_idx = start_idx.min(pages);
         let end_idx = end_idx.min(pages);
-        let mut count = 0;
-        for i in start_idx..end_idx {
+        if start_idx >= end_idx {
+            return 0;
+        }
+        // This object's own pages: a range of the tree, not a lookup per
+        // page of the window. The window of a mapping is mostly holes -- a
+        // browser reserves gigabytes it never touches -- and the lookup per
+        // page made a read of `/proc/<pid>/statm` cost tens of milliseconds
+        // per process, a whole second for a system monitor.
+        let mut count = self.frames.range(start_idx..end_idx).count();
+        // Only the part the parent still lends needs a walk, and only for
+        // the pages this object has none of.
+        let lent_end = end_idx.min(self.parent_limit.div_ceil(PAGE_SIZE));
+        if self.parent.is_none() || start_idx >= lent_end {
+            return count;
+        }
+        for i in start_idx..lent_end {
             if self.frames.contains_key(&i) {
-                count += 1;
                 continue;
             }
             if self.parent_limit <= i * PAGE_SIZE {
@@ -3411,5 +3424,7 @@ mod tests;
 #[cfg(test)]
 mod pin_tests;
 
+#[cfg(test)]
+mod committed_count_tests;
 #[cfg(test)]
 mod range_bound_tests;

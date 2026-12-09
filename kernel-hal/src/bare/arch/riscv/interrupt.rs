@@ -31,11 +31,7 @@ hal_fn_impl! {
                 unsafe { sstatus::clear_sie() };
             }
             crate::kstats::set_cpu_idle(false);
-            let idle_ns = crate::hal_fn::timer::timer_now()
-                .checked_sub(idle_start)
-                .unwrap_or_default()
-                .as_nanos() as u64;
-            crate::kstats::note_idle(idle_ns);
+            crate::kstats::note_idle_span(idle_start, crate::hal_fn::timer::timer_now());
         }
 
         fn handle_irq(cause: usize) {
