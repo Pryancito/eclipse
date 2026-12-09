@@ -687,6 +687,9 @@ pub struct Thread {
     /// The logical CPU this thread last ran on; [`NEVER_SCHEDULED`] until it
     /// runs once.
     last_cpu: AtomicU32,
+    /// The scheduler's PELT signal of this thread (`se.avg`), updated around
+    /// each poll; see `kernel_hal::pelt`.
+    load: kernel_hal::pelt::ThreadLoad,
 }
 
 impl_kobject!(Thread
@@ -854,6 +857,7 @@ impl Thread {
             switches: ContextSwitches::default(),
             minor_faults: MinorFaults::default(),
             last_cpu: AtomicU32::new(NEVER_SCHEDULED),
+            load: kernel_hal::pelt::ThreadLoad::new(),
         });
         thread.record_ext_birth();
         proc.add_thread(thread.clone())?;
@@ -1622,6 +1626,12 @@ impl Thread {
         self.minor_faults.note();
     }
 
+    /// This thread's PELT signal (`se.avg.util_avg`, `runnable_avg`,
+    /// `util_est`), as of its last turn on a CPU.
+    pub fn sched_load(&self) -> kernel_hal::pelt::TaskPelt {
+        self.load.snapshot()
+    }
+
     /// Set the logical CPU core this thread last ran on.
     pub(crate) fn set_last_cpu(&self, cpu: u32) {
         self.last_cpu.store(cpu, Ordering::Relaxed);
@@ -2379,6 +2389,11 @@ impl Future for ThreadSwitchFuture {
         // handling, up to the point the future actually yields — which is
         // `/proc/[pid]/stat`'s `stime`.
         let poll_start = kernel_hal::timer::timer_now();
+        // PELT: the thread is on this CPU's run queue from here, and its
+        // signal decays by the time since its last turn.
+        self.thread
+            .load
+            .run_begin(cpu, poll_start.as_nanos() as u64);
         let user_before = self.thread.get_time();
         let away_before = self.thread.away_ns.load(Ordering::Relaxed);
         // A yield another task's poll left on this CPU is not this one's.
@@ -2415,10 +2430,24 @@ impl Future for ThreadSwitchFuture {
         self.thread.sched_note_poll_end(poll_end.as_nanos() as u64);
         // A quota turn ends with the poll that had it, whoever traps next.
         kernel_hal::thread::quota_turn_forget();
+        let still_runnable = ret.is_pending() && kernel_hal::thread::take_yielded();
         if ret.is_pending() {
-            self.thread
-                .note_context_switch(kernel_hal::thread::take_yielded());
+            self.thread.note_context_switch(still_runnable);
         }
+        // PELT: the turn's CPU time into the signal; off the run queue if it
+        // went to sleep or is gone.
+        self.thread.load.run_end(
+            cpu,
+            poll_ns,
+            poll_end.as_nanos() as u64,
+            if ret.is_ready() {
+                kernel_hal::pelt::PollEnd::Exit
+            } else if still_runnable {
+                kernel_hal::pelt::PollEnd::Preempted
+            } else {
+                kernel_hal::pelt::PollEnd::Sleep
+            },
+        );
         let user_ns = self.thread.get_time().saturating_sub(user_before);
         let sys_ns = poll_ns.saturating_sub(user_ns);
         if sys_ns > 0 {
