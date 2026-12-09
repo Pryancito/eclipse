@@ -182,3 +182,20 @@ fn the_boot_cpu_stays_online() {
     assert_eq!(online.write_at(0, b"1\n"), Ok(2));
     assert_eq!(contents(&online), b"1\n");
 }
+
+/// With no frequency driver (the hosted build, a VM, a part without
+/// HWP/CPPC) `cpufreq/` is there and empty and no CPU has a `cpufreq`
+/// link, as on Linux; there is no `policy0` to find.
+#[test]
+fn without_a_frequency_driver_cpufreq_is_empty() {
+    let _bus = test_bus::with(test_bus::a_real_machine());
+    let dir = at("devices/system/cpu/cpufreq");
+    assert_eq!(dir.metadata().unwrap().type_, FileType::Dir);
+    assert_eq!(dir.get_entry(2), Err(FsError::EntryNotFound), "no policy");
+    assert!(SYS_ROOT
+        .lookup_follow("devices/system/cpu/cpufreq/policy0", 4)
+        .is_err());
+    assert!(SYS_ROOT
+        .lookup_follow("devices/system/cpu/cpu0/cpufreq", 4)
+        .is_err());
+}

@@ -44,7 +44,11 @@ pub(super) fn proc_cpuinfo_content() -> String {
                 i,
                 vendor,
                 brand,
-                kernel_hal::cpu::cpu_frequency() as f64,
+                // `show_cpuinfo`: `arch_freq_get_on_cpu` (APERF/MPERF), else
+                // the TSC clock (`cpu_khz`) where it cannot be measured.
+                kernel_hal::cpu::cpufreq_cur_khz(i)
+                    .map(|k| k as f64 / 1000.0)
+                    .unwrap_or(kernel_hal::cpu::cpu_frequency() as f64),
                 cpu_count,
                 i,
                 cpu_count,

@@ -396,6 +396,25 @@ hal_fn_impl! {
             super::power::governor_summary()
         }
 
+        fn cpufreq_policy(cpu: usize) -> Option<crate::common::cpufreq::Policy> {
+            super::cpufreq::policy(cpu)
+        }
+
+        fn cpufreq_driver() -> Option<&'static str> {
+            super::cpufreq::driver_name()
+        }
+
+        fn cpufreq_update(
+            cpu: usize,
+            setting: crate::common::cpufreq::Setting,
+        ) -> Result<(), crate::common::cpufreq::SetError> {
+            super::cpufreq::update(cpu, setting)
+        }
+
+        fn cpufreq_cur_khz(cpu: usize) -> Option<u32> {
+            super::cpufreq::cur_khz(cpu)
+        }
+
         fn getcpu_usable() -> bool {
             getcpu_fastpath_ok()
         }

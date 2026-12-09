@@ -62,6 +62,23 @@ hal_fn_def! {
         /// P-state control is active (non-HWP/CPPC parts, or under a hypervisor).
         pub fn pstate_governor_summary() -> Option<(u32, u8, u8)> { None }
 
+        /// The `cpufreq` policy `cpu` runs under, or `None` where no driver
+        /// handles it (a VM, a part without HWP/CPPC, the other
+        /// architectures for now): then Linux has no `cpufreq` directory.
+        pub fn cpufreq_policy(cpu: usize) -> Option<common::cpufreq::Policy> { None }
+
+        /// `scaling_driver` of every policy.
+        pub fn cpufreq_driver() -> Option<&'static str> { None }
+
+        /// One write to `cpu`'s policy, as the matching sysfs file does it.
+        pub fn cpufreq_update(cpu: usize, setting: common::cpufreq::Setting) -> Result<(), common::cpufreq::SetError> {
+            Err(common::cpufreq::SetError::NotSupported)
+        }
+
+        /// The frequency `cpu` ran at over its last timer tick, in kHz
+        /// (APERF/MPERF), or `None` where it cannot be measured.
+        pub fn cpufreq_cur_khz(cpu: usize) -> Option<u32> { None }
+
         /// Whether userspace may answer `getcpu` without a trap: the CPU has
         /// the instruction that reports it (`RDTSCP` on x86_64) and the kernel
         /// has written every CPU's own id where that instruction reads it.
