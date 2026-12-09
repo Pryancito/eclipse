@@ -5,7 +5,6 @@ pub(crate) mod early_fb_console;
 // `bare::timer::timer_tick` reaches `power::thermal_governor_tick` from outside
 // this arch module, so the governor needs crate-wide visibility.
 pub(crate) mod cpufreq;
-pub(crate) mod freq_invariance;
 pub(crate) mod power;
 // `vm.rs` consults `pat::pat_wc_ready` when emitting WriteCombining PTEs.
 pub(crate) mod pat;

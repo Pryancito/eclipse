@@ -743,15 +743,11 @@ pub fn note_idle(ns: u64) {
 static CPU_IN_IDLE: [AtomicBool; MAX_CORE_NUM] = [const { AtomicBool::new(false) }; MAX_CORE_NUM];
 
 /// Mark the calling CPU as entering (`true`) or leaving (`false`) idle halt.
-///
-/// Also the scheduler's idle edge for PELT (`crate::pelt::cpu_set_idle`):
-/// every idle state, however deep, goes through here on the way in and out.
 pub fn set_cpu_idle(in_idle: bool) {
     let cpu = crate::cpu::cpu_id() as usize;
     if cpu < MAX_CORE_NUM {
         CPU_IN_IDLE[cpu].store(in_idle, Relaxed);
     }
-    crate::pelt::cpu_set_idle(in_idle);
 }
 
 /// Number of logical CPUs currently parked in idle halt (best-effort snapshot).

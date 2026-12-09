@@ -1572,33 +1572,6 @@ pub fn kernel_report() -> String {
             &crate::process::syscall_redirect::phases::snapshot()
         )
     );
-    // The scheduler's load (PELT) per CPU, in Linux's 0..=1024 scale, and
-    // what schedutil last asked for where it runs.
-    let _ = writeln!(
-        out,
-        "scheduler load (PELT, 1024 = one CPU at its top clock; frequency-invariant: {}):",
-        if kernel_hal::pelt::freq_invariant() {
-            "yes"
-        } else {
-            "no"
-        }
-    );
-    for cpu in 0..online_cpus as usize {
-        let l = kernel_hal::pelt::cpu_load(cpu);
-        let _ = write!(
-            out,
-            "  cpu{}: util_avg {} runnable_avg {} util_est {} nr_running {} freq_scale {}",
-            cpu, l.util_avg, l.runnable_avg, l.util_est, l.nr_running, l.freq_scale
-        );
-        let _ = match kernel_hal::schedutil::snapshot(cpu) {
-            Some(g) => writeln!(
-                out,
-                "; schedutil util {} iowait_boost {} next_freq {} kHz",
-                g.util, g.iowait_boost, g.next_freq
-            ),
-            None => writeln!(out),
-        };
-    }
     // The kernel's boot timeline, last: it does not change after boot, so it is
     // reference material at the bottom of a live report rather than something
     // to read first. It is also printed to the console at the end of the boot,

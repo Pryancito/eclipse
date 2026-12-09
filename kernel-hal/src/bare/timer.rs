@@ -924,11 +924,6 @@ hal_fn_impl! {
             // and any policy write waiting for this CPU's request MSR.
             #[cfg(target_arch = "x86_64")]
             super::arch::cpufreq::tick();
-            // PELT and schedutil (`task_tick_fair` -> `cpufreq_update_util`),
-            // after the frequency of this tick is known.
-            #[cfg(target_arch = "x86_64")]
-            super::arch::freq_invariance::tick();
-            crate::pelt::tick();
 
             // Re-establish this CPU's 4 ms scheduler-tick bound and re-arm for
             // the earliest pending deadline inside it. Done before the fast
