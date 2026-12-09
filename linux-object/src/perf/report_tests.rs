@@ -174,14 +174,14 @@ fn the_clock_block_names_each_cpu_and_what_holds_it() {
         at_ns: 9_500_000_000,
     };
     let out = fmt_freq_block(
-        Some("Intel HWP perf 8..=49 EPP=0 turbo on thermal governor off".into()),
+        Some("Intel HWP perf 8..=49 EPP=0 turbo on".into()),
         &[Some(fast), None, Some(slow)],
         10_000_000_000,
     );
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(
         lines[0],
-        "cpu clock:    Intel HWP perf 8..=49 EPP=0 turbo on thermal governor off"
+        "cpu clock:    Intel HWP perf 8..=49 EPP=0 turbo on"
     );
     assert!(lines[1].contains("cpu0") && lines[1].contains(" 4700 MHz running"));
     assert!(lines[1].contains("awake  12.3 %"));

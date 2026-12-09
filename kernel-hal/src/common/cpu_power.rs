@@ -304,20 +304,6 @@ pub fn busy_permille(d_mperf: u64, d_tsc: u64) -> u16 {
     ((d_mperf as u128 * 1000) / d_tsc as u128).min(1000) as u16
 }
 
-/// Whether the boot asked for the kernel's own thermal governor
-/// (`THERMGOV=1`).
-///
-/// Off unless asked, the way Linux runs: `intel_pstate` and `amd_pstate`
-/// never lower a ceiling for heat; the CPU's own thermal circuit throttles at
-/// its throttle point. The governor here began walking at TjMax - 12 and only
-/// walked back up below TjMax - 22, so a desktop part that touched 88 degrees
-/// once and then sat at 80-85 under load -- ordinary for one with a modest
-/// cooler -- stayed at its slowest clock, a few hundred MHz, for as long as
-/// it stayed warm.
-pub fn thermal_governor_wanted(cmdline: &str) -> bool {
-    crate::cmdline::flag(cmdline, "THERMGOV")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -760,15 +746,5 @@ mod tests {
             throttle_bits(0x8840_0401),
             THROTTLE_THERMAL | THROTTLE_POWER
         );
-    }
-
-    #[test]
-    fn the_thermal_governor_is_off_unless_asked() {
-        assert!(!thermal_governor_wanted(""));
-        assert!(!thermal_governor_wanted("LOG=warn:EPP=128"));
-        assert!(!thermal_governor_wanted("THERMGOV=0"));
-        assert!(thermal_governor_wanted("THERMGOV=1"));
-        assert!(thermal_governor_wanted("LOG=warn:THERMGOV"));
-        assert!(!thermal_governor_wanted("ROOT=THERMGOV=1"));
     }
 }

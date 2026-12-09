@@ -401,7 +401,6 @@ pub(super) fn init() {
 
     // Latched here, with interrupts yet to matter, for the governor to read.
     let epp = epp_pref();
-    let governor = governor_enabled();
 
     let intel = is_intel();
     let amd = !intel && is_amd();
@@ -493,13 +492,7 @@ pub(super) fn init() {
             ),
         }
         info!(
-            "power: thermal governor {}; turbo {} by firmware (MSR_MISC_ENABLE[38]); \
-             clock modulation {}",
-            if governor {
-                "on (THERMGOV=1)"
-            } else {
-                "off, the CPU throttles itself at TjMax (THERMGOV=1 turns it on)"
-            },
+            "power: turbo {} by firmware (MSR_MISC_ENABLE[38]); clock modulation {}",
             if TURBO_OFF_BY_FIRMWARE.load(Ordering::Relaxed) {
                 "DISABLED"
             } else {
@@ -806,7 +799,7 @@ pub(crate) fn power_policy_line() -> Option<alloc::string::String> {
         alloc::string::String::new()
     };
     Some(alloc::format!(
-        "{}{} EPP={} turbo {}{} thermal governor {}",
+        "{}{} EPP={} turbo {}{}",
         mech,
         bounds,
         epp_pref(),
@@ -822,7 +815,6 @@ pub(crate) fn power_policy_line() -> Option<alloc::string::String> {
         } else {
             ""
         },
-        if governor_enabled() { "on" } else { "off" },
     ))
 }
 
@@ -839,13 +831,8 @@ pub(crate) fn power_policy_line() -> Option<alloc::string::String> {
 // per-CPU request MSR when the chosen ceiling actually changes; the steady-state
 // cost is one cheap temperature read per second per core.
 
-/// Whether this boot runs the governor at all: only with `THERMGOV=1`
-/// (see [`cpu_power::thermal_governor_wanted`] for why it is off by default).
-/// Parsed once by `init`, before any timer tick can ask.
-fn governor_enabled() -> bool {
-    static ON: spin::Once<bool> = spin::Once::new();
-    *ON.call_once(|| cpu_power::thermal_governor_wanted(&super::cmdline()))
-}
+/// Master switch. With it off, the static init-time P-state policy stands.
+const GOVERNOR_ENABLED: bool = true;
 /// Minimum spacing between governor evaluations on a given logical CPU.
 const GOV_INTERVAL_NS: u64 = 1_000_000_000; // 1 s
 /// Logical CPUs the per-core governor tracks. Cores past this keep their
@@ -954,7 +941,7 @@ unsafe fn governor_program_ceiling(mech: u8, lowest: u8, max: u8) {
 /// to `GOV_INTERVAL_NS`, so it is safe to call from every timer tick. No-ops
 /// under a hypervisor or where no OS P-state control was enabled.
 pub(crate) fn thermal_governor_tick() {
-    if !governor_enabled() {
+    if !GOVERNOR_ENABLED {
         return;
     }
     let mech = GOV_MECH.load(Ordering::Acquire);
@@ -1015,10 +1002,7 @@ pub(crate) fn thermal_governor_tick() {
 /// Adaptive-governor summary for `/proc/perf`: `(throttled core count, cpu0's
 /// current ceiling, cpu0's base ceiling)`, or `None` when the governor is inert.
 pub(crate) fn governor_summary() -> Option<(u32, u8, u8)> {
-    if !governor_enabled()
-        || GOV_MECH.load(Ordering::Acquire) == 0
-        || !GOV_VALID[0].load(Ordering::Acquire)
-    {
+    if GOV_MECH.load(Ordering::Acquire) == 0 || !GOV_VALID[0].load(Ordering::Acquire) {
         return None;
     }
     let throttled = (0..GOV_MAX_CPUS)
