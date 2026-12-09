@@ -415,6 +415,24 @@ hal_fn_impl! {
             super::cpufreq::cur_khz(cpu)
         }
 
+        fn cpufreq_global() -> Option<crate::common::cpufreq::Global> {
+            super::cpufreq::global()
+        }
+
+        fn cpufreq_update_global(
+            setting: crate::common::cpufreq::GlobalSetting,
+        ) -> Result<(), crate::common::cpufreq::SetError> {
+            super::cpufreq::update_global(setting)
+        }
+
+        fn cpufreq_table_cur_khz(cpu: usize) -> Option<u32> {
+            super::cpufreq::table_cur_khz(cpu)
+        }
+
+        fn cpufreq_update_util(iowait: bool) {
+            super::cpufreq::update_util(iowait)
+        }
+
         fn getcpu_usable() -> bool {
             getcpu_fastpath_ok()
         }
