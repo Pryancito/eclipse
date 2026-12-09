@@ -107,12 +107,14 @@ pub(super) fn proc_task_status(proc: &Process, thread: Option<&Arc<Thread>>) -> 
         // has mapped -- the fields `ps`/`top`/OOM-watchers read. Then the
         // sizes by kind, in `task_mem`'s order; with no swap, `VmSwap:` is 0.
         let vmar = proc.vmar();
-        let stats = vmar.get_task_stats();
-        let vm_size_kb = stats.mapped_bytes() / 1024;
+        // The size of the mappings, without the committed-page walk of
+        // `get_task_stats`, which nothing here needs.
+        let mapped = vmar.mapped_bytes_in(0, usize::MAX) as u64;
+        let vm_size_kb = mapped / 1024;
         // VmPeak = hiwater of VmSize. The max() is a belt against the running
         // peak ever reading below the live size (it never should): VmPeak is
         // never less than VmSize in Linux.
-        let vm_peak_kb = vmar.peak_mapped_bytes().max(stats.mapped_bytes()) / 1024;
+        let vm_peak_kb = vmar.peak_mapped_bytes().max(mapped) / 1024;
         // VmRSS is Linux's `get_mm_rss(mm)`: the file, anon and shmem page
         // counters, which move only as page-table entries are installed and
         // removed. The page table here counts the same way. It used to be a
