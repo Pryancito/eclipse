@@ -6,9 +6,9 @@ pub mod ctty;
 pub(crate) mod dcache;
 pub mod devfs;
 mod dmabuf;
+mod eclipsefs_cache;
 mod eclipsefs_ioctl;
 mod eclipsefs_mount;
-mod eclipsefs_writeback;
 pub(crate) mod epoll;
 /// System-wide `epoll_wait(2)` usage counters, for `/proc/perf/kernel`.
 pub use epoll::stats as epoll_stats;
@@ -2653,7 +2653,10 @@ pub fn register_shrinkers() -> bool {
     // the reclaim worker may.
     let direct = kernel_hal::shrinker::register(&elf_vmo_shrinker::SHRINKER);
     let deferred = kernel_hal::shrinker::register_deferred(&file::page_cache_reclaim::RECLAIMER);
-    direct && deferred
+    // EclipseFS's kept blocks are on its disk: giving one back is dropping
+    // it, so direct reclaim may ask.
+    let eclipsefs = kernel_hal::shrinker::register(&eclipsefs_cache::SHRINKER);
+    direct && deferred && eclipsefs
 }
 
 /// extension for INode

@@ -67,6 +67,12 @@ impl<T> YieldingMutex<T> {
     pub fn lock(&self) -> MutexGuard<'_, T> {
         take(|| self.0.try_lock())
     }
+
+    /// The lock if nobody holds it, without waiting: for reclaim, which
+    /// must not wait for anything.
+    pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
+        self.0.try_lock()
+    }
 }
 
 /// The exclusive side of `rw`, giving the CPU away while it waits.

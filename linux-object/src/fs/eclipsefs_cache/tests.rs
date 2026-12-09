@@ -1,4 +1,4 @@
-//! The write-back buffer against a disk that records every command.
+//! The buffer cache against a disk that records every command.
 
 use super::*;
 use alloc::vec;
@@ -8,6 +8,7 @@ use lock::Mutex;
 struct Disk {
     bytes: Mutex<Vec<u8>>,
     writes: Mutex<Vec<(u64, usize)>>,
+    reads: Mutex<usize>,
     syncs: Mutex<usize>,
     fail_writes: Mutex<bool>,
 }
@@ -17,6 +18,7 @@ impl Disk {
         Arc::new(Self {
             bytes: Mutex::new(vec![0u8; size]),
             writes: Mutex::new(Vec::new()),
+            reads: Mutex::new(0),
             syncs: Mutex::new(0),
             fail_writes: Mutex::new(false),
         })
@@ -29,6 +31,7 @@ impl Disk {
 
 impl BlockDevice for Disk {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        *self.reads.lock() += 1;
         let d = self.bytes.lock();
         let o = offset as usize;
         let src = d.get(o..o + buf.len()).ok_or(eclipsefs::Error::Io)?;
@@ -59,9 +62,9 @@ impl BlockDevice for Disk {
     }
 }
 
-fn pair(size: usize) -> (Arc<Disk>, WriteBack) {
+fn pair(size: usize) -> (Arc<Disk>, BufferCache) {
     let disk = Disk::new(size);
-    let wb = WriteBack::new(disk.clone() as Arc<dyn BlockDevice>);
+    let wb = BufferCache::new(disk.clone() as Arc<dyn BlockDevice>);
     (disk, wb)
 }
 
@@ -251,7 +254,7 @@ fn mounted(size: usize) -> (Arc<Disk>, eclipsefs::EclipseFS) {
     };
     eclipsefs::mkfs::format(&*disk, &opts).unwrap();
     disk.writes.lock().clear();
-    let wb: Arc<dyn BlockDevice> = Arc::new(WriteBack::new(disk.clone() as Arc<dyn BlockDevice>));
+    let wb: Arc<dyn BlockDevice> = Arc::new(BufferCache::new(disk.clone() as Arc<dyn BlockDevice>));
     let mut fs = eclipsefs::EclipseFS::mount(wb, false).unwrap();
     fs.set_clock(|| (1_700_000_000, 0));
     fs.set_commit_interval(Some(5));
@@ -318,4 +321,112 @@ fn fsync_puts_the_file_on_the_disk_before_it_returns() {
     let mut back = vec![0u8; 10_000];
     assert_eq!(after.read(ino, 0, &mut back).unwrap(), 10_000);
     assert_eq!(back, vec![8u8; 10_000]);
+}
+
+#[test]
+fn a_block_read_twice_comes_from_memory_the_second_time() {
+    let (disk, wb) = pair(1 << 20);
+    disk.bytes.lock()[4096..3 * 4096].fill(4);
+    let mut back = vec![0u8; 2 * 4096];
+    wb.read_at(4096, &mut back).unwrap();
+    assert_eq!(*disk.reads.lock(), 1);
+    assert_eq!(wb.kept_bytes(), 2 * 4096);
+    // Unaligned, inside the kept blocks.
+    let mut part = [0u8; 100];
+    wb.read_at(4096 + 4000, &mut part).unwrap();
+    assert_eq!(part, [4u8; 100]);
+    wb.read_at(4096, &mut back).unwrap();
+    assert_eq!(*disk.reads.lock(), 1, "no second trip to the disk");
+    assert_eq!(back, vec![4u8; 2 * 4096]);
+}
+
+#[test]
+fn only_whole_blocks_of_a_read_are_kept() {
+    let (disk, wb) = pair(1 << 20);
+    let mut back = vec![0u8; 4096];
+    wb.read_at(100, &mut back).unwrap();
+    assert_eq!(wb.kept_bytes(), 0, "neither block is whole in the read");
+    wb.read_at(100, &mut back).unwrap();
+    assert_eq!(*disk.reads.lock(), 2);
+}
+
+#[test]
+fn a_write_replaces_the_kept_copy() {
+    let (disk, wb) = pair(1 << 20);
+    let mut back = vec![0u8; 4096];
+    wb.read_at(0, &mut back).unwrap();
+    wb.write_at(10, &[9u8; 20]).unwrap();
+    assert_eq!(wb.kept_bytes(), 0, "the kept copy became the buffered one");
+    assert_eq!(*disk.reads.lock(), 1, "the partial write needed no read");
+    wb.read_at(0, &mut back).unwrap();
+    let mut want = vec![0u8; 4096];
+    want[10..30].fill(9);
+    assert_eq!(back, want);
+    wb.sync().unwrap();
+    assert_eq!(wb.kept_bytes(), 4096, "on the disk now, and kept");
+    wb.read_at(0, &mut back).unwrap();
+    assert_eq!(back, want);
+    assert_eq!(*disk.reads.lock(), 1);
+}
+
+#[test]
+fn a_long_write_drops_what_it_covers() {
+    let (disk, wb) = pair(4 << 20);
+    let mut back = vec![0u8; RUN_MAX];
+    wb.read_at(0, &mut back).unwrap();
+    assert_eq!(wb.kept_bytes(), RUN_MAX);
+    wb.write_at(0, &vec![7u8; RUN_MAX]).unwrap();
+    assert_eq!(wb.kept_bytes(), 0);
+    wb.read_at(0, &mut back).unwrap();
+    assert_eq!(back, vec![7u8; RUN_MAX]);
+    assert_eq!(*disk.reads.lock(), 2);
+}
+
+#[test]
+fn one_long_read_does_not_push_out_what_is_read_again_and_again() {
+    let size = CLEAN_LIMIT + (8 << 20);
+    let (disk, wb) = pair(size + (1 << 20));
+    let mut hot = vec![0u8; 1 << 20];
+    // Read twice: protected.
+    wb.read_at(0, &mut hot).unwrap();
+    wb.read_at(0, &mut hot).unwrap();
+    // A read of more than the whole cache, once.
+    let mut chunk = vec![0u8; 1 << 20];
+    let mut at = 1 << 20;
+    while at + (1 << 20) <= size {
+        wb.read_at(at as u64, &mut chunk).unwrap();
+        at += 1 << 20;
+    }
+    assert!(wb.kept_bytes() <= CLEAN_LIMIT, "bounded");
+    let before = *disk.reads.lock();
+    wb.read_at(0, &mut hot).unwrap();
+    assert_eq!(*disk.reads.lock(), before, "the hot megabyte is still kept");
+}
+
+#[test]
+fn the_shrinker_gives_kept_blocks_back() {
+    let (_disk, wb) = pair(4 << 20);
+    let mut back = vec![0u8; 2 << 20];
+    wb.read_at(0, &mut back).unwrap();
+    assert!((SHRINKER.count)() >= 2 << 20);
+    // One cache at a time: the other tests' caches are in the same
+    // registry.
+    assert_eq!(shrink_one(&wb.state, 4096), 4096, "as much as asked");
+    assert_eq!(wb.kept_bytes(), (2 << 20) - 4096);
+    assert_eq!(shrink_one(&wb.state, usize::MAX), (2 << 20) - 4096);
+    assert_eq!(wb.kept_bytes(), 0);
+    // Still reads right, from the disk.
+    wb.read_at(0, &mut back).unwrap();
+    assert_eq!(back, vec![0u8; 2 << 20]);
+}
+
+#[test]
+fn a_busy_cache_is_passed_over_by_the_shrinker() {
+    let (_disk, wb) = pair(1 << 20);
+    let mut back = vec![0u8; 4096];
+    wb.read_at(0, &mut back).unwrap();
+    let held = wb.state.lock();
+    assert_eq!(shrink_one(&wb.state, usize::MAX), 0);
+    drop(held);
+    assert_eq!(wb.kept_bytes(), 4096);
 }
