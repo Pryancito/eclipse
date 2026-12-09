@@ -189,7 +189,10 @@ impl BlockDevice for WriteBack {
         if last >= self.whole_blocks {
             return self.write_through(&mut dirty, offset, buf);
         }
-        if buf.len() >= RUN_MAX && offset % BLOCK as u64 == 0 && buf.len() % BLOCK == 0 {
+        if buf.len() >= RUN_MAX
+            && offset.is_multiple_of(BLOCK as u64)
+            && buf.len().is_multiple_of(BLOCK)
+        {
             // A run this long is already one large command: copying it
             // into blocks first only costs time. What is buffered inside it
             // is replaced whole, so it is dropped rather than written.
