@@ -601,6 +601,20 @@ impl Busy {
     }
 }
 
+/// Render `/proc/perf/cpu`: how each CPU really ran, since boot and one row
+/// a second for the last twenty minutes (see `kernel_hal::cpu_trace`).
+/// Measurement only.
+pub fn cpu_trace_report() -> String {
+    let cpus = kernel_hal::cpu::cpu_count() as usize;
+    let snap = kernel_hal::cpu_trace::snapshot(cpus);
+    let uptime_ns = kernel_hal::timer::timer_now().as_nanos() as u64;
+    kernel_hal::cpu_trace::render(
+        &snap,
+        kernel_hal::cpu::cpu_trace_policy().as_deref(),
+        uptime_ns,
+    )
+}
+
 /// Render `/proc/perf/kernel`: idle vs busy, timer ticks and per-vector IRQs.
 pub fn kernel_report() -> String {
     let ks = kernel_hal::kstats::snapshot();

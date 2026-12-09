@@ -156,6 +156,8 @@ hal_fn_impl! {
             // installing instead of being refused.
             PRIMARY_READY.store(true, Ordering::Release);
             super::arch::primary_init();
+            crate::cpu_trace::configure(&super::arch::cmdline());
+            crate::cpu_trace::init_cpu(crate::cpu::cpu_id() as usize);
         }
 
         fn secondary_init() {
@@ -200,6 +202,7 @@ hal_fn_impl! {
             #[cfg(target_arch = "x86_64")]
             super::percpu::register();
             super::arch::secondary_init();
+            crate::cpu_trace::init_cpu(crate::cpu::cpu_id() as usize);
         }
     }
 }

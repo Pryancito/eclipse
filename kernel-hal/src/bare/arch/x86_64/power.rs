@@ -430,6 +430,8 @@ pub(super) fn init() {
     // Record this CPU's P-state bounds so the adaptive thermal governor can
     // walk its ceiling down/up at runtime (see `thermal_governor_tick`).
     governor_init_cpu(pstate, has_hwp_epp);
+    // What `/proc/perf/cpu` reads every second on this CPU (reads only).
+    trace_init_cpu(intel, leaf6.eax, leaf6.ecx);
 
     // --- Idle C-state via MONITOR/MWAIT (cross-vendor) ---
     let has_monitor = (leaf1.ecx & (1 << 3)) != 0;
@@ -548,11 +550,7 @@ pub(super) fn cpu_idle() {
     }
     crate::kstats::set_cpu_idle(false);
 
-    let idle_ns = crate::hal_fn::timer::timer_now()
-        .checked_sub(idle_start)
-        .unwrap_or_default()
-        .as_nanos() as u64;
-    crate::kstats::note_idle(idle_ns);
+    crate::kstats::note_idle_span(idle_start, crate::hal_fn::timer::timer_now());
 }
 
 /// FFI entry used by the scheduler (`PreemptiveScheduler`) to idle the CPU. The
@@ -597,11 +595,236 @@ extern "C" fn hal_cpu_idle() {
         interrupts::disable();
     }
     crate::kstats::set_cpu_idle(false);
-    let ns = crate::hal_fn::timer::timer_now()
-        .checked_sub(start)
-        .unwrap_or_default()
-        .as_nanos() as u64;
-    crate::kstats::note_idle(ns);
+    crate::kstats::note_idle_span(start, crate::hal_fn::timer::timer_now());
+}
+
+// ── `/proc/perf/cpu`: what each core really did (measurement only) ─────────
+//
+// Read by each CPU from its own timer tick once a second (see
+// `crate::cpu_trace`). Nothing here sets a clock or an idle state; the only
+// MSR writes clear the sticky "throttled since" log bits of the thermal
+// status registers after reading them, as Linux's `therm_throt` does, so each
+// row says whether throttling happened in that second.
+
+/// IA32_MPERF / IA32_APERF: fixed-rate and actual clocks, counted in C0 only.
+const IA32_MPERF: u32 = 0xE7;
+const IA32_APERF: u32 = 0xE8;
+/// IA32_PERF_STATUS[15:8]: the ratio the core runs at this instant (Intel).
+const IA32_PERF_STATUS: u32 = 0x198;
+/// IA32_PACKAGE_THERM_STATUS: the package's own copy of IA32_THERM_STATUS.
+const IA32_PACKAGE_THERM_STATUS: u32 = 0x1B1;
+/// THERM_STATUS live bits: thermal (0), PROCHOT# (2), power limit (10).
+const THERM_NOW: u64 = 1 << 0 | 1 << 2;
+const POWER_NOW: u64 = 1 << 10;
+/// Their sticky logs: thermal (1), PROCHOT# (3), power limit (11).
+const THERM_LOG: u64 = 1 << 1 | 1 << 3;
+const POWER_LOG: u64 = 1 << 11;
+
+/// CPUID facts the sampler needs, latched by `trace_init_cpu` (the same on
+/// every CPU of one machine): bit 0 APERF/MPERF, 1 digital thermal sensor,
+/// 2 power-limit notification, 3 package thermal, 4 Intel.
+static TRACE_CAPS: AtomicU8 = AtomicU8::new(0);
+const TC_FREQ: u8 = 1 << 0;
+const TC_DTS: u8 = 1 << 1;
+const TC_PLN: u8 = 1 << 2;
+const TC_PTM: u8 = 1 << 3;
+const TC_INTEL: u8 = 1 << 4;
+
+const TRACE_CPUS: usize = crate::config::MAX_CORE_NUM;
+static TRACE_TSC: [AtomicU64; TRACE_CPUS] = [const { AtomicU64::new(0) }; TRACE_CPUS];
+static TRACE_APERF: [AtomicU64; TRACE_CPUS] = [const { AtomicU64::new(0) }; TRACE_CPUS];
+static TRACE_MPERF: [AtomicU64; TRACE_CPUS] = [const { AtomicU64::new(0) }; TRACE_CPUS];
+
+/// Latch what the sampler may read, and record this CPU's fixed facts (core
+/// type on a hybrid part, HWP/CPPC levels). Bare metal only.
+fn trace_init_cpu(intel: bool, leaf6_eax: u32, leaf6_ecx: u32) {
+    let mut caps = 0;
+    if leaf6_ecx & 1 != 0 {
+        caps |= TC_FREQ;
+    }
+    if intel {
+        caps |= TC_INTEL;
+        if leaf6_eax & (1 << 0) != 0 {
+            caps |= TC_DTS;
+        }
+        if leaf6_eax & (1 << 4) != 0 {
+            caps |= TC_PLN;
+        }
+        if leaf6_eax & (1 << 6) != 0 {
+            caps |= TC_PTM;
+        }
+    }
+    TRACE_CAPS.store(caps, Ordering::Relaxed);
+    let cpu = lock::current_cpu_id() as usize;
+    let core_type = if intel && __cpuid(0).eax >= 0x1A && __cpuid(7).edx & (1 << 15) != 0 {
+        (__cpuid(0x1A).eax >> 24) as u8
+    } else {
+        0
+    };
+    // SAFETY: each MSR is read only where `GOV_MECH` says this boot enabled
+    // the mechanism it belongs to, which `init` did after checking CPUID.
+    let levels = unsafe {
+        match GOV_MECH.load(Ordering::Relaxed) {
+            1 => {
+                // IA32_HWP_CAPABILITIES: highest, guaranteed, efficient, lowest.
+                let c = Msr::new(IA32_HWP_CAPABILITIES).read();
+                Some(((c >> 24) as u8, (c >> 16) as u8, (c >> 8) as u8, c as u8))
+            }
+            2 => {
+                // MSR_AMD_CPPC_CAP1: highest, nominal, lowest non-linear, lowest.
+                let c = Msr::new(MSR_AMD_CPPC_CAP1).read();
+                Some((c as u8, (c >> 8) as u8, (c >> 16) as u8, (c >> 24) as u8))
+            }
+            _ => None,
+        }
+    };
+    let (lowest, efficient, guaranteed, highest) = levels.unwrap_or((0, 0, 0, 0));
+    crate::cpu_trace::set_info(
+        cpu,
+        crate::cpu_trace::pack_info(core_type, lowest, efficient, guaranteed, highest),
+    );
+}
+
+/// The thermal status bits as [`crate::cpu_trace::thr`] wants them, shifted
+/// by `shift` (0 for the core, 4 for the package).
+fn trace_throttle_bits(v: u64, pln: bool, shift: u8) -> u8 {
+    let mut t = 0u8;
+    if v & THERM_NOW != 0 {
+        t |= 1;
+    }
+    if pln && v & POWER_NOW != 0 {
+        t |= 2;
+    }
+    if v & THERM_LOG != 0 {
+        t |= 4;
+    }
+    if pln && v & POWER_LOG != 0 {
+        t |= 8;
+    }
+    t << shift
+}
+
+/// Read a thermal status MSR and clear its sticky logs, keeping every other
+/// bit as read (the logs are write-0-to-clear, the rest read-only).
+///
+/// SAFETY: the MSR exists (gated by the caller on CPUID.06H).
+unsafe fn trace_read_clear(msr: u32, pln: bool) -> u64 {
+    let mut m = Msr::new(msr);
+    let v = m.read();
+    let mut logs = THERM_LOG;
+    if pln {
+        logs |= POWER_LOG;
+    }
+    if v & logs != 0 {
+        m.write(v & !logs);
+    }
+    v
+}
+
+/// One second of this CPU as the hardware saw it. Called from the CPU's own
+/// timer tick by `crate::cpu_trace::tick`, once a window has closed.
+pub(crate) fn trace_hw_sample() -> crate::cpu_trace::HwSample {
+    use crate::cpu_trace::HwSample;
+    let mut h = HwSample::default();
+    let caps = TRACE_CAPS.load(Ordering::Relaxed);
+    if caps == 0 {
+        return h; // a VM, or `init` not reached on this CPU yet
+    }
+    let cpu = lock::current_cpu_id() as usize;
+    if cpu >= TRACE_CPUS {
+        return h;
+    }
+    if let Some(mc) = cpu_temperature_mc() {
+        h.temp_c = (mc / 1000).clamp(-127, 127) as i8;
+    }
+    // SAFETY: every read is gated on the CPUID bit or the enabled mechanism
+    // that says the MSR is there (`trace_init_cpu`, `init`).
+    unsafe {
+        if caps & TC_FREQ != 0 {
+            let tsc = core::arch::x86_64::_rdtsc();
+            let mperf = Msr::new(IA32_MPERF).read();
+            let aperf = Msr::new(IA32_APERF).read();
+            let p_tsc = TRACE_TSC[cpu].swap(tsc, Ordering::Relaxed);
+            let p_mperf = TRACE_MPERF[cpu].swap(mperf, Ordering::Relaxed);
+            let p_aperf = TRACE_APERF[cpu].swap(aperf, Ordering::Relaxed);
+            if p_tsc != 0 {
+                let d_tsc = tsc.wrapping_sub(p_tsc);
+                let d_mperf = mperf.wrapping_sub(p_mperf);
+                let d_aperf = aperf.wrapping_sub(p_aperf);
+                if d_tsc != 0 {
+                    h.awake_pm = ((d_mperf as u128 * 1000) / d_tsc as u128).min(1000) as u16;
+                }
+                if d_mperf != 0 {
+                    let tsc_mhz = super::cpu::tsc_hz() as u128 / 1_000_000;
+                    h.mhz = (tsc_mhz * d_aperf as u128 / d_mperf as u128).min(u16::MAX as u128 - 1)
+                        as u16;
+                }
+            }
+        }
+        if caps & TC_INTEL != 0 {
+            h.ratio = (Msr::new(IA32_PERF_STATUS).read() >> 8) as u8;
+        }
+        match GOV_MECH.load(Ordering::Relaxed) {
+            1 => {
+                let r = Msr::new(IA32_HWP_REQUEST).read();
+                h.req_max = (r >> 8) as u8;
+                h.req_des = (r >> 16) as u8;
+                h.epp = (r >> 24) as u8;
+            }
+            2 => {
+                let r = Msr::new(MSR_AMD_CPPC_REQUEST).read();
+                h.req_max = r as u8;
+                h.req_des = (r >> 16) as u8;
+                h.epp = (r >> 24) as u8;
+            }
+            _ => {}
+        }
+        let pln = caps & TC_PLN != 0;
+        if caps & TC_DTS != 0 {
+            h.throttle |= trace_throttle_bits(trace_read_clear(IA32_THERM_STATUS, pln), pln, 0);
+        }
+        // The package register is one for all CPUs: only CPU 0 reads (and
+        // clears) it, so its log means "since CPU 0's last row".
+        if cpu == 0 && caps & TC_PTM != 0 {
+            h.throttle |=
+                trace_throttle_bits(trace_read_clear(IA32_PACKAGE_THERM_STATUS, pln), pln, 4);
+        }
+    }
+    h
+}
+
+/// One line on how this boot drives the clock, for `/proc/perf/cpu`.
+pub(crate) fn trace_policy_line() -> Option<alloc::string::String> {
+    if hypervisor_present() {
+        return None;
+    }
+    let mech = match GOV_MECH.load(Ordering::Relaxed) {
+        1 => "Intel HWP",
+        2 => "AMD CPPC",
+        _ => "firmware (no HWP/CPPC)",
+    };
+    let turbo_off_fw = TRACE_CAPS.load(Ordering::Relaxed) & TC_INTEL != 0
+        // SAFETY: IA32_MISC_ENABLE exists on every Intel 64 part.
+        && unsafe { Msr::new(0x1A0).read() } & (1 << 38) != 0;
+    let (throttled, ceil0, base0) = governor_summary().unwrap_or((0, 0, 0));
+    Some(alloc::format!(
+        "{} EPP={} turbo {} thermal-governor {} (cpu0 ceiling {} of {}, {} cpus held) idle {} tsc {} MHz",
+        mech,
+        epp_pref(),
+        if turbo_off_fw {
+            "OFF-in-firmware"
+        } else if cap_at_base_clock() {
+            "off(noturbo)"
+        } else {
+            "on"
+        },
+        if GOVERNOR_ENABLED { "on" } else { "off" },
+        ceil0,
+        base0,
+        throttled,
+        if IDLE_USE_MWAIT.load(Ordering::Relaxed) { "mwait" } else { "hlt" },
+        super::cpu::tsc_hz() / 1_000_000,
+    ))
 }
 
 // ── Thermal-adaptive P-state governor ───────────────────────────────────────

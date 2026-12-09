@@ -920,6 +920,18 @@ hal_fn_impl! {
             // package is hot but there are no expiring timers).
             #[cfg(target_arch = "x86_64")]
             super::arch::power::thermal_governor_tick();
+            // `/proc/perf/cpu`: once a second, a row of how this CPU really
+            // ran (clock, naps, heat, run queue). Reads only; ~1 Hz per CPU.
+            {
+                let cpu = crate::cpu::cpu_id() as usize;
+                #[cfg(target_arch = "x86_64")]
+                let hw = super::arch::power::trace_hw_sample;
+                #[cfg(not(target_arch = "x86_64"))]
+                let hw = crate::cpu_trace::HwSample::default;
+                crate::cpu_trace::tick(cpu, duration_to_ns(now), hw, || {
+                    ::executor::cpu_runnable(cpu).map_or(u8::MAX, |n| n.min(254) as u8)
+                });
+            }
 
             // Re-establish this CPU's 4 ms scheduler-tick bound and re-arm for
             // the earliest pending deadline inside it. Done before the fast

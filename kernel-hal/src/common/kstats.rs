@@ -722,6 +722,16 @@ pub fn note_idle_callback(had_work: bool) {
     }
 }
 
+/// Account one idle nap that ran from `start` to `end` on the boot clock:
+/// [`note_idle`], and the nap and work histograms of `/proc/perf/cpu`
+/// ([`crate::cpu_trace::note_nap`]). What the per-CPU idle routines call.
+pub fn note_idle_span(start: core::time::Duration, end: core::time::Duration) {
+    let start_ns = start.as_nanos() as u64;
+    let end_ns = end.as_nanos() as u64;
+    note_idle(end_ns.saturating_sub(start_ns));
+    crate::cpu_trace::note_nap(crate::cpu::cpu_id() as usize, start_ns, end_ns);
+}
+
 /// Account `ns` of wall-clock spent halted in one idle nap. Called by the
 /// per-CPU idle routine around its `hlt`/`mwait`.
 pub fn note_idle(ns: u64) {

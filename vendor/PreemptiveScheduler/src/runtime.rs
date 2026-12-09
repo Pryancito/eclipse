@@ -2599,6 +2599,15 @@ pub fn runnable_task_count() -> usize {
     total
 }
 
+/// Run-queue length of one CPU: the [`runnable_task_count`] figure for
+/// `cpu` alone, or `None` when its runtime is not built or its collection is
+/// locked right now (never spun on: called from that CPU's timer tick).
+pub fn cpu_runnable(cpu: usize) -> Option<usize> {
+    GLOBAL_RUNTIME
+        .try_lock_cpu(cpu)
+        .and_then(|rt| rt.placement_load())
+}
+
 /// Per-CPU scratch for the steal scan's victim list — deliberately NOT on the
 /// coroutine/executor stack.
 ///

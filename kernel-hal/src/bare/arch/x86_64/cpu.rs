@@ -392,6 +392,10 @@ hal_fn_impl! {
             super::power::cpu_temperature_mc()
         }
 
+        fn cpu_trace_policy() -> Option<alloc::string::String> {
+            super::power::trace_policy_line()
+        }
+
         fn pstate_governor_summary() -> Option<(u32, u8, u8)> {
             super::power::governor_summary()
         }

@@ -62,6 +62,11 @@ hal_fn_def! {
         /// P-state control is active (non-HWP/CPPC parts, or under a hypervisor).
         pub fn pstate_governor_summary() -> Option<(u32, u8, u8)> { None }
 
+        /// One line on how this boot drives the CPU clock (mechanism, EPP,
+        /// turbo, thermal governor, idle instruction) for `/proc/perf/cpu`,
+        /// or `None` where the OS does not (a VM, another architecture).
+        pub fn cpu_trace_policy() -> Option<String> { None }
+
         /// Whether userspace may answer `getcpu` without a trap: the CPU has
         /// the instruction that reports it (`RDTSCP` on x86_64) and the kernel
         /// has written every CPU's own id where that instruction reads it.
