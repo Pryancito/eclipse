@@ -1011,8 +1011,6 @@ pub extern "C" fn trap_handler(tf: &mut TrapFrame) {
             // doc for the crash shape this catches at the earliest possible
             // observation point.
             if tf.cs & 0b11 == 0b00 && crate::kstats::current_cpu_in_idle() {
-                // Ends a `POLL` idle state (`poll_idle` watches the count).
-                super::intel_idle::note_idle_irq();
                 check_idle_seal(tf);
             }
             // Coroutine-stack tripwires on *every* IRQ, not only the APIC

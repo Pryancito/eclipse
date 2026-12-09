@@ -4,9 +4,6 @@ mod drivers;
 pub(crate) mod early_fb_console;
 // `bare::timer::timer_tick` reaches `power::thermal_governor_tick` from outside
 // this arch module, so the governor needs crate-wide visibility.
-pub(crate) mod cpufreq;
-pub(crate) mod freq_invariance;
-pub(crate) mod intel_idle;
 pub(crate) mod power;
 // `vm.rs` consults `pat::pat_wc_ready` when emitting WriteCombining PTEs.
 pub(crate) mod pat;
@@ -164,7 +161,6 @@ pub fn primary_init() {
     // APs (each AP runs the same per-CPU setup from `secondary_init`). This is
     // what keeps the CPU from running hot at idle on real hardware.
     power::init();
-    intel_idle::init_cpu();
     // Read once whether this CPU can run guests (VT-x / AMD-V) and say so;
     // `kvm.selftest` also runs a tiny guest. Nothing is switched on here.
     {
@@ -222,7 +218,6 @@ pub fn secondary_init() {
     timer::program_periodic_tick();
     // P-state/idle setup is per-logical-CPU, so every AP must run it too.
     power::init();
-    intel_idle::init_cpu();
     smp::ap_signal_online();
 }
 

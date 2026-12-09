@@ -666,90 +666,6 @@ pub(crate) fn notify_clock_changed() {
     observer();
 }
 
-/// Stretch this CPU's tick for the idle period it is entering, if it may
-/// (Linux's `tick_nohz_idle_stop_tick`): the CPU then sleeps until its own
-/// next deadline, at most [`IDLE_TICK_CAP_NS`]. Interrupts off.
-#[cfg(target_arch = "x86_64")]
-pub(crate) fn idle_stop_tick() {
-    let cpu = timer_cpu();
-    if !may_go_tickless(cpu) {
-        // A CPU that never stretches has nothing to clear; one that
-        // stretched before `tickless=off` was lowered does, and this is
-        // where it comes back.
-        clear_idle_stretch();
-        return;
-    }
-    // Raise the flag and then re-arm through the ORDINARY path: the flag
-    // widens `tick_bound_ns`, and `rearm_after_tick` still shortens the span
-    // for this CPU's own earliest deadline, with the same `MIN_ARM_NS` floor
-    // and the same hysteresis as every other arm. The first attempt wrote
-    // the LAPIC count by hand here, which is how the flag and `ARMED_NS`
-    // came to disagree.
-    let now_ns = duration_to_ns(super::arch::timer::timer_now());
-    if !crate::deadline::stretch_is_worth_it(
-        now_ns,
-        NEXT_DEADLINE_NS[cpu].load(Ordering::Acquire),
-        super::arch::timer::fast_tick_ns(),
-    ) {
-        // Its own timer fires inside the fast tick anyway, so the stretch
-        // would arm the very same count. Leave the flag down and write
-        // nothing: with the flag down there is also nothing for
-        // `timer_idle_exit` to undo.
-        return;
-    }
-    super::percpu::set_timer_idle_armed(true);
-    rearm_after_tick(now_ns);
-}
-
-/// What the `cpuidle` governors are told when this CPU goes idle, with the
-/// two absolute times that say afterwards whether the tick woke it: the
-/// armed fire time and the CPU's own next deadline. Interrupts off.
-#[cfg(target_arch = "x86_64")]
-pub(crate) fn idle_timing() -> (crate::cpuidle::Timing, u64, u64) {
-    let cpu = timer_cpu();
-    let now = duration_to_ns(super::arch::timer::timer_now());
-    let tick_nsec = super::arch::timer::fast_tick_ns();
-    let armed = match ARMED_NS[cpu].load(Ordering::Relaxed) {
-        0 => now.saturating_add(tick_nsec),
-        a => a,
-    };
-    let next = NEXT_DEADLINE_NS[cpu].load(Ordering::Acquire);
-    let delta_tick = armed.saturating_sub(now);
-    let tick_stopped = super::percpu::timer_idle_armed();
-    // `tick_nohz_get_sleep_length`: with the tick stopped the next event is
-    // what is armed; with it running, the CPU's own next timer, bounded by
-    // the longest stretch, or the tick itself where it can never stop.
-    let sleep_length_ns = if tick_stopped {
-        delta_tick
-    } else if may_go_tickless(cpu) {
-        let to_next = if next == NO_DEADLINE {
-            u64::MAX
-        } else {
-            next.saturating_sub(now)
-        };
-        to_next.min(IDLE_TICK_CAP_NS)
-    } else {
-        delta_tick
-    };
-    (
-        crate::cpuidle::Timing {
-            sleep_length_ns,
-            delta_tick_ns: delta_tick,
-            tick_stopped,
-            tick_nsec,
-        },
-        armed,
-        next,
-    )
-}
-
-/// Where this CPU's timer is armed to fire now (absolute ns), after a
-/// possible [`idle_stop_tick`].
-#[cfg(target_arch = "x86_64")]
-pub(crate) fn armed_ns() -> u64 {
-    ARMED_NS[timer_cpu()].load(Ordering::Relaxed)
-}
-
 hal_fn_impl! {
     impl mod crate::hal_fn::timer {
         fn timer_enable() {
@@ -1004,15 +920,6 @@ hal_fn_impl! {
             // package is hot but there are no expiring timers).
             #[cfg(target_arch = "x86_64")]
             super::arch::power::thermal_governor_tick();
-            // `arch_scale_freq_tick`: APERF/MPERF for the current frequency,
-            // and any policy write waiting for this CPU's request MSR.
-            #[cfg(target_arch = "x86_64")]
-            super::arch::cpufreq::tick();
-            // PELT and schedutil (`task_tick_fair` -> `cpufreq_update_util`),
-            // after the frequency of this tick is known.
-            #[cfg(target_arch = "x86_64")]
-            super::arch::freq_invariance::tick();
-            crate::pelt::tick();
 
             // Re-establish this CPU's 4 ms scheduler-tick bound and re-arm for
             // the earliest pending deadline inside it. Done before the fast
@@ -1121,15 +1028,37 @@ hal_fn_impl! {
         }
 
         fn timer_idle_enter() {
-            // With a `cpuidle` driver the governor decides whether the tick
-            // stops, right before the halt (`idle_stop_tick`), as Linux's
-            // idle loop asks `cpuidle_select` before `tick_nohz_idle_stop_tick`.
             #[cfg(target_arch = "x86_64")]
-            if crate::cpuidle::driver().is_some() {
-                return;
+            {
+                let cpu = timer_cpu();
+                if !may_go_tickless(cpu) {
+                    // A CPU that never stretches has nothing to clear; one that
+                    // stretched before `tickless=off` was lowered does, and
+                    // this is where it comes back.
+                    clear_idle_stretch();
+                    return;
+                }
+                // Raise the flag and then re-arm through the ORDINARY path: the
+                // flag widens `tick_bound_ns`, and `rearm_after_tick` still
+                // shortens the span for this CPU's own earliest deadline, with
+                // the same `MIN_ARM_NS` floor and the same hysteresis as every
+                // other arm. The first attempt wrote the LAPIC count by hand
+                // here, which is how the flag and `ARMED_NS` came to disagree.
+                let now_ns = duration_to_ns(timer_now());
+                if !crate::deadline::stretch_is_worth_it(
+                    now_ns,
+                    NEXT_DEADLINE_NS[cpu].load(Ordering::Acquire),
+                    super::arch::timer::fast_tick_ns(),
+                ) {
+                    // Its own timer fires inside the fast tick anyway, so the
+                    // stretch would arm the very same count. Leave the flag
+                    // down and write nothing: with the flag down there is also
+                    // nothing for `timer_idle_exit` to undo.
+                    return;
+                }
+                super::percpu::set_timer_idle_armed(true);
+                rearm_after_tick(now_ns);
             }
-            #[cfg(target_arch = "x86_64")]
-            idle_stop_tick();
         }
 
         fn timer_idle_exit() {
