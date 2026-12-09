@@ -636,6 +636,7 @@ fn fmt_freq_block(
     }
     let mut lo = u32::MAX;
     let mut hi = 0u32;
+    let (mut hit, mut slow, mut fast) = (0u64, 0u64, 0u64);
     for (cpu, s) in samples.iter().enumerate() {
         let s = match s {
             Some(s) => s,
@@ -646,6 +647,9 @@ fn fmt_freq_block(
         };
         lo = lo.min(s.khz);
         hi = hi.max(s.khz);
+        hit += s.fit_hit;
+        slow += s.fit_slow;
+        fast += s.fit_fast;
         let (min, max) = if amd {
             ((s.request >> 8) & 0xff, s.request & 0xff)
         } else {
@@ -671,6 +675,13 @@ fn fmt_freq_block(
         }
         if s.request != 0 {
             let _ = write!(out, ", request min {} max {} epp {}", min, max, epp);
+            let desired = (s.request >> 16) & 0xff;
+            if desired != 0 {
+                let _ = write!(out, " desired {}", desired);
+            }
+        }
+        if let Some(pm) = kernel_hal::cpu_power::hit_permille(s.fit_hit, s.fit_slow, s.fit_fast) {
+            let _ = write!(out, ", fit {}.{} %", pm / 10, pm % 10);
         }
         let _ = writeln!(
             out,
@@ -685,6 +696,19 @@ fn fmt_freq_block(
             "cpu MHz:      {}..{} across CPUs (clock while running, APERF/MPERF)",
             lo / 1000,
             hi / 1000
+        );
+    }
+    if let Some(pm) = kernel_hal::cpu_power::hit_permille(hit, slow, fast) {
+        let judged = hit + slow + fast;
+        let _ = writeln!(
+            out,
+            "clock fit:    {}.{} % of {} busy ticks right; {:.1} % too slow (saturated), \
+             {:.1} % too fast (MHz with no work)",
+            pm / 10,
+            pm % 10,
+            judged,
+            slow as f64 * 100.0 / judged as f64,
+            fast as f64 * 100.0 / judged as f64
         );
     }
     out

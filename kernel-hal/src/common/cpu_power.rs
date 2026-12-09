@@ -267,6 +267,11 @@ pub struct FreqSample {
     pub throttle: u8,
     /// Boot-clock time the window closed, in nanoseconds.
     pub at_ns: u64,
+    /// Tick windows since boot whose clock fitted the work ([`judge`]):
+    /// hits, too slow, too fast. Idle windows are not counted.
+    pub fit_hit: u64,
+    pub fit_slow: u64,
+    pub fit_fast: u64,
 }
 
 /// `IA32_THERM_STATUS`[0]: the thermal circuit is throttling the core now.
@@ -302,6 +307,151 @@ pub fn busy_permille(d_mperf: u64, d_tsc: u64) -> u16 {
         return 0;
     }
     ((d_mperf as u128 * 1000) / d_tsc as u128).min(1000) as u16
+}
+
+// ── choosing the clock: the kernel's own prediction ─────────────────────────
+
+/// `IA32_HWP_REQUEST` / `MSR_AMD_CPPC_REQUEST` with the Desired field
+/// ([23:16] for both vendors) set. `0` hands the choice back to the hardware;
+/// anything else turns autonomous selection off and asks for that point,
+/// clamped by the hardware to [minimum, maximum].
+pub fn with_desired(request: u64, desired: u8) -> u64 {
+    (request & !(0xff << 16)) | ((desired as u64) << 16)
+}
+
+/// Which clock policy a boot runs: `CPUFREQ=pred` for the kernel's
+/// prediction, anything else (or nothing) leaves the hardware to choose.
+pub fn predictor_wanted(cmdline: &str) -> bool {
+    crate::cmdline::value(cmdline, "CPUFREQ").is_some_and(|v| v.eq_ignore_ascii_case("pred"))
+}
+
+/// What one tick window of a CPU's counters says, in the units the decision
+/// needs. `d_tsc`, `d_aperf`, `d_mperf` are the deltas since the last tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TickWindow {
+    pub d_tsc: u64,
+    pub d_aperf: u64,
+    pub d_mperf: u64,
+}
+
+/// Fixed point for perf units: 1.0 = 256.
+const FP: u64 = 256;
+
+impl TickWindow {
+    /// Awake share of the window, `FP` = all of it.
+    pub fn busy_fp(&self) -> u64 {
+        if self.d_tsc == 0 {
+            return 0;
+        }
+        ((self.d_mperf as u128 * FP as u128) / self.d_tsc as u128).min(FP as u128) as u64
+    }
+
+    /// The perf point the core ran at while awake, x `FP`. MPERF counts at
+    /// the TSC rate, which is the guaranteed (base) point, so
+    /// `base * APERF / MPERF` is it.
+    pub fn running_perf_fp(&self, base: u8) -> u64 {
+        if self.d_mperf == 0 {
+            return 0;
+        }
+        ((base as u128 * FP as u128 * self.d_aperf as u128) / self.d_mperf as u128)
+            .min(255 * FP as u128) as u64
+    }
+
+    /// The work the window held, in perf units x `FP`: the point it ran at
+    /// times the share of the window it ran. A core that ran at 40 half the
+    /// time would have done the same at 20 all of it.
+    pub fn demand_fp(&self, base: u8) -> u64 {
+        self.running_perf_fp(base) * self.busy_fp() / FP
+    }
+}
+
+/// Share of a window a well-chosen clock keeps the core busy: 80 %, leaving
+/// a fifth of headroom for the load to grow before the next tick sees it.
+const TARGET_BUSY_PCT: u64 = 80;
+/// At or above this awake share the window cannot say how much work there
+/// was -- only that the clock was not enough.
+const SATURATED_FP: u64 = FP * 95 / 100;
+/// Windows awake less than this say nothing about the clock: an idle core
+/// runs no instruction whose speed matters.
+const IDLE_FP: u64 = FP * 5 / 100;
+
+/// The kernel's clock choice for one CPU: predicts the next window's work
+/// from the ones before and asks for the lowest point that does it at
+/// [`TARGET_BUSY_PCT`].
+///
+/// * Up fast: the prediction is the larger of the last window and a moving
+///   average, so a burst gets its clock on the very next tick.
+/// * Down slowly: the average forgets a quarter per window, so one quiet
+///   tick between two busy ones does not drop the clock.
+/// * A saturated window (awake >= 95 %) jumps straight to the ceiling: the
+///   counters cannot say how much more was wanted, and guessing low there is
+///   the miss a person feels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FreqPredictor {
+    /// Moving average of demand, perf units x `FP`: all the state there is,
+    /// public so a per-CPU atomic can hold it between ticks.
+    pub avg_fp: u64,
+}
+
+impl FreqPredictor {
+    /// Feed one window; the perf point to ask for next, in
+    /// `lowest..=ceiling`.
+    pub fn next(&mut self, w: &TickWindow, base: u8, lowest: u8, ceiling: u8) -> u8 {
+        let lowest = lowest.min(ceiling);
+        if w.busy_fp() >= SATURATED_FP {
+            self.avg_fp = ceiling as u64 * FP;
+            return ceiling;
+        }
+        let demand = w.demand_fp(base);
+        self.avg_fp = (self.avg_fp * 3 + demand) / 4;
+        let predicted = demand.max(self.avg_fp);
+        let want_fp = predicted * 100 / TARGET_BUSY_PCT;
+        let want = want_fp.div_ceil(FP);
+        want.clamp(lowest as u64, ceiling as u64) as u8
+    }
+}
+
+/// How a window's clock fitted its work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FreqFit {
+    /// Awake under 5 %: the clock did not matter.
+    Idle,
+    /// Enough clock, and not much more than enough.
+    Hit,
+    /// Too slow: the core was saturated below 90 % of its ceiling.
+    Slow,
+    /// Too fast: it ran over 1.5 x the point the work needed (and above the
+    /// floor and one step of slack) -- MHz burnt on nothing.
+    Fast,
+}
+
+/// Judge one window: the yardstick the hit rate in `/proc/perf/kernel` is
+/// counted with, the same for the hardware's own choice and the kernel's.
+pub fn judge(w: &TickWindow, base: u8, lowest: u8, ceiling: u8) -> FreqFit {
+    let busy = w.busy_fp();
+    if busy < IDLE_FP {
+        return FreqFit::Idle;
+    }
+    let ran = w.running_perf_fp(base);
+    if busy >= SATURATED_FP {
+        return if ran * 10 < ceiling as u64 * FP * 9 {
+            FreqFit::Slow
+        } else {
+            FreqFit::Hit
+        };
+    }
+    let needed = (w.demand_fp(base) * 100 / TARGET_BUSY_PCT).max(lowest as u64 * FP);
+    if ran > needed * 3 / 2 + FP {
+        FreqFit::Fast
+    } else {
+        FreqFit::Hit
+    }
+}
+
+/// Hit rate in tenths of a percent over the windows that were not idle, or
+/// `None` before there is one.
+pub fn hit_permille(hits: u64, slow: u64, fast: u64) -> Option<u64> {
+    (hits * 1000).checked_div(hits + slow + fast)
 }
 
 #[cfg(test)]
@@ -746,5 +896,137 @@ mod tests {
             throttle_bits(0x8840_0401),
             THROTTLE_THERMAL | THROTTLE_POWER
         );
+    }
+
+    // ── the kernel's own clock choice ───────────────────────────────────────
+
+    /// A 3 GHz-TSC part: base 30, floor 8, ceiling 49 (turbo).
+    const B: u8 = 30;
+    const LO: u8 = 8;
+    const HI: u8 = 49;
+
+    /// A 4 ms window at `perf` while awake, awake `busy_pct` of it.
+    fn win(perf: u64, busy_pct: u64) -> TickWindow {
+        let d_tsc = 12_000_000;
+        let d_mperf = d_tsc * busy_pct / 100;
+        TickWindow {
+            d_tsc,
+            d_aperf: d_mperf * perf / B as u64,
+            d_mperf,
+        }
+    }
+
+    #[test]
+    fn desired_goes_in_bits_sixteen_to_twenty_three_and_nowhere_else() {
+        let req = hwp_request(8, 49, 0x80);
+        assert_eq!(with_desired(req, 20), req | (20 << 16));
+        assert_eq!(with_desired(with_desired(req, 20), 0), req);
+    }
+
+    #[test]
+    fn the_predictor_is_chosen_only_by_name() {
+        assert!(predictor_wanted("CPUFREQ=pred"));
+        assert!(predictor_wanted("LOG=warn:CPUFREQ=PRED"));
+        assert!(!predictor_wanted(""));
+        assert!(!predictor_wanted("CPUFREQ=hw"));
+        assert!(!predictor_wanted("CPUFREQ"));
+    }
+
+    #[test]
+    fn demand_is_clock_times_awake_share() {
+        let w = win(40, 50);
+        assert_eq!(w.running_perf_fp(B) / FP, 40);
+        assert_eq!(w.busy_fp(), FP / 2);
+        assert_eq!(w.demand_fp(B) / FP, 20);
+    }
+
+    #[test]
+    fn a_steady_load_gets_a_fifth_of_headroom() {
+        let mut p = FreqPredictor::default();
+        let mut got = 0;
+        for _ in 0..40 {
+            // 20 perf units of work every window.
+            got = p.next(&win(40, 50), B, LO, HI);
+        }
+        assert_eq!(got, 25, "20 / 0.8");
+    }
+
+    #[test]
+    fn a_burst_gets_its_clock_on_the_next_tick() {
+        let mut p = FreqPredictor::default();
+        for _ in 0..40 {
+            p.next(&win(10, 10), B, LO, HI);
+        }
+        assert_eq!(p.next(&win(10, 10), B, LO, HI), LO);
+        // Saturated: straight to the ceiling.
+        assert_eq!(p.next(&win(LO as u64, 100), B, LO, HI), HI);
+        // A big but unsaturated window: enough for it at once.
+        let mut q = FreqPredictor::default();
+        assert_eq!(q.next(&win(40, 80), B, LO, HI), 40);
+    }
+
+    #[test]
+    fn it_comes_down_slowly() {
+        let mut p = FreqPredictor::default();
+        p.next(&win(HI as u64, 100), B, LO, HI);
+        let one_quiet = p.next(&win(LO as u64, 10), B, LO, HI);
+        assert!(
+            one_quiet > 40,
+            "one quiet tick keeps most of it: {}",
+            one_quiet
+        );
+        let mut last = one_quiet;
+        for _ in 0..30 {
+            last = p.next(&win(LO as u64, 10), B, LO, HI);
+        }
+        assert_eq!(last, LO);
+    }
+
+    #[test]
+    fn the_answer_stays_inside_the_bounds_and_under_a_lowered_ceiling() {
+        let mut p = FreqPredictor::default();
+        assert_eq!(p.next(&win(HI as u64, 100), B, LO, 20), 20);
+        assert_eq!(p.next(&win(0, 0), B, LO, HI) >= LO, true);
+        // A ceiling under the floor (thermal walk to the bottom) wins.
+        assert_eq!(p.next(&win(30, 50), B, 30, 20), 20);
+    }
+
+    #[test]
+    fn judging_a_window() {
+        assert_eq!(judge(&win(49, 2), B, LO, HI), FreqFit::Idle);
+        assert_eq!(judge(&win(10, 100), B, LO, HI), FreqFit::Slow);
+        assert_eq!(judge(&win(48, 100), B, LO, HI), FreqFit::Hit);
+        // ~25 units of work at 45: needed ~31, 45 < 1.5 x 31 + 1 = 47.4.
+        assert_eq!(judge(&win(45, 55), B, LO, HI), FreqFit::Hit);
+        // The same work at 49 is past that line.
+        assert_eq!(judge(&win(49, 51), B, LO, HI), FreqFit::Fast);
+        // 4.9 units of work at 49: needed 8 (the floor); 49 is burnt.
+        assert_eq!(judge(&win(49, 10), B, LO, HI), FreqFit::Fast);
+        assert_eq!(judge(&win(25, 80), B, LO, HI), FreqFit::Hit);
+    }
+
+    #[test]
+    fn a_steady_load_under_the_predictor_is_judged_a_hit() {
+        let mut p = FreqPredictor::default();
+        let work = 20u64; // perf units per window
+        let mut perf = HI as u64;
+        let (mut hits, mut misses) = (0, 0);
+        for _ in 0..100 {
+            let busy = (work * 100).div_ceil(perf).min(100);
+            let w = win(perf, busy);
+            match judge(&w, B, LO, HI) {
+                FreqFit::Hit => hits += 1,
+                FreqFit::Idle => {}
+                _ => misses += 1,
+            }
+            perf = p.next(&w, B, LO, HI) as u64;
+        }
+        assert!(hits >= 95, "hits {} misses {}", hits, misses);
+    }
+
+    #[test]
+    fn hit_rate_counts_only_judged_windows() {
+        assert_eq!(hit_permille(0, 0, 0), None);
+        assert_eq!(hit_permille(95, 3, 2), Some(950));
     }
 }

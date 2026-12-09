@@ -331,6 +331,14 @@ fn amd_has_cppc() -> bool {
 }
 
 // ── P-state programming (per logical CPU) ───────────────────────────────────
+/// Keep this CPU's guaranteed point for the clock choice ([`clock_tick`]).
+fn record_base(base: u8) {
+    let cpu = lock::current_cpu_id() as usize;
+    if cpu < GOV_MAX_CPUS {
+        GOV_BASE[cpu].store(base, Ordering::Relaxed);
+    }
+}
+
 /// Enable Intel HWP on this CPU and request hardware-autonomous scaling across
 /// the full [lowest, highest] range. Returns `(lowest, highest)` for logging.
 ///
@@ -342,6 +350,7 @@ unsafe fn enable_hwp(has_epp: bool) -> (u8, u8, bool) {
     Msr::new(IA32_PM_ENABLE).write(HWP_ENABLE);
 
     let caps = cpu_power::hwp_caps(Msr::new(IA32_HWP_CAPABILITIES).read());
+    record_base(caps.base);
     // Cap the ceiling at the base clock to disable turbo.
     let (max, cap) = cpu_power::ceiling(cap_at_base_clock(), caps);
 
@@ -364,6 +373,7 @@ unsafe fn enable_amd_cppc() -> (u8, u8, bool) {
     Msr::new(MSR_AMD_CPPC_ENABLE).write(1);
 
     let caps = cpu_power::cppc_caps(Msr::new(MSR_AMD_CPPC_CAP1).read());
+    record_base(caps.base);
     // Cap the ceiling at nominal (base) to disable Precision Boost.
     let (max, cap) = cpu_power::ceiling(cap_at_base_clock(), caps);
 
@@ -401,6 +411,7 @@ pub(super) fn init() {
 
     // Latched here, with interrupts yet to matter, for the governor to read.
     let epp = epp_pref();
+    let _ = predictor_on();
 
     let intel = is_intel();
     let amd = !intel && is_amd();
@@ -693,6 +704,66 @@ static FREQ_PACKED: [AtomicU64; GOV_MAX_CPUS] = [const { AtomicU64::new(0) }; GO
 static FREQ_REQUEST: [AtomicU64; GOV_MAX_CPUS] = [const { AtomicU64::new(0) }; GOV_MAX_CPUS];
 static FREQ_AT_NS: [AtomicU64; GOV_MAX_CPUS] = [const { AtomicU64::new(0) }; GOV_MAX_CPUS];
 
+static TICK_TSC: [AtomicU64; GOV_MAX_CPUS] = [const { AtomicU64::new(0) }; GOV_MAX_CPUS];
+static TICK_APERF: [AtomicU64; GOV_MAX_CPUS] = [const { AtomicU64::new(0) }; GOV_MAX_CPUS];
+static TICK_MPERF: [AtomicU64; GOV_MAX_CPUS] = [const { AtomicU64::new(0) }; GOV_MAX_CPUS];
+static FIT_HIT: [AtomicU64; GOV_MAX_CPUS] = [const { AtomicU64::new(0) }; GOV_MAX_CPUS];
+static FIT_SLOW: [AtomicU64; GOV_MAX_CPUS] = [const { AtomicU64::new(0) }; GOV_MAX_CPUS];
+static FIT_FAST: [AtomicU64; GOV_MAX_CPUS] = [const { AtomicU64::new(0) }; GOV_MAX_CPUS];
+/// The predictor's moving average per CPU ([`cpu_power::FreqPredictor`]).
+static PRED_AVG: [AtomicU64; GOV_MAX_CPUS] = [const { AtomicU64::new(0) }; GOV_MAX_CPUS];
+/// The Desired field this CPU's request carries now; 0 = the hardware
+/// chooses. Read by the thermal governor so a ceiling move keeps it.
+static GOV_DESIRED: [AtomicU8; GOV_MAX_CPUS] = [const { AtomicU8::new(0) }; GOV_MAX_CPUS];
+/// The guaranteed (base) point, which MPERF's rate stands for.
+static GOV_BASE: [AtomicU8; GOV_MAX_CPUS] = [const { AtomicU8::new(0) }; GOV_MAX_CPUS];
+
+/// Whether this boot lets the kernel choose the clock (`CPUFREQ=pred`).
+/// Parsed once by `init`.
+fn predictor_on() -> bool {
+    static ON: spin::Once<bool> = spin::Once::new();
+    *ON.call_once(|| cpu_power::predictor_wanted(&super::cmdline()))
+}
+
+/// One tick window on this CPU: count how well its clock fitted the work
+/// and, with the predictor on, ask for the next clock.
+fn clock_tick(cpu: usize, w: &cpu_power::TickWindow) {
+    if !GOV_VALID[cpu].load(Ordering::Acquire) {
+        return;
+    }
+    let base = GOV_BASE[cpu].load(Ordering::Relaxed);
+    let lowest = GOV_LOWEST[cpu].load(Ordering::Relaxed);
+    let ceiling = GOV_CEILING[cpu].load(Ordering::Relaxed);
+    if base == 0 {
+        return;
+    }
+    let counter = match cpu_power::judge(w, base, lowest, ceiling) {
+        cpu_power::FreqFit::Idle => None,
+        cpu_power::FreqFit::Hit => Some(&FIT_HIT[cpu]),
+        cpu_power::FreqFit::Slow => Some(&FIT_SLOW[cpu]),
+        cpu_power::FreqFit::Fast => Some(&FIT_FAST[cpu]),
+    };
+    if let Some(c) = counter {
+        c.fetch_add(1, Ordering::Relaxed);
+    }
+    if !predictor_on() {
+        return;
+    }
+    let mech = GOV_MECH.load(Ordering::Acquire);
+    if mech == 0 {
+        return;
+    }
+    let mut pred = cpu_power::FreqPredictor {
+        avg_fp: PRED_AVG[cpu].load(Ordering::Relaxed),
+    };
+    let desired = pred.next(w, base, lowest, ceiling);
+    PRED_AVG[cpu].store(pred.avg_fp, Ordering::Relaxed);
+    if GOV_DESIRED[cpu].swap(desired, Ordering::Relaxed) != desired {
+        // SAFETY: the mechanism is live on this CPU (GOV_MECH, GOV_VALID).
+        unsafe { program_request(cpu, mech, lowest, ceiling) };
+    }
+}
+
 /// Close this CPU's frequency window if it is old enough. Called from every
 /// timer tick; two or three MSR reads four times a second per CPU.
 pub(crate) fn freq_sample_tick() {
@@ -704,17 +775,37 @@ pub(crate) fn freq_sample_tick() {
         return;
     }
     let now = crate::hal_fn::timer::timer_now().as_nanos() as u64;
+    // SAFETY: the counters exist (FREQ_COUNTERS).
+    let (tsc, aperf, mperf) = unsafe {
+        let tsc = core::arch::x86_64::_rdtsc();
+        let mperf = Msr::new(IA32_MPERF).read();
+        let aperf = Msr::new(IA32_APERF).read();
+        (tsc, aperf, mperf)
+    };
+    // Every tick: judge the clock the last tick window ran at, and with
+    // `CPUFREQ=pred` choose the next one.
+    let t_tsc = TICK_TSC[cpu].swap(tsc, Ordering::Relaxed);
+    let t_aperf = TICK_APERF[cpu].swap(aperf, Ordering::Relaxed);
+    let t_mperf = TICK_MPERF[cpu].swap(mperf, Ordering::Relaxed);
+    if t_tsc != 0 {
+        clock_tick(
+            cpu,
+            &cpu_power::TickWindow {
+                d_tsc: tsc.wrapping_sub(t_tsc),
+                d_aperf: aperf.wrapping_sub(t_aperf),
+                d_mperf: mperf.wrapping_sub(t_mperf),
+            },
+        );
+    }
+
     let prev_ns = FREQ_PREV_NS[cpu].load(Ordering::Relaxed);
     if prev_ns != 0 && now.wrapping_sub(prev_ns) < FREQ_WINDOW_NS {
         return;
     }
-    // SAFETY: the counters exist (FREQ_COUNTERS), and so do the two
-    // architectural status MSRs on every part that has them; THERM_STATUS is
-    // gated on the digital sensor bit as in `intel_temperature_mc`.
-    let (tsc, aperf, mperf, ratio, throttle, request) = unsafe {
-        let tsc = core::arch::x86_64::_rdtsc();
-        let mperf = Msr::new(IA32_MPERF).read();
-        let aperf = Msr::new(IA32_APERF).read();
+    // SAFETY: the two architectural status MSRs exist on every part that
+    // has the counters; THERM_STATUS is gated on the digital sensor bit as
+    // in `intel_temperature_mc`.
+    let (ratio, throttle, request) = unsafe {
         let intel = GOV_MECH.load(Ordering::Relaxed) != 2 && is_intel();
         let ratio = if intel {
             ((Msr::new(IA32_PERF_STATUS).read() >> 8) & 0xff) as u8
@@ -731,7 +822,7 @@ pub(crate) fn freq_sample_tick() {
             2 => Msr::new(MSR_AMD_CPPC_REQUEST).read(),
             _ => 0,
         };
-        (tsc, aperf, mperf, ratio, throttle, request)
+        (ratio, throttle, request)
     };
     let p_tsc = FREQ_PREV_TSC[cpu].swap(tsc, Ordering::Relaxed);
     let p_aperf = FREQ_PREV_APERF[cpu].swap(aperf, Ordering::Relaxed);
@@ -775,6 +866,9 @@ pub(crate) fn freq_sample(cpu: usize) -> Option<cpu_power::FreqSample> {
         throttle: (p >> 56) as u8,
         request: FREQ_REQUEST[cpu].load(Ordering::Relaxed),
         at_ns,
+        fit_hit: FIT_HIT[cpu].load(Ordering::Relaxed),
+        fit_slow: FIT_SLOW[cpu].load(Ordering::Relaxed),
+        fit_fast: FIT_FAST[cpu].load(Ordering::Relaxed),
     })
 }
 
@@ -799,7 +893,7 @@ pub(crate) fn power_policy_line() -> Option<alloc::string::String> {
         alloc::string::String::new()
     };
     Some(alloc::format!(
-        "{}{} EPP={} turbo {}{}",
+        "{}{} EPP={} turbo {}{}; clock chosen by {}",
         mech,
         bounds,
         epp_pref(),
@@ -814,6 +908,11 @@ pub(crate) fn power_policy_line() -> Option<alloc::string::String> {
             ", clock modulation found ON and cleared"
         } else {
             ""
+        },
+        if predictor_on() && GOV_MECH.load(Ordering::Relaxed) != 0 {
+            "the kernel's prediction (CPUFREQ=pred)"
+        } else {
+            "the hardware (CPUFREQ=pred lets the kernel choose)"
         },
     ))
 }
@@ -920,7 +1019,10 @@ fn governor_temperature_mc() -> Option<i32> {
 ///
 /// SAFETY: writes IA32_HWP_REQUEST / MSR_AMD_CPPC_REQUEST; valid only when the
 /// matching mechanism is active (gated via `GOV_MECH` by the caller).
-unsafe fn governor_program_ceiling(mech: u8, lowest: u8, max: u8) {
+unsafe fn program_request(cpu: usize, mech: u8, lowest: u8, max: u8) {
+    // Whatever point the predictor last asked for rides along, so a ceiling
+    // move does not hand the choice back to the hardware (0 when it is off).
+    let desired = GOV_DESIRED[cpu].load(Ordering::Relaxed);
     match mech {
         1 => {
             let epp = if GOV_HAS_EPP.load(Ordering::Relaxed) {
@@ -928,10 +1030,12 @@ unsafe fn governor_program_ceiling(mech: u8, lowest: u8, max: u8) {
             } else {
                 0
             };
-            Msr::new(IA32_HWP_REQUEST).write(cpu_power::hwp_request(lowest, max, epp));
+            let req = cpu_power::hwp_request(lowest, max, epp);
+            Msr::new(IA32_HWP_REQUEST).write(cpu_power::with_desired(req, desired));
         }
         2 => {
-            Msr::new(MSR_AMD_CPPC_REQUEST).write(cpu_power::cppc_request(lowest, max, epp_pref()));
+            let req = cpu_power::cppc_request(lowest, max, epp_pref());
+            Msr::new(MSR_AMD_CPPC_REQUEST).write(cpu_power::with_desired(req, desired));
         }
         _ => {}
     }
@@ -977,7 +1081,7 @@ pub(crate) fn thermal_governor_tick() {
             None => return, // inside the band, or already at the end
         };
 
-    unsafe { governor_program_ceiling(mech, lowest, new_ceiling) };
+    unsafe { program_request(cpu, mech, lowest, new_ceiling) };
     GOV_CEILING[cpu].store(new_ceiling, Ordering::Relaxed);
 
     let now_throttled = new_ceiling < ceil_max;

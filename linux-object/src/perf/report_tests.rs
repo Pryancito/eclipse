@@ -164,24 +164,28 @@ fn the_clock_block_names_each_cpu_and_what_holds_it() {
         request: 0x0000_3108, // min 8, max 49, epp 0
         throttle: 0,
         at_ns: 9_000_000_000,
+        fit_hit: 95,
+        fit_slow: 3,
+        fit_fast: 2,
     };
     let slow = FreqSample {
         khz: 400_000,
         busy_permille: 1000,
         ratio_now: 4,
-        request: 0x8000_0808,
+        request: 0x8014_0808, // desired 20
         throttle: THROTTLE_POWER,
         at_ns: 9_500_000_000,
+        ..Default::default()
     };
     let out = fmt_freq_block(
-        Some("Intel HWP perf 8..=49 EPP=0 turbo on".into()),
+        Some("Intel HWP perf 8..=49 EPP=0 turbo on; clock chosen by the hardware".into()),
         &[Some(fast), None, Some(slow)],
         10_000_000_000,
     );
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(
         lines[0],
-        "cpu clock:    Intel HWP perf 8..=49 EPP=0 turbo on"
+        "cpu clock:    Intel HWP perf 8..=49 EPP=0 turbo on; clock chosen by the hardware"
     );
     assert!(lines[1].contains("cpu0") && lines[1].contains(" 4700 MHz running"));
     assert!(lines[1].contains("awake  12.3 %"));
@@ -189,11 +193,18 @@ fn the_clock_block_names_each_cpu_and_what_holds_it() {
     assert!(lines[1].ends_with("(1.0 s ago)"), "{}", lines[1]);
     assert!(lines[2].contains("cpu1") && lines[2].contains("no reading yet"));
     assert!(lines[3].contains("  400 MHz running"));
-    assert!(lines[3].contains("request min 8 max 8 epp 128"));
+    assert!(lines[3].contains("request min 8 max 8 epp 128 desired 20"));
+    assert!(lines[1].contains("fit 95.0 %"));
+    assert!(!lines[3].contains("fit"));
     assert!(lines[3].contains("POWER-LIMITED"));
     assert_eq!(
         lines[4],
         "cpu MHz:      400..4700 across CPUs (clock while running, APERF/MPERF)"
+    );
+    assert_eq!(
+        lines[5],
+        "clock fit:    95.0 % of 100 busy ticks right; 3.0 % too slow (saturated), \
+         2.0 % too fast (MHz with no work)"
     );
 }
 
