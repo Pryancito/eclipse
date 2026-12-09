@@ -79,7 +79,7 @@ pub use executor::{masked_polls_opened, sched_stats};
 pub use runtime::{
     abandon_current_executor, abandon_current_task, abandon_executor_chain,
     abandon_executor_for_sp, affinity_changed, attribute_fault_stack_ptrs, begin_voluntary_yield,
-    check_current_executor_canary, check_current_executor_stack_proximity,
+    check_current_executor_canary, check_current_executor_stack_proximity, cpu_runnable,
     current_cpu_halt_polling, current_executor_abandonable, current_stack_top_looks_null,
     current_task_abandonable, end_voluntary_yield, fault_sp_abandonable, halt_poll_fit_stats,
     halt_poll_stats, handle_timeout, handoff_enabled, handoff_stats, heap_smash_suspected,
