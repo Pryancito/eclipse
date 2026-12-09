@@ -116,13 +116,10 @@ fn intel_cpufreq_reads_like_the_passive_driver() {
         attr_text(Attr::ScalingDriver, 0, &p, now),
         "intel_cpufreq\n"
     );
-    assert_eq!(
-        attr_text(Attr::ScalingGovernor, 0, &p, now),
-        "performance\n"
-    );
+    assert_eq!(attr_text(Attr::ScalingGovernor, 0, &p, now), "schedutil\n");
     assert_eq!(
         attr_text(Attr::ScalingAvailableGovernors, 0, &p, now),
-        "userspace powersave performance\n"
+        "userspace powersave performance schedutil\n"
     );
     assert_eq!(
         attr_text(Attr::CpuinfoTransitionLatency, 0, &p, now),
@@ -466,4 +463,13 @@ fn a_shell_redirect_truncates_writable_files_only() {
         .resize(0),
         Err(FsError::NotPermitted)
     );
+}
+
+#[test]
+fn schedutil_rate_limit_parses_like_kstrtouint() {
+    assert_eq!(parse_rate_limit("2000\n"), Ok(2000));
+    assert_eq!(parse_rate_limit("0"), Ok(0));
+    assert_eq!(parse_rate_limit("-1\n"), Err(FsError::InvalidParam));
+    assert_eq!(parse_rate_limit("1 \n"), Err(FsError::InvalidParam));
+    assert_eq!(parse_rate_limit(""), Err(FsError::InvalidParam));
 }

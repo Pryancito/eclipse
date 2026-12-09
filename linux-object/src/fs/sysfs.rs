@@ -136,6 +136,9 @@ mod ino {
     pub const CPUFREQ: usize = 27;
     /// `cpu/intel_pstate` or `cpu/amd_pstate` (a machine has one of them).
     pub const PSTATE: usize = 28;
+    /// `cpu/cpufreq/schedutil` (one for every policy: x86 has no per-policy
+    /// governor tunables).
+    pub const SCHEDUTIL: usize = 29;
 
     /// Plus the device's index on the bus.
     pub const PCI_DEV: usize = 0x1000;
