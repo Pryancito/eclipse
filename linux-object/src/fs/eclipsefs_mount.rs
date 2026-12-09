@@ -28,10 +28,12 @@ use core::any::Any;
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 use eclipsefs::{Compression, EclipseFS, Error as EfsError, FileKind};
-use lock::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use lock::Mutex;
 use rcore_fs::vfs::{
     FileSystem, FileType, FsError, FsInfo, INode, Metadata, PollStatus, Result, Timespec,
 };
+// `spin`'s, as `super::yielding` explains: the holder parks with it.
+use spin::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use zcore_drivers::scheme::BlockScheme;
 
 use super::block_mount::{backend_size, device_from_backend, MountBackend};

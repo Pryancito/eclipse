@@ -11,9 +11,29 @@
 //! These locks spin a little, as a spin lock does, and then give the CPU
 //! away between tries, the way the disk's wait does, so the holder and the
 //! driver it waits for run.
+//!
+//! # Not the kernel's own locks underneath
+//!
+//! A holder of these parks with them: that is what they are for. So they are
+//! `spin`'s locks, not `lock::Mutex`/`lock::RwLock`. Those `push_off`: they
+//! mask interrupts and count in the **CPU's** `lock::lock_depth()`, and a
+//! park takes neither with the frame. A flush of EclipseFS's buffer cache to
+//! a served NVMe parked with the cache's lock so, and the CPU it left went on
+//! with depth 1 for as long as the disk took: every fault there was refused
+//! containment (`zcore::oops`), every guard dropped there left interrupts
+//! masked, and the served disk said, on every boot of an installed system,
+//! that a request waited "with 1 kernel lock(s) held". A `spin` lock counts
+//! in `lock::spin_lock_depth()`, which the park takes with the frame and
+//! gives back when it is taken up (`vendor/PreemptiveScheduler`'s
+//! `sched_yield`), and masks nothing. Kernel code is not preempted from an
+//! interrupt, so a holder with interrupts open still runs until it lets go
+//! or parks; and a task that waits for it here gives the CPU away.
 
 use kernel_hal::thread::SyncWait;
-use lock::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use spin::{
+    mutex::{SpinMutex as Mutex, SpinMutexGuard as MutexGuard},
+    RwLock, RwLockReadGuard, RwLockWriteGuard,
+};
 
 /// Tries before the CPU is given away: a holder that does not wait for a
 /// disk lets go well before.
@@ -83,4 +103,75 @@ pub(crate) fn write<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 /// The shared side of `rw`, giving the CPU away while it waits.
 pub(crate) fn read<T>(rw: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     take(|| rw.try_read())
+}
+
+#[cfg(test)]
+mod tests {
+    //! Held, these count where a park takes them along: in `spin`'s count
+    //! (`lock::spin_lock_depth()` on bare metal), not in the CPU's
+    //! `lock::lock_depth()`.
+
+    extern crate std;
+
+    use super::*;
+    use core::cell::Cell;
+
+    std::thread_local! {
+        static HELD: Cell<i32> = const { Cell::new(0) };
+    }
+
+    fn acquiring() {
+        HELD.with(|h| h.set(h.get() + 1));
+    }
+
+    fn released() {
+        HELD.with(|h| h.set(h.get() - 1));
+    }
+
+    static HOOKS: spin::held::HostHooks = spin::held::HostHooks {
+        acquiring,
+        released,
+    };
+
+    fn held() -> i32 {
+        // Process-wide, and the same for every test that sets them: each
+        // thread counts its own.
+        spin::held::set_host_hooks(Some(&HOOKS));
+        HELD.with(|h| h.get())
+    }
+
+    #[test]
+    fn a_held_mutex_counts_as_a_spin_lock_the_park_takes_along() {
+        let before = held();
+        let m = YieldingMutex::new(1u32);
+        {
+            let g = m.lock();
+            assert_eq!(*g, 1);
+            assert_eq!(held(), before + 1);
+            assert!(m.try_lock().is_none());
+            assert_eq!(held(), before + 1, "a refused try takes its count back");
+        }
+        assert_eq!(held(), before);
+        assert!(m.try_lock().is_some());
+        assert_eq!(held(), before);
+    }
+
+    #[test]
+    fn a_held_rwlock_counts_as_a_spin_lock_the_park_takes_along() {
+        let before = held();
+        let rw = RwLock::new(0u32);
+        {
+            let r1 = read(&rw);
+            let r2 = read(&rw);
+            assert_eq!(*r1 + *r2, 0);
+            assert_eq!(held(), before + 2);
+        }
+        {
+            let mut w = write(&rw);
+            *w = 7;
+            assert_eq!(held(), before + 1);
+        }
+        assert_eq!(held(), before);
+        assert_eq!(*read(&rw), 7);
+    }
 }
