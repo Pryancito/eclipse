@@ -79,26 +79,6 @@ hal_fn_def! {
         /// (APERF/MPERF), or `None` where it cannot be measured.
         pub fn cpufreq_cur_khz(cpu: usize) -> Option<u32> { None }
 
-        /// The machine-wide switches of the frequency drivers
-        /// (`intel_pstate/`, `amd_pstate/`, `cpufreq/boost`), or `None`
-        /// where no driver family took the machine.
-        pub fn cpufreq_global() -> Option<common::cpufreq::Global> { None }
-
-        /// One write to a global switch, as the matching sysfs file does it.
-        pub fn cpufreq_update_global(setting: common::cpufreq::GlobalSetting) -> Result<(), common::cpufreq::SetError> {
-            Err(common::cpufreq::SetError::NotSupported)
-        }
-
-        /// `acpi-cpufreq`'s `cpuinfo_cur_freq`: the table frequency last
-        /// asked of `cpu`, in kHz.
-        pub fn cpufreq_table_cur_khz(cpu: usize) -> Option<u32> { None }
-
-        /// `cpufreq_update_util` for the calling CPU, with interrupts off:
-        /// the frequency driver's scheduler hook (`intel_pstate`'s
-        /// `hwp_dynamic_boost` and its powersave algorithm without HWP).
-        /// `iowait`: a task woke from I/O wait (`SCHED_CPUFREQ_IOWAIT`).
-        pub fn cpufreq_update_util(iowait: bool) {}
-
         /// Whether userspace may answer `getcpu` without a trap: the CPU has
         /// the instruction that reports it (`RDTSCP` on x86_64) and the kernel
         /// has written every CPU's own id where that instruction reads it.

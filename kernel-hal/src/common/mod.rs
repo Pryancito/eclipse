@@ -5,7 +5,6 @@ pub(super) mod thread;
 pub(super) mod vdso;
 pub(super) mod vm;
 
-pub mod acpi_pss;
 pub mod acpi_tables;
 pub mod addr;
 pub mod affinity_walk;
