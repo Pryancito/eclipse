@@ -161,6 +161,12 @@ mod ino {
     pub const MODULE_DIR: usize = 0x9000;
     /// Plus the CPU's number.
     pub const CPUFREQ_POLICY: usize = 0xA000;
+    /// `devices/system/cpu/cpuidle`.
+    pub const CPUIDLE: usize = 0xB000;
+    /// `cpuN/cpuidle`, plus the CPU's number.
+    pub const CPUIDLE_CPU: usize = 0xB100;
+    /// `cpuN/cpuidle/stateK`, plus `N * STATE_MAX + K`.
+    pub const CPUIDLE_STATE: usize = 0xC000;
 }
 
 /// `/sys/module`, the `nvidia.*` boot parameters as Linux publishes them.
@@ -169,6 +175,10 @@ mod module;
 /// `/sys/devices/system/cpu/cpufreq`, the policies of the CPU frequency
 /// drivers.
 mod cpufreq;
+
+/// `/sys/devices/system/cpu/cpuidle` and `cpuN/cpuidle`, the idle states and
+/// governor of `cpuidle`.
+mod cpuidle;
 
 /// Where an interface sits in the list `/sys/class/net` shows, which is all
 /// the identity it has: the node carries the name, not a number.
@@ -3155,6 +3165,7 @@ impl INode for SysDevicesSystemCpuDirINode {
                 FileType::File,
             ))),
             "cpufreq" => Ok(Arc::new(cpufreq::CpufreqDirINode)),
+            "cpuidle" if cpuidle::present() => Ok(Arc::new(cpuidle::CpuidleDirINode)),
             _ => {
                 // cpuN directories.
                 if let Some(idx) = name
@@ -3175,6 +3186,9 @@ impl INode for SysDevicesSystemCpuDirINode {
             .iter()
             .map(|s| String::from(*s))
             .collect();
+        if cpuidle::present() {
+            names.insert(1, String::from("cpuidle"));
+        }
         for cpu in 0..kernel_hal::cpu::cpu_count() as usize {
             names.push(format!("cpu{}", cpu));
         }
@@ -3218,6 +3232,7 @@ impl INode for SysCpuNDirINode {
                 attr: PmAttr::CpuOnline(self.cpu),
             })),
             "cpufreq" => cpufreq::cpu_link(self.cpu).ok_or(FsError::EntryNotFound),
+            "cpuidle" => cpuidle::cpu_dir(self.cpu).ok_or(FsError::EntryNotFound),
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -3225,6 +3240,9 @@ impl INode for SysCpuNDirINode {
         let mut names: Vec<&str> = Vec::new();
         if cpufreq::cpu_link(self.cpu).is_some() {
             names.push("cpufreq");
+        }
+        if cpuidle::cpu_dir(self.cpu).is_some() {
+            names.push("cpuidle");
         }
         if self.has_online() {
             names.push("online");
