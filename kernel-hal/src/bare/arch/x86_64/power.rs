@@ -853,7 +853,6 @@ pub(crate) fn thermal_governor_tick() {
     // under the new ceiling.
     GOV_CEILING[cpu].store(new_ceiling, Ordering::Relaxed);
     super::cpufreq::program(cpu);
-    super::cpufreq::sugov_sync(cpu);
 
     let now_throttled = new_ceiling < ceil_max;
     let was_throttled = GOV_THROTTLED[cpu].swap(now_throttled, Ordering::Relaxed);

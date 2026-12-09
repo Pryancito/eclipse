@@ -280,9 +280,6 @@ impl CpufreqDirINode {
             names.push(String::from("boost"));
         }
         names.extend(policy_cpus().iter().map(|c| format!("policy{}", c)));
-        if schedutil_in_use() {
-            names.push(String::from("schedutil"));
-        }
         names
     }
 }
@@ -311,7 +308,6 @@ impl INode for CpufreqDirINode {
             "." => Ok(Arc::new(CpufreqDirINode)),
             ".." => Ok(Arc::new(SysDevicesSystemCpuDirINode)),
             "boost" if has_global_boost() => Ok(Arc::new(GlobalAttrINode { attr: GAttr::Boost })),
-            "schedutil" if schedutil_in_use() => Ok(Arc::new(SchedutilDirINode)),
             _ => {
                 let cpu = name
                     .strip_prefix("policy")
@@ -327,104 +323,6 @@ impl INode for CpufreqDirINode {
     }
     fn get_entry(&self, id: usize) -> Result<String> {
         nth_entry(id, &self.names())
-    }
-}
-
-// ── cpufreq/schedutil/ ───────────────────────────────────────────────────────
-
-/// The governor's tunables directory exists while a policy runs it
-/// (`sugov_init` makes it for the first, `sugov_exit` drops it after the
-/// last); x86 has no per-policy governor, so it sits in `cpufreq/`.
-fn schedutil_in_use() -> bool {
-    policy_cpus().iter().any(|&c| {
-        kernel_hal::cpu::cpufreq_policy(c).is_some_and(|p| p.governor == Governor::Schedutil)
-    })
-}
-
-/// `cpufreq/schedutil/`.
-struct SchedutilDirINode;
-
-impl INode for SchedutilDirINode {
-    fn read_at(&self, _offset: usize, _buf: &mut [u8]) -> Result<usize> {
-        Err(FsError::IsDir)
-    }
-    fn write_at(&self, _offset: usize, _buf: &[u8]) -> Result<usize> {
-        Err(FsError::IsDir)
-    }
-    fn poll(&self) -> Result<PollStatus> {
-        dir_poll()
-    }
-    fn metadata(&self) -> Result<Metadata> {
-        Ok(dir_metadata(ino::SCHEDUTIL))
-    }
-    fn as_any_ref(&self) -> &dyn Any {
-        self
-    }
-    fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
-    }
-    fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
-        match name {
-            "." => Ok(Arc::new(SchedutilDirINode)),
-            ".." => Ok(Arc::new(CpufreqDirINode)),
-            "rate_limit_us" => Ok(Arc::new(RateLimitINode)),
-            _ => Err(FsError::EntryNotFound),
-        }
-    }
-    fn get_entry(&self, id: usize) -> Result<String> {
-        nth_entry(id, &[String::from("rate_limit_us")])
-    }
-}
-
-/// `rate_limit_us` as `rate_limit_us_store` takes it: `kstrtouint`, so a
-/// trailing newline is fine and anything else is `-EINVAL`.
-pub(super) fn parse_rate_limit(text: &str) -> Result<u32> {
-    let t = text.strip_suffix('\n').unwrap_or(text);
-    t.parse::<u32>().map_err(|_| FsError::InvalidParam)
-}
-
-/// `cpufreq/schedutil/rate_limit_us` (0644).
-struct RateLimitINode;
-
-impl INode for RateLimitINode {
-    fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
-        read_text(
-            &format!("{}\n", kernel_hal::schedutil::rate_limit_us()),
-            offset,
-            buf,
-        )
-    }
-
-    fn write_at(&self, _offset: usize, buf: &[u8]) -> Result<usize> {
-        let text = core::str::from_utf8(buf).map_err(|_| FsError::InvalidParam)?;
-        kernel_hal::schedutil::set_rate_limit_us(parse_rate_limit(text)?);
-        Ok(buf.len())
-    }
-
-    /// `>` in a shell opens with `O_TRUNC`; kernfs takes and drops it.
-    fn resize(&self, _len: usize) -> Result<()> {
-        Ok(())
-    }
-
-    fn poll(&self) -> Result<PollStatus> {
-        Ok(PollStatus {
-            read: true,
-            write: true,
-            error: false,
-            hangup: false,
-        })
-    }
-
-    fn metadata(&self) -> Result<Metadata> {
-        Ok(file_metadata(ino::SCHEDUTIL, 0o644))
-    }
-
-    fn as_any_ref(&self) -> &dyn Any {
-        self
-    }
-
-    fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
     }
 }
 

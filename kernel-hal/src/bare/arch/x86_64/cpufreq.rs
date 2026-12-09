@@ -37,7 +37,6 @@ use crate::common::cpufreq::{
     self, Driver, Family, Global, GlobalEffect, GlobalSetting, Governor, HwpBoost, PState,
     PerfScale, Policy, Pstates, Request, Sample, SetError, Setting, Status,
 };
-use crate::common::schedutil::{self, SchedutilDriver, SugovLimits};
 
 const MAX_CPUS: usize = 256;
 
@@ -499,7 +498,6 @@ pub(super) fn online(how: Online, epp_override: Option<u8>) {
     slot.policy = make_policy(&g, &hw, epp_override);
     drop(slot);
     program(cpu);
-    sugov_sync(cpu);
 }
 
 /// Copy what the tick reads out of the global state.
@@ -615,7 +613,6 @@ pub(crate) fn update(cpu: usize, s: Setting) -> Result<(), SetError> {
         }
     }
     kick(cpu);
-    sugov_sync(cpu);
     Ok(())
 }
 
@@ -650,7 +647,6 @@ pub(crate) fn update_global(s: GlobalSetting) -> Result<(), SetError> {
                 FAST_KHZ[cpu].store(0, Ordering::Relaxed);
                 BOOST_MIN[cpu].store(0, Ordering::Relaxed);
                 kick(cpu);
-                sugov_sync(cpu);
             }
         }
     }
@@ -670,7 +666,6 @@ fn refresh_all(g: &Global, boost: bool) {
         }
         drop(slot);
         kick(cpu);
-        sugov_sync(cpu);
     }
 }
 
@@ -909,8 +904,9 @@ pub(crate) fn update_util(iowait: bool) {
 /// schedutil's `cpufreq_driver_fast_switch` for `cpu`: the target goes in
 /// the policy's fast slot and the MSR is written on `cpu`. Returns the
 /// frequency chosen, in kHz (0 when `cpu` has no generic-governor policy).
+#[allow(dead_code)] // schedutil (phase 4) is the caller
 pub(crate) fn fast_switch(cpu: usize, target_khz: u32) -> u32 {
-    let Some(p) = try_policy(cpu).filter(|p| !p.driver.setpolicy()) else {
+    let Some(p) = policy(cpu).filter(|p| !p.driver.setpolicy()) else {
         return 0;
     };
     FAST_KHZ[cpu].store(target_khz.max(1), Ordering::Relaxed);
@@ -926,6 +922,7 @@ pub(crate) fn fast_switch(cpu: usize, target_khz: u32) -> u32 {
 /// schedutil's `cpufreq_driver_adjust_perf` (HWP `intel_cpufreq`,
 /// `amd-pstate` passive/guided): `false` where the driver has none.
 /// Must run on `cpu`.
+#[allow(dead_code)] // schedutil (phase 4) is the caller
 pub(crate) fn adjust_perf(cpu: usize, min_perf: u64, target_perf: u64, capacity: u64) -> bool {
     if cpu != this_cpu() || cpu >= MAX_CPUS {
         return false;
@@ -965,8 +962,9 @@ pub(crate) fn adjust_perf(cpu: usize, min_perf: u64, target_perf: u64, capacity:
 
 /// What schedutil needs to know of `cpu`'s policy:
 /// `(cur, min, max, cpuinfo_max)` in kHz.
+#[allow(dead_code)] // schedutil (phase 4) is the caller
 pub(crate) fn sugov_limits(cpu: usize) -> Option<(u32, u32, u32, u32)> {
-    let p = try_policy(cpu).filter(|p| !p.driver.setpolicy())?;
+    let p = policy(cpu).filter(|p| !p.driver.setpolicy())?;
     let cur = cur_khz(cpu).unwrap_or(p.min_khz());
     Some((cur, p.min_khz(), p.max_khz(), p.cpuinfo_max_khz()))
 }
@@ -975,67 +973,14 @@ pub(crate) fn sugov_limits(cpu: usize) -> Option<(u32, u32, u32, u32)> {
 /// `intel_cpufreq` with HWP 5000 (`INTEL_CPUFREQ_TRANSITION_DELAY_HWP`),
 /// without HWP 500, `amd-pstate` 1000, else the latency / 1000 (at least
 /// 1 µs), as `cpufreq_policy_transition_delay_us`.
+#[allow(dead_code)] // schedutil (phase 4) is the caller
 pub(crate) fn transition_delay_us(cpu: usize) -> u32 {
-    let Some(p) = try_policy(cpu) else { return 0 };
+    let Some(p) = policy(cpu) else { return 0 };
     match p.driver {
         Driver::IntelCpufreq if INTEL_HWP.load(Ordering::Relaxed) => 5000,
         Driver::IntelCpufreq => 500,
         Driver::AmdPstate => 1000,
         _ => (p.transition_latency_ns() / 1000).max(1),
-    }
-}
-
-/// `cpu`'s policy for the scheduler's side, which may run from the tick on
-/// top of a sysfs write holding the slot: `None` then, and that write ends
-/// in [`sugov_sync`], so the governor's next update applies it anyway.
-fn try_policy(cpu: usize) -> Option<Policy> {
-    if cpu >= MAX_CPUS {
-        return None;
-    }
-    SLOTS[cpu].try_lock()?.policy.map(overlay)
-}
-
-/// This driver as schedutil sees it (`cpufreq_driver` with `fast_switch`
-/// and `adjust_perf`).
-struct X86Sugov;
-
-impl SchedutilDriver for X86Sugov {
-    fn adjust_perf(&self, cpu: usize, min_perf: u32, target_perf: u32, capacity: u32) -> bool {
-        adjust_perf(cpu, min_perf as u64, target_perf as u64, capacity as u64)
-    }
-
-    fn fast_switch(&self, cpu: usize, target_khz: u32) -> u32 {
-        fast_switch(cpu, target_khz)
-    }
-
-    fn limits(&self, cpu: usize) -> Option<SugovLimits> {
-        sugov_limits(cpu).map(|(cur_khz, min_khz, max_khz, cpuinfo_max_khz)| SugovLimits {
-            cur_khz,
-            min_khz,
-            max_khz,
-            cpuinfo_max_khz,
-        })
-    }
-
-    fn transition_delay_us(&self, cpu: usize) -> u32 {
-        transition_delay_us(cpu)
-    }
-}
-
-static X86_SUGOV: X86Sugov = X86Sugov;
-
-/// After any change to `cpu`'s policy: `cpufreq_start_governor` /
-/// `cpufreq_stop_governor` when the governor became or stopped being
-/// `schedutil`, else `sugov_limits` (the next update applies the new limits
-/// whatever the rate limit). Also after the thermal governor moves the
-/// ceiling, which rewrote the request under the policy's own target.
-pub(super) fn sugov_sync(cpu: usize) {
-    let on = policy(cpu).is_some_and(|p| p.governor == Governor::Schedutil);
-    match (on, schedutil::active(cpu)) {
-        (true, false) => schedutil::start(cpu, &X86_SUGOV),
-        (true, true) => schedutil::limits_changed(cpu),
-        (false, true) => schedutil::stop(cpu),
-        (false, false) => {}
     }
 }
 

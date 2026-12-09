@@ -73,24 +73,24 @@ impl Driver {
 
     /// `scaling_available_governors`. A `setpolicy` driver lists its two
     /// policies; the others list every registered governor, in the order
-    /// Linux registers the ones built here (`schedutil` last).
+    /// Linux registers the ones built here.
     pub fn available_governors(self) -> &'static str {
         if self.setpolicy() {
             "performance powersave"
         } else {
-            "userspace powersave performance schedutil"
+            "userspace powersave performance"
         }
     }
 
     /// The governor a fresh policy starts with. `intel_pstate` and
     /// `amd-pstate-epp` start with `powersave`; a generic driver starts with
-    /// `CONFIG_CPU_FREQ_DEFAULT_GOV`, which is `schedutil` where the kernel
-    /// has it (`CPU_FREQ_DEFAULT_GOV_SCHEDUTIL`, the default when SMP).
+    /// `CONFIG_CPU_FREQ_DEFAULT_GOV`, which is `performance` on a kernel
+    /// without `schedutil`.
     pub fn default_governor(self) -> Governor {
         if self.setpolicy() {
             Governor::Powersave
         } else {
-            Governor::Schedutil
+            Governor::Performance
         }
     }
 
@@ -141,10 +141,6 @@ pub enum Governor {
     Powersave,
     /// The generic `userspace` governor: `scaling_setspeed` sets the target.
     Userspace,
-    /// `schedutil`: the scheduler's utilization chooses the frequency
-    /// (`kernel_hal::schedutil`), through the driver's fast switch or
-    /// `adjust_perf`.
-    Schedutil,
 }
 
 impl Governor {
@@ -153,7 +149,6 @@ impl Governor {
             Governor::Performance => "performance",
             Governor::Powersave => "powersave",
             Governor::Userspace => "userspace",
-            Governor::Schedutil => "schedutil",
         }
     }
 
@@ -165,10 +160,9 @@ impl Governor {
             "performance" => Governor::Performance,
             "powersave" => Governor::Powersave,
             "userspace" => Governor::Userspace,
-            "schedutil" => Governor::Schedutil,
             _ => return None,
         };
-        if driver.setpolicy() && matches!(g, Governor::Userspace | Governor::Schedutil) {
+        if driver.setpolicy() && g == Governor::Userspace {
             return None;
         }
         Some(g)
@@ -590,11 +584,6 @@ impl Policy {
             Governor::Performance => (max, Relation::H),
             Governor::Powersave => (min, Relation::L),
             Governor::Userspace => (self.setspeed_khz.clamp(min, max), Relation::L),
-            // Before schedutil's first update (`sugov_start` sets nothing),
-            // and when the policy is written again before the next one: the
-            // top, so a write never leaves the CPU slow until the governor
-            // runs (it runs at the next tick at the latest).
-            Governor::Schedutil => (max, Relation::H),
         }
     }
 
@@ -794,8 +783,7 @@ impl Policy {
     pub fn apply(&mut self, s: Setting) -> Result<(), SetError> {
         match s {
             Setting::Governor(g) => {
-                if self.driver.setpolicy() && matches!(g, Governor::Userspace | Governor::Schedutil)
-                {
+                if self.driver.setpolicy() && g == Governor::Userspace {
                     return Err(SetError::Invalid);
                 }
                 // `cpufreq_userspace_policy_start`: the speed starts at the
