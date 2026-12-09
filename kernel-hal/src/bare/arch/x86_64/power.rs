@@ -1,5 +1,5 @@
 //! x86_64 CPU power management: P-state scaling (Intel HWP / EPB, AMD CPPC) and
-//! the idle entry the `cpuidle` governor picks (see `super::intel_idle`).
+//! a deeper idle entry (MONITOR/MWAIT).
 //!
 //! ## Why this module exists
 //!
@@ -39,10 +39,10 @@
 //! * **Energy-Performance Bias.** The legacy pre-HWP Intel hint (Sandy Bridge …
 //!   Broadwell, and HWP parts that lack the EPP field) nudges the package's
 //!   internal P-state and turbo decisions; kept in step with the EPP preference.
-//! * **C-states.** `cpuidle` (`super::intel_idle`, the `menu`/`teo`
-//!   governors) parks an idle core in the MWAIT C-state its expected sleep
-//!   pays for, as Linux's `intel_idle` does; states that would stop the LAPIC
-//!   timer are only used where ARAT says it keeps running.
+//! * **MWAIT idle.** Where supported, park in C1E via MONITOR/MWAIT instead of
+//!   `hlt`, shedding a little more idle voltage. C1/C1E never stop the LAPIC
+//!   timer, so this stays correct with the kernel's tickless-idle scheduler
+//!   tick (which relies on the LAPIC timer to wake an idle CPU).
 //!
 //! Everything is gated on CPUID and the CPU vendor, and is **bare-metal only**:
 //! under any hypervisor the host owns the physical power state, so the whole
@@ -51,7 +51,7 @@
 //! implement the backing MSR.
 
 use core::arch::x86_64::__cpuid;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use lock::Mutex;
 use x86_64::registers::model_specific::Msr;
 
@@ -150,6 +150,13 @@ fn cap_at_base_clock() -> bool {
     })
 }
 
+// MWAIT idle hints (EAX). Bits [7:4] select the C-state, [3:0] the sub-state.
+// 0x00 = C1, 0x01 = C1E. We deliberately go no deeper than C1E: C3+ can gate
+// the LAPIC timer on parts without ARAT, and this kernel wakes idle CPUs from
+// that timer, so a deeper state risks an over-long sleep / missed tick.
+const MWAIT_HINT_C1: usize = 0x00;
+const MWAIT_HINT_C1E: usize = 0x01;
+
 /// Which P-state interface was enabled, for the boot log.
 #[derive(Clone, Copy)]
 enum PStateMech {
@@ -165,6 +172,21 @@ impl PStateMech {
         }
     }
 }
+
+// ── Idle state shared with `wait_for_interrupt` ─────────────────────────────
+/// Whether to idle via MONITOR/MWAIT (`true`) or fall back to `hlt` (`false`).
+static IDLE_USE_MWAIT: AtomicBool = AtomicBool::new(false);
+/// The MWAIT hint (C-state) chosen at init.
+static IDLE_MWAIT_HINT: AtomicUsize = AtomicUsize::new(MWAIT_HINT_C1);
+
+/// A cacheline that idle CPUs arm their MONITOR on. It is **never written**: we
+/// rely solely on interrupts to break MWAIT, so this just gives MONITOR a valid
+/// write-back address to watch. Aligned and padded to its own line so unrelated
+/// stores never spuriously trip the monitor. Many CPUs may monitor it at once;
+/// with no writes there are no store-wakeups, only the interrupt-wakeups we want.
+#[repr(align(64))]
+struct MonitorLine(AtomicU64);
+static IDLE_MONITOR: MonitorLine = MonitorLine(AtomicU64::new(0));
 
 /// Latches after the first CPU logs the power-management summary, so the APs
 /// (which all run identical hardware) don't repeat it N times.
@@ -462,7 +484,7 @@ unsafe fn set_energy_perf_bias() {
 // ── Public entry points ─────────────────────────────────────────────────────
 /// Configure CPU power management for the calling logical CPU. Safe to call on
 /// the BSP and on every AP — the HWP/CPPC/EPB MSRs are per-logical-CPU, so each
-/// core must run it. No-ops on
+/// core must run it; the MWAIT-idle decision is a global latched once. No-ops on
 /// a hypervisor or where CPUID reports the features absent.
 pub(super) fn init() {
     if hypervisor_present() {
@@ -541,108 +563,133 @@ pub(super) fn init() {
     // walk its ceiling down/up at runtime (see `thermal_governor_tick`).
     governor_init_cpu(pstate, has_hwp_epp);
 
-    log_summary_once(|| match pstate {
-        Some((mech, (lo, hi, capped))) => info!(
-            "power: {} enabled — autonomous P-state {}..={}{}, EPP={:#04x}{}",
-            mech.label(),
-            lo,
-            hi,
-            if capped {
-                " (noturbo: turbo/boost disabled)"
-            } else {
-                " (turbo/boost allowed)"
-            },
-            epp_now(),
-            if has_epb { " +EPB" } else { "" },
-        ),
-        None if other.is_some() => {
-            let (name, lo, hi) = other.unwrap();
-            info!(
-                "power: cpufreq {} — {}..={} MHz{}",
-                name,
+    // --- Idle C-state via MONITOR/MWAIT (cross-vendor) ---
+    let has_monitor = (leaf1.ecx & (1 << 3)) != 0;
+    let leaf5 = __cpuid(5);
+    let mwait_pm_ext = (leaf5.ecx & (1 << 0)) != 0; // MWAIT power-mgmt hints usable
+    let mwait_on = has_monitor && mwait_pm_ext;
+    if mwait_on {
+        // C1E lives as sub-state ≥1 of C1: only use it when CPUID.05H reports
+        // more than one C1 sub-state (EDX[7:4]); otherwise stick to plain C1.
+        let c1_substates = (leaf5.edx >> 4) & 0xf;
+        let hint = if c1_substates >= 2 {
+            MWAIT_HINT_C1E
+        } else {
+            MWAIT_HINT_C1
+        };
+        IDLE_MWAIT_HINT.store(hint, Ordering::Relaxed);
+        // MWAIT idle is left DISABLED: on real hardware the C-state it enters has
+        // been observed to stop the LAPIC, and with the kernel's tickless idle a
+        // timer-only wake is then lost — the machine hangs at boot right after
+        // the splash logo, before the shell prompt (QEMU never hit this because
+        // it idles via `hlt`). All idle paths therefore park in C1 via `hlt`,
+        // which never stops the LAPIC. Re-enabling MWAIT/C1E needs per-machine
+        // validation that the LAPIC keeps ticking.
+        //
+        // IDLE_USE_MWAIT.store(true, Ordering::Relaxed);  // intentionally off
+    }
+
+    log_summary_once(|| {
+        match pstate {
+            Some((mech, (lo, hi, capped))) => info!(
+                "power: {} enabled — autonomous P-state {}..={}{}, EPP={:#04x}{}",
+                mech.label(),
                 lo,
                 hi,
+                if capped {
+                    " (noturbo: turbo/boost disabled)"
+                } else {
+                    " (turbo/boost allowed)"
+                },
+                epp_now(),
                 if has_epb { " +EPB" } else { "" },
-            )
+            ),
+            None if other.is_some() => {
+                let (name, lo, hi) = other.unwrap();
+                info!(
+                    "power: cpufreq {} — {}..={} MHz{}",
+                    name,
+                    lo,
+                    hi,
+                    if has_epb { " +EPB" } else { "" },
+                )
+            }
+            None => info!(
+                "power: no OS P-state control ({}); left to firmware{}",
+                if intel {
+                    "Intel without HWP"
+                } else if amd {
+                    "AMD without CPPC"
+                } else {
+                    "unknown CPU vendor"
+                },
+                if has_epb { ", EPB set" } else { "" },
+            ),
         }
-        None => info!(
-            "power: no OS P-state control ({}); left to firmware{}",
-            if intel {
-                "Intel without HWP"
-            } else if amd {
-                "AMD without CPPC"
-            } else {
-                "unknown CPU vendor"
-            },
-            if has_epb { ", EPB set" } else { "" },
-        ),
+        // Report the idle path that is *actually* used, not merely what the CPU
+        // could do. MWAIT/C1E is currently force-disabled (`IDLE_USE_MWAIT` is
+        // never set) because the deeper C-state stops the LAPIC on some real
+        // hardware and the tickless-idle wake is then lost (boot hangs right
+        // after the splash logo). Logging "MONITOR/MWAIT" while really halting
+        // via `hlt` would send any boot-hang investigation down the wrong path,
+        // so key the message on the live flag.
+        if IDLE_USE_MWAIT.load(Ordering::Relaxed) {
+            let hint = IDLE_MWAIT_HINT.load(Ordering::Relaxed);
+            info!(
+                "power: idle via MONITOR/MWAIT ({})",
+                if hint == MWAIT_HINT_C1E { "C1E" } else { "C1" },
+            );
+        } else if mwait_on {
+            info!("power: idle via HLT (C1) — MWAIT/C1E available but disabled (LAPIC-safe)");
+        } else {
+            info!("power: idle via HLT (C1)");
+        }
     });
 }
 
-/// One idle period of the calling CPU, with interrupts off on entry: ask the
-/// `cpuidle` governor for a state (Linux's `cpuidle_idle_call`), stop the
-/// tick if it says so, enter the state, and tell the governor how long the
-/// CPU really slept. Without a driver (`cpuidle.off`, `idle=halt`) this is
-/// the plain `sti; hlt` it always was; `idle=poll` never halts.
-///
-/// `seal` arms the idle stack seal around the halt (see `hal_cpu_idle`).
-#[inline(never)]
-fn idle_period(seal: Option<usize>) {
-    use super::intel_idle;
-    use x86_64::instructions::interrupts;
-
-    if intel_idle::idle_poll() {
-        // `cpu_idle_poll`: interrupts on, spin, back to the caller's loop.
-        interrupts::enable();
-        core::hint::spin_loop();
-        interrupts::disable();
-        return;
-    }
-    let cpu = super::cpu::cpu_id() as usize;
-    let no_driver = || {
-        // The idle callback already stretched the tick (`timer_idle_enter`).
-        intel_idle::halt_sealed(seal);
-    };
-    if crate::cpuidle::driver().is_none() {
-        no_driver();
-        return;
-    }
-    let (timing, armed_before, next_before) = crate::timer::idle_timing();
-    let Some(sel) = crate::cpuidle::select(cpu, timing) else {
-        no_driver();
-        return;
-    };
-    // `tick_nohz_idle_stop_tick` / `tick_nohz_idle_retain_tick`.
-    let armed = if sel.stop_tick && !timing.tick_stopped {
-        crate::timer::idle_stop_tick();
-        crate::timer::armed_ns()
-    } else {
-        armed_before
-    };
-    let start = crate::hal_fn::timer::timer_now().as_nanos() as u64;
-    let exit = intel_idle::enter(cpu, &sel, seal);
-    let residency = exit.end_ns.saturating_sub(start);
-    // `tick_nohz_idle_got_tick`: the wake came when the timer was armed to
-    // fire, and what it was armed for was the tick, not a deadline.
-    let tick_wakeup = armed != 0 && exit.end_ns >= armed && armed < next_before;
-    crate::cpuidle::reflect(cpu, sel.index, residency, exit.poll_time_limit, tick_wakeup);
-}
-
-/// Idle the calling CPU until the next interrupt (`wait_for_interrupt`).
-/// Restores the caller's interrupt-enable state.
+/// Idle the calling CPU until the next interrupt. Replaces a bare `sti; hlt`:
+/// parks in C1E via MONITOR/MWAIT when available (cooler), else halts. Restores
+/// the caller's interrupt-enable state, matching `enable_and_hlt` semantics.
 pub(super) fn cpu_idle() {
     use x86_64::instructions::interrupts;
 
     let was_enabled = interrupts::are_enabled();
     let idle_start = crate::hal_fn::timer::timer_now();
-    interrupts::disable();
     crate::kstats::set_cpu_idle(true);
-    idle_period(None);
-    super::cpufreq::apply_pending();
-    crate::kstats::set_cpu_idle(false);
-    if was_enabled {
-        interrupts::enable();
+
+    if IDLE_USE_MWAIT.load(Ordering::Relaxed) {
+        let hint = IDLE_MWAIT_HINT.load(Ordering::Relaxed);
+        // Arm the monitor with interrupts masked so nothing slips between the
+        // MONITOR and the MWAIT, then `sti; mwait`: the one-instruction shadow
+        // after STI guarantees MWAIT is entered before any interrupt is taken,
+        // and a pending/new interrupt then breaks MWAIT — so no wake is ever
+        // lost (the same guarantee `enable_and_hlt`'s `sti; hlt` relies on).
+        interrupts::disable();
+        let monitor_addr = &IDLE_MONITOR as *const _ as usize;
+        unsafe {
+            core::arch::asm!(
+                "monitor",
+                in("rax") monitor_addr,
+                in("rcx") 0,
+                in("rdx") 0,
+                options(nostack, preserves_flags),
+            );
+            core::arch::asm!(
+                "sti; mwait",
+                in("rax") hint,
+                in("rcx") 0,
+                options(nostack),
+            );
+        }
+    } else {
+        interrupts::enable_and_hlt();
     }
+
+    if !was_enabled {
+        interrupts::disable();
+    }
+    crate::kstats::set_cpu_idle(false);
+
     let idle_ns = crate::hal_fn::timer::timer_now()
         .checked_sub(idle_start)
         .unwrap_or_default()
@@ -654,19 +701,18 @@ pub(super) fn cpu_idle() {
 /// scheduler can't depend on `kernel-hal` (that would be circular), so it calls
 /// this symbol — the same pattern as the `drivers_*` shims.
 ///
-/// The state comes from `cpuidle` ([`idle_period`]): C1 by HLT where there is
-/// no `intel_idle` table, the deeper MWAIT C-states where there is one. A
-/// state that would stop the LAPIC timer (deeper than C1 without ARAT) is
-/// never registered, because the tickless wake of this kernel rides on that
-/// timer: with it stopped the machine hung at boot right after the splash
-/// logo, the one time MWAIT was turned on unconditionally. Idle time is
-/// still accounted for `/proc/perf/kernel`.
+/// This deliberately parks in **C1 via a plain `sti; hlt`**, NOT the MONITOR/
+/// MWAIT C1E path: on some real hardware the deeper C-state MWAIT can enter
+/// stops the LAPIC, and with tickless idle a timer-only wake is then lost — the
+/// machine hangs at boot right after the splash logo, before the shell prompt
+/// ever appears (QEMU never hit this because it idles via `hlt`). C1 never stops
+/// the LAPIC, so the tickless wake is always delivered. Idle time is still
+/// accounted for `/proc/perf/kernel`.
 #[no_mangle]
 extern "C" fn hal_cpu_idle() {
     use x86_64::instructions::interrupts;
 
     let was_enabled = interrupts::are_enabled();
-    interrupts::disable();
     let start = crate::hal_fn::timer::timer_now();
     crate::kstats::set_cpu_idle(true);
     // Seal the stack window above this frame for the duration of the halt: the
@@ -681,21 +727,20 @@ extern "C" fn hal_cpu_idle() {
     // from the callee's RSP instead captured the outgoing-call slot and a
     // second wake IPI arriving mid-`call idle_stack_unseal` reported that
     // slot's legitimate re-push as corruption (see `idle_stack_seal`'s doc).
-    // `idle_period` and the state entry are calls, so their frames and
-    // locals are all below the anchor; the seal goes on and off around the
-    // halt instruction itself, inside them.
     let seal_anchor: u64 = 0;
-    idle_period(Some(&seal_anchor as *const u64 as usize));
+    super::trap::idle_stack_seal(&seal_anchor as *const u64 as usize);
+    interrupts::enable_and_hlt();
+    super::trap::idle_stack_unseal();
     // A policy written from another CPU kicked this one awake to apply it.
     super::cpufreq::apply_pending();
     // Keep the anchor's stack slot alive (and thus stable) across the sealed
     // window — without this the compiler may reuse it for a spill, putting a
     // legitimate write inside the sealed region.
     core::hint::black_box(&seal_anchor);
-    crate::kstats::set_cpu_idle(false);
-    if was_enabled {
-        interrupts::enable();
+    if !was_enabled {
+        interrupts::disable();
     }
+    crate::kstats::set_cpu_idle(false);
     let ns = crate::hal_fn::timer::timer_now()
         .checked_sub(start)
         .unwrap_or_default()
