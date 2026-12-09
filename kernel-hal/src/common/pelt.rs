@@ -72,7 +72,12 @@ pub fn decay_load(val: u64, n: u64) -> u64 {
         val >>= n / LOAD_AVG_PERIOD;
         n %= LOAD_AVG_PERIOD;
     }
-    ((val as u128 * RUNNABLE_AVG_YN_INV[n as usize] as u128) >> 32) as u64
+    let inv = RUNNABLE_AVG_YN_INV[n as usize] as u64;
+    if val >> 32 == 0 {
+        (val * inv) >> 32
+    } else {
+        ((val as u128 * inv as u128) >> 32) as u64
+    }
 }
 
 /// `__accumulate_pelt_segments`: the contribution of `d1` (the end of the
@@ -124,6 +129,7 @@ impl SchedAvg {
 
     /// `accumulate_sum`: decay what is there by the periods crossed and add
     /// this stretch. Returns the periods crossed.
+    #[inline(never)]
     fn accumulate_sum(&mut self, delta: u64, load: bool, runnable: u32, running: bool) -> u64 {
         let mut contrib = delta as u32;
         let delta = delta + self.period_contrib as u64;
@@ -140,7 +146,7 @@ impl SchedAvg {
         }
         self.period_contrib = rest as u32;
         if runnable != 0 {
-            self.runnable_sum += (runnable as u64 * contrib as u64) << SCHED_CAPACITY_SHIFT;
+            self.runnable_sum += runnable as u64 * contrib as u64;
         }
         if running {
             self.util_sum += contrib << SCHED_CAPACITY_SHIFT;
@@ -151,25 +157,42 @@ impl SchedAvg {
     /// `___update_load_sum`: bring the sums to `now` (ns of this entity's
     /// PELT clock). `load` is whether the entity is on a run queue at all
     /// (`se->on_rq`, or a run queue with weight), `runnable` how many
-    /// entities wanted the CPU, `running` whether one had it. True when a
+    /// entities wanted the CPU in 1/1024ths (Linux's `runnable << 10`, here
+    /// a fraction when it is the mean over the stretch), `running` whether
+    /// one had it. True when a
     /// period boundary was crossed and the averages must be recomputed.
+    ///
+    /// The common case, a stretch that ends inside the current period, is
+    /// `accumulate_sum` with no period crossed, done inline: on a thread
+    /// switch this runs twice, and the call was most of what PELT cost.
+    #[inline]
     pub fn update_load_sum(&mut self, now: u64, load: bool, runnable: u32, running: bool) -> bool {
         let delta = now.wrapping_sub(self.last_update_time) as i64;
-        if delta < 0 {
-            self.last_update_time = now;
+        if delta < 1024 {
+            if delta < 0 {
+                self.last_update_time = now;
+            }
             return false;
         }
         // ns to "us" (1024 ns), as Linux does.
         let delta = (delta as u64) >> 10;
-        if delta == 0 {
-            return false;
-        }
         self.last_update_time += delta << 10;
         let (runnable, running) = if load {
             (runnable, running)
         } else {
             (0, false)
         };
+        if delta + (self.period_contrib as u64) < 1024 {
+            // `accumulate_sum` with `periods == 0`: the stretch counts whole.
+            self.period_contrib += delta as u32;
+            if runnable != 0 {
+                self.runnable_sum += runnable as u64 * delta;
+            }
+            if running {
+                self.util_sum += (delta as u32) << SCHED_CAPACITY_SHIFT;
+            }
+            return false;
+        }
         self.accumulate_sum(delta, load, runnable, running) != 0
     }
 
@@ -181,6 +204,7 @@ impl SchedAvg {
     }
 
     /// Both, as `__update_load_avg_*` do: true when the averages moved.
+    #[inline]
     pub fn update(&mut self, now: u64, load: bool, runnable: u32, running: bool) -> bool {
         if self.update_load_sum(now, load, runnable, running) {
             self.update_load_avg();
@@ -232,6 +256,11 @@ pub struct RqPelt {
     /// The CPU is in its idle loop (`is_idle_task(rq->curr)`).
     pub idle: bool,
     pub avg: SchedAvg,
+    /// `h_nr_running` as last noted, the threads-times-ns it has added up
+    /// since the last update, and when it was noted.
+    pub nr: u32,
+    pub nr_acc: u64,
+    pub nr_mark: u64,
     started: bool,
 }
 
@@ -247,8 +276,30 @@ impl RqPelt {
             lost_idle_time: 0,
             idle: false,
             avg: SchedAvg::new(),
+            nr: 0,
+            nr_acc: 0,
+            nr_mark: 0,
             started: false,
         }
+    }
+
+    /// The number of threads on the queue changed to `nr` at `now`.
+    ///
+    /// Linux brings the run queue's signal up to date at every enqueue and
+    /// dequeue, because `runnable_avg` is a sum over the count. Here the
+    /// count is integrated instead (a multiply and an add per change) and
+    /// its mean over the stretch enters the signal at the next update --
+    /// the tick, an idle edge, a migration. Within one 1024 us period the
+    /// result is the same, since a period's contributions are not decayed
+    /// against each other; across periods it is the same total spread
+    /// evenly over the stretch, at most one tick long.
+    #[inline]
+    pub fn note_nr(&mut self, now: u64, nr: u32) {
+        if now > self.nr_mark {
+            self.nr_acc += self.nr as u64 * (now - self.nr_mark);
+            self.nr_mark = now;
+        }
+        self.nr = nr;
     }
 
     /// `update_rq_clock` + `update_rq_clock_pelt`: advance the clocks to
@@ -260,6 +311,7 @@ impl RqPelt {
             self.clock_task = now;
             self.clock_pelt = now;
             self.avg.last_update_time = now;
+            self.nr_mark = now;
             return;
         }
         let delta = now.saturating_sub(self.clock_task);
@@ -293,14 +345,27 @@ impl RqPelt {
         self.idle = false;
     }
 
-    /// `__update_load_avg_cfs_rq` with the CPU's own state: running while
-    /// not idle, runnable by `nr_running` (and by the kernel work that keeps
-    /// it busy with no thread queued, as a kernel thread would).
-    pub fn update_avg(&mut self, nr_running: u32) -> bool {
+    /// `__update_load_avg_cfs_rq` with the CPU's own state over the stretch
+    /// from `since` (wall ns of the last update) to the clock now: running
+    /// while not idle, runnable by the mean number of threads queued, never
+    /// less than one while it runs (the kernel work that keeps it busy with
+    /// no thread queued counts as a kernel thread would).
+    pub fn update_avg(&mut self, since: u64) -> bool {
+        let now = self.clock_task;
+        self.note_nr(now, self.nr);
+        let span = now.saturating_sub(since);
+        let mut runnable = if span == 0 {
+            self.nr << SCHED_CAPACITY_SHIFT
+        } else {
+            ((self.nr_acc << SCHED_CAPACITY_SHIFT) / span) as u32
+        };
+        self.nr_acc = 0;
         let running = !self.idle;
-        let runnable = nr_running.max(running as u32);
-        let now = self.pelt_now();
-        self.avg.update(now, runnable != 0, runnable, running)
+        if running {
+            runnable = runnable.max(SCHED_CAPACITY_SCALE);
+        }
+        let pelt_now = self.pelt_now();
+        self.avg.update(pelt_now, runnable != 0, runnable, running)
     }
 }
 
@@ -377,6 +442,7 @@ impl TaskPelt {
     /// `__update_load_avg_se` up to wall time `now`, the stretch since the
     /// last update spent running (its PELT clock scaled by the CPU's
     /// capacities) or not (following the wall clock).
+    #[inline]
     pub fn advance(&mut self, now: u64, running: bool, cpu_scale: u32, freq_scale: u32) -> bool {
         let delta = now.saturating_sub(self.wall);
         self.wall = self.wall.max(now);
@@ -386,9 +452,12 @@ impl TaskPelt {
             delta
         };
         let on_rq = self.on_rq;
-        let moved = self
-            .avg
-            .update(self.clock, on_rq, on_rq as u32, running && on_rq);
+        let moved = self.avg.update(
+            self.clock,
+            on_rq,
+            (on_rq as u32) << SCHED_CAPACITY_SHIFT,
+            running && on_rq,
+        );
         if moved {
             // `cfs_se_util_change`.
             self.util_est &= !UTIL_AVG_UNCHANGED;
@@ -450,8 +519,88 @@ impl TaskPelt {
 /// The `SCHED_CPUFREQ_IOWAIT` flag of `cpufreq_update_util`.
 pub const SCHED_CPUFREQ_IOWAIT: u32 = 1 << 0;
 
-static RQ: [lock::Mutex<RqPelt>; MAX_CORE_NUM] =
-    [const { lock::Mutex::new(RqPelt::new()) }; MAX_CORE_NUM];
+/// A bare spin lock: a flag and the data, nothing else. The kernel's own
+/// locks record their holders for diagnostics, which on a path taken at
+/// every thread switch cost more than the load tracking they guarded. Both
+/// users below are uncontended by construction (one CPU's run queue, one
+/// thread's signal); the flag is for the hosted build and for readers.
+pub struct RawSpin<T> {
+    locked: AtomicBool,
+    data: core::cell::UnsafeCell<T>,
+}
+
+// SAFETY: the data is only reached through `lock`, which excludes others.
+unsafe impl<T: Send> Sync for RawSpin<T> {}
+unsafe impl<T: Send> Send for RawSpin<T> {}
+
+pub struct RawSpinGuard<'a, T> {
+    lock: &'a RawSpin<T>,
+}
+
+impl<T> RawSpin<T> {
+    pub const fn new(v: T) -> Self {
+        RawSpin {
+            locked: AtomicBool::new(false),
+            data: core::cell::UnsafeCell::new(v),
+        }
+    }
+
+    #[inline]
+    pub fn lock(&self) -> RawSpinGuard<'_, T> {
+        while self
+            .locked
+            .compare_exchange_weak(false, true, Acquire, Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        RawSpinGuard { lock: self }
+    }
+}
+
+impl<T> core::ops::Deref for RawSpinGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        // SAFETY: held.
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<T> core::ops::DerefMut for RawSpinGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: held, and only once.
+        unsafe { &mut *self.lock.data.get() }
+    }
+}
+
+impl<T> Drop for RawSpinGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.lock.locked.store(false, Release);
+    }
+}
+
+/// Each CPU's run-queue signal. Only that CPU touches it, from thread
+/// context and from its own tick, so the lock is never contended: it is
+/// there for the hosted build, where every test thread is "CPU 0". Taken
+/// with interrupts off ([`with_rq`]) so the tick cannot land inside.
+static RQ: [RawSpin<RqPelt>; MAX_CORE_NUM] = [const { RawSpin::new(RqPelt::new()) }; MAX_CORE_NUM];
+
+/// Run `f` on `cpu`'s run queue with interrupts off.
+#[inline]
+fn with_rq<R>(cpu: usize, f: impl FnOnce(&mut RqPelt) -> R) -> R {
+    let was_on = crate::interrupt::intr_get();
+    if was_on {
+        crate::interrupt::intr_off();
+    }
+    let r = f(&mut RQ[cpu].lock());
+    if was_on {
+        crate::interrupt::intr_on();
+    }
+    r
+}
 /// `h_nr_running`: threads on each run queue, running or waiting.
 static NR_RUNNING: [AtomicU32; MAX_CORE_NUM] = [const { AtomicU32::new(0) }; MAX_CORE_NUM];
 /// `cfs_rq->avg.util_est`: the sum of the estimates of the threads queued.
@@ -554,16 +703,23 @@ pub fn idle_calls(cpu: usize) -> u64 {
 /// `now`, removed signals out, sums decayed and added. True when the CPU's
 /// utilization moved (`cfs_rq_util_change` is due).
 fn rq_update(cpu: usize, rq: &mut RqPelt, now: u64) -> bool {
+    let since = rq.clock_task;
     rq.update_clock(now, cpu_scale(cpu), freq_scale(cpu));
     let mut decayed = false;
-    let ru = REMOVED_UTIL[cpu].swap(0, Relaxed);
-    let rr = REMOVED_RUNNABLE[cpu].swap(0, Relaxed);
-    if ru != 0 || rr != 0 {
+    // Looked at before taken: nearly always nothing was removed.
+    if REMOVED_UTIL[cpu].load(Relaxed) != 0 || REMOVED_RUNNABLE[cpu].load(Relaxed) != 0 {
+        let ru = REMOVED_UTIL[cpu].swap(0, Relaxed);
+        let rr = REMOVED_RUNNABLE[cpu].swap(0, Relaxed);
         rq.avg.remove(ru, rr);
         decayed = true;
     }
-    decayed |= rq.update_avg(NR_RUNNING[cpu].load(Relaxed));
-    publish(cpu, rq);
+    decayed |= rq.update_avg(since);
+    // A change made from another CPU (a queued thread taken away) counts
+    // from here.
+    rq.nr = NR_RUNNING[cpu].load(Relaxed);
+    if decayed {
+        publish(cpu, rq);
+    }
     decayed
 }
 
@@ -572,29 +728,38 @@ fn publish(cpu: usize, rq: &RqPelt) {
     RUNNABLE_AVG[cpu].store(rq.avg.runnable_avg, Relaxed);
 }
 
+/// Whether each CPU is in its idle loop, as its run queue last saw: the
+/// cheap look that lets a repeated edge return before reading the clock.
+static IN_IDLE: [AtomicBool; MAX_CORE_NUM] = [const { AtomicBool::new(false) }; MAX_CORE_NUM];
+
 /// The calling CPU enters (`true`) or leaves its idle loop: the halt, and
 /// the poll before it (as Linux's `cpuidle-haltpoll` polls inside the idle
 /// task). Its run queue is brought up to now under the state it was in.
+/// Saying what is already so costs one load.
 pub fn cpu_set_idle(idle: bool) {
     let cpu = this_cpu();
-    if cpu >= MAX_CORE_NUM {
+    if cpu >= MAX_CORE_NUM || IN_IDLE[cpu].load(Relaxed) == idle {
         return;
     }
-    let now = now_ns();
-    let changed = {
-        let mut rq = RQ[cpu].lock();
+    cpu_set_idle_at(cpu, idle, now_ns());
+}
+
+fn cpu_set_idle_at(cpu: usize, idle: bool, now: u64) {
+    let changed = with_rq(cpu, |rq| {
         if rq.idle == idle && rq.started {
-            return;
+            IN_IDLE[cpu].store(idle, Relaxed);
+            return false;
         }
-        let changed = rq_update(cpu, &mut rq, now);
+        let changed = rq_update(cpu, rq, now);
         if idle {
             rq.enter_idle();
             IDLE_CALLS[cpu].fetch_add(1, Relaxed);
         } else {
             rq.exit_idle();
         }
+        IN_IDLE[cpu].store(idle, Relaxed);
         changed
-    };
+    });
     if changed {
         cpufreq_update_util(cpu, now, 0);
     }
@@ -608,10 +773,7 @@ pub fn tick() {
         return;
     }
     let now = now_ns();
-    {
-        let mut rq = RQ[cpu].lock();
-        rq_update(cpu, &mut rq, now);
-    }
+    with_rq(cpu, |rq| rq_update(cpu, rq, now));
     cpufreq_update_util(cpu, now, 0);
 }
 
@@ -677,8 +839,11 @@ pub enum PollEnd {
 }
 
 /// A thread's PELT signal, updated around each of its turns on a CPU.
+///
+/// Only the poll of the thread touches it (a task is polled on one CPU at a
+/// time), so the lock is uncontended but for a reader's snapshot.
 pub struct ThreadLoad {
-    inner: lock::Mutex<TaskPelt>,
+    inner: RawSpin<TaskPelt>,
 }
 
 impl Default for ThreadLoad {
@@ -690,7 +855,7 @@ impl Default for ThreadLoad {
 impl ThreadLoad {
     pub const fn new() -> Self {
         ThreadLoad {
-            inner: lock::Mutex::new(TaskPelt::new()),
+            inner: RawSpin::new(TaskPelt::new()),
         }
     }
 
@@ -703,18 +868,29 @@ impl ThreadLoad {
     /// since its last turn decays its signal; then, as `enqueue_task_fair`
     /// does, it is put on this CPU's run queue if it was asleep, and its
     /// signal is moved here if it was last on another CPU (removed from
-    /// that one, attached to this one) or is new.
-    pub fn run_begin(&self, now: u64) {
-        let cpu = this_cpu();
+    /// that one, attached to this one) or is new. A thread that was
+    /// preempted and resumes on the same CPU changes nothing on the run
+    /// queue, which is not touched.
+    /// `cpu` is the calling CPU.
+    pub fn run_begin(&self, cpu: usize, now: u64) {
         if cpu >= MAX_CORE_NUM {
             return;
         }
-        let cs = cpu_scale(cpu);
+        // A thread runs: the CPU is out of its idle loop, whatever path
+        // brought it here (the idle callback can find work after the poll).
+        if IN_IDLE[cpu].load(Relaxed) {
+            cpu_set_idle_at(cpu, false, now);
+        }
         let mut t = self.inner.lock();
         let migrated = t.cpu != Some(cpu as u16);
         if t.started {
-            t.advance(now, false, cs, freq_scale(cpu));
+            // Not running: the scales do not enter.
+            t.advance(now, false, SCHED_CAPACITY_SCALE, SCHED_CAPACITY_SCALE);
         }
+        if !migrated && t.on_rq {
+            return;
+        }
+        let cs = cpu_scale(cpu);
         if migrated {
             if let Some(old) = t.cpu {
                 let old = old as usize;
@@ -728,26 +904,29 @@ impl ThreadLoad {
                 }
             }
         }
-        let changed = {
-            let mut rq = RQ[cpu].lock();
-            let mut changed = rq_update(cpu, &mut rq, now);
+        // `util_est_enqueue`, then on the queue.
+        sat_add(&RQ_UTIL_EST[cpu], t.util_est_raw());
+        let nr = NR_RUNNING[cpu].fetch_add(1, Relaxed) + 1;
+        let changed = with_rq(cpu, |rq| {
+            if !migrated && t.started {
+                // A wake on the CPU it slept on: only the count changes.
+                rq.note_nr(now, nr);
+                return false;
+            }
+            // New here: the signal is brought up to now, then the thread's
+            // is attached (`attach_entity_load_avg`).
+            rq.note_nr(now, nr - 1);
+            rq_update(cpu, rq, now);
+            rq.note_nr(now, nr);
             if !t.started {
                 t.post_init(now, &rq.avg, cs);
             }
-            if migrated {
-                rq.avg.attach(t.avg.util_avg, t.avg.runnable_avg);
-                publish(cpu, &rq);
-                t.cpu = Some(cpu as u16);
-                changed = true;
-            }
-            if !t.on_rq {
-                // `util_est_enqueue`, then on the queue.
-                sat_add(&RQ_UTIL_EST[cpu], t.util_est_raw());
-                NR_RUNNING[cpu].fetch_add(1, Relaxed);
-                t.on_rq = true;
-            }
-            changed
-        };
+            rq.avg.attach(t.avg.util_avg, t.avg.runnable_avg);
+            publish(cpu, rq);
+            true
+        });
+        t.cpu = Some(cpu as u16);
+        t.on_rq = true;
         drop(t);
         if changed {
             cpufreq_update_util(cpu, now, 0);
@@ -757,7 +936,8 @@ impl ThreadLoad {
     /// The thread's turn ended at `now` after `run_ns` of it on the CPU
     /// (the rest it spent waiting inside the turn): its signal takes the
     /// running time, and the end decides whether it leaves the run queue.
-    pub fn run_end(&self, run_ns: u64, now: u64, how: PollEnd) {
+    /// `this` is the calling CPU.
+    pub fn run_end(&self, this: usize, run_ns: u64, now: u64, how: PollEnd) {
         let mut t = self.inner.lock();
         if !t.started {
             return;
@@ -765,38 +945,46 @@ impl ThreadLoad {
         let Some(cpu) = t.cpu.map(|c| c as usize) else {
             return;
         };
-        let here = cpu == this_cpu();
         let cs = cpu_scale(cpu);
-        let start = t.wall;
-        let run_until = start.saturating_add(run_ns).min(now);
+        let run_until = t.wall.saturating_add(run_ns).min(now);
         t.advance(run_until, true, cs, freq_scale(cpu));
-        t.advance(now, false, cs, freq_scale(cpu));
-        let mut changed = false;
-        if here {
-            let mut rq = RQ[cpu].lock();
-            changed = rq_update(cpu, &mut rq, now);
-            if how == PollEnd::Exit {
-                // Gone for good: its signal leaves with it.
-                rq.avg.remove(t.avg.util_avg, t.avg.runnable_avg);
-                publish(cpu, &rq);
-                changed = true;
-            }
-        } else if how == PollEnd::Exit {
-            sat_add(&REMOVED_UTIL[cpu], t.avg.util_avg);
-            sat_add(&REMOVED_RUNNABLE[cpu], t.avg.runnable_avg);
+        if run_until != now {
+            t.advance(now, false, cs, SCHED_CAPACITY_SCALE);
         }
-        if how != PollEnd::Preempted && t.on_rq {
+        if how == PollEnd::Preempted {
+            // Still on the queue: nothing changes for the CPU.
+            return;
+        }
+        let here = cpu == this;
+        let mut changed = false;
+        if t.on_rq {
             // `util_est_dequeue`, off the queue, `util_est_update`.
             sat_sub(&RQ_UTIL_EST[cpu], t.util_est_raw());
             sat_sub(&NR_RUNNING[cpu], 1);
             t.on_rq = false;
             t.util_est_update(how == PollEnd::Sleep, cs);
         }
+        if here {
+            let nr = NR_RUNNING[cpu].load(Relaxed);
+            changed = with_rq(cpu, |rq| {
+                rq.note_nr(now, nr);
+                if how == PollEnd::Exit {
+                    // Gone for good: its signal leaves with it.
+                    rq.avg.remove(t.avg.util_avg, t.avg.runnable_avg);
+                    publish(cpu, rq);
+                    return true;
+                }
+                false
+            });
+        } else if how == PollEnd::Exit {
+            sat_add(&REMOVED_UTIL[cpu], t.avg.util_avg);
+            sat_add(&REMOVED_RUNNABLE[cpu], t.avg.runnable_avg);
+        }
         if how == PollEnd::Exit {
             t.cpu = None;
         }
         drop(t);
-        if changed && here {
+        if changed {
             cpufreq_update_util(cpu, now, 0);
         }
     }

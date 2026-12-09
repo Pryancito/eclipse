@@ -264,3 +264,36 @@ fn time_running_backwards_is_ignored() {
         "under 1024 ns: nothing"
     );
 }
+
+#[test]
+fn many_small_stretches_sum_like_one() {
+    // Inside a period the inline path and `accumulate_sum` must agree, and
+    // across periods the result must not depend on how often it is updated
+    // within a period.
+    let mut a = SchedAvg::new();
+    let mut b = SchedAvg::new();
+    let mut now = 0u64;
+    for _ in 0..5000 {
+        now += 3 * 1024 + 512;
+        a.update(now, true, 1, true);
+    }
+    b.update(now, true, 1, true);
+    // 17.5 ms of running from nothing, in 5000 stretches or in one: the
+    // same 1 - y^17 of a CPU, give or take rounding.
+    assert!(
+        a.util_avg.abs_diff(b.util_avg) <= 2,
+        "{} {}",
+        a.util_avg,
+        b.util_avg
+    );
+    assert!((300..=330).contains(&b.util_avg), "{}", b.util_avg);
+    assert_eq!(a.last_update_time, b.last_update_time);
+    // Within one period: identical state.
+    let mut c = SchedAvg::new();
+    let mut d = SchedAvg::new();
+    for i in 1..=9u64 {
+        c.update_load_sum(i * 100 * 1024, true, 2, true);
+    }
+    d.update_load_sum(900 * 1024, true, 2, true);
+    assert_eq!(c, d);
+}

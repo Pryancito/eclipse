@@ -2391,7 +2391,9 @@ impl Future for ThreadSwitchFuture {
         let poll_start = kernel_hal::timer::timer_now();
         // PELT: the thread is on this CPU's run queue from here, and its
         // signal decays by the time since its last turn.
-        self.thread.load.run_begin(poll_start.as_nanos() as u64);
+        self.thread
+            .load
+            .run_begin(cpu, poll_start.as_nanos() as u64);
         let user_before = self.thread.get_time();
         let away_before = self.thread.away_ns.load(Ordering::Relaxed);
         // A yield another task's poll left on this CPU is not this one's.
@@ -2435,6 +2437,7 @@ impl Future for ThreadSwitchFuture {
         // PELT: the turn's CPU time into the signal; off the run queue if it
         // went to sleep or is gone.
         self.thread.load.run_end(
+            cpu,
             poll_ns,
             poll_end.as_nanos() as u64,
             if ret.is_ready() {

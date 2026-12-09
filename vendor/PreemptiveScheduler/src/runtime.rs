@@ -139,9 +139,11 @@ pub(crate) fn idle_work_pending() -> bool {
     f()
 }
 
-/// Told when this CPU's idle poll starts (`true`) and ends (`false`): the
-/// poll is part of the idle loop, as Linux's `cpuidle-haltpoll` polls inside
-/// the idle task, so the scheduler's load tracking counts it as idle.
+/// Told when this CPU's idle poll starts (`true`) and when it ends with
+/// work found (`false`): the poll is part of the idle loop, as Linux's
+/// `cpuidle-haltpoll` polls inside the idle task, so the scheduler's load
+/// tracking counts it as idle. A poll that runs out goes on to the halt,
+/// still idle, and the halt's own way out says when the CPU is busy again.
 /// Registered by the kernel next to the idle callback.
 static IDLE_POLL_HOOK: AtomicUsize = AtomicUsize::new(0);
 
@@ -1817,7 +1819,9 @@ pub(crate) fn halt_poll(cpu: usize, ready: impl Fn() -> bool, stop: impl Fn() ->
         }
     }
     POLLING_CPUS.fetch_and(!bit, Ordering::SeqCst);
-    idle_poll_edge(false);
+    if found {
+        idle_poll_edge(false);
+    }
     if found {
         HALT_POLL_HITS.fetch_add(1, Ordering::Relaxed);
     } else {
