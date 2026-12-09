@@ -3,8 +3,8 @@
 //! Same shape as `btrfs_mount`: the crate is a `&mut self` filesystem behind
 //! one lock, the VFS inodes are `(fs, ino)` pairs, and the block device is the
 //! very `DevAdapter` btrfs uses, so both get the same chunking and retries,
-//! with EclipseFS's writes held in memory until it syncs
-//! (`eclipsefs_writeback`).
+//! with EclipseFS's writes held in memory until it syncs and what it reads
+//! kept for the next read (`eclipsefs_cache`).
 //!
 //! Mount options (`-o`): `compress=zlib|lz4|zstd|no` (and `compress-force=`),
 //! `subvol=<path>` / `subvolid=<id>` for the subvolume to show as `/`,
@@ -36,7 +36,7 @@ use zcore_drivers::scheme::BlockScheme;
 
 use super::block_mount::{backend_size, device_from_backend, MountBackend};
 use super::btrfs_mount::DevAdapter;
-use super::eclipsefs_writeback::WriteBack;
+use super::eclipsefs_cache::BufferCache;
 use kernel_hal::user_path::{bytes_to_path, path_to_bytes as on_disk};
 
 fn map_err(e: EfsError) -> FsError {
@@ -238,12 +238,13 @@ impl EfsOptions {
 
 /// The device EclipseFS reads and writes: the mount's disk, behind the
 /// block cache and btrfs's chunking and retries, with its writes held in
-/// memory until the filesystem syncs ([`WriteBack`]).
+/// memory until the filesystem syncs and what it reads kept for the next
+/// read ([`BufferCache`]).
 pub(super) fn adapter(backend: &MountBackend) -> Result<Arc<dyn eclipsefs::BlockDevice>> {
     let size = backend_size(backend)?;
     let device = device_from_backend(backend)?;
     let disk: Arc<dyn eclipsefs::BlockDevice> = Arc::new(DevAdapter::new(device, size));
-    Ok(Arc::new(WriteBack::new(disk)))
+    Ok(Arc::new(BufferCache::new(disk)))
 }
 
 /// The other members of the volume `main` belongs to: the `device=` ones
