@@ -161,12 +161,13 @@ mod ino {
     pub const MODULE_DIR: usize = 0x9000;
     /// Plus the CPU's number.
     pub const CPUFREQ_POLICY: usize = 0xA000;
-    /// `devices/system/cpu/cpuidle`.
+    /// `devices/system/cpu/cpuidle`; its files follow it.
     pub const CPUIDLE: usize = 0xB000;
     /// `cpuN/cpuidle`, plus the CPU's number.
     pub const CPUIDLE_CPU: usize = 0xB100;
-    /// `cpuN/cpuidle/stateK`, plus `N * STATE_MAX + K`.
-    pub const CPUIDLE_STATE: usize = 0xC000;
+    /// `cpuN/cpuidle/stateK`, plus 16 * (`N * STATE_MAX + K`); its files
+    /// follow it.
+    pub const CPUIDLE_STATE: usize = 0x10_0000;
 }
 
 /// `/sys/module`, the `nvidia.*` boot parameters as Linux publishes them.

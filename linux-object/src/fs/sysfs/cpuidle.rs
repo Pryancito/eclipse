@@ -216,6 +216,11 @@ impl INode for GlobalAttrINode {
         cpuidle::set_governor(g);
         Ok(buf.len())
     }
+    /// `O_TRUNC` on a sysfs attribute is accepted and does nothing
+    /// (`kernfs_iop_setattr` ignores the size), so `echo x > file` works.
+    fn resize(&self, _len: usize) -> Result<()> {
+        Ok(())
+    }
     fn poll(&self) -> Result<PollStatus> {
         Ok(PollStatus {
             read: true,
@@ -225,7 +230,11 @@ impl INode for GlobalAttrINode {
         })
     }
     fn metadata(&self) -> Result<Metadata> {
-        Ok(file_metadata(0, self.attr.mode()))
+        let idx = GLOBAL_ATTRS
+            .iter()
+            .position(|(a, _)| *a == self.attr)
+            .unwrap_or(0);
+        Ok(file_metadata(ino::CPUIDLE + 1 + idx, self.attr.mode()))
     }
     fn as_any_ref(&self) -> &dyn Any {
         self
@@ -308,7 +317,7 @@ impl INode for StateDirINode {
     }
     fn metadata(&self) -> Result<Metadata> {
         Ok(dir_metadata(
-            ino::CPUIDLE_STATE + self.cpu * cpuidle::STATE_MAX + self.state,
+            ino::CPUIDLE_STATE + (self.cpu * cpuidle::STATE_MAX + self.state) * 16,
         ))
     }
     fn as_any_ref(&self) -> &dyn Any {
@@ -367,6 +376,11 @@ impl INode for StateAttrINode {
         }
         Ok(buf.len())
     }
+    /// `O_TRUNC` on a sysfs attribute is accepted and does nothing
+    /// (`kernfs_iop_setattr` ignores the size), so `echo x > file` works.
+    fn resize(&self, _len: usize) -> Result<()> {
+        Ok(())
+    }
     fn poll(&self) -> Result<PollStatus> {
         Ok(PollStatus {
             read: true,
@@ -376,7 +390,15 @@ impl INode for StateAttrINode {
         })
     }
     fn metadata(&self) -> Result<Metadata> {
-        Ok(file_metadata(0, self.attr.mode()))
+        let idx = STATE_ATTRS
+            .iter()
+            .position(|(a, _)| *a == self.attr)
+            .unwrap_or(0);
+        let dir = self.cpu * cpuidle::STATE_MAX + self.state;
+        Ok(file_metadata(
+            ino::CPUIDLE_STATE + dir * 16 + 1 + idx,
+            self.attr.mode(),
+        ))
     }
     fn as_any_ref(&self) -> &dyn Any {
         self
