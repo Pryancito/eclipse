@@ -295,6 +295,7 @@ impl Sugov {
 
     /// `sugov_update_single_freq`: the decision as a frequency, or `None`
     /// (rate limit, or nothing to change).
+    #[allow(clippy::too_many_arguments)]
     pub fn update_single_freq(
         &mut self,
         time: u64,

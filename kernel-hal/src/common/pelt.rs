@@ -268,6 +268,12 @@ pub struct RqPelt {
 /// idle (`update_idle_rq_clock_pelt`).
 const SATURATED_UTIL_SUM: u32 = ((LOAD_AVG_MAX - 1024) << SCHED_CAPACITY_SHIFT) - LOAD_AVG_MAX;
 
+impl Default for RqPelt {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RqPelt {
     pub const fn new() -> Self {
         RqPelt {
@@ -354,10 +360,9 @@ impl RqPelt {
         let now = self.clock_task;
         self.note_nr(now, self.nr);
         let span = now.saturating_sub(since);
-        let mut runnable = if span == 0 {
-            self.nr << SCHED_CAPACITY_SHIFT
-        } else {
-            ((self.nr_acc << SCHED_CAPACITY_SHIFT) / span) as u32
+        let mut runnable = match (self.nr_acc << SCHED_CAPACITY_SHIFT).checked_div(span) {
+            Some(mean) => mean as u32,
+            None => self.nr << SCHED_CAPACITY_SHIFT,
         };
         self.nr_acc = 0;
         let running = !self.idle;
