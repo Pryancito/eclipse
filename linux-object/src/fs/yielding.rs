@@ -80,7 +80,7 @@ fn take<G>(mut try_: impl FnMut() -> Option<G>) -> G {
 pub struct YieldingMutex<T>(Mutex<T>);
 
 impl<T> YieldingMutex<T> {
-    pub fn new(value: T) -> Self {
+    pub const fn new(value: T) -> Self {
         Self(Mutex::new(value))
     }
 
@@ -92,6 +92,35 @@ impl<T> YieldingMutex<T> {
     /// must not wait for anything.
     pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
         self.0.try_lock()
+    }
+}
+
+/// An [`RwLock`] whose two sides give the CPU away while they wait: for a
+/// lock held while a filesystem is asked something, as an open file's.
+pub struct YieldingRwLock<T>(RwLock<T>);
+
+impl<T> YieldingRwLock<T> {
+    pub fn new(value: T) -> Self {
+        Self(RwLock::new(value))
+    }
+
+    #[track_caller]
+    pub fn read(&self) -> RwLockReadGuard<'_, T> {
+        read(&self.0)
+    }
+
+    #[track_caller]
+    pub fn write(&self) -> RwLockWriteGuard<'_, T> {
+        write(&self.0)
+    }
+
+    /// The exclusive side if nobody holds the lock, without waiting.
+    pub fn try_write(&self) -> Option<RwLockWriteGuard<'_, T>> {
+        self.0.try_write()
+    }
+
+    pub fn get_mut(&mut self) -> &mut T {
+        self.0.get_mut()
     }
 }
 
