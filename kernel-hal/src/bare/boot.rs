@@ -154,10 +154,13 @@ hal_fn_impl! {
             // exactly the `null-range #PF ... rip=0x0` this used to produce on
             // roughly one riscv64 boot in five, once the guard bands started
             // installing instead of being refused.
-            PRIMARY_READY.store(true, Ordering::Release);
-            super::arch::primary_init();
+            // Before `arch::primary_init`: it starts the other CPUs, and each
+            // allocates its `/proc/perf/cpu` ring only if the switch is
+            // already latched (it was not, and only CPU 0 kept rows).
             crate::cpu_trace::configure(&super::arch::cmdline());
             crate::cpu_trace::init_cpu(crate::cpu::cpu_id() as usize);
+            PRIMARY_READY.store(true, Ordering::Release);
+            super::arch::primary_init();
         }
 
         fn secondary_init() {
