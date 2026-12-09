@@ -18,7 +18,6 @@ pub mod console;
 pub mod context;
 pub mod cpu_power;
 pub mod cpu_topology;
-pub mod cpufreq;
 pub mod deadline;
 pub mod dma_pin;
 pub mod dma_quarantine;

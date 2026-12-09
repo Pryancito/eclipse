@@ -133,7 +133,6 @@ mod ino {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub const FIRMWARE_EFI: usize = 25;
     pub const MODULE: usize = 26;
-    pub const CPUFREQ: usize = 27;
 
     /// Plus the device's index on the bus.
     pub const PCI_DEV: usize = 0x1000;
@@ -159,16 +158,10 @@ mod ino {
     pub const DRM_DIR_COMPUTE_ALIAS: usize = 0x8001;
     /// Plus twice the module's index (its `parameters/` is one more).
     pub const MODULE_DIR: usize = 0x9000;
-    /// Plus the CPU's number.
-    pub const CPUFREQ_POLICY: usize = 0xA000;
 }
 
 /// `/sys/module`, the `nvidia.*` boot parameters as Linux publishes them.
 mod module;
-
-/// `/sys/devices/system/cpu/cpufreq`, the policies of the CPU frequency
-/// drivers.
-mod cpufreq;
 
 /// Where an interface sits in the list `/sys/class/net` shows, which is all
 /// the identity it has: the node carries the name, not a number.
@@ -3154,7 +3147,6 @@ impl INode for SysDevicesSystemCpuDirINode {
                 &format!("{}\n", kernel_hal::config::MAX_CORE_NUM - 1),
                 FileType::File,
             ))),
-            "cpufreq" => Ok(Arc::new(cpufreq::CpufreqDirINode)),
             _ => {
                 // cpuN directories.
                 if let Some(idx) = name
@@ -3171,7 +3163,7 @@ impl INode for SysDevicesSystemCpuDirINode {
     }
     fn get_entry(&self, id: usize) -> Result<String> {
         // Aggregate files first, then one entry per CPU.
-        let mut names: Vec<String> = ["cpufreq", "online", "present", "possible", "kernel_max"]
+        let mut names: Vec<String> = ["online", "present", "possible", "kernel_max"]
             .iter()
             .map(|s| String::from(*s))
             .collect();
@@ -3217,19 +3209,12 @@ impl INode for SysCpuNDirINode {
             "online" if self.has_online() => Ok(Arc::new(PmAttrINode {
                 attr: PmAttr::CpuOnline(self.cpu),
             })),
-            "cpufreq" => cpufreq::cpu_link(self.cpu).ok_or(FsError::EntryNotFound),
             _ => Err(FsError::EntryNotFound),
         }
     }
     fn get_entry(&self, id: usize) -> Result<String> {
-        let mut names: Vec<&str> = Vec::new();
-        if cpufreq::cpu_link(self.cpu).is_some() {
-            names.push("cpufreq");
-        }
-        if self.has_online() {
-            names.push("online");
-        }
-        nth_entry(id, &names)
+        let names: &[&str] = if self.has_online() { &["online"] } else { &[] };
+        nth_entry(id, names)
     }
 }
 

@@ -91,24 +91,23 @@ const MSR_AMD_CPPC_REQUEST: u32 = 0xC001_02B2;
 // performance instead: ramp promptly to the ceiling under load, and let the
 // thermal governor — not a permanently throttled clock — handle heat.
 //
-// Energy-Performance Preference: since the `cpufreq` policies
-// (`super::cpufreq`), each CPU starts with the one firmware left in its
-// request register, as Linux's `intel_pstate` does (usually
-// `balance_performance`, 0x80), under the `powersave` governor; the
-// `performance` governor forces 0. `EPP=N` on the command line still sets
-// the starting value of every policy, and sysfs changes it at run time.
+// Energy-Performance Preference written into the HWP/CPPC request [31:24]:
+//   0x00 = maximum performance … 0xFF = maximum power saving.
+// To trade speed back for a cooler package without a rebuild, boot with
+// `EPP=128` (balanced: what Linux boots a desktop with) or anything up to
+// `EPP=255` (max saving), or with `noturbo` to shed the turbo bins alone (the
+// governor still walks the ceiling down when hot). The two can be combined.
+const EPP_PREF: u64 = 0x00;
 
-/// `EPP=N` from the kernel command line, if it says. Parsed once by `init`.
-fn epp_cmdline() -> Option<u8> {
-    static PREF: spin::Once<Option<u8>> = spin::Once::new();
-    *PREF.call_once(|| cpu_power::epp_wanted(&super::cmdline()).map(|v| v as u8))
-}
-
-/// The policy's preference on this CPU for the boot log (0 without one).
-fn epp_now() -> u8 {
-    super::cpufreq::policy(lock::current_cpu_id() as usize)
-        .map(|p| p.request_epp())
-        .unwrap_or(0)
+/// The preference this boot runs with: `EPP=N` from the kernel command line,
+/// [`EPP_PREF`] when it does not say.
+///
+/// Parsed once, by `init` on the first CPU to come through it: the governor
+/// asks again from the timer interrupt every time it moves a ceiling, and
+/// must find the answer already there.
+fn epp_pref() -> u64 {
+    static PREF: spin::Once<u64> = spin::Once::new();
+    *PREF.call_once(|| cpu_power::epp_wanted(&super::cmdline()).unwrap_or(EPP_PREF))
 }
 
 // Whether to cap the maximum P-state at the CPU's *guaranteed* (base) clock
@@ -120,17 +119,6 @@ fn epp_now() -> u8 {
 // and is worth 20-30% single-thread throughput on a typical desktop part, so
 // turbo is now the default. `noturbo` (or `turbo=off`) on the kernel cmdline
 // restores the old base-clock cap for machines with inadequate cooling.
-/// Turbo off for this boot: `noturbo` on the command line, or firmware's
-/// "turbo disabled" in `MSR_MISC_ENABLE[38]`, which `intel_pstate` reads the
-/// same way (`no_turbo` then reads 1).
-fn no_turbo() -> bool {
-    const IA32_MISC_ENABLE: u32 = 0x1A0;
-    const TURBO_DISABLE: u64 = 1 << 38;
-    // SAFETY: IA32_MISC_ENABLE exists on every Intel 64 part; only read there.
-    cap_at_base_clock()
-        || (is_intel() && unsafe { Msr::new(IA32_MISC_ENABLE).read() } & TURBO_DISABLE != 0)
-}
-
 fn cap_at_base_clock() -> bool {
     // Parsed once; every logical CPU (BSP + APs) asks during its power init.
     static CAP: spin::Once<bool> = spin::Once::new();
@@ -354,19 +342,16 @@ unsafe fn enable_hwp(has_epp: bool) -> (u8, u8, bool) {
     Msr::new(IA32_PM_ENABLE).write(HWP_ENABLE);
 
     let caps = cpu_power::hwp_caps(Msr::new(IA32_HWP_CAPABILITIES).read());
-    let (max, cap) = cpu_power::ceiling(no_turbo(), caps);
-    // What firmware left in the preference field, before anything of ours is
-    // written: the policy's `default` (`intel_pstate_hwp_enable`).
-    let firmware_epp = (Msr::new(IA32_HWP_REQUEST).read() >> 24) as u8;
-    super::cpufreq::online(
-        false,
-        caps,
-        super::cpufreq::intel_scale(),
-        cap,
-        firmware_epp,
-        has_epp,
-        epp_cmdline(),
-    );
+    // Cap the ceiling at the base clock to disable turbo.
+    let (max, cap) = cpu_power::ceiling(cap_at_base_clock(), caps);
+
+    // Minimum = lowest → an idle core may drop to its lowest P-state (coolest).
+    // Maximum = max    → the ceiling (base clock when turbo is capped).
+    // EPP only exists when CPUID.06H:EAX[10] is set; otherwise bits [31:24] are
+    // reserved-zero and IA32_ENERGY_PERF_BIAS provides the bias instead.
+    let epp = if has_epp { epp_pref() } else { 0 };
+    Msr::new(IA32_HWP_REQUEST).write(cpu_power::hwp_request(caps.lowest, max, epp));
+
     (caps.lowest, max, cap)
 }
 
@@ -379,37 +364,26 @@ unsafe fn enable_amd_cppc() -> (u8, u8, bool) {
     Msr::new(MSR_AMD_CPPC_ENABLE).write(1);
 
     let caps = cpu_power::cppc_caps(Msr::new(MSR_AMD_CPPC_CAP1).read());
-    let (max, cap) = cpu_power::ceiling(no_turbo(), caps);
-    let firmware_epp = (Msr::new(MSR_AMD_CPPC_REQUEST).read() >> 24) as u8;
-    super::cpufreq::online(
-        true,
-        caps,
-        super::cpufreq::amd_scale(caps.base),
-        cap,
-        firmware_epp,
-        true,
-        epp_cmdline(),
-    );
+    // Cap the ceiling at nominal (base) to disable Precision Boost.
+    let (max, cap) = cpu_power::ceiling(cap_at_base_clock(), caps);
+
+    // Out-of-range fields are clamped by hardware to [lowest, highest].
+    Msr::new(MSR_AMD_CPPC_REQUEST).write(cpu_power::cppc_request(caps.lowest, max, epp_pref()));
+
     (caps.lowest, max, cap)
 }
 
-/// The legacy Intel Energy-Performance Bias hint, as Linux's `intel_epb`
-/// sets it at boot: `EPP=N` asks for the hint that matches it; otherwise a
-/// firmware value of 0 (performance) becomes 6 (`ENERGY_PERF_BIAS_NORMAL`)
-/// and any other is left alone. Reserved bits are kept.
+/// Set the legacy Intel Energy-Performance Bias hint, preserving reserved bits.
+/// IA32_ENERGY_PERF_BIAS[3:0]: 0 = performance … 15 = power saving (max); kept
+/// in step with the preference byte, and only consulted on older parts
+/// without HWP-EPP.
 ///
 /// SAFETY: writes IA32_ENERGY_PERF_BIAS, valid only when CPUID.06H:ECX[3] is
 /// set (checked by the caller).
 unsafe fn set_energy_perf_bias() {
-    const ENERGY_PERF_BIAS_NORMAL: u64 = 6;
     let mut msr = Msr::new(IA32_ENERGY_PERF_BIAS);
-    let old = msr.read();
-    let hint = match epp_cmdline() {
-        Some(e) => cpu_power::epb_for(e as u64),
-        None if old & 0xf == 0 => ENERGY_PERF_BIAS_NORMAL,
-        None => return,
-    };
-    msr.write((old & !0xf) | hint);
+    let value = (msr.read() & !0xf) | cpu_power::epb_for(epp_pref());
+    msr.write(value);
 }
 
 // ── Public entry points ─────────────────────────────────────────────────────
@@ -425,8 +399,8 @@ pub(super) fn init() {
         return;
     }
 
-    // Latched here, before any policy is made from it.
-    let _ = epp_cmdline();
+    // Latched here, with interrupts yet to matter, for the governor to read.
+    let epp = epp_pref();
 
     let intel = is_intel();
     let amd = !intel && is_amd();
@@ -495,7 +469,7 @@ pub(super) fn init() {
                 } else {
                     " (turbo/boost allowed)"
                 },
-                epp_now(),
+                epp,
                 if has_epb { " +EPB" } else { "" },
             ),
             None => info!(
@@ -615,8 +589,6 @@ extern "C" fn hal_cpu_idle() {
     super::trap::idle_stack_seal(&seal_anchor as *const u64 as usize);
     interrupts::enable_and_hlt();
     super::trap::idle_stack_unseal();
-    // A policy written from another CPU kicked this one awake to apply it.
-    super::cpufreq::apply_pending();
     // Keep the anchor's stack slot alive (and thus stable) across the sealed
     // window — without this the compiler may reuse it for a spill, putting a
     // legitimate write inside the sealed region.
@@ -728,13 +700,26 @@ fn governor_temperature_mc() -> Option<i32> {
     }
 }
 
-/// The thermal governor's ceiling on `cpu`, for the `cpufreq` policy to
-/// hold its maximum under; 255 (none) before the governor knows the CPU.
-pub(super) fn thermal_ceiling(cpu: usize) -> u8 {
-    if cpu < GOV_MAX_CPUS && GOV_VALID[cpu].load(Ordering::Acquire) {
-        GOV_CEILING[cpu].load(Ordering::Relaxed)
-    } else {
-        u8::MAX
+/// Program a new P-state ceiling (max field) on the calling CPU, keeping the
+/// floor at `lowest` and the preference byte — same request layout as
+/// `enable_hwp` / `enable_amd_cppc`, just with an adjusted maximum.
+///
+/// SAFETY: writes IA32_HWP_REQUEST / MSR_AMD_CPPC_REQUEST; valid only when the
+/// matching mechanism is active (gated via `GOV_MECH` by the caller).
+unsafe fn governor_program_ceiling(mech: u8, lowest: u8, max: u8) {
+    match mech {
+        1 => {
+            let epp = if GOV_HAS_EPP.load(Ordering::Relaxed) {
+                epp_pref()
+            } else {
+                0
+            };
+            Msr::new(IA32_HWP_REQUEST).write(cpu_power::hwp_request(lowest, max, epp));
+        }
+        2 => {
+            Msr::new(MSR_AMD_CPPC_REQUEST).write(cpu_power::cppc_request(lowest, max, epp_pref()));
+        }
+        _ => {}
     }
 }
 
@@ -778,10 +763,8 @@ pub(crate) fn thermal_governor_tick() {
             None => return, // inside the band, or already at the end
         };
 
-    // The policy writes the request: its own limits and preference, held
-    // under the new ceiling.
+    unsafe { governor_program_ceiling(mech, lowest, new_ceiling) };
     GOV_CEILING[cpu].store(new_ceiling, Ordering::Relaxed);
-    super::cpufreq::program(cpu);
 
     let now_throttled = new_ceiling < ceil_max;
     let was_throttled = GOV_THROTTLED[cpu].swap(now_throttled, Ordering::Relaxed);
