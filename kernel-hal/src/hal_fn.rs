@@ -62,6 +62,15 @@ hal_fn_def! {
         /// P-state control is active (non-HWP/CPPC parts, or under a hypervisor).
         pub fn pstate_governor_summary() -> Option<(u32, u8, u8)> { None }
 
+        /// The clock `cpu` really ran at over its last sampled window
+        /// (APERF/MPERF), or `None` where the counters cannot be read: no
+        /// such CPU, a hypervisor, or no window closed yet.
+        pub fn cpu_freq_sample(cpu: usize) -> Option<common::cpu_power::FreqSample> { None }
+
+        /// One line on how this boot drives the CPU clock (HWP/CPPC bounds,
+        /// EPP, turbo, thermal governor), or `None` where the OS does not.
+        pub fn cpu_power_policy() -> Option<String> { None }
+
         /// Whether userspace may answer `getcpu` without a trap: the CPU has
         /// the instruction that reports it (`RDTSCP` on x86_64) and the kernel
         /// has written every CPU's own id where that instruction reads it.

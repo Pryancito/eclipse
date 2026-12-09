@@ -239,6 +239,85 @@ pub fn next_ceiling(
     }
 }
 
+// ── what the core really ran at ─────────────────────────────────────────────
+
+/// One reading of how fast a CPU really ran, taken by that CPU from its own
+/// counters over the last few hundred milliseconds it had a timer tick.
+///
+/// `IA32_APERF` counts the clocks the core really ran and `IA32_MPERF` counts
+/// at the fixed TSC rate, both only while the core is awake (C0), so
+/// `tsc * dAPERF / dMPERF` is the clock while running -- the number Linux puts
+/// in `/proc/cpuinfo` -- whatever HWP, turbo, a power limit or the thermal
+/// circuit did to it, and `dMPERF / dTSC` is how much of the window it was
+/// awake at all.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FreqSample {
+    /// Average clock while running, in kHz.
+    pub khz: u32,
+    /// Share of the window spent awake, in thousandths.
+    pub busy_permille: u16,
+    /// `IA32_PERF_STATUS`[15:8] when the window closed: the ratio the core
+    /// was at that instant (x 100 MHz on every Intel core since Sandy Bridge).
+    pub ratio_now: u8,
+    /// The `IA32_HWP_REQUEST` (or AMD CPPC request) as the hardware holds it,
+    /// read back, or 0 without OS P-state control.
+    pub request: u64,
+    /// [`THROTTLE_THERMAL`] / [`THROTTLE_POWER`]: what `IA32_THERM_STATUS`
+    /// said was holding the clock down when the window closed.
+    pub throttle: u8,
+    /// Boot-clock time the window closed, in nanoseconds.
+    pub at_ns: u64,
+}
+
+/// `IA32_THERM_STATUS`[0]: the thermal circuit is throttling the core now.
+pub const THROTTLE_THERMAL: u8 = 1 << 0;
+/// `IA32_THERM_STATUS`[10]: a power limit (PL1/PL2, the VR) holds it now.
+pub const THROTTLE_POWER: u8 = 1 << 1;
+
+/// The throttle bits of [`FreqSample`] out of `IA32_THERM_STATUS`.
+pub fn throttle_bits(therm_status: u64) -> u8 {
+    let mut t = 0;
+    if therm_status & 1 != 0 {
+        t |= THROTTLE_THERMAL;
+    }
+    if therm_status & (1 << 10) != 0 {
+        t |= THROTTLE_POWER;
+    }
+    t
+}
+
+/// The clock while running, in kHz, or `None` when the window saw no awake
+/// time at all (a CPU that slept through it has no clock to report).
+pub fn running_khz(tsc_khz: u64, d_aperf: u64, d_mperf: u64) -> Option<u32> {
+    if d_mperf == 0 {
+        return None;
+    }
+    let khz = (tsc_khz as u128 * d_aperf as u128) / d_mperf as u128;
+    Some(khz.min(u32::MAX as u128) as u32)
+}
+
+/// How much of the window the core was awake, in thousandths.
+pub fn busy_permille(d_mperf: u64, d_tsc: u64) -> u16 {
+    if d_tsc == 0 {
+        return 0;
+    }
+    ((d_mperf as u128 * 1000) / d_tsc as u128).min(1000) as u16
+}
+
+/// Whether the boot asked for the kernel's own thermal governor
+/// (`THERMGOV=1`).
+///
+/// Off unless asked, the way Linux runs: `intel_pstate` and `amd_pstate`
+/// never lower a ceiling for heat; the CPU's own thermal circuit throttles at
+/// its throttle point. The governor here began walking at TjMax - 12 and only
+/// walked back up below TjMax - 22, so a desktop part that touched 88 degrees
+/// once and then sat at 80-85 under load -- ordinary for one with a modest
+/// cooler -- stayed at its slowest clock, a few hundred MHz, for as long as
+/// it stayed warm.
+pub fn thermal_governor_wanted(cmdline: &str) -> bool {
+    crate::cmdline::flag(cmdline, "THERMGOV")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -642,5 +721,54 @@ mod tests {
         }
         assert_eq!(ceiling, ceil_max);
         assert_eq!(up, 9);
+    }
+
+    // ── the clock a core really ran at ──────────────────────────────────────
+
+    #[test]
+    fn aperf_over_mperf_scales_the_tsc_clock() {
+        // A 3 GHz TSC; the core ran 4.5 GHz turbo while awake.
+        assert_eq!(running_khz(3_000_000, 450, 300), Some(4_500_000));
+        // ...or 800 MHz, the floor of a throttled part.
+        assert_eq!(running_khz(3_000_000, 80, 300), Some(800_000));
+        // A window it slept through entirely has no clock.
+        assert_eq!(running_khz(3_000_000, 0, 0), None);
+        // Counters big enough to overflow a u64 product still divide.
+        assert_eq!(
+            running_khz(3_000_000, u64::MAX / 2, u64::MAX / 2),
+            Some(3_000_000)
+        );
+    }
+
+    #[test]
+    fn busy_is_awake_time_over_wall_time() {
+        assert_eq!(busy_permille(250, 1000), 250);
+        assert_eq!(busy_permille(0, 1000), 0);
+        assert_eq!(busy_permille(5, 0), 0);
+        // MPERF a hair ahead of the TSC read is still "all of it".
+        assert_eq!(busy_permille(1001, 1000), 1000);
+    }
+
+    #[test]
+    fn throttle_bits_are_the_two_live_status_bits() {
+        assert_eq!(throttle_bits(0), 0);
+        assert_eq!(throttle_bits(1), THROTTLE_THERMAL);
+        assert_eq!(throttle_bits(1 << 10), THROTTLE_POWER);
+        // The sticky log bits (1, 11) say "happened since cleared", not "now".
+        assert_eq!(throttle_bits((1 << 1) | (1 << 11)), 0);
+        assert_eq!(
+            throttle_bits(0x8840_0401),
+            THROTTLE_THERMAL | THROTTLE_POWER
+        );
+    }
+
+    #[test]
+    fn the_thermal_governor_is_off_unless_asked() {
+        assert!(!thermal_governor_wanted(""));
+        assert!(!thermal_governor_wanted("LOG=warn:EPP=128"));
+        assert!(!thermal_governor_wanted("THERMGOV=0"));
+        assert!(thermal_governor_wanted("THERMGOV=1"));
+        assert!(thermal_governor_wanted("LOG=warn:THERMGOV"));
+        assert!(!thermal_governor_wanted("ROOT=THERMGOV=1"));
     }
 }

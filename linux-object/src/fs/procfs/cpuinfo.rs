@@ -44,7 +44,11 @@ pub(super) fn proc_cpuinfo_content() -> String {
                 i,
                 vendor,
                 brand,
-                kernel_hal::cpu::cpu_frequency() as f64,
+                // What the core really ran at, as Linux reports it (APERF/
+                // MPERF); the TSC clock where that cannot be read (a VM).
+                kernel_hal::cpu::cpu_freq_sample(i)
+                    .map(|f| f.khz as f64 / 1000.0)
+                    .unwrap_or(kernel_hal::cpu::cpu_frequency() as f64),
                 cpu_count,
                 i,
                 cpu_count,

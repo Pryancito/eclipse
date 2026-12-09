@@ -920,6 +920,10 @@ hal_fn_impl! {
             // package is hot but there are no expiring timers).
             #[cfg(target_arch = "x86_64")]
             super::arch::power::thermal_governor_tick();
+            // The clock this core really ran at (APERF/MPERF), for
+            // `/proc/cpuinfo` and `/proc/perf/kernel`; ~4 Hz per core.
+            #[cfg(target_arch = "x86_64")]
+            super::arch::power::freq_sample_tick();
 
             // Re-establish this CPU's 4 ms scheduler-tick bound and re-arm for
             // the earliest pending deadline inside it. Done before the fast

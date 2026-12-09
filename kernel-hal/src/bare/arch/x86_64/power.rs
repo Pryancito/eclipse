@@ -401,6 +401,7 @@ pub(super) fn init() {
 
     // Latched here, with interrupts yet to matter, for the governor to read.
     let epp = epp_pref();
+    let governor = governor_enabled();
 
     let intel = is_intel();
     let amd = !intel && is_amd();
@@ -425,6 +426,13 @@ pub(super) fn init() {
     };
     if has_epb {
         unsafe { set_energy_perf_bias() };
+    }
+    if intel {
+        unsafe { firmware_brakes_this_cpu(leaf1.edx) };
+    }
+    if leaf6.ecx & 1 != 0 {
+        // CPUID.06H:ECX[0]: IA32_MPERF / IA32_APERF exist on this part.
+        FREQ_COUNTERS.store(true, Ordering::Release);
     }
 
     // Record this CPU's P-state bounds so the adaptive thermal governor can
@@ -484,6 +492,25 @@ pub(super) fn init() {
                 if has_epb { ", EPB set" } else { "" },
             ),
         }
+        info!(
+            "power: thermal governor {}; turbo {} by firmware (MSR_MISC_ENABLE[38]); \
+             clock modulation {}",
+            if governor {
+                "on (THERMGOV=1)"
+            } else {
+                "off, the CPU throttles itself at TjMax (THERMGOV=1 turns it on)"
+            },
+            if TURBO_OFF_BY_FIRMWARE.load(Ordering::Relaxed) {
+                "DISABLED"
+            } else {
+                "allowed"
+            },
+            if CLOCK_MOD_CLEARED.load(Ordering::Relaxed) {
+                "was ON at boot and has been switched off"
+            } else {
+                "off"
+            },
+        );
         // Report the idle path that is *actually* used, not merely what the CPU
         // could do. MWAIT/C1E is currently force-disabled (`IDLE_USE_MWAIT` is
         // never set) because the deeper C-state stops the LAPIC on some real
@@ -604,6 +631,201 @@ extern "C" fn hal_cpu_idle() {
     crate::kstats::note_idle(ns);
 }
 
+// ── Brakes the firmware may have left on ────────────────────────────────────
+
+/// IA32_MISC_ENABLE: bit 38 is "IDA/turbo disengage", which firmware sets for
+/// "Turbo Boost: Disabled" in its setup screens.
+const IA32_MISC_ENABLE: u32 = 0x1A0;
+const MISC_ENABLE_TURBO_DISABLE: u64 = 1 << 38;
+/// IA32_CLOCK_MODULATION: software-controlled clock modulation (T-states).
+/// Bit 4 on gates the clock to a duty cycle of 12.5 % steps (bits [3:1]).
+const IA32_CLOCK_MODULATION: u32 = 0x19A;
+const CLOCK_MOD_ENABLE: u64 = 1 << 4;
+/// IA32_PERF_STATUS: [15:8] is the ratio the core runs at this instant.
+const IA32_PERF_STATUS: u32 = 0x198;
+/// IA32_MPERF / IA32_APERF: fixed-rate and actual clocks while in C0.
+const IA32_MPERF: u32 = 0xE7;
+const IA32_APERF: u32 = 0xE8;
+
+/// Firmware said turbo off (`MSR_MISC_ENABLE[38]`), on any CPU.
+static TURBO_OFF_BY_FIRMWARE: AtomicBool = AtomicBool::new(false);
+/// A CPU came up with on-demand clock modulation on, and it was switched off.
+static CLOCK_MOD_CLEARED: AtomicBool = AtomicBool::new(false);
+
+/// Look for, and say, what firmware may have left holding this core down.
+///
+/// Turbo off in `MSR_MISC_ENABLE` is the user's choice in the firmware
+/// setup, so it is only reported (Linux's `intel_pstate` does the same and
+/// shows it as `no_turbo`). Clock modulation is a different matter: it is
+/// the OS's lever (ACPI `_PTC`), nothing in this kernel ever turns it on, and
+/// left on by firmware it divides every clock the core runs, so it is
+/// switched off.
+///
+/// SAFETY: Intel only; `IA32_MISC_ENABLE` exists on every Intel 64 part and
+/// `IA32_CLOCK_MODULATION` exactly where CPUID.01H:EDX[22] (ACPI) says.
+unsafe fn firmware_brakes_this_cpu(leaf1_edx: u32) {
+    if Msr::new(IA32_MISC_ENABLE).read() & MISC_ENABLE_TURBO_DISABLE != 0 {
+        TURBO_OFF_BY_FIRMWARE.store(true, Ordering::Relaxed);
+    }
+    if leaf1_edx & (1 << 22) != 0 {
+        let mut m = Msr::new(IA32_CLOCK_MODULATION);
+        let v = m.read();
+        if v & CLOCK_MOD_ENABLE != 0 {
+            // Keep the reserved bits; clear enable, duty cycle and the
+            // extended-duty bit 0.
+            m.write(v & !0x1f);
+            CLOCK_MOD_CLEARED.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+// ── The clock each core really runs at (APERF/MPERF) ────────────────────────
+//
+// Sampled by each CPU from its own timer tick, because the counters are per
+// core and reading another core's would take an IPI. A window closes after
+// at least `FREQ_WINDOW_NS`; a CPU that sleeps without a tick keeps its last
+// reading, and `at_ns` says how old that is.
+
+/// `CPUID.06H:ECX[0]` on a bare-metal boot: the counters can be read.
+static FREQ_COUNTERS: AtomicBool = AtomicBool::new(false);
+/// Shortest window a reading averages over.
+const FREQ_WINDOW_NS: u64 = 250_000_000;
+
+static FREQ_PREV_NS: [AtomicU64; GOV_MAX_CPUS] = [const { AtomicU64::new(0) }; GOV_MAX_CPUS];
+static FREQ_PREV_TSC: [AtomicU64; GOV_MAX_CPUS] = [const { AtomicU64::new(0) }; GOV_MAX_CPUS];
+static FREQ_PREV_APERF: [AtomicU64; GOV_MAX_CPUS] = [const { AtomicU64::new(0) }; GOV_MAX_CPUS];
+static FREQ_PREV_MPERF: [AtomicU64; GOV_MAX_CPUS] = [const { AtomicU64::new(0) }; GOV_MAX_CPUS];
+/// khz[31:0] | busy[47:32] | ratio[55:48] | throttle[63:56] of the last window.
+static FREQ_PACKED: [AtomicU64; GOV_MAX_CPUS] = [const { AtomicU64::new(0) }; GOV_MAX_CPUS];
+static FREQ_REQUEST: [AtomicU64; GOV_MAX_CPUS] = [const { AtomicU64::new(0) }; GOV_MAX_CPUS];
+static FREQ_AT_NS: [AtomicU64; GOV_MAX_CPUS] = [const { AtomicU64::new(0) }; GOV_MAX_CPUS];
+
+/// Close this CPU's frequency window if it is old enough. Called from every
+/// timer tick; two or three MSR reads four times a second per CPU.
+pub(crate) fn freq_sample_tick() {
+    if !FREQ_COUNTERS.load(Ordering::Acquire) {
+        return;
+    }
+    let cpu = lock::current_cpu_id() as usize;
+    if cpu >= GOV_MAX_CPUS {
+        return;
+    }
+    let now = crate::hal_fn::timer::timer_now().as_nanos() as u64;
+    let prev_ns = FREQ_PREV_NS[cpu].load(Ordering::Relaxed);
+    if prev_ns != 0 && now.wrapping_sub(prev_ns) < FREQ_WINDOW_NS {
+        return;
+    }
+    // SAFETY: the counters exist (FREQ_COUNTERS), and so do the two
+    // architectural status MSRs on every part that has them; THERM_STATUS is
+    // gated on the digital sensor bit as in `intel_temperature_mc`.
+    let (tsc, aperf, mperf, ratio, throttle, request) = unsafe {
+        let tsc = core::arch::x86_64::_rdtsc();
+        let mperf = Msr::new(IA32_MPERF).read();
+        let aperf = Msr::new(IA32_APERF).read();
+        let intel = GOV_MECH.load(Ordering::Relaxed) != 2 && is_intel();
+        let ratio = if intel {
+            ((Msr::new(IA32_PERF_STATUS).read() >> 8) & 0xff) as u8
+        } else {
+            0
+        };
+        let throttle = if intel && __cpuid(6).eax & 1 != 0 {
+            cpu_power::throttle_bits(Msr::new(IA32_THERM_STATUS).read())
+        } else {
+            0
+        };
+        let request = match GOV_MECH.load(Ordering::Relaxed) {
+            1 => Msr::new(IA32_HWP_REQUEST).read(),
+            2 => Msr::new(MSR_AMD_CPPC_REQUEST).read(),
+            _ => 0,
+        };
+        (tsc, aperf, mperf, ratio, throttle, request)
+    };
+    let p_tsc = FREQ_PREV_TSC[cpu].swap(tsc, Ordering::Relaxed);
+    let p_aperf = FREQ_PREV_APERF[cpu].swap(aperf, Ordering::Relaxed);
+    let p_mperf = FREQ_PREV_MPERF[cpu].swap(mperf, Ordering::Relaxed);
+    FREQ_PREV_NS[cpu].store(now, Ordering::Relaxed);
+    if prev_ns == 0 {
+        return; // first look: nothing to subtract from yet
+    }
+    let d_tsc = tsc.wrapping_sub(p_tsc);
+    let d_mperf = mperf.wrapping_sub(p_mperf);
+    let d_aperf = aperf.wrapping_sub(p_aperf);
+    let tsc_khz = super::cpu::tsc_hz() / 1000;
+    let khz = match cpu_power::running_khz(tsc_khz, d_aperf, d_mperf) {
+        Some(k) => k,
+        None => return, // asleep the whole window: keep the last reading
+    };
+    let busy = cpu_power::busy_permille(d_mperf, d_tsc);
+    FREQ_PACKED[cpu].store(
+        khz as u64 | (busy as u64) << 32 | (ratio as u64) << 48 | (throttle as u64) << 56,
+        Ordering::Relaxed,
+    );
+    FREQ_REQUEST[cpu].store(request, Ordering::Relaxed);
+    FREQ_AT_NS[cpu].store(now, Ordering::Release);
+}
+
+/// The last reading `freq_sample_tick` took on `cpu`, or `None` when there is
+/// none (no counters, a hypervisor, or no window closed yet).
+pub(crate) fn freq_sample(cpu: usize) -> Option<cpu_power::FreqSample> {
+    if cpu >= GOV_MAX_CPUS || !FREQ_COUNTERS.load(Ordering::Acquire) {
+        return None;
+    }
+    let at_ns = FREQ_AT_NS[cpu].load(Ordering::Acquire);
+    if at_ns == 0 {
+        return None;
+    }
+    let p = FREQ_PACKED[cpu].load(Ordering::Relaxed);
+    Some(cpu_power::FreqSample {
+        khz: p as u32,
+        busy_permille: (p >> 32) as u16,
+        ratio_now: (p >> 48) as u8,
+        throttle: (p >> 56) as u8,
+        request: FREQ_REQUEST[cpu].load(Ordering::Relaxed),
+        at_ns,
+    })
+}
+
+/// One line of what this boot did to the CPU's clock, for `/proc/perf`.
+pub(crate) fn power_policy_line() -> Option<alloc::string::String> {
+    if hypervisor_present() {
+        return None;
+    }
+    let cpu = 0;
+    let mech = match GOV_MECH.load(Ordering::Acquire) {
+        1 => "Intel HWP",
+        2 => "AMD CPPC",
+        _ => "firmware (no HWP/CPPC)",
+    };
+    let bounds = if GOV_VALID[cpu].load(Ordering::Acquire) {
+        alloc::format!(
+            " perf {}..={}",
+            GOV_LOWEST[cpu].load(Ordering::Relaxed),
+            GOV_CEIL_MAX[cpu].load(Ordering::Relaxed)
+        )
+    } else {
+        alloc::string::String::new()
+    };
+    Some(alloc::format!(
+        "{}{} EPP={} turbo {}{} thermal governor {}",
+        mech,
+        bounds,
+        epp_pref(),
+        if TURBO_OFF_BY_FIRMWARE.load(Ordering::Relaxed) {
+            "OFF in firmware"
+        } else if cap_at_base_clock() {
+            "off (noturbo)"
+        } else {
+            "on"
+        },
+        if CLOCK_MOD_CLEARED.load(Ordering::Relaxed) {
+            ", clock modulation found ON and cleared"
+        } else {
+            ""
+        },
+        if governor_enabled() { "on" } else { "off" },
+    ))
+}
+
 // ── Thermal-adaptive P-state governor ───────────────────────────────────────
 //
 // The init-time P-state policy is static: ceiling = base clock, floor = lowest.
@@ -617,8 +839,13 @@ extern "C" fn hal_cpu_idle() {
 // per-CPU request MSR when the chosen ceiling actually changes; the steady-state
 // cost is one cheap temperature read per second per core.
 
-/// Master switch. With it off, the static init-time P-state policy stands.
-const GOVERNOR_ENABLED: bool = true;
+/// Whether this boot runs the governor at all: only with `THERMGOV=1`
+/// (see [`cpu_power::thermal_governor_wanted`] for why it is off by default).
+/// Parsed once by `init`, before any timer tick can ask.
+fn governor_enabled() -> bool {
+    static ON: spin::Once<bool> = spin::Once::new();
+    *ON.call_once(|| cpu_power::thermal_governor_wanted(&super::cmdline()))
+}
 /// Minimum spacing between governor evaluations on a given logical CPU.
 const GOV_INTERVAL_NS: u64 = 1_000_000_000; // 1 s
 /// Logical CPUs the per-core governor tracks. Cores past this keep their
@@ -727,7 +954,7 @@ unsafe fn governor_program_ceiling(mech: u8, lowest: u8, max: u8) {
 /// to `GOV_INTERVAL_NS`, so it is safe to call from every timer tick. No-ops
 /// under a hypervisor or where no OS P-state control was enabled.
 pub(crate) fn thermal_governor_tick() {
-    if !GOVERNOR_ENABLED {
+    if !governor_enabled() {
         return;
     }
     let mech = GOV_MECH.load(Ordering::Acquire);
@@ -788,7 +1015,10 @@ pub(crate) fn thermal_governor_tick() {
 /// Adaptive-governor summary for `/proc/perf`: `(throttled core count, cpu0's
 /// current ceiling, cpu0's base ceiling)`, or `None` when the governor is inert.
 pub(crate) fn governor_summary() -> Option<(u32, u8, u8)> {
-    if GOV_MECH.load(Ordering::Acquire) == 0 || !GOV_VALID[0].load(Ordering::Acquire) {
+    if !governor_enabled()
+        || GOV_MECH.load(Ordering::Acquire) == 0
+        || !GOV_VALID[0].load(Ordering::Acquire)
+    {
         return None;
     }
     let throttled = (0..GOV_MAX_CPUS)

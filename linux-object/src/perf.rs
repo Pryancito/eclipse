@@ -601,6 +601,95 @@ impl Busy {
     }
 }
 
+/// The `cpu clock:` lines of `/proc/perf/kernel`: how this boot drives the
+/// clock, then what every CPU really ran at in its last sampled window.
+fn cpu_freq_block(now_ns: u64) -> String {
+    let cpus = kernel_hal::cpu::cpu_count() as usize;
+    let samples: Vec<_> = (0..cpus).map(kernel_hal::cpu::cpu_freq_sample).collect();
+    fmt_freq_block(kernel_hal::cpu::cpu_power_policy(), &samples, now_ns)
+}
+
+/// [`cpu_freq_block`] without the hardware: one line for the policy, one per
+/// CPU, and a closing line with the fastest and slowest CPU, so a clock stuck
+/// at a few hundred MHz shows in a `grep MHz`.
+fn fmt_freq_block(
+    policy: Option<String>,
+    samples: &[Option<kernel_hal::cpu_power::FreqSample>],
+    now_ns: u64,
+) -> String {
+    use kernel_hal::cpu_power::{THROTTLE_POWER, THROTTLE_THERMAL};
+    let mut out = String::new();
+    let amd = policy.as_deref().is_some_and(|p| p.starts_with("AMD"));
+    match &policy {
+        Some(p) => {
+            let _ = writeln!(out, "cpu clock:    {}", p);
+        }
+        None => {
+            let _ = writeln!(out, "cpu clock:    n/a (the host owns it in a VM)");
+        }
+    }
+    if samples.iter().all(|s| s.is_none()) {
+        if policy.is_some() {
+            let _ = writeln!(out, "cpu MHz:      n/a (no APERF/MPERF, or no window yet)");
+        }
+        return out;
+    }
+    let mut lo = u32::MAX;
+    let mut hi = 0u32;
+    for (cpu, s) in samples.iter().enumerate() {
+        let s = match s {
+            Some(s) => s,
+            None => {
+                let _ = writeln!(out, "  cpu{:<3} no reading yet", cpu);
+                continue;
+            }
+        };
+        lo = lo.min(s.khz);
+        hi = hi.max(s.khz);
+        let (min, max) = if amd {
+            ((s.request >> 8) & 0xff, s.request & 0xff)
+        } else {
+            (s.request & 0xff, (s.request >> 8) & 0xff)
+        };
+        let epp = (s.request >> 24) & 0xff;
+        let mut held = String::new();
+        if s.throttle & THROTTLE_THERMAL != 0 {
+            held.push_str(" THERMAL-THROTTLED");
+        }
+        if s.throttle & THROTTLE_POWER != 0 {
+            held.push_str(" POWER-LIMITED");
+        }
+        let _ = write!(
+            out,
+            "  cpu{:<3} {:>5} MHz running, awake {:>5.1} %",
+            cpu,
+            s.khz / 1000,
+            s.busy_permille as f64 / 10.0
+        );
+        if s.ratio_now != 0 {
+            let _ = write!(out, ", ratio now {}", s.ratio_now);
+        }
+        if s.request != 0 {
+            let _ = write!(out, ", request min {} max {} epp {}", min, max, epp);
+        }
+        let _ = writeln!(
+            out,
+            "{} ({:.1} s ago)",
+            held,
+            now_ns.saturating_sub(s.at_ns) as f64 / 1e9
+        );
+    }
+    if hi > 0 {
+        let _ = writeln!(
+            out,
+            "cpu MHz:      {}..{} across CPUs (clock while running, APERF/MPERF)",
+            lo / 1000,
+            hi / 1000
+        );
+    }
+    out
+}
+
 /// Render `/proc/perf/kernel`: idle vs busy, timer ticks and per-vector IRQs.
 pub fn kernel_report() -> String {
     let ks = kernel_hal::kstats::snapshot();
@@ -720,6 +809,7 @@ pub fn kernel_report() -> String {
             );
         }
     }
+    out.push_str(&cpu_freq_block(uptime_ns));
     let _ = writeln!(
         out,
         "uptime:       {:.2} s   cpus: {} online ({} configured)",

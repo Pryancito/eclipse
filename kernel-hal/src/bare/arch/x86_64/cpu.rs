@@ -396,6 +396,14 @@ hal_fn_impl! {
             super::power::governor_summary()
         }
 
+        fn cpu_freq_sample(cpu: usize) -> Option<crate::common::cpu_power::FreqSample> {
+            super::power::freq_sample(cpu)
+        }
+
+        fn cpu_power_policy() -> Option<alloc::string::String> {
+            super::power::power_policy_line()
+        }
+
         fn getcpu_usable() -> bool {
             getcpu_fastpath_ok()
         }

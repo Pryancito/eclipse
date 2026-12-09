@@ -151,3 +151,69 @@ fn a_tick_is_a_sample_in_the_top_report() {
     );
     assert!(!report.contains("no samples yet"), "{}", report);
 }
+
+/// The clock lines: a CPU stuck at a few hundred MHz has to stand out, with
+/// what held it (the request it runs under, a thermal or power limit).
+#[test]
+fn the_clock_block_names_each_cpu_and_what_holds_it() {
+    use kernel_hal::cpu_power::{FreqSample, THROTTLE_POWER};
+    let fast = FreqSample {
+        khz: 4_700_000,
+        busy_permille: 123,
+        ratio_now: 47,
+        request: 0x0000_3108, // min 8, max 49, epp 0
+        throttle: 0,
+        at_ns: 9_000_000_000,
+    };
+    let slow = FreqSample {
+        khz: 400_000,
+        busy_permille: 1000,
+        ratio_now: 4,
+        request: 0x8000_0808,
+        throttle: THROTTLE_POWER,
+        at_ns: 9_500_000_000,
+    };
+    let out = fmt_freq_block(
+        Some("Intel HWP perf 8..=49 EPP=0 turbo on thermal governor off".into()),
+        &[Some(fast), None, Some(slow)],
+        10_000_000_000,
+    );
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        lines[0],
+        "cpu clock:    Intel HWP perf 8..=49 EPP=0 turbo on thermal governor off"
+    );
+    assert!(lines[1].contains("cpu0") && lines[1].contains(" 4700 MHz running"));
+    assert!(lines[1].contains("awake  12.3 %"));
+    assert!(lines[1].contains("request min 8 max 49 epp 0"));
+    assert!(lines[1].ends_with("(1.0 s ago)"), "{}", lines[1]);
+    assert!(lines[2].contains("cpu1") && lines[2].contains("no reading yet"));
+    assert!(lines[3].contains("  400 MHz running"));
+    assert!(lines[3].contains("request min 8 max 8 epp 128"));
+    assert!(lines[3].contains("POWER-LIMITED"));
+    assert_eq!(
+        lines[4],
+        "cpu MHz:      400..4700 across CPUs (clock while running, APERF/MPERF)"
+    );
+}
+
+/// AMD's request word puts the maximum first.
+#[test]
+fn the_clock_block_reads_amds_request_the_other_way_round() {
+    use kernel_hal::cpu_power::FreqSample;
+    let s = FreqSample {
+        khz: 3_000_000,
+        request: 0x0000_10ff, // max 255, min 16
+        at_ns: 1,
+        ..Default::default()
+    };
+    let out = fmt_freq_block(Some("AMD CPPC".into()), &[Some(s)], 1);
+    assert!(out.contains("request min 16 max 255"), "{}", out);
+}
+
+/// In a VM there is no clock to show, and the block says why in one line.
+#[test]
+fn the_clock_block_in_a_vm_is_one_line() {
+    let out = fmt_freq_block(None, &[None, None], 0);
+    assert_eq!(out, "cpu clock:    n/a (the host owns it in a VM)\n");
+}
