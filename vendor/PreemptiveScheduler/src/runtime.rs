@@ -3864,7 +3864,7 @@ pub fn sched_yield_until_kicked() {
 fn park_current(waits_kick: bool) {
     // A wake this poll kept for itself (`SCHED=eclipse` rule 1) is not taken
     // by a poll that parks half way: send it before the CPU goes elsewhere.
-    crate::eclipse_rules::flush_deferred_wake();
+    crate::eclipse_rules::send_deferred_wake();
     let runtime = get_current_runtime();
     if let Some(executor) = runtime.current_executor.as_ref() {
         // [null-exec guard] Only the executor itself may park itself. If the

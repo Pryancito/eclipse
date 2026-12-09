@@ -321,6 +321,8 @@ static CUR_TASK: [AtomicU64; MAX_CORE_NUM] = [const { AtomicU64::new(0) }; MAX_C
 static WOKE_AT: [AtomicU64; MAX_CORE_NUM] = [const { AtomicU64::new(0) }; MAX_CORE_NUM];
 /// A halted CPU this poll's wake did not interrupt, plus one (0: none).
 static DEFERRED: [AtomicUsize; MAX_CORE_NUM] = [const { AtomicUsize::new(0) }; MAX_CORE_NUM];
+/// A timer is set for the hold of this CPU's kept wake through user mode.
+static HOLD_ARMED: [AtomicBool; MAX_CORE_NUM] = [const { AtomicBool::new(false) }; MAX_CORE_NUM];
 static SYNC_KEPT: AtomicU64 = AtomicU64::new(0);
 static SYNC_LATE: AtomicU64 = AtomicU64::new(0);
 
@@ -404,17 +406,47 @@ pub(crate) fn poll_end(cpu: usize, blocked: bool) -> Option<usize> {
         let next = sync_score_next(sync_score(cpu, task), in_time);
         sync_slot(cpu, task).store(task << 8 | next as u64, Ordering::Relaxed);
     }
+    HOLD_ARMED[cpu].store(false, Ordering::Relaxed);
     match DEFERRED[cpu].swap(0, Ordering::Relaxed) {
         0 => None,
         o => Some(o - 1),
     }
 }
 
-/// The kept wake of this CPU's poll, sent now: the waker is going back to
-/// user mode instead of blocking. Called on every entry to user mode; one
-/// load when nothing is kept.
+/// The kept wake of this CPU's poll, on the way back to user mode. Linux's
+/// WF_SYNC case is exactly this one: a pipe writer wakes its reader, returns
+/// to user mode and blocks on its own read a few microseconds later. So the
+/// wake is held through user mode for what is left of `SYNC_WINDOW_NS` after
+/// it was made, with a one-shot timer so a waker that keeps running cannot
+/// hold it longer: the timer's interrupt brings the CPU back here, where the
+/// window is over and the wake is sent. Called on every entry to user mode;
+/// one load when nothing is kept.
 #[inline]
 pub fn flush_deferred_wake() {
+    let cpu = crate::arch::cpu_id() as usize;
+    let Some(d) = DEFERRED.get(cpu) else { return };
+    if d.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let woke = WOKE_AT[cpu].load(Ordering::Relaxed);
+    if woke != 0 {
+        if let Some(now) = crate::runtime::now_ns_pub() {
+            let held = now.saturating_sub(woke);
+            if held < SYNC_WINDOW_NS {
+                if !HOLD_ARMED[cpu].swap(true, Ordering::Relaxed) {
+                    wake_after(SYNC_WINDOW_NS - held);
+                }
+                return;
+            }
+        }
+    }
+    send_deferred_wake();
+}
+
+/// The kept wake of this CPU's poll, sent now: the poll is parking half way,
+/// or the hold through user mode is over.
+#[inline]
+pub fn send_deferred_wake() {
     let cpu = crate::arch::cpu_id() as usize;
     let Some(d) = DEFERRED.get(cpu) else { return };
     if d.load(Ordering::Relaxed) == 0 {
