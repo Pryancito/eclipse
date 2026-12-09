@@ -69,7 +69,7 @@ fn driver_names_and_governors_are_linuxs() {
     );
     assert_eq!(
         Driver::AcpiCpufreq.available_governors(),
-        "userspace powersave performance"
+        "userspace powersave performance schedutil"
     );
     assert_eq!(
         Governor::parse("performance\n", Driver::IntelPstate),
@@ -83,10 +83,17 @@ fn driver_names_and_governors_are_linuxs() {
     assert_eq!(Governor::parse("ondemand", Driver::AcpiCpufreq), None);
     assert_eq!(Driver::IntelPstate.default_governor(), Governor::Powersave);
     assert_eq!(Driver::AmdPstateEpp.default_governor(), Governor::Powersave);
+    assert_eq!(Driver::IntelCpufreq.default_governor(), Governor::Schedutil);
+    assert_eq!(Driver::AmdPstate.default_governor(), Governor::Schedutil);
+    assert_eq!(Driver::AcpiCpufreq.default_governor(), Governor::Schedutil);
     assert_eq!(
-        Driver::IntelCpufreq.default_governor(),
-        Governor::Performance
+        Governor::parse("schedutil\n", Driver::IntelCpufreq),
+        Some(Governor::Schedutil)
     );
+    // An active driver chooses itself: no generic governor (`-EINVAL`).
+    assert_eq!(Governor::parse("schedutil", Driver::IntelPstate), None);
+    assert_eq!(Governor::parse("schedutil", Driver::AmdPstateEpp), None);
+    assert_eq!(Governor::Schedutil.name(), "schedutil");
 }
 
 #[test]
@@ -210,7 +217,10 @@ fn performance_forces_epp_zero_in_active_mode_only() {
 #[test]
 fn intel_cpufreq_raises_the_hwp_minimum_to_the_target() {
     let mut q = passive();
-    assert_eq!(q.governor, Governor::Performance);
+    assert_eq!(q.governor, Governor::Schedutil);
+    // schedutil before its first update holds the top, as performance does.
+    assert_eq!(q.request(255, 0, None), req(50, 50, 0, 0x80));
+    q.apply(Setting::Governor(Governor::Performance)).unwrap();
     assert_eq!(q.request(255, 0, None), req(50, 50, 0, 0x80));
     q.apply(Setting::Governor(Governor::Powersave)).unwrap();
     assert_eq!(q.request(255, 0, None), req(8, 50, 0, 0x80));
