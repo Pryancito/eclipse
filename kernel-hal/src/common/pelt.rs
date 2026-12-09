@@ -786,7 +786,13 @@ pub fn tick() {
 /// listening (`cpufreq_add_update_util_hook`), that its utilization moved.
 #[inline]
 pub fn cpufreq_update_util(cpu: usize, now: u64, flags: u32) {
-    crate::common::schedutil::update_util(cpu, now, flags);
+    if crate::common::schedutil::active(cpu) {
+        crate::common::schedutil::update_util(cpu, now, flags);
+    } else if flags & SCHED_CPUFREQ_IOWAIT != 0 {
+        // The active driver's own hook (`intel_pstate`'s iowait boost);
+        // without the flag the tick already calls it.
+        crate::hal_fn::cpu::cpufreq_update_util(true);
+    }
 }
 
 /// One CPU's signal as the governor and the readers see it.
