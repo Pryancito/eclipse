@@ -56,6 +56,10 @@ pub(crate) const CLEAN_LIMIT: usize = 128 * 1024 * 1024;
 /// Most blocks in the protected segment: three quarters of the kept ones.
 const PROTECTED_MAX: usize = CLEAN_LIMIT / BLOCK / 4 * 3;
 
+/// Shortest run of buffered blocks that a write-back writes ahead of the
+/// commit: 64 KiB.
+const EARLY_RUN: u64 = 16;
+
 /// Longest run written out in one device command.
 const RUN_MAX: usize = 1024 * 1024;
 
@@ -90,16 +94,20 @@ struct State {
     /// Written blocks not on the disk yet, by block number. Each holds the
     /// whole block as it will be on the disk.
     dirty: BTreeMap<u64, Block>,
+    /// Blocks a write-back ([`BufferCache::write_back`]) is writing to the
+    /// disk with this lock let go: newer than the disk, older than `dirty`.
+    flushing: Option<Arc<BTreeMap<u64, Block>>>,
     /// Blocks as they are on the disk, by block number. Never one that is
-    /// also in `dirty`.
+    /// also in `dirty` or `flushing`.
     kept: BTreeMap<u64, Kept>,
     /// LRU indexes of the two segments: tick -> block. The first entry is
     /// the oldest.
     probation: BTreeMap<u64, u64>,
     protected: BTreeMap<u64, u64>,
     clock: u64,
-    /// Bumped by every write: a read that let go of the lock for the disk
-    /// keeps nothing if the blocks may have changed meanwhile.
+    /// Bumped by every write, and when a write-back lands: a read that let
+    /// go of the lock for the disk reads again if the disk may have changed
+    /// under it.
     gen: u64,
 }
 
@@ -255,8 +263,62 @@ fn shrink_one(cache: &YieldingMutex<State>, want: usize) -> usize {
 pub(crate) struct BufferCache {
     inner: Arc<dyn BlockDevice>,
     state: Arc<YieldingMutex<State>>,
+    /// Held by whoever writes to the disk: one at a time, so that a newer
+    /// copy of a block never lands before an older one still in flight.
+    /// Taken before `state`, never the other way round.
+    disk_writes: YieldingMutex<()>,
     /// Blocks from this one on are not whole on the device: passed through.
     whole_blocks: u64,
+}
+
+/// What [`BufferCache::try_write`] needs to go on.
+enum Write {
+    Done,
+    /// It has to write to the disk: again, holding `disk_writes`.
+    NeedsDisk,
+}
+
+/// Write `blocks` (in order) to `dev`, joined into runs of up to
+/// [`RUN_MAX`] bytes. Answers the blocks written, and the error that
+/// stopped it.
+fn write_runs<'a>(
+    dev: &dyn BlockDevice,
+    blocks: impl Iterator<Item = (&'a u64, &'a Block)>,
+) -> (Vec<u64>, Result<()>) {
+    let mut run: Vec<u8> = Vec::new();
+    let mut start = 0u64;
+    let mut written: Vec<u64> = Vec::new();
+    let mut blocks = blocks.peekable();
+    while let Some((&b, data)) = blocks.next() {
+        if run.is_empty() {
+            start = b;
+        }
+        if run.try_reserve(BLOCK).is_err() {
+            // No memory for the run: this block on its own.
+            if !run.is_empty() {
+                if let Err(e) = dev.write_at(start * BLOCK as u64, &run) {
+                    return (written, Err(e));
+                }
+                written.extend(start..b);
+                run.clear();
+            }
+            if let Err(e) = dev.write_at(b * BLOCK as u64, &data[..]) {
+                return (written, Err(e));
+            }
+            written.push(b);
+            continue;
+        }
+        run.extend_from_slice(&data[..]);
+        let next = blocks.peek().map(|(&n, _)| n);
+        if next != Some(b + 1) || run.len() >= RUN_MAX {
+            if let Err(e) = dev.write_at(start * BLOCK as u64, &run) {
+                return (written, Err(e));
+            }
+            written.extend(start..=b);
+            run.clear();
+        }
+    }
+    (written, Ok(()))
 }
 
 impl BufferCache {
@@ -270,6 +332,7 @@ impl BufferCache {
         Self {
             inner,
             state,
+            disk_writes: YieldingMutex::new(()),
             whole_blocks,
         }
     }
@@ -286,65 +349,128 @@ impl BufferCache {
         self.state.lock().kept.len() * BLOCK
     }
 
-    /// Write every buffered block out, in order, joined into runs of up to
-    /// [`RUN_MAX`] bytes, and keep them for reads. A run the disk refuses
-    /// stays buffered with all after it, so reads still see it and the next
-    /// `sync` tries again.
-    fn flush(&self, st: &mut State) -> Result<()> {
-        let mut run: Vec<u8> = Vec::new();
-        let mut start = 0u64;
-        let mut written: Vec<u64> = Vec::new();
-        let mut result = Ok(());
-        let mut blocks = st.dirty.iter().peekable();
-        while let Some((&b, data)) = blocks.next() {
-            if run.is_empty() {
-                start = b;
+    /// Write the buffered blocks that lie in long runs ([`Self::long_runs`]) out
+    /// if more than `above` bytes are buffered, **without** the cache's lock
+    /// held across the disk: reads and
+    /// new writes go on meanwhile. For the filesystem's callers once they
+    /// have let go of the filesystem's lock, so that a writer pays for its
+    /// own writes and nobody waits for the disk behind it. Nothing happens
+    /// if another write-back is under way. A block the disk refuses is
+    /// buffered again (unless written anew meanwhile), for the next `sync`
+    /// to try; the error is answered, but nothing depends on it.
+    pub(crate) fn write_back(&self, above: usize) -> Result<()> {
+        let Some(_disk) = self.disk_writes.try_lock() else {
+            return Ok(());
+        };
+        let batch = {
+            let mut st = self.state.lock();
+            if st.dirty.is_empty() || st.dirty.len() * BLOCK <= above {
+                return Ok(());
             }
-            if run.try_reserve(BLOCK).is_err() {
-                // No memory for the run: this block on its own.
-                if !run.is_empty() {
-                    result = self.inner.write_at(start * BLOCK as u64, &run);
-                    if result.is_err() {
-                        break;
-                    }
-                    written.extend(start..b);
-                    run.clear();
-                }
-                result = self.inner.write_at(b * BLOCK as u64, &data[..]);
-                if result.is_err() {
-                    break;
-                }
-                written.push(b);
-                continue;
+            debug_assert!(st.flushing.is_none());
+            let batch = Arc::new(Self::long_runs(&mut st.dirty));
+            if batch.is_empty() {
+                return Ok(());
             }
-            run.extend_from_slice(&data[..]);
-            let next = blocks.peek().map(|(&n, _)| n);
-            if next != Some(b + 1) || run.len() >= RUN_MAX {
-                result = self.inner.write_at(start * BLOCK as u64, &run);
-                if result.is_err() {
-                    break;
-                }
-                written.extend(start..=b);
-                run.clear();
+            st.flushing = Some(batch.clone());
+            batch
+        };
+        let (written, result) = write_runs(&*self.inner, batch.iter());
+        drop(batch);
+        let mut st = self.state.lock();
+        let Some(batch) = st.flushing.take() else {
+            return result;
+        };
+        // Readers only look at it with `state` held, and never keep it.
+        let batch = Arc::try_unwrap(batch).unwrap_or_else(|a| {
+            a.iter()
+                .filter_map(|(&b, d)| {
+                    let mut c = try_block()?;
+                    c.copy_from_slice(&d[..]);
+                    Some((b, c))
+                })
+                .collect()
+        });
+        st.gen += 1;
+        let landed: alloc::collections::BTreeSet<u64> = written.into_iter().collect();
+        for (b, data) in batch {
+            if st.dirty.contains_key(&b) {
+                continue; // written anew meanwhile: that copy goes later
+            }
+            if landed.contains(&b) {
+                Self::keep_written(&mut st, b, data);
+            } else {
+                st.dirty.insert(b, data);
             }
         }
+        result
+    }
+
+    /// The buffered blocks in runs of at least [`EARLY_RUN`] blocks, taken
+    /// out of `dirty`. Only these are worth writing ahead of the commit: a
+    /// commit writes a file's data together with the tree nodes allocated
+    /// between its blocks, in one command, where writing the data alone
+    /// first leaves both in pieces (2000 small files: 76 commands with
+    /// everything at the commit, 610 with the data written ahead).
+    fn long_runs(dirty: &mut BTreeMap<u64, Block>) -> BTreeMap<u64, Block> {
+        let mut take: Vec<(u64, u64)> = Vec::new();
+        let mut run: Option<(u64, u64)> = None;
+        for &b in dirty.keys() {
+            run = match run {
+                Some((s, e)) if e + 1 == b => Some((s, b)),
+                Some((s, e)) => {
+                    if e + 1 - s >= EARLY_RUN {
+                        take.push((s, e));
+                    }
+                    Some((b, b))
+                }
+                None => Some((b, b)),
+            };
+        }
+        if let Some((s, e)) = run {
+            if e + 1 - s >= EARLY_RUN {
+                take.push((s, e));
+            }
+        }
+        let mut out = BTreeMap::new();
+        for (s, e) in take {
+            for b in s..=e {
+                if let Some(d) = dirty.remove(&b) {
+                    out.insert(b, d);
+                }
+            }
+        }
+        out
+    }
+
+    /// Keep block `b`, now on the disk, as the newest in probation, unless
+    /// that means giving up a block read twice.
+    fn keep_written(st: &mut State, b: u64, data: Block) {
+        if st.kept.len() * BLOCK < CLEAN_LIMIT || !st.probation.is_empty() {
+            if st.kept.len() * BLOCK >= CLEAN_LIMIT {
+                st.evict();
+            }
+            st.keep(b, data);
+        }
+    }
+
+    /// Write every buffered block out, with `disk_writes` and the cache's
+    /// lock held, and keep them for reads. A run the disk refuses stays
+    /// buffered with all after it, so reads still see it and the next
+    /// `sync` tries again.
+    fn flush(&self, st: &mut State) -> Result<()> {
+        debug_assert!(st.flushing.is_none(), "disk_writes is held");
+        let (written, result) = write_runs(&*self.inner, st.dirty.iter());
         for b in written {
             if let Some(data) = st.dirty.remove(&b) {
-                // On the disk now: kept, as the newest in probation, unless
-                // that means giving up a block read twice.
-                if st.kept.len() * BLOCK < CLEAN_LIMIT || !st.probation.is_empty() {
-                    if st.kept.len() * BLOCK >= CLEAN_LIMIT {
-                        st.evict();
-                    }
-                    st.keep(b, data);
-                }
+                Self::keep_written(st, b, data);
             }
         }
         result
     }
 
     /// Write `buf` at `offset` straight to the disk, after whatever is
-    /// buffered (which may overlap it).
+    /// buffered (which may overlap it). `disk_writes` is held.
     fn write_through(&self, st: &mut State, offset: u64, buf: &[u8]) -> Result<()> {
         self.flush(st)?;
         let end = offset + buf.len() as u64;
@@ -352,9 +478,20 @@ impl BufferCache {
         self.inner.write_at(offset, buf)
     }
 
+    /// Block `b` as it will be on the disk, if it is in memory.
+    fn in_memory(st: &State, b: u64) -> Option<&[u8; BLOCK]> {
+        if let Some(d) = st.dirty.get(&b) {
+            return Some(d);
+        }
+        if let Some(d) = st.flushing.as_ref().and_then(|f| f.get(&b)) {
+            return Some(d);
+        }
+        st.kept.get(&b).map(|k| &*k.data)
+    }
+
     /// Whether every block of `first..=last` is in memory.
     fn all_in_memory(st: &State, first: u64, last: u64) -> bool {
-        (first..=last).all(|b| st.dirty.contains_key(&b) || st.kept.contains_key(&b))
+        (first..=last).all(|b| Self::in_memory(st, b).is_some())
     }
 
     /// Copy `[offset, offset + buf.len())` out of memory, every block of it
@@ -367,20 +504,25 @@ impl BufferCache {
             let base = b * BLOCK as u64;
             let hi = min(end, base + BLOCK as u64);
             let out = &mut buf[(pos - offset) as usize..(hi - offset) as usize];
-            match st.dirty.get(&b) {
-                Some(d) => out.copy_from_slice(&d[(pos - base) as usize..(hi - base) as usize]),
-                None => st.hit(b, (pos - base) as usize, out),
+            let (lo, up) = ((pos - base) as usize, (hi - base) as usize);
+            if st.kept.contains_key(&b) && !st.dirty.contains_key(&b) {
+                st.hit(b, lo, out);
+            } else if let Some(d) = Self::in_memory(st, b) {
+                out.copy_from_slice(&d[lo..up]);
             }
             pos = hi;
         }
     }
 
-    /// Lay the buffered writes over `buf`, just read from the disk at
-    /// `offset`.
+    /// Lay what memory holds of the blocks of `buf`, just read from the disk
+    /// at `offset`, over it: the newest copy of each.
     fn overlay(st: &State, offset: u64, buf: &mut [u8]) {
         let end = offset + buf.len() as u64;
         let (first, last) = (offset / BLOCK as u64, (end - 1) / BLOCK as u64);
-        for (&b, data) in st.dirty.range(first..=last) {
+        for b in first..=last {
+            let Some(data) = Self::in_memory(st, b) else {
+                continue;
+            };
             let base = b * BLOCK as u64;
             let lo = max(offset, base);
             let hi = min(end, base + BLOCK as u64);
@@ -390,13 +532,13 @@ impl BufferCache {
     }
 
     /// Keep the whole blocks of `buf`, read from the disk at `offset`, that
-    /// the cache has neither buffered nor kept.
+    /// memory does not hold yet.
     fn keep_read(st: &mut State, offset: u64, buf: &[u8]) {
         let end = offset + buf.len() as u64;
         let first = offset.div_ceil(BLOCK as u64);
         let stop = end / BLOCK as u64;
         for b in first..stop {
-            if st.dirty.contains_key(&b) || st.kept.contains_key(&b) {
+            if Self::in_memory(st, b).is_some() {
                 continue;
             }
             let Some(mut data) = st.room() else {
@@ -406,6 +548,95 @@ impl BufferCache {
             data.copy_from_slice(&buf[at..at + BLOCK]);
             st.keep(b, data);
         }
+    }
+
+    /// The write, if it can be done without writing to the disk or `disk`
+    /// (holding `disk_writes`) is set.
+    fn try_write(&self, st: &mut State, offset: u64, buf: &[u8], disk: bool) -> Result<Write> {
+        let end = offset + buf.len() as u64;
+        let (first, last) = (offset / BLOCK as u64, (end - 1) / BLOCK as u64);
+        let direct = buf.len() >= RUN_MAX
+            && offset.is_multiple_of(BLOCK as u64)
+            && buf.len().is_multiple_of(BLOCK);
+        let new = (first..=last).filter(|b| !st.dirty.contains_key(b)).count();
+        let full = (st.dirty.len() + new) * BLOCK > DIRTY_LIMIT;
+        if (last >= self.whole_blocks || direct || full) && !disk {
+            return Ok(Write::NeedsDisk);
+        }
+        if last >= self.whole_blocks {
+            self.write_through(st, offset, buf)?;
+            return Ok(Write::Done);
+        }
+        if direct {
+            // A run this long is already one large command: copying it
+            // into blocks first only costs time. What is buffered inside it
+            // is replaced whole, so it is dropped rather than written.
+            let inside: Vec<u64> = st.dirty.range(first..=last).map(|(&b, _)| b).collect();
+            for b in inside {
+                st.dirty.remove(&b);
+            }
+            st.written(first, last);
+            self.inner.write_at(offset, buf)?;
+            return Ok(Write::Done);
+        }
+        if full {
+            self.flush(st)?;
+        }
+        // Room for every new block first, so the write is buffered whole or
+        // not at all.
+        let mut fresh: Vec<(u64, Block)> = Vec::new();
+        let missing: Vec<u64> = (first..=last)
+            .filter(|b| !st.dirty.contains_key(b))
+            .collect();
+        if fresh.try_reserve(missing.len()).is_err() {
+            if !disk {
+                return Ok(Write::NeedsDisk);
+            }
+            self.write_through(st, offset, buf)?;
+            return Ok(Write::Done);
+        }
+        for b in missing {
+            let base = b * BLOCK as u64;
+            let partial = offset > base || end < base + BLOCK as u64;
+            // A kept copy becomes the buffered one: it is the block as the
+            // disk has it, which a partial write needs.
+            let block = match st.drop_kept(b) {
+                Some(k) => k,
+                None => {
+                    let Some(mut block) = try_block() else {
+                        // Back to the kept ones taken so far: they are still
+                        // what the disk holds.
+                        for (b, data) in fresh {
+                            st.keep(b, data);
+                        }
+                        if !disk {
+                            return Ok(Write::NeedsDisk);
+                        }
+                        self.write_through(st, offset, buf)?;
+                        return Ok(Write::Done);
+                    };
+                    if partial {
+                        // In flight, or (nowhere in memory) settled on disk.
+                        match st.flushing.as_ref().and_then(|f| f.get(&b)) {
+                            Some(d) => block.copy_from_slice(&d[..]),
+                            None => self.inner.read_at(base, &mut block[..])?,
+                        }
+                    }
+                    block
+                }
+            };
+            fresh.push((b, block));
+        }
+        st.gen += 1;
+        st.dirty.extend(fresh);
+        for (&b, data) in st.dirty.range_mut(first..=last) {
+            let base = b * BLOCK as u64;
+            let lo = max(offset, base);
+            let hi = min(end, base + BLOCK as u64);
+            data[(lo - base) as usize..(hi - base) as usize]
+                .copy_from_slice(&buf[(lo - offset) as usize..(hi - offset) as usize]);
+        }
+        Ok(Write::Done)
     }
 }
 
@@ -428,7 +659,9 @@ impl BlockDevice for BufferCache {
         self.inner.read_at(offset, buf)?;
         let mut st = self.state.lock();
         if st.gen != gen {
-            // Written meanwhile: read again, holding the lock this time.
+            // Written meanwhile: read again, holding the lock this time. A
+            // write-back may still be in flight, but what it writes is in
+            // `flushing`, laid over below.
             self.inner.read_at(offset, buf)?;
         } else {
             Self::keep_read(&mut st, offset, buf);
@@ -441,75 +674,24 @@ impl BlockDevice for BufferCache {
         if buf.is_empty() {
             return Ok(());
         }
-        let end = offset + buf.len() as u64;
-        let (first, last) = (offset / BLOCK as u64, (end - 1) / BLOCK as u64);
-        let mut guard = self.state.lock();
-        let st = &mut *guard;
-        if last >= self.whole_blocks {
-            return self.write_through(st, offset, buf);
-        }
-        if buf.len() >= RUN_MAX
-            && offset.is_multiple_of(BLOCK as u64)
-            && buf.len().is_multiple_of(BLOCK)
         {
-            // A run this long is already one large command: copying it
-            // into blocks first only costs time. What is buffered inside it
-            // is replaced whole, so it is dropped rather than written.
-            let inside: Vec<u64> = st.dirty.range(first..=last).map(|(&b, _)| b).collect();
-            for b in inside {
-                st.dirty.remove(&b);
+            let mut st = self.state.lock();
+            if let Write::Done = self.try_write(&mut st, offset, buf, false)? {
+                return Ok(());
             }
-            st.written(first, last);
-            return self.inner.write_at(offset, buf);
         }
-        // Room for every new block first, so the write is buffered whole or
-        // not at all.
-        let new = (first..=last).filter(|b| !st.dirty.contains_key(b)).count();
-        if (st.dirty.len() + new) * BLOCK > DIRTY_LIMIT {
-            self.flush(st)?;
-        }
-        let mut fresh: Vec<(u64, Block)> = Vec::new();
-        if fresh.try_reserve(new).is_err() {
-            return self.write_through(st, offset, buf);
-        }
-        let missing: Vec<u64> = (first..=last)
-            .filter(|b| !st.dirty.contains_key(b))
-            .collect();
-        for b in missing {
-            let base = b * BLOCK as u64;
-            let partial = offset > base || end < base + BLOCK as u64;
-            // A kept copy becomes the buffered one: it is the block as the
-            // disk has it, which a partial write needs.
-            let block = match st.drop_kept(b) {
-                Some(k) => k,
-                None => {
-                    let Some(mut block) = try_block() else {
-                        return self.write_through(st, offset, buf);
-                    };
-                    if partial {
-                        self.inner.read_at(base, &mut block[..])?;
-                    }
-                    block
-                }
-            };
-            fresh.push((b, block));
-        }
-        st.gen += 1;
-        st.dirty.extend(fresh);
-        for (&b, data) in st.dirty.range_mut(first..=last) {
-            let base = b * BLOCK as u64;
-            let lo = max(offset, base);
-            let hi = min(end, base + BLOCK as u64);
-            data[(lo - base) as usize..(hi - base) as usize]
-                .copy_from_slice(&buf[(lo - offset) as usize..(hi - offset) as usize]);
-        }
-        Ok(())
+        // It writes to the disk: after any write-back in flight.
+        let _disk = self.disk_writes.lock();
+        let mut st = self.state.lock();
+        self.try_write(&mut st, offset, buf, true).map(|_| ())
     }
 
     fn sync(&self) -> Result<()> {
+        let disk = self.disk_writes.lock();
         let mut st = self.state.lock();
         self.flush(&mut st)?;
         drop(st);
+        drop(disk);
         self.inner.sync()
     }
 
@@ -524,6 +706,7 @@ impl Drop for BufferCache {
     /// was never committed, which a crash would have lost too; they are
     /// written all the same, as the write-through device used to.
     fn drop(&mut self) {
+        let _disk = self.disk_writes.lock();
         let mut st = self.state.lock();
         if let Err(e) = self.flush(&mut st) {
             warn!(

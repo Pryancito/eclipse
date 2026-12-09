@@ -462,7 +462,7 @@ pub fn render(s: &Snapshot, policy: Option<&str>, uptime_ns: u64) -> String {
         let mut best: Option<(usize, u32)> = None;
         for (cpu, c) in s.cpus.iter().enumerate() {
             if let Some(r) = c.rows.get(idx[cpu]) {
-                if best.map_or(true, |(_, t)| r.t_ms < t) {
+                if best.is_none_or(|(_, t)| r.t_ms < t) {
                     best = Some((cpu, r.t_ms));
                 }
             }
