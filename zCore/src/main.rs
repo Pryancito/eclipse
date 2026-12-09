@@ -453,6 +453,39 @@ fn primary_main(config: kernel_hal::KernelConfig) {
                 "Eclipse: a CPU does not halt while a thread waits for a server (SYNCHALT=0)"
             );
         }
+        // Eclipse's own scheduling rules, designed from `/proc/perf/cpu` on
+        // real hardware (see `executor::set_eclipse_rules`): off by default;
+        // `SCHED=eclipse` turns on wake, spread and weak, and `SCHED.wake=0`,
+        // `SCHED.spread=0` or `SCHED.weak=0` turns one back off (or
+        // `SCHED.<rule>=1` turns just that one on), to A/B them on one image.
+        // The steal budget is NOT in the set: in QEMU it doubled the time
+        // idle CPUs spin for nothing (a scan on a CPU with nothing to run is
+        // what the spin is for), so it is only on with `SCHED.steal=1`.
+        {
+            let all = kernel_hal::cmdline::value(&options.cmdline, "SCHED") == Some("eclipse");
+            let rule = |key: &str| {
+                all && !kernel_hal::cmdline::is_off(&options.cmdline, key)
+                    || kernel_hal::cmdline::flag(&options.cmdline, key)
+            };
+            let (wake, spread, weak, steal) = (
+                rule("SCHED.wake"),
+                rule("SCHED.spread"),
+                rule("SCHED.weak"),
+                kernel_hal::cmdline::flag(&options.cmdline, "SCHED.steal"),
+            );
+            executor::set_eclipse_rules(wake, spread, weak, steal);
+            if wake || spread || weak || steal {
+                let on = |b: bool| if b { "on" } else { "off" };
+                klog_info!(
+                    "Eclipse: own scheduling rules: wake-on-waker {}, spread by core {}, \
+                     weak-turn halts {}, steal budget {}",
+                    on(wake),
+                    on(spread),
+                    on(weak),
+                    on(steal)
+                );
+            }
+        }
         // The wake-to-run latency probe (`/proc/perf/kernel`'s `wake latency`
         // line). Sampled one wake in sixteen, so it costs an external wake
         // nothing measurable, but it is still a diagnostic and a measurement

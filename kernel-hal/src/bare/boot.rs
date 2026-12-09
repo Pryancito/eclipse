@@ -108,6 +108,13 @@ hal_fn_impl! {
             // right answer for a build that offered no clock and is why the
             // probe does not fall back to a zero.
             executor::set_now_ns_hook(|| crate::timer::timer_now().as_nanos() as u64);
+            // `SCHED=eclipse` rule 3 halts a CPU with a short timer instead of
+            // turning through parked frames that keep finding nothing: the
+            // timer is a callback that does nothing, its interrupt is the point.
+            executor::set_wake_after_hook(|ns| {
+                let at = crate::timer::timer_now() + core::time::Duration::from_nanos(ns);
+                crate::timer::timer_set(at, alloc::boxed::Box::new(|_| {}));
+            });
             // Unmapped guard pages under coroutine stacks — must run after the
             // kernel page tables are pinned so install can punch 4K holes in
             // the BSS heap mapping (see `stack_guard`). Must also run *before*

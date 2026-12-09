@@ -1,0 +1,549 @@
+//! `SCHED=eclipse`: Eclipse's own rules for where tasks run and when a CPU
+//! is woken, designed from what `/proc/perf/cpu` measured on real hardware
+//! (an i9-10900X: 111 000 idle turns a second given to parked frames that
+//! found nothing, 79 000 steal scans a second of which 1.6 % found a task).
+//!
+//! Every rule is off unless the boot asks for it, and each can be turned off
+//! on its own, so an A/B on one image can say which helps:
+//!
+//! - **weak** (rule 3): a CPU with nothing to run whose parked frames keep
+//!   coming back empty stops turning through them and halts, with a short
+//!   timer to bring it back. See [`weak_plan`].
+//! - **steal** (rule 4): an idle CPU whose steal scans keep finding nothing
+//!   scans less often, and goes back to every pass the moment one succeeds.
+//!   See [`steal_due`].
+//!
+//! - **wake** (rule 1): a task that wakes another on a halted CPU and then
+//!   blocks within a few microseconds -- a client calling a server -- has
+//!   the woken task run on its own CPU, without the wake interrupt and the
+//!   halted CPU's climb out of `hlt`. Each task's habit is learned (see
+//!   [`sync_score_next`]); a wrong guess costs the interrupt being sent a
+//!   few microseconds late, when the waker goes back to user mode or its
+//!   poll ends.
+//!
+//! - **spread** (rule 2): a new task goes to the CPU whose physical core
+//!   (it and its SMT sibling) has been busy least lately, among those with
+//!   the fewest runnable tasks, instead of the lowest-numbered one. See
+//!   [`core_busy`].
+//!
+//! Nothing here changes a clock, an idle state or a priority.
+
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use lock::MAX_CORE_NUM;
+
+static WEAK_ON: AtomicBool = AtomicBool::new(false);
+static STEAL_ON: AtomicBool = AtomicBool::new(false);
+static WAKE_ON: AtomicBool = AtomicBool::new(false);
+static SPREAD_ON: AtomicBool = AtomicBool::new(false);
+
+/// Turn the rules on or off. Called once at boot from the command line.
+pub fn set_eclipse_rules(wake: bool, spread: bool, weak: bool, steal: bool) {
+    WAKE_ON.store(wake, Ordering::Relaxed);
+    SPREAD_ON.store(spread, Ordering::Relaxed);
+    WEAK_ON.store(weak, Ordering::Relaxed);
+    STEAL_ON.store(steal, Ordering::Relaxed);
+}
+
+/// `(wake, spread, weak, steal)`: which rules this boot runs.
+pub fn eclipse_rules() -> (bool, bool, bool, bool) {
+    (
+        WAKE_ON.load(Ordering::Relaxed),
+        SPREAD_ON.load(Ordering::Relaxed),
+        WEAK_ON.load(Ordering::Relaxed),
+        STEAL_ON.load(Ordering::Relaxed),
+    )
+}
+
+#[inline]
+pub(crate) fn spread_rule_on() -> bool {
+    SPREAD_ON.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub(crate) fn wake_rule_on() -> bool {
+    WAKE_ON.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub(crate) fn weak_rule_on() -> bool {
+    WEAK_ON.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub(crate) fn steal_rule_on() -> bool {
+    STEAL_ON.load(Ordering::Relaxed)
+}
+
+// ── rule 3: idle turns to parked frames ─────────────────────────────────────
+
+/// Empty turns in a row that are still given at once: a lock held across a
+/// short wait is let go within a few turns, and a halt would only add the
+/// wake-up to the wait.
+pub const WEAK_FREE_TURNS: u32 = 8;
+/// The first halt's timer. The LAPIC is not armed nearer than 200 us anyway.
+pub const WEAK_HALT_MIN_NS: u64 = 200_000;
+/// The longest a CPU halts before looking again, however long the streak.
+pub const WEAK_HALT_MAX_NS: u64 = 1_000_000;
+/// A turn that kept the CPU this long did work: a frame that was preempted
+/// computing, not one that looked and parked again.
+pub const WEAK_BUSY_TURN_NS: u64 = 20_000;
+
+/// What an idle CPU with only "go on" frames parked should do now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WeakPlan {
+    /// Give the turn now.
+    Turn,
+    /// Halt, with a timer this many ns away; the frames get their turn when
+    /// the halt ends, whatever ends it.
+    HaltFor(u64),
+}
+
+/// The plan after `empty` turns in a row that found nothing to do.
+pub fn weak_plan(empty: u32) -> WeakPlan {
+    if empty < WEAK_FREE_TURNS {
+        return WeakPlan::Turn;
+    }
+    let doublings = (empty - WEAK_FREE_TURNS).min(16);
+    WeakPlan::HaltFor((WEAK_HALT_MIN_NS << doublings).min(WEAK_HALT_MAX_NS))
+}
+
+/// Whether a turn found something: it ran long enough to be work, a frame
+/// finished its poll, or it left a task ready to run.
+pub fn weak_turn_productive(
+    took_ns: Option<u64>,
+    parked_before: usize,
+    parked_after: usize,
+    ready_after: bool,
+) -> bool {
+    ready_after || parked_after < parked_before || took_ns.is_some_and(|ns| ns >= WEAK_BUSY_TURN_NS)
+}
+
+static WEAK_EMPTY: [AtomicU32; MAX_CORE_NUM] = [const { AtomicU32::new(0) }; MAX_CORE_NUM];
+static WEAK_DEFERRED: AtomicU64 = AtomicU64::new(0);
+static WEAK_EMPTY_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn weak_empty_streak(cpu: usize) -> u32 {
+    WEAK_EMPTY.get(cpu).map_or(0, |c| c.load(Ordering::Relaxed))
+}
+
+pub(crate) fn note_weak_turn(cpu: usize, productive: bool) {
+    let Some(c) = WEAK_EMPTY.get(cpu) else { return };
+    if productive {
+        c.store(0, Ordering::Relaxed);
+    } else {
+        c.store(
+            c.load(Ordering::Relaxed).saturating_add(1),
+            Ordering::Relaxed,
+        );
+        WEAK_EMPTY_TOTAL.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// A turn put off for a halt.
+pub(crate) fn note_weak_deferred() {
+    WEAK_DEFERRED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A kick or a halt's end: the next turn is owed, start counting again.
+pub(crate) fn reset_weak_streak(cpu: usize) {
+    if let Some(c) = WEAK_EMPTY.get(cpu) {
+        c.store(0, Ordering::Relaxed);
+    }
+}
+
+static WAKE_AFTER_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// How the HAL brings this CPU out of a halt `ns` from now (a one-shot timer
+/// on this CPU). Without it rule 3 never halts early: it gives every turn.
+pub fn set_wake_after_hook(f: fn(u64)) {
+    WAKE_AFTER_HOOK.store(f as usize, Ordering::Release);
+}
+
+/// Arm the wake, or say there is none to arm.
+pub(crate) fn wake_after(ns: u64) -> bool {
+    let Some(f) = lock::fn_slot::live_fn(WAKE_AFTER_HOOK.load(Ordering::Acquire)) else {
+        return false;
+    };
+    // SAFETY: the word came from `set_wake_after_hook`, which only takes a
+    // `fn(u64)`, and `live_fn` judged it to be inside the kernel text.
+    let f: fn(u64) = unsafe { core::mem::transmute(f) };
+    f(ns);
+    true
+}
+
+// ── rule 4: steal scans with a budget ───────────────────────────────────────
+
+/// Passes an idle CPU lets go by after this many failed scans in a row:
+/// `1 << min(fails / STEAL_FAILS_PER_STEP, STEAL_MAX_SHIFT)` - 1.
+pub const STEAL_FAILS_PER_STEP: u32 = 4;
+pub const STEAL_MAX_SHIFT: u32 = 5;
+
+static STEAL_FAILS: [AtomicU32; MAX_CORE_NUM] = [const { AtomicU32::new(0) }; MAX_CORE_NUM];
+static STEAL_SKIP: [AtomicU32; MAX_CORE_NUM] = [const { AtomicU32::new(0) }; MAX_CORE_NUM];
+static STEAL_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// How many passes to let go by after `fails` failed scans in a row.
+pub fn steal_gap(fails: u32) -> u32 {
+    (1u32 << (fails / STEAL_FAILS_PER_STEP).min(STEAL_MAX_SHIFT)) - 1
+}
+
+/// Whether this idle pass scans. Always yes with the rule off.
+pub(crate) fn steal_due(cpu: usize) -> bool {
+    if !steal_rule_on() || cpu >= MAX_CORE_NUM {
+        return true;
+    }
+    let skip = STEAL_SKIP[cpu].load(Ordering::Relaxed);
+    if skip == 0 {
+        return true;
+    }
+    STEAL_SKIP[cpu].store(skip - 1, Ordering::Relaxed);
+    STEAL_SKIPPED.fetch_add(1, Ordering::Relaxed);
+    false
+}
+
+/// What the scan this pass made found.
+pub(crate) fn note_steal(cpu: usize, found: bool) {
+    if !steal_rule_on() || cpu >= MAX_CORE_NUM {
+        return;
+    }
+    if found {
+        STEAL_FAILS[cpu].store(0, Ordering::Relaxed);
+        STEAL_SKIP[cpu].store(0, Ordering::Relaxed);
+    } else {
+        let f = STEAL_FAILS[cpu].load(Ordering::Relaxed).saturating_add(1);
+        STEAL_FAILS[cpu].store(f, Ordering::Relaxed);
+        STEAL_SKIP[cpu].store(steal_gap(f), Ordering::Relaxed);
+    }
+}
+
+/// Work arrived for this CPU by another road (a wake, a kick): scan on the
+/// next pass again.
+pub(crate) fn reset_steal_budget(cpu: usize) {
+    if cpu < MAX_CORE_NUM {
+        STEAL_FAILS[cpu].store(0, Ordering::Relaxed);
+        STEAL_SKIP[cpu].store(0, Ordering::Relaxed);
+    }
+}
+
+// ── rule 2: spread by physical core ─────────────────────────────────────────
+
+/// A CPU's busy share is folded into its average once this much time has
+/// passed since the last fold.
+pub const BUSY_PERIOD_NS: u64 = 10_000_000;
+/// A CPU that has not halted for this long is counted fully busy, whatever
+/// its last average said: it has been running all along.
+pub const BUSY_STALE_NS: u64 = 3 * BUSY_PERIOD_NS;
+
+static BUSY_AVG: [AtomicU32; MAX_CORE_NUM] = [const { AtomicU32::new(0) }; MAX_CORE_NUM];
+static BUSY_SINCE: [AtomicU64; MAX_CORE_NUM] = [const { AtomicU64::new(0) }; MAX_CORE_NUM];
+static BUSY_IDLE_ACC: [AtomicU64; MAX_CORE_NUM] = [const { AtomicU64::new(0) }; MAX_CORE_NUM];
+
+/// The average after one period: a quarter of the way to `busy_pm`.
+pub fn busy_avg_next(avg: u32, busy_pm: u32) -> u32 {
+    (avg * 3 + busy_pm.min(1000) + 2) / 4
+}
+
+/// The busy share of a period of `elapsed` ns that held `idle` ns of halt.
+pub fn busy_permille_of(elapsed: u64, idle: u64) -> u32 {
+    if elapsed == 0 {
+        return 0;
+    }
+    1000 - (idle.min(elapsed) as u128 * 1000 / elapsed as u128) as u32
+}
+
+/// A halt of `cpu` from `start` to `end` (ns): account it, and fold the
+/// period into the average when it is long enough.
+pub(crate) fn note_halt(cpu: usize, start: u64, end: u64) {
+    if !spread_rule_on() || cpu >= MAX_CORE_NUM {
+        return;
+    }
+    let idle = BUSY_IDLE_ACC[cpu].load(Ordering::Relaxed) + end.saturating_sub(start);
+    let since = BUSY_SINCE[cpu].load(Ordering::Relaxed);
+    if since == 0 {
+        BUSY_SINCE[cpu].store(end, Ordering::Relaxed);
+        return;
+    }
+    let elapsed = end.saturating_sub(since);
+    if elapsed < BUSY_PERIOD_NS {
+        BUSY_IDLE_ACC[cpu].store(idle, Ordering::Relaxed);
+        return;
+    }
+    let avg = busy_avg_next(
+        BUSY_AVG[cpu].load(Ordering::Relaxed),
+        busy_permille_of(elapsed, idle),
+    );
+    BUSY_AVG[cpu].store(avg, Ordering::Relaxed);
+    BUSY_IDLE_ACC[cpu].store(0, Ordering::Relaxed);
+    BUSY_SINCE[cpu].store(end, Ordering::Relaxed);
+}
+
+/// How busy `cpu` has been lately, in thousandths.
+fn cpu_busy(cpu: usize, now: Option<u64>, sleeping: bool) -> u32 {
+    let since = BUSY_SINCE[cpu].load(Ordering::Relaxed);
+    if !sleeping && since != 0 && now.is_some_and(|n| n.saturating_sub(since) > BUSY_STALE_NS) {
+        return 1000;
+    }
+    BUSY_AVG[cpu].load(Ordering::Relaxed)
+}
+
+/// How busy the physical core of `cpu` (it and its `siblings`) has been
+/// lately: the sum of their shares, 0..=2000 on a two-thread core. Zero
+/// with the rule off, so it never breaks a tie then.
+pub(crate) fn core_busy(cpu: usize, siblings: u64, sleeping_mask: u64) -> u32 {
+    if !spread_rule_on() || cpu >= MAX_CORE_NUM {
+        return 0;
+    }
+    let now = crate::runtime::now_ns_pub();
+    let mut total = cpu_busy(cpu, now, sleeping_mask >> cpu & 1 != 0);
+    for s in 0..MAX_CORE_NUM.min(64) {
+        if s != cpu && siblings >> s & 1 != 0 {
+            total += cpu_busy(s, now, sleeping_mask >> s & 1 != 0);
+        }
+    }
+    total
+}
+
+// ── rule 1: a wake that stays with a waker about to block ───────────────────
+
+/// A waker counts as "about to block" when its poll ends blocked within this
+/// long of its first wake of a task on another CPU.
+pub const SYNC_WINDOW_NS: u64 = 50_000;
+/// Score (0..=255) from which a task's wakes are kept on its CPU.
+pub const SYNC_SCORE_KEEP: u8 = 192;
+/// Learned habits per CPU, direct-mapped by task id: tag[63:8] | score[7:0].
+const SYNC_SLOTS: usize = 64;
+
+static SYNC_TABLE: [[AtomicU64; SYNC_SLOTS]; MAX_CORE_NUM] =
+    [const { [const { AtomicU64::new(0) }; SYNC_SLOTS] }; MAX_CORE_NUM];
+/// The task polled on each CPU now, plus one (0: none).
+static CUR_TASK: [AtomicU64; MAX_CORE_NUM] = [const { AtomicU64::new(0) }; MAX_CORE_NUM];
+/// When this poll first woke a task on another CPU (0: it has not).
+static WOKE_AT: [AtomicU64; MAX_CORE_NUM] = [const { AtomicU64::new(0) }; MAX_CORE_NUM];
+/// A halted CPU this poll's wake did not interrupt, plus one (0: none).
+static DEFERRED: [AtomicUsize; MAX_CORE_NUM] = [const { AtomicUsize::new(0) }; MAX_CORE_NUM];
+/// A timer is set for the hold of this CPU's kept wake through user mode.
+static HOLD_ARMED: [AtomicBool; MAX_CORE_NUM] = [const { AtomicBool::new(false) }; MAX_CORE_NUM];
+static SYNC_KEPT: AtomicU64 = AtomicU64::new(0);
+static SYNC_LATE: AtomicU64 = AtomicU64::new(0);
+
+/// The next score after one wake. Slow to trust, quick to doubt: a wake
+/// that blocked in time moves the score an eighth of the way to 255; one
+/// that did not halves it, so a single miss puts the wakes back on the
+/// interrupt (a miss costs a late wake, a hit only saves one).
+pub fn sync_score_next(score: u8, blocked_in_time: bool) -> u8 {
+    if blocked_in_time {
+        ((score as u32 * 7 + 255 + 4) / 8) as u8
+    } else {
+        score / 2
+    }
+}
+
+fn sync_slot(cpu: usize, task: u64) -> &'static AtomicU64 {
+    &SYNC_TABLE[cpu][(task as usize) % SYNC_SLOTS]
+}
+
+fn sync_score(cpu: usize, task: u64) -> u8 {
+    let v = sync_slot(cpu, task).load(Ordering::Relaxed);
+    if v >> 8 == task {
+        v as u8
+    } else {
+        0
+    }
+}
+
+/// A poll of `task` is starting on `cpu`.
+#[inline]
+pub(crate) fn poll_begin(cpu: usize, task: u64) {
+    if !wake_rule_on() || cpu >= MAX_CORE_NUM {
+        return;
+    }
+    CUR_TASK[cpu].store(task + 1, Ordering::Relaxed);
+    WOKE_AT[cpu].store(0, Ordering::Relaxed);
+}
+
+/// The poll on this CPU is waking a task owned by `owner`, another CPU.
+/// True: do not interrupt `owner` now; the executor sends the wake when
+/// this poll goes back to user mode or ends, unless it takes the task
+/// itself.
+pub(crate) fn keep_cross_wake(cpu: usize, owner: usize, owner_halted: bool) -> bool {
+    if !wake_rule_on() || cpu >= MAX_CORE_NUM || owner >= MAX_CORE_NUM {
+        return false;
+    }
+    let cur = CUR_TASK[cpu].load(Ordering::Relaxed);
+    if cur == 0 {
+        return false; // not inside a poll: an interrupt's wake
+    }
+    if WOKE_AT[cpu].load(Ordering::Relaxed) == 0 {
+        if let Some(now) = crate::runtime::now_ns_pub() {
+            WOKE_AT[cpu].store(now.max(1), Ordering::Relaxed);
+        }
+    }
+    if !owner_halted
+        || !crate::sync_wake::sync_wake_enabled()
+        || DEFERRED[cpu].load(Ordering::Relaxed) != 0
+        || sync_score(cpu, cur - 1) < SYNC_SCORE_KEEP
+    {
+        return false;
+    }
+    DEFERRED[cpu].store(owner + 1, Ordering::Relaxed);
+    SYNC_KEPT.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// The poll on `cpu` ended, `blocked` or not: learn from it, and hand back
+/// the CPU a kept wake still owes an interrupt to.
+pub(crate) fn poll_end(cpu: usize, blocked: bool) -> Option<usize> {
+    if !wake_rule_on() || cpu >= MAX_CORE_NUM {
+        return None;
+    }
+    let cur = CUR_TASK[cpu].swap(0, Ordering::Relaxed);
+    let woke = WOKE_AT[cpu].swap(0, Ordering::Relaxed);
+    if cur != 0 && woke != 0 {
+        let in_time = blocked
+            && crate::runtime::now_ns_pub()
+                .is_some_and(|now| now.saturating_sub(woke) < SYNC_WINDOW_NS);
+        let task = cur - 1;
+        let next = sync_score_next(sync_score(cpu, task), in_time);
+        sync_slot(cpu, task).store(task << 8 | next as u64, Ordering::Relaxed);
+    }
+    HOLD_ARMED[cpu].store(false, Ordering::Relaxed);
+    match DEFERRED[cpu].swap(0, Ordering::Relaxed) {
+        0 => None,
+        o => Some(o - 1),
+    }
+}
+
+/// The kept wake of this CPU's poll, on the way back to user mode. Linux's
+/// WF_SYNC case is exactly this one: a pipe writer wakes its reader, returns
+/// to user mode and blocks on its own read a few microseconds later. So the
+/// wake is held through user mode for what is left of `SYNC_WINDOW_NS` after
+/// it was made, with a one-shot timer so a waker that keeps running cannot
+/// hold it longer: the timer's interrupt brings the CPU back here, where the
+/// window is over and the wake is sent. Called on every entry to user mode;
+/// one load when nothing is kept.
+#[inline]
+pub fn flush_deferred_wake() {
+    let cpu = crate::arch::cpu_id() as usize;
+    let Some(d) = DEFERRED.get(cpu) else { return };
+    if d.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let woke = WOKE_AT[cpu].load(Ordering::Relaxed);
+    if woke != 0 {
+        if let Some(now) = crate::runtime::now_ns_pub() {
+            let held = now.saturating_sub(woke);
+            if held < SYNC_WINDOW_NS {
+                if !HOLD_ARMED[cpu].swap(true, Ordering::Relaxed) {
+                    wake_after(SYNC_WINDOW_NS - held);
+                }
+                return;
+            }
+        }
+    }
+    send_deferred_wake();
+}
+
+/// The kept wake of this CPU's poll, sent now: the poll is parking half way,
+/// or the hold through user mode is over.
+#[inline]
+pub fn send_deferred_wake() {
+    let cpu = crate::arch::cpu_id() as usize;
+    let Some(d) = DEFERRED.get(cpu) else { return };
+    if d.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    if let Some(owner) = d.swap(0, Ordering::Relaxed).checked_sub(1) {
+        note_kept_late();
+        crate::runtime::maybe_send_resched_ipi(owner as u8);
+    }
+}
+
+/// A kept wake that had to be sent after all.
+pub(crate) fn note_kept_late() {
+    SYNC_LATE.fetch_add(1, Ordering::Relaxed);
+}
+
+/// `(weak turns that found nothing, weak turns put off for a halt, steal
+/// passes let go by, wakes kept on the waker's CPU, kept wakes sent late)`
+/// for `/proc/perf/kernel`.
+pub fn eclipse_rule_stats() -> (u64, u64, u64, u64, u64) {
+    (
+        WEAK_EMPTY_TOTAL.load(Ordering::Relaxed),
+        WEAK_DEFERRED.load(Ordering::Relaxed),
+        STEAL_SKIPPED.load(Ordering::Relaxed),
+        SYNC_KEPT.load(Ordering::Relaxed),
+        SYNC_LATE.load(Ordering::Relaxed),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_empty_turns_are_free_then_the_halt_doubles_to_a_cap() {
+        for n in 0..WEAK_FREE_TURNS {
+            assert_eq!(weak_plan(n), WeakPlan::Turn);
+        }
+        assert_eq!(weak_plan(WEAK_FREE_TURNS), WeakPlan::HaltFor(200_000));
+        assert_eq!(weak_plan(WEAK_FREE_TURNS + 1), WeakPlan::HaltFor(400_000));
+        assert_eq!(weak_plan(WEAK_FREE_TURNS + 2), WeakPlan::HaltFor(800_000));
+        assert_eq!(weak_plan(WEAK_FREE_TURNS + 3), WeakPlan::HaltFor(1_000_000));
+        assert_eq!(weak_plan(u32::MAX), WeakPlan::HaltFor(1_000_000));
+    }
+
+    #[test]
+    fn a_turn_is_productive_when_it_worked_finished_or_woke_something() {
+        // Looked and parked again, quickly: nothing.
+        assert!(!weak_turn_productive(Some(3_000), 2, 2, false));
+        // A preempted computation ran its slice: work.
+        assert!(weak_turn_productive(Some(4_000_000), 2, 2, false));
+        // A frame finished its poll.
+        assert!(weak_turn_productive(Some(1_000), 2, 1, false));
+        // It woke a task.
+        assert!(weak_turn_productive(Some(1_000), 2, 2, true));
+        // No clock: only the other two signs count.
+        assert!(!weak_turn_productive(None, 1, 1, false));
+    }
+
+    #[test]
+    fn the_sync_score_learns_a_habit_in_a_few_wakes_and_forgets_it_too() {
+        let mut s = 0u8;
+        let mut n = 0;
+        while s < SYNC_SCORE_KEEP {
+            s = sync_score_next(s, true);
+            n += 1;
+        }
+        // About a dozen wakes that blocked in time to trust the habit.
+        assert!((8..=14).contains(&n), "{}", n);
+        assert_eq!(sync_score_next(255, true), 255);
+        // One miss and the wakes go back to interrupting.
+        let s = sync_score_next(255, false);
+        assert!(s < SYNC_SCORE_KEEP, "{}", s);
+        assert_eq!(sync_score_next(0, false), 0);
+    }
+
+    #[test]
+    fn the_busy_average_follows_the_share_not_halted() {
+        assert_eq!(busy_permille_of(10_000, 0), 1000);
+        assert_eq!(busy_permille_of(10_000, 7_500), 250);
+        assert_eq!(busy_permille_of(10_000, 20_000), 0);
+        assert_eq!(busy_permille_of(0, 0), 0);
+        let mut a = 0;
+        for _ in 0..20 {
+            a = busy_avg_next(a, 1000);
+        }
+        assert!(a > 990, "{}", a);
+        assert_eq!(busy_avg_next(1000, 0), 750);
+    }
+
+    #[test]
+    fn failed_scans_widen_the_gap_and_cap_it() {
+        assert_eq!(steal_gap(0), 0);
+        assert_eq!(steal_gap(3), 0);
+        assert_eq!(steal_gap(4), 1);
+        assert_eq!(steal_gap(8), 3);
+        assert_eq!(steal_gap(12), 7);
+        assert_eq!(steal_gap(1000), 31);
+    }
+}

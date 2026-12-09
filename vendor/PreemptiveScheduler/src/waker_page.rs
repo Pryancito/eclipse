@@ -757,7 +757,21 @@ impl WakerRef {
                 // Woken from another CPU: if the code that woke it is about to
                 // block, that CPU polls it next (see `crate::sync_wake`).
                 crate::sync_wake::note(Arc::as_ptr(&self.page) as usize, self.idx, owner);
-                crate::runtime::request_resched(self.page.owner_cpu);
+                // `SCHED=eclipse` rule 1: a waker whose habit is to block
+                // right after waking keeps the wake of a halted CPU; its own
+                // CPU polls the task next (see `crate::eclipse_rules`).
+                let here = crate::arch::cpu_id() as usize;
+                if here != owner
+                    && crate::eclipse_rules::keep_cross_wake(
+                        here,
+                        owner,
+                        crate::runtime::cpu_is_sleeping(owner),
+                    )
+                {
+                    crate::runtime::note_stealable(owner);
+                } else {
+                    crate::runtime::request_resched(self.page.owner_cpu);
+                }
             }
         }
     }
