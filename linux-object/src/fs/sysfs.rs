@@ -134,6 +134,8 @@ mod ino {
     pub const FIRMWARE_EFI: usize = 25;
     pub const MODULE: usize = 26;
     pub const CPUFREQ: usize = 27;
+    /// `cpu/intel_pstate` or `cpu/amd_pstate` (a machine has one of them).
+    pub const PSTATE: usize = 28;
 
     /// Plus the device's index on the bus.
     pub const PCI_DEV: usize = 0x1000;
@@ -3167,6 +3169,9 @@ impl INode for SysDevicesSystemCpuDirINode {
             ))),
             "cpufreq" => Ok(Arc::new(cpufreq::CpufreqDirINode)),
             "cpuidle" if cpuidle::present() => Ok(Arc::new(cpuidle::CpuidleDirINode)),
+            "intel_pstate" | "amd_pstate" => {
+                cpufreq::pstate_dir(name).ok_or(FsError::EntryNotFound)
+            }
             _ => {
                 // cpuN directories.
                 if let Some(idx) = name
@@ -3189,6 +3194,9 @@ impl INode for SysDevicesSystemCpuDirINode {
             .collect();
         if cpuidle::present() {
             names.insert(1, String::from("cpuidle"));
+        }
+        if let Some(d) = cpufreq::pstate_dir_name() {
+            names.push(String::from(d));
         }
         for cpu in 0..kernel_hal::cpu::cpu_count() as usize {
             names.push(format!("cpu{}", cpu));
