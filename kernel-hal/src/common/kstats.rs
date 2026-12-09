@@ -272,16 +272,20 @@ pub fn sched_stats() -> (u64, u64, u64) {
     (0, 0, 0)
 }
 
+/// `SCHED=eclipse`: `((wake, spread, weak, steal) on, (empty weak turns, weak
+/// turns put off, steal passes skipped, wakes kept, kept wakes sent late))`.
+pub type EclipseRuleStats = ((bool, bool, bool, bool), (u64, u64, u64, u64, u64));
+
 /// `SCHED=eclipse`: which rules are on `(wake, spread, weak, steal)`, and
 /// `(weak turns that found nothing, weak turns put off for a halt, steal
 /// passes let go by, wakes kept on the waker's CPU, kept wakes sent late)`.
 #[cfg(target_os = "none")]
-pub fn eclipse_rule_stats() -> ((bool, bool, bool, bool), (u64, u64, u64, u64, u64)) {
+pub fn eclipse_rule_stats() -> EclipseRuleStats {
     (executor::eclipse_rules(), executor::eclipse_rule_stats())
 }
 
 #[cfg(not(target_os = "none"))]
-pub fn eclipse_rule_stats() -> ((bool, bool, bool, bool), (u64, u64, u64, u64, u64)) {
+pub fn eclipse_rule_stats() -> EclipseRuleStats {
     ((false, false, false, false), (0, 0, 0, 0, 0))
 }
 
