@@ -169,6 +169,33 @@ pub(super) fn acpi_table(sig: Signature) -> Option<&'static [u8]> {
     Some(unsafe { core::slice::from_raw_parts(va as *const u8, sdt.length as usize) })
 }
 
+/// The AML bodies of the DSDT and every SSDT the XSDT lists, as the
+/// firmware left them in memory (headers excluded).
+pub(super) fn aml_tables() -> alloc::vec::Vec<&'static [u8]> {
+    let mut out = alloc::vec::Vec::new();
+    let rsdp = super::special::pc_firmware_tables().0 as usize;
+    if rsdp == 0 {
+        return out;
+    }
+    let Ok(tables) = (unsafe {
+        AcpiTables::from_rsdp(
+            AcpiMapHandler {
+                phys_to_virt: crate::mem::phys_to_virt,
+            },
+            rsdp,
+        )
+    }) else {
+        return out;
+    };
+    for t in tables.dsdt.iter().chain(tables.ssdts.iter()) {
+        let va = crate::mem::phys_to_virt(t.address);
+        // SAFETY: as in `acpi_table`: the firmware's tables stay put and the
+        // linear map covers them.
+        out.push(unsafe { core::slice::from_raw_parts(va as *const u8, t.length as usize) });
+    }
+    out
+}
+
 fn pm1_control_ports_from_fadt() -> Option<(u16, Option<u16>)> {
     let rsdp = super::special::pc_firmware_tables().0 as usize;
     if rsdp == 0 {
