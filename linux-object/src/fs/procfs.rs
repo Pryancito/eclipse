@@ -571,9 +571,13 @@ fn proc_task_stat(proc: &Process, thread: Option<&Arc<Thread>>) -> String {
     // `rss` is the page table's count, as `VmRSS:` is (see `status.rs`):
     // the committed pages of the objects mapped include cache this process
     // never touched.
+    // `vsize` is the size of the mappings, not what is committed in them:
+    // counting the committed pages of every object mapped made each read
+    // of this file cost in proportion to the address space, and a monitor
+    // (`top`, the `sysinfo` crate) reads it once per THREAD.
     let vmar = proc.vmar();
-    let stats = vmar.get_task_stats();
-    let (vsize, rss) = stat_memory_fields(stats.mapped_bytes(), vmar.resident_bytes() as u64);
+    let vsize_bytes = vmar.mapped_bytes_in(0, usize::MAX) as u64;
+    let (vsize, rss) = stat_memory_fields(vsize_bytes, vmar.resident_bytes() as u64);
 
     // Field 39 (processor): the CPU this task last ran on -- the thread's own
     // when one was named, the leader's otherwise.
