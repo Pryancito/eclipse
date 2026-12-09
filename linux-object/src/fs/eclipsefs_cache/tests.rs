@@ -11,6 +11,9 @@ struct Disk {
     reads: Mutex<usize>,
     syncs: Mutex<usize>,
     fail_writes: Mutex<bool>,
+    /// Run before the first write that lands, then forgotten: what the
+    /// rest of the system does while a write-back is on the disk.
+    during_write: Mutex<Option<alloc::boxed::Box<dyn FnOnce() + Send>>>,
 }
 
 impl Disk {
@@ -21,6 +24,7 @@ impl Disk {
             reads: Mutex::new(0),
             syncs: Mutex::new(0),
             fail_writes: Mutex::new(false),
+            during_write: Mutex::new(None),
         })
     }
 
@@ -42,6 +46,10 @@ impl BlockDevice for Disk {
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
         if *self.fail_writes.lock() {
             return Err(eclipsefs::Error::Io);
+        }
+        let hook = self.during_write.lock().take();
+        if let Some(hook) = hook {
+            hook();
         }
         let mut d = self.bytes.lock();
         let o = offset as usize;
@@ -219,7 +227,10 @@ fn random_traffic_reads_like_a_plain_disk() {
         } else {
             1 + next(min(SIZE - off, 3 * 4096) as u64) as usize
         };
-        match next(10) {
+        match next(12) {
+            10 | 11 => {
+                wb.write_back(next(3) as usize * 4096 * 8).unwrap();
+            }
             0..=5 => {
                 let byte = round as u8;
                 wb.write_at(off as u64, &vec![byte; len]).unwrap();
@@ -429,4 +440,121 @@ fn a_busy_cache_is_passed_over_by_the_shrinker() {
     assert_eq!(shrink_one(&wb.state, usize::MAX), 0);
     drop(held);
     assert_eq!(wb.kept_bytes(), 4096);
+}
+
+/// Blocks `first..first + n` written with `byte`, one block a call.
+fn fill(wb: &BufferCache, first: u64, n: u64, byte: u8) {
+    for b in first..first + n {
+        wb.write_at(b * 4096, &[byte; 4096]).unwrap();
+    }
+}
+
+#[test]
+fn a_write_back_writes_long_runs_and_leaves_scattered_blocks_for_the_commit() {
+    let (disk, wb) = pair(4 << 20);
+    fill(&wb, 0, EARLY_RUN, 1);
+    for b in [100u64, 102, 104] {
+        wb.write_at(b * 4096, &[2u8; 4096]).unwrap();
+    }
+    wb.write_back(0).unwrap();
+    assert_eq!(*disk.writes.lock(), vec![(0, EARLY_RUN as usize * 4096)]);
+    assert_eq!(*disk.syncs.lock(), 0, "a write-back flushes nothing");
+    assert_eq!(wb.dirty_bytes(), 3 * 4096, "the scattered ones wait");
+    assert_eq!(
+        wb.kept_bytes(),
+        EARLY_RUN as usize * 4096,
+        "and the run is kept"
+    );
+    wb.sync().unwrap();
+    assert_eq!(disk.at(100 * 4096, 4096), vec![2u8; 4096]);
+}
+
+#[test]
+fn a_write_back_waits_until_more_than_asked_is_buffered() {
+    let (disk, wb) = pair(4 << 20);
+    fill(&wb, 0, EARLY_RUN, 1);
+    wb.write_back(EARLY_RUN as usize * 4096).unwrap();
+    assert!(disk.writes.lock().is_empty());
+    fill(&wb, EARLY_RUN, 1, 1);
+    wb.write_back(EARLY_RUN as usize * 4096).unwrap();
+    assert_eq!(disk.writes.lock().len(), 1);
+}
+
+#[test]
+fn reads_and_writes_go_on_while_a_write_back_is_on_the_disk() {
+    let disk = Disk::new(4 << 20);
+    let wb = Arc::new(BufferCache::new(disk.clone() as Arc<dyn BlockDevice>));
+    fill(&wb, 0, EARLY_RUN, 1);
+    let during = Arc::downgrade(&wb);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let saw = seen.clone();
+    *disk.during_write.lock() = Some(alloc::boxed::Box::new(move || {
+        let wb = during.upgrade().unwrap();
+        // The block being written reads as what is being written.
+        let mut b0 = vec![0u8; 4096];
+        wb.read_at(0, &mut b0).unwrap();
+        saw.lock().push(b0[0]);
+        // A partial write of it starts from that copy, not the disk.
+        wb.write_at(10, &[2u8; 5]).unwrap();
+        // Something else, from the disk.
+        let mut far = vec![9u8; 4096];
+        wb.read_at(1 << 20, &mut far).unwrap();
+        saw.lock().push(far[0]);
+    }));
+    wb.write_back(0).unwrap();
+    assert_eq!(*seen.lock(), vec![1, 0]);
+    // On the disk, the copy that was written; in the cache, the newer one.
+    assert_eq!(disk.at(0, 4096), vec![1u8; 4096]);
+    let mut b0 = vec![0u8; 4096];
+    wb.read_at(0, &mut b0).unwrap();
+    let mut want = vec![1u8; 4096];
+    want[10..15].fill(2);
+    assert_eq!(b0, want);
+    assert_eq!(
+        wb.dirty_bytes(),
+        4096,
+        "the newer copy waits for the next sync"
+    );
+    wb.sync().unwrap();
+    assert_eq!(disk.at(0, 4096), want);
+    // Every other block of the run landed and is kept.
+    let mut rest = vec![0u8; (EARLY_RUN as usize - 1) * 4096];
+    let reads = *disk.reads.lock();
+    wb.read_at(4096, &mut rest).unwrap();
+    assert_eq!(rest, vec![1u8; rest.len()]);
+    assert_eq!(*disk.reads.lock(), reads);
+}
+
+#[test]
+fn a_refused_write_back_is_buffered_again() {
+    let (disk, wb) = pair(4 << 20);
+    fill(&wb, 0, EARLY_RUN, 3);
+    *disk.fail_writes.lock() = true;
+    assert_eq!(wb.write_back(0), Err(eclipsefs::Error::Io));
+    assert_eq!(wb.dirty_bytes(), EARLY_RUN as usize * 4096);
+    let mut b = vec![0u8; 4096];
+    wb.read_at(5 * 4096, &mut b).unwrap();
+    assert_eq!(b, vec![3u8; 4096]);
+    *disk.fail_writes.lock() = false;
+    wb.sync().unwrap();
+    assert_eq!(disk.at(5 * 4096, 4096), vec![3u8; 4096]);
+}
+
+#[test]
+fn a_sync_during_a_write_back_waits_for_it() {
+    // `sync` takes the disk after the write-back: what it flushes lands
+    // after what the write-back was writing.
+    let disk = Disk::new(4 << 20);
+    let wb = Arc::new(BufferCache::new(disk.clone() as Arc<dyn BlockDevice>));
+    fill(&wb, 0, EARLY_RUN, 1);
+    let during = Arc::downgrade(&wb);
+    *disk.during_write.lock() = Some(alloc::boxed::Box::new(move || {
+        let wb = during.upgrade().unwrap();
+        wb.write_at(0, &[2u8; 4096]).unwrap();
+        // Another write-back now finds the disk busy and does nothing.
+        wb.write_back(0).unwrap();
+    }));
+    wb.write_back(0).unwrap();
+    wb.sync().unwrap();
+    assert_eq!(disk.at(0, 4096), vec![2u8; 4096], "the newer copy last");
 }

@@ -146,6 +146,9 @@ pub struct EclipseMountFs {
     /// close, as Linux does. Locked with `inner` held, never the other way
     /// round, so an inode may drop anywhere.
     live: Arc<Mutex<BTreeMap<u64, usize>>>,
+    /// The buffer caches of the mount's devices, for
+    /// [`write_back`](Self::write_back).
+    caches: Vec<Arc<BufferCache>>,
 }
 
 /// Block devices the kernel found at boot, by name (`sda2`), for the
@@ -184,6 +187,12 @@ pub(crate) struct EfsOptions {
     /// `repair`: run the offline repair at mount.
     pub repair: bool,
 }
+
+/// Buffered bytes on a device past which a writer writes them out itself
+/// once it has let go of the filesystem's lock ([`EclipseMountFs::write_back`]):
+/// a quarter of what the cache holds before a write has to do it with the
+/// lock held.
+const WRITE_BACK_ABOVE: usize = super::eclipsefs_cache::DIRTY_LIMIT / 4;
 
 /// Seconds between commits when `commit=` does not say (ext4's default).
 pub(crate) const DEFAULT_COMMIT_SECS: u64 = 5;
@@ -240,7 +249,7 @@ impl EfsOptions {
 /// block cache and btrfs's chunking and retries, with its writes held in
 /// memory until the filesystem syncs and what it reads kept for the next
 /// read ([`BufferCache`]).
-pub(super) fn adapter(backend: &MountBackend) -> Result<Arc<dyn eclipsefs::BlockDevice>> {
+pub(super) fn adapter(backend: &MountBackend) -> Result<Arc<BufferCache>> {
     let size = backend_size(backend)?;
     let device = device_from_backend(backend)?;
     let disk: Arc<dyn eclipsefs::BlockDevice> = Arc::new(DevAdapter::new(device, size));
@@ -251,10 +260,10 @@ pub(super) fn adapter(backend: &MountBackend) -> Result<Arc<dyn eclipsefs::Block
 /// first, then every registered block device whose superblock carries the
 /// same filesystem uuid, one per device id.
 fn volume_members(
-    main: &Arc<dyn eclipsefs::BlockDevice>,
+    main: &Arc<BufferCache>,
     probe: &eclipsefs::DeviceProbe,
     opts: &EfsOptions,
-) -> Vec<Arc<dyn eclipsefs::BlockDevice>> {
+) -> Vec<Arc<BufferCache>> {
     let registered: Vec<(String, Arc<dyn BlockScheme>)> = BLOCK_DEVICES.lock().clone();
     let named = opts
         .devices
@@ -305,8 +314,14 @@ impl EclipseMountFs {
             read_only
         );
         let probe = eclipsefs::probe(&*adapter).map_err(map_err)?;
+        let mut caches = alloc::vec![adapter.clone()];
         let mut fs = if probe.num_devices > 1 || opts.degraded {
-            let devs = volume_members(&adapter, &probe, opts);
+            let members = volume_members(&adapter, &probe, opts);
+            caches = members.clone();
+            let devs: Vec<Arc<dyn eclipsefs::BlockDevice>> = members
+                .into_iter()
+                .map(|d| d as Arc<dyn eclipsefs::BlockDevice>)
+                .collect();
             warn!(
                 "eclipsefs: volume of {} devices, {} found{}",
                 probe.num_devices,
@@ -362,6 +377,7 @@ impl EclipseMountFs {
             this: Mutex::new(Weak::new()),
             dir_cache: Mutex::new(BTreeMap::new()),
             live,
+            caches,
         });
         *arc.this.lock() = Arc::downgrade(&arc);
         #[cfg(not(test))]
@@ -381,6 +397,9 @@ impl EclipseMountFs {
                 let tick = kernel_hal::timer::timer_now() + core::time::Duration::from_secs(1);
                 kernel_hal::thread::sleep_until(tick).await;
                 let Some(fs) = fs.upgrade() else { break };
+                // What waits goes out first, without the lock: the commit
+                // then holds it for its tree nodes only.
+                fs.write_back(0);
                 // Busy: the next tick commits (see `FsLock::try_lock`).
                 let Some(mut inner) = fs.inner.try_lock() else {
                     continue;
@@ -450,6 +469,19 @@ impl EclipseMountFs {
         super::file::page_cache_reclaim::forget_where(&ours);
     }
 
+    /// Write the buffered writes of the mount's devices out, if more than
+    /// `above` bytes wait on one, **without** the filesystem's lock: called
+    /// once a caller has let go of it, so that the disk is waited for by
+    /// the writer alone and readers go on meanwhile. What fails here stays
+    /// buffered for the commit to write (and report).
+    pub(crate) fn write_back(&self, above: usize) {
+        for cache in &self.caches {
+            if let Err(e) = cache.write_back(above) {
+                warn!("eclipsefs: write-back failed, kept for the commit: {:?}", e);
+            }
+        }
+    }
+
     pub(crate) fn invalidate_all_dirs(&self) {
         self.dir_cache.lock().clear();
     }
@@ -485,6 +517,9 @@ fn mount_root(fs: &mut EclipseFS, opts: &EfsOptions) -> Result<u64> {
 
 impl FileSystem for EclipseMountFs {
     fn sync(&self) -> Result<()> {
+        // The data first, without the lock: the commit then holds it for
+        // its tree nodes only.
+        self.write_back(0);
         let mut inner = self.inner.lock();
         inner.purge_orphans().map_err(map_err)?;
         inner.sync().map_err(map_err)
@@ -632,13 +667,17 @@ impl INode for EclipseMountINode {
 
     fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize> {
         let mut fs = self.fs.inner.lock();
-        match fs.stat(self.ino).map_err(map_err)?.kind {
+        let r = match fs.stat(self.ino).map_err(map_err)?.kind {
             FileKind::Dir => Err(FsError::IsDir),
             FileKind::Symlink => fs
                 .write_symlink(self.ino, offset as u64, buf)
                 .map_err(map_err),
             _ => fs.write(self.ino, offset as u64, buf).map_err(map_err),
-        }
+        };
+        drop(fs);
+        // The writer writes its data out itself, with the lock let go.
+        self.fs.write_back(WRITE_BACK_ABOVE);
+        r
     }
 
     fn poll(&self) -> Result<PollStatus> {
@@ -779,6 +818,8 @@ impl INode for EclipseMountINode {
     /// `fsync`: the file alone through the fsync log when it can, a commit
     /// otherwise (directories, new files, renames...).
     fn sync_all(&self) -> Result<()> {
+        // What is buffered goes out first, without the lock (see `sync`).
+        self.fs.write_back(0);
         self.fs.inner.lock().fsync(self.ino).map_err(map_err)
     }
 
@@ -1783,5 +1824,36 @@ mod tests {
              that test cannot tell a sync from none"
         );
         drop(fs);
+    }
+
+    /// A writer writes its long runs out itself once it lets go of the
+    /// lock, so what waits stays under the mark and the commit is left
+    /// with little.
+    #[test]
+    fn a_writer_writes_its_data_out_without_the_lock() {
+        let disk = formatted(64 * 1024 * 1024);
+        {
+            let fs = EclipseMountFs::open(&MountBackend::Block(disk.clone()), false).unwrap();
+            let f = fs
+                .root_inode()
+                .create("big", FileType::File, 0o644)
+                .unwrap();
+            let chunk: Vec<u8> = (0..64 * 1024).map(|i| (i % 249) as u8).collect();
+            for i in 0..160 {
+                f.write_at(i * chunk.len(), &chunk).unwrap();
+                assert!(
+                    fs.caches[0].dirty_bytes() <= WRITE_BACK_ABOVE,
+                    "{} bytes wait after write {}",
+                    fs.caches[0].dirty_bytes(),
+                    i
+                );
+            }
+            fs.sync().unwrap();
+        }
+        let fs = EclipseMountFs::open(&MountBackend::Block(disk), false).unwrap();
+        let f = fs.root_inode().find("big").unwrap();
+        let mut back = vec![0u8; 64 * 1024];
+        assert_eq!(f.read_at(159 * 64 * 1024, &mut back).unwrap(), back.len());
+        assert!(back.iter().enumerate().all(|(i, &b)| b == (i % 249) as u8));
     }
 }
