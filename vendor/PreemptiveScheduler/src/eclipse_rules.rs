@@ -534,6 +534,10 @@ pub(crate) fn poll_end(cpu: usize, blocked: bool) -> Option<usize> {
 /// one load when nothing is kept.
 #[inline]
 pub fn flush_deferred_wake() {
+    // Every entry to user mode passes here: with rule 1 off, one load.
+    if !wake_rule_on() {
+        return;
+    }
     let cpu = crate::arch::cpu_id() as usize;
     let Some(d) = DEFERRED.get(cpu) else { return };
     if d.load(Ordering::Relaxed) == 0 {

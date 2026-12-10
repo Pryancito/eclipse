@@ -3054,7 +3054,6 @@ impl Executor {
                 // found nothing are left until a short timer, instead of
                 // being turned through again and again with the CPU at full
                 // power. A kick or the halt's end gives them their turn.
-                let cpu_here = crate::arch::cpu_id() as usize;
                 let kicked = crate::runtime::weak_kick_pending();
                 let mut defer_weak = false;
                 if crate::eclipse_rules::weak_rule_on()
@@ -3064,7 +3063,7 @@ impl Executor {
                 {
                     if let crate::eclipse_rules::WeakPlan::HaltFor(ns) =
                         crate::eclipse_rules::weak_plan(crate::eclipse_rules::weak_empty_streak(
-                            cpu_here,
+                            crate::arch::cpu_id() as usize,
                         ))
                     {
                         if weak_wake_armed || crate::eclipse_rules::wake_after(ns) {
@@ -3127,7 +3126,7 @@ impl Executor {
                         });
                         let after = crate::runtime::get_current_runtime().weak_executor_num();
                         crate::eclipse_rules::note_weak_turn(
-                            cpu_here,
+                            crate::arch::cpu_id() as usize,
                             crate::eclipse_rules::weak_turn_productive(
                                 took,
                                 weak_executor,
