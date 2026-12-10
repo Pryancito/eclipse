@@ -1013,6 +1013,13 @@ pub fn kernel_report() -> String {
                  spawner, {} placed as before (control)",
                 spread_n, together, control
             );
+            let (due, joined, join_control) = kernel_hal::kstats::eclipse_join_stats();
+            let _ = writeln!(
+                out,
+                "sched eclipse join: {} tasks moved to the CPU of the partner that keeps waking \
+                 them ({} due, {} left as a control)",
+                joined, due, join_control
+            );
         }
     }
     {

@@ -316,6 +316,19 @@ pub fn eclipse_spread_stats() -> (u64, u64, u64) {
     (0, 0, 0)
 }
 
+/// `SCHED=eclipse` card 6: `(moves to a partner's CPU due, made, left as a
+/// control)`.
+#[cfg(target_os = "none")]
+pub fn eclipse_join_stats() -> (u64, u64, u64) {
+    let (due, control) = executor::eclipse_join_stats();
+    (due, executor::sched_tasks_joined(), control)
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn eclipse_join_stats() -> (u64, u64, u64) {
+    (0, 0, 0)
+}
+
 /// Card 4 of `SCHED=eclipse`: the per-program profile is on (measurement
 /// only; see `executor::prog_profile`).
 #[cfg(target_os = "none")]

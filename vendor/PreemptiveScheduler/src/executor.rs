@@ -2970,12 +2970,34 @@ impl Executor {
                         // it moves here, where it may run, instead of going
                         // back to be forwarded on every wake. Its old slot,
                         // borrow and all, is gone then.
-                        match crate::runtime::adopt_stranded(
+                        let moved = crate::runtime::adopt_stranded(
                             key,
                             &task,
                             &waker_ref,
                             &self.task_collection,
-                        ) {
+                        )
+                        .or_else(|| {
+                            // `SCHED=eclipse` card 6: a task this CPU keeps
+                            // taking as a sync wake joins its partner here.
+                            let cpu = crate::arch::cpu_id() as usize;
+                            (crate::eclipse_rules::spread_rule_on()
+                                && waker_ref.owner_cpu() != cpu
+                                && crate::eclipse_rules::join_partner_due(
+                                    cpu,
+                                    task.id() as u64,
+                                    sync_took,
+                                ))
+                            .then(|| {
+                                crate::runtime::adopt_partner(
+                                    key,
+                                    &task,
+                                    &waker_ref,
+                                    &self.task_collection,
+                                )
+                            })
+                            .flatten()
+                        });
+                        match moved {
                             Some(moved) => waker_ref = moved,
                             None => waker_ref.mark_borrowed(false),
                         }

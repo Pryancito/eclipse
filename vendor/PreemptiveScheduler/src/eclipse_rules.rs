@@ -455,6 +455,72 @@ pub fn spread_stats() -> (u64, u64, u64) {
     )
 }
 
+// ── rule 2, part two: join a pair after the fact ────────────────────────────
+//
+// Card 6 ("juntarlas después, por lo aprendido"): at spawn nothing says yet
+// who a task will work with, so in QEMU the spawn-time check never kept a
+// child by its spawner (0 in every boot) and a pipe round trip under load
+// was 3-4x slower with the spread. After the fact it shows: a task that this
+// CPU keeps taking as a sync wake (its partner here wakes it and blocks) is
+// that partner's pair. After `JOIN_AFTER` such takes in a row it moves to
+// this CPU's queue for good (`runtime::adopt_partner`), and the pair's
+// wakes are same-CPU hand-offs from then on. One due move in
+// `JOIN_CONTROL_EVERY` is left where it is, as a control.
+
+/// Sync takes in a row of one task on one CPU that make it move there.
+pub const JOIN_AFTER: u8 = 4;
+/// One due move in this many is not made, as a control.
+pub const JOIN_CONTROL_EVERY: u32 = 16;
+
+static JOIN_SLOT: [[AtomicU64; SYNC_SLOTS]; MAX_CORE_NUM] =
+    [const { [const { AtomicU64::new(0) }; SYNC_SLOTS] }; MAX_CORE_NUM];
+static JOIN_TICK: [AtomicU32; MAX_CORE_NUM] = [const { AtomicU32::new(0) }; MAX_CORE_NUM];
+static JOIN_DUE: AtomicU64 = AtomicU64::new(0);
+static JOIN_CONTROL: AtomicU64 = AtomicU64::new(0);
+
+/// The count after one poll of a task on this CPU: one more sync take in a
+/// row, or back to zero.
+pub fn join_count_next(count: u8, sync_took: bool) -> u8 {
+    if sync_took {
+        count.saturating_add(1)
+    } else {
+        0
+    }
+}
+
+/// `task`, owned by another CPU, was just polled on `cpu`, taken as a sync
+/// wake or not. True: move it to `cpu` now.
+pub(crate) fn join_partner_due(cpu: usize, task: u64, sync_took: bool) -> bool {
+    if !spread_rule_on() || cpu >= MAX_CORE_NUM {
+        return false;
+    }
+    let slot = &JOIN_SLOT[cpu][(task as usize) % SYNC_SLOTS];
+    let v = slot.load(Ordering::Relaxed);
+    let count = if v >> 8 == task { v as u8 } else { 0 };
+    let next = join_count_next(count, sync_took);
+    if next < JOIN_AFTER {
+        if next != 0 || v >> 8 == task {
+            slot.store(task << 8 | next as u64, Ordering::Relaxed);
+        }
+        return false;
+    }
+    slot.store(task << 8, Ordering::Relaxed);
+    if JOIN_TICK[cpu].fetch_add(1, Ordering::Relaxed) % JOIN_CONTROL_EVERY == 0 {
+        JOIN_CONTROL.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    JOIN_DUE.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// `(moves due, due moves left as a control)`.
+pub fn join_stats() -> (u64, u64) {
+    (
+        JOIN_DUE.load(Ordering::Relaxed),
+        JOIN_CONTROL.load(Ordering::Relaxed),
+    )
+}
+
 // ── rule 1: a wake that stays with a waker about to block ───────────────────
 
 /// A waker counts as "about to block" when its poll ends blocked within this
@@ -773,6 +839,15 @@ pub fn eclipse_rule_stats() -> (u64, u64, u64, u64, u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pair_joins_after_four_sync_takes_in_a_row() {
+        let c = (0..3).fold(0, |c, _| join_count_next(c, true));
+        assert!(c < JOIN_AFTER);
+        assert_eq!(join_count_next(c, false), 0);
+        assert!(join_count_next(c, true) >= JOIN_AFTER);
+        assert_eq!(join_count_next(u8::MAX, true), u8::MAX);
+    }
 
     #[test]
     fn a_quick_wake_buys_three_polled_idle_passes() {

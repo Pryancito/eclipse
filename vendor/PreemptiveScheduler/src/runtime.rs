@@ -615,6 +615,42 @@ pub(crate) fn adopt_stranded(
     moved
 }
 
+/// Tasks moved for good to the CPU of the partner that keeps waking them
+/// (`SCHED=eclipse`, see `eclipse_rules::join_partner_due`).
+static TASKS_JOINED: AtomicU64 = AtomicU64::new(0);
+
+/// How many tasks moved to their partner's CPU.
+pub fn sched_tasks_joined() -> u64 {
+    TASKS_JOINED.load(Ordering::Relaxed)
+}
+
+/// A task this CPU just polled as a sync wake, at `key` on another CPU's
+/// queue, whose pair lives here: it moves to this CPU's queue, `here`, as
+/// [`adopt_stranded`] moves a pinned one. `None` when it may not run here,
+/// or its owner is busy; it is then handed back as any other.
+pub(crate) fn adopt_partner(
+    key: Key,
+    task: &Arc<Task>,
+    waker: &Arc<WakerRef>,
+    here: &TaskCollection,
+) -> Option<Arc<WakerRef>> {
+    let cpu = crate::arch::cpu_id() as usize;
+    let owner = waker.owner_cpu();
+    if owner == cpu || owner >= MAX_CORE_NUM || !task.allowed_on(cpu) {
+        return None;
+    }
+    let moved;
+    super::run_with_intr_saved_off! {
+        moved = GLOBAL_RUNTIME
+            .try_lock_cpu(owner)
+            .and_then(|runtime| runtime.task_collection.move_task(key, task, waker, here))
+    }
+    if moved.is_some() {
+        TASKS_JOINED.fetch_add(1, Ordering::Relaxed);
+    }
+    moved
+}
+
 /// Per-CPU "an owner forwarded you a task its mask forbids there" latch.
 ///
 /// [`kick_for_affinity`] used to be only a `request_resched`, and the kicked
