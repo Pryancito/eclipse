@@ -573,6 +573,7 @@ pub(crate) fn keep_cross_wake(cpu: usize, owner: usize, owner_halted: bool) -> b
     // Control group: this one goes the fixed way.
     if CONTROL_TICK[cpu].fetch_add(1, Ordering::Relaxed) % SYNC_CONTROL_EVERY == 0 {
         SYNC_CONTROL.fetch_add(1, Ordering::Relaxed);
+        crate::prog_profile::note_rule1(cpu, 2);
         return false;
     }
     // Self-check: kept wakes that cost this waker's partner more than the
@@ -591,6 +592,7 @@ pub(crate) fn keep_cross_wake(cpu: usize, owner: usize, owner_halted: bool) -> b
     }
     DEFERRED[cpu].store(owner + 1, Ordering::Relaxed);
     SYNC_KEPT.fetch_add(1, Ordering::Relaxed);
+    crate::prog_profile::note_rule1(cpu, 0);
     true
 }
 
@@ -662,6 +664,7 @@ pub fn send_deferred_wake() {
     }
     if let Some(owner) = d.swap(0, Ordering::Relaxed).checked_sub(1) {
         note_kept_late();
+        crate::prog_profile::note_rule1(cpu, 1);
         crate::runtime::maybe_send_resched_ipi(owner as u8);
     }
 }

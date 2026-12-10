@@ -613,10 +613,14 @@ pub fn cpu_trace_report() -> String {
         kernel_hal::cpu::cpu_trace_policy().as_deref(),
         uptime_ns,
     );
-    // The cache counters (`kernel_hal::cache_stat`) go before the one-second
-    // rows, so the rows stay the file's tail.
+    // The cache counters (`kernel_hal::cache_stat`) and the per-program
+    // profile of `SCHED.learn` go before the one-second rows, so the rows
+    // stay the file's tail.
     let mut cache = String::new();
     kernel_hal::cache_stat::render_into(&mut cache, &kernel_hal::cache_stat::snapshot(cpus));
+    if let Some(progs) = kernel_hal::kstats::prog_report() {
+        cache.push_str(&progs);
+    }
     match out.find("# rows:") {
         Some(at) => out.insert_str(at, &cache),
         None => out.push_str(&cache),

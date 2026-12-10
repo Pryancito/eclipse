@@ -316,6 +316,97 @@ pub fn eclipse_spread_stats() -> (u64, u64, u64) {
     (0, 0, 0)
 }
 
+/// Card 4 of `SCHED=eclipse`: the per-program profile is on (measurement
+/// only; see `executor::prog_profile`).
+#[cfg(target_os = "none")]
+#[inline]
+pub fn prog_profile_on() -> bool {
+    executor::prog_profile_on()
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn prog_profile_on() -> bool {
+    false
+}
+
+/// The profile slot of the program called `name`.
+#[cfg(target_os = "none")]
+pub fn prog_slot(name: &str) -> u8 {
+    executor::prog_slot(name)
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn prog_slot(_name: &str) -> u8 {
+    u8::MAX
+}
+
+/// A thread of program `slot` starts a turn on `cpu`.
+#[cfg(target_os = "none")]
+#[inline]
+pub fn prog_turn_begin(cpu: usize, slot: u8) {
+    executor::prog_enter(cpu, slot)
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn prog_turn_begin(_cpu: usize, _slot: u8) {}
+
+/// That turn ended: `user_ns`/`sys_ns` of CPU, `moved` from another CPU.
+#[cfg(target_os = "none")]
+#[inline]
+pub fn prog_turn_end(cpu: usize, slot: u8, user_ns: u64, sys_ns: u64, moved: bool) {
+    executor::prog_turn_end(cpu, slot, user_ns, sys_ns, moved)
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn prog_turn_end(_cpu: usize, _slot: u8, _user_ns: u64, _sys_ns: u64, _moved: bool) {}
+
+/// The `programs` block of `/proc/perf/cpu`, busiest program first; `None`
+/// when the profile is off.
+#[cfg(target_os = "none")]
+pub fn prog_report() -> Option<alloc::string::String> {
+    use core::fmt::Write;
+    let rows = executor::prog_rows()?;
+    let mut out = alloc::string::String::new();
+    let _ = writeln!(
+        out,
+        "# programs (SCHED.learn, measurement only): name turns user_ms sys_ms \
+         turn_mean_us turn_recent_us moved_pct kept late control"
+    );
+    for r in rows {
+        let name = if r.other {
+            alloc::string::String::from("(others)")
+        } else {
+            let end = r.name.iter().position(|&b| b == 0).unwrap_or(r.name.len());
+            match core::str::from_utf8(&r.name[..end]) {
+                Ok("") => alloc::string::String::from("(unnamed)"),
+                Ok(n) => n.replace(' ', "_"),
+                Err(_) => alloc::string::String::from("?"),
+            }
+        };
+        let cpu_ns = r.user_ns + r.sys_ns;
+        let _ = writeln!(
+            out,
+            "prog {} {} {} {} {:.1} {:.1} {} {} {} {}",
+            name,
+            r.turns,
+            r.user_ns / 1_000_000,
+            r.sys_ns / 1_000_000,
+            cpu_ns as f64 / r.turns.max(1) as f64 / 1e3,
+            r.turn_avg_ns as f64 / 1e3,
+            r.moved * 100 / r.turns.max(1),
+            r.kept,
+            r.late,
+            r.control
+        );
+    }
+    Some(out)
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn prog_report() -> Option<alloc::string::String> {
+    None
+}
+
 /// Task polls that found interrupts masked on the way in and had them opened
 /// (`executor::open_interrupts_for_poll`). Each one used to run masked, where
 /// no timer tick and, on aarch64 and riscv64, no TLB shootdown could reach it.

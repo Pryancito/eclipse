@@ -61,6 +61,7 @@ mod context;
 mod diag;
 mod eclipse_rules;
 mod executor;
+mod prog_profile;
 mod runtime;
 mod sync_wake;
 mod task_collection;
@@ -82,6 +83,10 @@ pub use executor::{
     unwatched_spine_slots, SpineSmash, StackLeakStats, GUARD_SIZE, STACK_SIZE, TOP_GUARD_SIZE,
 };
 pub use executor::{masked_polls_opened, sched_stats};
+pub use prog_profile::{
+    prog_enter, prog_profile_on, prog_rows, prog_slot, prog_turn_end, set_prog_profile, ProgRow,
+    NO_PROG, PROG_NAME_LEN,
+};
 pub use runtime::{
     abandon_current_executor, abandon_current_task, abandon_executor_chain,
     abandon_executor_for_sp, affinity_changed, attribute_fault_stack_ptrs, begin_voluntary_yield,
