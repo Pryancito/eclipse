@@ -204,15 +204,16 @@ impl Future for IoMultiplexWait {
         }
         self.io_waker = Some(cx.waker().clone());
         let tick = Duration::from_millis(self.tick_ms);
-        let wake_at = if let Some(dl) = self.deadline {
-            let now = kernel_hal::timer::timer_now();
-            if now + tick < dl {
-                now + tick
-            } else {
-                dl
-            }
+        // A covered wait's tick is insurance: on the `NOHZ=1` grid. The short
+        // re-scan tick of an uncovered one is how it sees its data: exact.
+        let tick_at = if self.tick_ms >= IO_WAIT_PARKED_TICK_MS {
+            kernel_hal::nohz::backstop_after(tick)
         } else {
             kernel_hal::timer::timer_now() + tick
+        };
+        let wake_at = match self.deadline {
+            Some(dl) => tick_at.min(dl),
+            None => tick_at,
         };
         if !timer_waker::ensure_timer_waker(&mut self.timer, wake_at, cx) {
             clear_io_wait_wakers_hid(

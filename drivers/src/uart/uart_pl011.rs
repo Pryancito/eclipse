@@ -1,4 +1,5 @@
 //! PL011 UART.
+use super::tx_gate::TxGate;
 use crate::scheme::{impl_event_scheme, Scheme, UartScheme};
 use crate::utils::EventListener;
 use crate::DeviceResult;
@@ -97,6 +98,8 @@ struct Pl011Inner {
     ctrl_reg: u8,
     intr_mask_setclr_reg: u8,
     intr_clr_reg: u8,
+    /// Whether the transmitter stopped taking bytes: see [`TxGate`].
+    tx: TxGate,
 }
 
 impl Pl011Inner {
@@ -109,6 +112,7 @@ impl Pl011Inner {
             ctrl_reg: 0x30,
             intr_mask_setclr_reg: 0x38,
             intr_clr_reg: 0x44,
+            tx: TxGate::new(),
         }
     }
 
@@ -217,16 +221,13 @@ impl Pl011Inner {
         // `send`: this is the path every panic banner takes, it runs with
         // interrupts masked, and an unbounded `while !TXFE {}` on a port that is
         // not clocked -- a board whose firmware left this UART alone -- freezes
-        // that CPU for good with nothing on screen to say why. A healthy PL011
-        // drains a byte in microseconds; after ~1M polls the port is dead.
-        // Losing serial bytes beats hanging the machine, and the two UARTs
-        // answering this question differently was the whole problem.
-        for _ in 0..1_000_000u32 {
-            if self.line_sts().contains(UartFrFlags::TXFE) {
-                self.write_reg(self.data_reg, data as u16);
-                return;
-            }
-            core::hint::spin_loop();
+        // that CPU for good with nothing on screen to say why. Bounded in time
+        // (under a hypervisor each poll is a VM exit), and remembered once it
+        // runs out: see [`TxGate`]. Losing serial bytes beats hanging the
+        // machine, and the two UARTs answering this question differently was
+        // the whole problem.
+        if self.tx.wait(|| self.line_sts().contains(UartFrFlags::TXFE)) {
+            self.write_reg(self.data_reg, data as u16);
         }
     }
 }

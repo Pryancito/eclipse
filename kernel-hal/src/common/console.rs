@@ -121,6 +121,28 @@ impl Write for SerialWriter {
     }
 }
 
+/// [`SerialWriter`] for a writer that may not queue for the port's own lock:
+/// [`serial_write_fmt_spin`]'s callers, the panic and deadlock reports. See
+/// `UartScheme::write_str_urgent`: the deadlock detector reports from inside
+/// a CPU's wait for a lock, and when that lock was the serial port's, the
+/// report took a second place in the same queue and stopped the CPU for good.
+struct UrgentSerialWriter;
+
+impl Write for UrgentSerialWriter {
+    fn write_str(&mut self, s: &str) -> Result {
+        if let Some(uart) = drivers::all_uart().first() {
+            let _ = uart.write_str_urgent(s);
+            #[cfg(feature = "graphic")]
+            if GRAPHIC_VTS.try_get().is_none() {
+                crate::hal_fn::console::console_write_early(s);
+            }
+        } else {
+            crate::hal_fn::console::console_write_early(s);
+        }
+        Ok(())
+    }
+}
+
 struct DebugWriter;
 
 static DEBUG_LOCK: ConsoleLock = ConsoleLock::new();
@@ -737,6 +759,23 @@ pub fn vt_console_write_str(vt: usize, s: &str) {
 /// blink using the monotonic clock and only does work when the blink phase
 /// actually flips, so the common tick is just one atomic load. A no-op when the
 /// `graphic` feature is disabled or while in `KD_GRAPHICS`.
+/// Whether [`cursor_blink_tick`] has a visible text cursor to blink, i.e.
+/// whether the timekeeper's tick is doing work for the console. With no
+/// graphic console, or a compositor holding the screen, it is not.
+pub fn blink_wanted() -> bool {
+    #[cfg(feature = "graphic")]
+    {
+        if GRAPHIC_VTS.try_get().is_none() {
+            return false;
+        }
+        present_allowed(active_vt())
+    }
+    #[cfg(not(feature = "graphic"))]
+    {
+        false
+    }
+}
+
 pub fn cursor_blink_tick() {
     #[cfg(feature = "graphic")]
     {
@@ -837,7 +876,7 @@ pub fn serial_write_fmt(fmt: Arguments) {
 /// mid-line on this CPU.
 pub fn serial_write_fmt_spin(fmt: Arguments) {
     let how = SERIAL_LOCK.acquire_for_panic(me(), PANIC_SPIN_BUDGET, core::hint::spin_loop);
-    let _ = SerialWriter.write_fmt(fmt);
+    let _ = UrgentSerialWriter.write_fmt(fmt);
     SERIAL_LOCK.release(how);
 }
 

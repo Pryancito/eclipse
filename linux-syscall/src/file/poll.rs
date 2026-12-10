@@ -51,9 +51,17 @@ pub(crate) fn select_time_left(
 fn schedule_poll_wakeup(
     cx: &mut Context,
     after: Duration,
+    insurance: bool,
     timer_token: &mut Option<kernel_hal::timer_waker::TimerWakerSlot>,
 ) -> bool {
-    let deadline = mono_now() + after;
+    // An insurance tick (every fd covered, and the caller's own timeout is
+    // further away) goes on the `NOHZ=1` grid; never past the caller's
+    // timeout, which `after` already is when it is the nearer one.
+    let deadline = if insurance {
+        kernel_hal::nohz::backstop_after(after)
+    } else {
+        mono_now() + after
+    };
     // Refresh in place while the previous tick is still pending; re-arm only
     // after it fired. Avoids AtomicBool TOCTOU + timer-heap churn.
     // `false` = heap OOM arming the backstop; caller must not sleep forever.
@@ -714,6 +722,8 @@ impl Syscall<'_> {
                             )
                         };
                         let wake_in = wake_after(limit, tick);
+                        let insurance = covered
+                            && limit.map_or(true, |l| l > tick + kernel_hal::nohz::BACKSTOP_GRID);
                         arm_io_wait(
                             cx,
                             watch_net,
@@ -725,7 +735,7 @@ impl Syscall<'_> {
                         if hid_frame_missed(cx, watch_hid, hid_seq) {
                             return Poll::Pending;
                         }
-                        if !schedule_poll_wakeup(cx, wake_in, &mut this.timer) {
+                        if !schedule_poll_wakeup(cx, wake_in, insurance, &mut this.timer) {
                             clear_poll_io(
                                 &mut this.timer,
                                 &mut this.io_waker,
@@ -1214,6 +1224,8 @@ impl Syscall<'_> {
                             )
                         };
                         let wake_in = wake_after(limit, tick);
+                        let insurance = covered
+                            && limit.map_or(true, |l| l > tick + kernel_hal::nohz::BACKSTOP_GRID);
                         arm_io_wait(
                             cx,
                             watch_net,
@@ -1225,7 +1237,7 @@ impl Syscall<'_> {
                         if hid_frame_missed(cx, watch_hid, hid_seq) {
                             return Poll::Pending;
                         }
-                        if !schedule_poll_wakeup(cx, wake_in, &mut this.timer) {
+                        if !schedule_poll_wakeup(cx, wake_in, insurance, &mut this.timer) {
                             clear_poll_io(
                                 &mut this.timer,
                                 &mut this.io_waker,

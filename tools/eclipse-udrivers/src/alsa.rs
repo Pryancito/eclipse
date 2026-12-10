@@ -713,6 +713,9 @@ pub struct Pcm {
     /// What happened to the stream since the driver started, for
     /// `/run/eclipse-servers` ([`Pcm::stats`]).
     pub stats: Stats,
+    /// The page the kernel reads the pointers from, with `ualsa.lean`
+    /// ([`lean`]): written by [`Pcm::publish`].
+    pub page: Option<lean::LeanPage>,
     clock: fn() -> u64,
 }
 
@@ -794,6 +797,7 @@ impl Pcm {
             catch_up: true,
             debt: 0,
             stats: Stats::default(),
+            page: None,
             clock,
         };
         p.fresh();
@@ -812,6 +816,7 @@ impl Pcm {
             self.catch_up,
             self.stats,
         );
+        let page = self.page.take();
         *self = Pcm {
             open,
             next_fh,
@@ -820,6 +825,7 @@ impl Pcm {
             wake_at_avail_min,
             catch_up,
             stats,
+            page,
             ..Pcm {
                 open: None,
                 next_fh: 1,
@@ -852,6 +858,7 @@ impl Pcm {
                 catch_up,
                 debt: 0,
                 stats,
+                page: None,
                 clock,
             }
         };
@@ -1563,6 +1570,20 @@ impl<O: Output> Device for PcmNode<'_, O> {
         pcm_keeps(cmd)
     }
 
+    /// The kernel's map of the pointers' page, with `ualsa.lean` ([`lean`]):
+    /// the page's handle, from its start. Nothing else of the PCM is
+    /// mapped (`ENODEV`): alsa-lib then reads the pointers with `SYNC_PTR`.
+    fn mmap(
+        &mut self,
+        _node: &Node,
+        fh: u32,
+        offset: u64,
+        _len: u64,
+        _how: u32,
+    ) -> Result<(u32, u64), i32> {
+        self.pcm.lean_map(fh, offset)
+    }
+
     fn fetch(
         &mut self,
         fh: u32,
@@ -1934,6 +1955,8 @@ impl<O: Output> Device for CtlNode<'_, O> {
         self.ctl.list(ins, out)
     }
 }
+
+pub mod lean;
 
 #[cfg(test)]
 mod tests;

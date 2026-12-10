@@ -7131,6 +7131,18 @@ fn drain_disk_changes(dev: &Arc<XhciUsbHid>) {
     }
 }
 
+/// Whether the background tick poll has a kernel-driven controller to look at.
+///
+/// `NOHZ=1` lets the timekeeper CPU stretch its tick only when this is
+/// `false`: since `udrv-xhci` drives the controllers from userspace by default,
+/// the list is usually empty and the timekeeper's 125 Hz poll walked nothing.
+/// A busy list (`try_lock` fails) counts as wanted.
+pub fn poll_wanted() -> bool {
+    POLL_INSTANCES.try_lock().map_or(true, |g| {
+        g.iter().any(|d| !d.halted.load(Ordering::Relaxed))
+    })
+}
+
 pub fn poll() {
     let Some(instances) = POLL_INSTANCES.try_lock().map(|g| g.clone()) else {
         return;

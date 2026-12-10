@@ -80,7 +80,28 @@ pub fn tickless_idle() -> bool {
 #[cfg(target_arch = "x86_64")]
 #[inline]
 fn may_go_tickless(cpu: usize) -> bool {
-    crate::deadline::may_stretch_tick(cpu, tickless_idle(), DEADLINE_TIMER.load(Ordering::Relaxed))
+    let deadline_on = DEADLINE_TIMER.load(Ordering::Relaxed);
+    crate::deadline::may_stretch_tick(cpu, tickless_idle(), deadline_on)
+        || (cpu == crate::deadline::TIMEKEEPER_CPU
+            && crate::nohz::part(crate::nohz::TIMEKEEPER)
+            && tickless_idle()
+            && deadline_on
+            && !machine_tick_work())
+}
+
+/// Whether the per-tick work that belongs to the machine and not to a CPU
+/// (see [`crate::deadline::TIMEKEEPER_CPU`]) has anything to do now: a
+/// kernel-driven xHCI controller to poll, or a text cursor on screen. With
+/// `NOHZ=1` the timekeeper stretches its tick like any other CPU when it has
+/// not; it looks again every time it goes idle, and a stretched one is back
+/// within [`crate::nohz::IDLE_CAP_NS`] at worst.
+#[cfg(target_arch = "x86_64")]
+fn machine_tick_work() -> bool {
+    #[cfg(not(feature = "no-pci"))]
+    if zcore_drivers::usb::xhci_hid::poll_wanted() {
+        return true;
+    }
+    crate::console::blink_wanted()
 }
 
 /// How far ahead this CPU's tick may be programmed right now.
@@ -93,7 +114,11 @@ fn may_go_tickless(cpu: usize) -> bool {
 #[inline]
 fn tick_bound_ns() -> u64 {
     if super::percpu::timer_idle_armed() {
-        IDLE_TICK_CAP_NS
+        if crate::nohz::part(crate::nohz::IDLE_CAP) {
+            crate::nohz::IDLE_CAP_NS
+        } else {
+            IDLE_TICK_CAP_NS
+        }
     } else {
         super::arch::timer::fast_tick_ns()
     }
@@ -136,6 +161,11 @@ fn clear_idle_stretch() {
 /// rate. Believing they rode on this cap is what made the first attempt at
 /// tickless kill the keyboard.
 const IDLE_TICK_CAP_NS: u64 = 50_000_000;
+
+/// How close to its due time a fire still counts as "the tick" in
+/// `timer why`: the LAPIC count and the TSC clock drift apart by a little.
+#[cfg(target_arch = "x86_64")]
+const WHY_TICK_SLACK_NS: u64 = 50_000;
 
 lazy_static::lazy_static! {
     /// One timer heap **per CPU**, indexed by dense logical id. The heap type
@@ -855,6 +885,28 @@ hal_fn_impl! {
 
             let now = timer_now();
 
+            // `/proc/perf/kernel` "timer why": what this fire was for, read
+            // before anything below re-arms the CPU. Measurement only.
+            #[cfg(target_arch = "x86_64")]
+            let (why_tick_due, why_idle_armed) = {
+                let due = TICK_DUE_NS[timer_cpu()].load(Ordering::Relaxed);
+                (
+                    due == 0 || duration_to_ns(now).saturating_add(WHY_TICK_SLACK_NS) >= due,
+                    super::percpu::timer_idle_armed(),
+                )
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let (why_tick_due, why_idle_armed) = (true, false);
+            let why_in_halt = crate::kstats::current_cpu_in_idle();
+            let why = |ran: usize| {
+                crate::timer_why::note_fire(
+                    timer_cpu(),
+                    crate::timer_why::classify(ran, why_tick_due, why_idle_armed),
+                    ran,
+                    why_in_halt,
+                );
+            };
+
             // Gap since this CPU's previous tick: a CPU that did not run for
             // tens of ms shows up here (see `kstats::note_tick_gap`). The
             // nominal period is the bound this tick was PROGRAMMED for, not
@@ -968,6 +1020,7 @@ hal_fn_impl! {
             if skip_dyn || (!mine_due && stray.is_none()) {
                 // On skip_dyn leave the heap untouched so live one-shots
                 // (DRM flip, poll wakers) still fire on a later safer tick.
+                why(0);
                 super::percpu::end_timer_callback();
                 return;
             }
@@ -992,6 +1045,7 @@ hal_fn_impl! {
             // EventListener / x86_apic. High-bits rejects smash residue without
             // the PR #759 false-positive null-only sniff. Also abort the rest
             // of this tick if soft-smash was sticky-noted mid-pass.
+            why(expired.len());
             let mut smash_abort = false;
             for callback in expired {
                 if smash_abort
@@ -1020,6 +1074,7 @@ hal_fn_impl! {
                     // SAFETY: a Box<dyn FnOnce> is exactly {data, vtable}.
                     let (data, vtable) = unsafe { (*words, *words.add(1)) };
                     crate::kstats::note_timer_cb(data as u64, vtable as u64);
+                    crate::timer_why::note_callback_vtable(vtable as u64);
                 }
                 callback(now);
                 crate::kstats::note_timer_cb(0, 0);

@@ -39,6 +39,9 @@ mod link;
 /// files.
 #[cfg(target_arch = "x86_64")]
 pub mod nvctl;
+mod pcm_lean;
+#[cfg(test)]
+mod pcm_lean_tests;
 mod pcm_xfer;
 #[cfg(test)]
 mod pcm_xfer_tests;
@@ -467,6 +470,7 @@ impl Core {
             bus: bus.clone(),
             lost: AtomicBool::new(false),
             setup: Mutex::new(Vec::new()),
+            lean: Mutex::new(pcm_lean::Page::Unknown),
         });
         {
             let mut opens = self.opens.lock();
@@ -568,6 +572,8 @@ struct Open {
     lost: AtomicBool,
     /// Its setup, as the server said to keep it ([`wire::IOCTL_KEEP`]).
     setup: Mutex<Vec<Kept>>,
+    /// A served PCM's page of pointers, with `ualsa.lean` ([`pcm_lean`]).
+    lean: Mutex<pcm_lean::Page>,
 }
 
 /// An `ioctl` of an open's setup: what the next server is told again.
@@ -683,6 +689,9 @@ impl ServedOpen {
     /// [`ServedOpen::ioctl`], said to the server to be on an open that
     /// waits, or not ([`wire::IOCTL_WAITS`]).
     fn ioctl_as(&self, cmd: u32, arg: usize, waits: bool) -> LxResult<usize> {
+        if let Some(done) = self.ioctl_lean(cmd, arg, waits) {
+            return done;
+        }
         let (into, _) = wire::ioctl_carries(cmd);
         // An argument that is not memory to read goes over with nothing in
         // the slot: some commands say they carry an `int` in and take it by
