@@ -58,39 +58,37 @@ impl PageFrame {
     /// it, the frame itself once none does. `NO_MEMORY` when there is no
     /// frame for the copy, with nothing changed.
     ///
-    /// `true` when the page is now a different frame: every entry of this
-    /// object's mappings still points at the old one, the other side's, and
-    /// has to go (a write through `write` or `/proc/pid/mem` reaches the
-    /// page with no fault to replace them).
-    pub(super) fn unshare(&mut self) -> ZxResult<bool> {
+    /// `Some(old)` when the page is now a different frame: every entry of
+    /// this object's mappings still points at the old one, the other side's,
+    /// and has to go (a write through `write` or `/proc/pid/mem` reaches the
+    /// page with no fault to replace them). `old` is this object's share of
+    /// that frame, and the caller keeps it until those entries are gone: let
+    /// go of here, the other side could free the frame (an `munmap`, an
+    /// exit) or write into it in place (its count is one) while a thread of
+    /// this side, on another cpu, still reads it through an entry not yet
+    /// torn down. Linux flushes the old entry before it drops the page for
+    /// the same reason (`wp_page_copy`).
+    pub(super) fn unshare(&mut self) -> ZxResult<Option<PageFrame>> {
         let PageFrame::Cow(shared) = self else {
-            return Ok(false);
+            return Ok(None);
         };
-        // Allocated before the share is let go of, so that a refusal leaves
-        // the page as it was.
-        let copy = if Arc::strong_count(shared) > 1 {
+        if Arc::strong_count(shared) > 1 {
+            // The other side may let go of its share meanwhile; the copy is
+            // then one more than needed, never one too few.
             let copy = PhysFrame::new_user().ok_or(ZxError::NO_MEMORY)?;
             kernel_hal::mem::pmem_copy(copy.paddr(), shared.paddr(), PAGE_SIZE);
-            Some(copy)
-        } else {
-            None
-        };
+            return Ok(Some(core::mem::replace(self, PageFrame::Own(copy))));
+        }
         let PageFrame::Cow(shared) = core::mem::replace(self, PageFrame::Own(placeholder())) else {
             unreachable!();
         };
-        // `into_inner` lets go of the share and says, in the same atomic
-        // step, whether it was the last: the frame is then kept, mapped where
-        // it was, rather than freed under this object's own entries. The copy
-        // made in case it was not goes back unused.
-        let (frame, moved) = match (Arc::into_inner(shared), copy) {
-            (Some(frame), _) => (frame, false),
-            (None, Some(copy)) => (copy, true),
-            // A count of one cannot grow (see the module): the share above
-            // was the last one.
-            (None, None) => unreachable!("a frame shared by nobody else gained a sharer"),
-        };
-        *self = PageFrame::Own(frame);
-        Ok(moved)
+        // A count of one cannot grow (see the module): this share is the
+        // last one, and the frame stays mapped where it was.
+        match Arc::into_inner(shared) {
+            Some(frame) => *self = PageFrame::Own(frame),
+            None => unreachable!("a frame shared by nobody else gained a sharer"),
+        }
+        Ok(None)
     }
 
     /// The frame as one more object's share of it: this object's own frame
