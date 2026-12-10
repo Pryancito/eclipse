@@ -782,7 +782,7 @@ impl Syscall<'_> {
                                     rcore_fs::vfs::FsError::NotSupported => LxError::EACCES,
                                     e => e.into(),
                                 })?;
-                            linux_object::fs::dcache_invalidate();
+                            linux_object::fs::dcache_invalidate_name(&dir_inode, file_name);
                             proc.initialize_created_metadata(
                                 &inode,
                                 Some(&dir_metadata),

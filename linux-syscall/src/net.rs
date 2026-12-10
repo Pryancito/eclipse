@@ -1745,7 +1745,7 @@ impl Syscall<'_> {
                                         file_name, err
                                     );
                                 } else {
-                                    linux_object::fs::dcache_invalidate();
+                                    linux_object::fs::dcache_invalidate_name(&dir_inode, file_name);
                                 }
                             }
                         }
