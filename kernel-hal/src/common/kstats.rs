@@ -293,6 +293,18 @@ pub fn eclipse_rule_stats() -> EclipseRuleStats {
     ((false, false, false, false), (0, 0, 0, 0, 0, 0, 0))
 }
 
+/// `SCHED=eclipse` rule 2: `(spawns spread, spawns left by a hand-over
+/// spawner, control spawns)`.
+#[cfg(target_os = "none")]
+pub fn eclipse_spread_stats() -> (u64, u64, u64) {
+    executor::eclipse_spread_stats()
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn eclipse_spread_stats() -> (u64, u64, u64) {
+    (0, 0, 0)
+}
+
 /// Task polls that found interrupts masked on the way in and had them opened
 /// (`executor::open_interrupts_for_poll`). Each one used to run masked, where
 /// no timer tick and, on aarch64 and riscv64, no TLB shootdown could reach it.

@@ -68,6 +68,7 @@ mod waker_page;
 
 pub use eclipse_rules::{
     eclipse_rule_stats, eclipse_rules, flush_deferred_wake, set_eclipse_rules, set_wake_after_hook,
+    spread_stats as eclipse_spread_stats,
 };
 pub use executor::{
     alloc_overlaps_live_stack, hard_guard_executor_counts, note_cpu_entering_user,

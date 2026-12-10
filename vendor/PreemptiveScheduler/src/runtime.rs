@@ -3333,9 +3333,9 @@ pub fn spawn_task(
         // lock traffic to settle a tie.
         let busy = STEALABLE.load(Ordering::Acquire);
         // `SCHED=eclipse` rule 2: among equals, the CPU whose physical core
-        // has been busy least lately (always 0, so no tie-break, with the
-        // rule off).
-        let spread = crate::eclipse_rules::spread_rule_on();
+        // has been busy least lately -- unless what is learned says this
+        // spawner hands work to its children (`spread_this_spawn`).
+        let spread = crate::eclipse_rules::spread_this_spawn();
         let sleeping = if spread {
             SLEEPING_CPUS.load(Ordering::Relaxed)
         } else {

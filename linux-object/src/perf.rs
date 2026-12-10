@@ -993,6 +993,15 @@ pub fn kernel_report() -> String {
                 skipped
             );
         }
+        if spread {
+            let (spread_n, together, control) = kernel_hal::kstats::eclipse_spread_stats();
+            let _ = writeln!(
+                out,
+                "sched eclipse spread: {} spawns spread over cores, {} left by a hand-over \
+                 spawner, {} placed as before (control)",
+                spread_n, together, control
+            );
+        }
     }
     {
         let (scans, probed, ok, aff_empty, rebalance, skipped, rescue) =

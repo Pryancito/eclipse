@@ -2904,7 +2904,7 @@ impl Executor {
                 self.current_task
                     .store(Arc::as_ptr(&task).cast_mut(), Ordering::Release);
                 crate::sync_wake::clear();
-                if crate::eclipse_rules::wake_rule_on() {
+                if crate::eclipse_rules::learn_on() {
                     crate::eclipse_rules::poll_begin(cpu, task.id() as u64);
                 }
                 critical.set(false);
@@ -2996,7 +2996,7 @@ impl Executor {
                 // a kept wake it still owes: taken by the sync pick below
                 // when the poll blocked, sent now when it did not or when
                 // this executor is about to end.
-                if let Some(owner) = crate::eclipse_rules::wake_rule_on()
+                if let Some(owner) = crate::eclipse_rules::learn_on()
                     .then(|| {
                         crate::eclipse_rules::poll_end(crate::arch::cpu_id() as usize, poll_blocked)
                     })
