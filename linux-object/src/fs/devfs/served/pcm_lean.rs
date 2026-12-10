@@ -116,8 +116,8 @@ pub(super) fn read_page(vmo: &VmObject, at: usize) -> Option<[u64; WORDS]> {
         return None;
     }
     let mut w = [0u64; WORDS];
-    for (i, c) in bytes.chunks_exact(8).enumerate() {
-        w[i] = u64::from_ne_bytes(c.try_into().ok()?);
+    for (i, c) in bytes.as_chunks::<8>().0.iter().enumerate() {
+        w[i] = u64::from_ne_bytes(*c);
     }
     Some(w)
 }
