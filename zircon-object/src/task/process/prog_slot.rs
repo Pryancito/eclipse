@@ -14,7 +14,7 @@ impl Process {
     /// read without waiting for its lock.
     pub fn prog_slot(&self) -> Option<u8> {
         let v = self.prog_slot.load(Ordering::Relaxed);
-        if v & !0xff != 0 && (v >> 8) % 64 != 0 {
+        if v & !0xff != 0 && !(v >> 8).is_multiple_of(64) {
             self.prog_slot
                 .store(v.wrapping_add(0x100), Ordering::Relaxed);
             return Some(v as u8);
