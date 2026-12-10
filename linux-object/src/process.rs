@@ -740,6 +740,8 @@ impl NewChild for Process {
                 Process::create_sharing_address_space(&parent.job(), "", parent, new_linux_proc)?
             }
         };
+        // The child runs the parent's program until it execs another.
+        new_proc.set_cache_prog(parent.cache_prog());
         // `create_with_ext` publishes the child into ROOT_JOB before its address
         // space exists and before it has any thread, so a concurrent kill can
         // terminate it inside this window. `set_status_running` refuses to
