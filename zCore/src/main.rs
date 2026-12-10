@@ -455,14 +455,11 @@ fn primary_main(config: kernel_hal::KernelConfig) {
         }
         // Eclipse's own scheduling rules, designed from `/proc/perf/cpu` on
         // real hardware (see `executor::set_eclipse_rules`): off by default;
-        // `SCHED=eclipse` turns on wake and weak, and `SCHED.wake=0` or
-        // `SCHED.weak=0` turns one back off (or `SCHED.<rule>=1` turns just
-        // that one on), to A/B them on one image. The spread by core is NOT
-        // in the set: in QEMU (3 x 30 alternating pairs) it made a pipe
-        // round trip under load 2.7-4x slower, so it needs `SCHED.spread=1`.
-        // The steal budget is NOT in the set: in QEMU it doubled the time
-        // idle CPUs spin for nothing (a scan on a CPU with nothing to run is
-        // what the spin is for), so it is only on with `SCHED.steal=1`.
+        // `SCHED=eclipse` turns on what the user chose card by card: wake
+        // (learned), spread (learned), weak and idle (halt at once).
+        // `SCHED.<rule>=0` turns one back off, `SCHED.<rule>=1` turns just
+        // that one on, to A/B them on one image. The steal budget is NOT in
+        // the set (it doubled idle spin in QEMU): only `SCHED.steal=1`.
         {
             let all = kernel_hal::cmdline::value(&options.cmdline, "SCHED") == Some("eclipse");
             let rule = |key: &str| {
@@ -471,11 +468,17 @@ fn primary_main(config: kernel_hal::KernelConfig) {
             };
             let (wake, spread, weak, steal) = (
                 rule("SCHED.wake"),
-                kernel_hal::cmdline::flag(&options.cmdline, "SCHED.spread"),
+                rule("SCHED.spread"),
                 rule("SCHED.weak"),
                 kernel_hal::cmdline::flag(&options.cmdline, "SCHED.steal"),
             );
             executor::set_eclipse_rules(wake, spread, weak, steal);
+            // Card 3: an idle CPU halts at once, without the idle poll.
+            let idle = rule("SCHED.idle");
+            executor::set_eclipse_idle_rule(idle);
+            if idle {
+                klog_info!("Eclipse: an idle CPU halts at once (SCHED.idle)");
+            }
             if wake || spread || weak || steal {
                 let on = |b: bool| if b { "on" } else { "off" };
                 klog_info!(

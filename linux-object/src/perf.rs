@@ -993,6 +993,13 @@ pub fn kernel_report() -> String {
                 skipped
             );
         }
+        if let Some(skipped_spins) = kernel_hal::kstats::eclipse_idle_stats() {
+            let _ = writeln!(
+                out,
+                "sched eclipse idle: halts at once, {} idle spins left out",
+                skipped_spins
+            );
+        }
         if spread {
             let (spread_n, together, control) = kernel_hal::kstats::eclipse_spread_stats();
             let _ = writeln!(
