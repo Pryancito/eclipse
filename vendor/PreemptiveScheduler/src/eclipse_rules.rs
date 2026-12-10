@@ -357,6 +357,12 @@ pub(crate) fn poll_begin(cpu: usize, task: u64) {
     if !wake_rule_on() || cpu >= MAX_CORE_NUM {
         return;
     }
+    // A kept wake no poll end took (a frame that parked half way and was
+    // resumed elsewhere): never let it outlive the poll that kept it.
+    if DEFERRED[cpu].load(Ordering::Relaxed) != 0 {
+        send_deferred_wake();
+    }
+    HOLD_ARMED[cpu].store(false, Ordering::Relaxed);
     CUR_TASK[cpu].store(task + 1, Ordering::Relaxed);
     WOKE_AT[cpu].store(0, Ordering::Relaxed);
 }
