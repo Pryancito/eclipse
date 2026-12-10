@@ -352,6 +352,30 @@ impl IrqDepth {
         self.noff -= 1;
         Ok(self.noff == 0 && self.interrupt_enable)
     }
+
+    /// Take what this CPU holds off it, for a frame being parked
+    /// (`take_lock_depth`): the count, and the interrupt state its first
+    /// lock found. The CPU is left holding nothing.
+    pub fn take(&mut self) -> (i32, bool) {
+        let held = (self.noff, self.interrupt_enable);
+        self.noff = 0;
+        held
+    }
+
+    /// Give back what [`take`](Self::take) took, on the CPU the frame is
+    /// taken up on (`give_lock_depth`): added to what the CPU holds. The
+    /// interrupt state restored at the last pop is the frame's, unless the
+    /// CPU already held a lock, whose state was recorded first.
+    pub fn give(&mut self, held: (i32, bool)) {
+        let (noff, interrupt_enable) = held;
+        if noff <= 0 {
+            return;
+        }
+        if self.noff == 0 {
+            self.interrupt_enable = interrupt_enable;
+        }
+        self.noff += noff;
+    }
 }
 
 #[cfg(test)]
@@ -620,6 +644,49 @@ mod logical_id_tests {
 #[cfg(test)]
 mod irq_depth_tests {
     use super::*;
+
+    #[test]
+    fn a_parked_frame_takes_its_locks_and_gets_them_back() {
+        let mut cpu = IrqDepth::new();
+        // The frame takes a lock with interrupts on, and parks.
+        cpu.push(true);
+        let frame = cpu.take();
+        assert_eq!(cpu.noff, 0, "the CPU runs its other tasks holding nothing");
+        // Another task takes and lets go of a lock meanwhile: with the CPU
+        // at 0 its pop is the outermost and opens interrupts again.
+        cpu.push(true);
+        assert_eq!(cpu.pop(false), Ok(true));
+        // The frame is taken up, and its last pop restores ITS state.
+        cpu.give(frame);
+        assert_eq!(cpu.noff, 1);
+        assert_eq!(cpu.pop(false), Ok(true));
+        assert_eq!(cpu.noff, 0);
+    }
+
+    #[test]
+    fn a_frame_parked_holding_nothing_gives_nothing_back() {
+        let mut cpu = IrqDepth::new();
+        let frame = cpu.take();
+        cpu.push(false);
+        cpu.give(frame);
+        assert_eq!(cpu.noff, 1);
+        assert_eq!(cpu.pop(false), Ok(false));
+    }
+
+    #[test]
+    fn a_frame_taken_up_under_a_held_lock_adds_to_it() {
+        let mut cpu = IrqDepth::new();
+        cpu.push(false);
+        cpu.push(false);
+        let frame = cpu.take();
+        cpu.push(true);
+        cpu.give(frame);
+        assert_eq!(cpu.noff, 3);
+        // The state the CPU's own first lock found is the one kept.
+        assert_eq!(cpu.pop(false), Ok(false));
+        assert_eq!(cpu.pop(false), Ok(false));
+        assert_eq!(cpu.pop(false), Ok(true));
+    }
 
     #[test]
     fn a_matched_pair_restores_interrupts() {
