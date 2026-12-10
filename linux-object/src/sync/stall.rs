@@ -44,6 +44,19 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kernel_hal::sync::Mutex;
 
+static FUTEX_WATCH: AtomicBool = AtomicBool::new(false);
+
+/// `FUTEXWATCH=1`: every futex wait looks at its word each 5 s and says
+/// when it moved with the waiter still asleep (a lost wake).
+pub fn set_futex_watch(on: bool) {
+    FUTEX_WATCH.store(on, Ordering::Relaxed);
+}
+
+/// Whether `FUTEXWATCH=1` is on.
+pub fn futex_watch() -> bool {
+    FUTEX_WATCH.load(Ordering::Relaxed)
+}
+
 /// How long a wait has to be outstanding before it is worth a line.
 ///
 /// A compositor's own frame pacing parks for ~16 ms, a contended mutex for

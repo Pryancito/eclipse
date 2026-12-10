@@ -65,6 +65,20 @@ impl Futex {
         self.wait_with_owner(current_value, None, None)
     }
 
+    /// For a report on a wait that has gone on too long: the word as it is
+    /// now, how many waiters the queue holds, and how many of them are live
+    /// (neither woken nor given up). Never for a decision.
+    pub fn debug_peek(&self) -> (i32, usize, usize) {
+        let value = self.read_value(Ordering::SeqCst);
+        let inner = self.inner.lock();
+        let live = inner
+            .waiter_queue
+            .iter()
+            .filter(|w| !w.is_tombstone_unlocked())
+            .count();
+        (value, inner.waiter_queue.len(), live)
+    }
+
     /// Wake some number of threads waiting on a futex.
     ///
     /// It wakes at most `wake_count` of the waiters that are waiting on this futex.

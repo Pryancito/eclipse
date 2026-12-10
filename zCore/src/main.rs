@@ -453,6 +453,13 @@ fn primary_main(config: kernel_hal::KernelConfig) {
                 "Eclipse: a CPU does not halt while a thread waits for a server (SYNCHALT=0)"
             );
         }
+        // [diag] `FUTEXWATCH=1`: a futex wait whose word moved while it
+        // sleeps says so every 5 s (lost-wake hunt).
+        #[cfg(feature = "linux")]
+        linux_object::sync::stall::set_futex_watch(kernel_hal::cmdline::flag(
+            &options.cmdline,
+            "FUTEXWATCH",
+        ));
         // Eclipse's own scheduling rules, designed from `/proc/perf/cpu` on
         // real hardware (see `executor::set_eclipse_rules`): off by default;
         // `SCHED=eclipse` turns on what the user chose card by card: wake

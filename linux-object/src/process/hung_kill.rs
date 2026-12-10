@@ -62,6 +62,35 @@ fn say_where_it_waits(pid: usize, what: &str) {
             (t.get_time() + t.get_sys_time()) / 1_000_000,
         );
     }
+    for object in process.objects() {
+        if let Ok(interrupt) = object.downcast_arc::<zircon_object::dev::Interrupt>() {
+            warn!("[hung] {} pid {}: {}", what, pid, interrupt.describe());
+        }
+    }
+    // Where every CPU is: a thread woken onto a CPU that never runs it
+    // again looks, from the thread, exactly like an interrupt that never
+    // came; the CPU's own place tells them apart.
+    kernel_hal::kstats::capture_cpu_rips();
+    let idle = kernel_hal::kstats::cpu_idle_mask();
+    let name = |a: u64| match kernel_hal::ksyms::lookup(a) {
+        Some((f, off)) => alloc::format!("{f}+{off:#x}"),
+        None => alloc::format!("{a:#x}"),
+    };
+    for cpu in 0..kernel_hal::cpu::cpu_count() as usize {
+        warn!(
+            "[hung] {} pid {}: cpu {} {}, tick at {}, now at {}",
+            what,
+            pid,
+            cpu,
+            if idle & (1 << cpu) != 0 {
+                "halted"
+            } else {
+                "awake"
+            },
+            name(kernel_hal::kstats::cpu_tick_rip(cpu)),
+            name(kernel_hal::kstats::nmi_rip(cpu)),
+        );
+    }
 }
 
 fn note_hung(pid: usize, what: &str, at_ms: u64) {

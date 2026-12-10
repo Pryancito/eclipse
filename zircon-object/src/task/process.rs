@@ -1461,6 +1461,20 @@ impl Process {
         self.inner.lock().get_handle(handle_value)
     }
 
+    /// Every object it holds a handle to, once each: for a report on a
+    /// process (what a hung server was waiting on), not for anything that
+    /// acts on them.
+    pub fn objects(&self) -> Vec<Arc<dyn KernelObject>> {
+        let inner = self.inner.lock();
+        let mut seen: Vec<Arc<dyn KernelObject>> = Vec::new();
+        for (h, _) in inner.handles.values() {
+            if !seen.iter().any(|o| o.id() == h.object.id()) {
+                seen.push(h.object.clone());
+            }
+        }
+        seen
+    }
+
     /// How many handles in this process refer to the object with `koid`.
     ///
     /// Used by `ZX_INFO_HANDLE_COUNT`. The Zircon figure is global; without a

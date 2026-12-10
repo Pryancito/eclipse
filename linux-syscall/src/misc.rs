@@ -853,15 +853,41 @@ impl Syscall<'_> {
                     uaddr as u64,
                     val as i32 as i64,
                 );
-                let res: ZxResult = self
-                    .thread
-                    .blocking_run(
-                        raced,
-                        ThreadState::BlockedFutex,
-                        futex_deadline(timer_now(), timeout, on_clock),
-                        None,
-                    )
-                    .await;
+                let deadline = futex_deadline(timer_now(), timeout, on_clock);
+                let res: ZxResult = loop {
+                    // [diag] Every 5 s of an untimed wait, look at the word:
+                    // a word that moved while this waiter sleeps is a lost
+                    // wake, and the queue tells whether the wake took the
+                    // waiter off it (woken, never run) or never came.
+                    let step = timer_now() + Duration::from_secs(5);
+                    let watch = linux_object::sync::stall::futex_watch() && step < deadline;
+                    let r = self
+                        .thread
+                        .blocking_run(
+                            raced.as_mut(),
+                            ThreadState::BlockedFutex,
+                            if watch { step } else { deadline },
+                            None,
+                        )
+                        .await;
+                    if watch && matches!(r, Err(ZxError::TIMED_OUT)) {
+                        let (now_val, queued, live) = futex.debug_peek();
+                        if now_val != val as i32 {
+                            warn!(
+                                "[futex-watch] tid {} waits on {:#x} for {} but it holds {}: queue {} ({} live), {}",
+                                self.thread.id(),
+                                uaddr,
+                                val as i32,
+                                now_val,
+                                queued,
+                                live,
+                                if live == 0 { "taken off the queue but never run" } else { "never woken" },
+                            );
+                        }
+                        continue;
+                    }
+                    break r;
+                };
                 match res {
                     Ok(_) => Ok(0),
                     Err(e) => Err(e.into()),
