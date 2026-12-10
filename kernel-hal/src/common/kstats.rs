@@ -244,18 +244,89 @@ pub fn away_long_waits() -> u64 {
     AWAY_LONG.load(Relaxed)
 }
 
-/// `(user, system, idle)` for one logical CPU, in USER_HZ (100 Hz) jiffies —
-/// the unit `/proc/stat` reports. Reads zero for a CPU that never came online
-/// (or past `MAX_CORE_NUM`), matching Linux's own "absent means zero" reading.
-pub fn cpu_times_jiffies(cpu: usize) -> (u64, u64, u64) {
-    const NS_PER_JIFFY: u64 = 10_000_000; // 1e7 ns = 10 ms = 1 / USER_HZ(100)
+/// When each logical CPU came online, on the boot clock, in ns; 0 for one
+/// that never did (and on libos, where nothing calls [`note_cpu_online`]).
+static ONLINE_AT_NS: [AtomicU64; MAX_CORE_NUM] = [const { AtomicU64::new(0) }; MAX_CORE_NUM];
+/// The idle time each CPU's `/proc/stat` line last showed, in ns: the floor
+/// of the next one, so the column never runs backwards.
+static IDLE_SHOWN_NS: [AtomicU64; MAX_CORE_NUM] = [const { AtomicU64::new(0) }; MAX_CORE_NUM];
+
+/// `cpu` came online at `now_ns` on the boot clock. From here on its
+/// `/proc/stat` line adds up to the time it has been online, as Linux's
+/// does. Only the first call per CPU counts.
+pub fn note_cpu_online(cpu: usize, now_ns: u64) {
+    if cpu < MAX_CORE_NUM {
+        let _ = ONLINE_AT_NS[cpu].compare_exchange(0, now_ns.max(1), Relaxed, Relaxed);
+    }
+}
+
+/// The idle column of one CPU: whatever of its time online no thread and no
+/// kernel task was charged for.
+///
+/// On Linux the columns of a `cpuN` line add up to the CPU's time, because
+/// every instant belongs to some task, and the idle task's instants are the
+/// idle column. Here only the `hlt` itself was counted, so the idle poll
+/// before it (up to 90 s in 15 min on CPU 0 of a real i9) and the
+/// scheduler's own loop between polls fell in no column at all. Every reader
+/// that takes the share of a column over the line's sum (`top`, `htop`,
+/// `lunarmon`'s cores) then read the CPU busier than it was, and `htop`,
+/// which divides a process's ticks by the line's sum per CPU, showed a
+/// program that kept one core busy above 100 %. That time is the scheduler
+/// looking for work, the idle task's time on Linux, so it goes to idle.
+///
+/// `halted` is a floor (the halts are measured, never estimated), and so is
+/// `shown_before`: a poll's time is only charged when the poll ends, so for
+/// as long as one runs its time looks unclaimed, and taking it back from idle
+/// once it is charged would make the column run backwards, which every
+/// reader takes for a wrap. It is kept, and the idle time of the next reads
+/// is that much smaller, until the sum is the time online again.
+fn idle_shown(online_for: u64, user: u64, sys: u64, halted: u64, shown_before: u64) -> u64 {
+    online_for
+        .saturating_sub(user.saturating_add(sys))
+        .max(halted)
+        .max(shown_before)
+}
+
+/// `(user, system, idle)` for one logical CPU, in ns, at `now_ns` on the boot
+/// clock. See [`idle_shown`] for the idle column. A CPU that never came
+/// online, or one past `MAX_CORE_NUM`, reads zero, matching Linux's own
+/// "absent means zero" reading; one with no online time noted (libos) shows
+/// the halts alone.
+pub fn cpu_times_ns(cpu: usize, now_ns: u64) -> (u64, u64, u64) {
     if cpu >= MAX_CORE_NUM {
         return (0, 0, 0);
     }
-    let user = USER_NS_PERCPU[cpu].load(Relaxed) / NS_PER_JIFFY;
-    let sys = SYS_NS_PERCPU[cpu].load(Relaxed) / NS_PER_JIFFY;
-    let idle = IDLE_NS_PERCPU[cpu].load(Relaxed) / NS_PER_JIFFY;
+    let user = USER_NS_PERCPU[cpu].load(Relaxed);
+    let sys = SYS_NS_PERCPU[cpu].load(Relaxed);
+    let halted = IDLE_NS_PERCPU[cpu].load(Relaxed);
+    let online_at = ONLINE_AT_NS[cpu].load(Relaxed);
+    let online_for = if online_at == 0 {
+        0
+    } else {
+        now_ns.saturating_sub(online_at)
+    };
+    let before = IDLE_SHOWN_NS[cpu].load(Relaxed);
+    let idle = idle_shown(online_for, user, sys, halted, before);
+    // Two readers at once: the larger answer stays, and both are monotonic.
+    let idle = IDLE_SHOWN_NS[cpu].fetch_max(idle, Relaxed).max(idle);
     (user, sys, idle)
+}
+
+/// The idle time of every CPU, summed, in ns: the second number of
+/// `/proc/uptime`, which Linux sums from the same counters as `/proc/stat`.
+pub fn idle_ns_total(now_ns: u64) -> u64 {
+    (0..MAX_CORE_NUM)
+        .map(|cpu| cpu_times_ns(cpu, now_ns).2)
+        .sum()
+}
+
+/// `(user, system, idle)` for one logical CPU, in USER_HZ (100 Hz) jiffies —
+/// the unit `/proc/stat` reports. See [`cpu_times_ns`].
+pub fn cpu_times_jiffies(cpu: usize) -> (u64, u64, u64) {
+    const NS_PER_JIFFY: u64 = 10_000_000; // 1e7 ns = 10 ms = 1 / USER_HZ(100)
+    let now = crate::hal_fn::timer::timer_now().as_nanos() as u64;
+    let (user, sys, idle) = cpu_times_ns(cpu, now);
+    (user / NS_PER_JIFFY, sys / NS_PER_JIFFY, idle / NS_PER_JIFFY)
 }
 
 /// `(tasks polled, weak-executor yields)` from the scheduler loop — to attribute
@@ -1887,6 +1958,55 @@ mod tests {
         let (u1, s1, _) = cpu_times_jiffies(CPU);
         assert_eq!(u1 - u0, 3);
         assert_eq!(s1 - s0, 5);
+    }
+
+    #[test]
+    fn a_cpu_line_adds_up_to_the_time_online() {
+        // 10 s online, 3 s user, 2 s system, 4 s halted: the second nobody
+        // claimed (the idle poll, the scheduler's loop) is idle too, and the
+        // line sums to the 10 s `htop` divides by.
+        let s = 1_000_000_000;
+        let idle = idle_shown(10 * s, 3 * s, 2 * s, 4 * s, 0);
+        assert_eq!(idle, 5 * s);
+        assert_eq!(3 * s + 2 * s + idle, 10 * s);
+    }
+
+    #[test]
+    fn the_idle_column_never_runs_backwards() {
+        let s = 1_000_000_000;
+        // A 1 s poll still running looks unclaimed and is shown as idle...
+        let first = idle_shown(10 * s, 3 * s, 2 * s, 4 * s, 0);
+        // ...and when it ends and is charged as user time, idle keeps what it
+        // showed: the next reads give that second back by growing less.
+        let second = idle_shown(10 * s, 4 * s, 2 * s, 4 * s, first);
+        assert_eq!(second, first);
+        let third = idle_shown(12 * s, 4 * s, 2 * s, 4 * s, second);
+        assert_eq!(third, 6 * s);
+        assert_eq!(4 * s + 2 * s + third, 12 * s, "the sum catches up");
+        // A halt is measured, never an estimate: it is a floor.
+        assert_eq!(idle_shown(s, s, s, 7 * s, 0), 7 * s);
+    }
+
+    #[test]
+    fn a_cpu_online_since_a_time_shows_it_in_its_line() {
+        // CPU 11 is touched by no other test in this file.
+        const CPU: usize = 11;
+        let s = 1_000_000_000;
+        note_cpu_online(CPU, 5 * s);
+        // A second bring-up of the same id does not move the start.
+        note_cpu_online(CPU, 9 * s);
+        note_user_time(CPU, 2 * s);
+        note_sys_time(CPU, s);
+        let (u, sy, idle) = cpu_times_ns(CPU, 15 * s);
+        assert_eq!((u, sy, idle), (2 * s, s, 7 * s));
+        // Read again later: monotonic, and still the time online.
+        let (u, sy, idle2) = cpu_times_ns(CPU, 16 * s);
+        assert_eq!(u + sy + idle2, 11 * s);
+        assert!(idle2 >= idle);
+        assert!(idle_ns_total(16 * s) >= idle2);
+        // Out of range: zero, no panic.
+        note_cpu_online(MAX_CORE_NUM, 1);
+        assert_eq!(cpu_times_ns(MAX_CORE_NUM, 16 * s), (0, 0, 0));
     }
 
     #[test]

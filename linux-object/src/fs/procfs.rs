@@ -3134,13 +3134,11 @@ fn proc_net_route_content() -> String {
 }
 
 fn proc_uptime_content() -> String {
-    // Format: "<uptime_seconds> <idle_seconds>\n". `idle_seconds` is real
-    // halt time (`kernel_hal::kstats::note_idle`, driven from the actual
-    // `hlt`/`mwait` idle path), summed over the CPUs as Linux sums it.
-    uptime_text(
-        kernel_hal::timer::timer_now().as_nanos() as u64,
-        kernel_hal::kstats::snapshot().idle_ns,
-    )
+    // Format: "<uptime_seconds> <idle_seconds>\n". `idle_seconds` is the
+    // idle column of `/proc/stat` summed over the CPUs, as Linux sums it
+    // (`kstats::idle_ns_total`): the halts plus the time no task claimed.
+    let now = kernel_hal::timer::timer_now().as_nanos() as u64;
+    uptime_text(now, kernel_hal::kstats::idle_ns_total(now))
 }
 
 /// `/proc/uptime` from its two inputs: nanoseconds up, and nanoseconds

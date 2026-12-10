@@ -2010,9 +2010,9 @@ mod tests {
     #[test]
     fn two_samples_give_shares_rates_and_the_windows_first() {
         let m = sample_mon(Lang::Es);
-        // labwc: 15 ticks in a second on 4 CPUs.
+        // labwc: 15 ticks in a second, 15 % of one CPU.
         let labwc = m.rows.iter().find(|r| r.name == "labwc").unwrap();
-        assert!((labwc.cpu - 3.75).abs() < 0.01, "{}", labwc.cpu);
+        assert!((labwc.cpu - 15.0).abs() < 0.01, "{}", labwc.cpu);
         assert_eq!(m.m.cores.len(), 4);
         assert!((m.m.cores[0] - 31.0).abs() < 0.01);
         assert!((m.m.net_down - 1_258_291.0).abs() < 1.0);

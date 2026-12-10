@@ -166,6 +166,10 @@ hal_fn_impl! {
             // already latched (it was not, and only CPU 0 kept rows).
             crate::cpu_trace::configure(&super::arch::cmdline());
             crate::cpu_trace::init_cpu(crate::cpu::cpu_id() as usize);
+            crate::kstats::note_cpu_online(
+                crate::cpu::cpu_id() as usize,
+                crate::hal_fn::timer::timer_now().as_nanos() as u64,
+            );
             PRIMARY_READY.store(true, Ordering::Release);
             super::arch::primary_init();
         }
@@ -213,6 +217,10 @@ hal_fn_impl! {
             super::percpu::register();
             super::arch::secondary_init();
             crate::cpu_trace::init_cpu(crate::cpu::cpu_id() as usize);
+            crate::kstats::note_cpu_online(
+                crate::cpu::cpu_id() as usize,
+                crate::hal_fn::timer::timer_now().as_nanos() as u64,
+            );
         }
     }
 }

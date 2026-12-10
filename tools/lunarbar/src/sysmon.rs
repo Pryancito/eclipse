@@ -82,14 +82,20 @@ pub fn processes(proc_dir: &Path) -> Vec<(ProcStat, String)> {
     out
 }
 
-/// A process's share of the whole machine between two samples, in percent:
-/// `dticks` of its CPU time over `dt` seconds on `cpus` CPUs.
+/// A process's CPU use between two samples, in percent of ONE CPU, as
+/// `top` and `htop` print it: `dticks` of its CPU time over `dt` seconds.
+/// A program that keeps one core busy is 100 %, one that keeps three busy is
+/// 300 %, and the most it can be is every CPU, `cpus` × 100 %.
+///
+/// It used to be the share of the whole machine, so on the 20 CPUs of an
+/// i9-10900X a program that kept a core busy read 5 %, while the per-core
+/// bars above it showed that core at 100 %.
 pub fn cpu_share(dticks: u64, dt: f64, cpus: usize) -> f32 {
     if dt <= 0.0 || cpus == 0 {
         return 0.0;
     }
-    let pct = dticks as f64 / (dt * TICKS as f64 * cpus as f64) * 100.0;
-    pct.clamp(0.0, 100.0) as f32
+    let pct = dticks as f64 / (dt * TICKS as f64) * 100.0;
+    pct.clamp(0.0, 100.0 * cpus as f64) as f32
 }
 
 /// Whether a window's `app_id` is this process: `firefox` is `firefox`,
@@ -421,9 +427,17 @@ mod tests {
 
     #[test]
     fn shares_and_loads_are_percent_and_never_more_than_all_of_it() {
-        // 100 ticks in one second on 4 CPUs is one CPU of four: 25 %.
-        assert_eq!(cpu_share(100, 1.0, 4), 25.0);
+        // 100 ticks in one second is one CPU busy: 100 %, however many
+        // CPUs the machine has, as `top` counts it.
+        assert_eq!(cpu_share(100, 1.0, 4), 100.0);
+        assert_eq!(cpu_share(100, 1.0, 20), 100.0);
+        // Three threads busy: 300 %.
+        assert_eq!(cpu_share(300, 1.0, 4), 300.0);
+        // 25 ticks in half a second is half a CPU.
+        assert_eq!(cpu_share(25, 0.5, 4), 50.0);
+        // Never more than every CPU (a tick rounded up at the edge).
         assert_eq!(cpu_share(9999, 1.0, 1), 100.0);
+        assert_eq!(cpu_share(9999, 1.0, 4), 400.0);
         assert_eq!(cpu_share(5, 0.0, 4), 0.0);
         let stat0 = "cpu  10 0 10 80 0 0 0 0 0 0\ncpu0 5 0 5 40 0\ncpu1 5 0 5 40 0\nintr 1\n";
         let stat1 = "cpu  40 0 10 100 0 0 0 0 0 0\ncpu0 35 0 5 40 0\ncpu1 5 0 5 60 0\n";
