@@ -31,7 +31,7 @@ use crate::config::MAX_CORE_NUM;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicU16, AtomicU64, AtomicU8, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, Ordering::Relaxed};
 use spin::{Mutex, Once};
 
 /// Demand loads that missed L1 and hit L2 (or, with [`Source::access`],
@@ -71,19 +71,35 @@ pub const NAME_LEN: usize = 15;
 /// 0 = not decided yet, 1 = on, 2 = off (`CACHESTAT=0`).
 static STATE: AtomicU8 = AtomicU8::new(0);
 
-static SOURCES: [Once<&'static Source>; MAX_CORE_NUM] = [const { Once::new() }; MAX_CORE_NUM];
-/// Raw counter values at this CPU's last [`account`]. Touched only by the CPU
-/// itself, with interrupts off.
-static LAST: [[AtomicU64; EV]; MAX_CORE_NUM] =
-    [const { [const { AtomicU64::new(0) }; EV] }; MAX_CORE_NUM];
-/// Since boot, per CPU (hits, not accesses).
-static CPU_TOTAL: [[AtomicU64; EV]; MAX_CORE_NUM] =
-    [const { [const { AtomicU64::new(0) }; EV] }; MAX_CORE_NUM];
-/// [`CPU_TOTAL`] when this CPU's last one-second window closed.
-static WIN: [[AtomicU64; EV]; MAX_CORE_NUM] =
-    [const { [const { AtomicU64::new(0) }; EV] }; MAX_CORE_NUM];
-/// The program this CPU is charging now.
-static CUR: [AtomicU16; MAX_CORE_NUM] = [const { AtomicU16::new(0) }; MAX_CORE_NUM];
+/// One CPU's state, on cache lines of its own: every CPU writes its own on
+/// each switch of program, and sharing a line would make them fight over it.
+#[repr(align(64))]
+struct PerCpu {
+    source: Once<&'static Source>,
+    /// Whether `source` is set: the one thing [`switch_to`] reads first, so a
+    /// CPU without a PMU does nothing else.
+    has: AtomicBool,
+    /// The program this CPU is charging now.
+    cur: AtomicU16,
+    /// Raw counter values at this CPU's last [`account`]. Touched only by the
+    /// CPU itself, with interrupts off.
+    last: [AtomicU64; EV],
+    /// Since boot (hits, not accesses).
+    total: [AtomicU64; EV],
+    /// `total` when this CPU's last one-second window closed.
+    win: [AtomicU64; EV],
+}
+
+static CPUS: [PerCpu; MAX_CORE_NUM] = [const {
+    PerCpu {
+        source: Once::new(),
+        has: AtomicBool::new(false),
+        cur: AtomicU16::new(0),
+        last: [const { AtomicU64::new(0) }; EV],
+        total: [const { AtomicU64::new(0) }; EV],
+        win: [const { AtomicU64::new(0) }; EV],
+    }
+}; MAX_CORE_NUM];
 /// Since boot, per program slot.
 static PROG: [[AtomicU64; EV]; PROG_SLOTS] =
     [const { [const { AtomicU64::new(0) }; EV] }; PROG_SLOTS];
@@ -120,15 +136,17 @@ pub fn set_source(cpu: usize, src: &'static Source, raw: &[u64; EV]) {
     if cpu >= MAX_CORE_NUM || !on() {
         return;
     }
-    for (l, v) in LAST[cpu].iter().zip(raw) {
+    let c = &CPUS[cpu];
+    for (l, v) in c.last.iter().zip(raw) {
         l.store(*v, Relaxed);
     }
-    SOURCES[cpu].call_once(|| src);
+    c.source.call_once(|| src);
+    c.has.store(true, Relaxed);
 }
 
 /// The source the calling CPU programmed, if any.
 pub fn source(cpu: usize) -> Option<&'static Source> {
-    SOURCES.get(cpu).and_then(|s| s.get().copied())
+    CPUS.get(cpu).and_then(|c| c.source.get().copied())
 }
 
 /// Turn raw counter moves into hit/miss counts: wrap at each counter's width,
@@ -161,15 +179,16 @@ pub fn deltas(src: &Source, last: &[u64; EV], now: &[u64; EV]) -> [u64; EV] {
 fn account(cpu: usize, src: &Source) {
     let mut now = [0u64; EV];
     read_raw(&mut now);
-    let last: [u64; EV] = core::array::from_fn(|k| LAST[cpu][k].load(Relaxed));
+    let c = &CPUS[cpu];
+    let last: [u64; EV] = core::array::from_fn(|k| c.last[k].load(Relaxed));
     let d = deltas(src, &last, &now);
-    let prog = (CUR[cpu].load(Relaxed) as usize).min(PROG_SLOTS - 1);
+    let prog = (c.cur.load(Relaxed) as usize).min(PROG_SLOTS - 1);
     for k in 0..EV {
-        LAST[cpu][k].store(now[k], Relaxed);
+        c.last[k].store(now[k], Relaxed);
     }
     for (k, &dk) in d.iter().enumerate() {
         if dk != 0 {
-            CPU_TOTAL[cpu][k].fetch_add(dk, Relaxed);
+            c.total[k].fetch_add(dk, Relaxed);
             PROG[prog][k].fetch_add(dk, Relaxed);
         }
     }
@@ -191,7 +210,8 @@ pub fn switch_to(slot: u16) {
         return;
     }
     let cpu = crate::cpu::cpu_id() as usize;
-    if cpu >= MAX_CORE_NUM || CUR[cpu].load(Relaxed) == slot {
+    let Some(c) = CPUS.get(cpu) else { return };
+    if !c.has.load(Relaxed) || c.cur.load(Relaxed) == slot {
         return;
     }
     switch_slow(slot);
@@ -207,7 +227,7 @@ fn switch_slow(slot: u16) {
         if let Some(src) = source(cpu) {
             account(cpu, src);
         }
-        CUR[cpu].store(slot, Relaxed);
+        CPUS[cpu].cur.store(slot, Relaxed);
     }
     if was_on {
         crate::interrupt::intr_on();
@@ -226,8 +246,8 @@ pub fn window(cpu: usize) -> (u16, u16) {
     // The tick runs with interrupts off.
     account(cpu, src);
     let d: [u64; EV] = core::array::from_fn(|k| {
-        let t = CPU_TOTAL[cpu][k].load(Relaxed);
-        t.wrapping_sub(WIN[cpu][k].swap(t, Relaxed))
+        let t = CPUS[cpu].total[k].load(Relaxed);
+        t.wrapping_sub(CPUS[cpu].win[k].swap(t, Relaxed))
     });
     (
         hit_permille(src, &d, L2_HIT, L2_MISS),
@@ -275,7 +295,7 @@ pub fn program_slot(name: &str) -> u16 {
 /// wants to learn from them); `None` without a PMU there.
 pub fn cpu_counts(cpu: usize) -> Option<[u64; EV]> {
     source(cpu)?;
-    Some(core::array::from_fn(|k| CPU_TOTAL[cpu][k].load(Relaxed)))
+    Some(core::array::from_fn(|k| CPUS[cpu].total[k].load(Relaxed)))
 }
 
 /// Since-boot counts of one program slot.
