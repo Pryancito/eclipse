@@ -178,7 +178,8 @@ pub(crate) fn reset_weak_streak(cpu: usize) {
 // the turn ran 20 us or more): one that did sets the score to the top, one
 // that did not takes a quarter off. Below `OWED_TURN_SCORE` the owed turn is
 // skipped -- never for longer than `WEAK_HALT_MAX_NS` since the last turn
-// given here, so a deadline is still looked at within 1 ms, and one in
+// given here, with a one-shot timer armed for when it falls due, so a
+// deadline is still looked at within about 1 ms -- and one in
 // `OWED_CONTROL_EVERY` is given anyway as a control.
 
 /// Score from which a halt's owed turn is given.
@@ -213,6 +214,14 @@ pub(crate) fn owed_turn_skip(cpu: usize, now: Option<u64>) -> bool {
     }
     if OWED_TICK[cpu].fetch_add(1, Ordering::Relaxed) % OWED_CONTROL_EVERY == 0 {
         OWED_CONTROL.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    // The next halt must end by the time the turn falls due, whatever the
+    // tick does in between (an idle tick is stretched): without this timer
+    // a frame waiting for its deadline slept as long as the CPU did (QEMU:
+    // a 2 m 21 s sim run, a boot that never finished).
+    let due = WEAK_HALT_MAX_NS - now.saturating_sub(LAST_WEAK_TURN[cpu].load(Ordering::Relaxed));
+    if !wake_after(due.max(WEAK_HALT_MIN_NS)) {
         return false;
     }
     OWED_SKIPPED.fetch_add(1, Ordering::Relaxed);
