@@ -1,7 +1,7 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     any::Any,
-    sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
 use futures::channel::oneshot::{self, Receiver, Sender};
@@ -132,6 +132,8 @@ pub struct Process {
     /// What the leader had for the scheduler when it left the thread list.
     /// See [`Process::leader_sched`].
     leader_sched: Mutex<Option<SchedSnapshot>>,
+    /// See [`Process::prog_slot`].
+    pub(super) prog_slot: AtomicU32,
     /// Exit code a thread asked to publish when it becomes the last one.
     ///
     /// `i64::MIN` means unset. Two concurrent `_exit` calls can both see
@@ -648,6 +650,7 @@ impl Process {
             dead_threads_faults: Default::default(),
             left_spaces_peak: AtomicUsize::new(0),
             leader_sched: Mutex::new(None),
+            prog_slot: AtomicU32::new(0),
             exit_code_hint: AtomicI64::new(i64::MIN),
             exited: AtomicBool::new(false),
             futexes: Mutex::new(FutexTable::default()),
@@ -687,6 +690,7 @@ impl Process {
             dead_threads_faults: Default::default(),
             left_spaces_peak: AtomicUsize::new(0),
             leader_sched: Mutex::new(None),
+            prog_slot: AtomicU32::new(0),
             exit_code_hint: AtomicI64::new(i64::MIN),
             exited: AtomicBool::new(false),
             futexes: Mutex::new(FutexTable::default()),
@@ -753,6 +757,7 @@ impl Process {
             dead_threads_faults: Default::default(),
             left_spaces_peak: AtomicUsize::new(0),
             leader_sched: Mutex::new(None),
+            prog_slot: AtomicU32::new(0),
             exit_code_hint: AtomicI64::new(i64::MIN),
             exited: AtomicBool::new(false),
             futexes: Mutex::new(FutexTable::default()),
@@ -2096,6 +2101,7 @@ pub struct ProcessInfo {
 
 mod handle_map;
 mod leader_sched;
+mod prog_slot;
 use self::handle_map::HandleMap;
 pub use self::leader_sched::SchedSnapshot;
 use handle_table::{Refused, Slots};
@@ -3946,53 +3952,4 @@ mod start_thread_tests {
 }
 
 #[cfg(test)]
-mod vdso_code_tests {
-    use super::*;
-
-    #[test]
-    fn the_first_executable_vdso_mapping_is_the_one_that_counts() {
-        let root_job = Job::root();
-        let proc = Process::create(&root_job, "vdso").unwrap();
-        assert!(
-            proc.syscall_may_come_from(0x1234),
-            "no vDSO yet: anything goes"
-        );
-        proc.set_vdso_code(0x1000, 0x3000);
-        proc.set_vdso_code(0x9000, 0x1000);
-        assert!(proc.syscall_may_come_from(0x1000));
-        assert!(proc.syscall_may_come_from(0x3ffe));
-        // The saved pc sits just past the `syscall`, which may be the last
-        // instruction of the mapping.
-        assert!(proc.syscall_may_come_from(0x4000));
-        assert!(!proc.syscall_may_come_from(0x4001));
-        assert!(!proc.syscall_may_come_from(0xfff));
-        assert!(!proc.syscall_may_come_from(0x9800));
-    }
-
-    /// userboot maps the vDSO into a child VMAR of the process it launches,
-    /// from its own process: the record has to land on the owner's tree.
-    #[test]
-    fn a_vdso_mapped_into_a_child_vmar_counts_for_the_owning_process() {
-        let root_job = Job::root();
-        let proc = Process::create(&root_job, "vdso").unwrap();
-        let child = proc
-            .vmar()
-            .allocate(None, 0x10000, crate::vm::VmarFlags::CAN_MAP_RXW, 0x1000)
-            .unwrap();
-        child.set_vdso_code(child.addr(), 0x2000);
-        assert!(proc.syscall_may_come_from(child.addr() + 0x1000));
-        assert!(!proc.syscall_may_come_from(child.addr() + 0x3000));
-    }
-
-    #[test]
-    fn vdso_vmos_are_remembered_by_koid_without_duplicates() {
-        assert!(!is_vdso_vmo(0));
-        register_vdso_vmo(0x7_7777_0001);
-        register_vdso_vmo(0x7_7777_0001);
-        register_vdso_vmo(0x7_7777_0002);
-        assert!(is_vdso_vmo(0x7_7777_0001));
-        assert!(is_vdso_vmo(0x7_7777_0002));
-        assert!(!is_vdso_vmo(0x7_7777_0003));
-        assert!(!is_vdso_vmo(0));
-    }
-}
+mod vdso_code_tests;

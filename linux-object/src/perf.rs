@@ -608,11 +608,15 @@ pub fn cpu_trace_report() -> String {
     let cpus = kernel_hal::cpu::cpu_count() as usize;
     let snap = kernel_hal::cpu_trace::snapshot(cpus);
     let uptime_ns = kernel_hal::timer::timer_now().as_nanos() as u64;
-    kernel_hal::cpu_trace::render(
+    let mut out = kernel_hal::cpu_trace::render(
         &snap,
         kernel_hal::cpu::cpu_trace_policy().as_deref(),
         uptime_ns,
-    )
+    );
+    if let Some(progs) = kernel_hal::kstats::prog_report() {
+        out.push_str(&progs);
+    }
+    out
 }
 
 /// Render `/proc/perf/kernel`: idle vs busy, timer ticks and per-vector IRQs.
