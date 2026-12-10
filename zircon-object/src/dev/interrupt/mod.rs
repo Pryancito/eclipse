@@ -23,6 +23,11 @@ trait InterruptTrait: Sync + Send {
     fn register_handler(&self, handler: Box<dyn Fn() + Send + Sync>) -> ZxResult;
     /// Unregister the interrupt to the given handler.
     fn unregister_handler(&self) -> ZxResult;
+    /// Send the interrupt to CPU `cpu` from now on (`IRQFOLLOW`); `false`
+    /// where it cannot be moved.
+    fn follow(&self, _cpu: usize) -> bool {
+        false
+    }
 }
 
 /// An interrupt line some other code owns, for [`Interrupt::new_line`]:
@@ -37,6 +42,11 @@ pub trait IrqLine: Sync + Send {
     fn register_handler(&self, handler: Box<dyn Fn() + Send + Sync>) -> ZxResult;
     /// Stop running it.
     fn unregister_handler(&self) -> ZxResult;
+    /// Send the line to CPU `cpu` from now on; `false` where the
+    /// controller cannot.
+    fn follow(&self, _cpu: usize) -> bool {
+        false
+    }
 }
 
 struct LineInterrupt(Box<dyn IrqLine>);
@@ -54,9 +64,71 @@ impl InterruptTrait for LineInterrupt {
     fn unregister_handler(&self) -> ZxResult {
         self.0.unregister_handler()
     }
+    fn follow(&self, cpu: usize) -> bool {
+        self.0.follow(cpu)
+    }
 }
 
 impl_kobject!(Interrupt);
+
+// ── IRQFOLLOW: an interrupt goes to the CPU of the thread that waits for it ──
+//
+// Every device interrupt is armed at boot to the boot CPU. A served
+// driver's thread lives on some other CPU, so each interrupt woke CPU 0,
+// which then had to send a wake IPI to the driver's CPU (and on a 20-CPU
+// machine CPUs 0-3 carried 19-25 % of the load and the rest 5-9 %). With
+// `IRQFOLLOW=1` an interrupt whose waiter is seen on the same CPU for
+// [`FOLLOW_AFTER`] waits in a row is moved there: the interrupt itself then
+// wakes the right CPU, and the wake is local.
+
+static IRQ_FOLLOW: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static FOLLOW_MOVED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static FOLLOW_REFUSED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Waits in a row on one CPU before the interrupt moves there: a driver
+/// thread that wanders does not drag its interrupt along each time.
+pub const FOLLOW_AFTER: u32 = 4;
+
+/// Turn `IRQFOLLOW` on or off (boot option).
+pub fn set_irq_follow(on: bool) {
+    IRQ_FOLLOW.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// `(moved, refused)`: interrupts moved to their waiter's CPU, and ones
+/// whose controller could not move them (they stay where they were).
+pub fn irq_follow_stats() -> (u64, u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (FOLLOW_MOVED.load(Relaxed), FOLLOW_REFUSED.load(Relaxed))
+}
+
+/// The target byte of a follow word that means "never again": the
+/// controller said no.
+const FOLLOW_REFUSED_MARK: u32 = 0xff;
+
+/// One wait seen on CPU `cpu`, in the follow word `word` (target + 1 in
+/// bits 0-7, 0 = where boot put it; candidate + 1 in 8-15; how many waits in
+/// a row on the candidate in 16-23). The new word, and whether to move the
+/// interrupt to `cpu` now.
+pub fn follow_step(word: u32, cpu: u8) -> (u32, bool) {
+    let target = word & 0xff;
+    if target == FOLLOW_REFUSED_MARK || cpu >= 0xfe {
+        return (word, false);
+    }
+    let me = cpu as u32 + 1;
+    if target == me {
+        return (target, false);
+    }
+    let cand = (word >> 8) & 0xff;
+    let count = if cand == me {
+        ((word >> 16) & 0xff) + 1
+    } else {
+        1
+    };
+    if count >= FOLLOW_AFTER {
+        return (me, true);
+    }
+    (target | me << 8 | count << 16, false)
+}
 
 /// Interrupts - Usermode I/O interrupt delivery.
 ///
@@ -73,6 +145,8 @@ pub struct Interrupt {
     /// [`Interrupt::describe`], what a hung driver's kill reports.
     fires: core::sync::atomic::AtomicU64,
     last_fire_ns: core::sync::atomic::AtomicU64,
+    /// `IRQFOLLOW`'s word ([`follow_step`]).
+    follow: core::sync::atomic::AtomicU32,
 }
 
 #[derive(Default)]
@@ -125,6 +199,7 @@ impl Interrupt {
             trait_: VirtualInterrupt::new(),
             fires: Default::default(),
             last_fire_ns: Default::default(),
+            follow: Default::default(),
         })
     }
 
@@ -150,6 +225,7 @@ impl Interrupt {
             trait_: EventInterrupt::new(vector),
             fires: Default::default(),
             last_fire_ns: Default::default(),
+            follow: Default::default(),
         });
         let interrupt_clone = interrupt.clone();
         interrupt
@@ -182,6 +258,7 @@ impl Interrupt {
             trait_: Box::new(LineInterrupt(line)),
             fires: Default::default(),
             last_fire_ns: Default::default(),
+            follow: Default::default(),
         });
         let interrupt_clone = interrupt.clone();
         interrupt
@@ -201,6 +278,7 @@ impl Interrupt {
             trait_: PciInterrupt::new(device, vector, maskable),
             fires: Default::default(),
             last_fire_ns: Default::default(),
+            follow: Default::default(),
         });
         let interrupt_clone = interrupt.clone();
         interrupt
@@ -367,6 +445,7 @@ impl Interrupt {
     /// `BAD_STATE` and the driver behind it would never sleep on its
     /// device again.
     pub async fn wait(self: &Arc<Self>) -> ZxResult<i64> {
+        self.follow_waiter();
         let mut defer_unmask = false;
         let object = self.clone() as Arc<dyn KernelObject>;
         let _given_up = GivenUp(&self.inner);
@@ -401,6 +480,28 @@ impl Interrupt {
                 self.trait_.unmask();
             }
             object.wait_signal(Signal::INTERRUPT_SIGNAL).await;
+        }
+    }
+
+    /// `IRQFOLLOW`: count this wait on the CPU it runs on, and move the
+    /// interrupt there once [`follow_step`] says so.
+    fn follow_waiter(&self) {
+        use core::sync::atomic::Ordering::Relaxed;
+        if !IRQ_FOLLOW.load(Relaxed) {
+            return;
+        }
+        let cpu = kernel_hal::cpu::cpu_id();
+        let (word, go) = follow_step(self.follow.load(Relaxed), cpu);
+        if !go {
+            self.follow.store(word, Relaxed);
+            return;
+        }
+        if self.trait_.follow(cpu as usize) {
+            FOLLOW_MOVED.fetch_add(1, Relaxed);
+            self.follow.store(word, Relaxed);
+        } else {
+            FOLLOW_REFUSED.fetch_add(1, Relaxed);
+            self.follow.store(FOLLOW_REFUSED_MARK, Relaxed);
         }
     }
 
@@ -527,6 +628,33 @@ impl InterruptOptions {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_interrupt_follows_its_waiter_after_four_waits_in_a_row() {
+        let mut w = 0;
+        for _ in 0..FOLLOW_AFTER - 1 {
+            let (n, go) = follow_step(w, 5);
+            assert!(!go);
+            w = n;
+        }
+        // One wait elsewhere starts the count again.
+        let (n, go) = follow_step(w, 7);
+        assert!(!go);
+        let mut w = n;
+        for i in 0..FOLLOW_AFTER {
+            let (n, go) = follow_step(w, 5);
+            assert_eq!(go, i == FOLLOW_AFTER - 1);
+            w = n;
+        }
+        assert_eq!(w, 6);
+        // On its CPU already: nothing moves.
+        assert_eq!(follow_step(w, 5), (6, false));
+        // A controller that said no is never asked again.
+        assert_eq!(
+            follow_step(FOLLOW_REFUSED_MARK, 3),
+            (FOLLOW_REFUSED_MARK, false)
+        );
+    }
+
     use super::*;
     use alloc::{vec, vec::Vec};
 

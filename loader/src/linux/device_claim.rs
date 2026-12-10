@@ -163,6 +163,10 @@ impl IrqLine for ControllerLine {
             .unregister(self.irq)
             .map_err(|_| ZxError::NOT_FOUND)
     }
+
+    fn follow(&self, cpu: usize) -> bool {
+        self.controller.set_affinity(self.irq, cpu).is_ok()
+    }
 }
 
 /// The device's interrupt as an object, when there is one to make: a line

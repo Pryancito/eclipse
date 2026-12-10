@@ -584,6 +584,13 @@ fn primary_main(config: kernel_hal::KernelConfig) {
         // existing command lines keep meaning what they say.
         // `FORKCOW=flat`: Linux's copy-on-write fork, frames shared and
         // counted with no tree (`zircon-object/src/vm/vmo/paged/flat_cow.rs`).
+        // `IRQFOLLOW=1`: a served device's interrupt moves to the CPU its
+        // driver's thread waits on (`zircon_object::dev::follow_step`),
+        // instead of every one going to the boot CPU.
+        if kernel_hal::cmdline::flag(&options.cmdline, "IRQFOLLOW") {
+            zircon_object::dev::set_irq_follow(true);
+            klog_info!("Eclipse: device interrupts follow their driver's CPU (IRQFOLLOW=1)");
+        }
         if kernel_hal::cmdline::value(&options.cmdline, "FORKCOW") == Some("flat") {
             zircon_object::vm::set_flat_cow_fork(true);
             klog_info!("Eclipse: flat copy-on-write fork ENABLED (FORKCOW=flat)");

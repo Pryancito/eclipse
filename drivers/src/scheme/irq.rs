@@ -65,6 +65,14 @@ pub trait IrqScheme: Scheme {
         unimplemented!()
     }
 
+    /// Send interrupt `irq_num` to the CPU whose interrupt-controller id is
+    /// `cpu` from now on (`IRQFOLLOW`: an interrupt follows the thread that
+    /// waits for it). `NotSupported` where the controller cannot, and then
+    /// it keeps going where it went.
+    fn set_affinity(&self, _irq_num: usize, _cpu: usize) -> DeviceResult {
+        Err(crate::DeviceError::NotSupported)
+    }
+
     /// Reserve one vector for a message-signalled interrupt the PCI bus arms
     /// itself (`bus::pci`), before anybody registers a handler on it: the
     /// vector is taken from the pool [`msi_alloc_block`](Self::msi_alloc_block)

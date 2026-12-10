@@ -1006,6 +1006,16 @@ pub fn kernel_report() -> String {
                 given, skipped, control
             );
         }
+        {
+            let (moved, refused) = zircon_object::dev::irq_follow_stats();
+            if moved + refused > 0 {
+                let _ = writeln!(
+                    out,
+                    "irq follow: {} interrupts moved to their driver's CPU, {} that could not move",
+                    moved, refused
+                );
+            }
+        }
         if let Some((halted, polled, control)) = kernel_hal::kstats::eclipse_idle_stats() {
             let _ = writeln!(
                 out,
