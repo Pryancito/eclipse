@@ -65,7 +65,8 @@ cfg_if::cfg_if! {
             hardware_id_of, lock_depth, set_logical_cpu_id, spin_lock_depth, with_ap_boot_logical,
         };
         pub use interrupt::{
-            give_spin_lock_depth, spin_lock_disown, spin_lock_reown, take_spin_lock_depth,
+            give_lock_depth, give_spin_lock_depth, spin_lock_disown, spin_lock_reown,
+            take_lock_depth, take_spin_lock_depth,
         };
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         pub use interrupt::{hardware_apic_id, set_phys_virt_offset};
@@ -92,7 +93,8 @@ cfg_if::cfg_if! {
             hardware_id_of, lock_depth, set_logical_cpu_id, spin_lock_depth, with_ap_boot_logical,
         };
         pub use interrupt::{
-            give_spin_lock_depth, spin_lock_disown, spin_lock_reown, take_spin_lock_depth,
+            give_lock_depth, give_spin_lock_depth, spin_lock_disown, spin_lock_reown,
+            take_lock_depth, take_spin_lock_depth,
         };
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         pub use interrupt::{hardware_apic_id, set_phys_virt_offset};
@@ -183,6 +185,14 @@ cfg_if::cfg_if! {
 
         /// Hosted no-op twin of the bare-metal `give_spin_lock_depth`.
         pub fn give_spin_lock_depth(_held: i32) {}
+
+        /// Hosted twin: no count, so a parked frame takes nothing with it.
+        pub fn take_lock_depth() -> (i32, bool) {
+            (0, false)
+        }
+
+        /// Hosted no-op twin of the bare-metal `give_lock_depth`.
+        pub fn give_lock_depth(_held: (i32, bool)) {}
 
         /// Hosted twin of the dense logical cpu id. Host test builds (e.g.
         /// `cargo test -p linux-object`, which links zcore-drivers) run on one

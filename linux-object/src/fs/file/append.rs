@@ -13,15 +13,19 @@
 //! Only appending writes to regular files take it; every other write is as
 //! it was.
 
+use crate::fs::yielding::YieldingMutex;
 use crate::sync::{TurnGate, TurnGuard};
 use rcore_fs::vfs::{FileType, INode, Metadata};
 
 /// How many files can be appended to at once without waiting for another.
 const SLOTS: usize = 64;
 
-/// For the files whose write is made under the open file's spin lock: the
-/// lock taken with it.
-static LOCKS: [lock::Mutex<()>; SLOTS] = [const { lock::Mutex::new(()) }; SLOTS];
+/// For the files whose write is made under the open file's lock: the lock
+/// taken with it. Held across the write, which on a filesystem of a disk
+/// served from userspace waits for its driver giving the CPU away: so a
+/// lock that wait takes along, and that another appender waits for giving
+/// the CPU away too (`crate::fs::yielding`).
+static LOCKS: [YieldingMutex<()>; SLOTS] = [const { YieldingMutex::new(()) }; SLOTS];
 
 /// For the files served from userspace, whose write waits for the server
 /// with no lock held: the turn taken, asleep, with the write's own (see
