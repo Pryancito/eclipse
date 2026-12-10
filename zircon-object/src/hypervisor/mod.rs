@@ -52,6 +52,14 @@ pub enum SelftestError {
     /// The swapped data page came back without a fault: the old translation
     /// was still in the second-stage table.
     NoRefault(usize),
+    /// After the swap the guest still read the old page's word, without a
+    /// fault: something below this kernel kept the old translation although
+    /// the table no longer has it and the guest's TLB was flushed. Seen only
+    /// under nested KVM whose own host is Hyper-V with enlightened VMCS
+    /// (CI's Intel runners), where every flush the VMX spec offers
+    /// (INVEPT single and all-context, VPID + INVVPID) leaves it stale;
+    /// bare-metal VT-x and every other nested host fault as they must.
+    StaleAfterUnmap,
 }
 
 impl From<ZxError> for SelftestError {
@@ -128,6 +136,9 @@ pub fn selftest() -> Result<SelftestReport, SelftestError> {
         guest.handle_fault(gpa, access).is_ok()
     })
     .map_err(SelftestError::Run)?;
+    if second as u32 == FIRST && refaults == 0 {
+        return Err(SelftestError::StaleAfterUnmap);
+    }
     if second as u32 != SECOND {
         return Err(SelftestError::WrongValue(SECOND as u64, second));
     }

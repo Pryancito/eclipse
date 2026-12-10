@@ -723,7 +723,7 @@ impl Syscall<'_> {
                         };
                         let wake_in = wake_after(limit, tick);
                         let insurance = covered
-                            && limit.map_or(true, |l| l > tick + kernel_hal::nohz::BACKSTOP_GRID);
+                            && limit.is_none_or(|l| l > tick + kernel_hal::nohz::BACKSTOP_GRID);
                         arm_io_wait(
                             cx,
                             watch_net,
@@ -1225,7 +1225,7 @@ impl Syscall<'_> {
                         };
                         let wake_in = wake_after(limit, tick);
                         let insurance = covered
-                            && limit.map_or(true, |l| l > tick + kernel_hal::nohz::BACKSTOP_GRID);
+                            && limit.is_none_or(|l| l > tick + kernel_hal::nohz::BACKSTOP_GRID);
                         arm_io_wait(
                             cx,
                             watch_net,

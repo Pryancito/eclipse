@@ -194,7 +194,7 @@ pub fn render(out: &mut dyn Write, uptime_s: f64) {
     for (s, slot) in sites.iter_mut().enumerate() {
         *slot = (SITE_KEY[s].load(Relaxed), SITE_COUNT[s].load(Relaxed));
     }
-    sites.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+    sites.sort_unstable_by_key(|a| core::cmp::Reverse(a.1));
     let _ = writeln!(out, "timer callbacks by site (a second):");
     for &(key, count) in sites.iter().take(16) {
         if key == 0 || count == 0 {
