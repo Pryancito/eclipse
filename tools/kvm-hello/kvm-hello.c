@@ -25,6 +25,8 @@
 //           mov eax,dr7 / out 0x1c,eax      own watchpoints), and DR0 and DR7
 //                                           must come back as the guest left
 //                                           them, also in KVM_GET_DEBUGREGS
+//           CR4.OSXSAVE = 1, cpuid(1)    -> ECX[27] (OSXSAVE) must follow CR4
+//                                           though SET_CPUID2 has no leaf 1
 //           hlt                          -> KVM_EXIT_HLT
 //
 // Prints "kvm-hello: PASS" or what went wrong. Test tool: C is fine here.
@@ -80,6 +82,12 @@ static const uint8_t code[] = {
     0xe7, 0x1b,                         // out 0x1b, eax
     0x0f, 0x21, 0xf8,                   // mov eax, dr7
     0xe7, 0x1c,                         // out 0x1c, eax
+    0x0f, 0x20, 0xe0,                   // mov eax, cr4
+    0x0d, 0x00, 0x00, 0x04, 0x00,       // or eax, 0x40000 (OSXSAVE)
+    0x0f, 0x22, 0xe0,                   // mov cr4, eax
+    0xb8, 0x01, 0x00, 0x00, 0x00,       // mov eax, 1
+    0x0f, 0xa2,                         // cpuid
+    0x89, 0x0d, 0x04, 0x30, 0x00, 0x00, // mov [0x3004], ecx
     0xf4,                               // hlt
 };
 
@@ -121,8 +129,21 @@ int main(void) {
   for (unsigned i = 0; i < cpuid.h.nent; i++)
     if (cpuid.e[i].function == 1 && (cpuid.e[i].ecx >> 31))
       hv = 1;
-  printf("kvm-hello: %u supported CPUID entries, hypervisor bit %d\n",
-         cpuid.h.nent, hv);
+  // Only what the kernel virtualizes: no Intel PT (CPUID.7.EBX[25]) and
+  // so no leaf 0x14, or QEMU's -cpu host warns "intel-pt [bit 25]".
+  int pt = 0;
+  for (unsigned i = 0; i < cpuid.h.nent; i++)
+    if ((cpuid.e[i].function == 7 && cpuid.e[i].index == 0 &&
+         (cpuid.e[i].ebx >> 25 & 1)) ||
+        cpuid.e[i].function == 0x14)
+      pt = 1;
+  printf("kvm-hello: %u supported CPUID entries, hypervisor bit %d, "
+         "intel-pt offered %d\n",
+         cpuid.h.nent, hv, pt);
+  if (!hv || pt) {
+    printf("kvm-hello: FAIL supported CPUID\n");
+    return 1;
+  }
 
   int vm = ioctl(kvm, KVM_CREATE_VM, 0);
   if (vm < 0)
@@ -312,6 +333,9 @@ int main(void) {
     }
     case KVM_EXIT_HLT: {
       uint32_t cpuid_ebx = *(uint32_t *)(mem + 0x3000);
+      uint32_t leaf1_ecx = *(uint32_t *)(mem + 0x3004);
+      int ok_osxsave = (leaf1_ecx >> 27) & 1;
+      printf("kvm-hello: cpuid(1) ecx %#x after CR4.OSXSAVE\n", leaf1_ecx);
       ioctl(vcpu, KVM_GET_REGS, &regs);
       printf("kvm-hello: hlt at rip %llx, cpuid ebx %#x\n",
              (unsigned long long)regs.rip, cpuid_ebx);
@@ -330,13 +354,13 @@ int main(void) {
       int ok = ok_out && ok_in && ok_read && cpuid_ebx == 0x12345678 &&
                regs.rip == 0x1000 + sizeof(code) && got == 1 && ok_mmio_w &&
                ok_mmio_r && ok_movzx && ok_outs && ok_ins && window && ok_irq && ok_dr0 &&
-               ok_dr7 && ok_dbg;
+               ok_dr7 && ok_dbg && ok_osxsave;
       printf("kvm-hello: %s (out %d in %d read %d msrs %d efer %llx mmio w%d "
              "r%d movzx %d outs %d ins %d window %d irq %d dr0 %d dr7 %d "
-             "debugregs %d)\n",
+             "debugregs %d osxsave %d)\n",
              ok ? "PASS" : "FAIL", ok_out, ok_in, ok_read, got,
              (unsigned long long)msrs.e[0].data, ok_mmio_w, ok_mmio_r,
-             ok_movzx, ok_outs, ok_ins, window, ok_irq, ok_dr0, ok_dr7, ok_dbg);
+             ok_movzx, ok_outs, ok_ins, window, ok_irq, ok_dr0, ok_dr7, ok_dbg, ok_osxsave);
       return ok ? 0 : 1;
     }
     default:

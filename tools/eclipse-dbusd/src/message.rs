@@ -333,6 +333,10 @@ pub enum Arg {
     /// the version property and `("version", Arg::Variant(..))` would be a
     /// variant inside a variant, which is a different (and wrong) message.
     DictSV(Vec<(String, Arg)>),
+    /// `a{sa{sv}}` — what `org.freedesktop.portal.Settings.ReadAll` returns:
+    /// namespace -> (key -> value). Written only; a reader meets it as
+    /// [`Arg::Other`].
+    DictSDictSV(Vec<(String, Vec<(String, Arg)>)>),
     /// A variant wrapping one of the above.
     Variant(Box<Arg>),
     /// Anything the reader met but does not model. The signature is kept so a
@@ -353,6 +357,7 @@ impl Arg {
             Arg::ByteArray(_) => out.push_str("ay"),
             Arg::DictSS(_) => out.push_str("a{ss}"),
             Arg::DictSV(_) => out.push_str("a{sv}"),
+            Arg::DictSDictSV(_) => out.push_str("a{sa{sv}}"),
             Arg::Variant(_) => out.push('v'),
             Arg::Other(s) => out.push_str(s),
         }
@@ -410,6 +415,19 @@ impl Arg {
                     w.align(8);
                     w.put_string(k);
                     v.write_variant(w);
+                }
+                let n = w.len() - start;
+                w.patch_u32(len_at, n as u32);
+            }
+            Arg::DictSDictSV(items) => {
+                w.align(4);
+                let len_at = w.reserve_u32();
+                w.align(8); // DICT_ENTRY
+                let start = w.len();
+                for (k, inner) in items {
+                    w.align(8);
+                    w.put_string(k);
+                    Arg::DictSV(inner.clone()).write(w);
                 }
                 let n = w.len() - start;
                 w.patch_u32(len_at, n as u32);
@@ -1722,6 +1740,39 @@ mod tests {
         let got = roundtrip(&m);
         assert_eq!(got.signature.as_deref(), Some("a{sv}"));
         assert_eq!(got.args(), vec![Arg::DictSV(opts)]);
+    }
+
+    #[test]
+    fn settings_read_all_body_is_laid_out_right() {
+        // `a{sa{sv}}` (Settings.ReadAll): checked byte for byte, then that a
+        // reader walks past it to the argument that follows.
+        let mut m = Message::signal("/", "org.example", "E");
+        m.serial = 1;
+        m.set_body(&[
+            Arg::DictSDictSV(vec![("a".into(), vec![("b".into(), Arg::U32(7))])]),
+            Arg::Str("despues".into()),
+        ]);
+        assert_eq!(m.signature.as_deref(), Some("a{sa{sv}}s"));
+        let le = m.endian == b'l';
+        let u = |v: u32| if le { v.to_le_bytes() } else { v.to_be_bytes() };
+        let mut want = Vec::new();
+        want.extend(u(32)); // outer array: bytes after the padding to 8
+        want.extend([0; 4]); // align to 8 (DICT_ENTRY)
+        want.extend(u(1));
+        want.extend(b"a\0");
+        want.extend([0; 2]); // inner array length aligned to 4
+        want.extend(u(16));
+        want.extend([0; 4]); // align to 8
+        want.extend(u(1));
+        want.extend(b"b\0");
+        want.extend([1, b'u', 0]); // variant signature "u"
+        want.extend([0; 3]);
+        want.extend(u(7));
+        want.extend(u(7));
+        want.extend(b"despues\0");
+        assert_eq!(&m.body[..want.len()], &want[..]);
+        let got = roundtrip(&m);
+        assert_eq!(got.args()[1], Arg::Str("despues".into()));
     }
 
     #[test]
