@@ -200,9 +200,18 @@ pub fn owed_turn_useful(took_ns: Option<u64>, parked_before: usize, parked_after
     parked_after < parked_before || took_ns.is_some_and(|ns| ns >= WEAK_BUSY_TURN_NS)
 }
 
+static OWED_ON: AtomicBool = AtomicBool::new(false);
+
+/// Card 7 on or off (`SCHED.owed=1`; NOT in the `SCHED=eclipse` set: in
+/// QEMU it left the served AHCI driver unanswered for 20 s at a time, killed
+/// and restarted over and over, in 3 boots of 10).
+pub fn set_owed_rule(on: bool) {
+    OWED_ON.store(on, Ordering::Relaxed);
+}
+
 /// True: skip the turn the halt that just ended on `cpu` owes its frames.
 pub(crate) fn owed_turn_skip(cpu: usize, now: Option<u64>) -> bool {
-    if !weak_rule_on() || cpu >= MAX_CORE_NUM {
+    if !weak_rule_on() || !OWED_ON.load(Ordering::Relaxed) || cpu >= MAX_CORE_NUM {
         return false;
     }
     let Some(now) = now else { return false };

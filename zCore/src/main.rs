@@ -481,6 +481,13 @@ fn primary_main(config: kernel_hal::KernelConfig) {
             if idle {
                 klog_info!("Eclipse: an idle CPU halts at once unless it learned that its polls pay (SCHED.idle)");
             }
+            // Card 7: skip the turn a halt owes when it learned that such
+            // turns find nothing. Out of the set (it starved the served
+            // AHCI driver in QEMU): only `SCHED.owed=1`.
+            executor::set_eclipse_owed_rule(kernel_hal::cmdline::flag(
+                &options.cmdline,
+                "SCHED.owed",
+            ));
             // Card 4: a profile per program, measurement only (the
             // `programs` block of `/proc/perf/cpu`).
             let learn = rule("SCHED.learn");
