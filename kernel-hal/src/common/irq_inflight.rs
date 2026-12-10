@@ -130,8 +130,16 @@ pub fn check_before_halt() {
                 v & 0xff,
                 if v >> 8 & 1 != 0 { "user" } else { "kernel" },
                 name(TAKEN_RIP[c][i].load(Relaxed)),
-                if v & DISPATCHED != 0 { ", dispatched" } else { ", NEVER dispatched here" },
-                if v & DONE != 0 { ", returned" } else { ", NOT returned" },
+                if v & DISPATCHED != 0 {
+                    ", dispatched"
+                } else {
+                    ", NEVER dispatched here"
+                },
+                if v & DONE != 0 {
+                    ", returned"
+                } else {
+                    ", NOT returned"
+                },
             );
         }
         // Where the idle path was called from: inside a handler, or at
@@ -166,4 +174,3 @@ pub fn check_before_halt() {
 /// No Local APIC to ask off bare x86_64.
 #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
 pub fn check_before_halt() {}
-
