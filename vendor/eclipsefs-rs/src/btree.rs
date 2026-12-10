@@ -388,7 +388,10 @@ pub struct Store {
     /// transaction is dirty, and dirty nodes never leave `cache`), and each
     /// is checked against the generation its parent points at before use:
     /// a block freed and reused since holds a node of a later generation.
-    shared: Spin<BTreeMap<u64, Node>>,
+    /// Behind an `Arc`: a hit hands the node out without copying its
+    /// items, which made a shared lookup several times slower than the
+    /// exclusive one that reads `cache` in place.
+    shared: Spin<BTreeMap<u64, Arc<Node>>>,
 }
 
 impl Store {
@@ -538,6 +541,31 @@ impl Store {
         self.trim_cursor = clean.last().map_or(0, |b| b.saturating_add(1));
         for b in clean {
             self.cache.remove(&b);
+        }
+    }
+
+    /// Move what the shared lookups read into `cache`, where they find it
+    /// without taking a lock: a hit in the side cache costs its lock and
+    /// the node's reference count, two writes to memory every reader
+    /// shares, and four threads walking paths that way did fewer lookups
+    /// together than one alone. Called by a holder of the exclusive lock
+    /// (the periodic commit), so a tree that is only read moves into
+    /// `cache` within a commit interval.
+    ///
+    /// Each node goes in only if the device still holds it, generation and
+    /// all, read the way [`load`](Self::load) reads a node it misses: a
+    /// block freed and reused since holds another generation, and one that
+    /// is dirty is in `cache` already.
+    pub fn adopt_shared(&mut self) {
+        let nodes = self.shared.with(core::mem::take);
+        for (b, n) in nodes {
+            if self.cache.contains_key(&b) {
+                continue;
+            }
+            if let Ok(now) = self.read_node_with(b, n.level, Some(n.gen), false) {
+                self.trim();
+                self.cache.insert(b, now);
+            }
         }
     }
 
@@ -833,11 +861,19 @@ impl Store {
     /// Run `f` on the node at `bytenr` without touching `cache`: from it if
     /// it is there, else from the shared side cache or the device. Never
     /// writes: a bad copy is read around, not repaired.
+    ///
+    /// `gen` is what the parent's pointer says, checked on every read. A
+    /// root has no parent: `root_gen` is the generation its [`Root`] gives,
+    /// used only to keep it in the side cache and to find it there. It used
+    /// to be read afresh every time, a device read and a decode for every
+    /// shared lookup; one whose generation is not the one given is still
+    /// read every time, and never kept.
     fn with_node_shared<R>(
         &self,
         bytenr: u64,
         level: u8,
         gen: Option<u64>,
+        root_gen: Option<u64>,
         f: impl FnOnce(&Node) -> Result<R>,
     ) -> Result<R> {
         let fits = |n: &Node| n.level == level && gen.is_none_or(|g| g == n.gen);
@@ -850,18 +886,19 @@ impl Store {
         if bytenr < 2 || bytenr >= self.total_blocks {
             return Err(Error::Corrupt("tree pointer out of range"));
         }
-        // A root has no parent to say its generation; it is read afresh.
-        if gen.is_some() {
+        let keep = gen.or(root_gen);
+        if let Some(want) = keep {
             let hit = self
                 .shared
-                .with(|m| m.get(&bytenr).filter(|n| fits(n)).cloned());
+                .with(|m| m.get(&bytenr).filter(|n| fits(n) && n.gen == want).cloned());
             if let Some(n) = hit {
                 return f(&n);
             }
         }
         let n = self.read_node_with(bytenr, level, gen, false)?;
         let r = f(&n);
-        if gen.is_some() {
+        if keep == Some(n.gen) {
+            let n = Arc::new(n);
             self.shared.with(|m| {
                 if m.len() >= SHARED_NODES {
                     m.pop_first();
@@ -890,7 +927,7 @@ impl Store {
         let mut level = root.level;
         let mut gen = None;
         loop {
-            let step = self.with_node_shared(b, level, gen, |n| {
+            let step = self.with_node_shared(b, level, gen, Some(root.gen), |n| {
                 Ok(match &n.body {
                     Body::Leaf(items) => {
                         let i = items.partition_point(|(k, _)| k <= key);
@@ -930,7 +967,17 @@ impl Store {
     ) -> Result<Vec<(Key, Vec<u8>)>> {
         let mut out = Vec::new();
         if lo <= hi && limit > 0 {
-            self.range_shared_rec(root.bytenr, root.level, None, lo, hi, limit, &mut out)?;
+            let root_gen = Some(root.gen);
+            self.range_shared_rec(
+                root.bytenr,
+                root.level,
+                None,
+                root_gen,
+                lo,
+                hi,
+                limit,
+                &mut out,
+            )?;
         }
         Ok(out)
     }
@@ -941,12 +988,13 @@ impl Store {
         b: u64,
         level: u8,
         gen: Option<u64>,
+        root_gen: Option<u64>,
         lo: &Key,
         hi: &Key,
         limit: usize,
         out: &mut Vec<(Key, Vec<u8>)>,
     ) -> Result<bool> {
-        let ptrs = self.with_node_shared(b, level, gen, |n| match &n.body {
+        let ptrs = self.with_node_shared(b, level, gen, root_gen, |n| match &n.body {
             Body::Leaf(items) => {
                 let start = items.partition_point(|(k, _)| k < lo);
                 for (k, d) in &items[start..] {
@@ -976,7 +1024,7 @@ impl Store {
             if level == 0 {
                 return Err(Error::Corrupt("tree node level or generation"));
             }
-            if self.range_shared_rec(p.bytenr, level - 1, Some(p.gen), lo, hi, limit, out)? {
+            if self.range_shared_rec(p.bytenr, level - 1, Some(p.gen), None, lo, hi, limit, out)? {
                 return Ok(true);
             }
         }

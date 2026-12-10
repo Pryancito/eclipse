@@ -139,11 +139,26 @@ fn read_tree(fs: &mut EclipseFS, root: u64, skip: Option<&str>) -> Model {
         let body = match st.kind {
             FileKind::Dir => {
                 let mut d = BTreeMap::new();
-                for e in fs.readdir(ino).unwrap() {
+                let entries = fs.readdir(ino).unwrap();
+                // The shared calls answer the same, or hand over.
+                if let Some(shared) = fs.readdir_shared(ino).unwrap() {
+                    assert_eq!(
+                        format!("{shared:?}"),
+                        format!("{entries:?}"),
+                        "shared readdir"
+                    );
+                }
+                if let Some(p) = fs.parent_shared(ino).unwrap() {
+                    assert_eq!(p, fs.parent(ino).unwrap(), "shared parent of {ino}");
+                }
+                for e in entries {
                     if ino == root && Some(e.name.as_str()) == skip {
                         continue;
                     }
                     assert_eq!(fs.lookup(ino, &e.name).unwrap(), e.ino, "lookup {}", e.name);
+                    if let Some(s) = fs.lookup_shared(ino, &e.name_bytes).unwrap() {
+                        assert_eq!(s, e.ino, "shared lookup {}", e.name);
+                    }
                     let kind = fs.stat(e.ino).unwrap().kind;
                     assert_eq!(kind, e.kind, "readdir kind of {}", e.name);
                     d.insert(e.name, e.ino);

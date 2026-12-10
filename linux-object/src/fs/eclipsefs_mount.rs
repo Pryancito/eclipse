@@ -138,7 +138,10 @@ pub struct EclipseMountFs {
     /// What `/` of this mount is: the default subvolume's root directory,
     /// or the one `subvol=`/`subvolid=` named.
     root: u64,
-    this: Mutex<Weak<Self>>,
+    /// Set once, by `Arc::new_cyclic`: every inode made takes a strong
+    /// reference from it, and a lock here was one more that every path
+    /// walk on every CPU went through.
+    this: Weak<Self>,
     /// Directory listings by inode, so `getdents` over a big directory is not
     /// one full listing per entry. Dropped on any change to that directory.
     dir_cache: Mutex<BTreeMap<u64, Listing>>,
@@ -147,10 +150,40 @@ pub struct EclipseMountFs {
     /// goes (`EclipseFS::set_open_check`), and keeps a held one to its last
     /// close, as Linux does. Locked with `inner` held, never the other way
     /// round, so an inode may drop anywhere.
-    live: Arc<Mutex<BTreeMap<u64, usize>>>,
+    live: Arc<Live>,
     /// The buffer caches of the mount's devices, for
     /// [`write_back`](Self::write_back).
     caches: Vec<Arc<BufferCache>>,
+}
+
+/// The count of `EclipseMountINode`s alive per inode, split over a few
+/// locks by inode number: every lookup makes one and drops one, and with
+/// a single lock the CPUs walking paths side by side queued on it.
+#[derive(Default)]
+pub(crate) struct Live([Mutex<BTreeMap<u64, usize>>; 16]);
+
+impl Live {
+    fn shard(&self, ino: u64) -> &Mutex<BTreeMap<u64, usize>> {
+        &self.0[(ino ^ (ino >> 4)) as usize % self.0.len()]
+    }
+
+    fn hold(&self, ino: u64) {
+        *self.shard(ino).lock().entry(ino).or_default() += 1;
+    }
+
+    fn release(&self, ino: u64) {
+        let mut live = self.shard(ino).lock();
+        if let Some(n) = live.get_mut(&ino) {
+            *n -= 1;
+            if *n == 0 {
+                live.remove(&ino);
+            }
+        }
+    }
+
+    fn held(&self, ino: u64) -> bool {
+        self.shard(ino).lock().contains_key(&ino)
+    }
 }
 
 /// Block devices the kernel found at boot, by name (`sda2`), for the
@@ -361,9 +394,9 @@ impl EclipseMountFs {
             }
         }
         let root = mount_root(&mut fs, opts)?;
-        let live: Arc<Mutex<BTreeMap<u64, usize>>> = Arc::default();
+        let live: Arc<Live> = Arc::default();
         let held = live.clone();
-        fs.set_open_check(Some(Arc::new(move |h| held.lock().contains_key(&h))));
+        fs.set_open_check(Some(Arc::new(move |h| held.held(h))));
         if !read_only {
             fs.set_commit_interval(Some(opts.commit.unwrap_or(DEFAULT_COMMIT_SECS)));
             match fs.grow_to_device() {
@@ -372,16 +405,15 @@ impl EclipseMountFs {
                 Err(e) => warn!("eclipsefs: grow_to_device failed: {:?}", e),
             }
         }
-        let arc = Arc::new(Self {
+        let arc = Arc::new_cyclic(|this| Self {
             inner: FsLock::new(fs),
             read_only,
             root,
-            this: Mutex::new(Weak::new()),
+            this: this.clone(),
             dir_cache: Mutex::new(BTreeMap::new()),
             live,
             caches,
         });
-        *arc.this.lock() = Arc::downgrade(&arc);
         #[cfg(not(test))]
         if !read_only {
             Self::start_committer(Arc::downgrade(&arc));
@@ -412,6 +444,9 @@ impl EclipseMountFs {
                 if let Err(e) = inner.commit_if_due() {
                     warn!("eclipsefs: periodic commit failed: {:?}", e);
                 }
+                // What readers fetched shared since the last tick goes
+                // where they read it without a lock.
+                inner.adopt_shared();
                 // A key removed while files used it: the ones closed since
                 // let go of it, and what the kernel still caches of the rest
                 // goes with the lock down (a cache holds its file, and the
@@ -426,9 +461,9 @@ impl EclipseMountFs {
     }
 
     pub(crate) fn inode(&self, ino: u64) -> Arc<EclipseMountINode> {
-        *self.live.lock().entry(ino).or_default() += 1;
+        self.live.hold(ino);
         Arc::new(EclipseMountINode {
-            fs: self.this.lock().upgrade().expect("EclipseMountFs dropped"),
+            fs: self.this.upgrade().expect("EclipseMountFs dropped"),
             ino,
         })
     }
@@ -437,7 +472,15 @@ impl EclipseMountFs {
         if let Some(entries) = self.dir_cache.lock().get(&dir) {
             return Ok(entries.clone());
         }
-        let entries = self.inner.lock().readdir(dir).map_err(map_err)?;
+        // Shared first, as reads are: a listing changes nothing.
+        let shared = match self.inner.shared() {
+            Some(fs) => fs.readdir_shared(dir).map_err(map_err)?,
+            None => None,
+        };
+        let entries = match shared {
+            Some(entries) => entries,
+            None => self.inner.lock().readdir(dir).map_err(map_err)?,
+        };
         // The names as the VFS carries them: one that is not UTF-8 with
         // `user_path`'s escapes, which `on_disk` turns back into its bytes.
         let entries: Listing = Arc::new(
@@ -448,6 +491,39 @@ impl EclipseMountFs {
         );
         self.dir_cache.lock().insert(dir, entries.clone());
         Ok(entries)
+    }
+
+    /// The attributes of `ino`, holding the filesystem shared when that
+    /// can answer (see `EclipseFS::stat_shared`).
+    fn stat(&self, ino: u64) -> Result<eclipsefs::InodeStat> {
+        if let Some(fs) = self.inner.shared() {
+            if let Some(st) = fs.stat_shared(ino).map_err(map_err)? {
+                return Ok(st);
+            }
+        }
+        self.inner.lock().stat(ino).map_err(map_err)
+    }
+
+    /// `name` in directory `dir` (`..` is its parent), shared first as
+    /// [`stat`](Self::stat): every component of every path walk comes
+    /// here, and with the lock taken exclusively they all queued behind
+    /// one another and behind any writer.
+    fn lookup(&self, dir: u64, name: &str) -> Result<u64> {
+        if let Some(fs) = self.inner.shared() {
+            let found = match name {
+                ".." => fs.parent_shared(dir),
+                name => fs.lookup_shared(dir, &*on_disk(name)),
+            };
+            if let Some(ino) = found.map_err(map_err)? {
+                return Ok(ino);
+            }
+        }
+        let mut fs = self.inner.lock();
+        match name {
+            ".." => fs.parent(dir),
+            name => fs.lookup(dir, &*on_disk(name)),
+        }
+        .map_err(map_err)
     }
 
     /// What the kernel caches of inodes `inos` above the filesystem goes:
@@ -559,13 +635,7 @@ impl Drop for EclipseMountINode {
     /// last holder of after its last name went is freed by the committer or
     /// the next `sync`, not here: this can run with `inner` held.
     fn drop(&mut self) {
-        let mut live = self.fs.live.lock();
-        if let Some(n) = live.get_mut(&self.ino) {
-            *n -= 1;
-            if *n == 0 {
-                live.remove(&self.ino);
-            }
-        }
+        self.fs.live.release(self.ino);
     }
 }
 
@@ -683,7 +753,7 @@ impl INode for EclipseMountINode {
     }
 
     fn poll(&self) -> Result<PollStatus> {
-        let st = self.fs.inner.lock().stat(self.ino).map_err(map_err)?;
+        let st = self.fs.stat(self.ino)?;
         Ok(PollStatus {
             read: true,
             write: st.kind != FileKind::Dir,
@@ -693,13 +763,7 @@ impl INode for EclipseMountINode {
     }
 
     fn metadata(&self) -> Result<Metadata> {
-        if let Some(fs) = self.fs.inner.shared() {
-            if let Some(st) = fs.stat_shared(self.ino).map_err(map_err)? {
-                return Ok(stat_to_metadata(&st));
-            }
-        }
-        let st = self.fs.inner.lock().stat(self.ino).map_err(map_err)?;
-        Ok(stat_to_metadata(&st))
+        Ok(stat_to_metadata(&self.fs.stat(self.ino)?))
     }
 
     fn set_metadata(&self, metadata: &Metadata) -> Result<()> {
@@ -720,19 +784,24 @@ impl INode for EclipseMountINode {
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         let ino = match name {
             "." | "" => self.ino,
-            ".." => self.fs.inner.lock().parent(self.ino).map_err(map_err)?,
-            name => self
-                .fs
-                .inner
-                .lock()
-                .lookup(self.ino, &*on_disk(name))
-                .map_err(map_err)?,
+            name => self.fs.lookup(self.ino, name)?,
         };
         Ok(self.fs.inode(ino))
     }
 
+    /// The name alone: no attributes are read for it (`getdents` asks
+    /// for names only, and every one cost a lookup of its inode).
     fn get_entry(&self, id: usize) -> Result<String> {
-        Ok(self.get_entry_with_metadata(id)?.1)
+        match id {
+            // Still there, as `get_entry_with_metadata` finds out.
+            0 => self.fs.stat(self.ino).map(|_| String::from(".")),
+            1 => self.fs.lookup(self.ino, "..").map(|_| String::from("..")),
+            i => {
+                let entries = self.fs.listing(self.ino)?;
+                let (name, _) = entries.get(i - 2).ok_or(FsError::EntryNotFound)?;
+                Ok(name.clone())
+            }
+        }
     }
 
     fn get_entry_with_metadata(&self, id: usize) -> Result<(Metadata, String)> {
@@ -742,8 +811,7 @@ impl INode for EclipseMountINode {
             i => {
                 let entries = self.fs.listing(self.ino)?;
                 let (name, ino) = entries.get(i - 2).ok_or(FsError::EntryNotFound)?;
-                let st = self.fs.inner.lock().stat(*ino).map_err(map_err)?;
-                Ok((stat_to_metadata(&st), name.clone()))
+                Ok((stat_to_metadata(&self.fs.stat(*ino)?), name.clone()))
             }
         }
     }
