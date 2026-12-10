@@ -157,6 +157,9 @@ struct Card {
     dsp: Dsp,
     pcm: Pcm,
     ctl: Ctl,
+    /// With `ualsa.lean`: when the follower is to wake next (monotonic ns),
+    /// 0 while it waits for a request with nothing to follow.
+    wake_at: u64,
 }
 /// How often the stream is followed: a period of 256 frames at 48 kHz, the
 /// shortest an ALSA client is likely to ask for, is 5.3 ms.
@@ -189,6 +192,17 @@ fn nvidia_in(listed: &str, index: usize) -> bool {
         .lines()
         .find(|l| l.starts_with(&me))
         .is_some_and(|l| l.contains("id=10de:"))
+}
+
+/// A page of memory shared with the kernel for the PCM's pointers
+/// (`alsa::lean::LeanPage`), and the handle the kernel maps it by.
+fn lean_page() -> Result<alsa::lean::LeanPage, String> {
+    let (ptr, handle) = udrivers::zx::shared_memory(4096)?;
+    // SAFETY: a fresh, zeroed, page-aligned mapping of a whole page that
+    // this process never takes down, so it lives as long as `'static`; its
+    // first words are only touched through these atomics.
+    let words = unsafe { &*(ptr as *const [std::sync::atomic::AtomicU64; alsa::lean::WORDS]) };
+    Ok(alsa::lean::LeanPage::new(words, handle))
 }
 
 fn die(what: impl std::fmt::Display) -> ! {
@@ -263,6 +277,7 @@ fn main() {
         dsp: Dsp::new(udrivers::now_ns),
         pcm: Pcm::new(udrivers::now_ns),
         ctl: Ctl::default(),
+        wake_at: 0,
     };
     card.pcm.card = card_no as i32;
     // `ualsa.full_write=off`: a waiting write is one round, all or nothing,
@@ -275,6 +290,20 @@ fn main() {
     card.pcm.catch_up = alsa::catch_up(&cmdline);
     if !card.pcm.catch_up {
         println!("{NAME}: ualsa.catchup=off: a late writer's stream plays late");
+    }
+    // `ualsa.lean`: the pointers in a page the kernel reads, and the stream
+    // followed when something is due (`alsa::lean`).
+    let lean = alsa::lean::lean(&cmdline);
+    if lean {
+        match lean_page() {
+            Ok(page) => {
+                card.pcm.page = Some(page);
+                println!(
+                    "{NAME}: ualsa.lean: pointers shared with the kernel, stream followed when due"
+                );
+            }
+            Err(e) => println!("{NAME}: ualsa.lean: no page for the kernel ({e}): asked as before"),
+        }
     }
     card.ctl.card = card_no as i32;
     let name = alsa::card_name(hdmi_only, is_nvidia(index));
@@ -296,20 +325,40 @@ fn main() {
             let mut said = (alsa::Stats::default(), 0u64);
             let mut said_at = 0u64;
             loop {
-                let c = card.lock().unwrap_or_else(|p| p.into_inner());
+                let mut c = card.lock().unwrap_or_else(|p| p.into_inner());
+                c.wake_at = 0;
                 let idle = |c: &mut Card| c.stream.owner.is_none() && !c.stream.running();
-                drop(woken.wait_while(c, idle).unwrap_or_else(|p| p.into_inner()));
-                let before = udrivers::now_ns();
-                std::thread::sleep(TICK);
+                c = woken.wait_while(c, idle).unwrap_or_else(|p| p.into_inner());
+                let lean_pcm = lean && matches!(c.stream.owner, Some(Owner::Pcm(_)));
+                let mut guard = if lean_pcm {
+                    // Until something is due, or a request makes it due
+                    // sooner (it rings `woken` then).
+                    let wait = c.pcm.next_event_ns(&c.stream);
+                    let due = udrivers::now_ns() + wait;
+                    c.wake_at = due;
+                    let (c, _) = woken
+                        .wait_timeout(c, Duration::from_nanos(wait))
+                        .unwrap_or_else(|p| p.into_inner());
+                    let late = udrivers::now_ns().saturating_sub(due);
+                    late_max_us = late_max_us.max(late / 1000);
+                    c
+                } else {
+                    drop(c);
+                    let before = udrivers::now_ns();
+                    std::thread::sleep(TICK);
+                    let late = udrivers::now_ns()
+                        .saturating_sub(before)
+                        .saturating_sub(TICK.as_nanos() as u64);
+                    late_max_us = late_max_us.max(late / 1000);
+                    card.lock().unwrap_or_else(|p| p.into_inner())
+                };
                 let now = udrivers::now_ns();
-                let late = now
-                    .saturating_sub(before)
-                    .saturating_sub(TICK.as_nanos() as u64);
-                late_max_us = late_max_us.max(late / 1000);
-                let mut guard = card.lock().unwrap_or_else(|p| p.into_inner());
                 let c = &mut *guard;
                 match c.stream.owner {
-                    Some(Owner::Pcm(_)) => c.pcm.tick(&mut c.stream, Some(pcm_node)),
+                    Some(Owner::Pcm(_)) => {
+                        c.pcm.tick(&mut c.stream, Some(pcm_node));
+                        c.pcm.publish(&mut c.stream);
+                    }
                     _ => c.dsp.tick(&mut c.stream, Some(dsp_node)),
                 }
                 let stats = c.pcm.stats;
@@ -342,7 +391,18 @@ fn main() {
                     },
                     req,
                 );
-                woken.notify_one();
+                if lean {
+                    // The page says what this request did, before the
+                    // answer goes; the follower is rung only when it is
+                    // waiting for a request, or what is due came sooner.
+                    c.pcm.publish(&mut c.stream);
+                    let due = udrivers::now_ns() + c.pcm.next_event_ns(&c.stream);
+                    if c.wake_at == 0 || due + alsa::lean::SLACK_NS < c.wake_at {
+                        woken.notify_one();
+                    }
+                } else {
+                    woken.notify_one();
+                }
                 reply
             });
             die(format_args!("the kernel let go of {}: {left}", names[2]))

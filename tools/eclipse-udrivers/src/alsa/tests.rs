@@ -680,3 +680,113 @@ fn the_boot_line_turns_the_catchup_off_and_only_off() {
     assert!(!catch_up("quiet ualsa.catchup=off"));
     assert!(!catch_up("ualsa.catchup=0:LOG=warn"));
 }
+
+#[test]
+fn the_boot_line_turns_lean_on_and_only_on() {
+    assert!(!lean::lean(""));
+    assert!(lean::lean("ualsa.lean"));
+    assert!(lean::lean("LOG=warn:ualsa.lean=1"));
+    assert!(lean::lean("quiet ualsa.lean=on"));
+    assert!(!lean::lean("ualsa.lean=off"));
+    assert!(!lean::lean("ualsa.lean=0:ualsa.lean=1"));
+}
+
+/// A page in plain memory, as the kernel would read it.
+fn lean_page() -> (&'static [AtomicU64; lean::WORDS], lean::LeanPage) {
+    let words: &'static [AtomicU64; lean::WORDS] =
+        Box::leak(Box::new(core::array::from_fn(|_| AtomicU64::new(0))));
+    (words, lean::LeanPage::new(words, 77))
+}
+
+#[test]
+fn the_page_says_what_a_sync_ptr_would_say_and_is_whole_between_writes() {
+    let mut c = Card::new();
+    let (words, page) = lean_page();
+    c.pcm.page = Some(page);
+    pulse_like(&mut c);
+    c.writei(2048, 1, false).unwrap();
+    c.s.out.pos = LEAD + 1000 * 4;
+    c.pcm.publish(&mut c.s);
+    let w = |i: usize| words[i].load(Ordering::Relaxed);
+    let sp = c.sync(SYNC_PTR_APPL | SYNC_PTR_AVAIL_MIN, 0);
+    assert_eq!(w(lean::W_SEQ) % 2, 0, "even: not being written");
+    assert!(w(lean::W_SEQ) > 0);
+    assert_eq!(w(lean::W_OPEN) as u32, lean::LEAN_MAGIC);
+    assert_eq!((w(lean::W_OPEN) >> 32) as u32, c.pcm.open.unwrap());
+    assert_eq!(w(lean::W_STATE) as i32, sp.status.state);
+    assert_eq!(w(lean::W_HW_PTR), sp.status.hw_ptr);
+    assert_eq!(w(lean::W_HW_PTR), 1000);
+    assert_eq!(w(lean::W_APPL_PTR), sp.control.appl_ptr);
+    assert_eq!(w(lean::W_AVAIL_MIN), sp.control.avail_min);
+    assert_eq!(w(lean::W_TSTAMP), clock());
+    // A new open keeps the page: it is the driver's, not the open's.
+    let fh = c.pcm.open.unwrap();
+    c.pcm.release(&mut c.s, fh);
+    assert!(c.pcm.page.is_some());
+    c.pcm.publish(&mut c.s);
+    assert_eq!(w(lean::W_OPEN) >> 32, 0, "no open: the kernel asks");
+}
+
+#[test]
+fn the_mmap_gives_the_page_to_its_open_only() {
+    let mut c = Card::new();
+    let fh = c.pcm.open.unwrap();
+    let asked = |c: &mut Card, fh: u32, offset: u64| c.pcm.lean_map(fh, offset);
+    assert_eq!(
+        asked(&mut c, fh, lean::LEAN_OFFSET),
+        Err(crate::served::ENODEV)
+    );
+    c.pcm.page = Some(lean_page().1);
+    assert_eq!(asked(&mut c, fh, lean::LEAN_OFFSET), Ok((77, 0)));
+    assert_eq!(
+        asked(&mut c, fh + 1, lean::LEAN_OFFSET),
+        Err(crate::served::ENODEV)
+    );
+    // Linux's own offsets (status, control) stay unmapped: alsa-lib reads
+    // the pointers with SYNC_PTR, which the kernel answers.
+    assert_eq!(asked(&mut c, fh, 0x8000_0000), Err(crate::served::ENODEV));
+}
+
+#[test]
+fn the_follower_sleeps_until_the_room_a_poller_waits_for_is_there() {
+    let mut c = Card::new();
+    // Pulse's sink: periods of 3000 frames, avail_min 1.
+    c.setup(|p| {
+        pin(p, IV_PERIOD_SIZE, 3000);
+        pin(p, IV_PERIODS, 4);
+    });
+    let mut sw: SndPcmSwParams = zeroed();
+    sw.avail_min = 1;
+    sw.start_threshold = 1;
+    sw.stop_threshold = c.pcm.boundary;
+    c.call(0x13, &sw).unwrap();
+    // Not running: nothing is due.
+    assert_eq!(c.pcm.next_event_ns(&c.s), lean::MAX_NS);
+    // A full buffer: room for a period in 3000 frames' time, 62.5 ms.
+    assert_eq!(c.writei(12000, 1, false), Ok(12000));
+    assert_eq!(c.pcm.next_event_ns(&c.s), 62_500_000 + lean::SLACK_NS);
+    // 2000 frames played: 1000 to go.
+    c.play_to(LEAD + 2000 * 4);
+    assert_eq!(c.pcm.next_event_ns(&c.s), 20_833_333 + lean::SLACK_NS);
+    // The room is there and was told: free-running, nothing more is due.
+    c.play_to(LEAD + 3100 * 4);
+    assert_eq!(c.pcm.next_event_ns(&c.s), lean::MAX_NS);
+    // Never sooner than the old tick.
+    c.writei(105, 1, false).unwrap();
+    assert_eq!(c.pcm.next_event_ns(&c.s), lean::MIN_NS);
+}
+
+#[test]
+fn a_stream_that_stops_when_starved_is_followed_to_its_underrun() {
+    let mut c = Card::new();
+    c.setup(|p| pin(p, IV_PERIOD_SIZE, 1024));
+    // Linux's default stop threshold, the buffer: the room a poller is
+    // told of (a period, 1024 frames) comes first, then the underrun.
+    c.writei(4800, 1, false).unwrap();
+    assert_eq!(c.pcm.state, STATE_RUNNING);
+    let room_at = c.pcm.next_event_ns(&c.s);
+    c.play_to(LEAD + 4000 * 4);
+    // 800 frames left, the room told: the underrun is next, at 800 frames.
+    assert_eq!(c.pcm.next_event_ns(&c.s), 16_666_666 + lean::SLACK_NS);
+    assert!(room_at <= 100_000_000);
+}
