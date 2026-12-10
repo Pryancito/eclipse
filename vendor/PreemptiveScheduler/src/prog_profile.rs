@@ -299,7 +299,10 @@ mod tests {
         assert!(prog_rows().is_none());
         set_prog_profile(true);
         let r = prog_rows().unwrap();
-        let r = r.iter().find(|r| r.name.starts_with(b"prog-profile-rul")).unwrap();
+        let r = r
+            .iter()
+            .find(|r| r.name.starts_with(b"prog-profile-rul"))
+            .unwrap();
         assert_eq!(r.kept, 1, "a wake made with the profile off was counted");
     }
 }
