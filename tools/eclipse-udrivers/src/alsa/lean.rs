@@ -13,7 +13,8 @@
 //! driver for one stream; on real hardware, two such sinks, 2,300 turns a
 //! second.
 //!
-//! With the word on the boot line:
+//! On by default; `ualsa.lean=0` on the boot line goes back to asking
+//! every call here and following the stream every 5 ms. With it on:
 //!
 //! * The PCM's pointers and state are kept in a page ([`LeanPage`]) the
 //!   kernel can read, given to it as an `mmap` of [`LEAN_OFFSET`]. The kernel
@@ -33,8 +34,8 @@
 //!
 //! The page is this process's: a driver that dies takes it with it, and the
 //! kernel asks the next one for its own (it keeps the page by the server's
-//! turn). A kernel without the word never maps it; one with it and an older
-//! driver gets `ENODEV` for the `mmap`, and asks every `SYNC_PTR` here as
+//! turn). A kernel with the word off never maps it; one with it on and an
+//! older driver gets `ENODEV` for the `mmap`, and asks every `SYNC_PTR` here as
 //! before.
 
 use core::sync::atomic::{fence, AtomicU64, Ordering};
@@ -65,9 +66,8 @@ pub const W_AVAIL_MIN: usize = 5;
 pub const W_TSTAMP: usize = 6;
 pub const WORDS: usize = 8;
 
-/// Whether the boot line asks for it: `ualsa.lean` present and not spelled
-/// off (`0`, `off`, `false`, `no`). Off when absent: the way until it has
-/// won on the machines it is for.
+/// Whether the boot line leaves it on: on unless `ualsa.lean` is spelled
+/// off (`0`, `off`, `false`, `no`), the first of the key counting.
 pub fn lean(cmdline: &str) -> bool {
     let value = cmdline
         .split([':', ' ', '\t', '\n'])
@@ -77,11 +77,7 @@ pub fn lean(cmdline: &str) -> bool {
         })
         .find(|(k, _)| k.eq_ignore_ascii_case("ualsa.lean"))
         .map(|(_, v)| v.to_ascii_lowercase());
-    match value.as_deref() {
-        None => false,
-        Some("0" | "off" | "false" | "no") => false,
-        Some(_) => true,
-    }
+    !matches!(value.as_deref(), Some("0" | "off" | "false" | "no"))
 }
 
 /// The page the PCM's pointers go to: [`WORDS`] words of memory the kernel

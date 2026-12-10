@@ -682,8 +682,9 @@ fn the_boot_line_turns_the_catchup_off_and_only_off() {
 }
 
 #[test]
-fn the_boot_line_turns_lean_on_and_only_on() {
-    assert!(!lean::lean(""));
+fn the_boot_line_turns_lean_off_and_only_off() {
+    assert!(lean::lean(""));
+    assert!(lean::lean("ualsa.lean=banana"));
     assert!(lean::lean("ualsa.lean"));
     assert!(lean::lean("LOG=warn:ualsa.lean=1"));
     assert!(lean::lean("quiet ualsa.lean=on"));

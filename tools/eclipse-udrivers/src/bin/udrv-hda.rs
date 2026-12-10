@@ -296,14 +296,11 @@ fn main() {
     let lean = alsa::lean::lean(&cmdline);
     if lean {
         match lean_page() {
-            Ok(page) => {
-                card.pcm.page = Some(page);
-                println!(
-                    "{NAME}: ualsa.lean: pointers shared with the kernel, stream followed when due"
-                );
-            }
-            Err(e) => println!("{NAME}: ualsa.lean: no page for the kernel ({e}): asked as before"),
+            Ok(page) => card.pcm.page = Some(page),
+            Err(e) => println!("{NAME}: no page for the kernel ({e}): every SYNC_PTR asked here"),
         }
+    } else {
+        println!("{NAME}: ualsa.lean=0: every call asked here, the stream followed every 5 ms");
     }
     card.ctl.card = card_no as i32;
     let name = alsa::card_name(hdmi_only, is_nvidia(index));

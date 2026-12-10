@@ -9,7 +9,8 @@
 //! then the samples the server asked for) for each block it wrote: five
 //! trips to `udrv-hda`, with a wake of each side for each.
 //!
-//! With the word on the boot line, two of them go:
+//! On by default (`ualsa.lean=0` on the boot line goes back), two of them
+//! go:
 //!
 //! * The server keeps its PCM's state and pointers in a page and gives it
 //!   as an `mmap` of [`LEAN_OFFSET`] of the open. A `SYNC_PTR` that only
@@ -64,13 +65,14 @@ const SP_AVAIL_MIN: usize = 80;
 /// `ualsa.lean`, once read: 0 not yet, 1 on, 2 off.
 static LEAN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
-/// Whether the boot line asks for it (off when it does not).
+/// Whether the boot line leaves it on: on unless `ualsa.lean=0` (or
+/// `off`, `false`, `no`).
 pub(super) fn lean() -> bool {
     match LEAN.load(Ordering::Relaxed) {
         1 => true,
         2 => false,
         _ => {
-            let on = kernel_hal::cmdline::flag(&kernel_hal::boot::cmdline(), "ualsa.lean");
+            let on = !kernel_hal::cmdline::is_off(&kernel_hal::boot::cmdline(), "ualsa.lean");
             LEAN.store(if on { 1 } else { 2 }, Ordering::Relaxed);
             on
         }
