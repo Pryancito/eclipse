@@ -278,6 +278,9 @@ pub fn unlocked_fill_stats() -> (u64, u64) {
 /// the mapping changes, which is what most of the tree code pushes into.
 struct Deferred {
     ranges: Vec<DeferredRangeChange>,
+    /// Shares of frames a write made private (`PageFrame::unshare`): held
+    /// until `ranges` has torn down every entry that still maps them.
+    released: Vec<PageFrame>,
     staged: Option<Staged>,
     need: Option<FillNeed>,
     /// A page about to be dropped again is committed blank instead of read
@@ -306,6 +309,7 @@ impl Deferred {
     fn with(staged: Option<Staged>) -> Self {
         Self {
             ranges: Vec::new(),
+            released: Vec::new(),
             staged,
             need: None,
             blank_fills: false,
@@ -364,6 +368,7 @@ impl Deferred {
     /// used is dropped here.
     fn finish(self) -> Option<FillNeed> {
         apply_deferred_range_changes(self.ranges);
+        drop(self.released);
         drop(self.staged);
         self.need
     }
@@ -614,7 +619,9 @@ impl PageState {
     /// with shared frames is refused a child, `validate_create_child`).
     fn take_own(self) -> ZxResult<PhysFrame> {
         let mut frame = self.take();
-        frame.unshare()?;
+        // The tree path moves the page itself (`CommitResult::Moved`) and
+        // unmaps it there; the old share goes now, as it always did.
+        drop(frame.unshare()?);
         match frame {
             PageFrame::Own(frame) => Ok(frame),
             PageFrame::Cow(_) => unreachable!("unshare leaves a frame of its own"),
@@ -1497,8 +1504,10 @@ impl VMObjectTrait for VMObjectPaged {
             }
         });
         drop(held);
-        drop(spent);
+        // `spent` holds the shares a write made private: they go only once
+        // the entries that still map them are gone.
         apply_deferred_range_changes(ranges);
+        drop(spent);
         ret
     }
 
@@ -2430,12 +2439,21 @@ impl VMObjectPagedInner {
         let frame = self.frames.get_mut(&page_idx).unwrap();
         // A frame a flat copy-on-write fork shares: a write makes it this
         // object's own first (`flat_cow`).
-        if flags.contains(MMUFlags::WRITE) && frame.frame.unshare()? {
-            let paddr = frame.frame.paddr();
-            // Every mapping of this object still maps the other side's
-            // frame here: gone before the caller maps the copy.
-            self.collect_mapping_range_changes(page_idx, 1, RangeChangeOp::Unmap, range_changes);
-            return Ok(CommitResult::Ref(paddr));
+        if flags.contains(MMUFlags::WRITE) {
+            if let Some(old) = frame.frame.unshare()? {
+                let paddr = frame.frame.paddr();
+                // Every mapping of this object still maps the other side's
+                // frame here: gone before the caller maps the copy, and the
+                // old share held until then (`PageFrame::unshare`).
+                range_changes.released.push(old);
+                self.collect_mapping_range_changes(
+                    page_idx,
+                    1,
+                    RangeChangeOp::Unmap,
+                    range_changes,
+                );
+                return Ok(CommitResult::Ref(paddr));
+            }
         }
         if flags.contains(MMUFlags::WRITE) && child_tag.is_split() {
             // copy-on-write
