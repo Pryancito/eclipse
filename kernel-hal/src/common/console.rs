@@ -759,6 +759,23 @@ pub fn vt_console_write_str(vt: usize, s: &str) {
 /// blink using the monotonic clock and only does work when the blink phase
 /// actually flips, so the common tick is just one atomic load. A no-op when the
 /// `graphic` feature is disabled or while in `KD_GRAPHICS`.
+/// Whether [`cursor_blink_tick`] has a visible text cursor to blink, i.e.
+/// whether the timekeeper's tick is doing work for the console. With no
+/// graphic console, or a compositor holding the screen, it is not.
+pub fn blink_wanted() -> bool {
+    #[cfg(feature = "graphic")]
+    {
+        if GRAPHIC_VTS.try_get().is_none() {
+            return false;
+        }
+        present_allowed(active_vt())
+    }
+    #[cfg(not(feature = "graphic"))]
+    {
+        false
+    }
+}
+
 pub fn cursor_blink_tick() {
     #[cfg(feature = "graphic")]
     {

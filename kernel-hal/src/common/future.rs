@@ -139,6 +139,8 @@ pub(super) struct SleepFuture {
     /// Waker slot shared with the armed timer callback. Armed once; re-polls
     /// refresh in place via [`timer_waker::ensure_timer_waker`].
     slot: Option<TimerWakerSlot>,
+    /// Who asked for the sleep, for "timer why".
+    site: &'static core::panic::Location<'static>,
 }
 
 /// What a poll of [`SleepFuture`] does about its deadline, given the clock.
@@ -154,10 +156,12 @@ enum Sleep {
 }
 
 impl SleepFuture {
+    #[track_caller]
     pub fn new(deadline: Duration) -> Self {
         Self {
             deadline,
             slot: None,
+            site: core::panic::Location::caller(),
         }
     }
 
@@ -210,7 +214,7 @@ impl Future for SleepFuture {
             }
             Sleep::Unreachable => Poll::Pending,
             Sleep::Arm(deadline) => {
-                if !timer_waker::ensure_timer_waker(&mut this.slot, deadline, cx) {
+                if !timer_waker::ensure_timer_waker_at(&mut this.slot, deadline, cx, this.site) {
                     cx.waker().wake_by_ref();
                 }
                 Poll::Pending

@@ -193,6 +193,7 @@ pub(crate) fn wipe_stack_pool_for_test() {
     RETIRED_OCCUPIED.store(0, Ordering::SeqCst);
     RETIRED_PENDING_CPUS.store(0, Ordering::SeqCst);
     CPUS_IN_USER.store(0, Ordering::SeqCst);
+    CPUS_HALTED_IDLE.store(0, Ordering::SeqCst);
     for slot in STACK_POOL.iter() {
         slot.store(0, Ordering::SeqCst);
     }
@@ -1626,6 +1627,41 @@ impl InUser {
     }
 }
 
+/// CPUs halted in `Executor::run`'s idle halt right now, with `NOHZ=1`
+/// ([`set_idle_quiescent`]). Linux RCU's dyntick-idle extended quiescent
+/// state, for the retired-stack grace period: a CPU halted there stands on
+/// its own executor's stack and resumes nothing but the instruction after
+/// the halt -- the argument written at that halt for why reaching it is a
+/// quiescent point holds for the whole time it stays there.
+///
+/// Needed once an idle CPU may sleep for a second instead of 50 ms: every
+/// stack retired meanwhile would wait that long for it, and the 256-slot
+/// table already overflowed on real hardware at 50 ms (16 blocks leaked
+/// whole in the 2026-12-10 capture).
+static CPUS_HALTED_IDLE: InUser =
+    InUser([const { InUserFlag(core::sync::atomic::AtomicBool::new(false)) }; 64]);
+
+/// Whether the idle halt is an extended quiescent state ([`CPUS_HALTED_IDLE`]).
+static IDLE_QUIESCENT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Make the idle halt an extended quiescent state for this boot (`NOHZ=1`).
+pub fn set_idle_quiescent(on: bool) {
+    IDLE_QUIESCENT.store(on, Ordering::Relaxed);
+}
+
+/// This CPU is about to halt in `Executor::run` (`true`), or is back
+/// (`false`). No-op unless [`set_idle_quiescent`].
+#[inline]
+pub(crate) fn note_cpu_halted_idle(halted: bool) {
+    if !IDLE_QUIESCENT.load(Ordering::Relaxed) {
+        return;
+    }
+    let cpu = crate::arch::cpu_id() as usize;
+    if let Some(flag) = CPUS_HALTED_IDLE.0.get(cpu) {
+        flag.0.store(halted, Ordering::SeqCst);
+    }
+}
+
 /// A thread of this CPU is about to enter user mode: a quiescent point (see
 /// [`CPUS_IN_USER`]), and from here until [`note_cpu_left_user`] one that
 /// newly retired stacks do not wait for.
@@ -1742,8 +1778,11 @@ fn retire_stack_after_grace(
     use core::sync::atomic::Ordering;
 
     let cpu = crate::arch::cpu_id() as usize;
-    // Not the CPUs in user mode: see [`CPUS_IN_USER`].
-    let mut pending = crate::runtime::executor_ready_mask() & !CPUS_IN_USER.load(Ordering::SeqCst);
+    // Not the CPUs in user mode: see [`CPUS_IN_USER`]. Nor, with `NOHZ=1`,
+    // those halted idle: see [`CPUS_HALTED_IDLE`].
+    let mut pending = crate::runtime::executor_ready_mask()
+        & !CPUS_IN_USER.load(Ordering::SeqCst)
+        & !CPUS_HALTED_IDLE.load(Ordering::SeqCst);
     if cpu < 64 {
         pending &= !(1u64 << cpu);
     }
@@ -3323,7 +3362,9 @@ impl Executor {
                             None
                         };
                         critical.set(false);
+                        note_cpu_halted_idle(true);
                         crate::arch::wait_for_interrupt();
+                        note_cpu_halted_idle(false);
                         critical.set(true);
                         if let (Some(from), Some(to)) = (halt_from, crate::runtime::now_ns_pub()) {
                             crate::eclipse_rules::note_halt(cpu, from, to);

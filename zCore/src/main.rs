@@ -771,6 +771,31 @@ fn primary_main(config: kernel_hal::KernelConfig) {
         // set without a rebuild — which matters because the failure this
         // mechanism had the first time was an unresponsive keyboard, and a
         // machine you cannot type into is one you fix from the boot menu.
+        // `NOHZ=1`: fewer timer interrupts on an idle machine (uevent readers
+        // wait on their bus, insurance ticks on a shared grid, 1 s idle
+        // stretch with the idle halt quiescent for the stack grace period,
+        // timekeeper stretches when it has no machine work). Off by default
+        // until it wins in simulation; see `kernel_hal::nohz`.
+        if kernel_hal::cmdline::value(&options.cmdline, "NOHZ") == Some("1") {
+            use kernel_hal::nohz;
+            let mut parts = nohz::ALL;
+            for (key, part) in [
+                ("NOHZ.uevent", nohz::UEVENT),
+                ("NOHZ.grid", nohz::GRID),
+                ("NOHZ.cap", nohz::IDLE_CAP),
+                ("NOHZ.tk", nohz::TIMEKEEPER),
+            ] {
+                if kernel_hal::cmdline::value(&options.cmdline, key) == Some("0") {
+                    parts &= !part;
+                }
+            }
+            nohz::set_parts(parts);
+            executor::set_idle_quiescent(parts & nohz::IDLE_CAP != 0);
+            klog_info!(
+                "Eclipse: NOHZ=1 (parts {:#x}) — fewer timer interrupts at idle (kernel_hal::nohz)",
+                parts
+            );
+        }
         if kernel_hal::cmdline::is_off(&options.cmdline, "tickless") {
             kernel_hal::timer::set_tickless_idle(false);
             klog_info!(

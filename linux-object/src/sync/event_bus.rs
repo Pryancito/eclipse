@@ -912,7 +912,9 @@ impl Future for EventBusFuture {
         } else {
             INTERRUPT_CHECK_TICK_MS
         };
-        let mut deadline = Some(kernel_hal::timer::deadline_after(Duration::from_millis(
+        // `NOHZ=1`: on the shared grid, so the insurance of every wait on
+        // this CPU fires in one interrupt (`kernel_hal::nohz`).
+        let mut deadline = Some(kernel_hal::nohz::backstop_after(Duration::from_millis(
             tick_ms,
         )));
         // A wait with an end of its own: `EAGAIN` once it is past, and

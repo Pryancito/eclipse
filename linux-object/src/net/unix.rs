@@ -1362,7 +1362,13 @@ impl Future for UnixEventWait {
         } else {
             20
         };
-        let mut deadline = kernel_hal::timer::deadline_after(Duration::from_millis(tick_ms));
+        // The parked insurance tick goes on the `NOHZ=1` grid; the 20 ms one
+        // bounds how late a signal is, and stays exact.
+        let mut deadline = if parked {
+            kernel_hal::nohz::backstop_after(Duration::from_millis(tick_ms))
+        } else {
+            kernel_hal::timer::deadline_after(Duration::from_millis(tick_ms))
+        };
         if let Some(until) = this.until {
             deadline = deadline.min(until);
         }
