@@ -461,8 +461,10 @@ fn primary_main(config: kernel_hal::KernelConfig) {
             "FUTEXWATCH",
         ));
         // Eclipse's own scheduling rules, designed from `/proc/perf/cpu` on
-        // real hardware (see `executor::set_eclipse_rules`): off by default;
-        // `SCHED=eclipse` turns on what the user chose card by card: wake
+        // real hardware (see `executor::set_eclipse_rules`): ON by default
+        // since 2026-12-10 (the user's call after the HW captures);
+        // `SCHED=off` goes back to the plain scheduler. The set is what the
+        // user chose card by card: wake
         // (learned), weak, idle (learned: halt at once or poll) and learn
         // (a per-program profile that only measures).
         // `SCHED.<rule>=0` turns one back off, `SCHED.<rule>=1` turns just
@@ -471,7 +473,7 @@ fn primary_main(config: kernel_hal::KernelConfig) {
         // Card 9: nor is the spread by core with its pair join (all of the
         // set's pipe cost in QEMU): only `SCHED.spread=1`.
         {
-            let all = kernel_hal::cmdline::value(&options.cmdline, "SCHED") == Some("eclipse");
+            let all = kernel_hal::cmdline::value(&options.cmdline, "SCHED") != Some("off");
             let rule = |key: &str| {
                 all && !kernel_hal::cmdline::is_off(&options.cmdline, key)
                     || kernel_hal::cmdline::flag(&options.cmdline, key)
