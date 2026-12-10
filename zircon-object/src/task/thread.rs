@@ -2157,6 +2157,13 @@ pub struct ThreadInfo {
     cpu_affinity_mask: [u64; 8],
 }
 
+impl ThreadInfo {
+    /// The `ZX_THREAD_STATE_*` value.
+    pub fn state(&self) -> u32 {
+        self.state
+    }
+}
+
 /// Number of threads currently inside the executor's `poll` — i.e. actually
 /// occupying a CPU right now. It is bracketed around [`ThreadSwitchFuture::poll`]
 /// (the single point every scheduled thread is polled through).

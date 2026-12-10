@@ -35,7 +35,33 @@ static HUNG: Mutex<VecDeque<Hung>> = Mutex::new(VecDeque::new());
 pub fn kill_hung(pid: usize, what: &str) -> LxResult<()> {
     let at_ms = (kernel_hal::timer::timer_now().as_nanos() / 1_000_000) as u64;
     note_hung(pid, what, at_ms);
+    say_where_it_waits(pid, what);
     send_signal_to_process(pid, Signal::SIGKILL)
+}
+
+/// One log line per thread of the hung server, before it is killed: what
+/// each was doing (its state, the syscall it is in, the CPU it last ran
+/// on), so that a hang leaves more behind than its kill.
+fn say_where_it_waits(pid: usize, what: &str) {
+    use zircon_object::object::KernelObject;
+    let Some(process) = zircon_object::task::ROOT_JOB.find_process(pid as _) else {
+        return;
+    };
+    for t in process.threads() {
+        let info = t.get_thread_info();
+        warn!(
+            "[hung] {} pid {} tid {}: state {:#x}, syscall {}, last cpu {}, cpu time {} ms",
+            what,
+            pid,
+            t.id(),
+            info.state(),
+            t.current_syscall()
+                .map_or_else(|| String::from("none"), |n| alloc::format!("{n}")),
+            t.last_scheduled_cpu()
+                .map_or_else(|| String::from("never"), |c| alloc::format!("{c}")),
+            (t.get_time() + t.get_sys_time()) / 1_000_000,
+        );
+    }
 }
 
 fn note_hung(pid: usize, what: &str, at_ms: u64) {
