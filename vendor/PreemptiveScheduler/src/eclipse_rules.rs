@@ -325,6 +325,91 @@ static DEFERRED: [AtomicUsize; MAX_CORE_NUM] = [const { AtomicUsize::new(0) }; M
 static HOLD_ARMED: [AtomicBool; MAX_CORE_NUM] = [const { AtomicBool::new(false) }; MAX_CORE_NUM];
 static SYNC_KEPT: AtomicU64 = AtomicU64::new(0);
 static SYNC_LATE: AtomicU64 = AtomicU64::new(0);
+static SYNC_CONTROL: AtomicU64 = AtomicU64::new(0);
+static SYNC_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+// ── rule 1, learned: is keeping the wake worth it for this waker? ──────────
+//
+// Keeping a wake saves the halted CPU an interrupt and a nap, and runs the
+// woken task where its data is warm; it costs the woken task the wait until
+// its waker blocks. What the learning compares, per waker, is that wait
+// against what the interrupt would have cost it: the measured cost of
+// waking a halted CPU on this machine (`runtime::halt_wake_cost_ns`).
+//
+// Self-check: one candidate in `SYNC_CONTROL_EVERY` is woken the fixed way
+// (control group), so a waker is never locked into what it learned; and a
+// waker whose kept wakes wait longer than `keep_limit_ns` has its habit
+// dropped (score back to 0, relearned from scratch).
+
+/// One keep candidate in this many is a control: woken the fixed way.
+pub const SYNC_CONTROL_EVERY: u32 = 16;
+/// What a kept wake may cost over the interrupt, for the nap it saves.
+pub const SYNC_KEEP_SLACK_NS: u64 = 2_000;
+/// The interrupt's cost before this machine has measured it.
+pub const SYNC_DEFAULT_WAKE_COST_NS: u64 = 5_000;
+
+/// Learned wait of this waker's kept wakes (EWMA, ns; 0 = none yet).
+static KEPT_DELAY: [[AtomicU32; SYNC_SLOTS]; MAX_CORE_NUM] =
+    [const { [const { AtomicU32::new(0) }; SYNC_SLOTS] }; MAX_CORE_NUM];
+/// The waker whose wake this CPU keeps now, plus one, and when it kept it.
+static KEPT_TASK: [AtomicU64; MAX_CORE_NUM] = [const { AtomicU64::new(0) }; MAX_CORE_NUM];
+static KEPT_AT: [AtomicU64; MAX_CORE_NUM] = [const { AtomicU64::new(0) }; MAX_CORE_NUM];
+static CONTROL_TICK: [AtomicU32; MAX_CORE_NUM] = [const { AtomicU32::new(0) }; MAX_CORE_NUM];
+
+/// What a kept wake may make its task wait, given what an interrupt to a
+/// halted CPU costs here (`wake_cost_ns`, 0 = not measured yet).
+pub fn keep_limit_ns(wake_cost_ns: u64) -> u64 {
+    let cost = if wake_cost_ns == 0 {
+        SYNC_DEFAULT_WAKE_COST_NS
+    } else {
+        wake_cost_ns
+    };
+    2 * cost + SYNC_KEEP_SLACK_NS
+}
+
+/// The next learned wait: a quarter of the way to the new sample.
+pub fn kept_delay_next(avg: u32, sample_ns: u64) -> u32 {
+    let sample = sample_ns.min(u32::MAX as u64) as u32;
+    if avg == 0 {
+        sample.max(1)
+    } else {
+        ((avg as u64 * 3 + sample as u64 + 2) / 4).max(1) as u32
+    }
+}
+
+/// The kept wake of this CPU ended: `taken` on this CPU right after its
+/// waker blocked, or sent late as an interrupt. Teaches the waker's slot.
+pub(crate) fn note_kept_outcome(taken: bool) {
+    let cpu = crate::arch::cpu_id() as usize;
+    if cpu >= MAX_CORE_NUM {
+        return;
+    }
+    let task = KEPT_TASK[cpu].swap(0, Ordering::Relaxed);
+    if task == 0 {
+        return;
+    }
+    let task = task - 1;
+    let at = KEPT_AT[cpu].load(Ordering::Relaxed);
+    let Some(now) = crate::runtime::now_ns_pub() else {
+        return;
+    };
+    let mut waited = now.saturating_sub(at);
+    if !taken {
+        waited += wake_cost_or_default();
+    }
+    let slot = &KEPT_DELAY[cpu][(task as usize) % SYNC_SLOTS];
+    slot.store(
+        kept_delay_next(slot.load(Ordering::Relaxed), waited),
+        Ordering::Relaxed,
+    );
+}
+
+fn wake_cost_or_default() -> u64 {
+    match crate::runtime::halt_wake_cost_ns() {
+        0 => SYNC_DEFAULT_WAKE_COST_NS,
+        c => c,
+    }
+}
 
 /// The next score after one wake. Slow to trust, quick to doubt: a wake
 /// that blocked in time moves the score an eighth of the way to 255; one
@@ -390,6 +475,26 @@ pub(crate) fn keep_cross_wake(cpu: usize, owner: usize, owner_halted: bool) -> b
         || sync_score(cpu, cur - 1) < SYNC_SCORE_KEEP
     {
         return false;
+    }
+    let task = cur - 1;
+    // Control group: this one goes the fixed way.
+    if CONTROL_TICK[cpu].fetch_add(1, Ordering::Relaxed) % SYNC_CONTROL_EVERY == 0 {
+        SYNC_CONTROL.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    // Self-check: kept wakes that cost this waker's partner more than the
+    // interrupt would have drop the habit; it is learned again from zero.
+    let delay = &KEPT_DELAY[cpu][(task as usize) % SYNC_SLOTS];
+    let learned = delay.load(Ordering::Relaxed);
+    if learned != 0 && learned as u64 > keep_limit_ns(crate::runtime::halt_wake_cost_ns()) {
+        sync_slot(cpu, task).store(task << 8, Ordering::Relaxed);
+        delay.store(0, Ordering::Relaxed);
+        SYNC_DROPPED.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    if let Some(now) = crate::runtime::now_ns_pub() {
+        KEPT_AT[cpu].store(now, Ordering::Relaxed);
+        KEPT_TASK[cpu].store(task + 1, Ordering::Relaxed);
     }
     DEFERRED[cpu].store(owner + 1, Ordering::Relaxed);
     SYNC_KEPT.fetch_add(1, Ordering::Relaxed);
@@ -485,25 +590,61 @@ pub(crate) fn poll_parked() {
 
 /// A kept wake that had to be sent after all.
 pub(crate) fn note_kept_late() {
+    note_kept_outcome(false);
     SYNC_LATE.fetch_add(1, Ordering::Relaxed);
 }
 
 /// `(weak turns that found nothing, weak turns put off for a halt, steal
-/// passes let go by, wakes kept on the waker's CPU, kept wakes sent late)`
-/// for `/proc/perf/kernel`.
-pub fn eclipse_rule_stats() -> (u64, u64, u64, u64, u64) {
+/// passes let go by, wakes kept on the waker's CPU, kept wakes sent late,
+/// keep candidates woken the fixed way as a control, learned habits dropped
+/// by the self-check)` for `/proc/perf/kernel`.
+pub fn eclipse_rule_stats() -> (u64, u64, u64, u64, u64, u64, u64) {
     (
         WEAK_EMPTY_TOTAL.load(Ordering::Relaxed),
         WEAK_DEFERRED.load(Ordering::Relaxed),
         STEAL_SKIPPED.load(Ordering::Relaxed),
         SYNC_KEPT.load(Ordering::Relaxed),
         SYNC_LATE.load(Ordering::Relaxed),
+        SYNC_CONTROL.load(Ordering::Relaxed),
+        SYNC_DROPPED.load(Ordering::Relaxed),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keep_limit_follows_the_measured_wake_cost() {
+        assert_eq!(
+            keep_limit_ns(0),
+            2 * SYNC_DEFAULT_WAKE_COST_NS + SYNC_KEEP_SLACK_NS
+        );
+        assert_eq!(keep_limit_ns(4_000), 10_000);
+        assert!(keep_limit_ns(50_000) > keep_limit_ns(4_000));
+    }
+
+    #[test]
+    fn kept_delay_learns_a_quarter_at_a_time_and_never_reads_as_none() {
+        assert_eq!(kept_delay_next(0, 0), 1);
+        assert_eq!(kept_delay_next(0, 8_000), 8_000);
+        assert_eq!(kept_delay_next(8_000, 0), 6_000);
+        assert_eq!(kept_delay_next(8_000, 40_000), 16_000);
+        assert_eq!(kept_delay_next(u32::MAX, u64::MAX), u32::MAX);
+        // A waker whose kept wakes always wait the whole window ends above
+        // the limit, and the self-check drops its habit.
+        let mut avg = 0;
+        for _ in 0..8 {
+            avg = kept_delay_next(avg, SYNC_WINDOW_NS);
+        }
+        assert!(avg as u64 > keep_limit_ns(4_000));
+        // One that is taken within a few microseconds stays under it.
+        let mut avg = 0;
+        for _ in 0..8 {
+            avg = kept_delay_next(avg, 3_000);
+        }
+        assert!((avg as u64) < keep_limit_ns(4_000));
+    }
 
     #[test]
     fn the_first_empty_turns_are_free_then_the_halt_doubles_to_a_cap() {

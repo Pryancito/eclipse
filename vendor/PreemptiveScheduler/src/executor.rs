@@ -2829,7 +2829,9 @@ impl Executor {
                 sync_took = task_info.is_some();
             }
             if let Some(owner) = kept_wake.take() {
-                if !sync_took {
+                if sync_took {
+                    crate::eclipse_rules::note_kept_outcome(true);
+                } else {
                     crate::eclipse_rules::note_kept_late();
                     crate::runtime::maybe_send_resched_ipi(owner as u8);
                 }

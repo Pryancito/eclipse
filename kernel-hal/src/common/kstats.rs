@@ -273,8 +273,12 @@ pub fn sched_stats() -> (u64, u64, u64) {
 }
 
 /// `SCHED=eclipse`: `((wake, spread, weak, steal) on, (empty weak turns, weak
-/// turns put off, steal passes skipped, wakes kept, kept wakes sent late))`.
-pub type EclipseRuleStats = ((bool, bool, bool, bool), (u64, u64, u64, u64, u64));
+/// turns put off, steal passes skipped, wakes kept, kept wakes sent late,
+/// control wakes, learned habits dropped))`.
+pub type EclipseRuleStats = (
+    (bool, bool, bool, bool),
+    (u64, u64, u64, u64, u64, u64, u64),
+);
 
 /// `SCHED=eclipse`: which rules are on `(wake, spread, weak, steal)`, and
 /// `(weak turns that found nothing, weak turns put off for a halt, steal
@@ -286,7 +290,7 @@ pub fn eclipse_rule_stats() -> EclipseRuleStats {
 
 #[cfg(not(target_os = "none"))]
 pub fn eclipse_rule_stats() -> EclipseRuleStats {
-    ((false, false, false, false), (0, 0, 0, 0, 0))
+    ((false, false, false, false), (0, 0, 0, 0, 0, 0, 0))
 }
 
 /// Task polls that found interrupts masked on the way in and had them opened
