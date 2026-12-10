@@ -970,18 +970,21 @@ pub fn kernel_report() -> String {
         kernel_hal::kstats::masked_polls_opened()
     );
     {
-        let ((wake, spread, weak, steal), (empty, deferred, skipped, kept, late)) =
+        let ((wake, spread, weak, steal), (empty, deferred, skipped, kept, late, control, dropped)) =
             kernel_hal::kstats::eclipse_rule_stats();
         let on = |b: bool| if b { "on" } else { "off" };
         if wake || spread || weak || steal {
             let _ = writeln!(
                 out,
-                "sched eclipse: wake-on-waker {} ({} kept, {} sent late), spread by core {}, \
+                "sched eclipse: wake-on-waker {} ({} kept, {} sent late, {} control, \
+                 {} habits dropped by the self-check), spread by core {}, \
                  weak-turn halts {} \
                  ({} empty turns, {} put off for a halt), steal budget {} ({} scans let go by)",
                 on(wake),
                 kept,
                 late,
+                control,
+                dropped,
                 on(spread),
                 on(weak),
                 empty,

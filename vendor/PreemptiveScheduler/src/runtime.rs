@@ -1662,6 +1662,13 @@ fn refit_halt_wake_cost() {
 }
 
 /// The window a CPU that goes idle now polls for.
+/// What waking a halted CPU costs on this machine, as last fitted from the
+/// wake-latency probe (ns; 0 = not measured yet).
+#[inline]
+pub(crate) fn halt_wake_cost_ns() -> u64 {
+    HALT_WAKE_COST_NS.load(Ordering::Relaxed)
+}
+
 fn poll_window_now() -> u64 {
     let cap = HALT_POLL_NS.load(Ordering::Relaxed);
     if cap == 0 || !HALT_POLL_FIT.load(Ordering::Relaxed) {
