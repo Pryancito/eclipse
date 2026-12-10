@@ -13,6 +13,7 @@ pub mod amdvi;
 pub mod boot_logo;
 pub mod boot_marks;
 pub mod cache_maint;
+pub mod cache_stat;
 pub mod cmdline;
 pub mod console;
 pub mod context;

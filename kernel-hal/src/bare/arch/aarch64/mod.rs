@@ -3,6 +3,7 @@ pub mod cpu;
 pub mod drivers;
 pub mod interrupt;
 pub mod mem;
+pub(crate) mod pmu;
 pub mod smmuv3;
 pub mod smp;
 pub mod timer;

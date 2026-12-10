@@ -1,4 +1,5 @@
 mod drivers;
+pub(crate) mod pmu;
 mod trap;
 
 pub mod config;
