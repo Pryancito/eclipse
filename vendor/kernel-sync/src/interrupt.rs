@@ -686,10 +686,7 @@ pub fn take_lock_depth() -> (i32, bool) {
     if id >= MAX_CORE_NUM {
         return (0, false);
     }
-    let cpu = CPUS[id].get();
-    let held = (cpu.noff, cpu.interrupt_enable);
-    cpu.noff = 0;
-    held
+    CPUS[id].get().take()
 }
 
 /// Give back what [`take_lock_depth`] took, on the CPU the frame is taken
@@ -698,19 +695,14 @@ pub fn take_lock_depth() -> (i32, bool) {
 /// of its last, unless the CPU already held a lock of its own.
 #[inline]
 pub fn give_lock_depth(held: (i32, bool)) {
-    let (noff, interrupt_enable) = held;
-    if noff <= 0 {
+    if held.0 <= 0 {
         return;
     }
     let id = cpu_id() as usize;
     if id >= MAX_CORE_NUM {
         return;
     }
-    let cpu = CPUS[id].get();
-    if cpu.noff == 0 {
-        cpu.interrupt_enable = interrupt_enable;
-    }
-    cpu.noff += noff;
+    CPUS[id].get().give(held);
 }
 
 /// Give back what [`take_spin_lock_depth`] took, on the CPU the frame is
