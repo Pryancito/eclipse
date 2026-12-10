@@ -26,6 +26,22 @@ pub mod ioctl;
 mod kbd_layout;
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
 pub mod kvm;
+/// `/dev/kvm` on aarch64 (EL2) and riscv64 (H extension).
+#[cfg(all(
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+))]
+#[path = "kvm_ar/mod.rs"]
+pub mod kvm;
+#[cfg(all(
+    target_os = "none",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )
+))]
+pub(crate) mod kvm_common;
 mod late_root;
 mod memfd;
 mod mount_ops;
@@ -1389,7 +1405,14 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
     devfs_mknod(&devfs_root, "full", Arc::new(FullINode::new()));
     // `/dev/kvm` only where guests can run, as on Linux without kvm-intel /
     // kvm-amd loaded.
-    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    #[cfg(all(
+        target_os = "none",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
     if kvm::KvmDev::available() {
         devfs_mknod(&devfs_root, "kvm", Arc::new(kvm::KvmDev::new()));
     }
