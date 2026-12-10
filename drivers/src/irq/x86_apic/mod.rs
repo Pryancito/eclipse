@@ -446,24 +446,6 @@ impl IrqScheme for Apic {
         }
     }
 
-    /// A message-signalled vector only: the bus rewrites where the
-    /// function's message goes (or the IOMMU's entry for it). An I/O APIC
-    /// line stays on the boot CPU.
-    fn set_affinity(&self, gsi: usize, cpu: usize) -> DeviceResult {
-        if self.ioapic_list.find(gsi as u32).is_some()
-            || !(X86_INT_BASE..X86_INT_LOCAL_APIC_BASE).contains(&gsi)
-        {
-            return Err(DeviceError::NotSupported);
-        }
-        let dest = <u8 as core::convert::TryFrom<usize>>::try_from(cpu)
-            .map_err(|_| DeviceError::InvalidParam)?;
-        if crate::bus::pci::msi_retarget(gsi as u32 - X86_INT_BASE as u32, dest) {
-            Ok(())
-        } else {
-            Err(DeviceError::NotSupported)
-        }
-    }
-
     fn apic_timer_enable(&self) {
         if LocalApic::is_initialized() {
             // SAFETY: this will called only once for every core

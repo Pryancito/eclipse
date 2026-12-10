@@ -182,9 +182,6 @@ pub struct Armado {
     /// donde la capacidad decía: con el `BIR` o el offset mal, lo escrito cae
     /// en otro sitio de la BAR y esto no devuelve lo que se puso.
     pub entrada: [u32; 4],
-    /// Where the table is mapped, for moving the message later
-    /// (`bus::pci::msi_retarget`).
-    pub tabla: usize,
 }
 
 /// Arma el vector 0 de MSI-X en `loc`, si se puede.
@@ -263,11 +260,7 @@ pub unsafe fn arm_first_vector_sin_escotilla<T: PortOps, B: BarInfo>(
     );
     if unsafe { super::arm(ops, am, loc, &cap, &tabla, 0, message.0, message.1) } {
         let entrada = tabla.read_back(0).ok_or(NoHubo::SinVector)?;
-        Ok(Armado {
-            cap,
-            entrada,
-            tabla: va + cap.table_offset as usize,
-        })
+        Ok(Armado { cap, entrada })
     } else {
         Err(NoHubo::SinVector)
     }
