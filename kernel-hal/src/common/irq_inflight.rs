@@ -174,3 +174,108 @@ pub fn check_before_halt() {
 /// No Local APIC to ask off bare x86_64.
 #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
 pub fn check_before_halt() {}
+
+#[cfg(test)]
+mod tests {
+    //! The ring the idle path reads when it finds a vector left in service.
+    //! On the host each test thread has a CPU slot of its own, so each test
+    //! has its own ring; only `MOVED` is shared, and is read as a delta.
+    use super::*;
+
+    /// This thread's ring, newest first: `(vector, from_user, dispatched,
+    /// done, rip)`.
+    fn ring() -> std::vec::Vec<(u64, bool, bool, bool, u64)> {
+        let c = cpu().unwrap();
+        let n = ENTERED[c].load(Relaxed) as usize;
+        (1..=RING.min(n))
+            .map(|back| {
+                let i = (n - back) % RING;
+                let v = TAKEN[c][i].load(Relaxed);
+                (
+                    v & 0xff,
+                    v >> 8 & 1 != 0,
+                    v & DISPATCHED != 0,
+                    v & DONE != 0,
+                    TAKEN_RIP[c][i].load(Relaxed),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_interrupt_is_recorded_then_marked_dispatched_and_returned() {
+        note_taken(0x3a, true, 0x4000);
+        assert_eq!(ring()[0], (0x3a, true, false, false, 0x4000));
+        note_dispatched(0x3a);
+        assert_eq!(ring()[0], (0x3a, true, true, false, 0x4000));
+        note_done(0x3a);
+        assert_eq!(ring()[0], (0x3a, true, true, true, 0x4000));
+        // Only the low byte is the vector.
+        note_taken(0x1f1, false, 0xffff_8000_0000_1000);
+        assert_eq!(ring()[0].0, 0xf1);
+        assert!(!ring()[0].1);
+    }
+
+    #[test]
+    fn a_nested_interrupt_marks_the_newest_entry_of_its_vector() {
+        // The timer interrupts a disk interrupt's handler, then a second
+        // disk interrupt comes in under the first one's dispatch.
+        note_taken(0x3a, false, 1);
+        note_taken(0xf1, false, 2);
+        note_taken(0x3a, false, 3);
+        note_dispatched(0x3a);
+        let r = ring();
+        assert_eq!(
+            (r[0].4, r[0].2),
+            (3, true),
+            "the newest 0x3a is the one dispatched"
+        );
+        assert_eq!((r[2].4, r[2].2), (1, false));
+        // The next dispatch of 0x3a finds the older one.
+        note_dispatched(0x3a);
+        assert!(ring()[2].2);
+        // The timer's own return is its own.
+        note_dispatched(0xf1);
+        note_done(0xf1);
+        let r = ring();
+        assert!(r[1].2 && r[1].3);
+        assert!(!r[0].3 && !r[2].3, "the disk dispatches have not returned");
+    }
+
+    #[test]
+    fn a_dispatch_of_a_vector_this_cpu_did_not_take_is_counted_as_moved() {
+        let moved = MOVED.load(Relaxed);
+        note_dispatched(0x77);
+        note_done(0x77);
+        assert_eq!(MOVED.load(Relaxed), moved + 2);
+        // Already dispatched once: a second dispatch of the same entry is a
+        // move too, never a second mark.
+        note_taken(0x78, false, 9);
+        note_dispatched(0x78);
+        let before = MOVED.load(Relaxed);
+        note_dispatched(0x78);
+        assert_eq!(MOVED.load(Relaxed), before + 1);
+    }
+
+    #[test]
+    fn the_ring_keeps_the_last_eight_and_an_old_entry_is_gone() {
+        note_taken(0x40, false, 100);
+        for i in 0..RING as u64 {
+            note_taken(0x50, false, 200 + i);
+        }
+        let r = ring();
+        assert_eq!(r.len(), RING);
+        assert!(r.iter().all(|e| e.0 == 0x50), "0x40 was written over");
+        assert_eq!(r[0].4, 200 + RING as u64 - 1);
+        let moved = MOVED.load(Relaxed);
+        note_dispatched(0x40);
+        assert_eq!(MOVED.load(Relaxed), moved + 1, "too old to be found");
+    }
+
+    #[test]
+    fn off_bare_x86_64_there_is_nothing_to_repair() {
+        let before = repairs();
+        check_before_halt();
+        assert_eq!(repairs(), before);
+    }
+}

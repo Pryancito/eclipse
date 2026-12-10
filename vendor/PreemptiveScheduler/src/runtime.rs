@@ -56,6 +56,45 @@ pub(crate) fn resched_test_lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The clock, the IPI sender and the measured halt-wake cost, swapped for a
+/// test and put back by it: the words `set_now_ns_hook` and
+/// `set_resched_ipi_sender` cannot store (0 = none installed). The caller
+/// holds [`resched_test_lock`].
+#[cfg(test)]
+pub(crate) fn swap_now_ns_hook_for_test(word: usize) -> usize {
+    NOW_NS_HOOK.swap(word, Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(crate) fn swap_resched_ipi_sender_for_test(word: usize) -> usize {
+    RESCHED_IPI_SENDER.swap(word, Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(crate) fn swap_halt_wake_cost_for_test(ns: u64) -> u64 {
+    HALT_WAKE_COST_NS.swap(ns, Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(crate) fn swap_sleeping_cpus_for_test(mask: u64) -> u64 {
+    SLEEPING_CPUS.swap(mask, Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(crate) fn swap_idle_callback_for_test(word: usize) -> usize {
+    IDLE_CALLBACK.swap(word, Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(crate) fn swap_idle_work_hook_for_test(word: usize) -> usize {
+    IDLE_WORK_HOOK.swap(word, Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(crate) fn swap_stealable_for_test(mask: u64) -> u64 {
+    STEALABLE.swap(mask, Ordering::SeqCst)
+}
+
 #[cfg(test)]
 pub(crate) fn set_executor_ready_mask_for_test(mask: u64) -> u64 {
     EXECUTOR_READY.swap(mask, Ordering::SeqCst)
@@ -4340,6 +4379,10 @@ mod runtime_birth_tests;
 /// modulo.
 #[cfg(test)]
 mod probe_tests;
+
+/// `Executor::run` itself, driven on the host; see the module docs.
+#[cfg(test)]
+mod run_loop_tests;
 
 /// Las mismas sondas con un runtime detras; ver las notas del modulo.
 #[cfg(test)]

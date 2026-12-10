@@ -202,6 +202,12 @@ pub(crate) fn wipe_stack_pool_for_test() {
 
 /// What `Executor::new` builds, and what its stack looks like when it is
 /// built, reused and retired; see the module docs.
+/// The idle-loop hang detector's streak, for the run-loop tests.
+#[cfg(test)]
+pub(crate) fn swap_idle_streak_for_test(v: u64) -> u64 {
+    IDLE_STREAK.swap(v, core::sync::atomic::Ordering::SeqCst)
+}
+
 #[cfg(test)]
 mod birth_tests;
 
