@@ -8,6 +8,8 @@ pub struct Fake {
     pub runs: u32,
     pub resumes: u32,
     pub pos: usize,
+    /// Its clock, when the test gives it one ([`Output::now_ns`]).
+    pub now: Option<u64>,
 }
 
 impl Fake {
@@ -19,6 +21,7 @@ impl Fake {
             runs: 0,
             resumes: 0,
             pos: 0,
+            now: None,
         }
     }
 }
@@ -46,6 +49,9 @@ impl Output for Fake {
     }
     fn position(&self) -> usize {
         self.pos
+    }
+    fn now_ns(&self) -> Option<u64> {
+        self.now
     }
 }
 
@@ -115,4 +121,107 @@ fn another_rate_drops_what_was_queued() {
     s.set_rate(44100);
     assert_eq!(s.queued(), 0);
     assert!(s.out.mem.iter().all(|b| *b == 0));
+}
+
+/// 48 kHz stereo 16-bit: bytes the controller plays in `ms`.
+fn bytes_in_ms(ms: u64) -> usize {
+    (48 * 4 * ms) as usize
+}
+
+/// A stream at 48 kHz with a clock, started at `t0` with `queued` bytes of
+/// samples (1, 1, ...) written.
+fn clocked(queued: usize) -> Stream<Fake> {
+    let mut s = Stream::new(Fake::new());
+    s.set_rate(48000);
+    s.out.now = Some(1_000_000_000);
+    let data: Vec<u8> = (0..queued / 2).flat_map(|_| 1i16.to_le_bytes()).collect();
+    assert_eq!(s.write(&data), queued);
+    s.start().unwrap();
+    s.follow();
+    s
+}
+
+#[test]
+fn a_position_read_behind_the_last_is_not_taken_for_a_lap() {
+    let q = bytes_in_ms(300);
+    let mut s = clocked(q);
+    s.out.now = Some(1_010_000_000);
+    s.out.pos = bytes_in_ms(10);
+    assert_eq!(s.follow(), bytes_in_ms(10));
+    let queued = s.queued();
+    // 1 ms later the controller reads 4 bytes behind where it was: as it
+    // stood that was a lap less 4 bytes played, the queue zeroed.
+    s.out.now = Some(1_011_000_000);
+    s.out.pos = bytes_in_ms(10) - 4;
+    assert_eq!(s.follow(), 0, "a read behind is not believed");
+    assert_eq!(s.queued(), queued, "nothing taken as played");
+    assert_eq!(s.doubted, 1);
+    let at = (LEAD + bytes_in_ms(100)) % RING_LEN;
+    assert!(
+        s.out.mem[at..at + 4].iter().any(|b| *b != 0),
+        "the queue is still there"
+    );
+    // The next good read counts from the last position believed.
+    s.out.now = Some(1_020_000_000);
+    s.out.pos = bytes_in_ms(20);
+    assert_eq!(s.follow(), bytes_in_ms(10));
+}
+
+#[test]
+fn a_follow_that_came_a_lap_late_counts_the_lap() {
+    let mut s = clocked(bytes_in_ms(300));
+    // 700 ms later (a lap is 682.7 ms at 48 kHz): the position says only
+    // the 17.3 ms past the lap.
+    let played = bytes_in_ms(700);
+    s.out.now = Some(1_700_000_000);
+    s.out.pos = played % RING_LEN;
+    assert_eq!(s.follow(), played);
+    assert_eq!(s.laps, 1);
+    assert_eq!(s.ring.played, played as u64);
+    assert_eq!(s.queued(), 0, "all of it played, none of it plays again");
+    assert!(s.out.mem.iter().all(|b| *b == 0), "the ring is silence");
+}
+
+#[test]
+fn ordinary_positions_go_as_they_are_read() {
+    let mut s = clocked(bytes_in_ms(600));
+    let mut t = 1_000_000_000u64;
+    let mut pos = 0usize;
+    // Follows from 1 to 120 ms apart, a little ahead of or behind the
+    // clock (DMA-sized steps), across the end of the ring.
+    for (i, gap_ms) in [1u64, 5, 20, 100, 120, 7, 64, 3, 90, 110]
+        .iter()
+        .enumerate()
+    {
+        t += gap_ms * 1_000_000;
+        let step = bytes_in_ms(*gap_ms) + if i % 2 == 0 { 1024 } else { 0 };
+        pos += step / 4 * 4;
+        s.out.now = Some(t);
+        s.out.pos = pos % RING_LEN;
+        assert_eq!(s.follow(), step / 4 * 4, "follow {i}");
+    }
+    assert_eq!((s.doubted, s.laps), (0, 0));
+}
+
+#[test]
+fn without_a_clock_every_position_is_taken_as_read() {
+    let mut s = Stream::new(Fake::new());
+    s.write(&[1; 4096]);
+    s.start().unwrap();
+    s.out.pos = 100;
+    s.follow();
+    s.out.pos = 96;
+    assert_eq!(s.follow(), RING_LEN - 4);
+}
+
+#[test]
+fn a_restart_does_not_count_the_time_it_was_stopped() {
+    let mut s = clocked(bytes_in_ms(100));
+    s.pause();
+    // Ten seconds paused: no 14 laps when it goes on.
+    s.out.now = Some(11_000_000_000);
+    s.start().unwrap();
+    s.out.pos = bytes_in_ms(1);
+    assert_eq!(s.follow(), bytes_in_ms(1));
+    assert_eq!(s.laps, 0);
 }

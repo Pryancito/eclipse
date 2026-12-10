@@ -584,3 +584,48 @@ fn an_analog_path_gets_no_infoframe() {
         .iter()
         .any(|(_, v, _)| (VERB_SET_DIP_INDEX..=VERB_SET_HDMI_CHAN_SLOT).contains(v)));
 }
+
+#[test]
+fn the_clock_bounds_what_a_position_says_was_played() {
+    let ms = |n: u64| n * 1_000_000;
+    let b = |n: u64| (48 * 4 * n) as usize;
+    // As read, when the clock allows it (a DMA step of slack either way).
+    assert_eq!(sane_advance(b(10), ms(10), 48000), Some(b(10) as u64));
+    assert_eq!(
+        sane_advance(b(10) + 2048, ms(10), 48000),
+        Some((b(10) + 2048) as u64)
+    );
+    assert_eq!(sane_advance(0, ms(10), 48000), Some(0));
+    // A read just behind the last: almost a lap by the ring, 1 ms by the
+    // clock. Not believed.
+    assert_eq!(sane_advance(RING_LEN - 4, ms(1), 48000), None);
+    // Laps the position cannot see: the nearest count to the clock's.
+    let lap = RING_LEN as u64;
+    assert_eq!(
+        sane_advance(b(17), ms(700), 48000),
+        Some(lap + b(17) as u64)
+    );
+    assert_eq!(
+        sane_advance(b(17), ms(2066), 48000),
+        Some(3 * lap + b(17) as u64)
+    );
+    // 192 kHz: a lap is 170 ms, and a follow 100 ms apart is still one read.
+    let b192 = |n: u64| (192 * 4 * n) as usize;
+    assert_eq!(
+        sane_advance(b192(100), ms(100), 192000),
+        Some(b192(100) as u64)
+    );
+    // No time at all, or an absurd one: no overflow.
+    assert_eq!(sane_advance(0, 0, 48000), Some(0));
+    assert!(sane_advance(5, u64::MAX, 192000).is_some());
+}
+
+#[test]
+fn a_lap_played_zeroes_the_whole_ring_once() {
+    let mut ring = vec![7u8; RING_LEN];
+    let mut r = Ring::default();
+    r.played_by(&mut ring, 3 * RING_LEN as u64 + 8);
+    assert_eq!(r.played, 3 * RING_LEN as u64 + 8);
+    assert!(ring.iter().all(|b| *b == 0));
+    assert_eq!(r.ahead(8), 0);
+}

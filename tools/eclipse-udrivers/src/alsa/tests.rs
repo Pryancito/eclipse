@@ -791,3 +791,27 @@ fn a_stream_that_stops_when_starved_is_followed_to_its_underrun() {
     assert_eq!(c.pcm.next_event_ns(&c.s), 16_666_666 + lean::SLACK_NS);
     assert!(room_at <= 100_000_000);
 }
+
+/// The follower's tick writes the page before it tells the program there
+/// is room: the program's read-only `SYNC_PTR` is answered from the page,
+/// and a page a tick old said there was none.
+#[test]
+fn a_tick_publishes_the_room_it_tells_of() {
+    let mut c = Card::new();
+    let (words, page) = lean_page();
+    c.pcm.page = Some(page);
+    pulse_like(&mut c);
+    while c.pcm.writable(&c.s) > 0 {
+        c.writei(c.pcm.writable(&c.s), 1, false).unwrap();
+    }
+    assert_eq!(c.pcm.readiness(&mut c.s), 0, "full: nothing to tell");
+    let w = |i: usize| words[i].load(Ordering::Relaxed);
+    let before = w(lean::W_SEQ);
+    // The controller plays 3000 frames: room for a period and more.
+    c.s.out.pos = LEAD + 3000 * 4;
+    c.pcm.tick(&mut c.s, None);
+    assert_eq!(c.pcm.readiness(&mut c.s), POLLOUT);
+    assert!(w(lean::W_SEQ) > before, "the tick wrote the page");
+    assert_eq!(w(lean::W_HW_PTR), 3000, "with where the controller is now");
+    assert_eq!(w(lean::W_HW_PTR), c.pcm.hw_ptr(&c.s));
+}

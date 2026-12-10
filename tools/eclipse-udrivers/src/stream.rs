@@ -6,7 +6,7 @@
 //! `EBUSY`. The card's volume ([`Gain`]) is applied to what is queued, as
 //! the kernel's HDA driver applies it.
 
-use crate::hda::{Ring, FRAME, GUARD, LEAD, RING_LEN};
+use crate::hda::{sane_advance, Ring, FRAME, GUARD, LEAD, RING_LEN};
 
 pub const EIO: i32 = 5;
 
@@ -23,6 +23,11 @@ pub trait Output {
     fn resume(&mut self);
     /// Where in the ring the stream is.
     fn position(&self) -> usize;
+    /// The clock the position is checked against ([`sane_advance`]), in
+    /// ns; `None`: none, every position is taken as it is read.
+    fn now_ns(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// The open that plays: which node's, and its name there.
@@ -84,6 +89,14 @@ pub struct Stream<O> {
     paused: bool,
     /// Since when nothing has been left to play.
     idle_since: Option<u64>,
+    /// When the controller's position was last taken ([`Stream::follow`]),
+    /// by [`Output::now_ns`]; `None` until it is, after every start.
+    followed_at: Option<u64>,
+    /// Positions not believed ([`sane_advance`]): read behind the last.
+    pub doubted: u64,
+    /// Laps of the ring the clock said were played and the position
+    /// could not.
+    pub laps: u64,
 }
 
 impl<O: Output> Stream<O> {
@@ -96,6 +109,9 @@ impl<O: Output> Stream<O> {
             gain: Gain::default(),
             paused: false,
             idle_since: None,
+            followed_at: None,
+            doubted: 0,
+            laps: 0,
         }
     }
 
@@ -116,6 +132,7 @@ impl<O: Output> Stream<O> {
         self.out.ring().fill(0);
         self.ring = Ring::default();
         self.idle_since = None;
+        self.followed_at = None;
     }
 
     /// Play at `rate`: the controller plays one rate, and what was queued
@@ -161,6 +178,9 @@ impl<O: Output> Stream<O> {
     /// Play what is queued: from the top of the ring when stopped, on from
     /// where it was when paused.
     pub fn start(&mut self) -> Result<(), i32> {
+        if !self.out.running() {
+            self.followed_at = None;
+        }
         if self.paused {
             self.out.resume();
             self.paused = false;
@@ -175,6 +195,7 @@ impl<O: Output> Stream<O> {
         if self.out.running() {
             self.out.stop();
             self.paused = true;
+            self.followed_at = None;
         }
     }
 
@@ -185,10 +206,30 @@ impl<O: Output> Stream<O> {
             return 0;
         }
         let pos = self.out.position();
+        let now = self.out.now_ns();
+        let seen = self.ring.ahead(pos);
+        let n = match (now, self.followed_at) {
+            (Some(now), Some(then)) => {
+                match sane_advance(seen, now.saturating_sub(then), self.rate) {
+                    Some(n) => n,
+                    None => {
+                        // Not believed: nothing played, and the clock goes
+                        // on counting from the last position believed.
+                        self.doubted += 1;
+                        return 0;
+                    }
+                }
+            }
+            _ => seen as u64,
+        };
+        if n > seen as u64 {
+            self.laps += (n - seen as u64) / RING_LEN as u64;
+        }
+        self.followed_at = now;
         let mut ring = std::mem::take(&mut self.ring);
-        let n = ring.played_to(self.out.ring(), pos);
+        ring.played_by(self.out.ring(), n);
         self.ring = ring;
-        n
+        n.min(usize::MAX as u64) as usize
     }
 
     /// A stream with nothing to play that has run so for `idle_ns` is
@@ -280,6 +321,9 @@ impl Output for crate::hda::Controller {
     }
     fn position(&self) -> usize {
         self.lpib()
+    }
+    fn now_ns(&self) -> Option<u64> {
+        Some(crate::now_ns())
     }
 }
 

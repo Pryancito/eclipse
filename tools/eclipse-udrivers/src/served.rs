@@ -50,6 +50,9 @@ pub const OP_IOCTL_IOV: u32 = 6;
 /// table, and where the window starts in that VMO ([`Device::mmap`]).
 pub const OP_MMAP: u32 = 7;
 pub const OP_READY: u32 = 16;
+/// How long a message waits for room in a full FIFO before the kernel is
+/// taken to be gone ([`Node::write_patiently`]).
+const PATIENCE_NS: u64 = 1_000_000_000;
 
 /// A reply's op is its low half; the high half is how long this process
 /// spent on it, in µs, which the kernel's `/proc/gpulink` shows.
@@ -509,8 +512,33 @@ impl Node {
             held.push(m);
             return;
         }
-        // A FIFO the kernel does not read is a kernel that is not there.
-        let _ = self.fifo.write(&[m]);
+        self.write_patiently(&[m]);
+    }
+
+    /// Write all of `msgs`, waiting while the FIFO is full: a READY or a
+    /// reply thrown away is never sent again (the open's readiness was
+    /// noted as said, the caller waits for its answer), and a full FIFO is
+    /// a kernel that is only late, under load. One that stays full for
+    /// [`PATIENCE_NS`] is a kernel that is not there: given up on.
+    fn write_patiently(&self, msgs: &[Msg]) {
+        let mut done = 0;
+        let mut since = None;
+        while done < msgs.len() {
+            match self.fifo.write(&msgs[done..]) {
+                Ok(n) if n > 0 => {
+                    done += n;
+                    since = None;
+                }
+                Ok(_) | Err(Status::SHOULD_WAIT) => {
+                    let now = crate::now_ns();
+                    if now.saturating_sub(*since.get_or_insert(now)) > PATIENCE_NS {
+                        return;
+                    }
+                    std::thread::yield_now();
+                }
+                Err(_) => return,
+            }
+        }
     }
 
     // The window is the kernel's memory as much as this process's: a slot
@@ -674,7 +702,7 @@ impl Node {
             // What does not fit the next call goes first, in order.
             let extra = out.len().saturating_sub(buf.len());
             if extra > 0 {
-                let _ = self.fifo.write(&out[..extra]);
+                self.write_patiently(&out[..extra]);
             }
             replies = out.len() - extra;
             buf[..replies].copy_from_slice(&out[extra..]);

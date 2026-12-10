@@ -51,6 +51,10 @@ hal_fn_impl! {
             executor::need_resched_pending()
         }
 
+        fn turn_owed_here() -> bool {
+            executor::turn_owed_here()
+        }
+
         fn runnable_task_count() -> usize {
             executor::runnable_task_count()
         }

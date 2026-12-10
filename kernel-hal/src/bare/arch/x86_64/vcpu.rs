@@ -563,13 +563,15 @@ impl Vcpu {
                 // reschedule IPI taken while the vCPU was in the host, in
                 // `step` or a stage-2 fault, is otherwise forgotten, and the
                 // woken thread waits for the next tick that happens to land
-                // in the guest). `abort`, not `exit`: the flush `enter` asked
-                // for has not been done.
+                // in the guest), or a thread parked on this CPU was given
+                // its answer and waits for its turn (`turn_owed_here`).
+                // `abort`, not `exit`: the flush `enter` asked for has not
+                // been done.
                 let kicked = self
                     .kick
                     .as_ref()
                     .is_some_and(|k| k.load(core::sync::atomic::Ordering::SeqCst));
-                if kicked || crate::thread::need_resched_pending() {
+                if kicked || crate::thread::turn_owed_here() {
                     tlb.abort(cpu);
                     return Raw::Done(Exit::Interrupt);
                 }

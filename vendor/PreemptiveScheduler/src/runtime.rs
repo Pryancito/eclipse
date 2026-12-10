@@ -1070,6 +1070,16 @@ pub(crate) fn weak_kick_pending() -> bool {
     cpu < MAX_CORE_NUM && WEAK_KICK[cpu].0.load(Ordering::Relaxed) != 0
 }
 
+/// Whether this CPU owes the run queue a look before it goes on with what
+/// it runs: a woken task's reschedule request ([`need_resched_pending`]) or
+/// a weak turn that was asked for ([`kick_weak_turn`]). For a vCPU about to
+/// enter its guest, where nothing but the next host interrupt brings the CPU
+/// back: with the kick ignored, a parked thread whose answer had come waited
+/// a tick for each woken vCPU let go ahead of it (`WEAK_KICK_PATIENCE`).
+pub fn turn_owed_here() -> bool {
+    need_resched_pending() || weak_kick_pending()
+}
+
 /// [`weak_kick_pending`] for the look a CPU takes after it has published
 /// that it sleeps: SeqCst, the other half of [`kick_weak_turn`]'s pairing.
 #[inline]
@@ -1110,6 +1120,31 @@ pub(crate) const WEAK_TURN_MAX_BACKOFF: u32 = 6;
 /// back with the same number of frames still parked.
 pub(crate) fn weak_turn_interval(barren_turns: u32, every: u64) -> u64 {
     every << barren_turns.min(WEAK_TURN_MAX_BACKOFF)
+}
+
+/// The longest a parked weak executor waits for a turn by the clock,
+/// whatever the poll cadence says.
+///
+/// The cadence counts polls, and a poll is as long as the task makes it:
+/// beside a vCPU in its guest a poll lasts until the next host interrupt,
+/// up to a 4 ms tick, so 8 polls were 32 ms and the backed-off 512 two
+/// seconds -- a PulseAudio thread parked on its address space's lock (a
+/// `munmap` of malloc's) lost that much, and the music played in slow
+/// motion while QEMU ran. Two milliseconds bounds the cost of a stuck frame
+/// at one stack switch per 2 ms and the wait of a frame that can go at
+/// about one host tick.
+pub(crate) const WEAK_TURN_MAX_WAIT_NS: u64 = 2_000_000;
+
+/// Whether the parked weak executors have waited [`WEAK_TURN_MAX_WAIT_NS`]
+/// since their last turn: `since` is when that was (`None` when the clock
+/// is not known, and then only the cadence counts).
+pub(crate) fn weak_turn_overdue(waiting: u64, since: Option<u64>, now: Option<u64>) -> bool {
+    match (since, now) {
+        (Some(since), Some(now)) => {
+            waiting != 0 && now.saturating_sub(since) >= WEAK_TURN_MAX_WAIT_NS
+        }
+        _ => false,
+    }
 }
 
 /// Whether the strong executor should hand the CPU to a parked weak executor
@@ -4915,9 +4950,47 @@ mod weak_turn_tests {
     //! executor gets the CPU while the run queue still has work.
 
     use super::{
-        kick_weak_turn, take_weak_kick, weak_turn_due, weak_turn_interval, weak_turn_wanted,
-        WEAK_TURN_EVERY, WEAK_TURN_MAX_BACKOFF,
+        kick_weak_turn, take_weak_kick, weak_turn_due, weak_turn_interval, weak_turn_overdue,
+        weak_turn_wanted, WEAK_TURN_EVERY, WEAK_TURN_MAX_BACKOFF, WEAK_TURN_MAX_WAIT_NS,
     };
+
+    /// The clock bounds the wait however long the polls are: beside a vCPU
+    /// in its guest a poll is a host tick, and the cadence's 8 polls (512
+    /// backed off) were 32 ms (two seconds).
+    #[test]
+    fn a_parked_frame_gets_its_turn_by_the_clock_too() {
+        let t0 = 1_000_000_000u64;
+        assert!(!weak_turn_overdue(1, Some(t0), Some(t0)));
+        assert!(!weak_turn_overdue(
+            1,
+            Some(t0),
+            Some(t0 + WEAK_TURN_MAX_WAIT_NS - 1)
+        ));
+        assert!(weak_turn_overdue(
+            1,
+            Some(t0),
+            Some(t0 + WEAK_TURN_MAX_WAIT_NS)
+        ));
+        assert!(weak_turn_overdue(
+            3,
+            Some(t0),
+            Some(t0 + 4 * WEAK_TURN_MAX_WAIT_NS)
+        ));
+        // Nothing parked, no clock, or a clock that went back: no turn.
+        assert!(!weak_turn_overdue(
+            0,
+            Some(t0),
+            Some(t0 + 10 * WEAK_TURN_MAX_WAIT_NS)
+        ));
+        assert!(!weak_turn_overdue(1, None, Some(t0)));
+        assert!(!weak_turn_overdue(1, Some(t0), None));
+        assert!(!weak_turn_overdue(1, Some(t0), Some(t0 - 1)));
+        // Overdue is handed to the cadence as polls past any interval: the
+        // backed-off cadence does not hold it back.
+        let capped = weak_turn_interval(WEAK_TURN_MAX_BACKOFF, WEAK_TURN_EVERY);
+        assert!(weak_turn_wanted(1, u64::MAX, capped, false));
+        assert!(!weak_turn_wanted(1, capped - 1, capped, false));
+    }
 
     #[test]
     fn a_kick_is_a_turn_now_but_only_with_a_frame_parked() {
@@ -4953,8 +5026,12 @@ mod weak_turn_tests {
         assert!(!take_weak_kick());
         kick_weak_turn(cpu);
         kick_weak_turn(cpu);
+        // A vCPU about to enter its guest sees it, and stays out.
+        assert!(super::weak_kick_pending());
+        assert!(super::turn_owed_here());
         assert!(take_weak_kick());
         assert!(!take_weak_kick());
+        assert!(!super::weak_kick_pending());
         // A CPU that does not exist is nobody's turn.
         kick_weak_turn(usize::MAX);
         assert!(!take_weak_kick());

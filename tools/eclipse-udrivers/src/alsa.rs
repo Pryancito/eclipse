@@ -963,6 +963,13 @@ impl Pcm {
             self.drain_waits = false;
             kick = true;
         }
+        // The page first, then the word: a READY wakes the program at once
+        // (PulseAudio, often on this CPU, ahead of this thread), and its
+        // read-only `SYNC_PTR` is answered from the page ([`lean`]). Told
+        // first, it read the pointers of its last write, found no room
+        // ("woke us up to write new data, nothing to write"), and polled
+        // again, ready at once, until this thread had the CPU back.
+        self.publish(s);
         self.tell(s, node, kick);
     }
 

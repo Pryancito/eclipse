@@ -441,7 +441,17 @@ impl Core {
             .and_then(Weak::upgrade)
             .map(|open| open.bus.clone());
         match bus {
-            Some(bus) => bus.lock().change(READINESS, events_of(mask)),
+            Some(bus) => {
+                let mut bus = bus.lock();
+                let ev = events_of(mask);
+                if ev.is_empty() {
+                    // A READY with nothing ready still ends the wait it
+                    // was sent for (`SaidSince` looks at `seq`): a writer
+                    // that wanted less room than a period slept on.
+                    bus.touch();
+                }
+                bus.change(READINESS, ev);
+            }
             None => {
                 let mut early = self.early.lock();
                 early.retain(|(f, _)| *f != fh);

@@ -168,7 +168,11 @@ const TICK: Duration = Duration::from_millis(5);
 const STATS_NS: u64 = 2_000_000_000;
 
 /// The PCM's counters and the follower's worst lateness, as status lines.
-fn stats_fields(s: &alsa::Stats, late_max_us: u64) -> Vec<(&'static str, String)> {
+fn stats_fields(
+    s: &alsa::Stats,
+    late_max_us: u64,
+    (doubted, laps): (u64, u64),
+) -> Vec<(&'static str, String)> {
     vec![
         ("dry_runs", s.dry_runs.to_string()),
         ("dry_frames", s.dry_frames.to_string()),
@@ -177,6 +181,10 @@ fn stats_fields(s: &alsa::Stats, late_max_us: u64) -> Vec<(&'static str, String)
         ("rewind_asked", s.rewind_asked.to_string()),
         ("rewound", s.rewound.to_string()),
         ("tick_late_max_us", late_max_us.to_string()),
+        // Positions of the controller not believed, and ring laps the
+        // clock added (`hda::sane_advance`).
+        ("lpib_doubted", doubted.to_string()),
+        ("lpib_laps", laps.to_string()),
     ]
 }
 
@@ -319,8 +327,9 @@ fn main() {
             // through: on /run/eclipse-servers every few seconds when it
             // changed, for whoever asks why the sound was off.
             let mut late_max_us = 0u64;
-            let mut said = (alsa::Stats::default(), 0u64);
+            let mut said = (alsa::Stats::default(), 0u64, (0u64, 0u64));
             let mut said_at = 0u64;
+            let mut ticked_at = 0u64;
             loop {
                 let mut c = card.lock().unwrap_or_else(|p| p.into_inner());
                 c.wake_at = 0;
@@ -328,6 +337,16 @@ fn main() {
                 c = woken.wait_while(c, idle).unwrap_or_else(|p| p.into_inner());
                 let lean_pcm = lean && matches!(c.stream.owner, Some(Owner::Pcm(_)));
                 let mut guard = if lean_pcm {
+                    // What is due is counted from where the controller is
+                    // now: this thread may have waited for the lock, or
+                    // the CPU, since its last tick, and a wait counted from
+                    // then came that much late. Followed and told, as a
+                    // tick does, so room that came meanwhile is not slept
+                    // through.
+                    if udrivers::now_ns().saturating_sub(ticked_at) > alsa::lean::SLACK_NS {
+                        let c = &mut *c;
+                        c.pcm.tick(&mut c.stream, Some(pcm_node));
+                    }
                     // Until something is due, or a request makes it due
                     // sooner (it rings `woken` then).
                     let wait = c.pcm.next_event_ns(&c.stream);
@@ -350,20 +369,20 @@ fn main() {
                     card.lock().unwrap_or_else(|p| p.into_inner())
                 };
                 let now = udrivers::now_ns();
+                ticked_at = now;
                 let c = &mut *guard;
                 match c.stream.owner {
-                    Some(Owner::Pcm(_)) => {
-                        c.pcm.tick(&mut c.stream, Some(pcm_node));
-                        c.pcm.publish(&mut c.stream);
-                    }
+                    // `tick` publishes the page before it tells.
+                    Some(Owner::Pcm(_)) => c.pcm.tick(&mut c.stream, Some(pcm_node)),
                     _ => c.dsp.tick(&mut c.stream, Some(dsp_node)),
                 }
                 let stats = c.pcm.stats;
+                let lpib = (c.stream.doubted, c.stream.laps);
                 drop(guard);
-                if (stats, late_max_us) != said && now.saturating_sub(said_at) >= STATS_NS {
-                    said = (stats, late_max_us);
+                if (stats, late_max_us, lpib) != said && now.saturating_sub(said_at) >= STATS_NS {
+                    said = (stats, late_max_us, lpib);
                     said_at = now;
-                    publish(&stats_fields(&stats, late_max_us));
+                    publish(&stats_fields(&stats, late_max_us, lpib));
                 }
             }
         });

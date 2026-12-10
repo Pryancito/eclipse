@@ -240,6 +240,21 @@ impl EventBus {
         Event::CLOSED,
     ];
 
+    /// A publication with nothing in it: [`EventBus::seq`] moves and the
+    /// edge waiters are woken (to look again, and find their own bits as
+    /// they were), the readiness is left as it is. For a producer whose
+    /// word means "look again" even when no bit is set: a served device's
+    /// server that ends a wait the kernel is in while the open stays not
+    /// ready (a PCM writer that wants less room than a period, whose READY
+    /// carries no POLLOUT) -- `change` with nothing set moved nothing, and
+    /// the waiter slept on.
+    pub fn touch(&mut self) {
+        self.seq = self.seq.wrapping_add(1);
+        for (_, _, waker) in core::mem::take(&mut self.edges) {
+            waker.wake();
+        }
+    }
+
     /// The publication counter (see the `seq` field).
     pub fn seq(&self) -> u64 {
         self.seq
@@ -986,6 +1001,30 @@ mod tests {
             );
         }
         assert!(!WOKE.load(Ordering::SeqCst));
+    }
+
+    /// An empty publication ([`EventBus::touch`]) ends a wait on `seq`
+    /// and wakes the edge waiters, and changes no bit.
+    #[test]
+    fn a_touch_moves_seq_and_wakes_edges_but_sets_nothing() {
+        static WOKE: AtomicBool = AtomicBool::new(false);
+        let mut bus = EventBus::default();
+        bus.set(Event::READABLE);
+        let waker = flag_waker(&WOKE);
+        let seen = bus.seq_for(Event::WRITABLE);
+        assert!(bus.subscribe_edge(Event::WRITABLE, &waker, seen).is_some());
+        let seq = bus.seq();
+        // As before: a change that sets nothing is no publication.
+        bus.change(Event::WRITABLE, Event::empty());
+        assert_eq!(bus.seq(), seq);
+        assert!(!WOKE.load(Ordering::SeqCst));
+        bus.touch();
+        assert_ne!(bus.seq(), seq);
+        assert!(WOKE.load(Ordering::SeqCst));
+        assert_eq!(bus.get_callback_len(), 0, "the edge waiter was taken");
+        assert_eq!(bus.seq_for(Event::WRITABLE), seen, "no bit was published");
+        assert!(bus.event.contains(Event::READABLE));
+        assert!(!bus.event.contains(Event::WRITABLE));
     }
 
     #[test]
