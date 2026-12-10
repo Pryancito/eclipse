@@ -10,6 +10,21 @@ pub trait UartScheme: Scheme + EventScheme<Event = ()> {
         }
         Ok(())
     }
+
+    /// Write `s` for a writer that may not wait in line for the port: a
+    /// crash or deadlock report, written from inside a stuck lock
+    /// acquisition with interrupts off.
+    ///
+    /// The ordinary [`write_str`](Self::write_str) queues for the port's
+    /// lock. The deadlock detector reports from INSIDE a CPU's wait for a
+    /// lock, and that lock can be the port's own: the reporting CPU then
+    /// takes a second ticket behind its first, its first turn comes and
+    /// nobody takes it, and a slow port becomes a machine stopped for good.
+    /// A driver with a lock overrides this to go past a lock it cannot take
+    /// at once; the default, for one without, is the ordinary write.
+    fn write_str_urgent(&self, s: &str) -> DeviceResult {
+        self.write_str(s)
+    }
 }
 
 #[cfg(test)]

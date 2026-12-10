@@ -1006,6 +1006,16 @@ pub fn kernel_report() -> String {
                 given, skipped, control
             );
         }
+        {
+            let (moved, refused) = zircon_object::dev::irq_follow_stats();
+            if moved + refused > 0 {
+                let _ = writeln!(
+                    out,
+                    "irq follow: {} interrupts moved to their driver's CPU, {} that could not move",
+                    moved, refused
+                );
+            }
+        }
         if let Some((halted, polled, control)) = kernel_hal::kstats::eclipse_idle_stats() {
             let _ = writeln!(
                 out,
@@ -1276,6 +1286,8 @@ pub fn kernel_report() -> String {
             pending, strays
         );
     }
+    // Why each timer interrupt fired, per CPU, and which callbacks ran.
+    kernel_hal::timer_why::render(&mut out, uptime_s);
     // Tick gaps: the time between consecutive ticks on one busy CPU, which
     // should never exceed the 4 ms period by much. A gap of tens of ms is a
     // CPU that did not run -- under KVM a vCPU the host descheduled, on

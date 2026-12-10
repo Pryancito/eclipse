@@ -1,10 +1,12 @@
 //! Uart device driver.
 
 mod buffered;
+mod tx_gate;
 mod uart_16550;
 
 pub use buffered::BufferedUart;
-pub use uart_16550::{reentrant_console_writes, Uart16550Mmio};
+pub use tx_gate::tx_dropped;
+pub use uart_16550::{reentrant_console_writes, urgent_unlocked_console_writes, Uart16550Mmio};
 
 #[cfg(target_arch = "x86_64")]
 pub use uart_16550::Uart16550Pmio;

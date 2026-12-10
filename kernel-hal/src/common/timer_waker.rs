@@ -144,12 +144,28 @@ impl Drop for TimerWakerSlot {
 ///   wake-up pointed at whoever is actually waiting.
 /// - Slot empty, already fired, or armed for a *different* deadline: the old
 ///   one is cancelled and a fresh timer is armed.
+#[track_caller]
 pub fn ensure_timer_waker(
     slot: &mut Option<TimerWakerSlot>,
     deadline: Duration,
     cx: &Context<'_>,
 ) -> bool {
-    ensure_timer_waker_with(slot, deadline, cx.waker(), |deadline, callback| {
+    // Which line armed it, for `/proc/perf/kernel` "timer why".
+    let site = core::panic::Location::caller();
+    ensure_timer_waker_with(slot, deadline, cx.waker(), site, |deadline, callback| {
+        crate::timer::timer_set_cancellable(deadline, callback)
+    })
+}
+
+/// [`ensure_timer_waker`] for a wrapper that knows better than its own
+/// caller who asked: the wait is counted under `site` in "timer why".
+pub fn ensure_timer_waker_at(
+    slot: &mut Option<TimerWakerSlot>,
+    deadline: Duration,
+    cx: &Context<'_>,
+    site: &'static core::panic::Location<'static>,
+) -> bool {
+    ensure_timer_waker_with(slot, deadline, cx.waker(), site, |deadline, callback| {
         crate::timer::timer_set_cancellable(deadline, callback)
     })
 }
@@ -164,6 +180,7 @@ fn ensure_timer_waker_with(
     slot: &mut Option<TimerWakerSlot>,
     deadline: Duration,
     waker: &Waker,
+    site: &'static core::panic::Location<'static>,
     arm: impl FnOnce(Duration, TimerCallback) -> Option<crate::deadline::TimerId>,
 ) -> bool {
     if let Some(existing) = slot.as_ref() {
@@ -204,6 +221,7 @@ fn ensure_timer_waker_with(
         if fired.done.swap(true, Ordering::SeqCst) {
             return;
         }
+        crate::timer_why::note_location(site);
         // Take the waker out from under the lock before waking: `wake`
         // runs scheduler code (and this callback runs in timer-IRQ
         // context), so holding this cell's lock across it would widen the
@@ -355,11 +373,17 @@ mod tests {
     ) -> TimerCallback {
         let mut armed = None;
         assert!(
-            ensure_timer_waker_with(slot, deadline, &waker_of(probe), |asked, callback| {
-                assert_eq!(asked, deadline, "armed for an instant nobody asked for");
-                armed = Some(callback);
-                None
-            }),
+            ensure_timer_waker_with(
+                slot,
+                deadline,
+                &waker_of(probe),
+                core::panic::Location::caller(),
+                |asked, callback| {
+                    assert_eq!(asked, deadline, "armed for an instant nobody asked for");
+                    armed = Some(callback);
+                    None
+                }
+            ),
             "arming the timer must not OOM in these tests"
         );
         armed.expect("no timer was armed")
@@ -368,9 +392,13 @@ mod tests {
     /// Re-poll `slot` for `deadline`, asserting that no second timer is armed.
     fn refresh(slot: &mut Option<TimerWakerSlot>, deadline: Duration, probe: &Arc<Probe>) {
         assert!(
-            ensure_timer_waker_with(slot, deadline, &waker_of(probe), |_, _| {
-                panic!("a live slot for the same deadline must not arm a second timer")
-            }),
+            ensure_timer_waker_with(
+                slot,
+                deadline,
+                &waker_of(probe),
+                core::panic::Location::caller(),
+                |_, _| { panic!("a live slot for the same deadline must not arm a second timer") }
+            ),
             "refreshing the timer must not OOM in these tests"
         );
     }
@@ -705,9 +733,15 @@ mod benches {
         let probe = Probe::new();
         let waker = waker_of(&probe);
         let mut slot = None;
-        ensure_timer_waker_with(&mut slot, DL, &waker, hold);
+        ensure_timer_waker_with(&mut slot, DL, &waker, core::panic::Location::caller(), hold);
         b.iter(|| {
-            ensure_timer_waker_with(black_box(&mut slot), black_box(DL), black_box(&waker), hold)
+            ensure_timer_waker_with(
+                black_box(&mut slot),
+                black_box(DL),
+                black_box(&waker),
+                core::panic::Location::caller(),
+                hold,
+            )
         });
         // Keep the slot alive past the loop: dropping it is a cancel, and a
         // cancel inside the measurement would be measuring `kill`.
@@ -722,7 +756,13 @@ mod benches {
         let waker = waker_of(&probe);
         b.iter(|| {
             let mut slot = None;
-            ensure_timer_waker_with(black_box(&mut slot), black_box(DL), black_box(&waker), hold);
+            ensure_timer_waker_with(
+                black_box(&mut slot),
+                black_box(DL),
+                black_box(&waker),
+                core::panic::Location::caller(),
+                hold,
+            );
             core::mem::forget(black_box(slot));
         });
     }
@@ -739,11 +779,18 @@ mod benches {
         let waker = waker_of(&probe);
         b.iter(|| {
             let mut slot = None;
-            ensure_timer_waker_with(&mut slot, black_box(DL), black_box(&waker), hold);
+            ensure_timer_waker_with(
+                &mut slot,
+                black_box(DL),
+                black_box(&waker),
+                core::panic::Location::caller(),
+                hold,
+            );
             ensure_timer_waker_with(
                 black_box(&mut slot),
                 black_box(LATER),
                 black_box(&waker),
+                core::panic::Location::caller(),
                 hold,
             );
             core::mem::forget(black_box(slot));
@@ -759,7 +806,13 @@ mod benches {
         let waker = waker_of(&probe);
         b.iter(|| {
             let mut slot = None;
-            ensure_timer_waker_with(&mut slot, black_box(DL), black_box(&waker), hold);
+            ensure_timer_waker_with(
+                &mut slot,
+                black_box(DL),
+                black_box(&waker),
+                core::panic::Location::caller(),
+                hold,
+            );
             kill_timer_waker(black_box(&mut slot));
             black_box(slot.is_none())
         });
@@ -783,7 +836,7 @@ mod benches {
         let probe = Probe::new();
         let waker = waker_of(&probe);
         let mut slot = None;
-        ensure_timer_waker_with(&mut slot, DL, &waker, hold);
+        ensure_timer_waker_with(&mut slot, DL, &waker, core::panic::Location::caller(), hold);
         let slot = slot.expect("just armed");
         b.iter(|| black_box(black_box(&slot).deadline()));
         core::mem::forget(slot);
@@ -797,7 +850,7 @@ mod benches {
         let probe = Probe::new();
         let waker = waker_of(&probe);
         let mut slot = None;
-        ensure_timer_waker_with(&mut slot, DL, &waker, hold);
+        ensure_timer_waker_with(&mut slot, DL, &waker, core::panic::Location::caller(), hold);
         let slot = slot.expect("just armed");
         b.iter(|| black_box(black_box(&slot).is_done()));
         core::mem::forget(slot);
