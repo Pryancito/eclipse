@@ -1,14 +1,19 @@
 //! Thread spawning.
 
 use alloc::sync::Arc;
-use core::{any::Any, future::Future};
+use core::{
+    any::Any,
+    future::Future,
+    pin::Pin,
+    task::{Context, Poll},
+};
 
 use super::percpu;
 
 hal_fn_impl! {
     impl mod crate::hal_fn::thread {
         fn spawn(future: impl Future<Output = ()> + Send + 'static) {
-            executor::spawn(future);
+            executor::spawn(KernelTask(future));
         }
 
         fn spawn_with_affinity(
@@ -49,5 +54,30 @@ hal_fn_impl! {
         fn runnable_task_count() -> usize {
             executor::runnable_task_count()
         }
+    }
+}
+
+/// A kernel task (a future spawned with no thread of its own: the display
+/// flush, `reclaimd`, the hotplug watchers...), whose polls are charged to
+/// the system column of the CPU that ran them.
+///
+/// A thread's polls charge themselves (`ThreadSwitchFuture::poll`); these
+/// were charged to nobody, and since the idle column of `/proc/stat` is now
+/// the time nobody claimed (`kstats::cpu_times_ns`), they would have read as
+/// idle. On Linux they are kworkers, and their time is system time.
+struct KernelTask<F>(F);
+
+impl<F: Future<Output = ()>> Future for KernelTask<F> {
+    type Output = ();
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let start = crate::hal_fn::timer::timer_now();
+        // SAFETY: structural pinning; the inner future is never moved out.
+        let ret = unsafe { self.map_unchecked_mut(|t| &mut t.0) }.poll(cx);
+        let ns = crate::hal_fn::timer::timer_now()
+            .checked_sub(start)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        crate::kstats::note_sys_time(crate::cpu::cpu_id() as usize, ns);
+        ret
     }
 }

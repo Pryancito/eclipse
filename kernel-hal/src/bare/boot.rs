@@ -166,6 +166,10 @@ hal_fn_impl! {
             // already latched (it was not, and only CPU 0 kept rows).
             crate::cpu_trace::configure(&super::arch::cmdline());
             crate::cpu_trace::init_cpu(crate::cpu::cpu_id() as usize);
+            crate::kstats::note_cpu_online(
+                crate::cpu::cpu_id() as usize,
+                crate::hal_fn::timer::timer_now().as_nanos() as u64,
+            );
             // The cache counters of `/proc/perf/cpu` (`CACHESTAT=0` off):
             // latched, then this CPU's PMU programmed; each AP programs its
             // own in `secondary_init`.
@@ -218,6 +222,10 @@ hal_fn_impl! {
             super::percpu::register();
             super::arch::secondary_init();
             crate::cpu_trace::init_cpu(crate::cpu::cpu_id() as usize);
+            crate::kstats::note_cpu_online(
+                crate::cpu::cpu_id() as usize,
+                crate::hal_fn::timer::timer_now().as_nanos() as u64,
+            );
             super::arch::pmu::init_cpu(crate::cpu::cpu_id() as usize);
         }
     }
