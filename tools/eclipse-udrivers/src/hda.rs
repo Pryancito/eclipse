@@ -749,19 +749,63 @@ impl Ring {
     /// The controller played on to `lpib` (its position in the ring): what
     /// it played is zeroed. How much that was.
     pub fn played_to(&mut self, ring: &mut [u8], lpib: usize) -> usize {
+        let n = self.ahead(lpib);
+        self.played_by(ring, n as u64);
+        n
+    }
+
+    /// How far `lpib` is past where the controller was last seen, in the
+    /// ring: less than a lap, whatever it played.
+    pub fn ahead(&self, lpib: usize) -> usize {
         let at = (self.played % RING_LEN as u64) as usize;
-        let n = (lpib % RING_LEN + RING_LEN - at) % RING_LEN;
+        (lpib % RING_LEN + RING_LEN - at) % RING_LEN
+    }
+
+    /// The controller played `n` more bytes, laps of the ring included:
+    /// what it played is zeroed (all of it, after a lap).
+    pub fn played_by(&mut self, ring: &mut [u8], n: u64) {
+        let at = (self.played % RING_LEN as u64) as usize;
+        let zero = n.min(RING_LEN as u64) as usize;
         let mut done = 0;
-        while done < n {
+        while done < zero {
             let from = (at + done) % RING_LEN;
-            let k = (n - done).min(RING_LEN - from);
+            let k = (zero - done).min(RING_LEN - from);
             ring[from..from + k].fill(0);
             done += k;
         }
-        self.played += n as u64;
-        n
+        self.played += n;
     }
 }
+
+/// How far a controller that read `seen` bytes past where it was last seen
+/// played, `elapsed_ns` later at `rate`: `seen` checked against the clock,
+/// as Linux checks a stream's new position (`snd_pcm_update_hw_ptr0`, its
+/// "hw_ptr skipping" and "lost interrupts" cases).
+///
+/// The position only says where in the ring the controller is, so it
+/// cannot tell a lap: a follow that came a lap late (683 ms at 48 kHz, under
+/// load) counted none, and the samples queued then played again, late.
+/// The laps the clock says are added. And a position read a few bytes
+/// *behind* the last one (a controller's `LPIB` is not exact; Linux reads
+/// the DMA position buffer for that) looked like almost a lap played: the
+/// queue was taken as played and zeroed, a buffer of silence. A read far
+/// past what the clock allows is `None`: not believed, nothing played.
+pub fn sane_advance(seen: usize, elapsed_ns: u64, rate: u32) -> Option<u64> {
+    let expect = elapsed_ns as u128 * rate as u128 * FRAME as u128 / 1_000_000_000;
+    let expect = expect.min(u64::MAX as u128 / 2) as u64;
+    let (seen, lap) = (seen as u64, RING_LEN as u64);
+    if expect >= lap {
+        // Whole laps, the nearest number of them to what the clock says.
+        let laps = (expect.saturating_sub(seen) + lap / 2) / lap;
+        return Some(seen + laps * lap);
+    }
+    if seen > expect + lap / 4 {
+        return None;
+    }
+    Some(seen)
+}
+
+impl Ring {}
 
 /// The CORB and the RIRB of a controller, polled.
 pub struct Rings<R> {

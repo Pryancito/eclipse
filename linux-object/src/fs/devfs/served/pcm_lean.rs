@@ -198,6 +198,14 @@ impl ServedOpen {
             // Not opened again on the next server yet.
             return None;
         }
+        if self.open.lost.load(Ordering::Acquire) || self.node.link().is_dead() {
+            // The server is gone, and its page with it: the turn moves only
+            // when the next one takes over, up to a grace later, and until
+            // then the page said RUNNING with the pointers where they
+            // stopped. Asked, the call waits for the next server, as every
+            // other call does.
+            return None;
+        }
         let known = self.open.lean.lock().clone();
         match known {
             Page::At(t, vmo, at) if t == turn => return Some((vmo, at)),

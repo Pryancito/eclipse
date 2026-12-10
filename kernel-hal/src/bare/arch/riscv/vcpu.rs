@@ -340,7 +340,7 @@ impl Vcpu {
             let cpu = crate::cpu::cpu_id() as usize;
             let flush = tlb.enter(cpu, root);
             let kicked = self.kick.as_ref().is_some_and(|k| k.load(Ordering::SeqCst));
-            if kicked || crate::thread::need_resched_pending() {
+            if kicked || crate::thread::turn_owed_here() {
                 tlb.abort(cpu);
                 if was_on {
                     crate::interrupt::intr_on();

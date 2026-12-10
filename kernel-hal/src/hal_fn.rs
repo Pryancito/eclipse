@@ -343,6 +343,12 @@ hal_fn_def! {
         /// prevent. Hosted (libos) builds always return `false`.
         pub fn need_resched_pending() -> bool { false }
 
+        /// [`need_resched_pending`], or a turn asked for a thread parked on
+        /// this CPU (`kick_weak_turn`) that it has not given yet: what a
+        /// vCPU looks at before entering its guest, where only the next
+        /// host interrupt would bring the CPU back. Hosted builds: `false`.
+        pub fn turn_owed_here() -> bool { false }
+
         /// Instantaneous run-queue length across every CPU: tasks queued ready
         /// to run plus the task each CPU is polling right now (Linux's
         /// `nr_running`). The caller, if it is itself an executor task, is

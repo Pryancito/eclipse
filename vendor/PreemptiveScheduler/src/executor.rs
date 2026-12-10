@@ -2689,6 +2689,9 @@ impl Executor {
         let mut _cr3_pin: Option<(Arc<Task>, usize)> = None;
         let mut polls_since_weak = 0u64;
         let mut barren_weak_turns = 0u32;
+        // When the parked weak executors last had a turn (or were first
+        // seen parked), by the clock: see `runtime::WEAK_TURN_MAX_WAIT_NS`.
+        let mut weak_turn_at: Option<u64> = None;
         // Passes of this loop a kicked weak turn has let woken tasks go
         // first.
         let mut kick_waits = 0u32;
@@ -2758,13 +2761,25 @@ impl Executor {
             // tasks that were woken and wait for it go first, but only a
             // couple of them (`runtime::WEAK_KICK_PATIENCE`).
             let waiting = crate::runtime::weak_waiting_here();
+            // The clock is read only with frames parked: never on the
+            // ordinary pass.
+            let overdue = if waiting == 0 {
+                weak_turn_at = None;
+                false
+            } else {
+                let now = crate::runtime::now_ns_pub();
+                if weak_turn_at.is_none() {
+                    weak_turn_at = now;
+                }
+                crate::runtime::weak_turn_overdue(waiting, weak_turn_at, now)
+            };
             let state = self.state.load(Ordering::Acquire);
             if state != ExecutorState::WEAK as u8
                 && state != ExecutorState::KILLED as u8
                 && waiting != 0
                 && crate::runtime::weak_turn_wanted(
                     waiting,
-                    polls_since_weak,
+                    if overdue { u64::MAX } else { polls_since_weak },
                     crate::runtime::weak_turn_interval(
                         barren_weak_turns,
                         crate::runtime::WEAK_TURN_EVERY,
@@ -2788,6 +2803,7 @@ impl Executor {
                 )
             {
                 polls_since_weak = 0;
+                weak_turn_at = crate::runtime::now_ns_pub();
                 SCHED_WEAK_TURN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 // A wake the last poll kept (`SCHED=eclipse` rule 1) waits
                 // for the sync pick below, which this turn skips: other
