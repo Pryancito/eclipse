@@ -997,6 +997,15 @@ pub fn kernel_report() -> String {
                 skipped
             );
         }
+        if weak {
+            let (given, skipped, control) = kernel_hal::kstats::eclipse_owed_turn_stats();
+            let _ = writeln!(
+                out,
+                "sched eclipse owed turns: {} turns owed by a halt given, {} skipped by what \
+                 was learned, {} given as a control",
+                given, skipped, control
+            );
+        }
         if let Some((halted, polled, control)) = kernel_hal::kstats::eclipse_idle_stats() {
             let _ = writeln!(
                 out,

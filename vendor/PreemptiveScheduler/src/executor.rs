@@ -3127,7 +3127,7 @@ impl Executor {
                     // the CPU out of them (`runtime::kick_weak_turn`).
                     debug!("return to runtime and run weak executor");
                     SCHED_WEAK_YIELD.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    weak_turn_owed = false;
+                    let was_owed = core::mem::take(&mut weak_turn_owed) && !kicked;
                     // This is the turn a kick asks for: one left standing
                     // would buy the next frame to park a turn before
                     // anything it waits for could have run.
@@ -3147,6 +3147,13 @@ impl Executor {
                             crate::runtime::now_ns_pub().map(|n| n.saturating_sub(t))
                         });
                         let after = crate::runtime::get_current_runtime().weak_executor_num();
+                        crate::eclipse_rules::note_weak_turn_given(
+                            crate::arch::cpu_id() as usize,
+                            t0.zip(took).map(|(t, d)| t + d),
+                            was_owed.then(|| {
+                                crate::eclipse_rules::owed_turn_useful(took, weak_executor, after)
+                            }),
+                        );
                         crate::eclipse_rules::note_weak_turn(
                             crate::arch::cpu_id() as usize,
                             crate::eclipse_rules::weak_turn_productive(
@@ -3322,7 +3329,12 @@ impl Executor {
                         // look once before the next: a wait's deadline is
                         // looked at by the frame that waits, and so is
                         // anything that nobody kicks for.
-                        weak_turn_owed = weak_executor != 0;
+                        weak_turn_owed = weak_executor != 0
+                            && !(crate::eclipse_rules::weak_rule_on()
+                                && crate::eclipse_rules::owed_turn_skip(
+                                    cpu,
+                                    crate::runtime::now_ns_pub(),
+                                ));
                         weak_wake_armed = false;
                         // Whatever this CPU serves next waited for an
                         // interrupt to end the halt. Published AFTER the halt

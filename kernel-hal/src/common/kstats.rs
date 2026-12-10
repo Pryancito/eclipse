@@ -329,6 +329,18 @@ pub fn eclipse_join_stats() -> (u64, u64, u64) {
     (0, 0, 0)
 }
 
+/// `SCHED=eclipse` card 7: `(turns owed by a halt given, skipped by what
+/// was learned, given as a control)`.
+#[cfg(target_os = "none")]
+pub fn eclipse_owed_turn_stats() -> (u64, u64, u64) {
+    executor::eclipse_owed_turn_stats()
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn eclipse_owed_turn_stats() -> (u64, u64, u64) {
+    (0, 0, 0)
+}
+
 /// Card 4 of `SCHED=eclipse`: the per-program profile is on (measurement
 /// only; see `executor::prog_profile`).
 #[cfg(target_os = "none")]

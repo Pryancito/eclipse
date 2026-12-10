@@ -168,6 +168,85 @@ pub(crate) fn reset_weak_streak(cpu: usize) {
     }
 }
 
+// ── card 7: the turn a halt owes, learned ───────────────────────────────────
+//
+// Whatever ends a halt, the frames parked on that CPU get one turn before
+// the next halt, so a wait's deadline is looked at. In QEMU the learned
+// rules halt 13 % more often than before, and weak-executor turns rose 20 %
+// with them: most of those owed turns found the frames still waiting. Each
+// CPU learns whether its owed turns do work (a frame finished its wait, or
+// the turn ran 20 us or more): one that did sets the score to the top, one
+// that did not takes a quarter off. Below `OWED_TURN_SCORE` the owed turn is
+// skipped -- never for longer than `WEAK_HALT_MAX_NS` since the last turn
+// given here, so a deadline is still looked at within 1 ms, and one in
+// `OWED_CONTROL_EVERY` is given anyway as a control.
+
+/// Score from which a halt's owed turn is given.
+pub const OWED_TURN_SCORE: u8 = 96;
+/// One skippable owed turn in this many is given anyway, as a control.
+pub const OWED_CONTROL_EVERY: u32 = 16;
+
+static OWED_SCORE: [AtomicU8; MAX_CORE_NUM] = [const { AtomicU8::new(u8::MAX) }; MAX_CORE_NUM];
+static OWED_TICK: [AtomicU32; MAX_CORE_NUM] = [const { AtomicU32::new(0) }; MAX_CORE_NUM];
+static LAST_WEAK_TURN: [AtomicU64; MAX_CORE_NUM] = [const { AtomicU64::new(0) }; MAX_CORE_NUM];
+static OWED_GIVEN: AtomicU64 = AtomicU64::new(0);
+static OWED_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static OWED_CONTROL: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a turn that ends a halt pays: a frame finished its wait, or the
+/// turn ran long enough to be work.
+pub fn owed_turn_useful(took_ns: Option<u64>, parked_before: usize, parked_after: usize) -> bool {
+    parked_after < parked_before || took_ns.is_some_and(|ns| ns >= WEAK_BUSY_TURN_NS)
+}
+
+/// True: skip the turn the halt that just ended on `cpu` owes its frames.
+pub(crate) fn owed_turn_skip(cpu: usize, now: Option<u64>) -> bool {
+    if !weak_rule_on() || cpu >= MAX_CORE_NUM {
+        return false;
+    }
+    let Some(now) = now else { return false };
+    if now.saturating_sub(LAST_WEAK_TURN[cpu].load(Ordering::Relaxed)) >= WEAK_HALT_MAX_NS {
+        return false;
+    }
+    if OWED_SCORE[cpu].load(Ordering::Relaxed) >= OWED_TURN_SCORE {
+        return false;
+    }
+    if OWED_TICK[cpu].fetch_add(1, Ordering::Relaxed) % OWED_CONTROL_EVERY == 0 {
+        OWED_CONTROL.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    OWED_SKIPPED.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// A weak turn was given on `cpu` at `now`; `owed_useful` is what an owed
+/// turn taught (`None`: the turn was not an owed one).
+pub(crate) fn note_weak_turn_given(cpu: usize, now: Option<u64>, owed_useful: Option<bool>) {
+    if cpu >= MAX_CORE_NUM {
+        return;
+    }
+    if let Some(now) = now {
+        LAST_WEAK_TURN[cpu].store(now, Ordering::Relaxed);
+    }
+    if let Some(useful) = owed_useful {
+        OWED_GIVEN.fetch_add(1, Ordering::Relaxed);
+        let s = &OWED_SCORE[cpu];
+        s.store(
+            idle_score_next(s.load(Ordering::Relaxed), useful),
+            Ordering::Relaxed,
+        );
+    }
+}
+
+/// `(owed turns given, skipped by what was learned, given as a control)`.
+pub fn owed_turn_stats() -> (u64, u64, u64) {
+    (
+        OWED_GIVEN.load(Ordering::Relaxed),
+        OWED_SKIPPED.load(Ordering::Relaxed),
+        OWED_CONTROL.load(Ordering::Relaxed),
+    )
+}
+
 static WAKE_AFTER_HOOK: AtomicUsize = AtomicUsize::new(0);
 
 /// How the HAL brings this CPU out of a halt `ns` from now (a one-shot timer
@@ -839,6 +918,14 @@ pub fn eclipse_rule_stats() -> (u64, u64, u64, u64, u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_owed_turn_pays_when_a_frame_finished_or_it_worked() {
+        assert!(owed_turn_useful(None, 3, 2));
+        assert!(owed_turn_useful(Some(WEAK_BUSY_TURN_NS), 3, 3));
+        assert!(!owed_turn_useful(Some(WEAK_BUSY_TURN_NS - 1), 3, 3));
+        assert!(!owed_turn_useful(None, 3, 3));
+    }
 
     #[test]
     fn a_pair_joins_after_four_sync_takes_in_a_row() {
