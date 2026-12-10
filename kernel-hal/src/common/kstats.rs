@@ -293,6 +293,17 @@ pub fn eclipse_rule_stats() -> EclipseRuleStats {
     ((false, false, false, false), (0, 0, 0, 0, 0, 0, 0))
 }
 
+/// `SCHED=eclipse` idle rule: idle spins left out, or None with the rule off.
+#[cfg(target_os = "none")]
+pub fn eclipse_idle_stats() -> Option<u64> {
+    executor::idle_rule_on().then(executor::eclipse_idle_stats)
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn eclipse_idle_stats() -> Option<u64> {
+    None
+}
+
 /// `SCHED=eclipse` rule 2: `(spawns spread, spawns left by a hand-over
 /// spawner, control spawns)`.
 #[cfg(target_os = "none")]

@@ -1756,6 +1756,10 @@ pub(crate) fn halt_poll(cpu: usize, ready: impl Fn() -> bool, stop: impl Fn() ->
     if window == 0 || cpu >= MAX_CORE_NUM {
         return false;
     }
+    // `SCHED=eclipse` idle rule: halt at once, the kick wakes it.
+    if !crate::eclipse_rules::idle_poll_now() {
+        return false;
+    }
     let Some(start) = now_ns() else {
         return false;
     };

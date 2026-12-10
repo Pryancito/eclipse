@@ -34,6 +34,7 @@ use lock::MAX_CORE_NUM;
 static WEAK_ON: AtomicBool = AtomicBool::new(false);
 static STEAL_ON: AtomicBool = AtomicBool::new(false);
 static WAKE_ON: AtomicBool = AtomicBool::new(false);
+static IDLE_ON: AtomicBool = AtomicBool::new(false);
 static SPREAD_ON: AtomicBool = AtomicBool::new(false);
 
 /// Turn the rules on or off. Called once at boot from the command line.
@@ -42,6 +43,16 @@ pub fn set_eclipse_rules(wake: bool, spread: bool, weak: bool, steal: bool) {
     SPREAD_ON.store(spread, Ordering::Relaxed);
     WEAK_ON.store(weak, Ordering::Relaxed);
     STEAL_ON.store(steal, Ordering::Relaxed);
+}
+
+/// `SCHED=eclipse` idle rule: an idle CPU halts at once, without the poll.
+pub fn set_idle_rule(on: bool) {
+    IDLE_ON.store(on, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn idle_rule_on() -> bool {
+    IDLE_ON.load(Ordering::Relaxed)
 }
 
 /// `(wake, spread, weak, steal)`: which rules this boot runs.
@@ -307,6 +318,30 @@ pub(crate) fn core_busy(cpu: usize, siblings: u64, sleeping_mask: u64) -> u32 {
         }
     }
     total
+}
+
+// ── idle rule: halt at once ──────────────────────────────────────────────────
+//
+// Card 3 (user's choice): a CPU with nothing to run halts at once and is
+// woken by the kick, instead of spinning the idle poll window first. On the
+// user's i9 9 spins in 10 ended in a halt anyway (445 s spun for nothing in
+// 36 minutes); a wake from a halt costs 2-4 us there.
+
+static IDLE_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether this CPU spins its idle window now: never with the rule on.
+#[inline]
+pub(crate) fn idle_poll_now() -> bool {
+    if !idle_rule_on() {
+        return true;
+    }
+    IDLE_SKIPPED.fetch_add(1, Ordering::Relaxed);
+    false
+}
+
+/// Idle spins the rule left out.
+pub fn idle_stats() -> u64 {
+    IDLE_SKIPPED.load(Ordering::Relaxed)
 }
 
 // ── rule 2, learned: spread a new task, or leave it by its spawner? ────────
