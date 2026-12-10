@@ -50,6 +50,12 @@ struct SecondaryContext {
     entry: u64,   // +48  (virtual kernel entry, ap_fn)
     cpacr: u64,   // +56
     cntkctl: u64, // +64
+    /// Physical address of the kernel's EL2 vectors, or 0 when the kernel
+    /// does not own EL2. A core started with `CPU_ON` through EL2 (the
+    /// kernel's `hvc` becomes the stub's `smc`) comes up AT EL2, as PSCI
+    /// starts a core at the caller's level: the trampoline sets EL2 up the
+    /// way the loader did on the boot core and drops to EL1.
+    vbar_el2: u64, // +72
 }
 
 /// The trampoline reads this struct by hand-written byte offsets in a
@@ -70,9 +76,10 @@ const _: () = {
     assert!(offset_of!(SecondaryContext, entry) == 48);
     assert!(offset_of!(SecondaryContext, cpacr) == 56);
     assert!(offset_of!(SecondaryContext, cntkctl) == 64);
+    assert!(offset_of!(SecondaryContext, vbar_el2) == 72);
     // And nothing past the last offset the trampoline knows about, so a field
     // added at the end is a field no secondary would ever read.
-    assert!(size_of::<SecondaryContext>() == 72);
+    assert!(size_of::<SecondaryContext>() == 80);
 };
 
 /// Physical address of a kernel virtual address.
@@ -218,6 +225,7 @@ pub fn start_secondary_cores() {
             cntkctl: regs.cntkctl,
             sp: stack_top as u64,
             entry: KCONFIG.ap_fn as usize as u64,
+            vbar_el2: super::virt::el2_vectors_pa().unwrap_or(0),
         });
         // Kept as a Box until CPU_ON is known to have succeeded: most probes
         // of a walk that discovers a machine by asking are answered "no such
@@ -331,6 +339,42 @@ unsafe fn psci_cpu_on(target: u64, entry: u64, context: u64) -> i64 {
 #[unsafe(naked)]
 unsafe extern "C" fn secondary_trampoline() -> ! {
     core::arch::naked_asm!(
+        // Started at EL2 (see `SecondaryContext::vbar_el2`): set EL2 up as
+        // the loader does on the boot core, with the kernel's vectors, and
+        // come back here at EL1.
+        "mrs x9, CurrentEL",
+        "cmp x9, #8",
+        "b.ne 1f",
+        "ldr x9, [x0, #72]",
+        "msr vbar_el2, x9",
+        "mov x9, #0x33ff",
+        "msr cptr_el2, x9",
+        "mov x9, #3",
+        "msr cnthctl_el2, x9",
+        "msr cntvoff_el2, xzr",
+        "mov x9, #(1 << 31)",
+        "msr hcr_el2, x9",
+        "msr S3_4_C2_C1_0, xzr", // vttbr_el2
+        "mrs x9, midr_el1",
+        "msr vpidr_el2, x9",
+        "mrs x9, mpidr_el1",
+        "msr vmpidr_el2, x9",
+        "mrs x9, pmcr_el0",
+        "ubfx x9, x9, #11, #5",
+        "msr mdcr_el2, x9",
+        "ldr x9, =0x30c50830", // SCTLR_EL2: RES1 bits, MMU and caches off
+        "msr sctlr_el2, x9",
+        "mov x9, #(3 << 20)",
+        "msr cpacr_el1, x9",
+        "ldr x9, =0x30d00800", // SCTLR_EL1: RES1 bits, MMU off
+        "msr sctlr_el1, x9",
+        "mov x9, #0x3c5",
+        "msr spsr_el2, x9",
+        "adr x9, 1f",
+        "msr elr_el2, x9",
+        "isb",
+        "eret",
+        "1:",
         "ldr x1, [x0, #0]", // ttbr0 (identity table)
         "msr ttbr0_el1, x1",
         "ldr x1, [x0, #8]", // ttbr1 (kernel table)

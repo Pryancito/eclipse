@@ -8,6 +8,7 @@ pub mod smmuv3;
 pub mod smp;
 pub mod timer;
 pub mod trap;
+pub mod vcpu;
 pub mod virt;
 pub mod vm;
 

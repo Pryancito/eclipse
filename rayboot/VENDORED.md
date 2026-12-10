@@ -18,3 +18,9 @@ Changes for Eclipse OS:
   build on newer nightlies). `cargo image --arch aarch64` builds the loader
   from here and falls back to the prebuilt 2.0.0 loader (with no EL2) if the
   build fails.
+- `Cargo.lock` is kept in the repo, resolved for rustc 1.63 (the pinned
+  nightly): without it cargo picked `serde_json`/`quote` releases that need
+  rustc 1.71+, the loader failed to build and the image fell back to the
+  prebuilt one with no EL2. To refresh it, add `rust-version = "1.63"` to
+  `Cargo.toml` for the moment and run
+  `CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo +nightly generate-lockfile`.
