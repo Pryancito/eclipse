@@ -916,6 +916,10 @@ fn primary_main(config: kernel_hal::KernelConfig) {
     if kernel_hal::cmdline::flag(&options.cmdline, "kvm.selftest") {
         zircon_object::hypervisor::selftest_at_boot();
     }
+    #[cfg(all(not(feature = "libos"), target_arch = "x86_64"))]
+    if kernel_hal::cmdline::flag(&options.cmdline, "kvm.eptprobe") {
+        zircon_object::hypervisor::ept_probe_at_boot();
+    }
     // In-kernel memory self-tests on the real MMU, then power off: see ktest.rs.
     #[cfg(all(feature = "linux", not(feature = "libos")))]
     if ktest::wanted(&options.cmdline) {

@@ -151,3 +151,112 @@ pub fn selftest_at_boot() {
         Err(e) => warn!("[kvm] memory selftest: FAIL {:?}", e),
     }
 }
+
+/// `kvm.eptprobe` (temporary, CI diagnosis of the VT-x stale-EPT failure):
+/// for each flush mode, run the guest, then swap its data page four times,
+/// each time writing a marker into the frame that was just unmapped, and
+/// print what the guest read.
+#[cfg(target_arch = "x86_64")]
+pub fn ept_probe_at_boot() {
+    use core::sync::atomic::Ordering::Relaxed;
+    use kernel_hal::virt as v;
+    warn!("[kvm] eptprobe: ept_cap={:#x}", v::probe_ept_cap());
+    for mode in 0..5u8 {
+        v::PROBE_MODE.store(mode, Relaxed);
+        if let Err(e) = ept_probe_mode(mode) {
+            warn!("[kvm] eptprobe mode={} error {:?}", mode, e);
+        }
+    }
+    v::PROBE_MODE.store(0, Relaxed);
+}
+
+#[cfg(target_arch = "x86_64")]
+fn ept_probe_mode(mode: u8) -> Result<(), SelftestError> {
+    use core::sync::atomic::Ordering::Relaxed;
+    use kernel_hal::virt as v;
+    let stats = || {
+        (
+            v::PROBE_ENTRIES.swap(0, Relaxed),
+            v::PROBE_FLUSHES.swap(0, Relaxed),
+            v::PROBE_INVEPTS.swap(0, Relaxed),
+            v::PROBE_INVEPT_FAILS.swap(0, Relaxed),
+        )
+    };
+    let t = v::TEST_GUEST;
+    let guest = Guest::new()?;
+    let vmar = guest.vmar();
+    let rwx = MMUFlags::READ | MMUFlags::WRITE | MMUFlags::EXECUTE;
+    let span = t.data_gpa + PAGE_SIZE;
+    let ram = VmObject::new_paged(span / PAGE_SIZE);
+    let lazy = |gpa: usize, vmo: Arc<VmObject>, len: usize, flags: MMUFlags| {
+        vmar.map_ext(
+            Some(gpa),
+            vmo,
+            0,
+            len,
+            MMUFlags::RXW,
+            flags,
+            false,
+            false,
+            false,
+        )
+    };
+    lazy(0, ram.clone(), span, rwx)?;
+    ram.write(t.code_gpa, t.code)?;
+    if let Some((gpa, bytes)) = t.aux {
+        ram.write(gpa, bytes)?;
+    }
+    ram.write(t.data_gpa, &FIRST.to_le_bytes())?;
+    stats();
+    let run = |n: &mut usize| {
+        kernel_hal::virt::run_test_guest(guest.root(), guest.tlb(), &mut |gpa, access| {
+            *n += 1;
+            guest.handle_fault(gpa, access).is_ok()
+        })
+        .map_err(SelftestError::Run)
+    };
+    let mut faults = 0;
+    let first = run(&mut faults)?;
+    let (e, f, i, x) = stats();
+    warn!(
+        "[kvm] eptprobe mode={} first read={:#x} faults={} entries={} flushes={} invept={} invept_fail={} gen={}",
+        mode, first, faults, e, f, i, x, guest.tlb().generation()
+    );
+    // (vmo, offset in it of the data page)
+    let mut old: (Arc<VmObject>, usize) = (ram.clone(), t.data_gpa);
+    let mut keep = alloc::vec::Vec::new();
+    for cycle in 0..4u32 {
+        let want = 0x5eed_0010 + cycle;
+        let marker = 0xdead_0000 + cycle;
+        let gen0 = guest.tlb().generation();
+        vmar.unmap(t.data_gpa, PAGE_SIZE)?;
+        let gen1 = guest.tlb().generation();
+        old.0.write(old.1, &marker.to_le_bytes())?;
+        let next = VmObject::new_paged(1);
+        lazy(
+            t.data_gpa,
+            next.clone(),
+            PAGE_SIZE,
+            MMUFlags::READ | MMUFlags::WRITE,
+        )?;
+        next.write(0, &want.to_le_bytes())?;
+        let mut refaults = 0;
+        let got = run(&mut refaults)?;
+        let (e, f, i, x) = stats();
+        let verdict = if got as u32 == want {
+            "ok"
+        } else if got as u32 == marker {
+            "STALE(old frame)"
+        } else {
+            "WRONG"
+        };
+        warn!(
+            "[kvm] eptprobe mode={} cycle={} read={:#x} want={:#x} {} refaults={} entries={} flushes={} invept={} invept_fail={} gen {}->{}",
+            mode, cycle, got, want, verdict, refaults, e, f, i, x, gen0, gen1
+        );
+        keep.push(old.0.clone());
+        old = (next, 0);
+    }
+    drop(keep);
+    Ok(())
+}
