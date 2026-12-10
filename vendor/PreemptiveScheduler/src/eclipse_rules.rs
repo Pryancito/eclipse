@@ -28,7 +28,7 @@
 //!
 //! Nothing here changes a clock, an idle state or a priority.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use lock::MAX_CORE_NUM;
 
 static WEAK_ON: AtomicBool = AtomicBool::new(false);
@@ -320,28 +320,83 @@ pub(crate) fn core_busy(cpu: usize, siblings: u64, sleeping_mask: u64) -> u32 {
     total
 }
 
-// ── idle rule: halt at once ──────────────────────────────────────────────────
+// ── idle rule, learned: spin the idle window, or halt at once? ─────────────
 //
-// Card 3 (user's choice): a CPU with nothing to run halts at once and is
-// woken by the kick, instead of spinning the idle poll window first. On the
-// user's i9 9 spins in 10 ended in a halt anyway (445 s spun for nothing in
-// 36 minutes); a wake from a halt costs 2-4 us there.
+// Card 3 chose "halt at once until the kick"; in QEMU that alone made a
+// futex wake round trip 2-3x slower and woke CPUs 25-45 % more often: every
+// ping-pong wake paid a halt wake that the idle poll used to catch. Card 5
+// ("que lo decida lo aprendido"): each CPU learns whether its idle polls pay.
+// A poll that caught a wake, or a halt that ended inside the window (a poll
+// would have caught it), counts for polling; a poll that ran out, or a halt
+// longer than the window, for halting at once. Polls go ahead while the
+// score says they mostly pay; one idle pass in `IDLE_CONTROL_EVERY` polls
+// whatever the score says, as a control that keeps it honest. On the user's
+// i9 9 spins in 10 ended in a halt anyway (445 s spun for nothing in 36
+// minutes), so there it should learn to halt at once.
 
+/// One idle pass in this many spins the window anyway, as a control.
+pub const IDLE_CONTROL_EVERY: u32 = 16;
+/// Score from which the idle poll is spun: a poll pays at least about a
+/// third of the time.
+pub const IDLE_POLL_SCORE: u8 = 96;
+
+static IDLE_SCORE: [AtomicU8; MAX_CORE_NUM] = [const { AtomicU8::new(128) }; MAX_CORE_NUM];
+static IDLE_TICK: [AtomicU32; MAX_CORE_NUM] = [const { AtomicU32::new(0) }; MAX_CORE_NUM];
 static IDLE_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static IDLE_POLLED: AtomicU64 = AtomicU64::new(0);
+static IDLE_CONTROL: AtomicU64 = AtomicU64::new(0);
 
-/// Whether this CPU spins its idle window now: never with the rule on.
+/// The score after one idle pass: a pass a poll caught (or would have)
+/// moves it an eighth of the way to 255, one it did not an eighth to 0.
+pub fn idle_score_next(score: u8, poll_pays: bool) -> u8 {
+    if poll_pays {
+        score + (255 - score) / 8
+    } else {
+        score - score / 8
+    }
+}
+
+/// Whether this CPU spins its idle window now: always with the rule off;
+/// with it on, when the CPU learned that its polls pay, or as a control.
 #[inline]
-pub(crate) fn idle_poll_now() -> bool {
-    if !idle_rule_on() {
+pub(crate) fn idle_poll_now(cpu: usize) -> bool {
+    if !idle_rule_on() || cpu >= MAX_CORE_NUM {
+        return true;
+    }
+    if IDLE_TICK[cpu].fetch_add(1, Ordering::Relaxed) % IDLE_CONTROL_EVERY == 0 {
+        IDLE_CONTROL.fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    if IDLE_SCORE[cpu].load(Ordering::Relaxed) >= IDLE_POLL_SCORE {
+        IDLE_POLLED.fetch_add(1, Ordering::Relaxed);
         return true;
     }
     IDLE_SKIPPED.fetch_add(1, Ordering::Relaxed);
     false
 }
 
-/// Idle spins the rule left out.
-pub fn idle_stats() -> u64 {
-    IDLE_SKIPPED.load(Ordering::Relaxed)
+/// What one idle pass of `cpu` taught: a poll caught a wake, or a halt
+/// ended inside the poll window (`true`), or neither.
+#[inline]
+pub(crate) fn note_idle_outcome(cpu: usize, poll_pays: bool) {
+    if !idle_rule_on() || cpu >= MAX_CORE_NUM {
+        return;
+    }
+    let s = &IDLE_SCORE[cpu];
+    s.store(
+        idle_score_next(s.load(Ordering::Relaxed), poll_pays),
+        Ordering::Relaxed,
+    );
+}
+
+/// `(idle passes that halted at once, that polled by what was learned, that
+/// polled as a control)`.
+pub fn idle_stats() -> (u64, u64, u64) {
+    (
+        IDLE_SKIPPED.load(Ordering::Relaxed),
+        IDLE_POLLED.load(Ordering::Relaxed),
+        IDLE_CONTROL.load(Ordering::Relaxed),
+    )
 }
 
 // ── rule 2, learned: spread a new task, or leave it by its spawner? ────────
@@ -713,6 +768,20 @@ pub fn eclipse_rule_stats() -> (u64, u64, u64, u64, u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_idle_score_climbs_on_hits_and_falls_on_misses() {
+        assert_eq!(idle_score_next(128, true), 143);
+        assert_eq!(idle_score_next(128, false), 112);
+        assert_eq!(idle_score_next(255, true), 255);
+        assert_eq!(idle_score_next(0, false), 0);
+        // Three misses in a row from the start put a CPU under the bar.
+        let s = (0..3).fold(128, |s, _| idle_score_next(s, false));
+        assert!(s < IDLE_POLL_SCORE);
+        // and a handful of hits bring it back.
+        let s = (0..3).fold(s, |s, _| idle_score_next(s, true));
+        assert!(s >= IDLE_POLL_SCORE);
+    }
 
     #[test]
     fn keep_limit_follows_the_measured_wake_cost() {

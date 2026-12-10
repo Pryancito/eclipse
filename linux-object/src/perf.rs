@@ -997,11 +997,12 @@ pub fn kernel_report() -> String {
                 skipped
             );
         }
-        if let Some(skipped_spins) = kernel_hal::kstats::eclipse_idle_stats() {
+        if let Some((halted, polled, control)) = kernel_hal::kstats::eclipse_idle_stats() {
             let _ = writeln!(
                 out,
-                "sched eclipse idle: halts at once, {} idle spins left out",
-                skipped_spins
+                "sched eclipse idle: learned per CPU, {} idle passes halted at once, {} spun \
+                 the poll window because it pays, {} spun it as a control",
+                halted, polled, control
             );
         }
         if spread {

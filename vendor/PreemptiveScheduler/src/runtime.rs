@@ -1669,6 +1669,11 @@ pub(crate) fn halt_wake_cost_ns() -> u64 {
     HALT_WAKE_COST_NS.load(Ordering::Relaxed)
 }
 
+/// The idle poll window in use, ns (0: no poll).
+pub(crate) fn poll_window_ns() -> u64 {
+    poll_window_now()
+}
+
 fn poll_window_now() -> u64 {
     let cap = HALT_POLL_NS.load(Ordering::Relaxed);
     if cap == 0 || !HALT_POLL_FIT.load(Ordering::Relaxed) {
@@ -1756,8 +1761,9 @@ pub(crate) fn halt_poll(cpu: usize, ready: impl Fn() -> bool, stop: impl Fn() ->
     if window == 0 || cpu >= MAX_CORE_NUM {
         return false;
     }
-    // `SCHED=eclipse` idle rule: halt at once, the kick wakes it.
-    if !crate::eclipse_rules::idle_poll_now() {
+    // `SCHED=eclipse` idle rule: halt at once when this CPU learned that its
+    // polls do not pay; the kick wakes it.
+    if !crate::eclipse_rules::idle_poll_now(cpu) {
         return false;
     }
     let Some(start) = now_ns() else {
@@ -1812,6 +1818,7 @@ pub(crate) fn halt_poll(cpu: usize, ready: impl Fn() -> bool, stop: impl Fn() ->
         }
     }
     POLLING_CPUS.fetch_and(!bit, Ordering::SeqCst);
+    crate::eclipse_rules::note_idle_outcome(cpu, found);
     if found {
         HALT_POLL_HITS.fetch_add(1, Ordering::Relaxed);
     } else {

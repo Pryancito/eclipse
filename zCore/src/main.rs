@@ -456,7 +456,7 @@ fn primary_main(config: kernel_hal::KernelConfig) {
         // Eclipse's own scheduling rules, designed from `/proc/perf/cpu` on
         // real hardware (see `executor::set_eclipse_rules`): off by default;
         // `SCHED=eclipse` turns on what the user chose card by card: wake
-        // (learned), spread (learned), weak, idle (halt at once) and learn
+        // (learned), spread (learned), weak, idle (learned: halt at once or poll) and learn
         // (a per-program profile that only measures).
         // `SCHED.<rule>=0` turns one back off, `SCHED.<rule>=1` turns just
         // that one on, to A/B them on one image. The steal budget is NOT in
@@ -474,11 +474,12 @@ fn primary_main(config: kernel_hal::KernelConfig) {
                 kernel_hal::cmdline::flag(&options.cmdline, "SCHED.steal"),
             );
             executor::set_eclipse_rules(wake, spread, weak, steal);
-            // Card 3: an idle CPU halts at once, without the idle poll.
+            // Cards 3 and 5: an idle CPU halts at once, without the idle poll,
+            // unless it learned that its polls catch their wakes.
             let idle = rule("SCHED.idle");
             executor::set_eclipse_idle_rule(idle);
             if idle {
-                klog_info!("Eclipse: an idle CPU halts at once (SCHED.idle)");
+                klog_info!("Eclipse: an idle CPU halts at once unless it learned that its polls pay (SCHED.idle)");
             }
             // Card 4: a profile per program, measurement only (the
             // `programs` block of `/proc/perf/cpu`).

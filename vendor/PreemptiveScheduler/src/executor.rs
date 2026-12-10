@@ -3277,7 +3277,9 @@ impl Executor {
                         if crate::eclipse_rules::wake_rule_on() {
                             crate::eclipse_rules::send_deferred_wake();
                         }
-                        let halt_from = if crate::eclipse_rules::spread_rule_on() {
+                        let halt_from = if crate::eclipse_rules::spread_rule_on()
+                            || crate::eclipse_rules::idle_rule_on()
+                        {
                             crate::runtime::now_ns_pub()
                         } else {
                             None
@@ -3287,6 +3289,12 @@ impl Executor {
                         critical.set(true);
                         if let (Some(from), Some(to)) = (halt_from, crate::runtime::now_ns_pub()) {
                             crate::eclipse_rules::note_halt(cpu, from, to);
+                            // Idle rule: a halt that ended inside the poll
+                            // window is a wake a poll would have caught.
+                            crate::eclipse_rules::note_idle_outcome(
+                                cpu,
+                                to.saturating_sub(from) < crate::runtime::poll_window_ns(),
+                            );
                         }
                         // Whatever ended the halt, the frames parked here
                         // look once before the next: a wait's deadline is
