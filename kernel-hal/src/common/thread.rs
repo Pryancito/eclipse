@@ -4,8 +4,13 @@ use core::time::Duration;
 use super::future::{SleepFuture, YieldFuture};
 
 /// Sleeps until the specified of time.
-pub async fn sleep_until(deadline: Duration) {
-    SleepFuture::new(deadline).await
+///
+/// A plain function returning the future, not an `async fn`, so that it can
+/// be `#[track_caller]`: the line that called it is what `/proc/perf/kernel`
+/// "timer why" names when the sleep's timer fires.
+#[track_caller]
+pub fn sleep_until(deadline: Duration) -> impl core::future::Future<Output = ()> {
+    SleepFuture::new(deadline)
 }
 
 /// Yields execution back to the async runtime, by the task's own choice.

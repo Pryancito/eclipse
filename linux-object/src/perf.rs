@@ -1276,6 +1276,8 @@ pub fn kernel_report() -> String {
             pending, strays
         );
     }
+    // Why each timer interrupt fired, per CPU, and which callbacks ran.
+    kernel_hal::timer_why::render(&mut out, uptime_s);
     // Tick gaps: the time between consecutive ticks on one busy CPU, which
     // should never exceed the 4 ms period by much. A gap of tens of ms is a
     // CPU that did not run -- under KVM a vCPU the host descheduled, on

@@ -231,10 +231,37 @@ impl UeventSocket {
             if let Err(e) = crate::process::check_signals() {
                 return (Err(e), none);
             }
-            kernel_hal::thread::sleep_until(
-                kernel_hal::timer::timer_now() + core::time::Duration::from_millis(5),
-            )
-            .await;
+            if kernel_hal::nohz::part(kernel_hal::nohz::UEVENT) {
+                // `NOHZ=1`: wait on the socket's own bus, which `broadcast`
+                // sets for every message, instead of looking every 5 ms: an
+                // `eclipse-init --watch-devices` alone took 200 timer
+                // interrupts a second on an idle machine. The wait ends with
+                // `EINTR` for a signal by itself.
+                //
+                // `READABLE` is cleared here under the queue's lock when the
+                // queue is empty: `take` returns before clearing it when it
+                // finds nothing, and a reader that took the last message
+                // between a `broadcast`'s push and its `set` leaves the bit
+                // up over an empty queue, which would turn this wait into a
+                // spin. `broadcast` sets the bit after its push, so a message
+                // pushed after this check sets it again.
+                {
+                    let queue = self.inner.queue.lock();
+                    if queue.is_empty() {
+                        self.inner.bus.lock().clear(Event::READABLE);
+                    }
+                }
+                if let Err(e) =
+                    crate::sync::wait_for_event(self.inner.bus.clone(), Event::READABLE).await
+                {
+                    return (Err(e), none);
+                }
+            } else {
+                kernel_hal::thread::sleep_until(
+                    kernel_hal::timer::timer_now() + core::time::Duration::from_millis(5),
+                )
+                .await;
+            }
         }
     }
 
