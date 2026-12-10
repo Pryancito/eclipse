@@ -36,7 +36,14 @@ pub(crate) use file::{Flock, F_GETLK, F_OFD_GETLK, F_OFD_SETLK, F_SETLK};
 /// Shared with `restart`, which reports on the two lock commands that wait:
 /// `sys_fcntl` is what decides it, so the numbers live there and not twice.
 pub(crate) use file::{F_OFD_SETLKW, F_SETLKW};
-#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "none",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )
+))]
 mod kvm;
 mod mount;
 #[cfg(target_arch = "x86_64")]

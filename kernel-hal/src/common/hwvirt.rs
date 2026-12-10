@@ -146,6 +146,101 @@ pub fn cpuinfo_flag(v: &Result<HwVirt, NoHwVirt>) -> Option<&'static str> {
     }
 }
 
+/// A RISC-V guest's load or store, decoded for MMIO emulation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RvAccess {
+    /// Bytes: 1, 2, 4 or 8.
+    pub len: u8,
+    pub write: bool,
+    /// The destination (load) or source (store) register, x0..x31.
+    pub reg: u8,
+    /// A load that sign-extends (LB, LH, LW).
+    pub signed: bool,
+    /// The instruction's length: 2 (compressed) or 4.
+    pub insn_len: u8,
+}
+
+/// Decode the integer load or store `insn` (RV64, with the C extension's
+/// compressed forms). `None` for anything else (floating-point loads and
+/// stores, atomics...), which the kernel does not emulate on MMIO.
+pub fn riscv_decode_access(insn: u32) -> Option<RvAccess> {
+    if insn & 3 != 3 {
+        let c = insn & 0xffff;
+        let funct3 = (c >> 13) & 7;
+        let rprime = (((c >> 2) & 7) + 8) as u8;
+        let acc = |len, write, reg, signed| RvAccess {
+            len,
+            write,
+            reg,
+            signed,
+            insn_len: 2,
+        };
+        return match (c & 3, funct3) {
+            (0, 2) => Some(acc(4, false, rprime, true)),  // C.LW
+            (0, 3) => Some(acc(8, false, rprime, false)), // C.LD
+            (0, 6) => Some(acc(4, true, rprime, false)),  // C.SW
+            (0, 7) => Some(acc(8, true, rprime, false)),  // C.SD
+            (2, 2) | (2, 3) => {
+                // C.LWSP, C.LDSP (rd != 0)
+                let rd = ((c >> 7) & 0x1f) as u8;
+                (rd != 0).then(|| acc(if funct3 == 2 { 4 } else { 8 }, false, rd, funct3 == 2))
+            }
+            (2, 6) | (2, 7) => Some(acc(
+                if funct3 == 6 { 4 } else { 8 },
+                true,
+                ((c >> 2) & 0x1f) as u8,
+                false,
+            )), // C.SWSP, C.SDSP
+            _ => None,
+        };
+    }
+    let funct3 = (insn >> 12) & 7;
+    match insn & 0x7f {
+        0x03 => {
+            let (len, signed) = match funct3 {
+                0 => (1, true),
+                1 => (2, true),
+                2 => (4, true),
+                3 => (8, false),
+                4 => (1, false),
+                5 => (2, false),
+                6 => (4, false),
+                _ => return None,
+            };
+            Some(RvAccess {
+                len,
+                write: false,
+                reg: ((insn >> 7) & 0x1f) as u8,
+                signed,
+                insn_len: 4,
+            })
+        }
+        0x23 if funct3 <= 3 => Some(RvAccess {
+            len: 1 << funct3,
+            write: true,
+            reg: ((insn >> 20) & 0x1f) as u8,
+            signed: false,
+            insn_len: 4,
+        }),
+        _ => None,
+    }
+}
+
+/// The instruction a guest-page fault describes in `htinst`, as a plain
+/// instruction for [`riscv_decode_access`]: a transformed load or store
+/// (bit 0 set) has bits 1:0 = 0b01, and bit 1 clear when the original was
+/// compressed. `None` when `htinst` says nothing (0) or names an implicit
+/// access (a guest page-table walk).
+pub fn riscv_htinst_access(htinst: u64) -> Option<RvAccess> {
+    if htinst & 1 == 0 {
+        return None;
+    }
+    let compressed = htinst & 2 == 0;
+    let mut a = riscv_decode_access((htinst as u32) | 3)?;
+    a.insn_len = if compressed { 2 } else { 4 };
+    Some(a)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,6 +340,34 @@ mod tests {
             Some("vmx")
         );
         assert_eq!(cpuinfo_flag(&Err(NoHwVirt::Absent)), None);
+    }
+    #[test]
+    fn riscv_loads_and_stores() {
+        // lw a1, 0(a0)
+        let a = riscv_decode_access(0x0005_2583).unwrap();
+        assert_eq!(
+            (a.len, a.write, a.reg, a.signed, a.insn_len),
+            (4, false, 11, true, 4)
+        );
+        // sd a1, 8(a0)
+        let a = riscv_decode_access(0x00b5_3423).unwrap();
+        assert_eq!((a.len, a.write, a.reg, a.insn_len), (8, true, 11, 4));
+        // lbu a2, 0(a0)
+        let a = riscv_decode_access(0x0005_4603).unwrap();
+        assert_eq!((a.len, a.signed, a.reg), (1, false, 12));
+        // c.lw a1, 0(a0) = 0x410c; c.sw a1, 0(a0) = 0xc10c
+        let a = riscv_decode_access(0x410c).unwrap();
+        assert_eq!((a.len, a.write, a.reg, a.insn_len), (4, false, 11, 2));
+        let a = riscv_decode_access(0xc10c).unwrap();
+        assert_eq!((a.len, a.write, a.reg, a.insn_len), (4, true, 11, 2));
+        // fld, amoadd: not emulated
+        assert_eq!(riscv_decode_access(0x0005_3587), None);
+        assert_eq!(riscv_decode_access(0x00b5_202f), None);
+        // htinst of the compressed c.sw: transformed to sw with bit 1 clear.
+        let t = (0xc10c_u64 & 0) | 0x00b5_2021;
+        let a = riscv_htinst_access(t).unwrap();
+        assert_eq!((a.len, a.write, a.reg, a.insn_len), (4, true, 11, 2));
+        assert_eq!(riscv_htinst_access(0x3000), None);
     }
 }
 

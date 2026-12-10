@@ -23,16 +23,10 @@ impl Syscall<'_> {
         if let Some(file) = file_like.downcast_ref::<File>() {
             file.inode().downcast_ref::<KvmDev>()?;
             return Some(match cmd {
-                ioc::CREATE_VM => {
-                    // Machine type 0 only.
-                    if arg != 0 {
-                        return Some(Err(LxError::EINVAL));
-                    }
-                    match VmFd::new() {
-                        Ok(vm) => self.linux_process().add_file(vm).map(|fd| fd.into()),
-                        Err(e) => Err(e),
-                    }
-                }
+                ioc::CREATE_VM => match kvm::create_vm(arg) {
+                    Ok(vm) => self.linux_process().add_file(vm).map(|fd| fd.into()),
+                    Err(e) => Err(e),
+                },
                 _ => kvm::kvm_dev_ioctl(cmd, arg),
             });
         }

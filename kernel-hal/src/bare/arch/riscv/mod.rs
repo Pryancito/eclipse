@@ -8,6 +8,7 @@ pub mod interrupt;
 pub mod mem;
 pub mod sbi;
 pub mod timer;
+pub mod vcpu;
 pub mod virt;
 pub mod vm;
 

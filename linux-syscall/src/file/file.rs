@@ -2412,7 +2412,14 @@ impl Syscall<'_> {
         }
         // `/dev/kvm` and its VM and vCPU fds: new fds, and `KVM_RUN`, which
         // has to be able to yield and stop for a signal (see `kvm.rs`).
-        #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+        #[cfg(all(
+            target_os = "none",
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "riscv64"
+            )
+        ))]
         if let Some(ret) = self.sys_kvm_ioctl(&file_like, request, arg1).await {
             return ret;
         }
