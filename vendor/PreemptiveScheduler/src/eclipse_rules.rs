@@ -64,6 +64,12 @@ pub(crate) fn wake_rule_on() -> bool {
     WAKE_ON.load(Ordering::Relaxed)
 }
 
+/// Rule 1's habits are learned when rule 1 uses them, and when rule 2 does.
+#[inline]
+pub(crate) fn learn_on() -> bool {
+    WAKE_ON.load(Ordering::Relaxed) || SPREAD_ON.load(Ordering::Relaxed)
+}
+
 #[inline]
 pub(crate) fn weak_rule_on() -> bool {
     WEAK_ON.load(Ordering::Relaxed)
@@ -303,6 +309,57 @@ pub(crate) fn core_busy(cpu: usize, siblings: u64, sleeping_mask: u64) -> u32 {
     total
 }
 
+// ── rule 2, learned: spread a new task, or leave it by its spawner? ────────
+//
+// A task that wakes a task on another CPU and blocks right after (rule 1's
+// habit score) hands its work over: what it spawns is its partner, and
+// spreading the two over cores turns every hand-over into a cross-core
+// wake (in QEMU the fixed spread made a pipe round trip under load 2.7-4x
+// slower). Such a spawner's children are placed as before; any other's go
+// to the least busy physical core. The decision feeds back on itself: a
+// pair split by the spread gives its spawner cross-CPU wakes it blocks
+// right after, raising the score, so its next children stay. One spawn in
+// `SPREAD_CONTROL_EVERY` is placed the fixed way as a control.
+
+/// One spawn in this many is placed as before, as a control.
+pub const SPREAD_CONTROL_EVERY: u32 = 16;
+static SPREAD_TICK: [AtomicU32; MAX_CORE_NUM] = [const { AtomicU32::new(0) }; MAX_CORE_NUM];
+static SPREAD_SPREAD: AtomicU64 = AtomicU64::new(0);
+static SPREAD_TOGETHER: AtomicU64 = AtomicU64::new(0);
+static SPREAD_CONTROL: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the task being spawned on this CPU now goes to the least busy
+/// physical core (true) or is placed as before (false).
+pub(crate) fn spread_this_spawn() -> bool {
+    if !spread_rule_on() {
+        return false;
+    }
+    let cpu = crate::arch::cpu_id() as usize;
+    if cpu >= MAX_CORE_NUM {
+        return false;
+    }
+    if SPREAD_TICK[cpu].fetch_add(1, Ordering::Relaxed) % SPREAD_CONTROL_EVERY == 0 {
+        SPREAD_CONTROL.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    let spawner = CUR_TASK[cpu].load(Ordering::Relaxed);
+    if spawner != 0 && sync_score(cpu, spawner - 1) >= SYNC_SCORE_KEEP {
+        SPREAD_TOGETHER.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    SPREAD_SPREAD.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// `(spawns spread, spawns left by a hand-over spawner, control spawns)`.
+pub fn spread_stats() -> (u64, u64, u64) {
+    (
+        SPREAD_SPREAD.load(Ordering::Relaxed),
+        SPREAD_TOGETHER.load(Ordering::Relaxed),
+        SPREAD_CONTROL.load(Ordering::Relaxed),
+    )
+}
+
 // ── rule 1: a wake that stays with a waker about to block ───────────────────
 
 /// A waker counts as "about to block" when its poll ends blocked within this
@@ -439,7 +496,7 @@ fn sync_score(cpu: usize, task: u64) -> u8 {
 /// A poll of `task` is starting on `cpu`.
 #[inline]
 pub(crate) fn poll_begin(cpu: usize, task: u64) {
-    if !wake_rule_on() || cpu >= MAX_CORE_NUM {
+    if !learn_on() || cpu >= MAX_CORE_NUM {
         return;
     }
     // A kept wake no poll end took (a frame that parked half way and was
@@ -457,7 +514,7 @@ pub(crate) fn poll_begin(cpu: usize, task: u64) {
 /// this poll goes back to user mode or ends, unless it takes the task
 /// itself.
 pub(crate) fn keep_cross_wake(cpu: usize, owner: usize, owner_halted: bool) -> bool {
-    if !wake_rule_on() || cpu >= MAX_CORE_NUM || owner >= MAX_CORE_NUM {
+    if !learn_on() || cpu >= MAX_CORE_NUM || owner >= MAX_CORE_NUM {
         return false;
     }
     let cur = CUR_TASK[cpu].load(Ordering::Relaxed);
@@ -469,7 +526,8 @@ pub(crate) fn keep_cross_wake(cpu: usize, owner: usize, owner_halted: bool) -> b
             WOKE_AT[cpu].store(now.max(1), Ordering::Relaxed);
         }
     }
-    if !owner_halted
+    if !wake_rule_on()
+        || !owner_halted
         || !crate::sync_wake::sync_wake_enabled()
         || DEFERRED[cpu].load(Ordering::Relaxed) != 0
         || sync_score(cpu, cur - 1) < SYNC_SCORE_KEEP
@@ -504,7 +562,7 @@ pub(crate) fn keep_cross_wake(cpu: usize, owner: usize, owner_halted: bool) -> b
 /// The poll on `cpu` ended, `blocked` or not: learn from it, and hand back
 /// the CPU a kept wake still owes an interrupt to.
 pub(crate) fn poll_end(cpu: usize, blocked: bool) -> Option<usize> {
-    if !wake_rule_on() || cpu >= MAX_CORE_NUM {
+    if !learn_on() || cpu >= MAX_CORE_NUM {
         return None;
     }
     let cur = CUR_TASK[cpu].swap(0, Ordering::Relaxed);
@@ -579,7 +637,7 @@ pub fn send_deferred_wake() {
 /// in the idle loop of the next executor, with no poll to end -- would be
 /// kept for a poll that is not running, and nothing would ever send it.
 pub(crate) fn poll_parked() {
-    if !wake_rule_on() {
+    if !learn_on() {
         return;
     }
     let cpu = crate::arch::cpu_id() as usize;
