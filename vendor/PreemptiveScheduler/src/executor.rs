@@ -2741,6 +2741,15 @@ impl Executor {
             {
                 polls_since_weak = 0;
                 SCHED_WEAK_TURN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                // A wake the last poll kept (`SCHED=eclipse` rule 1) waits
+                // for the sync pick below, which this turn skips: other
+                // executors run, this CPU may halt, and the woken task's
+                // halted CPU would sleep on with it (the served disk went
+                // 20 s without an answer in QEMU). Send it now.
+                if let Some(owner) = kept_wake.take() {
+                    crate::eclipse_rules::note_kept_late();
+                    crate::runtime::maybe_send_resched_ipi(owner as u8);
+                }
                 critical.set(false);
                 crate::runtime::sched_yield();
                 critical.set(true);
