@@ -956,6 +956,8 @@ pub static PROBE_ENTRIES: AtomicU64 = AtomicU64::new(0);
 pub static PROBE_FLUSHES: AtomicU64 = AtomicU64::new(0);
 pub static PROBE_INVEPTS: AtomicU64 = AtomicU64::new(0);
 pub static PROBE_INVEPT_FAILS: AtomicU64 = AtomicU64::new(0);
+/// Mode 6 (VPID 1 + INVVPID all-context when due) got VPID.
+pub static PROBE_VPID_ON: AtomicU64 = AtomicU64::new(0);
 
 /// IA32_VMX_EPT_VPID_CAP, for the probe's report.
 pub fn probe_ept_cap() -> u64 {
@@ -1074,7 +1076,19 @@ unsafe fn vmx_run_test(
         if flags & VMX_FAIL_FLAGS != 0 {
             return Err(GuestRunError::Hw("vmptrld", 0));
         }
-        vmx_setup(root, mt).map_err(hw)
+        let h = vmx_setup(root, mt).map_err(hw)?;
+        if PROBE_MODE.load(Ordering::Relaxed) == 6 {
+            let allowed = (rdmsr(IA32_VMX_PROCBASED_CTLS2) >> 32) as u32;
+            if allowed & (1 << 5) != 0 {
+                let p2 = vmread(vmcs::PROC_CONTROLS2) | (1 << 5);
+                vmwrite(vmcs::PROC_CONTROLS2, p2).map_err(|f| GuestRunError::Hw("vmwrite", f))?;
+                vmwrite(0x0000, 1).map_err(|f| GuestRunError::Hw("vmwrite", f))?;
+                PROBE_VPID_ON.store(1, Ordering::Relaxed);
+            } else {
+                PROBE_VPID_ON.store(0, Ordering::Relaxed);
+            }
+        }
+        Ok(h)
     })?;
     let mut launched = false;
     let mut rax = 0u64;
@@ -1092,7 +1106,25 @@ unsafe fn vmx_run_test(
             2 if flush => types[0] = 2,
             3 if flush => types = [1, 2],
             4 => types[0] = invept_type,
+            5 | 6 if flush => types[0] = invept_type,
             _ => {}
+        }
+        if mode == 6 && flush && PROBE_VPID_ON.load(Ordering::Relaxed) != 0 {
+            // INVVPID all-context (type 2): linear and combined mappings.
+            let vdesc: [u64; 2] = [1, 0];
+            let fl: u64;
+            core::arch::asm!(
+                "invvpid {t}, [{d}]",
+                "pushfq",
+                "pop {fl}",
+                t = in(reg) 2u64,
+                d = in(reg) &vdesc,
+                fl = lateout(reg) fl,
+            );
+            PROBE_INVEPTS.fetch_add(100, Ordering::Relaxed);
+            if fl & VMX_FAIL_FLAGS != 0 {
+                PROBE_INVEPT_FAILS.fetch_add(100, Ordering::Relaxed);
+            }
         }
         for t in types.iter().copied().filter(|&t| t != 0) {
             let fl: u64;

@@ -161,7 +161,7 @@ pub fn ept_probe_at_boot() {
     use core::sync::atomic::Ordering::Relaxed;
     use kernel_hal::virt as v;
     warn!("[kvm] eptprobe: ept_cap={:#x}", v::probe_ept_cap());
-    for mode in 0..5u8 {
+    for mode in 0..7u8 {
         v::PROBE_MODE.store(mode, Relaxed);
         if let Err(e) = ept_probe_mode(mode) {
             warn!("[kvm] eptprobe mode={} error {:?}", mode, e);
@@ -209,11 +209,17 @@ fn ept_probe_mode(mode: u8) -> Result<(), SelftestError> {
     ram.write(t.data_gpa, &FIRST.to_le_bytes())?;
     stats();
     let run = |n: &mut usize| {
-        kernel_hal::virt::run_test_guest(guest.root(), guest.tlb(), &mut |gpa, access| {
+        let mut log = alloc::string::String::new();
+        let r = kernel_hal::virt::run_test_guest(guest.root(), guest.tlb(), &mut |gpa, access| {
             *n += 1;
+            log += &alloc::format!(" {:#x}/{:?}", gpa, access);
             guest.handle_fault(gpa, access).is_ok()
         })
-        .map_err(SelftestError::Run)
+        .map_err(SelftestError::Run);
+        if !log.is_empty() {
+            warn!("[kvm] eptprobe mode={} faults:{}", mode, log);
+        }
+        r
     };
     let mut faults = 0;
     let first = run(&mut faults)?;
@@ -226,6 +232,17 @@ fn ept_probe_mode(mode: u8) -> Result<(), SelftestError> {
     let mut old: (Arc<VmObject>, usize) = (ram.clone(), t.data_gpa);
     let mut keep = alloc::vec::Vec::new();
     for cycle in 0..4u32 {
+        if mode == 5 {
+            // Read the data page through a linear address this guest never
+            // used: PDE n+1 maps 4 MiB more onto guest-physical 0, so a
+            // stale TLB entry for linear 0x3000 cannot answer.
+            let pde = (cycle as usize + 1) * 4;
+            ram.write(0x2000 + pde, &[0x83, 0, 0, 0])?;
+            let lin = ((cycle + 1) << 22) | 0x3000;
+            let mut code = [0xa1u8, 0, 0, 0, 0, 0xf4];
+            code[1..5].copy_from_slice(&lin.to_le_bytes());
+            ram.write(t.code_gpa, &code)?;
+        }
         let want = 0x5eed_0010 + cycle;
         let marker = 0xdead_0000 + cycle;
         let gen0 = guest.tlb().generation();
@@ -251,8 +268,9 @@ fn ept_probe_mode(mode: u8) -> Result<(), SelftestError> {
             "WRONG"
         };
         warn!(
-            "[kvm] eptprobe mode={} cycle={} read={:#x} want={:#x} {} refaults={} entries={} flushes={} invept={} invept_fail={} gen {}->{}",
-            mode, cycle, got, want, verdict, refaults, e, f, i, x, gen0, gen1
+            "[kvm] eptprobe mode={} cycle={} read={:#x} want={:#x} {} refaults={} entries={} flushes={} invept={} invept_fail={} gen {}->{} vpid={}",
+            mode, cycle, got, want, verdict, refaults, e, f, i, x, gen0, gen1,
+            v::PROBE_VPID_ON.load(Relaxed)
         );
         keep.push(old.0.clone());
         old = (next, 0);
