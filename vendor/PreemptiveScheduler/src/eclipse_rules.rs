@@ -940,15 +940,31 @@ pub fn eclipse_rule_stats() -> (u64, u64, u64, u64, u64, u64, u64) {
 #[cfg(test)]
 pub(crate) fn reset_for_test() {
     use Ordering::SeqCst as S;
-    for f in [&WEAK_ON, &STEAL_ON, &WAKE_ON, &IDLE_ON, &SPREAD_ON, &OWED_ON] {
+    for f in [
+        &WEAK_ON, &STEAL_ON, &WAKE_ON, &IDLE_ON, &SPREAD_ON, &OWED_ON,
+    ] {
         f.store(false, S);
     }
     WAKE_AFTER_HOOK.store(0, S);
     for c in [
-        &WEAK_DEFERRED, &WEAK_EMPTY_TOTAL, &OWED_GIVEN, &OWED_SKIPPED, &OWED_CONTROL,
-        &STEAL_SKIPPED, &IDLE_SKIPPED, &IDLE_POLLED, &IDLE_CONTROL, &SPREAD_SPREAD,
-        &SPREAD_TOGETHER, &SPREAD_CONTROL, &JOIN_DUE, &JOIN_CONTROL, &SYNC_KEPT, &SYNC_LATE,
-        &SYNC_CONTROL, &SYNC_DROPPED,
+        &WEAK_DEFERRED,
+        &WEAK_EMPTY_TOTAL,
+        &OWED_GIVEN,
+        &OWED_SKIPPED,
+        &OWED_CONTROL,
+        &STEAL_SKIPPED,
+        &IDLE_SKIPPED,
+        &IDLE_POLLED,
+        &IDLE_CONTROL,
+        &SPREAD_SPREAD,
+        &SPREAD_TOGETHER,
+        &SPREAD_CONTROL,
+        &JOIN_DUE,
+        &JOIN_CONTROL,
+        &SYNC_KEPT,
+        &SYNC_LATE,
+        &SYNC_CONTROL,
+        &SYNC_DROPPED,
     ] {
         c.store(0, S);
     }
@@ -1014,7 +1030,13 @@ pub(crate) fn set_sync_score_for_test(cpu: usize, task: u64, score: u8) {
 /// is the learned one.
 #[cfg(test)]
 pub(crate) fn skip_controls_for_test(cpu: usize) {
-    for t in [&OWED_TICK, &IDLE_TICK, &SPREAD_TICK, &JOIN_TICK, &CONTROL_TICK] {
+    for t in [
+        &OWED_TICK,
+        &IDLE_TICK,
+        &SPREAD_TICK,
+        &JOIN_TICK,
+        &CONTROL_TICK,
+    ] {
         t[cpu].store(1, Ordering::SeqCst);
     }
 }
@@ -1027,6 +1049,11 @@ pub(crate) fn busy_for_test(cpu: usize) -> u32 {
 #[cfg(test)]
 pub(crate) fn idle_score_for_test(cpu: usize) -> u8 {
     IDLE_SCORE[cpu].load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(crate) fn set_busy_for_test(cpu: usize, permille: u32) {
+    BUSY_AVG[cpu].store(permille, Ordering::SeqCst);
 }
 
 #[cfg(test)]

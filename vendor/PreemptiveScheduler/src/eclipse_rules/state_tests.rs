@@ -60,7 +60,6 @@ impl Rules {
     /// sets the CPU itself).
     pub(crate) fn under_lock() -> Rules {
         reset_for_test();
-        crate::prog_profile::set_prog_profile(false);
         NOW.store(1_000_000_000, SeqCst);
         ARMED.lock().unwrap_or_else(|e| e.into_inner()).clear();
         IPIS.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -113,7 +112,6 @@ impl Rules {
 impl Drop for Rules {
     fn drop(&mut self) {
         reset_for_test();
-        crate::prog_profile::set_prog_profile(false);
         crate::runtime::swap_now_ns_hook_for_test(self.saved_clock);
         crate::runtime::swap_resched_ipi_sender_for_test(self.saved_ipi);
         crate::runtime::swap_halt_wake_cost_for_test(self.saved_cost);
@@ -138,7 +136,10 @@ fn las_reglas_nacen_apagadas_y_cada_una_se_enciende_sola() {
     assert!(wake_rule_on() && learn_on() && !spread_rule_on());
 
     set_eclipse_rules(false, true, false, false);
-    assert!(learn_on(), "rule 2 uses rule 1's habits, so it learns them too");
+    assert!(
+        learn_on(),
+        "rule 2 uses rule 1's habits, so it learns them too"
+    );
     assert!(spread_rule_on() && !wake_rule_on());
 
     set_eclipse_rules(false, false, true, true);
@@ -164,7 +165,11 @@ fn la_racha_de_turnos_vacios_crece_y_un_turno_util_la_corta() {
 
     note_weak_turn(2, true);
     assert_eq!(weak_empty_streak(2), 0);
-    assert_eq!(eclipse_rule_stats().0, 5, "a productive turn is not counted as empty");
+    assert_eq!(
+        eclipse_rule_stats().0,
+        5,
+        "a productive turn is not counted as empty"
+    );
 
     note_weak_turn(2, false);
     reset_weak_streak(2);
@@ -200,12 +205,18 @@ fn el_turno_debido_no_se_salta_con_la_regla_apagada_ni_sin_reloj() {
     // Weak rule off, owed rule off.
     assert!(!owed_turn_skip(1, Some(r.now())));
     set_eclipse_rules(false, false, true, false);
-    assert!(!owed_turn_skip(1, Some(r.now())), "card 7 is its own switch");
+    assert!(
+        !owed_turn_skip(1, Some(r.now())),
+        "card 7 is its own switch"
+    );
     set_owed_rule(true);
     set_eclipse_rules(false, false, false, false);
     assert!(!owed_turn_skip(1, Some(r.now())), "and it needs rule 3");
     set_eclipse_rules(false, false, true, false);
-    assert!(!owed_turn_skip(1, None), "no clock, no deadline to keep: give it");
+    assert!(
+        !owed_turn_skip(1, None),
+        "no clock, no deadline to keep: give it"
+    );
     assert!(!owed_turn_skip(MAX_CORE_NUM, Some(r.now())));
     assert!(r.armed().is_empty());
     assert_eq!(owed_turn_stats(), (0, 0, 0));
@@ -268,7 +279,11 @@ fn sin_temporizador_el_turno_debido_nunca_se_salta() {
     );
     assert_eq!(owed_turn_stats().1, 0);
     note_weak_turn_given(MAX_CORE_NUM, Some(1), Some(true));
-    assert_eq!(owed_turn_stats().0, 0, "a CPU past the table teaches nothing");
+    assert_eq!(
+        owed_turn_stats().0,
+        0,
+        "a CPU past the table teaches nothing"
+    );
 }
 
 // ── rule 4: steal scans with a budget ──────────────────────────────────────
@@ -326,7 +341,11 @@ fn con_la_regla_2_apagada_ningun_nucleo_parece_ocupado() {
     let r = Rules::new(0);
     note_halt(0, r.now(), r.now() + 1_000);
     assert_eq!(core_busy(0, 0b10, 0), 0);
-    assert_eq!(BUSY_SINCE[0].load(SeqCst), 0, "nothing is accounted with the rule off");
+    assert_eq!(
+        BUSY_SINCE[0].load(SeqCst),
+        0,
+        "nothing is accounted with the rule off"
+    );
 }
 
 #[test]
@@ -340,7 +359,11 @@ fn la_ocupacion_de_un_nucleo_se_promedia_por_periodos_y_suma_a_su_hermano() {
     assert_eq!(core_busy(2, 0, 0b100), 0);
     // Halts inside a period accumulate: 2.5 ms of halt in the first 5 ms.
     note_halt(2, t0 + 2_500_000, t0 + 5_000_000);
-    assert_eq!(BUSY_AVG[2].load(SeqCst), 0, "no fold before the period is over");
+    assert_eq!(
+        BUSY_AVG[2].load(SeqCst),
+        0,
+        "no fold before the period is over"
+    );
     // At 10 ms the period folds: 7.5 ms halted of 10, 25 % busy, a quarter
     // of the way from 0.
     note_halt(2, t0 + 5_000_000, t0 + 10_000_000);
@@ -355,7 +378,11 @@ fn la_ocupacion_de_un_nucleo_se_promedia_por_periodos_y_suma_a_su_hermano() {
     let sibling = BUSY_AVG[3].load(SeqCst);
     assert_eq!(sibling, busy_avg_next(0, 1000));
     assert_eq!(core_busy(2, 0b1000, 0b1100), own + sibling);
-    assert_eq!(core_busy(2, 0b1100, 0b1100), own + sibling, "a CPU is not its own sibling");
+    assert_eq!(
+        core_busy(2, 0b1100, 0b1100),
+        own + sibling,
+        "a CPU is not its own sibling"
+    );
 
     // A CPU that has not halted for three periods is counted fully busy,
     // unless it is asleep right now.
@@ -431,7 +458,11 @@ fn sin_aprender_nada_ni_se_guarda_ni_se_cuenta() {
     poll_begin(0, 7);
     assert!(!keep_cross_wake(0, 1, true));
     assert_eq!(poll_end(0, true), None);
-    assert_eq!(learned_for_test(0, 7), (0, 0), "learning is off with rules 1 and 2");
+    assert_eq!(
+        learned_for_test(0, 7),
+        (0, 0),
+        "learning is off with rules 1 and 2"
+    );
     poll_parked();
     // A wake outside any poll (from an interrupt) is never kept.
     set_eclipse_rules(true, false, false, false);
@@ -505,8 +536,8 @@ fn las_esperas_largas_de_lo_guardado_borran_el_habito() {
         ping(&r, 4, false, 1_000);
     }
     CONTROL_TICK[0].store(1, SeqCst); // past the control
-    // A kept wake that was sent late, after a whole window: far above what
-    // the interrupt would have cost.
+                                      // A kept wake that was sent late, after a whole window: far above what
+                                      // the interrupt would have cost.
     let (kept, owed) = ping(&r, 4, true, 1_000);
     assert!(kept);
     assert_eq!(owed, Some(1));
@@ -603,7 +634,11 @@ fn con_la_regla_1_apagada_la_vuelta_a_usuario_no_mira_nada() {
     let r = Rules::new(0);
     DEFERRED[0].store(2, SeqCst);
     flush_deferred_wake();
-    assert_eq!(deferred_for_test(0), Some(1), "rule 1 off: one load and out");
+    assert_eq!(
+        deferred_for_test(0),
+        Some(1),
+        "rule 1 off: one load and out"
+    );
     // Without a clock a held wake cannot be timed: it goes at once.
     set_eclipse_rules(true, false, false, false);
     r.sleeping(0b10);

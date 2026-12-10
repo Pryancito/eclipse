@@ -935,3 +935,72 @@ fn a_tick_records_the_observation_the_next_one_compares_against() {
         "el tick no apunta el reloj y el siguiente no puede distinguir congelado de corriendo"
     );
 }
+
+// ── the same rules, asked of a live thread ─────────────────────────────────
+
+fn host_now() -> u64 {
+    kernel_hal::timer::timer_now().as_nanos() as u64
+}
+
+/// A thread that has had most of the CPU in user mode lately goes behind
+/// the woken; one that has had less keeps its place. Read from the window
+/// that closed last, or from the one being counted.
+#[test]
+fn a_thread_that_had_most_of_the_cpu_lately_is_put_behind() {
+    let fresh = a_thread();
+    assert!(!fresh.sched_took_more_than_half(), "nada medido todavia");
+
+    // A closed window: 15 ms of user time in 20 ms.
+    let hog = a_thread();
+    let t0 = host_now() - 10 * SHARE_WINDOW_NS;
+    hog.sched_note_poll_end(t0);
+    hog.time_add(15_000_000);
+    // A poll end inside the window closes nothing.
+    hog.sched_note_poll_end(t0 + 5_000_000);
+    hog.sched_note_poll_end(t0 + SHARE_WINDOW_NS);
+    assert!(
+        hog.sched_took_more_than_half(),
+        "750 permille in the last window"
+    );
+
+    // A closed window at a quarter, and nothing since: it keeps its place.
+    let sharer = a_thread();
+    sharer.sched_note_poll_end(t0);
+    sharer.time_add(5_000_000);
+    sharer.sched_note_poll_end(t0 + SHARE_WINDOW_NS);
+    assert!(!sharer.sched_took_more_than_half());
+
+    // The window being counted: opened long ago, most of it spent running.
+    let runner = a_thread();
+    let start = host_now() - 2 * SHARE_WINDOW_NS;
+    runner.sched_note_poll_end(start);
+    runner.time_add((2 * SHARE_WINDOW_NS - SHARE_WINDOW_NS / 4) as u128);
+    assert!(
+        runner.sched_took_more_than_half(),
+        "the open window counts too"
+    );
+}
+
+#[test]
+fn a_park_is_remembered_until_the_thread_is_polled_again() {
+    let t = a_thread();
+    assert!(!t.sched_is_parked());
+    t.sched_note_parked();
+    assert!(t.sched_is_parked());
+    t.sched_note_resumed();
+    assert!(!t.sched_is_parked());
+    let (_, _, _, _) = slice_credit_stats();
+}
+
+/// `SCHED_IDLE` gives way to anything that wakes; `SCHED_FIFO` has no
+/// slice for the floor to measure, so a wake is never held back by it.
+#[test]
+fn idle_and_fifo_threads_are_outside_the_wake_floor() {
+    let t = a_thread();
+    t.set_sched(SCHED_IDLE, 0, 0);
+    assert!(t.sched_may_preempt_on_wake());
+    assert_eq!(t.sched_wake_preempt_floor_end(), None);
+    t.set_sched(SCHED_FIFO, 0, 10);
+    assert!(t.sched_may_preempt_on_wake());
+    assert_eq!(t.sched_wake_preempt_floor_end(), None);
+}

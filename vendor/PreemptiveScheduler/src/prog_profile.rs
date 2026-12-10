@@ -242,16 +242,25 @@ mod tests {
         assert!((a as usize) < PROG_SLOTS - 1);
     }
 
+    /// The switch is one global: the tests that turn it take turns.
+    fn on_off_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn a_turn_lands_in_its_program_row() {
+        let _l = on_off_lock();
         set_prog_profile(true);
         let s = prog_slot("prog-profile-turns");
-        prog_enter(0, s);
-        note_rule1(0, 0);
-        prog_turn_end(0, s, 3_000, 1_000, true);
+        // CPUs no other test of the crate stands on: the scheduler tests
+        // make rule 1 wakes on the low ones.
+        prog_enter(40, s);
+        note_rule1(40, 0);
+        prog_turn_end(40, s, 3_000, 1_000, true);
         // Out of the turn: nobody's wake.
-        note_rule1(0, 1);
-        prog_turn_end(1, s, 8_000, 0, false);
+        note_rule1(40, 1);
+        prog_turn_end(41, s, 8_000, 0, false);
         let rows = prog_rows().unwrap();
         let r = rows
             .iter()
@@ -260,5 +269,37 @@ mod tests {
         assert_eq!((r.turns, r.user_ns, r.sys_ns), (2, 11_000, 1_000));
         assert_eq!((r.moved, r.kept, r.late), (1, 1, 0));
         assert_eq!(r.turn_avg_ns, 5_000);
+    }
+
+    #[test]
+    fn rule_1_outcomes_land_in_the_row_of_the_program_running_there() {
+        let _l = on_off_lock();
+        set_prog_profile(true);
+        let s = prog_slot("prog-profile-rule1");
+        prog_enter(42, s);
+        note_rule1(42, 0);
+        note_rule1(42, 1);
+        note_rule1(42, 1);
+        note_rule1(42, 2);
+        prog_turn_end(42, s, 1_000, 0, false);
+        // A CPU past the table, and a slot past it, are ignored.
+        note_rule1(MAX_CORE_NUM, 0);
+        prog_turn_end(MAX_CORE_NUM, NO_PROG, 1, 1, true);
+        let rows = prog_rows().unwrap();
+        let r = rows
+            .iter()
+            .find(|r| r.name.starts_with(b"prog-profile-rul"))
+            .expect("row");
+        assert_eq!((r.kept, r.late, r.control), (1, 2, 1));
+        assert!(!r.other);
+        set_prog_profile(false);
+        // Off: nothing is counted and nothing is reported.
+        prog_enter(42, s);
+        note_rule1(42, 0);
+        assert!(prog_rows().is_none());
+        set_prog_profile(true);
+        let r = prog_rows().unwrap();
+        let r = r.iter().find(|r| r.name.starts_with(b"prog-profile-rul")).unwrap();
+        assert_eq!(r.kept, 1, "a wake made with the profile off was counted");
     }
 }

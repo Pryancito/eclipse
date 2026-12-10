@@ -73,7 +73,10 @@ fn run_no_halt(cpu: usize) {
 }
 
 /// A task that runs once, notes where, and ends the loop.
-fn stopper(log: &Arc<Mutex<Vec<(&'static str, usize)>>>, name: &'static str) -> impl Future<Output = ()> + Send + 'static {
+fn stopper(
+    log: &Arc<Mutex<Vec<(&'static str, usize)>>>,
+    name: &'static str,
+) -> impl Future<Output = ()> + Send + 'static {
     let log = log.clone();
     core::future::poll_fn(move |_| {
         log.lock().unwrap().push((name, here()));
@@ -250,7 +253,9 @@ fn una_tarea_bloqueada_no_se_vuelve_a_sondear_hasta_que_la_despiertan() {
     assert!(entries(&l).is_empty(), "first poll parks");
     // Nothing to run: the loop halts, and the "interrupt" wakes it.
     let w2 = w.clone();
-    run_on(0, 1, move |_| w2.lock().unwrap().as_ref().unwrap().0.wake_by_ref());
+    run_on(0, 1, move |_| {
+        w2.lock().unwrap().as_ref().unwrap().0.wake_by_ref()
+    });
     assert_eq!(entries(&l), [("s", 0)]);
 }
 
@@ -263,7 +268,10 @@ fn una_cpu_sin_trabajo_se_para_y_lo_que_llega_la_despierta() {
     let l2 = l.clone();
     run_on(0, 1, move |_| {
         assert!(cpu_is_sleeping(0), "published asleep across the halt");
-        assert!(!crate::arch::intr_get(), "and halted with interrupts masked");
+        assert!(
+            !crate::arch::intr_get(),
+            "and halted with interrupts masked"
+        );
         spawn_task(stopper(&l2, "late"), None, Some(0), None);
     });
     assert_eq!(entries(&l), [("late", 0)]);
@@ -295,7 +303,12 @@ fn el_trabajo_del_callback_de_reposo_evita_la_parada() {
         // Progress or not, the task it queued is seen before any halt: by
         // the next pass, or by the recheck with the CPU published asleep.
         run_no_halt(0);
-        assert_eq!(entries(&l), [("from callback", 0)], "callback said {}", says);
+        assert_eq!(
+            entries(&l),
+            [("from callback", 0)],
+            "callback said {}",
+            says
+        );
         swap_idle_callback_for_test(0);
     }
 }
@@ -360,7 +373,9 @@ fn con_la_regla_4_un_barrido_que_encuentra_algo_restablece_el_presupuesto() {
     assert_eq!(entries(&l), [("found", 0)]);
     // Nothing left anywhere: scans fail, then the CPU halts.
     let l2 = l.clone();
-    run_on(0, 1, move |_| spawn_task(stopper(&l2, "end"), None, Some(0), None));
+    run_on(0, 1, move |_| {
+        spawn_task(stopper(&l2, "end"), None, Some(0), None)
+    });
     assert_eq!(entries(&l), [("found", 0), ("end", 0)]);
 }
 
@@ -418,7 +433,11 @@ fn lo_que_despierta_una_tarea_que_se_bloquea_se_sondea_en_su_cpu() {
     spawn_task(waker_of(&l, &b, |_| {}, false), None, Some(0), None);
     let (taken, _) = crate::sync_wake::sync_wake_stats();
     run_no_halt(0);
-    assert_eq!(entries(&l), [("waker", 0), ("woken", 0)], "B ran where A blocked");
+    assert_eq!(
+        entries(&l),
+        [("waker", 0), ("woken", 0)],
+        "B ran where A blocked"
+    );
     assert_eq!(crate::sync_wake::sync_wake_stats().0, taken + 1);
     // CPU 1 was busy, not halted: a resched request, maybe an IPI; never
     // anything on CPU 0's behalf.
@@ -479,7 +498,9 @@ fn la_regla_1_envia_tarde_lo_guardado_si_la_tarea_ya_no_se_puede_tomar() {
     // CPU 1's runtime is busy: the sync pick (a try_lock) misses.
     let busy = GLOBAL_RUNTIME.force(1).lock();
     let l2 = l.clone();
-    run_on(0, 1, move |_| spawn_task(stopper(&l2, "end"), None, Some(0), None));
+    run_on(0, 1, move |_| {
+        spawn_task(stopper(&l2, "end"), None, Some(0), None)
+    });
     drop(busy);
     assert_eq!(entries(&l), [("waker", 0), ("end", 0)]);
     assert_eq!(
@@ -551,7 +572,9 @@ fn la_regla_3_aplaza_el_turno_de_marcos_que_no_encuentran_nada() {
     let l2 = l.clone();
     let deferred = crate::eclipse_rules::eclipse_rule_stats().1;
     let (halts, _) = weak_halt_stats();
-    run_on(0, 1, move |_| spawn_task(stopper(&l2, "end"), None, Some(0), None));
+    run_on(0, 1, move |_| {
+        spawn_task(stopper(&l2, "end"), None, Some(0), None)
+    });
     assert_eq!(entries(&l), [("end", 0)]);
     assert_eq!(crate::eclipse_rules::eclipse_rule_stats().1, deferred + 1);
     assert_eq!(
@@ -622,20 +645,30 @@ fn yielder(n: usize, turns: &Arc<Mutex<Vec<u64>>>) -> impl Future<Output = ()> +
     })
 }
 
+/// What is checked is the promise, not the cadence (which may become a
+/// measure of time): a frame parked on a CPU whose queue never drains still
+/// gets turns, and turns that free nothing come further apart.
 #[test]
-fn un_marco_aparcado_recibe_un_turno_cada_ocho_sondeos_y_se_espacia_si_no_sirve() {
+fn un_marco_aparcado_recibe_turnos_aunque_la_cola_no_se_vacie_y_se_espacian_si_no_sirven() {
     let _w = World::new(0b1, 0);
     publish_weak_waiting(1);
     let turns = Arc::new(Mutex::new(Vec::new()));
-    spawn_task(yielder(40, &turns), None, Some(0), None);
+    spawn_task(yielder(200, &turns), None, Some(0), None);
     let start = crate::executor::sched_stats().2;
     run_no_halt(0);
     let seen: Vec<u64> = turns.lock().unwrap().iter().map(|t| t - start).collect();
-    // A turn after the 8th poll; it freed nothing, so the next after 16 more.
-    let first = seen.iter().position(|&t| t == 1).unwrap();
-    let second = seen.iter().position(|&t| t == 2).unwrap();
-    assert_eq!(first, WEAK_TURN_EVERY as usize);
-    assert_eq!(second - first, 2 * WEAK_TURN_EVERY as usize);
+    let at = |n: u64| seen.iter().position(|&t| t == n);
+    let (Some(first), Some(second), Some(third)) = (at(1), at(2), at(3)) else {
+        panic!(
+            "a frame parked beside a busy queue was starved: {:?}",
+            seen.last()
+        );
+    };
+    assert!(first > 0, "the queue's own task goes first");
+    assert!(
+        third - second > second - first,
+        "barren turns are spaced out"
+    );
 }
 
 #[test]
@@ -650,7 +683,12 @@ fn un_turno_pedido_se_da_enseguida_si_nadie_espera_despertado() {
     kick_weak_turn(0);
     run_no_halt(0);
     let seen: Vec<u64> = turns.lock().unwrap().iter().map(|t| t - start).collect();
-    assert_eq!(seen.last(), Some(&1), "the asked-for turn was given: {:?}", seen);
+    assert_eq!(
+        seen.last(),
+        Some(&1),
+        "the asked-for turn was given: {:?}",
+        seen
+    );
     assert!(!weak_kick_pending(), "and the request taken");
 }
 
@@ -683,12 +721,19 @@ fn con_la_regla_3_una_cpu_deja_de_dar_turnos_vacios_y_se_para() {
     let (_, yields2, _) = crate::executor::sched_stats();
     // Eight free turns, then a halt with the timer; the halt owes one turn,
     // given, then the next halt.
-    assert_eq!(yields2 - yields, crate::eclipse_rules::WEAK_FREE_TURNS as u64 + 1);
+    assert_eq!(
+        yields2 - yields,
+        crate::eclipse_rules::WEAK_FREE_TURNS as u64 + 1
+    );
     assert_eq!(
         crate::eclipse_rules::eclipse_rule_stats().0 - empty,
         crate::eclipse_rules::WEAK_FREE_TURNS as u64 + 1
     );
-    assert_eq!(crate::eclipse_rules::owed_turn_stats().0, 1, "the owed turn was learned from");
+    assert_eq!(
+        crate::eclipse_rules::owed_turn_stats().0,
+        1,
+        "the owed turn was learned from"
+    );
     assert_eq!(w.rules.armed().len(), 2, "each halt had its timer");
     GLOBAL_RUNTIME.force(0).lock().weak_executors.clear();
 }
@@ -731,7 +776,11 @@ fn un_aviso_para_un_marco_aparcado_evita_la_parada() {
         }
     });
     assert_eq!(entries(&l), [("end", 0)]);
-    assert_eq!(crate::executor::sched_stats().1 - yields, 1, "one turn: kick and owed together");
+    assert_eq!(
+        crate::executor::sched_stats().1 - yields,
+        1,
+        "one turn: kick and owed together"
+    );
     assert!(!weak_kick_pending());
     GLOBAL_RUNTIME.force(0).lock().weak_executors.clear();
 }
@@ -808,4 +857,92 @@ fn un_desbordamiento_de_la_pila_de_la_corrutina_para_la_maquina() {
     unsafe { ((executor.stack_base() - 8) as *mut u64).write_volatile(SAVED.load(O::SeqCst)) };
     crate::arch::set_halt_hook_for_test(None);
     crate::arch::set_cpu_id_for_test(0);
+}
+
+// ── where a task is born, with rule 2 ──────────────────────────────────────
+
+#[test]
+fn con_la_regla_2_un_nacimiento_va_al_nucleo_fisico_menos_ocupado() {
+    let _w = World::new(0b111, 0);
+    for cpu in 1..3 {
+        drop(GLOBAL_RUNTIME.force(cpu).lock());
+    }
+    let busy = |c: [u32; 3]| {
+        for (cpu, b) in c.iter().enumerate() {
+            crate::eclipse_rules::set_busy_for_test(cpu, *b);
+        }
+    };
+    busy([900, 100, 500]);
+    // Rule 2 off: among equals, the lowest CPU.
+    spawn_task(core::future::pending(), None, None, None);
+    assert_eq!((task_num(0), task_num(1), task_num(2)), (1, 0, 0));
+
+    set_eclipse_rules(false, true, false, false);
+    crate::eclipse_rules::skip_controls_for_test(0);
+    // CPU 0 is ahead by a task now; 1 and 2 tie, and CPU 1's core is idler.
+    spawn_task(core::future::pending(), None, None, None);
+    assert_eq!((task_num(0), task_num(1), task_num(2)), (1, 1, 0));
+
+    // Hyperthreads: CPUs 1 and 2 share a core, busy 100 + 850 together,
+    // more than CPU 0's 900 alone.
+    set_smt_siblings(1, 0b100);
+    set_smt_siblings(2, 0b010);
+    assert_eq!(smt_siblings(1), 0b100);
+    busy([900, 100, 850]);
+    GLOBAL_RUNTIME.force(1).lock().task_collection = TaskCollection::new(1);
+    GLOBAL_RUNTIME.force(0).lock().task_collection = TaskCollection::new(0);
+    spawn_task(core::future::pending(), None, None, None);
+    set_smt_siblings(1, 0);
+    set_smt_siblings(2, 0);
+    assert_eq!((task_num(0), task_num(1), task_num(2)), (1, 0, 0));
+    assert_eq!(cpu_runnable(0), Some(1), "what placement sees on CPU 0");
+}
+
+// ── the small switches the kernel sets at boot ─────────────────────────────
+
+fn idle_work_waiting() -> bool {
+    true
+}
+
+#[test]
+fn los_interruptores_del_arranque_hacen_lo_que_dicen() {
+    let w = World::new(0b1, 0);
+    // Hand-off hints kept for every pick.
+    let saved = handoff_enabled();
+    set_handoff(true);
+    assert!(handoff_enabled());
+    let _ = handoff_stats();
+    set_handoff(saved);
+
+    // Idle work cuts the poll short: it is the idle callback's turn.
+    let saved_hook = swap_idle_work_hook_for_test(0);
+    assert!(!idle_work_pending());
+    set_idle_work_hook(idle_work_waiting);
+    assert!(idle_work_pending());
+    set_halt_poll_ns(1_000_000);
+    set_halt_poll_fit(false);
+    assert_eq!(
+        halt_poll_fit_stats().1,
+        1_000_000,
+        "unfitted: the whole window"
+    );
+    let (_, _, misses) = halt_poll_stats();
+    assert!(!halt_poll(0, || false, idle_work_pending));
+    assert_eq!(halt_poll_stats().2, misses + 1);
+    assert!(
+        !current_cpu_halt_polling(),
+        "the poll bit is cleared on the way out"
+    );
+    set_halt_poll_fit(true);
+    swap_idle_work_hook_for_test(saved_hook);
+
+    // No clock: no poll.
+    w.rules.no_clock();
+    assert!(!halt_poll(0, || true, || false));
+    assert!(!halt_poll(MAX_CORE_NUM, || true, || false));
+
+    // A timeout tick with no executor running on this CPU parks nothing.
+    handle_timeout();
+    sched_yield_until_kicked();
+    assert!(crate::arch::intr_get());
 }

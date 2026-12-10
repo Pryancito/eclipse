@@ -86,6 +86,11 @@ pub(crate) fn swap_idle_callback_for_test(word: usize) -> usize {
 }
 
 #[cfg(test)]
+pub(crate) fn swap_idle_work_hook_for_test(word: usize) -> usize {
+    IDLE_WORK_HOOK.swap(word, Ordering::SeqCst)
+}
+
+#[cfg(test)]
 pub(crate) fn swap_stealable_for_test(mask: u64) -> u64 {
     STEALABLE.swap(mask, Ordering::SeqCst)
 }
