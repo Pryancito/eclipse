@@ -455,9 +455,11 @@ fn primary_main(config: kernel_hal::KernelConfig) {
         }
         // Eclipse's own scheduling rules, designed from `/proc/perf/cpu` on
         // real hardware (see `executor::set_eclipse_rules`): off by default;
-        // `SCHED=eclipse` turns on wake, spread and weak, and `SCHED.wake=0`,
-        // `SCHED.spread=0` or `SCHED.weak=0` turns one back off (or
-        // `SCHED.<rule>=1` turns just that one on), to A/B them on one image.
+        // `SCHED=eclipse` turns on wake and weak, and `SCHED.wake=0` or
+        // `SCHED.weak=0` turns one back off (or `SCHED.<rule>=1` turns just
+        // that one on), to A/B them on one image. The spread by core is NOT
+        // in the set: in QEMU (3 x 30 alternating pairs) it made a pipe
+        // round trip under load 2.7-4x slower, so it needs `SCHED.spread=1`.
         // The steal budget is NOT in the set: in QEMU it doubled the time
         // idle CPUs spin for nothing (a scan on a CPU with nothing to run is
         // what the spin is for), so it is only on with `SCHED.steal=1`.
@@ -469,7 +471,7 @@ fn primary_main(config: kernel_hal::KernelConfig) {
             };
             let (wake, spread, weak, steal) = (
                 rule("SCHED.wake"),
-                rule("SCHED.spread"),
+                kernel_hal::cmdline::flag(&options.cmdline, "SCHED.spread"),
                 rule("SCHED.weak"),
                 kernel_hal::cmdline::flag(&options.cmdline, "SCHED.steal"),
             );

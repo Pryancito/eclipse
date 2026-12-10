@@ -3328,7 +3328,12 @@ pub fn spawn_task(
         // `SCHED=eclipse` rule 2: among equals, the CPU whose physical core
         // has been busy least lately (always 0, so no tie-break, with the
         // rule off).
-        let sleeping = SLEEPING_CPUS.load(Ordering::Relaxed);
+        let spread = crate::eclipse_rules::spread_rule_on();
+        let sleeping = if spread {
+            SLEEPING_CPUS.load(Ordering::Relaxed)
+        } else {
+            0
+        };
         let mut best_core = u32::MAX;
         for i in 0..online {
             if !is_executor_ready(i) || (mask >> i) & 1 == 0 {
@@ -3340,8 +3345,10 @@ pub fn spawn_task(
                 if score < best_score {
                     best_score = score;
                     best = i;
-                    best_core = crate::eclipse_rules::core_busy(i, smt_siblings(i), sleeping);
-                } else if score == best_score && crate::eclipse_rules::spread_rule_on() {
+                    if spread {
+                        best_core = crate::eclipse_rules::core_busy(i, smt_siblings(i), sleeping);
+                    }
+                } else if score == best_score && spread {
                     let core = crate::eclipse_rules::core_busy(i, smt_siblings(i), sleeping);
                     if core < best_core {
                         best = i;
@@ -3864,7 +3871,7 @@ pub fn sched_yield_until_kicked() {
 fn park_current(waits_kick: bool) {
     // A wake this poll kept for itself (`SCHED=eclipse` rule 1) is not taken
     // by a poll that parks half way: send it before the CPU goes elsewhere.
-    crate::eclipse_rules::send_deferred_wake();
+    crate::eclipse_rules::poll_parked();
     let runtime = get_current_runtime();
     if let Some(executor) = runtime.current_executor.as_ref() {
         // [null-exec guard] Only the executor itself may park itself. If the
