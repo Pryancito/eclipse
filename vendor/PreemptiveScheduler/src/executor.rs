@@ -2838,14 +2838,20 @@ impl Executor {
                 task_info = self.task_collection.take_task();
             }
             if task_info.is_none() {
-                let cpu = crate::arch::cpu_id() as usize;
-                if core::mem::take(&mut steal_forced)
-                    || crate::eclipse_rules::steal_due(cpu)
-                    || crate::runtime::rescue_kick_pending(cpu)
-                    || crate::runtime::resched_pending_for(cpu)
-                {
+                if !crate::eclipse_rules::steal_rule_on() {
                     task_info = crate::runtime::steal_task_from_other_cpu();
-                    crate::eclipse_rules::note_steal(cpu, task_info.is_some());
+                } else if {
+                    let cpu = crate::arch::cpu_id() as usize;
+                    core::mem::take(&mut steal_forced)
+                        || crate::eclipse_rules::steal_due(cpu)
+                        || crate::runtime::rescue_kick_pending(cpu)
+                        || crate::runtime::resched_pending_for(cpu)
+                } {
+                    task_info = crate::runtime::steal_task_from_other_cpu();
+                    crate::eclipse_rules::note_steal(
+                        crate::arch::cpu_id() as usize,
+                        task_info.is_some(),
+                    );
                     steal_skipped = false;
                 } else {
                     steal_skipped = true;
@@ -2896,7 +2902,9 @@ impl Executor {
                 self.current_task
                     .store(Arc::as_ptr(&task).cast_mut(), Ordering::Release);
                 crate::sync_wake::clear();
-                crate::eclipse_rules::poll_begin(cpu, task.id() as u64);
+                if crate::eclipse_rules::wake_rule_on() {
+                    crate::eclipse_rules::poll_begin(cpu, task.id() as u64);
+                }
                 critical.set(false);
                 // After `critical` drops: an interrupt may land in the poll,
                 // and that is where the mask is opened.
@@ -2986,8 +2994,11 @@ impl Executor {
                 // a kept wake it still owes: taken by the sync pick below
                 // when the poll blocked, sent now when it did not or when
                 // this executor is about to end.
-                if let Some(owner) =
-                    crate::eclipse_rules::poll_end(crate::arch::cpu_id() as usize, poll_blocked)
+                if let Some(owner) = crate::eclipse_rules::wake_rule_on()
+                    .then(|| {
+                        crate::eclipse_rules::poll_end(crate::arch::cpu_id() as usize, poll_blocked)
+                    })
+                    .flatten()
                 {
                     if poll_blocked
                         && self.state.load(Ordering::Acquire) != ExecutorState::WEAK as u8
@@ -3260,6 +3271,10 @@ impl Executor {
                     } else {
                         if weak_executor != 0 {
                             crate::runtime::note_weak_halt();
+                        }
+                        // Rule 1: nothing kept may sleep through this halt.
+                        if crate::eclipse_rules::wake_rule_on() {
+                            crate::eclipse_rules::send_deferred_wake();
                         }
                         let halt_from = if crate::eclipse_rules::spread_rule_on() {
                             crate::runtime::now_ns_pub()

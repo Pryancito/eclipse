@@ -464,6 +464,25 @@ pub fn send_deferred_wake() {
     }
 }
 
+/// The poll on this CPU parks half way (a frame giving its CPU to another
+/// executor). Its kept wake is sent, and the CPU stops counting as inside
+/// that poll: otherwise a wake made later on this CPU -- from an interrupt
+/// in the idle loop of the next executor, with no poll to end -- would be
+/// kept for a poll that is not running, and nothing would ever send it.
+pub(crate) fn poll_parked() {
+    if !wake_rule_on() {
+        return;
+    }
+    let cpu = crate::arch::cpu_id() as usize;
+    if cpu >= MAX_CORE_NUM {
+        return;
+    }
+    send_deferred_wake();
+    CUR_TASK[cpu].store(0, Ordering::Relaxed);
+    WOKE_AT[cpu].store(0, Ordering::Relaxed);
+    HOLD_ARMED[cpu].store(false, Ordering::Relaxed);
+}
+
 /// A kept wake that had to be sent after all.
 pub(crate) fn note_kept_late() {
     SYNC_LATE.fetch_add(1, Ordering::Relaxed);
