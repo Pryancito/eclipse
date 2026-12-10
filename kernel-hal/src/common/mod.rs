@@ -30,6 +30,7 @@ pub mod guard_band;
 pub mod hart_walk;
 pub mod hwvirt;
 pub mod iommu;
+pub mod irq_inflight;
 pub mod ipi;
 pub mod kaddr;
 pub mod kstats;

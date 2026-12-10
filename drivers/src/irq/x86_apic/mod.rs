@@ -143,6 +143,22 @@ impl Apic {
         }
     }
 
+    /// [diag/repair] The highest vector the calling CPU has in service.
+    pub fn highest_in_service() -> Option<u8> {
+        lapic::highest_in_service()
+    }
+
+    /// [diag] The calling CPU's ISR words, lowest first.
+    pub fn isr_words() -> [u32; 8] {
+        lapic::isr_words()
+    }
+
+    /// [repair] End of interrupt for the calling CPU's highest in-service
+    /// vector.
+    pub fn eoi_raw() {
+        LocalApic::eoi_raw()
+    }
+
     pub fn local_apic_ready() -> bool {
         LocalApic::is_initialized()
     }

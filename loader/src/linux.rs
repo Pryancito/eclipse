@@ -1687,6 +1687,17 @@ async fn run_user(thread: CurrentThread) {
         kernel_hal::thread::entering_user();
         ctx.enter_uspace();
         kernel_hal::thread::left_user();
+        // An interrupt taken in user mode is dispatched from here on; noted
+        // so that one whose dispatch never comes shows up (`irq_inflight`).
+        // The raw number: see below for why not `trap_reason()`.
+        #[cfg(all(target_arch = "x86_64", not(feature = "libos")))]
+        if (0x20..=0xff).contains(&ctx.raw_trap_reason()) {
+            kernel_hal::irq_inflight::note_taken(
+                ctx.raw_trap_reason(),
+                true,
+                ctx.get_field(UserContextField::InstrPointer) as u64,
+            );
+        }
         let user_ns = kernel_hal::timer::timer_now()
             .checked_sub(uspace_start)
             .unwrap_or_default()

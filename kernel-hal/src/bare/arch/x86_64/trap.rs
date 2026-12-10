@@ -987,6 +987,7 @@ pub extern "C" fn trap_handler(tf: &mut TrapFrame) {
             crate::KHANDLER.handle_page_fault(vaddr, flags)
         }
         TrapReason::Interrupt(vector) => {
+            crate::irq_inflight::note_taken(vector, false, tf.rip as u64);
             // [diag] Attribute the scheduler tick to the context it interrupted:
             // ring 3 (CS low 2 bits == 3) means a user thread was running; ring 0
             // means kernel (idle hlt / syscall / kernel spin). Localises a pegged

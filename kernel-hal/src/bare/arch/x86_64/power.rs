@@ -564,6 +564,14 @@ pub(super) fn cpu_idle() {
 /// ever appears (QEMU never hit this because it idles via `hlt`). C1 never stops
 /// the LAPIC, so the tickless wake is always delivered. Idle time is still
 /// accounted for `/proc/perf/kernel`.
+/// The executor's spine registry changed on this CPU (a slot registered or
+/// unregistered): reload this CPU's debug registers now. Interrupts are off
+/// (the executor's `arch::watch_resync`).
+#[no_mangle]
+extern "C" fn hal_watch_resync() {
+    crate::watchpoint::sync_this_cpu();
+}
+
 #[no_mangle]
 extern "C" fn hal_cpu_idle() {
     use x86_64::instructions::interrupts;
@@ -583,6 +591,10 @@ extern "C" fn hal_cpu_idle() {
     // from the callee's RSP instead captured the outgoing-call slot and a
     // second wake IPI arriving mid-`call idle_stack_unseal` reported that
     // slot's legitimate re-push as corruption (see `idle_stack_seal`'s doc).
+    // An interrupt still in service here never had its EOI written, and
+    // this CPU would hear nothing of its class or below again: say so and
+    // write it (see `irq_inflight`).
+    crate::irq_inflight::check_before_halt();
     let seal_anchor: u64 = 0;
     super::trap::idle_stack_seal(&seal_anchor as *const u64 as usize);
     interrupts::enable_and_hlt();

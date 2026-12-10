@@ -146,6 +146,37 @@ unsafe extern "C" {
 #[export_name = "hal_cpu_idle"]
 extern "C" fn hal_cpu_idle_host_shim() {}
 
+unsafe extern "C" {
+    /// Provided by `kernel-hal`: load this CPU's debug registers again from
+    /// the executor spine registry (and any manual watchpoint), now, instead
+    /// of at the next timer tick.
+    fn hal_watch_resync();
+}
+
+/// Host stand-in for the symbol above (same reason as `hal_cpu_idle_host_shim`).
+#[cfg(test)]
+#[export_name = "hal_watch_resync"]
+extern "C" fn hal_watch_resync_host_shim() {}
+
+/// Bring this CPU's debug registers in line with the spine registry right
+/// away, interrupts off around it.
+///
+/// A dead spine slot left armed here is not just noise: an interrupt taken
+/// with the stack pointer just above it pushes its frame over the slot, and
+/// QEMU (TCG) raises the watchpoint's #DB in the middle of that delivery and
+/// drops the interrupt, which the Local APIC already counts as in service.
+/// That vector and every one below it are then deaf on this CPU for good:
+/// the "served AHCI driver silent for 20 s" kills. Real hardware delivers
+/// the #DB after the interrupt, but the stale watch is wrong there too.
+pub(crate) fn watch_resync() {
+    let was = intr_get();
+    intr_off();
+    unsafe { hal_watch_resync() }
+    if was {
+        intr_on();
+    }
+}
+
 pub(crate) fn wait_for_interrupt() {
     // `hal_cpu_idle` preserves the caller's interrupt-enable state itself, the
     // same contract as the previous `enable_and_hlt` + restore did.

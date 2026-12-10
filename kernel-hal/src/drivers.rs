@@ -1130,6 +1130,10 @@ mod drivers_ffi_libos {
         core::hint::spin_loop();
     }
 
+    // No debug registers to reload in a host process.
+    #[no_mangle]
+    extern "C" fn hal_watch_resync() {}
+
     // `zcore_drivers` always links its kernel-log helper; provide the emitter in
     // libos too (forwards to the registered dmesg sink, or a no-op if none),
     // otherwise the hosted build fails to link with `undefined: drivers_klog_emit`.

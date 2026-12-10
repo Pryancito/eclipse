@@ -64,6 +64,53 @@ unsafe fn write_reg(reg: (u32, u32), value: u32) {
     }
 }
 
+/// Read one Local APIC register of the calling CPU, the way [`write_reg`]
+/// writes one.
+unsafe fn read_reg(reg: (u32, u32)) -> u32 {
+    unsafe {
+        if X2APIC_MODE.load(Ordering::Relaxed) {
+            x86_64::registers::model_specific::Msr::new(reg.0).read() as u32
+        } else {
+            let base = APIC_BASE.load(Ordering::Relaxed);
+            core::ptr::read_volatile((base + reg.1 as usize) as *const u32)
+        }
+    }
+}
+
+/// Processor priority (PPR): above zero while an interrupt is in service.
+const REG_PPR: (u32, u32) = (0x80A, 0x0A0);
+
+/// [diag] This CPU's eight ISR words, lowest first (zeros before `init_*`).
+pub fn isr_words() -> [u32; 8] {
+    let mut w = [0u32; 8];
+    if LocalApic::is_initialized() {
+        for (i, x) in w.iter_mut().enumerate() {
+            let i = i as u32;
+            *x = unsafe { read_reg((0x810 + i, 0x100 + 0x10 * i)) };
+        }
+    }
+    w
+}
+
+/// The highest vector this CPU has in service (its ISR), if any. Only after
+/// this CPU's `init_*`.
+pub fn highest_in_service() -> Option<u8> {
+    if !LocalApic::is_initialized() {
+        return None;
+    }
+    // One read on the common path: no vector in service, PPR = TPR = 0.
+    if unsafe { read_reg(REG_PPR) } == 0 {
+        return None;
+    }
+    for word in (0..8u32).rev() {
+        let bits = unsafe { read_reg((0x810 + word, 0x100 + 0x10 * word)) };
+        if bits != 0 {
+            return Some((word * 32 + 31 - bits.leading_zeros()) as u8);
+        }
+    }
+    None
+}
+
 /// Index of this CPU's slot in [`LOCAL_APICS`].
 fn slot_index() -> usize {
     let id = lock::current_cpu_id() as usize;
@@ -303,6 +350,14 @@ impl LocalApic {
 
     pub fn eoi(&mut self) {
         unsafe { write_reg(REG_EOI, 0) }
+    }
+
+    /// End of interrupt for the calling CPU without its slot: for the idle
+    /// path's repair of an interrupt left in service.
+    pub fn eoi_raw() {
+        if Self::is_initialized() {
+            unsafe { write_reg(REG_EOI, 0) }
+        }
     }
 
     pub fn disable_timer(&mut self) {

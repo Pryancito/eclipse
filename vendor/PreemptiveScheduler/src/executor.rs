@@ -2602,6 +2602,9 @@ impl Executor {
                 let val = unsafe { core::ptr::read_volatile(slot as *const u64) };
                 if crate::runtime::kernel_resume_address(val) {
                     spine_register(slot, val, self.id, self.stack_base);
+                    // This CPU may still watch what the slot's address was
+                    // in an earlier life of this stack: watch it as it is now.
+                    crate::arch::watch_resync();
                     slot
                 } else {
                     0
@@ -3045,6 +3048,12 @@ impl Executor {
                     // watching it first.
                     if spine_slot != 0 {
                         spine_unregister(spine_slot);
+                        // And off THIS CPU's debug registers now, not at the
+                        // next tick: the interrupts taken in `run_executor`
+                        // push their frames over the slot (see
+                        // `arch::watch_resync`).
+                        #[cfg(target_arch = "x86_64")]
+                        crate::arch::watch_resync();
                     }
                     self.retain_root_until_runtime(&mut _cr3_pin);
                     return;
