@@ -947,26 +947,6 @@ pub fn stage2_format() -> Option<Stage2Format> {
     }
 }
 
-/// EPT probe (`kvm.eptprobe`, temporary): how the VT-x test guest flushes.
-/// 0 = as normal (INVEPT of the CPU's best type when `GuestTlb` says so),
-/// 1 = never, 2 = all-context when due, 3 = single then all-context when
-/// due, 4 = INVEPT on every entry.
-pub static PROBE_MODE: AtomicU8 = AtomicU8::new(0);
-pub static PROBE_ENTRIES: AtomicU64 = AtomicU64::new(0);
-pub static PROBE_FLUSHES: AtomicU64 = AtomicU64::new(0);
-pub static PROBE_INVEPTS: AtomicU64 = AtomicU64::new(0);
-pub static PROBE_INVEPT_FAILS: AtomicU64 = AtomicU64::new(0);
-/// Mode 6 (VPID 1 + INVVPID all-context when due) got VPID.
-pub static PROBE_VPID_ON: AtomicU64 = AtomicU64::new(0);
-
-/// IA32_VMX_EPT_VPID_CAP, for the probe's report.
-pub fn probe_ept_cap() -> u64 {
-    match support() {
-        Ok(HwVirt::Vmx { .. }) => rdmsr(IA32_VMX_EPT_VPID_CAP),
-        _ => 0,
-    }
-}
-
 /// The memory test guest (`zircon_object::hypervisor::selftest`): 32-bit
 /// paged code at 0x1000 that loads the word at 0x3000 into EAX and halts,
 /// its page directory (one 4 MiB identity page) at 0x2000.
@@ -1076,70 +1056,14 @@ unsafe fn vmx_run_test(
         if flags & VMX_FAIL_FLAGS != 0 {
             return Err(GuestRunError::Hw("vmptrld", 0));
         }
-        let h = vmx_setup(root, mt).map_err(hw)?;
-        if PROBE_MODE.load(Ordering::Relaxed) == 6 {
-            let allowed = (rdmsr(IA32_VMX_PROCBASED_CTLS2) >> 32) as u32;
-            if allowed & (1 << 5) != 0 {
-                let p2 = vmread(vmcs::PROC_CONTROLS2) | (1 << 5);
-                vmwrite(vmcs::PROC_CONTROLS2, p2).map_err(|f| GuestRunError::Hw("vmwrite", f))?;
-                vmwrite(0x0000, 1).map_err(|f| GuestRunError::Hw("vmwrite", f))?;
-                PROBE_VPID_ON.store(1, Ordering::Relaxed);
-            } else {
-                PROBE_VPID_ON.store(0, Ordering::Relaxed);
-            }
-        }
-        Ok(h)
+        vmx_setup(root, mt).map_err(hw)
     })?;
     let mut launched = false;
     let mut rax = 0u64;
     let r = run_test_loop(root as PhysAddr, tlb, on_fault, |flush| {
-        PROBE_ENTRIES.fetch_add(1, Ordering::Relaxed);
-        let mode = PROBE_MODE.load(Ordering::Relaxed);
         if flush {
-            PROBE_FLUSHES.fetch_add(1, Ordering::Relaxed);
-        }
-        let desc: [u64; 2] = [eptp, 0];
-        let mut types: [u64; 2] = [0, 0];
-        match mode {
-            0 if flush => types[0] = invept_type,
-            1 => {}
-            2 if flush => types[0] = 2,
-            3 if flush => types = [1, 2],
-            4 => types[0] = invept_type,
-            5 | 6 if flush => types[0] = invept_type,
-            _ => {}
-        }
-        if mode == 6 && flush && PROBE_VPID_ON.load(Ordering::Relaxed) != 0 {
-            // INVVPID all-context (type 2): linear and combined mappings.
-            let vdesc: [u64; 2] = [1, 0];
-            let fl: u64;
-            core::arch::asm!(
-                "invvpid {t}, [{d}]",
-                "pushfq",
-                "pop {fl}",
-                t = in(reg) 2u64,
-                d = in(reg) &vdesc,
-                fl = lateout(reg) fl,
-            );
-            PROBE_INVEPTS.fetch_add(100, Ordering::Relaxed);
-            if fl & VMX_FAIL_FLAGS != 0 {
-                PROBE_INVEPT_FAILS.fetch_add(100, Ordering::Relaxed);
-            }
-        }
-        for t in types.iter().copied().filter(|&t| t != 0) {
-            let fl: u64;
-            core::arch::asm!(
-                "invept {t}, [{d}]",
-                "pushfq",
-                "pop {fl}",
-                t = in(reg) t,
-                d = in(reg) &desc,
-                fl = lateout(reg) fl,
-            );
-            PROBE_INVEPTS.fetch_add(1, Ordering::Relaxed);
-            if fl & VMX_FAIL_FLAGS != 0 {
-                PROBE_INVEPT_FAILS.fetch_add(1, Ordering::Relaxed);
-            }
+            let desc: [u64; 2] = [eptp, 0];
+            core::arch::asm!("invept {t}, [{d}]", t = in(reg) invept_type, d = in(reg) &desc);
         }
         let (reason, guest_rax) = vmx_enter(&host, launched, rax).map_err(hw)?;
         launched = true;
