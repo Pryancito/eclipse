@@ -1924,6 +1924,8 @@ impl Syscall<'_> {
         // timers survive, and are left alone.)
         crate::time::delete_posix_timers_at_exec(self.zircon_process().id());
         self.zircon_process().set_name(&comm);
+        self.zircon_process()
+            .set_cache_prog(kernel_hal::cache_stat::program_slot(&comm));
         // And thread side: the alternate signal stack, the robust futex list,
         // the `set_tid_address` word and the in-handler state all name the
         // image that `vmar.clear()` just destroyed; and the comm is the new

@@ -103,6 +103,10 @@ pub struct Row {
     pub naps: u16,
     /// Tasks runnable on this CPU when the window closed; 255 = unknown.
     pub runnable: u8,
+    /// L2 and L3 hit shares over the window, thousandths (`cache_stat`);
+    /// `u16::MAX` = unknown.
+    pub l2_pm: u16,
+    pub l3_pm: u16,
     pub hw: HwSampleRow,
 }
 
@@ -268,11 +272,14 @@ pub fn tick(cpu: usize, now_ns: u64, hw: impl FnOnce() -> HwSample, runnable: im
         return; // first look: nothing to subtract from yet
     }
     let dt = now_ns.saturating_sub(start).max(1);
+    let (l2_pm, l3_pm) = crate::cache_stat::window(cpu);
     let row = Row {
         t_ms: (now_ns / 1_000_000) as u32,
         busy_pm: busy_permille(nap_ns.saturating_sub(p_nap_ns), dt),
         naps: naps.saturating_sub(p_naps).min(u16::MAX as u64) as u16,
         runnable: runnable(),
+        l2_pm,
+        l3_pm,
         hw: sample.into(),
     };
     if sample.mhz != 0 && sample.awake_pm != u16::MAX {
@@ -374,7 +381,7 @@ pub fn render(s: &Snapshot, policy: Option<&str>, uptime_ns: u64) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "# eclipse cpu trace v1 -- measurement only (CPUTRACE=0 turns it off)"
+        "# eclipse cpu trace v2 -- measurement only (CPUTRACE=0 turns it off)"
     );
     let _ = writeln!(
         out,
@@ -449,7 +456,7 @@ pub fn render(s: &Snapshot, policy: Option<&str>, uptime_ns: u64) -> String {
     }
     let _ = writeln!(
         out,
-        "# rows: t_ms cpu mhz awake_pm busy_pm naps temp_c ratio req_des req_max epp throttle runnable"
+        "# rows: t_ms cpu mhz awake_pm busy_pm naps temp_c ratio req_des req_max epp throttle runnable l2_hit_pm l3_hit_pm"
     );
     let _ = writeln!(
         out,
@@ -500,10 +507,18 @@ fn row_line(out: &mut String, cpu: usize, r: &Row) {
         h.ratio, h.req_des, h.req_max, h.epp, h.throttle
     );
     if r.runnable == u8::MAX {
-        out.push_str(" -\n");
+        out.push_str(" -");
     } else {
-        let _ = writeln!(out, " {}", r.runnable);
+        let _ = write!(out, " {}", r.runnable);
     }
+    for pm in [r.l2_pm, r.l3_pm] {
+        if pm == u16::MAX {
+            out.push_str(" -");
+        } else {
+            let _ = write!(out, " {}", pm);
+        }
+    }
+    out.push('\n');
 }
 
 #[cfg(test)]
@@ -553,6 +568,8 @@ mod tests {
             busy_pm: 500,
             naps: 9,
             runnable: 2,
+            l2_pm: 912,
+            l3_pm: 400,
             hw: HwSampleRow {
                 mhz,
                 awake_pm: 600,
@@ -573,6 +590,8 @@ mod tests {
             busy_pm: 10,
             naps: 3,
             runnable: u8::MAX,
+            l2_pm: u16::MAX,
+            l3_pm: u16::MAX,
             hw: HwSample::default().into(),
         };
         unknown.hw.awake_pm = u16::MAX;
@@ -599,9 +618,9 @@ mod tests {
         assert_eq!(
             rows,
             [
-                "1000 0 4500 600 500 9 71 45 0 49 0 8 2",
-                "1500 1 - - 10 3 - 0 0 0 0 0 -",
-                "2000 0 800 600 500 9 71 45 0 49 0 8 2",
+                "1000 0 4500 600 500 9 71 45 0 49 0 8 2 912 400",
+                "1500 1 - - 10 3 - 0 0 0 0 0 - - -",
+                "2000 0 800 600 500 9 71 45 0 49 0 8 2 912 400",
             ]
         );
         assert!(out.contains("\npolicy Intel HWP EPP=0\n"), "{}", out);

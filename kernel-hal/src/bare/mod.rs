@@ -14,6 +14,9 @@ cfg_if! {
     }
 }
 
+/// The cache counters' arch half, for `crate::cache_stat`.
+pub(crate) use self::arch::pmu;
+
 // Every per-CPU array indexed by the dense logical cpu id (`lock::CPUS`, the
 // scheduler's `GLOBAL_RUNTIME`, our `percpu`) must cover `config::MAX_CORE_NUM`.
 const _: () = assert!(crate::config::MAX_CORE_NUM <= lock::MAX_CORE_NUM);

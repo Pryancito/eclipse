@@ -2353,6 +2353,10 @@ impl Future for ThreadSwitchFuture {
     type Output = ();
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         activate_process_paging(self.thread.proc());
+        // `/proc/perf/cpu` cache counters: charge what this CPU counted to
+        // the program it ran before, if that was another. One load and a
+        // compare when it is the same program (or the switch is off).
+        kernel_hal::cache_stat::switch_to(self.thread.proc().cache_prog());
         // Resuming real work on this CPU: undo any tickless-idle tick stretch so
         // preemption/HID polling run at full rate again. Cheap no-op (one
         // per-CPU flag read) unless this is the first poll after an idle stretch.
