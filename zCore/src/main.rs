@@ -584,12 +584,15 @@ fn primary_main(config: kernel_hal::KernelConfig) {
         // existing command lines keep meaning what they say.
         // `FORKCOW=flat`: Linux's copy-on-write fork, frames shared and
         // counted with no tree (`zircon-object/src/vm/vmo/paged/flat_cow.rs`).
-        // `IRQFOLLOW=1`: a served device's interrupt moves to the CPU its
-        // driver's thread waits on (`zircon_object::dev::follow_step`),
-        // instead of every one going to the boot CPU.
-        if kernel_hal::cmdline::flag(&options.cmdline, "IRQFOLLOW") {
+        // A served device's interrupt moves to the CPU its driver's thread
+        // waits on (`zircon_object::dev::follow_step`), instead of every one
+        // going to the boot CPU. On by default (user's call, 2026-12-10:
+        // the +7 % it cost the QEMU disk sim is acceptable); `IRQFOLLOW=0`
+        // leaves every interrupt where boot armed it.
+        if kernel_hal::cmdline::is_off(&options.cmdline, "IRQFOLLOW") {
+            klog_info!("Eclipse: device interrupts stay on the boot CPU (IRQFOLLOW=0)");
+        } else {
             zircon_object::dev::set_irq_follow(true);
-            klog_info!("Eclipse: device interrupts follow their driver's CPU (IRQFOLLOW=1)");
         }
         if kernel_hal::cmdline::value(&options.cmdline, "FORKCOW") == Some("flat") {
             zircon_object::vm::set_flat_cow_fork(true);

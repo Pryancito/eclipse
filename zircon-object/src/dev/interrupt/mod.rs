@@ -76,8 +76,8 @@ impl_kobject!(Interrupt);
 // Every device interrupt is armed at boot to the boot CPU. A served
 // driver's thread lives on some other CPU, so each interrupt woke CPU 0,
 // which then had to send a wake IPI to the driver's CPU (and on a 20-CPU
-// machine CPUs 0-3 carried 19-25 % of the load and the rest 5-9 %). With
-// `IRQFOLLOW=1` an interrupt whose waiter is seen on the same CPU for
+// machine CPUs 0-3 carried 19-25 % of the load and the rest 5-9 %). Now
+// (on by default; `IRQFOLLOW=0` turns it off) an interrupt whose waiter is seen on the same CPU for
 // [`FOLLOW_AFTER`] waits in a row is moved there: the interrupt itself then
 // wakes the right CPU, and the wake is local.
 
@@ -89,7 +89,7 @@ static FOLLOW_REFUSED: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomi
 /// thread that wanders does not drag its interrupt along each time.
 pub const FOLLOW_AFTER: u32 = 4;
 
-/// Turn `IRQFOLLOW` on or off (boot option).
+/// Turn interrupt following on or off (`IRQFOLLOW=0` at boot: off).
 pub fn set_irq_follow(on: bool) {
     IRQ_FOLLOW.store(on, core::sync::atomic::Ordering::Relaxed);
 }
