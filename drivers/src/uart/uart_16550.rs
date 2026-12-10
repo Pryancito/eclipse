@@ -2,6 +2,8 @@ use core::convert::TryInto;
 use core::ops::{BitAnd, BitOr, Not};
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use super::tx_gate::TxGate;
+
 use crate::sync::{HeldByCurrentCpu, Mutex};
 use bitflags::bitflags;
 
@@ -85,32 +87,28 @@ where
         }
     }
 
-    fn send(&mut self, ch: u8) -> DeviceResult {
+    fn send(&mut self, ch: u8, gate: &TxGate) -> DeviceResult {
         // Bounded wait: this runs under the uart's IRQ-masking lock, so an
         // unbounded `while !OUTPUT_EMPTY {}` on a wedged/absent UART (no serial
         // cable is the NORM on the bring-up box) would spin forever with IRQs
-        // off and freeze the CPU invisibly. A healthy 16550 drains a byte in
-        // microseconds; after ~1M polls the port is dead — drop the byte and
-        // move on. Losing serial bytes beats hanging the machine.
-        for _ in 0..1_000_000u32 {
-            if self.line_sts().contains(LineStsFlags::OUTPUT_EMPTY) {
-                self.data.write(ch.into());
-                return Ok(());
-            }
-            core::hint::spin_loop();
+        // off and freeze the CPU invisibly. Bounded in time and not only in
+        // polls, and remembered once it runs out: see [`TxGate`]. Losing
+        // serial bytes beats hanging the machine.
+        if gate.wait(|| self.line_sts().contains(LineStsFlags::OUTPUT_EMPTY)) {
+            self.data.write(ch.into());
         }
         Ok(())
     }
 
-    fn write_str(&mut self, s: &str) -> DeviceResult {
+    fn write_str(&mut self, s: &str, gate: &TxGate) -> DeviceResult {
         for b in s.bytes() {
             match b {
                 b'\n' => {
-                    self.send(b'\r')?;
-                    self.send(b'\n')?;
+                    self.send(b'\r', gate)?;
+                    self.send(b'\n', gate)?;
                 }
                 _ => {
-                    self.send(b)?;
+                    self.send(b, gate)?;
                 }
             }
         }
@@ -145,6 +143,16 @@ where
 /// Non-zero on a live machine means that happened at least once.
 static REENTRANT_WRITES: AtomicU32 = AtomicU32::new(0);
 
+/// How many urgent writes (a crash or deadlock report, see
+/// [`UartScheme::write_str_urgent`]) found the port's lock taken and went
+/// past it. Non-zero means a report and an ordinary write shared the wire.
+static URGENT_UNLOCKED_WRITES: AtomicU32 = AtomicU32::new(0);
+
+/// Read [`URGENT_UNLOCKED_WRITES`].
+pub fn urgent_unlocked_console_writes() -> u32 {
+    URGENT_UNLOCKED_WRITES.load(Ordering::Relaxed)
+}
+
 /// Read [`REENTRANT_WRITES`].
 pub fn reentrant_console_writes() -> u32 {
     REENTRANT_WRITES.load(Ordering::Relaxed)
@@ -174,14 +182,14 @@ const REG_LINE_STS: usize = 5;
 /// # Safety
 ///
 /// `base` must be the address of a live 16550 register block of width `V`.
-unsafe fn raw_send<V>(base: usize, ch: u8)
+unsafe fn raw_send<V>(base: usize, ch: u8, gate: &TxGate)
 where
     V: Copy + BitAnd<Output = V> + From<u8> + TryInto<u8>,
 {
     let stride = core::mem::size_of::<V>();
     let data = base as *mut V;
     let line_sts = (base + REG_LINE_STS * stride) as *const V;
-    for _ in 0..1_000_000u32 {
+    let room = || {
         // SAFETY: `line_sts` is register 5 of the caller's block.
         let sts = unsafe { core::ptr::read_volatile(line_sts) };
         #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
@@ -190,17 +198,16 @@ where
             core::arch::asm!("fence i,r")
         };
         let sts: u8 = (sts & V::from(0xFF)).try_into().unwrap_or(0);
-        if sts & LineStsFlags::OUTPUT_EMPTY.bits() != 0 {
-            #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
-            // SAFETY: the same barrier `Mmio::write` issues before a device write.
-            unsafe {
-                core::arch::asm!("fence w,o")
-            };
-            // SAFETY: `data` is register 0 of the caller's block.
-            unsafe { core::ptr::write_volatile(data, V::from(ch)) };
-            return;
-        }
-        core::hint::spin_loop();
+        sts & LineStsFlags::OUTPUT_EMPTY.bits() != 0
+    };
+    if gate.wait(room) {
+        #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
+        // SAFETY: the same barrier `Mmio::write` issues before a device write.
+        unsafe {
+            core::arch::asm!("fence w,o")
+        };
+        // SAFETY: `data` is register 0 of the caller's block.
+        unsafe { core::ptr::write_volatile(data, V::from(ch)) };
     }
 }
 
@@ -210,7 +217,7 @@ where
 /// # Safety
 ///
 /// As [`raw_send`].
-unsafe fn raw_write_str<V>(base: usize, s: &str)
+unsafe fn raw_write_str<V>(base: usize, s: &str, gate: &TxGate)
 where
     V: Copy + BitAnd<Output = V> + From<u8> + TryInto<u8>,
 {
@@ -218,9 +225,9 @@ where
         // SAFETY: the caller's contract, passed straight on.
         unsafe {
             if b == b'\n' {
-                raw_send::<V>(base, b'\r');
+                raw_send::<V>(base, b'\r', gate);
             }
-            raw_send::<V>(base, b);
+            raw_send::<V>(base, b, gate);
         }
     }
 }
@@ -234,6 +241,8 @@ where
     /// The register block's address, kept so [`raw_write_str`] can reach the
     /// registers on the one path that may not take `inner`.
     base: usize,
+    /// Whether the transmitter stopped taking bytes: see [`TxGate`].
+    tx: TxGate,
     listener: EventListener,
 }
 
@@ -285,20 +294,32 @@ where
         if self.inner.held_by_current_cpu() {
             REENTRANT_WRITES.fetch_add(1, Ordering::Relaxed);
             // SAFETY: `self.base` is the block `new_common` initialised.
-            unsafe { raw_send::<V>(self.base, ch) };
+            unsafe { raw_send::<V>(self.base, ch, &self.tx) };
             return Ok(());
         }
-        self.inner.lock().send(ch)
+        self.inner.lock().send(ch, &self.tx)
     }
 
     fn write_str(&self, s: &str) -> DeviceResult {
         if self.inner.held_by_current_cpu() {
             REENTRANT_WRITES.fetch_add(1, Ordering::Relaxed);
             // SAFETY: as above.
-            unsafe { raw_write_str::<V>(self.base, s) };
+            unsafe { raw_write_str::<V>(self.base, s, &self.tx) };
             return Ok(());
         }
-        self.inner.lock().write_str(s)
+        self.inner.lock().write_str(s, &self.tx)
+    }
+
+    fn write_str_urgent(&self, s: &str) -> DeviceResult {
+        match self.inner.try_lock() {
+            Some(mut regs) => regs.write_str(s, &self.tx),
+            None => {
+                URGENT_UNLOCKED_WRITES.fetch_add(1, Ordering::Relaxed);
+                // SAFETY: as above.
+                unsafe { raw_write_str::<V>(self.base, s, &self.tx) };
+                Ok(())
+            }
+        }
     }
 }
 
@@ -319,6 +340,7 @@ where
             Self {
                 inner: Mutex::new(uart),
                 base,
+                tx: TxGate::new(),
                 listener: EventListener::new(),
             }
         }
@@ -354,6 +376,8 @@ mod pmio {
         /// The first of the seven ports, kept so [`Uart16550Pmio::with_regs`]
         /// can rebuild the map on the one path that may not take `inner`.
         base: u16,
+        /// Whether the transmitter stopped taking bytes: see [`TxGate`].
+        tx: TxGate,
         listener: EventListener,
     }
 
@@ -380,11 +404,22 @@ mod pmio {
         }
 
         fn send(&self, ch: u8) -> DeviceResult {
-            self.with_regs(|regs| regs.send(ch))
+            self.with_regs(|regs| regs.send(ch, &self.tx))
         }
 
         fn write_str(&self, s: &str) -> DeviceResult {
-            self.with_regs(|regs| regs.write_str(s))
+            self.with_regs(|regs| regs.write_str(s, &self.tx))
+        }
+
+        fn write_str_urgent(&self, s: &str) -> DeviceResult {
+            match self.inner.try_lock() {
+                Some(mut regs) => regs.write_str(s, &self.tx),
+                None => {
+                    super::URGENT_UNLOCKED_WRITES.fetch_add(1, super::Ordering::Relaxed);
+                    // A port is a number, not a reference: see `with_regs`.
+                    ports(self.base).write_str(s, &self.tx)
+                }
+            }
         }
     }
 
@@ -417,6 +452,7 @@ mod pmio {
             Self {
                 inner: Mutex::new(uart),
                 base,
+                tx: TxGate::new(),
                 listener: EventListener::new(),
             }
         }
@@ -467,6 +503,7 @@ mod pmio {
             Uart16550Pmio {
                 inner: Mutex::new(ports(base)),
                 base,
+                tx: TxGate::new(),
                 listener: EventListener::new(),
             }
         }
@@ -750,13 +787,13 @@ mod tests {
     fn a_second_map_over_the_same_ports_reaches_the_same_wire_and_loses_nothing() {
         let wire = Wire::new(READY);
         let mut outer = uart(wire);
-        outer.write_str("ab").unwrap();
+        outer.write_str("ab", &TxGate::new()).unwrap();
         // The fault lands mid-write. `with_regs` hands the panic handler a
         // fresh map instead of a guard it would wait forever for.
         let mut nested = uart(wire);
-        nested.write_str("PANIC").unwrap();
+        nested.write_str("PANIC", &TxGate::new()).unwrap();
         // ...and the interrupted writer carries on through its own map.
-        outer.write_str("cd").unwrap();
+        outer.write_str("cd", &TxGate::new()).unwrap();
         assert_eq!(
             wire.sent.borrow().as_slice(),
             b"abPANICcd",
@@ -772,7 +809,7 @@ mod tests {
     fn the_nested_map_does_not_clear_the_fifo_the_report_is_queued_in() {
         let wire = Wire::new(READY);
         let mut nested = uart(wire);
-        nested.write_str("report").unwrap();
+        nested.write_str("report", &TxGate::new()).unwrap();
         assert!(
             !wire
                 .control
@@ -940,7 +977,7 @@ mod tests {
     #[test]
     fn a_byte_goes_out_when_the_holding_register_is_empty() {
         let wire = Wire::new(READY);
-        uart(&wire).send(b'A').unwrap();
+        uart(&wire).send(b'A', &TxGate::new()).unwrap();
         assert_eq!(wire.sent.borrow().as_slice(), b"A");
     }
 
@@ -951,7 +988,7 @@ mod tests {
     #[test]
     fn a_wedged_port_drops_the_byte_instead_of_hanging_the_cpu() {
         let wire = Wire::new(0); // never OUTPUT_EMPTY
-        uart(&wire).send(b'A').unwrap();
+        uart(&wire).send(b'A', &TxGate::new()).unwrap();
         assert!(
             wire.sent.borrow().is_empty(),
             "the byte cannot reach a port that never drained"
@@ -963,7 +1000,7 @@ mod tests {
     #[test]
     fn a_wedged_port_does_not_stop_the_rest_of_the_line() {
         let wire = Wire::new(0);
-        uart(&wire).write_str("panic!").unwrap();
+        uart(&wire).write_str("panic!", &TxGate::new()).unwrap();
         assert!(wire.sent.borrow().is_empty());
     }
 
@@ -973,7 +1010,7 @@ mod tests {
     #[test]
     fn a_newline_goes_out_as_carriage_return_and_newline() {
         let wire = Wire::new(READY);
-        uart(&wire).write_str("ab\ncd\n").unwrap();
+        uart(&wire).write_str("ab\ncd\n", &TxGate::new()).unwrap();
         assert_eq!(wire.sent.borrow().as_slice(), b"ab\r\ncd\r\n");
     }
 
@@ -985,7 +1022,7 @@ mod tests {
     #[test]
     fn a_caller_written_carriage_return_is_not_swallowed_and_not_merged() {
         let wire = Wire::new(READY);
-        uart(&wire).write_str("ab\r\n").unwrap();
+        uart(&wire).write_str("ab\r\n", &TxGate::new()).unwrap();
         assert_eq!(wire.sent.borrow().as_slice(), b"ab\r\r\n");
     }
 
@@ -995,7 +1032,7 @@ mod tests {
     #[test]
     fn a_multibyte_character_goes_out_byte_for_byte() {
         let wire = Wire::new(READY);
-        uart(&wire).write_str("a\u{2014}b").unwrap();
+        uart(&wire).write_str("a\u{2014}b", &TxGate::new()).unwrap();
         assert_eq!(
             wire.sent.borrow().as_slice(),
             "a\u{2014}b".as_bytes(),
@@ -1183,7 +1220,7 @@ mod mmio_tests {
         let base = a_block(0u32);
         set_reg(base, LINE_STS, u32::from(READY));
         // SAFETY: `base` is a live seven-register block of 32-bit units.
-        unsafe { raw_send::<u32>(base, b'x') };
+        unsafe { raw_send::<u32>(base, b'x', &TxGate::new()) };
         assert_eq!(
             reg::<u32>(base, DATA),
             u32::from(b'x'),
@@ -1214,7 +1251,7 @@ mod mmio_tests {
         set_reg(base, MODEM_CTRL, u32::from(READY));
         set_reg(base, MODEM_STS, u32::from(READY));
         // SAFETY: as above.
-        unsafe { raw_send::<u32>(base, b'x') };
+        unsafe { raw_send::<u32>(base, b'x', &TxGate::new()) };
         assert_eq!(
             reg::<u32>(base, DATA),
             0,
@@ -1231,7 +1268,7 @@ mod mmio_tests {
     fn a_crash_path_write_to_a_port_that_never_drains_is_dropped_and_not_a_hang() {
         let base = a_block(0u32);
         // SAFETY: as above.
-        unsafe { raw_send::<u32>(base, b'x') };
+        unsafe { raw_send::<u32>(base, b'x', &TxGate::new()) };
         assert_eq!(
             reg::<u32>(base, DATA),
             0,
@@ -1249,7 +1286,7 @@ mod mmio_tests {
         let base = a_block(0u32);
         set_reg(base, LINE_STS, 0xDEAD_0000 | u32::from(READY));
         // SAFETY: as above.
-        unsafe { raw_send::<u32>(base, b'x') };
+        unsafe { raw_send::<u32>(base, b'x', &TxGate::new()) };
         assert_eq!(
             reg::<u32>(base, DATA),
             u32::from(b'x'),
@@ -1266,7 +1303,7 @@ mod mmio_tests {
         set_reg(base, LINE_STS, Recorded(READY));
         let _ = handed_over();
         // SAFETY: `base` is a live seven-register block of one-byte units.
-        unsafe { raw_write_str::<Recorded>(base, "ab") };
+        unsafe { raw_write_str::<Recorded>(base, "ab", &TxGate::new()) };
         assert_eq!(
             handed_over().as_slice(),
             &[MASK, b'a', MASK, b'b'][..],
@@ -1286,7 +1323,7 @@ mod mmio_tests {
         set_reg(base, LINE_STS, Recorded(READY));
         let _ = handed_over();
         // SAFETY: as above.
-        unsafe { raw_write_str::<Recorded>(base, "a\nb") };
+        unsafe { raw_write_str::<Recorded>(base, "a\nb", &TxGate::new()) };
         assert_eq!(
             handed_over().as_slice(),
             &[MASK, b'a', MASK, b'\r', MASK, b'\n', MASK, b'b'][..],

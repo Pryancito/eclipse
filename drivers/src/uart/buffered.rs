@@ -141,6 +141,9 @@ impl UartScheme for BufferedUart {
     fn write_str(&self, s: &str) -> DeviceResult {
         self.inner.write_str(s)
     }
+    fn write_str_urgent(&self, s: &str) -> DeviceResult {
+        self.inner.write_str_urgent(s)
+    }
 }
 
 /// `BufferedUart` sits between the hardware FIFO and the console, and had no
