@@ -1094,7 +1094,7 @@ unsafe fn vmx_run_test(
             4 => types[0] = invept_type,
             _ => {}
         }
-        for t in types.into_iter().filter(|&t| t != 0) {
+        for t in types.iter().copied().filter(|&t| t != 0) {
             let fl: u64;
             core::arch::asm!(
                 "invept {t}, [{d}]",
