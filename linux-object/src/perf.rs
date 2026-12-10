@@ -613,10 +613,14 @@ pub fn cpu_trace_report() -> String {
         kernel_hal::cpu::cpu_trace_policy().as_deref(),
         uptime_ns,
     );
-    // The cache counters (`kernel_hal::cache_stat`) go before the one-second
-    // rows, so the rows stay the file's tail.
+    // The cache counters (`kernel_hal::cache_stat`) and the per-program
+    // profile of `SCHED.learn` go before the one-second rows, so the rows
+    // stay the file's tail.
     let mut cache = String::new();
     kernel_hal::cache_stat::render_into(&mut cache, &kernel_hal::cache_stat::snapshot(cpus));
+    if let Some(progs) = kernel_hal::kstats::prog_report() {
+        cache.push_str(&progs);
+    }
     match out.find("# rows:") {
         Some(at) => out.insert_str(at, &cache),
         None => out.push_str(&cache),
@@ -970,24 +974,60 @@ pub fn kernel_report() -> String {
         kernel_hal::kstats::masked_polls_opened()
     );
     {
-        let ((wake, spread, weak, steal), (empty, deferred, skipped, kept, late)) =
+        let ((wake, spread, weak, steal), (empty, deferred, skipped, kept, late, control, dropped)) =
             kernel_hal::kstats::eclipse_rule_stats();
         let on = |b: bool| if b { "on" } else { "off" };
         if wake || spread || weak || steal {
             let _ = writeln!(
                 out,
-                "sched eclipse: wake-on-waker {} ({} kept, {} sent late), spread by core {}, \
+                "sched eclipse: wake-on-waker {} ({} kept, {} sent late, {} control, \
+                 {} habits dropped by the self-check), spread by core {}, \
                  weak-turn halts {} \
                  ({} empty turns, {} put off for a halt), steal budget {} ({} scans let go by)",
                 on(wake),
                 kept,
                 late,
+                control,
+                dropped,
                 on(spread),
                 on(weak),
                 empty,
                 deferred,
                 on(steal),
                 skipped
+            );
+        }
+        if weak {
+            let (given, skipped, control) = kernel_hal::kstats::eclipse_owed_turn_stats();
+            let _ = writeln!(
+                out,
+                "sched eclipse owed turns: {} turns owed by a halt given, {} skipped by what \
+                 was learned, {} given as a control",
+                given, skipped, control
+            );
+        }
+        if let Some((halted, polled, control)) = kernel_hal::kstats::eclipse_idle_stats() {
+            let _ = writeln!(
+                out,
+                "sched eclipse idle: learned per CPU, {} idle passes halted at once, {} spun \
+                 the poll window because it pays, {} spun it as a control",
+                halted, polled, control
+            );
+        }
+        if spread {
+            let (spread_n, together, control) = kernel_hal::kstats::eclipse_spread_stats();
+            let _ = writeln!(
+                out,
+                "sched eclipse spread: {} spawns spread over cores, {} left by a hand-over \
+                 spawner, {} placed as before (control)",
+                spread_n, together, control
+            );
+            let (due, joined, join_control) = kernel_hal::kstats::eclipse_join_stats();
+            let _ = writeln!(
+                out,
+                "sched eclipse join: {} tasks moved to the CPU of the partner that keeps waking \
+                 them ({} due, {} left as a control)",
+                joined, due, join_control
             );
         }
     }

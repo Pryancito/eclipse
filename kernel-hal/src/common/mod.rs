@@ -31,6 +31,7 @@ pub mod hart_walk;
 pub mod hwvirt;
 pub mod iommu;
 pub mod ipi;
+pub mod irq_inflight;
 pub mod kaddr;
 pub mod kstats;
 pub mod ksyms;

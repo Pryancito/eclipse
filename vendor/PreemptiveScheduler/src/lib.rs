@@ -61,13 +61,18 @@ mod context;
 mod diag;
 mod eclipse_rules;
 mod executor;
+mod prog_profile;
 mod runtime;
 mod sync_wake;
 mod task_collection;
 mod waker_page;
 
 pub use eclipse_rules::{
-    eclipse_rule_stats, eclipse_rules, flush_deferred_wake, set_eclipse_rules, set_wake_after_hook,
+    eclipse_rule_stats, eclipse_rules, flush_deferred_wake, idle_rule_on,
+    idle_stats as eclipse_idle_stats, join_stats as eclipse_join_stats,
+    owed_turn_stats as eclipse_owed_turn_stats, set_eclipse_rules,
+    set_idle_rule as set_eclipse_idle_rule, set_owed_rule as set_eclipse_owed_rule,
+    set_wake_after_hook, spread_stats as eclipse_spread_stats,
 };
 pub use executor::{
     alloc_overlaps_live_stack, hard_guard_executor_counts, note_cpu_entering_user,
@@ -80,6 +85,10 @@ pub use executor::{
     unwatched_spine_slots, SpineSmash, StackLeakStats, GUARD_SIZE, STACK_SIZE, TOP_GUARD_SIZE,
 };
 pub use executor::{masked_polls_opened, sched_stats};
+pub use prog_profile::{
+    prog_enter, prog_profile_on, prog_rows, prog_slot, prog_turn_end, set_prog_profile, ProgRow,
+    NO_PROG, PROG_NAME_LEN,
+};
 pub use runtime::{
     abandon_current_executor, abandon_current_task, abandon_executor_chain,
     abandon_executor_for_sp, affinity_changed, attribute_fault_stack_ptrs, begin_voluntary_yield,
@@ -90,16 +99,16 @@ pub use runtime::{
     idle_backlog_kick_stats, irq_on_idle_executor, irq_should_skip_dyn_dispatch,
     irq_should_skip_heavy_work, kick_weak_turn, need_resched_pending, note_heap_smash_suspected,
     quota_passed_urgent, resched_ipis_sent, run_until_idle, runnable_task_count,
-    sched_rescue_kick_stats, sched_steal_stats, sched_tasks_moved, sched_weak_stats, sched_yield,
-    sched_yield_until_kicked, set_halt_poll_fit, set_halt_poll_ns, set_handoff, set_idle_callback,
-    set_idle_work_hook, set_now_ns_hook, set_resched_ipi_sender, set_smt_siblings,
-    set_wake_latency, set_wakeup_preempt, set_weak_halt, spawn, spawn_with_affinity,
-    stack_high_water, take_need_resched, wake_entry_stats, wake_latency_enabled,
-    wake_latency_stats, wakeup_preempt_enabled, wakeup_preempt_stats, warm_runtimes,
-    weak_halt_stats, FaultStackAttr, StackAttrHit, StackPtrRegion, WAKE_ENTRY_AFTER_POLL,
-    WAKE_ENTRY_HALT_KICKED, WAKE_ENTRY_HALT_POLLED, WAKE_ENTRY_HALT_TIMER, WAKE_ENTRY_REASONS,
-    WAKE_ENTRY_RESUMED, WAKE_ENTRY_SKIPPED_HALT, WAKE_ENTRY_UNKNOWN, WAKE_LATENCY_BUCKETS,
-    WAKE_SAMPLE_PERIOD,
+    sched_rescue_kick_stats, sched_steal_stats, sched_tasks_joined, sched_tasks_moved,
+    sched_weak_stats, sched_yield, sched_yield_until_kicked, set_halt_poll_fit, set_halt_poll_ns,
+    set_handoff, set_idle_callback, set_idle_work_hook, set_now_ns_hook, set_resched_ipi_sender,
+    set_smt_siblings, set_wake_latency, set_wakeup_preempt, set_weak_halt, spawn,
+    spawn_with_affinity, stack_high_water, take_need_resched, wake_entry_stats,
+    wake_latency_enabled, wake_latency_stats, wakeup_preempt_enabled, wakeup_preempt_stats,
+    warm_runtimes, weak_halt_stats, FaultStackAttr, StackAttrHit, StackPtrRegion,
+    WAKE_ENTRY_AFTER_POLL, WAKE_ENTRY_HALT_KICKED, WAKE_ENTRY_HALT_POLLED, WAKE_ENTRY_HALT_TIMER,
+    WAKE_ENTRY_REASONS, WAKE_ENTRY_RESUMED, WAKE_ENTRY_SKIPPED_HALT, WAKE_ENTRY_UNKNOWN,
+    WAKE_LATENCY_BUCKETS, WAKE_SAMPLE_PERIOD,
 };
 pub use sync_wake::{set_sync_wake, sync_wake_enabled, sync_wake_stats};
 

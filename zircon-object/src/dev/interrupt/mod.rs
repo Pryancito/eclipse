@@ -69,6 +69,10 @@ pub struct Interrupt {
     flags: InterruptFlags,
     inner: Mutex<InterruptInner>,
     trait_: Box<dyn InterruptTrait>,
+    /// How many times its handler ran, and when last (ns since boot): for
+    /// [`Interrupt::describe`], what a hung driver's kill reports.
+    fires: core::sync::atomic::AtomicU64,
+    last_fire_ns: core::sync::atomic::AtomicU64,
 }
 
 #[derive(Default)]
@@ -119,6 +123,8 @@ impl Interrupt {
             flags: InterruptFlags::VIRTUAL,
             inner: Default::default(),
             trait_: VirtualInterrupt::new(),
+            fires: Default::default(),
+            last_fire_ns: Default::default(),
         })
     }
 
@@ -142,6 +148,8 @@ impl Interrupt {
             flags: InterruptFlags::empty(),
             inner: Default::default(),
             trait_: EventInterrupt::new(vector),
+            fires: Default::default(),
+            last_fire_ns: Default::default(),
         });
         let interrupt_clone = interrupt.clone();
         interrupt
@@ -172,6 +180,8 @@ impl Interrupt {
             flags,
             inner: Default::default(),
             trait_: Box::new(LineInterrupt(line)),
+            fires: Default::default(),
+            last_fire_ns: Default::default(),
         });
         let interrupt_clone = interrupt.clone();
         interrupt
@@ -189,6 +199,8 @@ impl Interrupt {
             flags: InterruptFlags::UNMASK_PREWAIT_UNLOCKED,
             inner: Default::default(),
             trait_: PciInterrupt::new(device, vector, maskable),
+            fires: Default::default(),
+            last_fire_ns: Default::default(),
         });
         let interrupt_clone = interrupt.clone();
         interrupt
@@ -392,7 +404,42 @@ impl Interrupt {
         }
     }
 
+    /// One line on where it stands, for a hung driver's report: its
+    /// state, whether its signal is up, and how often and how long ago its
+    /// handler last ran. A wait that sleeps while the handler kept firing
+    /// is a lost wakeup; one whose handler went quiet is a lost interrupt.
+    pub fn describe(&self) -> alloc::string::String {
+        use core::sync::atomic::Ordering::Relaxed;
+        let state = self.inner.try_lock().map_or_else(
+            || alloc::string::String::from("locked"),
+            |i| alloc::format!("{:?}", i.state),
+        );
+        let last = self.last_fire_ns.load(Relaxed);
+        let ago_ms = if last == 0 {
+            alloc::string::String::from("never")
+        } else {
+            let now = kernel_hal::timer::timer_now().as_nanos() as u64;
+            alloc::format!("{} ms ago", now.saturating_sub(last) / 1_000_000)
+        };
+        alloc::format!(
+            "interrupt {}: {}, signal {}, fired {} times, last {}",
+            self.id(),
+            state,
+            if self.base.signal().contains(Signal::INTERRUPT_SIGNAL) {
+                "up"
+            } else {
+                "down"
+            },
+            self.fires.load(Relaxed),
+            ago_ms,
+        )
+    }
+
     fn handle_interrupt(&self) {
+        use core::sync::atomic::Ordering::Relaxed;
+        self.fires.fetch_add(1, Relaxed);
+        self.last_fire_ns
+            .store(kernel_hal::timer::timer_now().as_nanos() as u64, Relaxed);
         let mut inner = self.inner.lock();
         if self.flags.contains(InterruptFlags::MASK_POSTWAIT) {
             self.trait_.mask();

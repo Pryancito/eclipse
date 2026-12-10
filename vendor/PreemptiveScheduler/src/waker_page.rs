@@ -760,8 +760,13 @@ impl WakerRef {
                 // `SCHED=eclipse` rule 1: a waker whose habit is to block
                 // right after waking keeps the wake of a halted CPU; its own
                 // CPU polls the task next (see `crate::eclipse_rules`).
-                let here = crate::arch::cpu_id() as usize;
+                let here = if crate::eclipse_rules::learn_on() {
+                    crate::arch::cpu_id() as usize
+                } else {
+                    owner
+                };
                 if here != owner
+                    && crate::eclipse_rules::learn_on()
                     && crate::eclipse_rules::keep_cross_wake(
                         here,
                         owner,

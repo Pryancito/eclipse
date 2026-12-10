@@ -615,6 +615,42 @@ pub(crate) fn adopt_stranded(
     moved
 }
 
+/// Tasks moved for good to the CPU of the partner that keeps waking them
+/// (`SCHED=eclipse`, see `eclipse_rules::join_partner_due`).
+static TASKS_JOINED: AtomicU64 = AtomicU64::new(0);
+
+/// How many tasks moved to their partner's CPU.
+pub fn sched_tasks_joined() -> u64 {
+    TASKS_JOINED.load(Ordering::Relaxed)
+}
+
+/// A task this CPU just polled as a sync wake, at `key` on another CPU's
+/// queue, whose pair lives here: it moves to this CPU's queue, `here`, as
+/// [`adopt_stranded`] moves a pinned one. `None` when it may not run here,
+/// or its owner is busy; it is then handed back as any other.
+pub(crate) fn adopt_partner(
+    key: Key,
+    task: &Arc<Task>,
+    waker: &Arc<WakerRef>,
+    here: &TaskCollection,
+) -> Option<Arc<WakerRef>> {
+    let cpu = crate::arch::cpu_id() as usize;
+    let owner = waker.owner_cpu();
+    if owner == cpu || owner >= MAX_CORE_NUM || !task.allowed_on(cpu) {
+        return None;
+    }
+    let moved;
+    super::run_with_intr_saved_off! {
+        moved = GLOBAL_RUNTIME
+            .try_lock_cpu(owner)
+            .and_then(|runtime| runtime.task_collection.move_task(key, task, waker, here))
+    }
+    if moved.is_some() {
+        TASKS_JOINED.fetch_add(1, Ordering::Relaxed);
+    }
+    moved
+}
+
 /// Per-CPU "an owner forwarded you a task its mask forbids there" latch.
 ///
 /// [`kick_for_affinity`] used to be only a `request_resched`, and the kicked
@@ -1662,6 +1698,18 @@ fn refit_halt_wake_cost() {
 }
 
 /// The window a CPU that goes idle now polls for.
+/// What waking a halted CPU costs on this machine, as last fitted from the
+/// wake-latency probe (ns; 0 = not measured yet).
+#[inline]
+pub(crate) fn halt_wake_cost_ns() -> u64 {
+    HALT_WAKE_COST_NS.load(Ordering::Relaxed)
+}
+
+/// The idle poll window in use, ns (0: no poll).
+pub(crate) fn poll_window_ns() -> u64 {
+    poll_window_now()
+}
+
 fn poll_window_now() -> u64 {
     let cap = HALT_POLL_NS.load(Ordering::Relaxed);
     if cap == 0 || !HALT_POLL_FIT.load(Ordering::Relaxed) {
@@ -1749,6 +1797,11 @@ pub(crate) fn halt_poll(cpu: usize, ready: impl Fn() -> bool, stop: impl Fn() ->
     if window == 0 || cpu >= MAX_CORE_NUM {
         return false;
     }
+    // `SCHED=eclipse` idle rule: halt at once when this CPU learned that its
+    // polls do not pay; the kick wakes it.
+    if !crate::eclipse_rules::idle_poll_now(cpu) {
+        return false;
+    }
     let Some(start) = now_ns() else {
         return false;
     };
@@ -1801,6 +1854,7 @@ pub(crate) fn halt_poll(cpu: usize, ready: impl Fn() -> bool, stop: impl Fn() ->
         }
     }
     POLLING_CPUS.fetch_and(!bit, Ordering::SeqCst);
+    crate::eclipse_rules::note_idle_outcome(cpu, found);
     if found {
         HALT_POLL_HITS.fetch_add(1, Ordering::Relaxed);
     } else {
@@ -3326,9 +3380,14 @@ pub fn spawn_task(
         // lock traffic to settle a tie.
         let busy = STEALABLE.load(Ordering::Acquire);
         // `SCHED=eclipse` rule 2: among equals, the CPU whose physical core
-        // has been busy least lately (always 0, so no tie-break, with the
-        // rule off).
-        let sleeping = SLEEPING_CPUS.load(Ordering::Relaxed);
+        // has been busy least lately -- unless what is learned says this
+        // spawner hands work to its children (`spread_this_spawn`).
+        let spread = crate::eclipse_rules::spread_this_spawn();
+        let sleeping = if spread {
+            SLEEPING_CPUS.load(Ordering::Relaxed)
+        } else {
+            0
+        };
         let mut best_core = u32::MAX;
         for i in 0..online {
             if !is_executor_ready(i) || (mask >> i) & 1 == 0 {
@@ -3340,8 +3399,10 @@ pub fn spawn_task(
                 if score < best_score {
                     best_score = score;
                     best = i;
-                    best_core = crate::eclipse_rules::core_busy(i, smt_siblings(i), sleeping);
-                } else if score == best_score && crate::eclipse_rules::spread_rule_on() {
+                    if spread {
+                        best_core = crate::eclipse_rules::core_busy(i, smt_siblings(i), sleeping);
+                    }
+                } else if score == best_score && spread {
                     let core = crate::eclipse_rules::core_busy(i, smt_siblings(i), sleeping);
                     if core < best_core {
                         best = i;
@@ -3864,7 +3925,7 @@ pub fn sched_yield_until_kicked() {
 fn park_current(waits_kick: bool) {
     // A wake this poll kept for itself (`SCHED=eclipse` rule 1) is not taken
     // by a poll that parks half way: send it before the CPU goes elsewhere.
-    crate::eclipse_rules::send_deferred_wake();
+    crate::eclipse_rules::poll_parked();
     let runtime = get_current_runtime();
     if let Some(executor) = runtime.current_executor.as_ref() {
         // [null-exec guard] Only the executor itself may park itself. If the

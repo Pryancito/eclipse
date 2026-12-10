@@ -757,6 +757,8 @@ static void *futex_echo_thread(void *arg) {
                 return NULL;
             futex_op(&g_fx_ping, ECL_FUTEX_WAIT, 0);
         }
+        if (g_fx_stop)
+            return NULL;
         __atomic_store_n(&g_fx_pong, 1, __ATOMIC_RELEASE);
         futex_op(&g_fx_pong, ECL_FUTEX_WAKE, 1);
     }
@@ -777,7 +779,13 @@ static double sched_futex_rt_ns(uint64_t budget_ns) {
         ops++;
         elapsed = now_ns() - t0;
     }
+    // Stop through the word the echo thread sleeps on, not beside it. A
+    // bare `g_fx_stop = 1` plus a wake could land between the echo thread's
+    // look at `g_fx_stop` and its FUTEX_WAIT: the wake found nobody, the
+    // wait then saw `ping == 0` and slept for good, and this join with it.
+    // With `ping` set, that wait answers EAGAIN and the loop sees the stop.
     g_fx_stop = 1;
+    __atomic_store_n(&g_fx_ping, 1, __ATOMIC_RELEASE);
     futex_op(&g_fx_ping, ECL_FUTEX_WAKE, 1);
     pthread_join(t, NULL);
     return ops ? (double)elapsed / (double)ops : NA;

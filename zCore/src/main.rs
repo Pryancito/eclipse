@@ -453,14 +453,23 @@ fn primary_main(config: kernel_hal::KernelConfig) {
                 "Eclipse: a CPU does not halt while a thread waits for a server (SYNCHALT=0)"
             );
         }
+        // [diag] `FUTEXWATCH=1`: a futex wait whose word moved while it
+        // sleeps says so every 5 s (lost-wake hunt).
+        #[cfg(feature = "linux")]
+        linux_object::sync::stall::set_futex_watch(kernel_hal::cmdline::flag(
+            &options.cmdline,
+            "FUTEXWATCH",
+        ));
         // Eclipse's own scheduling rules, designed from `/proc/perf/cpu` on
         // real hardware (see `executor::set_eclipse_rules`): off by default;
-        // `SCHED=eclipse` turns on wake, spread and weak, and `SCHED.wake=0`,
-        // `SCHED.spread=0` or `SCHED.weak=0` turns one back off (or
-        // `SCHED.<rule>=1` turns just that one on), to A/B them on one image.
-        // The steal budget is NOT in the set: in QEMU it doubled the time
-        // idle CPUs spin for nothing (a scan on a CPU with nothing to run is
-        // what the spin is for), so it is only on with `SCHED.steal=1`.
+        // `SCHED=eclipse` turns on what the user chose card by card: wake
+        // (learned), weak, idle (learned: halt at once or poll) and learn
+        // (a per-program profile that only measures).
+        // `SCHED.<rule>=0` turns one back off, `SCHED.<rule>=1` turns just
+        // that one on, to A/B them on one image. The steal budget is NOT in
+        // the set (it doubled idle spin in QEMU): only `SCHED.steal=1`.
+        // Card 9: nor is the spread by core with its pair join (all of the
+        // set's pipe cost in QEMU): only `SCHED.spread=1`.
         {
             let all = kernel_hal::cmdline::value(&options.cmdline, "SCHED") == Some("eclipse");
             let rule = |key: &str| {
@@ -469,11 +478,32 @@ fn primary_main(config: kernel_hal::KernelConfig) {
             };
             let (wake, spread, weak, steal) = (
                 rule("SCHED.wake"),
-                rule("SCHED.spread"),
+                kernel_hal::cmdline::flag(&options.cmdline, "SCHED.spread"),
                 rule("SCHED.weak"),
                 kernel_hal::cmdline::flag(&options.cmdline, "SCHED.steal"),
             );
             executor::set_eclipse_rules(wake, spread, weak, steal);
+            // Cards 3 and 5: an idle CPU halts at once, without the idle poll,
+            // unless it learned that its polls catch their wakes.
+            let idle = rule("SCHED.idle");
+            executor::set_eclipse_idle_rule(idle);
+            if idle {
+                klog_info!("Eclipse: an idle CPU halts at once unless it learned that its polls pay (SCHED.idle)");
+            }
+            // Card 7: skip the turn a halt owes when it learned that such
+            // turns find nothing. Out of the set (it starved the served
+            // AHCI driver in QEMU): only `SCHED.owed=1`.
+            executor::set_eclipse_owed_rule(kernel_hal::cmdline::flag(
+                &options.cmdline,
+                "SCHED.owed",
+            ));
+            // Card 4: a profile per program, measurement only (the
+            // `programs` block of `/proc/perf/cpu`).
+            let learn = rule("SCHED.learn");
+            executor::set_prog_profile(learn);
+            if learn {
+                klog_info!("Eclipse: per-program profile on (SCHED.learn, measurement only)");
+            }
             if wake || spread || weak || steal {
                 let on = |b: bool| if b { "on" } else { "off" };
                 klog_info!(

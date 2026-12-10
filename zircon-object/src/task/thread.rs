@@ -2157,6 +2157,13 @@ pub struct ThreadInfo {
     cpu_affinity_mask: [u64; 8],
 }
 
+impl ThreadInfo {
+    /// The `ZX_THREAD_STATE_*` value.
+    pub fn state(&self) -> u32 {
+        self.state
+    }
+}
+
 /// Number of threads currently inside the executor's `poll` — i.e. actually
 /// occupying a CPU right now. It is bracketed around [`ThreadSwitchFuture::poll`]
 /// (the single point every scheduled thread is polled through).
@@ -2363,6 +2370,20 @@ impl Future for ThreadSwitchFuture {
         kernel_hal::timer::timer_idle_exit();
         kernel_hal::thread::set_current_thread(Some(self.thread.clone()));
         let cpu = kernel_hal::cpu::cpu_id() as usize;
+        // Card 4 of `SCHED=eclipse`: the per-program profile (measurement
+        // only). Off: one load.
+        let prog = if kernel_hal::kstats::prog_profile_on() {
+            let moved = self
+                .thread
+                .last_scheduled_cpu()
+                .is_some_and(|c| c != cpu as u32);
+            self.thread.proc().prog_slot().map(|slot| {
+                kernel_hal::kstats::prog_turn_begin(cpu, slot);
+                (slot, moved)
+            })
+        } else {
+            None
+        };
         self.thread.set_last_cpu(cpu as u32);
         // CPU-time accounting anchor. The span of one `poll` call is the only
         // wall-clock measurement that can never include time spent blocked:
@@ -2458,6 +2479,9 @@ impl Future for ThreadSwitchFuture {
         }
         if user_ns > 0 {
             kernel_hal::kstats::note_user_time(cpu, user_ns);
+        }
+        if let Some((slot, moved)) = prog {
+            kernel_hal::kstats::prog_turn_end(cpu, slot, user_ns, sys_ns, moved);
         }
         kernel_hal::thread::set_current_thread(None);
         // Lazy-TLB: keep the process CR3 active after the poll instead of
