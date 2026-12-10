@@ -7138,9 +7138,9 @@ fn drain_disk_changes(dev: &Arc<XhciUsbHid>) {
 /// the list is usually empty and the timekeeper's 125 Hz poll walked nothing.
 /// A busy list (`try_lock` fails) counts as wanted.
 pub fn poll_wanted() -> bool {
-    POLL_INSTANCES.try_lock().map_or(true, |g| {
-        g.iter().any(|d| !d.halted.load(Ordering::Relaxed))
-    })
+    POLL_INSTANCES
+        .try_lock()
+        .is_none_or(|g| g.iter().any(|d| !d.halted.load(Ordering::Relaxed)))
 }
 
 pub fn poll() {

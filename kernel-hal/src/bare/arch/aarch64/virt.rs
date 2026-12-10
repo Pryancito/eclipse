@@ -198,21 +198,11 @@ const _: () = {
 /// and saved right after it, in the same assembly block; EL2 never touches
 /// them.
 #[repr(C, align(16))]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct FpState {
     pub v: [u128; 32],
     pub fpsr: u64,
     pub fpcr: u64,
-}
-
-impl Default for FpState {
-    fn default() -> Self {
-        FpState {
-            v: [0; 32],
-            fpsr: 0,
-            fpcr: 0,
-        }
-    }
 }
 
 // Save and load the system registers of [`sys`] at `\base + \off` (x2:

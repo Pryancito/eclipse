@@ -364,7 +364,7 @@ impl Vcpu {
                 if moved || flush {
                     core::arch::asm!(".word 0x22000073"); // hfence.vvma zero, zero
                 }
-                switch(&mut *self.ctx);
+                switch(&mut self.ctx);
                 self.save_vs();
             }
             tlb.exit(cpu);
