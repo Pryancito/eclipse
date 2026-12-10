@@ -304,8 +304,9 @@ fn read_cpuid2(arg: usize) -> LxResult<Vec<CpuidEntry>> {
 }
 
 /// The CPUID a guest may be given: the host's, without what this kernel
-/// does not virtualize (VMX/SVM, MONITOR, x2APIC and the TSC deadline timer
-/// until there is an in-kernel APIC) and with the hypervisor bit.
+/// does not virtualize (VMX/SVM, MONITOR, x2APIC, the TSC deadline timer,
+/// Intel PT, SGX, MPX, AMX, ...: [`super::x86_cpuid`]) and with the
+/// hypervisor bit.
 fn supported_cpuid() -> Vec<CpuidEntry> {
     use core::arch::x86_64::__cpuid_count;
     let mut out = Vec::new();
@@ -350,24 +351,14 @@ fn supported_cpuid() -> Vec<CpuidEntry> {
     for leaf in 0x8000_0000..=max_ext {
         push(leaf, 0, false);
     }
-    for e in out.iter_mut() {
-        match e.function {
-            1 => {
-                // VMX(5) SMX(6) MONITOR(3) x2APIC(21) TSC_DEADLINE(24) off;
-                // HYPERVISOR(31) on.
-                e.ecx &= !((1 << 3) | (1 << 5) | (1 << 6) | (1 << 21) | (1 << 24));
-                e.ecx |= 1 << 31;
-            }
-            0x8000_0001 => e.ecx &= !(1 << 2), // SVM
-            // No virtual PMU: its counters are not saved or switched.
-            0xa => {
-                (e.eax, e.ebx, e.ecx, e.edx) = (0, 0, 0, 0);
-            }
-            _ => {}
-        }
-    }
-    // Leaf 0xd sub-leaves that describe nothing are dropped.
-    out.retain(|e| !(e.function == 0xd && e.index >= 2 && e.eax == 0));
+    // Only what this kernel virtualizes (no Intel PT, SGX, MPX, AMX, ...):
+    // see `x86_cpuid`.
+    out.retain_mut(|e| {
+        let mut r = [e.eax, e.ebx, e.ecx, e.edx];
+        let keep = super::x86_cpuid::mask_supported(e.function, e.index, &mut r);
+        [e.eax, e.ebx, e.ecx, e.edx] = r;
+        keep
+    });
     // KVM's own leaves: the "KVMKVMKVM" signature and the paravirtual
     // features offered: CLOCKSOURCE (0, kvmclock on the old MSRs),
     // NOP_IO_DELAY (1), CLOCKSOURCE2 (3, the new MSRs) and

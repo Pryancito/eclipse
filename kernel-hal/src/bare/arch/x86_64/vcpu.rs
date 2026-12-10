@@ -601,7 +601,7 @@ impl Vcpu {
                 }
                 Raw::Cpuid => {
                     let (leaf, sub) = (self.reg(Reg::Rax) as u32, self.gprs.rcx as u32);
-                    let (a, b, c, d) = self.cpuid_answer(leaf, sub);
+                    let (a, b, c, d) = self.cpuid_dynamic(leaf, sub);
                     self.set_reg(Reg::Rax, a as u64);
                     self.gprs.rbx = b as u64;
                     self.gprs.rcx = c as u64;
@@ -636,9 +636,14 @@ impl Vcpu {
                     let host = host_xcr0();
                     // XCR0[0] must stay set, AVX needs SSE, and only what
                     // the host has may be turned on.
+                    // Nor what the guest's CPUID does not offer (leaf 0xd),
+                    // as in Linux (`guest_supported_xcr0`).
+                    let (lo, _, _, hi) = self.cpuid_answer(0xd, 0);
+                    let offered = (hi as u64) << 32 | lo as u64 | 1;
                     if self.gprs.rcx as u32 == 0
                         && v & 1 != 0
                         && v & !host == 0
+                        && v & !offered == 0
                         && (v & 4 == 0 || v & 2 != 0)
                     {
                         self.xcr0 = v;
@@ -860,6 +865,38 @@ impl Vcpu {
             Hw::Svm(s) => s.inject_exception(vector, error),
             Hw::Vmx(v) => v.inject_exception(vector, error),
         }
+    }
+
+    /// What the guest's CPUID instruction reads: [`Self::cpuid_answer`] with
+    /// the bits that follow the guest's state, as Linux's
+    /// `kvm_update_cpuid_runtime()` does: OSXSAVE (1.ECX[27]) and OSPKE
+    /// (7.0.ECX[4]) mirror CR4.OSXSAVE / CR4.PKE, and 0xd.0.EBX is the XSAVE
+    /// area size for the guest's XCR0.
+    fn cpuid_dynamic(&self, leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
+        let (a, mut b, mut c, d) = self.cpuid_answer(leaf, sub);
+        match (leaf, sub) {
+            (1, _) => {
+                let on = self.get_sregs().cr4 & (1 << 18) != 0;
+                c = (c & !(1 << 27)) | if on { 1 << 27 } else { 0 };
+            }
+            (7, 0) if c & (1 << 3) != 0 => {
+                let on = self.get_sregs().cr4 & (1 << 22) != 0;
+                c = (c & !(1 << 4)) | if on { 1 << 4 } else { 0 };
+            }
+            (0xd, 0) if a != 0 => {
+                // The legacy area and the header, then each component on.
+                let mut size = 512 + 64;
+                for n in 2..64u32 {
+                    if self.xcr0 & (1 << n) != 0 {
+                        let (sz, off, _, _) = self.cpuid_answer(0xd, n);
+                        size = size.max(off + sz);
+                    }
+                }
+                b = size;
+            }
+            _ => {}
+        }
+        (a, b, c, d)
     }
 
     /// CPUID from the table user space set; leaves it has no entry for read

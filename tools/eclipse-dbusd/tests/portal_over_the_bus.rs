@@ -588,3 +588,76 @@ fn the_chooser_is_started_in_the_session_even_with_none_in_the_environment() {
     );
     let _ = std::fs::remove_dir_all(&runtime);
 }
+
+/// `Settings`, read by GLib itself: `gdbus` decodes the reply with the same
+/// code GTK runs when it starts ("Failed to read portal settings" was GTK
+/// failing this call). Skipped where `gdbus` is not installed.
+#[test]
+fn glib_reads_the_portal_settings() {
+    let w = start("exit 1");
+    let gdbus = |args: &[&str]| -> Option<(bool, String)> {
+        let out = Command::new("gdbus")
+            .arg("call")
+            .arg("--address")
+            .arg(format!("unix:path={}", w.sock))
+            .arg("--dest")
+            .arg(PORTAL_NAME)
+            .arg("--object-path")
+            .arg(PORTAL_PATH)
+            .arg("--method")
+            .args(args)
+            .output()
+            .ok()?;
+        Some((
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).to_string()
+                + &String::from_utf8_lossy(&out.stderr),
+        ))
+    };
+    // What GTK asks for, word for word.
+    let Some((ok, all)) = gdbus(&[
+        "org.freedesktop.portal.Settings.ReadAll",
+        "['org.gnome.desktop.interface', 'org.gnome.settings-daemon.plugins.xsettings', 'org.freedesktop.appearance']",
+    ]) else {
+        eprintln!("gdbus no esta: se salta");
+        return;
+    };
+    assert!(ok, "{all}");
+    assert!(
+        all.contains(
+            "'org.freedesktop.appearance': {'color-scheme': <uint32 0>, 'contrast': <uint32 0>}"
+        ),
+        "{all}"
+    );
+    let (ok, one) = gdbus(&[
+        "org.freedesktop.portal.Settings.ReadOne",
+        "org.freedesktop.appearance",
+        "color-scheme",
+    ])
+    .unwrap();
+    assert!(ok && one.contains("<uint32 0>"), "{one}");
+    let (ok, old) = gdbus(&[
+        "org.freedesktop.portal.Settings.Read",
+        "org.freedesktop.appearance",
+        "color-scheme",
+    ])
+    .unwrap();
+    assert!(ok && old.contains("<<uint32 0>>"), "{old}");
+    let (ok, none) = gdbus(&[
+        "org.freedesktop.portal.Settings.ReadOne",
+        "org.gnome.desktop.interface",
+        "gtk-theme",
+    ])
+    .unwrap();
+    assert!(
+        !ok && none.contains("org.freedesktop.portal.Error.NotFound"),
+        "{none}"
+    );
+    let (ok, v) = gdbus(&[
+        "org.freedesktop.DBus.Properties.Get",
+        "org.freedesktop.portal.Settings",
+        "version",
+    ])
+    .unwrap();
+    assert!(ok && v.contains("<uint32 2>"), "{v}");
+}

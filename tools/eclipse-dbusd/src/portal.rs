@@ -44,6 +44,7 @@ pub const REQUEST_PREFIX: &str = "/org/freedesktop/portal/desktop/request";
 
 pub const IFACE_FILE_CHOOSER: &str = "org.freedesktop.portal.FileChooser";
 pub const IFACE_REQUEST: &str = "org.freedesktop.portal.Request";
+pub const IFACE_SETTINGS: &str = "org.freedesktop.portal.Settings";
 pub const IFACE_PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 pub const IFACE_INTROSPECTABLE: &str = "org.freedesktop.DBus.Introspectable";
 pub const IFACE_PEER: &str = "org.freedesktop.DBus.Peer";
@@ -54,6 +55,70 @@ pub const IFACE_PEER: &str = "org.freedesktop.DBus.Peer";
 /// claiming a version whose methods are missing turns a graceful fallback into
 /// an unexplained error.
 pub const FILE_CHOOSER_VERSION: u32 = 2;
+
+/// The `version` property of `org.freedesktop.portal.Settings`: 2 is the
+/// version with `ReadOne`, which this portal has.
+pub const SETTINGS_VERSION: u32 = 2;
+
+/// The error a `Settings.Read` of a key nobody sets answers with: the name
+/// the specification gives, which GTK and Qt test for.
+pub const ERROR_NOT_FOUND: &str = "org.freedesktop.portal.Error.NotFound";
+
+/// What `org.freedesktop.portal.Settings` reports.
+///
+/// GTK reads these settings at start-up (`ReadAll`) and, when the call
+/// fails, prints "Failed to read portal settings" -- QEMU's GTK window did,
+/// on every start. Only the standard `org.freedesktop.appearance` keys are
+/// served, with the values that change nothing: `color-scheme` 0 (no
+/// preference: an application keeps the look it had) and `contrast` 0
+/// (normal).
+pub fn settings() -> Vec<(String, Vec<(String, Arg)>)> {
+    vec![(
+        "org.freedesktop.appearance".to_string(),
+        vec![
+            ("color-scheme".to_string(), Arg::U32(0)),
+            ("contrast".to_string(), Arg::U32(0)),
+        ],
+    )]
+}
+
+/// Does `namespace` match one of the `ReadAll` patterns? An empty list (or
+/// an empty pattern) matches everything; a pattern ending in `.*` matches
+/// what lies below it, as the specification says.
+pub fn namespace_wanted(patterns: &[String], namespace: &str) -> bool {
+    patterns.is_empty()
+        || patterns.iter().any(|p| {
+            if p.is_empty() {
+                true
+            } else if let Some(prefix) = p.strip_suffix(".*") {
+                namespace
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('.'))
+            } else {
+                p == namespace
+            }
+        })
+}
+
+/// `Settings.ReadAll(as namespaces)`.
+pub fn settings_read_all(patterns: &[String]) -> Vec<(String, Vec<(String, Arg)>)> {
+    settings()
+        .into_iter()
+        .filter(|(ns, _)| namespace_wanted(patterns, ns))
+        .collect()
+}
+
+/// `Settings.Read` / `ReadOne(s namespace, s key)`: the value, or `None`
+/// (answer [`ERROR_NOT_FOUND`]).
+pub fn settings_read(namespace: &str, key: &str) -> Option<Arg> {
+    settings()
+        .into_iter()
+        .find(|(ns, _)| ns == namespace)?
+        .1
+        .into_iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v)
+}
 
 /// `Response` codes (`org.freedesktop.portal.Request`).
 pub const RESPONSE_OK: u32 = 0;
@@ -369,6 +434,18 @@ pub fn introspection(path: &str) -> String {
              <arg name=\"title\" type=\"s\" direction=\"in\"/><arg name=\"options\" \
              type=\"a{{sv}}\" direction=\"in\"/><arg name=\"handle\" type=\"o\" \
              direction=\"out\"/></method>\n    \
+             <property name=\"version\" type=\"u\" access=\"read\"/>\n  </interface>\n  \
+             <interface name=\"{IFACE_SETTINGS}\">\n    \
+             <method name=\"ReadAll\"><arg name=\"namespaces\" type=\"as\" direction=\"in\"/>\
+             <arg name=\"value\" type=\"a{{sa{{sv}}}}\" direction=\"out\"/></method>\n    \
+             <method name=\"Read\"><arg name=\"namespace\" type=\"s\" direction=\"in\"/>\
+             <arg name=\"key\" type=\"s\" direction=\"in\"/><arg name=\"value\" type=\"v\" \
+             direction=\"out\"/></method>\n    \
+             <method name=\"ReadOne\"><arg name=\"namespace\" type=\"s\" direction=\"in\"/>\
+             <arg name=\"key\" type=\"s\" direction=\"in\"/><arg name=\"value\" type=\"v\" \
+             direction=\"out\"/></method>\n    \
+             <signal name=\"SettingChanged\"><arg name=\"namespace\" type=\"s\"/>\
+             <arg name=\"key\" type=\"s\"/><arg name=\"value\" type=\"v\"/></signal>\n    \
              <property name=\"version\" type=\"u\" access=\"read\"/>\n  </interface>\n</node>\n"
         )
     } else {
@@ -389,6 +466,9 @@ pub enum Call {
     Choose(String),
     /// `Properties.Get` of the `version` property.
     Version,
+    /// `Settings.ReadAll`, `Settings.Read` or `Settings.ReadOne`, by member
+    /// name.
+    Settings(String),
     /// `Properties.GetAll`.
     AllProperties,
     /// `Introspectable.Introspect`, on whichever object was named.
@@ -439,6 +519,8 @@ pub fn classify(path: &str, iface: Option<&str>, member: Option<&str>) -> Call {
             (Some(IFACE_PROPERTIES), "GetAll") => Call::AllProperties,
             (Some(IFACE_FILE_CHOOSER), m @ ("OpenFile" | "SaveFile"))
             | (None, m @ ("OpenFile" | "SaveFile")) => Call::Choose(m.to_string()),
+            (Some(IFACE_SETTINGS), m @ ("ReadAll" | "Read" | "ReadOne"))
+            | (None, m @ ("ReadAll" | "Read" | "ReadOne")) => Call::Settings(m.to_string()),
             _ => Call::NoSuchMethod,
         };
     }
@@ -504,6 +586,55 @@ pub fn wayland_socket(entries: &[String], current: Option<&str>) -> Option<Strin
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn settings_calls_are_classified() {
+        for m in ["ReadAll", "Read", "ReadOne"] {
+            assert_eq!(
+                classify(PORTAL_PATH, Some(IFACE_SETTINGS), Some(m)),
+                Call::Settings(m.to_string())
+            );
+        }
+        assert_eq!(
+            classify(PORTAL_PATH, Some(IFACE_SETTINGS), Some("Write")),
+            Call::NoSuchMethod
+        );
+        assert!(introspection(PORTAL_PATH).contains(IFACE_SETTINGS));
+    }
+
+    #[test]
+    fn settings_read_all_filters_by_namespace() {
+        let all = settings_read_all(&[]);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].0, "org.freedesktop.appearance");
+        // GTK asks for these three; only the appearance one is served.
+        let gtk = [
+            "org.gnome.desktop.interface".to_string(),
+            "org.gnome.settings-daemon.plugins.xsettings".to_string(),
+            "org.freedesktop.appearance".to_string(),
+        ];
+        assert_eq!(settings_read_all(&gtk), all);
+        assert_eq!(settings_read_all(&["org.freedesktop.*".to_string()]), all);
+        assert!(settings_read_all(&["org.free*".to_string()]).is_empty());
+        assert!(settings_read_all(&["org.gnome.*".to_string()]).is_empty());
+        assert!(!namespace_wanted(
+            &["org.freedesktop.*".into()],
+            "org.freedesktop"
+        ));
+    }
+
+    #[test]
+    fn settings_read_one_key() {
+        assert_eq!(
+            settings_read("org.freedesktop.appearance", "color-scheme"),
+            Some(Arg::U32(0))
+        );
+        assert_eq!(settings_read("org.freedesktop.appearance", "accent"), None);
+        assert_eq!(
+            settings_read("org.gnome.desktop.interface", "gtk-theme"),
+            None
+        );
+    }
 
     /// Run `cmd` through a real `/bin/sh` and hand back its standard output.
     /// The point is that the quoting is checked by the thing that will do the

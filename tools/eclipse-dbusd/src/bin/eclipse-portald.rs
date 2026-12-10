@@ -45,8 +45,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use eclipse_dbusd::client::Client;
 use eclipse_dbusd::message::{Arg, Message, FLAG_NO_REPLY_EXPECTED, MSG_METHOD_CALL};
 use eclipse_dbusd::portal::{
-    self, Ask, Call, FILE_CHOOSER_VERSION, IFACE_FILE_CHOOSER, PORTAL_NAME, RESPONSE_CANCELLED,
-    RESPONSE_OK, RESPONSE_OTHER,
+    self, Ask, Call, FILE_CHOOSER_VERSION, IFACE_FILE_CHOOSER, IFACE_SETTINGS, PORTAL_NAME,
+    RESPONSE_CANCELLED, RESPONSE_OK, RESPONSE_OTHER, SETTINGS_VERSION,
 };
 
 /// How long one turn of the loop waits on the socket before looking at the
@@ -289,6 +289,42 @@ fn serve(
                 }
             }
         }
+        Call::Settings(member) => {
+            let args = msg.args();
+            let text = |i: usize| match args.get(i) {
+                Some(Arg::Str(s)) => s.clone(),
+                _ => String::new(),
+            };
+            let mut r = Message::method_return(msg);
+            if member == "ReadAll" {
+                let patterns = match args.first() {
+                    Some(Arg::StrArray(p)) => p.clone(),
+                    _ => Vec::new(),
+                };
+                r.set_body(&[Arg::DictSDictSV(portal::settings_read_all(&patterns))]);
+            } else {
+                let (ns, key) = (text(0), text(1));
+                let Some(v) = portal::settings_read(&ns, &key) else {
+                    if msg.flags & FLAG_NO_REPLY_EXPECTED == 0 {
+                        let _ = bus.send(Message::error(
+                            msg,
+                            portal::ERROR_NOT_FOUND,
+                            &format!("{ns}.{key} no existe"),
+                        ));
+                    }
+                    return;
+                };
+                // The old `Read` returns the value inside one more variant
+                // (`v` of `v`); `ReadOne` returns it once.
+                let v = if member == "Read" {
+                    Arg::Variant(Box::new(Arg::Variant(Box::new(v))))
+                } else {
+                    Arg::Variant(Box::new(v))
+                };
+                r.set_body(&[v]);
+            }
+            let _ = bus.send(r);
+        }
         Call::CloseRequest => {
             // The client is no longer interested: take the dialog down and emit
             // nothing. A `Response` after a `Close` is an answer to a question
@@ -314,9 +350,14 @@ fn serve(
                 Some(Arg::Str(s)) => s.clone(),
                 _ => String::new(),
             };
-            if iface == IFACE_FILE_CHOOSER && prop == "version" {
+            let version = match iface.as_str() {
+                IFACE_FILE_CHOOSER => Some(FILE_CHOOSER_VERSION),
+                IFACE_SETTINGS => Some(SETTINGS_VERSION),
+                _ => None,
+            };
+            if let (Some(v), "version") = (version, prop.as_str()) {
                 let mut r = Message::method_return(msg);
-                r.set_body(&[Arg::Variant(Box::new(Arg::U32(FILE_CHOOSER_VERSION)))]);
+                r.set_body(&[Arg::Variant(Box::new(Arg::U32(v)))]);
                 let _ = bus.send(r);
             } else {
                 reply_error(
@@ -328,11 +369,12 @@ fn serve(
             }
         }
         Call::AllProperties => {
+            let v = match msg.args().first() {
+                Some(Arg::Str(i)) if i == IFACE_SETTINGS => SETTINGS_VERSION,
+                _ => FILE_CHOOSER_VERSION,
+            };
             let mut r = Message::method_return(msg);
-            r.set_body(&[Arg::DictSV(vec![(
-                "version".to_string(),
-                Arg::U32(FILE_CHOOSER_VERSION),
-            )])]);
+            r.set_body(&[Arg::DictSV(vec![("version".to_string(), Arg::U32(v))])]);
             let _ = bus.send(r);
         }
         Call::Introspect => {
