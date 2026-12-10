@@ -842,34 +842,9 @@ impl Remap {
     fn dest() -> u8 {
         zcore_drivers::irq::x86::Apic::bsp_apic_id()
     }
-
-    /// Point the present entry `handle` at APIC `dest`: only the low
-    /// qword's destination byte changes (one 64-bit store, so the IOMMU
-    /// reads the old entry or the new one), then the entry cache is told.
-    fn retarget_entry(&self, handle: u8, dest: u8) -> bool {
-        let _g = self.lock.lock();
-        let at = phys_to_virt(self.table.paddr()) + handle as usize * 16;
-        // SAFETY: an entry of the table, through the linear map.
-        let lo = unsafe { core::ptr::read_volatile(at as *const u64) };
-        if lo & 1 == 0 {
-            return false;
-        }
-        let lo = (lo & !(0xff << 40)) | (dest as u64) << 40;
-        // SAFETY: as above.
-        unsafe { write_volatile(at as *mut u64, lo) };
-        flush_lines(self.table.paddr() + handle as usize * 16, 16);
-        for unit in self.units.iter().flatten() {
-            unit.submit(&[vtd::qi::iec_global()]);
-        }
-        true
-    }
 }
 
 impl zcore_drivers::irq::remap::Remapper for Remap {
-    fn retarget(&self, vector: u8, dest: u8) -> bool {
-        self.retarget_entry(vector, dest)
-    }
-
     fn msi(&self, rid: u16, vector: u8) -> Option<(u64, u32)> {
         // A device behind a unit left off sends what it is given as it is:
         // the compatibility format.

@@ -23,13 +23,6 @@ pub trait Remapper: Send + Sync {
     /// MADT id is `ioapic`, that raises `vector`, unmasked. `None` as for
     /// [`msi`](Self::msi).
     fn ioapic(&self, ioapic: u8, vector: u8, level: bool, active_low: bool) -> Option<(u32, u32)>;
-
-    /// Point the entry of `vector`, already installed, at the APIC `dest`.
-    /// `false` when there is no such entry: the device then sends the
-    /// compatibility format, which names its CPU itself.
-    fn retarget(&self, _vector: u8, _dest: u8) -> bool {
-        false
-    }
 }
 
 static REMAPPER: Once<Arc<dyn Remapper>> = Once::new();

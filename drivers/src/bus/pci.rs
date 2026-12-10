@@ -324,65 +324,6 @@ fn next_msi_irq() -> Option<u32> {
     }
 }
 
-/// The MSI-X table of each function armed with MSI-X (vector 0 only), by
-/// its irq number: [`msi_retarget`] rewrites entry 0 there.
-#[cfg(target_arch = "x86_64")]
-static MSIX_TABLES: spin::Mutex<Vec<(u32, usize)>> = spin::Mutex::new(Vec::new());
-
-/// Send MSI number `irq` (its vector less 32) to the APIC `dest` from now
-/// on (`IRQFOLLOW`). With interrupts remapped only the IOMMU's entry
-/// changes; otherwise the message address is rewritten in the function:
-/// its MSI-X entry 0 (masked around the write, as the spec asks) or its MSI
-/// capability's address dword (one 32-bit write, so the function sends the
-/// old message or the new one, never half of each). The vector is the
-/// same on every CPU, so nothing else moves. `false` if `irq` is not one
-/// the bus armed.
-#[cfg(target_arch = "x86_64")]
-pub fn msi_retarget(irq: u32, dest: u8) -> bool {
-    let Some(loc) = ARMED
-        .lock()
-        .iter()
-        .find_map(|&(loc, i)| (i == irq).then_some(loc))
-    else {
-        return false;
-    };
-    let vector = irq + 32;
-    if let Some(r) = crate::irq::remap::remapper() {
-        if let Ok(v) = <u8 as core::convert::TryFrom<u32>>::try_from(vector) {
-            if r.retarget(v, dest) {
-                return true;
-            }
-        }
-    }
-    let rid = crate::irq::remap::rid(loc.bus, loc.device, loc.function);
-    let (addr, data) = crate::irq::remap::msi_message(rid, dest as u32, vector);
-    let table = MSIX_TABLES
-        .lock()
-        .iter()
-        .find_map(|&(i, t)| (i == irq).then_some(t));
-    if let Some(base) = table {
-        // SAFETY: the table `arm_msix_now` mapped and armed, one entry.
-        let t = unsafe { msix::MsixTable::new(base, 1) };
-        return t.mask(0) && t.program(0, addr, data) && t.unmask(0);
-    }
-    let (ops, am) = (&PortOpsImpl, PCI_ACCESS);
-    // SAFETY: this function's config space, read and one dword written.
-    unsafe {
-        let mut cap = am.read8(ops, loc, PCI_CAP_PTR) as u16 & 0xFC;
-        for _ in 0..PCI_MAX_CAP_TRAVERSAL {
-            if cap < 0x40 {
-                break;
-            }
-            if am.read8(ops, loc, cap) == PCI_CAP_ID_MSI {
-                am.write32(ops, loc, cap + PCI_MSI_ADDR, addr as u32);
-                return true;
-            }
-            cap = am.read8(ops, loc, cap + 1) as u16 & 0xFC;
-        }
-    }
-    false
-}
-
 /// Note that `loc` has MSI number `irq` armed, for [`release_msi`].
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn note_armed(loc: Location, irq: u32) {
@@ -412,8 +353,6 @@ pub fn release_msi(loc: Location) {
         armed.retain(|(l, _)| *l != loc);
         mine
     };
-    #[cfg(target_arch = "x86_64")]
-    MSIX_TABLES.lock().retain(|(i, _)| !mine.contains(i));
     for irq in mine {
         give_back(irq);
     }
@@ -764,8 +703,6 @@ pub(crate) fn arm_msix_now(
             if fresh {
                 note_armed(loc, irq);
             }
-            MSIX_TABLES.lock().retain(|&(i, _)| i != irq);
-            MSIX_TABLES.lock().push((irq, armado.tabla));
             Some(irq as usize)
         }
         Err(why) => {
