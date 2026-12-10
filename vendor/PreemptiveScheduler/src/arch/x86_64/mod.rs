@@ -144,7 +144,26 @@ unsafe extern "C" {
 /// which would collide with the `extern` declaration above.
 #[cfg(test)]
 #[export_name = "hal_cpu_idle"]
-extern "C" fn hal_cpu_idle_host_shim() {}
+extern "C" fn hal_cpu_idle_host_shim() {
+    // What "an interrupt ended the halt" means to a test that drives
+    // `Executor::run` on this host thread: the hook it installed runs here.
+    let hook = HOST_HALT_HOOK.with(|h| h.borrow_mut().take());
+    if let Some(mut hook) = hook {
+        hook();
+        HOST_HALT_HOOK.with(|h| {
+            let mut slot = h.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(hook);
+            }
+        });
+    }
+}
+
+/// Install (or remove) what a halt does on this host thread; see the shim.
+#[cfg(test)]
+pub(crate) fn set_halt_hook_for_test(hook: Option<std::boxed::Box<dyn FnMut()>>) {
+    HOST_HALT_HOOK.with(|h| *h.borrow_mut() = hook);
+}
 
 unsafe extern "C" {
     /// Provided by `kernel-hal`: load this CPU's debug registers again from
@@ -191,6 +210,8 @@ pub(crate) fn wait_for_interrupt() {
 std::thread_local! {
     static HOST_INTR_ENABLED: core::cell::Cell<bool> = const { core::cell::Cell::new(true) };
     static HOST_CPU_ID: core::cell::Cell<u8> = const { core::cell::Cell::new(0) };
+    static HOST_HALT_HOOK: core::cell::RefCell<Option<std::boxed::Box<dyn FnMut()>>> =
+        const { core::cell::RefCell::new(None) };
 }
 #[cfg(test)]
 pub(crate) fn intr_on() {

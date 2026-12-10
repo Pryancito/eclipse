@@ -933,6 +933,105 @@ pub fn eclipse_rule_stats() -> (u64, u64, u64, u64, u64, u64, u64) {
     )
 }
 
+/// Every rule off and every learned score, streak, budget and counter back
+/// to what a fresh boot has, for the tests that turn rules on. The caller
+/// holds `runtime::resched_test_lock`: the rules reach the runtime's clock,
+/// IPI sender and sleeping mask.
+#[cfg(test)]
+pub(crate) fn reset_for_test() {
+    use Ordering::SeqCst as S;
+    for f in [&WEAK_ON, &STEAL_ON, &WAKE_ON, &IDLE_ON, &SPREAD_ON, &OWED_ON] {
+        f.store(false, S);
+    }
+    WAKE_AFTER_HOOK.store(0, S);
+    for c in [
+        &WEAK_DEFERRED, &WEAK_EMPTY_TOTAL, &OWED_GIVEN, &OWED_SKIPPED, &OWED_CONTROL,
+        &STEAL_SKIPPED, &IDLE_SKIPPED, &IDLE_POLLED, &IDLE_CONTROL, &SPREAD_SPREAD,
+        &SPREAD_TOGETHER, &SPREAD_CONTROL, &JOIN_DUE, &JOIN_CONTROL, &SYNC_KEPT, &SYNC_LATE,
+        &SYNC_CONTROL, &SYNC_DROPPED,
+    ] {
+        c.store(0, S);
+    }
+    for cpu in 0..MAX_CORE_NUM {
+        WEAK_EMPTY[cpu].store(0, S);
+        OWED_SCORE[cpu].store(u8::MAX, S);
+        OWED_TICK[cpu].store(0, S);
+        LAST_WEAK_TURN[cpu].store(0, S);
+        STEAL_FAILS[cpu].store(0, S);
+        STEAL_SKIP[cpu].store(0, S);
+        BUSY_AVG[cpu].store(0, S);
+        BUSY_SINCE[cpu].store(0, S);
+        BUSY_IDLE_ACC[cpu].store(0, S);
+        IDLE_SCORE[cpu].store(128, S);
+        IDLE_TICK[cpu].store(0, S);
+        SPREAD_TICK[cpu].store(0, S);
+        JOIN_TICK[cpu].store(0, S);
+        CUR_TASK[cpu].store(0, S);
+        WOKE_AT[cpu].store(0, S);
+        DEFERRED[cpu].store(0, S);
+        HOLD_ARMED[cpu].store(false, S);
+        KEPT_TASK[cpu].store(0, S);
+        KEPT_AT[cpu].store(0, S);
+        CONTROL_TICK[cpu].store(0, S);
+        for slot in 0..SYNC_SLOTS {
+            JOIN_SLOT[cpu][slot].store(0, S);
+            SYNC_TABLE[cpu][slot].store(0, S);
+            KEPT_DELAY[cpu][slot].store(0, S);
+        }
+    }
+}
+
+/// What rule 1 learned about `task` on `cpu`, and what its kept wakes
+/// waited, for the tests.
+#[cfg(test)]
+pub(crate) fn learned_for_test(cpu: usize, task: u64) -> (u8, u32) {
+    (
+        sync_score(cpu, task),
+        KEPT_DELAY[cpu][(task as usize) % SYNC_SLOTS].load(Ordering::SeqCst),
+    )
+}
+
+/// The CPU that this CPU's kept wake still owes an interrupt to.
+#[cfg(test)]
+pub(crate) fn deferred_for_test(cpu: usize) -> Option<usize> {
+    DEFERRED[cpu].load(Ordering::SeqCst).checked_sub(1)
+}
+
+/// Seed the scores the tests start from.
+#[cfg(test)]
+pub(crate) fn set_scores_for_test(cpu: usize, idle: u8, owed: u8) {
+    IDLE_SCORE[cpu].store(idle, Ordering::SeqCst);
+    OWED_SCORE[cpu].store(owed, Ordering::SeqCst);
+}
+
+/// Seed what rule 1 learned about `task` on `cpu`.
+#[cfg(test)]
+pub(crate) fn set_sync_score_for_test(cpu: usize, task: u64, score: u8) {
+    sync_slot(cpu, task).store(task << 8 | score as u64, Ordering::SeqCst);
+}
+
+/// Put every control tick of `cpu` past its control, so the next decision
+/// is the learned one.
+#[cfg(test)]
+pub(crate) fn skip_controls_for_test(cpu: usize) {
+    for t in [&OWED_TICK, &IDLE_TICK, &SPREAD_TICK, &JOIN_TICK, &CONTROL_TICK] {
+        t[cpu].store(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn busy_for_test(cpu: usize) -> u32 {
+    BUSY_AVG[cpu].load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(crate) fn idle_score_for_test(cpu: usize) -> u8 {
+    IDLE_SCORE[cpu].load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(crate) mod state_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
