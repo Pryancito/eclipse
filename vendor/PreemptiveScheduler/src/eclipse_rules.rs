@@ -346,13 +346,18 @@ static IDLE_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static IDLE_POLLED: AtomicU64 = AtomicU64::new(0);
 static IDLE_CONTROL: AtomicU64 = AtomicU64::new(0);
 
-/// The score after one idle pass: a pass a poll caught (or would have)
-/// moves it an eighth of the way to 255, one it did not an eighth to 0.
+/// The score after one idle pass. Quick wakes come in bursts (a ping-pong
+/// pair, a request and its reply), and among the long idle passes of a
+/// mostly idle CPU an average drowns them (in QEMU a score moving an eighth
+/// either way polled 1 pass in 10, and CPUs still woke 25 % more often than
+/// with the poll): a pass a poll caught, or would have, sets the score to
+/// 255, and each pass it did not takes a quarter off. After a quick wake the
+/// CPU polls its next three idle passes, then halts at once until the next.
 pub fn idle_score_next(score: u8, poll_pays: bool) -> u8 {
     if poll_pays {
-        score + (255 - score) / 8
+        u8::MAX
     } else {
-        score - score / 8
+        score - score / 4
     }
 }
 
@@ -770,17 +775,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_idle_score_climbs_on_hits_and_falls_on_misses() {
-        assert_eq!(idle_score_next(128, true), 143);
-        assert_eq!(idle_score_next(128, false), 112);
-        assert_eq!(idle_score_next(255, true), 255);
+    fn a_quick_wake_buys_three_polled_idle_passes() {
+        assert_eq!(idle_score_next(0, true), 255);
+        assert_eq!(idle_score_next(128, false), 96);
         assert_eq!(idle_score_next(0, false), 0);
-        // Three misses in a row from the start put a CPU under the bar.
-        let s = (0..3).fold(128, |s, _| idle_score_next(s, false));
-        assert!(s < IDLE_POLL_SCORE);
-        // and a handful of hits bring it back.
-        let s = (0..3).fold(s, |s, _| idle_score_next(s, true));
-        assert!(s >= IDLE_POLL_SCORE);
+        let after = |misses: usize| (0..misses).fold(255, |s, _| idle_score_next(s, false));
+        assert!(after(3) >= IDLE_POLL_SCORE);
+        assert!(after(4) < IDLE_POLL_SCORE);
     }
 
     #[test]
