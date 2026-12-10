@@ -27,7 +27,7 @@ use core::sync::atomic::Ordering as O;
 /// It also owns the three steal globals (`STEALABLE`, `STRANDED` and the
 /// per-CPU rescue latches) and the host CPU id, because a steal test has to
 /// stand on a CPU that is *not* the victim.
-struct Placed {
+pub(super) struct Placed {
     _globals: std::sync::MutexGuard<'static, ()>,
     _resched: std::sync::MutexGuard<'static, ()>,
     saved_ready: u64,
@@ -84,7 +84,7 @@ impl Drop for Placed {
 
 /// `ready` is the executor-ready mask the decision reads; `cpu` is the CPU the
 /// caller is standing on.
-fn placed(ready: u64, cpu: u8) -> Placed {
+pub(super) fn placed(ready: u64, cpu: u8) -> Placed {
     let globals = crate::executor::executor_globals_lock();
     let resched = resched_test_lock();
     let saved_stealable = STEALABLE.swap(0, O::SeqCst);
