@@ -591,22 +591,26 @@ impl Store {
     }
 
     fn load(&mut self, bytenr: u64, level: u8, gen: Option<u64>) -> Result<()> {
-        if !self.cache.contains_key(&bytenr) {
-            if bytenr < 2 || bytenr >= self.total_blocks {
-                return Err(Error::Corrupt("tree pointer out of range"));
+        // A hit (nearly every call) looks the node up once.
+        if let Some(node) = self.cache.get(&bytenr) {
+            if node.level != level || gen.is_some_and(|g| g != node.gen) {
+                return Err(Error::Corrupt("tree node level or generation"));
             }
-            // Unconditional, and no longer only past twice the budget: the
-            // sweep is bounded now, so it has to run often enough to keep up
-            // with the inserts below. It costs one comparison while the cache
-            // is within budget.
-            self.trim();
-            let node = self.read_node(bytenr, level, gen)?;
-            self.cache.insert(bytenr, node);
+            return Ok(());
         }
-        let node = &self.cache[&bytenr];
+        if bytenr < 2 || bytenr >= self.total_blocks {
+            return Err(Error::Corrupt("tree pointer out of range"));
+        }
+        // Unconditional, and no longer only past twice the budget: the
+        // sweep is bounded now, so it has to run often enough to keep up
+        // with the inserts below. It costs one comparison while the cache
+        // is within budget.
+        self.trim();
+        let node = self.read_node(bytenr, level, gen)?;
         if node.level != level || gen.is_some_and(|g| g != node.gen) {
             return Err(Error::Corrupt("tree node level or generation"));
         }
+        self.cache.insert(bytenr, node);
         Ok(())
     }
 
@@ -1098,16 +1102,17 @@ impl Store {
             }
             Body::Internal(ptrs) => {
                 let first = ptrs.partition_point(|p| p.key <= *lo).saturating_sub(1);
-                let ptrs: Vec<Ptr> = ptrs[first..].to_vec();
+                // Only the children that can hold keys up to `hi` (usually
+                // one or two), not the rest of the node, are copied out.
+                let past = first + ptrs[first..].partition_point(|p| p.key <= *hi);
+                let beyond = past < ptrs.len();
+                let ptrs: Vec<Ptr> = ptrs[first..past].to_vec();
                 for p in ptrs {
-                    if p.key > *hi {
-                        return Ok(true);
-                    }
                     if self.range_rec(p.bytenr, level - 1, Some(p.gen), lo, hi, limit, out)? {
                         return Ok(true);
                     }
                 }
-                Ok(false)
+                Ok(beyond)
             }
         }
     }
@@ -1279,8 +1284,11 @@ impl Store {
                 return Err(Error::Invalid);
             }
         }
-        // Fail before copying anything when the key says so.
-        let old_len = self.get(root, &key)?.map(|d| d.len());
+        // Fail before copying anything when the key says so. One walk down
+        // finds both the old item's length and the nodes the path would
+        // copy (it took a `get`, which also copied the old value, and then
+        // a second walk).
+        let (old_len, copies) = self.probe(sp, root, &key)?;
         match (&op, old_len) {
             (Op::Insert(_), Some(_)) => return Err(Error::Exists),
             (Op::Update(_) | Op::Delete, None) => return Err(Error::NotFound),
@@ -1292,7 +1300,7 @@ impl Store {
             (Op::Delete, _) => false,
             (Op::Insert(d) | Op::Update(d) | Op::Upsert(d), old) => old.is_none_or(|l| d.len() > l),
         };
-        let need = self.nodes_needed(sp, root, &key, grows)?;
+        let need = copies + if grows { root.level as u64 + 2 } else { 0 };
         if !sp.node_room(need) {
             return Err(Error::NoSpace);
         }
@@ -1351,20 +1359,28 @@ impl Store {
         Ok(out.old)
     }
 
-    /// Most nodes a modification at `key` allocates: a copy of each node on
-    /// the path that is not already a private copy of this transaction,
-    /// plus, when the item grows, a split at every level and a new root.
-    /// (Merges after a shrink are skipped when there is no room for them.)
-    fn nodes_needed(&mut self, sp: &dyn Space, root: &Root, key: &Key, grows: bool) -> Result<u64> {
-        let mut need = 0;
+    /// The length of the item at `key`, if there is one, and how many
+    /// nodes on the path to it are not already private copies of this
+    /// transaction: what a modification there copies. With a split at
+    /// every level and a new root on top when the item grows, that is the
+    /// most nodes it allocates (merges after a shrink are skipped when
+    /// there is no room for them).
+    fn probe(&mut self, sp: &dyn Space, root: &Root, key: &Key) -> Result<(Option<usize>, u64)> {
+        let mut copies = 0;
         let (mut b, mut level, mut gen) = (root.bytenr, root.level, None);
         loop {
             self.load(b, level, gen)?;
             if !self.dirty.contains(&b) || sp.refs(b) > 1 {
-                need += 1;
+                copies += 1;
             }
             match &self.cache[&b].body {
-                Body::Leaf(_) => break,
+                Body::Leaf(items) => {
+                    let len = items
+                        .binary_search_by(|(k, _)| k.cmp(key))
+                        .ok()
+                        .map(|i| items[i].1.len());
+                    return Ok((len, copies));
+                }
                 Body::Internal(ptrs) => {
                     let i = ptrs.partition_point(|p| p.key <= *key).saturating_sub(1);
                     b = ptrs[i].bytenr;
@@ -1373,11 +1389,6 @@ impl Store {
                 }
             }
         }
-        let levels = root.level as u64 + 1;
-        if grows {
-            need += levels + 1;
-        }
-        Ok(need)
     }
 
     /// The pointers of the cached internal node `b`, which the caller has

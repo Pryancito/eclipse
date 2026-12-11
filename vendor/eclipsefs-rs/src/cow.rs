@@ -1433,19 +1433,23 @@ impl CowFs {
         pblk: u64,
         prealloc: bool,
     ) -> Result<()> {
-        self.unmap(ino, inode, lblk, lblk + n)?;
+        let left = self.unmap_left(ino, inode, lblk, lblk + n)?;
         // Blocks of another owner (a reflink) are more than the log
         // follows.
         if !self.sp.private_fresh(pblk, n) {
             self.log_full(ino);
         }
         let was = core::mem::replace(&mut self.log.in_extents, true);
-        let r = self.map_new(ino, inode, lblk, n, pblk, prealloc);
+        let r = self.map_new(ino, inode, lblk, n, pblk, prealloc, left);
         self.log.in_extents = was;
         r
     }
 
     /// The item part of [`map`](Self::map), once `lblk..lblk+n` is unmapped.
+    ///
+    /// `left` is the extent the unmap cut to end at `lblk`, when it did:
+    /// the one before `lblk`, known without looking it up again.
+    #[allow(clippy::too_many_arguments)]
     fn map_new(
         &mut self,
         ino: u64,
@@ -1454,10 +1458,15 @@ impl CowFs {
         n: u64,
         pblk: u64,
         prealloc: bool,
+        left: Option<Ext>,
     ) -> Result<()> {
         // Extend the previous extent when the new blocks continue it.
         if lblk > 0 {
-            if let Some(prev) = self.extents(ino, lblk - 1, lblk)?.first().copied() {
+            let prev = match left {
+                Some(e) => Some(e),
+                None => self.extents(ino, lblk - 1, lblk)?.first().copied(),
+            };
+            if let Some(prev) = prev {
                 if prev.z.is_none()
                     && prev.lblk + prev.blocks == lblk
                     && prev.pblk + prev.blocks == pblk
@@ -1482,19 +1491,38 @@ impl CowFs {
     /// file walks every extent it has. What a batch handles is gone from
     /// `from..` (or cut to end at `from`) when the next one is read.
     fn unmap(&mut self, ino: u64, inode: &mut InodeItem, from: u64, to: u64) -> Result<()> {
+        self.unmap_left(ino, inode, from, to).map(|_| ())
+    }
+
+    /// [`unmap`](Self::unmap), answering the uncompressed extent it cut to
+    /// end at `from`, as it is left: the extent just before `from`.
+    fn unmap_left(
+        &mut self,
+        ino: u64,
+        inode: &mut InodeItem,
+        from: u64,
+        to: u64,
+    ) -> Result<Option<Ext>> {
         self.log_range(ino, from, to);
         let was = core::mem::replace(&mut self.log.in_extents, true);
         let r = (|| {
             let mut cur = from;
+            let mut left = None;
             while cur < to {
                 let batch = self.extents_upto(ino, cur, to, EXTENT_BATCH)?;
                 let Some(last) = batch.last() else {
                     break;
                 };
+                if let Some(e) = batch.first().filter(|e| e.lblk < from && e.z.is_none()) {
+                    left = Some(Ext {
+                        blocks: from - e.lblk,
+                        ..*e
+                    });
+                }
                 cur = last.lblk + last.blocks;
                 self.unmap_batch(ino, inode, from, to, batch)?;
             }
-            Ok(())
+            Ok(left)
         })();
         self.log.in_extents = was;
         r
@@ -1727,21 +1755,21 @@ impl CowFs {
         let end = off + data.len() as u64;
         let bstart = lb * BS;
         let bend = (lb + got) * BS;
-        let mut buf = vec![0u8; (got * BS) as usize];
         let s = off.max(bstart);
         let t = end.min(bend);
+        if s == bstart && t == bend {
+            // Whole blocks, the common case: no zeroing, no edges to read.
+            return Ok(data[(s - off) as usize..(t - off) as usize].to_vec());
+        }
+        let mut buf = vec![0u8; (got * BS) as usize];
         if s > bstart {
-            let mut head = vec![0u8; BS as usize];
-            self.read_blocks(ino, bstart, &mut head)?;
-            buf[..BS as usize].copy_from_slice(&head);
+            self.read_blocks(ino, bstart, &mut buf[..BS as usize])?;
         }
         if t < bend {
             let at = bend - BS;
             if at >= bstart + if s > bstart { BS } else { 0 } || got == 1 && s == bstart {
-                let mut tail = vec![0u8; BS as usize];
-                self.read_blocks(ino, at, &mut tail)?;
                 let o = (at - bstart) as usize;
-                buf[o..o + BS as usize].copy_from_slice(&tail);
+                self.read_blocks(ino, at, &mut buf[o..o + BS as usize])?;
             }
         }
         buf[(s - bstart) as usize..(t - bstart) as usize]
@@ -1819,8 +1847,13 @@ impl CowFs {
             let (pblk, got) = match in_place {
                 Some(p) => (p, n),
                 None => {
-                    // New blocks, next to the file's previous ones.
-                    let goal = self.goal(ino, lb)?;
+                    // New blocks, next to the file's previous ones: those
+                    // of the extent `lb` is in, when the block before it is
+                    // in it too, without looking it up again.
+                    let goal = match cur {
+                        Some(e) if e.lblk < lb => Some(e.next_disk(lb)),
+                        _ => self.goal(ino, lb)?,
+                    };
                     match self.sp.alloc_data(goal, n) {
                         Some(r) => r,
                         None => break,
