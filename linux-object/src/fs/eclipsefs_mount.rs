@@ -2400,3 +2400,7 @@ mod tests {
         assert!(back == chunk);
     }
 }
+
+#[cfg(test)]
+#[path = "eclipsefs_ext4_bench.rs"]
+mod ext4_bench;

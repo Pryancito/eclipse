@@ -86,6 +86,9 @@ struct Kept {
     /// Its key in its segment's LRU index.
     tick: u64,
     protected: bool,
+    /// EclipseFS checked these bytes against their checksums
+    /// ([`BlockDevice::mark_verified`]): reads of it need no check again.
+    verified: bool,
 }
 
 /// What a [`BufferCache`] holds, behind its lock.
@@ -193,6 +196,7 @@ impl State {
                 data,
                 tick,
                 protected: false,
+                verified: false,
             },
         );
         KEPT_BYTES.fetch_add(BLOCK, Ordering::Relaxed);
@@ -703,6 +707,52 @@ impl BlockDevice for BufferCache {
         let _disk = self.disk_writes.lock();
         let mut st = self.state.lock();
         self.try_write(&mut st, offset, buf, true).map(|_| ())
+    }
+
+    /// Out of memory, without a check, when every block was checked since
+    /// it was kept. A block written since is no longer kept (`written`),
+    /// and the copy kept once it is on the disk starts unchecked: only
+    /// EclipseFS's own check, never a write, makes a block verified, so a
+    /// block written wrong is still caught at its first read.
+    fn read_verified(&self, offset: u64, buf: &mut [u8]) -> Result<bool> {
+        let b = BLOCK as u64;
+        if !buf.is_empty() && offset.is_multiple_of(b) && buf.len().is_multiple_of(BLOCK) {
+            let first = offset / b;
+            let n = (buf.len() / BLOCK) as u64;
+            let mut st = self.state.lock();
+            if first + n <= self.whole_blocks
+                && (first..first + n).all(|x| st.kept.get(&x).is_some_and(|k| k.verified))
+            {
+                // Kept blocks are never also written ones (see `State`).
+                debug_assert!(st.dirty.range(first..first + n).next().is_none());
+                for (i, out) in buf.chunks_exact_mut(BLOCK).enumerate() {
+                    st.hit(first + i as u64, 0, out);
+                }
+                return Ok(true);
+            }
+        }
+        self.read_at(offset, buf)?;
+        Ok(false)
+    }
+
+    /// Only a kept block that still holds exactly the bytes checked: one
+    /// dropped and read again meanwhile starts unchecked once more.
+    fn mark_verified(&self, offset: u64, data: &[u8]) {
+        let b = BLOCK as u64;
+        let first = offset.div_ceil(b);
+        let stop = (offset + data.len() as u64) / b;
+        if first >= stop {
+            return;
+        }
+        let mut st = self.state.lock();
+        for x in first..stop {
+            if let Some(k) = st.kept.get_mut(&x) {
+                let at = (x * b - offset) as usize;
+                if !k.verified && k.data[..] == data[at..at + BLOCK] {
+                    k.verified = true;
+                }
+            }
+        }
     }
 
     fn sync(&self) -> Result<()> {
