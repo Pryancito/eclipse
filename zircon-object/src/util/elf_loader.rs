@@ -1,7 +1,6 @@
 //! ELF loading of Zircon and Linux.
 use crate::{error::*, vm::*};
 use alloc::sync::Arc;
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 use alloc::vec;
 use core::convert::TryFrom;
 #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
@@ -128,6 +127,15 @@ impl HeaderLayout {
 /// this loader's own. It is the check [`section_data`] already makes for a
 /// section's CONTENTS, asked of the tables the parser slices first.
 pub fn check_elf_bounds(data: &[u8]) -> ZxResult {
+    check_elf_bounds_in(data, data.len())
+}
+
+/// [`check_elf_bounds`] of the first bytes of a `file_len`-byte file: the
+/// header tables must lie in `data`, the segments only in the file. For a
+/// loader that parses the headers alone and maps the segments from the file
+/// itself (`execve` from the page cache), and that slices no segment out of
+/// `data` it has not made sure `data` holds.
+pub fn check_elf_bounds_in(data: &[u8], file_len: usize) -> ZxResult {
     // Not an ELF at all: the same error `ElfFile::new` would have given, so a
     // shell script or a JPEG still fails the way it always did.
     if data.len() < ELF_MAGIC.len() || data[..ELF_MAGIC.len()] != ELF_MAGIC {
@@ -146,6 +154,7 @@ pub fn check_elf_bounds(data: &[u8]) -> ZxResult {
     if data.len() < layout.header_size {
         return Err(ZxError::INVALID_ARGS);
     }
+    let segments_len = file_len.max(data.len()) as u64;
     let file_len = data.len() as u64;
 
     // Where the image sits decides every address below, and `parse_header`
@@ -171,7 +180,7 @@ pub fn check_elf_bounds(data: &[u8]) -> ZxResult {
         check_aligned(base.wrapping_add(entry), layout.entry_align)?;
         let offset = read_le(data, entry + p_offset_at, layout.offset_width);
         let file_size = read_le(data, entry + p_filesz_at, layout.offset_width);
-        check_range_fits(offset, file_size, file_len)?;
+        check_range_fits(offset, file_size, segments_len)?;
     }
 
     // `e_shstrndx` is not checked here. It is an index rather than an extent,
@@ -215,7 +224,13 @@ pub fn check_elf_bounds(data: &[u8]) -> ZxResult {
 /// calling it directly and remembering to bound the data first is a thing to
 /// get wrong once; there is nothing to forget here.
 pub fn parse_checked_elf(data: &[u8]) -> ZxResult<ElfFile<'_>> {
-    check_elf_bounds(data)?;
+    parse_checked_elf_in(data, data.len())
+}
+
+/// [`parse_checked_elf`] of the head of a `file_len`-byte file: see
+/// [`check_elf_bounds_in`].
+pub fn parse_checked_elf_in(data: &[u8], file_len: usize) -> ZxResult<ElfFile<'_>> {
+    check_elf_bounds_in(data, file_len)?;
     ElfFile::new(data).map_err(|e| {
         warn!("elf: not a valid ELF image: {}", e);
         ZxError::INVALID_ARGS
@@ -297,6 +312,18 @@ pub trait VmarExt {
     /// Map LOAD segments by borrowing pages from a shared image VMO (no per-exec
     /// byte copy). Falls back to a private copy when a segment cannot borrow.
     fn load_from_elf_image(&self, elf: &ElfFile, image: &Arc<VmObject>) -> ZxResult<Arc<VmObject>>;
+    /// [`load_from_elf_image`](Self::load_from_elf_image), and with `lazy` the
+    /// borrowed segments are mapped without touching a page: each is read
+    /// from `image` on the fault that first needs it, as Linux maps a
+    /// program. `elf` may then be the headers alone (see
+    /// [`parse_checked_elf_in`]): a segment that must be copied is read from
+    /// `image`.
+    fn load_from_elf_image_ext(
+        &self,
+        elf: &ElfFile,
+        image: &Arc<VmObject>,
+        lazy: bool,
+    ) -> ZxResult<Arc<VmObject>>;
     /// Same as `load_from_elf`, but the `vmo` is an existing one instead of a lot of new ones.
     fn map_from_elf(&self, elf: &ElfFile, vmo: Arc<VmObject>) -> ZxResult;
 }
@@ -335,9 +362,18 @@ impl VmarExt for VmAddressRegion {
     }
 
     fn load_from_elf_image(&self, elf: &ElfFile, image: &Arc<VmObject>) -> ZxResult<Arc<VmObject>> {
+        self.load_from_elf_image_ext(elf, image, false)
+    }
+
+    fn load_from_elf_image_ext(
+        &self,
+        elf: &ElfFile,
+        image: &Arc<VmObject>,
+        lazy: bool,
+    ) -> ZxResult<Arc<VmObject>> {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let _ = image;
+            let _ = (image, lazy);
             return self.load_from_elf_with_host_pages(elf);
         }
 
@@ -348,7 +384,7 @@ impl VmarExt for VmAddressRegion {
                 if ph.get_type() != Ok(Type::Load) {
                     continue;
                 }
-                let vmo = make_vmo_from_image(elf, image, ph)?;
+                let (vmo, borrowed) = make_vmo_from_image(elf, image, ph)?;
                 let offset = ph.virtual_addr() as usize / PAGE_SIZE * PAGE_SIZE;
                 let flags = ph.flags().to_mmu_flags();
                 trace!(
@@ -357,7 +393,21 @@ impl VmarExt for VmAddressRegion {
                     offset,
                     flags
                 );
-                self.map_at(offset, vmo.clone(), 0, vmo.len(), flags)?;
+                // Mapping a borrowed segment eagerly commits every page of
+                // it, which for a page-cache image reads the whole segment
+                // from the file before the program starts.
+                let map_range = !(lazy && borrowed);
+                self.map_ext(
+                    Some(offset),
+                    vmo.clone(),
+                    0,
+                    vmo.len(),
+                    MMUFlags::RXW,
+                    flags,
+                    false,
+                    map_range,
+                    false,
+                )?;
                 first_vmo.get_or_insert(vmo);
             }
             first_vmo.ok_or(ZxError::INVALID_ARGS)
@@ -503,16 +553,19 @@ fn make_vmo(elf: &ElfFile, ph: ProgramHeader) -> ZxResult<Arc<VmObject>> {
 ///
 /// Falls back to [`make_vmo`] for writable segments, misaligned headers, or
 /// when the image cannot cover the file bytes.
+///
+/// The second half of the answer is whether the segment borrows from `image`
+/// (`false`: a private copy, already filled).
 fn make_vmo_from_image(
     elf: &ElfFile,
     image: &Arc<VmObject>,
     ph: ProgramHeader,
-) -> ZxResult<Arc<VmObject>> {
+) -> ZxResult<(Arc<VmObject>, bool)> {
     // Writable LOADs must be private copies. Sharing the ELF cache through a
     // borrower for `.data` corrupted process state on the first exec after the
     // borrow path landed (busybox SIGSEGV @ 0x2a during eclipse-init bring-up).
     if ph.flags().is_write() {
-        return make_vmo(elf, ph);
+        return Ok((copy_segment(elf, image, ph)?, false));
     }
     let page_offset = ph.virtual_addr() as usize % PAGE_SIZE;
     let pages = segment_pages(ph.mem_size(), page_offset)?;
@@ -520,7 +573,7 @@ fn make_vmo_from_image(
     // ELF: p_offset ≡ p_vaddr (mod PAGE_SIZE). Without that the file page
     // and the VA page do not line up and borrowing would map the wrong bytes.
     if file_off % PAGE_SIZE != page_offset {
-        return make_vmo(elf, ph);
+        return Ok((copy_segment(elf, image, ph)?, false));
     }
     let base_offset = file_off - page_offset;
     let file_size = ph.file_size() as usize;
@@ -532,7 +585,7 @@ fn make_vmo_from_image(
     };
     let need = base_offset.saturating_add(visible);
     if visible > 0 && need > image.len() {
-        return make_vmo(elf, ph);
+        return Ok((copy_segment(elf, image, ph)?, false));
     }
     let vmo = VmObject::new_paged_borrowing_capped(pages, image.clone(), base_offset, visible);
     // Bytes past `p_filesz` in the last file page must be zero (Linux
@@ -544,6 +597,39 @@ fn make_vmo_from_image(
         if page_end > visible {
             vmo.zero(visible, page_end - visible)?;
         }
+    }
+    Ok((vmo, true))
+}
+
+#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+/// A private copy of one LOAD segment: [`make_vmo`] when `elf` holds its
+/// bytes, and otherwise -- `elf` is the headers alone -- read from `image`,
+/// which is the whole file.
+fn copy_segment(
+    elf: &ElfFile,
+    image: &Arc<VmObject>,
+    ph: ProgramHeader,
+) -> ZxResult<Arc<VmObject>> {
+    let file_off = ph.offset() as usize;
+    let file_size = ph.file_size() as usize;
+    let end = file_off
+        .checked_add(file_size)
+        .ok_or(ZxError::INVALID_ARGS)?;
+    if end <= elf.input.len() {
+        return make_vmo(elf, ph);
+    }
+    if end > image.len() {
+        return Err(ZxError::INVALID_ARGS);
+    }
+    let page_offset = ph.virtual_addr() as usize % PAGE_SIZE;
+    let vmo = VmObject::new_paged(segment_pages(ph.mem_size(), page_offset)?);
+    let mut buf = vec![0u8; file_size.min(64 * 1024)];
+    let mut done = 0;
+    while done < file_size {
+        let n = (file_size - done).min(buf.len());
+        image.read(file_off + done, &mut buf[..n])?;
+        vmo.write(page_offset + done, &buf[..n])?;
+        done += n;
     }
     Ok(vmo)
 }
@@ -1730,6 +1816,48 @@ mod tests {
         img.program_header(64, PT_LOAD, 0, 0, (0, 0));
         img.shown(120);
         assert_eq!(check_elf_bounds(img.bytes()), Ok(()));
+    }
+
+    // ---- the head of a file, parsed alone (`execve` from the page cache) ----
+
+    /// A head of 120 bytes (header + one program header) of a 0x3000-byte
+    /// file whose one segment is at 0x2000.
+    fn head_of_a_file() -> Image {
+        let mut img = Image::elf64();
+        img.phoff(64);
+        img.phnum(1);
+        img.program_header(64, PT_LOAD, 0x2000, 0x2000, (0x10, 0x10));
+        img.shown(120);
+        img
+    }
+
+    #[test]
+    fn a_head_may_leave_its_segments_to_the_file() {
+        let img = head_of_a_file();
+        assert_eq!(check_elf_bounds(img.bytes()), refused());
+        assert_eq!(check_elf_bounds_in(img.bytes(), 0x3000), Ok(()));
+        assert_eq!(check_elf_bounds_in(img.bytes(), 0x200f), refused());
+    }
+
+    #[test]
+    fn a_head_must_hold_its_own_tables_whatever_the_file_size() {
+        let mut img = head_of_a_file();
+        img.shown(119);
+        assert_eq!(check_elf_bounds_in(img.bytes(), 0x3000), refused());
+    }
+
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    #[test]
+    fn a_segment_the_head_does_not_hold_is_copied_from_the_file() {
+        let img = head_of_a_file();
+        let elf = parse_checked_elf_in(img.bytes(), 0x3000).unwrap();
+        let file = VmObject::new_paged(3);
+        file.write(0x2000, b"0123456789abcdef").unwrap();
+        let ph = elf.program_iter().next().unwrap();
+        let vmo = copy_segment(&elf, &file, ph).unwrap();
+        let mut got = [0u8; 16];
+        vmo.read(0, &mut got).unwrap();
+        assert_eq!(&got, b"0123456789abcdef");
     }
 
     #[test]

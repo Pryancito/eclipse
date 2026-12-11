@@ -566,6 +566,21 @@ pub fn shared_file_vmo_refs() -> (usize, usize, usize, usize) {
     )
 }
 
+/// The page cache of the regular file `inode`, for `execve` to run from as
+/// Linux does: pages are read when the program first touches them, and are
+/// the same frames every `mmap` and `read(2)` of the file see. `None` when the
+/// file has no page cache to give (`/proc`, `/sys`).
+pub(crate) fn exec_cache_vmo(
+    inode: &Arc<dyn INode>,
+    path: &str,
+    size: usize,
+) -> Option<Arc<VmObject>> {
+    if made_when_read(inode) {
+        return None;
+    }
+    inode_cache_vmo(inode, path, size, 0, size, false)
+}
+
 /// Evict registry entries that nothing can reach any more.
 ///
 /// The rule this used to implement -- "drop entries whose backing inode has

@@ -252,6 +252,7 @@ pub fn drm_fd_desc(f: &alloc::sync::Arc<dyn FileLike>) -> Option<alloc::string::
 }
 pub use eventfd::{wait_for_write_room, EventFd};
 pub(crate) use file::cache_overlay_read;
+pub(crate) use file::exec_cache_vmo;
 #[cfg(test)]
 pub(crate) use file::store_through_mapping;
 pub use file::{

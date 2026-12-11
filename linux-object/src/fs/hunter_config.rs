@@ -294,9 +294,22 @@ fn load_hashes(root: &Arc<dyn INode>, path: &str) -> usize {
 /// (`integrity`), and is it malware (`av`).
 pub fn appraise(names: &[&str], vmo: &zircon_object::vm::VmObject) -> bool {
     use zircon_object::object::KernelObject;
+    appraise_bytes(names, vmo, vmo.id(), vmo.content_size())
+}
+
+/// [`appraise`] of the first `len` bytes of `vmo`, with the verdicts kept
+/// under `image_id` (0 keeps none). For an image that is the file's page
+/// cache, which outlives a write to the file and is longer than the file: its
+/// id would hand a rewritten program the digest of the old one.
+pub fn appraise_bytes(
+    names: &[&str],
+    vmo: &zircon_object::vm::VmObject,
+    image_id: u64,
+    len: usize,
+) -> bool {
     let mut read = |off: usize, buf: &mut [u8]| vmo.read(off, buf).is_ok();
-    hunter::check_exec_integrity(names, vmo.id(), vmo.content_size(), &mut read)
-        && hunter::check_exec_av(names, vmo.id(), vmo.content_size(), &mut read)
+    hunter::check_exec_integrity(names, image_id, len, &mut read)
+        && hunter::check_exec_av(names, image_id, len, &mut read)
 }
 
 /// The operator's stance: modes, learning, heuristics, extra entries, seal.
