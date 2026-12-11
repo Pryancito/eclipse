@@ -843,6 +843,114 @@ impl<L: PageTableLevel, PTE: GenericPTE> GenericPageTable for PageTableImpl<L, P
         Ok(size)
     }
 
+    /// One walk to each table of 4 KiB entries the run crosses, and then its
+    /// entries read in place. A page whose table cannot be reached (a huge
+    /// leaf, or nothing mapped above it) is asked of [`Self::query`], so the
+    /// answers are the ones a `query` per page gives.
+    fn query_each(
+        &self,
+        base: VirtAddr,
+        pages: usize,
+        f: &mut dyn FnMut(PagingResult<(PhysAddr, MMUFlags, PageSize)>) -> bool,
+    ) {
+        const CHUNK: usize = PageSize::Size2M as usize;
+        let mut table: Option<(usize, Option<&[PTE]>)> = None;
+        for i in 0..pages {
+            let vaddr = base + i * crate::PAGE_SIZE;
+            let chunk = vaddr & !(CHUNK - 1);
+            let t = match table {
+                Some((c, t)) if c == chunk => t,
+                _ => {
+                    let t = self.p1_table_of(vaddr).ok();
+                    table = Some((chunk, t));
+                    t
+                }
+            };
+            let answer = match t {
+                Some(t) => {
+                    let entry = &t[p1_index(vaddr)];
+                    if entry.is_unused() {
+                        Err(PagingError::NotMapped)
+                    } else {
+                        Ok((
+                            PageSize::Size4K.align_down(entry.addr()),
+                            entry.flags(),
+                            PageSize::Size4K,
+                        ))
+                    }
+                }
+                None => self.query(vaddr),
+            };
+            if !f(answer) {
+                return;
+            }
+        }
+    }
+
+    /// As [`Self::query_each`]: each table of 4 KiB entries walked to once,
+    /// each entry remade as `page_walk::update` remakes it (an unused one is
+    /// refused, `NotMapped`), and one flush of this CPU's TLB for the run.
+    fn update_flags_each(&mut self, base: VirtAddr, pages: usize, flags: MMUFlags) -> PagingResult {
+        const CHUNK: usize = PageSize::Size2M as usize;
+        if pages == 0 {
+            return Ok(());
+        }
+        let args = EntryArgs {
+            paddr: None,
+            flags: Some(flags),
+        };
+        let walk = Walk::<PTE, _>::reading();
+        self.gather_pending |= self.gather > 0;
+        let mut result = Ok(());
+        // Pages the run took out of the resident count, and put in: applied
+        // after, the leaf table being borrowed from `self` meanwhile.
+        let (mut uncounted, mut counted) = (0usize, 0usize);
+        let mut i = 0;
+        while i < pages {
+            let vaddr = base + i * crate::PAGE_SIZE;
+            let in_chunk = (CHUNK - (vaddr & (CHUNK - 1))) / crate::PAGE_SIZE;
+            let n = in_chunk.min(pages - i);
+            match self.p1_table_of_mut(vaddr) {
+                Ok(t) => {
+                    let first = p1_index(vaddr);
+                    for entry in &mut t[first..first + n] {
+                        if entry.is_unused() {
+                            result = Err(PagingError::NotMapped);
+                            break;
+                        }
+                        let old = *entry;
+                        *entry = page_walk::Tables::remake(&walk, &old, &args, 0);
+                        match (!old.is_special(), !entry.is_special()) {
+                            (true, false) => uncounted += 1,
+                            (false, true) => counted += 1,
+                            _ => {}
+                        }
+                    }
+                }
+                // A huge leaf or nothing above: page by page, as before.
+                Err(_) => {
+                    for j in 0..n {
+                        let va = vaddr + j * crate::PAGE_SIZE;
+                        if let Err(e) = self.update_no_shootdown(va, None, Some(flags)) {
+                            result = Err(e);
+                            break;
+                        }
+                    }
+                }
+            }
+            if result.is_err() {
+                break;
+            }
+            i += n;
+        }
+        self.resident.sub(uncounted * PageSize::Size4K as usize);
+        self.resident.add(counted * PageSize::Size4K as usize);
+        if self.gather == 0 {
+            Self::host_flush(None);
+        }
+        result
+    }
+
     fn remote_flush_all(&self) {
         if self.gather > 0 {
             // A gather window is open: record the debt and let the caller that
@@ -1728,6 +1836,69 @@ mod walker_tests {
 
         pt.update(vaddr, Some(0x3_0000), Some(rw())).unwrap();
         assert_eq!(pt.query(vaddr).unwrap(), (0x3_0000, rw(), PageSize::Size4K));
+    }
+
+    /// A run that crosses two leaf tables, with a hole and a 2 MiB page
+    /// after it: the one walk per table answers what a `query` per page
+    /// answers, and a flags run changes what an `update` per page changes,
+    /// stopping at the first page it cannot.
+    #[test]
+    fn runs_over_leaf_tables_answer_and_change_what_single_pages_do() {
+        let mut pt = a_table::<PageTableLevel4>();
+        let two_m = PageSize::Size2M as usize;
+        let base = 0x2a00_0000_0000 + two_m - 4 * crate::PAGE_SIZE;
+        // 4 pages before the 2 MiB line, 4 after it, then a hole of one
+        // page, then a huge page at the next 2 MiB line.
+        for i in 0..8 {
+            let va = base + i * crate::PAGE_SIZE;
+            pt.map(
+                Page::new_aligned(va, PageSize::Size4K),
+                0x10_0000 + i * 0x1000,
+                rw(),
+            )
+            .unwrap();
+        }
+        let huge = 0x2a00_0000_0000 + 2 * two_m;
+        pt.map(Page::new_aligned(huge, PageSize::Size2M), 0x4000_0000, rw())
+            .unwrap();
+        let pages = (huge - base) / crate::PAGE_SIZE + 2;
+        let mut each = Vec::new();
+        pt.query_each(base, pages, &mut |a| {
+            each.push(a);
+            true
+        });
+        let single: Vec<_> = (0..pages)
+            .map(|i| pt.query(base + i * crate::PAGE_SIZE))
+            .collect();
+        assert_eq!(each.len(), single.len());
+        for (a, b) in each.iter().zip(&single) {
+            assert_eq!(format!("{:?}", a), format!("{:?}", b));
+        }
+        let mut seen = 0;
+        pt.query_each(base, pages, &mut |_| {
+            seen += 1;
+            seen < 3
+        });
+        assert_eq!(seen, 3, "the walk stops where the caller says");
+
+        pt.update_flags_each(base, 8, MMUFlags::READ).unwrap();
+        for i in 0..8 {
+            let (pa, flags, size) = pt.query(base + i * crate::PAGE_SIZE).unwrap();
+            assert_eq!(
+                (pa, flags, size),
+                (0x10_0000 + i * 0x1000, MMUFlags::READ, PageSize::Size4K)
+            );
+        }
+        assert!(matches!(
+            pt.update_flags_each(base, 9, rw()),
+            Err(PagingError::NotMapped)
+        ));
+        assert_eq!(
+            pt.query(base).unwrap().1,
+            rw(),
+            "the pages before the hole changed"
+        );
+        assert!(pt.query(base + 8 * crate::PAGE_SIZE).is_err());
     }
 
     /// PROT_NONE is a mapping with no access, not the absence of a mapping.

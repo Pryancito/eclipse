@@ -131,6 +131,39 @@ pub trait GenericPageTable: Sync + Send {
         self.update(vaddr, paddr, flags)
     }
 
+    /// [`query`](Self::query) of each of the `pages` 4 KiB pages from
+    /// `base`, in order, handed to `f`; the walk stops when `f` answers
+    /// `false`. An implementation may walk to each leaf table once for all
+    /// its entries instead of from the root for every page: the stack
+    /// guards and the freed-stack quarantine look at 512 pages a time, on
+    /// every transient executor's birth and death.
+    fn query_each(
+        &self,
+        base: VirtAddr,
+        pages: usize,
+        f: &mut dyn FnMut(PagingResult<(PhysAddr, MMUFlags, PageSize)>) -> bool,
+    ) {
+        for i in 0..pages {
+            if !f(self.query(base + i * crate::PAGE_SIZE)) {
+                return;
+            }
+        }
+    }
+
+    /// [`update_no_shootdown`](Self::update_no_shootdown) with new `flags`
+    /// only, on each of the `pages` 4 KiB pages from `base`, stopping at the
+    /// first that fails (the pages before it keep their new flags). An
+    /// implementation may walk to each leaf table once, as
+    /// [`query_each`](Self::query_each), and invalidate this CPU's TLB once
+    /// for the whole run instead of page by page; the other CPUs' are the
+    /// caller's, as for `update_no_shootdown`.
+    fn update_flags_each(&mut self, base: VirtAddr, pages: usize, flags: MMUFlags) -> PagingResult {
+        for i in 0..pages {
+            self.update_no_shootdown(base + i * crate::PAGE_SIZE, None, Some(flags))?;
+        }
+        Ok(())
+    }
+
     /// How far past `vaddr` the tables are known to map nothing at all.
     ///
     /// `unmap_cont` walks a range one entry at a time, and a range with no

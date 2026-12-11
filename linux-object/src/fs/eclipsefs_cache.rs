@@ -514,13 +514,32 @@ impl BufferCache {
         }
     }
 
-    /// Lay what memory holds of the blocks of `buf`, just read from the disk
-    /// at `offset`, over it: the newest copy of each.
+    /// Lay what memory holds newer than the disk of the blocks of `buf`,
+    /// just read from the disk at `offset`, over it: the newest copy of each.
+    ///
+    /// Only the written blocks (`dirty`, `flushing`). A kept block is the
+    /// block as the disk has it, and the disk under it cannot have changed
+    /// since the read: a write or a landed write-back bumps `gen`, and then
+    /// the read is done again holding the lock. Laying kept blocks over too
+    /// copied every byte of a read once more for nothing: the blocks
+    /// `keep_read` had just copied out of this very buffer.
     fn overlay(st: &State, offset: u64, buf: &mut [u8]) {
         let end = offset + buf.len() as u64;
         let (first, last) = (offset / BLOCK as u64, (end - 1) / BLOCK as u64);
+        if st.dirty.range(first..=last).next().is_none()
+            && st
+                .flushing
+                .as_ref()
+                .is_none_or(|f| f.range(first..=last).next().is_none())
+        {
+            return;
+        }
         for b in first..=last {
-            let Some(data) = Self::in_memory(st, b) else {
+            let Some(data) = st
+                .dirty
+                .get(&b)
+                .or_else(|| st.flushing.as_ref().and_then(|f| f.get(&b)))
+            else {
                 continue;
             };
             let base = b * BLOCK as u64;
