@@ -161,7 +161,7 @@ impl Syscall<'_> {
             .create(file_name, FileType::Dir, create_mode as u32)
             .map_err(no_such_dir_op)?;
         proc.initialize_created_metadata(&created, Some(&dir_metadata), create_mode, true)?;
-        linux_object::fs::dcache_invalidate();
+        linux_object::fs::dcache_invalidate_name(&inode, file_name);
         Ok(0)
     }
 
@@ -217,7 +217,7 @@ impl Syscall<'_> {
             .create2(file_name, file_type, create_mode as u32, rdev)
             .map_err(no_such_dir_op)?;
         proc.initialize_created_metadata(&created, Some(&dir_metadata), create_mode, false)?;
-        linux_object::fs::dcache_invalidate();
+        linux_object::fs::dcache_invalidate_name(&inode, file_name);
         Ok(0)
     }
 
@@ -326,7 +326,7 @@ impl Syscall<'_> {
         new_dir_inode
             .link(new_file_name, &inode)
             .map_err(no_such_dir_op)?;
-        linux_object::fs::dcache_invalidate();
+        linux_object::fs::dcache_invalidate_name(&new_dir_inode, new_file_name);
         Ok(0)
     }
 
@@ -376,7 +376,7 @@ impl Syscall<'_> {
             self.hunter_allows_unlink(&dir_walked, file_name)?;
         }
         dir_inode.unlink(file_name).map_err(no_such_dir_op)?;
-        linux_object::fs::dcache_invalidate();
+        linux_object::fs::dcache_invalidate_name(&dir_inode, file_name);
         Ok(0)
     }
 
@@ -467,7 +467,8 @@ impl Syscall<'_> {
         old_dir_inode
             .move_(old_file_name, &new_dir_inode, new_file_name)
             .map_err(no_such_dir_op)?;
-        linux_object::fs::dcache_invalidate();
+        linux_object::fs::dcache_invalidate_name(&old_dir_inode, old_file_name);
+        linux_object::fs::dcache_invalidate_name(&new_dir_inode, new_file_name);
         Ok(0)
     }
 
@@ -583,7 +584,7 @@ impl Syscall<'_> {
         // not as the escapes it was carried in: `readlink` hands back exactly
         // what is stored.
         symlink_inode.write_at(0, &kernel_hal::user_path::path_to_bytes(target))?;
-        linux_object::fs::dcache_invalidate();
+        linux_object::fs::dcache_invalidate_name(&inode, file_name);
         Ok(0)
     }
 

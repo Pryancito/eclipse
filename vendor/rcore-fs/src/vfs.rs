@@ -247,6 +247,11 @@ pub struct Walked {
     /// The directories on the way that not everybody may search, which a
     /// walk remembered by its path has to ask again for each walker.
     pub gates: Vec<Arc<dyn INode>>,
+    /// When `Some`, every name the walk looked up, as the `(dev, inode)` of
+    /// the directory it was looked up in and the name: what the answer of
+    /// the walk depends on. A path cache drops the walk's answer when one
+    /// of those names changes, instead of everything it holds.
+    pub deps: Option<Vec<(usize, usize, String)>>,
 }
 
 /// The question [`Walked::search`] asks: whether a directory, with that
@@ -416,6 +421,11 @@ fn lookup_with_budget(
         }
         if let Some(walked) = walked.as_deref_mut() {
             walked.may_look_in(&result, &here)?;
+            // Before the lookup: a name that is not there is a dependency
+            // too, of the miss.
+            if let Some(deps) = walked.deps.as_mut() {
+                deps.push((here.dev, here.inode, name.clone()));
+            }
         }
         let inode = match walked.as_deref() {
             Some(walked) if name == ".." => walked.up(&*result)?,

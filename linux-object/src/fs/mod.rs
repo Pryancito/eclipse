@@ -3003,6 +3003,9 @@ impl LinuxProcess {
             // The epoch from before the walk. A name created or removed
             // while it ran must not be published as the answer.
             let seen = dcache::epoch();
+            // What the walk looks up, so that a change to one of those
+            // names drops its answer (see `dcache`).
+            walked.deps = follow.then(Vec::new);
             let inode = match root.lookup_walked(path, follow_max_depth, Some(walked)) {
                 Ok(inode) => inode,
                 Err(rcore_fs::vfs::FsError::EntryNotFound) if follow => {
@@ -3053,10 +3056,17 @@ mod path_ending_tests;
 // Path (dentry) cache for absolute lookups on the real filesystem: `dcache.rs`
 // ---------------------------------------------------------------------------
 
-/// Drop every cached path→inode mapping. Call after any operation that
-/// creates, removes, renames or re-mounts anything in the file namespace.
+/// Drop every cached path→inode mapping. Call after an operation that
+/// changes more than a name (mount, unmount, chroot); for one name,
+/// [`dcache_invalidate_name`].
 pub fn dcache_invalidate() {
     dcache::invalidate();
+}
+
+/// The name `name` in directory `dir` was created, removed or renamed: drop
+/// the cached paths whose walk looked it up, and only those.
+pub fn dcache_invalidate_name(dir: &Arc<dyn INode>, name: &str) {
+    dcache::invalidate_name(dir, name);
 }
 
 /// Split a `path` str to `(base_path, file_name)`

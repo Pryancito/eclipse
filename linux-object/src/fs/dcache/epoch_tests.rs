@@ -32,6 +32,15 @@ fn an_inode() -> Arc<dyn INode> {
     RamFS::new().root_inode()
 }
 
+/// A walk that says what it looked up (here, nothing), as the walks the
+/// cache keeps do.
+fn tracked() -> Walked {
+    Walked {
+        deps: Some(Vec::new()),
+        ..Walked::default()
+    }
+}
+
 #[test]
 fn a_hit_gives_back_the_inode_under_the_name_the_walk_ended_at() {
     let _serial = test_globals::lock();
@@ -222,7 +231,7 @@ fn a_path_that_names_nothing_is_remembered_until_a_name_changes() {
     let mut rounds = 0;
     for _ in 0..64 {
         let seen = epoch();
-        note_absent(seen, &root, path, &Walked::default());
+        note_absent(seen, &root, path, &tracked());
         if !is_absent(&root, path) {
             continue;
         }
@@ -283,4 +292,139 @@ fn a_miss_through_a_magic_link_is_not_kept() {
     through.jumped = true;
     note_absent(epoch(), &root, path, &through);
     assert!(!is_absent(&root, path), "a magic-link miss was cached");
+}
+
+/// What `path` leads to from `root`, walked the way the syscalls walk it,
+/// and kept: the inode, or the miss.
+fn walk_and_keep(root: &Arc<dyn INode>, path: &str) -> Option<Arc<dyn INode>> {
+    let seen = epoch();
+    let mut walked = tracked();
+    walked.root = Some(root.clone());
+    match root.lookup_walked(path, 8, Some(&mut walked)) {
+        Ok(inode) => {
+            remember(seen, root, path, &inode, &walked);
+            Some(inode)
+        }
+        Err(rcore_fs::vfs::FsError::EntryNotFound) => {
+            note_absent(seen, root, path, &walked);
+            None
+        }
+        Err(e) => panic!("{}: {:?}", path, e),
+    }
+}
+
+/// A file created in one directory drops what was found by looking that
+/// name up, and nothing else: a build or a package install creates files
+/// all the time, and each one used to empty the whole cache.
+#[test]
+fn a_change_to_a_name_drops_only_what_looked_it_up() {
+    use rcore_fs::vfs::FileType;
+    let _serial = test_globals::lock();
+    let fs = RamFS::new();
+    let root = fs.root_inode();
+    let usr = root.create("usr", FileType::Dir, 0o755).unwrap();
+    let lib = usr.create("lib", FileType::Dir, 0o755).unwrap();
+    lib.create("libc.so", FileType::File, 0o644).unwrap();
+    let tmp = root.create("tmp", FileType::Dir, 0o777).unwrap();
+    // `/lib` is a link to `usr/lib`: an entry through it depends on the
+    // link's name too.
+    root.create("lib", FileType::SymLink, 0o777)
+        .unwrap()
+        .write_at(0, b"usr/lib")
+        .unwrap();
+    let mut rounds = 0;
+    for _ in 0..64 {
+        // Another test's `invalidate` may land anywhere in a round; a round
+        // it emptied proves nothing, the next one does.
+        if tmp.find("new").is_ok() {
+            tmp.unlink("new").unwrap();
+        }
+        invalidate();
+        let libc = walk_and_keep(&root, "/usr/lib/libc.so").unwrap();
+        walk_and_keep(&root, "/lib/libc.so").unwrap();
+        assert!(walk_and_keep(&root, "/tmp/new").is_none());
+        assert!(walk_and_keep(&root, "/usr/lib/libm.so").is_none());
+        // A file appears in /tmp.
+        tmp.create("new", FileType::File, 0o644).unwrap();
+        invalidate_name(&tmp, "new");
+        assert!(
+            !is_absent(&root, "/tmp/new"),
+            "the miss of what was created"
+        );
+        let kept = get(&root, "/usr/lib/libc.so", &mut Walked::default());
+        if kept.is_none() || !is_absent(&root, "/usr/lib/libm.so") {
+            continue;
+        }
+        assert!(Arc::ptr_eq(&kept.unwrap(), &libc));
+        assert!(get(&root, "/lib/libc.so", &mut Walked::default()).is_some());
+        // The library goes: the entries that found it go with it, by either
+        // path, and the miss of the other library stays.
+        lib.unlink("libc.so").unwrap();
+        invalidate_name(&lib, "libc.so");
+        assert!(get(&root, "/usr/lib/libc.so", &mut Walked::default()).is_none());
+        assert!(get(&root, "/lib/libc.so", &mut Walked::default()).is_none());
+        // The link is renamed: what went through it goes.
+        lib.create("libc.so", FileType::File, 0o644).unwrap();
+        invalidate_name(&lib, "libc.so");
+        walk_and_keep(&root, "/lib/libc.so").unwrap();
+        root.move_("lib", &root, "lib.old").unwrap();
+        invalidate_name(&root, "lib");
+        invalidate_name(&root, "lib.old");
+        assert!(get(&root, "/lib/libc.so", &mut Walked::default()).is_none());
+        root.move_("lib.old", &root, "lib").unwrap();
+        invalidate_name(&root, "lib.old");
+        invalidate_name(&root, "lib");
+        // A directory on the way is renamed: everything under it goes.
+        walk_and_keep(&root, "/usr/lib/libc.so").unwrap();
+        root.move_("usr", &root, "usr2").unwrap();
+        invalidate_name(&root, "usr");
+        invalidate_name(&root, "usr2");
+        assert!(get(&root, "/usr/lib/libc.so", &mut Walked::default()).is_none());
+        assert!(!is_absent(&root, "/usr/lib/libm.so"));
+        root.move_("usr2", &root, "usr").unwrap();
+        invalidate_name(&root, "usr2");
+        invalidate_name(&root, "usr");
+        rounds += 1;
+    }
+    assert!(rounds > 0, "not one round of 64 kept anything");
+}
+
+/// Names that differ only in case are one name to this cache: on FAT,
+/// `unlink("foo")` removes what `/mnt/FOO` found.
+#[test]
+fn names_that_differ_in_case_are_one_name() {
+    use rcore_fs::vfs::FileType;
+    let _serial = test_globals::lock();
+    let fs = RamFS::new();
+    let root = fs.root_inode();
+    let dir = root.create("d", FileType::Dir, 0o755).unwrap();
+    for round in 0..64 {
+        let name = format!("Foo{}", round);
+        assert!(walk_and_keep(&root, &format!("/d/{}", name)).is_none());
+        invalidate_name(&dir, &name.to_uppercase());
+        assert!(
+            !is_absent(&root, &format!("/d/{}", name)),
+            "round {}: a miss outlived the same name in other case",
+            round
+        );
+    }
+}
+
+/// A walk that does not say what it looked up is not kept: nothing could
+/// ever drop it but a whole-cache change.
+#[test]
+fn a_walk_that_kept_no_dependencies_is_not_kept() {
+    let _serial = test_globals::lock();
+    let root = an_inode();
+    let inode = an_inode();
+    let path = "/dcache-test/untracked";
+    remember(epoch(), &root, path, &inode, &Walked::default());
+    assert!(get(&root, path, &mut Walked::default()).is_none());
+    note_absent(
+        epoch(),
+        &root,
+        "/dcache-test/untracked-miss",
+        &Walked::default(),
+    );
+    assert!(!is_absent(&root, "/dcache-test/untracked-miss"));
 }

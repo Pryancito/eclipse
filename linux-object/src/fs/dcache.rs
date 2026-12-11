@@ -15,14 +15,18 @@
 //! such a walk finds is another file to each process, so it is not kept: the
 //! first process to look used to hand its own to every other.
 //!
-//! Coherence is a single global epoch: every namespace-mutating operation
-//! (unlink/rename/mkdir/mknod/symlink/link, mount/umount, `O_CREAT` opens,
-//! unix-socket binds — see `dcache_invalidate` call sites in linux-syscall)
-//! bumps it, and a bumped epoch empties the cache on the next touch. Coarse,
-//! but mutations are rare next to the lookup storms this exists for (a desktop
-//! session start does thousands of absolute open/stat calls over immutable
-//! library/config paths), and correctness never depends on fine-grained
-//! invalidation.
+//! Coherence: each entry keeps what its walk depended on, every name it
+//! looked up as the directory's `(dev, inode)` and the name
+//! ([`Walked::deps`]). A change to one name (create, unlink, rename, link,
+//! symlink, mknod, `O_CREAT`, a unix-socket bind: `dcache_invalidate_name`)
+//! drops the entries that looked that name up, and only those. It used to
+//! empty the whole cache, so during a build or a package install, which
+//! create files all the time, it hardly ever answered. What changes more
+//! than names (mount, umount, chroot) still empties it all
+//! (`dcache_invalidate`), as does a full map.
+//!
+//! [`epoch`] moves on with every change of either kind: a walk publishes
+//! its answer only if nothing changed while it ran.
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -32,8 +36,24 @@ use hashbrown::HashMap;
 use lock::Mutex;
 use rcore_fs::vfs::{INode, Walked};
 
-/// Generation counter; see module doc.
+/// Moves on with every change of a name or of the whole namespace; see the
+/// module doc.
 static EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Moves on with every change that empties the whole cache.
+static CLEARS: AtomicU64 = AtomicU64::new(0);
+
+/// What a walk depended on: a name looked up in the directory `(dev,
+/// inode)`, in lower case (see [`dep`]).
+type Dep = (usize, usize, String);
+
+/// The [`Dep`] for `name` in the directory `(dev, inode)`. In lower case:
+/// on FAT, `FOO` is the file `foo` that an `unlink("foo")` removes, so
+/// names that differ only in case are one name here. On a filesystem that
+/// tells them apart that only drops an entry more than needed.
+fn dep(dev: usize, inode: usize, name: &str) -> Dep {
+    (dev, inode, name.to_lowercase())
+}
 
 /// An inode, the root the walk that found it started from, and its name
 /// where that is not the path it was looked up by.
@@ -71,15 +91,43 @@ enum Slot {
 }
 
 struct Inner {
-    /// Epoch the map contents belong to; a mismatch clears the map.
-    epoch: u64,
+    /// [`CLEARS`] the map contents belong to; a mismatch clears the map.
+    clears: u64,
     map: HashMap<String, Slot>,
+    /// The paths whose walk looked each name up. Not kept exact: an entry
+    /// dropped or put in again leaves its old paths here, and dropping a
+    /// path for one of them only costs a walk. Emptied with the map.
+    by_dep: HashMap<Dep, Vec<String>>,
+    /// How many paths `by_dep` holds, all lists together.
+    indexed: usize,
+}
+
+impl Inner {
+    /// Empty, for [`CLEARS`] at `clears`.
+    fn clear(&mut self, clears: u64) {
+        self.map.clear();
+        self.by_dep.clear();
+        self.indexed = 0;
+        self.clears = clears;
+    }
+
+    /// Emptied if a whole-cache change happened since it was last touched.
+    fn current(&mut self) -> bool {
+        let now = CLEARS.load(Ordering::Acquire);
+        if self.clears != now {
+            self.clear(now);
+            return false;
+        }
+        true
+    }
 }
 
 lazy_static::lazy_static! {
     static ref CACHE: Mutex<Inner> = Mutex::new(Inner {
-        epoch: 0,
+        clears: 0,
         map: HashMap::new(),
+        by_dep: HashMap::new(),
+        indexed: 0,
     });
 }
 
@@ -93,9 +141,41 @@ lazy_static::lazy_static! {
 /// or a `.`, `..` or doubled slash, which a library search path seldom does.
 const MAX_ENTRIES: usize = 4096;
 
-/// Invalidate every cached path (a namespace mutation happened).
+/// Invalidate every cached path (the namespace changed more than one name:
+/// a mount, an unmount, a `chroot`).
 pub fn invalidate() {
+    CLEARS.fetch_add(1, Ordering::Release);
     EPOCH.fetch_add(1, Ordering::Release);
+}
+
+/// The name `name` in directory `dir` changed (created, removed, renamed
+/// to or from): drop what was found by looking it up. Call it after the
+/// change. A directory whose attributes cannot be read empties the whole
+/// cache instead.
+pub fn invalidate_name(dir: &Arc<dyn INode>, name: &str) {
+    let Ok(meta) = dir.metadata() else {
+        invalidate();
+        return;
+    };
+    let dep = dep(meta.dev, meta.inode, name);
+    let gone: Vec<Slot> = {
+        let mut c = CACHE.lock();
+        // Inside the lock, so that a walk which publishes after this
+        // returns has seen the change (see `admit`).
+        EPOCH.fetch_add(1, Ordering::Release);
+        if !c.current() {
+            return;
+        }
+        match c.by_dep.remove(&dep) {
+            Some(paths) => {
+                c.indexed -= paths.len();
+                paths.iter().filter_map(|p| c.map.remove(p)).collect()
+            }
+            None => Vec::new(),
+        }
+    };
+    // With the lock down: an inode's `Drop` may take its filesystem's locks.
+    drop(gone);
 }
 
 /// Drop now -- not at the next touch, as [`invalidate`] does -- every entry
@@ -131,10 +211,7 @@ pub fn epoch() -> u64 {
 /// The inode `path` leads to from `root`, with `walked` at it.
 pub fn get(root: &Arc<dyn INode>, path: &str, walked: &mut Walked) -> Option<Arc<dyn INode>> {
     let mut c = CACHE.lock();
-    let now = EPOCH.load(Ordering::Acquire);
-    if c.epoch != now {
-        c.map.clear();
-        c.epoch = now;
+    if !c.current() {
         return None;
     }
     let Slot::Found(entry) = c.map.get(path)? else {
@@ -163,15 +240,11 @@ pub fn get(root: &Arc<dyn INode>, path: &str, walked: &mut Walked) -> Option<Arc
 
 /// Whether `path` from `root` is a remembered miss.
 ///
-/// A miss recorded for another root is not this root's, and a namespace
-/// change since the entry was stored is not a miss either: the map is
-/// dropped and the caller walks.
+/// A miss recorded for another root is not this root's, and a name that
+/// was created since is not a miss either: its entry was dropped then.
 pub fn is_absent(root: &Arc<dyn INode>, path: &str) -> bool {
     let mut c = CACHE.lock();
-    let now = EPOCH.load(Ordering::Acquire);
-    if c.epoch != now {
-        c.map.clear();
-        c.epoch = now;
+    if !c.current() {
         return false;
     }
     match c.map.get(path) {
@@ -213,11 +286,14 @@ pub fn note_absent(seen: u64, root: &Arc<dyn INode>, path: &str, walked: &Walked
     if path.is_empty() || walked.jumped || walked.names.first().is_some_and(|top| top == "proc") {
         return;
     }
+    // A walk that did not say what it looked up could never be dropped.
+    let Some(deps) = walked.deps.as_ref() else {
+        return;
+    };
     let Some(mut c) = admit(Some(seen)) else {
         return;
     };
-    c.map
-        .insert(String::from(path), Slot::Absent { root: root.clone() });
+    c.insert(path, Slot::Absent { root: root.clone() }, deps);
 }
 
 /// The lock, ready for an insert, or nothing when `seen` is already stale.
@@ -227,20 +303,32 @@ pub fn note_absent(seen: u64, root: &Arc<dyn INode>, path: &str, walked: &Walked
 /// walk is not recorded as the truth after it.
 fn admit(seen: Option<u64>) -> Option<lock::MutexGuard<'static, Inner>> {
     let mut c = CACHE.lock();
-    let now = EPOCH.load(Ordering::Acquire);
-    if c.epoch != now {
-        c.map.clear();
-        c.epoch = now;
-    }
-    if seen.is_some_and(|seen| seen != now) {
+    c.current();
+    if seen.is_some_and(|seen| seen != EPOCH.load(Ordering::Acquire)) {
         return None;
     }
-    if c.map.len() >= MAX_ENTRIES {
-        // Full: drop everything rather than tracking recency — refill is
-        // one miss per path and the storm patterns are bursty anyway.
-        c.map.clear();
+    // Full: drop everything rather than tracking recency — refill is one
+    // miss per path and the storm patterns are bursty anyway. The index
+    // keeps paths of entries long gone, so it has a bound of its own.
+    if c.map.len() >= MAX_ENTRIES || c.indexed >= MAX_ENTRIES * 16 {
+        let clears = c.clears;
+        c.clear(clears);
     }
     Some(c)
+}
+
+impl Inner {
+    /// `slot` for `path`, found by looking `deps` up.
+    fn insert(&mut self, path: &str, slot: Slot, deps: &[Dep]) {
+        for (dev, inode, name) in deps {
+            self.by_dep
+                .entry(dep(*dev, *inode, name))
+                .or_default()
+                .push(String::from(path));
+            self.indexed += 1;
+        }
+        self.map.insert(String::from(path), slot);
+    }
 }
 
 fn store_found(
@@ -253,20 +341,26 @@ fn store_found(
     if walked.jumped || walked.names.first().is_some_and(|top| top == "proc") {
         return;
     }
+    // A walk that did not say what it looked up could never be dropped;
+    // only the test `put` (no `seen`) stores one, with nothing to drop it
+    // but `invalidate`.
+    let deps = match (&walked.deps, seen) {
+        (Some(deps), _) => &deps[..],
+        (None, None) => &[],
+        (None, Some(_)) => return,
+    };
     let Some(mut c) = admit(seen) else {
         return;
     };
     let name = walked.path();
     let name = (name != path).then_some(name);
-    c.map.insert(
-        String::from(path),
-        Slot::Found(Entry {
-            inode: inode.clone(),
-            root: root.clone(),
-            name,
-            gates: walked.gates.clone(),
-        }),
-    );
+    let slot = Slot::Found(Entry {
+        inode: inode.clone(),
+        root: root.clone(),
+        name,
+        gates: walked.gates.clone(),
+    });
+    c.insert(path, slot, deps);
 }
 
 /// Serialises the tests that assert about the process-wide cache.

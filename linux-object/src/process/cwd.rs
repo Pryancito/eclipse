@@ -167,6 +167,7 @@ impl LinuxProcess {
         if crate::fs::dcache::is_absent(root, &abs) {
             return Some(Err(LxError::ENOENT));
         }
+        tried.deps = Some(Vec::new());
         match root.lookup_walked(&abs, follow_max_depth, Some(&mut tried)) {
             Ok(inode) => {
                 crate::fs::dcache::remember(now, root, &abs, &inode, &tried);
