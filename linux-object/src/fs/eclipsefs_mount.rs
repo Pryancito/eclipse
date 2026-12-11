@@ -26,7 +26,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use eclipsefs::{Compression, EclipseFS, Error as EfsError, FileKind};
 use lock::Mutex;
 use rcore_fs::vfs::{
@@ -95,6 +95,72 @@ pub(crate) struct FsLock {
     fs: RwLock<EclipseFS>,
     writers: AtomicUsize,
     pub(crate) pending: Pending,
+    /// Moves on every time someone gets the filesystem exclusively, before
+    /// they can change anything: what [`Stats`] was read under stays good
+    /// for as long as this has not moved.
+    gen: AtomicU64,
+    /// Attributes read through the shared lock, by inode.
+    stats: Stats,
+}
+
+/// Inode attributes as the tree had them, by inode, each with the
+/// [`FsLock::gen`] it was read under.
+///
+/// A path walk asks for the attributes of every directory on the way, an
+/// `open` asks again for the file's, and each was a tree lookup that also
+/// queued behind any writer waiting for the lock: on hardware a program that
+/// opens thousands of files at start (halloy and its fonts) spent about a
+/// millisecond in each `openat` (2026-12-11). An attribute read under the
+/// shared lock is the tree's until the next exclusive holder, so it is
+/// answered from here while `gen` says nobody has been. What is kept is the
+/// tree's: writes kept outside the lock ([`Pending`]) are laid over at every
+/// answer, as before.
+///
+/// Split over a few locks by inode, as [`Live`] is, and dropped whole when
+/// a part fills up.
+#[derive(Default)]
+struct Stats([Mutex<BTreeMap<u64, (u64, eclipsefs::InodeStat)>>; 16]);
+
+/// Whether [`Stats`] answers: on by default, `EFSSTATS=0` at boot reads
+/// every attribute from the tree, as before.
+static STATS_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// Turn the attribute cache of EclipseFS mounts on or off (`EFSSTATS=0`).
+pub fn set_stat_cache(on: bool) {
+    STATS_ON.store(on, Ordering::Relaxed);
+}
+
+/// Most attributes kept in one part of [`Stats`].
+const STATS_PART_MAX: usize = 512;
+
+impl Stats {
+    fn part(&self, ino: u64) -> &Mutex<BTreeMap<u64, (u64, eclipsefs::InodeStat)>> {
+        &self.0[(ino ^ (ino >> 4)) as usize % self.0.len()]
+    }
+
+    fn get(&self, ino: u64, gen: u64) -> Option<eclipsefs::InodeStat> {
+        if !STATS_ON.load(Ordering::Relaxed) {
+            return None;
+        }
+        match self.part(ino).lock().get(&ino) {
+            Some((g, st)) if *g == gen => Some(st.clone()),
+            _ => None,
+        }
+    }
+
+    fn keep(&self, gen: u64, st: &eclipsefs::InodeStat) {
+        if !STATS_ON.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut part = self.part(st.ino).lock();
+        if part.len() >= STATS_PART_MAX && !part.contains_key(&st.ino) {
+            part.retain(|_, (g, _)| *g == gen);
+            if part.len() >= STATS_PART_MAX {
+                part.clear();
+            }
+        }
+        part.insert(st.ino, (gen, st.clone()));
+    }
 }
 
 impl FsLock {
@@ -103,6 +169,8 @@ impl FsLock {
             pending: Pending::new(),
             fs: RwLock::new(fs),
             writers: AtomicUsize::new(0),
+            gen: AtomicU64::new(0),
+            stats: Stats::default(),
         }
     }
 
@@ -111,6 +179,7 @@ impl FsLock {
     pub(crate) fn lock(&self) -> RwLockWriteGuard<'_, EclipseFS> {
         self.writers.fetch_add(1, Ordering::SeqCst);
         let mut g = super::yielding::write(&self.fs);
+        self.gen.fetch_add(1, Ordering::SeqCst);
         self.writers.fetch_sub(1, Ordering::SeqCst);
         self.pending.flush(&mut g);
         g
@@ -124,8 +193,24 @@ impl FsLock {
     #[cfg(not(test))]
     pub(crate) fn try_lock(&self) -> Option<RwLockWriteGuard<'_, EclipseFS>> {
         let mut g = self.fs.try_write()?;
+        self.gen.fetch_add(1, Ordering::SeqCst);
         self.pending.flush(&mut g);
         Some(g)
+    }
+
+    /// [`EclipseFS::stat_shared`] of `ino` through `fs`, this lock held
+    /// shared: what [`Stats`] keeps, or read from the tree and kept.
+    fn stat_shared(&self, fs: &EclipseFS, ino: u64) -> Result<Option<eclipsefs::InodeStat>> {
+        // No exclusive holder until `fs` goes: `gen` cannot move meanwhile.
+        let gen = self.gen.load(Ordering::SeqCst);
+        if let Some(st) = self.stats.get(ino, gen) {
+            return Ok(Some(st));
+        }
+        let st = fs.stat_shared(ino).map_err(map_err)?;
+        if let Some(st) = &st {
+            self.stats.keep(gen, st);
+        }
+        Ok(st)
     }
 
     /// The filesystem shared with other readers, unless a writer is waiting.
@@ -524,8 +609,18 @@ impl EclipseMountFs {
     /// The attributes of `ino`, holding the filesystem shared when that
     /// can answer (see `EclipseFS::stat_shared`).
     fn stat(&self, ino: u64) -> Result<eclipsefs::InodeStat> {
+        // Kept attributes, with no lock: good if no exclusive holder came
+        // in before the kept writes were laid over them (one that did may
+        // have moved those writes into the tree meanwhile).
+        let gen = self.inner.gen.load(Ordering::SeqCst);
+        if let Some(mut st) = self.inner.stats.get(ino, gen) {
+            self.inner.pending.stat_over(&mut st);
+            if self.inner.gen.load(Ordering::SeqCst) == gen {
+                return Ok(st);
+            }
+        }
         if let Some(fs) = self.inner.shared() {
-            if let Some(mut st) = fs.stat_shared(ino).map_err(map_err)? {
+            if let Some(mut st) = self.inner.stat_shared(&fs, ino)? {
                 // With the lock still held: no flush meanwhile.
                 self.inner.pending.stat_over(&mut st);
                 return Ok(st);
@@ -774,7 +869,7 @@ impl INode for EclipseMountINode {
         // Shared first: a regular file whose read needs nothing the
         // exclusive path has (see `EclipseFS::read_shared`).
         if let Some(fs) = self.fs.inner.shared() {
-            if let Some(st) = fs.stat_shared(self.ino).map_err(map_err)? {
+            if let Some(st) = self.fs.inner.stat_shared(&fs, self.ino)? {
                 if st.kind == FileKind::Regular {
                     if let Some(n) = fs
                         .read_shared(self.ino, offset as u64, buf)
@@ -1238,6 +1333,48 @@ mod tests {
         fs.sync().unwrap();
         assert_eq!(fs.inner.lock().stat(gone).err(), Some(EfsError::NotFound));
         fs.inner.lock().check().unwrap();
+    }
+
+    /// The attributes kept between exclusive holders: a second look is
+    /// answered from them, and every change shows at once, whether it went
+    /// into the tree (chmod, truncate, link, unlink) or was kept outside it
+    /// (a short write).
+    #[test]
+    fn kept_attributes_never_hide_a_change() {
+        let disk = formatted(16 * 1024 * 1024);
+        let fs = EclipseMountFs::open(&MountBackend::Block(disk), false).unwrap();
+        let root = fs.root_inode();
+        let f = root.create("f", FileType::File, 0o600).unwrap();
+        let ino = f.downcast_ref::<EclipseMountINode>().unwrap().ino;
+        let first = f.metadata().unwrap();
+        let gen = fs.inner.gen.load(Ordering::SeqCst);
+        assert!(
+            fs.inner.stats.get(ino, gen).is_some(),
+            "kept by the first look"
+        );
+        assert_eq!(f.metadata().unwrap().mode, first.mode);
+
+        let mut m = f.metadata().unwrap();
+        m.mode = 0o640;
+        f.set_metadata(&m).unwrap();
+        assert_eq!(f.metadata().unwrap().mode & 0o777, 0o640);
+
+        f.write_at(0, b"hello").unwrap();
+        assert_eq!(f.metadata().unwrap().size, 5, "a kept write");
+        f.write_at(5, b" world").unwrap();
+        assert_eq!(f.metadata().unwrap().size, 11);
+
+        f.resize(3).unwrap();
+        assert_eq!(f.metadata().unwrap().size, 3);
+
+        root.link("g", &f).unwrap();
+        assert_eq!(f.metadata().unwrap().nlinks, 2);
+        root.unlink("g").unwrap();
+        assert_eq!(f.metadata().unwrap().nlinks, 1);
+
+        set_stat_cache(false);
+        assert_eq!(f.metadata().unwrap().size, 3, "EFSSTATS=0 reads the tree");
+        set_stat_cache(true);
     }
 
     #[test]

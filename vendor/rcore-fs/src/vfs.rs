@@ -402,8 +402,16 @@ fn lookup_with_budget(
         (start.find(".")?, String::from(path))
     };
 
+    // What the symlink check below already read of `result`, so the next
+    // step does not ask for it again: every component used to be asked
+    // twice, and on a filesystem whose `metadata` is a tree lookup that was
+    // half the cost of a path walk.
+    let mut known: Option<Metadata> = None;
     while !rest_path.is_empty() {
-        let here = result.metadata()?;
+        let here = match known.take() {
+            Some(m) => m,
+            None => result.metadata()?,
+        };
         if here.type_ != FileType::Dir {
             return Err(FsError::NotDir);
         }
@@ -412,7 +420,9 @@ fn lookup_with_budget(
             None => (core::mem::take(&mut rest_path), false),
             Some(pos) => {
                 let name = String::from(&rest_path[0..pos]);
-                rest_path = String::from(&rest_path[pos + 1..]);
+                // In place: a new string for the rest at every component
+                // was one more allocation per name walked.
+                rest_path.drain(..=pos);
                 (name, true)
             }
         };
@@ -435,7 +445,8 @@ fn lookup_with_budget(
         // last component only by one asked to follow it, and otherwise it is
         // what `lstat` and `readlink` want. A spent budget is `SymLoop`
         // rather than the link where the walk stopped.
-        if inode.metadata()?.type_ == FileType::SymLink && (on_the_way || follow_last) {
+        let found = inode.metadata()?;
+        if found.type_ == FileType::SymLink && (on_the_way || follow_last) {
             if budget == 0 {
                 return Err(FsError::SymLoop);
             }
@@ -456,6 +467,7 @@ fn lookup_with_budget(
             return lookup_with_budget(&*result, &new_path, budget - 1, follow_last, walked);
         } else {
             result = inode;
+            known = Some(found);
             if let Some(walked) = walked.as_deref_mut() {
                 walked.enter(name);
             }

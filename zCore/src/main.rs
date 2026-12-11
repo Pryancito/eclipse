@@ -431,6 +431,14 @@ fn primary_main(config: kernel_hal::KernelConfig) {
             linux_object::loader::set_lazy_exec(false);
             klog_info!("Eclipse: execve reads the whole program first (EXECLAZY=0)");
         }
+        // EclipseFS answers inode attributes it read under its shared lock
+        // until the next exclusive holder: on by default; `EFSSTATS=0`
+        // reads each one from the tree, as it used to.
+        #[cfg(feature = "linux")]
+        if kernel_hal::cmdline::is_off(&options.cmdline, "EFSSTATS") {
+            linux_object::fs::set_eclipsefs_stat_cache(false);
+            klog_info!("Eclipse: EclipseFS reads every attribute from its tree (EFSSTATS=0)");
+        }
         // The idle poll before a halt (see `executor::set_halt_poll_ns`): on by
         // default; `HALTPOLL=N` sets the longest window to N microseconds, 0
         // turns it off.
