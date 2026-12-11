@@ -239,7 +239,9 @@ impl FillNeed {
                     // can see yet.
                     let buf =
                         unsafe { core::slice::from_raw_parts_mut(vaddr as *mut u8, PAGE_SIZE) };
+                    let since = kernel_hal::timer::timer_now();
                     source.fill_page(page * PAGE_SIZE, buf);
+                    note_file_read(PAGE_SIZE, since);
                     Some(frame)
                 } else {
                     None
@@ -263,6 +265,34 @@ impl FillNeed {
 /// a read was thrown away because the source changed meanwhile.
 static FILLS_UNLOCKED: AtomicU64 = AtomicU64::new(0);
 static FILLS_STALE: AtomicU64 = AtomicU64::new(0);
+
+/// Reads of file pages a fault waited for: how many, bytes, nanoseconds
+/// waited in all and in the longest one. What `/proc/perf/kernel` shows as
+/// `file reads:`, to tell a program's first start held up by its disk from
+/// one held up by anything else.
+static FILE_READS: AtomicU64 = AtomicU64::new(0);
+static FILE_READ_BYTES: AtomicU64 = AtomicU64::new(0);
+static FILE_READ_NS: AtomicU64 = AtomicU64::new(0);
+static FILE_READ_MAX_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Count one read of `bytes` of a file that started at `since`.
+fn note_file_read(bytes: usize, since: core::time::Duration) {
+    let ns = (kernel_hal::timer::timer_now().saturating_sub(since)).as_nanos() as u64;
+    FILE_READS.fetch_add(1, Ordering::Relaxed);
+    FILE_READ_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
+    FILE_READ_NS.fetch_add(ns, Ordering::Relaxed);
+    FILE_READ_MAX_NS.fetch_max(ns, Ordering::Relaxed);
+}
+
+/// `(reads of file pages faults waited for, bytes, ns waited, longest ns)`.
+pub fn file_read_stats() -> (u64, u64, u64, u64) {
+    (
+        FILE_READS.load(Ordering::Relaxed),
+        FILE_READ_BYTES.load(Ordering::Relaxed),
+        FILE_READ_NS.load(Ordering::Relaxed),
+        FILE_READ_MAX_NS.load(Ordering::Relaxed),
+    )
+}
 
 /// `(pages read from their file outside the family lock, of those thrown
 /// away because the file changed meanwhile)`.
@@ -1705,7 +1735,9 @@ impl VMObjectTrait for VMObjectPaged {
         let span = missing[missing.len() - 1] + 1 - first;
         let mut buf = alloc::vec![0u8; span * PAGE_SIZE];
         FILLS_UNLOCKED.fetch_add(1, Ordering::Relaxed);
+        let since = kernel_hal::timer::timer_now();
         source.fill_range(first * PAGE_SIZE, &mut buf);
+        note_file_read(buf.len(), since);
         let mut inner = self.get_inner_mut();
         if self.fill_epoch.load(Ordering::Acquire) != epoch {
             FILLS_STALE.fetch_add(1, Ordering::Relaxed);

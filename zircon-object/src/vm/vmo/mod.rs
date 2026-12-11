@@ -15,7 +15,9 @@ use {
 
 mod paged;
 
-pub use paged::{cow_tree_stats, family_lock_held_here, mapping_list_stats, unlocked_fill_stats};
+pub use paged::{
+    cow_tree_stats, family_lock_held_here, file_read_stats, mapping_list_stats, unlocked_fill_stats,
+};
 mod physical;
 mod slice;
 

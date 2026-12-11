@@ -385,6 +385,28 @@ fn fmt_temp_c(mc: i32) -> String {
     )
 }
 
+/// The `file reads` line: page faults on file mappings that had to read the
+/// file (not the page cache), from [`zircon_object::vm::file_read_stats`]'s
+/// `(reads, bytes, waited_ns, longest_ns)`. All cumulative since boot, so a
+/// reading before and after opening one program gives what that open waited
+/// on its file.
+fn file_reads_line(stats: (u64, u64, u64, u64)) -> String {
+    let (n, bytes, ns, max_ns) = stats;
+    let avg_us = if n > 0 {
+        ns as f64 / 1000.0 / n as f64
+    } else {
+        0.0
+    };
+    alloc::format!(
+        "file reads:   {} reads, {} KiB, {:.1} ms waited (avg {:.1} us, longest {:.1} ms)",
+        n,
+        bytes / 1024,
+        ns as f64 / 1e6,
+        avg_us,
+        max_ns as f64 / 1e6,
+    )
+}
+
 /// The `fork phases` line, or `None` when no fork has been measured yet.
 ///
 /// Takes [`zircon_object::vm::fork_phase_stats`]'s tuple whole: `(mappings,
@@ -1188,6 +1210,11 @@ pub fn kernel_report() -> String {
             out,
             "file pages:   {} read outside the vmo lock, {} read again after a write",
             read, stale
+        );
+        let _ = writeln!(
+            out,
+            "{}",
+            file_reads_line(zircon_object::vm::file_read_stats())
         );
     }
     // Where a fork's time actually goes, per mapping cloned.
@@ -2424,6 +2451,16 @@ mod sampling_benches {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn file_reads_line_reports_totals_and_the_average_wait() {
+        let l = super::file_reads_line((4, 4 * 65536, 2_000_000, 1_500_000));
+        assert_eq!(
+            l,
+            "file reads:   4 reads, 256 KiB, 2.0 ms waited (avg 500.0 us, longest 1.5 ms)"
+        );
+        assert!(super::file_reads_line((0, 0, 0, 0)).contains("0 reads"));
+    }
+
     use super::*;
 
     /// Two figures are the same to within a rounding error of the last decimal
