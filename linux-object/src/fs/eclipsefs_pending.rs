@@ -1,0 +1,324 @@
+//! Writes to EclipseFS files kept per file, outside the filesystem's lock.
+//!
+//! `EclipseFS` is one `&mut self` value: every write took the mount's lock
+//! exclusively, so writers to different files queued on one another, and
+//! readers queued behind them (a reader gives way to a waiting writer, see
+//! `FsLock`). A `write(2)` to a regular file now only checks, with the lock
+//! held shared, that the write would be allowed, and keeps the bytes here,
+//! by file and page. They reach the filesystem in one batch the next time
+//! anybody takes the lock exclusively: the periodic commit, `sync`, `fsync`,
+//! a truncate, an ioctl, a create or a rename. Whatever the exclusive holder
+//! then does, it sees every byte written before; and as nothing else changes
+//! the filesystem, the batch is exactly the writes, in order.
+//!
+//! Readers holding the lock shared read the filesystem and then these
+//! pages over it, and see the size the writes left (see
+//! [`Pending::read_over`] and [`Pending::stat_over`]): nothing is flushed
+//! while they hold it, so the two agree.
+//!
+//! Lock order: the filesystem's lock, then a shard here. A writer takes
+//! both, shared and in that order; a flush holds the filesystem's
+//! exclusively and so meets no writer.
+//!
+//! Space: a kept write is not charged when it is kept. Writes are kept only
+//! while what is kept stays under half of the room the filesystem has for
+//! file data as the write is kept, so the flush finds room; past that, and with quotas on, a
+//! write goes the exclusive way at once and gets its `ENOSPC` itself. A
+//! flush that fails anyway keeps the error for the file's next `fsync`, as
+//! Linux reports a failed writeback (`filemap_check_errors`).
+
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use eclipsefs::{EclipseFS, Error as EfsError, InodeStat};
+use lock::Mutex;
+
+/// Bytes per kept page.
+pub(crate) const PAGE: usize = 4096;
+
+/// Most bytes kept, all files together, before the writer that passes it
+/// flushes them: the flush holds the filesystem's lock for about 0.3 ms a
+/// MiB, so this bounds the wait it makes readers do (and the memory). The
+/// buffer cache below writes to the disk itself past four times this, and
+/// that would be with the lock held.
+pub(crate) const PENDING_LIMIT: usize = 4 * 1024 * 1024;
+
+/// Writes this long or longer are not kept: they gain nothing from a
+/// batch, and kept they would only make the flush, and the wait of whoever
+/// holds the lock for it, longer.
+pub(crate) const KEEP_MAX: usize = 256 * 1024;
+
+/// Longest run one call of `EclipseFS::write` is given in a flush.
+const RUN_MAX: usize = 1024 * 1024;
+
+/// One page of a file: the bytes written into it, and which ones those are
+/// (bit `i` of `valid[i / 64]`). The others are not written and read from
+/// the filesystem, so a partial write never reads the page first.
+struct Page {
+    data: Box<[u8; PAGE]>,
+    valid: [u64; PAGE / 64],
+}
+
+impl Page {
+    /// Zeroed, or `None` when the kernel heap has no page: the caller
+    /// writes the exclusive way then (an allocation failure with the
+    /// filesystem's spinlock held wedges the machine).
+    fn new() -> Option<Self> {
+        use core::alloc::Layout;
+        let layout = Layout::new::<[u8; PAGE]>();
+        // SAFETY: a non-zero-sized layout; the pointer, when not null, is a
+        // zeroed allocation of exactly that layout, which `Box` frees with
+        // the same layout.
+        let data = unsafe {
+            let p = alloc::alloc::alloc_zeroed(layout) as *mut [u8; PAGE];
+            if p.is_null() {
+                return None;
+            }
+            Box::from_raw(p)
+        };
+        Some(Self {
+            data,
+            valid: [0; PAGE / 64],
+        })
+    }
+
+    fn set(&mut self, from: usize, src: &[u8]) {
+        self.data[from..from + src.len()].copy_from_slice(src);
+        for i in from..from + src.len() {
+            self.valid[i / 64] |= 1 << (i % 64);
+        }
+    }
+
+    fn is_set(&self, i: usize) -> bool {
+        self.valid[i / 64] & (1 << (i % 64)) != 0
+    }
+
+    /// Every byte written: the common case, copied whole.
+    fn full(&self) -> bool {
+        self.valid.iter().all(|&w| w == u64::MAX)
+    }
+}
+
+/// What is kept of one file.
+#[derive(Default)]
+struct Kept {
+    pages: BTreeMap<u64, Page>,
+    /// The size the writes left: the file's size when the first one was
+    /// kept, grown by every write that ends past it.
+    size: u64,
+    /// When the last one was kept.
+    mtime: (u64, u32),
+}
+
+/// The writes kept for one mount; see the module documentation.
+pub(crate) struct Pending {
+    /// By inode, over a few locks so that writers of different files do not
+    /// queue on one.
+    shards: [Mutex<BTreeMap<u64, Kept>>; 16],
+    /// Bytes kept (whole pages), all files together.
+    bytes: AtomicUsize,
+    /// What a flush could not write, by inode, for its next `fsync`.
+    errors: Mutex<BTreeMap<u64, EfsError>>,
+}
+
+impl Pending {
+    pub(crate) fn new() -> Self {
+        Self {
+            shards: Default::default(),
+            bytes: AtomicUsize::new(0),
+            errors: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn shard(&self, ino: u64) -> &Mutex<BTreeMap<u64, Kept>> {
+        &self.shards[(ino ^ (ino >> 4)) as usize % self.shards.len()]
+    }
+
+    /// Bytes kept, all files together.
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    /// Keep `data` for `offset` of file `ino`, whose size is `size` and
+    /// whose write the filesystem would allow, and which has `room` bytes
+    /// for file data (all as the caller, holding the filesystem shared, just
+    /// read them). `false` when it is not kept (no room, or no memory): the
+    /// caller writes it the exclusive way, which flushes whatever part of
+    /// it was kept first.
+    pub(crate) fn keep(
+        &self,
+        ino: u64,
+        size: u64,
+        offset: u64,
+        data: &[u8],
+        now: (u64, u32),
+        room: u64,
+    ) -> bool {
+        // Half: a rewrite of data that is there takes new blocks before
+        // the old ones are freed at the commit, and tree nodes come out of
+        // what is left.
+        if (self.bytes() + data.len()) as u64 > room / 2 {
+            return false;
+        }
+        let mut shard = self.shard(ino).lock();
+        let kept = shard.entry(ino).or_insert_with(|| Kept {
+            size,
+            ..Kept::default()
+        });
+        let mut at = offset;
+        let mut rest = data;
+        while !rest.is_empty() {
+            let index = at / PAGE as u64;
+            let from = (at % PAGE as u64) as usize;
+            let n = rest.len().min(PAGE - from);
+            let page = match kept.pages.entry(index) {
+                alloc::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                alloc::collections::btree_map::Entry::Vacant(e) => match Page::new() {
+                    Some(page) => {
+                        self.bytes.fetch_add(PAGE, Ordering::Relaxed);
+                        e.insert(page)
+                    }
+                    None => return false,
+                },
+            };
+            page.set(from, &rest[..n]);
+            at += n as u64;
+            rest = &rest[n..];
+            // What is kept so far is a write of its own: the size follows it.
+            kept.size = kept.size.max(at);
+        }
+        kept.mtime = now;
+        true
+    }
+
+    /// `st`, the filesystem's attributes of a file, with what is kept of it
+    /// over them: its size and modification time.
+    pub(crate) fn stat_over(&self, st: &mut InodeStat) {
+        if self.bytes() == 0 {
+            return;
+        }
+        if let Some(kept) = self.shard(st.ino).lock().get(&st.ino) {
+            st.size = st.size.max(kept.size);
+            // What the kept bytes will take, as Linux counts the blocks a
+            // delayed allocation has reserved: whole pages, or the bytes of
+            // a file that small (it is stored in its inode).
+            let kept_bytes = (kept.pages.len() * PAGE) as u64;
+            st.nbytes = st.nbytes.max(kept_bytes.min(kept.size));
+            st.mtime = st.mtime.max(kept.mtime);
+            st.ctime = st.ctime.max(kept.mtime);
+        }
+    }
+
+    /// `buf`, read at `offset` of file `ino` from the filesystem, which
+    /// gave `n` bytes (its size stops it), with what is kept of the file
+    /// over it. The length of the read, which the kept size may make
+    /// longer.
+    pub(crate) fn read_over(&self, ino: u64, offset: u64, buf: &mut [u8], n: usize) -> usize {
+        if self.bytes() == 0 {
+            return n;
+        }
+        let shard = self.shard(ino).lock();
+        let Some(kept) = shard.get(&ino) else {
+            return n;
+        };
+        let end = (offset + buf.len() as u64).min(kept.size.max(offset + n as u64));
+        let len = end.saturating_sub(offset) as usize;
+        // Past what the filesystem had, up to the kept size: a hole, unless
+        // a kept page says otherwise.
+        if len > n {
+            buf[n..len].fill(0);
+        }
+        let first = offset / PAGE as u64;
+        let last = end.div_ceil(PAGE as u64);
+        for (&index, page) in kept.pages.range(first..last) {
+            let base = index * PAGE as u64;
+            let s = base.max(offset);
+            let t = (base + PAGE as u64).min(end);
+            if s >= t {
+                continue;
+            }
+            if page.full() {
+                let (i, j) = ((s - base) as usize, (t - base) as usize);
+                buf[(s - offset) as usize..(t - offset) as usize].copy_from_slice(&page.data[i..j]);
+                continue;
+            }
+            for at in s..t {
+                let i = (at - base) as usize;
+                if page.is_set(i) {
+                    buf[(at - offset) as usize] = page.data[i];
+                }
+            }
+        }
+        len
+    }
+
+    /// Write everything kept into `fs`, which the caller holds exclusively.
+    /// A write that fails is kept as the file's error for its `fsync` (a
+    /// file freed meanwhile, with its last name and its last close, has
+    /// nobody to tell and is left out).
+    pub(crate) fn flush(&self, fs: &mut EclipseFS) {
+        if self.bytes() == 0 {
+            return;
+        }
+        for shard in &self.shards {
+            let files = core::mem::take(&mut *shard.lock());
+            for (ino, kept) in files {
+                self.bytes
+                    .fetch_sub(kept.pages.len() * PAGE, Ordering::Relaxed);
+                if let Err(e) = write_out(fs, ino, &kept) {
+                    if e != EfsError::NotFound {
+                        warn!("eclipsefs: writing kept data of {} failed: {:?}", ino, e);
+                        self.errors.lock().entry(ino).or_insert(e);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The error a flush met writing file `ino`, once.
+    pub(crate) fn take_error(&self, ino: u64) -> Option<EfsError> {
+        self.errors.lock().remove(&ino)
+    }
+}
+
+/// The bytes kept of file `ino` into `fs`, in runs of written bytes.
+fn write_out(fs: &mut EclipseFS, ino: u64, kept: &Kept) -> eclipsefs::Result<()> {
+    let mut run: Vec<u8> = Vec::new();
+    let mut run_at = 0u64;
+    let flush = |fs: &mut EclipseFS, run: &mut Vec<u8>, at: u64| -> eclipsefs::Result<()> {
+        if !run.is_empty() {
+            let mut done = 0;
+            while done < run.len() {
+                done += fs.write(ino, at + done as u64, &run[done..])?;
+            }
+            run.clear();
+        }
+        Ok(())
+    };
+    for (&index, page) in &kept.pages {
+        let base = index * PAGE as u64;
+        if page.full() {
+            if run.is_empty() || run_at + run.len() as u64 != base || run.len() >= RUN_MAX {
+                flush(fs, &mut run, run_at)?;
+                run_at = base;
+            }
+            run.extend_from_slice(&page.data[..]);
+            continue;
+        }
+        for i in 0..PAGE {
+            if !page.is_set(i) {
+                continue;
+            }
+            let at = base + i as u64;
+            if run.is_empty() || run_at + run.len() as u64 != at || run.len() >= RUN_MAX {
+                flush(fs, &mut run, run_at)?;
+                run_at = at;
+            }
+            run.push(page.data[i]);
+        }
+    }
+    // The size needs nothing of its own: it is the file's, which the
+    // filesystem has, or the end of a kept byte, which these writes set.
+    flush(fs, &mut run, run_at)
+}

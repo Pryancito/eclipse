@@ -75,6 +75,41 @@ impl CowFs {
         self.st.adopt_shared();
     }
 
+    /// The size of regular file `h` if a write of `len` bytes at `offset`
+    /// would pass every check [`write`](Self::write) makes before it
+    /// changes anything; `None` when it might not (a file that is not
+    /// regular, immutable or append-only, a read-only mount or subvolume,
+    /// an end past the largest file, a subvolume not loaded, quotas on). For a
+    /// caller that keeps the bytes and writes them later: the write is
+    /// then refused or done the way the exclusive call would, and `None`
+    /// sends it there now. Space is the caller's to keep in reserve.
+    pub fn write_check_shared(&self, h: u64, offset: u64, len: u64) -> Result<Option<u64>> {
+        let (sv, ino) = split(h);
+        // A quota is charged at the write: a write kept for later could not
+        // be refused there.
+        if self.read_only || self.quota_on() {
+            return Ok(None);
+        }
+        let Some((root, item)) = self.root_shared(sv) else {
+            return Ok(None);
+        };
+        if item.flags & ROOT_FLAG_RDONLY != 0 || crate::file_end(offset, len).is_err() {
+            return Ok(None);
+        }
+        let i = self.inode_shared(root, item, ino)?;
+        if i.kind() != FileKind::Regular || super::frozen(&i) {
+            return Ok(None);
+        }
+        Ok(Some(i.size))
+    }
+
+    /// Bytes file data may take now, the metadata reserve left out: what a
+    /// caller keeping writes for later (see
+    /// [`write_check_shared`](Self::write_check_shared)) keeps them under.
+    pub fn data_room_bytes(&self) -> u64 {
+        self.sp.data_room() * BS
+    }
+
     /// Whether names in directory `d` are stored encrypted, which only
     /// the exclusive path can read or find.
     fn names_encrypted(&self, d: &InodeItem) -> bool {

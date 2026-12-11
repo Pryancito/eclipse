@@ -712,6 +712,26 @@ impl EclipseFS {
         }
     }
 
+    /// The size of regular file `ino` when a write of `len` bytes at
+    /// `offset` would pass the checks [`write`](Self::write) makes up front,
+    /// through `&self`; `Ok(None)` when it might not, or on v0.3. See
+    /// `CowFs::write_check_shared`.
+    pub fn write_check_shared(&self, ino: u64, offset: u64, len: u64) -> Result<Option<u64>> {
+        match &self.driver {
+            Driver::V3(_) => Ok(None),
+            Driver::V4(fs) => fs.write_check_shared(ino, offset, len),
+        }
+    }
+
+    /// Bytes file data may take now, the metadata reserve left out (0 on
+    /// v0.3, where no write is kept: see `write_check_shared`).
+    pub fn data_room_bytes(&self) -> u64 {
+        match &self.driver {
+            Driver::V3(_) => 0,
+            Driver::V4(fs) => fs.data_room_bytes(),
+        }
+    }
+
     /// [`lookup`](Self::lookup) through `&self`; `Ok(None)` sends the
     /// caller to the exclusive call (v0.3, an encrypted directory, a
     /// subvolume not loaded yet).
