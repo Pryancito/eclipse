@@ -413,21 +413,40 @@ fn a_write_is_only_cleared_for_keeping_where_it_would_pass() {
     let f = fs.create(root, "f", FileKind::Regular, 0o644, 0).unwrap();
     write_all(&mut fs, f, 0, &pattern(5000, 1));
     assert_eq!(fs.write_check_shared(f, 100, 10), Ok(Some(5000)));
-    assert_eq!(fs.write_check_shared(f, u64::MAX - 5, 10), Ok(None), "past the largest file");
+    assert_eq!(
+        fs.write_check_shared(f, u64::MAX - 5, 10),
+        Ok(None),
+        "past the largest file"
+    );
     assert_eq!(fs.write_check_shared(root, 0, 10), Ok(None), "a directory");
     let l = fs.symlink(root, "l", b"f").unwrap();
     assert_eq!(fs.write_check_shared(l, 0, 10), Ok(None), "a symlink");
-    assert!(matches!(fs.write_check_shared(999_999, 0, 1), Err(Error::NotFound)));
+    assert!(matches!(
+        fs.write_check_shared(999_999, 0, 1),
+        Err(Error::NotFound)
+    ));
     for flag in [FL_APPEND, FL_IMMUTABLE] {
         fs.set_flags(f, flag).unwrap();
-        assert_eq!(fs.write_check_shared(f, 5000, 10), Ok(None), "flag {flag:#x}");
+        assert_eq!(
+            fs.write_check_shared(f, 5000, 10),
+            Ok(None),
+            "flag {flag:#x}"
+        );
         fs.set_flags(f, 0).unwrap();
     }
     let snap = fs.snapshot(root, root, "ro", true).unwrap();
     let sf = fs.lookup(snap, "f").unwrap();
-    assert_eq!(fs.write_check_shared(sf, 0, 1), Ok(None), "a read-only snapshot");
+    assert_eq!(
+        fs.write_check_shared(sf, 0, 1),
+        Ok(None),
+        "a read-only snapshot"
+    );
     assert!(fs.write(sf, 0, b"x").is_err());
     fs.quota_enable().unwrap();
-    assert_eq!(fs.write_check_shared(f, 0, 1), Ok(None), "quotas are charged at the write");
+    assert_eq!(
+        fs.write_check_shared(f, 0, 1),
+        Ok(None),
+        "quotas are charged at the write"
+    );
     assert!(fs.data_room_bytes() > 16 * MIB as u64);
 }
