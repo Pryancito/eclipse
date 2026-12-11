@@ -160,18 +160,24 @@ pub fn survey<PT: GenericPageTable + ?Sized>(
     if !take.present_in(expect) {
         return Err(BandRefusal::NothingToTakeAway);
     }
-    for off in (0..size).step_by(PAGE_SIZE) {
-        match pt.query(base + off) {
+    let mut uniform = true;
+    pt.query_each(base, size / PAGE_SIZE, &mut |answer| {
+        uniform = match answer {
             // A page whose frame is physical 0 is refused, and not because it
             // could not be guarded: clearing the flags of such an entry leaves
             // it all-zero, which `is_unused()` reads as "no mapping here" --
             // and `update` refuses to touch an unused entry, so the band could
             // never be put back. No `.bss` page is ever backed by frame 0, so
             // this only ever fires on something already wrong.
-            Ok((paddr, flags, PageSize::Size4K))
-                if flags == expect && paddr & !(PAGE_SIZE - 1) != 0 => {}
-            _ => return Err(BandRefusal::NotUniform),
-        }
+            Ok((paddr, flags, PageSize::Size4K)) => {
+                flags == expect && paddr & !(PAGE_SIZE - 1) != 0
+            }
+            _ => false,
+        };
+        uniform
+    });
+    if !uniform {
+        return Err(BandRefusal::NotUniform);
     }
     Ok(expect)
 }
@@ -180,23 +186,17 @@ pub fn survey<PT: GenericPageTable + ?Sized>(
 ///
 /// `update_no_shootdown` because a synchronous shootdown per page would be
 /// O(pages x ack-wait) on a path that runs on every executor creation; the
-/// caller issues one remote flush for the whole band. The *local* TLB is still
-/// invalidated per page.
+/// caller issues one remote flush for the whole band. The *local* TLB is
+/// invalidated by the table: per page, or once for the band when it walks
+/// each leaf table once (`update_flags_each`).
 pub fn set_band_flags<PT: GenericPageTable + ?Sized>(
     pt: &mut PT,
     base: usize,
     size: usize,
     flags: MMUFlags,
 ) -> Result<(), ()> {
-    for off in (0..size).step_by(PAGE_SIZE) {
-        if pt
-            .update_no_shootdown(base + off, None, Some(flags))
-            .is_err()
-        {
-            return Err(());
-        }
-    }
-    Ok(())
+    pt.update_flags_each(base, size / PAGE_SIZE, flags)
+        .map_err(|_| ())
 }
 
 /// Read the band back and say whether the permission really went away.
@@ -218,16 +218,15 @@ pub fn took_effect<PT: GenericPageTable + ?Sized>(
     size: usize,
     take: Take,
 ) -> bool {
-    for off in (0..size).step_by(PAGE_SIZE) {
-        let gone = match pt.query(base + off) {
+    let mut all_gone = true;
+    pt.query_each(base, size / PAGE_SIZE, &mut |answer| {
+        all_gone = match answer {
             Ok((_, flags, _)) => !take.present_in(flags),
             Err(_) => take == Take::Everything,
         };
-        if !gone {
-            return false;
-        }
-    }
-    true
+        all_gone
+    });
+    all_gone
 }
 
 #[cfg(test)]
