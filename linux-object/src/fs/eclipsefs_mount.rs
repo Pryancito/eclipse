@@ -39,6 +39,7 @@ use zcore_drivers::scheme::BlockScheme;
 use super::block_mount::{backend_size, device_from_backend, MountBackend};
 use super::btrfs_mount::DevAdapter;
 use super::eclipsefs_cache::BufferCache;
+use super::eclipsefs_pending::{Pending, KEEP_MAX, PENDING_LIMIT};
 use kernel_hal::user_path::{bytes_to_path, path_to_bytes as on_disk};
 
 fn map_err(e: EfsError) -> FsError {
@@ -86,25 +87,32 @@ fn wall_clock() -> (u64, u32) {
 /// a steady stream of them would keep a writer spinning for ever. A writer
 /// that wants in says so first, and while one does, `shared` answers `None`
 /// and the reader queues for the exclusive lock behind it instead.
+///
+/// Writes to regular files are kept outside it, in [`Pending`], and every
+/// exclusive holder gets the filesystem with them written in: `lock` and
+/// `try_lock` flush them first.
 pub(crate) struct FsLock {
     fs: RwLock<EclipseFS>,
     writers: AtomicUsize,
+    pub(crate) pending: Pending,
 }
 
 impl FsLock {
     fn new(fs: EclipseFS) -> Self {
         Self {
+            pending: Pending::new(),
             fs: RwLock::new(fs),
             writers: AtomicUsize::new(0),
         }
     }
 
-    /// The filesystem, exclusively.
+    /// The filesystem, exclusively, with every kept write in it.
     #[track_caller]
     pub(crate) fn lock(&self) -> RwLockWriteGuard<'_, EclipseFS> {
         self.writers.fetch_add(1, Ordering::SeqCst);
-        let g = super::yielding::write(&self.fs);
+        let mut g = super::yielding::write(&self.fs);
         self.writers.fetch_sub(1, Ordering::SeqCst);
+        self.pending.flush(&mut g);
         g
     }
 
@@ -115,7 +123,9 @@ impl FsLock {
     /// the lock then would keep the CPU from the driver for ever.
     #[cfg(not(test))]
     pub(crate) fn try_lock(&self) -> Option<RwLockWriteGuard<'_, EclipseFS>> {
-        self.fs.try_write()
+        let mut g = self.fs.try_write()?;
+        self.pending.flush(&mut g);
+        Some(g)
     }
 
     /// The filesystem shared with other readers, unless a writer is waiting.
@@ -125,6 +135,24 @@ impl FsLock {
             return None;
         }
         Some(super::yielding::read(&self.fs))
+    }
+
+    /// The filesystem shared, even with a writer waiting: for a write to be
+    /// kept (see [`Pending`]), which holds it for a moment. Sent to the
+    /// exclusive way instead, it would wait behind that writer, flush what
+    /// every other writer kept and write itself in, so that while one
+    /// writer flushed, all the others queued up behind it doing the same.
+    #[track_caller]
+    fn shared_to_keep(&self) -> RwLockReadGuard<'_, EclipseFS> {
+        super::yielding::read(&self.fs)
+    }
+}
+
+impl Drop for FsLock {
+    /// Kept writes go in before the filesystem goes (its own drop commits).
+    fn drop(&mut self) {
+        let fs = self.fs.get_mut();
+        self.pending.flush(fs);
     }
 }
 
@@ -497,11 +525,48 @@ impl EclipseMountFs {
     /// can answer (see `EclipseFS::stat_shared`).
     fn stat(&self, ino: u64) -> Result<eclipsefs::InodeStat> {
         if let Some(fs) = self.inner.shared() {
-            if let Some(st) = fs.stat_shared(ino).map_err(map_err)? {
+            if let Some(mut st) = fs.stat_shared(ino).map_err(map_err)? {
+                // With the lock still held: no flush meanwhile.
+                self.inner.pending.stat_over(&mut st);
                 return Ok(st);
             }
         }
         self.inner.lock().stat(ino).map_err(map_err)
+    }
+
+    /// Keep a write to regular file `ino` outside the lock (see
+    /// [`Pending`]); `None` when it has to go the exclusive way: it would
+    /// not be allowed as it stands, it is long, or there is no room to keep
+    /// it.
+    fn write_kept(&self, ino: u64, offset: u64, data: &[u8]) -> Result<Option<usize>> {
+        if data.len() >= KEEP_MAX {
+            return Ok(None);
+        }
+        let fs = self.inner.shared_to_keep();
+        let Some(size) = fs
+            .write_check_shared(ino, offset, data.len() as u64)
+            .map_err(map_err)?
+        else {
+            return Ok(None);
+        };
+        // With the lock held shared: a truncate cannot come between the
+        // size read and the write kept on top of it.
+        let room = fs.data_room_bytes();
+        if !self
+            .inner
+            .pending
+            .keep(ino, size, offset, data, wall_clock(), room)
+        {
+            return Ok(None);
+        }
+        drop(fs);
+        if self.inner.pending.bytes() > PENDING_LIMIT {
+            // This writer pays for the batch: it goes in now, and out to
+            // the disk without the lock.
+            drop(self.inner.lock());
+            self.write_back(WRITE_BACK_ABOVE);
+        }
+        Ok(Some(data.len()))
     }
 
     /// `name` in directory `dir` (`..` is its parent), shared first as
@@ -715,7 +780,13 @@ impl INode for EclipseMountINode {
                         .read_shared(self.ino, offset as u64, buf)
                         .map_err(map_err)?
                     {
-                        return Ok(n);
+                        // The kept writes over it, the lock still held.
+                        return Ok(self.fs.inner.pending.read_over(
+                            self.ino,
+                            offset as u64,
+                            buf,
+                            n,
+                        ));
                     }
                 }
             }
@@ -738,6 +809,11 @@ impl INode for EclipseMountINode {
     }
 
     fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize> {
+        if !buf.is_empty() {
+            if let Some(n) = self.fs.write_kept(self.ino, offset as u64, buf)? {
+                return Ok(n);
+            }
+        }
         let mut fs = self.fs.inner.lock();
         let r = match fs.stat(self.ino).map_err(map_err)?.kind {
             FileKind::Dir => Err(FsError::IsDir),
@@ -890,7 +966,13 @@ impl INode for EclipseMountINode {
     fn sync_all(&self) -> Result<()> {
         // What is buffered goes out first, without the lock (see `sync`).
         self.fs.write_back(0);
-        self.fs.inner.lock().fsync(self.ino).map_err(map_err)
+        let mut fs = self.fs.inner.lock();
+        // What a flush of kept writes could not write, as Linux reports a
+        // failed writeback at the next `fsync`.
+        if let Some(e) = self.fs.inner.pending.take_error(self.ino) {
+            return Err(map_err(e));
+        }
+        fs.fsync(self.ino).map_err(map_err)
     }
 
     fn sync_data(&self) -> Result<()> {
@@ -1228,6 +1310,8 @@ mod tests {
         let data: Vec<u8> = (0..70_000).map(|i| (i * 7 % 253) as u8).collect();
         assert_eq!(f.write_at(0, &data).unwrap(), data.len());
         let ino = f.downcast_ref::<EclipseMountINode>().unwrap().ino;
+        // The write was kept outside the lock; an exclusive holder writes it.
+        drop(fs.inner.lock());
         {
             // Two readers at once.
             let a = fs.inner.shared().unwrap();
@@ -1925,5 +2009,189 @@ mod tests {
         let mut back = vec![0u8; 64 * 1024];
         assert_eq!(f.read_at(159 * 64 * 1024, &mut back).unwrap(), back.len());
         assert!(back.iter().enumerate().all(|(i, &b)| b == (i % 249) as u8));
+    }
+
+    /// Writes kept outside the lock: what reads and `stat` see before any
+    /// exclusive holder writes them in, after, and after a remount, against
+    /// a plain model of each file. Several files, two handles on one,
+    /// partial pages over written data, holes, truncates (which take the
+    /// lock and so write everything in first) and syncs in between.
+    #[test]
+    fn kept_writes_read_back_the_same_before_and_after_they_go_in() {
+        struct Lcg(u64);
+        impl Lcg {
+            fn below(&mut self, n: u64) -> u64 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (self.0 >> 33) % n
+            }
+        }
+        let disk = formatted(64 * 1024 * 1024);
+        let mut models: Vec<Vec<u8>> = vec![Vec::new(); 4];
+        let mut rng = Lcg(11);
+        for life in 0..3 {
+            let fs = EclipseMountFs::open(&MountBackend::Block(disk.clone()), false).unwrap();
+            let root = fs.root_inode();
+            let files: Vec<Arc<dyn INode>> = (0..4)
+                .map(|i| {
+                    let name = alloc::format!("f{}", i);
+                    root.find(&name)
+                        .or_else(|_| root.create(&name, FileType::File, 0o644))
+                        .unwrap()
+                })
+                .collect();
+            let again = root.find("f0").unwrap();
+            for step in 0..400 {
+                let i = rng.below(4) as usize;
+                let file = if i == 0 && rng.below(2) == 0 {
+                    &again
+                } else {
+                    &files[i]
+                };
+                let model = &mut models[i];
+                let check = |file: &Arc<dyn INode>, model: &Vec<u8>, what: &str| {
+                    assert_eq!(
+                        file.metadata().unwrap().size,
+                        model.len(),
+                        "{} {} size",
+                        what,
+                        step
+                    );
+                    let mut back = vec![0xEEu8; model.len() + 100];
+                    let n = file.read_at(0, &mut back).unwrap();
+                    assert_eq!(n, model.len(), "{} {} read length", what, step);
+                    assert!(
+                        back[..n] == model[..],
+                        "{} {}: life {} file {}",
+                        what,
+                        step,
+                        life,
+                        i
+                    );
+                };
+                match rng.below(10) {
+                    0 => {
+                        let to = rng.below(model.len() as u64 + 9000) as usize;
+                        file.resize(to).unwrap();
+                        model.resize(to, 0);
+                    }
+                    1 => {
+                        let off = rng.below(model.len() as u64 + 1) as usize;
+                        let len = 1 + rng.below(9000) as usize;
+                        let mut back = vec![0u8; len];
+                        let n = file.read_at(off, &mut back).unwrap();
+                        let want = &model[off.min(model.len())..(off + len).min(model.len())];
+                        assert_eq!(&back[..n], want, "partial read {} at {}+{}", step, off, len);
+                    }
+                    2 if rng.below(4) == 0 => fs.sync().unwrap(),
+                    _ => {
+                        let off = rng.below(model.len() as u64 + 20_000) as usize;
+                        let most = if rng.below(8) == 0 { 300_000 } else { 5000 };
+                        let len = 1 + rng.below(most) as usize;
+                        let data: Vec<u8> = (0..len).map(|_| rng.below(256) as u8).collect();
+                        assert_eq!(file.write_at(off, &data).unwrap(), len);
+                        if model.len() < off + len {
+                            model.resize(off + len, 0);
+                        }
+                        model[off..off + len].copy_from_slice(&data);
+                    }
+                }
+                if step % 37 == 0 {
+                    check(file, model, "kept");
+                    drop(fs.inner.lock());
+                    check(file, model, "written in");
+                }
+            }
+            for (i, file) in files.iter().enumerate() {
+                let mut back = vec![0u8; models[i].len() + 1];
+                assert_eq!(
+                    file.read_at(0, &mut back).unwrap(),
+                    models[i].len(),
+                    "end of life {}",
+                    life
+                );
+                assert!(back[..models[i].len()] == models[i][..]);
+            }
+            fs.sync().unwrap();
+        }
+        let fs = EclipseMountFs::open(&MountBackend::Block(disk), false).unwrap();
+        fs.inner.lock().check().unwrap();
+    }
+
+    /// A write to a regular file does not take the lock exclusively: it
+    /// goes through while a reader holds it shared (with the exclusive way
+    /// it would wait for that reader for ever, in this one thread).
+    #[test]
+    fn a_write_goes_through_while_the_lock_is_held_shared() {
+        let disk = formatted(16 * 1024 * 1024);
+        let fs = EclipseMountFs::open(&MountBackend::Block(disk), false).unwrap();
+        let f = fs.root_inode().create("f", FileType::File, 0o644).unwrap();
+        let held = fs.inner.shared().unwrap();
+        for i in 0..64 {
+            assert_eq!(f.write_at(i * 4096 + 7, &[i as u8; 4096]).unwrap(), 4096);
+        }
+        assert_eq!(f.metadata().unwrap().size, 63 * 4096 + 7 + 4096);
+        let mut back = [0u8; 4096];
+        assert_eq!(f.read_at(5 * 4096 + 7, &mut back).unwrap(), 4096);
+        assert_eq!(back, [5u8; 4096]);
+        drop(held);
+        assert!(fs.inner.pending.bytes() > 0, "the writes were kept");
+        drop(fs.inner.lock());
+        assert_eq!(
+            fs.inner.pending.bytes(),
+            0,
+            "an exclusive holder writes them in"
+        );
+        let ino = f.downcast_ref::<EclipseMountINode>().unwrap().ino;
+        assert_eq!(
+            fs.inner.lock().stat(ino).unwrap().size,
+            63 * 4096 + 7 + 4096
+        );
+    }
+
+    /// A disk that fills up: what is kept never outgrows the room there is,
+    /// so the write that does not fit is refused itself (`ENOSPC` from the
+    /// write, not lost later), and everything before it is on the disk.
+    #[test]
+    fn a_full_disk_refuses_the_write_not_a_later_flush() {
+        let disk = formatted(16 * 1024 * 1024);
+        let fs = EclipseMountFs::open(&MountBackend::Block(disk.clone()), false).unwrap();
+        let f = fs
+            .root_inode()
+            .create("fill", FileType::File, 0o644)
+            .unwrap();
+        let chunk = vec![0x5Au8; 64 * 1024];
+        let mut written = 0usize;
+        let refused = loop {
+            match f.write_at(written, &chunk) {
+                Ok(n) => written += n,
+                Err(e) => break e,
+            }
+            assert!(written < 64 * 1024 * 1024, "never full");
+        };
+        assert_eq!(refused, FsError::NoDeviceSpace);
+        // The refused write may have written a part before it ran out, as
+        // it always could; what came before it is all there.
+        let size = f.metadata().unwrap().size;
+        assert!(
+            size >= written && size < written + chunk.len(),
+            "size {} written {}",
+            size,
+            written
+        );
+        f.sync_all().unwrap();
+        drop(f);
+        drop(fs);
+        let fs = EclipseMountFs::open(&MountBackend::Block(disk), false).unwrap();
+        let f = fs.root_inode().find("fill").unwrap();
+        assert_eq!(f.metadata().unwrap().size, size);
+        let mut back = vec![0u8; chunk.len()];
+        assert_eq!(
+            f.read_at(written - chunk.len(), &mut back).unwrap(),
+            chunk.len()
+        );
+        assert!(back == chunk);
     }
 }
