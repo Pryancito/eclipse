@@ -725,7 +725,7 @@ impl BlockDevice for BufferCache {
             {
                 // Kept blocks are never also written ones (see `State`).
                 debug_assert!(st.dirty.range(first..first + n).next().is_none());
-                for (i, out) in buf.chunks_exact_mut(BLOCK).enumerate() {
+                for (i, out) in buf.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
                     st.hit(first + i as u64, 0, out);
                 }
                 return Ok(true);
