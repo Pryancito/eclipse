@@ -702,6 +702,48 @@ impl EclipseFS {
         }
     }
 
+    /// Move what the shared calls read into the cache they read without a
+    /// lock. For a holder of the exclusive lock now and then (the periodic
+    /// commit): until then, readers on several CPUs share a lock and slow
+    /// one another down.
+    pub fn adopt_shared(&mut self) {
+        if let Driver::V4(fs) = &mut self.driver {
+            fs.adopt_shared();
+        }
+    }
+
+    /// [`lookup`](Self::lookup) through `&self`; `Ok(None)` sends the
+    /// caller to the exclusive call (v0.3, an encrypted directory, a
+    /// subvolume not loaded yet).
+    pub fn lookup_shared(
+        &self,
+        dir: u64,
+        name: &(impl AsRef<[u8]> + ?Sized),
+    ) -> Result<Option<u64>> {
+        match &self.driver {
+            Driver::V3(_) => Ok(None),
+            Driver::V4(fs) => fs.lookup_shared(dir, name.as_ref()),
+        }
+    }
+
+    /// [`readdir`](Self::readdir) through `&self`; `Ok(None)` as for
+    /// [`lookup_shared`](Self::lookup_shared).
+    pub fn readdir_shared(&self, dir: u64) -> Result<Option<Vec<DirEntry>>> {
+        match &self.driver {
+            Driver::V3(_) => Ok(None),
+            Driver::V4(fs) => fs.readdir_shared(dir),
+        }
+    }
+
+    /// [`parent`](Self::parent) through `&self`; `Ok(None)` for the root
+    /// of a subvolume, and as for [`lookup_shared`](Self::lookup_shared).
+    pub fn parent_shared(&self, ino: u64) -> Result<Option<u64>> {
+        match &self.driver {
+            Driver::V3(_) => Ok(None),
+            Driver::V4(fs) => fs.parent_shared(ino),
+        }
+    }
+
     pub fn write(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<usize> {
         dispatch!(self, fs => fs.write(ino, offset, data))
     }

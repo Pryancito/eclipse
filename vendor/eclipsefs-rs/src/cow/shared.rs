@@ -12,7 +12,11 @@
 //! - compressed extents (they decompress into the one-entry `zcache`);
 //! - encrypted files whose keys are not derived yet;
 //! - a block that fails its checksum (the exclusive read repairs it from
-//!   another copy, or reports it).
+//!   another copy, or reports it);
+//! - names in an encrypted directory (they need its keys, which the
+//!   exclusive path derives);
+//! - the parent of a subvolume's root (found through the root tree's
+//!   backrefs, which load subvolumes).
 //!
 //! The caller holds the filesystem shared (a read lock), so nothing changes
 //! underneath; an `Ok(None)` means "ask again holding it exclusively", and
@@ -22,13 +26,13 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::{stat_of, CowFs, Ext, BS, WRITE_CHUNK};
+use super::{check_name, stat_of, CowFs, Ext, BS, WRITE_CHUNK};
 use crate::btree::{Key, Root};
 use crate::cowfmt::*;
 use crate::crc::crc32c;
 use crate::crypt::FileKeys;
 use crate::format::FileKind;
-use crate::fs::InodeStat;
+use crate::fs::{DirEntry, InodeStat};
 use crate::{Error, Result};
 
 impl CowFs {
@@ -63,6 +67,104 @@ impl CowFs {
         let mut s = stat_of(ino, &i);
         s.ino = h;
         Ok(Some(s))
+    }
+
+    /// Move the nodes the shared calls read into the node cache, which they
+    /// read without a lock (see `Store::adopt_shared`).
+    pub fn adopt_shared(&mut self) {
+        self.st.adopt_shared();
+    }
+
+    /// Whether names in directory `d` are stored encrypted, which only
+    /// the exclusive path can read or find.
+    fn names_encrypted(&self, d: &InodeItem) -> bool {
+        self.sb.features & FEAT_ENCRYPT != 0 && d.flags & FL_ENCRYPT as u64 != 0
+    }
+
+    /// [`lookup`](Self::lookup) through `&self`; `None` when the
+    /// directory's subvolume is not loaded or its names are encrypted.
+    pub fn lookup_shared(&self, h: u64, name: &[u8]) -> Result<Option<u64>> {
+        let (sv, dir) = split(h);
+        let Some((root, item)) = self.root_shared(sv) else {
+            return Ok(None);
+        };
+        // In the order `lookup_l` finds things wrong: with encryption on,
+        // the name is checked (as `disk_name` does) before the directory.
+        if self.sb.features & FEAT_ENCRYPT != 0 {
+            if check_name(name).is_err() {
+                return Err(Error::NotFound);
+            }
+            if self.names_encrypted(&self.inode_shared(root, item, dir)?) {
+                return Ok(None);
+            }
+        }
+        let d = self.inode_shared(root, item, dir)?;
+        if d.kind() != FileKind::Dir {
+            return Err(Error::NotDir);
+        }
+        let found = match self
+            .st
+            .get_shared(root, &Key::new(dir, DIR_ITEM, name_hash(name)))?
+        {
+            Some(v) => decode_dir_item(&v)?.into_iter().find(|e| e.name == name),
+            None => None,
+        };
+        let ino = found.ok_or(Error::NotFound)?.ino;
+        Ok(Some(out_of(sv, ino)))
+    }
+
+    /// [`readdir`](Self::readdir) through `&self`; `None` as for
+    /// [`lookup_shared`](Self::lookup_shared).
+    pub fn readdir_shared(&self, h: u64) -> Result<Option<Vec<DirEntry>>> {
+        let (sv, dir) = split(h);
+        let Some((root, item)) = self.root_shared(sv) else {
+            return Ok(None);
+        };
+        let d = self.inode_shared(root, item, dir)?;
+        if d.kind() != FileKind::Dir {
+            return Err(Error::NotDir);
+        }
+        if self.names_encrypted(&d) {
+            return Ok(None);
+        }
+        let (lo, hi) = (
+            Key::new(dir, DIR_INDEX, 0),
+            Key::new(dir, DIR_INDEX, u64::MAX),
+        );
+        let items = self.st.range_shared(root, &lo, &hi, usize::MAX)?;
+        let mut out = Vec::with_capacity(items.len());
+        for (_, d) in items {
+            let e = decode_pair(&d)?;
+            // As `readdir_l`: what is no path component is left out.
+            if !crate::format::is_component_name(&e.name) {
+                warn!(
+                    "eclipsefs: dir {}: an entry name that is no path component is left out: {:x?}",
+                    dir, e.name
+                );
+                continue;
+            }
+            out.push(DirEntry::new(out_of(sv, e.ino), e.name, e.kind));
+        }
+        Ok(Some(out))
+    }
+
+    /// [`parent`](Self::parent) through `&self`; `None` for a subvolume's
+    /// root (see the module documentation) or a subvolume not loaded.
+    pub fn parent_shared(&self, h: u64) -> Result<Option<u64>> {
+        let (sv, ino) = split(h);
+        if ino == FIRST_INO {
+            return Ok(None);
+        }
+        let Some((root, item)) = self.root_shared(sv) else {
+            return Ok(None);
+        };
+        if ino == item.root_dir {
+            return Ok(Some(h));
+        }
+        match self.inode_shared(root, item, ino)?.parent {
+            0 => Err(Error::NotFound),
+            p => Ok(Some(out_of(sv, p))),
+        }
     }
 
     /// [`read`](Self::read) through `&self`; `None` when this read needs
@@ -260,5 +362,15 @@ impl CowFs {
             out[(b - start) as usize] = c;
         }
         Ok(out)
+    }
+}
+
+/// The handle of entry target or local inode `ino` of subvolume `sv`, as
+/// `CowFs::out` gives it with `sv` entered.
+fn out_of(sv: u64, ino: u64) -> u64 {
+    if is_link(ino) {
+        ino
+    } else {
+        handle(sv, ino)
     }
 }

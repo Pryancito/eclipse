@@ -273,6 +273,60 @@ fn the_side_cache_never_serves_a_reused_block() {
     fs.check().unwrap();
 }
 
+/// Nodes the shared reads kept move into the node cache only while the
+/// device still holds them: blocks freed and reused since are left out,
+/// and both paths read what was written last.
+#[test]
+fn adopted_nodes_are_never_stale() {
+    let (disk, mut fs) = fresh(16 * MIB);
+    let root = fs.root_ino();
+    let mut files = Vec::new();
+    let mut want = Vec::new();
+    for i in 0..200 {
+        let f = fs
+            .create(root, &format!("f{i}"), FileKind::Regular, 0o644, 0)
+            .unwrap();
+        let data = pattern(5000 + i * 37, i);
+        write_all(&mut fs, f, 0, &data);
+        files.push(f);
+        want.push(data);
+    }
+    let mut fs = remount(&disk, fs);
+    let mut rng = Lcg(78);
+    for round in 0..30 {
+        fs.drop_caches();
+        for &f in &files {
+            let len = fs.stat_shared(f).unwrap().unwrap().size as usize;
+            assert!(shared(&fs, f, 0, len).unwrap().is_some());
+        }
+        // Rewritten and committed while the side cache holds the old nodes.
+        for _ in 0..10 {
+            let i = rng.below(files.len() as u64) as usize;
+            let len = 3000 + rng.below(9000) as usize;
+            want[i] = pattern(len, round * 1000 + i);
+            fs.truncate(files[i], 0).unwrap();
+            write_all(&mut fs, files[i], 0, &want[i]);
+            if rng.below(3) == 0 {
+                fs.sync().unwrap();
+            }
+        }
+        fs.adopt_shared();
+        for (i, &f) in files.iter().enumerate() {
+            assert_eq!(
+                shared(&fs, f, 0, want[i].len() + 1).unwrap(),
+                Some(want[i].clone()),
+                "round {round} file {i} shared"
+            );
+            assert_eq!(read_all(&mut fs, f), want[i], "round {round} file {i}");
+        }
+    }
+    fs.check().unwrap();
+    let mut fs = remount(&disk, fs);
+    for (i, &f) in files.iter().enumerate() {
+        assert_eq!(read_all(&mut fs, f), want[i], "after remount, file {i}");
+    }
+}
+
 /// Readers under a shared lock while a writer rewrites the same files under
 /// the exclusive one: every read sees one whole version, and they ran side
 /// by side.
