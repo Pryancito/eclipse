@@ -439,6 +439,16 @@ fn primary_main(config: kernel_hal::KernelConfig) {
             linux_object::fs::set_eclipsefs_stat_cache(false);
             klog_info!("Eclipse: EclipseFS reads every attribute from its tree (EFSSTATS=0)");
         }
+        // An EclipseFS reader that finds a writer waiting waits for it and
+        // reads beside the other readers: on by default; `EFSREADWAIT=0`
+        // sends it the exclusive way, one reader at a time, as it used to.
+        #[cfg(feature = "linux")]
+        if kernel_hal::cmdline::is_off(&options.cmdline, "EFSREADWAIT") {
+            linux_object::fs::set_eclipsefs_read_after_writers(false);
+            klog_info!(
+                "Eclipse: EclipseFS readers queue as writers behind a writer (EFSREADWAIT=0)"
+            );
+        }
         // The idle poll before a halt (see `executor::set_halt_poll_ns`): on by
         // default; `HALTPOLL=N` sets the longest window to N microseconds, 0
         // turns it off.
