@@ -134,6 +134,22 @@ pub(crate) fn read<T>(rw: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     take(|| rw.try_read())
 }
 
+/// [`read`], but only while `writer_waiting` says no: a reader that finds a
+/// writer waiting lets it in first, and one that got in as a writer came
+/// gives way again. The writer is in as soon as the readers already inside
+/// leave, and the readers then go in together.
+pub(crate) fn read_after_writers<T>(
+    rw: &RwLock<T>,
+    writer_waiting: impl Fn() -> bool,
+) -> RwLockReadGuard<'_, T> {
+    take(|| {
+        if writer_waiting() {
+            return None;
+        }
+        rw.try_read().filter(|_| !writer_waiting())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     //! Held, these count where a park takes them along: in `spin`'s count

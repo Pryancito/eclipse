@@ -250,6 +250,7 @@ pub fn drm_fd_desc(f: &alloc::sync::Arc<dyn FileLike>) -> Option<alloc::string::
     }
     None
 }
+pub use eclipsefs_mount::set_read_after_writers as set_eclipsefs_read_after_writers;
 pub use eclipsefs_mount::set_stat_cache as set_eclipsefs_stat_cache;
 pub use eventfd::{wait_for_write_room, EventFd};
 pub(crate) use file::cache_overlay_read;

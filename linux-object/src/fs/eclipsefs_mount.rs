@@ -130,6 +130,17 @@ pub fn set_stat_cache(on: bool) {
     STATS_ON.store(on, Ordering::Relaxed);
 }
 
+/// Whether a reader that finds a writer waiting waits for it and then reads
+/// shared ([`FsLock::shared`]): on by default, `EFSREADWAIT=0` at boot sends
+/// it the exclusive way, as before.
+static READ_AFTER_WRITERS: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(true);
+
+/// Turn [`READ_AFTER_WRITERS`] on or off (`EFSREADWAIT=0`).
+pub fn set_read_after_writers(on: bool) {
+    READ_AFTER_WRITERS.store(on, Ordering::Relaxed);
+}
+
 /// Most attributes kept in one part of [`Stats`].
 const STATS_PART_MAX: usize = 512;
 
@@ -213,9 +224,22 @@ impl FsLock {
         Ok(st)
     }
 
-    /// The filesystem shared with other readers, unless a writer is waiting.
+    /// The filesystem shared with other readers.
+    ///
+    /// With a writer waiting, the reader waits for it and then reads
+    /// shared, beside the other readers. It used to take the exclusive lock
+    /// instead, and then every reader that came while one thread wrote went
+    /// through one at a time, each behind the last (a program opening
+    /// thousands of fonts on several threads while anything wrote: ~1 ms an
+    /// `openat` on hardware, 2026-12-11). `EFSREADWAIT=0` goes back to that
+    /// (`None` here, and the caller's exclusive way).
     #[track_caller]
     pub(crate) fn shared(&self) -> Option<RwLockReadGuard<'_, EclipseFS>> {
+        if READ_AFTER_WRITERS.load(Ordering::Relaxed) {
+            return Some(super::yielding::read_after_writers(&self.fs, || {
+                self.writers.load(Ordering::SeqCst) != 0
+            }));
+        }
         if self.writers.load(Ordering::SeqCst) != 0 {
             return None;
         }
@@ -1271,6 +1295,10 @@ mod tests {
     use super::testdisk::*;
     use super::*;
 
+    /// The tests that switch [`READ_AFTER_WRITERS`], one at a time: it is
+    /// one static for the whole test binary.
+    static READ_WAIT_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn older_v3_images_are_recognised_and_mount() {
         let disk = formatted_with(8 * 1024 * 1024, eclipsefs::mkfs::format_v3);
@@ -1463,13 +1491,41 @@ mod tests {
         assert_eq!(f.read_at(0, &mut back).unwrap(), data.len());
         assert_eq!(&back[..data.len()], &data[..]);
         assert_eq!(f.metadata().unwrap().size, data.len());
-        // A writer waiting: readers do not get in ahead of it.
+        // A writer waiting, with `EFSREADWAIT=0`: readers do not get in
+        // ahead of it, and go the exclusive way.
+        let _alone = READ_WAIT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        set_read_after_writers(false);
         fs.inner.writers.fetch_add(1, Ordering::SeqCst);
         assert!(fs.inner.shared().is_none());
         assert_eq!(f.read_at(100, &mut back[..10]).unwrap(), 10);
         assert_eq!(&back[..10], &data[100..110]);
         fs.inner.writers.fetch_sub(1, Ordering::SeqCst);
+        set_read_after_writers(true);
         assert!(fs.inner.shared().is_some());
+        // By default a reader waits for a waiting writer and then reads
+        // shared: it does not get in while the writer waits or writes.
+        {
+            let fs2 = fs.clone();
+            let held = fs.inner.shared().unwrap();
+            let writer = std::thread::spawn(move || {
+                let mut g = fs2.inner.lock();
+                g.stat(ino).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                std::time::Instant::now()
+            });
+            while fs.inner.writers.load(Ordering::SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+            drop(held);
+            let reader = fs.inner.shared().unwrap();
+            let read_at = std::time::Instant::now();
+            let wrote_until = writer.join().unwrap();
+            assert!(
+                read_at >= wrote_until,
+                "a reader got in while the writer had it"
+            );
+            drop(reader);
+        }
         // Directories and symlinks still read through the exclusive path.
         let l = root.create("l", FileType::SymLink, 0o777).unwrap();
         l.write_at(0, b"target").unwrap();
@@ -1810,6 +1866,18 @@ mod tests {
         extern crate std;
         let disk = formatted(4 * 1024 * 1024);
         let fs = EclipseMountFs::open(&MountBackend::Block(disk), false).unwrap();
+        // The old way (`EFSREADWAIT=0`), where a reader that finds a writer
+        // waiting is told so; by default it waits for it instead (see
+        // `reads_share_the_lock_and_give_way_to_a_waiting_writer`).
+        let _alone = READ_WAIT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        set_read_after_writers(false);
+        struct Back;
+        impl Drop for Back {
+            fn drop(&mut self) {
+                set_read_after_writers(true);
+            }
+        }
+        let _back = Back;
         // Held shared, so the writer below has to wait for it.
         let held = fs.inner.shared().unwrap();
         let writer = fs.clone();
