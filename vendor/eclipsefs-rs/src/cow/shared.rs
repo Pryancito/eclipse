@@ -360,15 +360,24 @@ impl CowFs {
     /// Disk blocks from `pblk` on into `buf`, checked if `sums`; `false`
     /// if a block fails (the exclusive read repairs or reports it).
     fn read_data_shared(&self, pblk: u64, buf: &mut [u8], sums: bool) -> Result<bool> {
-        self.raw.read_at(pblk * BS, buf)?;
         if !sums {
+            self.raw.read_at(pblk * BS, buf)?;
+            return Ok(true);
+        }
+        // Blocks the device kept in memory since they were last checked are
+        // not checked again: on a warm read that was most of its time.
+        if self.raw.read_verified(pblk * BS, buf)? {
             return Ok(true);
         }
         let want = self.csums_shared(pblk, buf.len() as u64 / BS)?;
-        Ok(want
+        let ok = want
             .into_iter()
             .zip(buf.chunks(BS as usize))
-            .all(|(c, b)| c == Some(crc32c(b))))
+            .all(|(c, b)| c == Some(crc32c(b)));
+        if ok {
+            self.raw.mark_verified(pblk * BS, buf);
+        }
+        Ok(ok)
     }
 
     /// `csums` through `&self`.

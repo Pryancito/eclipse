@@ -10,6 +10,22 @@ pub trait BlockDevice: Send + Sync {
     fn sync(&self) -> Result<()>;
     /// Device size in bytes.
     fn size(&self) -> u64;
+
+    /// [`read_at`](Self::read_at), answering `true` when every byte of
+    /// `buf` came from memory that [`mark_verified`](Self::mark_verified)
+    /// vouched for: blocks whose checksums the filesystem already checked
+    /// since the device read them, which it need not check again. A device
+    /// with no memory of its own answers `false`, and everything read is
+    /// checked as before.
+    fn read_verified(&self, offset: u64, buf: &mut [u8]) -> Result<bool> {
+        self.read_at(offset, buf)?;
+        Ok(false)
+    }
+
+    /// The whole blocks of `data`, read at `offset`, passed their checks:
+    /// a device that keeps them in memory may answer them as verified from
+    /// now on, for as long as what it keeps is still these very bytes.
+    fn mark_verified(&self, _offset: u64, _data: &[u8]) {}
 }
 
 impl BlockDevice for Arc<dyn BlockDevice> {
@@ -24,6 +40,12 @@ impl BlockDevice for Arc<dyn BlockDevice> {
     }
     fn size(&self) -> u64 {
         (**self).size()
+    }
+    fn read_verified(&self, offset: u64, buf: &mut [u8]) -> Result<bool> {
+        (**self).read_verified(offset, buf)
+    }
+    fn mark_verified(&self, offset: u64, data: &[u8]) {
+        (**self).mark_verified(offset, data)
     }
 }
 

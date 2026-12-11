@@ -1553,12 +1553,18 @@ impl CowFs {
     /// their checksums if `sums`; on a volume a block that fails comes
     /// from another copy, and the bad copies are rewritten.
     fn read_data(&mut self, pblk: u64, buf: &mut [u8], sums: bool) -> Result<()> {
-        self.raw.read_at(pblk * BS, buf)?;
         if !sums {
+            return self.raw.read_at(pblk * BS, buf);
+        }
+        // Checked already since the device read them (see `read_verified`).
+        if self.raw.read_verified(pblk * BS, buf)? {
             return Ok(());
         }
         let err = match self.verify(pblk, buf) {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                self.raw.mark_verified(pblk * BS, buf);
+                return Ok(());
+            }
             Err(e) => e,
         };
         let Some(vol) = self.vol.clone() else {

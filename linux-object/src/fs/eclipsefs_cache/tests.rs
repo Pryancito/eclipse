@@ -558,3 +558,92 @@ fn a_sync_during_a_write_back_waits_for_it() {
     wb.sync().unwrap();
     assert_eq!(disk.at(0, 4096), vec![2u8; 4096], "the newer copy last");
 }
+
+#[test]
+fn only_a_block_checked_since_it_was_kept_reads_as_verified() {
+    let (disk, wb) = pair(1 << 20);
+    disk.bytes.lock()[0..2 * 4096].fill(5);
+    let mut back = vec![0u8; 2 * 4096];
+    assert!(
+        !wb.read_verified(0, &mut back).unwrap(),
+        "read from the disk"
+    );
+    assert!(
+        !wb.read_verified(0, &mut back).unwrap(),
+        "kept, not checked yet"
+    );
+    // Bytes that are not what is kept vouch for nothing.
+    let mut other = back.clone();
+    other[4096] = 6;
+    wb.mark_verified(0, &other);
+    assert!(!wb.read_verified(0, &mut back).unwrap(), "block 1 differs");
+    assert!(
+        wb.read_verified(0, &mut back[..4096]).unwrap(),
+        "block 0 matched"
+    );
+    wb.mark_verified(0, &back);
+    let reads = *disk.reads.lock();
+    assert!(wb.read_verified(0, &mut back).unwrap());
+    assert_eq!(back, vec![5u8; 2 * 4096]);
+    assert_eq!(*disk.reads.lock(), reads, "from memory");
+    // Unaligned reads are never answered as verified.
+    assert!(!wb.read_verified(100, &mut back[..4096]).unwrap());
+}
+
+#[test]
+fn a_written_block_is_checked_again_once_on_the_disk() {
+    let (_disk, wb) = pair(1 << 20);
+    let mut back = vec![0u8; 4096];
+    wb.read_at(0, &mut back).unwrap();
+    wb.mark_verified(0, &back);
+    assert!(wb.read_verified(0, &mut back).unwrap());
+    wb.write_at(0, &[1u8; 4096]).unwrap();
+    assert!(
+        !wb.read_verified(0, &mut back).unwrap(),
+        "buffered, unchecked"
+    );
+    assert_eq!(back, vec![1u8; 4096]);
+    wb.sync().unwrap();
+    assert!(!wb.read_verified(0, &mut back).unwrap(), "kept, unchecked");
+    wb.mark_verified(0, &back);
+    assert!(wb.read_verified(0, &mut back).unwrap());
+}
+
+/// A data block rotting on the disk while the cache keeps a copy it
+/// checked is not seen (as with Linux's page cache), but a copy kept and
+/// not checked yet is caught at its first read, and every read after.
+#[test]
+fn a_bad_block_read_into_the_cache_fails_its_check_every_time() {
+    let (disk, mut fs) = mounted(64 << 20);
+    let root = fs.root_ino();
+    let ino = fs
+        .create(root, "f", eclipsefs::FileKind::Regular, 0o644, 0)
+        .unwrap();
+    fs.write(ino, 0, &[3u8; 8192]).unwrap();
+    fs.sync().unwrap();
+    drop(fs);
+    // Find the file's blocks on the disk and flip a byte in the second.
+    let at = {
+        let d = disk.bytes.lock();
+        d.windows(8192)
+            .step_by(4096)
+            .position(|w| w.iter().all(|&b| b == 3))
+            .unwrap()
+            * 4096
+    };
+    disk.bytes.lock()[at + 4096 + 7] ^= 0xff;
+    let wb: Arc<dyn BlockDevice> = Arc::new(BufferCache::new(disk.clone() as Arc<dyn BlockDevice>));
+    let mut fs = eclipsefs::EclipseFS::mount(wb, false).unwrap();
+    let ino = fs.lookup(fs.root_ino(), "f").unwrap();
+    let mut back = vec![0u8; 8192];
+    for _ in 0..3 {
+        assert!(fs.read(ino, 0, &mut back).is_err());
+        assert!(matches!(
+            fs.read_shared(ino, 0, &mut back),
+            Ok(None) | Err(_)
+        ));
+    }
+    // The good block alone reads, from memory and checked once.
+    assert_eq!(fs.read(ino, 0, &mut back[..4096]).unwrap(), 4096);
+    assert_eq!(back[..4096], [3u8; 4096]);
+}
