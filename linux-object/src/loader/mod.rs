@@ -422,10 +422,12 @@ const _: () = assert!(
 );
 
 mod abi;
+mod exec_image;
 mod layout;
 mod preflight;
 
 pub use abi::{ArgArea, AuxIdentity};
+pub use exec_image::{lazy_exec, set_lazy_exec, ExecImage};
 pub use layout::{rename_images, ImageLayout};
 pub use preflight::ExecChain;
 
@@ -577,7 +579,33 @@ impl LinuxElfLoader {
         path: String,
     ) -> LxResult<Loaded> {
         let view = KernelView::of(vmo)?;
-        self.load_impl(vmar, view.bytes(), args, envs, path, 0, Some(vmo))
+        self.load_impl(vmar, view.bytes(), args, envs, path, 0, Some(vmo), None)
+    }
+
+    /// [`Self::load`] of the image `execve` took: from the page cache, only
+    /// its headers are read here, and its pages when the program touches
+    /// them (see [`ExecImage`]).
+    pub fn load_image(
+        &self,
+        vmar: &Arc<VmAddressRegion>,
+        image: &ExecImage,
+        args: Vec<String>,
+        envs: Vec<String>,
+        path: String,
+    ) -> LxResult<Loaded> {
+        match &image.head {
+            Some(head) => self.load_impl(
+                vmar,
+                head.bytes(),
+                args,
+                envs,
+                path,
+                0,
+                Some(&image.vmo),
+                Some(image.len),
+            ),
+            None => self.load(vmar, &image.vmo, args, envs, path),
+        }
     }
 
     /// The file an interpreter's path names, and where it was found: see
@@ -609,9 +637,11 @@ impl LinuxElfLoader {
     const MAX_INTERP_DEPTH: usize = 5;
 
     /// Internal recursive loader that tracks interpreter depth.
-    // Eight arguments, one over clippy's limit: every one of them is part of
+    // Nine arguments, two over clippy's limit: every one of them is part of
     // what `execve` has to carry down through an interpreter chain, and
     // bundling them into a struct would only move the same list one line up.
+    // `file_len` is `Some` when `data` is only the head of the file `image`
+    // holds whole (see [`ExecImage`]).
     #[allow(clippy::too_many_arguments)]
     fn load_impl(
         &self,
@@ -622,6 +652,7 @@ impl LinuxElfLoader {
         path: String,
         recursion: u8,
         image: Option<&Arc<VmObject>>,
+        file_len: Option<usize>,
     ) -> LxResult<Loaded> {
         debug!(
             "elf: load_impl recursion={} len={:#x} path={:?}",
@@ -713,6 +744,7 @@ impl LinuxElfLoader {
                 interp_path,
                 recursion + 1,
                 Some(&interp_vmo),
+                None,
             );
         }
 
@@ -720,7 +752,7 @@ impl LinuxElfLoader {
         // segment out of `data` without checking any of them against its
         // length, so a malformed image panics the parser -- and `data` here is
         // whatever file the calling process named.
-        let elf = parse_checked_elf(data).inspect_err(|&e| {
+        let elf = parse_checked_elf_in(data, file_len.unwrap_or(data.len())).inspect_err(|&e| {
             error!("elf: cannot parse {:?}: {:?}", path, e);
         })?;
 
@@ -741,7 +773,7 @@ impl LinuxElfLoader {
             let app_vmar = allocate_image_vmar(vmar, &elf, app_size)?;
             let app_base = app_vmar.addr();
             let _app_vmo = match image {
-                Some(img) => app_vmar.load_from_elf_image(&elf, img),
+                Some(img) => app_vmar.load_from_elf_image_ext(&elf, img, file_len.is_some()),
                 None => app_vmar.load_from_elf(&elf),
             }
             .inspect_err(|&e| {

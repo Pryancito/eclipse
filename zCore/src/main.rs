@@ -423,6 +423,14 @@ fn primary_main(config: kernel_hal::KernelConfig) {
             kernel_hal::set_lazy_tlb(false);
             klog_info!("Eclipse: every flush interrupts the CPUs with no thread too (LAZYTLB=0)");
         }
+        // `execve` runs a dynamically linked program from its page cache, as
+        // Linux does (see `linux_object::loader::ExecImage`): on by default;
+        // `EXECLAZY=0` reads the whole file first, as it used to.
+        #[cfg(feature = "linux")]
+        if kernel_hal::cmdline::is_off(&options.cmdline, "EXECLAZY") {
+            linux_object::loader::set_lazy_exec(false);
+            klog_info!("Eclipse: execve reads the whole program first (EXECLAZY=0)");
+        }
         // The idle poll before a halt (see `executor::set_halt_poll_ns`): on by
         // default; `HALTPOLL=N` sets the longest window to N microseconds, 0
         // turns it off.

@@ -10,8 +10,8 @@ use bitflags::bitflags;
 
 use kernel_hal::context::{UserContext, UserContextField};
 use linux_object::error::LxResult;
+use linux_object::fs::Walker;
 use linux_object::fs::{FileLike, PidFd};
-use linux_object::fs::{INodeExt, Walker};
 use linux_object::loader::{interp_lookup_of, ExecChain, LinuxElfLoader};
 use linux_object::process::{
     killable_on, prio_target, wait_child_any_interest, wait_child_any_reporting,
@@ -1719,7 +1719,9 @@ impl Syscall<'_> {
         // and found a program: a file that is not one -- a block device, a
         // multi-gigabyte data file with the execute bit -- is refused before
         // a byte more of it is copied into memory.
-        let vmo = inode.read_as_vmo_cached()?;
+        // From the page cache, read as the program touches it, when it can.
+        let image = linux_object::loader::ExecImage::of(inode, &target.name)?;
+        let vmo = image.vmo.clone();
         // Whose set-user-ID bits count: the program a `#!` chain ends at,
         // never the script. Asked here, while a failure is still an errno.
         let (credentials_from, may_suid) =
@@ -1739,9 +1741,11 @@ impl Syscall<'_> {
             let mut header = [0u8; 64];
             let _ = vmo.read(0, &mut header);
             if !hunter::check_exec_target(&target.name, absolute, &header)
-                || !linux_object::fs::hunter_config::appraise(
+                || !linux_object::fs::hunter_config::appraise_bytes(
                     &[target.name.as_str(), absolute.as_str()],
                     &vmo,
+                    image.image_id,
+                    image.len,
                 )
             {
                 return Err(LxError::EACCES);
@@ -1846,7 +1850,7 @@ impl Syscall<'_> {
                 interp_lookup: Some(past_every_check.0.lookup()),
                 identity: proc.aux_identity(privileged),
             }
-            .load(&vmar, &vmo, args.clone(), envs.clone(), path_str)
+            .load_image(&vmar, &image, args.clone(), envs.clone(), path_str)
             .inspect_err(|&e| {
                 error!("execve: LinuxElfLoader::load failed: {:?}", e);
             });
