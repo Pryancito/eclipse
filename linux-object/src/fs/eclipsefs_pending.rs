@@ -83,15 +83,51 @@ impl Page {
         })
     }
 
+    /// A word at a time: bit by bit, a 4 KiB write spent longer marking
+    /// its bytes than copying them.
     fn set(&mut self, from: usize, src: &[u8]) {
-        self.data[from..from + src.len()].copy_from_slice(src);
-        for i in from..from + src.len() {
-            self.valid[i / 64] |= 1 << (i % 64);
+        let to = from + src.len();
+        self.data[from..to].copy_from_slice(src);
+        let mut i = from;
+        while i < to {
+            let (w, b) = (i / 64, i % 64);
+            let n = (64 - b).min(to - i);
+            let mask = if n == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << n) - 1) << b
+            };
+            self.valid[w] |= mask;
+            i += n;
         }
     }
 
-    fn is_set(&self, i: usize) -> bool {
-        self.valid[i / 64] & (1 << (i % 64)) != 0
+    /// The written runs of bytes `from..to`, in order, as `(start, end)`.
+    fn runs(&self, from: usize, to: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let mut i = from;
+        core::iter::from_fn(move || {
+            i = self.next(i, to, true);
+            if i >= to {
+                return None;
+            }
+            let s = i;
+            i = self.next(i, to, false);
+            Some((s, i))
+        })
+    }
+
+    /// The first byte from `i` on (before `to`, else `to`) that is written
+    /// if `set`, or not written if not `set`.
+    fn next(&self, mut i: usize, to: usize, set: bool) -> usize {
+        while i < to {
+            let (w, b) = (i / 64, i % 64);
+            let word = if set { self.valid[w] } else { !self.valid[w] } >> b;
+            if word != 0 {
+                return (i + word.trailing_zeros() as usize).min(to);
+            }
+            i += 64 - b;
+        }
+        to
     }
 
     /// Every byte written: the common case, copied whole.
@@ -243,11 +279,11 @@ impl Pending {
                 buf[(s - offset) as usize..(t - offset) as usize].copy_from_slice(&page.data[i..j]);
                 continue;
             }
-            for at in s..t {
-                let i = (at - base) as usize;
-                if page.is_set(i) {
-                    buf[(at - offset) as usize] = page.data[i];
-                }
+            let (lo, hi) = ((s - base) as usize, (t - base) as usize);
+            for (i, j) in page.runs(lo, hi) {
+                // `base + i` is at or past `s`, so at or past `offset`.
+                let at = (base + i as u64 - offset) as usize;
+                buf[at..at + (j - i)].copy_from_slice(&page.data[i..j]);
             }
         }
         len
@@ -306,19 +342,57 @@ fn write_out(fs: &mut EclipseFS, ino: u64, kept: &Kept) -> eclipsefs::Result<()>
             run.extend_from_slice(&page.data[..]);
             continue;
         }
-        for i in 0..PAGE {
-            if !page.is_set(i) {
-                continue;
-            }
+        for (i, j) in page.runs(0, PAGE) {
             let at = base + i as u64;
             if run.is_empty() || run_at + run.len() as u64 != at || run.len() >= RUN_MAX {
                 flush(fs, &mut run, run_at)?;
                 run_at = at;
             }
-            run.push(page.data[i]);
+            run.extend_from_slice(&page.data[i..j]);
         }
     }
     // The size needs nothing of its own: it is the file's, which the
     // filesystem has, or the end of a kept byte, which these writes set.
     flush(fs, &mut run, run_at)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Marking and finding runs a word at a time against a byte map.
+    #[test]
+    fn runs_of_written_bytes_match_a_byte_by_byte_map() {
+        let mut x: u64 = 7;
+        let mut rnd = |m: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % m as u64) as usize
+        };
+        for _ in 0..300 {
+            let mut page = Page::new().unwrap();
+            let mut map = [false; PAGE];
+            for _ in 0..1 + rnd(6) {
+                let from = rnd(PAGE);
+                let len = 1 + rnd(PAGE - from);
+                page.set(from, &alloc::vec![1u8; len]);
+                map[from..from + len].fill(true);
+            }
+            let (lo, hi) = (rnd(PAGE), PAGE - rnd(64));
+            let (lo, hi) = (lo.min(hi), lo.max(hi));
+            let mut got = [false; PAGE];
+            let mut last_end = None;
+            for (i, j) in page.runs(lo, hi) {
+                assert!(lo <= i && i < j && j <= hi);
+                assert!(last_end.is_none_or(|e| e < i), "runs are apart");
+                last_end = Some(j);
+                got[i..j].fill(true);
+            }
+            for i in lo..hi {
+                assert_eq!(got[i], map[i], "byte {i} of {lo}..{hi}");
+            }
+            assert_eq!(page.full(), map.iter().all(|&b| b));
+        }
+    }
 }

@@ -202,3 +202,75 @@ fn measured_reads(f: &Arc<dyn INode>, rb: &mut [u8]) {
     }
     rep("rand read 4K warm", 20000, t);
 }
+
+#[test]
+#[ignore]
+fn bench_small_writes() {
+    let disk = formatted(512 * 1024 * 1024);
+    let fs = EclipseMountFs::open(&MountBackend::Block(disk), false).unwrap();
+    let root = fs.root_inode();
+    let buf = std::vec![7u8; 1 << 20];
+    let f = root.create("big", FileType::File, 0o644).unwrap();
+    for i in 0..64 {
+        f.write_at(i << 20, &buf).unwrap();
+    }
+    fs.sync().unwrap();
+    let d = root.create("d", FileType::Dir, 0o755).unwrap();
+    measured_writes(&f, &d, &buf);
+}
+
+#[inline(never)]
+fn measured_writes(f: &Arc<dyn INode>, d: &Arc<dyn INode>, buf: &[u8]) {
+    let mut x: u64 = 1;
+    let mut rnd = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x % 16384) as usize * 4096
+    };
+    let t = Instant::now();
+    for _ in 0..20000 {
+        f.write_at(rnd(), &buf[..4096]).unwrap();
+    }
+    rep("rand write 4K", 20000, t);
+    let t = Instant::now();
+    for i in 0..2000 {
+        let g = d
+            .create(&std::format!("s{:06}", i), FileType::File, 0o644)
+            .unwrap();
+        g.write_at(0, &buf[..4000]).unwrap();
+    }
+    rep("create+write 4000B", 2000, t);
+}
+
+#[test]
+#[ignore]
+fn bench_big_reads() {
+    let disk = formatted(768 * 1024 * 1024);
+    let fs = EclipseMountFs::open(&MountBackend::Block(disk), false).unwrap();
+    let root = fs.root_inode();
+    let buf = std::vec![7u8; 1 << 20];
+    let f = root.create("big", FileType::File, 0o644).unwrap();
+    for i in 0..256 {
+        f.write_at(i << 20, &buf).unwrap();
+    }
+    fs.sync().unwrap();
+    let mut rb = std::vec![0u8; 1 << 20];
+    for i in 0..256 {
+        f.read_at(i << 20, &mut rb).unwrap();
+    }
+    measured_big_reads(&f, &mut rb);
+}
+
+#[inline(never)]
+fn measured_big_reads(f: &Arc<dyn INode>, rb: &mut [u8]) {
+    let t = Instant::now();
+    for i in 0..256 {
+        f.read_at(i << 20, rb).unwrap();
+    }
+    std::println!(
+        "{:<28} {:>10.1} MiB/s",
+        "seq read 256 MiB (> cache)",
+        256.0 / t.elapsed().as_secs_f64()
+    );
+}
