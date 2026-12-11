@@ -242,3 +242,35 @@ fn measured_writes(f: &Arc<dyn INode>, d: &Arc<dyn INode>, buf: &[u8]) {
     }
     rep("create+write 4000B", 2000, t);
 }
+
+#[test]
+#[ignore]
+fn bench_big_reads() {
+    let disk = formatted(768 * 1024 * 1024);
+    let fs = EclipseMountFs::open(&MountBackend::Block(disk), false).unwrap();
+    let root = fs.root_inode();
+    let buf = std::vec![7u8; 1 << 20];
+    let f = root.create("big", FileType::File, 0o644).unwrap();
+    for i in 0..256 {
+        f.write_at(i << 20, &buf).unwrap();
+    }
+    fs.sync().unwrap();
+    let mut rb = std::vec![0u8; 1 << 20];
+    for i in 0..256 {
+        f.read_at(i << 20, &mut rb).unwrap();
+    }
+    measured_big_reads(&f, &mut rb);
+}
+
+#[inline(never)]
+fn measured_big_reads(f: &Arc<dyn INode>, rb: &mut [u8]) {
+    let t = Instant::now();
+    for i in 0..256 {
+        f.read_at(i << 20, rb).unwrap();
+    }
+    std::println!(
+        "{:<28} {:>10.1} MiB/s",
+        "seq read 256 MiB (> cache)",
+        256.0 / t.elapsed().as_secs_f64()
+    );
+}
