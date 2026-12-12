@@ -255,6 +255,9 @@ struct UsbDisk {
     shared: &'static Shared,
     disk: usize,
     sectors: u64,
+    /// The bytes one command moves at most (`Disk::command_max`): the
+    /// controller is held for each, with every key and move behind it.
+    command_max: usize,
     /// Where the controller sees the window.
     daddr: u64,
 }
@@ -301,39 +304,62 @@ impl Backend for UsbDisk {
         }
         let gone = run_batch(&groups, done, |(i, _, len)| {
             let io = &ios[i];
-            let (sectors, at) = if io.is_flush() {
-                (0, 0)
-            } else {
-                ((len / blk::SECTOR) as u32, self.daddr + io.off() as u64)
-            };
-            let write = !io.is_read() && !io.is_flush();
-            let (outcome, pending) = {
-                let mut x = lock(&self.shared.xhci);
-                x.quiet(true);
-                let outcome = match x.disk_io(self.disk, write, io.sector(), sectors, at) {
-                    Ok(ok) => Outcome::Done(ok),
-                    Err(e) => {
-                        println!("{NAME}: disk {}: {e}", self.disk);
-                        Outcome::Failed {
-                            gone: x.disks.get(self.disk).is_none_or(|d| d.is_none()),
-                        }
-                    }
-                };
-                x.quiet(false);
-                (outcome, x.pending())
-            };
-            // What came while the disk had the controller waits in its
-            // stash.
-            if pending {
-                while service(self.shared) {}
+            if io.is_flush() {
+                return self.io(false, io.sector(), 0, 0);
             }
-            outcome
+            let write = !io.is_read();
+            for (at, n) in holds(len, self.command_max) {
+                let sector = io.sector() + (at / blk::SECTOR) as u64;
+                let daddr = self.daddr + (io.off() + at) as u64;
+                match self.io(write, sector, (n / blk::SECTOR) as u32, daddr) {
+                    Outcome::Done(true) => {}
+                    other => return other,
+                }
+            }
+            Outcome::Done(true)
         });
         if gone {
             return Err(Status::PEER_CLOSED);
         }
         Ok(())
     }
+}
+
+impl UsbDisk {
+    /// One command, `sectors` sectors (none: a flush) from `sector` at
+    /// `daddr`, with the controller held for it alone; what the HIDs said
+    /// meanwhile is given out before the next.
+    fn io(&self, write: bool, sector: u64, sectors: u32, daddr: u64) -> Outcome {
+        let (outcome, pending) = {
+            let mut x = lock(&self.shared.xhci);
+            x.quiet(true);
+            let outcome = match x.disk_io(self.disk, write, sector, sectors, daddr) {
+                Ok(ok) => Outcome::Done(ok),
+                Err(e) => {
+                    println!("{NAME}: disk {}: {e}", self.disk);
+                    Outcome::Failed {
+                        gone: x.disks.get(self.disk).is_none_or(|d| d.is_none()),
+                    }
+                }
+            };
+            x.quiet(false);
+            (outcome, x.pending())
+        };
+        // What came while the disk had the controller waits in its stash,
+        // or on the event ring.
+        if pending {
+            while service(self.shared) {}
+        }
+        outcome
+    }
+}
+
+/// A request of `len` bytes cut into pieces of `max` bytes at most, each
+/// a command of its own: where each starts, and its bytes.
+fn holds(len: usize, max: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..len)
+        .step_by(max)
+        .map(move |at| (at, (len - at).min(max)))
 }
 
 /// How one request of a batch went: done (and whether the disk took it),
@@ -504,10 +530,17 @@ fn serve_ready_disk(
     );
     println!("{NAME}: {place} \"{name}\" is a disk of {sectors} sectors");
     let daddr = dma.daddr;
+    let command_max = lock(&shared.xhci)
+        .disks
+        .get(k)
+        .and_then(|d| d.as_ref())
+        .map_or(blk::DATA_MAX, |d| d.command_max)
+        .max(blk::SECTOR);
     let mut disk = UsbDisk {
         shared,
         disk: k,
         sectors,
+        command_max,
         daddr,
     };
     let why = serve_until_gone(&mut disk, &fifo);
@@ -742,6 +775,20 @@ mod tests {
         assert!(!gone);
         assert_eq!(tried, [0, 2], "nothing waited on after the failure");
         assert_eq!(done, [true, true, false, false, false]);
+    }
+
+    #[test]
+    fn a_long_request_holds_the_controller_a_piece_at_a_time() {
+        let mb = 1024 * 1024;
+        let max = xhci::command_bytes(3);
+        let got: Vec<_> = holds(mb + 4096, max).collect();
+        assert_eq!(got.len(), 9);
+        assert_eq!(got[0], (0, max));
+        assert_eq!(got[8], (mb, 4096));
+        assert_eq!(holds(512, max).collect::<Vec<_>>(), [(0, 512)]);
+        assert_eq!(holds(0, max).count(), 0);
+        assert!(max.is_multiple_of(blk::SECTOR));
+        assert!(xhci::command_bytes(4) >= blk::DATA_MAX, "SuperSpeed");
     }
 
     #[test]

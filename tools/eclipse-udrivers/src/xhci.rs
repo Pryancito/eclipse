@@ -808,6 +808,19 @@ pub fn pieces(daddr: u64, len: usize) -> Vec<(u64, u32)> {
     out
 }
 
+/// The most a command to a disk at `speed` moves, so that the controller,
+/// held for the command, keeps no key or move waiting long: 1 MiB is some
+/// 30 ms on a USB 2 disk, which a pointer shows as a stutter. Below
+/// SuperSpeed 128 KiB, a few ms (Linux's usb-storage moves 120 KiB a
+/// command there); at SuperSpeed 1 MiB is a few ms already.
+pub fn command_bytes(speed: u32) -> usize {
+    if speed > SPEED_HIGH {
+        1024 * 1024
+    } else {
+        128 * 1024
+    }
+}
+
 /// A string descriptor's text.
 pub fn string_text(d: &[u8]) -> String {
     let n = (d.first().copied().unwrap_or(0) as usize).min(d.len());
@@ -869,6 +882,8 @@ pub struct Disk {
     pub name: String,
     /// Its size in sectors of [`SECTOR`] bytes.
     pub sectors: u64,
+    /// The bytes one command moves at most: see [`command_bytes`].
+    pub command_max: usize,
     bulk_in: BulkEndpoint,
     bulk_out: BulkEndpoint,
     tag: u32,
@@ -1865,6 +1880,7 @@ impl Xhci {
                 iface: f.number,
                 name: name.clone(),
                 sectors: 0,
+                command_max: command_bytes(speed),
                 bulk_in,
                 bulk_out,
                 tag: 0,
