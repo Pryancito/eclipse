@@ -610,15 +610,28 @@ impl EclipseMountFs {
         if let Some(entries) = self.dir_cache.lock().get(&dir) {
             return Ok(entries.clone());
         }
+        // Kept with the lock that read it still held: every change to a
+        // directory is made under the exclusive lock and drops its listing
+        // after, so a listing kept here is either dropped by that change or
+        // read after it. Kept once the lock was let go, one read before a
+        // create could land after the create had dropped the old one, and
+        // hide the new name until the next change (`ls` missing files).
         // Shared first, as reads are: a listing changes nothing.
-        let shared = match self.inner.shared() {
-            Some(fs) => fs.readdir_shared(dir).map_err(map_err)?,
-            None => None,
-        };
-        let entries = match shared {
-            Some(entries) => entries,
-            None => self.inner.lock().readdir(dir).map_err(map_err)?,
-        };
+        if let Some(fs) = self.inner.shared() {
+            if let Some(entries) = fs.readdir_shared(dir).map_err(map_err)? {
+                return Ok(self.keep_listing(dir, entries));
+            }
+        }
+        let mut fs = self.inner.lock();
+        let entries = fs.readdir(dir).map_err(map_err)?;
+        let entries = self.keep_listing(dir, entries);
+        drop(fs);
+        Ok(entries)
+    }
+
+    /// `entries` of `dir` as a [`Listing`], kept for the next `listing`;
+    /// called with the lock they were read under still held.
+    fn keep_listing(&self, dir: u64, entries: Vec<eclipsefs::DirEntry>) -> Listing {
         // The names as the VFS carries them: one that is not UTF-8 with
         // `user_path`'s escapes, which `on_disk` turns back into its bytes.
         let entries: Listing = Arc::new(
@@ -628,7 +641,7 @@ impl EclipseMountFs {
                 .collect(),
         );
         self.dir_cache.lock().insert(dir, entries.clone());
-        Ok(entries)
+        entries
     }
 
     /// The attributes of `ino`, holding the filesystem shared when that
@@ -2399,6 +2412,42 @@ mod tests {
             chunk.len()
         );
         assert!(back == chunk);
+    }
+
+    /// A listing read before a create, kept after the create has dropped
+    /// the directory's listing, would hide the new name.
+    #[test]
+    fn listing_kept_during_a_create_shows_the_new_name() {
+        let disk = formatted(32 * 1024 * 1024);
+        let fs = EclipseMountFs::open(&MountBackend::Block(disk), false).unwrap();
+        let root = fs.root_inode();
+        let dir = fs.root;
+        let stop = Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let readers: Vec<_> = (0..2)
+            .map(|_| {
+                let (fs, stop) = (fs.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        fs.invalidate_dir(dir);
+                        let _ = fs.listing(dir);
+                    }
+                })
+            })
+            .collect();
+        let mut missed = 0;
+        for k in 0..3000 {
+            let name = alloc::format!("f{}", k);
+            root.create(&name, FileType::File, 0o644).unwrap();
+            let l = fs.listing(dir).unwrap();
+            if !l.iter().any(|(n, _)| *n == name) {
+                missed += 1;
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        for r in readers {
+            r.join().unwrap();
+        }
+        assert_eq!(missed, 0, "creates whose name the cached listing missed");
     }
 }
 
