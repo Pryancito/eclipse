@@ -2626,12 +2626,19 @@ pub struct SysInfo {
     freeswap: u64,
     /// Number of current processes
     procs: u16,
+    /// The uapi `pad` and the alignment hole before `totalhigh`, spelt out
+    /// so they are zeros and not whatever the kernel stack held: Rust leaves
+    /// implicit padding undefined, and the whole struct is copied out.
+    _pad: [u8; 6],
     /// Total high memory size
     totalhigh: u64,
     /// Available high memory size
     freehigh: u64,
     /// Memory unit size in bytes
     mem_unit: u32,
+    /// The uapi `_f` tail (0 bytes on LP64) and the struct's trailing
+    /// alignment, zeroed for the same reason as `_pad`.
+    _f: [u8; 4],
 }
 
 #[cfg(test)]

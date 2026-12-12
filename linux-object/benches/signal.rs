@@ -219,6 +219,7 @@ fn installed_altstack() -> SignalStack {
         sp: 0x7000_0000,
         flags: SignalStackFlags::empty(),
         size: 64 * 1024,
+        pad: Default::default(),
     }
 }
 

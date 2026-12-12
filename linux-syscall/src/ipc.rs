@@ -1328,6 +1328,8 @@ struct MsgInfo {
     msgssz: i32,
     msgtot: i32,
     msgseg: u16,
+    /// Tail padding, zeroed rather than copied out from the kernel stack.
+    _tail: [u8; 2],
 }
 
 impl MsgInfo {
@@ -1356,6 +1358,7 @@ impl MsgInfo {
             msgssz: 16,
             msgtot: MSGMNB,
             msgseg: 0xffff,
+            _tail: Default::default(),
         };
         if for_msg_info {
             info.msgpool = queues as i32;
@@ -1641,6 +1644,9 @@ pub fn plan_semop_with_undo(
 pub(crate) struct ShmInfo {
     /// currently existing segments
     pub(crate) used_ids: i32,
+    /// The alignment hole before `shm_tot`, zeroed rather than left as
+    /// whatever the kernel stack held when the struct is copied out.
+    pub(crate) _pad: [u8; 4],
     /// Total number of shared memory pages
     pub(crate) shm_tot: usize,
     /// of resident shared memory pages

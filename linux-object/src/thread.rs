@@ -2205,6 +2205,7 @@ mod signal_delivery_tests {
             sp: 0x7000_0000,
             flags: SignalStackFlags::AUTODISARM,
             size: 0x4000,
+            pad: Default::default(),
         };
         let mut t = thread();
         t.handling_signal = Some(Signal::SIGUSR1 as u32);
@@ -2382,6 +2383,7 @@ mod signal_delivery_tests {
             sp: 0xffff_0000,
             flags: SignalStackFlags::AUTODISARM,
             size: 0x4000,
+            pad: Default::default(),
         };
         let mut t = thread();
         t.handling_signal = Some(Signal::SIGUSR1 as u32);
@@ -2977,6 +2979,7 @@ mod exec_reset_tests {
                 sp: 0x5000_0000,
                 flags: SignalStackFlags::AUTODISARM,
                 size: 0x4000,
+                pad: Default::default(),
             },
             robust_list: 0x6000_0000.into(),
             robust_list_len: core::mem::size_of::<RobustList>(),
@@ -3157,6 +3160,7 @@ mod clone_inheritance_tests {
                 sp: 0x5000_0000,
                 flags: SignalStackFlags::empty(),
                 size: 0x4000,
+                pad: Default::default(),
             },
             robust_list: 0x6000_0000.into(),
             robust_list_len: core::mem::size_of::<RobustList>(),

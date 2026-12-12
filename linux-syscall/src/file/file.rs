@@ -3515,12 +3515,17 @@ pub struct Flock {
     pub l_type: i16,
     /// SEEK_SET / SEEK_CUR / SEEK_END base for `l_start`.
     pub l_whence: i16,
+    /// The alignment hole before `l_start`, spelt out so `F_GETLK` copies
+    /// zeros out and not kernel stack bytes. Always zeros.
+    pub _pad: [u8; 4],
     /// Offset relative to `l_whence`.
     pub l_start: i64,
     /// Byte count; 0 = to EOF and beyond, negative = the range before start.
     pub l_len: i64,
     /// Owner pid, filled in by F_GETLK.
     pub l_pid: i32,
+    /// Tail padding, zeroed like `_pad`.
+    pub _tail: [u8; 4],
 }
 
 mod pipe_size;
