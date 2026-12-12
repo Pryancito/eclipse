@@ -618,17 +618,37 @@ fn a_mount_with_a_server_is_not_taken_over() {
     );
 }
 
+/// A sync with no server, and none on its way, does not say that what the
+/// last one answered reached the device while it is only in the memory the
+/// mount keeps for the next: `fsync` would lie, and a plain unmount (which
+/// syncs first) would let go of that memory. A server that comes later
+/// still finds the mount, and syncs it.
 #[test]
 fn a_server_that_comes_after_the_wait_still_finds_the_mount() {
     let mut mount = Mount::new();
+    *mount.fs.kept.lock() = Some(VmObject::new_paged(1));
     mount.fs.grace_ms.store(0, Ordering::Relaxed);
     let root = mount.root();
+    root.create("new", FileType::File, 0o644).unwrap();
     mount.kill_server();
     thread::sleep(std::time::Duration::from_millis(5));
-    assert!(root.find("docs").is_err());
-    assert_eq!(mount.fs.sync(), Ok(()));
+    assert!(root.find("elsewhere").is_err());
+    assert_eq!(mount.fs.sync(), Err(FsError::DeviceError));
     assert!(mount.next_server());
     assert_eq!(root.find("docs").unwrap().get_entry(2).unwrap(), "file-000");
+    assert_eq!(mount.fs.sync(), Ok(()));
+}
+
+/// With no memory kept, a server that is gone took what it had with it:
+/// there is nothing of the kernel's to write.
+#[test]
+fn a_deserted_mount_with_nothing_kept_syncs() {
+    let mut mount = Mount::new();
+    mount.fs.grace_ms.store(0, Ordering::Relaxed);
+    mount.root().create("new", FileType::File, 0o644).unwrap();
+    mount.kill_server();
+    thread::sleep(std::time::Duration::from_millis(5));
+    assert_eq!(mount.fs.sync(), Ok(()));
 }
 
 /// A fake mount helper on a thread that answers one `OP_ADOPT` by having

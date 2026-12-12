@@ -513,12 +513,16 @@ impl MNode {
 }
 
 impl FileSystem for MountFS {
+    /// Every filesystem is synced, whichever fails: one whose writes cannot
+    /// reach its device (a served mount with no server) does not keep the
+    /// others' from theirs. The first failure is the answer.
     fn sync(&self) -> Result<()> {
-        self.inner.sync()?;
+        let mut done = self.inner.sync();
         for mount_fs in self.mountpoints.read().values() {
-            mount_fs.sync()?;
+            let synced = mount_fs.sync();
+            done = done.and(synced);
         }
-        Ok(())
+        done
     }
 
     fn root_inode(&self) -> Arc<dyn INode> {
@@ -1069,6 +1073,19 @@ mod tests {
         assert_eq!(mnt.umount(), Err(FsError::DeviceError));
         assert!(mnt.is_mountpoint());
         assert!(root.find(false, "mnt").unwrap().find(false, "data").is_ok());
+    }
+
+    #[test]
+    fn a_filesystem_that_cannot_be_written_out_does_not_keep_the_others_from_it() {
+        let (top, root) = tree();
+        dir_at(&root, "gone")
+            .mount(Arc::new(Unsyncable(fs_with("data"))))
+            .unwrap();
+        let mnt = dir_at(&root, "mnt");
+        let guest = FlakyFS::new(RamFS::new());
+        mnt.mount(guest.clone()).unwrap();
+        assert_eq!(top.sync(), Err(FsError::DeviceError));
+        assert_eq!(guest.syncs.load(Ordering::SeqCst), 1);
     }
 
     #[test]

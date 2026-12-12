@@ -1075,16 +1075,27 @@ fn put_slot(listing: &mut Listing, slot: Slot) {
 
 impl FileSystem for ServedFs {
     /// What was written is the server's already: this has it reach the
-    /// device. A mount with no server, and none on its way, has nothing of
-    /// the kernel's to write.
+    /// device.
     fn sync(&self) -> Result<()> {
-        if self.read_only || !self.mounted.load(Ordering::Acquire) || self.deserted(&self.link()) {
+        if self.read_only || !self.mounted.load(Ordering::Acquire) {
             return Ok(());
         }
         // Every change the server has answered so far is in this sync.
         let from = self.stamp.load(Ordering::SeqCst);
         if from <= self.synced.load(Ordering::SeqCst) {
             return Ok(());
+        }
+        if self.deserted(&self.link()) {
+            // No server, and none on its way: what the last one answered
+            // and had not written yet is only in the memory it kept, for
+            // the next. Saying it reached the device would have `fsync`
+            // lie, and a plain unmount let go of that memory; `umount -f`
+            // still takes the mount down. With no memory kept there is
+            // nothing of the kernel's to write.
+            return match self.kept.lock().is_some() {
+                true => Err(FsError::DeviceError),
+                false => Ok(()),
+            };
         }
         self.call(OP_SYNC, "", 0, 0)?;
         self.synced.fetch_max(from, Ordering::SeqCst);
