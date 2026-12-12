@@ -34,6 +34,15 @@ SECTIONS
         KEEP(*(SORT_BY_NAME(.kcounter.desc.*)))
         PROVIDE_HIDDEN(kcounters_desc_end = .);
 
+        /* The exception table of `kernel_hal::uaccess`: (faulting
+           instruction, fixup, kind) records the user-access primitives
+           register, searched by the kernel page-fault entry. Read-only
+           data, inside srodata..erodata. */
+        . = ALIGN(8);
+        __ex_table_start = .;
+        KEEP(*(__ex_table))
+        __ex_table_end = .;
+
         erodata = .;
     }
 

@@ -131,6 +131,13 @@ pub extern "C" fn trap_handler(tf: &mut TrapFrame) {
             // No `note_fault_rflags`: riscv has no flags register, and
             // `last_fault_rflags` reads zero, which the reporter already
             // treats as "nothing recorded" rather than printing a bogus line.
+            // A fault inside a `uaccess` primitive: resolved through the user
+            // VMAR and retried, or turned into an `EFAULT` return at its fixup
+            // (see `common/uaccess.rs`). Never a kernel bug, never reported.
+            if let Some(pc) = crate::uaccess::fixup_kernel_fault(tf.sepc, vaddr, flags) {
+                tf.sepc = pc;
+                return;
+            }
             crate::KHANDLER.handle_page_fault(vaddr, flags)
         }
         TrapReason::Interrupt(vector) => {

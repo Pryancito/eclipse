@@ -991,6 +991,13 @@ pub extern "C" fn trap_handler(tf: &mut TrapFrame) {
             {
                 return;
             }
+            // A fault inside a `uaccess` primitive: resolved through the user
+            // VMAR and retried, or turned into an `EFAULT` return at its fixup
+            // (see `common/uaccess.rs`). Never a kernel bug, never reported.
+            if let Some(pc) = crate::uaccess::fixup_kernel_fault(tf.rip, vaddr, flags) {
+                tf.rip = pc;
+                return;
+            }
             crate::KHANDLER.handle_page_fault(vaddr, flags)
         }
         TrapReason::Interrupt(vector) => {

@@ -515,6 +515,30 @@ impl KernelHandler for ZcoreKernelHandler {
         }
     }
 
+    /// A fault a `kernel_hal::uaccess` primitive took on a user address: the
+    /// same VMAR resolution `handle_page_fault` gives a plain dereference
+    /// (demand paging, copy-on-write), but a failure is the primitive's
+    /// `EFAULT`, not a kernel bug to report.
+    fn resolve_user_fault(&self, fault_vaddr: usize, access_flags: MMUFlags) -> bool {
+        let Some(thread) = kernel_hal::thread::get_current_thread() else {
+            return false;
+        };
+        let Ok(thread) = thread.downcast::<Thread>() else {
+            return false;
+        };
+        if thread
+            .proc()
+            .vmar()
+            .handle_page_fault(fault_vaddr, access_flags)
+            .is_ok()
+        {
+            thread.note_minor_fault();
+            true
+        } else {
+            false
+        }
+    }
+
     fn memory_usage(&self) -> (usize, usize) {
         memory::stats()
     }
