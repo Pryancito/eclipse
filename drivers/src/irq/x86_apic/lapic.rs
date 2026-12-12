@@ -123,6 +123,17 @@ fn slot_index() -> usize {
     id
 }
 
+/// The x2APIC ICR is an MSR, and a WRMSR to it is not serializing: the IPI
+/// can reach the target before this CPU's earlier stores (the IPI queue entry,
+/// the wake flags) are globally visible. Linux's `weak_wrmsr_fence` orders
+/// them (`mfence; lfence`) before every x2APIC ICR write. The xAPIC MMIO
+/// write is uncached and needs no such fence.
+#[inline(always)]
+fn weak_wrmsr_fence() {
+    // SAFETY: fences have no preconditions.
+    unsafe { core::arch::asm!("mfence", "lfence", options(nostack, preserves_flags)) };
+}
+
 /// `IA32_APIC_BASE` bit 10: the Local APIC is in x2APIC mode.
 ///
 /// [`LocalApicBuilder::build`] selects x2APIC whenever the CPU *supports* it
@@ -364,11 +375,17 @@ impl LocalApic {
 
     pub fn send_ipi_to(&mut self, vector: u8, dest: u32) {
         let dest = Self::icr_dest(dest);
+        if X2APIC_MODE.load(Ordering::Relaxed) {
+            weak_wrmsr_fence();
+        }
         Self::icr_write(|| unsafe { self.inner.send_ipi(vector, dest) })
     }
 
     pub fn send_nmi_to(&mut self, dest: u32) {
         let dest = Self::icr_dest(dest);
+        if X2APIC_MODE.load(Ordering::Relaxed) {
+            weak_wrmsr_fence();
+        }
         Self::icr_write(|| unsafe { self.inner.send_nmi(dest) })
     }
 

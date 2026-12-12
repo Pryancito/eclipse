@@ -349,7 +349,10 @@ impl Interrupt {
                 inner.state = InterruptState::Idle;
             }
         }
-        if inner.defer_unmask {
+        // Consumed here: left set, every later `ack` -- even one with no
+        // interrupt pending -- would unmask the line again. Zircon keeps this
+        // flag local to the one `Ack` call.
+        if core::mem::take(&mut inner.defer_unmask) {
             self.trait_.unmask();
         }
         Ok(())
@@ -468,9 +471,10 @@ impl Interrupt {
         self.last_fire_ns
             .store(kernel_hal::timer::timer_now().as_nanos() as u64, Relaxed);
         let mut inner = self.inner.lock();
-        // A handler already running on another CPU when `destroy` took it
-        // out: the interrupt is over, and must stay so (`CANCELED` to its
-        // waiters), not come back `Triggered`.
+        // A handler cloned out on another CPU just before `destroy` can still
+        // get here after it. Going on would overwrite `Destroy` with
+        // `NeedAck`/`Triggered`, queue a packet nobody will take, and let a
+        // later `ack` unmask a line that no longer has a handler.
         if inner.state == InterruptState::Destroy {
             return;
         }

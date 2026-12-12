@@ -73,27 +73,48 @@ pub fn publish_ipi_entry(cpuid: usize, reason: IpiEntry) -> bool {
     let Some(queue) = ipi_queue(cpuid) else {
         return false;
     };
-    // Reentrancy, not contention: see [`PUBLISHING`]. A publish already in
-    // flight on this CPU owns a reserved slot that only it can commit, so a
-    // nested one must not reserve a second — it would wait for a predecessor
-    // that cannot run until the nested call returns.
-    let Some(_guard) = PublishGuard::enter() else {
-        note_ipi_queue_overflow(cpuid);
-        return true;
-    };
-    let delivered = match queue.alloc_entry() {
-        Some(idx) => {
-            *queue.entry_at(idx) = reason;
-            queue.commit_entry(idx)
-        }
-        None => false,
-    };
+    // Interrupts off from reserve to commit. A reserved slot holds up every
+    // later producer on this queue until it is committed, so it must not sit
+    // reserved while this CPU runs an interrupt handler: if that handler
+    // spins on a lock whose holder is itself publishing to this queue, the
+    // holder spins in `commit_entry` for our slot and we spin for its lock —
+    // a cross-CPU deadlock no timeout breaks. Same idea as Linux's
+    // `local_irq_save` around a reserve/commit ring. Taken before the guard,
+    // so the guard's per-CPU slot is also the CPU that does the publish.
+    let was_on = crate::interrupt::intr_get();
+    if was_on {
+        crate::interrupt::intr_off();
+    }
+    let delivered = publish_irqs_off(queue, reason);
+    if was_on {
+        crate::interrupt::intr_on();
+    }
     if !delivered {
         // Queue full, or the commit lost the publish race: the receiver cannot
         // learn this entry's payload, so force its next ack to full-flush.
         note_ipi_queue_overflow(cpuid);
     }
     true
+}
+
+/// Reserve, write and commit one entry; `false` when it did not reach the
+/// queue. The caller has interrupts off (see [`publish_ipi_entry`]).
+fn publish_irqs_off(queue: &IRQueue, reason: IpiEntry) -> bool {
+    // Reentrancy, not contention: see [`PUBLISHING`]. A publish already in
+    // flight on this CPU owns a reserved slot that only it can commit, so a
+    // nested one (NMI-like paths, or a caller that re-enabled interrupts
+    // inside the window) must not reserve a second — it would wait for a
+    // predecessor that cannot run until the nested call returns.
+    let Some(_guard) = PublishGuard::enter() else {
+        return false;
+    };
+    match queue.alloc_entry() {
+        Some(idx) => {
+            *queue.entry_at(idx) = reason;
+            queue.commit_entry(idx)
+        }
+        None => false,
+    }
 }
 
 /// Per-CPU "a publish is in flight here right now".

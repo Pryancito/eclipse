@@ -52,11 +52,19 @@ fn take<G>(mut try_: impl FnMut() -> Option<G>) -> G {
     // from that disk's driver -- every boot of a served root hung so in
     // `metadata`, which asks its inode with the file's lock held.
     if zircon_object::vm::family_lock_held_here() {
+        // With interrupts off (the family lock is the kernel's own), so deaf
+        // to TLB shootdowns: a peer waiting for this CPU's ack may be what
+        // holds the lock up. Drain them now and then, as `lock::Mutex` does.
+        let mut turns: u32 = 0;
         loop {
             if let Some(guard) = try_() {
                 return guard;
             }
             core::hint::spin_loop();
+            turns = turns.wrapping_add(1);
+            if turns & 511 == 0 {
+                lock::pump();
+            }
         }
     }
     for _ in 0..SPINS {

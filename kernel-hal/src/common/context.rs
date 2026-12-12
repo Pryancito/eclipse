@@ -1535,22 +1535,35 @@ impl UserContext {
             // the (since removed) `[rbpfix]` rewrite that zeroed it. So: rip
             // and rsp only.
             if g.rip >= USER_MAX || g.rsp >= USER_MAX {
-                error!(
-                    "[ctxcheck] {} CORRUPT user ctx cpu={} ctx_addr={:#x}: rip={:#x} rsp={:#x} rbp={:#x} fsbase={:#x} \
-                     rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} \
-                     r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x} \
-                     rflags={:#x} trap_num={:#x} err={:#x}",
-                    when,
-                    crate::cpu::cpu_id(),
-                    core::ptr::addr_of!(self.0.general) as usize,
-                    g.rip, g.rsp, g.rbp, g.fsbase,
-                    g.rax, g.rbx, g.rcx, g.rdx, g.rsi, g.rdi,
-                    g.r8, g.r9, g.r10, g.r11, g.r12, g.r13, g.r14, g.r15,
-                    g.rflags, self.0.trap_num, self.0.error_code,
-                );
+                // Out of line: inlined, the report's formatting made this
+                // check (twice per trip to user mode) save every
+                // callee-saved register and reserve a frame for a path that
+                // never runs.
+                self.dbg_report_corrupt_user_ctx(when);
             }
         }
         let _ = when;
+    }
+
+    /// The report of [`Self::dbg_validate_user_ctx`], kept out of its line.
+    #[cfg(all(target_arch = "x86_64", not(feature = "libos")))]
+    #[cold]
+    #[inline(never)]
+    fn dbg_report_corrupt_user_ctx(&self, when: &str) {
+        let g = &self.0.general;
+        error!(
+            "[ctxcheck] {} CORRUPT user ctx cpu={} ctx_addr={:#x}: rip={:#x} rsp={:#x} rbp={:#x} fsbase={:#x} \
+             rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} \
+             r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x} \
+             rflags={:#x} trap_num={:#x} err={:#x}",
+            when,
+            crate::cpu::cpu_id(),
+            core::ptr::addr_of!(self.0.general) as usize,
+            g.rip, g.rsp, g.rbp, g.fsbase,
+            g.rax, g.rbx, g.rcx, g.rdx, g.rsi, g.rdi,
+            g.r8, g.r9, g.r10, g.r11, g.r12, g.r13, g.r14, g.r15,
+            g.rflags, self.0.trap_num, self.0.error_code,
+        );
     }
 
     /// DEBUG: leer el `rbp` del contexto de usuario guardado (frame pointer en

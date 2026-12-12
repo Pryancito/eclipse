@@ -428,3 +428,91 @@ fn a_walk_that_kept_no_dependencies_is_not_kept() {
     );
     assert!(!is_absent(&root, "/dcache-test/untracked-miss"));
 }
+
+/// An inode that, on its last drop, checks whether the cache's lock can be
+/// taken. On the kernel that lock is an interrupts-off spin lock, and an
+/// inode's `Drop` may flush its filesystem to a served disk, which parks the
+/// task: so no cached inode may die with the lock held.
+struct DiesUnlocked {
+    inner: Arc<dyn INode>,
+    held: Arc<core::sync::atomic::AtomicBool>,
+}
+
+impl INode for DiesUnlocked {
+    fn read_at(&self, offset: usize, buf: &mut [u8]) -> rcore_fs::vfs::Result<usize> {
+        self.inner.read_at(offset, buf)
+    }
+    fn write_at(&self, offset: usize, buf: &[u8]) -> rcore_fs::vfs::Result<usize> {
+        self.inner.write_at(offset, buf)
+    }
+    fn poll(&self) -> rcore_fs::vfs::Result<rcore_fs::vfs::PollStatus> {
+        self.inner.poll()
+    }
+    fn metadata(&self) -> rcore_fs::vfs::Result<rcore_fs::vfs::Metadata> {
+        self.inner.metadata()
+    }
+    fn as_any_ref(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+impl Drop for DiesUnlocked {
+    fn drop(&mut self) {
+        extern crate std;
+        // Another test's thread may hold the lock for a moment; this
+        // thread, holding it, never lets it go: so retry, but not for ever.
+        for _ in 0..10_000 {
+            if CACHE.try_lock().is_some() {
+                return;
+            }
+            std::thread::yield_now();
+        }
+        self.held.store(true, Ordering::SeqCst);
+    }
+}
+
+fn dies_unlocked() -> (Arc<dyn INode>, Arc<core::sync::atomic::AtomicBool>) {
+    let held = Arc::new(core::sync::atomic::AtomicBool::new(false));
+    let inode: Arc<dyn INode> = Arc::new(DiesUnlocked {
+        inner: an_inode(),
+        held: held.clone(),
+    });
+    (inode, held)
+}
+
+/// `sys_umount2` empties the cache; the next lookup drops what it held. The
+/// last reference to an unmounted filesystem's inode is often there, and
+/// its `Drop` flushes to disk: not under the cache's lock.
+#[test]
+fn an_emptied_cache_drops_its_inodes_with_the_lock_let_go() {
+    let _serial = test_globals::lock();
+    let root = an_inode();
+    let path = "/dcache-test/dies-on-clear";
+    let (inode, held) = dies_unlocked();
+    put(&root, path, &inode, &Walked::at(path));
+    drop(inode);
+    invalidate();
+    // The next touch empties the map, and with it the last reference.
+    assert!(get(&root, path, &mut Walked::default()).is_none());
+    assert!(
+        !held.load(Ordering::SeqCst),
+        "an inode died under the cache's lock"
+    );
+}
+
+/// The entry an insert replaces dies with the lock let go too.
+#[test]
+fn a_replaced_entry_dies_with_the_lock_let_go() {
+    let _serial = test_globals::lock();
+    let root = an_inode();
+    let other = an_inode();
+    let path = "/dcache-test/dies-on-replace";
+    let (inode, held) = dies_unlocked();
+    put(&root, path, &inode, &Walked::at(path));
+    drop(inode);
+    put(&root, path, &other, &Walked::at(path));
+    assert!(
+        !held.load(Ordering::SeqCst),
+        "a replaced inode died under the cache's lock"
+    );
+}
