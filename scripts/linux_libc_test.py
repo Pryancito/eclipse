@@ -277,6 +277,13 @@ def main():
                     output = self.output
                     self.output = ""
                 if not up:
+                    # The submodule's `run_qemu`, replaced by
+                    # `CompletionRunner.run_qemu`, said this case apart.
+                    if self.zcore_proc.poll() is not None:
+                        raise RuntimeError(
+                            "QEMU exited during startup with status "
+                            f"{self.zcore_proc.returncode}:\n{output}"
+                        )
                     raise RuntimeError(
                         f"no guest prompt within {PROMPT_TIMEOUT}s of QEMU starting:\n{output}"
                     )
