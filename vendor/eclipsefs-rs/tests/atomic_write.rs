@@ -62,6 +62,11 @@ fn what_atomic_writes_refuse() {
     let n = fs.create(root, "n", FileKind::Regular, 0o644, 0).unwrap();
     fs.set_flags(n, FL_NOCOW).unwrap();
     assert!(!fs.atomic_write_supported(n).unwrap());
+    // Asked shared (as `statx` asks), the same answers, the flag set just
+    // now included.
+    assert_eq!(fs.atomic_write_supported_shared(f), Ok(Some(true)));
+    assert_eq!(fs.atomic_write_supported_shared(d), Ok(Some(false)));
+    assert_eq!(fs.atomic_write_supported_shared(n), Ok(Some(false)));
     assert!(matches!(
         fs.write_atomic(n, 0, &[1u8; 4096]),
         Err(Error::Unsupported(_))

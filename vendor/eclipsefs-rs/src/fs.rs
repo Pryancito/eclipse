@@ -554,6 +554,15 @@ impl EclipseFS {
         }
     }
 
+    /// [`Self::atomic_write_supported`] through `&self`, for a holder of
+    /// the shared lock: `None` when it cannot be told that way.
+    pub fn atomic_write_supported_shared(&self, ino: u64) -> Result<Option<bool>> {
+        match &self.driver {
+            Driver::V3(_) => Ok(Some(false)),
+            Driver::V4(fs) => fs.atomic_write_supported_shared(ino),
+        }
+    }
+
     /// `RWF_ATOMIC`: write all of `data` or nothing, untorn by a crash (at
     /// most [`ATOMIC_WRITE_MAX`](crate::cow::ATOMIC_WRITE_MAX) bytes).
     pub fn write_atomic(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<usize> {

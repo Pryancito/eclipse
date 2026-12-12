@@ -69,6 +69,19 @@ impl CowFs {
         Ok(Some(s))
     }
 
+    /// [`atomic_write_supported`](Self::atomic_write_supported) through
+    /// `&self`; `None` when the inode's subvolume is not loaded.
+    pub fn atomic_write_supported_shared(&self, h: u64) -> Result<Option<bool>> {
+        let (sv, ino) = split(h);
+        let Some((root, item)) = self.root_shared(sv) else {
+            return Ok(None);
+        };
+        let i = self.inode_shared(root, item, ino)?;
+        Ok(Some(
+            i.kind() == FileKind::Regular && i.flags & FL_NOCOW as u64 == 0,
+        ))
+    }
+
     /// Move the nodes the shared calls read into the node cache, which they
     /// read without a lock (see `Store::adopt_shared`).
     pub fn adopt_shared(&mut self) {
