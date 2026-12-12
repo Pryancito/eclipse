@@ -116,6 +116,20 @@ pub fn broken(csts: u32) -> Option<&'static str> {
     }
 }
 
+/// Bytes one command moves at most, for a controller whose Identify says
+/// `mdts` (a power of two in 4 KiB pages, 0 for no limit): never more than
+/// the window. A shift as large as the word, or one that moves every bit
+/// off its top, was a cap of 0 bytes, and the first request divided by it.
+pub fn max_xfer(mdts: u8) -> usize {
+    match mdts {
+        0 => DATA_MAX,
+        m => PAGE
+            .checked_shl(m as u32)
+            .filter(|&n| n >= PAGE)
+            .map_or(DATA_MAX, |n| n.min(DATA_MAX)),
+    }
+}
+
 /// One submission queue entry, as the controller reads it (§4.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Command {
@@ -418,10 +432,7 @@ impl Nvme {
                 "namespace {NSID} has blocks of 2^{lbads} bytes; this driver serves 512"
             ));
         }
-        let max_xfer = match mdts {
-            0 => DATA_MAX,
-            m => (PAGE << m).min(DATA_MAX),
-        };
+        let max_xfer = max_xfer(mdts);
         // The I/O completion queue, with vector 0 when there is an
         // interrupt to sleep on; then its submission queue.
         let ien = interrupt.is_some() as u32;
@@ -763,6 +774,19 @@ mod tests {
             1,
             "a flush is one command"
         );
+    }
+
+    #[test]
+    fn mdts_is_pages_as_a_power_of_two_capped_at_the_window() {
+        assert_eq!(max_xfer(0), DATA_MAX, "no limit");
+        assert_eq!(max_xfer(1), 2 * PAGE);
+        assert_eq!(max_xfer(5), 128 * 1024);
+        assert_eq!(max_xfer(8), DATA_MAX);
+        assert_eq!(max_xfer(9), DATA_MAX);
+        // Shifts that would take every bit off the top, or the whole word.
+        for m in [52, 53, 63, 64, 200, 255] {
+            assert_eq!(max_xfer(m), DATA_MAX, "mdts {m}");
+        }
     }
 
     #[test]
