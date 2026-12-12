@@ -176,10 +176,13 @@ fn a_challenge_over_tcp_is_answered_only_when_visible_and_in_the_network() {
         visible,
     ];
     let n = estados.len();
+    // The server's clock stands still: "too often" is about the answers
+    // counted, not about how long a loaded runner takes to sign seven of
+    // them.
     let servidor = std::thread::spawn(move || {
         let cupo = std::sync::Mutex::new(Cupo::default());
         for (st, yo) in l.incoming().take(n).zip(estados) {
-            let _ = atiende(&mut st.unwrap(), &yo, &cupo);
+            let _ = atiende(&mut st.unwrap(), &yo, &cupo, hoy);
         }
     });
     let ip: Ipv4Addr = [127, 0, 0, 1].into();
@@ -225,6 +228,22 @@ fn answers_to_one_address_are_capped() {
     assert_eq!(n, MAX_RESPUESTAS as usize);
     assert!(c.cabe(ip, AHORA + 10), "the next ten seconds");
     assert!(c.cabe([192, 168, 1, 51].into(), AHORA), "another address");
+}
+
+#[test]
+fn the_cap_holds_across_a_multiple_of_ten_seconds() {
+    let mut c = Cupo::default();
+    let ip: Ipv4Addr = [192, 168, 1, 50].into();
+    let antes = AHORA - AHORA % 10 + 9;
+    let n = (0..MAX_RESPUESTAS).filter(|_| c.cabe(ip, antes)).count();
+    assert_eq!(n, MAX_RESPUESTAS as usize);
+    assert!(!c.cabe(ip, antes + 1), "one second later is the same ten seconds");
+    assert!(!c.cabe(ip, antes + 9));
+    assert!(c.cabe(ip, antes + 10), "ten seconds after the first");
+    // An answer from before the clock was set back does not hold it up.
+    let mut c = Cupo::default();
+    (0..MAX_RESPUESTAS).for_each(|_| assert!(c.cabe(ip, AHORA + 3600)));
+    assert!(c.cabe(ip, AHORA));
 }
 
 #[test]
