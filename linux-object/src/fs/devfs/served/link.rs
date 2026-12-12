@@ -243,11 +243,19 @@ impl Link {
     /// Nothing is asked on this link again. Whether this was the first to
     /// close it.
     pub fn close(&self) -> bool {
-        let first = !self.dead.swap(true, Ordering::AcqRel);
+        // SeqCst: the other half of the look a parked request takes after
+        // `park_here`.
+        let first = !self.dead.swap(true, Ordering::SeqCst);
         let fifo = self.fifo.lock().take();
         if let Some(fifo) = fifo {
             let object: Arc<dyn KernelObject> = fifo;
             object.signal_set(LEFT);
+        }
+        // `LEFT` is no signal a parked request's `KickOn` reacts to, and a
+        // hung server's FIFO raises nothing: kick them, or each sees the
+        // link dead only when its CPU next comes out of a halt.
+        for parked in &self.parked[..self.slots] {
+            parked.kick();
         }
         first
     }
@@ -549,7 +557,9 @@ impl Link {
             // whenever the CPU had nothing else to do, it kept the CPU
             // turning in the scheduler for as long as the driver took.
             self.parked[slot].park_here();
-            if self.state[slot].load(Ordering::SeqCst) != ANSWERED {
+            if self.state[slot].load(Ordering::SeqCst) != ANSWERED
+                && !self.dead.load(Ordering::SeqCst)
+            {
                 until_kicked(&mut away);
                 trip.turns += 1;
             }

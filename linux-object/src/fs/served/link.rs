@@ -205,7 +205,9 @@ impl Link {
 
     /// The server is gone. Whether this is the first to say so.
     fn die(&self) -> bool {
-        let first = !self.dead.swap(true, Ordering::AcqRel);
+        // SeqCst: the other half of the look a parked request takes after
+        // `park_here` (see `close`).
+        let first = !self.dead.swap(true, Ordering::SeqCst);
         if first {
             self.died_at.store(now_ms().max(1), Ordering::Release);
         }
@@ -257,6 +259,12 @@ impl Link {
             // (`loader::linux::fs_serve`) lets go of it too.
             let object: Arc<dyn KernelObject> = fifo;
             object.signal_set(LEFT);
+        }
+        // `LEFT` is no signal a parked request's `KickOn` reacts to, and a
+        // hung server's FIFO raises nothing: kick them, or each sees the
+        // link dead only when its CPU next comes out of a halt.
+        for parked in &self.parked[..self.slots] {
+            parked.kick();
         }
     }
 
@@ -460,7 +468,9 @@ impl Link {
             // The CPU may halt meanwhile, so the answer is looked at once
             // more with the slot saying where to kick.
             self.parked[slot].park_here();
-            if self.state[slot].load(Ordering::SeqCst) != ANSWERED {
+            if self.state[slot].load(Ordering::SeqCst) != ANSWERED
+                && !self.dead.load(Ordering::SeqCst)
+            {
                 until_kicked(&mut away);
             }
             self.parked[slot].leave();
