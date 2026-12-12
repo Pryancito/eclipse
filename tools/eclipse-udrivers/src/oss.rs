@@ -302,10 +302,14 @@ impl Dsp {
         self.next_fh = self.next_fh.wrapping_add(1).max(1);
         self.open = Some(fh);
         s.owner = Some(Owner::Dsp(fh));
-        // Every open starts from OSS's defaults; what the last one queued
-        // plays on, unless this one asks for another rate.
+        // Every open starts from OSS's defaults, the rate (8 kHz) too: one
+        // that writes without asking for a rate is played at 8 kHz, not at
+        // the last open's. What the last one queued plays on, unless this
+        // one plays at another rate (the stream's changes at its first
+        // write, `play`, or at its `SPEED`).
         self.format = AFMT_U8;
         self.channels = 1;
+        self.rate = 8000;
         self.optr_played = s.ring.played;
         self.said = self.readiness(s);
         Ok((fh, self.said))
