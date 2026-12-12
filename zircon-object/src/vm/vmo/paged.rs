@@ -1,8 +1,8 @@
 use {
     super::*,
     crate::util::block_range::BlockIter,
-    alloc::collections::BTreeMap,
     alloc::collections::VecDeque,
+    alloc::collections::{btree_map::Entry, BTreeMap},
     alloc::sync::{Arc, Weak},
     alloc::vec::Vec,
     core::cell::{Ref, RefCell, RefMut, UnsafeCell},
@@ -527,6 +527,14 @@ pub struct VMObjectPaged {
     /// object has not read yet (see [`FillNeed`]): a page read from it
     /// outside the family lock under an older value is read again.
     fill_epoch: AtomicU64,
+    /// Whether this object has ever had a source or a cache of its own:
+    /// [`VMObjectTrait::is_file_backed_or_borrower`] without the family lock.
+    /// The page-fault path asks it on every fault, anonymous ones included,
+    /// and the lock it took to read two `Option`s was an eighth of what an
+    /// anonymous fault cost. Only ever set: a source moves away from an object
+    /// only into a hidden node (`create_child`), and the answer then is a
+    /// best-effort prefill that finds nothing to do, as it did before.
+    may_fill: core::sync::atomic::AtomicBool,
 }
 
 /// We always lock the lock before access to the Refcell, so it is actually sync
@@ -854,6 +862,7 @@ impl VMObjectPaged {
             VMO_HIDDEN_CREATED.fetch_add(1, Ordering::Relaxed);
         }
         let cache_ref = inner.cache.as_ref().map(|(cache, _, _)| cache.clone());
+        let may_fill = inner.source.is_some() || inner.cache.is_some();
         let obj = Arc::new(VMObjectPaged {
             lock: lock_ref.unwrap_or_else(|| Arc::new(Mutex::new(()))),
             inner: RefCell::new(inner),
@@ -864,6 +873,7 @@ impl VMObjectPaged {
             decommit_end: AtomicU64::new(0),
             cache_ref,
             fill_epoch: AtomicU64::new(0),
+            may_fill: core::sync::atomic::AtomicBool::new(may_fill),
         });
         obj.inner.borrow_mut().self_ref = Arc::downgrade(&obj);
         obj
@@ -1803,8 +1813,7 @@ impl VMObjectTrait for VMObjectPaged {
     }
 
     fn is_file_backed_or_borrower(&self) -> bool {
-        let inner = self.get_inner();
-        inner.source.is_some() || inner.cache.is_some()
+        self.may_fill.load(Ordering::Relaxed)
     }
 
     fn set_shared(&self) {
@@ -2228,6 +2237,34 @@ impl VMObjectPagedInner {
         child: &WeakRef,
         range_changes: &mut Deferred,
     ) -> ZxResult<CommitResult> {
+        // A root that is not part of a copy-on-write tree, which is what every
+        // anonymous mapping is: one search of `frames` answers the fault,
+        // where the general path below takes two (three for a page already
+        // there). What it answers is exactly what that path would: a missing
+        // page with no source and no cache is demand-zero, and a page of its
+        // own is handed back as it is. A shared frame (`flat_cow`) that a
+        // write has to copy goes on to the general path.
+        if self.parent.is_none() && !self.type_.is_hidden() && page_idx < self.size / PAGE_SIZE {
+            let no_fill = self.source.is_none() && self.cache.is_none();
+            match self.frames.entry(page_idx) {
+                Entry::Vacant(slot) if no_fill => {
+                    if !flags.contains(MMUFlags::WRITE) {
+                        return Ok(CommitResult::Ref(kernel_hal::mem::ZERO_FRAME.paddr()));
+                    }
+                    let frame = PhysFrame::new_user_zero().ok_or(ZxError::NO_MEMORY)?;
+                    let paddr = frame.paddr();
+                    slot.insert(PageState::new(frame));
+                    return Ok(CommitResult::Ref(paddr));
+                }
+                Entry::Occupied(page)
+                    if !flags.contains(MMUFlags::WRITE)
+                        || matches!(page.get().frame, PageFrame::Own(_)) =>
+                {
+                    return Ok(CommitResult::Ref(page.get().frame.paddr()));
+                }
+                _ => {}
+            }
+        }
         // special case
         let no_parent = self.parent.is_none();
         let no_frame = !self.frames.contains_key(&page_idx);
@@ -2775,6 +2812,9 @@ impl VMObjectPagedInner {
         // along so its still-uncommitted pages keep resolving from the file.
         if child.source.is_none() {
             child.source = self.source.take();
+            if child.source.is_some() {
+                arc_child.may_fill.store(true, Ordering::Relaxed);
+            }
         }
         drop_crumb(6); // about to overwrite sibling.parent
                        // The sibling's old parent Arc (this hidden node) is kept alive by the
