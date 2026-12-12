@@ -525,9 +525,12 @@ impl Nvme {
         let deadline = started + IO_TIMEOUT_NS;
         let mut looking = self.interrupt.is_none() || self.look.try_look();
         let mut turns = 1u32;
+        // Completions taken since the head doorbell was last written.
+        let mut unreleased = false;
         while want > 0 {
             while let Some(c) = self.io.peek() {
                 self.io.pop();
+                unreleased = true;
                 on(c);
                 want -= 1;
                 if want == 0 {
@@ -539,6 +542,19 @@ impl Nvme {
             }
             match self.interrupt {
                 Some(irq) if !looking => {
+                    // The entries taken so far go back before the sleep. With
+                    // pin-based or single-message MSI interrupts the
+                    // controller holds the vector asserted while any entry is
+                    // unacknowledged, and sends no new message for the
+                    // completions still to come until the head doorbell
+                    // clears it (NVMe 1.4 §7.5.1.1): a batch answered in two
+                    // goes slept through to the health look, a second later.
+                    // A level line stayed up and woke the wait at once, over
+                    // and over.
+                    if unreleased {
+                        self.io.release(&self.regs);
+                        unreleased = false;
+                    }
                     let now = now_ns();
                     if now >= deadline {
                         return Err(self.hung(want));
@@ -571,7 +587,9 @@ impl Nvme {
         if looking && self.interrupt.is_some() {
             self.look.done(true);
         }
-        self.io.release(&self.regs);
+        if unreleased {
+            self.io.release(&self.regs);
+        }
         Ok(())
     }
 }
