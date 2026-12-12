@@ -100,6 +100,19 @@ impl CowFs {
         if i.kind() != FileKind::Regular || super::frozen(&i) {
             return Ok(None);
         }
+        // The rest of what `write` refuses before it changes anything: a
+        // write kept for later must not be found wrong only at the flush,
+        // where its error has no caller to go to and the bytes are lost.
+        // An encrypted file whose keys are not at hand (`NoKey`, or keys
+        // the exclusive path derives first), a metadata reserve down to
+        // the commit's half (`NoSpace` from `growable`), and a mount that
+        // aborted its transaction (`Io`).
+        if self.aborted
+            || !self.sp.meta_headroom_now()
+            || (i.flags & FL_ENCRYPT as u64 != 0 && !self.keyring.files.contains_key(&(sv, ino)))
+        {
+            return Ok(None);
+        }
         Ok(Some(i.size))
     }
 
