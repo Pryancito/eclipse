@@ -756,3 +756,60 @@ fn an_event_left_on_the_ring_is_pending() {
     f.x.service();
     assert!(!f.x.pending());
 }
+
+/// A request with no data stage to device `slot` of `f`: where its setup
+/// and status TRBs go.
+fn next_control(f: &Fake, slot: u8) -> (u64, u64) {
+    let d = &f.x.devices[f.x.device(slot).unwrap()];
+    let setup = d.ep0.daddr + d.ep0.at.enq as u64 * 16;
+    (setup, setup + 16)
+}
+
+const SET_IDLE: Setup = Setup {
+    request_type: 0x21,
+    request: HID_SET_IDLE,
+    value: 0,
+    index: 0,
+    length: 0,
+};
+
+#[test]
+fn what_an_earlier_request_said_is_no_answer_to_this_one() {
+    let mut f = fake(64 * 1024);
+    f.device(2);
+    // A request stopped before: its endpoint says so, after the fact.
+    f.x.stash
+        .push_back([0x40, 0, 26 << 24, EV_TRANSFER << 10 | 2 << 24 | 1 << 16]);
+    let (_, status) = next_control(&f, 2);
+    f.transfer(2, 1, status, CC_SUCCESS);
+    let d = f.x.device(2).unwrap();
+    assert_eq!(f.x.control(d, SET_IDLE, &[]), Ok(0));
+}
+
+#[test]
+fn a_request_that_never_ends_is_taken_off_the_ring() {
+    let mut f = fake(64 * 1024);
+    f.device(2);
+    let stop = f.next_command();
+    let a = f.answer_when_queued(stop, CC_SUCCESS, 2);
+    let b = f.answer_when_queued(stop + 16, CC_CONTEXT_STATE, 2);
+    let c = f.answer_when_queued(stop + 32, CC_SUCCESS, 2);
+    let d = f.x.device(2).unwrap();
+    assert!(f.x.control(d, SET_IDLE, &[]).is_err());
+    for t in [a, b, c] {
+        t.join().unwrap();
+    }
+    // SAFETY: the three commands' entries of the command ring.
+    let cmds: Vec<Trb> = (0..3)
+        .map(|k| unsafe {
+            let i = ((stop - f.x.cmd.daddr) / 16) as usize + k;
+            f.x.cmd.ptr.add(i).read()
+        })
+        .collect();
+    assert_eq!(trb_type(&cmds[0]), TRB_STOP_EP);
+    assert_eq!(trb_type(&cmds[2]), TRB_SET_TR_DEQUEUE);
+    assert_eq!(cmds[2][3] >> 16 & 0x1f, 1, "endpoint 0");
+    // The ring starts again where the next request goes.
+    let deq = cmds[2][0] as u64 | (cmds[2][1] as u64) << 32;
+    assert_eq!(deq, f.x.devices[d].ep0.dequeue());
+}

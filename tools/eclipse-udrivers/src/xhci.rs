@@ -1390,7 +1390,7 @@ impl Xhci {
             // SAFETY: the device's page, `len` <= 4096 bytes of it.
             unsafe { ptr::copy_nonoverlapping(out.as_ptr(), d.buf.0, out.len().min(len)) };
         }
-        d.ep0.push(s.trb());
+        let setup_at = d.ep0.push(s.trb());
         let mut data_at = None;
         if len > 0 {
             let dir = if s.device_in() { TRB_DIR_IN } else { 0 };
@@ -1413,11 +1413,25 @@ impl Xhci {
         self.ring_doorbell(slot, 1);
         let mut moved = len;
         loop {
-            let ev = self.wait_event("a control transfer", |e| {
+            let ev = match self.wait_event("a control transfer", |e| {
                 trb_type(e) == EV_TRANSFER && (e[3] >> 24) as u8 == slot && (e[3] >> 16 & 0x1f) == 1
-            })?;
+            }) {
+                Ok(ev) => ev,
+                Err(e) => {
+                    // Left on the ring, the request would hold every later
+                    // one behind it (an LED, a hub's port status), each
+                    // timing out in turn with the controller held.
+                    let deq = self.devices[dev].ep0.dequeue();
+                    self.restart_endpoint(slot, 1, deq);
+                    return Err(e);
+                }
+            };
             let at = ev[0] as u64 | (ev[1] as u64) << 32;
             let cc = ev[2] >> 24;
+            if at != setup_at && Some(at) != data_at && at != status_at {
+                // An earlier request's: one stopped, or cut short.
+                continue;
+            }
             if Some(at) == data_at && cc == CC_SHORT {
                 moved = len - (ev[2] & 0xff_ffff) as usize;
                 continue;
@@ -1967,6 +1981,14 @@ impl Xhci {
         let d = self.disks.get(k)?.as_ref()?;
         let (slot, ep) = (d.slot, if device_in { &d.bulk_in } else { &d.bulk_out });
         let (dci, deq) = (ep.dci, ep.ring.dequeue());
+        self.restart_endpoint(slot, dci, deq);
+        Some((slot, dci))
+    }
+
+    /// Endpoint `dci` of device `slot` stopped, or reset if it halted,
+    /// and started again at `deq`, past whatever it still had queued; what
+    /// it said of those is no news of what is queued next.
+    fn restart_endpoint(&mut self, slot: u8, dci: u8, deq: u64) {
         let at = (slot as u32) << 24 | (dci as u32) << 16;
         // A halted endpoint is reset; a running one, with transfers left on
         // its ring, is stopped. Whichever it was refuses the other.
@@ -1981,7 +2003,11 @@ impl Xhci {
                 TRB_SET_TR_DEQUEUE << 10 | at,
             ],
         );
-        Some((slot, dci))
+        self.stash.retain(|e| {
+            !(trb_type(e) == EV_TRANSFER
+                && (e[3] >> 24) as u8 == slot
+                && (e[3] >> 16 & 0x1f) as u8 == dci)
+        });
     }
 
     /// SCSI command `cdb` on disk `k`, with `len` bytes of data at
