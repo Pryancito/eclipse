@@ -262,6 +262,37 @@ mod tests {
     }
 
     #[test]
+    fn a_switch_to_the_table_already_loaded_skips_the_flush_and_nothing_else() {
+        // The skip compares the incoming page-base value with the one read
+        // for the save and branches past the write and the invalidation --
+        // and only past those: the label must come after the flush and before
+        // the first register restore.
+        for (arch, cmp, branch, write, flush, restore) in [(
+            "aarch64",
+            "cmp     x9, x2",
+            "b.eq    1f",
+            "msr     ttbr0_el1, x9",
+            "tlbi    vmalle1",
+            "ldp     d8, d9, [x1, #112]",
+        )] {
+            let l = LAYOUTS.iter().find(|l| l.arch == arch).unwrap();
+            let code = instructions(l.source);
+            let lines: Vec<&str> = code.lines().map(str::trim).collect();
+            let at = |s: &str| {
+                lines
+                    .iter()
+                    .position(|l| *l == s)
+                    .unwrap_or_else(|| panic!("{arch}: no `{s}`"))
+            };
+            let label = at("1:");
+            assert!(at(cmp) <= at(branch), "{arch}: branch before compare");
+            assert!(at(branch) < at(write), "{arch}: write before the branch");
+            assert!(at(flush) < label, "{arch}: the skip lands before the flush");
+            assert!(label < at(restore), "{arch}: the skip jumps over a restore");
+        }
+    }
+
+    #[test]
     fn no_switch_invalidates_by_an_address_it_never_computed() {
         // The shape of the bug, said as a rule: `tlbi va...` takes a virtual
         // address, and the only register in reach at that point holds the root

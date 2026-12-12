@@ -24,6 +24,16 @@ switch:
         stp     x19, x20, [x0, #-16]!
 
         ldr     x9, [x1, #104]
+        // Same table as the one loaded (x2, read above): nothing to switch
+        // and nothing gone stale, so no flush. Most switches are between the
+        // runtime and an executor running the same process, and each of them
+        // used to wipe this PE's whole TLB. Translations of a table that
+        // stays loaded are the shootdown's to invalidate, and a debt the
+        // lazy-TLB path left to this CPU is paid by `take_up_user_paging`
+        // before any thread touches user memory -- neither relied on this
+        // flush. Flags are caller-saved, so the compare needs no restore.
+        cmp     x9, x2
+        b.eq    1f
         msr     ttbr0_el1, x9
         // The write must take effect before the invalidation below, or the
         // walker may refill the TLB from the old table after it: a direct
@@ -48,7 +58,7 @@ switch:
         tlbi    vmalle1
         dsb     nsh
         isb
-
+1:
         ldp     d8, d9, [x1, #112]
         ldp     d10, d11, [x1, #128]
         ldp     d12, d13, [x1, #144]
