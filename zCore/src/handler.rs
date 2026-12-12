@@ -519,6 +519,10 @@ impl KernelHandler for ZcoreKernelHandler {
         memory::stats()
     }
 
+    fn memory_reserve(&self) -> usize {
+        memory::frame_reserve()
+    }
+
     /// The fixed kernel heap, the arena whose exhaustion ends the machine:
     ///
     ///     [PANIC] cpu=10 ... memory allocation of 24576 bytes failed

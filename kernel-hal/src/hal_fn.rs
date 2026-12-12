@@ -116,6 +116,12 @@ hal_fn_def! {
             (0, 0)
         }
 
+        /// Free RAM userspace may never take; see
+        /// `KernelHandler::memory_reserve`.
+        pub fn memory_reserve() -> usize {
+            0
+        }
+
         /// Kernel heap usage: (used_bytes, total_bytes). Frames are
         /// `memory_usage`; this is the fixed arena whose exhaustion panics.
         pub fn kernel_heap_usage() -> (usize, usize) {

@@ -47,6 +47,14 @@ pub trait KernelHandler: Send + Sync + 'static {
         (0, 0)
     }
 
+    /// Bytes of the free RAM in [`memory_usage`](Self::memory_usage) that
+    /// userspace may never take (the kernel's frame reserve). Free, but not
+    /// available: `MemAvailable` leaves it out, as Linux leaves out
+    /// `totalreserve_pages`.
+    fn memory_reserve(&self) -> usize {
+        0
+    }
+
     /// Kernel HEAP usage: `(used_bytes, total_bytes)`.
     ///
     /// Distinct from [`memory_usage`](KernelHandler::memory_usage), which is
