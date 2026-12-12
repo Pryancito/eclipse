@@ -2552,6 +2552,10 @@ async fn mount_fstab(root: &Arc<MNode>) {
                         let mount_source = source;
                         let opts = mount_state::build_options_string(flags, options);
                         register_mount(mount_source, target, fstype_parsed, &opts, Some(state));
+                        // This pass runs after init has started (the deferred
+                        // mounts, a root found late): paths looked up under
+                        // the target before were the directory under it.
+                        dcache::invalidate();
                         info!(
                             "mount_fstab: successfully mounted {:?} to {:?}",
                             mount_source, target
