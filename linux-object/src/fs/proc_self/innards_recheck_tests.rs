@@ -47,9 +47,11 @@ fn an_open_fd_dir_stops_answering_once_the_target_is_no_longer_readable() {
 
         let dir = ProcSelfFdDir {
             process: target.clone(),
+            listing: Default::default(),
         };
         let info = ProcFdInfoDir {
             process: target.clone(),
+            listing: Default::default(),
         };
         let root = ProcessLink::new(target.id(), Held::Root, "/");
         assert!((2..10).any(|i| dir.get_entry(i).as_deref() == Ok(name.as_str())));

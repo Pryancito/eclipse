@@ -2957,7 +2957,10 @@ impl LinuxProcess {
                 .map(|t| t.proc().clone())
                 .ok_or(LxError::ENOENT)?;
             in_proc_self(walked, format_args!("fd"));
-            return Ok(Arc::new(proc_self::ProcSelfFdDir { process: proc }));
+            return Ok(Arc::new(proc_self::ProcSelfFdDir {
+                process: proc,
+                listing: Default::default(),
+            }));
         }
         let (fd_dir_path, fd_name) = split_path(path);
         if fd_dir_path == "/proc/self/fd" {

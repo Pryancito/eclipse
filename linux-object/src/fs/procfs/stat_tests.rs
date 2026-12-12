@@ -138,6 +138,7 @@ fn an_entry_of_fd_is_listed_under_the_number_lstat_gives_it() {
     }
     let dir = ProcSelfFdDir {
         process: proc.clone(),
+        listing: Default::default(),
     };
     let mut seen = Vec::new();
     for id in 2.. {
@@ -163,6 +164,7 @@ fn an_entry_of_fd_is_listed_under_the_number_lstat_gives_it() {
         .unwrap();
     let (theirs, _) = ProcSelfFdDir {
         process: other.clone(),
+        listing: Default::default(),
     }
     .get_entry_with_metadata(2)
     .unwrap();
@@ -175,6 +177,7 @@ fn the_size_of_fd_is_how_many_descriptors_are_open() {
     let lp = proc.linux();
     let dir = ProcSelfFdDir {
         process: proc.clone(),
+        listing: Default::default(),
     };
     let before = lp.get_files().unwrap().len();
     assert_eq!(sized(&dir), (before, 0, 1024));
@@ -200,6 +203,7 @@ fn the_directories_of_proc_have_blocks_of_1024() {
         }),
         Arc::new(ProcFdInfoDir {
             process: proc.clone(),
+            listing: Default::default(),
         }),
         Arc::new(ProcRootINode),
         ProcRootINode.find("sys").unwrap(),
@@ -213,6 +217,7 @@ fn the_directories_of_proc_have_blocks_of_1024() {
         .unwrap();
     let info = ProcFdInfoDir {
         process: proc.clone(),
+        listing: Default::default(),
     }
     .find(&alloc::format!("{}", i32::from(fd)))
     .unwrap();

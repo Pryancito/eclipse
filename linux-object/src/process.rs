@@ -2970,6 +2970,14 @@ impl LinuxProcess {
         Ok(inner.files.clone())
     }
 
+    /// The open descriptor numbers, in order: what a listing of
+    /// `/proc/<pid>/fd` walks, without cloning every open file's `Arc`.
+    pub fn fd_numbers(&self) -> Vec<FileDesc> {
+        let mut fds: Vec<FileDesc> = self.inner.lock().files.keys().copied().collect();
+        fds.sort_unstable();
+        fds
+    }
+
     /// How many descriptors are open.
     pub fn file_count(&self) -> usize {
         self.inner.lock().files.len()

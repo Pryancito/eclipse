@@ -1113,12 +1113,14 @@ impl INode for ProcPidDirINode {
                 self.check_read_innards()?;
                 Ok(Arc::new(super::proc_self::ProcSelfFdDir {
                     process: self.process().ok_or(FsError::EntryNotFound)?,
+                    listing: Default::default(),
                 }))
             }
             "fdinfo" => {
                 self.check_read_innards()?;
                 Ok(Arc::new(super::proc_self::ProcFdInfoDir {
                     process: self.process().ok_or(FsError::EntryNotFound)?,
+                    listing: Default::default(),
                 }))
             }
             "comm" => Ok(Arc::new(ProcPidFileINode {
@@ -5046,6 +5048,7 @@ mod proc_inode_tests {
         .unwrap();
         let fd_dir = super::super::proc_self::ProcSelfFdDir {
             process: proc.clone(),
+            listing: Default::default(),
         };
         let inode = fd_dir.metadata().unwrap().inode;
         assert_eq!(inode, pid_inode(4501, PID_FD_DIR_SLOT));

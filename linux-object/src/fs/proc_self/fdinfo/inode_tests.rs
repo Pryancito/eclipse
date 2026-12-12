@@ -67,6 +67,7 @@ fn the_directory_has_two_links_and_its_files_have_no_length() {
     let proc = a_process(7731);
     let dir = ProcFdInfoDir {
         process: proc.clone(),
+        listing: Default::default(),
     };
     let meta = dir.metadata().unwrap();
     assert_eq!(meta.type_, FileType::Dir);
