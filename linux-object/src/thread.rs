@@ -705,13 +705,20 @@ fn release_robust_locks_of(thread: &Thread) {
         };
         // Retry on a lost race, as Linux's `handle_futex_death` does: the
         // word can still change under us while this thread is dying.
+        // Both accesses are fault-tolerant (`kernel_hal::uaccess`): a word
+        // unmapped since the check above skips this lock, as Linux's
+        // `get_user` failure does.
         loop {
-            let uval = futex.load();
+            let Ok(uval) = futex.load() else {
+                break;
+            };
             match robust_death_action(uval, tid) {
                 RobustDeath::NotOurs => break,
                 RobustDeath::Died { new_value, wake } => {
-                    if futex.compare_exchange(uval, new_value).is_err() {
-                        continue;
+                    match futex.compare_exchange(uval, new_value) {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(_)) => continue,
+                        Err(_) => break,
                     }
                     if wake {
                         futex.wake(1);

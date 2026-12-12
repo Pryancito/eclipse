@@ -664,7 +664,7 @@ impl Syscall<'_> {
                         }
                     }
                     retry = true;
-                    let cur = futex.load();
+                    let cur = futex.load().map_err(futex_err)?;
                     let owner = cur & FUTEX_TID_MASK;
                     if owner == 0 {
                         // Free (possibly with WAITERS / OWNER_DIED still set):
@@ -692,7 +692,8 @@ impl Syscall<'_> {
                             futex.compare_exchange(cur, kept | FUTEX_WAITERS)
                         } else {
                             futex.compare_exchange_by_waiters(cur, kept | FUTEX_WAITERS, kept)
-                        };
+                        }
+                        .map_err(futex_err)?;
                         if new.is_ok() {
                             return Ok(0);
                         }
@@ -715,7 +716,12 @@ impl Syscall<'_> {
                     // Contended: publish FUTEX_WAITERS so the owner's unlock
                     // comes through FUTEX_UNLOCK_PI, then sleep on the word.
                     let contended = cur | FUTEX_WAITERS;
-                    if cur != contended && futex.compare_exchange(cur, contended).is_err() {
+                    if cur != contended
+                        && futex
+                            .compare_exchange(cur, contended)
+                            .map_err(futex_err)?
+                            .is_err()
+                    {
                         continue;
                     }
                     let future = futex.wait(contended);
@@ -763,13 +769,13 @@ impl Syscall<'_> {
                         Err(ZxError::BAD_STATE) => continue,
                         Err(ZxError::TIMED_OUT) => return Err(LxError::ETIMEDOUT),
                         Err(ZxError::CANCELED) => return Err(LxError::EINTR),
-                        Err(e) => return Err(e.into()),
+                        Err(e) => return Err(futex_err(e)),
                     }
                 }
             }
             FUTEX_UNLOCK_PI => {
                 let tid = (self.thread.id() as i32) & FUTEX_TID_MASK;
-                if futex.load() & FUTEX_TID_MASK != tid {
+                if futex.load().map_err(futex_err)? & FUTEX_TID_MASK != tid {
                     // Only the owner may unlock (Linux: EPERM).
                     return Err(LxError::EPERM);
                 }
@@ -777,7 +783,10 @@ impl Syscall<'_> {
                 // a waiter queued leave `FUTEX_WAITERS` + owner 0 and wake one
                 // of them; with nobody queued clear the word entirely so the
                 // next lock is a pure-userspace CAS again.
-                if futex.store_by_waiters(FUTEX_WAITERS, 0) {
+                if futex
+                    .store_by_waiters(FUTEX_WAITERS, 0)
+                    .map_err(futex_err)?
+                {
                     futex.wake(1);
                 }
                 Ok(0)
@@ -798,7 +807,7 @@ impl Syscall<'_> {
                 let timeout = crate::narrow::narrow_get_if_not_null(abi32, &timeout_addr)?
                     .map(|timeout| timeout.try_into_duration())
                     .transpose()?;
-                if !futex.value_eq(val as i32) {
+                if !futex.value_eq(val as i32).map_err(futex_err)? {
                     return Err(LxError::EAGAIN);
                 }
                 // FUTEX_WAIT_BITSET with a mask is approximated as match-any;
@@ -916,9 +925,9 @@ impl Syscall<'_> {
                             continue;
                         }
                         let (now_val, queued, live) = futex.debug_peek();
-                        if now_val != val as i32 {
+                        if now_val != Some(val as i32) {
                             warn!(
-                                "[futex-watch] tid {} waits on {:#x} for {} but it holds {}: queue {} ({} live), {}",
+                                "[futex-watch] tid {} waits on {:#x} for {} but it holds {:?}: queue {} ({} live), {}",
                                 self.thread.id(),
                                 uaddr,
                                 val as i32,
@@ -934,7 +943,7 @@ impl Syscall<'_> {
                 };
                 match res {
                     Ok(_) => Ok(0),
-                    Err(e) => Err(e.into()),
+                    Err(e) => Err(futex_err(e)),
                 }
             }
             // `futex_wake` wakes one before it compares the count
@@ -964,8 +973,12 @@ impl Syscall<'_> {
                 // `arch_futex_atomic_op_inuser`: one atomic step on the
                 // second word, which keeps the value it had.
                 let old = loop {
-                    let old = futex2.load();
-                    if futex2.compare_exchange(old, apply(old)).is_ok() {
+                    let old = futex2.load().map_err(futex_err)?;
+                    if futex2
+                        .compare_exchange(old, apply(old))
+                        .map_err(futex_err)?
+                        .is_ok()
+                    {
                         break old;
                     }
                 };
@@ -1006,7 +1019,7 @@ impl Syscall<'_> {
                         None,
                         cmd == FUTEX_CMP_REQUEUE,
                     );
-                    return res.map_err(Into::into);
+                    return res.map_err(futex_err);
                 }
                 let requeue_futex = match (op & FUTEX_PRIVATE_FLAG == 0)
                     .then(|| self.shared_futex(uaddr2))
@@ -1034,7 +1047,7 @@ impl Syscall<'_> {
                 );
                 match res {
                     Ok(count) => Ok(count),
-                    Err(e) => Err(e.into()),
+                    Err(e) => Err(futex_err(e)),
                 }
             }
             _ => {
@@ -1294,6 +1307,21 @@ pub(crate) const FUTEX_WAKE: u32 = 1;
 pub(crate) const FUTEX_REQUEUE: u32 = 3;
 pub(crate) const FUTEX_CMP_REQUEUE: u32 = 4;
 pub(crate) const FUTEX_WAKE_OP: u32 = 5;
+
+/// A futex object's error as `sys_futex` reports it. The object answers
+/// [`FUTEX_FAULT`](zircon_object::signal::FUTEX_FAULT) when the word cannot be
+/// accessed -- unmapped or `mprotect`ed away by a sibling thread since the
+/// syscall checked it -- and that is `EFAULT` here, as Linux's
+/// `get_futex_value_locked`/`cmpxchg_futex_value_locked` answer. Nothing
+/// else in the Linux paths yields it: the only other `INVALID_ARGS` a futex
+/// object produces is for a `new_owner`, which `sys_futex` never passes.
+pub(crate) fn futex_err(e: ZxError) -> LxError {
+    if e == zircon_object::signal::FUTEX_FAULT {
+        LxError::EFAULT
+    } else {
+        e.into()
+    }
+}
 pub(crate) const FUTEX_LOCK_PI: u32 = 6;
 pub(crate) const FUTEX_UNLOCK_PI: u32 = 7;
 pub(crate) const FUTEX_TRYLOCK_PI: u32 = 8;

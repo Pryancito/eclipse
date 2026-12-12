@@ -425,8 +425,12 @@ mod tests {
         freed.store(0x5a5a, Ordering::SeqCst); // the allocator's next owner
         let after = intern(key, vmo, fresh);
         assert!(Arc::ptr_eq(&before, &after), "same key, same queue");
-        assert_eq!(after.load(), 0, "reads the frame that backs the word now");
-        assert_eq!(after.compare_exchange(0, 42), Ok(0));
+        assert_eq!(
+            after.load(),
+            Ok(0),
+            "reads the frame that backs the word now"
+        );
+        assert_eq!(after.compare_exchange(0, 42), Ok(Ok(0)));
         assert_eq!(fresh.load(Ordering::SeqCst), 42);
         assert_eq!(
             freed.load(Ordering::SeqCst),
@@ -483,7 +487,7 @@ mod tests {
         );
         assert_eq!(
             futex.load(),
-            0x1234,
+            Ok(0x1234),
             "the futex must sit on the word asked for, not on the start of its page"
         );
         core::mem::forget(vmar);

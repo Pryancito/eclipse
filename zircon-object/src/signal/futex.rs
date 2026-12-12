@@ -8,6 +8,12 @@ use core::sync::atomic::*;
 use core::task::{Context, Poll, Waker};
 use kernel_hal::sync::Mutex;
 
+/// What a futex operation answers when its word cannot be accessed: not
+/// mapped, or not mapped with the access the operation needs. That is
+/// Zircon's answer for a bad `value_ptr`; the Linux layer turns it into
+/// `EFAULT` (`linux_syscall`'s `futex_err`).
+pub const FUTEX_FAULT: ZxError = ZxError::INVALID_ARGS;
+
 /// A primitive for creating userspace synchronization tools.
 ///
 /// ## SYNOPSIS
@@ -18,7 +24,10 @@ use kernel_hal::sync::Mutex;
 /// resources in the uncontested case.
 pub struct Futex {
     base: KObjectBase,
-    /// The word, always a valid `&'static AtomicI32`. Atomic only so that
+    /// The word: a user address (private futexes) or the physmap view of the
+    /// frame behind it (process-shared ones). Never dereferenced directly --
+    /// a user page can go away at any time -- only through
+    /// `kernel_hal::uaccess` (see `read_value`). Atomic only so that
     /// [`retarget`](Futex::retarget) can move a process-shared futex to the
     /// frame that now backs its word; every other futex keeps the one it was
     /// made with.
@@ -69,13 +78,6 @@ impl Futex {
         self.wait_with_owner(current_value, None, None)
     }
 
-    /// The word this futex reads and writes.
-    #[inline]
-    fn word(&self) -> &AtomicI32 {
-        // Safe: only ever a `&'static AtomicI32` is stored (`new`, `retarget`).
-        unsafe { &*self.value.load(Ordering::Acquire) }
-    }
-
     /// The address of the word this futex reads and writes.
     pub fn word_addr(&self) -> usize {
         self.value.load(Ordering::Acquire) as usize
@@ -101,8 +103,8 @@ impl Futex {
     /// For a report on a wait that has gone on too long: the word as it is
     /// now, how many waiters the queue holds, and how many of them are live
     /// (neither woken nor given up). Never for a decision.
-    pub fn debug_peek(&self) -> (i32, usize, usize) {
-        let value = self.read_value(Ordering::SeqCst);
+    pub fn debug_peek(&self) -> (Option<i32>, usize, usize) {
+        let value = self.read_value().ok();
         let inner = self.inner.lock();
         let live = inner
             .waiter_queue
@@ -196,39 +198,71 @@ impl Futex {
         woken
     }
 
-    /// Read the futex word.
+    /// Read the futex word with no lock held: a page that is not present is
+    /// faulted in (demand paging, copy-on-write) as a plain access would be,
+    /// and one that is not mapped readable is [`FUTEX_FAULT`].
     ///
-    /// On hardware this is the plain atomic load it has always been, with the
-    /// caller's own ordering: nothing here changes for a bare-metal build.
+    /// Every access to the word goes through `kernel_hal::uaccess`. The word
+    /// is a user address (private futexes) or the physmap view of the frame
+    /// behind it (process-shared ones); a sibling thread can `munmap` or
+    /// `mprotect` a user word at any time, and a plain dereference of it was
+    /// then a kernel page fault the kernel halted on -- with this futex's
+    /// spin lock held, where containment refuses. The primitives turn that
+    /// fault into an error instead.
     ///
-    /// On a libos build it goes through [`kernel_hal::user::try_read_u32`],
-    /// which asks the host kernel for the four bytes instead of dereferencing
-    /// them. That is not caution for its own sake. `FutexTest.WaitExitRace`
-    /// has the guest issue `zx_vmo_op_range(ZX_VMO_OP_DECOMMIT)` on the futex
-    /// page while a waiter sleeps on it; libos has no page-fault path, so the
-    /// page leaves the host process and this load used to take the whole
-    /// kernel with it (`exit=-11`, measured in this container on every run --
-    /// see the probe's own documentation for the backtrace).
-    ///
-    /// A page the host no longer has reads as zero, which is exactly what
-    /// `DECOMMIT` promises userspace: the contents are released and the next
-    /// read sees zeroes. So the protocol sees the same value it would see on
-    /// hardware, and the comparison that follows is the one Zircon makes.
-    ///
-    /// The word-updating helpers below (the Linux PI ops) still dereference,
-    /// because a compare-and-swap cannot be done through a syscall and
-    /// nothing measured points at them.
-    fn read_value(&self, order: Ordering) -> i32 {
-        #[cfg(feature = "libos")]
-        {
-            let _ = order;
-            let addr = self.word_addr();
-            kernel_hal::user::try_read_u32(addr).unwrap_or(0) as i32
+    /// On a `libos` build the read goes through the host and a page the host
+    /// no longer has reads as zero, which is what `ZX_VMO_OP_DECOMMIT`
+    /// promises (`FutexTest.WaitExitRace`; see `kernel_hal::user::try_read_u32`).
+    fn read_value(&self) -> ZxResult<i32> {
+        // SAFETY: the word is a user address or a live kernel mapping (see
+        // `new`/`retarget`); a fault on it is caught by the exception table.
+        unsafe { kernel_hal::uaccess::raw::read_u32(self.word_addr()) }
+            .map(|v| v as i32)
+            .map_err(|_| FUTEX_FAULT)
+    }
+
+    /// Read the word with this futex's queue lock (a spin lock) held: never
+    /// resolves a fault, so a page that is merely not present yet comes back
+    /// as `Err` too. The caller drops its locks, calls
+    /// [`fault_in`](Self::fault_in) and retries, as Linux's futex code does
+    /// with `pagefault_disable()` around `get_futex_value_locked`.
+    fn read_value_locked(&self) -> Result<i32, kernel_hal::uaccess::Fault> {
+        // SAFETY: as `read_value`.
+        unsafe { kernel_hal::uaccess::raw_nofault::read_u32(self.word_addr()) }.map(|v| v as i32)
+    }
+
+    /// Make the word present (and writable, with `write`) with no lock held,
+    /// after a `_locked` access failed. `Err` is a real [`FUTEX_FAULT`].
+    fn fault_in(&self, write: bool) -> ZxResult {
+        let addr = self.word_addr();
+        // SAFETY: as `read_value`. An atomic add of zero leaves the word as
+        // it is and is a write access on every architecture.
+        let r = unsafe {
+            if write {
+                kernel_hal::uaccess::raw::fetch_add_u32(addr, 0)
+            } else {
+                kernel_hal::uaccess::raw::read_u32(addr)
+            }
+        };
+        r.map(|_| ()).map_err(|_| FUTEX_FAULT)
+    }
+
+    /// Compare-and-swap the word with the queue lock held; see
+    /// [`read_value_locked`](Self::read_value_locked).
+    fn compare_exchange_locked(
+        &self,
+        current: i32,
+        new: i32,
+    ) -> Result<Result<i32, i32>, kernel_hal::uaccess::Fault> {
+        // SAFETY: as `read_value`.
+        unsafe {
+            kernel_hal::uaccess::raw_nofault::cmpxchg_u32(
+                self.word_addr(),
+                current as u32,
+                new as u32,
+            )
         }
-        #[cfg(not(feature = "libos"))]
-        {
-            self.word().load(order)
-        }
+        .map(|r| r.map(|v| v as i32).map_err(|v| v as i32))
     }
 
     /// Fast comparison against the futex's current value, without taking the
@@ -238,11 +272,10 @@ impl Futex {
     /// lost the cmpxchg race — the canonical sysbench / pthread mutex hot
     /// path. A `false` result is authoritative; a `true` result must still
     /// be re-checked under the queue lock by the slow path.
-    pub fn value_eq(&self, expected: i32) -> bool {
-        // `Acquire` suffices: the producer (FUTEX_WAKE side) Release-stores
-        // the new value in userspace before issuing the wake; we only need
-        // happens-before with that store, not full SeqCst.
-        self.read_value(Ordering::Acquire) == expected
+    ///
+    /// [`FUTEX_FAULT`] when the word is not mapped readable.
+    pub fn value_eq(&self, expected: i32) -> ZxResult<bool> {
+        Ok(self.read_value()? == expected)
     }
 
     // ------ Kernel-side word updates (Linux PI futexes) ------
@@ -255,16 +288,23 @@ impl Futex {
     // places this object writes the user word; the plain wait/wake API above
     // never does.
 
-    /// Load the current value of the futex word.
-    pub fn load(&self) -> i32 {
-        self.read_value(Ordering::SeqCst)
+    /// Load the current value of the futex word; [`FUTEX_FAULT`] when it
+    /// is not mapped readable.
+    pub fn load(&self) -> ZxResult<i32> {
+        self.read_value()
     }
 
     /// Compare-and-swap the futex word: `current -> new`. On failure the
-    /// value actually found is returned in `Err`.
-    pub fn compare_exchange(&self, current: i32, new: i32) -> Result<i32, i32> {
-        self.word()
-            .compare_exchange(current, new, Ordering::SeqCst, Ordering::SeqCst)
+    /// value actually found is returned in the inner `Err`; [`FUTEX_FAULT`]
+    /// when the word is not mapped writable. No lock is held, so a missing or
+    /// copy-on-write page is resolved like any user access.
+    pub fn compare_exchange(&self, current: i32, new: i32) -> ZxResult<Result<i32, i32>> {
+        // SAFETY: as `read_value`.
+        unsafe {
+            kernel_hal::uaccess::raw::cmpxchg_u32(self.word_addr(), current as u32, new as u32)
+        }
+        .map(|r| r.map(|v| v as i32).map_err(|v| v as i32))
+        .map_err(|_| FUTEX_FAULT)
     }
 
     /// Store `with_waiters` into the futex word if at least one waiter is
@@ -282,18 +322,31 @@ impl Futex {
     /// Queued waiters that were already cancelled (tombstoned) still count:
     /// the worst case is a stale `with_waiters` value that costs the next
     /// locker one extra kernel round trip, never a lost wakeup.
-    pub fn store_by_waiters(&self, with_waiters: i32, without_waiters: i32) -> bool {
-        let inner = self.inner.lock();
-        let has_waiters = !inner.waiter_queue.is_empty();
-        self.word().store(
-            if has_waiters {
+    ///
+    /// [`FUTEX_FAULT`] when the word is not mapped writable. The store is
+    /// made with the queue lock held and so never resolves a fault; a page
+    /// that is only not present (or copy-on-write) is faulted in with the
+    /// lock dropped and the whole step retried.
+    pub fn store_by_waiters(&self, with_waiters: i32, without_waiters: i32) -> ZxResult<bool> {
+        loop {
+            let inner = self.inner.lock();
+            let has_waiters = !inner.waiter_queue.is_empty();
+            let value = if has_waiters {
                 with_waiters
             } else {
                 without_waiters
-            },
-            Ordering::SeqCst,
-        );
-        has_waiters
+            };
+            // SAFETY: as `read_value`.
+            match unsafe {
+                kernel_hal::uaccess::raw_nofault::write_u32(self.word_addr(), value as u32)
+            } {
+                Ok(()) => return Ok(has_waiters),
+                Err(_) => {
+                    drop(inner);
+                    self.fault_in(true)?;
+                }
+            }
+        }
     }
 
     /// Compare-and-swap the futex word `current ->` `with_waiters` if at
@@ -309,15 +362,23 @@ impl Futex {
         current: i32,
         with_waiters: i32,
         without_waiters: i32,
-    ) -> Result<i32, i32> {
-        let inner = self.inner.lock();
-        let new = if inner.waiter_queue.is_empty() {
-            without_waiters
-        } else {
-            with_waiters
-        };
-        self.word()
-            .compare_exchange(current, new, Ordering::SeqCst, Ordering::SeqCst)
+    ) -> ZxResult<Result<i32, i32>> {
+        loop {
+            let inner = self.inner.lock();
+            let new = if inner.waiter_queue.is_empty() {
+                without_waiters
+            } else {
+                with_waiters
+            };
+            match self.compare_exchange_locked(current, new) {
+                Ok(r) => return Ok(r),
+                Err(_) => {
+                    // As `store_by_waiters`: fault in unlocked, retry.
+                    drop(inner);
+                    self.fault_in(true)?;
+                }
+            }
+        }
     }
 
     // ------ Advanced APIs on Zircon ------
@@ -373,13 +434,24 @@ impl Futex {
             type Output = ZxResult;
 
             fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                loop {
+                    if let Some(ready) = self.poll_once(cx) {
+                        return ready;
+                    }
+                }
+            }
+        }
+        impl FutexFuture {
+            /// One attempt at [`poll`](Future::poll); `None` asks for another,
+            /// after the futex word was faulted in with every lock dropped.
+            fn poll_once(&self, cx: &mut Context<'_>) -> Option<Poll<ZxResult>> {
                 let mut inner = self.waiter.inner.lock();
                 // check wakeup
                 if inner.woken {
                     inner.reported = true;
                     // set new owner on success
                     inner.futex.inner.lock().set_owner(self.new_owner.clone());
-                    return Poll::Ready(Ok(()));
+                    return Some(Poll::Ready(Ok(())));
                 }
                 // first time?
                 if inner.waker.is_none() {
@@ -392,13 +464,29 @@ impl Futex {
                     // to slip in between the check and the enqueue, leaving
                     // the waiter asleep forever (lost wakeup), which hung
                     // pthread barriers/condvars (e.g. sysbench startup).
-                    let value = futex.read_value(Ordering::SeqCst);
+                    //
+                    // Read without resolving a fault: both locks are spin
+                    // locks. A word whose page is not present is faulted in
+                    // with them dropped and the poll starts over (nothing has
+                    // been queued yet); one that is not mapped at all ends
+                    // the wait with FUTEX_FAULT (Linux: EFAULT).
+                    let value = match futex.read_value_locked() {
+                        Ok(value) => value,
+                        Err(_) => {
+                            drop(futex_inner);
+                            drop(inner);
+                            if let Err(e) = futex.fault_in(false) {
+                                return Some(Poll::Ready(Err(e)));
+                            }
+                            return None;
+                        }
+                    };
                     if value != self.current_value {
-                        return Poll::Ready(Err(ZxError::BAD_STATE));
+                        return Some(Poll::Ready(Err(ZxError::BAD_STATE)));
                     }
                     // check new owner
                     if !futex_inner.is_valid_new_owner(&self.new_owner) {
-                        return Poll::Ready(Err(ZxError::INVALID_ARGS));
+                        return Some(Poll::Ready(Err(ZxError::INVALID_ARGS)));
                     }
                     inner.waker.replace(cx.waker().clone());
                     futex_inner.waiter_queue.push_back(self.waiter.clone());
@@ -414,7 +502,7 @@ impl Futex {
                     // good when it has none.
                     inner.waker = Some(cx.waker().clone());
                 }
-                Poll::Pending
+                Some(Poll::Pending)
             }
         }
         // The FutexFuture will be dropped when the thread is no longer waiting
@@ -566,9 +654,19 @@ impl Futex {
                 // check-and-enqueue. `wake` takes the lock again afterwards;
                 // a waiter that slips in between is merely woken too, which
                 // the API allows, whereas one skipped would be lost.
-                let _queue = self.inner.lock();
-                if check_value && self.read_value(Ordering::SeqCst) != current_value {
-                    return Err(ZxError::BAD_STATE);
+                //
+                // Without resolving a fault under the lock: see
+                // `read_value_locked`.
+                while check_value {
+                    let queue = self.inner.lock();
+                    match self.read_value_locked() {
+                        Ok(value) if value != current_value => return Err(ZxError::BAD_STATE),
+                        Ok(_) => break,
+                        Err(_) => {
+                            drop(queue);
+                            self.fault_in(false)?;
+                        }
+                    }
                 }
             }
             return Ok(self.wake(wake_count));
@@ -582,18 +680,34 @@ impl Futex {
             // racing musl's condvar unlock_requeue) finds an empty queue and
             // the wakeup is lost — threads then stall until a timeout.
             let (mut inner, mut new_inner);
-            if (this as usize) <= (that as usize) {
-                inner = self.inner.lock();
-                new_inner = requeue_futex.inner.lock();
-            } else {
-                new_inner = requeue_futex.inner.lock();
-                inner = self.inner.lock();
-            }
-            if check_value {
-                // check value (under the queue lock, like FUTEX_WAIT does)
-                if self.read_value(Ordering::SeqCst) != current_value {
-                    return Err(ZxError::BAD_STATE);
+            loop {
+                let (a, b);
+                if (this as usize) <= (that as usize) {
+                    a = self.inner.lock();
+                    b = requeue_futex.inner.lock();
+                } else {
+                    b = requeue_futex.inner.lock();
+                    a = self.inner.lock();
                 }
+                if check_value {
+                    // check value (under the queue lock, like FUTEX_WAIT
+                    // does), without resolving a fault there: on one, drop
+                    // both locks, fault the word in and start over. Nothing
+                    // has moved yet.
+                    match self.read_value_locked() {
+                        Ok(value) if value != current_value => return Err(ZxError::BAD_STATE),
+                        Ok(_) => {}
+                        Err(_) => {
+                            drop(a);
+                            drop(b);
+                            self.fault_in(false)?;
+                            continue;
+                        }
+                    }
+                }
+                inner = a;
+                new_inner = b;
+                break;
             }
             // A thread may not own a futex it is itself blocked on: that is
             // what `wait_with_owner` already refuses through the very same
@@ -1060,20 +1174,20 @@ mod tests {
 
         // Uncontended acquire: 0 -> tid, exactly what musl's
         // pthread_mutexattr_setprotocol(PTHREAD_PRIO_INHERIT) probe needs.
-        assert_eq!(futex.load(), 0);
-        assert_eq!(futex.compare_exchange(0, 7), Ok(0));
-        assert_eq!(futex.load(), 7);
+        assert_eq!(futex.load().unwrap(), 0);
+        assert_eq!(futex.compare_exchange(0, 7).unwrap(), Ok(0));
+        assert_eq!(futex.load().unwrap(), 7);
         // A stale expectation fails and reports the real value.
-        assert_eq!(futex.compare_exchange(0, 9), Err(7));
+        assert_eq!(futex.compare_exchange(0, 9).unwrap(), Err(7));
 
         // Unlock with nobody queued clears the word entirely.
-        assert!(!futex.store_by_waiters(WAITERS, 0));
-        assert_eq!(futex.load(), 0);
+        assert!(!futex.store_by_waiters(WAITERS, 0).unwrap());
+        assert_eq!(futex.load().unwrap(), 0);
 
         // A blocked locker: owner 7 again, waiter publishes FUTEX_WAITERS and
         // sleeps on the contended value.
-        assert_eq!(futex.compare_exchange(0, 7), Ok(0));
-        assert_eq!(futex.compare_exchange(7, 7 | WAITERS), Ok(7));
+        assert_eq!(futex.compare_exchange(0, 7).unwrap(), Ok(0));
+        assert_eq!(futex.compare_exchange(7, 7 | WAITERS).unwrap(), Ok(7));
         let waiter = {
             let futex = futex.clone();
             async_std::task::spawn(async move { futex.wait(7 | WAITERS).await })
@@ -1082,13 +1196,16 @@ mod tests {
         // Unlock with a waiter queued: the word keeps FUTEX_WAITERS with owner
         // 0 (so the woken locker's CAS takes it and later unlocks still enter
         // the kernel), and the caller is told to wake somebody.
-        assert!(futex.store_by_waiters(WAITERS, 0));
-        assert_eq!(futex.load(), WAITERS);
+        assert!(futex.store_by_waiters(WAITERS, 0).unwrap());
+        assert_eq!(futex.load().unwrap(), WAITERS);
         assert_eq!(futex.wake(1), 1);
         waiter.await.unwrap();
         // The woken locker takes the free word, preserving the flag bit.
-        assert_eq!(futex.compare_exchange(WAITERS, 8 | WAITERS), Ok(WAITERS));
-        assert_eq!(futex.load() & 0x3fff_ffff, 8);
+        assert_eq!(
+            futex.compare_exchange(WAITERS, 8 | WAITERS).unwrap(),
+            Ok(WAITERS)
+        );
+        assert_eq!(futex.load().unwrap() & 0x3fff_ffff, 8);
     }
     /// `zx_futex_wake` clears the owner "regardless of the wake count", zero
     /// included -- and a zero wake must not disturb the queue.
@@ -1643,12 +1760,12 @@ mod tests {
         const WAITERS: i32 = 0x8000_0000_u32 as i32;
         let futex = futex_with(7);
 
-        assert!(!futex.store_by_waiters(WAITERS, 0));
-        assert_eq!(futex.load(), 0);
+        assert!(!futex.store_by_waiters(WAITERS, 0).unwrap());
+        assert_eq!(futex.load().unwrap(), 0);
 
         enqueue_tombstone(&futex, None);
-        assert!(futex.store_by_waiters(WAITERS, 0));
-        assert_eq!(futex.load(), WAITERS);
+        assert!(futex.store_by_waiters(WAITERS, 0).unwrap());
+        assert_eq!(futex.load().unwrap(), WAITERS);
     }
 
     /// The `FUTEX_WAIT` fast path must agree with the check the enqueue does
@@ -1656,8 +1773,8 @@ mod tests {
     #[test]
     fn value_eq_agrees_with_the_queued_check() {
         let futex = futex_with(1);
-        assert!(futex.value_eq(1));
-        assert!(!futex.value_eq(2));
+        assert!(futex.value_eq(1).unwrap());
+        assert!(!futex.value_eq(2).unwrap());
 
         let counter = Arc::new(Counter(AtomicUsize::new(0)));
         let waker = waker(counter);
@@ -1770,5 +1887,99 @@ mod tests {
             idle_id,
             "the idle one was swept"
         );
+    }
+
+    // ------ A word that faults (kernel_hal::uaccess) ------
+    //
+    // The fault is injected (`kernel_hal::uaccess::testing`): on bare metal it
+    // is a sibling thread's `munmap`/`mprotect` between the syscall's check
+    // and the access, which a host test cannot stage. `inject(n, r)` makes the
+    // next `n` lock-held (`_nofault`) accesses and the next `r` resolving ones
+    // of this thread fault.
+
+    use kernel_hal::uaccess::testing::inject;
+
+    #[test]
+    fn a_wait_whose_word_is_not_present_under_the_lock_faults_it_in_and_queues() {
+        let futex = futex_with(4);
+        inject(1, 0);
+        let (_w, _c) = queue_waiter(&futex, 4, None);
+        inject(0, 0);
+        assert_eq!(futex.inner.lock().waiter_queue.len(), 1);
+    }
+
+    #[test]
+    fn a_wait_on_a_word_that_is_gone_is_a_fault_and_queues_nothing() {
+        let futex = futex_with(4);
+        inject(1, 1);
+        let counter = Arc::new(Counter(AtomicUsize::new(0)));
+        let mut future = Box::pin(futex.wait(4));
+        let waker = waker(counter);
+        assert_eq!(
+            future.as_mut().poll(&mut Context::from_waker(&waker)),
+            Poll::Ready(Err(FUTEX_FAULT))
+        );
+        inject(0, 0);
+        assert!(futex.inner.lock().waiter_queue.is_empty());
+    }
+
+    #[test]
+    fn the_unlocked_accessors_answer_futex_fault() {
+        let futex = futex_with(9);
+        inject(0, 1);
+        assert_eq!(futex.load(), Err(FUTEX_FAULT));
+        inject(0, 1);
+        assert_eq!(futex.value_eq(9), Err(FUTEX_FAULT));
+        inject(0, 1);
+        assert_eq!(futex.compare_exchange(9, 1), Err(FUTEX_FAULT));
+        inject(0, 0);
+        assert_eq!(futex.load(), Ok(9), "a faulted CAS stores nothing");
+        assert_eq!(futex.debug_peek().0, Some(9));
+    }
+
+    #[test]
+    fn the_locked_stores_retry_after_faulting_the_word_in() {
+        let futex = futex_with(3);
+        inject(1, 0);
+        assert_eq!(futex.store_by_waiters(WAITERS_BIT, 0), Ok(false));
+        assert_eq!(futex.load(), Ok(0));
+        inject(1, 0);
+        assert_eq!(futex.compare_exchange_by_waiters(0, 5, 6), Ok(Ok(0)));
+        assert_eq!(futex.load(), Ok(6));
+        // And a word that stays unmapped is a fault, with nothing written.
+        inject(1, 1);
+        assert_eq!(futex.store_by_waiters(WAITERS_BIT, 0), Err(FUTEX_FAULT));
+        inject(1, 1);
+        assert_eq!(futex.compare_exchange_by_waiters(6, 5, 7), Err(FUTEX_FAULT));
+        inject(0, 0);
+        assert_eq!(futex.load(), Ok(6));
+    }
+
+    const WAITERS_BIT: i32 = i32::MIN;
+
+    #[test]
+    fn a_checked_requeue_retries_or_faults_and_moves_nobody() {
+        let from = futex_with(1);
+        let to = futex_with(0);
+        let (_w, _c) = queue_waiter(&from, 1, None);
+        inject(1, 1);
+        assert_eq!(
+            from.requeue(1, 0, 1, &to, None, true),
+            Err(FUTEX_FAULT),
+            "an unmapped word answers EFAULT"
+        );
+        inject(0, 0);
+        assert_eq!(from.inner.lock().waiter_queue.len(), 1, "nobody moved");
+        assert!(to.inner.lock().waiter_queue.is_empty());
+        // The same futex on both sides takes its own path.
+        inject(1, 1);
+        assert_eq!(from.requeue(1, 1, 0, &from, None, true), Err(FUTEX_FAULT));
+        inject(0, 0);
+        assert_eq!(from.inner.lock().waiter_queue.len(), 1, "nobody woken");
+        // A word only not present is faulted in and the requeue goes ahead.
+        inject(1, 0);
+        assert_eq!(from.requeue(1, 0, 1, &to, None, true), Ok(1));
+        inject(0, 0);
+        assert_eq!(to.inner.lock().waiter_queue.len(), 1);
     }
 }
