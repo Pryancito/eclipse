@@ -706,6 +706,24 @@ fn a_forward_moves_the_application_pointer_and_keeps_what_is_queued() {
 }
 
 #[test]
+fn a_drain_of_a_paused_stream_resumes_it_and_plays_what_is_queued() {
+    let mut c = Card::new();
+    c.setup(|p| {
+        pin(p, IV_PERIOD_SIZE, 1024);
+        pin(p, IV_BUFFER_SIZE, 4096);
+    });
+    c.writei(1000, 7, false).unwrap();
+    c.call(0x45, &1i32).unwrap();
+    assert_eq!(c.pcm.state, STATE_PAUSED);
+    assert_eq!(c.bare(0x44), Err(EAGAIN));
+    assert_eq!(c.pcm.state, STATE_DRAINING);
+    assert!(c.s.running());
+    assert_eq!(c.s.queued_samples(), 4000, "nothing was thrown away");
+    c.play_to(LEAD + 4000);
+    assert_eq!(c.pcm.state, STATE_SETUP);
+}
+
+#[test]
 fn the_boot_line_turns_the_catchup_off_and_only_off() {
     assert!(catch_up(""));
     assert!(catch_up("ualsa.catchup=1"));

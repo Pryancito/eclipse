@@ -1125,7 +1125,14 @@ impl Pcm {
         if self.state == STATE_PREPARED && self.queued_frames(s) > 0 {
             self.start_running(s)?;
         }
-        if self.state == STATE_PAUSED || !s.running() {
+        // Linux's `snd_pcm_drain` resumes a paused stream first, and
+        // drains it as any other: a player closing while paused keeps the
+        // tail of its sound.
+        if self.state == STATE_PAUSED {
+            s.start()?;
+            self.state = STATE_RUNNING;
+        }
+        if !s.running() {
             self.drain_finish(s);
             return Ok((0, 0));
         }
