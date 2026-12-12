@@ -52,7 +52,14 @@ fn class_of(layout: Layout) -> Option<usize> {
         return None;
     }
     let log2 = size.next_power_of_two().trailing_zeros().max(MIN_LOG2);
-    Some((log2 - MIN_LOG2) as usize)
+    let class = (log2 - MIN_LOG2) as usize;
+    // A class's block is aligned to its size (to a page at most): a smaller
+    // block asked for with more alignment than that (256 bytes on a page)
+    // would come back misaligned, so it is the C library's.
+    if layout.align() > layout_of_class(class).align() {
+        return None;
+    }
+    Some(class)
 }
 
 /// The size of the blocks of class `class`.
@@ -224,11 +231,27 @@ mod tests {
         assert_eq!(class_of(layout(MAX)), Some(CLASSES - 1));
         assert_eq!(class_of(layout(MAX + 1)), None);
         // More than a page of alignment is not a class's.
-        assert_eq!(
-            class_of(Layout::from_size_align(8192, 8192).unwrap()),
-            None
-        );
+        assert_eq!(class_of(Layout::from_size_align(8192, 8192).unwrap()), None);
         assert!(class_of(Layout::from_size_align(8192, 4096).unwrap()).is_some());
+        // Nor more than its own size: its blocks are aligned to that only.
+        assert_eq!(class_of(Layout::from_size_align(256, 4096).unwrap()), None);
+        assert_eq!(class_of(Layout::from_size_align(1000, 2048).unwrap()), None);
+        assert!(class_of(Layout::from_size_align(1000, 1024).unwrap()).is_some());
+    }
+
+    #[test]
+    fn a_small_block_with_a_big_alignment_is_aligned() {
+        let l = Layout::from_size_align(300, 4096).unwrap();
+        // SAFETY: blocks of this test's, freed with the layout they were
+        // asked with.
+        unsafe {
+            for _ in 0..4 {
+                let a = Kept.alloc(l);
+                assert!(!a.is_null());
+                assert_eq!(a as usize % 4096, 0, "{a:p}");
+                Kept.dealloc(a, l);
+            }
+        }
     }
 
     #[test]

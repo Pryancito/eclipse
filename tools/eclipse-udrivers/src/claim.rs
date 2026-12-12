@@ -601,9 +601,11 @@ impl Dma {
             ),
             _ => None,
         };
+        // Zeroed already: the kernel zeroes every page of a contiguous VMO
+        // as it makes it (`zx_vmo_create_contiguous`), so it is not written
+        // a second time here -- every byte of every buffer, at each
+        // allocation, and through an uncached mapping for `Caches::Off`.
         let ptr = zx::map(vmo, len)?;
-        // SAFETY: `len` bytes just mapped, this process's alone so far.
-        unsafe { ptr.write_bytes(0, len) };
         Ok(Dma {
             ptr,
             len,

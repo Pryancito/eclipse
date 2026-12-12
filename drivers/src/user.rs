@@ -819,6 +819,18 @@ fn changed(action: &str, dev: &UserDevice) {
     f(action, &describe(dev, &functions));
 }
 
+/// Told of each device [`gone_at`] takes from the list while it may still
+/// be claimed, before the interrupts of its function go back to be the next
+/// card's: whoever handed the device to a driver lets go of its line there.
+pub type OnGone = fn(&UserDevice);
+
+static ON_GONE: Mutex<Option<OnGone>> = Mutex::new(None);
+
+/// Tell `f` of every device pulled out from now on.
+pub fn set_on_gone(f: OnGone) {
+    *ON_GONE.lock() = Some(f);
+}
+
 /// The PCI function at `bus:device.function` was pulled out: every device
 /// left to userspace that is it (or has its window in one of its BARs) is
 /// taken from the list, and can be claimed or reset no more. Their names,
@@ -848,6 +860,12 @@ pub fn gone_at(bus: u8, device: u8, function: u8) -> Vec<alloc::string::String> 
         .collect();
     for d in &gone {
         changed("remove", d);
+    }
+    let on_gone = *ON_GONE.lock();
+    if let Some(f) = on_gone {
+        for d in &gone {
+            f(d);
+        }
     }
     PCI_FUNCTIONS
         .lock()
