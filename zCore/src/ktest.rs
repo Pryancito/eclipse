@@ -334,10 +334,15 @@ fn a_vmap_stack_is_backed_page_by_page() -> Outcome {
 
 /// `protect` over a demand-paged range changes the entries that exist and
 /// leaves the absent ones absent, now that it jumps whole absent tables
-/// (`unmapped_span`) instead of walking every page: the pages faulted in at
-/// both ends and in the middle of a 64 MiB range take the new flags, one
-/// never faulted stays unmapped; `MADV_DONTNEED` then drops every one of
-/// them. Prints how long the protect took.
+/// (`unmapped_span`) instead of walking every page: the pages written at
+/// both ends and in the middle of a 64 MiB range lose WRITE but stay
+/// mapped, one never faulted stays unmapped; `MADV_DONTNEED` then drops
+/// every one of them. Prints how long the protect took.
+///
+/// The pages are faulted in with a WRITE so each holds its own frame: a
+/// READ fault maps the shared zero frame, and raising such a page to RW
+/// drops its entry on purpose (`VmMapping::protect`, unowned frame), so it
+/// would read NotMapped after the protect on every architecture.
 fn protect_changes_faulted_pages_and_skips_absent_tables() -> Outcome {
     const PAGES: usize = 16384;
     let vmar = match VmAddressRegion::try_new_root() {
@@ -345,13 +350,14 @@ fn protect_changes_faulted_pages_and_skips_absent_tables() -> Outcome {
         Err(_) => return Outcome::Skip("no frame for a user root"),
     };
     let user_r = MMUFlags::READ | MMUFlags::USER;
+    let user_rw = user_r | MMUFlags::WRITE;
     let Ok(va) = vmar.map_ext(
         None,
         VmObject::new_paged(PAGES),
         0,
         PAGES * PAGE_SIZE,
         MMUFlags::RXW | MMUFlags::USER,
-        user_r,
+        user_rw,
         false,
         false,
         false,
@@ -361,15 +367,14 @@ fn protect_changes_faulted_pages_and_skips_absent_tables() -> Outcome {
     let touched = [0, 1, 511, 512, PAGES / 2 + 3, PAGES - 1];
     for &p in &touched {
         check!(
-            vmar.handle_page_fault(va + p * PAGE_SIZE, user_r).is_ok(),
+            vmar.handle_page_fault(va + p * PAGE_SIZE, user_rw).is_ok(),
             "fault on page {} refused",
             p
         );
     }
     let t0 = kernel_hal::timer::timer_now();
-    let rw = user_r | MMUFlags::WRITE;
     check!(
-        vmar.protect(va, PAGES * PAGE_SIZE, rw).is_ok(),
+        vmar.protect(va, PAGES * PAGE_SIZE, user_r).is_ok(),
         "protect refused"
     );
     let took = kernel_hal::timer::timer_now() - t0;
@@ -382,7 +387,9 @@ fn protect_changes_faulted_pages_and_skips_absent_tables() -> Outcome {
     for &p in &touched {
         let flags = vmar.get_vaddr_flags(va + p * PAGE_SIZE);
         check!(
-            flags.as_ref().is_ok_and(|f| f.contains(MMUFlags::WRITE)),
+            flags
+                .as_ref()
+                .is_ok_and(|f| f.contains(MMUFlags::READ) && !f.contains(MMUFlags::WRITE)),
             "page {} reads {:?} after the protect",
             p,
             flags
