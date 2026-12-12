@@ -43,6 +43,8 @@ struct Bounded {
     refill: usize,
     stall: bool,
     waits: AtomicUsize,
+    /// A wait on it ends in `EINTR` instead of room, as a signal does.
+    interrupted: core::sync::atomic::AtomicBool,
     /// What it reports for its access mode. A socket does not police this
     /// itself the way a `File` does, which is what makes the two `EBADF`
     /// checks `copy_range`'s own business.
@@ -64,6 +66,7 @@ impl Bounded {
             refill,
             stall,
             waits: AtomicUsize::new(0),
+            interrupted: core::sync::atomic::AtomicBool::new(false),
             flags,
         })
     }
@@ -105,6 +108,9 @@ impl FileLike for Bounded {
     }
     async fn async_poll(&self, _: PollEvents) -> LxResult<PollStatus> {
         self.waits.fetch_add(1, Ordering::SeqCst);
+        if self.interrupted.load(Ordering::SeqCst) {
+            return Err(LxError::EINTR);
+        }
         self.room.fetch_add(self.refill, Ordering::SeqCst);
         Ok(PollStatus::default())
     }
@@ -158,6 +164,37 @@ async fn a_blocking_socket_waits_for_room_until_everything_is_out() {
     assert_eq!(sock.taken.lock().as_slice(), &bytes(3000)[..]);
     assert_eq!(sock.waits.load(Ordering::SeqCst), 2);
     assert_eq!(f.seek(SeekFrom::Current(0)).unwrap(), 3000);
+}
+
+/// A blocking socket whose wait for room is cut by a signal: the bytes
+/// already out are the answer and the input fd moves past them. The old
+/// loop returned `EINTR` with the position unmoved, and the caller resent.
+#[async_std::test]
+async fn a_signal_during_the_wait_for_room_reports_what_went_out() {
+    let f = file(&bytes(3000));
+    let sock = Bounded::new(1000, 0, false);
+    sock.interrupted.store(true, Ordering::SeqCst);
+    let c = copy_range(&f, None, &sock.as_file_like(), None, 3000, true)
+        .await
+        .unwrap();
+    assert_eq!(c.moved, 1000);
+    assert_eq!(f.seek(SeekFrom::Current(0)).unwrap(), 1000);
+    assert_eq!(sock.waits.load(Ordering::SeqCst), 1);
+}
+
+/// Interrupted before a single byte went out: then `EINTR` is the answer.
+#[async_std::test]
+async fn a_signal_during_the_first_wait_is_the_error() {
+    let f = file(&bytes(100));
+    let sock = Bounded::new(0, 0, false);
+    sock.interrupted.store(true, Ordering::SeqCst);
+    assert_eq!(
+        copy_range(&f, None, &sock.as_file_like(), None, 100, true)
+            .await
+            .unwrap_err(),
+        LxError::EINTR
+    );
+    assert_eq!(f.seek(SeekFrom::Current(0)).unwrap(), 0);
 }
 
 /// Without an explicit input offset the fd's own position moves by the

@@ -1637,8 +1637,15 @@ pub(crate) async fn copy_range(
                 }
                 Ok(n) => written += n,
                 Err(e) => match after_write_error(e, waits, moved + written) {
+                    // As in `sys_write`: a wait that ends without room (a
+                    // signal, `SO_SNDTIMEO`) leaves what is already out as
+                    // the answer, and the input position still moves past it.
                     AfterWriteError::Wait => {
-                        wait_for_write_room(out_file).await?;
+                        if let Err(e) = wait_for_write_room(out_file).await {
+                            moved += written;
+                            error = Some(e);
+                            break 'copy;
+                        }
                     }
                     AfterWriteError::Partial => {
                         moved += written;
