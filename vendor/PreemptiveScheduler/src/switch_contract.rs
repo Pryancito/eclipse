@@ -136,13 +136,20 @@ mod tests {
     /// access, and a bare `contains` would match any of the fourteen other
     /// slots that file names, so this pins it to those two lines. Assembly
     /// missing either `csr` access cannot be naming the slot beside it.
+    ///
+    /// The load is the one of the register `csrw satp` writes, anywhere before
+    /// it: the switch compares the incoming satp with the loaded one first,
+    /// so the two need not be adjacent.
     fn riscv64_names_pgbr_slot(lines: &[&str], pgbr_offset: usize) -> bool {
         let save = format!("sd s11, {}(a0)", pgbr_offset);
-        let load = format!("ld s11, {}(a1)", pgbr_offset);
         let i = lines.iter().position(|s| *s == "csrr s11, satp");
         let j = lines.iter().position(|s| s.starts_with("csrw satp"));
         match (i, j) {
-            (Some(i), Some(j)) => lines[i + 1] == save && lines[j - 1] == load,
+            (Some(i), Some(j)) => {
+                let reg = lines[j].trim_start_matches("csrw satp,").trim();
+                let load = format!("ld {}, {}(a1)", reg, pgbr_offset);
+                lines[i + 1] == save && lines[..j].iter().any(|s| *s == load)
+            }
             _ => false,
         }
     }
@@ -267,14 +274,24 @@ mod tests {
         // for the save and branches past the write and the invalidation --
         // and only past those: the label must come after the flush and before
         // the first register restore.
-        for (arch, cmp, branch, write, flush, restore) in [(
-            "aarch64",
-            "cmp     x9, x2",
-            "b.eq    1f",
-            "msr     ttbr0_el1, x9",
-            "tlbi    vmalle1",
-            "ldp     d8, d9, [x1, #112]",
-        )] {
+        for (arch, cmp, branch, write, flush, restore) in [
+            (
+                "riscv64",
+                "beq t0, s11, 1f",
+                "beq t0, s11, 1f",
+                "csrw satp, t0",
+                "sfence.vma x0, x0",
+                "ld ra, 0(a1)",
+            ),
+            (
+                "aarch64",
+                "cmp     x9, x2",
+                "b.eq    1f",
+                "msr     ttbr0_el1, x9",
+                "tlbi    vmalle1",
+                "ldp     d8, d9, [x1, #112]",
+            ),
+        ] {
             let l = LAYOUTS.iter().find(|l| l.arch == arch).unwrap();
             let code = instructions(l.source);
             let lines: Vec<&str> = code.lines().map(str::trim).collect();
