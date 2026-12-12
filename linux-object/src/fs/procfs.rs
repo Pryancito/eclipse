@@ -2849,8 +2849,27 @@ impl ProcPidFileKind {
 
     /// `maps`, `environ` and `auxv`: `mm_access` guards their OPEN (and so
     /// their read), not their lookup, so `stat` of them works for anybody.
+    /// And this tree's own `perf` (per-syscall counts and timings) and
+    /// `threads` (what syscall each thread is in, Linux's
+    /// `task/<tid>/syscall`, which `ptrace_may_access` guards): both were
+    /// readable by anyone, about anyone.
     fn guarded(self) -> bool {
-        matches!(self, Self::Maps | Self::Environ | Self::Auxv)
+        matches!(
+            self,
+            Self::Maps | Self::Environ | Self::Auxv | Self::Perf | Self::Threads
+        )
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn perf_and_threads_are_guarded_like_maps() {
+    use ProcPidFileKind::*;
+    for kind in [Maps, Environ, Auxv, Perf, Threads] {
+        assert!(kind.guarded());
+    }
+    for kind in [Stat, Status, Cmdline, Comm, Statm] {
+        assert!(!kind.guarded());
     }
 }
 
