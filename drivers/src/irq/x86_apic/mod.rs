@@ -11,7 +11,7 @@ use crate::sync::Mutex;
 use crate::utils::{run_irq_handler, IrqManager};
 use crate::{DeviceError, DeviceResult, PhysAddr, VirtAddr};
 use core::ops::Range;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 const IOAPIC_IRQ_RANGE: Range<usize> = X86_INT_BASE..X86_INT_LOCAL_APIC_BASE;
 /// Where the vectors the PCI bus reserves for the MSIs it arms start: above
@@ -240,7 +240,18 @@ impl Scheme for Apic {
         // architecture's dispatcher calls once it has let its table lock go.
         // The PLIC had only the second and the GIC-400 had neither.
         if let Err(DeviceError::InvalidParam) = run_irq_handler(vector, handler) {
-            warn!("no registered handler for interrupt vector {}!", vector);
+            // Rate-limited: an MSI vector whose driver died keeps firing as
+            // fast as the device raises it (a busy NIC), and an unthrottled
+            // line per interrupt floods the serial console. The first few per
+            // vector, then only at power-of-two counts.
+            static UNHANDLED: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
+            let n = UNHANDLED[vector & 0xff].fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 4 || n.is_power_of_two() {
+                warn!(
+                    "no registered handler for interrupt vector {}! ({} so far)",
+                    vector, n
+                );
+            }
         }
         if late && LocalApic::is_initialized() {
             Self::local_apic().eoi();
