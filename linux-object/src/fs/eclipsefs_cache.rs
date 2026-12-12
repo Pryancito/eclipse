@@ -19,19 +19,18 @@
 //! **Reads.** The block cache below holds 8 MiB a mount, so a file larger
 //! than that was read from the disk again on every pass. The blocks
 //! EclipseFS reads (and the ones it wrote, once they are on the disk) stay
-//! here, up to [`CLEAN_LIMIT`] bytes a mount, as encrypted files' blocks
+//! here, up to half the machine's memory a mount ([`clean_limit`]), as encrypted files' blocks
 //! are on the disk: the cache never holds plaintext. EclipseFS is the only
 //! writer of its disk, so nothing else can make a kept block stale.
 //!
 //! The kept blocks are a segmented LRU, as Linux's inactive and active
 //! lists: a block read once waits in *probation*, and only a second read
-//! moves it to *protected* (at most [`PROTECTED_MAX`] blocks). Eviction
+//! moves it to *protected* (at most three quarters of them). Eviction
 //! takes probation's oldest first, so one long read of a big file passes
 //! through probation without pushing out what is read again and again.
 //! Under memory pressure the kernel's reclaim takes kept blocks back
 //! ([`SHRINKER`]): giving one back is dropping it, it is always on the disk.
 
-use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -50,12 +49,22 @@ const BLOCK: usize = 4096;
 /// `sync`: 16 MiB, 4096 blocks.
 pub(crate) const DIRTY_LIMIT: usize = 16 * 1024 * 1024;
 
-/// Most bytes of read blocks kept a mount: 128 MiB, 32768 blocks.
+/// Fewest bytes of read blocks a mount may keep: 128 MiB, 32768 blocks.
+/// What it keeps on a machine whose memory size the kernel does not know.
 pub(crate) const CLEAN_LIMIT: usize = 128 * 1024 * 1024;
 
-/// Most blocks in the protected segment: three quarters of the kept ones.
-const PROTECTED_MAX: usize = CLEAN_LIMIT / BLOCK / 4 * 3;
-
+/// Most bytes of read blocks a mount keeps: half the machine's memory, at
+/// least [`CLEAN_LIMIT`]. Linux's page cache keeps a file's pages as long
+/// as memory is not needed elsewhere; with 128 MiB, a file larger than that
+/// was read from the disk again on every pass (1.2 GB/s from a RAM disk,
+/// where ext4 rereads at 6). The blocks are frames of the page allocator,
+/// not the kernel heap (a fixed arena): taken only while RAM is above what
+/// the kernel keeps back for itself, and given back by [`SHRINKER`] when an
+/// allocation finds memory short and by the reclaim worker before then.
+fn clean_limit() -> usize {
+    let (_, total) = kernel_hal::mem::memory_usage();
+    max(CLEAN_LIMIT, total / 2)
+}
 /// Shortest run of buffered blocks that a write-back writes ahead of the
 /// commit: 64 KiB.
 const EARLY_RUN: u64 = 16;
@@ -63,21 +72,33 @@ const EARLY_RUN: u64 = 16;
 /// Longest run written out in one device command.
 const RUN_MAX: usize = 1024 * 1024;
 
-type Block = Box<[u8; BLOCK]>;
+/// One block of memory: a frame of the page allocator, its own until
+/// dropped.
+struct Block(kernel_hal::mem::PhysFrame);
 
-/// Fallible `Box::new([0; BLOCK])`: the kernel heap may be full, and an
-/// allocation failure with the filesystem's lock held stops the machine.
-fn try_block() -> Option<Block> {
-    use core::alloc::Layout;
-    let layout = Layout::new::<[u8; BLOCK]>();
-    // SAFETY: the layout is for one block; null means out of memory.
-    let raw = unsafe { alloc::alloc::alloc(layout) };
-    if raw.is_null() {
-        return None;
+const _: () = assert!(BLOCK == kernel_hal::PAGE_SIZE);
+
+impl core::ops::Deref for Block {
+    type Target = [u8; BLOCK];
+    fn deref(&self) -> &[u8; BLOCK] {
+        // SAFETY: the frame is BLOCK bytes, mapped at `as_ptr`, and owned by
+        // this value alone, so nothing writes it while it is borrowed.
+        unsafe { &*(self.0.as_ptr() as *const [u8; BLOCK]) }
     }
-    // SAFETY: `raw` is an allocation of exactly `[u8; BLOCK]`, and every
-    // caller fills the whole block before reading any of it.
-    Some(unsafe { Box::from_raw(raw as *mut [u8; BLOCK]) })
+}
+
+impl core::ops::DerefMut for Block {
+    fn deref_mut(&mut self) -> &mut [u8; BLOCK] {
+        // SAFETY: as in `deref`; `&mut self` makes the borrow unique.
+        unsafe { &mut *(self.0.as_mut_ptr() as *mut [u8; BLOCK]) }
+    }
+}
+
+/// A frame for a block, or `None` when memory is down to what the kernel
+/// keeps for itself: the caller then reads or writes through without it.
+/// Every caller fills the whole block before reading any of it.
+fn try_block() -> Option<Block> {
+    kernel_hal::mem::PhysFrame::new_user().map(Block)
 }
 
 /// A block as it is on the disk, kept for reads.
@@ -112,6 +133,8 @@ struct State {
     /// go of the lock for the disk reads again if the disk may have changed
     /// under it.
     gen: u64,
+    /// Most blocks kept for reads ([`clean_limit`]).
+    limit: usize,
 }
 
 /// Bytes kept for reads by every mount, for the shrinker's count.
@@ -139,7 +162,7 @@ impl State {
             self.probation.remove(&old);
         }
         self.protected.insert(t, b);
-        if self.protected.len() > PROTECTED_MAX {
+        if self.protected.len() > self.limit / 4 * 3 {
             // The oldest protected block goes back to probation, newest.
             if let Some((_, d)) = self.protected.pop_first() {
                 let t = self.tick();
@@ -177,7 +200,7 @@ impl State {
     /// A buffer for a block to keep: the oldest kept one when the cache is
     /// full, a new one otherwise, `None` when the heap has none.
     fn room(&mut self) -> Option<Block> {
-        if self.kept.len() * BLOCK >= CLEAN_LIMIT {
+        if self.kept.len() >= self.limit {
             if let Some(old) = self.evict() {
                 return Some(old);
             }
@@ -327,8 +350,15 @@ fn write_runs<'a>(
 
 impl BufferCache {
     pub(crate) fn new(inner: Arc<dyn BlockDevice>) -> Self {
+        Self::with_limit(inner, clean_limit())
+    }
+
+    /// With room for `limit` bytes of read blocks.
+    pub(crate) fn with_limit(inner: Arc<dyn BlockDevice>, limit: usize) -> Self {
         let whole_blocks = inner.size() / BLOCK as u64;
-        let state = Arc::new(YieldingMutex::new(State::default()));
+        let mut state = State::default();
+        state.limit = limit / BLOCK;
+        let state = Arc::new(YieldingMutex::new(state));
         let mut caches = CACHES.lock();
         caches.retain(|c| c.strong_count() > 0);
         caches.push(Arc::downgrade(&state));
@@ -450,8 +480,8 @@ impl BufferCache {
     /// Keep block `b`, now on the disk, as the newest in probation, unless
     /// that means giving up a block read twice.
     fn keep_written(st: &mut State, b: u64, data: Block) {
-        if st.kept.len() * BLOCK < CLEAN_LIMIT || !st.probation.is_empty() {
-            if st.kept.len() * BLOCK >= CLEAN_LIMIT {
+        if st.kept.len() < st.limit || !st.probation.is_empty() {
+            if st.kept.len() >= st.limit {
                 st.evict();
             }
             st.keep(b, data);
@@ -600,6 +630,20 @@ impl BufferCache {
             }
             st.written(first, last);
             self.inner.write_at(offset, buf)?;
+            // Kept for the reads that follow, as Linux's page cache keeps
+            // what a program wrote: a file written and then read back (a
+            // build, an unpacked archive, a downloaded model) was read from
+            // the disk again. Kept unchecked, like any block once written.
+            for (i, src) in buf.as_chunks::<BLOCK>().0.iter().enumerate() {
+                if st.kept.len() >= st.limit && st.probation.is_empty() {
+                    break; // only what is read twice is left: leave it
+                }
+                let Some(mut data) = st.room() else {
+                    break;
+                };
+                data.copy_from_slice(src);
+                st.keep(first + i as u64, data);
+            }
             return Ok(Write::Done);
         }
         if full {
