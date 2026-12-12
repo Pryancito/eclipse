@@ -1297,7 +1297,9 @@ impl VmAddressRegion {
         // window onward. For anonymous mappings the VMO ends with the mapping
         // (window == old_len); a shared file VMO may extend further, in which
         // case the grown part keeps showing file content like Linux does.
-        let vmo_window = (vmo.len() - vmo_off_old).min(new_len);
+        // Saturating: a mapping may reach past its object's end (and a VMO
+        // may shrink under one), and then the object backs none of it.
+        let vmo_window = vmo.len().saturating_sub(vmo_off_old).min(new_len);
 
         if fixed.is_none() {
             // Shrink (or no-op): drop the tail in place. Linux never moves here.
@@ -1410,7 +1412,11 @@ impl VmAddressRegion {
         // like they did at the old address. Same approach as the fork path.
         moved.map_committed()?;
         let source = moved.vmo.clone();
-        inner.insert_mapping(moved);
+        // An empty window is no mapping: inserted, the tail below would
+        // replace it under the same key and the map count keep both.
+        if vmo_window > 0 {
+            inner.insert_mapping(moved);
+        }
         if vmo_window < new_len {
             let tail_vmo = discard::paged_like(&source, pages(new_len - vmo_window));
             let tail = VmMapping::new(
