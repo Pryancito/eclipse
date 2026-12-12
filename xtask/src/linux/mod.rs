@@ -2201,7 +2201,7 @@ impl LinuxRootfs {
     /// 编译 nl_dump (static netlink dump helper).
     fn nl_dump(&self, musl: &Path) -> PathBuf {
         let dir = PROJECT_DIR.join("tools").join("nl_dump");
-        let executable = dir.join("nl_dump");
+        let executable = self.tracked_tool_out(&dir, "nl_dump");
         let source = dir.join("nl_dump.c");
         // Rebuild if missing or if source is newer than the binary.
         if executable.is_file() && source.is_file() && self.cached_for_target(&executable) {
@@ -2244,7 +2244,7 @@ impl LinuxRootfs {
     /// 编译 edhcpc (static DHCPv4 client for Eclipse OS).
     fn edhcpc(&self, musl: &Path) -> PathBuf {
         let dir = PROJECT_DIR.join("tools").join("edhcpc");
-        let executable = dir.join("edhcpc");
+        let executable = self.tracked_tool_out(&dir, "edhcpc");
         let source = dir.join("edhcpc.c");
         // Rebuild if missing or if source is newer than the binary.
         if executable.is_file() && source.is_file() && self.cached_for_target(&executable) {
@@ -2284,6 +2284,22 @@ impl LinuxRootfs {
         executable
     }
 
+    /// Where a helper whose x86_64 build is TRACKED in git (`tools/<dir>/<file>`)
+    /// is written for the architecture being built.
+    ///
+    /// x86_64 keeps the tracked path. Every other architecture builds into
+    /// `target/<arch>/tools/<dir>/<file>`: writing riscv64 or aarch64 ELFs over
+    /// the tracked x86_64 ones left the tree dirty after `cargo image --arch
+    /// riscv64`, and a commit made after such a build shipped them. The parent
+    /// directory is created here, since the build only creates `dir`.
+    fn tracked_tool_out(&self, dir: &Path, file: &str) -> PathBuf {
+        let out = tracked_tool_out_for(self.0, dir, file);
+        if let Some(parent) = out.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        out
+    }
+
     /// Is an already-built artifact usable for the architecture being built?
     ///
     /// Every cached-artifact gate below reuses a file that lives in the SOURCE
@@ -2312,7 +2328,7 @@ impl LinuxRootfs {
     /// Build libeclipse_dns.so (LD_PRELOAD resolver shim).
     fn libeclipse_dns(&self, musl: &Path) -> PathBuf {
         let dir = PROJECT_DIR.join("tools").join("eclipse-resolv");
-        let lib = dir.join("libeclipse_dns.so");
+        let lib = self.tracked_tool_out(&dir, "libeclipse_dns.so");
         let source = dir.join("resolv.c");
         if lib.is_file() && source.is_file() && self.cached_for_target(&lib) {
             if let (Ok(lib_meta), Ok(src_meta)) = (fs::metadata(&lib), fs::metadata(&source)) {
@@ -2392,7 +2408,7 @@ impl LinuxRootfs {
     /// Build libeclipse_spawnfix.so (LD_PRELOAD for labwc's double-fork spawn).
     fn libeclipse_spawnfix(&self, musl: &Path) -> PathBuf {
         let dir = PROJECT_DIR.join("tools").join("eclipse-spawnfix");
-        let lib = dir.join("libeclipse_spawnfix.so");
+        let lib = self.tracked_tool_out(&dir, "libeclipse_spawnfix.so");
         let source = dir.join("spawnfix.c");
         if lib.is_file() && source.is_file() && self.cached_for_target(&lib) {
             if let (Ok(lib_meta), Ok(src_meta)) = (fs::metadata(&lib), fs::metadata(&source)) {
@@ -2429,7 +2445,7 @@ impl LinuxRootfs {
     /// Build eclipse-resolv CLI (static).
     fn eclipse_resolv(&self, musl: &Path) -> PathBuf {
         let dir = PROJECT_DIR.join("tools").join("eclipse-resolv");
-        let executable = dir.join("eclipse-resolv");
+        let executable = self.tracked_tool_out(&dir, "eclipse-resolv");
         let source = dir.join("eclipse-resolv.c");
         if executable.is_file() && source.is_file() && self.cached_for_target(&executable) {
             if let (Ok(bin_meta), Ok(src_meta)) = (fs::metadata(&executable), fs::metadata(&source))
@@ -2539,7 +2555,7 @@ impl LinuxRootfs {
     /// 编译 eclipse-useradd (static user/group manager for Eclipse OS).
     fn eclipse_useradd(&self, musl: &Path) -> PathBuf {
         let dir = PROJECT_DIR.join("tools").join("eclipse-useradd");
-        let executable = dir.join("eclipse-useradd");
+        let executable = self.tracked_tool_out(&dir, "eclipse-useradd");
         let source = dir.join("eclipse-useradd.c");
         if executable.is_file() && source.is_file() && self.cached_for_target(&executable) {
             if let (Ok(bin_meta), Ok(src_meta)) = (fs::metadata(&executable), fs::metadata(&source))
@@ -5569,4 +5585,46 @@ fn busybox_source_is_pinned(source: &Path) -> bool {
                 out.status.success()
                     && String::from_utf8_lossy(&out.stdout).trim() == BUSYBOX_COMMIT
             })
+}
+
+/// See `LinuxRootfs::tracked_tool_out`: x86_64 writes the tracked file in
+/// `tools/`, every other architecture a copy of its own under `target/`.
+fn tracked_tool_out_for(arch: Arch, dir: &Path, file: &str) -> PathBuf {
+    match arch {
+        Arch::X86_64 => dir.join(file),
+        other => {
+            let name = dir.file_name().unwrap_or_default();
+            PROJECT_DIR
+                .join("target")
+                .join(other.name())
+                .join("tools")
+                .join(name)
+                .join(file)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tracked_tool_out_tests {
+    use super::*;
+
+    #[test]
+    fn a_cross_build_never_writes_over_a_tracked_x86_64_helper() {
+        let dir = PROJECT_DIR.join("tools").join("edhcpc");
+        assert_eq!(
+            tracked_tool_out_for(Arch::X86_64, &dir, "edhcpc"),
+            dir.join("edhcpc")
+        );
+        for arch in [Arch::Riscv64, Arch::Aarch64] {
+            let out = tracked_tool_out_for(arch, &dir, "edhcpc");
+            assert!(!out.starts_with(PROJECT_DIR.join("tools")), "{out:?}");
+            assert_eq!(
+                out,
+                PROJECT_DIR
+                    .join("target")
+                    .join(arch.name())
+                    .join("tools/edhcpc/edhcpc")
+            );
+        }
+    }
 }
