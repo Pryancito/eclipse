@@ -289,6 +289,12 @@ pub struct Deps {
 impl Deps {
     /// `name` was looked up in the directory `(dev, inode)`.
     pub fn push(&mut self, dev: usize, inode: usize, name: &str) {
+        if self.at.is_empty() {
+            // Room for a typical path at once, instead of growing through
+            // 8, 16 and 32 bytes on the way.
+            self.at.reserve(8);
+            self.names.reserve(64);
+        }
         let start = self.names.len() as u32;
         self.names.push_str(name);
         self.at.push((dev, inode, start, name.len() as u32));
