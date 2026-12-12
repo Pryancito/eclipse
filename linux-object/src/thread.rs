@@ -708,10 +708,7 @@ fn release_robust_locks_of(thread: &Thread) {
         // Both accesses are fault-tolerant (`kernel_hal::uaccess`): a word
         // unmapped since the check above skips this lock, as Linux's
         // `get_user` failure does.
-        loop {
-            let Ok(uval) = futex.load() else {
-                break;
-            };
+        while let Ok(uval) = futex.load() {
             match robust_death_action(uval, tid) {
                 RobustDeath::NotOurs => break,
                 RobustDeath::Died { new_value, wake } => {

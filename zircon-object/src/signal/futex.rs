@@ -657,14 +657,16 @@ impl Futex {
                 //
                 // Without resolving a fault under the lock: see
                 // `read_value_locked`.
-                while check_value {
-                    let queue = self.inner.lock();
-                    match self.read_value_locked() {
-                        Ok(value) if value != current_value => return Err(ZxError::BAD_STATE),
-                        Ok(_) => break,
-                        Err(_) => {
-                            drop(queue);
-                            self.fault_in(false)?;
+                if check_value {
+                    loop {
+                        let queue = self.inner.lock();
+                        match self.read_value_locked() {
+                            Ok(value) if value != current_value => return Err(ZxError::BAD_STATE),
+                            Ok(_) => break,
+                            Err(_) => {
+                                drop(queue);
+                                self.fault_in(false)?;
+                            }
                         }
                     }
                 }
