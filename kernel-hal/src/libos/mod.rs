@@ -12,6 +12,7 @@ pub mod net;
 pub mod stack_guard;
 pub mod thread;
 pub mod timer;
+pub(crate) mod uaccess;
 pub mod vdso;
 pub mod vm;
 

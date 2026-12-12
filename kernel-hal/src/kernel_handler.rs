@@ -31,6 +31,15 @@ pub trait KernelHandler: Send + Sync + 'static {
     /// Handle kernel mode page fault.
     fn handle_page_fault(&self, _fault_vaddr: VirtAddr, _access_flags: MMUFlags) {}
 
+    /// Try to resolve a fault a [`uaccess`](crate::uaccess) primitive took on
+    /// user address `fault_vaddr` through the current process's VMAR (demand
+    /// paging, copy-on-write), as [`handle_page_fault`](Self::handle_page_fault)
+    /// would for a plain dereference -- but report instead of halting: `false`
+    /// sends the primitive to its fixup, which returns `EFAULT`.
+    fn resolve_user_fault(&self, _fault_vaddr: VirtAddr, _access_flags: MMUFlags) -> bool {
+        false
+    }
+
     /// A thread that gave the CPU back from the middle of its poll
     /// ([`SyncWait`](crate::thread::SyncWait)) has it again: load its
     /// address space on this CPU, as the start of a poll does.

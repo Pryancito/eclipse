@@ -31,6 +31,7 @@ pub mod percpu;
 pub mod stack_guard;
 pub mod thread;
 pub mod timer;
+pub(crate) mod uaccess;
 #[cfg(target_arch = "x86_64")]
 pub mod vmalloc;
 #[cfg(target_arch = "x86_64")]

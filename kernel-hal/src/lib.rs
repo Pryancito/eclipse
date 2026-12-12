@@ -131,8 +131,8 @@ pub use common::{
     addr, affinity_walk, amdvi, boot_marks, cache_maint, cache_stat, cmdline, console, context,
     cpu_topology, cpu_trace, deadline, defs::*, dma_pin, dma_quarantine, fault_diag, fault_slots,
     getcpu, hart_walk, hwvirt, iommu, ipi::*, irq_inflight, kaddr, kstats, ksyms, ktop, nohz,
-    oops_log, panic_lock, phys_watch, shrinker, stage2, stop_screen, timer_waker, timer_why, user,
-    user_path, vtd, watchpoint,
+    oops_log, panic_lock, phys_watch, shrinker, stage2, stop_screen, timer_waker, timer_why,
+    uaccess, user, user_path, vtd, watchpoint,
 };
 pub use config::KernelConfig;
 pub use imp::{
