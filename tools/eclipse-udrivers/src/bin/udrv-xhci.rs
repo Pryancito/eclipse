@@ -168,6 +168,8 @@ fn service(shared: &'static Shared) -> bool {
     let mut added = Vec::new();
     let pending;
     let mut gone_any = false;
+    // The nodes of HIDs that went, whose keys still down go up.
+    let mut quiet: Vec<&'static Served> = Vec::new();
     {
         let mut x = lock(&shared.xhci);
         let found = x.service();
@@ -195,6 +197,7 @@ fn service(shared: &'static Shared) -> bool {
                         "{NAME}: /dev/{} was pulled out of its hub: it is quiet",
                         s.name
                     );
+                    quiet.push(s);
                 }
             }
         }
@@ -210,6 +213,7 @@ fn service(shared: &'static Shared) -> bool {
                             "{NAME}: port {port} was pulled out: /dev/{} is quiet",
                             s.name
                         );
+                        quiet.push(s);
                     }
                 }
             }
@@ -236,6 +240,11 @@ fn service(shared: &'static Shared) -> bool {
             d.feed(kind, code, value);
         }
         d.feed(EV_SYN, SYN_REPORT, 0);
+        evdev::tell(&s.node, &mut d);
+    }
+    for s in quiet {
+        let mut d = lock(&s.dev);
+        d.release_keys();
         evdev::tell(&s.node, &mut d);
     }
     pending

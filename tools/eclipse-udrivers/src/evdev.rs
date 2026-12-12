@@ -382,6 +382,25 @@ impl Evdev {
         bit(&self.key, code as usize)
     }
 
+    /// The device is gone: every key and button still down goes up, in a
+    /// frame of its own, as Linux's `input_dev_release_keys` does when a
+    /// device goes away. Without it a reader that repeats keys (a
+    /// compositor, a console) repeats one held while the device was pulled
+    /// out, or switched away by a KVM, for as long as it reads the node.
+    pub fn release_keys(&mut self) {
+        let down: Vec<u16> = (0..self.key.len() * 8)
+            .filter(|&c| bit(&self.key, c))
+            .map(|c| c as u16)
+            .collect();
+        if down.is_empty() {
+            return;
+        }
+        for code in down {
+            self.feed(EV_KEY, code, 0);
+        }
+        self.feed(EV_SYN, SYN_REPORT, 0);
+    }
+
     /// The readiness that changed since the last call, to tell the kernel.
     pub fn take_told(&mut self) -> Vec<(u32, u64)> {
         core::mem::take(&mut self.told)

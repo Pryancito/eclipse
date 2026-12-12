@@ -493,3 +493,22 @@ fn a_fixed_size_request_with_a_short_buffer_is_refused() {
         let _ = dev.ioctl(fh, ioc(IOC_READ, nr, 0), 0, &mut []);
     }
 }
+
+#[test]
+fn a_device_gone_lets_go_of_every_key_still_down() {
+    let mut dev = keyboard();
+    let (fh, _) = dev.open();
+    press(&mut dev, KEY_A, 1);
+    press(&mut dev, KEY_B, 1);
+    press(&mut dev, KEY_A, 0);
+    events(&mut dev, fh);
+    dev.release_keys();
+    assert_eq!(
+        kinds(&events(&mut dev, fh)),
+        [(EV_KEY, KEY_B, 0), (EV_SYN, SYN_REPORT, 0)]
+    );
+    assert!(!dev.is_down(KEY_B));
+    // Nothing down: nothing to say.
+    dev.release_keys();
+    assert!(events(&mut dev, fh).is_empty());
+}
