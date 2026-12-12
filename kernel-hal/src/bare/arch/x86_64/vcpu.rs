@@ -256,6 +256,18 @@ const MSR_PAT: u32 = 0x277;
 const MSR_TSC: u32 = 0x10;
 const MSR_APIC_BASE: u32 = 0x1b;
 const MSR_DEBUGCTL: u32 = 0x1d9;
+const MSR_TSC_AUX: u32 = 0xc000_0103;
+
+/// The host's `IA32_TSC_AUX` on this CPU (what `cpu::init_tsc_aux` wrote
+/// there for `getcpu`), or `None` on a CPU without RDTSCP. Neither VT-x
+/// (RDTSCP/RDPID enabled) nor AMD-V (RDTSCP not intercepted) switches the
+/// MSR, so the guest's value is loaded around each trip by hand.
+fn host_tsc_aux() -> Option<u64> {
+    static RDTSCP: spin::Once<bool> = spin::Once::new();
+    RDTSCP
+        .call_once(super::cpu::rdtscp_supported)
+        .then(|| crate::getcpu::tsc_aux_word(crate::cpu::cpu_id() as u32, 0).unwrap_or(0) as u64)
+}
 
 /// MSRs a guest may keep a value in without the kernel knowing what they
 /// do: MTRRs, MISC_ENABLE, TSC_AUX, and the few a Linux guest writes at boot.
@@ -577,6 +589,18 @@ impl Vcpu {
                 }
                 let fpu = phys_to_virt(self.fpu.paddr()) as *mut u8;
                 let host_xcr0 = unsafe { fpu_enter(fpu, self.xcr0) };
+                // The guest's TSC_AUX for its RDTSCP/RDPID; interrupts are
+                // off, so no host code sees it before it is put back.
+                let tsc_aux = host_tsc_aux().and_then(|host| {
+                    // Bits 63:32 are reserved: a WRMSR with them #GPs.
+                    let guest = self.msrs.get(&MSR_TSC_AUX).copied().unwrap_or(0) as u32 as u64;
+                    (guest != host).then(|| {
+                        unsafe {
+                            x86_64::registers::model_specific::Msr::new(MSR_TSC_AUX).write(guest)
+                        };
+                        host
+                    })
+                });
                 // VT-x keeps the guest's DR6 nowhere: it lives in the CPU.
                 let own_dr6 = matches!(self.hw, Hw::Vmx(_));
                 unsafe { dr_enter(&self.dr, own_dr6) };
@@ -585,6 +609,9 @@ impl Vcpu {
                     Hw::Vmx(v) => v.enter(&mut self.gprs, flush),
                 };
                 unsafe { dr_exit(&mut self.dr, own_dr6) };
+                if let Some(host) = tsc_aux {
+                    unsafe { x86_64::registers::model_specific::Msr::new(MSR_TSC_AUX).write(host) };
+                }
                 unsafe { fpu_exit(fpu, host_xcr0) };
                 tlb.exit(cpu);
                 r
