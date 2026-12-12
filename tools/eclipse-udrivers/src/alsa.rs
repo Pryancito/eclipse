@@ -1453,12 +1453,30 @@ impl Pcm {
                 s.reset();
                 ok(0)
             }
-            // FORWARD: silence what plays next, which still takes its time.
+            // FORWARD: Linux's `forward_appl_ptr`, the application pointer
+            // moved on over at most the room, the frames it passes over
+            // declared written without being written. This ring has no
+            // stale slots to leave there, so they are queued as silence:
+            // what was queued still plays, and `appl_ptr` is where
+            // alsa-lib puts it.
             0x49 => {
                 let frames: u64 = get(data)?;
-                let skipped =
-                    s.forward((frames * BYTES_PER_FRAME) as usize) as u64 / BYTES_PER_FRAME;
-                ok(put(data, &skipped)?)
+                s.follow();
+                self.note_underrun(s);
+                match self.state {
+                    STATE_XRUN => return Err(EPIPE),
+                    STATE_PREPARED | STATE_RUNNING | STATE_PAUSED | STATE_DRAINING => {}
+                    _ => return Err(EBADFD),
+                }
+                let want = frames.min(self.writable(s));
+                let moved = if want == 0 {
+                    0
+                } else {
+                    let silence = vec![0u8; (want * BYTES_PER_FRAME) as usize];
+                    s.write(&silence) as u64 / BYTES_PER_FRAME
+                };
+                self.appl_ptr = (self.appl_ptr + moved) % self.boundary.max(1);
+                ok(put(data, &moved)?)
             }
             // WRITEI_FRAMES of no frames; the rest go through `fetch`.
             0x50 => {

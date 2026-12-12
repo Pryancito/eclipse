@@ -674,6 +674,38 @@ fn a_rewind_leaves_what_the_controller_may_have_fetched() {
 }
 
 #[test]
+fn a_forward_moves_the_application_pointer_and_keeps_what_is_queued() {
+    let mut c = Card::new();
+    c.setup(|p| {
+        pin(p, IV_PERIOD_SIZE, 1024);
+        pin(p, IV_BUFFER_SIZE, 4096);
+    });
+    c.writei(1000, 7, false).unwrap();
+    assert_eq!(c.pcm.appl_ptr, 1000);
+    let moved = c.call(0x49, &100_000u64).unwrap();
+    assert_eq!(moved, 4096 - 1000, "no further than the room");
+    assert_eq!(c.pcm.appl_ptr, 4096);
+    assert_eq!(c.pcm.hw_ptr(&c.s), 0);
+    // The samples written still play, the silence after them.
+    let at = LEAD;
+    assert_eq!(&c.s.out.mem[at..at + 2], &7i16.to_le_bytes());
+    assert_eq!(
+        &c.s.out.mem[at + 999 * 4..at + 999 * 4 + 2],
+        &7i16.to_le_bytes()
+    );
+    assert!(c.s.out.mem[at + 1000 * 4..at + 4096 * 4]
+        .iter()
+        .all(|b| *b == 0));
+    assert_eq!(
+        c.call(0x49, &1u64).unwrap(),
+        0,
+        "a full buffer moves nowhere"
+    );
+    c.bare(0x43).unwrap();
+    assert_eq!(c.call(0x49, &1u64), Err(EBADFD));
+}
+
+#[test]
 fn the_boot_line_turns_the_catchup_off_and_only_off() {
     assert!(catch_up(""));
     assert!(catch_up("ualsa.catchup=1"));
