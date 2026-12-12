@@ -549,6 +549,10 @@ impl<F: Tree, B: Blocks + Send + 'static> Volume<F, B> {
 
     /// The record of `path` itself, called `name`, in `out`: its bytes.
     fn record(&mut self, path: &str, name: &str, out: &mut [u8]) -> Result<usize, Errno> {
+        // The size of the file being written is the one the kernel was told.
+        if !self.read_only && self.tail.is_of(path) {
+            self.write_tail()?;
+        }
         let (ino, _) = self.node(path)?;
         let st = self.fs.stat(ino)?;
         let len = record_len(name);

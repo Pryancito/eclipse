@@ -854,6 +854,22 @@ fn answered_creates_on_a_filling_volume_survive_a_crash<F: Small>() {
 
 on_both!(answered_creates_on_a_filling_volume_survive_a_crash);
 
+/// `OP_STAT` of a file being written says the size the kernel was told,
+/// as a listing does: the kernel takes its size from it (`size_on_server`
+/// after a cut raced a write, `refresh` after fallocate/ioctl).
+fn stat_of_a_file_being_written_has_its_tail<F: Made>() {
+    let (platter, mut held) = (F::platter(), Held::new());
+    let mut v = open::<F>(&platter, &mut held);
+    let mut out = vec![0u8; 4096];
+    v.create("f", 0o100644, &mut out).unwrap();
+    assert_eq!(v.write("f", 0, b"hello"), Ok(5));
+    v.stat("f", &mut out).unwrap();
+    let size = u64::from_ne_bytes(out[8..16].try_into().unwrap());
+    assert_eq!(size, 5, "stat while the bytes are in the tail");
+}
+
+on_both!(stat_of_a_file_being_written_has_its_tail);
+
 /// A writing of the trees is one group of the disk's journal only while it
 /// fits in it (`GROUP_MAX` sectors); past that it is written as without one,
 /// and a server that dies in it leaves half-written trees under the old
