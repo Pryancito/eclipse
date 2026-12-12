@@ -101,6 +101,13 @@ pub(super) fn init() -> DeviceResult {
     let dev_list =
         DevicetreeDriverBuilder::new(phys_to_virt(crate::KCONFIG.dtb_paddr), IoMapperImpl)?
             .build()?;
+    // The wall clock, from the board's RTC (QEMU `virt`: goldfish).
+    crate::timer::wall_clock_from_dt_rtc(
+        zcore_drivers::utils::devicetree::Devicetree::from(phys_to_virt(crate::KCONFIG.dtb_paddr))
+            .ok()
+            .and_then(|dt| dt.rtc()),
+        |paddr, len| IoMapperImpl.query_or_map(paddr, len),
+    );
     // add drivers
     for dev in dev_list.into_iter() {
         if let Device::Uart(uart) = dev {

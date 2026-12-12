@@ -741,6 +741,7 @@ impl vfs::INode for INodeImpl {
     /// the size returned here is logical size(entry num for directory), not the disk space used.
     fn metadata(&self) -> vfs::Result<vfs::Metadata> {
         let disk_inode = self.disk_inode.read();
+        let (mode, uid, gid) = disk_inode.owner();
         Ok(vfs::Metadata {
             dev: self.fs.dev,
             inode: self.id,
@@ -751,15 +752,15 @@ impl vfs::INode for INodeImpl {
                 FileType::BlockDevice => 0,
                 _ => panic!("Unknown file type"),
             },
-            mode: 0o777,
+            mode: mode as u16,
             type_: vfs::FileType::from(disk_inode.type_),
             blocks: disk_inode.blocks as usize,
             atime: disk_inode.atime,
             mtime: disk_inode.mtime,
             ctime: disk_inode.ctime,
             nlinks: disk_inode.nlinks as usize,
-            uid: 0,
-            gid: 0,
+            uid: uid as usize,
+            gid: gid as usize,
             blk_size: BLKSIZE,
             rdev: self.device_inode_id,
         })
@@ -769,6 +770,13 @@ impl vfs::INode for INodeImpl {
         disk_inode.atime = metadata.atime;
         disk_inode.mtime = metadata.mtime;
         disk_inode.ctime = metadata.ctime;
+        // `chmod`/`chown` used to stop here: the call succeeded and nothing
+        // was kept, so every file of the live root stayed 0777 root.
+        disk_inode.set_owner(
+            metadata.mode as u32,
+            metadata.uid as u32,
+            metadata.gid as u32,
+        );
         Ok(())
     }
     fn sync_all(&self) -> vfs::Result<()> {
@@ -796,7 +804,7 @@ impl vfs::INode for INodeImpl {
         &self,
         name: &str,
         type_: vfs::FileType,
-        _mode: u32,
+        mode: u32,
         data: usize,
     ) -> vfs::Result<Arc<dyn vfs::INode>> {
         let _namespace = self.fs.namespace.write();
@@ -823,6 +831,9 @@ impl vfs::INode for INodeImpl {
             _ => return Err(vfs::FsError::InvalidParam),
         };
 
+        // The mode asked for, owned by root until the caller says otherwise
+        // (`set_metadata`, which is how the kernel gives it to its creator).
+        inode.disk_inode.write().set_owner(mode, 0, 0);
         // Count the links before the entry exists (see `nlinks_inc`).
         inode.nlinks_inc();
         if type_ == vfs::FileType::Dir {

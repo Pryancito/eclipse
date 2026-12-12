@@ -152,6 +152,22 @@ pub fn duration_to_ns(d: Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(NO_DEADLINE)
 }
 
+/// The wall clock for monotonic time `mono_ns` and a stored wall-clock
+/// `offset`, a two's-complement `i64` kept in a `u64` (the vDSO adds the same
+/// number with wrapping `uint64_t` arithmetic). Never earlier than the epoch.
+pub fn wall_clock_at(mono_ns: u64, offset: u64) -> Duration {
+    let wall = mono_ns as i128 + offset as i64 as i128;
+    Duration::from_nanos(wall.clamp(0, u64::MAX as i128) as u64)
+}
+
+/// The offset that makes monotonic time `mono_ns` read as `target`, in the
+/// encoding [`wall_clock_at`] reads. Negative when `target` is nearer the
+/// epoch than `mono_ns`: a clock set behind the uptime, which Linux allows.
+pub fn wall_clock_offset_for(target: Duration, mono_ns: u64) -> u64 {
+    let delta = target.as_nanos() as i128 - mono_ns as i128;
+    delta.clamp(i64::MIN as i128, i64::MAX as i128) as i64 as u64
+}
+
 /// Whether the earliest pending deadline has arrived.
 ///
 /// The per-CPU tick asks this before taking the heap lock at all, which is
@@ -812,6 +828,33 @@ mod tick_rate_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_wall_clock_can_be_set_behind_the_uptime() {
+        use super::{wall_clock_at, wall_clock_offset_for};
+        let s = 1_000_000_000u64;
+        // At uptime 7 s, `clock_settime(5 s)` must read 5 s, then 6 s a second
+        // later: it used to saturate the offset to 0 and keep reading 7 s.
+        let off = wall_clock_offset_for(Duration::from_secs(5), 7 * s);
+        assert_eq!(wall_clock_at(7 * s, off), Duration::from_secs(5));
+        assert_eq!(wall_clock_at(8 * s, off), Duration::from_secs(6));
+        // The vDSO's `mono + wall_off_ns` on `uint64_t` agrees.
+        assert_eq!((8 * s).wrapping_add(off), 6 * s);
+        // Forward still works, and the epoch itself is reachable.
+        let off = wall_clock_offset_for(Duration::from_secs(1_800_000_000), 7 * s);
+        assert_eq!(
+            wall_clock_at(7 * s, off),
+            Duration::from_secs(1_800_000_000)
+        );
+        let off = wall_clock_offset_for(Duration::ZERO, 7 * s);
+        assert_eq!(wall_clock_at(7 * s, off), Duration::ZERO);
+        assert_eq!(
+            wall_clock_at(0, off),
+            Duration::ZERO,
+            "never before the epoch"
+        );
+        assert_eq!(wall_clock_at(3 * s, 0), Duration::from_secs(3));
+    }
+
     use super::*;
     use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU64, Ordering};

@@ -360,6 +360,11 @@ fn probe_devicetree() -> Found {
         pci: tree.as_ref().and_then(|t| t.pci_host()),
         smmu: tree.as_ref().and_then(|t| t.smmuv3()),
     };
+    // The wall clock, from the board's RTC (QEMU `virt`: a PL031). Read
+    // whether or not the tree is walked: a clock is only read, never bound.
+    crate::timer::wall_clock_from_dt_rtc(tree.as_ref().and_then(|t| t.rtc()), |paddr, len| {
+        IoMapperImpl.query_or_map(paddr, len)
+    });
     if !walk {
         return found;
     }

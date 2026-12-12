@@ -1280,3 +1280,54 @@ fn find_cost_on_image() {
         );
     }
 }
+
+/// `chmod` and `chown` on the live root used to succeed and keep nothing:
+/// every file read 0777, owned by root, before and after, and so did a file
+/// `open(O_CREAT, 0600)` made. They are kept now, on disk, across a remount.
+#[test]
+fn modes_and_owners_are_kept_on_disk() -> Result<()> {
+    let file = tempfile::tempfile().expect("failed to create file");
+    let again = file.try_clone().expect("clone");
+    {
+        let sfs = SimpleFileSystem::create(Arc::new(Mutex::new(file)), 16 * 4096 * 4096)
+            .expect("failed to create SFS");
+        let root = sfs.root_inode();
+        let secret = root.create("secret", FileType::File, 0o600)?;
+        assert_eq!(secret.metadata()?.mode, 0o600, "the create's mode is kept");
+        let home = root.create("home", FileType::Dir, 0o755)?;
+        let mut m = home.metadata()?;
+        m.mode = 0o1750;
+        m.uid = 1000;
+        m.gid = 100;
+        home.set_metadata(&m)?;
+        let m = home.metadata()?;
+        assert_eq!((m.mode, m.uid, m.gid), (0o1750, 1000, 100));
+        // The file type is not a permission bit and is not stored as one.
+        let mut m = secret.metadata()?;
+        m.mode = 0o100644;
+        secret.set_metadata(&m)?;
+        assert_eq!(secret.metadata()?.mode, 0o644);
+        sfs.sync()?;
+    }
+    let sfs = SimpleFileSystem::open(Arc::new(Mutex::new(again))).expect("reopen");
+    let root = sfs.root_inode();
+    assert_eq!(root.find("secret")?.metadata()?.mode, 0o644);
+    let m = root.find("home")?.metadata()?;
+    assert_eq!((m.mode, m.uid, m.gid), (0o1750, 1000, 100));
+    // The root was made by `create`, which stores nothing: an inode of an
+    // older image reads as it always did.
+    let m = root.metadata()?;
+    assert_eq!((m.mode, m.uid, m.gid), (0o777, 0, 0));
+    Ok(())
+}
+
+#[test]
+fn an_inode_without_the_marker_reads_as_before() {
+    let mut d = DiskINode::new_file();
+    d.mode = 0o600;
+    d.uid = 5;
+    d.owner_magic = 0xdead_beef; // leftover bytes of an older image
+    assert_eq!(d.owner(), (LEGACY_MODE, 0, 0));
+    d.set_owner(0o104755, 5, 6);
+    assert_eq!(d.owner(), (0o4755, 5, 6));
+}

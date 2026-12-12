@@ -188,6 +188,34 @@ pub fn decode(regs: RtcRegs, status_b: u8) -> Option<u64> {
     Some(days as u64 * 86_400 + hour as u64 * 3_600 + min as u64 * 60 + sec as u64)
 }
 
+/// The time a memory-mapped device-tree clock holds, read through `read32`
+/// (a 32-bit load at a byte offset into its window), or `None` when it reads
+/// zero: a clock nobody ever set, which is no better than the 1970 the kernel
+/// already has.
+///
+/// riscv64 and aarch64 had no RTC read at all, so `CLOCK_REALTIME` started at
+/// the epoch there: `date` printed 1970, every absolute `CLOCK_REALTIME`
+/// deadline from a real date was decades in the future, and certificates were
+/// "not yet valid". QEMU `virt` gives riscv64 a goldfish RTC and aarch64 a
+/// PL031; Linux reads both (`drivers/rtc/rtc-goldfish.c`, `rtc-pl031.c`).
+pub fn read_dt_rtc(
+    kind: zcore_drivers::utils::devicetree::RtcKind,
+    mut read32: impl FnMut(usize) -> u32,
+) -> Option<core::time::Duration> {
+    use zcore_drivers::utils::devicetree::RtcKind;
+    let t = match kind {
+        // `goldfish_rtc_read_time`: TIME_LOW first, which latches TIME_HIGH.
+        RtcKind::Goldfish => {
+            let low = read32(0x00) as u64;
+            let high = read32(0x04) as u64;
+            core::time::Duration::from_nanos(high << 32 | low)
+        }
+        // `pl031_read_time`: RTCDR, seconds.
+        RtcKind::Pl031 => core::time::Duration::from_secs(read32(0x00) as u64),
+    };
+    (!t.is_zero()).then_some(t)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,6 +653,35 @@ mod tests {
         // registers then name the epoch itself, a hundred years earlier.
         regs.century = 0xFF;
         assert_eq!(decode(regs, BCD_24H), Some(0));
+    }
+
+    #[test]
+    fn a_device_tree_clock_reads_in_its_own_units() {
+        use core::time::Duration;
+        use zcore_drivers::utils::devicetree::RtcKind;
+        // 2025-12-12 06:00:00 UTC.
+        let ns: u64 = 1_765_519_200_000_000_000;
+        let mut order = alloc::vec::Vec::new();
+        let got = read_dt_rtc(RtcKind::Goldfish, |off| {
+            order.push(off);
+            match off {
+                0 => ns as u32,
+                4 => (ns >> 32) as u32,
+                _ => unreachable!(),
+            }
+        });
+        assert_eq!(got, Some(Duration::from_nanos(ns)));
+        assert_eq!(
+            order,
+            [0, 4],
+            "TIME_LOW latches TIME_HIGH, so it goes first"
+        );
+        assert_eq!(
+            read_dt_rtc(RtcKind::Pl031, |_| 1_765_519_200),
+            Some(Duration::from_secs(1_765_519_200))
+        );
+        assert_eq!(read_dt_rtc(RtcKind::Pl031, |_| 0), None);
+        assert_eq!(read_dt_rtc(RtcKind::Goldfish, |_| 0), None);
     }
 
     #[test]

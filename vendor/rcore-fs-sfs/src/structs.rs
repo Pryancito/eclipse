@@ -53,7 +53,24 @@ pub struct DiskINode {
     pub mtime: Timespec,
     /// Time of last change
     pub ctime: Timespec,
+    /// Permission bits (`0o7777`), valid only when `owner_magic` is
+    /// [`OWNER_MAGIC`].
+    pub mode: u32,
+    /// Owner, valid only when `owner_magic` is [`OWNER_MAGIC`].
+    pub uid: u32,
+    /// Group, valid only when `owner_magic` is [`OWNER_MAGIC`].
+    pub gid: u32,
+    /// [`OWNER_MAGIC`] when `mode`, `uid` and `gid` were written. An inode
+    /// of an image made before they existed holds zeros or leftover bytes
+    /// here, and reads as it always did: `0o777`, owned by root.
+    pub owner_magic: u32,
 }
+
+/// `owner_magic` of an inode whose `mode`, `uid` and `gid` mean something.
+pub const OWNER_MAGIC: u32 = 0x524e_574f; // "OWNR"
+
+/// What an inode without stored permissions (an older image) reads as.
+pub const LEGACY_MODE: u32 = 0o777;
 
 /*
 pub trait DeviceINode : Any + Sync + Send{
@@ -134,6 +151,24 @@ impl SuperBlock {
 }
 
 impl DiskINode {
+    /// Permission bits, owner and group, as stored or as an older image
+    /// reads.
+    pub fn owner(&self) -> (u32, u32, u32) {
+        if self.owner_magic == OWNER_MAGIC {
+            (self.mode & 0o7777, self.uid, self.gid)
+        } else {
+            (LEGACY_MODE, 0, 0)
+        }
+    }
+
+    /// Store permission bits, owner and group.
+    pub fn set_owner(&mut self, mode: u32, uid: u32, gid: u32) {
+        self.mode = mode & 0o7777;
+        self.uid = uid;
+        self.gid = gid;
+        self.owner_magic = OWNER_MAGIC;
+    }
+
     pub const fn new_file() -> Self {
         DiskINode {
             size: 0,
@@ -147,6 +182,10 @@ impl DiskINode {
             atime: Timespec { sec: 0, nsec: 0 },
             mtime: Timespec { sec: 0, nsec: 0 },
             ctime: Timespec { sec: 0, nsec: 0 },
+            mode: 0,
+            uid: 0,
+            gid: 0,
+            owner_magic: 0,
         }
     }
     pub const fn new_symlink() -> Self {
@@ -162,6 +201,10 @@ impl DiskINode {
             atime: Timespec { sec: 0, nsec: 0 },
             mtime: Timespec { sec: 0, nsec: 0 },
             ctime: Timespec { sec: 0, nsec: 0 },
+            mode: 0,
+            uid: 0,
+            gid: 0,
+            owner_magic: 0,
         }
     }
     pub const fn new_dir() -> Self {
@@ -177,6 +220,10 @@ impl DiskINode {
             atime: Timespec { sec: 0, nsec: 0 },
             mtime: Timespec { sec: 0, nsec: 0 },
             ctime: Timespec { sec: 0, nsec: 0 },
+            mode: 0,
+            uid: 0,
+            gid: 0,
+            owner_magic: 0,
         }
     }
     pub const fn new_chardevice(device_inode_id: usize) -> Self {
@@ -192,6 +239,10 @@ impl DiskINode {
             atime: Timespec { sec: 0, nsec: 0 },
             mtime: Timespec { sec: 0, nsec: 0 },
             ctime: Timespec { sec: 0, nsec: 0 },
+            mode: 0,
+            uid: 0,
+            gid: 0,
+            owner_magic: 0,
         }
     }
 }
@@ -326,8 +377,8 @@ mod layout_tests {
     }
 
     #[test]
-    fn the_inode_is_a_hundred_and_twenty_eight_bytes_in_a_fixed_order() {
-        assert_eq!(size_of::<DiskINode>(), 128);
+    fn the_inode_is_a_hundred_and_forty_four_bytes_in_a_fixed_order() {
+        assert_eq!(size_of::<DiskINode>(), 144);
         assert_eq!(align_of::<DiskINode>(), 8);
         assert_eq!(offset_of!(DiskINode, size), 0);
         assert_eq!(offset_of!(DiskINode, type_), 4);
@@ -344,9 +395,14 @@ mod layout_tests {
         assert_eq!(offset_of!(DiskINode, atime), 80);
         assert_eq!(offset_of!(DiskINode, mtime), 96);
         assert_eq!(offset_of!(DiskINode, ctime), 112);
-        // Which accounts for all 128: the last timestamp is sixteen wide and
-        // ends exactly at the end of the struct.
-        assert_eq!(offset_of!(DiskINode, ctime) + 16, 128);
+        // The last timestamp is sixteen wide and ends at 128, where an older
+        // image's inode ended: the permissions were added after it, so every
+        // field before them is where it always was.
+        assert_eq!(offset_of!(DiskINode, mode), 128);
+        assert_eq!(offset_of!(DiskINode, uid), 132);
+        assert_eq!(offset_of!(DiskINode, gid), 136);
+        assert_eq!(offset_of!(DiskINode, owner_magic), 140);
+        assert_eq!(offset_of!(DiskINode, owner_magic) + 4, 144);
     }
 
     /// The three timestamps are `rcore_fs::vfs::Timespec`, which is **not**

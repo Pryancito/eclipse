@@ -317,6 +317,16 @@ pub struct InheritProps {
     pub interrupt_parent: u32,
 }
 
+/// A real-time clock [`Devicetree::rtc`] knows how to read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RtcKind {
+    /// `google,goldfish-rtc`: nanoseconds since the epoch, `TIME_LOW` at 0
+    /// (reading it latches the high half) and `TIME_HIGH` at 4.
+    Goldfish,
+    /// `arm,pl031`: seconds since the epoch in `RTCDR`, at 0.
+    Pl031,
+}
+
 /// The magic number at the start of every flattened device tree.
 pub const FDT_MAGIC: u32 = 0xd00d_feed;
 
@@ -516,6 +526,34 @@ impl Devicetree {
         let a = root.prop_u32("#address-cells").unwrap_or(2);
         let s = root.prop_u32("#size-cells").unwrap_or(1);
         crate::bus::pci::host::parse(root, host, a, s)
+    }
+
+    /// The first real-time clock the tree describes that this kernel can
+    /// read, with the CPU address of its registers: QEMU `virt` has a
+    /// goldfish RTC on riscv64 (under `/soc`) and a PL031 on aarch64.
+    /// Disabled nodes are skipped.
+    pub fn rtc(&self) -> Option<(RtcKind, u64)> {
+        let mut found = None;
+        self.walk(&mut |node, comp, props| {
+            if found.is_some()
+                || !node
+                    .prop_str("status")
+                    .map_or(true, |st| st == "okay" || st == "ok")
+            {
+                return;
+            }
+            let kind = if comp.contains("google,goldfish-rtc") {
+                RtcKind::Goldfish
+            } else if comp.contains("arm,pl031") {
+                RtcKind::Pl031
+            } else {
+                return;
+            };
+            if let Ok((base, _)) = parse_reg(node, props) {
+                found = Some((kind, base));
+            }
+        });
+        found
     }
 
     /// The register window and phandle of the first `arm,smmu-v3` node
@@ -1322,6 +1360,60 @@ mod tests {
             .prop("interrupts", &cells(&[0, 1, 4]))
             .end_node()
             .end_node();
+        fdt.finish()
+    }
+
+    #[test]
+    fn the_rtc_of_either_virt_machine_is_found_where_its_bus_puts_it() {
+        // aarch64 `virt`: a PL031 under the root.
+        let blob = a_real_blob_with(|fdt| {
+            fdt.begin_node("pl031@9010000")
+                .prop("compatible", &strs(&["arm,pl031", "arm,primecell"]))
+                .prop("reg", &cells(&[0, 0x0901_0000, 0, 0x1000]))
+                .end_node();
+        });
+        let dt = Devicetree::from(blob.as_ptr() as VirtAddr).unwrap();
+        assert_eq!(dt.rtc(), Some((RtcKind::Pl031, 0x0901_0000)));
+        // riscv64 `virt`: a goldfish RTC under `/soc`, whose `ranges` is
+        // empty (identity) and whose cells are its own.
+        let blob = a_real_blob_with(|fdt| {
+            fdt.begin_node("soc")
+                .prop("#address-cells", &cells(&[2]))
+                .prop("#size-cells", &cells(&[2]))
+                .prop("compatible", &strs(&["simple-bus"]))
+                .prop("ranges", &[])
+                .begin_node("rtc@101000")
+                .prop("compatible", &strs(&["google,goldfish-rtc"]))
+                .prop("reg", &cells(&[0, 0x10_1000, 0, 0x1000]))
+                .end_node()
+                .end_node();
+        });
+        let dt = Devicetree::from(blob.as_ptr() as VirtAddr).unwrap();
+        assert_eq!(dt.rtc(), Some((RtcKind::Goldfish, 0x10_1000)));
+        // A disabled one is not a clock, and the plain blob has none.
+        let blob = a_real_blob_with(|fdt| {
+            fdt.begin_node("pl031@9010000")
+                .prop("compatible", &strs(&["arm,pl031"]))
+                .prop("reg", &cells(&[0, 0x0901_0000, 0, 0x1000]))
+                .prop("status", &strs(&["disabled"]))
+                .end_node();
+        });
+        let dt = Devicetree::from(blob.as_ptr() as VirtAddr).unwrap();
+        assert_eq!(dt.rtc(), None);
+        let blob = a_real_blob();
+        let dt = Devicetree::from(blob.as_ptr() as VirtAddr).unwrap();
+        assert_eq!(dt.rtc(), None);
+    }
+
+    /// [`a_real_blob`] with more nodes under the root.
+    fn a_real_blob_with(more: impl FnOnce(&mut Fdt)) -> Vec<u8> {
+        let mut fdt = Fdt::new();
+        fdt.begin_node("")
+            .prop("#address-cells", &cells(&[2]))
+            .prop("#size-cells", &cells(&[2]))
+            .prop("compatible", &strs(&["linux,dummy-virt"]));
+        more(&mut fdt);
+        fdt.end_node();
         fdt.finish()
     }
 
