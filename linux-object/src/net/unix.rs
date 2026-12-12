@@ -976,9 +976,8 @@ impl UnixSocketState {
 
     /// Look up a registered socket by path.
     pub fn lookup(path: &str) -> Option<Arc<Self>> {
-        let mut registry = REGISTRY.lock();
-        registry.purge_dead();
-        registry.get(path)
+        // No sweep: a dead name does not upgrade (`Registry::get`).
+        REGISTRY.lock().get(path)
     }
 
     /// Remove a registration, but ONLY if its socket is already dead.
