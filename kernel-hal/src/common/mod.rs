@@ -51,6 +51,7 @@ pub mod stop_screen;
 pub mod timer_waker;
 pub mod timer_why;
 pub mod tsc_cal;
+pub mod uaccess;
 pub mod user;
 pub mod user_path;
 pub mod vtd;

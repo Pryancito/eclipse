@@ -90,6 +90,13 @@ fn sync_handler(tf: &mut TrapFrame) {
             ]);
             // No `note_fault_rflags`: `last_fault_rflags` reads zero, which the
             // reporter treats as "nothing recorded".
+            // A fault inside a `uaccess` primitive: resolved through the user
+            // VMAR and retried, or turned into an `EFAULT` return at its fixup
+            // (see `common/uaccess.rs`). Never a kernel bug, never reported.
+            if let Some(pc) = crate::uaccess::fixup_kernel_fault(tf.elr, vaddr, flags) {
+                tf.elr = pc;
+                return;
+            }
             crate::KHANDLER.handle_page_fault(vaddr, flags)
         }
         TrapReason::SoftwareBreakpoint => breakpoint(&mut tf.elr),
