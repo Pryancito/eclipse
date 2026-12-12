@@ -155,6 +155,8 @@ fn target(used: usize, total: usize) -> usize {
 /// alone never asked them -- up to half the machine held in clean blocks
 /// while this worker killed for "reclaim gave nothing".
 fn pass(used: usize, total: usize) -> usize {
+    // Where the caches that grow on their own stop growing.
+    shrinker::set_low_line(low_line(total));
     // The watermark shortfall and whatever a failed allocation asked for are
     // the same kind of demand: the pass serves the larger of the two.
     shrinker::reclaim_all(target(used, total))

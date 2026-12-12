@@ -595,3 +595,15 @@ fn reclaim_all_serves_the_standing_demand_from_both_registries() {
         assert_eq!(pending(), 0, "the demand outlived the pass that served it");
     });
 }
+
+/// The low line: free memory under it is low; no line, or an allocator that
+/// has not said how big it is, never is.
+#[test]
+fn memory_is_low_only_under_a_published_line() {
+    const MIB: usize = 1 << 20;
+    assert!(below_line(1000 * MIB, 1024 * MIB, 32 * MIB));
+    assert!(!below_line(992 * MIB, 1024 * MIB, 32 * MIB), "at the line");
+    assert!(!below_line(1024 * MIB, 1024 * MIB, 0), "no line published");
+    assert!(!below_line(0, 0, 32 * MIB), "an allocator of unknown size");
+    assert!(below_line(2048 * MIB, 1024 * MIB, 1), "used past total");
+}

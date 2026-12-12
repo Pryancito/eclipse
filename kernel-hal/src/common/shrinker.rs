@@ -423,6 +423,35 @@ fn serve(direct: &Registry, deferred: &Registry, slot: usize, want: usize) -> (u
     (from_direct, from_deferred)
 }
 
+/// Free bytes under which a cache that grows on its own (EclipseFS's kept
+/// blocks) stops taking new frames: the reclaim worker's low watermark, as it
+/// last published it ([`set_low_line`]). `0` until it has: no line.
+static LOW_LINE: AtomicUsize = AtomicUsize::new(0);
+
+/// Publish the free-memory line under which reclaim is due. The worker owns
+/// the policy; this only lets a cache in another crate see it.
+pub fn set_low_line(bytes: usize) {
+    LOW_LINE.store(bytes, Ordering::Relaxed);
+}
+
+/// Whether free memory is under the reclaim worker's low watermark: a cache
+/// that would grow should recycle what it holds instead. Two relaxed loads
+/// and the allocator's counters.
+pub fn memory_low() -> bool {
+    let line = LOW_LINE.load(Ordering::Relaxed);
+    if line == 0 {
+        return false;
+    }
+    let (used, total) = crate::mem::memory_usage();
+    below_line(used, total, line)
+}
+
+/// `used` of `total` leaves less than `line` free. A total of zero is an
+/// allocator that has not said how big it is: never low.
+fn below_line(used: usize, total: usize, line: usize) -> bool {
+    line != 0 && total != 0 && total.saturating_sub(used) < line
+}
+
 /// Deferred reclaim passes, bytes freed, and passes refused as re-entrant.
 pub fn deferred_stats() -> (u64, u64, u64) {
     DEFERRED.stats()
