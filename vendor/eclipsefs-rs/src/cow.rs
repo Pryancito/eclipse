@@ -467,7 +467,13 @@ impl CowFs {
             blocks: home.journal_blocks as u64,
         };
         let dev = Arc::new(Overlay::new(raw.clone()));
-        let replayed = match journal.read(&*raw, &home.uuid, home.total_blocks)? {
+        // A grow (`grow_to_device`, run at every read-write mount) journals
+        // blocks past the old end: bound the targets by the device, not by
+        // the home superblock, which a crash may have left at the old size.
+        // Otherwise that journal is ignored and the new bitmaps, already
+        // home, are trusted against the old tree.
+        let bound = home.total_blocks.max(raw.size() / BS);
+        let replayed = match journal.read(&*raw, &home.uuid, bound)? {
             Some((seq, blocks)) => {
                 debug!(
                     "eclipsefs: replaying transaction {} ({} blocks)",
