@@ -34,9 +34,8 @@ class KernelLinesAreNotTheCase(unittest.TestCase):
         self.assertIsNotNone(script.PROMPT.search("Eclipse OS 0.7.0 - x86_64 desktop\r\r\n\x1b[0m/ # "))
         self.assertIsNone(script.PROMPT.search("BdsDxe: starting Boot0002\r\n"))
     def test_the_prompt_asked_of_the_guest_ends_in_a_newline(self):
-        """The whole point of `GUEST_PROMPT`: the console reader is
-        line-buffered, so a prompt without a trailing newline is invisible
-        until the next line arrives -- the echo of a command already typed.
+        """The whole point of `GUEST_PROMPT`: a prompt on a line of its own,
+        which nothing a case prints looks like.
         The newline is in the PS1 assignment, not in the constant, so check
         the two together the way `adopt_newline_prompt` writes them."""
         assignment = b"PS1='" + script.GUEST_PROMPT.encode() + b"\n'\n"
@@ -44,6 +43,16 @@ class KernelLinesAreNotTheCase(unittest.TestCase):
         self.assertNotIn(b"\n", script.GUEST_PROMPT.encode())
         # And it cannot be mistaken for anything a case prints.
         self.assertIsNone(script.PROMPT.search(script.GUEST_PROMPT))
+
+    def test_the_echo_of_the_assignment_is_not_the_prompt(self):
+        """What the guest's console shows after the assignment is typed: its
+        echo, which carries the word, and then the prompt on a line of its
+        own. Only the second means the shell has read its new PS1."""
+        echo = "PS1='" + script.GUEST_PROMPT + "\r\n> '\r\n"
+        self.assertIsNone(script.GUEST_PROMPT_LINE.search(echo))
+        self.assertIsNotNone(script.GUEST_PROMPT_LINE.search(echo + script.GUEST_PROMPT + "\r\n"))
+        # Printed, but its newline not read yet.
+        self.assertIsNone(script.GUEST_PROMPT_LINE.search(echo + script.GUEST_PROMPT))
 
 
 class TheGuestGetsNoMoreCpusThanTheHostCanRun(unittest.TestCase):

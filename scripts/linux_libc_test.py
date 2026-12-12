@@ -24,7 +24,15 @@ INIT_SETTLED = re.compile(r"\[eclipse-init\] \[ *[\d.]+s\] entering supervision 
 # carries no newline and a line-buffered reader cannot see it: see
 # `BootedRunner.adopt_newline_prompt`.
 GUEST_PROMPT = "__ZCORE_PROMPT__"
+# That prompt as the shell prints it: a line of its own. The echo of the
+# assignment that sets it (`PS1='__ZCORE_PROMPT__`) carries the same word, and
+# taking that echo for the prompt is typing at a shell that has not read its
+# new PS1 yet, let alone set its termios.
+GUEST_PROMPT_LINE = re.compile(r"(?m)^" + re.escape(GUEST_PROMPT) + r"\r*\n")
 PROMPT_TIMEOUT = 300
+# When a guest that has shown no prompt yet is sent a newline: when the
+# submodule's `run_qemu` sent it before `CompletionRunner.run_qemu` replaced it.
+NUDGE_AFTER_S = 5
 # How many times a run prints the console of a guest that refused its prompt,
 # and how much of it.
 REFUSALS_SHOWN = 3
@@ -249,17 +257,21 @@ def main():
 
             def run_qemu(self):
                 super().run_qemu()
-                # A newline makes a shell that is already up print a fresh
-                # prompt, and one that is not yet up print it on arrival.
-                self.zcore_proc.stdin.write(b"\n")
-                self.zcore_proc.stdin.flush()
                 start = time.monotonic()
+                nudged = False
                 up = False
                 while time.monotonic() - start < PROMPT_TIMEOUT:
                     with self.lk:
                         up = PROMPT.search(self.output) is not None
                     if up or self.zcore_proc.poll() is not None:
                         break
+                    if not nudged and time.monotonic() - start >= NUDGE_AFTER_S:
+                        # A newline makes a shell that is already up print a
+                        # fresh prompt. Not at once: the firmware has the
+                        # serial line then.
+                        nudged = True
+                        self.zcore_proc.stdin.write(b"\n")
+                        self.zcore_proc.stdin.flush()
                     time.sleep(0.2)
                 with self.lk:
                     output = self.output
@@ -295,11 +307,12 @@ def main():
                 So wait for the line it logs after its last service start,
                 within what is left of the prompt budget. Whether PID 1 is
                 eclipse-init is read off the rootfs on the host (`/sbin/init`
-                is a link named for it), not off the console: the submodule's
-                `run_qemu` clears everything the guest printed in its first
-                5 s, init's own `starting` line with it, and its next word can
-                be half a minute away (the keyboard, locale and timezone step
-                took 32 s under load here)."""
+                is a link named for it), not off the console: init's own
+                `starting` line shares the serial line with the kernel's, and
+                its next word can be half a minute away (the keyboard, locale
+                and timezone step took 32 s under load here). `seen` is the
+                whole boot -- `CompletionRunner.run_qemu` throws none of it
+                away -- so a settled line logged before the prompt counts."""
                 if not self.pid1_is_eclipse_init:
                     return
                 deadline = time.monotonic() + max(budget, 0)
@@ -318,17 +331,19 @@ def main():
                 """Give the guest shell a prompt that ends in a newline, and
                 from then on type a case only when that prompt is on screen.
 
-                Why a new prompt at all: the console reader is line-buffered,
-                and `/ # ` carries no newline, so the shell's own prompt is
-                invisible until the next line arrives -- the echo of a command
-                already typed. Waiting for it meant nudging the shell with a
-                bare newline, and each nudge is one more interactive read, one
-                more termios set, and one more chance to eat the command we
-                were in the middle of writing (measured: `nextafter.exe` came
-                back `sh: bc-test/src/math/nextafter.exe: not found`, with the
-                prompt sitting three bytes into the path). A prompt that ends
-                in a newline shows up the moment it is printed, which is after
-                that termios set, so seeing it IS the permission to type.
+                Why a new prompt at all: the console reader used to be
+                line-buffered, and `/ # ` carries no newline, so the shell's
+                own prompt was invisible until the next line arrived -- the
+                echo of a command already typed. Waiting for it meant nudging
+                the shell with a bare newline, and each nudge is one more
+                interactive read, one more termios set, and one more chance to
+                eat the command we were in the middle of writing (measured:
+                `nextafter.exe` came back `sh: bc-test/src/math/nextafter.exe:
+                not found`, with the prompt sitting three bytes into the
+                path). The reader now sees bytes as they come, but `/ # ` is
+                also what a case may print; this line is not, and it is
+                printed after that termios set, so seeing it IS the
+                permission to type.
 
                 Best-effort: a guest that will not take the new prompt keeps
                 the old behaviour of typing straight after the marker."""
@@ -338,17 +353,21 @@ def main():
                 took = False
                 while time.monotonic() - start < PROMPT_TIMEOUT:
                     with self.lk:
-                        took = GUEST_PROMPT in self.output
+                        took = GUEST_PROMPT_LINE.search(self.output) is not None
                     if took or self.zcore_proc.poll() is not None:
                         break
                     time.sleep(0.05)
-                with self.lk:
-                    refused = self.output
-                    self.output = ""
                 if took:
-                    self.prompt_pattern = re.compile(re.escape(GUEST_PROMPT))
+                    # The prompt stays in the buffer: it is what the first
+                    # case's `await_prompt` waits for, and emptying the buffer
+                    # here made that one wait `PROMPT_WAIT` for a prompt that
+                    # had already come and gone.
+                    self.prompt_pattern = GUEST_PROMPT_LINE
                     self.prompt_sync = True
                 else:
+                    with self.lk:
+                        refused = self.output
+                        self.output = ""
                     print(
                         f"warning: the guest would not take {GUEST_PROMPT} as its "
                         "prompt; cases are typed straight after the marker, as "

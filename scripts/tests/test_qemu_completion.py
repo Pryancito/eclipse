@@ -156,6 +156,74 @@ class CompletionProtocol(unittest.TestCase):
         self.assertEqual(runner.exit_code("__CASE__:127\n", "__CASE__"), 127)
         self.assertIsNone(runner.exit_code("__CASE__:", "__CASE__"))
 
+    def test_a_status_is_read_only_once_its_line_is_complete(self):
+        """The console arrives in pieces, not lines: `:1` may be the first
+        byte of `:127`, and a case that exited 0 must not be read as 1."""
+        self.assertIsNone(runner.exit_code("__CASE__:1", "__CASE__"))
+        self.assertIsNone(runner.exit_code("__CASE__:12\r\r", "__CASE__"))
+        self.assertEqual(runner.exit_code("__CASE__:127\r\r\n", "__CASE__"), 127)
+
+
+class TheConsoleIsReadAsItArrives(unittest.TestCase):
+    """`Linux Libc Test Baremetal (riscv64)` failed 22 times in ten days with
+    "no guest prompt within 300s" and a console of one empty line: the shell
+    had printed `/ # ` and nothing after it, and the submodule's reader hands
+    over whole lines only."""
+
+    def guest(self, script):
+        class Status(enum.Enum):
+            OK = 0
+            FAILED = 1
+            TIMEOUT = 2
+
+        class Base:
+            def run_cmdline(self):
+                return script
+
+            def _start_reader(self):
+                self.receiver_thread = threading.Thread(target=self.proc_reader, daemon=True)
+                self.receiver_thread.start()
+
+        instance = runner.completion_runner(Base, Status)()
+        instance.lk = threading.Lock()
+        instance.output = "left over from the last boot"
+        instance.thread_stop_flag = False
+        instance.run_qemu()
+        self.addCleanup(instance.stop_qemu)
+        return instance
+
+    def wait_for(self, instance, text, budget=5.0):
+        start = time.monotonic()
+        while time.monotonic() - start < budget:
+            with instance.lk:
+                if text in instance.output:
+                    return True
+            time.sleep(0.01)
+        return False
+
+    def test_a_prompt_with_no_newline_after_it_is_seen(self):
+        instance = self.guest("printf 'booted\\r\\n/ # '; sleep 30")
+        self.assertTrue(self.wait_for(instance, "/ # "))
+
+    def test_the_boot_is_kept_and_the_last_one_is_not(self):
+        """The submodule's `run_qemu` emptied the buffer until it stayed
+        empty, which on a quick guest took the prompt and init's last line
+        with it."""
+        instance = self.guest("printf 'entering supervision loop\\r\\n'; sleep 1; printf '/ # '; sleep 30")
+        self.assertTrue(self.wait_for(instance, "/ # "))
+        with instance.lk:
+            self.assertEqual(instance.output, "entering supervision loop\r\n/ # ")
+
+    def test_a_character_split_across_reads_is_not_mangled(self):
+        instance = self.guest("printf '\\303'; sleep 0.3; printf '\\261\\n'; sleep 30")
+        self.assertTrue(self.wait_for(instance, "\u00f1\n"))
+
+    def test_the_reader_stops_with_the_guest(self):
+        instance = self.guest("printf 'bye\\n'")
+        self.assertTrue(self.wait_for(instance, "bye\n"))
+        instance.receiver_thread.join(timeout=5)
+        self.assertFalse(instance.receiver_thread.is_alive())
+
 
 class PromptSynchronisation(unittest.TestCase):
     """A case may only be typed when the shell is back at its prompt. The
