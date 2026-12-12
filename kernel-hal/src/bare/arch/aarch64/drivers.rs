@@ -80,6 +80,7 @@ pub fn init() {
         reserved_for_userspace(header, slot);
     }
     let found = probe_devicetree();
+    super::vgic::probe(found.gic_virt);
     #[cfg(not(feature = "no-pci"))]
     probe_pci(found);
     #[cfg(feature = "no-pci")]
@@ -97,6 +98,8 @@ struct Found {
     pci: Option<zcore_drivers::bus::pci::host::PciHost>,
     /// Base, length and phandle.
     smmu: Option<(u64, u64, u32)>,
+    /// The GIC's virtualization extensions, for KVM's in-kernel vGIC.
+    gic_virt: Option<zcore_drivers::utils::devicetree::GicV2Virt>,
 }
 
 /// The phandle of the SMMU in use: the bridge's `iommu-map` names it.
@@ -359,6 +362,7 @@ fn probe_devicetree() -> Found {
     let found = Found {
         pci: tree.as_ref().and_then(|t| t.pci_host()),
         smmu: tree.as_ref().and_then(|t| t.smmuv3()),
+        gic_virt: tree.as_ref().and_then(|t| t.gic_v2_virt()),
     };
     // The wall clock, from the board's RTC (QEMU `virt`: a PL031). Read
     // whether or not the tree is walked: a clock is only read, never bound.

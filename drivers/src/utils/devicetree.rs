@@ -580,6 +580,24 @@ impl Devicetree {
         ))
     }
 
+    /// The virtualization extensions of a GICv2 (`arm,cortex-a15-gic` or
+    /// `arm,gic-400`): its 3rd and 4th `reg` entries are the hypervisor
+    /// control interface (GICH) and the virtual CPU interface (GICV), and its
+    /// `interrupts` the maintenance interrupt. `None` when the node lists
+    /// only the distributor and the CPU interface (no virtualization).
+    pub fn gic_v2_virt(&self) -> Option<GicV2Virt> {
+        let root = &self.0.root;
+        let a = root.prop_u32("#address-cells").unwrap_or(2) as usize;
+        let s = root.prop_u32("#size-cells").unwrap_or(1) as usize;
+        let node = root.children.iter().find(|n| {
+            n.prop_str_list("compatible")
+                .is_ok_and(|c| c.contains("arm,cortex-a15-gic") || c.contains("arm,gic-400"))
+        })?;
+        let reg = node.prop_cells("reg").ok()?;
+        let irq = node.prop_cells("interrupts").ok();
+        gic_v2_virt_from(&reg, a, s, irq.as_deref())
+    }
+
     /// Returns the `bootargs` property in the `/chosen` node, as the kernel
     /// command line.
     pub fn bootargs(&self) -> Option<&str> {
@@ -850,6 +868,12 @@ pub fn isa_has_sstc(isa: &str) -> bool {
     isa_has_multi(isa, "sstc")
 }
 
+/// Whether a `riscv,isa` string names Ssaia (the S-level AIA CSRs and,
+/// with H, the guest's: `vsiselect`, `vsireg`, `vstopei`, `vstopi`).
+pub fn isa_has_ssaia(isa: &str) -> bool {
+    isa_has_multi(isa, "ssaia")
+}
+
 /// Whether the multi-letter extension `name` (lower case) is one of the
 /// `_`-separated segments after the base, with an optional version.
 fn isa_has_multi(isa: &str, name: &str) -> bool {
@@ -859,6 +883,45 @@ fn isa_has_multi(isa: &str, name: &str) -> bool {
             Some(rest) => rest.chars().all(|c| c.is_ascii_digit() || c == 'p'),
             None => false,
         }
+    })
+}
+
+/// Where a GICv2's virtualization extensions are (see
+/// [`Devicetree::gic_v2_virt`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GicV2Virt {
+    /// The hypervisor control interface (GICH) and its length.
+    pub gich: (u64, u64),
+    /// The virtual CPU interface (GICV) and its length.
+    pub gicv: (u64, u64),
+    /// The maintenance interrupt's id (a PPI: 16 and up).
+    pub maint_intid: u32,
+}
+
+/// [`Devicetree::gic_v2_virt`] from the `reg` and `interrupts` cells of the
+/// GIC node, with `a` address and `s` size cells per `reg` entry. The
+/// maintenance interrupt is `<1 9 4>` (PPI 9, id 25) when the node gives
+/// none, as on QEMU's `virt` and the GIC-400 of the Pi 4.
+pub fn gic_v2_virt_from(reg: &[u32], a: usize, s: usize, irq: Option<&[u32]>) -> Option<GicV2Virt> {
+    let n = a + s;
+    if n == 0 || reg.len() < 4 * n {
+        return None;
+    }
+    let cells = |c: &[u32]| c.iter().fold(0u64, |acc, &x| acc << 32 | x as u64);
+    let entry = |i: usize| {
+        (
+            cells(&reg[i * n..i * n + a]),
+            cells(&reg[i * n + a..(i + 1) * n]),
+        )
+    };
+    let maint_intid = match irq {
+        Some(&[1, num, ..]) if num < 16 => num + 16,
+        _ => 25,
+    };
+    Some(GicV2Virt {
+        gich: entry(2),
+        gicv: entry(3),
+        maint_intid,
     })
 }
 
@@ -947,12 +1010,54 @@ mod tests {
     }
 
     #[test]
+    fn gic_v2_virt_reads_the_third_and_fourth_reg_entries() {
+        // QEMU `virt` with virtualization=on: 2 address, 2 size cells.
+        let reg = [
+            0,
+            0x0800_0000,
+            0,
+            0x1_0000,
+            0,
+            0x0801_0000,
+            0,
+            0x1_0000,
+            0,
+            0x0803_0000,
+            0,
+            0x1_0000,
+            0,
+            0x0804_0000,
+            0,
+            0x1_0000,
+        ];
+        let v = gic_v2_virt_from(&reg, 2, 2, Some(&[1, 9, 4])).unwrap();
+        assert_eq!(v.gich, (0x0803_0000, 0x1_0000));
+        assert_eq!(v.gicv, (0x0804_0000, 0x1_0000));
+        assert_eq!(v.maint_intid, 25);
+        assert_eq!(
+            gic_v2_virt_from(&reg[..8], 2, 2, None),
+            None,
+            "only the distributor and the CPU interface: no virtualization"
+        );
+        let v = gic_v2_virt_from(&[1, 1, 2, 2, 3, 3, 4, 4], 1, 1, None).unwrap();
+        assert_eq!((v.gich, v.gicv, v.maint_intid), ((3, 3), (4, 4), 25));
+    }
+
+    #[test]
     fn isa_has_sstc_reads_the_whole_segment() {
         assert!(isa_has_sstc("rv64imafdch_zicsr_sstc"));
         assert!(isa_has_sstc("rv64imafdch_SSTC1p0_svadu"));
         assert!(!isa_has_sstc("rv64imafdch_zicsr"));
         assert!(!isa_has_sstc("rv64imafdch_sstcx"));
         assert!(!isa_has_sstc("sstc"));
+    }
+
+    #[test]
+    fn isa_has_ssaia_wants_its_own_segment() {
+        assert!(isa_has_ssaia("rv64imafdch_zicsr_ssaia_sstc"));
+        assert!(isa_has_ssaia("rv64imafdch_Ssaia1p0"));
+        assert!(!isa_has_ssaia("rv64imafdch_smaia"));
+        assert!(!isa_has_ssaia("rv64imafdch_zicsr"));
     }
 
     #[test]

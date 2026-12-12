@@ -21,6 +21,9 @@ static H: spin::Once<bool> = spin::Once::new();
 static OFF: spin::Once<bool> = spin::Once::new();
 /// Whether every hart's `riscv,isa` names Sstc (so `vstimecmp` exists).
 static SSTC: spin::Once<bool> = spin::Once::new();
+/// Whether every hart's `riscv,isa` names Ssaia (so the guest's AIA CSRs
+/// exist, and trap when no guest interrupt file backs them).
+static SSAIA: spin::Once<bool> = spin::Once::new();
 
 /// Read the harts' ISA strings and print one line.
 pub(super) fn probe(harts: &[zcore_drivers::utils::devicetree::RiscvHart<'_>]) {
@@ -36,6 +39,18 @@ pub(super) fn probe(harts: &[zcore_drivers::utils::devicetree::RiscvHart<'_>]) {
             .iter()
             .all(|h| h.isa.map(isa_has_sstc).unwrap_or(false));
     SSTC.call_once(|| sstc);
+    use zcore_drivers::utils::devicetree::isa_has_ssaia;
+    let ssaia = !harts.is_empty()
+        && harts
+            .iter()
+            .all(|h| h.isa.map(isa_has_ssaia).unwrap_or(false));
+    SSAIA.call_once(|| ssaia);
+}
+
+/// Whether the harts have Ssaia: then a guest can be given an emulated
+/// IMSIC (its `vstopei` and IMSIC `vsireg` accesses trap here).
+pub(crate) fn has_ssaia() -> bool {
+    SSAIA.get().copied().unwrap_or(false)
 }
 
 /// Whether the harts have Sstc: then `vstimecmp` exists and drives the

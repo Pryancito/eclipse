@@ -46,6 +46,7 @@ use emulate::Pending;
 
 /// The ioctl numbers (`KVMIO` = 0xAE).
 pub mod ioc {
+    pub const CREATE_DEVICE: u32 = 0xc00c_aee0;
     pub const GET_API_VERSION: u32 = 0xae00;
     pub const CREATE_VM: u32 = 0xae01;
     pub const GET_MSR_INDEX_LIST: u32 = 0xc004_ae02;
@@ -513,6 +514,12 @@ impl VmFd {
         &self.guest
     }
 
+    /// `KVM_CREATE_DEVICE`: no device type is offered here (the interrupt
+    /// controllers are `KVM_CREATE_IRQCHIP`'s).
+    pub fn create_device(self: &Arc<Self>, _arg: usize) -> LxResult<Option<Arc<dyn FileLike>>> {
+        Err(LxError::ENODEV)
+    }
+
     /// `KVM_CREATE_VCPU`: the vCPU object, for the caller to install.
     pub fn create_vcpu(self: &Arc<Self>, id: usize) -> LxResult<Arc<VcpuFd>> {
         let mut ids = self.vcpus.lock();
@@ -529,6 +536,7 @@ impl VmFd {
         let mut hw = hw;
         let kick = Arc::new(AtomicBool::new(false));
         hw.set_kick(kick.clone());
+        let tag = hw.tag();
         let run = VmObject::new_paged(VCPU_MMAP_SIZE / PAGE_SIZE);
         ids.push(id as u32);
         let v = Arc::new_cyclic(|me| VcpuFd {
@@ -548,6 +556,7 @@ impl VmFd {
             apic: Mutex::new(Lapic::new(id as u32)),
             wake: EventBus::new(),
             kick,
+            tag,
             timer: Mutex::new(None),
             me: me.clone(),
         });
@@ -1115,6 +1124,8 @@ pub struct VcpuFd {
     wake: Arc<Mutex<EventBus>>,
     /// Stops the next guest entry (see `Vcpu::set_kick`).
     kick: Arc<AtomicBool>,
+    /// The hardware vCPU's tag, to kick only the CPU it runs on.
+    tag: u64,
     /// The host timer of the APIC timer.
     timer: Mutex<Option<kernel_hal::deadline::TimerId>>,
     me: Weak<VcpuFd>,
@@ -1269,7 +1280,7 @@ impl VcpuFd {
     fn kick_me(&self) {
         self.kick.store(true, Ordering::SeqCst);
         self.wake.lock().set(Event::READABLE);
-        self.vm.guest.tlb().kick_running();
+        self.vm.guest.tlb().kick_vcpu(self.tag);
     }
 
     /// Set the host timer for the APIC timer as `a` has it now (call with

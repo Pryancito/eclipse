@@ -43,6 +43,10 @@ static LAST_ROOT: [AtomicUsize; MAX_GUEST_CPUS] = [const { AtomicUsize::new(0) }
 /// The vCPU (its [`vcpu_tag`]) each CPU ran last; 0: none, or forgotten.
 static LAST_VCPU: [AtomicU64; MAX_GUEST_CPUS] = [const { AtomicU64::new(0) }; MAX_GUEST_CPUS];
 
+/// The vCPU each CPU entered a guest with last (its [`vcpu_tag`], whatever
+/// `flush_on_switch` said), for [`GuestTlb::kick_vcpu`]; 0: none yet.
+static ON_CPU: [AtomicU64; MAX_GUEST_CPUS] = [const { AtomicU64::new(0) }; MAX_GUEST_CPUS];
+
 /// A tag no other vCPU ever had, for [`GuestTlb::enter`]. 0 is never given.
 pub fn vcpu_tag() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -92,11 +96,18 @@ impl GuestTlb {
     /// invalidated with a local TLBI on another CPU) would be the next one's.
     /// Measured: a 2-vCPU Linux arm64 guest on 2 host CPUs hung in
     /// `clear_page` on vCPU 1 within its first seconds; on 1 host CPU, or
-    /// with this flush, it boots.
-    pub fn enter(&self, cpu: usize, root: PhysAddr, vcpu: u64) -> bool {
+    /// with this flush, it boots. `flush_on_switch` false leaves that flush
+    /// to the caller (VT-x without VPIDs flushes on every trip; RISC-V
+    /// flushes only the VS stage), and `vcpu` then only names who runs here
+    /// for [`kick_vcpu`](Self::kick_vcpu).
+    pub fn enter(&self, cpu: usize, root: PhysAddr, vcpu: u64, flush_on_switch: bool) -> bool {
         assert!(cpu < MAX_GUEST_CPUS);
+        // Before `running` is set (SeqCst below): a `kick_vcpu` that sees
+        // this CPU running sees who runs on it.
+        ON_CPU[cpu].store(vcpu, Ordering::SeqCst);
+        let last = if flush_on_switch { vcpu } else { 0 };
         let switched = (LAST_ROOT[cpu].swap(root, Ordering::Relaxed) != root)
-            | (LAST_VCPU[cpu].swap(vcpu, Ordering::Relaxed) != vcpu);
+            | (LAST_VCPU[cpu].swap(last, Ordering::Relaxed) != last);
         // Published before the generation is read, and `invalidate` bumps the
         // generation before it reads `running`: one of the two always sees
         // the other (both sides SeqCst).
@@ -139,6 +150,30 @@ impl GuestTlb {
             let cpu = bits.trailing_zeros() as usize;
             bits &= bits - 1;
             let _ = crate::interrupt::send_ipi(cpu, IpiReason::GuestKick.into());
+        }
+    }
+
+    /// Make vCPU `vcpu` (a [`vcpu_tag`]) leave this guest if it is in it now:
+    /// one IPI, to the CPU it runs on, instead of one to every CPU in the
+    /// guest ([`kick_running`](Self::kick_running)), as Linux's
+    /// `kvm_vcpu_kick` does. The caller sets the vCPU's kick flag first
+    /// (SeqCst) and the vCPU reads it after [`enter`](Self::enter): either
+    /// this sees the CPU running with `vcpu` on it, or the vCPU sees the flag.
+    pub fn kick_vcpu(&self, vcpu: u64) {
+        self.kick_vcpu_with(vcpu, |cpu| {
+            let _ = crate::interrupt::send_ipi(cpu, IpiReason::GuestKick.into());
+        });
+    }
+
+    /// [`kick_vcpu`](Self::kick_vcpu) with the IPI supplied, for the tests.
+    pub(crate) fn kick_vcpu_with(&self, vcpu: u64, mut kick: impl FnMut(usize)) {
+        let mut bits = self.running.load(Ordering::SeqCst);
+        while bits != 0 {
+            let cpu = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if ON_CPU[cpu].load(Ordering::SeqCst) == vcpu {
+                kick(cpu);
+            }
         }
     }
 
@@ -326,12 +361,12 @@ mod tests {
     #[test]
     fn first_entry_on_each_cpu_flushes_once() {
         let t = GuestTlb::new();
-        assert!(t.enter(10, ROOT, 1));
+        assert!(t.enter(10, ROOT, 1, true));
         t.exit(10);
-        assert!(!t.enter(10, ROOT, 1));
+        assert!(!t.enter(10, ROOT, 1, true));
         t.exit(10);
         assert!(
-            t.enter(15, ROOT, 1),
+            t.enter(15, ROOT, 1, true),
             "a CPU that never ran this table flushes"
         );
         t.exit(15);
@@ -341,15 +376,15 @@ mod tests {
     fn invalidate_makes_every_cpu_flush_again() {
         let t = GuestTlb::new();
         for cpu in [20, 23] {
-            t.enter(cpu, ROOT, 1);
+            t.enter(cpu, ROOT, 1, true);
             t.exit(cpu);
         }
         t.invalidate_with(|_| panic!("no CPU is in the guest"));
-        assert!(t.enter(20, ROOT, 1));
+        assert!(t.enter(20, ROOT, 1, true));
         t.exit(20);
-        assert!(t.enter(23, ROOT, 1));
+        assert!(t.enter(23, ROOT, 1, true));
         t.exit(23);
-        assert!(!t.enter(23, ROOT, 1));
+        assert!(!t.enter(23, ROOT, 1, true));
         t.exit(23);
     }
 
@@ -358,7 +393,7 @@ mod tests {
         use std::sync::atomic::AtomicBool;
         use std::sync::Arc;
         let t = Arc::new(GuestTlb::new());
-        t.enter(32, ROOT, 1);
+        t.enter(32, ROOT, 1, true);
         let kicked = Cell::new(0u64);
         let left = Arc::new(AtomicBool::new(false));
         // The "IPI" makes the CPU leave the guest a while later, on its own
@@ -378,52 +413,71 @@ mod tests {
         );
         cpu32.join().unwrap();
         assert_eq!(kicked.get(), 1 << 32);
-        assert!(t.enter(32, ROOT, 1), "it flushes on the way back in");
+        assert!(t.enter(32, ROOT, 1, true), "it flushes on the way back in");
         t.exit(32);
     }
 
     #[test]
     fn an_entry_given_up_after_enter_still_flushes_next_time() {
         let t = GuestTlb::new();
-        assert!(t.enter(36, ROOT, 1));
+        assert!(t.enter(36, ROOT, 1, true));
         t.exit(36);
         t.invalidate_with(|_| panic!("no CPU is in the guest"));
         // `enter` says a flush is due; the vCPU is kicked before it goes in.
-        assert!(t.enter(36, ROOT, 1));
+        assert!(t.enter(36, ROOT, 1, true));
         t.abort(36);
         assert_eq!(t.running.load(Ordering::SeqCst) & 1 << 36, 0, "it left");
         assert!(
-            t.enter(36, ROOT, 1),
+            t.enter(36, ROOT, 1, true),
             "the flush that was not done is still due on the real entry"
         );
         t.exit(36);
-        assert!(!t.enter(36, ROOT, 1));
+        assert!(!t.enter(36, ROOT, 1, true));
         t.exit(36);
     }
 
     #[test]
     fn a_cpu_that_reentered_with_the_new_generation_counts_as_done() {
         let t = GuestTlb::new();
-        t.enter(41, ROOT, 1);
+        t.enter(41, ROOT, 1, true);
         // It leaves on the kick and is back in before the waiter looks.
         t.invalidate_with(|cpu| {
             t.exit(cpu);
-            assert!(t.enter(cpu, ROOT, 1));
+            assert!(t.enter(cpu, ROOT, 1, true));
         });
         assert_ne!(t.running.load(Ordering::SeqCst), 0);
         t.exit(41);
     }
 
     #[test]
+    fn a_vcpu_kick_reaches_only_the_cpu_it_runs_on() {
+        let t = GuestTlb::new();
+        t.enter(56, ROOT, 70, true);
+        t.enter(57, ROOT, 71, false);
+        let kicked = core::cell::Cell::new(0u64);
+        t.kick_vcpu_with(71, |cpu| kicked.set(kicked.get() | 1 << cpu));
+        assert_eq!(
+            kicked.get(),
+            1 << 57,
+            "flush_on_switch false still names it"
+        );
+        t.exit(57);
+        kicked.set(0);
+        t.kick_vcpu_with(71, |cpu| kicked.set(kicked.get() | 1 << cpu));
+        assert_eq!(kicked.get(), 0, "out of the guest: nothing to kick");
+        t.exit(56);
+    }
+
+    #[test]
     fn switching_vcpus_of_one_guest_on_a_cpu_flushes() {
         let t = GuestTlb::new();
-        assert!(t.enter(55, ROOT, 7));
+        assert!(t.enter(55, ROOT, 7, true));
         t.exit(55);
-        assert!(!t.enter(55, ROOT, 7));
+        assert!(!t.enter(55, ROOT, 7, true));
         t.exit(55);
-        assert!(t.enter(55, ROOT, 8), "another vCPU ran here last");
+        assert!(t.enter(55, ROOT, 8, true), "another vCPU ran here last");
         t.exit(55);
-        assert!(t.enter(55, ROOT, 7), "and back");
+        assert!(t.enter(55, ROOT, 7, true), "and back");
         t.exit(55);
     }
 
@@ -431,11 +485,11 @@ mod tests {
     fn switching_tables_on_a_cpu_flushes() {
         let a = GuestTlb::new();
         let b = GuestTlb::new();
-        assert!(a.enter(50, 0x5000, 1));
+        assert!(a.enter(50, 0x5000, 1, true));
         a.exit(50);
-        assert!(b.enter(50, 0x6000, 1));
+        assert!(b.enter(50, 0x6000, 1, true));
         b.exit(50);
-        assert!(a.enter(50, 0x5000, 1), "b ran here in between");
+        assert!(a.enter(50, 0x5000, 1, true), "b ran here in between");
         a.exit(50);
     }
 }
@@ -658,7 +712,7 @@ pub(crate) fn run_test_loop(
         let was_on = crate::interrupt::intr_get();
         crate::interrupt::intr_off();
         let cpu = crate::cpu::cpu_id() as usize;
-        let flush = tlb.enter(cpu, root, TEST_VCPU);
+        let flush = tlb.enter(cpu, root, TEST_VCPU, true);
         let exit = enter(flush);
         tlb.exit(cpu);
         if was_on {

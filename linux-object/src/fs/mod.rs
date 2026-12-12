@@ -58,6 +58,8 @@ mod pseudo;
 pub mod pty;
 pub mod rcore_fs_wrapper;
 pub mod record_lock;
+#[cfg(any(test, all(target_os = "none", target_arch = "riscv64")))]
+pub mod riscv_aia;
 mod search;
 pub mod served;
 pub mod sigio_edge;
@@ -67,6 +69,8 @@ mod syncobj_eventfd;
 mod syncobj_file;
 mod sysfs;
 mod timerfd;
+#[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
+pub mod vgic_v2;
 #[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
 pub mod x86_cpuid;
 #[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
