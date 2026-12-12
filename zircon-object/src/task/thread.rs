@@ -1852,6 +1852,33 @@ impl CurrentThread {
         }
     }
 
+    /// [`Thread::with_context`] and then, under the same acquisition of the
+    /// lock, what [`CurrentThread::wait_for_run`] would answer if it were
+    /// ready at once: the context, taken, unless the thread is suspended.
+    ///
+    /// For the return from a system call, which used to take the lock once to
+    /// write the return value and again, a moment later, to take the context
+    /// back for the way out. `Ok(None)` means the thread is suspended and the
+    /// context stays where it is: `wait_for_run` will park on it exactly as
+    /// before. `Err(BAD_STATE)` is `with_context`'s: no context to write to,
+    /// and nothing changed.
+    pub fn with_context_then_take<F>(&self, f: F) -> ZxResult<Option<Box<UserContext>>>
+    where
+        F: FnOnce(&mut UserContext),
+    {
+        let mut inner = self.lock_inner();
+        let Some(ctx) = inner.context.as_mut() else {
+            return Err(ZxError::BAD_STATE);
+        };
+        f(ctx);
+        // `wait_for_run`'s test, on the same state: `state()` reports
+        // `Suspended` only while the context is here, and it is.
+        if inner.state() == ThreadState::Suspended {
+            return Ok(None);
+        }
+        Ok(inner.context.take())
+    }
+
     /// The thread ends running and takes back the context.
     pub fn put_context(&self, context: Box<UserContext>) {
         let mut inner = self.lock_inner();

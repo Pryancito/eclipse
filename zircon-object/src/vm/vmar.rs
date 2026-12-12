@@ -2573,6 +2573,24 @@ impl VmAddressRegion {
         None
     }
 
+    /// The row of [`Self::mappings_dump`] that contains `vaddr`, as
+    /// `(start, end, flags)`: the run of uniform protection inside its
+    /// mapping. Without building the dump, which allocates a row and a copy of
+    /// the object's name for every run of every mapping and sorts them all.
+    pub fn run_containing(&self, vaddr: usize) -> Option<(VirtAddr, VirtAddr, MMUFlags)> {
+        let map = self.find_mapping(vaddr)?;
+        let m = map.inner.lock();
+        if m.size == 0 {
+            return None;
+        }
+        let row = m.flags.runs().find_map(|(page, pages, flags)| {
+            let start = m.addr + page * PAGE_SIZE;
+            let end = start + pages * PAGE_SIZE;
+            (vaddr >= start && vaddr < end).then_some((start, end, flags))
+        });
+        row
+    }
+
     /// Describe the mapping that contains `vaddr`, for a crash dump: the
     /// mapping's start address, the byte offset of `vaddr` within its backing
     /// file (VMO), and the backing object's name (a file path for a file
@@ -5199,6 +5217,31 @@ mod tests {
         assert_eq!(rows.len(), 5);
         assert!(!rows[2].shared && !rows[3].shared);
         assert!(rows[4].shared);
+    }
+
+    /// `run_containing` answers, for every address, the row of
+    /// `mappings_dump` that holds it -- including inside a mapping a partial
+    /// `mprotect` split into runs (a musl thread stack: guard page, then the
+    /// writable rest), and nothing in a hole.
+    #[test]
+    fn run_containing_is_the_dump_row_holding_the_address() {
+        let vmar = VmAddressRegion::new_root();
+        let base = vmar.addr();
+        let rw = MMUFlags::READ | MMUFlags::WRITE;
+        vmar.map_at(0, VmObject::new_paged(4), 0, 0x4000, rw)
+            .unwrap();
+        vmar.map_at(0x6000, VmObject::new_paged(1), 0, 0x1000, MMUFlags::READ)
+            .unwrap();
+        vmar.protect(base, 0x1000, MMUFlags::empty()).unwrap();
+        let rows = vmar.mappings_dump();
+        assert_eq!(rows.len(), 3, "guard page, writable rest, read-only");
+        for addr in (base..base + 0x8000).step_by(0x800) {
+            let want = rows
+                .iter()
+                .find(|r| addr >= r.start && addr < r.end)
+                .map(|r| (r.start, r.end, r.flags));
+            assert_eq!(vmar.run_containing(addr), want, "at {addr:#x}");
+        }
     }
 
     #[test]

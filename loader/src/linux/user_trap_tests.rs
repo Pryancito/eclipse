@@ -325,6 +325,19 @@ const AT: usize = 0x1_0000_1000;
 /// #DE, the divide error: a context straight out of [`UserContext::new`]
 /// already carries it, vector 0 being the first of the table.
 #[cfg(target_arch = "x86_64")]
+/// `handle_user_trap` as `run_user` drives it, up to the next turn: a
+/// context a syscall's return took back for the way out
+/// (`with_context_then_take`) is parked on the thread again, where the long
+/// way leaves it, so a test can read what the trap wrote.
+async fn trap_and_park(ct: &CurrentThread, ctx: Box<UserContext>) -> ZxResult<Option<Interrupted>> {
+    let mut resume = None;
+    let out = handle_user_trap(ct, ctx, &mut resume).await;
+    if let Some(ctx) = resume.take() {
+        ct.put_context(ctx);
+    }
+    out
+}
+
 fn a_trap(vector: usize) -> Box<UserContext> {
     let mut ctx = Box::new(UserContext::with_raw_trap(vector, 0));
     ctx.set_field(UserContextField::InstrPointer, AT);
@@ -343,7 +356,7 @@ fn a_divide_error_nobody_handles_kills_the_process_as_sigfpe() {
             a_trap(0x00).trap_reason(),
             TrapReason::GernelFault(0x00)
         ));
-        let out = answered(handle_user_trap(&ct, a_trap(0x00)));
+        let out = answered(trap_and_park(&ct, a_trap(0x00)));
         assert!(
             out.is_ok(),
             "a fault is handled, not an error of the kernel"
@@ -370,7 +383,7 @@ fn a_divide_error_nobody_handles_kills_the_process_as_sigfpe() {
 fn a_divide_error_a_handler_waits_for_arrives_as_fpe_intdiv_at_the_instruction() {
     fn body(ct: CurrentThread) -> ThreadFuture {
         install(&ct, Signal::SIGFPE, a_handler());
-        let out = answered(handle_user_trap(&ct, a_trap(0x00)));
+        let out = answered(trap_and_park(&ct, a_trap(0x00)));
         assert!(out.expect("handled").is_none());
         assert!(
             ct.proc().exit_code().is_none(),
@@ -396,7 +409,7 @@ fn a_divide_error_a_handler_waits_for_arrives_as_fpe_intdiv_at_the_instruction()
 fn a_general_protection_fault_arrives_as_a_sigsegv_from_the_kernel_with_no_address() {
     fn body(ct: CurrentThread) -> ThreadFuture {
         install(&ct, Signal::SIGSEGV, a_handler());
-        let out = answered(handle_user_trap(&ct, a_trap(0x0d)));
+        let out = answered(trap_and_park(&ct, a_trap(0x0d)));
         assert!(out.expect("handled").is_none());
         assert!(
             take_pending(&ct, Signal::SIGSEGV)
@@ -415,7 +428,7 @@ fn a_general_protection_fault_arrives_as_a_sigsegv_from_the_kernel_with_no_addre
 fn an_undefined_instruction_arrives_as_sigill_at_the_instruction() {
     fn body(ct: CurrentThread) -> ThreadFuture {
         install(&ct, Signal::SIGILL, a_handler());
-        let out = answered(handle_user_trap(&ct, a_trap(0x06)));
+        let out = answered(trap_and_park(&ct, a_trap(0x06)));
         assert!(out.expect("handled").is_none());
         assert!(
             take_pending(&ct, Signal::SIGILL)
@@ -434,7 +447,7 @@ fn an_undefined_instruction_arrives_as_sigill_at_the_instruction() {
 fn an_unaligned_access_arrives_as_sigbus_with_no_address() {
     fn body(ct: CurrentThread) -> ThreadFuture {
         install(&ct, Signal::SIGBUS, a_handler());
-        let out = answered(handle_user_trap(&ct, a_trap(0x11)));
+        let out = answered(trap_and_park(&ct, a_trap(0x11)));
         assert!(out.expect("handled").is_none());
         assert!(
             take_pending(&ct, Signal::SIGBUS)
@@ -461,7 +474,7 @@ fn a_breakpoint_is_a_sigtrap_the_disposition_does_not_get_to_decline() {
             fault_kills(&ct, Signal::SIGTRAP),
             "blocked and unhandled: a FAULT signal in this state would kill"
         );
-        let out = answered(handle_user_trap(&ct, a_trap(0x03)));
+        let out = answered(trap_and_park(&ct, a_trap(0x03)));
         assert!(out.expect("handled").is_none());
         assert!(
             ct.proc().exit_code().is_none(),
@@ -486,7 +499,7 @@ fn a_syscall_returns_its_answer_in_the_register_the_program_reads() {
         let mut ctx = a_trap(0x100);
         assert!(matches!(ctx.trap_reason(), TrapReason::Syscall));
         ctx.general_mut().rax = GETPID;
-        let out = answered(handle_user_trap(&ct, ctx));
+        let out = answered(trap_and_park(&ct, ctx));
         assert!(out.expect("a syscall is handled").is_none());
         let ret = ct
             .with_context(|ctx| ctx.get_field(UserContextField::ReturnValue))
@@ -515,7 +528,7 @@ fn a_syscall_does_not_move_the_pc_the_hardware_already_moved() {
     fn body(ct: CurrentThread) -> ThreadFuture {
         let mut ctx = a_trap(0x100);
         ctx.general_mut().rax = 39; // getpid, as above
-        answered(handle_user_trap(&ct, ctx)).expect("handled");
+        answered(trap_and_park(&ct, ctx)).expect("handled");
         let pc = ct
             .with_context(|ctx| ctx.get_field(UserContextField::InstrPointer))
             .expect("the context came back");

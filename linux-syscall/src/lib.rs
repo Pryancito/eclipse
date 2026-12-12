@@ -477,7 +477,27 @@ impl Syscall<'_> {
     /// cost is four relaxed loads and two comparisons per syscall.
     ///
     /// Diagnostic only — remove once the writer is found.
+    #[inline]
     fn check_ext_intact(&self, when: &str, num: u32) {
+        let proc = self.thread.proc();
+        let born = proc.ext_born();
+        // Zero means the snapshot was never taken (only possible for a process
+        // built before this instrumentation existed); skip rather than lie.
+        let proc_moved = born != (0, 0) && proc.ext_fat() != born;
+        let tborn = self.thread.ext_born();
+        let thread_moved = tborn != (0, 0) && self.thread.ext_fat() != tborn;
+        // The reports are out of line: inlined, their formatting made this
+        // check reserve a large frame and save every callee-saved register on
+        // each syscall, twice, for a path that never runs.
+        if proc_moved || thread_moved {
+            self.ext_changed(when, num);
+        }
+    }
+
+    /// What [`Self::check_ext_intact`] reports, in the order it checks.
+    #[cold]
+    #[inline(never)]
+    fn ext_changed(&self, when: &str, num: u32) {
         let proc = self.thread.proc();
         let born = proc.ext_born();
         // Zero means the snapshot was never taken (only possible for a process
