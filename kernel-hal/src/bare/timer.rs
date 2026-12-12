@@ -6,7 +6,9 @@ use core::time::Duration;
 
 use lock::Mutex;
 
-use crate::deadline::{duration_to_ns, is_due, TimerHeap, TimerId, NO_DEADLINE};
+use crate::deadline::{
+    duration_to_ns, is_due, wall_clock_at, wall_clock_offset_for, TimerHeap, TimerId, NO_DEADLINE,
+};
 
 /// Timer interrupt frequency in Hz.
 /// 250 Hz gives a 4 ms tick granularity — a good balance between
@@ -337,8 +339,12 @@ pub fn deadline_cpu_matching(word: u64) -> Option<usize> {
 /// `CLOCK_REALTIME` / `gettimeofday`. Stored as a raw `u64` so the read path
 /// (`clock_gettime` is on libc's critical path for almost every interactive
 /// program) hits a single relaxed load instead of acquiring a spinlock.
-/// `u64` nanoseconds covers ~584 years from the Unix epoch — more than
-/// enough for any wall-clock we care about.
+///
+/// The number is a two's-complement `i64` kept in a `u64`: the wall clock may
+/// be set to an instant nearer the epoch than this boot's uptime (a machine
+/// with no RTC, or `date -s` to an old date), and then the offset is negative.
+/// Adding it with wrapping arithmetic is the same addition either way, which
+/// is also what the vDSO does (`mono + wall_off_ns` on `uint64_t`).
 static WALL_CLOCK_OFFSET_NS: AtomicU64 = AtomicU64::new(0);
 
 /// Earliest pending deadline (in monotonic nanoseconds) of **each CPU's own**
@@ -555,19 +561,52 @@ const XHCI_POLL_INTERVAL_NS: u64 = 8_000_000;
 
 /// Wall-clock time (Unix epoch): monotonic since boot + adjustable offset.
 pub fn wall_clock_now() -> Duration {
-    let offset = Duration::from_nanos(WALL_CLOCK_OFFSET_NS.load(Ordering::Relaxed));
-    timer_now() + offset
+    wall_clock_at(
+        duration_to_ns(timer_now()),
+        WALL_CLOCK_OFFSET_NS.load(Ordering::Relaxed),
+    )
+}
+
+/// Set the wall clock from the device tree's real-time clock, if it has one
+/// this kernel reads (`Devicetree::rtc`). `map` makes the clock's register
+/// window reachable and says where. The riscv64 and aarch64 counterpart of
+/// the x86_64 CMOS read.
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn wall_clock_from_dt_rtc(
+    rtc: Option<(zcore_drivers::utils::devicetree::RtcKind, u64)>,
+    map: impl FnOnce(crate::PhysAddr, usize) -> Option<crate::VirtAddr>,
+) {
+    let Some((kind, paddr)) = rtc else {
+        warn!("no RTC in the device tree; wall clock stays at boot epoch (1970)");
+        return;
+    };
+    let Some(vaddr) = map(paddr as crate::PhysAddr, crate::PAGE_SIZE) else {
+        warn!("RTC {kind:?} at {paddr:#x}: could not map it; wall clock stays at 1970");
+        return;
+    };
+    // SAFETY: `map` made a page of device memory at `vaddr` that holds the
+    // clock's 32-bit registers; the offsets read are inside it.
+    let read32 = |off: usize| unsafe { core::ptr::read_volatile((vaddr + off) as *const u32) };
+    match crate::common::rtc::read_dt_rtc(kind, read32) {
+        Some(t) => {
+            wall_clock_set(t);
+            info!(
+                "wall clock initialized from RTC {kind:?}: {} s since epoch",
+                t.as_secs()
+            );
+        }
+        None => warn!("RTC {kind:?} at {paddr:#x} reads zero; wall clock stays at 1970"),
+    }
 }
 
 /// Set wall-clock instant (`CLOCK_REALTIME` / `settimeofday`).
 pub fn wall_clock_set(target: Duration) {
-    // The offset is unsigned, so the wall clock cannot be set behind the
-    // monotonic one: a `settimeofday` to an instant nearer the epoch than
-    // this machine's uptime saturates to zero and leaves the clock reading
-    // uptime-since-the-epoch. The same conversion, and the same saturation,
-    // as every other deadline in this file — see `crate::deadline`.
-    let offset = target.saturating_sub(timer_now());
-    WALL_CLOCK_OFFSET_NS.store(duration_to_ns(offset), Ordering::Relaxed);
+    // The offset may be negative: a target nearer the epoch than this boot's
+    // uptime is a clock set behind the monotonic one, which Linux allows
+    // (only a negative *time* is refused, and the caller has judged that).
+    // It used to saturate to zero, so the call returned 0 and changed nothing.
+    let offset = wall_clock_offset_for(target, duration_to_ns(timer_now()));
+    WALL_CLOCK_OFFSET_NS.store(offset, Ordering::Relaxed);
     notify_clock_changed();
 }
 
@@ -576,7 +615,7 @@ pub fn wall_clock_set(target: Duration) {
 /// Exposed so the Linux personality can hand the same number to userspace
 /// through the vDSO instead of having it recomputed from a `Duration` — the two
 /// clocks must agree exactly, and the cheapest way to guarantee that is for
-/// there to be one number.
+/// there to be one number. Two's complement: see `WALL_CLOCK_OFFSET_NS`.
 pub fn wall_clock_offset_ns() -> u64 {
     WALL_CLOCK_OFFSET_NS.load(Ordering::Relaxed)
 }
