@@ -315,6 +315,12 @@ pub struct EclipseMountFs {
     /// The buffer caches of the mount's devices, for
     /// [`write_back`](Self::write_back).
     caches: Vec<Arc<BufferCache>>,
+    /// `st_dev` of every file of this mount: an anonymous device of its
+    /// own ([`rcore_fs::vfs::anon_dev`]). Every EclipseFS said 0, so two
+    /// mounts of it had files with one `(st_dev, st_ino)`: one file to the
+    /// record locks, `flock`, the `O_APPEND` turn, the exec image cache and
+    /// `rename`'s loop check.
+    dev: usize,
 }
 
 /// The count of `EclipseMountINode`s alive per inode, split over a few
@@ -579,6 +585,7 @@ impl EclipseMountFs {
             dir_cache: Mutex::new(BTreeMap::new()),
             live,
             caches,
+            dev: rcore_fs::vfs::anon_dev(),
         });
         #[cfg(not(test))]
         if !read_only {
@@ -897,9 +904,9 @@ fn ts((sec, nsec): (u64, u32)) -> Timespec {
     }
 }
 
-fn stat_to_metadata(st: &eclipsefs::InodeStat) -> Metadata {
+fn stat_to_metadata(st: &eclipsefs::InodeStat, dev: usize) -> Metadata {
     Metadata {
-        dev: 0,
+        dev,
         inode: st.ino as usize,
         size: st.size as usize,
         // `st_blksize`, the filesystem's block (the "preferred block size
@@ -1006,7 +1013,7 @@ impl INode for EclipseMountINode {
     }
 
     fn metadata(&self) -> Result<Metadata> {
-        Ok(stat_to_metadata(&self.fs.stat(self.ino)?))
+        Ok(stat_to_metadata(&self.fs.stat(self.ino)?, self.fs.dev))
     }
 
     fn set_metadata(&self, metadata: &Metadata) -> Result<()> {
@@ -1054,7 +1061,10 @@ impl INode for EclipseMountINode {
             i => {
                 let entries = self.fs.listing(self.ino)?;
                 let (name, ino, _) = entries.get(i - 2).ok_or(FsError::EntryNotFound)?;
-                Ok((stat_to_metadata(&self.fs.stat(*ino)?), name.clone()))
+                Ok((
+                    stat_to_metadata(&self.fs.stat(*ino)?, self.fs.dev),
+                    name.clone(),
+                ))
             }
         }
     }
@@ -1369,6 +1379,21 @@ mod tests {
     /// The tests that switch [`READ_AFTER_WRITERS`], one at a time: it is
     /// one static for the whole test binary.
     static READ_WAIT_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Two mounts are two devices: a file of each with one inode number is
+    /// not one file to whatever is keyed by `(st_dev, st_ino)`.
+    #[test]
+    fn each_mount_is_a_device_of_its_own() {
+        let a = EclipseMountFs::open(&MountBackend::Block(formatted(8 << 20)), false).unwrap();
+        let b = EclipseMountFs::open(&MountBackend::Block(formatted(8 << 20)), false).unwrap();
+        let (a, b) = (
+            a.root_inode().metadata().unwrap(),
+            b.root_inode().metadata().unwrap(),
+        );
+        assert_eq!(a.inode, b.inode);
+        assert_ne!(a.dev, b.dev);
+        assert_ne!(a.dev, 0);
+    }
 
     #[test]
     fn older_v3_images_are_recognised_and_mount() {
