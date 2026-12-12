@@ -1224,14 +1224,16 @@ impl VmAddressRegion {
         may_move: bool,
         fixed: Option<VirtAddr>,
     ) -> ZxResult<VirtAddr> {
-        self.remap_within(old_addr, old_len, new_len, may_move, fixed, self.size)
+        self.remap_within(old_addr, old_len, new_len, may_move, fixed, 0, self.size)
     }
 
     /// [`remap`](Self::remap) with the same ceiling
     /// [`map_ext_within`](Self::map_ext_within) takes, for the same reason: a
     /// `mremap` that MAY MOVE picks a new address exactly the way `mmap`
     /// does, so without the ceiling it is the second way a 32-bit process
-    /// ends up holding an address it cannot name.
+    /// ends up holding an address it cannot name. The floor (`min_offset`,
+    /// `mmap_min_addr`) likewise: without it a move could land at 0.
+    #[allow(clippy::too_many_arguments)]
     pub fn remap_within(
         &self,
         old_addr: VirtAddr,
@@ -1239,6 +1241,7 @@ impl VmAddressRegion {
         new_len: usize,
         may_move: bool,
         fixed: Option<VirtAddr>,
+        min_offset: usize,
         max_offset: usize,
     ) -> ZxResult<VirtAddr> {
         if !page_aligned(old_addr)
@@ -1374,9 +1377,9 @@ impl VmAddressRegion {
                 }
                 offset
             }
-            None => self
-                .find_free_area(inner, 0, new_len, PAGE_SIZE, max_offset)
-                .ok_or(ZxError::NO_MEMORY)?,
+            None => {
+                self.determine_offset(inner, None, new_len, PAGE_SIZE, min_offset, max_offset)?
+            }
         };
         let new_addr = self.addr + target_offset;
 

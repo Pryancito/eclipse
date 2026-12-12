@@ -206,13 +206,13 @@ fn a_mremap_that_moves_stays_under_the_ceiling() {
     // 0x3000..0x4000 is the one free page below the ceiling, and the move
     // needs two.
     assert_eq!(
-        vmar.remap_within(base + 0x1000, PAGE_SIZE, 0x2000, true, None, CEIL),
+        vmar.remap_within(base + 0x1000, PAGE_SIZE, 0x2000, true, None, 0, CEIL),
         Err(ZxError::NO_MEMORY),
         "a moving mremap chose an address above the ceiling"
     );
     // Without the ceiling it moves, so the refusal is the ceiling's.
     assert!(vmar
-        .remap_within(base + 0x1000, PAGE_SIZE, 0x2000, true, None, vmar.size)
+        .remap_within(base + 0x1000, PAGE_SIZE, 0x2000, true, None, 0, vmar.size)
         .is_ok());
 }
 
@@ -230,6 +230,7 @@ fn a_fixed_mremap_target_above_the_ceiling_is_no_memory() {
             PAGE_SIZE,
             true,
             Some(base + CEIL),
+            0,
             CEIL
         ),
         Err(ZxError::NO_MEMORY),
@@ -243,6 +244,7 @@ fn a_fixed_mremap_target_above_the_ceiling_is_no_memory() {
             PAGE_SIZE,
             true,
             Some(base + vmar.size),
+            0,
             CEIL
         ),
         Err(ZxError::INVALID_ARGS)
@@ -268,6 +270,7 @@ fn a_mremap_that_grows_in_place_cannot_grow_through_the_ceiling() {
             0x2000,
             false,
             None,
+            0,
             CEIL
         ),
         Err(ZxError::NO_MEMORY),
@@ -276,7 +279,15 @@ fn a_mremap_that_grows_in_place_cannot_grow_through_the_ceiling() {
     // With MAYMOVE it is allowed to succeed, but only by moving somewhere
     // that fits: there is room from 0x1000 to the ceiling.
     let moved = vmar
-        .remap_within(base + CEIL - PAGE_SIZE, PAGE_SIZE, 0x2000, true, None, CEIL)
+        .remap_within(
+            base + CEIL - PAGE_SIZE,
+            PAGE_SIZE,
+            0x2000,
+            true,
+            None,
+            0,
+            CEIL,
+        )
         .unwrap();
     assert!(
         moved + 0x2000 <= base + CEIL,
@@ -295,8 +306,46 @@ fn a_mremap_that_grows_in_place_cannot_grow_through_the_ceiling() {
             0x2000,
             false,
             None,
+            0,
             vmar.size
         ),
         Ok(vmar.addr() + CEIL - PAGE_SIZE)
+    );
+}
+
+/// The floor is the mirror of the ceiling: a `mremap` that moves chooses its
+/// address the way `mmap` does, at or above `min_offset` (`mmap_min_addr`
+/// for a Linux process). It searched from offset 0 instead, so a buffer
+/// grown by `realloc` could come back at address 0 -- a NULL pointer to the
+/// caller -- whenever the bottom of the address space was free.
+#[test]
+fn a_mremap_that_moves_stays_above_the_floor() {
+    const FLOOR: usize = 0x1_0000;
+    let vmar = VmAddressRegion::new_root();
+    let base = vmar.addr();
+    // Something at the very top, as a Linux stack: no room above it.
+    let top = vmar.size - PAGE_SIZE;
+    vmar.map_at(top, VmObject::new_paged(1), 0, PAGE_SIZE, RW)
+        .unwrap();
+    let at = 0x10_0000;
+    vmar.map_at(at, VmObject::new_paged(1), 0, PAGE_SIZE, RW)
+        .unwrap();
+    vmar.map_at(at + PAGE_SIZE, VmObject::new_paged(1), 0, PAGE_SIZE, RW)
+        .unwrap();
+    let moved = vmar
+        .remap_within(
+            base + at,
+            PAGE_SIZE,
+            2 * PAGE_SIZE,
+            true,
+            None,
+            FLOOR,
+            vmar.size,
+        )
+        .expect("moved");
+    assert!(
+        moved >= base + FLOOR,
+        "moved to offset {:#x}, under the floor",
+        moved - base
     );
 }

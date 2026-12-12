@@ -1244,7 +1244,15 @@ impl Syscall<'_> {
             return Err(LxError::ENOMEM);
         }
         let ret = vmar
-            .remap_within(old_addr, old_len, new_len, may_move, fixed, self.task_max())
+            .remap_within(
+                old_addr,
+                old_len,
+                new_len,
+                may_move,
+                fixed,
+                MMAP_MIN_ADDR,
+                self.task_max(),
+            )
             .map_err(|e| match e {
                 zircon_object::ZxError::NOT_FOUND => LxError::EFAULT,
                 zircon_object::ZxError::INVALID_ARGS => LxError::EINVAL,
