@@ -2813,6 +2813,12 @@ impl Executor {
             {
                 polls_since_weak = 0;
                 weak_turn_at = crate::runtime::now_ns_pub();
+                // This is also the turn a halt owes the frames (see the
+                // idle branch), and the look rule 3's timer was armed for:
+                // after a long halt this one is overdue, and the idle
+                // branch gave them a second one right after it.
+                weak_turn_owed = false;
+                weak_wake_at = None;
                 SCHED_WEAK_TURN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 // A wake the last poll kept (`SCHED=eclipse` rule 1) waits
                 // for the sync pick below, which this turn skips: other
@@ -3222,6 +3228,9 @@ impl Executor {
                     // anything it waits for could have run.
                     let _ = crate::runtime::take_weak_kick();
                     weak_wake_at = None;
+                    // The cadence above counts from here too: otherwise the
+                    // next pass finds the frames overdue and turns them again.
+                    weak_turn_at = crate::runtime::now_ns_pub();
                     let measure = crate::eclipse_rules::weak_rule_on();
                     let t0 = if measure {
                         crate::runtime::now_ns_pub()

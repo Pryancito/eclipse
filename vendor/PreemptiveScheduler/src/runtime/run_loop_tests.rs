@@ -1056,3 +1056,29 @@ fn con_la_regla_3_un_temporizador_ya_vencido_se_vuelve_a_armar() {
     );
     GLOBAL_RUNTIME.force(0).lock().weak_executors.clear();
 }
+
+/// After a long halt the frames are owed a turn, and the cadence finds
+/// them overdue too: one turn, not one for each.
+#[test]
+fn tras_una_parada_larga_los_marcos_reciben_un_solo_turno() {
+    let _w = World::new(0b1, 0);
+    let saved = weak_halt_enabled();
+    set_weak_halt(true);
+    park_frame(true);
+    publish_weak_waiting(1);
+    let (_, yields, turns) = crate::executor::sched_stats();
+    let l = log();
+    let l2 = l.clone();
+    run_on(0, 2, move |n| {
+        if n == 1 {
+            crate::eclipse_rules::state_tests::advance_clock(1_000_000_000);
+        } else {
+            spawn_task(stopper(&l2, "end"), None, Some(0), None);
+        }
+    });
+    set_weak_halt(saved);
+    assert_eq!(entries(&l), [("end", 0)]);
+    let (_, yields2, turns2) = crate::executor::sched_stats();
+    assert_eq!((yields2 - yields) + (turns2 - turns), 1, "one turn after the halt");
+    GLOBAL_RUNTIME.force(0).lock().weak_executors.clear();
+}
