@@ -364,25 +364,39 @@ pub fn frame_alloc(frame_count: usize, align_log2: usize) -> Option<PhysAddr> {
         // free RAM on the meter. Linux's own allocator drains them at the same
         // point, for the same reason. Only worth a retry if something moved.
         let moved = frame_drain_percpu();
-        if moved == 0 {
-            // Nothing was parked, so the shortage is real: ask the caches for
-            // the frames instead. A shrinker that drops a cached VMO returns
-            // its pages here, which is why this is worth a try before the
-            // failure is reported. `shrink` allocates nothing and refuses a
-            // nested reclaim, and this path holds no allocator lock.
-            let want = (frame_count << PAGE_BITS).saturating_mul(16);
-            if kernel_hal::shrinker::shrink(want) == 0 {
-                return None;
+        if moved != 0 {
+            log::warn!(
+                "frame_alloc: drained {} frames from the per-CPU lists and retrying \
+                 count={} align_log2={}",
+                moved,
+                frame_count,
+                align_log2,
+            );
+            if let Some(idx) = frame_alloc_from_pool(frame_count, align_log2) {
+                return Some(idx);
             }
-            return frame_alloc_from_pool(frame_count, align_log2);
         }
-        log::warn!(
-            "frame_alloc: drained {} frames from the per-CPU lists and retrying \
-             count={} align_log2={}",
-            moved,
-            frame_count,
-            align_log2,
-        );
+        // Still short: ask the caches for the frames. A shrinker that drops a
+        // cached VMO returns its pages here, which is why this is worth a try
+        // before the failure is reported. `shrink` allocates nothing and
+        // refuses a nested reclaim, and this path holds no allocator lock.
+        //
+        // After a drain that moved something as well, not only when the lists
+        // were empty. They almost never are on a machine with more than one
+        // CPU -- every CPU keeps up to a list of frames -- so with the
+        // shrinkers on the `moved == 0` branch alone, a kernel allocation on a
+        // machine whose RAM sat in the page cache drained a few frames, failed
+        // again, and reported out-of-memory without asking a single cache.
+        let want = (frame_count << PAGE_BITS).saturating_mul(16);
+        if kernel_hal::shrinker::shrink(want) == 0 {
+            return None;
+        }
+        // What the shrinkers freed went through `frame_dealloc`, which parks
+        // up to a list of it on this CPU where the bitmap -- and so every
+        // contiguous request -- cannot see it. Give it back before the retry.
+        if frame_count > 1 || align_log2 != 0 {
+            frame_drain_percpu();
+        }
         frame_alloc_from_pool(frame_count, align_log2)
     });
     if let Some(idx) = start_idx {
@@ -1981,6 +1995,18 @@ cfg_if! {
             }
             let ceiling = heap_max_total();
             if total >= ceiling {
+                // Ahead of demand, every refusal backs off, not only the
+                // one for want of a run: `try_grow_heap` asks on EVERY
+                // allocation over the watermark, and a heap at its ceiling
+                // or a machine short of RAM answers the same for many
+                // allocations to come. Each ask was a compare-exchange on
+                // `HEAP_GROWING`, a sum over every CPU's row of
+                // `FRAMES_USED` and a `fetch_add` on a shared counter, all
+                // on the hottest path in the kernel, at the moment the
+                // machine is busiest.
+                if need == 0 {
+                    back_off_growth();
+                }
                 note_grow_refusal(GROW_REFUSED_CEILING, FRAMES_USED.get());
                 if HEAP_GROW_REFUSED.fetch_add(1, Ordering::Relaxed) == 0 && HEAP_GROW_LOG {
                     emit(format_args!(
@@ -2010,6 +2036,10 @@ cfg_if! {
             let reserve = ram / 100 * reserve_pct;
             let smallest = heap_grow_chunks(need).last().unwrap_or(HEAP_GROW_CHUNKS[0]);
             if ram == 0 || ram_used + smallest + reserve > ram {
+                // See the ceiling above.
+                if need == 0 {
+                    back_off_growth();
+                }
                 note_grow_refusal(GROW_REFUSED_RESERVE, ram_used);
                 if HEAP_GROW_REFUSED.fetch_add(1, Ordering::Relaxed) == 0 && HEAP_GROW_LOG {
                     emit(format_args!(
@@ -2084,6 +2114,9 @@ cfg_if! {
             }
             let Some((pa, chunk)) = got else {
                 if capped {
+                    if need == 0 {
+                        back_off_growth();
+                    }
                     note_grow_refusal(GROW_REFUSED_CEILING, ram_used);
                     return false;
                 }
@@ -2882,12 +2915,21 @@ cfg_if! {
             if freed == 0 {
                 return core::ptr::null_mut();
             }
-            log::warn!(
-                "heap reclaim: freed {} KiB of {} KiB asked, retrying a {} byte allocation",
+            // `emit`, the no-alloc spin writer, like every other line this
+            // allocator prints. `log::warn!` formats its timestamp into a
+            // `String` -- an allocation from inside an allocation the heap
+            // has just refused, made before the growth below has put the
+            // reclaimed frames into the heap -- and then takes the console
+            // and graphic-console locks, which the caller whose allocation
+            // failed may be holding (a console that grows its scrollback,
+            // a `Display` impl that allocates while `print` holds them):
+            // a CPU waiting on itself with interrupts off.
+            emit(format_args!(
+                "\n[heap-reclaim] freed {} KiB of {} KiB asked, retrying a {} byte allocation\n",
                 freed / 1024,
                 want / 1024,
                 layout.size(),
-            );
+            ));
             // The frames the caches gave back went to the FRAME allocator, not
             // to the buddy: an `Arc<VmObject>` dropped by a shrinker frees its
             // pages through `frame_dealloc`. So the heap has to be grown from
@@ -3063,11 +3105,21 @@ cfg_if! {
                     // overlaps one, this is the writer's own allocation and its
                     // call chain is on the stack right now. Report once with a
                     // frame-pointer backtrace and latch the smash flag so the
-                    // timer path stops running on the doomed stack. Cheap: a
-                    // scan of the small live-executor set per allocation.
-                    if let Some(base) = executor::alloc_overlaps_live_stack(p as usize, sz + REDZONE)
-                    {
-                        report_stack_double_alloc(p as usize, sz, base);
+                    // timer path stops running on the doomed stack.
+                    //
+                    // Only while some stack is a heap block: the heap can hand
+                    // out no other (see `executor::heap_stacks_live`). With
+                    // the stacks in the vmap window this is one load, where
+                    // the scan was up to one load per executor the machine
+                    // ever had alive at once -- hundreds, after a burst of
+                    // parked waiters, on every allocation for the rest of
+                    // the boot.
+                    if executor::heap_stacks_live() {
+                        if let Some(base) =
+                            executor::alloc_overlaps_live_stack(p as usize, sz + REDZONE)
+                        {
+                            report_stack_double_alloc(p as usize, sz, base);
+                        }
                     }
                     HEAP_USED.add_on(slot, sz as isize);
                     let used = HEAP_USED.approx();

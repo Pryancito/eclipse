@@ -210,6 +210,17 @@ fn take_cached(pages: usize) -> Option<usize> {
             .compare_exchange(CACHED, LIVE, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
+            // Read again now that the slot is ours. The read above came
+            // before the exchange's acquire, so it may be the count of an
+            // earlier tenant of the slot (purged, then mapped again with
+            // fewer pages by an `alloc` that ran short); the store that
+            // published this tenant's count is ordered before the `CACHED`
+            // the exchange just took, so this read is the true one.
+            let mapped = MAPPED[slot].load(Ordering::Relaxed) as usize;
+            if mapped < pages || mapped > 2 * pages {
+                STATE[slot].store(CACHED, Ordering::Release);
+                continue;
+            }
             CACHED_BYTES.fetch_sub(mapped * PAGE, Ordering::Relaxed);
             LIVE_BYTES.fetch_add(mapped * PAGE, Ordering::Relaxed);
             REUSED.fetch_add(1, Ordering::Relaxed);

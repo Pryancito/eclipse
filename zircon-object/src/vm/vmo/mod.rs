@@ -175,7 +175,8 @@ pub trait VMObjectTrait: Sync + Send {
 
     /// `is_file_backed() || is_borrower()`, asked once: the page-fault path
     /// wants exactly this, and an object that keeps both under one lock can
-    /// answer it with one acquisition instead of two.
+    /// answer it with one acquisition instead of two. A hint: it may stay
+    /// true after the source has moved away (prefill then finds nothing).
     fn is_file_backed_or_borrower(&self) -> bool {
         self.is_file_backed() || self.is_borrower()
     }

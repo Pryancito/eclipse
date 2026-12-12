@@ -1,8 +1,8 @@
 use {
     super::*,
     crate::util::block_range::BlockIter,
-    alloc::collections::BTreeMap,
     alloc::collections::VecDeque,
+    alloc::collections::{btree_map::Entry, BTreeMap},
     alloc::sync::{Arc, Weak},
     alloc::vec::Vec,
     core::cell::{Ref, RefCell, RefMut, UnsafeCell},
@@ -483,6 +483,10 @@ impl VMOType {
     }
 }
 
+/// Pages [`VMObjectPaged::fork_copy`] copies per turn of the family lock:
+/// 256 KiB, a few tens of microseconds with interrupts off.
+const FORK_COPY_BATCH: usize = 64;
+
 /// The main VM object type, holding a list of pages.
 pub struct VMObjectPaged {
     /// The lock that protected the `inner`
@@ -527,6 +531,14 @@ pub struct VMObjectPaged {
     /// object has not read yet (see [`FillNeed`]): a page read from it
     /// outside the family lock under an older value is read again.
     fill_epoch: AtomicU64,
+    /// Whether this object has ever had a source or a cache of its own:
+    /// [`VMObjectTrait::is_file_backed_or_borrower`] without the family lock.
+    /// The page-fault path asks it on every fault, anonymous ones included,
+    /// and the lock it took to read two `Option`s was an eighth of what an
+    /// anonymous fault cost. Only ever set: a source moves away from an object
+    /// only into a hidden node (`create_child`), and the answer then is a
+    /// best-effort prefill that finds nothing to do, as it did before.
+    may_fill: core::sync::atomic::AtomicBool,
 }
 
 /// We always lock the lock before access to the Refcell, so it is actually sync
@@ -774,22 +786,53 @@ impl VMObjectPaged {
     /// Only the plain origin-node case is supported; anything with a parent,
     /// pinned/contiguous frames or a special cache policy must use the caller's
     /// eager fallback.
+    ///
+    /// The copy is made [`FORK_COPY_BATCH`] pages per turn of the family
+    /// lock. That lock keeps interrupts off on this CPU and makes every other
+    /// CPU touching the object spin; held across the whole copy, a fork of a
+    /// process with 100 MiB resident kept them off for the time it takes to
+    /// allocate and copy 25 600 pages (tens of ms natively, far more under
+    /// emulation): the timer, the scheduler and input all waited. A page
+    /// another thread commits, writes or drops while the copy is under way
+    /// lands in the child as it was when its turn came, which is all a fork
+    /// racing its own threads can ask for.
     fn fork_copy(&self) -> ZxResult<Arc<Self>> {
-        let inner = self.get_inner();
-        if !matches!(inner.type_, VMOType::Origin)
-            || inner.parent.is_some()
-            || inner.contiguous
-            || inner.pin_count != 0
-            || inner.cache_policy != CachePolicy::Cached
-        {
-            return Err(ZxError::NOT_SUPPORTED);
+        fn may_copy(inner: &VMObjectPagedInner) -> ZxResult {
+            if !matches!(inner.type_, VMOType::Origin)
+                || inner.parent.is_some()
+                || inner.contiguous
+                || inner.pin_count != 0
+                || inner.cache_policy != CachePolicy::Cached
+            {
+                return Err(ZxError::NOT_SUPPORTED);
+            }
+            Ok(())
         }
         let mut frames = BTreeMap::new();
-        for (&idx, state) in inner.frames.iter() {
-            let frame = PhysFrame::new_user().ok_or(ZxError::NO_MEMORY)?;
-            kernel_hal::mem::pmem_copy(frame.paddr(), state.frame.paddr(), PAGE_SIZE);
-            frames.insert(idx, PageState::new(frame));
-        }
+        let mut next = 0;
+        let (size, source, cache) = loop {
+            let inner = self.get_inner();
+            // Asked again every turn: a `pin` or a `create_child` may have
+            // come in while the lock was down.
+            may_copy(&inner)?;
+            let mut more = None;
+            for (copied, (&idx, state)) in inner.frames.range(next..).enumerate() {
+                if copied == FORK_COPY_BATCH {
+                    more = Some(idx);
+                    break;
+                }
+                let frame = PhysFrame::new_user().ok_or(ZxError::NO_MEMORY)?;
+                kernel_hal::mem::pmem_copy(frame.paddr(), state.frame.paddr(), PAGE_SIZE);
+                frames.insert(idx, PageState::new(frame));
+            }
+            match more {
+                Some(idx) => next = idx,
+                None => break (inner.size, inner.source.clone(), inner.cache.clone()),
+            }
+        };
+        // A shrink between two turns left copies of pages the object no
+        // longer has.
+        drop(frames.split_off(&size.div_ceil(PAGE_SIZE)));
         Ok(VMObjectPaged::wrap(
             VMObjectPagedInner {
                 owner: new_owner_id(),
@@ -797,18 +840,18 @@ impl VMObjectPaged {
                 parent: None,
                 parent_offset: 0,
                 parent_limit: 0,
-                size: inner.size,
+                size,
                 frames,
                 mappings: Vec::new(),
                 cache_policy: CachePolicy::Cached,
                 contiguous: false,
                 self_ref: Default::default(),
                 pin_count: 0,
-                source: inner.source.clone(),
+                source,
                 // A fork's child keeps borrowing from the same page cache: its
                 // untouched pages must go on reading file bytes, exactly as
                 // `source` is carried for the demand-paged case.
-                cache: inner.cache.clone(),
+                cache,
                 shares_frames: false,
             },
             None,
@@ -854,6 +897,7 @@ impl VMObjectPaged {
             VMO_HIDDEN_CREATED.fetch_add(1, Ordering::Relaxed);
         }
         let cache_ref = inner.cache.as_ref().map(|(cache, _, _)| cache.clone());
+        let may_fill = inner.source.is_some() || inner.cache.is_some();
         let obj = Arc::new(VMObjectPaged {
             lock: lock_ref.unwrap_or_else(|| Arc::new(Mutex::new(()))),
             inner: RefCell::new(inner),
@@ -864,6 +908,7 @@ impl VMObjectPaged {
             decommit_end: AtomicU64::new(0),
             cache_ref,
             fill_epoch: AtomicU64::new(0),
+            may_fill: core::sync::atomic::AtomicBool::new(may_fill),
         });
         obj.inner.borrow_mut().self_ref = Arc::downgrade(&obj);
         obj
@@ -1626,8 +1671,12 @@ impl VMObjectTrait for VMObjectPaged {
     }
 
     fn create_child(&self, offset: usize, len: usize) -> ZxResult<Arc<dyn VMObjectTrait>> {
-        assert!(page_aligned(offset));
-        assert!(page_aligned(len));
+        // `zx_vmo_create_child` hands `offset` through from userspace as it
+        // came (only the size is rounded up): an assertion here was a kernel
+        // panic for one unaligned argument.
+        if !page_aligned(offset) || !page_aligned(len) {
+            return Err(ZxError::INVALID_ARGS);
+        }
         let (mappings, dead, cow_fault_guard) = loop {
             let inner = self.get_inner();
             inner.validate_create_child()?;
@@ -1803,8 +1852,7 @@ impl VMObjectTrait for VMObjectPaged {
     }
 
     fn is_file_backed_or_borrower(&self) -> bool {
-        let inner = self.get_inner();
-        inner.source.is_some() || inner.cache.is_some()
+        self.may_fill.load(Ordering::Relaxed)
     }
 
     fn set_shared(&self) {
@@ -2228,6 +2276,34 @@ impl VMObjectPagedInner {
         child: &WeakRef,
         range_changes: &mut Deferred,
     ) -> ZxResult<CommitResult> {
+        // A root that is not part of a copy-on-write tree, which is what every
+        // anonymous mapping is: one search of `frames` answers the fault,
+        // where the general path below takes two (three for a page already
+        // there). What it answers is exactly what that path would: a missing
+        // page with no source and no cache is demand-zero, and a page of its
+        // own is handed back as it is. A shared frame (`flat_cow`) that a
+        // write has to copy goes on to the general path.
+        if self.parent.is_none() && !self.type_.is_hidden() && page_idx < self.size / PAGE_SIZE {
+            let no_fill = self.source.is_none() && self.cache.is_none();
+            match self.frames.entry(page_idx) {
+                Entry::Vacant(slot) if no_fill => {
+                    if !flags.contains(MMUFlags::WRITE) {
+                        return Ok(CommitResult::Ref(kernel_hal::mem::ZERO_FRAME.paddr()));
+                    }
+                    let frame = PhysFrame::new_user_zero().ok_or(ZxError::NO_MEMORY)?;
+                    let paddr = frame.paddr();
+                    slot.insert(PageState::new(frame));
+                    return Ok(CommitResult::Ref(paddr));
+                }
+                Entry::Occupied(page)
+                    if !flags.contains(MMUFlags::WRITE)
+                        || matches!(page.get().frame, PageFrame::Own(_)) =>
+                {
+                    return Ok(CommitResult::Ref(page.get().frame.paddr()));
+                }
+                _ => {}
+            }
+        }
         // special case
         let no_parent = self.parent.is_none();
         let no_frame = !self.frames.contains_key(&page_idx);
@@ -2775,6 +2851,9 @@ impl VMObjectPagedInner {
         // along so its still-uncommitted pages keep resolving from the file.
         if child.source.is_none() {
             child.source = self.source.take();
+            if child.source.is_some() {
+                arc_child.may_fill.store(true, Ordering::Relaxed);
+            }
         }
         drop_crumb(6); // about to overwrite sibling.parent
                        // The sibling's old parent Arc (this hidden node) is kept alive by the

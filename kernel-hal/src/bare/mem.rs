@@ -56,6 +56,10 @@ hal_fn_impl! {
             crate::KHANDLER.memory_usage()
         }
 
+        fn memory_reserve() -> usize {
+            crate::KHANDLER.memory_reserve()
+        }
+
         fn kernel_heap_usage() -> (usize, usize) {
             crate::KHANDLER.kernel_heap_usage()
         }

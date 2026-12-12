@@ -2488,13 +2488,24 @@ fn undeliverable_fault_exit_code(signal: Signal) -> i64 {
 /// What a page fault the process could not have caused on purpose is told
 /// about itself (`force_sig_fault`): `SEGV_MAPERR` when nothing is mapped at
 /// the address, `SEGV_ACCERR` when something is but not for this access, and
-/// `si_addr` in both cases.
+/// `si_addr` in both cases. A page the mapping covers but its object no
+/// longer has (`OUT_OF_RANGE`: the file was truncated, the VMO shrunk under
+/// the mapping) is `SIGBUS`/`BUS_ADRERR`, as Linux's `VM_FAULT_SIGBUS`.
 fn page_fault_info(vaddr: usize, err: ZxError) -> SigInfo {
-    let code = match err {
-        ZxError::NOT_FOUND => SignalCode::SEGV_MAPERR,
-        _ => SignalCode::SEGV_ACCERR,
+    let (signal, code) = match err {
+        ZxError::NOT_FOUND => (Signal::SIGSEGV, SignalCode::SEGV_MAPERR),
+        ZxError::OUT_OF_RANGE => (Signal::SIGBUS, SignalCode::BUS_ADRERR),
+        _ => (Signal::SIGSEGV, SignalCode::SEGV_ACCERR),
     };
-    SigInfo::fault(Signal::SIGSEGV, code, vaddr)
+    SigInfo::fault(signal, code, vaddr)
+}
+
+/// The signal [`page_fault_info`] reports.
+fn page_fault_signal(err: ZxError) -> Signal {
+    match err {
+        ZxError::OUT_OF_RANGE => Signal::SIGBUS,
+        _ => Signal::SIGSEGV,
+    }
 }
 
 /// Whether the fault `signal` kills instead of reaching a handler:
@@ -3116,7 +3127,8 @@ async fn handle_user_trap(
                 thread.note_minor_fault();
             }
             if let Err(err) = fault_result {
-                if !fault_kills(thread, Signal::SIGSEGV) {
+                let signal = page_fault_signal(err);
+                if !fault_kills(thread, signal) {
                     // The process asked for this fault: a handler is waiting
                     // for it and will run. That is a JIT, a GC write barrier,
                     // a guard page -- a path taken thousands of times a
@@ -3126,14 +3138,14 @@ async fn handle_user_trap(
                     // nothing either (`show_signal_msg` only speaks when
                     // `unhandled_signal()`).
                     debug!(
-                        "page fault @ {:#x}({:?}) -> SIGSEGV to its handler, pid={} pc={:#x}",
-                        vaddr, flags, pid, pc,
+                        "page fault @ {:#x}({:?}) -> {:?} to its handler, pid={} pc={:#x}",
+                        vaddr, flags, signal, pid, pc,
                     );
-                    force_fault_signal(thread, Signal::SIGSEGV, page_fault_info(vaddr, err));
+                    force_fault_signal(thread, signal, page_fault_info(vaddr, err));
                     return Ok(None);
                 }
                 error!(
-                    "unhandled page fault @ {:#x}({:?}) [{}] {}: {:?}, pid={} proc={} pc={:#x} [{}] -> SIGSEGV",
+                    "unhandled page fault @ {:#x}({:?}) [{}] {}: {:?}, pid={} proc={} pc={:#x} [{}] -> {:?}",
                     vaddr,
                     flags,
                     describe_addr(&vmar, vaddr),
@@ -3143,6 +3155,7 @@ async fn handle_user_trap(
                     thread.proc().name(),
                     pc,
                     describe_addr(&vmar, pc),
+                    signal,
                 );
                 dump_user_fault_context(
                     thread,
@@ -3150,7 +3163,7 @@ async fn handle_user_trap(
                     pc,
                     !flags.contains(kernel_hal::MMUFlags::EXECUTE),
                 );
-                force_fault_signal(thread, Signal::SIGSEGV, page_fault_info(vaddr, err));
+                force_fault_signal(thread, signal, page_fault_info(vaddr, err));
             }
             Ok(())
         }

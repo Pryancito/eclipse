@@ -186,3 +186,42 @@ fn the_mappings_of_an_address_space_stop_at_max_map_count() {
     child.destroy().unwrap();
     assert_eq!(m.count(), 1, "a region torn down takes its mappings off");
 }
+
+/// A mapping that starts at its object's end (a window past the end is a
+/// valid mapping) moved by `mremap`: the object backs none of the new range,
+/// so all of it is the demand-zero tail. The move used to insert an empty
+/// mapping and then the tail under the same key, which replaced it in the
+/// tree while `vm.max_map_count` kept counting both, for good.
+#[test]
+fn moving_a_mapping_past_its_objects_end_keeps_the_map_count() {
+    let vmar = VmAddressRegion::new_root();
+    let base = vmar.addr();
+    let rw = MMUFlags::READ | MMUFlags::WRITE | MMUFlags::USER;
+    let vmo = VmObject::new_paged(1);
+    vmar.map_ext(
+        Some(0x10_0000),
+        vmo,
+        PAGE_SIZE,
+        PAGE_SIZE,
+        MMUFlags::RXW,
+        rw,
+        false,
+        false,
+        true,
+    )
+    .unwrap();
+    vmar.map_at(0x10_1000, VmObject::new_paged(1), 0, PAGE_SIZE, rw)
+        .unwrap();
+    let moved = vmar
+        .remap(base + 0x10_0000, PAGE_SIZE, 2 * PAGE_SIZE, true, None)
+        .expect("moved");
+    let in_tree = vmar.inner.lock().as_ref().unwrap().mappings.len();
+    assert_eq!(vmar.map_count(), in_tree, "the count drifted from the tree");
+    assert!(
+        vmar.range_is_mapped(moved, 2 * PAGE_SIZE),
+        "the new range has a hole"
+    );
+    vmar.unmap(moved, 2 * PAGE_SIZE).unwrap();
+    vmar.unmap(base + 0x10_1000, PAGE_SIZE).unwrap();
+    assert_eq!(vmar.map_count(), 0, "unmapping everything left a count");
+}

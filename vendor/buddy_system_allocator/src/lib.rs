@@ -141,7 +141,8 @@ impl<const ORDER: usize> Heap<ORDER> {
                     unsafe { self.free_list[j - 1].insert(block) };
                     block += 1 << (j - 1);
                 }
-                self.user += layout.size();
+                // Wrapping: see `dealloc`.
+                self.user = self.user.wrapping_add(layout.size());
                 self.allocated += size;
                 return NonNull::new(block as *mut u8).ok_or(());
             }
@@ -170,7 +171,16 @@ impl<const ORDER: usize> Heap<ORDER> {
         // and its free buddies' that were merged into it, are the heap's.
         unsafe { self.free_list[current_class].insert(current_ptr) };
 
-        self.user -= layout.size();
+        // Wrapping, because the kernel frees a block with a layout of the
+        // same CLASS as the one it was taken with, not of the same size: its
+        // per-CPU front cache hands a block taken for 17 bytes to the next
+        // request for 32 and frees it to this heap with that one, and a
+        // drain of the cache frees every block with its class size. So
+        // `user` drifts down, by design of the cache, and with overflow
+        // checks on (a `MODE=debug` kernel) a plain `-=` turned that drift
+        // into a panic inside the allocator, with its lock held. `allocated`
+        // counts blocks, which the class pins, and stays exact.
+        self.user = self.user.wrapping_sub(layout.size());
         self.allocated -= size;
     }
 

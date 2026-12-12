@@ -3420,6 +3420,7 @@ mod prefill_tests {
     /// costs the inode ONE read; the page fault's commits after it are hits.
     #[test]
     fn a_private_mapping_prefills_its_page_cache_with_one_read() {
+        let _g = REGISTRY_TEST_LOCK.lock();
         let inode = CountingInode::new(64 * PAGE_SIZE, usize::MAX);
         let file = File::new(inode.clone(), OpenFlags::RDONLY, String::from("/libxul.so"));
         let vmo = FileLike::get_vmo(&*file, 0, 32 * PAGE_SIZE).unwrap();
@@ -3558,6 +3559,7 @@ mod prefill_tests {
     /// commands and then a megabyte of read-ahead).
     #[test]
     fn a_cold_window_of_a_library_on_btrfs_is_one_disk_command() {
+        let _g = REGISTRY_TEST_LOCK.lock();
         use super::super::block_mount::MountBackend;
         use super::super::btrfs_mount::BtrfsMountFs;
         use rcore_fs::vfs::FileSystem;

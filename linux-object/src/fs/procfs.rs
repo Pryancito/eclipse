@@ -3408,7 +3408,8 @@ fn proc_meminfo_content() -> String {
     // program never returned.
     let cached = kernel_hal::shrinker::reclaimable()
         .saturating_add(kernel_hal::shrinker::deferred_reclaimable_recent());
-    meminfo_text(used, total, kheap_used, kheap_total, cached)
+    let reserve = kernel_hal::mem::memory_reserve();
+    meminfo_text(used, total, kheap_used, kheap_total, cached, reserve)
 }
 
 /// The text of `/proc/meminfo` for a given set of counters.
@@ -3426,18 +3427,29 @@ fn proc_meminfo_content() -> String {
 /// and inside `MemAvailable:`, since a cache gives it back under pressure.
 /// `free(1)` and `htop` subtract `Cached:` from used memory; with it at zero,
 /// every file a closed program had read stayed on the "used" bar.
+///
+/// `reserve` is the part of the free RAM the kernel keeps for itself (the
+/// frame reserve): user allocations are refused once free RAM falls to it,
+/// so it is `MemFree:` but never `MemAvailable:` -- Linux subtracts
+/// `totalreserve_pages` for the same reason. Counted in, a program sizing
+/// itself by `MemAvailable` was promised 16-64 MiB it could only reach
+/// through the OOM killer.
 fn meminfo_text(
     used: usize,
     total: usize,
     kheap_used: usize,
     kheap_total: usize,
     cached: usize,
+    reserve: usize,
 ) -> String {
     let free = total.saturating_sub(used);
     // Never more than is used: two caches can hold the same frames (an ELF
     // image borrowing the page cache), and a cache cannot free what is free.
     let cached = cached.min(used);
-    let available = free.saturating_add(cached).min(total);
+    let available = free
+        .saturating_sub(reserve)
+        .saturating_add(cached)
+        .min(total);
     let mut s = String::with_capacity(128);
     let _ = writeln!(s, "MemTotal:     {:>10} kB", total / 1024);
     let _ = writeln!(s, "MemFree:      {:>10} kB", free / 1024);
@@ -5679,7 +5691,7 @@ mod proc_numbers_tests {
 
     #[test]
     fn meminfo_counts_in_kilobytes_and_says_so_on_every_line() {
-        let text = meminfo_text(4 * 1024 * 1024, 16 * 1024 * 1024, 0, 0, 0);
+        let text = meminfo_text(4 * 1024 * 1024, 16 * 1024 * 1024, 0, 0, 0, 0);
         assert_eq!(mem_kb(&text, "MemTotal:"), 16 * 1024);
         assert_eq!(mem_kb(&text, "MemFree:"), 12 * 1024);
         assert_eq!(mem_kb(&text, "MemAvailable:"), 12 * 1024);
@@ -5696,13 +5708,13 @@ mod proc_numbers_tests {
 
     #[test]
     fn free_memory_is_what_is_left_of_the_total_not_the_other_way_round() {
-        let text = meminfo_text(1024 * 1024, 4 * 1024 * 1024, 0, 0, 0);
+        let text = meminfo_text(1024 * 1024, 4 * 1024 * 1024, 0, 0, 0, 0);
         assert_eq!(mem_kb(&text, "MemFree:"), 3 * 1024);
     }
 
     #[test]
     fn more_used_than_there_is_means_nothing_free_and_not_a_wrap() {
-        let text = meminfo_text(8 * 1024 * 1024, 1024 * 1024, 0, 0, 0);
+        let text = meminfo_text(8 * 1024 * 1024, 1024 * 1024, 0, 0, 0, 0);
         assert_eq!(mem_kb(&text, "MemFree:"), 0);
         assert_eq!(mem_kb(&text, "MemAvailable:"), 0);
     }
@@ -5712,25 +5724,39 @@ mod proc_numbers_tests {
     #[test]
     fn a_cache_is_used_but_available() {
         const MIB: usize = 1024 * 1024;
-        let text = meminfo_text(6 * MIB, 16 * MIB, 0, 0, 4 * MIB);
+        let text = meminfo_text(6 * MIB, 16 * MIB, 0, 0, 4 * MIB, 0);
         assert_eq!(mem_kb(&text, "MemFree:"), 10 * 1024);
         assert_eq!(mem_kb(&text, "Cached:"), 4 * 1024);
         assert_eq!(mem_kb(&text, "MemAvailable:"), 14 * 1024);
         // A cache that claims more than is in use is clamped to what is used.
-        let over = meminfo_text(2 * MIB, 16 * MIB, 0, 0, 9 * MIB);
+        let over = meminfo_text(2 * MIB, 16 * MIB, 0, 0, 9 * MIB, 0);
         assert_eq!(mem_kb(&over, "Cached:"), 2 * 1024);
         assert_eq!(mem_kb(&over, "MemAvailable:"), 16 * 1024);
+    }
+
+    /// The kernel's frame reserve is free RAM but not available RAM: user
+    /// allocations are refused once free RAM is down to it.
+    #[test]
+    fn the_kernels_reserve_is_free_but_not_available() {
+        const MIB: usize = 1024 * 1024;
+        let text = meminfo_text(6 * MIB, 16 * MIB, 0, 0, 4 * MIB, 3 * MIB);
+        assert_eq!(mem_kb(&text, "MemFree:"), 10 * 1024);
+        assert_eq!(mem_kb(&text, "MemAvailable:"), 11 * 1024);
+        // A machine already inside its reserve has only its caches to offer.
+        let low = meminfo_text(15 * MIB, 16 * MIB, 0, 0, 2 * MIB, 3 * MIB);
+        assert_eq!(mem_kb(&low, "MemFree:"), 1024);
+        assert_eq!(mem_kb(&low, "MemAvailable:"), 2 * 1024);
     }
 
     /// The kernel heap is a separate arena and its lines only make sense when
     /// there is one, so the test is `> 0`: a heap of any size at all is a heap.
     #[test]
     fn the_kernel_heap_lines_are_there_when_there_is_a_heap_and_not_when_there_is_none() {
-        let none = meminfo_text(0, 1024 * 1024, 0, 0, 0);
+        let none = meminfo_text(0, 1024 * 1024, 0, 0, 0, 0);
         assert!(!none.contains("KernelHeap"), "{}", none);
-        assert!(meminfo_text(0, 0, 0, 1, 0).contains("KernelHeapTotal:"));
+        assert!(meminfo_text(0, 0, 0, 1, 0, 0).contains("KernelHeapTotal:"));
 
-        let some = meminfo_text(0, 1024 * 1024, 3 * 1024 * 1024, 8 * 1024 * 1024, 0);
+        let some = meminfo_text(0, 1024 * 1024, 3 * 1024 * 1024, 8 * 1024 * 1024, 0, 0);
         assert_eq!(mem_kb(&some, "KernelHeapTotal:"), 8 * 1024);
         assert_eq!(mem_kb(&some, "KernelHeapUsed:"), 3 * 1024);
         assert_eq!(mem_kb(&some, "KernelHeapFree:"), 5 * 1024);

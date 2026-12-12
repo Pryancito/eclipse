@@ -579,6 +579,9 @@ impl SignalCode {
     pub const SEGV_ACCERR: SignalCode = SignalCode(2);
     /// `SIGBUS`: invalid address alignment.
     pub const BUS_ADRALN: SignalCode = SignalCode(1);
+    /// `SIGBUS`: nonexistent physical address -- a page of a mapping past
+    /// the end of the object behind it (a file truncated under its mapping).
+    pub const BUS_ADRERR: SignalCode = SignalCode(2);
     /// `SIGILL`: illegal opcode.
     pub const ILL_ILLOPC: SignalCode = SignalCode(1);
     /// `SIGFPE`: integer divide by zero.

@@ -44,13 +44,37 @@ impl FreeHint {
 
 /// A hole opens at `addr` (an unmap, a sub-region destroyed): searches must
 /// find it again. Holes below it are unchanged, so the invariant holds if the
-/// start goes down to `addr`.
+/// start goes down to where the new hole BEGINS, which is below `addr` when
+/// the space just under it was already free: the freed range joins that hole.
+/// Going down only to `addr` left the start inside the joined hole, the next
+/// search measured only its upper part, and the hint then claimed a hole
+/// smaller than the one there: first-fit skipped it for good, and a search
+/// that only it could satisfy answered `NO_MEMORY` with the room free.
+///
+/// Called before the range is emptied, so a mapping or sub-region that
+/// reaches `addr` from below is one the unmap cuts at `addr` (or refuses).
 pub(super) fn hole_at(inner: &VmarInner, addr: VirtAddr) {
     let mut hint = inner.free_hint.get();
-    if addr < hint.from {
-        hint.from = addr;
-        inner.free_hint.set(hint);
+    if addr >= hint.from {
+        return;
     }
+    // The end of the highest occupied range below `addr`, capped at `addr`;
+    // 0 (the hint then holds nothing) when nothing is below.
+    let below = |end: VirtAddr| end.min(addr);
+    let mapping = inner
+        .mappings
+        .range(..addr)
+        .next_back()
+        .map_or(0, |(_, m)| below(m.end_addr()));
+    let child = inner
+        .children
+        .iter()
+        .filter(|ch| ch.addr() < addr)
+        .map(|ch| below(ch.end_addr()))
+        .max()
+        .unwrap_or(0);
+    hint.from = mapping.max(child);
+    inner.free_hint.set(hint);
 }
 
 impl VmAddressRegion {
@@ -127,48 +151,63 @@ impl VmAddressRegion {
         // past one occupied range and re-probes, so it terminates.
         let hint = inner.free_hint.get();
         let start = hint.start(floor, len).next_multiple_of(align);
-        let from_hint = start != floor;
+        let mut from_hint = start != floor;
         // The largest hole walked past. Counted only when the cursor moves a
         // page at a time: an aligned jump skips the padding up to the
         // alignment without seeing it, and the hint must not then claim it.
         let counted = align <= PAGE_SIZE;
-        let mut passed = 0;
-        let mut cursor = start;
-        let found = loop {
-            match cursor.checked_add(len) {
-                Some(e) if e <= limit => {}
-                _ => break None,
-            }
-            // A mapping straddling the cursor (starts at/before it, ends after).
-            if let Some((_, m)) = inner.mappings.range(..=cursor).next_back() {
-                if m.end_addr() > cursor {
+        let walk = |mut cursor: VirtAddr| -> (Option<VirtAddr>, usize) {
+            let mut passed = 0;
+            let found = loop {
+                match cursor.checked_add(len) {
+                    Some(e) if e <= limit => {}
+                    _ => break None,
+                }
+                // A mapping straddling the cursor (starts at/before it, ends after).
+                if let Some((_, m)) = inner.mappings.range(..=cursor).next_back() {
+                    if m.end_addr() > cursor {
+                        cursor = m.end_addr().next_multiple_of(align);
+                        continue;
+                    }
+                }
+                // A child overlapping [cursor, cursor+len): jump past the farthest.
+                // Every hole the jump skips lies in `[cursor, last)`, where
+                // `last` is the start of the highest blocking child (siblings do
+                // not overlap, so it is also the one that ends at `end`): holes
+                // between two children, or between a mapping and a child, count
+                // too, or the hint would claim less than was passed.
+                let blocking = inner
+                    .children
+                    .iter()
+                    .filter(|ch| ch.addr() < cursor + len && ch.end_addr() > cursor);
+                if let Some((last, end)) = blocking.fold(None, |acc, ch| match acc {
+                    None => Some((ch.addr(), ch.end_addr())),
+                    Some((a, e)) => Some((ch.addr().max(a), ch.end_addr().max(e))),
+                }) {
+                    passed = passed.max(last.saturating_sub(cursor));
+                    cursor = end.next_multiple_of(align);
+                    continue;
+                }
+                // A mapping starting inside the window: the hole is too small.
+                if let Some((_, m)) = inner.mappings.range(cursor..cursor + len).next() {
+                    passed = passed.max(m.addr() - cursor);
                     cursor = m.end_addr().next_multiple_of(align);
                     continue;
                 }
-            }
-            // A child overlapping [cursor, cursor+len): jump past the farthest.
-            let blocking = inner
-                .children
-                .iter()
-                .filter(|ch| ch.addr() < cursor + len && ch.end_addr() > cursor);
-            if let Some((first, end)) = blocking.fold(None, |acc, ch| match acc {
-                None => Some((ch.addr(), ch.end_addr())),
-                Some((a, e)) => Some((ch.addr().min(a), ch.end_addr().max(e))),
-            }) {
-                passed = passed.max(first.saturating_sub(cursor));
-                cursor = end.next_multiple_of(align);
-                continue;
-            }
-            // A mapping starting inside the window: the hole is too small.
-            if let Some((_, m)) = inner.mappings.range(cursor..cursor + len).next() {
-                passed = passed.max(m.addr() - cursor);
-                cursor = m.end_addr().next_multiple_of(align);
-                continue;
-            }
-            // Clear of mappings and children.
-            debug_assert!(self.test_map(inner, cursor - base, len, align));
-            break Some(cursor);
+                // Clear of mappings and children.
+                debug_assert!(self.test_map(inner, cursor - base, len, align));
+                break Some(cursor);
+            };
+            (found, passed)
         };
+        let (mut found, mut passed) = walk(start);
+        // A search the hint started that finds nothing is tried once more
+        // from the floor: a hint gone stale costs a slower search, never a
+        // `NO_MEMORY` with a hole free below it.
+        if found.is_none() && from_hint {
+            (found, passed) = walk(floor.next_multiple_of(align));
+            from_hint = false;
+        }
         if counted {
             if let Some(at) = found {
                 let (floor, below) = if from_hint {

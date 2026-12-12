@@ -24,6 +24,22 @@ fn a_page_fault_says_whether_the_address_was_mapped_and_where_it_was() {
     );
 }
 
+/// A page past the end of the object its mapping covers -- a file
+/// truncated under a shared mapping -- is Linux's `SIGBUS`, not `SIGSEGV`:
+/// a handler waiting for one does not see the other.
+#[test]
+fn a_fault_past_the_end_of_the_object_is_sigbus() {
+    let info = page_fault_info(0x1234_5000, ZxError::OUT_OF_RANGE);
+    assert_eq!(info.signo, Signal::SIGBUS as i32);
+    assert_eq!(info.code, SignalCode::BUS_ADRERR);
+    assert_eq!(page_fault_signal(ZxError::OUT_OF_RANGE), Signal::SIGBUS);
+    assert_eq!(page_fault_signal(ZxError::NOT_FOUND), Signal::SIGSEGV);
+    assert_eq!(
+        page_fault_info(0x1234_5000, ZxError::NOT_FOUND).signo,
+        Signal::SIGSEGV as i32
+    );
+}
+
 /// Where a SIGSEGV handler is installed: any address but the two
 /// dispositions.
 const HANDLER: usize = 0x40_1000;

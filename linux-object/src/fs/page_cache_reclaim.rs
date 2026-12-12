@@ -54,15 +54,17 @@ type Candidate = ((usize, usize), Arc<VmObject>, Weak<dyn INode>, bool);
 /// ticket spinlock held with interrupts off, and a `Vec` growing inside it is
 /// the holder parked in the heap allocator while every other CPU spins on
 /// `cache_vmo_of`: the KERNEL STOP of the eviction-in-place version.
+///
+/// `lock`, not `try_lock`: nothing here runs on a failed allocation (this is
+/// the DEFERRED registry, `/proc/meminfo` and the key-removal ioctls), and
+/// every `read(2)`/`write(2)` takes this lock for a moment, so on a busy
+/// machine a `try_lock` came back empty-handed now and then: a pass that
+/// "found nothing" made reclaimd kill a process with the page cache full,
+/// and a key removal left the plaintext pages of its files cached.
 fn candidates() -> Vec<Candidate> {
-    let room = match SHARED_FILE_VMOS.try_lock() {
-        Some(registry) => registry.len(),
-        None => return Vec::new(),
-    };
+    let room = SHARED_FILE_VMOS.lock().len();
     let mut out = Vec::with_capacity(room);
-    let Some(registry) = SHARED_FILE_VMOS.try_lock() else {
-        return out;
-    };
+    let registry = SHARED_FILE_VMOS.lock();
     // `take(room)`, not the whole walk: the registry may have grown between
     // the two sections, and a push past the capacity reserved above is a
     // `Vec` growing inside the critical section -- the allocation this split

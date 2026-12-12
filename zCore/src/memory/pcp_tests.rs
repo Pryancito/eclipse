@@ -206,3 +206,82 @@ fn a_refill_comes_out_in_ascending_order() {
     }
     frame_drain_percpu();
 }
+
+/// A cache that holds frames, for the test below: what it holds is what a
+/// page cache or a cached VMO holds when the machine runs short.
+static HOARD: spin::Mutex<alloc::vec::Vec<usize>> = spin::Mutex::new(alloc::vec::Vec::new());
+
+fn hoard_count() -> usize {
+    HOARD.lock().len() * PAGE
+}
+
+fn hoard_scan(_want: usize) -> usize {
+    let frames = core::mem::take(&mut *HOARD.lock());
+    for &f in &frames {
+        frame_dealloc(f);
+    }
+    frames.len() * PAGE
+}
+
+static HOARD_SHRINKER: kernel_hal::shrinker::Shrinker = kernel_hal::shrinker::Shrinker {
+    name: "pcp test hoard",
+    count: hoard_count,
+    scan: hoard_scan,
+};
+
+/// The caches are asked when the drain was not enough, not only when the
+/// lists were empty -- and what they free is drained before the retry.
+///
+/// With RAM in a cache and one frame parked in a list (the usual state of a
+/// machine with more than one CPU), a two-frame request drained that frame,
+/// failed again, and was refused without a single shrinker being run.
+#[test]
+fn a_refusal_after_a_drain_still_asks_the_caches() {
+    let _alone = alone();
+    // Registered once for the whole test binary: harmless to everyone else,
+    // since it gives back only what this test put in the hoard.
+    static REGISTERED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if !REGISTERED.swap(true, Ordering::SeqCst) {
+        assert!(kernel_hal::shrinker::register(&HOARD_SHRINKER));
+    }
+    let base = 0xa0_0000;
+    const N: usize = 32;
+    insert_regions(core::slice::from_ref(&(base..base + N * PAGE)));
+
+    // Dry: bitmap and lists.
+    let mut held = alloc::vec::Vec::new();
+    for _ in 0..4096 {
+        let Some(addr) = frame_alloc(1, 0) else { break };
+        held.push(addr);
+    }
+    assert!(
+        frame_alloc(1, 0).is_none(),
+        "4096 frames did not empty the allocator"
+    );
+    held.sort_unstable();
+    // A contiguous pair goes to the cache; one lone frame is parked.
+    let pair = held
+        .windows(2)
+        .position(|w| w[1] == w[0] + PAGE)
+        .expect("no two adjacent frames came out");
+    let (a, b) = (held[pair], held[pair + 1]);
+    held.retain(|&f| f != a && f != b);
+    HOARD.lock().extend([a, b]);
+    let lone = held.pop().expect("a third frame");
+    frame_dealloc(lone);
+    assert_eq!(frames_cached(), PAGE, "the lone frame was not parked");
+
+    // The drain moves the lone frame and cannot make a pair of it; only the
+    // cache can.
+    let run = frame_alloc(2, 0).expect(
+        "a two-frame request was refused with the frames for it in a cache: \
+         frame_alloc did not run the shrinkers after a drain that moved something",
+    );
+    assert!(HOARD.lock().is_empty(), "the shrinker was not asked");
+    frame_dealloc(run);
+    frame_dealloc(run + PAGE);
+    for addr in held {
+        frame_dealloc(addr);
+    }
+    frame_drain_percpu();
+}

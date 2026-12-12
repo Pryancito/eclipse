@@ -921,3 +921,48 @@ fn committed_pages_are_handed_out_a_buffer_at_a_time() {
     assert_eq!(vmo.committed_paddrs(5, 9, &mut wide), (0, 9));
     assert_eq!(vmo.committed_paddrs(9, 9, &mut wide), (0, 9));
 }
+
+/// `fork_copy` copies in batches, one turn of the family lock each: every
+/// committed page of every batch, the last short one included, reaches the
+/// child, and no page the parent never touched is made up.
+#[test]
+fn fork_copy_spans_batches() {
+    let pages = 3 * FORK_COPY_BATCH + 5;
+    let vmo = VmObject::new_paged(pages + 10);
+    for i in 0..pages {
+        if i % 7 != 3 {
+            vmo.test_write(i, (i % 251) as u8 + 1);
+        }
+    }
+    let child = vmo.fork_copy().unwrap();
+    for i in 0..pages + 10 {
+        let mut b = [0u8; 1];
+        child.read(i * PAGE_SIZE, &mut b).unwrap();
+        let want = if i < pages && i % 7 != 3 {
+            (i % 251) as u8 + 1
+        } else {
+            0
+        };
+        assert_eq!(b[0], want, "page {}", i);
+    }
+    assert_eq!(
+        child.committed_pages_in_range(0, pages + 10),
+        vmo.committed_pages_in_range(0, pages + 10)
+    );
+}
+
+/// `zx_vmo_create_child` passes the user's offset through unrounded: an
+/// unaligned one is an error for that call, not a kernel panic.
+#[test]
+fn an_unaligned_child_offset_is_refused() {
+    let vmo = VmObject::new_paged(2);
+    assert_eq!(
+        vmo.create_child(false, 1, PAGE_SIZE).map(|_| ()),
+        Err(ZxError::INVALID_ARGS)
+    );
+    assert_eq!(
+        vmo.create_child(false, 0, PAGE_SIZE + 1).map(|_| ()),
+        Err(ZxError::INVALID_ARGS)
+    );
+    assert!(vmo.create_child(false, PAGE_SIZE, PAGE_SIZE).is_ok());
+}
