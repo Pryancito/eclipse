@@ -160,8 +160,17 @@ pub(crate) fn watch_devices() -> ! {
         // SAFETY: into our own buffer, of its length.
         let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
         if n < 0 {
-            if errno() == libc::EINTR {
-                continue;
+            match errno() {
+                libc::EINTR => continue,
+                // The socket's queue overflowed: events were lost, so which
+                // devices changed is not known. A rescan reads them all;
+                // exiting instead spent one of the few starts init gives a
+                // service, and a burst of hot-plug events could use them up.
+                libc::ENOBUFS => {
+                    ask();
+                    continue;
+                }
+                _ => {}
             }
             eprintln!("devwatch: recv failed (errno {})", errno());
             std::process::exit(1);
