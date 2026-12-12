@@ -92,10 +92,10 @@ fn a_tie_is_broken_on_what_is_held_and_then_on_the_pid() {
 fn with_nobody_killed_yet_a_kill_is_not_held_back() {
     let _g = DYING_TEST_LOCK.lock();
     DYING.store(0, Ordering::Relaxed);
-    assert!(!still_dying([1, 2, 3]));
+    assert!(!still_dying([1, 2, 3], 1));
     // ... and pid 0 is not a pid: a machine whose process 0 was somehow alive
     // must not hold every kill back for ever.
-    assert!(!still_dying([0]));
+    assert!(!still_dying([0], 1));
 }
 
 /// A victim that is still on the census is still on its way out, and a second
@@ -106,9 +106,9 @@ fn with_nobody_killed_yet_a_kill_is_not_held_back() {
 #[test]
 fn a_victim_that_has_not_left_yet_holds_the_next_kill_back() {
     let _g = DYING_TEST_LOCK.lock();
-    DYING.store(77, Ordering::Relaxed);
+    mark_dying(77, 0);
     assert!(
-        still_dying([12, 77, 90]),
+        still_dying([12, 77, 90], 1),
         "a kill was allowed while the last victim was still alive"
     );
     DYING.store(0, Ordering::Relaxed);
@@ -121,9 +121,9 @@ fn a_victim_that_has_not_left_yet_holds_the_next_kill_back() {
 #[test]
 fn once_the_victim_is_gone_the_next_kill_may_go_ahead() {
     let _g = DYING_TEST_LOCK.lock();
-    DYING.store(77, Ordering::Relaxed);
+    mark_dying(77, 0);
     assert!(
-        !still_dying([12, 90]),
+        !still_dying([12, 90], 1),
         "the killer kept waiting for a process that had already gone"
     );
     DYING.store(0, Ordering::Relaxed);
@@ -265,4 +265,58 @@ fn a_job_never_takes_what_the_killer_may_not() {
     );
     assert!(job_of(500, [member(500, 0, 1)]).is_empty());
     assert!(job_of(999, [member(500, 0, 1)]).is_empty(), "a victim gone");
+}
+
+/// A victim that has taken its `SIGKILL` is marked exited at once, but its
+/// pages come back only when its last thread has left and its address
+/// space is cleared, and until then it is still in its job. The killer
+/// waits for that, not for the exit: asked of the live processes only, it
+/// took a second process 20 ms after the first, while the first was still
+/// giving its memory back.
+#[test]
+fn a_victim_exited_but_not_yet_torn_down_holds_the_next_kill_back() {
+    use crate::thread::ThreadExt;
+    let _g = DYING_TEST_LOCK.lock();
+    const PID: KoID = 57_701;
+    let proc = Process::create_with_fixed_id_ext(
+        &ROOT_JOB,
+        PID,
+        "victim",
+        LinuxProcess::new(rcore_fs_ramfs::RamFS::new(), 0),
+    )
+    .unwrap();
+    // A thread that has not left yet, as a thread still on its way out of
+    // a system call is: the process is exited, not terminated.
+    let _thread = Thread::create_linux(&proc).unwrap();
+    proc.exit(9);
+    assert!(matches!(proc.status(), Status::Exited(_)));
+    assert!(
+        ROOT_JOB.find_process(PID).is_some(),
+        "the shape this test turns on: exited and still in its job"
+    );
+    assert!(
+        !live_processes().iter().any(|p| p.id() == PID),
+        "an exited process is not live"
+    );
+    mark_dying(PID, 1_000);
+    assert!(
+        still_dying(census().iter().map(|p| p.id()), 1_001),
+        "the killer went on while its victim's memory had not come back"
+    );
+    DYING.store(0, Ordering::Relaxed);
+}
+
+/// A victim that has not left after its grace is stuck (a thread in a wait
+/// `SIGKILL` does not end): the killer stops waiting for it rather than
+/// waiting for the rest of the boot while every fault gives up.
+#[test]
+fn a_victim_stuck_past_its_grace_no_longer_holds_kills_back() {
+    let _g = DYING_TEST_LOCK.lock();
+    mark_dying(77, 10_000);
+    assert!(still_dying([77], 10_000 + OOM_VICTIM_GRACE_MS - 1));
+    assert!(
+        !still_dying([77], 10_000 + OOM_VICTIM_GRACE_MS),
+        "the killer waited past the grace for a victim that is not leaving"
+    );
+    DYING.store(0, Ordering::Relaxed);
 }

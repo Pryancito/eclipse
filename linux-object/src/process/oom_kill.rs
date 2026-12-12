@@ -42,29 +42,34 @@ pub fn oom_badness(pid: KoID, adj: i16, held_pages: u64, total_pages: u64) -> u6
     ((1000 + badness * 1000 / total) * 2 / 3) as u64
 }
 
+/// Every process on the machine that has not finished terminating, the
+/// whole job tree walked once: the live ones and the ones that have exited
+/// but whose last thread has not left yet. A process leaves its job only at
+/// the end of `Process::terminate`, after its address space was cleared, so
+/// being here is "its memory has not come back yet".
+fn census() -> Vec<Arc<Process>> {
+    fn collect(job: &Arc<Job>, out: &mut Vec<Arc<Process>>) {
+        // `processes` and `children` under one lock each: `process_ids` and a
+        // `find_process` per id was a quadratic walk of every job, and this
+        // census runs on every `ps` and, under memory pressure, every 20 ms
+        // per waiting thread.
+        out.extend(job.processes());
+        for child in job.children() {
+            collect(&child, out);
+        }
+    }
+    let mut out = Vec::new();
+    collect(&ROOT_JOB, &mut out);
+    out
+}
+
 /// Every live process on the machine, the whole job tree walked once.
 ///
 /// `for_each_process`. One census, because two would drift: `/proc` reads this
 /// same list for `ps`, for `/proc/loadavg` and for `/proc/memhogs`.
 pub fn live_processes() -> Vec<Arc<Process>> {
-    fn collect(job: &Arc<Job>, out: &mut Vec<Arc<Process>>) {
-        for id in job.process_ids() {
-            if let Some(proc) = job.find_process(id) {
-                if !matches!(proc.status(), Status::Exited(_)) {
-                    out.push(proc);
-                }
-            }
-        }
-        for child_id in job.children_ids() {
-            if let Ok(child) = job.get_child(child_id) {
-                if let Ok(child_job) = child.downcast_arc::<Job>() {
-                    collect(&child_job, out);
-                }
-            }
-        }
-    }
-    let mut out = Vec::new();
-    collect(&ROOT_JOB, &mut out);
+    let mut out = census();
+    out.retain(|proc| !matches!(proc.status(), Status::Exited(_)));
     out
 }
 
@@ -123,15 +128,47 @@ pub fn is_oom_victim(pid: KoID) -> bool {
     pid != 0 && DYING.load(Ordering::Relaxed) == pid
 }
 
+/// When [`DYING`] was chosen, in milliseconds of `timer_now`.
+static DYING_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// How long a victim may take to give its memory back before the killer
+/// stops waiting for it and picks another: Linux's oom_reaper gives a
+/// victim's mm about a second (`MAX_OOM_REAP_RETRIES` at HZ/10) before it
+/// sets `MMF_OOM_SKIP`. A victim with a thread stuck in a wait SIGKILL does
+/// not end never leaves its job, and without a bound the killer waited for
+/// it for the rest of the boot while every fault and `mmap` gave up.
+pub const OOM_VICTIM_GRACE_MS: u64 = 2000;
+
+fn now_ms() -> u64 {
+    kernel_hal::timer::timer_now().as_millis() as u64
+}
+
+/// Record `pid` as the victim on its way out, as of `now_ms`.
+fn mark_dying(pid: KoID, now_ms: u64) {
+    DYING_SINCE_MS.store(now_ms, Ordering::Relaxed);
+    DYING.store(pid, Ordering::Relaxed);
+}
+
 /// Whether a process this killer signalled is still on its way out, and so
 /// whether a new kill must wait for it.
 ///
+/// `present` is every process that has not finished terminating
+/// ([`census`]), the exited ones included: `SIGKILL` marks the victim
+/// exited at once, and its pages come back only when its last thread has
+/// left and `Process::terminate` cleared its address space. Asked of the
+/// live ones only, the killer took the next process 20 ms after the first,
+/// while the first was still giving its memory back.
+///
 /// Answered by the census rather than by a flag the dying process clears: the
 /// process that is leaving cannot be relied on to say so, and a flag nothing
-/// clears is a killer that kills once per boot.
-fn still_dying(live: impl IntoIterator<Item = KoID>) -> bool {
+/// clears is a killer that kills once per boot. And for at most
+/// [`OOM_VICTIM_GRACE_MS`]: a victim that is not gone by then is stuck, and
+/// waiting longer is a killer that kills once per boot too.
+fn still_dying(present: impl IntoIterator<Item = KoID>, now_ms: u64) -> bool {
     let dying = DYING.load(Ordering::Relaxed);
-    dying != 0 && live.into_iter().any(|pid| pid == dying)
+    dying != 0
+        && now_ms.saturating_sub(DYING_SINCE_MS.load(Ordering::Relaxed)) < OOM_VICTIM_GRACE_MS
+        && present.into_iter().any(|pid| pid == dying)
 }
 
 /// Pick the worst process and kill it. Answers whom, or `None` when there was
@@ -259,10 +296,20 @@ pub fn held_bytes(page_bytes: u64, page_table_bytes: u64, kmem: u64, mappings: u
 }
 
 fn select_and_kill(reason: &str) -> Kill {
-    let live = live_processes();
-    if still_dying(live.iter().map(|p| p.id())) {
+    let now = now_ms();
+    let mut live = census();
+    if still_dying(live.iter().map(|p| p.id()), now) {
         return Kill::StillDying;
     }
+    // A victim past its grace is not picked again: it was signalled, and
+    // what it holds is not coming back by killing it twice (`MMF_OOM_SKIP`).
+    // Nor is a process that has exited (its memory is on its way back), or
+    // one that is not a Linux process, which a `SIGKILL` cannot reach and
+    // would hold every later kill back for its grace.
+    let stuck = DYING.load(Ordering::Relaxed);
+    live.retain(|p| {
+        p.id() != stuck && p.try_linux().is_some() && !matches!(p.status(), Status::Exited(_))
+    });
     let (_, total) = kernel_hal::mem::memory_usage();
     let total_pages = total as u64 / BADNESS_PAGE;
     let rows = live.iter().map(|proc| {
@@ -318,7 +365,7 @@ fn select_and_kill(reason: &str) -> Kill {
         victim.held_bytes / (1024 * 1024),
         total / (1024 * 1024),
     );
-    DYING.store(victim.pid, Ordering::Relaxed);
+    mark_dying(victim.pid, now);
     // Best effort: a process that has exited between the census and here is
     // one whose memory is already coming back, which is what was wanted.
     let _ = send_signal_to_process(victim.pid as usize, LinuxSignal::SIGKILL);
