@@ -257,6 +257,25 @@ const MSR_TSC: u32 = 0x10;
 const MSR_APIC_BASE: u32 = 0x1b;
 const MSR_DEBUGCTL: u32 = 0x1d9;
 const MSR_TSC_AUX: u32 = 0xc000_0103;
+const MSR_ARCH_CAPABILITIES: u32 = 0x10a;
+
+/// What a guest reads from `IA32_ARCH_CAPABILITIES` until user space sets
+/// it: the host's, masked as KVM does. 0 on a host without the MSR, whose
+/// CPUID.7.0:EDX[29] is not offered either (`mask_supported` keeps only
+/// host bits). With 0 a Linux guest on a CPU that has it (Cascade Lake...)
+/// believes it lacks enhanced IBRS and picks legacy IBRS: a SPEC_CTRL write,
+/// so a VM exit, on every kernel entry and exit.
+fn guest_arch_capabilities() -> u64 {
+    static CAPS: spin::Once<u64> = spin::Once::new();
+    *CAPS.call_once(|| {
+        let edx = core::arch::x86_64::__cpuid_count(7, 0).edx;
+        if core::arch::x86_64::__cpuid(0).eax >= 7 && edx & (1 << 29) != 0 {
+            rdmsr(MSR_ARCH_CAPABILITIES) & crate::common::hwvirt::GUEST_ARCH_CAPABILITIES
+        } else {
+            0
+        }
+    })
+}
 
 /// The host's `IA32_TSC_AUX` on this CPU (what `cpu::init_tsc_aux` wrote
 /// there for `getcpu`), or `None` on a CPU without RDTSCP. Neither VT-x
@@ -494,7 +513,10 @@ impl Vcpu {
             MSR_TSC => Some(unsafe { core::arch::x86_64::_rdtsc() }),
             _ => self.msrs.get(&msr).copied(),
         })
-        .or_else(|| storable_msr(msr).then_some(0))
+        .or_else(|| match msr {
+            MSR_ARCH_CAPABILITIES => Some(guest_arch_capabilities()),
+            _ => storable_msr(msr).then_some(0),
+        })
     }
 
     /// Set an MSR as the guest's `wrmsr` would: `false` when the guest may
