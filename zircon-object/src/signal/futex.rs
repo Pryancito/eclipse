@@ -18,7 +18,11 @@ use kernel_hal::sync::Mutex;
 /// resources in the uncontested case.
 pub struct Futex {
     base: KObjectBase,
-    value: &'static AtomicI32,
+    /// The word, always a valid `&'static AtomicI32`. Atomic only so that
+    /// [`retarget`](Futex::retarget) can move a process-shared futex to the
+    /// frame that now backs its word; every other futex keeps the one it was
+    /// made with.
+    value: AtomicPtr<AtomicI32>,
     inner: Mutex<FutexInner>,
 }
 
@@ -47,7 +51,7 @@ impl Futex {
     pub fn new(value: &'static AtomicI32) -> Arc<Self> {
         Arc::new(Futex {
             base: KObjectBase::default(),
-            value,
+            value: AtomicPtr::new(value as *const AtomicI32 as *mut AtomicI32),
             inner: Mutex::new(FutexInner::default()),
         })
     }
@@ -63,6 +67,33 @@ impl Futex {
     /// [`wake`]: Futex::wake
     pub fn wait(self: &Arc<Self>, current_value: i32) -> impl Future<Output = ZxResult> {
         self.wait_with_owner(current_value, None, None)
+    }
+
+    /// The word this futex reads and writes.
+    #[inline]
+    fn word(&self) -> &AtomicI32 {
+        // Safe: only ever a `&'static AtomicI32` is stored (`new`, `retarget`).
+        unsafe { &*self.value.load(Ordering::Acquire) }
+    }
+
+    /// The address of the word this futex reads and writes.
+    pub fn word_addr(&self) -> usize {
+        self.value.load(Ordering::Acquire) as usize
+    }
+
+    /// Point this futex at `value` from now on, keeping its waiters and owner.
+    ///
+    /// For a futex keyed by something other than the word's address -- the
+    /// process-shared ones, keyed by object and offset -- whose backing frame
+    /// was released (the object shrank, a page was decommitted) and another
+    /// one now backs the same offset. Linux keys those by inode and page
+    /// offset too, so the waiters queued before stay on the same queue; the
+    /// old frame must never be touched again. Under the queue lock, so no
+    /// check-and-enqueue straddles the move.
+    pub fn retarget(&self, value: &'static AtomicI32) {
+        let _queue = self.inner.lock();
+        self.value
+            .store(value as *const AtomicI32 as *mut AtomicI32, Ordering::Release);
     }
 
     /// For a report on a wait that has gone on too long: the word as it is
@@ -189,12 +220,12 @@ impl Futex {
         #[cfg(feature = "libos")]
         {
             let _ = order;
-            let addr = self.value as *const AtomicI32 as usize;
+            let addr = self.word_addr();
             kernel_hal::user::try_read_u32(addr).unwrap_or(0) as i32
         }
         #[cfg(not(feature = "libos"))]
         {
-            self.value.load(order)
+            self.word().load(order)
         }
     }
 
@@ -230,7 +261,7 @@ impl Futex {
     /// Compare-and-swap the futex word: `current -> new`. On failure the
     /// value actually found is returned in `Err`.
     pub fn compare_exchange(&self, current: i32, new: i32) -> Result<i32, i32> {
-        self.value
+        self.word()
             .compare_exchange(current, new, Ordering::SeqCst, Ordering::SeqCst)
     }
 
@@ -252,7 +283,7 @@ impl Futex {
     pub fn store_by_waiters(&self, with_waiters: i32, without_waiters: i32) -> bool {
         let inner = self.inner.lock();
         let has_waiters = !inner.waiter_queue.is_empty();
-        self.value.store(
+        self.word().store(
             if has_waiters {
                 with_waiters
             } else {
@@ -283,7 +314,7 @@ impl Futex {
         } else {
             with_waiters
         };
-        self.value
+        self.word()
             .compare_exchange(current, new, Ordering::SeqCst, Ordering::SeqCst)
     }
 
