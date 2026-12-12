@@ -132,6 +132,17 @@ fn slot_index() -> usize {
 /// both the ICR destination encoding and the layout of the ID register.
 /// QEMU's default TCG CPU does not advertise x2APIC, so emulated boots stay on
 /// the xAPIC path and never exercise the difference.
+/// The x2APIC ICR is an MSR, and a WRMSR to it is not serializing: the IPI
+/// can reach the target before this CPU's earlier stores (the IPI queue entry,
+/// the wake flags) are globally visible. Linux's `weak_wrmsr_fence` orders
+/// them (`mfence; lfence`) before every x2APIC ICR write. The xAPIC MMIO
+/// write is uncached and needs no such fence.
+#[inline(always)]
+fn weak_wrmsr_fence() {
+    // SAFETY: fences have no preconditions.
+    unsafe { core::arch::asm!("mfence", "lfence", options(nostack, preserves_flags)) };
+}
+
 fn x2apic_active() -> bool {
     const IA32_APIC_BASE: u32 = 0x1B;
     const EXTD: u64 = 1 << 10;
@@ -341,7 +352,12 @@ impl LocalApic {
     }
 
     pub fn send_ipi_to(&mut self, vector: u8, dest: u32) {
-        unsafe { self.inner.send_ipi(vector, Self::icr_dest(dest)) }
+        let x2 = x2apic_active();
+        let dest = if x2 { dest } else { (dest & 0xFF) << 24 };
+        if x2 {
+            weak_wrmsr_fence();
+        }
+        unsafe { self.inner.send_ipi(vector, dest) }
     }
 
     pub fn send_nmi_all_others(&mut self) {
