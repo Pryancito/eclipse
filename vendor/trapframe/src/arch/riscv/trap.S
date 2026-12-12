@@ -10,12 +10,28 @@ trap_entry:
     # If coming from userspace, preserve the user stack pointer and load
     # the kernel stack pointer. If we came from the kernel, sscratch
     # will contain 0, and we should continue on the current stack.
+    #
+    # sscratch == 1 is a third case: a fault taken by one of the stores
+    # below while they build a kernel-path frame, i.e. the kernel stack has
+    # run out (see `trap_from_kernel`). Only `sp` is free to test it with.
     csrrw sp, sscratch, sp
-    bnez sp, trap_from_user
+    beqz sp, trap_from_kernel
+    addi sp, sp, -1
+    beqz sp, trap_kernel_stack_overflow
+    addi sp, sp, 1
+    j trap_from_user
 trap_from_kernel:
     csrr sp, sscratch
     addi sp, sp, -FRAME_WORDS * XLENB
-    # sscratch = previous-sp, sp = kernel-sp
+    # sscratch = 1 while the frame is being written. It used to hold the
+    # interrupted sp here, which is non-zero, so a store below that faulted
+    # -- the kernel stack overflowing into its guard page -- re-entered
+    # `trap_entry` as a trap from USER mode with `sp` = that kernel sp,
+    # wrote a frame over the live stack above it, and from there faulted
+    # and re-entered for ever: a hang instead of the stack-guard report.
+    # 1 is never a user context's address, so the nested entry can tell.
+    # Nothing between the swap above and this write can fault.
+    csrwi sscratch, 1
 trap_from_user:
     # save general registers except sp(x2)
     STORE_SP x1, 1
@@ -50,9 +66,15 @@ trap_from_user:
     STORE_SP x31, 31
 
     # save sp, sstatus, sepc
-    csrrw t0, sscratch, x0  # sscratch = 0 (kernel)
+    csrrw t0, sscratch, x0  # sscratch = 0 (kernel); t0 = user sp, or the 1
     csrr t1, sstatus
     csrr t2, sepc
+    # From the kernel (SPP set) the interrupted sp is the top of this frame.
+    # Told by SPP, not by t0, which from user mode is whatever user sp was.
+    andi t3, t1, 1 << 8     # t3 is saved already
+    beqz t3, 1f
+    addi t0, sp, FRAME_WORDS * XLENB
+1:
     STORE_SP t0, 2          # save sp
     STORE_SP t1, 32         # save sstatus
     STORE_SP t2, 33         # save sepc
@@ -156,6 +178,77 @@ end_trap_from_user:
     addi sp, sp, 14 * XLENB
 
     ret
+
+# A kernel-mode trap whose frame could not be written: the kernel stack ran
+# into its guard. sp = 0 and sscratch = the frame base that faulted; every
+# other register still holds the interrupted kernel's value (the faulting
+# store was the first one to touch memory). Move to a stack of our own, build
+# the frame there, and hand it to `trap_handler`, which sees the nested page
+# fault (stval in the guard band) and reports the overflow. Nothing returns
+# here: the interrupted frame was never saved.
+#
+# One emergency stack for the machine, taken with an atomic swap so a second
+# hart overflowing at the same moment parks instead of sharing it; the first
+# one's report is the one that matters. `sp` is the only scratch register.
+trap_kernel_stack_overflow:
+    la sp, trap_emergency_owner
+    amoswap.d sp, sp, (sp)  # stores the (non-zero) address, sp = old owner
+    bnez sp, 2f
+    la sp, trap_emergency_stack_top
+    addi sp, sp, -FRAME_WORDS * XLENB
+    STORE_SP x1, 1
+    STORE_SP x3, 3
+    STORE_SP x4, 4
+    STORE_SP x5, 5
+    STORE_SP x6, 6
+    STORE_SP x7, 7
+    STORE_SP x8, 8
+    STORE_SP x9, 9
+    STORE_SP x10, 10
+    STORE_SP x11, 11
+    STORE_SP x12, 12
+    STORE_SP x13, 13
+    STORE_SP x14, 14
+    STORE_SP x15, 15
+    STORE_SP x16, 16
+    STORE_SP x17, 17
+    STORE_SP x18, 18
+    STORE_SP x19, 19
+    STORE_SP x20, 20
+    STORE_SP x21, 21
+    STORE_SP x22, 22
+    STORE_SP x23, 23
+    STORE_SP x24, 24
+    STORE_SP x25, 25
+    STORE_SP x26, 26
+    STORE_SP x27, 27
+    STORE_SP x28, 28
+    STORE_SP x29, 29
+    STORE_SP x30, 30
+    STORE_SP x31, 31
+    csrrw t0, sscratch, x0  # the frame base that faulted; back to "kernel"
+    addi t0, t0, FRAME_WORDS * XLENB   # = the interrupted sp
+    csrr t1, sstatus
+    csrr t2, sepc
+    STORE_SP t0, 2
+    STORE_SP t1, 32
+    STORE_SP t2, 33
+    mv a0, sp
+    call trap_handler       # auipc+jalr: see `tail trap_handler` above
+2:
+    wfi
+    j 2b
+
+    .section .bss.trap_emergency, "aw", @nobits
+    .balign 16
+trap_emergency_stack:
+    .space 32768
+trap_emergency_stack_top:
+    .balign 8
+trap_emergency_owner:
+    .space 8
+
+    .section .text
 
 .global run_user
 run_user:
