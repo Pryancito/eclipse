@@ -1247,7 +1247,6 @@ fn dbg_repack_initramfs() {
 /// 制作镜像。
 fn fuse(dir: impl AsRef<Path>, image: impl AsRef<Path>, fs_size: usize) {
     use rcore_fs::vfs::FileSystem;
-    use rcore_fs_fuse::zip::zip_dir;
     use rcore_fs_sfs::SimpleFileSystem;
     use std::sync::{Arc, Mutex};
 
@@ -1262,7 +1261,122 @@ fn fuse(dir: impl AsRef<Path>, image: impl AsRef<Path>, fs_size: usize) {
         .expect("failed to set image size");
     let fs = SimpleFileSystem::create(Arc::new(Mutex::new(file)), fs_size)
         .expect("failed to create sfs");
-    zip_dir(dir.as_ref(), fs.root_inode()).expect("failed to zip fs");
+    let owners = home_owners(dir.as_ref());
+    let root = fs.root_inode();
+    set_owner(&*root, dir.as_ref(), Path::new(""), &owners).expect("failed to own the root");
+    zip_dir(dir.as_ref(), Path::new(""), root, &owners).expect("failed to zip fs");
+}
+
+/// The homes under `/home` of the rootfs's own users (`etc/passwd`, uid 1000
+/// and up), each with the uid and gid that own it in the image.
+fn home_owners(rootfs: &Path) -> Vec<(std::path::PathBuf, u32, u32)> {
+    let passwd = fs::read_to_string(rootfs.join("etc/passwd")).unwrap_or_default();
+    parse_home_owners(&passwd)
+}
+
+fn parse_home_owners(passwd: &str) -> Vec<(std::path::PathBuf, u32, u32)> {
+    passwd
+        .lines()
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split(':').collect();
+            let (uid, gid) = (
+                f.get(2)?.parse::<u32>().ok()?,
+                f.get(3)?.parse::<u32>().ok()?,
+            );
+            let home = f.get(5)?.strip_prefix("/home/")?;
+            (uid >= 1000 && uid != 65534 && !home.is_empty() && !home.contains(".."))
+                .then(|| (Path::new("home").join(home), uid, gid))
+        })
+        .collect()
+}
+
+/// The mode, uid and gid `rel` (a path inside the rootfs, `""` for its root)
+/// gets in the image: the host's permission bits, owned by root, except a
+/// user's home, which is that user's, and `tmp`/`var/tmp`, which are 1777
+/// whatever the build host made them.
+fn image_owner(
+    rel: &Path,
+    host_mode: u32,
+    owners: &[(std::path::PathBuf, u32, u32)],
+) -> (u32, u32, u32) {
+    let mode = if rel == Path::new("tmp") || rel == Path::new("var/tmp") {
+        0o1777
+    } else {
+        host_mode & 0o7777
+    };
+    let (uid, gid) = owners
+        .iter()
+        .find(|(home, _, _)| rel.starts_with(home))
+        .map_or((0, 0), |&(_, uid, gid)| (uid, gid));
+    (mode, uid, gid)
+}
+
+fn set_owner(
+    inode: &dyn rcore_fs::vfs::INode,
+    host: &Path,
+    rel: &Path,
+    owners: &[(std::path::PathBuf, u32, u32)],
+) -> rcore_fs::vfs::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let host_mode = fs::symlink_metadata(host)
+        .map(|m| m.mode())
+        .unwrap_or(0o755);
+    let (mode, uid, gid) = image_owner(rel, host_mode, owners);
+    let mut m = inode.metadata()?;
+    m.mode = mode as u16;
+    m.uid = uid as usize;
+    m.gid = gid as usize;
+    inode.set_metadata(&m)
+}
+
+/// `rcore_fs_fuse::zip::zip_dir`, keeping each file's permission bits and
+/// giving users their homes. The upstream one creates every inode 0664 and
+/// the SFS used to keep no mode at all, so the live root was 0777 root from
+/// end to end: `chmod 600` a private log and anybody could read it.
+fn zip_dir(
+    host: &Path,
+    rel: &Path,
+    inode: std::sync::Arc<dyn rcore_fs::vfs::INode>,
+    owners: &[(std::path::PathBuf, u32, u32)],
+) -> Result<(), Box<dyn std::error::Error>> {
+    use rcore_fs::vfs::FileType;
+    use std::io::Read;
+    use std::os::unix::ffi::OsStrExt;
+    for entry in fs::read_dir(host)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_str().ok_or("a name that is not UTF-8")?;
+        let path = entry.path();
+        let rel = rel.join(name);
+        let type_ = entry.file_type()?;
+        if type_.is_file() {
+            let child = inode.create(name, FileType::File, 0o644)?;
+            let mut file = fs::File::open(&path)?;
+            child.resize(file.metadata()?.len() as usize)?;
+            let mut buf = vec![0u8; 1 << 16];
+            let mut offset = 0usize;
+            loop {
+                let len = file.read(&mut buf)?;
+                if len == 0 {
+                    break;
+                }
+                child.write_at(offset, &buf[..len])?;
+                offset += len;
+            }
+            set_owner(&*child, &path, &rel, owners)?;
+        } else if type_.is_dir() {
+            let child = inode.create(name, FileType::Dir, 0o755)?;
+            set_owner(&*child, &path, &rel, owners)?;
+            zip_dir(&path, &rel, child, owners)?;
+        } else if type_.is_symlink() {
+            let target = fs::read_link(&path)?;
+            let child = inode.create(name, FileType::SymLink, 0o777)?;
+            let data = target.as_os_str().as_bytes();
+            child.resize(data.len())?;
+            child.write_at(0, data)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1311,6 +1425,73 @@ mod image_size_tests {
         assert!(fs::metadata(&img).unwrap().len() == sized as u64);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(img.parent().unwrap());
+    }
+
+    /// The live root keeps the build's permission bits, gives each user their
+    /// home and makes the temporary directories sticky. It used to read 0777
+    /// root everywhere, which made `chmod 600` of a private log meaningless.
+    #[test]
+    fn the_image_keeps_modes_and_gives_users_their_homes() {
+        use rcore_fs::vfs::FileSystem;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("modes");
+        fs::create_dir_all(dir.join("etc")).unwrap();
+        fs::create_dir_all(dir.join("home/moebius/.config")).unwrap();
+        fs::create_dir_all(dir.join("var/tmp")).unwrap();
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::write(
+            dir.join("etc/passwd"),
+            "root:x:0:0::/root:/bin/sh\nnobody:x:65534:65534::/home/nobody:/bin/false\n\
+             moebius:x:1000:1000::/home/moebius:/bin/sh\n",
+        )
+        .unwrap();
+        fs::write(dir.join("etc/shadow"), b"root:!:1::::::\n").unwrap();
+        fs::set_permissions(dir.join("etc/shadow"), fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(dir.join("bin/busybox"), b"x").unwrap();
+        fs::set_permissions(dir.join("bin/busybox"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(dir.join("home/moebius/.config/x"), b"x").unwrap();
+        fs::set_permissions(dir.join("var/tmp"), fs::Permissions::from_mode(0o755)).unwrap();
+
+        let img = scratch("modes-img").join("live.img");
+        fuse(&dir, &img, live_image_size(sfs_payload_bytes(&dir)));
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&img)
+            .unwrap();
+        let sfs =
+            rcore_fs_sfs::SimpleFileSystem::open(std::sync::Arc::new(std::sync::Mutex::new(file)))
+                .unwrap();
+        let root = sfs.root_inode();
+        let at = |p: &str| {
+            let m = root.lookup(p).unwrap().metadata().unwrap();
+            (m.mode as u32, m.uid as u32, m.gid as u32)
+        };
+        assert_eq!(at("etc/shadow"), (0o600, 0, 0));
+        assert_eq!(at("bin/busybox"), (0o755, 0, 0));
+        assert_eq!(at("home/moebius").1, 1000);
+        assert_eq!(at("home/moebius/.config/x").1, 1000);
+        assert_eq!(at("home/moebius/.config/x").2, 1000);
+        assert_eq!(at("home").1, 0, "only the home itself is the user's");
+        assert_eq!(at("var/tmp").0, 0o1777);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(img.parent().unwrap());
+    }
+
+    #[test]
+    fn only_real_users_homes_are_given_away() {
+        let owners = parse_home_owners(
+            "root:x:0:0::/root:/bin/sh\n\
+             daemon:x:2:2::/home/daemon:/bin/false\n\
+             nobody:x:65534:65534::/home/nobody:/bin/false\n\
+             evil:x:1001:1001::/home/../etc:/bin/sh\n\
+             broken line\n\
+             ana:x:1002:100::/home/ana:/bin/sh\n",
+        );
+        assert_eq!(
+            owners,
+            vec![(std::path::PathBuf::from("home/ana"), 1002, 100)]
+        );
     }
 
     /// A one-byte file is one byte of content and TWO blocks of image: one for
