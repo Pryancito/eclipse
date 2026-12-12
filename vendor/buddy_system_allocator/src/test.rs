@@ -371,3 +371,25 @@ fn a_double_free_is_caught() {
     heap.dealloc(a, l);
     heap.dealloc(a, l);
 }
+
+/// The kernel's front cache frees a block with the layout of whoever had it
+/// last, of the same class as the one it was taken with but not the same
+/// size, and a drain frees it with the class size. The heap must take that
+/// without panicking (overflow checks are on in this test build, as in a
+/// `MODE=debug` kernel) and keep `allocated`, which counts blocks, exact.
+#[test]
+fn a_block_freed_with_another_size_of_its_class_is_taken_back() {
+    let mut heap = Heap::<32>::new();
+    let space: [usize; 512] = [0; 512];
+    unsafe {
+        heap.add_to_heap(space.as_ptr() as usize, space.as_ptr().add(512) as usize);
+    }
+    let taken = Layout::from_size_align(17, 8).unwrap();
+    let freed = Layout::from_size_align(32, 32).unwrap();
+    let block = heap.alloc(taken).unwrap();
+    assert_eq!(heap.stats_alloc_actual(), 32);
+    heap.dealloc(block, freed);
+    assert_eq!(heap.stats_alloc_actual(), 0);
+    let again = heap.alloc(taken).unwrap();
+    assert_eq!(again, block, "the block is free again, whole");
+}
