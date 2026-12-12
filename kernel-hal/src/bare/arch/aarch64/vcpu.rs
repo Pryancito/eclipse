@@ -276,6 +276,11 @@ impl Vcpu {
         (self.irq, self.fiq)
     }
 
+    /// The tag [`GuestTlb::kick_vcpu`] knows this vCPU by.
+    pub fn tag(&self) -> u64 {
+        self.tag
+    }
+
     /// See `x86_64::vcpu::Vcpu::set_kick`.
     pub fn set_kick(&mut self, flag: Arc<AtomicBool>) {
         self.kick = Some(flag);
@@ -310,7 +315,7 @@ impl Vcpu {
             let was_on = crate::interrupt::intr_get();
             crate::interrupt::intr_off();
             let cpu = crate::cpu::cpu_id() as usize;
-            let flush = tlb.enter(cpu, root, self.tag);
+            let flush = tlb.enter(cpu, root, self.tag, true);
             let kicked = self.kick.as_ref().is_some_and(|k| k.load(Ordering::SeqCst));
             if kicked || crate::thread::turn_owed_here() {
                 tlb.abort(cpu);

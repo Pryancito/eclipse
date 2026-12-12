@@ -190,6 +190,8 @@ pub struct Vcpu {
     /// The host hart this vCPU ran on last.
     last_cpu: usize,
     kick: Option<Arc<AtomicBool>>,
+    /// Which vCPU this is to [`GuestTlb::enter`] (see [`Self::tag`]).
+    tag: u64,
     /// The last exit was an MMIO read: where its data goes.
     pending: Option<RvAccess>,
     hart_id: u64,
@@ -229,6 +231,7 @@ impl Vcpu {
             timedelta: 0,
             last_cpu: usize::MAX,
             kick: None,
+            tag: crate::common::stage2::vcpu_tag(),
             pending: None,
             hart_id: id as u64,
             host_scounteren: 0,
@@ -312,6 +315,11 @@ impl Vcpu {
         self.hvip & (self.vs.vsie << 1) != 0
     }
 
+    /// The tag [`GuestTlb::kick_vcpu`] knows this vCPU by.
+    pub fn tag(&self) -> u64 {
+        self.tag
+    }
+
     /// See `x86_64::vcpu::Vcpu::set_kick`.
     pub fn set_kick(&mut self, flag: Arc<AtomicBool>) {
         self.kick = Some(flag);
@@ -338,9 +346,10 @@ impl Vcpu {
             let was_on = crate::interrupt::intr_get();
             crate::interrupt::intr_off();
             let cpu = crate::cpu::cpu_id() as usize;
-            // One tag for every vCPU: a vCPU switch on this hart costs only the
-            // VS-stage flush below (`moved`), not the G-stage one.
-            let flush = tlb.enter(cpu, root, 0);
+            // No G-stage flush on a vCPU switch: it costs only the VS-stage
+            // flush below (`moved`). The tag still names who runs here, for
+            // a kick.
+            let flush = tlb.enter(cpu, root, self.tag, false);
             let kicked = self.kick.as_ref().is_some_and(|k| k.load(Ordering::SeqCst));
             if kicked || crate::thread::turn_owed_here() {
                 tlb.abort(cpu);

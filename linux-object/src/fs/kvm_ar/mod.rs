@@ -235,6 +235,7 @@ impl VmFd {
         })?;
         let kick = Arc::new(AtomicBool::new(false));
         hw.set_kick(kick.clone());
+        let tag = hw.tag();
         let run = VmObject::new_paged(VCPU_MMAP_SIZE / PAGE_SIZE);
         let v = Arc::new_cyclic(|me| VcpuFd {
             base: KObjectBase::new(),
@@ -255,6 +256,7 @@ impl VmFd {
             lines: AtomicU64::new(0),
             wake: EventBus::new(),
             kick,
+            tag,
             timer: Mutex::new(None),
             me: me.clone(),
         });
@@ -382,6 +384,8 @@ pub struct VcpuFd {
     wake: Arc<Mutex<EventBus>>,
     /// Stops the next guest entry (see `Vcpu::set_kick`).
     kick: Arc<AtomicBool>,
+    /// The hardware vCPU's tag, to kick only the CPU it runs on.
+    tag: u64,
     /// The host timer of the guest's timer.
     timer: Mutex<Option<(u64, kernel_hal::deadline::TimerId)>>,
     me: Weak<VcpuFd>,
@@ -459,11 +463,11 @@ impl VcpuFd {
     }
 
     /// Make the vCPU look at its state again: out of the guest (an IPI to
-    /// every CPU in this guest), out of its WFI or power-off sleep.
+    /// the CPU it runs on), out of its WFI or power-off sleep.
     fn kick_me(&self) {
         self.kick.store(true, Ordering::SeqCst);
         self.wake.lock().set(Event::READABLE);
-        self.vm.guest.tlb().kick_running();
+        self.vm.guest.tlb().kick_vcpu(self.tag);
     }
 
     /// Set the interrupt input bits `mask` to `on`; kicks the vCPU when

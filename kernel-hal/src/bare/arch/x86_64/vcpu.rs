@@ -344,7 +344,7 @@ pub struct Vcpu {
     /// in-kernel APIC): checked after the CPU has said it is entering the
     /// guest ([`GuestTlb::enter`]), so either the entry sees it, or the
     /// sender sees the CPU as running and kicks it out with an IPI
-    /// ([`GuestTlb::kick_running`]).
+    /// ([`GuestTlb::kick_vcpu`]).
     kick: Option<alloc::sync::Arc<core::sync::atomic::AtomicBool>>,
     /// The guest's DR0-DR3 and DR6: see [`dr_enter`].
     dr: GuestDr,
@@ -598,11 +598,8 @@ impl Vcpu {
                 // AMD-V tags the guest's translations with ASID 1 for every
                 // vCPU: another vCPU's are flushed on a switch. VT-x runs
                 // without VPIDs, so every entry and exit already drops them.
-                let tag = match self.hw {
-                    Hw::Svm(_) => self.tag,
-                    Hw::Vmx(_) => 0,
-                };
-                let flush = tlb.enter(cpu, root, tag);
+                let switch = matches!(self.hw, Hw::Svm(_));
+                let flush = tlb.enter(cpu, root, self.tag, switch);
                 // Not going in after all: someone gave this vCPU something
                 // to look at, or a woken task waits for this CPU (a
                 // reschedule IPI taken while the vCPU was in the host, in
@@ -761,6 +758,11 @@ impl Vcpu {
             }
             Hw::Vmx(v) => v.set_dr7(dr7),
         }
+    }
+
+    /// The tag [`GuestTlb::kick_vcpu`] knows this vCPU by.
+    pub fn tag(&self) -> u64 {
+        self.tag
     }
 
     pub fn set_kick(&mut self, flag: alloc::sync::Arc<core::sync::atomic::AtomicBool>) {
