@@ -18,7 +18,7 @@ global_asm!(
 global_asm!(
     r"
     .equ XLENB, 8
-    .equ FRAME_WORDS, 67
+    .equ FRAME_WORDS, 68
     # `.ifdef HAS_FP` in trap.S guards the floating-point save/restore. Only
     # defined here, for riscv64: the riscv32 block above leaves it undefined
     # and that path keeps the 34-word frame it always had.
@@ -226,6 +226,12 @@ pub struct FpRegs {
     pub f: [usize; 32],
     /// `fcsr`: rounding mode and accrued exception flags.
     pub fcsr: usize,
+    /// Never read or written. It rounds the trap frame up to 68 words
+    /// (544 bytes), a multiple of 16: the kernel-mode path carves the frame
+    /// out of the interrupted stack and calls `trap_handler` on it, and with
+    /// 67 words (536 bytes) that call ran on an `sp` only 8-byte aligned,
+    /// against the psABI's 16.
+    _pad: usize,
 }
 
 /// The contract between these structs and `trap.S`.
@@ -250,11 +256,12 @@ pub struct FpRegs {
 const _: () = {
     const W: usize = size_of::<usize>();
     /// Words in the trap frame: 32 general registers, `sstatus`, `sepc`, and
-    /// on riscv64 the 32 floating-point registers plus `fcsr`. Must match the
+    /// on riscv64 the 32 floating-point registers, `fcsr` and one word of
+    /// padding to a multiple of 16 bytes. Must match the
     /// `addi sp, sp, -FRAME_WORDS * XLENB` in `trap.S`, which gets it from the
     /// `.equ` that `global_asm!` emits next to `XLENB`.
     #[cfg(target_arch = "riscv64")]
-    const FRAME_WORDS: usize = 67;
+    const FRAME_WORDS: usize = 68;
     #[cfg(not(target_arch = "riscv64"))]
     const FRAME_WORDS: usize = 34;
 
@@ -333,6 +340,13 @@ const _: () = {
     assert!(
         size_of::<TrapFrame>() == FRAME_WORDS * W,
         "the frame is no longer the words `addi sp, sp, -FRAME_WORDS * XLENB` carves out"
+    );
+    // The kernel path calls `trap_handler` with `sp` at the frame base, so
+    // the frame must keep a 16-byte-aligned `sp` 16-byte aligned (psABI).
+    #[cfg(target_arch = "riscv64")]
+    assert!(
+        (FRAME_WORDS * W).is_multiple_of(16),
+        "the kernel-path trap frame would misalign the stack"
     );
 
     // `run_user` takes a `&mut UserContext` while the trap path builds a

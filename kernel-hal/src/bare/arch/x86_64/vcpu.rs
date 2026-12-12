@@ -256,6 +256,37 @@ const MSR_PAT: u32 = 0x277;
 const MSR_TSC: u32 = 0x10;
 const MSR_APIC_BASE: u32 = 0x1b;
 const MSR_DEBUGCTL: u32 = 0x1d9;
+const MSR_TSC_AUX: u32 = 0xc000_0103;
+const MSR_ARCH_CAPABILITIES: u32 = 0x10a;
+
+/// What a guest reads from `IA32_ARCH_CAPABILITIES` until user space sets
+/// it: the host's, masked as KVM does. 0 on a host without the MSR, whose
+/// CPUID.7.0:EDX[29] is not offered either (`mask_supported` keeps only
+/// host bits). With 0 a Linux guest on a CPU that has it (Cascade Lake...)
+/// believes it lacks enhanced IBRS and picks legacy IBRS: a SPEC_CTRL write,
+/// so a VM exit, on every kernel entry and exit.
+fn guest_arch_capabilities() -> u64 {
+    static CAPS: spin::Once<u64> = spin::Once::new();
+    *CAPS.call_once(|| {
+        let edx = core::arch::x86_64::__cpuid_count(7, 0).edx;
+        if core::arch::x86_64::__cpuid(0).eax >= 7 && edx & (1 << 29) != 0 {
+            rdmsr(MSR_ARCH_CAPABILITIES) & crate::common::hwvirt::GUEST_ARCH_CAPABILITIES
+        } else {
+            0
+        }
+    })
+}
+
+/// The host's `IA32_TSC_AUX` on this CPU (what `cpu::init_tsc_aux` wrote
+/// there for `getcpu`), or `None` on a CPU without RDTSCP. Neither VT-x
+/// (RDTSCP/RDPID enabled) nor AMD-V (RDTSCP not intercepted) switches the
+/// MSR, so the guest's value is loaded around each trip by hand.
+fn host_tsc_aux() -> Option<u64> {
+    static RDTSCP: spin::Once<bool> = spin::Once::new();
+    RDTSCP
+        .call_once(super::cpu::rdtscp_supported)
+        .then(|| crate::getcpu::tsc_aux_word(crate::cpu::cpu_id() as u32, 0).unwrap_or(0) as u64)
+}
 
 /// MSRs a guest may keep a value in without the kernel knowing what they
 /// do: MTRRs, MISC_ENABLE, TSC_AUX, and the few a Linux guest writes at boot.
@@ -486,7 +517,10 @@ impl Vcpu {
             MSR_TSC => Some(unsafe { core::arch::x86_64::_rdtsc() }),
             _ => self.msrs.get(&msr).copied(),
         })
-        .or_else(|| storable_msr(msr).then_some(0))
+        .or_else(|| match msr {
+            MSR_ARCH_CAPABILITIES => Some(guest_arch_capabilities()),
+            _ => storable_msr(msr).then_some(0),
+        })
     }
 
     /// Set an MSR as the guest's `wrmsr` would: `false` when the guest may
@@ -588,6 +622,18 @@ impl Vcpu {
                 }
                 let fpu = phys_to_virt(self.fpu.paddr()) as *mut u8;
                 let host_xcr0 = unsafe { fpu_enter(fpu, self.xcr0) };
+                // The guest's TSC_AUX for its RDTSCP/RDPID; interrupts are
+                // off, so no host code sees it before it is put back.
+                let tsc_aux = host_tsc_aux().and_then(|host| {
+                    // Bits 63:32 are reserved: a WRMSR with them #GPs.
+                    let guest = self.msrs.get(&MSR_TSC_AUX).copied().unwrap_or(0) as u32 as u64;
+                    (guest != host).then(|| {
+                        unsafe {
+                            x86_64::registers::model_specific::Msr::new(MSR_TSC_AUX).write(guest)
+                        };
+                        host
+                    })
+                });
                 // VT-x keeps the guest's DR6 nowhere: it lives in the CPU.
                 let own_dr6 = matches!(self.hw, Hw::Vmx(_));
                 unsafe { dr_enter(&self.dr, own_dr6) };
@@ -596,6 +642,9 @@ impl Vcpu {
                     Hw::Vmx(v) => v.enter(&mut self.gprs, flush),
                 };
                 unsafe { dr_exit(&mut self.dr, own_dr6) };
+                if let Some(host) = tsc_aux {
+                    unsafe { x86_64::registers::model_specific::Msr::new(MSR_TSC_AUX).write(host) };
+                }
                 unsafe { fpu_exit(fpu, host_xcr0) };
                 tlb.exit(cpu);
                 r

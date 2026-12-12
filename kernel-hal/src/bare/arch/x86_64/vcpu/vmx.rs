@@ -48,6 +48,11 @@ const EXIT_INSTR_INFO: u64 = 0x440e;
 const PROC_IRQ_WINDOW: u32 = 1 << 2;
 const PROC_CR3_LOAD: u32 = 1 << 15;
 const PROC_CR3_STORE: u32 = 1 << 16;
+/// MOV to/from CR8 exit. Without them (and with no TPR shadow) the guest's
+/// CR8 is the host's own APIC TPR: a guest raising it masked the host's
+/// timer and IPIs on that CPU.
+const PROC_CR8_LOAD: u32 = 1 << 19;
+const PROC_CR8_STORE: u32 = 1 << 20;
 const PROC_MWAIT: u32 = 1 << 10;
 const PROC_MONITOR: u32 = 1 << 29;
 const PROC_UNCOND_IO: u32 = 1 << 24;
@@ -155,7 +160,13 @@ impl Controls {
             cap(IA32_VMX_PINBASED_CTLS, IA32_VMX_TRUE_PINBASED_CTLS),
         );
         let proc1 = hwvirt::vmx_adjust(
-            vmcs::PROC_HLT | PROC_UNCOND_IO | PROC_MWAIT | PROC_MONITOR | vmcs::PROC_SECONDARY,
+            vmcs::PROC_HLT
+                | PROC_UNCOND_IO
+                | PROC_MWAIT
+                | PROC_MONITOR
+                | PROC_CR8_LOAD
+                | PROC_CR8_STORE
+                | vmcs::PROC_SECONDARY,
             cap(IA32_VMX_PROCBASED_CTLS, IA32_VMX_TRUE_PROCBASED_CTLS),
         );
         let proc2 = hwvirt::vmx_adjust(
@@ -181,7 +192,9 @@ impl Controls {
         ) & !ENTRY_IA32E;
         // A real-mode reset vector and a guest-owned EFER need these.
         let needed2 = vmcs::PROC2_EPT | vmcs::PROC2_UNRESTRICTED;
+        let cr8_exits = PROC_CR8_LOAD | PROC_CR8_STORE;
         if proc1 & vmcs::PROC_SECONDARY == 0
+            || proc1 & cr8_exits != cr8_exits
             || proc2 & needed2 != needed2
             || exit & vmcs::EXIT_LOAD_EFER == 0
             || exit & vmcs::EXIT_SAVE_EFER == 0
@@ -887,7 +900,8 @@ impl Vmx {
     }
 
     /// MOV to/from a control register, CLTS, LMSW: only the forced bits of
-    /// CR0/CR4 (and CR3 on CPUs that cannot stop CR3 exits) come here.
+    /// CR0/CR4, every CR8 access (the guest's TPR lives in `st.cr8`), and
+    /// CR3 on CPUs that cannot stop CR3 exits come here.
     fn cr_access(&mut self, gprs: &mut Gprs, qual: u64, reason: u64) -> Raw {
         let cr = qual & 0xf;
         let kind = (qual >> 4) & 3;

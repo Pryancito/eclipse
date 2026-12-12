@@ -1,4 +1,4 @@
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::time::Duration;
 use spin::Once;
 use x86_64::instructions::port::Port;
@@ -336,6 +336,7 @@ pub fn calibrate_lapic_timer() {
     let t1 = unsafe { core::arch::x86_64::_rdtsc() };
     // A zero initial count stops the one-shot countdown.
     lapic.set_timer_initial(0);
+    note_tick_count(0);
     let counts = u64::from(c0.wrapping_sub(c1));
     let cycles = t1.wrapping_sub(t0).max(1);
     let hz = (counts as u128 * tsc_hz as u128 / cycles as u128) as u64;
@@ -388,6 +389,30 @@ pub fn ns_to_tick_count(ns: u64) -> u32 {
 pub fn set_tick_count(count: u32) {
     if Apic::local_apic_ready() {
         Apic::local_apic().set_timer_initial(count);
+        note_tick_count(count);
+    }
+}
+
+/// The initial count each CPU last wrote while its timer was in periodic
+/// mode, `0` when unknown. Read only by [`set_tick_count_after_fire`].
+static LAST_TICK_COUNT: [AtomicU32; crate::config::MAX_CORE_NUM] =
+    [const { AtomicU32::new(0) }; crate::config::MAX_CORE_NUM];
+
+fn note_tick_count(count: u32) {
+    if let Some(last) = LAST_TICK_COUNT.get(crate::cpu::cpu_id() as usize) {
+        last.store(count, Ordering::Relaxed);
+    }
+}
+
+/// [`set_tick_count`] from the tick itself, right after this CPU's timer
+/// fired: skipped when the count is the one the periodic timer has just
+/// reloaded (see `crate::deadline::tick_count_write_needed`).
+pub fn set_tick_count_after_fire(count: u32) {
+    let last = LAST_TICK_COUNT
+        .get(crate::cpu::cpu_id() as usize)
+        .map_or(0, |last| last.load(Ordering::Relaxed));
+    if crate::deadline::tick_count_write_needed(last, count) {
+        set_tick_count(count);
     }
 }
 
@@ -409,6 +434,7 @@ pub fn program_periodic_tick() {
         lapic.set_timer_mode(TimerMode::Periodic);
         lapic.set_timer_divide(TimerDivide::Div1);
         lapic.set_timer_initial(fast_tick_count());
+        note_tick_count(fast_tick_count());
     }
 }
 

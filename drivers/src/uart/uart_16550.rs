@@ -78,7 +78,11 @@ where
     }
 
     fn try_recv(&mut self) -> DeviceResult<Option<u8>> {
-        if self.line_sts().contains(LineStsFlags::INPUT_FULL) {
+        let lsr: u8 = (self.line_sts.read() & 0xFF.into()).try_into().unwrap_or(0);
+        // An absent port floats the bus and every register reads 0xFF, data
+        // ready included: taking that as input fed the console a burst of
+        // 0xFF bytes on every poll. Linux's 8250 treats LSR 0xFF the same way.
+        if lsr != 0xFF && LineStsFlags::from_bits_truncate(lsr).contains(LineStsFlags::INPUT_FULL) {
             Ok(Some(
                 (self.data.read() & 0xFF.into()).try_into().unwrap_or(0),
             ))
@@ -770,6 +774,19 @@ mod tests {
     const READY: u8 = 1 << 5;
     /// ...and with a byte waiting to be read.
     const HAS_INPUT: u8 = 1;
+
+    /// A port that is not there reads 0xFF in every register, which has the
+    /// data-ready bit set; it must not be taken for input.
+    #[test]
+    fn an_absent_port_has_no_input() {
+        let wire = Wire::new(0xFF);
+        wire.pending.set(Some(0xFF));
+        assert_eq!(uart(wire).try_recv().unwrap(), None);
+        let wire = Wire::new(READY | HAS_INPUT);
+        wire.pending.set(Some(b'x'));
+        assert_eq!(uart(wire).try_recv().unwrap(), Some(b'x'));
+        assert_eq!(uart(Wire::new(READY)).try_recv().unwrap(), None);
+    }
 
     // --- the re-entrant console escape ------------------------------------
 

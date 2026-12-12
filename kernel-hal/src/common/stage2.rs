@@ -551,7 +551,11 @@ impl GenericPageTable for GuestPageTable {
         paddr: Option<PhysAddr>,
         flags: Option<MMUFlags>,
     ) -> PagingResult<PageSize> {
-        each!(&mut self.table, t => t.update(vaddr, paddr, flags))
+        let size = each!(&mut self.table, t => t.update(vaddr, paddr, flags))?;
+        if let Some(paddr) = paddr {
+            self.synced(paddr, size as usize);
+        }
+        Ok(size)
     }
     fn query(&self, vaddr: VirtAddr) -> PagingResult<(PhysAddr, MMUFlags, PageSize)> {
         each!(&self.table, t => t.query(vaddr))
@@ -565,7 +569,11 @@ impl GenericPageTable for GuestPageTable {
         paddr: Option<PhysAddr>,
         flags: Option<MMUFlags>,
     ) -> PagingResult<PageSize> {
-        each!(&mut self.table, t => t.update_no_shootdown(vaddr, paddr, flags))
+        let size = each!(&mut self.table, t => t.update_no_shootdown(vaddr, paddr, flags))?;
+        if let Some(paddr) = paddr {
+            self.synced(paddr, size as usize);
+        }
+        Ok(size)
     }
     fn unmapped_span(&self, vaddr: VirtAddr) -> usize {
         each!(&self.table, t => t.unmapped_span(vaddr))
