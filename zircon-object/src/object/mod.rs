@@ -259,7 +259,15 @@ pub struct KObjectBase {
 struct HandleCensus {
     count: usize,
     on_lost: Vec<OneshotSender<()>>,
+    /// The length of `on_lost` at which [`KObjectBase::on_handle_lost`] next
+    /// sweeps out the senders whose receiver is gone: twice what the last
+    /// sweep kept, so a sweep costs O(1) a token. 0 is
+    /// [`FIRST_ON_LOST_SWEEP`].
+    sweep_at: usize,
 }
+
+/// The length of an `on_lost` list at which its first sweep happens.
+const FIRST_ON_LOST_SWEEP: usize = 32;
 
 /// Allocator for the ids userspace sees as Linux pids/tids.
 ///
@@ -737,6 +745,14 @@ impl KObjectBase {
             drop(census);
             let _ = sender.send(());
         } else {
+            // Every `zx_channel_call` asks for a token and most calls end
+            // long before the handle does, dropping the receiver: without
+            // this sweep a long-lived channel kept one dead sender per call
+            // it ever made, for as long as it had a handle.
+            if census.on_lost.len() >= census.sweep_at.max(FIRST_ON_LOST_SWEEP) {
+                census.on_lost.retain(|sender| !sender.is_canceled());
+                census.sweep_at = (2 * census.on_lost.len()).max(FIRST_ON_LOST_SWEEP);
+            }
             census.on_lost.push(sender);
         }
         receiver
@@ -746,6 +762,12 @@ impl KObjectBase {
     /// diagnostics.
     pub fn handle_count(&self) -> usize {
         self.handles.lock().count
+    }
+
+    /// How many `on_handle_lost` senders the census holds. For tests.
+    #[cfg(test)]
+    pub(crate) fn on_lost_len(&self) -> usize {
+        self.handles.lock().on_lost.len()
     }
 
     /// Change signal status: first `clear` then `set` indicated bits.

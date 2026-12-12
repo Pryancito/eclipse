@@ -576,4 +576,25 @@ mod tests {
         drop(keep);
         assert_eq!(token.try_recv(), Ok(Some(())));
     }
+
+    /// Every `zx_channel_call` asks for a token and most drop it long before
+    /// the handle goes: those dead senders are swept, so a long-lived channel
+    /// does not keep one per call it ever made. Live tokens survive the sweep.
+    #[test]
+    fn dropped_handle_lost_tokens_do_not_pile_up() {
+        let object = DummyObject::new();
+        let handle = Handle::new(object.clone() as Arc<dyn KernelObject>, Rights::READ);
+        let mut live = object.base.on_handle_lost();
+        for _ in 0..10_000 {
+            drop(object.base.on_handle_lost());
+        }
+        assert!(
+            object.base.on_lost_len() <= 64,
+            "{} senders kept for 10000 finished calls",
+            object.base.on_lost_len()
+        );
+        assert_eq!(live.try_recv(), Ok(None));
+        drop(handle);
+        assert_eq!(live.try_recv(), Ok(Some(())), "the live token still fires");
+    }
 }
