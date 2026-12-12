@@ -611,6 +611,10 @@ pub unsafe fn world_switch(ctx: *mut Ctx, ctx_pa: PhysAddr, fp: *mut FpState) {
         "ldp q26, q27, [x20, #416]",
         "ldp q28, q29, [x20, #448]",
         "ldp q30, q31, [x20, #480]",
+        // The host's FPCR/FPSR (rounding mode, trap enables) across the
+        // trip: x21/x22 are among the registers the switch keeps.
+        "mrs x21, fpsr",
+        "mrs x22, fpcr",
         "ldr x2, [x20, #512]",
         "ldr x3, [x20, #520]",
         "msr fpsr, x2",
@@ -636,7 +640,11 @@ pub unsafe fn world_switch(ctx: *mut Ctx, ctx_pa: PhysAddr, fp: *mut FpState) {
         "mrs x3, fpcr",
         "str x2, [x20, #512]",
         "str x3, [x20, #520]",
+        "msr fpsr, x21",
+        "msr fpcr, x22",
         in("x20") fp,
+        out("x21") _,
+        out("x22") _,
         inout("x0") HVC_RUN_GUEST => _,
         inout("x1") ctx_pa as u64 => _,
         out("v8") _, out("v9") _, out("v10") _, out("v11") _,
