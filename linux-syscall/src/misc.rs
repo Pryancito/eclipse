@@ -1163,6 +1163,13 @@ impl Syscall<'_> {
             warn!("reboot: invalid magic!");
             return Err(LxError::EINVAL);
         }
+        // Whatever stops the machine first writes what is only in memory:
+        // the stores through `MAP_SHARED` mappings above all, which no
+        // filesystem knows of. `sync()` before `reboot(2)` is userspace's
+        // job on Linux, but a store this skipped is lost for good.
+        if matches!(cmd, 0x4321fedc | 0xcdef0123 | 0x01234567 | 0xa1b2c3d4) {
+            let _ = self.sync_all_filesystems();
+        }
         match cmd {
             0x4321fedc => {
                 // LINUX_REBOOT_CMD_POWER_OFF

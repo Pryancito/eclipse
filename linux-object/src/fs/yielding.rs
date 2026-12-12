@@ -41,7 +41,7 @@ const SPINS: usize = 128;
 
 /// `try_` until it gives the lock, spinning [`SPINS`] times and then
 /// giving the CPU away between tries.
-fn take<G>(mut try_: impl FnMut() -> Option<G>) -> G {
+pub(crate) fn take<G>(mut try_: impl FnMut() -> Option<G>) -> G {
     // A caller that holds a VMO's family lock must not park with it: the
     // next task of this CPU to want that lock spins on it with interrupts
     // off, for ever. No page is read from its file under that lock any more

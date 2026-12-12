@@ -258,8 +258,8 @@ pub(crate) use file::exec_cache_vmo;
 #[cfg(test)]
 pub(crate) use file::store_through_mapping;
 pub use file::{
-    cache_truncate, fs_grow_error, sync_shared_file_vmo, File, OpenFlags, PollEvents, SeekFrom,
-    WriteTurn,
+    cache_truncate, fs_grow_error, resize_cached, sync_page_cache, sync_shared_file_vmo, File,
+    OpenFlags, PollEvents, SeekFrom, WriteTurn,
 };
 pub use handle_fd::HandleFd;
 pub use inotify::{inotify_mask_contradiction, inotify_watch_lookup, Inotify, WatchLookup};
