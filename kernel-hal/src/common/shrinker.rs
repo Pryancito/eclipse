@@ -21,7 +21,9 @@
 //!    allocating, waiting or writing to disk. The caches that cannot promise
 //!    that -- the page cache, whose eviction writes dirty pages back through
 //!    the filesystem -- register in the DEFERRED registry instead, which only
-//!    the reclaim worker walks ([`run_deferred`]). There is no per-node
+//!    the reclaim worker walks ([`reclaim_all`], which asks the direct
+//!    caches too: a cache that is safe on the failure path is no less
+//!    reclaimable on the worker's). There is no per-node
 //!    `kswapd` and no watermark policy in here: the worker lives where the
 //!    free-memory figures live, and this module only holds the standing
 //!    demand it serves ([`request`]).
@@ -282,8 +284,8 @@ pub fn stats() -> (u64, u64, u64) {
 /// `inode.write_at` -- a filesystem write, a `vec![0u8; PAGE_SIZE]`, and the
 /// page faults reading the VMO triggers -- which is exactly what an allocation
 /// that has already failed cannot do. Registering such a cache in [`REGISTRY`]
-/// would trade an OOM for a hang, so it goes here and only [`run_deferred`],
-/// on the reclaim worker, ever calls it.
+/// would trade an OOM for a hang, so it goes here and only the reclaim worker
+/// ([`reclaim_all`]) ever calls it.
 ///
 /// Its own re-entrancy flags are what make that safe in the other direction
 /// too: a deferred scan whose own work fails an allocation lands in [`shrink`],
@@ -292,7 +294,7 @@ static DEFERRED: Registry = Registry::new();
 
 /// Bytes the deferred caches have been asked for and have not yet been asked
 /// to give. Written by [`request`] and by the shortfall of a direct reclaim,
-/// read and cleared by [`run_deferred`].
+/// read and cleared by the worker's passes.
 static DEMAND: AtomicUsize = AtomicUsize::new(0);
 
 /// Register a cache whose reclaim may allocate, wait or write to disk.
@@ -363,7 +365,8 @@ pub fn pending() -> usize {
     DEMAND.load(Ordering::Relaxed)
 }
 
-/// Serve the standing demand: the reclaim worker's one call.
+/// Serve the standing demand from the deferred caches only. The worker
+/// itself calls [`reclaim_all`], which asks the direct caches as well.
 ///
 /// Takes the demand before scanning, so a request that arrives while this runs
 /// is served by the next pass instead of being lost. Answers what was freed.
@@ -378,6 +381,46 @@ pub fn run_deferred() -> usize {
         DEFERRED_COUNTED_AT.store(0, Ordering::Relaxed);
     }
     freed
+}
+
+/// The reclaim worker's pass: serve `want`, or the standing demand when that
+/// is larger, from EVERY cache -- the direct ones first, the deferred ones for
+/// what they left short. Answers what was freed.
+///
+/// [`run_deferred`] alone never reached a cache registered only for direct
+/// reclaim, and EclipseFS's kept blocks are one: half the machine's memory
+/// that only a failed allocation could ever ask for. The worker then found
+/// "nothing to reclaim" with gigabytes of clean blocks held and killed a
+/// process for it. The direct caches go first because giving their memory
+/// back costs nothing (a dropped buffer, a dropped `Arc`), while evicting a
+/// page-cache entry may write it back; only what they could not give is
+/// asked of the page cache.
+pub fn reclaim_all(want: usize) -> usize {
+    let want = DEMAND.swap(0, Ordering::Relaxed).max(want);
+    let slot = percpu_slot(crate::cpu::cpu_id() as usize);
+    let (direct, deferred) = serve(&REGISTRY, &DEFERRED, slot, want);
+    if deferred > 0 {
+        // What was counted has partly gone: the next reader counts again.
+        DEFERRED_COUNTED_AT.store(0, Ordering::Relaxed);
+    }
+    direct.saturating_add(deferred)
+}
+
+/// [`reclaim_all`]'s walk over two given registries, for the tests: `want`
+/// from `direct`, then what it left short from `deferred`. Answers what each
+/// gave.
+fn serve(direct: &Registry, deferred: &Registry, slot: usize, want: usize) -> (usize, usize) {
+    if want == 0 {
+        return (0, 0);
+    }
+    let from_direct = direct.shrink_on(slot, want);
+    let rest = want.saturating_sub(from_direct);
+    let from_deferred = if rest > 0 {
+        deferred.shrink_on(slot, rest)
+    } else {
+        0
+    };
+    (from_direct, from_deferred)
 }
 
 /// Deferred reclaim passes, bytes freed, and passes refused as re-entrant.

@@ -534,3 +534,64 @@ fn a_reported_count_is_reused_until_a_pass_gives_something_back() {
         );
     });
 }
+
+fake_cache!(worker_direct, "worker-direct");
+fake_cache!(worker_deferred, "worker-deferred");
+fake_cache!(lone_direct, "lone-direct");
+fake_cache!(lone_deferred, "lone-deferred");
+
+/// The worker's pass reaches a cache registered only for direct reclaim.
+/// It did not: the pass walked the deferred registry alone, so EclipseFS's
+/// kept blocks (a direct shrinker) were never asked by the worker, which
+/// then declared the machine out of memory with them still held.
+#[test]
+fn the_workers_pass_asks_the_direct_caches_too() {
+    lone_direct::reset(8 << 20);
+    lone_deferred::reset(0);
+    let (direct, deferred) = (Registry::new(), Registry::new());
+    assert!(direct.register(&lone_direct::SHRINKER));
+    assert!(deferred.register(&lone_deferred::SHRINKER));
+    assert_eq!(
+        serve(&direct, &deferred, SLOT, 2 << 20),
+        (2 << 20, 0),
+        "the pass did not take the shortfall from the direct cache"
+    );
+}
+
+/// ... first, and the deferred caches (whose eviction may write to disk) only
+/// for what the direct ones left short.
+#[test]
+fn the_workers_pass_asks_the_deferred_caches_only_for_what_is_left() {
+    worker_direct::reset(1 << 20);
+    worker_deferred::reset(8 << 20);
+    let (direct, deferred) = (Registry::new(), Registry::new());
+    assert!(direct.register(&worker_direct::SHRINKER));
+    assert!(deferred.register(&worker_deferred::SHRINKER));
+    assert_eq!(serve(&direct, &deferred, SLOT, 3 << 20), (1 << 20, 2 << 20));
+    assert_eq!(
+        worker_deferred::ASKED.load(Ordering::Relaxed),
+        2 << 20,
+        "the deferred cache was asked for more than the direct one left short"
+    );
+    // A target the direct caches cover asks no deferred cache at all.
+    worker_direct::reset(8 << 20);
+    worker_deferred::reset(8 << 20);
+    assert_eq!(serve(&direct, &deferred, SLOT, 1 << 20), (1 << 20, 0));
+    assert_eq!(worker_deferred::CALLS.load(Ordering::Relaxed), 0);
+    // And nothing asked is nobody walked.
+    assert_eq!(serve(&direct, &deferred, SLOT, 0), (0, 0));
+    assert_eq!(worker_direct::CALLS.load(Ordering::Relaxed), 1);
+}
+
+/// The kernel's own pass takes the standing demand when it is larger than
+/// the target it was handed, and serves it from both registries.
+#[test]
+fn reclaim_all_serves_the_standing_demand_from_both_registries() {
+    with_fakes(1 << 20, 8 << 20, || {
+        request(4 << 20);
+        assert_eq!(reclaim_all(2 << 20), 4 << 20, "the demand was not served");
+        assert_eq!(direct_one::ASKED.load(Ordering::Relaxed), 4 << 20);
+        assert_eq!(deferred_one::ASKED.load(Ordering::Relaxed), 3 << 20);
+        assert_eq!(pending(), 0, "the demand outlived the pass that served it");
+    });
+}

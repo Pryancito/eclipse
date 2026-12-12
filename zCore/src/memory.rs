@@ -166,10 +166,13 @@ unsafe impl GlobalAlloc for LockedHeap {
                     }
                     other => other,
                 };
-                // Still out: ask the caches for memory (the page cache, the
-                // ELF cache) and try once more, as `memory_x86_64` does before
-                // its OOM path. Then ask reclaimd for a kill: this allocation
-                // may still fail, but the next one finds memory.
+                // Still out: ask the direct-reclaim caches for memory (the
+                // ELF cache, EclipseFS's kept blocks) and try once more, as
+                // `memory_x86_64` does before its OOM path. Not the page
+                // cache: its eviction may write back and allocates, so only
+                // reclaimd asks it, for what `shrink` left short. Then ask
+                // reclaimd for a kill: this allocation may still fail, but the
+                // next one finds memory.
                 #[cfg(not(feature = "libos"))]
                 let first = match first {
                     Err(_) if kernel_hal::shrinker::shrink(padded.size().max(4 << 20)) > 0 => {
