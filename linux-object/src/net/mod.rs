@@ -1592,7 +1592,7 @@ fn net_ioctl_held(
 // ============= Util =============
 
 /// What a `recv`/`recvfrom`/`recvmsg` asks of the read besides its bytes:
-/// the `MSG_PEEK` and `MSG_TRUNC` bits of its `flags`.
+/// the `MSG_PEEK`, `MSG_TRUNC` and `MSG_DONTWAIT` bits of its `flags`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RecvFlags {
     /// `MSG_PEEK`: what is read stays queued -- bytes, record boundaries and
@@ -1604,6 +1604,18 @@ pub struct RecvFlags {
     /// size`), which is how `recv(fd, NULL, 0, MSG_PEEK | MSG_TRUNC)` sizes
     /// the next datagram.
     pub trunc: bool,
+    /// `MSG_DONTWAIT`: this one call does not block, whatever the open
+    /// file's `O_NONBLOCK` says. It used to be done by setting `O_NONBLOCK`
+    /// on the shared open file for the length of the call, which another
+    /// thread's blocking read on the same file, or its `fcntl`, saw or
+    /// undid.
+    pub dontwait: bool,
+    /// The caller has nowhere to put the sender's address (`read(2)`, a
+    /// `recvfrom` with no `src_addr`, a `recvmsg` with no `msg_name`): a
+    /// socket that names the sender may answer an empty name and save
+    /// building it. On a unix stream that was a `String` clone, under the
+    /// socket's IRQ-off lock, for every read.
+    pub nameless: bool,
 }
 
 impl RecvFlags {
@@ -1611,20 +1623,27 @@ impl RecvFlags {
     pub const NONE: Self = Self {
         peek: false,
         trunc: false,
+        dontwait: false,
+        nameless: false,
     };
     /// `MSG_PEEK` alone.
     pub const PEEK: Self = Self {
         peek: true,
         trunc: false,
+        dontwait: false,
+        nameless: false,
     };
 
     /// The bits of a `recv*` `flags` argument that the read itself honours.
     pub fn from_msg_flags(flags: usize) -> Self {
         const MSG_PEEK: usize = 0x2;
         const MSG_TRUNC: usize = 0x20;
+        const MSG_DONTWAIT: usize = 0x40;
         Self {
             peek: flags & MSG_PEEK != 0,
             trunc: flags & MSG_TRUNC != 0,
+            dontwait: flags & MSG_DONTWAIT != 0,
+            nameless: false,
         }
     }
 }
@@ -1753,6 +1772,13 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
     fn peer_pid(&self) -> Option<i32> {
         None
     }
+    /// `SO_PEERCRED`'s `struct ucred` as this socket took it when it was
+    /// wired to its peer (`sk_peer_cred`), if it took one. Only AF_UNIX does.
+    /// A snapshot and not the peer's credentials now: a process that
+    /// connects and then `exec`s a setuid binary is still who it was.
+    fn peer_cred(&self) -> Option<[u8; 12]> {
+        None
+    }
     /// Whether every message read from this socket should come with the
     /// sender's credentials attached as an `SCM_CREDENTIALS` control message
     /// (`SO_PASSCRED`).
@@ -1831,11 +1857,23 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
     /// `flags.trunc` (`MSG_TRUNC`) is a request a socket may ignore: only a
     /// message socket that keeps its records whole answers with a record's
     /// full length.
+    ///
+    /// `flags.dontwait` (`MSG_DONTWAIT`): a socket whose read cannot be told
+    /// not to block is asked first whether a read would block, and a "yes"
+    /// is `EAGAIN`. A second reader taking the data between the two looks
+    /// makes this call wait for more, as a racing `poll` + `read` would.
     async fn recv_msg(
         &self,
         data: &mut [u8],
         flags: RecvFlags,
     ) -> (SysResult, Endpoint, alloc::vec::Vec<Arc<dyn FileLike>>) {
+        if flags.dontwait {
+            let (readable, _, error) = self.poll(PollEvents::IN);
+            if !readable && !error {
+                let nobody = Endpoint::Unix(alloc::string::String::new());
+                return (Err(LxError::EAGAIN), nobody, alloc::vec::Vec::new());
+            }
+        }
         let (read, from) = if flags.peek {
             self.peek(data).await
         } else {

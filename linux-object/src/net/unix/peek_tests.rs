@@ -37,6 +37,8 @@ async fn recv(
 const PEEK_TRUNC: RecvFlags = RecvFlags {
     peek: true,
     trunc: true,
+    dontwait: false,
+    nameless: false,
 };
 
 #[async_std::test]
@@ -100,6 +102,8 @@ async fn a_truncating_read_takes_the_whole_datagram() {
     let trunc = RecvFlags {
         peek: false,
         trunc: true,
+        dontwait: false,
+        nameless: false,
     };
     let (n, got, _) = recv(&b, 2, trunc).await;
     assert_eq!((n, &got[..]), (6, &b"ab"[..]));
@@ -114,6 +118,8 @@ async fn trunc_on_a_stream_is_ignored() {
     let trunc = RecvFlags {
         peek: false,
         trunc: true,
+        dontwait: false,
+        nameless: false,
     };
     let (n, got, _) = recv(&b, 2, trunc).await;
     assert_eq!((n, &got[..]), (2, &b"ab"[..]));
@@ -170,4 +176,24 @@ fn a_peek_neither_wakes_a_writer_nor_hands_back_the_charge() {
     assert_eq!(n.unwrap(), 16);
     assert_eq!(b.inner.lock().send_space(), 0, "the queue is still full");
     assert_eq!(b.inner.lock().total_read, 0);
+}
+
+/// `MSG_DONTWAIT` on a blocking socket answers `EAGAIN` for this call only.
+/// It used to set `O_NONBLOCK` on the shared open file for the call, which
+/// another thread's blocking read of the same file saw, and its `fcntl`
+/// raced.
+#[test]
+fn dontwait_does_not_block_and_leaves_the_file_blocking() {
+    let (a, b) = pair(SocketType::SOCK_STREAM);
+    let dontwait = RecvFlags {
+        dontwait: true,
+        ..RecvFlags::NONE
+    };
+    let mut buf = [0u8; 8];
+    let (n, _, _) = async_std::task::block_on(Socket::recv_msg(&*b, &mut buf, dontwait));
+    assert_eq!(n, Err(LxError::EAGAIN));
+    assert!(!FileLike::flags(&*b).contains(OpenFlags::NON_BLOCK));
+    Socket::write(&*a, b"hi", None).unwrap();
+    let (n, _, _) = async_std::task::block_on(Socket::recv_msg(&*b, &mut buf, dontwait));
+    assert_eq!(n, Ok(2));
 }

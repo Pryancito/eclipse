@@ -14,6 +14,17 @@ use super::*;
 use crate::fs::{Epoll, EpollEvent};
 use crate::net::unix::gc;
 
+/// The collector is one for the whole kernel, and so for every test thread:
+/// a collection run by one test purges another's garbage while that test
+/// still looks at it (`a_scan_that_overlaps_a_change_is_thrown_away` saw its
+/// socket purged under its own `EdgeChange`), or drops it on another thread
+/// while this one already checks what its `Drop` does. These tests take
+/// turns.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn pair() -> (Arc<UnixSocketState>, Arc<UnixSocketState>) {
     let a = UnixSocketState::new();
     let b = UnixSocketState::new();
@@ -47,6 +58,7 @@ fn gone<T: ?Sized>(w: &Weak<T>) -> impl Fn() -> bool + '_ {
 
 #[test]
 fn a_socket_sent_into_its_own_queue_and_closed_is_collected() {
+    let _serial = serial();
     let (a, b) = pair();
     pass(&a, b.clone());
     let wb = Arc::downgrade(&b);
@@ -58,6 +70,7 @@ fn a_socket_sent_into_its_own_queue_and_closed_is_collected() {
 
 #[test]
 fn two_sockets_holding_each_other_are_collected() {
+    let _serial = serial();
     let (a, b) = pair();
     let (c, d) = pair();
     // a sits in d's queue, c in b's: each end of one pair is held by the
@@ -80,6 +93,7 @@ fn two_sockets_holding_each_other_are_collected() {
 
 #[test]
 fn an_epoll_watching_the_socket_it_rides_in_is_collected() {
+    let _serial = serial();
     let (a, b) = pair();
     let ep = Epoll::new(OpenFlags::empty());
     let watched: Arc<dyn FileLike> = b.clone();
@@ -102,6 +116,7 @@ fn an_epoll_watching_the_socket_it_rides_in_is_collected() {
 
 #[test]
 fn a_listener_in_its_unaccepted_connection_s_queue_is_collected() {
+    let _serial = serial();
     let listener = UnixSocketState::new();
     listener.inner.lock().is_listening = true;
     let client = UnixSocketState::new();
@@ -120,6 +135,7 @@ fn a_listener_in_its_unaccepted_connection_s_queue_is_collected() {
 
 #[test]
 fn a_socket_something_else_holds_is_left_alone() {
+    let _serial = serial();
     let (a, b) = pair();
     pass(&a, b.clone());
     gc::collect();
@@ -137,6 +153,7 @@ fn a_socket_something_else_holds_is_left_alone() {
 
 #[test]
 fn a_cycle_a_live_socket_can_still_reach_stays_until_it_cannot() {
+    let _serial = serial();
     let (a, b) = pair();
     let (c, d) = pair();
     // d holds itself, and live b holds d too.
@@ -159,6 +176,7 @@ fn a_cycle_a_live_socket_can_still_reach_stays_until_it_cannot() {
 
 #[test]
 fn a_peeked_copy_keeps_the_socket_alive() {
+    let _serial = serial();
     let (a, b) = pair();
     pass(&a, b.clone());
     let mut buf = [0u8; 1];
@@ -189,6 +207,7 @@ fn a_peeked_copy_keeps_the_socket_alive() {
 
 #[test]
 fn a_scan_that_overlaps_a_change_is_thrown_away() {
+    let _serial = serial();
     let (a, b) = pair();
     pass(&a, b.clone());
     let wb = Arc::downgrade(&b);
@@ -203,6 +222,7 @@ fn a_scan_that_overlaps_a_change_is_thrown_away() {
 
 #[test]
 fn only_batches_with_sockets_or_epolls_are_counted_in_flight() {
+    let _serial = serial();
     let (a, b) = pair();
     let plain: Arc<dyn FileLike> = crate::fs::EventFd::new(0, OpenFlags::empty());
     assert!(!gc::is_node(&plain));
@@ -222,6 +242,7 @@ fn only_batches_with_sockets_or_epolls_are_counted_in_flight() {
 /// its own queue collects it, with nobody calling the collector by hand.
 #[test]
 fn closing_the_last_descriptor_of_an_in_flight_socket_collects_it() {
+    let _serial = serial();
     let proc = crate::process::LinuxProcess::new(rcore_fs_ramfs::RamFS::new(), 0);
     let (a, b) = pair();
     let fd = proc.add_file(b.clone()).unwrap();
