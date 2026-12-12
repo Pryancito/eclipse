@@ -5,7 +5,6 @@
 
 use super::*;
 use linux_object::signal::SignalStackFlags;
-use zircon_object::vm::{MMUFlags, VmObject, PAGE_SIZE};
 
 const STACK_BASE: usize = 0x7fff_0000_0000;
 const STACK_TOP: usize = 0x7fff_0001_0000;
@@ -115,60 +114,38 @@ fn an_alternate_stack_that_ends_past_the_address_space_has_nowhere_to_go() {
 
 // ---- and whether it can go there at all ------------------------------
 
-const RW: MMUFlags = MMUFlags::from_bits_truncate(
-    MMUFlags::READ.bits() | MMUFlags::WRITE.bits() | MMUFlags::USER.bits(),
-);
-const RO: MMUFlags = MMUFlags::from_bits_truncate(MMUFlags::READ.bits() | MMUFlags::USER.bits());
-
-/// A user address space with one mapping per `(first page, pages, flags)`,
-/// placed relative to the region's base, which is returned with it.
-fn an_aspace(maps: &[(usize, usize, MMUFlags)]) -> (Arc<VmAddressRegion>, usize) {
-    let vmar = VmAddressRegion::new_root();
-    for &(first, pages, flags) in maps {
-        let vmo = VmObject::new_paged(pages);
-        vmar.map_at(first * PAGE_SIZE, vmo, 0, pages * PAGE_SIZE, flags)
-            .unwrap();
-    }
-    let base = vmar.addr();
-    (vmar, base)
-}
-
-/// A 16-page stack at page 16 of the address space: `(vmar, bottom, top)`.
-fn a_stack() -> (Arc<VmAddressRegion>, usize, usize) {
-    let (vmar, base) = an_aspace(&[(16, 16, RW)]);
-    (vmar, base + 16 * PAGE_SIZE, base + 32 * PAGE_SIZE)
-}
-
 #[test]
 fn a_frame_inside_one_writable_mapping_is_accepted() {
-    let (vmar, bottom, top) = a_stack();
-    assert!(frame_fits_writable(&vmar, top - 0x1000, 0x400));
+    let maps = [(STACK_BASE, STACK_TOP, true)];
+    assert!(frame_fits_writable(&maps, STACK_TOP - 0x1000, 0x400));
     // Flush against both ends of the mapping is still inside it.
-    assert!(frame_fits_writable(&vmar, bottom, 0x400));
-    assert!(frame_fits_writable(&vmar, top - 0x400, 0x400));
+    assert!(frame_fits_writable(&maps, STACK_BASE, 0x400));
+    assert!(frame_fits_writable(&maps, STACK_TOP - 0x400, 0x400));
 }
 
 #[test]
 fn a_frame_that_runs_off_the_end_of_its_mapping_is_refused() {
     // The guard page at the bottom of a thread stack is exactly this: the
     // frame starts on a real page and ends on one that is not there.
-    let (vmar, bottom, top) = a_stack();
-    assert!(!frame_fits_writable(&vmar, top - 0x10, 0x400));
-    assert!(!frame_fits_writable(&vmar, bottom - 0x10, 0x400));
+    let maps = [(STACK_BASE, STACK_TOP, true)];
+    assert!(!frame_fits_writable(&maps, STACK_TOP - 0x10, 0x400));
+    assert!(!frame_fits_writable(&maps, STACK_BASE - 0x10, 0x400));
 }
 
 #[test]
 fn a_frame_one_byte_past_its_mapping_is_refused() {
-    // One byte is where `access_ok` is actually decided, and one byte past
-    // the top of the stack is one byte into the next mapping or into
-    // nothing at all.
-    let (vmar, bottom, top) = a_stack();
-    assert!(!frame_fits_writable(&vmar, top - 0x400 + 1, 0x400));
-    assert!(!frame_fits_writable(&vmar, bottom - 1, 0x400));
+    // Both tests above overshoot by 0x3f0 bytes, so an off-by-one in
+    // either bound passes them: the frame is still a long way outside.
+    // One byte is where `access_ok` is actually decided, and one byte
+    // past the top of the stack is one byte into the next mapping or
+    // into nothing at all.
+    let maps = [(STACK_BASE, STACK_TOP, true)];
+    assert!(!frame_fits_writable(&maps, STACK_TOP - 0x400 + 1, 0x400));
+    assert!(!frame_fits_writable(&maps, STACK_BASE - 1, 0x400));
     // And one byte inside each bound still fits, so the refusals above
     // are the bound and not a blanket no.
-    assert!(frame_fits_writable(&vmar, top - 0x400, 0x400));
-    assert!(frame_fits_writable(&vmar, bottom + 1, 0x400));
+    assert!(frame_fits_writable(&maps, STACK_TOP - 0x400, 0x400));
+    assert!(frame_fits_writable(&maps, STACK_BASE + 1, 0x400));
 }
 
 #[test]
@@ -177,45 +154,37 @@ fn a_frame_in_a_read_only_mapping_is_refused() {
     // writes the frame through a raw pointer with the user page table
     // live, so without this the write either faults in kernel mode or,
     // where the mapping is writable to the kernel, succeeds.
-    let (vmar, base) = an_aspace(&[(0, 4, RO), (16, 16, RW)]);
-    assert!(!frame_fits_writable(&vmar, base + 0x1000, 0x400));
-    assert!(frame_fits_writable(&vmar, base + 17 * PAGE_SIZE, 0x400));
+    let maps = [(0x40_0000, 0x41_0000, false), (STACK_BASE, STACK_TOP, true)];
+    assert!(!frame_fits_writable(&maps, 0x40_1000, 0x400));
+    assert!(frame_fits_writable(&maps, STACK_BASE + 0x1000, 0x400));
 }
 
 #[test]
 fn a_frame_in_no_mapping_at_all_is_refused() {
-    let (vmar, base) = an_aspace(&[(16, 16, RW)]);
+    let maps = [(STACK_BASE, STACK_TOP, true)];
     // An address the process never mapped, and the kernel half of the
     // address space, which is what a hostile `sp` aims at.
-    assert!(!frame_fits_writable(&vmar, base + PAGE_SIZE, 0x400));
-    assert!(!frame_fits_writable(&vmar, 0xffff_8000_0000_0000, 0x400));
-    let (empty, base) = an_aspace(&[]);
-    assert!(!frame_fits_writable(&empty, base + 16 * PAGE_SIZE, 0x400));
+    assert!(!frame_fits_writable(&maps, 0x1_0000, 0x400));
+    assert!(!frame_fits_writable(&maps, 0xffff_8000_0000_0000, 0x400));
+    assert!(!frame_fits_writable(&[], STACK_BASE, 0x400));
 }
 
 #[test]
-fn a_frame_straddling_a_read_only_page_is_refused() {
-    // Two adjacent mappings are as good as one when both are writable
-    // (the address space checks there is no hole between them), but not
-    // when the second one refuses the write.
-    let (vmar, base) = an_aspace(&[(16, 1, RW), (17, 1, RO)]);
-    assert!(!frame_fits_writable(
-        &vmar,
-        base + 17 * PAGE_SIZE - 0x100,
-        0x400
-    ));
-    let (vmar, base) = an_aspace(&[(16, 1, RW), (17, 1, RW)]);
-    assert!(frame_fits_writable(
-        &vmar,
-        base + 17 * PAGE_SIZE - 0x100,
-        0x400
-    ));
+fn a_frame_spanning_two_adjacent_mappings_is_refused() {
+    // Treating touching mappings as one would mean trusting that they
+    // really do touch, and a real stack never straddles the boundary
+    // anyway: the conservative answer costs a process nothing.
+    let maps = [
+        (STACK_BASE, STACK_BASE + 0x1000, true),
+        (STACK_BASE + 0x1000, STACK_TOP, true),
+    ];
+    assert!(!frame_fits_writable(&maps, STACK_BASE + 0xf00, 0x400));
 }
 
 #[test]
 fn a_frame_whose_length_wraps_the_address_space_is_refused() {
-    let (vmar, _, _) = a_stack();
-    assert!(!frame_fits_writable(&vmar, usize::MAX - 0x10, 0x400));
+    let maps = [(0, usize::MAX, true)];
+    assert!(!frame_fits_writable(&maps, usize::MAX - 0x10, 0x400));
 }
 
 // ---- the pushes themselves -------------------------------------------

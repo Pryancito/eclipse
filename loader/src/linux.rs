@@ -73,17 +73,23 @@ fn prefault_writable(
     Ok(())
 }
 
-/// Does `[base, base + len)` lie in writable user memory?
+/// Does `[base, base + len)` lie inside one writable user mapping?
 ///
 /// The kernel writes the signal frame through a raw pointer, so this is the
 /// `access_ok()` Linux does before `copy_to_user`: `sp` is whatever the
 /// interrupted program left in the stack register, and a program is free to
-/// leave anything there. Asked of the address space directly -- the same
-/// check a user-pointer copy makes (`range_allows`) -- and not by listing
-/// every mapping: that walk allocated a name per mapping and sorted them, on
-/// every signal delivered, to answer a question about ~1.3 KiB.
-fn frame_fits_writable(vmar: &VmAddressRegion, base: usize, len: usize) -> bool {
-    vmar.range_allows(base, len, zircon_object::vm::MMUFlags::WRITE)
+/// leave anything there. `ranges` is `(start, end, writable)` per mapping.
+/// One mapping, not several adjacent ones: a frame split across a boundary is
+/// not something a real stack does, and treating it as fine would mean
+/// trusting the gap between them.
+fn frame_fits_writable(ranges: &[(usize, usize, bool)], base: usize, len: usize) -> bool {
+    let end = match base.checked_add(len) {
+        Some(end) => end,
+        None => return false,
+    };
+    ranges
+        .iter()
+        .any(|&(start, stop, writable)| writable && base >= start && end <= stop)
 }
 
 /// Create and run a single Linux process as PID 1 on virtual terminal 0.
@@ -2071,11 +2077,20 @@ fn handle_signal(
     let want_siginfo = action.flags.contains(SignalActionFlags::SIGINFO);
     let frame_size = RED_ZONE_MAX_SIZE + sigframe_size(thread, want_siginfo);
     let usable = frame_top.filter(|top| {
-        frame_fits_writable(
-            &thread.proc().vmar(),
-            top.saturating_sub(frame_size),
-            frame_size,
-        )
+        let ranges: Vec<(usize, usize, bool)> = thread
+            .proc()
+            .vmar()
+            .mappings_dump()
+            .iter()
+            .map(|m| {
+                (
+                    m.start,
+                    m.end,
+                    m.flags.contains(zircon_object::vm::MMUFlags::WRITE),
+                )
+            })
+            .collect();
+        frame_fits_writable(&ranges, top.saturating_sub(frame_size), frame_size)
     });
     let mut sp = match usable {
         Some(sp) => sp,
