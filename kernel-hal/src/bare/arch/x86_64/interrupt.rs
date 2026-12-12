@@ -134,3 +134,15 @@ hal_fn_impl! {
         }
     }
 }
+
+/// An NMI to the dense logical CPU `cpuid`, or `false` when it has no APIC
+/// mapping. Not part of `hal_fn`: only x86 has an unmaskable kick.
+pub fn send_nmi(cpuid: usize) -> bool {
+    match super::smp::logical_to_apic(cpuid) {
+        Some(apic_id) => {
+            zcore_drivers::irq::x86::Apic::send_nmi_to(apic_id);
+            true
+        }
+        None => false,
+    }
+}

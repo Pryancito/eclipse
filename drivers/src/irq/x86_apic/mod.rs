@@ -125,6 +125,13 @@ impl Apic {
         }
     }
 
+    /// An NMI to the one Local APIC `dest` (a hardware APIC id).
+    pub fn send_nmi_to(dest: u32) {
+        if LocalApic::is_initialized() {
+            Self::local_apic().send_nmi_to(dest);
+        }
+    }
+
     /// [diag] Broadcast an NMI to every other CPU (reaches cores spinning with
     /// interrupts disabled).
     pub fn send_nmi_all_others() {
@@ -945,6 +952,7 @@ mod tests {
         Apic::send_init_ipi(1);
         Apic::send_sipi(0x8, 1);
         Apic::send_nmi_all_others();
+        Apic::send_nmi_to(1);
         a.handle_irq(FIRST);
     }
 

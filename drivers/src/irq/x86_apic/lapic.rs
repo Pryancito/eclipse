@@ -367,6 +367,11 @@ impl LocalApic {
         Self::icr_write(|| unsafe { self.inner.send_ipi(vector, dest) })
     }
 
+    pub fn send_nmi_to(&mut self, dest: u32) {
+        let dest = Self::icr_dest(dest);
+        Self::icr_write(|| unsafe { self.inner.send_nmi(dest) })
+    }
+
     pub fn send_nmi_all_others(&mut self) {
         Self::icr_write(|| unsafe { self.inner.send_nmi_all(IpiAllShorthand::AllExcludingSelf) })
     }
