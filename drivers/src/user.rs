@@ -552,6 +552,10 @@ const E1000E_TCTL: usize = 0x0400;
 const E1000E_CTRL_RST: u32 = 1 << 26;
 /// How far into its window the registers above go.
 const E1000E_RESET_SPAN: usize = E1000E_TCTL + 4;
+/// How long an e1000e is left alone after its reset is asked for, and how
+/// long it has, from then, to say it is done: microseconds.
+const E1000E_RESET_SETTLE_US: u64 = 20_000;
+const E1000E_RESET_WAIT_US: u64 = 1_000_000;
 /// A PCnet's ports in its memory window, 16-bit mode: data, address and
 /// reset; `CSR0` reads `STOP` alone after a reset.
 const PCNET_RDP: usize = 0x10;
@@ -1028,8 +1032,28 @@ impl UserDevice {
                     let ctrl = reg(E1000E_CTRL).read_volatile();
                     reg(E1000E_CTRL).write_volatile(ctrl | E1000E_CTRL_RST);
                 }
-                let done = (0..RESET_READS)
-                    .any(|_| unsafe { reg(E1000E_CTRL).read_volatile() } & E1000E_CTRL_RST == 0);
+                // Not read at once: a PCH part (an I219) is not to be
+                // touched for a while after its reset (Linux waits 20 ms
+                // before a read, which "hangs the hardware" sooner), and
+                // takes milliseconds to clear the bit, where a thousand
+                // reads in a row are one. Taken for not done, the card
+                // would be kept from every driver until the next boot.
+                // SAFETY: the kernel's clock.
+                let now = || unsafe { crate::bus::drivers_timer_now_as_micros() };
+                let start = now();
+                while now().wrapping_sub(start) < E1000E_RESET_SETTLE_US {
+                    core::hint::spin_loop();
+                }
+                let done = loop {
+                    // SAFETY: as above.
+                    if unsafe { reg(E1000E_CTRL).read_volatile() } & E1000E_CTRL_RST == 0 {
+                        break true;
+                    }
+                    if now().wrapping_sub(start) >= E1000E_RESET_WAIT_US {
+                        break false;
+                    }
+                    core::hint::spin_loop();
+                };
                 // The reset unmasks nothing, but leaves whatever the card
                 // had raised: masked again, for the next driver to start
                 // from silence.
@@ -2577,8 +2601,15 @@ mod tests {
             ..device(Transport::Pci, bytes)
         };
         // A window of plain memory keeps the bit set: the card is the one
-        // that clears it, so the reset is not taken to have happened.
+        // that clears it, so the reset is not taken to have happened --
+        // after the second it has, not after a thousand reads.
+        use crate::utils::dma_provider::test_clock;
+        test_clock::set(0);
+        test_clock::set_auto_advance(1);
         assert!(!card.reset());
+        let waited = test_clock::now();
+        test_clock::set_auto_advance(0);
+        assert!(waited >= E1000E_RESET_WAIT_US, "{} us", waited);
         assert_eq!(window[E1000E_IMC / 4], u32::MAX);
         assert_eq!((window[E1000E_RCTL / 4], window[E1000E_TCTL / 4]), (0, 0));
         assert_eq!(window[E1000E_CTRL / 4], 0x40 | E1000E_CTRL_RST);
