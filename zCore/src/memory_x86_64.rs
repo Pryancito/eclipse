@@ -2896,12 +2896,21 @@ cfg_if! {
             if freed == 0 {
                 return core::ptr::null_mut();
             }
-            log::warn!(
-                "heap reclaim: freed {} KiB of {} KiB asked, retrying a {} byte allocation",
+            // `emit`, the no-alloc spin writer, like every other line this
+            // allocator prints. `log::warn!` formats its timestamp into a
+            // `String` -- an allocation from inside an allocation the heap
+            // has just refused, made before the growth below has put the
+            // reclaimed frames into the heap -- and then takes the console
+            // and graphic-console locks, which the caller whose allocation
+            // failed may be holding (a console that grows its scrollback,
+            // a `Display` impl that allocates while `print` holds them):
+            // a CPU waiting on itself with interrupts off.
+            emit(format_args!(
+                "\n[heap-reclaim] freed {} KiB of {} KiB asked, retrying a {} byte allocation\n",
                 freed / 1024,
                 want / 1024,
                 layout.size(),
-            );
+            ));
             // The frames the caches gave back went to the FRAME allocator, not
             // to the buddy: an `Arc<VmObject>` dropped by a shrinker frees its
             // pages through `frame_dealloc`. So the heap has to be grown from
