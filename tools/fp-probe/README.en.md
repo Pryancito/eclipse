@@ -19,14 +19,18 @@ symptom is corrupted data far from the cause.
 ## What it checks
 
 Each check loads a pattern of its own into xmm0-15 (the whole ymm where there
-is AVX), an x87 value and an MXCSR rounding mode, makes a system call from the
+is AVX; zmm0-31 and the opmask registers k0-7 where there is AVX-512), an x87 value and an MXCSR rounding mode, makes a system call from the
 same block of assembly and compares what is there afterwards:
 
 - one thread alone, call after call (the kernel loads nothing);
 - four processes, then four threads, yielding and sleeping (the kernel must
   load each one's own, on whichever CPU);
 - `fork`, where both sides come back with the parent's registers;
-- a signal handler that dirties every register, every millisecond.
+- a signal handler that dirties every register, every millisecond;
+- twice as many threads as CPUs, each holding its registers through long
+  loops with no system call at all: only interrupts take it into the kernel,
+  as they take a llama.cpp matrix product. `FP_SPIN=N` sets the turns of each
+  loop (20000000).
 
 ## Build
 
