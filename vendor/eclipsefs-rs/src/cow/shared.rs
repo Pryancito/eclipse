@@ -271,6 +271,13 @@ impl CowFs {
             if k.offset % BS != 0 {
                 return Err(Error::Corrupt("unaligned file extent"));
             }
+            // As `extents_upto`.
+            if disk
+                .checked_add(blocks)
+                .is_none_or(|end| end > self.sp.alloc.end())
+            {
+                return Err(Error::Corrupt("file extent past the end"));
+            }
             let e = Ext {
                 lblk: k.offset / BS,
                 pblk: disk,

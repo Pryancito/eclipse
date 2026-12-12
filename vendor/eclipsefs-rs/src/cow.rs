@@ -1458,6 +1458,15 @@ impl CowFs {
                 if k.offset % BS != 0 {
                     return Err(Error::Corrupt("unaligned file extent"));
                 }
+                // Disk blocks past the end: a byte address of them may not
+                // even fit in 64 bits (`fiemap`, reads).
+                let on_disk = z.as_ref().map_or(blocks, |z| z.disk_blocks);
+                if disk
+                    .checked_add(on_disk)
+                    .is_none_or(|end| end > self.sp.alloc.end())
+                {
+                    return Err(Error::Corrupt("file extent past the end"));
+                }
                 let e = Ext {
                     lblk: k.offset / BS,
                     pblk: disk,
@@ -4714,6 +4723,10 @@ impl CowFs {
                 }
                 Body::Leaf(items) => {
                     for (k, d) in &items {
+                        // An item `extent_of` passes over as damaged.
+                        if k.ty == EXTENT_DATA {
+                            FileExtent::decode(d)?;
+                        }
                         if let Some((s, l)) = extent_of(k, d) {
                             own(&mut owners, total, s, l)?;
                             if matches!(

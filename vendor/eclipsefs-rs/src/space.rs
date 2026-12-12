@@ -612,6 +612,18 @@ impl Space for BlockSpace {
     }
 
     fn decref_data(&mut self, start: u64, len: u64) -> Result<()> {
+        // Past the end first, as in `incref`: a damaged extent must not
+        // make this walk (or the reference map split) blocks that are not
+        // there.
+        if start
+            .checked_add(len)
+            .is_none_or(|end| end > self.alloc.end())
+        {
+            if self.lenient {
+                return Ok(());
+            }
+            return Err(Error::Corrupt("reference past the end"));
+        }
         if (start..start + len).any(|b| self.refs.get(b) > 1) {
             self.refs_dirty = true;
         }

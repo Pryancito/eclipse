@@ -379,7 +379,10 @@ impl SuperV4 {
         }
         if sb.journal_blocks < MIN_JOURNAL_BLOCKS
             || sb.journal_start < 2
-            || sb.journal_start + sb.journal_blocks as u64 > sb.total_blocks.min(GROUP_BLOCKS)
+            || sb
+                .journal_start
+                .checked_add(sb.journal_blocks as u64)
+                .is_none_or(|end| end > sb.total_blocks.min(GROUP_BLOCKS))
         {
             return Err(Error::Corrupt("journal location"));
         }
@@ -652,15 +655,30 @@ impl FileExtent {
 
 /// Data blocks an item references (for reference counting).
 /// A compressed piece references every block of its extent.
+///
+/// Only an item [`FileExtent::decode`] accepts references anything: the
+/// callers (unlink, snapshot deletion, fsck, repair) walk the range block by
+/// block, and a forged length of 2^48 blocks hung them for good. A damaged
+/// item references nothing here; reading it is what reports it.
 pub fn extent_of(k: &Key, d: &[u8]) -> Option<(u64, u64)> {
     if k.ty != EXTENT_DATA {
         return None;
     }
-    match (d.first(), d.len()) {
-        (Some(&(EXT_REG | EXT_PREALLOC)), EXT_REG_SIZE)
-        | (Some(&EXT_COMPRESSED), EXT_COMP_SIZE) => Some((le64(d, 8), le64(d, 16))),
-        _ => None,
-    }
+    let (disk, blocks) = match (d.first(), d.len()) {
+        (Some(&(EXT_REG | EXT_PREALLOC)), EXT_REG_SIZE) if d[1] == 0 => {
+            let blocks = le64(d, 16);
+            (blocks != 0 && blocks <= MAX_EXTENT_BLOCKS).then_some(())?;
+            (le64(d, 8), blocks)
+        }
+        (Some(&EXT_COMPRESSED), EXT_COMP_SIZE) => {
+            let disk_blocks = le64(d, 16);
+            (disk_blocks != 0 && disk_blocks < ZCHUNK).then_some(())?;
+            (le64(d, 8), disk_blocks)
+        }
+        _ => return None,
+    };
+    disk.checked_add(blocks)?;
+    Some((disk, blocks))
 }
 
 // ---------------------------------------------------------------------------
@@ -1168,6 +1186,17 @@ mod tests {
             extent_of(&k, &FileExtent::Inline(vec![0; 24]).encode()),
             None
         );
+        // What `decode` refuses references nothing (a forged length made
+        // unlink walk 2^48 blocks).
+        for (disk, blocks) in [(9, 0), (9, MAX_EXTENT_BLOCKS + 1), (u64::MAX, 2)] {
+            let mut b = FileExtent::Reg { disk: 9, blocks: 1 }.encode();
+            b[8..16].copy_from_slice(&disk.to_le_bytes());
+            b[16..24].copy_from_slice(&blocks.to_le_bytes());
+            assert_eq!(extent_of(&k, &b), None, "{disk} {blocks}");
+        }
+        let mut b = FileExtent::Reg { disk: 9, blocks: 1 }.encode();
+        b[1] = 1;
+        assert_eq!(extent_of(&k, &b), None);
 
         let list = vec![
             DirEnt {
