@@ -584,6 +584,11 @@ pub struct CachedDevice {
     /// critical section is a single hashed lookup and btrfs already serialises
     /// device I/O behind its own lock; never held across the backing read.
     streams: Mutex<StreamTable>,
+    /// Whether a short write keeps a copy of what it wrote. Not under a
+    /// cache of its own that keeps them already (EclipseFS's
+    /// `BufferCache`): there the copy was a twentieth of a 4 KiB rewrite,
+    /// and the block it held was never read from here.
+    keeps_writes: bool,
 }
 
 /// Read-ahead stream tracker: a direct-mapped table of in-flight sequential
@@ -750,7 +755,15 @@ impl CachedDevice {
             cache: YieldingMutex::new(BlockCache::new(capacity)),
             dev_end,
             streams: Mutex::new(StreamTable::new()),
+            keeps_writes: true,
         }
+    }
+
+    /// The same, but a write forgets what it covered instead of keeping a
+    /// copy (see `keeps_writes`).
+    pub fn forgetting_writes(mut self) -> Self {
+        self.keeps_writes = false;
+        self
     }
 
     /// Fill the cache from a sector-aligned buffer that was just read from the
@@ -877,7 +890,7 @@ impl Device for CachedDevice {
         // a later reader fetches from disk; metadata writes stay small and
         // still update in place below.
         const STREAMING_WRITE: usize = 64 * 1024;
-        if n >= STREAMING_WRITE {
+        if n >= STREAMING_WRITE || !self.keeps_writes {
             cache.invalidate_span(first as u64, last as u64);
         } else {
             for sector in first..=last {
@@ -934,8 +947,19 @@ pub fn backend_max_transfer(backend: &MountBackend) -> Option<usize> {
     }
 }
 
-pub fn device_from_backend(backend: &MountBackend) -> VfsResult<Arc<dyn Device>> {
-    let (raw, size_bytes): (Arc<dyn Device>, usize) = match backend {
+/// [`device_from_backend`] for a filesystem that keeps what it writes in a
+/// cache of its own: the block cache under it forgets what it writes
+/// ([`CachedDevice::forgetting_writes`]) and keeps what it reads.
+pub fn device_under_own_cache(backend: &MountBackend) -> VfsResult<Arc<dyn Device>> {
+    let (raw, size_bytes) = raw_device(backend)?;
+    Ok(Arc::new(
+        CachedDevice::new(raw, size_bytes).forgetting_writes(),
+    ))
+}
+
+/// The backend as bytes, with no cache, and its size.
+fn raw_device(backend: &MountBackend) -> VfsResult<(Arc<dyn Device>, usize)> {
+    Ok(match backend {
         MountBackend::Block(block) => (
             Arc::new(BlockByteDevice::new(block.clone())) as Arc<dyn Device>,
             block.block_count() * 512,
@@ -945,7 +969,11 @@ pub fn device_from_backend(backend: &MountBackend) -> VfsResult<Arc<dyn Device>>
             let size = dev.len;
             (Arc::new(dev) as Arc<dyn Device>, size)
         }
-    };
+    })
+}
+
+pub fn device_from_backend(backend: &MountBackend) -> VfsResult<Arc<dyn Device>> {
+    let (raw, size_bytes) = raw_device(backend)?;
     // Wrap every mount's backing device in the buffer cache. ext2 and btrfs both
     // reach disk exclusively through this handle, so the cache accelerates all
     // of their metadata and data traffic transparently, and read-ahead collapses
@@ -1570,6 +1598,22 @@ mod block_byte_tests {
         );
         // A small metadata-sized write still warms the cache.
         assert_eq!(cd.write_at(0, &[0x11; SECTOR]).unwrap(), SECTOR);
+        assert!(cd.cache.lock().contains(0));
+    }
+
+    #[test]
+    fn a_device_forgetting_writes_keeps_no_copy_and_reads_the_disk() {
+        let dev = MockBlock::new(512);
+        let cd = cached(dev.clone(), 64).forgetting_writes();
+        // A copy it held from a read goes, and the write leaves none.
+        let mut buf = [0u8; SECTOR];
+        cd.read_at(0, &mut buf).unwrap();
+        assert!(cd.cache.lock().contains(0));
+        assert_eq!(cd.write_at(0, &[0x11; SECTOR]).unwrap(), SECTOR);
+        assert!(!cd.cache.lock().contains(0));
+        // What a read brings is still what is on the disk.
+        cd.read_at(0, &mut buf).unwrap();
+        assert_eq!(buf, [0x11; SECTOR]);
         assert!(cd.cache.lock().contains(0));
     }
 

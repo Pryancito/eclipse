@@ -36,7 +36,7 @@ use rcore_fs::vfs::{
 use spin::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use zcore_drivers::scheme::BlockScheme;
 
-use super::block_mount::{backend_size, device_from_backend, MountBackend};
+use super::block_mount::{backend_size, device_under_own_cache, MountBackend};
 use super::btrfs_mount::DevAdapter;
 use super::eclipsefs_cache::BufferCache;
 use super::eclipsefs_pending::{Pending, KEEP_MAX, PENDING_LIMIT};
@@ -423,7 +423,7 @@ impl EfsOptions {
 /// read ([`BufferCache`]).
 pub(super) fn adapter(backend: &MountBackend) -> Result<Arc<BufferCache>> {
     let size = backend_size(backend)?;
-    let device = device_from_backend(backend)?;
+    let device = device_under_own_cache(backend)?;
     let disk: Arc<dyn eclipsefs::BlockDevice> =
         Arc::new(DevAdapter::for_backend(device, size, backend));
     Ok(Arc::new(BufferCache::new(disk)))

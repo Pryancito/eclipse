@@ -1433,7 +1433,25 @@ impl CowFs {
         pblk: u64,
         prealloc: bool,
     ) -> Result<()> {
-        let left = self.unmap_left(ino, inode, lblk, lblk + n)?;
+        self.map_known(ino, inode, lblk, n, pblk, prealloc, None)
+    }
+
+    /// [`map`](Self::map), given every extent that overlaps
+    /// `lblk..lblk+n` when the caller has just read them (`known`), so the
+    /// unmap does not look them up again: a 4 KiB rewrite took one more
+    /// walk of the tree for nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn map_known(
+        &mut self,
+        ino: u64,
+        inode: &mut InodeItem,
+        lblk: u64,
+        n: u64,
+        pblk: u64,
+        prealloc: bool,
+        known: Option<Vec<Ext>>,
+    ) -> Result<()> {
+        let left = self.unmap_known(ino, inode, lblk, lblk + n, known)?;
         // Blocks of another owner (a reflink) are more than the log
         // follows.
         if !self.sp.private_fresh(pblk, n) {
@@ -1503,13 +1521,34 @@ impl CowFs {
         from: u64,
         to: u64,
     ) -> Result<Option<Ext>> {
+        self.unmap_known(ino, inode, from, to, None)
+    }
+
+    /// [`unmap_left`](Self::unmap_left), given every extent that overlaps
+    /// `from..to` as [`extents`](Self::extents) answers it, when the caller
+    /// has it (`known`).
+    fn unmap_known(
+        &mut self,
+        ino: u64,
+        inode: &mut InodeItem,
+        from: u64,
+        to: u64,
+        mut known: Option<Vec<Ext>>,
+    ) -> Result<Option<Ext>> {
         self.log_range(ino, from, to);
         let was = core::mem::replace(&mut self.log.in_extents, true);
         let r = (|| {
             let mut cur = from;
             let mut left = None;
             while cur < to {
-                let batch = self.extents_upto(ino, cur, to, EXTENT_BATCH)?;
+                let batch = match known.take() {
+                    Some(all) => {
+                        // All of them: nothing is left past this batch.
+                        cur = to;
+                        all
+                    }
+                    None => self.extents_upto(ino, cur, to, EXTENT_BATCH)?,
+                };
                 let Some(last) = batch.last() else {
                     break;
                 };
@@ -1519,7 +1558,7 @@ impl CowFs {
                         ..*e
                     });
                 }
-                cur = last.lblk + last.blocks;
+                cur = cur.max(last.lblk + last.blocks);
                 self.unmap_batch(ino, inode, from, to, batch)?;
             }
             Ok(left)
@@ -1882,7 +1921,14 @@ impl CowFs {
                 self.sp.csums.insert(pblk + i as u64, c);
             }
             if in_place.is_none() {
-                self.set_mapping(ino, inode, lb, got, pblk)?;
+                // What is mapped there now: `exts` covers it, and nothing
+                // since has changed the file's extents.
+                let known = exts
+                    .iter()
+                    .filter(|e| e.lblk + e.blocks > lb && e.lblk < lb + got)
+                    .copied()
+                    .collect();
+                self.map_known(ino, inode, lb, got, pblk, false, Some(known))?;
             }
             written_to = t;
             lb += got;
