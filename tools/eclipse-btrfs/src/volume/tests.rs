@@ -679,3 +679,271 @@ fn a_name_that_is_not_utf8_is_its_bytes_on_the_disk_and_on_the_wire<F: Made>() {
     v.remove(&other).unwrap();
     assert!(listing(&mut v, "").is_empty());
 }
+
+// ---- review: a full volume ------------------------------------------------
+
+/// A volume of `len` bytes, made by the filesystem's own `mkfs`.
+trait Small: Made {
+    fn small(len: usize) -> Platter;
+}
+
+impl Small for Btrfs {
+    fn small(len: usize) -> Platter {
+        let platter = Platter(Arc::new(StdMutex::new(vec![0u8; len])));
+        let opts = btrfs::mkfs::MkfsOptions {
+            label: "small".into(),
+            fsid: [1; 16],
+            chunk_uuid: [2; 16],
+            dev_uuid: [3; 16],
+            subvol_uuid: [4; 16],
+            now: (1_700_000_000, 0),
+        };
+        btrfs::mkfs::format(&platter, &opts).unwrap();
+        platter
+    }
+}
+
+impl Small for EclipseFS {
+    fn small(len: usize) -> Platter {
+        let platter = Platter(Arc::new(StdMutex::new(vec![0u8; len])));
+        let opts = eclipsefs::mkfs::MkfsOptions {
+            label: "small".into(),
+            fsid: [1; 16],
+            chunk_uuid: [2; 16],
+            dev_uuid: [3; 16],
+            subvol_uuid: [4; 16],
+            now: (1_700_000_000, 0),
+        };
+        eclipsefs::mkfs::format(&platter, &opts).unwrap();
+        platter
+    }
+}
+
+/// A file written in order until the volume is full: the bytes kept in the
+/// tail that no longer fit must not wedge the mount. Removing a file (what
+/// frees the space) has to work, other files have to be writable, and the
+/// next server has to mount the volume.
+fn a_full_volume_can_still_be_emptied<F: Small>() {
+    const SMALL: usize = 48 << 20;
+    let platter = F::small(SMALL);
+    let mut held = Held::new();
+    let mut v = Volume::<F, _>::open(platter.clone(), SMALL as u64, held.memory(), false).unwrap();
+    let mut out = vec![0u8; 4096];
+    v.create("big", 0o100644, &mut out).unwrap();
+    v.create("other", 0o100644, &mut out).unwrap();
+    let piece = vec![0xabu8; 64 * 1024];
+    let mut off = 0u64;
+    let mut failed = None;
+    for _ in 0..(2 * SMALL / piece.len()) {
+        match v.write("big", off, &piece) {
+            Ok(n) if n == piece.len() => off += n as u64,
+            r => {
+                failed = Some(r);
+                break;
+            }
+        }
+    }
+    eprintln!("{}: full after {off} bytes: {failed:?}", F::NAME);
+    assert!(failed.is_some(), "never filled");
+    assert_eq!(v.remove("other"), Ok(()), "a removal on a full volume");
+    assert_eq!(v.remove("big"), Ok(()), "removing the file that filled it");
+    drop(v);
+    let next = Volume::<F, _>::open(platter.clone(), SMALL as u64, held.memory(), false);
+    assert!(next.is_ok(), "the next server: {:?}", next.err());
+}
+
+on_both!(a_full_volume_can_still_be_emptied);
+
+/// The same, without removing anything: the next server (after a crash, or
+/// the watcher restarting one) must still mount the volume.
+fn a_full_volume_is_mounted_by_the_next_server<F: Small>() {
+    const SMALL: usize = 48 << 20;
+    let platter = F::small(SMALL);
+    let mut held = Held::new();
+    let mut v = Volume::<F, _>::open(platter.clone(), SMALL as u64, held.memory(), false).unwrap();
+    let mut out = vec![0u8; 4096];
+    v.create("big", 0o100644, &mut out).unwrap();
+    let piece = vec![0xabu8; 64 * 1024];
+    let mut off = 0u64;
+    while v.write("big", off, &piece) == Ok(piece.len()) {
+        off += piece.len() as u64;
+        assert!(off < 2 * SMALL as u64);
+    }
+    drop(v);
+    let next = Volume::<F, _>::open(platter.clone(), SMALL as u64, held.memory(), false);
+    assert!(next.is_ok(), "the next server: {:?}", next.err());
+}
+
+on_both!(a_full_volume_is_mounted_by_the_next_server);
+
+/// Files made and written until the volume is full, then the server dies:
+/// every change it answered must be there for the next one (the redo log
+/// is only cleared once the trees have it).
+fn what_was_answered_on_a_filling_volume_survives_a_crash<F: Small>() {
+    const SMALL: usize = 48 << 20;
+    let platter = F::small(SMALL);
+    let mut held = Held::new();
+    let mut v = Volume::<F, _>::open(platter.clone(), SMALL as u64, held.memory(), false).unwrap();
+    let mut out = vec![0u8; 4096];
+    let mut made = Vec::new();
+    for i in 0..100_000 {
+        let path = format!("f{i}");
+        if v.create(&path, 0o100644, &mut out).is_err() {
+            break;
+        }
+        made.push(path.clone());
+        if v.write(&path, 0, &bytes(48 * 1024, i as u8)).is_err() {
+            break;
+        }
+    }
+    eprintln!("{}: {} files made", F::NAME, made.len());
+    // Dies here.
+    drop(v);
+    let next = Volume::<F, _>::open(platter.clone(), SMALL as u64, held.memory(), false);
+    let Ok(mut next) = next else {
+        panic!("the next server does not mount: {:?}", next.err());
+    };
+    let there = listing(&mut next, "");
+    let missing: Vec<_> = made
+        .iter()
+        .filter(|p| !there.iter().any(|e| &e.0 == *p))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "{} answered creates lost: {:?}",
+        missing.len(),
+        &missing[..missing.len().min(5)]
+    );
+}
+
+on_both!(what_was_answered_on_a_filling_volume_survives_a_crash);
+
+/// As above, with no file bytes at all (nothing goes through the tail):
+/// only creates, until the trees no longer fit.
+fn answered_creates_on_a_filling_volume_survive_a_crash<F: Small>() {
+    const SMALL: usize = 48 << 20;
+    let platter = F::small(SMALL);
+    let mut held = Held::new();
+    let mut v = Volume::<F, _>::open(platter.clone(), SMALL as u64, held.memory(), false).unwrap();
+    let mut out = vec![0u8; 4096];
+    let mut made = Vec::new();
+    let mut failed = None;
+    for i in 0..400_000 {
+        let path = format!("{i:0>200}");
+        match v.create(&path, 0o100644, &mut out) {
+            Ok(_) => made.push(path),
+            Err(e) => {
+                failed = Some(e);
+                break;
+            }
+        }
+    }
+    eprintln!("{}: {} files made, then {failed:?}", F::NAME, made.len());
+    drop(v);
+    let next = Volume::<F, _>::open(platter.clone(), SMALL as u64, held.memory(), false);
+    let Ok(mut next) = next else {
+        panic!("the next server does not mount: {:?}", next.err());
+    };
+    let there = listing(&mut next, "");
+    let missing = made
+        .iter()
+        .filter(|p| !there.iter().any(|e| &e.0 == *p))
+        .count();
+    assert_eq!(missing, 0, "answered creates lost");
+}
+
+on_both!(answered_creates_on_a_filling_volume_survive_a_crash);
+
+/// A writing of the trees is one group of the disk's journal only while it
+/// fits in it (`GROUP_MAX` sectors); past that it is written as without one,
+/// and a server that dies in it leaves half-written trees under the old
+/// word. Removing a large file changes many tree blocks at once.
+#[test]
+fn removing_a_large_file_is_one_group() {
+    type F = Btrfs;
+    let (platter, mut held) = (F::platter(), Held::new());
+    let mut v = open::<F>(&platter, &mut held);
+    let mut out = vec![0u8; 4096];
+    v.create("big", 0o100644, &mut out).unwrap();
+    let piece = bytes(64 * 1024, 3);
+    let len = 160u64 << 20;
+    let mut off = 0;
+    while off < len {
+        assert_eq!(v.write("big", off, &piece), Ok(piece.len()));
+        off += piece.len() as u64;
+    }
+    v.flush().unwrap();
+    v.largest_checkpoint = 0;
+    v.remove("big").unwrap();
+    v.flush().unwrap();
+    eprintln!(
+        "removing: largest checkpoint {} bytes",
+        v.largest_checkpoint
+    );
+    assert!(v.largest_checkpoint <= (fatserve::disk::GROUP_MAX * 512) as u64);
+}
+
+/// After the volume filled, what else was written still reaches the device:
+/// the flush (timer, `sync`, unmount) is not stopped at the tail.
+fn a_full_volume_still_flushes_other_changes<F: Small>() {
+    const SMALL: usize = 48 << 20;
+    let platter = F::small(SMALL);
+    let mut held = Held::new();
+    let mut v = Volume::<F, _>::open(platter.clone(), SMALL as u64, held.memory(), false).unwrap();
+    let mut out = vec![0u8; 4096];
+    v.create("big", 0o100644, &mut out).unwrap();
+    let piece = vec![0xabu8; 64 * 1024];
+    let mut off = 0u64;
+    while v.write("big", off, &piece) == Ok(piece.len()) {
+        off += piece.len() as u64;
+        assert!(off < 2 * SMALL as u64);
+    }
+    assert_eq!(v.flush(), Ok(()), "flush after ENOSPC");
+}
+
+on_both!(a_full_volume_still_flushes_other_changes);
+
+/// Bytes kept of a file that no longer fit when the volume filled were
+/// answered as written: the next `sync` says they were lost, once, as
+/// Linux's writeback does, and a volume whose code says how full it is
+/// (EclipseFS) loses none, since nothing is kept without room for it.
+fn a_full_volume_tells_the_next_sync_what_was_lost<F: Small>() {
+    const SMALL: usize = 48 << 20;
+    let platter = F::small(SMALL);
+    let mut held = Held::new();
+    let mut v = Volume::<F, _>::open(platter.clone(), SMALL as u64, held.memory(), false).unwrap();
+    let mut out = vec![0u8; 4096];
+    v.create("big", 0o100644, &mut out).unwrap();
+    let piece = vec![0xabu8; 64 * 1024];
+    let mut off = 0u64;
+    let last = loop {
+        match v.write("big", off, &piece) {
+            Ok(n) if n == piece.len() => off += n as u64,
+            last => break last,
+        }
+        assert!(off < 2 * SMALL as u64);
+    };
+    // The write the volume filled at is answered what the code says.
+    assert!(matches!(last, Err(libc::ENOSPC) | Ok(_)), "{last:?}");
+    let off = off + last.unwrap_or(0) as u64;
+    let synced = v.sync();
+    let size = listing_size(&mut v, "big");
+    eprintln!("{}: {off} answered, {size} there, sync {synced:?}", F::NAME);
+    match synced {
+        Ok(()) => assert_eq!(size, off, "lost without a word"),
+        Err(e) => {
+            assert_eq!(e, libc::ENOSPC);
+            assert!(F::NAME == "btrfs", "EclipseFS says when it is full");
+        }
+    }
+    // Said once.
+    assert_eq!(v.sync(), Ok(()));
+    // Room made, the file can be written again.
+    v.remove("big").unwrap();
+    v.create("again", 0o100644, &mut out).unwrap();
+    assert_eq!(v.write("again", 0, &piece), Ok(piece.len()));
+    assert_eq!(v.sync(), Ok(()));
+    assert_eq!(listing_size(&mut v, "again"), piece.len() as u64);
+}
+
+on_both!(a_full_volume_tells_the_next_sync_what_was_lost);
