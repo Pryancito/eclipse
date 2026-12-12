@@ -146,6 +146,18 @@ impl<M: Message> Fifo<M> {
     /// `INTERNAL_INTR_RETRY`: for whoever has something to do when one
     /// comes (a timer's). The replies went before it.
     pub fn reply_wait_once(&self, buf: &mut [M], replies: usize) -> Result<usize, Status> {
+        self.reply_wait_counted(buf, replies).map_err(|(e, _)| e)
+    }
+
+    /// [`reply_wait_once`](Self::reply_wait_once) that says, on an error,
+    /// how many of the replies went: on `SHOULD_WAIT` (the other side's
+    /// queue had no room for all of them) the first that many are in the
+    /// FIFO and the rest are the caller's to send again.
+    pub fn reply_wait_counted(
+        &self,
+        buf: &mut [M],
+        replies: usize,
+    ) -> Result<usize, (Status, usize)> {
         assert!(replies <= buf.len());
         let mut got: usize = 0;
         // SAFETY: the kernel reads `replies` messages of `buf`, then
@@ -164,6 +176,7 @@ impl<M: Message> Fifo<M> {
             )
         }
         .map(|_| got)
+        .map_err(|e| (e, if e == Status::SHOULD_WAIT { got } else { 0 }))
     }
 }
 
