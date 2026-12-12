@@ -223,6 +223,27 @@ fn trb_type(t: &Trb) -> u32 {
     t[3] >> 10 & 0x3f
 }
 
+/// ASMedia's ASM1042A, ASM1142, ASM2142 and ASM3142 (vendor 0x1b21):
+/// HCCPARAMS1 says 64-bit addresses, but they do not drive them all
+/// (Linux's `XHCI_NO_64BIT_SUPPORT` in `xhci-pci.c`).
+const NO_64BIT: [u32; 4] = [0x1b21_1142, 0x1b21_1242, 0x1b21_2142, 0x1b21_3242];
+
+/// Whether a controller whose HCCPARAMS1 is `hcc1` and whose PCI identity
+/// is `pci_id` (`vendor << 16 | device`, 0 when the kernel did not say)
+/// must have all its DMA memory below 4 GiB: one that says it has no
+/// 64-bit addressing (AC64 clear), or a part known to lie about it.
+pub fn dma32(hcc1: u32, pci_id: u32) -> bool {
+    hcc1 & 1 == 0 || NO_64BIT.contains(&pci_id)
+}
+
+/// [`dma32`] of the controller whose registers are at `regs`.
+///
+/// # Safety
+/// `regs` is the claimed BAR, mapped.
+pub unsafe fn needs_dma32(regs: *mut u8, pci_id: u32) -> bool {
+    dma32(Regs(regs).r32(HCCPARAMS1), pci_id)
+}
+
 /// The registers, from the start of the claimed BAR.
 struct Regs(*mut u8);
 

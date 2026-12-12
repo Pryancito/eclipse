@@ -813,3 +813,16 @@ fn a_request_that_never_ends_is_taken_off_the_ring() {
     let deq = cmds[2][0] as u64 | (cmds[2][1] as u64) << 32;
     assert_eq!(deq, f.x.devices[d].ep0.dequeue());
 }
+
+#[test]
+fn a_controller_without_64_bit_addressing_gets_low_memory() {
+    // AC64 set, an Intel part: anywhere.
+    assert!(!dma32(1, 0x8086_a36d));
+    // AC64 clear.
+    assert!(dma32(0, 0x8086_a36d));
+    // An ASM2142 says AC64 and does not mean it.
+    assert!(dma32(1, 0x1b21_2142));
+    assert!(dma32(1, 0x1b21_3242));
+    // A kernel that does not say which part it is: AC64 alone.
+    assert!(!dma32(1, 0));
+}

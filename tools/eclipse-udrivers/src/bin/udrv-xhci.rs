@@ -63,6 +63,9 @@ struct Shared {
     index: usize,
     /// The claim's BTI, for each disk's window.
     bti: Handle,
+    /// Whether the controller reaches only memory below 4 GiB
+    /// (`xhci::needs_dma32`): each disk's window too.
+    dma32: bool,
     xhci: Mutex<Xhci>,
     /// The node of each HID, by its index in the controller's list.
     served: Mutex<BTreeMap<usize, &'static Served>>,
@@ -470,7 +473,12 @@ fn serve_ready_disk(
     unit: usize,
     iface: u8,
 ) {
-    let dma = match Dma::new(shared.bti, blk::DATA_MAX, Some((0, blk::DATA_MAX))) {
+    let dma = match new_dma(
+        shared.dma32,
+        shared.bti,
+        blk::DATA_MAX,
+        Some((0, blk::DATA_MAX)),
+    ) {
         Ok(d) => d,
         Err(e) => {
             println!("{NAME}: disk on port {port}: {e}");
@@ -661,6 +669,20 @@ fn serve_new_disks(shared: &'static Shared) {
     }
 }
 
+/// DMA memory for the controller: below 4 GiB when it reaches no higher.
+fn new_dma(
+    dma32: bool,
+    bti: Handle,
+    len: usize,
+    window: Option<(usize, usize)>,
+) -> Result<Dma, String> {
+    if dma32 {
+        Dma::new_below(bti, len, window, claim::DMA32_LIMIT)
+    } else {
+        Dma::new(bti, len, window)
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let index: usize = match args.get(1).map(|a| a.parse()) {
@@ -683,7 +705,12 @@ fn main() {
     }
     take_kicks();
     let regs = claim.map_regs().unwrap_or_else(|e| die(e));
-    let dma = Dma::new(claim.bti, xhci::DMA_SIZE, None).unwrap_or_else(|e| die(e));
+    // SAFETY: the claimed BAR, just mapped.
+    let dma32 = unsafe { xhci::needs_dma32(regs, claim.pci_id) };
+    if dma32 {
+        println!("{NAME}: the controller reaches 32-bit addresses only");
+    }
+    let dma = new_dma(dma32, claim.bti, xhci::DMA_SIZE, None).unwrap_or_else(|e| die(e));
     if claim.interrupt.is_none() {
         println!("{NAME}: no interrupt; polling");
     }
@@ -694,6 +721,7 @@ fn main() {
     let shared: &'static Shared = Box::leak(Box::new(Shared {
         index,
         bti: claim.bti,
+        dma32,
         xhci: Mutex::new(x),
         served: Mutex::new(BTreeMap::new()),
         leds: Mutex::new(Vec::new()),
