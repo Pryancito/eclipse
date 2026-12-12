@@ -41,14 +41,9 @@ def last_prog(text):
     return found[-1][1] if found else None
 
 
-def fetch(guest, port):
-    got = guest.sh("cd /tmp && wget -q -O sysfuzz http://10.0.2.2:%d/sysfuzz && chmod +x sysfuzz" % port, 120)
-    return got is not None and "sysfuzz" in (guest.sh("ls /tmp", 20) or "")
-
-
 def boot(guest, port):
     guest.stop()
-    return guest.boot() and fetch(guest, port)
+    return guest.boot() and oom.fetch(guest, port, "sysfuzz")
 
 
 def main():

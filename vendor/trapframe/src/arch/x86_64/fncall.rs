@@ -685,6 +685,23 @@ fault_from_guest:
     #[allow(non_upper_case_globals)]
     static mut fault_frame: [u64; FAULT_FRAME_WORDS] = [0; FAULT_FRAME_WORDS];
 
+    extern crate std;
+
+    /// `fault_frame` is one static for every mock guest that faults, and
+    /// the test harness runs tests on threads of their own: two of them
+    /// laying their frames at once is one reading the other's. Measured:
+    /// `the_vector_registers_survive_the_kernel_s_turn` came back with
+    /// trap 13, the #GP `fault_with_df_and_ac_set` lays, instead of its own
+    /// #PF (CI 146995080695). Every test that runs one of those guests holds
+    /// this for its whole run.
+    static FAULT_FRAME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn take_fault_frame() -> std::sync::MutexGuard<'static, ()> {
+        // A test that failed while holding it has said so already; the
+        // frame is laid afresh by the next guest.
+        FAULT_FRAME.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[cfg(target_os = "macos")]
     global_asm!(
         ".set _load_xmm7_then_fault, load_xmm7_then_fault",
@@ -734,6 +751,7 @@ store_xmm7_then_syscall:
             fn load_xmm7_then_fault();
             fn store_xmm7_then_syscall();
         }
+        let _frame = take_fault_frame();
         let mut stack = [0u8; 0x1000];
         let guest_rsp = stack.as_mut_ptr() as usize + 0x1000;
         let mut cx = UserContext {
@@ -803,6 +821,7 @@ fault_with_df_and_ac_set:
         extern "sysv64" {
             fn fault_with_df_and_ac_set();
         }
+        let _frame = take_fault_frame();
         // The 64 bytes right below the context, which in the kernel are
         // the header of the heap chunk a `Box<UserContext>` lives in: the
         // scrub must not touch them. It once did, with a `pushfq` issued
@@ -863,6 +882,7 @@ fault_with_df_and_ac_set:
         extern "sysv64" {
             fn fault_from_guest();
         }
+        let _frame = take_fault_frame();
         let mut stack = [0u8; 0x1000];
         let guest_rsp = stack.as_mut_ptr() as usize + 0x1000;
         let mut cx = UserContext {

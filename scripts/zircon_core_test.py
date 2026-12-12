@@ -93,6 +93,26 @@ def sift(stream, tail=TAIL_LINES):
     return b"".join(kept).decode(errors="replace"), b"".join(last).decode(errors="replace")
 
 
+def host_tail(path, lines=TAIL_LINES):
+    """The last `lines` lines of what QEMU (and `make`) wrote to stderr for
+    one run, framed for the job log, or "" when they wrote nothing.
+
+    The guest's console is shown on a failure and this was not, and the job
+    log is all CI keeps: twice on x86_64 (144125426478 on master,
+    2026-12-03, and 141806912911) a boot came back after 0.4 s with exit 0
+    and not one byte of console, so whatever stopped QEMU before the
+    firmware printed anything was only ever in this file."""
+    try:
+        with open(path, "rb") as f:
+            kept = collections.deque(f, maxlen=lines)
+    except OSError:
+        return ""
+    text = b"".join(kept).decode(errors="replace").rstrip()
+    if not text:
+        return ""
+    return f"---- the last lines QEMU wrote to stderr ----\n{text}\n---- end ----"
+
+
 def outcomes(output):
     """What the guest said about each test it started.
 
@@ -468,6 +488,9 @@ class Runner:
             if len(missing) > 20:
                 print(f"  ... and {len(missing) - 20} more", flush=True)
             print(tail, flush=True)
+            host = host_tail(str(prefix) + ".host.log")
+            if host:
+                print(host, flush=True)
             print(f"Diagnostics: {guest_log} and {prefix}.host.log", flush=True)
         return status == "OK"
 

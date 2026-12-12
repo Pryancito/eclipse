@@ -1,4 +1,5 @@
 """Use guest exit markers instead of shell prompts to delimit QEMU test cases."""
+import codecs
 import os
 import re
 import shlex
@@ -28,11 +29,11 @@ import uuid
 # that far, so the marker alone is not permission to type the next one.
 #
 # The prompt is only usable as that permission if we can SEE it when it is
-# printed, and the console reader is line-buffered while `/ # ` carries no
-# newline: it surfaces only when the next line arrives, which is the echo of a
-# command already typed. A runner that can give the guest a prompt ending in a
-# newline (`scripts/linux_libc_test.py` does) points `prompt_pattern` at it and
-# turns `prompt_sync` on; the default stays the shell's own.
+# printed. The submodule's console reader is line-buffered and `/ # ` carries
+# no newline, so with it the prompt surfaced only when the next line arrived;
+# `CompletionRunner.proc_reader` hands over every byte as it comes instead. A
+# runner that knows the guest has a shell (`scripts/linux_libc_test.py` does)
+# turns `prompt_sync` on and may point `prompt_pattern` at a prompt of its own.
 PROMPT = re.compile(r"/ # ")
 PROMPT_WAIT = 5.0
 
@@ -41,7 +42,9 @@ def exit_code(output, marker):
     # The guest's console ends the marker line in "\r\r\n" (measured on the
     # x86_64 serial console, 2026-11-05): one "\r" is not enough, and with
     # `\r?$` no baremetal case ever completed -- every one was a TIMEOUT.
-    match = re.search(r"(?m)^" + re.escape(marker) + r":(\d+)\r*$", output)
+    # The newline itself is required: the console is read as it arrives, not
+    # by lines, so `...:1` may be all there is of a `...:127` so far.
+    match = re.search(r"(?m)^" + re.escape(marker) + r":(\d+)\r*\n", output)
     return int(match[1]) if match else None
 
 
@@ -56,6 +59,53 @@ def completion_runner(base, statuses):
         # What a prompt looks like on this console. Overridden by a runner that
         # has given the guest a newline-terminated one.
         prompt_pattern = PROMPT
+
+        def run_qemu(self):
+            """Start the guest with an empty console buffer, and nothing else.
+
+            The submodule's `run_qemu` sleeps 5 s, types a newline and then
+            empties the buffer until it stays empty for 0.1 s: on a guest that
+            boots in about that time (riscv64) the boot is thrown away, and
+            whoever waits for the prompt or for init's last word afterwards
+            waits for something already printed. Whoever needs the boot to be
+            over waits for it in the console, which this keeps whole."""
+            self.zcore_proc = subprocess.Popen(
+                self.run_cmdline(),
+                shell=True,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            with self.lk:
+                self.output = ""
+            self._start_reader()
+
+        def proc_reader(self):
+            """Append the guest's console to `output` as it arrives.
+
+            Not by lines, as the submodule's reader does: the shell's prompt
+            (`/ # `) ends in no newline, and a line-buffered reader holds it
+            back until the guest prints another line, which an idle shell
+            never does. `Linux Libc Test Baremetal (riscv64)` failed that way
+            22 times between 2026-12-01 and 2026-12-10, master among them:
+            the kernel's tty echoed the newlines typed at the guest before its
+            shell was up, the shell's termios set discarded them, and the
+            prompt it printed then was never followed by anything -- "no
+            guest prompt within 300s", with a console of one empty line."""
+            fd = self.zcore_proc.stdout.fileno()
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            while not self.thread_stop_flag:
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError:
+                    break
+                text = decoder.decode(chunk, final=not chunk)
+                if text:
+                    with self.lk:
+                        self.output += text
+                if not chunk:
+                    break
 
         def await_prompt(self):
             """Block until the guest shell's prompt is on screen, then clear
@@ -151,7 +201,7 @@ def completion_runner(base, statuses):
             return status
 
         def stop_qemu(self):
-            # Unblock readline before joining it; the original order could
+            # Unblock the reader before joining it; the original order could
             # leave a reader from the old process alive after a QEMU restart.
             self.thread_stop_flag = True
             if self.zcore_proc.poll() is None:

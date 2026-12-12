@@ -20,7 +20,7 @@ fn a_miss_behind_a_gate_is_not_the_answer_for_one_who_may_not_search_it() {
     // root's walk (no search question): a miss.
     let seen = epoch();
     let mut walked = Walked {
-        deps: Some(Vec::new()),
+        deps: Some(rcore_fs::vfs::Deps::default()),
         root: Some(root.clone()),
         ..Walked::default()
     };

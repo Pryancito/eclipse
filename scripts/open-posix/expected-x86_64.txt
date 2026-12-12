@@ -52,7 +52,6 @@ conformance/interfaces/mmap/11-2.run-test FAIL
 conformance/interfaces/mmap/11-3.run-test FAIL
 conformance/interfaces/mmap/11-4.run-test UNTESTED
 conformance/interfaces/mmap/18-1.run-test FAIL
-conformance/interfaces/mmap/24-1.run-test HUNG  # no hay tope vm.max_map_count: mapea hasta agotar el tiempo
 conformance/interfaces/mmap/31-1.run-test UNSUPPORTED
 conformance/interfaces/pthread_attr_getstack/1-1.run-test UNRESOLVED
 conformance/interfaces/pthread_attr_setdetachstate/2-1.run-test SIGNAL

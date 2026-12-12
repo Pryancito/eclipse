@@ -159,6 +159,27 @@ def serve(directory, port):
     return srv
 
 
+def fetch(guest, port, name, timeout=120):
+    """Copy the static tool `name` from the host's web server to the guest's
+    /tmp. True when it is there and executable.
+
+    The shell is up before the network: the e1000e driver and DHCP are
+    eclipse-init services, and a wget typed at the first prompt can still get
+    "Network is down". That cost the first case of every run (it was
+    reported as no-tool, and not printed). So try again until `timeout`."""
+    # Upper-cased by tr so the tty's echo of the typed line cannot match.
+    ok = "FETCHED-" + name.upper()
+    deadline = time.time() + timeout
+    while True:
+        got = guest.sh("cd /tmp && wget -q -O %s http://10.0.2.2:%d/%s && chmod +x %s && echo fetched-%s | tr a-z A-Z"
+                       % (name, port, name, name, name), 120)
+        if got is not None and ok in got:
+            return True
+        if got is None or time.time() > deadline or guest.proc.poll() is not None:
+            return False
+        time.sleep(5)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("cases", nargs="*", default=CASES)
@@ -185,11 +206,11 @@ def main():
             guest.stop()
             if not guest.boot():
                 results.append((case, "no-boot", "guest did not reach a shell", ""))
+                print("%-14s %-24s %s" % (case, "no-boot", "guest did not reach a shell"), flush=True)
                 continue
-            got = guest.sh("cd /tmp && wget -q -O oomstress http://10.0.2.2:%d/oomstress && chmod +x oomstress"
-                           % opts.port, 120)
-            if got is None or "oomstress" not in (guest.sh("ls /tmp", 20) or ""):
+            if not fetch(guest, opts.port, "oomstress"):
                 results.append((case, "no-tool", "wget of oomstress failed", ""))
+                print("%-14s %-24s %s" % (case, "no-tool", "wget of oomstress failed"), flush=True)
                 guest.stop()
                 continue
             booted = True

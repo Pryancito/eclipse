@@ -3034,7 +3034,7 @@ impl LinuxProcess {
             let seen = dcache::epoch();
             // What the walk looks up, so that a change to one of those
             // names drops its answer (see `dcache`).
-            walked.deps = keep.then(Vec::new);
+            walked.deps = keep.then(rcore_fs::vfs::Deps::default);
             let inode = match root.lookup_walked(path, follow_max_depth, Some(walked)) {
                 Ok(inode) => inode,
                 Err(rcore_fs::vfs::FsError::EntryNotFound) if keep => {

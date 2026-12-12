@@ -4,6 +4,8 @@
 # Usage:
 #   scripts/qemu-tlbhammer-smoke.sh [-s SMP] [-t SECONDS] [-c EXTRA_KOPTS] [-S]
 #
+# -c  more KEY=value boot options, separated by ':' like the kernel cmdline.
+#
 # -S  soak mode: after first "alive", keep running until TIMEOUT (POST-fix 10+ min).
 #
 # Success: log contains "tlbhammer: alive" and no "DIAG: shootdown starvation".
@@ -20,13 +22,13 @@ OVMF="$ROOT/rboot/OVMF.fd"
 SMP=6
 TIMEOUT=180
 SOAK=0
-EXTRA="eclipse.tlbhammer=${SMP} DEADLOCKSPINS=50000000"
+EXTRA="eclipse.tlbhammer=${SMP}:DEADLOCKSPINS=50000000"
 
 while getopts "s:t:c:S" opt; do
     case "$opt" in
-        s) SMP="$OPTARG"; EXTRA="eclipse.tlbhammer=${SMP} DEADLOCKSPINS=50000000" ;;
+        s) SMP="$OPTARG"; EXTRA="eclipse.tlbhammer=${SMP}:DEADLOCKSPINS=50000000" ;;
         t) TIMEOUT="$OPTARG" ;;
-        c) EXTRA="${EXTRA} ${OPTARG}" ;;
+        c) EXTRA="${EXTRA}:${OPTARG}" ;;
         S) SOAK=1 ;;
         *) echo "usage: $0 [-s SMP] [-t SECONDS] [-c EXTRA_KOPTS] [-S]" >&2; exit 2 ;;
     esac
@@ -59,7 +61,10 @@ mcopy -i "$ESP_IMG" -s "$ESP_DIR/EFI" ::/
 
 conf="$WORK/rboot.conf"
 cp "$ESP_DIR/EFI/Boot/rboot.conf" "$conf"
-sed -i "s#^cmdline=.*#& ${EXTRA}#" "$conf"
+# The kernel splits its command line on ':' (kernel-hal/src/common/cmdline.rs):
+# joined with a space, the extras became part of the last option's value and
+# the hammer never switched on.
+sed -i "s#^cmdline=.*#&:${EXTRA}#" "$conf"
 mcopy -o -i "$ESP_IMG" "$conf" ::/EFI/Boot/rboot.conf
 echo "$0: cmdline extras: $EXTRA" >&2
 

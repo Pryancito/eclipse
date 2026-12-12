@@ -34,9 +34,10 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use hashbrown::hash_map::Entry as MapEntry;
 use hashbrown::HashMap;
 use lock::Mutex;
-use rcore_fs::vfs::{INode, Walked};
+use rcore_fs::vfs::{Deps, INode, Walked};
 
 /// Moves on with every change of a name or of the whole namespace; see the
 /// module doc.
@@ -72,15 +73,65 @@ pub fn nofollow_key(path: &str) -> String {
 }
 
 /// What a walk depended on: a name looked up in the directory `(dev,
-/// inode)`, in lower case (see [`dep`]).
-type Dep = (usize, usize, String);
+/// inode)`, kept as a hash of the name in lower case (see [`dep`]).
+///
+/// A hash and not the name: a stored walk used to copy every name it looked
+/// up into the index, which was most of why a `stat` of a file the cache had
+/// not seen got slower with the index (#3138). Two names with one hash only
+/// make a change to one of them drop the other's paths too, and a dropped
+/// path only costs a walk.
+type Dep = (usize, usize, u64);
 
 /// The [`Dep`] for `name` in the directory `(dev, inode)`. In lower case:
 /// on FAT, `FOO` is the file `foo` that an `unlink("foo")` removes, so
 /// names that differ only in case are one name here. On a filesystem that
 /// tells them apart that only drops an entry more than needed.
 fn dep(dev: usize, inode: usize, name: &str) -> Dep {
-    (dev, inode, name.to_lowercase())
+    (dev, inode, fold_hash(name))
+}
+
+/// FNV-1a over `name` in lower case, with nothing allocated for it.
+fn fold_hash(name: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |b: u8| {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    if name.is_ascii() {
+        name.bytes().for_each(|b| eat(b.to_ascii_lowercase()));
+    } else {
+        let mut utf8 = [0u8; 4];
+        for c in name.chars().flat_map(char::to_lowercase) {
+            c.encode_utf8(&mut utf8).bytes().for_each(&mut eat);
+        }
+    }
+    h
+}
+
+/// The paths stored for one [`Dep`]. Most names are looked up by one stored
+/// walk only (a file's own name), so that one needs no list of its own.
+enum Paths {
+    One(Arc<str>),
+    Many(Vec<Arc<str>>),
+}
+
+impl Paths {
+    fn push(&mut self, path: Arc<str>) {
+        match self {
+            Paths::One(first) => {
+                let first = first.clone();
+                *self = Paths::Many(alloc::vec![first, path]);
+            }
+            Paths::Many(v) => v.push(path),
+        }
+    }
+
+    fn as_slice(&self) -> &[Arc<str>] {
+        match self {
+            Paths::One(p) => core::slice::from_ref(p),
+            Paths::Many(v) => v,
+        }
+    }
 }
 
 /// An inode, the root the walk that found it started from, and its name
@@ -121,11 +172,13 @@ enum Slot {
 struct Inner {
     /// [`CLEARS`] the map contents belong to; a mismatch clears the map.
     clears: u64,
-    map: HashMap<String, Slot>,
+    map: HashMap<Arc<str>, Slot>,
     /// The paths whose walk looked each name up. Not kept exact: an entry
     /// dropped or put in again leaves its old paths here, and dropping a
-    /// path for one of them only costs a walk. Emptied with the map.
-    by_dep: HashMap<Dep, Vec<String>>,
+    /// path for one of them only costs a walk. Emptied with the map. The
+    /// path is the map's own key, shared: one allocation for a stored walk,
+    /// not one more for each name it looked up.
+    by_dep: HashMap<Dep, Paths>,
     /// How many paths `by_dep` holds, all lists together.
     indexed: usize,
 }
@@ -136,8 +189,8 @@ struct Inner {
 /// and syncs it, which on a served disk parks this task, and `CACHE` is an
 /// interrupts-off spin lock.
 struct Stale {
-    _map: HashMap<String, Slot>,
-    _by_dep: HashMap<Dep, Vec<String>>,
+    _map: HashMap<Arc<str>, Slot>,
+    _by_dep: HashMap<Dep, Paths>,
 }
 
 impl Inner {
@@ -213,8 +266,9 @@ pub fn invalidate_name(dir: &Arc<dyn INode>, name: &str) {
         }
         match c.by_dep.remove(&dep) {
             Some(paths) => {
+                let paths = paths.as_slice();
                 c.indexed -= paths.len();
-                paths.iter().filter_map(|p| c.map.remove(p)).collect()
+                paths.iter().filter_map(|p| c.map.remove(&**p)).collect()
             }
             None => Vec::new(),
         }
@@ -234,7 +288,7 @@ pub fn invalidate_name(dir: &Arc<dyn INode>, name: &str) {
 pub fn forget_where(which: &dyn Fn(&Arc<dyn INode>) -> bool) {
     let gone: Vec<Slot> = {
         let mut c = CACHE.lock();
-        let keys: Vec<String> = c
+        let keys: Vec<Arc<str>> = c
             .map
             .iter()
             .filter(|(_, slot)| match slot {
@@ -243,7 +297,7 @@ pub fn forget_where(which: &dyn Fn(&Arc<dyn INode>) -> bool) {
             })
             .map(|(k, _)| k.clone())
             .collect();
-        keys.iter().filter_map(|k| c.map.remove(k)).collect()
+        keys.iter().filter_map(|k| c.map.remove(&**k)).collect()
     };
     drop(gone);
 }
@@ -387,16 +441,24 @@ fn admit(seen: Option<u64>) -> (Option<lock::MutexGuard<'static, Inner>>, Option
 impl Inner {
     /// `slot` for `path`, found by looking `deps` up. The entry it replaced
     /// comes back, to be dropped with the lock let go (see [`Stale`]).
+    ///
+    /// It allocates the path once and nothing for the names: a `stat` of a
+    /// new file stores a walk of every component of its path, and a copy of
+    /// the path and of each name for each of them made such a `stat` ~12 %
+    /// slower than before the index (#3138).
     #[must_use]
-    fn insert(&mut self, path: &str, slot: Slot, deps: &[Dep]) -> Option<Slot> {
-        for (dev, inode, name) in deps {
-            self.by_dep
-                .entry(dep(*dev, *inode, name))
-                .or_default()
-                .push(String::from(path));
+    fn insert(&mut self, path: &str, slot: Slot, deps: &Deps) -> Option<Slot> {
+        let path: Arc<str> = Arc::from(path);
+        for (dev, inode, name) in deps.iter() {
+            match self.by_dep.entry(dep(dev, inode, name)) {
+                MapEntry::Occupied(mut e) => e.get_mut().push(path.clone()),
+                MapEntry::Vacant(e) => {
+                    e.insert(Paths::One(path.clone()));
+                }
+            }
             self.indexed += 1;
         }
-        self.map.insert(String::from(path), slot)
+        self.map.insert(path, slot)
     }
 }
 
@@ -413,9 +475,10 @@ fn store_found(
     // A walk that did not say what it looked up could never be dropped;
     // only the test `put` (no `seen`) stores one, with nothing to drop it
     // but `invalidate`.
+    let none = Deps::default();
     let deps = match (&walked.deps, seen) {
-        (Some(deps), _) => &deps[..],
-        (None, None) => &[],
+        (Some(deps), _) => deps,
+        (None, None) => &none,
         (None, Some(_)) => return,
     };
     let (c, stale) = admit(seen);
@@ -458,3 +521,41 @@ pub(crate) mod test_globals {
 mod absent_gate_tests;
 #[cfg(test)]
 mod epoch_tests;
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    /// The index keys a name by a hash of it in lower case, with nothing
+    /// allocated: `FOO` on FAT is the `foo` an `unlink("foo")` removes, in
+    /// ASCII and outside it.
+    #[test]
+    fn a_name_and_its_case_are_one_key() {
+        assert_eq!(dep(1, 2, "Eb_000001"), dep(1, 2, "eb_000001"));
+        assert_eq!(dep(1, 2, "ÁRBOL"), dep(1, 2, "árbol"));
+        assert_ne!(dep(1, 2, "a"), dep(1, 2, "b"));
+        assert_ne!(dep(1, 2, "a"), dep(1, 3, "a"));
+        assert_ne!(dep(1, 2, "ab"), dep(1, 2, "a"));
+    }
+
+    #[test]
+    fn one_path_needs_no_list_and_a_second_makes_one() {
+        let mut p = Paths::One(Arc::from("/a"));
+        assert_eq!(p.as_slice().len(), 1);
+        p.push(Arc::from("/b"));
+        p.push(Arc::from("/c"));
+        let got: Vec<&str> = p.as_slice().iter().map(|s| &**s).collect();
+        assert_eq!(got, ["/a", "/b", "/c"]);
+    }
+
+    #[test]
+    fn deps_give_back_each_lookup_in_order() {
+        let mut d = Deps::default();
+        d.push(1, 2, "mnt");
+        d.push(1, 7, "");
+        d.push(3, 4, "eb_000001");
+        let got: Vec<(usize, usize, &str)> = d.iter().collect();
+        assert_eq!(got, [(1, 2, "mnt"), (1, 7, ""), (3, 4, "eb_000001")]);
+        assert_eq!(d.len(), 3);
+    }
+}

@@ -317,12 +317,16 @@ impl<T, P: Policy> UserPtr<T, P> {
 
     /// [`check_len_for`](Self::check_len_for) without the alignment
     /// requirement: for a copy that goes through bytes and so has none.
+    ///
+    /// One question to the address space, as `check_len_for` asks:
+    /// `check_user_access` already answers `false` for a range with any byte
+    /// unmapped (every handler's is `check_user_range` and more). This also
+    /// asked `check_user_range` after it, a second walk of the vmar that
+    /// could never refuse; since native `rt_sigprocmask` copies go through
+    /// here (1aed1cd93) the two walks made it ~20 % slower.
     fn check_len_for_unaligned(&self, count: usize, access: MMUFlags) -> Result<()> {
         let bytes = self.user_bytes_with(count, 1)?;
         if !crate::KHANDLER.check_user_access(self.0 as usize, bytes, access) {
-            return Err(Error::InvalidPointer);
-        }
-        if !crate::KHANDLER.check_user_range(self.0 as usize, bytes) {
             return Err(Error::InvalidPointer);
         }
         Ok(())
