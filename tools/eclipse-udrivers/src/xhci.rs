@@ -2753,9 +2753,22 @@ impl Xhci {
     }
 
     /// Whether events wait that [`Xhci::service`] has not taken: ones a
-    /// command or a control transfer set aside after it.
+    /// command or a control transfer set aside after it, and ones still on
+    /// the event ring. Those came after the last one a disk's command
+    /// waited for, while [`Xhci::quiet`] held the interrupt back: the
+    /// interrupter's IP was set then, and with it EHB, so no later event
+    /// sets IP again until the ring is read; a controller that does not
+    /// interrupt for an IP already set when IE comes back on would leave
+    /// every key after that unread until something else read the ring.
     pub fn pending(&self) -> bool {
-        !self.stash.is_empty()
+        !self.stash.is_empty() || self.event_waits()
+    }
+
+    /// Whether the event ring has an entry not yet taken.
+    fn event_waits(&self) -> bool {
+        // SAFETY: entry `deq` of the event ring.
+        let w3 = unsafe { ptr::read_volatile(self.events.add(self.ev.deq).cast::<u32>().add(3)) };
+        (w3 & TRB_CYCLE != 0) == self.ev.cycle
     }
 
     /// Whether a device on `port` is driven.

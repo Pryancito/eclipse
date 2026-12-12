@@ -743,3 +743,16 @@ fn a_missed_service_only_queues_the_buffer_again() {
     assert_eq!(f.next_command(), cmd_before, "no command for it");
     assert_eq!(f.ep(k).pending.len(), IN_FLIGHT);
 }
+
+#[test]
+fn an_event_left_on_the_ring_is_pending() {
+    let mut f = fake(64 * 1024);
+    assert!(!f.x.pending());
+    // An event that came after the last one a disk's command took, while
+    // its interrupt was held back: whoever let go of the controller must
+    // still see it waits.
+    f.transfer(2, 3, 0x1000, CC_SUCCESS);
+    assert!(f.x.pending());
+    f.x.service();
+    assert!(!f.x.pending());
+}
