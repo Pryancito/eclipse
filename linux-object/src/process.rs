@@ -1405,10 +1405,12 @@ pub struct LinuxProcess {
 struct LinuxProcessInner {
     /// Execute path
     execute_path: String,
-    /// argv as `execve` was handed it (`/proc/<pid>/cmdline` without an `arg_area`)
-    cmdline: Vec<String>,
+    /// argv as `execve` was handed it (`/proc/<pid>/cmdline` without an
+    /// `arg_area`). Shared, like `auxv`: a fork copies it under this
+    /// IRQ-off lock, and that copy is a refcount bump, not argv's strings.
+    cmdline: Arc<[String]>,
     /// Environment as of the last `execve` (`environ`, likewise)
-    environ: Vec<String>,
+    environ: Arc<[String]>,
     /// Where the image keeps both of those in its memory.
     arg_area: Option<crate::loader::ArgArea>,
     /// Where its code, data, break and stack start (`/proc/<pid>/stat`).
@@ -2976,6 +2978,14 @@ impl LinuxProcess {
         Ok(inner.files.clone())
     }
 
+    /// The open descriptor numbers, in order: what a listing of
+    /// `/proc/<pid>/fd` walks, without cloning every open file's `Arc`.
+    pub fn fd_numbers(&self) -> Vec<FileDesc> {
+        let mut fds: Vec<FileDesc> = self.inner.lock().files.keys().copied().collect();
+        fds.sort_unstable();
+        fds
+    }
+
     /// How many descriptors are open.
     pub fn file_count(&self) -> usize {
         self.inner.lock().files.len()
@@ -3006,9 +3016,7 @@ impl LinuxProcess {
                 inner.note_fd_freed(fd, &f);
                 removed = Some(f);
             }
-            let forget = removed
-                .as_ref()
-                .map(|f| inner.epoll_forget_plan(vec![(fd, f.clone())]));
+            let forget = removed.as_ref().map(|f| inner.epoll_forget_one(fd, f));
             (removed, forget)
         };
         // Dropped first: the plan's run may collect unix sockets (`gc`).
@@ -3039,6 +3047,17 @@ impl LinuxProcess {
 
     /// Close all file descriptors between `first` and `last`.
     pub fn close_range(&self, first: FileDesc, last: FileDesc) {
+        self.close_range_with(first, last, |_| {})
+    }
+
+    /// [`Self::close_range`], showing `closing` each file it removed, after
+    /// the table lock is released (`close_range(2)` drops record locks).
+    pub fn close_range_with(
+        &self,
+        first: FileDesc,
+        last: FileDesc,
+        mut closing: impl FnMut(&Arc<dyn FileLike>),
+    ) {
         // Collect the removed files and drop them only after `inner` is
         // released — see `close_file` for the re-entrancy deadlock this avoids.
         let (removed, forget): (Vec<(FileDesc, Arc<dyn FileLike>)>, _) = {
@@ -3059,6 +3078,7 @@ impl LinuxProcess {
             (removed, forget)
         };
         for (fd, f) in removed {
+            closing(&f);
             // DRM diagnostics: see fs::drm_fd_desc.
             if let Some(desc) = crate::fs::drm_fd_desc(&f) {
                 debug!("[drm] fd {:?} ({}) closed by close_range", fd, desc);
@@ -4047,22 +4067,24 @@ impl LinuxProcess {
     }
 
     /// Set argv for `/proc/<pid>/cmdline`.
-    pub fn set_cmdline(&self, args: Vec<String>) {
+    pub fn set_cmdline(&self, args: impl Into<Arc<[String]>>) {
+        let args = args.into();
         self.inner.lock().cmdline = args;
     }
 
     /// Get argv.
-    pub fn cmdline(&self) -> Vec<String> {
+    pub fn cmdline(&self) -> Arc<[String]> {
         self.inner.lock().cmdline.clone()
     }
 
     /// Set the environment for `/proc/<pid>/environ` (captured at `execve`).
-    pub fn set_environ(&self, envs: Vec<String>) {
+    pub fn set_environ(&self, envs: impl Into<Arc<[String]>>) {
+        let envs = envs.into();
         self.inner.lock().environ = envs;
     }
 
     /// Get the environment as captured at the last `execve`.
-    pub fn environ(&self) -> Vec<String> {
+    pub fn environ(&self) -> Arc<[String]> {
         self.inner.lock().environ.clone()
     }
 
@@ -4188,6 +4210,12 @@ impl LinuxProcess {
 
     /// Close file that FD_CLOEXEC is set
     pub fn remove_cloexec_files(&self) {
+        self.remove_cloexec_files_with(|_| {})
+    }
+
+    /// [`Self::remove_cloexec_files`], showing `closing` each file it
+    /// removed, after the table lock is released.
+    pub fn remove_cloexec_files_with(&self, mut closing: impl FnMut(&Arc<dyn FileLike>)) {
         // Remove under the lock, DROP outside it — see `close_file` for the
         // re-entrancy deadlock this avoids.
         type RemovedFds = Vec<(FileDesc, Arc<dyn FileLike>)>;
@@ -4214,6 +4242,7 @@ impl LinuxProcess {
             (removed, forget, inner.execute_path.clone())
         };
         for (fd, f) in removed {
+            closing(&f);
             // DRM diagnostics: removal of a DRM/dmabuf fd — see
             // fs::drm_fd_desc. debug level: this is NORMAL CLOEXEC behavior
             // (it fires on every execve of a process holding DRM fds); it

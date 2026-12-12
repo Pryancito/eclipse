@@ -1650,6 +1650,7 @@ mod signal_tests {
             sp: 0x1000,
             flags,
             size,
+            pad: Default::default(),
         }
     }
 
@@ -2207,6 +2208,7 @@ mod benches {
             sp: 0x7fff_0000_0000,
             flags: SignalStackFlags::empty(),
             size: 64 * 1024,
+            pad: Default::default(),
         };
         b.iter(|| black_box(check_sigaltstack(black_box(ss), black_box(false))));
     }
@@ -2219,6 +2221,7 @@ mod benches {
             sp: 0x7fff_0000_0000,
             flags: SignalStackFlags::empty(),
             size: 1,
+            pad: Default::default(),
         };
         b.iter(|| black_box(check_sigaltstack(black_box(ss), black_box(true))));
     }

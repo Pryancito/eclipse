@@ -118,6 +118,9 @@ exit
 exit_group
 fork
 vfork
+// No arguments at all: it finishes the relative sleep a stop cut short,
+// from what the thread kept (`compat32::restart`).
+restart_syscall
 
 // --- directory and attribute calls whose structures are fixed-width in both
 // ABIs by design: `linux_dirent64` spells its `d_ino`/`d_off` `__u64`, and

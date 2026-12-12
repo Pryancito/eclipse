@@ -190,6 +190,7 @@ impl MsgQueue {
                         __seq: 0,
                         __pad1: 0,
                         __pad2: 0,
+                        __pad0: Default::default(),
                     },
                     stime: 0,
                     rtime: 0,

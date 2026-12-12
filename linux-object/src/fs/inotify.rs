@@ -299,6 +299,23 @@ impl FileLike for Inotify {
         crate::sync::wait_for_event(bus, Event::READABLE).await?;
         self.poll(_events)
     }
+
+    /// A readiness subscription on the (silent) eventbus, as `EventFd` has:
+    /// without one, `poll`/`epoll_wait` on a set holding an inotify fd --
+    /// every GTK app and labwc have one -- kept the whole set on the 4 ms
+    /// re-scan tick, for an fd that never becomes ready.
+    fn subscribe_readiness(
+        &self,
+        events: PollEvents,
+        waker: &core::task::Waker,
+    ) -> Option<crate::sync::ReadinessSub> {
+        let mask = super::poll_events_to_bus_mask(events);
+        Some(crate::sync::subscribe_readiness_on(
+            &self.eventbus,
+            mask,
+            waker,
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -330,6 +347,25 @@ mod tests {
         assert!(i.flags().non_block());
         let mut buf = [0u8; 64];
         assert_eq!(block_on(i.read(&mut buf)), Err(LxError::EAGAIN));
+    }
+
+    /// An inotify fd parks a readiness subscription, so an epoll set holding
+    /// one is covered and not kept on the short re-scan tick; it never fires.
+    #[test]
+    fn an_inotify_fd_takes_a_readiness_subscription_that_stays_quiet() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        struct Count(AtomicUsize);
+        impl alloc::task::Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let count = Arc::new(Count(AtomicUsize::new(0)));
+        let waker = core::task::Waker::from(count.clone());
+        let i = inotify(OpenFlags::empty());
+        let sub = i.subscribe_readiness(PollEvents::IN, &waker);
+        assert!(sub.is_some());
+        assert_eq!(count.0.load(Ordering::SeqCst), 0);
     }
 
     fn watched(i: &Inotify) -> alloc::vec::Vec<(i32, String, u32)> {

@@ -379,3 +379,35 @@ fn a_handler_over_a_relative_sleep_leaves_it_eintr() {
     );
     assert_eq!(slot, None);
 }
+
+/// A 32-bit process's syscall is restartable too: its `read` (3, which is
+/// `close` natively) waits for `SA_RESTART` and is made again as 3 in
+/// `eax`, and a relative `nanosleep` (162) goes on past a stop as i386's
+/// `restart_syscall`, 0, not the native 219. Before, nothing was recorded
+/// and every one came back `EINTR`.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn an_i386_syscall_is_made_again_with_its_i386_number() {
+    const I386_READ: usize = 3;
+    const I386_NANOSLEEP: usize = 162;
+    let read = Interrupted::after_i386(I386_READ, &ARGS, eintr()).unwrap();
+    assert_eq!(read.num, I386_READ);
+    assert_eq!(read.by_handler, ByHandler::WithSaRestart);
+    let mut ctx = read_cut_short();
+    let mut slot = Some(read);
+    Interrupted::enter_handler(&mut slot, &handler(SignalActionFlags::RESTART), &mut ctx);
+    assert_eq!(ctx.general().rax, I386_READ);
+    assert_eq!(ctx.get_field(UserContextField::InstrPointer), AT);
+
+    let sleep = Interrupted::after_i386(I386_NANOSLEEP, &[0x7ff0_2000, 0, 0, 0, 0, 0], eintr());
+    let mut slot = sleep;
+    assert_eq!(slot.map(|s| s.num), Some(0), "i386 restart_syscall");
+    let mut ctx = read_cut_short();
+    Interrupted::no_handler_ran(&mut slot);
+    Interrupted::leave(&mut slot, &mut ctx);
+    assert_eq!(ctx.general().rax, 0);
+
+    assert_eq!(Interrupted::after_i386(I386_READ, &ARGS, 1), None);
+    // `socketcall` keeps its arguments in memory: never made again.
+    assert_eq!(Interrupted::after_i386(102, &ARGS, eintr()), None);
+}

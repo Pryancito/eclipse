@@ -29,6 +29,7 @@ fn a_process(pid: u64) -> Arc<Process> {
 fn dir(proc: &Arc<Process>) -> ProcFdInfoDir {
     ProcFdInfoDir {
         process: proc.clone(),
+        listing: Default::default(),
     }
 }
 

@@ -1035,6 +1035,9 @@ struct Kept {
     /// The `ready` its subscription holds, when it has one: a poll that
     /// agrees with it and takes no new one leaves nothing to store.
     ready: Option<bool>,
+    /// The stored [`EdgeState`] of an edge-triggered entry, taken with the
+    /// snapshot: copying the one entry, not the whole `edge` map per look.
+    edge: Option<EdgeState>,
 }
 
 impl Epoll {
@@ -1086,7 +1089,7 @@ impl Epoll {
             // and a wait that misses it never pumps the network stack. Asked
             // of every entry, the ones a quick look passes too: a quiet
             // socket only wakes once the stack is pumped.
-            let (interest_list, edges, watch_net, watch_interactive, watch_input) = {
+            let (interest_list, watch_net, watch_interactive, watch_input) = {
                 let inner = self.inner.lock();
                 let n = inner.interest_list.len();
                 let mut list: Vec<Watched> = Vec::new();
@@ -1098,6 +1101,7 @@ impl Epoll {
                 }
                 let (mut net, mut interactive, mut input) = (false, false, false);
                 let mut armed = inner.armed.iter().peekable();
+                let mut stored_edges = inner.edge.iter().peekable();
                 for (fd, (event, file)) in &inner.interest_list {
                     if file.is_socket() {
                         net = true;
@@ -1116,13 +1120,26 @@ impl Epoll {
                     if quick && level && (event.events == 0 || entry.is_some_and(|a| a.quiet())) {
                         continue;
                     }
+                    // Both maps are in fd order: walk them with a cursor.
+                    let edge = if level {
+                        None
+                    } else {
+                        while stored_edges.peek().is_some_and(|(k, _)| *k < fd) {
+                            stored_edges.next();
+                        }
+                        stored_edges
+                            .peek()
+                            .filter(|(k, _)| *k == fd)
+                            .map(|(_, e)| **e)
+                    };
                     let kept = Kept {
                         arm: level && event.events != 0 && entry.is_none_or(|a| a.fired()),
                         ready: entry.map(|a| a.ready),
+                        edge,
                     };
                     list.push((*fd, *event, file.clone(), kept));
                 }
-                (list, inner.edge.clone(), net, interactive, input)
+                (list, net, interactive, input)
             };
             // (`watch_hid`, below, is asked only once the scan found nothing
             // and the wait is about to sleep: a call that returns at once has
@@ -1219,12 +1236,8 @@ impl Epoll {
                     // `UNCOUNTED_SEQ`, leaving `edge_step` the level alone to
                     // go on. See it for why that beats reporting the entry by
                     // level.
-                    let (report, state) = edge_step(
-                        edges.get(fd).copied(),
-                        seq.unwrap_or(UNCOUNTED_SEQ),
-                        ready,
-                        now,
-                    );
+                    let (report, state) =
+                        edge_step(kept.edge, seq.unwrap_or(UNCOUNTED_SEQ), ready, now);
                     scanned_edges.push((*fd, file.clone(), state, seq.is_some()));
                     if !report {
                         if ready != 0 {
@@ -1315,11 +1328,17 @@ impl Epoll {
             // An `epoll_ctl` from another thread changes what this wait
             // should be watching: re-snapshot when it happens.
             subs.push(self.subscribe_change(&waker, changes_seen));
+            // `scanned_edges` was filled in `interest_list`'s (fd) order:
+            // walk it with a cursor instead of searching it per entry.
+            let mut scanned_cursor = scanned_edges.iter().peekable();
             for (fd, event, file, _) in &interest_list {
                 let interest = PollEvents::from_bits_truncate(event.events as u16);
-                let edge = scanned_edges
-                    .iter()
-                    .find(|(f, _, _, _)| f == fd)
+                while scanned_cursor.peek().is_some_and(|(f, _, _, _)| f < fd) {
+                    scanned_cursor.next();
+                }
+                let edge = scanned_cursor
+                    .peek()
+                    .filter(|(f, _, _, _)| f == fd)
                     .map(|(_, _, state, counted)| (*state, *counted));
                 let sub = match edge {
                     // Counted: park on the file's next publication, which is

@@ -1320,9 +1320,16 @@ impl Syscall<'_> {
         }
     }
 
-    /// unkown syscalls, currently is similar to unimplemented syscalls but emit an error
+    /// A syscall the table names with nothing behind it (`seccomp`,
+    /// `io_uring_*`, `bpf`, `keyctl`, `pkey_*`, `userfaultfd`, `fanotify_*`,
+    /// ...): `ENOSYS`, as a number outside the table gets. Reported once per
+    /// number ([`first_report_of_unknown`]): the `error!` it printed on every
+    /// call cost ~1.3 ms on the serial console, each time a libc or a
+    /// sandbox probed for one of them.
     fn unknown_syscall(&mut self, sys_type: Sys) -> SysResult {
-        error!("unknown syscall: {:?}.", sys_type);
+        if first_report_of_unknown(sys_type as u32) {
+            error!("unknown syscall: {:?} (reported once per number)", sys_type);
+        }
         Err(LxError::ENOSYS)
     }
 

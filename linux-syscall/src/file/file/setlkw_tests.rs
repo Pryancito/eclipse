@@ -63,3 +63,102 @@ fn a_kill_ends_an_f_setlkw_wait() {
     });
     assert_eq!(got, Err(LxError::EINTR));
 }
+
+/// Open a file of the process's own and say what the lock table keys it by.
+async fn open_keyed(
+    sys: &Syscall<'_>,
+    path: &'static [u8],
+) -> LxResult<(FileDesc, (usize, usize))> {
+    let fd = sys.sys_openat(
+        FileDesc::CWD,
+        UserInPtr::from(path.as_ptr() as usize),
+        O_RDWR | O_CREAT,
+        0o600,
+    )?;
+    let fd = FileDesc::from(fd as i32);
+    let meta = sys.linux_process().get_file(fd)?.metadata()?;
+    Ok((fd, (meta.dev, meta.inode)))
+}
+
+fn exclusive(owner: KoID, start: u64, end: u64) -> LockRequest {
+    LockRequest {
+        exclusive: true,
+        start,
+        end,
+        owner,
+        ofd: false,
+    }
+}
+
+/// Two processes, each holding the byte the other one waits for: the
+/// second to ask is told `EDEADLK` (`posix_locks_deadlock`) rather than
+/// both sleeping for good. Before, the wait never ended, so a kill after a
+/// while is what ended it here, and the answer was `EINTR`.
+#[test]
+fn an_f_setlkw_that_would_close_a_cycle_is_edeadlk() {
+    let proc = a_process(46_321);
+    let other = a_process(46_322);
+    let killer = proc.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(3));
+        killer.exit(137);
+    });
+    let got = on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            let (fd, key) = open_keyed(sys, b"/deadlk\0").await?;
+            let me = sys.zircon_process().id();
+            // Mine: byte 0. The other's: byte 1, and it sleeps waiting for
+            // byte 0.
+            assert!(record_lock::setlk(key, &exclusive(me, 0, 1), false).unwrap());
+            assert!(record_lock::setlk(key, &exclusive(other.id(), 1, 2), false).unwrap());
+            let mut theirs = record_lock::LockWait::new(key, exclusive(other.id(), 0, 1));
+            assert!(!theirs.attempt().unwrap(), "byte 0 is mine");
+            let fl = Flock {
+                l_type: F_WRLCK,
+                l_start: 1,
+                l_len: 1,
+                ..Flock::default()
+            };
+            let got = sys
+                .sys_fcntl(fd, F_SETLKW, &fl as *const Flock as usize)
+                .await;
+            // Once the other gives up its wait, the same request just sleeps
+            // (and a release of byte 1 hands it over).
+            drop(theirs);
+            record_lock::release_owner(other.id());
+            assert_eq!(
+                sys.sys_fcntl(fd, F_SETLKW, &fl as *const Flock as usize)
+                    .await,
+                Ok(0)
+            );
+            got
+        })
+    });
+    assert_eq!(got, Err(LxError::EDEADLK));
+}
+
+/// A waiter is woken by the release itself, not by a timer that looks.
+/// The holder lets go from another thread; the waiter takes the lock.
+#[test]
+fn an_f_setlkw_wakes_when_the_lock_in_its_way_goes() {
+    let proc = a_process(46_331);
+    let holder = a_process(46_332);
+    let got = on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            let (fd, key) = open_keyed(sys, b"/wake\0").await?;
+            let who = holder.id();
+            assert!(record_lock::setlk(key, &exclusive(who, 0, u64::MAX), false).unwrap());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                record_lock::setlk(key, &exclusive(who, 0, u64::MAX), true).unwrap();
+            });
+            let fl = Flock {
+                l_type: F_WRLCK,
+                ..Flock::default()
+            };
+            sys.sys_fcntl(fd, F_SETLKW, &fl as *const Flock as usize)
+                .await
+        })
+    });
+    assert_eq!(got, Ok(0));
+}

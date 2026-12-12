@@ -17,9 +17,17 @@ use linux_object::{
 /// and `sendmsg` before they touch the socket.
 mod hunter_firewall;
 
+/// AF_UNIX pathnames: absolute registry keys, the socket's node, and the
+/// permission to reach it.
+mod unix_path;
+
 /// `socket`/`socketpair` of a type or family that is not served.
 #[cfg(test)]
 mod socket_create_tests;
+
+/// `recvfrom` takes a whole message as big as `recvmsg` does.
+#[cfg(test)]
+mod recvfrom_cap_tests;
 #[cfg(test)]
 mod sockopt_roundtrip_tests;
 use hunter::firewall::Direction as NetDirection;
@@ -162,9 +170,9 @@ fn ucred_of(pid: i32) -> [u8; 12] {
 /// with credentials changes them. An all-zero answer said uid 0, root, to
 /// anything that authorises by `SO_PEERCRED`; inventing pid 1 before that made
 /// seatd treat random TCP sockets as init.
-fn peercred_bytes(peer_pid: Option<i32>) -> [u8; 12] {
-    match peer_pid {
-        Some(pid) => ucred_of(pid),
+fn peercred_bytes(peer: Option<[u8; 12]>) -> [u8; 12] {
+    match peer {
+        Some(cred) => cred,
         None => {
             let mut bytes = [0u8; 12];
             bytes[4..8].copy_from_slice(&u32::MAX.to_ne_bytes());
@@ -172,6 +180,18 @@ fn peercred_bytes(peer_pid: Option<i32>) -> [u8; 12] {
             bytes
         }
     }
+}
+
+/// The peer's `struct ucred` for `SO_PEERCRED` and the `SCM_CREDENTIALS`
+/// fallback: the snapshot the socket took when it was wired (`sk_peer_cred`).
+/// Reading the peer process's credentials at query time instead let a
+/// client connect, `exec` a setuid binary, and be taken for root. Only an
+/// end that could take no snapshot (wired outside any process) falls back
+/// to its peer's creator.
+fn peer_cred_of(socket: &dyn Socket) -> Option<[u8; 12]> {
+    socket
+        .peer_cred()
+        .or_else(|| socket.peer_pid().map(ucred_of))
 }
 
 fn write_sockopt_out(
@@ -771,45 +791,19 @@ impl Syscall<'_> {
 
         if let Endpoint::Unix(path) = &endpoint {
             if let Ok(client) = file_like.clone().downcast_arc::<UnixSocketState>() {
+                // The name as the registry keys it, once the caller may
+                // reach the socket's node (`unix_find_bsd`).
+                let key = self.unix_reach(path)?;
+                let path = &key;
                 // A datagram socket's connect only names a default
                 // destination (`unix_dgram_connect`): no listener, no accept.
                 if client.sock_type() == SocketType::SOCK_DGRAM {
                     client.connect_dgram(path)?;
                     return Ok(0);
                 }
-                // `unix_find_other` matches the socket type before anything
-                // asks whether it listens: a stream connecting to a datagram
-                // socket's address is `EPROTOTYPE`, not `ECONNREFUSED`.
-                if let Some(other) = UnixSocketState::lookup(path) {
-                    if other.sock_type() != client.sock_type() {
-                        return Err(LxError::EPROTOTYPE);
-                    }
-                }
-                // `unix_stream_connect`: already connected (or a listener)
-                // is `EISCONN`. Without the check a second `connect` rewired
-                // the peer and queued another accept silently.
-                client.may_connect()?;
-                // ENOENT / ECONNREFUSED exactly as `UnixSocketState::
-                // resolve_listener` decides (pathname vs abstract, bound
-                // but not listening): this fast path is the one every
-                // AF_UNIX connect(2) takes, so the rule must live in the
-                // shared helper, not be re-derived here.
-                let server = UnixSocketState::resolve_listener(path)?;
-                // Establish the connection now: create the server's end,
-                // wire it to the client, and queue it for accept(). Wiring
-                // at connect time (rather than in accept) lets the client
-                // send its first bytes — e.g. the X11 handshake — before
-                // the server has accepted, instead of getting ENOTCONN.
-                let server_side = UnixSocketState::new();
-                server_side.set_path(server.bound_path());
-                server_side.set_socket_type(server.sock_type());
-                // The client's SO_PEERCRED reads this end's owner. Left at 0
-                // it named no process, so the client saw uid -1: Abyss's
-                // ec-ipc refuses a socket "owned by uid 4294967295, not 0",
-                // and the bar and Settings never reached the compositor.
-                server_side.set_owner_pid(server.owner_pid());
-                UnixSocketState::connect_pair(&client, &server_side);
-                server.push_accept(server_side);
+                // Type, state, errno split, backlog and the wiring itself:
+                // one place, under the listener's lock.
+                UnixSocketState::connect_stream(&client, path).await?;
                 return Ok(0);
             }
         }
@@ -928,7 +922,7 @@ impl Syscall<'_> {
                 // polkit and logind decide who a client IS from this answer.
                 if optname == SO_PEERCRED {
                     let file_like = self.linux_process().get_file_like(sockfd.into())?;
-                    let peer = file_like.as_socket().ok().and_then(|s| s.peer_pid());
+                    let peer = file_like.as_socket().ok().and_then(peer_cred_of);
                     return write_sockopt_out(out, optval, optlen, &peercred_bytes(peer));
                 }
                 // SO_TYPE (3): SOCK_STREAM / SOCK_DGRAM / ... Python's `ssl`
@@ -1294,7 +1288,7 @@ impl Syscall<'_> {
                 sockaddr_to_endpoint(read_sockaddr(dest_addr.as_addr(), addrlen)?, addrlen)?;
             info!("sys_sendto: sockfd:{:?}, endpoint:{:?}", sockfd, endpoint);
             self.hunter_net_gate(NetDirection::Out, &endpoint).await?;
-            Some(endpoint)
+            Some(self.unix_reach_endpoint(endpoint)?)
         };
         // Return the socket's ACTUAL queued byte count, not the full requested
         // `len`. TCP `write()` can perform a short write (queues min(len, free TX
@@ -1330,14 +1324,10 @@ impl Syscall<'_> {
             sockfd, buf, len, flags, src_addr, addrlen
         );
         let file_like = self.linux_process().get_file_like(sockfd.into())?;
-        let old_flags = file_like.flags();
-        let force_nonblock =
-            (flags & MSG_DONTWAIT) != 0 && !old_flags.contains(OpenFlags::NON_BLOCK);
-        if force_nonblock {
-            file_like.set_flags(old_flags | OpenFlags::NON_BLOCK)?;
-        }
-        debug!("FileLike {} flags: {:?}", sockfd, file_like.flags());
-        let cap_len = len.min(super::SYSCALL_IO_MAX);
+        // The same cap as `recvmsg`: a datagram or seqpacket message up to
+        // `SO_SNDBUF` comes out whole. At 64 KiB a `recv` of a bigger one
+        // got its first 64 KiB and the rest came out as a second message.
+        let cap_len = len.min(message_io_cap(&file_like));
         // Fallible: same ceiling as `sys_read`. `vec![0; n]` here took the
         // machine down under heap pressure from a multi-GB download.
         let mut data = crate::RecvBuf::new(cap_len)?;
@@ -1347,12 +1337,14 @@ impl Syscall<'_> {
         // program sizes the next datagram. Descriptors that came with the
         // bytes have nowhere to go without a control buffer and are closed
         // here, as `scm_destroy` does after a `recvfrom`.
-        let (result, endpoint, _fds) = socket
-            .recv_msg(data.buf(), RecvFlags::from_msg_flags(flags))
-            .await;
-        if force_nonblock {
-            let _ = file_like.set_flags(old_flags);
-        }
+        // `MSG_DONTWAIT` rides in the flags: setting `O_NONBLOCK` on the
+        // shared open file for the call, as this did, changed it for every
+        // other thread reading it meanwhile, and raced their `fcntl`.
+        let want = RecvFlags {
+            nameless: src_addr.is_null(),
+            ..RecvFlags::from_msg_flags(flags)
+        };
+        let (result, endpoint, _fds) = socket.recv_msg(data.buf(), want).await;
         if let Ok(received) = result {
             if !src_addr.is_null() {
                 let sockaddr_in = SockAddr::from(endpoint);
@@ -1484,7 +1476,7 @@ impl Syscall<'_> {
             let endpoint =
                 sockaddr_to_endpoint(read_sockaddr(hdr.msg_name.as_addr(), namelen)?, namelen)?;
             self.hunter_net_gate(NetDirection::Out, &endpoint).await?;
-            Some(endpoint)
+            Some(self.unix_reach_endpoint(endpoint)?)
         } else {
             None
         };
@@ -1542,22 +1534,16 @@ impl Syscall<'_> {
         let total_len = iovs.total_len().min(message_io_cap(&file_like));
         let mut data = crate::RecvBuf::new(total_len)?;
 
-        let old_flags = file_like.flags();
-        let force_nonblock =
-            (flags & MSG_DONTWAIT) != 0 && !old_flags.contains(OpenFlags::NON_BLOCK);
-        if force_nonblock {
-            file_like.set_flags(old_flags | OpenFlags::NON_BLOCK)?;
-        }
         let socket = file_like.as_socket()?;
         // The descriptors come with the bytes, from the same lock hold of
         // the socket: taken afterwards, a second reader could get between
         // the two and take or drop them.
-        let (result, endpoint, fds) = socket
-            .recv_msg(data.buf(), RecvFlags::from_msg_flags(flags))
-            .await;
-        if force_nonblock {
-            let _ = file_like.set_flags(old_flags);
-        }
+        // `MSG_DONTWAIT` rides in the flags, as in `sys_recvfrom`.
+        let want = RecvFlags {
+            nameless: hdr.msg_name.is_null(),
+            ..RecvFlags::from_msg_flags(flags)
+        };
+        let (result, endpoint, fds) = socket.recv_msg(data.buf(), want).await;
 
         let addr = hdr.msg_name;
         if let Ok(len) = result {
@@ -1599,9 +1585,7 @@ impl Syscall<'_> {
                     //
                     // Falling back to the peer's owner covers a read of bytes
                     // that predate this option being turned on.
-                    socket
-                        .recv_creds()
-                        .or_else(|| socket.peer_pid().map(ucred_of))
+                    socket.recv_creds().or_else(|| peer_cred_of(socket))
                 } else {
                     None
                 };
@@ -1726,40 +1710,23 @@ impl Syscall<'_> {
         let proc = self.linux_process();
         if let Endpoint::Unix(path) = &endpoint {
             if !path.is_empty() {
-                // Abstract-namespace sockets (leading NUL, e.g. X11's
-                // `\0/tmp/.X11-unix/X0`) live only in the in-kernel registry and
-                // have no filesystem node; only pathname sockets get a node.
-                let is_abstract = path.starts_with('\0');
-                if !is_abstract {
-                    let (dir_path, file_name) = split_path(path);
-                    match proc.lookup_inode_at(FileDesc::CWD, dir_path, true) {
-                        Ok(dir_inode) => {
-                            if dir_inode.find(file_name).is_err() {
-                                if let Err(err) = dir_inode.create(
-                                    file_name,
-                                    linux_object::fs::vfs::FileType::Socket,
-                                    0o666,
-                                ) {
-                                    warn!(
-                                        "sys_bind: unable to create unix socket node {:?}: {:?}; continuing with in-kernel registration only",
-                                        file_name, err
-                                    );
-                                } else {
-                                    linux_object::fs::dcache_invalidate_name(&dir_inode, file_name);
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            warn!(
-                                "sys_bind: unable to lookup unix socket directory {:?}: {:?}; continuing with in-kernel registration only",
-                                dir_path, err
-                            );
-                        }
-                    }
-                }
-
+                // A pathname is keyed from the root, whatever the working
+                // directory, and gets its node in the filesystem; an
+                // abstract name (leading NUL, e.g. X11's
+                // `\0/tmp/.X11-unix/X0`) lives in the registry alone.
+                let key = self.unix_key(path);
                 let file_like = proc.get_file_like(sockfd.into())?;
                 if let Ok(unix) = file_like.clone().downcast_arc::<UnixSocketState>() {
+                    // `unix_bind`: already bound is `EINVAL`, before a node
+                    // is made for a name it will not get.
+                    if !unix.bound_path().is_empty() {
+                        return Err(LxError::EINVAL);
+                    }
+                    let (node, made) = if path.starts_with('\0') {
+                        (None, false)
+                    } else {
+                        self.unix_bind_node(&key)?
+                    };
                     // Checked, registered and recorded as one step, so two
                     // concurrent binds of one socket cannot both take a
                     // name; counted to the binder's user (`BindOwner`).
@@ -1767,7 +1734,12 @@ impl Syscall<'_> {
                         uid: proc.euid(),
                         privileged: proc.capable(linux_object::process::CAP_SYS_ADMIN),
                     };
-                    unix.bind_path(path.clone(), owner)?;
+                    if let Err(e) = unix.bind_path_at(key.clone(), owner, node) {
+                        if made {
+                            self.unix_unbind_node(&key);
+                        }
+                        return Err(e);
+                    }
                     return Ok(0);
                 }
             }
@@ -1956,6 +1928,10 @@ impl Syscall<'_> {
         let proc = self.linux_process();
         let socket1 = Arc::new(UnixSocketState::default());
         let socket2 = Arc::new(UnixSocketState::default());
+        // `unix_socketpair`: `init_peercred` on both ends, before they are
+        // wired, so each shows the other the caller as it is now.
+        socket1.snapshot_cred();
+        socket2.snapshot_cred();
         UnixSocketState::connect_pair(&socket1, &socket2);
         socket1.set_socket_type(socket_type);
         socket2.set_socket_type(socket_type);
@@ -2704,7 +2680,7 @@ mod peercred_tests {
         assert_eq!(words(peercred_bytes(None)), [0, u32::MAX, u32::MAX]);
         // A known-but-gone pid still reports overflowuid, not zeros.
         assert_eq!(
-            words(peercred_bytes(Some(43_102))),
+            words(peercred_bytes(Some(ucred_of(43_102)))),
             [43_102, u32::MAX, u32::MAX]
         );
     }

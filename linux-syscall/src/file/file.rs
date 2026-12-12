@@ -1635,8 +1635,15 @@ pub(crate) async fn copy_range(
                 }
                 Ok(n) => written += n,
                 Err(e) => match after_write_error(e, waits, moved + written) {
+                    // As in `sys_write`: a wait that ends without room (a
+                    // signal, `SO_SNDTIMEO`) leaves what is already out as
+                    // the answer, and the input position still moves past it.
                     AfterWriteError::Wait => {
-                        wait_for_write_room(out_file).await?;
+                        if let Err(e) = wait_for_write_room(out_file).await {
+                            moved += written;
+                            error = Some(e);
+                            break 'copy;
+                        }
                     }
                     AfterWriteError::Partial => {
                         moved += written;
@@ -1693,15 +1700,6 @@ impl Syscall<'_> {
         info!("sync:");
         self.sync_all_filesystems()?;
         Ok(0)
-    }
-
-    /// What `sync` writes: the stores made through `MAP_SHARED` mappings,
-    /// which are in the page cache only, then what the filesystem holds.
-    /// A store that could not be written is not `sync`'s error, as on Linux.
-    pub(crate) fn sync_all_filesystems(&self) -> LxResult {
-        let _ = linux_object::fs::sync_page_cache(None);
-        self.linux_process().root_inode().fs().sync()?;
-        Ok(())
     }
 
     /// transfers ("flushes") all modified in-core data of (i.e., modified buffer cache pages for) the file
@@ -2810,7 +2808,6 @@ impl Syscall<'_> {
         ofd: bool,
         mut fl: Flock,
     ) -> Result<(usize, Option<Flock>), LxError> {
-        use core::time::Duration;
         use linux_object::fs::record_lock::{self, LockRequest, F_RDLCK, F_UNLCK, F_WRLCK};
 
         // Record locks apply to files; pipes/sockets answer EBADF like Linux.
@@ -2889,21 +2886,18 @@ impl Syscall<'_> {
                     }
                     Ok((0, Some(fl)))
                 } else if wait {
-                    // Contended F_SETLKW: retry on a short timer. Lock churn is
-                    // rare (package-manager style whole-file locks), so a poll
-                    // loop beats wiring a waiter queue through the table.
+                    // Contended F_SETLKW: sleep until a lock goes, then try
+                    // again; `EDEADLK` when the holder waits on us. Dropping
+                    // the wait takes it off the table's waiter lists.
+                    let mut waiting = record_lock::LockWait::new(key, req);
                     loop {
-                        if record_lock::setlk(key, &req, false)? {
+                        if waiting.attempt()? {
                             return Ok((0, None));
                         }
                         // An interruptible wait in Linux: a kill did not end
                         // it, so a process killed in it was reaped and stayed
                         // for as long as the lock it waited on was held.
-                        linux_object::process::check_signals()?;
-                        kernel_hal::thread::sleep_until(kernel_hal::timer::deadline_after(
-                            Duration::from_millis(10),
-                        ))
-                        .await;
+                        linux_object::process::interruptible(waiting.wait_release()).await?;
                     }
                 } else if record_lock::setlk(key, &req, false)? {
                     Ok((0, None))
@@ -3517,15 +3511,21 @@ pub struct Flock {
     pub l_type: i16,
     /// SEEK_SET / SEEK_CUR / SEEK_END base for `l_start`.
     pub l_whence: i16,
+    /// The alignment hole before `l_start`, spelt out so `F_GETLK` copies
+    /// zeros out and not kernel stack bytes. Always zeros.
+    pub _pad: [u8; 4],
     /// Offset relative to `l_whence`.
     pub l_start: i64,
     /// Byte count; 0 = to EOF and beyond, negative = the range before start.
     pub l_len: i64,
     /// Owner pid, filled in by F_GETLK.
     pub l_pid: i32,
+    /// Tail padding, zeroed like `_pad`.
+    pub _tail: [u8; 4],
 }
 
 mod pipe_size;
+mod sync_all;
 use pipe_size::pipe_size_round;
 
 /// What `write(2)`/`writev(2)` do with an error from the file, given what

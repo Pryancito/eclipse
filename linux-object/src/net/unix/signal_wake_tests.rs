@@ -33,6 +33,7 @@ fn read_wait(sock: &UnixSocketState) -> UnixEventWait {
     UnixEventWait {
         inner: sock.inner.clone(),
         mask: Event::READABLE | Event::CLOSED,
+        ready: None,
         sub_id: None,
         timer: None,
         signal: crate::sync::SignalWake::new(),

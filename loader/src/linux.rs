@@ -1753,6 +1753,11 @@ async fn run_user(thread: CurrentThread) {
     // it clears it -- and after an `exit(2)` the list is already taken, so
     // this is a no-op.
     thread.release_robust_locks();
+    // And the children it forked are told, as `exit_linux` tells them: a
+    // thread killed by a sibling's `execve` (`de_thread`) never passes
+    // through `exit_linux`, and its children's `PR_SET_PDEATHSIG` was lost.
+    // A no-op after `exit_linux`, and when every thread is dying.
+    linux_object::process::forget_forking_thread(thread.proc(), thread.id());
     // And what was pending on it dies with it, each entry given back to the
     // user it was counted against (`flush_sigqueue(&tsk->pending)` in
     // `__exit_signal`): left to the `Thread` being dropped, a thread object
@@ -2790,10 +2795,7 @@ async fn handle_user_trap(
                 syscall.compat32_syscall(num as u32, args).await as usize
             };
             thread.with_context(|ctx| ctx.set_field(UserContextField::ReturnValue, ret))?;
-            // No restart bookkeeping yet: a 32-bit process has no signal
-            // frames to be interrupted into (see `linux_syscall::compat32`),
-            // so there is nothing a restart could restart from.
-            return Ok(None);
+            return Ok(Interrupted::after_i386(num, &args, ret));
         }
         #[cfg(feature = "zircon-gateway")]
         if let Some(zx_num) = zircon_gateway_number(num) {
@@ -3332,6 +3334,21 @@ impl Interrupted {
                 ByHandler::Never
             },
             stopped: false,
+        })
+    }
+
+    /// [`Self::after`] for a 32-bit process's syscall: the rules are asked
+    /// in native numbers, and what is made again is the i386 number (0 for
+    /// `restart_syscall`), which is what goes back in `eax`. It used to be
+    /// nothing at all, so `SA_RESTART` and a stop/continue handed 32-bit
+    /// programs `EINTR` from `read`, `waitpid` and `nanosleep`.
+    #[cfg(target_arch = "x86_64")]
+    fn after_i386(num: usize, args: &[usize; 6], ret: usize) -> Option<Self> {
+        use linux_syscall::compat32::restart::{restart_number32, restart_view};
+        let (native, nargs) = restart_view(num as u32, args)?;
+        Self::after(native as usize, &nargs, ret).map(|call| Self {
+            num: restart_number32(num as u32, native, &nargs) as usize,
+            ..call
         })
     }
 

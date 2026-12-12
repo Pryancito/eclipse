@@ -2530,6 +2530,26 @@ mod netlink_tests {
         );
     }
 
+    /// `MSG_DONTWAIT` through the trait's own `recv_msg`, which a socket
+    /// that does not take the flag itself goes through: nothing queued is
+    /// `EAGAIN` at once on a blocking socket, whose flags stay as they were;
+    /// something queued is read.
+    #[async_std::test]
+    async fn dontwait_on_a_blocking_socket_does_not_block() {
+        let nl = NetlinkSocketState::new(SocketType::SOCK_RAW);
+        let dontwait = crate::net::RecvFlags {
+            dontwait: true,
+            ..crate::net::RecvFlags::NONE
+        };
+        let mut buf = [0u8; 16];
+        let (n, _, _) = Socket::recv_msg(&nl, &mut buf, dontwait).await;
+        assert_eq!(n, Err(LxError::EAGAIN));
+        assert!(!FileLike::flags(&nl).contains(OpenFlags::NON_BLOCK));
+        push_netlink_rx(&mut nl.data.lock(), alloc::vec![0u8; 8]);
+        let (n, _, _) = Socket::recv_msg(&nl, &mut buf, dontwait).await;
+        assert_eq!(n, Ok(8));
+    }
+
     /// A short recv on a queued netlink message must set `MSG_TRUNC` (0x20).
     #[async_std::test]
     async fn a_short_netlink_read_reports_msg_trunc() {

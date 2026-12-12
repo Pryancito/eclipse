@@ -27,6 +27,8 @@ mod comm_tests;
 mod cpuinfo;
 #[cfg(test)]
 mod cwd_tests;
+#[cfg(test)]
+mod root_listing_tests;
 use cpuinfo::proc_cpuinfo_content;
 /// `/proc/diskstats`: what each disk has read and written.
 mod diskstats;
@@ -195,8 +197,23 @@ fn current_process() -> Option<Arc<Process>> {
 /// With no current thread there is no caller to judge: that is the kernel
 /// reading its own procfs, never userspace, so it goes through. Refusing
 /// instead would make a kernel-side read of `/proc/self/exe` fail.
-fn may_read_innards_of(target: &Process) -> bool {
+pub(super) fn may_read_innards_of(target: &Process) -> bool {
     may_read_innards_between(current_process().as_ref(), target)
+}
+
+/// [`may_read_innards_of`] as an answer: `EACCES` when the caller may not.
+///
+/// Asked again on every use of an fd/fdinfo directory or a cwd/root/exe
+/// link, and not only when it is opened (`proc_fd_access_allowed`): a
+/// descriptor of `/proc/<pid>/fd` taken while the target was the caller's
+/// own kept listing and reopening its files after it exec'd a setuid
+/// program.
+pub(super) fn check_innards_of(target: &Process) -> Result<()> {
+    if may_read_innards_of(target) {
+        Ok(())
+    } else {
+        Err(FsError::NoPermission)
+    }
 }
 
 /// [`may_read_innards_of`] with the caller as an argument.
@@ -715,7 +732,7 @@ fn proc_pid_cmdline(proc: &Process) -> Vec<u8> {
     let args = lp.cmdline();
     if !args.is_empty() {
         let mut out = Vec::new();
-        for arg in args {
+        for arg in args.iter() {
             out.extend_from_slice(arg.as_bytes());
             out.push(0);
         }
@@ -765,6 +782,61 @@ impl FileSystem for ProcFS {
 }
 
 struct ProcRootINode;
+
+/// The pids `/proc` lists, sorted, and when they were taken (ns).
+static ROOT_PIDS: lock::Mutex<Option<(Vec<u64>, u64)>> = lock::Mutex::new(None);
+
+/// How long a listing of `/proc` reuses its snapshot of the pids.
+const ROOT_PIDS_TTL_NS: u64 = 50_000_000;
+
+/// The entry of `/proc` at the place `at` or the first after it, and the
+/// place after that one, as `served::entry_at` answers for a served
+/// directory. `None` for any other inode.
+///
+/// A place past the fixed entries is `fixed + pid`, as Linux's `f_pos` is
+/// `TGID_OFFSET + tgid` (`proc_pid_readdir`): a listing resumes at the first
+/// pid at or above it. Each entry used to be found by index in a process
+/// list rebuilt for that entry -- two walks of the whole job tree per name,
+/// O(P^2) for the listing -- and a process that exited mid-listing shifted
+/// every later one down under the index, so one live pid was skipped. The
+/// pids come from a sorted snapshot, retaken at the start of the pid part of
+/// a listing or once it is [`ROOT_PIDS_TTL_NS`] old.
+pub(super) fn root_entry_at(
+    inode: &dyn INode,
+    at: usize,
+) -> Option<Result<(Metadata, String, usize)>> {
+    inode.downcast_ref::<ProcRootINode>()?;
+    let fixed = 2 + PROC_ROOT_STATIC.len();
+    if at < fixed {
+        return Some(
+            inode
+                .get_entry_with_metadata(at)
+                .map(|(m, n)| (m, n, at + 1)),
+        );
+    }
+    let now = kernel_hal::timer::timer_now().as_nanos() as u64;
+    let from = (at - fixed) as u64;
+    let pid = {
+        let mut cache = ROOT_PIDS.lock();
+        let fresh = matches!(&*cache, Some((_, t)) if now.saturating_sub(*t) < ROOT_PIDS_TTL_NS);
+        if at == fixed || !fresh {
+            let mut pids: Vec<u64> = pid_dir_processes().iter().map(|p| p.id()).collect();
+            pids.sort_unstable();
+            pids.dedup();
+            *cache = Some((pids, now));
+        }
+        let pids = &cache.as_ref().unwrap().0;
+        match pids.get(pids.partition_point(|&p| p < from)) {
+            Some(&pid) => pid,
+            None => return Some(Err(FsError::EntryNotFound)),
+        }
+    };
+    Some(
+        (ProcPidDirINode { pid })
+            .metadata()
+            .map(|meta| (meta, alloc::format!("{}", pid), fixed + pid as usize + 1)),
+    )
+}
 
 impl ProcRootINode {
     fn entry_name(id: usize) -> Result<String> {
@@ -1098,12 +1170,14 @@ impl INode for ProcPidDirINode {
                 self.check_read_innards()?;
                 Ok(Arc::new(super::proc_self::ProcSelfFdDir {
                     process: self.process().ok_or(FsError::EntryNotFound)?,
+                    listing: Default::default(),
                 }))
             }
             "fdinfo" => {
                 self.check_read_innards()?;
                 Ok(Arc::new(super::proc_self::ProcFdInfoDir {
                     process: self.process().ok_or(FsError::EntryNotFound)?,
+                    listing: Default::default(),
                 }))
             }
             "comm" => Ok(Arc::new(ProcPidFileINode {
@@ -2834,8 +2908,27 @@ impl ProcPidFileKind {
 
     /// `maps`, `environ` and `auxv`: `mm_access` guards their OPEN (and so
     /// their read), not their lookup, so `stat` of them works for anybody.
+    /// And this tree's own `perf` (per-syscall counts and timings) and
+    /// `threads` (what syscall each thread is in, Linux's
+    /// `task/<tid>/syscall`, which `ptrace_may_access` guards): both were
+    /// readable by anyone, about anyone.
     fn guarded(self) -> bool {
-        matches!(self, Self::Maps | Self::Environ | Self::Auxv)
+        matches!(
+            self,
+            Self::Maps | Self::Environ | Self::Auxv | Self::Perf | Self::Threads
+        )
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn perf_and_threads_are_guarded_like_maps() {
+    use ProcPidFileKind::*;
+    for kind in [Maps, Environ, Auxv, Perf, Threads] {
+        assert!(kind.guarded());
+    }
+    for kind in [Stat, Status, Cmdline, Comm, Statm] {
+        assert!(!kind.guarded());
     }
 }
 
@@ -2930,7 +3023,12 @@ impl ProcPidFileINode {
             // NUL-separated KEY=VALUE list, exactly like cmdline's encoding.
             ProcPidFileKind::Environ => arg_area::read(&proc, true).unwrap_or_else(|| {
                 let mut out = Vec::new();
-                for env in proc.try_linux().map(|lp| lp.environ()).unwrap_or_default() {
+                for env in proc
+                    .try_linux()
+                    .map(|lp| lp.environ())
+                    .unwrap_or_default()
+                    .iter()
+                {
                     out.extend_from_slice(env.as_bytes());
                     out.push(0);
                 }
@@ -2956,7 +3054,20 @@ impl ProcPidFileINode {
 }
 
 impl INode for ProcPidFileINode {
+    /// `cmdline` and `environ` are read from the process's memory at
+    /// `offset`, as Linux reads them: rebuilding the whole area (a page at a
+    /// time) for every `read(2)` made a read in pieces quadratic.
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
+        if let ProcPidFileKind::Cmdline | ProcPidFileKind::Environ = self.kind {
+            let proc = crate::process::find_task(self.pid as _).ok_or(FsError::EntryNotFound)?;
+            if self.kind.guarded() && !may_read_innards_of(&proc) {
+                return Err(FsError::NoPermission);
+            }
+            let environ = matches!(self.kind, ProcPidFileKind::Environ);
+            if let Some(n) = arg_area::read_at(&proc, environ, offset, buf) {
+                return Ok(n);
+            }
+        }
         slice_read_at(&self.bytes()?, offset, buf)
     }
 
@@ -5012,6 +5123,7 @@ mod proc_inode_tests {
         .unwrap();
         let fd_dir = super::super::proc_self::ProcSelfFdDir {
             process: proc.clone(),
+            listing: Default::default(),
         };
         let inode = fd_dir.metadata().unwrap().inode;
         assert_eq!(inode, pid_inode(4501, PID_FD_DIR_SLOT));

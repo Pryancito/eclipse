@@ -165,6 +165,7 @@ fn the_round_trip_keeps_the_perm_and_truncates_what_it_must() {
         __seq: 9,
         __pad1: 0,
         __pad2: 0,
+        __pad0: Default::default(),
     };
     native.stime = 0x1234_5678_9abc;
     native.qbytes = 16384;
@@ -269,6 +270,7 @@ fn the_shm_info_conversion_keeps_the_counts() {
         shm_swp: 0,
         swap_attempts: 0,
         swap_successes: 0,
+        _pad: Default::default(),
     };
     let narrow: ShmInfo32 = info.into();
     assert_eq!(narrow.used_ids, 3);

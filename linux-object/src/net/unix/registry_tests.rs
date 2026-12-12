@@ -117,3 +117,49 @@ fn concurrent_binds_of_one_socket_take_exactly_one_name() {
         assert_eq!(REGISTRY.lock().held_by(uid), 0);
     }
 }
+
+/// Lookups do not sweep the table (every `connect` made several, each a
+/// walk of every bound name); dead names never answer one, a bind over a
+/// dead name takes it, a cap full of dead names is swept before `ENOMEM`,
+/// and the dead never pile up past twice the live ones.
+#[test]
+fn dead_names_are_swept_by_binds_amortised_and_never_answer() {
+    use super::registry::Registry;
+    let uid = 40_006;
+    let mut reg = Registry::default();
+    let live = UnixSocketState::new();
+    reg.insert(name("sweep", uid, 0), &live, user(uid)).unwrap();
+    // Names whose sockets went without unbinding: the table's own view.
+    for i in 1..=10 {
+        let gone = UnixSocketState::new();
+        reg.insert(name("sweep", uid, i), &gone, user(uid)).unwrap();
+    }
+    assert!(reg.get(&name("sweep", uid, 0)).is_some());
+    assert!(
+        reg.get(&name("sweep", uid, 1)).is_none(),
+        "a dead name answers nothing"
+    );
+    assert_eq!(reg.len(), 11, "a lookup sweeps nothing");
+    // A bind over a dead name takes it, and the count stays right.
+    let again = UnixSocketState::new();
+    reg.insert(name("sweep", uid, 1), &again, user(uid))
+        .unwrap();
+    assert_eq!(reg.held_by(uid), 11);
+    // Many binds of sockets that die: the table stays bounded.
+    for i in 100..2_100 {
+        let gone = UnixSocketState::new();
+        reg.insert(name("sweep", uid, i), &gone, user(uid)).unwrap();
+        assert!(reg.len() <= 2 * 64 + 2, "the dead piled up: {}", reg.len());
+    }
+    // A cap of dead names is swept before the bind is refused.
+    let mut reg = Registry::default();
+    for i in 0..MAX_BOUND_PER_UID {
+        let gone = UnixSocketState::new();
+        reg.insert(name("capsweep", uid, i), &gone, user(uid))
+            .unwrap();
+    }
+    let s = UnixSocketState::new();
+    reg.insert(name("capsweep", uid, MAX_BOUND_PER_UID), &s, user(uid))
+        .unwrap();
+    assert_eq!(reg.held_by(uid), 1);
+}
