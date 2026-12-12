@@ -42,6 +42,13 @@ const SPINS: usize = 128;
 /// `try_` until it gives the lock, spinning [`SPINS`] times and then
 /// giving the CPU away between tries.
 pub(crate) fn take<G>(mut try_: impl FnMut() -> Option<G>) -> G {
+    // A free lock is taken at once: nothing parks, so there is nothing for
+    // the tripwire below to decide. This is every open file's read, write
+    // and poll (`File::inner`), so the check costs on every one of them
+    // otherwise: poll of 64 pipes paid it 64 times, +12 % in QEMU.
+    if let Some(guard) = try_() {
+        return guard;
+    }
     // A caller that holds a VMO's family lock must not park with it: the
     // next task of this CPU to want that lock spins on it with interrupts
     // off, for ever. No page is read from its file under that lock any more
