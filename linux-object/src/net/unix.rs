@@ -1811,6 +1811,15 @@ impl Socket for UnixSocketState {
                 return Ok((server_side, Endpoint::Unix(peer_path)));
             }
 
+            // `unix_accept` after `shutdown(SHUT_RD)`: the queue is empty and
+            // `skb_recv_datagram` answers no skb with err 0, which becomes
+            // `EINVAL`. `shutdown` latched READABLE on this bus, so waiting
+            // here would be Ready at once, every time: a spin inside one
+            // `poll` that no signal could end.
+            if inner.read_closed {
+                return Err(LxError::EINVAL);
+            }
+
             if inner.flags.contains(OpenFlags::NON_BLOCK) {
                 return Err(LxError::EAGAIN);
             }

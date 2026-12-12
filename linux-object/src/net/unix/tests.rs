@@ -588,3 +588,33 @@ fn shutdown_refuses_a_how_that_is_not_a_how() {
     let bi = b.inner.lock();
     assert!(bi.read_closed && bi.write_closed, "SHUT_RDWR closes both");
 }
+
+/// `shutdown(SHUT_RD)` on a listener, then `accept`: Linux answers
+/// `EINVAL` (`unix_accept`: no skb and err 0). `shutdown` latches
+/// READABLE on the listener's bus, and an `accept` that did not look at
+/// `read_closed` found its wait Ready at once and the queue empty, and went
+/// round inside one `poll` for ever.
+#[test]
+fn accept_after_shutdown_rd_returns_instead_of_spinning() {
+    extern crate std;
+    let server = UnixSocketState::new();
+    Socket::bind(
+        &*server,
+        Endpoint::Unix(String::from("/tmp/accept-shut.sock")),
+    )
+    .unwrap();
+    Socket::listen(&*server).unwrap();
+    Socket::shutdown(&*server, 0).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let s2 = server.clone();
+    std::thread::spawn(move || {
+        let r = async_std::task::block_on(Socket::accept(&*s2)).map(|_| ());
+        let _ = tx.send(r);
+    });
+    let r = rx.recv_timeout(std::time::Duration::from_secs(2));
+    assert!(
+        r.is_ok(),
+        "accept on a shut-down listener never returned (spinning)"
+    );
+    assert_eq!(r.unwrap().err(), Some(LxError::EINVAL));
+}
