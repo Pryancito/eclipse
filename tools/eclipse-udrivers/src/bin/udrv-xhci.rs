@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use udrivers::blk::{self, Backend, Io, Msg};
 use udrivers::claim::{self, Dma};
-use udrivers::evdev::{self, Evdev, EV_LED, EV_SYN, SYN_REPORT};
+use udrivers::evdev::{self, Evdev, EV_KEY, EV_LED, EV_SYN, SYN_REPORT};
 use udrivers::fifo::Fifo;
 use udrivers::served::Node;
 use udrivers::status;
@@ -75,6 +75,8 @@ struct Shared {
     /// LED reports to send: (HID, report).
     leds: Mutex<Vec<(usize, u8)>>,
     led_wanted: Condvar,
+    /// Wakes the thread that repeats held keys: a key went down.
+    repeats: evdev::RepeatKick,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -128,6 +130,8 @@ fn serve(shared: &'static Shared, hid: usize, info: evdev::Info, place: &str, ke
         dev: Mutex::new(Evdev::new(info, evdev::now)),
     }));
     if keyboard {
+        // A USB keyboard says a key once however long it is held.
+        lock(&served.dev).soft_repeat();
         watch_leds(shared, served, hid);
     }
     lock(&shared.served).insert(hid, served);
@@ -285,18 +289,40 @@ fn service(shared: &'static Shared) -> bool {
     }
     serve_new_disks(shared);
     let served = lock(&shared.served).clone();
+    let mut pressed = false;
     for (hid, events) in frames {
         let Some(s) = served.get(&hid) else {
             continue;
         };
         let mut d = lock(&s.dev);
         for (kind, code, value) in events {
+            pressed |= kind == EV_KEY && value == 1;
             d.feed(kind, code, value);
         }
         d.feed(EV_SYN, SYN_REPORT, 0);
         evdev::tell(&s.node, &mut d);
     }
+    if pressed {
+        shared.repeats.kick();
+    }
     pending
+}
+
+/// Repeat the keys held on every keyboard served, each when it is due.
+fn repeat_keys(shared: &'static Shared) -> ! {
+    loop {
+        let now = evdev::now()[0].ns();
+        let mut next: Option<i64> = None;
+        let served = lock(&shared.served).clone();
+        for s in served.values() {
+            let mut d = lock(&s.dev);
+            if let Some(t) = d.repeat_due(now) {
+                next = Some(next.map_or(t, |n| n.min(t)));
+            }
+            evdev::tell(&s.node, &mut d);
+        }
+        shared.repeats.wait(next);
+    }
 }
 
 /// A disk on the controller, as the kernel's requests reach it.
@@ -773,6 +799,7 @@ fn main() {
         quiet: Mutex::new(Vec::new()),
         leds: Mutex::new(Vec::new()),
         led_wanted: Condvar::new(),
+        repeats: evdev::RepeatKick::new(),
     }));
     // A device is seen on its port a moment after the port has power.
     std::thread::sleep(Duration::from_millis(50));
@@ -793,6 +820,7 @@ fn main() {
         println!("{NAME}: no keyboard, pointer or disk on the controller yet");
     }
 
+    std::thread::spawn(move || repeat_keys(shared));
     std::thread::spawn(move || loop {
         let want = {
             let mut leds = lock(&shared.leds);

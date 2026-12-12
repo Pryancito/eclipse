@@ -147,6 +147,15 @@ pub struct Time {
     pub usec: i64,
 }
 
+impl Time {
+    /// In nanoseconds.
+    pub fn ns(&self) -> i64 {
+        self.sec
+            .saturating_mul(1_000_000_000)
+            .saturating_add(self.usec.saturating_mul(1000))
+    }
+}
+
 /// The clocks an open can have its events stamped with, now: monotonic,
 /// then the wall clock.
 pub type Clocks = fn() -> [Time; 2];
@@ -323,9 +332,12 @@ pub struct Evdev {
     led: Vec<u8>,
     snd: Vec<u8>,
     sw: Vec<u8>,
-    /// `EVIOCGREP`/`EVIOCSREP`: autorepeat delay and period, in ms. The
-    /// reader repeats keys, not this.
+    /// `EVIOCGREP`/`EVIOCSREP`: autorepeat delay and period, in ms.
     rep: [u32; 2],
+    /// Whether this repeats a held key itself ([`Evdev::soft_repeat`]).
+    soft_repeat: bool,
+    /// The key it repeats, and when next (monotonic, ns).
+    repeating: Option<(u16, i64)>,
     clients: BTreeMap<u32, Client>,
     next_fh: u32,
     /// The open that `EVIOCGRAB` gave every event to.
@@ -355,6 +367,8 @@ impl Evdev {
             sw: map(EV_SW),
             info,
             rep: [250, 33],
+            soft_repeat: false,
+            repeating: None,
             clients: BTreeMap::new(),
             next_fh: 1,
             grab: None,
@@ -380,6 +394,34 @@ impl Evdev {
     /// held key by sending it again says so with value 2.
     pub fn is_down(&self, code: u16) -> bool {
         bit(&self.key, code as usize)
+    }
+
+    /// Repeat a held key, as Linux's input core does for a device with
+    /// `EV_REP` whose driver does not (`input_start_autorepeat`): a USB
+    /// keyboard says a key once, however long it is held, and the
+    /// consoles, which take the repeats (value 2) for more of the key,
+    /// would see one. Driven by [`Evdev::repeat_due`].
+    pub fn soft_repeat(&mut self) {
+        self.soft_repeat = true;
+    }
+
+    /// The repeat of the held key, if it is due at `now` (monotonic, ns):
+    /// when the next one is, `None` when no key is held.
+    pub fn repeat_due(&mut self, now: i64) -> Option<i64> {
+        let (code, due) = self.repeating?;
+        if !bit(&self.key, code as usize) {
+            self.repeating = None;
+            return None;
+        }
+        if now < due {
+            return Some(due);
+        }
+        self.feed(EV_KEY, code, 2);
+        // `input_repeat_key`'s frame closes with a SYN_REPORT of value 1.
+        self.feed(EV_SYN, SYN_REPORT, 1);
+        let next = now + self.rep[1] as i64 * 1_000_000;
+        self.repeating = Some((code, next));
+        Some(next)
     }
 
     /// Whether LED `code` is lit now.
@@ -475,6 +517,13 @@ impl Evdev {
             return false;
         }
         let times = *self.frame.get_or_insert_with(self.clocks);
+        // A key down starts its repeat, any key up stops it, as Linux's
+        // `input_pass_values` has it.
+        if self.soft_repeat && kind == EV_KEY && value != 2 {
+            let [delay, period] = self.rep;
+            self.repeating = (value != 0 && delay > 0 && period > 0)
+                .then(|| (code, times[0].ns() + delay as i64 * 1_000_000));
+        }
         let closes = kind == EV_SYN && code == SYN_REPORT;
         for (fh, client) in self.clients.iter_mut() {
             if client.revoked || self.grab.is_some_and(|g| g != *fh) {
@@ -726,6 +775,58 @@ impl Evdev {
             }
             _ => Err(EINVAL),
         }
+    }
+}
+
+/// What wakes the thread that drives [`Evdev::repeat_due`]: a key went
+/// down, and a repeat may be due sooner than it was waiting for.
+pub struct RepeatKick {
+    kicked: std::sync::Mutex<bool>,
+    wanted: std::sync::Condvar,
+}
+
+impl Default for RepeatKick {
+    fn default() -> Self {
+        RepeatKick::new()
+    }
+}
+
+impl RepeatKick {
+    pub const fn new() -> RepeatKick {
+        RepeatKick {
+            kicked: std::sync::Mutex::new(false),
+            wanted: std::sync::Condvar::new(),
+        }
+    }
+
+    /// Wake the thread.
+    pub fn kick(&self) {
+        *self.kicked.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        self.wanted.notify_all();
+    }
+
+    /// Sleep until kicked, or until `until` (monotonic, ns) when there is
+    /// one.
+    pub fn wait(&self, until: Option<i64>) {
+        let mut kicked = self.kicked.lock().unwrap_or_else(|p| p.into_inner());
+        while !*kicked {
+            match until {
+                None => kicked = self.wanted.wait(kicked).unwrap_or_else(|p| p.into_inner()),
+                Some(t) => {
+                    let left = t - now()[0].ns();
+                    if left <= 0 {
+                        break;
+                    }
+                    let d = std::time::Duration::from_nanos(left as u64);
+                    kicked = self
+                        .wanted
+                        .wait_timeout(kicked, d)
+                        .unwrap_or_else(|p| p.into_inner())
+                        .0;
+                }
+            }
+        }
+        *kicked = false;
     }
 }
 

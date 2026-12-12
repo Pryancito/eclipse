@@ -512,3 +512,59 @@ fn a_device_gone_lets_go_of_every_key_still_down() {
     dev.release_keys();
     assert!(events(&mut dev, fh).is_empty());
 }
+
+/// A clock that stays where a test puts it.
+fn at_zero() -> [Time; 2] {
+    [Time::default(); 2]
+}
+
+#[test]
+fn a_held_key_repeats_after_the_delay_at_the_period() {
+    let mut dev = keyboard();
+    dev.clocks = at_zero;
+    dev.soft_repeat();
+    let (fh, _) = dev.open();
+    let ms = 1_000_000;
+    assert_eq!(dev.repeat_due(0), None, "nothing held");
+    press(&mut dev, KEY_A, 1);
+    assert_eq!(
+        dev.repeat_due(100 * ms),
+        Some(250 * ms),
+        "not before the delay"
+    );
+    assert_eq!(dev.repeat_due(250 * ms), Some(283 * ms));
+    assert_eq!(dev.repeat_due(283 * ms), Some(316 * ms));
+    assert_eq!(
+        kinds(&events(&mut dev, fh)),
+        [
+            (EV_KEY, KEY_A, 1),
+            (EV_SYN, SYN_REPORT, 0),
+            (EV_KEY, KEY_A, 2),
+            (EV_SYN, SYN_REPORT, 1),
+            (EV_KEY, KEY_A, 2),
+            (EV_SYN, SYN_REPORT, 1),
+        ]
+    );
+    // Another key down takes over; any key up stops it.
+    press(&mut dev, KEY_B, 1);
+    assert_eq!(dev.repeat_due(0), Some(250 * ms));
+    press(&mut dev, KEY_A, 0);
+    assert_eq!(dev.repeat_due(1000 * ms), None);
+    events(&mut dev, fh);
+    assert!(events(&mut dev, fh).is_empty());
+}
+
+#[test]
+fn a_device_that_repeats_itself_is_not_repeated_again() {
+    let mut dev = keyboard();
+    dev.clocks = at_zero;
+    press(&mut dev, KEY_A, 1);
+    assert_eq!(dev.repeat_due(i64::MAX), None);
+    // A repeat period of 0 is no repeat.
+    let mut dev = keyboard();
+    dev.clocks = at_zero;
+    dev.soft_repeat();
+    dev.rep = [250, 0];
+    press(&mut dev, KEY_A, 1);
+    assert_eq!(dev.repeat_due(i64::MAX), None);
+}
