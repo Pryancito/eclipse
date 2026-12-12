@@ -1702,15 +1702,6 @@ impl Syscall<'_> {
         Ok(0)
     }
 
-    /// What `sync` writes: the stores made through `MAP_SHARED` mappings,
-    /// which are in the page cache only, then what the filesystem holds.
-    /// A store that could not be written is not `sync`'s error, as on Linux.
-    pub(crate) fn sync_all_filesystems(&self) -> LxResult {
-        let _ = linux_object::fs::sync_page_cache(None);
-        self.linux_process().root_inode().fs().sync()?;
-        Ok(())
-    }
-
     /// transfers ("flushes") all modified in-core data of (i.e., modified buffer cache pages for) the file
     /// referred to by the file descriptor fd to the disk device
     pub async fn sys_fsync(&self, fd: FileDesc) -> SysResult {
@@ -3534,6 +3525,7 @@ pub struct Flock {
 }
 
 mod pipe_size;
+mod sync_all;
 use pipe_size::pipe_size_round;
 
 /// What `write(2)`/`writev(2)` do with an error from the file, given what
