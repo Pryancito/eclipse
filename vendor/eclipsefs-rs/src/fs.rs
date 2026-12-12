@@ -367,11 +367,13 @@ pub struct EclipseFS {
     driver: Driver,
 }
 
+/// A call on either driver; on v0.4 under [`CowFs::guard`], so that a call
+/// failing half way through a change aborts the transaction.
 macro_rules! dispatch {
     ($self:ident, $fs:ident => $e:expr) => {
         match &mut $self.driver {
             Driver::V3($fs) => $e,
-            Driver::V4($fs) => $e,
+            Driver::V4($fs) => $fs.guard(|$fs| $e),
         }
     };
 }
@@ -466,7 +468,10 @@ impl EclipseFS {
 
     /// Clock used for timestamps (seconds, nanoseconds since the epoch).
     pub fn set_clock(&mut self, clock: fn() -> (u64, u32)) {
-        dispatch!(self, fs => fs.set_clock(clock))
+        match &mut self.driver {
+            Driver::V3(fs) => fs.set_clock(clock),
+            Driver::V4(fs) => fs.set_clock(clock),
+        }
     }
 
     pub fn label(&self) -> String {
@@ -505,7 +510,7 @@ impl EclipseFS {
     pub fn fsync(&mut self, ino: u64) -> Result<()> {
         match &mut self.driver {
             Driver::V3(fs) => fs.sync(),
-            Driver::V4(fs) => fs.fsync(ino),
+            Driver::V4(fs) => fs.guard(|fs| fs.fsync(ino)),
         }
     }
 
@@ -533,7 +538,7 @@ impl EclipseFS {
     pub fn purge_orphans(&mut self) -> Result<usize> {
         match &mut self.driver {
             Driver::V3(_) => Ok(0),
-            Driver::V4(fs) => fs.purge_orphans(),
+            Driver::V4(fs) => fs.guard(|fs| fs.purge_orphans()),
         }
     }
 
@@ -541,7 +546,7 @@ impl EclipseFS {
     pub fn commit_if_due(&mut self) -> Result<bool> {
         match &mut self.driver {
             Driver::V3(fs) => fs.sync().map(|_| false),
-            Driver::V4(fs) => fs.commit_if_due(),
+            Driver::V4(fs) => fs.guard(|fs| fs.commit_if_due()),
         }
     }
 
@@ -557,7 +562,7 @@ impl EclipseFS {
     /// `RWF_ATOMIC`: write all of `data` or nothing, untorn by a crash (at
     /// most [`ATOMIC_WRITE_MAX`](crate::cow::ATOMIC_WRITE_MAX) bytes).
     pub fn write_atomic(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<usize> {
-        self.cow()?.write_atomic(ino, offset, data)
+        self.v4(|fs| fs.write_atomic(ino, offset, data))
     }
 
     /// fsync log records written since mount (0 on v0.3).
@@ -613,7 +618,7 @@ impl EclipseFS {
         let name = name.as_ref();
         match &mut self.driver {
             Driver::V3(fs) => fs.create(dir, v3_name(name, Error::Invalid)?, kind, mode, rdev),
-            Driver::V4(fs) => fs.create(dir, name, kind, mode, rdev),
+            Driver::V4(fs) => fs.guard(|fs| fs.create(dir, name, kind, mode, rdev)),
         }
     }
 
@@ -626,7 +631,7 @@ impl EclipseFS {
         let name = name.as_ref();
         match &mut self.driver {
             Driver::V3(fs) => fs.symlink(dir, v3_name(name, Error::Invalid)?, target),
-            Driver::V4(fs) => fs.symlink(dir, name, target),
+            Driver::V4(fs) => fs.guard(|fs| fs.symlink(dir, name, target)),
         }
     }
 
@@ -647,7 +652,7 @@ impl EclipseFS {
         let name = name.as_ref();
         match &mut self.driver {
             Driver::V3(fs) => fs.link(dir, v3_name(name, Error::Invalid)?, ino),
-            Driver::V4(fs) => fs.link(dir, name, ino),
+            Driver::V4(fs) => fs.guard(|fs| fs.link(dir, name, ino)),
         }
     }
 
@@ -655,7 +660,7 @@ impl EclipseFS {
         let name = name.as_ref();
         match &mut self.driver {
             Driver::V3(fs) => fs.unlink(dir, v3_name(name, Error::NotFound)?),
-            Driver::V4(fs) => fs.unlink(dir, name),
+            Driver::V4(fs) => fs.guard(|fs| fs.unlink(dir, name)),
         }
     }
 
@@ -674,7 +679,7 @@ impl EclipseFS {
                 new_dir,
                 v3_name(new_name, Error::Invalid)?,
             ),
-            Driver::V4(fs) => fs.rename(old_dir, old_name, new_dir, new_name),
+            Driver::V4(fs) => fs.guard(|fs| fs.rename(old_dir, old_name, new_dir, new_name)),
         }
     }
 
@@ -785,6 +790,11 @@ impl EclipseFS {
         }
     }
 
+    /// A v0.4-only call, under [`CowFs::guard`].
+    fn v4<T>(&mut self, f: impl FnOnce(&mut CowFs) -> Result<T>) -> Result<T> {
+        self.cow()?.guard(f)
+    }
+
     /// New empty subvolume named `name` in `dir`; returns its root
     /// directory (btrfs `subvolume create`).
     pub fn create_subvolume(
@@ -792,7 +802,7 @@ impl EclipseFS {
         dir: u64,
         name: &(impl AsRef<[u8]> + ?Sized),
     ) -> Result<u64> {
-        self.cow()?.create_subvolume(dir, name)
+        self.v4(|fs| fs.create_subvolume(dir, name))
     }
 
     /// Snapshot of the subvolume whose root directory is `src`, named `name`
@@ -806,13 +816,13 @@ impl EclipseFS {
         name: &(impl AsRef<[u8]> + ?Sized),
         read_only: bool,
     ) -> Result<u64> {
-        self.cow()?.snapshot(src, dir, name, read_only)
+        self.v4(|fs| fs.snapshot(src, dir, name, read_only))
     }
 
     /// Delete the subvolume named `name` in `dir`, whatever it holds (but
     /// not while other subvolumes are nested in it).
     pub fn delete_subvolume(&mut self, dir: u64, name: &(impl AsRef<[u8]> + ?Sized)) -> Result<()> {
-        self.cow()?.delete_subvolume(dir, name)
+        self.v4(|fs| fs.delete_subvolume(dir, name))
     }
 
     /// Id of the subvolume inode `ino` lives in (5 for the top one).
@@ -821,17 +831,17 @@ impl EclipseFS {
     }
 
     pub fn list_subvolumes(&mut self) -> Result<Vec<SubvolInfo>> {
-        self.cow()?.list_subvolumes()
+        self.v4(|fs| fs.list_subvolumes())
     }
 
     /// Make subvolume `id` read-only or writable again.
     pub fn set_subvolume_read_only(&mut self, id: u64, read_only: bool) -> Result<()> {
-        self.cow()?.set_subvolume_read_only(id, read_only)
+        self.v4(|fs| fs.set_subvolume_read_only(id, read_only))
     }
 
     /// Subvolume mounted as `/` from the next mount on.
     pub fn set_default_subvolume(&mut self, id: u64) -> Result<()> {
-        self.cow()?.set_default_subvolume(id)
+        self.v4(|fs| fs.set_default_subvolume(id))
     }
 
     /// Make `dst` share the blocks of `src` (reflink, `FICLONERANGE`).
@@ -846,7 +856,7 @@ impl EclipseFS {
         dst_off: u64,
         len: u64,
     ) -> Result<u64> {
-        self.cow()?.clone_range(src, src_off, dst, dst_off, len)
+        self.v4(|fs| fs.clone_range(src, src_off, dst, dst_off, len))
     }
 
     /// `FIDEDUPERANGE`: if the two ranges hold the same bytes, make `dst`
@@ -860,44 +870,44 @@ impl EclipseFS {
         dst_off: u64,
         len: u64,
     ) -> Result<u64> {
-        self.cow()?.dedupe_range(src, src_off, dst, dst_off, len)
+        self.v4(|fs| fs.dedupe_range(src, src_off, dst, dst_off, len))
     }
 
     /// Value of extended attribute `name` (`user.`, `trusted.`, `security.`
     /// or `system.` namespace; POSIX ACLs are `system.posix_acl_*`).
     pub fn get_xattr(&mut self, ino: u64, name: &str) -> Result<Vec<u8>> {
-        self.cow()?.get_xattr(ino, name)
+        self.v4(|fs| fs.get_xattr(ino, name))
     }
 
     /// Names of every extended attribute of `ino`, sorted.
     pub fn list_xattrs(&mut self, ino: u64) -> Result<Vec<String>> {
-        self.cow()?.list_xattrs(ino)
+        self.v4(|fs| fs.list_xattrs(ino))
     }
 
     /// Set an extended attribute; `flags` is `XATTR_CREATE`, `XATTR_REPLACE`
     /// or 0, as in setxattr(2).
     pub fn set_xattr(&mut self, ino: u64, name: &str, value: &[u8], flags: u32) -> Result<()> {
-        self.cow()?.set_xattr(ino, name, value, flags)
+        self.v4(|fs| fs.set_xattr(ino, name, value, flags))
     }
 
     pub fn remove_xattr(&mut self, ino: u64, name: &str) -> Result<()> {
-        self.cow()?.remove_xattr(ino, name)
+        self.v4(|fs| fs.remove_xattr(ino, name))
     }
 
     /// Inode flags (`FS_IOC_GETFLAGS`, Linux `FS_*_FL` values).
     pub fn get_flags(&mut self, ino: u64) -> Result<u32> {
-        self.cow()?.get_flags(ino)
+        self.v4(|fs| fs.get_flags(ino))
     }
 
     /// `FS_IOC_SETFLAGS` (chattr): immutable, append-only, no-COW, ...
     pub fn set_flags(&mut self, ino: u64, flags: u32) -> Result<()> {
-        self.cow()?.set_flags(ino, flags)
+        self.v4(|fs| fs.set_flags(ino, flags))
     }
 
     /// fallocate(2): reserve blocks (`0` or `FALLOC_FL_KEEP_SIZE`), punch a
     /// hole (`PUNCH_HOLE | KEEP_SIZE`) or zero a range (`ZERO_RANGE`).
     pub fn fallocate(&mut self, ino: u64, mode: u32, offset: u64, len: u64) -> Result<()> {
-        self.cow()?.fallocate(ino, mode, offset, len)
+        self.v4(|fs| fs.fallocate(ino, mode, offset, len))
     }
 
     /// `compress=` mount option: compress new data of every file (not the
@@ -909,32 +919,32 @@ impl EclipseFS {
 
     /// Compression property of `ino` (`btrfs property get ... compression`).
     pub fn compression(&mut self, ino: u64) -> Result<Option<Compression>> {
-        self.cow()?.compression(ino)
+        self.v4(|fs| fs.compression(ino))
     }
 
     /// Compress new data of `ino` with `algo` (or stop); a directory passes
     /// it on to files created in it.
     pub fn set_compression(&mut self, ino: u64, algo: Option<Compression>) -> Result<()> {
-        self.cow()?.set_compression(ino, algo)
+        self.v4(|fs| fs.set_compression(ino, algo))
     }
 
     /// The pieces of file `ino` that overlap bytes `start..start+len`, in
     /// file order (`FS_IOC_FIEMAP`, `filefrag`). Holes are left out;
     /// preallocated space is reported as unwritten.
     pub fn fiemap(&mut self, ino: u64, start: u64, len: u64) -> Result<Vec<FileMapping>> {
-        self.cow()?.fiemap(ino, start, len)
+        self.v4(|fs| fs.fiemap(ino, start, len))
     }
 
     /// `lseek(SEEK_DATA)`: the first offset at or after `off` that holds
     /// data, or `None` when only holes (or preallocated space) follow.
     pub fn seek_data(&mut self, ino: u64, off: u64) -> Result<Option<u64>> {
-        self.cow()?.seek_data(ino, off)
+        self.v4(|fs| fs.seek_data(ino, off))
     }
 
     /// `lseek(SEEK_HOLE)`: the first offset at or after `off` in a hole;
     /// the end of the file counts as one. `None` when `off` is past the end.
     pub fn seek_hole(&mut self, ino: u64, off: u64) -> Result<Option<u64>> {
-        self.cow()?.seek_hole(ino, off)
+        self.v4(|fs| fs.seek_hole(ino, off))
     }
 
     /// `btrfs filesystem defragment` of file bytes `start..start+len`:
@@ -951,12 +961,12 @@ impl EclipseFS {
         threshold: u64,
         compress: Option<Compression>,
     ) -> Result<u64> {
-        self.cow()?.defrag(ino, start, len, threshold, compress)
+        self.v4(|fs| fs.defrag(ino, start, len, threshold, compress))
     }
 
     /// Disk and file bytes of a file's data (as `compsize` reports).
     pub fn compsize(&mut self, ino: u64) -> Result<CompSize> {
-        self.cow()?.compsize(ino)
+        self.v4(|fs| fs.compsize(ino))
     }
 
     /// Source of random bytes for encryption nonces (the kernel's RNG).
@@ -970,14 +980,14 @@ impl EclipseFS {
     /// Add an encryption master key (16 to 64 bytes) for this mount;
     /// returns its identifier (`FS_IOC_ADD_ENCRYPTION_KEY`).
     pub fn add_encryption_key(&mut self, key: &[u8]) -> Result<[u8; 16]> {
-        self.cow()?.add_encryption_key(key)
+        self.v4(|fs| fs.add_encryption_key(key))
     }
 
     /// Remove a master key (`FS_IOC_REMOVE_ENCRYPTION_KEY`): the keys of the
     /// files not open go with it, open ones keep theirs to their last
     /// close. Whether any do (`FILES_BUSY`).
     pub fn remove_encryption_key(&mut self, id: &[u8; 16]) -> Result<bool> {
-        self.cow()?.remove_encryption_key(id)
+        self.v4(|fs| fs.remove_encryption_key(id))
     }
 
     /// Whether master key `id` has been added.
@@ -1020,7 +1030,7 @@ impl EclipseFS {
     /// been added (`FS_IOC_SET_ENCRYPTION_POLICY`). What is created under
     /// it inherits the policy.
     pub fn set_encryption_policy(&mut self, dir: u64, policy: &EncryptionPolicy) -> Result<()> {
-        self.cow()?.set_encryption_policy(dir, policy)
+        self.v4(|fs| fs.set_encryption_policy(dir, policy))
     }
 
     /// The policy of `ino`, if it is encrypted
@@ -1034,7 +1044,7 @@ impl EclipseFS {
 
     /// The nonce of encrypted inode `ino` (`FS_IOC_GET_ENCRYPTION_NONCE`).
     pub fn encryption_nonce(&mut self, ino: u64) -> Result<[u8; 16]> {
-        self.cow()?.encryption_nonce(ino)
+        self.v4(|fs| fs.encryption_nonce(ino))
     }
 
     /// `btrfs filesystem resize [devid:]size|max`: device `devid` (1 on
@@ -1044,26 +1054,26 @@ impl EclipseFS {
     /// over remounts; `None` lets mounting grow with the device again.
     /// Returns the new size in bytes.
     pub fn resize(&mut self, devid: u32, size: Option<u64>) -> Result<u64> {
-        self.cow()?.resize(devid, size)
+        self.v4(|fs| fs.resize(devid, size))
     }
 
     /// `btrfs device add`: one more device; new chunks may use it at
     /// once, [`balance`](Self::balance) moves old ones. Returns its id.
     /// A filesystem on one device becomes a volume (nothing moves).
     pub fn add_device(&mut self, dev: Arc<dyn BlockDevice>) -> Result<u32> {
-        self.cow()?.add_device(dev)
+        self.v4(|fs| fs.add_device(dev))
     }
 
     /// `btrfs device remove`: move every chunk off device `devid` (which
     /// may be missing) and drop it; its superblock is wiped.
     pub fn remove_device(&mut self, devid: u32) -> Result<()> {
-        self.cow()?.remove_device(devid)
+        self.v4(|fs| fs.remove_device(devid))
     }
 
     /// `btrfs replace`: `new` takes the place of device `devid` (which may
     /// be missing). Returns the new device's id.
     pub fn replace_device(&mut self, devid: u32, new: Arc<dyn BlockDevice>) -> Result<u32> {
-        self.cow()?.replace_device(devid, new)
+        self.v4(|fs| fs.replace_device(devid, new))
     }
 
     /// `btrfs balance` (with `-dconvert`/`-mconvert` when given): rewrite
@@ -1074,13 +1084,13 @@ impl EclipseFS {
         data: Option<Profile>,
         meta: Option<Profile>,
     ) -> Result<BalanceReport> {
-        self.cow()?.balance(data, meta)
+        self.v4(|fs| fs.balance(data, meta))
     }
 
     /// Mark device `devid` fast (SSD) or slow (HDD), or neither. With both
     /// kinds present, metadata and new data go to fast devices first.
     pub fn set_device_tier(&mut self, devid: u32, tier: Tier) -> Result<()> {
-        self.cow()?.set_device_tier(devid, tier)
+        self.v4(|fs| fs.set_device_tier(devid, tier))
     }
 
     /// The tier of device `devid` ([`Tier::Any`] when it has none).
@@ -1103,7 +1113,7 @@ impl EclipseFS {
     /// Move full data chunks from fast to slow devices and metadata chunks
     /// to fast ones (every data chunk on a fast device with `all`).
     pub fn tier_migrate(&mut self, all: bool) -> Result<BalanceReport> {
-        self.cow()?.tier_migrate(all)
+        self.v4(|fs| fs.tier_migrate(all))
     }
 
     /// Profiles of new data and metadata chunks.
@@ -1151,28 +1161,28 @@ impl EclipseFS {
     /// `btrfs quota enable`: count the file bytes of every subvolume from
     /// now on, so limits can apply.
     pub fn quota_enable(&mut self) -> Result<()> {
-        self.cow()?.quota_enable()
+        self.v4(|fs| fs.quota_enable())
     }
 
     /// `btrfs quota disable`: stop counting; limits stop applying.
     pub fn quota_disable(&mut self) -> Result<()> {
-        self.cow()?.quota_disable()
+        self.v4(|fs| fs.quota_disable())
     }
 
     /// `btrfs quota rescan`: recount every subvolume.
     pub fn quota_rescan(&mut self) -> Result<()> {
-        self.cow()?.quota_rescan()
+        self.v4(|fs| fs.quota_rescan())
     }
 
     /// `btrfs qgroup limit`: most file bytes subvolume `id` may hold
     /// (`None`: no limit). Writes past it fail with `NoSpace` (EDQUOT).
     pub fn set_qgroup_limit(&mut self, id: u64, limit: Option<u64>) -> Result<()> {
-        self.cow()?.set_qgroup_limit(id, limit)
+        self.v4(|fs| fs.set_qgroup_limit(id, limit))
     }
 
     /// `btrfs qgroup show`: every subvolume's counter, limit and disk use.
     pub fn qgroup_show(&mut self) -> Result<Vec<QgroupInfo>> {
-        self.cow()?.qgroup_show()
+        self.v4(|fs| fs.qgroup_show())
     }
 
     /// btrfs send: write the read-only snapshot whose root directory is
@@ -1185,7 +1195,7 @@ impl EclipseFS {
         parent: Option<u64>,
         out: &mut dyn FnMut(&[u8]) -> Result<()>,
     ) -> Result<SendStats> {
-        self.cow()?.send(snap, parent, out)
+        self.v4(|fs| fs.send(snap, parent, out))
     }
 
     /// btrfs receive: make a read-only subvolume in `dir` from a stream
@@ -1198,7 +1208,7 @@ impl EclipseFS {
         dir: u64,
         input: &mut dyn FnMut(&mut [u8]) -> Result<()>,
     ) -> Result<u64> {
-        self.cow()?.receive(dir, input)
+        self.v4(|fs| fs.receive(dir, input))
     }
 
     /// Read every tree node and data block from the device and verify its

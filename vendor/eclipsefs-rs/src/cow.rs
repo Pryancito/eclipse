@@ -194,6 +194,10 @@ pub struct CowFs {
     /// nothing, and the next mount starts from the last commit (and its
     /// fsync log), which is still whole on the disk.
     aborted: bool,
+    /// `st.mods` when the trees were last whole: at the start of the
+    /// public call under way, or at its [`commit`](Self::commit). See
+    /// [`guard`](Self::guard).
+    settled: u64,
     nested: bool,
     /// A write that must not stop short ([`write_atomic`](Self::write_atomic)
     /// checked the room up front, and its size is bounded).
@@ -613,6 +617,7 @@ impl CowFs {
             default_subvol: subvol,
             read_only,
             aborted: false,
+            settled: 0,
             nested: false,
             atomic: false,
             pending_ops: 0,
@@ -778,6 +783,11 @@ impl CowFs {
         if self.read_only {
             return Err(Error::ReadOnly);
         }
+        // A transaction that could not be committed, or was left half done
+        // by a failing call (see `guard`): nothing more goes into it.
+        if self.aborted {
+            return Err(Error::Io);
+        }
         let deferred = self.sp.alloc.deferred_blocks();
         if deferred > 0
             && !self.nested
@@ -805,6 +815,8 @@ impl CowFs {
         if self.nested {
             return Ok(());
         }
+        // The call's change is whole (see `guard`).
+        self.settled = self.st.mods;
         self.pending_ops += 1;
         if self.commit_due()
             || self.st.dirty_count() >= DIRTY_NODES_LIMIT
@@ -815,8 +827,44 @@ impl CowFs {
         Ok(())
     }
 
-    /// Commit the open transaction.
+    /// Run public call `f`; if it fails with an I/O error or corruption
+    /// after it changed a tree and before it reached its
+    /// [`commit`](Self::commit), abort the transaction, as btrfs does
+    /// (`btrfs_abort_transaction`): the change may be half done (a rename
+    /// that removed the old name and failed to add the new one), and the
+    /// next commit would make it durable. Nothing more is written on this
+    /// mount; the disk keeps the last commit. Errors found before any
+    /// change (`NotFound`, `Exists`, `NoSpace` up front, ...), and those of
+    /// calls that leave the trees whole and still end in `commit` (a write
+    /// whose old block fails its checksum stores the inode, commits, then
+    /// answers the error), leave the transaction alone. Costs a few reads
+    /// and writes of a counter.
+    pub fn guard<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.settled = self.st.mods;
+        let r = f(self);
+        if let Err(e @ (Error::Io | Error::Corrupt(_))) = &r {
+            if self.st.mods != self.settled && !self.read_only && !self.aborted {
+                warn!(
+                    "eclipsefs: a call failed half way through a change ({:?}); no more commits on this mount",
+                    e
+                );
+                self.aborted = true;
+            }
+        }
+        r
+    }
+
+    /// Commit the open transaction. What it changes in the trees itself
+    /// (checksums, reference counts, roots) is whole at every step, and
+    /// does not count as a change for [`guard`](Self::guard).
     fn flush(&mut self) -> Result<()> {
+        let mods = self.st.mods;
+        let r = self.flush_trees();
+        self.st.mods = mods;
+        r
+    }
+
+    fn flush_trees(&mut self) -> Result<()> {
         if self.aborted {
             return Err(Error::Io);
         }
@@ -901,6 +949,22 @@ impl CowFs {
         // Superblock, bitmaps and their checksums, atomically through the
         // journal.
         self.place_bitmap_sums()?;
+        let r = self.commit_home(gen);
+        if r.is_err() {
+            // The blocks this commit freed are free in memory from here on
+            // (`release_deferred`), while the disk still holds the commit
+            // before, which uses them: new data must not land on them.
+            // Nothing more is written on this mount.
+            warn!("eclipsefs: committing the superblock and bitmaps failed; no more commits on this mount");
+            self.aborted = true;
+        }
+        r
+    }
+
+    /// The second half of [`flush_trees`](Self::flush_trees): free what the commit
+    /// freed, then write the superblock and the bitmaps through the
+    /// journal.
+    fn commit_home(&mut self, gen: u64) -> Result<()> {
         self.sp.alloc.release_deferred()?;
         self.sp.committed();
         self.sb.root = self.root_tree;
@@ -939,13 +1003,7 @@ impl CowFs {
                 .and_then(|_| write_home(&*raw, &blocks))
                 .and_then(|_| raw.sync())
         };
-        if r.is_err() {
-            for (b, data) in blocks {
-                if !self.dev.contains(b) {
-                    self.dev.insert(b, data);
-                }
-            }
-        } else {
+        if r.is_ok() {
             if let Some(v) = &self.vol {
                 // Chunks moved away from are no longer the committed state.
                 v.release();
