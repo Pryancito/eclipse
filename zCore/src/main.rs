@@ -439,6 +439,14 @@ fn primary_main(config: kernel_hal::KernelConfig) {
             linux_object::fs::set_eclipsefs_stat_cache(false);
             klog_info!("Eclipse: EclipseFS reads every attribute from its tree (EFSSTATS=0)");
         }
+        // `lstat` and `readlink` of an absolute path are answered from the
+        // path cache like `stat`: on by default; `DCACHELSTAT=0` walks them
+        // on disk every time, as it used to.
+        #[cfg(feature = "linux")]
+        if kernel_hal::cmdline::is_off(&options.cmdline, "DCACHELSTAT") {
+            linux_object::fs::set_dcache_nofollow(false);
+            klog_info!("Eclipse: lstat/readlink walk the disk every time (DCACHELSTAT=0)");
+        }
         // An EclipseFS reader that finds a writer waiting waits for it and
         // reads beside the other readers: on by default; `EFSREADWAIT=0`
         // sends it the exclusive way, one reader at a time, as it used to.

@@ -252,6 +252,15 @@ pub struct Walked {
     /// the walk depends on. A path cache drops the walk's answer when one
     /// of those names changes, instead of everything it holds.
     pub deps: Option<Vec<(usize, usize, String)>>,
+    /// Whoever walks only wants the inode, not where it is: a path cache
+    /// that answers need not set [`Self::names`], and [`Self::set`] keeps
+    /// the path whole in [`Self::base`] until a `..` needs its names.
+    pub nameless: bool,
+    /// Names not yet split off the front of [`Self::names`]: the path
+    /// [`Self::set`] was given, for a walk that is [`Self::nameless`].
+    /// Splitting it was most of what a walk from a directory descriptor
+    /// allocated, for names that only a `..` above it ever reads.
+    pub base: Option<String>,
 }
 
 /// The question [`Walked::search`] asks: whether a directory, with that
@@ -284,9 +293,47 @@ impl Walked {
     /// Moves to `path`, as [`Self::at`], keeping the root.
     pub fn set(&mut self, path: &str) {
         self.names.clear();
+        self.base = None;
+        if self.nameless {
+            self.base = Some(String::from(path));
+            return;
+        }
         for name in path.split('/') {
             self.enter(String::from(name));
         }
+    }
+
+    /// [`Self::set`], with a path the caller has no other use for.
+    pub fn set_owned(&mut self, path: String) {
+        if self.nameless {
+            self.names.clear();
+            self.base = Some(path);
+        } else {
+            self.set(&path);
+        }
+    }
+
+    /// Splits [`Self::base`] into the front of [`Self::names`].
+    pub fn split_base(&mut self) {
+        let Some(base) = self.base.take() else {
+            return;
+        };
+        let after = core::mem::take(&mut self.names);
+        for name in base.split('/') {
+            self.enter(String::from(name));
+        }
+        for name in after {
+            self.enter(name);
+        }
+    }
+
+    /// The first name from the root, [`Self::base`]'s if there is one.
+    pub fn top(&self) -> Option<&str> {
+        match &self.base {
+            Some(base) => base.split('/').find(|n| !n.is_empty() && *n != "."),
+            None => None,
+        }
+        .or_else(|| self.names.first().map(String::as_str))
     }
 
     /// One step down to `name`, or up for `..`.
@@ -294,6 +341,7 @@ impl Walked {
         match name.as_str() {
             "" | "." => {}
             ".." => {
+                self.split_base();
                 self.names.pop();
             }
             _ => self.names.push(name),
@@ -308,6 +356,11 @@ impl Walked {
 
     /// The path, from the root.
     pub fn path(&self) -> String {
+        if self.base.is_some() {
+            let mut whole = self.clone();
+            whole.split_base();
+            return whole.path();
+        }
         String::from("/") + &self.names.join("/")
     }
 
@@ -392,6 +445,7 @@ fn lookup_with_budget(
     let (mut result, mut rest_path) = if let Some(rest) = path.strip_prefix('/') {
         let root = walked.as_deref_mut().and_then(|walked| {
             walked.names.clear();
+            walked.base = None;
             walked.root.clone()
         });
         (
@@ -437,8 +491,12 @@ fn lookup_with_budget(
                 deps.push((here.dev, here.inode, name.clone()));
             }
         }
-        let inode = match walked.as_deref() {
-            Some(walked) if name == ".." => walked.up(&*result)?,
+        let inode = match walked.as_deref_mut() {
+            Some(walked) if name == ".." => {
+                // `up` reads the names: all of them.
+                walked.split_base();
+                walked.up(&*result)?
+            }
             _ => result.find(&name)?,
         };
         // Handle symlink. A link on the way is followed by every walk; the
@@ -1279,6 +1337,65 @@ mod lookup_tests {
             .lookup_walked("../up", 4, Some(&mut walked))
             .unwrap();
         assert_eq!(walked.path(), "/real/f");
+    }
+
+    /// A walk that only wants the inode keeps the start's path whole until
+    /// a `..` needs its names, and finds what a walk that names it finds,
+    /// in the same place.
+    #[test]
+    fn a_nameless_walk_from_a_directory_climbs_as_a_named_one() {
+        let tree = tree();
+        let root = &tree.root;
+        let real = root.dir("real");
+        let sub = real.dir("sub");
+        sub.dir("deeper");
+        real.file("f", b"");
+        real.link("up", "../real/f");
+        sub.link("back", "../../real/f");
+        root.link("abs", "/real/f");
+        let at_sub = &*sub as &dyn INode;
+        for path in [
+            "../f",
+            "../up",
+            "back",
+            "deeper/../../f",
+            "../../abs",
+            "../sub/back",
+        ] {
+            let mut named = Walked::default();
+            named.root = Some(root.clone());
+            named.set("/real/sub");
+            let mut nameless = Walked {
+                root: Some(root.clone()),
+                nameless: true,
+                ..Walked::default()
+            };
+            nameless.set_owned(String::from("/real/sub"));
+            assert!(nameless.names.is_empty() && nameless.base.is_some());
+            assert_eq!(nameless.top(), Some("real"));
+            let a = at_sub.lookup_walked(path, 8, Some(&mut named)).unwrap();
+            let b = at_sub.lookup_walked(path, 8, Some(&mut nameless)).unwrap();
+            assert_eq!(
+                a.metadata().unwrap().inode,
+                b.metadata().unwrap().inode,
+                "{}",
+                path
+            );
+            assert_eq!(named.path(), "/real/f", "{}", path);
+            assert_eq!(nameless.path(), "/real/f", "{}", path);
+        }
+        // With no `..`, the names are never split.
+        let mut nameless = Walked {
+            nameless: true,
+            ..Walked::default()
+        };
+        nameless.set("/real/sub");
+        at_sub
+            .lookup_walked("deeper", 8, Some(&mut nameless))
+            .unwrap();
+        assert_eq!(nameless.base.as_deref(), Some("/real/sub"));
+        assert_eq!(nameless.names, ["deeper"]);
+        assert_eq!(nameless.path(), "/real/sub/deeper");
     }
 
     /// A walk with a root of its own starts over there at an absolute

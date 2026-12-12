@@ -532,7 +532,16 @@ pub(crate) fn eclipsefs_write_atomic(
 /// file of an EclipseFS mount that is not no-COW. `None` otherwise.
 pub fn eclipsefs_atomic_write_unit(inode: &Arc<dyn INode>) -> Option<(u32, u32)> {
     let (fs, ino) = efs_of(inode)?;
-    let ok = fs.inner.lock().atomic_write_supported(ino).ok()?;
+    // Shared, beside the other readers: `statx` asks this of every file it
+    // is given, and took the filesystem for itself each time.
+    let shared = fs
+        .inner
+        .shared()
+        .and_then(|efs| efs.atomic_write_supported_shared(ino).ok().flatten());
+    let ok = match shared {
+        Some(ok) => ok,
+        None => fs.inner.lock().atomic_write_supported(ino).ok()?,
+    };
     ok.then_some((
         eclipsefs::format::BLOCK_SIZE as u32,
         eclipsefs::cow::ATOMIC_WRITE_MAX as u32,
