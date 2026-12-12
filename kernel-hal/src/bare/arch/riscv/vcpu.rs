@@ -338,7 +338,9 @@ impl Vcpu {
             let was_on = crate::interrupt::intr_get();
             crate::interrupt::intr_off();
             let cpu = crate::cpu::cpu_id() as usize;
-            let flush = tlb.enter(cpu, root);
+            // One tag for every vCPU: a vCPU switch on this hart costs only the
+            // VS-stage flush below (`moved`), not the G-stage one.
+            let flush = tlb.enter(cpu, root, 0);
             let kicked = self.kick.as_ref().is_some_and(|k| k.load(Ordering::SeqCst));
             if kicked || crate::thread::turn_owed_here() {
                 tlb.abort(cpu);
@@ -583,8 +585,25 @@ impl Vcpu {
             a = out(reg) self.host_scounteren,
             b = out(reg) self.host_senvcfg,
         );
+        if super::virt::has_sstc() {
+            // The guest's timer is SBI's (henvcfg.STCE stays clear), so its
+            // `vstimecmp` must never fire: as Linux KVM does
+            // (`kvm_riscv_vcpu_timer_restore`, next_cycles = -1), park it at
+            // the end of time. Left at its reset value 0, a hart that ignores
+            // STCE for VSTIP (QEMU 8.2 does) raised the guest's timer
+            // interrupt the moment the guest enabled it, so Linux reprogrammed
+            // its tick forever and never left `start_kernel`.
+            core::arch::asm!("csrw 0x24d, {}", in(reg) u64::MAX); // vstimecmp
+        }
         let v = &self.vs;
         core::arch::asm!(
+            // hideleg first: vsie's bits are read-only zero while the
+            // matching hideleg bits are clear, so on a hart that had not run
+            // a guest yet (or ran the host with hideleg cleared) the guest's
+            // interrupt enables were dropped, saved back as zero at the exit
+            // and lost for good: Linux riscv64 under `qemu -accel kvm` never
+            // took a timer interrupt and hung before its console came up.
+            "csrw hideleg, {hideleg}",
             "csrw hgatp, {hgatp}",
             "csrw vsstatus, {vsstatus}",
             "csrw vsie, {vsie}",
@@ -595,7 +614,6 @@ impl Vcpu {
             "csrw vstval, {vstval}",
             "csrw vsatp, {vsatp}",
             "csrw hedeleg, {hedeleg}",
-            "csrw hideleg, {hideleg}",
             "csrw hvip, {hvip}",
             "csrw hcounteren, {hcounteren}",
             "csrw htimedelta, {delta}",

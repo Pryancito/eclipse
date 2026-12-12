@@ -1003,6 +1003,8 @@ impl Syscall<'_> {
             // Linux answers: see `task/unshare.rs`.
             Sys::UNSHARE => self.sys_unshare(a0),
             Sys::MEMBARRIER => self.sys_membarrier(a0 as i32, a1 as u32, a2 as i32),
+            #[cfg(target_arch = "riscv64")]
+            Sys::RISCV_FLUSH_ICACHE => self.sys_riscv_flush_icache(a2),
             Sys::PRLIMIT64 => self.sys_prlimit64(a0, a1, a2.into(), a3.into()),
             Sys::REBOOT => self.sys_reboot(a0 as u32, a1 as u32, a2 as u32, a3.into()),
             Sys::GETRANDOM => self.sys_getrandom(a0.into(), a1, a2 as u32),

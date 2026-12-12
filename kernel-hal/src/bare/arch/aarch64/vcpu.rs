@@ -95,6 +95,9 @@ pub struct Vcpu {
     pending: Option<PendingRead>,
     /// The guest's 32-bit SPSRs (abt, und, irq, fiq): kept for user space.
     spsr32: [u64; 4],
+    /// Which vCPU this is to [`GuestTlb::enter`]: a CPU that ran another
+    /// one of the guest last flushes first.
+    tag: u64,
 }
 
 /// A system register's encoding in `KVM_REG_ARM64_SYSREG` form:
@@ -192,6 +195,7 @@ impl Vcpu {
             kick: None,
             pending: None,
             spsr32: [0; 4],
+            tag: crate::common::stage2::vcpu_tag(),
         };
         v.reset();
         Ok(v)
@@ -306,7 +310,7 @@ impl Vcpu {
             let was_on = crate::interrupt::intr_get();
             crate::interrupt::intr_off();
             let cpu = crate::cpu::cpu_id() as usize;
-            let flush = tlb.enter(cpu, root);
+            let flush = tlb.enter(cpu, root, self.tag);
             let kicked = self.kick.as_ref().is_some_and(|k| k.load(Ordering::SeqCst));
             if kicked || crate::thread::turn_owed_here() {
                 tlb.abort(cpu);

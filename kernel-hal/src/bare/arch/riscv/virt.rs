@@ -19,6 +19,8 @@ use crate::{MMUFlags, PhysAddr};
 /// Whether every hart's `riscv,isa` names H, read once at boot.
 static H: spin::Once<bool> = spin::Once::new();
 static OFF: spin::Once<bool> = spin::Once::new();
+/// Whether every hart's `riscv,isa` names Sstc (so `vstimecmp` exists).
+static SSTC: spin::Once<bool> = spin::Once::new();
 
 /// Read the harts' ISA strings and print one line.
 pub(super) fn probe(harts: &[zcore_drivers::utils::devicetree::RiscvHart<'_>]) {
@@ -28,6 +30,18 @@ pub(super) fn probe(harts: &[zcore_drivers::utils::devicetree::RiscvHart<'_>]) {
             .iter()
             .all(|h| h.isa.map(isa_has_hypervisor).unwrap_or(false));
     H.call_once(|| all);
+    use zcore_drivers::utils::devicetree::isa_has_sstc;
+    let sstc = !harts.is_empty()
+        && harts
+            .iter()
+            .all(|h| h.isa.map(isa_has_sstc).unwrap_or(false));
+    SSTC.call_once(|| sstc);
+}
+
+/// Whether the harts have Sstc: then `vstimecmp` exists and drives the
+/// guest's timer interrupt on its own (see `Vcpu::run`).
+pub(crate) fn has_sstc() -> bool {
+    SSTC.get().copied().unwrap_or(false)
 }
 
 /// Print the boot line, once the command line is known.

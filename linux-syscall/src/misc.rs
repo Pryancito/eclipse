@@ -417,6 +417,24 @@ impl Syscall<'_> {
         Ok(0)
     }
 
+    /// `riscv_flush_icache(start, end, flags)`: make the code this process
+    /// wrote visible to instruction fetch. glibc calls it from
+    /// `__riscv_flush_icache` (a JIT, QEMU's TCG, the dynamic loader); it
+    /// was `ENOSYS` here, so a static QEMU logged it at every start-up. The
+    /// range is not looked at, as on Linux (a FENCE.I has no range), and
+    /// `SYS_RISCV_FLUSH_ICACHE_LOCAL` (1) still flushes every hart: the
+    /// thread may run on any of them next, and Linux's deferred per-mm
+    /// bookkeeping for that case is not worth having for so rare a call.
+    #[cfg(target_arch = "riscv64")]
+    pub fn sys_riscv_flush_icache(&self, flags: usize) -> SysResult {
+        const LOCAL: usize = 1;
+        if flags & !LOCAL != 0 {
+            return Err(LxError::EINVAL);
+        }
+        kernel_hal::sbi::remote_fence_i_all();
+        Ok(0)
+    }
+
     /// `membarrier` issues memory barriers across the threads of the system
     /// (see [membarrier(2)](https://man7.org/linux/man-pages/man2/membarrier.2.html)).
     ///

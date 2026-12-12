@@ -292,6 +292,9 @@ pub fn pv_clock_msr(msr: u32) -> bool {
 /// One guest CPU. Use it from one thread at a time.
 pub struct Vcpu {
     hw: Hw,
+    /// Which vCPU this is to [`GuestTlb::enter`]: a CPU that ran another
+    /// one of the guest last flushes first.
+    tag: u64,
     gprs: Gprs,
     /// The guest's XSAVE (or FXSAVE) area.
     fpu: PhysFrame,
@@ -356,6 +359,7 @@ impl Vcpu {
             cpuid: Vec::new(),
             msrs: BTreeMap::new(),
             pending_in: None,
+            tag: crate::common::stage2::vcpu_tag(),
             pending_irq: None,
             want_window: false,
             kick: None,
@@ -557,7 +561,14 @@ impl Vcpu {
                     });
                 }
                 let cpu = crate::cpu::cpu_id() as usize;
-                let flush = tlb.enter(cpu, root);
+                // AMD-V tags the guest's translations with ASID 1 for every
+                // vCPU: another vCPU's are flushed on a switch. VT-x runs
+                // without VPIDs, so every entry and exit already drops them.
+                let tag = match self.hw {
+                    Hw::Svm(_) => self.tag,
+                    Hw::Vmx(_) => 0,
+                };
+                let flush = tlb.enter(cpu, root, tag);
                 // Not going in after all: someone gave this vCPU something
                 // to look at, or a woken task waits for this CPU (a
                 // reschedule IPI taken while the vCPU was in the host, in
