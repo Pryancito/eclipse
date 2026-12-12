@@ -1399,10 +1399,12 @@ pub struct LinuxProcess {
 struct LinuxProcessInner {
     /// Execute path
     execute_path: String,
-    /// argv as `execve` was handed it (`/proc/<pid>/cmdline` without an `arg_area`)
-    cmdline: Vec<String>,
+    /// argv as `execve` was handed it (`/proc/<pid>/cmdline` without an
+    /// `arg_area`). Shared, like `auxv`: a fork copies it under this
+    /// IRQ-off lock, and that copy is a refcount bump, not argv's strings.
+    cmdline: Arc<[String]>,
     /// Environment as of the last `execve` (`environ`, likewise)
-    environ: Vec<String>,
+    environ: Arc<[String]>,
     /// Where the image keeps both of those in its memory.
     arg_area: Option<crate::loader::ArgArea>,
     /// Where its code, data, break and stack start (`/proc/<pid>/stat`).
@@ -4041,22 +4043,24 @@ impl LinuxProcess {
     }
 
     /// Set argv for `/proc/<pid>/cmdline`.
-    pub fn set_cmdline(&self, args: Vec<String>) {
+    pub fn set_cmdline(&self, args: impl Into<Arc<[String]>>) {
+        let args = args.into();
         self.inner.lock().cmdline = args;
     }
 
     /// Get argv.
-    pub fn cmdline(&self) -> Vec<String> {
+    pub fn cmdline(&self) -> Arc<[String]> {
         self.inner.lock().cmdline.clone()
     }
 
     /// Set the environment for `/proc/<pid>/environ` (captured at `execve`).
-    pub fn set_environ(&self, envs: Vec<String>) {
+    pub fn set_environ(&self, envs: impl Into<Arc<[String]>>) {
+        let envs = envs.into();
         self.inner.lock().environ = envs;
     }
 
     /// Get the environment as captured at the last `execve`.
-    pub fn environ(&self) -> Vec<String> {
+    pub fn environ(&self) -> Arc<[String]> {
         self.inner.lock().environ.clone()
     }
 

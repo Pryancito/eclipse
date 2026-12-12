@@ -13,8 +13,8 @@ use super::*;
 fn a_configured_parent() -> LinuxProcessInner {
     let mut p = LinuxProcessInner {
         execute_path: String::from("/usr/bin/labwc"),
-        cmdline: alloc::vec![String::from("labwc"), String::from("-s")],
-        environ: alloc::vec![String::from("WAYLAND_DISPLAY=wayland-0")],
+        cmdline: alloc::vec![String::from("labwc"), String::from("-s")].into(),
+        environ: alloc::vec![String::from("WAYLAND_DISPLAY=wayland-0")].into(),
         arg_area: Some(crate::loader::ArgArea {
             arg_start: 0x7fff_0000,
             arg_end: 0x7fff_0010,
@@ -150,8 +150,8 @@ fn the_environment_survives_the_fork() {
     // empty environment.
     let child = fork_of(&a_configured_parent());
     assert_eq!(
-        child.environ,
-        alloc::vec![String::from("WAYLAND_DISPLAY=wayland-0")]
+        child.environ[..],
+        [String::from("WAYLAND_DISPLAY=wayland-0")]
     );
 }
 
@@ -191,6 +191,17 @@ fn the_working_directory_and_command_line_survive_the_fork() {
     assert_eq!(child.current_working_directory, "/home/moebius");
     assert_eq!(child.execute_path, "/usr/bin/labwc");
     assert_eq!(child.cmdline.len(), 2);
+}
+
+#[test]
+fn the_fork_shares_argv_and_the_environment_instead_of_copying_them() {
+    // The copy is made under the parent's IRQ-off lock, and argv plus the
+    // environment can be megabytes: a fork must take a reference, not
+    // clone every string.
+    let parent = a_configured_parent();
+    let child = fork_of(&parent);
+    assert!(Arc::ptr_eq(&child.cmdline, &parent.cmdline));
+    assert!(Arc::ptr_eq(&child.environ, &parent.environ));
 }
 
 #[test]

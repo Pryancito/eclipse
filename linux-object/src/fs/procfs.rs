@@ -715,7 +715,7 @@ fn proc_pid_cmdline(proc: &Process) -> Vec<u8> {
     let args = lp.cmdline();
     if !args.is_empty() {
         let mut out = Vec::new();
-        for arg in args {
+        for arg in args.iter() {
             out.extend_from_slice(arg.as_bytes());
             out.push(0);
         }
@@ -2930,7 +2930,12 @@ impl ProcPidFileINode {
             // NUL-separated KEY=VALUE list, exactly like cmdline's encoding.
             ProcPidFileKind::Environ => arg_area::read(&proc, true).unwrap_or_else(|| {
                 let mut out = Vec::new();
-                for env in proc.try_linux().map(|lp| lp.environ()).unwrap_or_default() {
+                for env in proc
+                    .try_linux()
+                    .map(|lp| lp.environ())
+                    .unwrap_or_default()
+                    .iter()
+                {
                     out.extend_from_slice(env.as_bytes());
                     out.push(0);
                 }
