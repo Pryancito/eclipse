@@ -67,11 +67,11 @@ hal_fn_impl! {
             // (which sets XCR0), and it persists for the APs' init_ap too.
             #[cfg(target_arch = "x86_64")]
             {
-                let cl = super::arch::cmdline();
-                if cl.contains("noavx") || cl.contains("avx=off") {
+                let (noavx, noavx512) = crate::cmdline::avx_disabled(&super::arch::cmdline());
+                if noavx {
                     trapframe::set_avx_disabled(true);
                 }
-                if cl.contains("noavx512") || cl.contains("avx512=off") {
+                if noavx512 {
                     trapframe::set_avx512_disabled(true);
                 }
             }

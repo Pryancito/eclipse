@@ -109,6 +109,18 @@ pub fn is_off(cmdline: &str, key: &str) -> bool {
     value(cmdline, key).and_then(parse_bool) == Some(false)
 }
 
+/// The two XSAVE escape hatches, as `(no AVX at all, no AVX-512)`: `noavx`
+/// or `avx=off`, and `noavx512` or `avx512=off`.
+///
+/// Read by key and not with `contains`, which answered "no AVX" to
+/// `noavx512` -- the flag asking to keep AVX2 turned AVX off entirely.
+pub fn avx_disabled(cmdline: &str) -> (bool, bool) {
+    (
+        flag(cmdline, "noavx") || is_off(cmdline, "avx"),
+        flag(cmdline, "noavx512") || is_off(cmdline, "avx512"),
+    )
+}
+
 /// What a boot leaves to drivers in userspace, as
 /// `zcore_drivers::user::set_reservation` takes it: the value of `udriver=`,
 /// and whether the first virtio network card goes with it unasked. It does
@@ -440,6 +452,17 @@ impl NvidiaParams {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn noavx512_keeps_avx2() {
+        use super::avx_disabled;
+        assert_eq!(avx_disabled("LOG=warn:noavx512"), (false, true));
+        assert_eq!(avx_disabled("avx512=off"), (false, true));
+        assert_eq!(avx_disabled("noavx"), (true, false));
+        assert_eq!(avx_disabled("avx=off:noavx512"), (true, true));
+        assert_eq!(avx_disabled("avx=on:avx512=1"), (false, false));
+        assert_eq!(avx_disabled(""), (false, false));
+    }
+
     // ── NvidiaParams ────────────────────────────────────────────────────────
 
     #[test]
