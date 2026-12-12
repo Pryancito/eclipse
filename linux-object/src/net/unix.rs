@@ -175,6 +175,16 @@ struct UnixInner {
     /// `SO_PEERCRED` (seatd reads it to authorize a Wayland client). `0` until
     /// set by `sys_socket`.
     owner_pid: i32,
+    /// The `struct ucred` this end shows its peer (`init_peercred`), taken
+    /// from the caller at `listen`, at a client's `connect` and at
+    /// `socketpair`. A snapshot, as Linux's `sk_peer_cred` is: reading the
+    /// owner's credentials back when asked let a client connect, `exec` a
+    /// setuid binary and be seen as root by a daemon that checks
+    /// `SO_PEERCRED`.
+    cred: Option<[u8; 12]>,
+    /// The peer's `cred` as it was when the two were wired: what
+    /// `SO_PEERCRED` answers, even after the peer is gone.
+    peer_cred: Option<[u8; 12]>,
     /// File descriptors handed to us by the peer via `SCM_RIGHTS`. Each batch is
     /// tagged with the `total_written` stream offset at which it was attached
     /// (the end of the carrying message's bytes), so a `recvmsg` only receives
@@ -286,6 +296,15 @@ const ROOM_RETRY: Duration = Duration::from_millis(10);
 /// on purpose: a socket with one writer only ever holds a single record, and a
 /// deep queue only happens when several processes alternate on one end.
 const PENDING_CREDS_SOFT_MAX: usize = 16;
+
+/// `struct ucred` as its bytes: `pid`, `uid`, `gid`.
+fn ucred_bytes((pid, uid, gid): (i32, u32, u32)) -> [u8; 12] {
+    let mut rec = [0u8; 12];
+    for (i, w) in [pid as u32, uid, gid].iter().enumerate() {
+        rec[i * 4..i * 4 + 4].copy_from_slice(&w.to_ne_bytes());
+    }
+    rec
+}
 
 /// Record that a message of `need` bytes waits for room in `queue`,
 /// keeping the smallest such need (`UnixInner::msg_room_need`).
@@ -424,6 +443,8 @@ impl Default for UnixSocketState {
                 read_closed: false,
                 write_closed: false,
                 owner_pid: 0,
+                cred: None,
+                peer_cred: None,
                 pending_fds: VecDeque::new(),
                 passcred: false,
                 reuse_addr: false,
@@ -455,6 +476,16 @@ impl UnixSocketState {
         self.inner.lock().owner_pid = pid;
     }
 
+    /// Take the caller's credentials as the ones this end shows its peer
+    /// (`init_peercred`): at `listen`, at a client's `connect`, at
+    /// `socketpair`. Outside a process (the kernel's own sockets) nothing
+    /// is taken.
+    pub fn snapshot_cred(&self) {
+        if let Some(cred) = crate::process::current_ucred().map(ucred_bytes) {
+            self.inner.lock().cred = Some(cred);
+        }
+    }
+
     /// Record the `type` this socket was requested with (see `UnixInner::sock_type`).
     pub fn set_socket_type(&self, sock_type: SocketType) {
         self.inner.lock().sock_type = sock_type;
@@ -470,11 +501,18 @@ impl UnixSocketState {
     /// Wire two sockets together bidirectionally.
     /// Must be called while neither inner lock is held.
     pub fn connect_pair(a: &Arc<Self>, b: &Arc<Self>) {
-        let a_name = a.inner.lock().path.clone();
-        let b_name = b.inner.lock().path.clone();
+        let (a_name, a_cred) = {
+            let ai = a.inner.lock();
+            (ai.path.clone(), ai.cred)
+        };
+        let (b_name, b_cred) = {
+            let bi = b.inner.lock();
+            (bi.path.clone(), bi.cred)
+        };
         {
             let mut ai = a.inner.lock();
             ai.peer_name = b_name;
+            ai.peer_cred = b_cred;
             ai.peer = Some(Arc::downgrade(&b.inner));
             ai.connected = true;
             // Do NOT latch WRITABLE on the eventbus. Stream sockets report
@@ -487,6 +525,7 @@ impl UnixSocketState {
         {
             let mut bi = b.inner.lock();
             bi.peer_name = a_name;
+            bi.peer_cred = a_cred;
             bi.peer = Some(Arc::downgrade(&a.inner));
             bi.connected = true;
         }
@@ -705,11 +744,7 @@ impl UnixSocketState {
                 _ => break,
             }
         }
-        if let Some((pid, uid, gid)) = crate::process::current_ucred() {
-            let mut rec = [0u8; 12];
-            for (i, w) in [pid as u32, uid, gid].iter().enumerate() {
-                rec[i * 4..i * 4 + 4].copy_from_slice(&w.to_ne_bytes());
-            }
+        if let Some(rec) = crate::process::current_ucred().map(ucred_bytes) {
             if pi.pending_creds.back().map(|(_, c)| *c) != Some(rec) {
                 pi.pending_creds.push_back((n_offset, rec));
             }
@@ -905,7 +940,9 @@ impl UnixSocketState {
     /// (`unix_dgram_connect` has no `EISCONN`).
     pub fn connect_dgram(&self, path: &str) -> LxResult<()> {
         let target = Self::resolve_dgram(path, &self.inner)?;
+        let target_cred = target.inner.lock().cred;
         let mut inner = self.inner.lock();
+        inner.peer_cred = target_cred;
         inner.peer = Some(Arc::downgrade(&target.inner));
         inner.peer_closed = false;
         inner.connected = true;
@@ -956,6 +993,9 @@ impl UnixSocketState {
     /// against a listener that never accepts grew the kernel heap without
     /// bound.
     pub async fn connect_stream(client: &Arc<Self>, path: &str) -> LxResult<()> {
+        // What the server's end will report of us (`init_peercred(newsk)`
+        // in `unix_stream_connect`): who we are now, not later.
+        client.snapshot_cred();
         let mut until = Until::default();
         loop {
             // `unix_find_other` matches the socket type before anything
@@ -976,6 +1016,10 @@ impl UnixSocketState {
             // named no process, so the client saw uid -1: Abyss's ec-ipc
             // refuses a socket "owned by uid 4294967295, not 0".
             server_side.set_owner_pid(server.owner_pid());
+            // `copy_peercred(sk, other)`: the client sees the credentials
+            // the listener took at `listen`.
+            let listener_cred = server.inner.lock().cred;
+            server_side.inner.lock().cred = listener_cred;
             {
                 let mut si = server.inner.lock();
                 // `unix_stream_connect`: not listening any more, or shut
@@ -1835,6 +1879,7 @@ impl Socket for UnixSocketState {
             return Err(LxError::EINVAL);
         }
         inner.peer = None;
+        inner.peer_cred = None;
         inner.peer_closed = false;
         inner.connected = false;
         // As in `connect_dgram`: the EOF the old peer announced is gone.
@@ -1865,6 +1910,10 @@ impl Socket for UnixSocketState {
     // listen — mark socket as passive
     // -----------------------------------------------------------------------
     fn listen(&self) -> SysResult {
+        // `unix_listen` ends with `init_peercred(sk)`: what every client
+        // that connects from now on is shown. Taken before our lock, since
+        // it reads the caller's credentials.
+        let cred = crate::process::current_ucred().map(ucred_bytes);
         // `unix_listen`: only STREAM/SEQPACKET; DGRAM is `EOPNOTSUPP`.
         // Without the type check, `socket(AF_UNIX, SOCK_DGRAM); bind;
         // listen` succeeded and produced a "listener" nothing can accept
@@ -1885,6 +1934,9 @@ impl Socket for UnixSocketState {
             return Err(LxError::EINVAL);
         }
         inner.is_listening = true;
+        if cred.is_some() {
+            inner.cred = cred;
+        }
         Ok(0)
     }
 
@@ -2040,6 +2092,11 @@ impl Socket for UnixSocketState {
         };
         let path = peer.lock().path.clone();
         Some(Endpoint::Unix(path))
+    }
+
+    /// The peer's credentials as they were when the two were wired.
+    fn peer_cred(&self) -> Option<[u8; 12]> {
+        self.inner.lock().peer_cred
     }
 
     fn peer_pid(&self) -> Option<i32> {

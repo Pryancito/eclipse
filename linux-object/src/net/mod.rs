@@ -1753,6 +1753,13 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
     fn peer_pid(&self) -> Option<i32> {
         None
     }
+    /// `SO_PEERCRED`'s `struct ucred` as this socket took it when it was
+    /// wired to its peer (`sk_peer_cred`), if it took one. Only AF_UNIX does.
+    /// A snapshot and not the peer's credentials now: a process that
+    /// connects and then `exec`s a setuid binary is still who it was.
+    fn peer_cred(&self) -> Option<[u8; 12]> {
+        None
+    }
     /// Whether every message read from this socket should come with the
     /// sender's credentials attached as an `SCM_CREDENTIALS` control message
     /// (`SO_PASSCRED`).

@@ -162,9 +162,9 @@ fn ucred_of(pid: i32) -> [u8; 12] {
 /// with credentials changes them. An all-zero answer said uid 0, root, to
 /// anything that authorises by `SO_PEERCRED`; inventing pid 1 before that made
 /// seatd treat random TCP sockets as init.
-fn peercred_bytes(peer_pid: Option<i32>) -> [u8; 12] {
-    match peer_pid {
-        Some(pid) => ucred_of(pid),
+fn peercred_bytes(peer: Option<[u8; 12]>) -> [u8; 12] {
+    match peer {
+        Some(cred) => cred,
         None => {
             let mut bytes = [0u8; 12];
             bytes[4..8].copy_from_slice(&u32::MAX.to_ne_bytes());
@@ -172,6 +172,18 @@ fn peercred_bytes(peer_pid: Option<i32>) -> [u8; 12] {
             bytes
         }
     }
+}
+
+/// The peer's `struct ucred` for `SO_PEERCRED` and the `SCM_CREDENTIALS`
+/// fallback: the snapshot the socket took when it was wired (`sk_peer_cred`).
+/// Reading the peer process's credentials at query time instead let a
+/// client connect, `exec` a setuid binary, and be taken for root. Only an
+/// end that could take no snapshot (wired outside any process) falls back
+/// to its peer's creator.
+fn peer_cred_of(socket: &dyn Socket) -> Option<[u8; 12]> {
+    socket
+        .peer_cred()
+        .or_else(|| socket.peer_pid().map(ucred_of))
 }
 
 fn write_sockopt_out(
@@ -898,7 +910,7 @@ impl Syscall<'_> {
                 // polkit and logind decide who a client IS from this answer.
                 if optname == SO_PEERCRED {
                     let file_like = self.linux_process().get_file_like(sockfd.into())?;
-                    let peer = file_like.as_socket().ok().and_then(|s| s.peer_pid());
+                    let peer = file_like.as_socket().ok().and_then(peer_cred_of);
                     return write_sockopt_out(out, optval, optlen, &peercred_bytes(peer));
                 }
                 // SO_TYPE (3): SOCK_STREAM / SOCK_DGRAM / ... Python's `ssl`
@@ -1569,9 +1581,7 @@ impl Syscall<'_> {
                     //
                     // Falling back to the peer's owner covers a read of bytes
                     // that predate this option being turned on.
-                    socket
-                        .recv_creds()
-                        .or_else(|| socket.peer_pid().map(ucred_of))
+                    socket.recv_creds().or_else(|| peer_cred_of(socket))
                 } else {
                     None
                 };
@@ -1926,6 +1936,10 @@ impl Syscall<'_> {
         let proc = self.linux_process();
         let socket1 = Arc::new(UnixSocketState::default());
         let socket2 = Arc::new(UnixSocketState::default());
+        // `unix_socketpair`: `init_peercred` on both ends, before they are
+        // wired, so each shows the other the caller as it is now.
+        socket1.snapshot_cred();
+        socket2.snapshot_cred();
         UnixSocketState::connect_pair(&socket1, &socket2);
         socket1.set_socket_type(socket_type);
         socket2.set_socket_type(socket_type);
@@ -2674,7 +2688,7 @@ mod peercred_tests {
         assert_eq!(words(peercred_bytes(None)), [0, u32::MAX, u32::MAX]);
         // A known-but-gone pid still reports overflowuid, not zeros.
         assert_eq!(
-            words(peercred_bytes(Some(43_102))),
+            words(peercred_bytes(Some(ucred_of(43_102)))),
             [43_102, u32::MAX, u32::MAX]
         );
     }

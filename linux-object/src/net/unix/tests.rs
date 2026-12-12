@@ -165,6 +165,45 @@ fn owner_pid_reads_back_for_the_server_end() {
     assert_eq!(client.peer_pid(), Some(42));
 }
 
+/// `SO_PEERCRED` answers the credentials each end had when the two were
+/// wired (`sk_peer_cred`), not the peer's as they are when asked: a client
+/// that connected and then `exec`ed a setuid binary used to be seen with
+/// the new effective uid, root. The snapshot also outlives the peer.
+#[test]
+fn peer_credentials_are_the_ones_taken_at_connect() {
+    let user = ucred_bytes((4_001, 1_000, 100));
+    let root = ucred_bytes((4_001, 0, 0));
+    let daemon = ucred_bytes((1, 0, 0));
+    let path = "\0peercred-test/snapshot";
+    let listener = UnixSocketState::new();
+    listener
+        .bind_path(String::from(path), BindOwner::KERNEL)
+        .unwrap();
+    Socket::listen(&*listener).unwrap();
+    listener.inner.lock().cred = Some(daemon);
+    let client = UnixSocketState::new();
+    client.inner.lock().cred = Some(user);
+    async_std::task::block_on(UnixSocketState::connect_stream(&client, path)).unwrap();
+    let (server_side, _) = async_std::task::block_on(Socket::accept(&*listener)).unwrap();
+    let server_side = server_side.as_socket().unwrap();
+    assert_eq!(
+        client.peer_cred(),
+        Some(daemon),
+        "the listener's, from listen"
+    );
+    assert_eq!(server_side.peer_cred(), Some(user));
+    // The client's process changes who it is (a setuid exec): the server
+    // still sees the credentials it connected with.
+    client.inner.lock().cred = Some(root);
+    assert_eq!(server_side.peer_cred(), Some(user));
+    drop(client);
+    assert_eq!(
+        server_side.peer_cred(),
+        Some(user),
+        "kept after the peer goes"
+    );
+}
+
 #[test]
 fn binding_twice_is_einval() {
     let s = UnixSocketState::new();
