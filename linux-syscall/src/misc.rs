@@ -551,7 +551,7 @@ impl Syscall<'_> {
         // processes share, so it cannot be served from the per-process table.
         // See `linux_object::sync::shared_futex` for why this is what every GL
         // application under Xwayland hangs on when it is missing.
-        let (futex, shared) = match (op & FUTEX_PRIVATE_FLAG == 0)
+        let (mut futex, shared) = match (op & FUTEX_PRIVATE_FLAG == 0)
             .then(|| self.shared_futex(uaddr))
             .flatten()
         {
@@ -624,7 +624,28 @@ impl Syscall<'_> {
                     futex_deadline(timer_now(), timeout, Some(now))
                 };
                 let mut handed_off = false;
+                let mut retry = false;
                 loop {
+                    // Every pass after the first comes back from a sleep or
+                    // a lost CAS, and the word was only checked before the
+                    // first. A sibling `munmap`/`mprotect(PROT_NONE)` in
+                    // between made the load and CAS below a kernel page fault
+                    // this kernel cannot fix up -- with the queue lock held in
+                    // `compare_exchange_by_waiters` and the next sleep's
+                    // check-and-enqueue, which halts the machine. Asked again
+                    // here it is EFAULT. A shared word is reached through the
+                    // frame, not the user address, so it is looked up again
+                    // as well: the object may have shrunk and freed that
+                    // frame while we slept (`shared_futex::intern` retargets
+                    // the futex to the one backing the offset now). Only the
+                    // contended path pays.
+                    if retry {
+                        word.check_for(MMUFlags::READ | MMUFlags::WRITE)?;
+                        if shared {
+                            futex = self.shared_futex(uaddr).ok_or(LxError::EFAULT)?;
+                        }
+                    }
+                    retry = true;
                     let cur = futex.load();
                     let owner = cur & FUTEX_TID_MASK;
                     if owner == 0 {
@@ -871,6 +892,11 @@ impl Syscall<'_> {
                         )
                         .await;
                     if watch && matches!(r, Err(ZxError::TIMED_OUT)) {
+                        // Seconds after the word was checked: it may be gone
+                        // by now, and the peek dereferences it.
+                        if word.check_for(MMUFlags::READ).is_err() {
+                            continue;
+                        }
                         let (now_val, queued, live) = futex.debug_peek();
                         if now_val != val as i32 {
                             warn!(
