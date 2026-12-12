@@ -126,6 +126,7 @@ mod fcntl;
 mod ioctl;
 mod iovec;
 mod ipc;
+pub mod restart;
 mod rlimit;
 mod robust;
 mod signal;
