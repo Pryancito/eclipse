@@ -543,7 +543,10 @@ impl Vcpu {
             core_off::SP_EL1 if size == 8 => c.sp_el1 as u128,
             core_off::ELR_EL1 if size == 8 => c.elr_el1 as u128,
             core_off::SPSR if size == 8 => c.spsr_el1 as u128,
-            o if (core_off::SPSR + 2..core_off::VREGS).contains(&o) && o % 2 == 0 && size == 8 => {
+            o if (core_off::SPSR + 2..core_off::SPSR + 10).contains(&o)
+                && o % 2 == 0
+                && size == 8 =>
+            {
                 self.spsr32[((o - core_off::SPSR) / 2 - 1) as usize] as u128
             }
             o if (core_off::VREGS..core_off::FPSR).contains(&o) && o % 4 == 0 && size == 16 => {
@@ -574,7 +577,10 @@ impl Vcpu {
             core_off::SP_EL1 if size == 8 => self.ctx_mut().sp_el1 = w,
             core_off::ELR_EL1 if size == 8 => self.ctx_mut().elr_el1 = w,
             core_off::SPSR if size == 8 => self.ctx_mut().spsr_el1 = w,
-            o if (core_off::SPSR + 2..core_off::VREGS).contains(&o) && o % 2 == 0 && size == 8 => {
+            o if (core_off::SPSR + 2..core_off::SPSR + 10).contains(&o)
+                && o % 2 == 0
+                && size == 8 =>
+            {
                 self.spsr32[((o - core_off::SPSR) / 2 - 1) as usize] = w
             }
             o if (core_off::VREGS..core_off::FPSR).contains(&o) && o % 4 == 0 && size == 16 => {
