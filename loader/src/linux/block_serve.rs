@@ -427,8 +427,9 @@ impl Link {
         }
     }
 
-    /// Put `n` messages on the FIFO, all of them.
-    fn send(&self, msgs: &[u8], n: usize, deadline: u64) -> DeviceResult {
+    /// Put `n` messages on the FIFO, all of them. On failure, how many
+    /// went out before it: the first ones, in order.
+    fn send(&self, msgs: &[u8], n: usize, deadline: u64) -> Result<(), usize> {
         let mut sent = 0;
         let mut away = SyncWait::new();
         while sent < n {
@@ -441,13 +442,13 @@ impl Link {
                 Err(e) => {
                     self.dead.store(true, Ordering::Release);
                     warn!("served disk: sending a request: {e:?}");
-                    return Err(DeviceError::IoError);
+                    return Err(sent);
                 }
             }
             if sent < n {
                 if now_ms() > deadline {
                     warn!("served disk: a request could not be sent in time");
-                    return Err(DeviceError::IoError);
+                    return Err(sent);
                 }
                 between_looks(&mut away);
             }
@@ -555,6 +556,18 @@ impl Link {
         self.free.fetch_or(back, Ordering::AcqRel);
     }
 
+    /// `parts` could not all be sent: the first `sent` went out. Those that
+    /// did not will never be answered, and are free again at once; those
+    /// that did may yet be, and are given up as a wait that times out gives
+    /// them up ([`Link::release`]): free once their answer comes. Kept
+    /// taken, each failed send lost its slots for good.
+    fn unsend(&self, parts: &[Part], sent: usize) {
+        for p in &parts[sent.min(parts.len())..] {
+            self.answers[p.slot].store(FAILED, Ordering::Release);
+        }
+        self.release(parts);
+    }
+
     /// The next piece of a `len`-byte request at `block_id`, `*done` bytes
     /// in: as many slots as are free, filled by `before` (a write) and sent.
     /// Returns the parts in flight; `*done` moves past them.
@@ -606,8 +619,10 @@ impl Link {
             self.release(&parts[..k]);
             return Err(e);
         }
-        // On failure some may be on their way: none of these slots comes back.
-        self.send(&msgs, k, deadline)?;
+        if let Err(sent) = self.send(&msgs, k, deadline) {
+            self.unsend(&parts[..k], sent);
+            return Err(DeviceError::IoError);
+        }
         Ok((parts, k))
     }
 
@@ -628,8 +643,10 @@ impl Link {
         // a late second answer to that one would pass for this one's.
         self.expect[slot].store(id, Ordering::Release);
         self.answers[slot].store(PENDING, Ordering::Release);
-        // On failure it may be on its way: the slot does not come back.
-        self.send(&encode(OP_FLUSH, id, 0, 0, 0), 1, deadline)?;
+        if let Err(sent) = self.send(&encode(OP_FLUSH, id, 0, 0, 0), 1, deadline) {
+            self.unsend(&part, sent);
+            return Err(DeviceError::IoError);
+        }
         Ok((part, deadline))
     }
 
@@ -1627,6 +1644,40 @@ mod tests {
                 "the late answer did not give the slot back"
             );
         }
+        assert!(!first.waiting());
+    }
+
+    /// A send that runs out of time halfway: the parts not sent are free
+    /// again at once, and those sent come back with their late answers.
+    /// Both stayed taken for good, and `SLOTS` such sends left none.
+    #[test]
+    fn a_send_cut_short_gives_its_slots_back() {
+        let (first, first_end) = link(64);
+        let all = ((1u64 << first.slots) - 1) as u32;
+        // The FIFO with room for two messages only.
+        let filler = [0u8; BLOCK_MSG * SLOTS];
+        assert_eq!(
+            first
+                .fifo
+                .write(BLOCK_MSG, &filler[..(SLOTS - 2) * BLOCK_MSG], SLOTS - 2),
+            Ok(SLOTS - 2)
+        );
+        while now_ms() == 0 {
+            core::hint::spin_loop();
+        }
+        let len = 4 * first.slot_len;
+        let mut done = 0;
+        let r = first.submit(OP_READ, 0, len, &mut done, 0, &mut |_, _, _| Ok(()));
+        assert_eq!(r.err(), Some(DeviceError::IoError));
+        let free = first.free.load(Ordering::Acquire) & all;
+        assert_eq!(free.count_ones(), first.slots as u32 - 2, "the unsent two");
+        // The driver reads the filler, and answers the two that went out.
+        let mut m = [0u8; BLOCK_MSG * SLOTS];
+        assert_eq!(first_end.read(BLOCK_MSG, &mut m, SLOTS), Ok(SLOTS));
+        let sent = &m[(SLOTS - 2) * BLOCK_MSG..];
+        first_end.write(BLOCK_MSG, sent, 2).unwrap();
+        assert_eq!(first.pump(), 2);
+        assert_eq!(first.free.load(Ordering::Acquire) & all, all);
         assert!(!first.waiting());
     }
 
