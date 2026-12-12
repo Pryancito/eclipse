@@ -1125,6 +1125,17 @@ impl UnixSocketState {
 }
 
 impl UnixSocketState {
+    /// A read with no control buffer: `Socket::read`, and `read(2)` with
+    /// `nameless`.
+    async fn read_plain(&self, data: &mut [u8], flags: RecvFlags) -> (LxResult<usize>, Endpoint) {
+        let mut due = VecDeque::new();
+        let read = self.read_core(data, flags, &mut due, &mut Vec::new()).await;
+        // Nobody collects them here: closed now, as `scm_destroy` closes
+        // what a read without a control buffer detached.
+        drop(due);
+        read
+    }
+
     /// The read behind `Socket::read`, `peek` and `recv_msg`. The fd
     /// batches whose messages this read reaches are detached into `due`
     /// under the same lock hold that consumes the bytes, so they belong to
@@ -1195,16 +1206,20 @@ impl UnixSocketState {
                 // Who sent this message, which `recvfrom` reports. A
                 // datagram's sender is in `dgram_sources`; a connected
                 // stream or seqpacket end's is its peer (`unix_copy_addr`).
+                // A caller with nowhere to put it gets an empty name, which
+                // costs no allocation: `read(2)` on a stream is the hot path.
                 let source = if inner.is_dgram() {
                     let at = inner.total_read;
                     while inner.dgram_sources.len() > 1 && inner.dgram_sources[1].0 <= at {
                         inner.dgram_sources.pop_front();
                     }
                     let name = match inner.dgram_sources.front() {
-                        Some((offset, name)) if *offset <= at => name.clone(),
+                        Some((offset, name)) if *offset <= at && !flags.nameless => name.clone(),
                         _ => String::new(),
                     };
                     name
+                } else if flags.nameless {
+                    String::new()
                 } else {
                     inner.peer_name.clone()
                 };
@@ -1732,14 +1747,7 @@ impl Socket for UnixSocketState {
     // read — dequeue bytes from our inbound buffer
     // -----------------------------------------------------------------------
     async fn read(&self, data: &mut [u8]) -> (LxResult<usize>, Endpoint) {
-        let mut due = VecDeque::new();
-        let read = self
-            .read_core(data, RecvFlags::NONE, &mut due, &mut Vec::new())
-            .await;
-        // Nobody collects them here: closed now, as `scm_destroy` closes
-        // what a read without a control buffer detached.
-        drop(due);
-        read
+        self.read_plain(data, RecvFlags::NONE).await
     }
 
     /// `recv(MSG_PEEK)`: the bytes, left queued.
@@ -2247,7 +2255,12 @@ impl FileLike for UnixSocketState {
     }
 
     async fn read(&self, buf: &mut [u8]) -> LxResult<usize> {
-        Socket::read(self, buf).await.0
+        // `read(2)` has nowhere to put a name: none is built.
+        let flags = RecvFlags {
+            nameless: true,
+            ..RecvFlags::NONE
+        };
+        self.read_plain(buf, flags).await.0
     }
 
     async fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> LxResult<usize> {

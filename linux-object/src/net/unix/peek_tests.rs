@@ -38,6 +38,7 @@ const PEEK_TRUNC: RecvFlags = RecvFlags {
     peek: true,
     trunc: true,
     dontwait: false,
+    nameless: false,
 };
 
 #[async_std::test]
@@ -102,6 +103,7 @@ async fn a_truncating_read_takes_the_whole_datagram() {
         peek: false,
         trunc: true,
         dontwait: false,
+        nameless: false,
     };
     let (n, got, _) = recv(&b, 2, trunc).await;
     assert_eq!((n, &got[..]), (6, &b"ab"[..]));
@@ -117,6 +119,7 @@ async fn trunc_on_a_stream_is_ignored() {
         peek: false,
         trunc: true,
         dontwait: false,
+        nameless: false,
     };
     let (n, got, _) = recv(&b, 2, trunc).await;
     assert_eq!((n, &got[..]), (2, &b"ab"[..]));

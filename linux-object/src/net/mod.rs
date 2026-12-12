@@ -1610,6 +1610,12 @@ pub struct RecvFlags {
     /// thread's blocking read on the same file, or its `fcntl`, saw or
     /// undid.
     pub dontwait: bool,
+    /// The caller has nowhere to put the sender's address (`read(2)`, a
+    /// `recvfrom` with no `src_addr`, a `recvmsg` with no `msg_name`): a
+    /// socket that names the sender may answer an empty name and save
+    /// building it. On a unix stream that was a `String` clone, under the
+    /// socket's IRQ-off lock, for every read.
+    pub nameless: bool,
 }
 
 impl RecvFlags {
@@ -1618,12 +1624,14 @@ impl RecvFlags {
         peek: false,
         trunc: false,
         dontwait: false,
+        nameless: false,
     };
     /// `MSG_PEEK` alone.
     pub const PEEK: Self = Self {
         peek: true,
         trunc: false,
         dontwait: false,
+        nameless: false,
     };
 
     /// The bits of a `recv*` `flags` argument that the read itself honours.
@@ -1635,6 +1643,7 @@ impl RecvFlags {
             peek: flags & MSG_PEEK != 0,
             trunc: flags & MSG_TRUNC != 0,
             dontwait: flags & MSG_DONTWAIT != 0,
+            nameless: false,
         }
     }
 }

@@ -1332,9 +1332,11 @@ impl Syscall<'_> {
         // `MSG_DONTWAIT` rides in the flags: setting `O_NONBLOCK` on the
         // shared open file for the call, as this did, changed it for every
         // other thread reading it meanwhile, and raced their `fcntl`.
-        let (result, endpoint, _fds) = socket
-            .recv_msg(data.buf(), RecvFlags::from_msg_flags(flags))
-            .await;
+        let want = RecvFlags {
+            nameless: src_addr.is_null(),
+            ..RecvFlags::from_msg_flags(flags)
+        };
+        let (result, endpoint, _fds) = socket.recv_msg(data.buf(), want).await;
         if let Ok(received) = result {
             if !src_addr.is_null() {
                 let sockaddr_in = SockAddr::from(endpoint);
@@ -1529,9 +1531,11 @@ impl Syscall<'_> {
         // the socket: taken afterwards, a second reader could get between
         // the two and take or drop them.
         // `MSG_DONTWAIT` rides in the flags, as in `sys_recvfrom`.
-        let (result, endpoint, fds) = socket
-            .recv_msg(data.buf(), RecvFlags::from_msg_flags(flags))
-            .await;
+        let want = RecvFlags {
+            nameless: hdr.msg_name.is_null(),
+            ..RecvFlags::from_msg_flags(flags)
+        };
+        let (result, endpoint, fds) = socket.recv_msg(data.buf(), want).await;
 
         let addr = hdr.msg_name;
         if let Ok(len) = result {
