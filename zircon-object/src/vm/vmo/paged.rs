@@ -1671,8 +1671,12 @@ impl VMObjectTrait for VMObjectPaged {
     }
 
     fn create_child(&self, offset: usize, len: usize) -> ZxResult<Arc<dyn VMObjectTrait>> {
-        assert!(page_aligned(offset));
-        assert!(page_aligned(len));
+        // `zx_vmo_create_child` hands `offset` through from userspace as it
+        // came (only the size is rounded up): an assertion here was a kernel
+        // panic for one unaligned argument.
+        if !page_aligned(offset) || !page_aligned(len) {
+            return Err(ZxError::INVALID_ARGS);
+        }
         let (mappings, dead, cow_fault_guard) = loop {
             let inner = self.get_inner();
             inner.validate_create_child()?;

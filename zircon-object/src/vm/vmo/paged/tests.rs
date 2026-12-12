@@ -950,3 +950,19 @@ fn fork_copy_spans_batches() {
         vmo.committed_pages_in_range(0, pages + 10)
     );
 }
+
+/// `zx_vmo_create_child` passes the user's offset through unrounded: an
+/// unaligned one is an error for that call, not a kernel panic.
+#[test]
+fn an_unaligned_child_offset_is_refused() {
+    let vmo = VmObject::new_paged(2);
+    assert_eq!(
+        vmo.create_child(false, 1, PAGE_SIZE).map(|_| ()),
+        Err(ZxError::INVALID_ARGS)
+    );
+    assert_eq!(
+        vmo.create_child(false, 0, PAGE_SIZE + 1).map(|_| ()),
+        Err(ZxError::INVALID_ARGS)
+    );
+    assert!(vmo.create_child(false, PAGE_SIZE, PAGE_SIZE).is_ok());
+}
