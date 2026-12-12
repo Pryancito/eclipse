@@ -514,7 +514,7 @@ async fn de_thread(
         killable_on(caller, obj.wait_signal(Signal::THREAD_TERMINATED))
             .await
             .ok_or(LxError::EAGAIN)?;
-        while proc.thread_ids().contains(&id) {
+        while proc.has_thread(id) {
             if linux_object::process::fatal_signal_pending(caller) {
                 return Err(LxError::EAGAIN);
             }
