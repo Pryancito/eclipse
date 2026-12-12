@@ -36,6 +36,18 @@ impl Syscall<'_> {
                     Ok(v) => self.linux_process().add_file(v).map(|fd| fd.into()),
                     Err(e) => Err(e),
                 },
+                ioc::CREATE_DEVICE => match vm.create_device(arg) {
+                    Ok(None) => Ok(0),
+                    Ok(Some(dev)) => match self.linux_process().add_file(dev) {
+                        // `kvm_create_device.fd`, after `type`.
+                        Ok(fd) => UserOutPtr::<u32>::from(arg + 4)
+                            .write(usize::from(fd) as u32)
+                            .map(|_| 0)
+                            .map_err(Into::into),
+                        Err(e) => Err(e),
+                    },
+                    Err(e) => Err(e),
+                },
                 ioc::SET_USER_MEMORY_REGION => {
                     vm.set_memory_region(&self.zircon_process().vmar(), arg)
                 }

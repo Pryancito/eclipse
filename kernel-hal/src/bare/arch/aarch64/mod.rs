@@ -9,6 +9,7 @@ pub mod smp;
 pub mod timer;
 pub mod trap;
 pub mod vcpu;
+pub mod vgic;
 pub mod virt;
 pub mod vm;
 

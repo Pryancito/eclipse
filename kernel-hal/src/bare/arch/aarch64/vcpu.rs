@@ -18,6 +18,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+pub use super::vgic;
 use super::virt::{self, sys, Ctx, CtxFrame, FpState};
 use crate::common::stage2::GuestTlb;
 use crate::{MMUFlags, PhysAddr};
@@ -98,6 +99,9 @@ pub struct Vcpu {
     /// Which vCPU this is to [`GuestTlb::enter`]: a CPU that ran another
     /// one of the guest last flushes first.
     tag: u64,
+    /// The virtual CPU interface, once the guest has an in-kernel GIC
+    /// ([`Vcpu::enable_vgic`]): swapped into GICH around every trip.
+    vgic: Option<alloc::boxed::Box<vgic::VgicCpu>>,
 }
 
 /// A system register's encoding in `KVM_REG_ARM64_SYSREG` form:
@@ -196,6 +200,7 @@ impl Vcpu {
             pending: None,
             spsr32: [0; 4],
             tag: crate::common::stage2::vcpu_tag(),
+            vgic: None,
         };
         v.reset();
         Ok(v)
@@ -276,6 +281,30 @@ impl Vcpu {
         (self.irq, self.fiq)
     }
 
+    /// Give this vCPU the virtual CPU interface of an in-kernel GIC (see
+    /// [`vgic`]): from now on its interrupts come through the list
+    /// registers, not the IRQ / FIQ lines. `false` without the GIC's
+    /// virtualization extensions.
+    pub fn enable_vgic(&mut self) -> bool {
+        if !vgic::available() {
+            return false;
+        }
+        if self.vgic.is_none() {
+            self.vgic = Some(alloc::boxed::Box::default());
+        }
+        true
+    }
+
+    /// The virtual CPU interface, as the last trip left it.
+    pub fn vgic(&self) -> Option<&vgic::VgicCpu> {
+        self.vgic.as_deref()
+    }
+
+    /// The virtual CPU interface, to fill before the next trip.
+    pub fn vgic_mut(&mut self) -> Option<&mut vgic::VgicCpu> {
+        self.vgic.as_deref_mut()
+    }
+
     /// The tag [`GuestTlb::kick_vcpu`] knows this vCPU by.
     pub fn tag(&self) -> u64 {
         self.tag
@@ -290,6 +319,17 @@ impl Vcpu {
     pub fn vtimer(&self) -> (u64, u64, u64) {
         let c = self.ctx();
         (c.sys[sys::CNTV_CTL], c.sys[sys::CNTV_CVAL], c.cntvoff)
+    }
+
+    /// The virtual counter offset (CNTVOFF_EL2). Linux keeps it VM-wide:
+    /// writing `KVM_REG_ARM_TIMER_CNT` on one vCPU moves every vCPU's.
+    pub fn cntvoff(&self) -> u64 {
+        self.ctx().cntvoff
+    }
+
+    /// Set the virtual counter offset (see [`Self::cntvoff`]).
+    pub fn set_cntvoff(&mut self, off: u64) {
+        self.ctx_mut().cntvoff = off;
     }
 
     /// Whether the virtual timer's output is high: enabled, not masked,
@@ -324,7 +364,14 @@ impl Vcpu {
                 }
                 return Exit::Interrupt;
             }
+            // SAFETY: interrupts are off from here to the save.
+            if let Some(g) = &self.vgic {
+                unsafe { g.load() };
+            }
             unsafe { self.frame.enter(flush) };
+            if let Some(g) = &mut self.vgic {
+                unsafe { g.save() };
+            }
             tlb.exit(cpu);
             if was_on {
                 crate::interrupt::intr_on();

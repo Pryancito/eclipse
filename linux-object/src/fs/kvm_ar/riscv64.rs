@@ -362,3 +362,27 @@ fn sbi(v: &VcpuFd, st: &mut VcpuState) -> LxResult<Step> {
     st.hw.set_x(11, val);
     Ok(Step::Again)
 }
+
+/// No in-kernel interrupt controller yet (the guest's PLIC is user space's).
+pub(super) struct Chip;
+
+/// `KVM_CREATE_DEVICE`: no device type is offered.
+pub(super) fn create_device(_vm: &Arc<VmFd>, _arg: usize) -> LxResult<Option<Arc<dyn FileLike>>> {
+    Err(LxError::ENODEV)
+}
+
+pub(super) fn chip_ready(_vm: &VmFd) -> bool {
+    false
+}
+
+pub(super) fn after_exit(_v: &VcpuFd, _st: &mut VcpuState) {}
+
+pub(super) fn mmio_in_kernel(_v: &VcpuFd, _st: &mut VcpuState, _m: &hal::Mmio) -> bool {
+    false
+}
+
+pub(super) fn irqfd_ok(_vm: &VmFd, _gsi: u32) -> bool {
+    false
+}
+
+pub(super) fn irqfd_fire(_vm: &VmFd, _gsi: u32) {}

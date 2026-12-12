@@ -46,6 +46,7 @@ use emulate::Pending;
 
 /// The ioctl numbers (`KVMIO` = 0xAE).
 pub mod ioc {
+    pub const CREATE_DEVICE: u32 = 0xc00c_aee0;
     pub const GET_API_VERSION: u32 = 0xae00;
     pub const CREATE_VM: u32 = 0xae01;
     pub const GET_MSR_INDEX_LIST: u32 = 0xc004_ae02;
@@ -511,6 +512,12 @@ impl VmFd {
 
     pub fn guest(&self) -> &Arc<Guest> {
         &self.guest
+    }
+
+    /// `KVM_CREATE_DEVICE`: no device type is offered here (the interrupt
+    /// controllers are `KVM_CREATE_IRQCHIP`'s).
+    pub fn create_device(self: &Arc<Self>, _arg: usize) -> LxResult<Option<Arc<dyn FileLike>>> {
+        Err(LxError::ENODEV)
     }
 
     /// `KVM_CREATE_VCPU`: the vCPU object, for the caller to install.

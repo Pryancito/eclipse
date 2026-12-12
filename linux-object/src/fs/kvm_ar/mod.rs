@@ -65,6 +65,10 @@ pub mod ioc {
     pub const ARM_VCPU_INIT: u32 = 0x4020_aeae;
     pub const ARM_PREFERRED_TARGET: u32 = 0x8020_aeaf;
     pub const GET_REG_LIST: u32 = 0xc008_aeb0;
+    pub const CREATE_DEVICE: u32 = 0xc00c_aee0;
+    pub const SET_DEVICE_ATTR: u32 = 0x4018_aee1;
+    pub const GET_DEVICE_ATTR: u32 = 0x4018_aee2;
+    pub const HAS_DEVICE_ATTR: u32 = 0x4018_aee3;
 }
 
 /// `KVM_API_VERSION`.
@@ -191,6 +195,16 @@ pub struct VmFd {
     ioevents: Mutex<Vec<IoEvent>>,
     /// Every vCPU, by id.
     vcpu_fds: Mutex<Vec<Weak<VcpuFd>>>,
+    /// The in-kernel interrupt controller (`KVM_CREATE_DEVICE`), if any.
+    #[cfg_attr(target_arch = "riscv64", allow(dead_code))]
+    chip: Mutex<Option<Arc<arch::Chip>>>,
+    /// `KVM_IRQFD`s: the eventfd, its GSI and its hook.
+    irqfds: Mutex<Vec<(Arc<crate::fs::eventfd::EventFd>, u32, u64)>>,
+    /// The guest's counter offset, VM-wide as in Linux (the last
+    /// `KVM_REG_ARM_TIMER_CNT` written on any vCPU), if one was set.
+    #[cfg_attr(target_arch = "riscv64", allow(dead_code))]
+    counter_off: Mutex<Option<u64>>,
+    me: Weak<VmFd>,
 }
 
 impl_kobject!(VmFd);
@@ -201,13 +215,17 @@ impl VmFd {
             ZxError::NOT_SUPPORTED => LxError::ENODEV,
             _ => LxError::ENOMEM,
         })?;
-        Ok(Arc::new(VmFd {
+        Ok(Arc::new_cyclic(|me| VmFd {
             base: KObjectBase::new(),
             flags: Mutex::new(OpenFlags::RDWR | OpenFlags::CLOEXEC),
             guest,
             slots: Mutex::new(BTreeMap::new()),
             ioevents: Mutex::new(Vec::new()),
             vcpu_fds: Mutex::new(Vec::new()),
+            chip: Mutex::new(None),
+            irqfds: Mutex::new(Vec::new()),
+            counter_off: Mutex::new(None),
+            me: me.clone(),
         }))
     }
 
@@ -215,8 +233,20 @@ impl VmFd {
         &self.guest
     }
 
+    /// `KVM_CREATE_DEVICE`: the device's object, for the caller to install
+    /// (and to write its fd into the argument), or `None` for a
+    /// `KVM_CREATE_DEVICE_TEST` that found the type supported.
+    pub fn create_device(self: &Arc<Self>, arg: usize) -> LxResult<Option<Arc<dyn FileLike>>> {
+        arch::create_device(self, arg)
+    }
+
     /// `KVM_CREATE_VCPU`: the vCPU object, for the caller to install.
     pub fn create_vcpu(self: &Arc<Self>, id: usize) -> LxResult<Arc<VcpuFd>> {
+        // As Linux: no vCPU joins once the interrupt controller is set up
+        // for the ones there are.
+        if arch::chip_ready(self) {
+            return Err(LxError::EBUSY);
+        }
         let mut list = self.vcpu_fds.lock();
         list.retain(|w| w.strong_count() > 0);
         if id >= MAX_VCPUS || list.len() >= MAX_VCPUS {
@@ -273,14 +303,47 @@ impl VmFd {
             .collect()
     }
 
-    /// `KVM_IRQFD`: no in-kernel interrupt controller to route a GSI to.
+    /// `KVM_IRQFD`: a write to the eventfd is an edge on GSI `gsi` of the
+    /// in-kernel interrupt controller (aarch64: SPI `gsi + 32`, Linux's
+    /// default routing). No resampling (`KVM_CAP_IRQFD_RESAMPLE` is 0).
     pub fn irqfd(
         &self,
-        _gsi: u32,
-        _flags: u32,
-        _efd: Option<Arc<crate::fs::eventfd::EventFd>>,
+        gsi: u32,
+        flags: u32,
+        efd: Option<Arc<crate::fs::eventfd::EventFd>>,
     ) -> LxResult<usize> {
-        Err(LxError::EINVAL)
+        const DEASSIGN: u32 = 1;
+        if flags & !DEASSIGN != 0 || !arch::irqfd_ok(self, gsi) {
+            return Err(LxError::EINVAL);
+        }
+        let efd = efd.ok_or(LxError::EBADF)?;
+        let mut list = self.irqfds.lock();
+        if flags & DEASSIGN != 0 {
+            list.retain(|(e, g, hook)| {
+                let gone = Arc::ptr_eq(e, &efd) && *g == gsi;
+                if gone {
+                    e.remove_hook(*hook);
+                }
+                !gone
+            });
+            return Ok(0);
+        }
+        if list.iter().any(|(e, _, _)| Arc::ptr_eq(e, &efd)) {
+            return Err(LxError::EBUSY);
+        }
+        let vm = self.me.clone();
+        let weak_efd = Arc::downgrade(&efd);
+        let hook: crate::fs::eventfd::Hook = Arc::new(move || {
+            if let (Some(vm), Some(e)) = (vm.upgrade(), weak_efd.upgrade()) {
+                if e.take() != 0 {
+                    arch::irqfd_fire(&vm, gsi);
+                }
+            }
+        });
+        // Pushed before the hook can run for a count already there.
+        let id = efd.add_hook(hook);
+        list.push((efd, gsi, id));
+        Ok(0)
     }
 
     /// `KVM_SET_USER_MEMORY_REGION`: see [`kvm_common::set_memory_region`].
@@ -612,6 +675,7 @@ impl VcpuFd {
                 }
             }
             let exit = st.hw.run(guest.root(), guest.tlb());
+            arch::after_exit(self, st);
             match self.step(st, &guest, exit)? {
                 Step::Exit => {
                     arch::fill_common(self, st)?;
@@ -684,6 +748,7 @@ impl VcpuFd {
                 // Nothing mapped there (MMIO), or a write to a read-only
                 // slot: the access for user space.
                 Err(_) => match st.hw.mmio() {
+                    Some(m) if arch::mmio_in_kernel(self, st, &m) => Ok(Step::Again),
                     None => {
                         let pc = st.hw.pc();
                         warn!(
@@ -851,6 +916,8 @@ macro_rules! anon_file {
 }
 
 anon_file!(VmFd, "anon_inode:kvm-vm", vm_ioctl, {});
+#[cfg(target_arch = "aarch64")]
+anon_file!(arch::ChipFd, "anon_inode:kvm-arm-vgic-v2", chip_ioctl, {});
 anon_file!(VcpuFd, "anon_inode:kvm-vcpu", vcpu_ioctl, {
     /// The `kvm_run` page (`mmap` of the vCPU fd).
     fn get_vmo(&self, offset: usize, len: usize) -> LxResult<Arc<VmObject>> {
