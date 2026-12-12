@@ -8,6 +8,8 @@
 //! for the whole binary, and another module's test may well have an entry in
 //! it.
 
+extern crate std;
+
 use super::*;
 use crate::fs::file::{inode_cache_vmo, REGISTRY_TEST_LOCK};
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -378,4 +380,32 @@ fn caches_with_nothing_in_them_or_no_name_go_and_let_their_files_go() {
     assert_eq!(empty.strong_count(), 0, "an empty cache kept its file");
     assert_eq!(nameless.strong_count(), 0, "a removed file's cache kept it");
     assert!(SHARED_FILE_VMOS.lock().contains_key(&kept_key));
+}
+
+/// A pass that runs while somebody else holds the registry lock for a
+/// moment -- every `read(2)` and `write(2)` takes it -- waits for it, instead
+/// of answering "nothing to reclaim": reclaimd kills a process on that
+/// answer.
+#[test]
+fn a_pass_waits_for_the_registry_instead_of_finding_nothing() {
+    let _g = REGISTRY_TEST_LOCK.lock();
+    drain_idle();
+    let (_root, _node, wrapper, _) = probe_file(&[6u8; PAGE_SIZE]);
+    cache_one_page(&wrapper, false, None);
+
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let registry = SHARED_FILE_VMOS.lock();
+        held_tx.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(registry);
+    });
+    held_rx.recv().unwrap();
+    let freed = scan(PAGE_SIZE);
+    holder.join().unwrap();
+    assert!(
+        freed >= PAGE_SIZE,
+        "a pass that met a held registry lock reclaimed {} bytes",
+        freed
+    );
 }
