@@ -934,7 +934,12 @@ impl INode for EclipseMountINode {
         // exclusive path has (see `EclipseFS::read_shared`).
         if let Some(fs) = self.fs.inner.shared() {
             if let Some(st) = self.fs.inner.stat_shared(&fs, self.ino)? {
-                if st.kind == FileKind::Regular {
+                // A symlink's target is file data as well, read the same
+                // way: `readlink` of every link on a path walk took the
+                // lock exclusively, and moved `gen` for every reader.
+                let link = st.kind == FileKind::Symlink
+                    && st.size <= eclipsefs::format::MAX_SYMLINK_LEN as u64;
+                if st.kind == FileKind::Regular || link {
                     if let Some(n) = fs
                         .read_shared(self.ino, offset as u64, buf)
                         .map_err(map_err)?
@@ -1566,7 +1571,8 @@ mod tests {
             );
             drop(reader);
         }
-        // Directories and symlinks still read through the exclusive path.
+        // Directories still read through the exclusive path (symlinks
+        // read shared, see `symlink_reads_leave_the_lock_shared`).
         let l = root.create("l", FileType::SymLink, 0o777).unwrap();
         l.write_at(0, b"target").unwrap();
         let mut t = [0u8; 16];
@@ -2513,6 +2519,33 @@ mod tests {
             r.join().unwrap();
         }
         assert_eq!(missed, 0, "creates whose name the cached listing missed");
+    }
+
+    /// Reading a symlink's target holds the lock shared: no exclusive
+    /// holder, so the attributes read shared stay good for everyone.
+    #[test]
+    fn symlink_reads_leave_the_lock_shared() {
+        let disk = formatted(16 * 1024 * 1024);
+        let fs = EclipseMountFs::open(&MountBackend::Block(disk), false).unwrap();
+        let root = fs.root_inode();
+        let l = root.create("l", FileType::SymLink, 0o777).unwrap();
+        l.write_at(0, b"some/target").unwrap();
+        drop(fs.inner.lock());
+        let gen = fs.inner.gen.load(Ordering::SeqCst);
+        let mut t = [0u8; 32];
+        let n = l.read_at(0, &mut t).unwrap();
+        assert_eq!(&t[..n], b"some/target");
+        let n = l.read_at(5, &mut t).unwrap();
+        assert_eq!(&t[..n], b"target");
+        assert_eq!(l.read_at(11, &mut t).unwrap(), 0);
+        assert_eq!(l.read_at(64, &mut t).unwrap(), 0);
+        let n = l.read_at(0, &mut t[..4]).unwrap();
+        assert_eq!(&t[..n], b"some");
+        assert_eq!(
+            fs.inner.gen.load(Ordering::SeqCst),
+            gen,
+            "took it exclusively"
+        );
     }
 
     /// The committer gets the lock even while readers always hold it
