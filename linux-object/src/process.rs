@@ -628,9 +628,8 @@ impl NewChild for Process {
         // (see the `aspace_lock` field doc).
         //
         // Held in an `Option` so the copy arm below can put it down early when
-        // there is provably nobody to race (see there): this is an IRQ-off
-        // spinlock, and holding it across the copy costs the forking CPU every
-        // interrupt for as long as the copy runs.
+        // there is provably nobody to race (see there): every other thread of
+        // the parent that wants it waits for the whole copy.
         let mut aspace = Some(linux_parent.aspace_lock().lock());
         let linux_parent_inner = linux_parent.inner.lock();
         // Child joins the parent's process group: copy the parent's *effective*
@@ -720,11 +719,10 @@ impl NewChild for Process {
                 // process, are both things only a thread of this process can
                 // ask for, and that thread is the one running this fork. So
                 // across the copy the lock guards nothing — while its cost is
-                // real, because it is an IRQ-off spinlock (`kernel-sync`
-                // `Mutex::lock` → `push_off`) and `fork_from` calls its own
-                // copy "tens of ms". A multithreaded parent still needs it
-                // and still pays; that case wants a lock that SLEEPS, as
-                // Linux's `mmap_lock` does, and is not this commit.
+                // real: `fork_from` calls its own copy "tens of ms", and a
+                // waiter spins a little and then gives its CPU away between
+                // tries (`fs::yielding`; no longer an IRQ-off spinlock). A
+                // multithreaded parent still needs it and still pays.
                 if alone {
                     drop(aspace.take());
                 }

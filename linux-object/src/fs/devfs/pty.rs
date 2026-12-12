@@ -576,13 +576,16 @@ const TIOCGPTN: u32 = 0x8004_5430; // get pty number
 
 fn pty_ioctl(inner: &Arc<Mutex<PtyInner>>, master: bool, cmd: u32, data: usize) -> Result<usize> {
     let cmd = cmd as usize;
-    let mut g = inner.lock();
+    // `inner` is an interrupts-off spin lock, and user memory can fault and
+    // the fault wait on a served disk: so each arm reads what the caller
+    // passed before it takes the lock, and lets the lock go before it writes
+    // the answer back.
     match cmd {
         TCGETS => {
             if data == 0 {
                 return Err(FsError::InvalidParam);
             }
-            let v: Termios = g.termios;
+            let v: Termios = inner.lock().termios;
             user_copy(UserOutPtr::<Termios>::from(data).write(v))?;
             Ok(0)
         }
@@ -590,7 +593,7 @@ fn pty_ioctl(inner: &Arc<Mutex<PtyInner>>, master: bool, cmd: u32, data: usize) 
             if data == 0 {
                 return Err(FsError::InvalidParam);
             }
-            let v: Termios2 = g.termios.into();
+            let v: Termios2 = inner.lock().termios.into();
             user_copy(UserOutPtr::<Termios2>::from(data).write(v))?;
             Ok(0)
         }
@@ -598,7 +601,8 @@ fn pty_ioctl(inner: &Arc<Mutex<PtyInner>>, master: bool, cmd: u32, data: usize) 
             if data == 0 {
                 return Err(FsError::InvalidParam);
             }
-            g.termios = user_copy(UserInPtr::<Termios>::from(data).read())?;
+            let t = user_copy(UserInPtr::<Termios>::from(data).read())?;
+            inner.lock().termios = t;
             Ok(0)
         }
         TCSETS2 | TCSETSW2 | TCSETSF2 => {
@@ -606,14 +610,14 @@ fn pty_ioctl(inner: &Arc<Mutex<PtyInner>>, master: bool, cmd: u32, data: usize) 
                 return Err(FsError::InvalidParam);
             }
             let t2 = user_copy(UserInPtr::<Termios2>::from(data).read())?;
-            g.termios = t2.into();
+            inner.lock().termios = t2.into();
             Ok(0)
         }
         TIOCGWINSZ => {
             if data == 0 {
                 return Err(FsError::InvalidParam);
             }
-            let v: ConsoleWinSize = g.winsize;
+            let v: ConsoleWinSize = inner.lock().winsize;
             user_copy(UserOutPtr::<ConsoleWinSize>::from(data).write(v))?;
             Ok(0)
         }
@@ -621,12 +625,14 @@ fn pty_ioctl(inner: &Arc<Mutex<PtyInner>>, master: bool, cmd: u32, data: usize) 
             if data == 0 {
                 return Err(FsError::InvalidParam);
             }
-            g.winsize = user_copy(UserInPtr::<ConsoleWinSize>::from(data).read())?;
+            let ws = user_copy(UserInPtr::<ConsoleWinSize>::from(data).read())?;
+            inner.lock().winsize = ws;
             Ok(0)
         }
         TIOCSPGRP => {
             if data != 0 {
-                g.fg_pgrp = user_copy(UserInPtr::<i32>::from(data).read())?;
+                let pgrp = user_copy(UserInPtr::<i32>::from(data).read())?;
+                inner.lock().fg_pgrp = pgrp;
             }
             Ok(0)
         }
@@ -634,7 +640,7 @@ fn pty_ioctl(inner: &Arc<Mutex<PtyInner>>, master: bool, cmd: u32, data: usize) 
             if data == 0 {
                 return Err(FsError::InvalidParam);
             }
-            let mut pgid = g.fg_pgrp;
+            let mut pgid = inner.lock().fg_pgrp;
             if pgid == 0 {
                 // Same caller-pgrp fallback as `fs::pty` / stdio: reporting 0
                 // (or any constant) to busybox ash's job-control init leaves it
@@ -660,7 +666,7 @@ fn pty_ioctl(inner: &Arc<Mutex<PtyInner>>, master: bool, cmd: u32, data: usize) 
             if !master || data == 0 {
                 return Err(FsError::InvalidParam);
             }
-            let v: u32 = g.num;
+            let v: u32 = inner.lock().num;
             user_copy(UserOutPtr::<u32>::from(data).write(v))?;
             Ok(0)
         }
@@ -668,7 +674,8 @@ fn pty_ioctl(inner: &Arc<Mutex<PtyInner>>, master: bool, cmd: u32, data: usize) 
             if !master || data == 0 {
                 return Err(FsError::InvalidParam);
             }
-            g.locked = user_copy(UserInPtr::<i32>::from(data).read())?;
+            let locked = user_copy(UserInPtr::<i32>::from(data).read())?;
+            inner.lock().locked = locked;
             Ok(0)
         }
         // TIOCSCTTY / TIOCNOTTY: accept (controlling-tty assignment is a no-op
