@@ -607,12 +607,45 @@ impl Futex {
         // top-up: remaining source waiters were deliberately left alone,
         // and requeued ones now live on the target queue.
         let mut woken = 0;
+        let mut missed = 0;
         for waiter in to_wake {
             if waiter.wake() {
                 woken += 1;
+            } else {
+                missed += 1;
+            }
+        }
+        // A waiter picked above can turn out to be gone: `is_tombstone_unlocked`
+        // reads a contended waiter lock as live, and the holder may be its
+        // `FutexFuture::drop` (timeout, signal) blocked on our queue lock,
+        // which then tombstones it. Its wake was asked for and must reach a
+        // live waiter: one still on this queue first, else one that was just
+        // moved -- that one was counted as requeued, and waking it instead
+        // leaves the sum `woken + requeued` unchanged.
+        while missed > 0 {
+            missed -= 1;
+            if self.wake_one_keeping_owner() {
+                woken += 1;
+            } else if requeued > 0 && requeue_futex.wake_one_keeping_owner() {
+                // Counted once already, among the moved.
+            } else {
+                break;
             }
         }
         Ok(woken + requeued)
+    }
+
+    /// Wake the first live waiter, leaving the owner alone. `requeue`'s
+    /// top-up: `wake(1)` would also clear the owner the requeue just set.
+    fn wake_one_keeping_owner(&self) -> bool {
+        loop {
+            let waiter = self.inner.lock().waiter_queue.pop_front();
+            match waiter {
+                Some(w) if w.wake() => return true,
+                Some(_) => continue,
+                None => return false,
+            }
+        }
     }
 }
 
@@ -1359,6 +1392,62 @@ mod tests {
         assert_eq!(waiters[1].1.count(), 0, "the second is moved, not woken");
         assert_eq!(source.inner.lock().waiter_queue.len(), 0);
         assert_eq!(target.inner.lock().waiter_queue.len(), 1);
+    }
+
+    /// A waiter `requeue` picks to wake while its own `FutexFuture::drop`
+    /// holds its lock (so `is_tombstone_unlocked` calls it live) and then
+    /// tombstones it. Run once per `requeue_count`: with the next live waiter
+    /// left on the source queue, and with it already moved to the target.
+    fn a_wake_picked_from_a_waiter_cancelled_meanwhile_reaches_the_next(requeue_count: usize) {
+        let source = futex_with(1);
+        let target = futex_with(2);
+        let cancelled_counter = Arc::new(Counter(AtomicUsize::new(0)));
+        let cancelled = Arc::new(Waiter {
+            thread: None,
+            inner: Mutex::new(WaiterInner {
+                waker: Some(waker(cancelled_counter.clone())),
+                woken: false,
+                reported: false,
+                futex: source.clone(),
+            }),
+        });
+        source.inner.lock().waiter_queue.push_back(cancelled.clone());
+        let (_live, live) = queue_waiter(&source, 1, None);
+
+        // The other side of the race, as `FutexFuture::drop` runs it: the
+        // waiter lock held while the requeue picks, then the tombstone.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let dropper = {
+            let (cancelled, source) = (cancelled.clone(), source.clone());
+            std::thread::spawn(move || {
+                let mut inner = cancelled.inner.lock();
+                locked_tx.send(()).unwrap();
+                // Popped under the queue lock, so once the queue is short
+                // the requeue has released it and chosen.
+                while source.inner.lock().waiter_queue.len() == 2 {
+                    std::thread::yield_now();
+                }
+                inner.woken = true;
+                inner.waker = None;
+            })
+        };
+        locked_rx.recv().unwrap();
+        assert_eq!(source.requeue(1, 1, requeue_count, &target, None, true), Ok(1));
+        dropper.join().unwrap();
+        assert_eq!(cancelled_counter.count(), 0);
+        assert_eq!(live.count(), 1, "the wake reaches the live waiter");
+        assert_eq!(source.inner.lock().waiter_queue.len(), 0);
+        assert_eq!(target.inner.lock().waiter_queue.len(), 0);
+    }
+
+    #[test]
+    fn a_wake_picked_from_a_waiter_cancelled_meanwhile_reaches_one_left_behind() {
+        a_wake_picked_from_a_waiter_cancelled_meanwhile_reaches_the_next(0);
+    }
+
+    #[test]
+    fn a_wake_picked_from_a_waiter_cancelled_meanwhile_reaches_one_moved() {
+        a_wake_picked_from_a_waiter_cancelled_meanwhile_reaches_the_next(1);
     }
 
     /// Same shape with a requeue count that would have swallowed every live
