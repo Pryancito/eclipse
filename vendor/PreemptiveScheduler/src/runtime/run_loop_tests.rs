@@ -1017,3 +1017,42 @@ fn la_regla_1_envia_lo_guardado_si_la_toma_sincrona_es_de_otra_cpu() {
     let (_, _, _, kept, late, _, _) = crate::eclipse_rules::eclipse_rule_stats();
     assert_eq!((kept, late), (1, 1));
 }
+
+/// Idle work that takes a second the first time it is asked, then none.
+static LONG_IDLE_WORK: AtomicU64 = AtomicU64::new(0);
+fn long_idle_work_once() -> bool {
+    if LONG_IDLE_WORK.fetch_add(1, O::SeqCst) == 0 {
+        crate::eclipse_rules::state_tests::advance_clock(1_000_000_000);
+        return true;
+    }
+    false
+}
+
+/// Rule 3's timer is one-shot: once its deadline has passed without a
+/// halt (the CPU found other work), the next halt arms it again instead of
+/// sleeping on a timer that already fired.
+#[test]
+fn con_la_regla_3_un_temporizador_ya_vencido_se_vuelve_a_armar() {
+    let w = World::new(0b1, 0);
+    w.rules.with_timer();
+    set_eclipse_rules(false, false, true, false);
+    park_frame(false);
+    for _ in 0..10 {
+        crate::eclipse_rules::note_weak_turn(0, false);
+    }
+    LONG_IDLE_WORK.store(0, O::SeqCst);
+    set_idle_callback(long_idle_work_once);
+    w.rules.armed();
+    let l = log();
+    let l2 = l.clone();
+    run_on(0, 1, move |_| {
+        spawn_task(stopper(&l2, "end"), None, Some(0), None)
+    });
+    assert_eq!(entries(&l), [("end", 0)]);
+    assert_eq!(
+        w.rules.armed().len(),
+        2,
+        "armed for the first look, and again after its deadline passed"
+    );
+    GLOBAL_RUNTIME.force(0).lock().weak_executors.clear();
+}

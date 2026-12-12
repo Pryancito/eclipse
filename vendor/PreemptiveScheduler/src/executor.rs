@@ -2717,8 +2717,11 @@ impl Executor {
         // it still owes an interrupt unless it takes the task itself.
         let mut kept_wake: Option<usize> = None;
         let mut steal_forced = false;
-        // Rule 3: a halt's timer is armed for a deferred weak turn.
-        let mut weak_wake_armed = false;
+        // Rule 3: when the timer armed for a deferred weak turn fires (the
+        // clock's deadline). A deadline, not a flag: the timer is one-shot,
+        // and a flag left set after it fired -- a wake caught without a
+        // halt, then a long task -- let the next halt go with none armed.
+        let mut weak_wake_at: Option<u64> = None;
         // Entry attribution (see `runtime::WAKE_ENTRY_RESUMED`): this CPU is
         // about to look at its run queue having just arrived on this stack,
         // which is neither "waited for an interrupt" nor "waited out someone
@@ -3172,11 +3175,13 @@ impl Executor {
                             crate::arch::cpu_id() as usize,
                         ))
                     {
-                        if weak_wake_armed || crate::eclipse_rules::wake_after(ns) {
-                            if !weak_wake_armed {
+                        let now = crate::runtime::now_ns_pub();
+                        let armed = matches!((weak_wake_at, now), (Some(at), Some(n)) if n < at);
+                        if armed || crate::eclipse_rules::wake_after(ns) {
+                            if !armed {
                                 crate::eclipse_rules::note_weak_deferred();
+                                weak_wake_at = now.map(|n| n.saturating_add(ns));
                             }
-                            weak_wake_armed = true;
                             defer_weak = true;
                         }
                     }
@@ -3216,7 +3221,7 @@ impl Executor {
                     // would buy the next frame to park a turn before
                     // anything it waits for could have run.
                     let _ = crate::runtime::take_weak_kick();
-                    weak_wake_armed = false;
+                    weak_wake_at = None;
                     let measure = crate::eclipse_rules::weak_rule_on();
                     let t0 = if measure {
                         crate::runtime::now_ns_pub()
@@ -3421,7 +3426,7 @@ impl Executor {
                                     cpu,
                                     crate::runtime::now_ns_pub(),
                                 ));
-                        weak_wake_armed = false;
+                        weak_wake_at = None;
                         // Whatever this CPU serves next waited for an
                         // interrupt to end the halt. Published AFTER the halt
                         // returns, not before: a reason stored before `hlt`
