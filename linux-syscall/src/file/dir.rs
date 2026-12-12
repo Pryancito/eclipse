@@ -160,8 +160,10 @@ impl Syscall<'_> {
         let created = inode
             .create(file_name, FileType::Dir, create_mode as u32)
             .map_err(no_such_dir_op)?;
-        proc.initialize_created_metadata(&created, Some(&dir_metadata), create_mode, true)?;
+        // The name is there from here on, whatever happens next: a remembered
+        // miss of it goes now, not only once the rest succeeds.
         linux_object::fs::dcache_invalidate_name(&inode, file_name);
+        proc.initialize_created_metadata(&created, Some(&dir_metadata), create_mode, true)?;
         Ok(0)
     }
 
@@ -216,8 +218,9 @@ impl Syscall<'_> {
         let created = inode
             .create2(file_name, file_type, create_mode as u32, rdev)
             .map_err(no_such_dir_op)?;
-        proc.initialize_created_metadata(&created, Some(&dir_metadata), create_mode, false)?;
+        // As in `sys_mkdirat`: the name exists now, even if what follows fails.
         linux_object::fs::dcache_invalidate_name(&inode, file_name);
+        proc.initialize_created_metadata(&created, Some(&dir_metadata), create_mode, false)?;
         Ok(0)
     }
 
@@ -579,12 +582,13 @@ impl Syscall<'_> {
         let symlink_inode = inode
             .create(file_name, FileType::SymLink, mode as u32)
             .map_err(no_such_dir_op)?;
+        // As in `sys_mkdirat`: the name exists now, even if what follows fails.
+        linux_object::fs::dcache_invalidate_name(&inode, file_name);
         proc.initialize_created_metadata(&symlink_inode, Some(&dir_metadata), mode, false)?;
         // The target is kept as the bytes the caller gave (`page_symlink`),
         // not as the escapes it was carried in: `readlink` hands back exactly
         // what is stored.
         symlink_inode.write_at(0, &kernel_hal::user_path::path_to_bytes(target))?;
-        linux_object::fs::dcache_invalidate_name(&inode, file_name);
         Ok(0)
     }
 
