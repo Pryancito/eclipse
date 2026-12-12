@@ -41,6 +41,12 @@ pub enum Exit {
     Ecall,
     /// WFI. PC is already past it.
     Wfi,
+    /// The guest read-modified-wrote an AIA CSR that traps without a guest
+    /// interrupt file (only on a hart with Ssaia): `vsireg` (0x151, which
+    /// register [`Vcpu::vsiselect`] says) or `vstopei` (0x15c). Its new
+    /// value is `(old & !mask) | (value & mask)`; `mask` 0: no write. Answer
+    /// with [`Vcpu::complete_csr`] (the old value) or [`Vcpu::fail_csr`].
+    Csr { csr: u16, value: u64, mask: u64 },
     /// A host interrupt arrived (and has been taken).
     Interrupt,
     /// Something the kernel does not handle: scause and the guest PC.
@@ -125,6 +131,8 @@ struct VsCsrs {
     vsatp: u64,
     scounteren: u64,
     senvcfg: u64,
+    /// With Ssaia: which register `vsireg` reaches.
+    vsiselect: u64,
 }
 
 /// sstatus bits.
@@ -173,6 +181,9 @@ const CAUSE_INTERRUPT: u64 = 1 << 63;
 
 /// `wfi`.
 const INSN_WFI: u32 = 0x1050_0073;
+/// The S-level AIA CSRs that reach `vsireg` / `vstopei` from VS-mode.
+pub const CSR_SIREG: u16 = 0x151;
+pub const CSR_STOPEI: u16 = 0x15c;
 
 /// The vCPU each host hart ran last, to know when its VS-stage TLB may hold
 /// another vCPU's translations (every guest uses VMID 0).
@@ -194,6 +205,8 @@ pub struct Vcpu {
     tag: u64,
     /// The last exit was an MMIO read: where its data goes.
     pending: Option<RvAccess>,
+    /// The last exit was [`Exit::Csr`]: its rd and the instruction.
+    csr_pending: Option<(u8, u32)>,
     hart_id: u64,
     /// The host's `scounteren` and `senvcfg` during a trip.
     host_scounteren: u64,
@@ -233,6 +246,7 @@ impl Vcpu {
             kick: None,
             tag: crate::common::stage2::vcpu_tag(),
             pending: None,
+            csr_pending: None,
             hart_id: id as u64,
             host_scounteren: 0,
             host_senvcfg: 0,
@@ -253,6 +267,7 @@ impl Vcpu {
         self.vs = VsCsrs::default();
         self.hvip = 0;
         self.pending = None;
+        self.csr_pending = None;
     }
 
     pub fn hart_id(&self) -> u64 {
@@ -411,6 +426,9 @@ impl Vcpu {
                         self.ctx.pc += 4;
                         return Exit::Wfi;
                     }
+                    if let Some(exit) = self.aia_csr(insn) {
+                        return exit;
+                    }
                     // Anything else (stimecmp without Sstc, a hypervisor
                     // instruction...): illegal, as on a hart without it.
                     self.inject(CAUSE_ILLEGAL, insn as u64);
@@ -428,6 +446,50 @@ impl Vcpu {
                     }
                 }
             }
+        }
+    }
+
+    /// A CSR instruction on `vsireg` or `vstopei` (Ssaia only), as an
+    /// [`Exit::Csr`].
+    fn aia_csr(&mut self, insn: u32) -> Option<Exit> {
+        if !super::virt::has_ssaia() || insn & 0x7f != 0x73 {
+            return None;
+        }
+        let funct3 = (insn >> 12) & 7;
+        let csr = (insn >> 20) as u16;
+        if !matches!(funct3, 1..=3 | 5..=7) || !matches!(csr, CSR_SIREG | CSR_STOPEI) {
+            return None;
+        }
+        let rd = ((insn >> 7) & 31) as u8;
+        let rs1 = ((insn >> 15) & 31) as usize;
+        let src = if funct3 >= 5 { rs1 as u64 } else { self.x(rs1) };
+        let (value, mask) = match funct3 & 3 {
+            1 => (src, u64::MAX),
+            2 => (u64::MAX, src),
+            _ => (0, src),
+        };
+        self.csr_pending = Some((rd, insn));
+        Some(Exit::Csr { csr, value, mask })
+    }
+
+    /// The guest's `vsiselect` (0 without Ssaia).
+    pub fn vsiselect(&self) -> u64 {
+        self.vs.vsiselect
+    }
+
+    /// Finish an [`Exit::Csr`]: `old` to its rd, PC past it.
+    pub fn complete_csr(&mut self, old: u64) {
+        if let Some((rd, _)) = self.csr_pending.take() {
+            self.set_x(rd as usize, old);
+            self.ctx.pc += 4;
+        }
+    }
+
+    /// Refuse an [`Exit::Csr`]: an illegal instruction to the guest, as on
+    /// a hart without that register.
+    pub fn fail_csr(&mut self) {
+        if let Some((_, insn)) = self.csr_pending.take() {
+            self.inject(CAUSE_ILLEGAL, insn as u64);
         }
     }
 
@@ -604,6 +666,17 @@ impl Vcpu {
             // its tick forever and never left `start_kernel`.
             core::arch::asm!("csrw 0x24d, {}", in(reg) u64::MAX); // vstimecmp
         }
+        if super::virt::has_ssaia() {
+            core::arch::asm!("csrw 0x250, {}", in(reg) self.vs.vsiselect); // vsiselect
+                                                                           // With no guest interrupt file (VGEIN 0), `hvip.VSEIP` alone
+                                                                           // does not show in the guest's `vstopi`: the external interrupt
+                                                                           // is named there through hvictl (IID 9, priority 1 when it is
+                                                                           // pending), as Linux's KVM does (`aia_hvictl_value`). Without
+                                                                           // it Linux's AIA INTC loop saw nothing to dispatch while VSEIP
+                                                                           // kept trapping.
+            let hvictl = (9u64 << 16) | ((self.hvip & IRQ_VSEIP != 0) as u64);
+            core::arch::asm!("csrw 0x609, {}", in(reg) hvictl); // hvictl
+        }
         let v = &self.vs;
         core::arch::asm!(
             // hideleg first: vsie's bits are read-only zero while the
@@ -677,6 +750,10 @@ impl Vcpu {
             scounteren = out(reg) v.scounteren,
             senvcfg = out(reg) v.senvcfg,
         );
+        if super::virt::has_ssaia() {
+            core::arch::asm!("csrr {}, 0x250", out(reg) v.vsiselect); // vsiselect
+            core::arch::asm!("csrw 0x609, zero"); // hvictl
+        }
         // The guest clears (or sets) its own software interrupt through
         // `sip`, which is `hvip.VSSIP`.
         self.hvip = (self.hvip & !IRQ_VSSIP) | (hvip & IRQ_VSSIP);
@@ -871,9 +948,10 @@ pub fn guest_isa() -> u64 {
 pub const ISA_EXT_COUNT: u64 = 23;
 pub fn isa_ext(id: u64) -> Option<bool> {
     Some(match id {
-        0 | 1 | 2 | 3 | 5 | 6 => true, // A C D F I M
-        4 | 15 => false,               // H, V
-        10 | 19 | 20 | 21 => true,     // Zihintpause, Zicntr, Zicsr, Zifencei
+        0 | 1 | 2 | 3 | 5 | 6 => true,  // A C D F I M
+        4 | 15 => false,                // H, V
+        14 => super::virt::has_ssaia(), // Ssaia (emulated IMSIC, no guest files)
+        10 | 19 | 20 | 21 => true,      // Zihintpause, Zicntr, Zicsr, Zifencei
         7..=22 => false,
         _ => return None,
     })
@@ -1138,6 +1216,12 @@ unsafe fn switch(c: &mut Ctx) {
 /// The timebase the guest's `time` counts in.
 pub fn timebase_hz() -> u64 {
     super::cpu::timebase_hz()
+}
+
+/// Whether a guest can be given an in-kernel AIA (an APLIC and IMSICs
+/// emulated in software): the harts have Ssaia, so its AIA CSRs trap here.
+pub fn aia_available() -> bool {
+    available() && super::virt::has_ssaia()
 }
 
 /// Whether guests can run here (what `/dev/kvm` exists for).

@@ -58,6 +58,8 @@ mod pseudo;
 pub mod pty;
 pub mod rcore_fs_wrapper;
 pub mod record_lock;
+#[cfg(any(test, all(target_os = "none", target_arch = "riscv64")))]
+pub mod riscv_aia;
 mod search;
 pub mod served;
 pub mod sigio_edge;

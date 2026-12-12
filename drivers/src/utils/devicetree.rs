@@ -830,6 +830,12 @@ pub fn isa_has_sstc(isa: &str) -> bool {
     isa_has_multi(isa, "sstc")
 }
 
+/// Whether a `riscv,isa` string names Ssaia (the S-level AIA CSRs and,
+/// with H, the guest's: `vsiselect`, `vsireg`, `vstopei`, `vstopi`).
+pub fn isa_has_ssaia(isa: &str) -> bool {
+    isa_has_multi(isa, "ssaia")
+}
+
 /// Whether the multi-letter extension `name` (lower case) is one of the
 /// `_`-separated segments after the base, with an optional version.
 fn isa_has_multi(isa: &str, name: &str) -> bool {
@@ -1006,6 +1012,14 @@ mod tests {
         assert!(!isa_has_sstc("rv64imafdch_zicsr"));
         assert!(!isa_has_sstc("rv64imafdch_sstcx"));
         assert!(!isa_has_sstc("sstc"));
+    }
+
+    #[test]
+    fn isa_has_ssaia_wants_its_own_segment() {
+        assert!(isa_has_ssaia("rv64imafdch_zicsr_ssaia_sstc"));
+        assert!(isa_has_ssaia("rv64imafdch_Ssaia1p0"));
+        assert!(!isa_has_ssaia("rv64imafdch_smaia"));
+        assert!(!isa_has_ssaia("rv64imafdch_zicsr"));
     }
 
     #[test]

@@ -196,7 +196,6 @@ pub struct VmFd {
     /// Every vCPU, by id.
     vcpu_fds: Mutex<Vec<Weak<VcpuFd>>>,
     /// The in-kernel interrupt controller (`KVM_CREATE_DEVICE`), if any.
-    #[cfg_attr(target_arch = "riscv64", allow(dead_code))]
     chip: Mutex<Option<Arc<arch::Chip>>>,
     /// `KVM_IRQFD`s: the eventfd, its GSI and its hook.
     irqfds: Mutex<Vec<(Arc<crate::fs::eventfd::EventFd>, u32, u64)>>,
@@ -918,6 +917,8 @@ macro_rules! anon_file {
 anon_file!(VmFd, "anon_inode:kvm-vm", vm_ioctl, {});
 #[cfg(target_arch = "aarch64")]
 anon_file!(arch::ChipFd, "anon_inode:kvm-arm-vgic-v2", chip_ioctl, {});
+#[cfg(target_arch = "riscv64")]
+anon_file!(arch::ChipFd, "anon_inode:kvm-riscv-aia", chip_ioctl, {});
 anon_file!(VcpuFd, "anon_inode:kvm-vcpu", vcpu_ioctl, {
     /// The `kvm_run` page (`mmap` of the vCPU fd).
     fn get_vmo(&self, offset: usize, len: usize) -> LxResult<Arc<VmObject>> {
