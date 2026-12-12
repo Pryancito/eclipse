@@ -170,7 +170,17 @@ fn score_of(proc: &Process) -> u64 {
     }
     let vmar = proc.vmar();
     let stats = vmar.get_task_stats();
-    let held = stats.private_bytes() + stats.shared_bytes() + vmar.page_table_bytes() as u64;
+    // What the killer counts (`select_and_kill`), its queued kernel memory
+    // and mappings included: a score that left them out was not the one the
+    // killer ranks by, and a heap filler of untouched mappings read 666
+    // here while the killer was about to pick it.
+    let kmem = proc.try_linux().map_or(0, |lp| lp.kmem().charged()) as u64;
+    let held = crate::process::held_bytes(
+        stats.private_bytes() + stats.shared_bytes(),
+        vmar.page_table_bytes() as u64,
+        kmem,
+        vmar.map_count() as u64,
+    );
     let (_, total) = kernel_hal::mem::memory_usage();
     crate::process::oom_badness(
         proc.id(),

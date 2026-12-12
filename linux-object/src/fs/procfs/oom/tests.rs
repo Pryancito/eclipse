@@ -244,3 +244,25 @@ fn the_memory_a_process_holds_counts() {
     let held: u64 = read(proc.id(), "oom_score").trim().parse().unwrap();
     assert!(held > 666, "{}", held);
 }
+
+/// `oom_score` is the killer's own ranking: what a process has queued in the
+/// kernel's heap counts, as it does for `select_and_kill`. It was left out
+/// here, and a process holding its memory in unread socket buffers read the
+/// score of an empty one while the killer was about to pick it.
+#[test]
+fn the_score_counts_what_the_killer_counts() {
+    let proc = a_process(49_547);
+    let before = score_of(&proc);
+    let (_, total) = kernel_hal::mem::memory_usage();
+    let acct = proc.linux().kmem().clone();
+    // A tenth of memory, queued in the kernel's heap.
+    acct.try_charge_in_reserve(total / 10).unwrap();
+    let after = score_of(&proc);
+    acct.uncharge(total / 10);
+    assert!(
+        after > before,
+        "queued kernel memory did not move oom_score ({} -> {})",
+        before,
+        after
+    );
+}
