@@ -27,6 +27,8 @@ mod comm_tests;
 mod cpuinfo;
 #[cfg(test)]
 mod cwd_tests;
+#[cfg(test)]
+mod root_listing_tests;
 use cpuinfo::proc_cpuinfo_content;
 /// `/proc/diskstats`: what each disk has read and written.
 mod diskstats;
@@ -780,6 +782,61 @@ impl FileSystem for ProcFS {
 }
 
 struct ProcRootINode;
+
+/// The pids `/proc` lists, sorted, and when they were taken (ns).
+static ROOT_PIDS: lock::Mutex<Option<(Vec<u64>, u64)>> = lock::Mutex::new(None);
+
+/// How long a listing of `/proc` reuses its snapshot of the pids.
+const ROOT_PIDS_TTL_NS: u64 = 50_000_000;
+
+/// The entry of `/proc` at the place `at` or the first after it, and the
+/// place after that one, as `served::entry_at` answers for a served
+/// directory. `None` for any other inode.
+///
+/// A place past the fixed entries is `fixed + pid`, as Linux's `f_pos` is
+/// `TGID_OFFSET + tgid` (`proc_pid_readdir`): a listing resumes at the first
+/// pid at or above it. Each entry used to be found by index in a process
+/// list rebuilt for that entry -- two walks of the whole job tree per name,
+/// O(P^2) for the listing -- and a process that exited mid-listing shifted
+/// every later one down under the index, so one live pid was skipped. The
+/// pids come from a sorted snapshot, retaken at the start of the pid part of
+/// a listing or once it is [`ROOT_PIDS_TTL_NS`] old.
+pub(super) fn root_entry_at(
+    inode: &dyn INode,
+    at: usize,
+) -> Option<Result<(Metadata, String, usize)>> {
+    inode.downcast_ref::<ProcRootINode>()?;
+    let fixed = 2 + PROC_ROOT_STATIC.len();
+    if at < fixed {
+        return Some(
+            inode
+                .get_entry_with_metadata(at)
+                .map(|(m, n)| (m, n, at + 1)),
+        );
+    }
+    let now = kernel_hal::timer::timer_now().as_nanos() as u64;
+    let from = (at - fixed) as u64;
+    let pid = {
+        let mut cache = ROOT_PIDS.lock();
+        let fresh = matches!(&*cache, Some((_, t)) if now.saturating_sub(*t) < ROOT_PIDS_TTL_NS);
+        if at == fixed || !fresh {
+            let mut pids: Vec<u64> = pid_dir_processes().iter().map(|p| p.id()).collect();
+            pids.sort_unstable();
+            pids.dedup();
+            *cache = Some((pids, now));
+        }
+        let pids = &cache.as_ref().unwrap().0;
+        match pids.get(pids.partition_point(|&p| p < from)) {
+            Some(&pid) => pid,
+            None => return Some(Err(FsError::EntryNotFound)),
+        }
+    };
+    Some(
+        (ProcPidDirINode { pid })
+            .metadata()
+            .map(|meta| (meta, alloc::format!("{}", pid), fixed + pid as usize + 1)),
+    )
+}
 
 impl ProcRootINode {
     fn entry_name(id: usize) -> Result<String> {
