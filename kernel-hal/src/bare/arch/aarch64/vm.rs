@@ -342,7 +342,9 @@ hal_fn_impl! {
                         tlbi vaae1, {0}
                         dsb nsh
                         isb",
-                        in(reg) vaddr >> 12
+                        // Page number only: see `tlbi_va_operand` for the
+                        // TTL bits a kernel address would set.
+                        in(reg) crate::common::vm::tlbi_va_operand(vaddr)
                     );
                 }
             } else {
