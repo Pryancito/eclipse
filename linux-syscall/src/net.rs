@@ -20,6 +20,10 @@ mod hunter_firewall;
 /// `socket`/`socketpair` of a type or family that is not served.
 #[cfg(test)]
 mod socket_create_tests;
+
+/// `recvfrom` takes a whole message as big as `recvmsg` does.
+#[cfg(test)]
+mod recvfrom_cap_tests;
 #[cfg(test)]
 mod sockopt_roundtrip_tests;
 use hunter::firewall::Direction as NetDirection;
@@ -1312,7 +1316,10 @@ impl Syscall<'_> {
             sockfd, buf, len, flags, src_addr, addrlen
         );
         let file_like = self.linux_process().get_file_like(sockfd.into())?;
-        let cap_len = len.min(super::SYSCALL_IO_MAX);
+        // The same cap as `recvmsg`: a datagram or seqpacket message up to
+        // `SO_SNDBUF` comes out whole. At 64 KiB a `recv` of a bigger one
+        // got its first 64 KiB and the rest came out as a second message.
+        let cap_len = len.min(message_io_cap(&file_like));
         // Fallible: same ceiling as `sys_read`. `vec![0; n]` here took the
         // machine down under heap pressure from a multi-GB download.
         let mut data = crate::RecvBuf::new(cap_len)?;
