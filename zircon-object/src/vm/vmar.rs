@@ -3670,7 +3670,13 @@ impl VmMapping {
             if let Err(PagingError::AlreadyMapped) = res {
                 res = pg_table.update(vaddr, Some(paddr), Some(flags)).map(|_| ());
             }
-            res.map_err(|_| ZxError::ACCESS_DENIED)?;
+            // No frame for a page-table page is a shortage like no frame for
+            // the page itself: the fault is retried after the OOM killer, not
+            // answered with SIGSEGV for the thread that happened to touch it.
+            res.map_err(|e| match e {
+                PagingError::NoMemory => ZxError::NO_MEMORY,
+                _ => ZxError::ACCESS_DENIED,
+            })?;
         }
         // Fault-around: a non-write fault on a demand-paged region is almost
         // always the first of a run (code executing forward through a just-
