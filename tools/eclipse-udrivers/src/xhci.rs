@@ -718,6 +718,16 @@ pub fn hub_change_features(change: u16, super_speed: bool) -> Vec<u16> {
     }
 }
 
+/// The features that clear a hub's changes of itself, `wHubChange`:
+/// C_HUB_LOCAL_POWER (bit 0) and C_HUB_OVER_CURRENT (bit 1), the same on
+/// a USB 2 and a SuperSpeed hub (USB 2.0 §11.24.2.6, USB 3.2 §10.16.2.5).
+pub fn hub_own_change_features(change: u16) -> Vec<u16> {
+    [0u16, 1]
+        .into_iter()
+        .filter(|f| change & 1 << f != 0)
+        .collect()
+}
+
 /// The ports of a hub's status change bitmap that changed (bit 0 is the
 /// hub itself).
 pub fn changed_ports(bitmap: &[u8], ports: u8) -> Vec<u8> {
@@ -2667,12 +2677,52 @@ impl Xhci {
         Ok(out)
     }
 
+    /// The hub in `slot` said it changed itself (bit 0 of its bitmap): a
+    /// change of its power or an over-current. Each one cleared, or the
+    /// hub says so again at every interval of its endpoint for as long as
+    /// it is plugged in.
+    fn hub_own_changes(&mut self, slot: u8) -> Result<(), String> {
+        let dev = self.device(slot).ok_or("the hub is gone")?;
+        let b = self.control_in(
+            dev,
+            Setup {
+                request_type: 0xa0,
+                request: REQ_GET_STATUS,
+                value: 0,
+                index: 0,
+                length: 4,
+            },
+        )?;
+        let change = b.get(2..4).map_or(0, |c| u16::from_le_bytes([c[0], c[1]]));
+        for f in hub_own_change_features(change) {
+            let clear = Setup {
+                request_type: 0x20,
+                request: REQ_CLEAR_FEATURE,
+                value: f,
+                index: 0,
+                length: 0,
+            };
+            self.control(dev, clear, &[])?;
+        }
+        Ok(())
+    }
+
     /// Hub `h` said ports in `bitmap` changed: each one looked at again.
     pub fn hub_changed(&mut self, h: usize, bitmap: &[u8]) -> Changes {
         let mut out = Changes::default();
-        let Some(ports) = self.hubs.get(h).and_then(|h| h.as_ref()).map(|h| h.ports) else {
+        let Some((ports, slot)) = self
+            .hubs
+            .get(h)
+            .and_then(|h| h.as_ref())
+            .map(|h| (h.ports, h.slot))
+        else {
             return out;
         };
+        if bitmap.first().is_some_and(|b| b & 1 != 0) {
+            if let Err(e) = self.hub_own_changes(slot) {
+                println!("udrv-xhci: hub: {e}");
+            }
+        }
         for p in changed_ports(bitmap, ports) {
             match self.hub_port(h, p) {
                 Ok(c) => {

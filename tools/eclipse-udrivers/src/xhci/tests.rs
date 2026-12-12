@@ -826,3 +826,14 @@ fn a_controller_without_64_bit_addressing_gets_low_memory() {
     // A kernel that does not say which part it is: AC64 alone.
     assert!(!dma32(1, 0));
 }
+
+#[test]
+fn a_hub_clears_the_changes_of_itself() {
+    assert_eq!(hub_own_change_features(0), Vec::<u16>::new());
+    assert_eq!(hub_own_change_features(1), [0]);
+    assert_eq!(hub_own_change_features(3), [0, 1]);
+    // Bits it does not have are not features to clear.
+    assert_eq!(hub_own_change_features(0x10), Vec::<u16>::new());
+    // Bit 0 of the bitmap is the hub itself, never a port.
+    assert_eq!(changed_ports(&[0x01], 4), Vec::<u8>::new());
+}
