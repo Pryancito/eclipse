@@ -679,3 +679,51 @@ fn a_lap_played_zeroes_the_whole_ring_once() {
     assert!(ring.iter().all(|b| *b == 0));
     assert_eq!(r.ahead(8), 0);
 }
+
+/// An HDMI codec as a GPU's: [`qemu_output`] with its converter digital
+/// and its pin an HDMI one that senses, a display on it when `display`.
+fn hdmi_codec(display: bool) -> Fake {
+    let mut f = qemu_output();
+    f.params.insert(
+        (2, PAR_AUDIO_WIDGET_CAP),
+        WIDGET_AUDIO_OUT << 20 | WCAP_DIGITAL,
+    );
+    f.params
+        .insert((3, PAR_PIN_CAP), PINCAP_OUT | PINCAP_HDMI | PINCAP_PRESENCE);
+    f.answers
+        .insert((3, VERB_GET_CONFIG_DEFAULT), DEVICE_DIGITAL_OUT << 20);
+    f.answers
+        .insert((3, VERB_GET_PIN_SENSE), if display { 1 << 31 } else { 0 });
+    f
+}
+
+#[test]
+fn a_look_again_leaves_the_codec_on_the_path_played() {
+    let mut link = Link {
+        codecs: BTreeMap::new(),
+        sent: 0,
+    };
+    link.codecs.insert(0, hdmi_codec(false));
+    link.codecs.insert(1, hdmi_codec(false));
+    let mut c = Codec {
+        verbs: link,
+        cad: 0,
+    };
+    let paths = survey(&mut c, 0b11);
+    let first = paths[0].0;
+    assert_eq!((first.cad, first.hdmi, first.digital), (0, true, true));
+    // No display anywhere: the same path, and the codec addressed is its
+    // own, not the last one surveyed.
+    assert_eq!(relook(&mut c, 0b11, first), Some((first, false)));
+    assert_eq!(c.cad, 0);
+    // A display on the second codec now: played on, the first converter
+    // taken off the stream on its own codec.
+    c.verbs.codecs.insert(1, hdmi_codec(true));
+    let (now, present) = relook(&mut c, 0b11, first).unwrap();
+    assert!(present);
+    assert_eq!(now.cad, 1);
+    assert_eq!(c.cad, 1);
+    assert!(c.verbs.codecs[&0]
+        .sent
+        .contains(&(2, VERB_SET_STREAM_ID, 0)));
+}
