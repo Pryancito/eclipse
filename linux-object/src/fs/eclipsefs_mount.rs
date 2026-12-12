@@ -424,7 +424,8 @@ impl EfsOptions {
 pub(super) fn adapter(backend: &MountBackend) -> Result<Arc<BufferCache>> {
     let size = backend_size(backend)?;
     let device = device_from_backend(backend)?;
-    let disk: Arc<dyn eclipsefs::BlockDevice> = Arc::new(DevAdapter::new(device, size));
+    let disk: Arc<dyn eclipsefs::BlockDevice> =
+        Arc::new(DevAdapter::for_backend(device, size, backend));
     Ok(Arc::new(BufferCache::new(disk)))
 }
 

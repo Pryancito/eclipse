@@ -144,6 +144,16 @@ pub trait BlockScheme: Scheme {
     fn io_stats(&self) -> Option<IoSnapshot> {
         None
     }
+    /// The largest transfer this disk takes in one go without cutting it
+    /// into requests that wait on each other, in bytes, when it knows.
+    /// A disk served by a process puts a request longer than one slot of
+    /// its window on several slots at once, so the driver sends them to the
+    /// device together: asked 128 KiB at a time it used two of its sixteen
+    /// slots, and the rest waited for the round trip. `None`, the default,
+    /// leaves the caller's own cap.
+    fn max_transfer(&self) -> Option<usize> {
+        None
+    }
 }
 
 #[cfg(test)]
