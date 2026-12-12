@@ -1544,6 +1544,11 @@ impl Xhci {
         if !self.usb3.get(port as usize).copied().unwrap_or(false) {
             self.set_portsc(port, sc, PORT_PR);
             wait("reset the port", || self.portsc(port) & PORT_PRC != 0)?;
+            // The device gets 10 ms to recover from its reset before it is
+            // addressed (USB 2.0 §9.2.6.2, TRSTRCY), as on a hub's port: a
+            // keyboard that does not take its SET_ADDRESS sooner failed
+            // Address Device, and was not tried again until it came again.
+            std::thread::sleep(Duration::from_millis(10));
         }
         wait("enabled the port", || self.portsc(port) & PORT_PED != 0)?;
         let sc = self.portsc(port);
