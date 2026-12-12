@@ -757,6 +757,27 @@ fn a_rewind_of_any_count_takes_back_what_there_is() {
 }
 
 #[test]
+fn a_paused_stream_with_no_room_is_not_an_underrun() {
+    let mut c = Card::new();
+    c.setup(|p| {
+        pin(p, IV_PERIOD_SIZE, 1024);
+        pin(p, IV_BUFFER_SIZE, 4096);
+    });
+    assert_eq!(c.writei(4096, 7, false), Ok(4096));
+    c.call(0x45, &1i32).unwrap();
+    // Paused far longer than a buffer, writing all along.
+    for _ in 0..20 {
+        assert_eq!(c.writei(1024, 7, false), Err(EAGAIN));
+        NOW.fetch_add(100_000_000, Ordering::Relaxed);
+    }
+    assert_eq!(c.writei(1024, 7, false), Err(EAGAIN));
+    assert_eq!(c.pcm.state, STATE_PAUSED);
+    c.call(0x45, &0i32).unwrap();
+    assert_eq!(c.pcm.state, STATE_RUNNING);
+    assert_eq!(c.s.queued_samples(), 4096 * 4, "what was queued plays");
+}
+
+#[test]
 fn the_boot_line_turns_the_catchup_off_and_only_off() {
     assert!(catch_up(""));
     assert!(catch_up("ualsa.catchup=1"));

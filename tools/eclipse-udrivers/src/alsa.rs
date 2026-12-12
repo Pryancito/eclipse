@@ -976,7 +976,10 @@ impl Pcm {
     /// A write that found no room: `EAGAIN` while the stream drains,
     /// `EPIPE` once it plainly does not (a buffer's time with no room).
     fn no_room(&mut self) -> i32 {
-        if self.state == STATE_PREPARED {
+        // Nothing drains a stream that has not started, or is paused: it
+        // is not stalled (Linux's `wait_for_avail` waits on a PAUSED one
+        // for as long as it takes).
+        if matches!(self.state, STATE_PREPARED | STATE_PAUSED) {
             return EAGAIN;
         }
         let now = self.now();
