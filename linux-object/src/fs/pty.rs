@@ -1090,25 +1090,31 @@ impl Pty {
             // Bytes readable at this end: the master reads program output, the
             // slave reads cooked input.
             FIONREAD => {
-                let inner = self.inner.lock();
-                let n = if is_master {
-                    inner.output.len()
-                } else {
-                    inner.input.len()
+                // Counted with the lock held, written with it let go: a
+                // write to user memory can fault, and the fault can wait on a
+                // served disk, and `inner` is an interrupts-off spin lock.
+                let v: i32 = {
+                    let inner = self.inner.lock();
+                    if is_master {
+                        inner.output.len()
+                    } else {
+                        inner.input.len()
+                    }
                 } as i32;
-                let v: i32 = n;
                 user_copy(UserOutPtr::<i32>::from(data).write(v))?;
                 Ok(0)
             }
             // Bytes still queued toward the other end.
             TIOCOUTQ => {
-                let inner = self.inner.lock();
-                let n = if is_master {
-                    inner.input.len() + inner.canon.len()
-                } else {
-                    inner.output.len()
+                // As `FIONREAD`: the lock let go before user memory.
+                let v: i32 = {
+                    let inner = self.inner.lock();
+                    if is_master {
+                        inner.input.len() + inner.canon.len()
+                    } else {
+                        inner.output.len()
+                    }
                 } as i32;
-                let v: i32 = n;
                 user_copy(UserOutPtr::<i32>::from(data).write(v))?;
                 Ok(0)
             }
