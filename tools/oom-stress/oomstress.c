@@ -114,6 +114,16 @@ static long read_long_file(const char *path) {
 
 /* ------------------------------------------------------------------ user memory */
 
+/* Put a memory hog in a process group of its own. run_case puts each case in
+ * one group (to clean up after it), and the kernel's OOM killer takes the
+ * victim's whole process group with it (job_of in
+ * linux-object/src/process/oom_kill.rs, memory.oom.group in Linux terms): a
+ * hog sharing the case's group took the case process down with it, so anon,
+ * many_small and served ended "killed" before they could judge anything,
+ * and policy could not tell the hog dying second from dying with the
+ * sacrificial one. Alone, the hog is the only thing its kill takes. */
+static void alone(void) { setpgid(0, 0); }
+
 /* Touch memory 1 MiB at a time until mmap refuses or we are killed. Up to
  * `limit` MiB (0: no limit). Answers MiB held. Never returns if killed. */
 static long hog(long limit, int report) {
@@ -137,7 +147,7 @@ static long hog(long limit, int report) {
  * the kernel lives and the memory comes back. */
 static int case_anon(void) {
     pid_t c = fork();
-    if (c == 0) { hog(arg_n, 1); _exit(0); }
+    if (c == 0) { alone(); hog(arg_n, 1); _exit(0); }
     int st;
     waitpid(c, &st, 0);
     if (WIFSIGNALED(st)) say("  anon: hog died by signal %d", WTERMSIG(st));
@@ -161,6 +171,7 @@ static int case_policy(void) {
     if (pipe(p)) return 1;
     pid_t sac = fork();
     if (sac == 0) {
+        alone();
         set_adj(0, 1000);
         hog(16, 0);
         (void)!write(p[1], "s", 1);
@@ -180,6 +191,7 @@ static int case_policy(void) {
     double t0 = now();
     pid_t hg = fork();
     if (hg == 0) {
+        alone();
         set_adj(0, 0);
         long h = hog(0, 1);
         /* mmap refused: no OOM kill. Hold it so the killer could still act. */
@@ -229,7 +241,7 @@ static int case_many_small(void) {
     }
     sleep(1);
     pid_t hg = fork();
-    if (hg == 0) { long h = hog(0, 1); say("  many_small: hog ENOMEM at %ld MiB", h); sleep(3); _exit(3); }
+    if (hg == 0) { alone(); long h = hog(0, 1); say("  many_small: hog ENOMEM at %ld MiB", h); sleep(3); _exit(3); }
     int st, small_lost = 0, rc = 0;
     for (;;) {
         pid_t w = waitpid(-1, &st, 0);
@@ -867,6 +879,7 @@ static int case_served(void) {
     if (pipe(pp)) return 1;
     pid_t probe = fork();
     if (probe == 0) {
+        alone();
         close(pp[0]);
         set_adj(0, 1000);
         for (long held = 0;; held++) {
@@ -885,7 +898,7 @@ static int case_served(void) {
     long keep = most - 48; /* leave ~48 MiB */
     say("  served: a probe reached %ld MiB of user memory", most);
     pid_t hg = fork();
-    if (hg == 0) { set_adj(0, 500); hog(keep > 0 ? keep : 1, 0); for (;;) pause(); }
+    if (hg == 0) { alone(); set_adj(0, 500); hog(keep > 0 ? keep : 1, 0); for (;;) pause(); }
     sleep(2);
     say("  served: hog holds ~%ld MiB, %ld KiB free; 64 readers of %s", keep, meminfo("MemFree"), served_file);
     double t0 = now();

@@ -1268,6 +1268,8 @@ fn the_lines_of_fstab_are_mounted_with_a_server_each() {
         "= /boot/efi ]",
         "left=50",
         "helper=30",
+        "helper=$((helper - 1))",
+        "left=$((left - 1))",
         "/run/eclipse-mountd",
         "sleep 5",
     ] {
@@ -1295,6 +1297,8 @@ fn the_lines_of_fstab_are_mounted_with_a_server_each() {
     let dir = scratch("fs-mounts-run");
     let ready = dir.join("mountd-ready");
     fs::write(&ready, b"").unwrap();
+    let waited_helper = dir.join("waited-for-the-helper");
+    let waited_disk = dir.join("waited-for-the-disk");
     let run = |cmdline: &str, udrivers: &str, server: &str, fstab: &str, mounts: &str| {
         let file = |name: &str, body: &str| {
             let path = dir.join(name);
@@ -1327,8 +1331,19 @@ fn the_lines_of_fstab_are_mounted_with_a_server_each() {
                 "= /boot/efi ]",
                 &format!("= '{}' ]", dir.join("boot-efi").display()),
             )
-            // A second, so that "did not wait" has room on a busy machine.
-            .replace("left=50", "left=10");
+            // A second for the disk.
+            .replace("left=50", "left=10")
+            // Each tenth of a second waited leaves a mark: whether the
+            // script waited is read off these, not off the clock, which
+            // on a loaded runner took 1.04 s for a run that did not wait.
+            .replace(
+                "helper=$((helper - 1))",
+                &format!("helper=$((helper - 1)); : >> '{}'", waited_helper.display()),
+            )
+            .replace(
+                "left=$((left - 1))",
+                &format!("left=$((left - 1)); : >> '{}'", waited_disk.display()),
+            );
         let script = format!("serve() {{ echo serve \"$@\"; {server}; }}\n{script}");
         let out = std::process::Command::new("sh")
             .arg("-c")
@@ -1401,6 +1416,7 @@ fn the_lines_of_fstab_are_mounted_with_a_server_each() {
     let btrfs = format!("/dev/null  {home}  eclipsefs noatime 0 0\n");
     fs::remove_file(&ready).unwrap();
     for (cmdline, waits) in [("LOG=warn\n", true), ("LOG=warn:ufs=kernel\n", false)] {
+        let _ = fs::remove_file(&waited_helper);
         let started = std::time::Instant::now();
         let (out, err, _) = run(cmdline, "", "true", &btrfs, &mounts);
         let took = started.elapsed();
@@ -1409,11 +1425,13 @@ fn the_lines_of_fstab_are_mounted_with_a_server_each() {
             format!("mount -t eclipsefs -o noatime /dev/null {home}\n"),
             "{err}"
         );
-        assert_eq!(
-            took >= std::time::Duration::from_millis(500),
-            waits,
-            "{cmdline:?}: {took:?}"
-        );
+        assert_eq!(waited_helper.exists(), waits, "{cmdline:?}: {took:?}");
+        if waits {
+            assert!(
+                took >= std::time::Duration::from_millis(500),
+                "{cmdline:?}: {took:?}"
+            );
+        }
     }
     fs::write(&ready, b"").unwrap();
     // An NFS line, in either spelling.
@@ -1461,6 +1479,7 @@ fn the_lines_of_fstab_are_mounted_with_a_server_each() {
         ("virtio-net@0\n", false),
         ("virtio-net@0\nvirtio-blk@0\n", true),
     ] {
+        let _ = fs::remove_file(&waited_disk);
         let started = std::time::Instant::now();
         let (out, err, code) = run(boot, udrivers, "true", &late, &mounts);
         let took = started.elapsed();
@@ -1471,12 +1490,12 @@ fn the_lines_of_fstab_are_mounted_with_a_server_each() {
         assert!(!dir.join("absent").exists());
         if waits {
             assert!(
-                took >= std::time::Duration::from_millis(1000),
+                waited_disk.exists() && took >= std::time::Duration::from_millis(1000),
                 "the script did not wait for the served disk: {took:?}"
             );
         } else {
             assert!(
-                took < std::time::Duration::from_millis(700),
+                !waited_disk.exists(),
                 "the script waited for a disk nothing will bring: {took:?}"
             );
         }

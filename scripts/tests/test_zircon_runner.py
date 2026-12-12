@@ -424,3 +424,29 @@ class TheShippedHangListsFit(unittest.TestCase):
             for pattern in runner.guest_filters(["*"], sorted(hangs)):
                 option = "--gtest_filter=" + pattern
                 self.assertLessEqual(len(option), runner.MAX_OPTION_VALUE, f"{platform}: {option}")
+
+
+class WhatQemuSaid(unittest.TestCase):
+    """A boot that ends before the firmware prints has only QEMU's stderr to
+    explain it, and the job log is all CI keeps."""
+
+    def test_the_last_lines_are_shown_framed(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "0001.host.log"
+            path.write_bytes(b"".join(b"line %d\n" % i for i in range(100)))
+            shown = runner.host_tail(str(path), lines=3)
+        self.assertEqual(
+            shown,
+            "---- the last lines QEMU wrote to stderr ----\nline 97\nline 98\nline 99\n---- end ----",
+        )
+
+    def test_nothing_written_or_no_file_shows_nothing(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "0001.host.log"
+            path.write_bytes(b"\n")
+            self.assertEqual(runner.host_tail(str(path)), "")
+            self.assertEqual(runner.host_tail(str(Path(d) / "missing.log")), "")

@@ -697,10 +697,6 @@ jobs:
             os: ubuntu-24.04-arm
             arch: aarch64
             uname: aarch64
-          - name: aarch64 macOS
-            os: macos-15
-            arch: aarch64
-            uname: arm64
     steps:
       - uses: actions/checkout@v5
         with:
@@ -718,10 +714,6 @@ jobs:
       - name: Verify native architecture
         run: test "$(uname -m)" = "${{ matrix.uname }}"
 
-      - name: Install wget on macOS
-        if: runner.os == 'macOS'
-        run: brew install wget
-
       - name: Pull prebuilt images
         run: make zircon-init
 
@@ -732,7 +724,7 @@ jobs:
         # Linux only: vendor/trapframe gates its aarch64 fncall module on
         # `target_os = "linux"` (src/arch/aarch64/mod.rs), so on Darwin the
         # module exports nothing and this test cannot compile, let alone run.
-        if: matrix.arch == 'aarch64' && runner.os != 'macOS'
+        if: matrix.arch == 'aarch64'
         run: |
           mkdir -p target
           cargo metadata --format-version 1 > target/cargo-metadata.json
@@ -746,31 +738,19 @@ jobs:
           # "the package 'trapframe' does not contain this feature".
           cargo test --manifest-path "$trapframe_manifest" --release
 
-      - name: Report macOS LibOS skip
-        # Two independent blockers, neither of them a regression to chase:
-        # this tree has no Darwin port of trapframe's aarch64 fncall path, so
-        # the LibOS kernel does not link; and even linked, Darwin clears guest
-        # x18 on host exception return and GitHub macOS runners reject the
-        # private custom-x18-abi entitlement (CI 34018139132), so Fuchsia
-        # shadow-call-stack guests cannot start. Attempting the build only
-        # spent runner minutes to fail the same way every run.
-        if: runner.os == 'macOS'
-        run: |
-          mkdir -p target/test-logs/zircon-aarch64-libos
-          python3 - <<'PYTHON'
-          import json
-          from pathlib import Path
-          reason = "No Darwin port of trapframe's aarch64 fncall path, so the LibOS kernel does not link. Even linked, Darwin clears guest x18 on host exception return and GitHub macOS runners reject the required private custom-x18-abi entitlement (CI 34018139132), so Fuchsia shadow-call-stack guests cannot start."
-          Path("target/test-logs/zircon-aarch64-libos/results.json").write_text(json.dumps({"status": "SKIPPED", "reason": reason, "runs": []}, indent=2) + "\n")
-          print("::warning::SKIP macOS LibOS: " + reason)
-          PYTHON
+      # No aarch64 macOS entry: the tree has no Darwin port of trapframe's
+      # aarch64 fncall path (the LibOS kernel does not link there), and
+      # Darwin clears guest x18 on exception return, so that job only wrote
+      # a SKIP. It still waited for a macOS arm64 runner, and GitHub often
+      # gave none ("not acquired by Runner of type hosted"): 84 Test CI runs
+      # between 2026-11-30 and 2026-12-11 went red for that alone.
 
       - name: Run fast tests
-        if: github.event_name != 'workflow_dispatch' && runner.os != 'macOS'
+        if: github.event_name != 'workflow_dispatch'
         run: python3 scripts/zircon_core_test.py --arch ${{ matrix.arch }} --libos --fast
 
       - name: Run full tests
-        if: github.event_name == 'workflow_dispatch' && runner.os != 'macOS'
+        if: github.event_name == 'workflow_dispatch'
         run: python3 scripts/zircon_core_test.py --arch ${{ matrix.arch }} --libos
 
       - name: Upload guest and kernel logs

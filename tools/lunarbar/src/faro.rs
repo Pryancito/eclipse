@@ -92,8 +92,12 @@ pub const MAX_MAQUINAS: usize = 64;
 pub const MAX_RECUERDO: usize = 1024;
 /// At most this many challenges at once.
 pub const MAX_RETOS: usize = 8;
-/// At most this many answers to one address every ten seconds.
+/// At most this many answers to one address every [`VENTANA_RESPUESTAS`]
+/// seconds.
 pub const MAX_RESPUESTAS: u32 = 4;
+/// The seconds [`MAX_RESPUESTAS`] counts over: any this many in a row, not
+/// the tens of seconds of the clock.
+pub const VENTANA_RESPUESTAS: u64 = 10;
 /// Strangers on the list from one address, at most.
 pub const MAX_POR_DIRECCION: usize = 2;
 /// Seconds between two challenges a goodbye may set off for one machine.
@@ -571,39 +575,54 @@ pub fn reta(de: Ipv4Addr, puerto: u16, h: Huella, ya: &Ya) -> Option<Probado> {
     comprueba(&mut r, h, ya, &reto, de, para, ahora())
 }
 
-/// Counts of answers per address, ten seconds at a time.
+/// The answers given to each address in the last [`VENTANA_RESPUESTAS`]
+/// seconds, by when (seconds since the epoch).
+///
+/// Not a count per ten seconds of the clock: that let an address that
+/// asked at :09 and again at :10 have twice [`MAX_RESPUESTAS`] in two
+/// seconds, and it failed the test that asks five times in a row whenever
+/// the five straddled a multiple of ten (CI, 7 runs from 2026-12-06 to
+/// 2026-12-11, master among them).
 #[derive(Default)]
 pub struct Cupo {
-    cuenta: HashMap<Ipv4Addr, (u64, u32)>,
+    dadas: HashMap<Ipv4Addr, Vec<u64>>,
 }
 
 impl Cupo {
-    /// Whether one more answer to `ip` fits [`MAX_RESPUESTAS`] in this
-    /// ten seconds.
+    /// Whether one more answer to `ip` fits [`MAX_RESPUESTAS`] in the last
+    /// [`VENTANA_RESPUESTAS`] seconds, and if so, counts it.
     pub fn cabe(&mut self, ip: Ipv4Addr, ahora: u64) -> bool {
-        let ventana = ahora / 10;
-        if self.cuenta.len() >= MAX_RECUERDO && !self.cuenta.contains_key(&ip) {
-            self.cuenta.retain(|_, c| c.0 == ventana);
-            if self.cuenta.len() >= MAX_RECUERDO {
+        // An answer "after" now is one from before the clock was set back:
+        // it no longer counts, rather than counting until the clock catches
+        // up with it.
+        let cuenta = |t: &u64| *t <= ahora && ahora - *t < VENTANA_RESPUESTAS;
+        if self.dadas.len() >= MAX_RECUERDO && !self.dadas.contains_key(&ip) {
+            self.dadas.retain(|_, d| {
+                d.retain(cuenta);
+                !d.is_empty()
+            });
+            if self.dadas.len() >= MAX_RECUERDO {
                 return false;
             }
         }
-        let c = self.cuenta.entry(ip).or_insert((ventana, 0));
-        if c.0 != ventana {
-            *c = (ventana, 0);
+        let d = self.dadas.entry(ip).or_default();
+        d.retain(cuenta);
+        if d.len() >= MAX_RESPUESTAS as usize {
+            return false;
         }
-        c.1 += 1;
-        c.1 <= MAX_RESPUESTAS
+        d.push(ahora);
+        true
     }
 }
 
 /// Answers one challenge on `s`, if this machine is visible in a network
-/// both ends are in and `ip` has not asked too often.
-pub fn atiende(s: &mut TcpStream, yo: &Respondo, cupo: &Mutex<Cupo>) -> Option<()> {
+/// both ends are in and `ip` has not asked too often by `ahora` (seconds
+/// since the epoch).
+pub fn atiende(s: &mut TcpStream, yo: &Respondo, cupo: &Mutex<Cupo>, ahora: u64) -> Option<()> {
     let yo = yo.as_ref()?;
     let de = v4(s.local_addr().ok()?)?;
     let para = v4(s.peer_addr().ok()?)?;
-    if !yo.redes.iter().any(|r| r.contiene(de) && r.contiene(para)) || !cupo.lock().ok()?.cabe(para, ahora()) {
+    if !yo.redes.iter().any(|r| r.contiene(de) && r.contiene(para)) || !cupo.lock().ok()?.cabe(para, ahora) {
         return None;
     }
     s.set_write_timeout(Some(ESPERA)).ok()?;
@@ -1077,7 +1096,7 @@ fn servidor(yo: Arc<Mutex<Respondo>>) {
             let (cupo, atendidos) = (cupo.clone(), atendidos.clone());
             std::thread::spawn(move || {
                 let _cuenta = Cuenta(atendidos);
-                let _ = atiende(&mut s, &ahora_yo, &cupo);
+                let _ = atiende(&mut s, &ahora_yo, &cupo, ahora());
             });
         }
     }

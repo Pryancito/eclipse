@@ -1992,18 +1992,43 @@ impl CurrentThread {
                 self.dying_run(future).await.ok();
             }
         } else {
-            let future = exception.handle();
-            pin_mut!(future);
-            self.blocking_run(
-                future,
-                ThreadState::BlockedException,
-                Duration::from_nanos(u64::MAX),
-                None,
-            )
-            .await
-            .ok();
+            self.await_handling(&exception).await;
         }
         self.lock_inner().exception = None;
+    }
+
+    /// Offer `exception` to its handlers and wait for them, blocked in
+    /// `BlockedException` while one has it.
+    ///
+    /// Only while one has it. Every Zircon thread raises `ThreadStarting`
+    /// (and the first one `ProcessStarting`) on its way in, and with no
+    /// debugger attached nobody is there to take it. Entering
+    /// `BlockedException` regardless made a
+    /// suspended thread that had not yet run report
+    /// `ZX_THREAD_STATE_BLOCKED_EXCEPTION`, and flip its signals from
+    /// SUSPENDED to RUNNING and back, for the instant the empty handling
+    /// took. `Threads.SuspendSingleWaitAsyncSignalDelivery` suspends a
+    /// thread it has just started and reads its state as soon as SUSPENDED
+    /// is asserted: in that window it read 0x103 (`threads.cc:926`, Zircon
+    /// Core Test Baremetal riscv64, 5 runs from 2026-11-29 to 2026-12-11,
+    /// master among them), and the test then waited for that thread for
+    /// the rest of the hour-long run. A handler bound after the look is
+    /// still offered the exception: the first poll below sends it, and the
+    /// thread blocks as before.
+    async fn await_handling(&self, exception: &Arc<Exception>) {
+        let future = exception.handle();
+        pin_mut!(future);
+        if !exception.may_be_handled() && futures::poll!(&mut future).is_ready() {
+            return;
+        }
+        self.blocking_run(
+            future,
+            ThreadState::BlockedException,
+            Duration::from_nanos(u64::MAX),
+            None,
+        )
+        .await
+        .ok();
     }
 
     /// Raise a user-generated exception on this thread and wait for the
@@ -2039,16 +2064,7 @@ impl CurrentThread {
             inner.exception = Some(exception.clone());
             exception
         };
-        let future = exception.handle();
-        pin_mut!(future);
-        self.blocking_run(
-            future,
-            ThreadState::BlockedException,
-            Duration::from_nanos(u64::MAX),
-            None,
-        )
-        .await
-        .ok();
+        self.await_handling(&exception).await;
         self.lock_inner().exception = None;
     }
 
@@ -3093,6 +3109,51 @@ mod tests {
             thread.with_context(|ctx| ctx.get_field(UserContextField::InstrPointer)),
             Ok(0xdead),
             "the refused start rewrote the registers anyway"
+        );
+        thread.resume();
+        terminated(&thread).await;
+    }
+
+    /// With no debugger attached, the `ThreadStarting` every thread raises on
+    /// its way in has nobody to go to, and the thread is never
+    /// `BlockedException` for it: one suspended before its body ran stays
+    /// SUSPENDED throughout. It used to drop SUSPENDED and report
+    /// `BlockedException` for the instant the empty handling took, which
+    /// `Threads.SuspendSingleWaitAsyncSignalDelivery` caught on riscv64.
+    #[async_std::test]
+    async fn an_unhandled_thread_start_does_not_unsuspend_the_thread() {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        async fn body(thread: CurrentThread) {
+            thread.handle_exception(ExceptionType::ThreadStarting).await;
+            STARTED.store(true, Ordering::SeqCst);
+            let cx = thread.wait_for_run().await;
+            thread.put_context(cx);
+        }
+        let proc = Process::create(&Job::root(), "proc").expect("failed to create process");
+        let thread = Thread::create(&proc, "thread").expect("failed to create thread");
+        thread.suspend();
+        let seen = Arc::new(Mutex::new(alloc::vec::Vec::new()));
+        let log = seen.clone();
+        thread.add_signal_callback(Box::new(move |now| {
+            log.lock().push(now);
+            false
+        }));
+        thread.start(|thread| Box::pin(body(thread))).unwrap();
+        let start = std::time::Instant::now();
+        while !STARTED.load(Ordering::SeqCst) {
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "the body never ran"
+            );
+            async_std::task::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(thread.state(), ThreadState::Suspended);
+        let seen = seen.lock().clone();
+        assert!(
+            seen.iter().all(|s| s.contains(Signal::THREAD_SUSPENDED)),
+            "SUSPENDED dropped while the thread was suspended: {:?}",
+            seen
         );
         thread.resume();
         terminated(&thread).await;
