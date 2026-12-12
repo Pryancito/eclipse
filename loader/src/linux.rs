@@ -2082,21 +2082,26 @@ fn handle_signal(
     // pointer it cannot use.
     let want_siginfo = action.flags.contains(SignalActionFlags::SIGINFO);
     let frame_size = RED_ZONE_MAX_SIZE + sigframe_size(thread, want_siginfo);
+    //
+    // Only the row of the maps that holds the frame's base can hold the
+    // frame (rows do not overlap, and the frame is never empty), so that row
+    // is all `frame_fits_writable` is shown: the same answer as the whole
+    // `mappings_dump`, which this built -- a row and a name per mapping,
+    // sorted -- on every signal a handler took.
     let usable = frame_top.filter(|top| {
-        let ranges: Vec<(usize, usize, bool)> = thread
-            .proc()
-            .vmar()
-            .mappings_dump()
-            .iter()
-            .map(|m| {
-                (
-                    m.start,
-                    m.end,
-                    m.flags.contains(zircon_object::vm::MMUFlags::WRITE),
-                )
-            })
-            .collect();
-        frame_fits_writable(&ranges, top.saturating_sub(frame_size), frame_size)
+        let base = top.saturating_sub(frame_size);
+        match thread.proc().vmar().run_containing(base) {
+            Some((start, end, flags)) => frame_fits_writable(
+                &[(
+                    start,
+                    end,
+                    flags.contains(zircon_object::vm::MMUFlags::WRITE),
+                )],
+                base,
+                frame_size,
+            ),
+            None => false,
+        }
     });
     let mut sp = match usable {
         Some(sp) => sp,
