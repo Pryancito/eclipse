@@ -18,7 +18,11 @@ use kernel_hal::sync::Mutex;
 /// resources in the uncontested case.
 pub struct Futex {
     base: KObjectBase,
-    value: &'static AtomicI32,
+    /// The word, always a valid `&'static AtomicI32`. Atomic only so that
+    /// [`retarget`](Futex::retarget) can move a process-shared futex to the
+    /// frame that now backs its word; every other futex keeps the one it was
+    /// made with.
+    value: AtomicPtr<AtomicI32>,
     inner: Mutex<FutexInner>,
 }
 
@@ -47,7 +51,7 @@ impl Futex {
     pub fn new(value: &'static AtomicI32) -> Arc<Self> {
         Arc::new(Futex {
             base: KObjectBase::default(),
-            value,
+            value: AtomicPtr::new(value as *const AtomicI32 as *mut AtomicI32),
             inner: Mutex::new(FutexInner::default()),
         })
     }
@@ -63,6 +67,33 @@ impl Futex {
     /// [`wake`]: Futex::wake
     pub fn wait(self: &Arc<Self>, current_value: i32) -> impl Future<Output = ZxResult> {
         self.wait_with_owner(current_value, None, None)
+    }
+
+    /// The word this futex reads and writes.
+    #[inline]
+    fn word(&self) -> &AtomicI32 {
+        // Safe: only ever a `&'static AtomicI32` is stored (`new`, `retarget`).
+        unsafe { &*self.value.load(Ordering::Acquire) }
+    }
+
+    /// The address of the word this futex reads and writes.
+    pub fn word_addr(&self) -> usize {
+        self.value.load(Ordering::Acquire) as usize
+    }
+
+    /// Point this futex at `value` from now on, keeping its waiters and owner.
+    ///
+    /// For a futex keyed by something other than the word's address -- the
+    /// process-shared ones, keyed by object and offset -- whose backing frame
+    /// was released (the object shrank, a page was decommitted) and another
+    /// one now backs the same offset. Linux keys those by inode and page
+    /// offset too, so the waiters queued before stay on the same queue; the
+    /// old frame must never be touched again. Under the queue lock, so no
+    /// check-and-enqueue straddles the move.
+    pub fn retarget(&self, value: &'static AtomicI32) {
+        let _queue = self.inner.lock();
+        self.value
+            .store(value as *const AtomicI32 as *mut AtomicI32, Ordering::Release);
     }
 
     /// For a report on a wait that has gone on too long: the word as it is
@@ -189,12 +220,12 @@ impl Futex {
         #[cfg(feature = "libos")]
         {
             let _ = order;
-            let addr = self.value as *const AtomicI32 as usize;
+            let addr = self.word_addr();
             kernel_hal::user::try_read_u32(addr).unwrap_or(0) as i32
         }
         #[cfg(not(feature = "libos"))]
         {
-            self.value.load(order)
+            self.word().load(order)
         }
     }
 
@@ -230,7 +261,7 @@ impl Futex {
     /// Compare-and-swap the futex word: `current -> new`. On failure the
     /// value actually found is returned in `Err`.
     pub fn compare_exchange(&self, current: i32, new: i32) -> Result<i32, i32> {
-        self.value
+        self.word()
             .compare_exchange(current, new, Ordering::SeqCst, Ordering::SeqCst)
     }
 
@@ -252,7 +283,7 @@ impl Futex {
     pub fn store_by_waiters(&self, with_waiters: i32, without_waiters: i32) -> bool {
         let inner = self.inner.lock();
         let has_waiters = !inner.waiter_queue.is_empty();
-        self.value.store(
+        self.word().store(
             if has_waiters {
                 with_waiters
             } else {
@@ -283,7 +314,7 @@ impl Futex {
         } else {
             with_waiters
         };
-        self.value
+        self.word()
             .compare_exchange(current, new, Ordering::SeqCst, Ordering::SeqCst)
     }
 
@@ -607,12 +638,45 @@ impl Futex {
         // top-up: remaining source waiters were deliberately left alone,
         // and requeued ones now live on the target queue.
         let mut woken = 0;
+        let mut missed = 0;
         for waiter in to_wake {
             if waiter.wake() {
                 woken += 1;
+            } else {
+                missed += 1;
+            }
+        }
+        // A waiter picked above can turn out to be gone: `is_tombstone_unlocked`
+        // reads a contended waiter lock as live, and the holder may be its
+        // `FutexFuture::drop` (timeout, signal) blocked on our queue lock,
+        // which then tombstones it. Its wake was asked for and must reach a
+        // live waiter: one still on this queue first, else one that was just
+        // moved -- that one was counted as requeued, and waking it instead
+        // leaves the sum `woken + requeued` unchanged.
+        while missed > 0 {
+            missed -= 1;
+            if self.wake_one_keeping_owner() {
+                woken += 1;
+            } else if requeued > 0 && requeue_futex.wake_one_keeping_owner() {
+                // Counted once already, among the moved.
+            } else {
+                break;
             }
         }
         Ok(woken + requeued)
+    }
+
+    /// Wake the first live waiter, leaving the owner alone. `requeue`'s
+    /// top-up: `wake(1)` would also clear the owner the requeue just set.
+    fn wake_one_keeping_owner(&self) -> bool {
+        loop {
+            let waiter = self.inner.lock().waiter_queue.pop_front();
+            match waiter {
+                Some(w) if w.wake() => return true,
+                Some(_) => continue,
+                None => return false,
+            }
+        }
     }
 }
 
@@ -1359,6 +1423,62 @@ mod tests {
         assert_eq!(waiters[1].1.count(), 0, "the second is moved, not woken");
         assert_eq!(source.inner.lock().waiter_queue.len(), 0);
         assert_eq!(target.inner.lock().waiter_queue.len(), 1);
+    }
+
+    /// A waiter `requeue` picks to wake while its own `FutexFuture::drop`
+    /// holds its lock (so `is_tombstone_unlocked` calls it live) and then
+    /// tombstones it. Run once per `requeue_count`: with the next live waiter
+    /// left on the source queue, and with it already moved to the target.
+    fn a_wake_picked_from_a_waiter_cancelled_meanwhile_reaches_the_next(requeue_count: usize) {
+        let source = futex_with(1);
+        let target = futex_with(2);
+        let cancelled_counter = Arc::new(Counter(AtomicUsize::new(0)));
+        let cancelled = Arc::new(Waiter {
+            thread: None,
+            inner: Mutex::new(WaiterInner {
+                waker: Some(waker(cancelled_counter.clone())),
+                woken: false,
+                reported: false,
+                futex: source.clone(),
+            }),
+        });
+        source.inner.lock().waiter_queue.push_back(cancelled.clone());
+        let (_live, live) = queue_waiter(&source, 1, None);
+
+        // The other side of the race, as `FutexFuture::drop` runs it: the
+        // waiter lock held while the requeue picks, then the tombstone.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let dropper = {
+            let (cancelled, source) = (cancelled.clone(), source.clone());
+            std::thread::spawn(move || {
+                let mut inner = cancelled.inner.lock();
+                locked_tx.send(()).unwrap();
+                // Popped under the queue lock, so once the queue is short
+                // the requeue has released it and chosen.
+                while source.inner.lock().waiter_queue.len() == 2 {
+                    std::thread::yield_now();
+                }
+                inner.woken = true;
+                inner.waker = None;
+            })
+        };
+        locked_rx.recv().unwrap();
+        assert_eq!(source.requeue(1, 1, requeue_count, &target, None, true), Ok(1));
+        dropper.join().unwrap();
+        assert_eq!(cancelled_counter.count(), 0);
+        assert_eq!(live.count(), 1, "the wake reaches the live waiter");
+        assert_eq!(source.inner.lock().waiter_queue.len(), 0);
+        assert_eq!(target.inner.lock().waiter_queue.len(), 0);
+    }
+
+    #[test]
+    fn a_wake_picked_from_a_waiter_cancelled_meanwhile_reaches_one_left_behind() {
+        a_wake_picked_from_a_waiter_cancelled_meanwhile_reaches_the_next(0);
+    }
+
+    #[test]
+    fn a_wake_picked_from_a_waiter_cancelled_meanwhile_reaches_one_moved() {
+        a_wake_picked_from_a_waiter_cancelled_meanwhile_reaches_the_next(1);
     }
 
     /// Same shape with a requeue count that would have swallowed every live
