@@ -2561,7 +2561,7 @@ mod tests {
             let name = alloc::format!("f{}", k);
             root.create(&name, FileType::File, 0o644).unwrap();
             let l = fs.listing(dir).unwrap();
-            if !l.iter().any(|(n, _)| *n == name) {
+            if !l.iter().any(|(n, _, _)| *n == name) {
                 missed += 1;
             }
         }
