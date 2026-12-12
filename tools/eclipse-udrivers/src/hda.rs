@@ -1208,6 +1208,8 @@ impl Controller {
 
     fn reset_stream(&self) {
         let r = self.regs();
+        // RUN clear, and seen clear, before SRST (HDA 1.0a §3.3.35).
+        stop_stream(r, self.sd);
         for on in [true, false] {
             r.w32(self.sd + SD_CTL, if on { SD_CTL_SRST } else { 0 });
             let start = now_ns();
@@ -1243,8 +1245,9 @@ impl Controller {
 
     /// Stop the stream, where it is.
     pub fn stop(&mut self) {
-        let r = self.regs();
-        r.w32(self.sd + SD_CTL, r.r32(self.sd + SD_CTL) & !SD_CTL_RUN);
+        if !stop_stream(self.regs(), self.sd) {
+            println!("udrv-hda: the stream did not show RUN clear in {STOP_NS} ns");
+        }
         self.running = false;
     }
 
@@ -1254,6 +1257,20 @@ impl Controller {
         r.w32(self.sd + SD_CTL, TAG << 20 | SD_CTL_RUN);
         self.running = true;
     }
+}
+
+/// How long a stream gets to show RUN clear once it is cleared.
+pub const STOP_NS: u64 = 10_000_000;
+
+/// Clear the RUN bit of the stream descriptor at `sd` and wait, up to
+/// [`STOP_NS`], for the engine to show it stopped: whether it did. An
+/// HDMI controller fetches on for a few frames after the bit clears, and
+/// a stream reset, or a ring wiped and started again, before that races
+/// the engine (the kernel's driver waits as well, Linux's
+/// `snd_hdac_stream_stop` too).
+pub fn stop_stream<R: Regs>(r: &R, sd: usize) -> bool {
+    r.w32(sd + SD_CTL, r.r32(sd + SD_CTL) & !SD_CTL_RUN);
+    wait_for(|| r.r32(sd + SD_CTL) & SD_CTL_RUN == 0, STOP_NS)
 }
 
 /// Every codec of `codecs` (the STATESTS bits) asked for its output paths,

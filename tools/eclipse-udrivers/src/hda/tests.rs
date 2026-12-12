@@ -534,6 +534,56 @@ fn a_codec_that_stops_answering_is_given_up_on_after_a_few_verbs() {
     assert_eq!(rings.missed[0], 0);
 }
 
+/// A stream descriptor whose engine shows RUN for `lag` more reads after
+/// it is cleared, as an HDMI controller finishing its frames.
+struct Lagging {
+    ctl: std::cell::Cell<u32>,
+    lag: std::cell::Cell<u32>,
+}
+
+impl Regs for Lagging {
+    fn r8(&self, _: usize) -> u8 {
+        0
+    }
+    fn r16(&self, _: usize) -> u16 {
+        0
+    }
+    fn r32(&self, _: usize) -> u32 {
+        match self.lag.get() {
+            0 => self.ctl.get(),
+            n => {
+                self.lag.set(n - 1);
+                self.ctl.get() | SD_CTL_RUN
+            }
+        }
+    }
+    fn w8(&self, _: usize, _: u8) {}
+    fn w16(&self, _: usize, _: u16) {}
+    fn w32(&self, _: usize, v: u32) {
+        self.ctl.set(v);
+    }
+}
+
+#[test]
+fn a_stop_waits_for_the_engine_to_show_it_stopped() {
+    let r = Lagging {
+        ctl: std::cell::Cell::new(TAG << 20 | SD_CTL_RUN),
+        lag: std::cell::Cell::new(0),
+    };
+    let sd = SD_BASE + 4 * SD_LEN;
+    r.lag.set(5);
+    assert!(stop_stream(&r, sd));
+    assert_eq!(r.lag.get(), 0, "read until RUN showed clear");
+    assert_eq!(r.ctl.get() & SD_CTL_RUN, 0);
+    assert_eq!(r.ctl.get() >> 20 & 0xf, TAG, "the tag is kept");
+    // An engine that never stops is waited for no longer than STOP_NS.
+    r.ctl.set(SD_CTL_RUN);
+    r.lag.set(u32::MAX);
+    let start = now_ns();
+    assert!(!stop_stream(&r, sd));
+    assert!(now_ns() - start < 10 * STOP_NS);
+}
+
 #[test]
 fn an_audio_infoframe_sums_to_zero_and_says_two_channels() {
     let f = audio_infoframe(2);
