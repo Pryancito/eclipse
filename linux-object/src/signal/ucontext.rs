@@ -296,6 +296,7 @@ pub mod i386 {
                 sp: self.sp as usize,
                 flags: super::SignalStackFlags::from_bits_truncate(self.flags),
                 size: self.size as usize,
+                pad: Default::default(),
             }
         }
     }
@@ -970,6 +971,7 @@ mod ucontext_layout_tests {
             sp: 0xdead_0000,
             flags: SignalStackFlags::AUTODISARM,
             size: 0x4000,
+            pad: Default::default(),
         };
         let narrow = i386::SignalStack32::from_native(&native);
         assert_eq!(narrow.sp, 0xdead_0000);

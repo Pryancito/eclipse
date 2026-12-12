@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::yielding::YieldingRwLock;
 
-use rcore_fs::vfs::{FileType, FsError, INode, Metadata, PollStatus, Timespec};
+use rcore_fs::vfs::{FileType, FsError, INode, Metadata, PollStatus};
 use zircon_object::object::*;
 use zircon_object::vm::{pages, VmObject, PAGE_SIZE};
 
@@ -16,8 +16,11 @@ use crate::error::{LxError, LxResult};
 
 mod append;
 mod atime;
+mod dirlist;
 mod fsize;
+pub(super) mod writeback;
 use crate::sync::{TurnGate, TurnGuard};
+pub use writeback::{resize_cached, sync_page_cache, sync_shared_file_vmo};
 
 bitflags::bitflags! {
     /// File open flags
@@ -283,6 +286,8 @@ struct FileInner {
     seq: Option<(Vec<u8>, u64)>,
     /// The inode said it is no such file, so no read asks it again.
     not_seq: bool,
+    /// The listing a read of this directory started from (see `dirlist`).
+    listing: Option<Arc<dirlist::Listing>>,
 }
 
 /// file implement struct
@@ -378,10 +383,8 @@ impl Drop for FileFrameFiller {
 /// pages differ from the file, so only then is eviction-time writeback needed
 /// -- without the flag every library file would be rewritten with identical
 /// bytes when its last user exits.
-type SharedVmoMap = alloc::collections::BTreeMap<
-    (usize, usize),
-    (Arc<VmObject>, alloc::sync::Weak<dyn INode>, bool),
->;
+type SharedVmoMap = alloc::collections::BTreeMap<(usize, usize), SharedVmoEntry>;
+type SharedVmoEntry = (Arc<VmObject>, alloc::sync::Weak<dyn INode>, bool);
 
 #[path = "page_cache_reclaim.rs"]
 pub(super) mod page_cache_reclaim;
@@ -478,8 +481,8 @@ lazy_static::lazy_static! {
     /// not re-entrant. Under it, do refcount reads, pointer compares and map
     /// surgery -- nothing else. No filesystem call, no VMO creation or resize,
     /// and no VMO drop: see `take_prunable`.
-    static ref SHARED_FILE_VMOS: lock::Mutex<SharedVmoMap> =
-        lock::Mutex::new(alloc::collections::BTreeMap::new());
+    static ref SHARED_FILE_VMOS: lock::Mutex<writeback::Registry> =
+        lock::Mutex::new(writeback::Registry::new());
 }
 
 /// Serializes every test that drives the shared-VMO registry, in this module
@@ -640,19 +643,17 @@ fn inode_cache_vmo(
     let (hit, evicted) = {
         let mut registry = SHARED_FILE_VMOS.lock();
         let evicted = take_prunable(&registry);
-        let hit = registry
-            .get_mut(&key)
-            .map(|(vmo, inode_weak, ever_shared)| {
-                if mark_shared {
-                    *ever_shared = true;
-                }
-                // Point the weak handle at the LATEST opener's Arc: the one
-                // captured at creation dies with its fd even while other opens
-                // keep the file busy, and eviction-time writeback needs a live
-                // inode to write to.
-                *inode_weak = Arc::downgrade(inode);
-                vmo.clone()
-            });
+        let hit = registry.get_mut(&key).map(|(vmo, inode_weak, _)| {
+            // Point the weak handle at the LATEST opener's Arc: the one
+            // captured at creation dies with its fd even while other opens
+            // keep the file busy, and eviction-time writeback needs a live
+            // inode to write to.
+            *inode_weak = Arc::downgrade(inode);
+            vmo.clone()
+        });
+        if mark_shared {
+            registry.mark_shared(key);
+        }
         (hit, evicted)
     };
     finish_eviction(evicted);
@@ -680,19 +681,21 @@ fn inode_cache_vmo(
     // registry holder sitting in.
     let (winner, loser) = {
         let mut registry = SHARED_FILE_VMOS.lock();
-        match registry.get_mut(&key) {
-            Some((cached, inode_weak, ever_shared)) => {
-                if mark_shared {
-                    *ever_shared = true;
-                }
+        let won = match registry.get_mut(&key) {
+            Some((cached, inode_weak, _)) => {
                 *inode_weak = Arc::downgrade(inode);
                 (cached.clone(), Some(vmo))
             }
             None => {
-                registry.insert(key, (vmo.clone(), Arc::downgrade(inode), mark_shared));
+                registry.insert(key, (vmo.clone(), Arc::downgrade(inode), false));
+                writeback::note_made();
                 (vmo, None)
             }
+        };
+        if mark_shared {
+            registry.mark_shared(key);
         }
+        won
     };
     let made = loser.is_none();
     drop(loser);
@@ -763,7 +766,13 @@ pub(crate) fn cache_overlay_read(inode: &dyn INode, offset: usize, buf: &mut [u8
     if buf.is_empty() {
         return;
     }
-    let Some(vmo) = cache_vmo_of_ref(inode) else {
+    // Only a cache handed out `MAP_SHARED` can hold bytes the inode does
+    // not: the common read, of a file never mapped so, takes no lock.
+    let key = cache_key_from(inode, inode.metadata().ok().as_ref());
+    if !writeback::maybe_shared(key) {
+        return;
+    }
+    let Some(vmo) = SHARED_FILE_VMOS.lock().get(&key).map(|e| e.0.clone()) else {
         return;
     };
     let end = offset + buf.len();
@@ -925,20 +934,9 @@ pub(crate) fn cache_overlay_write(inode: &Arc<dyn INode>, offset: usize, buf: &[
     else {
         return;
     };
-    // The inode has the bytes now; a page of the cache being read from it
-    // with no lock held may have read the old ones, and it is not committed
-    // yet, so the loop below would not see it. It is read again.
-    vmo.note_source_change();
-    let end = offset + buf.len();
-    let last = (end - 1) / PAGE_SIZE;
-    for page in offset / PAGE_SIZE..=last {
-        if page * PAGE_SIZE >= vmo.len() || vmo.committed_paddr(page).is_none() {
-            continue;
-        }
-        let s = (page * PAGE_SIZE).max(offset);
-        let e = ((page + 1) * PAGE_SIZE).min(end);
-        let _ = vmo.write(s, &buf[s - offset..e - offset]);
-    }
+    // Apart from a writeback of the file (see `writeback`).
+    let _held = writeback::lock(key);
+    writeback::copy_into(&vmo, offset, buf);
 }
 
 /// `[offset, offset + len)` of the file changed underneath the page cache
@@ -1021,9 +1019,13 @@ pub(crate) fn cache_flush(inode: &Arc<dyn INode>, offset: usize, len: usize) {
 /// (`firefox-probe`: "O_TRUNC rewrite of a once-mapped file survives").
 pub fn cache_truncate(inode: &Arc<dyn INode>, new_len: usize) {
     forget_exec_image(inode.metadata().ok().as_ref());
-    let Some(vmo) = cache_vmo_of(inode) else {
-        return;
-    };
+    if let Some(vmo) = cache_vmo_of(inode) {
+        truncate_cache_vmo(&vmo, new_len);
+    }
+}
+
+/// [`cache_truncate`] of a cache already found.
+fn truncate_cache_vmo(vmo: &VmObject, new_len: usize) {
     let keep = new_len.div_ceil(PAGE_SIZE) * PAGE_SIZE;
     if keep < vmo.len() {
         let _ = vmo.decommit(keep, vmo.len() - keep);
@@ -1042,7 +1044,7 @@ pub fn cache_truncate(inode: &Arc<dyn INode>, new_len: usize) {
 /// ever removed. Whoever still maps the cache keeps it, on their own.
 pub(crate) fn cache_forget(inode: &Arc<dyn INode>) {
     let key = cache_key(inode);
-    let forgotten = SHARED_FILE_VMOS.lock().remove(&key);
+    let forgotten = SHARED_FILE_VMOS.lock().take(&key);
     // Dropped here, with the lock down: its frames go back through the
     // heap.
     drop(forgotten);
@@ -1085,9 +1087,14 @@ type EvictedVmos = alloc::vec::Vec<((usize, usize), Arc<VmObject>)>;
 ///
 /// The returned vector is the only allocation left here, and only when there
 /// IS something to evict: an empty `collect` does not allocate.
-fn take_prunable(registry: &SharedVmoMap) -> EvictedVmos {
+///
+/// Only the shared entries are walked (`Registry::shared_keys`): walking
+/// every library's private cache on every `mmap`, `exec` and served read
+/// to find the few shared ones was most of what this cost.
+fn take_prunable(registry: &writeback::Registry) -> EvictedVmos {
     registry
-        .iter()
+        .shared_keys()
+        .filter_map(|key| Some((key, registry.get(key)?)))
         .filter(|(_, (vmo, inode_weak, ever_shared))| {
             // The cycle contributes exactly ONE strong reference to each, so
             // an entry is live while something still maps the VMO or some fd
@@ -1101,13 +1108,13 @@ fn take_prunable(registry: &SharedVmoMap) -> EvictedVmos {
 
 /// One entry [`finish_eviction`] is writing back: its key, its VMO, its
 /// file, whether it had been shared out, and whether its pages reached the
-/// file.
+/// file (`None`: no writeback was tried, `Some(false)`: it failed).
 type InWriteback = (
     (usize, usize),
     Arc<VmObject>,
     alloc::sync::Weak<dyn INode>,
     bool,
-    bool,
+    Option<bool>,
 );
 
 /// What [`finish_eviction`] does with one picked entry once its pages are
@@ -1169,13 +1176,13 @@ fn finish_eviction(picked: EvictedVmos) -> alloc::vec::Vec<(usize, usize)> {
             if let Some((_, inode_weak, ever_shared)) = registry.get_mut(&key) {
                 let was_shared = *ever_shared;
                 *ever_shared = false;
-                work.push((key, vmo, inode_weak.clone(), was_shared, false));
+                work.push((key, vmo, inode_weak.clone(), was_shared, None));
             }
         }
     }
     drop(skipped);
 
-    for (_, vmo, inode_weak, was_shared, wrote) in work.iter_mut() {
+    for (key, vmo, inode_weak, was_shared, wrote) in work.iter_mut() {
         // Writeback is only for durable (still-linked) files so a later open
         // sees MAP_SHARED writes.
         //
@@ -1187,8 +1194,15 @@ fn finish_eviction(picked: EvictedVmos) -> alloc::vec::Vec<(usize, usize)> {
             if let Some(inode) = inode_weak.upgrade() {
                 let nlinks = inode.metadata().map(|m| m.nlinks).unwrap_or(0);
                 if nlinks > 0 {
-                    writeback_shared_vmo(vmo, &inode);
-                    *wrote = true;
+                    *wrote = Some(
+                        writeback::writeback_shared_vmo(
+                            *key,
+                            vmo,
+                            &inode,
+                            writeback::WriteBack::Changed,
+                        )
+                        .is_ok(),
+                    );
                 }
             }
         }
@@ -1200,12 +1214,18 @@ fn finish_eviction(picked: EvictedVmos) -> alloc::vec::Vec<(usize, usize)> {
         let mut registry = SHARED_FILE_VMOS.lock();
         for (key, vmo, _, was_shared, wrote) in work.iter() {
             let next = match registry.get(key) {
+                // A writeback that failed (EIO, ENOSPC) keeps the entry: its
+                // pages are the only copy of those stores. It used to be
+                // removed all the same.
                 Some((cached, _, ever_shared)) if Arc::ptr_eq(cached, vmo) => {
-                    if page_cache_reclaim::still_unmapped(&registry, key, vmo) && !*ever_shared {
+                    if page_cache_reclaim::still_unmapped(&registry, key, vmo)
+                        && !*ever_shared
+                        && *wrote != Some(false)
+                    {
                         AfterWriteback::Remove
                     } else {
                         AfterWriteback::Keep {
-                            reshare: *was_shared && !*wrote,
+                            reshare: *was_shared && *wrote != Some(true),
                         }
                     }
                 }
@@ -1213,16 +1233,12 @@ fn finish_eviction(picked: EvictedVmos) -> alloc::vec::Vec<(usize, usize)> {
             };
             match next {
                 AfterWriteback::Remove => {
-                    if let Some(entry) = registry.remove(key) {
+                    if let Some(entry) = registry.take(key) {
                         taken.push(entry);
                         removed.push(*key);
                     }
                 }
-                AfterWriteback::Keep { reshare: true } => {
-                    if let Some((_, _, ever_shared)) = registry.get_mut(key) {
-                        *ever_shared = true;
-                    }
-                }
+                AfterWriteback::Keep { reshare: true } => registry.mark_shared(*key),
                 AfterWriteback::Keep { reshare: false } | AfterWriteback::Gone => {}
             }
         }
@@ -1232,46 +1248,6 @@ fn finish_eviction(picked: EvictedVmos) -> alloc::vec::Vec<(usize, usize)> {
     drop(work);
     drop(taken);
     removed
-}
-
-/// Flush a shared VMO's committed pages to its inode before the VMO is dropped.
-///
-/// Bound by the inode's CURRENT size: a shared VMO is rounded up to whole
-/// pages and may be longer than the file (`vmo_len = file_size.max(offset+len)`),
-/// and writing those pages back would silently EXTEND the file.
-fn writeback_shared_vmo(vmo: &Arc<VmObject>, inode: &Arc<dyn INode>) {
-    let size = match inode.metadata() {
-        Ok(m) => m.size,
-        Err(_) => return,
-    };
-    if size == 0 {
-        return;
-    }
-    let mut buf = alloc::vec![0u8; PAGE_SIZE];
-    for idx in 0..vmo.len() / PAGE_SIZE {
-        let offset = idx * PAGE_SIZE;
-        if offset >= size {
-            break;
-        }
-        // Only pages that were actually faulted in can differ from the file.
-        if vmo.committed_pages_in_range(idx, idx + 1) == 0 {
-            continue;
-        }
-        let n = PAGE_SIZE.min(size - offset);
-        if vmo.read(offset, &mut buf[..n]).is_err() {
-            continue;
-        }
-        // Keep ramfs holes as holes: writing zeros would allocate a 4KiB heap
-        // block per page and recreate the densification OOM on sparse pools.
-        if buf[..n].iter().all(|&b| b == 0) {
-            continue;
-        }
-        // Best effort: a read-only filesystem, or an inode that no longer
-        // accepts writes, must not turn eviction into a failure.
-        if inode.write_at(offset, &buf[..n]).is_ok() {
-            forget_exec_image(inode.metadata().ok().as_ref());
-        }
-    }
 }
 
 /// The bytes of the file `md` describes changed (a write, a truncate, a
@@ -1286,34 +1262,6 @@ fn forget_exec_image(md: Option<&Metadata>) {
     if let Some(md) = md.filter(|md| md.type_ == FileType::File) {
         super::forget_cached_exec_image(md.dev, md.inode);
     }
-}
-
-/// Write back a MAP_SHARED file VMO to its inode (Stage A `msync`).
-///
-/// Looks the VMO up in the shared-file registry and flushes committed pages.
-/// No-op when the VMO is anonymous, private, or not registered — callers can
-/// invoke this on every mapping in an `msync` range without filtering first.
-pub fn sync_shared_file_vmo(vmo: &Arc<VmObject>) {
-    if !vmo.is_shared_object() && !vmo.is_file_backed() {
-        return;
-    }
-    let (vmo, inode) = {
-        let registry = SHARED_FILE_VMOS.lock();
-        let mut found = None;
-        for (cached, inode_weak, _) in registry.values() {
-            if Arc::ptr_eq(cached, vmo) {
-                if let Some(inode) = inode_weak.upgrade() {
-                    found = Some((cached.clone(), inode));
-                }
-                break;
-            }
-        }
-        match found {
-            Some(pair) => pair,
-            None => return,
-        }
-    };
-    writeback_shared_vmo(&vmo, &inode);
 }
 
 impl zircon_object::vm::FrameFiller for FileFrameFiller {
@@ -1421,14 +1369,16 @@ fn write_to_inode(
     // `INode::write_at` contract cannot carry (the same reason the ALSA
     // PCM ioctl is routed with its flags in `File::ioctl`).
     use super::devfs::DspDev;
-    let n = if let Some(dsp) = inode.downcast_ref::<DspDev>() {
-        dsp.write_pcm(buf, flags.non_block())
-    } else {
-        inode.write_at(offset as usize, buf)
+    if let Some(dsp) = inode.downcast_ref::<DspDev>() {
+        return dsp
+            .write_pcm(buf, flags.non_block())
+            .map_err(|e| fs_grow_error(inode, e));
     }
-    .map_err(|e| fs_grow_error(inode, e))?;
-    cache_overlay_write(inode, offset as usize, &buf[..n]);
-    Ok(n)
+    // The write and its copy into the page cache, apart from a writeback.
+    writeback::write_mirrored(inode, offset as usize, buf, |buf| {
+        inode.write_at(offset as usize, buf)
+    })
+    .map_err(|e| fs_grow_error(inode, e))
 }
 
 /// Errno for a failed write/resize. A regular file that cannot grow is
@@ -1554,6 +1504,7 @@ impl File {
                 inode,
                 seq: None,
                 not_seq: false,
+                listing: None,
             }),
             served_write: TurnGate::new(),
         })
@@ -1627,11 +1578,7 @@ impl File {
         if !flags.writable() {
             return Err(LxError::EBADF);
         }
-        inode
-            .resize(len as usize)
-            .map_err(|e| fs_grow_error(&inode, e))?;
-        cache_truncate(&inode, len as usize);
-        Ok(())
+        resize_cached(&inode, len as usize).map_err(|e| fs_grow_error(&inode, e))
     }
 
     /// Whether nobody holds this open file's lock: what a fake server in
@@ -1675,6 +1622,9 @@ impl File {
         // With the lock let go: a served filesystem waits for its server,
         // see `write`.
         let inode = self.inner.read().inode.clone();
+        // The stores made through `MAP_SHARED` mappings first: they are in
+        // the page cache only.
+        writeback::flush_inode(&inode)?;
         inode.sync_all()?;
         Ok(())
     }
@@ -1682,6 +1632,7 @@ impl File {
     /// Sync data (not include metadata)
     pub fn sync_data(&self) -> LxResult {
         let inode = self.inner.read().inode.clone();
+        writeback::flush_inode(&inode)?;
         inode.sync_data()?;
         Ok(())
     }
@@ -1789,7 +1740,8 @@ impl File {
         self.inner.read().offset
     }
 
-    /// get the next directory entry and its metadata
+    /// The next directory entry: its name, and what `getdents` tells of it
+    /// (`inode` and `type_` of the metadata; the rest is not filled in).
     pub fn read_entry_with_metadata(&self) -> LxResult<(Metadata, String)> {
         // A served directory is read by places, which stay where they are
         // while its entries are removed; and with no lock held, because its
@@ -1801,48 +1753,38 @@ impl File {
         if !flags.readable() {
             return Err(LxError::EBADF);
         }
-        if let Some(entry) = super::served::entry_at(&*inode, offset) {
+        let by_place = super::served::entry_at(&*inode, offset)
+            .or_else(|| super::procfs::root_entry_at(&*inode, offset));
+        if let Some(entry) = by_place {
             let (meta, name, next) = entry?;
             self.inner.write().offset = next as u64;
             return Ok((meta, name));
         }
+        // Every other directory is read from a copy of its listing taken
+        // when the read starts at 0 (see `dirlist`), with no lock held: the
+        // filesystem may have to read the disk for it.
+        let kept = match offset {
+            0 => None,
+            _ => self.inner.read().listing.clone(),
+        };
+        let listing = match kept {
+            Some(listing) => listing,
+            None => {
+                let listing = Arc::new(dirlist::Listing::take(&*inode)?);
+                self.inner.write().listing = Some(listing.clone());
+                listing
+            }
+        };
         let mut inner = self.inner.write();
-        let offset = inner.offset as usize;
-        match inner.inode.get_entry_with_metadata(offset) {
-            Ok(entry) => {
-                inner.offset += 1;
-                Ok(entry)
-            }
-            Err(e) => {
-                // `get_entry_with_metadata`'s default implementation resolves
-                // the entry's metadata via `find(name)`, which can fail even
-                // though the entry exists — e.g. the devfs root's ".." has no
-                // parent, so `find("..")` returns EntryNotFound. Treating that
-                // as end-of-directory truncates the listing (this made
-                // `ls /dev` appear empty). Distinguish the two: if the name
-                // still resolves, emit it with a synthetic directory metadata;
-                // only a missing name means we reached the end.
-                let name = inner.inode.get_entry(offset).map_err(|_| e)?;
-                inner.offset += 1;
-                let meta = Metadata {
-                    dev: 0,
-                    inode: 0,
-                    size: 0,
-                    blk_size: 0,
-                    blocks: 0,
-                    atime: Timespec { sec: 0, nsec: 0 },
-                    mtime: Timespec { sec: 0, nsec: 0 },
-                    ctime: Timespec { sec: 0, nsec: 0 },
-                    type_: FileType::Dir,
-                    mode: 0,
-                    nlinks: 1,
-                    uid: 0,
-                    gid: 0,
-                    rdev: 0,
-                };
-                Ok((meta, name))
-            }
+        let pos = inner.offset as usize;
+        let entry = listing.at(pos);
+        match entry {
+            Ok(_) => inner.offset += 1,
+            // The filesystem failed there: the next read asks it again.
+            Err(_) if listing.failed_at(pos) => inner.listing = None,
+            Err(_) => {}
         }
+        entry
     }
 
     /// get INode of this file
@@ -2818,6 +2760,8 @@ mod pipe_seek_tests {
 }
 
 #[cfg(test)]
+mod readdir_unlink_tests;
+#[cfg(test)]
 mod seek_tests;
 
 #[cfg(test)]
@@ -3324,6 +3268,7 @@ mod prefill_tests {
     use alloc::vec::Vec;
     use core::sync::atomic::{AtomicUsize, Ordering};
     use lock::Mutex;
+    use rcore_fs::vfs::Timespec;
     use zircon_object::vm::FrameFiller;
 
     /// A regular file whose byte at `i` is the low byte of its page number,

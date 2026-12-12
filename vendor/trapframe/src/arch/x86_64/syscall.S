@@ -67,6 +67,18 @@ syscall_return:
     mov ecx, 0xC0000102
     wrmsr                   # pop gsbase (into KERNEL_GS_BASE)
 2:
+    # A 32-bit thread goes back through the `mov fs`/`mov gs` below, and
+    # loading a selector in long mode replaces that segment's base with the
+    # descriptor's: FSBASE becomes UDATA32's (0) and the user GSBASE the TLS
+    # descriptor's. Neither is what the two caches say any more, so forget
+    # them (UNKNOWN_BASE, u64::MAX) here, while `gs:` is still the per-CPU
+    # region; otherwise the next return on this CPU could skip a WRMSR and
+    # run a 64-bit thread with the 32-bit one's bases.
+    cmp qword ptr [rsp + 22*8], 0     # compat32?
+    je 6f
+    mov qword ptr gs:[{FS_CACHE}], -1
+    mov qword ptr gs:[{GS_CACHE}], -1
+6:
     swapgs                  # store kernel gsbase, load user gsbase
 
     pop rax

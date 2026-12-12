@@ -262,7 +262,10 @@ fn store_root_needs_a_readable_item() {
     let (_, mut fs) = mounted();
     fs.root_insert(Key::new(77, ROOT_ITEM, 0), vec![1, 2, 3])
         .unwrap();
-    assert!(fs.store_root(77, fs.fs_root).is_err());
+    assert_eq!(
+        fs.store_root(77, fs.fs_root).err(),
+        Some(Error::Corrupt("root item"))
+    );
     assert_eq!(
         fs.store_root(78, fs.fs_root).err(),
         Some(Error::Corrupt("missing tree"))
@@ -391,8 +394,8 @@ fn inline_data_cannot_move_out_on_a_full_disk() {
     let (_, mut fs) = mounted();
     let h = file(&mut fs, "f", b"short");
     fill(&mut fs);
-    assert!(fs.truncate(h, 3 * BS).is_err());
-    assert!(fs.write(h, 2 * BS, b"far").is_err());
+    assert_eq!(fs.truncate(h, 3 * BS).err(), Some(Error::NoSpace));
+    assert_eq!(fs.write(h, 2 * BS, b"far").err(), Some(Error::NoSpace));
     fs.check().unwrap();
 }
 
@@ -574,8 +577,11 @@ fn symlinks_on_a_full_disk() {
     let h = fs.symlink(fs.root_ino(), "l", b"t").unwrap();
     fill(&mut fs);
     let long = vec![b'x'; 3000];
-    assert!(fs.symlink(fs.root_ino(), "m", &long).is_err());
-    assert!(fs.write_symlink(h, 0, &long).is_err());
+    assert_eq!(
+        fs.symlink(fs.root_ino(), "m", &long).err(),
+        Some(Error::NoSpace)
+    );
+    assert_eq!(fs.write_symlink(h, 0, &long).err(), Some(Error::NoSpace));
 }
 
 #[test]
@@ -758,7 +764,10 @@ fn cloning_inline_data_onto_a_full_disk() {
     let src = file(&mut fs, "src", b"inline");
     let dst = file(&mut fs, "dst", &[1; 100]);
     fill(&mut fs);
-    assert!(fs.clone_range(src, 0, dst, 4 * BS, 0).is_err());
+    assert_eq!(
+        fs.clone_range(src, 0, dst, 4 * BS, 0).err(),
+        Some(Error::NoSpace)
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -809,10 +818,10 @@ fn a_shared_range_over_a_bad_node_fails() {
         .unwrap();
     fs.drop_caches();
     let first = Key::new(0, 0, 0);
-    assert!(fs
-        .st
-        .range_shared(&fs.fs_root, &first, &Key::MAX, 10)
-        .is_err());
+    assert_eq!(
+        fs.st.range_shared(&fs.fs_root, &first, &Key::MAX, 10).err(),
+        Some(Error::Corrupt("tree node magic"))
+    );
 }
 
 /// A device whose sync fails once `fail` is set.
@@ -1121,7 +1130,10 @@ fn a_key_added_back_while_busy_is_present_again() {
 fn a_subvolume_cannot_move_into_an_encrypted_directory() {
     let (mut fs, dir, _) = vault();
     fs.create_subvolume(fs.root_ino(), "sv").unwrap();
-    assert!(fs.rename(fs.root_ino(), "sv", dir, "sv").is_err());
+    assert_eq!(
+        fs.rename(fs.root_ino(), "sv", dir, "sv").err(),
+        Some(Error::CrossDevice)
+    );
 }
 
 #[test]
@@ -1415,7 +1427,7 @@ fn removing_a_missing_device_without_copies_fails() {
         .any(|c| c.stripes.iter().any(|s| s.devid == 3));
     assert!(on3);
     vol.detach(3);
-    assert!(fs.remove_device(3).is_err());
+    assert_eq!(fs.remove_device(3).err(), Some(Error::Io));
     assert!(fs.sp.avoid.contains(&3));
 }
 
@@ -2096,7 +2108,11 @@ fn a_failed_drop_keeps_holding_every_stripe_of_the_chunk() {
     for d in &disks {
         d.arm(1);
     }
-    assert!(fs.drop_chunk(g).is_err(), "the commit had to fail");
+    assert_eq!(
+        fs.drop_chunk(g).err(),
+        Some(Error::Io),
+        "the commit had to fail"
+    );
     let held = vol.held();
     for r in &want {
         assert!(

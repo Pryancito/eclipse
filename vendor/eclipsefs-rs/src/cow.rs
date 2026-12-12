@@ -194,6 +194,10 @@ pub struct CowFs {
     /// nothing, and the next mount starts from the last commit (and its
     /// fsync log), which is still whole on the disk.
     aborted: bool,
+    /// `st.mods` when the trees were last whole: at the start of the
+    /// public call under way, or at its [`commit`](Self::commit). See
+    /// [`guard`](Self::guard).
+    settled: u64,
     nested: bool,
     /// A write that must not stop short ([`write_atomic`](Self::write_atomic)
     /// checked the room up front, and its size is bounded).
@@ -279,8 +283,9 @@ fn check_name<N: AsRef<[u8]> + ?Sized>(name: &N) -> Result<&[u8]> {
 }
 
 /// What an immutable or append-only inode refuses (EPERM on Linux; the
-/// btrfs-compatible error set has no such variant).
-const NOT_PERMITTED: Error = Error::Unsupported("immutable or append-only inode");
+/// btrfs-compatible error set has no such variant, so whoever turns errors
+/// into errnos compares against this one).
+pub const NOT_PERMITTED: Error = Error::Unsupported("immutable or append-only inode");
 
 fn immutable(i: &InodeItem) -> bool {
     i.flags & FL_IMMUTABLE as u64 != 0
@@ -467,7 +472,13 @@ impl CowFs {
             blocks: home.journal_blocks as u64,
         };
         let dev = Arc::new(Overlay::new(raw.clone()));
-        let replayed = match journal.read(&*raw, &home.uuid, home.total_blocks)? {
+        // A grow (`grow_to_device`, run at every read-write mount) journals
+        // blocks past the old end: bound the targets by the device, not by
+        // the home superblock, which a crash may have left at the old size.
+        // Otherwise that journal is ignored and the new bitmaps, already
+        // home, are trusted against the old tree.
+        let bound = home.total_blocks.max(raw.size() / BS);
+        let replayed = match journal.read(&*raw, &home.uuid, bound)? {
             Some((seq, blocks)) => {
                 debug!(
                     "eclipsefs: replaying transaction {} ({} blocks)",
@@ -607,6 +618,7 @@ impl CowFs {
             default_subvol: subvol,
             read_only,
             aborted: false,
+            settled: 0,
             nested: false,
             atomic: false,
             pending_ops: 0,
@@ -772,6 +784,11 @@ impl CowFs {
         if self.read_only {
             return Err(Error::ReadOnly);
         }
+        // A transaction that could not be committed, or was left half done
+        // by a failing call (see `guard`): nothing more goes into it.
+        if self.aborted {
+            return Err(Error::Io);
+        }
         let deferred = self.sp.alloc.deferred_blocks();
         if deferred > 0
             && !self.nested
@@ -799,6 +816,8 @@ impl CowFs {
         if self.nested {
             return Ok(());
         }
+        // The call's change is whole (see `guard`).
+        self.settled = self.st.mods;
         self.pending_ops += 1;
         if self.commit_due()
             || self.st.dirty_count() >= DIRTY_NODES_LIMIT
@@ -809,8 +828,44 @@ impl CowFs {
         Ok(())
     }
 
-    /// Commit the open transaction.
+    /// Run public call `f`; if it fails with an I/O error or corruption
+    /// after it changed a tree and before it reached its
+    /// [`commit`](Self::commit), abort the transaction, as btrfs does
+    /// (`btrfs_abort_transaction`): the change may be half done (a rename
+    /// that removed the old name and failed to add the new one), and the
+    /// next commit would make it durable. Nothing more is written on this
+    /// mount; the disk keeps the last commit. Errors found before any
+    /// change (`NotFound`, `Exists`, `NoSpace` up front, ...), and those of
+    /// calls that leave the trees whole and still end in `commit` (a write
+    /// whose old block fails its checksum stores the inode, commits, then
+    /// answers the error), leave the transaction alone. Costs a few reads
+    /// and writes of a counter.
+    pub fn guard<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.settled = self.st.mods;
+        let r = f(self);
+        if let Err(e @ (Error::Io | Error::Corrupt(_))) = &r {
+            if self.st.mods != self.settled && !self.read_only && !self.aborted {
+                warn!(
+                    "eclipsefs: a call failed half way through a change ({:?}); no more commits on this mount",
+                    e
+                );
+                self.aborted = true;
+            }
+        }
+        r
+    }
+
+    /// Commit the open transaction. What it changes in the trees itself
+    /// (checksums, reference counts, roots) is whole at every step, and
+    /// does not count as a change for [`guard`](Self::guard).
     fn flush(&mut self) -> Result<()> {
+        let mods = self.st.mods;
+        let r = self.flush_trees();
+        self.st.mods = mods;
+        r
+    }
+
+    fn flush_trees(&mut self) -> Result<()> {
         if self.aborted {
             return Err(Error::Io);
         }
@@ -895,6 +950,22 @@ impl CowFs {
         // Superblock, bitmaps and their checksums, atomically through the
         // journal.
         self.place_bitmap_sums()?;
+        let r = self.commit_home(gen);
+        if r.is_err() {
+            // The blocks this commit freed are free in memory from here on
+            // (`release_deferred`), while the disk still holds the commit
+            // before, which uses them: new data must not land on them.
+            // Nothing more is written on this mount.
+            warn!("eclipsefs: committing the superblock and bitmaps failed; no more commits on this mount");
+            self.aborted = true;
+        }
+        r
+    }
+
+    /// The second half of [`flush_trees`](Self::flush_trees): free what the commit
+    /// freed, then write the superblock and the bitmaps through the
+    /// journal.
+    fn commit_home(&mut self, gen: u64) -> Result<()> {
         self.sp.alloc.release_deferred()?;
         self.sp.committed();
         self.sb.root = self.root_tree;
@@ -933,13 +1004,7 @@ impl CowFs {
                 .and_then(|_| write_home(&*raw, &blocks))
                 .and_then(|_| raw.sync())
         };
-        if r.is_err() {
-            for (b, data) in blocks {
-                if !self.dev.contains(b) {
-                    self.dev.insert(b, data);
-                }
-            }
-        } else {
+        if r.is_ok() {
             if let Some(v) = &self.vol {
                 // Chunks moved away from are no longer the committed state.
                 v.release();
@@ -1394,6 +1459,15 @@ impl CowFs {
                 if k.offset % BS != 0 {
                     return Err(Error::Corrupt("unaligned file extent"));
                 }
+                // Disk blocks past the end: a byte address of them may not
+                // even fit in 64 bits (`fiemap`, reads).
+                let on_disk = z.as_ref().map_or(blocks, |z| z.disk_blocks);
+                if disk
+                    .checked_add(on_disk)
+                    .is_none_or(|end| end > self.sp.alloc.end())
+                {
+                    return Err(Error::Corrupt("file extent past the end"));
+                }
                 let e = Ext {
                     lblk: k.offset / BS,
                     pblk: disk,
@@ -1433,7 +1507,25 @@ impl CowFs {
         pblk: u64,
         prealloc: bool,
     ) -> Result<()> {
-        let left = self.unmap_left(ino, inode, lblk, lblk + n)?;
+        self.map_known(ino, inode, lblk, n, pblk, prealloc, None)
+    }
+
+    /// [`map`](Self::map), given every extent that overlaps
+    /// `lblk..lblk+n` when the caller has just read them (`known`), so the
+    /// unmap does not look them up again: a 4 KiB rewrite took one more
+    /// walk of the tree for nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn map_known(
+        &mut self,
+        ino: u64,
+        inode: &mut InodeItem,
+        lblk: u64,
+        n: u64,
+        pblk: u64,
+        prealloc: bool,
+        known: Option<Vec<Ext>>,
+    ) -> Result<()> {
+        let left = self.unmap_known(ino, inode, lblk, lblk + n, known)?;
         // Blocks of another owner (a reflink) are more than the log
         // follows.
         if !self.sp.private_fresh(pblk, n) {
@@ -1503,13 +1595,34 @@ impl CowFs {
         from: u64,
         to: u64,
     ) -> Result<Option<Ext>> {
+        self.unmap_known(ino, inode, from, to, None)
+    }
+
+    /// [`unmap_left`](Self::unmap_left), given every extent that overlaps
+    /// `from..to` as [`extents`](Self::extents) answers it, when the caller
+    /// has it (`known`).
+    fn unmap_known(
+        &mut self,
+        ino: u64,
+        inode: &mut InodeItem,
+        from: u64,
+        to: u64,
+        mut known: Option<Vec<Ext>>,
+    ) -> Result<Option<Ext>> {
         self.log_range(ino, from, to);
         let was = core::mem::replace(&mut self.log.in_extents, true);
         let r = (|| {
             let mut cur = from;
             let mut left = None;
             while cur < to {
-                let batch = self.extents_upto(ino, cur, to, EXTENT_BATCH)?;
+                let batch = match known.take() {
+                    Some(all) => {
+                        // All of them: nothing is left past this batch.
+                        cur = to;
+                        all
+                    }
+                    None => self.extents_upto(ino, cur, to, EXTENT_BATCH)?,
+                };
                 let Some(last) = batch.last() else {
                     break;
                 };
@@ -1519,7 +1632,7 @@ impl CowFs {
                         ..*e
                     });
                 }
-                cur = last.lblk + last.blocks;
+                cur = cur.max(last.lblk + last.blocks);
                 self.unmap_batch(ino, inode, from, to, batch)?;
             }
             Ok(left)
@@ -1882,7 +1995,14 @@ impl CowFs {
                 self.sp.csums.insert(pblk + i as u64, c);
             }
             if in_place.is_none() {
-                self.set_mapping(ino, inode, lb, got, pblk)?;
+                // What is mapped there now: `exts` covers it, and nothing
+                // since has changed the file's extents.
+                let known = exts
+                    .iter()
+                    .filter(|e| e.lblk + e.blocks > lb && e.lblk < lb + got)
+                    .copied()
+                    .collect();
+                self.map_known(ino, inode, lb, got, pblk, false, Some(known))?;
             }
             written_to = t;
             lb += got;
@@ -2832,7 +2952,14 @@ impl CowFs {
         self.read_inode_data(ino, &i, offset, buf)
     }
 
-    fn write_l(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<usize> {
+    /// `at`: the modification time to give the file, else now.
+    fn write_l(
+        &mut self,
+        ino: u64,
+        offset: u64,
+        data: &[u8],
+        at: Option<(u64, u32)>,
+    ) -> Result<usize> {
         if data.is_empty() {
             return Ok(0);
         }
@@ -2851,7 +2978,7 @@ impl CowFs {
         self.charge(holes)?;
         let r = self.write_data(ino, &mut i, offset, data);
         if r.is_ok() {
-            let now = self.now();
+            let now = at.unwrap_or_else(|| self.now());
             i.mtime = now;
             i.ctime = now;
         }
@@ -4498,7 +4625,22 @@ impl CowFs {
 
     pub fn write(&mut self, h: u64, offset: u64, data: &[u8]) -> Result<usize> {
         let ino = self.at_rw(h)?;
-        self.write_l(ino, offset, data)
+        self.write_l(ino, offset, data, None)
+    }
+
+    /// [`write`](Self::write), with `at` as the file's new modification
+    /// and change time instead of now: for a write the caller took at `at`
+    /// and hands over later (the kernel's kept writes), whose file must not
+    /// look modified when it was handed over.
+    pub fn write_at_time(
+        &mut self,
+        h: u64,
+        offset: u64,
+        data: &[u8],
+        at: (u64, u32),
+    ) -> Result<usize> {
+        let ino = self.at_rw(h)?;
+        self.write_l(ino, offset, data, Some(at))
     }
 
     pub fn truncate(&mut self, h: u64, new_size: u64) -> Result<()> {
@@ -4537,7 +4679,7 @@ impl CowFs {
         }
         self.atomic = true;
         self.sp.data_dig = true;
-        let n = self.write_l(ino, offset, data);
+        let n = self.write_l(ino, offset, data, None);
         self.atomic = false;
         self.sp.data_dig = false;
         let n = n?;
@@ -4650,6 +4792,10 @@ impl CowFs {
                 }
                 Body::Leaf(items) => {
                     for (k, d) in &items {
+                        // An item `extent_of` passes over as damaged.
+                        if k.ty == EXTENT_DATA {
+                            FileExtent::decode(d)?;
+                        }
                         if let Some((s, l)) = extent_of(k, d) {
                             own(&mut owners, total, s, l)?;
                             if matches!(

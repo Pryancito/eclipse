@@ -152,7 +152,10 @@ const PASADOS: &[(&str, usize)] = &[
     ("linux-object/src/fs/procfs.rs", 6500),
     // Subido el 14-oct y otra vez el 16; lo que toca es partirlo, ver arriba.
     ("linux-object/src/process.rs", 6500),
-    ("zircon-object/src/vm/vmar.rs", 5500),
+    // 4500: BAJADO el 12-dic-2026: al juntar los PR del repaso v0.9.0 llego
+    // a 5541; sus `mod tests` y `mod user_limit_tests` salieron a `vmar/`
+    // (1290 lineas, ni una de produccion) y quedo en 4248.
+    ("zircon-object/src/vm/vmar.rs", 4500),
     // 4750 desde el 28-oct-2026: sus dos `mod tests` salieron a
     // `main_tests/` (730 líneas, ni una de producción) para que cupiera el
     // menú de hunter, y quedó en 4576.

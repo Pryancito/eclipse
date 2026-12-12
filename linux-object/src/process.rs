@@ -329,6 +329,162 @@ fn ext_data_word_overwritten(whose: &str, proc: &Process) -> ! {
     )
 }
 
+/// [`ProcessExt::linux`] when the downcast fails: the report, out of line.
+///
+/// Kept out of `linux()` because it is the first thing every Linux syscall
+/// asks, several times: inlined, this formatting made that function reserve
+/// a 700-byte frame and save every callee-saved register on each call, for a
+/// path that never runs. `#[cold]` keeps the fast path a downcast and a
+/// compare; what this prints and when is unchanged.
+#[cold]
+#[inline(never)]
+fn linux_downcast_failed(this: &Process) -> &LinuxProcess {
+    // Enumeration says this is UNREACHABLE by construction in a
+    // `linux` build: process.rs:109 (create_with_fixed_id_ext) and
+    // :212 (create_with_ext, the fork path) are the only creators
+    // and both pass a LinuxProcess by value; `ext` is written once
+    // in the constructor, never replaced, and Process has no Drop.
+    // `Process::create` (ext = ()) is `zircon`-feature only. So a
+    // failure here is NOT "a kernel process wandered in" -- it is
+    // the ext fat pointer having been CORRUPTED. Dump both of its
+    // words: a plausible-looking vtable pointer means a structured
+    // overwrite by another allocation, zeros or garbage mean a
+    // spray. That distinction is what makes the next occurrence
+    // actionable, so print it before dying.
+    let fat: [usize; 2] = unsafe {
+        core::mem::transmute::<&dyn core::any::Any, [usize; 2]>(&**this.ext() as &dyn core::any::Any)
+    };
+    // What the field held when the process was built, snapshotted
+    // before it was published to its job. Comparing against it says
+    // which word moved -- and a match would mean the field was
+    // never a LinuxProcess, disproving corruption entirely.
+    let (born_data, born_vtable) = this.ext_born();
+    // The vtable's own header identifies the concrete type without
+    // a symbol table from a matching build: `size` and `align`
+    // belong to the type, not to the link.
+    let vt = zircon_object::task::vtable_info(fat[1]);
+    // The canonical `LinuxProcess` vtable IN THIS BUILD, built from
+    // a null thin pointer (never dereferenced -- only the vtable
+    // word is read). If this equals the observed vtable then the
+    // ext IS a LinuxProcess and the DOWNCAST is what is wrong, not
+    // the field; the two TypeIds below then say why.
+    let want_vtable: usize = {
+        let p: *const LinuxProcess = core::ptr::null();
+        let d: *const dyn core::any::Any = p;
+        unsafe { core::mem::transmute::<*const dyn core::any::Any, [usize; 2]>(d)[1] }
+    };
+    let want_id = core::any::TypeId::of::<LinuxProcess>();
+    let got_id = core::any::Any::type_id(&**this.ext());
+    // Ask again. `ext` is immutable, so a downcast that fails once
+    // and succeeds now would mean the first read was torn -- i.e.
+    // the object is being written concurrently, which is a
+    // different bug from a wrong type.
+    let retry = this.ext().downcast_ref::<LinuxProcess>();
+    let retry_ok = retry.is_some();
+    if let Some(lp) = retry {
+        // The field is written once at construction and never
+        // again, so a downcast that fails and then immediately
+        // succeeds did not see a different TYPE -- it saw an
+        // inconsistent READ of a 16-byte field. Killing the kernel
+        // over a transient read of a value we can now see is
+        // correct is strictly worse than continuing with it. Log
+        // loudly: this is a mitigation, and every line it prints is
+        // still the bug.
+        error!(
+            "[ext-glitch] Process::linux(): pid={} name={:?} downcast failed then \
+                         SUCCEEDED on retry -- ext read inconsistently, not a wrong type. \
+                         fat data={:#x} vtable={:#x}, at birth data={:#x} vtable={:#x}, \
+                         canaries lo={:#x} hi={:#x}",
+            this.id(),
+            // try_name: this diagnostic can be reached from inside
+            // the object layer's own signal callback (file teardown
+            // re-enters process accessors), where `name()` would
+            // wait on the lock that callback holds -- a deadlock
+            // that prints nothing, which is strictly worse than a
+            // corruption report missing one name.
+            trace_name(this),
+            fat[0],
+            fat[1],
+            born_data,
+            born_vtable,
+            this.ext_canary_values().0,
+            this.ext_canary_values().1,
+        );
+        return lp;
+    }
+    panic!(
+        "Process::linux(): pid={} name={:?} status={:?} has no LinuxProcess ext \
+                     (ext fat pointer: data={:#x} vtable={:#x} -> {:x?} (drop, size, align), \
+                     LinuxProcess would be size={} align={} vtable={:#x} -> {}; \
+                     TypeId want={:?} got={:?} -> {}; downcast retry={}; actual type: {}; \
+                     canaries lo={:#x} hi={:#x} -> {}; \
+                     at birth: data={:#x} vtable={:#x} -> {}) -- \
+                     ext is immutable and always installed for Linux processes, so \
+                     this means the ext was CORRUPTED, not that a kernel-internal \
+                     process leaked in",
+        this.id(),
+        trace_name(this),
+        this.status(),
+        fat[0],
+        fat[1],
+        vt,
+        core::mem::size_of::<LinuxProcess>(),
+        core::mem::align_of::<LinuxProcess>(),
+        want_vtable,
+        if want_vtable == fat[1] {
+            "SAME vtable: the ext IS a LinuxProcess and the downcast is what fails"
+        } else {
+            "DIFFERENT vtable: the ext really is another type"
+        },
+        want_id,
+        got_id,
+        if want_id == got_id {
+            "EQUAL: downcast_ref should have succeeded"
+        } else {
+            "DIFFERENT: two type identities for one type"
+        },
+        retry_ok,
+        // Name the type that is actually there. Across boots the
+        // vtable word has been CONSTANT (0xffffff0000a655e8) while
+        // `data` varied and stayed page-aligned -- so this is one
+        // specific type being written over the field, not a spray.
+        // A `Mutex<LinuxThread>` here would mean a Thread's ext
+        // landed on a Process's, i.e. the two objects overlap.
+        if this
+            .ext()
+            .downcast_ref::<Mutex<crate::thread::LinuxThread>>()
+            .is_some()
+        {
+            "Mutex<LinuxThread> -- a THREAD's ext on a PROCESS"
+        } else if this.ext().downcast_ref::<()>().is_some() {
+            "() -- a zircon-created process"
+        } else {
+            "unrecognised"
+        },
+        this.ext_canary_values().0,
+        this.ext_canary_values().1,
+        // Intact guards => the writer hit `ext` EXACTLY, so hunt
+        // something computing that field's address. Broken guards
+        // => a wider overrun, and the side names its direction.
+        match this.ext_canaries() {
+            (true, true) => "both INTACT: a precise write to ext alone",
+            (false, true) => "LOW broken: overrun growing upward from below",
+            (true, false) => "HIGH broken: overrun growing downward from above",
+            (false, false) => "BOTH broken: wide overrun across the field",
+        },
+        born_data,
+        born_vtable,
+        match (born_data == fat[0], born_vtable == fat[1]) {
+            (true, true) =>
+                "UNCHANGED: the ext was never a LinuxProcess -- not corruption, \
+                             a construction path installs the wrong type",
+            (true, false) => "VTABLE ONLY: one 8-byte store over the vtable word, data untouched",
+            (false, true) => "DATA ONLY: one 8-byte store over the data word, vtable untouched",
+            (false, false) => "BOTH words replaced: a whole fat pointer was assigned over ext",
+        },
+    )
+}
+
 impl ProcessExt for Process {
     fn create_linux(
         job: &Arc<Job>,
@@ -422,166 +578,17 @@ impl ProcessExt for Process {
         Ok(proc)
     }
 
+    #[inline]
     fn linux(&self) -> &LinuxProcess {
         // A failed downcast here is "impossible" (every process the Linux layer
         // creates carries the LinuxProcess ext, and ext is immutable) — so if
         // it ever fires it means either a kernel-internal Zircon process leaked
         // into a Linux-only path, or the ext Box was corrupted. Name the
         // process so the report is actionable instead of a bare unwrap panic.
-        let lp = self
-            .ext()
-            .downcast_ref::<LinuxProcess>()
-            .unwrap_or_else(|| {
-                // Enumeration says this is UNREACHABLE by construction in a
-                // `linux` build: process.rs:109 (create_with_fixed_id_ext) and
-                // :212 (create_with_ext, the fork path) are the only creators
-                // and both pass a LinuxProcess by value; `ext` is written once
-                // in the constructor, never replaced, and Process has no Drop.
-                // `Process::create` (ext = ()) is `zircon`-feature only. So a
-                // failure here is NOT "a kernel process wandered in" -- it is
-                // the ext fat pointer having been CORRUPTED. Dump both of its
-                // words: a plausible-looking vtable pointer means a structured
-                // overwrite by another allocation, zeros or garbage mean a
-                // spray. That distinction is what makes the next occurrence
-                // actionable, so print it before dying.
-                let fat: [usize; 2] = unsafe {
-                    core::mem::transmute::<&dyn core::any::Any, [usize; 2]>(
-                        &**self.ext() as &dyn core::any::Any
-                    )
-                };
-                // What the field held when the process was built, snapshotted
-                // before it was published to its job. Comparing against it says
-                // which word moved -- and a match would mean the field was
-                // never a LinuxProcess, disproving corruption entirely.
-                let (born_data, born_vtable) = self.ext_born();
-                // The vtable's own header identifies the concrete type without
-                // a symbol table from a matching build: `size` and `align`
-                // belong to the type, not to the link.
-                let vt = zircon_object::task::vtable_info(fat[1]);
-                // The canonical `LinuxProcess` vtable IN THIS BUILD, built from
-                // a null thin pointer (never dereferenced -- only the vtable
-                // word is read). If this equals the observed vtable then the
-                // ext IS a LinuxProcess and the DOWNCAST is what is wrong, not
-                // the field; the two TypeIds below then say why.
-                let want_vtable: usize = {
-                    let p: *const LinuxProcess = core::ptr::null();
-                    let d: *const dyn core::any::Any = p;
-                    unsafe { core::mem::transmute::<*const dyn core::any::Any, [usize; 2]>(d)[1] }
-                };
-                let want_id = core::any::TypeId::of::<LinuxProcess>();
-                let got_id = core::any::Any::type_id(&**self.ext());
-                // Ask again. `ext` is immutable, so a downcast that fails once
-                // and succeeds now would mean the first read was torn -- i.e.
-                // the object is being written concurrently, which is a
-                // different bug from a wrong type.
-                let retry = self.ext().downcast_ref::<LinuxProcess>();
-                let retry_ok = retry.is_some();
-                if let Some(lp) = retry {
-                    // The field is written once at construction and never
-                    // again, so a downcast that fails and then immediately
-                    // succeeds did not see a different TYPE -- it saw an
-                    // inconsistent READ of a 16-byte field. Killing the kernel
-                    // over a transient read of a value we can now see is
-                    // correct is strictly worse than continuing with it. Log
-                    // loudly: this is a mitigation, and every line it prints is
-                    // still the bug.
-                    error!(
-                        "[ext-glitch] Process::linux(): pid={} name={:?} downcast failed then \
-                         SUCCEEDED on retry -- ext read inconsistently, not a wrong type. \
-                         fat data={:#x} vtable={:#x}, at birth data={:#x} vtable={:#x}, \
-                         canaries lo={:#x} hi={:#x}",
-                        self.id(),
-                        // try_name: this diagnostic can be reached from inside
-                        // the object layer's own signal callback (file teardown
-                        // re-enters process accessors), where `name()` would
-                        // wait on the lock that callback holds -- a deadlock
-                        // that prints nothing, which is strictly worse than a
-                        // corruption report missing one name.
-                        trace_name(self),
-                        fat[0],
-                        fat[1],
-                        born_data,
-                        born_vtable,
-                        self.ext_canary_values().0,
-                        self.ext_canary_values().1,
-                    );
-                    return lp;
-                }
-                panic!(
-                    "Process::linux(): pid={} name={:?} status={:?} has no LinuxProcess ext \
-                     (ext fat pointer: data={:#x} vtable={:#x} -> {:x?} (drop, size, align), \
-                     LinuxProcess would be size={} align={} vtable={:#x} -> {}; \
-                     TypeId want={:?} got={:?} -> {}; downcast retry={}; actual type: {}; \
-                     canaries lo={:#x} hi={:#x} -> {}; \
-                     at birth: data={:#x} vtable={:#x} -> {}) -- \
-                     ext is immutable and always installed for Linux processes, so \
-                     this means the ext was CORRUPTED, not that a kernel-internal \
-                     process leaked in",
-                    self.id(),
-                    trace_name(self),
-                    self.status(),
-                    fat[0],
-                    fat[1],
-                    vt,
-                    core::mem::size_of::<LinuxProcess>(),
-                    core::mem::align_of::<LinuxProcess>(),
-                    want_vtable,
-                    if want_vtable == fat[1] {
-                        "SAME vtable: the ext IS a LinuxProcess and the downcast is what fails"
-                    } else {
-                        "DIFFERENT vtable: the ext really is another type"
-                    },
-                    want_id,
-                    got_id,
-                    if want_id == got_id {
-                        "EQUAL: downcast_ref should have succeeded"
-                    } else {
-                        "DIFFERENT: two type identities for one type"
-                    },
-                    retry_ok,
-                    // Name the type that is actually there. Across boots the
-                    // vtable word has been CONSTANT (0xffffff0000a655e8) while
-                    // `data` varied and stayed page-aligned -- so this is one
-                    // specific type being written over the field, not a spray.
-                    // A `Mutex<LinuxThread>` here would mean a Thread's ext
-                    // landed on a Process's, i.e. the two objects overlap.
-                    if self
-                        .ext()
-                        .downcast_ref::<Mutex<crate::thread::LinuxThread>>()
-                        .is_some()
-                    {
-                        "Mutex<LinuxThread> -- a THREAD's ext on a PROCESS"
-                    } else if self.ext().downcast_ref::<()>().is_some() {
-                        "() -- a zircon-created process"
-                    } else {
-                        "unrecognised"
-                    },
-                    self.ext_canary_values().0,
-                    self.ext_canary_values().1,
-                    // Intact guards => the writer hit `ext` EXACTLY, so hunt
-                    // something computing that field's address. Broken guards
-                    // => a wider overrun, and the side names its direction.
-                    match self.ext_canaries() {
-                        (true, true) => "both INTACT: a precise write to ext alone",
-                        (false, true) => "LOW broken: overrun growing upward from below",
-                        (true, false) => "HIGH broken: overrun growing downward from above",
-                        (false, false) => "BOTH broken: wide overrun across the field",
-                    },
-                    born_data,
-                    born_vtable,
-                    match (born_data == fat[0], born_vtable == fat[1]) {
-                        (true, true) =>
-                            "UNCHANGED: the ext was never a LinuxProcess -- not corruption, \
-                             a construction path installs the wrong type",
-                        (true, false) =>
-                            "VTABLE ONLY: one 8-byte store over the vtable word, data untouched",
-                        (false, true) =>
-                            "DATA ONLY: one 8-byte store over the data word, vtable untouched",
-                        (false, false) =>
-                            "BOTH words replaced: a whole fat pointer was assigned over ext",
-                    },
-                )
-            });
+        let lp = match self.ext().downcast_ref::<LinuxProcess>() {
+            Some(lp) => lp,
+            None => linux_downcast_failed(self),
+        };
         // The downcast vouches for the VTABLE word only -- see
         // `ext_data_word_overwritten`. Ask about the data word too, before the
         // reference escapes and something dereferences it.
@@ -591,6 +598,7 @@ impl ProcessExt for Process {
         lp
     }
 
+    #[inline]
     fn try_linux(&self) -> Option<&LinuxProcess> {
         let lp = self.ext().downcast_ref::<LinuxProcess>()?;
         // A `try_` that answers "not a Linux process" would be wrong here: the
@@ -628,9 +636,8 @@ impl NewChild for Process {
         // (see the `aspace_lock` field doc).
         //
         // Held in an `Option` so the copy arm below can put it down early when
-        // there is provably nobody to race (see there): this is an IRQ-off
-        // spinlock, and holding it across the copy costs the forking CPU every
-        // interrupt for as long as the copy runs.
+        // there is provably nobody to race (see there): every other thread of
+        // the parent that wants it waits for the whole copy.
         let mut aspace = Some(linux_parent.aspace_lock().lock());
         let linux_parent_inner = linux_parent.inner.lock();
         // Child joins the parent's process group: copy the parent's *effective*
@@ -720,11 +727,10 @@ impl NewChild for Process {
                 // process, are both things only a thread of this process can
                 // ask for, and that thread is the one running this fork. So
                 // across the copy the lock guards nothing — while its cost is
-                // real, because it is an IRQ-off spinlock (`kernel-sync`
-                // `Mutex::lock` → `push_off`) and `fork_from` calls its own
-                // copy "tens of ms". A multithreaded parent still needs it
-                // and still pays; that case wants a lock that SLEEPS, as
-                // Linux's `mmap_lock` does, and is not this commit.
+                // real: `fork_from` calls its own copy "tens of ms", and a
+                // waiter spins a little and then gives its CPU away between
+                // tries (`fs::yielding`; no longer an IRQ-off spinlock). A
+                // multithreaded parent still needs it and still pays.
                 if alone {
                     drop(aspace.take());
                 }
@@ -1399,10 +1405,12 @@ pub struct LinuxProcess {
 struct LinuxProcessInner {
     /// Execute path
     execute_path: String,
-    /// argv as `execve` was handed it (`/proc/<pid>/cmdline` without an `arg_area`)
-    cmdline: Vec<String>,
+    /// argv as `execve` was handed it (`/proc/<pid>/cmdline` without an
+    /// `arg_area`). Shared, like `auxv`: a fork copies it under this
+    /// IRQ-off lock, and that copy is a refcount bump, not argv's strings.
+    cmdline: Arc<[String]>,
     /// Environment as of the last `execve` (`environ`, likewise)
-    environ: Vec<String>,
+    environ: Arc<[String]>,
     /// Where the image keeps both of those in its memory.
     arg_area: Option<crate::loader::ArgArea>,
     /// Where its code, data, break and stack start (`/proc/<pid>/stat`).
@@ -2970,6 +2978,14 @@ impl LinuxProcess {
         Ok(inner.files.clone())
     }
 
+    /// The open descriptor numbers, in order: what a listing of
+    /// `/proc/<pid>/fd` walks, without cloning every open file's `Arc`.
+    pub fn fd_numbers(&self) -> Vec<FileDesc> {
+        let mut fds: Vec<FileDesc> = self.inner.lock().files.keys().copied().collect();
+        fds.sort_unstable();
+        fds
+    }
+
     /// How many descriptors are open.
     pub fn file_count(&self) -> usize {
         self.inner.lock().files.len()
@@ -3000,9 +3016,7 @@ impl LinuxProcess {
                 inner.note_fd_freed(fd, &f);
                 removed = Some(f);
             }
-            let forget = removed
-                .as_ref()
-                .map(|f| inner.epoll_forget_plan(vec![(fd, f.clone())]));
+            let forget = removed.as_ref().map(|f| inner.epoll_forget_one(fd, f));
             (removed, forget)
         };
         // Dropped first: the plan's run may collect unix sockets (`gc`).
@@ -3033,6 +3047,17 @@ impl LinuxProcess {
 
     /// Close all file descriptors between `first` and `last`.
     pub fn close_range(&self, first: FileDesc, last: FileDesc) {
+        self.close_range_with(first, last, |_| {})
+    }
+
+    /// [`Self::close_range`], showing `closing` each file it removed, after
+    /// the table lock is released (`close_range(2)` drops record locks).
+    pub fn close_range_with(
+        &self,
+        first: FileDesc,
+        last: FileDesc,
+        mut closing: impl FnMut(&Arc<dyn FileLike>),
+    ) {
         // Collect the removed files and drop them only after `inner` is
         // released — see `close_file` for the re-entrancy deadlock this avoids.
         let (removed, forget): (Vec<(FileDesc, Arc<dyn FileLike>)>, _) = {
@@ -3053,6 +3078,7 @@ impl LinuxProcess {
             (removed, forget)
         };
         for (fd, f) in removed {
+            closing(&f);
             // DRM diagnostics: see fs::drm_fd_desc.
             if let Some(desc) = crate::fs::drm_fd_desc(&f) {
                 debug!("[drm] fd {:?} ({}) closed by close_range", fd, desc);
@@ -4041,22 +4067,24 @@ impl LinuxProcess {
     }
 
     /// Set argv for `/proc/<pid>/cmdline`.
-    pub fn set_cmdline(&self, args: Vec<String>) {
+    pub fn set_cmdline(&self, args: impl Into<Arc<[String]>>) {
+        let args = args.into();
         self.inner.lock().cmdline = args;
     }
 
     /// Get argv.
-    pub fn cmdline(&self) -> Vec<String> {
+    pub fn cmdline(&self) -> Arc<[String]> {
         self.inner.lock().cmdline.clone()
     }
 
     /// Set the environment for `/proc/<pid>/environ` (captured at `execve`).
-    pub fn set_environ(&self, envs: Vec<String>) {
+    pub fn set_environ(&self, envs: impl Into<Arc<[String]>>) {
+        let envs = envs.into();
         self.inner.lock().environ = envs;
     }
 
     /// Get the environment as captured at the last `execve`.
-    pub fn environ(&self) -> Vec<String> {
+    pub fn environ(&self) -> Arc<[String]> {
         self.inner.lock().environ.clone()
     }
 
@@ -4182,6 +4210,12 @@ impl LinuxProcess {
 
     /// Close file that FD_CLOEXEC is set
     pub fn remove_cloexec_files(&self) {
+        self.remove_cloexec_files_with(|_| {})
+    }
+
+    /// [`Self::remove_cloexec_files`], showing `closing` each file it
+    /// removed, after the table lock is released.
+    pub fn remove_cloexec_files_with(&self, mut closing: impl FnMut(&Arc<dyn FileLike>)) {
         // Remove under the lock, DROP outside it — see `close_file` for the
         // re-entrancy deadlock this avoids.
         type RemovedFds = Vec<(FileDesc, Arc<dyn FileLike>)>;
@@ -4208,6 +4242,7 @@ impl LinuxProcess {
             (removed, forget, inner.execute_path.clone())
         };
         for (fd, f) in removed {
+            closing(&f);
             // DRM diagnostics: removal of a DRM/dmabuf fd — see
             // fs::drm_fd_desc. debug level: this is NORMAL CLOEXEC behavior
             // (it fires on every execve of a process holding DRM fds); it

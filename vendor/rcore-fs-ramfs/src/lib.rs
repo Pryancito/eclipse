@@ -1088,6 +1088,53 @@ impl INode for LockedINode {
         }
     }
 
+    /// The whole listing in one pass over `children`: `get_entry(i)` is
+    /// `keys().nth(i - 2)`, and reading a directory one entry at a time that
+    /// way cost the square of its size (`/tmp` with thousands of files).
+    fn entries(&self) -> Option<Result<Arc<dyn ListedEntries>>> {
+        let (this, parent, children) = {
+            let file = self.0.read();
+            if file.extra.type_ != FileType::Dir {
+                return Some(Err(FsError::NotDir));
+            }
+            let children: Vec<(String, Arc<LockedINode>)> = file
+                .children
+                .iter()
+                .map(|(name, child)| (name.clone(), child.clone()))
+                .collect();
+            (file.extra.inode, file.parent.upgrade(), children)
+        };
+        // Each child's lock is taken with the directory's let go, as `find`
+        // and then `metadata` would take them.
+        let listed = |name: String, inode: &LockedINode| {
+            let child = inode.0.read();
+            ListedEntry {
+                inode: child.extra.inode,
+                type_: child.extra.type_,
+                name,
+            }
+        };
+        let mut entries = Vec::with_capacity(children.len() + 2);
+        entries.push(ListedEntry {
+            inode: this,
+            type_: FileType::Dir,
+            name: String::from("."),
+        });
+        entries.push(match parent {
+            Some(parent) => listed(String::from(".."), &parent),
+            // What an open directory says of a `..` it cannot find.
+            None => ListedEntry {
+                inode: 0,
+                type_: FileType::Dir,
+                name: String::from(".."),
+            },
+        });
+        for (name, child) in children {
+            entries.push(listed(name, &child));
+        }
+        Some(Ok(Arc::new(entries)))
+    }
+
     fn io_control(&self, _cmd: u32, _data: usize) -> Result<usize> {
         Err(FsError::NotSupported)
     }

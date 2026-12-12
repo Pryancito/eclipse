@@ -2332,10 +2332,17 @@ fn distinct_vmos(
 /// Like [`walk_mapped`], but also writebacks each distinct MAP_SHARED
 /// file-backed VMO touched by the range (Firefox / SQLite `msync(MS_SYNC)`).
 fn walk_mapped_msync(vmar: &Arc<VmAddressRegion>, start: usize, end: usize) -> SysResult {
+    // Every mapping is written back; the first that failed is the answer
+    // (`EIO`, `ENOSPC`), as on Linux.
+    let mut result = Ok(0);
     for vmo in distinct_vmos(vmar, start, end)? {
-        linux_object::fs::sync_shared_file_vmo(&vmo);
+        if let Err(e) = linux_object::fs::sync_shared_file_vmo(&vmo) {
+            if result.is_ok() {
+                result = Err(e);
+            }
+        }
     }
-    Ok(0)
+    result
 }
 
 /// How many pages' worth of `mincore(2)` answers this kernel holds at once:

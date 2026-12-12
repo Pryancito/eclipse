@@ -61,7 +61,13 @@ struct Bound {
 pub(super) struct Registry {
     names: HashMap<String, Bound>,
     per_uid: HashMap<u32, usize>,
+    /// The size at which the next `insert` sweeps dead names out: twice
+    /// what was left after the last sweep, so the sweeps cost O(1) a bind.
+    purge_at: usize,
 }
+
+/// The smallest table [`Registry::insert`] sweeps.
+const PURGE_FLOOR: usize = 64;
 
 lazy_static! {
     /// Taken before any socket's own lock, never after one.
@@ -77,13 +83,27 @@ impl Registry {
         sock: &Arc<UnixSocketState>,
         owner: BindOwner,
     ) -> LxResult<()> {
-        self.purge_dead();
-        if self.names.contains_key(&path) {
-            return Err(LxError::EADDRINUSE);
+        // A dead name never answers (`get` upgrades), so nothing has to be
+        // swept before a lookup; a bind sweeps only what is in its way, and
+        // the whole table only when it has doubled or a cap is in the way.
+        // Every lookup used to walk the whole table, several per `connect`.
+        if let Some(bound) = self.names.get(&path) {
+            if bound.sock.strong_count() > 0 {
+                return Err(LxError::EADDRINUSE);
+            }
+            self.remove(&path);
         }
-        let held = self.per_uid.get(&owner.uid).copied().unwrap_or(0);
-        if held >= owner.cap() {
-            return Err(LxError::ENOMEM);
+        let held = |me: &Self| me.per_uid.get(&owner.uid).copied().unwrap_or(0);
+        if held(self) >= owner.cap() {
+            // Some of them may be dead and not unbound yet.
+            self.purge_dead();
+            if held(self) >= owner.cap() {
+                return Err(LxError::ENOMEM);
+            }
+        }
+        if self.names.len() >= self.purge_at {
+            self.purge_dead();
+            self.purge_at = (self.names.len() * 2).max(PURGE_FLOOR);
         }
         self.names.insert(
             path,
@@ -114,7 +134,7 @@ impl Registry {
 
     /// Forget the names whose sockets are gone. Their `Drop` unbinds them,
     /// so this only finds the ones in the middle of it.
-    pub(super) fn purge_dead(&mut self) {
+    fn purge_dead(&mut self) {
         let mut freed: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
         self.names.retain(|_, b| {
             let live = b.sock.strong_count() > 0;
@@ -129,7 +149,7 @@ impl Registry {
     }
 
     /// The socket bound at `path`, if it is alive. A dead entry stays for
-    /// `purge_dead`.
+    /// `purge_dead`, and never answers.
     pub(super) fn get(&self, path: &str) -> Option<Arc<UnixSocketState>> {
         self.names.get(path).and_then(|b| b.sock.upgrade())
     }
@@ -148,6 +168,12 @@ impl Registry {
                 .upgrade()
                 .map(|sock| (path, b.sock.strong_count(), sock))
         })
+    }
+
+    /// How many names the table holds, dead ones included.
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.names.len()
     }
 
     /// How many names `uid` holds.

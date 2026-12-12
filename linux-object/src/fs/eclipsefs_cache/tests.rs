@@ -464,6 +464,35 @@ fn a_busy_cache_is_passed_over_by_the_shrinker() {
     assert_eq!(wb.kept_bytes(), 4096);
 }
 
+/// Under the low watermark the cache stops taking frames: a block to keep
+/// reuses the oldest one read only once, and with none of those it is not
+/// kept at all, rather than pushing out a block read twice. It used to grow
+/// down to the kernel's own reserve, half the machine at most, while the
+/// processes were left to the OOM killer.
+#[test]
+fn with_memory_low_the_cache_recycles_and_does_not_grow() {
+    let (_disk, wb) = pair(1 << 20);
+    let mut back = vec![0u8; 2 * 4096];
+    wb.read_at(0, &mut back).unwrap(); // blocks 0, 1: probation
+    let mut st = wb.state.lock();
+    let before = st.kept.len();
+    assert!(st.room_with(true).is_some(), "the oldest block is reused");
+    assert_eq!(st.kept.len(), before - 1, "it was taken out, not copied");
+    assert!(!st.kept.contains_key(&0), "the oldest went first");
+    // Block 1 read again is protected: nothing left that was read once.
+    let mut one = [0u8; 16];
+    st.hit(1, 0, &mut one);
+    assert!(
+        st.room_with(true).is_none(),
+        "a block read twice was recycled"
+    );
+    assert_eq!(st.kept.len(), 1);
+    // With memory to spare it grows again.
+    let fresh = st.room_with(false);
+    assert!(fresh.is_some());
+    assert_eq!(st.kept.len(), 1, "a new block is not taken from the kept");
+}
+
 /// Blocks `first..first + n` written with `byte`, one block a call.
 fn fill(wb: &BufferCache, first: u64, n: u64, byte: u8) {
     for b in first..first + n {
@@ -659,7 +688,10 @@ fn a_bad_block_read_into_the_cache_fails_its_check_every_time() {
     let ino = fs.lookup(fs.root_ino(), "f").unwrap();
     let mut back = vec![0u8; 8192];
     for _ in 0..3 {
-        assert!(fs.read(ino, 0, &mut back).is_err());
+        assert_eq!(
+            fs.read(ino, 0, &mut back).err(),
+            Some(eclipsefs::Error::Corrupt("data checksum"))
+        );
         assert!(matches!(
             fs.read_shared(ino, 0, &mut back),
             Ok(None) | Err(_)

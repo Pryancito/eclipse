@@ -259,7 +259,10 @@ fn names_on_a_full_disk() {
         }
     }
     assert!(failed);
-    assert!(fs.symlink(ROOT_INO, "s", &[b'x'; 3000]).is_err());
+    assert_eq!(
+        fs.symlink(ROOT_INO, "s", &[b'x'; 3000]).err(),
+        Some(Error::NoSpace)
+    );
     fs.check().unwrap();
 }
 
@@ -500,5 +503,5 @@ fn fsck_of_inodes_and_names() {
     let (mut fs, _, f) = sample();
     fs.inodes.remove(&f);
     fs.write_record(f, &[0xff; INODE_SIZE]).unwrap();
-    assert!(fs.check().is_err());
+    assert_eq!(fs.check().err(), Some(Error::Corrupt("inode checksum")));
 }

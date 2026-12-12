@@ -392,6 +392,10 @@ pub struct Store {
     /// items, which made a shared lookup several times slower than the
     /// exclusive one that reads `cache` in place.
     shared: Spin<BTreeMap<u64, Arc<Node>>>,
+    /// Bumped by every change to a tree (past the checks that refuse one
+    /// up front): a call that fails with it moved may have left a change
+    /// half done, which must not be committed.
+    pub mods: u64,
 }
 
 impl Store {
@@ -414,6 +418,7 @@ impl Store {
             mirrors: None,
             repair: false,
             shared: Spin::new(BTreeMap::new()),
+            mods: 0,
         }
     }
 
@@ -580,6 +585,7 @@ impl Store {
 
     /// Create a tree with one empty leaf.
     pub fn create(&mut self, sp: &mut dyn Space, owner: u64, goal: u64) -> Result<Root> {
+        self.mods += 1;
         let b = sp.alloc_node(goal)?;
         self.cache.insert(b, Node::empty_leaf(owner, self.gen));
         self.dirty.insert(b);
@@ -712,6 +718,7 @@ impl Store {
     /// Drop one reference to a whole tree (deleting a snapshot), freeing
     /// whatever no other tree shares.
     pub fn release(&mut self, sp: &mut dyn Space, root: Root) -> Result<()> {
+        self.mods += 1;
         self.release_node(sp, root.bytenr, root.level)
     }
 
@@ -754,6 +761,7 @@ impl Store {
         if !self.mark_moving(root.bytenr, root.level, None, moving, &mut need)? {
             return Ok(false);
         }
+        self.mods += 1;
         let new = self.cow(sp, root.bytenr, root.level)?;
         root.bytenr = new;
         root.gen = self.gen;
@@ -815,6 +823,7 @@ impl Store {
 
     /// One more owner of a whole tree (taking a snapshot of it).
     pub fn share(&mut self, sp: &mut dyn Space, root: Root) -> Result<()> {
+        self.mods += 1;
         sp.incref(root.bytenr, 1)
     }
 
@@ -1304,6 +1313,7 @@ impl Store {
         if !sp.node_room(need) {
             return Err(Error::NoSpace);
         }
+        self.mods += 1;
         let new_root = self.cow(sp, root.bytenr, root.level)?;
         // The copied path is a valid tree even if the change below fails.
         let r = self.modify_rec(sp, new_root, root.level, key, op);
@@ -1885,12 +1895,25 @@ mod tests {
         };
         let b = n.encode(77, &[3; 16]);
         assert_eq!(Node::decode(&b, 77, &[3; 16]).unwrap(), n);
-        assert!(Node::decode(&b, 78, &[3; 16]).is_err());
-        assert!(Node::decode(&b, 77, &[4; 16]).is_err());
+        assert_eq!(
+            Node::decode(&b, 78, &[3; 16]).err(),
+            Some(Error::Corrupt("tree node location"))
+        );
+        assert_eq!(
+            Node::decode(&b, 77, &[4; 16]).err(),
+            Some(Error::Corrupt("tree node location"))
+        );
         for at in [0, 5, 20, 40, 70, 4095] {
             let mut c = b.clone();
             c[at] ^= 1;
-            assert!(Node::decode(&c, 77, &[3; 16]).is_err(), "byte {}", at);
+            assert!(
+                matches!(
+                    Node::decode(&c, 77, &[3; 16]).err(),
+                    Some(Error::Corrupt(_))
+                ),
+                "byte {}",
+                at
+            );
         }
         let i = Node {
             owner: 5,
@@ -1929,7 +1952,10 @@ mod tests {
         i.level = 1;
         i.body = Body::Internal(vec![]);
         let b = i.encode(5, &[0; 16]);
-        assert!(Node::decode(&b, 5, &[0; 16]).is_err());
+        assert_eq!(
+            Node::decode(&b, 5, &[0; 16]).err(),
+            Some(Error::Corrupt("tree node pointer count"))
+        );
     }
 
     #[test]

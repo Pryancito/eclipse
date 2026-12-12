@@ -1135,24 +1135,26 @@ fn serve_card(host: &Arc<Host>, own: &Own, card: &mut net::Card) -> String {
 
 /// [`serve_card`] for an e1000e: the same turns, asleep on the card's
 /// interrupt between bursts. Before it sleeps the card is told what to wake
-/// it for ([`e1000e::Taker::sleep_with`]): a frame in, and the end of a
-/// send while frames are still on the card. What the card raised is read
-/// (and so cleared) when it wakes, before anything is taken: whatever the
-/// card does after that raises the interrupt again.
+/// it for ([`e1000e::Taker::arm`]): a frame in, and the end of a send
+/// while frames are still on the card, which it then looks at once a
+/// second at least. What the card raised is read (and so cleared) when it
+/// wakes, before anything is taken: whatever the card does after that
+/// raises the interrupt again.
+///
+/// A card that keeps frames for good with its link up has hung
+/// ([`e1000e::Taker::tx_hung`]), and nothing would bring their slots back:
+/// the stack stops, and whoever started it starts it again, with the card
+/// reset.
 fn serve_e1000e(host: &Arc<Host>, own: &Own, card: &mut e1000e::Taker) -> String {
     let regs = card.regs();
     let mut got = [Msg::default(); net::SLOTS];
     let mut msgs = [Msg::default(); TURN];
     let mut data = Vec::with_capacity(MESSAGE_MAX);
-    let mut asked = e1000e::IMS_WAKE;
     loop {
         if let Some(interrupt) = own.interrupt {
-            let want = card.sleep_with();
-            if want != asked {
-                regs.ask(want);
-                asked = want;
-            }
-            match e1000e::wait(interrupt, regs) {
+            let sending = card.arm();
+            let timeout = sending.then_some(e1000e::TX_LOOK_NS);
+            match e1000e::wait(interrupt, regs, timeout) {
                 Ok(causes) => card.saw(causes),
                 Err(e) => return format!("interrupt_wait: {e}"),
             }
@@ -1167,6 +1169,12 @@ fn serve_e1000e(host: &Arc<Host>, own: &Own, card: &mut e1000e::Taker) -> String
             carried(host, &got[..n], &mut data);
             own.give(host, &mut msgs, true);
         }
+        if card.tx_hung(udrivers::now_ns()) {
+            return format!(
+                "the card has sent nothing for {} s with frames to send and its link up: a transmit hang",
+                e1000e::TX_HANG_NS / 1_000_000_000
+            );
+        }
         if own.interrupt.is_none() && !any {
             std::thread::sleep(LOOK);
         }
@@ -1175,20 +1183,15 @@ fn serve_e1000e(host: &Arc<Host>, own: &Own, card: &mut e1000e::Taker) -> String
 
 /// [`serve_e1000e`] for a PCnet: the same turns, asleep on the card's
 /// interrupt between bursts, told before it sleeps what to wake for
-/// ([`pcnet::Taker::sleep_with`]).
+/// ([`pcnet::Taker::arm`]).
 fn serve_pcnet(host: &Arc<Host>, own: &Own, card: &mut pcnet::Taker) -> String {
     let regs = card.regs().clone();
     let mut got = [Msg::default(); net::SLOTS];
     let mut msgs = [Msg::default(); TURN];
     let mut data = Vec::with_capacity(MESSAGE_MAX);
-    let mut asked = pcnet::MASK_WAKE;
     loop {
         if let Some(interrupt) = own.interrupt {
-            let want = card.sleep_with();
-            if want != asked {
-                regs.ask(want);
-                asked = want;
-            }
+            card.arm();
             match pcnet::wait(interrupt, &regs) {
                 Ok(causes) => card.saw(causes),
                 Err(e) => return format!("interrupt_wait: {e}"),

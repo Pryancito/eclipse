@@ -25,7 +25,7 @@
 //! what it found when it wakes, which lets the line go.
 
 use core::ptr;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::claim::{self, Dma};
@@ -259,6 +259,23 @@ impl Regs {
         self.set_csr(CSR3, (csr3 & !CSR3_MASKS) | (masks & CSR3_MASKS));
     }
 
+    /// Unmask the end of a send (`on`) or mask it, the rest of `CSR3` as
+    /// it is: one access under the lock, since the giver and the card's
+    /// thread both change it.
+    fn tint(&self, on: bool) {
+        let _g = self.guard();
+        self.out16(RAP, CSR3);
+        let csr3 = self.in16(RDP);
+        self.out16(
+            RDP,
+            if on {
+                csr3 & !CSR3_TINTM
+            } else {
+                csr3 | CSR3_TINTM
+            },
+        );
+    }
+
     /// What the card raised, answered (and so the line let go), with
     /// interrupts left on.
     pub fn causes(&self) -> u16 {
@@ -348,6 +365,12 @@ fn ask(m: &Msg) -> Option<Result<u16, (u16, u16)>> {
     }
 }
 
+/// Frames on the card past which the giver unmasks the end of a send
+/// itself, whatever the card's thread asked before it slept: half the
+/// transmit slots (see `e1000e::TX_ARM`). Below it a frame's slot comes
+/// back with the next frame in.
+pub const TX_ARM: usize = TX_BUFS / 2;
+
 /// The side that gives the card what the stack has for it: receive slots
 /// back and frames to send.
 pub struct Giver {
@@ -358,6 +381,10 @@ pub struct Giver {
     /// How far each ring was handed over, for the taker.
     rx_given: Arc<AtomicUsize>,
     tx_given: Arc<AtomicUsize>,
+    /// The taker's next transmit descriptor as of its last look, and
+    /// whether the end of a send is unmasked ([`Taker::arm`]).
+    tx_taken: Arc<AtomicUsize>,
+    tint: Arc<AtomicBool>,
 }
 
 // SAFETY: its ends of the rings are its own, whichever thread has it.
@@ -412,8 +439,14 @@ impl Giver {
             self.rx_given.store(self.rx_tail, Ordering::Release);
         }
         if self.tx_tail != tx_tail {
-            self.tx_given.store(self.tx_tail, Ordering::Release);
+            // Before `tint` is looked at: see `Taker::arm`.
+            self.tx_given.store(self.tx_tail, Ordering::SeqCst);
             self.regs.demand();
+            let taken = self.tx_taken.load(Ordering::SeqCst);
+            let on_card = (self.tx_tail + TX_RING - taken) % TX_RING;
+            if on_card >= TX_ARM && !self.tint.swap(true, Ordering::SeqCst) {
+                self.regs.tint(true);
+            }
         }
         bad.map_or(Ok(()), Err)
     }
@@ -428,6 +461,8 @@ pub struct Taker {
     tx_next: usize,
     rx_given: Arc<AtomicUsize>,
     tx_given: Arc<AtomicUsize>,
+    tx_taken: Arc<AtomicUsize>,
+    tint: Arc<AtomicBool>,
 }
 
 // SAFETY: its ends of the rings are its own, whichever thread has it.
@@ -484,18 +519,41 @@ impl Taker {
             };
             n += 1;
         }
+        self.tx_taken.store(self.tx_next, Ordering::SeqCst);
         n
     }
 
-    /// The masks to sleep with: the end of a send too while frames are
-    /// still on the card, so that their slots come back to a stack that may
-    /// be out of them.
-    pub fn sleep_with(&self) -> u16 {
-        if self.tx_next != self.tx_given.load(Ordering::Acquire) {
-            MASK_WAKE_TX
-        } else {
-            MASK_WAKE
+    /// Whether frames are on the card: given, and not seen sent.
+    pub fn sending(&self) -> bool {
+        self.tx_next != self.tx_given.load(Ordering::SeqCst)
+    }
+
+    /// Before the card's thread sleeps: unmask the end of a send while
+    /// frames are still on the card, so that their slots come back to a
+    /// stack that may be out of them, and mask it otherwise. Whether frames
+    /// are on the card.
+    ///
+    /// The giver unmasks it too when it puts many on the card while this
+    /// thread sleeps ([`TX_ARM`]): so it is only ever masked here, and
+    /// looked at again after, lest a giver that saw it unmasked and did
+    /// nothing gets nothing.
+    pub fn arm(&self) -> bool {
+        if self.sending() {
+            if !self.tint.swap(true, Ordering::SeqCst) {
+                self.regs.tint(true);
+            }
+            return true;
         }
+        if !self.tint.swap(false, Ordering::SeqCst) {
+            return false;
+        }
+        self.regs.tint(false);
+        if !self.sending() {
+            return false;
+        }
+        self.tint.store(true, Ordering::SeqCst);
+        self.regs.tint(true);
+        true
     }
 
     pub fn regs(&self) -> &Regs {
@@ -659,6 +717,9 @@ pub unsafe fn bring_up(
 fn sides(regs: Regs, mem: Mem) -> (Giver, Taker) {
     let rx_given = Arc::new(AtomicUsize::new(0));
     let tx_given = Arc::new(AtomicUsize::new(0));
+    let tx_taken = Arc::new(AtomicUsize::new(0));
+    // The chip starts with `MASK_WAKE`: the end of a send masked.
+    let tint = Arc::new(AtomicBool::new(false));
     (
         Giver {
             regs: regs.clone(),
@@ -667,6 +728,8 @@ fn sides(regs: Regs, mem: Mem) -> (Giver, Taker) {
             tx_tail: 0,
             rx_given: rx_given.clone(),
             tx_given: tx_given.clone(),
+            tx_taken: tx_taken.clone(),
+            tint: tint.clone(),
         },
         Taker {
             regs,
@@ -675,6 +738,8 @@ fn sides(regs: Regs, mem: Mem) -> (Giver, Taker) {
             tx_next: 0,
             rx_given,
             tx_given,
+            tx_taken,
+            tint,
         },
     )
 }

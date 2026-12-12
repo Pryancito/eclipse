@@ -477,7 +477,27 @@ impl Syscall<'_> {
     /// cost is four relaxed loads and two comparisons per syscall.
     ///
     /// Diagnostic only — remove once the writer is found.
+    #[inline]
     fn check_ext_intact(&self, when: &str, num: u32) {
+        let proc = self.thread.proc();
+        let born = proc.ext_born();
+        // Zero means the snapshot was never taken (only possible for a process
+        // built before this instrumentation existed); skip rather than lie.
+        let proc_moved = born != (0, 0) && proc.ext_fat() != born;
+        let tborn = self.thread.ext_born();
+        let thread_moved = tborn != (0, 0) && self.thread.ext_fat() != tborn;
+        // The reports are out of line: inlined, their formatting made this
+        // check reserve a large frame and save every callee-saved register on
+        // each syscall, twice, for a path that never runs.
+        if proc_moved || thread_moved {
+            self.ext_changed(when, num);
+        }
+    }
+
+    /// What [`Self::check_ext_intact`] reports, in the order it checks.
+    #[cold]
+    #[inline(never)]
+    fn ext_changed(&self, when: &str, num: u32) {
         let proc = self.thread.proc();
         let born = proc.ext_born();
         // Zero means the snapshot was never taken (only possible for a process
@@ -1003,6 +1023,8 @@ impl Syscall<'_> {
             // Linux answers: see `task/unshare.rs`.
             Sys::UNSHARE => self.sys_unshare(a0),
             Sys::MEMBARRIER => self.sys_membarrier(a0 as i32, a1 as u32, a2 as i32),
+            #[cfg(target_arch = "riscv64")]
+            Sys::RISCV_FLUSH_ICACHE => self.sys_riscv_flush_icache(a2),
             Sys::PRLIMIT64 => self.sys_prlimit64(a0, a1, a2.into(), a3.into()),
             Sys::REBOOT => self.sys_reboot(a0 as u32, a1 as u32, a2 as u32, a3.into()),
             Sys::GETRANDOM => self.sys_getrandom(a0.into(), a1, a2 as u32),
@@ -1298,9 +1320,16 @@ impl Syscall<'_> {
         }
     }
 
-    /// unkown syscalls, currently is similar to unimplemented syscalls but emit an error
+    /// A syscall the table names with nothing behind it (`seccomp`,
+    /// `io_uring_*`, `bpf`, `keyctl`, `pkey_*`, `userfaultfd`, `fanotify_*`,
+    /// ...): `ENOSYS`, as a number outside the table gets. Reported once per
+    /// number ([`first_report_of_unknown`]): the `error!` it printed on every
+    /// call cost ~1.3 ms on the serial console, each time a libc or a
+    /// sandbox probed for one of them.
     fn unknown_syscall(&mut self, sys_type: Sys) -> SysResult {
-        error!("unknown syscall: {:?}.", sys_type);
+        if first_report_of_unknown(sys_type as u32) {
+            error!("unknown syscall: {:?} (reported once per number)", sys_type);
+        }
         Err(LxError::ENOSYS)
     }
 

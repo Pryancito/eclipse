@@ -10,6 +10,7 @@ use std::sync::Arc;
 use common::*;
 use eclipsefs::cowfmt::{SuperV4, FEAT_BITMAP_CSUM};
 use eclipsefs::device::BlockDevice;
+use eclipsefs::Error;
 use eclipsefs::{mkfs, EclipseFS, FileKind, Profile};
 
 const B: u64 = BLOCK as u64;
@@ -157,7 +158,10 @@ fn a_damaged_table_block_is_rewritten() {
     // fsck on a read-only mount sees it.
     let mut fs = reopen(&disk, true);
     same(&mut fs, &files);
-    assert!(fs.check().is_err());
+    assert_eq!(
+        fs.check().err(),
+        Some(Error::Corrupt("fsck: bitmap checksums"))
+    );
     drop(fs);
     let fs = reopen(&disk, false);
     let mut fs = remount(&disk, fs);

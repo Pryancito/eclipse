@@ -588,7 +588,7 @@ fn corruption_is_detected() {
         Err(e) => assert_eq!(e, Error::Corrupt("tree node checksum")),
         Ok(mut fs) => {
             assert!(matches!(fs.stat(ino), Err(Error::Corrupt(_))));
-            assert!(fs.check().is_err());
+            assert!(matches!(fs.check(), Err(Error::Corrupt(_))));
         }
     }
 }

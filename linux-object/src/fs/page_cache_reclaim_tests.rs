@@ -382,6 +382,285 @@ fn caches_with_nothing_in_them_or_no_name_go_and_let_their_files_go() {
     assert!(SHARED_FILE_VMOS.lock().contains_key(&kept_key));
 }
 
+// ---------------------------------------------------------------------------
+// Writeback of `MAP_SHARED` stores: what it must not lose, undo or redo.
+// ---------------------------------------------------------------------------
+
+/// What a [`HookInode`] runs inside its next `write_at`, before the write
+/// itself: something that lands between the writeback's read of the cache
+/// and its `inode.write_at`.
+static HOOK: lock::Mutex<Option<alloc::boxed::Box<dyn FnOnce() + Send>>> = lock::Mutex::new(None);
+
+/// The thread a [`HOOK`] started, for the test to wait for.
+static RACER: lock::Mutex<Option<std::thread::JoinHandle<()>>> = lock::Mutex::new(None);
+
+/// A ramfs file whose writes can fail, or run [`HOOK`] first.
+struct HookInode {
+    inner: Arc<dyn INode>,
+    fail: core::sync::atomic::AtomicBool,
+}
+
+impl INode for HookInode {
+    fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize, FsError> {
+        self.inner.read_at(offset, buf)
+    }
+    fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize, FsError> {
+        let hook = HOOK.lock().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(FsError::NoDeviceSpace);
+        }
+        self.inner.write_at(offset, buf)
+    }
+    fn resize(&self, len: usize) -> Result<(), FsError> {
+        self.inner.resize(len)
+    }
+    fn poll(&self) -> Result<PollStatus, FsError> {
+        self.inner.poll()
+    }
+    fn metadata(&self) -> Result<Metadata, FsError> {
+        self.inner.metadata()
+    }
+    fn as_any_ref(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+fn hook_file(content: &[u8]) -> (Arc<dyn INode>, Arc<dyn INode>, Arc<HookInode>) {
+    let (root, node, _, _) = probe_file(content);
+    let hook = Arc::new(HookInode {
+        inner: node.clone(),
+        fail: core::sync::atomic::AtomicBool::new(false),
+    });
+    (root, node, hook)
+}
+
+/// Make the next writeback of `inode` start `race` on another thread, an
+/// open file of `inode` in hand, and give it time to run before the
+/// writeback writes: a `write(2)` or `ftruncate(2)` from another process.
+fn race_next_writeback(inode: &Arc<dyn INode>, race: fn(&crate::fs::File)) {
+    let weak = Arc::downgrade(inode);
+    *HOOK.lock() = Some(alloc::boxed::Box::new(move || {
+        let inode = weak.upgrade().unwrap();
+        let racer = std::thread::spawn(move || {
+            let file = crate::fs::File::new(
+                inode,
+                crate::fs::OpenFlags::RDWR,
+                alloc::string::String::from("/f"),
+            );
+            race(&file);
+        });
+        *RACER.lock() = Some(racer);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }));
+}
+
+fn join_racer() {
+    let racer = RACER.lock().take();
+    racer.expect("the writeback never ran").join().unwrap();
+}
+
+fn evict(inode: &Arc<dyn INode>) -> usize {
+    let me = Arc::as_ptr(inode) as *const () as usize;
+    forget_where(&|i| Arc::as_ptr(i) as *const () as usize == me)
+}
+
+/// A page a program ZEROED through `MAP_SHARED` reaches the file. Every
+/// all-zero page used to be skipped ("keep ramfs holes as holes"), and the
+/// old bytes came back after eviction.
+#[test]
+fn a_page_zeroed_through_a_shared_mapping_reaches_the_file() {
+    let _g = REGISTRY_TEST_LOCK.lock();
+    drain_idle();
+    let (_root, node, wrapper, _) = probe_file(&[7u8; PAGE_SIZE]);
+    cache_one_page(&wrapper, true, Some(&[0u8; PAGE_SIZE]));
+    assert_eq!(evict(&wrapper), 1, "the entry was not evicted");
+    let mut buf = [0xffu8; 16];
+    node.read_at(0, &mut buf).unwrap();
+    assert_eq!(
+        buf, [0u8; 16],
+        "the zeroes stored through the mapping were lost"
+    );
+}
+
+/// A writeback that FAILS (ENOSPC, EIO) keeps the entry, the only copy of
+/// the `MAP_SHARED` stores, and a later one that succeeds writes them.
+#[test]
+fn a_failed_writeback_does_not_drop_the_dirty_pages() {
+    let _g = REGISTRY_TEST_LOCK.lock();
+    drain_idle();
+    let (_root, node, hook) = hook_file(b"old content.....");
+    let wrapper: Arc<dyn INode> = hook.clone();
+    cache_one_page(&wrapper, true, Some(b"NEW"));
+    hook.fail.store(true, Ordering::SeqCst);
+    let evicted = evict(&wrapper);
+    let mut buf = [0u8; 3];
+    node.read_at(0, &mut buf).unwrap();
+    assert_eq!(&buf, b"old", "precondition: the write really failed");
+    assert_eq!(
+        evicted, 0,
+        "the entry was evicted although its dirty page never reached the file"
+    );
+
+    hook.fail.store(false, Ordering::SeqCst);
+    assert_eq!(evict(&wrapper), 1, "the kept entry never went");
+    node.read_at(0, &mut buf).unwrap();
+    assert_eq!(
+        &buf, b"NEW",
+        "the kept stores were not written the second time"
+    );
+}
+
+/// `msync` of a mapping whose pages cannot be written is that error, as on
+/// Linux, not a silent success.
+#[test]
+fn msync_reports_a_failed_writeback() {
+    let _g = REGISTRY_TEST_LOCK.lock();
+    drain_idle();
+    let (_root, _node, hook) = hook_file(b"old content.....");
+    let wrapper: Arc<dyn INode> = hook.clone();
+    let mapping = inode_cache_vmo(&wrapper, "m", 16, 0, PAGE_SIZE, true).unwrap();
+    mapping.write(0, b"NEW").unwrap();
+    hook.fail.store(true, Ordering::SeqCst);
+    assert!(crate::fs::sync_shared_file_vmo(&mapping).is_err());
+    hook.fail.store(false, Ordering::SeqCst);
+    assert_eq!(crate::fs::sync_shared_file_vmo(&mapping), Ok(()));
+}
+
+/// A `write(2)` that lands while the reclaimer writes an entry back is not
+/// overwritten by the page the writeback read before it. It was, and the
+/// entry was then dropped: the write was lost for good.
+#[test]
+fn a_write_during_writeback_is_not_lost() {
+    let _g = REGISTRY_TEST_LOCK.lock();
+    drain_idle();
+    let (_root, node, hook) = hook_file(b"old content.....");
+    let wrapper: Arc<dyn INode> = hook.clone();
+    cache_one_page(&wrapper, true, Some(b"MAP"));
+    race_next_writeback(&wrapper, |file| {
+        assert_eq!(crate::fs::FileLike::write_at(file, 0, b"APP"), Ok(3));
+    });
+    evict(&wrapper);
+    join_racer();
+    let mut buf = [0u8; 3];
+    node.read_at(0, &mut buf).unwrap();
+    assert_eq!(&buf, b"APP", "the write(2) made during writeback was lost");
+}
+
+/// An `ftruncate(0)` that lands while the reclaimer writes an entry back is
+/// not undone. The writeback wrote the old page past the new end, and the
+/// file grew back with the bytes just cut off.
+#[test]
+fn a_truncate_during_writeback_is_not_undone() {
+    let _g = REGISTRY_TEST_LOCK.lock();
+    drain_idle();
+    let (_root, node, hook) = hook_file(b"secret content..");
+    let wrapper: Arc<dyn INode> = hook.clone();
+    cache_one_page(&wrapper, true, Some(b"MAP"));
+    race_next_writeback(&wrapper, |file| {
+        assert_eq!(file.set_len(0), Ok(()));
+    });
+    evict(&wrapper);
+    join_racer();
+    assert_eq!(
+        node.metadata().unwrap().size,
+        0,
+        "the truncated bytes came back after the writeback"
+    );
+}
+
+/// `fsync(2)` (`File::sync_all`) writes back the pages stored through a
+/// `MAP_SHARED` mapping; it used to leave them to `msync` or eviction.
+#[test]
+fn fsync_writes_back_shared_mapping_stores() {
+    let _g = REGISTRY_TEST_LOCK.lock();
+    drain_idle();
+    let (_root, node, wrapper, _) = probe_file(b"old content.....");
+    let size = wrapper.metadata().unwrap().size;
+    let mapping = inode_cache_vmo(&wrapper, "m", size, 0, PAGE_SIZE, true).unwrap();
+    mapping.write(0, b"NEW").unwrap();
+    let file = crate::fs::File::new(
+        wrapper.clone(),
+        crate::fs::OpenFlags::RDWR,
+        alloc::string::String::from("/m"),
+    );
+    // The probe has no sync_all of its own (ENOSYS); the page-cache half
+    // of fsync is what is under test.
+    let _ = file.sync_all();
+    let mut buf = [0u8; 3];
+    node.read_at(0, &mut buf).unwrap();
+    drop(mapping);
+    assert_eq!(
+        &buf, b"NEW",
+        "fsync left the mmap store only in the page cache"
+    );
+}
+
+/// `sync(2)` writes back the stores of every shared mapping.
+#[test]
+fn sync_writes_back_shared_mapping_stores() {
+    let _g = REGISTRY_TEST_LOCK.lock();
+    drain_idle();
+    let (_root, node, wrapper, _) = probe_file(b"old content.....");
+    let mapping = inode_cache_vmo(&wrapper, "m", 16, 0, PAGE_SIZE, true).unwrap();
+    mapping.write(0, b"NEW").unwrap();
+    assert_eq!(crate::fs::sync_page_cache(None), Ok(()));
+    let mut buf = [0u8; 3];
+    node.read_at(0, &mut buf).unwrap();
+    drop(mapping);
+    assert_eq!(
+        &buf, b"NEW",
+        "sync left the mmap store only in the page cache"
+    );
+}
+
+/// A `MAP_SHARED` mapping that never stored anything (PROT_READ) does not
+/// have its whole resident cache rewritten to the file on eviction.
+#[test]
+fn a_clean_shared_entry_is_not_rewritten() {
+    let _g = REGISTRY_TEST_LOCK.lock();
+    drain_idle();
+    let (_root, _node, wrapper, writes) = probe_file(&[1u8; 4 * PAGE_SIZE]);
+    let size = wrapper.metadata().unwrap().size;
+    let vmo = inode_cache_vmo(&wrapper, "ro", size, 0, size, true).unwrap();
+    let mut buf = alloc::vec![0u8; size];
+    vmo.read(0, &mut buf).unwrap();
+    drop(vmo);
+    assert_eq!(evict(&wrapper), 1);
+    assert_eq!(
+        writes.load(Ordering::SeqCst),
+        0,
+        "clean pages of a read-only shared mapping were written back"
+    );
+}
+
+/// `read(2)` of a file whose cache was never handed out shared skips the
+/// registry, and still sees a store once a shared mapping is made.
+#[test]
+fn a_read_sees_a_store_through_a_mapping_made_after_the_cache() {
+    let _g = REGISTRY_TEST_LOCK.lock();
+    drain_idle();
+    let (_root, _node, wrapper, _) = probe_file(b"old content.....");
+    let private = inode_cache_vmo(&wrapper, "p", 16, 0, PAGE_SIZE, false).unwrap();
+    let mut buf = *b"from the inode..";
+    crate::fs::cache_overlay_read(&*wrapper, 0, &mut buf);
+    assert_eq!(
+        &buf, b"from the inode..",
+        "a private cache overrode the read"
+    );
+    let shared = inode_cache_vmo(&wrapper, "s", 16, 0, PAGE_SIZE, true).unwrap();
+    shared.write(0, b"NEW").unwrap();
+    crate::fs::cache_overlay_read(&*wrapper, 0, &mut buf);
+    assert_eq!(
+        &buf[..3],
+        b"NEW",
+        "a read missed a store through the mapping"
+    );
+    drop((private, shared));
+}
+
 /// A pass that runs while somebody else holds the registry lock for a
 /// moment -- every `read(2)` and `write(2)` takes it -- waits for it, instead
 /// of answering "nothing to reclaim": reclaimd kills a process on that

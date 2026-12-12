@@ -15,6 +15,40 @@ pub use fdinfo::ProcFdInfoDir;
 
 pub struct ProcSelfFdDir {
     pub process: Arc<Process>,
+    /// The descriptor numbers this directory's listing walks.
+    pub listing: FdListing,
+}
+
+/// The descriptor numbers a listing of `/proc/<pid>/fd` (or `fdinfo`) walks,
+/// taken once when it starts and not once per entry.
+///
+/// Each `get_entry(id)` used to clone the whole descriptor table (every
+/// open file's `Arc`) and sort it, to return one name: listing a process
+/// with n descriptors was O(n^2 log n), and `ls /proc/<pid>/fd` of a
+/// browser with thousands of them took visible time. The snapshot is taken
+/// again at the first descriptor (`n == 0`), so a listing from the start
+/// (`rewinddir`, a new `getdents` walk) sees the table as it is now.
+pub struct FdListing(lock::Mutex<Option<Vec<FileDesc>>>);
+
+impl Default for FdListing {
+    fn default() -> Self {
+        FdListing(lock::Mutex::new(None))
+    }
+}
+
+impl FdListing {
+    /// The `n`th open descriptor of `process`, in order.
+    pub fn nth(&self, process: &Process, n: usize) -> Result<FileDesc> {
+        let mut snapshot = self.0.lock();
+        if n == 0 || snapshot.is_none() {
+            let linux = process.try_linux().ok_or(FsError::DeviceError)?;
+            *snapshot = Some(linux.fd_numbers());
+        }
+        snapshot
+            .as_ref()
+            .and_then(|fds| fds.get(n).copied())
+            .ok_or(FsError::EntryNotFound)
+    }
 }
 
 /// `proc_fd_permission`: a process may open, list and go into its own `fd`
@@ -98,10 +132,12 @@ impl INode for ProcSelfFdDir {
         match name {
             "." => Ok(Arc::new(ProcSelfFdDir {
                 process: self.process.clone(),
+                listing: Default::default(),
             })),
             ".." => Ok(super::procfs::pid_dir_inode(self.process.id())),
             _ => {
                 let fd = name.parse::<i32>().map_err(|_| FsError::EntryNotFound)?;
+                super::procfs::check_innards_of(&self.process)?;
                 let file = self
                     .process
                     .try_linux()
@@ -139,21 +175,9 @@ impl INode for ProcSelfFdDir {
             1 => return Ok("..".to_string()),
             _ => {}
         }
-        let files = self
-            .process
-            .try_linux()
-            .ok_or(FsError::DeviceError)?
-            .get_files()
-            .map_err(|_| FsError::DeviceError)?;
-        let mut keys: Vec<_> = files.keys().collect();
-        keys.sort();
-        match keys.get(id - 2) {
-            Some(key) => {
-                let fd: i32 = (**key).into();
-                Ok(fd.to_string())
-            }
-            None => Err(FsError::EntryNotFound),
-        }
+        super::procfs::check_innards_of(&self.process)?;
+        let fd: i32 = self.listing.nth(&self.process, id - 2)?.into();
+        Ok(fd.to_string())
     }
 }
 
@@ -300,6 +324,7 @@ impl ProcessLink {
 
     fn lead(&self) -> Result<(Arc<dyn INode>, String)> {
         let proc = crate::process::find_task(self.pid as _).ok_or(FsError::EntryNotFound)?;
+        super::procfs::check_innards_of(&proc)?;
         let lp = proc.try_linux().ok_or(FsError::EntryNotFound)?;
         let root = lp.root_inode();
         let path = match self.held {
@@ -383,6 +408,8 @@ impl INode for FdObject {
 
 #[cfg(test)]
 mod fd_link_tests;
+#[cfg(test)]
+mod innards_recheck_tests;
 
 #[cfg(test)]
 mod proc_self_fd_tests {
@@ -423,6 +450,7 @@ mod proc_self_fd_tests {
     fn the_listing_opens_with_dot_and_dotdot() {
         let dir = ProcSelfFdDir {
             process: a_process_with(0),
+            listing: Default::default(),
         };
         assert_eq!(dir.get_entry(0).unwrap(), ".");
         assert_eq!(dir.get_entry(1).unwrap(), "..");
@@ -436,6 +464,7 @@ mod proc_self_fd_tests {
         let proc = a_process_with(3);
         let dir = ProcSelfFdDir {
             process: proc.clone(),
+            listing: Default::default(),
         };
         let mut listed = alloc::vec::Vec::new();
         let mut id = 0;
@@ -467,10 +496,39 @@ mod proc_self_fd_tests {
         );
     }
 
+    /// A walk lists the table as it was when it reached the first
+    /// descriptor: closing one mid-walk no longer shifts the rest under the
+    /// walk's index and drops one from the listing. (Each entry used to be
+    /// read from a fresh clone and sort of the whole table.)
+    #[test]
+    fn a_descriptor_closed_mid_listing_does_not_hide_the_next() {
+        let proc = a_process_with(3);
+        let dir = ProcSelfFdDir {
+            process: proc.clone(),
+            listing: Default::default(),
+        };
+        let all: alloc::vec::Vec<FileDesc> = proc.linux().fd_numbers();
+        let first = dir.get_entry(2).unwrap();
+        proc.linux().close_file(all[0]).unwrap();
+        let mut rest = alloc::vec::Vec::new();
+        let mut id = 3;
+        while let Ok(name) = dir.get_entry(id) {
+            rest.push(name);
+            id += 1;
+        }
+        let expected: alloc::vec::Vec<alloc::string::String> =
+            all.iter().map(|fd| i32::from(*fd).to_string()).collect();
+        assert_eq!(first, expected[0]);
+        assert_eq!(rest, expected[1..]);
+        // A listing from the start sees the table as it is now.
+        assert_eq!(dir.get_entry(2).unwrap(), expected[1]);
+    }
+
     #[test]
     fn dot_is_this_directory_again_and_not_an_empty_one() {
         let dir = ProcSelfFdDir {
             process: a_process_with(2),
+            listing: Default::default(),
         };
         let dot = dir.find(".").unwrap();
         // A `Pseudo` answers `NotSupported` to both of these, so the listing
@@ -485,6 +543,7 @@ mod proc_self_fd_tests {
         let proc = a_process_with(0);
         let dir = ProcSelfFdDir {
             process: proc.clone(),
+            listing: Default::default(),
         };
         let up = dir.find("..").unwrap();
         assert_eq!(

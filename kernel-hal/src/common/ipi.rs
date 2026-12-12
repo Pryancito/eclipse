@@ -73,27 +73,48 @@ pub fn publish_ipi_entry(cpuid: usize, reason: IpiEntry) -> bool {
     let Some(queue) = ipi_queue(cpuid) else {
         return false;
     };
-    // Reentrancy, not contention: see [`PUBLISHING`]. A publish already in
-    // flight on this CPU owns a reserved slot that only it can commit, so a
-    // nested one must not reserve a second — it would wait for a predecessor
-    // that cannot run until the nested call returns.
-    let Some(_guard) = PublishGuard::enter() else {
-        note_ipi_queue_overflow(cpuid);
-        return true;
-    };
-    let delivered = match queue.alloc_entry() {
-        Some(idx) => {
-            *queue.entry_at(idx) = reason;
-            queue.commit_entry(idx)
-        }
-        None => false,
-    };
+    // Interrupts off from reserve to commit. A reserved slot holds up every
+    // later producer on this queue until it is committed, so it must not sit
+    // reserved while this CPU runs an interrupt handler: if that handler
+    // spins on a lock whose holder is itself publishing to this queue, the
+    // holder spins in `commit_entry` for our slot and we spin for its lock —
+    // a cross-CPU deadlock no timeout breaks. Same idea as Linux's
+    // `local_irq_save` around a reserve/commit ring. Taken before the guard,
+    // so the guard's per-CPU slot is also the CPU that does the publish.
+    let was_on = crate::interrupt::intr_get();
+    if was_on {
+        crate::interrupt::intr_off();
+    }
+    let delivered = publish_irqs_off(queue, reason);
+    if was_on {
+        crate::interrupt::intr_on();
+    }
     if !delivered {
         // Queue full, or the commit lost the publish race: the receiver cannot
         // learn this entry's payload, so force its next ack to full-flush.
         note_ipi_queue_overflow(cpuid);
     }
     true
+}
+
+/// Reserve, write and commit one entry; `false` when it did not reach the
+/// queue. The caller has interrupts off (see [`publish_ipi_entry`]).
+fn publish_irqs_off(queue: &IRQueue, reason: IpiEntry) -> bool {
+    // Reentrancy, not contention: see [`PUBLISHING`]. A publish already in
+    // flight on this CPU owns a reserved slot that only it can commit, so a
+    // nested one (NMI-like paths, or a caller that re-enabled interrupts
+    // inside the window) must not reserve a second — it would wait for a
+    // predecessor that cannot run until the nested call returns.
+    let Some(_guard) = PublishGuard::enter() else {
+        return false;
+    };
+    match queue.alloc_entry() {
+        Some(idx) => {
+            *queue.entry_at(idx) = reason;
+            queue.commit_entry(idx)
+        }
+        None => false,
+    }
 }
 
 /// Per-CPU "a publish is in flight here right now".
@@ -580,11 +601,18 @@ pub(crate) fn note_active_vmtoken_on(cpu: usize, token: usize) {
     }
 }
 
-/// Mark this CPU as ready to service TLB-shootdown IPIs. Called once, when the
-/// CPU enters its executor loop with interrupts enabled.
+/// Mark this CPU as ready to service TLB-shootdown IPIs. Called once, on the
+/// CPU itself, when it enters its executor loop with interrupts enabled.
+///
+/// Until the bit is set every shootdown leaves this CPU out, so a kernel
+/// mapping it cached and that was changed in the meantime would stay in its
+/// TLB for good. A full local flush AFTER the bit is visible covers every
+/// shootdown that skipped it; any later one targets it. (Kernel mappings are
+/// never global, so the CR3 reload drops them too.)
 pub fn mark_cpu_ipi_ready(logical_id: usize) {
     if logical_id < MAX_CORE_NUM {
-        IPI_READY.fetch_or(1u64 << logical_id, Ordering::Release);
+        IPI_READY.fetch_or(1u64 << logical_id, Ordering::SeqCst);
+        crate::vm::flush_tlb(None);
     }
 }
 
@@ -1041,18 +1069,23 @@ fn tlb_shootdown_ack_nmi_on(me: usize) {
 /// boot-test.
 pub const HAS_UNMASKABLE_KICK: bool = cfg!(all(target_arch = "x86_64", target_os = "none"));
 
-/// Broadcast an NMI to every other CPU so a wedged target services its pending
-/// shootdown ([`tlb_shootdown_ack_nmi`]). x86_64/bare only; a no-op elsewhere
-/// (see [`HAS_UNMASKABLE_KICK`]). Healthy CPUs no-op the ack, so the broadcast
-/// only actually helps the stuck one; a targeted NMI would need a new
-/// low-level APIC entry point and buys nothing here, where this runs only once
-/// a shootdown is already starving.
+/// Send an NMI to each CPU still in `pending` so a wedged target services its
+/// pending shootdown ([`tlb_shootdown_ack_nmi`]). x86_64/bare only; a no-op
+/// elsewhere (see [`HAS_UNMASKABLE_KICK`]).
+///
+/// Only the pending CPUs, never a broadcast: "all excluding self" also
+/// reaches an AP still in the real-mode trampoline, with no IDT yet, and an
+/// NMI there is a triple fault -- a machine reset in the middle of SMP
+/// bring-up. The pending set is drawn from `IPI_READY`, so every CPU in it
+/// has its IDT and its NMI handler.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-fn nmi_kick_pending_targets() {
-    zcore_drivers::irq::x86::Apic::send_nmi_all_others();
+fn nmi_kick_pending_targets(pending: u64) {
+    for_each_cpu(pending, |cpu| {
+        crate::interrupt::send_nmi(cpu);
+    });
 }
 #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
-fn nmi_kick_pending_targets() {}
+fn nmi_kick_pending_targets(_pending: u64) {}
 
 /// One spin in `2^REKICK_SHIFT` re-sends the shootdown to the targets still
 /// pending, for the target that took its IPI as a pure wake before our queue
@@ -1544,7 +1577,7 @@ pub(crate) fn remote_flush_tlb_with(
         // deadlock detector's window, so a genuine lost wakeup is still handled
         // by the cheaper targeted IPI first; this is the last-resort unwedge.
         if should_escalate(spins, HAS_UNMASKABLE_KICK) {
-            nmi_kick_pending_targets();
+            nmi_kick_pending_targets(pending);
         }
         if let Some(stall) = watch.poll(pending, spins) {
             // try_lock, NOT `serial_write_fmt_spin`. This runs from a hot wait

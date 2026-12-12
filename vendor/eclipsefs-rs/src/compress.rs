@@ -183,12 +183,24 @@ mod tests {
         for algo in Compression::ALL {
             let d = text(16);
             let p = pack(algo, &d).unwrap();
-            assert!(unpack(algo, &p, d.len() + BS).is_err());
-            assert!(unpack(algo, &p, d.len() - BS).is_err());
-            assert!(unpack(algo, &p[..2], d.len()).is_err());
+            assert_eq!(
+                unpack(algo, &p, d.len() + BS).err(),
+                Some(Error::Corrupt("compressed extent"))
+            );
+            assert_eq!(
+                unpack(algo, &p, d.len() - BS).err(),
+                Some(Error::Corrupt("compressed extent"))
+            );
+            assert_eq!(
+                unpack(algo, &p[..2], d.len()).err(),
+                Some(Error::Corrupt("compressed extent"))
+            );
             let mut long = p.clone();
             long[..4].copy_from_slice(&(u32::MAX).to_le_bytes());
-            assert!(unpack(algo, &long, d.len()).is_err());
+            assert_eq!(
+                unpack(algo, &long, d.len()).err(),
+                Some(Error::Corrupt("compressed extent"))
+            );
             // Flipped bits anywhere: an error or other bytes, never a panic.
             for i in (4..p.len().min(600)).step_by(7) {
                 let mut bad = p.clone();

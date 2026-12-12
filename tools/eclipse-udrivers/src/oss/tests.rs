@@ -328,3 +328,24 @@ fn the_next_driver_told_the_kept_setup_plays_the_open_as_it_was_set_up() {
     // A mono U8 frame is a byte, on the next as on the first.
     assert_eq!(next.play(&[0x80; 10]), Ok(10));
 }
+
+#[test]
+fn a_new_open_that_sets_no_rate_plays_at_8_khz_not_at_the_last_opens() {
+    let mut d = dsp();
+    s16_stereo(&mut d);
+    d.play(&[1; 64]).unwrap();
+    d.release(1);
+    d.open(2).unwrap();
+    assert_eq!(int(&mut d, SOUND_PCM_READ_RATE, 0), 8000);
+    // The same rate asked again keeps what the last open queued.
+    assert_eq!(int(&mut d, SNDCTL_DSP_SPEED, 48000), 48000);
+    // U8 mono now: a byte a frame.
+    assert_eq!(
+        int(&mut d, SNDCTL_DSP_GETODELAY, 0),
+        ((LEAD + 64) / 4) as i32
+    );
+    d.release(2);
+    d.open(3).unwrap();
+    d.play(&[0x80; 8]).unwrap();
+    assert_eq!(d.s.out.rate, 8000);
+}

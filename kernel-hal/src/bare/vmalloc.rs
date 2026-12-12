@@ -68,10 +68,18 @@ static MAPPED: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
 static READY: AtomicBool = AtomicBool::new(false);
 /// Serialises changes to the window's page tables. Never held across a frame
 /// allocation, and never taken by [`free`].
-static LOCK: spin::Mutex<()> = spin::Mutex::new(());
-/// `cpu + 1` of the CPU holding [`LOCK`], `0` for none: an interrupt that
-/// allocates a large block on that CPU goes to the buddy instead of waiting
-/// on itself.
+///
+/// The kernel's interrupts-off lock, not a plain `spin::Mutex`: with
+/// interrupts on, an interrupt that allocated a large block on the holding
+/// CPU between the `try_lock` and the store of [`LOCK_OWNER`] (or between
+/// that store's undoing and the guard's release) passed the owner check and
+/// spun on its own CPU's lock for ever, in interrupt context. With
+/// interrupts off from before the lock is taken until after it is released,
+/// no interrupt on this CPU sees either window.
+static LOCK: lock::Mutex<()> = lock::Mutex::new(());
+/// `cpu + 1` of the CPU holding [`LOCK`], `0` for none: an allocation that
+/// does get in on that CPU (an NMI) goes to the buddy instead of waiting on
+/// itself.
 static LOCK_OWNER: AtomicUsize = AtomicUsize::new(0);
 
 static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -102,7 +110,7 @@ fn me() -> usize {
     crate::cpu::cpu_id() as usize + 1
 }
 
-struct Locked(#[allow(dead_code)] spin::MutexGuard<'static, ()>);
+struct Locked(#[allow(dead_code)] lock::MutexGuard<'static, ()>);
 
 impl Drop for Locked {
     fn drop(&mut self) {
@@ -110,15 +118,12 @@ impl Drop for Locked {
     }
 }
 
+/// [`LOCK`], with interrupts off until the guard goes. Its wait pumps TLB
+/// shootdowns itself (`lock::set_spin_pump`).
 fn lock() -> Locked {
-    loop {
-        if let Some(g) = LOCK.try_lock() {
-            LOCK_OWNER.store(me(), Ordering::Release);
-            return Locked(g);
-        }
-        crate::common::ipi::tlb_shootdown_pump();
-        core::hint::spin_loop();
-    }
+    let g = LOCK.lock();
+    LOCK_OWNER.store(me(), Ordering::Release);
+    Locked(g)
 }
 
 /// See `vmap_stack::tables`: every address space shares the window's tables.

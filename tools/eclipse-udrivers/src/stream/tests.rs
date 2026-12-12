@@ -100,15 +100,12 @@ fn a_pause_keeps_the_place_and_what_is_queued() {
 }
 
 #[test]
-fn a_rewind_takes_back_the_last_written_and_a_forward_silences_the_next() {
+fn a_rewind_takes_back_the_last_written() {
     let mut s = Stream::new(Fake::new());
     s.write(&frames(&[5; 32]));
     assert_eq!(s.rewind(16), 16);
     assert_eq!(s.queued_samples(), 48);
     assert!(s.out.mem[LEAD + 48..LEAD + 64].iter().all(|b| *b == 0));
-    assert_eq!(s.forward(1000), 48, "no more than is queued");
-    assert_eq!(s.queued_samples(), 48, "a forward still takes its time");
-    assert!(s.out.mem[LEAD..LEAD + 48].iter().all(|b| *b == 0));
 }
 
 #[test]

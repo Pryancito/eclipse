@@ -586,32 +586,76 @@ impl Backend for Port {
     }
 
     fn run(&mut self, ios: &[Io], done: &mut [bool]) -> Result<(), Status> {
-        for (io, done) in ios.iter().zip(done.iter_mut()) {
-            *done = if io.is_flush() {
-                self.issue(ATA_FLUSH_EXT, 0, 0, None, false)
+        let mut i = 0;
+        while i < ios.len() {
+            let io = &ios[i];
+            if io.is_flush() {
+                done[i] = self.issue(ATA_FLUSH_EXT, 0, 0, None, false);
+                i += 1;
+                continue;
+            }
+            // One command for the requests that carry on from this one,
+            // on the disk and in the window: what the kernel cut a long
+            // transfer into, slot after slot, goes back to being one.
+            let n = joined(&ios[i..]);
+            let len: usize = ios[i..i + n].iter().map(Io::len).sum();
+            let (command, write) = if io.is_read() {
+                (ATA_READ_DMA_EXT, false)
             } else {
-                let sectors = (io.len() / SECTOR) as u32;
-                let (command, write) = if io.is_read() {
-                    (ATA_READ_DMA_EXT, false)
-                } else {
-                    (ATA_WRITE_DMA_EXT, true)
-                };
-                self.issue(
-                    command,
-                    io.sector(),
-                    sectors,
-                    Some((DMA_DATA + io.off(), io.len())),
-                    write,
-                )
+                (ATA_WRITE_DMA_EXT, true)
             };
+            let ok = self.issue(
+                command,
+                io.sector(),
+                (len / SECTOR) as u32,
+                Some((DMA_DATA + io.off(), len)),
+                write,
+            );
+            done[i..i + n].fill(ok);
+            i += n;
         }
         Ok(())
     }
 }
 
+/// How many of `ios`, from the first, one command can move: each the same
+/// way as the first, starting on the disk and in the window where the one
+/// before ends. At least one; none of them a flush.
+///
+/// A port does one command at a time, so a kernel request cut into sixteen
+/// slots of the window was sixteen commands one after the other, each with
+/// its interrupt and its wake. Together they never pass the window, which
+/// one PRD (4 MiB at most) and one count (65536 sectors) both hold.
+pub fn joined(ios: &[Io]) -> usize {
+    let Some(first) = ios.first() else {
+        return 0;
+    };
+    let mut end = (
+        first.sector() + (first.len() / SECTOR) as u64,
+        first.off() + first.len(),
+    );
+    let mut n = 1;
+    for io in &ios[1..] {
+        if first.is_flush()
+            || io.is_flush()
+            || io.is_read() != first.is_read()
+            || (io.sector(), io.off()) != end
+        {
+            break;
+        }
+        end = (
+            io.sector() + (io.len() / SECTOR) as u64,
+            io.off() + io.len(),
+        );
+        n += 1;
+    }
+    n
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blk::{check, Msg, OP_FLUSH, OP_READ, OP_WRITE};
 
     #[test]
     fn a_command_fis_carries_the_command_the_lba_and_the_count() {
@@ -654,6 +698,52 @@ mod tests {
         assert_eq!(identity(&w).sector_size, 512);
         w[83] = 0;
         assert!(!identity(&w).lba48 && !identity(&w).flush);
+    }
+
+    fn io(op: u32, sector: u64, sectors: u32, off: usize) -> Io {
+        let m = Msg {
+            op,
+            sectors,
+            sector,
+            buf_off: off as u32,
+            ..Msg::default()
+        };
+        check(&m, 1 << 30).unwrap()
+    }
+
+    #[test]
+    fn a_long_transfer_cut_in_slots_is_one_command_again() {
+        // A megabyte as the kernel sends it: sixteen slots of 64 KiB.
+        let slots: Vec<Io> = (0..16)
+            .map(|k| io(OP_WRITE, 1000 + 128 * k, 128, k as usize * 65536))
+            .collect();
+        assert_eq!(joined(&slots), 16);
+        let total: usize = slots.iter().map(Io::len).sum();
+        assert_eq!(total, DATA_MAX);
+        assert!(total / SECTOR <= 65536 && total <= 4 << 20);
+        // A short last piece still joins.
+        let tail = [io(OP_READ, 0, 128, 0), io(OP_READ, 128, 3, 65536)];
+        assert_eq!(joined(&tail), 2);
+    }
+
+    #[test]
+    fn only_what_carries_on_from_the_one_before_is_joined() {
+        let a = io(OP_READ, 0, 128, 0);
+        // Elsewhere on the disk, elsewhere in the window, the other way, a
+        // flush: each starts a command of its own.
+        assert_eq!(joined(&[a, io(OP_READ, 200, 128, 65536)]), 1);
+        assert_eq!(joined(&[a, io(OP_READ, 128, 128, 3 * 65536)]), 1);
+        assert_eq!(joined(&[a, io(OP_WRITE, 128, 128, 65536)]), 1);
+        assert_eq!(joined(&[a, io(OP_FLUSH, 0, 0, 0)]), 1);
+        assert_eq!(joined(&[io(OP_FLUSH, 0, 0, 0), io(OP_FLUSH, 0, 0, 0)]), 1);
+        assert_eq!(joined(&[a]), 1);
+        assert_eq!(joined(&[]), 0);
+        // Joined up to the first that does not carry on, and no further.
+        let b = io(OP_READ, 128, 128, 65536);
+        let c = io(OP_READ, 999, 8, 2 * 65536);
+        let d = io(OP_READ, 1007, 8, 2 * 65536 + 4096);
+        assert_eq!(joined(&[a, b, c, d]), 2);
+        assert_eq!(joined(&[c, d]), 2);
     }
 
     #[test]

@@ -498,6 +498,21 @@ pub fn take_up_user_paging() {
     }
 }
 
+/// The operand of an aarch64 `tlbi va*` instruction (`vaae1`, `vae1`, ...)
+/// for the page holding `vaddr`.
+///
+/// The register is not just `vaddr >> 12`: only bits `[43:0]` hold the page
+/// number (`VA[55:12]`). Bits `[47:44]` are `TTL`, the translation-level hint
+/// of FEAT_TTL, and the bits above are RES0 (or the ASID for the forms that
+/// take one). A kernel address is `0xffff_...`, so the unmasked shift puts
+/// `0xf` in `TTL` -- "64 KiB granule, level 3" -- on a kernel that uses 4 KiB
+/// pages, and a CPU that implements FEAT_TTL may then skip the entry it was
+/// asked to invalidate. Pre-TTL CPUs (and QEMU's default models) ignore the
+/// field, which is why it never showed.
+pub const fn tlbi_va_operand(vaddr: usize) -> usize {
+    (vaddr >> 12) & ((1 << 44) - 1)
+}
+
 /// Every [`PageSize`] is used as a mask: `align_down` and `page_offset` do
 /// `addr & !(size - 1)` and `addr & (size - 1)`, which is only the intended
 /// arithmetic while each value is a power of two. A new variant that is not
@@ -1049,5 +1064,33 @@ mod lazy_tlb_restore_tests {
                 "root {root:#x}",
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tlbi_operand_tests {
+    use super::tlbi_va_operand;
+
+    #[test]
+    fn a_kernel_address_leaves_ttl_and_the_res0_bits_clear() {
+        let op = tlbi_va_operand(0xffff_0000_8012_3456);
+        assert_eq!(op >> 44, 0, "TTL / RES0 bits set: {op:#x}");
+        // VA[55:48] is 0xff and stays: it is part of the page number.
+        assert_eq!(op, 0xff0_0008_0123);
+    }
+
+    #[test]
+    fn the_page_number_is_va_55_to_12() {
+        assert_eq!(tlbi_va_operand(0x0000_7fff_ffff_f000), 0x7_ffff_ffff);
+        assert_eq!(tlbi_va_operand(0x1000), 1);
+        assert_eq!(tlbi_va_operand(0xfff), 0);
+        // Bit 55 is the top bit the field carries.
+        assert_eq!(tlbi_va_operand(1 << 55), 1 << 43);
+        // A user and a kernel address with the same low 56 bits name the same
+        // page number (the TTBR is chosen by the walk, not by the operand).
+        assert_eq!(
+            tlbi_va_operand(0xff00_0000_0040_0000),
+            tlbi_va_operand(0x0000_0000_0040_0000)
+        );
     }
 }

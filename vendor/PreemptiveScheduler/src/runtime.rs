@@ -1115,8 +1115,14 @@ pub(crate) fn weak_kick_pending() -> bool {
 /// enter its guest, where nothing but the next host interrupt brings the CPU
 /// back: with the kick ignored, a parked thread whose answer had come waited
 /// a tick for each woken vCPU let go ahead of it (`WEAK_KICK_PATIENCE`).
+///
+/// A kick counts only with a frame parked here to take it. One for a wait
+/// that is over (the answer came before the thread parked: routine) has
+/// nobody to give the turn to, and the run loop drops it only on its next
+/// pass; owed until then, it sent a vCPU that yields for it straight back
+/// to the run queue, forever, with the CPU at 100 %.
 pub fn turn_owed_here() -> bool {
-    need_resched_pending() || weak_kick_pending()
+    need_resched_pending() || (weak_kick_pending() && weak_waiting_here() != 0)
 }
 
 /// [`weak_kick_pending`] for the look a CPU takes after it has published

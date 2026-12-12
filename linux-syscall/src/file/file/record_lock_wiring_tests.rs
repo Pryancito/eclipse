@@ -185,6 +185,8 @@ fn a_lock(l_type: i16, l_whence: i16, l_start: i64, l_len: i64) -> Flock {
         l_start,
         l_len,
         l_pid: 0,
+        _pad: Default::default(),
+        _tail: Default::default(),
     }
 }
 

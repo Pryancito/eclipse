@@ -41,7 +41,7 @@ const SPINS: usize = 128;
 
 /// `try_` until it gives the lock, spinning [`SPINS`] times and then
 /// giving the CPU away between tries.
-fn take<G>(mut try_: impl FnMut() -> Option<G>) -> G {
+pub(crate) fn take<G>(mut try_: impl FnMut() -> Option<G>) -> G {
     // A caller that holds a VMO's family lock must not park with it: the
     // next task of this CPU to want that lock spins on it with interrupts
     // off, for ever. No page is read from its file under that lock any more
@@ -52,11 +52,19 @@ fn take<G>(mut try_: impl FnMut() -> Option<G>) -> G {
     // from that disk's driver -- every boot of a served root hung so in
     // `metadata`, which asks its inode with the file's lock held.
     if zircon_object::vm::family_lock_held_here() {
+        // With interrupts off (the family lock is the kernel's own), so deaf
+        // to TLB shootdowns: a peer waiting for this CPU's ack may be what
+        // holds the lock up. Drain them now and then, as `lock::Mutex` does.
+        let mut turns: u32 = 0;
         loop {
             if let Some(guard) = try_() {
                 return guard;
             }
             core::hint::spin_loop();
+            turns = turns.wrapping_add(1);
+            if turns & 511 == 0 {
+                lock::pump();
+            }
         }
     }
     for _ in 0..SPINS {

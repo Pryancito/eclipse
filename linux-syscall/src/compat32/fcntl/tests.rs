@@ -92,6 +92,8 @@ fn what_goes_in_comes_back_out_in_the_same_shape() {
             l_start: 1 << 20,
             l_len: 4096,
             l_pid: 777,
+            _pad: Default::default(),
+            _tail: Default::default(),
         };
         let mut raw = [0u8; FLOCK64_SIZE];
         flock_to_bytes(&fl, width, &mut raw).unwrap();
@@ -126,6 +128,8 @@ fn a_narrow_getlk_answer_refuses_an_oversized_start_and_clamps_an_oversized_leng
         l_start: 1 << 31,
         l_len: 1,
         l_pid: 9,
+        _pad: Default::default(),
+        _tail: Default::default(),
     };
     assert_eq!(
         flock_to_bytes(&far, FLOCK32_SIZE, &mut raw).unwrap_err(),
@@ -141,6 +145,8 @@ fn a_narrow_getlk_answer_refuses_an_oversized_start_and_clamps_an_oversized_leng
         l_start: 0,
         l_len: 5 * 1024 * 1024 * 1024,
         l_pid: 9,
+        _pad: Default::default(),
+        _tail: Default::default(),
     };
     flock_to_bytes(&long, FLOCK32_SIZE, &mut raw).unwrap();
     let back = flock_from_bytes(&raw[..16], FLOCK32_SIZE).unwrap();
@@ -159,6 +165,8 @@ fn a_narrow_getlk_answer_refuses_an_oversized_start_and_clamps_an_oversized_leng
         l_start: i64::from(i32::MAX),
         l_len: 10,
         l_pid: 9,
+        _pad: Default::default(),
+        _tail: Default::default(),
     };
     flock_to_bytes(&edge, FLOCK32_SIZE, &mut raw).unwrap();
     let back = flock_from_bytes(&raw[..16], FLOCK32_SIZE).unwrap();
@@ -173,6 +181,8 @@ fn a_narrow_getlk_answer_refuses_an_oversized_start_and_clamps_an_oversized_leng
         l_start: 0,
         l_len: 0,
         l_pid: 9,
+        _pad: Default::default(),
+        _tail: Default::default(),
     };
     flock_to_bytes(&to_eof, FLOCK32_SIZE, &mut raw).unwrap();
     assert_eq!(flock_from_bytes(&raw[..16], FLOCK32_SIZE).unwrap().l_len, 0);
@@ -185,6 +195,8 @@ fn a_narrow_getlk_answer_refuses_an_oversized_start_and_clamps_an_oversized_leng
         l_start: 0,
         l_len: -(5 * 1024 * 1024 * 1024),
         l_pid: 9,
+        _pad: Default::default(),
+        _tail: Default::default(),
     };
     flock_to_bytes(&backwards, FLOCK32_SIZE, &mut raw).unwrap();
     assert_eq!(

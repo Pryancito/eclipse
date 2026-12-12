@@ -100,6 +100,9 @@ pub struct PidFd {
     thread: Option<Arc<Thread>>,
     open_flags: Mutex<OpenFlags>,
     eventbus: Arc<Mutex<EventBus>>,
+    /// Whether the exit of what it follows is hooked to publish `READABLE`
+    /// on `eventbus`: done once, by the first readiness subscription.
+    exit_hooked: core::sync::atomic::AtomicBool,
 }
 
 impl_kobject!(PidFd);
@@ -129,6 +132,7 @@ impl PidFd {
             thread,
             open_flags: Mutex::new(open_flags),
             eventbus: EventBus::new(),
+            exit_hooked: core::sync::atomic::AtomicBool::new(false),
         };
         if this.exited() {
             this.eventbus.lock().set(Event::READABLE);
@@ -178,6 +182,32 @@ impl PidFd {
                 .ok()?,
         };
         (thread.state() != ThreadState::Dead).then_some(thread)
+    }
+
+    /// Have the exit of what it follows publish `READABLE` on the bus, so a
+    /// readiness subscription wakes on it. Once per pidfd; the callback holds
+    /// the bus weakly and is dropped by the object once it has fired (the
+    /// object checks it at once too, so an exit already past fires now).
+    fn hook_exit(&self) {
+        use core::sync::atomic::Ordering;
+        if self.exit_hooked.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (obj, signal): (Arc<dyn KernelObject>, Signal) = match &self.thread {
+            Some(thread) => (thread.clone(), Signal::THREAD_TERMINATED),
+            None => (self.process.clone(), Signal::PROCESS_TERMINATED),
+        };
+        let bus = Arc::downgrade(&self.eventbus);
+        obj.add_signal_callback(alloc::boxed::Box::new(move |now| {
+            if !now.contains(signal) {
+                // Nobody left to tell: let the object drop the callback.
+                return bus.strong_count() == 0;
+            }
+            if let Some(bus) = bus.upgrade() {
+                bus.lock().set(Event::READABLE);
+            }
+            true
+        }));
     }
 
     /// Whether what it follows has exited: its thread, or its whole process.
@@ -350,6 +380,24 @@ impl FileLike for PidFd {
         self.poll(events)
     }
 
+    /// A readiness subscription on the bus, which the exit of the process
+    /// (or thread) now publishes to (`hook_exit`). Without one, a pidfd in a
+    /// `poll`/`epoll_wait` set -- systemd, a supervisor waiting on children
+    /// -- kept the whole set on the 4 ms re-scan tick.
+    fn subscribe_readiness(
+        &self,
+        events: PollEvents,
+        waker: &core::task::Waker,
+    ) -> Option<crate::sync::ReadinessSub> {
+        self.hook_exit();
+        let mask = super::poll_events_to_bus_mask(events);
+        Some(crate::sync::subscribe_readiness_on(
+            &self.eventbus,
+            mask,
+            waker,
+        ))
+    }
+
     /// A pidfd answers exactly one ioctl, `PIDFD_GET_INFO`, with a struct of
     /// any size from its first version up (see [`PIDFD_GET_INFO`]). Anything
     /// else — another request, or a struct smaller than 64 bytes — is unknown
@@ -385,6 +433,31 @@ mod set_flags_tests {
         fd.set_flags(f).unwrap();
         assert!(fd.flags().contains(OpenFlags::ASYNC));
         assert!(fd.flags().non_block());
+    }
+
+    /// The exit of the process wakes a readiness subscription on its pidfd,
+    /// so a `poll`/`epoll_wait` set holding it sleeps on the event and not
+    /// on the 4 ms re-scan tick. There was no subscription at all before.
+    #[test]
+    fn the_exit_of_the_process_wakes_a_readiness_subscription() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        struct Count(AtomicUsize);
+        impl alloc::task::Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let count = Arc::new(Count(AtomicUsize::new(0)));
+        let waker = core::task::Waker::from(count.clone());
+        let proc = Process::create(&Job::root(), "pidfd-sub").unwrap();
+        let fd = PidFd::new(proc.clone(), OpenFlags::empty());
+        let sub = fd.subscribe_readiness(PollEvents::IN, &waker);
+        assert!(sub.is_some());
+        assert_eq!(count.0.load(Ordering::SeqCst), 0);
+        proc.exit(0);
+        assert!(count.0.load(Ordering::SeqCst) > 0);
+        assert!(fd.poll(PollEvents::IN).unwrap().read);
+        drop(sub);
     }
 
     #[test]

@@ -1596,9 +1596,16 @@ async fn run_user(thread: CurrentThread) {
     // `SA_RESTART` can still make it again (`Interrupted`): only the delivery
     // that follows it can, and it is dropped on the way into user mode.
     let mut interrupted: Option<Interrupted> = None;
+    // The context a system call's return already took back for the way out
+    // (`Thread::with_context_then_take`): what `wait_for_run` would have
+    // answered at once.
+    let mut resume: Option<Box<UserContext>> = None;
     loop {
         // wait
-        let mut ctx = thread.wait_for_run().await;
+        let mut ctx = match resume.take() {
+            Some(ctx) => ctx,
+            None => thread.wait_for_run().await,
+        };
         if thread_should_stop(&thread) {
             break;
         }
@@ -1721,11 +1728,15 @@ async fn run_user(thread: CurrentThread) {
         );
         trace!("ctx = {:#x?}", ctx);
         // handle trap/interrupt/syscall
-        match MarkBlocked::new(&thread, handle_user_trap(&thread, ctx)).await {
+        match MarkBlocked::new(&thread, handle_user_trap(&thread, ctx, &mut resume)).await {
             Ok(cut_short) => interrupted = cut_short,
             Err(err) => thread.exit_linux(err as i32),
         }
         if thread_should_stop(&thread) {
+            // Where the long way would have left it.
+            if let Some(ctx) = resume.take() {
+                thread.put_context(ctx);
+            }
             break;
         }
     }
@@ -1742,6 +1753,11 @@ async fn run_user(thread: CurrentThread) {
     // it clears it -- and after an `exit(2)` the list is already taken, so
     // this is a no-op.
     thread.release_robust_locks();
+    // And the children it forked are told, as `exit_linux` tells them: a
+    // thread killed by a sibling's `execve` (`de_thread`) never passes
+    // through `exit_linux`, and its children's `PR_SET_PDEATHSIG` was lost.
+    // A no-op after `exit_linux`, and when every thread is dying.
+    linux_object::process::forget_forking_thread(thread.proc(), thread.id());
     // And what was pending on it dies with it, each entry given back to the
     // user it was counted against (`flush_sigqueue(&tsk->pending)` in
     // `__exit_signal`): left to the `Thread` being dropped, a thread object
@@ -2071,21 +2087,26 @@ fn handle_signal(
     // pointer it cannot use.
     let want_siginfo = action.flags.contains(SignalActionFlags::SIGINFO);
     let frame_size = RED_ZONE_MAX_SIZE + sigframe_size(thread, want_siginfo);
+    //
+    // Only the row of the maps that holds the frame's base can hold the
+    // frame (rows do not overlap, and the frame is never empty), so that row
+    // is all `frame_fits_writable` is shown: the same answer as the whole
+    // `mappings_dump`, which this built -- a row and a name per mapping,
+    // sorted -- on every signal a handler took.
     let usable = frame_top.filter(|top| {
-        let ranges: Vec<(usize, usize, bool)> = thread
-            .proc()
-            .vmar()
-            .mappings_dump()
-            .iter()
-            .map(|m| {
-                (
-                    m.start,
-                    m.end,
-                    m.flags.contains(zircon_object::vm::MMUFlags::WRITE),
-                )
-            })
-            .collect();
-        frame_fits_writable(&ranges, top.saturating_sub(frame_size), frame_size)
+        let base = top.saturating_sub(frame_size);
+        match thread.proc().vmar().run_containing(base) {
+            Some((start, end, flags)) => frame_fits_writable(
+                &[(
+                    start,
+                    end,
+                    flags.contains(zircon_object::vm::MMUFlags::WRITE),
+                )],
+                base,
+                frame_size,
+            ),
+            None => false,
+        }
     });
     let mut sp = match usable {
         Some(sp) => sp,
@@ -2623,9 +2644,24 @@ fn force_fault_signal(thread: &CurrentThread, signal: Signal, info: SigInfo) {
 #[cfg(not(target_arch = "x86_64"))]
 fn return_address(thread: &CurrentThread, action: &SignalAction) -> Option<usize> {
     handler_return_address(
-        action.restorer,
+        given_restorer(action),
         thread.proc().linux().sigreturn_trampoline(),
     )
+}
+
+/// The restorer `action` names, or 0 when it names none: only with
+/// `SA_RESTORER` in its flags, as Linux's arm64 `setup_return` reads it.
+/// Without the flag the field is whatever the libc left there: glibc's
+/// aarch64 `sigaction` does not set it, and a static QEMU's vCPU-kick
+/// handler (`SIG_IPI`) returned to the stack garbage it held (0x20000) and
+/// died on its first kick.
+#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
+fn given_restorer(action: &SignalAction) -> usize {
+    if action.flags.contains(SignalActionFlags::RESTORER) {
+        action.restorer
+    } else {
+        0
+    }
 }
 
 /// The choice itself, with no thread to reach into, so the x86_64 the CI runs
@@ -2705,9 +2741,24 @@ async fn honour_wake_preempt_on_syscall_exit(thread: &CurrentThread) {
     }
 }
 
+/// Whether the return from a system call can hand the context straight back
+/// to `run_user`: no reschedule is asked for, so
+/// `honour_wake_preempt_on_syscall_exit` would return at once, and the thread
+/// is not stopping, so `run_user` would not leave its loop before
+/// `wait_for_run`. Both are re-asked where they always were.
+#[inline]
+fn syscall_exit_is_quiet(thread: &CurrentThread) -> bool {
+    #[cfg(not(feature = "libos"))]
+    if kernel_hal::thread::need_resched_pending() {
+        return false;
+    }
+    !thread_should_stop(thread)
+}
+
 async fn handle_user_trap(
     thread: &CurrentThread,
     mut ctx: Box<UserContext>,
+    resume: &mut Option<Box<UserContext>>,
 ) -> ZxResult<Option<Interrupted>> {
     let reason = ctx.trap_reason();
     if let TrapReason::Syscall = reason {
@@ -2720,12 +2771,17 @@ async fn handle_user_trap(
             thread_fn,
             syscall_entry: kernel_hal::context::syscall_entry as *const () as usize,
         };
+        // Looked up once for the personality checks and the redirect below:
+        // each `linux()` is a downcast and an integrity check, and this path
+        // asked three times on every syscall.
+        #[cfg(any(target_arch = "x86_64", feature = "zircon-gateway"))]
+        let linux_proc = thread.proc().linux();
         // FreeBSD-personality processes speak the FreeBSD/amd64 ABI: different
         // syscall numbers and a carry-flag return convention (result in %rax,
         // secondary in %rdx, error signalled by CF with the errno in %rax). The
         // whole path is amd64-only, matching the ABI it implements.
         #[cfg(target_arch = "x86_64")]
-        if thread.proc().linux().abi() == Abi::Freebsd {
+        if linux_proc.abi() == Abi::Freebsd {
             trace!("FreeBSD syscall: {} {:x?}", num, args);
             let ret = run_with_irq_enable! {
                 syscall.bsd_syscall(num, args).await
@@ -2745,15 +2801,12 @@ async fn handle_user_trap(
         // A 32-bit process speaks the i386 numbering, which is a different
         // table and not an offset: its `write` is 4, and 4 natively is `stat`.
         #[cfg(target_arch = "x86_64")]
-        if thread.proc().linux().abi().is_32bit() {
+        if linux_proc.abi().is_32bit() {
             let ret = run_with_irq_enable! {
                 syscall.compat32_syscall(num as u32, args).await as usize
             };
             thread.with_context(|ctx| ctx.set_field(UserContextField::ReturnValue, ret))?;
-            // No restart bookkeeping yet: a 32-bit process has no signal
-            // frames to be interrupted into (see `linux_syscall::compat32`),
-            // so there is nothing a restart could restart from.
-            return Ok(None);
+            return Ok(Interrupted::after_i386(num, &args, ret));
         }
         #[cfg(feature = "zircon-gateway")]
         if let Some(zx_num) = zircon_gateway_number(num) {
@@ -2857,7 +2910,7 @@ async fn handle_user_trap(
         // A syscall a userspace server answers: the kernel sends it there and
         // gives back what it says, or runs it here if it says so.
         #[cfg(feature = "zircon-gateway")]
-        if let Some(redirect) = thread.proc().linux().syscall_redirect().get() {
+        if let Some(redirect) = linux_proc.syscall_redirect().get() {
             if redirect.covers(num) {
                 use linux_object::error::LxError;
                 use linux_object::process::syscall_redirect::Forwarded;
@@ -2893,9 +2946,19 @@ async fn handle_user_trap(
             syscall.syscall(num as u32, args).await as usize
         };
         trace!("Syscall ret: {} -> {:x}", num as u32, ret);
-        thread.with_context(|ctx| ctx.set_field(UserContextField::ReturnValue, ret))?;
-        #[cfg(not(feature = "libos"))]
-        honour_wake_preempt_on_syscall_exit(thread).await;
+        // The way back out in one acquisition of the thread's lock, when
+        // nothing stands between writing the return value and taking the
+        // context back for user mode: see `syscall_exit_is_quiet`. `run_user`
+        // then skips `wait_for_run`, which would have taken the lock again
+        // only to answer the same. Otherwise the long way, as before.
+        if syscall_exit_is_quiet(thread) {
+            *resume = thread
+                .with_context_then_take(|ctx| ctx.set_field(UserContextField::ReturnValue, ret))?;
+        } else {
+            thread.with_context(|ctx| ctx.set_field(UserContextField::ReturnValue, ret))?;
+            #[cfg(not(feature = "libos"))]
+            honour_wake_preempt_on_syscall_exit(thread).await;
+        }
         return Ok(Interrupted::after(num, &args, ret));
     }
 
@@ -3287,6 +3350,21 @@ impl Interrupted {
         })
     }
 
+    /// [`Self::after`] for a 32-bit process's syscall: the rules are asked
+    /// in native numbers, and what is made again is the i386 number (0 for
+    /// `restart_syscall`), which is what goes back in `eax`. It used to be
+    /// nothing at all, so `SA_RESTART` and a stop/continue handed 32-bit
+    /// programs `EINTR` from `read`, `waitpid` and `nanosleep`.
+    #[cfg(target_arch = "x86_64")]
+    fn after_i386(num: usize, args: &[usize; 6], ret: usize) -> Option<Self> {
+        use linux_syscall::compat32::restart::{restart_number32, restart_view};
+        let (native, nargs) = restart_view(num as u32, args)?;
+        Self::after(native as usize, &nargs, ret).map(|call| Self {
+            num: restart_number32(num as u32, native, &nargs) as usize,
+            ..call
+        })
+    }
+
     /// A handler is about to be entered over the syscall `slot` holds, if
     /// any: with `SA_RESTART` the syscall is made again when the handler
     /// returns, and without it, it stays cut short. Either way the slot is
@@ -3460,291 +3538,7 @@ mod gateway_tests;
 mod serve_tests;
 
 #[cfg(test)]
-mod park_tests {
-    //! The one place in the kernel that knows a thread has stopped running:
-    //! the poll of the syscall future answering `Pending`. `MarkBlocked` wraps
-    //! it, so both the reported thread state and the timeslice hang off these
-    //! two transitions, and nothing drove the future itself.
-
-    use super::*;
-    use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
-    use zircon_object::task::{Job, ThreadFn};
-
-    fn noop_waker() -> Waker {
-        unsafe fn clone(_: *const ()) -> RawWaker {
-            RawWaker::new(core::ptr::null(), &VTABLE)
-        }
-        unsafe fn noop(_: *const ()) {}
-        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
-        unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) }
-    }
-
-    /// A thread that has not been `start`ed, so it is `New` and the generic
-    /// blocked marker will not take on it.
-    ///
-    /// That is not a corner the tests have to dodge, it is the case that
-    /// matters: `set_blocked` defers to whatever owns the state, so it also
-    /// answers false for a thread parked in a futex, a channel or a port wait
-    /// -- the commonest parks there are. The slice accounting has to see those
-    /// too, which is why it rides its own flag instead of `marked`.
-    fn a_thread() -> Arc<Thread> {
-        let root = Job::root();
-        let proc = Process::create(&root, "proc").expect("un proceso");
-        Thread::create(&proc, "thread").expect("un hilo")
-    }
-
-    /// A syscall that parks `pending` times before it answers.
-    struct ParksThenAnswers {
-        pending: usize,
-    }
-
-    impl Future for ParksThenAnswers {
-        type Output = usize;
-        fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<usize> {
-            if self.pending == 0 {
-                return Poll::Ready(42);
-            }
-            self.pending -= 1;
-            Poll::Pending
-        }
-    }
-
-    fn poll_once<F: Future>(fut: Pin<&mut F>) -> Poll<F::Output> {
-        let waker = noop_waker();
-        fut.poll(&mut Context::from_waker(&waker))
-    }
-
-    #[test]
-    fn a_syscall_that_answers_at_once_never_looks_like_a_park() {
-        let t = a_thread();
-        // The common case by a wide margin: `getpid`, a `read` off a warm page
-        // cache, a `write` to a pipe with room. It must cost nothing, and above
-        // all it must not earn the thread a fresh slice -- a loop of them would
-        // then never be preempted.
-        let mut fut = MarkBlocked::new(&t, ParksThenAnswers { pending: 0 });
-        let fut = unsafe { Pin::new_unchecked(&mut fut) };
-        assert_eq!(poll_once(fut), Poll::Ready(42));
-        assert!(
-            !t.sched_is_parked(),
-            "un syscall que contesta a la primera queda marcado como aparcado"
-        );
-    }
-
-    #[test]
-    fn a_syscall_that_parks_says_so_even_when_the_blocked_marker_does_not_take() {
-        let t = a_thread();
-        let mut fut = MarkBlocked::new(&t, ParksThenAnswers { pending: 1 });
-        let mut fut = unsafe { Pin::new_unchecked(&mut fut) };
-
-        assert_eq!(poll_once(fut.as_mut()), Poll::Pending);
-        assert_ne!(
-            t.state(),
-            ThreadState::Blocked,
-            "este hilo tenia que ser de los que el marcador generico no coge"
-        );
-        assert!(
-            t.sched_is_parked(),
-            "el hilo se duerme sin que la contabilidad del slice se entere"
-        );
-
-        assert_eq!(poll_once(fut.as_mut()), Poll::Ready(42));
-        assert!(
-            !t.sched_is_parked(),
-            "el hilo despierta y sigue contando como aparcado, asi que el \
-             siguiente poll se regalaria otro slice"
-        );
-    }
-
-    #[test]
-    fn the_thread_gets_a_fresh_slice_the_moment_it_is_polled_again() {
-        let t = a_thread();
-        // Deja el slice corriendo, como el hilo que estaba en la CPU.
-        t.tick_should_preempt();
-        let mut fut = MarkBlocked::new(&t, ParksThenAnswers { pending: 1 });
-        let mut fut = unsafe { Pin::new_unchecked(&mut fut) };
-
-        assert_eq!(poll_once(fut.as_mut()), Poll::Pending);
-        // Aqui el hilo duerme lo que sea: un `read` de disco, un futex, un
-        // `nanosleep`. Vuelve con la fecha limite de antes de dormirse, y lo
-        // que la suelta es este segundo poll.
-        assert_eq!(poll_once(fut.as_mut()), Poll::Ready(42));
-        assert!(
-            !t.tick_should_preempt(),
-            "el primer tick tras despertar le quita la CPU"
-        );
-    }
-
-    #[test]
-    fn a_wait_cancelled_while_parked_does_not_leave_the_flag_behind() {
-        let t = a_thread();
-        {
-            let mut fut = MarkBlocked::new(&t, ParksThenAnswers { pending: 1 });
-            let mut fut = unsafe { Pin::new_unchecked(&mut fut) };
-            assert_eq!(poll_once(fut.as_mut()), Poll::Pending);
-            assert!(t.sched_is_parked());
-        }
-        // El hilo muere en mitad de la espera, o la llamada se cancela. El flag
-        // vive en el hilo y sobrevive al future: si se queda puesto, el proximo
-        // syscall que aparque se lo encuentra ya a true y nadie lo empareja.
-        assert!(
-            !t.sched_is_parked(),
-            "una espera cancelada deja el hilo marcado como aparcado para siempre"
-        );
-    }
-
-    #[test]
-    fn parking_twice_is_forgiven_twice() {
-        let t = a_thread();
-        let mut fut = MarkBlocked::new(&t, ParksThenAnswers { pending: 2 });
-        let mut fut = unsafe { Pin::new_unchecked(&mut fut) };
-
-        for _ in 0..2 {
-            assert_eq!(poll_once(fut.as_mut()), Poll::Pending);
-            assert!(t.sched_is_parked());
-        }
-        assert_eq!(poll_once(fut.as_mut()), Poll::Ready(42));
-        assert!(
-            !t.sched_is_parked(),
-            "dos aparcadas seguidas dejan la marca puesta"
-        );
-        assert!(!t.tick_should_preempt());
-    }
-
-    // ---- and the other half: the state on the THREAD ---------------------
-    //
-    // Everything above drives `MarkBlocked` over a `New` thread, which is how
-    // the `parked` flag gets tested on its own: `set_blocked` refuses to move
-    // anything but `Running`, so the generic mark never takes and only the
-    // slice bookkeeping is left to look at. The cost is that nothing reached
-    // the other half of the same `poll` -- `ThreadState::Blocked`, the field
-    // `/proc/<pid>/status` and `ZX_INFO_THREAD` read. Mutation says so: the
-    // unmark on resume and the unmark in `Drop` can each be deleted whole and
-    // the four tests above stay green.
-
-    type Body = Pin<Box<dyn Future<Output = ()> + Send>>;
-
-    /// Run `body` on a thread that has been `start`ed, so it is `Running` and
-    /// the generic blocked marker DOES take on it.
-    ///
-    /// `start` stamps the thread `Running` and then calls `body`
-    /// SYNCHRONOUSLY, before the future it returns is spawned -- so the
-    /// assertions go inside `body`, where a panic is the test failing.
-    fn on_a_running_thread(body: ThreadFn) {
-        let proc = Process::create(&Job::root(), "proc").expect("un proceso");
-        Thread::create(&proc, "thread")
-            .expect("un hilo")
-            .start(body)
-            .expect("un hilo recien creado arranca");
-    }
-
-    /// Hand the `CurrentThread` back. Dropping one terminates its thread, so
-    /// it is kept alive until the body's own future runs.
-    fn gone(ct: CurrentThread) -> Body {
-        Box::pin(async move { drop(ct) })
-    }
-
-    /// A syscall that parks has to say so on the thread, and the poll that
-    /// answers has to take it back.
-    ///
-    /// Clearing only the local bool would leave the thread reading `Blocked`
-    /// while it is on the CPU: `S (sleeping)` in `/proc/<pid>/status` for a
-    /// task that is running, which is the exact confusion `set_blocked` was
-    /// added to end.
-    #[test]
-    fn a_thread_that_wakes_up_is_running_again_on_the_thread_itself() {
-        fn body(ct: CurrentThread) -> Body {
-            let t = ct.inner();
-            assert_eq!(t.state(), ThreadState::Running, "un hilo arrancado corre");
-
-            let mut fut = MarkBlocked::new(&t, ParksThenAnswers { pending: 1 });
-            let mut fut = unsafe { Pin::new_unchecked(&mut fut) };
-            assert_eq!(poll_once(fut.as_mut()), Poll::Pending);
-            assert_eq!(
-                t.state(),
-                ThreadState::Blocked,
-                "el hilo duerme en un syscall y sigue diciendo que corre"
-            );
-
-            assert_eq!(poll_once(fut.as_mut()), Poll::Ready(42));
-            assert_eq!(
-                t.state(),
-                ThreadState::Running,
-                "el hilo despierta y se queda bloqueado para siempre"
-            );
-            gone(ct)
-        }
-        on_a_running_thread(body);
-    }
-
-    /// The same unmark, owed by a syscall that never gets its second poll.
-    ///
-    /// A cancelled wait -- a `read` the thread is killed out of -- drops the
-    /// future while the mark is on the thread. The mark lives in the thread
-    /// and outlives the future, so `Drop` is the only thing that can give it
-    /// back, and a thread stuck at `Blocked` is one nothing will ever report
-    /// as running again.
-    #[test]
-    fn a_wait_cancelled_while_marked_gives_the_state_back() {
-        fn body(ct: CurrentThread) -> Body {
-            let t = ct.inner();
-            {
-                let mut fut = MarkBlocked::new(&t, ParksThenAnswers { pending: 1 });
-                let mut fut = unsafe { Pin::new_unchecked(&mut fut) };
-                assert_eq!(poll_once(fut.as_mut()), Poll::Pending);
-                assert_eq!(t.state(), ThreadState::Blocked);
-            }
-            assert_eq!(
-                t.state(),
-                ThreadState::Running,
-                "una espera cancelada deja el hilo bloqueado para siempre"
-            );
-            gone(ct)
-        }
-        on_a_running_thread(body);
-    }
-
-    /// Deferring is only half the contract: the marker must also not hand
-    /// back a state it never took.
-    ///
-    /// `set_blocked` answers whether it moved anything, and that answer is
-    /// what `marked` carries; a marker that assumes it took will unmark on the
-    /// way out and hand the thread to `Running` while whoever really owns the
-    /// wait is still in it.
-    ///
-    /// The owner is stood in for here by a bare `set_blocked(true)`, because
-    /// `Blocked` is the only state an unmark can actually move: a
-    /// `BlockedFutex` or `BlockedChannel` wait leaves a state `set_blocked`
-    /// refuses in both directions, so there the two guards hide each other.
-    /// What such a wait would lose is the `assert_eq!(inner.state, state)` on
-    /// the way out of `blocking_run`.
-    #[test]
-    fn a_marker_that_did_not_take_the_state_does_not_hand_it_back() {
-        fn body(ct: CurrentThread) -> Body {
-            let t = ct.inner();
-            // Somebody else is already waiting on this thread's behalf.
-            assert!(t.set_blocked(true), "el hilo corria, asi que la marca coge");
-
-            {
-                let mut fut = MarkBlocked::new(&t, ParksThenAnswers { pending: 1 });
-                let mut fut = unsafe { Pin::new_unchecked(&mut fut) };
-                assert_eq!(poll_once(fut.as_mut()), Poll::Pending);
-                assert_eq!(poll_once(fut.as_mut()), Poll::Ready(42));
-                assert_eq!(
-                    t.state(),
-                    ThreadState::Blocked,
-                    "el marcador generico devuelve un estado que no cogio"
-                );
-            }
-            assert_eq!(
-                t.state(),
-                ThreadState::Blocked,
-                "y su Drop lo devuelve igual"
-            );
-            gone(ct)
-        }
-        on_a_running_thread(body);
-    }
-}
+mod park_tests;
 
 #[cfg(test)]
 mod init_pid_and_backtrace_bounds_tests {
@@ -3860,6 +3654,20 @@ mod handler_return_address_tests {
     fn without_a_restorer_the_kernels_trampoline_is_used() {
         // What glibc, and any program issuing `rt_sigaction` itself, leaves.
         assert_eq!(handler_return_address(0, 0x7fff_0000), Some(0x7fff_0000));
+    }
+
+    #[test]
+    fn a_restorer_without_sa_restorer_is_ignored() {
+        // glibc's aarch64 `sigaction` leaves `sa_restorer` unset and does not
+        // pass `SA_RESTORER`: the field is stack garbage, never a return path.
+        use linux_object::signal::{SignalAction, SignalActionFlags};
+        let mut a = SignalAction {
+            restorer: 0x20000,
+            ..Default::default()
+        };
+        assert_eq!(super::given_restorer(&a), 0);
+        a.flags = SignalActionFlags::RESTORER;
+        assert_eq!(super::given_restorer(&a), 0x20000);
     }
 
     #[test]

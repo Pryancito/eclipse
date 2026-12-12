@@ -6,7 +6,7 @@
 //! place a program can learn an eventfd's count or the pid a pidfd names
 //! without consuming or waiting for anything.
 
-use super::ProcSelfFdDir;
+use super::FdListing;
 use crate::fs::file::File;
 use crate::fs::pseudo::Pseudo;
 use crate::fs::{FileDesc, OpenFlags};
@@ -35,14 +35,8 @@ fn fdinfo_inode(pid: u64, fd: FileDesc) -> usize {
 /// each descriptor, by number.
 pub struct ProcFdInfoDir {
     pub process: Arc<Process>,
-}
-
-impl ProcFdInfoDir {
-    fn fd_dir(&self) -> ProcSelfFdDir {
-        ProcSelfFdDir {
-            process: self.process.clone(),
-        }
-    }
+    /// The descriptor numbers this directory's listing walks.
+    pub listing: FdListing,
 }
 
 impl INode for ProcFdInfoDir {
@@ -83,10 +77,12 @@ impl INode for ProcFdInfoDir {
         match name {
             "." => Ok(Arc::new(ProcFdInfoDir {
                 process: self.process.clone(),
+                listing: Default::default(),
             })),
             ".." => Ok(crate::fs::procfs::pid_dir_inode(self.process.id())),
             _ => {
                 let fd = FileDesc::try_from(name).map_err(|_| FsError::EntryNotFound)?;
+                crate::fs::procfs::check_innards_of(&self.process)?;
                 self.process
                     .try_linux()
                     .ok_or(FsError::EntryNotFound)?
@@ -114,8 +110,16 @@ impl INode for ProcFdInfoDir {
         };
         Ok((meta, name))
     }
+    /// Listed as `/proc/<pid>/fd` is.
     fn get_entry(&self, id: usize) -> Result<String> {
-        self.fd_dir().get_entry(id)
+        match id {
+            0 => return Ok(String::from(".")),
+            1 => return Ok(String::from("..")),
+            _ => {}
+        }
+        crate::fs::procfs::check_innards_of(&self.process)?;
+        let fd: i32 = self.listing.nth(&self.process, id - 2)?.into();
+        Ok(alloc::format!("{}", fd))
     }
 }
 
@@ -132,6 +136,7 @@ pub struct FdInfo {
 
 impl FdInfo {
     fn render(&self) -> Result<String> {
+        crate::fs::procfs::check_innards_of(&self.process)?;
         let linux = self.process.try_linux().ok_or(FsError::EntryNotFound)?;
         let file = linux
             .get_file_like(self.fd)

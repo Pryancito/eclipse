@@ -69,6 +69,19 @@ impl CowFs {
         Ok(Some(s))
     }
 
+    /// [`atomic_write_supported`](Self::atomic_write_supported) through
+    /// `&self`; `None` when the inode's subvolume is not loaded.
+    pub fn atomic_write_supported_shared(&self, h: u64) -> Result<Option<bool>> {
+        let (sv, ino) = split(h);
+        let Some((root, item)) = self.root_shared(sv) else {
+            return Ok(None);
+        };
+        let i = self.inode_shared(root, item, ino)?;
+        Ok(Some(
+            i.kind() == FileKind::Regular && i.flags & FL_NOCOW as u64 == 0,
+        ))
+    }
+
     /// Move the nodes the shared calls read into the node cache, which they
     /// read without a lock (see `Store::adopt_shared`).
     pub fn adopt_shared(&mut self) {
@@ -98,6 +111,19 @@ impl CowFs {
         }
         let i = self.inode_shared(root, item, ino)?;
         if i.kind() != FileKind::Regular || super::frozen(&i) {
+            return Ok(None);
+        }
+        // The rest of what `write` refuses before it changes anything: a
+        // write kept for later must not be found wrong only at the flush,
+        // where its error has no caller to go to and the bytes are lost.
+        // An encrypted file whose keys are not at hand (`NoKey`, or keys
+        // the exclusive path derives first), a metadata reserve down to
+        // the commit's half (`NoSpace` from `growable`), and a mount that
+        // aborted its transaction (`Io`).
+        if self.aborted
+            || !self.sp.meta_headroom_now()
+            || (i.flags & FL_ENCRYPT as u64 != 0 && !self.keyring.files.contains_key(&(sv, ino)))
+        {
             return Ok(None);
         }
         Ok(Some(i.size))
@@ -270,6 +296,13 @@ impl CowFs {
             };
             if k.offset % BS != 0 {
                 return Err(Error::Corrupt("unaligned file extent"));
+            }
+            // As `extents_upto`.
+            if disk
+                .checked_add(blocks)
+                .is_none_or(|end| end > self.sp.alloc.end())
+            {
+                return Err(Error::Corrupt("file extent past the end"));
             }
             let e = Ext {
                 lblk: k.offset / BS,

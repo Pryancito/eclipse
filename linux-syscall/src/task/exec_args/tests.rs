@@ -154,3 +154,20 @@ fn the_walk_says_e2big_where_the_check_would_and_before_copying_it() {
         Err(kernel_hal::user::Error::TooBig)
     );
 }
+
+#[test]
+fn the_exec_log_line_formats_at_most_its_cap_of_argv() {
+    let short = strings(&["ls", "-l"]);
+    assert_eq!(argv_for_log(&short), format!("{:?}", short));
+    // A glob expanded to thousands of paths, and one huge argument: the
+    // line is cut at the cap (on a character boundary) and says how many
+    // arguments there were.
+    let many: Vec<String> = (0..10_000).map(|i| format!("dir/file-{}", i)).collect();
+    let line = argv_for_log(&many);
+    assert!(line.len() <= ARGV_LOG_CAP + 32, "{} bytes", line.len());
+    assert!(line.ends_with("... (10000 args)"), "{}", line);
+    let huge = vec![String::from("x"), "\u{e9}".repeat(100_000)];
+    let line = argv_for_log(&huge);
+    assert!(line.len() <= ARGV_LOG_CAP + 32, "{} bytes", line.len());
+    assert!(line.ends_with("... (2 args)"), "{}", line);
+}

@@ -36,6 +36,7 @@ fn entry(proc: &Arc<Process>, file: Arc<dyn FileLike>) -> (String, FileType, u16
     let fd: i32 = proc.linux().add_file(file).unwrap().into();
     let dir = ProcSelfFdDir {
         process: proc.clone(),
+        listing: Default::default(),
     };
     let link = dir.find(&fd.to_string()).unwrap();
     let meta = link.metadata().unwrap();
@@ -120,6 +121,7 @@ fn listing_the_fd_directory_does_not_look_at_its_own_descriptor() {
     let proc = a_process(7712);
     let dir: Arc<dyn INode> = Arc::new(ProcSelfFdDir {
         process: proc.clone(),
+        listing: Default::default(),
     });
     let file = File::new(dir, OpenFlags::RDONLY, String::from("/proc/self/fd"));
     let fd: i32 = proc.linux().add_file(file.clone()).unwrap().into();

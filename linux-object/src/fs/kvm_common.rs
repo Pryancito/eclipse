@@ -122,19 +122,22 @@ pub fn set_memory_region(
     {
         return Err(LxError::EINVAL);
     }
+    let end = gpa.checked_add(size).ok_or(LxError::EINVAL)?;
     let gvmar = guest.vmar();
     let mut slots = slots.lock();
+    // Refused before the old slot goes, which a failed call keeps.
+    if size != 0
+        && slots
+            .iter()
+            .any(|(&n, s)| n != r.slot && gpa < s.gpa + s.size && s.gpa < end)
+    {
+        return Err(LxError::EEXIST);
+    }
     if let Some(old) = slots.remove(&r.slot) {
         gvmar.unmap(old.gpa, old.size)?;
     }
     if size == 0 {
         return Ok(0);
-    }
-    if slots
-        .values()
-        .any(|s| gpa < s.gpa + s.size && s.gpa < gpa + size)
-    {
-        return Err(LxError::EEXIST);
     }
     let perms = if r.flags & MEM_READONLY != 0 {
         MMUFlags::READ | MMUFlags::EXECUTE

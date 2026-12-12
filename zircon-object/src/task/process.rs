@@ -1892,6 +1892,14 @@ impl Process {
         self.inner.lock().threads.len()
     }
 
+    /// Whether thread `id` is still one of this process's threads, asked
+    /// without building [`thread_ids`](Self::thread_ids)'s `Vec`: a caller
+    /// that spins on the answer (`execve` waiting for a sibling to leave)
+    /// would otherwise allocate once per spin.
+    pub fn has_thread(&self, id: KoID) -> bool {
+        self.inner.lock().threads.iter().any(|t| t.id() == id)
+    }
+
     /// Get KoIDs of Threads.
     pub fn thread_ids(&self) -> Vec<KoID> {
         self.inner.lock().threads.iter().map(|t| t.id()).collect()
@@ -2690,6 +2698,11 @@ mod tests {
 
         let thread1 = Thread::create(&proc, "thread1").expect("failed to create thread");
         assert_eq!(proc.thread_ids(), vec![thread.id(), thread1.id()]);
+        assert!(proc.has_thread(thread.id()) && proc.has_thread(thread1.id()));
+        assert!(
+            !proc.has_thread(proc.id()),
+            "a process is not its own thread"
+        );
     }
 
     #[test]

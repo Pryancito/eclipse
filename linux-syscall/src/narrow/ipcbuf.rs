@@ -122,6 +122,7 @@ impl From<IpcPerm32> for IpcPerm {
             cgid: p.cgid,
             mode: p.mode,
             __seq: p.seq,
+            __pad0: 0,
             __pad1: 0,
             __pad2: 0,
         }

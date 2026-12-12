@@ -133,6 +133,44 @@ pub(super) fn pointer_size(_abi: linux_object::process::Abi) -> usize {
     size_of::<usize>()
 }
 
+/// The most `argv` text one `EXECVE[...]` log line carries.
+///
+/// The ring truncates a line to 512 bytes anyway; formatting the whole
+/// `argv` first (up to 6 MiB, see [`ARG_CEILING`]) only to throw nearly all
+/// of it away cost a large allocation and a copy on every exec.
+pub(super) const ARGV_LOG_CAP: usize = 480;
+
+/// `argv` as `{:?}` would print it, cut at [`ARGV_LOG_CAP`] bytes and ending
+/// with how many arguments there were when it is cut. Never formats more
+/// than the cap, however long the arguments are.
+pub(super) fn argv_for_log(args: &[String]) -> String {
+    use core::fmt::Write;
+    /// A sink that takes [`ARGV_LOG_CAP`] bytes and then refuses.
+    struct Capped(String);
+    impl Write for Capped {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let room = ARGV_LOG_CAP - self.0.len();
+            if s.len() <= room {
+                self.0.push_str(s);
+                return Ok(());
+            }
+            let mut cut = room;
+            while !s.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            self.0.push_str(&s[..cut]);
+            Err(core::fmt::Error)
+        }
+    }
+    let mut out = Capped(String::with_capacity(ARGV_LOG_CAP + 32));
+    if write!(out, "{:?}", args).is_ok() {
+        return out.0;
+    }
+    let mut line = out.0;
+    let _ = write!(line, "... ({} args)", args.len());
+    line
+}
+
 #[cfg(test)]
 mod abi_tests;
 #[cfg(test)]

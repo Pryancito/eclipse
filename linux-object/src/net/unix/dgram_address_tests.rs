@@ -174,3 +174,37 @@ async fn a_full_target_holds_pollout_until_it_drains() {
         Ok(16)
     );
 }
+
+/// A read with nowhere to put the sender's name (`read(2)`, `recvfrom`
+/// without `src_addr`) builds none, which on a stream saved a `String`
+/// clone per read under the socket's lock. It still moves past the senders
+/// of what it read, so the next read that asks names the right one.
+#[async_std::test]
+async fn a_nameless_read_builds_no_name_and_keeps_the_senders_in_step() {
+    let nameless = RecvFlags {
+        nameless: true,
+        ..RecvFlags::NONE
+    };
+    let (a, b) = (UnixSocketState::new(), UnixSocketState::new());
+    b.set_path("/run/dgram-test-nameless".into());
+    UnixSocketState::connect_pair(&a, &b);
+    Socket::write(&*b, b"hi", None).unwrap();
+    let mut buf = [0u8; 8];
+    let (n, who, _) = Socket::recv_msg(&*a, &mut buf, nameless).await;
+    assert_eq!(n, Ok(2));
+    assert!(matches!(who, Endpoint::Unix(ref p) if p.is_empty()));
+    Socket::write(&*b, b"again", None).unwrap();
+    assert_eq!(FileLike::read(&*a, &mut buf).await, Ok(5));
+
+    let rx = bound("/run/dgram-test-k", SocketType::SOCK_DGRAM);
+    let one = bound("/run/dgram-test-l", SocketType::SOCK_DGRAM);
+    let two = bound("/run/dgram-test-m", SocketType::SOCK_DGRAM);
+    Socket::write(&*one, b"1", to("/run/dgram-test-k")).unwrap();
+    Socket::write(&*two, b"2", to("/run/dgram-test-k")).unwrap();
+    let (n, who, _) = Socket::recv_msg(&*rx, &mut buf, nameless).await;
+    assert_eq!(n, Ok(1));
+    assert!(matches!(who, Endpoint::Unix(ref p) if p.is_empty()));
+    let (n, who) = Socket::read(&*rx, &mut buf).await;
+    assert_eq!(n, Ok(1));
+    assert!(matches!(who, Endpoint::Unix(ref p) if p == "/run/dgram-test-m"));
+}

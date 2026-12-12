@@ -369,6 +369,7 @@ impl SemArray {
                     __seq: 0,
                     __pad1: 0,
                     __pad2: 0,
+                    __pad0: Default::default(),
                 },
                 otime: 0,
                 ctime: TimeSpec::now().sec,

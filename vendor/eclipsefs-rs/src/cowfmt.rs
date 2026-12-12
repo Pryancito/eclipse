@@ -379,7 +379,10 @@ impl SuperV4 {
         }
         if sb.journal_blocks < MIN_JOURNAL_BLOCKS
             || sb.journal_start < 2
-            || sb.journal_start + sb.journal_blocks as u64 > sb.total_blocks.min(GROUP_BLOCKS)
+            || sb
+                .journal_start
+                .checked_add(sb.journal_blocks as u64)
+                .is_none_or(|end| end > sb.total_blocks.min(GROUP_BLOCKS))
         {
             return Err(Error::Corrupt("journal location"));
         }
@@ -652,15 +655,30 @@ impl FileExtent {
 
 /// Data blocks an item references (for reference counting).
 /// A compressed piece references every block of its extent.
+///
+/// Only an item [`FileExtent::decode`] accepts references anything: the
+/// callers (unlink, snapshot deletion, fsck, repair) walk the range block by
+/// block, and a forged length of 2^48 blocks hung them for good. A damaged
+/// item references nothing here; reading it is what reports it.
 pub fn extent_of(k: &Key, d: &[u8]) -> Option<(u64, u64)> {
     if k.ty != EXTENT_DATA {
         return None;
     }
-    match (d.first(), d.len()) {
-        (Some(&(EXT_REG | EXT_PREALLOC)), EXT_REG_SIZE)
-        | (Some(&EXT_COMPRESSED), EXT_COMP_SIZE) => Some((le64(d, 8), le64(d, 16))),
-        _ => None,
-    }
+    let (disk, blocks) = match (d.first(), d.len()) {
+        (Some(&(EXT_REG | EXT_PREALLOC)), EXT_REG_SIZE) if d[1] == 0 => {
+            let blocks = le64(d, 16);
+            (blocks != 0 && blocks <= MAX_EXTENT_BLOCKS).then_some(())?;
+            (le64(d, 8), blocks)
+        }
+        (Some(&EXT_COMPRESSED), EXT_COMP_SIZE) => {
+            let disk_blocks = le64(d, 16);
+            (disk_blocks != 0 && disk_blocks < ZCHUNK).then_some(())?;
+            (le64(d, 8), disk_blocks)
+        }
+        _ => return None,
+    };
+    disk.checked_add(blocks)?;
+    Some((disk, blocks))
 }
 
 // ---------------------------------------------------------------------------
@@ -1046,9 +1064,18 @@ mod tests {
         ];
         let e = encode_xattrs(&list);
         assert_eq!(decode_xattrs(&e).unwrap(), list);
-        assert!(decode_xattrs(&e[..e.len() - 1]).is_err());
-        assert!(decode_xattrs(&[]).is_err());
-        assert!(decode_xattrs(&[0, 0, 1, 0, 9]).is_err());
+        assert_eq!(
+            decode_xattrs(&e[..e.len() - 1]).err(),
+            Some(Error::Corrupt("xattr item"))
+        );
+        assert_eq!(
+            decode_xattrs(&[]).err(),
+            Some(Error::Corrupt("empty xattr item"))
+        );
+        assert_eq!(
+            decode_xattrs(&[0, 0, 1, 0, 9]).err(),
+            Some(Error::Corrupt("xattr item"))
+        );
     }
 
     #[test]
@@ -1086,13 +1113,25 @@ mod tests {
         assert_eq!(CsumBucket::lookup(&e, 9).unwrap(), Some(0xDEAD_BEEF));
         assert_eq!(CsumBucket::lookup(&e, 8).unwrap(), None);
         assert_eq!(CsumBucket::lookup(&e, 200).unwrap(), None);
-        assert!(CsumBucket::lookup(&e, 256).is_err());
+        assert_eq!(
+            CsumBucket::lookup(&e, 256).err(),
+            Some(Error::Corrupt("checksum item"))
+        );
         // A present bit past the stored checksums, or a ragged length.
         let mut bad = e.clone();
         bad[20] = 1;
-        assert!(CsumBucket::decode(&bad).is_err());
-        assert!(CsumBucket::decode(&e[..33]).is_err());
-        assert!(CsumBucket::decode(&[0; 10]).is_err());
+        assert_eq!(
+            CsumBucket::decode(&bad).err(),
+            Some(Error::Corrupt("checksum item"))
+        );
+        assert_eq!(
+            CsumBucket::decode(&e[..33]).err(),
+            Some(Error::Corrupt("checksum item"))
+        );
+        assert_eq!(
+            CsumBucket::decode(&[0; 10]).err(),
+            Some(Error::Corrupt("checksum item"))
+        );
     }
 
     fn sb() -> SuperV4 {
@@ -1126,14 +1165,27 @@ mod tests {
         for at in [0usize, 13, 30, 100, 150, 170, 507, 508] {
             let mut c = b.clone();
             c[at] ^= 1;
-            assert!(SuperV4::decode(&c).is_err(), "byte {}", at);
+            assert!(
+                matches!(
+                    SuperV4::decode(&c).err(),
+                    Some(Error::BadSuperblock | Error::Corrupt("superblock checksum"))
+                ),
+                "byte {}",
+                at
+            );
         }
         let mut bad = sb();
         bad.root.gen = 8;
-        assert!(SuperV4::decode(&bad.encode()).is_err());
+        assert_eq!(
+            SuperV4::decode(&bad.encode()).err(),
+            Some(Error::Corrupt("superblock fields"))
+        );
         let mut bad = sb();
         bad.journal_start = 990;
-        assert!(SuperV4::decode(&bad.encode()).is_err());
+        assert_eq!(
+            SuperV4::decode(&bad.encode()).err(),
+            Some(Error::Corrupt("journal location"))
+        );
     }
 
     #[test]
@@ -1144,8 +1196,14 @@ mod tests {
         i.otime = (1, 2);
         assert_eq!(InodeItem::decode(&i.encode()).unwrap(), i);
         assert_eq!(i.kind(), FileKind::Dir);
-        assert!(InodeItem::decode(&[0u8; INODE_ITEM_SIZE]).is_err());
-        assert!(InodeItem::decode(&[0u8; 10]).is_err());
+        assert_eq!(
+            InodeItem::decode(&[0u8; INODE_ITEM_SIZE]).err(),
+            Some(Error::Corrupt("inode mode"))
+        );
+        assert_eq!(
+            InodeItem::decode(&[0u8; 10]).err(),
+            Some(Error::Corrupt("inode item size"))
+        );
 
         for e in [
             FileExtent::Inline(vec![1, 2, 3]),
@@ -1157,8 +1215,14 @@ mod tests {
         ] {
             assert_eq!(FileExtent::decode(&e.encode()).unwrap(), e);
         }
-        assert!(FileExtent::decode(&FileExtent::Reg { disk: 1, blocks: 0 }.encode()).is_err());
-        assert!(FileExtent::decode(&[7]).is_err());
+        assert_eq!(
+            FileExtent::decode(&FileExtent::Reg { disk: 1, blocks: 0 }.encode()).err(),
+            Some(Error::Corrupt("file extent length"))
+        );
+        assert_eq!(
+            FileExtent::decode(&[7]).err(),
+            Some(Error::Corrupt("file extent item"))
+        );
         let k = Key::new(300, EXTENT_DATA, 0);
         assert_eq!(
             extent_of(&k, &FileExtent::Reg { disk: 9, blocks: 2 }.encode()),
@@ -1168,6 +1232,17 @@ mod tests {
             extent_of(&k, &FileExtent::Inline(vec![0; 24]).encode()),
             None
         );
+        // What `decode` refuses references nothing (a forged length made
+        // unlink walk 2^48 blocks).
+        for (disk, blocks) in [(9, 0), (9, MAX_EXTENT_BLOCKS + 1), (u64::MAX, 2)] {
+            let mut b = FileExtent::Reg { disk: 9, blocks: 1 }.encode();
+            b[8..16].copy_from_slice(&disk.to_le_bytes());
+            b[16..24].copy_from_slice(&blocks.to_le_bytes());
+            assert_eq!(extent_of(&k, &b), None, "{disk} {blocks}");
+        }
+        let mut b = FileExtent::Reg { disk: 9, blocks: 1 }.encode();
+        b[1] = 1;
+        assert_eq!(extent_of(&k, &b), None);
 
         let list = vec![
             DirEnt {
@@ -1185,7 +1260,10 @@ mod tests {
         ];
         assert_eq!(decode_dir_item(&encode_dir_item(&list)).unwrap(), list);
         let enc = encode_dir_item(&list);
-        assert!(decode_dir_item(&enc[..enc.len() - 1]).is_err());
+        assert_eq!(
+            decode_dir_item(&enc[..enc.len() - 1]).err(),
+            Some(Error::Corrupt("directory item name"))
+        );
 
         let r = RootItem {
             root: Root {

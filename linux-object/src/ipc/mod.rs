@@ -92,6 +92,9 @@ pub struct IpcPerm {
     pub mode: u32,
     /// Sequence number
     pub __seq: u32,
+    /// The alignment hole before `__pad1`, zeroed rather than copied out
+    /// from the kernel stack inside every `*id_ds`.
+    pub __pad0: u32,
     /// pad1
     pub __pad1: usize,
     /// pad2

@@ -18,7 +18,11 @@ fn gen_vector_asm() -> Result<()> {
     for i in 0..256 {
         writeln!(f, ".global vector{}", i)?;
         writeln!(f, "vector{}:", i)?;
-        if !(i == 8 || (10..=14).contains(&i) || i == 17) {
+        // The exceptions for which the CPU pushes an error code itself:
+        // #DF 8, #TS..#PF 10-14, #AC 17, #CP 21, #VC 29, #SX 30. A stub
+        // that pushed a dummy for one of them would shift the frame by a
+        // word, so the handler read the error code as the vector number.
+        if !(i == 8 || (10..=14).contains(&i) || i == 17 || i == 21 || i == 29 || i == 30) {
             writeln!(f, "\tpush 0")?;
         }
         writeln!(f, "\tpush {}", i)?;

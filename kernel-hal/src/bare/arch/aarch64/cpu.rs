@@ -90,16 +90,45 @@ hal_fn_impl! {
             TOPOLOGY.count() as u8
         }
 
+        /// PSCI `SYSTEM_RESET`. This was `SYSTEM_OFF`, so a Linux
+        /// `reboot(RESTART)` powered the machine off. Every QEMU invocation
+        /// that ends a test run through `reset` (`baremetal-test`, the
+        /// panic tail) passes `-no-reboot`, which turns a reset into an exit
+        /// just as it does a power-off.
         fn reset() -> ! {
-            info!("shutdown...");
-            let psci_system_off = 0x8400_0008_usize;
-            unsafe {
-                core::arch::asm!(
-                    "hvc #0",
-                    in("x0") psci_system_off
-                );
-            }
-            unreachable!()
+            info!("resetting...");
+            psci_system_call(PSCI_SYSTEM_RESET)
         }
+
+        fn power_off() -> ! {
+            info!("shutdown...");
+            psci_system_call(PSCI_SYSTEM_OFF)
+        }
+    }
+}
+
+/// PSCI 0.2 `SYSTEM_OFF` and `SYSTEM_RESET` (SMC32 function ids).
+const PSCI_SYSTEM_OFF: usize = 0x8400_0008;
+const PSCI_SYSTEM_RESET: usize = 0x8400_0009;
+
+/// Make a PSCI call that does not return, through the HVC conduit QEMU's
+/// `virt` uses (as `smp::psci_cpu_on` does). If firmware refuses, park.
+fn psci_system_call(function: usize) -> ! {
+    // SAFETY: a PSCI call with no memory operands. SMCCC lets the callee
+    // corrupt x0-x17, so all of them are declared clobbered.
+    unsafe {
+        core::arch::asm!(
+            "hvc #0",
+            inout("x0") function => _,
+            out("x1") _, out("x2") _, out("x3") _, out("x4") _, out("x5") _,
+            out("x6") _, out("x7") _, out("x8") _, out("x9") _, out("x10") _,
+            out("x11") _, out("x12") _, out("x13") _, out("x14") _,
+            out("x15") _, out("x16") _, out("x17") _,
+            options(nostack),
+        );
+    }
+    loop {
+        // SAFETY: waits for an interrupt; no operands.
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack)) };
     }
 }

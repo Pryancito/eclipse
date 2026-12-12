@@ -161,6 +161,10 @@ struct UnixInner {
     is_listening: bool,
     /// Pending connections waiting for accept()
     accept_queue: VecDeque<Arc<UnixSocketState>>,
+    /// `listen(2)`'s backlog (`sk_max_ack_backlog`), already clamped to
+    /// `somaxconn`: the queue is full once it holds MORE than this
+    /// (`unix_recvq_full`), and a connect then waits or gets `EAGAIN`.
+    backlog: usize,
     /// True once a successful connect() has completed both ends
     connected: bool,
     /// True when the peer has closed / disconnected
@@ -171,6 +175,20 @@ struct UnixInner {
     /// `SO_PEERCRED` (seatd reads it to authorize a Wayland client). `0` until
     /// set by `sys_socket`.
     owner_pid: i32,
+    /// The `struct ucred` this end shows its peer (`init_peercred`), taken
+    /// from the caller at `listen`, at a client's `connect` and at
+    /// `socketpair`. A snapshot, as Linux's `sk_peer_cred` is: reading the
+    /// owner's credentials back when asked let a client connect, `exec` a
+    /// setuid binary and be seen as root by a daemon that checks
+    /// `SO_PEERCRED`.
+    cred: Option<[u8; 12]>,
+    /// The `(dev, inode)` of the filesystem node `bind` made for this
+    /// socket's pathname, which a `connect` or `sendto` by that name must
+    /// find there: an unlinked or replaced node no longer reaches it.
+    fs_node: Option<(usize, usize)>,
+    /// The peer's `cred` as it was when the two were wired: what
+    /// `SO_PEERCRED` answers, even after the peer is gone.
+    peer_cred: Option<[u8; 12]>,
     /// File descriptors handed to us by the peer via `SCM_RIGHTS`. Each batch is
     /// tagged with the `total_written` stream offset at which it was attached
     /// (the end of the carrying message's bytes), so a `recvmsg` only receives
@@ -259,6 +277,20 @@ const ROOM_WAITERS_MAX: usize = 64;
 /// burst left behind.
 const BUFFER_KEPT: usize = 64 * 1024;
 
+/// The backlog of a listener that was given none (`listen` called without
+/// `listen_backlog`): Linux's `somaxconn`, which is what any larger one is
+/// clamped to.
+const DEFAULT_BACKLOG: usize = 4096;
+
+/// Whether a connect waiting on a full listener (`unix_wait_for_peer`)
+/// should look again: the queue has room, or there is no listener left to
+/// wait for, which the next look answers with its errno.
+fn accept_room(listener: &UnixInner) -> bool {
+    !listener.is_listening
+        || listener.read_closed
+        || listener.accept_queue.len() <= listener.backlog
+}
+
 /// How often a datagram sender left off a full target's `room_waiters`
 /// looks for room again.
 const ROOM_RETRY: Duration = Duration::from_millis(10);
@@ -268,6 +300,15 @@ const ROOM_RETRY: Duration = Duration::from_millis(10);
 /// on purpose: a socket with one writer only ever holds a single record, and a
 /// deep queue only happens when several processes alternate on one end.
 const PENDING_CREDS_SOFT_MAX: usize = 16;
+
+/// `struct ucred` as its bytes: `pid`, `uid`, `gid`.
+fn ucred_bytes((pid, uid, gid): (i32, u32, u32)) -> [u8; 12] {
+    let mut rec = [0u8; 12];
+    for (i, w) in [pid as u32, uid, gid].iter().enumerate() {
+        rec[i * 4..i * 4 + 4].copy_from_slice(&w.to_ne_bytes());
+    }
+    rec
+}
 
 /// Record that a message of `need` bytes waits for room in `queue`,
 /// keeping the smallest such need (`UnixInner::msg_room_need`).
@@ -400,11 +441,15 @@ impl Default for UnixSocketState {
                 eventbus: EventBus::default(),
                 is_listening: false,
                 accept_queue: VecDeque::new(),
+                backlog: DEFAULT_BACKLOG,
                 connected: false,
                 peer_closed: false,
                 read_closed: false,
                 write_closed: false,
                 owner_pid: 0,
+                cred: None,
+                fs_node: None,
+                peer_cred: None,
                 pending_fds: VecDeque::new(),
                 passcred: false,
                 reuse_addr: false,
@@ -436,6 +481,16 @@ impl UnixSocketState {
         self.inner.lock().owner_pid = pid;
     }
 
+    /// Take the caller's credentials as the ones this end shows its peer
+    /// (`init_peercred`): at `listen`, at a client's `connect`, at
+    /// `socketpair`. Outside a process (the kernel's own sockets) nothing
+    /// is taken.
+    pub fn snapshot_cred(&self) {
+        if let Some(cred) = crate::process::current_ucred().map(ucred_bytes) {
+            self.inner.lock().cred = Some(cred);
+        }
+    }
+
     /// Record the `type` this socket was requested with (see `UnixInner::sock_type`).
     pub fn set_socket_type(&self, sock_type: SocketType) {
         self.inner.lock().sock_type = sock_type;
@@ -451,11 +506,18 @@ impl UnixSocketState {
     /// Wire two sockets together bidirectionally.
     /// Must be called while neither inner lock is held.
     pub fn connect_pair(a: &Arc<Self>, b: &Arc<Self>) {
-        let a_name = a.inner.lock().path.clone();
-        let b_name = b.inner.lock().path.clone();
+        let (a_name, a_cred) = {
+            let ai = a.inner.lock();
+            (ai.path.clone(), ai.cred)
+        };
+        let (b_name, b_cred) = {
+            let bi = b.inner.lock();
+            (bi.path.clone(), bi.cred)
+        };
         {
             let mut ai = a.inner.lock();
             ai.peer_name = b_name;
+            ai.peer_cred = b_cred;
             ai.peer = Some(Arc::downgrade(&b.inner));
             ai.connected = true;
             // Do NOT latch WRITABLE on the eventbus. Stream sockets report
@@ -468,6 +530,7 @@ impl UnixSocketState {
         {
             let mut bi = b.inner.lock();
             bi.peer_name = a_name;
+            bi.peer_cred = a_cred;
             bi.peer = Some(Arc::downgrade(&a.inner));
             bi.connected = true;
         }
@@ -686,11 +749,7 @@ impl UnixSocketState {
                 _ => break,
             }
         }
-        if let Some((pid, uid, gid)) = crate::process::current_ucred() {
-            let mut rec = [0u8; 12];
-            for (i, w) in [pid as u32, uid, gid].iter().enumerate() {
-                rec[i * 4..i * 4 + 4].copy_from_slice(&w.to_ne_bytes());
-            }
+        if let Some(rec) = crate::process::current_ucred().map(ucred_bytes) {
             if pi.pending_creds.back().map(|(_, c)| *c) != Some(rec) {
                 pi.pending_creds.push_back((n_offset, rec));
             }
@@ -781,6 +840,18 @@ impl UnixSocketState {
     /// `EINVAL` left its name in the registry pointing at the winner's
     /// socket, with a slot of the cap gone for as long as it lived.
     pub fn bind_path(self: &Arc<Self>, path: String, owner: BindOwner) -> LxResult<()> {
+        self.bind_path_at(path, owner, None)
+    }
+
+    /// [`Self::bind_path`] for a pathname whose filesystem node `bind`
+    /// made: `fs_node` is recorded in the same step, so no `connect` finds
+    /// the name without it.
+    pub fn bind_path_at(
+        self: &Arc<Self>,
+        path: String,
+        owner: BindOwner,
+        fs_node: Option<(usize, usize)>,
+    ) -> LxResult<()> {
         let mut registry = REGISTRY.lock();
         let mut inner = self.inner.lock();
         if !inner.path.is_empty() {
@@ -788,7 +859,13 @@ impl UnixSocketState {
         }
         registry.insert(path.clone(), self, owner)?;
         inner.path = path;
+        inner.fs_node = fs_node;
         Ok(())
+    }
+
+    /// The filesystem node `bind` made for this socket, if any.
+    pub fn fs_node(&self) -> Option<(usize, usize)> {
+        self.inner.lock().fs_node
     }
 
     /// The listener a `connect()` to `path` must reach, with Linux's errno
@@ -886,7 +963,9 @@ impl UnixSocketState {
     /// (`unix_dgram_connect` has no `EISCONN`).
     pub fn connect_dgram(&self, path: &str) -> LxResult<()> {
         let target = Self::resolve_dgram(path, &self.inner)?;
+        let target_cred = target.inner.lock().cred;
         let mut inner = self.inner.lock();
+        inner.peer_cred = target_cred;
         inner.peer = Some(Arc::downgrade(&target.inner));
         inner.peer_closed = false;
         inner.connected = true;
@@ -897,9 +976,8 @@ impl UnixSocketState {
 
     /// Look up a registered socket by path.
     pub fn lookup(path: &str) -> Option<Arc<Self>> {
-        let mut registry = REGISTRY.lock();
-        registry.purge_dead();
-        registry.get(path)
+        // No sweep: a dead name does not upgrade (`Registry::get`).
+        REGISTRY.lock().get(path)
     }
 
     /// Remove a registration, but ONLY if its socket is already dead.
@@ -920,6 +998,93 @@ impl UnixSocketState {
         let mut registry = REGISTRY.lock();
         if registry.is_dead(path) {
             registry.remove(path);
+        }
+    }
+
+    /// `connect(2)` of a stream or seqpacket socket to the listener at
+    /// `path` (`unix_stream_connect`): build the server's end, wire it to
+    /// `client` and queue it for `accept`, all under the listener's lock,
+    /// so a full queue is seen by exactly the connects that would overfill
+    /// it. Wiring at connect time lets the client send its first bytes
+    /// (the X11 handshake, say) before the server accepts.
+    ///
+    /// A full queue (`unix_recvq_full`: more than the backlog) is `EAGAIN`
+    /// for a non-blocking client; a blocking one waits for an `accept` to
+    /// make room (`unix_wait_for_peer`), for `SO_SNDTIMEO` at most. The
+    /// queue used to take every connection: a loop of connect-and-close
+    /// against a listener that never accepts grew the kernel heap without
+    /// bound.
+    pub async fn connect_stream(client: &Arc<Self>, path: &str) -> LxResult<()> {
+        // What the server's end will report of us (`init_peercred(newsk)`
+        // in `unix_stream_connect`): who we are now, not later.
+        client.snapshot_cred();
+        let mut until = Until::default();
+        loop {
+            // `unix_find_other` matches the socket type before anything
+            // asks whether it listens: a stream connecting to a datagram
+            // socket's address is `EPROTOTYPE`, not `ECONNREFUSED`.
+            if let Some(other) = Self::lookup(path) {
+                if other.sock_type() != client.sock_type() {
+                    return Err(LxError::EPROTOTYPE);
+                }
+            }
+            // Already connected is `EISCONN`, a listener `EINVAL`.
+            client.may_connect()?;
+            let server = Self::resolve_listener(path)?;
+            let server_side = Self::new();
+            server_side.set_path(server.bound_path());
+            server_side.set_socket_type(server.sock_type());
+            // The client's SO_PEERCRED reads this end's owner. Left at 0 it
+            // named no process, so the client saw uid -1: Abyss's ec-ipc
+            // refuses a socket "owned by uid 4294967295, not 0".
+            server_side.set_owner_pid(server.owner_pid());
+            // `copy_peercred(sk, other)`: the client sees the credentials
+            // the listener took at `listen`.
+            let listener_cred = server.inner.lock().cred;
+            server_side.inner.lock().cred = listener_cred;
+            {
+                let mut si = server.inner.lock();
+                // `unix_stream_connect`: not listening any more, or shut
+                // down for reading, is `ECONNREFUSED`.
+                if !si.is_listening || si.read_closed {
+                    return Err(LxError::ECONNREFUSED);
+                }
+                if si.accept_queue.len() <= si.backlog {
+                    si.accept_queue
+                        .try_reserve(1)
+                        .map_err(|_| LxError::ENOMEM)?;
+                    // Locks the client and the new end, never the listener:
+                    // the client is neither listening nor connected, so no
+                    // path takes its lock and then this one.
+                    Self::connect_pair(client, &server_side);
+                    si.accept_queue.push_back(server_side);
+                    si.eventbus.set(Event::READABLE);
+                    return Ok(());
+                }
+            }
+            drop(server_side);
+            // Only the queue is waited on: holding the listener itself would
+            // keep its last close from happening, and from waking us.
+            let listener = server.inner.clone();
+            drop(server);
+            let until = {
+                let ci = client.inner.lock();
+                if ci.flags.contains(OpenFlags::NON_BLOCK) {
+                    return Err(LxError::EAGAIN);
+                }
+                until.of(&ci.patience.send)
+            };
+            UnixEventWait {
+                inner: listener,
+                mask: Event::WRITABLE,
+                ready: Some(accept_room),
+                sub_id: None,
+                timer: None,
+                signal: crate::sync::SignalWake::new(),
+                parked: false,
+                until,
+            }
+            .await?;
         }
     }
 
@@ -982,6 +1147,17 @@ impl UnixSocketState {
 }
 
 impl UnixSocketState {
+    /// A read with no control buffer: `Socket::read`, and `read(2)` with
+    /// `nameless`.
+    async fn read_plain(&self, data: &mut [u8], flags: RecvFlags) -> (LxResult<usize>, Endpoint) {
+        let mut due = VecDeque::new();
+        let read = self.read_core(data, flags, &mut due, &mut Vec::new()).await;
+        // Nobody collects them here: closed now, as `scm_destroy` closes
+        // what a read without a control buffer detached.
+        drop(due);
+        read
+    }
+
     /// The read behind `Socket::read`, `peek` and `recv_msg`. The fd
     /// batches whose messages this read reaches are detached into `due`
     /// under the same lock hold that consumes the bytes, so they belong to
@@ -1052,16 +1228,20 @@ impl UnixSocketState {
                 // Who sent this message, which `recvfrom` reports. A
                 // datagram's sender is in `dgram_sources`; a connected
                 // stream or seqpacket end's is its peer (`unix_copy_addr`).
+                // A caller with nowhere to put it gets an empty name, which
+                // costs no allocation: `read(2)` on a stream is the hot path.
                 let source = if inner.is_dgram() {
                     let at = inner.total_read;
                     while inner.dgram_sources.len() > 1 && inner.dgram_sources[1].0 <= at {
                         inner.dgram_sources.pop_front();
                     }
                     let name = match inner.dgram_sources.front() {
-                        Some((offset, name)) if *offset <= at => name.clone(),
+                        Some((offset, name)) if *offset <= at && !flags.nameless => name.clone(),
                         _ => String::new(),
                     };
                     name
+                } else if flags.nameless {
+                    String::new()
                 } else {
                     inner.peer_name.clone()
                 };
@@ -1178,7 +1358,7 @@ impl UnixSocketState {
                 return (Ok(0), Endpoint::Unix(String::new()));
             }
 
-            if inner.flags.contains(OpenFlags::NON_BLOCK) {
+            if flags.dontwait || inner.flags.contains(OpenFlags::NON_BLOCK) {
                 return (Err(LxError::EAGAIN), Endpoint::Unix(String::new()));
             }
             let until = until.of(&inner.patience.receive);
@@ -1194,6 +1374,7 @@ impl UnixSocketState {
             if let Err(err) = (UnixEventWait {
                 inner: self.inner.clone(),
                 mask: Event::READABLE | Event::CLOSED,
+                ready: None,
                 sub_id: None,
                 timer: None,
                 signal: crate::sync::SignalWake::new(),
@@ -1239,6 +1420,23 @@ impl Drop for UnixSocketState {
             // there is nobody to send to.
             wake_room_waiters(waiters);
         }
+        // A listener going away: a connect parked on its full queue holds
+        // `inner` (so the count below is not 1) and must look again, and
+        // find nobody listening. The unaccepted connections go now, with
+        // no lock held, as they would have with `inner`.
+        let unaccepted = {
+            let mut inner = self.inner.lock();
+            if inner.is_listening {
+                inner.is_listening = false;
+                pulse_writable(&mut inner.eventbus);
+                // As `accept` and the collector's purge take them out.
+                let _change = (!inner.accept_queue.is_empty()).then(gc::EdgeChange::begin);
+                core::mem::take(&mut inner.accept_queue)
+            } else {
+                VecDeque::new()
+            }
+        };
+        drop(unaccepted);
     }
 }
 
@@ -1251,6 +1449,10 @@ impl Drop for UnixSocketState {
 struct UnixEventWait {
     inner: Arc<Mutex<UnixInner>>,
     mask: Event,
+    /// When set, what makes the wait Ready instead of a bit of `mask` on
+    /// the bus: `mask` then only names the transitions that wake it to
+    /// look, which may be pulses ([`pulse_writable`]) that leave no bit.
+    ready: Option<fn(&UnixInner) -> bool>,
     sub_id: Option<u64>,
     /// Backstop timer slot (`timer_waker`): armed once while Pending; re-polls
     /// only refresh the waker. Drop/`take()` cancel so a late tick cannot wake
@@ -1288,7 +1490,11 @@ impl Future for UnixEventWait {
         let this = self.get_mut();
         {
             let mut inner = this.inner.lock();
-            if !(inner.eventbus.events() & this.mask).is_empty() {
+            let ready = match this.ready {
+                Some(ready) => ready(&inner),
+                None => !(inner.eventbus.events() & this.mask).is_empty(),
+            };
+            if ready {
                 if let Some(id) = this.sub_id.take() {
                     // Ready, and our callback still listed: the bus never
                     // fired it and the insurance tick is what woke us.
@@ -1563,14 +1769,7 @@ impl Socket for UnixSocketState {
     // read — dequeue bytes from our inbound buffer
     // -----------------------------------------------------------------------
     async fn read(&self, data: &mut [u8]) -> (LxResult<usize>, Endpoint) {
-        let mut due = VecDeque::new();
-        let read = self
-            .read_core(data, RecvFlags::NONE, &mut due, &mut Vec::new())
-            .await;
-        // Nobody collects them here: closed now, as `scm_destroy` closes
-        // what a read without a control buffer detached.
-        drop(due);
-        read
+        self.read_plain(data, RecvFlags::NONE).await
     }
 
     /// `recv(MSG_PEEK)`: the bytes, left queued.
@@ -1710,6 +1909,7 @@ impl Socket for UnixSocketState {
             return Err(LxError::EINVAL);
         }
         inner.peer = None;
+        inner.peer_cred = None;
         inner.peer_closed = false;
         inner.connected = false;
         // As in `connect_dgram`: the EOF the old peer announced is gone.
@@ -1740,6 +1940,10 @@ impl Socket for UnixSocketState {
     // listen — mark socket as passive
     // -----------------------------------------------------------------------
     fn listen(&self) -> SysResult {
+        // `unix_listen` ends with `init_peercred(sk)`: what every client
+        // that connects from now on is shown. Taken before our lock, since
+        // it reads the caller's credentials.
+        let cred = crate::process::current_ucred().map(ucred_bytes);
         // `unix_listen`: only STREAM/SEQPACKET; DGRAM is `EOPNOTSUPP`.
         // Without the type check, `socket(AF_UNIX, SOCK_DGRAM); bind;
         // listen` succeeded and produced a "listener" nothing can accept
@@ -1760,6 +1964,21 @@ impl Socket for UnixSocketState {
             return Err(LxError::EINVAL);
         }
         inner.is_listening = true;
+        if cred.is_some() {
+            inner.cred = cred;
+        }
+        Ok(0)
+    }
+
+    /// `unix_listen` keeps the backlog (`sk_max_ack_backlog`), and a second
+    /// `listen` on a listener changes it. A queue that grew past a smaller
+    /// new one only stops taking connections until it drains.
+    fn listen_backlog(&self, backlog: u16) -> SysResult {
+        self.listen()?;
+        let mut inner = self.inner.lock();
+        inner.backlog = backlog as usize;
+        // A bigger queue may have room for a connect that waits.
+        pulse_writable(&mut inner.eventbus);
         Ok(0)
     }
 
@@ -1796,6 +2015,11 @@ impl Socket for UnixSocketState {
                 if inner.accept_queue.is_empty() {
                     inner.eventbus.clear(Event::READABLE);
                 }
+                // From full to not: a connect parked in `connect_stream`
+                // may go in now (`unix_accept` wakes `peer_wait`).
+                if inner.accept_queue.len() == inner.backlog {
+                    pulse_writable(&mut inner.eventbus);
+                }
                 drop(inner);
 
                 // `server_side` was already wired to the connecting client in
@@ -1811,6 +2035,15 @@ impl Socket for UnixSocketState {
                 return Ok((server_side, Endpoint::Unix(peer_path)));
             }
 
+            // `unix_accept` after `shutdown(SHUT_RD)`: the queue is empty and
+            // `skb_recv_datagram` answers no skb with err 0, which becomes
+            // `EINVAL`. `shutdown` latched READABLE on this bus, so waiting
+            // here would be Ready at once, every time: a spin inside one
+            // `poll` that no signal could end.
+            if inner.read_closed {
+                return Err(LxError::EINVAL);
+            }
+
             if inner.flags.contains(OpenFlags::NON_BLOCK) {
                 return Err(LxError::EAGAIN);
             }
@@ -1821,6 +2054,7 @@ impl Socket for UnixSocketState {
             UnixEventWait {
                 inner: self.inner.clone(),
                 mask: Event::READABLE | Event::CLOSED,
+                ready: None,
                 sub_id: None,
                 timer: None,
                 signal: crate::sync::SignalWake::new(),
@@ -1888,6 +2122,11 @@ impl Socket for UnixSocketState {
         };
         let path = peer.lock().path.clone();
         Some(Endpoint::Unix(path))
+    }
+
+    /// The peer's credentials as they were when the two were wired.
+    fn peer_cred(&self) -> Option<[u8; 12]> {
+        self.inner.lock().peer_cred
     }
 
     fn peer_pid(&self) -> Option<i32> {
@@ -2038,7 +2277,12 @@ impl FileLike for UnixSocketState {
     }
 
     async fn read(&self, buf: &mut [u8]) -> LxResult<usize> {
-        Socket::read(self, buf).await.0
+        // `read(2)` has nowhere to put a name: none is built.
+        let flags = RecvFlags {
+            nameless: true,
+            ..RecvFlags::NONE
+        };
+        self.read_plain(buf, flags).await.0
     }
 
     async fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> LxResult<usize> {
@@ -2216,3 +2460,9 @@ mod gc_tests;
 
 #[cfg(test)]
 mod registry_tests;
+
+/// A listener's queue holds at most `backlog + 1` unaccepted connections:
+/// a full one is `EAGAIN` for a non-blocking connect and a wait for a
+/// blocking one. It used to take every connection.
+#[cfg(test)]
+mod backlog_tests;
