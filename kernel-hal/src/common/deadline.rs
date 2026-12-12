@@ -68,6 +68,65 @@ pub fn ticks_to_duration(ticks: u64, hz: u64) -> Duration {
     Duration::new(ticks / hz, nanos)
 }
 
+/// [`ticks_to_duration`] for one fixed rate, with the division by `hz` in
+/// the sub-second part replaced by a multiply by a precomputed reciprocal.
+///
+/// `ticks_to_duration` divides a `u128` by `hz` on every call, and a `u128`
+/// division is a software routine (`__udivti3`) on every architecture this
+/// kernel runs on: aarch64's `timer_now` paid it, plus a read of `CNTFRQ_EL0`,
+/// on every clock read -- and the scheduler reads the clock on every tick,
+/// every poll and every deadline it arms.
+///
+/// The reciprocal is `m = floor(2^64 * 1e9 / hz) + 1`, and for a remainder
+/// `rem < hz` the answer is `floor(rem * m / 2^64)`. That is **exact**, not an
+/// approximation, whenever `hz <= 2^32`: the error `rem * (m - 2^64*1e9/hz) /
+/// 2^64` is below `hz / 2^64 <= 1 / hz`, and the fractional part of the exact
+/// quotient `rem * 1e9 / hz` is a multiple of `1/hz` below one, so the error
+/// can never carry it over the next integer. Rates above `2^32` (no generic
+/// timer has one: `CNTFRQ_EL0` is a 32-bit field) keep the exact division.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TickScale {
+    hz: u64,
+    /// The low and high 64 bits of `m`, which is above `2^64` for any rate
+    /// below 1 GHz.
+    m_lo: u64,
+    m_hi: u64,
+}
+
+impl TickScale {
+    /// The rate above which [`Self::to_duration`] falls back to the division.
+    const EXACT_MAX_HZ: u64 = 1 << 32;
+
+    pub fn new(hz: u64) -> Self {
+        let (m_lo, m_hi) = if hz == 0 || hz > Self::EXACT_MAX_HZ {
+            (0, 0)
+        } else {
+            let m = ((1u128 << 64) * 1_000_000_000) / hz as u128 + 1;
+            (m as u64, (m >> 64) as u64)
+        };
+        Self { hz, m_lo, m_hi }
+    }
+
+    pub fn hz(&self) -> u64 {
+        self.hz
+    }
+
+    /// Exactly `ticks_to_duration(ticks, self.hz())`.
+    #[inline]
+    pub fn to_duration(&self, ticks: u64) -> Duration {
+        let hz = self.hz;
+        if hz == 0 || hz > Self::EXACT_MAX_HZ {
+            return ticks_to_duration(ticks, hz);
+        }
+        let secs = ticks / hz;
+        let rem = ticks - secs * hz;
+        // `rem * m / 2^64`, with `m` split at bit 64: the high half's product
+        // is already in units of 2^64 and below 1e9, so it cannot overflow.
+        let nanos = ((rem as u128 * self.m_lo as u128) >> 64) as u64 + rem * self.m_hi;
+        Duration::new(secs, nanos as u32)
+    }
+}
+
 /// How many ticks of a counter running at `hz` make one period of a `per_sec`
 /// hertz tick.
 ///
@@ -1528,5 +1587,98 @@ mod tests {
         // "nothing" marker is `NO_DEADLINE`, and reading zero as empty is how
         // a heap armed at time zero would be dropped.
         assert_eq!(armed_mask(&[0]), 0b1);
+    }
+}
+
+#[cfg(test)]
+mod tick_scale_tests {
+    use super::*;
+
+    /// Rates worth naming: QEMU `virt` (62.5 MHz), Neoverse / FEAT_ECV
+    /// (1 GHz), Raspberry Pi / Allwinner (24 MHz, 54 MHz), Qualcomm
+    /// (19.2 MHz), the riscv `virt` timebase (10 MHz), a K210 (7.8 MHz), a
+    /// 32768 Hz RTC, and the edges.
+    const RATES: [u64; 14] = [
+        62_500_000,
+        1_000_000_000,
+        24_000_000,
+        54_000_000,
+        19_200_000,
+        10_000_000,
+        7_800_000,
+        32_768,
+        1,
+        3,
+        999_999_999,
+        1_000_000_001,
+        (1 << 32) - 1,
+        1 << 32,
+    ];
+
+    fn check(scale: &TickScale, ticks: u64) {
+        assert_eq!(
+            scale.to_duration(ticks),
+            ticks_to_duration(ticks, scale.hz()),
+            "{} ticks at {} Hz",
+            ticks,
+            scale.hz()
+        );
+    }
+
+    #[test]
+    fn the_reciprocal_agrees_with_the_division_at_every_remainder_edge() {
+        for hz in RATES {
+            let scale = TickScale::new(hz);
+            for secs in [0u64, 1, 2, 295, 86_400, 1 << 20] {
+                let base = secs.saturating_mul(hz);
+                for rem in [
+                    0,
+                    1,
+                    2,
+                    hz / 3,
+                    hz / 2,
+                    hz.saturating_sub(2),
+                    hz.saturating_sub(1),
+                ] {
+                    if rem < hz {
+                        check(&scale, base.saturating_add(rem));
+                    }
+                }
+            }
+            check(&scale, u64::MAX);
+            check(&scale, u64::MAX - 1);
+        }
+    }
+
+    #[test]
+    fn the_reciprocal_agrees_with_the_division_over_a_sweep() {
+        // A cheap deterministic generator: every remainder class gets hit
+        // without the test depending on a crate.
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        for hz in RATES {
+            let scale = TickScale::new(hz);
+            for _ in 0..20_000 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                check(&scale, x);
+                check(&scale, x >> 20);
+            }
+            // And a contiguous run, for rates small enough to cover several
+            // whole seconds.
+            for t in 0..20_000 {
+                check(&scale, t);
+            }
+        }
+    }
+
+    #[test]
+    fn a_rate_of_zero_or_beyond_the_exact_range_still_answers_like_the_division() {
+        for hz in [0, (1 << 32) + 1, u64::MAX] {
+            let scale = TickScale::new(hz);
+            for t in [0, 1, 12_345_678_901, u64::MAX] {
+                check(&scale, t);
+            }
+        }
     }
 }

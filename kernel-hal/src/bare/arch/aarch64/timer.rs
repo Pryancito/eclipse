@@ -5,7 +5,20 @@ use core::time::Duration;
 use cortex_a::{asm::barrier, registers::*};
 use tock_registers::interfaces::{Readable, Writeable};
 
+/// `CNTFRQ_EL0` and its reciprocal, read and computed once. The register is
+/// set by firmware before the kernel runs and is the same on every core; it
+/// cannot change under a running kernel.
+static SCALE: spin::Once<crate::deadline::TickScale> = spin::Once::new();
+
+fn scale() -> &'static crate::deadline::TickScale {
+    SCALE.call_once(|| crate::deadline::TickScale::new(CNTFRQ_EL0.get()))
+}
+
 pub fn timer_now() -> Duration {
+    // Keeps the counter read from being performed ahead of the program-order
+    // instructions before it (ARM ARM: reads of CNTVCT_EL0 can occur
+    // speculatively and out of order), so the clock stays monotonic against
+    // what this CPU has already done.
     unsafe { barrier::isb(barrier::SY) }
     // Fuchsia's vDSO reads CNTVCT_EL0 directly. Use the same counter in the
     // kernel so deadlines and vDSO timestamps share one time base.
@@ -18,7 +31,10 @@ pub fn timer_now() -> Duration {
     // nonsense. x86_64 fixed the same overflow in its own copy and says so at
     // `TSC_NS_MULT`; this copy and riscv's were the ones that comment did not
     // reach.
-    crate::deadline::ticks_to_duration(CNTVCT_EL0.get(), CNTFRQ_EL0.get())
+    //
+    // Through the cached `TickScale`, which gives exactly the same answer
+    // without the `u128` division and the `CNTFRQ_EL0` read every call paid.
+    scale().to_duration(CNTVCT_EL0.get())
 }
 
 pub fn set_next_trigger() {
@@ -26,7 +42,7 @@ pub fn set_next_trigger() {
     // instant it is armed, i.e. an interrupt that re-arms itself as fast as
     // the PE can take it.
     CNTP_TVAL_EL0.set(crate::deadline::ticks_per_period(
-        CNTFRQ_EL0.get(),
+        scale().hz(),
         TICKS_PER_SEC,
     ));
 }
