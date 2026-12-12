@@ -755,8 +755,12 @@ impl CurrentThreadExt for CurrentThread {
         // mutex left every waiter blocked in the kernel for the life of the
         // process, with no way for userspace to break it.
         self.release_robust_locks();
-        let mut linux_thread = self.lock_linux();
-        let clear_child_tid = &mut linux_thread.clear_child_tid;
+        // Take the pointer out (and null it, as `mm_release` does) and drop
+        // the IRQ-off Linux lock BEFORE touching user memory: the page fault
+        // below may read a page from a served disk and park, which must not
+        // happen with the lock held (see `release_robust_locks_of`).
+        let mut clear_child_tid =
+            core::mem::replace(&mut self.lock_linux().clear_child_tid, 0.into());
         // perform futex wake 1
         // ref: http://man7.org/linux/man-pages/man2/set_tid_address.2.html
         if !clear_child_tid.is_null() {
@@ -809,7 +813,6 @@ impl CurrentThreadExt for CurrentThread {
                 }
             }
         }
-        drop(linux_thread);
         // The children this thread forked are told now, if they asked for
         // it, and not only once the whole process has gone.
         crate::process::forget_forking_thread(self.proc(), self.id());
