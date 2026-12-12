@@ -7,7 +7,7 @@
 mod common;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Barrier, RwLock};
 
 use common::*;
 use eclipsefs::cowfmt::{FALLOC_FL_KEEP_SIZE, FALLOC_FL_PUNCH_HOLE, FL_NOCOW};
@@ -353,10 +353,20 @@ fn readers_run_side_by_side_with_a_writer() {
     let stop = Arc::new(AtomicBool::new(false));
     let together = Arc::new(AtomicU64::new(0));
     let inside = Arc::new(AtomicU64::new(0));
-    let readers: Vec<_> = (0..4)
+    // The first read of every reader is made with all four holding the
+    // shared lock at once, before the writer asks for it: that the reads can
+    // overlap is then shown on every run, not left to how a loaded runner
+    // happens to schedule four threads (CI 145856238208 saw none overlap).
+    // The writer waits here too: once it asks for the lock, a reader still
+    // on its way in would queue behind it, and the three already inside
+    // would wait for that one for ever.
+    const READERS: usize = 4;
+    let all_in = Arc::new(Barrier::new(READERS + 1));
+    let readers: Vec<_> = (0..READERS as u64)
         .map(|t| {
             let (fs, stop, files) = (fs.clone(), stop.clone(), files.clone());
             let (together, inside) = (together.clone(), inside.clone());
+            let all_in = all_in.clone();
             std::thread::spawn(move || {
                 let mut rng = Lcg(t);
                 let mut reads = 0u64;
@@ -365,6 +375,9 @@ fn readers_run_side_by_side_with_a_writer() {
                     let g = fs.read().unwrap();
                     if inside.fetch_add(1, Ordering::SeqCst) > 0 {
                         together.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if reads == 0 {
+                        all_in.wait();
                     }
                     let mut buf = vec![0u8; LEN];
                     let got = g.read_shared(files[i], 0, &mut buf).unwrap();
@@ -379,6 +392,7 @@ fn readers_run_side_by_side_with_a_writer() {
             })
         })
         .collect();
+    all_in.wait();
     for v in 1..=60 {
         let i = v % FILES;
         let mut g = fs.write().unwrap();
