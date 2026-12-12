@@ -34,7 +34,10 @@ fn sbi_call(eid: usize, fid: usize, arg0: usize, arg1: usize, arg2: usize) -> us
     unsafe {
         core::arch::asm!("ecall",
             in("a0") arg0,
-            in("a1") arg1,
+            // SBI v0.2+ calls (HSM here) return `{error, value}` in a0/a1,
+            // so a1 does not survive them; declared as an input only, the
+            // compiler was free to assume it still held `arg1` afterwards.
+            inlateout("a1") arg1 => _,
             in("a2") arg2,
             in("a6") fid,
             in("a7") eid,
