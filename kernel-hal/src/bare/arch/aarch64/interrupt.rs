@@ -106,12 +106,11 @@ hal_fn_impl! {
             let gic_base = crate::hal_fn::mem::phys_to_virt(crate::KCONFIG.gic_base);
             const GICD_SGIR: usize = 0x0F00;
             let val: u32 = target << 16; // SGI 0
-            // The queue commit above is a store-release to Normal memory; it
-            // does not order this later Device write, so without a barrier the
-            // target can take the SGI before it sees the entry and stall until
-            // the next kick. Linux: dmb(ishst) in gic_ipi_send_mask.
+            // The queue entry above is an ordinary store and the SGIR write a
+            // Device one; nothing orders the two, so the target could take
+            // the SGI, drain its queue and find it empty. See `sgi_barrier`.
+            sgi_barrier();
             unsafe {
-                core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
                 core::ptr::write_volatile((gic_base + GICD_SGIR) as *mut u32, val);
             }
             Ok(())
@@ -139,9 +138,10 @@ hal_fn_impl! {
             };
             let gic_base = crate::hal_fn::mem::phys_to_virt(crate::KCONFIG.gic_base);
             const GICD_SGIR: usize = 0x0F00;
-            // Order the wake/kick flags before the SGI: see `send_ipi`.
+            // The waker's stores (the task it made runnable) must be visible
+            // before the target wakes to look for them.
+            sgi_barrier();
             unsafe {
-                core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
                 core::ptr::write_volatile((gic_base + GICD_SGIR) as *mut u32, target << 16);
             }
         }
@@ -150,4 +150,21 @@ hal_fn_impl! {
             crate::common::ipi::ipi_reason()
         }
     }
+}
+
+/// Make this CPU's earlier stores to Normal memory visible to the other
+/// cores before the following `GICD_SGIR` write raises an SGI on them.
+///
+/// The IPI queue entry (`publish_ipi_entry`) and a woken task's state are
+/// plain stores, and `GICD_SGIR` is Device memory: the architecture does not
+/// order a Device store after earlier Normal ones, so without a barrier the
+/// target may take the interrupt, drain an empty queue, acknowledge nothing
+/// and leave the shootdown initiator waiting -- or wake, find no work and
+/// sleep again. Linux's `gic_ipi_send_mask` uses `dmb ishst` for the same
+/// reason; `dsb ishst` is the stronger form and costs nothing that matters
+/// next to the interrupt it precedes.
+#[inline(always)]
+fn sgi_barrier() {
+    // SAFETY: a barrier; no operands.
+    unsafe { core::arch::asm!("dsb ishst", options(nostack, preserves_flags)) };
 }

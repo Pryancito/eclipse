@@ -36,7 +36,7 @@ use rcore_fs::vfs::{
 use spin::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use zcore_drivers::scheme::BlockScheme;
 
-use super::block_mount::{backend_size, device_from_backend, MountBackend};
+use super::block_mount::{backend_size, device_under_own_cache, MountBackend};
 use super::btrfs_mount::DevAdapter;
 use super::eclipsefs_cache::BufferCache;
 use super::eclipsefs_pending::{Pending, KEEP_MAX, PENDING_LIMIT};
@@ -44,6 +44,9 @@ use kernel_hal::user_path::{bytes_to_path, path_to_bytes as on_disk};
 
 fn map_err(e: EfsError) -> FsError {
     match e {
+        // An immutable or append-only inode: EPERM, as Linux answers it
+        // (as `Unsupported` it reached the caller as ENOSYS).
+        eclipsefs::NOT_PERMITTED => FsError::NotPermitted,
         EfsError::Io => FsError::DeviceError,
         EfsError::BadSuperblock => FsError::WrongFs,
         EfsError::Corrupt(msg) => {
@@ -423,7 +426,7 @@ impl EfsOptions {
 /// read ([`BufferCache`]).
 pub(super) fn adapter(backend: &MountBackend) -> Result<Arc<BufferCache>> {
     let size = backend_size(backend)?;
-    let device = device_from_backend(backend)?;
+    let device = device_under_own_cache(backend)?;
     let disk: Arc<dyn eclipsefs::BlockDevice> =
         Arc::new(DevAdapter::for_backend(device, size, backend));
     Ok(Arc::new(BufferCache::new(disk)))
@@ -1572,6 +1575,7 @@ mod tests {
             (EfsError::BadSuperblock, FsError::WrongFs),
             (EfsError::Corrupt("tree"), FsError::DeviceError),
             (EfsError::Unsupported("feature"), FsError::NotSupported),
+            (eclipsefs::NOT_PERMITTED, FsError::NotPermitted),
             (EfsError::NotFound, FsError::EntryNotFound),
             (EfsError::Exists, FsError::EntryExist),
             (EfsError::NotDir, FsError::NotDir),
@@ -1785,7 +1789,8 @@ mod tests {
             ..EfsOptions::default()
         };
         assert!(
-            EclipseMountFs::open_with(&MountBackend::Block(disk.clone()), false, &bogus).is_err()
+            EclipseMountFs::open_with(&MountBackend::Block(disk.clone()), false, &bogus).err()
+                == Some(FsError::EntryNotFound)
         );
         // `subvol=` is a path from the top subvolume, so what is walked are
         // its own components: an empty one and a `.` name nothing to look
@@ -2179,7 +2184,7 @@ mod tests {
         let crashed = snapshot(&disk);
         let after = EclipseMountFs::open(&MountBackend::Block(crashed), false).unwrap();
         assert!(
-            after.root_inode().find("volatile").is_err(),
+            after.root_inode().find("volatile").err() == Some(FsError::EntryNotFound),
             "the copy the fsync test reads has the file without any sync, so \
              that test cannot tell a sync from none"
         );

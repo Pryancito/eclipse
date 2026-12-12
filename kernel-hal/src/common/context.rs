@@ -342,6 +342,38 @@ impl CompatUserDesc {
             | (u64::from(self.limit_in_pages) << 55)
             | (((base >> 24) & 0xff) << 56)
     }
+
+    /// Linux's `LDT_zero`: every field zero. Linux takes it as "clear the
+    /// slot" too, alongside [`Self::is_empty`].
+    fn is_zero(&self) -> bool {
+        self.base_addr == 0
+            && self.limit == 0
+            && self.contents == 0
+            && !self.read_exec_only
+            && !self.seg_not_present
+            && !self.seg_32bit
+            && !self.limit_in_pages
+            && !self.useable
+    }
+
+    /// The descriptor `set_thread_area` may install, or `None` when the
+    /// caller asked for one a thread area cannot be (`EINVAL`).
+    ///
+    /// Linux's `tls_desc_okay`: a clear request ([`Self::is_empty`] or
+    /// `LDT_zero`) is `Some(0)`; anything else has to be a **present, 32-bit
+    /// data** segment. The return path loads the saved selector into `%gs`
+    /// in ring 0, with the user's GS base already swapped in, so a
+    /// not-present or execute-only descriptor there faults in the kernel and
+    /// takes it down -- reachable from any unprivileged 32-bit program.
+    pub fn thread_area_descriptor(&self) -> Option<u64> {
+        if self.is_empty() || self.is_zero() {
+            return Some(0);
+        }
+        if !self.seg_32bit || self.contents > 1 || self.seg_not_present {
+            return None;
+        }
+        Some(self.to_descriptor())
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1056,6 +1088,25 @@ impl UserContext {
         }
         self.0.compat_tls[entry] = desc;
         Some(compat_tls_selector(entry))
+    }
+
+    /// [`Self::set_compat_tls`] plus what it means for the saved `%gs`, which
+    /// is what `set_thread_area(2)` and a 32-bit `CLONE_SETTLS` both do.
+    ///
+    /// A descriptor that is installed is the one ring 3 is about to load, so
+    /// its selector is recorded. An emptied slot clears `%gs` **only if `%gs`
+    /// names that slot**: the return path must not reload a selector whose
+    /// descriptor is now zero, but a thread that frees one slot while its
+    /// `%gs` points at another keeps its thread pointer.
+    #[cfg(target_arch = "x86_64")]
+    pub fn install_compat_tls(&mut self, entry: usize, desc: u64) -> Option<u16> {
+        let selector = self.set_compat_tls(entry, desc)?;
+        if desc != 0 {
+            self.set_compat_gs(selector);
+        } else if self.compat_gs() & !3 == selector & !3 {
+            self.set_compat_gs(0);
+        }
+        Some(selector)
     }
 
     /// The descriptor in one of this thread's three 32-bit TLS slots, or
@@ -1939,6 +1990,57 @@ mod compat_tls_tests {
         not_present.seg_not_present = true;
         assert!(!not_present.is_empty());
         assert_ne!(not_present.to_descriptor(), 0);
+    }
+
+    /// `tls_desc_okay`: only a present 32-bit data segment, or a request to
+    /// clear the slot, may become a thread area. A not-present or code
+    /// descriptor would make the return path's `mov gs` fault in ring 0.
+    #[test]
+    fn a_thread_area_is_a_present_32_bit_data_segment_or_nothing() {
+        let ok = musl_tls(0x1000);
+        assert_eq!(ok.thread_area_descriptor(), Some(ok.to_descriptor()));
+        let mut expand_down = ok;
+        expand_down.contents = 1;
+        assert!(expand_down.thread_area_descriptor().is_some());
+
+        assert_eq!(CompatUserDesc::empty(0).thread_area_descriptor(), Some(0));
+        let zero = CompatUserDesc::from_bytes(&[0; 16]);
+        assert_eq!(zero.thread_area_descriptor(), Some(0));
+
+        let mut not_present = ok;
+        not_present.seg_not_present = true;
+        assert_eq!(not_present.thread_area_descriptor(), None);
+        for contents in [2, 3] {
+            for read_exec_only in [false, true] {
+                let mut code = ok;
+                code.contents = contents;
+                code.read_exec_only = read_exec_only;
+                assert_eq!(code.thread_area_descriptor(), None, "{:?}", code);
+            }
+        }
+        let mut sixteen = ok;
+        sixteen.seg_32bit = false;
+        assert_eq!(sixteen.thread_area_descriptor(), None);
+    }
+
+    /// Emptying a slot clears the saved `%gs` only when `%gs` names that
+    /// slot; it cleared it whatever slot `%gs` pointed at.
+    #[test]
+    fn emptying_another_slot_keeps_the_thread_pointer() {
+        let desc = musl_tls(0x1000).to_descriptor();
+        let mut ctx = UserContext::new();
+        let first = ctx.install_compat_tls(0, desc).unwrap();
+        let second = ctx.install_compat_tls(1, desc).unwrap();
+        assert_eq!(ctx.compat_gs(), second);
+        // Back to the first slot, as a thread that reloads %gs itself would
+        // be recorded by its next set_thread_area.
+        ctx.install_compat_tls(0, desc).unwrap();
+        assert_eq!(ctx.compat_gs(), first);
+        ctx.install_compat_tls(1, 0).unwrap();
+        assert_eq!(ctx.compat_gs(), first, "freeing slot 1 dropped %gs");
+        ctx.install_compat_tls(0, 0).unwrap();
+        assert_eq!(ctx.compat_gs(), 0, "%gs still names an empty slot");
+        assert_eq!(ctx.install_compat_tls(99, desc), None);
     }
 
     /// The sixteen bytes, as the 32-bit caller laid them out: four little

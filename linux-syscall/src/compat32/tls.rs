@@ -73,23 +73,16 @@ impl Syscall<'_> {
             kernel_hal::context::compat_tls_slot_of(info.entry_number).ok_or(LxError::EINVAL)?
         };
 
-        let descriptor = info.to_descriptor();
+        // Linux's `tls_desc_okay`: a not-present or code descriptor is
+        // refused, because the return path loads the saved selector into
+        // `%gs` in ring 0 and such a descriptor would fault there.
+        let descriptor = info.thread_area_descriptor().ok_or(LxError::EINVAL)?;
+        // An empty descriptor is a thread giving a slot back, so if the saved
+        // `%gs` names that slot it is cleared: the return path would reload
+        // a selector whose descriptor is now zero.
         let selector = self
             .thread
-            .with_context(|ctx| {
-                let selector = ctx.set_compat_tls(slot, descriptor);
-                // An empty descriptor is a thread giving a slot back, so the
-                // selector it had must not stay in the saved `%gs`: the return
-                // path would reload a selector whose descriptor is now zero,
-                // and `iretq` would fault in the kernel rather than in the
-                // thread that asked for it.
-                match (descriptor, selector) {
-                    (0, _) => ctx.set_compat_gs(0),
-                    (_, Some(selector)) => ctx.set_compat_gs(selector),
-                    (_, None) => {}
-                }
-                selector
-            })?
+            .with_context(|ctx| ctx.install_compat_tls(slot, descriptor))?
             .ok_or(LxError::EINVAL)?;
 
         let entry_number = kernel_hal::context::compat_tls_entry_number(slot);
@@ -172,18 +165,11 @@ pub(crate) fn install_child_compat_tls(
     let bytes = user.read_array(16)?;
     let info = CompatUserDesc::from_bytes(&to_array(&bytes));
     let slot = kernel_hal::context::compat_tls_slot_of(info.entry_number).ok_or(LxError::EINVAL)?;
-    let descriptor = info.to_descriptor();
-    let selector = ctx
-        .set_compat_tls(slot, descriptor)
-        .ok_or(LxError::EINVAL)?;
+    let descriptor = info.thread_area_descriptor().ok_or(LxError::EINVAL)?;
     // The same pairing `set_thread_area` makes, and for the same reason: the
     // selector has to be in the saved `%gs` because `iretq` does not reload
-    // it. An empty descriptor clears it instead of pointing at a slot that
-    // now holds zero.
-    if descriptor == 0 {
-        ctx.set_compat_gs(0);
-    } else {
-        ctx.set_compat_gs(selector);
-    }
+    // it. An empty descriptor clears it if it pointed at that slot.
+    ctx.install_compat_tls(slot, descriptor)
+        .ok_or(LxError::EINVAL)?;
     Ok(())
 }

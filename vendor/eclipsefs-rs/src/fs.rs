@@ -554,6 +554,15 @@ impl EclipseFS {
         }
     }
 
+    /// [`Self::atomic_write_supported`] through `&self`, for a holder of
+    /// the shared lock: `None` when it cannot be told that way.
+    pub fn atomic_write_supported_shared(&self, ino: u64) -> Result<Option<bool>> {
+        match &self.driver {
+            Driver::V3(_) => Ok(Some(false)),
+            Driver::V4(fs) => fs.atomic_write_supported_shared(ino),
+        }
+    }
+
     /// `RWF_ATOMIC`: write all of `data` or nothing, untorn by a crash (at
     /// most [`ATOMIC_WRITE_MAX`](crate::cow::ATOMIC_WRITE_MAX) bytes).
     pub fn write_atomic(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<usize> {
@@ -1279,6 +1288,34 @@ mod tests {
         assert_eq!(p.min_device_bytes, 8 * MIB as u64);
     }
 
+    /// What only v0.4 has answers "nothing" on a v0.3 image, so the kernel
+    /// can call it without asking which format it mounted.
+    #[test]
+    fn a_v3_image_answers_the_v4_only_calls_with_nothing() {
+        let d = Ram::new(8 * MIB);
+        mkfs::format_v3(&*d, &opts()).unwrap();
+        let mut fs = EclipseFS::mount(d, false).unwrap();
+        let root = fs.root_ino();
+        let f = fs.create(root, "f", FileKind::Regular, 0o644, 0).unwrap();
+        fs.set_open_check(Some(Arc::new(|_| true)));
+        fs.set_commit_interval(Some(5));
+        // An unlinked file is freed at once: nothing waits for its close.
+        fs.unlink(root, "f").unwrap();
+        assert_eq!(fs.stat(f).err(), Some(Error::NotFound));
+        assert_eq!(fs.purge_orphans(), Ok(0));
+        assert_eq!(fs.lookup_shared(root, "f"), Ok(None));
+        assert_eq!(fs.readdir_shared(root).map(|d| d.is_none()), Ok(true));
+        assert_eq!(fs.parent_shared(root), Ok(None));
+        assert_eq!(fs.write_check_shared(root, 0, 1), Ok(None));
+        assert_eq!(fs.data_room_bytes(), 0);
+        assert!(!fs.release_closed_keys());
+        assert!(fs.encryption_key_users(&[1; 16]).is_empty());
+        assert!(fs.removed_key_users().is_empty());
+        assert_eq!(fs.profiles(), (Profile::Single, Profile::Single));
+        assert_eq!(fs.device_bytes(1), None);
+        assert!(fs.devices().is_empty());
+    }
+
     #[test]
     fn probe_reads_a_v3_superblock() {
         let d = Ram::new(8 * MIB);
@@ -1381,9 +1418,15 @@ mod tests {
         let before = d.peek(0, 8 * MIB);
         let mut fs = EclipseFS::mount(d.clone(), true).unwrap();
         let root = fs.root_ino();
-        assert!(fs.create(root, "x", FileKind::Regular, 0o644, 0).is_err());
-        assert!(fs.symlink(root, "l", b"/").is_err());
-        assert!(fs.set_xattr(root, "user.a", b"1", 0).is_err());
+        assert_eq!(
+            fs.create(root, "x", FileKind::Regular, 0o644, 0).err(),
+            Some(Error::ReadOnly)
+        );
+        assert_eq!(fs.symlink(root, "l", b"/").err(), Some(Error::ReadOnly));
+        assert_eq!(
+            fs.set_xattr(root, "user.a", b"1", 0).err(),
+            Some(Error::ReadOnly)
+        );
         fs.sync().unwrap();
         drop(fs);
         assert!(d.peek(0, 8 * MIB) == before);

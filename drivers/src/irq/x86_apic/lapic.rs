@@ -123,15 +123,6 @@ fn slot_index() -> usize {
     id
 }
 
-/// `IA32_APIC_BASE` bit 10: the Local APIC is in x2APIC mode.
-///
-/// [`LocalApicBuilder::build`] selects x2APIC whenever the CPU *supports* it
-/// (`CPUID.01H:ECX[21]`) — which is every x86 since roughly 2008 — and
-/// `enable()` then sets this bit. Once it is set the LAPIC no longer decodes
-/// its MMIO page and every register moves to the MSR interface, which changes
-/// both the ICR destination encoding and the layout of the ID register.
-/// QEMU's default TCG CPU does not advertise x2APIC, so emulated boots stay on
-/// the xAPIC path and never exercise the difference.
 /// The x2APIC ICR is an MSR, and a WRMSR to it is not serializing: the IPI
 /// can reach the target before this CPU's earlier stores (the IPI queue entry,
 /// the wake flags) are globally visible. Linux's `weak_wrmsr_fence` orders
@@ -143,6 +134,15 @@ fn weak_wrmsr_fence() {
     unsafe { core::arch::asm!("mfence", "lfence", options(nostack, preserves_flags)) };
 }
 
+/// `IA32_APIC_BASE` bit 10: the Local APIC is in x2APIC mode.
+///
+/// [`LocalApicBuilder::build`] selects x2APIC whenever the CPU *supports* it
+/// (`CPUID.01H:ECX[21]`) — which is every x86 since roughly 2008 — and
+/// `enable()` then sets this bit. Once it is set the LAPIC no longer decodes
+/// its MMIO page and every register moves to the MSR interface, which changes
+/// both the ICR destination encoding and the layout of the ID register.
+/// QEMU's default TCG CPU does not advertise x2APIC, so emulated boots stay on
+/// the xAPIC path and never exercise the difference.
 fn x2apic_active() -> bool {
     const IA32_APIC_BASE: u32 = 0x1B;
     const EXTD: u64 = 1 << 10;
@@ -196,6 +196,9 @@ impl LocalApic {
                 }
             };
             inner.enable();
+            // Before `decode_id` below, which reads it. `is_initialized`
+            // still answers from `APIC_BASE`, published last.
+            X2APIC_MODE.store(x2apic_active(), Ordering::Release);
 
             if !inner.is_bsp() {
                 crate::klog_warn!(
@@ -214,7 +217,6 @@ impl LocalApic {
                 .cast::<Option<LocalApic>>()
                 .add(slot_index());
             slot.write(Some(LocalApic { inner }));
-            X2APIC_MODE.store(x2apic_active(), Ordering::Release);
             APIC_BASE.store(base_vaddr, Ordering::Release);
             Self::get().snapshot();
         }
@@ -320,7 +322,7 @@ impl LocalApic {
     }
 
     fn decode_id(raw: u32) -> u32 {
-        if x2apic_active() {
+        if X2APIC_MODE.load(Ordering::Relaxed) {
             raw
         } else {
             raw >> 24
@@ -335,33 +337,60 @@ impl LocalApic {
         unsafe { Self::decode_id(self.inner.id()) }
     }
 
+    /// The ICR destination field for `dest`, from the mode published at
+    /// init rather than an `RDMSR IA32_APIC_BASE` on every IPI.
     fn icr_dest(dest: u32) -> u32 {
-        if x2apic_active() {
+        if X2APIC_MODE.load(Ordering::Relaxed) {
             dest
         } else {
             (dest & 0xFF) << 24
         }
     }
 
+    /// Run one ICR write so nothing on this CPU can send an IPI in the middle
+    /// of it.
+    ///
+    /// In xAPIC mode the ICR is two MMIO registers, written high (the
+    /// destination) then low (which sends). An interrupt taken between the two
+    /// whose handler sends an IPI overwrote the high half, and the write that
+    /// resumed sent the first IPI to the handler's destination instead. The
+    /// x2APIC ICR is a single `WRMSR` and needs no help.
+    fn icr_write<R>(f: impl FnOnce() -> R) -> R {
+        if X2APIC_MODE.load(Ordering::Relaxed) {
+            f()
+        } else {
+            x86_64::instructions::interrupts::without_interrupts(f)
+        }
+    }
+
     pub fn send_init_ipi(&mut self, dest: u32) {
-        unsafe { self.inner.send_init_ipi(Self::icr_dest(dest)) }
+        let dest = Self::icr_dest(dest);
+        Self::icr_write(|| unsafe { self.inner.send_init_ipi(dest) })
     }
 
     pub fn send_sipi(&mut self, vector: u8, dest: u32) {
-        unsafe { self.inner.send_sipi(vector, Self::icr_dest(dest)) }
+        let dest = Self::icr_dest(dest);
+        Self::icr_write(|| unsafe { self.inner.send_sipi(vector, dest) })
     }
 
     pub fn send_ipi_to(&mut self, vector: u8, dest: u32) {
-        let x2 = x2apic_active();
-        let dest = if x2 { dest } else { (dest & 0xFF) << 24 };
-        if x2 {
+        let dest = Self::icr_dest(dest);
+        if X2APIC_MODE.load(Ordering::Relaxed) {
             weak_wrmsr_fence();
         }
-        unsafe { self.inner.send_ipi(vector, dest) }
+        Self::icr_write(|| unsafe { self.inner.send_ipi(vector, dest) })
+    }
+
+    pub fn send_nmi_to(&mut self, dest: u32) {
+        let dest = Self::icr_dest(dest);
+        if X2APIC_MODE.load(Ordering::Relaxed) {
+            weak_wrmsr_fence();
+        }
+        Self::icr_write(|| unsafe { self.inner.send_nmi(dest) })
     }
 
     pub fn send_nmi_all_others(&mut self) {
-        unsafe { self.inner.send_nmi_all(IpiAllShorthand::AllExcludingSelf) }
+        Self::icr_write(|| unsafe { self.inner.send_nmi_all(IpiAllShorthand::AllExcludingSelf) })
     }
 
     pub fn eoi(&mut self) {

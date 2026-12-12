@@ -552,6 +552,10 @@ const E1000E_TCTL: usize = 0x0400;
 const E1000E_CTRL_RST: u32 = 1 << 26;
 /// How far into its window the registers above go.
 const E1000E_RESET_SPAN: usize = E1000E_TCTL + 4;
+/// How long an e1000e is left alone after its reset is asked for, and how
+/// long it has, from then, to say it is done: microseconds.
+const E1000E_RESET_SETTLE_US: u64 = 20_000;
+const E1000E_RESET_WAIT_US: u64 = 1_000_000;
 /// A PCnet's ports in its memory window, 16-bit mode: data, address and
 /// reset; `CSR0` reads `STOP` alone after a reset.
 const PCNET_RDP: usize = 0x10;
@@ -565,6 +569,9 @@ const NVME_CC: usize = 0x14;
 const NVME_CSTS: usize = 0x1c;
 const NVME_CC_EN: u32 = 1;
 const NVME_CSTS_RDY: u32 = 1;
+/// `CSTS.CFS`: the controller says it has failed, and a shutdown asked of
+/// it may never end (§3.1.6): the reset is what is left.
+const NVME_CSTS_CFS: u32 = 1 << 1;
 /// `CC.SHN` (§3.1.5), and its "normal shutdown"; `CSTS.SHST` (§3.1.6),
 /// and its "shutdown processing complete".
 const NVME_CC_SHN: u32 = 3 << 14;
@@ -812,6 +819,18 @@ fn changed(action: &str, dev: &UserDevice) {
     f(action, &describe(dev, &functions));
 }
 
+/// Told of each device [`gone_at`] takes from the list while it may still
+/// be claimed, before the interrupts of its function go back to be the next
+/// card's: whoever handed the device to a driver lets go of its line there.
+pub type OnGone = fn(&UserDevice);
+
+static ON_GONE: Mutex<Option<OnGone>> = Mutex::new(None);
+
+/// Tell `f` of every device pulled out from now on.
+pub fn set_on_gone(f: OnGone) {
+    *ON_GONE.lock() = Some(f);
+}
+
 /// The PCI function at `bus:device.function` was pulled out: every device
 /// left to userspace that is it (or has its window in one of its BARs) is
 /// taken from the list, and can be claimed or reset no more. Their names,
@@ -841,6 +860,12 @@ pub fn gone_at(bus: u8, device: u8, function: u8) -> Vec<alloc::string::String> 
         .collect();
     for d in &gone {
         changed("remove", d);
+    }
+    let on_gone = *ON_GONE.lock();
+    if let Some(f) = on_gone {
+        for d in &gone {
+            f(d);
+        }
     }
     PCI_FUNCTIONS
         .lock()
@@ -916,7 +941,15 @@ impl UserDevice {
         unsafe {
             let cc = reg(NVME_CC).read_volatile();
             let csts = reg(NVME_CSTS).read_volatile();
-            if cc == u32::MAX || cc & NVME_CC_EN == 0 || csts & NVME_CSTS_RDY == 0 {
+            // A failed controller is not asked: it would only spend the whole
+            // bounded wait below -- millions of reads of a register, seconds
+            // on a real bus -- while the next driver's claim runs out of
+            // patience and the disk's requests wait for a driver.
+            if cc == u32::MAX
+                || cc & NVME_CC_EN == 0
+                || csts & NVME_CSTS_RDY == 0
+                || csts & NVME_CSTS_CFS != 0
+            {
                 return false;
             }
             reg(NVME_CC).write_volatile(nvme_cc_shutdown(cc));
@@ -1028,8 +1061,28 @@ impl UserDevice {
                     let ctrl = reg(E1000E_CTRL).read_volatile();
                     reg(E1000E_CTRL).write_volatile(ctrl | E1000E_CTRL_RST);
                 }
-                let done = (0..RESET_READS)
-                    .any(|_| unsafe { reg(E1000E_CTRL).read_volatile() } & E1000E_CTRL_RST == 0);
+                // Not read at once: a PCH part (an I219) is not to be
+                // touched for a while after its reset (Linux waits 20 ms
+                // before a read, which "hangs the hardware" sooner), and
+                // takes milliseconds to clear the bit, where a thousand
+                // reads in a row are one. Taken for not done, the card
+                // would be kept from every driver until the next boot.
+                // SAFETY: the kernel's clock.
+                let now = || unsafe { crate::bus::drivers_timer_now_as_micros() };
+                let start = now();
+                while now().wrapping_sub(start) < E1000E_RESET_SETTLE_US {
+                    core::hint::spin_loop();
+                }
+                let done = loop {
+                    // SAFETY: as above.
+                    if unsafe { reg(E1000E_CTRL).read_volatile() } & E1000E_CTRL_RST == 0 {
+                        break true;
+                    }
+                    if now().wrapping_sub(start) >= E1000E_RESET_WAIT_US {
+                        break false;
+                    }
+                    core::hint::spin_loop();
+                };
                 // The reset unmasks nothing, but leaves whatever the card
                 // had raised: masked again, for the next driver to start
                 // from silence.
@@ -2577,8 +2630,15 @@ mod tests {
             ..device(Transport::Pci, bytes)
         };
         // A window of plain memory keeps the bit set: the card is the one
-        // that clears it, so the reset is not taken to have happened.
+        // that clears it, so the reset is not taken to have happened --
+        // after the second it has, not after a thousand reads.
+        use crate::utils::dma_provider::test_clock;
+        test_clock::set(0);
+        test_clock::set_auto_advance(1);
         assert!(!card.reset());
+        let waited = test_clock::now();
+        test_clock::set_auto_advance(0);
+        assert!(waited >= E1000E_RESET_WAIT_US, "{} us", waited);
         assert_eq!(window[E1000E_IMC / 4], u32::MAX);
         assert_eq!((window[E1000E_RCTL / 4], window[E1000E_TCTL / 4]), (0, 0));
         assert_eq!(window[E1000E_CTRL / 4], 0x40 | E1000E_CTRL_RST);
@@ -2747,11 +2807,12 @@ mod tests {
         // The reset after it leaves neither bit.
         ctrl.reset();
         assert_eq!(reg(NVME_CC), 0x0046_0000);
-        // Not enabled, not ready, or gone: nothing to shut down, nothing
-        // written.
+        // Not enabled, not ready, failed, or gone: nothing to shut down (or
+        // nothing that would), nothing written.
         for (cc, csts) in [
             (0x0046_0000, NVME_CSTS_RDY),
             (0x0046_0001, 0),
+            (0x0046_0001, NVME_CSTS_RDY | NVME_CSTS_CFS),
             (u32::MAX, u32::MAX),
         ] {
             let (ctrl, reg) = nvme(cc, csts);

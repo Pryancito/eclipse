@@ -26,9 +26,15 @@ switch:
         csrr s11, satp
         sd s11, 112(a0)
 
-        ld s11, 112(a1)
-        csrw satp, s11
+        // Same satp as the one loaded (s11, read above): nothing to switch
+        // and nothing gone stale, so no fence -- see the aarch64 switch for
+        // why neither the shootdowns nor the lazy-TLB debt depend on it.
+        // t0 is caller-saved.
+        ld t0, 112(a1)
+        beq t0, s11, 1f
+        csrw satp, t0
         sfence.vma x0, x0
+1:
 
         ld ra, 0(a1)
         ld sp, 8(a1)

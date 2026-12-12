@@ -306,12 +306,16 @@ impl<H: Hw> Swflag<'_, H> {
     }
 }
 
+/// How many times, 10 ms apart, the ME's answer to "out of ULP" is looked
+/// for (Linux `e1000_disable_ulp_lpt_lp`: 2.5 s).
+const ULP_WAIT_TRIES: usize = 250;
+
 /// How ULP was left (Linux `e1000_disable_ulp_lpt_lp`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ulp {
     /// Not a Sunrise Point part: nothing to do.
     NotThere,
-    /// The ME was asked, and said done (or did not, in 400 ms).
+    /// The ME was asked, and said done (or did not, in 2.5 s).
     Firmware { done: bool },
     /// No ME: undone in the PHY.
     Software,
@@ -329,8 +333,11 @@ fn disable_ulp<H: Hw>(hw: &H, part: Part) -> Ulp {
     if hw.rd(FWSM) & FWSM_FW_VALID != 0 {
         // Forced: the driver is starting, whatever the ME thought.
         hw.wr(H2ME, (hw.rd(H2ME) & !H2ME_ULP) | H2ME_ENFORCE_SETTINGS);
+        // Up to 2.5 s, as Linux waits since the ME of newer platforms took
+        // longer than the 400 ms it once gave it: given up on sooner, the
+        // PHY may still be in ULP, with no link.
         let mut done = false;
-        for _ in 0..40 {
+        for _ in 0..ULP_WAIT_TRIES {
             if hw.rd(FWSM) & FWSM_ULP_CFG_DONE == 0 {
                 done = true;
                 break;

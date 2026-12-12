@@ -2805,6 +2805,8 @@ impl LinuxProcess {
         walker: Walker,
     ) -> LxResult<Arc<dyn INode>> {
         let mut walked = self.walked_by(walker);
+        // Where the walk ends is dropped here: a cached answer need not say.
+        walked.nameless = true;
         self.lookup_inode_at_inner(dirfd, path, follow, FOLLOW_MAX_DEPTH, &mut walked)
     }
 
@@ -2996,11 +2998,27 @@ impl LinuxProcess {
             // probes `/lib/<soname>` (ENOENT) before `/usr/lib/<soname>` for
             // every library of every process, and that probe was a disk walk
             // each time.
-            if follow {
-                if let Some(inode) = dcache::get(&root, path, walked) {
+            //
+            // A walk that does not follow the last link (`lstat`,
+            // `readlink`, `O_NOFOLLOW`) is kept too, under a key of its own
+            // ([`dcache::nofollow_key`]): where the path ends in a link it
+            // finds the link and not where it leads. Font and icon setup
+            // `lstat`s and `readlink`s every file it opens, and each of those
+            // was a full disk walk: 15 times Linux's cost. `DCACHELSTAT=0`
+            // walks them every time, as before.
+            let keep = follow || dcache::nofollow_kept();
+            let nofollow_key;
+            let key = if follow {
+                path
+            } else {
+                nofollow_key = dcache::nofollow_key(path);
+                &nofollow_key
+            };
+            if keep {
+                if let Some(inode) = dcache::get(&root, key, walked) {
                     return Ok(inode);
                 }
-                if dcache::is_absent(&root, path) {
+                if dcache::is_absent(&root, key) {
                     return Err(LxError::ENOENT);
                 }
             }
@@ -3009,17 +3027,17 @@ impl LinuxProcess {
             let seen = dcache::epoch();
             // What the walk looks up, so that a change to one of those
             // names drops its answer (see `dcache`).
-            walked.deps = follow.then(Vec::new);
+            walked.deps = keep.then(Vec::new);
             let inode = match root.lookup_walked(path, follow_max_depth, Some(walked)) {
                 Ok(inode) => inode,
-                Err(rcore_fs::vfs::FsError::EntryNotFound) if follow => {
-                    dcache::note_absent(seen, &root, path, walked);
+                Err(rcore_fs::vfs::FsError::EntryNotFound) if keep => {
+                    dcache::note_absent(seen, &root, key, walked);
                     return Err(LxError::ENOENT);
                 }
                 Err(e) => return Err(e.into()),
             };
-            if follow {
-                dcache::remember(seen, &root, path, &inode, walked);
+            if keep {
+                dcache::remember(seen, &root, key, &inode, walked);
             }
             return Ok(inode);
         }
@@ -3038,7 +3056,7 @@ impl LinuxProcess {
             let file = self.get_file_or(dirfd, LxError::ENOTDIR)?;
             (file.inode(), file.path().clone())
         };
-        walked.set(&from);
+        walked.set_owned(from);
         Ok(start.lookup_walked(path, follow_max_depth, Some(walked))?)
     }
 
@@ -3056,6 +3074,10 @@ impl LinuxProcess {
 #[cfg(test)]
 mod path_ending_tests;
 
+/// `lstat` and `readlink` answered from the path cache.
+#[cfg(test)]
+mod nofollow_cache_tests;
+
 // ---------------------------------------------------------------------------
 // Path (dentry) cache for absolute lookups on the real filesystem: `dcache.rs`
 // ---------------------------------------------------------------------------
@@ -3065,6 +3087,12 @@ mod path_ending_tests;
 /// [`dcache_invalidate_name`].
 pub fn dcache_invalidate() {
     dcache::invalidate();
+}
+
+/// Keep walks that do not follow the last link in the path cache too (on by
+/// default; `DCACHELSTAT=0` walks them every time).
+pub fn set_dcache_nofollow(on: bool) {
+    dcache::set_nofollow(on);
 }
 
 /// The name `name` in directory `dir` was created, removed or renamed: drop

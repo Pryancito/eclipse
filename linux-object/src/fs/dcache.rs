@@ -1,5 +1,7 @@
 //! Maps a fully-resolved absolute path (symlinks followed) to its final inode
 //! and what that inode is named — or to the fact that the path names nothing.
+//! A walk that leaves the last link alone (`lstat`, `readlink`) is kept
+//! under [`nofollow_key`] of its path.
 //!
 //! The dynamic linker probes `/lib/<soname>` before `/usr/lib/<soname>` for
 //! every library of every process. The first probe is `ENOENT`, and without
@@ -31,7 +33,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use hashbrown::HashMap;
 use lock::Mutex;
 use rcore_fs::vfs::{INode, Walked};
@@ -42,6 +44,32 @@ static EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// Moves on with every change that empties the whole cache.
 static CLEARS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether walks that leave the last link alone are kept as well
+/// (`DCACHELSTAT=0` turns it off).
+static NOFOLLOW: AtomicBool = AtomicBool::new(true);
+
+/// Keep walks that do not follow the last link, or not.
+pub fn set_nofollow(on: bool) {
+    NOFOLLOW.store(on, Ordering::Relaxed);
+}
+
+/// Whether walks that do not follow the last link are kept.
+pub fn nofollow_kept() -> bool {
+    NOFOLLOW.load(Ordering::Relaxed)
+}
+
+/// The key a walk of `path` that does not follow its last link is kept
+/// under. Not the path: where the path ends in a link, that walk finds the
+/// link, and the one that follows finds where it leads. A path never holds
+/// a NUL, so no path is this key. The key is not a name either, so the
+/// entry always keeps the name the walk ended at (see `store_found`).
+pub fn nofollow_key(path: &str) -> String {
+    let mut key = String::with_capacity(path.len() + 1);
+    key.push('\0');
+    key.push_str(path);
+    key
+}
 
 /// What a walk depended on: a name looked up in the directory `(dev,
 /// inode)`, in lower case (see [`dep`]).
@@ -243,7 +271,11 @@ pub fn get(root: &Arc<dyn INode>, path: &str, walked: &mut Walked) -> Option<Arc
     }
     let inode = entry.inode.clone();
     if entry.gates.is_empty() {
-        walked.set(entry.name.as_deref().unwrap_or(path));
+        // Where it is, only for a caller that asks: splitting it into
+        // names was a third of a cached `stat`.
+        if !walked.nameless {
+            walked.set(entry.name.as_deref().unwrap_or(path));
+        }
         return Some(inode);
     }
     // Asked with the cache let go: a file system's `metadata` takes its own
@@ -253,7 +285,9 @@ pub fn get(root: &Arc<dyn INode>, path: &str, walked: &mut Walked) -> Option<Arc
     for gate in &gates {
         walked.may_look_in(gate, &gate.metadata().ok()?).ok()?;
     }
-    walked.set(name.as_deref().unwrap_or(path));
+    if !walked.nameless {
+        walked.set(name.as_deref().unwrap_or(path));
+    }
     Some(inode)
 }
 
@@ -304,7 +338,7 @@ pub fn remember(
 /// [`remember`]: not across a namespace change, and not for a walk whose
 /// answer belongs to one process.
 pub fn note_absent(seen: u64, root: &Arc<dyn INode>, path: &str, walked: &Walked) {
-    if path.is_empty() || walked.jumped || walked.names.first().is_some_and(|top| top == "proc") {
+    if path.is_empty() || walked.jumped || walked.top() == Some("proc") {
         return;
     }
     // A walk that did not say what it looked up could never be dropped.
@@ -366,7 +400,7 @@ fn store_found(
     inode: &Arc<dyn INode>,
     walked: &Walked,
 ) {
-    if walked.jumped || walked.names.first().is_some_and(|top| top == "proc") {
+    if walked.jumped || walked.top() == Some("proc") {
         return;
     }
     // A walk that did not say what it looked up could never be dropped;

@@ -129,16 +129,45 @@ fn given_slots_are_the_cards_and_come_back_with_their_frames() {
 fn a_frame_sent_gives_its_slot_back() {
     let mut bench = Bench::new();
     let (mut giver, mut taker) = bench.sides();
-    assert_eq!(taker.sleep_with(), MASK_WAKE);
+    assert!(!taker.arm());
     giver.give(&[tx(3, 60)]).unwrap();
     assert_eq!(bench.status(TX_RING_AT), D_OWN | D_STP | D_ENP);
-    assert_eq!(taker.sleep_with(), MASK_WAKE_TX);
+    assert!(taker.arm());
+    assert_eq!(bench.regs[RDP / 2] & CSR3_TINTM, 0, "unmasked");
     let mut out = [Msg::default(); RX_BUFS + TX_BUFS];
     assert_eq!(taker.collect(&mut out), 0);
     bench.sent(0);
     assert_eq!(taker.collect(&mut out), 1);
     assert_eq!((out[0].op, out[0].slot), (OP_TX, 3));
-    assert_eq!(taker.sleep_with(), MASK_WAKE);
+    assert!(!taker.arm());
+    assert_eq!(bench.regs[RDP / 2] & CSR3_TINTM, CSR3_TINTM, "masked");
+}
+
+#[test]
+fn many_frames_on_a_card_whose_thread_sleeps_unmask_the_end_of_a_send() {
+    let mut bench = Bench::new();
+    let (mut giver, mut taker) = bench.sides();
+    assert!(!taker.arm());
+    // One RAP and one RDP in the window of plain memory: what was
+    // written last is what they hold.
+    let frames: Vec<Msg> = (0..TX_ARM as u32 - 1).map(|s| tx(s, 60)).collect();
+    giver.give(&frames).unwrap();
+    assert_eq!(bench.regs[RAP / 2], CSR0, "the demand, and nothing after");
+    giver.give(&[tx(TX_ARM as u32 - 1, 60)]).unwrap();
+    assert_eq!(bench.regs[RAP / 2], CSR3, "CSR3 written after the demand");
+    assert_eq!(bench.regs[RDP / 2] & CSR3_TINTM, 0, "unmasked");
+    // Unmasked once: the next frame only demands.
+    giver.give(&[tx(TX_ARM as u32, 60)]).unwrap();
+    assert_eq!(bench.regs[RAP / 2], CSR0);
+    bench.sent(TX_ARM);
+    for i in 0..TX_ARM {
+        bench.sent(i);
+    }
+    let mut out = [Msg::default(); RX_BUFS + TX_BUFS];
+    assert_eq!(taker.collect(&mut out), TX_ARM + 1);
+    assert!(!taker.arm());
+    assert_eq!(bench.regs[RAP / 2], CSR3);
+    assert_eq!(bench.regs[RDP / 2] & CSR3_TINTM, CSR3_TINTM, "masked again");
 }
 
 #[test]

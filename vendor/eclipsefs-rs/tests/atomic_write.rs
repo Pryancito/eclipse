@@ -57,11 +57,19 @@ fn what_atomic_writes_refuse() {
     assert_eq!(fs.write_atomic(f, 0, &[]), Err(Error::Invalid));
     let d = fs.create(root, "d", FileKind::Dir, 0o755, 0).unwrap();
     assert!(!fs.atomic_write_supported(d).unwrap());
-    assert!(fs.write_atomic(d, 0, b"x").is_err());
+    assert_eq!(
+        fs.write_atomic(d, 0, b"x").err(),
+        Some(Error::Unsupported("atomic write on this file"))
+    );
     // No-COW files are rewritten in place: not atomic.
     let n = fs.create(root, "n", FileKind::Regular, 0o644, 0).unwrap();
     fs.set_flags(n, FL_NOCOW).unwrap();
     assert!(!fs.atomic_write_supported(n).unwrap());
+    // Asked shared (as `statx` asks), the same answers, the flag set just
+    // now included.
+    assert_eq!(fs.atomic_write_supported_shared(f), Ok(Some(true)));
+    assert_eq!(fs.atomic_write_supported_shared(d), Ok(Some(false)));
+    assert_eq!(fs.atomic_write_supported_shared(n), Ok(Some(false)));
     assert!(matches!(
         fs.write_atomic(n, 0, &[1u8; 4096]),
         Err(Error::Unsupported(_))

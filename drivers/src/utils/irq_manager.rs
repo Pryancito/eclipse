@@ -248,6 +248,29 @@ pub fn run_irq_handler(irq_num: usize, handler: Option<IrqHandler>) -> DeviceRes
     Ok(())
 }
 
+/// [`run_irq_handler`] for a handler the dispatcher can borrow for as long as
+/// the call lasts -- one it never frees -- so there is no `Arc` to clone and
+/// drop on every interrupt. The same two gates, in the same order.
+#[cfg_attr(
+    not(any(target_arch = "x86", target_arch = "x86_64")),
+    allow(dead_code)
+)]
+pub fn run_irq_handler_ref(irq_num: usize, f: &IrqHandler) -> DeviceResult {
+    if super::fat_ptr::heap_smash_suspected() {
+        return Err(DeviceError::NotSupported);
+    }
+    if !super::fat_ptr::dyn_fat_ptr_live(f) {
+        warn!(
+            "IRQ {}: handler fat-pointer is dead (heap smash?); skipping to \
+             avoid null-range EXECUTE #PF",
+            irq_num
+        );
+        return Err(DeviceError::NotSupported);
+    }
+    f();
+    Ok(())
+}
+
 /// `IrqManager` sits under every device in the system and had no tests.
 ///
 /// The one that mattered: `handle` indexed the table where `get` looks it up

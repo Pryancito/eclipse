@@ -88,7 +88,10 @@ fn bit_rot_in_file_data_is_caught_on_read_and_by_scrub() {
     assert_eq!(fs.read(*victim, 0, &mut head).unwrap(), 2 * BLOCK);
     assert_eq!(head, data[..2 * BLOCK]);
     let mut whole = vec![0u8; data.len()];
-    assert!(fs.read(*victim, 0, &mut whole).is_err());
+    assert_eq!(
+        fs.read(*victim, 0, &mut whole).err(),
+        Some(Error::Corrupt("data checksum"))
+    );
     // Every other file is intact.
     for (f, d) in files.iter().filter(|(f, _)| f != victim) {
         assert_eq!(&read_all(&mut fs, *f), d);
@@ -98,7 +101,10 @@ fn bit_rot_in_file_data_is_caught_on_read_and_by_scrub() {
     assert!(r.bad_tree_nodes.is_empty());
     // Partial writes into the block need its old contents and fail too;
     // rewriting it whole replaces it with a fresh, checksummed copy.
-    assert!(fs.write(*victim, 2 * BLOCK as u64 + 7, b"x").is_err());
+    assert_eq!(
+        fs.write(*victim, 2 * BLOCK as u64 + 7, b"x").err(),
+        Some(Error::Corrupt("data checksum"))
+    );
     write_all(
         &mut fs,
         *victim,
@@ -131,7 +137,7 @@ fn damaged_tree_nodes_are_reported_by_scrub() {
     // Without their checksums the data blocks under that leaf cannot be
     // trusted either.
     assert!(!r.bad_data_blocks.is_empty());
-    assert!(fs.check().is_err());
+    assert_eq!(fs.check().err(), Some(Error::Corrupt("tree node checksum")));
 }
 
 #[test]

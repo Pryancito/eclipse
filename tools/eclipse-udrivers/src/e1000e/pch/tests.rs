@@ -263,14 +263,14 @@ fn the_me_is_asked_to_take_the_phy_out_of_ulp_and_its_answer_waited_for() {
 }
 
 #[test]
-fn an_me_that_does_not_answer_costs_400_ms_and_the_bring_up_goes_on() {
+fn an_me_that_does_not_answer_is_waited_for_2_5_s_and_the_bring_up_goes_on() {
     let card = ready_card();
     card.me_answers_ulp.set(false);
     card.set(FWSM, FWSM_FW_VALID | FWSM_ULP_CFG_DONE);
     let before = card.waited_us.get();
     let report = reset(&card, Part::PchSpt).unwrap();
     assert_eq!(report.ulp, Ulp::Firmware { done: false });
-    assert!(card.waited_us.get() - before >= 400_000);
+    assert!(card.waited_us.get() - before >= 2_500_000);
     assert!(report.autoneg.is_some());
 }
 

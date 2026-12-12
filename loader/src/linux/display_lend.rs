@@ -42,6 +42,9 @@ struct Lent {
     height: usize,
     memory: Arc<VmObject>,
     display: Arc<LentDisplay>,
+    /// Whether the kernel's console and software KMS were given it: on the
+    /// first call that handed it over, which need not be the first call.
+    added: bool,
 }
 
 static LENT: Mutex<Option<Lent>> = Mutex::new(None);
@@ -61,8 +64,7 @@ pub(super) fn display_lend(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
     }
     let irq = Interrupt::new_virtual();
     let mut lent = LENT.lock();
-    let first = lent.is_none();
-    if first {
+    if lent.is_none() {
         let bytes = width * height * 4;
         let memory = VmObject::new_contiguous(pages(bytes), 12).map_err(|_| ZxError::NO_MEMORY)?;
         let paddr = memory.commit_page(0, MMUFlags::READ)?;
@@ -84,6 +86,7 @@ pub(super) fn display_lend(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
             height,
             memory,
             display,
+            added: false,
         });
     }
     let l = lent.as_ref().unwrap();
@@ -107,7 +110,14 @@ pub(super) fn display_lend(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
         }
         return Err(ZxError::INVALID_ARGS);
     }
-    if first {
+    // Not on the call that set the mode aside but on the first that lent
+    // it: a first call that failed after that (a bad `out`, a driver on its
+    // way out) left the display set aside and never added, for good.
+    let add = LENT
+        .lock()
+        .as_mut()
+        .is_some_and(|l| !core::mem::replace(&mut l.added, true));
+    if add {
         // The kernel's console and software KMS find it from now on.
         kernel_hal::drivers::add_lent_display(display);
     }

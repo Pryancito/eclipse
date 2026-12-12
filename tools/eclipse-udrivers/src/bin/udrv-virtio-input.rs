@@ -70,7 +70,15 @@ fn main() {
 
     let device = Arc::new(device);
     let statusq = Arc::new(Mutex::new(statusq));
+    // A device that says it has EV_REP (QEMU's keyboard) says a key once
+    // however long it is held: Linux's input core repeats it, and so does
+    // this.
+    let repeats = info.bits.contains_key(&evdev::EV_REP);
     let mut dev = Evdev::new(info, evdev::now);
+    if repeats {
+        dev.soft_repeat();
+    }
+    let kick = evdev::RepeatKick::new();
     {
         let (device, statusq) = (device.clone(), statusq.clone());
         dev.send_with(Box::new(move |out| {
@@ -82,8 +90,19 @@ fn main() {
     }
     let dev = Mutex::new(dev);
 
-    let (node, dev, device) = (&node, &dev, &*device);
+    let (node, dev, device, kick) = (&node, &dev, &*device, &kick);
     std::thread::scope(|s| {
+        if repeats {
+            s.spawn(move || loop {
+                let next = {
+                    let mut d = dev.lock().unwrap_or_else(|p| p.into_inner());
+                    let next = d.repeat_due(evdev::now()[0].ns());
+                    evdev::tell(node, &mut d);
+                    next
+                };
+                kick.wait(next);
+            });
+        }
         // The device's events, as they come.
         s.spawn(move || loop {
             match interrupt {
@@ -96,10 +115,16 @@ fn main() {
             }
             device.ack();
             let mut d = dev.lock().unwrap_or_else(|p| p.into_inner());
+            let mut pressed = false;
             events.drain(device, |kind, code, value| {
+                pressed |= kind == evdev::EV_KEY && value == 1;
                 d.feed(kind, code, value);
             });
             evdev::tell(node, &mut d);
+            drop(d);
+            if pressed {
+                kick.kick();
+            }
         });
         die(format_args!(
             "the kernel let go of /dev/{name}: {}",

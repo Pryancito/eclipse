@@ -19,6 +19,19 @@ pub const fn align_up(addr: usize) -> usize {
     (addr + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)
 }
 
+/// The whole pages covering `[start, end)`: the first page's base and the
+/// length up to the end of the last page.
+///
+/// Not `(align_down(start), align_up(end - start))`, which is how the boot
+/// page tables used to size each kernel section: from a `start` that is not
+/// page-aligned, the length counted from the rounded-down base comes out one
+/// page short whenever `start`'s offset into its page plus the rounded length
+/// passes a page boundary, leaving the section's last bytes unmapped.
+pub const fn page_span(start: usize, end: usize) -> (usize, usize) {
+    let base = align_down(start);
+    (base, align_up(end) - base)
+}
+
 pub const fn is_aligned(addr: usize) -> bool {
     page_offset(addr) == 0
 }
@@ -223,6 +236,51 @@ mod tests {
     fn page_count_matches_align_up() {
         for &size in &[0usize, 1, 0x999, 0x1000, 0x1001, 0x12_3456] {
             assert_eq!(page_count(size) * PAGE_SIZE, align_up(size));
+        }
+    }
+}
+
+#[cfg(test)]
+mod page_span_tests {
+    use super::{page_span, PAGE_SIZE};
+
+    #[test]
+    fn an_aligned_range_is_itself() {
+        assert_eq!(page_span(0x1000, 0x3000), (0x1000, 0x2000));
+        assert_eq!(page_span(0x1000, 0x1000), (0x1000, 0));
+    }
+
+    #[test]
+    fn an_unaligned_start_still_reaches_the_page_holding_the_end() {
+        // 0x1800..0x2900: pages 0x1000 and 0x2000. `align_up(end - start)`
+        // is 0x2000 too here, but 0x1f00..0x3100 shows the difference:
+        // 0x1200 rounds up to 0x2000 and stops at 0x3000, short of 0x30ff.
+        assert_eq!(page_span(0x1800, 0x2900), (0x1000, 0x2000));
+        let (base, len) = page_span(0x1f00, 0x3100);
+        assert_eq!((base, len), (0x1000, 0x3000));
+        assert!(base + len >= 0x3100);
+    }
+
+    #[test]
+    fn the_span_always_covers_the_range_in_whole_pages() {
+        for start in (0..3 * PAGE_SIZE).step_by(0x100) {
+            for end in (start..start + 3 * PAGE_SIZE).step_by(0x180) {
+                let (base, len) = page_span(start, end);
+                assert_eq!(base % PAGE_SIZE, 0);
+                assert_eq!(len % PAGE_SIZE, 0);
+                assert!(
+                    base <= start && base + len >= end,
+                    "{:#x}..{:#x}",
+                    start,
+                    end
+                );
+                assert!(
+                    base + len < end + PAGE_SIZE,
+                    "{:#x}..{:#x} over-covers",
+                    start,
+                    end
+                );
+            }
         }
     }
 }

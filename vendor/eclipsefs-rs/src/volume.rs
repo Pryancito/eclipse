@@ -1826,14 +1826,21 @@ mod tests {
         for i in 0..b.len() {
             let mut bad = b.clone();
             bad[i] ^= 0x10;
-            assert!(ChunkMap::decode(&bad).is_err(), "byte {}", i);
+            assert!(
+                matches!(ChunkMap::decode(&bad).err(), Some(Error::Corrupt(_))),
+                "byte {}",
+                i
+            );
         }
-        assert!(ChunkMap::decode(&b[..b.len() - 1]).is_err());
+        assert_eq!(
+            ChunkMap::decode(&b[..b.len() - 1]).err(),
+            Some(Error::Corrupt("chunk map checksum"))
+        );
         // Overlapping stripes are corrupt.
         let mut o = m.clone();
         let c = o.chunks.values().next().unwrap().clone();
         o.chunks.insert(100, c);
-        assert!(o.check().is_err());
+        assert_eq!(o.check().err(), Some(Error::Corrupt("overlapping chunks")));
         assert_eq!(m.end(), 24 * GROUP_BLOCKS + 2000);
         assert_eq!(m.free_group(), 1);
     }
@@ -1850,7 +1857,10 @@ mod tests {
         c.encode_sys(&mut b);
         assert_eq!(Chunk::decode_sys(&b).unwrap(), c);
         b[2] = 5;
-        assert!(Chunk::decode_sys(&b).is_err());
+        assert_eq!(
+            Chunk::decode_sys(&b).err(),
+            Some(Error::Corrupt("system chunk"))
+        );
     }
 
     /// An in-memory device.
@@ -2053,7 +2063,7 @@ mod tests {
             assert!(back == model);
             // One more missing device is too many.
             v.detach(p.parity() as u32 + 1);
-            assert!(v.read_at(G1, &mut back).is_err());
+            assert_eq!(v.read_at(G1, &mut back).err(), Some(Error::Io));
         }
     }
 
@@ -2115,7 +2125,10 @@ mod tests {
                     }
                 }
                 assert_eq!(hits, 1);
-                assert!(v.write_copy(G1 + blk * BS, want, 3).is_err());
+                assert_eq!(
+                    v.write_copy(G1 + blk * BS, want, 3).err(),
+                    Some(Error::Unsupported("rebuilt copy"))
+                );
             }
         }
     }
@@ -2202,7 +2215,11 @@ mod tests {
         for i in 0..b.len() {
             let mut bad = b.clone();
             bad[i] ^= 0x10;
-            assert!(ChunkMap::decode(&bad).is_err(), "byte {}", i);
+            assert!(
+                matches!(ChunkMap::decode(&bad).err(), Some(Error::Corrupt(_))),
+                "byte {}",
+                i
+            );
         }
         let (_, s) = m
             .place(Profile::Single, 1000, &m.off_tier(Tier::Fast), &[])
@@ -2220,7 +2237,10 @@ mod tests {
         assert_eq!(m.chunk_tier(&c), Tier::Slow);
         // A tier of a device the map does not know is corrupt.
         m.tiers.insert(9, Tier::Fast);
-        assert!(m.check().is_err());
+        assert_eq!(
+            m.check().err(),
+            Some(Error::Corrupt("tier of an unknown device"))
+        );
         m.set_tier(9, Tier::Any);
         assert!(m.check().is_ok());
         assert_eq!(Tier::from_name("ssd"), Some(Tier::Fast));
@@ -2248,7 +2268,10 @@ mod tests {
         };
         let mut b = [0u8; 64];
         striped.encode_sys(&mut b);
-        assert!(Chunk::decode_sys(&b).is_err());
+        assert_eq!(
+            Chunk::decode_sys(&b).err(),
+            Some(Error::Corrupt("system chunk"))
+        );
 
         // A version 2 map that ends before its tiers.
         let mut m = map(&[(1, 50_000)]);

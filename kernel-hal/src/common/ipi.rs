@@ -601,11 +601,18 @@ pub(crate) fn note_active_vmtoken_on(cpu: usize, token: usize) {
     }
 }
 
-/// Mark this CPU as ready to service TLB-shootdown IPIs. Called once, when the
-/// CPU enters its executor loop with interrupts enabled.
+/// Mark this CPU as ready to service TLB-shootdown IPIs. Called once, on the
+/// CPU itself, when it enters its executor loop with interrupts enabled.
+///
+/// Until the bit is set every shootdown leaves this CPU out, so a kernel
+/// mapping it cached and that was changed in the meantime would stay in its
+/// TLB for good. A full local flush AFTER the bit is visible covers every
+/// shootdown that skipped it; any later one targets it. (Kernel mappings are
+/// never global, so the CR3 reload drops them too.)
 pub fn mark_cpu_ipi_ready(logical_id: usize) {
     if logical_id < MAX_CORE_NUM {
-        IPI_READY.fetch_or(1u64 << logical_id, Ordering::Release);
+        IPI_READY.fetch_or(1u64 << logical_id, Ordering::SeqCst);
+        crate::vm::flush_tlb(None);
     }
 }
 
@@ -1062,18 +1069,23 @@ fn tlb_shootdown_ack_nmi_on(me: usize) {
 /// boot-test.
 pub const HAS_UNMASKABLE_KICK: bool = cfg!(all(target_arch = "x86_64", target_os = "none"));
 
-/// Broadcast an NMI to every other CPU so a wedged target services its pending
-/// shootdown ([`tlb_shootdown_ack_nmi`]). x86_64/bare only; a no-op elsewhere
-/// (see [`HAS_UNMASKABLE_KICK`]). Healthy CPUs no-op the ack, so the broadcast
-/// only actually helps the stuck one; a targeted NMI would need a new
-/// low-level APIC entry point and buys nothing here, where this runs only once
-/// a shootdown is already starving.
+/// Send an NMI to each CPU still in `pending` so a wedged target services its
+/// pending shootdown ([`tlb_shootdown_ack_nmi`]). x86_64/bare only; a no-op
+/// elsewhere (see [`HAS_UNMASKABLE_KICK`]).
+///
+/// Only the pending CPUs, never a broadcast: "all excluding self" also
+/// reaches an AP still in the real-mode trampoline, with no IDT yet, and an
+/// NMI there is a triple fault -- a machine reset in the middle of SMP
+/// bring-up. The pending set is drawn from `IPI_READY`, so every CPU in it
+/// has its IDT and its NMI handler.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-fn nmi_kick_pending_targets() {
-    zcore_drivers::irq::x86::Apic::send_nmi_all_others();
+fn nmi_kick_pending_targets(pending: u64) {
+    for_each_cpu(pending, |cpu| {
+        crate::interrupt::send_nmi(cpu);
+    });
 }
 #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
-fn nmi_kick_pending_targets() {}
+fn nmi_kick_pending_targets(_pending: u64) {}
 
 /// One spin in `2^REKICK_SHIFT` re-sends the shootdown to the targets still
 /// pending, for the target that took its IPI as a pure wake before our queue
@@ -1565,7 +1577,7 @@ pub(crate) fn remote_flush_tlb_with(
         // deadlock detector's window, so a genuine lost wakeup is still handled
         // by the cheaper targeted IPI first; this is the last-resort unwedge.
         if should_escalate(spins, HAS_UNMASKABLE_KICK) {
-            nmi_kick_pending_targets();
+            nmi_kick_pending_targets(pending);
         }
         if let Some(stall) = watch.poll(pending, spins) {
             // try_lock, NOT `serial_write_fmt_spin`. This runs from a hot wait

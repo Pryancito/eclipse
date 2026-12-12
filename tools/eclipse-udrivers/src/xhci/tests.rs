@@ -743,3 +743,97 @@ fn a_missed_service_only_queues_the_buffer_again() {
     assert_eq!(f.next_command(), cmd_before, "no command for it");
     assert_eq!(f.ep(k).pending.len(), IN_FLIGHT);
 }
+
+#[test]
+fn an_event_left_on_the_ring_is_pending() {
+    let mut f = fake(64 * 1024);
+    assert!(!f.x.pending());
+    // An event that came after the last one a disk's command took, while
+    // its interrupt was held back: whoever let go of the controller must
+    // still see it waits.
+    f.transfer(2, 3, 0x1000, CC_SUCCESS);
+    assert!(f.x.pending());
+    f.x.service();
+    assert!(!f.x.pending());
+}
+
+/// A request with no data stage to device `slot` of `f`: where its setup
+/// and status TRBs go.
+fn next_control(f: &Fake, slot: u8) -> (u64, u64) {
+    let d = &f.x.devices[f.x.device(slot).unwrap()];
+    let setup = d.ep0.daddr + d.ep0.at.enq as u64 * 16;
+    (setup, setup + 16)
+}
+
+const SET_IDLE: Setup = Setup {
+    request_type: 0x21,
+    request: HID_SET_IDLE,
+    value: 0,
+    index: 0,
+    length: 0,
+};
+
+#[test]
+fn what_an_earlier_request_said_is_no_answer_to_this_one() {
+    let mut f = fake(64 * 1024);
+    f.device(2);
+    // A request stopped before: its endpoint says so, after the fact.
+    f.x.stash
+        .push_back([0x40, 0, 26 << 24, EV_TRANSFER << 10 | 2 << 24 | 1 << 16]);
+    let (_, status) = next_control(&f, 2);
+    f.transfer(2, 1, status, CC_SUCCESS);
+    let d = f.x.device(2).unwrap();
+    assert_eq!(f.x.control(d, SET_IDLE, &[]), Ok(0));
+}
+
+#[test]
+fn a_request_that_never_ends_is_taken_off_the_ring() {
+    let mut f = fake(64 * 1024);
+    f.device(2);
+    let stop = f.next_command();
+    let a = f.answer_when_queued(stop, CC_SUCCESS, 2);
+    let b = f.answer_when_queued(stop + 16, CC_CONTEXT_STATE, 2);
+    let c = f.answer_when_queued(stop + 32, CC_SUCCESS, 2);
+    let d = f.x.device(2).unwrap();
+    assert!(f.x.control(d, SET_IDLE, &[]).is_err());
+    for t in [a, b, c] {
+        t.join().unwrap();
+    }
+    // SAFETY: the three commands' entries of the command ring.
+    let cmds: Vec<Trb> = (0..3)
+        .map(|k| unsafe {
+            let i = ((stop - f.x.cmd.daddr) / 16) as usize + k;
+            f.x.cmd.ptr.add(i).read()
+        })
+        .collect();
+    assert_eq!(trb_type(&cmds[0]), TRB_STOP_EP);
+    assert_eq!(trb_type(&cmds[2]), TRB_SET_TR_DEQUEUE);
+    assert_eq!(cmds[2][3] >> 16 & 0x1f, 1, "endpoint 0");
+    // The ring starts again where the next request goes.
+    let deq = cmds[2][0] as u64 | (cmds[2][1] as u64) << 32;
+    assert_eq!(deq, f.x.devices[d].ep0.dequeue());
+}
+
+#[test]
+fn a_controller_without_64_bit_addressing_gets_low_memory() {
+    // AC64 set, an Intel part: anywhere.
+    assert!(!dma32(1, 0x8086_a36d));
+    // AC64 clear.
+    assert!(dma32(0, 0x8086_a36d));
+    // An ASM2142 says AC64 and does not mean it.
+    assert!(dma32(1, 0x1b21_2142));
+    assert!(dma32(1, 0x1b21_3242));
+    // A kernel that does not say which part it is: AC64 alone.
+    assert!(!dma32(1, 0));
+}
+
+#[test]
+fn a_hub_clears_the_changes_of_itself() {
+    assert_eq!(hub_own_change_features(0), Vec::<u16>::new());
+    assert_eq!(hub_own_change_features(1), [0]);
+    assert_eq!(hub_own_change_features(3), [0, 1]);
+    // Bits it does not have are not features to clear.
+    assert_eq!(hub_own_change_features(0x10), Vec::<u16>::new());
+    // Bit 0 of the bitmap is the hub itself, never a port.
+    assert_eq!(changed_ports(&[0x01], 4), Vec::<u8>::new());
+}

@@ -137,6 +137,33 @@ pub fn vmx_adjust(wanted: u32, cap: u64) -> u32 {
     (wanted | cap as u32) & (cap >> 32) as u32
 }
 
+/// `IA32_ARCH_CAPABILITIES` bits a guest is shown from the host's, as
+/// Linux's `kvm_get_arch_capabilities`: the "not affected" ones (RDCL_NO 0,
+/// SSB_NO 4, MDS_NO 5, PSCHANGE_MC_NO 6, TAA_NO 8, SBDR_SSDP_NO 13,
+/// FBSDP_NO 14, PSDP_NO 15, BHI_NO 20, PBRSB_NO 24, GDS_NO 26, RFDS_NO 27,
+/// ITS_NO 62), the ones describing what the hardware does (IBRS_ALL 1, RSBA
+/// 2, FB_CLEAR 17, RRSBA 19, RFDS_CLEAR 28). Not SKIP_VMENTRY_L1DFLUSH (3,
+/// a nested-hypervisor hint), TSX_CTRL_MSR (7) or FB_CLEAR_CTRL (18): the
+/// MSRs they announce would #GP.
+pub const GUEST_ARCH_CAPABILITIES: u64 = (1 << 0)
+    | (1 << 1)
+    | (1 << 2)
+    | (1 << 4)
+    | (1 << 5)
+    | (1 << 6)
+    | (1 << 8)
+    | (1 << 13)
+    | (1 << 14)
+    | (1 << 15)
+    | (1 << 17)
+    | (1 << 19)
+    | (1 << 20)
+    | (1 << 24)
+    | (1 << 26)
+    | (1 << 27)
+    | (1 << 28)
+    | (1 << 62);
+
 /// The `/proc/cpuinfo` token, only for an extension the kernel can use.
 pub fn cpuinfo_flag(v: &Result<HwVirt, NoHwVirt>) -> Option<&'static str> {
     match v {
@@ -244,6 +271,15 @@ pub fn riscv_htinst_access(htinst: u64) -> Option<RvAccess> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guest_arch_capabilities_of_a_cascade_lake() {
+        // A Xeon Gold 6230 (Cascade Lake): RDCL_NO IBRS_ALL
+        // SKIP_VMENTRY_L1DFLUSH MDS_NO PSCHANGE_MC_NO TSX_CTRL_MSR TAA_NO.
+        let host = 0x1eb;
+        assert_eq!(host & GUEST_ARCH_CAPABILITIES, 0x163);
+        assert_eq!(GUEST_ARCH_CAPABILITIES & (1 << 3 | 1 << 7 | 1 << 18), 0);
+    }
 
     const BASIC: u64 = 0x00da_0400_0000_0004; // revision 4, as QEMU/KVM reports
     const CTLS2: u32 = PROCBASED2_EPT | PROCBASED2_UNRESTRICTED | (1 << 0);

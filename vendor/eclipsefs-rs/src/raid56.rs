@@ -252,7 +252,7 @@ mod tests {
                 assert_eq!(r, good, "k={} lost {}", k, m);
             }
             let mut r = good.clone();
-            assert!(recover(&mut r, k, &[0, k]).is_err());
+            assert_eq!(recover(&mut r, k, &[0, k]).err(), Some(Error::Io));
         }
     }
 
@@ -271,7 +271,7 @@ mod tests {
                 }
             }
             let mut r = good.clone();
-            assert!(recover(&mut r, k, &[0, 1, 2]).is_err());
+            assert_eq!(recover(&mut r, k, &[0, 1, 2]).err(), Some(Error::Io));
         }
     }
 
