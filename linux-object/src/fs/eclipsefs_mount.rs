@@ -30,8 +30,8 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use eclipsefs::{Compression, EclipseFS, Error as EfsError, FileKind};
 use lock::Mutex;
 use rcore_fs::vfs::{
-    FileSystem, FileType, FsError, FsInfo, INode, ListedEntry, Metadata, PollStatus, Result,
-    Timespec,
+    FileSystem, FileType, FsError, FsInfo, INode, ListedEntries, ListedEntry, Metadata, PollStatus,
+    Result, Timespec,
 };
 // `spin`'s, as `super::yielding` explains: the holder parks with it.
 use spin::{RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -291,6 +291,35 @@ impl Drop for FsLock {
 /// kind is the directory item's, which is what `getdents` needs for
 /// `d_type`: asking each entry's inode for it was a `stat` per name.
 type Listing = Arc<Vec<(String, u64, FileKind)>>;
+
+/// A directory's entries for `getdents`: `.`, `..`, then its kept listing.
+struct KeptEntries {
+    this: u64,
+    parent: u64,
+    listing: Listing,
+}
+
+impl ListedEntries for KeptEntries {
+    fn len(&self) -> usize {
+        self.listing.len() + 2
+    }
+
+    fn get(&self, i: usize) -> Option<ListedEntry> {
+        let (name, inode, type_) = match i {
+            0 => (String::from("."), self.this, FileType::Dir),
+            1 => (String::from(".."), self.parent, FileType::Dir),
+            _ => {
+                let (name, ino, kind) = self.listing.get(i - 2)?;
+                (name.clone(), *ino, vfs_type(*kind))
+            }
+        };
+        Some(ListedEntry {
+            inode: inode as usize,
+            type_,
+            name,
+        })
+    }
+}
 
 pub struct EclipseMountFs {
     pub(crate) inner: FsLock,
@@ -1071,24 +1100,17 @@ impl INode for EclipseMountINode {
 
     /// The listing with no `stat` of any entry: `d_ino` and `d_type` are
     /// in the directory's own items.
-    fn entries(&self) -> Option<Result<Vec<ListedEntry>>> {
+    fn entries(&self) -> Option<Result<Arc<dyn ListedEntries>>> {
         Some((|| {
+            // The listing the directory cache keeps, shared: a read from 0
+            // copies no name; each entry served clones its own.
             let listing = self.fs.listing(self.ino)?;
             let parent = self.fs.lookup(self.ino, "..")?;
-            let mut entries = Vec::with_capacity(listing.len() + 2);
-            for (name, inode) in [(".", self.ino), ("..", parent)] {
-                entries.push(ListedEntry {
-                    inode: inode as usize,
-                    type_: FileType::Dir,
-                    name: String::from(name),
-                });
-            }
-            entries.extend(listing.iter().map(|(name, ino, kind)| ListedEntry {
-                inode: *ino as usize,
-                type_: vfs_type(*kind),
-                name: name.clone(),
-            }));
-            Ok(entries)
+            Ok(Arc::new(KeptEntries {
+                this: self.ino,
+                parent,
+                listing,
+            }) as Arc<dyn ListedEntries>)
         })())
     }
 

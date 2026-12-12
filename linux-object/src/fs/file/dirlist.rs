@@ -15,16 +15,16 @@
 //! started show or not; one neither added nor removed comes out exactly
 //! once. The copy goes with the open file, or with the next read from 0.
 
-use alloc::{string::String, vec::Vec};
+use alloc::{string::String, sync::Arc, vec::Vec};
 
-use rcore_fs::vfs::{FileType, INode, ListedEntry, Metadata, Timespec};
+use rcore_fs::vfs::{FileType, INode, ListedEntries, ListedEntry, Metadata, Timespec};
 
 use crate::error::LxError;
 
 /// A directory's entries as a read of it started, and how the listing
 /// ended: `ENOENT` at its end, or the error the filesystem gave there.
 pub(super) struct Listing {
-    entries: Vec<ListedEntry>,
+    entries: Arc<dyn ListedEntries>,
     end: LxError,
 }
 
@@ -71,14 +71,17 @@ impl Listing {
         if entries.is_empty() && end != LxError::ENOENT {
             return Err(end);
         }
-        Ok(Listing { entries, end })
+        Ok(Listing {
+            entries: Arc::new(entries),
+            end,
+        })
     }
 
     /// The entry at `pos` with what `getdents` says of it (only `inode`
     /// and `type_` of the metadata are filled in), or how the listing ended.
     pub(super) fn at(&self, pos: usize) -> Result<(Metadata, String), LxError> {
         let entry = self.entries.get(pos).ok_or(self.end)?;
-        Ok((entry_metadata(entry.inode, entry.type_), entry.name.clone()))
+        Ok((entry_metadata(entry.inode, entry.type_), entry.name))
     }
 
     /// Whether `pos` is past the entries and the listing ended in an error

@@ -120,7 +120,9 @@ fn the_listing_says_what_each_entry_is() {
         dir.create("f", FileType::File, 0o644).unwrap();
         dir.create("s", FileType::Dir, 0o755).unwrap();
         dir.create("l", FileType::SymLink, 0o777).unwrap();
-        let listed = dir.entries().expect("a listing at once").unwrap();
+        let kept = dir.entries().expect("a listing at once").unwrap();
+        let listed: alloc::vec::Vec<_> = (0..kept.len()).map(|i| kept.get(i).unwrap()).collect();
+        assert!(kept.get(kept.len()).is_none());
         let names: alloc::vec::Vec<&str> = listed.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(&names[..2], [".", ".."]);
         assert_eq!(listed.len(), 5);

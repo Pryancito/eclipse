@@ -1019,9 +1019,13 @@ pub(crate) fn cache_flush(inode: &Arc<dyn INode>, offset: usize, len: usize) {
 /// (`firefox-probe`: "O_TRUNC rewrite of a once-mapped file survives").
 pub fn cache_truncate(inode: &Arc<dyn INode>, new_len: usize) {
     forget_exec_image(inode.metadata().ok().as_ref());
-    let Some(vmo) = cache_vmo_of(inode) else {
-        return;
-    };
+    if let Some(vmo) = cache_vmo_of(inode) {
+        truncate_cache_vmo(&vmo, new_len);
+    }
+}
+
+/// [`cache_truncate`] of a cache already found.
+fn truncate_cache_vmo(vmo: &VmObject, new_len: usize) {
     let keep = new_len.div_ceil(PAGE_SIZE) * PAGE_SIZE;
     if keep < vmo.len() {
         let _ = vmo.decommit(keep, vmo.len() - keep);
@@ -1190,7 +1194,15 @@ fn finish_eviction(picked: EvictedVmos) -> alloc::vec::Vec<(usize, usize)> {
             if let Some(inode) = inode_weak.upgrade() {
                 let nlinks = inode.metadata().map(|m| m.nlinks).unwrap_or(0);
                 if nlinks > 0 {
-                    *wrote = Some(writeback::writeback_shared_vmo(*key, vmo, &inode).is_ok());
+                    *wrote = Some(
+                        writeback::writeback_shared_vmo(
+                            *key,
+                            vmo,
+                            &inode,
+                            writeback::WriteBack::Changed,
+                        )
+                        .is_ok(),
+                    );
                 }
             }
         }

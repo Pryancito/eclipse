@@ -640,7 +640,7 @@ impl INode for MNode {
         self.inode.get_entry_with_metadata(id)
     }
 
-    fn entries(&self) -> Option<Result<Vec<ListedEntry>>> {
+    fn entries(&self) -> Option<Result<Arc<dyn ListedEntries>>> {
         self.inode.entries()
     }
 

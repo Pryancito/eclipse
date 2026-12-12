@@ -59,6 +59,7 @@ impl Registry {
         if let Some((_, _, ever_shared)) = self.map.get_mut(&key) {
             *ever_shared = true;
             if self.shared.insert(key) {
+                SHARED_KEYS.store(self.shared.len(), Ordering::Release);
                 SHARED_BITS[bit(key) / 64].fetch_or(1 << (bit(key) % 64), Ordering::Release);
             }
         }
@@ -73,6 +74,7 @@ impl Registry {
     pub(super) fn take(&mut self, key: &Key) -> Option<super::SharedVmoEntry> {
         let entry = self.map.remove(key)?;
         if self.shared.remove(key) {
+            SHARED_KEYS.store(self.shared.len(), Ordering::Release);
             // Every word is written whole from the keys still shared, so a
             // reader never misses one of them (see `maybe_shared`).
             let mut words = [0u64; BITS / 64];
@@ -102,6 +104,11 @@ impl DerefMut for Registry {
         &mut self.map
     }
 }
+
+/// How many keys the shared set holds, read with no lock: `fsync`, `sync`
+/// and `syncfs` of a machine with no `MAP_SHARED` file mapping (most of the
+/// time) skip the registry, and the question of the file's key, altogether.
+static SHARED_KEYS: AtomicUsize = AtomicUsize::new(0);
 
 /// A filter of the shared keys, read with no lock: `read(2)` asks it before
 /// it takes the registry lock.
@@ -242,10 +249,17 @@ pub(super) fn write_mirrored(
 /// writeback under way would otherwise write the pages past the new end back
 /// and grow the file again with the bytes just cut off.
 pub fn resize_cached(inode: &Arc<dyn INode>, len: usize) -> Result<(), FsError> {
-    let key = cache_key(inode);
-    let _held = lookup(key).map(|_| lock(key));
+    // One question to the inode and one registry lookup for both the lock
+    // and the cache's resize (`cache_truncate` asks both again).
+    let md = inode.metadata().ok();
+    let key = cache_key_from(&**inode, md.as_ref());
+    let cached = lookup(key);
+    let _held = cached.as_ref().map(|_| lock(key));
     inode.resize(len)?;
-    super::cache_truncate(inode, len);
+    forget_exec_image(md.as_ref());
+    if let Some(vmo) = cached {
+        super::truncate_cache_vmo(&vmo, len);
+    }
     Ok(())
 }
 
@@ -290,24 +304,34 @@ fn write_page(inode: &Arc<dyn INode>, offset: usize, buf: &[u8]) -> Result<(), F
 /// hole that reads as zeros stays a hole, so a sparse ramfs pool is not
 /// densified; and the clean pages of a mapping that never stored anything
 /// (any `PROT_READ` `MAP_SHARED` one) are not all rewritten on every
-/// eviction and every `msync`.
+/// eviction (`msync` writes the pages that are not all zeros
+/// without reading the file: see `WriteBack`).
 ///
 /// `key` is the entry's registry key, given rather than asked of the inode:
 /// a file can outlive its filesystem object (ramfs holds it weakly), and
 /// asking it for that then panics.
+///
+/// `WriteBack::Changed` compares every page with the file first: eviction,
+/// `fsync`, `sync`, where a clean page rewritten is wasted I/O (a
+/// `PROT_READ` model file of gigabytes). `WriteBack::NonZero` (`msync`, which
+/// programs call often and on few pages) writes every page that is not all
+/// zeros without reading it first, as before, and compares only the zero
+/// pages: reading back each page doubled the cost of an `msync`.
 pub(super) fn writeback_shared_vmo(
     key: Key,
     vmo: &Arc<VmObject>,
     inode: &Arc<dyn INode>,
+    which: WriteBack,
 ) -> Result<(), FsError> {
     let pages = vmo.len() / PAGE_SIZE;
     if vmo.committed_pages_in_range(0, pages) == 0 {
         return Ok(());
     }
     let _held = lock(key);
-    let size = inode.metadata()?.size;
+    let md = inode.metadata()?;
+    let size = md.size;
     let mut cached = alloc::vec![0u8; PAGE_SIZE];
-    let mut on_disk = alloc::vec![0u8; PAGE_SIZE];
+    let mut on_disk = Vec::new();
     let mut failed = None;
     let mut wrote = false;
     for idx in 0..pages.min(size.div_ceil(PAGE_SIZE)) {
@@ -319,8 +343,15 @@ pub(super) fn writeback_shared_vmo(
         if vmo.read(offset, &mut cached[..n]).is_err() {
             continue;
         }
-        if read_page(inode, offset, &mut on_disk[..n]) && cached[..n] == on_disk[..n] {
-            continue;
+        let compare = match which {
+            WriteBack::Changed => true,
+            WriteBack::NonZero => cached[..n].iter().all(|b| *b == 0),
+        };
+        if compare {
+            on_disk.resize(PAGE_SIZE, 0);
+            if read_page(inode, offset, &mut on_disk[..n]) && cached[..n] == on_disk[..n] {
+                continue;
+            }
         }
         match write_page(inode, offset, &cached[..n]) {
             Ok(()) => wrote = true,
@@ -330,9 +361,16 @@ pub(super) fn writeback_shared_vmo(
         }
     }
     if wrote {
-        forget_exec_image(inode.metadata().ok().as_ref());
+        forget_exec_image(Some(&md));
     }
     failed.map_or(Ok(()), Err)
+}
+
+/// Which pages of a cache a writeback writes: see [`writeback_shared_vmo`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::fs) enum WriteBack {
+    Changed,
+    NonZero,
 }
 
 /// Write back a MAP_SHARED file VMO to its inode (`msync`).
@@ -359,7 +397,9 @@ pub fn sync_shared_file_vmo(vmo: &Arc<VmObject>) -> LxResult {
         return Ok(());
     };
     match inode_weak.upgrade() {
-        Some(inode) => writeback_shared_vmo(key, &vmo, &inode).map_err(LxError::from),
+        Some(inode) => {
+            writeback_shared_vmo(key, &vmo, &inode, WriteBack::NonZero).map_err(LxError::from)
+        }
         None => Ok(()),
     }
 }
@@ -367,7 +407,14 @@ pub fn sync_shared_file_vmo(vmo: &Arc<VmObject>) -> LxResult {
 /// `fsync`/`fdatasync`: the stores made through `MAP_SHARED` mappings of
 /// `inode` go to it first (`lld` writes its output so).
 pub(super) fn flush_inode(inode: &Arc<dyn INode>) -> LxResult {
+    // Set before the mapping is handed out, so before any store through it.
+    if SHARED_KEYS.load(Ordering::Acquire) == 0 {
+        return Ok(());
+    }
     let key = cache_key(inode);
+    if !maybe_shared(key) {
+        return Ok(());
+    }
     let vmo = {
         let registry = SHARED_FILE_VMOS.lock();
         match registry.shared.contains(&key) {
@@ -376,7 +423,9 @@ pub(super) fn flush_inode(inode: &Arc<dyn INode>) -> LxResult {
         }
     };
     match vmo {
-        Some(vmo) => writeback_shared_vmo(key, &vmo, inode).map_err(LxError::from),
+        Some(vmo) => {
+            writeback_shared_vmo(key, &vmo, inode, WriteBack::Changed).map_err(LxError::from)
+        }
         None => Ok(()),
     }
 }
@@ -385,6 +434,9 @@ pub(super) fn flush_inode(inode: &Arc<dyn INode>) -> LxResult {
 /// (a memfd's cache IS its storage). The first error comes back, after the
 /// others were tried.
 fn flush_where(pick: &dyn Fn(&Key) -> bool) -> LxResult {
+    if SHARED_KEYS.load(Ordering::Acquire) == 0 {
+        return Ok(());
+    }
     // The vector is sized with the lock down and never grows under it: the
     // registry lock runs with interrupts off.
     let room = SHARED_FILE_VMOS.lock().shared.len();
@@ -405,7 +457,7 @@ fn flush_where(pick: &dyn Fn(&Key) -> bool) -> LxResult {
         if inode.metadata().map_or(true, |m| m.nlinks == 0) {
             continue;
         }
-        if let Err(e) = writeback_shared_vmo(key, &vmo, &inode) {
+        if let Err(e) = writeback_shared_vmo(key, &vmo, &inode, WriteBack::Changed) {
             if result.is_ok() {
                 result = Err(LxError::from(e));
             }

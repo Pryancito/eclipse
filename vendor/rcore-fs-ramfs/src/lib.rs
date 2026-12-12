@@ -1091,7 +1091,7 @@ impl INode for LockedINode {
     /// The whole listing in one pass over `children`: `get_entry(i)` is
     /// `keys().nth(i - 2)`, and reading a directory one entry at a time that
     /// way cost the square of its size (`/tmp` with thousands of files).
-    fn entries(&self) -> Option<Result<Vec<ListedEntry>>> {
+    fn entries(&self) -> Option<Result<Arc<dyn ListedEntries>>> {
         let (this, parent, children) = {
             let file = self.0.read();
             if file.extra.type_ != FileType::Dir {
@@ -1132,7 +1132,7 @@ impl INode for LockedINode {
         for (name, child) in children {
             entries.push(listed(name, &child));
         }
-        Some(Ok(entries))
+        Some(Ok(Arc::new(entries)))
     }
 
     fn io_control(&self, _cmd: u32, _data: usize) -> Result<usize> {

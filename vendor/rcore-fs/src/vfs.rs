@@ -127,7 +127,7 @@ pub trait INode: Any + Sync + Send {
     /// every name removed made the read skip one it had not given yet).
     /// `None` where the filesystem has nothing faster than
     /// `get_entry_with_metadata` asked once per entry.
-    fn entries(&self) -> Option<Result<Vec<ListedEntry>>> {
+    fn entries(&self) -> Option<Result<Arc<dyn ListedEntries>>> {
         None
     }
 
@@ -528,6 +528,30 @@ pub struct ListedEntry {
     pub type_: FileType,
     /// `d_name`.
     pub name: String,
+}
+
+/// A directory's entries as [`INode::entries`] gives them: `.` and `..`
+/// first. Shared rather than copied where the filesystem already keeps its
+/// listing (EclipseFS's directory cache): a read from 0 then costs no copy
+/// of every name, only the name of each entry served.
+pub trait ListedEntries: Send + Sync {
+    /// How many entries there are.
+    fn len(&self) -> usize;
+    /// The entry at `i`, `None` past the end.
+    fn get(&self, i: usize) -> Option<ListedEntry>;
+    /// Whether there are none.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl ListedEntries for Vec<ListedEntry> {
+    fn len(&self) -> usize {
+        Vec::len(self)
+    }
+    fn get(&self, i: usize) -> Option<ListedEntry> {
+        self.as_slice().get(i).cloned()
+    }
 }
 
 /// Metadata of INode
