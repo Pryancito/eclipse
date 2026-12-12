@@ -662,7 +662,7 @@ fn clean_to_poc(start: usize, end: usize) {
         unsafe { core::arch::asm!("dc cvac, {}", in(reg) a) };
         a += 64;
     }
-    unsafe { core::arch::asm!("dsb sy", "ic iallu", "dsb sy", "isb") };
+    unsafe { core::arch::asm!("dsb sy", "ic ialluis", "dsb ish", "isb") };
 }
 
 /// Take EL2 over from the loader's stub. `phys_to_virt_offset` is the
