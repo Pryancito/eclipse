@@ -38,9 +38,41 @@ fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// start again an `instances = one` driver whose devices are not the same.
 pub(crate) fn rescan_devices(services: &mut BTreeMap<String, Service>) {
     let manifests = drivers::load(Path::new(drivers::DRIVERS_DIR), &mut |w| log(&w));
-    let listed = fs::read_to_string("/proc/udevices").unwrap_or_default();
-    let devices = drivers::parse_devices(&listed);
-    let wanted = drivers::services(&manifests, &devices);
+    // The boot's own list, or an older kernel's.
+    let listed = fs::read_to_string("/proc/udevices")
+        .or_else(|_| fs::read_to_string("/proc/udrivers"))
+        .ok();
+    rescan_with(services, &manifests, listed.as_deref(), &mut |svc| {
+        let _ = guard(&format!("starting {}", svc.name), || start_service(svc));
+    });
+}
+
+/// [`rescan_devices`] with what it reads: the manifests, and the kernel's
+/// list (`None` when it could not be read). `start` starts a service.
+///
+/// A list that cannot be read, or no manifest at all (the boot matched none
+/// either, [`super::driver_services`]), changes nothing: read as "no device
+/// and no driver" it stopped every driver the boot made, the disk's under
+/// the mounted root included.
+pub(crate) fn rescan_with(
+    services: &mut BTreeMap<String, Service>,
+    manifests: &[drivers::Manifest],
+    listed: Option<&str>,
+    start: &mut dyn FnMut(&mut Service),
+) {
+    let Some(listed) = listed else {
+        log("devices: /proc/udevices cannot be read; the drivers are left as they are");
+        return;
+    };
+    if manifests.is_empty() {
+        log(&format!(
+            "devices: no manifest in {}; the drivers are left as they are",
+            drivers::DRIVERS_DIR
+        ));
+        return;
+    }
+    let devices = drivers::parse_devices(listed);
+    let wanted = drivers::services(manifests, &devices);
     let current: Vec<(String, String, String)> = locked(&DRIVER_MADE)
         .iter()
         .map(|(n, (t, s))| (n.clone(), t.clone(), s.clone()))
@@ -70,7 +102,7 @@ pub(crate) fn rescan_devices(services: &mut BTreeMap<String, Service>) {
         };
         log(&format!("{said} (hotplug)"));
         locked(&DRIVER_MADE).insert(name.clone(), (text.clone(), said.clone()));
-        guard(&format!("starting {name}"), || start_service(&mut svc));
+        start(&mut svc);
         services.insert(name.clone(), svc);
     }
 }
@@ -150,6 +182,37 @@ fn is_udevice_event(msg: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_list_that_cannot_be_read_stops_no_driver() {
+        let ms = [drivers::parse_manifest(
+            "virtio-blk",
+            "exec = /bin/udrv-virtio-blk {index}\nmatch = kind virtio-blk\n",
+            &mut |w| panic!("{w}"),
+        )
+        .unwrap()];
+        let listed = "virtio-blk@0\tpci:0000:00:04.0\tid=1af4:1042 class=010000\n";
+        let (name, text, said, _) = drivers::services(&ms, &drivers::parse_devices(listed))
+            .pop()
+            .unwrap();
+        made(&name, &text, &said);
+        let mut services = BTreeMap::new();
+        services.insert(name.clone(), parse_service(&name, &text).unwrap());
+        let mut started = Vec::new();
+        let mut start = |svc: &mut Service| started.push(svc.name.clone());
+        // Unreadable, or no manifest: nothing is stopped.
+        rescan_with(&mut services, &ms, None, &mut start);
+        rescan_with(&mut services, &[], Some(listed), &mut start);
+        assert!(services.contains_key(&name));
+        assert!(locked(&DRIVER_MADE).contains_key(&name));
+        // The same list: nothing to do.
+        rescan_with(&mut services, &ms, Some(listed), &mut start);
+        assert!(services.contains_key(&name));
+        // The device really went: its driver goes.
+        rescan_with(&mut services, &ms, Some(""), &mut start);
+        assert!(!services.contains_key(&name));
+        assert!(started.is_empty(), "{started:?}");
+    }
 
     #[test]
     fn only_an_event_about_a_device_left_to_userspace_asks_for_a_rescan() {
