@@ -828,8 +828,18 @@ fn a_stack_comes_from_the_block_allocator_and_goes_back_to_it() {
     unsafe { set_stack_guard_hooks(hooks::install_ok, hooks::remove) };
     unsafe { super::set_stack_alloc_hooks(blocks::alloc, blocks::free) };
 
+    let heap_before = super::HEAP_STACK_BLOCKS.load(Ordering::SeqCst);
     let executor = Executor::new(collection());
     assert_eq!(blocks::GIVEN.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        super::HEAP_STACK_BLOCKS.load(Ordering::SeqCst),
+        heap_before,
+        "a stack from the block allocator is not a heap block: the \
+         GlobalAlloc tripwire may skip its scan for it"
+    );
+    if heap_before == 0 {
+        assert!(!super::heap_stacks_live());
+    }
     assert_eq!(
         executor.stack_base - GUARD_SIZE,
         blocks::LAST.load(Ordering::SeqCst)
@@ -863,6 +873,14 @@ fn a_refused_block_comes_from_the_heap_and_goes_back_there() {
 
     let executor = Executor::new(collection());
     assert_eq!(blocks::GIVEN.load(Ordering::SeqCst), 0);
+    assert!(
+        super::heap_stacks_live(),
+        "a live heap-backed stack keeps the GlobalAlloc tripwire scanning"
+    );
+    assert_eq!(
+        super::alloc_overlaps_live_stack(executor.stack_base, 8),
+        Some(executor.stack_base - GUARD_SIZE)
+    );
     drop(executor);
     IDLE_AT_LAST_TRIM.store(0, Ordering::SeqCst);
     assert_eq!(trim_idle_stacks(0), 0);

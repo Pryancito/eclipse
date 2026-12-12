@@ -1756,6 +1756,30 @@ pub struct StackLeakStats {
     pub pooled: usize,
 }
 
+/// Whether any coroutine stack is a block of the kernel heap right now: one
+/// [`stack_block_alloc`] took from the heap because there were no block
+/// hooks or they said no, and that has not gone back to it.
+///
+/// What [`alloc_overlaps_live_stack`] is FOR. The `GlobalAlloc` tripwire asks
+/// whether the heap handed out a block that is still somebody's stack, and
+/// the heap can only do that with a stack it owns. A stack from the block
+/// hooks (`vmap_stack` on x86_64) lies in a window of its own, never in the
+/// heap's arena or the regions it grew into, so no heap block can overlap it
+/// whatever the buddy does wrong. With the hooks in, every stack is one of
+/// those, and the check is a scan of up to [`STACK_REG_BASE_HWM`] slots that
+/// cannot hit -- on every allocation, for the rest of the boot once a burst
+/// of parked waiters raised the mark (it never comes down). So the caller
+/// asks this first: one load while it is zero.
+///
+/// The count goes up BEFORE the heap is asked for the block, and down only
+/// after the block is off both registries and back in the heap, so a stack
+/// the registry holds that came from the heap is always counted. Leaked heap
+/// stacks stay counted, which only keeps the scan on.
+#[inline]
+pub fn heap_stacks_live() -> bool {
+    HEAP_STACK_BLOCKS.load(core::sync::atomic::Ordering::Acquire) != 0
+}
+
 /// See [`StackLeakStats`].
 pub fn stack_leak_stats() -> StackLeakStats {
     use core::sync::atomic::Ordering::Relaxed;

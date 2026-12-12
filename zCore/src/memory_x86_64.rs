@@ -3077,11 +3077,21 @@ cfg_if! {
                     // overlaps one, this is the writer's own allocation and its
                     // call chain is on the stack right now. Report once with a
                     // frame-pointer backtrace and latch the smash flag so the
-                    // timer path stops running on the doomed stack. Cheap: a
-                    // scan of the small live-executor set per allocation.
-                    if let Some(base) = executor::alloc_overlaps_live_stack(p as usize, sz + REDZONE)
-                    {
-                        report_stack_double_alloc(p as usize, sz, base);
+                    // timer path stops running on the doomed stack.
+                    //
+                    // Only while some stack is a heap block: the heap can hand
+                    // out no other (see `executor::heap_stacks_live`). With
+                    // the stacks in the vmap window this is one load, where
+                    // the scan was up to one load per executor the machine
+                    // ever had alive at once -- hundreds, after a burst of
+                    // parked waiters, on every allocation for the rest of
+                    // the boot.
+                    if executor::heap_stacks_live() {
+                        if let Some(base) =
+                            executor::alloc_overlaps_live_stack(p as usize, sz + REDZONE)
+                        {
+                            report_stack_double_alloc(p as usize, sz, base);
+                        }
                     }
                     HEAP_USED.add_on(slot, sz as isize);
                     let used = HEAP_USED.approx();

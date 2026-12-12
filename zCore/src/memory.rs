@@ -664,6 +664,11 @@ fn frame_alias_check(_vaddr: usize, _size: usize) {}
 /// A no-op on libos, where scheduler stacks are not carved out of this heap.
 #[cfg(not(feature = "libos"))]
 fn heap_alias_check(vaddr: usize, size: usize) {
+    // Only a stack that is a heap block can be aliased by one: see
+    // `executor::heap_stacks_live`.
+    if !executor::heap_stacks_live() {
+        return;
+    }
     if let Some(stack_base) = executor::alloc_overlaps_live_stack(vaddr, size) {
         kernel_hal::console::serial_write_fmt_spin(format_args!(
             "\n[heap-alias] ALLOCATOR HANDED OUT A LIVE KERNEL STACK\n\
