@@ -221,6 +221,74 @@ fn a_drained_queue_keeps_its_last_run_for_the_next_message() {
     assert_eq!(b.charged(), 0);
 }
 
+/// Drift: any interleaving of writers (the kernel's uncharged bytes among
+/// them) and of reads of any size leaves each account holding exactly the
+/// bytes still queued from it plus its runs' bookkeeping, never less (an
+/// underflow is the `debug_assert` in `uncharge`), and nothing once the
+/// queue is drained and freed.
+#[test]
+fn any_interleaving_of_writes_and_reads_returns_every_account_to_zero() {
+    let accts = [KmemAccount::with_limit(0), KmemAccount::with_limit(0)];
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |m: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % m
+    };
+    for _round in 0..50 {
+        let mut q = ChargedBytes::new();
+        // The model: (writer, bytes) in queue order, `None` the kernel's.
+        let mut model: alloc::collections::VecDeque<(Option<usize>, usize)> =
+            alloc::collections::VecDeque::new();
+        for _ in 0..200 {
+            if next(3) != 0 {
+                let who = match next(3) {
+                    2 => None,
+                    i => Some(i as usize),
+                };
+                let n = next(300) as usize;
+                q.charge_to(who.map(|i| accts[i].clone()), n).unwrap();
+                model.push_back((who, n));
+            } else {
+                let mut n = next(500) as usize;
+                q.release(n);
+                while n > 0 {
+                    let Some(front) = model.front_mut() else {
+                        break;
+                    };
+                    let k = n.min(front.1);
+                    front.1 -= k;
+                    n -= k;
+                    if front.1 == 0 {
+                        model.pop_front();
+                    }
+                }
+            }
+            for (i, acct) in accts.iter().enumerate() {
+                let queued: usize = model
+                    .iter()
+                    .filter(|(w, _)| *w == Some(i))
+                    .map(|(_, n)| n)
+                    .sum();
+                assert!(
+                    acct.charged() >= queued,
+                    "account {} holds {} for {} queued",
+                    i,
+                    acct.charged(),
+                    queued
+                );
+            }
+        }
+        let all: usize = model.iter().map(|(_, n)| n).sum();
+        q.release(all);
+        drop(q);
+        for acct in &accts {
+            assert_eq!(acct.charged(), 0, "a drained, freed queue left a charge");
+        }
+    }
+}
+
 #[test]
 fn releasing_more_than_was_charged_stops_at_the_end() {
     let a = KmemAccount::with_limit(0);
@@ -566,6 +634,40 @@ mod queues {
             assert_eq!(charged(acct), 2 * EPITEM_COST, "a MOD is no new entry");
             ep.ctl(DEL, FileDesc::from(3usize), ev, None).unwrap();
             assert_eq!(charged(acct), EPITEM_COST);
+            drop(ep);
+            assert_eq!(charged(acct), 0);
+        });
+    }
+
+    /// The two ways an entry leaves besides `EPOLL_CTL_DEL`: a number closed
+    /// and handed out again (an `EPOLL_CTL_ADD` of the new file replaces the
+    /// stale entry) and the last close of a watched file. Each entry is
+    /// charged once and given back once, whichever way it goes.
+    #[test]
+    fn epoll_entries_replaced_or_closed_give_their_charge_back_once() {
+        use crate::fs::epoll::{Epoll, EpollEvent, EPITEM_COST};
+        use crate::fs::{FileDesc, OpenFlags};
+        as_a_process_limited_to(45_211, 2 * EPITEM_COST, |acct| {
+            let ep = Epoll::new(OpenFlags::empty());
+            let ev = EpollEvent { events: 1, data: 0 };
+            let file = || -> Arc<dyn crate::fs::FileLike> { UnixSocketState::new() };
+            const ADD: i32 = 1;
+            let old = file();
+            ep.ctl(ADD, FileDesc::from(3usize), ev, Some(old.clone()))
+                .unwrap();
+            // Number 3 closed and reused: the new file's ADD replaces it.
+            let new = file();
+            ep.ctl(ADD, FileDesc::from(3usize), ev, Some(new.clone()))
+                .unwrap();
+            assert_eq!(charged(acct), EPITEM_COST, "one entry, one charge");
+            assert_eq!(ep.forget_closed(&old), 0, "the stale entry is gone");
+            assert_eq!(ep.forget_closed(&new), 1);
+            assert_eq!(charged(acct), 0, "a closed file's entry gave it back");
+            ep.ctl(ADD, FileDesc::from(4usize), ev, Some(file()))
+                .unwrap();
+            ep.ctl(ADD, FileDesc::from(5usize), ev, Some(file()))
+                .unwrap();
+            assert_eq!(charged(acct), 2 * EPITEM_COST, "the quota is whole again");
             drop(ep);
             assert_eq!(charged(acct), 0);
         });
