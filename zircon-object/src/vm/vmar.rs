@@ -1110,12 +1110,7 @@ impl VmAddressRegion {
                 .cloned()
                 .collect();
 
-            let mappings: Vec<_> = inner
-                .mappings
-                .values()
-                .filter(|map| map.end_addr() > addr && map.addr() < end_addr)
-                .cloned()
-                .collect();
+            let mappings: Vec<_> = Self::mappings_in(inner, addr, end_addr).cloned().collect();
 
             // Ensure the range is fully covered by mappings and/or children.
             let covered_by_mappings: usize = mappings
@@ -1186,12 +1181,7 @@ impl VmAddressRegion {
                 Some(i) => i,
                 None => return,
             };
-            let m: Vec<_> = inner
-                .mappings
-                .values()
-                .filter(|map| map.end_addr() > addr && map.addr() < end)
-                .cloned()
-                .collect();
+            let m: Vec<_> = Self::mappings_in(inner, addr, end).cloned().collect();
             let c: Vec<_> = inner
                 .children
                 .iter()
