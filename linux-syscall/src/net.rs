@@ -1312,13 +1312,6 @@ impl Syscall<'_> {
             sockfd, buf, len, flags, src_addr, addrlen
         );
         let file_like = self.linux_process().get_file_like(sockfd.into())?;
-        let old_flags = file_like.flags();
-        let force_nonblock =
-            (flags & MSG_DONTWAIT) != 0 && !old_flags.contains(OpenFlags::NON_BLOCK);
-        if force_nonblock {
-            file_like.set_flags(old_flags | OpenFlags::NON_BLOCK)?;
-        }
-        debug!("FileLike {} flags: {:?}", sockfd, file_like.flags());
         let cap_len = len.min(super::SYSCALL_IO_MAX);
         // Fallible: same ceiling as `sys_read`. `vec![0; n]` here took the
         // machine down under heap pressure from a multi-GB download.
@@ -1329,12 +1322,12 @@ impl Syscall<'_> {
         // program sizes the next datagram. Descriptors that came with the
         // bytes have nowhere to go without a control buffer and are closed
         // here, as `scm_destroy` does after a `recvfrom`.
+        // `MSG_DONTWAIT` rides in the flags: setting `O_NONBLOCK` on the
+        // shared open file for the call, as this did, changed it for every
+        // other thread reading it meanwhile, and raced their `fcntl`.
         let (result, endpoint, _fds) = socket
             .recv_msg(data.buf(), RecvFlags::from_msg_flags(flags))
             .await;
-        if force_nonblock {
-            let _ = file_like.set_flags(old_flags);
-        }
         if let Ok(received) = result {
             if !src_addr.is_null() {
                 let sockaddr_in = SockAddr::from(endpoint);
@@ -1524,22 +1517,14 @@ impl Syscall<'_> {
         let total_len = iovs.total_len().min(message_io_cap(&file_like));
         let mut data = crate::RecvBuf::new(total_len)?;
 
-        let old_flags = file_like.flags();
-        let force_nonblock =
-            (flags & MSG_DONTWAIT) != 0 && !old_flags.contains(OpenFlags::NON_BLOCK);
-        if force_nonblock {
-            file_like.set_flags(old_flags | OpenFlags::NON_BLOCK)?;
-        }
         let socket = file_like.as_socket()?;
         // The descriptors come with the bytes, from the same lock hold of
         // the socket: taken afterwards, a second reader could get between
         // the two and take or drop them.
+        // `MSG_DONTWAIT` rides in the flags, as in `sys_recvfrom`.
         let (result, endpoint, fds) = socket
             .recv_msg(data.buf(), RecvFlags::from_msg_flags(flags))
             .await;
-        if force_nonblock {
-            let _ = file_like.set_flags(old_flags);
-        }
 
         let addr = hdr.msg_name;
         if let Ok(len) = result {

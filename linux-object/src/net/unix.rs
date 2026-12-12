@@ -1321,7 +1321,7 @@ impl UnixSocketState {
                 return (Ok(0), Endpoint::Unix(String::new()));
             }
 
-            if inner.flags.contains(OpenFlags::NON_BLOCK) {
+            if flags.dontwait || inner.flags.contains(OpenFlags::NON_BLOCK) {
                 return (Err(LxError::EAGAIN), Endpoint::Unix(String::new()));
             }
             let until = until.of(&inner.patience.receive);
