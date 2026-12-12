@@ -286,6 +286,13 @@ pub fn note_absent(seen: u64, root: &Arc<dyn INode>, path: &str, walked: &Walked
     if path.is_empty() || walked.jumped || walked.names.first().is_some_and(|top| top == "proc") {
         return;
     }
+    // A miss keeps no gates to ask each walker again, as a found entry does,
+    // and `is_absent` is asked before the walk: one behind a directory not
+    // everybody may search would answer `ENOENT` to a walker the directory
+    // refuses (`EACCES`), telling it what the directory holds.
+    if !walked.gates.is_empty() {
+        return;
+    }
     // A walk that did not say what it looked up could never be dropped.
     let Some(deps) = walked.deps.as_ref() else {
         return;
@@ -382,5 +389,7 @@ pub(crate) mod test_globals {
     }
 }
 
+#[cfg(test)]
+mod absent_gate_tests;
 #[cfg(test)]
 mod epoch_tests;
