@@ -303,6 +303,8 @@ pub trait Caller {
 /// The `errno` for an error of the filesystem.
 pub fn errno_of(e: Error) -> Errno {
     match e {
+        // `chattr +i`/`+a` refusing a change: EPERM, as on Linux.
+        crate::NOT_PERMITTED => EPERM,
         Error::Io => EIO,
         Error::BadSuperblock => EINVAL,
         Error::Corrupt(msg) => {
@@ -913,7 +915,9 @@ fn fscrypt<C: Caller>(c: &C, ino: u64, cmd: u32, buf: &mut [u8]) -> Result<usize
                 admin(c).map_err(|_| EACCES)?;
             }
             let id = key_identifier(buf)?;
-            if buf[FSCRYPT_KEY_SPEC..].iter().any(|&b| b != 0) {
+            // `removal_status_flags` is output only: like
+            // `fscrypt_ioctl_remove_key`, only `__reserved` must be zero.
+            if buf[FSCRYPT_KEY_SPEC + 4..].iter().any(|&b| b != 0) {
                 return Err(EINVAL);
             }
             let users = c.with(|fs| fs.encryption_key_users(&id));
@@ -1642,3 +1646,7 @@ pub fn seek(efs: &mut EclipseFS, ino: u64, whence: usize, offset: i64) -> Result
     };
     found.map_err(errno_of)?.ok_or(ENXIO)
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests;

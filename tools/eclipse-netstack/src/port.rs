@@ -144,6 +144,20 @@ impl Port {
                     state.incoming.push_back((at, m.len as usize, m.slot));
                     state.counts.received(m.len as usize);
                 }
+                // A frame of one of the slots that the stack does not take
+                // (longer than [`FRAME_MAX`]: one with a VLAN tag, say, which
+                // a card delivers whole) is an error like an empty one, and
+                // its slot goes back the same way, or every such frame would
+                // leave the card's ring a buffer shorter for good.
+                None if (m.slot as usize) < self.rx_slots => {
+                    state.counts.rx_errors += 1;
+                    state.outgoing.push(Msg {
+                        op: OP_RX,
+                        slot: m.slot,
+                        len: 0,
+                        off: 0,
+                    });
+                }
                 None => {
                     state.counts.rx_errors += 1;
                     return false;
@@ -970,11 +984,8 @@ mod tests {
         let bench = Bench::new();
         let port = bench.iface.device();
         let msg = |op, slot, len, off| Msg { op, slot, len, off };
-        // Not a receive slot; no frame; more than a frame; off the slot.
+        // Not a receive slot.
         assert!(!port.take(&msg(OP_RX, RX as u32, 60, 10)));
-        assert!(!port.take(&msg(OP_RX, 0, FRAME_MAX as u32 + 1, 10)));
-        assert!(!port.take(&msg(OP_RX, 0, 1514, 600)));
-        assert!(!port.take(&msg(OP_RX, 0, 60, u32::MAX)));
         // Not a transmit slot, and no operation at all.
         assert!(!port.take(&msg(OP_TX, TX as u32, 0, 0)));
         assert!(!port.take(&msg(7, 0, 0, 0)));
@@ -983,6 +994,32 @@ mod tests {
         assert!(port.take(&msg(OP_RX, RX as u32 - 1, 1514, 12)));
         assert!(port.take(&msg(OP_TX, TX as u32 - 1, 0, 0)));
         assert_eq!(port.waiting(), 1);
+    }
+
+    #[test]
+    fn a_frame_the_stack_does_not_take_is_an_error_whose_slot_goes_back() {
+        let bench = Bench::new();
+        let port = bench.iface.device();
+        let msg = |slot, len, off| Msg {
+            op: OP_RX,
+            slot,
+            len,
+            off,
+        };
+        let before = port.counts().rx_errors;
+        // More than a frame (a VLAN-tagged one: 1518 bytes), off the slot.
+        for (slot, m) in [
+            (0, msg(0, FRAME_MAX as u32 + 4, 0)),
+            (1, msg(1, 1514, 600)),
+            (2, msg(2, 60, u32::MAX)),
+        ] {
+            assert!(port.take(&m), "{m:?}");
+            let mut out = [Msg::default(); 4];
+            assert_eq!(port.outgoing(&mut out), 1);
+            assert_eq!(out[0], msg(slot, 0, 0), "the slot goes back");
+        }
+        assert_eq!(port.waiting(), 0, "no frame");
+        assert_eq!(port.counts().rx_errors, before + 3);
     }
 
     #[test]

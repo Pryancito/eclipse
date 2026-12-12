@@ -660,7 +660,10 @@ mod tests {
         assert_eq!(back.mtime, (10, 20));
         let mut bad = rec;
         bad[30] ^= 0x40;
-        assert!(Inode::decode(&bad).is_err());
+        assert_eq!(
+            Inode::decode(&bad).err(),
+            Some(Error::Corrupt("inode checksum"))
+        );
         assert!(Inode::decode(&[0u8; INODE_SIZE]).unwrap().is_none());
     }
 
@@ -683,7 +686,10 @@ mod tests {
         let (next, back) = decode_extent_block(42, &b).unwrap();
         assert_eq!(next, 9);
         assert_eq!(back, ext);
-        assert!(decode_extent_block(43, &b).is_err());
+        assert_eq!(
+            decode_extent_block(43, &b).err(),
+            Some(Error::Corrupt("extent block header"))
+        );
     }
 
     #[test]
@@ -696,7 +702,10 @@ mod tests {
         assert_eq!(p[0].name, b"etc");
         assert_eq!(p[1].ino, 0);
         assert_eq!(p[2].off, 15 + 16);
-        assert!(parse_dirents(&data[..data.len() - 1]).is_err());
+        assert_eq!(
+            parse_dirents(&data[..data.len() - 1]).err(),
+            Some(Error::Corrupt("directory record length"))
+        );
     }
 
     #[test]
@@ -728,7 +737,10 @@ mod tests {
         assert!(Superblock::decode(&s.encode()).is_ok());
         // The old in-memory v0.2 images are not this format.
         s.version = 0x0002_0000;
-        assert!(Superblock::decode(&s.encode()).is_err());
+        assert_eq!(
+            Superblock::decode(&s.encode()).err(),
+            Some(Error::Unsupported("EclipseFS format version"))
+        );
     }
 
     #[test]
@@ -852,7 +864,10 @@ mod tests {
         rec[24..32].copy_from_slice(&(INLINE_LEN as u64 + 1).to_le_bytes());
         let crc = crc32(&rec[..INODE_SIZE - 4]);
         rec[INODE_SIZE - 4..].copy_from_slice(&crc.to_le_bytes());
-        assert!(Inode::decode(&rec).is_err());
+        assert_eq!(
+            Inode::decode(&rec).err(),
+            Some(Error::Corrupt("inline inode too large"))
+        );
     }
 
     #[test]
@@ -877,7 +892,10 @@ mod tests {
         rec[120..128].copy_from_slice(&2u64.to_le_bytes());
         let crc = crc32(&rec[..INODE_SIZE - 4]);
         rec[INODE_SIZE - 4..].copy_from_slice(&crc.to_le_bytes());
-        assert!(Inode::decode(&rec).is_err());
+        assert_eq!(
+            Inode::decode(&rec).err(),
+            Some(Error::Corrupt("overlapping extents"))
+        );
     }
 
     #[test]
@@ -892,10 +910,16 @@ mod tests {
         );
         let mut c = encode_extent_block(5, 0, &ext);
         c[0] = 0;
-        assert!(decode_extent_block(5, &c).is_err());
+        assert_eq!(
+            decode_extent_block(5, &c).err(),
+            Some(Error::Corrupt("extent block header"))
+        );
         let mut d = encode_extent_block(5, 0, &ext);
         d[4..8].copy_from_slice(&(EXTENTS_PER_BLOCK as u32 + 1).to_le_bytes());
-        assert!(decode_extent_block(5, &d).is_err());
+        assert_eq!(
+            decode_extent_block(5, &d).err(),
+            Some(Error::Corrupt("extent block checksum"))
+        );
         assert_eq!(EXTENTS_PER_BLOCK, 169);
     }
 
@@ -921,18 +945,30 @@ mod tests {
         // rec_len shorter than its own header.
         let mut d = encode_dirent(4, FileKind::Regular, b"a");
         d[8..10].copy_from_slice(&3u16.to_le_bytes());
-        assert!(parse_dirents(&d).is_err());
+        assert_eq!(
+            parse_dirents(&d).err(),
+            Some(Error::Corrupt("directory record length"))
+        );
         // A live entry with an unknown kind.
         let mut d = encode_dirent(4, FileKind::Regular, b"a");
         d[10] = 99;
-        assert!(parse_dirents(&d).is_err());
+        assert_eq!(
+            parse_dirents(&d).err(),
+            Some(Error::Corrupt("directory record"))
+        );
         // A live entry with an empty name.
         let d = encode_dirent(4, FileKind::Regular, b"");
-        assert!(parse_dirents(&d).is_err());
+        assert_eq!(
+            parse_dirents(&d).err(),
+            Some(Error::Corrupt("directory record"))
+        );
         // A trailing fragment.
         let mut d = encode_dirent(4, FileKind::Regular, b"a");
         d.extend_from_slice(&[0, 0, 0]);
-        assert!(parse_dirents(&d).is_err());
+        assert_eq!(
+            parse_dirents(&d).err(),
+            Some(Error::Corrupt("truncated directory record"))
+        );
         assert!(parse_dirents(&[]).unwrap().is_empty());
     }
 

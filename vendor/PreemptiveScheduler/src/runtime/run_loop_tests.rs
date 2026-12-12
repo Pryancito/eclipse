@@ -946,3 +946,147 @@ fn los_interruptores_del_arranque_hacen_lo_que_dicen() {
     sched_yield_until_kicked();
     assert!(crate::arch::intr_get());
 }
+
+/// A kick for a wait that is already over (nobody parked here), on a CPU
+/// whose queue never drains: it used to stay set, and `turn_owed_here`
+/// kept a vCPU out of its guest for good.
+#[test]
+fn un_aviso_sin_marcos_aparcados_no_queda_debido_con_la_cola_llena() {
+    let _w = World::new(0b1, 0);
+    publish_weak_waiting(0);
+    let owed = Arc::new(Mutex::new(Vec::new()));
+    let o = owed.clone();
+    let mut polls = 0;
+    kick_weak_turn(0);
+    assert!(!turn_owed_here(), "nothing parked: no turn is owed");
+    spawn_task(
+        core::future::poll_fn(move |cx| {
+            o.lock().unwrap().push(turn_owed_here());
+            polls += 1;
+            if polls > 50 {
+                stop();
+                return Poll::Ready(());
+            }
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }),
+        None,
+        Some(0),
+        None,
+    );
+    run_no_halt(0);
+    let seen = owed.lock().unwrap().clone();
+    assert!(
+        seen.iter().all(|&b| !b),
+        "a stale kick stayed owed: {:?}",
+        seen
+    );
+    assert!(!weak_kick_pending(), "and the run loop dropped it");
+}
+
+/// Rule 1: the poll keeps A's wake from halted CPU 1, then wakes B on busy
+/// CPU 2 and blocks. The sync pick takes B (the hint names the last wake),
+/// so CPU 1 is still owed its interrupt: it used to sleep on with A.
+#[test]
+fn la_regla_1_envia_lo_guardado_si_la_toma_sincrona_es_de_otra_cpu() {
+    let w = World::new(0b111, 0);
+    let l = log();
+    let a = parked_on_1(&l, true);
+    let b = Arc::new(Mutex::new(None));
+    spawn_task(sleeper(&l, "b", &b, true), None, Some(2), None);
+    run_no_halt(2);
+    w.rules.sleeping(0b010);
+    w.rules.ipis(); // what the setup sent
+    set_eclipse_rules(true, false, false, false);
+    crate::eclipse_rules::skip_controls_for_test(0);
+    let l2 = l.clone();
+    spawn_task(
+        core::future::poll_fn(move |_| {
+            l2.lock().unwrap().push(("waker", here()));
+            trust_me(my_id());
+            a.lock().unwrap().as_ref().unwrap().0.wake_by_ref();
+            b.lock().unwrap().as_ref().unwrap().0.wake_by_ref();
+            Poll::<()>::Pending
+        }),
+        None,
+        Some(0),
+        None,
+    );
+    run_no_halt(0);
+    assert_eq!(entries(&l), [("waker", 0), ("b", 0)], "B was the sync pick");
+    assert!(
+        w.rules.ipis().contains(&1),
+        "the halted CPU 1 was sent the wake it was kept from"
+    );
+    let (_, _, _, kept, late, _, _) = crate::eclipse_rules::eclipse_rule_stats();
+    assert_eq!((kept, late), (1, 1));
+}
+
+/// Idle work that takes a second the first time it is asked, then none.
+static LONG_IDLE_WORK: AtomicU64 = AtomicU64::new(0);
+fn long_idle_work_once() -> bool {
+    if LONG_IDLE_WORK.fetch_add(1, O::SeqCst) == 0 {
+        crate::eclipse_rules::state_tests::advance_clock(1_000_000_000);
+        return true;
+    }
+    false
+}
+
+/// Rule 3's timer is one-shot: once its deadline has passed without a
+/// halt (the CPU found other work), the next halt arms it again instead of
+/// sleeping on a timer that already fired.
+#[test]
+fn con_la_regla_3_un_temporizador_ya_vencido_se_vuelve_a_armar() {
+    let w = World::new(0b1, 0);
+    w.rules.with_timer();
+    set_eclipse_rules(false, false, true, false);
+    park_frame(false);
+    for _ in 0..10 {
+        crate::eclipse_rules::note_weak_turn(0, false);
+    }
+    LONG_IDLE_WORK.store(0, O::SeqCst);
+    set_idle_callback(long_idle_work_once);
+    w.rules.armed();
+    let l = log();
+    let l2 = l.clone();
+    run_on(0, 1, move |_| {
+        spawn_task(stopper(&l2, "end"), None, Some(0), None)
+    });
+    assert_eq!(entries(&l), [("end", 0)]);
+    assert_eq!(
+        w.rules.armed().len(),
+        2,
+        "armed for the first look, and again after its deadline passed"
+    );
+    GLOBAL_RUNTIME.force(0).lock().weak_executors.clear();
+}
+
+/// After a long halt the frames are owed a turn, and the cadence finds
+/// them overdue too: one turn, not one for each.
+#[test]
+fn tras_una_parada_larga_los_marcos_reciben_un_solo_turno() {
+    let _w = World::new(0b1, 0);
+    let saved = weak_halt_enabled();
+    set_weak_halt(true);
+    park_frame(true);
+    publish_weak_waiting(1);
+    let (_, yields, turns) = crate::executor::sched_stats();
+    let l = log();
+    let l2 = l.clone();
+    run_on(0, 2, move |n| {
+        if n == 1 {
+            crate::eclipse_rules::state_tests::advance_clock(1_000_000_000);
+        } else {
+            spawn_task(stopper(&l2, "end"), None, Some(0), None);
+        }
+    });
+    set_weak_halt(saved);
+    assert_eq!(entries(&l), [("end", 0)]);
+    let (_, yields2, turns2) = crate::executor::sched_stats();
+    assert_eq!(
+        (yields2 - yields) + (turns2 - turns),
+        1,
+        "one turn after the halt"
+    );
+    GLOBAL_RUNTIME.force(0).lock().weak_executors.clear();
+}

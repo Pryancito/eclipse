@@ -49,6 +49,11 @@ pub const CHECKPOINT_EVERY: usize = 32;
 /// the code is given them: more is a writing of the trees instead.
 const WRITE_NOTED_MOST: usize = 64 * 1024;
 
+/// The free bytes under which nothing more is kept of a file being written
+/// ([`tail`]): each write is the code's at once, and answered what it says,
+/// rather than answered and then found not to fit.
+const ROOM_FOR_TAIL: u64 = 2 * tail::TAIL_MAX as u64;
+
 /// A Linux `errno`.
 pub type Errno = i32;
 
@@ -174,6 +179,17 @@ pub struct Volume<F: Tree, B: Blocks + Send + 'static> {
     /// is written down, and what it kept of a file waits for the last.
     replaying: bool,
     read_only: bool,
+    /// What kept bytes of a file that the code could not take ended in
+    /// (the volume was full): the next `sync` answers it, as Linux's
+    /// writeback does, since the write that kept them was answered.
+    lost: Option<Errno>,
+    /// The volume filled up under kept bytes: writes go to the code at
+    /// once, so that each is answered what the code says, until something
+    /// is removed or cut.
+    tight: bool,
+    /// Bytes known to be free, less what was kept since: below
+    /// [`ROOM_FOR_TAIL`] the code is asked again before more is kept.
+    roomy: u64,
     /// The inode of each path asked about, and its kind.
     paths: HashMap<String, (u64, Kind)>,
     /// The directory whose listing is being sent, a reply at a time.
@@ -210,6 +226,9 @@ impl<F: Tree, B: Blocks + Send + 'static> Volume<F, B> {
             log: memory.log,
             replaying: false,
             read_only,
+            lost: None,
+            tight: false,
+            roomy: 0,
             paths: HashMap::new(),
             listing: None,
             checkpoints: 0,
@@ -246,6 +265,8 @@ impl<F: Tree, B: Blocks + Send + 'static> Volume<F, B> {
             volume.make_again(change);
         }
         volume.replaying = false;
+        // Bytes the code cannot take (the volume is full) are not this
+        // mount's end: they are let go, and the next `sync` says so.
         volume.write_tail().map_err(failed)?;
         if !F::IN_PLACE {
             volume.prepare(false).map_err(failed)?;
@@ -405,26 +426,51 @@ impl<F: Tree, B: Blocks + Send + 'static> Volume<F, B> {
         let Some((path, offset, data)) = self.tail.kept() else {
             return Ok(());
         };
-        let (path, data) = (path.to_string(), data.to_vec());
-        let (ino, _) = self.node(&path)?;
+        let (path, mut data) = (path.to_string(), data.to_vec());
+        let len = data.len();
         let mut done = 0;
-        while done < data.len() {
-            let n = self.fs.write(ino, offset + done as u64, &data[done..])?;
-            if n == 0 {
-                return Err(libc::ENOSPC);
-            }
-            done += n;
-        }
+        let failed = match self.node(&path) {
+            Ok((ino, _)) => loop {
+                if done == data.len() {
+                    break None;
+                }
+                match self.fs.write(ino, offset + done as u64, &data[done..]) {
+                    Ok(0) => break Some(libc::ENOSPC),
+                    Ok(n) => done += n,
+                    Err(e) => break Some(e),
+                }
+            },
+            Err(e) => Some(e),
+        };
+        data.truncate(done);
         // Written down, or in the trees, before it goes from the tail: a
         // server that dies in between leaves it in both, and writing it
         // twice is the same bytes in the same place. A short one is written
         // down; a long one costs less as a writing of the trees.
-        if data.len() <= WRITE_NOTED_MOST && self.log.has_room(Log::record_len(&path, &data)) {
-            self.note(OP_WRITE, &path, offset, data.len() as u32, &data)?;
+        let kept = if data.is_empty() {
+            Ok(())
+        } else if data.len() <= WRITE_NOTED_MOST && self.log.has_room(Log::record_len(&path, &data))
+        {
+            self.note(OP_WRITE, &path, offset, data.len() as u32, &data)
         } else {
-            self.checkpoint()?;
-        }
+            self.checkpoint()
+        };
+        // What the code did not take goes too: kept, it would be handed to
+        // the code again before every change, and every change, a removal
+        // that would make room among them, would answer that the volume is
+        // full, and so would the next server's mount. The write was
+        // answered, so the loss is the next `sync`'s answer, as Linux's
+        // writeback has it; and until room is made, writes are not kept.
         self.tail.clear();
+        if let Some(e) = failed.or(kept.err()) {
+            eprintln!(
+                "{}: {path}: {} of {len} bytes kept were not written: errno {e}",
+                F::NAME,
+                len - done
+            );
+            self.lost.get_or_insert(e);
+            self.tight = true;
+        }
         Ok(())
     }
 
@@ -503,6 +549,10 @@ impl<F: Tree, B: Blocks + Send + 'static> Volume<F, B> {
 
     /// The record of `path` itself, called `name`, in `out`: its bytes.
     fn record(&mut self, path: &str, name: &str, out: &mut [u8]) -> Result<usize, Errno> {
+        // The size of the file being written is the one the kernel was told.
+        if !self.read_only && self.tail.is_of(path) {
+            self.write_tail()?;
+        }
         let (ino, _) = self.node(path)?;
         let st = self.fs.stat(ino)?;
         let len = record_len(name);
@@ -552,7 +602,7 @@ impl<F: Tree, B: Blocks + Send + 'static> Volume<F, B> {
             return Err(libc::EROFS);
         }
         let noted = (OP_WRITE, path, offset, data.len() as u32, data);
-        if !self.replaying && self.tail.continues(path, offset, data.len()) {
+        if !self.replaying && !self.tight && self.tail.continues(path, offset, data.len()) {
             self.tail.append(data);
             return Ok(data.len());
         }
@@ -565,10 +615,33 @@ impl<F: Tree, B: Blocks + Send + 'static> Volume<F, B> {
             _ => {}
         }
         self.write_tail()?;
-        if !self.replaying && data.len() < tail::TAIL_MAX && self.tail.start(path, offset, data) {
+        if !self.replaying
+            && data.len() < tail::TAIL_MAX
+            && self.room_for_tail()
+            && self.tail.start(path, offset, data)
+        {
             return Ok(data.len());
         }
+        self.roomy = self.roomy.saturating_sub(data.len() as u64);
         self.change(noted, &[], |v| v.fs.write(ino, offset, data))
+    }
+
+    /// Whether the volume has room for a whole tail more, so that what is
+    /// kept is known to fit: the code is asked only once what was free
+    /// when it was last asked may have been used up.
+    fn room_for_tail(&mut self) -> bool {
+        if self.tight {
+            return false;
+        }
+        if self.roomy < ROOM_FOR_TAIL {
+            let st = self.fs.numbers();
+            self.roomy = st.total_bytes.saturating_sub(st.bytes_used);
+            if self.roomy < ROOM_FOR_TAIL {
+                return false;
+            }
+        }
+        self.roomy -= tail::TAIL_MAX as u64;
+        true
     }
 
     /// Make `path` a file of the kind and permissions `mode` says; its
@@ -596,7 +669,10 @@ impl<F: Tree, B: Blocks + Send + 'static> Volume<F, B> {
         self.change((OP_REMOVE, path, 0, 0, &[]), &[path], |v| {
             let (dir_ino, _) = v.node(dir)?;
             v.fs.unlink(dir_ino, &name)
-        })
+        })?;
+        // Perhaps room for kept bytes again.
+        self.tight = false;
+        Ok(())
     }
 
     /// `from` becomes `to`, in place of what is there; the record of `to`
@@ -618,7 +694,9 @@ impl<F: Tree, B: Blocks + Send + 'static> Volume<F, B> {
         self.change((OP_TRUNCATE, path, len, 0, &[]), &[], |v| {
             let (ino, _) = v.node(path)?;
             v.fs.truncate(ino, len)
-        })
+        })?;
+        self.tight = false;
+        Ok(())
     }
 
     /// `path` was last written at `secs`.
@@ -670,9 +748,14 @@ impl<F: Tree, B: Blocks + Send + 'static> Volume<F, B> {
             .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))
     }
 
-    /// `sync`: the same, asked for.
+    /// `sync`: the same, asked for; and what became of kept bytes that
+    /// the volume had no room for, which their write was not told.
     pub fn sync(&mut self) -> Result<(), Errno> {
-        self.flush()
+        let flushed = self.flush();
+        match self.lost.take() {
+            Some(e) => Err(e),
+            None => flushed,
+        }
     }
 
     /// How many times the device was read, for whoever measures.

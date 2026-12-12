@@ -72,9 +72,17 @@ pub fn switch(dev: &str, services: &mut BTreeMap<String, Service>) {
     let node = Path::new(dev);
     let came = timed(format!("root: wait for {dev}"), || {
         let t0 = Instant::now();
+        let mut restarts = 0;
         while !node.exists() {
             if t0.elapsed() >= DEVICE_WAIT {
                 return false;
+            }
+            // Nothing supervises yet: a disk driver that dies meanwhile
+            // (a claim or a reset that failed once) would leave the device
+            // never coming, the whole wait spent, and the boot on the boot
+            // medium. Started again here, a few times.
+            if restarts < DRIVER_RESTARTS && restart_dead_disk_drivers(services) {
+                restarts += 1;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -128,6 +136,34 @@ pub fn switch(dev: &str, services: &mut BTreeMap<String, Service>) {
         argv[0]
     ));
     std::env::remove_var(ADOPTED_ENV);
+}
+
+/// How many times, in all, the wait for the root starts a dead disk driver
+/// again.
+const DRIVER_RESTARTS: u32 = 5;
+
+/// Reap every disk driver started for the root that has exited, and start
+/// it again: whether any was.
+fn restart_dead_disk_drivers(services: &mut BTreeMap<String, Service>) -> bool {
+    let mut any = false;
+    for svc in services.values_mut() {
+        let Some(pid) = svc.pid.filter(|_| drives_a_disk(svc.udriver.as_deref())) else {
+            continue;
+        };
+        let mut status = 0;
+        // SAFETY: a non-blocking wait for one child of ours.
+        if unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } != pid {
+            continue;
+        }
+        log(&format!(
+            "root: {} (pid {pid}) exited while the root was awaited; starting it again",
+            svc.name
+        ));
+        svc.pid = None;
+        start_service(svc);
+        any = true;
+    }
+    any
 }
 
 fn adopted_list(services: &BTreeMap<String, Service>) -> String {

@@ -11,7 +11,7 @@
 mod common;
 
 use common::*;
-use eclipsefs::FileKind;
+use eclipsefs::{Error, FileKind};
 
 #[test]
 fn a_name_that_is_not_utf8_is_made_listed_renamed_and_removed() {
@@ -25,7 +25,7 @@ fn a_name_that_is_not_utf8_is_made_listed_renamed_and_removed() {
         .create(root, &b"d\xff"[..], FileKind::Dir, 0o755, 0)
         .unwrap();
     // Another spelling is another name.
-    assert!(fs.lookup(root, "café").is_err());
+    assert_eq!(fs.lookup(root, "café").err(), Some(Error::NotFound));
     assert_eq!(fs.lookup(root, &b"caf\xe9"[..]).unwrap(), f);
 
     let mut fs = remount(&disk, fs);
@@ -40,7 +40,10 @@ fn a_name_that_is_not_utf8_is_made_listed_renamed_and_removed() {
     fs.check().unwrap();
 
     fs.rename(root, &b"caf\xe9"[..], d, &b"\xfe"[..]).unwrap();
-    assert!(fs.lookup(root, &b"caf\xe9"[..]).is_err());
+    assert_eq!(
+        fs.lookup(root, &b"caf\xe9"[..]).err(),
+        Some(Error::NotFound)
+    );
     let moved = fs.lookup(d, &b"\xfe"[..]).unwrap();
     assert_eq!(read_all(&mut fs, moved), b"hola");
     fs.link(root, &b"l\x80"[..], moved).unwrap();

@@ -208,7 +208,7 @@ fn with_the_key_everything_works_across_remounts() {
     // The key is gone after a remount until it is added again.
     let root = fs.root_ino();
     let dir = fs.lookup(root, "vault").unwrap();
-    assert!(fs.lookup(dir, "sub").is_err());
+    assert_eq!(fs.lookup(dir, "sub").err(), Some(Error::NotFound));
     fs.add_encryption_key(&KEY).unwrap();
     for (name, data) in &files {
         let f = fs.lookup(dir, name).unwrap();
@@ -521,4 +521,20 @@ fn hard_link_counts_and_unlinks_survive_without_the_key() {
     assert!(fs.fsinfo().bytes_used < before.bytes_used);
     assert!(!fs.encryption_key_present(&id).unwrap());
     fs.check().unwrap();
+}
+
+/// `write_check_shared` says yes only to a write `write` would take: a
+/// kept write to an encrypted file whose key is gone (`NoKey` from the
+/// exclusive call) went through as a success and was lost at the flush.
+#[test]
+fn write_check_shared_sends_a_file_without_its_key_to_the_exclusive_path() {
+    let (_disk, mut fs, dir, id) = setup(32 * MIB);
+    let f = fs
+        .create(dir, "secret", FileKind::Regular, 0o644, 0)
+        .unwrap();
+    write_all(&mut fs, f, 0, b"hidden bytes");
+    assert_eq!(fs.write_check_shared(f, 0, 4), Ok(Some(12)));
+    fs.remove_encryption_key(&id).unwrap();
+    assert_eq!(fs.write(f, 0, b"x"), Err(Error::NoKey));
+    assert_eq!(fs.write_check_shared(f, 0, 4), Ok(None));
 }

@@ -223,6 +223,27 @@ fn trb_type(t: &Trb) -> u32 {
     t[3] >> 10 & 0x3f
 }
 
+/// ASMedia's ASM1042A, ASM1142, ASM2142 and ASM3142 (vendor 0x1b21):
+/// HCCPARAMS1 says 64-bit addresses, but they do not drive them all
+/// (Linux's `XHCI_NO_64BIT_SUPPORT` in `xhci-pci.c`).
+const NO_64BIT: [u32; 4] = [0x1b21_1142, 0x1b21_1242, 0x1b21_2142, 0x1b21_3242];
+
+/// Whether a controller whose HCCPARAMS1 is `hcc1` and whose PCI identity
+/// is `pci_id` (`vendor << 16 | device`, 0 when the kernel did not say)
+/// must have all its DMA memory below 4 GiB: one that says it has no
+/// 64-bit addressing (AC64 clear), or a part known to lie about it.
+pub fn dma32(hcc1: u32, pci_id: u32) -> bool {
+    hcc1 & 1 == 0 || NO_64BIT.contains(&pci_id)
+}
+
+/// [`dma32`] of the controller whose registers are at `regs`.
+///
+/// # Safety
+/// `regs` is the claimed BAR, mapped.
+pub unsafe fn needs_dma32(regs: *mut u8, pci_id: u32) -> bool {
+    dma32(Regs(regs).r32(HCCPARAMS1), pci_id)
+}
+
 /// The registers, from the start of the claimed BAR.
 struct Regs(*mut u8);
 
@@ -697,6 +718,16 @@ pub fn hub_change_features(change: u16, super_speed: bool) -> Vec<u16> {
     }
 }
 
+/// The features that clear a hub's changes of itself, `wHubChange`:
+/// C_HUB_LOCAL_POWER (bit 0) and C_HUB_OVER_CURRENT (bit 1), the same on
+/// a USB 2 and a SuperSpeed hub (USB 2.0 §11.24.2.6, USB 3.2 §10.16.2.5).
+pub fn hub_own_change_features(change: u16) -> Vec<u16> {
+    [0u16, 1]
+        .into_iter()
+        .filter(|f| change & 1 << f != 0)
+        .collect()
+}
+
 /// The ports of a hub's status change bitmap that changed (bit 0 is the
 /// hub itself).
 pub fn changed_ports(bitmap: &[u8], ports: u8) -> Vec<u8> {
@@ -808,6 +839,19 @@ pub fn pieces(daddr: u64, len: usize) -> Vec<(u64, u32)> {
     out
 }
 
+/// The most a command to a disk at `speed` moves, so that the controller,
+/// held for the command, keeps no key or move waiting long: 1 MiB is some
+/// 30 ms on a USB 2 disk, which a pointer shows as a stutter. Below
+/// SuperSpeed 128 KiB, a few ms (Linux's usb-storage moves 120 KiB a
+/// command there); at SuperSpeed 1 MiB is a few ms already.
+pub fn command_bytes(speed: u32) -> usize {
+    if speed > SPEED_HIGH {
+        1024 * 1024
+    } else {
+        128 * 1024
+    }
+}
+
 /// A string descriptor's text.
 pub fn string_text(d: &[u8]) -> String {
     let n = (d.first().copied().unwrap_or(0) as usize).min(d.len());
@@ -869,6 +913,8 @@ pub struct Disk {
     pub name: String,
     /// Its size in sectors of [`SECTOR`] bytes.
     pub sectors: u64,
+    /// The bytes one command moves at most: see [`command_bytes`].
+    pub command_max: usize,
     bulk_in: BulkEndpoint,
     bulk_out: BulkEndpoint,
     tag: u32,
@@ -1390,7 +1436,7 @@ impl Xhci {
             // SAFETY: the device's page, `len` <= 4096 bytes of it.
             unsafe { ptr::copy_nonoverlapping(out.as_ptr(), d.buf.0, out.len().min(len)) };
         }
-        d.ep0.push(s.trb());
+        let setup_at = d.ep0.push(s.trb());
         let mut data_at = None;
         if len > 0 {
             let dir = if s.device_in() { TRB_DIR_IN } else { 0 };
@@ -1413,11 +1459,25 @@ impl Xhci {
         self.ring_doorbell(slot, 1);
         let mut moved = len;
         loop {
-            let ev = self.wait_event("a control transfer", |e| {
+            let ev = match self.wait_event("a control transfer", |e| {
                 trb_type(e) == EV_TRANSFER && (e[3] >> 24) as u8 == slot && (e[3] >> 16 & 0x1f) == 1
-            })?;
+            }) {
+                Ok(ev) => ev,
+                Err(e) => {
+                    // Left on the ring, the request would hold every later
+                    // one behind it (an LED, a hub's port status), each
+                    // timing out in turn with the controller held.
+                    let deq = self.devices[dev].ep0.dequeue();
+                    self.restart_endpoint(slot, 1, deq);
+                    return Err(e);
+                }
+            };
             let at = ev[0] as u64 | (ev[1] as u64) << 32;
             let cc = ev[2] >> 24;
+            if at != setup_at && Some(at) != data_at && at != status_at {
+                // An earlier request's: one stopped, or cut short.
+                continue;
+            }
             if Some(at) == data_at && cc == CC_SHORT {
                 moved = len - (ev[2] & 0xff_ffff) as usize;
                 continue;
@@ -1530,6 +1590,11 @@ impl Xhci {
         if !self.usb3.get(port as usize).copied().unwrap_or(false) {
             self.set_portsc(port, sc, PORT_PR);
             wait("reset the port", || self.portsc(port) & PORT_PRC != 0)?;
+            // The device gets 10 ms to recover from its reset before it is
+            // addressed (USB 2.0 §9.2.6.2, TRSTRCY), as on a hub's port: a
+            // keyboard that does not take its SET_ADDRESS sooner failed
+            // Address Device, and was not tried again until it came again.
+            std::thread::sleep(Duration::from_millis(10));
         }
         wait("enabled the port", || self.portsc(port) & PORT_PED != 0)?;
         let sc = self.portsc(port);
@@ -1846,6 +1911,7 @@ impl Xhci {
                 iface: f.number,
                 name: name.clone(),
                 sectors: 0,
+                command_max: command_bytes(speed),
                 bulk_in,
                 bulk_out,
                 tag: 0,
@@ -1967,6 +2033,14 @@ impl Xhci {
         let d = self.disks.get(k)?.as_ref()?;
         let (slot, ep) = (d.slot, if device_in { &d.bulk_in } else { &d.bulk_out });
         let (dci, deq) = (ep.dci, ep.ring.dequeue());
+        self.restart_endpoint(slot, dci, deq);
+        Some((slot, dci))
+    }
+
+    /// Endpoint `dci` of device `slot` stopped, or reset if it halted,
+    /// and started again at `deq`, past whatever it still had queued; what
+    /// it said of those is no news of what is queued next.
+    fn restart_endpoint(&mut self, slot: u8, dci: u8, deq: u64) {
         let at = (slot as u32) << 24 | (dci as u32) << 16;
         // A halted endpoint is reset; a running one, with transfers left on
         // its ring, is stopped. Whichever it was refuses the other.
@@ -1981,7 +2055,11 @@ impl Xhci {
                 TRB_SET_TR_DEQUEUE << 10 | at,
             ],
         );
-        Some((slot, dci))
+        self.stash.retain(|e| {
+            !(trb_type(e) == EV_TRANSFER
+                && (e[3] >> 24) as u8 == slot
+                && (e[3] >> 16 & 0x1f) as u8 == dci)
+        });
     }
 
     /// SCSI command `cdb` on disk `k`, with `len` bytes of data at
@@ -2599,12 +2677,52 @@ impl Xhci {
         Ok(out)
     }
 
+    /// The hub in `slot` said it changed itself (bit 0 of its bitmap): a
+    /// change of its power or an over-current. Each one cleared, or the
+    /// hub says so again at every interval of its endpoint for as long as
+    /// it is plugged in.
+    fn hub_own_changes(&mut self, slot: u8) -> Result<(), String> {
+        let dev = self.device(slot).ok_or("the hub is gone")?;
+        let b = self.control_in(
+            dev,
+            Setup {
+                request_type: 0xa0,
+                request: REQ_GET_STATUS,
+                value: 0,
+                index: 0,
+                length: 4,
+            },
+        )?;
+        let change = b.get(2..4).map_or(0, |c| u16::from_le_bytes([c[0], c[1]]));
+        for f in hub_own_change_features(change) {
+            let clear = Setup {
+                request_type: 0x20,
+                request: REQ_CLEAR_FEATURE,
+                value: f,
+                index: 0,
+                length: 0,
+            };
+            self.control(dev, clear, &[])?;
+        }
+        Ok(())
+    }
+
     /// Hub `h` said ports in `bitmap` changed: each one looked at again.
     pub fn hub_changed(&mut self, h: usize, bitmap: &[u8]) -> Changes {
         let mut out = Changes::default();
-        let Some(ports) = self.hubs.get(h).and_then(|h| h.as_ref()).map(|h| h.ports) else {
+        let Some((ports, slot)) = self
+            .hubs
+            .get(h)
+            .and_then(|h| h.as_ref())
+            .map(|h| (h.ports, h.slot))
+        else {
             return out;
         };
+        if bitmap.first().is_some_and(|b| b & 1 != 0) {
+            if let Err(e) = self.hub_own_changes(slot) {
+                println!("udrv-xhci: hub: {e}");
+            }
+        }
         for p in changed_ports(bitmap, ports) {
             match self.hub_port(h, p) {
                 Ok(c) => {
@@ -2753,9 +2871,22 @@ impl Xhci {
     }
 
     /// Whether events wait that [`Xhci::service`] has not taken: ones a
-    /// command or a control transfer set aside after it.
+    /// command or a control transfer set aside after it, and ones still on
+    /// the event ring. Those came after the last one a disk's command
+    /// waited for, while [`Xhci::quiet`] held the interrupt back: the
+    /// interrupter's IP was set then, and with it EHB, so no later event
+    /// sets IP again until the ring is read; a controller that does not
+    /// interrupt for an IP already set when IE comes back on would leave
+    /// every key after that unread until something else read the ring.
     pub fn pending(&self) -> bool {
-        !self.stash.is_empty()
+        !self.stash.is_empty() || self.event_waits()
+    }
+
+    /// Whether the event ring has an entry not yet taken.
+    fn event_waits(&self) -> bool {
+        // SAFETY: entry `deq` of the event ring.
+        let w3 = unsafe { ptr::read_volatile(self.events.add(self.ev.deq).cast::<u32>().add(3)) };
+        (w3 & TRB_CYCLE != 0) == self.ev.cycle
     }
 
     /// Whether a device on `port` is driven.

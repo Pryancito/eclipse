@@ -18,7 +18,8 @@ el síntoma son datos corruptos lejos de la causa.
 
 ## Qué comprueba
 
-Cada prueba carga un patrón propio en xmm0-15 (el ymm entero donde hay AVX),
+Cada prueba carga un patrón propio en xmm0-15 (el ymm entero donde hay AVX;
+zmm0-31 y los registros de máscara k0-7 donde hay AVX-512),
 un valor x87 y un modo de redondeo en MXCSR, hace una llamada al sistema desde
 el mismo bloque de ensamblador y compara lo que hay después:
 
@@ -26,7 +27,11 @@ el mismo bloque de ensamblador y compara lo que hay después:
 - cuatro procesos, y luego cuatro hilos, cediendo el turno y durmiendo (el
   núcleo tiene que recargar los de cada uno, en la CPU que sea);
 - `fork`, donde los dos lados vuelven con los registros del padre;
-- un manejador de señal que ensucia todos los registros, cada milisegundo.
+- un manejador de señal que ensucia todos los registros, cada milisegundo;
+- el doble de hilos que CPUs, cada uno con sus registros cargados durante
+  bucles largos sin ninguna llamada al sistema: solo las interrupciones lo
+  llevan al núcleo, como a un producto de matrices de llama.cpp. `FP_SPIN=N`
+  fija las vueltas de cada bucle (20000000).
 
 ## Compilar
 

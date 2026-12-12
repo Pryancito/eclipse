@@ -30,6 +30,7 @@
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use eclipsefs::{EclipseFS, Error as EfsError, InodeStat};
 use lock::Mutex;
@@ -56,22 +57,25 @@ const RUN_MAX: usize = 1024 * 1024;
 /// (bit `i` of `valid[i / 64]`). The others are not written and read from
 /// the filesystem, so a partial write never reads the page first.
 struct Page {
-    data: Box<[u8; PAGE]>,
+    /// Only the bytes `valid` marks were ever written, and only those are
+    /// read ([`Page::bytes`]): zeroing the page first was a twentieth of a
+    /// 4 KiB rewrite.
+    data: Box<[MaybeUninit<u8>; PAGE]>,
     valid: [u64; PAGE / 64],
 }
 
 impl Page {
-    /// Zeroed, or `None` when the kernel heap has no page: the caller
-    /// writes the exclusive way then (an allocation failure with the
-    /// filesystem's spinlock held wedges the machine).
+    /// Uninitialised, or `None` when the kernel heap has no page: the
+    /// caller writes the exclusive way then (an allocation failure with
+    /// the filesystem's spinlock held wedges the machine).
     fn new() -> Option<Self> {
         use core::alloc::Layout;
-        let layout = Layout::new::<[u8; PAGE]>();
-        // SAFETY: a non-zero-sized layout; the pointer, when not null, is a
-        // zeroed allocation of exactly that layout, which `Box` frees with
-        // the same layout.
+        let layout = Layout::new::<[MaybeUninit<u8>; PAGE]>();
+        // SAFETY: a non-zero-sized layout; the pointer, when not null, is an
+        // allocation of exactly that layout, which `Box` frees with the same
+        // layout. `MaybeUninit` needs no initialisation.
         let data = unsafe {
-            let p = alloc::alloc::alloc_zeroed(layout) as *mut [u8; PAGE];
+            let p = alloc::alloc::alloc(layout) as *mut [MaybeUninit<u8>; PAGE];
             if p.is_null() {
                 return None;
             }
@@ -83,11 +87,25 @@ impl Page {
         })
     }
 
+    /// Bytes `i..j`, every one of them written (`runs`, or `full`).
+    fn bytes(&self, i: usize, j: usize) -> &[u8] {
+        debug_assert!(self.runs(i, j).eq(core::iter::once((i, j))) || i == j);
+        let part = &self.data[i..j];
+        // SAFETY: `set` wrote every byte the caller asks for (it reads only
+        // what `valid` marks), and `MaybeUninit<u8>` has `u8`'s layout.
+        unsafe { core::slice::from_raw_parts(part.as_ptr().cast::<u8>(), part.len()) }
+    }
+
     /// A word at a time: bit by bit, a 4 KiB write spent longer marking
     /// its bytes than copying them.
     fn set(&mut self, from: usize, src: &[u8]) {
         let to = from + src.len();
-        self.data[from..to].copy_from_slice(src);
+        let dst = &mut self.data[from..to];
+        // SAFETY: `dst` and `src` are `to - from` bytes long, apart, and
+        // `MaybeUninit<u8>` has `u8`'s layout.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<u8>(), src.len());
+        }
         let mut i = from;
         while i < to {
             let (w, b) = (i / 64, i % 64);
@@ -276,14 +294,14 @@ impl Pending {
             }
             if page.full() {
                 let (i, j) = ((s - base) as usize, (t - base) as usize);
-                buf[(s - offset) as usize..(t - offset) as usize].copy_from_slice(&page.data[i..j]);
+                buf[(s - offset) as usize..(t - offset) as usize].copy_from_slice(page.bytes(i, j));
                 continue;
             }
             let (lo, hi) = ((s - base) as usize, (t - base) as usize);
             for (i, j) in page.runs(lo, hi) {
                 // `base + i` is at or past `s`, so at or past `offset`.
                 let at = (base + i as u64 - offset) as usize;
-                buf[at..at + (j - i)].copy_from_slice(&page.data[i..j]);
+                buf[at..at + (j - i)].copy_from_slice(page.bytes(i, j));
             }
         }
         len
@@ -326,7 +344,10 @@ fn write_out(fs: &mut EclipseFS, ino: u64, kept: &Kept) -> eclipsefs::Result<()>
         if !run.is_empty() {
             let mut done = 0;
             while done < run.len() {
-                done += fs.write(ino, at + done as u64, &run[done..])?;
+                // The time of the last kept write, not of this flush: a
+                // file written before another must not look newer because
+                // its batch went in later (make compares them).
+                done += fs.write_at_time(ino, at + done as u64, &run[done..], kept.mtime)?;
             }
             run.clear();
         }
@@ -339,7 +360,7 @@ fn write_out(fs: &mut EclipseFS, ino: u64, kept: &Kept) -> eclipsefs::Result<()>
                 flush(fs, &mut run, run_at)?;
                 run_at = base;
             }
-            run.extend_from_slice(&page.data[..]);
+            run.extend_from_slice(page.bytes(0, PAGE));
             continue;
         }
         for (i, j) in page.runs(0, PAGE) {
@@ -348,7 +369,7 @@ fn write_out(fs: &mut EclipseFS, ino: u64, kept: &Kept) -> eclipsefs::Result<()>
                 flush(fs, &mut run, run_at)?;
                 run_at = at;
             }
-            run.extend_from_slice(&page.data[i..j]);
+            run.extend_from_slice(page.bytes(i, j));
         }
     }
     // The size needs nothing of its own: it is the file's, which the

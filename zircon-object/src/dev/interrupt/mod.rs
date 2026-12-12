@@ -39,20 +39,44 @@ pub trait IrqLine: Sync + Send {
     fn unregister_handler(&self) -> ZxResult;
 }
 
-struct LineInterrupt(Box<dyn IrqLine>);
+/// The line is the controller's, not this object's: once its handler is
+/// gone (`destroy`), or was never put in (`new_line` refused), nothing this
+/// object does may reach the line again. A second `destroy` -- the `Drop`
+/// of an interrupt whose last reference outlived its device's release, a
+/// claim's dead driver -- used to mask the line and unregister whatever
+/// handler was on it by then: the next driver's, which never heard from
+/// its device again.
+struct LineInterrupt {
+    line: Box<dyn IrqLine>,
+    registered: core::sync::atomic::AtomicBool,
+}
 
 impl InterruptTrait for LineInterrupt {
     fn mask(&self) {
-        self.0.mask()
+        if self.registered.load(core::sync::atomic::Ordering::Acquire) {
+            self.line.mask()
+        }
     }
     fn unmask(&self) {
-        self.0.unmask()
+        if self.registered.load(core::sync::atomic::Ordering::Acquire) {
+            self.line.unmask()
+        }
     }
     fn register_handler(&self, handler: Box<dyn Fn() + Send + Sync>) -> ZxResult {
-        self.0.register_handler(handler)
+        self.line.register_handler(handler)?;
+        self.registered
+            .store(true, core::sync::atomic::Ordering::Release);
+        Ok(())
     }
     fn unregister_handler(&self) -> ZxResult {
-        self.0.unregister_handler()
+        if self
+            .registered
+            .swap(false, core::sync::atomic::Ordering::AcqRel)
+        {
+            self.line.unregister_handler()
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -179,7 +203,10 @@ impl Interrupt {
             has_vcpu: false,
             flags,
             inner: Default::default(),
-            trait_: Box::new(LineInterrupt(line)),
+            trait_: Box::new(LineInterrupt {
+                line,
+                registered: core::sync::atomic::AtomicBool::new(false),
+            }),
             fires: Default::default(),
             last_fire_ns: Default::default(),
         });
@@ -322,7 +349,10 @@ impl Interrupt {
                 inner.state = InterruptState::Idle;
             }
         }
-        if inner.defer_unmask {
+        // Consumed here: left set, every later `ack` -- even one with no
+        // interrupt pending -- would unmask the line again. Zircon keeps this
+        // flag local to the one `Ack` call.
+        if core::mem::take(&mut inner.defer_unmask) {
             self.trait_.unmask();
         }
         Ok(())
@@ -441,6 +471,13 @@ impl Interrupt {
         self.last_fire_ns
             .store(kernel_hal::timer::timer_now().as_nanos() as u64, Relaxed);
         let mut inner = self.inner.lock();
+        // A handler cloned out on another CPU just before `destroy` can still
+        // get here after it. Going on would overwrite `Destroy` with
+        // `NeedAck`/`Triggered`, queue a packet nobody will take, and let a
+        // later `ack` unmask a line that no longer has a handler.
+        if inner.state == InterruptState::Destroy {
+            return;
+        }
         if self.flags.contains(InterruptFlags::MASK_POSTWAIT) {
             self.trait_.mask();
         }
@@ -1086,6 +1123,29 @@ mod tests {
         assert!(answers("the second interrupt", waiter).await.is_ok());
         interrupt.destroy().unwrap();
         assert!(line.handler.lock().is_none(), "destroy gives the line back");
+    }
+
+    /// A claim's interrupt whose last reference goes after its device was
+    /// given to the next driver (a dead driver's thread that took long to
+    /// leave, the end of `take_back`): its `Drop` destroys it again, and
+    /// that must not mask the line or take the next driver's handler off it.
+    #[async_std::test]
+    async fn a_second_destroy_leaves_the_next_owner_of_the_line_alone() {
+        let line = Arc::new(FakeLine::default());
+        let first = Interrupt::new_line(Box::new(line.clone()), true).unwrap();
+        first.destroy().unwrap();
+        assert!(line.handler.lock().is_none());
+
+        let second = Interrupt::new_line(Box::new(line.clone()), true).unwrap();
+        assert!(!line.is_masked());
+        first.destroy().unwrap();
+        drop(first);
+        assert!(line.handler.lock().is_some(), "the next handler stays");
+        assert!(!line.is_masked(), "and its line unmasked");
+        line.fire();
+        assert!(answers("the next driver's interrupt", second.wait())
+            .await
+            .is_ok());
     }
 
     #[async_std::test]

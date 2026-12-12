@@ -1146,10 +1146,8 @@ impl Syscall<'_> {
         Self::truncate_type(metadata.type_)?;
         proc.check_access(&metadata, 0o2, true)?;
         self.check_fsize_growth(metadata.size as u64, len as u64)?;
-        inode
-            .resize(len)
+        linux_object::fs::resize_cached(&inode, len)
             .map_err(|e| linux_object::fs::fs_grow_error(&inode, e))?;
-        linux_object::fs::cache_truncate(&inode, len);
         Ok(0)
     }
 
@@ -1700,9 +1698,17 @@ impl Syscall<'_> {
     /// causes all buffered modifications to file metadata and data to be written to the underlying file systems.
     pub fn sys_sync(&self) -> SysResult {
         info!("sync:");
-        let proc = self.linux_process();
-        proc.root_inode().fs().sync()?;
+        self.sync_all_filesystems()?;
         Ok(0)
+    }
+
+    /// What `sync` writes: the stores made through `MAP_SHARED` mappings,
+    /// which are in the page cache only, then what the filesystem holds.
+    /// A store that could not be written is not `sync`'s error, as on Linux.
+    pub(crate) fn sync_all_filesystems(&self) -> LxResult {
+        let _ = linux_object::fs::sync_page_cache(None);
+        self.linux_process().root_inode().fs().sync()?;
+        Ok(())
     }
 
     /// transfers ("flushes") all modified in-core data of (i.e., modified buffer cache pages for) the file
@@ -1746,7 +1752,10 @@ impl Syscall<'_> {
         else {
             return Ok(0);
         };
-        file.inode().fs().sync()?;
+        let fs = file.inode().fs();
+        // Its files' `MAP_SHARED` stores first, and their errors with them.
+        linux_object::fs::sync_page_cache(Some(&fs))?;
+        fs.sync()?;
         Ok(0)
     }
 

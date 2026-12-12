@@ -679,9 +679,22 @@ impl Node {
         let mut replies = 0;
         let mut out: Vec<Msg> = Vec::with_capacity(SLOTS * 4);
         loop {
-            let got = match self.fifo.reply_wait(&mut buf[..], replies) {
-                Ok(n) => n,
-                Err(e) => return e,
+            let got = loop {
+                match self.fifo.reply_wait_counted(&mut buf[..], replies) {
+                    Ok(n) => break n,
+                    // A signal cut the wait short. The replies went before it.
+                    Err((Status::INTERNAL_INTR_RETRY, _)) => replies = 0,
+                    // The kernel's side of the FIFO was full (readiness said
+                    // from another thread, or the extras just written): the
+                    // replies that did not go are sent again, never lost, or
+                    // their callers would wait for them forever. Before, this
+                    // ended the loop and with it the driver.
+                    Err((Status::SHOULD_WAIT, put)) => {
+                        self.write_patiently(&buf[put.min(replies)..replies]);
+                        replies = 0;
+                    }
+                    Err((e, _)) => return e,
+                }
             };
             let read_at = std::time::Instant::now();
             let mut dev = lock.lock().unwrap_or_else(|p| p.into_inner());

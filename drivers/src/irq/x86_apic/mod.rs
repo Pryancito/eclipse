@@ -8,10 +8,10 @@ use self::lapic::LocalApic;
 use crate::prelude::{IrqHandler, IrqPolarity, IrqTriggerMode};
 use crate::scheme::{IrqScheme, Scheme};
 use crate::sync::Mutex;
-use crate::utils::{run_irq_handler, IrqManager};
+use crate::utils::{run_irq_handler, run_irq_handler_ref, IrqManager};
 use crate::{DeviceError, DeviceResult, PhysAddr, VirtAddr};
 use core::ops::Range;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 const IOAPIC_IRQ_RANGE: Range<usize> = X86_INT_BASE..X86_INT_LOCAL_APIC_BASE;
 /// Where the vectors the PCI bus reserves for the MSIs it arms start: above
@@ -38,6 +38,47 @@ pub struct Apic {
     /// The vectors whose end of interrupt is written after the handler; see
     /// [`Bits`].
     late_eoi: Bits,
+    /// The local APIC handlers (timer, IPI, ...) as [`Apic::handle_irq`]
+    /// reads them: with no lock and no `Arc` clone. See [`LapicSlots`].
+    lapic_fast: LapicSlots,
+}
+
+/// A lock-free copy of `manager_lapic`'s table, for the dispatch side.
+///
+/// The timer and the IPI vector fire on every CPU, the timer 250 times a
+/// second, and each one took the one global `manager_lapic` lock and bumped
+/// and dropped the handler's shared `Arc` count: every CPU's every tick
+/// bounced the same two cache lines. A slot is published once, with the
+/// manager lock held, when [`Apic::register_local_apic_handler`] succeeds,
+/// and **never freed**: a local APIC handler is registered at boot and never
+/// unregistered (there is no path that removes one), so the reader can borrow
+/// it for as long as the call lasts. A replaced pointer, should one ever be,
+/// is leaked rather than freed under a CPU that may be running it.
+struct LapicSlots([AtomicPtr<IrqHandler>; LAPIC_IRQ_RANGE.end]);
+
+impl Default for LapicSlots {
+    fn default() -> Self {
+        Self(core::array::from_fn(|_| {
+            AtomicPtr::new(core::ptr::null_mut())
+        }))
+    }
+}
+
+impl LapicSlots {
+    fn publish(&self, slot: usize, handler: IrqHandler) {
+        if let Some(cell) = self.0.get(slot) {
+            let new = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(handler));
+            // The old one, if any, is leaked on purpose: see above.
+            cell.store(new, Ordering::Release);
+        }
+    }
+
+    fn get(&self, slot: usize) -> Option<&IrqHandler> {
+        let ptr = self.0.get(slot)?.load(Ordering::Acquire);
+        // SAFETY: a published pointer came from `Box::into_raw` and is never
+        // freed.
+        unsafe { ptr.as_ref() }
+    }
 }
 
 /// One bit for each of 256 lines or vectors, read on every interrupt with no
@@ -89,6 +130,7 @@ impl Apic {
             level_lines: Bits::default(),
             late_eoi: Bits::default(),
             reserved: Bits::default(),
+            lapic_fast: LapicSlots::default(),
         }
     }
 
@@ -122,6 +164,13 @@ impl Apic {
     pub fn send_ipi_to(vector: u8, dest: u32) {
         if LocalApic::is_initialized() {
             Self::local_apic().send_ipi_to(vector, dest);
+        }
+    }
+
+    /// An NMI to the one Local APIC `dest` (a hardware APIC id).
+    pub fn send_nmi_to(dest: u32) {
+        if LocalApic::is_initialized() {
+            Self::local_apic().send_nmi_to(dest);
         }
     }
 
@@ -179,9 +228,10 @@ impl Apic {
             return Err(DeviceError::InvalidParam);
         }
         if vector >= X86_INT_LOCAL_APIC_BASE {
-            self.manager_lapic
-                .lock()
-                .register_handler(vector - X86_INT_LOCAL_APIC_BASE, handler)?;
+            let slot = vector - X86_INT_LOCAL_APIC_BASE;
+            let mut manager = self.manager_lapic.lock();
+            let slot = manager.register_handler(slot, handler.clone())?;
+            self.lapic_fast.publish(slot, handler);
             Ok(())
         } else {
             error!("invalid local APIC interrupt vector {}", vector);
@@ -226,6 +276,16 @@ impl Scheme for Apic {
         if vector == self::consts::X86_INT_APIC_SPURIOUS {
             return;
         }
+        // The timer and the IPI: no lock, no `Arc` traffic (see `LapicSlots`).
+        if vector >= X86_INT_LOCAL_APIC_BASE {
+            if let Some(f) = self.lapic_fast.get(vector - X86_INT_LOCAL_APIC_BASE) {
+                let _ = run_irq_handler_ref(vector, f);
+                if late && LocalApic::is_initialized() {
+                    Self::local_apic().eoi();
+                }
+                return;
+            }
+        }
         let handler = if vector >= X86_INT_LOCAL_APIC_BASE {
             self.manager_lapic
                 .lock()
@@ -240,7 +300,18 @@ impl Scheme for Apic {
         // architecture's dispatcher calls once it has let its table lock go.
         // The PLIC had only the second and the GIC-400 had neither.
         if let Err(DeviceError::InvalidParam) = run_irq_handler(vector, handler) {
-            warn!("no registered handler for interrupt vector {}!", vector);
+            // Rate-limited: an MSI vector whose driver died keeps firing as
+            // fast as the device raises it (a busy NIC), and an unthrottled
+            // line per interrupt floods the serial console. The first few per
+            // vector, then only at power-of-two counts.
+            static UNHANDLED: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
+            let n = UNHANDLED[vector & 0xff].fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 4 || n.is_power_of_two() {
+                warn!(
+                    "no registered handler for interrupt vector {}! ({} so far)",
+                    vector, n
+                );
+            }
         }
         if late && LocalApic::is_initialized() {
             Self::local_apic().eoi();
@@ -508,6 +579,29 @@ mod tests {
 
     fn nop() -> IrqHandler {
         Arc::new(|| {})
+    }
+
+    // ---- the local APIC's own vectors ---------------------------------------
+
+    /// The timer and the IPI are dispatched from the lock-free copy, and it is
+    /// the handler that was registered: the first one, since a second
+    /// registration on the same vector is refused and must not be published.
+    #[test]
+    fn a_local_apic_vector_runs_the_handler_registered_on_it() {
+        let a = apic();
+        let timer = consts::X86_INT_APIC_TIMER;
+        let (h, hits) = counter();
+        a.register_local_apic_handler(timer, h).unwrap();
+        let (other, other_hits) = counter();
+        assert!(a.register_local_apic_handler(timer, other).is_err());
+        for _ in 0..3 {
+            a.handle_irq(timer);
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert_eq!(other_hits.load(Ordering::SeqCst), 0);
+        // A vector nobody registered still finds nothing.
+        a.handle_irq(X86_INT_LOCAL_APIC_BASE + 5);
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
     }
 
     // ---- the vectors the PCI bus reserves ---------------------------------
@@ -945,6 +1039,7 @@ mod tests {
         Apic::send_init_ipi(1);
         Apic::send_sipi(0x8, 1);
         Apic::send_nmi_all_others();
+        Apic::send_nmi_to(1);
         a.handle_irq(FIRST);
     }
 

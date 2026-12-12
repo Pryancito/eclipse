@@ -401,6 +401,16 @@ impl BlockSpace {
         None
     }
 
+    /// [`meta_headroom`](Self::meta_headroom) as it stands, without
+    /// making a metadata chunk: `false` may still be `true` there.
+    pub fn meta_headroom_now(&self) -> bool {
+        let free = match self.vol {
+            None => self.alloc.free_blocks(),
+            Some(_) => self.meta_free(),
+        };
+        free >= self.reserve / 2
+    }
+
     /// Whether tree changes may still take blocks without eating into the
     /// half of the reserve kept for the commit (and for deletes, which
     /// copy nodes too). On a volume a metadata chunk is made if that is
@@ -612,6 +622,18 @@ impl Space for BlockSpace {
     }
 
     fn decref_data(&mut self, start: u64, len: u64) -> Result<()> {
+        // Past the end first, as in `incref`: a damaged extent must not
+        // make this walk (or the reference map split) blocks that are not
+        // there.
+        if start
+            .checked_add(len)
+            .is_none_or(|end| end > self.alloc.end())
+        {
+            if self.lenient {
+                return Ok(());
+            }
+            return Err(Error::Corrupt("reference past the end"));
+        }
         if (start..start + len).any(|b| self.refs.get(b) > 1) {
             self.refs_dirty = true;
         }
@@ -673,8 +695,14 @@ mod tests {
         m.add(0, 4, 1);
         m.add(4, 4, 1);
         assert_eq!(m.entries().collect::<Vec<_>>(), vec![(0, 8, 2)]);
-        assert!(RefMap::from_entries([(0, 4, 2), (2, 4, 2)]).is_err());
-        assert!(RefMap::from_entries([(0, 4, 1)]).is_err());
+        assert_eq!(
+            RefMap::from_entries([(0, 4, 2), (2, 4, 2)]).err(),
+            Some(Error::Corrupt("reference count entry"))
+        );
+        assert_eq!(
+            RefMap::from_entries([(0, 4, 1)]).err(),
+            Some(Error::Corrupt("reference count entry"))
+        );
         assert_eq!(
             RefMap::from_entries([(0, 4, 2), (4, 1, 3)]).unwrap().get(4),
             3
@@ -703,7 +731,10 @@ mod tests {
         sp.decref_data(s, 1).unwrap();
         assert!(sp.alloc.is_used(s));
         assert!(sp.private_fresh(s, 1));
-        assert!(sp.incref(60, 1).is_err());
+        assert_eq!(
+            sp.incref(60, 1).err(),
+            Some(Error::Corrupt("reference to a free block"))
+        );
     }
 
     /// Free blocks in pieces too small for a run.

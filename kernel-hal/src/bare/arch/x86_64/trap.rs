@@ -48,7 +48,14 @@ fn kernel_trap_name(trap_num: usize) -> &'static str {
 
 pub(super) fn super_timer() {
     crate::timer::timer_tick();
-    // Ten times a second across all CPUs, whichever ticks: one status read.
+    // Ten times a second, on the timekeeper only: one status read. The
+    // counter was shared by every CPU's tick, so with N CPUs the console was
+    // polled N times as often (and N CPUs fought over its drain lock).
+    // The timekeeper never stretches its tick unless `NOHZ` asks, which is
+    // what other per-machine tick work relies on too.
+    if crate::cpu::cpu_id() as usize != crate::deadline::TIMEKEEPER_CPU {
+        return;
+    }
     static TICKS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     if TICKS
         .fetch_add(1, core::sync::atomic::Ordering::Relaxed)

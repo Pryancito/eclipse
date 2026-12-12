@@ -298,6 +298,30 @@ static HOLDERS: lock::Mutex<Vec<(KoID, &'static str, usize, u32)>> = lock::Mutex
 static PINS: lock::Mutex<Vec<(KoID, alloc::sync::Weak<BusTransactionInitiator>)>> =
     lock::Mutex::new(Vec::new());
 
+/// Each claimed device's interrupt, by its device, from the claim until
+/// the device is taken back: what [`device_gone`] lets go of.
+static LINES: lock::Mutex<Vec<(Arc<user::UserDevice>, Arc<Interrupt>)>> =
+    lock::Mutex::new(Vec::new());
+
+/// A claimed device whose card was pulled out (`user::gone_at`): its
+/// interrupt is destroyed now, not when its driver exits. The function's
+/// vectors go back to the pool right after, for the next card, and a
+/// handler left registered on one would take the next card's interrupts,
+/// or be unregistered from under it when this driver finally exits.
+fn device_gone(device: &user::UserDevice) {
+    let lines: Vec<_> = LINES
+        .lock()
+        .iter()
+        .filter(|(d, _)| core::ptr::eq(Arc::as_ptr(d), device))
+        .map(|(_, irq)| irq.clone())
+        .collect();
+    for irq in lines {
+        let _ = irq.destroy();
+        let (kind, index) = (device.kind, device.index);
+        info!("udriver: {kind} #{index} pulled out while claimed; its interrupt let go");
+    }
+}
+
 /// Whether `proc` holds an HD Audio controller (`udrv-hda`).
 pub(super) fn holds_hda(proc: &Arc<Process>) -> bool {
     let id = proc.id();
@@ -600,6 +624,9 @@ impl Held {
         PINS.lock().retain(|(holder, bti)| {
             *holder != self.holder || bti.upgrade().is_some_and(|b| !Arc::ptr_eq(&b, &self.bti))
         });
+        if let Some(interrupt) = &self.interrupt {
+            LINES.lock().retain(|(_, irq)| !Arc::ptr_eq(irq, interrupt));
+        }
         self.silence();
         // Its fences can never land: their waiters are let go, and the
         // kernel stops reading their landing zones, before those are
@@ -794,6 +821,13 @@ pub(super) fn claim_device(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
         .lock()
         .push((held.holder, device.kind, device.index, device.pci_id));
     PINS.lock().push((held.holder, Arc::downgrade(&held.bti)));
+    if let Some(interrupt) = &held.interrupt {
+        static HOOKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+        if !HOOKED.swap(true, core::sync::atomic::Ordering::AcqRel) {
+            user::set_on_gone(device_gone);
+        }
+        LINES.lock().push((device.clone(), interrupt.clone()));
+    }
     held.until_gone(proc);
     Ok(())
 }

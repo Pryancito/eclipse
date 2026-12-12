@@ -42,6 +42,7 @@ pub mod panic_lock;
 pub mod pcie;
 pub mod phys_watch;
 pub mod rand;
+pub mod riscv_insn;
 pub mod rtc;
 pub mod shrinker;
 pub mod smmuv3;

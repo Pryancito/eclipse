@@ -243,11 +243,19 @@ impl Link {
     /// Nothing is asked on this link again. Whether this was the first to
     /// close it.
     pub fn close(&self) -> bool {
-        let first = !self.dead.swap(true, Ordering::AcqRel);
+        // SeqCst: the other half of the look a parked request takes after
+        // `park_here`.
+        let first = !self.dead.swap(true, Ordering::SeqCst);
         let fifo = self.fifo.lock().take();
         if let Some(fifo) = fifo {
             let object: Arc<dyn KernelObject> = fifo;
             object.signal_set(LEFT);
+        }
+        // `LEFT` is no signal a parked request's `KickOn` reacts to, and a
+        // hung server's FIFO raises nothing: kick them, or each sees the
+        // link dead only when its CPU next comes out of a halt.
+        for parked in &self.parked[..self.slots] {
+            parked.kick();
         }
         first
     }
@@ -256,8 +264,15 @@ impl Link {
     /// the readiness. How many messages there were; the server going is
     /// [`is_dead`](Self::is_dead) afterwards.
     pub fn pump(&self) -> usize {
-        let Some(fifo) = self.fifo.lock().clone() else {
-            return 0;
+        // Nothing to read, as on most looks: no reference taken and no
+        // buffer cleared, as the fs link does. A caller told 0 looks again
+        // or sleeps on these same signals, so a reply landing just after is
+        // not lost; a FIFO with nothing to read and its peer there answers
+        // `SHOULD_WAIT`, which is 0 too.
+        const ANY: Signal = Signal::READABLE.union(Signal::PEER_CLOSED);
+        let fifo = match self.fifo.lock().as_ref() {
+            Some(f) if f.signal().intersects(ANY) => f.clone(),
+            _ => return 0,
         };
         let mut back = [0u8; MSG * SLOTS];
         let n = match fifo.read(MSG, &mut back, SLOTS) {
@@ -285,9 +300,14 @@ impl Link {
                 continue;
             }
             let slot = (reply.reqid as usize) & (SLOTS - 1);
+            // State before id, the reverse of how a request writes them
+            // (id, then PENDING, both Release): a slot seen PENDING by this
+            // Acquire has its own id already. The other order could pair the
+            // id of a request that is over with the PENDING of the next one,
+            // and give a late duplicate answer to the newer request.
             let mine = slot < self.slots
-                && self.expect[slot].load(Ordering::Acquire) == reply.reqid
-                && self.state[slot].load(Ordering::Acquire) == PENDING;
+                && self.state[slot].load(Ordering::Acquire) == PENDING
+                && self.expect[slot].load(Ordering::Acquire) == reply.reqid;
             if !mine {
                 warn!("served dev: an answer to no request ({})", reply.reqid);
                 continue;
@@ -544,7 +564,9 @@ impl Link {
             // whenever the CPU had nothing else to do, it kept the CPU
             // turning in the scheduler for as long as the driver took.
             self.parked[slot].park_here();
-            if self.state[slot].load(Ordering::SeqCst) != ANSWERED {
+            if self.state[slot].load(Ordering::SeqCst) != ANSWERED
+                && !self.dead.load(Ordering::SeqCst)
+            {
                 until_kicked(&mut away);
                 trip.turns += 1;
             }

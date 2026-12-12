@@ -15,9 +15,15 @@ const USER_CS_EQUIVALENT: u64 = 0x23;
 fn breakpoint(sepc: &mut usize) {
     info!("Exception::Breakpoint: A breakpoint set @0x{:x} ", sepc);
 
-    //sepc为触发中断指令ebreak的地址
-    //防止无限循环中断，让sret返回时跳转到sepc的下一条指令地址
-    *sepc += 2
+    // sepc is the address of the `ebreak`; return past it, or the trap
+    // repeats for ever. Its length is in the instruction itself: `c.ebreak`
+    // is 2 bytes, `ebreak` 4, and only the 4-byte encodings have the low two
+    // bits set. This always added 2, which resumed a full `ebreak` in its
+    // own upper half -- an illegal instruction, or a different one.
+    // SAFETY: a kernel-mode trap's sepc is in kernel text, which is mapped
+    // readable; a halfword load is aligned for either encoding (IALIGN=16).
+    let low = unsafe { core::ptr::read_volatile(*sepc as *const u16) };
+    *sepc += crate::common::riscv_insn::insn_len(low);
 }
 
 pub(super) fn super_timer() {
@@ -40,8 +46,15 @@ pub(super) fn super_timer() {
 /// vector. Allocation-free, which an interrupt handler on the shootdown path
 /// has to be: it is reached with the caller's lock held.
 pub(super) fn super_soft() {
-    #[allow(deprecated)]
-    sbi_rt::legacy::clear_ipi();
+    // Clear `sip.SSIP` ourselves: the bit is writable from S-mode, and an
+    // SBI `send_ipi` is delivered by M-mode setting exactly it. This was the
+    // legacy `clear_ipi` ecall, a trip to M-mode on every IPI for one CSR
+    // write, through an extension SBI v0.2 deprecates. Before
+    // the drain, so an IPI that lands during the drain raises the interrupt
+    // again instead of being cleared unseen.
+    // SAFETY: clears the supervisor software-interrupt pending bit only.
+    // No `nomem`: the drain's loads must not be hoisted above the clear.
+    unsafe { core::arch::asm!("csrc sip, {0}", in(reg) 2usize, options(nostack)) };
     crate::common::ipi::tlb_shootdown_ack();
 }
 

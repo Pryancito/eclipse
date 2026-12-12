@@ -269,8 +269,14 @@ mod tests {
     fn overlap_is_refused() {
         let mut t = ExtentTree::new();
         t.add_extent(Extent::new(5, 100, 10)).unwrap();
-        assert!(t.add_extent(Extent::new(0, 0, 6)).is_err());
-        assert!(t.add_extent(Extent::new(14, 0, 1)).is_err());
+        assert_eq!(
+            t.add_extent(Extent::new(0, 0, 6)).err(),
+            Some(Error::Corrupt("extent overlaps its successor"))
+        );
+        assert_eq!(
+            t.add_extent(Extent::new(14, 0, 1)).err(),
+            Some(Error::Corrupt("extent overlaps its predecessor"))
+        );
         assert!(t.add_extent(Extent::new(15, 0, 1)).is_ok());
     }
 
@@ -381,12 +387,15 @@ mod tests {
     fn zero_length_and_bad_lists_are_refused() {
         let mut t = ExtentTree::new();
         assert_eq!(t.add_extent(Extent::new(0, 1, 0)), Err(Error::Invalid));
-        assert!(ExtentTree::from_extents(alloc::vec![Extent::new(0, 1, 0)]).is_err());
-        assert!(ExtentTree::from_extents(alloc::vec![
-            Extent::new(0, 1, 5),
-            Extent::new(4, 100, 1)
-        ])
-        .is_err());
+        assert_eq!(
+            ExtentTree::from_extents(alloc::vec![Extent::new(0, 1, 0)]).err(),
+            Some(Error::Corrupt("empty extent"))
+        );
+        assert_eq!(
+            ExtentTree::from_extents(alloc::vec![Extent::new(0, 1, 5), Extent::new(4, 100, 1)])
+                .err(),
+            Some(Error::Corrupt("overlapping extents"))
+        );
         let ok =
             ExtentTree::from_extents(alloc::vec![Extent::new(0, 1, 5), Extent::new(5, 100, 1)])
                 .unwrap();

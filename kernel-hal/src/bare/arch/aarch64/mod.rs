@@ -40,6 +40,9 @@ pub fn init_ram_disk() -> Option<&'static mut [u8]> {
     })
 }
 
+/// SCTLR_EL1.UCI (26), UCT (15) and DZE (14).
+const SCTLR_EL0_ACCESS: u64 = (1 << 26) | (1 << 15) | (1 << 14);
+
 /// Per-CPU control registers that have to be set on every core, not once.
 ///
 /// The secondaries get the same two out of the SMP trampoline, which copies
@@ -57,6 +60,16 @@ fn init_percpu_control_regs() {
         core::arch::asm!("mrs {0}, cntkctl_el1", out(reg) cntkctl);
         // Allow EL0 to read both physical and virtual architectural counters.
         core::arch::asm!("msr cntkctl_el1, {0}", in(reg) (cntkctl | 0b11));
+        // Let EL0 do what Linux lets it do (`SCTLR_EL1_SET`): read CTR_EL0
+        // (UCT), zero a cache block with DC ZVA (DZE) and clean/invalidate
+        // its own lines to the point of unification (UCI: DC CVAU, IC IVAU).
+        // Without them each of these traps as an undefined instruction:
+        // glibc's `sysconf` reads CTR_EL0 at start-up and a JIT (QEMU's TCG,
+        // a JavaScript engine) flushes the code it writes with DC/IC.
+        let mut sctlr: u64;
+        core::arch::asm!("mrs {0}, sctlr_el1", out(reg) sctlr);
+        sctlr |= SCTLR_EL0_ACCESS;
+        core::arch::asm!("msr sctlr_el1, {0}", in(reg) sctlr);
     }
     unsafe { barrier::isb(barrier::SY) };
 }

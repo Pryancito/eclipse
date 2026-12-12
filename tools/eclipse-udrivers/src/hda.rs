@@ -1169,19 +1169,10 @@ impl Controller {
             self.kicked_ns = now_ns();
             if claim::hdmi_kick().is_ok() {
                 std::thread::sleep(KICK_SETTLE);
-                let paths = survey(&mut self.codec, self.codecs);
-                if let Some(best) = choose(&paths) {
-                    let present = paths.iter().any(|(p, s)| *p == best && *s);
-                    if best != path && present {
-                        println!("udrv-hda: the display is on {} now", best.describe());
-                        self.codec.cad = best.cad;
-                        let _ = self.codec.cmd(path.conv, VERB_SET_STREAM_ID, 0);
-                        if self.codec.route(best.afg, &best).is_some() {
-                            self.afg = best.afg;
-                            self.path = best;
-                        } else {
-                            self.codec.cad = path.cad;
-                        }
+                if let Some((now, present)) = relook(&mut self.codec, self.codecs, path) {
+                    if now != path {
+                        self.afg = now.afg;
+                        self.path = now;
                     }
                     self.live = present;
                 }
@@ -1208,6 +1199,8 @@ impl Controller {
 
     fn reset_stream(&self) {
         let r = self.regs();
+        // RUN clear, and seen clear, before SRST (HDA 1.0a §3.3.35).
+        stop_stream(r, self.sd);
         for on in [true, false] {
             r.w32(self.sd + SD_CTL, if on { SD_CTL_SRST } else { 0 });
             let start = now_ns();
@@ -1243,8 +1236,9 @@ impl Controller {
 
     /// Stop the stream, where it is.
     pub fn stop(&mut self) {
-        let r = self.regs();
-        r.w32(self.sd + SD_CTL, r.r32(self.sd + SD_CTL) & !SD_CTL_RUN);
+        if !stop_stream(self.regs(), self.sd) {
+            println!("udrv-hda: the stream did not show RUN clear in {STOP_NS} ns");
+        }
         self.running = false;
     }
 
@@ -1254,6 +1248,44 @@ impl Controller {
         r.w32(self.sd + SD_CTL, TAG << 20 | SD_CTL_RUN);
         self.running = true;
     }
+}
+
+/// How long a stream gets to show RUN clear once it is cleared.
+pub const STOP_NS: u64 = 10_000_000;
+
+/// Clear the RUN bit of the stream descriptor at `sd` and wait, up to
+/// [`STOP_NS`], for the engine to show it stopped: whether it did. An
+/// HDMI controller fetches on for a few frames after the bit clears, and
+/// a stream reset, or a ring wiped and started again, before that races
+/// the engine (the kernel's driver waits as well, Linux's
+/// `snd_hdac_stream_stop` too).
+pub fn stop_stream<R: Regs>(r: &R, sd: usize) -> bool {
+    r.w32(sd + SD_CTL, r.r32(sd + SD_CTL) & !SD_CTL_RUN);
+    wait_for(|| r.r32(sd + SD_CTL) & SD_CTL_RUN == 0, STOP_NS)
+}
+
+/// After the GPU's driver was asked for the display's audio: every codec
+/// looked at again, and the path to play on now, with whether a display
+/// hears it: `path`, unless a display is on another one, which is routed
+/// (the old converter taken off the stream first). `None` when no codec
+/// has a path. The codec is left addressing the path returned: a survey
+/// leaves it on the last codec it asked, and the infoframe and the
+/// stream's format went there, to a codec that is not played on.
+pub fn relook<V: Verbs>(codec: &mut Codec<V>, codecs: u16, path: Path) -> Option<(Path, bool)> {
+    let paths = survey(codec, codecs);
+    codec.cad = path.cad;
+    let best = choose(&paths)?;
+    let present = paths.iter().any(|(p, s)| *p == best && *s);
+    if best != path && present {
+        println!("udrv-hda: the display is on {} now", best.describe());
+        let _ = codec.cmd(path.conv, VERB_SET_STREAM_ID, 0);
+        codec.cad = best.cad;
+        if codec.route(best.afg, &best).is_some() {
+            return Some((best, present));
+        }
+        codec.cad = path.cad;
+    }
+    Some((path, present))
 }
 
 /// Every codec of `codecs` (the STATESTS bits) asked for its output paths,

@@ -30,13 +30,14 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use eclipsefs::{Compression, EclipseFS, Error as EfsError, FileKind};
 use lock::Mutex;
 use rcore_fs::vfs::{
-    FileSystem, FileType, FsError, FsInfo, INode, Metadata, PollStatus, Result, Timespec,
+    FileSystem, FileType, FsError, FsInfo, INode, ListedEntries, ListedEntry, Metadata, PollStatus,
+    Result, Timespec,
 };
 // `spin`'s, as `super::yielding` explains: the holder parks with it.
 use spin::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use zcore_drivers::scheme::BlockScheme;
 
-use super::block_mount::{backend_size, device_from_backend, MountBackend};
+use super::block_mount::{backend_size, device_under_own_cache, MountBackend};
 use super::btrfs_mount::DevAdapter;
 use super::eclipsefs_cache::BufferCache;
 use super::eclipsefs_pending::{Pending, KEEP_MAX, PENDING_LIMIT};
@@ -44,6 +45,9 @@ use kernel_hal::user_path::{bytes_to_path, path_to_bytes as on_disk};
 
 fn map_err(e: EfsError) -> FsError {
     match e {
+        // An immutable or append-only inode: EPERM, as Linux answers it
+        // (as `Unsupported` it reached the caller as ENOSYS).
+        eclipsefs::NOT_PERMITTED => FsError::NotPermitted,
         EfsError::Io => FsError::DeviceError,
         EfsError::BadSuperblock => FsError::WrongFs,
         EfsError::Corrupt(msg) => {
@@ -201,12 +205,33 @@ impl FsLock {
     /// of a disk served from userspace, whose wait runs the other tasks of
     /// this CPU (`loader/src/linux/block_serve.rs`): a task that spun on
     /// the lock then would keep the CPU from the driver for ever.
-    #[cfg(not(test))]
     pub(crate) fn try_lock(&self) -> Option<RwLockWriteGuard<'_, EclipseFS>> {
         let mut g = self.fs.try_write()?;
         self.gen.fetch_add(1, Ordering::SeqCst);
         self.pending.flush(&mut g);
         Some(g)
+    }
+
+    /// The filesystem for the committer's tick: [`try_lock`](Self::try_lock),
+    /// and after [`COMMIT_MISSES`] ticks in a row that found it busy,
+    /// [`lock`](Self::lock). `try_lock` takes no turn among the writers, so
+    /// readers that always hold the lock shared between them (a build
+    /// reading sources on several CPUs) made every tick miss, and the kept
+    /// writes and the open transaction stayed in memory for as long as they
+    /// read, whatever `commit=` said. `lock` gives the CPU away while it
+    /// waits (`super::yielding`), which a kernel task may do, and holds new
+    /// readers back until it is in.
+    fn commit_lock(&self, missed: &mut u32) -> Option<RwLockWriteGuard<'_, EclipseFS>> {
+        if let Some(g) = self.try_lock() {
+            *missed = 0;
+            return Some(g);
+        }
+        *missed += 1;
+        if *missed < COMMIT_MISSES {
+            return None;
+        }
+        *missed = 0;
+        Some(self.lock())
     }
 
     /// [`EclipseFS::stat_shared`] of `ino` through `fs`, this lock held
@@ -265,8 +290,39 @@ impl Drop for FsLock {
     }
 }
 
-/// A directory's entries as `(name, ino)`, in on-disk order.
-type Listing = Arc<Vec<(String, u64)>>;
+/// A directory's entries as `(name, ino, kind)`, in on-disk order. The
+/// kind is the directory item's, which is what `getdents` needs for
+/// `d_type`: asking each entry's inode for it was a `stat` per name.
+type Listing = Arc<Vec<(String, u64, FileKind)>>;
+
+/// A directory's entries for `getdents`: `.`, `..`, then its kept listing.
+struct KeptEntries {
+    this: u64,
+    parent: u64,
+    listing: Listing,
+}
+
+impl ListedEntries for KeptEntries {
+    fn len(&self) -> usize {
+        self.listing.len() + 2
+    }
+
+    fn get(&self, i: usize) -> Option<ListedEntry> {
+        let (name, inode, type_) = match i {
+            0 => (String::from("."), self.this, FileType::Dir),
+            1 => (String::from(".."), self.parent, FileType::Dir),
+            _ => {
+                let (name, ino, kind) = self.listing.get(i - 2)?;
+                (name.clone(), *ino, vfs_type(*kind))
+            }
+        };
+        Some(ListedEntry {
+            inode: inode as usize,
+            type_,
+            name,
+        })
+    }
+}
 
 pub struct EclipseMountFs {
     pub(crate) inner: FsLock,
@@ -291,6 +347,12 @@ pub struct EclipseMountFs {
     /// The buffer caches of the mount's devices, for
     /// [`write_back`](Self::write_back).
     caches: Vec<Arc<BufferCache>>,
+    /// `st_dev` of every file of this mount: an anonymous device of its
+    /// own ([`rcore_fs::vfs::anon_dev`]). Every EclipseFS said 0, so two
+    /// mounts of it had files with one `(st_dev, st_ino)`: one file to the
+    /// record locks, `flock`, the `O_APPEND` turn, the exec image cache and
+    /// `rename`'s loop check.
+    dev: usize,
 }
 
 /// The count of `EclipseMountINode`s alive per inode, split over a few
@@ -366,6 +428,10 @@ pub(crate) struct EfsOptions {
 /// lock held.
 const WRITE_BACK_ABOVE: usize = super::eclipsefs_cache::DIRTY_LIMIT / 4;
 
+/// Committer ticks (a second each) in a row that may find the filesystem's
+/// lock busy before the committer waits for it (see `FsLock::commit_lock`).
+const COMMIT_MISSES: u32 = 5;
+
 /// Seconds between commits when `commit=` does not say (ext4's default).
 pub(crate) const DEFAULT_COMMIT_SECS: u64 = 5;
 
@@ -423,7 +489,7 @@ impl EfsOptions {
 /// read ([`BufferCache`]).
 pub(super) fn adapter(backend: &MountBackend) -> Result<Arc<BufferCache>> {
     let size = backend_size(backend)?;
-    let device = device_from_backend(backend)?;
+    let device = device_under_own_cache(backend)?;
     let disk: Arc<dyn eclipsefs::BlockDevice> =
         Arc::new(DevAdapter::for_backend(device, size, backend));
     Ok(Arc::new(BufferCache::new(disk)))
@@ -551,6 +617,7 @@ impl EclipseMountFs {
             dir_cache: Mutex::new(BTreeMap::new()),
             live,
             caches,
+            dev: rcore_fs::vfs::anon_dev(),
         });
         #[cfg(not(test))]
         if !read_only {
@@ -565,6 +632,7 @@ impl EclipseMountFs {
     #[cfg(not(test))]
     fn start_committer(fs: Weak<Self>) {
         kernel_hal::thread::spawn(async move {
+            let mut missed = 0;
             loop {
                 let tick = kernel_hal::timer::timer_now() + core::time::Duration::from_secs(1);
                 kernel_hal::thread::sleep_until(tick).await;
@@ -572,8 +640,8 @@ impl EclipseMountFs {
                 // What waits goes out first, without the lock: the commit
                 // then holds it for its tree nodes only.
                 fs.write_back(0);
-                // Busy: the next tick commits (see `FsLock::try_lock`).
-                let Some(mut inner) = fs.inner.try_lock() else {
+                // Busy: the next tick commits (see `FsLock::commit_lock`).
+                let Some(mut inner) = fs.inner.commit_lock(&mut missed) else {
                     continue;
                 };
                 if let Err(e) = inner.purge_orphans() {
@@ -610,25 +678,38 @@ impl EclipseMountFs {
         if let Some(entries) = self.dir_cache.lock().get(&dir) {
             return Ok(entries.clone());
         }
+        // Kept with the lock that read it still held: every change to a
+        // directory is made under the exclusive lock and drops its listing
+        // after, so a listing kept here is either dropped by that change or
+        // read after it. Kept once the lock was let go, one read before a
+        // create could land after the create had dropped the old one, and
+        // hide the new name until the next change (`ls` missing files).
         // Shared first, as reads are: a listing changes nothing.
-        let shared = match self.inner.shared() {
-            Some(fs) => fs.readdir_shared(dir).map_err(map_err)?,
-            None => None,
-        };
-        let entries = match shared {
-            Some(entries) => entries,
-            None => self.inner.lock().readdir(dir).map_err(map_err)?,
-        };
+        if let Some(fs) = self.inner.shared() {
+            if let Some(entries) = fs.readdir_shared(dir).map_err(map_err)? {
+                return Ok(self.keep_listing(dir, entries));
+            }
+        }
+        let mut fs = self.inner.lock();
+        let entries = fs.readdir(dir).map_err(map_err)?;
+        let entries = self.keep_listing(dir, entries);
+        drop(fs);
+        Ok(entries)
+    }
+
+    /// `entries` of `dir` as a [`Listing`], kept for the next `listing`;
+    /// called with the lock they were read under still held.
+    fn keep_listing(&self, dir: u64, entries: Vec<eclipsefs::DirEntry>) -> Listing {
         // The names as the VFS carries them: one that is not UTF-8 with
         // `user_path`'s escapes, which `on_disk` turns back into its bytes.
         let entries: Listing = Arc::new(
             entries
                 .into_iter()
-                .map(|e| (bytes_to_path(&e.name_bytes).into_owned(), e.ino))
+                .map(|e| (bytes_to_path(&e.name_bytes).into_owned(), e.ino, e.kind))
                 .collect(),
         );
         self.dir_cache.lock().insert(dir, entries.clone());
-        Ok(entries)
+        entries
     }
 
     /// The attributes of `ino`, holding the filesystem shared when that
@@ -855,9 +936,9 @@ fn ts((sec, nsec): (u64, u32)) -> Timespec {
     }
 }
 
-fn stat_to_metadata(st: &eclipsefs::InodeStat) -> Metadata {
+fn stat_to_metadata(st: &eclipsefs::InodeStat, dev: usize) -> Metadata {
     Metadata {
-        dev: 0,
+        dev,
         inode: st.ino as usize,
         size: st.size as usize,
         // `st_blksize`, the filesystem's block (the "preferred block size
@@ -895,7 +976,12 @@ impl INode for EclipseMountINode {
         // exclusive path has (see `EclipseFS::read_shared`).
         if let Some(fs) = self.fs.inner.shared() {
             if let Some(st) = self.fs.inner.stat_shared(&fs, self.ino)? {
-                if st.kind == FileKind::Regular {
+                // A symlink's target is file data as well, read the same
+                // way: `readlink` of every link on a path walk took the
+                // lock exclusively, and moved `gen` for every reader.
+                let link = st.kind == FileKind::Symlink
+                    && st.size <= eclipsefs::format::MAX_SYMLINK_LEN as u64;
+                if st.kind == FileKind::Regular || link {
                     if let Some(n) = fs
                         .read_shared(self.ino, offset as u64, buf)
                         .map_err(map_err)?
@@ -959,7 +1045,7 @@ impl INode for EclipseMountINode {
     }
 
     fn metadata(&self) -> Result<Metadata> {
-        Ok(stat_to_metadata(&self.fs.stat(self.ino)?))
+        Ok(stat_to_metadata(&self.fs.stat(self.ino)?, self.fs.dev))
     }
 
     fn set_metadata(&self, metadata: &Metadata) -> Result<()> {
@@ -994,7 +1080,7 @@ impl INode for EclipseMountINode {
             1 => self.fs.lookup(self.ino, "..").map(|_| String::from("..")),
             i => {
                 let entries = self.fs.listing(self.ino)?;
-                let (name, _) = entries.get(i - 2).ok_or(FsError::EntryNotFound)?;
+                let (name, _, _) = entries.get(i - 2).ok_or(FsError::EntryNotFound)?;
                 Ok(name.clone())
             }
         }
@@ -1006,10 +1092,29 @@ impl INode for EclipseMountINode {
             1 => Ok((self.find("..")?.metadata()?, String::from(".."))),
             i => {
                 let entries = self.fs.listing(self.ino)?;
-                let (name, ino) = entries.get(i - 2).ok_or(FsError::EntryNotFound)?;
-                Ok((stat_to_metadata(&self.fs.stat(*ino)?), name.clone()))
+                let (name, ino, _) = entries.get(i - 2).ok_or(FsError::EntryNotFound)?;
+                Ok((
+                    stat_to_metadata(&self.fs.stat(*ino)?, self.fs.dev),
+                    name.clone(),
+                ))
             }
         }
+    }
+
+    /// The listing with no `stat` of any entry: `d_ino` and `d_type` are
+    /// in the directory's own items.
+    fn entries(&self) -> Option<Result<Arc<dyn ListedEntries>>> {
+        Some((|| {
+            // The listing the directory cache keeps, shared: a read from 0
+            // copies no name; each entry served clones its own.
+            let listing = self.fs.listing(self.ino)?;
+            let parent = self.fs.lookup(self.ino, "..")?;
+            Ok(Arc::new(KeptEntries {
+                this: self.ino,
+                parent,
+                listing,
+            }) as Arc<dyn ListedEntries>)
+        })())
     }
 
     fn create2(
@@ -1300,6 +1405,21 @@ mod tests {
     /// one static for the whole test binary.
     static READ_WAIT_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// Two mounts are two devices: a file of each with one inode number is
+    /// not one file to whatever is keyed by `(st_dev, st_ino)`.
+    #[test]
+    fn each_mount_is_a_device_of_its_own() {
+        let a = EclipseMountFs::open(&MountBackend::Block(formatted(8 << 20)), false).unwrap();
+        let b = EclipseMountFs::open(&MountBackend::Block(formatted(8 << 20)), false).unwrap();
+        let (a, b) = (
+            a.root_inode().metadata().unwrap(),
+            b.root_inode().metadata().unwrap(),
+        );
+        assert_eq!(a.inode, b.inode);
+        assert_ne!(a.dev, b.dev);
+        assert_ne!(a.dev, 0);
+    }
+
     #[test]
     fn older_v3_images_are_recognised_and_mount() {
         let disk = formatted_with(8 * 1024 * 1024, eclipsefs::mkfs::format_v3);
@@ -1527,7 +1647,8 @@ mod tests {
             );
             drop(reader);
         }
-        // Directories and symlinks still read through the exclusive path.
+        // Directories still read through the exclusive path (symlinks
+        // read shared, see `symlink_reads_leave_the_lock_shared`).
         let l = root.create("l", FileType::SymLink, 0o777).unwrap();
         l.write_at(0, b"target").unwrap();
         let mut t = [0u8; 16];
@@ -1572,6 +1693,7 @@ mod tests {
             (EfsError::BadSuperblock, FsError::WrongFs),
             (EfsError::Corrupt("tree"), FsError::DeviceError),
             (EfsError::Unsupported("feature"), FsError::NotSupported),
+            (eclipsefs::NOT_PERMITTED, FsError::NotPermitted),
             (EfsError::NotFound, FsError::EntryNotFound),
             (EfsError::Exists, FsError::EntryExist),
             (EfsError::NotDir, FsError::NotDir),
@@ -1785,7 +1907,8 @@ mod tests {
             ..EfsOptions::default()
         };
         assert!(
-            EclipseMountFs::open_with(&MountBackend::Block(disk.clone()), false, &bogus).is_err()
+            EclipseMountFs::open_with(&MountBackend::Block(disk.clone()), false, &bogus).err()
+                == Some(FsError::EntryNotFound)
         );
         // `subvol=` is a path from the top subvolume, so what is walked are
         // its own components: an empty one and a `.` name nothing to look
@@ -2179,7 +2302,7 @@ mod tests {
         let crashed = snapshot(&disk);
         let after = EclipseMountFs::open(&MountBackend::Block(crashed), false).unwrap();
         assert!(
-            after.root_inode().find("volatile").is_err(),
+            after.root_inode().find("volatile").err() == Some(FsError::EntryNotFound),
             "the copy the fsync test reads has the file without any sync, so \
              that test cannot tell a sync from none"
         );
@@ -2399,6 +2522,136 @@ mod tests {
             chunk.len()
         );
         assert!(back == chunk);
+    }
+
+    /// A kept write's mtime is the time of the write, before the flush and
+    /// after it: the flush used to stamp its own time, and two files written
+    /// in one order then looked modified in the other.
+    #[test]
+    fn kept_write_mtime_stays_at_flush() {
+        let disk = formatted(16 * 1024 * 1024);
+        let fs = EclipseMountFs::open(&MountBackend::Block(disk), false).unwrap();
+        let root = fs.root_inode();
+        let a = root.create("a", FileType::File, 0o644).unwrap();
+        let b = root.create("b", FileType::File, 0o644).unwrap();
+        drop(fs.inner.lock());
+        // b written first, then a.
+        b.write_at(0, b"bbbb").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        a.write_at(0, b"aaaa").unwrap();
+        assert!(fs.inner.pending.bytes() > 0, "kept");
+        let ma = a.metadata().unwrap().mtime;
+        let mb = b.metadata().unwrap().mtime;
+        assert!(
+            (mb.sec, mb.nsec) < (ma.sec, ma.nsec),
+            "b before a while kept"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        drop(fs.inner.lock());
+        let ma2 = a.metadata().unwrap().mtime;
+        let mb2 = b.metadata().unwrap().mtime;
+        std::println!("a {:?} -> {:?}, b {:?} -> {:?}", ma, ma2, mb, mb2);
+        assert_eq!(
+            (ma.sec, ma.nsec),
+            (ma2.sec, ma2.nsec),
+            "a's mtime moved at the flush"
+        );
+        assert_eq!(
+            (mb.sec, mb.nsec),
+            (mb2.sec, mb2.nsec),
+            "b's mtime moved at the flush"
+        );
+    }
+
+    /// A listing read before a create, kept after the create has dropped
+    /// the directory's listing, would hide the new name.
+    #[test]
+    fn listing_kept_during_a_create_shows_the_new_name() {
+        let disk = formatted(32 * 1024 * 1024);
+        let fs = EclipseMountFs::open(&MountBackend::Block(disk), false).unwrap();
+        let root = fs.root_inode();
+        let dir = fs.root;
+        let stop = Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let readers: Vec<_> = (0..2)
+            .map(|_| {
+                let (fs, stop) = (fs.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        fs.invalidate_dir(dir);
+                        let _ = fs.listing(dir);
+                    }
+                })
+            })
+            .collect();
+        let mut missed = 0;
+        for k in 0..3000 {
+            let name = alloc::format!("f{}", k);
+            root.create(&name, FileType::File, 0o644).unwrap();
+            let l = fs.listing(dir).unwrap();
+            if !l.iter().any(|(n, _, _)| *n == name) {
+                missed += 1;
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        for r in readers {
+            r.join().unwrap();
+        }
+        assert_eq!(missed, 0, "creates whose name the cached listing missed");
+    }
+
+    /// Reading a symlink's target holds the lock shared: no exclusive
+    /// holder, so the attributes read shared stay good for everyone.
+    #[test]
+    fn symlink_reads_leave_the_lock_shared() {
+        let disk = formatted(16 * 1024 * 1024);
+        let fs = EclipseMountFs::open(&MountBackend::Block(disk), false).unwrap();
+        let root = fs.root_inode();
+        let l = root.create("l", FileType::SymLink, 0o777).unwrap();
+        l.write_at(0, b"some/target").unwrap();
+        drop(fs.inner.lock());
+        let gen = fs.inner.gen.load(Ordering::SeqCst);
+        let mut t = [0u8; 32];
+        let n = l.read_at(0, &mut t).unwrap();
+        assert_eq!(&t[..n], b"some/target");
+        let n = l.read_at(5, &mut t).unwrap();
+        assert_eq!(&t[..n], b"target");
+        assert_eq!(l.read_at(11, &mut t).unwrap(), 0);
+        assert_eq!(l.read_at(64, &mut t).unwrap(), 0);
+        let n = l.read_at(0, &mut t[..4]).unwrap();
+        assert_eq!(&t[..n], b"some");
+        assert_eq!(
+            fs.inner.gen.load(Ordering::SeqCst),
+            gen,
+            "took it exclusively"
+        );
+    }
+
+    /// The committer gets the lock even while readers always hold it
+    /// shared: after `COMMIT_MISSES` busy ticks it waits for it.
+    #[test]
+    fn committer_waits_for_the_lock_after_missed_ticks() {
+        let disk = formatted(16 * 1024 * 1024);
+        let fs = EclipseMountFs::open(&MountBackend::Block(disk), false).unwrap();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let reader = {
+            let fs = fs.clone();
+            std::thread::spawn(move || {
+                let g = fs.inner.shared().unwrap();
+                held_tx.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                drop(g);
+            })
+        };
+        held_rx.recv().unwrap();
+        let mut missed = 0;
+        for _ in 1..COMMIT_MISSES {
+            assert!(fs.inner.commit_lock(&mut missed).is_none(), "busy tick");
+        }
+        // This one waits for the reader instead of missing again.
+        assert!(fs.inner.commit_lock(&mut missed).is_some());
+        assert_eq!(missed, 0);
+        reader.join().unwrap();
+        assert!(fs.inner.commit_lock(&mut missed).is_some());
     }
 }
 

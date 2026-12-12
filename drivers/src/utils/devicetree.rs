@@ -803,9 +803,21 @@ fn isa_has_letter(isa: &str, letter: char) -> bool {
 /// with the name (`zicbomx` is not a thing, but the parser should not guess)
 /// does not count.
 pub fn isa_has_zicbom(isa: &str) -> bool {
+    isa_has_multi(isa, "zicbom")
+}
+
+/// Whether a `riscv,isa` string names Sstc (the S-mode `stimecmp` and, with
+/// H, the guest's `vstimecmp`), by the same rules as [`isa_has_zicbom`].
+pub fn isa_has_sstc(isa: &str) -> bool {
+    isa_has_multi(isa, "sstc")
+}
+
+/// Whether the multi-letter extension `name` (lower case) is one of the
+/// `_`-separated segments after the base, with an optional version.
+fn isa_has_multi(isa: &str, name: &str) -> bool {
     isa.trim().split('_').skip(1).any(|segment| {
         let lower = segment.to_ascii_lowercase();
-        match lower.strip_prefix("zicbom") {
+        match lower.strip_prefix(name) {
             Some(rest) => rest.chars().all(|c| c.is_ascii_digit() || c == 'p'),
             None => false,
         }
@@ -894,6 +906,15 @@ mod tests {
         assert!(!isa_has_vector("rv64imafdc_xtheadvector"));
         assert!(!isa_has_vector(""));
         assert!(!isa_has_vector("rv6"));
+    }
+
+    #[test]
+    fn isa_has_sstc_reads_the_whole_segment() {
+        assert!(isa_has_sstc("rv64imafdch_zicsr_sstc"));
+        assert!(isa_has_sstc("rv64imafdch_SSTC1p0_svadu"));
+        assert!(!isa_has_sstc("rv64imafdch_zicsr"));
+        assert!(!isa_has_sstc("rv64imafdch_sstcx"));
+        assert!(!isa_has_sstc("sstc"));
     }
 
     #[test]

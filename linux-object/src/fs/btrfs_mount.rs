@@ -270,6 +270,9 @@ pub struct BtrfsMountFs {
     /// contiguous append flushes it first, so reads always observe written
     /// data. See `flush_inode` / `flush_any`.
     write_buf: Mutex<Option<PendingWrite>>,
+    /// `st_dev` of every file of this mount: an anonymous device of its
+    /// own, as EclipseFS's (see there).
+    dev: usize,
 }
 
 /// Pending tail of buffered, not-yet-committed writes for a single inode.
@@ -372,6 +375,7 @@ impl BtrfsMountFs {
             this: Mutex::new(Weak::new()),
             dir_cache: Mutex::new(BTreeMap::new()),
             write_buf: Mutex::new(None),
+            dev: rcore_fs::vfs::anon_dev(),
         });
         *arc.this.lock() = Arc::downgrade(&arc);
         Ok(arc)
@@ -684,7 +688,9 @@ impl INode for BtrfsMountINode {
                 st.nbytes = st.nbytes.max(end);
             }
         }
-        Ok(stat_to_metadata(&st, fs.sectorsize()))
+        let mut metadata = stat_to_metadata(&st, fs.sectorsize());
+        metadata.dev = self.fs.dev;
+        Ok(metadata)
     }
 
     fn set_metadata(&self, metadata: &Metadata) -> Result<()> {
@@ -743,7 +749,9 @@ impl INode for BtrfsMountINode {
                 let metadata = {
                     let mut fs = self.fs.inner.lock();
                     let st = fs.stat(entry.ino).map_err(map_err)?;
-                    stat_to_metadata(&st, fs.sectorsize())
+                    let mut metadata = stat_to_metadata(&st, fs.sectorsize());
+                    metadata.dev = self.fs.dev;
+                    metadata
                 };
                 Ok((metadata, entry.name.clone()))
             }

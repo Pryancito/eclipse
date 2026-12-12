@@ -417,6 +417,24 @@ impl Syscall<'_> {
         Ok(0)
     }
 
+    /// `riscv_flush_icache(start, end, flags)`: make the code this process
+    /// wrote visible to instruction fetch. glibc calls it from
+    /// `__riscv_flush_icache` (a JIT, QEMU's TCG, the dynamic loader); it
+    /// was `ENOSYS` here, so a static QEMU logged it at every start-up. The
+    /// range is not looked at, as on Linux (a FENCE.I has no range), and
+    /// `SYS_RISCV_FLUSH_ICACHE_LOCAL` (1) still flushes every hart: the
+    /// thread may run on any of them next, and Linux's deferred per-mm
+    /// bookkeeping for that case is not worth having for so rare a call.
+    #[cfg(target_arch = "riscv64")]
+    pub fn sys_riscv_flush_icache(&self, flags: usize) -> SysResult {
+        const LOCAL: usize = 1;
+        if flags & !LOCAL != 0 {
+            return Err(LxError::EINVAL);
+        }
+        kernel_hal::sbi::remote_fence_i_all();
+        Ok(0)
+    }
+
     /// `membarrier` issues memory barriers across the threads of the system
     /// (see [membarrier(2)](https://man7.org/linux/man-pages/man2/membarrier.2.html)).
     ///
@@ -551,7 +569,7 @@ impl Syscall<'_> {
         // processes share, so it cannot be served from the per-process table.
         // See `linux_object::sync::shared_futex` for why this is what every GL
         // application under Xwayland hangs on when it is missing.
-        let (futex, shared) = match (op & FUTEX_PRIVATE_FLAG == 0)
+        let (mut futex, shared) = match (op & FUTEX_PRIVATE_FLAG == 0)
             .then(|| self.shared_futex(uaddr))
             .flatten()
         {
@@ -624,7 +642,28 @@ impl Syscall<'_> {
                     futex_deadline(timer_now(), timeout, Some(now))
                 };
                 let mut handed_off = false;
+                let mut retry = false;
                 loop {
+                    // Every pass after the first comes back from a sleep or
+                    // a lost CAS, and the word was only checked before the
+                    // first. A sibling `munmap`/`mprotect(PROT_NONE)` in
+                    // between made the load and CAS below a kernel page fault
+                    // this kernel cannot fix up -- with the queue lock held in
+                    // `compare_exchange_by_waiters` and the next sleep's
+                    // check-and-enqueue, which halts the machine. Asked again
+                    // here it is EFAULT. A shared word is reached through the
+                    // frame, not the user address, so it is looked up again
+                    // as well: the object may have shrunk and freed that
+                    // frame while we slept (`shared_futex::intern` retargets
+                    // the futex to the one backing the offset now). Only the
+                    // contended path pays.
+                    if retry {
+                        word.check_for(MMUFlags::READ | MMUFlags::WRITE)?;
+                        if shared {
+                            futex = self.shared_futex(uaddr).ok_or(LxError::EFAULT)?;
+                        }
+                    }
+                    retry = true;
                     let cur = futex.load();
                     let owner = cur & FUTEX_TID_MASK;
                     if owner == 0 {
@@ -871,6 +910,11 @@ impl Syscall<'_> {
                         )
                         .await;
                     if watch && matches!(r, Err(ZxError::TIMED_OUT)) {
+                        // Seconds after the word was checked: it may be gone
+                        // by now, and the peek dereferences it.
+                        if word.check_for(MMUFlags::READ).is_err() {
+                            continue;
+                        }
                         let (now_val, queued, live) = futex.debug_peek();
                         if now_val != val as i32 {
                             warn!(
@@ -1162,6 +1206,13 @@ impl Syscall<'_> {
         {
             warn!("reboot: invalid magic!");
             return Err(LxError::EINVAL);
+        }
+        // Whatever stops the machine first writes what is only in memory:
+        // the stores through `MAP_SHARED` mappings above all, which no
+        // filesystem knows of. `sync()` before `reboot(2)` is userspace's
+        // job on Linux, but a store this skipped is lost for good.
+        if matches!(cmd, 0x4321fedc | 0xcdef0123 | 0x01234567 | 0xa1b2c3d4) {
+            let _ = self.sync_all_filesystems();
         }
         match cmd {
             0x4321fedc => {

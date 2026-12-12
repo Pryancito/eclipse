@@ -175,7 +175,14 @@ pub fn start_secondary_cores() {
     }
     let max_aps = crate::config::MAX_CORE_NUM - 1;
 
-    let tramp_phys = virt_to_phys(secondary_trampoline as *const () as usize);
+    let tramp_virt = secondary_trampoline as *const () as usize;
+    let tramp_phys = virt_to_phys(tramp_virt);
+    // The secondary fetches the trampoline -- and loads its literal pool
+    // (`ldr x9, =...`) -- with the MMU and caches off, i.e. from memory, past
+    // whatever the BSP's caches hold of those lines. Clean the two pages the
+    // identity map covers (the trampoline and the pool `.ltorg` puts right
+    // after it) to the point of coherency, like the context below.
+    clean_dcache_to_poc(tramp_virt & !(PAGE_SIZE - 1), PAGE_SIZE * 2);
     let regs = TransRegs {
         ttbr0: build_identity_ttbr0(tramp_phys),
         ttbr1: TTBR1_EL1.get(),
@@ -323,10 +330,23 @@ unsafe fn psci_cpu_on(target: u64, entry: u64, context: u64) -> i64 {
         in("x1") target,
         in("x2") entry,
         in("x3") context,
+        // SMCCC lets the callee corrupt x0-x17 (only x0-x3 carry results),
+        // and firmware built against SMCCC 1.0 does: declaring just x4-x7
+        // let the compiler keep live values in x8-x17 across the call.
         out("x4") _,
         out("x5") _,
         out("x6") _,
         out("x7") _,
+        out("x8") _,
+        out("x9") _,
+        out("x10") _,
+        out("x11") _,
+        out("x12") _,
+        out("x13") _,
+        out("x14") _,
+        out("x15") _,
+        out("x16") _,
+        out("x17") _,
         options(nostack),
     );
     ret
@@ -403,5 +423,9 @@ unsafe extern "C" fn secondary_trampoline() -> ! {
         "isb",
         "mov sp, x9",
         "br x10",
+        // The literal pool here, inside the two pages the identity map and
+        // the cache clean before CPU_ON cover, not wherever the assembler
+        // would otherwise flush it.
+        ".ltorg",
     )
 }

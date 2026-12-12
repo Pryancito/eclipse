@@ -1714,13 +1714,22 @@ mod tests {
 
         // Wrong owner is rejected.
         let (mut other, _, _) = Inode::decode(&rec).unwrap().unwrap();
-        assert!(load_chain(&dev, 8, alloc.total_blocks(), next, count, &mut other).is_err());
+        assert_eq!(
+            load_chain(&dev, 8, alloc.total_blocks(), next, count, &mut other).err(),
+            Some(Error::Corrupt("extent block header"))
+        );
         // Out-of-range pointer is rejected.
         let (mut other, _, _) = Inode::decode(&rec).unwrap().unwrap();
-        assert!(load_chain(&dev, 7, next, next, count, &mut other).is_err());
+        assert_eq!(
+            load_chain(&dev, 7, next, next, count, &mut other).err(),
+            Some(Error::Corrupt("extent chain"))
+        );
         // Count mismatch is rejected.
         let (mut other, _, _) = Inode::decode(&rec).unwrap().unwrap();
-        assert!(load_chain(&dev, 7, alloc.total_blocks(), next, count - 1, &mut other).is_err());
+        assert_eq!(
+            load_chain(&dev, 7, alloc.total_blocks(), next, count - 1, &mut other).err(),
+            Some(Error::Corrupt("extent count"))
+        );
 
         // Shrinking the file shrinks the chain and frees the old blocks.
         truncate_inode(&dev, &mut alloc, &mut inode, 2 * BLOCK_SIZE * 10).unwrap();
@@ -1755,10 +1764,13 @@ mod tests {
     fn names() {
         assert!(check_name("a").is_ok());
         assert!(check_name(&"n".repeat(MAX_NAME_LEN)).is_ok());
-        assert!(check_name(&"n".repeat(MAX_NAME_LEN + 1)).is_err());
+        assert_eq!(
+            check_name(&"n".repeat(MAX_NAME_LEN + 1)).err(),
+            Some(Error::Invalid)
+        );
         assert!(check_name("ñandú").is_ok());
         for bad in ["", ".", "..", "a/b", "/", "a\0b"] {
-            assert!(check_name(bad).is_err(), "{:?}", bad);
+            assert_eq!(check_name(bad).err(), Some(Error::Invalid), "{:?}", bad);
         }
         assert!(check_name("...").is_ok());
         assert!(check_name(".hidden").is_ok());

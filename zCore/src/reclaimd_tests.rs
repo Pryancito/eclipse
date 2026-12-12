@@ -87,30 +87,37 @@ fn the_watermark_has_a_ceiling_a_large_machine_does_not_pass() {
 
 /// A cache that gives back whatever it is asked for, to prove a pass reaches
 /// one at all. Statics, because a `Shrinker` holds `fn` pointers.
-mod fake_cache {
-    use core::sync::atomic::{AtomicUsize, Ordering};
+macro_rules! fake_cache {
+    ($name:ident, $label:literal) => {
+        mod $name {
+            use core::sync::atomic::{AtomicUsize, Ordering};
 
-    pub static HELD: AtomicUsize = AtomicUsize::new(0);
-    pub static ASKED: AtomicUsize = AtomicUsize::new(0);
+            pub static HELD: AtomicUsize = AtomicUsize::new(0);
+            pub static ASKED: AtomicUsize = AtomicUsize::new(0);
 
-    fn count() -> usize {
-        HELD.load(Ordering::Relaxed)
-    }
+            fn count() -> usize {
+                HELD.load(Ordering::Relaxed)
+            }
 
-    fn scan(want: usize) -> usize {
-        ASKED.store(want, Ordering::Relaxed);
-        let held = HELD.load(Ordering::Relaxed);
-        let give = want.min(held);
-        HELD.store(held - give, Ordering::Relaxed);
-        give
-    }
+            fn scan(want: usize) -> usize {
+                ASKED.store(want, Ordering::Relaxed);
+                let held = HELD.load(Ordering::Relaxed);
+                let give = want.min(held);
+                HELD.store(held - give, Ordering::Relaxed);
+                give
+            }
 
-    pub static SHRINKER: kernel_hal::shrinker::Shrinker = kernel_hal::shrinker::Shrinker {
-        name: "reclaimd-test",
-        count,
-        scan,
+            pub static SHRINKER: kernel_hal::shrinker::Shrinker = kernel_hal::shrinker::Shrinker {
+                name: $label,
+                count,
+                scan,
+            };
+        }
     };
 }
+
+fake_cache!(fake_cache, "reclaimd-test");
+fake_cache!(fake_direct, "reclaimd-test-direct");
 
 /// A pass under the watermark turns the shortfall into a demand and serves it
 /// from the deferred caches. This is the whole of what the worker does, minus
@@ -146,6 +153,32 @@ fn a_pass_under_the_watermark_asks_the_deferred_caches_for_the_shortfall() {
         0,
         "a cache was walked with memory to spare"
     );
+
+    // A cache registered only for direct reclaim (EclipseFS's kept blocks) is
+    // asked too, and first: the pass used to walk the deferred caches alone,
+    // found nothing and killed with the direct one still full.
+    assert!(
+        kernel_hal::shrinker::register(&fake_direct::SHRINKER),
+        "the direct registry refused the fake"
+    );
+    fake_direct::HELD.store(wm, Ordering::Relaxed);
+    assert_eq!(
+        pass(total, total),
+        wm,
+        "the pass did not reach a direct cache"
+    );
+    assert_eq!(fake_direct::HELD.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        fake_cache::ASKED.load(Ordering::Relaxed),
+        0,
+        "the deferred cache was asked for what the direct one gave"
+    );
+
+    // What a failed allocation left as a demand is served even with memory
+    // to spare by the frame figures, before any kill is decided.
+    fake_cache::HELD.store(wm, Ordering::Relaxed);
+    kernel_hal::shrinker::request(MIB);
+    assert_eq!(pass(0, total), MIB, "the standing demand was not served");
     fake_cache::HELD.store(0, Ordering::Relaxed);
 }
 

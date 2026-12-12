@@ -122,6 +122,10 @@ hal_fn_impl! {
                 warn!("send_ipi: logical cpu {} has no IPI queue — dropped", cpuid);
                 return Err(HalError);
             }
+            // The queue commit must be visible before the firmware's CLINT/
+            // IMSIC write raises the IPI; an `ecall` is no fence. Linux issues
+            // a full fence before its SBI/MMIO IPI send too.
+            ipi_send_fence();
             sbi_rt::legacy::send_ipi(&mask as *const usize as usize);
             Ok(())
         }
@@ -151,6 +155,7 @@ hal_fn_impl! {
             let Some(mask) = crate::common::cpu_topology::sbi_hart_mask(hart) else {
                 return;
             };
+            ipi_send_fence();
             #[allow(deprecated)]
             sbi_rt::legacy::send_ipi(&mask as *const usize as usize);
         }
@@ -159,4 +164,13 @@ hal_fn_impl! {
             crate::common::ipi::ipi_reason()
         }
     }
+}
+
+/// Order this hart's prior memory writes before the device write (done by
+/// SBI firmware) that raises an IPI, so the target sees its queue entry and
+/// wake flags when it takes the interrupt.
+#[inline(always)]
+fn ipi_send_fence() {
+    // SAFETY: a fence has no preconditions.
+    unsafe { core::arch::asm!("fence rw, ow", options(nostack, preserves_flags)) };
 }

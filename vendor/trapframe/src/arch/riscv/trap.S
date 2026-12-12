@@ -10,12 +10,28 @@ trap_entry:
     # If coming from userspace, preserve the user stack pointer and load
     # the kernel stack pointer. If we came from the kernel, sscratch
     # will contain 0, and we should continue on the current stack.
+    #
+    # sscratch == 1 is a third case: a fault taken by one of the stores
+    # below while they build a kernel-path frame, i.e. the kernel stack has
+    # run out (see `trap_from_kernel`). Only `sp` is free to test it with.
     csrrw sp, sscratch, sp
-    bnez sp, trap_from_user
+    beqz sp, trap_from_kernel
+    addi sp, sp, -1
+    beqz sp, trap_kernel_stack_overflow
+    addi sp, sp, 1
+    j trap_from_user
 trap_from_kernel:
     csrr sp, sscratch
     addi sp, sp, -FRAME_WORDS * XLENB
-    # sscratch = previous-sp, sp = kernel-sp
+    # sscratch = 1 while the frame is being written. It used to hold the
+    # interrupted sp here, which is non-zero, so a store below that faulted
+    # -- the kernel stack overflowing into its guard page -- re-entered
+    # `trap_entry` as a trap from USER mode with `sp` = that kernel sp,
+    # wrote a frame over the live stack above it, and from there faulted
+    # and re-entered for ever: a hang instead of the stack-guard report.
+    # 1 is never a user context's address, so the nested entry can tell.
+    # Nothing between the swap above and this write can fault.
+    csrwi sscratch, 1
 trap_from_user:
     # save general registers except sp(x2)
     STORE_SP x1, 1
@@ -50,9 +66,15 @@ trap_from_user:
     STORE_SP x31, 31
 
     # save sp, sstatus, sepc
-    csrrw t0, sscratch, x0  # sscratch = 0 (kernel)
+    csrrw t0, sscratch, x0  # sscratch = 0 (kernel); t0 = user sp, or the 1
     csrr t1, sstatus
     csrr t2, sepc
+    # From the kernel (SPP set) the interrupted sp is the top of this frame.
+    # Told by SPP, not by t0, which from user mode is whatever user sp was.
+    andi t3, t1, 1 << 8     # t3 is saved already
+    beqz t3, 1f
+    addi t0, sp, FRAME_WORDS * XLENB
+1:
     STORE_SP t0, 2          # save sp
     STORE_SP t1, 32         # save sstatus
     STORE_SP t2, 33         # save sepc
@@ -65,6 +87,21 @@ trap_from_user:
     # `t1` still holds the sstatus just read, and the branch below reuses it
     # for the SPP test, so `fcsr` goes through `t0`, which is free now that
     # the saved sp is in the frame.
+    #
+    # Only for a trap from user mode. A trap from the kernel interrupts code
+    # that has no floating-point state of its own: the kernel is built
+    # soft-float (`zCore/riscv64.json`: no F/D, lp64), so neither the
+    # interrupted code nor `trap_handler` runs an `f` instruction; the only
+    # hand-written ones are this file's and the vCPU switch's, and both run
+    # with `SIE` clear (`enter_uspace` masks interrupts before `run_user`,
+    # the vCPU entry before its switch) and touch only kernel memory, so no
+    # kernel-mode trap lands inside them. What the `f` registers hold when the
+    # kernel is interrupted is the last user context's state, which its own
+    # trap already saved into its `UserContext`, and `run_user` reloads every
+    # context's own before it returns to user mode. Saving and restoring them
+    # here was 66 memory operations on every timer tick and IPI for nothing.
+    andi t0, t1, 1 << 8
+    bnez t0, .Lskip_fp_save
     STORE_FP f0, 34
     STORE_FP f1, 35
     STORE_FP f2, 36
@@ -102,6 +139,7 @@ trap_from_user:
     frcsr t0
     .option pop
     STORE_SP t0, 66
+.Lskip_fp_save:
 .endif
 
     andi t1, t1, 1 << 8     # sstatus.SPP = 1
@@ -141,6 +179,77 @@ end_trap_from_user:
 
     ret
 
+# A kernel-mode trap whose frame could not be written: the kernel stack ran
+# into its guard. sp = 0 and sscratch = the frame base that faulted; every
+# other register still holds the interrupted kernel's value (the faulting
+# store was the first one to touch memory). Move to a stack of our own, build
+# the frame there, and hand it to `trap_handler`, which sees the nested page
+# fault (stval in the guard band) and reports the overflow. Nothing returns
+# here: the interrupted frame was never saved.
+#
+# One emergency stack for the machine, taken with an atomic swap so a second
+# hart overflowing at the same moment parks instead of sharing it; the first
+# one's report is the one that matters. `sp` is the only scratch register.
+trap_kernel_stack_overflow:
+    la sp, trap_emergency_owner
+    amoswap.d sp, sp, (sp)  # stores the (non-zero) address, sp = old owner
+    bnez sp, 2f
+    la sp, trap_emergency_stack_top
+    addi sp, sp, -FRAME_WORDS * XLENB
+    STORE_SP x1, 1
+    STORE_SP x3, 3
+    STORE_SP x4, 4
+    STORE_SP x5, 5
+    STORE_SP x6, 6
+    STORE_SP x7, 7
+    STORE_SP x8, 8
+    STORE_SP x9, 9
+    STORE_SP x10, 10
+    STORE_SP x11, 11
+    STORE_SP x12, 12
+    STORE_SP x13, 13
+    STORE_SP x14, 14
+    STORE_SP x15, 15
+    STORE_SP x16, 16
+    STORE_SP x17, 17
+    STORE_SP x18, 18
+    STORE_SP x19, 19
+    STORE_SP x20, 20
+    STORE_SP x21, 21
+    STORE_SP x22, 22
+    STORE_SP x23, 23
+    STORE_SP x24, 24
+    STORE_SP x25, 25
+    STORE_SP x26, 26
+    STORE_SP x27, 27
+    STORE_SP x28, 28
+    STORE_SP x29, 29
+    STORE_SP x30, 30
+    STORE_SP x31, 31
+    csrrw t0, sscratch, x0  # the frame base that faulted; back to "kernel"
+    addi t0, t0, FRAME_WORDS * XLENB   # = the interrupted sp
+    csrr t1, sstatus
+    csrr t2, sepc
+    STORE_SP t0, 2
+    STORE_SP t1, 32
+    STORE_SP t2, 33
+    mv a0, sp
+    call trap_handler       # auipc+jalr: see `tail trap_handler` above
+2:
+    wfi
+    j 2b
+
+    .section .bss.trap_emergency, "aw", @nobits
+    .balign 16
+trap_emergency_stack:
+    .space 32768
+trap_emergency_stack_top:
+    .balign 8
+trap_emergency_owner:
+    .space 8
+
+    .section .text
+
 .global run_user
 run_user:
     # save callee-saved registers
@@ -172,6 +281,13 @@ trap_return:
     # is written: these instructions need THIS hart's `FS`, which the kernel
     # has set, not the one the frame is about to install. Restoring after the
     # write would fault for any context whose own `FS` is Off.
+    #
+    # Not for a frame going back to the kernel (`SPP` set in the sstatus it
+    # carries): the entry saved nothing there, see above. `run_user` reaches
+    # this with a user context, whose `SPP` is clear.
+    LOAD_SP t0, 32
+    andi t0, t0, 1 << 8
+    bnez t0, .Lskip_fp_restore
     LOAD_SP t0, 66
     .option push
     .option arch, +f
@@ -209,6 +325,7 @@ trap_return:
     LOAD_FP f29, 63
     LOAD_FP f30, 64
     LOAD_FP f31, 65
+.Lskip_fp_restore:
 .endif
     LOAD_SP t0, 32          # t0 = sstatus
     LOAD_SP t1, 33          # t1 = sepc

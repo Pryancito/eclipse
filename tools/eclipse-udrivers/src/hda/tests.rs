@@ -534,6 +534,56 @@ fn a_codec_that_stops_answering_is_given_up_on_after_a_few_verbs() {
     assert_eq!(rings.missed[0], 0);
 }
 
+/// A stream descriptor whose engine shows RUN for `lag` more reads after
+/// it is cleared, as an HDMI controller finishing its frames.
+struct Lagging {
+    ctl: std::cell::Cell<u32>,
+    lag: std::cell::Cell<u32>,
+}
+
+impl Regs for Lagging {
+    fn r8(&self, _: usize) -> u8 {
+        0
+    }
+    fn r16(&self, _: usize) -> u16 {
+        0
+    }
+    fn r32(&self, _: usize) -> u32 {
+        match self.lag.get() {
+            0 => self.ctl.get(),
+            n => {
+                self.lag.set(n - 1);
+                self.ctl.get() | SD_CTL_RUN
+            }
+        }
+    }
+    fn w8(&self, _: usize, _: u8) {}
+    fn w16(&self, _: usize, _: u16) {}
+    fn w32(&self, _: usize, v: u32) {
+        self.ctl.set(v);
+    }
+}
+
+#[test]
+fn a_stop_waits_for_the_engine_to_show_it_stopped() {
+    let r = Lagging {
+        ctl: std::cell::Cell::new(TAG << 20 | SD_CTL_RUN),
+        lag: std::cell::Cell::new(0),
+    };
+    let sd = SD_BASE + 4 * SD_LEN;
+    r.lag.set(5);
+    assert!(stop_stream(&r, sd));
+    assert_eq!(r.lag.get(), 0, "read until RUN showed clear");
+    assert_eq!(r.ctl.get() & SD_CTL_RUN, 0);
+    assert_eq!(r.ctl.get() >> 20 & 0xf, TAG, "the tag is kept");
+    // An engine that never stops is waited for no longer than STOP_NS.
+    r.ctl.set(SD_CTL_RUN);
+    r.lag.set(u32::MAX);
+    let start = now_ns();
+    assert!(!stop_stream(&r, sd));
+    assert!(now_ns() - start < 10 * STOP_NS);
+}
+
 #[test]
 fn an_audio_infoframe_sums_to_zero_and_says_two_channels() {
     let f = audio_infoframe(2);
@@ -628,4 +678,52 @@ fn a_lap_played_zeroes_the_whole_ring_once() {
     assert_eq!(r.played, 3 * RING_LEN as u64 + 8);
     assert!(ring.iter().all(|b| *b == 0));
     assert_eq!(r.ahead(8), 0);
+}
+
+/// An HDMI codec as a GPU's: [`qemu_output`] with its converter digital
+/// and its pin an HDMI one that senses, a display on it when `display`.
+fn hdmi_codec(display: bool) -> Fake {
+    let mut f = qemu_output();
+    f.params.insert(
+        (2, PAR_AUDIO_WIDGET_CAP),
+        WIDGET_AUDIO_OUT << 20 | WCAP_DIGITAL,
+    );
+    f.params
+        .insert((3, PAR_PIN_CAP), PINCAP_OUT | PINCAP_HDMI | PINCAP_PRESENCE);
+    f.answers
+        .insert((3, VERB_GET_CONFIG_DEFAULT), DEVICE_DIGITAL_OUT << 20);
+    f.answers
+        .insert((3, VERB_GET_PIN_SENSE), if display { 1 << 31 } else { 0 });
+    f
+}
+
+#[test]
+fn a_look_again_leaves_the_codec_on_the_path_played() {
+    let mut link = Link {
+        codecs: BTreeMap::new(),
+        sent: 0,
+    };
+    link.codecs.insert(0, hdmi_codec(false));
+    link.codecs.insert(1, hdmi_codec(false));
+    let mut c = Codec {
+        verbs: link,
+        cad: 0,
+    };
+    let paths = survey(&mut c, 0b11);
+    let first = paths[0].0;
+    assert_eq!((first.cad, first.hdmi, first.digital), (0, true, true));
+    // No display anywhere: the same path, and the codec addressed is its
+    // own, not the last one surveyed.
+    assert_eq!(relook(&mut c, 0b11, first), Some((first, false)));
+    assert_eq!(c.cad, 0);
+    // A display on the second codec now: played on, the first converter
+    // taken off the stream on its own codec.
+    c.verbs.codecs.insert(1, hdmi_codec(true));
+    let (now, present) = relook(&mut c, 0b11, first).unwrap();
+    assert!(present);
+    assert_eq!(now.cad, 1);
+    assert_eq!(c.cad, 1);
+    assert!(c.verbs.codecs[&0]
+        .sent
+        .contains(&(2, VERB_SET_STREAM_ID, 0)));
 }

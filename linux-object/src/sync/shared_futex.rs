@@ -33,10 +33,13 @@
 //!   unifying them would be wrong under copy-on-write. The test is
 //!   [`VmObject::is_shared_object`].
 //!
-//! The table holds a strong reference to the backing object — so the frame the
-//! word lives in cannot be freed under the `&'static` the `Futex` keeps — and
-//! a weak one to the `Futex` itself, so it prunes rather than growing one
-//! entry per distinct word for the life of the machine.
+//! The table holds a strong reference to the backing object and a weak one to
+//! the `Futex` itself, so it prunes rather than growing one entry per distinct
+//! word for the life of the machine. Keeping the object alive does NOT keep
+//! the frame: shrinking it or decommitting the page frees the frame while the
+//! key lives on, so every lookup compares the frame it just translated with
+//! the futex's word and retargets the futex when they differ (see
+//! [`intern`]).
 
 use crate::process::ProcessExt;
 use alloc::collections::BTreeMap;
@@ -72,6 +75,17 @@ pub fn intern(key: SharedKey, vmo: Arc<VmObject>, word: &'static AtomicI32) -> A
     let mut table = SHARED_FUTEXES.lock();
     if let Some((weak, _)) = table.get(&key) {
         if let Some(futex) = weak.upgrade() {
+            // The key outlives the frame: shrinking the object (`ftruncate`,
+            // `set_len`) or decommitting the page frees the frame this futex
+            // was made over, and the offset is backed by a new one once it is
+            // touched again. Handing the old futex out as it was let the next
+            // `FUTEX_LOCK_PI` CAS a TID into a frame the allocator had already
+            // given to someone else. Same key, same queue, as on Linux; only
+            // the word moves. Under the table lock, so two callers resolving
+            // the same key cannot interleave their retargets.
+            if futex.word_addr() != word as *const AtomicI32 as usize {
+                futex.retarget(word);
+            }
             return futex;
         }
     }
@@ -367,6 +381,59 @@ mod tests {
             1,
             "a wake through a second lookup of the same key must reach the waiter"
         );
+        assert!(matches!(
+            Pin::new(&mut fut).poll(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+    }
+
+    /// The frame under a key can change while the futex lives: the object
+    /// shrinks (`ftruncate`) and grows again, and the offset is backed by a
+    /// new frame. The futex must follow it -- the old frame belongs to the
+    /// allocator now -- and keep the waiters queued before, as Linux's
+    /// inode + offset key does.
+    #[test]
+    fn a_key_whose_frame_was_replaced_follows_it_and_keeps_its_waiters() {
+        use core::future::Future;
+        use core::pin::Pin;
+        use core::sync::atomic::Ordering;
+        use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+        fn noop_waker() -> Waker {
+            fn clone(_: *const ()) -> RawWaker {
+                RawWaker::new(core::ptr::null(), &VTABLE)
+            }
+            fn nop(_: *const ()) {}
+            static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, nop, nop, nop);
+            unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) }
+        }
+
+        let _serialised = serialised();
+        clear_for_test();
+        let vmo = some_vmo();
+        let key = (13, 0x1004);
+        let freed = leaked_word();
+        freed.store(1, Ordering::SeqCst);
+        let before = intern(key, vmo.clone(), freed);
+        let mut fut = Box::pin(before.wait(1));
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(Pin::new(&mut fut).poll(&mut cx).is_pending());
+
+        // Truncated and regrown: a fresh, zeroed frame backs the offset.
+        let fresh = leaked_word();
+        freed.store(0x5a5a, Ordering::SeqCst); // the allocator's next owner
+        let after = intern(key, vmo, fresh);
+        assert!(Arc::ptr_eq(&before, &after), "same key, same queue");
+        assert_eq!(after.load(), 0, "reads the frame that backs the word now");
+        assert_eq!(after.compare_exchange(0, 42), Ok(0));
+        assert_eq!(fresh.load(Ordering::SeqCst), 42);
+        assert_eq!(
+            freed.load(Ordering::SeqCst),
+            0x5a5a,
+            "the released frame must never be written again"
+        );
+        assert_eq!(after.wake(1), 1, "the waiter queued before still wakes");
         assert!(matches!(
             Pin::new(&mut fut).poll(&mut cx),
             Poll::Ready(Ok(()))

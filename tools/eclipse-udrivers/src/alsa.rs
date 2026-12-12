@@ -976,7 +976,10 @@ impl Pcm {
     /// A write that found no room: `EAGAIN` while the stream drains,
     /// `EPIPE` once it plainly does not (a buffer's time with no room).
     fn no_room(&mut self) -> i32 {
-        if self.state == STATE_PREPARED {
+        // Nothing drains a stream that has not started, or is paused: it
+        // is not stalled (Linux's `wait_for_avail` waits on a PAUSED one
+        // for as long as it takes).
+        if matches!(self.state, STATE_PREPARED | STATE_PAUSED) {
             return EAGAIN;
         }
         let now = self.now();
@@ -1125,7 +1128,14 @@ impl Pcm {
         if self.state == STATE_PREPARED && self.queued_frames(s) > 0 {
             self.start_running(s)?;
         }
-        if self.state == STATE_PAUSED || !s.running() {
+        // Linux's `snd_pcm_drain` resumes a paused stream first, and
+        // drains it as any other: a player closing while paused keeps the
+        // tail of its sound.
+        if self.state == STATE_PAUSED {
+            s.start()?;
+            self.state = STATE_RUNNING;
+        }
+        if !s.running() {
             self.drain_finish(s);
             return Ok((0, 0));
         }
@@ -1427,10 +1437,15 @@ impl Pcm {
             // REWIND: take back the frames written last.
             0x46 => {
                 let frames: u64 = get(data)?;
-                let dropped =
-                    s.rewind((frames * BYTES_PER_FRAME) as usize) as u64 / BYTES_PER_FRAME;
+                // Any count the program says: one past the ring's is all
+                // there is to take back, not what is left of it after the
+                // product wraps.
+                let bytes = frames
+                    .saturating_mul(BYTES_PER_FRAME)
+                    .min(usize::MAX as u64);
+                let dropped = s.rewind(bytes as usize) as u64 / BYTES_PER_FRAME;
                 self.stats.rewinds += 1;
-                self.stats.rewind_asked += frames;
+                self.stats.rewind_asked = self.stats.rewind_asked.saturating_add(frames);
                 self.stats.rewound += dropped;
                 self.appl_ptr = (self.appl_ptr + self.boundary - dropped) % self.boundary.max(1);
                 ok(put(data, &dropped)?)
@@ -1453,12 +1468,30 @@ impl Pcm {
                 s.reset();
                 ok(0)
             }
-            // FORWARD: silence what plays next, which still takes its time.
+            // FORWARD: Linux's `forward_appl_ptr`, the application pointer
+            // moved on over at most the room, the frames it passes over
+            // declared written without being written. This ring has no
+            // stale slots to leave there, so they are queued as silence:
+            // what was queued still plays, and `appl_ptr` is where
+            // alsa-lib puts it.
             0x49 => {
                 let frames: u64 = get(data)?;
-                let skipped =
-                    s.forward((frames * BYTES_PER_FRAME) as usize) as u64 / BYTES_PER_FRAME;
-                ok(put(data, &skipped)?)
+                s.follow();
+                self.note_underrun(s);
+                match self.state {
+                    STATE_XRUN => return Err(EPIPE),
+                    STATE_PREPARED | STATE_RUNNING | STATE_PAUSED | STATE_DRAINING => {}
+                    _ => return Err(EBADFD),
+                }
+                let want = frames.min(self.writable(s));
+                let moved = if want == 0 {
+                    0
+                } else {
+                    let silence = vec![0u8; (want * BYTES_PER_FRAME) as usize];
+                    s.write(&silence) as u64 / BYTES_PER_FRAME
+                };
+                self.appl_ptr = (self.appl_ptr + moved) % self.boundary.max(1);
+                ok(put(data, &moved)?)
             }
             // WRITEI_FRAMES of no frames; the rest go through `fetch`.
             0x50 => {
@@ -1830,18 +1863,37 @@ impl Ctl {
                 let v: i32 = get(data)?;
                 ok(put(data, &if v < 0 { 0i32 } else { -1 })?)
             }
-            // PCM_INFO: playback device 0 alone; anything else is ENOENT,
-            // which is how a client learns there is no capture.
+            // PCM_INFO: playback device 0 alone, refused in the order of
+            // Linux's `snd_pcm_control_ioctl`: a stream that is neither
+            // way EINVAL, another device ENXIO, capture ENOENT (how a
+            // client learns there is none), another subdevice ENXIO. Named
+            // as the PCM names itself ([`card_name`]).
             0x31 => {
                 let asked: SndPcmInfo = get(data)?;
-                if asked.device != 0 || asked.stream != 0 {
+                if !(0..=1).contains(&asked.stream) {
+                    return Err(EINVAL);
+                }
+                if asked.device != 0 {
+                    return Err(ENXIO);
+                }
+                if asked.stream != 0 {
                     return Err(ENOENT);
+                }
+                if asked.subdevice != 0 {
+                    return Err(ENXIO);
                 }
                 let mut info: SndPcmInfo = zeroed();
                 info.card = self.card;
                 info.subdevice = asked.subdevice;
                 fill_cstr(&mut info.id, "Eclipse HDA");
-                fill_cstr(&mut info.name, NAME);
+                fill_cstr(
+                    &mut info.name,
+                    if self.name.is_empty() {
+                        NAME
+                    } else {
+                        self.name
+                    },
+                );
                 fill_cstr(&mut info.subname, "subdevice #0");
                 info.subdevices_count = 1;
                 info.subdevices_avail = 1;

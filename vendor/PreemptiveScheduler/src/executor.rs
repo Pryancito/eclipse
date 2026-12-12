@@ -2717,8 +2717,11 @@ impl Executor {
         // it still owes an interrupt unless it takes the task itself.
         let mut kept_wake: Option<usize> = None;
         let mut steal_forced = false;
-        // Rule 3: a halt's timer is armed for a deferred weak turn.
-        let mut weak_wake_armed = false;
+        // Rule 3: when the timer armed for a deferred weak turn fires (the
+        // clock's deadline). A deadline, not a flag: the timer is one-shot,
+        // and a flag left set after it fired -- a wake caught without a
+        // halt, then a long task -- let the next halt go with none armed.
+        let mut weak_wake_at: Option<u64> = None;
         // Entry attribution (see `runtime::WAKE_ENTRY_RESUMED`): this CPU is
         // about to look at its run queue having just arrived on this stack,
         // which is neither "waited for an interrupt" nor "waited out someone
@@ -2765,6 +2768,12 @@ impl Executor {
             // ordinary pass.
             let overdue = if waiting == 0 {
                 weak_turn_at = None;
+                // A kick with no frame parked here is for a wait that is
+                // over. The idle branch drops it too, but a queue that
+                // never drains never gets there, and a kick left standing
+                // is a turn owed for good (`runtime::turn_owed_here`). One
+                // relaxed load of this CPU's own line when nothing was asked.
+                let _ = crate::runtime::take_weak_kick();
                 false
             } else {
                 let now = crate::runtime::now_ns_pub();
@@ -2804,6 +2813,12 @@ impl Executor {
             {
                 polls_since_weak = 0;
                 weak_turn_at = crate::runtime::now_ns_pub();
+                // This is also the turn a halt owes the frames (see the
+                // idle branch), and the look rule 3's timer was armed for:
+                // after a long halt this one is overdue, and the idle
+                // branch gave them a second one right after it.
+                weak_turn_owed = false;
+                weak_wake_at = None;
                 SCHED_WEAK_TURN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 // A wake the last poll kept (`SCHED=eclipse` rule 1) waits
                 // for the sync pick below, which this turn skips: other
@@ -2889,11 +2904,19 @@ impl Executor {
             last_rescued = task_info.is_some();
             let mut sync_took = false;
             if task_info.is_none() && core::mem::take(&mut sync_after_block) {
-                task_info = crate::sync_wake::take_task(kept_wake.is_some());
+                task_info = crate::sync_wake::take_task(kept_wake);
                 sync_took = task_info.is_some();
             }
             if let Some(owner) = kept_wake.take() {
-                if sync_took {
+                // Taken only if the task taken is the kept wake's: the same
+                // poll may have woken a second task, on a busy CPU, after
+                // the kept one, and the hint names the last wake. Taking
+                // that one leaves the halted CPU asleep with its task.
+                if sync_took
+                    && task_info
+                        .as_ref()
+                        .is_some_and(|(_, _, w)| w.owner_cpu() == owner)
+                {
                     crate::eclipse_rules::note_kept_outcome(true);
                 } else {
                     crate::eclipse_rules::note_kept_late();
@@ -3158,11 +3181,13 @@ impl Executor {
                             crate::arch::cpu_id() as usize,
                         ))
                     {
-                        if weak_wake_armed || crate::eclipse_rules::wake_after(ns) {
-                            if !weak_wake_armed {
+                        let now = crate::runtime::now_ns_pub();
+                        let armed = matches!((weak_wake_at, now), (Some(at), Some(n)) if n < at);
+                        if armed || crate::eclipse_rules::wake_after(ns) {
+                            if !armed {
                                 crate::eclipse_rules::note_weak_deferred();
+                                weak_wake_at = now.map(|n| n.saturating_add(ns));
                             }
-                            weak_wake_armed = true;
                             defer_weak = true;
                         }
                     }
@@ -3202,7 +3227,10 @@ impl Executor {
                     // would buy the next frame to park a turn before
                     // anything it waits for could have run.
                     let _ = crate::runtime::take_weak_kick();
-                    weak_wake_armed = false;
+                    weak_wake_at = None;
+                    // The cadence above counts from here too: otherwise the
+                    // next pass finds the frames overdue and turns them again.
+                    weak_turn_at = crate::runtime::now_ns_pub();
                     let measure = crate::eclipse_rules::weak_rule_on();
                     let t0 = if measure {
                         crate::runtime::now_ns_pub()
@@ -3407,7 +3435,7 @@ impl Executor {
                                     cpu,
                                     crate::runtime::now_ns_pub(),
                                 ));
-                        weak_wake_armed = false;
+                        weak_wake_at = None;
                         // Whatever this CPU serves next waited for an
                         // interrupt to end the halt. Published AFTER the halt
                         // returns, not before: a reason stored before `hlt`

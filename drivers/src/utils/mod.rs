@@ -23,6 +23,8 @@ pub mod dma_sync;
 pub mod host_hooks;
 
 pub(super) use id_allocator::IdAllocator;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub(super) use irq_manager::run_irq_handler_ref;
 pub(super) use irq_manager::{run_irq_handler, IrqManager};
 
 pub use bounded_drain::{bounded_drain, DRAIN_BURST};

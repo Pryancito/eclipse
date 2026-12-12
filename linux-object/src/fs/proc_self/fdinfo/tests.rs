@@ -208,7 +208,7 @@ fn listing_the_directory_does_not_look_at_its_own_descriptor() {
     std::thread::spawn(move || {
         let mut entries = Vec::new();
         while let Ok((meta, name)) = file.read_entry_with_metadata() {
-            entries.push((name, meta.type_, meta.mode));
+            entries.push((name, meta.type_));
         }
         let _ = tx.send(entries);
     });
@@ -216,9 +216,11 @@ fn listing_the_directory_does_not_look_at_its_own_descriptor() {
         .recv_timeout(core::time::Duration::from_secs(3))
         .expect("the listing never ended");
     let mut want = alloc::vec![
-        (String::from("."), FileType::Dir, 0o555),
-        (String::from(".."), FileType::Dir, 0o555),
+        (String::from("."), FileType::Dir),
+        (String::from(".."), FileType::Dir),
     ];
-    want.extend((0..=fd).map(|n| (n.to_string(), FileType::File, 0o444)));
+    // What `getdents` tells of each entry: its name and type (an open
+    // directory gives no more of the metadata, see `File::dirlist`).
+    want.extend((0..=fd).map(|n| (n.to_string(), FileType::File)));
     assert_eq!(entries, want);
 }

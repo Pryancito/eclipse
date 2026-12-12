@@ -93,10 +93,15 @@ impl BufferedUart {
     fn drain_locked(&self) -> usize {
         // Drain the hardware FIFO first (lock-free on our side; the inner
         // UART driver acquires its own lock per byte), for at most one burst.
-        let mut drained = alloc::vec::Vec::with_capacity(DRAIN_BURST.min(16));
+        // The buffer is allocated on the first byte, not up front: the timer
+        // polls this ten times a second and nearly always finds nothing.
+        let mut drained = alloc::vec::Vec::new();
         bounded_drain(DRAIN_BURST, || {
             match self.inner.try_recv().unwrap_or(None) {
                 Some(c) => {
+                    if drained.is_empty() {
+                        drained.reserve(DRAIN_BURST.min(16));
+                    }
                     drained.push(if c == b'\r' { b'\n' } else { c });
                     true
                 }

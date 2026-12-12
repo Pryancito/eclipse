@@ -1596,9 +1596,16 @@ async fn run_user(thread: CurrentThread) {
     // `SA_RESTART` can still make it again (`Interrupted`): only the delivery
     // that follows it can, and it is dropped on the way into user mode.
     let mut interrupted: Option<Interrupted> = None;
+    // The context a system call's return already took back for the way out
+    // (`Thread::with_context_then_take`): what `wait_for_run` would have
+    // answered at once.
+    let mut resume: Option<Box<UserContext>> = None;
     loop {
         // wait
-        let mut ctx = thread.wait_for_run().await;
+        let mut ctx = match resume.take() {
+            Some(ctx) => ctx,
+            None => thread.wait_for_run().await,
+        };
         if thread_should_stop(&thread) {
             break;
         }
@@ -1721,11 +1728,15 @@ async fn run_user(thread: CurrentThread) {
         );
         trace!("ctx = {:#x?}", ctx);
         // handle trap/interrupt/syscall
-        match MarkBlocked::new(&thread, handle_user_trap(&thread, ctx)).await {
+        match MarkBlocked::new(&thread, handle_user_trap(&thread, ctx, &mut resume)).await {
             Ok(cut_short) => interrupted = cut_short,
             Err(err) => thread.exit_linux(err as i32),
         }
         if thread_should_stop(&thread) {
+            // Where the long way would have left it.
+            if let Some(ctx) = resume.take() {
+                thread.put_context(ctx);
+            }
             break;
         }
     }
@@ -2076,21 +2087,26 @@ fn handle_signal(
     // pointer it cannot use.
     let want_siginfo = action.flags.contains(SignalActionFlags::SIGINFO);
     let frame_size = RED_ZONE_MAX_SIZE + sigframe_size(thread, want_siginfo);
+    //
+    // Only the row of the maps that holds the frame's base can hold the
+    // frame (rows do not overlap, and the frame is never empty), so that row
+    // is all `frame_fits_writable` is shown: the same answer as the whole
+    // `mappings_dump`, which this built -- a row and a name per mapping,
+    // sorted -- on every signal a handler took.
     let usable = frame_top.filter(|top| {
-        let ranges: Vec<(usize, usize, bool)> = thread
-            .proc()
-            .vmar()
-            .mappings_dump()
-            .iter()
-            .map(|m| {
-                (
-                    m.start,
-                    m.end,
-                    m.flags.contains(zircon_object::vm::MMUFlags::WRITE),
-                )
-            })
-            .collect();
-        frame_fits_writable(&ranges, top.saturating_sub(frame_size), frame_size)
+        let base = top.saturating_sub(frame_size);
+        match thread.proc().vmar().run_containing(base) {
+            Some((start, end, flags)) => frame_fits_writable(
+                &[(
+                    start,
+                    end,
+                    flags.contains(zircon_object::vm::MMUFlags::WRITE),
+                )],
+                base,
+                frame_size,
+            ),
+            None => false,
+        }
     });
     let mut sp = match usable {
         Some(sp) => sp,
@@ -2617,9 +2633,24 @@ fn force_fault_signal(thread: &CurrentThread, signal: Signal, info: SigInfo) {
 #[cfg(not(target_arch = "x86_64"))]
 fn return_address(thread: &CurrentThread, action: &SignalAction) -> Option<usize> {
     handler_return_address(
-        action.restorer,
+        given_restorer(action),
         thread.proc().linux().sigreturn_trampoline(),
     )
+}
+
+/// The restorer `action` names, or 0 when it names none: only with
+/// `SA_RESTORER` in its flags, as Linux's arm64 `setup_return` reads it.
+/// Without the flag the field is whatever the libc left there: glibc's
+/// aarch64 `sigaction` does not set it, and a static QEMU's vCPU-kick
+/// handler (`SIG_IPI`) returned to the stack garbage it held (0x20000) and
+/// died on its first kick.
+#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
+fn given_restorer(action: &SignalAction) -> usize {
+    if action.flags.contains(SignalActionFlags::RESTORER) {
+        action.restorer
+    } else {
+        0
+    }
 }
 
 /// The choice itself, with no thread to reach into, so the x86_64 the CI runs
@@ -2699,9 +2730,24 @@ async fn honour_wake_preempt_on_syscall_exit(thread: &CurrentThread) {
     }
 }
 
+/// Whether the return from a system call can hand the context straight back
+/// to `run_user`: no reschedule is asked for, so
+/// `honour_wake_preempt_on_syscall_exit` would return at once, and the thread
+/// is not stopping, so `run_user` would not leave its loop before
+/// `wait_for_run`. Both are re-asked where they always were.
+#[inline]
+fn syscall_exit_is_quiet(thread: &CurrentThread) -> bool {
+    #[cfg(not(feature = "libos"))]
+    if kernel_hal::thread::need_resched_pending() {
+        return false;
+    }
+    !thread_should_stop(thread)
+}
+
 async fn handle_user_trap(
     thread: &CurrentThread,
     mut ctx: Box<UserContext>,
+    resume: &mut Option<Box<UserContext>>,
 ) -> ZxResult<Option<Interrupted>> {
     let reason = ctx.trap_reason();
     if let TrapReason::Syscall = reason {
@@ -2714,12 +2760,17 @@ async fn handle_user_trap(
             thread_fn,
             syscall_entry: kernel_hal::context::syscall_entry as *const () as usize,
         };
+        // Looked up once for the personality checks and the redirect below:
+        // each `linux()` is a downcast and an integrity check, and this path
+        // asked three times on every syscall.
+        #[cfg(any(target_arch = "x86_64", feature = "zircon-gateway"))]
+        let linux_proc = thread.proc().linux();
         // FreeBSD-personality processes speak the FreeBSD/amd64 ABI: different
         // syscall numbers and a carry-flag return convention (result in %rax,
         // secondary in %rdx, error signalled by CF with the errno in %rax). The
         // whole path is amd64-only, matching the ABI it implements.
         #[cfg(target_arch = "x86_64")]
-        if thread.proc().linux().abi() == Abi::Freebsd {
+        if linux_proc.abi() == Abi::Freebsd {
             trace!("FreeBSD syscall: {} {:x?}", num, args);
             let ret = run_with_irq_enable! {
                 syscall.bsd_syscall(num, args).await
@@ -2739,7 +2790,7 @@ async fn handle_user_trap(
         // A 32-bit process speaks the i386 numbering, which is a different
         // table and not an offset: its `write` is 4, and 4 natively is `stat`.
         #[cfg(target_arch = "x86_64")]
-        if thread.proc().linux().abi().is_32bit() {
+        if linux_proc.abi().is_32bit() {
             let ret = run_with_irq_enable! {
                 syscall.compat32_syscall(num as u32, args).await as usize
             };
@@ -2848,7 +2899,7 @@ async fn handle_user_trap(
         // A syscall a userspace server answers: the kernel sends it there and
         // gives back what it says, or runs it here if it says so.
         #[cfg(feature = "zircon-gateway")]
-        if let Some(redirect) = thread.proc().linux().syscall_redirect().get() {
+        if let Some(redirect) = linux_proc.syscall_redirect().get() {
             if redirect.covers(num) {
                 use linux_object::error::LxError;
                 use linux_object::process::syscall_redirect::Forwarded;
@@ -2884,9 +2935,19 @@ async fn handle_user_trap(
             syscall.syscall(num as u32, args).await as usize
         };
         trace!("Syscall ret: {} -> {:x}", num as u32, ret);
-        thread.with_context(|ctx| ctx.set_field(UserContextField::ReturnValue, ret))?;
-        #[cfg(not(feature = "libos"))]
-        honour_wake_preempt_on_syscall_exit(thread).await;
+        // The way back out in one acquisition of the thread's lock, when
+        // nothing stands between writing the return value and taking the
+        // context back for user mode: see `syscall_exit_is_quiet`. `run_user`
+        // then skips `wait_for_run`, which would have taken the lock again
+        // only to answer the same. Otherwise the long way, as before.
+        if syscall_exit_is_quiet(thread) {
+            *resume = thread
+                .with_context_then_take(|ctx| ctx.set_field(UserContextField::ReturnValue, ret))?;
+        } else {
+            thread.with_context(|ctx| ctx.set_field(UserContextField::ReturnValue, ret))?;
+            #[cfg(not(feature = "libos"))]
+            honour_wake_preempt_on_syscall_exit(thread).await;
+        }
         return Ok(Interrupted::after(num, &args, ret));
     }
 
@@ -3452,85 +3513,7 @@ mod fault_report_tests;
 mod init_presence_tests;
 
 #[cfg(test)]
-mod fault_signal_tests {
-    //! What a process is told, or its parent, when the CPU faults it.
-
-    use super::*;
-    use core::convert::TryInto;
-    use linux_object::process::wait_status_exited;
-
-    #[test]
-    fn a_fault_nobody_handles_is_a_death_by_that_signal_not_an_exit_with_139() {
-        let status = wait_status_exited(undeliverable_fault_exit_code(Signal::SIGSEGV));
-        // WIFSIGNALED: the low seven bits are the signal, and not 0.
-        assert_eq!(status & 0x7f, Signal::SIGSEGV as i32);
-        assert_eq!(status & 0xff00, 0, "no exit code on a kill");
-    }
-
-    #[test]
-    fn a_page_fault_says_whether_the_address_was_mapped_and_where_it_was() {
-        let info = page_fault_info(0x1234_5000, ZxError::NOT_FOUND);
-        assert_eq!(info.code, SignalCode::SEGV_MAPERR);
-        let addr = usize::from_ne_bytes(info.as_bytes()[16..24].try_into().unwrap());
-        assert_eq!(addr, 0x1234_5000);
-        assert_eq!(
-            page_fault_info(0x1234_5000, ZxError::ACCESS_DENIED).code,
-            SignalCode::SEGV_ACCERR
-        );
-    }
-
-    /// Where a SIGSEGV handler is installed: any address but the two
-    /// dispositions.
-    const HANDLER: usize = 0x40_1000;
-
-    #[test]
-    fn a_fault_after_leaving_a_handler_with_siglongjmp_reaches_its_handler() {
-        // The SIGALRM handler jumped out instead of returning, so nothing ever
-        // cleared the in-handler mark, and SIGALRM is unblocked again because
-        // `siglongjmp` put the mask back. The probe that faults next is owed
-        // its SIGSEGV handler, not a death.
-        let mut t = LinuxThread::initial();
-        t.handling_signal = Some(Signal::SIGALRM as u32);
-        assert!(!fault_signal_kills(&t, Signal::SIGSEGV, HANDLER));
-    }
-
-    #[test]
-    fn a_fault_the_process_cannot_take_kills_it() {
-        let t = LinuxThread::initial();
-        assert!(fault_signal_kills(&t, Signal::SIGSEGV, SIG_DFL));
-        assert!(fault_signal_kills(&t, Signal::SIGSEGV, SIG_IGN));
-
-        let mut blocked = LinuxThread::initial();
-        let mut segv = Sigset::empty();
-        segv.insert(Signal::SIGSEGV);
-        blocked.block_signals(&segv);
-        assert!(
-            fault_signal_kills(&blocked, Signal::SIGSEGV, HANDLER),
-            "a fault inside the SIGSEGV handler itself, which blocks its own signal"
-        );
-        assert!(
-            !fault_signal_kills(&blocked, Signal::SIGBUS, HANDLER),
-            "another signal's mask decides nothing for this one"
-        );
-
-        let mut pending = LinuxThread::initial();
-        pending.queue_signal(Signal::SIGSEGV, None);
-        assert!(fault_signal_kills(&pending, Signal::SIGSEGV, HANDLER));
-    }
-
-    #[test]
-    fn the_sigreturn_stack_pointer_is_past_the_return_address_on_x86_64() {
-        // The handler starts with the restorer's address at its stack
-        // pointer, and its `ret` pops it on the way into `sigreturn`.
-        let handler_sp = 0x7fff_f000 - 8;
-        let expected = if cfg!(target_arch = "x86_64") {
-            0x7fff_f000
-        } else {
-            handler_sp
-        };
-        assert_eq!(sigreturn_sp(handler_sp), expected);
-    }
-}
+mod fault_signal_tests;
 
 #[cfg(test)]
 mod loader_tests;
@@ -3658,6 +3641,20 @@ mod handler_return_address_tests {
     fn without_a_restorer_the_kernels_trampoline_is_used() {
         // What glibc, and any program issuing `rt_sigaction` itself, leaves.
         assert_eq!(handler_return_address(0, 0x7fff_0000), Some(0x7fff_0000));
+    }
+
+    #[test]
+    fn a_restorer_without_sa_restorer_is_ignored() {
+        // glibc's aarch64 `sigaction` leaves `sa_restorer` unset and does not
+        // pass `SA_RESTORER`: the field is stack garbage, never a return path.
+        use linux_object::signal::{SignalAction, SignalActionFlags};
+        let mut a = SignalAction {
+            restorer: 0x20000,
+            ..Default::default()
+        };
+        assert_eq!(super::given_restorer(&a), 0);
+        a.flags = SignalActionFlags::RESTORER;
+        assert_eq!(super::given_restorer(&a), 0x20000);
     }
 
     #[test]

@@ -417,8 +417,11 @@ mod tests {
         assert_eq!(&blocks[0].1[BS - 2..], &[9, 7]);
         assert!(blocks[0].1[..BS - 2].iter().all(|&x| x == 0));
         assert_eq!(&blocks[1].1[..3], &[9, 9, 1]);
-        assert!(o.write_at(8 * BLOCK_SIZE - 1, &[0; 2]).is_err());
-        assert!(o.write_at(u64::MAX, &[0; 2]).is_err());
+        assert_eq!(
+            o.write_at(8 * BLOCK_SIZE - 1, &[0; 2]).err(),
+            Some(Error::Io)
+        );
+        assert_eq!(o.write_at(u64::MAX, &[0; 2]).err(), Some(Error::Io));
         o.write_at(0, &[]).unwrap();
         o.read_at(0, &mut []).unwrap();
         assert!(o.is_empty());

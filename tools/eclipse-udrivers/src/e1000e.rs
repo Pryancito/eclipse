@@ -40,7 +40,7 @@
 //! still on the card does it ask for one ([`Taker::sleep_with`]).
 
 use core::ptr;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::claim::{self, Dma};
@@ -455,6 +455,34 @@ fn ask(m: &Msg) -> Option<Result<u16, (u16, u16)>> {
     }
 }
 
+/// Frames on the card past which the giver asks for the end of a send
+/// itself ([`ICR_TXDW`]), whatever the card's thread asked before it
+/// slept: half the transmit slots. Below it a frame's slot comes back with
+/// the next frame in, as it always has; at it, the stack may be about to
+/// run out, and a card that only sends (nothing coming in to wake its
+/// thread) would otherwise keep every slot until something arrived.
+pub const TX_ARM: usize = TX_BUFS / 2;
+
+/// How long frames may sit on the card, with the link up, before the card
+/// is taken to have hung (Linux's transmit watchdog gives a queue 5 s).
+pub const TX_HANG_NS: u64 = 5_000_000_000;
+
+/// How often the card's thread looks at the transmit ring while frames
+/// are on it, if no interrupt woke it before ([`Taker::tx_hung`]).
+pub const TX_LOOK_NS: u64 = 1_000_000_000;
+
+/// The transmit ring as both sides need to know it.
+struct TxShared {
+    /// The tail as the card was last told it, for the taker to know what
+    /// is on the card.
+    told: AtomicUsize,
+    /// The taker's next descriptor, as of its last look: the giver's idea
+    /// of how many frames are on the card.
+    taken: AtomicUsize,
+    /// Whether [`ICR_TXDW`] is unmasked.
+    armed: AtomicBool,
+}
+
 /// The side that gives the card what the stack has for it: receive slots
 /// back and frames to send. It writes the descriptors at the tails, and
 /// the tails.
@@ -463,9 +491,7 @@ pub struct Giver {
     mem: Mem,
     rx_tail: usize,
     tx_tail: usize,
-    /// The transmit tail as the card was last told it, for the taker to
-    /// know what is on the card.
-    told: Arc<AtomicUsize>,
+    tx: Arc<TxShared>,
 }
 
 // SAFETY: its ends of the rings are its own, whichever thread has it.
@@ -522,7 +548,13 @@ impl Giver {
         }
         if self.tx_tail != tx_tail {
             self.regs.write(TDT, self.tx_tail as u32);
-            self.told.store(self.tx_tail, Ordering::Release);
+            // Before `armed` is looked at: see `Taker::arm`.
+            self.tx.told.store(self.tx_tail, Ordering::SeqCst);
+            let taken = self.tx.taken.load(Ordering::SeqCst);
+            let on_card = (self.tx_tail + TX_RING - taken) % TX_RING;
+            if on_card >= TX_ARM && !self.tx.armed.swap(true, Ordering::SeqCst) {
+                self.regs.write(IMS, ICR_TXDW);
+            }
         }
         bad.map_or(Ok(()), Err)
     }
@@ -536,8 +568,10 @@ pub struct Taker {
     mem: Mem,
     rx_next: usize,
     tx_next: usize,
-    /// The giver's [`Giver::told`].
-    told: Arc<AtomicUsize>,
+    tx: Arc<TxShared>,
+    /// The first transmit descriptor still on the card, and when it was
+    /// first seen there with the link up ([`Taker::tx_hung`]).
+    watch: Option<(usize, u64)>,
 }
 
 // SAFETY: its ends of the rings are its own, whichever thread has it.
@@ -590,7 +624,7 @@ impl Taker {
             };
             n += 1;
         }
-        let told = self.told.load(Ordering::Acquire);
+        let told = self.tx.told.load(Ordering::Acquire);
         while self.tx_next != told {
             let i = self.tx_next;
             let d = self.mem.tx_desc(i);
@@ -614,18 +648,60 @@ impl Taker {
             };
             n += 1;
         }
+        self.tx.taken.store(self.tx_next, Ordering::SeqCst);
         n
     }
 
+    /// Whether frames are on the card: given, and not seen sent.
+    pub fn sending(&self) -> bool {
+        self.tx_next != self.tx.told.load(Ordering::SeqCst)
+    }
+
     /// Before the card's thread sleeps: ask for the end of a send as well
-    /// when frames are still on the card, so that their slots come back to
-    /// a stack that may be out of them; otherwise only what [`IMS_WAKE`]
-    /// says.
-    pub fn sleep_with(&self) -> u32 {
-        if self.tx_next != self.told.load(Ordering::Acquire) {
-            IMS_WAKE | ICR_TXDW
-        } else {
-            IMS_WAKE
+    /// ([`ICR_TXDW`]) when frames are still on the card, so that their
+    /// slots come back to a stack that may be out of them, and for only
+    /// what [`IMS_WAKE`] says otherwise. Whether frames are on the card.
+    ///
+    /// The giver may put frames on the card while this thread sleeps, and
+    /// asks for the end of a send itself when they are many ([`TX_ARM`]):
+    /// so the bit is only ever cleared here, and looked at again after,
+    /// lest a giver that saw it set and did not ask gets nothing.
+    pub fn arm(&self) -> bool {
+        if self.sending() {
+            if !self.tx.armed.swap(true, Ordering::SeqCst) {
+                self.regs.write(IMS, ICR_TXDW);
+            }
+            return true;
+        }
+        if !self.tx.armed.swap(false, Ordering::SeqCst) {
+            return false;
+        }
+        self.regs.write(IMC, ICR_TXDW);
+        if !self.sending() {
+            return false;
+        }
+        // A giver came between the two: the mask written above may have
+        // undone what it asked, so asked again.
+        self.tx.armed.store(true, Ordering::SeqCst);
+        self.regs.write(IMS, ICR_TXDW);
+        true
+    }
+
+    /// Whether the card has hung: frames on it that it has not sent for
+    /// [`TX_HANG_NS`] (from when this first saw them there), with the link
+    /// up. A card with its link down keeps its frames until it is back,
+    /// and that is no hang. `now_ns` is the time of the call.
+    pub fn tx_hung(&mut self, now_ns: u64) -> bool {
+        if !self.sending() || !self.regs.link_up() {
+            self.watch = None;
+            return false;
+        }
+        match self.watch {
+            Some((at, since)) if at == self.tx_next => now_ns.saturating_sub(since) >= TX_HANG_NS,
+            _ => {
+                self.watch = Some((self.tx_next, now_ns));
+                false
+            }
         }
     }
 
@@ -991,6 +1067,7 @@ pub unsafe fn bring_up(
         .collect();
     giver.give(&all).expect("every receive slot is one");
     regs.write(RCTL, RCTL_EN | RCTL_BAM | RCTL_MPE | RCTL_SECRC);
+    // The end of a send is asked for by the sides (`Taker::arm`).
     regs.ask(IMS_WAKE);
     Ok((giver, taker, mac))
 }
@@ -1008,14 +1085,18 @@ fn latched(regs: Regs, reg: usize, bit: u32) -> bool {
 
 /// The two sides of a card whose rings are new.
 fn sides(regs: Regs, part: Part, mem: Mem) -> (Giver, Taker) {
-    let told = Arc::new(AtomicUsize::new(0));
+    let tx = Arc::new(TxShared {
+        told: AtomicUsize::new(0),
+        taken: AtomicUsize::new(0),
+        armed: AtomicBool::new(false),
+    });
     (
         Giver {
             regs,
             mem,
             rx_tail: 0,
             tx_tail: 0,
-            told: told.clone(),
+            tx: tx.clone(),
         },
         Taker {
             regs,
@@ -1023,15 +1104,24 @@ fn sides(regs: Regs, part: Part, mem: Mem) -> (Giver, Taker) {
             mem,
             rx_next: 0,
             tx_next: 0,
-            told,
+            tx,
+            watch: None,
         },
     )
 }
 
-/// Sleep until the card's interrupt, and read what it raised.
-pub fn wait(interrupt: Handle, regs: Regs) -> Result<u32, Status> {
-    claim::interrupt_wait(interrupt)?;
-    Ok(regs.causes())
+/// Sleep until the card's interrupt, and read what it raised; with
+/// `timeout_ns`, no longer than that, and then nothing was raised (0).
+pub fn wait(interrupt: Handle, regs: Regs, timeout_ns: Option<u64>) -> Result<u32, Status> {
+    let woke = match timeout_ns {
+        Some(ns) => claim::interrupt_wait_for(interrupt, ns),
+        None => claim::interrupt_wait(interrupt),
+    };
+    match woke {
+        Ok(()) => Ok(regs.causes()),
+        Err(Status::TIMED_OUT) => Ok(0),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]
@@ -1191,7 +1281,7 @@ mod tests {
     fn a_frame_to_send_names_its_slot_past_the_headroom_and_comes_back_once_sent() {
         let mut bench = Bench::new();
         let (mut giver, mut taker) = bench.sides();
-        assert_eq!(taker.sleep_with(), IMS_WAKE, "nothing on the card");
+        assert!(!taker.arm(), "nothing on the card");
         giver.give(&[tx(3, 42), tx(0, 1514)]).unwrap();
         assert_eq!(bench.reg(TDT), 2);
         let (addr, len, cmd) = bench.tx(0);
@@ -1200,11 +1290,8 @@ mod tests {
             0x10_0000 + (WIN_AT + (RX_BUFS + 3) * BUF_SIZE + TX_HEADROOM) as u64
         );
         assert_eq!((len, cmd), (42, TXD_CMD_EOP | TXD_CMD_IFCS | TXD_CMD_RS));
-        assert_eq!(
-            taker.sleep_with(),
-            IMS_WAKE | ICR_TXDW,
-            "frames on the card"
-        );
+        assert!(taker.arm(), "frames on the card");
+        assert_eq!(bench.reg(IMS), ICR_TXDW, "the end of a send asked for");
         let mut out = [Msg::default(); RX_BUFS + TX_BUFS];
         assert_eq!(taker.collect(&mut out), 0);
         bench.sent(0);
@@ -1221,8 +1308,75 @@ mod tests {
         bench.sent(1);
         assert_eq!(taker.collect(&mut out), 1);
         assert_eq!(out[0].slot, 0);
-        assert_eq!(taker.sleep_with(), IMS_WAKE, "nothing left on the card");
+        assert!(!taker.arm(), "nothing left on the card");
+        assert_eq!(bench.reg(IMC), ICR_TXDW, "and no longer asked for");
         assert_eq!(taker.collect(&mut out), 0);
+    }
+
+    #[test]
+    fn many_frames_on_a_card_whose_thread_sleeps_ask_for_the_end_of_a_send() {
+        let mut bench = Bench::new();
+        let (mut giver, mut taker) = bench.sides();
+        // The card's thread went to sleep with nothing on the card.
+        assert!(!taker.arm());
+        let frames: Vec<Msg> = (0..TX_ARM as u32 - 1).map(|s| tx(s, 60)).collect();
+        giver.give(&frames).unwrap();
+        assert_eq!(
+            bench.reg(IMS),
+            0,
+            "a few frames come back with the next one in"
+        );
+        giver.give(&[tx(TX_ARM as u32 - 1, 60)]).unwrap();
+        assert_eq!(
+            bench.reg(IMS),
+            ICR_TXDW,
+            "half the slots on the card: asked"
+        );
+        // Asked once: the next frame writes nothing.
+        bench.regs[IMS / 4] = 0;
+        giver.give(&[tx(TX_ARM as u32, 60)]).unwrap();
+        assert_eq!(bench.reg(IMS), 0);
+        // The card sent them all: the thread takes them, and stops asking.
+        for i in 0..=TX_ARM {
+            bench.sent(i);
+        }
+        let mut out = [Msg::default(); RX_BUFS + TX_BUFS];
+        assert_eq!(taker.collect(&mut out), TX_ARM + 1);
+        assert!(!taker.arm());
+        assert_eq!(bench.reg(IMC), ICR_TXDW);
+        // And the giver counts from what was taken: a few more ask nothing.
+        bench.regs[IMS / 4] = 0;
+        giver.give(&[tx(0, 60), tx(1, 60)]).unwrap();
+        assert_eq!(bench.reg(IMS), 0);
+    }
+
+    #[test]
+    fn frames_the_card_keeps_for_five_seconds_with_the_link_up_are_a_hang() {
+        let mut bench = Bench::new();
+        let (mut giver, mut taker) = bench.sides();
+        const S: u64 = 1_000_000_000;
+        bench.regs[STATUS / 4] = STATUS_LU;
+        assert!(!taker.tx_hung(0), "nothing on the card");
+        giver.give(&[tx(0, 60), tx(1, 60)]).unwrap();
+        // Counted from when the card's thread first saw them there.
+        assert!(!taker.tx_hung(100 * S));
+        assert!(!taker.tx_hung(104 * S));
+        assert!(taker.tx_hung(105 * S));
+        // One sent is progress: counted again from there.
+        bench.sent(0);
+        let mut out = [Msg::default(); RX_BUFS + TX_BUFS];
+        assert_eq!(taker.collect(&mut out), 1);
+        assert!(!taker.tx_hung(106 * S));
+        assert!(!taker.tx_hung(110 * S));
+        // With the link down the card keeps them, and that is no hang.
+        bench.regs[STATUS / 4] = 0;
+        assert!(!taker.tx_hung(120 * S));
+        bench.regs[STATUS / 4] = STATUS_LU;
+        assert!(!taker.tx_hung(121 * S));
+        assert!(taker.tx_hung(126 * S));
+        bench.sent(1);
+        assert_eq!(taker.collect(&mut out), 1);
+        assert!(!taker.tx_hung(200 * S), "nothing left on the card");
     }
 
     #[test]
