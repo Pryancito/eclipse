@@ -381,22 +381,44 @@ fn a_write_replaces_the_kept_copy() {
 }
 
 #[test]
-fn a_long_write_drops_what_it_covers() {
+fn a_long_write_replaces_what_it_covers_and_is_kept() {
     let (disk, wb) = pair(4 << 20);
     let mut back = vec![0u8; RUN_MAX];
     wb.read_at(0, &mut back).unwrap();
+    wb.mark_verified(0, &back);
     assert_eq!(wb.kept_bytes(), RUN_MAX);
     wb.write_at(0, &vec![7u8; RUN_MAX]).unwrap();
-    assert_eq!(wb.kept_bytes(), 0);
-    wb.read_at(0, &mut back).unwrap();
+    assert_eq!(
+        disk.at(0, RUN_MAX),
+        vec![7u8; RUN_MAX],
+        "straight to the disk"
+    );
+    assert_eq!(wb.kept_bytes(), RUN_MAX, "and kept, the new bytes");
+    assert!(!wb.read_verified(0, &mut back).unwrap(), "unchecked again");
     assert_eq!(back, vec![7u8; RUN_MAX]);
-    assert_eq!(*disk.reads.lock(), 2);
+    assert_eq!(*disk.reads.lock(), 1, "read back from memory");
+}
+
+#[test]
+fn a_long_write_keeps_no_more_than_the_limit() {
+    let disk = Disk::new(8 << 20);
+    let wb = BufferCache::with_limit(disk.clone() as Arc<dyn BlockDevice>, 2 * RUN_MAX);
+    for i in 0..4u64 {
+        wb.write_at(i * RUN_MAX as u64, &vec![i as u8; RUN_MAX])
+            .unwrap();
+    }
+    assert_eq!(wb.kept_bytes(), 2 * RUN_MAX);
+    let mut back = vec![0u8; RUN_MAX];
+    wb.read_at(3 * RUN_MAX as u64, &mut back).unwrap();
+    assert_eq!(back, vec![3u8; RUN_MAX], "the newest are the ones kept");
+    assert_eq!(*disk.reads.lock(), 0);
 }
 
 #[test]
 fn one_long_read_does_not_push_out_what_is_read_again_and_again() {
     let size = CLEAN_LIMIT + (8 << 20);
-    let (disk, wb) = pair(size + (1 << 20));
+    let disk = Disk::new(size + (1 << 20));
+    let wb = BufferCache::with_limit(disk.clone() as Arc<dyn BlockDevice>, CLEAN_LIMIT);
     let mut hot = vec![0u8; 1 << 20];
     // Read twice: protected.
     wb.read_at(0, &mut hot).unwrap();
