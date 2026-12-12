@@ -565,6 +565,9 @@ const NVME_CC: usize = 0x14;
 const NVME_CSTS: usize = 0x1c;
 const NVME_CC_EN: u32 = 1;
 const NVME_CSTS_RDY: u32 = 1;
+/// `CSTS.CFS`: the controller says it has failed, and a shutdown asked of
+/// it may never end (§3.1.6): the reset is what is left.
+const NVME_CSTS_CFS: u32 = 1 << 1;
 /// `CC.SHN` (§3.1.5), and its "normal shutdown"; `CSTS.SHST` (§3.1.6),
 /// and its "shutdown processing complete".
 const NVME_CC_SHN: u32 = 3 << 14;
@@ -916,7 +919,15 @@ impl UserDevice {
         unsafe {
             let cc = reg(NVME_CC).read_volatile();
             let csts = reg(NVME_CSTS).read_volatile();
-            if cc == u32::MAX || cc & NVME_CC_EN == 0 || csts & NVME_CSTS_RDY == 0 {
+            // A failed controller is not asked: it would only spend the whole
+            // bounded wait below -- millions of reads of a register, seconds
+            // on a real bus -- while the next driver's claim runs out of
+            // patience and the disk's requests wait for a driver.
+            if cc == u32::MAX
+                || cc & NVME_CC_EN == 0
+                || csts & NVME_CSTS_RDY == 0
+                || csts & NVME_CSTS_CFS != 0
+            {
                 return false;
             }
             reg(NVME_CC).write_volatile(nvme_cc_shutdown(cc));
@@ -2747,11 +2758,12 @@ mod tests {
         // The reset after it leaves neither bit.
         ctrl.reset();
         assert_eq!(reg(NVME_CC), 0x0046_0000);
-        // Not enabled, not ready, or gone: nothing to shut down, nothing
-        // written.
+        // Not enabled, not ready, failed, or gone: nothing to shut down (or
+        // nothing that would), nothing written.
         for (cc, csts) in [
             (0x0046_0000, NVME_CSTS_RDY),
             (0x0046_0001, 0),
+            (0x0046_0001, NVME_CSTS_RDY | NVME_CSTS_CFS),
             (u32::MAX, u32::MAX),
         ] {
             let (ctrl, reg) = nvme(cc, csts);
