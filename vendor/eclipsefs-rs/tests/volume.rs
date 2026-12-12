@@ -460,10 +460,13 @@ fn profiles_need_their_devices() {
         Err(Error::Unsupported(_))
     ));
     let mut fs = make(&d, Profile::Single, Profile::Single);
-    assert!(matches!(
-        fs.balance(Some(Profile::Raid10), None).unwrap_err(),
-        Error::Unsupported(_)
-    ));
+    // EINVAL, as `btrfs balance start -dconvert=raid10` answers on two
+    // devices; nothing changes.
+    assert_eq!(
+        fs.balance(Some(Profile::Raid10), None).err(),
+        Some(Error::Invalid)
+    );
+    assert_eq!(fs.profiles(), (Profile::Single, Profile::Single));
     // A device of another filesystem is refused at mount.
     let other = disks(1, 32 * MIB);
     let _ = make(&other, Profile::Single, Profile::Dup);

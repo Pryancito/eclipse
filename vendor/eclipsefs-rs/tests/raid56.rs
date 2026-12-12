@@ -313,10 +313,10 @@ fn parity_needs_its_devices() {
         Err(Error::Unsupported(_))
     ));
     let mut fs = make(&d, Profile::Raid5, Profile::Raid1);
-    assert!(matches!(
-        fs.balance(Some(Profile::Raid6), None).unwrap_err(),
-        Error::Unsupported(_)
-    ));
+    assert_eq!(
+        fs.balance(Some(Profile::Raid6), None).err(),
+        Some(Error::Invalid)
+    );
     // The last-but-one device of a RAID5 cannot be removed.
     assert_eq!(
         fs.remove_device(2).err(),

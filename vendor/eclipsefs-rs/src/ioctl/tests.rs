@@ -1874,6 +1874,10 @@ fn balance_converts_profiles_and_guards_metadata_redundancy() {
         None,
     );
     assert_eq!(p.rw_call(root, BTRFS_IOC_BALANCE_V2, &mut b), Err(EINVAL));
+    // Three copies on two devices: EINVAL as on btrfs, and nothing moves.
+    let mut b = balance_args(BTRFS_BALANCE_DATA, Some(BTRFS_BLOCK_GROUP_RAID1C3), None);
+    assert_eq!(p.rw_call(root, BTRFS_IOC_BALANCE_V2, &mut b), Err(EINVAL));
+    assert_eq!(p.fs().profiles(), (Profile::Single, Profile::Dup));
     let mut b = balance_args(BTRFS_BALANCE_RESUME, None, None);
     assert_eq!(p.rw_call(root, BTRFS_IOC_BALANCE_V2, &mut b), Err(ENOTCONN));
     assert_eq!(
