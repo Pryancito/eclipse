@@ -364,25 +364,39 @@ pub fn frame_alloc(frame_count: usize, align_log2: usize) -> Option<PhysAddr> {
         // free RAM on the meter. Linux's own allocator drains them at the same
         // point, for the same reason. Only worth a retry if something moved.
         let moved = frame_drain_percpu();
-        if moved == 0 {
-            // Nothing was parked, so the shortage is real: ask the caches for
-            // the frames instead. A shrinker that drops a cached VMO returns
-            // its pages here, which is why this is worth a try before the
-            // failure is reported. `shrink` allocates nothing and refuses a
-            // nested reclaim, and this path holds no allocator lock.
-            let want = (frame_count << PAGE_BITS).saturating_mul(16);
-            if kernel_hal::shrinker::shrink(want) == 0 {
-                return None;
+        if moved != 0 {
+            log::warn!(
+                "frame_alloc: drained {} frames from the per-CPU lists and retrying \
+                 count={} align_log2={}",
+                moved,
+                frame_count,
+                align_log2,
+            );
+            if let Some(idx) = frame_alloc_from_pool(frame_count, align_log2) {
+                return Some(idx);
             }
-            return frame_alloc_from_pool(frame_count, align_log2);
         }
-        log::warn!(
-            "frame_alloc: drained {} frames from the per-CPU lists and retrying \
-             count={} align_log2={}",
-            moved,
-            frame_count,
-            align_log2,
-        );
+        // Still short: ask the caches for the frames. A shrinker that drops a
+        // cached VMO returns its pages here, which is why this is worth a try
+        // before the failure is reported. `shrink` allocates nothing and
+        // refuses a nested reclaim, and this path holds no allocator lock.
+        //
+        // After a drain that moved something as well, not only when the lists
+        // were empty. They almost never are on a machine with more than one
+        // CPU -- every CPU keeps up to a list of frames -- so with the
+        // shrinkers on the `moved == 0` branch alone, a kernel allocation on a
+        // machine whose RAM sat in the page cache drained a few frames, failed
+        // again, and reported out-of-memory without asking a single cache.
+        let want = (frame_count << PAGE_BITS).saturating_mul(16);
+        if kernel_hal::shrinker::shrink(want) == 0 {
+            return None;
+        }
+        // What the shrinkers freed went through `frame_dealloc`, which parks
+        // up to a list of it on this CPU where the bitmap -- and so every
+        // contiguous request -- cannot see it. Give it back before the retry.
+        if frame_count > 1 || align_log2 != 0 {
+            frame_drain_percpu();
+        }
         frame_alloc_from_pool(frame_count, align_log2)
     });
     if let Some(idx) = start_idx {
