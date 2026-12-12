@@ -69,6 +69,9 @@ struct Shared {
     xhci: Mutex<Xhci>,
     /// The node of each HID, by its index in the controller's list.
     served: Mutex<BTreeMap<usize, &'static Served>>,
+    /// The nodes of HIDs that went, for the same device when it comes
+    /// back.
+    quiet: Mutex<Vec<&'static Served>>,
     /// LED reports to send: (HID, report).
     leds: Mutex<Vec<(usize, u8)>>,
     led_wanted: Condvar,
@@ -80,6 +83,28 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// Serve HID `hid` of the controller, which has just been added.
 fn serve(shared: &'static Shared, hid: usize, info: evdev::Info, place: &str, keyboard: bool) {
+    // A device that went and came back (pulled out and in again, a KVM
+    // switched away and back) gets its node back: a node is never let go
+    // of while the process lives, and a new one each time used up every
+    // /dev/input/event* after a few dozen plugs, and a thread each.
+    let again = {
+        let mut quiet = lock(&shared.quiet);
+        let at = quiet
+            .iter()
+            .position(|s| same_device(lock(&s.dev).info(), &info));
+        at.map(|i| quiet.remove(i))
+    };
+    if let Some(served) = again {
+        println!(
+            "{NAME}: {place} \"{}\" is /dev/{} again",
+            info.name, served.name
+        );
+        if keyboard {
+            watch_leds(shared, served, hid);
+        }
+        lock(&shared.served).insert(hid, served);
+        return;
+    }
     let (node, name) = match evdev::serve_free() {
         Ok(n) => n,
         Err(e) => {
@@ -103,20 +128,7 @@ fn serve(shared: &'static Shared, hid: usize, info: evdev::Info, place: &str, ke
         dev: Mutex::new(Evdev::new(info, evdev::now)),
     }));
     if keyboard {
-        // LEDs the keyboard's readers light, as the keyboard has them.
-        let mut lit = [false; 3];
-        lock(&served.dev).send_with(Box::new(move |out| {
-            let before = lit;
-            for &(kind, code, value) in out {
-                if kind == EV_LED && (code as usize) < lit.len() {
-                    lit[code as usize] = value != 0;
-                }
-            }
-            if lit != before {
-                lock(&shared.leds).push((hid, usbhid::led_report(&lit)));
-                shared.led_wanted.notify_one();
-            }
-        }));
+        watch_leds(shared, served, hid);
     }
     lock(&shared.served).insert(hid, served);
     std::thread::spawn(move || {
@@ -126,6 +138,35 @@ fn serve(shared: &'static Shared, hid: usize, info: evdev::Info, place: &str, ke
             served.name
         ));
     });
+}
+
+/// Whether a quiet node was served for the device `info` says: the same
+/// name, identity, place and codes.
+fn same_device(a: &evdev::Info, b: &evdev::Info) -> bool {
+    a.name == b.name && a.id == b.id && a.phys == b.phys && a.bits == b.bits
+}
+
+/// The LEDs the readers of keyboard `hid`'s node light, as the keyboard
+/// has them; the ones lit already (a node served again) at once.
+fn watch_leds(shared: &'static Shared, served: &'static Served, hid: usize) {
+    let mut dev = lock(&served.dev);
+    let mut lit = [0u16, 1, 2].map(|code| dev.led(code));
+    if lit.iter().any(|&on| on) {
+        lock(&shared.leds).push((hid, usbhid::led_report(&lit)));
+        shared.led_wanted.notify_one();
+    }
+    dev.send_with(Box::new(move |out| {
+        let before = lit;
+        for &(kind, code, value) in out {
+            if kind == EV_LED && (code as usize) < lit.len() {
+                lit[code as usize] = value != 0;
+            }
+        }
+        if lit != before {
+            lock(&shared.leds).push((hid, usbhid::led_report(&lit)));
+            shared.led_wanted.notify_one();
+        }
+    }));
 }
 
 /// Drive the device on `port`, and serve what it has.
@@ -229,6 +270,16 @@ fn service(shared: &'static Shared) -> bool {
     if gone_any {
         kick_disks();
     }
+    // Before what was added is served: the device may be one that came
+    // back.
+    for s in quiet {
+        {
+            let mut d = lock(&s.dev);
+            d.release_keys();
+            evdev::tell(&s.node, &mut d);
+        }
+        lock(&shared.quiet).push(s);
+    }
     for (hid, info, place, keyboard) in added {
         serve(shared, hid, info, &place, keyboard);
     }
@@ -243,11 +294,6 @@ fn service(shared: &'static Shared) -> bool {
             d.feed(kind, code, value);
         }
         d.feed(EV_SYN, SYN_REPORT, 0);
-        evdev::tell(&s.node, &mut d);
-    }
-    for s in quiet {
-        let mut d = lock(&s.dev);
-        d.release_keys();
         evdev::tell(&s.node, &mut d);
     }
     pending
@@ -724,6 +770,7 @@ fn main() {
         dma32,
         xhci: Mutex::new(x),
         served: Mutex::new(BTreeMap::new()),
+        quiet: Mutex::new(Vec::new()),
         leds: Mutex::new(Vec::new()),
         led_wanted: Condvar::new(),
     }));
@@ -817,6 +864,16 @@ mod tests {
         assert_eq!(holds(0, max).count(), 0);
         assert!(max.is_multiple_of(blk::SECTOR));
         assert!(xhci::command_bytes(4) >= blk::DATA_MAX, "SuperSpeed");
+    }
+
+    #[test]
+    fn a_keyboard_back_on_its_port_is_the_same_device_and_another_is_not() {
+        let kbd = usbhid::keyboard_info("Kbd", "usb-xhci0-3/input0", [1, 2, 3]);
+        assert!(same_device(&kbd, &kbd.clone()));
+        let elsewhere = usbhid::keyboard_info("Kbd", "usb-xhci0-4/input0", [1, 2, 3]);
+        assert!(!same_device(&kbd, &elsewhere));
+        let mouse = usbhid::boot_mouse().info("Kbd", "usb-xhci0-3/input0", [1, 2, 3]);
+        assert!(!same_device(&kbd, &mouse));
     }
 
     #[test]

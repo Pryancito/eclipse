@@ -382,6 +382,11 @@ impl Evdev {
         bit(&self.key, code as usize)
     }
 
+    /// Whether LED `code` is lit now.
+    pub fn led(&self, code: u16) -> bool {
+        bit(&self.led, code as usize)
+    }
+
     /// The device is gone: every key and button still down goes up, in a
     /// frame of its own, as Linux's `input_dev_release_keys` does when a
     /// device goes away. Without it a reader that repeats keys (a
