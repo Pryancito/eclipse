@@ -475,6 +475,19 @@ impl LinuxProcessInner {
     /// parent's sockets from the parent's own event loop.
     ///
     /// `closed` must already be out of `files`.
+    /// [`Self::epoll_forget_plan`] for one closed descriptor, allocating
+    /// nothing in the common case of a table with no epoll in it.
+    pub(super) fn epoll_forget_one(
+        &self,
+        fd: FileDesc,
+        file: &Arc<dyn FileLike>,
+    ) -> EpollForgetPlan {
+        if self.epoll_fds.is_empty() {
+            return self.epoll_forget_plan(Vec::new());
+        }
+        self.epoll_forget_plan(alloc::vec![(fd, file.clone())])
+    }
+
     pub(super) fn epoll_forget_plan(
         &self,
         closed: Vec<(FileDesc, Arc<dyn FileLike>)>,

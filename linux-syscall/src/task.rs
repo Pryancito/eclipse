@@ -1795,20 +1795,11 @@ impl Syscall<'_> {
         // `do_close_on_exec` closes through `filp_close`, which drops the
         // process's POSIX record locks on each file it closes, as `close(2)`
         // does (`locks_remove_posix`).
-        if let Ok(files) = proc.get_files() {
-            let pid = self.zircon_process().id();
-            for (fd, f) in files {
-                if proc.fd_cloexec(fd).unwrap_or(false) {
-                    if let Ok(meta) = f.metadata() {
-                        linux_object::fs::record_lock::release_file_owner(
-                            (meta.dev, meta.inode),
-                            pid,
-                        );
-                    }
-                }
-            }
-        }
-        proc.remove_cloexec_files();
+        // Over the files the sweep removes, not a clone of the whole table.
+        let pid = self.zircon_process().id();
+        proc.remove_cloexec_files_with(|f| {
+            linux_object::fs::record_lock::release_on_close(&**f, pid)
+        });
         // POSIX: caught signals are reset to their default disposition across
         // exec (SIG_IGN stays). Otherwise the child keeps inherited handler
         // addresses and a delivered signal jumps into stale handler code.

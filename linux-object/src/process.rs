@@ -3000,9 +3000,7 @@ impl LinuxProcess {
                 inner.note_fd_freed(fd, &f);
                 removed = Some(f);
             }
-            let forget = removed
-                .as_ref()
-                .map(|f| inner.epoll_forget_plan(vec![(fd, f.clone())]));
+            let forget = removed.as_ref().map(|f| inner.epoll_forget_one(fd, f));
             (removed, forget)
         };
         // Dropped first: the plan's run may collect unix sockets (`gc`).
@@ -3033,6 +3031,17 @@ impl LinuxProcess {
 
     /// Close all file descriptors between `first` and `last`.
     pub fn close_range(&self, first: FileDesc, last: FileDesc) {
+        self.close_range_with(first, last, |_| {})
+    }
+
+    /// [`Self::close_range`], showing `closing` each file it removed, after
+    /// the table lock is released (`close_range(2)` drops record locks).
+    pub fn close_range_with(
+        &self,
+        first: FileDesc,
+        last: FileDesc,
+        mut closing: impl FnMut(&Arc<dyn FileLike>),
+    ) {
         // Collect the removed files and drop them only after `inner` is
         // released — see `close_file` for the re-entrancy deadlock this avoids.
         let (removed, forget): (Vec<(FileDesc, Arc<dyn FileLike>)>, _) = {
@@ -3053,6 +3062,7 @@ impl LinuxProcess {
             (removed, forget)
         };
         for (fd, f) in removed {
+            closing(&f);
             // DRM diagnostics: see fs::drm_fd_desc.
             if let Some(desc) = crate::fs::drm_fd_desc(&f) {
                 debug!("[drm] fd {:?} ({}) closed by close_range", fd, desc);
@@ -4182,6 +4192,12 @@ impl LinuxProcess {
 
     /// Close file that FD_CLOEXEC is set
     pub fn remove_cloexec_files(&self) {
+        self.remove_cloexec_files_with(|_| {})
+    }
+
+    /// [`Self::remove_cloexec_files`], showing `closing` each file it
+    /// removed, after the table lock is released.
+    pub fn remove_cloexec_files_with(&self, mut closing: impl FnMut(&Arc<dyn FileLike>)) {
         // Remove under the lock, DROP outside it — see `close_file` for the
         // re-entrancy deadlock this avoids.
         type RemovedFds = Vec<(FileDesc, Arc<dyn FileLike>)>;
@@ -4208,6 +4224,7 @@ impl LinuxProcess {
             (removed, forget, inner.execute_path.clone())
         };
         for (fd, f) in removed {
+            closing(&f);
             // DRM diagnostics: removal of a DRM/dmabuf fd — see
             // fs::drm_fd_desc. debug level: this is NORMAL CLOEXEC behavior
             // (it fires on every execve of a process holding DRM fds); it
