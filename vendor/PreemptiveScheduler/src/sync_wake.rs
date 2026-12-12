@@ -146,11 +146,12 @@ fn take() -> Option<(usize, usize, usize)> {
 /// Never waits for a lock: both are `try_lock`, for the deadlock discipline
 /// `runtime::steal_task_inner` describes, and a busy lock is a miss.
 ///
-/// `kept`: the wake was kept from a halted owner (`SCHED=eclipse` rule 1),
-/// so that owner is taken from even though it sleeps: nobody woke it.
-pub(crate) fn take_task(kept: bool) -> Option<(Key, Arc<Task>, Arc<WakerRef>)> {
+/// `kept`: the CPU a wake was kept from (`SCHED=eclipse` rule 1), which is
+/// taken from even though it sleeps: nobody woke it. Any other halted owner
+/// was sent its wake and runs the task itself.
+pub(crate) fn take_task(kept: Option<usize>) -> Option<(Key, Arc<Task>, Arc<WakerRef>)> {
     let (page, idx, owner) = take()?;
-    if !kept && crate::runtime::cpu_is_sleeping(owner) {
+    if kept != Some(owner) && crate::runtime::cpu_is_sleeping(owner) {
         return None;
     }
     let taken = crate::runtime::try_take_slot_from(owner, page, idx);

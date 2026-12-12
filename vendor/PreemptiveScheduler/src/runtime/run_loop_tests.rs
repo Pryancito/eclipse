@@ -979,3 +979,41 @@ fn un_aviso_sin_marcos_aparcados_no_queda_debido_con_la_cola_llena() {
     assert!(seen.iter().all(|&b| !b), "a stale kick stayed owed: {:?}", seen);
     assert!(!weak_kick_pending(), "and the run loop dropped it");
 }
+
+/// Rule 1: the poll keeps A's wake from halted CPU 1, then wakes B on busy
+/// CPU 2 and blocks. The sync pick takes B (the hint names the last wake),
+/// so CPU 1 is still owed its interrupt: it used to sleep on with A.
+#[test]
+fn la_regla_1_envia_lo_guardado_si_la_toma_sincrona_es_de_otra_cpu() {
+    let w = World::new(0b111, 0);
+    let l = log();
+    let a = parked_on_1(&l, true);
+    let b = Arc::new(Mutex::new(None));
+    spawn_task(sleeper(&l, "b", &b, true), None, Some(2), None);
+    run_no_halt(2);
+    w.rules.sleeping(0b010);
+    w.rules.ipis(); // what the setup sent
+    set_eclipse_rules(true, false, false, false);
+    crate::eclipse_rules::skip_controls_for_test(0);
+    let l2 = l.clone();
+    spawn_task(
+        core::future::poll_fn(move |_| {
+            l2.lock().unwrap().push(("waker", here()));
+            trust_me(my_id());
+            a.lock().unwrap().as_ref().unwrap().0.wake_by_ref();
+            b.lock().unwrap().as_ref().unwrap().0.wake_by_ref();
+            Poll::<()>::Pending
+        }),
+        None,
+        Some(0),
+        None,
+    );
+    run_no_halt(0);
+    assert_eq!(entries(&l), [("waker", 0), ("b", 0)], "B was the sync pick");
+    assert!(
+        w.rules.ipis().contains(&1),
+        "the halted CPU 1 was sent the wake it was kept from"
+    );
+    let (_, _, _, kept, late, _, _) = crate::eclipse_rules::eclipse_rule_stats();
+    assert_eq!((kept, late), (1, 1));
+}

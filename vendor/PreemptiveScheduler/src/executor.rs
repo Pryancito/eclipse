@@ -2895,11 +2895,19 @@ impl Executor {
             last_rescued = task_info.is_some();
             let mut sync_took = false;
             if task_info.is_none() && core::mem::take(&mut sync_after_block) {
-                task_info = crate::sync_wake::take_task(kept_wake.is_some());
+                task_info = crate::sync_wake::take_task(kept_wake);
                 sync_took = task_info.is_some();
             }
             if let Some(owner) = kept_wake.take() {
-                if sync_took {
+                // Taken only if the task taken is the kept wake's: the same
+                // poll may have woken a second task, on a busy CPU, after
+                // the kept one, and the hint names the last wake. Taking
+                // that one leaves the halted CPU asleep with its task.
+                if sync_took
+                    && task_info
+                        .as_ref()
+                        .is_some_and(|(_, _, w)| w.owner_cpu() == owner)
+                {
                     crate::eclipse_rules::note_kept_outcome(true);
                 } else {
                     crate::eclipse_rules::note_kept_late();
