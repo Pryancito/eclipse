@@ -946,3 +946,36 @@ fn los_interruptores_del_arranque_hacen_lo_que_dicen() {
     sched_yield_until_kicked();
     assert!(crate::arch::intr_get());
 }
+
+/// A kick for a wait that is already over (nobody parked here), on a CPU
+/// whose queue never drains: it used to stay set, and `turn_owed_here`
+/// kept a vCPU out of its guest for good.
+#[test]
+fn un_aviso_sin_marcos_aparcados_no_queda_debido_con_la_cola_llena() {
+    let _w = World::new(0b1, 0);
+    publish_weak_waiting(0);
+    let owed = Arc::new(Mutex::new(Vec::new()));
+    let o = owed.clone();
+    let mut polls = 0;
+    kick_weak_turn(0);
+    assert!(!turn_owed_here(), "nothing parked: no turn is owed");
+    spawn_task(
+        core::future::poll_fn(move |cx| {
+            o.lock().unwrap().push(turn_owed_here());
+            polls += 1;
+            if polls > 50 {
+                stop();
+                return Poll::Ready(());
+            }
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }),
+        None,
+        Some(0),
+        None,
+    );
+    run_no_halt(0);
+    let seen = owed.lock().unwrap().clone();
+    assert!(seen.iter().all(|&b| !b), "a stale kick stayed owed: {:?}", seen);
+    assert!(!weak_kick_pending(), "and the run loop dropped it");
+}

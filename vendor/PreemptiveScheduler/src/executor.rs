@@ -2765,6 +2765,12 @@ impl Executor {
             // ordinary pass.
             let overdue = if waiting == 0 {
                 weak_turn_at = None;
+                // A kick with no frame parked here is for a wait that is
+                // over. The idle branch drops it too, but a queue that
+                // never drains never gets there, and a kick left standing
+                // is a turn owed for good (`runtime::turn_owed_here`). One
+                // relaxed load of this CPU's own line when nothing was asked.
+                let _ = crate::runtime::take_weak_kick();
                 false
             } else {
                 let now = crate::runtime::now_ns_pub();
