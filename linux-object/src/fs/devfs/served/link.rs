@@ -264,8 +264,15 @@ impl Link {
     /// the readiness. How many messages there were; the server going is
     /// [`is_dead`](Self::is_dead) afterwards.
     pub fn pump(&self) -> usize {
-        let Some(fifo) = self.fifo.lock().clone() else {
-            return 0;
+        // Nothing to read, as on most looks: no reference taken and no
+        // buffer cleared, as the fs link does. A caller told 0 looks again
+        // or sleeps on these same signals, so a reply landing just after is
+        // not lost; a FIFO with nothing to read and its peer there answers
+        // `SHOULD_WAIT`, which is 0 too.
+        const ANY: Signal = Signal::READABLE.union(Signal::PEER_CLOSED);
+        let fifo = match self.fifo.lock().as_ref() {
+            Some(f) if f.signal().intersects(ANY) => f.clone(),
+            _ => return 0,
         };
         let mut back = [0u8; MSG * SLOTS];
         let n = match fifo.read(MSG, &mut back, SLOTS) {
