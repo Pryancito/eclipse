@@ -556,6 +556,21 @@ impl Exception {
         }
     }
 
+    /// Whether any handler [`handle`](Self::handle) would offer this
+    /// exception to has a channel bound right now: the same walk, without
+    /// sending anything.
+    pub fn may_be_handled(self: &Arc<Self>) -> bool {
+        match self.type_ {
+            ExceptionType::ProcessStarting | ExceptionType::User => {
+                JobDebuggerIterator::new(self.thread.proc().job()).any(|e| e.has_channel())
+            }
+            ExceptionType::ThreadStarting | ExceptionType::ThreadExiting => {
+                self.thread.proc().debug_exceptionate().has_channel()
+            }
+            _ => ExceptionateIterator::new(self).any(|e| e.has_channel()),
+        }
+    }
+
     /// Hand this exception to one handler, saying which kind of channel it is
     /// going out on **before** the packet can be read.
     ///
