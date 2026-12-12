@@ -248,7 +248,18 @@ hal_fn_impl! {
         fn flush_tlb(vaddr: Option<VirtAddr>) {
             unsafe {
                 if let Some(vaddr) = vaddr {
-                    asm::sfence_vma(0, vaddr)
+                    // `rs2 = x0`: every address space, global entries
+                    // included. `riscv::asm::sfence_vma(0, vaddr)` put the
+                    // 0 in a *register*, which the spec reads as "ASID 0
+                    // only, and not global entries" -- and every kernel
+                    // mapping is global (`pt_clone_kernel_space` copies the
+                    // kernel's G entries into each user table), so a kernel
+                    // page unmapped or reprotected through here stayed in
+                    // the TLB of every hart that had used it. Also wrong for
+                    // user pages under any nonzero ASID. QEMU flushes the
+                    // page regardless of ASID and G, which is why it never
+                    // showed.
+                    core::arch::asm!("sfence.vma {0}, zero", in(reg) vaddr, options(nostack))
                 } else {
                     asm::sfence_vma_all();
                 }
