@@ -1525,6 +1525,25 @@ impl CowFs {
         prealloc: bool,
         known: Option<Vec<Ext>>,
     ) -> Result<()> {
+        // Those that overlap, and the one that holds block `lblk - 1`.
+        let known = known.map(|all| {
+            let before = lblk.checked_sub(1).and_then(|b| {
+                all.iter()
+                    .find(|e| e.lblk <= b && b < e.lblk + e.blocks)
+                    .copied()
+            });
+            let over: Vec<Ext> = all
+                .into_iter()
+                .filter(|e| e.lblk + e.blocks > lblk && e.lblk < lblk + n)
+                .collect();
+            (over, before)
+        });
+        if let Some(([e], before)) = known.as_ref().map(|(o, b)| (o.as_slice(), *b)) {
+            if self.map_inside(ino, inode, lblk, n, pblk, prealloc, *e, before)? {
+                return Ok(());
+            }
+        }
+        let known = known.map(|(over, _)| over);
         let left = self.unmap_known(ino, inode, lblk, lblk + n, known)?;
         // Blocks of another owner (a reflink) are more than the log
         // follows.
@@ -1535,6 +1554,109 @@ impl CowFs {
         let r = self.map_new(ino, inode, lblk, n, pblk, prealloc, left);
         self.log.in_extents = was;
         r
+    }
+
+    /// [`map`](Self::map) of `lblk..lblk+n` inside the one extent `e` that
+    /// maps it now, which starts before it: the cut `e`, the rest of `e`
+    /// past the range and the new extent are three items next to each
+    /// other, put in with one walk down the tree
+    /// ([`Store::modify_many`](crate::btree::Store::modify_many)) instead of
+    /// three. `false`, with nothing changed, when that does not apply; the
+    /// caller then maps the usual way.
+    ///
+    /// The same items, the same log records and the same references as the
+    /// usual way: the old blocks are let go once the items no longer point
+    /// at them, as there.
+    #[allow(clippy::too_many_arguments)]
+    fn map_inside(
+        &mut self,
+        ino: u64,
+        inode: &mut InodeItem,
+        lblk: u64,
+        n: u64,
+        pblk: u64,
+        prealloc: bool,
+        e: Ext,
+        before: Option<Ext>,
+    ) -> Result<bool> {
+        let end = e.lblk + e.blocks;
+        if prealloc || e.prealloc || e.z.is_some() || e.lblk > lblk || end < lblk + n {
+            return Ok(false);
+        }
+        // What `unmap_left` and `map_new` would leave: the extent before
+        // `lblk` (`e` cut there, or the one ending there), grown by the new
+        // blocks when they follow it on disk, else the new extent on its
+        // own; and what is left of `e` past the range.
+        let left = if e.lblk < lblk {
+            Some(Ext {
+                blocks: lblk - e.lblk,
+                ..e
+            })
+        } else {
+            before.filter(|p| p.lblk + p.blocks == lblk)
+        };
+        let joins = left.filter(|p| {
+            p.z.is_none()
+                && !p.prealloc
+                && p.pblk + p.blocks == pblk
+                && p.blocks + n <= MAX_EXTENT_BLOCKS
+        });
+        let mut ops = Vec::with_capacity(3);
+        match (joins, e.lblk < lblk) {
+            (Some(p), true) => {
+                ops.push((
+                    Self::ext_key(ino, p.lblk),
+                    Op::Upsert(Ext::item(p.pblk, p.blocks + n, false)),
+                ));
+            }
+            (Some(p), false) => {
+                ops.push((
+                    Self::ext_key(ino, p.lblk),
+                    Op::Upsert(Ext::item(p.pblk, p.blocks + n, false)),
+                ));
+                ops.push((Self::ext_key(ino, lblk), Op::Delete));
+            }
+            (None, true) => {
+                ops.push((
+                    Self::ext_key(ino, e.lblk),
+                    Op::Upsert(e.piece(e.lblk, lblk)),
+                ));
+                ops.push((
+                    Self::ext_key(ino, lblk),
+                    Op::Insert(Ext::item(pblk, n, false)),
+                ));
+            }
+            (None, false) => {
+                ops.push((
+                    Self::ext_key(ino, lblk),
+                    Op::Upsert(Ext::item(pblk, n, false)),
+                ));
+            }
+        }
+        if end > lblk + n {
+            ops.push((
+                Self::ext_key(ino, lblk + n),
+                Op::Insert(e.piece(lblk + n, end)),
+            ));
+        }
+        let keys: Vec<Key> = ops.iter().map(|(k, _)| *k).collect();
+        if !self.st.modify_many(&mut self.sp, &mut self.fs_root, ops)? {
+            return Ok(false);
+        }
+        // The log as `unmap_left` and `map` keep it.
+        self.log_range(ino, lblk, lblk + n);
+        let was = core::mem::replace(&mut self.log.in_extents, true);
+        for k in &keys {
+            self.log_item(k);
+        }
+        self.log.in_extents = was;
+        if !self.sp.private_fresh(pblk, n) {
+            self.log_full(ino);
+        }
+        self.sp_decref(e.pblk + (lblk - e.lblk), n)?;
+        // Out and back in: the blocks the file holds are as many.
+        inode.nbytes = inode.nbytes.saturating_sub(n * BS) + n * BS;
+        Ok(true)
     }
 
     /// The item part of [`map`](Self::map), once `lblk..lblk+n` is unmapped.
@@ -1931,7 +2053,10 @@ impl CowFs {
                 break;
             }
             let chunk_end = (lb + WRITE_CHUNK).min(last);
-            let exts = self.extents(ino, lb, chunk_end)?;
+            // From the block before: the extent ending at `lb` is what a
+            // new extent there may continue ([`map_inside`](Self::map_inside)),
+            // found by the same walk.
+            let exts = self.extents(ino, lb.saturating_sub(1), chunk_end)?;
             // The extent covering `lb`, if any.
             let cur = exts
                 .iter()
@@ -1995,14 +2120,9 @@ impl CowFs {
                 self.sp.csums.insert(pblk + i as u64, c);
             }
             if in_place.is_none() {
-                // What is mapped there now: `exts` covers it, and nothing
-                // since has changed the file's extents.
-                let known = exts
-                    .iter()
-                    .filter(|e| e.lblk + e.blocks > lb && e.lblk < lb + got)
-                    .copied()
-                    .collect();
-                self.map_known(ino, inode, lb, got, pblk, false, Some(known))?;
+                // What is mapped there now, and just before: `exts` covers
+                // it, and nothing since has changed the file's extents.
+                self.map_known(ino, inode, lb, got, pblk, false, Some(exts))?;
             }
             written_to = t;
             lb += got;
@@ -2988,6 +3108,92 @@ impl CowFs {
         stored?;
         committed?;
         Ok(n)
+    }
+
+    /// [`write_l`](Self::write_l) of several runs of one file, the inode
+    /// read and stored once rather than once a run: random 4 KiB writes
+    /// kept by the kernel come here a few dozen at a time, and the inode
+    /// item was a tenth of each.
+    ///
+    /// The inode item is stored before any commit, so a transaction never
+    /// holds extents its inode does not count; a commit falls due between
+    /// runs as it would between calls of `write_l`, and after a short
+    /// write (one that ran the metadata reserve down) the commit comes
+    /// before the rest is written.
+    fn write_many_l(
+        &mut self,
+        ino: u64,
+        runs: &[(u64, &[u8])],
+        at: Option<(u64, u32)>,
+    ) -> Result<()> {
+        let mut held: Option<InodeItem> = None;
+        for &(offset, data) in runs {
+            let mut done = 0;
+            while done < data.len() {
+                let (off, rest) = (offset + done as u64, &data[done..]);
+                let r = self.growable().and_then(|()| match held.take() {
+                    Some(i) => Ok(i),
+                    None => self.inode(ino),
+                });
+                let mut i = r?;
+                let checks = (|| {
+                    match i.kind() {
+                        FileKind::Dir => return Err(Error::IsDir),
+                        FileKind::Regular => {}
+                        _ => return Err(Error::Invalid),
+                    }
+                    crate::file_end(off, rest.len() as u64)?;
+                    permit(immutable(&i) || frozen(&i) && off != i.size)?;
+                    let (from, to) = (off / BS, (off + rest.len() as u64).div_ceil(BS));
+                    let holes = to - from - self.mapped(ino, from, to)?;
+                    self.charge(holes)
+                })();
+                let r = checks.and_then(|()| self.write_data(ino, &mut i, off, rest));
+                match r {
+                    Ok(0) => {
+                        // Nothing written and no error: stop rather than ask
+                        // again for ever.
+                        self.put_inode(ino, i)?;
+                        self.commit()?;
+                        return Err(Error::NoSpace);
+                    }
+                    Ok(n) => {
+                        let now = at.unwrap_or_else(|| self.now());
+                        i.mtime = now;
+                        i.ctime = now;
+                        done += n;
+                        self.pending_ops += 1;
+                        if done < data.len() || self.commit_wanted() {
+                            self.put_inode(ino, i)?;
+                            self.commit()?;
+                        } else {
+                            held = Some(i);
+                        }
+                    }
+                    Err(e) => {
+                        // As `write_l`: what was written is stored.
+                        let stored = self.put_inode(ino, i);
+                        let committed = self.commit();
+                        stored?;
+                        committed?;
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        if let Some(i) = held {
+            self.put_inode(ino, i)?;
+            self.commit()?;
+        }
+        Ok(())
+    }
+
+    /// Whether [`commit`](Self::commit) would commit now.
+    fn commit_wanted(&self) -> bool {
+        !self.nested
+            && (self.commit_due()
+                || self.st.dirty_count() >= DIRTY_NODES_LIMIT
+                || self.sp.csums.len() >= PENDING_SUMS_LIMIT)
     }
 
     fn truncate_l(&mut self, ino: u64, new_size: u64) -> Result<()> {
@@ -4641,6 +4847,20 @@ impl CowFs {
     ) -> Result<usize> {
         let ino = self.at_rw(h)?;
         self.write_l(ino, offset, data, Some(at))
+    }
+
+    /// [`write`](Self::write) of every run of `runs`, in order, whole,
+    /// with `at` (if given) as the modification and change time as for
+    /// [`write_at_time`](Self::write_at_time); see
+    /// [`write_many_l`](Self::write_many_l).
+    pub fn write_many(
+        &mut self,
+        h: u64,
+        runs: &[(u64, &[u8])],
+        at: Option<(u64, u32)>,
+    ) -> Result<()> {
+        let ino = self.at_rw(h)?;
+        self.write_many_l(ino, runs, at)
     }
 
     pub fn truncate(&mut self, h: u64, new_size: u64) -> Result<()> {

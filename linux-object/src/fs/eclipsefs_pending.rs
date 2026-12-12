@@ -336,45 +336,79 @@ impl Pending {
     }
 }
 
-/// The bytes kept of file `ino` into `fs`, in runs of written bytes.
+/// The bytes kept of file `ino` into `fs`, in runs of written bytes, given
+/// [`RUN_MAX`] bytes at a time to one call ([`EclipseFS::write_many`]): the
+/// inode is read and stored once a batch, not once a run, and no buffer is
+/// longer than that (the kernel heap takes no big allocation).
 fn write_out(fs: &mut EclipseFS, ino: u64, kept: &Kept) -> eclipsefs::Result<()> {
-    let mut run: Vec<u8> = Vec::new();
-    let mut run_at = 0u64;
-    let flush = |fs: &mut EclipseFS, run: &mut Vec<u8>, at: u64| -> eclipsefs::Result<()> {
-        if !run.is_empty() {
-            let mut done = 0;
-            while done < run.len() {
-                // The time of the last kept write, not of this flush: a
-                // file written before another must not look newer because
-                // its batch went in later (make compares them).
-                done += fs.write_at_time(ino, at + done as u64, &run[done..], kept.mtime)?;
-            }
-            run.clear();
-        }
-        Ok(())
+    let mut batch = Batch {
+        bytes: Vec::new(),
+        runs: Vec::new(),
+        // The time of the last kept write, not of this flush: a file
+        // written before another must not look newer because its batch
+        // went in later (make compares them).
+        at: kept.mtime,
     };
     for (&index, page) in &kept.pages {
         let base = index * PAGE as u64;
         if page.full() {
-            if run.is_empty() || run_at + run.len() as u64 != base || run.len() >= RUN_MAX {
-                flush(fs, &mut run, run_at)?;
-                run_at = base;
-            }
-            run.extend_from_slice(page.bytes(0, PAGE));
+            batch.push(fs, ino, base, page.bytes(0, PAGE))?;
             continue;
         }
         for (i, j) in page.runs(0, PAGE) {
-            let at = base + i as u64;
-            if run.is_empty() || run_at + run.len() as u64 != at || run.len() >= RUN_MAX {
-                flush(fs, &mut run, run_at)?;
-                run_at = at;
-            }
-            run.extend_from_slice(page.bytes(i, j));
+            batch.push(fs, ino, base + i as u64, page.bytes(i, j))?;
         }
     }
     // The size needs nothing of its own: it is the file's, which the
     // filesystem has, or the end of a kept byte, which these writes set.
-    flush(fs, &mut run, run_at)
+    batch.write(fs, ino)
+}
+
+/// Runs of one file on their way to [`EclipseFS::write_many`].
+struct Batch {
+    bytes: Vec<u8>,
+    /// `(offset, start, end)`: `bytes[start..end]` goes at `offset`.
+    runs: Vec<(u64, usize, usize)>,
+    /// The file's modification time they leave.
+    at: (u64, u32),
+}
+
+impl Batch {
+    /// Add `data` for `at`, continuing the last run when it ends there.
+    fn push(
+        &mut self,
+        fs: &mut EclipseFS,
+        ino: u64,
+        at: u64,
+        data: &[u8],
+    ) -> eclipsefs::Result<()> {
+        if self.bytes.len() + data.len() > RUN_MAX {
+            self.write(fs, ino)?;
+        }
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(data);
+        match self.runs.last_mut() {
+            Some((o, s, e)) if *o + (*e - *s) as u64 == at && *e == start => *e = self.bytes.len(),
+            _ => self.runs.push((at, start, self.bytes.len())),
+        }
+        Ok(())
+    }
+
+    /// Write what is batched, and start over.
+    fn write(&mut self, fs: &mut EclipseFS, ino: u64) -> eclipsefs::Result<()> {
+        if self.runs.is_empty() {
+            return Ok(());
+        }
+        let runs: Vec<(u64, &[u8])> = self
+            .runs
+            .iter()
+            .map(|&(o, s, e)| (o, &self.bytes[s..e]))
+            .collect();
+        let r = fs.write_many(ino, &runs, Some(self.at));
+        self.bytes.clear();
+        self.runs.clear();
+        r
+    }
 }
 
 #[cfg(test)]
