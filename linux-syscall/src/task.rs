@@ -1696,10 +1696,10 @@ impl Syscall<'_> {
         // arguments. `info!`/`debug!` are filtered out at the default WARN
         // level and never reach the ring, so use the unconditional klog path.
         kernel_hal::klog_info!(
-            "EXECVE[{}] {:?} argv={:?}",
+            "EXECVE[{}] {:?} argv={}",
             self.zircon_process().id(),
             path_str,
-            args
+            exec_args::argv_for_log(&args)
         );
         if args[0].is_empty() {
             warn!("execve: argv[0] is empty for path {:?}", path_str);
