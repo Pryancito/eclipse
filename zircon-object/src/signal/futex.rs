@@ -92,8 +92,10 @@ impl Futex {
     /// check-and-enqueue straddles the move.
     pub fn retarget(&self, value: &'static AtomicI32) {
         let _queue = self.inner.lock();
-        self.value
-            .store(value as *const AtomicI32 as *mut AtomicI32, Ordering::Release);
+        self.value.store(
+            value as *const AtomicI32 as *mut AtomicI32,
+            Ordering::Release,
+        );
     }
 
     /// For a report on a wait that has gone on too long: the word as it is
@@ -1442,7 +1444,11 @@ mod tests {
                 futex: source.clone(),
             }),
         });
-        source.inner.lock().waiter_queue.push_back(cancelled.clone());
+        source
+            .inner
+            .lock()
+            .waiter_queue
+            .push_back(cancelled.clone());
         let (_live, live) = queue_waiter(&source, 1, None);
 
         // The other side of the race, as `FutexFuture::drop` runs it: the
@@ -1463,7 +1469,10 @@ mod tests {
             })
         };
         locked_rx.recv().unwrap();
-        assert_eq!(source.requeue(1, 1, requeue_count, &target, None, true), Ok(1));
+        assert_eq!(
+            source.requeue(1, 1, requeue_count, &target, None, true),
+            Ok(1)
+        );
         dropper.join().unwrap();
         assert_eq!(cancelled_counter.count(), 0);
         assert_eq!(live.count(), 1, "the wake reaches the live waiter");

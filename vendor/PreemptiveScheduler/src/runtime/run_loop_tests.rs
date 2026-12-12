@@ -976,7 +976,11 @@ fn un_aviso_sin_marcos_aparcados_no_queda_debido_con_la_cola_llena() {
     );
     run_no_halt(0);
     let seen = owed.lock().unwrap().clone();
-    assert!(seen.iter().all(|&b| !b), "a stale kick stayed owed: {:?}", seen);
+    assert!(
+        seen.iter().all(|&b| !b),
+        "a stale kick stayed owed: {:?}",
+        seen
+    );
     assert!(!weak_kick_pending(), "and the run loop dropped it");
 }
 
@@ -1079,6 +1083,10 @@ fn tras_una_parada_larga_los_marcos_reciben_un_solo_turno() {
     set_weak_halt(saved);
     assert_eq!(entries(&l), [("end", 0)]);
     let (_, yields2, turns2) = crate::executor::sched_stats();
-    assert_eq!((yields2 - yields) + (turns2 - turns), 1, "one turn after the halt");
+    assert_eq!(
+        (yields2 - yields) + (turns2 - turns),
+        1,
+        "one turn after the halt"
+    );
     GLOBAL_RUNTIME.force(0).lock().weak_executors.clear();
 }
