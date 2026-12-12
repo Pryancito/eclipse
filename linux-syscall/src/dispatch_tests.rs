@@ -1543,3 +1543,20 @@ fn sigaltstack_old_padding_reaches_userspace_as_zeros() {
         &old[12..16]
     );
 }
+
+/// A number the table names with nothing behind it (x86_64 `tuxcall`, 184)
+/// is `ENOSYS` and goes through the once-per-number report: it printed an
+/// `error!` line, ~1.3 ms on the serial console, on every call.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_named_but_unimplemented_syscall_is_reported_once() {
+    let proc = a_process(45_535, "dispatch-tuxcall", "dispatch_tuxcall");
+    let ret = on_a_thread(&proc, |sys| {
+        Box::pin(async move { by_number(sys, 184, [0; 6]).await })
+    });
+    assert_eq!(ret, -(LxError::ENOSYS as isize));
+    assert!(
+        !crate::first_report_of_unknown(184),
+        "not reported through the bitmap"
+    );
+}
