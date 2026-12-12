@@ -229,7 +229,10 @@ fn defrag_unshares_but_the_snapshot_keeps_its_data() {
     assert_eq!(read_all(&mut fs, sa), da);
     assert!(fragments(&mut fs, sa) > 1);
     // A read-only snapshot is not rewritten.
-    assert!(fs.defrag(sa, 0, u64::MAX, 0, None).is_err());
+    assert_eq!(
+        fs.defrag(sa, 0, u64::MAX, 0, None).err(),
+        Some(Error::ReadOnly)
+    );
     fs.check().unwrap();
 }
 
@@ -253,7 +256,10 @@ fn what_defrag_does_with_odd_inodes() {
     let frozen = file(&mut fs, "frozen");
     write_all(&mut fs, frozen, 0, &pattern(3 * BLOCK, 1));
     fs.set_flags(frozen, FL_IMMUTABLE).unwrap();
-    assert!(fs.defrag(frozen, 0, u64::MAX, 0, None).is_err());
+    assert_eq!(
+        fs.defrag(frozen, 0, u64::MAX, 0, None).err(),
+        Some(Error::Unsupported("immutable or append-only inode"))
+    );
 }
 
 #[test]

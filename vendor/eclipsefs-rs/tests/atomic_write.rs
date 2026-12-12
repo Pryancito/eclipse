@@ -57,7 +57,10 @@ fn what_atomic_writes_refuse() {
     assert_eq!(fs.write_atomic(f, 0, &[]), Err(Error::Invalid));
     let d = fs.create(root, "d", FileKind::Dir, 0o755, 0).unwrap();
     assert!(!fs.atomic_write_supported(d).unwrap());
-    assert!(fs.write_atomic(d, 0, b"x").is_err());
+    assert_eq!(
+        fs.write_atomic(d, 0, b"x").err(),
+        Some(Error::Unsupported("atomic write on this file"))
+    );
     // No-COW files are rewritten in place: not atomic.
     let n = fs.create(root, "n", FileKind::Regular, 0o644, 0).unwrap();
     fs.set_flags(n, FL_NOCOW).unwrap();

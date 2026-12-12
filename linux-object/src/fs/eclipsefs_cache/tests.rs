@@ -659,7 +659,10 @@ fn a_bad_block_read_into_the_cache_fails_its_check_every_time() {
     let ino = fs.lookup(fs.root_ino(), "f").unwrap();
     let mut back = vec![0u8; 8192];
     for _ in 0..3 {
-        assert!(fs.read(ino, 0, &mut back).is_err());
+        assert_eq!(
+            fs.read(ino, 0, &mut back).err(),
+            Some(eclipsefs::Error::Corrupt("data checksum"))
+        );
         assert!(matches!(
             fs.read_shared(ino, 0, &mut back),
             Ok(None) | Err(_)

@@ -436,8 +436,10 @@ impl CowFs {
         let devices = self.present_devices(&vol);
         let d = data.unwrap_or(self.sp.profiles.0);
         let m = meta.unwrap_or(self.sp.profiles.1);
+        // `btrfs_balance` judges a convert target against the devices
+        // there are (`validate_convert_profile`): EINVAL when too few.
         if d.min_devices() > devices || m.min_devices() > devices {
-            return Err(Error::Unsupported("not enough devices for that profile"));
+            return Err(Error::Invalid);
         }
         self.sp.profiles = (d, m);
         self.sp.chunks_dirty = true;

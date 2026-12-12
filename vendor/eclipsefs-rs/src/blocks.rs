@@ -683,14 +683,14 @@ mod tests {
         assert_eq!(a.free_blocks(), 0);
         assert_eq!(a.allocate(None, 1), None);
         // Freeing a held-back block again, or a free one, is refused.
-        assert!(a.free(6, 1).is_err());
-        assert!(a.free(4, 2).is_err());
+        assert_eq!(a.free(6, 1).err(), Some(Error::Corrupt("double free")));
+        assert_eq!(a.free(4, 2).err(), Some(Error::Corrupt("double free")));
         a.release_deferred().unwrap();
         assert_eq!(a.deferred_blocks(), 0);
         assert_eq!(a.free_blocks(), 4);
         assert_eq!(a.allocate(Some(5), 10), Some((5, 3)));
         // Released blocks are really free now: freeing them is a double free.
-        assert!(a.free(10, 1).is_err());
+        assert_eq!(a.free(10, 1).err(), Some(Error::Corrupt("double free")));
         // Turning deferral off frees immediately.
         assert_eq!(a.allocate(Some(10), 1), Some((10, 1)));
         a.set_deferred_frees(false);
@@ -711,8 +711,9 @@ mod tests {
             while a.allocate(None, 98).is_some() {}
             a.set_deferred_frees(true);
             a.free(40, 10).unwrap();
-            assert!(
-                a.free(s, l).is_err(),
+            assert_eq!(
+                a.free(s, l).err(),
+                Some(Error::Corrupt("double free")),
                 "{}..{} was allowed next to 40..50",
                 s,
                 s + l
@@ -856,8 +857,11 @@ mod tests {
         let mut a = BlockAllocator::new(vec![AllocationGroup::new(0, 100)]);
         let (s, n) = a.allocate(None, 4).unwrap();
         a.free(s, n).unwrap();
-        assert!(a.free(s, 1).is_err());
-        assert!(a.free(0, 1).is_err());
+        assert_eq!(a.free(s, 1).err(), Some(Error::Corrupt("double free")));
+        assert_eq!(
+            a.free(0, 1).err(),
+            Some(Error::Corrupt("free outside allocation group"))
+        );
     }
 
     #[test]
@@ -928,7 +932,10 @@ mod tests {
         let (s, n) = g.allocate(0, 1000).unwrap();
         assert_eq!((s, n), (2, 68));
         assert_eq!(g.allocate(0, 1), None);
-        assert!(g.free(70, 1).is_err());
+        assert_eq!(
+            g.free(70, 1).err(),
+            Some(Error::Corrupt("free outside allocation group"))
+        );
     }
 
     #[test]
@@ -947,8 +954,14 @@ mod tests {
         let g = AllocationGroup::new(0, 100);
         let mut b = g.to_bytes();
         b[0] &= !0b10;
-        assert!(AllocationGroup::from_bytes(0, 100, &b).is_err());
-        assert!(AllocationGroup::from_bytes(0, 100, &b[..100]).is_err());
+        assert_eq!(
+            AllocationGroup::from_bytes(0, 100, &b).err(),
+            Some(Error::Corrupt("group header blocks marked free"))
+        );
+        assert_eq!(
+            AllocationGroup::from_bytes(0, 100, &b[..100]).err(),
+            Some(Error::Invalid)
+        );
     }
 
     #[test]
@@ -996,7 +1009,10 @@ mod tests {
         a.free(s0, n0).unwrap();
         assert_eq!(a.free_blocks(), before + 10);
         // Freeing over a header block is corruption.
-        assert!(a.free(GROUP_BLOCKS - 1, 3).is_err());
+        assert_eq!(
+            a.free(GROUP_BLOCKS - 1, 3).err(),
+            Some(Error::Corrupt("double free"))
+        );
     }
 
     #[test]
@@ -1004,7 +1020,10 @@ mod tests {
         let mut a = BlockAllocator::new(vec![AllocationGroup::new(0, 100)]);
         assert_eq!(a.allocate(Some(1 << 40), 3), Some((2, 3)));
         assert!(a.is_used(1 << 40), "blocks past the end count as used");
-        assert!(a.free(1 << 40, 1).is_err());
+        assert_eq!(
+            a.free(1 << 40, 1).err(),
+            Some(Error::Corrupt("free past end of filesystem"))
+        );
     }
 
     #[test]

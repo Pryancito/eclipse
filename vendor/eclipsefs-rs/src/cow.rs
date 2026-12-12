@@ -279,8 +279,9 @@ fn check_name<N: AsRef<[u8]> + ?Sized>(name: &N) -> Result<&[u8]> {
 }
 
 /// What an immutable or append-only inode refuses (EPERM on Linux; the
-/// btrfs-compatible error set has no such variant).
-const NOT_PERMITTED: Error = Error::Unsupported("immutable or append-only inode");
+/// btrfs-compatible error set has no such variant, so whoever turns errors
+/// into errnos compares against this one).
+pub const NOT_PERMITTED: Error = Error::Unsupported("immutable or append-only inode");
 
 fn immutable(i: &InodeItem) -> bool {
     i.flags & FL_IMMUTABLE as u64 != 0

@@ -231,7 +231,10 @@ fn unknown_versions_are_refused() {
     let disk = MemDisk::new(8 * MIB);
     mkfs::format(&*disk, &opts()).unwrap();
     disk.poke(14, 0x07); // major 4 -> 3 would be the v0.3 parser; 4^7 = 3
-    assert!(EclipseFS::mount(disk.clone(), false).is_err());
+    assert_eq!(
+        EclipseFS::mount(disk.clone(), false).err(),
+        Some(Error::Corrupt("superblock checksum"))
+    );
     disk.poke(14, 0x07);
     disk.poke(14, 0x0C); // major 8
     assert_eq!(

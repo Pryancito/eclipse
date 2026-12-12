@@ -206,7 +206,10 @@ fn sample(fs: &mut EclipseFS) {
 /// nothing left to do.
 fn repair(disk: &Arc<MemDisk>) -> (EclipseFS, eclipsefs::RepairReport) {
     let mut fs = open(disk);
-    assert!(fs.check().is_err(), "the damage is not visible to check");
+    assert!(
+        matches!(fs.check().err(), Some(Error::Corrupt(_))),
+        "the damage is not visible to check"
+    );
     let r = fs.repair().unwrap();
     assert!(r.changed(), "{:?}", r);
     assert_eq!(r.still_damaged, None, "{:?}", r);
@@ -950,7 +953,10 @@ fn rotten_data_without_a_copy_is_reported() {
     assert!(!r.is_clean());
     assert_eq!(fs.stat(f0).unwrap().nlink, 1);
     let mut buf = vec![0u8; BLOCK];
-    assert!(fs.read(f, 0, &mut buf).is_err());
+    assert_eq!(
+        fs.read(f, 0, &mut buf).err(),
+        Some(Error::Corrupt("data checksum"))
+    );
     let mut got = contents_except(&mut fs, "/f3");
     got.remove("/f3");
     let mut want = want;

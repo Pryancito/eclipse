@@ -791,7 +791,10 @@ fn an_unknown_incompatible_feature_is_not_mounted() {
             Some(Error::Unsupported("EclipseFS incompatible feature"))
         );
     }
-    assert!(eclipsefs::probe(&*disk).is_err());
+    assert_eq!(
+        eclipsefs::probe(&*disk).err(),
+        Some(Error::Unsupported("EclipseFS incompatible feature"))
+    );
 }
 
 #[test]

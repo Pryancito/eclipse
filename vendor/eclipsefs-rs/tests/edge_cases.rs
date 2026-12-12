@@ -117,11 +117,14 @@ fn read_only_mount_reads_everything() {
     assert_eq!(ro.parent(f).unwrap(), d);
     ro.sync().unwrap();
     assert!(!matches!(ro.grow_to_device(), Ok(true)));
-    assert!(ro.truncate(f, 0).is_err());
-    assert!(ro.set_attr(f, Some(0o600), None, None, None, None).is_err());
-    assert!(ro.link(root, "f2", f).is_err());
-    assert!(ro.rename(d, "f", root, "f").is_err());
-    assert!(ro.write_symlink(l, 0, b"g").is_err());
+    assert_eq!(ro.truncate(f, 0).err(), Some(Error::ReadOnly));
+    assert_eq!(
+        ro.set_attr(f, Some(0o600), None, None, None, None).err(),
+        Some(Error::ReadOnly)
+    );
+    assert_eq!(ro.link(root, "f2", f).err(), Some(Error::ReadOnly));
+    assert_eq!(ro.rename(d, "f", root, "f").err(), Some(Error::ReadOnly));
+    assert_eq!(ro.write_symlink(l, 0, b"g").err(), Some(Error::ReadOnly));
     assert_eq!(read_all(&mut ro, f), pattern(10_000, 1));
 }
 
@@ -173,7 +176,10 @@ fn data_operations_check_the_node_kind() {
     assert!(matches!(fs.link(root, "d2", d), Err(Error::IsDir)));
     assert!(matches!(fs.lookup(f, "x"), Err(Error::NotDir)));
     assert!(matches!(fs.readdir(f), Err(Error::NotDir)));
-    assert!(fs.create(f, "x", FileKind::Regular, 0o644, 0).is_err());
+    assert_eq!(
+        fs.create(f, "x", FileKind::Regular, 0o644, 0).err(),
+        Some(Error::NotDir)
+    );
 }
 
 #[test]
@@ -209,8 +215,8 @@ fn missing_inodes_are_not_found() {
     let root = fs.root_ino();
     let f = fs.create(root, "f", FileKind::Regular, 0o644, 0).unwrap();
     fs.unlink(root, "f").unwrap();
-    assert!(fs.stat(f).is_err());
-    assert!(fs.stat(1_000_000).is_err());
+    assert_eq!(fs.stat(f).err(), Some(Error::NotFound));
+    assert_eq!(fs.stat(1_000_000).err(), Some(Error::NotFound));
     assert!(matches!(fs.lookup(root, "f"), Err(Error::NotFound)));
     assert!(matches!(fs.unlink(root, "f"), Err(Error::NotFound)));
     assert!(matches!(
@@ -1063,5 +1069,35 @@ fn names_with_the_same_hash_are_kept_apart() {
     }
     assert!(fs.readdir(d).unwrap().is_empty());
     fs.unlink(root, "d").unwrap();
+    fs.check().unwrap();
+}
+
+/// A file unlinked while open stays on disk as an orphan; a read-only
+/// mount leaves it there, and the next writable mount frees it.
+#[test]
+fn a_read_only_mount_leaves_orphans_for_the_next_writable_one() {
+    let (disk, mut fs) = fresh(16 * MIB);
+    let root = fs.root_ino();
+    let f = fs
+        .create(root, "open", FileKind::Regular, 0o644, 0)
+        .unwrap();
+    write_all(&mut fs, f, 0, &pattern(512 * 1024, 1));
+    fs.sync().unwrap();
+    let with_file = fs.fsinfo().bytes_used;
+    fs.set_open_check(Some(std::sync::Arc::new(move |h| h == f)));
+    fs.unlink(root, "open").unwrap();
+    fs.sync().unwrap();
+    // Still open: nothing to purge, and its data still reads.
+    assert_eq!(fs.purge_orphans(), Ok(0));
+    assert_eq!(read_all(&mut fs, f).len(), 512 * 1024);
+    drop(fs);
+    let mut ro = EclipseFS::mount(disk.clone(), true).unwrap();
+    assert_eq!(ro.purge_orphans(), Ok(0));
+    assert_eq!(ro.fsinfo().bytes_used, with_file);
+    drop(ro);
+    let mut fs = EclipseFS::mount(disk.clone(), false).unwrap();
+    fs.sync().unwrap();
+    assert!(fs.fsinfo().bytes_used < with_file - 400 * 1024);
+    assert_eq!(fs.stat(f).err(), Some(Error::NotFound));
     fs.check().unwrap();
 }

@@ -387,7 +387,8 @@ fn chattr_sets_and_lsattr_reads_the_flags() {
         &mut (nocow | FS_IMMUTABLE_FL).to_le_bytes(),
     )
     .unwrap();
-    assert!(f.write_at(0, b"x").is_err());
+    // EPERM, as Linux answers a write to an immutable file.
+    assert_eq!(f.write_at(0, b"x").err(), Some(FsError::NotPermitted));
 }
 
 #[test]
@@ -604,7 +605,10 @@ fn subvolumes_and_snapshots_are_made_listed_and_deleted_by_ioctl() {
     ctx.ioctl(sn, BTRFS_IOC_SUBVOL_GETFLAGS, &mut flags)
         .unwrap();
     assert_eq!(u64::from_le_bytes(flags), BTRFS_SUBVOL_RDONLY);
-    assert!(snap.create("new", FileType::File, 0o644).is_err());
+    assert_eq!(
+        snap.create("new", FileType::File, 0o644).err(),
+        Some(FsError::ReadOnly)
+    );
     ctx.ioctl(sn, BTRFS_IOC_SUBVOL_SETFLAGS, &mut 0u64.to_le_bytes())
         .unwrap();
     snap.create("new", FileType::File, 0o644).unwrap();
@@ -615,7 +619,7 @@ fn subvolumes_and_snapshots_are_made_listed_and_deleted_by_ioctl() {
     )
     .unwrap();
     assert_eq!(names(&root), ["home"]);
-    assert!(root.find("home-snap").is_err());
+    assert_eq!(root.find("home-snap").err(), Some(FsError::EntryNotFound));
 }
 
 #[test]
@@ -1536,7 +1540,12 @@ fn a_snapshot_sent_into_a_file_is_received_back_into_a_directory() {
     );
     let mut to_dir = [0u8; 72];
     to_dir[0..8].copy_from_slice(&(top as i64).to_le_bytes());
-    assert!(ctx.ioctl(snap, BTRFS_IOC_SEND, &mut to_dir).is_err());
+    // The stream goes to a file open for writing, as btrfs_ioctl_send
+    // wants: a directory open for reading is EBADF.
+    assert_eq!(
+        ctx.ioctl(snap, BTRFS_IOC_SEND, &mut to_dir),
+        Err(LxError::EBADF)
+    );
 }
 
 #[test]
@@ -1574,7 +1583,12 @@ fn mount_options_are_read_and_bad_values_refused() {
         "commit=soon",
         "repair=yes",
     ] {
-        assert!(EfsOptions::parse(bad).is_err(), "{}", bad);
+        assert_eq!(
+            EfsOptions::parse(bad).err(),
+            Some(FsError::InvalidParam),
+            "{}",
+            bad
+        );
     }
     assert_eq!(EfsOptions::parse("").unwrap(), EfsOptions::default());
 }
@@ -1589,7 +1603,10 @@ fn mount_option_repair_runs_the_repair() {
     }
     // Read-only: nothing may be written, so it is refused.
     let opts = EfsOptions::parse("repair").unwrap();
-    assert!(EclipseMountFs::open_with(&MountBackend::Block(disk.clone()), true, &opts).is_err());
+    assert_eq!(
+        EclipseMountFs::open_with(&MountBackend::Block(disk.clone()), true, &opts).err(),
+        Some(FsError::InvalidParam)
+    );
     let fs = mount_with(&disk, false, "repair");
     let f = fs.root_inode().find("kept").unwrap();
     assert_eq!(read_all(&f), b"still here");
@@ -1612,7 +1629,10 @@ fn subvol_mounts_a_subvolume_as_the_root() {
     let fs = mount_with(&disk, false, "subvol=/@home");
     assert_eq!(read_all(&fs.root_inode().find("inside").unwrap()), b"yes");
     let opts = EfsOptions::parse("subvol=/missing").unwrap();
-    assert!(EclipseMountFs::open_with(&MountBackend::Block(disk), false, &opts).is_err());
+    assert_eq!(
+        EclipseMountFs::open_with(&MountBackend::Block(disk), false, &opts).err(),
+        Some(FsError::EntryNotFound)
+    );
 }
 
 #[test]
@@ -1808,7 +1828,10 @@ fn devices_are_added_balanced_and_removed_by_ioctl() {
     // RAID1 cannot drop to one device.
     let mut rm = vol_args_v2(0, BTRFS_DEVICE_SPEC_BY_ID, "");
     put64(&mut rm, 56, 2);
-    assert!(ctx.ioctl(top, BTRFS_IOC_RM_DEV_V2, &mut rm).is_err());
+    assert_eq!(
+        ctx.ioctl(top, BTRFS_IOC_RM_DEV_V2, &mut rm),
+        Err(LxError::EOPNOTSUPP)
+    );
     for at in [16, 152] {
         put64(&mut bal, at + 56, BTRFS_AVAIL_ALLOC_BIT_SINGLE);
     }
@@ -1989,7 +2012,7 @@ fn an_encrypted_directory_locks_and_unlocks_like_fscrypt() {
     // A new mount starts locked.
     let fs = mount(&disk);
     let vault = fs.root_inode().find("vault").unwrap();
-    assert!(vault.find("secret.txt").is_err());
+    assert_eq!(vault.find("secret.txt").err(), Some(FsError::EntryNotFound));
 }
 
 /// `FS_IOC_REMOVE_ENCRYPTION_KEY` while a file is open, as
@@ -2482,4 +2505,236 @@ fn a_zeroed_or_punched_range_leaves_nothing_behind_in_the_page_cache() {
     let mut want = data;
     want[8192..16384].fill(0);
     assert_eq!(read_all(&inode), want);
+}
+
+const BS: usize = 4096;
+
+/// `ioctl(2)` as the syscall reaches it: `arg` an address in user memory
+/// (here the test's own), the argument copied in as the number or its
+/// header says and copied back out only for the calls that return data,
+/// and only when they succeed.
+fn sys(ctx: &Ctx, fd: i32, cmd: u32, arg: usize) -> Option<LxResult<usize>> {
+    eclipsefs_ioctl(&ctx.fd(fd), cmd, arg, ctx)
+}
+
+#[test]
+fn the_syscall_entry_answers_only_filesystem_ioctls_on_eclipsefs_files() {
+    let disk = formatted(16 << 20);
+    let fs = mount(&disk);
+    let ctx = Ctx::root();
+    let fd = ctx.open(fs.root_inode(), OpenFlags::RDONLY);
+    // TCGETS is the terminal's: the caller asks the inode instead.
+    assert!(sys(&ctx, fd, 0x5401, 0).is_none());
+    // A file of another filesystem, not served either.
+    let ram = rcore_fs_ramfs::RamFS::new();
+    let other = ctx.open(ram.root_inode(), OpenFlags::RDONLY);
+    let mut flags = 0u32;
+    assert!(sys(
+        &ctx,
+        other,
+        FS_IOC_GETFLAGS,
+        &mut flags as *mut u32 as usize
+    )
+    .is_none());
+}
+
+#[test]
+fn flags_and_ficlone_go_through_user_memory_as_linux_lays_them_out() {
+    let disk = formatted(16 << 20);
+    let fs = mount(&disk);
+    let root = fs.root_inode();
+    let data = pattern(3 * BS, 1);
+    let src = file_with(&root, "src", &data);
+    let dst = file_with(&root, "dst", b"");
+    let ctx = Ctx::root();
+    let s = ctx.open(src, OpenFlags::RDONLY);
+    let d = ctx.open(dst.clone(), OpenFlags::RDWR);
+    // The flags are an `int` whatever `long` the number says: the bytes
+    // after it are neither read nor written.
+    let mut word = [0xeeu8; 8];
+    word[..4].copy_from_slice(&0x0080_0000u32.to_le_bytes());
+    assert_eq!(
+        sys(&ctx, d, FS_IOC_SETFLAGS, word.as_ptr() as usize),
+        Some(Ok(0))
+    );
+    let mut out = [0xeeu8; 8];
+    assert_eq!(
+        sys(&ctx, d, FS_IOC_GETFLAGS, out.as_mut_ptr() as usize),
+        Some(Ok(0))
+    );
+    assert_eq!(out, [0, 0, 0x80, 0, 0xee, 0xee, 0xee, 0xee]);
+    // Back to copy-on-write: btrfs refuses a reflink between a no-COW
+    // file and a COW one (EINVAL).
+    assert_eq!(
+        sys(&ctx, d, FICLONE, s as usize),
+        Some(Err(LxError::EINVAL))
+    );
+    let zero = [0u8; 4];
+    assert_eq!(
+        sys(&ctx, d, FS_IOC_SETFLAGS, zero.as_ptr() as usize),
+        Some(Ok(0))
+    );
+    // FICLONE's argument is the source descriptor itself.
+    assert_eq!(sys(&ctx, d, FICLONE, s as usize), Some(Ok(0)));
+    assert_eq!(read_all(&dst), data);
+    // BTRFS_IOC_DEFRAG reads no argument (btrfs-progs passes NULL).
+    assert_eq!(sys(&ctx, d, BTRFS_IOC_DEFRAG, 0), Some(Ok(0)));
+    // START_SYNC writes the generation back.
+    let mut gen = [0u8; 8];
+    assert_eq!(
+        sys(&ctx, d, BTRFS_IOC_START_SYNC, gen.as_mut_ptr() as usize),
+        Some(Ok(0))
+    );
+    assert_eq!(u64::from_le_bytes(gen), fs.inner.lock().generation());
+    // A failed call writes nothing back: SETFLAGS on a read-only mount
+    // leaves the caller's bytes as they were.
+    let ro = mount_with(&formatted(16 << 20), true, "");
+    let rfd = ctx.open(ro.root_inode(), OpenFlags::RDONLY);
+    let mut keep = [0x11u8; 4];
+    assert_eq!(
+        sys(&ctx, rfd, FS_IOC_SETFLAGS, keep.as_mut_ptr() as usize),
+        Some(Err(LxError::EROFS))
+    );
+    assert_eq!(keep, [0x11; 4]);
+    // An address the process cannot read.
+    assert_eq!(sys(&ctx, d, FS_IOC_SETFLAGS, 0), Some(Err(LxError::EFAULT)));
+}
+
+#[test]
+fn the_argument_structs_with_a_header_are_copied_as_long_as_it_says() {
+    let disk = formatted(16 << 20);
+    let fs = mount(&disk);
+    let root = fs.root_inode();
+    let ctx = Ctx::root();
+    let top = ctx.open(root.clone(), OpenFlags::RDONLY);
+
+    // FS_IOC_ADD_ENCRYPTION_KEY: the raw key after the struct is read, the
+    // struct comes back with the identifier, and the key the caller wrote
+    // is left where it was.
+    let key = [0x5au8; 64];
+    let mut arg = vec![0u8; FSCRYPT_ADD_KEY_ARG + 64];
+    put32(&mut arg, 0, FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER);
+    put32(&mut arg, 40, 64);
+    arg[FSCRYPT_ADD_KEY_ARG..].copy_from_slice(&key);
+    assert_eq!(
+        sys(
+            &ctx,
+            top,
+            FS_IOC_ADD_ENCRYPTION_KEY,
+            arg.as_mut_ptr() as usize
+        ),
+        Some(Ok(0))
+    );
+    let id: [u8; 16] = arg[8..24].try_into().unwrap();
+    assert_ne!(id, [0; 16]);
+    assert_eq!(arg[FSCRYPT_ADD_KEY_ARG..], key);
+    // A raw size past the largest key is refused before it is read.
+    put32(&mut arg, 40, FSCRYPT_MAX_KEY_SIZE as u32 + 1);
+    assert_eq!(
+        sys(
+            &ctx,
+            top,
+            FS_IOC_ADD_ENCRYPTION_KEY,
+            arg.as_mut_ptr() as usize
+        ),
+        Some(Err(LxError::EINVAL))
+    );
+
+    // FS_IOC_SET_ENCRYPTION_POLICY: the version byte says the size; a v1
+    // policy (12 bytes) is read as such and refused.
+    let vault = root.create("vault", FileType::Dir, 0o700).unwrap();
+    let v = ctx.open(vault.clone(), OpenFlags::RDONLY);
+    let mut v1 = [0u8; 12];
+    assert_eq!(
+        sys(
+            &ctx,
+            v,
+            FS_IOC_SET_ENCRYPTION_POLICY,
+            v1.as_mut_ptr() as usize
+        ),
+        Some(Err(LxError::EINVAL))
+    );
+    let pol = policy_v2(&id);
+    assert_eq!(
+        sys(&ctx, v, FS_IOC_SET_ENCRYPTION_POLICY, pol.as_ptr() as usize),
+        Some(Ok(0))
+    );
+    // FS_IOC_GET_ENCRYPTION_POLICY_EX: the size the caller has room for,
+    // then that room; too little room overflows.
+    let mut ex = vec![0xeeu8; 8 + FSCRYPT_POLICY_V2_SIZE];
+    put64(&mut ex, 0, FSCRYPT_POLICY_V2_SIZE as u64);
+    assert_eq!(
+        sys(
+            &ctx,
+            v,
+            FS_IOC_GET_ENCRYPTION_POLICY_EX,
+            ex.as_mut_ptr() as usize
+        ),
+        Some(Ok(0))
+    );
+    assert_eq!(ex[8..], pol[..]);
+    let mut small = vec![0xeeu8; 8 + 4];
+    put64(&mut small, 0, 4);
+    assert_eq!(
+        sys(
+            &ctx,
+            v,
+            FS_IOC_GET_ENCRYPTION_POLICY_EX,
+            small.as_mut_ptr() as usize
+        ),
+        Some(Err(LxError::EOVERFLOW))
+    );
+    assert_eq!(small[8..], [0xee; 4], "nothing written back on failure");
+
+    // FIDEDUPERANGE: the header, then `dest_count` entries.
+    let same = pattern(2 * BS, 4);
+    let a = file_with(&root, "a", &same);
+    let b = file_with(&root, "b", &same);
+    let fa = ctx.open(a, OpenFlags::RDONLY);
+    let fb = ctx.open(b, OpenFlags::RDWR);
+    let mut dd = vec![0u8; 24 + 32];
+    put64(&mut dd, 8, 2 * BS as u64);
+    dd[16..18].copy_from_slice(&1u16.to_le_bytes());
+    put64(&mut dd, 24, fb as u64);
+    assert_eq!(
+        sys(&ctx, fa, FIDEDUPERANGE, dd.as_mut_ptr() as usize),
+        Some(Ok(0))
+    );
+    assert_eq!(get64(&dd, 24 + 16), 2 * BS as u64);
+    assert_eq!(get32(&dd, 24 + 24), FILE_DEDUPE_RANGE_SAME as u32);
+}
+
+#[test]
+fn fiemap_through_user_memory_returns_the_header_even_on_failure() {
+    let disk = formatted(16 << 20);
+    let fs = mount(&disk);
+    let root = fs.root_inode();
+    let f = file_with(&root, "f", &pattern(2 * BS, 9));
+    let ctx = Ctx::root();
+    let fd = ctx.open(f, OpenFlags::RDONLY);
+    // Room for 4 extents, one mapped: only the header and that one extent
+    // are written back.
+    let mut m = vec![0xeeu8; FIEMAP_HEADER + 4 * FIEMAP_EXTENT];
+    m[..FIEMAP_HEADER].fill(0);
+    put64(&mut m, 8, u64::MAX);
+    put32(&mut m, 16, FIEMAP_FLAG_SYNC);
+    put32(&mut m, 24, 4);
+    assert_eq!(
+        sys(&ctx, fd, FS_IOC_FIEMAP, m.as_mut_ptr() as usize),
+        Some(Ok(0))
+    );
+    assert_eq!(get32(&m, 20), 1);
+    assert_eq!(get64(&m, FIEMAP_HEADER + 16), 2 * BS as u64);
+    assert!(m[FIEMAP_HEADER + FIEMAP_EXTENT..]
+        .iter()
+        .all(|&b| b == 0xee));
+    // Flags it does not know: EBADR, and the header comes back with them.
+    let mut m = vec![0u8; FIEMAP_HEADER];
+    put64(&mut m, 8, u64::MAX);
+    put32(&mut m, 16, 0x40 | FIEMAP_FLAG_SYNC);
+    assert_eq!(
+        sys(&ctx, fd, FS_IOC_FIEMAP, m.as_mut_ptr() as usize),
+        Some(Err(LxError::EBADR))
+    );
+    assert_eq!(get32(&m, 16), 0x40);
 }

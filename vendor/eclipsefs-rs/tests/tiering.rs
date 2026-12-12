@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use common::*;
 use eclipsefs::device::BlockDevice;
+use eclipsefs::Error;
 use eclipsefs::{mkfs, ChunkKind, EclipseFS, FileKind, Profile, Tier};
 
 const MIB: usize = 1 << 20;
@@ -228,7 +229,10 @@ fn tiers_set_later_and_on_added_devices() {
     let id = fs.add_device_tier(b.clone(), Tier::Slow).unwrap();
     assert_eq!(fs.device_tier(id), Tier::Slow);
     fs.set_device_tier(1, Tier::Fast).unwrap();
-    assert!(fs.set_device_tier(9, Tier::Fast).is_err());
+    assert_eq!(
+        fs.set_device_tier(9, Tier::Fast).err(),
+        Some(Error::NotFound)
+    );
     let r = fs.tier_migrate(true).unwrap();
     assert!(r.relocated > 0);
     assert!(all_on(&fs, ChunkKind::Data, Tier::Slow));
