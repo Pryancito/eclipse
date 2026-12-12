@@ -3567,6 +3567,8 @@ impl VmMapping {
             }
             (offset + inner.vmo_offset, inner.flags[page_idx])
         };
+        // What the mapping recorded for this page, kept to re-check below.
+        let recorded_flags = flags;
         // User mappings always carry USER, even if a PROT_NONE mmap stored
         // empty flags and a later mprotect only copied RXW. The hardware
         // #PF error code for a ring-3 access includes USER, and the check
@@ -3639,6 +3641,15 @@ impl VmMapping {
             {
                 return Ok(());
             }
+            // The protection, too: an `mprotect` that ran while the page was
+            // being committed found no PTE to change, so installing with the
+            // flags read before it would hand back the access it just took
+            // away (a WRITE onto a page made read-only: a GC write barrier or
+            // a JIT's W^X flip missing its fault). The retry sees the new
+            // flags.
+            if inner.flags[(vaddr - inner.addr) / PAGE_SIZE] != recorded_flags {
+                return Ok(());
+            }
             if access_flags.contains(MMUFlags::WRITE) {
                 let seq_after = self.vmo.cow_fault_seq();
                 if seq_after != cow_fault_seq || (seq_after & 1) != 0 {
@@ -3701,11 +3712,10 @@ impl VmMapping {
                     break;
                 }
                 let page_idx = (va - inner.addr) / PAGE_SIZE;
-                let mut flags = inner.flags[page_idx];
+                let flags = inner.flags[page_idx];
                 if !flags.contains(MMUFlags::READ) {
                     break; // PROT_NONE tail: nothing mappable further on
                 }
-                flags.remove(MMUFlags::WRITE);
                 targets[n] = (va, (va - inner.addr + inner.vmo_offset) / PAGE_SIZE, flags);
                 n += 1;
             }
@@ -3721,7 +3731,7 @@ impl VmMapping {
         for &(va, vmo_page, flags) in &targets[..n] {
             match self.vmo.commit_page(vmo_page, MMUFlags::READ) {
                 Ok(paddr) => {
-                    committed[m] = (va, paddr, leaf_flags(paddr, flags));
+                    committed[m] = (va, paddr, flags);
                     m += 1;
                 }
                 Err(_) => break,
@@ -3730,6 +3740,8 @@ impl VmMapping {
         if m == 0 {
             return;
         }
+        // The same window as the primary page's, named by the first page.
+        fault_publish_hook(vaddr + PAGE_SIZE);
         let inner = self.inner.lock();
         // Same re-validation as the primary page: a concurrent unmap /
         // MAP_FIXED may have cut or moved this mapping while we committed.
@@ -3744,9 +3756,18 @@ impl VmMapping {
             if va >= inner.end_addr() {
                 break;
             }
+            // A page `mprotect` changed meanwhile is left to fault: it may
+            // have become PROT_NONE (a guard page) while it was committed.
+            if inner.flags[(va - inner.addr) / PAGE_SIZE] != flags {
+                continue;
+            }
             // Fresh installs only; AlreadyMapped (or any other error) is left
             // exactly as it was.
-            let _ = pg_table.map(Page::new_aligned(va, PageSize::Size4K), paddr, flags);
+            let _ = pg_table.map(
+                Page::new_aligned(va, PageSize::Size4K),
+                paddr,
+                leaf_flags(paddr, flags - MMUFlags::WRITE),
+            );
         }
     }
 
@@ -4246,7 +4267,7 @@ mod tests {
     /// `--test-threads=1`. A job the CI has to time out says a great deal
     /// less than a failing assertion with a test name on it. Releasing from
     /// a `Drop` runs on the unwinding path too.
-    struct Release(std::sync::mpsc::Sender<()>);
+    pub(super) struct Release(pub(super) std::sync::mpsc::Sender<()>);
 
     impl Drop for Release {
         fn drop(&mut self) {
@@ -4265,13 +4286,13 @@ mod tests {
         Mutex::new(None);
 
     /// Clears [`FAULT_PUBLISH_HOOK`] however the test ends, panic included.
-    struct FaultPublishHookGuard;
+    pub(super) struct FaultPublishHookGuard;
 
     /// Only one test at a time may own [`FAULT_PUBLISH_HOOK`]: it is a single
     /// global and three tests install their own closure into it. The CI runs
     /// with `--test-threads=1`, which is exactly why a collision here would
     /// only ever show up on a developer's machine.
-    fn hook_turn() -> std::sync::MutexGuard<'static, ()> {
+    pub(super) fn hook_turn() -> std::sync::MutexGuard<'static, ()> {
         static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
         TURN.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -5411,6 +5432,9 @@ mod tests {
 
 #[cfg(test)]
 mod released_frames_tests;
+
+#[cfg(test)]
+mod fault_protect_race_tests;
 
 #[cfg(all(test, feature = "aspace-separate"))]
 mod window_reuse_tests;
