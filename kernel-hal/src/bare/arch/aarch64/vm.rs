@@ -167,6 +167,9 @@ pub fn init() {
     unsafe {
         pt.activate();
         TTBR0_EL1.set(0);
+        // The write has to take effect before the invalidation: see
+        // `activate_paging`.
+        core::arch::asm!("isb", options(nostack, preserves_flags));
         flush_tlb_all();
     }
 }
@@ -256,9 +259,18 @@ hal_fn_impl! {
             // kernel and init took longer than the harness's 300 s to start
             // its services (CI 42197041420). riscv's `activate_paging` has
             // always flushed locally (`sfence.vma` with no broadcast).
+            //
+            // The leading `isb` makes the TTBR write above take effect before
+            // the invalidation. A direct write to a system register is only
+            // guaranteed visible after a context synchronization event, so
+            // without it the walker may still be using -- and refilling the
+            // TLB from -- the old table after the `tlbi` has run, which is
+            // exactly the stale entry the flush is there to remove. Linux's
+            // `cpu_do_switch_mm` puts an `isb` after each TTBR write.
             unsafe {
                 core::arch::asm!(
-                    "dsb nshst
+                    "isb
+                     dsb nshst
                      tlbi vmalle1
                      dsb nsh
                      isb"
@@ -307,10 +319,12 @@ hal_fn_impl! {
             // never set by `From<MMUFlags>`), so they are not tagged by the
             // base register that walked them and the TTBR0 write alone does
             // not stop the TLB answering from them. That is also why
-            // `tlbi aside1` would not do.
+            // `tlbi aside1` would not do. The `isb` first, so the TTBR0 write
+            // has taken effect before the invalidation (see `activate_paging`).
             unsafe {
                 core::arch::asm!(
-                    "dsb nshst
+                    "isb
+                     dsb nshst
                      tlbi vmalle1
                      dsb nsh
                      isb"

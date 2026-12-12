@@ -25,6 +25,11 @@ switch:
 
         ldr     x9, [x1, #104]
         msr     ttbr0_el1, x9
+        // The write must take effect before the invalidation below, or the
+        // walker may refill the TLB from the old table after it: a direct
+        // system-register write is only visible after a context
+        // synchronization event.
+        isb
         // Invalidate the WHOLE of this PE's EL1 translations, exactly as
         // riscv64 does with `sfence.vma x0, x0` and as x86_64 gets for free
         // from writing CR3. This used to be `tlbi vaae1is, x10` with
