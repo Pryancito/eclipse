@@ -640,6 +640,10 @@ impl INode for MNode {
         self.inode.get_entry_with_metadata(id)
     }
 
+    fn entries(&self) -> Option<Result<Vec<ListedEntry>>> {
+        self.inode.entries()
+    }
+
     fn io_control(&self, cmd: u32, data: usize) -> Result<usize> {
         self.inode.io_control(cmd, data)
     }

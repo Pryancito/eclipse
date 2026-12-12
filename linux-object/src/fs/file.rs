@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::yielding::YieldingRwLock;
 
-use rcore_fs::vfs::{FileType, FsError, INode, Metadata, PollStatus, Timespec};
+use rcore_fs::vfs::{FileType, FsError, INode, Metadata, PollStatus};
 use zircon_object::object::*;
 use zircon_object::vm::{pages, VmObject, PAGE_SIZE};
 
@@ -16,6 +16,7 @@ use crate::error::{LxError, LxResult};
 
 mod append;
 mod atime;
+mod dirlist;
 mod fsize;
 use crate::sync::{TurnGate, TurnGuard};
 
@@ -283,6 +284,8 @@ struct FileInner {
     seq: Option<(Vec<u8>, u64)>,
     /// The inode said it is no such file, so no read asks it again.
     not_seq: bool,
+    /// The listing a read of this directory started from (see `dirlist`).
+    listing: Option<Arc<dirlist::Listing>>,
 }
 
 /// file implement struct
@@ -1554,6 +1557,7 @@ impl File {
                 inode,
                 seq: None,
                 not_seq: false,
+                listing: None,
             }),
             served_write: TurnGate::new(),
         })
@@ -1789,7 +1793,8 @@ impl File {
         self.inner.read().offset
     }
 
-    /// get the next directory entry and its metadata
+    /// The next directory entry: its name, and what `getdents` tells of it
+    /// (`inode` and `type_` of the metadata; the rest is not filled in).
     pub fn read_entry_with_metadata(&self) -> LxResult<(Metadata, String)> {
         // A served directory is read by places, which stay where they are
         // while its entries are removed; and with no lock held, because its
@@ -1806,43 +1811,31 @@ impl File {
             self.inner.write().offset = next as u64;
             return Ok((meta, name));
         }
+        // Every other directory is read from a copy of its listing taken
+        // when the read starts at 0 (see `dirlist`), with no lock held: the
+        // filesystem may have to read the disk for it.
+        let kept = match offset {
+            0 => None,
+            _ => self.inner.read().listing.clone(),
+        };
+        let listing = match kept {
+            Some(listing) => listing,
+            None => {
+                let listing = Arc::new(dirlist::Listing::take(&*inode)?);
+                self.inner.write().listing = Some(listing.clone());
+                listing
+            }
+        };
         let mut inner = self.inner.write();
-        let offset = inner.offset as usize;
-        match inner.inode.get_entry_with_metadata(offset) {
-            Ok(entry) => {
-                inner.offset += 1;
-                Ok(entry)
-            }
-            Err(e) => {
-                // `get_entry_with_metadata`'s default implementation resolves
-                // the entry's metadata via `find(name)`, which can fail even
-                // though the entry exists — e.g. the devfs root's ".." has no
-                // parent, so `find("..")` returns EntryNotFound. Treating that
-                // as end-of-directory truncates the listing (this made
-                // `ls /dev` appear empty). Distinguish the two: if the name
-                // still resolves, emit it with a synthetic directory metadata;
-                // only a missing name means we reached the end.
-                let name = inner.inode.get_entry(offset).map_err(|_| e)?;
-                inner.offset += 1;
-                let meta = Metadata {
-                    dev: 0,
-                    inode: 0,
-                    size: 0,
-                    blk_size: 0,
-                    blocks: 0,
-                    atime: Timespec { sec: 0, nsec: 0 },
-                    mtime: Timespec { sec: 0, nsec: 0 },
-                    ctime: Timespec { sec: 0, nsec: 0 },
-                    type_: FileType::Dir,
-                    mode: 0,
-                    nlinks: 1,
-                    uid: 0,
-                    gid: 0,
-                    rdev: 0,
-                };
-                Ok((meta, name))
-            }
+        let pos = inner.offset as usize;
+        let entry = listing.at(pos);
+        match entry {
+            Ok(_) => inner.offset += 1,
+            // The filesystem failed there: the next read asks it again.
+            Err(_) if listing.failed_at(pos) => inner.listing = None,
+            Err(_) => {}
         }
+        entry
     }
 
     /// get INode of this file
@@ -2818,6 +2811,8 @@ mod pipe_seek_tests {
 }
 
 #[cfg(test)]
+mod readdir_unlink_tests;
+#[cfg(test)]
 mod seek_tests;
 
 #[cfg(test)]
@@ -3324,6 +3319,7 @@ mod prefill_tests {
     use alloc::vec::Vec;
     use core::sync::atomic::{AtomicUsize, Ordering};
     use lock::Mutex;
+    use rcore_fs::vfs::Timespec;
     use zircon_object::vm::FrameFiller;
 
     /// A regular file whose byte at `i` is the low byte of its page number,

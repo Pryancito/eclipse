@@ -256,8 +256,8 @@ impl Syscall<'_> {
             return Err(LxError::ENOENT);
         }
         let cap_size = buf_size.min(256 * 1024);
-        let mut kbuf = crate::try_zeroed_buf(cap_size)?;
-        let mut writer = DirentBufWriter::new(&mut kbuf);
+        let mut writer = DirentBufWriter::new(cap_size);
+        writer.reserve()?;
         let mut file = file;
         collect_dirents(&mut file, |next, meta, name| {
             writer.try_write(
@@ -836,8 +836,8 @@ mod dirent_collection_tests {
 
     #[test]
     fn the_writer_puts_the_offset_it_was_given_in_d_off() {
-        let mut buf = [0u8; 64];
-        let mut w = DirentBufWriter::new(&mut buf);
+        let buf = [0u8; 64];
+        let mut w = DirentBufWriter::new(buf.len());
         assert!(w.try_write(7, 0x1234, DirentType::REG.bits(), "hi"));
         let b = w.as_slice();
         assert_eq!(u64::from_le_bytes(b[0..8].try_into().unwrap()), 7);
@@ -944,21 +944,35 @@ pub struct LinuxDirent64 {
     name: [u8; 0],
 }
 
-/// directory entry buffer writer
-struct DirentBufWriter<'a> {
-    buf: &'a mut [u8],
-    rest_size: usize,
+/// directory entry buffer writer: the records of one answer, up to `limit`
+/// bytes in all.
+///
+/// The records are appended to a buffer that is not zeroed beforehand: only
+/// what is written is, record by record, padding included. The buffer was
+/// zeroed whole, up to 256 KiB of stores per `getdents64` that hands back a
+/// few names.
+struct DirentBufWriter {
+    buf: alloc::vec::Vec<u8>,
+    limit: usize,
     written_size: usize,
 }
 
-impl<'a> DirentBufWriter<'a> {
+impl DirentBufWriter {
     /// create a buffer writer
-    fn new(buf: &'a mut [u8]) -> Self {
+    fn new(limit: usize) -> Self {
         DirentBufWriter {
-            rest_size: buf.len(),
+            buf: alloc::vec::Vec::new(),
+            limit,
             written_size: 0,
-            buf,
         }
+    }
+
+    /// Room for `limit` bytes, asked for fallibly: the size is the caller's
+    /// (see `try_zeroed_buf`), and no record written later reallocates.
+    fn reserve(&mut self) -> LxResult<()> {
+        self.buf
+            .try_reserve_exact(self.limit)
+            .map_err(|_| LxError::ENOMEM)
     }
 
     /// write data; `offset` is the entry's `d_off`, the directory position
@@ -966,30 +980,23 @@ impl<'a> DirentBufWriter<'a> {
     ///
     /// The name is written as the bytes it stands for: one that is not UTF-8
     /// is carried in the kernel with `user_path`'s escapes, and `d_name` is
-    /// the original bytes, as Linux's `filldir64` copies them.
+    /// the original bytes, as Linux's `filldir64` copies them. The record is
+    /// the fields of [`LinuxDirent64`] in order, then the name, its NUL and
+    /// zeros up to the 8-byte boundary.
     fn try_write(&mut self, inode: u64, offset: u64, type_: u8, name: &str) -> bool {
         let name = kernel_hal::user_path::path_to_bytes(name);
         let len = core::mem::size_of::<LinuxDirent64>() + name.len() + 1;
         let len = len.div_ceil(8) * 8; // align up
-        if self.rest_size < len {
+        if self.limit - self.written_size < len {
             return false;
         }
-        let dent = LinuxDirent64 {
-            ino: inode,
-            offset,
-            reclen: len as u16,
-            type_,
-            name: [],
-        };
-        #[allow(unsafe_code)]
-        unsafe {
-            let ptr = self.buf.as_ptr().add(self.written_size) as *mut LinuxDirent64;
-            ptr.write(dent);
-            let name_ptr = ptr.add(1) as *mut u8;
-            name_ptr.copy_from_nonoverlapping(name.as_ptr(), name.len());
-            name_ptr.add(name.len()).write(0);
-        }
-        self.rest_size -= len;
+        let start = self.buf.len();
+        self.buf.extend_from_slice(&inode.to_ne_bytes());
+        self.buf.extend_from_slice(&offset.to_ne_bytes());
+        self.buf.extend_from_slice(&(len as u16).to_ne_bytes());
+        self.buf.push(type_);
+        self.buf.extend_from_slice(&name);
+        self.buf.resize(start + len, 0);
         self.written_size += len;
         true
     }
@@ -2329,10 +2336,10 @@ mod benches {
     #[bench]
     fn getdents64_of_8_entries(b: &mut Bencher) {
         let file = dir_of(8);
-        let mut kbuf = alloc::vec![0u8; 4096];
+        let kbuf = alloc::vec![0u8; 4096];
         b.iter(|| {
             file.seek(SeekFrom::Start(0)).unwrap();
-            let mut writer = DirentBufWriter::new(black_box(&mut kbuf));
+            let mut writer = DirentBufWriter::new(black_box(kbuf.len()));
             let mut src = file.clone();
             let n = collect_dirents(&mut src, |next, meta, name| {
                 writer.try_write(
@@ -2351,10 +2358,10 @@ mod benches {
     #[bench]
     fn getdents64_of_256_entries(b: &mut Bencher) {
         let file = dir_of(256);
-        let mut kbuf = alloc::vec![0u8; 64 * 1024];
+        let kbuf = alloc::vec![0u8; 64 * 1024];
         b.iter(|| {
             file.seek(SeekFrom::Start(0)).unwrap();
-            let mut writer = DirentBufWriter::new(black_box(&mut kbuf));
+            let mut writer = DirentBufWriter::new(black_box(kbuf.len()));
             let mut src = file.clone();
             let n = collect_dirents(&mut src, |next, meta, name| {
                 writer.try_write(
@@ -2375,10 +2382,10 @@ mod benches {
     #[bench]
     fn getdents64_of_256_into_a_short_buffer(b: &mut Bencher) {
         let file = dir_of(256);
-        let mut kbuf = alloc::vec![0u8; 6 * 1024];
+        let kbuf = alloc::vec![0u8; 6 * 1024];
         b.iter(|| {
             file.seek(SeekFrom::Start(0)).unwrap();
-            let mut writer = DirentBufWriter::new(black_box(&mut kbuf));
+            let mut writer = DirentBufWriter::new(black_box(kbuf.len()));
             let mut src = file.clone();
             let n = collect_dirents(&mut src, |next, meta, name| {
                 writer.try_write(
@@ -2395,9 +2402,9 @@ mod benches {
     /// One record, encoded: the per-name half of the rows above.
     #[bench]
     fn dirent_record_write(b: &mut Bencher) {
-        let mut kbuf = alloc::vec![0u8; 4096];
+        let kbuf = alloc::vec![0u8; 4096];
         b.iter(|| {
-            let mut writer = DirentBufWriter::new(black_box(&mut kbuf));
+            let mut writer = DirentBufWriter::new(black_box(kbuf.len()));
             black_box(writer.try_write(
                 black_box(1234),
                 black_box(1),
@@ -2537,8 +2544,8 @@ mod dirent_record_tests {
 
     #[test]
     fn the_record_is_the_layout_glibc_walks() {
-        let mut buf = [0u8; 64];
-        let mut w = DirentBufWriter::new(&mut buf);
+        let buf = [0u8; 64];
+        let mut w = DirentBufWriter::new(buf.len());
         assert!(w.try_write(0x1234_5678_9abc_def0, 0x11, DirentType::REG.bits(), "hola"));
         let want = aligned_up(HDR + "hola".len() + 1);
         assert_eq!(w.as_slice().len(), want, "the answer is one whole record");
@@ -2558,8 +2565,8 @@ mod dirent_record_tests {
     fn each_field_is_itself_and_not_its_neighbour() {
         // `d_ino` and `d_off` are both `u64` and next to each other, so a
         // swap between them is invisible to anything that only counts bytes.
-        let mut buf = [0u8; 64];
-        let mut w = DirentBufWriter::new(&mut buf);
+        let buf = [0u8; 64];
+        let mut w = DirentBufWriter::new(buf.len());
         assert!(w.try_write(7, 9, DirentType::DIR.bits(), "d"));
         let got = records(w.as_slice());
         assert_eq!(got.len(), 1);
@@ -2575,8 +2582,8 @@ mod dirent_record_tests {
         // `d_reclen` is rounded up to 8 because userspace reads `d_ino` and
         // `d_off` straight out of the buffer as `u64`s.
         let names = ["a", "bb", "ccc", "dddddddddddd", "e"];
-        let mut buf = [0u8; 256];
-        let mut w = DirentBufWriter::new(&mut buf);
+        let buf = [0u8; 256];
+        let mut w = DirentBufWriter::new(buf.len());
         for (i, name) in names.iter().enumerate() {
             assert!(
                 w.try_write(i as u64 + 1, i as u64 + 1, DirentType::REG.bits(), name),
@@ -2602,9 +2609,9 @@ mod dirent_record_tests {
         // answers with what fitted, so a writer that wrote part of a record
         // anyway would put a torn header in front of the next call's data.
         let want = aligned_up(HDR + "name".len() + 1);
-        let mut buf = vec![0u8; want - 1];
+        let buf = vec![0u8; want - 1];
         let empty = {
-            let mut w = DirentBufWriter::new(&mut buf);
+            let mut w = DirentBufWriter::new(buf.len());
             assert!(!w.try_write(1, 1, DirentType::REG.bits(), "name"));
             w.as_slice().is_empty()
         };
@@ -2617,8 +2624,8 @@ mod dirent_record_tests {
         // The boundary the comparison sits on: room for the record and not
         // one byte more is enough.
         let want = aligned_up(HDR + "name".len() + 1);
-        let mut buf = vec![0u8; want];
-        let mut w = DirentBufWriter::new(&mut buf);
+        let buf = vec![0u8; want];
+        let mut w = DirentBufWriter::new(buf.len());
         assert!(w.try_write(1, 2, DirentType::LNK.bits(), "name"));
         assert_eq!(w.as_slice().len(), want);
         // And the next one has nowhere to go.
@@ -2630,8 +2637,8 @@ mod dirent_record_tests {
     fn the_name_is_followed_by_its_nul_and_the_padding_is_not_read() {
         // A name whose record needs padding: the NUL goes right after the
         // name, and what follows it inside the record is never part of it.
-        let mut buf = [0xffu8; 64];
-        let mut w = DirentBufWriter::new(&mut buf);
+        let buf = [0xffu8; 64];
+        let mut w = DirentBufWriter::new(buf.len());
         assert!(w.try_write(1, 1, DirentType::CHR.bits(), "ab"));
         let used: Vec<u8> = w.as_slice().to_vec();
         assert_eq!(&used[HDR..HDR + 2], b"ab");
@@ -2685,8 +2692,8 @@ mod dirent_record_tests {
             aligned_up(HDR + name.len() + 1),
             "and there the NUL's byte is worth a whole eight"
         );
-        let mut buf = [0xffu8; 64];
-        let mut w = DirentBufWriter::new(&mut buf);
+        let buf = [0xffu8; 64];
+        let mut w = DirentBufWriter::new(buf.len());
         assert!(w.try_write(5, 6, DirentType::REG.bits(), name));
         let used: Vec<u8> = w.as_slice().to_vec();
         assert_eq!(used.len(), aligned_up(HDR + name.len() + 1));

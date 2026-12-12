@@ -125,6 +125,7 @@ impl INode for FlaggedINode {
                 &self,
                 id: usize,
             ) -> Result<(Metadata, alloc::string::String)>;
+            fn entries(&self) -> Option<Result<alloc::vec::Vec<rcore_fs::vfs::ListedEntry>>>;
             fn io_control(&self, cmd: u32, data: usize) -> Result<usize>;
             fn mmap(&self, area: MMapArea) -> Result<()>;
         }

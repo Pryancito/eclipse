@@ -30,7 +30,8 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use eclipsefs::{Compression, EclipseFS, Error as EfsError, FileKind};
 use lock::Mutex;
 use rcore_fs::vfs::{
-    FileSystem, FileType, FsError, FsInfo, INode, Metadata, PollStatus, Result, Timespec,
+    FileSystem, FileType, FsError, FsInfo, INode, ListedEntry, Metadata, PollStatus, Result,
+    Timespec,
 };
 // `spin`'s, as `super::yielding` explains: the holder parks with it.
 use spin::{RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -286,8 +287,10 @@ impl Drop for FsLock {
     }
 }
 
-/// A directory's entries as `(name, ino)`, in on-disk order.
-type Listing = Arc<Vec<(String, u64)>>;
+/// A directory's entries as `(name, ino, kind)`, in on-disk order. The
+/// kind is the directory item's, which is what `getdents` needs for
+/// `d_type`: asking each entry's inode for it was a `stat` per name.
+type Listing = Arc<Vec<(String, u64, FileKind)>>;
 
 pub struct EclipseMountFs {
     pub(crate) inner: FsLock,
@@ -663,7 +666,7 @@ impl EclipseMountFs {
         let entries: Listing = Arc::new(
             entries
                 .into_iter()
-                .map(|e| (bytes_to_path(&e.name_bytes).into_owned(), e.ino))
+                .map(|e| (bytes_to_path(&e.name_bytes).into_owned(), e.ino, e.kind))
                 .collect(),
         );
         self.dir_cache.lock().insert(dir, entries.clone());
@@ -1038,7 +1041,7 @@ impl INode for EclipseMountINode {
             1 => self.fs.lookup(self.ino, "..").map(|_| String::from("..")),
             i => {
                 let entries = self.fs.listing(self.ino)?;
-                let (name, _) = entries.get(i - 2).ok_or(FsError::EntryNotFound)?;
+                let (name, _, _) = entries.get(i - 2).ok_or(FsError::EntryNotFound)?;
                 Ok(name.clone())
             }
         }
@@ -1050,10 +1053,33 @@ impl INode for EclipseMountINode {
             1 => Ok((self.find("..")?.metadata()?, String::from(".."))),
             i => {
                 let entries = self.fs.listing(self.ino)?;
-                let (name, ino) = entries.get(i - 2).ok_or(FsError::EntryNotFound)?;
+                let (name, ino, _) = entries.get(i - 2).ok_or(FsError::EntryNotFound)?;
                 Ok((stat_to_metadata(&self.fs.stat(*ino)?), name.clone()))
             }
         }
+    }
+
+    /// The listing with no `stat` of any entry: `d_ino` and `d_type` are
+    /// in the directory's own items.
+    fn entries(&self) -> Option<Result<Vec<ListedEntry>>> {
+        Some((|| {
+            let listing = self.fs.listing(self.ino)?;
+            let parent = self.fs.lookup(self.ino, "..")?;
+            let mut entries = Vec::with_capacity(listing.len() + 2);
+            for (name, inode) in [(".", self.ino), ("..", parent)] {
+                entries.push(ListedEntry {
+                    inode: inode as usize,
+                    type_: FileType::Dir,
+                    name: String::from(name),
+                });
+            }
+            entries.extend(listing.iter().map(|(name, ino, kind)| ListedEntry {
+                inode: *ino as usize,
+                type_: vfs_type(*kind),
+                name: name.clone(),
+            }));
+            Ok(entries)
+        })())
     }
 
     fn create2(

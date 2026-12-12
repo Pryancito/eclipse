@@ -120,6 +120,17 @@ pub trait INode: Any + Sync + Send {
         Ok((entry.metadata()?, name))
     }
 
+    /// Every entry of the directory at once, `.` and `..` first and the rest
+    /// in the order of `get_entry`: the copy an open directory reads from,
+    /// taken when a read of it starts (`getdents` with `unlink`s in between,
+    /// as `rm -r` does, moved the names that `get_entry` numbers, and
+    /// every name removed made the read skip one it had not given yet).
+    /// `None` where the filesystem has nothing faster than
+    /// `get_entry_with_metadata` asked once per entry.
+    fn entries(&self) -> Option<Result<Vec<ListedEntry>>> {
+        None
+    }
+
     /// Where a magic link leads, as `/proc/<pid>/fd/N` does (`nd_jump_link`
     /// on Linux): to an inode, and its name from the root, rather than to the
     /// path its text spells, which is only what `readlink` reads. `None` for
@@ -505,6 +516,18 @@ pub struct MMapArea {
     pub flags: usize,
     /// Offset from the file in bytes
     pub offset: usize,
+}
+
+/// One entry of a directory as [`INode::entries`] lists it: what `getdents`
+/// tells of it.
+#[derive(Debug, Clone)]
+pub struct ListedEntry {
+    /// `d_ino`.
+    pub inode: usize,
+    /// What `d_type` says.
+    pub type_: FileType,
+    /// `d_name`.
+    pub name: String,
 }
 
 /// Metadata of INode
