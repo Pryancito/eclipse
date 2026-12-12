@@ -175,11 +175,21 @@ impl Thread {
     ///
     /// This is on the return path of every syscall, three times. See the
     /// module notes.
+    #[inline]
     pub fn state(&self) -> ThreadState {
         match ThreadState::from_raw(self.state_published.load(Ordering::Acquire)) {
             Some(state) => state,
             // Cannot happen; if it does, the slow path gives the right answer.
-            None => self.lock_inner().state(),
+            None => self.state_locked(),
         }
+    }
+
+    /// [`Thread::state`] the slow way, out of line: the path that cannot
+    /// happen kept the lock's guard and its drop inside the function that
+    /// `run_user` calls three times per syscall.
+    #[cold]
+    #[inline(never)]
+    fn state_locked(&self) -> ThreadState {
+        self.lock_inner().state()
     }
 }

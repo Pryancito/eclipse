@@ -2709,12 +2709,17 @@ async fn handle_user_trap(
             thread_fn,
             syscall_entry: kernel_hal::context::syscall_entry as *const () as usize,
         };
+        // Looked up once for the personality checks and the redirect below:
+        // each `linux()` is a downcast and an integrity check, and this path
+        // asked three times on every syscall.
+        #[cfg(any(target_arch = "x86_64", feature = "zircon-gateway"))]
+        let linux_proc = thread.proc().linux();
         // FreeBSD-personality processes speak the FreeBSD/amd64 ABI: different
         // syscall numbers and a carry-flag return convention (result in %rax,
         // secondary in %rdx, error signalled by CF with the errno in %rax). The
         // whole path is amd64-only, matching the ABI it implements.
         #[cfg(target_arch = "x86_64")]
-        if thread.proc().linux().abi() == Abi::Freebsd {
+        if linux_proc.abi() == Abi::Freebsd {
             trace!("FreeBSD syscall: {} {:x?}", num, args);
             let ret = run_with_irq_enable! {
                 syscall.bsd_syscall(num, args).await
@@ -2734,7 +2739,7 @@ async fn handle_user_trap(
         // A 32-bit process speaks the i386 numbering, which is a different
         // table and not an offset: its `write` is 4, and 4 natively is `stat`.
         #[cfg(target_arch = "x86_64")]
-        if thread.proc().linux().abi().is_32bit() {
+        if linux_proc.abi().is_32bit() {
             let ret = run_with_irq_enable! {
                 syscall.compat32_syscall(num as u32, args).await as usize
             };
@@ -2846,7 +2851,7 @@ async fn handle_user_trap(
         // A syscall a userspace server answers: the kernel sends it there and
         // gives back what it says, or runs it here if it says so.
         #[cfg(feature = "zircon-gateway")]
-        if let Some(redirect) = thread.proc().linux().syscall_redirect().get() {
+        if let Some(redirect) = linux_proc.syscall_redirect().get() {
             if redirect.covers(num) {
                 use linux_object::error::LxError;
                 use linux_object::process::syscall_redirect::Forwarded;
