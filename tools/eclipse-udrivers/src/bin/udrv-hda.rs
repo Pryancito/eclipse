@@ -333,7 +333,12 @@ fn main() {
             loop {
                 let mut c = card.lock().unwrap_or_else(|p| p.into_inner());
                 c.wake_at = 0;
-                let idle = |c: &mut Card| c.stream.owner.is_none() && !c.stream.running();
+                // A stream that does not run has nothing to follow, open or
+                // not: what changes it is a request, and that rings `woken`.
+                // An open held with nothing playing (a /dev/dsp kept open, a
+                // PCM set up and not started, or paused) cost a wake every
+                // 5 ms.
+                let idle = |c: &mut Card| !c.stream.running();
                 c = woken.wait_while(c, idle).unwrap_or_else(|p| p.into_inner());
                 let lean_pcm = lean && matches!(c.stream.owner, Some(Owner::Pcm(_)));
                 let mut guard = if lean_pcm {

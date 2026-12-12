@@ -482,6 +482,24 @@ fn the_control_lists_its_two_elements_and_sets_the_cards_volume() {
         ctl.control(&mut s, cmd::<SndPcmInfo>(b'U', 0x31), &mut b),
         Err(ENOENT)
     );
+    // No device 1, nor a stream that is neither way.
+    for (device, stream, e) in [(1, 0, ENXIO), (0, 2, EINVAL)] {
+        pi.device = device;
+        pi.stream = stream;
+        put(&mut b, &pi).unwrap();
+        assert_eq!(
+            ctl.control(&mut s, cmd::<SndPcmInfo>(b'U', 0x31), &mut b),
+            Err(e)
+        );
+    }
+    // Playback, named as the card is.
+    ctl.name = NAME_NVIDIA_HDMI;
+    let pi: SndPcmInfo = zeroed();
+    put(&mut b, &pi).unwrap();
+    ctl.control(&mut s, cmd::<SndPcmInfo>(b'U', 0x31), &mut b)
+        .unwrap();
+    let got: SndPcmInfo = get(&b).unwrap();
+    assert!(got.name.starts_with(NAME_NVIDIA_HDMI.as_bytes()));
 }
 
 /// The setup the kernel keeps of an open, as it keeps it
@@ -671,6 +689,92 @@ fn a_rewind_leaves_what_the_controller_may_have_fetched() {
         ),
         (1, 2048, back)
     );
+}
+
+#[test]
+fn a_forward_moves_the_application_pointer_and_keeps_what_is_queued() {
+    let mut c = Card::new();
+    c.setup(|p| {
+        pin(p, IV_PERIOD_SIZE, 1024);
+        pin(p, IV_BUFFER_SIZE, 4096);
+    });
+    c.writei(1000, 7, false).unwrap();
+    assert_eq!(c.pcm.appl_ptr, 1000);
+    let moved = c.call(0x49, &100_000u64).unwrap();
+    assert_eq!(moved, 4096 - 1000, "no further than the room");
+    assert_eq!(c.pcm.appl_ptr, 4096);
+    assert_eq!(c.pcm.hw_ptr(&c.s), 0);
+    // The samples written still play, the silence after them.
+    let at = LEAD;
+    assert_eq!(&c.s.out.mem[at..at + 2], &7i16.to_le_bytes());
+    assert_eq!(
+        &c.s.out.mem[at + 999 * 4..at + 999 * 4 + 2],
+        &7i16.to_le_bytes()
+    );
+    assert!(c.s.out.mem[at + 1000 * 4..at + 4096 * 4]
+        .iter()
+        .all(|b| *b == 0));
+    assert_eq!(
+        c.call(0x49, &1u64).unwrap(),
+        0,
+        "a full buffer moves nowhere"
+    );
+    c.bare(0x43).unwrap();
+    assert_eq!(c.call(0x49, &1u64), Err(EBADFD));
+}
+
+#[test]
+fn a_drain_of_a_paused_stream_resumes_it_and_plays_what_is_queued() {
+    let mut c = Card::new();
+    c.setup(|p| {
+        pin(p, IV_PERIOD_SIZE, 1024);
+        pin(p, IV_BUFFER_SIZE, 4096);
+    });
+    c.writei(1000, 7, false).unwrap();
+    c.call(0x45, &1i32).unwrap();
+    assert_eq!(c.pcm.state, STATE_PAUSED);
+    assert_eq!(c.bare(0x44), Err(EAGAIN));
+    assert_eq!(c.pcm.state, STATE_DRAINING);
+    assert!(c.s.running());
+    assert_eq!(c.s.queued_samples(), 4000, "nothing was thrown away");
+    c.play_to(LEAD + 4000);
+    assert_eq!(c.pcm.state, STATE_SETUP);
+}
+
+#[test]
+fn a_rewind_of_any_count_takes_back_what_there_is() {
+    let mut c = Card::new();
+    c.setup(|p| {
+        pin(p, IV_PERIOD_SIZE, 1024);
+        pin(p, IV_BUFFER_SIZE, 4096);
+    });
+    c.writei(1000, 7, false).unwrap();
+    c.call(0x45, &1i32).unwrap();
+    // 2^62 + 5 frames: four bytes a frame wrapped to 20 bytes, 5 frames.
+    let back = c.call(0x46, &((1u64 << 62) + 5)).unwrap();
+    assert_eq!(back, 1000);
+    assert_eq!(c.pcm.appl_ptr, 0);
+}
+
+#[test]
+fn a_paused_stream_with_no_room_is_not_an_underrun() {
+    let mut c = Card::new();
+    c.setup(|p| {
+        pin(p, IV_PERIOD_SIZE, 1024);
+        pin(p, IV_BUFFER_SIZE, 4096);
+    });
+    assert_eq!(c.writei(4096, 7, false), Ok(4096));
+    c.call(0x45, &1i32).unwrap();
+    // Paused far longer than a buffer, writing all along.
+    for _ in 0..20 {
+        assert_eq!(c.writei(1024, 7, false), Err(EAGAIN));
+        NOW.fetch_add(100_000_000, Ordering::Relaxed);
+    }
+    assert_eq!(c.writei(1024, 7, false), Err(EAGAIN));
+    assert_eq!(c.pcm.state, STATE_PAUSED);
+    c.call(0x45, &0i32).unwrap();
+    assert_eq!(c.pcm.state, STATE_RUNNING);
+    assert_eq!(c.s.queued_samples(), 4096 * 4, "what was queued plays");
 }
 
 #[test]

@@ -280,16 +280,6 @@ impl<O: Output> Stream<O> {
         n
     }
 
-    /// Silence up to `bytes` of the samples that play next, which still
-    /// take their time. How many bytes that was.
-    pub fn forward(&mut self, bytes: usize) -> usize {
-        self.follow();
-        let n = bytes.min(self.ring.queued_samples()) / FRAME * FRAME;
-        let from = self.ring.played.max(self.ring.start);
-        self.zero(from, n);
-        n
-    }
-
     fn zero(&mut self, from: u64, n: usize) {
         let ring = self.out.ring();
         let mut done = 0;
