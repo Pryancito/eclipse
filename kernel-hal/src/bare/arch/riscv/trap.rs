@@ -40,8 +40,15 @@ pub(super) fn super_timer() {
 /// vector. Allocation-free, which an interrupt handler on the shootdown path
 /// has to be: it is reached with the caller's lock held.
 pub(super) fn super_soft() {
-    #[allow(deprecated)]
-    sbi_rt::legacy::clear_ipi();
+    // Clear `sip.SSIP` ourselves: the bit is writable from S-mode, and an
+    // SBI `send_ipi` is delivered by M-mode setting exactly it. This was the
+    // legacy `clear_ipi` ecall, a trip to M-mode on every IPI for one CSR
+    // write, through an extension SBI v0.2 deprecates. Before
+    // the drain, so an IPI that lands during the drain raises the interrupt
+    // again instead of being cleared unseen.
+    // SAFETY: clears the supervisor software-interrupt pending bit only.
+    // No `nomem`: the drain's loads must not be hoisted above the clear.
+    unsafe { core::arch::asm!("csrc sip, {0}", in(reg) 2usize, options(nostack)) };
     crate::common::ipi::tlb_shootdown_ack();
 }
 
