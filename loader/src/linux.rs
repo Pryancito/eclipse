@@ -1736,6 +1736,11 @@ async fn run_user(thread: CurrentThread) {
     // it clears it -- and after an `exit(2)` the list is already taken, so
     // this is a no-op.
     thread.release_robust_locks();
+    // And the children it forked are told, as `exit_linux` tells them: a
+    // thread killed by a sibling's `execve` (`de_thread`) never passes
+    // through `exit_linux`, and its children's `PR_SET_PDEATHSIG` was lost.
+    // A no-op after `exit_linux`, and when every thread is dying.
+    linux_object::process::forget_forking_thread(thread.proc(), thread.id());
     // And what was pending on it dies with it, each entry given back to the
     // user it was counted against (`flush_sigqueue(&tsk->pending)` in
     // `__exit_signal`): left to the `Thread` being dropped, a thread object
