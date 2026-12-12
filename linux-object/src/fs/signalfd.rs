@@ -81,11 +81,12 @@ impl SignalFd {
     fn pending_matched(&self) -> Sigset {
         let mask = self.mask.load(SeqCst);
         if let Some(thread) = Self::current_thread() {
-            if let Some(lp) = thread.proc().try_linux() {
-                lp.pull_shared_pending_into(&thread);
-            }
+            let shared = thread
+                .proc()
+                .try_linux()
+                .map_or(0, |lp| lp.shared_pending().val());
             let tl = thread.lock_linux();
-            return Sigset::new(tl.signals.val() & mask);
+            return Sigset::new((tl.signals.val() | shared) & mask);
         }
         Sigset::empty()
     }
@@ -150,7 +151,13 @@ impl SignalFd {
         let thread = Self::current_thread()?;
         let mut tl = thread.lock_linux();
         if let Some(lp) = thread.proc().try_linux() {
+            // The fd's signals are blocked (that is how a signalfd is used),
+            // so `wants_signal` alone would leave a process-directed one on
+            // the shared set; the fd takes them as `sigwait` does.
+            let waiting = tl.sigwait;
+            tl.sigwait = Sigset::new(waiting.val() | mask);
             lp.pull_shared_pending_locked(&mut tl);
+            tl.sigwait = waiting;
         }
         let sig = Sigset::new(tl.signals.val() & mask).find_first_signal()?;
         Some(tl.take_siginfo(sig))
@@ -782,6 +789,24 @@ mod blocking_read_tests {
             !main.lock_linux().signals.contains(LinuxSignal::SIGUSR1),
             "the signal was queued to the first thread"
         );
+    }
+
+    /// A NON-BLOCKING signalfd (the epoll/poll pattern of wayland-server,
+    /// systemd, sd-event): a process-directed signal every thread blocks
+    /// sits on the shared pending set, and poll/read must see it there.
+    #[test]
+    fn a_nonblocking_signalfd_sees_a_process_directed_signal() {
+        let (proc, _main, reader) = program(43_804);
+        send_signal_to_process(proc.id() as usize, LinuxSignal::SIGUSR1).unwrap();
+        let fd = SignalFd::new(bit(LinuxSignal::SIGUSR1), OpenFlags::NON_BLOCK);
+        let (ready, r) = async_std::task::block_on(async {
+            kernel_hal::thread::set_current_thread(Some(reader.clone()));
+            let ready = fd.poll(PollEvents::IN).unwrap().read;
+            let mut buf = [0u8; SIGINFO_SIZE];
+            (ready, fd.read(&mut buf).await)
+        });
+        assert!(ready, "poll says the signalfd is not readable");
+        assert_eq!(r, Ok(SIGINFO_SIZE), "non-blocking read missed the signal");
     }
 
     #[test]
