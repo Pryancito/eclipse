@@ -483,6 +483,10 @@ impl VMOType {
     }
 }
 
+/// Pages [`VMObjectPaged::fork_copy`] copies per turn of the family lock:
+/// 256 KiB, a few tens of microseconds with interrupts off.
+const FORK_COPY_BATCH: usize = 64;
+
 /// The main VM object type, holding a list of pages.
 pub struct VMObjectPaged {
     /// The lock that protected the `inner`
@@ -782,22 +786,53 @@ impl VMObjectPaged {
     /// Only the plain origin-node case is supported; anything with a parent,
     /// pinned/contiguous frames or a special cache policy must use the caller's
     /// eager fallback.
+    ///
+    /// The copy is made [`FORK_COPY_BATCH`] pages per turn of the family
+    /// lock. That lock keeps interrupts off on this CPU and makes every other
+    /// CPU touching the object spin; held across the whole copy, a fork of a
+    /// process with 100 MiB resident kept them off for the time it takes to
+    /// allocate and copy 25 600 pages (tens of ms natively, far more under
+    /// emulation): the timer, the scheduler and input all waited. A page
+    /// another thread commits, writes or drops while the copy is under way
+    /// lands in the child as it was when its turn came, which is all a fork
+    /// racing its own threads can ask for.
     fn fork_copy(&self) -> ZxResult<Arc<Self>> {
-        let inner = self.get_inner();
-        if !matches!(inner.type_, VMOType::Origin)
-            || inner.parent.is_some()
-            || inner.contiguous
-            || inner.pin_count != 0
-            || inner.cache_policy != CachePolicy::Cached
-        {
-            return Err(ZxError::NOT_SUPPORTED);
+        fn may_copy(inner: &VMObjectPagedInner) -> ZxResult {
+            if !matches!(inner.type_, VMOType::Origin)
+                || inner.parent.is_some()
+                || inner.contiguous
+                || inner.pin_count != 0
+                || inner.cache_policy != CachePolicy::Cached
+            {
+                return Err(ZxError::NOT_SUPPORTED);
+            }
+            Ok(())
         }
         let mut frames = BTreeMap::new();
-        for (&idx, state) in inner.frames.iter() {
-            let frame = PhysFrame::new_user().ok_or(ZxError::NO_MEMORY)?;
-            kernel_hal::mem::pmem_copy(frame.paddr(), state.frame.paddr(), PAGE_SIZE);
-            frames.insert(idx, PageState::new(frame));
-        }
+        let mut next = 0;
+        let (size, source, cache) = loop {
+            let inner = self.get_inner();
+            // Asked again every turn: a `pin` or a `create_child` may have
+            // come in while the lock was down.
+            may_copy(&inner)?;
+            let mut more = None;
+            for (copied, (&idx, state)) in inner.frames.range(next..).enumerate() {
+                if copied == FORK_COPY_BATCH {
+                    more = Some(idx);
+                    break;
+                }
+                let frame = PhysFrame::new_user().ok_or(ZxError::NO_MEMORY)?;
+                kernel_hal::mem::pmem_copy(frame.paddr(), state.frame.paddr(), PAGE_SIZE);
+                frames.insert(idx, PageState::new(frame));
+            }
+            match more {
+                Some(idx) => next = idx,
+                None => break (inner.size, inner.source.clone(), inner.cache.clone()),
+            }
+        };
+        // A shrink between two turns left copies of pages the object no
+        // longer has.
+        drop(frames.split_off(&size.div_ceil(PAGE_SIZE)));
         Ok(VMObjectPaged::wrap(
             VMObjectPagedInner {
                 owner: new_owner_id(),
@@ -805,18 +840,18 @@ impl VMObjectPaged {
                 parent: None,
                 parent_offset: 0,
                 parent_limit: 0,
-                size: inner.size,
+                size,
                 frames,
                 mappings: Vec::new(),
                 cache_policy: CachePolicy::Cached,
                 contiguous: false,
                 self_ref: Default::default(),
                 pin_count: 0,
-                source: inner.source.clone(),
+                source,
                 // A fork's child keeps borrowing from the same page cache: its
                 // untouched pages must go on reading file bytes, exactly as
                 // `source` is carried for the demand-paged case.
-                cache: inner.cache.clone(),
+                cache,
                 shares_frames: false,
             },
             None,
