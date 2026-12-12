@@ -2414,6 +2414,45 @@ mod tests {
         assert!(back == chunk);
     }
 
+    /// A kept write's mtime is the time of the write, before the flush and
+    /// after it: the flush used to stamp its own time, and two files written
+    /// in one order then looked modified in the other.
+    #[test]
+    fn kept_write_mtime_stays_at_flush() {
+        let disk = formatted(16 * 1024 * 1024);
+        let fs = EclipseMountFs::open(&MountBackend::Block(disk), false).unwrap();
+        let root = fs.root_inode();
+        let a = root.create("a", FileType::File, 0o644).unwrap();
+        let b = root.create("b", FileType::File, 0o644).unwrap();
+        drop(fs.inner.lock());
+        // b written first, then a.
+        b.write_at(0, b"bbbb").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        a.write_at(0, b"aaaa").unwrap();
+        assert!(fs.inner.pending.bytes() > 0, "kept");
+        let ma = a.metadata().unwrap().mtime;
+        let mb = b.metadata().unwrap().mtime;
+        assert!(
+            (mb.sec, mb.nsec) < (ma.sec, ma.nsec),
+            "b before a while kept"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        drop(fs.inner.lock());
+        let ma2 = a.metadata().unwrap().mtime;
+        let mb2 = b.metadata().unwrap().mtime;
+        std::println!("a {:?} -> {:?}, b {:?} -> {:?}", ma, ma2, mb, mb2);
+        assert_eq!(
+            (ma.sec, ma.nsec),
+            (ma2.sec, ma2.nsec),
+            "a's mtime moved at the flush"
+        );
+        assert_eq!(
+            (mb.sec, mb.nsec),
+            (mb2.sec, mb2.nsec),
+            "b's mtime moved at the flush"
+        );
+    }
+
     /// A listing read before a create, kept after the create has dropped
     /// the directory's listing, would hide the new name.
     #[test]

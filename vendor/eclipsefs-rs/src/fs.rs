@@ -773,6 +773,23 @@ impl EclipseFS {
         dispatch!(self, fs => fs.write(ino, offset, data))
     }
 
+    /// [`write`](Self::write), with `at` as the file's modification and
+    /// change time instead of now: for a write taken at `at` and handed
+    /// over later (see [`write_check_shared`](Self::write_check_shared)).
+    /// v0.3 keeps no such writes, and stamps now.
+    pub fn write_at_time(
+        &mut self,
+        ino: u64,
+        offset: u64,
+        data: &[u8],
+        at: (u64, u32),
+    ) -> Result<usize> {
+        match &mut self.driver {
+            Driver::V3(fs) => fs.write(ino, offset, data),
+            Driver::V4(fs) => fs.write_at_time(ino, offset, data, at),
+        }
+    }
+
     pub fn truncate(&mut self, ino: u64, new_size: u64) -> Result<()> {
         dispatch!(self, fs => fs.truncate(ino, new_size))
     }

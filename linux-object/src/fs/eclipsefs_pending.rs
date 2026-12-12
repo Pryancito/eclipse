@@ -326,7 +326,10 @@ fn write_out(fs: &mut EclipseFS, ino: u64, kept: &Kept) -> eclipsefs::Result<()>
         if !run.is_empty() {
             let mut done = 0;
             while done < run.len() {
-                done += fs.write(ino, at + done as u64, &run[done..])?;
+                // The time of the last kept write, not of this flush: a
+                // file written before another must not look newer because
+                // its batch went in later (make compares them).
+                done += fs.write_at_time(ino, at + done as u64, &run[done..], kept.mtime)?;
             }
             run.clear();
         }

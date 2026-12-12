@@ -2905,7 +2905,14 @@ impl CowFs {
         self.read_inode_data(ino, &i, offset, buf)
     }
 
-    fn write_l(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<usize> {
+    /// `at`: the modification time to give the file, else now.
+    fn write_l(
+        &mut self,
+        ino: u64,
+        offset: u64,
+        data: &[u8],
+        at: Option<(u64, u32)>,
+    ) -> Result<usize> {
         if data.is_empty() {
             return Ok(0);
         }
@@ -2924,7 +2931,7 @@ impl CowFs {
         self.charge(holes)?;
         let r = self.write_data(ino, &mut i, offset, data);
         if r.is_ok() {
-            let now = self.now();
+            let now = at.unwrap_or_else(|| self.now());
             i.mtime = now;
             i.ctime = now;
         }
@@ -4571,7 +4578,22 @@ impl CowFs {
 
     pub fn write(&mut self, h: u64, offset: u64, data: &[u8]) -> Result<usize> {
         let ino = self.at_rw(h)?;
-        self.write_l(ino, offset, data)
+        self.write_l(ino, offset, data, None)
+    }
+
+    /// [`write`](Self::write), with `at` as the file's new modification
+    /// and change time instead of now: for a write the caller took at `at`
+    /// and hands over later (the kernel's kept writes), whose file must not
+    /// look modified when it was handed over.
+    pub fn write_at_time(
+        &mut self,
+        h: u64,
+        offset: u64,
+        data: &[u8],
+        at: (u64, u32),
+    ) -> Result<usize> {
+        let ino = self.at_rw(h)?;
+        self.write_l(ino, offset, data, Some(at))
     }
 
     pub fn truncate(&mut self, h: u64, new_size: u64) -> Result<()> {
@@ -4610,7 +4632,7 @@ impl CowFs {
         }
         self.atomic = true;
         self.sp.data_dig = true;
-        let n = self.write_l(ino, offset, data);
+        let n = self.write_l(ino, offset, data, None);
         self.atomic = false;
         self.sp.data_dig = false;
         let n = n?;
