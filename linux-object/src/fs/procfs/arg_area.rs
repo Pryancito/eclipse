@@ -104,6 +104,31 @@ pub(super) fn read(proc: &Process, environ: bool) -> Option<Vec<u8>> {
     }
 }
 
+/// [`read`] from `pos` into `buf` only: what one `read(2)` of `cmdline` or
+/// `environ` copies, as `proc_pid_cmdline_read` does, instead of the whole
+/// area read out of memory again for each call. `None` as for [`read`].
+pub(super) fn read_at(proc: &Process, environ: bool, pos: usize, buf: &mut [u8]) -> Option<usize> {
+    let area = proc.try_linux()?.arg_area()?;
+    if let Status::Exited(_) = proc.status() {
+        return Some(0);
+    }
+    let vmar = proc.vmar();
+    let read = |addr: usize, buf: &mut [u8]| vmar.read_memory(addr, buf).unwrap_or(0);
+    let mut done = 0;
+    while done < buf.len() {
+        let n = if environ {
+            environ_at(&read, area, pos + done, &mut buf[done..])
+        } else {
+            cmdline_at(&read, area, pos + done, &mut buf[done..])
+        };
+        if n == 0 {
+            break;
+        }
+        done += n;
+    }
+    Some(done)
+}
+
 /// `auxv_read`: the auxiliary vector `proc`'s image was handed, word by
 /// word in the machine's byte order with its `AT_NULL` pair, as
 /// `getauxval` reads it off the stack. It was not there.

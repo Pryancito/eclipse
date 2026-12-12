@@ -264,3 +264,26 @@ fn a_zombie_and_a_leader_gone_first_have_no_auxv() {
     proc.exit(0);
     parent.exit(0);
 }
+
+/// Read in pieces, as stdio does, `cmdline` and `environ` come out whole:
+/// each piece is read from memory at its offset (`read_at`), not cut out of
+/// the whole area read again for every call.
+#[test]
+fn cmdline_and_environ_read_in_pieces_are_the_whole_area() {
+    let proc = a_process(45_453);
+    let pid = proc.id();
+    for (name, whole) in [("cmdline", ARGS), ("environ", ENVS)] {
+        let inode = ProcPidDirINode { pid }.find(name).unwrap();
+        let mut out = Vec::new();
+        let mut piece = [0u8; 3];
+        loop {
+            let n = inode.read_at(out.len(), &mut piece).unwrap();
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&piece[..n]);
+        }
+        assert_eq!(out, whole, "{name}");
+    }
+    proc.exit(0);
+}

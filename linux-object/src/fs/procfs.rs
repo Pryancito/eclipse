@@ -3049,7 +3049,20 @@ impl ProcPidFileINode {
 }
 
 impl INode for ProcPidFileINode {
+    /// `cmdline` and `environ` are read from the process's memory at
+    /// `offset`, as Linux reads them: rebuilding the whole area (a page at a
+    /// time) for every `read(2)` made a read in pieces quadratic.
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
+        if let ProcPidFileKind::Cmdline | ProcPidFileKind::Environ = self.kind {
+            let proc = crate::process::find_task(self.pid as _).ok_or(FsError::EntryNotFound)?;
+            if self.kind.guarded() && !may_read_innards_of(&proc) {
+                return Err(FsError::NoPermission);
+            }
+            let environ = matches!(self.kind, ProcPidFileKind::Environ);
+            if let Some(n) = arg_area::read_at(&proc, environ, offset, buf) {
+                return Ok(n);
+            }
+        }
         slice_read_at(&self.bytes()?, offset, buf)
     }
 
