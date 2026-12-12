@@ -201,12 +201,33 @@ impl FsLock {
     /// of a disk served from userspace, whose wait runs the other tasks of
     /// this CPU (`loader/src/linux/block_serve.rs`): a task that spun on
     /// the lock then would keep the CPU from the driver for ever.
-    #[cfg(not(test))]
     pub(crate) fn try_lock(&self) -> Option<RwLockWriteGuard<'_, EclipseFS>> {
         let mut g = self.fs.try_write()?;
         self.gen.fetch_add(1, Ordering::SeqCst);
         self.pending.flush(&mut g);
         Some(g)
+    }
+
+    /// The filesystem for the committer's tick: [`try_lock`](Self::try_lock),
+    /// and after [`COMMIT_MISSES`] ticks in a row that found it busy,
+    /// [`lock`](Self::lock). `try_lock` takes no turn among the writers, so
+    /// readers that always hold the lock shared between them (a build
+    /// reading sources on several CPUs) made every tick miss, and the kept
+    /// writes and the open transaction stayed in memory for as long as they
+    /// read, whatever `commit=` said. `lock` gives the CPU away while it
+    /// waits (`super::yielding`), which a kernel task may do, and holds new
+    /// readers back until it is in.
+    fn commit_lock(&self, missed: &mut u32) -> Option<RwLockWriteGuard<'_, EclipseFS>> {
+        if let Some(g) = self.try_lock() {
+            *missed = 0;
+            return Some(g);
+        }
+        *missed += 1;
+        if *missed < COMMIT_MISSES {
+            return None;
+        }
+        *missed = 0;
+        Some(self.lock())
     }
 
     /// [`EclipseFS::stat_shared`] of `ino` through `fs`, this lock held
@@ -365,6 +386,10 @@ pub(crate) struct EfsOptions {
 /// a quarter of what the cache holds before a write has to do it with the
 /// lock held.
 const WRITE_BACK_ABOVE: usize = super::eclipsefs_cache::DIRTY_LIMIT / 4;
+
+/// Committer ticks (a second each) in a row that may find the filesystem's
+/// lock busy before the committer waits for it (see `FsLock::commit_lock`).
+const COMMIT_MISSES: u32 = 5;
 
 /// Seconds between commits when `commit=` does not say (ext4's default).
 pub(crate) const DEFAULT_COMMIT_SECS: u64 = 5;
@@ -565,6 +590,7 @@ impl EclipseMountFs {
     #[cfg(not(test))]
     fn start_committer(fs: Weak<Self>) {
         kernel_hal::thread::spawn(async move {
+            let mut missed = 0;
             loop {
                 let tick = kernel_hal::timer::timer_now() + core::time::Duration::from_secs(1);
                 kernel_hal::thread::sleep_until(tick).await;
@@ -572,8 +598,8 @@ impl EclipseMountFs {
                 // What waits goes out first, without the lock: the commit
                 // then holds it for its tree nodes only.
                 fs.write_back(0);
-                // Busy: the next tick commits (see `FsLock::try_lock`).
-                let Some(mut inner) = fs.inner.try_lock() else {
+                // Busy: the next tick commits (see `FsLock::commit_lock`).
+                let Some(mut inner) = fs.inner.commit_lock(&mut missed) else {
                     continue;
                 };
                 if let Err(e) = inner.purge_orphans() {
@@ -2487,6 +2513,34 @@ mod tests {
             r.join().unwrap();
         }
         assert_eq!(missed, 0, "creates whose name the cached listing missed");
+    }
+
+    /// The committer gets the lock even while readers always hold it
+    /// shared: after `COMMIT_MISSES` busy ticks it waits for it.
+    #[test]
+    fn committer_waits_for_the_lock_after_missed_ticks() {
+        let disk = formatted(16 * 1024 * 1024);
+        let fs = EclipseMountFs::open(&MountBackend::Block(disk), false).unwrap();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let reader = {
+            let fs = fs.clone();
+            std::thread::spawn(move || {
+                let g = fs.inner.shared().unwrap();
+                held_tx.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                drop(g);
+            })
+        };
+        held_rx.recv().unwrap();
+        let mut missed = 0;
+        for _ in 1..COMMIT_MISSES {
+            assert!(fs.inner.commit_lock(&mut missed).is_none(), "busy tick");
+        }
+        // This one waits for the reader instead of missing again.
+        assert!(fs.inner.commit_lock(&mut missed).is_some());
+        assert_eq!(missed, 0);
+        reader.join().unwrap();
+        assert!(fs.inner.commit_lock(&mut missed).is_some());
     }
 }
 
