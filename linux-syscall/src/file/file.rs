@@ -2808,7 +2808,6 @@ impl Syscall<'_> {
         ofd: bool,
         mut fl: Flock,
     ) -> Result<(usize, Option<Flock>), LxError> {
-        use core::time::Duration;
         use linux_object::fs::record_lock::{self, LockRequest, F_RDLCK, F_UNLCK, F_WRLCK};
 
         // Record locks apply to files; pipes/sockets answer EBADF like Linux.
@@ -2887,21 +2886,18 @@ impl Syscall<'_> {
                     }
                     Ok((0, Some(fl)))
                 } else if wait {
-                    // Contended F_SETLKW: retry on a short timer. Lock churn is
-                    // rare (package-manager style whole-file locks), so a poll
-                    // loop beats wiring a waiter queue through the table.
+                    // Contended F_SETLKW: sleep until a lock goes, then try
+                    // again; `EDEADLK` when the holder waits on us. Dropping
+                    // the wait takes it off the table's waiter lists.
+                    let mut waiting = record_lock::LockWait::new(key, req);
                     loop {
-                        if record_lock::setlk(key, &req, false)? {
+                        if waiting.attempt()? {
                             return Ok((0, None));
                         }
                         // An interruptible wait in Linux: a kill did not end
                         // it, so a process killed in it was reaped and stayed
                         // for as long as the lock it waited on was held.
-                        linux_object::process::check_signals()?;
-                        kernel_hal::thread::sleep_until(kernel_hal::timer::deadline_after(
-                            Duration::from_millis(10),
-                        ))
-                        .await;
+                        linux_object::process::interruptible(waiting.wait_release()).await?;
                     }
                 } else if record_lock::setlk(key, &req, false)? {
                     Ok((0, None))

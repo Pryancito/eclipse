@@ -21,6 +21,9 @@
 use crate::error::{LxError, LxResult};
 use crate::kmem::Charge;
 use alloc::vec::Vec;
+use core::future::Future;
+use core::sync::atomic::{AtomicU64, Ordering};
+use core::task::{Poll, Waker};
 use hashbrown::HashMap;
 use lazy_static::lazy_static;
 use lock::Mutex;
@@ -192,9 +195,19 @@ fn owner_alive(held: &Held) -> bool {
 }
 
 /// Drop every entry whose owner no longer exists (exit-time cleanup, done
-/// lazily on each table visit).
+/// lazily on each table visit). Waiters are told when one went.
 fn prune_dead(locks: &mut Vec<Held>) {
-    locks.retain(owner_alive);
+    let mut dead = Vec::new();
+    locks.retain(|held| {
+        let alive = owner_alive(held);
+        if !alive {
+            dead.push(held.owner);
+        }
+        alive
+    });
+    for owner in dead {
+        released(Some(owner));
+    }
 }
 
 /// The last close of the open file description at `description`: every
@@ -207,10 +220,16 @@ pub fn release_description(description: usize) {
     }
     let owner = description as KoID;
     let mut table = LOCKS.lock();
+    let mut gone = false;
     table.retain(|_, locks| {
+        let before = locks.len();
         locks.retain(|l| !(l.ofd && l.owner == owner));
+        gone |= locks.len() != before;
         !locks.is_empty()
     });
+    if gone {
+        released(None);
+    }
 }
 
 /// Release every lock `owner` holds, on any file. Called when the process
@@ -222,10 +241,19 @@ pub fn release_description(description: usize) {
 /// browser reports "Firefox is already running".
 pub fn release_owner(owner: KoID) {
     let mut table = LOCKS.lock();
+    let mut gone = false;
     table.retain(|_, locks| {
+        let before = locks.len();
         locks.retain(|l| l.ofd || l.owner != owner);
+        gone |= locks.len() != before;
         !locks.is_empty()
     });
+    // A dead process waits on nobody: its waits went with its threads, but
+    // say so here as well, so the deadlock walk never follows it.
+    WAITS.lock().blocked.retain(|b| b.waiter != owner);
+    if gone {
+        released(Some(owner));
+    }
 }
 
 /// Release all locks held by `owner` on the file identified by `key`.
@@ -235,9 +263,14 @@ pub fn release_owner(owner: KoID) {
 pub fn release_file_owner(key: FileKey, owner: KoID) {
     let mut table = LOCKS.lock();
     if let Some(locks) = table.get_mut(&key) {
+        let before = locks.len();
         locks.retain(|l| l.ofd || l.owner != owner);
+        let gone = locks.len() != before;
         if locks.is_empty() {
             table.remove(&key);
+        }
+        if gone {
+            released(Some(owner));
         }
     }
 }
@@ -275,7 +308,16 @@ pub fn getlk(key: FileKey, req: &LockRequest) -> Option<ConflictInfo> {
 /// it splits) are taken up front: without them the request is `ENOLCK`
 /// and the table is as it was.
 pub fn setlk(key: FileKey, req: &LockRequest, unlock: bool) -> LxResult<bool> {
-    let mut table = LOCKS.lock();
+    setlk_in(&mut LOCKS.lock(), key, req, unlock)
+}
+
+/// [`setlk`] with [`LOCKS`] already held.
+fn setlk_in(
+    table: &mut HashMap<FileKey, Vec<Held>>,
+    key: FileKey,
+    req: &LockRequest,
+    unlock: bool,
+) -> LxResult<bool> {
     let locks = table.entry(key).or_default();
     prune_dead(locks);
     if !unlock && locks.iter().any(|held| conflicts(held, req)) {
@@ -309,6 +351,9 @@ pub fn setlk(key: FileKey, req: &LockRequest, unlock: bool) -> LxResult<bool> {
     }
     let (mut start, mut end) = (req.start, req.end);
     let mut lent = None;
+    // Whether any of the owner's bytes were let go or went from exclusive
+    // to shared: what an `F_SETLKW` waiter can be waiting for.
+    let mut shrank = false;
     for held in locks.drain(..) {
         if !same_owner(&held, req) {
             next.push(held);
@@ -320,6 +365,7 @@ pub fn setlk(key: FileKey, req: &LockRequest, unlock: bool) -> LxResult<bool> {
         } else if !ranges_overlap(held.start, held.end, req.start, req.end) {
             next.push(held);
         } else {
+            shrank = true;
             // Carve `req`'s range out: 0, 1 or 2 pieces survive.
             let Held {
                 exclusive,
@@ -369,7 +415,172 @@ pub fn setlk(key: FileKey, req: &LockRequest, unlock: bool) -> LxResult<bool> {
     } else {
         *locks = next;
     }
+    if shrank {
+        released(Some(req.owner));
+    }
     Ok(true)
+}
+
+/// Linux's `MAX_DEADLK_ITERATIONS`: how far the deadlock walk follows the
+/// chain of waiters before it gives up and lets the caller sleep.
+pub const MAX_DEADLK_ITERATIONS: usize = 10;
+
+/// One `F_SETLKW` asleep on the table.
+#[derive(Debug, Clone, Copy)]
+struct Blocked {
+    /// The [`LockWait`] it is.
+    id: u64,
+    /// The process waiting.
+    waiter: KoID,
+    /// The process whose lock is in its way.
+    blocker: KoID,
+}
+
+/// The `F_SETLKW` waits: Linux's `blocked_hash`, for the deadlock walk, and
+/// the wakers a release calls. Taken inside [`LOCKS`], never around it.
+#[derive(Default)]
+struct Waits {
+    /// Classic (per-process) waits only: Linux does not look for deadlocks
+    /// among description locks, whose owner is no process.
+    blocked: Vec<Blocked>,
+    wakers: Vec<(u64, Waker)>,
+}
+
+lazy_static! {
+    static ref WAITS: Mutex<Waits> = Mutex::new(Waits::default());
+}
+
+/// Bumped, under [`LOCKS`], whenever a lock goes or shrinks: a waiter that
+/// saw one value at its failed attempt and sees another has something new
+/// to try.
+static RELEASES: AtomicU64 = AtomicU64::new(0);
+
+/// The id of the next [`LockWait`].
+static NEXT_WAIT: AtomicU64 = AtomicU64::new(1);
+
+/// A lock of `owner`'s (or of a description's: `None`) went or shrank, with
+/// [`LOCKS`] held: every waiter tries again, and no one waits on `owner` any
+/// more until its next attempt says so (`__locks_wake_up_blocks`, which
+/// takes the woken out of `blocked_hash`).
+fn released(owner: Option<KoID>) {
+    RELEASES.fetch_add(1, Ordering::SeqCst);
+    let wakers = {
+        let mut waits = WAITS.lock();
+        if let Some(owner) = owner {
+            waits.blocked.retain(|b| b.blocker != owner);
+        }
+        core::mem::take(&mut waits.wakers)
+    };
+    for (_, waker) in wakers {
+        waker.wake();
+    }
+}
+
+/// `posix_locks_deadlock`: whether `blocker`, the owner of the lock in
+/// `waiter`'s way, is itself waiting, through a chain of at most
+/// [`MAX_DEADLK_ITERATIONS`] waits, on `waiter`.
+fn deadlocks(blocked: &[Blocked], waiter: KoID, mut blocker: KoID) -> bool {
+    for _ in 0..=MAX_DEADLK_ITERATIONS {
+        match blocked.iter().find(|b| b.waiter == blocker) {
+            Some(b) if b.blocker == waiter => return true,
+            Some(b) => blocker = b.blocker,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// An `F_SETLKW`: attempts at `req` and, between them, the sleep until a
+/// lock goes. Dropping it -- taken, interrupted, or its thread killed --
+/// takes it off the deadlock graph and the wake list.
+///
+/// It used to be a 10 ms poll of [`setlk`], which woke a waiter a hundred
+/// times a second for as long as the lock was held and had no idea who was
+/// waiting on whom: two processes each holding the lock the other wanted
+/// slept for good where Linux answers the second one `EDEADLK`.
+pub struct LockWait {
+    id: u64,
+    key: FileKey,
+    req: LockRequest,
+    /// [`RELEASES`] at the last failed attempt.
+    seen: u64,
+}
+
+impl LockWait {
+    /// A wait for `req` on `key`, not yet tried.
+    pub fn new(key: FileKey, req: LockRequest) -> Self {
+        LockWait {
+            id: NEXT_WAIT.fetch_add(1, Ordering::Relaxed),
+            key,
+            req,
+            seen: 0,
+        }
+    }
+
+    /// One attempt: `Ok(true)` when the lock is taken, `Ok(false)` when it
+    /// is not and [`Self::wait_release`] is the thing to wait on, `EDEADLK`
+    /// when the owner in the way is waiting, at the end of a chain of
+    /// waits, on this one's own process.
+    pub fn attempt(&mut self) -> LxResult<bool> {
+        let mut table = LOCKS.lock();
+        if setlk_in(&mut table, self.key, &self.req, false)? {
+            self.forget();
+            return Ok(true);
+        }
+        // Read under `LOCKS`, after the failed attempt: a release from here
+        // on bumps it and is seen by the wait.
+        self.seen = RELEASES.load(Ordering::SeqCst);
+        if self.req.ofd {
+            return Ok(false);
+        }
+        let blocker = table
+            .get(&self.key)
+            .and_then(|locks| locks.iter().find(|h| !h.ofd && conflicts(h, &self.req)))
+            .map(|h| h.owner);
+        let mut waits = WAITS.lock();
+        waits.blocked.retain(|b| b.id != self.id);
+        if let Some(blocker) = blocker {
+            if deadlocks(&waits.blocked, self.req.owner, blocker) {
+                return Err(LxError::EDEADLK);
+            }
+            waits.blocked.push(Blocked {
+                id: self.id,
+                waiter: self.req.owner,
+                blocker,
+            });
+        }
+        Ok(false)
+    }
+
+    /// Ready once a lock has gone or shrunk since the last failed attempt.
+    pub fn wait_release(&self) -> impl Future<Output = ()> + '_ {
+        core::future::poll_fn(move |cx| {
+            let mut waits = WAITS.lock();
+            // Looked at under `WAITS`, which `released` bumps before it
+            // takes: either the bump is seen here or the waker is there.
+            if RELEASES.load(Ordering::SeqCst) != self.seen {
+                waits.wakers.retain(|w| w.0 != self.id);
+                return Poll::Ready(());
+            }
+            match waits.wakers.iter_mut().find(|w| w.0 == self.id) {
+                Some(w) => w.1.clone_from(cx.waker()),
+                None => waits.wakers.push((self.id, cx.waker().clone())),
+            }
+            Poll::Pending
+        })
+    }
+
+    fn forget(&self) {
+        let mut waits = WAITS.lock();
+        waits.blocked.retain(|b| b.id != self.id);
+        waits.wakers.retain(|w| w.0 != self.id);
+    }
+}
+
+impl Drop for LockWait {
+    fn drop(&mut self) {
+        self.forget();
+    }
 }
 
 #[cfg(test)]
@@ -459,6 +670,70 @@ mod tests {
         assert_eq!(ranges(key), alloc::vec![(true, 20, 30)]);
         release_on_close(&*file, 7_002);
         assert!(ranges(key).is_empty());
+    }
+
+    /// The walk follows "X waits on Y" from the holder in the way and finds
+    /// the asker at the end of a chain, but gives up after
+    /// [`MAX_DEADLK_ITERATIONS`] links, as Linux does.
+    #[test]
+    fn the_deadlock_walk_follows_the_chain_and_is_bounded() {
+        let chain = |n: KoID| -> Vec<Blocked> {
+            // 2 waits on 3, 3 on 4, ..., n on 1.
+            (2..=n)
+                .map(|w| Blocked {
+                    id: w as u64,
+                    waiter: w,
+                    blocker: if w == n { 1 } else { w + 1 },
+                })
+                .collect()
+        };
+        assert!(deadlocks(&chain(2), 1, 2), "a cycle of two");
+        assert!(deadlocks(&chain(5), 1, 2), "a cycle of five");
+        assert!(!deadlocks(&chain(5), 9, 2), "a chain that never reaches 9");
+        assert!(!deadlocks(&[], 1, 2), "nobody waits");
+        let long = chain(MAX_DEADLK_ITERATIONS as KoID + 5);
+        assert!(!deadlocks(&long, 1, 2), "past the bound the walk gives up");
+    }
+
+    /// A blocked description lock sleeps until the lock in its way goes and
+    /// is woken by that release, with no timer.
+    #[test]
+    fn a_wait_is_woken_by_the_release_that_frees_it() {
+        use alloc::sync::Arc;
+        use alloc::task::Wake;
+        use core::sync::atomic::AtomicUsize;
+        use core::task::Context;
+        struct Count(AtomicUsize);
+        impl Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let key = (0xd0fe, 1);
+        let ofd = |at: usize| LockRequest {
+            exclusive: true,
+            start: 0,
+            end: 10,
+            owner: at as KoID,
+            ofd: true,
+        };
+        assert!(setlk(key, &ofd(0x3000), false).unwrap());
+        let mut wait = LockWait::new(key, ofd(0x4000));
+        assert!(!wait.attempt().unwrap());
+        let count = Arc::new(Count(AtomicUsize::new(0)));
+        let waker = Waker::from(count.clone());
+        let mut cx = Context::from_waker(&waker);
+        {
+            let fut = wait.wait_release();
+            futures::pin_mut!(fut);
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            setlk(key, &ofd(0x3000), true).unwrap();
+            assert!(count.0.load(Ordering::SeqCst) >= 1, "the unlock woke it");
+            assert!(fut.as_mut().poll(&mut cx).is_ready());
+        }
+        assert!(wait.attempt().unwrap());
+        drop(wait);
+        release_description(0x4000);
     }
 
     #[test]
