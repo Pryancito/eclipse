@@ -2467,13 +2467,24 @@ fn undeliverable_fault_exit_code(signal: Signal) -> i64 {
 /// What a page fault the process could not have caused on purpose is told
 /// about itself (`force_sig_fault`): `SEGV_MAPERR` when nothing is mapped at
 /// the address, `SEGV_ACCERR` when something is but not for this access, and
-/// `si_addr` in both cases.
+/// `si_addr` in both cases. A page the mapping covers but its object no
+/// longer has (`OUT_OF_RANGE`: the file was truncated, the VMO shrunk under
+/// the mapping) is `SIGBUS`/`BUS_ADRERR`, as Linux's `VM_FAULT_SIGBUS`.
 fn page_fault_info(vaddr: usize, err: ZxError) -> SigInfo {
-    let code = match err {
-        ZxError::NOT_FOUND => SignalCode::SEGV_MAPERR,
-        _ => SignalCode::SEGV_ACCERR,
+    let (signal, code) = match err {
+        ZxError::NOT_FOUND => (Signal::SIGSEGV, SignalCode::SEGV_MAPERR),
+        ZxError::OUT_OF_RANGE => (Signal::SIGBUS, SignalCode::BUS_ADRERR),
+        _ => (Signal::SIGSEGV, SignalCode::SEGV_ACCERR),
     };
-    SigInfo::fault(Signal::SIGSEGV, code, vaddr)
+    SigInfo::fault(signal, code, vaddr)
+}
+
+/// The signal [`page_fault_info`] reports.
+fn page_fault_signal(err: ZxError) -> Signal {
+    match err {
+        ZxError::OUT_OF_RANGE => Signal::SIGBUS,
+        _ => Signal::SIGSEGV,
+    }
 }
 
 /// Whether the fault `signal` kills instead of reaching a handler:
@@ -3053,7 +3064,8 @@ async fn handle_user_trap(
                 thread.note_minor_fault();
             }
             if let Err(err) = fault_result {
-                if !fault_kills(thread, Signal::SIGSEGV) {
+                let signal = page_fault_signal(err);
+                if !fault_kills(thread, signal) {
                     // The process asked for this fault: a handler is waiting
                     // for it and will run. That is a JIT, a GC write barrier,
                     // a guard page -- a path taken thousands of times a
@@ -3063,14 +3075,14 @@ async fn handle_user_trap(
                     // nothing either (`show_signal_msg` only speaks when
                     // `unhandled_signal()`).
                     debug!(
-                        "page fault @ {:#x}({:?}) -> SIGSEGV to its handler, pid={} pc={:#x}",
-                        vaddr, flags, pid, pc,
+                        "page fault @ {:#x}({:?}) -> {:?} to its handler, pid={} pc={:#x}",
+                        vaddr, flags, signal, pid, pc,
                     );
-                    force_fault_signal(thread, Signal::SIGSEGV, page_fault_info(vaddr, err));
+                    force_fault_signal(thread, signal, page_fault_info(vaddr, err));
                     return Ok(None);
                 }
                 error!(
-                    "unhandled page fault @ {:#x}({:?}) [{}] {}: {:?}, pid={} proc={} pc={:#x} [{}] -> SIGSEGV",
+                    "unhandled page fault @ {:#x}({:?}) [{}] {}: {:?}, pid={} proc={} pc={:#x} [{}] -> {:?}",
                     vaddr,
                     flags,
                     describe_addr(&vmar, vaddr),
@@ -3080,6 +3092,7 @@ async fn handle_user_trap(
                     thread.proc().name(),
                     pc,
                     describe_addr(&vmar, pc),
+                    signal,
                 );
                 dump_user_fault_context(
                     thread,
@@ -3087,7 +3100,7 @@ async fn handle_user_trap(
                     pc,
                     !flags.contains(kernel_hal::MMUFlags::EXECUTE),
                 );
-                force_fault_signal(thread, Signal::SIGSEGV, page_fault_info(vaddr, err));
+                force_fault_signal(thread, signal, page_fault_info(vaddr, err));
             }
             Ok(())
         }
@@ -3435,85 +3448,7 @@ mod fault_report_tests;
 mod init_presence_tests;
 
 #[cfg(test)]
-mod fault_signal_tests {
-    //! What a process is told, or its parent, when the CPU faults it.
-
-    use super::*;
-    use core::convert::TryInto;
-    use linux_object::process::wait_status_exited;
-
-    #[test]
-    fn a_fault_nobody_handles_is_a_death_by_that_signal_not_an_exit_with_139() {
-        let status = wait_status_exited(undeliverable_fault_exit_code(Signal::SIGSEGV));
-        // WIFSIGNALED: the low seven bits are the signal, and not 0.
-        assert_eq!(status & 0x7f, Signal::SIGSEGV as i32);
-        assert_eq!(status & 0xff00, 0, "no exit code on a kill");
-    }
-
-    #[test]
-    fn a_page_fault_says_whether_the_address_was_mapped_and_where_it_was() {
-        let info = page_fault_info(0x1234_5000, ZxError::NOT_FOUND);
-        assert_eq!(info.code, SignalCode::SEGV_MAPERR);
-        let addr = usize::from_ne_bytes(info.as_bytes()[16..24].try_into().unwrap());
-        assert_eq!(addr, 0x1234_5000);
-        assert_eq!(
-            page_fault_info(0x1234_5000, ZxError::ACCESS_DENIED).code,
-            SignalCode::SEGV_ACCERR
-        );
-    }
-
-    /// Where a SIGSEGV handler is installed: any address but the two
-    /// dispositions.
-    const HANDLER: usize = 0x40_1000;
-
-    #[test]
-    fn a_fault_after_leaving_a_handler_with_siglongjmp_reaches_its_handler() {
-        // The SIGALRM handler jumped out instead of returning, so nothing ever
-        // cleared the in-handler mark, and SIGALRM is unblocked again because
-        // `siglongjmp` put the mask back. The probe that faults next is owed
-        // its SIGSEGV handler, not a death.
-        let mut t = LinuxThread::initial();
-        t.handling_signal = Some(Signal::SIGALRM as u32);
-        assert!(!fault_signal_kills(&t, Signal::SIGSEGV, HANDLER));
-    }
-
-    #[test]
-    fn a_fault_the_process_cannot_take_kills_it() {
-        let t = LinuxThread::initial();
-        assert!(fault_signal_kills(&t, Signal::SIGSEGV, SIG_DFL));
-        assert!(fault_signal_kills(&t, Signal::SIGSEGV, SIG_IGN));
-
-        let mut blocked = LinuxThread::initial();
-        let mut segv = Sigset::empty();
-        segv.insert(Signal::SIGSEGV);
-        blocked.block_signals(&segv);
-        assert!(
-            fault_signal_kills(&blocked, Signal::SIGSEGV, HANDLER),
-            "a fault inside the SIGSEGV handler itself, which blocks its own signal"
-        );
-        assert!(
-            !fault_signal_kills(&blocked, Signal::SIGBUS, HANDLER),
-            "another signal's mask decides nothing for this one"
-        );
-
-        let mut pending = LinuxThread::initial();
-        pending.queue_signal(Signal::SIGSEGV, None);
-        assert!(fault_signal_kills(&pending, Signal::SIGSEGV, HANDLER));
-    }
-
-    #[test]
-    fn the_sigreturn_stack_pointer_is_past_the_return_address_on_x86_64() {
-        // The handler starts with the restorer's address at its stack
-        // pointer, and its `ret` pops it on the way into `sigreturn`.
-        let handler_sp = 0x7fff_f000 - 8;
-        let expected = if cfg!(target_arch = "x86_64") {
-            0x7fff_f000
-        } else {
-            handler_sp
-        };
-        assert_eq!(sigreturn_sp(handler_sp), expected);
-    }
-}
+mod fault_signal_tests;
 
 #[cfg(test)]
 mod loader_tests;
