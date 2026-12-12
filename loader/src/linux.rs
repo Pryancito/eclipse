@@ -1596,9 +1596,16 @@ async fn run_user(thread: CurrentThread) {
     // `SA_RESTART` can still make it again (`Interrupted`): only the delivery
     // that follows it can, and it is dropped on the way into user mode.
     let mut interrupted: Option<Interrupted> = None;
+    // The context a system call's return already took back for the way out
+    // (`Thread::with_context_then_take`): what `wait_for_run` would have
+    // answered at once.
+    let mut resume: Option<Box<UserContext>> = None;
     loop {
         // wait
-        let mut ctx = thread.wait_for_run().await;
+        let mut ctx = match resume.take() {
+            Some(ctx) => ctx,
+            None => thread.wait_for_run().await,
+        };
         if thread_should_stop(&thread) {
             break;
         }
@@ -1721,11 +1728,15 @@ async fn run_user(thread: CurrentThread) {
         );
         trace!("ctx = {:#x?}", ctx);
         // handle trap/interrupt/syscall
-        match MarkBlocked::new(&thread, handle_user_trap(&thread, ctx)).await {
+        match MarkBlocked::new(&thread, handle_user_trap(&thread, ctx, &mut resume)).await {
             Ok(cut_short) => interrupted = cut_short,
             Err(err) => thread.exit_linux(err as i32),
         }
         if thread_should_stop(&thread) {
+            // Where the long way would have left it.
+            if let Some(ctx) = resume.take() {
+                thread.put_context(ctx);
+            }
             break;
         }
     }
@@ -2694,9 +2705,24 @@ async fn honour_wake_preempt_on_syscall_exit(thread: &CurrentThread) {
     }
 }
 
+/// Whether the return from a system call can hand the context straight back
+/// to `run_user`: no reschedule is asked for, so
+/// `honour_wake_preempt_on_syscall_exit` would return at once, and the thread
+/// is not stopping, so `run_user` would not leave its loop before
+/// `wait_for_run`. Both are re-asked where they always were.
+#[inline]
+fn syscall_exit_is_quiet(thread: &CurrentThread) -> bool {
+    #[cfg(not(feature = "libos"))]
+    if kernel_hal::thread::need_resched_pending() {
+        return false;
+    }
+    !thread_should_stop(thread)
+}
+
 async fn handle_user_trap(
     thread: &CurrentThread,
     mut ctx: Box<UserContext>,
+    resume: &mut Option<Box<UserContext>>,
 ) -> ZxResult<Option<Interrupted>> {
     let reason = ctx.trap_reason();
     if let TrapReason::Syscall = reason {
@@ -2887,9 +2913,19 @@ async fn handle_user_trap(
             syscall.syscall(num as u32, args).await as usize
         };
         trace!("Syscall ret: {} -> {:x}", num as u32, ret);
-        thread.with_context(|ctx| ctx.set_field(UserContextField::ReturnValue, ret))?;
-        #[cfg(not(feature = "libos"))]
-        honour_wake_preempt_on_syscall_exit(thread).await;
+        // The way back out in one acquisition of the thread's lock, when
+        // nothing stands between writing the return value and taking the
+        // context back for user mode: see `syscall_exit_is_quiet`. `run_user`
+        // then skips `wait_for_run`, which would have taken the lock again
+        // only to answer the same. Otherwise the long way, as before.
+        if syscall_exit_is_quiet(thread) {
+            *resume = thread
+                .with_context_then_take(|ctx| ctx.set_field(UserContextField::ReturnValue, ret))?;
+        } else {
+            thread.with_context(|ctx| ctx.set_field(UserContextField::ReturnValue, ret))?;
+            #[cfg(not(feature = "libos"))]
+            honour_wake_preempt_on_syscall_exit(thread).await;
+        }
         return Ok(Interrupted::after(num, &args, ret));
     }
 
