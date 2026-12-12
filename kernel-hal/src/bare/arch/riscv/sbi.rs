@@ -74,6 +74,21 @@ pub fn send_ipi(sipi_value: usize) -> usize {
     sbi_call(SBI_SEND_IPI, 0, sipi_value, 0, 0)
 }
 
+/// The RFENCE extension (SBI v0.2).
+const RFENCE_EID: usize = 0x5246_4E43;
+const RFENCE_FENCE_I_FID: usize = 0;
+
+/// FENCE.I on every hart, this one included: what a program that wrote
+/// code asks for with `riscv_flush_icache`. RFENCE with a `hart_mask_base`
+/// of -1 names every hart; an SBI without RFENCE gets the legacy call, whose
+/// null mask means the same.
+pub fn remote_fence_i_all() {
+    unsafe { core::arch::asm!("fence.i") };
+    if sbi_call(RFENCE_EID, RFENCE_FENCE_I_FID, 0, usize::MAX, 0) != SBI_SUCCESS {
+        sbi_call(SBI_REMOTE_FENCE_I, 0, 0, 0, 0);
+    }
+}
+
 pub fn shutdown() -> ! {
     sbi_call(SBI_SHUTDOWN, 0, 0, 0, 0);
     unreachable!();
