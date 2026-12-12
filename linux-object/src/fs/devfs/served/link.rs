@@ -285,9 +285,14 @@ impl Link {
                 continue;
             }
             let slot = (reply.reqid as usize) & (SLOTS - 1);
+            // State before id, the reverse of how a request writes them
+            // (id, then PENDING, both Release): a slot seen PENDING by this
+            // Acquire has its own id already. The other order could pair the
+            // id of a request that is over with the PENDING of the next one,
+            // and give a late duplicate answer to the newer request.
             let mine = slot < self.slots
-                && self.expect[slot].load(Ordering::Acquire) == reply.reqid
-                && self.state[slot].load(Ordering::Acquire) == PENDING;
+                && self.state[slot].load(Ordering::Acquire) == PENDING
+                && self.expect[slot].load(Ordering::Acquire) == reply.reqid;
             if !mine {
                 warn!("served dev: an answer to no request ({})", reply.reqid);
                 continue;
