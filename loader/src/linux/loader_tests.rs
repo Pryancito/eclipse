@@ -17,6 +17,7 @@ fn alt_stack() -> SignalStack {
         sp: ALT_BASE,
         flags: SignalStackFlags::empty(),
         size: ALT_SIZE,
+        pad: Default::default(),
     }
 }
 
@@ -107,6 +108,7 @@ fn an_alternate_stack_that_ends_past_the_address_space_has_nowhere_to_go() {
         sp: usize::MAX - 0x10,
         flags: SignalStackFlags::empty(),
         size: 0x1000,
+        pad: Default::default(),
     };
     assert_eq!(sigframe_top(STACK_TOP, &overflowing, true), None);
 }
