@@ -40,6 +40,12 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         run: make zircon-init
 
+      - name: Check out the NVIDIA sources for the docs
+        # `cargo doc --workspace` builds udrv-nvidia, whose nvidia-rm-sys
+        # build script needs the open-gpu-kernel-modules submodule.
+        if: github.event_name == 'workflow_dispatch'
+        run: git submodule update --init --depth 1 nvidia-rm-sys/vendor/open-gpu-kernel-modules
+
       - name: Build docs
         if: github.event_name == 'workflow_dispatch'
         run: cargo doc --no-deps --all-features --workspace
