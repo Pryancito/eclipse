@@ -5,7 +5,8 @@
 //! without allocating, waiting or writing to disk. That rules out the biggest
 //! one: evicting a page-cache entry writes its dirty pages back through the
 //! filesystem. Those caches register in the DEFERRED registry, and this task
-//! is the only thing that walks it.
+//! is the only thing that walks it -- after the direct caches, which it asks
+//! as well, so that every cache has been asked before anyone is killed.
 //!
 //! What it does on each pass, in Linux's order: serve whatever the failure
 //! paths asked for, and reclaim ahead of them when free memory is under the
@@ -147,12 +148,18 @@ fn target(used: usize, total: usize) -> usize {
 }
 
 /// One pass. Separate from the loop so that what it decides can be tested
-/// without a timer: answers what the deferred caches gave back.
+/// without a timer: answers what the caches gave back.
+///
+/// Every cache, not only the deferred ones: EclipseFS's kept blocks register
+/// for direct reclaim only, and a pass that walked the deferred registry
+/// alone never asked them -- up to half the machine held in clean blocks
+/// while this worker killed for "reclaim gave nothing".
 fn pass(used: usize, total: usize) -> usize {
+    // Where the caches that grow on their own stop growing.
+    shrinker::set_low_line(low_line(total));
     // The watermark shortfall and whatever a failed allocation asked for are
-    // the same kind of demand, and `request` keeps the larger of the two.
-    shrinker::request(target(used, total));
-    shrinker::run_deferred()
+    // the same kind of demand: the pass serves the larger of the two.
+    shrinker::reclaim_all(target(used, total))
 }
 
 /// Whether the machine is out of memory: under the OOM watermark, and the
@@ -177,8 +184,8 @@ pub fn start() {
         // caches all register as direct shrinkers has no work here, and a
         // task that wakes 5 times a second to find that out is 5 wakeups a
         // second of nothing.
-        if shrinker::registered_deferred() == 0 {
-            kernel_hal::klog_info!("reclaimd: no deferred caches registered, not starting");
+        if shrinker::registered_deferred() == 0 && shrinker::registered() == 0 {
+            kernel_hal::klog_info!("reclaimd: no caches registered, not starting");
             return;
         }
         let mut period = PERIOD_MS;
@@ -235,12 +242,25 @@ pub fn start() {
                     released / 1024
                 );
             }
+            // The caches first, then the OOM killer, in Linux's order: a
+            // process killed while gigabytes of clean cache were held is a
+            // process the machine did not need to lose. What a failed heap
+            // allocation could not get from the direct caches is already in
+            // the standing demand the pass serves (`shrinker::shrink` leaves
+            // it there), and the heap is measured after the pass.
+            let (used, total) = crate::memory::stats();
+            let freed = pass(used, total);
+            let heap_used = crate::memory::heap_occupied();
+            let heap_reach = crate::memory::heap_limit_emergency();
+            let short = heap_short(heap_used, heap_reach);
             // A kernel heap OOM the emergency reserve absorbed (see
             // `crate::oom`): the allocator could not kill from where it was,
-            // so the kill is served here, first, before anything else gets a
-            // chance to allocate. Then, once the heap has room again, the
-            // reserve goes back where the next OOM can find it.
-            if crate::oom::take_kill_request() {
+            // so the kill is served here, before anything else gets a chance
+            // to allocate -- unless the pass above gave memory back and left
+            // the heap with room, which is what the failed allocation lacked.
+            // Then, once the heap has room again, the reserve goes back where
+            // the next OOM can find it.
+            if crate::oom::take_kill_request() && (freed == 0 || short) {
                 match linux_object::process::kill_worst("kernel heap exhausted") {
                     Some(_) => {}
                     None => log::warn!(
@@ -249,12 +269,9 @@ pub fn start() {
                     ),
                 }
             }
-            // The heap near the most it can reach, after the trims above gave
-            // back what they could: kill now, while the kill itself still has
-            // heap to run on (see `heap_short`).
-            let heap_used = crate::memory::heap_occupied();
-            let heap_reach = crate::memory::heap_limit_emergency();
-            let short = heap_short(heap_used, heap_reach);
+            // The heap near the most it can reach, after the trims and the
+            // pass above gave back what they could: kill now, while the kill
+            // itself still has heap to run on (see `heap_short`).
             if short {
                 log::warn!(
                     "[oom] kernel heap short: {} MiB used of {} MiB it can reach \
@@ -280,8 +297,6 @@ pub fn start() {
                     spent,
                 );
             }
-            let (used, total) = crate::memory::stats();
-            let freed = pass(used, total);
             if out_of_memory(used, total, freed) {
                 // Nothing left to reclaim and nothing left to allocate from.
                 // This is where Linux's OOM killer runs, and it is the only
@@ -300,7 +315,7 @@ pub fn start() {
                     freed / 1024,
                     used / (1024 * 1024),
                     total / (1024 * 1024),
-                    shrinker::deferred_reclaimable() / 1024,
+                    (shrinker::reclaimable() + shrinker::deferred_reclaimable()) / 1024,
                 );
             }
         }

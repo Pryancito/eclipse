@@ -764,6 +764,14 @@ fn umount_from(root: &Arc<MNode>, table: &Table, target: &str, flags: usize) -> 
         // it cannot, nothing goes, not the mount and not its line, unless
         // `MNT_FORCE` asked for it to go anyway.
         if let Some(holder) = mount_holder_from(root, &target)? {
+            // The stores made through `MAP_SHARED` mappings of its files
+            // are in the page cache only: they go to the files before the
+            // filesystem syncs, and its caches go with it.
+            let fss: Vec<_> = (holder.mounted_root().map(|r| r.fs()))
+                .into_iter()
+                .chain(holder.mounted_inner_fs())
+                .collect();
+            super::file::writeback::before_umount(&fss, flags & MNT_FORCE != 0)?;
             if flags & MNT_FORCE != 0 {
                 holder.force_umount()
             } else {

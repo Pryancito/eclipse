@@ -401,6 +401,16 @@ impl BlockSpace {
         None
     }
 
+    /// [`meta_headroom`](Self::meta_headroom) as it stands, without
+    /// making a metadata chunk: `false` may still be `true` there.
+    pub fn meta_headroom_now(&self) -> bool {
+        let free = match self.vol {
+            None => self.alloc.free_blocks(),
+            Some(_) => self.meta_free(),
+        };
+        free >= self.reserve / 2
+    }
+
     /// Whether tree changes may still take blocks without eating into the
     /// half of the reserve kept for the commit (and for deletes, which
     /// copy nodes too). On a volume a metadata chunk is made if that is
@@ -612,6 +622,18 @@ impl Space for BlockSpace {
     }
 
     fn decref_data(&mut self, start: u64, len: u64) -> Result<()> {
+        // Past the end first, as in `incref`: a damaged extent must not
+        // make this walk (or the reference map split) blocks that are not
+        // there.
+        if start
+            .checked_add(len)
+            .is_none_or(|end| end > self.alloc.end())
+        {
+            if self.lenient {
+                return Ok(());
+            }
+            return Err(Error::Corrupt("reference past the end"));
+        }
         if (start..start + len).any(|b| self.refs.get(b) > 1) {
             self.refs_dirty = true;
         }

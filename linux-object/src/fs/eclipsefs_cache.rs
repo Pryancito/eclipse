@@ -58,9 +58,11 @@ pub(crate) const CLEAN_LIMIT: usize = 128 * 1024 * 1024;
 /// as memory is not needed elsewhere; with 128 MiB, a file larger than that
 /// was read from the disk again on every pass (1.2 GB/s from a RAM disk,
 /// where ext4 rereads at 6). The blocks are frames of the page allocator,
-/// not the kernel heap (a fixed arena): taken only while RAM is above what
-/// the kernel keeps back for itself, and given back by [`SHRINKER`] when an
-/// allocation finds memory short and by the reclaim worker before then.
+/// not the kernel heap (a fixed arena): new ones are taken only while free
+/// RAM is above the reclaim worker's low watermark (below it the cache
+/// recycles its oldest block instead, see [`State::room`]), and they are
+/// given back by [`SHRINKER`], which both an allocation that finds memory
+/// short and the reclaim worker's passes ask.
 fn clean_limit() -> usize {
     let (_, total) = kernel_hal::mem::memory_usage();
     max(CLEAN_LIMIT, total / 2)
@@ -94,10 +96,17 @@ impl core::ops::DerefMut for Block {
     }
 }
 
-/// A frame for a block, or `None` when memory is down to what the kernel
-/// keeps for itself: the caller then reads or writes through without it.
-/// Every caller fills the whole block before reading any of it.
+/// A frame for a block, or `None` when free memory is under the reclaim
+/// worker's low watermark: the caller then reads or writes through without
+/// it. Every caller fills the whole block before reading any of it.
+///
+/// Not only at the kernel's own reserve, where `new_user` stops: a cache
+/// that kept growing down to it took every frame the worker freed for the
+/// processes, and left them to the OOM killer while it held gigabytes.
 fn try_block() -> Option<Block> {
+    if kernel_hal::shrinker::memory_low() {
+        return None;
+    }
     kernel_hal::mem::PhysFrame::new_user().map(Block)
 }
 
@@ -198,12 +207,24 @@ impl State {
     }
 
     /// A buffer for a block to keep: the oldest kept one when the cache is
-    /// full, a new one otherwise, `None` when the heap has none.
+    /// full, a new one otherwise, `None` when memory has none.
     fn room(&mut self) -> Option<Block> {
+        self.room_with(kernel_hal::shrinker::memory_low())
+    }
+
+    /// [`room`](Self::room), told whether free memory is `low`: then the
+    /// cache does not grow, it recycles its oldest block in probation, so a
+    /// long read under pressure still keeps its newest blocks at no cost in
+    /// frames, and never pushes out a block that was read twice.
+    fn room_with(&mut self, low: bool) -> Option<Block> {
         if self.kept.len() >= self.limit {
             if let Some(old) = self.evict() {
                 return Some(old);
             }
+        }
+        if low {
+            let (_, &b) = self.probation.first_key_value()?;
+            return self.drop_kept(b);
         }
         try_block()
     }
@@ -247,7 +268,8 @@ static CACHES: Mutex<Vec<Weak<YieldingMutex<State>>>> = Mutex::new(Vec::new());
 
 /// Gives kept blocks back to the kernel when memory is short. A direct
 /// shrinker: it takes no lock it would have to wait for (a busy cache is
-/// passed over) and frees by dropping buffers, writing nothing.
+/// passed over) and frees by dropping buffers, writing nothing. The reclaim
+/// worker asks it as well (`shrinker::reclaim_all`), ahead of any kill.
 pub(crate) static SHRINKER: kernel_hal::shrinker::Shrinker = kernel_hal::shrinker::Shrinker {
     name: "eclipsefs",
     count: || KEPT_BYTES.load(Ordering::Relaxed),

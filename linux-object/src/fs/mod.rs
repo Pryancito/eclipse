@@ -258,8 +258,8 @@ pub(crate) use file::exec_cache_vmo;
 #[cfg(test)]
 pub(crate) use file::store_through_mapping;
 pub use file::{
-    cache_truncate, fs_grow_error, sync_shared_file_vmo, File, OpenFlags, PollEvents, SeekFrom,
-    WriteTurn,
+    cache_truncate, fs_grow_error, resize_cached, sync_page_cache, sync_shared_file_vmo, File,
+    OpenFlags, PollEvents, SeekFrom, WriteTurn,
 };
 pub use handle_fd::HandleFd;
 pub use inotify::{inotify_mask_contradiction, inotify_watch_lookup, Inotify, WatchLookup};
@@ -2552,6 +2552,10 @@ async fn mount_fstab(root: &Arc<MNode>) {
                         let mount_source = source;
                         let opts = mount_state::build_options_string(flags, options);
                         register_mount(mount_source, target, fstype_parsed, &opts, Some(state));
+                        // This pass runs after init has started (the deferred
+                        // mounts, a root found late): paths looked up under
+                        // the target before were the directory under it.
+                        dcache::invalidate();
                         info!(
                             "mount_fstab: successfully mounted {:?} to {:?}",
                             mount_source, target

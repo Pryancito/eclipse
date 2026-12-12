@@ -39,6 +39,10 @@ struct InotifyInner {
     /// watched path returns the SAME wd (Linux semantics) and `inotify_rm_watch`
     /// can validate the descriptor.
     watches: BTreeMap<i32, (String, u32)>,
+    /// pathname -> wd of the same watches: the one `inotify_add_watch` asks
+    /// for, which went through every watch (a file manager or an IDE keeps
+    /// one per directory, thousands).
+    by_path: BTreeMap<String, i32>,
     /// The process every watch is charged to, [`watch_cost`] each and one
     /// of its [`MAX_USER_WATCHES`]: the one that made this instance, which
     /// is the one that calls `inotify_add_watch` unless the descriptor was
@@ -158,6 +162,7 @@ impl Inotify {
             inner: Arc::new(Mutex::new(InotifyInner {
                 next_wd: 1,
                 watches: BTreeMap::new(),
+                by_path: BTreeMap::new(),
                 account: crate::kmem::current(),
             })),
             eventbus: EventBus::new(),
@@ -182,7 +187,11 @@ impl Inotify {
     pub fn add_watch(&self, path: &str, mask: u32) -> LxResult<usize> {
         let stored = mask & (IN_ALL_EVENTS | IN_ONESHOT | IN_EXCL_UNLINK);
         let mut inner = self.inner.lock();
-        if let Some((&wd, &(_, old))) = inner.watches.iter().find(|(_, (p, _))| p == path) {
+        let existing = inner
+            .by_path
+            .get(path)
+            .and_then(|wd| Some((*wd, inner.watches.get(wd)?.1)));
+        if let Some((wd, old)) = existing {
             if mask & IN_MASK_CREATE != 0 {
                 return Err(LxError::EEXIST);
             }
@@ -191,7 +200,9 @@ impl Inotify {
             } else {
                 stored
             };
-            inner.watches.insert(wd, (path.into(), new));
+            if let Some(watch) = inner.watches.get_mut(&wd) {
+                watch.1 = new;
+            }
             return Ok(wd as usize);
         }
         if let Some(acct) = &inner.account {
@@ -204,6 +215,7 @@ impl Inotify {
         let wd = inner.next_wd;
         inner.next_wd += 1;
         inner.watches.insert(wd, (path.into(), stored));
+        inner.by_path.insert(path.into(), wd);
         Ok(wd as usize)
     }
 
@@ -212,6 +224,7 @@ impl Inotify {
     pub fn rm_watch(&self, wd: i32) -> LxResult<usize> {
         let mut inner = self.inner.lock();
         if let Some((path, _)) = inner.watches.remove(&wd) {
+            inner.by_path.remove(&path);
             if let Some(acct) = &inner.account {
                 acct.uncharge(watch_cost(&path));
                 acct.inotify_watches_put(1);

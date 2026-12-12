@@ -899,8 +899,7 @@ impl Syscall<'_> {
             }
             if truncates_on_open(flags, metadata.type_, created) {
                 proc.check_access(&metadata, 0o2, true)?;
-                inode.resize(0)?;
-                linux_object::fs::cache_truncate(&inode, 0);
+                linux_object::fs::resize_cached(&inode, 0)?;
             }
             // A FIFO opens an end of the pipe its node stands for, and so does
             // an end of one reopened through `/proc/<pid>/fd/N`, which is its
