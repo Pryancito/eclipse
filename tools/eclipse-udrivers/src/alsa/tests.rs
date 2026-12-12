@@ -482,6 +482,24 @@ fn the_control_lists_its_two_elements_and_sets_the_cards_volume() {
         ctl.control(&mut s, cmd::<SndPcmInfo>(b'U', 0x31), &mut b),
         Err(ENOENT)
     );
+    // No device 1, nor a stream that is neither way.
+    for (device, stream, e) in [(1, 0, ENXIO), (0, 2, EINVAL)] {
+        pi.device = device;
+        pi.stream = stream;
+        put(&mut b, &pi).unwrap();
+        assert_eq!(
+            ctl.control(&mut s, cmd::<SndPcmInfo>(b'U', 0x31), &mut b),
+            Err(e)
+        );
+    }
+    // Playback, named as the card is.
+    ctl.name = NAME_NVIDIA_HDMI;
+    let pi: SndPcmInfo = zeroed();
+    put(&mut b, &pi).unwrap();
+    ctl.control(&mut s, cmd::<SndPcmInfo>(b'U', 0x31), &mut b)
+        .unwrap();
+    let got: SndPcmInfo = get(&b).unwrap();
+    assert!(got.name.starts_with(NAME_NVIDIA_HDMI.as_bytes()));
 }
 
 /// The setup the kernel keeps of an open, as it keeps it

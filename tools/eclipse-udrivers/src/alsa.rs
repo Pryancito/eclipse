@@ -1855,18 +1855,37 @@ impl Ctl {
                 let v: i32 = get(data)?;
                 ok(put(data, &if v < 0 { 0i32 } else { -1 })?)
             }
-            // PCM_INFO: playback device 0 alone; anything else is ENOENT,
-            // which is how a client learns there is no capture.
+            // PCM_INFO: playback device 0 alone, refused in the order of
+            // Linux's `snd_pcm_control_ioctl`: a stream that is neither
+            // way EINVAL, another device ENXIO, capture ENOENT (how a
+            // client learns there is none), another subdevice ENXIO. Named
+            // as the PCM names itself ([`card_name`]).
             0x31 => {
                 let asked: SndPcmInfo = get(data)?;
-                if asked.device != 0 || asked.stream != 0 {
+                if !(0..=1).contains(&asked.stream) {
+                    return Err(EINVAL);
+                }
+                if asked.device != 0 {
+                    return Err(ENXIO);
+                }
+                if asked.stream != 0 {
                     return Err(ENOENT);
+                }
+                if asked.subdevice != 0 {
+                    return Err(ENXIO);
                 }
                 let mut info: SndPcmInfo = zeroed();
                 info.card = self.card;
                 info.subdevice = asked.subdevice;
                 fill_cstr(&mut info.id, "Eclipse HDA");
-                fill_cstr(&mut info.name, NAME);
+                fill_cstr(
+                    &mut info.name,
+                    if self.name.is_empty() {
+                        NAME
+                    } else {
+                        self.name
+                    },
+                );
                 fill_cstr(&mut info.subname, "subdevice #0");
                 info.subdevices_count = 1;
                 info.subdevices_avail = 1;
