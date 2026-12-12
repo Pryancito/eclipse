@@ -799,6 +799,30 @@ impl EclipseFS {
         }
     }
 
+    /// Every run `(offset, data)` of `runs` written whole, in order: the
+    /// same as calling [`write_at_time`](Self::write_at_time) (or
+    /// [`write`](Self::write) without `at`) until each is done, but the
+    /// inode is read and stored once, not once a run.
+    pub fn write_many(
+        &mut self,
+        ino: u64,
+        runs: &[(u64, &[u8])],
+        at: Option<(u64, u32)>,
+    ) -> Result<()> {
+        match &mut self.driver {
+            Driver::V3(fs) => {
+                for &(offset, data) in runs {
+                    let mut done = 0;
+                    while done < data.len() {
+                        done += fs.write(ino, offset + done as u64, &data[done..])?;
+                    }
+                }
+                Ok(())
+            }
+            Driver::V4(fs) => fs.write_many(ino, runs, at),
+        }
+    }
+
     pub fn truncate(&mut self, ino: u64, new_size: u64) -> Result<()> {
         dispatch!(self, fs => fs.truncate(ino, new_size))
     }

@@ -1279,6 +1279,138 @@ impl Store {
             .ok_or(Error::Corrupt("delete returned nothing"))
     }
 
+    /// Apply `ops` (keys strictly increasing) in one walk down, copying the
+    /// path once, when that is all they take: every key in the same leaf,
+    /// each op valid there (no `Insert` over an item, no `Update` or
+    /// `Delete` of a missing one), and the leaf neither over- nor underfull
+    /// afterwards, so nothing splits or merges. `Ok(false)` with nothing
+    /// changed otherwise, and the caller applies them one by one.
+    ///
+    /// The tree it leaves is the one the ops one by one leave, but for the
+    /// copies: those made it three walks and three path copies, where most
+    /// of them land in the same leaf (a 4 KiB rewrite in a file's extent:
+    /// the cut extent, the rest of it, and the new one).
+    pub fn modify_many(
+        &mut self,
+        sp: &mut dyn Space,
+        root: &mut Root,
+        ops: Vec<(Key, Op)>,
+    ) -> Result<bool> {
+        let (Some((first, _)), Some((last, _))) = (ops.first(), ops.last()) else {
+            return Ok(true);
+        };
+        let (first, last) = (*first, *last);
+        if ops.windows(2).any(|w| w[0].0 >= w[1].0) {
+            return Ok(false);
+        }
+        for (_, op) in &ops {
+            if let Op::Insert(d) | Op::Update(d) | Op::Upsert(d) = op {
+                if d.len() > MAX_ITEM {
+                    return Ok(false);
+                }
+            }
+        }
+        // The path, and whether every key goes down it.
+        let mut path: Vec<usize> = Vec::new();
+        let mut copies = 0;
+        let (mut b, mut level, mut gen) = (root.bytenr, root.level, None);
+        loop {
+            self.load(b, level, gen)?;
+            if !self.dirty.contains(&b) || sp.refs(b) > 1 {
+                copies += 1;
+            }
+            match &self.cache[&b].body {
+                Body::Leaf(items) => {
+                    let mut bytes = leaf_bytes(items) as isize;
+                    for (k, op) in &ops {
+                        let had = items
+                            .binary_search_by(|(x, _)| x.cmp(k))
+                            .ok()
+                            .map(|i| items[i].1.len());
+                        let delta = match (op, had) {
+                            (Op::Insert(_), Some(_)) | (Op::Update(_) | Op::Delete, None) => {
+                                return Ok(false)
+                            }
+                            (Op::Insert(d) | Op::Upsert(d), None) => (LEAF_ITEM + d.len()) as isize,
+                            (Op::Update(d) | Op::Upsert(d), Some(l)) => {
+                                d.len() as isize - l as isize
+                            }
+                            (Op::Delete, Some(l)) => -((LEAF_ITEM + l) as isize),
+                        };
+                        bytes += delta;
+                    }
+                    let bytes = bytes as usize;
+                    if !(LEAF_SPACE / 4..=LEAF_SPACE).contains(&bytes) {
+                        return Ok(false);
+                    }
+                    break;
+                }
+                Body::Internal(ptrs) => {
+                    let i = ptrs.partition_point(|p| p.key <= first).saturating_sub(1);
+                    let j = ptrs.partition_point(|p| p.key <= last).saturating_sub(1);
+                    if i != j {
+                        return Ok(false);
+                    }
+                    path.push(i);
+                    b = ptrs[i].bytenr;
+                    gen = Some(ptrs[i].gen);
+                    level = level.checked_sub(1).ok_or(Error::Corrupt("tree level"))?;
+                }
+            }
+        }
+        if !sp.node_room(copies) {
+            return Ok(false);
+        }
+        // Copy the path down, each copy put in its parent.
+        let new_root = self.cow(sp, root.bytenr, root.level)?;
+        root.bytenr = new_root;
+        root.gen = self.gen;
+        let mut nodes = vec![new_root];
+        let mut level = root.level;
+        for &i in &path {
+            let parent = *nodes.last().expect("the root");
+            let (child, child_gen) = {
+                let ptrs = self.internal_mut(parent);
+                (ptrs[i].bytenr, ptrs[i].gen)
+            };
+            self.load(child, level - 1, Some(child_gen))?;
+            let child = self.cow(sp, child, level - 1)?;
+            let gen = self.gen;
+            let ptrs = self.internal_mut(parent);
+            ptrs[i].bytenr = child;
+            ptrs[i].gen = gen;
+            nodes.push(child);
+            level -= 1;
+        }
+        let leaf = *nodes.last().expect("the leaf");
+        {
+            let Body::Leaf(items) = &mut self.cache.get_mut(&leaf).expect("cached leaf").body
+            else {
+                return Err(Error::Corrupt("tree level"));
+            };
+            for (k, op) in ops {
+                let pos = items.binary_search_by(|(x, _)| x.cmp(&k));
+                match (op, pos) {
+                    (Op::Insert(d) | Op::Upsert(d), Err(i)) => items.insert(i, (k, d)),
+                    (Op::Update(d) | Op::Upsert(d), Ok(i)) => items[i].1 = d,
+                    (Op::Delete, Ok(i)) => {
+                        items.remove(i);
+                    }
+                    // Ruled out above, on these very items.
+                    _ => return Err(Error::Corrupt("batch changed under the walk")),
+                }
+            }
+        }
+        // A pointer's key is its child's first key, from the leaf up.
+        for d in (0..path.len()).rev() {
+            let child_first = self.cache[&nodes[d + 1]].first_key();
+            if let Some(k) = child_first {
+                self.internal_mut(nodes[d])[path[d]].key = k;
+            }
+        }
+        Ok(true)
+    }
+
     /// Apply one modification, copying the path from the root. Returns the
     /// previous value at the key.
     pub fn modify(
@@ -2092,6 +2224,113 @@ mod tests {
             .map(|(&b, _)| b)
             .collect();
         assert_eq!(live, vec![root.bytenr]);
+    }
+
+    #[test]
+    /// A batch leaves the items the same ops one by one would leave, takes
+    /// the one walk when they fit in one leaf and changes nothing when
+    /// they do not; a snapshot sharing the tree keeps what it had.
+    fn a_batch_is_the_ops_one_by_one() {
+        let (mut st, mut sp, mut root) = setup();
+        let mut model: BTreeMap<Key, Vec<u8>> = BTreeMap::new();
+        let mut x: u64 = 777;
+        let mut rnd = |n: u64| {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (x >> 33) % n
+        };
+        for i in 0..2000u64 {
+            let v = val(i, 30);
+            st.insert(&mut sp, &mut root, key(i * 4), v.clone())
+                .unwrap();
+            model.insert(key(i * 4), v);
+        }
+        for (b, img) in st.take_dirty() {
+            st.dev.write_at(b * BLOCK_SIZE, &img).unwrap();
+        }
+        st.share(&mut sp, root).unwrap();
+        let snap = root;
+        let snap_model = model.clone();
+        let (mut fast, mut slow) = (0, 0);
+        for step in 0..6000u64 {
+            // Up to four keys near each other, increasing.
+            let base = rnd(8000);
+            let mut ks: Vec<u64> = (0..1 + rnd(4)).map(|_| base + rnd(12)).collect();
+            ks.sort();
+            ks.dedup();
+            let ops: Vec<(Key, Op)> = ks
+                .iter()
+                .map(|&k| {
+                    let k = key(k);
+                    let v = val(
+                        step + k.offset,
+                        rnd(if step % 50 == 0 { 900 } else { 60 }) as usize,
+                    );
+                    let op = match (rnd(4), model.contains_key(&k)) {
+                        (0, true) => Op::Delete,
+                        (1, true) => Op::Update(v),
+                        (2, false) => Op::Insert(v),
+                        // Sometimes an op that cannot apply: the batch must
+                        // refuse it whole, changing nothing.
+                        (3, true) if step % 7 == 0 => Op::Insert(v),
+                        _ => Op::Upsert(v),
+                    };
+                    (k, op)
+                })
+                .collect();
+            let before = root;
+            let applied = st.modify_many(&mut sp, &mut root, ops.clone()).unwrap();
+            if applied {
+                fast += 1;
+                for (k, op) in ops {
+                    match op {
+                        Op::Insert(v) | Op::Update(v) | Op::Upsert(v) => {
+                            model.insert(k, v);
+                        }
+                        Op::Delete => {
+                            model.remove(&k);
+                        }
+                    }
+                }
+            } else {
+                slow += 1;
+                assert_eq!(root, before, "a refused batch changes nothing");
+                for (k, op) in ops {
+                    let had = model.contains_key(&k);
+                    match op {
+                        Op::Insert(v) if !had => {
+                            st.insert(&mut sp, &mut root, k, v.clone()).unwrap();
+                            model.insert(k, v);
+                        }
+                        Op::Update(v) | Op::Upsert(v) => {
+                            st.upsert(&mut sp, &mut root, k, v.clone()).unwrap();
+                            model.insert(k, v);
+                        }
+                        Op::Delete if had => {
+                            st.delete(&mut sp, &mut root, k).unwrap();
+                            model.remove(&k);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if step % 1001 == 0 {
+                for (b, img) in st.take_dirty() {
+                    st.dev.write_at(b * BLOCK_SIZE, &img).unwrap();
+                }
+                st.cache.clear();
+                check_all(&mut st, &root, &model);
+            }
+        }
+        assert!(fast > 1000 && slow > 100, "fast {fast} slow {slow}");
+        check_all(&mut st, &root, &model);
+        check_all(&mut st, &snap, &snap_model);
+        // Every node either tree holds is owned, and nothing else is.
+        st.release(&mut sp, snap).unwrap();
+        check_all(&mut st, &root, &model);
+        st.release(&mut sp, root).unwrap();
+        assert!(sp.refs.values().all(|&c| c == 0));
     }
 
     #[test]

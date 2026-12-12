@@ -66,3 +66,5 @@ mod subvol;
 mod tiering;
 #[path = "../tests/volume.rs"]
 mod volume;
+#[path = "../tests/write_many.rs"]
+mod write_many;
