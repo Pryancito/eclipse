@@ -161,6 +161,10 @@ struct UnixInner {
     is_listening: bool,
     /// Pending connections waiting for accept()
     accept_queue: VecDeque<Arc<UnixSocketState>>,
+    /// `listen(2)`'s backlog (`sk_max_ack_backlog`), already clamped to
+    /// `somaxconn`: the queue is full once it holds MORE than this
+    /// (`unix_recvq_full`), and a connect then waits or gets `EAGAIN`.
+    backlog: usize,
     /// True once a successful connect() has completed both ends
     connected: bool,
     /// True when the peer has closed / disconnected
@@ -258,6 +262,20 @@ const ROOM_WAITERS_MAX: usize = 64;
 /// usual message to go in without a reallocation, not the megabytes one
 /// burst left behind.
 const BUFFER_KEPT: usize = 64 * 1024;
+
+/// The backlog of a listener that was given none (`listen` called without
+/// `listen_backlog`): Linux's `somaxconn`, which is what any larger one is
+/// clamped to.
+const DEFAULT_BACKLOG: usize = 4096;
+
+/// Whether a connect waiting on a full listener (`unix_wait_for_peer`)
+/// should look again: the queue has room, or there is no listener left to
+/// wait for, which the next look answers with its errno.
+fn accept_room(listener: &UnixInner) -> bool {
+    !listener.is_listening
+        || listener.read_closed
+        || listener.accept_queue.len() <= listener.backlog
+}
 
 /// How often a datagram sender left off a full target's `room_waiters`
 /// looks for room again.
@@ -400,6 +418,7 @@ impl Default for UnixSocketState {
                 eventbus: EventBus::default(),
                 is_listening: false,
                 accept_queue: VecDeque::new(),
+                backlog: DEFAULT_BACKLOG,
                 connected: false,
                 peer_closed: false,
                 read_closed: false,
@@ -923,6 +942,86 @@ impl UnixSocketState {
         }
     }
 
+    /// `connect(2)` of a stream or seqpacket socket to the listener at
+    /// `path` (`unix_stream_connect`): build the server's end, wire it to
+    /// `client` and queue it for `accept`, all under the listener's lock,
+    /// so a full queue is seen by exactly the connects that would overfill
+    /// it. Wiring at connect time lets the client send its first bytes
+    /// (the X11 handshake, say) before the server accepts.
+    ///
+    /// A full queue (`unix_recvq_full`: more than the backlog) is `EAGAIN`
+    /// for a non-blocking client; a blocking one waits for an `accept` to
+    /// make room (`unix_wait_for_peer`), for `SO_SNDTIMEO` at most. The
+    /// queue used to take every connection: a loop of connect-and-close
+    /// against a listener that never accepts grew the kernel heap without
+    /// bound.
+    pub async fn connect_stream(client: &Arc<Self>, path: &str) -> LxResult<()> {
+        let mut until = Until::default();
+        loop {
+            // `unix_find_other` matches the socket type before anything
+            // asks whether it listens: a stream connecting to a datagram
+            // socket's address is `EPROTOTYPE`, not `ECONNREFUSED`.
+            if let Some(other) = Self::lookup(path) {
+                if other.sock_type() != client.sock_type() {
+                    return Err(LxError::EPROTOTYPE);
+                }
+            }
+            // Already connected is `EISCONN`, a listener `EINVAL`.
+            client.may_connect()?;
+            let server = Self::resolve_listener(path)?;
+            let server_side = Self::new();
+            server_side.set_path(server.bound_path());
+            server_side.set_socket_type(server.sock_type());
+            // The client's SO_PEERCRED reads this end's owner. Left at 0 it
+            // named no process, so the client saw uid -1: Abyss's ec-ipc
+            // refuses a socket "owned by uid 4294967295, not 0".
+            server_side.set_owner_pid(server.owner_pid());
+            {
+                let mut si = server.inner.lock();
+                // `unix_stream_connect`: not listening any more, or shut
+                // down for reading, is `ECONNREFUSED`.
+                if !si.is_listening || si.read_closed {
+                    return Err(LxError::ECONNREFUSED);
+                }
+                if si.accept_queue.len() <= si.backlog {
+                    si.accept_queue
+                        .try_reserve(1)
+                        .map_err(|_| LxError::ENOMEM)?;
+                    // Locks the client and the new end, never the listener:
+                    // the client is neither listening nor connected, so no
+                    // path takes its lock and then this one.
+                    Self::connect_pair(client, &server_side);
+                    si.accept_queue.push_back(server_side);
+                    si.eventbus.set(Event::READABLE);
+                    return Ok(());
+                }
+            }
+            drop(server_side);
+            // Only the queue is waited on: holding the listener itself would
+            // keep its last close from happening, and from waking us.
+            let listener = server.inner.clone();
+            drop(server);
+            let until = {
+                let ci = client.inner.lock();
+                if ci.flags.contains(OpenFlags::NON_BLOCK) {
+                    return Err(LxError::EAGAIN);
+                }
+                until.of(&ci.patience.send)
+            };
+            UnixEventWait {
+                inner: listener,
+                mask: Event::WRITABLE,
+                ready: Some(accept_room),
+                sub_id: None,
+                timer: None,
+                signal: crate::sync::SignalWake::new(),
+                parked: false,
+                until,
+            }
+            .await?;
+        }
+    }
+
     /// Push an already-wired server-side endpoint into this server's accept
     /// queue, to be handed out by the next `accept()`.
     pub fn push_accept(self: &Arc<Self>, peer: Arc<UnixSocketState>) {
@@ -1194,6 +1293,7 @@ impl UnixSocketState {
             if let Err(err) = (UnixEventWait {
                 inner: self.inner.clone(),
                 mask: Event::READABLE | Event::CLOSED,
+                ready: None,
                 sub_id: None,
                 timer: None,
                 signal: crate::sync::SignalWake::new(),
@@ -1239,6 +1339,23 @@ impl Drop for UnixSocketState {
             // there is nobody to send to.
             wake_room_waiters(waiters);
         }
+        // A listener going away: a connect parked on its full queue holds
+        // `inner` (so the count below is not 1) and must look again, and
+        // find nobody listening. The unaccepted connections go now, with
+        // no lock held, as they would have with `inner`.
+        let unaccepted = {
+            let mut inner = self.inner.lock();
+            if inner.is_listening {
+                inner.is_listening = false;
+                pulse_writable(&mut inner.eventbus);
+                // As `accept` and the collector's purge take them out.
+                let _change = (!inner.accept_queue.is_empty()).then(gc::EdgeChange::begin);
+                core::mem::take(&mut inner.accept_queue)
+            } else {
+                VecDeque::new()
+            }
+        };
+        drop(unaccepted);
     }
 }
 
@@ -1251,6 +1368,10 @@ impl Drop for UnixSocketState {
 struct UnixEventWait {
     inner: Arc<Mutex<UnixInner>>,
     mask: Event,
+    /// When set, what makes the wait Ready instead of a bit of `mask` on
+    /// the bus: `mask` then only names the transitions that wake it to
+    /// look, which may be pulses ([`pulse_writable`]) that leave no bit.
+    ready: Option<fn(&UnixInner) -> bool>,
     sub_id: Option<u64>,
     /// Backstop timer slot (`timer_waker`): armed once while Pending; re-polls
     /// only refresh the waker. Drop/`take()` cancel so a late tick cannot wake
@@ -1288,7 +1409,11 @@ impl Future for UnixEventWait {
         let this = self.get_mut();
         {
             let mut inner = this.inner.lock();
-            if !(inner.eventbus.events() & this.mask).is_empty() {
+            let ready = match this.ready {
+                Some(ready) => ready(&inner),
+                None => !(inner.eventbus.events() & this.mask).is_empty(),
+            };
+            if ready {
                 if let Some(id) = this.sub_id.take() {
                     // Ready, and our callback still listed: the bus never
                     // fired it and the insurance tick is what woke us.
@@ -1763,6 +1888,18 @@ impl Socket for UnixSocketState {
         Ok(0)
     }
 
+    /// `unix_listen` keeps the backlog (`sk_max_ack_backlog`), and a second
+    /// `listen` on a listener changes it. A queue that grew past a smaller
+    /// new one only stops taking connections until it drains.
+    fn listen_backlog(&self, backlog: u16) -> SysResult {
+        self.listen()?;
+        let mut inner = self.inner.lock();
+        inner.backlog = backlog as usize;
+        // A bigger queue may have room for a connect that waits.
+        pulse_writable(&mut inner.eventbus);
+        Ok(0)
+    }
+
     fn is_listening(&self) -> bool {
         UnixSocketState::is_listening(self)
     }
@@ -1795,6 +1932,11 @@ impl Socket for UnixSocketState {
             if let Some(server_side) = popped {
                 if inner.accept_queue.is_empty() {
                     inner.eventbus.clear(Event::READABLE);
+                }
+                // From full to not: a connect parked in `connect_stream`
+                // may go in now (`unix_accept` wakes `peer_wait`).
+                if inner.accept_queue.len() == inner.backlog {
+                    pulse_writable(&mut inner.eventbus);
                 }
                 drop(inner);
 
@@ -1830,6 +1972,7 @@ impl Socket for UnixSocketState {
             UnixEventWait {
                 inner: self.inner.clone(),
                 mask: Event::READABLE | Event::CLOSED,
+                ready: None,
                 sub_id: None,
                 timer: None,
                 signal: crate::sync::SignalWake::new(),
@@ -2225,3 +2368,9 @@ mod gc_tests;
 
 #[cfg(test)]
 mod registry_tests;
+
+/// A listener's queue holds at most `backlog + 1` unaccepted connections:
+/// a full one is `EAGAIN` for a non-blocking connect and a wait for a
+/// blocking one. It used to take every connection.
+#[cfg(test)]
+mod backlog_tests;

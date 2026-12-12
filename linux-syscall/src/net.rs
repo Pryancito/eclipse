@@ -777,39 +777,9 @@ impl Syscall<'_> {
                     client.connect_dgram(path)?;
                     return Ok(0);
                 }
-                // `unix_find_other` matches the socket type before anything
-                // asks whether it listens: a stream connecting to a datagram
-                // socket's address is `EPROTOTYPE`, not `ECONNREFUSED`.
-                if let Some(other) = UnixSocketState::lookup(path) {
-                    if other.sock_type() != client.sock_type() {
-                        return Err(LxError::EPROTOTYPE);
-                    }
-                }
-                // `unix_stream_connect`: already connected (or a listener)
-                // is `EISCONN`. Without the check a second `connect` rewired
-                // the peer and queued another accept silently.
-                client.may_connect()?;
-                // ENOENT / ECONNREFUSED exactly as `UnixSocketState::
-                // resolve_listener` decides (pathname vs abstract, bound
-                // but not listening): this fast path is the one every
-                // AF_UNIX connect(2) takes, so the rule must live in the
-                // shared helper, not be re-derived here.
-                let server = UnixSocketState::resolve_listener(path)?;
-                // Establish the connection now: create the server's end,
-                // wire it to the client, and queue it for accept(). Wiring
-                // at connect time (rather than in accept) lets the client
-                // send its first bytes — e.g. the X11 handshake — before
-                // the server has accepted, instead of getting ENOTCONN.
-                let server_side = UnixSocketState::new();
-                server_side.set_path(server.bound_path());
-                server_side.set_socket_type(server.sock_type());
-                // The client's SO_PEERCRED reads this end's owner. Left at 0
-                // it named no process, so the client saw uid -1: Abyss's
-                // ec-ipc refuses a socket "owned by uid 4294967295, not 0",
-                // and the bar and Settings never reached the compositor.
-                server_side.set_owner_pid(server.owner_pid());
-                UnixSocketState::connect_pair(&client, &server_side);
-                server.push_accept(server_side);
+                // Type, state, errno split, backlog and the wiring itself:
+                // one place, under the listener's lock.
+                UnixSocketState::connect_stream(&client, path).await?;
                 return Ok(0);
             }
         }
