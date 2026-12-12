@@ -1995,6 +1995,18 @@ cfg_if! {
             }
             let ceiling = heap_max_total();
             if total >= ceiling {
+                // Ahead of demand, every refusal backs off, not only the
+                // one for want of a run: `try_grow_heap` asks on EVERY
+                // allocation over the watermark, and a heap at its ceiling
+                // or a machine short of RAM answers the same for many
+                // allocations to come. Each ask was a compare-exchange on
+                // `HEAP_GROWING`, a sum over every CPU's row of
+                // `FRAMES_USED` and a `fetch_add` on a shared counter, all
+                // on the hottest path in the kernel, at the moment the
+                // machine is busiest.
+                if need == 0 {
+                    back_off_growth();
+                }
                 note_grow_refusal(GROW_REFUSED_CEILING, FRAMES_USED.get());
                 if HEAP_GROW_REFUSED.fetch_add(1, Ordering::Relaxed) == 0 && HEAP_GROW_LOG {
                     emit(format_args!(
@@ -2024,6 +2036,10 @@ cfg_if! {
             let reserve = ram / 100 * reserve_pct;
             let smallest = heap_grow_chunks(need).last().unwrap_or(HEAP_GROW_CHUNKS[0]);
             if ram == 0 || ram_used + smallest + reserve > ram {
+                // See the ceiling above.
+                if need == 0 {
+                    back_off_growth();
+                }
                 note_grow_refusal(GROW_REFUSED_RESERVE, ram_used);
                 if HEAP_GROW_REFUSED.fetch_add(1, Ordering::Relaxed) == 0 && HEAP_GROW_LOG {
                     emit(format_args!(
@@ -2098,6 +2114,9 @@ cfg_if! {
             }
             let Some((pa, chunk)) = got else {
                 if capped {
+                    if need == 0 {
+                        back_off_growth();
+                    }
                     note_grow_refusal(GROW_REFUSED_CEILING, ram_used);
                     return false;
                 }
