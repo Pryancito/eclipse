@@ -26,7 +26,7 @@
 use alloc::sync::Arc;
 use core::fmt::Write;
 
-use zircon_object::vm::{MMUFlags, VmObject, KERNEL_ASPACE, PAGE_SIZE};
+use zircon_object::vm::{MMUFlags, VmAddressRegion, VmObject, KERNEL_ASPACE, PAGE_SIZE};
 
 /// Whether `eclipse.ktest` is on the command line.
 pub fn wanted(cmdline: &str) -> bool {
@@ -65,6 +65,10 @@ const CASES: &[Case] = &[
     (
         "a_vmap_stack_is_backed_page_by_page",
         a_vmap_stack_is_backed_page_by_page,
+    ),
+    (
+        "protect_changes_faulted_pages_and_skips_absent_tables",
+        protect_changes_faulted_pages_and_skips_absent_tables,
     ),
 ];
 
@@ -326,4 +330,78 @@ fn a_vmap_stack_is_backed_page_by_page() -> Outcome {
 #[cfg(not(target_arch = "x86_64"))]
 fn a_vmap_stack_is_backed_page_by_page() -> Outcome {
     Outcome::Skip("the stack window is x86_64 only")
+}
+
+/// `protect` over a demand-paged range changes the entries that exist and
+/// leaves the absent ones absent, now that it jumps whole absent tables
+/// (`unmapped_span`) instead of walking every page: the pages faulted in at
+/// both ends and in the middle of a 64 MiB range take the new flags, one
+/// never faulted stays unmapped; `MADV_DONTNEED` then drops every one of
+/// them. Prints how long the protect took.
+fn protect_changes_faulted_pages_and_skips_absent_tables() -> Outcome {
+    const PAGES: usize = 16384;
+    let vmar = match VmAddressRegion::try_new_root() {
+        Ok(v) => v,
+        Err(_) => return Outcome::Skip("no frame for a user root"),
+    };
+    let user_r = MMUFlags::READ | MMUFlags::USER;
+    let Ok(va) = vmar.map_ext(
+        None,
+        VmObject::new_paged(PAGES),
+        0,
+        PAGES * PAGE_SIZE,
+        MMUFlags::RXW | MMUFlags::USER,
+        user_r,
+        false,
+        false,
+        false,
+    ) else {
+        return Outcome::Fail("map refused".into());
+    };
+    let touched = [0, 1, 511, 512, PAGES / 2 + 3, PAGES - 1];
+    for &p in &touched {
+        check!(
+            vmar.handle_page_fault(va + p * PAGE_SIZE, user_r).is_ok(),
+            "fault on page {} refused",
+            p
+        );
+    }
+    let t0 = kernel_hal::timer::timer_now();
+    let rw = user_r | MMUFlags::WRITE;
+    check!(
+        vmar.protect(va, PAGES * PAGE_SIZE, rw).is_ok(),
+        "protect refused"
+    );
+    let took = kernel_hal::timer::timer_now() - t0;
+    line(format_args!(
+        "protect of {} pages, {} faulted: {} us",
+        PAGES,
+        touched.len(),
+        took.as_micros()
+    ));
+    for &p in &touched {
+        let flags = vmar.get_vaddr_flags(va + p * PAGE_SIZE);
+        check!(
+            flags.as_ref().is_ok_and(|f| f.contains(MMUFlags::WRITE)),
+            "page {} reads {:?} after the protect",
+            p,
+            flags
+        );
+    }
+    check!(
+        vmar.get_vaddr_flags(va + 100 * PAGE_SIZE).is_err(),
+        "a page never faulted got an entry"
+    );
+    // `MADV_DONTNEED` jumps the same absent tables and still drops every
+    // entry that exists.
+    vmar.madv_dontneed(va, PAGES * PAGE_SIZE);
+    for &p in &touched {
+        check!(
+            vmar.get_vaddr_flags(va + p * PAGE_SIZE).is_err(),
+            "page {} still mapped after DONTNEED",
+            p
+        );
+    }
+    let _ = vmar.destroy();
+    Outcome::Pass
 }

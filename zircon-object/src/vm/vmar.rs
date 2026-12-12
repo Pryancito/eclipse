@@ -3207,9 +3207,19 @@ impl VmMapping {
             },
             &mut scratch,
         );
-        for i in start_index..end_index {
+        let mut i = start_index;
+        while i < end_index {
             let new_flags = inner.flags[i];
             let va = inner.addr + i * PAGE_SIZE;
+            // A never-faulted stretch has no PTE to change: skip its whole
+            // absent table at once (musl maps every thread stack PROT_NONE
+            // and raises megabytes of it), as `unmap_cont` does. libos has a
+            // 4 KiB span and keeps its per-page `dropped` bookkeeping below.
+            let leaf = pg_table.query(va);
+            if !cfg!(feature = "libos") && leaf.is_err() {
+                i += pages(pg_table.unmapped_span(va)).clamp(1, end_index - i);
+                continue;
+            }
             // A frame this VMO does not OWN at this index must never be made
             // writable in place. Two kinds of PTE point at such frames:
             //
@@ -3233,7 +3243,7 @@ impl VmMapping {
             // Never-faulted leaves are left untouched (`query` -> NotMapped),
             // so a huge PROT_NONE reservation stays cheap.
             let vmo_page_idx = (inner.vmo_offset + i * PAGE_SIZE) / PAGE_SIZE;
-            let unowned_frame = match pg_table.query(va) {
+            let unowned_frame = match leaf {
                 Ok((paddr, _, _)) => self.vmo.committed_paddr(vmo_page_idx) != Some(paddr),
                 Err(_) => false,
             };
@@ -3256,6 +3266,7 @@ impl VmMapping {
                 }
                 updated.ignore().unwrap();
             }
+            i += 1;
         }
         if start_index < end_index {
             pg_table.remote_flush_all();
@@ -3379,10 +3390,15 @@ impl VmMapping {
             let mut va = start;
             let mut any_unmapped = false;
             while va < end {
-                if pg.unmap_no_shootdown(va).is_ok() {
-                    any_unmapped = true;
-                }
-                va += PAGE_SIZE;
+                va += match pg.unmap_no_shootdown(va) {
+                    Ok(_) => {
+                        any_unmapped = true;
+                        PAGE_SIZE
+                    }
+                    // An absent table: none of it is mapped (`unmap_cont`).
+                    Err(PagingError::NotMapped) => pg.unmapped_span(va).clamp(PAGE_SIZE, end - va),
+                    Err(_) => PAGE_SIZE,
+                };
             }
             if any_unmapped {
                 pg.remote_flush_all();
