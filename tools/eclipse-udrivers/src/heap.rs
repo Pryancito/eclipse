@@ -231,10 +231,7 @@ mod tests {
         assert_eq!(class_of(layout(MAX)), Some(CLASSES - 1));
         assert_eq!(class_of(layout(MAX + 1)), None);
         // More than a page of alignment is not a class's.
-        assert_eq!(
-            class_of(Layout::from_size_align(8192, 8192).unwrap()),
-            None
-        );
+        assert_eq!(class_of(Layout::from_size_align(8192, 8192).unwrap()), None);
         assert!(class_of(Layout::from_size_align(8192, 4096).unwrap()).is_some());
         // Nor more than its own size: its blocks are aligned to that only.
         assert_eq!(class_of(Layout::from_size_align(256, 4096).unwrap()), None);
