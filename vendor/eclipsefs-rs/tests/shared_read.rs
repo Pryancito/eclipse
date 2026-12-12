@@ -441,7 +441,7 @@ fn a_write_is_only_cleared_for_keeping_where_it_would_pass() {
         Ok(None),
         "a read-only snapshot"
     );
-    assert!(fs.write(sf, 0, b"x").is_err());
+    assert_eq!(fs.write(sf, 0, b"x").err(), Some(Error::ReadOnly));
     fs.quota_enable().unwrap();
     assert_eq!(
         fs.write_check_shared(f, 0, 1),
@@ -449,4 +449,29 @@ fn a_write_is_only_cleared_for_keeping_where_it_would_pass() {
         "quotas are charged at the write"
     );
     assert!(fs.data_room_bytes() > 16 * MIB as u64);
+}
+
+/// A handle into a subvolume the mount does not hold (here, one deleted
+/// since): every shared call hands over to the exclusive one, which
+/// answers `NotFound`.
+#[test]
+fn a_subvolume_the_mount_does_not_hold_is_left_to_the_exclusive_calls() {
+    let (_disk, mut fs) = fresh(16 << 20);
+    let root = fs.root_ino();
+    let sv = fs.create_subvolume(root, "sv").unwrap();
+    let f = fs.create(sv, "f", FileKind::Regular, 0o644, 0).unwrap();
+    fs.write(f, 0, b"in sv").unwrap();
+    // Held: the shared calls answer themselves.
+    fs.adopt_shared();
+    assert_eq!(fs.lookup_shared(sv, "f"), Ok(Some(f)));
+    assert_eq!(fs.parent_shared(f), Ok(Some(sv)));
+    fs.unlink(sv, "f").unwrap();
+    fs.delete_subvolume(root, "sv").unwrap();
+    fs.sync().unwrap();
+    fs.adopt_shared();
+    assert_eq!(fs.lookup_shared(sv, "f"), Ok(None));
+    assert_eq!(fs.readdir_shared(sv).map(|d| d.is_some()), Ok(false));
+    assert_eq!(fs.parent_shared(f), Ok(None));
+    assert_eq!(fs.write_check_shared(f, 0, 1), Ok(None));
+    assert_eq!(fs.lookup(sv, "f"), Err(Error::NotFound));
 }

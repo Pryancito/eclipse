@@ -171,8 +171,9 @@ fn single_and_raid0_need_every_device() {
         for (i, u) in used.iter().enumerate() {
             if *u {
                 let left = [d[1 - i].clone()];
-                assert!(
-                    EclipseFS::mount_degraded(devs(&left), true).is_err(),
+                assert_eq!(
+                    EclipseFS::mount_degraded(devs(&left), true).err(),
+                    Some(Error::Unsupported("too many devices missing")),
                     "{p:?}"
                 );
             }
@@ -354,8 +355,14 @@ fn removing_a_device_moves_its_chunks() {
     same(&mut fs, &files);
     clean(&mut fs);
     // The removed device is no longer an EclipseFS member.
-    assert!(EclipseFS::mount(d[1].clone(), true).is_err());
-    assert!(EclipseFS::mount_devices(devs(&d), true).is_err());
+    assert_eq!(
+        EclipseFS::mount(d[1].clone(), true).err(),
+        Some(Error::BadSuperblock)
+    );
+    assert_eq!(
+        EclipseFS::mount_devices(devs(&d), true).err(),
+        Some(Error::BadSuperblock)
+    );
 }
 
 #[test]
@@ -408,7 +415,7 @@ fn a_device_that_missed_commits_is_resynced() {
     let mut fs = EclipseFS::mount_degraded(devs(&d[1..]), true).unwrap();
     same(&mut fs, &files[1..]);
     same(&mut fs, &more);
-    assert!(fs.lookup(root, &files[0].0).is_err());
+    assert_eq!(fs.lookup(root, &files[0].0).err(), Some(Error::NotFound));
 }
 
 #[test]
@@ -462,10 +469,16 @@ fn profiles_need_their_devices() {
     let _ = make(&other, Profile::Single, Profile::Dup);
     let mixed = vec![d[0].clone(), other[0].clone()];
     drop(fs);
-    assert!(EclipseFS::mount_devices(devs(&mixed), true).is_err());
+    assert_eq!(
+        EclipseFS::mount_devices(devs(&mixed), true).err(),
+        Some(Error::Invalid)
+    );
     // The same device twice too.
     let twice = vec![d[0].clone(), d[0].clone()];
-    assert!(EclipseFS::mount_devices(devs(&twice), true).is_err());
+    assert_eq!(
+        EclipseFS::mount_devices(devs(&twice), true).err(),
+        Some(Error::Invalid)
+    );
 }
 
 #[test]
@@ -831,5 +844,5 @@ fn the_mount_alone_brings_the_stale_device_up_to_date() {
     let mut fs = EclipseFS::mount_degraded(devs(&d[1..]), true).unwrap();
     same(&mut fs, &files[1..]);
     same(&mut fs, &more);
-    assert!(fs.lookup(root, &files[0].0).is_err());
+    assert_eq!(fs.lookup(root, &files[0].0).err(), Some(Error::NotFound));
 }

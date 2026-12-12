@@ -392,3 +392,23 @@ fn a_read_only_flag_change_alone_is_committed() {
         RO
     );
 }
+
+/// Deleting a subvolume the mount never opened reads its root item from
+/// the tree instead of the loaded set, and frees it all the same.
+#[test]
+fn a_subvolume_never_opened_since_the_mount_is_deleted() {
+    let (disk, mut fs) = fresh(16 << 20);
+    let root = fs.root_ino();
+    let sv = fs.create_subvolume(root, "sv").unwrap();
+    let f = fs.create(sv, "f", FileKind::Regular, 0o644, 0).unwrap();
+    write_all(&mut fs, f, 0, &pattern(256 * 1024, 3));
+    fs.sync().unwrap();
+    let before = fs.fsinfo().bytes_used;
+    let mut fs = remount(&disk, fs);
+    fs.delete_subvolume(root, "sv").unwrap();
+    fs.sync().unwrap();
+    assert_eq!(fs.lookup(root, "sv"), Err(Error::NotFound));
+    assert!(fs.list_subvolumes().unwrap().iter().all(|s| s.name != "sv"));
+    assert!(fs.fsinfo().bytes_used < before - 200 * 1024);
+    fs.check().unwrap();
+}

@@ -139,7 +139,10 @@ fn raid5_survives_any_one_lost_device() {
         assert_eq!(fs.devices().iter().filter(|x| !x.present).count(), 1);
     }
     // Two lost devices are one too many.
-    assert!(EclipseFS::mount_degraded(devs(&d[..2]), true).is_err());
+    assert_eq!(
+        EclipseFS::mount_degraded(devs(&d[..2]), true).err(),
+        Some(Error::Unsupported("too many devices missing"))
+    );
 }
 
 #[test]
@@ -160,7 +163,10 @@ fn raid6_survives_any_two_lost_devices() {
             fs.check().unwrap();
         }
     }
-    assert!(EclipseFS::mount_degraded(devs(&d[..2]), true).is_err());
+    assert_eq!(
+        EclipseFS::mount_degraded(devs(&d[..2]), true).err(),
+        Some(Error::Unsupported("too many devices missing"))
+    );
 }
 
 #[test]
@@ -192,7 +198,7 @@ fn degraded_writes_and_the_device_coming_back() {
         let mut fs = EclipseFS::mount_degraded(devs(&left), true).unwrap();
         same(&mut fs, &files[1..]);
         same(&mut fs, &more);
-        assert!(fs.lookup(root, &files[0].0).is_err());
+        assert_eq!(fs.lookup(root, &files[0].0).err(), Some(Error::NotFound));
     }
 }
 
@@ -312,7 +318,10 @@ fn parity_needs_its_devices() {
         Error::Unsupported(_)
     ));
     // The last-but-one device of a RAID5 cannot be removed.
-    assert!(fs.remove_device(2).is_err());
+    assert_eq!(
+        fs.remove_device(2).err(),
+        Some(Error::Unsupported("too few devices left for the profiles"))
+    );
 }
 
 /// Small files written and deleted over many commits: rows that a commit

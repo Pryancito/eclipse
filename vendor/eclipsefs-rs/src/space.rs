@@ -673,8 +673,14 @@ mod tests {
         m.add(0, 4, 1);
         m.add(4, 4, 1);
         assert_eq!(m.entries().collect::<Vec<_>>(), vec![(0, 8, 2)]);
-        assert!(RefMap::from_entries([(0, 4, 2), (2, 4, 2)]).is_err());
-        assert!(RefMap::from_entries([(0, 4, 1)]).is_err());
+        assert_eq!(
+            RefMap::from_entries([(0, 4, 2), (2, 4, 2)]).err(),
+            Some(Error::Corrupt("reference count entry"))
+        );
+        assert_eq!(
+            RefMap::from_entries([(0, 4, 1)]).err(),
+            Some(Error::Corrupt("reference count entry"))
+        );
         assert_eq!(
             RefMap::from_entries([(0, 4, 2), (4, 1, 3)]).unwrap().get(4),
             3
@@ -703,7 +709,10 @@ mod tests {
         sp.decref_data(s, 1).unwrap();
         assert!(sp.alloc.is_used(s));
         assert!(sp.private_fresh(s, 1));
-        assert!(sp.incref(60, 1).is_err());
+        assert_eq!(
+            sp.incref(60, 1).err(),
+            Some(Error::Corrupt("reference to a free block"))
+        );
     }
 
     /// Free blocks in pieces too small for a run.

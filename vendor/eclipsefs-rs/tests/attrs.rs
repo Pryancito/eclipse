@@ -101,16 +101,35 @@ fn xattr_names_need_a_known_namespace_and_a_bounded_length() {
     let root = fs.root_ino();
     let f = file(&mut fs, root, "a", b"");
     for bad in ["x", "user.", "os2.x", "", "USER.x"] {
-        assert!(fs.set_xattr(f, bad, b"v", 0).is_err(), "{:?}", bad);
-        assert!(fs.get_xattr(f, bad).is_err(), "{:?}", bad);
+        assert!(
+            matches!(
+                fs.set_xattr(f, bad, b"v", 0).err(),
+                Some(Error::Invalid | Error::Unsupported("xattr namespace"))
+            ),
+            "{:?}",
+            bad
+        );
+        assert!(
+            matches!(
+                fs.get_xattr(f, bad).err(),
+                Some(Error::Invalid | Error::Unsupported("xattr namespace"))
+            ),
+            "{:?}",
+            bad
+        );
     }
     let long = format!("user.{}", "n".repeat(250));
     fs.set_xattr(f, &long, b"v", 0).unwrap();
     let too_long = format!("user.{}", "n".repeat(251));
-    assert!(fs.set_xattr(f, &too_long, b"v", 0).is_err());
-    assert!(fs
-        .set_xattr(f, "user.big", &vec![0u8; XATTR_SIZE_MAX + 1], 0)
-        .is_err());
+    assert_eq!(
+        fs.set_xattr(f, &too_long, b"v", 0).err(),
+        Some(Error::Invalid)
+    );
+    assert_eq!(
+        fs.set_xattr(f, "user.big", &vec![0u8; XATTR_SIZE_MAX + 1], 0)
+            .err(),
+        Some(Error::Invalid)
+    );
     // A value too large for one tree item is refused (E2BIG on Linux).
     assert_eq!(
         fs.set_xattr(f, "user.big", &vec![7u8; 8000], 0),
@@ -210,8 +229,11 @@ fn xattrs_follow_snapshots_copy_on_write() {
     let ro = fs.snapshot(sv, root, "ro", true).unwrap();
     let h = fs.lookup(ro, "a").unwrap();
     assert_eq!(fs.get_xattr(h, "user.v").unwrap(), b"new");
-    assert!(fs.set_xattr(h, "user.v", b"x", 0).is_err());
-    assert!(fs.remove_xattr(h, "user.v").is_err());
+    assert_eq!(
+        fs.set_xattr(h, "user.v", b"x", 0).err(),
+        Some(Error::ReadOnly)
+    );
+    assert_eq!(fs.remove_xattr(h, "user.v").err(), Some(Error::ReadOnly));
     clean(&mut fs);
 }
 
@@ -442,7 +464,10 @@ fn nocow_data_has_no_checksums() {
     let got = read_all(&mut fs2, f);
     assert_eq!(got[BLOCK + 10], data[BLOCK + 10] ^ 0xFF);
     let mut buf = vec![0u8; BLOCK];
-    assert!(fs2.read(g, BLOCK as u64, &mut buf).is_err());
+    assert_eq!(
+        fs2.read(g, BLOCK as u64, &mut buf).err(),
+        Some(Error::Corrupt("data checksum"))
+    );
     let r = fs2.scrub().unwrap();
     assert_eq!(r.bad_data_blocks.len(), 1, "{:?}", r);
     fs = fs2;

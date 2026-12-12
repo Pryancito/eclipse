@@ -208,7 +208,7 @@ fn with_the_key_everything_works_across_remounts() {
     // The key is gone after a remount until it is added again.
     let root = fs.root_ino();
     let dir = fs.lookup(root, "vault").unwrap();
-    assert!(fs.lookup(dir, "sub").is_err());
+    assert_eq!(fs.lookup(dir, "sub").err(), Some(Error::NotFound));
     fs.add_encryption_key(&KEY).unwrap();
     for (name, data) in &files {
         let f = fs.lookup(dir, name).unwrap();

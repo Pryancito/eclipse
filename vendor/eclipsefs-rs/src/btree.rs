@@ -1885,12 +1885,25 @@ mod tests {
         };
         let b = n.encode(77, &[3; 16]);
         assert_eq!(Node::decode(&b, 77, &[3; 16]).unwrap(), n);
-        assert!(Node::decode(&b, 78, &[3; 16]).is_err());
-        assert!(Node::decode(&b, 77, &[4; 16]).is_err());
+        assert_eq!(
+            Node::decode(&b, 78, &[3; 16]).err(),
+            Some(Error::Corrupt("tree node location"))
+        );
+        assert_eq!(
+            Node::decode(&b, 77, &[4; 16]).err(),
+            Some(Error::Corrupt("tree node location"))
+        );
         for at in [0, 5, 20, 40, 70, 4095] {
             let mut c = b.clone();
             c[at] ^= 1;
-            assert!(Node::decode(&c, 77, &[3; 16]).is_err(), "byte {}", at);
+            assert!(
+                matches!(
+                    Node::decode(&c, 77, &[3; 16]).err(),
+                    Some(Error::Corrupt(_))
+                ),
+                "byte {}",
+                at
+            );
         }
         let i = Node {
             owner: 5,
@@ -1929,7 +1942,10 @@ mod tests {
         i.level = 1;
         i.body = Body::Internal(vec![]);
         let b = i.encode(5, &[0; 16]);
-        assert!(Node::decode(&b, 5, &[0; 16]).is_err());
+        assert_eq!(
+            Node::decode(&b, 5, &[0; 16]).err(),
+            Some(Error::Corrupt("tree node pointer count"))
+        );
     }
 
     #[test]

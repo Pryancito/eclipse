@@ -179,7 +179,10 @@ fn a_full_stream_recreates_the_snapshot_on_another_filesystem() {
     assert_eq!(tree(&mut dst, got), want);
     clean(&mut dst);
     // Read-only, and it remembers where it came from.
-    assert!(dst.create(got, "x", FileKind::Regular, 0o644, 0).is_err());
+    assert_eq!(
+        dst.create(got, "x", FileKind::Regular, 0o644, 0).err(),
+        Some(Error::ReadOnly)
+    );
     let src_info = src.list_subvolumes().unwrap();
     let s = src_info.iter().find(|s| s.name == "data.1").unwrap();
     let mut dst = remount(&b, dst);
@@ -406,10 +409,18 @@ fn damaged_or_cut_streams_leave_nothing_behind() {
             let at = rng.below(stream.len() as u64) as usize;
             bad[at] ^= 1 << rng.below(8);
         }
-        assert!(receive(&mut dst, droot, &bad).is_err(), "case {}", i);
+        assert_eq!(
+            receive(&mut dst, droot, &bad).err(),
+            Some(Error::Corrupt("send stream")),
+            "case {}",
+            i
+        );
         assert!(dst.readdir(droot).unwrap().is_empty());
     }
-    assert!(receive(&mut dst, droot, b"not a stream at all").is_err());
+    assert_eq!(
+        receive(&mut dst, droot, b"not a stream at all").err(),
+        Some(Error::Corrupt("short stream"))
+    );
     dst.sync().unwrap();
     assert_eq!(dst.fsinfo().bytes_used, used);
     clean(&mut dst);

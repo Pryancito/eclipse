@@ -37,6 +37,12 @@ impl Ram {
         Arc::new(Self(Spin::new(vec![0xA5; bytes])))
     }
 
+    /// The disk grows (or shrinks) under the filesystem, as a partition
+    /// resized by `parted` would; new bytes read as zeros.
+    pub(crate) fn resize(&self, bytes: usize) {
+        self.0.with(|d| d.resize(bytes, 0));
+    }
+
     /// The bytes at `at..at + n` as they are now.
     pub(crate) fn peek(&self, at: usize, n: usize) -> Vec<u8> {
         self.0.with(|d| d[at..at + n].to_vec())
