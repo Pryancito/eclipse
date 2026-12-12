@@ -7752,11 +7752,13 @@ impl PciDriver for XhciDriverPci {
         // either way, so `@N` names the same controller whatever the
         // command line says. The driver waits on the MSI the bus armed, or
         // on the first MSI-X vector, armed here.
+        // Its identity goes with the claim: some parts reach only 32-bit
+        // addresses whatever HCCPARAMS1.AC64 says (`udrivers::xhci::dma32`).
         if dev.id.prog_if == 0x30
-            && crate::user::reserve_if(
+            && crate::user::reserve_pci_if(
                 crate::user::XHCI,
                 true,
-                crate::user::Transport::Pci,
+                (dev.id.vendor_id as u32) << 16 | dev.id.device_id as u32,
                 base_addr + offset,
                 map_len - offset,
                 || {

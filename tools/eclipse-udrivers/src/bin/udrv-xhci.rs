@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use udrivers::blk::{self, Backend, Io, Msg};
 use udrivers::claim::{self, Dma};
-use udrivers::evdev::{self, Evdev, EV_LED, EV_SYN, SYN_REPORT};
+use udrivers::evdev::{self, Evdev, EV_KEY, EV_LED, EV_SYN, SYN_REPORT};
 use udrivers::fifo::Fifo;
 use udrivers::served::Node;
 use udrivers::status;
@@ -63,12 +63,20 @@ struct Shared {
     index: usize,
     /// The claim's BTI, for each disk's window.
     bti: Handle,
+    /// Whether the controller reaches only memory below 4 GiB
+    /// (`xhci::needs_dma32`): each disk's window too.
+    dma32: bool,
     xhci: Mutex<Xhci>,
     /// The node of each HID, by its index in the controller's list.
     served: Mutex<BTreeMap<usize, &'static Served>>,
+    /// The nodes of HIDs that went, for the same device when it comes
+    /// back.
+    quiet: Mutex<Vec<&'static Served>>,
     /// LED reports to send: (HID, report).
     leds: Mutex<Vec<(usize, u8)>>,
     led_wanted: Condvar,
+    /// Wakes the thread that repeats held keys: a key went down.
+    repeats: evdev::RepeatKick,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -77,6 +85,28 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// Serve HID `hid` of the controller, which has just been added.
 fn serve(shared: &'static Shared, hid: usize, info: evdev::Info, place: &str, keyboard: bool) {
+    // A device that went and came back (pulled out and in again, a KVM
+    // switched away and back) gets its node back: a node is never let go
+    // of while the process lives, and a new one each time used up every
+    // /dev/input/event* after a few dozen plugs, and a thread each.
+    let again = {
+        let mut quiet = lock(&shared.quiet);
+        let at = quiet
+            .iter()
+            .position(|s| same_device(lock(&s.dev).info(), &info));
+        at.map(|i| quiet.remove(i))
+    };
+    if let Some(served) = again {
+        println!(
+            "{NAME}: {place} \"{}\" is /dev/{} again",
+            info.name, served.name
+        );
+        if keyboard {
+            watch_leds(shared, served, hid);
+        }
+        lock(&shared.served).insert(hid, served);
+        return;
+    }
     let (node, name) = match evdev::serve_free() {
         Ok(n) => n,
         Err(e) => {
@@ -100,20 +130,9 @@ fn serve(shared: &'static Shared, hid: usize, info: evdev::Info, place: &str, ke
         dev: Mutex::new(Evdev::new(info, evdev::now)),
     }));
     if keyboard {
-        // LEDs the keyboard's readers light, as the keyboard has them.
-        let mut lit = [false; 3];
-        lock(&served.dev).send_with(Box::new(move |out| {
-            let before = lit;
-            for &(kind, code, value) in out {
-                if kind == EV_LED && (code as usize) < lit.len() {
-                    lit[code as usize] = value != 0;
-                }
-            }
-            if lit != before {
-                lock(&shared.leds).push((hid, usbhid::led_report(&lit)));
-                shared.led_wanted.notify_one();
-            }
-        }));
+        // A USB keyboard says a key once however long it is held.
+        lock(&served.dev).soft_repeat();
+        watch_leds(shared, served, hid);
     }
     lock(&shared.served).insert(hid, served);
     std::thread::spawn(move || {
@@ -123,6 +142,35 @@ fn serve(shared: &'static Shared, hid: usize, info: evdev::Info, place: &str, ke
             served.name
         ));
     });
+}
+
+/// Whether a quiet node was served for the device `info` says: the same
+/// name, identity, place and codes.
+fn same_device(a: &evdev::Info, b: &evdev::Info) -> bool {
+    a.name == b.name && a.id == b.id && a.phys == b.phys && a.bits == b.bits
+}
+
+/// The LEDs the readers of keyboard `hid`'s node light, as the keyboard
+/// has them; the ones lit already (a node served again) at once.
+fn watch_leds(shared: &'static Shared, served: &'static Served, hid: usize) {
+    let mut dev = lock(&served.dev);
+    let mut lit = [0u16, 1, 2].map(|code| dev.led(code));
+    if lit.iter().any(|&on| on) {
+        lock(&shared.leds).push((hid, usbhid::led_report(&lit)));
+        shared.led_wanted.notify_one();
+    }
+    dev.send_with(Box::new(move |out| {
+        let before = lit;
+        for &(kind, code, value) in out {
+            if kind == EV_LED && (code as usize) < lit.len() {
+                lit[code as usize] = value != 0;
+            }
+        }
+        if lit != before {
+            lock(&shared.leds).push((hid, usbhid::led_report(&lit)));
+            shared.led_wanted.notify_one();
+        }
+    }));
 }
 
 /// Drive the device on `port`, and serve what it has.
@@ -168,6 +216,8 @@ fn service(shared: &'static Shared) -> bool {
     let mut added = Vec::new();
     let pending;
     let mut gone_any = false;
+    // The nodes of HIDs that went, whose keys still down go up.
+    let mut quiet: Vec<&'static Served> = Vec::new();
     {
         let mut x = lock(&shared.xhci);
         let found = x.service();
@@ -195,6 +245,7 @@ fn service(shared: &'static Shared) -> bool {
                         "{NAME}: /dev/{} was pulled out of its hub: it is quiet",
                         s.name
                     );
+                    quiet.push(s);
                 }
             }
         }
@@ -210,6 +261,7 @@ fn service(shared: &'static Shared) -> bool {
                             "{NAME}: port {port} was pulled out: /dev/{} is quiet",
                             s.name
                         );
+                        quiet.push(s);
                     }
                 }
             }
@@ -222,23 +274,55 @@ fn service(shared: &'static Shared) -> bool {
     if gone_any {
         kick_disks();
     }
+    // Before what was added is served: the device may be one that came
+    // back.
+    for s in quiet {
+        {
+            let mut d = lock(&s.dev);
+            d.release_keys();
+            evdev::tell(&s.node, &mut d);
+        }
+        lock(&shared.quiet).push(s);
+    }
     for (hid, info, place, keyboard) in added {
         serve(shared, hid, info, &place, keyboard);
     }
     serve_new_disks(shared);
     let served = lock(&shared.served).clone();
+    let mut pressed = false;
     for (hid, events) in frames {
         let Some(s) = served.get(&hid) else {
             continue;
         };
         let mut d = lock(&s.dev);
         for (kind, code, value) in events {
+            pressed |= kind == EV_KEY && value == 1;
             d.feed(kind, code, value);
         }
         d.feed(EV_SYN, SYN_REPORT, 0);
         evdev::tell(&s.node, &mut d);
     }
+    if pressed {
+        shared.repeats.kick();
+    }
     pending
+}
+
+/// Repeat the keys held on every keyboard served, each when it is due.
+fn repeat_keys(shared: &'static Shared) -> ! {
+    loop {
+        let now = evdev::now()[0].ns();
+        let mut next: Option<i64> = None;
+        let served = lock(&shared.served).clone();
+        for s in served.values() {
+            let mut d = lock(&s.dev);
+            if let Some(t) = d.repeat_due(now) {
+                next = Some(next.map_or(t, |n| n.min(t)));
+            }
+            evdev::tell(&s.node, &mut d);
+        }
+        shared.repeats.wait(next);
+    }
 }
 
 /// A disk on the controller, as the kernel's requests reach it.
@@ -246,6 +330,9 @@ struct UsbDisk {
     shared: &'static Shared,
     disk: usize,
     sectors: u64,
+    /// The bytes one command moves at most (`Disk::command_max`): the
+    /// controller is held for each, with every key and move behind it.
+    command_max: usize,
     /// Where the controller sees the window.
     daddr: u64,
 }
@@ -292,39 +379,62 @@ impl Backend for UsbDisk {
         }
         let gone = run_batch(&groups, done, |(i, _, len)| {
             let io = &ios[i];
-            let (sectors, at) = if io.is_flush() {
-                (0, 0)
-            } else {
-                ((len / blk::SECTOR) as u32, self.daddr + io.off() as u64)
-            };
-            let write = !io.is_read() && !io.is_flush();
-            let (outcome, pending) = {
-                let mut x = lock(&self.shared.xhci);
-                x.quiet(true);
-                let outcome = match x.disk_io(self.disk, write, io.sector(), sectors, at) {
-                    Ok(ok) => Outcome::Done(ok),
-                    Err(e) => {
-                        println!("{NAME}: disk {}: {e}", self.disk);
-                        Outcome::Failed {
-                            gone: x.disks.get(self.disk).is_none_or(|d| d.is_none()),
-                        }
-                    }
-                };
-                x.quiet(false);
-                (outcome, x.pending())
-            };
-            // What came while the disk had the controller waits in its
-            // stash.
-            if pending {
-                while service(self.shared) {}
+            if io.is_flush() {
+                return self.io(false, io.sector(), 0, 0);
             }
-            outcome
+            let write = !io.is_read();
+            for (at, n) in holds(len, self.command_max) {
+                let sector = io.sector() + (at / blk::SECTOR) as u64;
+                let daddr = self.daddr + (io.off() + at) as u64;
+                match self.io(write, sector, (n / blk::SECTOR) as u32, daddr) {
+                    Outcome::Done(true) => {}
+                    other => return other,
+                }
+            }
+            Outcome::Done(true)
         });
         if gone {
             return Err(Status::PEER_CLOSED);
         }
         Ok(())
     }
+}
+
+impl UsbDisk {
+    /// One command, `sectors` sectors (none: a flush) from `sector` at
+    /// `daddr`, with the controller held for it alone; what the HIDs said
+    /// meanwhile is given out before the next.
+    fn io(&self, write: bool, sector: u64, sectors: u32, daddr: u64) -> Outcome {
+        let (outcome, pending) = {
+            let mut x = lock(&self.shared.xhci);
+            x.quiet(true);
+            let outcome = match x.disk_io(self.disk, write, sector, sectors, daddr) {
+                Ok(ok) => Outcome::Done(ok),
+                Err(e) => {
+                    println!("{NAME}: disk {}: {e}", self.disk);
+                    Outcome::Failed {
+                        gone: x.disks.get(self.disk).is_none_or(|d| d.is_none()),
+                    }
+                }
+            };
+            x.quiet(false);
+            (outcome, x.pending())
+        };
+        // What came while the disk had the controller waits in its stash,
+        // or on the event ring.
+        if pending {
+            while service(self.shared) {}
+        }
+        outcome
+    }
+}
+
+/// A request of `len` bytes cut into pieces of `max` bytes at most, each
+/// a command of its own: where each starts, and its bytes.
+fn holds(len: usize, max: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..len)
+        .step_by(max)
+        .map(move |at| (at, (len - at).min(max)))
 }
 
 /// How one request of a batch went: done (and whether the disk took it),
@@ -435,7 +545,12 @@ fn serve_ready_disk(
     unit: usize,
     iface: u8,
 ) {
-    let dma = match Dma::new(shared.bti, blk::DATA_MAX, Some((0, blk::DATA_MAX))) {
+    let dma = match new_dma(
+        shared.dma32,
+        shared.bti,
+        blk::DATA_MAX,
+        Some((0, blk::DATA_MAX)),
+    ) {
         Ok(d) => d,
         Err(e) => {
             println!("{NAME}: disk on port {port}: {e}");
@@ -495,10 +610,17 @@ fn serve_ready_disk(
     );
     println!("{NAME}: {place} \"{name}\" is a disk of {sectors} sectors");
     let daddr = dma.daddr;
+    let command_max = lock(&shared.xhci)
+        .disks
+        .get(k)
+        .and_then(|d| d.as_ref())
+        .map_or(blk::DATA_MAX, |d| d.command_max)
+        .max(blk::SECTOR);
     let mut disk = UsbDisk {
         shared,
         disk: k,
         sectors,
+        command_max,
         daddr,
     };
     let why = serve_until_gone(&mut disk, &fifo);
@@ -619,6 +741,20 @@ fn serve_new_disks(shared: &'static Shared) {
     }
 }
 
+/// DMA memory for the controller: below 4 GiB when it reaches no higher.
+fn new_dma(
+    dma32: bool,
+    bti: Handle,
+    len: usize,
+    window: Option<(usize, usize)>,
+) -> Result<Dma, String> {
+    if dma32 {
+        Dma::new_below(bti, len, window, claim::DMA32_LIMIT)
+    } else {
+        Dma::new(bti, len, window)
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let index: usize = match args.get(1).map(|a| a.parse()) {
@@ -641,7 +777,12 @@ fn main() {
     }
     take_kicks();
     let regs = claim.map_regs().unwrap_or_else(|e| die(e));
-    let dma = Dma::new(claim.bti, xhci::DMA_SIZE, None).unwrap_or_else(|e| die(e));
+    // SAFETY: the claimed BAR, just mapped.
+    let dma32 = unsafe { xhci::needs_dma32(regs, claim.pci_id) };
+    if dma32 {
+        println!("{NAME}: the controller reaches 32-bit addresses only");
+    }
+    let dma = new_dma(dma32, claim.bti, xhci::DMA_SIZE, None).unwrap_or_else(|e| die(e));
     if claim.interrupt.is_none() {
         println!("{NAME}: no interrupt; polling");
     }
@@ -652,10 +793,13 @@ fn main() {
     let shared: &'static Shared = Box::leak(Box::new(Shared {
         index,
         bti: claim.bti,
+        dma32,
         xhci: Mutex::new(x),
         served: Mutex::new(BTreeMap::new()),
+        quiet: Mutex::new(Vec::new()),
         leds: Mutex::new(Vec::new()),
         led_wanted: Condvar::new(),
+        repeats: evdev::RepeatKick::new(),
     }));
     // A device is seen on its port a moment after the port has power.
     std::thread::sleep(Duration::from_millis(50));
@@ -676,6 +820,7 @@ fn main() {
         println!("{NAME}: no keyboard, pointer or disk on the controller yet");
     }
 
+    std::thread::spawn(move || repeat_keys(shared));
     std::thread::spawn(move || loop {
         let want = {
             let mut leds = lock(&shared.leds);
@@ -733,6 +878,30 @@ mod tests {
         assert!(!gone);
         assert_eq!(tried, [0, 2], "nothing waited on after the failure");
         assert_eq!(done, [true, true, false, false, false]);
+    }
+
+    #[test]
+    fn a_long_request_holds_the_controller_a_piece_at_a_time() {
+        let mb = 1024 * 1024;
+        let max = xhci::command_bytes(3);
+        let got: Vec<_> = holds(mb + 4096, max).collect();
+        assert_eq!(got.len(), 9);
+        assert_eq!(got[0], (0, max));
+        assert_eq!(got[8], (mb, 4096));
+        assert_eq!(holds(512, max).collect::<Vec<_>>(), [(0, 512)]);
+        assert_eq!(holds(0, max).count(), 0);
+        assert!(max.is_multiple_of(blk::SECTOR));
+        assert!(xhci::command_bytes(4) >= blk::DATA_MAX, "SuperSpeed");
+    }
+
+    #[test]
+    fn a_keyboard_back_on_its_port_is_the_same_device_and_another_is_not() {
+        let kbd = usbhid::keyboard_info("Kbd", "usb-xhci0-3/input0", [1, 2, 3]);
+        assert!(same_device(&kbd, &kbd.clone()));
+        let elsewhere = usbhid::keyboard_info("Kbd", "usb-xhci0-4/input0", [1, 2, 3]);
+        assert!(!same_device(&kbd, &elsewhere));
+        let mouse = usbhid::boot_mouse().info("Kbd", "usb-xhci0-3/input0", [1, 2, 3]);
+        assert!(!same_device(&kbd, &mouse));
     }
 
     #[test]
