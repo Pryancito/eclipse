@@ -36,7 +36,7 @@ fn an_inode() -> Arc<dyn INode> {
 /// cache keeps do.
 fn tracked() -> Walked {
     Walked {
-        deps: Some(Vec::new()),
+        deps: Some(rcore_fs::vfs::Deps::default()),
         ..Walked::default()
     }
 }

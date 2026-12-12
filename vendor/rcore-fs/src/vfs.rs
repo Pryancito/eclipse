@@ -262,7 +262,7 @@ pub struct Walked {
     /// the directory it was looked up in and the name: what the answer of
     /// the walk depends on. A path cache drops the walk's answer when one
     /// of those names changes, instead of everything it holds.
-    pub deps: Option<Vec<(usize, usize, String)>>,
+    pub deps: Option<Deps>,
     /// Whoever walks only wants the inode, not where it is: a path cache
     /// that answers need not set [`Self::names`], and [`Self::set`] keeps
     /// the path whole in [`Self::base`] until a `..` needs its names.
@@ -272,6 +272,48 @@ pub struct Walked {
     /// Splitting it was most of what a walk from a directory descriptor
     /// allocated, for names that only a `..` above it ever reads.
     pub base: Option<String>,
+}
+
+/// What a walk looked up, for [`Walked::deps`]: the `(dev, inode)` of each
+/// directory and the name looked up in it.
+///
+/// The names live back to back in one string, so a walk of N components
+/// grows two buffers instead of allocating N names: a copy of each name made
+/// a `stat` of a file the path cache had not seen yet measurably slower.
+#[derive(Default, Clone, Debug)]
+pub struct Deps {
+    at: Vec<(usize, usize, u32, u32)>,
+    names: String,
+}
+
+impl Deps {
+    /// `name` was looked up in the directory `(dev, inode)`.
+    pub fn push(&mut self, dev: usize, inode: usize, name: &str) {
+        let start = self.names.len() as u32;
+        self.names.push_str(name);
+        self.at.push((dev, inode, start, name.len() as u32));
+    }
+
+    /// Each lookup, in the order the walk made them.
+    pub fn iter(&self) -> impl Iterator<Item = (usize, usize, &str)> + '_ {
+        self.at.iter().map(move |&(dev, inode, start, len)| {
+            (
+                dev,
+                inode,
+                &self.names[start as usize..(start + len) as usize],
+            )
+        })
+    }
+
+    /// How many lookups.
+    pub fn len(&self) -> usize {
+        self.at.len()
+    }
+
+    /// Whether the walk looked nothing up.
+    pub fn is_empty(&self) -> bool {
+        self.at.is_empty()
+    }
 }
 
 /// The question [`Walked::search`] asks: whether a directory, with that
@@ -499,7 +541,7 @@ fn lookup_with_budget(
             // Before the lookup: a name that is not there is a dependency
             // too, of the miss.
             if let Some(deps) = walked.deps.as_mut() {
-                deps.push((here.dev, here.inode, name.clone()));
+                deps.push(here.dev, here.inode, &name);
             }
         }
         let inode = match walked.as_deref_mut() {
