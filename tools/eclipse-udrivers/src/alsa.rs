@@ -1434,10 +1434,15 @@ impl Pcm {
             // REWIND: take back the frames written last.
             0x46 => {
                 let frames: u64 = get(data)?;
-                let dropped =
-                    s.rewind((frames * BYTES_PER_FRAME) as usize) as u64 / BYTES_PER_FRAME;
+                // Any count the program says: one past the ring's is all
+                // there is to take back, not what is left of it after the
+                // product wraps.
+                let bytes = frames
+                    .saturating_mul(BYTES_PER_FRAME)
+                    .min(usize::MAX as u64);
+                let dropped = s.rewind(bytes as usize) as u64 / BYTES_PER_FRAME;
                 self.stats.rewinds += 1;
-                self.stats.rewind_asked += frames;
+                self.stats.rewind_asked = self.stats.rewind_asked.saturating_add(frames);
                 self.stats.rewound += dropped;
                 self.appl_ptr = (self.appl_ptr + self.boundary - dropped) % self.boundary.max(1);
                 ok(put(data, &dropped)?)

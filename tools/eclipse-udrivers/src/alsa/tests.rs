@@ -742,6 +742,21 @@ fn a_drain_of_a_paused_stream_resumes_it_and_plays_what_is_queued() {
 }
 
 #[test]
+fn a_rewind_of_any_count_takes_back_what_there_is() {
+    let mut c = Card::new();
+    c.setup(|p| {
+        pin(p, IV_PERIOD_SIZE, 1024);
+        pin(p, IV_BUFFER_SIZE, 4096);
+    });
+    c.writei(1000, 7, false).unwrap();
+    c.call(0x45, &1i32).unwrap();
+    // 2^62 + 5 frames: four bytes a frame wrapped to 20 bytes, 5 frames.
+    let back = c.call(0x46, &((1u64 << 62) + 5)).unwrap();
+    assert_eq!(back, 1000);
+    assert_eq!(c.pcm.appl_ptr, 0);
+}
+
+#[test]
 fn the_boot_line_turns_the_catchup_off_and_only_off() {
     assert!(catch_up(""));
     assert!(catch_up("ualsa.catchup=1"));
