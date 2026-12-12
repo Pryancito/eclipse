@@ -15,9 +15,15 @@ const USER_CS_EQUIVALENT: u64 = 0x23;
 fn breakpoint(sepc: &mut usize) {
     info!("Exception::Breakpoint: A breakpoint set @0x{:x} ", sepc);
 
-    //sepc为触发中断指令ebreak的地址
-    //防止无限循环中断，让sret返回时跳转到sepc的下一条指令地址
-    *sepc += 2
+    // sepc is the address of the `ebreak`; return past it, or the trap
+    // repeats for ever. Its length is in the instruction itself: `c.ebreak`
+    // is 2 bytes, `ebreak` 4, and only the 4-byte encodings have the low two
+    // bits set. This always added 2, which resumed a full `ebreak` in its
+    // own upper half -- an illegal instruction, or a different one.
+    // SAFETY: a kernel-mode trap's sepc is in kernel text, which is mapped
+    // readable; a halfword load is aligned for either encoding (IALIGN=16).
+    let low = unsafe { core::ptr::read_volatile(*sepc as *const u16) };
+    *sepc += crate::common::riscv_insn::insn_len(low);
 }
 
 pub(super) fn super_timer() {
