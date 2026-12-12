@@ -1015,12 +1015,7 @@ impl Syscall<'_> {
         // closing card0 is normal application behavior (X and every DRM client
         // probe-and-close at startup); available under LOG=debug when hunting.
         if let Ok(f) = proc.get_file_like(fd) {
-            if let Ok(meta) = f.metadata() {
-                linux_object::fs::record_lock::release_file_owner(
-                    (meta.dev, meta.inode),
-                    self.zircon_process().id(),
-                );
-            }
+            linux_object::fs::record_lock::release_on_close(&*f, self.zircon_process().id());
             self.mq_flush(&f);
             if let Some(desc) = linux_object::fs::drm_fd_desc(&f) {
                 debug!(
@@ -1051,24 +1046,16 @@ impl Syscall<'_> {
             flags
         );
         let (action, first, last) = close_range_action(first, last, flags)?;
-        if action == CloseRangeAction::Close {
-            let pid = self.zircon_process().id();
-            if let Ok(files) = proc.get_files() {
-                for (fd, f) in files {
-                    if fd >= first && fd <= last {
-                        if let Ok(meta) = f.metadata() {
-                            linux_object::fs::record_lock::release_file_owner(
-                                (meta.dev, meta.inode),
-                                pid,
-                            );
-                        }
-                    }
-                }
-            }
-        }
         match action {
             CloseRangeAction::MarkCloexec => proc.set_range_cloexec(first, last),
-            CloseRangeAction::Close => proc.close_range(first, last),
+            // The record locks go with the files actually removed, not with
+            // a clone of the whole table filtered by range.
+            CloseRangeAction::Close => {
+                let pid = self.zircon_process().id();
+                proc.close_range_with(first, last, |f| {
+                    linux_object::fs::record_lock::release_on_close(&**f, pid)
+                })
+            }
         }
         Ok(0)
     }
@@ -1090,12 +1077,7 @@ impl Syscall<'_> {
         // on another thread kept the new fd despite `O_CLOEXEC`.
         let old = proc.replace_file(fd2, file_like, flags & ANON_CLOEXEC != 0)?;
         if let Some(old) = old {
-            if let Ok(meta) = old.metadata() {
-                linux_object::fs::record_lock::release_file_owner(
-                    (meta.dev, meta.inode),
-                    self.zircon_process().id(),
-                );
-            }
+            linux_object::fs::record_lock::release_on_close(&*old, self.zircon_process().id());
         }
         Ok(fd2.into())
     }
@@ -1129,12 +1111,7 @@ impl Syscall<'_> {
         // EBADF.
         let old = proc.replace_file(fd2, file_like, false)?;
         if let Some(old) = old {
-            if let Ok(meta) = old.metadata() {
-                linux_object::fs::record_lock::release_file_owner(
-                    (meta.dev, meta.inode),
-                    self.zircon_process().id(),
-                );
-            }
+            linux_object::fs::record_lock::release_on_close(&*old, self.zircon_process().id());
             if let Some(desc) = linux_object::fs::drm_fd_desc(&old) {
                 error!(
                     "[drm] pid={} dup2 clobbered fd={:?} ({})",

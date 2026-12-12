@@ -1477,3 +1477,86 @@ fn ending_the_group_ends_the_whole_process() {
         "exit_group left the process alive, or gave it another code"
     );
 }
+
+/// `do_sysinfo` memsets the structure: the uapi `pad` after `procs` (82..88)
+/// and the tail (108..112) reach userspace as zeros. Here they are Rust
+/// padding of a struct literal, i.e. whatever the kernel stack held.
+#[test]
+fn sysinfo_padding_reaches_userspace_as_zeros() {
+    const INFO_LEN: usize = core::mem::size_of::<crate::misc::SysInfo>();
+    let proc = a_process(45_533, "dispatch-sysinfo-pad", "dispatch_sysinfo_pad");
+    let info = on_a_thread(&proc, |sys| {
+        Box::pin(async move {
+            // Dirty this stack the way a busy kernel stack is dirty.
+            let junk = core::hint::black_box([0x5Au8; 4096]);
+            core::hint::black_box(&junk);
+            let mut info = [0xA5u8; INFO_LEN];
+            let ret = by_number(
+                sys,
+                Sys::SYSINFO as u32,
+                [info.as_mut_ptr() as usize, 0, 0, 0, 0, 0],
+            )
+            .await;
+            assert_eq!(ret, 0);
+            info
+        })
+    });
+    assert_eq!(
+        &info[82..88],
+        &[0u8; 6],
+        "pad after procs leaked: {:x?}",
+        &info[82..88]
+    );
+    assert_eq!(
+        &info[108..112],
+        &[0u8; 4],
+        "tail padding leaked: {:x?}",
+        &info[108..112]
+    );
+}
+
+/// `stack_t` is `{ void *ss_sp; int ss_flags; size_t ss_size; }`: four bytes
+/// of padding at 12..16, which `do_sigaltstack` copies out of a zeroed
+/// `stack_t`. Rust std asks `sigaltstack(NULL, &old)` on every thread start.
+#[test]
+fn sigaltstack_old_padding_reaches_userspace_as_zeros() {
+    let proc = a_process(45_534, "dispatch-altstack-pad", "dispatch_altstack_pad");
+    let old = on_a_thread(&proc, |sys| {
+        Box::pin(async move {
+            let junk = core::hint::black_box([0x5Au8; 4096]);
+            core::hint::black_box(&junk);
+            let mut old = [0xA5u8; 24];
+            let ret = by_number(
+                sys,
+                Sys::SIGALTSTACK as u32,
+                [0, old.as_mut_ptr() as usize, 0, 0, 0, 0],
+            )
+            .await;
+            assert_eq!(ret, 0);
+            old
+        })
+    });
+    assert_eq!(
+        &old[12..16],
+        &[0u8; 4],
+        "stack_t padding leaked: {:x?}",
+        &old[12..16]
+    );
+}
+
+/// A number the table names with nothing behind it (x86_64 `tuxcall`, 184)
+/// is `ENOSYS` and goes through the once-per-number report: it printed an
+/// `error!` line, ~1.3 ms on the serial console, on every call.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_named_but_unimplemented_syscall_is_reported_once() {
+    let proc = a_process(45_535, "dispatch-tuxcall", "dispatch_tuxcall");
+    let ret = on_a_thread(&proc, |sys| {
+        Box::pin(async move { by_number(sys, 184, [0; 6]).await })
+    });
+    assert_eq!(ret, -(LxError::ENOSYS as isize));
+    assert!(
+        !crate::first_report_of_unknown(184),
+        "not reported through the bitmap"
+    );
+}

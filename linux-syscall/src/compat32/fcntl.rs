@@ -126,6 +126,8 @@ fn flock_from_bytes(bytes: &[u8], width: usize) -> Result<Flock, LxError> {
         l_start,
         l_len,
         l_pid: i32::from_le_bytes(bytes[l_pid..l_pid + 4].try_into().unwrap()),
+        _pad: Default::default(),
+        _tail: Default::default(),
     })
 }
 

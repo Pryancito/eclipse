@@ -164,6 +164,24 @@ pub const OFD_PID: KoID = KoID::MAX;
 /// Whether any `F_OFD_*` lock was ever taken, so a close need not look.
 static OFD_EVER_TAKEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// Whether any classic (process-owned) POSIX lock was ever taken, so a
+/// `close` need neither stat the file nor take [`LOCKS`] to drop the
+/// caller's locks on it: nearly always nobody did.
+static POSIX_EVER_TAKEN: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// `close(2)`'s share of `locks_remove_posix`: drop the locks `owner`
+/// holds on `file`. One load, and no `metadata()` and no table lock, while
+/// no process ever took a POSIX lock.
+pub fn release_on_close(file: &dyn crate::fs::FileLike, owner: KoID) {
+    if !POSIX_EVER_TAKEN.load(core::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    if let Ok(meta) = file.metadata() {
+        release_file_owner((meta.dev, meta.inode), owner);
+    }
+}
+
 fn same_owner(held: &Held, req: &LockRequest) -> bool {
     held.owner == req.owner && held.ofd == req.ofd
 }
@@ -332,6 +350,10 @@ pub fn setlk(key: FileKey, req: &LockRequest, unlock: bool) -> LxResult<bool> {
     if !unlock {
         if req.ofd {
             OFD_EVER_TAKEN.store(true, core::sync::atomic::Ordering::Relaxed);
+        } else {
+            // Set under `LOCKS`, before the lock is in the table: a close
+            // that reads it false finds no lock of anyone's to drop.
+            POSIX_EVER_TAKEN.store(true, core::sync::atomic::Ordering::Release);
         }
         next.push(Held {
             exclusive: req.exclusive,
@@ -418,6 +440,25 @@ mod tests {
         release_description(0x1000);
         assert!(getlk(key, &posix).is_none());
         assert!(setlk(key, &ofd(true, 0x2000), true).unwrap());
+    }
+
+    /// `close(2)` drops the closer's POSIX locks on the file through
+    /// `release_on_close`, which a `setlk` has armed; another owner's stay.
+    #[test]
+    fn release_on_close_drops_the_closers_posix_locks_on_that_file() {
+        use crate::fs::{File, OpenFlags};
+        use rcore_fs::vfs::{FileSystem, FileType};
+        let fs = rcore_fs_ramfs::RamFS::new();
+        let inode = fs.root_inode().create("f", FileType::File, 0o644).unwrap();
+        let file = File::new(inode, OpenFlags::RDWR, alloc::string::String::from("/f"));
+        let meta = file.metadata().unwrap();
+        let key = (meta.dev, meta.inode);
+        assert!(setlk(key, &req(true, 0, 10, 7_001), false).unwrap());
+        assert!(setlk(key, &req(true, 20, 30, 7_002), false).unwrap());
+        release_on_close(&*file, 7_001);
+        assert_eq!(ranges(key), alloc::vec![(true, 20, 30)]);
+        release_on_close(&*file, 7_002);
+        assert!(ranges(key).is_empty());
     }
 
     #[test]

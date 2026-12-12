@@ -176,6 +176,7 @@ fn a_process_is_let_into_its_own_fd_directory_only() {
     let fd_of = |proc: &Arc<Process>| -> Arc<dyn INode> {
         Arc::new(ProcSelfFdDir {
             process: proc.clone(),
+            listing: Default::default(),
         })
     };
     let denied: LxResult = Err(LxError::EACCES);
@@ -186,6 +187,7 @@ fn a_process_is_let_into_its_own_fd_directory_only() {
     );
     let fdinfo: Arc<dyn INode> = Arc::new(ProcFdInfoDir {
         process: mine.clone(),
+        listing: Default::default(),
     });
     assert_eq!(fd_permission(denied.clone(), &fdinfo, &mine), denied);
     // Anything but a refusal of permission stands.

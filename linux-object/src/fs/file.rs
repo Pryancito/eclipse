@@ -1801,7 +1801,9 @@ impl File {
         if !flags.readable() {
             return Err(LxError::EBADF);
         }
-        if let Some(entry) = super::served::entry_at(&*inode, offset) {
+        let by_place = super::served::entry_at(&*inode, offset)
+            .or_else(|| super::procfs::root_entry_at(&*inode, offset));
+        if let Some(entry) = by_place {
             let (meta, name, next) = entry?;
             self.inner.write().offset = next as u64;
             return Ok((meta, name));

@@ -52,8 +52,16 @@ pub const VALID_SIGSTACK_FLAGS: SignalStackFlags = SignalStackFlags::from_bits_t
 pub struct SignalStack {
     pub sp: usize,
     pub flags: SignalStackFlags,
+    /// The hole between the `int ss_flags` and the `size_t ss_size` on a
+    /// 64-bit target, spelt out so a `stack_t` copied out to userspace
+    /// (`sigaltstack`'s old value, a frame's `uc_stack`) carries zeros and
+    /// not kernel stack bytes. Always zeros.
+    pub pad: [u8; SIGSTACK_PAD],
     pub size: usize,
 }
+
+/// Bytes of padding after `ss_flags` in the native `stack_t`.
+pub const SIGSTACK_PAD: usize = core::mem::size_of::<usize>() - 4;
 
 impl Default for SignalStack {
     fn default() -> Self {
@@ -62,6 +70,7 @@ impl Default for SignalStack {
             sp: 0,
             flags: SignalStackFlags::DISABLE,
             size: 0,
+            pad: Default::default(),
         }
     }
 }
@@ -182,6 +191,8 @@ impl SignalStack {
     /// may have freed; `SS_ONSTACK` is a report, never stored.
     pub fn as_installed(&self) -> SignalStack {
         let mut out = *self;
+        // Whatever the caller had in the hole is not ours to hand back.
+        out.pad = Default::default();
         out.flags.remove(SignalStackFlags::ONSTACK);
         if out.flags.contains(SignalStackFlags::DISABLE) {
             out.sp = 0;
@@ -200,6 +211,7 @@ impl SignalStack {
     /// always answers `SS_DISABLE` tells every one of them the slot is free.
     pub fn as_reported_from(&self, sp: usize) -> SignalStack {
         let mut out = *self;
+        out.pad = Default::default();
         out.flags
             .remove(SignalStackFlags::ONSTACK | SignalStackFlags::DISABLE);
         if self.size == 0 || self.flags.contains(SignalStackFlags::DISABLE) {
@@ -451,6 +463,7 @@ mod sigaltstack_tests {
             sp: BASE,
             flags: SignalStackFlags::empty(),
             size: SIZE,
+            pad: Default::default(),
         }
     }
 
@@ -514,6 +527,7 @@ mod sigaltstack_tests {
             sp: BASE,
             flags: SignalStackFlags::empty(),
             size: 0,
+            pad: Default::default(),
         };
         assert!(!empty.usable_from(0x1000));
         assert!(empty
@@ -666,6 +680,7 @@ mod sigaltstack_tests {
             sp: 0x1000_0000,
             flags: SignalStackFlags::empty(),
             size: SIZE,
+            pad: Default::default(),
         };
         task.restore_from_frame(doctored, BASE + SIZE / 2);
         assert_eq!(task, alt(), "a frame changed the stack the handler runs on");
@@ -681,6 +696,7 @@ mod sigaltstack_tests {
             sp: 0x1000_0000,
             flags: raw_flags(0x40),
             size: SIZE,
+            pad: Default::default(),
         };
         task.restore_from_frame(bad_flags, 0xffff_0000);
         assert_eq!(task, alt(), "unknown flags were installed");
@@ -688,6 +704,7 @@ mod sigaltstack_tests {
             sp: 0x1000_0000,
             flags: SignalStackFlags::empty(),
             size: MIN_SIGSTACK_SIZE - 1,
+            pad: Default::default(),
         };
         task.restore_from_frame(too_small, 0xffff_0000);
         assert_eq!(task, alt(), "a stack under MINSIGSTKSZ was installed");
@@ -696,6 +713,7 @@ mod sigaltstack_tests {
             sp: 0x1000_0000,
             flags: SignalStackFlags::DISABLE,
             size: SIZE,
+            pad: Default::default(),
         };
         task.restore_from_frame(disable, 0xffff_0000);
         assert_eq!(task, SignalStack::disabled());
@@ -768,6 +786,7 @@ mod sigaltstack_tests {
             sp: 0x1122_3344_5566_7788,
             flags: SignalStackFlags::ONSTACK,
             size: 0x99aa_bbcc_ddee_ff00,
+            pad: Default::default(),
         };
         let bytes: [u8; 24] = unsafe { core::mem::transmute(s) };
         let word = |at: usize| {

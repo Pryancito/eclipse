@@ -301,6 +301,7 @@ fn a_process_searches_its_own_fd_directory_whatever_its_owner() {
     .unwrap();
     let dir = super::super::proc_self::ProcSelfFdDir {
         process: process.clone(),
+        listing: Default::default(),
     };
     let mut meta = dir.metadata().unwrap();
     meta.mode = 0o500;

@@ -53,9 +53,12 @@ fn the_files_of_a_process_but_cmdline_and_environ_have_no_end() {
         .linux()
         .add_file(EventFd::new(0, OpenFlags::RDWR))
         .unwrap();
-    let info = ProcFdInfoDir { process: proc }
-        .find(&alloc::format!("{}", i32::from(fd)))
-        .unwrap();
+    let info = ProcFdInfoDir {
+        process: proc,
+        listing: Default::default(),
+    }
+    .find(&alloc::format!("{}", i32::from(fd)))
+    .unwrap();
     assert_eq!(from_the_end(info, 0), None, "fdinfo");
     for name in ["cmdline", "environ"] {
         assert_eq!(
