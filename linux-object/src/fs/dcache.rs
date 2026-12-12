@@ -30,10 +30,13 @@
 //! [`epoch`] moves on with every change of either kind: a walk publishes
 //! its answer only if nothing changed while it ran.
 
+use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::hash::BuildHasher;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use hashbrown::hash_map::RawEntryMut;
 use hashbrown::HashMap;
 use lock::Mutex;
 use rcore_fs::vfs::{INode, Walked};
@@ -80,7 +83,18 @@ type Dep = (usize, usize, String);
 /// names that differ only in case are one name here. On a filesystem that
 /// tells them apart that only drops an entry more than needed.
 fn dep(dev: usize, inode: usize, name: &str) -> Dep {
-    (dev, inode, name.to_lowercase())
+    (dev, inode, lower(name).into_owned())
+}
+
+/// `name` in lower case, copied only when it has an upper-case letter: most
+/// names have none, and [`Inner::insert`] looks up one for every component
+/// of every path it stores.
+fn lower(name: &str) -> Cow<'_, str> {
+    if name.is_ascii() && !name.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(name.to_lowercase())
+    }
 }
 
 /// An inode, the root the walk that found it started from, and its name
@@ -121,11 +135,13 @@ enum Slot {
 struct Inner {
     /// [`CLEARS`] the map contents belong to; a mismatch clears the map.
     clears: u64,
-    map: HashMap<String, Slot>,
+    map: HashMap<Arc<str>, Slot>,
     /// The paths whose walk looked each name up. Not kept exact: an entry
     /// dropped or put in again leaves its old paths here, and dropping a
-    /// path for one of them only costs a walk. Emptied with the map.
-    by_dep: HashMap<Dep, Vec<String>>,
+    /// path for one of them only costs a walk. Emptied with the map. The
+    /// path is the map's own key, shared: one allocation for a stored walk,
+    /// not one more for each name it looked up.
+    by_dep: HashMap<Dep, Vec<Arc<str>>>,
     /// How many paths `by_dep` holds, all lists together.
     indexed: usize,
 }
@@ -136,8 +152,8 @@ struct Inner {
 /// and syncs it, which on a served disk parks this task, and `CACHE` is an
 /// interrupts-off spin lock.
 struct Stale {
-    _map: HashMap<String, Slot>,
-    _by_dep: HashMap<Dep, Vec<String>>,
+    _map: HashMap<Arc<str>, Slot>,
+    _by_dep: HashMap<Dep, Vec<Arc<str>>>,
 }
 
 impl Inner {
@@ -214,7 +230,7 @@ pub fn invalidate_name(dir: &Arc<dyn INode>, name: &str) {
         match c.by_dep.remove(&dep) {
             Some(paths) => {
                 c.indexed -= paths.len();
-                paths.iter().filter_map(|p| c.map.remove(p)).collect()
+                paths.iter().filter_map(|p| c.map.remove(&**p)).collect()
             }
             None => Vec::new(),
         }
@@ -234,7 +250,7 @@ pub fn invalidate_name(dir: &Arc<dyn INode>, name: &str) {
 pub fn forget_where(which: &dyn Fn(&Arc<dyn INode>) -> bool) {
     let gone: Vec<Slot> = {
         let mut c = CACHE.lock();
-        let keys: Vec<String> = c
+        let keys: Vec<Arc<str>> = c
             .map
             .iter()
             .filter(|(_, slot)| match slot {
@@ -243,7 +259,7 @@ pub fn forget_where(which: &dyn Fn(&Arc<dyn INode>) -> bool) {
             })
             .map(|(k, _)| k.clone())
             .collect();
-        keys.iter().filter_map(|k| c.map.remove(k)).collect()
+        keys.iter().filter_map(|k| c.map.remove(&**k)).collect()
     };
     drop(gone);
 }
@@ -387,16 +403,37 @@ fn admit(seen: Option<u64>) -> (Option<lock::MutexGuard<'static, Inner>>, Option
 impl Inner {
     /// `slot` for `path`, found by looking `deps` up. The entry it replaced
     /// comes back, to be dropped with the lock let go (see [`Stale`]).
+    ///
+    /// It allocates the path once and a name only the first time it is a
+    /// dependency (or when it has an upper-case letter): a `stat` of a new
+    /// file stores a walk of every component of its path, and a copy of
+    /// the path and of each name for each of them made such a `stat` ~12 %
+    /// slower than before the index (#3138).
     #[must_use]
     fn insert(&mut self, path: &str, slot: Slot, deps: &[Dep]) -> Option<Slot> {
+        let path: Arc<str> = Arc::from(path);
         for (dev, inode, name) in deps {
-            self.by_dep
-                .entry(dep(*dev, *inode, name))
-                .or_default()
-                .push(String::from(path));
+            let name = lower(name);
+            // `(usize, usize, &str)` hashes as `Dep` does, so an index entry
+            // that exists is found without a `Dep` made to ask for it.
+            let hash = self.by_dep.hasher().hash_one((*dev, *inode, &*name));
+            match self
+                .by_dep
+                .raw_entry_mut()
+                .from_hash(hash, |(d, i, n)| d == dev && i == inode && *n == *name)
+            {
+                RawEntryMut::Occupied(mut e) => e.get_mut().push(path.clone()),
+                RawEntryMut::Vacant(e) => {
+                    e.insert_hashed_nocheck(
+                        hash,
+                        (*dev, *inode, name.into_owned()),
+                        alloc::vec![path.clone()],
+                    );
+                }
+            }
             self.indexed += 1;
         }
-        self.map.insert(String::from(path), slot)
+        self.map.insert(path, slot)
     }
 }
 
