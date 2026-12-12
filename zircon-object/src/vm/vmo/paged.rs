@@ -796,7 +796,19 @@ impl VMObjectPaged {
     /// another thread commits, writes or drops while the copy is under way
     /// lands in the child as it was when its turn came, which is all a fork
     /// racing its own threads can ask for.
-    fn fork_copy(&self) -> ZxResult<Arc<Self>> {
+    ///
+    /// That holds page by page only if nothing writes a page WHILE it is
+    /// copied. The kernel's own writes take the family lock, but a sibling
+    /// thread stores through its PTE with no lock at all, so with
+    /// `racing_writers` (the parent has other threads) the copy runs inside a
+    /// `cow_fault_seq` window with WRITE dropped from every mapping first, as
+    /// `create_child` and `fork_share` do: a store faults and retries until
+    /// the copy is done, then gets its PTE back. Without it a `memcpy`
+    /// stretched by an interrupt or a preempted vCPU handed the child a page
+    /// mixing writer passes hundreds apart -- a state the parent's page never
+    /// held (`fork-hammer` P7, "HOT page BAD CONTENT"). A parent alone in its
+    /// address space has no such writer and skips the PTE pass.
+    fn fork_copy(&self, racing_writers: bool) -> ZxResult<Arc<Self>> {
         fn may_copy(inner: &VMObjectPagedInner) -> ZxResult {
             if !matches!(inner.type_, VMOType::Origin)
                 || inner.parent.is_some()
@@ -808,6 +820,24 @@ impl VMObjectPaged {
             }
             Ok(())
         }
+        let _writers_stopped = if racing_writers {
+            let (mappings, size, guard) = loop {
+                let inner = self.get_inner();
+                may_copy(&inner)?;
+                if let Some(guard) = CowFaultSeqGuard::try_begin(&self.cow_fault_seq) {
+                    let (mappings, _) = inner.collect_live_mappings();
+                    break (mappings, inner.size, guard);
+                }
+                drop(inner);
+                core::hint::spin_loop();
+            };
+            for map in mappings {
+                map.range_change_blocking(0, pages(size), RangeChangeOp::RemoveWrite);
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let mut frames = BTreeMap::new();
         let mut next = 0;
         let (size, source, cache) = loop {
@@ -2037,8 +2067,8 @@ impl VMObjectTrait for VMObjectPaged {
         self.get_inner().source.is_some()
     }
 
-    fn fork_copy(&self) -> ZxResult<Arc<dyn VMObjectTrait>> {
-        VMObjectPaged::fork_copy(self).map(|v| v as Arc<dyn VMObjectTrait>)
+    fn fork_copy(&self, racing_writers: bool) -> ZxResult<Arc<dyn VMObjectTrait>> {
+        VMObjectPaged::fork_copy(self, racing_writers).map(|v| v as Arc<dyn VMObjectTrait>)
     }
 
     fn fork_share(&self) -> ZxResult<Arc<dyn VMObjectTrait>> {

@@ -287,7 +287,11 @@ pub trait VMObjectTrait: Sync + Send {
     /// the same backing source, or demand-zero). Implementations that cannot
     /// guarantee those semantics return `NOT_SUPPORTED` and the caller falls
     /// back to an eager full copy.
-    fn fork_copy(&self) -> ZxResult<Arc<dyn VMObjectTrait>> {
+    ///
+    /// `racing_writers`: other threads may be storing to the object's pages
+    /// through their PTEs while it is copied; they have to be stopped first,
+    /// or a page is copied half before and half after their stores.
+    fn fork_copy(&self, _racing_writers: bool) -> ZxResult<Arc<dyn VMObjectTrait>> {
         Err(ZxError::NOT_SUPPORTED)
     }
 
@@ -1204,7 +1208,15 @@ impl VmObject {
     /// `NOT_SUPPORTED` when the backing object cannot provide those semantics,
     /// in which case the caller must do an eager full copy.
     pub fn fork_copy(self: &Arc<Self>) -> ZxResult<Arc<Self>> {
-        self.forked(self.trait_.fork_copy()?)
+        self.forked(self.trait_.fork_copy(false)?)
+    }
+
+    /// [`Self::fork_copy`] for a parent with other threads, which may be
+    /// writing the pages through their mappings while they are copied: every
+    /// page reaches the child as the parent held it at one instant (see
+    /// [`VMObjectTrait::fork_copy`]).
+    pub fn fork_copy_racing_writers(self: &Arc<Self>) -> ZxResult<Arc<Self>> {
+        self.forked(self.trait_.fork_copy(true)?)
     }
 
     /// [`Self::fork_copy`] sharing the committed frames copy-on-write (see

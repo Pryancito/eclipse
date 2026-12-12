@@ -2344,6 +2344,9 @@ impl VmAddressRegion {
         // The gather window is opened on the PARENT's page table, which is where
         // the write-protection happens; the child's is untouched by it (and
         // needs no shootdown at all — no CPU has ever had it loaded).
+        // Not alone: other threads may store to pages while an eager copy reads
+        // them, and it has to stop them first (`VMObjectTrait::fork_copy`).
+        let racing_writers = !gather_shootdowns;
         let gather_shootdowns = gather_shootdowns && FORK_GATHER.load(Ordering::Relaxed);
         if gather_shootdowns {
             src.page_table.lock().set_gather(true);
@@ -2365,7 +2368,7 @@ impl VmAddressRegion {
         let mut cow_cache: BTreeMap<u64, Arc<VmObject>> = BTreeMap::new();
         for map in src_mappings.into_iter() {
             match map
-                .clone_map(self.page_table.clone(), &mut cow_cache)
+                .clone_map(self.page_table.clone(), &mut cow_cache, racing_writers)
                 .and_then(|mapping| {
                     let t0 = kernel_hal::timer::timer_now().as_nanos() as u64;
                     let r = mapping.map_committed();
@@ -2708,6 +2711,15 @@ fn apply_range_change_locked(
         for i in (start - vmo_page)..(end - vmo_page) {
             match op {
                 RangeChangeOp::RemoveWrite => {
+                    // Already read-only: whoever took WRITE away flushed
+                    // before its syscall returned, so no CPU holds a writable
+                    // entry and no shootdown is owed. A multithreaded fork
+                    // paid one per eager-copied object even when the last
+                    // fork had left them all read-only (P7: 2x the time).
+                    match pg_table.query(inner.addr + i * PAGE_SIZE) {
+                        Ok((_, flags, _)) if flags.contains(MMUFlags::WRITE) => {}
+                        _ => continue,
+                    }
                     let mut new_flag = inner.flags[i];
                     new_flag.remove(MMUFlags::WRITE);
                     if pg_table
@@ -3941,6 +3953,7 @@ impl VmMapping {
         &self,
         page_table: Arc<Mutex<dyn GenericPageTable>>,
         cow_cache: &mut BTreeMap<u64, Arc<VmObject>>,
+        racing_writers: bool,
     ) -> ZxResult<Arc<Self>> {
         let _phase = ForkPhase::start();
         // Fast path: copy only the pages the parent has actually committed.
@@ -4000,7 +4013,7 @@ impl VmMapping {
             let child = if let Some(cow) = self.try_cow_child_timed() {
                 cow
             } else {
-                self.fork_eager_copy()?
+                self.fork_eager_copy(racing_writers)?
             };
             // The same memory under the same name: a fork child's
             // `/proc/<pid>/maps` showed every private row as anonymous, its
@@ -4025,13 +4038,15 @@ impl VmMapping {
     /// VMO with more than one mapper). Factored out of `clone_map` so the
     /// per-VMO dedup cache can wrap it — the many-mappings-over-one-VMO case
     /// lands here, and copying the whole VMO once per mapping is O(M²).
-    fn fork_eager_copy(&self) -> ZxResult<Arc<VmObject>> {
+    fn fork_eager_copy(&self, racing_writers: bool) -> ZxResult<Arc<VmObject>> {
         let eager_t0 = kernel_hal::timer::timer_now().as_nanos() as u64;
         FORK_EAGER_MAPPINGS.fetch_add(1, Ordering::Relaxed);
         FORK_EAGER_BYTES.fetch_add(self.vmo.len() as u64, Ordering::Relaxed);
         let _eager = EagerPhase(eager_t0);
         let forked = if FLAT_COW_FORK.load(Ordering::Relaxed) {
             self.vmo.fork_share()
+        } else if racing_writers {
+            self.vmo.fork_copy_racing_writers()
         } else {
             self.vmo.fork_copy()
         };
@@ -4228,6 +4243,9 @@ mod resident_tests;
 
 #[cfg(test)]
 mod fork_name_tests;
+
+#[cfg(test)]
+mod fork_writers_tests;
 
 #[cfg(test)]
 mod range_allows_tests;
