@@ -580,11 +580,18 @@ pub(crate) fn note_active_vmtoken_on(cpu: usize, token: usize) {
     }
 }
 
-/// Mark this CPU as ready to service TLB-shootdown IPIs. Called once, when the
-/// CPU enters its executor loop with interrupts enabled.
+/// Mark this CPU as ready to service TLB-shootdown IPIs. Called once, on the
+/// CPU itself, when it enters its executor loop with interrupts enabled.
+///
+/// Until the bit is set every shootdown leaves this CPU out, so a kernel
+/// mapping it cached and that was changed in the meantime would stay in its
+/// TLB for good. A full local flush AFTER the bit is visible covers every
+/// shootdown that skipped it; any later one targets it. (Kernel mappings are
+/// never global, so the CR3 reload drops them too.)
 pub fn mark_cpu_ipi_ready(logical_id: usize) {
     if logical_id < MAX_CORE_NUM {
-        IPI_READY.fetch_or(1u64 << logical_id, Ordering::Release);
+        IPI_READY.fetch_or(1u64 << logical_id, Ordering::SeqCst);
+        crate::vm::flush_tlb(None);
     }
 }
 
