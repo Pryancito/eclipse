@@ -195,8 +195,23 @@ fn current_process() -> Option<Arc<Process>> {
 /// With no current thread there is no caller to judge: that is the kernel
 /// reading its own procfs, never userspace, so it goes through. Refusing
 /// instead would make a kernel-side read of `/proc/self/exe` fail.
-fn may_read_innards_of(target: &Process) -> bool {
+pub(super) fn may_read_innards_of(target: &Process) -> bool {
     may_read_innards_between(current_process().as_ref(), target)
+}
+
+/// [`may_read_innards_of`] as an answer: `EACCES` when the caller may not.
+///
+/// Asked again on every use of an fd/fdinfo directory or a cwd/root/exe
+/// link, and not only when it is opened (`proc_fd_access_allowed`): a
+/// descriptor of `/proc/<pid>/fd` taken while the target was the caller's
+/// own kept listing and reopening its files after it exec'd a setuid
+/// program.
+pub(super) fn check_innards_of(target: &Process) -> Result<()> {
+    if may_read_innards_of(target) {
+        Ok(())
+    } else {
+        Err(FsError::NoPermission)
+    }
 }
 
 /// [`may_read_innards_of`] with the caller as an argument.

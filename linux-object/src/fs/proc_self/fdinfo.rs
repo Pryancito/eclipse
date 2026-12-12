@@ -87,6 +87,7 @@ impl INode for ProcFdInfoDir {
             ".." => Ok(crate::fs::procfs::pid_dir_inode(self.process.id())),
             _ => {
                 let fd = FileDesc::try_from(name).map_err(|_| FsError::EntryNotFound)?;
+                crate::fs::procfs::check_innards_of(&self.process)?;
                 self.process
                     .try_linux()
                     .ok_or(FsError::EntryNotFound)?
@@ -132,6 +133,7 @@ pub struct FdInfo {
 
 impl FdInfo {
     fn render(&self) -> Result<String> {
+        crate::fs::procfs::check_innards_of(&self.process)?;
         let linux = self.process.try_linux().ok_or(FsError::EntryNotFound)?;
         let file = linux
             .get_file_like(self.fd)

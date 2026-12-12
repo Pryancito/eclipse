@@ -102,6 +102,7 @@ impl INode for ProcSelfFdDir {
             ".." => Ok(super::procfs::pid_dir_inode(self.process.id())),
             _ => {
                 let fd = name.parse::<i32>().map_err(|_| FsError::EntryNotFound)?;
+                super::procfs::check_innards_of(&self.process)?;
                 let file = self
                     .process
                     .try_linux()
@@ -139,6 +140,7 @@ impl INode for ProcSelfFdDir {
             1 => return Ok("..".to_string()),
             _ => {}
         }
+        super::procfs::check_innards_of(&self.process)?;
         let files = self
             .process
             .try_linux()
@@ -300,6 +302,7 @@ impl ProcessLink {
 
     fn lead(&self) -> Result<(Arc<dyn INode>, String)> {
         let proc = crate::process::find_task(self.pid as _).ok_or(FsError::EntryNotFound)?;
+        super::procfs::check_innards_of(&proc)?;
         let lp = proc.try_linux().ok_or(FsError::EntryNotFound)?;
         let root = lp.root_inode();
         let path = match self.held {
@@ -383,6 +386,8 @@ impl INode for FdObject {
 
 #[cfg(test)]
 mod fd_link_tests;
+#[cfg(test)]
+mod innards_recheck_tests;
 
 #[cfg(test)]
 mod proc_self_fd_tests {
