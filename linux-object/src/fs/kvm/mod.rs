@@ -529,6 +529,7 @@ impl VmFd {
         let mut hw = hw;
         let kick = Arc::new(AtomicBool::new(false));
         hw.set_kick(kick.clone());
+        let tag = hw.tag();
         let run = VmObject::new_paged(VCPU_MMAP_SIZE / PAGE_SIZE);
         ids.push(id as u32);
         let v = Arc::new_cyclic(|me| VcpuFd {
@@ -548,6 +549,7 @@ impl VmFd {
             apic: Mutex::new(Lapic::new(id as u32)),
             wake: EventBus::new(),
             kick,
+            tag,
             timer: Mutex::new(None),
             me: me.clone(),
         });
@@ -1115,6 +1117,8 @@ pub struct VcpuFd {
     wake: Arc<Mutex<EventBus>>,
     /// Stops the next guest entry (see `Vcpu::set_kick`).
     kick: Arc<AtomicBool>,
+    /// The hardware vCPU's tag, to kick only the CPU it runs on.
+    tag: u64,
     /// The host timer of the APIC timer.
     timer: Mutex<Option<kernel_hal::deadline::TimerId>>,
     me: Weak<VcpuFd>,
@@ -1269,7 +1273,7 @@ impl VcpuFd {
     fn kick_me(&self) {
         self.kick.store(true, Ordering::SeqCst);
         self.wake.lock().set(Event::READABLE);
-        self.vm.guest.tlb().kick_running();
+        self.vm.guest.tlb().kick_vcpu(self.tag);
     }
 
     /// Set the host timer for the APIC timer as `a` has it now (call with
