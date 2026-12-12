@@ -65,6 +65,21 @@ trap_from_user:
     # `t1` still holds the sstatus just read, and the branch below reuses it
     # for the SPP test, so `fcsr` goes through `t0`, which is free now that
     # the saved sp is in the frame.
+    #
+    # Only for a trap from user mode. A trap from the kernel interrupts code
+    # that has no floating-point state of its own: the kernel is built
+    # soft-float (`zCore/riscv64.json`: no F/D, lp64), so neither the
+    # interrupted code nor `trap_handler` runs an `f` instruction; the only
+    # hand-written ones are this file's and the vCPU switch's, and both run
+    # with `SIE` clear (`enter_uspace` masks interrupts before `run_user`,
+    # the vCPU entry before its switch) and touch only kernel memory, so no
+    # kernel-mode trap lands inside them. What the `f` registers hold when the
+    # kernel is interrupted is the last user context's state, which its own
+    # trap already saved into its `UserContext`, and `run_user` reloads every
+    # context's own before it returns to user mode. Saving and restoring them
+    # here was 66 memory operations on every timer tick and IPI for nothing.
+    andi t0, t1, 1 << 8
+    bnez t0, .Lskip_fp_save
     STORE_FP f0, 34
     STORE_FP f1, 35
     STORE_FP f2, 36
@@ -102,6 +117,7 @@ trap_from_user:
     frcsr t0
     .option pop
     STORE_SP t0, 66
+.Lskip_fp_save:
 .endif
 
     andi t1, t1, 1 << 8     # sstatus.SPP = 1
@@ -172,6 +188,13 @@ trap_return:
     # is written: these instructions need THIS hart's `FS`, which the kernel
     # has set, not the one the frame is about to install. Restoring after the
     # write would fault for any context whose own `FS` is Off.
+    #
+    # Not for a frame going back to the kernel (`SPP` set in the sstatus it
+    # carries): the entry saved nothing there, see above. `run_user` reaches
+    # this with a user context, whose `SPP` is clear.
+    LOAD_SP t0, 32
+    andi t0, t0, 1 << 8
+    bnez t0, .Lskip_fp_restore
     LOAD_SP t0, 66
     .option push
     .option arch, +f
@@ -209,6 +232,7 @@ trap_return:
     LOAD_FP f29, 63
     LOAD_FP f30, 64
     LOAD_FP f31, 65
+.Lskip_fp_restore:
 .endif
     LOAD_SP t0, 32          # t0 = sstatus
     LOAD_SP t1, 33          # t1 = sepc
