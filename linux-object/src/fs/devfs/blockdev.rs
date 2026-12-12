@@ -469,6 +469,10 @@ impl BlockScheme for PartitionBlock {
     fn logical_block_size(&self) -> usize {
         self.parent.logical_block_size()
     }
+
+    fn max_transfer(&self) -> Option<usize> {
+        self.parent.max_transfer()
+    }
 }
 
 /// The unit `block_id`, `block_count` and every value this module returns are

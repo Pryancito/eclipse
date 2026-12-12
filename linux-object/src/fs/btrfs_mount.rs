@@ -18,7 +18,7 @@ use rcore_fs::vfs::{
 };
 use zcore_drivers::scheme::BlockScheme;
 
-use super::block_mount::{backend_size, device_from_backend, MountBackend};
+use super::block_mount::{backend_max_transfer, backend_size, device_from_backend, MountBackend};
 
 /// Adapter: rcore-fs `Device` (+ explicit size) → `btrfs::BlockDevice`, and
 /// `eclipsefs::BlockDevice` too (see `eclipsefs_mount`): both crates take the
@@ -46,6 +46,8 @@ const IO_RETRIES: usize = 5;
 /// Cap one backend transfer to a moderate size so block drivers that reject
 /// very large requests don't fail a whole btrfs operation.
 const IO_CHUNK_BYTES: usize = 128 * 1024;
+/// The most a disk's own word ([`DevAdapter::for_backend`]) raises that to.
+const IO_CHUNK_MAX: usize = 4 * 1024 * 1024;
 /// Smallest transfer the shrink-on-error fallback drops to before giving up.
 /// Some controllers / DMA paths reject (or intermittently fail) a large
 /// request but accept smaller ones. The large requests only happen while
@@ -56,11 +58,24 @@ const IO_CHUNK_BYTES: usize = 128 * 1024;
 const IO_MIN_BYTES: usize = 512;
 
 impl DevAdapter {
-    pub(super) fn new(inner: Arc<dyn rcore_fs::dev::Device>, size: u64) -> Self {
+    /// The adapter for `backend`'s disk: transfers as long as the disk says
+    /// it takes in one go ([`backend_max_transfer`]), between
+    /// `IO_CHUNK_BYTES` and `IO_CHUNK_MAX`, and `IO_CHUNK_BYTES` when it
+    /// says nothing. A disk served by a process has a 1 MiB window in 16
+    /// slots: 128 KiB at a time, each waiting for the one before, used two
+    /// slots and wrote 157 MB/s to an NVMe.
+    pub(super) fn for_backend(
+        inner: Arc<dyn rcore_fs::dev::Device>,
+        size: u64,
+        backend: &MountBackend,
+    ) -> Self {
+        let cap = backend_max_transfer(backend).map_or(IO_CHUNK_BYTES, |n| {
+            n.clamp(IO_CHUNK_BYTES, IO_CHUNK_MAX) / 512 * 512
+        });
         Self {
             inner,
             size,
-            max_xfer: AtomicUsize::new(IO_CHUNK_BYTES),
+            max_xfer: AtomicUsize::new(cap),
         }
     }
 
@@ -333,7 +348,8 @@ impl BtrfsMountFs {
         apply_sb_csum_option();
         let size = backend_size(backend)?;
         let device = device_from_backend(backend)?;
-        let adapter: Arc<dyn btrfs::BlockDevice> = Arc::new(DevAdapter::new(device, size));
+        let adapter: Arc<dyn btrfs::BlockDevice> =
+            Arc::new(DevAdapter::for_backend(device, size, backend));
         warn!(
             "btrfs: mounting, device size = {:#x} ({} MiB), read_only={}",
             size,
@@ -1003,6 +1019,55 @@ mod dev_adapter_tests {
             max_xfer: AtomicUsize::new(IO_CHUNK_BYTES),
         };
         (disk, adapter)
+    }
+
+    /// A disk that only says how long a transfer it takes in one go.
+    struct Says(Option<usize>);
+    impl zcore_drivers::scheme::Scheme for Says {
+        fn name(&self) -> &str {
+            "says"
+        }
+    }
+    impl zcore_drivers::scheme::BlockScheme for Says {
+        fn read_block(&self, _: usize, _: &mut [u8]) -> zcore_drivers::DeviceResult {
+            Err(zcore_drivers::DeviceError::IoError)
+        }
+        fn write_block(&self, _: usize, _: &[u8]) -> zcore_drivers::DeviceResult {
+            Err(zcore_drivers::DeviceError::IoError)
+        }
+        fn flush(&self) -> zcore_drivers::DeviceResult {
+            Ok(())
+        }
+        fn block_count(&self) -> usize {
+            2048
+        }
+        fn max_transfer(&self) -> Option<usize> {
+            self.0
+        }
+    }
+
+    #[test]
+    /// A disk that takes 1 MiB in one go gets 1 MiB commands: a long write
+    /// goes out in as few as that allows. One that says nothing keeps the
+    /// old cap, and what a disk says is held between that and `IO_CHUNK_MAX`.
+    fn the_cap_is_what_the_disk_takes_in_one_go() {
+        let cap = |says| {
+            let backend = MountBackend::Block(Arc::new(Says(says)));
+            let adapter = DevAdapter::for_backend(FakeDisk::new(4096), 4096, &backend);
+            adapter.max_xfer.load(Ordering::Relaxed)
+        };
+        assert_eq!(cap(None), IO_CHUNK_BYTES);
+        assert_eq!(cap(Some(1024 * 1024)), 1024 * 1024);
+        assert_eq!(cap(Some(4096)), IO_CHUNK_BYTES);
+        assert_eq!(cap(Some(1 << 30)), IO_CHUNK_MAX);
+        assert_eq!(cap(Some(1024 * 1024 + 100)), 1024 * 1024, "whole sectors");
+
+        const LEN: usize = 4 * 1024 * 1024;
+        let disk = FakeDisk::new(LEN);
+        let backend = MountBackend::Block(Arc::new(Says(Some(1024 * 1024))));
+        let adapter = DevAdapter::for_backend(disk.clone(), LEN as u64, &backend);
+        adapter.write_at(0, &vec![7u8; 3 * 1024 * 1024]).unwrap();
+        assert_eq!(disk.sizes(), vec![1024 * 1024; 3]);
     }
 
     /// What a healthy disk holds at `[offset, offset + len)`.

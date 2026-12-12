@@ -925,6 +925,15 @@ pub fn backend_size(backend: &MountBackend) -> VfsResult<u64> {
     }
 }
 
+/// The largest transfer the mount's disk wants in one request, if it says
+/// ([`BlockScheme::max_transfer`]): a file has no say.
+pub fn backend_max_transfer(backend: &MountBackend) -> Option<usize> {
+    match backend {
+        MountBackend::Block(block) => block.max_transfer(),
+        MountBackend::File(_) => None,
+    }
+}
+
 pub fn device_from_backend(backend: &MountBackend) -> VfsResult<Arc<dyn Device>> {
     let (raw, size_bytes): (Arc<dyn Device>, usize) = match backend {
         MountBackend::Block(block) => (

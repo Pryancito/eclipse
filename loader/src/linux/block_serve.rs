@@ -1320,6 +1320,13 @@ impl BlockScheme for ServedDisk {
         }))
     }
 
+    /// The whole window: a request that long goes out on every slot at
+    /// once.
+    fn max_transfer(&self) -> Option<usize> {
+        let link = self.link();
+        Some(link.slots * link.slot_len)
+    }
+
     fn flush(&self) -> DeviceResult {
         // The driver answers a write once the device has taken it, which
         // with a write cache is before it is on the disk: this is what puts
@@ -1474,6 +1481,15 @@ mod tests {
         let (ours, drivers) = Fifo::create(SLOTS, BLOCK_MSG);
         let window = VmObject::new_paged(SLOTS);
         (Arc::new(Link::new(ours, window, sectors).unwrap()), drivers)
+    }
+
+    #[test]
+    fn a_disk_takes_its_whole_window_in_one_go() {
+        // What DevAdapter cuts a long transfer into: one request on every
+        // slot, not two slots' worth waiting for each other.
+        let (first, _end) = link(64);
+        let (disk, _) = ServedDisk::new(first, DISK_KINDS[0].1);
+        assert_eq!(disk.max_transfer(), Some(SLOTS * 4096));
     }
 
     #[test]
