@@ -17,6 +17,10 @@ use linux_object::{
 /// and `sendmsg` before they touch the socket.
 mod hunter_firewall;
 
+/// AF_UNIX pathnames: absolute registry keys, the socket's node, and the
+/// permission to reach it.
+mod unix_path;
+
 /// `socket`/`socketpair` of a type or family that is not served.
 #[cfg(test)]
 mod socket_create_tests;
@@ -787,6 +791,10 @@ impl Syscall<'_> {
 
         if let Endpoint::Unix(path) = &endpoint {
             if let Ok(client) = file_like.clone().downcast_arc::<UnixSocketState>() {
+                // The name as the registry keys it, once the caller may
+                // reach the socket's node (`unix_find_bsd`).
+                let key = self.unix_reach(path)?;
+                let path = &key;
                 // A datagram socket's connect only names a default
                 // destination (`unix_dgram_connect`): no listener, no accept.
                 if client.sock_type() == SocketType::SOCK_DGRAM {
@@ -1280,7 +1288,7 @@ impl Syscall<'_> {
                 sockaddr_to_endpoint(read_sockaddr(dest_addr.as_addr(), addrlen)?, addrlen)?;
             info!("sys_sendto: sockfd:{:?}, endpoint:{:?}", sockfd, endpoint);
             self.hunter_net_gate(NetDirection::Out, &endpoint).await?;
-            Some(endpoint)
+            Some(self.unix_reach_endpoint(endpoint)?)
         };
         // Return the socket's ACTUAL queued byte count, not the full requested
         // `len`. TCP `write()` can perform a short write (queues min(len, free TX
@@ -1468,7 +1476,7 @@ impl Syscall<'_> {
             let endpoint =
                 sockaddr_to_endpoint(read_sockaddr(hdr.msg_name.as_addr(), namelen)?, namelen)?;
             self.hunter_net_gate(NetDirection::Out, &endpoint).await?;
-            Some(endpoint)
+            Some(self.unix_reach_endpoint(endpoint)?)
         } else {
             None
         };
@@ -1702,40 +1710,23 @@ impl Syscall<'_> {
         let proc = self.linux_process();
         if let Endpoint::Unix(path) = &endpoint {
             if !path.is_empty() {
-                // Abstract-namespace sockets (leading NUL, e.g. X11's
-                // `\0/tmp/.X11-unix/X0`) live only in the in-kernel registry and
-                // have no filesystem node; only pathname sockets get a node.
-                let is_abstract = path.starts_with('\0');
-                if !is_abstract {
-                    let (dir_path, file_name) = split_path(path);
-                    match proc.lookup_inode_at(FileDesc::CWD, dir_path, true) {
-                        Ok(dir_inode) => {
-                            if dir_inode.find(file_name).is_err() {
-                                if let Err(err) = dir_inode.create(
-                                    file_name,
-                                    linux_object::fs::vfs::FileType::Socket,
-                                    0o666,
-                                ) {
-                                    warn!(
-                                        "sys_bind: unable to create unix socket node {:?}: {:?}; continuing with in-kernel registration only",
-                                        file_name, err
-                                    );
-                                } else {
-                                    linux_object::fs::dcache_invalidate_name(&dir_inode, file_name);
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            warn!(
-                                "sys_bind: unable to lookup unix socket directory {:?}: {:?}; continuing with in-kernel registration only",
-                                dir_path, err
-                            );
-                        }
-                    }
-                }
-
+                // A pathname is keyed from the root, whatever the working
+                // directory, and gets its node in the filesystem; an
+                // abstract name (leading NUL, e.g. X11's
+                // `\0/tmp/.X11-unix/X0`) lives in the registry alone.
+                let key = self.unix_key(path);
                 let file_like = proc.get_file_like(sockfd.into())?;
                 if let Ok(unix) = file_like.clone().downcast_arc::<UnixSocketState>() {
+                    // `unix_bind`: already bound is `EINVAL`, before a node
+                    // is made for a name it will not get.
+                    if !unix.bound_path().is_empty() {
+                        return Err(LxError::EINVAL);
+                    }
+                    let (node, made) = if path.starts_with('\0') {
+                        (None, false)
+                    } else {
+                        self.unix_bind_node(&key)?
+                    };
                     // Checked, registered and recorded as one step, so two
                     // concurrent binds of one socket cannot both take a
                     // name; counted to the binder's user (`BindOwner`).
@@ -1743,7 +1734,12 @@ impl Syscall<'_> {
                         uid: proc.euid(),
                         privileged: proc.capable(linux_object::process::CAP_SYS_ADMIN),
                     };
-                    unix.bind_path(path.clone(), owner)?;
+                    if let Err(e) = unix.bind_path_at(key.clone(), owner, node) {
+                        if made {
+                            self.unix_unbind_node(&key);
+                        }
+                        return Err(e);
+                    }
                     return Ok(0);
                 }
             }

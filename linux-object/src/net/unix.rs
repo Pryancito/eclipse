@@ -182,6 +182,10 @@ struct UnixInner {
     /// setuid binary and be seen as root by a daemon that checks
     /// `SO_PEERCRED`.
     cred: Option<[u8; 12]>,
+    /// The `(dev, inode)` of the filesystem node `bind` made for this
+    /// socket's pathname, which a `connect` or `sendto` by that name must
+    /// find there: an unlinked or replaced node no longer reaches it.
+    fs_node: Option<(usize, usize)>,
     /// The peer's `cred` as it was when the two were wired: what
     /// `SO_PEERCRED` answers, even after the peer is gone.
     peer_cred: Option<[u8; 12]>,
@@ -444,6 +448,7 @@ impl Default for UnixSocketState {
                 write_closed: false,
                 owner_pid: 0,
                 cred: None,
+                fs_node: None,
                 peer_cred: None,
                 pending_fds: VecDeque::new(),
                 passcred: false,
@@ -835,6 +840,18 @@ impl UnixSocketState {
     /// `EINVAL` left its name in the registry pointing at the winner's
     /// socket, with a slot of the cap gone for as long as it lived.
     pub fn bind_path(self: &Arc<Self>, path: String, owner: BindOwner) -> LxResult<()> {
+        self.bind_path_at(path, owner, None)
+    }
+
+    /// [`Self::bind_path`] for a pathname whose filesystem node `bind`
+    /// made: `fs_node` is recorded in the same step, so no `connect` finds
+    /// the name without it.
+    pub fn bind_path_at(
+        self: &Arc<Self>,
+        path: String,
+        owner: BindOwner,
+        fs_node: Option<(usize, usize)>,
+    ) -> LxResult<()> {
         let mut registry = REGISTRY.lock();
         let mut inner = self.inner.lock();
         if !inner.path.is_empty() {
@@ -842,7 +859,13 @@ impl UnixSocketState {
         }
         registry.insert(path.clone(), self, owner)?;
         inner.path = path;
+        inner.fs_node = fs_node;
         Ok(())
+    }
+
+    /// The filesystem node `bind` made for this socket, if any.
+    pub fn fs_node(&self) -> Option<(usize, usize)> {
+        self.inner.lock().fs_node
     }
 
     /// The listener a `connect()` to `path` must reach, with Linux's errno
