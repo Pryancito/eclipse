@@ -1183,20 +1183,15 @@ fn serve_e1000e(host: &Arc<Host>, own: &Own, card: &mut e1000e::Taker) -> String
 
 /// [`serve_e1000e`] for a PCnet: the same turns, asleep on the card's
 /// interrupt between bursts, told before it sleeps what to wake for
-/// ([`pcnet::Taker::sleep_with`]).
+/// ([`pcnet::Taker::arm`]).
 fn serve_pcnet(host: &Arc<Host>, own: &Own, card: &mut pcnet::Taker) -> String {
     let regs = card.regs().clone();
     let mut got = [Msg::default(); net::SLOTS];
     let mut msgs = [Msg::default(); TURN];
     let mut data = Vec::with_capacity(MESSAGE_MAX);
-    let mut asked = pcnet::MASK_WAKE;
     loop {
         if let Some(interrupt) = own.interrupt {
-            let want = card.sleep_with();
-            if want != asked {
-                regs.ask(want);
-                asked = want;
-            }
+            card.arm();
             match pcnet::wait(interrupt, &regs) {
                 Ok(causes) => card.saw(causes),
                 Err(e) => return format!("interrupt_wait: {e}"),
