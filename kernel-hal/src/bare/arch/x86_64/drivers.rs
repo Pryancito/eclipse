@@ -514,7 +514,13 @@ pub(super) fn init() -> DeviceResult {
             fn query_or_map(&self, paddr: PhysAddr, size: usize) -> Option<VirtAddr> {
                 let vaddr = crate::mem::phys_to_virt(paddr);
                 let _one_at_a_time = MAPPING.lock();
-                let mut pt = PageTable::from_current();
+                // Never dropped, on any path: a `PageTable` frees the tables it
+                // made when it goes, and the ones made here are linked into the
+                // live kernel table. The success path used to `forget` it and
+                // the failure path did not, so a `map_cont` that built a table
+                // and then failed (a page of the range already mapped) freed
+                // that table while the kernel table still pointed at it.
+                let mut pt = core::mem::ManuallyDrop::new(PageTable::from_current());
 
                 if let Ok((paddr_mapped, _, _)) = pt.query(vaddr) {
                     if paddr_mapped == paddr {
@@ -539,7 +545,6 @@ pub(super) fn init() -> DeviceResult {
                     return None;
                 }
 
-                core::mem::forget(pt);
                 Some(vaddr)
             }
         }
