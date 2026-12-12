@@ -189,6 +189,18 @@ pub fn counts_for(hz: u64, ns: u64) -> u32 {
     counts.clamp(1, u32::MAX as u128) as u32
 }
 
+/// Whether the tick has to write the timer's initial count, given the count
+/// this CPU last wrote (`0`: unknown) and the one it wants now.
+///
+/// In periodic mode the timer reloads the count it was last given at every
+/// fire, so writing the same value again right after a fire changes nothing
+/// that matters (the next fire comes a handler's length sooner, never later).
+/// It cost every tick on every CPU a WRMSR or an uncached MMIO write. A value
+/// nobody recorded is always written.
+pub fn tick_count_write_needed(last: u32, count: u32) -> bool {
+    last == 0 || last != count
+}
+
 /// The counts in one scheduler tick, at `hz` counts a second.
 pub fn counts_per_tick(hz: u64, ticks_per_sec: u64) -> u32 {
     if ticks_per_sec == 0 {
@@ -744,6 +756,13 @@ mod tests {
     use super::*;
     use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn the_tick_skips_only_a_known_unchanged_count() {
+        assert!(!tick_count_write_needed(1000, 1000));
+        assert!(tick_count_write_needed(1000, 999));
+        assert!(tick_count_write_needed(0, 1000), "unknown is written");
+    }
 
     const MS: u64 = 1_000_000;
     /// The scheduler tick, 4 ms at 250 Hz.

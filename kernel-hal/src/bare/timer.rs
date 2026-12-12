@@ -530,7 +530,9 @@ fn rearm_after_tick(now_ns: u64) {
     // every CPU a second LAPIC write that nothing ever read: the count is
     // reloaded from whatever was written last, so only the last value matters.
     let span = shortened.unwrap_or(tick_ns);
-    super::arch::timer::set_tick_count(super::arch::timer::ns_to_tick_count(span));
+    // And none at all when it is the count the periodic timer has just
+    // reloaded by itself -- every plain tick.
+    super::arch::timer::set_tick_count_after_fire(super::arch::timer::ns_to_tick_count(span));
     ARMED_NS[cpu].store(now_ns.saturating_add(span), Ordering::Relaxed);
     if shortened.is_some() {
         crate::kstats::note_timer_rearm();
