@@ -263,6 +263,7 @@ pub fn reclaimable() -> usize {
 /// back here gets a zero rather than a recursion.
 pub fn shrink(want: usize) -> usize {
     let freed = REGISTRY.shrink_on(percpu_slot(crate::cpu::cpu_id() as usize), want);
+    spend_reclaimable(freed);
     // What the caches that may answer here could not give is what the worker
     // is for. Raising the demand costs a store, which is all this path can
     // afford, and the allocation in front of it still fails or does not on
@@ -399,6 +400,7 @@ pub fn reclaim_all(want: usize) -> usize {
     let want = DEMAND.swap(0, Ordering::Relaxed).max(want);
     let slot = percpu_slot(crate::cpu::cpu_id() as usize);
     let (direct, deferred) = serve(&REGISTRY, &DEFERRED, slot, want);
+    spend_reclaimable(direct.saturating_add(deferred));
     if deferred > 0 {
         // What was counted has partly gone: the next reader counts again.
         DEFERRED_COUNTED_AT.store(0, Ordering::Relaxed);
@@ -421,6 +423,55 @@ fn serve(direct: &Registry, deferred: &Registry, slot: usize, want: usize) -> (u
         0
     };
     (from_direct, from_deferred)
+}
+
+/// Bytes every cache could give back, as the reclaim worker last counted
+/// them ([`publish_reclaimable`]): `0` until it has, or while free memory is
+/// plentiful and nobody needs the figure.
+///
+/// For the readers that cannot count -- the kernel heap's growth runs inside
+/// `alloc`, where walking the page cache (a lock and a `Vec`) is the
+/// allocation that cannot be made -- and that must not treat RAM the caches
+/// hold as RAM taken. A 64 GiB desktop whose caches had filled it read as
+/// "RAM committed": the heap stopped growing, the `mmap` gate refused, and the
+/// OOM killer took claude-desktop, ollama and Xwayland while gigabytes sat in
+/// clean cache.
+static RECLAIMABLE_HINT: AtomicUsize = AtomicUsize::new(0);
+
+/// Publish what the caches could give back now (the reclaim worker's count).
+pub fn publish_reclaimable(bytes: usize) {
+    RECLAIMABLE_HINT.store(bytes, Ordering::Relaxed);
+}
+
+/// [`RECLAIMABLE_HINT`]: one load, safe anywhere, inside `alloc` too.
+pub fn reclaimable_hint() -> usize {
+    RECLAIMABLE_HINT.load(Ordering::Relaxed)
+}
+
+/// Take `freed` off the published figure: what a pass gave back is no longer
+/// there to promise. Saturating, and a no-op while nothing is published.
+fn spend_reclaimable(freed: usize) {
+    if freed == 0 {
+        return;
+    }
+    let mut h = RECLAIMABLE_HINT.load(Ordering::Relaxed);
+    while h != 0 {
+        match RECLAIMABLE_HINT.compare_exchange_weak(
+            h,
+            h.saturating_sub(freed),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return,
+            Err(now) => h = now,
+        }
+    }
+}
+
+/// The free-memory line under which reclaim is due, as last published by
+/// [`set_low_line`]; `0` before the worker has run.
+pub fn low_line() -> usize {
+    LOW_LINE.load(Ordering::Relaxed)
 }
 
 /// Free bytes under which a cache that grows on its own (EclipseFS's kept

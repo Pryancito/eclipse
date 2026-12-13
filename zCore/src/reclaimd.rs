@@ -177,6 +177,32 @@ fn out_of_memory(used: usize, total: usize, freed: usize) -> bool {
     watermark(total) > 0 && free < oom_line(total)
 }
 
+/// Above this share of RAM free the caches' reclaimable figure is not
+/// counted: the heap's growth (which keeps a quarter of RAM free ahead of
+/// demand) and the `mmap` gate have room without it, and counting walks the
+/// whole page cache. Half, not a third: with a third, a machine at 35 % free
+/// published nothing while the heap had already stopped growing at 25 %.
+const COUNT_RECLAIMABLE_UNDER_FREE_DIV: usize = 2;
+
+/// Whether `used` of `total` leaves so little free that the heap's figures
+/// need to know what the caches could give back.
+fn reclaimable_needed(used: usize, total: usize) -> bool {
+    total != 0 && total.saturating_sub(used) < total / COUNT_RECLAIMABLE_UNDER_FREE_DIV
+}
+
+/// Count what the caches could give back and publish it for the heap
+/// (`shrinker::reclaimable_hint`), or publish nothing while RAM is plentiful.
+/// The page cache is counted at most once a second
+/// (`deferred_reclaimable_recent`).
+fn publish_reclaimable(used: usize, total: usize) {
+    let bytes = if reclaimable_needed(used, total) {
+        shrinker::reclaimable().saturating_add(shrinker::deferred_reclaimable_recent())
+    } else {
+        0
+    };
+    shrinker::publish_reclaimable(bytes);
+}
+
 /// Start the worker. Called once, during boot.
 pub fn start() {
     kernel_hal::thread::spawn(async {
@@ -250,6 +276,7 @@ pub fn start() {
             // it there), and the heap is measured after the pass.
             let (used, total) = crate::memory::stats();
             let freed = pass(used, total);
+            publish_reclaimable(used.saturating_sub(freed), total);
             let heap_used = crate::memory::heap_occupied();
             let heap_reach = crate::memory::heap_limit_emergency();
             let short = heap_short(heap_used, heap_reach);

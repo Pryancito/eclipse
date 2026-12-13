@@ -46,11 +46,21 @@ impl Syscall<'_> {
             return;
         }
         let mut attempt = 0;
+        let mut waited_for_caches = 0;
         while !linux_object::kmem::heap_has_room(n) {
-            if heap_out_of_memory(attempt) == FaultOom::GiveUp {
-                return;
+            // The caches first, as Linux's allocator reclaims before it
+            // kills: while they hold the room, ask the reclaim worker for it
+            // and wait for its passes instead of killing a process for
+            // memory nobody needed to lose.
+            if waited_for_caches < CACHE_WAITS && kernel_hal::shrinker::reclaimable_hint() > n {
+                waited_for_caches += 1;
+                kernel_hal::shrinker::request(n.max(CACHE_ASK));
+            } else {
+                if heap_out_of_memory(attempt) == FaultOom::GiveUp {
+                    return;
+                }
+                attempt += 1;
             }
-            attempt += 1;
             kernel_hal::thread::sleep_until(
                 kernel_hal::timer::timer_now() + core::time::Duration::from_millis(20),
             )
@@ -116,6 +126,14 @@ impl Syscall<'_> {
         }
     }
 }
+
+/// How many 20 ms waits a call gives the reclaim worker (one pass every
+/// 200 ms, 20 ms while the heap is short) to take the room back from the
+/// caches before the OOM killer is asked: two passes.
+const CACHE_WAITS: u32 = 20;
+
+/// The least asked of the caches for one wait: a growth of the heap.
+const CACHE_ASK: usize = 32 << 20;
 
 /// How many times [`Syscall::after_heap_oom`] runs a call again. Each wait
 /// is up to four seconds and ends with a kill; three kills that did not make

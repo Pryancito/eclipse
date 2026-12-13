@@ -278,3 +278,14 @@ fn the_headroom_is_bounded() {
     assert_eq!(heap_headroom(64 * 1024 * MIB), 256 * MIB);
     assert_eq!(heap_headroom(128 * MIB), 32 * MIB);
 }
+
+#[test]
+fn the_caches_are_counted_only_once_half_of_ram_is_taken() {
+    const GIB: usize = 1 << 30;
+    // A 64 GiB desktop at a third used: the heap grows freely, nothing to count.
+    assert!(!reclaimable_needed(20 * GIB, 64 * GIB));
+    // At 35 % free the heap has already stopped growing ahead of demand
+    // (it keeps a quarter free): the caches' share must be known by then.
+    assert!(reclaimable_needed(42 * GIB, 64 * GIB));
+    assert!(!reclaimable_needed(0, 0), "an allocator with no memory yet");
+}
