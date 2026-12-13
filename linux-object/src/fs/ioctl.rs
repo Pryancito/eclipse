@@ -934,6 +934,21 @@ pub const TIOCGPTLCK: usize = 0x8004_5439;
 /// Open the slave side of the master without a path (returns an fd). Accepted
 /// best-effort; most libcs fall back to `open("/dev/pts/N")`.
 pub const TIOCGPTPEER: usize = 0x5441;
+/// Packet mode on a PTY master (`int` in, nonzero = on). VTE turns it on for
+/// every terminal it opens.
+pub const TIOCPKT: usize = 0x5420;
+/// Read the master's packet mode (`int` out).
+pub const TIOCGPKT: usize = 0x8004_5438;
+
+// The status byte a packet-mode master reads ahead of each `read` (`TIOCPKT_*`
+// in `asm-generic/ioctls.h`). `TIOCPKT_DATA` (0) means program output follows.
+pub const TIOCPKT_DATA: u8 = 0;
+pub const TIOCPKT_FLUSHREAD: u8 = 1;
+pub const TIOCPKT_FLUSHWRITE: u8 = 2;
+pub const TIOCPKT_STOP: u8 = 4;
+pub const TIOCPKT_START: u8 = 8;
+pub const TIOCPKT_NOSTOP: u8 = 16;
+pub const TIOCPKT_DOSTOP: u8 = 32;
 
 /// Get keyboard LED state (Scroll/Num/Caps) into an `int`.
 ///
@@ -1959,6 +1974,8 @@ mod request_number_tests {
         assert_eq!(TIOCSPTLCK, iow(b'T', 0x31, 4), "_IOW('T', 0x31, int)");
         assert_eq!(TIOCGPTLCK, ior(b'T', 0x39, 4), "_IOR('T', 0x39, int)");
         assert_eq!(TIOCGPTPEER, io(b'T', 0x41), "_IO('T', 0x41), no argument");
+        assert_eq!(TIOCPKT, 0x5420, "TIOCPKT, a legacy plain number");
+        assert_eq!(TIOCGPKT, ior(b'T', 0x38, 4), "_IOR('T', 0x38, int)");
         // Spelled out once, because getting these two swapped is the kind of
         // mistake that leaves the number looking plausible: read is 2 and
         // write is 1, and both sit above the size.
@@ -2057,6 +2074,8 @@ mod request_number_tests {
             ("TIOCSPTLCK", TIOCSPTLCK),
             ("TIOCGPTLCK", TIOCGPTLCK),
             ("TIOCGPTPEER", TIOCGPTPEER),
+            ("TIOCPKT", TIOCPKT),
+            ("TIOCGPKT", TIOCGPKT),
             ("KDMKTONE", KDMKTONE),
             ("KDGETLED", KDGETLED),
             ("KDSETLED", KDSETLED),

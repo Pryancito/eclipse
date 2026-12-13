@@ -116,9 +116,43 @@ struct PtyInner {
     out_column: usize,
     termios: Termios,
     winsize: ConsoleWinSize,
+    /// `TIOCPKT` packet mode on the master (`tty->ctrl.packet`): every
+    /// master `read` then starts with one status byte, `TIOCPKT_DATA` (0)
+    /// before program output or a lone set of `TIOCPKT_*` flags.
+    packet: bool,
+    /// The `TIOCPKT_*` events not yet reported to a packet-mode master (the
+    /// slave's `ctrl.pktstatus`). Only gathered while `packet` is on.
+    pktstatus: u8,
 }
 
 impl PtyInner {
+    /// Record a packet-mode event for the master, as `pty_stop`, `pty_start`,
+    /// `pty_flush_buffer` and `n_tty_packet_mode_flush` do: set `set`, drop
+    /// `clear`. Returns whether the master must be woken (packet mode is on).
+    fn pkt_event(&mut self, set: u8, clear: u8) -> bool {
+        if !self.packet {
+            return false;
+        }
+        self.pktstatus = (self.pktstatus & !clear) | set;
+        true
+    }
+
+    /// `pty_set_termios`: a packet-mode master hears whether the slave now
+    /// does `^S`/`^Q` flow control itself (`TIOCPKT_DOSTOP`) or not
+    /// (`TIOCPKT_NOSTOP`), so a remote-login client knows whether to handle
+    /// those keys locally. Returns whether the master must be woken.
+    fn set_termios(&mut self, t: Termios) -> bool {
+        let flow =
+            |t: &Termios| t.c_iflag & IXON != 0 && t.c_cc[VSTOP] == 0o23 && t.c_cc[VSTART] == 0o21;
+        let (old, new) = (flow(&self.termios), flow(&t));
+        self.termios = t;
+        if old == new {
+            return false;
+        }
+        let bit = if new { TIOCPKT_DOSTOP } else { TIOCPKT_NOSTOP };
+        self.pkt_event(bit, TIOCPKT_DOSTOP | TIOCPKT_NOSTOP)
+    }
+
     /// Throw away everything on the way in, as `n_tty_flush_buffer` does: the
     /// committed bytes, the line still being assembled, a VEOF waiting to be
     /// reported, and the line marks that went with them. The four moved
@@ -216,6 +250,10 @@ impl Pty {
     /// Master read side is satisfiable now (data ready, or hangup → `EIO`).
     fn master_readable(&self) -> bool {
         let inner = self.inner.lock();
+        // A packet-mode status byte is readable even while output is held.
+        if inner.packet && inner.pktstatus != 0 {
+            return true;
+        }
         // Output paused by flow control (Ctrl-S) is withheld from the master.
         if !inner.stopped && !inner.output.is_empty() {
             return true;
@@ -390,6 +428,9 @@ impl Pty {
                 // `cc[X] == 0` means VDISABLE — do not match.
                 if iflag & IXON != 0 {
                     if cc[VSTOP] != 0 && c == cc[VSTOP] {
+                        if !inner.stopped && inner.pkt_event(TIOCPKT_STOP, TIOCPKT_START) {
+                            wake_master = true;
+                        }
                         inner.stopped = true;
                         clear_master_readable = true;
                         continue;
@@ -397,6 +438,9 @@ impl Pty {
                     if cc[VSTART] != 0 && c == cc[VSTART] {
                         if inner.stopped {
                             inner.stopped = false;
+                            if inner.pkt_event(TIOCPKT_START, TIOCPKT_STOP) {
+                                wake_master = true;
+                            }
                             if !inner.output.is_empty() {
                                 wake_master = true;
                             }
@@ -405,6 +449,9 @@ impl Pty {
                     }
                     if iflag & IXANY != 0 && inner.stopped {
                         inner.stopped = false;
+                        if inner.pkt_event(TIOCPKT_START, TIOCPKT_STOP) {
+                            wake_master = true;
+                        }
                         if !inner.output.is_empty() {
                             wake_master = true;
                         }
@@ -426,9 +473,15 @@ impl Pty {
                         if lflag & NOFLSH == 0 {
                             inner.flush_input();
                             clear_slave_readable = true;
+                            // `isig` flushes through `n_tty_flush_buffer`,
+                            // which tells a packet-mode master.
+                            if inner.pkt_event(TIOCPKT_FLUSHREAD, 0) {
+                                wake_master = true;
+                            }
                         }
                         if inner.stopped {
                             inner.stopped = false;
+                            inner.pkt_event(TIOCPKT_START, TIOCPKT_STOP);
                             wake_master = true;
                         }
                         let pgid = self.fg_pgrp.load(Ordering::Relaxed);
@@ -462,11 +515,17 @@ impl Pty {
                         if lflag & NOFLSH == 0 {
                             inner.flush_input();
                             clear_slave_readable = true;
+                            // `isig` flushes through `n_tty_flush_buffer`,
+                            // which tells a packet-mode master.
+                            if inner.pkt_event(TIOCPKT_FLUSHREAD, 0) {
+                                wake_master = true;
+                            }
                         }
                         // Resume any output frozen by Ctrl-S so the signalled
                         // program isn't left blocked behind a stopped terminal.
                         if inner.stopped {
                             inner.stopped = false;
+                            inner.pkt_event(TIOCPKT_START, TIOCPKT_STOP);
                             wake_master = true;
                         }
                         if lflag & ECHO != 0 {
@@ -717,6 +776,18 @@ impl Pty {
 
     fn master_read(&self, buf: &mut [u8]) -> Result<usize> {
         let mut inner = self.inner.lock();
+        // Packet mode (`TIOCPKT`): a pending status is a read of its own, one
+        // byte, ahead of any data and of a hang-up (`n_tty_read` looks at
+        // `pktstatus` first). An empty buffer takes nothing, status included.
+        if inner.packet && inner.pktstatus != 0 && !buf.is_empty() {
+            buf[0] = core::mem::take(&mut inner.pktstatus);
+            let empty = inner.stopped || inner.output.is_empty();
+            drop(inner);
+            if empty && !self.slave_hung_up() {
+                self.master_bus.lock().clear(Event::READABLE);
+            }
+            return Ok(1);
+        }
         // While stopped by flow control (Ctrl-S), hold output back from the
         // master, but still surface EOF if the slave has hung up.
         if inner.output.is_empty() || inner.stopped {
@@ -731,6 +802,11 @@ impl Pty {
             return Err(FsError::Again);
         }
         let mut n = 0;
+        // Packet mode: data comes behind a `TIOCPKT_DATA` byte.
+        if inner.packet && !buf.is_empty() {
+            buf[0] = TIOCPKT_DATA;
+            n = 1;
+        }
         while n < buf.len() {
             match inner.output.pop_front() {
                 Some(b) => {
@@ -845,6 +921,26 @@ impl Pty {
             // (`pty_unix98_ioctl`); the slave's ops have neither, so they are
             // `ENOTTY` there.
             TIOCGPTN | TIOCSPTLCK | TIOCGPTLCK if !is_master => Err(FsError::NotSupported),
+            // Packet mode is the master's too (`pty_unix98_ioctl`); the slave
+            // has no `ioctl` op for it, so `ENOTTY`.
+            TIOCPKT | TIOCGPKT if !is_master => Err(FsError::NotSupported),
+            // `pty_set_pktmode`: turning it on starts with no stale status.
+            // VTE (gnome-terminal, xfce4-terminal...) sets it on every pty it
+            // opens and gives up on `ENOTTY` ("Failed to open PTY").
+            TIOCPKT => {
+                let want = user_copy(UserInPtr::<i32>::from(data).read())? != 0;
+                let mut inner = self.inner.lock();
+                if want && !inner.packet {
+                    inner.pktstatus = 0;
+                }
+                inner.packet = want;
+                Ok(0)
+            }
+            TIOCGPKT => {
+                let v = self.inner.lock().packet as i32;
+                user_copy(UserOutPtr::<i32>::from(data).write(v))?;
+                Ok(0)
+            }
             TIOCGPTN => {
                 let v: u32 = self.id;
                 user_copy(UserOutPtr::<u32>::from(data).write(v))?;
@@ -881,15 +977,21 @@ impl Pty {
                 let mut wake = false;
                 match data {
                     TCOOFF => {
+                        let pkt = !inner.stopped && inner.pkt_event(TIOCPKT_STOP, TIOCPKT_START);
                         inner.stopped = true;
                         drop(inner);
-                        self.master_bus.lock().clear(Event::READABLE);
+                        if pkt {
+                            self.wake_master();
+                        } else if !self.master_readable() {
+                            self.master_bus.lock().clear(Event::READABLE);
+                        }
                         return Ok(0);
                     }
                     TCOON => {
                         if inner.stopped {
                             inner.stopped = false;
-                            wake = !inner.output.is_empty();
+                            wake = !inner.output.is_empty()
+                                | inner.pkt_event(TIOCPKT_START, TIOCPKT_STOP);
                         }
                     }
                     _ => {
@@ -925,21 +1027,29 @@ impl Pty {
             }
             TCSETS | TCSETSW => {
                 let t = user_copy(UserInPtr::<Termios>::from(data).read())?;
-                self.inner.lock().termios = t;
+                if self.inner.lock().set_termios(t) {
+                    self.wake_master();
+                }
                 Ok(0)
             }
             TCSETS2 | TCSETSW2 => {
                 let t2 = user_copy(UserInPtr::<Termios2>::from(data).read())?;
-                self.inner.lock().termios = t2.into();
+                if self.inner.lock().set_termios(t2.into()) {
+                    self.wake_master();
+                }
                 Ok(0)
             }
             TCSETSF => {
                 // Set attributes and flush the input queue (Linux TCSETSF).
                 let t = user_copy(UserInPtr::<Termios>::from(data).read())?;
-                {
+                let pkt = {
                     let mut inner = self.inner.lock();
-                    inner.termios = t;
+                    let flow = inner.set_termios(t);
                     inner.flush_input();
+                    flow | inner.pkt_event(TIOCPKT_FLUSHREAD, 0)
+                };
+                if pkt {
+                    self.wake_master();
                 }
                 // Not `input.is_empty()`, which is always true a line above:
                 // the slave is ALSO readable when the master has closed, and
@@ -955,10 +1065,14 @@ impl Pty {
             }
             TCSETSF2 => {
                 let t2 = user_copy(UserInPtr::<Termios2>::from(data).read())?;
-                {
+                let pkt = {
                     let mut inner = self.inner.lock();
-                    inner.termios = t2.into();
+                    let flow = inner.set_termios(t2.into());
                     inner.flush_input();
+                    flow | inner.pkt_event(TIOCPKT_FLUSHREAD, 0)
+                };
+                if pkt {
+                    self.wake_master();
                 }
                 if !self.slave_readable() {
                     self.slave_bus.lock().clear(Event::READABLE);
@@ -1065,6 +1179,7 @@ impl Pty {
                 };
                 let flush_input = if is_master { write_side } else { read_side };
                 let flush_output = if is_master { read_side } else { write_side };
+                let mut pkt = false;
                 {
                     let mut inner = self.inner.lock();
                     if flush_input {
@@ -1077,6 +1192,17 @@ impl Pty {
                     if flush_output {
                         inner.output.clear();
                     }
+                    // A packet-mode master hears of the slave's flushes
+                    // (`n_tty_packet_mode_flush`, `pty_flush_buffer`); the
+                    // master's own flushes of its queues are not news to it.
+                    if !is_master {
+                        let bits = if flush_input { TIOCPKT_FLUSHREAD } else { 0 }
+                            | if flush_output { TIOCPKT_FLUSHWRITE } else { 0 };
+                        pkt = inner.pkt_event(bits, 0);
+                    }
+                }
+                if pkt {
+                    self.wake_master();
                 }
                 if flush_input && !self.slave_readable() {
                     self.slave_bus.lock().clear(Event::READABLE);
@@ -1298,6 +1424,8 @@ pub fn alloc_ptmx(uid: u32) -> Arc<dyn INode> {
                 ws_xpixel: 0,
                 ws_ypixel: 0,
             },
+            packet: false,
+            pktstatus: 0,
         }),
         master_bus: Arc::new(Mutex::new(EventBus::default())),
         slave_bus: Arc::new(Mutex::new(EventBus::default())),
@@ -2003,6 +2131,8 @@ mod tests {
                     ws_xpixel: 0,
                     ws_ypixel: 0,
                 },
+                packet: false,
+                pktstatus: 0,
             }),
             master_bus: Arc::new(Mutex::new(EventBus::default())),
             slave_bus: Arc::new(Mutex::new(EventBus::default())),
@@ -2032,6 +2162,122 @@ mod tests {
         assert!(p.inner.lock().input.is_empty());
         assert!(p.inner.lock().canon.is_empty());
         assert_eq!(slave_reads(&p), Vec::<String>::new());
+    }
+
+    fn set_pkt(p: &Pty, on: i32) -> Result<usize> {
+        p.ioctl(TIOCPKT as u32, &on as *const i32 as usize, true)
+    }
+
+    fn master_take(p: &Pty) -> Result<Vec<u8>> {
+        let mut buf = [0u8; 64];
+        let n = p.master_read(&mut buf)?;
+        Ok(buf[..n].to_vec())
+    }
+
+    /// VTE sets packet mode on every pty it opens and gives up with
+    /// "Failed to open PTY: Inappropriate ioctl for device" on `ENOTTY`.
+    /// The master takes it, says so back, and the slave does not.
+    #[test]
+    fn packet_mode_is_the_master_s_request() {
+        let p = pty();
+        assert_eq!(set_pkt(&p, 1), Ok(0));
+        let mut v: i32 = -1;
+        assert_eq!(
+            p.ioctl(TIOCGPKT as u32, &mut v as *mut i32 as usize, true),
+            Ok(0)
+        );
+        assert_eq!(v, 1);
+        assert_eq!(set_pkt(&p, 0), Ok(0));
+        assert_eq!(
+            p.ioctl(TIOCGPKT as u32, &mut v as *mut i32 as usize, true),
+            Ok(0)
+        );
+        assert_eq!(v, 0);
+        let one: i32 = 1;
+        assert_eq!(
+            p.ioctl(TIOCPKT as u32, &one as *const i32 as usize, false),
+            Err(FsError::NotSupported)
+        );
+        assert_eq!(p.ioctl(TIOCPKT as u32, 0, true), Err(FsError::BadAddress));
+    }
+
+    /// In packet mode program output reaches the master behind a
+    /// `TIOCPKT_DATA` byte; out of it, as it is.
+    #[test]
+    fn packet_mode_puts_a_data_byte_ahead_of_output() {
+        let p = pty();
+        set_pkt(&p, 1).unwrap();
+        p.slave_write(b"hi");
+        assert_eq!(master_take(&p), Ok(vec![TIOCPKT_DATA, b'h', b'i']));
+        assert_eq!(master_take(&p), Err(FsError::Again));
+        set_pkt(&p, 0).unwrap();
+        p.slave_write(b"yo");
+        assert_eq!(master_take(&p), Ok(b"yo".to_vec()));
+    }
+
+    /// Ctrl-S and Ctrl-Q reach a packet-mode master as lone status bytes,
+    /// readable even while the output is held.
+    #[test]
+    fn packet_mode_reports_stop_and_start() {
+        let p = pty();
+        set_flags(&p, |t| t.c_iflag |= IXON);
+        set_pkt(&p, 1).unwrap();
+        p.slave_write(b"x");
+        p.master_write(&[0o23]);
+        assert!(p.master_readable());
+        assert_eq!(master_take(&p), Ok(vec![TIOCPKT_STOP]));
+        assert!(!p.master_readable(), "output is held while stopped");
+        p.master_write(&[0o21]);
+        assert_eq!(master_take(&p), Ok(vec![TIOCPKT_START]));
+        assert_eq!(master_take(&p), Ok(vec![TIOCPKT_DATA, b'x']));
+    }
+
+    /// The slave's flushes are news to a packet-mode master; turning packet
+    /// mode on starts from a clean status.
+    #[test]
+    fn packet_mode_reports_the_slave_s_flushes() {
+        let p = pty();
+        set_pkt(&p, 1).unwrap();
+        assert_eq!(p.ioctl(TCFLSH as u32, 2, false), Ok(0));
+        assert_eq!(
+            master_take(&p),
+            Ok(vec![TIOCPKT_FLUSHREAD | TIOCPKT_FLUSHWRITE])
+        );
+        // The master flushing its own queues tells it nothing.
+        assert_eq!(p.ioctl(TCFLSH as u32, 2, true), Ok(0));
+        assert_eq!(master_take(&p), Err(FsError::Again));
+        // A status left from before packet mode went off is not replayed.
+        assert_eq!(p.ioctl(TCFLSH as u32, 0, false), Ok(0));
+        set_pkt(&p, 0).unwrap();
+        set_pkt(&p, 1).unwrap();
+        assert_eq!(master_take(&p), Err(FsError::Again));
+    }
+
+    /// `pty_set_termios`: whether the slave does ^S/^Q itself.
+    #[test]
+    fn packet_mode_reports_flow_control_changes() {
+        let p = pty();
+        set_flags(&p, |t| t.c_iflag |= IXON);
+        set_pkt(&p, 1).unwrap();
+        let mut t = p.inner.lock().termios;
+        t.c_iflag &= !IXON;
+        assert_eq!(
+            p.ioctl(TCSETS as u32, &t as *const Termios as usize, false),
+            Ok(0)
+        );
+        assert_eq!(master_take(&p), Ok(vec![TIOCPKT_NOSTOP]));
+        t.c_iflag |= IXON;
+        assert_eq!(
+            p.ioctl(TCSETS as u32, &t as *const Termios as usize, false),
+            Ok(0)
+        );
+        assert_eq!(master_take(&p), Ok(vec![TIOCPKT_DOSTOP]));
+        // No change, no news.
+        assert_eq!(
+            p.ioctl(TCSETS as u32, &t as *const Termios as usize, false),
+            Ok(0)
+        );
+        assert_eq!(master_take(&p), Err(FsError::Again));
     }
 
     /// Half-typed line included: the line being assembled is part of the input
