@@ -1671,11 +1671,15 @@ cfg_if! {
 
         /// The heap's size now plus the RAM it may grow into while `pct`
         /// percent of RAM stays free, up to [`heap_max_total`].
+        ///
+        /// RAM the caches hold counts as room ([`ram_committed`]): they give
+        /// it back when asked, and the heap's growth asks them (see
+        /// [`grow_heap_once`]).
         fn heap_reach_leaving(pct: usize) -> usize {
             let total = HEAP_TOTAL.load(Ordering::Relaxed);
             let ram = TOTAL_MEMORY.load(Ordering::Relaxed);
             let room = ram
-                .saturating_sub(FRAMES_USED.get())
+                .saturating_sub(ram_committed(FRAMES_USED.get()))
                 .saturating_sub(ram / 100 * pct);
             total.saturating_add(room).min(heap_max_total()).max(total)
         }
@@ -1768,6 +1772,21 @@ cfg_if! {
         const GROW_REFUSED_CEILING: usize = 1;
         const GROW_REFUSED_RESERVE: usize = 2;
         const GROW_REFUSED_NO_RUN: usize = 3;
+        const GROW_REFUSED_CACHES: usize = 4;
+
+        /// Of `ram_used` bytes of frames in use, those the caches could not
+        /// give back: what is really committed. The page cache and
+        /// EclipseFS's kept blocks fill free RAM down to the reclaim worker's
+        /// low line, and to the heap that read as RAM taken by processes: it
+        /// stopped growing at three quarters of RAM "used", the `mmap` gate
+        /// (`linux_object::kmem::admit_heap`) and `reclaimd` saw a heap with
+        /// no reach, and the OOM killer took claude-desktop, ollama and
+        /// Xwayland on a 64 GiB desktop while the caches held the rest.
+        /// Linux's slab takes its pages from free memory the same way and
+        /// kswapd takes them back from the caches.
+        fn ram_committed(ram_used: usize) -> usize {
+            ram_used.saturating_sub(kernel_hal::shrinker::reclaimable_hint())
+        }
 
         fn note_grow_refusal(code: usize, ram_used: usize) {
             HEAP_GROW_LAST_REFUSAL.store(code, Ordering::Relaxed);
@@ -1782,6 +1801,7 @@ cfg_if! {
                 GROW_REFUSED_CEILING => "heap at its ceiling",
                 GROW_REFUSED_RESERVE => "RAM reserve for user pages",
                 GROW_REFUSED_NO_RUN => "no contiguous run of frames",
+                GROW_REFUSED_CACHES => "RAM held by caches, reclaim asked",
                 _ => "never refused",
             };
             (
@@ -2035,7 +2055,7 @@ cfg_if! {
             };
             let reserve = ram / 100 * reserve_pct;
             let smallest = heap_grow_chunks(need).last().unwrap_or(HEAP_GROW_CHUNKS[0]);
-            if ram == 0 || ram_used + smallest + reserve > ram {
+            if ram == 0 || ram_committed(ram_used) + smallest + reserve > ram {
                 // See the ceiling above.
                 if need == 0 {
                     back_off_growth();
@@ -2050,6 +2070,27 @@ cfg_if! {
                         total >> 20,
                     ));
                 }
+                return false;
+            }
+            // The caches may hold the room the check above counted: then the
+            // frames are not free yet. Take them from free RAM only down to
+            // the line the caches stop at (ahead of demand) or the frames
+            // kept for the kernel (for an allocation the buddy refused), and
+            // ask the reclaim worker for the rest: a store, safe in here.
+            let floor = if need > 0 {
+                frame_reserve()
+            } else {
+                kernel_hal::shrinker::low_line().max(frame_reserve())
+            };
+            let want_free = smallest + floor;
+            if ram_used + want_free > ram {
+                kernel_hal::shrinker::request(
+                    (ram_used + want_free - ram).max(HEAP_GROW_CHUNKS[0]),
+                );
+                if need == 0 {
+                    back_off_growth();
+                }
+                note_grow_refusal(GROW_REFUSED_CACHES, ram_used);
                 return false;
             }
             // A fragmented machine can have GiBs free and no 32 MiB run left:
