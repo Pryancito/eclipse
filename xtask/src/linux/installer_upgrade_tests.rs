@@ -108,8 +108,11 @@ fn la_configuracion_del_usuario_no_se_pisa_al_actualizar() {
             "etc/os-release",
         ];
         if rel.starts_with("etc/") && !imagen.contains(&rel.as_str()) {
-            assert_eq!(
-                kind, "REFRESH_IF_MISSING",
+            // REFRESH_IF_OURS solo pisa lo que aún lleva `eclipse-generated`,
+            // la marca que el xtask escribe y que el usuario quita para
+            // quedárselo (`write_if_ours`, `write_asound_conf`).
+            assert!(
+                kind == "REFRESH_IF_MISSING" || kind == "REFRESH_IF_OURS",
                 "/{rel} se pisaría en cada actualización, y /etc es del usuario"
             );
         }

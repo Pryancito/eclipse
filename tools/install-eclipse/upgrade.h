@@ -42,8 +42,12 @@ enum refresh_kind {
     REFRESH_TREE,       /* un árbol entero: se pisa siempre */
     REFRESH_SUFFIX,     /* los ficheros de un directorio con ese sufijo */
     REFRESH_IF_MISSING, /* los ficheros de un directorio, solo los que falten */
-    REFRESH_PROGRAMS    /* los programas de un directorio cuyo nombre empieza
+    REFRESH_PROGRAMS,   /* los programas de un directorio cuyo nombre empieza
                          * por el prefijo: solo por renombrado atómico */
+    REFRESH_IF_OURS     /* un fichero de configuración que escribe el xtask:
+                         * se pisa solo si el instalado aún lleva la marca
+                         * `eclipse-generated` (o no está); quien la borró
+                         * se lo quedó */
 };
 
 struct refresh_entry {
@@ -70,6 +74,11 @@ static const struct refresh_entry ECLIPSE_OWNED[] = {
     { "etc/eclipse", REFRESH_IF_MISSING, NULL },
     /* La versión del sistema, para que la próxima actualización sepa cuál es. */
     { "etc/os-release", REFRESH_FILE, NULL },
+    /* El enrutado de ALSA a PulseAudio. Lo escribe el xtask con la marca
+     * `eclipse-generated` y lo respeta si el usuario la quita; uno con la
+     * marca es nuestro, y uno viejo dejaba a los juegos SDL en un bucle de
+     * "underrun occurred" (sin `handle_underrun false`). */
+    { "etc/asound.conf", REFRESH_IF_OURS, NULL },
     /* Los drivers y servidores que corren como procesos: la otra mitad del
      * kernel que se acaba de copiar a la ESP. Un kernel nuevo con los
      * `udrv-*` del día de la instalación habla con ellos un protocolo que
@@ -225,6 +234,40 @@ static int refresh_one_file(const char *src, const char *dst, int only_if_missin
     log(TC(COLOR_GREEN, S_UPDATED_FILE), dst);
     (*changed)++;
     return 0;
+}
+
+/* La marca de los ficheros de configuración que escribe el xtask: el que la
+ * lleva es de Eclipse; el que no, del usuario. */
+#define ECLIPSE_GENERATED_MARK "eclipse-generated"
+
+/* Si `path` es un fichero que lleva `ECLIPSE_GENERATED_MARK` en sus primeros
+ * bytes (la marca va en la primera línea). */
+static int file_has_generated_mark(const char *path) {
+    char buf[4096];
+    size_t n;
+    FILE *f = fopen(path, "r");
+
+    if (f == NULL) {
+        return 0;
+    }
+    n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    return strstr(buf, ECLIPSE_GENERATED_MARK) != NULL;
+}
+
+/* `REFRESH_IF_OURS`: se renueva si falta o si el instalado lleva la marca, y
+ * solo con un origen que también la lleve. */
+static int refresh_if_ours(const char *src, const char *dst, int dry_run, int *changed) {
+    struct stat st;
+
+    if (lstat(dst, &st) == 0 && (!S_ISREG(st.st_mode) || !file_has_generated_mark(dst))) {
+        return 0;
+    }
+    if (!file_has_generated_mark(src)) {
+        return 0;
+    }
+    return refresh_one_file(src, dst, 0, 0, dry_run, changed);
 }
 
 #define REFRESH_MAX_DEPTH 8
@@ -475,6 +518,9 @@ static int refresh_installed_root(const char *src_root, const char *root_mnt, in
                 break;
             case REFRESH_PROGRAMS:
                 step = refresh_programs(src, dst, entry->affix, dry_run, &changed);
+                break;
+            case REFRESH_IF_OURS:
+                step = refresh_if_ours(src, dst, dry_run, &changed);
                 break;
             case REFRESH_IF_MISSING:
             default:
