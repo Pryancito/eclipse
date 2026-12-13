@@ -261,6 +261,8 @@ pub(crate) use file::cache_overlay_read;
 pub(crate) use file::exec_cache_vmo;
 #[cfg(test)]
 pub(crate) use file::store_through_mapping;
+#[cfg(test)]
+pub(crate) use file::{cache_overlay_write, REGISTRY_TEST_LOCK};
 pub use file::{
     cache_truncate, fs_grow_error, resize_cached, sync_page_cache, sync_shared_file_vmo, File,
     OpenFlags, PollEvents, SeekFrom, WriteTurn,

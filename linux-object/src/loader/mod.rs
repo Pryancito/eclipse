@@ -1381,6 +1381,8 @@ mod elf_bounds_tests {
     use super::*;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
+    mod lazy_exec;
+
     /// A base address in the host's address space that no other test in this
     /// binary will map at.
     ///

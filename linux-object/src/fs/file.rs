@@ -495,7 +495,7 @@ lazy_static::lazy_static! {
 /// Between them they failed about one parallel run in three, always naming
 /// whichever test lost the race rather than anything that was broken.
 #[cfg(test)]
-pub(super) static REGISTRY_TEST_LOCK: lock::Mutex<()> = lock::Mutex::new(());
+pub(crate) static REGISTRY_TEST_LOCK: lock::Mutex<()> = lock::Mutex::new(());
 
 /// A store through a `MAP_SHARED` mapping of `inode`: in its page cache, not
 /// the inode. Hands back the mapping and the registry lock (no pruning).
