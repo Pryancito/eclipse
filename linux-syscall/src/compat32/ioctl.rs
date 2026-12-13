@@ -148,6 +148,8 @@ const SAME: &[(u32, &str)] = &[
     (0x80045430, "TIOCGPTN"),
     (0x40045431, "TIOCSPTLCK"),
     (0x80045439, "TIOCGPTLCK"),
+    (0x5420, "TIOCPKT"),
+    (0x80045438, "TIOCGPKT"),
     // No argument at all: the fd's close-on-exec bit.
     (0x5450, "FIONCLEX"),
     (0x5451, "FIOCLEX"),
