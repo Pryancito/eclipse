@@ -2327,9 +2327,20 @@ impl FileLike for File {
 
     fn readiness_seq(&self, events: PollEvents) -> Option<u64> {
         let inode = self.inner.read().inode.clone();
-        inode
-            .downcast_ref::<super::pipe::Pipe>()
-            .map(|pipe| pipe.readiness_seq(events))
+        if let Some(pipe) = inode.downcast_ref::<super::pipe::Pipe>() {
+            return Some(pipe.readiness_seq(events));
+        }
+        super::procfs::mount_table_seq(&*inode)
+    }
+
+    /// A mount table's counter is its content, so it sees every edge: no
+    /// re-report after `EDGE_REARM`. Reported every 250 ms, libmount's
+    /// monitor (which trusts the kernel entry without checking) told GLib
+    /// the mounts had changed four times a second, and every GIO program
+    /// re-read them and every volume monitor re-queried udisks.
+    fn edge_rearm(&self) -> bool {
+        let inode = self.inner.read().inode.clone();
+        super::procfs::mount_table_seq(&*inode).is_none()
     }
 
     fn subscribe_edge(
