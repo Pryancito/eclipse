@@ -278,11 +278,15 @@ fn an_exec_pre_wait_that_runs_out_answers_eio_and_not_the_spinning_arm() {
             timeouts += 1;
             let next = lines.get(i + 1).map(|l| l.trim()).unwrap_or("");
             assert_eq!(
-                next, "return exec_wait_gave_up(&handles, &points);",
+                next, "return exec_wait_gave_up(&handles, &points, data);",
                 "a timed-out EXEC pre-wait goes on to the arm's 10 s spin"
             );
         }
     }
     assert_eq!(timeouts, 2, "the pre-wait has two ways to run out");
     assert!(include_str!("exec_wait_sleep.rs").contains("Err(LxError::EIO)"));
+    // And what it was to signal is released, not left for a WAIT_FOR_SUBMIT
+    // waiter to wait on forever.
+    let gave_up = self::body(include_str!("exec_wait_sleep.rs"), "fn exec_wait_gave_up(");
+    assert!(gave_up.contains("release_exec_sigs(data);"));
 }

@@ -1055,6 +1055,34 @@ pub unsafe fn exec_wait_list(arg: usize) -> (usize, u32) {
     (req.wait_ptr as usize, req.wait_count)
 }
 
+/// An `EXEC`'s signal array, as `(user pointer, count)`.
+///
+/// # Safety
+/// `arg` must point at [`EXEC_REQUEST_BYTES`] readable bytes.
+pub unsafe fn exec_sig_list(arg: usize) -> (usize, u32) {
+    let req = &*(arg as *const DrmNouveauExec);
+    (req.sig_ptr as usize, req.sig_count)
+}
+
+/// Every entry of an `EXEC`'s signal array as `(handle, point, binary)`;
+/// entries of a kind the arm refuses are left out.
+///
+/// # Safety
+/// `sig_ptr` must point at `sig_count` readable entries.
+pub unsafe fn exec_sig_entries(
+    sig_ptr: usize,
+    sig_count: u32,
+) -> alloc::vec::Vec<(u32, u64, bool)> {
+    let sigs = core::slice::from_raw_parts(sig_ptr as *const DrmNouveauSync, sig_count as usize);
+    sigs.iter()
+        .filter_map(|s| match s.flags & SYNC_TYPE_MASK {
+            SYNC_SYNCOBJ => Some((s.handle, 1, true)),
+            SYNC_TIMELINE_SYNCOBJ => Some((s.handle, s.timeline_value, false)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Every wait of an `EXEC`'s array (`wait_ptr`, `wait_count`), as the
 /// syncobj handles and points they name (a binary syncobj's point is 1, as
 /// the arm takes it); `None` when one is of a kind the arm refuses.

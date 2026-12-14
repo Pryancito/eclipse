@@ -2038,7 +2038,6 @@ fn signal_point(handle: u32, point: u64, chain: Option<bool>) -> bool {
 /// carry an INT64_MAX deadline -- stops waiting, and the point is marked
 /// errored, so an `EXEC` behind it answers EIO as behind a timed-out fence
 /// ([`reached_by_timeout`]). Returns `false` for an unknown handle.
-#[cfg(not(feature = "process"))]
 pub fn fail_point(handle: u32, point: u64, binary: bool) -> bool {
     let point = if binary { 1 } else { point.max(1) };
     let before = {
