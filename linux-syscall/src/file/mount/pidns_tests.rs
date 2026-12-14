@@ -37,7 +37,7 @@ fn map_self_to_root(sys: &Syscall<'_>) {
 #[test]
 fn the_first_child_after_unshare_is_pid_one_and_mounts_its_own_proc() {
     let top = "pidns_bw";
-    let proc = a_process(45_811, top);
+    let proc = a_process(47_811, top);
     let (me, again, _stays) = on_a_thread(&proc, move |sys| {
         Box::pin(async move {
             let lp = sys.linux_process();
@@ -55,7 +55,7 @@ fn the_first_child_after_unshare_is_pid_one_and_mounts_its_own_proc() {
             (me, again, stays)
         })
     });
-    assert_eq!(me, 45_811, "the caller keeps its pid");
+    assert_eq!(me, 47_811, "the caller keeps its pid");
     assert_eq!(
         again,
         Err(LxError::EINVAL),

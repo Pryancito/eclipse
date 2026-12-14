@@ -5,7 +5,11 @@
 //! `CLONE_NEWUSER` into a user namespace of its own under its own
 //! (`linux_object::process::UserNamespace`), `CLONE_NEWPID` sends its next
 //! children into a PID namespace of their own
-//! (`linux_object::process::PidNamespace`); a call that asks for any other
+//! (`linux_object::process::PidNamespace`), `CLONE_NEWUTS` and
+//! `CLONE_NEWIPC` give it a UTS namespace copied from its own and an empty
+//! IPC namespace, `CLONE_NEWCGROUP` a cgroup namespace
+//! (`linux_object::process::NsProxy`); a call that asks for the network
+//! one
 //! namespace still gets `ENOSYS`;
 //! the rest is what Linux 6.18 answers (`clone-survey`, measured there with
 //! glibc and musl):
@@ -45,6 +49,9 @@ const UNSHARE_KNOWN: usize = CloneFlags::THREAD.bits()
     | CloneFlags::NEWNS.bits()
     | CloneFlags::NEWUSER.bits()
     | CloneFlags::NEWPID.bits()
+    | CloneFlags::NEWUTS.bits()
+    | CloneFlags::NEWIPC.bits()
+    | CloneFlags::NEWCGROUP.bits()
     | UNSUPPORTED_CLONE_NS.bits()
     | NEWTIME;
 
@@ -80,8 +87,14 @@ pub(super) fn unshare_plan(flags: usize, sharing: Sharing) -> LxResult<bool> {
     }
     // Where its children go is the process's here, not one thread's as on
     // Linux: only a process with one thread has it alone.
-    if f.contains(CloneFlags::NEWPID) {
+    // So are its UTS and IPC namespaces; and a namespace of IPC objects of
+    // its own ends the undo list it had in the old one (`unshare`:
+    // `CLONE_NEWIPC` implies `CLONE_SYSVSEM`).
+    if f.intersects(CloneFlags::NEWPID | NSPROXY_FLAGS) {
         f |= CloneFlags::THREAD;
+    }
+    if f.contains(CloneFlags::NEWIPC) {
+        f |= CloneFlags::SYSVSEM;
     }
     if f.contains(CloneFlags::VM) {
         f |= CloneFlags::SIGHAND;
@@ -119,7 +132,10 @@ impl Syscall<'_> {
         // namespace it will be in, before anything is changed.
         let new_ns = flags & CloneFlags::NEWNS.bits() != 0;
         let new_pid = flags & CloneFlags::NEWPID.bits() != 0;
-        if (new_ns || new_pid)
+        let new_uts = flags & CloneFlags::NEWUTS.bits() != 0;
+        let new_ipc = flags & CloneFlags::NEWIPC.bits() != 0;
+        let new_cgroup = flags & CloneFlags::NEWCGROUP.bits() != 0;
+        if (new_ns || new_pid || new_uts || new_ipc || new_cgroup)
             && user_ns.is_none()
             && !lp
                 .credentials()
@@ -137,7 +153,14 @@ impl Syscall<'_> {
             lp.unshare_pid_ns()?;
         }
         if undo {
+            // Out of the old namespace's sets, before leaving it.
             self.linux_process().semaphores_unshare();
+        }
+        if new_uts || new_ipc || new_cgroup {
+            let copy = lp
+                .nsproxy()
+                .copied((new_uts, new_ipc, new_cgroup), &lp.user_ns());
+            lp.set_nsproxy(copy);
         }
         Ok(0)
     }

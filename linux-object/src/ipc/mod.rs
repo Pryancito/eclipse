@@ -1,6 +1,8 @@
 //! Linux Inter-Process Communication
 #![deny(missing_docs)]
 mod mqueue;
+mod ns;
+pub use self::ns::IpcNamespace;
 mod msgqueue;
 mod semary;
 #[cfg(test)]

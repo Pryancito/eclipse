@@ -52,7 +52,9 @@ mod mnt_ns;
 mod ns_ids;
 mod pid_ns;
 pub use pid_ns::{PidNamespace, PidNumber};
+mod nsproxy;
 mod pid_ns_reaper;
+pub use nsproxy::{current_nsproxy, NsProxy};
 use pid_ns_reaper::{live_init, nearest_live_subreaper, ns_reaper, reaper_for, zap_pid_ns_if_init};
 mod user_ns;
 pub use user_ns::{IdKind, UserNamespace, OVERFLOW_ID};
@@ -700,6 +702,7 @@ impl NewChild for Process {
         let new_linux_proc = LinuxProcess {
             root_inode: RwLock::new(linux_parent.root_inode()),
             mnt_ns: RwLock::new(linux_parent.mnt_ns()),
+            nsproxy: RwLock::new(linux_parent.nsproxy()),
             own_user_ns: AtomicBool::new(linux_parent.own_user_ns.load(Ordering::Relaxed)),
             pid: pid_ns::PidNumber::new(
                 pid_ns.unwrap_or_else(|| linux_parent.pid_ns_for_children()),
@@ -1351,6 +1354,8 @@ pub struct LinuxProcess {
     /// The mount namespace it is in: whose tree its paths walk and whose
     /// table `mount(2)` and `/proc/self/mountinfo` read.
     mnt_ns: RwLock<Arc<crate::fs::MountNamespace>>,
+    /// Its UTS and IPC namespaces.
+    nsproxy: RwLock<NsProxy>,
     /// Its credentials are in a user namespace other than the initial one,
     /// so the ids it is shown are translated ([`Self::view_metadata`]).
     /// Kept beside them so a `stat` outside one asks no lock.
@@ -2013,6 +2018,7 @@ impl LinuxProcess {
         LinuxProcess {
             root_inode: RwLock::new(root_inode),
             mnt_ns: RwLock::new(crate::fs::MountNamespace::initial()),
+            nsproxy: RwLock::new(NsProxy::initial()),
             own_user_ns: AtomicBool::new(false),
             pid: pid_ns::PidNumber::new(PidNamespace::initial()),
             pid_ns_for_children: RwLock::new(None),

@@ -179,6 +179,8 @@ mod ns_tests;
 mod pidns_tests;
 #[cfg(test)]
 mod userns_tests;
+#[cfg(test)]
+mod utsipc_tests;
 
 #[cfg(test)]
 mod tests {

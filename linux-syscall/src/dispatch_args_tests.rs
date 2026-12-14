@@ -1062,9 +1062,9 @@ fn each_setting_answers_what_it_was_set_to() {
             // first word.
             assert_eq!(by_number(sys, Sys::UNSHARE, [0, 0, 0, 0, 0, 0]).await, 0);
             assert_eq!(
-                by_number(sys, Sys::UNSHARE, [1 << 26, 0, 0, 0, 0, 0]).await,
+                by_number(sys, Sys::UNSHARE, [1 << 30, 0, 0, 0, 0, 0]).await,
                 errno(LxError::ENOSYS),
-                "a new UTS namespace is not ENOSYS any more"
+                "a new network namespace is not ENOSYS any more"
             );
             assert_eq!(
                 by_number(sys, Sys::UNSHARE, [0, 1 << 28, 0, 0, 0, 0]).await,

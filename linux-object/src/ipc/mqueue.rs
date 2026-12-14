@@ -207,7 +207,6 @@ struct Account {
 }
 
 lazy_static! {
-    static ref NAMES: Mutex<BTreeMap<String, Arc<PosixMq>>> = Mutex::new(BTreeMap::new());
     static ref ACCOUNT: Mutex<Account> = Mutex::new(Account {
         queues: 0,
         bytes: BTreeMap::new(),
@@ -303,7 +302,8 @@ pub fn mq_open(
     cred: &MqCred,
 ) -> LxResult<(Arc<PosixMq>, bool)> {
     check_name(name)?;
-    let mut names = NAMES.lock();
+    let ipc_ns = crate::ipc::ns::current();
+    let mut names = ipc_ns.mq_names.lock();
     if let Some(queue) = names.get(name) {
         if oflag & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
             return Err(LxError::EEXIST);
@@ -332,7 +332,8 @@ pub fn mq_open(
 /// makes the queue.
 pub fn mq_forget_created(queue: &Arc<PosixMq>) {
     let removed = {
-        let mut names = NAMES.lock();
+        let ipc_ns = crate::ipc::ns::current();
+        let mut names = ipc_ns.mq_names.lock();
         match names.get(queue.name.as_str()) {
             Some(q) if Arc::ptr_eq(q, queue) => names.remove(queue.name.as_str()),
             _ => None,
@@ -347,7 +348,8 @@ pub fn mq_forget_created(queue: &Arc<PosixMq>) {
 pub fn mq_unlink(name: &str, cred: &MqCred) -> LxResult<()> {
     check_name(name)?;
     let removed = {
-        let mut names = NAMES.lock();
+        let ipc_ns = crate::ipc::ns::current();
+        let mut names = ipc_ns.mq_names.lock();
         let queue = names.get(name).ok_or(LxError::ENOENT)?;
         if cred.euid != queue.uid && cred.euid != 0 && !cred.fowner {
             return Err(LxError::EPERM);

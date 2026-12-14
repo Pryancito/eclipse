@@ -7,8 +7,7 @@
 
 use super::*;
 
-/// Every namespace flag but `CLONE_NEWNS`, `CLONE_NEWUSER` and
-/// `CLONE_NEWPID` (the mount, user and PID namespaces, which are here) is
+/// The network namespace flag (the one this kernel has not got) is
 /// refused, each with the bit Linux
 /// gives it.
 ///
@@ -19,12 +18,7 @@ use super::*;
 /// parent's namespace while the caller believes it was isolated.
 #[test]
 fn every_namespace_flag_is_refused_with_its_linux_value() {
-    let named: [(usize, &str); 4] = [
-        (1 << 25, "CLONE_NEWCGROUP"),
-        (1 << 26, "CLONE_NEWUTS"),
-        (1 << 27, "CLONE_NEWIPC"),
-        (1 << 30, "CLONE_NEWNET"),
-    ];
+    let named: [(usize, &str); 1] = [(1 << 30, "CLONE_NEWNET")];
     for (bits, name) in named.iter() {
         let f = CloneFlags::from_bits_truncate(*bits);
         assert_eq!(f.bits(), *bits, "{} is not the bit this kernel names", name);
@@ -39,6 +33,9 @@ fn every_namespace_flag_is_refused_with_its_linux_value() {
         (1 << 17, CloneFlags::NEWNS),
         (1 << 28, CloneFlags::NEWUSER),
         (1 << 29, CloneFlags::NEWPID),
+        (1 << 26, CloneFlags::NEWUTS),
+        (1 << 27, CloneFlags::NEWIPC),
+        (1 << 25, CloneFlags::NEWCGROUP),
     ] {
         let ns = CloneFlags::from_bits_truncate(bit);
         assert_eq!(ns, flag);
@@ -50,19 +47,15 @@ fn every_namespace_flag_is_refused_with_its_linux_value() {
     }
 }
 
-/// The mask is those four bits and nothing else.
+/// The mask is that bit and nothing else.
 ///
 /// Written out as one number because that is the shape a drift shows up
 /// in: a flag dropped from the list leaves five assertions above still
 /// passing.
 #[test]
-fn the_namespace_mask_is_only_those_four_bits() {
-    assert_eq!(
-        UNSUPPORTED_CLONE_NS.bits(),
-        0x4E00_0000,
-        "the six from NEWCGROUP up but NEWUSER and NEWPID"
-    );
-    assert_eq!(UNSUPPORTED_CLONE_NS.bits().count_ones(), 4);
+fn the_namespace_mask_is_only_the_network_bit() {
+    assert_eq!(UNSUPPORTED_CLONE_NS.bits(), 0x4000_0000, "NEWNET");
+    assert_eq!(UNSUPPORTED_CLONE_NS.bits().count_ones(), 1);
 }
 
 /// A `clone` that asks for no namespace is left alone.
@@ -97,10 +90,7 @@ fn the_ordinary_clones_ask_for_no_namespace() {
 #[test]
 fn the_refusal_names_what_was_asked_for_and_no_more() {
     let asked = CloneFlags::NEWUTS | CloneFlags::NEWNET | CloneFlags::VM | CloneFlags::VFORK;
-    assert_eq!(
-        clone_namespaces_refused(asked),
-        CloneFlags::NEWUTS | CloneFlags::NEWNET
-    );
+    assert_eq!(clone_namespaces_refused(asked), CloneFlags::NEWNET);
 }
 
 /// Sharing the descriptor table, the filesystem information, the signal
