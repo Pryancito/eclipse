@@ -6,11 +6,19 @@
 //!
 //! The default device is /dev/dsp (first HDA controller). On a machine with
 //! NVIDIA HDMI audio the GPU functions are /dev/dsp1, /dev/dsp2, …
+//!
+//! A card does not mix: while PulseAudio runs it keeps every card's PCM open
+//! (module-alsa-sink, no suspend-on-idle), so `/dev/dsp` answers `EBUSY`, as
+//! Linux's OSS emulation does on a card that a sound server holds. On Linux
+//! the answer is `padsp`/osspd, which route `/dev/dsp` through the server;
+//! wavplay is static, so it does the same itself: on `EBUSY` it plays
+//! through PulseAudio with `pacat` (pulseaudio-utils), on the default output
+//! (the one lunarbar picks), or on the sink of the card `-d` named.
 
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::io::AsRawFd;
-use std::process::exit;
+use std::process::{exit, Command, Stdio};
 
 const SNDCTL_DSP_SPEED: libc::c_ulong = 0xc004_5002;
 const SNDCTL_DSP_SETFMT: libc::c_ulong = 0xc004_5005;
@@ -122,8 +130,122 @@ fn sine_tone(freq: f32, secs: f32, rate: u32) -> Vec<u8> {
     out
 }
 
+/// The ALSA card number of an OSS node: `/dev/dsp` is card 0, `/dev/dspN`
+/// card N (`linux-object/src/fs/devfs/dsp.rs`, udrv-hda's `oss`).
+fn dsp_card(device: &str) -> Option<u32> {
+    let name = device.rsplit('/').next()?;
+    let n = name.strip_prefix("dsp")?;
+    if n.is_empty() {
+        Some(0)
+    } else {
+        n.parse().ok()
+    }
+}
+
+/// The name of the sink that plays on ALSA card `card`, read from
+/// `pactl list sinks` (each sink's `Name:` and its `alsa.card = "N"`).
+fn sink_of_card(listing: &str, card: u32) -> Option<String> {
+    let want = format!("alsa.card = \"{card}\"");
+    let mut name: Option<&str> = None;
+    for line in listing.lines() {
+        let l = line.trim();
+        if let Some(n) = l.strip_prefix("Name: ") {
+            name = Some(n.trim());
+        } else if l == want {
+            if let Some(n) = name {
+                return Some(n.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// `name` from PATH, or from /usr/bin when PATH does not reach it (a shell
+/// whose PATH holds only busybox's directories).
+fn tool(name: &str) -> String {
+    let in_path = std::env::var_os("PATH")
+        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()));
+    if in_path {
+        name.to_string()
+    } else {
+        format!("/usr/bin/{name}")
+    }
+}
+
+/// `pacat`'s arguments for `rate` Hz, `channels` channels of S16LE on stdin.
+fn pacat_args(rate: u32, channels: u16, sink: Option<&str>) -> Vec<String> {
+    let mut a = vec![
+        "--playback".to_string(),
+        "--raw".to_string(),
+        "--format=s16le".to_string(),
+        format!("--rate={rate}"),
+        format!("--channels={channels}"),
+        "--client-name=wavplay".to_string(),
+        "--stream-name=wavplay".to_string(),
+    ];
+    if let Some(s) = sink {
+        a.push(format!("--device={s}"));
+    }
+    a
+}
+
+/// Play `pcm` through PulseAudio with `pacat`; the process's exit status.
+fn play_via_pulse(
+    pcm: &[u8],
+    rate: u32,
+    channels: u16,
+    card: Option<u32>,
+    device: &str,
+    busy: &std::io::Error,
+) -> i32 {
+    let sink = card.and_then(|c| {
+        let out = Command::new(tool("pactl"))
+            .args(["list", "sinks"])
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        sink_of_card(&String::from_utf8_lossy(&out.stdout), c)
+    });
+    eprintln!(
+        "wavplay: {device} is held by the sound server; playing through PulseAudio ({}, {rate} Hz, {channels} ch)",
+        sink.as_deref().unwrap_or("default output")
+    );
+    let mut child = match Command::new(tool("pacat"))
+        .args(pacat_args(rate, channels, sink.as_deref()))
+        .stdin(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("wavplay: {device}: {busy}");
+            eprintln!("wavplay: pacat: {e} (install pulseaudio-utils, or stop pulseaudio)");
+            return 1;
+        }
+    };
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let wrote = stdin.write_all(pcm);
+    drop(stdin); // EOF: pacat drains what it has and exits
+    let status = child.wait();
+    if let Err(e) = wrote {
+        eprintln!("wavplay: pacat: {e}");
+        return 1;
+    }
+    match status {
+        Ok(s) if s.success() => 0,
+        Ok(s) => {
+            eprintln!("wavplay: pacat: {s}");
+            1
+        }
+        Err(e) => {
+            eprintln!("wavplay: pacat: {e}");
+            1
+        }
+    }
+}
+
 fn main() {
     let mut device = String::from("/dev/dsp");
+    let mut device_named = false;
     let mut tone_hz: Option<f32> = None;
     let mut path: Option<String> = None;
 
@@ -134,7 +256,8 @@ fn main() {
                 device = args.next().unwrap_or_else(|| {
                     eprintln!("wavplay: -d needs a device path");
                     exit(2);
-                })
+                });
+                device_named = true;
             }
             "--tone" => {
                 tone_hz = Some(440.0);
@@ -172,13 +295,22 @@ fn main() {
         (wav.data, wav.rate, wav.channels)
     };
 
-    let mut dev = std::fs::OpenOptions::new()
-        .write(true)
-        .open(&device)
-        .unwrap_or_else(|e| {
+    let mut dev = match std::fs::OpenOptions::new().write(true).open(&device) {
+        Ok(dev) => dev,
+        Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
+            // The sound server holds the card: play through it instead.
+            let card = if device_named {
+                dsp_card(&device)
+            } else {
+                None
+            };
+            exit(play_via_pulse(&pcm, rate, channels, card, &device, &e));
+        }
+        Err(e) => {
             eprintln!("wavplay: {device}: {e}");
             exit(1);
-        });
+        }
+    };
     let fd = dev.as_raw_fd();
 
     let fmt = ioctl_int(fd, SNDCTL_DSP_SETFMT, AFMT_S16_LE, "SETFMT");
@@ -211,7 +343,11 @@ fn main() {
 
     eprintln!(
         "wavplay: {} -> {device} ({dev_rate} Hz, {dev_ch} ch, {} KiB)",
-        if tone_hz.is_some() { "test tone" } else { "wav" },
+        if tone_hz.is_some() {
+            "test tone"
+        } else {
+            "wav"
+        },
         pcm.len() / 1024
     );
 
@@ -227,4 +363,42 @@ fn main() {
         }
     }
     unsafe { libc::ioctl(fd, SNDCTL_DSP_SYNC as _, 0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dsp_node_names_its_card() {
+        assert_eq!(dsp_card("/dev/dsp"), Some(0));
+        assert_eq!(dsp_card("/dev/dsp1"), Some(1));
+        assert_eq!(dsp_card("/dev/dsp12"), Some(12));
+        assert_eq!(dsp_card("/dev/audio"), None);
+        assert_eq!(dsp_card("/dev/dspx"), None);
+    }
+
+    #[test]
+    fn sink_found_by_alsa_card() {
+        let listing = "Sink #0\n\tState: IDLE\n\tName: alsa_output.hw_0_0\n\tProperties:\n\t\talsa.card = \"0\"\n\t\talsa.card_name = \"HDA\"\n\nSink #1\n\tName: analog\n\tProperties:\n\t\talsa.card = \"1\"\n";
+        assert_eq!(
+            sink_of_card(listing, 0).as_deref(),
+            Some("alsa_output.hw_0_0")
+        );
+        assert_eq!(sink_of_card(listing, 1).as_deref(), Some("analog"));
+        assert_eq!(sink_of_card(listing, 2), None);
+    }
+
+    #[test]
+    fn pacat_gets_the_stream_format() {
+        let a = pacat_args(48000, 2, Some("analog"));
+        assert!(a.contains(&"--raw".to_string()));
+        assert!(a.contains(&"--format=s16le".to_string()));
+        assert!(a.contains(&"--rate=48000".to_string()));
+        assert!(a.contains(&"--channels=2".to_string()));
+        assert!(a.contains(&"--device=analog".to_string()));
+        assert!(!pacat_args(44100, 1, None)
+            .iter()
+            .any(|x| x.starts_with("--device")));
+    }
 }
