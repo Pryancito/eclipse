@@ -51,7 +51,12 @@ const WORKERS: usize = 4;
 fn waits(req: &Msg) -> bool {
     const DRM_TYPE: u64 = 0x64;
     const WAIT_VBLANK_NR: u64 = 0x3a;
-    const NOUVEAU_GEM_CPU_PREP: u64 = 0x40 + 0x04;
+    // `DRM_COMMAND_BASE + DRM_NOUVEAU_*` (`nouveau_drm.h`): GEM_CPU_PREP
+    // is 0x42 there, not 0x04. With 0x04 the pool took nr 0x44, which no
+    // driver arm waits on (GROBJ_ALLOC), and a CPU_PREP -- which waits up to 30 s for every
+    // process that maps the buffer -- was answered on the thread that reads
+    // the FIFO, holding back every other request to the card meanwhile.
+    const NOUVEAU_GEM_CPU_PREP: u64 = 0x40 + 0x42;
     const NOUVEAU_VM_BIND: u64 = 0x40 + 0x11;
     match req.op {
         drm_remote::op::WAIT_VBLANK => true,
@@ -371,6 +376,41 @@ pub mod check {
             _: u32,
         ) -> bool {
             false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `_IOC(dir, 'd', nr, size)` as libdrm encodes a DRM ioctl.
+    fn ioc(nr: u64, size: u64) -> u64 {
+        (3 << 30) | (size << 16) | (0x64 << 8) | nr
+    }
+
+    fn ioctl(cmd: u64) -> Msg {
+        Msg {
+            op: drm_remote::op::IOCTL,
+            a: cmd,
+            ..Msg::default()
+        }
+    }
+
+    /// The requests that wait in the driver go to the pool, by the numbers
+    /// `nouveau_drm.h` gives them; the ones that answer at once do not.
+    #[test]
+    fn the_requests_that_wait_are_the_ones_nouveau_numbers_so() {
+        // DRM_IOCTL_NOUVEAU_GEM_CPU_PREP: nr 0x40 + 0x42, 16 bytes.
+        assert!(waits(&ioctl(ioc(0x40 + 0x42, 16))), "GEM_CPU_PREP");
+        // DRM_IOCTL_NOUVEAU_VM_BIND: nr 0x40 + 0x11.
+        assert!(waits(&ioctl(ioc(0x40 + 0x11, 48))), "VM_BIND");
+        // DRM_IOCTL_WAIT_VBLANK: core nr 0x3a.
+        assert!(waits(&ioctl(ioc(0x3a, 24))), "WAIT_VBLANK");
+        // GEM_INFO (0x40 + 0x44), GEM_NEW (0x40 + 0x40), EXEC (0x40 + 0x12)
+        // and GEM_CPU_FINI (0x40 + 0x43) answer at once.
+        for nr in [0x40 + 0x44, 0x40 + 0x40, 0x40 + 0x12, 0x40 + 0x43] {
+            assert!(!waits(&ioctl(ioc(nr, 16))), "nr {nr:#x}");
         }
     }
 }
