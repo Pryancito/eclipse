@@ -1436,19 +1436,18 @@ fn primary_main(config: kernel_hal::KernelConfig) {
                 linux_object::fs::devfs::drm_scheme::set_master_check_enabled(true);
                 klog_info!("Eclipse: DRM_MASTER check ENABLED (drm.master_check)");
             }
-            // Sincronizacion implicita en los buffers que un proceso presta
-            // a otro, ENCENDIDA por defecto: un EXEC espera a lo que el dueno
-            // del buffer tenga en vuelo antes de leerlo, que es lo que en
-            // Linux hace el `dma_resv` del objeto. Sin ella, un compositor que
-            // muestrea el frame recien dibujado de un cliente no esperaba a
-            // nadie salvo que ambos hablasen `linux-drm-syncobj-v1`, y el
-            // frame salia a medio pintar. `nvidia.implicit_sync=off` vuelve al
-            // comportamiento anterior sin recompilar.
-            if kernel_hal::cmdline::is_off(&options.cmdline, "nvidia.implicit_sync") {
-                kernel_hal::drivers::set_implicit_sync_enabled(false);
+            // Sincronizacion implicita en el EXEC, APAGADA por defecto como
+            // en Linux: el EXEC de nouveau no anade dependencias implicitas;
+            // las hace userspace con los sync_file del dma-buf o con
+            // `linux-drm-syncobj-v1`. Esperar al ULTIMO fence del dueno del
+            // buffer creaba un ciclo con la sincronizacion explicita
+            // (glmark2 bajo Xwayland: DEVICE_LOST). `nvidia.implicit_sync=on`
+            // la vuelve a encender sin recompilar.
+            if kernel_hal::cmdline::flag(&options.cmdline, "nvidia.implicit_sync") {
+                kernel_hal::drivers::set_implicit_sync_enabled(true);
                 klog_info!(
-                    "Eclipse: nvidia.implicit_sync=off -- un EXEC solo espera los syncobj que \
-                     nombra su cliente (puede salir un frame a medio dibujar)"
+                    "Eclipse: nvidia.implicit_sync=on -- un EXEC espera tambien al ultimo \
+                     fence de quien le presta un buffer"
                 );
             }
             // Pre-present fence wait, ON by default: a legacy SETCRTC /

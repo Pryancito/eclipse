@@ -87,9 +87,16 @@ fn wait(gpu: &NvidiaGpu, ctx: u32, pid: u64) -> [u64; 7] {
 /// Puts back what a test turns: the hatch, the wedged flag of context 2
 /// and the spin hook, whether the test passed or not.
 struct Scene;
+impl Scene {
+    /// The switch on for the test: it is off by default, as on Linux.
+    fn on() -> Scene {
+        implicit_sync::set_enabled(true);
+        Scene
+    }
+}
 impl Drop for Scene {
     fn drop(&mut self) {
-        implicit_sync::set_enabled(true);
+        implicit_sync::set_enabled(false);
         nv::ctx_clear_wedged(2);
         *GPU_SPIN_HOOK.lock() = None;
     }
@@ -103,7 +110,7 @@ const NO_FENCE: [u64; 7] = [1, 0, 0, 0, 1, 0, 0];
 #[test]
 fn with_the_hatch_off_nothing_is_looked_at() {
     let _g = LOCK.lock();
-    let _s = Scene;
+    let _s = Scene::on();
     let gpu = gpu();
     lend(&gpu);
     entry(&gpu, B, 2, true);
@@ -124,7 +131,7 @@ fn with_the_hatch_off_nothing_is_looked_at() {
 #[test]
 fn a_producer_with_no_ring_to_wait_on_is_a_dependency_with_no_fence() {
     let _g = LOCK.lock();
-    let _s = Scene;
+    let _s = Scene::on();
     let gpu = gpu();
     lend(&gpu);
     assert_eq!(wait(&gpu, 1, A), NO_FENCE, "no entry, no RM channel");
@@ -143,7 +150,7 @@ fn a_producer_with_no_ring_to_wait_on_is_a_dependency_with_no_fence() {
 #[test]
 fn a_producer_on_the_same_ring_is_ordered_by_the_ring() {
     let _g = LOCK.lock();
-    let _s = Scene;
+    let _s = Scene::on();
     let gpu = gpu();
     lend(&gpu);
     entry(&gpu, B, 1, true);
@@ -168,7 +175,7 @@ fn a_producer_on_the_same_ring_is_ordered_by_the_ring() {
 #[test]
 fn a_zombie_producer_is_skipped_before_its_fence_is_read() {
     let _g = LOCK.lock();
-    let _s = Scene;
+    let _s = Scene::on();
     let gpu = gpu();
     lend(&gpu);
     entry(&gpu, B, 2, true);
@@ -188,7 +195,7 @@ fn a_zombie_producer_is_skipped_before_its_fence_is_read() {
 #[test]
 fn a_wedged_producer_is_not_waited_for() {
     let _g = LOCK.lock();
-    let _s = Scene;
+    let _s = Scene::on();
     let gpu = gpu();
     lend(&gpu);
     entry(&gpu, B, 2, true);
@@ -210,7 +217,7 @@ fn a_wedged_producer_is_not_waited_for() {
 #[test]
 fn a_fence_that_lands_during_the_wait_ends_it() {
     let _g = LOCK.lock();
-    let _s = Scene;
+    let _s = Scene::on();
     let gpu = gpu();
     lend(&gpu);
     entry(&gpu, B, 2, true);
@@ -242,6 +249,7 @@ fn a_fence_that_lands_during_the_wait_ends_it() {
 #[test]
 fn an_exec_acquires_a_lenders_fence_on_the_gpu_instead_of_spinning() {
     let _g = LOCK.lock();
+    let _s = Scene::on();
     let _live = LiveBytes::hold();
     let gpu = gpu_rm_ladder();
     FAKE_RM.lock().peer = true;

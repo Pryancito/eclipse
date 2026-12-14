@@ -113,7 +113,7 @@ pub use nvidia::vm_bind::set_unwind_enabled as set_vm_bind_unwind_enabled;
 pub fn set_nvidia_registry(text: &str) -> alloc::vec::Vec<(alloc::string::String, u32)> {
     nvidia_rm_sys::registry::set(text)
 }
-/// The implicit-sync hatch (`nvidia.implicit_sync=off`), for `zCore`'s
+/// The implicit-sync switch (`nvidia.implicit_sync=on`, default off), for `zCore`'s
 /// cmdline parsing by way of `kernel_hal::drivers`.
 #[cfg(target_arch = "x86_64")]
 pub use nvidia::implicit_sync::{

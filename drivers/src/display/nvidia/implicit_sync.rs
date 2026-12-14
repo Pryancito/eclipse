@@ -5,11 +5,25 @@ use super::NvidiaGpu;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-/// ON by default. `nvidia.implicit_sync=off` restores the old behaviour (a
-/// submission waits only for the syncobjs its client named) without a
-/// rebuild, because the wait this adds sits in the hottest path the driver
-/// has and its granularity is coarser than Linux's.
-static IMPLICIT_SYNC: AtomicBool = AtomicBool::new(true);
+/// OFF by default, as on Linux: nouveau's `EXEC` (the VM_BIND uAPI) adds no
+/// implicit dependency at all, and userspace does implicit sync itself
+/// through the dma-buf's reservation (`DMA_BUF_IOCTL_IMPORT_SYNC_FILE` on
+/// present, `EXPORT_SYNC_FILE` before reading a buffer another process
+/// wrote), which this kernel implements; or it speaks
+/// `linux-drm-syncobj-v1`.
+///
+/// What this path waits for is coarser than a reservation: the producer's
+/// LATEST fence, not the fence of the job that wrote the buffer. With
+/// explicit sync that is a cycle. glmark2 under Xwayland: its next frame
+/// waits for the release point of an image the compositor still reads; the
+/// compositor signals that release after its own render; and that render,
+/// through this path, waited for glmark2's latest fence -- the very frame
+/// waiting for the release. With the wait on the CPU the 50 ms budget broke
+/// the cycle (slow frames); with the wait on the GPU (ACQUIRE) nothing does,
+/// and both rings sat until the 10 s timeout and `VK_ERROR_DEVICE_LOST`.
+///
+/// `nvidia.implicit_sync=on` turns it back on without a rebuild.
+static IMPLICIT_SYNC: AtomicBool = AtomicBool::new(false);
 
 pub fn set_enabled(v: bool) {
     IMPLICIT_SYNC.store(v, Ordering::Relaxed);
@@ -71,7 +85,7 @@ pub(crate) fn profile_line() -> alloc::string::String {
         if enabled() {
             "ON"
         } else {
-            "OFF (nvidia.implicit_sync=off)"
+            "OFF (default, as on Linux; nvidia.implicit_sync=on enables it)"
         },
         EXECS_WITH_DEPS.load(Ordering::Relaxed),
         WAITED.load(Ordering::Relaxed),
@@ -450,12 +464,12 @@ mod tests {
     }
 
     #[test]
-    fn the_hatch_is_on_by_default() {
+    fn the_switch_is_off_by_default_as_on_linux() {
         // Under the lock every test that flips `ENABLED` takes: read
         // without it, this failed whenever it ran inside another test's
         // window with the hatch off (CI's `--test-threads=1` hid it).
         let _g = crate::test_globals::LOCK.lock();
-        assert!(enabled());
+        assert!(!enabled());
     }
 
     #[test]
@@ -501,8 +515,8 @@ mod tests {
         set_enabled(false);
         assert_eq!(
             profile_line(),
-            "[gpudbg]  implicit sync: OFF (nvidia.implicit_sync=off) -- execs with foreign \
-             buffers=7 waited=6 (5us) already-landed=4 no-fence=3 zombie-producer=2 TIMED-OUT=1 \
+            "[gpudbg]  implicit sync: OFF (default, as on Linux; nvidia.implicit_sync=on enables \
+             it) -- execs with foreign buffers=7 waited=6 (5us) already-landed=4 no-fence=3 zombie-producer=2 TIMED-OUT=1 \
              on-gpu=0"
         );
         set_enabled(was);
