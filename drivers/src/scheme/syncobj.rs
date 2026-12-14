@@ -3117,6 +3117,69 @@ pub fn describe(handles: &[u32], points: Option<&[u64]>) -> alloc::string::Strin
     list
 }
 
+/// What `handle` is waiting on, for `/proc/stalls`: its counter, the
+/// processes holding it, its hardware fences in flight (point, channel, how
+/// long ago submitted) and its links, each link's sources described the same
+/// way, `depth` levels down. A wait that never ends names a point nothing
+/// will reach; this says which object should have reached it, and who holds
+/// that object.
+pub fn describe_chain(handle: u32, depth: u8) -> alloc::string::String {
+    let table = TABLE.lock();
+    let mut out = alloc::string::String::new();
+    describe_chain_locked(&table, handle, depth, now_us(), &mut out);
+    out
+}
+
+fn describe_chain_locked(
+    table: &SyncobjTable,
+    handle: u32,
+    depth: u8,
+    now: u64,
+    out: &mut alloc::string::String,
+) {
+    use core::fmt::Write;
+    let Some(obj) = table.objects.iter().find(|o| o.handle == handle) else {
+        let _ = write!(out, "{:#x}:gone", handle);
+        return;
+    };
+    let _ = write!(
+        out,
+        "{:#x}:{}{} refs={} pids={:?}",
+        handle,
+        if obj.chain { "timeline@" } else { "binary@" },
+        obj.point,
+        obj.refs,
+        obj.holders
+    );
+    for f in table.pending.iter().filter(|f| f.handle == handle) {
+        let _ = write!(
+            out,
+            " fence({}@ctx{} {}ms)",
+            f.point,
+            f.ctx_idx,
+            now.wrapping_sub(f.submitted_us) / 1000
+        );
+    }
+    for link in &obj.links {
+        let _ = write!(out, " link({}<-", link.dst_point);
+        if link.deps.is_empty() {
+            out.push_str("behind");
+        }
+        for (i, &(src, target)) in link.deps.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{:#x}>={}", src, target);
+            if depth > 0 {
+                out.push_str(" [");
+                describe_chain_locked(table, src, depth - 1, now, out);
+                out.push(']');
+            }
+        }
+        out.push(')');
+    }
+}
+
 #[cfg(test)]
 mod tests;
 

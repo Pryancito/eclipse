@@ -377,6 +377,17 @@ pub fn render() -> String {
             kind.aux_label(),
             aux
         ));
+        // What the GPU wait is waiting on, and who should reach it: the
+        // object, its fences in flight and its links, three levels down.
+        // Taken here, with no lock of this table held.
+        if kind == Kind::SyncobjWait {
+            s.push_str("            ");
+            s.push_str(&zcore_drivers::scheme::syncobj::describe_chain(
+                detail as u32,
+                3,
+            ));
+            s.push('\n');
+        }
     }
     s
 }
