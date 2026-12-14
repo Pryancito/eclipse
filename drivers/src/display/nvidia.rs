@@ -258,7 +258,7 @@ pub use boot_edid::{boot_edid, set_boot_edid};
 
 /// `/proc/gpuready`'s answer for this GPU; own file for the size ceiling, no
 /// logic change.
-mod gem_free_queue;
+pub(super) mod gem_free_queue;
 /// `GEM_NEW`'s per-card quota and its `ENOMEM` report.
 pub(super) mod gem_quota;
 mod gpu_ready;
@@ -4271,6 +4271,11 @@ impl DrmScheme for NvidiaGpu {
         NvidiaGpu::nvkms_service(self)
     }
 
+    fn reap_service(&self) -> bool {
+        self.reap_zombie_contexts();
+        !self.nouveau_deferred_frees.lock().is_empty() || !self.nouveau_zombies.lock().is_empty()
+    }
+
     fn hw_frame_count(&self) -> Option<u32> {
         nvkms_takeover::hw_frame_count(self)
     }
@@ -6213,8 +6218,11 @@ impl DrmScheme for NvidiaGpu {
 
     fn nouveau_gem_close(&self, handle: u32, owner_pid: u64) -> bool {
         let _phase = crate::scheme::times::span(crate::scheme::times::GEM_CLOSE);
-        // A close is where an earlier close's ring may have passed.
-        gem_free_queue::reap_deferred_frees(self);
+        // A close is where an earlier close's ring may have passed -- unless
+        // a thread of the driver's own frees them (`gem_free_queue::background`).
+        if !gem_free_queue::background() {
+            gem_free_queue::reap_deferred_frees(self);
+        }
         // PRIME share-count gate. A swapchain buffer is referenced by more than
         // one holder at once: the compositor's original GEM_NEW owner plus every
         // PRIME self-import NVK/EGL made of the same buffer (each handed back
@@ -11618,9 +11626,17 @@ impl NvidiaGpu {
                 // when the context could not be prepared (or `nvidia.exec_rm`).
                 // A submit is the event that moves rings: a zombie context
                 // whose waiters have passed can go now.
-                let t = crate::scheme::times::now();
-                self.reap_zombie_contexts();
-                crate::scheme::times::note(crate::scheme::times::EXEC_REAP, t);
+                // With a reaper thread (`gem_free_queue::background`) this
+                // submit does not pay for frees that are not its own: each
+                // one is an unmap and a free in the RM, and a program that
+                // makes and drops buffers every frame (zink's uploads under
+                // `glmark2 build:use-vbo=false`) put them inside every
+                // process's next EXEC. Linux leaves them to TTM's work queue.
+                if !gem_free_queue::background() {
+                    let t = crate::scheme::times::now();
+                    self.reap_zombie_contexts();
+                    crate::scheme::times::note(crate::scheme::times::EXEC_REAP, t);
+                }
                 if self.fast_ctx_ready(device_instance, ctx_idx) {
                     let t = crate::scheme::times::now();
                     let r = self.exec_fast(ctx_idx, owner_pid, req, pushes, &sig_buf, &hw_acquires);
