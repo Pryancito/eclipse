@@ -3760,6 +3760,18 @@ impl LinuxRootfs {
     /// daemon. The kernel PCM stays available as `eclipse_hw` / `hw:0,0` for
     /// the Pulse sink itself and for diagnostics. Without the plugin, `default`
     /// stays direct `hw:0,0` (the old single-client path).
+    ///
+    /// The pulse PCMs say `handle_underrun false`. The sink is a fixed 250 ms
+    /// (`tsched=0`, 4 x 62.5 ms fragments), and a new stream starts as soon as
+    /// it holds one period (the plugin's `prebuf`): the sink then rewinds and
+    /// mixes 250 ms of it at once, finds 23 ms, and tells the client it
+    /// underran. With the default `handle_underrun true` the plugin turns that
+    /// into `EPIPE` on the next write, `snd_pcm_recover` makes a new stream,
+    /// and the new stream underruns the same way: an SDL game (ET: Legacy,
+    /// 44.1 kHz, 1024-frame periods) printed "underrun occurred" for every
+    /// period it wrote, and in QEMU (48 kHz, 2048-frame periods) fed 132 of
+    /// the 469 periods of 20 s. Off, the start is a short gap and the stream
+    /// goes on, filled to the daemon's own target: 474 of 469, no underrun.
     /// The `/etc/fstab` the installed system starts from: the installer
     /// fills in the devices. The disk lines say which filesystem the images
     /// are (`fs`); their columns are the ones `install-eclipse` looks for.
@@ -3800,6 +3812,8 @@ __ECLIPSE_SWAP_DEV__  none               swap    sw                0  0\n"
               # Pulse itself opens eclipse_hw (type hw) to avoid a plugin loop.\n\
               # Direct kernel access: `aplay -D eclipse_hw` (fails while Pulse holds it).\n\
               # Format conversion: `aplay -D plug x.wav`.\n\
+              # handle_underrun false: a new stream always underruns into the\n\
+              # 250 ms sink; reported, every write was EPIPE + a new stream.\n\
               pcm.eclipse_hw {\n\
               \x20   type hw\n\
               \x20   card 0\n\
@@ -3812,6 +3826,7 @@ __ECLIPSE_SWAP_DEV__  none               swap    sw                0  0\n"
               pcm.!default {\n\
               \x20   type pulse\n\
               \x20   server unix:/run/pulse/native\n\
+              \x20   handle_underrun false\n\
               }\n\
               ctl.!default {\n\
               \x20   type pulse\n\
@@ -3820,6 +3835,7 @@ __ECLIPSE_SWAP_DEV__  none               swap    sw                0  0\n"
               pcm.pulse {\n\
               \x20   type pulse\n\
               \x20   server unix:/run/pulse/native\n\
+              \x20   handle_underrun false\n\
               }\n\
               ctl.pulse {\n\
               \x20   type pulse\n\

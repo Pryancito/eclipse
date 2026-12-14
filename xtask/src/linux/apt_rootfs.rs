@@ -2410,6 +2410,13 @@ libfluidsynth3\n\
                 conf.contains("type pulse") && conf.contains("server unix:/run/pulse/native"),
                 "{tag} ({plugin_rel}) did not route ALSA default to PulseAudio:\n{conf}"
             );
+            // A new stream underruns into the fixed 250 ms sink; reported,
+            // every SDL/ALSA game looped on EPIPE (see write_asound_conf).
+            assert_eq!(
+                conf.matches("    handle_underrun false\n").count(),
+                2,
+                "{tag}: both pulse PCMs (default and pulse) must not report underruns:\n{conf}"
+            );
             let _ = fs::remove_dir_all(&rootfs);
         }
 

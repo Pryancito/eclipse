@@ -321,8 +321,44 @@ int main(void) {
     snprintf(path2, sizeof(path2), "%s/root5/bin/udrv-nvme", tmpl);
     assert(!exists(path2));
 
-    /* === 10. la tabla de rutas propias === */
-    assert(ECLIPSE_OWNED_COUNT == 9);
+    /* === 10. REFRESH_IF_OURS: /etc/asound.conf ===
+     * Se pisa el que lleva la marca, se pone si falta, y el que el usuario
+     * hizo suyo (quitó la marca) se queda. */
+    {
+        const char *nuevo = "# eclipse-generated ALSA routing\nhandle_underrun false\n";
+        char live6[512], root6[512];
+        snprintf(live6, sizeof(live6), "%s/live6", tmpl);
+        snprintf(root6, sizeof(root6), "%s/root6", tmpl);
+        snprintf(path, sizeof(path), "%s/etc/asound.conf", live6);
+        write_file(path, nuevo, 0644);
+        snprintf(path2, sizeof(path2), "%s/etc/asound.conf", root6);
+        write_file(path2, "# eclipse-generated ALSA routing\nviejo\n", 0644);
+        changed = 0;
+        assert(refresh_if_ours(path, path2, 0, &changed) == 0 && changed == 1);
+        assert(strcmp(slurp(path2), nuevo) == 0);
+        /* el del usuario, sin la marca, no se toca */
+        write_file(path2, "pcm.!default { type hw card 1 }\n", 0644);
+        changed = 0;
+        assert(refresh_if_ours(path, path2, 0, &changed) == 0 && changed == 0);
+        assert(strcmp(slurp(path2), "pcm.!default { type hw card 1 }\n") == 0);
+        /* uno que falta llega */
+        assert(unlink(path2) == 0);
+        assert(refresh_if_ours(path, path2, 0, &changed) == 0 && changed == 1);
+        assert(strcmp(slurp(path2), nuevo) == 0);
+        /* un origen sin la marca no pisa nada */
+        write_file(path, "sin marca\n", 0644);
+        changed = 0;
+        assert(refresh_if_ours(path, path2, 0, &changed) == 0 && changed == 0);
+        assert(strcmp(slurp(path2), nuevo) == 0);
+        /* y por la tabla entera, igual */
+        write_file(path, nuevo, 0644);
+        write_file(path2, "# eclipse-generated\nviejo\n", 0644);
+        assert(refresh_installed_root(live6, root6, 0) == 0);
+        assert(strcmp(slurp(path2), nuevo) == 0);
+    }
+
+    /* === 11. la tabla de rutas propias === */
+    assert(ECLIPSE_OWNED_COUNT == 10);
     assert(ESP_LOADER_COUNT == 6);
 
     printf("TODO BIEN\n");
