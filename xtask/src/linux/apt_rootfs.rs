@@ -661,6 +661,7 @@ fn report_bootstrap_gaps(root: &Path, cache: &Path, report: &ExtractReport) -> u
 /// is on disk.
 fn fix_common_alternatives(root: &Path) {
     link_bin_bash(root);
+    link_usrmerge_sbin(root);
     // mpg123: the package ships mpg123.bin + output wrappers; `/usr/bin/mpg123`
     // is normally an alternative. Prefer the real binary so callers can pass
     // their own `-o` without fighting a wrapper's preset.
@@ -752,6 +753,44 @@ fn link_bin_bash(root: &Path) {
         if std::os::unix::fs::symlink(&target, &dst).is_ok() {
             println!("apt usrmerge: /bin/{name} -> {target}");
         }
+    }
+}
+
+/// `/sbin/<name>` for every `/usr/sbin/<name>` the image has and `/sbin` has not.
+///
+/// The same usrmerge hole as [`link_bin_bash`], one directory over: on Ubuntu
+/// `/sbin` is a symlink to `usr/sbin`, so a program that runs `/sbin/ldconfig`
+/// finds the `/usr/sbin/ldconfig` that `libc-bin` ships. Here `/sbin` is a real
+/// directory that busybox owns, and the name was not there.
+///
+/// What it broke (14-dic, Moebius's machine, `steam`):
+/// `steam-runtime-identify-library-abi` runs `/sbin/ldconfig -XNv` to learn
+/// where the system's libraries are, the exec failed with ENOENT, and the
+/// launcher printed `Failed to execute child process "/sbin/ldconfig"` and
+/// `the exit status was 127`.
+///
+/// Relative links, as Ubuntu's would resolve, and only for names `/sbin`
+/// lacks: a busybox applet of the same name stays what it is.
+fn link_usrmerge_sbin(root: &Path) {
+    let Ok(entries) = fs::read_dir(root.join("usr/sbin")) else {
+        return;
+    };
+    let sbin = root.join("sbin");
+    let mut linked = 0usize;
+    for ent in entries.flatten() {
+        let name = ent.file_name();
+        let dst = sbin.join(&name);
+        if dst.exists() || dst.is_symlink() {
+            continue;
+        }
+        let _ = fs::create_dir_all(&sbin);
+        let target = Path::new("../usr/sbin").join(&name);
+        if std::os::unix::fs::symlink(&target, &dst).is_ok() {
+            linked += 1;
+        }
+    }
+    if linked > 0 {
+        println!("apt usrmerge: {linked} name(s) of /usr/sbin linked into /sbin");
     }
 }
 
@@ -1949,6 +1988,25 @@ mod extract_report_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sbin_ldconfig_lleva_a_usr_sbin_y_respeta_lo_de_busybox() {
+        let root = std::env::temp_dir().join(format!("xtask-usrmerge-sbin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("usr/sbin")).unwrap();
+        fs::create_dir_all(root.join("sbin")).unwrap();
+        fs::write(root.join("usr/sbin/ldconfig"), b"real").unwrap();
+        fs::write(root.join("usr/sbin/ifconfig"), b"ubuntu").unwrap();
+        fs::write(root.join("sbin/ifconfig"), b"busybox").unwrap();
+        link_usrmerge_sbin(&root);
+        assert_eq!(
+            fs::read_link(root.join("sbin/ldconfig")).unwrap(),
+            Path::new("../usr/sbin/ldconfig")
+        );
+        assert_eq!(fs::read(root.join("sbin/ldconfig")).unwrap(), b"real");
+        assert_eq!(fs::read(root.join("sbin/ifconfig")).unwrap(), b"busybox");
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn deb_arch_maps() {
