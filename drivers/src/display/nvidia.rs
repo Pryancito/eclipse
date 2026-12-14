@@ -11617,8 +11617,39 @@ impl NvidiaGpu {
                 // Nothing this process submits may read a buffer another
                 // process is still writing: the dependency Linux takes from
                 // the buffer's `dma_resv`, which this driver does not have.
+                //
+                // Linux's scheduler waits for such a dependency; here it is an
+                // ACQUIRE through a peer mapping while the ring has room, and a
+                // CPU spin (which in udrv-nvidia held the card's FIFO) only
+                // for the rest. See `implicit_sync::foreign_fences`.
                 let t = crate::scheme::times::now();
-                implicit_sync::wait_for_foreign_producers(self, ctx_idx, owner_pid);
+                let deps = implicit_sync::foreign_fences(self, ctx_idx, owner_pid);
+                if !deps.is_empty() {
+                    let on_gpu = self.fast_ctx_ready(device_instance, ctx_idx);
+                    let with_fence = req.sig_count > 0 && req.sig_ptr != 0;
+                    let room = match self.nouveau_fast.lock().get(ctx_idx as usize) {
+                        Some(FastSlot::Ready(f)) => (f.entries.saturating_sub(1) as usize)
+                            .saturating_sub(pushes.len() + with_fence as usize),
+                        _ => 0,
+                    };
+                    for dep in &deps {
+                        let va = (on_gpu && dep.fence_gpu_va != 0 && hw_acquires.len() < room)
+                            .then(|| self.map_peer_fence_sem(ctx_idx, dep.ctx, dep.fence_gpu_va))
+                            .flatten();
+                        match va {
+                            // An explicit wait already ACQUIREs this payload or a later one.
+                            Some(va)
+                                if hw_acquires.iter().any(|&(v, p)| {
+                                    v == va && p.wrapping_sub(dep.payload) as i32 >= 0
+                                }) => {}
+                            Some(va) => {
+                                hw_acquires.push((va, dep.payload));
+                                implicit_sync::note_acquired_on_gpu();
+                            }
+                            None => implicit_sync::spin_for(owner_pid, ctx_idx, dep),
+                        }
+                    }
+                }
                 crate::scheme::times::note(crate::scheme::times::EXEC_IMPLICIT, t);
                 // Direct-submit path (default): GP entries + GPPut + doorbell
                 // written by the kernel itself, fence resolved lazily by the

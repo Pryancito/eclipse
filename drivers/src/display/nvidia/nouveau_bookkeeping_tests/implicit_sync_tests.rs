@@ -11,7 +11,8 @@ use core::sync::atomic::AtomicU32;
 
 /// The seven counters of the profile line, in print order: execs with
 /// foreign buffers, waited, waited microseconds, already landed, no fence,
-/// zombie producer, timed out.
+/// zombie producer, timed out (the eighth, on-gpu, is the EXEC arm's and
+/// is left out: these tests call the CPU wait).
 fn counters() -> [u64; 7] {
     let line = implicit_sync::profile_line();
     let nums: Vec<u64> = line
@@ -19,9 +20,9 @@ fn counters() -> [u64; 7] {
         .filter(|s| !s.is_empty())
         .filter_map(|s| s.parse().ok())
         .collect();
-    assert!(nums.len() >= 7, "{}", line);
+    assert!(nums.len() >= 8, "{}", line);
     let mut out = [0u64; 7];
-    out.copy_from_slice(&nums[nums.len() - 7..]);
+    out.copy_from_slice(&nums[nums.len() - 8..nums.len() - 1]);
     out
 }
 
@@ -232,4 +233,48 @@ fn a_fence_that_lands_during_the_wait_ends_it() {
         [1, 0, 0, 1, 0, 0, 0],
         "and now it is already landed"
     );
+}
+
+/// The EXEC arm puts a producer's unlanded fence on the GPU: the
+/// compositor, which maps a client's buffer and names no wait, gets an
+/// ACQUIRE of the client's semaphore in front of its push instead of a
+/// CPU spin, and the submit returns at once.
+#[test]
+fn an_exec_acquires_a_lenders_fence_on_the_gpu_instead_of_spinning() {
+    let _g = LOCK.lock();
+    let _live = LiveBytes::hold();
+    let gpu = gpu_rm_ladder();
+    FAKE_RM.lock().peer = true;
+    let ch_c = client_with_pushbuf(&gpu, COMP);
+    let ch_a = client_with_pushbuf(&gpu, A);
+    let (c_ctx, a_ctx) = (ctx_of(&gpu, COMP).unwrap().0, ctx_of(&gpu, A).unwrap().0);
+    const FRAME_VA: u64 = PUSH_VA + 0x10_0000;
+    let h = gem_new_rm(&gpu, 65536, nv::NOUVEAU_GEM_DOMAIN_GART, A)
+        .unwrap()
+        .handle;
+    assert_eq!(vm_bind_ops(&gpu, A, &mut [map(h, FRAME_VA, 65536)]), Ok(0));
+    assert!(crate::scheme::gem_mmap::add_ref(h, COMP).is_some());
+    assert_eq!(
+        vm_bind_ops(&gpu, COMP, &mut [map(h, FRAME_VA, 65536)]),
+        Ok(0)
+    );
+    let out = syncobj::create(false);
+    assert_eq!(
+        exec(&gpu, A, ch_a, &[push(PUSH_VA, 16)], &[], &[sync(out)]),
+        Ok(0)
+    );
+    let before = counters();
+    assert_eq!(
+        exec(&gpu, COMP, ch_c, &[push(PUSH_VA, 16)], &[], &[]),
+        Ok(0)
+    );
+    assert_eq!(
+        userd(&chan(c_ctx)),
+        (0, 2),
+        "acquire of A's semaphore, then the push"
+    );
+    assert!(peer_map(c_ctx, a_ctx).is_some(), "through a peer mapping");
+    assert_eq!(moved(before), [1, 0, 0, 0, 0, 0, 0], "nothing spun for");
+    gpu.nouveau_release_process(A);
+    gpu.nouveau_release_process(COMP);
 }

@@ -35,6 +35,9 @@ static ZOMBIE_PRODUCER: AtomicU64 = AtomicU64::new(0);
 /// Producers with no fence to wait on: no ready context, a wedged one, or a
 /// ring that has never fenced. Nothing in flight, or nothing that will land.
 static NO_FENCE: AtomicU64 = AtomicU64::new(0);
+/// Dependencies the GPU waited for instead of the CPU: an ACQUIRE of the
+/// producer's semaphore in front of the submission's pushes.
+static ON_GPU: AtomicU64 = AtomicU64::new(0);
 /// Dependencies given up on at the deadline. The submission goes ahead, so a
 /// nonzero number here is a frame that MAY tear -- and a hang somewhere else,
 /// because the budget is three frames' worth.
@@ -64,7 +67,7 @@ pub(crate) fn profile_line() -> alloc::string::String {
     let mut s = alloc::string::String::new();
     let _ = write!(
         s,
-        "[gpudbg]  implicit sync: {} -- execs with foreign buffers={} waited={} ({}us) already-landed={} no-fence={} zombie-producer={} TIMED-OUT={}",
+        "[gpudbg]  implicit sync: {} -- execs with foreign buffers={} waited={} ({}us) already-landed={} no-fence={} zombie-producer={} TIMED-OUT={} on-gpu={}",
         if enabled() {
             "ON"
         } else {
@@ -77,6 +80,7 @@ pub(crate) fn profile_line() -> alloc::string::String {
         NO_FENCE.load(Ordering::Relaxed),
         ZOMBIE_PRODUCER.load(Ordering::Relaxed),
         TIMED_OUT.load(Ordering::Relaxed),
+        ON_GPU.load(Ordering::Relaxed),
     );
     s
 }
@@ -179,12 +183,13 @@ fn producer_ctx(dev: &NvidiaGpu, pid: u64) -> Option<u32> {
 ///   misses is an unfenced tail; NVK fences essentially every submit, and a
 ///   frame a client hands over is fenced by construction -- that fence is how
 ///   it signals the syncobj it hands over with.
-/// * The wait is on the CPU, before the submission, not an ACQUIRE in the
-///   ring. An ACQUIRE would let the two GPUs pipeline, and is the better
-///   version of this; it also takes a peer mapping on the producer's context,
-///   which is what decides when a dead context can be reaped, so a consumer
-///   arriving late would keep one alive. Latency first, lifecycle second:
-///   this costs the submitting thread the wait and touches nothing else.
+/// * This function waits on the CPU. The `EXEC` arm no longer calls it: it
+///   takes [`foreign_fences`] and puts each one on the GPU as an ACQUIRE
+///   through a peer mapping (as Linux's scheduler waits for a job's
+///   dependencies), spinning here ([`spin_for`]) only for one the ring has
+///   no room for or no mapping can be made for. The peer mapping is what
+///   decides when a dead producer's context can be reaped, as for an
+///   explicit cross-process wait.
 /// * It waits per PRODUCER, not per buffer -- the producer's whole ring, not
 ///   the work that touches this buffer. That is all the granularity this
 ///   driver publishes, and it is the same overshoot `GEM_CPU_PREP` has.
@@ -195,9 +200,38 @@ fn producer_ctx(dev: &NvidiaGpu, pid: u64) -> Option<u32> {
 /// probe this deliberately does not append. What covers such a buffer is what
 /// covered it before: `GEM_CLOSE` defers the free behind the ring, and a
 /// CPU-side `GEM_CPU_PREP` waits for it.
+#[cfg(test)]
 pub(super) fn wait_for_foreign_producers(dev: &NvidiaGpu, ctx_idx: u32, owner_pid: u64) {
+    for dep in foreign_fences(dev, ctx_idx, owner_pid) {
+        spin_for(owner_pid, ctx_idx, &dep);
+    }
+}
+
+/// A fence of another process's ring that an `EXEC` of ours depends on:
+/// the last one that ring issued, not landed yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ForeignFence {
+    pub(super) pid: u64,
+    /// The producer's context.
+    pub(super) ctx: u32,
+    /// Its landing zone, as the CPU reads it.
+    pub(super) fence_va: usize,
+    /// The same semaphore in the producer's GPU VA space, for a peer
+    /// mapping into ours (0 = unknown, CPU wait only).
+    pub(super) fence_gpu_va: u64,
+    pub(super) payload: u32,
+}
+
+/// What [`wait_for_foreign_producers`] would wait for, without waiting: the
+/// not-yet-landed last fence of every producer that lent `owner_pid` a
+/// buffer and submits on a ring other than `ctx_idx`. The `EXEC` arm puts
+/// these on the GPU as ACQUIREs in front of its pushes when it can (Linux's
+/// scheduler dependency: the submit returns at once and the GPU waits), and
+/// spins on the CPU ([`spin_for`]) for the rest.
+pub(super) fn foreign_fences(dev: &NvidiaGpu, ctx_idx: u32, owner_pid: u64) -> Vec<ForeignFence> {
+    let mut deps = Vec::new();
     if !enabled() {
-        return;
+        return deps;
     }
     // Both snapshots taken and the guards dropped before anything else: the
     // order documented in `nouveau_release_process` never holds `nouveau_gem`
@@ -214,7 +248,7 @@ pub(super) fn wait_for_foreign_producers(dev: &NvidiaGpu, ctx_idx: u32, owner_pi
         .map(|m| (m.gem_handle, m.owner_pid))
         .collect();
     if maps.is_empty() {
-        return;
+        return deps;
     }
     let mut mine: Vec<u32> = maps.iter().map(|m| m.0).collect();
     mine.sort_unstable();
@@ -228,7 +262,7 @@ pub(super) fn wait_for_foreign_producers(dev: &NvidiaGpu, ctx_idx: u32, owner_pi
         .collect();
     let foreign = foreign_owners(&maps, &gems, owner_pid);
     if foreign.is_empty() {
-        return;
+        return deps;
     }
     EXECS_WITH_DEPS.fetch_add(1, Ordering::Relaxed);
     for pid in foreign {
@@ -251,7 +285,7 @@ pub(super) fn wait_for_foreign_producers(dev: &NvidiaGpu, ctx_idx: u32, owner_pi
             NO_FENCE.fetch_add(1, Ordering::Relaxed);
             continue;
         }
-        let Some((fence_va, payload)) = last_issued_fence(dev, pctx) else {
+        let Some((fence_va, fence_gpu_va, payload)) = last_issued_fence(dev, pctx) else {
             NO_FENCE.fetch_add(1, Ordering::Relaxed);
             continue;
         };
@@ -259,6 +293,34 @@ pub(super) fn wait_for_foreign_producers(dev: &NvidiaGpu, ctx_idx: u32, owner_pi
             ALREADY_LANDED.fetch_add(1, Ordering::Relaxed);
             continue;
         }
+        deps.push(ForeignFence {
+            pid,
+            ctx: pctx,
+            fence_va,
+            fence_gpu_va,
+            payload,
+        });
+    }
+    deps
+}
+
+/// Note that `dep` went to the GPU as an ACQUIRE instead of [`spin_for`].
+pub(super) fn note_acquired_on_gpu() {
+    ON_GPU.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Spin on the CPU until `dep` lands, up to [`WAIT_BUDGET_US`]: what every
+/// implicit dependency cost before the ACQUIRE, and what one still costs
+/// when the ring has no room for it or no peer mapping can be made.
+pub(super) fn spin_for(owner_pid: u64, ctx_idx: u32, dep: &ForeignFence) {
+    let ForeignFence {
+        pid,
+        ctx: pctx,
+        fence_va,
+        payload,
+        ..
+    } = *dep;
+    {
         WAITED.fetch_add(1, Ordering::Relaxed);
         let start = unsafe { crate::bus::drivers_timer_now_as_micros() };
         let mut spins = 0u32;
@@ -297,11 +359,13 @@ pub(super) fn wait_for_foreign_producers(dev: &NvidiaGpu, ctx_idx: u32, owner_pi
 /// `(fence landing zone, payload)` of the last fence context `ctx` issued, as
 /// [`NvidiaGpu::ring_idle_probe`]'s own ring-full fallback reads it. `None`
 /// when that context has never fenced.
-fn last_issued_fence(dev: &NvidiaGpu, ctx: u32) -> Option<(usize, u32)> {
+fn last_issued_fence(dev: &NvidiaGpu, ctx: u32) -> Option<(usize, u64, u32)> {
     match dev.nouveau_fast.lock().get(ctx as usize) {
-        Some(super::FastSlot::Ready(f)) if f.fenced > 0 => {
-            Some((f.fence_sem_va, f.next_payload.wrapping_sub(1)))
-        }
+        Some(super::FastSlot::Ready(f)) if f.fenced > 0 => Some((
+            f.fence_sem_va,
+            f.buf_gpu_va + f.fence_sem_off as u64,
+            f.next_payload.wrapping_sub(1),
+        )),
         _ => None,
     }
 }
@@ -432,13 +496,14 @@ mod tests {
         assert_eq!(
             profile_line(),
             "[gpudbg]  implicit sync: ON -- execs with foreign buffers=7 waited=6 (5us) \
-             already-landed=4 no-fence=3 zombie-producer=2 TIMED-OUT=1"
+             already-landed=4 no-fence=3 zombie-producer=2 TIMED-OUT=1 on-gpu=0"
         );
         set_enabled(false);
         assert_eq!(
             profile_line(),
             "[gpudbg]  implicit sync: OFF (nvidia.implicit_sync=off) -- execs with foreign \
-             buffers=7 waited=6 (5us) already-landed=4 no-fence=3 zombie-producer=2 TIMED-OUT=1"
+             buffers=7 waited=6 (5us) already-landed=4 no-fence=3 zombie-producer=2 TIMED-OUT=1 \
+             on-gpu=0"
         );
         set_enabled(was);
         for (c, _) in counters.iter() {
