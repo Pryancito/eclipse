@@ -9,7 +9,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// The phases, by number: what the kernel names them by.
-pub const PHASES: [&str; 11] = [
+pub const PHASES: [&str; 15] = [
     "exec answer",
     "exec flags",
     "exec checks",
@@ -21,6 +21,10 @@ pub const PHASES: [&str; 11] = [
     "exec partition",
     "exec peer map",
     "exec cpu wait",
+    "gem new",
+    "vm bind",
+    "gem close",
+    "deferred free",
 ];
 /// A card's whole answer to an EXEC, from its request to its reply.
 pub const EXEC_ANSWER: usize = 0;
@@ -45,6 +49,17 @@ pub const EXEC_PARTITION: usize = 8;
 pub const EXEC_PEER_MAP: usize = 9;
 /// Inside [`EXEC_WAITS`]: the CPU wait for the waits left to it.
 pub const EXEC_CPU_WAIT: usize = 10;
+/// A whole `GEM_NEW`: the quota, the RM's allocation and its mapping.
+pub const GEM_NEW: usize = 11;
+/// A whole `VM_BIND`, every op of it in the RM.
+pub const VM_BIND: usize = 12;
+/// A nouveau object's close: its probes appended, or its mappings and
+/// memory handed back to the RM at once.
+pub const GEM_CLOSE: usize = 13;
+/// One closed object freed once its rings passed it (`reap_deferred_frees`),
+/// which runs inside whichever request reaps: an EXEC of any process, a
+/// close, a context allocation.
+pub const DEFERRED_FREE: usize = 14;
 
 static COUNT: [AtomicU64; PHASES.len()] = [const { AtomicU64::new(0) }; PHASES.len()];
 static US: [AtomicU64; PHASES.len()] = [const { AtomicU64::new(0) }; PHASES.len()];
@@ -58,9 +73,51 @@ pub fn now() -> u64 {
 /// Phase `phase` took from `since` to now.
 pub fn note(phase: usize, since: u64) {
     if phase < PHASES.len() {
+        let took = now().saturating_sub(since);
         COUNT[phase].fetch_add(1, Ordering::Relaxed);
-        US[phase].fetch_add(now().saturating_sub(since), Ordering::Relaxed);
+        US[phase].fetch_add(took, Ordering::Relaxed);
+        if took >= SLOW_US {
+            report_slow(phase, took);
+        }
     }
+}
+
+/// A phase of one request this long is a frame lost on its own (two at
+/// 60 Hz): worth a line in `dmesg` without anyone asking `/proc/gpulink`.
+pub const SLOW_US: u64 = 20_000;
+
+/// Between two such lines for the same phase, at least this long: a phase
+/// that is slow on every frame gives one line a second, with how many it
+/// stood for, not one per frame.
+const SLOW_REPORT_GAP_US: u64 = 1_000_000;
+
+static SLOW_LAST: [AtomicU64; PHASES.len()] = [const { AtomicU64::new(0) }; PHASES.len()];
+static SLOW_SINCE: [AtomicU64; PHASES.len()] = [const { AtomicU64::new(0) }; PHASES.len()];
+
+/// Whether a slow phase seen at `now` gets its line, given when the last one
+/// went (`last`, 0 for never).
+fn slow_line_due(last: u64, now: u64) -> bool {
+    last == 0 || now.saturating_sub(last) >= SLOW_REPORT_GAP_US
+}
+
+fn report_slow(phase: usize, took: u64) {
+    let unreported = SLOW_SINCE[phase].fetch_add(1, Ordering::Relaxed) + 1;
+    let at = now().max(1);
+    let last = SLOW_LAST[phase].load(Ordering::Relaxed);
+    if !slow_line_due(last, at)
+        || SLOW_LAST[phase]
+            .compare_exchange(last, at, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    SLOW_SINCE[phase].store(0, Ordering::Relaxed);
+    crate::klog_warn!(
+        "[gpulink] slow {}: {} us in one request ({} such since the last line)",
+        PHASES[phase],
+        took,
+        unreported
+    );
 }
 
 /// A phase that ends where this goes, by whichever way its code is left.
@@ -149,5 +206,22 @@ mod tests {
         US[EXEC_WAITS].fetch_add(70, Ordering::Relaxed);
         assert_eq!(take(), alloc::vec![EXEC_WAITS as u64, 2, 70]);
         assert!(take().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod slow_tests {
+    use super::*;
+
+    #[test]
+    fn the_first_slow_phase_is_reported_and_then_one_a_second() {
+        assert!(slow_line_due(0, 5));
+        assert!(!slow_line_due(1_000_000, 1_500_000));
+        assert!(slow_line_due(1_000_000, 2_000_000));
+    }
+
+    #[test]
+    fn slow_means_more_than_a_frame_at_60_hz() {
+        assert!(SLOW_US > 1_000_000 / 60);
     }
 }

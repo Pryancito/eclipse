@@ -55,6 +55,7 @@ pub(super) fn reap_deferred_frees(gpu: &NvidiaGpu) {
         due
     };
     for d in due {
+        let _phase = crate::scheme::times::span(crate::scheme::times::DEFERRED_FREE);
         let DeferredGemFree {
             handle,
             h_memory,
