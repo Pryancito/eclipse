@@ -126,7 +126,8 @@ impl Syscall<'_> {
                 })
                 .transpose();
             if let Some(mut slot) = words.parent_tid {
-                let _ = slot.write_if_not_null(new_thread.id() as i32);
+                let vtid = self.linux_process().pid_vnr(new_thread.id());
+                let _ = slot.write_if_not_null(vtid as i32);
             }
             new_thread.start(self.thread_fn).inspect_err(|_| {
                 if let Ok(Some(fd)) = pidfd {

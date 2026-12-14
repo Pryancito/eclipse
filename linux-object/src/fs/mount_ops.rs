@@ -289,14 +289,24 @@ pub fn mount_fs(
 
     // A namespace of its own makes the pseudo-filesystems it is asked for:
     // there is no kernel tree under its paths to stand in for them.
-    if in_user_ns && !matches!(fstype, "tmpfs" | "ramfs" | "devpts") {
+    // procfs too, for one whose PID namespace belongs to its user
+    // namespace (`proc_fill_super`: `ns_capable(pid_ns->user_ns, ...)`).
+    let owns_pid_ns = || {
+        proc.credentials()
+            .ns_capable(proc.pid_ns().user_ns(), crate::process::CAP_SYS_ADMIN)
+    };
+    let userns_mountable = match fstype {
+        "tmpfs" | "ramfs" | "devpts" => true,
+        "proc" => owns_pid_ns(),
+        _ => false,
+    };
+    if in_user_ns && !userns_mountable {
         return Err(LxError::EPERM);
     }
     if !ns.is_initial() && is_virtual_fstype(fstype) {
-        let creds = proc.credentials();
         mount_pseudo_in(
             &ns,
-            (creds.fsuid, creds.fsgid),
+            proc,
             source.unwrap_or("none"),
             &target_norm,
             fstype,
@@ -965,9 +975,12 @@ fn stack_top_holder(root: &Arc<MNode>) -> Option<Arc<MNode>> {
 /// a fresh tmpfs, a procfs, a sysfs, the machine's `/dev/pts`. Those this
 /// kernel has nothing to mount for (`mqueue`, `cgroup2`, ...) are a line, as
 /// in the initial namespace.
+///
+/// `proc` is the mounter: a tmpfs root is its fs ids', a procfs is its PID
+/// namespace's.
 fn mount_pseudo_in(
     ns: &MountNamespace,
-    owner: (u32, u32),
+    proc: &LinuxProcess,
     source: &str,
     target: &str,
     fstype: &str,
@@ -976,9 +989,14 @@ fn mount_pseudo_in(
 ) -> LxResult<()> {
     let fstype = fstype.to_ascii_lowercase();
     let node = resolve_in(ns, target)?;
+    let creds = proc.credentials();
+    let owner = (creds.fsuid, creds.fsgid);
+    let pid_ns = proc.pid_ns();
     let fs: Option<Arc<dyn FileSystem>> = match fstype.as_str() {
         "tmpfs" | "ramfs" => Some(tmpfs_for(owner, data)),
-        "proc" => Some(Arc::new(super::procfs::ProcFS::new())),
+        // The PID namespace of whoever mounts it (`proc_get_tree`).
+        "proc" if pid_ns.is_initial() => Some(Arc::new(super::procfs::ProcFS::new())),
+        "proc" => Some(Arc::new(super::procfs::ProcNsFS::new(pid_ns.clone()))),
         "sysfs" => Some(Arc::new(super::sysfs::SysFS::new())),
         "devpts" => super::dev_pts_fs(),
         _ => None,

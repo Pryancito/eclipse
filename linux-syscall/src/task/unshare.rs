@@ -3,7 +3,9 @@
 //! It answered `ENOSYS` to every call. `CLONE_NEWNS` moves the caller into a
 //! copy of its mount namespace (`linux_object::fs::MountNamespace`),
 //! `CLONE_NEWUSER` into a user namespace of its own under its own
-//! (`linux_object::process::UserNamespace`); a call that asks for any other
+//! (`linux_object::process::UserNamespace`), `CLONE_NEWPID` sends its next
+//! children into a PID namespace of their own
+//! (`linux_object::process::PidNamespace`); a call that asks for any other
 //! namespace still gets `ENOSYS`;
 //! the rest is what Linux 6.18 answers (`clone-survey`, measured there with
 //! glibc and musl):
@@ -42,6 +44,7 @@ const UNSHARE_KNOWN: usize = CloneFlags::THREAD.bits()
     | CloneFlags::SYSVSEM.bits()
     | CloneFlags::NEWNS.bits()
     | CloneFlags::NEWUSER.bits()
+    | CloneFlags::NEWPID.bits()
     | UNSUPPORTED_CLONE_NS.bits()
     | NEWTIME;
 
@@ -74,6 +77,11 @@ pub(super) fn unshare_plan(flags: usize, sharing: Sharing) -> LxResult<bool> {
     // with one thread has them alone (`CLONE_THREAD | CLONE_FS`).
     if f.contains(CloneFlags::NEWUSER) {
         f |= CloneFlags::THREAD | CloneFlags::FS;
+    }
+    // Where its children go is the process's here, not one thread's as on
+    // Linux: only a process with one thread has it alone.
+    if f.contains(CloneFlags::NEWPID) {
+        f |= CloneFlags::THREAD;
     }
     if f.contains(CloneFlags::VM) {
         f |= CloneFlags::SIGHAND;
@@ -110,7 +118,8 @@ impl Syscall<'_> {
         // `unshare_nsproxy_namespaces`: `CAP_SYS_ADMIN` over the user
         // namespace it will be in, before anything is changed.
         let new_ns = flags & CloneFlags::NEWNS.bits() != 0;
-        if new_ns
+        let new_pid = flags & CloneFlags::NEWPID.bits() != 0;
+        if (new_ns || new_pid)
             && user_ns.is_none()
             && !lp
                 .credentials()
@@ -123,6 +132,9 @@ impl Syscall<'_> {
         }
         if new_ns {
             lp.unshare_mnt_ns()?;
+        }
+        if new_pid {
+            lp.unshare_pid_ns()?;
         }
         if undo {
             self.linux_process().semaphores_unshare();

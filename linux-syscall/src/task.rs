@@ -562,6 +562,8 @@ struct ParentWords {
     mnt_ns: Option<linux_object::fs::NsCopy>,
     /// The user namespace a `CLONE_NEWUSER` child goes into.
     user_ns: Option<Arc<linux_object::process::UserNamespace>>,
+    /// The PID namespace a `CLONE_NEWPID` child is the init of.
+    pid_ns: Option<Arc<linux_object::process::PidNamespace>>,
 }
 
 impl ParentWords {
@@ -785,7 +787,7 @@ impl Syscall<'_> {
         info!("fork: newsp={:#x} newtls={:#x}", newsp, newtls);
         self.linux_process().may_start_task()?;
         words.check(self.linux_process())?;
-        let new_proc = Process::fork_from(self.zircon_process())?;
+        let new_proc = Process::fork_into(self.zircon_process(), false, words.pid_ns.take())?;
         if let Some(ns) = words.user_ns.take() {
             new_proc.linux().enter_user_ns(ns);
         }
@@ -822,11 +824,8 @@ impl Syscall<'_> {
         // After the checks that allocate nothing; the thread's charge is next.
         self.wait_for_heap_room(linux_object::thread::THREAD_KMEM_COST)
             .await;
-        let new_proc = if shares_memory {
-            Process::vfork_from(self.zircon_process())?
-        } else {
-            Process::fork_from(self.zircon_process())?
-        };
+        let new_proc =
+            Process::fork_into(self.zircon_process(), shares_memory, words.pid_ns.take())?;
         if let Some(ns) = words.user_ns.take() {
             new_proc.linux().enter_user_ns(ns);
         }
@@ -867,7 +866,7 @@ impl Syscall<'_> {
             ChildOf::Caller(linux_object::signal::Signal::SIGCHLD as u8),
             ParentWords::default(),
         )
-        .map(|(proc, _)| proc.id() as usize)
+        .map(|(proc, _)| self.linux_process().pid_vnr(proc.id()))
     }
 
     /// `sys_vfork` creates a child process and blocks the parent until the child terminates or execs.
@@ -881,7 +880,7 @@ impl Syscall<'_> {
             ParentWords::default(),
         )
         .await
-        .map(|(proc, _)| proc.id() as usize)
+        .map(|(proc, _)| self.linux_process().pid_vnr(proc.id()))
     }
 
     /// `sys_clone` create a new thread in the current process.
@@ -960,7 +959,24 @@ impl Syscall<'_> {
         {
             return Err(LxError::EINVAL);
         }
-        if clone_parent_refused(clone_flags, self.zircon_process().id()) {
+        // `copy_process`: a thread is in its process's PID namespace, so it
+        // can neither ask for another nor be made once `unshare` sent the
+        // children elsewhere.
+        if clone_flags.contains(CloneFlags::THREAD)
+            && (clone_flags.contains(CloneFlags::NEWPID)
+                || !Arc::ptr_eq(
+                    &self.linux_process().pid_ns_for_children(),
+                    self.linux_process().pid_ns(),
+                ))
+        {
+            return Err(LxError::EINVAL);
+        }
+        // A PID namespace's init is as `SIGNAL_UNKILLABLE` as the machine's.
+        let me = self.zircon_process().id();
+        let ns_init = self.linux_process().pid_ns().init() == Some(me);
+        if clone_parent_refused(clone_flags, me)
+            || (ns_init && clone_flags.contains(CloneFlags::PARENT))
+        {
             return Err(LxError::EINVAL);
         }
         if clone_shares_without_thread(clone_flags) {
@@ -1064,6 +1080,24 @@ impl Syscall<'_> {
             } else {
                 None
             };
+            // A PID namespace of its own, under the one its children go to,
+            // with the same right (`copy_pid_ns`).
+            let pid_ns = if clone_flags.contains(CloneFlags::NEWPID) {
+                let in_ns = user_ns.clone().unwrap_or_else(|| proc.user_ns());
+                if user_ns.is_none()
+                    && !proc
+                        .credentials()
+                        .ns_capable(&in_ns, linux_object::process::CAP_SYS_ADMIN)
+                {
+                    return Err(LxError::EPERM);
+                }
+                Some(linux_object::process::PidNamespace::new_child(
+                    &proc.pid_ns_for_children(),
+                    in_ns,
+                )?)
+            } else {
+                None
+            };
             let words = ParentWords {
                 pidfd: clone_flags
                     .contains(CloneFlags::PIDFD)
@@ -1073,6 +1107,7 @@ impl Syscall<'_> {
                     .then_some(parent_tid),
                 mnt_ns,
                 user_ns,
+                pid_ns,
             };
             let (process, _) = if clone_flags.contains(CloneFlags::VFORK) {
                 info!("sys_clone: dispatching to sys_vfork for flags {:#x}", flags);
@@ -1083,7 +1118,7 @@ impl Syscall<'_> {
                 info!("sys_clone: dispatching to sys_fork for flags {:#x}", flags);
                 self.fork_impl(newsp, tls, ctid, child_of, words)?
             };
-            return Ok(process.id() as usize);
+            return Ok(self.linux_process().pid_vnr(process.id()));
         }
         // Thread creation. Accept any CLONE_THREAD combination instead of the
         // two exact musl flag values: glibc's pthread_create passes 0x3d0f00
@@ -1245,11 +1280,13 @@ impl Syscall<'_> {
         // unconditionally storing the TID there corrupts that lock. A word
         // that cannot be written costs the clone nothing, as on Linux:
         // `kernel_clone` and `schedule_tail` drop what `put_user` answers.
+        // The tid as the process sees it: a thread is in its namespace.
+        let vtid = self.linux_process().pid_vnr(tid);
         if clone_flags.contains(CloneFlags::PARENT_SETTID) {
-            let _ = parent_tid.write_if_not_null(tid as i32);
+            let _ = parent_tid.write_if_not_null(vtid as i32);
         }
         if clone_flags.contains(CloneFlags::CHILD_SETTID) {
-            let _ = child_tid.write_if_not_null(tid as i32);
+            let _ = child_tid.write_if_not_null(vtid as i32);
         }
         if clone_flags.contains(CloneFlags::CHILD_CLEARTID) {
             new_thread.set_tid_address(child_tid);
@@ -1259,7 +1296,7 @@ impl Syscall<'_> {
                 let _ = self.linux_process().close_file(fd);
             }
         })?;
-        Ok(tid as usize)
+        Ok(vtid)
     }
 
     /// Install a `CLONE_PIDFD` pidfd and write its number to `slot`; taken
@@ -1422,17 +1459,22 @@ impl Syscall<'_> {
                     .await
             }
             WaitTarget::Pgid(pgid) => {
+                let pgid = self.vpid(pgid);
                 wait_child_any_interest(self.zircon_process(), nohang, reap, interest, Some(pgid))
                     .await
             }
             WaitTarget::Pid(pid) => {
+                // A pid it cannot see names none of its children: `ECHILD`.
+                let pid = self.vpid(pid);
                 wait_child_interest(self.zircon_process(), pid, nohang, reap, interest)
                     .await
                     .map(|(code, cpu)| (pid, code, cpu))
             }
         };
         let found = match result {
-            Ok(tuple) => Some(tuple),
+            // The pid as the caller sees it, read after the reap: see
+            // `PidNamespace`'s retired numbers.
+            Ok((pid, code, cpu)) => Some((self.linux_process().pid_vnr(pid) as KoID, code, cpu)),
             // WNOHANG: no child ready yet, which is 0 (waitpid(2)).
             Err(LxError::EAGAIN) if nohang => None,
             Err(e) => return Err(e),
@@ -1470,8 +1512,9 @@ impl Syscall<'_> {
             P_PID => {
                 // `kernel_waitid`: an `id_t` read as a `pid_t`, positive.
                 let id = crate::intarg::waitid_id(id, false)?;
-                match wait_child_reporting(caller, id as KoID, nohang, reap, interest).await {
-                    Ok((code, cpu, uid)) => Ok(Some((id as KoID, code, cpu, uid))),
+                let koid = self.vpid(id as KoID);
+                match wait_child_reporting(caller, koid, nohang, reap, interest).await {
+                    Ok((code, cpu, uid)) => Ok(Some((koid, code, cpu, uid))),
                     Err(LxError::EAGAIN) if nohang => Ok(None),
                     Err(e) => Err(e),
                 }
@@ -1513,7 +1556,7 @@ impl Syscall<'_> {
                 let pgid = if id == 0 {
                     linux_object::process::get_process_pgid(caller.id()).unwrap_or(caller.id())
                 } else {
-                    id as KoID
+                    self.vpid(id as KoID)
                 };
                 match wait_child_any_reporting(caller, nohang, reap, interest, Some(pgid)).await {
                     Ok(found) => Ok(Some(found)),
@@ -1544,8 +1587,10 @@ impl Syscall<'_> {
         };
         // `si_uid` is the uid the wait read off the child it found, not one
         // looked up by pid now: a child just reaped is nobody's any more.
-        let report =
-            waitid_report(res.map(|(pid, status, cpu, uid)| (pid as i32, uid, status, cpu)));
+        let lp = self.linux_process();
+        let report = waitid_report(
+            res.map(|(pid, status, cpu, uid)| (lp.pid_vnr(pid) as i32, uid, status, cpu)),
+        );
         // `infop` is written whether or not a child was found: a `WNOHANG`
         // that found nothing leaves `si_pid` zero, and used to leave the
         // caller's struct untouched, with the previous call's child in it.
@@ -2038,16 +2083,15 @@ impl Syscall<'_> {
     pub fn sys_gettid(&self) -> SysResult {
         info!("gettid:");
         let tid = self.thread.id();
-        Ok(tid as usize)
+        Ok(self.linux_process().pid_vnr(tid))
     }
 
     /// `sys_getpid` returns the process ID (PID) of the calling process
     /// (see [linux man getpid(2)](https://www.man7.org/linux/man-pages/man2/getpid.2.html)).
     pub fn sys_getpid(&self) -> SysResult {
         info!("getpid:");
-        let proc = self.zircon_process();
-        let pid = proc.id();
-        Ok(pid as usize)
+        let pid = self.zircon_process().id();
+        Ok(self.linux_process().pid_vnr(pid))
     }
 
     /// `sys_getppid` returns the process ID of the parent of the calling process
@@ -2057,8 +2101,9 @@ impl Syscall<'_> {
     pub fn sys_getppid(&self) -> SysResult {
         info!("getppid:");
         let proc = self.linux_process();
-        let ppid = proc.parent().map(|p| p.id()).unwrap_or(0);
-        Ok(ppid as usize)
+        // A parent outside its namespace (its init's) reads as 0, as on Linux.
+        let ppid = proc.parent().map(|p| proc.pid_vnr(p.id())).unwrap_or(0);
+        Ok(ppid)
     }
 
     /// `sys_exit` system call terminates only the calling thread
@@ -2719,7 +2764,7 @@ impl Syscall<'_> {
         info!("set_tid_address: {:?}", tidptr);
         self.thread.set_tid_address(tidptr);
         let tid = self.thread.id();
-        Ok(tid as usize)
+        Ok(self.linux_process().pid_vnr(tid))
     }
 
     /// `get_robust_list(2)`: where task `pid` keeps the list of robust
@@ -3434,7 +3479,12 @@ pub(crate) fn publish_child_tid(thread: &Arc<Thread>, ctid: ChildTidRequest) {
         return;
     }
     if ctid.set {
-        let word = (thread.id() as i32).to_ne_bytes();
+        // As the child sees itself: 1 for the init of a new PID namespace.
+        let tid = thread
+            .proc()
+            .try_linux()
+            .map_or(thread.id() as usize, |lp| lp.pid_vnr(thread.id()));
+        let word = (tid as i32).to_ne_bytes();
         let vaddr = ctid.ptr;
         match thread.proc().vmar().write_memory(vaddr, &word) {
             Ok(n) if n == word.len() => {}
@@ -3783,7 +3833,6 @@ const UNSUPPORTED_CLONE_NS: CloneFlags = CloneFlags::from_bits_truncate(
     CloneFlags::NEWCGROUP.bits()
         | CloneFlags::NEWUTS.bits()
         | CloneFlags::NEWIPC.bits()
-        | CloneFlags::NEWPID.bits()
         | CloneFlags::NEWNET.bits(),
 );
 

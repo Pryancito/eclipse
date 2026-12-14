@@ -105,6 +105,13 @@ enum SendTarget {
     Pid(KoID),
 }
 
+/// `pid`'s number as the process `to` sees it (`task_tgid_nr_ns`): the
+/// `si_pid` of a signal sent there, `0` when the sender is outside its
+/// PID namespace.
+fn pid_seen_by(to: &Arc<zircon_object::task::Process>, pid: KoID) -> i32 {
+    to.try_linux().map_or(pid as usize, |lp| lp.pid_vnr(pid)) as i32
+}
+
 /// Which of the four `kill(2)` targets a pid names.
 ///
 /// Total by construction. The old `match` ended in `_ => unimplemented!()`,
@@ -241,7 +248,17 @@ fn deliver_direct_sigkill(
     // `WIFSIGNALED` false, bash silent instead of "Killed", the parent's
     // SIGCHLD saying `CLD_EXITED`.
     let retcode = linux_object::process::exit_code_killed_by(Signal::SIGKILL as u8);
-    match sigkill_outcome(caller.id(), process.id()) {
+    // The init of the caller's own PID namespace is as unkillable from
+    // inside it as the machine's (`SIGNAL_UNKILLABLE`); from above it dies.
+    let ns_init = caller
+        .try_linux()
+        .is_some_and(|lp| lp.pid_ns().init() == Some(process.id()));
+    let outcome = if ns_init {
+        KillOutcome::IgnoredForInit
+    } else {
+        sigkill_outcome(caller.id(), process.id())
+    };
+    match outcome {
         KillOutcome::Caller => {
             // Same trace as send_signal_to_process: this path ends the target
             // directly, so it would otherwise leave no record of who sent the
@@ -406,7 +423,7 @@ fn deliver_to_process(
             Some(info.unwrap_or_else(|| {
                 SigInfo::from_user(
                     sig,
-                    cx.caller.id() as i32,
+                    pid_seen_by(process, cx.caller.id()),
                     cx.credentials.ruid,
                     SignalCode::USER,
                 )
@@ -664,13 +681,31 @@ impl Syscall<'_> {
 
     /// The `siginfo_t` of a signal this thread's process is sending:
     /// its pid and real uid, and how (`SI_TKILL`, `SI_QUEUE`).
-    fn sent_by_me(&self, signal: Signal, code: SignalCode) -> SigInfo {
+    fn sent_by_me(
+        &self,
+        to: &Arc<zircon_object::task::Process>,
+        signal: Signal,
+        code: SignalCode,
+    ) -> SigInfo {
         SigInfo::from_user(
             signal,
-            self.zircon_process().id() as i32,
+            pid_seen_by(to, self.zircon_process().id()),
             self.linux_process().credentials().ruid,
             code,
         )
+    }
+
+    /// The task a pid argument names in the caller's PID namespace
+    /// (`find_vpid`): `0`, which names nobody, for one it cannot see.
+    pub(crate) fn vpid(&self, nr: KoID) -> KoID {
+        let lp = self.linux_process();
+        if lp.pid_ns().is_initial() {
+            return nr;
+        }
+        u32::try_from(nr)
+            .ok()
+            .and_then(|nr| lp.find_vpid(nr))
+            .unwrap_or(0)
     }
 
     pub(crate) fn kill_context(&self, signal: Option<Signal>) -> KillContext {
@@ -759,7 +794,7 @@ impl Syscall<'_> {
                 .and_then(|obj| obj.downcast_arc::<Thread>().ok())
         };
         if let Some(thread) = thread.cloned().or_else(leader) {
-            let info = info.unwrap_or_else(|| self.sent_by_me(signal, SignalCode::TKILL));
+            let info = info.unwrap_or_else(|| self.sent_by_me(process, signal, SignalCode::TKILL));
             queue_signal_to_thread(&thread, signal, info)?;
         }
         Ok(())
@@ -817,8 +852,15 @@ impl Syscall<'_> {
     fn signal_broadcast(&self, cx: &KillContext) -> LxResult<()> {
         let mut counted = false;
         let mut result: LxResult<()> = Ok(());
+        let me = self.linux_process();
+        let own_ns = !me.pid_ns().is_initial();
         for process in linux_object::process::all_live_processes() {
             if process.id() == cx.caller.id() || process.id() == linux_object::process::INIT_PID {
+                continue;
+            }
+            // Inside a PID namespace: only what it sees, but its init
+            // (`task_pid_vnr(p) > 1`).
+            if own_ns && me.pid_vnr(process.id()) <= 1 {
                 continue;
             }
             counted = true;
@@ -840,7 +882,7 @@ impl Syscall<'_> {
         // a pid that names nobody is ESRCH whatever the number.
         let signal =
             Signal::from_syscall_arg(signum).map_err(|e| match kill_target(pid_arg(pid)) {
-                SendTarget::Pid(pid) if !task_exists(pid) => LxError::ESRCH,
+                SendTarget::Pid(pid) if !task_exists(self.vpid(pid)) => LxError::ESRCH,
                 _ => e,
             })?;
         info!(
@@ -851,11 +893,13 @@ impl Syscall<'_> {
         );
         let cx = self.kill_context(signal);
         match kill_target(pid_arg(pid)) {
-            SendTarget::Pid(pid) => self.signal_pid(&cx, pid),
+            SendTarget::Pid(pid) => self.signal_pid(&cx, self.vpid(pid)),
             SendTarget::EveryProcessInGroup => {
                 self.signal_group(&cx, linux_object::process::effective_pgid(&cx.caller), None)
             }
-            SendTarget::EveryProcessInGroupByPID(pgid) => self.signal_group(&cx, pgid, None),
+            SendTarget::EveryProcessInGroupByPID(pgid) => {
+                self.signal_group(&cx, self.vpid(pgid), None)
+            }
             SendTarget::EveryProcess => self.signal_broadcast(&cx),
         }
         .map(|_| 0)
@@ -863,7 +907,7 @@ impl Syscall<'_> {
 
     /// Send a signal to a thread specified by tid
     pub fn sys_tkill(&mut self, tid: usize, signum: usize) -> SysResult {
-        let tid = single_task_id(tid)?;
+        let tid = self.vpid(single_task_id(tid)?);
         // `do_send_specific`: no such thread is ESRCH before the number is
         // looked at.
         let signal = Signal::from_syscall_arg(signum).map_err(|e| {
@@ -906,7 +950,8 @@ impl Syscall<'_> {
         self.may_signal_process(&self.kill_context(signal), &process)?;
         // tkill(tid, 0) probes the thread and delivers nothing.
         if let Some(signal) = signal {
-            queue_signal_to_thread(&thread, signal, self.sent_by_me(signal, SignalCode::TKILL))?;
+            let info = self.sent_by_me(&process, signal, SignalCode::TKILL);
+            queue_signal_to_thread(&thread, signal, info)?;
         }
         Ok(0)
     }
@@ -918,8 +963,8 @@ impl Syscall<'_> {
     /// applies exactly as it does to `kill(2)` -- and to `tkill(2)` next door,
     /// which reaches as far.
     pub fn sys_tgkill(&mut self, tgid: usize, tid: usize, signum: usize) -> SysResult {
-        let tgid = single_task_id(tgid)?;
-        let tid = single_task_id(tid)?;
+        let tgid = self.vpid(single_task_id(tgid)?);
+        let tid = self.vpid(single_task_id(tid)?);
         // As `tkill`: the thread is found first (`do_send_specific`).
         let signal =
             Signal::from_syscall_arg(signum).map_err(|e| match specific_task(tgid, tid) {
@@ -937,7 +982,8 @@ impl Syscall<'_> {
         self.may_signal_process(&self.kill_context(signal), &process)?;
         // tgkill(tgid, tid, 0) probes the thread and delivers nothing.
         if let (Some(signal), Some(thread)) = (signal, thread) {
-            queue_signal_to_thread(&thread, signal, self.sent_by_me(signal, SignalCode::TKILL))?;
+            let info = self.sent_by_me(&process, signal, SignalCode::TKILL);
+            queue_signal_to_thread(&thread, signal, info)?;
         }
         Ok(0)
     }
@@ -1148,13 +1194,15 @@ impl Syscall<'_> {
         // TID, not its process id. For a leader the two are the same number;
         // for any other thread, naming its own process with a forged code is
         // refused, and naming its own tid is allowed.
-        if !may_queue_siginfo(user.code.0, pid as i64 == self.thread.id() as i64) {
+        let own_tid = self.linux_process().pid_vnr(self.thread.id());
+        if !may_queue_siginfo(user.code.0, pid as i64 == own_tid as i64) {
             return Err(LxError::EPERM);
         }
         // `kill_proc_info()` looks the pid up as `kill(2)` does: a thread id
         // names its process.
-        let process = linux_object::process::find_task(pid as KoID)
-            .or_else(|| linux_object::process::process_of_thread(pid as KoID))
+        let koid = if pid > 0 { self.vpid(pid as KoID) } else { 0 };
+        let process = linux_object::process::find_task(koid)
+            .or_else(|| linux_object::process::process_of_thread(koid))
             .ok_or(LxError::ESRCH)?;
         // `kill_proc_info()`, the same one `kill(2)` walks into: the
         // credentials, then the delivery -- including the refusal to end init
@@ -1183,8 +1231,8 @@ impl Syscall<'_> {
             "rt_tgsigqueueinfo: tgid={}, tid={}, sig={}, si_code={}",
             tgid, tid, signum, user.code.0
         );
-        let tgid = single_task_id(tgid)?;
-        let tid = single_task_id(tid)?;
+        let tgid = self.vpid(single_task_id(tgid)?);
+        let tid = self.vpid(single_task_id(tid)?);
         // The target THREAD, not its thread group: forging an `si_code` at a
         // sibling thread is forging it at somebody else, and asking about the
         // group let that through.

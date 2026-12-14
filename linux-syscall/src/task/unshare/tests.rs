@@ -47,17 +47,17 @@ fn a_flag_it_does_not_know_is_einval_before_anything_else() {
 }
 
 /// The answer bubblewrap and glycin are built on (see the `Sys::UNSHARE`
-/// arm): every namespace but the mount and user ones, `CLONE_NEWTIME`
+/// arm): every namespace but the mount, user and PID ones, `CLONE_NEWTIME`
 /// included, is still `ENOSYS`, alone or with other flags.
 #[test]
 fn a_namespace_is_still_enosys() {
     for bits in [
         CloneFlags::NEWNS.bits() | CloneFlags::NEWUTS.bits(),
-        CloneFlags::NEWUSER.bits() | CloneFlags::NEWPID.bits(),
+        CloneFlags::NEWUSER.bits() | CloneFlags::NEWNET.bits(),
         CloneFlags::NEWCGROUP.bits(),
         CloneFlags::NEWUTS.bits(),
         CloneFlags::NEWIPC.bits(),
-        CloneFlags::NEWPID.bits(),
+        CloneFlags::NEWPID.bits() | CloneFlags::NEWIPC.bits(),
         CloneFlags::NEWNET.bits(),
         0x80,
         CloneFlags::NEWIPC.bits() | CloneFlags::FS.bits(),
@@ -277,4 +277,17 @@ mod through_the_syscall {
         });
         drop(other);
     }
+}
+
+/// `CLONE_NEWPID` is where the caller's next children go, which is the
+/// process's here: one thread only, alone or with a user namespace.
+#[test]
+fn a_pid_namespace_is_for_a_process_with_one_thread() {
+    let pid = CloneFlags::NEWPID.bits();
+    assert_eq!(unshare_plan(pid, ALONE), Ok(false));
+    assert_eq!(
+        unshare_plan(pid | CloneFlags::NEWUSER.bits(), ALONE),
+        Ok(false)
+    );
+    assert_eq!(unshare_plan(pid, THREADED), Err(LxError::EINVAL));
 }

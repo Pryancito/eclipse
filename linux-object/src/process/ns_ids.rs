@@ -104,4 +104,44 @@ impl LinuxProcess {
             _ => !Arc::ptr_eq(&root, &init),
         }
     }
+
+    /// The PID namespace it is in.
+    pub fn pid_ns(&self) -> &Arc<PidNamespace> {
+        self.pid.ns()
+    }
+
+    /// The PID namespace its next children go into.
+    pub fn pid_ns_for_children(&self) -> Arc<PidNamespace> {
+        self.pid_ns_for_children
+            .read()
+            .clone()
+            .unwrap_or_else(|| self.pid_ns().clone())
+    }
+
+    /// Send its next children into a new PID namespace under its own
+    /// (`unshare(CLONE_NEWPID)`), belonging to its user namespace. `EINVAL`
+    /// once it has done so (Linux allows only one, until it has a child).
+    pub fn unshare_pid_ns(&self) -> LxResult<()> {
+        let mut next = self.pid_ns_for_children.write();
+        if next.is_some() {
+            return Err(LxError::EINVAL);
+        }
+        *next = Some(PidNamespace::new_child(self.pid_ns(), self.user_ns())?);
+        Ok(())
+    }
+
+    /// The number the process or thread `koid` has as this process sees it
+    /// (`task_pid_vnr`): `0` for one outside its namespace.
+    pub fn pid_vnr(&self, koid: KoID) -> usize {
+        let ns = self.pid_ns();
+        if ns.is_initial() {
+            return koid as usize;
+        }
+        ns.number_of(koid).unwrap_or(0) as usize
+    }
+
+    /// The process or thread this process names `nr` (`find_vpid`).
+    pub fn find_vpid(&self, nr: u32) -> Option<KoID> {
+        self.pid_ns().koid_of(nr)
+    }
 }

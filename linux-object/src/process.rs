@@ -50,6 +50,10 @@ mod chown;
 mod cwd;
 mod mnt_ns;
 mod ns_ids;
+mod pid_ns;
+pub use pid_ns::{PidNamespace, PidNumber};
+mod pid_ns_reaper;
+use pid_ns_reaper::{live_init, nearest_live_subreaper, ns_reaper, reaper_for, zap_pid_ns_if_init};
 mod user_ns;
 pub use user_ns::{IdKind, UserNamespace, OVERFLOW_ID};
 mod orphan_group;
@@ -94,6 +98,14 @@ pub trait ProcessExt {
     /// CLONE_VFORK`): the child runs in `parent`'s address space, not a copy
     /// of it, until its `execve` gives it one of its own.
     fn vfork_from(parent: &Arc<Self>) -> ZxResult<Arc<Self>>;
+    /// [`fork_from`](Self::fork_from) (or [`vfork_from`](Self::vfork_from)
+    /// with `vfork`) into the PID namespace `pid_ns` instead of the one the
+    /// parent's children go to: a `clone(CLONE_NEWPID)`.
+    fn fork_into(
+        parent: &Arc<Self>,
+        vfork: bool,
+        pid_ns: Option<Arc<PidNamespace>>,
+    ) -> ZxResult<Arc<Self>>;
 }
 
 /// What a new child process runs in.
@@ -111,7 +123,11 @@ enum ChildMemory {
 
 /// What [`ProcessExt::fork_from`] and [`ProcessExt::vfork_from`] both do.
 trait NewChild {
-    fn new_child(parent: &Arc<Self>, memory: ChildMemory) -> ZxResult<Arc<Self>>;
+    fn new_child(
+        parent: &Arc<Self>,
+        memory: ChildMemory,
+        pid_ns: Option<Arc<PidNamespace>>,
+    ) -> ZxResult<Arc<Self>>;
 }
 
 /// Whether a `fork` of `parent` may batch its cross-CPU TLB shootdowns into
@@ -623,16 +639,33 @@ impl ProcessExt for Process {
     ///
     /// [Fork]: http://man7.org/linux/man-pages/man2/fork.2.html
     fn fork_from(parent: &Arc<Self>) -> ZxResult<Arc<Self>> {
-        Self::new_child(parent, ChildMemory::Copy)
+        Self::new_child(parent, ChildMemory::Copy, None)
     }
 
     fn vfork_from(parent: &Arc<Self>) -> ZxResult<Arc<Self>> {
-        Self::new_child(parent, ChildMemory::Parents)
+        Self::new_child(parent, ChildMemory::Parents, None)
+    }
+
+    fn fork_into(
+        parent: &Arc<Self>,
+        vfork: bool,
+        pid_ns: Option<Arc<PidNamespace>>,
+    ) -> ZxResult<Arc<Self>> {
+        let memory = if vfork {
+            ChildMemory::Parents
+        } else {
+            ChildMemory::Copy
+        };
+        Self::new_child(parent, memory, pid_ns)
     }
 }
 
 impl NewChild for Process {
-    fn new_child(parent: &Arc<Self>, memory: ChildMemory) -> ZxResult<Arc<Self>> {
+    fn new_child(
+        parent: &Arc<Self>,
+        memory: ChildMemory,
+        pid_ns: Option<Arc<PidNamespace>>,
+    ) -> ZxResult<Arc<Self>> {
         let linux_parent = parent.linux();
         // mmap_lock, WRITE side: freeze the parent's address-space LAYOUT for
         // the entire fork — snapshot of the mapping list AND the whole copy
@@ -668,6 +701,10 @@ impl NewChild for Process {
             root_inode: RwLock::new(linux_parent.root_inode()),
             mnt_ns: RwLock::new(linux_parent.mnt_ns()),
             own_user_ns: AtomicBool::new(linux_parent.own_user_ns.load(Ordering::Relaxed)),
+            pid: pid_ns::PidNumber::new(
+                pid_ns.unwrap_or_else(|| linux_parent.pid_ns_for_children()),
+            ),
+            pid_ns_for_children: RwLock::new(None),
             parent: Mutex::new(Arc::downgrade(parent)),
             vt: linux_parent.vt,
             exit_path: ExitPathSummary::default(),
@@ -756,6 +793,12 @@ impl NewChild for Process {
                 Process::create_sharing_address_space(&parent.job(), "", parent, new_linux_proc)?
             }
         };
+        // Its number in its PID namespace and the ones above it (`alloc_pid`):
+        // refused (`ENOMEM`) in one whose init has died.
+        if new_proc.linux().pid.attach(new_proc.id(), true).is_err() {
+            new_proc.exit(0);
+            return Err(ZxError::NO_MEMORY);
+        }
         // The child runs the parent's program until it execs another.
         new_proc.set_cache_prog(parent.cache_prog());
         // `create_with_ext` publishes the child into ROOT_JOB before its address
@@ -926,7 +969,7 @@ impl NewChild for Process {
                             // children, or a `pause()`-and-wait loop never
                             // hear that the child is gone.
                             let info = SigInfo::child_state_change(
-                                child.id() as i32,
+                                reaper_lp.pid_vnr(child.id()) as i32,
                                 child
                                     .try_linux()
                                     .map(|lp| lp.credentials().ruid)
@@ -1312,6 +1355,11 @@ pub struct LinuxProcess {
     /// so the ids it is shown are translated ([`Self::view_metadata`]).
     /// Kept beside them so a `stat` outside one asks no lock.
     own_user_ns: AtomicBool,
+    /// The PID namespace it is in, for its whole life ([`PidNamespace`]).
+    pid: pid_ns::PidNumber,
+    /// Where its children go once `unshare(CLONE_NEWPID)` said so; `None`
+    /// for its own.
+    pid_ns_for_children: RwLock<Option<Arc<PidNamespace>>>,
     /// Parent process.
     ///
     /// MUTABLE, because a process can be re-parented: when its parent dies,
@@ -1966,6 +2014,8 @@ impl LinuxProcess {
             root_inode: RwLock::new(root_inode),
             mnt_ns: RwLock::new(crate::fs::MountNamespace::initial()),
             own_user_ns: AtomicBool::new(false),
+            pid: pid_ns::PidNumber::new(PidNamespace::initial()),
+            pid_ns_for_children: RwLock::new(None),
             parent: Mutex::new(Weak::default()),
             vt,
             exit_path: ExitPathSummary::default(),
@@ -5013,7 +5063,8 @@ fn notify_parent_child_state(child: &Arc<Process>) {
                 };
                 (inner.credentials.ruid, status)
             };
-            SigInfo::child_state_change(child.id() as i32, uid, status)
+            let pid = parent.try_linux().map_or(0, |p| p.pid_vnr(child.id()));
+            SigInfo::child_state_change(pid as i32, uid, status)
         });
         let _ = send_signal_to_process_with_info(parent.id() as usize, LinuxSignal::SIGCHLD, info);
     }
@@ -5324,59 +5375,6 @@ fn is_proc_exe_magic(path: &str) -> bool {
     }
 }
 
-fn live_init() -> Option<Arc<Process>> {
-    let init = ROOT_JOB.find_process(INIT_PID)?;
-    if matches!(init.status(), Status::Exited(_)) {
-        None
-    } else {
-        Some(init)
-    }
-}
-
-/// Nearest live ancestor of `proc` that volunteered as a child subreaper via
-/// `prctl(PR_SET_CHILD_SUBREAPER)` — prctl(2): orphans are reparented to it
-/// instead of init (how session managers like tmux or `systemd --user` adopt
-/// their descendants). The walk is capped so a corrupted parent chain can
-/// never wedge the teardown path.
-fn nearest_live_subreaper(proc: &Arc<Process>) -> Option<Arc<Process>> {
-    let mut cur = proc.try_linux()?.parent();
-    for _ in 0..64 {
-        let p = cur?;
-        if matches!(p.status(), Status::Exited(_)) {
-            cur = p.try_linux()?.parent();
-            continue;
-        }
-        match p.try_linux() {
-            Some(lp) if lp.is_child_subreaper() => return Some(p),
-            Some(lp) => cur = lp.parent(),
-            None => return None,
-        }
-    }
-    None
-}
-
-/// Choose who reaps a terminating child: its real parent while that parent is
-/// still alive, otherwise the nearest live subreaper ancestor, otherwise INIT
-/// (PID 1) — orphan reparenting. Returns `None` when nobody can take it (no
-/// living parent, subreaper or init), so the exit status is dropped instead of
-/// being leaked onto a dead process that will never `wait` for it.
-fn reaper_for(parent: &Arc<Process>) -> Option<Arc<Process>> {
-    if !matches!(parent.status(), Status::Exited(_)) {
-        return Some(parent.clone());
-    }
-    if let Some(subreaper) = nearest_live_subreaper(parent) {
-        return Some(subreaper);
-    }
-    // Parent already gone: hand the child to PID 1 (init), unless the parent
-    // *is* init (it is exiting → the system is going down anyway).
-    let init = live_init()?;
-    if init.id() == parent.id() {
-        None
-    } else {
-        Some(init)
-    }
-}
-
 /// Reparent a terminating process's children so they are not stranded on a
 /// dead parent that will never `wait` for them. The adopter is the nearest
 /// live subreaper ancestor (`prctl(PR_SET_CHILD_SUBREAPER)`, prctl(2)) when
@@ -5391,7 +5389,8 @@ fn reparent_live_children_to_init(dying: &Arc<Process>) {
     if dying.id() == INIT_PID {
         return;
     }
-    let adopter = match nearest_live_subreaper(dying).or_else(live_init) {
+    zap_pid_ns_if_init(dying);
+    let adopter = match nearest_live_subreaper(dying).or_else(|| ns_reaper(dying)) {
         Some(adopter) => adopter,
         None => return,
     };
