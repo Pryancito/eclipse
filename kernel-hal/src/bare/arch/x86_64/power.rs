@@ -426,6 +426,10 @@ pub(super) fn init() {
     if has_epb {
         unsafe { set_energy_perf_bias() };
     }
+    // Before anything halts on this CPU: see `c1e_promotion_init`.
+    if intel {
+        c1e_promotion_init(leaf1.eax);
+    }
 
     // Record this CPU's P-state bounds so the adaptive thermal governor can
     // walk its ceiling down/up at runtime (see `thermal_governor_tick`).
@@ -805,6 +809,64 @@ pub(crate) fn trace_hw_sample() -> crate::cpu_trace::HwSample {
     h
 }
 
+// ── C1E auto-promotion ──────────────────────────────────────────────────────
+
+/// What became of the firmware's C1E promotion on this boot, for the
+/// `/proc/perf/cpu` policy line. The largest value any CPU stored.
+static C1E_STATE: AtomicU8 = AtomicU8::new(C1E_UNTOUCHED);
+/// Not a model Linux turns it off on, or not Intel: left as found.
+const C1E_UNTOUCHED: u8 = 0;
+/// Found off already.
+const C1E_WAS_OFF: u8 = 1;
+/// `C1E=on`: left as found, and found on.
+const C1E_KEPT: u8 = 2;
+/// Found on, turned off.
+const C1E_TURNED_OFF: u8 = 3;
+
+/// Turn off C1E auto-promotion on the calling CPU, where Linux does
+/// (`intel_idle`'s `c1e_promotion_disable`, see
+/// `cpu_power::intel_c1e_promotion_off_by_linux` for why and where).
+///
+/// Every idle path here is a plain `hlt` that means C1. With promotion on,
+/// the package turns each of them into C1E and the core comes back at its
+/// lowest clock: most of the awake time of a desktop session on real
+/// hardware ran at 1.2-1.8 GHz on a part that does 4.7. `C1E=on` keeps the
+/// firmware's setting.
+///
+/// Per CPU, like Linux: the register's scope is the core on some parts and
+/// the package on others, and writing it on every CPU is right for both.
+fn c1e_promotion_init(cpuid1_eax: u32) {
+    let family = cpu_power::cpu_family(cpuid1_eax);
+    let model = cpu_power::cpu_model(cpuid1_eax);
+    if !cpu_power::intel_c1e_promotion_off_by_linux(family, model) {
+        return;
+    }
+    // SAFETY: MSR_IA32_POWER_CTL exists on every model of that list (it is
+    // the register Linux writes on them), and this runs on bare metal only
+    // (`init` returns early under a hypervisor).
+    let mut msr = Msr::new(cpu_power::MSR_IA32_POWER_CTL);
+    let found = unsafe { msr.read() };
+    let state = if found & cpu_power::POWER_CTL_C1E == 0 {
+        C1E_WAS_OFF
+    } else if cpu_power::c1e_promotion_kept(&super::cmdline()) {
+        C1E_KEPT
+    } else {
+        unsafe { msr.write(cpu_power::power_ctl_without_c1e(found)) };
+        C1E_TURNED_OFF
+    };
+    C1E_STATE.fetch_max(state, Ordering::Relaxed);
+}
+
+/// The C1E part of the policy line.
+fn c1e_policy() -> &'static str {
+    match C1E_STATE.load(Ordering::Relaxed) {
+        C1E_WAS_OFF => "c1e-promotion off(firmware)",
+        C1E_KEPT => "c1e-promotion on(C1E=on)",
+        C1E_TURNED_OFF => "c1e-promotion off(was on)",
+        _ => "c1e-promotion untouched",
+    }
+}
+
 /// One line on how this boot drives the clock, for `/proc/perf/cpu`.
 pub(crate) fn trace_policy_line() -> Option<alloc::string::String> {
     if hypervisor_present() {
@@ -820,7 +882,7 @@ pub(crate) fn trace_policy_line() -> Option<alloc::string::String> {
         && unsafe { Msr::new(0x1A0).read() } & (1 << 38) != 0;
     let (throttled, ceil0, base0) = governor_summary().unwrap_or((0, 0, 0));
     Some(alloc::format!(
-        "{} EPP={} turbo {} thermal-governor {} (cpu0 ceiling {} of {}, {} cpus held) idle {} tsc {} MHz",
+        "{} EPP={} turbo {} thermal-governor {} (cpu0 ceiling {} of {}, {} cpus held) idle {} {} tsc {} MHz",
         mech,
         epp_pref(),
         if turbo_off_fw {
@@ -835,6 +897,7 @@ pub(crate) fn trace_policy_line() -> Option<alloc::string::String> {
         base0,
         throttled,
         if IDLE_USE_MWAIT.load(Ordering::Relaxed) { "mwait" } else { "hlt" },
+        c1e_policy(),
         super::cpu::tsc_hz() / 1_000_000,
     ))
 }

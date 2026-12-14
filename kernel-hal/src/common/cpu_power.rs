@@ -239,9 +239,120 @@ pub fn next_ceiling(
     }
 }
 
+// ── no clock drop on every halt ─────────────────────────────────────────────
+
+/// The model number `CPUID.01H:EAX` names, with the extended field folded in
+/// for families 6 and 15 the way both vendors specify. Cascade Lake-X (an
+/// i9-10900X) is family 6, model `0x55`.
+pub fn cpu_model(cpuid1_eax: u32) -> u32 {
+    let base = (cpuid1_eax >> 4) & 0xf;
+    let family = (cpuid1_eax >> 8) & 0xf;
+    if family == 0x6 || family == 0xf {
+        base | (((cpuid1_eax >> 16) & 0xf) << 4)
+    } else {
+        base
+    }
+}
+
+/// `MSR_IA32_POWER_CTL`, and its bit 1: "C1E Enable", which turns every
+/// halt the hardware sees into C1E.
+pub const MSR_IA32_POWER_CTL: u32 = 0x1fc;
+/// Bit 1 of [`MSR_IA32_POWER_CTL`].
+pub const POWER_CTL_C1E: u64 = 1 << 1;
+
+/// The Intel family-6 models whose C1E auto-promotion Linux turns off at
+/// boot: every `idle_cpu_*` of `drivers/idle/intel_idle.c` that sets
+/// `disable_promotion_to_c1e`, by the models it is matched to.
+///
+/// With promotion on (what the firmware of most desktop boards leaves), a
+/// plain `hlt` does not stop in C1: the package moves the core to C1E, which
+/// drops it to its lowest-voltage clock, and the core wakes still there and
+/// climbs back up over tens of microseconds. A kernel whose cores sleep
+/// thousands of times a second between bursts of 4-64 us of work runs those
+/// bursts at the bottom of the range -- 1.2-1.8 GHz on an i9 that can do
+/// 4.7, which is what `/proc/perf/cpu` showed for most of the awake time of
+/// a desktop session on real hardware. Linux idles the same cores without
+/// it and picks C1E only for an idle it predicts to be long.
+const LINUX_NO_C1E_PROMOTION: &[u32] = &[
+    0x1a, 0x1e, 0x1f, 0x25, 0x2c, 0x2e, 0x2f, // Nehalem, Westmere
+    0x2a, 0x2d, // Sandy Bridge
+    0x3a, 0x3e, // Ivy Bridge
+    0x3c, 0x3f, 0x45, 0x46, // Haswell
+    0x3d, 0x47, 0x4f, 0x56, // Broadwell
+    0x4e, 0x5e, 0x8e, 0x9e, // Skylake, Kaby/Coffee Lake
+    0x55, // Skylake-X, Cascade Lake-X
+    0x6a, 0x6c, // Ice Lake-X/D
+    0x8f, 0xcf, 0xad, 0xae, // Sapphire/Emerald/Granite Rapids
+    0x37, 0x4c, 0x4d, // Silvermont, Airmont
+    0x5c, 0x7a, 0x5f, // Goldmont
+    0x96, 0x9c, 0x86, // Tremont
+    0xb6, 0xaf, 0xdd, // Crestmont, Darkmont
+];
+
+/// Whether this Intel part is one whose C1E promotion Linux turns off.
+/// `family` and `model` as [`cpu_family`] and [`cpu_model`] read them.
+pub fn intel_c1e_promotion_off_by_linux(family: u32, model: u32) -> bool {
+    family == 6 && LINUX_NO_C1E_PROMOTION.contains(&model)
+}
+
+/// Whether the command line keeps the firmware's C1E promotion: `C1E=on`
+/// (or `1`, `yes`, `true`). Anything else -- nothing written, `C1E=off`, a
+/// typo -- lets the kernel turn it off where Linux does.
+pub fn c1e_promotion_kept(cmdline: &str) -> bool {
+    crate::cmdline::flag(cmdline, "C1E")
+}
+
+/// `MSR_IA32_POWER_CTL` with C1E promotion off; every other bit as found.
+pub fn power_ctl_without_c1e(power_ctl: u64) -> u64 {
+    power_ctl & !POWER_CTL_C1E
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── no clock drop on every halt ─────────────────────────────────────────
+
+    #[test]
+    fn the_model_folds_in_the_extended_field_for_family_six() {
+        // i9-10900X: family 6, model 0x55, stepping 7.
+        let eax = (0x5 << 16) | (0x6 << 8) | (0x5 << 4) | 0x7;
+        assert_eq!(cpu_family(eax), 6);
+        assert_eq!(cpu_model(eax), 0x55);
+        // Raptor Lake 0xB7: extended 0xB, base 7.
+        assert_eq!(cpu_model((0xb << 16) | (0x6 << 8) | (0x7 << 4)), 0xb7);
+        // Family 5 ignores the extended model field.
+        assert_eq!(cpu_model((0xb << 16) | (0x5 << 8) | (0x2 << 4)), 0x2);
+    }
+
+    #[test]
+    fn cascade_lake_x_loses_c1e_promotion_as_on_linux() {
+        assert!(intel_c1e_promotion_off_by_linux(6, 0x55));
+        assert!(intel_c1e_promotion_off_by_linux(6, 0x9e));
+        // Not on Linux's list (ACPI _CST parts): left as the firmware set it.
+        assert!(!intel_c1e_promotion_off_by_linux(6, 0xb7));
+        assert!(!intel_c1e_promotion_off_by_linux(6, 0x97));
+        // Model numbers mean nothing outside family 6.
+        assert!(!intel_c1e_promotion_off_by_linux(0xf, 0x55));
+    }
+
+    #[test]
+    fn only_c1e_on_keeps_the_firmware_promotion() {
+        assert!(!c1e_promotion_kept(""));
+        assert!(!c1e_promotion_kept("LOG=warn:EPP=0"));
+        assert!(!c1e_promotion_kept("C1E=off"));
+        assert!(!c1e_promotion_kept("C1E=banana"));
+        assert!(c1e_promotion_kept("C1E=on"));
+        assert!(c1e_promotion_kept("LOG=warn:C1E=1"));
+        assert!(c1e_promotion_kept("c1e=yes"));
+    }
+
+    #[test]
+    fn turning_promotion_off_touches_only_its_bit() {
+        assert_eq!(power_ctl_without_c1e(0x2904005f), 0x2904005d);
+        assert_eq!(power_ctl_without_c1e(0x2904005d), 0x2904005d);
+        assert_eq!(power_ctl_without_c1e(u64::MAX), u64::MAX - 2);
+    }
 
     /// What an Intel part reports: turbo 42, base 30, floor 8.
     const HWP_CAPS_WORD: u64 = 0x0800_0000 | (30 << 8) | 42;
