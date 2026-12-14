@@ -954,6 +954,7 @@ fn detach_from(root: &Arc<MNode>, table: &Table, target: &str, flags: usize) -> 
             holder.detach_mounted().map_err(LxError::from)?;
         }
     }
+    super::mount_event();
     table.lock().retain(|m| !plan.ids.contains(&m.id));
     Ok(())
 }
@@ -1131,6 +1132,7 @@ fn umount_from(root: &Arc<MNode>, table: &Table, target: &str, flags: usize) -> 
             .map_err(LxError::from)?;
         }
     }
+    super::mount_event();
     table.lock().retain(|m| !plan.ids.contains(&m.id));
     Ok(())
 }

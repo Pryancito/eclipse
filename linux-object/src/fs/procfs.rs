@@ -3067,6 +3067,20 @@ impl ProcPidFileINode {
     }
 }
 
+/// The publication counter of `/proc/<pid>/mounts` and `mountinfo`, for an
+/// `EPOLLET` entry on one (`FileLike::readiness_seq`): the count of mount
+/// table changes, Linux's `ns->event` that `mounts_poll` is woken by. It
+/// moves on a mount, an unmount, a remount, a move and a `pivot_root`.
+///
+/// `None` for every other inode.
+pub(super) fn mount_table_seq(inode: &dyn INode) -> Option<u64> {
+    let file = inode.downcast_ref::<ProcPidFileINode>()?;
+    match file.kind {
+        ProcPidFileKind::Mounts | ProcPidFileKind::MountInfo => Some(super::mount_events()),
+        _ => None,
+    }
+}
+
 impl INode for ProcPidFileINode {
     /// `cmdline` and `environ` are read from the process's memory at
     /// `offset`, as Linux reads them: rebuilding the whole area (a page at a

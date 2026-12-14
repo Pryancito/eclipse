@@ -212,14 +212,33 @@ struct EdgeState {
 /// Firefox's parent process did 31 million of them in five minutes (01-oct).
 ///
 /// When it reports, it reports every ready bit, as `ep_item_poll` does.
+///
+/// The scans call [`edge_step_rearm`], which is this with the rearm chosen
+/// by the file.
+#[cfg(test)]
 fn edge_step(
     prev: Option<EdgeState>,
     seq: u64,
     ready: u32,
     now: core::time::Duration,
 ) -> (bool, EdgeState) {
+    edge_step_rearm(prev, seq, ready, now, true)
+}
+
+/// [`edge_step`], with [`EDGE_REARM`] applied only when `rearm` is set: a
+/// file whose counter sees every edge it has (`FileLike::edge_rearm` answers
+/// `false`) stays quiet as long as Linux would.
+fn edge_step_rearm(
+    prev: Option<EdgeState>,
+    seq: u64,
+    ready: u32,
+    now: core::time::Duration,
+    rearm: bool,
+) -> (bool, EdgeState) {
     let quiet = match prev {
-        Some(p) if p.seq == seq && now.saturating_sub(p.since) < EDGE_REARM => p.quiet & ready,
+        Some(p) if p.seq == seq && (!rearm || now.saturating_sub(p.since) < EDGE_REARM) => {
+            p.quiet & ready
+        }
         _ => 0,
     };
     if ready & !quiet != 0 {
@@ -803,35 +822,61 @@ impl Epoll {
     /// stacked a fresh interest-list snapshot frame per nest level on the
     /// coroutine stack during labwc bring-up.
     fn any_ready(&self) -> bool {
-        let mut stack: Vec<(EpollEvent, Arc<dyn FileLike>, usize)> = self
-            .inner
-            .lock()
-            .interest_list
-            .values()
-            .cloned()
-            .map(|(e, f)| (e, f, 0))
-            .collect();
-        while let Some((event, file, depth)) = stack.pop() {
+        // Each entry carries the edge state its own epoll keeps for it: an
+        // `EPOLLET` entry is ready only if a wait on that epoll would report
+        // it now (`ep_eventpoll_poll` looks at the ready list, which holds an
+        // edge-triggered item only between its wakeup and the `epoll_wait`
+        // that hands it out).
+        type Item = (EpollEvent, Arc<dyn FileLike>, usize, Option<EdgeState>);
+        fn entries(inner: &EpollInner, depth: usize) -> Vec<Item> {
+            inner
+                .interest_list
+                .iter()
+                .map(|(fd, (e, f))| (*e, f.clone(), depth, inner.edge.get(fd).copied()))
+                .collect()
+        }
+        let mut stack: Vec<Item> = entries(&self.inner.lock(), 0);
+        while let Some((event, file, depth, edge)) = stack.pop() {
             if let Ok(child) = file.clone().downcast_arc::<Epoll>() {
                 if depth >= EPOLL_MAX_NEST_DEPTH {
                     continue;
                 }
-                let nested: Vec<(EpollEvent, Arc<dyn FileLike>, usize)> = child
-                    .inner
-                    .lock()
-                    .interest_list
-                    .values()
-                    .cloned()
-                    .map(|(e, f)| (e, f, depth + 1))
-                    .collect();
+                let nested = entries(&child.inner.lock(), depth + 1);
                 stack.extend(nested);
                 continue;
             }
             let interest = PollEvents::from_bits_truncate(event.events as u16);
-            if let Ok(status) = file.poll(interest) {
-                if ready_events(event.events, &status) != 0 {
-                    return true;
-                }
+            let Ok(status) = file.poll(interest) else {
+                continue;
+            };
+            let ready = ready_events(event.events, &status);
+            if ready == 0 {
+                continue;
+            }
+            // Level-triggered, or edge-triggered and never handed out by a
+            // wait yet: ready, as Linux's ready list would hold it.
+            let Some(edge) = edge.filter(|_| event.events & EPOLLET != 0) else {
+                return true;
+            };
+            // Read, never stored: only a wait hands the edge out. Without
+            // this an `EPOLLIN | EPOLLET` entry on an always-readable file
+            // kept the epoll fd readable for ever, and a `poll()` on it never
+            // slept: libmount's monitor (an epoll holding
+            // `/proc/self/mountinfo` edge-triggered, polled by GLib) spun
+            // udisksd, gvfs-udisks2-volume-monitor and gvfsd-trash at 100 %
+            // of a CPU each. The counter is read after the level here, not
+            // before as a wait does: a publication in between shows as a
+            // moved counter, which reports -- a spurious wakeup at worst.
+            let seq = file.readiness_seq(interest).unwrap_or(UNCOUNTED_SEQ);
+            let (report, _) = edge_step_rearm(
+                Some(edge),
+                seq,
+                ready,
+                kernel_hal::timer::timer_now(),
+                file.edge_rearm(),
+            );
+            if report {
+                return true;
             }
         }
         false
@@ -1236,8 +1281,13 @@ impl Epoll {
                     // `UNCOUNTED_SEQ`, leaving `edge_step` the level alone to
                     // go on. See it for why that beats reporting the entry by
                     // level.
-                    let (report, state) =
-                        edge_step(kept.edge, seq.unwrap_or(UNCOUNTED_SEQ), ready, now);
+                    let (report, state) = edge_step_rearm(
+                        kept.edge,
+                        seq.unwrap_or(UNCOUNTED_SEQ),
+                        ready,
+                        now,
+                        file.edge_rearm(),
+                    );
                     scanned_edges.push((*fd, file.clone(), state, seq.is_some()));
                     if !report {
                         if ready != 0 {
@@ -2904,6 +2954,61 @@ mod edge_trigger_tests {
         let (report, st3) = edge_step(Some(st2), 4, IN, T0 + EDGE_REARM);
         assert!(report);
         assert_eq!(st3.since, T0 + EDGE_REARM);
+    }
+
+    #[test]
+    fn edge_step_without_rearm_stays_quiet_until_the_counter_moves() {
+        let (_, st) = edge_step_rearm(None, 4, IN, T0, false);
+        let (report, st) = edge_step_rearm(Some(st), 4, IN, T0 + EDGE_REARM * 40, false);
+        assert!(!report, "a counter that sees every edge needs no insurance");
+        let (report, _) = edge_step_rearm(Some(st), 5, IN, T0 + EDGE_REARM * 40, false);
+        assert!(report);
+    }
+
+    fn epoll_readable(ep: &Epoll) -> bool {
+        ep.poll(PollEvents::IN).unwrap().read
+    }
+
+    #[test]
+    fn a_drained_edge_entry_does_not_keep_its_epoll_readable() {
+        // libmount's monitor: an epoll holding `/proc/self/mountinfo` (always
+        // readable) as `EPOLLIN | EPOLLET`, drained once with
+        // `epoll_wait(.., 0)` and then handed to GLib, which `poll()`s the
+        // epoll fd for `POLLIN`. On Linux it is readable only after a mount
+        // change. Readable by level, the `poll` never slept and udisksd,
+        // gvfs-udisks2-volume-monitor and gvfsd-trash ran at 100 %.
+        let inner = Epoll::new(OpenFlags::empty());
+        let file: Arc<dyn FileLike> = Arc::new(Uncounted {
+            base: KObjectBase::new(),
+        });
+        inner
+            .ctl(ADD, FileDesc::from(5), ev(IN | EPOLLET, 3), Some(file))
+            .unwrap();
+        assert!(epoll_readable(&inner), "the first edge is there to take");
+        assert_eq!(wait_now(&inner), alloc::vec![(IN, 3)]);
+        assert!(!epoll_readable(&inner), "taken: nothing left to report");
+        assert_eq!(wait_now(&inner), Vec::new());
+
+        // One level up, as GLib's own epoll (or poll) would see it.
+        let outer = Epoll::new(OpenFlags::empty());
+        let nested: Arc<dyn FileLike> = inner.clone();
+        outer
+            .ctl(ADD, FileDesc::from(7), ev(IN, 1), Some(nested))
+            .unwrap();
+        assert!(!epoll_readable(&outer));
+        assert_eq!(wait_now(&outer), Vec::new());
+    }
+
+    #[test]
+    fn a_level_entry_still_keeps_its_epoll_readable() {
+        let ep = Epoll::new(OpenFlags::empty());
+        let file: Arc<dyn FileLike> = Arc::new(Uncounted {
+            base: KObjectBase::new(),
+        });
+        ep.ctl(ADD, FileDesc::from(5), ev(IN, 3), Some(file))
+            .unwrap();
+        assert_eq!(wait_now(&ep), alloc::vec![(IN, 3)]);
+        assert!(epoll_readable(&ep));
     }
 }
 

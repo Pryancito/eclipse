@@ -320,6 +320,7 @@ lazy_static! {
 }
 
 fn reset_mount_table() {
+    mount_event();
     MOUNT_TABLE.lock().clear();
 }
 
@@ -587,8 +588,27 @@ fn line_entry(source: &str, target: &str, fstype: &str, options: &str) -> MountE
     }
 }
 
+/// Changes of any mount table: Linux's `ns->event`, which `mounts_poll`
+/// compares against to wake a reader of `/proc/<pid>/mountinfo`. Bumped by
+/// every function that changes a table (one bump too many is a spurious
+/// event, which a reader absorbs; one too few would hide a change). One
+/// counter for all the namespaces: a change in another one is such a spurious
+/// event.
+static MOUNT_EVENTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+/// Count one change of a mount table. See [`MOUNT_EVENTS`].
+pub(super) fn mount_event() {
+    MOUNT_EVENTS.fetch_add(1, core::sync::atomic::Ordering::Release);
+}
+
+/// See [`MOUNT_EVENTS`].
+pub(super) fn mount_events() -> u64 {
+    MOUNT_EVENTS.load(core::sync::atomic::Ordering::Acquire)
+}
+
 /// Put `entry` in `mounts`, on the mount it goes on.
 fn record_mount(mounts: &mut Vec<MountEntry>, mut entry: MountEntry) {
+    mount_event();
     entry.parent = mountinfo::parent_of(&entry.target, mounts.iter());
     mounts.push(entry);
 }
@@ -783,6 +803,7 @@ fn old_root_path(path: &str, rel: &str) -> String {
 /// where the old root is now, after them, so that a stack on `/` (where `rel`
 /// is empty) has the old root on top, as it is in the tree.
 fn pivot_table(mounts: &mut Vec<MountEntry>, new_root: &str, rel: &str) {
+    mount_event();
     let Some(top) = mounts
         .iter()
         .rev()
@@ -856,6 +877,7 @@ fn remount_entry(
     flags: usize,
     data: &str,
 ) -> LxResult<()> {
+    mount_event();
     let target = normalize_mount_target(target);
     // The top one where several are stacked, as `do_remount` takes the mount
     // the path leads to, and as the flags are read: init mounts `/proc`,
@@ -893,6 +915,7 @@ fn remount_entry(
 
 /// `MS_MOVE`, over the table it is given.
 fn move_entry(mounts: &mut [MountEntry], old_target: &str, new_target: &str) -> LxResult<()> {
+    mount_event();
     let old_target = normalize_mount_target(old_target);
     let new_target = normalize_mount_target(new_target);
     let at = mounts
@@ -1224,11 +1247,20 @@ pub trait FileLike: KernelObject + downcast_rs::DowncastSync {
         let _ = events;
         None
     }
+    /// Whether an `EPOLLET` entry on this file is reported again after
+    /// `EDGE_REARM` although nothing moved. `true` (the default) is the
+    /// insurance for a counter that may miss an edge; a file whose
+    /// [`FileLike::readiness_seq`] sees every one answers `false` and stays
+    /// quiet as long as Linux would.
+    fn edge_rearm(&self) -> bool {
+        true
+    }
     /// Park `waker` until this file's producer next publishes an event
     /// relevant to `events`, ignoring the flags already set; or fire at once
     /// if [`FileLike::readiness_seq`] has moved past `seen`. See
-    /// [`crate::sync::EventBus::subscribe_edge`]. Offered exactly by the files
-    /// that offer `readiness_seq`.
+    /// [`crate::sync::EventBus::subscribe_edge`]. Offered by the files that
+    /// offer `readiness_seq`, but for `/proc/<pid>/mount{s,info}`: nothing
+    /// wakes a wait on a mount change, which the short re-scan tick finds.
     fn subscribe_edge(
         &self,
         events: PollEvents,

@@ -75,3 +75,32 @@ fn a_zombie_and_a_leader_gone_first_cannot_open_them() {
     proc.exit(0);
     parent.exit(0);
 }
+
+#[test]
+fn the_mount_files_count_their_content_and_nothing_else_does() {
+    // An `EPOLLET` entry on `mountinfo` (libmount's monitor) is measured
+    // against this: it must stay put while the table does, so the entry stays
+    // quiet the way Linux's `mounts_poll` keeps it, and be absent for every
+    // other file so those keep the level-and-rearm rule.
+    let proc = a_process(49_569);
+    let dir = ProcPidDirINode { pid: proc.id() };
+    for name in ["mounts", "mountinfo"] {
+        let file = dir.find(name).unwrap();
+        assert!(mount_table_seq(&*file).is_some(), "{}", name);
+        // Other tests mount and unmount on the shared table while this one
+        // runs: two looks in a row agree as soon as none lands in between.
+        let steady = (0..100).any(|_| mount_table_seq(&*file) == mount_table_seq(&*file));
+        assert!(steady, "{}: the count moves while the table stays", name);
+        let before = mount_table_seq(&*file);
+        super::super::mount_event();
+        assert_ne!(
+            before,
+            mount_table_seq(&*file),
+            "{}: a change moves it",
+            name
+        );
+    }
+    let stat = dir.find("stat").unwrap();
+    assert_eq!(mount_table_seq(&*stat), None);
+    proc.exit(0);
+}
