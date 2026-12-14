@@ -166,7 +166,11 @@ impl Syscall<'_> {
         info!("sethostname: base={:?}, len={}", base, len);
         // `kernel/sys.c`: `if (!ns_capable(current->nsproxy->uts_ns->user_ns,
         // CAP_SYS_ADMIN)) return -EPERM;`, ahead of the length check.
-        if !self.linux_process().capable(CAP_SYS_ADMIN) {
+        let lp = self.linux_process();
+        if !lp
+            .credentials()
+            .ns_capable(lp.nsproxy().uts.user_ns(), CAP_SYS_ADMIN)
+        {
             return Err(LxError::EPERM);
         }
         if len > linux_object::uname::HOST_NAME_MAX {
@@ -184,7 +188,11 @@ impl Syscall<'_> {
         info!("setdomainname: base={:?}, len={}", base, len);
         // `kernel/sys.c`: `if (!ns_capable(current->nsproxy->uts_ns->user_ns,
         // CAP_SYS_ADMIN)) return -EPERM;`, ahead of the length check.
-        if !self.linux_process().capable(CAP_SYS_ADMIN) {
+        let lp = self.linux_process();
+        if !lp
+            .credentials()
+            .ns_capable(lp.nsproxy().uts.user_ns(), CAP_SYS_ADMIN)
+        {
             return Err(LxError::EPERM);
         }
         if len > linux_object::uname::HOST_NAME_MAX {

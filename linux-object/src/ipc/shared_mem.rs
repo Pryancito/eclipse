@@ -3,22 +3,8 @@ use super::*;
 use crate::error::LxError;
 use crate::time::TimeSpec;
 use alloc::{collections::BTreeMap, sync::Arc, sync::Weak};
-use kernel_hal::sync::{Mutex, RwLock};
-use lazy_static::lazy_static;
+use kernel_hal::sync::Mutex;
 use zircon_object::vm::*;
-
-lazy_static! {
-    static ref KEY2SHM: RwLock<BTreeMap<u32, Weak<Mutex<ShmGuard>>>> = RwLock::new(BTreeMap::new());
-    /// Every shared segment in the system, under the id `shmget(2)` handed
-    /// out for it. See [`shm_register`].
-    static ref SHMID2SHM: RwLock<BTreeMap<ShmId, Arc<Mutex<ShmGuard>>>> =
-        RwLock::new(BTreeMap::new());
-    /// The next id to hand out. Ids are never reused, so a stale `shmid` kept
-    /// by a program that already detached names nothing rather than somebody
-    /// else's segment (Linux gets the same property from the sequence number
-    /// it packs into the id).
-    static ref NEXT_SHMID: Mutex<ShmId> = Mutex::new(1);
-}
 
 /// `SHMMNI`: how many segments may exist at once, Linux's own default.
 const SHMMNI: usize = 4096;
@@ -44,7 +30,8 @@ const SHMMNI: usize = 4096;
 /// `memfd` over the socket instead and never comes this way, which is the
 /// shape of "it works under Wayland and not under X".
 pub fn shm_register(guard: &Arc<Mutex<ShmGuard>>) -> Result<ShmId, LxError> {
-    let mut table = SHMID2SHM.write();
+    let ipc_ns = crate::ipc::ns::current();
+    let mut table = ipc_ns.shmid2shm.write();
     // `shmget` on an existing key answers with the id that key already has,
     // as Linux does -- not a second id for the same segment.
     if let Some((&id, _)) = table.iter().find(|(_, g)| Arc::ptr_eq(g, guard)) {
@@ -58,7 +45,8 @@ pub fn shm_register(guard: &Arc<Mutex<ShmGuard>>) -> Result<ShmId, LxError> {
     if table.len() >= SHMMNI {
         return Err(LxError::ENOSPC);
     }
-    let mut next = NEXT_SHMID.lock();
+    let ipc_ns = crate::ipc::ns::current();
+    let mut next = ipc_ns.next_shmid.lock();
     let id = *next;
     *next += 1;
     table.insert(id, guard.clone());
@@ -73,7 +61,7 @@ pub fn shm_proc_table() -> alloc::string::String {
     let mut out = alloc::string::String::from(
         "       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime                   rss                  swap\n",
     );
-    for (id, guard) in SHMID2SHM.read().iter() {
+    for (id, guard) in crate::ipc::ns::current().shmid2shm.read().iter() {
         let guard = guard.lock();
         let ds = *guard.shmid_ds.lock();
         let vmo = &guard.shared_guard;
@@ -104,7 +92,7 @@ pub fn shm_proc_table() -> alloc::string::String {
 
 /// The segment an id names, from any process.
 pub fn shm_lookup(id: ShmId) -> Option<Arc<Mutex<ShmGuard>>> {
-    SHMID2SHM.read().get(&id).cloned()
+    crate::ipc::ns::current().shmid2shm.read().get(&id).cloned()
 }
 
 /// `ipc_get_maxidx` for the segment table: the highest INDEX in use, or
@@ -113,7 +101,12 @@ pub fn shm_lookup(id: ShmId) -> Option<Arc<Mutex<ShmGuard>>> {
 /// reused, so slot `i` is id `i + 1`. `SHM_INFO` and `IPC_INFO` return this
 /// so that `ipcs -m` knows how far to walk with `SHM_STAT`.
 pub fn shm_max_index() -> Option<usize> {
-    SHMID2SHM.read().keys().next_back().map(|&id| id - 1)
+    crate::ipc::ns::current()
+        .shmid2shm
+        .read()
+        .keys()
+        .next_back()
+        .map(|&id| id - 1)
 }
 
 /// `shmctl(idx, SHM_STAT, ..)`: the segment in slot `idx`, with the id the
@@ -128,7 +121,8 @@ pub fn shm_at_index(idx: usize) -> Option<(ShmId, Arc<Mutex<ShmGuard>>)> {
 /// add up to (`shm_tot`) and the pages of those that are resident
 /// (`shm_rss`). It used to answer zero for all three.
 pub fn shm_totals() -> (usize, usize, usize) {
-    let table = SHMID2SHM.read();
+    let ipc_ns = crate::ipc::ns::current();
+    let table = ipc_ns.shmid2shm.read();
     let (mut tot, mut rss) = (0, 0);
     for guard in table.values() {
         let vmo = &guard.lock().shared_guard;
@@ -143,7 +137,11 @@ pub fn shm_totals() -> (usize, usize, usize) {
 /// Prefer [`shm_unlink`], which matches Linux's deferred destroy under
 /// [`SHM_DEST`].
 pub fn shm_unregister(id: ShmId) -> bool {
-    SHMID2SHM.write().remove(&id).is_some()
+    crate::ipc::ns::current()
+        .shmid2shm
+        .write()
+        .remove(&id)
+        .is_some()
 }
 
 /// `SHM_DEST` in `shmid_ds.shm_perm.mode`: the segment was `IPC_RMID`'d and
@@ -208,8 +206,10 @@ fn unlink_key(key2shm: &mut BTreeMap<u32, Weak<Mutex<ShmGuard>>>, guard: &Arc<Mu
 /// beyond ensuring the key stays private).
 pub fn shm_unlink(id: ShmId, guard: &Arc<Mutex<ShmGuard>>) -> bool {
     // Both tables before the segment: see `unlink_key`.
-    let mut key2shm = KEY2SHM.write();
-    let mut ids = SHMID2SHM.write();
+    let ipc_ns = crate::ipc::ns::current();
+    let mut key2shm = ipc_ns.key2shm.write();
+    let ipc_ns = crate::ipc::ns::current();
+    let mut ids = ipc_ns.shmid2shm.write();
     if !ids.get(&id).is_some_and(|filed| Arc::ptr_eq(filed, guard)) {
         return false;
     }
@@ -236,7 +236,8 @@ pub fn shm_unlink(id: ShmId, guard: &Arc<Mutex<ShmGuard>>) -> bool {
 /// Safe to call on every detach; a live or unmarked segment is a no-op.
 pub fn shm_destroy_if_orphaned(id: ShmId, guard: &Arc<Mutex<ShmGuard>>) {
     // Tables before the segment -- same order as `shm_unlink`.
-    let mut ids = SHMID2SHM.write();
+    let ipc_ns = crate::ipc::ns::current();
+    let mut ids = ipc_ns.shmid2shm.write();
     if !ids.get(&id).is_some_and(|filed| Arc::ptr_eq(filed, guard)) {
         return;
     }
@@ -269,7 +270,8 @@ pub fn shm_destroy_if_orphaned(id: ShmId, guard: &Arc<Mutex<ShmGuard>>) {
 /// successful one stamps it with [`ShmGuard::attached`].
 pub fn shm_attach_reserve(id: ShmId, guard: &Arc<Mutex<ShmGuard>>) -> Result<(), LxError> {
     // Tables before the segment -- same order as `shm_unlink`.
-    let ids = SHMID2SHM.read();
+    let ipc_ns = crate::ipc::ns::current();
+    let ids = ipc_ns.shmid2shm.read();
     if !ids.get(&id).is_some_and(|filed| Arc::ptr_eq(filed, guard)) {
         return Err(LxError::EIDRM);
     }
@@ -293,7 +295,8 @@ pub fn shm_attach_cancel(id: ShmId, guard: &Arc<Mutex<ShmGuard>>) {
 /// of this module need it; `shmctl` goes through [`shm_unlink`].
 #[cfg(test)]
 fn shm_unlink_key_only(guard: &Arc<Mutex<ShmGuard>>) {
-    let mut key2shm = KEY2SHM.write();
+    let ipc_ns = crate::ipc::ns::current();
+    let mut key2shm = ipc_ns.key2shm.write();
     unlink_key(&mut key2shm, guard);
 }
 
@@ -385,7 +388,8 @@ impl ShmIdentifier {
         if flags & SHM_HUGETLB != 0 {
             return Err(LxError::EINVAL);
         }
-        let mut key2shm = KEY2SHM.write();
+        let ipc_ns = crate::ipc::ns::current();
+        let mut key2shm = ipc_ns.key2shm.write();
         let flag = IpcGetFlag::from_bits_truncate(flags);
 
         if key != 0 {
@@ -627,7 +631,7 @@ mod shm_tests {
     /// Clear the system-wide id table between tests: it is process-wide and
     /// other tests in this module create segments too.
     fn clear_ids() {
-        SHMID2SHM.write().clear();
+        crate::ipc::ns::current().shmid2shm.write().clear();
     }
 
     // ---- the id `shmget` hands out ---------------------------------------
@@ -894,7 +898,8 @@ mod shm_tests {
         let _guard = test_lock();
         clear_ids();
         {
-            let mut table = SHMID2SHM.write();
+            let ipc_ns = crate::ipc::ns::current();
+            let mut table = ipc_ns.shmid2shm.write();
             let one = get(0, 4096, CREAT | 0o666).unwrap();
             for i in 0..SHMMNI {
                 table.insert(1_000_000 + i, one.clone());
@@ -960,7 +965,7 @@ mod shm_tests {
         // over it: key 0 is never a row in the table, so no lookup can come
         // back with somebody's private segment.
         let _private = get(0, 4096, CREAT | 0o666).unwrap();
-        assert!(!KEY2SHM.read().contains_key(&0));
+        assert!(!crate::ipc::ns::current().key2shm.read().contains_key(&0));
     }
 
     #[test]

@@ -10,6 +10,9 @@
 use alloc::string::{String, ToString};
 use lock::Mutex;
 
+mod uts_ns;
+pub use uts_ns::UtsNamespace;
+
 /// `utsname.sysname` / `/proc/sys/kernel/ostype`. We are a Linux-compatible
 /// kernel, and programs switch on this exact string.
 pub const OS_TYPE: &str = "Eclipse";
@@ -101,30 +104,58 @@ pub fn bounded_name(name: &str) -> &str {
     &name[..n]
 }
 
-/// Current hostname (`utsname.nodename`, `/proc/sys/kernel/hostname`).
+/// The UTS namespace of the calling process: the machine's while there is
+/// no other, and for a call that is not a process's.
+fn current_ns() -> alloc::sync::Arc<UtsNamespace> {
+    if !UtsNamespace::any_other() {
+        return UtsNamespace::initial();
+    }
+    crate::process::current_nsproxy().map_or_else(UtsNamespace::initial, |n| n.uts)
+}
+
+/// The calling process's hostname (`utsname.nodename`,
+/// `/proc/sys/kernel/hostname`).
 pub fn hostname() -> String {
+    current_ns().hostname()
+}
+
+/// Set the calling process's hostname (`sethostname(2)`); the caller has
+/// checked the length.
+pub fn set_hostname(name: &str) {
+    current_ns().set_hostname(name)
+}
+
+/// The calling process's NIS domain name (`utsname.domainname`,
+/// `/proc/sys/kernel/domainname`).
+pub fn domainname() -> String {
+    current_ns().domainname()
+}
+
+/// Set the calling process's NIS domain name (`setdomainname(2)`).
+pub fn set_domainname(name: &str) {
+    current_ns().set_domainname(name)
+}
+
+/// The machine's hostname.
+fn machine_hostname() -> String {
     HOSTNAME
         .lock()
         .clone()
         .unwrap_or_else(|| DEFAULT_HOSTNAME.to_string())
 }
 
-/// Set the hostname from `sethostname(2)`. The caller has validated length.
-pub fn set_hostname(name: &str) {
+fn set_machine_hostname(name: &str) {
     *HOSTNAME.lock() = Some(bounded_name(name).to_string());
 }
 
-/// Current NIS domain name (`utsname.domainname`,
-/// `/proc/sys/kernel/domainname`).
-pub fn domainname() -> String {
+fn machine_domainname() -> String {
     DOMAINNAME
         .lock()
         .clone()
         .unwrap_or_else(|| DEFAULT_DOMAINNAME.to_string())
 }
 
-/// Set the NIS domain name from `setdomainname(2)`.
-pub fn set_domainname(name: &str) {
+fn set_machine_domainname(name: &str) {
     *DOMAINNAME.lock() = Some(bounded_name(name).to_string());
 }
 

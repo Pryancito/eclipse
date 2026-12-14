@@ -47,20 +47,19 @@ fn a_flag_it_does_not_know_is_einval_before_anything_else() {
 }
 
 /// The answer bubblewrap and glycin are built on (see the `Sys::UNSHARE`
-/// arm): every namespace but the mount, user and PID ones, `CLONE_NEWTIME`
-/// included, is still `ENOSYS`, alone or with other flags.
+/// arm): the network and time namespaces are still `ENOSYS`, alone
+/// or with other flags.
 #[test]
 fn a_namespace_is_still_enosys() {
     for bits in [
-        CloneFlags::NEWNS.bits() | CloneFlags::NEWUTS.bits(),
+        CloneFlags::NEWNS.bits() | CloneFlags::NEWNET.bits(),
         CloneFlags::NEWUSER.bits() | CloneFlags::NEWNET.bits(),
-        CloneFlags::NEWCGROUP.bits(),
-        CloneFlags::NEWUTS.bits(),
-        CloneFlags::NEWIPC.bits(),
-        CloneFlags::NEWPID.bits() | CloneFlags::NEWIPC.bits(),
+        CloneFlags::NEWCGROUP.bits() | CloneFlags::NEWNET.bits(),
+        CloneFlags::NEWUTS.bits() | 0x80,
+        CloneFlags::NEWPID.bits() | 0x80,
         CloneFlags::NEWNET.bits(),
         0x80,
-        CloneFlags::NEWIPC.bits() | CloneFlags::FS.bits(),
+        CloneFlags::NEWIPC.bits() | CloneFlags::NEWNET.bits(),
     ] {
         assert_eq!(
             unshare_plan(bits, ALONE),
@@ -201,7 +200,7 @@ mod through_the_syscall {
                     0
                 );
                 assert_eq!(
-                    unshare(sys, CloneFlags::NEWUTS.bits()).await,
+                    unshare(sys, CloneFlags::NEWNET.bits()).await,
                     -(LxError::ENOSYS as isize)
                 );
                 assert_eq!(unshare(sys, 0x8000_0000).await, -(LxError::EINVAL as isize));
@@ -290,4 +289,16 @@ fn a_pid_namespace_is_for_a_process_with_one_thread() {
         Ok(false)
     );
     assert_eq!(unshare_plan(pid, THREADED), Err(LxError::EINVAL));
+}
+
+/// The UTS and IPC namespaces are the process's: one thread only; and an
+/// IPC namespace of its own ends its undo list.
+#[test]
+fn uts_and_ipc_namespaces_are_for_a_process_with_one_thread() {
+    let uts = CloneFlags::NEWUTS.bits();
+    let ipc = CloneFlags::NEWIPC.bits();
+    assert_eq!(unshare_plan(uts, ALONE), Ok(false));
+    assert_eq!(unshare_plan(ipc, ALONE), Ok(true), "SEM_UNDO list goes");
+    assert_eq!(unshare_plan(uts, THREADED), Err(LxError::EINVAL));
+    assert_eq!(unshare_plan(ipc, THREADED), Err(LxError::EINVAL));
 }

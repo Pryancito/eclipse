@@ -8,16 +8,15 @@ use super::{IpcGetFlag, IpcPerm};
 use crate::error::LxError;
 use crate::kmem::{Charge, KmemAccount};
 use crate::time::TimeSpec;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::Ordering;
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
-use lazy_static::lazy_static;
-use lock::{Mutex, RwLock};
+use lock::Mutex;
 
 /// Largest single message, bytes (`MSGMAX`, Documentation/admin-guide/sysctl/kernel.rst).
 pub const MSGMAX: usize = 8192;
@@ -147,27 +146,20 @@ pub struct MsgQueue {
     _charge: Charge,
 }
 
-lazy_static! {
-    /// Global id → queue table. Strong references: queues survive their
-    /// creator until `IPC_RMID`, per sysvipc(7).
-    static ref MSG_QUEUES: RwLock<BTreeMap<usize, Arc<MsgQueue>>> =
-        RwLock::new(BTreeMap::new());
-}
-
-/// The next id `msgget` hands out. Ids are **never** reused.
-///
-/// `(0..).find(|i| !queues.contains_key(i))` handed back the lowest free
-/// number, so the id of a queue `IPC_RMID` had just retired came straight back
-/// out of the next `msgget` -- and a process still holding the old number then
-/// sent into a stranger's queue instead of getting `EIDRM`. Linux carries a
-/// sequence number inside the id for exactly this (`ipc_buildid`), and
-/// [`IpcPerm::__seq`] is the field it lives in; nothing here ever incremented
-/// it. Counting up hands the same number out twice only after 2^64 queues.
-///
-/// It also ends the search. That `find` walked the table on every call, under
-/// the table's own write lock, so filling the table was quadratic in the
-/// number of queues -- which an unprivileged process chooses.
-static NEXT_MSG_ID: AtomicUsize = AtomicUsize::new(0);
+// The next id `msgget` hands out. Ids are **never** reused.
+//
+// `(0..).find(|i| !queues.contains_key(i))` handed back the lowest free
+// number, so the id of a queue `IPC_RMID` had just retired came straight back
+// out of the next `msgget` -- and a process still holding the old number then
+// sent into a stranger's queue instead of getting `EIDRM`. Linux carries a
+// sequence number inside the id for exactly this (`ipc_buildid`), and
+// [`IpcPerm::__seq`] is the field it lives in; nothing here ever incremented
+// it. Counting up hands the same number out twice only after 2^64 queues.
+//
+// It also ends the search. That `find` walked the table on every call, under
+// the table's own write lock, so filling the table was quadratic in the
+// number of queues -- which an unprivileged process chooses.
+// (The counter is the namespace's `next_msg_id`.)
 
 impl MsgQueue {
     #[cfg(test)]
@@ -537,7 +529,8 @@ pub fn msg_get(
     groups: &[u32],
 ) -> Result<usize, LxError> {
     let flag = IpcGetFlag::from_bits_truncate(flags);
-    let mut queues = MSG_QUEUES.write();
+    let ipc_ns = crate::ipc::ns::current();
+    let mut queues = ipc_ns.msg_queues.write();
     if key != 0 {
         if let Some((&id, q)) = queues.iter().find(|(_, q)| q.key() == key) {
             if flag.contains(IpcGetFlag::CREAT) && flag.contains(IpcGetFlag::EXCLUSIVE) {
@@ -561,7 +554,8 @@ pub fn msg_get(
     // maker: `MSGMNI` empty queues are megabytes, and Linux accounts them
     // (`GFP_KERNEL_ACCOUNT` in newque). msgget(2) lists ENOMEM.
     let charge = Charge::try_new(MSG_QUEUE_COST)?;
-    let id = NEXT_MSG_ID.fetch_add(1, Ordering::Relaxed);
+    let ipc_ns = crate::ipc::ns::current();
+    let id = ipc_ns.next_msg_id.fetch_add(1, Ordering::Relaxed);
     queues.insert(
         id,
         Arc::new(MsgQueue::with_charge(key, flags as u32, uid, gid, charge)),
@@ -577,7 +571,11 @@ const MSG_QUEUE_COST: usize = core::mem::size_of::<MsgQueue>()
 
 /// Look up a queue by id.
 pub fn msg_queue(id: usize) -> Option<Arc<MsgQueue>> {
-    MSG_QUEUES.read().get(&id).cloned()
+    crate::ipc::ns::current()
+        .msg_queues
+        .read()
+        .get(&id)
+        .cloned()
 }
 
 /// `ipc_get_maxidx` for the queue table: the highest INDEX in use, `None`
@@ -585,7 +583,12 @@ pub fn msg_queue(id: usize) -> Option<Arc<MsgQueue>> {
 /// the slot IS the id; `MSG_INFO` and `IPC_INFO` return this and `ipcs -q`
 /// walks `MSG_STAT` up to it.
 pub fn msg_max_index() -> Option<usize> {
-    MSG_QUEUES.read().keys().next_back().copied()
+    crate::ipc::ns::current()
+        .msg_queues
+        .read()
+        .keys()
+        .next_back()
+        .copied()
 }
 
 /// `msgctl(idx, MSG_STAT, ..)`: the queue in slot `idx`, with the id the
@@ -597,7 +600,8 @@ pub fn msg_at_index(idx: usize) -> Option<(usize, Arc<MsgQueue>)> {
 /// For `MSG_INFO`: how many queues exist (`msgpool`), the bytes queued in
 /// all of them (`msgtot`) and the messages (`msgmap`), in that order.
 pub fn msg_totals() -> (usize, usize, usize) {
-    let table = MSG_QUEUES.read();
+    let ipc_ns = crate::ipc::ns::current();
+    let table = ipc_ns.msg_queues.read();
     let (mut bytes, mut messages) = (0, 0);
     for queue in table.values() {
         let ds = queue.stat();
@@ -611,7 +615,8 @@ pub fn msg_totals() -> (usize, usize, usize) {
 /// `EIDRM` via the `removed` latch (their `Arc` keeps the object alive until
 /// they notice).
 pub fn msg_remove(id: usize, euid: u32) -> Result<(), LxError> {
-    let mut queues = MSG_QUEUES.write();
+    let ipc_ns = crate::ipc::ns::current();
+    let mut queues = ipc_ns.msg_queues.write();
     let queue = queues.get(&id).cloned().ok_or(LxError::EINVAL)?;
     // Same rule as `IPC_SET`: destroying someone else's queue is `EPERM`, not
     // a thing any process that can guess an id gets to do (msgctl(2)).
@@ -631,7 +636,7 @@ pub fn msg_proc_table() -> alloc::string::String {
     let mut out = alloc::string::String::from(
         "       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid      stime      rtime      ctime\n",
     );
-    for (id, queue) in MSG_QUEUES.read().iter() {
+    for (id, queue) in crate::ipc::ns::current().msg_queues.read().iter() {
         let ds = queue.stat();
         let _ = writeln!(
             out,
@@ -738,7 +743,7 @@ mod msg_control_tests {
     }
 
     fn clear_queues() {
-        MSG_QUEUES.write().clear();
+        crate::ipc::ns::current().msg_queues.write().clear();
     }
 
     /// busybox `ipcs -q`: `maxid = msgctl(0, MSG_INFO, &info)`, then
@@ -1032,7 +1037,7 @@ mod msg_control_tests {
         let a = msg_get(0, CREAT, OWNER, OWNER, &[]).unwrap();
         let b = msg_get(0, CREAT, OWNER, OWNER, &[]).unwrap();
         assert_ne!(a, b);
-        assert_eq!(MSG_QUEUES.read().len(), 2);
+        assert_eq!(crate::ipc::ns::current().msg_queues.read().len(), 2);
     }
 
     // --------------------------------------------------------------- MSGMNI
@@ -1046,7 +1051,8 @@ mod msg_control_tests {
         let _guard = test_lock();
         clear_queues();
         {
-            let mut queues = MSG_QUEUES.write();
+            let ipc_ns = crate::ipc::ns::current();
+            let mut queues = ipc_ns.msg_queues.write();
             for i in 0..MSGMNI {
                 queues.insert(i, Arc::new(MsgQueue::new(0, 0o600, OWNER, OWNER)));
             }
@@ -1062,7 +1068,8 @@ mod msg_control_tests {
         let _guard = test_lock();
         clear_queues();
         let id = {
-            let mut queues = MSG_QUEUES.write();
+            let ipc_ns = crate::ipc::ns::current();
+            let mut queues = ipc_ns.msg_queues.write();
             for i in 1..MSGMNI {
                 queues.insert(i, Arc::new(MsgQueue::new(0, 0o600, OWNER, OWNER)));
             }

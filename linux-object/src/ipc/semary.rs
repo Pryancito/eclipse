@@ -4,7 +4,7 @@ use crate::error::LxError;
 use crate::sync::Semaphore;
 use crate::time::*;
 use alloc::{collections::BTreeMap, sync::Arc, sync::Weak, vec::Vec};
-use kernel_hal::sync::{Mutex, RwLock};
+use kernel_hal::sync::Mutex;
 use lazy_static::*;
 
 /// semid data structure
@@ -107,19 +107,6 @@ impl SemArray {
     }
 }
 
-lazy_static! {
-    static ref KEY2SEM: RwLock<BTreeMap<u32, Weak<SemArray>>> = RwLock::new(BTreeMap::new());
-    /// Every semaphore set in the system, under the id `semget(2)` handed
-    /// out for it. See [`sem_register`].
-    static ref SEMID2SEM: RwLock<BTreeMap<SemId, Arc<SemArray>>> =
-        RwLock::new(BTreeMap::new());
-    /// The next id to hand out. Ids are never reused, so a stale `semid` kept
-    /// by a program whose set was removed names nothing rather than somebody
-    /// else's set (Linux gets the same property from the sequence number it
-    /// packs into the id).
-    static ref NEXT_SEMID: Mutex<SemId> = Mutex::new(1);
-}
-
 /// `SEMMNI`: how many sets may exist at once, Linux's own default.
 pub const SEMMNI: usize = 32000;
 
@@ -141,7 +128,8 @@ pub const SEMMNI: usize = 32000;
 /// `msg_get` and `shm_register` already keep their objects this way; the
 /// semaphore sets were the last of the three left behind.
 pub fn sem_register(array: &Arc<SemArray>) -> Result<SemId, LxError> {
-    let mut table = SEMID2SEM.write();
+    let ipc_ns = crate::ipc::ns::current();
+    let mut table = ipc_ns.semid2sem.write();
     // `semget` on an existing key answers with the id that key already has,
     // as Linux does -- not a second id for the same set.
     if let Some((&id, _)) = table.iter().find(|(_, a)| Arc::ptr_eq(a, array)) {
@@ -154,7 +142,8 @@ pub fn sem_register(array: &Arc<SemArray>) -> Result<SemId, LxError> {
     if table.len() >= SEMMNI {
         return Err(LxError::ENOSPC);
     }
-    let mut next = NEXT_SEMID.lock();
+    let ipc_ns = crate::ipc::ns::current();
+    let mut next = ipc_ns.next_semid.lock();
     let id = *next;
     *next += 1;
     table.insert(id, array.clone());
@@ -170,7 +159,7 @@ pub fn sem_proc_table() -> alloc::string::String {
     let mut out = alloc::string::String::from(
         "       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n",
     );
-    for (id, array) in SEMID2SEM.read().iter() {
+    for (id, array) in crate::ipc::ns::current().semid2sem.read().iter() {
         let ds = *array.semid_ds.lock();
         let _ = writeln!(
             out,
@@ -192,7 +181,7 @@ pub fn sem_proc_table() -> alloc::string::String {
 
 /// The set an id names, from any process.
 pub fn sem_lookup(id: SemId) -> Option<Arc<SemArray>> {
-    SEMID2SEM.read().get(&id).cloned()
+    crate::ipc::ns::current().semid2sem.read().get(&id).cloned()
 }
 
 /// `ipc_get_maxidx` for the set table: the highest INDEX in use, `None`
@@ -200,7 +189,12 @@ pub fn sem_lookup(id: SemId) -> Option<Arc<SemArray>> {
 /// slot `i` is id `i + 1`; `SEM_INFO` and `IPC_INFO` return this and `ipcs
 /// -s` walks `SEM_STAT` up to it.
 pub fn sem_max_index() -> Option<usize> {
-    SEMID2SEM.read().keys().next_back().map(|&id| id - 1)
+    crate::ipc::ns::current()
+        .semid2sem
+        .read()
+        .keys()
+        .next_back()
+        .map(|&id| id - 1)
 }
 
 /// `semctl(idx, 0, SEM_STAT, ..)`: the set in slot `idx`, with the id the
@@ -213,7 +207,8 @@ pub fn sem_at_index(idx: usize) -> Option<(SemId, Arc<SemArray>)> {
 /// For `SEM_INFO`: how many sets exist (`semusz`) and how many semaphores
 /// they hold between them (`semaem`).
 pub fn sem_totals() -> (usize, usize) {
-    let table = SEMID2SEM.read();
+    let ipc_ns = crate::ipc::ns::current();
+    let table = ipc_ns.semid2sem.read();
     (table.len(), table.values().map(|a| a.len()).sum())
 }
 
@@ -221,7 +216,11 @@ pub fn sem_totals() -> (usize, usize) {
 /// holding it in its own table keeps the object (its waiters wake into
 /// `EIDRM` through [`SemArray::remove`]); nobody can find it again.
 pub fn sem_unregister(id: SemId) -> bool {
-    SEMID2SEM.write().remove(&id).is_some()
+    crate::ipc::ns::current()
+        .semid2sem
+        .write()
+        .remove(&id)
+        .is_some()
 }
 
 lazy_static! {}
@@ -237,7 +236,8 @@ impl SemArray {
     /// those the first line finds nothing and only the semaphores are woken
     /// into `EIDRM`.
     pub fn remove(&self) {
-        let mut key2sem = KEY2SEM.write();
+        let ipc_ns = crate::ipc::ns::current();
+        let mut key2sem = ipc_ns.key2sem.write();
         let key = self.semid_ds.lock().perm.key;
         key2sem.remove(&key);
         for sem in self.sems.iter() {
@@ -315,7 +315,8 @@ impl SemArray {
         gid: u32,
         groups: &[u32],
     ) -> Result<Arc<Self>, LxError> {
-        let mut key2sem = KEY2SEM.write();
+        let ipc_ns = crate::ipc::ns::current();
+        let mut key2sem = ipc_ns.key2sem.write();
         Self::purge_stale_keys(&mut key2sem);
         let flag = IpcGetFlag::from_bits_truncate(flags);
 
@@ -471,7 +472,7 @@ mod sem_tests {
         // over it: key 0 is never a row in the table, so no lookup can ever
         // come back with somebody's private set.
         let _private = get(0, 1, CREAT | 0o666).unwrap();
-        assert!(!KEY2SEM.read().contains_key(&0));
+        assert!(!crate::ipc::ns::current().key2sem.read().contains_key(&0));
     }
 
     #[test]
@@ -597,12 +598,12 @@ mod sem_tests {
         let _guard = test_lock();
         const GONE: u32 = 0x5e_000a;
         let a = get(GONE, 1, CREAT | 0o666).unwrap();
-        assert!(KEY2SEM.read().contains_key(&GONE));
+        assert!(crate::ipc::ns::current().key2sem.read().contains_key(&GONE));
         drop(a);
         // Any `semget` sweeps, whatever key it is asking about.
         let _other = get(0x5e_000b, 1, CREAT | 0o666).unwrap();
         assert!(
-            !KEY2SEM.read().contains_key(&GONE),
+            !crate::ipc::ns::current().key2sem.read().contains_key(&GONE),
             "una clave muerta por cada conjunto que se va, y sin tope"
         );
     }
@@ -828,7 +829,7 @@ mod sem_registry_tests {
     const CREAT: usize = 0o1000;
 
     fn clear_ids() {
-        SEMID2SEM.write().clear();
+        crate::ipc::ns::current().semid2sem.write().clear();
     }
 
     fn private_set() -> Arc<SemArray> {
@@ -995,7 +996,8 @@ mod sem_registry_tests {
         let _guard = test_lock();
         clear_ids();
         {
-            let mut table = SEMID2SEM.write();
+            let ipc_ns = crate::ipc::ns::current();
+            let mut table = ipc_ns.semid2sem.write();
             for i in 0..SEMMNI {
                 table.insert(i + 1_000_000, private_set());
             }

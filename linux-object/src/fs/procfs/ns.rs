@@ -54,6 +54,9 @@ fn inum_of(pid: u64, name: &str) -> Option<u64> {
         "mnt" => proc.try_linux().map(|lp| lp.mnt_ns().inum()),
         "user" => proc.try_linux().map(|lp| lp.user_ns().inum()),
         "pid" => proc.try_linux().map(|lp| lp.pid_ns().inum()),
+        "uts" => proc.try_linux().map(|lp| lp.nsproxy().uts.inum()),
+        "ipc" => proc.try_linux().map(|lp| lp.nsproxy().ipc.inum()),
+        "cgroup" => proc.try_linux().map(|lp| lp.nsproxy().cgroup),
         _ => Some(*fixed),
     }
 }

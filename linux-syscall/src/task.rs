@@ -564,6 +564,8 @@ struct ParentWords {
     user_ns: Option<Arc<linux_object::process::UserNamespace>>,
     /// The PID namespace a `CLONE_NEWPID` child is the init of.
     pid_ns: Option<Arc<linux_object::process::PidNamespace>>,
+    /// The UTS and IPC namespaces of a `CLONE_NEWUTS`/`CLONE_NEWIPC` child.
+    nsproxy: Option<linux_object::process::NsProxy>,
 }
 
 impl ParentWords {
@@ -794,6 +796,9 @@ impl Syscall<'_> {
         if let Some(copy) = words.mnt_ns.take() {
             new_proc.linux().enter_mnt_ns(copy);
         }
+        if let Some(ns) = words.nsproxy.take() {
+            new_proc.linux().set_nsproxy(ns);
+        }
         let path = new_proc.linux().execute_path();
         if !path.is_empty() {
             new_proc.set_name(comm_from_path(&path));
@@ -831,6 +836,9 @@ impl Syscall<'_> {
         }
         if let Some(copy) = words.mnt_ns.take() {
             new_proc.linux().enter_mnt_ns(copy);
+        }
+        if let Some(ns) = words.nsproxy.take() {
+            new_proc.linux().set_nsproxy(ns);
         }
         let tid = self.start_forked_thread(&new_proc, newsp, newtls, ctid, child_of, words)?;
 
@@ -962,6 +970,14 @@ impl Syscall<'_> {
         // `copy_process`: a thread is in its process's PID namespace, so it
         // can neither ask for another nor be made once `unshare` sent the
         // children elsewhere.
+        // The UTS and IPC namespaces are the process's here, not a thread's;
+        // and `copy_process` will not share an undo list across two IPC
+        // namespaces.
+        if (clone_flags.contains(CloneFlags::THREAD) && clone_flags.intersects(NSPROXY_FLAGS))
+            || clone_flags.contains(CloneFlags::NEWIPC | CloneFlags::SYSVSEM)
+        {
+            return Err(LxError::EINVAL);
+        }
         if clone_flags.contains(CloneFlags::THREAD)
             && (clone_flags.contains(CloneFlags::NEWPID)
                 || !Arc::ptr_eq(
@@ -1098,6 +1114,27 @@ impl Syscall<'_> {
             } else {
                 None
             };
+            // `copy_utsname` and `copy_ipcs`, with the same right.
+            let nsproxy = if clone_flags.intersects(NSPROXY_FLAGS) {
+                let in_ns = user_ns.clone().unwrap_or_else(|| proc.user_ns());
+                if user_ns.is_none()
+                    && !proc
+                        .credentials()
+                        .ns_capable(&in_ns, linux_object::process::CAP_SYS_ADMIN)
+                {
+                    return Err(LxError::EPERM);
+                }
+                Some(proc.nsproxy().copied(
+                    (
+                        clone_flags.contains(CloneFlags::NEWUTS),
+                        clone_flags.contains(CloneFlags::NEWIPC),
+                        clone_flags.contains(CloneFlags::NEWCGROUP),
+                    ),
+                    &in_ns,
+                ))
+            } else {
+                None
+            };
             let words = ParentWords {
                 pidfd: clone_flags
                     .contains(CloneFlags::PIDFD)
@@ -1108,6 +1145,7 @@ impl Syscall<'_> {
                 mnt_ns,
                 user_ns,
                 pid_ns,
+                nsproxy,
             };
             let (process, _) = if clone_flags.contains(CloneFlags::VFORK) {
                 info!("sys_clone: dispatching to sys_vfork for flags {:#x}", flags);
@@ -3829,11 +3867,11 @@ mod sched_attr_layout_tests;
 /// and run its image loaders directly. It also matches the `ENOSYS` this
 /// kernel answers from `unshare` -- the two entry points to the same feature
 /// must not disagree.
-const UNSUPPORTED_CLONE_NS: CloneFlags = CloneFlags::from_bits_truncate(
-    CloneFlags::NEWCGROUP.bits()
-        | CloneFlags::NEWUTS.bits()
-        | CloneFlags::NEWIPC.bits()
-        | CloneFlags::NEWNET.bits(),
+const UNSUPPORTED_CLONE_NS: CloneFlags = CloneFlags::NEWNET;
+
+/// The namespaces kept in a process's [`linux_object::process::NsProxy`].
+pub(super) const NSPROXY_FLAGS: CloneFlags = CloneFlags::from_bits_truncate(
+    CloneFlags::NEWUTS.bits() | CloneFlags::NEWIPC.bits() | CloneFlags::NEWCGROUP.bits(),
 );
 
 /// The sharing flags that are only implemented together with `CLONE_THREAD`.
