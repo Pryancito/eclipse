@@ -101,11 +101,7 @@ pub(crate) fn profile_line() -> alloc::string::String {
 /// buffer anyone allocates. Now `me`'s handles are sorted once and every
 /// lookup is a binary search: `(M + G) log M`.
 pub(super) fn foreign_owners(maps: &[(u32, u64)], gems: &[(u32, u64)], me: u64) -> Vec<u64> {
-    let mut mine: Vec<u32> = maps
-        .iter()
-        .filter(|m| m.1 == me)
-        .map(|m| m.0)
-        .collect();
+    let mut mine: Vec<u32> = maps.iter().filter(|m| m.1 == me).map(|m| m.0).collect();
     if mine.is_empty() {
         return Vec::new();
     }
