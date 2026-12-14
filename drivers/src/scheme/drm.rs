@@ -630,6 +630,14 @@ pub trait DrmScheme: Scheme {
         None
     }
 
+    /// Free the closed buffers and dead contexts whose rings have passed
+    /// them: Linux's TTM delayed-destroy work, run from a thread of its own
+    /// instead of inside some process's `EXEC` or close. Whether anything is
+    /// still waiting. A card with nothing of the kind says `false`.
+    fn reap_service(&self) -> bool {
+        false
+    }
+
     /// Read-only dump of this card's display heads at a named point, for the
     /// one stretch of the deferred bring-up that has no narration at all.
     ///

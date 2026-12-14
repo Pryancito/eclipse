@@ -83,6 +83,10 @@ pub use nvidia::file_ctx::set_enabled as set_ctx_per_file_enabled;
 /// (`nvidia.nvidiactl`), for the device nodes in `linux-object`.
 #[cfg(target_arch = "x86_64")]
 pub use nvidia::frontend as nvctl;
+/// `udrv-nvidia` frees closed buffers from a thread of its own
+/// (`DrmScheme::reap_service`), not inside submits and closes.
+#[cfg(target_arch = "x86_64")]
+pub use nvidia::gem_free_queue::set_background as set_reaper_thread;
 /// The 256 MiB single-object cap only where the memory must be one block
 /// (`nvidia.gem_vram_cap`, ON by default), reached from `zCore`'s cmdline
 /// parsing by way of `kernel_hal::drivers`.

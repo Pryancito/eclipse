@@ -11,6 +11,7 @@ use zcore_drivers::scheme::{times, DrmScheme};
 /// Serve `card` until the kernel lets go of it. Only returns then, with
 /// why; `Err` when it could not be served at all.
 pub fn serve(card: Arc<dyn DrmScheme>) -> Result<String, String> {
+    reaper(&card);
     let node = Node::serve_drm(&drm_remote::hello(&*card))?;
     let why = node.run_pool(WORKERS, waits, |node, req| {
         let answer = if matches!(
@@ -103,6 +104,41 @@ fn nvkms_timers(card: &Arc<dyn DrmScheme>) {
         let wait = next
             .unwrap_or(*TIMERS_EVERY.end())
             .clamp(*TIMERS_EVERY.start(), *TIMERS_EVERY.end());
+        std::thread::sleep(std::time::Duration::from_micros(wait));
+    });
+}
+
+/// The cards whose closed buffers the reaper thread frees.
+static REAP_CARDS: Mutex<Vec<Arc<dyn DrmScheme>>> = Mutex::new(Vec::new());
+
+/// Between two looks while something is waiting on a ring: soon, so the
+/// memory goes back about when it would have inline; and while nothing is.
+const REAP_BUSY_US: u64 = 1_000;
+const REAP_IDLE_US: u64 = 5_000;
+
+/// Free the closed buffers and dead contexts whose rings have passed them
+/// from a thread of this process (`DrmScheme::reap_service`), as Linux runs
+/// TTM's delayed destroy from a work queue: then no submit or close of any
+/// program pays for another buffer's unmap and free in the RM. One thread
+/// for every card, started with the first.
+fn reaper(card: &Arc<dyn DrmScheme>) {
+    let mut cards = REAP_CARDS.lock().unwrap();
+    let first = cards.is_empty();
+    if !cards.iter().any(|c| Arc::ptr_eq(c, card)) {
+        cards.push(card.clone());
+    }
+    drop(cards);
+    if !first {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    zcore_drivers::display::set_reaper_thread(true);
+    crate::spawn_named("nv-reap", || loop {
+        let cards = REAP_CARDS.lock().unwrap().clone();
+        let busy = cards
+            .iter()
+            .fold(false, |busy, card| card.reap_service() | busy);
+        let wait = if busy { REAP_BUSY_US } else { REAP_IDLE_US };
         std::thread::sleep(std::time::Duration::from_micros(wait));
     });
 }

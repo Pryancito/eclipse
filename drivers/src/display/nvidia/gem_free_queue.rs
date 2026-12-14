@@ -11,7 +11,24 @@
 use super::super::nouveau_uapi::NouveauVmMapping;
 use super::{NvidiaGpu, RingProbe, NOUVEAU_GEM_BYTES};
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+/// A thread of the driver's own runs [`reap_deferred_frees`] (and the
+/// zombie contexts' teardown) through `DrmScheme::reap_service`, as Linux
+/// runs TTM's delayed destroy from a work queue: then a submit or a close
+/// does not free other buffers inline. Set by `udrv-nvidia` once its reaper
+/// runs; the kernel's own driver has no such thread and keeps reaping
+/// inline. A `GEM_NEW` short of quota still reaps inline either way
+/// (`gem_quota::check`), as TTM waits on idle buffers before it fails.
+static BACKGROUND: AtomicBool = AtomicBool::new(false);
+
+pub fn set_background(on: bool) {
+    BACKGROUND.store(on, Ordering::Relaxed);
+}
+
+pub fn background() -> bool {
+    BACKGROUND.load(Ordering::Relaxed)
+}
 
 pub(super) struct DeferredGemFree {
     pub(super) handle: u32,
@@ -94,4 +111,17 @@ pub(super) fn forget_deferred_mappings_of(gpu: &NvidiaGpu, pid: u64) -> usize {
         n += before - d.mappings.len();
     }
     n
+}
+
+#[cfg(test)]
+mod background_tests {
+    #[test]
+    fn the_kernel_driver_reaps_inline_unless_a_reaper_thread_says_otherwise() {
+        // Only udrv-nvidia, which runs the reaper, turns it on.
+        let _g = crate::test_globals::LOCK.lock();
+        assert!(!super::background());
+        super::set_background(true);
+        assert!(super::background());
+        super::set_background(false);
+    }
 }
