@@ -25,6 +25,10 @@ pub(crate) use fd::ITimerSpec;
 pub(crate) use fd::{anon_fd_flags, open_flags, ANON_CLOEXEC, ANON_NONBLOCK};
 #[allow(clippy::module_inception)]
 mod file;
+/// The answer of `statfs`, which the i386 layer lays out in its own two
+/// structures (see `compat32::statfs`).
+#[cfg(target_arch = "x86_64")]
+pub(crate) use file::StatFs;
 pub(crate) use file::{after_write_error, sigpipe_due, writes_a_file, AfterWriteError};
 /// The other four lock commands and the structure they all point at, shared
 /// with the i386 compat layer, which answers the six from a `struct flock` of

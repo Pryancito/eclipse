@@ -3172,11 +3172,17 @@ impl Syscall<'_> {
 
         // `user_path_at(AT_FDCWD, pathname, LOOKUP_FOLLOW)`, and where the walk
         // ended, which is what decides the mount.
+        buf.write(self.statfs_of_path(path)?)?;
+        Ok(0)
+    }
+
+    /// What `statfs(path)` answers, for the native call and the i386 ones
+    /// (`compat32::statfs`) to lay out each in its own structure.
+    pub(crate) fn statfs_of_path(&self, path: &str) -> LxResult<StatFs> {
         let (inode, walked) =
             self.linux_process()
                 .lookup_inode_walked(FileDesc::CWD, path, true)?;
-        buf.write(statfs_at(&inode, &walked.path()))?;
-        Ok(0)
+        Ok(statfs_at(&inode, &walked.path()))
     }
 
     /// Get filesystem statistics
@@ -3187,7 +3193,12 @@ impl Syscall<'_> {
     /// `buf` is a pointer to a `StatFs` structure.
     pub fn sys_fstatfs(&self, fd: FileDesc, mut buf: UserOutPtr<StatFs>) -> SysResult {
         info!("statfs: fd={:?}, buf={:?}", fd, buf);
+        buf.write(self.statfs_of_fd(fd)?)?;
+        Ok(0)
+    }
 
+    /// What `fstatfs(fd)` answers. See [`Self::statfs_of_path`].
+    pub(crate) fn statfs_of_fd(&self, fd: FileDesc) -> LxResult<StatFs> {
         // Every descriptor is on a filesystem: one with no path, a pipe, a
         // socket or an anonymous object, is on the pseudo filesystem its
         // name says. Only a `File` used to answer, so a socket or an eventfd
@@ -3206,8 +3217,7 @@ impl Syscall<'_> {
                 Err(_) => pseudo_statfs(ANON_INODE_FS_MAGIC),
             },
         };
-        buf.write(statfs)?;
-        Ok(0)
+        Ok(statfs)
     }
 }
 
@@ -3337,66 +3347,8 @@ async fn pcm_sleeping_ioctl(
     Some(res.map(|()| 0))
 }
 
-/// `include/uapi/linux/magic.h`: the pseudo filesystems a descriptor with no
-/// path is kept on.
-const PIPEFS_MAGIC: u64 = 0x5049_5045;
-const SOCKFS_MAGIC: u64 = 0x534F_434B;
-const ANON_INODE_FS_MAGIC: u64 = 0x0904_1934;
-const DMA_BUF_MAGIC: u64 = 0x444D_4142;
-const PID_FS_MAGIC: u64 = 0x5049_4446;
-
-/// The pseudo filesystem a descriptor is on, read from the name Linux gives
-/// it (`d_dname`), which each of them makes up: `pipe:[N]` on pipefs,
-/// `socket:[N]` on sockfs, `anon_inode:...` on anon_inodefs and `/dmabuf:`
-/// on dma-buf's. Anything else has a path, and is on what the path is on.
-///
-/// The one name that lies is a pidfd's: since 6.9 it is a pidfs file
-/// (`fs/pidfs.c`, `init_pseudo(fc, PID_FS_MAGIC)`) that kept
-/// `anon_inode:[pidfd]` as its name for compatibility, so it is matched
-/// before the anon_inodefs prefix.
-fn pseudo_fs_of(link_name: &str) -> Option<u64> {
-    [
-        ("pipe:[", PIPEFS_MAGIC),
-        ("socket:[", SOCKFS_MAGIC),
-        ("anon_inode:[pidfd]", PID_FS_MAGIC),
-        ("anon_inode:", ANON_INODE_FS_MAGIC),
-        ("/dmabuf:", DMA_BUF_MAGIC),
-    ]
-    .iter()
-    .find(|(prefix, _)| link_name.starts_with(prefix))
-    .map(|&(_, magic)| magic)
-}
-
-/// `simple_statfs()`, which is all a pseudo filesystem answers: its magic, a
-/// page for the block and fragment sizes, `NAME_MAX`, and nothing counted.
-/// Mounted by the kernel with no flags, so `f_flags` is `ST_VALID` alone.
-fn pseudo_statfs(magic: u64) -> StatFs {
-    let info = FsInfo {
-        bsize: kernel_hal::PAGE_SIZE,
-        frsize: kernel_hal::PAGE_SIZE,
-        blocks: 0,
-        bfree: 0,
-        bavail: 0,
-        files: 0,
-        ffree: 0,
-        namemax: 255,
-        ftype: magic,
-    };
-    StatFs {
-        f_flags: linux_object::fs::ST_VALID as isize,
-        ..info.into()
-    }
-}
-
-/// What `statfs(2)` and `fstatfs(2)` say of `inode`, a file at `path`: its
-/// filesystem's numbers, and the flags of the mount `path` is on, which the
-/// filesystem cannot know (`calculate_f_flags()`).
-fn statfs_at(inode: &Arc<dyn INode>, path: &str) -> StatFs {
-    StatFs {
-        f_flags: linux_object::fs::statfs_flags_at(path) as isize,
-        ..inode.fs().info().into()
-    }
-}
+mod statfs_of;
+use statfs_of::{pseudo_fs_of, pseudo_statfs, statfs_at, ANON_INODE_FS_MAGIC};
 
 const F_LINUX_SPECIFIC_BASE: usize = 1024;
 
@@ -3404,18 +3356,18 @@ const F_LINUX_SPECIFIC_BASE: usize = 1024;
 /// (see [linux man statfs(2)](https://man7.org/linux/man-pages/man2/statfs.2.html)).
 #[repr(C)]
 pub struct StatFs {
-    f_type: i64,
-    f_bsize: i64,
-    f_blocks: u64,
-    f_bfree: u64,
-    f_bavail: u64,
-    f_files: u64,
-    f_ffree: u64,
-    f_fsid: (i32, i32),
-    f_namelen: isize,
-    f_frsize: isize,
-    f_flags: isize,
-    f_spare: [isize; 4],
+    pub(crate) f_type: i64,
+    pub(crate) f_bsize: i64,
+    pub(crate) f_blocks: u64,
+    pub(crate) f_bfree: u64,
+    pub(crate) f_bavail: u64,
+    pub(crate) f_files: u64,
+    pub(crate) f_ffree: u64,
+    pub(crate) f_fsid: (i32, i32),
+    pub(crate) f_namelen: isize,
+    pub(crate) f_frsize: isize,
+    pub(crate) f_flags: isize,
+    pub(crate) f_spare: [isize; 4],
 }
 
 // 保证 `StatFs` 的定义和常见的 linux 一致

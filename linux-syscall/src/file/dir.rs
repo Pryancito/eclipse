@@ -499,6 +499,22 @@ impl Syscall<'_> {
         );
 
         let proc = self.linux_process();
+        // `do_readlinkat` always looks up with `LOOKUP_EMPTY`: an empty path
+        // is the file `dirfd` is open on, which is how a link opened with
+        // `O_PATH | O_NOFOLLOW` is read (2.6.39+). Anything but a link there
+        // is `ENOENT` (`empty ? -ENOENT : -EINVAL`). Steam's pressure-vessel
+        // resolves every path in its container this way, and took
+        // `/lib64 -> usr/lib64` for a file that was not a directory.
+        if path.is_empty() {
+            let inode = inode_of_dirfd(proc, dirfd)?;
+            if inode.metadata()?.type_ != FileType::SymLink {
+                return Err(LxError::ENOENT);
+            }
+            let mut buf = crate::try_zeroed_buf(len.min(4096))?;
+            let n = inode.read_at(0, &mut buf)?;
+            base.write_array(&buf[..n])?;
+            return Ok(n);
+        }
         // A trailing slash resolves the link (`LOOKUP_FOLLOW`) to what must
         // be a directory: `ENOTDIR` or `ENOENT` from the lookup, else
         // `EINVAL`, a directory not being a symlink. Splitting the name off

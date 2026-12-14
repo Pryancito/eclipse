@@ -132,6 +132,7 @@ mod robust;
 mod signal;
 mod socketcall;
 mod stat;
+mod statfs;
 mod time64;
 /// `pub(crate)`, unlike its neighbours: the `clone` of a 32-bit process
 /// installs its child's thread pointer from here, and that lives in
@@ -203,6 +204,9 @@ use time64::{
 /// See [`ipc`].
 use ipc::I386_IPC;
 use robust::{I386_GET_ROBUST_LIST, I386_SET_ROBUST_LIST};
+/// And the `statfs` family, whose two structures are i386's own. See
+/// [`statfs`].
+use statfs::{I386_FSTATFS, I386_FSTATFS64, I386_STATFS, I386_STATFS64};
 
 /// `waitpid`, which x86_64 does not have AT ALL --- it kept only `wait4`
 /// (61) and `waitid` (247), so there is no native number for this one to be
@@ -305,6 +309,10 @@ impl Syscall<'_> {
             I386_LSTAT64 => return syscall_ret(self.sys_lstat64(a0, a1)),
             I386_FSTAT64 => return syscall_ret(self.sys_fstat64(a0, a1)),
             I386_FSTATAT64 => return syscall_ret(self.sys_fstatat64(a0, a1, a2, a3)),
+            I386_STATFS => return syscall_ret(self.sys_statfs32(a0, a1)),
+            I386_FSTATFS => return syscall_ret(self.sys_fstatfs32(a0, a1)),
+            I386_STATFS64 => return syscall_ret(self.sys_statfs64_32(a0, a1, a2)),
+            I386_FSTATFS64 => return syscall_ret(self.sys_fstatfs64_32(a0, a1, a2)),
             // The same handler for both numbers, because measuring Linux
             // says they are the same call: see [`fcntl`].
             I386_FCNTL64 | I386_FCNTL => return syscall_ret(self.sys_fcntl64(a0, a1, a2).await),
