@@ -22,11 +22,12 @@ use super::flagged_fs::{wrap_fs, wrap_fs_at};
 use super::nfs::source::{NfsOptions, NfsSource};
 use crate::net::dns::{self, DnsFamily};
 
+use super::mnt_ns::{self, MountNamespace};
 use super::mount_state::{
     self, build_options_string, flags_read_only, MNT_DETACH, MNT_FORCE, MS_BIND, MS_MOVE,
-    MS_REMOUNT,
+    MS_PROPAGATION, MS_REC, MS_REMOUNT,
 };
-use super::{MountEntry, MOUNT_TABLE};
+use super::MountEntry;
 
 /// The mount table, the kernel's or one a test built.
 type Table = Mutex<Vec<MountEntry>>;
@@ -79,6 +80,11 @@ pub(crate) fn normalize_target(path: &str) -> String {
 /// the top filesystem mounted there.
 fn resolve_mnode(target: &str) -> LxResult<Arc<MNode>> {
     resolve_from(&vfs_root().ok_or(LxError::EINVAL)?, target)
+}
+
+/// [`resolve_mnode`] in the tree of the namespace `ns`.
+fn resolve_in(ns: &MountNamespace, target: &str) -> LxResult<Arc<MNode>> {
+    resolve_from(&ns.root().ok_or(LxError::EINVAL)?, target)
 }
 
 /// [`resolve_mnode`] from the root it is given.
@@ -229,26 +235,57 @@ pub fn mount_fs(
     data: &str,
 ) -> LxResult<()> {
     let target_norm = normalize_target(target);
+    let ns = mnt_ns::current();
 
     if flags & MS_REMOUNT != 0 {
         return super::remount_flags(&target_norm, flags, data);
     }
 
-    // `do_move_mount_old` and `do_loopback`: what is moved or bound has to
-    // be named. An empty name is refused further in, as the root, which is
-    // neither movable nor a mount to bind.
-    if flags & MS_MOVE != 0 {
+    // `do_loopback`: what is bound has to be named. An empty name is refused
+    // further in, as the root, which is not a mount to bind.
+    if flags & MS_BIND != 0 {
         let source = source.ok_or(LxError::EINVAL)?;
-        let root = vfs_root().ok_or(LxError::EINVAL)?;
-        move_from(&root, &MOUNT_TABLE, source, &target_norm)?;
-        hunter::media::note_move(&normalize_target(source), &target_norm);
+        let root = ns.root().ok_or(LxError::EINVAL)?;
+        let source = normalize_target(source);
+        bind_from(&root, ns.table(), &source, &target_norm)?;
+        if flags & MS_REC != 0 {
+            bind_submounts(&root, ns.table(), &source, &target_norm)?;
+        }
+        super::dcache::invalidate();
         return Ok(());
     }
 
-    if flags & MS_BIND != 0 {
+    // `do_change_type`: a propagation type, which every mount here already
+    // has the only one of (see `mnt_ns`). The target has been looked up.
+    if flags & MS_PROPAGATION != 0 {
+        return Ok(());
+    }
+
+    // `do_move_mount_old`.
+    if flags & MS_MOVE != 0 {
         let source = source.ok_or(LxError::EINVAL)?;
-        let root = vfs_root().ok_or(LxError::EINVAL)?;
-        return bind_from(&root, &MOUNT_TABLE, source, &target_norm);
+        let root = ns.root().ok_or(LxError::EINVAL)?;
+        move_from(&root, ns.table(), source, &target_norm)?;
+        if ns.is_initial() {
+            hunter::media::note_move(&normalize_target(source), &target_norm);
+        }
+        super::dcache::invalidate();
+        return Ok(());
+    }
+
+    // A namespace of its own makes the pseudo-filesystems it is asked for:
+    // there is no kernel tree under its paths to stand in for them.
+    if !ns.is_initial() && is_virtual_fstype(fstype) {
+        mount_pseudo_in(
+            &ns,
+            source.unwrap_or("none"),
+            &target_norm,
+            fstype,
+            flags,
+            data,
+        )?;
+        super::dcache::invalidate();
+        return Ok(());
     }
 
     // Pseudo-filesystems the kernel already provides (procfs at /proc, sysfs at
@@ -269,8 +306,15 @@ pub fn mount_fs(
     }
 
     let fstype = parse_fstype(fstype)?;
-    let mount_node = resolve_mnode(&target_norm)?;
+    let mount_node = resolve_in(&ns, &target_norm)?;
     let source = source.ok_or(LxError::EINVAL)?;
+    // A filesystem served by a process is mounted by its helper, in the
+    // initial namespace: see `mnt_ns`.
+    if !ns.is_initial()
+        && (is_network_fstype(fstype) || fstype == "vfat" || ask_helper(fstype, flags, data))
+    {
+        return Err(LxError::EPERM);
+    }
 
     // A network filesystem leaves the block path here, before the source is
     // looked up as a file. This is Linux's `FS_REQUIRES_DEV`: a type that
@@ -333,7 +377,11 @@ pub fn mount_fs(
     let (fs, state) = prepare_fs(fs, flags, data);
     mount_node.mount(fs).map_err(LxError::from)?;
     let opts = build_options_string(flags, data);
-    super::register_mount(source, &target_norm, fstype, &opts, Some(state));
+    super::record_mount(
+        &mut ns.table().lock(),
+        super::new_mount_entry(source, &target_norm, fstype, &opts, Some(state)),
+    );
+    super::dcache::invalidate();
     // A filesystem on a device, mounted after boot: a USB stick, a card, an
     // external disk, a loop image. hunter queues it for an antivirus scan
     // (and, under `media-lock on`, keeps its programs from running until the
@@ -647,7 +695,12 @@ pub fn with_addr_option(data: &str, addr: IpAddress) -> String {
 fn bind_from(root: &Arc<MNode>, table: &Table, source: &str, target: &str) -> LxResult<()> {
     let mount_node = resolve_from(root, target)?;
     let source_node = resolve_from(root, source)?;
-    if source_node.metadata()?.type_ != FileType::Dir {
+    // A directory on a directory, or a file that is not one on another
+    // (`/dev/null` bound on a file of a sandbox's `/dev`): `mount` refuses a
+    // mix with ENOTDIR, as `graft_tree` does.
+    if (source_node.metadata()?.type_ == FileType::Dir)
+        != (mount_node.metadata()?.type_ == FileType::Dir)
+    {
         return Err(LxError::ENOTDIR);
     }
     // The filesystem under it is the source's, so the line names the device
@@ -740,10 +793,235 @@ pub fn umount_fs(target: &str, flags: usize) -> LxResult<()> {
     // `umount -l` succeeding while unmounting eagerly is worse than a refusal,
     // because the caller believes the mount was detached and it was not.
     mount_state::check_umount_flags(flags)?;
-    let root = vfs_root().ok_or(LxError::EINVAL)?;
-    umount_from(&root, &MOUNT_TABLE, target, flags)?;
+    let ns = mnt_ns::current();
+    let root = ns.root().ok_or(LxError::EINVAL)?;
+    if !ns.is_initial() {
+        // The filesystems of a namespace's copies are still mounted where
+        // they were copied from, and are synced there: a copy is taken off
+        // its tree and nothing else (`umount_tree` drops a reference).
+        detach_from(&root, ns.table(), target, flags)?;
+        super::dcache::invalidate();
+        return Ok(());
+    }
+    umount_from(&root, ns.table(), target, flags)?;
     super::served::unmounted(&normalize_target(target));
     hunter::media::note_umount(&normalize_target(target));
+    Ok(())
+}
+
+/// `pivot_root(new_root, put_old)` for `proc`, both paths already looked
+/// up and spelled from its root.
+///
+/// The mount at `new_root` becomes the root mount of the caller's namespace,
+/// and the root mount it had is mounted at `put_old`, which is `new_root` or
+/// under it: bubblewrap pivots twice, once into a tmpfs with the old root at
+/// `oldroot`, and once with `pivot_root(".", ".")`, which stacks the old root
+/// on the new one for an `umount2(".", MNT_DETACH)` to take off. The
+/// caller's root, and its working directory where that was the old root,
+/// become the new root (`chroot_fs_refs`, for the caller only: other
+/// processes of the namespace keep theirs).
+///
+/// The initial namespace's root is the kernel's and is not pivoted: EINVAL,
+/// as Linux answers on its initramfs `rootfs`. `unshare -m` first.
+pub fn pivot_root(proc: &LinuxProcess, new_root: &str, put_old: &str) -> LxResult<()> {
+    let ns = proc.mnt_ns();
+    if ns.is_initial() {
+        return Err(LxError::EINVAL);
+    }
+    let new_root = normalize_target(new_root);
+    let put_old = normalize_target(put_old);
+    // `new_mnt == root_mnt`: the new root is already the root.
+    if new_root == "/" {
+        return Err(LxError::EBUSY);
+    }
+    let rel = if put_old == new_root {
+        String::new()
+    } else {
+        let rest = put_old
+            .strip_prefix(new_root.as_str())
+            .filter(|r| r.starts_with('/'))
+            .ok_or(LxError::EINVAL)?;
+        String::from(rest)
+    };
+    let root = ns.root().ok_or(LxError::EINVAL)?;
+    // `new_root` has to be a mount point (`!path_mounted(new)`: EINVAL).
+    let holder = mount_holder_from(&root, &new_root)?.ok_or(LxError::EINVAL)?;
+    let put_node = resolve_from(&root, &put_old)?;
+    if put_node.metadata()?.type_ != FileType::Dir {
+        return Err(LxError::ENOTDIR);
+    }
+    let old_top = root.vfs();
+    let new_top = holder.detach_mounted().map_err(LxError::from)?;
+    let new_root_node = new_top.mountpoint_root_inode();
+    // Found again under the new root, which is where it is now.
+    let put_node = match resolve_from(&new_root_node, &rel) {
+        Ok(node) => node,
+        Err(e) => {
+            let _ = holder.attach(new_top);
+            return Err(e);
+        }
+    };
+    if let Err(e) = put_node.attach(old_top) {
+        let _ = holder.attach(new_top);
+        return Err(LxError::from(e));
+    }
+    ns.set_root(new_root_node.clone())?;
+    super::pivot_table(&mut ns.table().lock(), &new_root, &rel);
+    // The caller: its root, and its working directory if that was the old
+    // root, are the new root; any other working directory keeps its
+    // directory and is named from the new root.
+    let new_root_inode = new_root_node.clone() as Arc<dyn INode>;
+    let was_root = |inode: &Arc<dyn INode>| {
+        (&**inode as &dyn core::any::Any)
+            .downcast_ref::<MNode>()
+            .is_some_and(|n| n.is_same_node(&root))
+    };
+    if was_root(&proc.root_inode()) {
+        proc.set_root_inode(new_root_inode.clone());
+    }
+    if let Ok((dir, path)) = proc.working_directory() {
+        if was_root(&dir) {
+            proc.enter_directory(new_root_inode, "/");
+        } else {
+            proc.enter_directory(dir, &super::pivoted_path(&path, &new_root, &rel));
+        }
+    }
+    super::dcache::invalidate();
+    Ok(())
+}
+
+/// `umount2` of `target` in a namespace that is not the initial one: the
+/// mount is taken off the tree, with what is mounted inside it, and nothing
+/// is synced (see [`umount_fs`]).
+///
+/// The one place `/` can be unmounted from: where another mount is stacked
+/// on the namespace's root, which is what `pivot_root(".", ".")` leaves, and
+/// what bubblewrap takes off with `umount2(".", MNT_DETACH)`.
+fn detach_from(root: &Arc<MNode>, table: &Table, target: &str, flags: usize) -> LxResult<()> {
+    let target = normalize_target(target);
+    let plan = super::unmount_in_stacked(&table.lock(), &target, flags & MNT_DETACH != 0)?;
+    if plan.backed {
+        let holder = if target == "/" {
+            stack_top_holder(root)
+        } else {
+            mount_holder_from(root, &target)?
+        };
+        if let Some(holder) = holder {
+            holder.detach_mounted().map_err(LxError::from)?;
+        }
+    }
+    table.lock().retain(|m| !plan.ids.contains(&m.id));
+    Ok(())
+}
+
+/// The node the top mount of the stack on `root` is mounted on, or `None`
+/// when nothing is stacked there.
+fn stack_top_holder(root: &Arc<MNode>) -> Option<Arc<MNode>> {
+    if !root.is_mountpoint() {
+        return None;
+    }
+    let mut holder = root.clone();
+    while let Some(above) = holder.mounted_root().filter(|r| r.is_mountpoint()) {
+        holder = above;
+    }
+    Some(holder)
+}
+
+/// A pseudo-filesystem mounted at `target` in the namespace `ns`, for real:
+/// a fresh tmpfs, a procfs, a sysfs, the machine's `/dev/pts`. Those this
+/// kernel has nothing to mount for (`mqueue`, `cgroup2`, ...) are a line, as
+/// in the initial namespace.
+fn mount_pseudo_in(
+    ns: &MountNamespace,
+    source: &str,
+    target: &str,
+    fstype: &str,
+    flags: usize,
+    data: &str,
+) -> LxResult<()> {
+    use rcore_fs_ramfs::RamFS;
+    let fstype = fstype.to_ascii_lowercase();
+    let node = resolve_in(ns, target)?;
+    let fs: Option<Arc<dyn FileSystem>> = match fstype.as_str() {
+        "tmpfs" | "ramfs" => Some(RamFS::new()),
+        "proc" => Some(Arc::new(super::procfs::ProcFS::new())),
+        "sysfs" => Some(Arc::new(super::sysfs::SysFS::new())),
+        "devpts" => super::dev_pts_fs(),
+        _ => None,
+    };
+    let opts = build_options_string(flags, data);
+    let Some(fs) = fs else {
+        let state = Arc::new(mount_state::MountState::from_options(flags, data));
+        super::record_mount(
+            &mut ns.table().lock(),
+            MountEntry {
+                backed: false,
+                ..super::new_mount_entry(source, target, &fstype, &opts, Some(state))
+            },
+        );
+        return Ok(());
+    };
+    let (fs, state) = prepare_fs(fs, flags, data);
+    node.mount(fs).map_err(LxError::from)?;
+    super::record_mount(
+        &mut ns.table().lock(),
+        super::new_mount_entry(source, target, &fstype, &opts, Some(state)),
+    );
+    Ok(())
+}
+
+/// What `MS_REC` adds to a bind of `source` at `target`: every mount under
+/// `source` again, at the same place under `target`, shallowest first so
+/// each goes on the copy of the one it was on (`copy_tree`). A mount the
+/// kernel only records (a line) is copied as a line.
+fn bind_submounts(root: &Arc<MNode>, table: &Table, source: &str, target: &str) -> LxResult<()> {
+    let mut below: Vec<String> = table
+        .lock()
+        .iter()
+        .filter(|m| m.target != source && super::path_is_under(&m.target, source))
+        .map(|m| m.target.clone())
+        .collect();
+    below.sort_by(|a, b| (a.matches('/').count(), a).cmp(&(b.matches('/').count(), b)));
+    below.dedup();
+    for at in below {
+        let rest = match source {
+            "/" => at.as_str(),
+            _ => &at[source.len()..],
+        };
+        let to = normalize_target(&alloc::format!("{}{}", target.trim_end_matches('/'), rest));
+        // A bind of `/` at `/newroot` has `/newroot` itself below `/`: what
+        // is being made is not copied into itself.
+        if super::path_is_under(&at, target) {
+            continue;
+        }
+        // Every line at the place: the tree has a mount there if any of them
+        // is one (init's `mount -t devtmpfs dev /dev` is a line over the
+        // kernel's devfs), and the lines over it are copied as lines.
+        let here: Vec<MountEntry> = table
+            .lock()
+            .iter()
+            .filter(|m| m.target == at)
+            .cloned()
+            .collect();
+        if here.iter().any(|m| m.backed) {
+            // A place the copy has nothing at (a mount on a directory the
+            // filesystem under the bind does not have) is left out, where
+            // Linux's copy hangs on a dentry no path reaches.
+            match bind_from(root, table, &at, &to) {
+                Ok(()) => {}
+                Err(LxError::ENOENT) | Err(LxError::ENOTDIR) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        for m in here.iter().filter(|m| !m.backed) {
+            let state = Some(Arc::new(m.state.duplicate()));
+            let entry = MountEntry {
+                backed: false,
+                ..super::new_mount_entry(&m.source, &to, &m.fstype, &m.options, state)
+            };
+            super::record_mount(&mut table.lock(), entry);
+        }
+    }
     Ok(())
 }
 

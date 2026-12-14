@@ -80,6 +80,7 @@ impl INode for Log {
 pub(super) fn a_process() -> LinuxProcess {
     LinuxProcess {
         root_inode: kernel_hal::sync::RwLock::new(Log::new()),
+        mnt_ns: kernel_hal::sync::RwLock::new(crate::fs::MountNamespace::initial()),
         parent: Mutex::new(Weak::default()),
         vt: 0,
         exit_path: Default::default(),

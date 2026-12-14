@@ -80,6 +80,31 @@ impl FileSystem for FlaggedFs {
     fn root_inode(&self) -> Arc<dyn INode> {
         self.root.clone()
     }
+
+    fn as_any_ref(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
+    }
+}
+
+/// A mount's copy with flags of its own, beside the state it was copied
+/// from and the copy's state.
+pub(crate) type OwnStateCopy = (Arc<dyn FileSystem>, Arc<MountState>, Arc<MountState>);
+
+/// `fs` with flags of its own, if it is a flagged mount: the same filesystem
+/// from the same root, wrapped again with a [`MountState::duplicate`] of its
+/// state, which comes back beside the state it was copied from. What a mount
+/// namespace's copy of the mount is (`clone_mnt`). `None` for a filesystem
+/// that carries no flags of its own (`/proc`, `/sys`, `/dev`).
+pub(crate) fn copy_with_own_state(fs: &Arc<dyn FileSystem>) -> Option<OwnStateCopy> {
+    let flagged = fs.as_any_ref()?.downcast_ref::<FlaggedFs>()?;
+    let old = flagged.root.state.clone();
+    let new = Arc::new(old.duplicate());
+    let copy = wrap_fs_at(
+        flagged.inner.clone(),
+        flagged.root.inner.clone(),
+        new.clone(),
+    );
+    Some((copy, old, new))
 }
 
 struct FlaggedINode {

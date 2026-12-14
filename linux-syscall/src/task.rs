@@ -552,10 +552,14 @@ enum ChildOf {
 /// Linux writes both once the child exists and before it runs, in
 /// `copy_process` and `kernel_clone`, so a vfork child, which runs in that
 /// memory, finds both there.
+///
+/// It also carries the mount namespace a `CLONE_NEWNS` child goes into,
+/// copied before the fork so that the child is in it before it runs.
 #[derive(Default)]
 struct ParentWords {
     pidfd: Option<UserOutPtr<i32>>,
     parent_tid: Option<UserOutPtr<i32>>,
+    mnt_ns: Option<linux_object::fs::NsCopy>,
 }
 
 impl ParentWords {
@@ -619,36 +623,7 @@ fn setpgid_args(caller_pid: KoID, pid: i32, pgid: i32) -> LxResult<(KoID, KoID)>
 }
 
 /// `wait4`/`waitid` option bits, spelled as `include/uapi/linux/wait.h` does.
-mod wait_opts {
-    /// Return at once if no child has changed state.
-    pub const WNOHANG: u32 = 0x0000_0001;
-    /// Report a child stopped by a signal. `WSTOPPED` is the same bit.
-    pub const WUNTRACED: u32 = 0x0000_0002;
-    /// Report a child that has terminated. **`waitid` only.**
-    pub const WEXITED: u32 = 0x0000_0004;
-    /// Report a stopped child resumed by `SIGCONT`.
-    pub const WCONTINUED: u32 = 0x0000_0008;
-    /// Leave the child waitable: report its status without reaping it.
-    /// **`waitid` only.**
-    pub const WNOWAIT: u32 = 0x0100_0000;
-    /// Do not wait on children of other threads in this group.
-    pub const WNOTHREAD: u32 = 0x2000_0000;
-    /// Wait on every child, whatever its exit signal.
-    pub const WALL: u32 = 0x4000_0000;
-    /// Wait only on children that do not deliver `SIGCHLD`.
-    pub const WCLONE: u32 = 0x8000_0000;
-
-    /// What `kernel_wait4` accepts. `WEXITED` and `WNOWAIT` are NOT on it:
-    /// `wait4` always reaps and always reports an exit, so asking for either
-    /// by name is `EINVAL`.
-    pub const WAIT4: u32 = WNOHANG | WUNTRACED | WCONTINUED | WNOTHREAD | WALL | WCLONE;
-    /// What `do_waitid` accepts: everything `wait4` does, plus the two bits
-    /// that only mean something when the caller can say what it wants.
-    pub const WAITID: u32 = WAIT4 | WEXITED | WNOWAIT;
-    /// One of these must be named by `waitid`: it has no default interest,
-    /// unlike `wait4`, which always means "exited".
-    pub const WAITID_REQUIRED: u32 = WEXITED | WUNTRACED | WCONTINUED;
-}
+mod wait_opts;
 
 /// What a `wait*` options word asks for.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -803,12 +778,15 @@ impl Syscall<'_> {
         newtls: usize,
         ctid: ChildTidRequest,
         child_of: ChildOf,
-        words: ParentWords,
+        mut words: ParentWords,
     ) -> LxResult<(Arc<Process>, KoID)> {
         info!("fork: newsp={:#x} newtls={:#x}", newsp, newtls);
         self.linux_process().may_start_task()?;
         words.check(self.linux_process())?;
         let new_proc = Process::fork_from(self.zircon_process())?;
+        if let Some(copy) = words.mnt_ns.take() {
+            new_proc.linux().enter_mnt_ns(copy);
+        }
         let path = new_proc.linux().execute_path();
         if !path.is_empty() {
             new_proc.set_name(comm_from_path(&path));
@@ -831,7 +809,7 @@ impl Syscall<'_> {
         ctid: ChildTidRequest,
         child_of: ChildOf,
         shares_memory: bool,
-        words: ParentWords,
+        mut words: ParentWords,
     ) -> LxResult<(Arc<Process>, KoID)> {
         info!("vfork: newsp={:#x} newtls={:#x}", newsp, newtls);
         self.linux_process().may_start_task()?;
@@ -844,6 +822,9 @@ impl Syscall<'_> {
         } else {
             Process::fork_from(self.zircon_process())?
         };
+        if let Some(copy) = words.mnt_ns.take() {
+            new_proc.linux().enter_mnt_ns(copy);
+        }
         let tid = self.start_forked_thread(&new_proc, newsp, newtls, ctid, child_of, words)?;
 
         let new_proc_obj: Arc<dyn KernelObject> = new_proc.clone();
@@ -953,12 +934,22 @@ impl Syscall<'_> {
         // unavailable and run its image loaders directly. It also matches the
         // ENOSYS this kernel returns from `unshare` -- the two entry points to
         // the same feature must not disagree.
+        //
+        // The mount namespace is here now (`CLONE_NEWNS`, see `mnt_ns`); the
+        // rest still are not.
         let refused_ns = clone_namespaces_refused(clone_flags);
         if !refused_ns.is_empty() {
             warn!(
-                "clone: rejecting unsupported namespace flags {:#x} (no namespaces in this kernel)",
+                "clone: rejecting unsupported namespace flags {:#x}",
                 refused_ns.bits()
             );
+            return Err(LxError::EINVAL);
+        }
+        // `copy_process`: a namespace of its own and a filesystem context
+        // shared with the caller cannot both be.
+        if clone_flags.contains(CloneFlags::NEWNS)
+            && clone_flags.intersects(CloneFlags::FS | CloneFlags::THREAD)
+        {
             return Err(LxError::EINVAL);
         }
         if clone_parent_refused(clone_flags, self.zircon_process().id()) {
@@ -1041,6 +1032,17 @@ impl Syscall<'_> {
             // that cannot be written makes no child; a `parent_tid` that
             // cannot be written costs nothing, as `kernel_clone` does not
             // look at what its `put_user` answers.
+            // `copy_namespaces`: a mount namespace of its own needs
+            // `CAP_SYS_ADMIN`, and is the parent's copied.
+            let mnt_ns = if clone_flags.contains(CloneFlags::NEWNS) {
+                let proc = self.linux_process();
+                if !proc.capable(linux_object::process::CAP_SYS_ADMIN) {
+                    return Err(LxError::EPERM);
+                }
+                Some(proc.copy_mnt_ns()?)
+            } else {
+                None
+            };
             let words = ParentWords {
                 pidfd: clone_flags
                     .contains(CloneFlags::PIDFD)
@@ -1048,6 +1050,7 @@ impl Syscall<'_> {
                 parent_tid: clone_flags
                     .contains(CloneFlags::PARENT_SETTID)
                     .then_some(parent_tid),
+                mnt_ns,
             };
             let (process, _) = if clone_flags.contains(CloneFlags::VFORK) {
                 info!("sys_clone: dispatching to sys_vfork for flags {:#x}", flags);
@@ -3851,7 +3854,8 @@ mod benches;
 #[cfg(test)]
 mod sched_attr_layout_tests;
 
-/// The namespace flags this kernel has no implementation for.
+/// The namespace flags this kernel has no implementation for (all but
+/// `CLONE_NEWNS`, the mount namespace).
 ///
 /// Linux built without namespace support answers `EINVAL`, and that is both
 /// the honest answer and the useful one: bubblewrap turns it into
@@ -3866,8 +3870,7 @@ mod sched_attr_layout_tests;
 /// kernel answers from `unshare` -- the two entry points to the same feature
 /// must not disagree.
 const UNSUPPORTED_CLONE_NS: CloneFlags = CloneFlags::from_bits_truncate(
-    CloneFlags::NEWNS.bits()
-        | CloneFlags::NEWCGROUP.bits()
+    CloneFlags::NEWCGROUP.bits()
         | CloneFlags::NEWUTS.bits()
         | CloneFlags::NEWIPC.bits()
         | CloneFlags::NEWUSER.bits()

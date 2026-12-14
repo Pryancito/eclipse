@@ -13,6 +13,14 @@ pub const MS_BIND: usize = 4096;
 pub const MS_MOVE: usize = 8192;
 #[allow(dead_code)]
 pub const MS_REC: usize = 16384;
+/// The propagation types (`do_change_type`). Every mount here is private (no
+/// peer groups), so asking for any of them changes nothing: see `mnt_ns`.
+pub const MS_UNBINDABLE: usize = 1 << 17;
+pub const MS_PRIVATE: usize = 1 << 18;
+pub const MS_SLAVE: usize = 1 << 19;
+pub const MS_SHARED: usize = 1 << 20;
+/// All four.
+pub const MS_PROPAGATION: usize = MS_UNBINDABLE | MS_PRIVATE | MS_SLAVE | MS_SHARED;
 /// The access-time bits. `MS_RELATIME` is named for completeness: since
 /// Linux 2.6.30 `path_mount()` makes every mount relatime unless it is asked
 /// for `MS_NOATIME` or `MS_STRICTATIME`, so the bit itself changes nothing.
@@ -137,6 +145,22 @@ impl MountState {
             atime: Mutex::new(flags_atime(flags, data)),
             nodiratime: Mutex::new(flags_nodiratime(flags, data)),
             keeps_no_atime: AtomicBool::new(false),
+        }
+    }
+
+    /// A state of its own with what this one says now: a mount namespace's
+    /// copy of a mount (`clone_mnt` copies `mnt_flags`), which a remount in
+    /// one namespace then does not change in the other.
+    pub fn duplicate(&self) -> Self {
+        Self {
+            read_only: Mutex::new(self.is_read_only()),
+            nosuid: Mutex::new(self.is_nosuid()),
+            noexec: Mutex::new(self.is_noexec()),
+            nodev: Mutex::new(self.is_nodev()),
+            opened_read_only: AtomicBool::new(self.is_opened_read_only()),
+            atime: Mutex::new(*self.atime.lock()),
+            nodiratime: Mutex::new(self.is_nodiratime()),
+            keeps_no_atime: AtomicBool::new(self.keeps_no_atime()),
         }
     }
 

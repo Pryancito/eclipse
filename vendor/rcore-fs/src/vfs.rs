@@ -894,6 +894,13 @@ pub trait FileSystem: Sync + Send {
     fn updates_atime(&self) -> bool {
         false
     }
+
+    /// The filesystem as `Any`, for a wrapper that has to find itself among
+    /// filesystems (a mount namespace's copy of a mount re-wraps the flags
+    /// it carries). `None` for every filesystem that does not need it.
+    fn as_any_ref(&self) -> Option<&dyn core::any::Any> {
+        None
+    }
 }
 
 /// How a read moves an access time: the three modes of a Linux mount.

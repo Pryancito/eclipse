@@ -18,7 +18,7 @@
 //! from the first two numbers.
 
 use super::search::Walker;
-use super::{path_is_under, FileDesc, MountEntry, MOUNT_TABLE};
+use super::{path_is_under, FileDesc, MountEntry};
 use crate::process::LinuxProcess;
 use alloc::string::String;
 use core::fmt::Write;
@@ -171,7 +171,8 @@ fn render(mounts: &[MountEntry], dev_of: impl Fn(&str) -> u64) -> String {
 pub(super) fn content(proc: Option<&LinuxProcess>) -> String {
     // A copy, so that no lookup runs with the table held: a mount takes the
     // tree first and the table after it.
-    let mounts = MOUNT_TABLE.lock().clone();
+    let ns = proc.map_or_else(super::MountNamespace::initial, |p| p.mnt_ns());
+    let mounts = ns.table().lock().clone();
     render(&mounts, |target| dev_at(proc, target))
 }
 

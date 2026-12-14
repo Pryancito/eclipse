@@ -1,0 +1,209 @@
+//! Mount namespaces (`CLONE_NEWNS`, `unshare(CLONE_NEWNS)`, `pivot_root`).
+//!
+//! A mount namespace is a tree of mounts and the table that names them. The
+//! machine has one at boot, the **initial** one: the tree under
+//! [`mount_ops::vfs_root`] and the kernel's own [`MOUNT_TABLE`], which every
+//! mount the kernel, init and the served filesystems make goes on. A process
+//! that asks for a namespace of its own gets a copy of its parent's: the same
+//! filesystems, mounted at the same places, in mounts of its own
+//! ([`MountFS::copy_tree_with`]). From then on a mount, an unmount, a remount
+//! or a `pivot_root` in it changes its tree and its table and nobody else's,
+//! which is what lets bubblewrap (Flatpak, Steam's pressure-vessel) build a
+//! root out of bind mounts without the rest of the machine seeing any of it.
+//!
+//! What is not here yet, and what it means:
+//!
+//! * Propagation. Every namespace's mounts are private: a mount made in the
+//!   initial namespace after a copy is not seen in the copy, as if every
+//!   mount were `MS_PRIVATE`. `MS_SHARED`, `MS_SLAVE` and `MS_PRIVATE` are
+//!   accepted and change nothing (bubblewrap marks `/` slave and its old root
+//!   private, and asks for nothing that needs a peer).
+//! * Filesystems served by a process (FAT, NFS, served btrfs and EclipseFS)
+//!   are mounted in the initial namespace only: their mount helper is a
+//!   process of its own, in its own namespace. In another one they are
+//!   `EPERM`.
+
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use kernel_hal::sync::RwLock;
+use lazy_static::lazy_static;
+use lock::Mutex;
+use rcore_fs::vfs::FileSystem;
+use rcore_fs_mountfs::{MNode, TreeCopy};
+
+use super::mount_state::MountState;
+use super::{flagged_fs, mount_ops, mountinfo, MountEntry, MOUNT_TABLE};
+use crate::error::{LxError, LxResult};
+
+/// The inode number `/proc/<pid>/ns/mnt` names the initial namespace by:
+/// the one a Linux boot gives it (`4026531841`; the mount namespace has no
+/// fixed `PROC_*_INIT_INO`).
+pub const INIT_INUM: u64 = 0xF000_0001;
+
+/// The next number a namespace is named by. Linux takes them from the proc
+/// inode allocator, which starts above the fixed ones.
+static NEXT_INUM: AtomicU64 = AtomicU64::new(0xF000_0100);
+
+/// A mount namespace: see the module.
+pub struct MountNamespace {
+    inum: u64,
+    /// `None` for the initial namespace, whose tree and table are the
+    /// kernel's ([`mount_ops::vfs_root`], [`MOUNT_TABLE`]).
+    own: Option<Own>,
+}
+
+/// The tree and table of a namespace that is not the initial one.
+struct Own {
+    /// The root of its root mount, which `pivot_root` moves.
+    root: RwLock<Arc<MNode>>,
+    table: Mutex<Vec<MountEntry>>,
+}
+
+lazy_static! {
+    static ref INITIAL: Arc<MountNamespace> = Arc::new(MountNamespace {
+        inum: INIT_INUM,
+        own: None,
+    });
+}
+
+impl MountNamespace {
+    /// The namespace the machine boots with.
+    pub fn initial() -> Arc<Self> {
+        INITIAL.clone()
+    }
+
+    /// Whether this is the namespace the machine boots with.
+    pub fn is_initial(&self) -> bool {
+        self.own.is_none()
+    }
+
+    /// The number `/proc/<pid>/ns/mnt` names it by: two processes in one
+    /// namespace read the same link.
+    pub fn inum(&self) -> u64 {
+        self.inum
+    }
+
+    /// The root of its root mount, where its absolute paths start.
+    pub(crate) fn root(&self) -> Option<Arc<MNode>> {
+        match &self.own {
+            None => mount_ops::vfs_root(),
+            Some(own) => Some(own.root.read().clone()),
+        }
+    }
+
+    /// Make `root` the root of its root mount (`pivot_root`). The initial
+    /// namespace's root is the kernel's and is not moved this way.
+    pub(crate) fn set_root(&self, root: Arc<MNode>) -> LxResult<()> {
+        match &self.own {
+            None => Err(LxError::EINVAL),
+            Some(own) => {
+                *own.root.write() = root;
+                Ok(())
+            }
+        }
+    }
+
+    /// The table that names its mounts.
+    pub(super) fn table(&self) -> &Mutex<Vec<MountEntry>> {
+        match &self.own {
+            None => &MOUNT_TABLE,
+            Some(own) => &own.table,
+        }
+    }
+
+    /// A namespace of its own with a copy of this one's mounts, as
+    /// `copy_mnt_ns` makes it, and how a node of this one's tree is found in
+    /// the copy ([`TreeCopy::translate`]): the root and working directory of
+    /// the process that asked are moved over by it.
+    ///
+    /// `from` is a node of the tree being copied, the caller's root: the
+    /// whole tree it is in is copied, from its root mount down.
+    pub fn copy(&self, from: &MNode) -> LxResult<NsCopy> {
+        let mut states: Vec<(Arc<MountState>, Arc<MountState>)> = Vec::new();
+        let (top, map) = from
+            .vfs()
+            .top()
+            .copy_tree_with(
+                &mut |fs: &Arc<dyn FileSystem>| match flagged_fs::copy_with_own_state(fs) {
+                    Some((copy, old, new)) => {
+                        states.push((old, new));
+                        copy
+                    }
+                    None => fs.clone(),
+                },
+            );
+        // The namespace's root in the copy; the copy's top where the
+        // namespace's root is in another tree than `from` (only a test's
+        // processes, each with a tree of its own, are like that).
+        let new_root = self
+            .root()
+            .and_then(|root| map.translate(&root))
+            .unwrap_or_else(|| top.mountpoint_root_inode());
+        let table = copy_table(&self.table().lock(), &states);
+        let ns = Arc::new(MountNamespace {
+            inum: NEXT_INUM.fetch_add(1, Ordering::Relaxed),
+            own: Some(Own {
+                root: RwLock::new(new_root),
+                table: Mutex::new(table),
+            }),
+        });
+        Ok(NsCopy { ns, map })
+    }
+}
+
+/// A copy of a namespace that no process is in yet, and how the nodes of the
+/// one it was copied from are found in it: what a process moves into
+/// ([`crate::process::LinuxProcess::enter_mnt_ns`]). Made before a
+/// `clone(CLONE_NEWNS)` forks, so the child is in it before it runs.
+pub struct NsCopy {
+    pub(crate) ns: Arc<MountNamespace>,
+    pub(crate) map: TreeCopy,
+}
+
+/// The table of a copied namespace: every line again, with a number of its
+/// own (Linux's copies are new mounts, with new ids) and hung from the copy
+/// of the mount it hung from, and with the copy's state where the mount was
+/// copied with one (`states`, old to new). A line with no mount under it gets
+/// a state of its own too, so that a remount of it in one namespace is not
+/// one in the other.
+fn copy_table(
+    old: &[MountEntry],
+    states: &[(Arc<MountState>, Arc<MountState>)],
+) -> Vec<MountEntry> {
+    let ids: Vec<(usize, usize)> = old.iter().map(|m| (m.id, mountinfo::next_id())).collect();
+    let new_id = |id: usize| {
+        ids.iter()
+            .find(|(old, _)| *old == id)
+            .map_or(id, |(_, new)| *new)
+    };
+    old.iter()
+        .map(|m| {
+            let state = states
+                .iter()
+                .find(|(from, _)| Arc::ptr_eq(from, &m.state))
+                .map(|(_, to)| to.clone())
+                .unwrap_or_else(|| Arc::new(m.state.duplicate()));
+            MountEntry {
+                id: new_id(m.id),
+                parent: new_id(m.parent),
+                state,
+                ..m.clone()
+            }
+        })
+        .collect()
+}
+
+/// The namespace of the process making this call, or the initial one where
+/// there is none (the kernel's own threads, boot).
+pub(crate) fn current() -> Arc<MountNamespace> {
+    use crate::process::ProcessExt;
+    kernel_hal::thread::get_current_thread()
+        .and_then(|t| t.downcast::<zircon_object::task::Thread>().ok())
+        .and_then(|t| t.proc().try_linux().map(|p| p.mnt_ns()))
+        .unwrap_or_else(MountNamespace::initial)
+}
+
+#[cfg(test)]
+mod tests;
