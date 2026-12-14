@@ -22,6 +22,7 @@ fn creds() -> Credentials {
         groups: alloc::vec![1000, 4, 24],
         umask: 0o022,
         caps: crate::process::Capabilities::for_uids(1000, 1001, 1002),
+        user_ns: crate::process::UserNamespace::initial(),
     }
 }
 

@@ -51,7 +51,9 @@ impl Syscall<'_> {
         // regular files made `fstat` on a socket fail -- and musl implements
         // `fstat` as `fstatat(fd, "", AT_EMPTY_PATH)`, so it failed for every
         // caller, Firefox's IPC channel checks among them.
-        let meta = self.linux_process().get_file_like(fd)?.metadata()?;
+        let proc = self.linux_process();
+        let mut meta = proc.get_file_like(fd)?.metadata()?;
+        proc.view_metadata(&mut meta);
         stat_ptr.write(meta.into())?;
         Ok(0)
     }
@@ -64,7 +66,8 @@ impl Syscall<'_> {
         mut stat_ptr: UserOutPtr<Stat>,
         flags: usize,
     ) -> SysResult {
-        let stat = self.stat_metadata(dirfd, path, flags)?;
+        let mut stat = self.stat_metadata(dirfd, path, flags)?;
+        self.linux_process().view_metadata(&mut stat);
         stat_ptr.write(stat.into())?;
         Ok(0)
     }
@@ -159,6 +162,8 @@ impl Syscall<'_> {
             let inode = proc.lookup_inode_at(dirfd, path, follow)?;
             (inode.metadata()?, Some(inode))
         };
+        let mut meta = meta;
+        proc.view_metadata(&mut meta);
         let mut x: Statx = meta.into();
         if let Some(unit) = inode
             .as_ref()

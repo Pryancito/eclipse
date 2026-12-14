@@ -107,6 +107,7 @@ pub fn lx_to_freebsd(err: LxError) -> i32 {
         LxError::ESTALE => bsd::ESTALE,
         LxError::EREMOTE => bsd::EREMOTE,
         LxError::EOVERFLOW => bsd::EOVERFLOW,
+        LxError::EUSERS => bsd::EUSERS,
         // Linux's number for this one (71) is `EREMOTE` over there.
         LxError::EPROTO => bsd::EPROTO,
         // FreeBSD has no `EBADFD` ("the descriptor is fine, the object behind
@@ -206,6 +207,7 @@ mod tests {
         LxError::EBADFD,
         LxError::ELIBBAD,
         LxError::EOVERFLOW,
+        LxError::EUSERS,
         LxError::EPROTO,
         LxError::ENOTSOCK,
         LxError::ENOPROTOOPT,

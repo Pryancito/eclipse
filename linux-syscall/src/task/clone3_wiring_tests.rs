@@ -24,7 +24,7 @@
 //! thing wrong, and pick a wrong thing whose errno no other stage can
 //! answer:
 //!
-//!  * `CLONE_NEWUSER` is a bit this kernel NAMES, so `clone3_to_clone`
+//!  * `CLONE_NEWPID` is a bit this kernel NAMES, so `clone3_to_clone`
 //!    hands it on, and REFUSES, in `sys_clone`'s namespace gate. A struct
 //!    whose only fault is that bit separates "the flags word arrived" from
 //!    "the flags word was decoded".
@@ -55,8 +55,8 @@ use linux_object::process::LinuxProcess;
 use rcore_fs_ramfs::RamFS;
 use zircon_object::task::ROOT_JOB;
 
-/// `CLONE_NEWUSER`, the namespace this kernel has not got.
-const A_NAMESPACE: u64 = 1 << 28;
+/// `CLONE_NEWPID`, the namespace this kernel has not got.
+const A_NAMESPACE: u64 = 1 << 29;
 
 /// `CLONE_SETTLS`, without which `sys_clone` does not look at the tls
 /// argument at all.
@@ -248,7 +248,7 @@ fn the_tail_past_version_zero_is_read_past_the_struct_and_has_to_be_empty() {
 
 #[test]
 fn the_flags_word_reaches_sys_clone_which_refuses_a_namespace_this_kernel_has_not_got() {
-    // The first of the eight words, followed to the end. `CLONE_NEWUSER` is
+    // The first of the eight words, followed to the end. `CLONE_NEWPID` is
     // the one lever that tells the two halves apart: the decode NAMES the
     // bit, so it passes it on, and `sys_clone` refuses it, because this
     // kernel has no namespaces and answering success would be a lie about
@@ -268,7 +268,7 @@ fn the_flags_word_reaches_sys_clone_which_refuses_a_namespace_this_kernel_has_no
             tls: 0,
             child_tid: 0,
         }),
-        "the decode refuses CLONE_NEWUSER itself, so this proves nothing"
+        "the decode refuses CLONE_NEWPID itself, so this proves nothing"
     );
 
     // And the other direction, because the decode's own refusals have to

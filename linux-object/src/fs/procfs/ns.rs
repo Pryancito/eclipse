@@ -52,6 +52,7 @@ fn inum_of(pid: u64, name: &str) -> Option<u64> {
     let (_, fixed) = KINDS.iter().find(|(n, _)| *n == name)?;
     match name {
         "mnt" => proc.try_linux().map(|lp| lp.mnt_ns().inum()),
+        "user" => proc.try_linux().map(|lp| lp.user_ns().inum()),
         _ => Some(*fixed),
     }
 }

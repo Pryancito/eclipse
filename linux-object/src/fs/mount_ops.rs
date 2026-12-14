@@ -236,6 +236,11 @@ pub fn mount_fs(
 ) -> LxResult<()> {
     let target_norm = normalize_target(target);
     let ns = mnt_ns::current();
+    // A process in a user namespace other than the machine's mounts only
+    // what Linux marks `FS_USERNS_MOUNT` and this kernel can make: a tmpfs
+    // and a devpts. procfs, sysfs and mqueue also need the pid, network or
+    // IPC namespace to be its user namespace's, and those are the machine's.
+    let in_user_ns = !proc.credentials().user_ns.is_initial();
 
     if flags & MS_REMOUNT != 0 {
         return super::remount_flags(&target_norm, flags, data);
@@ -247,7 +252,13 @@ pub fn mount_fs(
         let source = source.ok_or(LxError::EINVAL)?;
         let root = ns.root().ok_or(LxError::EINVAL)?;
         let source = normalize_target(source);
-        bind_from(&root, ns.table(), &source, &target_norm)?;
+        // `has_locked_children`: a bind of one mount alone would show what
+        // a locked mount inside it covers.
+        if flags & MS_REC == 0 && super::has_locked_below(&ns.table().lock(), &source) {
+            return Err(LxError::EINVAL);
+        }
+        let state = bind_from(&root, ns.table(), &source, &target_norm)?;
+        state.unlock_mount();
         if flags & MS_REC != 0 {
             bind_submounts(&root, ns.table(), &source, &target_norm)?;
         }
@@ -265,6 +276,9 @@ pub fn mount_fs(
     if flags & MS_MOVE != 0 {
         let source = source.ok_or(LxError::EINVAL)?;
         let root = ns.root().ok_or(LxError::EINVAL)?;
+        if super::top_locked(&ns.table().lock(), &normalize_target(source)) {
+            return Err(LxError::EINVAL);
+        }
         move_from(&root, ns.table(), source, &target_norm)?;
         if ns.is_initial() {
             hunter::media::note_move(&normalize_target(source), &target_norm);
@@ -275,9 +289,14 @@ pub fn mount_fs(
 
     // A namespace of its own makes the pseudo-filesystems it is asked for:
     // there is no kernel tree under its paths to stand in for them.
+    if in_user_ns && !matches!(fstype, "tmpfs" | "ramfs" | "devpts") {
+        return Err(LxError::EPERM);
+    }
     if !ns.is_initial() && is_virtual_fstype(fstype) {
+        let creds = proc.credentials();
         mount_pseudo_in(
             &ns,
+            (creds.fsuid, creds.fsgid),
             source.unwrap_or("none"),
             &target_norm,
             fstype,
@@ -692,7 +711,12 @@ pub fn with_addr_option(data: &str, addr: IpAddress) -> String {
 /// from the call before, so a bind of a directory in `/tmp` lost its
 /// `nosuid` and `nodev`. Linux ignores the flags and the option string of a
 /// plain bind, and makes a bind read-only with a remount after it.
-fn bind_from(root: &Arc<MNode>, table: &Table, source: &str, target: &str) -> LxResult<()> {
+fn bind_from(
+    root: &Arc<MNode>,
+    table: &Table,
+    source: &str,
+    target: &str,
+) -> LxResult<Arc<mount_state::MountState>> {
     let mount_node = resolve_from(root, target)?;
     let source_node = resolve_from(root, source)?;
     // A directory on a directory, or a file that is not one on another
@@ -732,6 +756,7 @@ fn bind_from(root: &Arc<MNode>, table: &Table, source: &str, target: &str) -> Lx
             .map(|m| (m.target.as_str(), m.state.clone())),
     ) {
         state.take_atime_from(&from);
+        state.take_locks_from(&from);
     }
     let fs = wrap_fs_at(
         source_node.backing_fs(),
@@ -741,10 +766,10 @@ fn bind_from(root: &Arc<MNode>, table: &Table, source: &str, target: &str) -> Lx
     mount_node.mount(fs).map_err(LxError::from)?;
     let entry = MountEntry {
         root: fs_root,
-        ..super::new_mount_entry(&origin, target, &fstype, &opts, Some(state))
+        ..super::new_mount_entry(&origin, target, &fstype, &opts, Some(state.clone()))
     };
     super::record_mount(&mut table.lock(), entry);
-    Ok(())
+    Ok(state)
 }
 
 /// `mount --move source target`, on the tree under `root` and the table
@@ -844,6 +869,11 @@ pub fn pivot_root(proc: &LinuxProcess, new_root: &str, put_old: &str) -> LxResul
         String::from(rest)
     };
     let root = ns.root().ok_or(LxError::EINVAL)?;
+    // A locked mount cannot be made the root: the old root, with what it
+    // covers, would come off it.
+    if super::top_locked(&ns.table().lock(), &new_root) {
+        return Err(LxError::EINVAL);
+    }
     // `new_root` has to be a mount point (`!path_mounted(new)`: EINVAL).
     let holder = mount_holder_from(&root, &new_root)?.ok_or(LxError::EINVAL)?;
     let put_node = resolve_from(&root, &put_old)?;
@@ -899,6 +929,10 @@ pub fn pivot_root(proc: &LinuxProcess, new_root: &str, put_old: &str) -> LxResul
 /// what bubblewrap takes off with `umount2(".", MNT_DETACH)`.
 fn detach_from(root: &Arc<MNode>, table: &Table, target: &str, flags: usize) -> LxResult<()> {
     let target = normalize_target(target);
+    // `can_umount`: a locked mount goes only with its parent.
+    if super::top_locked(&table.lock(), &target) {
+        return Err(LxError::EINVAL);
+    }
     let plan = super::unmount_in_stacked(&table.lock(), &target, flags & MNT_DETACH != 0)?;
     if plan.backed {
         let holder = if target == "/" {
@@ -933,17 +967,17 @@ fn stack_top_holder(root: &Arc<MNode>) -> Option<Arc<MNode>> {
 /// in the initial namespace.
 fn mount_pseudo_in(
     ns: &MountNamespace,
+    owner: (u32, u32),
     source: &str,
     target: &str,
     fstype: &str,
     flags: usize,
     data: &str,
 ) -> LxResult<()> {
-    use rcore_fs_ramfs::RamFS;
     let fstype = fstype.to_ascii_lowercase();
     let node = resolve_in(ns, target)?;
     let fs: Option<Arc<dyn FileSystem>> = match fstype.as_str() {
-        "tmpfs" | "ramfs" => Some(RamFS::new()),
+        "tmpfs" | "ramfs" => Some(tmpfs_for(owner, data)),
         "proc" => Some(Arc::new(super::procfs::ProcFS::new())),
         "sysfs" => Some(Arc::new(super::sysfs::SysFS::new())),
         "devpts" => super::dev_pts_fs(),
@@ -968,6 +1002,27 @@ fn mount_pseudo_in(
         super::new_mount_entry(source, target, &fstype, &opts, Some(state)),
     );
     Ok(())
+}
+
+/// A fresh tmpfs whose root is the mounter's, as `shmem_fill_super` makes
+/// it: owned by its filesystem ids, mode `1777` unless `mode=` says
+/// otherwise. bubblewrap, run by an ordinary user, builds its whole root in
+/// one.
+fn tmpfs_for(owner: (u32, u32), data: &str) -> Arc<dyn FileSystem> {
+    let fs: Arc<dyn FileSystem> = rcore_fs_ramfs::RamFS::new();
+    let mode = data
+        .split(',')
+        .find_map(|o| o.strip_prefix("mode="))
+        .and_then(|m| u16::from_str_radix(m, 8).ok())
+        .map_or(0o1777, |m| m & 0o7777);
+    let root = fs.root_inode();
+    if let Ok(mut meta) = root.metadata() {
+        meta.uid = owner.0 as usize;
+        meta.gid = owner.1 as usize;
+        meta.mode = mode;
+        let _ = root.set_metadata(&meta);
+    }
+    fs
 }
 
 /// What `MS_REC` adds to a bind of `source` at `target`: every mount under
@@ -1008,7 +1063,7 @@ fn bind_submounts(root: &Arc<MNode>, table: &Table, source: &str, target: &str) 
             // filesystem under the bind does not have) is left out, where
             // Linux's copy hangs on a dentry no path reaches.
             match bind_from(root, table, &at, &to) {
-                Ok(()) => {}
+                Ok(_) => {}
                 Err(LxError::ENOENT) | Err(LxError::ENOTDIR) => continue,
                 Err(e) => return Err(e),
             }

@@ -13,8 +13,9 @@
 //! The ambient set is not here: there is no `PR_CAP_AMBIENT`, so it is always
 //! empty, which is what a process that never asked for one has on Linux.
 
-use super::{Credentials, ROOT_UID};
+use super::{Credentials, IdKind, UserNamespace, ROOT_UID};
 use crate::error::LxResult;
+use alloc::sync::Arc;
 
 // The capability numbers this kernel names, from `include/uapi/linux/
 // capability.h`. Only the ones a gate actually asks about are here: a number
@@ -241,10 +242,52 @@ impl Capabilities {
 }
 
 impl Credentials {
-    /// `capable(cap)` for whoever holds these credentials: whether `cap` is in
-    /// their effective set.
+    /// `capable(cap)` for whoever holds these credentials: whether they hold
+    /// `cap` over the machine, which is `cap` in their effective set in the
+    /// initial user namespace. A process in another one never does.
     pub fn capable(&self, cap: u32) -> bool {
+        self.user_ns.is_initial() && self.caps.has(cap)
+    }
+
+    /// `ns_capable(ns, cap)`: whether they hold `cap` over what the user
+    /// namespace `ns` owns ([`UserNamespace::grants`]).
+    pub fn ns_capable(&self, ns: &Arc<UserNamespace>, cap: u32) -> bool {
+        ns.grants(&self.user_ns, self.euid, self.caps.has(cap))
+    }
+
+    /// `cap` in their own user namespace: what moving between the ids it
+    /// maps (`setuid`, `setgroups`) and dropping capabilities ask for.
+    pub fn own_capable(&self, cap: u32) -> bool {
         self.caps.has(cap)
+    }
+
+    /// The sets a permission check on an inode may override with
+    /// (`CAP_DAC_OVERRIDE`, `CAP_DAC_READ_SEARCH`), by the effective ids or
+    /// as `access(2)` asks, by the real ones. Empty outside the initial user
+    /// namespace: a capability over an inode by its owner
+    /// (`capable_wrt_inode_uidgid`) is not here.
+    pub fn dac_caps(&self, use_effective: bool) -> Capabilities {
+        if !self.user_ns.is_initial() {
+            return Capabilities {
+                effective: 0,
+                ..self.caps
+            };
+        }
+        if use_effective {
+            self.caps
+        } else {
+            self.caps.for_access(self.ruid)
+        }
+    }
+
+    /// The uid the kernel uid `kid` is to them.
+    pub fn view_uid(&self, kid: u32) -> u32 {
+        self.user_ns.up_or_overflow(IdKind::Uid, kid)
+    }
+
+    /// The gid the kernel gid `kid` is to them.
+    pub fn view_gid(&self, kid: u32) -> u32 {
+        self.user_ns.up_or_overflow(IdKind::Gid, kid)
     }
 }
 

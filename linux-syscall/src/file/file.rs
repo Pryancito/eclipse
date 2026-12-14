@@ -17,6 +17,7 @@ use linux_object::fs::ioctl::{
     TIOCGPTPEER, TIOCGWINSZ,
 };
 use linux_object::fs::wait_for_write_room;
+use linux_object::process::IdKind;
 use linux_object::{process::FsInfo, thread::ThreadExt, time::TimeSpec};
 use rcore_fs::vfs::INode;
 
@@ -2993,7 +2994,9 @@ impl Syscall<'_> {
         let proc = self.linux_process();
         let inode = proc.get_open_file(fd)?.inode();
         let mut metadata = inode.metadata()?;
-        proc.chown_metadata(&mut metadata, uid as u32, gid as u32)?;
+        let uid = proc.id_down(IdKind::Uid, uid as u32)?;
+        let gid = proc.id_down(IdKind::Gid, gid as u32)?;
+        proc.chown_metadata(&mut metadata, uid, gid)?;
         inode.set_metadata(&metadata)?;
         Ok(0)
     }
@@ -3028,7 +3031,9 @@ impl Syscall<'_> {
             proc.lookup_inode_at(dirfd, path, follow)?
         };
         let mut metadata = inode.metadata()?;
-        proc.chown_metadata(&mut metadata, uid as u32, gid as u32)?;
+        let uid = proc.id_down(IdKind::Uid, uid as u32)?;
+        let gid = proc.id_down(IdKind::Gid, gid as u32)?;
+        proc.chown_metadata(&mut metadata, uid, gid)?;
         inode.set_metadata(&metadata)?;
         Ok(0)
     }

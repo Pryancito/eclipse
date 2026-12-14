@@ -220,6 +220,7 @@ pub mod errno {
     pub const EISCONN: i32 = 56;
     pub const ENOTCONN: i32 = 57;
     pub const ETOOMANYREFS: i32 = 59;
+    pub const EUSERS: i32 = 68;
     pub const ETIMEDOUT: i32 = 60;
     pub const ECONNREFUSED: i32 = 61;
     pub const ELOOP: i32 = 62;

@@ -135,11 +135,7 @@ impl Searches {
     /// real ones; none for whoever may search every directory, who is asked
     /// nothing, as the kernel is not.
     pub(crate) fn ask_as(&mut self, creds: &Credentials, use_effective: bool) -> Option<Search> {
-        let caps = if use_effective {
-            creds.caps
-        } else {
-            creds.caps.for_access(creds.ruid)
-        };
+        let caps = creds.dac_caps(use_effective);
         if caps.has(CAP_DAC_READ_SEARCH) || caps.has(CAP_DAC_OVERRIDE) {
             return None;
         }

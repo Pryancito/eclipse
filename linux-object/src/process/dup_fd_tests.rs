@@ -81,6 +81,7 @@ pub(super) fn a_process() -> LinuxProcess {
     LinuxProcess {
         root_inode: kernel_hal::sync::RwLock::new(Log::new()),
         mnt_ns: kernel_hal::sync::RwLock::new(crate::fs::MountNamespace::initial()),
+        own_user_ns: core::sync::atomic::AtomicBool::new(false),
         parent: Mutex::new(Weak::default()),
         vt: 0,
         exit_path: Default::default(),

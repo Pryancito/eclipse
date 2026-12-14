@@ -24,6 +24,7 @@ fn creds(ruid: u32, euid: u32, suid: u32) -> Credentials {
         groups: Vec::new(),
         umask: 0o022,
         caps: Capabilities::for_uids(ruid, euid, suid),
+        user_ns: crate::process::UserNamespace::initial(),
     }
 }
 

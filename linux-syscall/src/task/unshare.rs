@@ -1,8 +1,10 @@
 //! `unshare(2)` of what a process can share, and of its mount namespace.
 //!
 //! It answered `ENOSYS` to every call. `CLONE_NEWNS` moves the caller into a
-//! copy of its mount namespace (`linux_object::fs::MountNamespace`); a call
-//! that asks for any other namespace still gets `ENOSYS`;
+//! copy of its mount namespace (`linux_object::fs::MountNamespace`),
+//! `CLONE_NEWUSER` into a user namespace of its own under its own
+//! (`linux_object::process::UserNamespace`); a call that asks for any other
+//! namespace still gets `ENOSYS`;
 //! the rest is what Linux 6.18 answers (`clone-survey`, measured there with
 //! glibc and musl):
 //!
@@ -39,6 +41,7 @@ const UNSHARE_KNOWN: usize = CloneFlags::THREAD.bits()
     | CloneFlags::FILES.bits()
     | CloneFlags::SYSVSEM.bits()
     | CloneFlags::NEWNS.bits()
+    | CloneFlags::NEWUSER.bits()
     | UNSUPPORTED_CLONE_NS.bits()
     | NEWTIME;
 
@@ -67,6 +70,11 @@ pub(super) fn unshare_plan(flags: usize, sharing: Sharing) -> LxResult<bool> {
     if f.contains(CloneFlags::NEWNS) {
         f |= CloneFlags::FS;
     }
+    // A user namespace of its own is credentials of its own: only a process
+    // with one thread has them alone (`CLONE_THREAD | CLONE_FS`).
+    if f.contains(CloneFlags::NEWUSER) {
+        f |= CloneFlags::THREAD | CloneFlags::FS;
+    }
     if f.contains(CloneFlags::VM) {
         f |= CloneFlags::SIGHAND;
     }
@@ -91,18 +99,30 @@ impl Syscall<'_> {
             memory: proc.shares_address_space(),
         };
         let undo = unshare_plan(flags, sharing)?;
-        // `unshare_nsproxy_namespaces`: `CAP_SYS_ADMIN`, before anything is
-        // changed.
+        let lp = self.linux_process();
+        // `unshare_userns` first: any process may make one, and holds every
+        // capability in it from then on.
+        let user_ns = if flags & CloneFlags::NEWUSER.bits() != 0 {
+            Some(lp.new_user_ns()?)
+        } else {
+            None
+        };
+        // `unshare_nsproxy_namespaces`: `CAP_SYS_ADMIN` over the user
+        // namespace it will be in, before anything is changed.
         let new_ns = flags & CloneFlags::NEWNS.bits() != 0;
         if new_ns
-            && !self
-                .linux_process()
-                .capable(linux_object::process::CAP_SYS_ADMIN)
+            && user_ns.is_none()
+            && !lp
+                .credentials()
+                .ns_capable(&lp.user_ns(), linux_object::process::CAP_SYS_ADMIN)
         {
             return Err(LxError::EPERM);
         }
+        if let Some(ns) = user_ns {
+            lp.enter_user_ns(ns);
+        }
         if new_ns {
-            self.linux_process().unshare_mnt_ns()?;
+            lp.unshare_mnt_ns()?;
         }
         if undo {
             self.linux_process().semaphores_unshare();

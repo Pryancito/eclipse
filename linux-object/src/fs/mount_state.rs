@@ -1,6 +1,6 @@
 //! Per-mount flags shared between the mount table and mounted filesystems.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use lock::Mutex;
 
 /// Linux mount(2) flag bits used by Eclipse.
@@ -127,7 +127,24 @@ pub struct MountState {
     /// (`FileSystem::updates_atime`), so the mount is `noatime` whatever
     /// it is asked: that is what it does, and what it says.
     keeps_no_atime: AtomicBool,
+    /// What a less privileged mount namespace may not undo
+    /// ([`MountState::lock`]): the `LOCK_*` bits.
+    locks: AtomicU8,
 }
+
+/// `MNT_LOCK_READONLY` and friends: the flag was set when the mount was
+/// copied into a mount namespace owned by a less privileged user namespace,
+/// so a remount there cannot clear it. Otherwise a sandbox could make
+/// writable what the machine mounted read-only.
+pub const LOCK_READONLY: u8 = 1;
+pub const LOCK_NOSUID: u8 = 2;
+pub const LOCK_NODEV: u8 = 4;
+pub const LOCK_NOEXEC: u8 = 8;
+pub const LOCK_ATIME: u8 = 16;
+/// `MNT_LOCKED`: the mount was copied with its parent into such a namespace
+/// and goes only with it: it cannot be unmounted or moved on its own, which
+/// would show what the machine covered with it.
+pub const LOCKED: u8 = 32;
 
 impl MountState {
     /// The state that goes with the `mount(2)` arguments, read from the same
@@ -145,6 +162,7 @@ impl MountState {
             atime: Mutex::new(flags_atime(flags, data)),
             nodiratime: Mutex::new(flags_nodiratime(flags, data)),
             keeps_no_atime: AtomicBool::new(false),
+            locks: AtomicU8::new(0),
         }
     }
 
@@ -161,7 +179,60 @@ impl MountState {
             atime: Mutex::new(*self.atime.lock()),
             nodiratime: Mutex::new(self.is_nodiratime()),
             keeps_no_atime: AtomicBool::new(self.keeps_no_atime()),
+            locks: AtomicU8::new(self.locks()),
         }
+    }
+
+    /// The `LOCK_*` bits.
+    pub fn locks(&self) -> u8 {
+        self.locks.load(Ordering::Relaxed)
+    }
+
+    /// Lock what it says now, and the mount itself (`lock_mnt_tree`, for a
+    /// copy into a less privileged mount namespace).
+    pub fn lock(&self) {
+        let mut bits = LOCKED | LOCK_ATIME;
+        for (on, bit) in [
+            (self.is_read_only(), LOCK_READONLY),
+            (self.is_nosuid(), LOCK_NOSUID),
+            (self.is_nodev(), LOCK_NODEV),
+            (self.is_noexec(), LOCK_NOEXEC),
+        ] {
+            if on {
+                bits |= bit;
+            }
+        }
+        self.locks.fetch_or(bits, Ordering::Relaxed);
+    }
+
+    /// Carry `other`'s locks to a bind of it (`clone_mnt` keeps them),
+    /// [`LOCKED`] included: the caller takes that off the bind's top.
+    pub fn take_locks_from(&self, other: &MountState) {
+        self.locks.fetch_or(other.locks(), Ordering::Relaxed);
+    }
+
+    /// Take [`LOCKED`] off: the top of a bind, or the root of a copy.
+    pub fn unlock_mount(&self) {
+        self.locks.fetch_and(!LOCKED, Ordering::Relaxed);
+    }
+
+    /// [`LOCKED`].
+    pub fn is_locked(&self) -> bool {
+        self.locks() & LOCKED != 0
+    }
+
+    /// Whether a remount to `(flags, data)` keeps every locked flag set
+    /// (`can_change_locked_flags`).
+    pub fn remount_permitted(&self, flags: usize, data: &str) -> bool {
+        let locks = self.locks();
+        let kept = |bit: u8, on: bool| locks & bit == 0 || on;
+        kept(LOCK_READONLY, flags_read_only(flags, data))
+            && kept(LOCK_NOSUID, flags_nosuid(flags, data))
+            && kept(LOCK_NODEV, flags_nodev(flags, data))
+            && kept(LOCK_NOEXEC, flags_noexec(flags, data))
+            && (locks & LOCK_ATIME == 0
+                || self.keeps_no_atime()
+                || flags_atime(flags, data) == self.atime())
     }
 
     /// Records that the filesystem under this mount keeps no access times:

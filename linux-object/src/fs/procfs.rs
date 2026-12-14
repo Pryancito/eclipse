@@ -44,6 +44,7 @@ mod hunter_net;
 mod hunter_proc;
 #[cfg(test)]
 mod hunter_proc_tests;
+mod id_map;
 /// `/proc/interrupts`: each interrupt's count on each CPU.
 mod interrupts;
 /// `/proc/<pid>/kmem` and `kmem_limit`: its kernel memory quota.
@@ -1058,7 +1059,7 @@ impl ProcPidDirINode {
         }
     }
 
-    fn entries() -> [&'static str; 27] {
+    fn entries() -> [&'static str; 30] {
         [
             ".",
             "..",
@@ -1087,6 +1088,9 @@ impl ProcPidDirINode {
             "kmem",
             "kmem_limit",
             "ns",
+            "uid_map",
+            "gid_map",
+            "setgroups",
         ]
     }
 }
@@ -1242,6 +1246,9 @@ impl INode for ProcPidDirINode {
             }
             "task" => Ok(Arc::new(ProcPidTaskDirINode { pid: self.pid })),
             "ns" => Ok(Arc::new(ns::NsDir::new(self.pid))),
+            "uid_map" | "gid_map" | "setgroups" => Ok(Arc::new(
+                id_map::IdMapFile::new(self.pid, name).ok_or(FsError::EntryNotFound)?,
+            )),
             "exe" => {
                 self.check_read_innards()?;
                 let proc = self.process().ok_or(FsError::EntryNotFound)?;
