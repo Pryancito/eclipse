@@ -23,6 +23,7 @@ mod random;
 pub mod served;
 mod snd;
 mod uartdev;
+pub mod x11_present;
 
 pub use blockdev::BlockDev;
 pub use drm_scheme::DrmDev;

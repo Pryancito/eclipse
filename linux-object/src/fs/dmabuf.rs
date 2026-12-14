@@ -135,6 +135,9 @@ impl DmaBuf {
     /// `ENOTTY`, so both went without and read or wrote the buffer whenever
     /// they liked.
     pub fn export_sync_file(&self, write: bool) -> Arc<SyncobjHandle> {
+        if let Some(handle) = self.nouveau_handle {
+            super::devfs::x11_present::on_sync_file(handle);
+        }
         let hw = match self.nouveau_handle {
             Some(handle) => super::devfs::drm::queued_fences(handle),
             None => alloc::vec::Vec::new(),
@@ -152,6 +155,9 @@ impl DmaBuf {
     /// (`sync_file_get_fence` on a syncobj fd, or any other, finds no fence:
     /// EINVAL), and its syncobj still live.
     pub fn import_sync_file(&self, write: bool, fence: &SyncobjHandle) -> LxResult {
+        if let Some(handle) = self.nouveau_handle {
+            super::devfs::x11_present::on_sync_file(handle);
+        }
         let point = fence.sync_file_point.ok_or(LxError::EINVAL)?;
         if !zcore_drivers::scheme::resv::add_fence(self.phys_addr, fence.handle, point, write) {
             return Err(LxError::EINVAL);

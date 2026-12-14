@@ -117,6 +117,9 @@ impl Syscall<'_> {
                             }
                         };
                         h.fd = i32::from(new_fd);
+                        // Whether Xwayland flips or copies an X11 client's
+                        // frames shows in who exports and imports its buffers.
+                        linux_object::fs::devfs::x11_present::on_export(handle);
                         // debug-only: export is a HOT path. wlroots re-exports both
                         // swapchain buffers on every recreate/present cycle, so at
                         // error! this floods the graphical console (~8/s) and buries
@@ -214,6 +217,7 @@ impl Syscall<'_> {
                                     );
                                     }
                                 }
+                                linux_object::fs::devfs::x11_present::on_import(nouveau_handle);
                                 (nouveau_handle, "self-import(nouveau)")
                             }
                             // The object is another card's. A GEM handle names
