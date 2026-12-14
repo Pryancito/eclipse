@@ -65,6 +65,16 @@ pub struct PipeData {
     /// signal).
     partner_waiters: Vec<(u64, Waker)>,
     next_partner_waiter: u64,
+    /// Packet mode (`O_DIRECT`, Linux 3.4+): every write is a packet of its
+    /// own, cut at `PIPE_BUF`, and a read returns at most one, dropping
+    /// whatever of it did not fit. Linux decides it per open file; here it
+    /// is the pipe's, set by `pipe2(O_DIRECT)` or `F_SETFL` on either end.
+    packet: bool,
+    /// What `buf` holds, front first, as `(length, is_packet)`, kept from the
+    /// first packet on (empty, and never looked at, for a byte-stream pipe).
+    /// Stream bytes after a packet are a segment of their own so that a read
+    /// still stops at the next packet's end.
+    segs: VecDeque<(usize, bool)>,
     /// Who the bytes in `buf` are charged to: their writers (`crate::kmem`).
     /// A pipe can hold up to its capacity, which `F_SETPIPE_SZ` raises, and
     /// a process can open as many pipes as it has descriptors.
@@ -83,6 +93,8 @@ impl PipeData {
             w_counter: ends as u64,
             partner_waiters: Vec::new(),
             next_partner_waiter: 0,
+            packet: false,
+            segs: VecDeque::new(),
             charges: crate::kmem::ChargedBytes::new(),
         };
         // An empty pipe has room: a writer subscribing for `WRITABLE` before
@@ -118,6 +130,18 @@ impl PipeData {
         let len = len.min(self.buf.len());
         self.buf.drain(..len);
         self.charges.release(len);
+        let mut left = len;
+        while left > 0 {
+            let Some(front) = self.segs.front_mut() else {
+                break;
+            };
+            if front.0 > left {
+                front.0 -= left;
+                break;
+            }
+            left -= front.0;
+            self.segs.pop_front();
+        }
         if self.buf.is_empty() {
             self.eventbus.clear(Event::READABLE);
         }
@@ -375,6 +399,17 @@ impl Pipe {
         Ok(())
     }
 
+    /// Turn packet mode (`O_DIRECT`) on or off for the whole pipe. What is
+    /// already queued keeps the shape it was written with.
+    pub fn set_packet(&self, on: bool) {
+        self.data.lock().packet = on;
+    }
+
+    /// Whether writes to this pipe are packets.
+    pub fn is_packet(&self) -> bool {
+        self.data.lock().packet
+    }
+
     /// Copy up to `len` buffered bytes without consuming them (`tee(2)`), plus
     /// whether any write end is still open — which is what distinguishes
     /// "would block" from end-of-stream when the buffer comes back empty.
@@ -556,7 +591,30 @@ impl INode for Pipe {
             if data.buf.is_empty() && data.write_cnt > 0 {
                 Err(FsError::Again)
             } else {
-                let len = min(buf.len(), data.buf.len());
+                // How much to copy, and how much goes: with packets queued,
+                // a read takes stream bytes up to the next packet and at most
+                // that one packet, whose rest is dropped (`pipe_read`:
+                // `if (buf->flags & PIPE_BUF_FLAG_PACKET) total_len = chars;
+                // buf->len = 0`).
+                let (len, gone) = if data.segs.is_empty() || buf.is_empty() {
+                    let len = min(buf.len(), data.buf.len());
+                    (len, len)
+                } else {
+                    let (mut len, mut gone) = (0, 0);
+                    for &(seg, is_packet) in data.segs.iter() {
+                        let take = min(buf.len() - len, seg);
+                        len += take;
+                        if is_packet {
+                            gone += seg;
+                            break;
+                        }
+                        gone += take;
+                        if take < seg {
+                            break;
+                        }
+                    }
+                    (len, gone)
+                };
                 // Bulk copy from the deque's two contiguous halves instead of a
                 // per-byte pop_front loop (a 64 KiB read was 65 536 branchy
                 // pops under the pipe mutex).
@@ -567,7 +625,7 @@ impl INode for Pipe {
                     buf[..front.len()].copy_from_slice(front);
                     buf[front.len()..len].copy_from_slice(&back[..len - front.len()]);
                 }
-                data.drain_front(len);
+                data.drain_front(gone);
                 Ok(len)
             }
         } else {
@@ -610,6 +668,20 @@ impl INode for Pipe {
             // Copy-slice specialization (memcpy) instead of a per-byte
             // push_back loop.
             data.buf.extend(&buf[..take]);
+            if data.packet {
+                // `pipe_write` with `is_packetized`: a fresh slot per page.
+                for chunk in buf[..take].chunks(PIPE_BUF) {
+                    data.segs.push_back((chunk.len(), true));
+                }
+            } else if !data.segs.is_empty() {
+                match data.segs.back_mut() {
+                    Some((len, false)) => *len += take,
+                    _ => data.segs.push_back((take, false)),
+                }
+            }
+            if take == 0 {
+                return Ok(0);
+            }
             data.eventbus.set(Event::READABLE);
             data.publish_room();
             Ok(take)
@@ -1006,5 +1078,38 @@ mod tests {
         let ino = r.metadata().unwrap().inode;
         assert_eq!(r.link_name(), alloc::format!("pipe:[{}]", ino));
         assert_eq!(w.link_name(), r.link_name());
+    }
+
+    /// `O_DIRECT`: one write is one packet, a read takes at most one and
+    /// drops what it had no room for, a write past `PIPE_BUF` is several
+    /// packets, and turning the mode off again keeps queued packets whole.
+    #[test]
+    fn packet_mode_hands_back_one_write_per_read() {
+        let (r, w) = Pipe::create_pair();
+        w.set_packet(true);
+        assert!(r.is_packet(), "the mode belongs to the pipe, not one end");
+        assert_eq!(w.write_at(0, b"ab"), Ok(2));
+        assert_eq!(w.write_at(0, b"cde"), Ok(3));
+        let mut buf = [0u8; 16];
+        assert_eq!(r.read_at(0, &mut buf), Ok(2));
+        assert_eq!(&buf[..2], b"ab");
+        assert_eq!(r.read_at(0, &mut buf[..2]), Ok(2));
+        assert_eq!(&buf[..2], b"cd");
+        assert!(!r.can_read(), "the dropped tail is still queued");
+
+        let big = [7u8; PIPE_BUF + 10];
+        assert_eq!(w.write_at(0, &big), Ok(PIPE_BUF + 10));
+        let mut sink = [0u8; PIPE_BUF * 2];
+        assert_eq!(r.read_at(0, &mut sink), Ok(PIPE_BUF));
+        assert_eq!(r.read_at(0, &mut sink), Ok(10));
+
+        assert_eq!(w.write_at(0, b"xy"), Ok(2));
+        w.set_packet(false);
+        assert_eq!(w.write_at(0, b"12"), Ok(2));
+        assert_eq!(w.write_at(0, b"34"), Ok(2));
+        assert_eq!(r.read_at(0, &mut buf), Ok(2), "a queued packet stays whole");
+        assert_eq!(&buf[..2], b"xy");
+        assert_eq!(r.read_at(0, &mut buf), Ok(4), "stream bytes run together");
+        assert_eq!(&buf[..4], b"1234");
     }
 }

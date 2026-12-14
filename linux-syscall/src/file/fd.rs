@@ -1168,22 +1168,17 @@ impl Syscall<'_> {
     pub fn sys_pipe2(&self, mut fds: UserOutPtr<[i32; 2]>, flags: usize) -> SysResult {
         info!("pipe2: fds={:?}, flags: {:#x}", fds, flags);
 
-        // The sixth caller of the same flag word, and the one the sweep that
-        // wrote `anon_fd_flags` missed: this masked the word down to the two
-        // bits it knows and kept going, so a flag this kernel has never heard
-        // of was not an error, it was nothing at all.
-        //
-        // `O_DIRECT` is the bit that costs something. Linux has had packet
-        // mode on pipes since 3.4, and this kernel has not: masked away, a
-        // caller asking for it got a working fd and byte-stream semantics,
-        // with message boundaries silently gone -- and a reader that trusts
-        // one `read` to be one message is the whole point of asking. EINVAL
-        // is what a pre-3.4 kernel answers, so the caller falls back to
-        // framing the stream itself, which is the behaviour it was going to
-        // get either way.
-        let base_flags = anon_fd_flags(flags, ANON_CLOEXEC | ANON_NONBLOCK)?;
+        // Every bit outside these three is EINVAL (`do_pipe2`). `O_DIRECT`
+        // is packet mode (Linux 3.4+): each write a message, each read at
+        // most one. The 64-bit Steam client opens its controller pipe with
+        // it, and stopped on an assert when this answered EINVAL.
+        let base_flags = anon_fd_flags(
+            flags,
+            ANON_CLOEXEC | ANON_NONBLOCK | OpenFlags::DIRECT.bits(),
+        )?;
         let proc = self.linux_process();
         let (read, write) = Pipe::create_pair_for(proc.fsuid(), proc.fsgid());
+        read.set_packet(base_flags.contains(OpenFlags::DIRECT));
         // What `/proc/<pid>/fd/N` says of both ends, `pipe:[ino]`. It said
         // `pipe_r:[]` and `pipe_w:[]`, with no number to tell one pipe from
         // another or to match against `fstat`.

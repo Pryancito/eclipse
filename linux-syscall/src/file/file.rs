@@ -2754,8 +2754,8 @@ impl Syscall<'_> {
                     // `F_SETFD`'s to change.
                     let requested = OpenFlags::from_bits_truncate(arg);
                     let next = OpenFlags::after_setfl(file_like.flags(), requested);
-                    // Same policy as `pipe2`: no packet mode on pipes.
-                    setfl_pipe_direct(&file_like, next)?;
+                    // `O_DIRECT` on a pipe is packet mode, as from `pipe2`.
+                    setfl_pipe_direct(&file_like, next);
                     super::fown::set_flags(&file_like, fd, next)?;
                     Ok(0)
                 }
@@ -3402,21 +3402,14 @@ impl From<FsInfo> for StatFs {
     }
 }
 
-/// `F_SETFL(O_DIRECT)` on a pipe: same answer as `pipe2(O_DIRECT)`.
-///
-/// This kernel has no packet-mode pipes. `pipe2` already refuses the bit;
-/// letting `fcntl` set it made `F_GETFL` report packet mode that never
-/// existed.
-fn setfl_pipe_direct(file_like: &Arc<dyn FileLike>, next: OpenFlags) -> LxResult<()> {
-    if !next.contains(OpenFlags::DIRECT) {
-        return Ok(());
-    }
+/// `F_SETFL` on a pipe: `O_DIRECT` turns packet mode on, its absence off,
+/// as `pipe2(O_DIRECT)` sets it at the start.
+fn setfl_pipe_direct(file_like: &Arc<dyn FileLike>, next: OpenFlags) {
     if let Some(file) = file_like.downcast_ref::<File>() {
-        if file.inode().downcast_ref::<Pipe>().is_some() {
-            return Err(LxError::EINVAL);
+        if let Some(pipe) = file.inode().downcast_ref::<Pipe>() {
+            pipe.set_packet(next.contains(OpenFlags::DIRECT));
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]

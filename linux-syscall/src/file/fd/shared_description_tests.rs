@@ -53,8 +53,7 @@ use zircon_object::task::ROOT_JOB;
 /// `open(2)` flags, as `<asm-generic/fcntl.h>` gives them.
 const O_RDWR: usize = 2;
 const O_CREAT: usize = 0o100;
-/// `O_DIRECT` on x86_64. This is `pipe2`'s packet mode, which this kernel
-/// does not have, so it is the bit that must not be masked away.
+/// `O_DIRECT` on x86_64: `pipe2`'s packet mode.
 const O_DIRECT: usize = 0o40000;
 
 /// `fcntl(2)` commands. `F_DUPFD_CLOEXEC` is `F_LINUX_SPECIFIC_BASE + 6`.
@@ -480,12 +479,11 @@ fn a_pipe_hands_back_its_two_ends_in_the_order_the_pair_is_written() {
 }
 
 #[test]
-fn pipe2_is_held_to_the_two_flags_it_has_and_they_reach_both_ends() {
+fn pipe2_is_held_to_the_flags_it_has_and_they_reach_both_ends() {
     // The sixth caller of the same flag word, and the one the sweep that
-    // wrote `anon_fd_flags` missed: it masked the word down to the two bits
-    // it knows and kept going, so `O_DIRECT` -- packet mode, which this
-    // kernel does not have -- came back as a working byte-stream pipe with
-    // the message boundaries silently gone. And `O_CLOEXEC` has to reach
+    // wrote `anon_fd_flags` missed: it masked the word down to the bits it
+    // knows and kept going, so a flag it does not have was ignored. And
+    // `O_DIRECT` is packet mode, not a byte stream. `O_CLOEXEC` has to reach
     // BOTH descriptors, since a half-marked pair leaks one end past
     // `execve`.
     let proc = a_process(47_387, "pipe-flags", "pipe_flags");
@@ -495,11 +493,6 @@ fn pipe2_is_held_to_the_two_flags_it_has_and_they_reach_both_ends() {
             let mut fds = a_pair();
             let free_before = lp.get_free_fd();
 
-            assert_eq!(
-                pipe2(sys, &mut fds, O_DIRECT),
-                Err(LxError::EINVAL),
-                "a pipe was given byte-stream semantics for a packet-mode ask"
-            );
             assert_eq!(
                 pipe2(sys, &mut fds, 1 << 20),
                 Err(LxError::EINVAL),
@@ -526,6 +519,42 @@ fn pipe2_is_held_to_the_two_flags_it_has_and_they_reach_both_ends() {
                 read_from(sys, fds[0] as usize, 1).await,
                 Err(LxError::EAGAIN),
                 "O_NONBLOCK never reached the read end"
+            );
+        })
+    });
+}
+
+#[test]
+fn pipe2_o_direct_hands_back_one_write_per_read() {
+    // Steam's client asks for its controller pipe with `pipe2(O_CLOEXEC |
+    // O_DIRECT)` and asserts if it fails. Packet mode: each write is one
+    // packet, a read returns at most one and drops what did not fit.
+    let proc = a_process(47_399, "pipe-packet", "pipe_packet");
+    on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            let mut fds = a_pair();
+            assert_eq!(
+                pipe2(sys, &mut fds, ANON_CLOEXEC | ANON_NONBLOCK | O_DIRECT),
+                Ok(0),
+                "pipe2(O_DIRECT) was refused"
+            );
+            let (rd, wr) = (fds[0] as usize, fds[1] as usize);
+            assert_eq!(write_to(sys, wr, b"ab").await, Ok(2));
+            assert_eq!(write_to(sys, wr, b"cde").await, Ok(3));
+            assert_eq!(
+                read_from(sys, rd, 16).await,
+                Ok(b"ab".to_vec()),
+                "a read crossed into the next packet"
+            );
+            assert_eq!(
+                read_from(sys, rd, 2).await,
+                Ok(b"cd".to_vec()),
+                "a short read did not take the head of the packet"
+            );
+            assert_eq!(
+                read_from(sys, rd, 16).await,
+                Err(LxError::EAGAIN),
+                "the tail of a short-read packet was not dropped"
             );
         })
     });
