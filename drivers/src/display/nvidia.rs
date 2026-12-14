@@ -6212,6 +6212,7 @@ impl DrmScheme for NvidiaGpu {
     }
 
     fn nouveau_gem_close(&self, handle: u32, owner_pid: u64) -> bool {
+        let _phase = crate::scheme::times::span(crate::scheme::times::GEM_CLOSE);
         // A close is where an earlier close's ring may have passed.
         gem_free_queue::reap_deferred_frees(self);
         // PRIME share-count gate. A swapchain buffer is referenced by more than
@@ -10745,6 +10746,7 @@ impl NvidiaGpu {
             }
 
             nv::NR_VM_BIND => {
+                let _phase = crate::scheme::times::span(crate::scheme::times::VM_BIND);
                 if !self.nouveau_has_uvmm(owner_pid) {
                     // `nouveau_uvmm_ioctl_vm_bind`: no uvmm, no VM_BIND --
                     // checked before the request is even read.
@@ -12022,6 +12024,7 @@ impl NvidiaGpu {
             }
 
             nv::NR_GEM_NEW => {
+                let _phase = crate::scheme::times::span(crate::scheme::times::GEM_NEW);
                 let req = unsafe { &mut *(arg as *mut nv::DrmNouveauGemNew) };
                 // VRAM or GART -- NVK's `nvkmd_nouveau_alloc_tiled_mem` picks
                 // exactly ONE:

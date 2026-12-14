@@ -84,22 +84,52 @@ pub(crate) fn profile_line() -> alloc::string::String {
 /// The distinct pids other than `me` that ALLOCATED a GEM object currently
 /// bound in `me`'s GPU address space -- Linux's "external objects" of a VM,
 /// the set `drm_gpuvm_exec_lock` walks to add a submission's implicit
-/// dependencies.
+/// dependencies -- in the order `me` bound them.
 ///
 /// `maps` is `(gem_handle, pid whose VA space holds the mapping)` and `gems`
 /// is `(gem_handle, pid that allocated it)`. A mapping of a buffer whose
 /// allocator is `me` is not external: its writes are already ordered by the
 /// one ring that issues them. A mapping whose handle no longer has an object
 /// is skipped rather than guessed at.
+///
+/// Runs on every `EXEC` of every process, so its cost is per frame. It
+/// looked each of `me`'s mappings up with a linear search of every object
+/// on the card: `M x G` steps, ~300 mappings of a zink client against a few
+/// thousand objects on the card (compositor, bar, terminal, browser and the
+/// client itself) is close to a million comparisons per submit -- a few
+/// hundred microseconds on every frame of every program, growing with each
+/// buffer anyone allocates. Now `me`'s handles are sorted once and every
+/// lookup is a binary search: `(M + G) log M`.
 pub(super) fn foreign_owners(maps: &[(u32, u64)], gems: &[(u32, u64)], me: u64) -> Vec<u64> {
+    let mut mine: Vec<u32> = maps
+        .iter()
+        .filter(|m| m.1 == me)
+        .map(|m| m.0)
+        .collect();
+    if mine.is_empty() {
+        return Vec::new();
+    }
+    mine.sort_unstable();
+    mine.dedup();
+    // The objects behind `me`'s mappings, first one per handle (what the
+    // linear search found): a stable sort keeps `gems`' order within a
+    // handle, and the dedup keeps the first of each.
+    let mut lent: Vec<(u32, u64)> = gems
+        .iter()
+        .copied()
+        .filter(|g| mine.binary_search(&g.0).is_ok())
+        .collect();
+    lent.sort_by_key(|g| g.0);
+    lent.dedup_by_key(|g| g.0);
     let mut out: Vec<u64> = Vec::new();
     for &(handle, vas_pid) in maps {
         if vas_pid != me {
             continue;
         }
-        let Some(&(_, allocator)) = gems.iter().find(|g| g.0 == handle) else {
+        let Ok(i) = lent.binary_search_by_key(&handle, |g| g.0) else {
             continue;
         };
+        let allocator = lent[i].1;
         if allocator == me || out.contains(&allocator) {
             continue;
         }
@@ -176,16 +206,28 @@ pub(super) fn wait_for_foreign_producers(dev: &NvidiaGpu, ctx_idx: u32, owner_pi
     // Both snapshots taken and the guards dropped before anything else: the
     // order documented in `nouveau_release_process` never holds `nouveau_gem`
     // across the locks below.
+    //
+    // Only this process's own mappings are copied, and only the objects
+    // behind them: copying every mapping and every object on the card was
+    // two allocations the size of the whole card on every submit.
     let maps: Vec<(u32, u64)> = dev
         .nouveau_vm_mappings
         .lock()
         .iter()
+        .filter(|m| m.owner_pid == owner_pid)
         .map(|m| (m.gem_handle, m.owner_pid))
         .collect();
+    if maps.is_empty() {
+        return;
+    }
+    let mut mine: Vec<u32> = maps.iter().map(|m| m.0).collect();
+    mine.sort_unstable();
+    mine.dedup();
     let gems: Vec<(u32, u64)> = dev
         .nouveau_gem
         .lock()
         .iter()
+        .filter(|o| mine.binary_search(&o.handle).is_ok())
         .map(|o| (o.handle, o.owner_pid))
         .collect();
     let foreign = foreign_owners(&maps, &gems, owner_pid);
@@ -307,6 +349,34 @@ mod tests {
         let maps = [(9u32, 100u64), (7u32, 100u64)];
         let gems = [(7u32, 42u64), (9u32, 43u64)];
         assert_eq!(foreign_owners(&maps, &gems, 100), alloc::vec![43, 42]);
+    }
+
+    #[test]
+    fn many_mappings_against_many_objects_name_only_the_lenders() {
+        // The shape of a real card: thousands of objects, a client with
+        // hundreds of mappings, two of them lent by other processes, bound
+        // in the order 43 then 42.
+        let me = 100u64;
+        let mut gems: Vec<(u32, u64)> = (1..4000u32).map(|h| (h, 200 + u64::from(h % 7))).collect();
+        let mut maps: Vec<(u32, u64)> = Vec::new();
+        for h in 4000..4300u32 {
+            gems.push((h, me));
+            maps.push((h, me));
+        }
+        maps.insert(10, (17, me));
+        gems.iter_mut().find(|g| g.0 == 17).unwrap().1 = 43;
+        maps.push((5, me));
+        gems.iter_mut().find(|g| g.0 == 5).unwrap().1 = 42;
+        // Another process's mappings of the same objects say nothing.
+        maps.push((6, 300));
+        assert_eq!(foreign_owners(&maps, &gems, me), alloc::vec![43, 42]);
+    }
+
+    #[test]
+    fn a_handle_listed_twice_takes_the_first_object_as_the_search_did() {
+        let maps = [(7u32, 100u64)];
+        let gems = [(7u32, 42u64), (7u32, 43u64)];
+        assert_eq!(foreign_owners(&maps, &gems, 100), alloc::vec![42]);
     }
 
     #[test]
