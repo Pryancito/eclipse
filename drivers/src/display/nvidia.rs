@@ -162,6 +162,31 @@ fn store_fence() {
     core::sync::atomic::fence(Ordering::SeqCst);
 }
 
+/// An `EXEC` on a context latched WEDGED is refused, and nothing it was to
+/// signal will ever be submitted. Release those points as errored
+/// ([`crate::scheme::syncobj::fail_point`]), as nouveau's killed channel
+/// signals its fences with an error: a waiter that asked for the point to
+/// be submitted first (`WAIT_FOR_SUBMIT`, which NVK always sets, with an
+/// INT64_MAX deadline) otherwise waited forever -- Xwayland's zink thread
+/// sat in `SYNCOBJ_WAIT` for 46 minutes and every X client hung behind it.
+fn release_failed_sigs(sig_buf: &[super::nouveau_uapi::DrmNouveauSync], count: u32, ptr: u64) {
+    use super::nouveau_uapi as nv;
+    if count == 0 || ptr == 0 {
+        return;
+    }
+    for s in sig_buf {
+        match s.flags & nv::SYNC_TYPE_MASK {
+            nv::SYNC_SYNCOBJ => {
+                crate::scheme::syncobj::fail_point(s.handle, 1, true);
+            }
+            nv::SYNC_TIMELINE_SYNCOBJ => {
+                crate::scheme::syncobj::fail_point(s.handle, s.timeline_value, false);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// `syncobj`'s fence-timeout upcall: a pending hardware fence did not land in
 /// 10 s. Route it to the GPU whose context buffer holds the landing zone.
 fn nouveau_fence_timeout_hook(
@@ -11169,6 +11194,7 @@ impl NvidiaGpu {
                                 probe_ctx,
                                 owner_pid
                             );
+                            release_failed_sigs(&sig_buf, req.sig_count, req.sig_ptr);
                             return Err(nv::ENODEV);
                         }
                     }
@@ -11555,6 +11581,7 @@ impl NvidiaGpu {
                             );
                         }
                     }
+                    release_failed_sigs(&sig_buf, req.sig_count, req.sig_ptr);
                     return Err(nv::EIO);
                 }
                 // A client running on context 0 is running on the COMPOSITOR's

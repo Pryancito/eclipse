@@ -17,6 +17,7 @@ use crate::nvme::nvme_queue::test_clock;
 
 mod binary_shape;
 mod describe_chain;
+mod fail_point;
 mod kept_fence;
 use core::cell::RefCell;
 
