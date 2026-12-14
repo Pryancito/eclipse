@@ -358,6 +358,16 @@ impl MNode {
         self.vfs.clone()
     }
 
+    /// Whether `other` is this same directory of this same mount.
+    pub fn same_node(&self, other: &MNode) -> bool {
+        Arc::ptr_eq(&self.vfs, &other.vfs)
+            && (Arc::ptr_eq(&self.inode, &other.inode)
+                || matches!(
+                    (self.inode.metadata(), other.inode.metadata()),
+                    (Ok(a), Ok(b)) if a.inode == b.inode && a.dev == b.dev
+                ))
+    }
+
     /// Take the mount at the top of what is mounted on this node off it, with
     /// everything mounted inside it, and give it back mounted nowhere.
     /// Nothing is synced: the filesystems are still mounted wherever else

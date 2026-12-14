@@ -300,10 +300,11 @@ impl Syscall<'_> {
     ///
     /// Through a **byte** pointer, so that the buffer's address carries no
     /// alignment requirement: see [`Stat64::to_bytes`].
-    fn write_stat64(&self, stat_ptr: usize, meta: Metadata) -> SysResult {
+    fn write_stat64(&self, stat_ptr: usize, mut meta: Metadata) -> SysResult {
         if stat_ptr == 0 {
             return Err(LxError::EFAULT);
         }
+        self.linux_process().view_metadata(&mut meta);
         let stat = Stat64::from(meta);
         let mut out: UserOutPtr<u8> = stat_ptr.into();
         out.write_array(&stat.to_bytes())?;

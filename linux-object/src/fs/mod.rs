@@ -824,6 +824,27 @@ fn descendants(mounts: &[MountEntry], id: usize) -> Vec<usize> {
     found
 }
 
+/// Whether the top mount at `target` is [`mount_state::LOCKED`].
+fn top_locked(mounts: &[MountEntry], target: &str) -> bool {
+    mounts
+        .iter()
+        .rev()
+        .find(|m| m.target == target)
+        .is_some_and(|m| m.state.is_locked())
+}
+
+/// Whether a mount under `path` (not at it) is [`mount_state::LOCKED`].
+fn has_locked_below(mounts: &[MountEntry], path: &str) -> bool {
+    let prefix = if path == "/" {
+        String::from("/")
+    } else {
+        alloc::format!("{}/", path)
+    };
+    mounts
+        .iter()
+        .any(|m| m.target != path && m.target.starts_with(&prefix) && m.state.is_locked())
+}
+
 pub(crate) fn remount_flags(target: &str, flags: usize, data: &str) -> LxResult<()> {
     remount_entry(&mut mnt_ns::current().table().lock(), target, flags, data)
 }
@@ -849,6 +870,10 @@ fn remount_entry(
     // rather than say rw over a volume that refuses every write. A
     // `remount,bind` changes only the mount's flags (`do_reconfigure_mnt`),
     // which Linux allows, and the filesystem still refuses the write.
+    // `can_change_locked_flags`: a flag the namespace was handed set stays.
+    if !entry.state.remount_permitted(flags, data) {
+        return Err(LxError::EPERM);
+    }
     if entry.state.is_opened_read_only()
         && flags & mount_state::MS_BIND == 0
         && !mount_state::flags_read_only(flags, data)

@@ -15,9 +15,9 @@ use linux_object::fs::{FileLike, PidFd};
 use linux_object::loader::{interp_lookup_of, ExecChain, LinuxElfLoader};
 use linux_object::process::{
     killable_on, prio_target, wait_child_any_interest, wait_child_any_reporting,
-    wait_child_interest, wait_child_reporting, Capabilities, Credentials, LinuxProcess, PrioTarget,
-    SchedFacts, SchedRequest, WaitChildren, WaitInterest, CAP_LAST_CAP, CAP_SETGID, RLIMIT_NICE,
-    RLIMIT_RTPRIO,
+    wait_child_interest, wait_child_reporting, Capabilities, Credentials, IdKind, LinuxProcess,
+    PrioTarget, SchedFacts, SchedRequest, WaitChildren, WaitInterest, CAP_LAST_CAP, CAP_SETGID,
+    RLIMIT_NICE, RLIMIT_RTPRIO,
 };
 use linux_object::signal::SigInfo;
 use linux_object::thread::{CurrentThreadExt, RobustList, ThreadExt};
@@ -560,6 +560,8 @@ struct ParentWords {
     pidfd: Option<UserOutPtr<i32>>,
     parent_tid: Option<UserOutPtr<i32>>,
     mnt_ns: Option<linux_object::fs::NsCopy>,
+    /// The user namespace a `CLONE_NEWUSER` child goes into.
+    user_ns: Option<Arc<linux_object::process::UserNamespace>>,
 }
 
 impl ParentWords {
@@ -784,6 +786,9 @@ impl Syscall<'_> {
         self.linux_process().may_start_task()?;
         words.check(self.linux_process())?;
         let new_proc = Process::fork_from(self.zircon_process())?;
+        if let Some(ns) = words.user_ns.take() {
+            new_proc.linux().enter_user_ns(ns);
+        }
         if let Some(copy) = words.mnt_ns.take() {
             new_proc.linux().enter_mnt_ns(copy);
         }
@@ -822,6 +827,9 @@ impl Syscall<'_> {
         } else {
             Process::fork_from(self.zircon_process())?
         };
+        if let Some(ns) = words.user_ns.take() {
+            new_proc.linux().enter_user_ns(ns);
+        }
         if let Some(copy) = words.mnt_ns.take() {
             new_proc.linux().enter_mnt_ns(copy);
         }
@@ -947,7 +955,7 @@ impl Syscall<'_> {
         }
         // `copy_process`: a namespace of its own and a filesystem context
         // shared with the caller cannot both be.
-        if clone_flags.contains(CloneFlags::NEWNS)
+        if clone_flags.intersects(CloneFlags::NEWNS | CloneFlags::NEWUSER)
             && clone_flags.intersects(CloneFlags::FS | CloneFlags::THREAD)
         {
             return Err(LxError::EINVAL);
@@ -1032,14 +1040,27 @@ impl Syscall<'_> {
             // that cannot be written makes no child; a `parent_tid` that
             // cannot be written costs nothing, as `kernel_clone` does not
             // look at what its `put_user` answers.
+            // `copy_creds`: a user namespace of its own first, which any
+            // process may make; the child holds every capability in it.
+            let proc = self.linux_process();
+            let user_ns = if clone_flags.contains(CloneFlags::NEWUSER) {
+                Some(proc.new_user_ns()?)
+            } else {
+                None
+            };
             // `copy_namespaces`: a mount namespace of its own needs
-            // `CAP_SYS_ADMIN`, and is the parent's copied.
+            // `CAP_SYS_ADMIN` over the user namespace the child will be in,
+            // and is the parent's copied, belonging to that one.
             let mnt_ns = if clone_flags.contains(CloneFlags::NEWNS) {
-                let proc = self.linux_process();
-                if !proc.capable(linux_object::process::CAP_SYS_ADMIN) {
+                let in_ns = user_ns.clone().unwrap_or_else(|| proc.user_ns());
+                if user_ns.is_none()
+                    && !proc
+                        .credentials()
+                        .ns_capable(&in_ns, linux_object::process::CAP_SYS_ADMIN)
+                {
                     return Err(LxError::EPERM);
                 }
-                Some(proc.copy_mnt_ns()?)
+                Some(proc.copy_mnt_ns(in_ns)?)
             } else {
                 None
             };
@@ -1051,6 +1072,7 @@ impl Syscall<'_> {
                     .contains(CloneFlags::PARENT_SETTID)
                     .then_some(parent_tid),
                 mnt_ns,
+                user_ns,
             };
             let (process, _) = if clone_flags.contains(CloneFlags::VFORK) {
                 info!("sys_clone: dispatching to sys_vfork for flags {:#x}", flags);
@@ -2757,25 +2779,29 @@ impl Syscall<'_> {
     /// `getuid` returns the real user ID of the calling process.
     pub fn sys_getuid(&self) -> SysResult {
         debug!("getuid");
-        Ok(self.linux_process().uid() as usize)
+        let lp = self.linux_process();
+        Ok(lp.view_id(IdKind::Uid, lp.uid()) as usize)
     }
 
     /// `geteuid` returns the effective user ID of the calling process.
     pub fn sys_geteuid(&self) -> SysResult {
         debug!("geteuid");
-        Ok(self.linux_process().euid() as usize)
+        let lp = self.linux_process();
+        Ok(lp.view_id(IdKind::Uid, lp.euid()) as usize)
     }
 
     /// `getgid` returns the real group ID of the calling process.
     pub fn sys_getgid(&self) -> SysResult {
         debug!("getgid");
-        Ok(self.linux_process().gid() as usize)
+        let lp = self.linux_process();
+        Ok(lp.view_id(IdKind::Gid, lp.gid()) as usize)
     }
 
     /// `getegid` returns the effective group ID of the calling process.
     pub fn sys_getegid(&self) -> SysResult {
         debug!("getegid");
-        Ok(self.linux_process().egid() as usize)
+        let lp = self.linux_process();
+        Ok(lp.view_id(IdKind::Gid, lp.egid()) as usize)
     }
 
     /// `umask` updates and returns the previous creation mask.
@@ -2785,46 +2811,60 @@ impl Syscall<'_> {
 
     /// `setuid` changes the calling process user identity.
     pub fn sys_setuid(&self, uid: usize) -> SysResult {
-        self.linux_process().set_uid(crate::intarg::set_id(uid)?)?;
+        let lp = self.linux_process();
+        lp.set_uid(lp.id_down(IdKind::Uid, crate::intarg::set_id(uid)?)?)?;
         Ok(0)
     }
 
     /// `setgid` changes the calling process group identity.
     pub fn sys_setgid(&self, gid: usize) -> SysResult {
-        self.linux_process().set_gid(crate::intarg::set_id(gid)?)?;
+        let lp = self.linux_process();
+        lp.set_gid(lp.id_down(IdKind::Gid, crate::intarg::set_id(gid)?)?)?;
         Ok(0)
     }
 
     /// `setreuid` changes the real/effective user IDs.
     pub fn sys_setreuid(&self, ruid: usize, euid: usize) -> SysResult {
-        self.linux_process().set_reuid(ruid as u32, euid as u32)?;
+        let lp = self.linux_process();
+        let down = |id: usize| lp.id_down(IdKind::Uid, id as u32);
+        lp.set_reuid(down(ruid)?, down(euid)?)?;
         Ok(0)
     }
 
     /// `setregid` changes the real/effective group IDs.
     pub fn sys_setregid(&self, rgid: usize, egid: usize) -> SysResult {
-        self.linux_process().set_regid(rgid as u32, egid as u32)?;
+        let lp = self.linux_process();
+        let down = |id: usize| lp.id_down(IdKind::Gid, id as u32);
+        lp.set_regid(down(rgid)?, down(egid)?)?;
         Ok(0)
     }
 
     /// `setresuid` changes the real/effective/saved user IDs.
     pub fn sys_setresuid(&self, ruid: usize, euid: usize, suid: usize) -> SysResult {
-        self.linux_process()
-            .set_resuid(ruid as u32, euid as u32, suid as u32)?;
+        let lp = self.linux_process();
+        let down = |id: usize| lp.id_down(IdKind::Uid, id as u32);
+        lp.set_resuid(down(ruid)?, down(euid)?, down(suid)?)?;
         Ok(0)
     }
 
     /// `setresgid` changes the real/effective/saved group IDs.
     pub fn sys_setresgid(&self, rgid: usize, egid: usize, sgid: usize) -> SysResult {
-        self.linux_process()
-            .set_resgid(rgid as u32, egid as u32, sgid as u32)?;
+        let lp = self.linux_process();
+        let down = |id: usize| lp.id_down(IdKind::Gid, id as u32);
+        lp.set_resgid(down(rgid)?, down(egid)?, down(sgid)?)?;
         Ok(0)
     }
 
     /// `getgroups` returns supplementary group IDs.
     pub fn sys_getgroups(&self, size: usize, mut list: UserOutPtr<u32>) -> SysResult {
         let size = crate::intarg::groups_size(size, false)?;
-        let groups = self.linux_process().groups();
+        let lp = self.linux_process();
+        let ns = lp.user_ns();
+        let groups: Vec<u32> = lp
+            .groups()
+            .into_iter()
+            .map(|g| ns.up_or_overflow(IdKind::Gid, g))
+            .collect();
         if size == 0 {
             return Ok(groups.len());
         }
@@ -2841,7 +2881,11 @@ impl Syscall<'_> {
         // `ns_capable(CAP_SETGID)`. Asked through the same predicate
         // `capget` publishes, so a program that reads its own set and a
         // program that just calls get the same answer.
-        if !self.linux_process().capable(CAP_SETGID) {
+        // and `userns_may_setgroups()`: a namespace whose gid map is
+        // written and whose `setgroups` file does not say `deny`.
+        let lp = self.linux_process();
+        let ns = lp.user_ns();
+        if !lp.credentials().own_capable(CAP_SETGID) || !ns.may_setgroups() {
             return Err(LxError::EPERM);
         }
         let size = crate::intarg::groups_size(size, true)?;
@@ -2850,8 +2894,11 @@ impl Syscall<'_> {
         } else {
             list.read_array(size)?
         };
-        let groups = crate::intarg::groups_list(groups)?;
-        self.linux_process().set_groups(groups);
+        let groups = crate::intarg::groups_list(groups)?
+            .into_iter()
+            .map(|g| ns.down(IdKind::Gid, g).ok_or(LxError::EINVAL))
+            .collect::<Result<Vec<_>, _>>()?;
+        lp.set_groups(groups);
         Ok(0)
     }
 
@@ -3069,9 +3116,9 @@ impl Syscall<'_> {
             ruid, euid, suid
         );
         let creds = self.linux_process().credentials();
-        ruid.write(creds.ruid)?;
-        euid.write(creds.euid)?;
-        suid.write(creds.suid)?;
+        ruid.write(creds.user_ns.up_or_overflow(IdKind::Uid, creds.ruid))?;
+        euid.write(creds.user_ns.up_or_overflow(IdKind::Uid, creds.euid))?;
+        suid.write(creds.user_ns.up_or_overflow(IdKind::Uid, creds.suid))?;
         Ok(0)
     }
 
@@ -3087,9 +3134,9 @@ impl Syscall<'_> {
             rgid, egid, sgid
         );
         let creds = self.linux_process().credentials();
-        rgid.write(creds.rgid)?;
-        egid.write(creds.egid)?;
-        sgid.write(creds.sgid)?;
+        rgid.write(creds.user_ns.up_or_overflow(IdKind::Gid, creds.rgid))?;
+        egid.write(creds.user_ns.up_or_overflow(IdKind::Gid, creds.egid))?;
+        sgid.write(creds.user_ns.up_or_overflow(IdKind::Gid, creds.sgid))?;
         Ok(0)
     }
 
@@ -3099,13 +3146,17 @@ impl Syscall<'_> {
         // Truncated to a `uid_t` the way the syscall boundary does, so the
         // `-1` a program writes reaches the rule as the `(uid_t)-1` that
         // `uid_valid()` rejects, whatever the register width.
-        Ok(self.linux_process().set_fsuid(fsuid as u32) as usize)
+        let lp = self.linux_process();
+        let old = lp.set_fsuid(lp.id_down_or_none(IdKind::Uid, fsuid as u32));
+        Ok(lp.view_id(IdKind::Uid, old) as usize)
     }
 
     /// `setfsgid` sets the group ID used for filesystem checks.
     pub fn sys_setfsgid(&self, fsgid: usize) -> SysResult {
         debug!("setfsgid: fsgid={}", fsgid);
-        Ok(self.linux_process().set_fsgid(fsgid as u32) as usize)
+        let lp = self.linux_process();
+        let old = lp.set_fsgid(lp.id_down_or_none(IdKind::Gid, fsgid as u32));
+        Ok(lp.view_id(IdKind::Gid, old) as usize)
     }
 }
 
@@ -3603,20 +3654,7 @@ mod comm_from_path_tests {
 }
 
 #[cfg(test)]
-mod keepcaps_tests {
-    //! `prctl(PR_SET_KEEPCAPS)`'s argument.
-
-    use super::*;
-
-    /// 0 and 1 and nothing else, unlike the "nonzero" boolean options.
-    #[test]
-    fn keepcaps_takes_zero_or_one_and_nothing_else() {
-        assert_eq!(keepcaps_arg(0), Ok(false));
-        assert_eq!(keepcaps_arg(1), Ok(true));
-        assert_eq!(keepcaps_arg(2), Err(LxError::EINVAL));
-        assert_eq!(keepcaps_arg(usize::MAX), Err(LxError::EINVAL));
-    }
-}
+mod keepcaps_tests;
 
 #[cfg(test)]
 mod wait4_finish_tests {
@@ -3694,83 +3732,7 @@ mod sched_attr_flag_tests;
 mod sched_attr_tests;
 
 #[cfg(test)]
-mod setpgid_argument_tests {
-    //! The two signed arguments of `setpgid(2)` and the pid argument of
-    //! `getpgid`/`getsid`. All three used to take a `usize`, so the sign a
-    //! `pid_t` carries was gone before anything looked at it.
-
-    use super::{resolve_pid_arg, setpgid_args};
-    use linux_object::error::LxError;
-
-    const ME: u64 = 100;
-
-    #[test]
-    fn a_zero_pid_means_the_caller_and_a_zero_pgid_a_group_of_its_own() {
-        assert_eq!(setpgid_args(ME, 0, 0), Ok((ME, ME)));
-        assert_eq!(resolve_pid_arg(ME, 0), Ok(ME));
-    }
-
-    #[test]
-    fn a_zero_pgid_names_the_target_not_the_caller() {
-        // `setpgid(child, 0)` makes the CHILD a group leader. Resolving the
-        // zero against the caller would have filed the child under the
-        // shell's own group instead -- the shell's Ctrl-C would then reach it
-        // for as long as it lived.
-        assert_eq!(setpgid_args(ME, 42, 0), Ok((42, 42)));
-    }
-
-    /// `if (pgid < 0) return -EINVAL`, and it is the FIRST thing `do_setpgid`
-    /// does. Read as a `usize` the number arrived sign-extended, so this was
-    /// `setpgid(0, 0xffff_ffff_ffff_ffff)` returning success: the caller left
-    /// every real process group, and no signal sent to any group could reach
-    /// it again.
-    #[test]
-    fn a_negative_group_is_refused_instead_of_becoming_a_huge_one() {
-        assert_eq!(setpgid_args(ME, 0, -1), Err(LxError::EINVAL));
-        assert_eq!(setpgid_args(ME, 0, i32::MIN), Err(LxError::EINVAL));
-    }
-
-    /// And it is refused before the pid is looked at, so a caller cannot tell
-    /// a bad group from a missing process by which error comes back.
-    #[test]
-    fn the_group_is_judged_before_the_process_is_looked_up() {
-        assert_eq!(setpgid_args(ME, -7, -1), Err(LxError::EINVAL));
-        assert_eq!(setpgid_args(ME, -7, 0), Err(LxError::ESRCH));
-    }
-
-    /// The two halves of the answer are "which process" and "into which
-    /// group", and they are not the same number.
-    ///
-    /// Every other case here asks for `pgid == 0`, where the group *is* the
-    /// target, so the two are equal and swapping them is invisible: the pair
-    /// came back the wrong way round and passed green. A shell filing a job
-    /// into an existing job's group -- `setpgid(child, leader)`, which is how
-    /// a pipeline is built -- is the ordinary call where they differ, and
-    /// reversing it would make the leader join the new child's group instead.
-    #[test]
-    fn the_process_and_the_group_are_not_interchangeable() {
-        assert_eq!(setpgid_args(ME, 42, 7), Ok((42, 7)));
-        // Including when the caller is the one being moved.
-        assert_eq!(setpgid_args(ME, 0, 7), Ok((ME, 7)));
-    }
-
-    /// A negative pid names no process: `find_task_by_vpid` can only fail.
-    /// It used to name `0xffff_ffff_ffff_ffff`, which no process has either
-    /// -- but `getpgid(-1)` is meant to say ESRCH, and `setpgid(-1, 0)` would
-    /// have gone looking for a process to make a group leader.
-    #[test]
-    fn a_negative_pid_is_no_process() {
-        assert_eq!(resolve_pid_arg(ME, -1), Err(LxError::ESRCH));
-        assert_eq!(resolve_pid_arg(ME, i32::MIN), Err(LxError::ESRCH));
-        assert_eq!(setpgid_args(ME, -1, 0), Err(LxError::ESRCH));
-    }
-
-    #[test]
-    fn a_positive_pid_is_itself() {
-        assert_eq!(resolve_pid_arg(ME, 1), Ok(1));
-        assert_eq!(resolve_pid_arg(ME, i32::MAX), Ok(i32::MAX as u64));
-    }
-}
+mod setpgid_argument_tests;
 
 #[cfg(test)]
 mod failed_exec_exit_tests {
@@ -3794,59 +3756,7 @@ mod failed_exec_exit_tests {
 mod nanosleep_rem_tests;
 
 #[cfg(test)]
-mod setaffinity_migration_tests {
-    //! `sched_setaffinity(2)` promises the caller is off a forbidden CPU by the
-    //! time it returns; [`must_leave_this_cpu`] is the decision.
-
-    use super::*;
-
-    /// Pinning yourself to the CPU you are already on moves nobody.
-    #[test]
-    fn a_mask_that_still_allows_this_cpu_moves_nobody() {
-        assert!(!must_leave_this_cpu(true, 0b0001, 0));
-        assert!(!must_leave_this_cpu(true, 0b0110, 1));
-        assert!(!must_leave_this_cpu(true, 0b0110, 2));
-        assert!(!must_leave_this_cpu(true, u64::MAX, 63));
-    }
-
-    /// Pinning yourself away from it is the case the man page names, and the
-    /// case that used to keep running on a CPU the mask forbids.
-    #[test]
-    fn pinning_yourself_off_this_cpu_takes_you_off_it() {
-        assert!(must_leave_this_cpu(true, 0b0010, 0));
-        assert!(must_leave_this_cpu(true, 0b0110, 0));
-        assert!(must_leave_this_cpu(true, 1 << 63, 0));
-        assert!(must_leave_this_cpu(true, 0b0001, 1));
-    }
-
-    /// Re-pinning somebody else never yields *here*: it is not this thread's
-    /// CPU that the mask talks about, and this thread did nothing wrong.
-    #[test]
-    fn re_pinning_a_third_party_never_yields_on_this_cpu() {
-        assert!(!must_leave_this_cpu(false, 0b0010, 0));
-        assert!(!must_leave_this_cpu(false, 0, 0));
-        assert!(!must_leave_this_cpu(false, 0b0001, 1));
-        // Not even the unrepresentable CPU, which for ourselves does yield.
-        assert!(!must_leave_this_cpu(
-            false,
-            u64::MAX,
-            kernel_hal::config::MAX_CORE_NUM
-        ));
-    }
-
-    /// A CPU the mask cannot name is not in the mask, so it is one to leave.
-    /// The range guard must not turn that into "stay".
-    #[test]
-    fn a_cpu_no_mask_can_name_is_a_cpu_to_leave() {
-        let over = kernel_hal::config::MAX_CORE_NUM;
-        assert!(must_leave_this_cpu(true, u64::MAX, over));
-        assert!(must_leave_this_cpu(true, u64::MAX, over + 7));
-        // And the last representable one is still decided by the mask, not by
-        // the guard: an off-by-one in it would show up right here.
-        assert!(!must_leave_this_cpu(true, 1 << (over - 1), over - 1));
-        assert!(must_leave_this_cpu(true, 1 << (over - 2), over - 1));
-    }
-}
+mod setaffinity_migration_tests;
 
 #[cfg(test)]
 mod benches;
@@ -3873,7 +3783,6 @@ const UNSUPPORTED_CLONE_NS: CloneFlags = CloneFlags::from_bits_truncate(
     CloneFlags::NEWCGROUP.bits()
         | CloneFlags::NEWUTS.bits()
         | CloneFlags::NEWIPC.bits()
-        | CloneFlags::NEWUSER.bits()
         | CloneFlags::NEWPID.bits()
         | CloneFlags::NEWNET.bits(),
 );

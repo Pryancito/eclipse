@@ -167,7 +167,9 @@ impl World {
 fn a_bind_of_a_mount_shows_its_files_and_umount_takes_it_down() {
     let w = world();
     w.mount("srcA", "/a", fs_with("x"));
-    bind_from(&w.root, &w.table, "/a", "/b").unwrap();
+    bind_from(&w.root, &w.table, "/a", "/b")
+        .map(|_| ())
+        .unwrap();
     assert!(w.shows("/b", "x"));
     assert_eq!(w.at("/b"), ["srcA"], "the line names the origin's source");
 
@@ -183,7 +185,9 @@ fn a_mount_on_a_mount_goes_on_top_and_umount_uncovers_the_one_below() {
     let w = world();
     w.mount("first", "/a", fs_with("x"));
     w.mount("second", "/c", fs_with("y"));
-    bind_from(&w.root, &w.table, "/c", "/a").unwrap();
+    bind_from(&w.root, &w.table, "/c", "/a")
+        .map(|_| ())
+        .unwrap();
     assert!(w.shows("/a", "y") && !w.shows("/a", "x"));
     assert_eq!(w.at("/a"), ["first", "second"]);
     {
@@ -338,7 +342,7 @@ fn what_is_not_a_mount_cannot_be_unmounted_or_moved() {
             Err(LxError::ENOENT)
         );
         assert_eq!(
-            bind_from(&w.root, &w.table, path, "/c"),
+            bind_from(&w.root, &w.table, path, "/c").map(|_| ()),
             Err(LxError::ENOENT)
         );
     }
@@ -381,7 +385,9 @@ fn with_d() -> World {
 #[test]
 fn a_bind_of_a_plain_directory_shows_it_and_nothing_else_of_its_mount() {
     let w = with_d();
-    bind_from(&w.root, &w.table, "/a/d", "/b").unwrap();
+    bind_from(&w.root, &w.table, "/a/d", "/b")
+        .map(|_| ())
+        .unwrap();
     assert!(w.shows("/b", "x") && w.shows("/b", "e"));
     assert!(!w.shows("/b", "out"), "it shows the whole mount");
     let line = line_at(&w, "/b");
@@ -409,7 +415,9 @@ fn a_bind_of_a_plain_directory_shows_it_and_nothing_else_of_its_mount() {
 #[test]
 fn dot_dot_from_a_bind_of_a_directory_is_where_it_is_mounted() {
     let w = with_d();
-    bind_from(&w.root, &w.table, "/a/d", "/b").unwrap();
+    bind_from(&w.root, &w.table, "/a/d", "/b")
+        .map(|_| ())
+        .unwrap();
     for up in ["/b/..", "/b/e/../.."].iter() {
         let at = resolve_from(&w.root, up).unwrap();
         assert!(at.is_same_node(&w.root), "{} is not /", up);
@@ -423,8 +431,12 @@ fn dot_dot_from_a_bind_of_a_directory_is_where_it_is_mounted() {
 #[test]
 fn a_bind_of_a_directory_inside_a_bind_has_the_two_roots_joined() {
     let w = with_d();
-    bind_from(&w.root, &w.table, "/a/d", "/b").unwrap();
-    bind_from(&w.root, &w.table, "/b/e", "/c").unwrap();
+    bind_from(&w.root, &w.table, "/a/d", "/b")
+        .map(|_| ())
+        .unwrap();
+    bind_from(&w.root, &w.table, "/b/e", "/c")
+        .map(|_| ())
+        .unwrap();
     let line = line_at(&w, "/c");
     assert_eq!((line.source.as_str(), line.root.as_str()), ("srcA", "/d/e"));
     resolve_from(&w.root, "/c")
@@ -438,7 +450,9 @@ fn a_bind_of_a_directory_inside_a_bind_has_the_two_roots_joined() {
 fn a_plain_bind_does_not_carry_the_mounts_inside_the_directory() {
     let w = with_d();
     w.mount("inner", "/a/d/e", fs_with("z"));
-    bind_from(&w.root, &w.table, "/a/d", "/b").unwrap();
+    bind_from(&w.root, &w.table, "/a/d", "/b")
+        .map(|_| ())
+        .unwrap();
     assert!(w.shows("/b", "e"));
     assert!(!w.shows("/b/e", "z"), "the mount at /a/d/e came along");
     assert!(w.shows("/a/d/e", "z"));
@@ -447,7 +461,9 @@ fn a_plain_bind_does_not_carry_the_mounts_inside_the_directory() {
 #[test]
 fn umount_of_a_bind_of_a_directory_leaves_the_directory() {
     let w = with_d();
-    bind_from(&w.root, &w.table, "/a/d", "/b").unwrap();
+    bind_from(&w.root, &w.table, "/a/d", "/b")
+        .map(|_| ())
+        .unwrap();
     umount_from(&w.root, &w.table, "/b", 0).unwrap();
     assert!(!w.shows("/b", "x"));
     assert!(w.at("/b").is_empty());
@@ -457,7 +473,9 @@ fn umount_of_a_bind_of_a_directory_leaves_the_directory() {
 #[test]
 fn a_moved_bind_of_a_directory_keeps_its_root() {
     let w = with_d();
-    bind_from(&w.root, &w.table, "/a/d", "/b").unwrap();
+    bind_from(&w.root, &w.table, "/a/d", "/b")
+        .map(|_| ())
+        .unwrap();
     move_from(&w.root, &w.table, "/b", "/c").unwrap();
     assert!(w.shows("/c", "x") && !w.shows("/b", "x"));
     assert_eq!(line_at(&w, "/c").root, "/d");
@@ -466,7 +484,7 @@ fn a_moved_bind_of_a_directory_keeps_its_root() {
 #[test]
 fn the_root_itself_can_be_bound_and_shows_nothing_mounted_in_it() {
     let w = with_d();
-    bind_from(&w.root, &w.table, "/", "/p").unwrap();
+    bind_from(&w.root, &w.table, "/", "/p").map(|_| ()).unwrap();
     assert!(w.shows("/p", "a") && w.shows("/p", "b"));
     assert!(!w.shows("/p/a", "out"), "the mount at /a came along");
     let line = line_at(&w, "/p");
@@ -480,7 +498,9 @@ fn the_root_itself_can_be_bound_and_shows_nothing_mounted_in_it() {
 fn a_directory_bound_onto_itself_becomes_a_mount_point_and_shows_the_same() {
     // `mount --bind dir dir`, the usual way to make a directory a mount point.
     let w = with_d();
-    bind_from(&w.root, &w.table, "/a/d", "/a/d").unwrap();
+    bind_from(&w.root, &w.table, "/a/d", "/a/d")
+        .map(|_| ())
+        .unwrap();
     assert!(w.shows("/a/d", "x"));
     assert!(mount_holder_from(&w.root, "/a/d").unwrap().is_some());
     assert_eq!(line_at(&w, "/a/d").root, "/d");
@@ -502,17 +522,17 @@ fn a_bind_needs_a_directory_on_both_sides() {
         .unwrap();
     drop(f);
     assert_eq!(
-        bind_from(&w.root, &w.table, "/a/d/x", "/b"),
+        bind_from(&w.root, &w.table, "/a/d/x", "/b").map(|_| ()),
         Err(LxError::ENOTDIR),
         "a file bound onto a directory"
     );
     assert_eq!(
-        bind_from(&w.root, &w.table, "/a/d", "/p/f"),
+        bind_from(&w.root, &w.table, "/a/d", "/p/f").map(|_| ()),
         Err(LxError::ENOTDIR),
         "a directory bound onto a file"
     );
     assert_eq!(
-        bind_from(&w.root, &w.table, "/a/d/nowhere", "/b"),
+        bind_from(&w.root, &w.table, "/a/d/nowhere", "/b").map(|_| ()),
         Err(LxError::ENOENT)
     );
     assert!(!w.shows("/b", "x"));
@@ -535,7 +555,9 @@ fn with_d_as(options: &str) -> World {
 #[test]
 fn a_bind_is_what_the_mount_it_is_taken_from_is() {
     let w = with_d_as("rw,nosuid,nodev,noexec,size=1m");
-    bind_from(&w.root, &w.table, "/a/d", "/b").unwrap();
+    bind_from(&w.root, &w.table, "/a/d", "/b")
+        .map(|_| ())
+        .unwrap();
     let line = line_at(&w, "/b");
     assert_eq!(line.options, "rw,nosuid,nodev,noexec,relatime,size=1m");
     assert!(line.state.is_nosuid(), "nosuid");
@@ -547,7 +569,9 @@ fn a_bind_is_what_the_mount_it_is_taken_from_is() {
 #[test]
 fn a_bind_of_a_read_only_mount_cannot_be_written_through() {
     let w = with_d_as("ro");
-    bind_from(&w.root, &w.table, "/a/d", "/b").unwrap();
+    bind_from(&w.root, &w.table, "/a/d", "/b")
+        .map(|_| ())
+        .unwrap();
     assert_eq!(line_at(&w, "/b").options, "ro,relatime");
     let b = resolve_from(&w.root, "/b").unwrap();
     assert_eq!(
@@ -561,7 +585,9 @@ fn a_bind_of_a_read_only_mount_cannot_be_written_through() {
 #[test]
 fn a_remount_of_a_bind_changes_the_bind_and_not_its_mount() {
     let w = with_d_as("rw,nosuid");
-    bind_from(&w.root, &w.table, "/a/d", "/b").unwrap();
+    bind_from(&w.root, &w.table, "/a/d", "/b")
+        .map(|_| ())
+        .unwrap();
     remount_entry(
         &mut w.table.lock(),
         "/b",
@@ -582,8 +608,12 @@ fn a_remount_of_a_bind_changes_the_bind_and_not_its_mount() {
 #[test]
 fn a_bind_of_a_bind_takes_the_flags_on() {
     let w = with_d_as("rw,noexec");
-    bind_from(&w.root, &w.table, "/a/d", "/b").unwrap();
-    bind_from(&w.root, &w.table, "/b", "/c").unwrap();
+    bind_from(&w.root, &w.table, "/a/d", "/b")
+        .map(|_| ())
+        .unwrap();
+    bind_from(&w.root, &w.table, "/b", "/c")
+        .map(|_| ())
+        .unwrap();
     let line = line_at(&w, "/c");
     assert_eq!(
         (line.options.as_str(), line.root.as_str()),
@@ -595,7 +625,9 @@ fn a_bind_of_a_bind_takes_the_flags_on() {
 #[test]
 fn a_bind_of_a_whole_mount_takes_its_flags() {
     let w = with_d_as("rw,nosuid,nodev");
-    bind_from(&w.root, &w.table, "/a", "/b").unwrap();
+    bind_from(&w.root, &w.table, "/a", "/b")
+        .map(|_| ())
+        .unwrap();
     let line = line_at(&w, "/b");
     assert_eq!(line.options, "rw,nosuid,nodev,relatime");
     assert!(line.state.is_nosuid() && line.state.is_nodev());
@@ -607,7 +639,9 @@ fn a_bind_of_a_whole_mount_takes_its_flags() {
 fn a_bind_from_where_no_mount_is_listed_is_a_plain_one() {
     let w = with_d();
     w.table.lock().clear();
-    bind_from(&w.root, &w.table, "/a/d", "/b").unwrap();
+    bind_from(&w.root, &w.table, "/a/d", "/b")
+        .map(|_| ())
+        .unwrap();
     let line = line_at(&w, "/b");
     assert_eq!(
         (
@@ -708,7 +742,9 @@ fn a_filesystem_that_keeps_no_access_times_is_mounted_noatime() {
         .unwrap()
         .create("d", FileType::Dir, 0o755)
         .unwrap();
-    bind_from(&w.root, &w.table, "/a/d", "/b").unwrap();
+    bind_from(&w.root, &w.table, "/a/d", "/b")
+        .map(|_| ())
+        .unwrap();
     let bind = line_at(&w, "/b");
     assert_eq!(bind.state.statfs_flags() & 0x1c00, 0x400, "the bind");
     assert_eq!(bind.options, "rw,noatime");
@@ -764,7 +800,9 @@ fn a_bind_of_a_strictatime_mount_is_strictatime() {
         .unwrap()
         .create("d", FileType::Dir, 0o755)
         .unwrap();
-    bind_from(&w.root, &w.table, "/a/d", "/b").unwrap();
+    bind_from(&w.root, &w.table, "/a/d", "/b")
+        .map(|_| ())
+        .unwrap();
     let bind = line_at(&w, "/b");
     assert_eq!(bind.options, "rw");
     assert_eq!(bind.state.statfs_flags() & 0x1c00, 0, "no atime bit");

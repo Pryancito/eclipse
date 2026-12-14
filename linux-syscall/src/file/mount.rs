@@ -21,7 +21,11 @@ use linux_object::process::CAP_SYS_ADMIN;
 /// Ahead of everything else, so an unprivileged caller cannot even learn from
 /// the error code whether a path exists.
 fn may_mount(syscall: &Syscall<'_>) -> linux_object::error::LxResult<()> {
-    if syscall.linux_process().capable(CAP_SYS_ADMIN) {
+    let proc = syscall.linux_process();
+    if proc
+        .credentials()
+        .ns_capable(proc.mnt_ns().user_ns(), CAP_SYS_ADMIN)
+    {
         Ok(())
     } else {
         Err(LxError::EPERM)
@@ -171,6 +175,8 @@ mod bind_tests;
 /// Mount namespaces and `pivot_root`, by bubblewrap's sequence.
 #[cfg(test)]
 mod ns_tests;
+#[cfg(test)]
+mod userns_tests;
 
 #[cfg(test)]
 mod tests {

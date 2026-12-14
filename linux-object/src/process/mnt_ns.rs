@@ -19,19 +19,22 @@ impl LinuxProcess {
     /// Move into a mount namespace of its own, a copy of the one it is in
     /// (`unshare(CLONE_NEWNS)`).
     pub fn unshare_mnt_ns(&self) -> crate::error::LxResult<()> {
-        let copy = self.copy_mnt_ns()?;
+        let copy = self.copy_mnt_ns(self.user_ns())?;
         self.enter_mnt_ns(copy);
         Ok(())
     }
 
     /// A copy of the mount namespace it is in, for itself or for a child
-    /// (`clone(CLONE_NEWNS)`).
-    pub fn copy_mnt_ns(&self) -> crate::error::LxResult<crate::fs::NsCopy> {
+    /// (`clone(CLONE_NEWNS)`), belonging to the user namespace `user_ns`.
+    pub fn copy_mnt_ns(
+        &self,
+        user_ns: Arc<super::UserNamespace>,
+    ) -> crate::error::LxResult<crate::fs::NsCopy> {
         let root = self.root_inode();
         let node = (&*root as &dyn core::any::Any)
             .downcast_ref::<rcore_fs_mountfs::MNode>()
             .ok_or(crate::error::LxError::EINVAL)?;
-        self.mnt_ns().copy(node)
+        self.mnt_ns().copy(node, user_ns)
     }
 
     /// Move into `copy`, a copy of the namespace it is in (or of its

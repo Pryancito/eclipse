@@ -47,20 +47,20 @@ fn a_flag_it_does_not_know_is_einval_before_anything_else() {
 }
 
 /// The answer bubblewrap and glycin are built on (see the `Sys::UNSHARE`
-/// arm): every namespace but the mount one, `CLONE_NEWTIME` included, is
-/// still `ENOSYS`, alone or with other flags.
+/// arm): every namespace but the mount and user ones, `CLONE_NEWTIME`
+/// included, is still `ENOSYS`, alone or with other flags.
 #[test]
 fn a_namespace_is_still_enosys() {
     for bits in [
-        CloneFlags::NEWNS.bits() | CloneFlags::NEWUSER.bits(),
+        CloneFlags::NEWNS.bits() | CloneFlags::NEWUTS.bits(),
+        CloneFlags::NEWUSER.bits() | CloneFlags::NEWPID.bits(),
         CloneFlags::NEWCGROUP.bits(),
         CloneFlags::NEWUTS.bits(),
         CloneFlags::NEWIPC.bits(),
-        CloneFlags::NEWUSER.bits(),
         CloneFlags::NEWPID.bits(),
         CloneFlags::NEWNET.bits(),
         0x80,
-        CloneFlags::NEWUSER.bits() | CloneFlags::FS.bits(),
+        CloneFlags::NEWIPC.bits() | CloneFlags::FS.bits(),
     ] {
         assert_eq!(
             unshare_plan(bits, ALONE),
@@ -201,7 +201,7 @@ mod through_the_syscall {
                     0
                 );
                 assert_eq!(
-                    unshare(sys, CloneFlags::NEWUSER.bits()).await,
+                    unshare(sys, CloneFlags::NEWUTS.bits()).await,
                     -(LxError::ENOSYS as isize)
                 );
                 assert_eq!(unshare(sys, 0x8000_0000).await, -(LxError::EINVAL as isize));

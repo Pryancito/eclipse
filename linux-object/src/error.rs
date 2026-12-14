@@ -127,6 +127,9 @@ pub enum LxError {
     /// return it when `l_whence` + `l_start` + `l_len` resolve to a range
     /// that will not fit an `off_t`.
     EOVERFLOW = 75,
+    /// Too many users: `clone`/`unshare` of a user namespace nested past
+    /// 32 levels.
+    EUSERS = 87,
     /// Socket operation on non-socket
     ENOTSOCK = 88,
     /// Protocol not available
@@ -246,6 +249,7 @@ impl LxError {
             77 => EBADFD,
             80 => ELIBBAD,
             75 => EOVERFLOW,
+            87 => EUSERS,
             88 => ENOTSOCK,
             92 => ENOPROTOOPT,
             93 => EPROTONOSUPPORT,
@@ -322,6 +326,7 @@ impl fmt::Display for LxError {
             ENAMETOOLONG => "File name too long",
             ENOLCK => "No record locks available",
             EOVERFLOW => "Value too large for defined data type",
+            EUSERS => "Too many users",
             ENOSYS => "Function not implemented",
             ENOTEMPTY => "Directory not empty",
             ELOOP => "Too many symbolic links encountered",
@@ -649,6 +654,7 @@ mod errno_tests {
                 | LxError::EREMOTE
                 | LxError::ETIME
                 | LxError::EOVERFLOW
+                | LxError::EUSERS
                 | LxError::EPROTO
                 | LxError::EBADFD
                 | LxError::ELIBBAD

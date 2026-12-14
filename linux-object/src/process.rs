@@ -49,6 +49,9 @@ mod child_usage;
 mod chown;
 mod cwd;
 mod mnt_ns;
+mod ns_ids;
+mod user_ns;
+pub use user_ns::{IdKind, UserNamespace, OVERFLOW_ID};
 mod orphan_group;
 pub use census::*;
 use child_usage::child_cpu;
@@ -194,6 +197,9 @@ pub struct Credentials {
     /// The capability sets, which every privilege check asks
     /// ([`Credentials::capable`]) and the `set*uid` calls and `execve` move.
     pub caps: Capabilities,
+    /// The user namespace they are in: which ids the process sees, and where
+    /// its capabilities count ([`UserNamespace`]).
+    pub user_ns: Arc<UserNamespace>,
 }
 
 impl Credentials {
@@ -229,6 +235,7 @@ impl Default for Credentials {
             groups: vec![ROOT_UID],
             umask: 0o022,
             caps: Capabilities::ROOT,
+            user_ns: UserNamespace::initial(),
         }
     }
 }
@@ -660,6 +667,7 @@ impl NewChild for Process {
         let new_linux_proc = LinuxProcess {
             root_inode: RwLock::new(linux_parent.root_inode()),
             mnt_ns: RwLock::new(linux_parent.mnt_ns()),
+            own_user_ns: AtomicBool::new(linux_parent.own_user_ns.load(Ordering::Relaxed)),
             parent: Mutex::new(Arc::downgrade(parent)),
             vt: linux_parent.vt,
             exit_path: ExitPathSummary::default(),
@@ -1300,6 +1308,10 @@ pub struct LinuxProcess {
     /// The mount namespace it is in: whose tree its paths walk and whose
     /// table `mount(2)` and `/proc/self/mountinfo` read.
     mnt_ns: RwLock<Arc<crate::fs::MountNamespace>>,
+    /// Its credentials are in a user namespace other than the initial one,
+    /// so the ids it is shown are translated ([`Self::view_metadata`]).
+    /// Kept beside them so a `stat` outside one asks no lock.
+    own_user_ns: AtomicBool,
     /// Parent process.
     ///
     /// MUTABLE, because a process can be re-parented: when its parent dies,
@@ -1953,6 +1965,7 @@ impl LinuxProcess {
         LinuxProcess {
             root_inode: RwLock::new(root_inode),
             mnt_ns: RwLock::new(crate::fs::MountNamespace::initial()),
+            own_user_ns: AtomicBool::new(false),
             parent: Mutex::new(Weak::default()),
             vt,
             exit_path: ExitPathSummary::default(),
@@ -3353,11 +3366,7 @@ impl LinuxProcess {
         if Self::check_requested_access(granted, requested) {
             return Ok(());
         }
-        let caps = if use_effective {
-            creds.caps
-        } else {
-            creds.caps.for_access(creds.ruid)
-        };
+        let caps = creds.dac_caps(use_effective);
         let read_search = caps.has(CAP_DAC_READ_SEARCH);
         let overridden = if is_dir {
             (requested & ACCESS_WRITE == 0 && read_search) || caps.has(CAP_DAC_OVERRIDE)
@@ -3799,7 +3808,7 @@ impl LinuxProcess {
     pub fn set_uid(&self, uid: u32) -> LxResult {
         let mut inner = self.inner.lock();
         let before = inner.ids();
-        let privileged = inner.credentials.capable(CAP_SETUID);
+        let privileged = inner.credentials.own_capable(CAP_SETUID);
         if privileged {
             inner.credentials.ruid = uid;
             inner.credentials.euid = uid;
@@ -3820,7 +3829,7 @@ impl LinuxProcess {
     pub fn set_gid(&self, gid: u32) -> LxResult {
         let mut inner = self.inner.lock();
         let before = inner.ids();
-        let privileged = inner.credentials.capable(CAP_SETGID);
+        let privileged = inner.credentials.own_capable(CAP_SETGID);
         if privileged {
             inner.credentials.rgid = gid;
             inner.credentials.egid = gid;
@@ -3841,7 +3850,7 @@ impl LinuxProcess {
     pub fn set_reuid(&self, ruid: u32, euid: u32) -> LxResult {
         let mut inner = self.inner.lock();
         let before = inner.ids();
-        let privileged = inner.credentials.capable(CAP_SETUID);
+        let privileged = inner.credentials.own_capable(CAP_SETUID);
         if !privileged {
             if ruid != NO_ID
                 && !Self::set_real_allowed(inner.credentials.ruid, inner.credentials.euid, ruid)
@@ -3870,7 +3879,7 @@ impl LinuxProcess {
     pub fn set_regid(&self, rgid: u32, egid: u32) -> LxResult {
         let mut inner = self.inner.lock();
         let before = inner.ids();
-        let privileged = inner.credentials.capable(CAP_SETGID);
+        let privileged = inner.credentials.own_capable(CAP_SETGID);
         if !privileged {
             if rgid != NO_ID
                 && !Self::set_real_allowed(inner.credentials.rgid, inner.credentials.egid, rgid)
@@ -3899,7 +3908,7 @@ impl LinuxProcess {
     pub fn set_resuid(&self, ruid: u32, euid: u32, suid: u32) -> LxResult {
         let mut inner = self.inner.lock();
         let before = inner.ids();
-        let privileged = inner.credentials.capable(CAP_SETUID);
+        let privileged = inner.credentials.own_capable(CAP_SETUID);
         if !privileged {
             for uid in [ruid, euid, suid] {
                 if uid != NO_ID && !Self::allowed_uid(&inner.credentials, uid) {
@@ -3924,7 +3933,7 @@ impl LinuxProcess {
     pub fn set_resgid(&self, rgid: u32, egid: u32, sgid: u32) -> LxResult {
         let mut inner = self.inner.lock();
         let before = inner.ids();
-        let privileged = inner.credentials.capable(CAP_SETGID);
+        let privileged = inner.credentials.own_capable(CAP_SETGID);
         if !privileged {
             for gid in [rgid, egid, sgid] {
                 if gid != NO_ID && !Self::allowed_gid(&inner.credentials, gid) {
@@ -3967,9 +3976,13 @@ impl LinuxProcess {
         if uid == NO_ID || uid == c.fsuid {
             return c.fsuid;
         }
-        if Self::setfsid_allowed(c.ruid, c.euid, c.suid, c.fsuid, uid) || c.capable(CAP_SETUID) {
+        if Self::setfsid_allowed(c.ruid, c.euid, c.suid, c.fsuid, uid) || c.own_capable(CAP_SETUID)
+        {
             inner.credentials.fsuid = uid;
-            inner.credentials.caps.follow_setfsuid(c.fsuid, uid);
+            inner
+                .credentials
+                .caps
+                .follow_setfsuid(c.view_uid(c.fsuid), c.view_uid(uid));
             // `commit_creds()` treats a move of `fsuid` alone exactly like a
             // `set*id`: `if (!uid_eq(new->fsuid, old->fsuid) || ...)
             // set_dumpable(task->mm, suid_dumpable); task->pdeath_signal =
@@ -3990,7 +4003,8 @@ impl LinuxProcess {
         if gid == NO_ID || gid == c.fsgid {
             return c.fsgid;
         }
-        if Self::setfsid_allowed(c.rgid, c.egid, c.sgid, c.fsgid, gid) || c.capable(CAP_SETGID) {
+        if Self::setfsid_allowed(c.rgid, c.egid, c.sgid, c.fsgid, gid) || c.own_capable(CAP_SETGID)
+        {
             inner.credentials.fsgid = gid;
             inner.sugid = true;
             inner.dumpable = Some(SUID_DUMP_DISABLE);
@@ -4479,7 +4493,9 @@ impl LinuxProcessInner {
         self.follow_effective_ids();
         self.credentials.suid = self.credentials.euid;
         self.credentials.sgid = self.credentials.egid;
-        let (ruid, euid) = (self.credentials.ruid, self.credentials.euid);
+        // Root is uid 0 of the image's own user namespace.
+        let c = &self.credentials;
+        let (ruid, euid) = (c.view_uid(c.ruid), c.view_uid(c.euid));
         self.credentials
             .caps
             .follow_exec(ruid, euid, self.no_new_privs);
@@ -4521,7 +4537,11 @@ impl LinuxProcessInner {
             self.sugid = true;
         }
         let c = &mut self.credentials;
-        let (old, new) = ([before[0], before[1], before[2]], [c.ruid, c.euid, c.suid]);
+        let view = |ids: [u32; 3]| ids.map(|id| c.view_uid(id));
+        let (old, new) = (
+            view([before[0], before[1], before[2]]),
+            view([c.ruid, c.euid, c.suid]),
+        );
         c.caps.follow_setuid(old, new, self.keep_caps);
 
         // `commit_creds()`:

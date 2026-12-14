@@ -36,6 +36,7 @@ use rcore_fs_mountfs::{MNode, TreeCopy};
 use super::mount_state::MountState;
 use super::{flagged_fs, mount_ops, mountinfo, MountEntry, MOUNT_TABLE};
 use crate::error::{LxError, LxResult};
+use crate::process::UserNamespace;
 
 /// The inode number `/proc/<pid>/ns/mnt` names the initial namespace by:
 /// the one a Linux boot gives it (`4026531841`; the mount namespace has no
@@ -49,6 +50,9 @@ static NEXT_INUM: AtomicU64 = AtomicU64::new(0xF000_0100);
 /// A mount namespace: see the module.
 pub struct MountNamespace {
     inum: u64,
+    /// The user namespace it belongs to: whoever holds `CAP_SYS_ADMIN` over
+    /// it may mount and unmount in it (`mnt_ns->user_ns`).
+    user_ns: Arc<UserNamespace>,
     /// `None` for the initial namespace, whose tree and table are the
     /// kernel's ([`mount_ops::vfs_root`], [`MOUNT_TABLE`]).
     own: Option<Own>,
@@ -64,6 +68,7 @@ struct Own {
 lazy_static! {
     static ref INITIAL: Arc<MountNamespace> = Arc::new(MountNamespace {
         inum: INIT_INUM,
+        user_ns: UserNamespace::initial(),
         own: None,
     });
 }
@@ -79,6 +84,11 @@ impl MountNamespace {
         self.own.is_none()
     }
 
+    /// The user namespace it belongs to.
+    pub fn user_ns(&self) -> &Arc<UserNamespace> {
+        &self.user_ns
+    }
+
     /// The number `/proc/<pid>/ns/mnt` names it by: two processes in one
     /// namespace read the same link.
     pub fn inum(&self) -> u64 {
@@ -90,6 +100,16 @@ impl MountNamespace {
         match &self.own {
             None => mount_ops::vfs_root(),
             Some(own) => Some(own.root.read().clone()),
+        }
+    }
+
+    /// Whether `inode` is its root (`current_chrooted()` asks the
+    /// opposite). A root that is not a mount tree's (tests) counts as its.
+    pub(crate) fn is_root(&self, inode: &Arc<dyn rcore_fs::vfs::INode>) -> bool {
+        let node = (&**inode as &dyn core::any::Any).downcast_ref::<MNode>();
+        match (node, self.root()) {
+            (Some(node), Some(root)) => node.same_node(&root),
+            _ => true,
         }
     }
 
@@ -120,7 +140,13 @@ impl MountNamespace {
     ///
     /// `from` is a node of the tree being copied, the caller's root: the
     /// whole tree it is in is copied, from its root mount down.
-    pub fn copy(&self, from: &MNode) -> LxResult<NsCopy> {
+    ///
+    /// The copy belongs to `user_ns`. Where that is not this one's (a
+    /// `clone(CLONE_NEWUSER | CLONE_NEWNS)`), the copy is less privileged
+    /// and its mounts are locked as they are (`lock_mnt_tree`): every flag
+    /// they have stays, and every one but the root goes only with its
+    /// parent.
+    pub fn copy(&self, from: &MNode, user_ns: Arc<UserNamespace>) -> LxResult<NsCopy> {
         let mut states: Vec<(Arc<MountState>, Arc<MountState>)> = Vec::new();
         let (top, map) = from
             .vfs()
@@ -142,8 +168,12 @@ impl MountNamespace {
             .and_then(|root| map.translate(&root))
             .unwrap_or_else(|| top.mountpoint_root_inode());
         let table = copy_table(&self.table().lock(), &states);
+        if !Arc::ptr_eq(&user_ns, &self.user_ns) {
+            lock_table(&table);
+        }
         let ns = Arc::new(MountNamespace {
             inum: NEXT_INUM.fetch_add(1, Ordering::Relaxed),
+            user_ns,
             own: Some(Own {
                 root: RwLock::new(new_root),
                 table: Mutex::new(table),
@@ -193,6 +223,17 @@ fn copy_table(
             }
         })
         .collect()
+}
+
+/// Lock every mount of a copy into a less privileged namespace, the root
+/// mount (every one stacked at `/`) but for `LOCKED`.
+fn lock_table(table: &[MountEntry]) {
+    for m in table {
+        m.state.lock();
+    }
+    for m in table.iter().filter(|m| m.target == "/") {
+        m.state.unlock_mount();
+    }
 }
 
 /// The namespace of the process making this call, or the initial one where
