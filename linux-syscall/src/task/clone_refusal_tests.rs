@@ -7,8 +7,9 @@
 
 use super::*;
 
-/// Every namespace flag but `CLONE_NEWNS` and `CLONE_NEWUSER` (the mount
-/// and user namespaces, which are here) is refused, each with the bit Linux
+/// Every namespace flag but `CLONE_NEWNS`, `CLONE_NEWUSER` and
+/// `CLONE_NEWPID` (the mount, user and PID namespaces, which are here) is
+/// refused, each with the bit Linux
 /// gives it.
 ///
 /// The bit numbers are the contract: `bwrap` asks for `CLONE_NEWPID` by
@@ -18,11 +19,10 @@ use super::*;
 /// parent's namespace while the caller believes it was isolated.
 #[test]
 fn every_namespace_flag_is_refused_with_its_linux_value() {
-    let named: [(usize, &str); 5] = [
+    let named: [(usize, &str); 4] = [
         (1 << 25, "CLONE_NEWCGROUP"),
         (1 << 26, "CLONE_NEWUTS"),
         (1 << 27, "CLONE_NEWIPC"),
-        (1 << 29, "CLONE_NEWPID"),
         (1 << 30, "CLONE_NEWNET"),
     ];
     for (bits, name) in named.iter() {
@@ -35,7 +35,11 @@ fn every_namespace_flag_is_refused_with_its_linux_value() {
             name
         );
     }
-    for (bit, flag) in [(1 << 17, CloneFlags::NEWNS), (1 << 28, CloneFlags::NEWUSER)] {
+    for (bit, flag) in [
+        (1 << 17, CloneFlags::NEWNS),
+        (1 << 28, CloneFlags::NEWUSER),
+        (1 << 29, CloneFlags::NEWPID),
+    ] {
         let ns = CloneFlags::from_bits_truncate(bit);
         assert_eq!(ns, flag);
         assert!(
@@ -46,19 +50,19 @@ fn every_namespace_flag_is_refused_with_its_linux_value() {
     }
 }
 
-/// The mask is those five bits and nothing else.
+/// The mask is those four bits and nothing else.
 ///
 /// Written out as one number because that is the shape a drift shows up
 /// in: a flag dropped from the list leaves five assertions above still
 /// passing.
 #[test]
-fn the_namespace_mask_is_only_those_five_bits() {
+fn the_namespace_mask_is_only_those_four_bits() {
     assert_eq!(
         UNSUPPORTED_CLONE_NS.bits(),
-        0x6E00_0000,
-        "the six from NEWCGROUP up but NEWUSER"
+        0x4E00_0000,
+        "the six from NEWCGROUP up but NEWUSER and NEWPID"
     );
-    assert_eq!(UNSUPPORTED_CLONE_NS.bits().count_ones(), 5);
+    assert_eq!(UNSUPPORTED_CLONE_NS.bits().count_ones(), 4);
 }
 
 /// A `clone` that asks for no namespace is left alone.
@@ -92,10 +96,10 @@ fn the_ordinary_clones_ask_for_no_namespace() {
 /// the caller asked for would name flags nobody passed.
 #[test]
 fn the_refusal_names_what_was_asked_for_and_no_more() {
-    let asked = CloneFlags::NEWUTS | CloneFlags::NEWPID | CloneFlags::VM | CloneFlags::VFORK;
+    let asked = CloneFlags::NEWUTS | CloneFlags::NEWNET | CloneFlags::VM | CloneFlags::VFORK;
     assert_eq!(
         clone_namespaces_refused(asked),
-        CloneFlags::NEWUTS | CloneFlags::NEWPID
+        CloneFlags::NEWUTS | CloneFlags::NEWNET
     );
 }
 

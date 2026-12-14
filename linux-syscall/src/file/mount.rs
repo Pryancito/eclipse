@@ -176,6 +176,8 @@ mod bind_tests;
 #[cfg(test)]
 mod ns_tests;
 #[cfg(test)]
+mod pidns_tests;
+#[cfg(test)]
 mod userns_tests;
 
 #[cfg(test)]

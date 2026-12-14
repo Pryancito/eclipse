@@ -197,6 +197,9 @@ pub struct LinuxThreadExt {
     _charge: crate::kmem::Charge,
     /// The thread's place in [`LIVE_TASKS`].
     _slot: TaskSlot,
+    /// Its tid in its process's PID namespace, when that is not the
+    /// machine's and it is not the leader (whose tid is the pid).
+    pid: crate::process::PidNumber,
 }
 
 /// Linux threads that exist, machine-wide: Linux's `nr_threads`.
@@ -311,6 +314,7 @@ impl LinuxThreadExt {
             waiter: Mutex::new(None),
             _charge: crate::kmem::Charge::none(),
             _slot: TaskSlot::take(),
+            pid: crate::process::PidNumber::new(crate::process::PidNamespace::initial()),
         }
     }
 
@@ -324,8 +328,14 @@ impl LinuxThreadExt {
             crate::kmem::caller_owns_reserve(),
         )
         .map_err(|_| ZxError::NO_MEMORY)?;
+        let ns = proc
+            .try_linux()
+            .map_or_else(crate::process::PidNamespace::initial, |lp| {
+                lp.pid_ns().clone()
+            });
         Ok(Self {
             _charge: charge,
+            pid: crate::process::PidNumber::new(ns),
             ..Self::new(linux)
         })
     }
@@ -475,7 +485,19 @@ impl ThreadExt for Thread {
         } else {
             None
         };
-        Thread::create_with_ext_id(proc, "", linux_thread, leader_id)
+        let thread = Thread::create_with_ext_id(proc, "", linux_thread, leader_id)?;
+        // A thread after the first has a tid of its own in the process's PID
+        // namespace (`alloc_pid` for every task); the leader's is the pid.
+        if leader_id.is_none() {
+            let ext = thread.ext().downcast_ref::<LinuxThreadExt>();
+            if let Some(ext) = ext {
+                if !ext.pid.ns().is_initial() && ext.pid.attach(thread.id(), false).is_err() {
+                    thread.terminate_abandoned();
+                    return Err(ZxError::NO_MEMORY);
+                }
+            }
+        }
+        Ok(thread)
     }
 
     fn lock_linux(&self) -> LinuxThreadGuard<'_> {

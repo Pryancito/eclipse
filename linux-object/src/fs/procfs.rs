@@ -59,6 +59,8 @@ mod mounts_tests;
 #[cfg(test)]
 mod net_arp_tests;
 mod ns;
+mod pid_ns_root;
+pub use pid_ns_root::ProcNsFS;
 /// `/proc/<pid>/oom_score_adj`, `oom_adj` and `oom_score`.
 mod oom;
 pub(crate) mod owner;
