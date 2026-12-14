@@ -57,6 +57,7 @@ mod limits;
 mod mounts_tests;
 #[cfg(test)]
 mod net_arp_tests;
+mod ns;
 /// `/proc/<pid>/oom_score_adj`, `oom_adj` and `oom_score`.
 mod oom;
 pub(crate) mod owner;
@@ -987,7 +988,7 @@ impl INode for ProcRootINode {
 /// The numbers start above every fixed one and leave `PID_INODE_SLOTS` per
 /// process: slot 0 is the directory, the rest its entries.
 pub(crate) const PID_INODE_BASE: usize = 0x1_0000;
-pub(crate) const PID_INODE_SLOTS: usize = 32;
+pub(crate) const PID_INODE_SLOTS: usize = 48;
 /// Slot of `/proc/<pid>/fd` (`proc_self.rs`); the files use their kind's.
 pub(crate) const PID_FD_DIR_SLOT: usize = 10;
 /// Slot of `/proc/<pid>/task`.
@@ -1000,6 +1001,8 @@ pub(crate) const PID_FDINFO_DIR_SLOT: usize = 13;
 pub(crate) const PID_EXE_SLOT: usize = 14;
 pub(crate) const PID_CWD_SLOT: usize = 15;
 pub(crate) const PID_ROOT_SLOT: usize = 16;
+/// Slot of `/proc/<pid>/ns`; its links take the slots after it (`ns.rs`).
+pub(crate) const PID_NS_DIR_SLOT: usize = 25;
 
 pub(crate) fn pid_inode(pid: u64, slot: usize) -> usize {
     debug_assert!(slot < PID_INODE_SLOTS);
@@ -1011,7 +1014,7 @@ pub(crate) fn pid_inode(pid: u64, slot: usize) -> usize {
 /// They have to miss both the fixed `/proc` numbers (10..=999) and the whole
 /// per-pid range, which `pid_inode` can take as high as
 /// `PID_INODE_BASE + pid_max * PID_INODE_SLOTS` -- `pid_max` is 4194304 here,
-/// so that range ends just past `0x800_0000`. This one starts above it and
+/// so that range ends just past `0xC00_0000`. This one starts above it and
 /// leaves `TID_INODE_SLOTS` per thread: slot 0 is the directory, the rest its
 /// files.
 const TID_INODE_BASE: usize = 0x1000_0000;
@@ -1055,7 +1058,7 @@ impl ProcPidDirINode {
         }
     }
 
-    fn entries() -> [&'static str; 26] {
+    fn entries() -> [&'static str; 27] {
         [
             ".",
             "..",
@@ -1083,6 +1086,7 @@ impl ProcPidDirINode {
             "mountinfo",
             "kmem",
             "kmem_limit",
+            "ns",
         ]
     }
 }
@@ -1237,6 +1241,7 @@ impl INode for ProcPidDirINode {
                 }))
             }
             "task" => Ok(Arc::new(ProcPidTaskDirINode { pid: self.pid })),
+            "ns" => Ok(Arc::new(ns::NsDir::new(self.pid))),
             "exe" => {
                 self.check_read_innards()?;
                 let proc = self.process().ok_or(FsError::EntryNotFound)?;

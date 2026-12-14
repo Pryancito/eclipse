@@ -2,7 +2,7 @@
 
 use super::*;
 use alloc::string::String;
-use linux_object::fs::{mount_fs, umount_fs, with_resolved_addr};
+use linux_object::fs::{mount_fs, pivot_root, umount_fs, with_resolved_addr, MS_PROPAGATION};
 use linux_object::process::CAP_SYS_ADMIN;
 
 /// Whether the caller may touch the mount table at all.
@@ -77,7 +77,8 @@ impl Syscall<'_> {
         // here, and both were EINVAL. A propagation change (`MS_SHARED` and
         // the rest) is not told apart from a new mount in this kernel, and
         // with no type it stays the EINVAL it was.
-        if no_type && flags & (MS_REMOUNT | MS_BIND | MS_MOVE) == 0 {
+        // A propagation change names no type either (`do_change_type`).
+        if no_type && flags & (MS_REMOUNT | MS_BIND | MS_MOVE | MS_PROPAGATION) == 0 {
             return Err(LxError::EINVAL);
         }
         // What a bind or a move takes is a path too (`do_loopback`,
@@ -108,6 +109,20 @@ impl Syscall<'_> {
         let data = resolved.as_deref().unwrap_or(data);
         mount_fs(proc, source, &target, fstype, flags, data)?;
         linux_object::fs::dcache_invalidate();
+        Ok(0)
+    }
+
+    /// `pivot_root(2)`: see `linux_object::fs::pivot_root`.
+    pub fn sys_pivot_root(&self, new_root: UserInPtr<u8>, put_old: UserInPtr<u8>) -> SysResult {
+        // `may_mount` first, then the two lookups (`SYSCALL_DEFINE2(pivot_root)`).
+        may_mount(self)?;
+        let new_root = &*new_root.as_c_path()?;
+        let put_old = &*put_old.as_c_path()?;
+        info!("pivot_root: new_root={:?}, put_old={:?}", new_root, put_old);
+        let proc = self.linux_process();
+        let new_root = mount_path(proc, new_root, true)?;
+        let put_old = mount_path(proc, put_old, true)?;
+        pivot_root(proc, &new_root, &put_old)?;
         Ok(0)
     }
 
@@ -152,6 +167,10 @@ mod path_tests;
 /// What a bind takes from the call that makes it.
 #[cfg(test)]
 mod bind_tests;
+
+/// Mount namespaces and `pivot_root`, by bubblewrap's sequence.
+#[cfg(test)]
+mod ns_tests;
 
 #[cfg(test)]
 mod tests {

@@ -7,7 +7,8 @@
 
 use super::*;
 
-/// Every namespace flag is refused, each with the bit Linux gives it.
+/// Every namespace flag but `CLONE_NEWNS` (the mount namespace, which is
+/// here) is refused, each with the bit Linux gives it.
 ///
 /// The bit numbers are the contract: `bwrap` asks for `CLONE_NEWUSER` by
 /// value, and what it does with the answer is decided by which answer it
@@ -16,8 +17,7 @@ use super::*;
 /// parent's namespace while the caller believes it was isolated.
 #[test]
 fn every_namespace_flag_is_refused_with_its_linux_value() {
-    let named: [(usize, &str); 7] = [
-        (1 << 17, "CLONE_NEWNS"),
+    let named: [(usize, &str); 6] = [
         (1 << 25, "CLONE_NEWCGROUP"),
         (1 << 26, "CLONE_NEWUTS"),
         (1 << 27, "CLONE_NEWIPC"),
@@ -35,21 +35,27 @@ fn every_namespace_flag_is_refused_with_its_linux_value() {
             name
         );
     }
+    let ns = CloneFlags::from_bits_truncate(1 << 17);
+    assert_eq!(ns, CloneFlags::NEWNS);
+    assert!(
+        clone_namespaces_refused(ns).is_empty(),
+        "CLONE_NEWNS is granted"
+    );
 }
 
-/// The mask is those seven bits and nothing else.
+/// The mask is those six bits and nothing else.
 ///
 /// Written out as one number because that is the shape a drift shows up
 /// in: a flag dropped from the list leaves six assertions above still
 /// passing.
 #[test]
-fn the_namespace_mask_is_only_those_seven_bits() {
+fn the_namespace_mask_is_only_those_six_bits() {
     assert_eq!(
         UNSUPPORTED_CLONE_NS.bits(),
-        0x7E02_0000,
-        "NEWNS and the six from NEWCGROUP up"
+        0x7E00_0000,
+        "the six from NEWCGROUP up"
     );
-    assert_eq!(UNSUPPORTED_CLONE_NS.bits().count_ones(), 7);
+    assert_eq!(UNSUPPORTED_CLONE_NS.bits().count_ones(), 6);
 }
 
 /// A `clone` that asks for no namespace is left alone.

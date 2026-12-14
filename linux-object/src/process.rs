@@ -48,6 +48,7 @@ mod child_usage;
 /// Who may chown what, and the set-ID bits it takes away.
 mod chown;
 mod cwd;
+mod mnt_ns;
 mod orphan_group;
 pub use census::*;
 use child_usage::child_cpu;
@@ -658,6 +659,7 @@ impl NewChild for Process {
         };
         let new_linux_proc = LinuxProcess {
             root_inode: RwLock::new(linux_parent.root_inode()),
+            mnt_ns: RwLock::new(linux_parent.mnt_ns()),
             parent: Mutex::new(Arc::downgrade(parent)),
             vt: linux_parent.vt,
             exit_path: ExitPathSummary::default(),
@@ -1295,6 +1297,9 @@ pub fn opened_cloexec(file: &Arc<dyn FileLike>) -> bool {
 pub struct LinuxProcess {
     /// The root INode of file system
     root_inode: RwLock<Arc<dyn INode>>,
+    /// The mount namespace it is in: whose tree its paths walk and whose
+    /// table `mount(2)` and `/proc/self/mountinfo` read.
+    mnt_ns: RwLock<Arc<crate::fs::MountNamespace>>,
     /// Parent process.
     ///
     /// MUTABLE, because a process can be re-parented: when its parent dies,
@@ -1947,6 +1952,7 @@ impl LinuxProcess {
         note_process_created();
         LinuxProcess {
             root_inode: RwLock::new(root_inode),
+            mnt_ns: RwLock::new(crate::fs::MountNamespace::initial()),
             parent: Mutex::new(Weak::default()),
             vt,
             exit_path: ExitPathSummary::default(),

@@ -1022,6 +1022,7 @@ impl Syscall<'_> {
             // (`CLONE_FS`, `CLONE_FILES`, `CLONE_SYSVSEM` and the rest) is what
             // Linux answers: see `task/unshare.rs`.
             Sys::UNSHARE => self.sys_unshare(a0),
+            Sys::PIVOT_ROOT => self.sys_pivot_root(a0.into(), a1.into()),
             Sys::MEMBARRIER => self.sys_membarrier(a0 as i32, a1 as u32, a2 as i32),
             #[cfg(target_arch = "riscv64")]
             Sys::RISCV_FLUSH_ICACHE => self.sys_riscv_flush_icache(a2),

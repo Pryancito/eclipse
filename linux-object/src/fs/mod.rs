@@ -45,6 +45,7 @@ pub mod kvm;
 pub(crate) mod kvm_common;
 mod late_root;
 mod memfd;
+mod mnt_ns;
 mod mount_ops;
 mod mount_state;
 mod mountinfo;
@@ -270,6 +271,7 @@ pub use file::{
 pub use handle_fd::HandleFd;
 pub use inotify::{inotify_mask_contradiction, inotify_watch_lookup, Inotify, WatchLookup};
 pub use memfd::*;
+pub use mnt_ns::{MountNamespace, NsCopy};
 pub use perf::{sample_user as perf_sample_user, PerfEvent};
 pub use pidfd::{PidFd, PIDFD_THREAD};
 pub use pipe::{FifoPartner, Pipe, PIPE_BUF, PIPE_DEFAULT_CAPACITY};
@@ -697,6 +699,118 @@ fn unmount_in(mounts: &[MountEntry], target: &str, detach: bool) -> LxResult<Unm
     })
 }
 
+/// [`unmount_in`] in a namespace that is not the initial one, where a mount
+/// stacked on `/` (what `pivot_root(".", ".")` leaves) can be taken off: `/`
+/// is refused only while one mount is there.
+fn unmount_in_stacked(mounts: &[MountEntry], target: &str, detach: bool) -> LxResult<Unmount> {
+    let target = normalize_mount_target(target);
+    if target != "/" {
+        return unmount_in(mounts, &target, detach);
+    }
+    let at_root: Vec<&MountEntry> = mounts.iter().filter(|m| m.target == "/").collect();
+    if at_root.len() < 2 {
+        return Err(LxError::EBUSY);
+    }
+    let top = at_root[at_root.len() - 1];
+    let mut ids = descendants(mounts, top.id);
+    if !ids.is_empty() && !detach {
+        return Err(LxError::EBUSY);
+    }
+    ids.push(top.id);
+    Ok(Unmount {
+        backed: top.backed,
+        ids,
+    })
+}
+
+/// The machine's `/dev/pts` as a filesystem of its own, for a `devpts`
+/// mount in a mount namespace (bubblewrap's `--dev`). There is one set of
+/// pseudo-terminals here, so `newinstance` gets that one.
+fn dev_pts_fs() -> Option<Arc<dyn FileSystem>> {
+    struct DevPts(Arc<dyn INode>);
+    impl FileSystem for DevPts {
+        fn sync(&self) -> rcore_fs::vfs::Result<()> {
+            Ok(())
+        }
+        fn root_inode(&self) -> Arc<dyn INode> {
+            self.0.clone()
+        }
+        fn info(&self) -> rcore_fs::vfs::FsInfo {
+            rcore_fs::vfs::FsInfo {
+                bsize: 4096,
+                frsize: 4096,
+                blocks: 0,
+                bfree: 0,
+                bavail: 0,
+                files: 0,
+                ffree: 0,
+                namemax: 255,
+                ftype: DEVPTS_SUPER_MAGIC,
+            }
+        }
+    }
+    /// `DEVPTS_SUPER_MAGIC`, what `statfs` on a devpts says.
+    const DEVPTS_SUPER_MAGIC: u64 = 0x1cd1;
+    Some(Arc::new(DevPts(pty::devpts::root())))
+}
+
+/// Where `path`, named from the old root, is after a `pivot_root` that made
+/// `new_root` the root and put the old root at `/<rel>`.
+fn pivoted_path(path: &str, new_root: &str, rel: &str) -> String {
+    let path = normalize_mount_target(path);
+    if path == new_root {
+        return String::from("/");
+    }
+    if let Some(rest) = path.strip_prefix(new_root).filter(|r| r.starts_with('/')) {
+        return String::from(rest);
+    }
+    old_root_path(&path, rel)
+}
+
+/// Where `path`, named from the old root, is after a `pivot_root` that put
+/// the old root at `/<rel>` (`rel` empty or starting with `/`).
+fn old_root_path(path: &str, rel: &str) -> String {
+    match (rel, path) {
+        ("", _) => String::from(path),
+        (_, "/") => String::from(rel),
+        _ => alloc::format!("{}{}", rel, path),
+    }
+}
+
+/// The table of a namespace after a `pivot_root` that made the top mount at
+/// `new_root` the root mount and put the old root at `/<rel>`: that mount and
+/// what hangs under it are named from it, first, and every other mount from
+/// where the old root is now, after them, so that a stack on `/` (where `rel`
+/// is empty) has the old root on top, as it is in the tree.
+fn pivot_table(mounts: &mut Vec<MountEntry>, new_root: &str, rel: &str) {
+    let Some(top) = mounts
+        .iter()
+        .rev()
+        .find(|m| m.target == new_root)
+        .map(|m| m.id)
+    else {
+        return;
+    };
+    let mut moved = descendants(mounts, top);
+    moved.push(top);
+    let (mut inside, mut outside): (Vec<MountEntry>, Vec<MountEntry>) =
+        mounts.drain(..).partition(|m| moved.contains(&m.id));
+    for m in inside.iter_mut() {
+        m.target = pivoted_path(&m.target, new_root, rel);
+        if m.id == top {
+            m.parent = mountinfo::ROOT_PARENT;
+        }
+    }
+    for m in outside.iter_mut() {
+        m.target = old_root_path(&m.target, rel);
+        if m.parent == mountinfo::ROOT_PARENT {
+            m.parent = mountinfo::parent_of(&m.target, inside.iter());
+        }
+    }
+    mounts.append(&mut inside);
+    mounts.append(&mut outside);
+}
+
 /// The ids of every mount hung under the mount `id`, however deep.
 fn descendants(mounts: &[MountEntry], id: usize) -> Vec<usize> {
     let mut found = Vec::new();
@@ -711,7 +825,7 @@ fn descendants(mounts: &[MountEntry], id: usize) -> Vec<usize> {
 }
 
 pub(crate) fn remount_flags(target: &str, flags: usize, data: &str) -> LxResult<()> {
-    remount_entry(&mut MOUNT_TABLE.lock(), target, flags, data)
+    remount_entry(&mut mnt_ns::current().table().lock(), target, flags, data)
 }
 
 /// `mount -o remount`, over the table it is given.
@@ -835,7 +949,8 @@ pub fn path_is_nodev(path: &str) -> bool {
 /// The filesystem cannot answer: one filesystem can be mounted, or bound, in
 /// two places with different flags.
 pub fn statfs_flags_at(path: &str) -> usize {
-    let mounts = MOUNT_TABLE.lock();
+    let ns = mnt_ns::current();
+    let mounts = ns.table().lock();
     let on = mount_at(path, mounts.iter().map(|m| (m.target.as_str(), &m.state)));
     mount_state::ST_VALID | on.map_or(0, |state| state.statfs_flags())
 }
@@ -846,7 +961,8 @@ pub fn statfs_flags_at(path: &str) -> usize {
 /// listed mount, relatime, the default.
 pub fn atime_mode_at(path: &str) -> mount_state::AtimeMode {
     use mount_state::AtimeMode;
-    let mounts = MOUNT_TABLE.lock();
+    let ns = mnt_ns::current();
+    let mounts = ns.table().lock();
     let on = mount_at(path, mounts.iter().map(|m| (m.target.as_str(), &m.state)));
     match on {
         Some(state) if state.is_read_only() => AtimeMode::Never,
@@ -861,7 +977,8 @@ pub fn atime_mode_at(path: &str) -> mount_state::AtimeMode {
 /// wrong is not the flag -- it is working out which mount a path is on, and
 /// three copies of that would be three chances to get it wrong differently.
 fn mount_flag_at(path: &str, flag: impl Fn(&mount_state::MountState) -> bool) -> bool {
-    let mounts = MOUNT_TABLE.lock();
+    let ns = mnt_ns::current();
+    let mounts = ns.table().lock();
     mount_flag_from(
         path,
         mounts.iter().map(|m| (m.target.as_str(), flag(&m.state))),
@@ -904,7 +1021,7 @@ fn path_is_under(path: &str, mount: &str) -> bool {
 
 /// `/proc/mounts`, and every process's `mounts`: see [`mountinfo::mounts_text`].
 pub(crate) fn proc_mounts_content() -> String {
-    mountinfo::mounts_text(&MOUNT_TABLE.lock())
+    mountinfo::mounts_text(&mnt_ns::current().table().lock())
 }
 
 /// EventBus mask matching a poll interest set: readable/writable as
@@ -2574,11 +2691,17 @@ async fn mount_fstab(root: &Arc<MNode>) {
 }
 
 pub use mount_ops::{
-    mount_fs, nfs_host_to_resolve, umount_fs, with_addr_option, with_resolved_addr,
+    mount_fs, nfs_host_to_resolve, pivot_root, umount_fs, with_addr_option, with_resolved_addr,
 };
 pub use mount_state::{
-    check_umount_flags, MS_BIND, MS_MOVE, MS_REMOUNT, ST_VALID, UMOUNT_NOFOLLOW,
+    check_umount_flags, MS_BIND, MS_MOVE, MS_PROPAGATION, MS_REMOUNT, ST_VALID, UMOUNT_NOFOLLOW,
 };
+
+/// What `/proc/<pid>/mountinfo` of `proc` says, without a `/proc` to read it
+/// through (a mount namespace that has mounted none).
+pub fn mountinfo_of(proc: &crate::process::LinuxProcess) -> String {
+    mountinfo::content(Some(proc))
+}
 
 /// VFS root for kernel services that need to read `/etc/*` (e.g. DNS/hosts).
 pub fn dns_vfs_root() -> Option<Arc<dyn INode>> {
@@ -2995,7 +3118,16 @@ impl LinuxProcess {
 
         let follow_max_depth = if follow { FOLLOW_MAX_DEPTH } else { 0 };
         if path.starts_with('/') {
-            if let Some(result) = lookup_virtual_fs(path, follow_max_depth, walked) {
+            // The fast path leads to the kernel's own `/proc`, `/sys` and
+            // `/dev`, which are what the initial mount namespace has there.
+            // Another one has whatever its own tree has (a sandbox's tmpfs
+            // `/dev` with four nodes bound in it), and walks to it.
+            let fast = if self.in_own_mnt_ns() {
+                None
+            } else {
+                lookup_virtual_fs(path, follow_max_depth, walked)
+            };
+            if let Some(result) = fast {
                 return result;
             }
             // Absolute path on the real filesystem: the base inode is

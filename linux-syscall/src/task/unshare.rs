@@ -1,7 +1,8 @@
-//! `unshare(2)` of what a process can share without namespaces.
+//! `unshare(2)` of what a process can share, and of its mount namespace.
 //!
-//! It answered `ENOSYS` to every call. Namespaces still are not here, and a
-//! call that asks for one still gets `ENOSYS` (see the `Sys::UNSHARE` arm);
+//! It answered `ENOSYS` to every call. `CLONE_NEWNS` moves the caller into a
+//! copy of its mount namespace (`linux_object::fs::MountNamespace`); a call
+//! that asks for any other namespace still gets `ENOSYS`;
 //! the rest is what Linux 6.18 answers (`clone-survey`, measured there with
 //! glibc and musl):
 //!
@@ -37,6 +38,7 @@ const UNSHARE_KNOWN: usize = CloneFlags::THREAD.bits()
     | CloneFlags::VM.bits()
     | CloneFlags::FILES.bits()
     | CloneFlags::SYSVSEM.bits()
+    | CloneFlags::NEWNS.bits()
     | UNSUPPORTED_CLONE_NS.bits()
     | NEWTIME;
 
@@ -60,6 +62,11 @@ pub(super) fn unshare_plan(flags: usize, sharing: Sharing) -> LxResult<bool> {
         return Err(LxError::ENOSYS);
     }
     let mut f = CloneFlags::from_bits_truncate(flags);
+    // `unshare_fs`: a mount namespace of its own is a filesystem context of
+    // its own (root and working directory are moved into the copy).
+    if f.contains(CloneFlags::NEWNS) {
+        f |= CloneFlags::FS;
+    }
     if f.contains(CloneFlags::VM) {
         f |= CloneFlags::SIGHAND;
     }
@@ -76,14 +83,28 @@ pub(super) fn unshare_plan(flags: usize, sharing: Sharing) -> LxResult<bool> {
 }
 
 impl Syscall<'_> {
-    /// `unshare(2)`, without namespaces: see the module.
+    /// `unshare(2)`: see the module.
     pub fn sys_unshare(&self, flags: usize) -> SysResult {
         let proc = self.zircon_process();
         let sharing = Sharing {
             threads: proc.thread_count() > 1,
             memory: proc.shares_address_space(),
         };
-        if unshare_plan(flags, sharing)? {
+        let undo = unshare_plan(flags, sharing)?;
+        // `unshare_nsproxy_namespaces`: `CAP_SYS_ADMIN`, before anything is
+        // changed.
+        let new_ns = flags & CloneFlags::NEWNS.bits() != 0;
+        if new_ns
+            && !self
+                .linux_process()
+                .capable(linux_object::process::CAP_SYS_ADMIN)
+        {
+            return Err(LxError::EPERM);
+        }
+        if new_ns {
+            self.linux_process().unshare_mnt_ns()?;
+        }
+        if undo {
             self.linux_process().semaphores_unshare();
         }
         Ok(0)

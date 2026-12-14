@@ -210,6 +210,108 @@ impl MountFS {
     }
 }
 
+/// What a tree copy does to each filesystem it copies.
+pub type FsMapper<'a> = dyn FnMut(&Arc<dyn FileSystem>) -> Arc<dyn FileSystem> + 'a;
+
+/// Which copy of a mount a [`MountFS::copy_tree`] made, by the mount it was
+/// copied from.
+pub struct TreeCopy {
+    copies: Vec<(usize, Arc<MountFS>)>,
+}
+
+impl TreeCopy {
+    /// `node` in the copy: the same inode of the same filesystem, reached
+    /// through the copy of the mount it was reached through. `None` for a
+    /// node of a mount that was not in the tree copied (one already
+    /// unmounted, or of another tree).
+    pub fn translate(&self, node: &MNode) -> Option<Arc<MNode>> {
+        let from = Arc::as_ptr(&node.vfs) as usize;
+        let (_, to) = self.copies.iter().find(|(old, _)| *old == from)?;
+        Some(MNode::from_backing(to.clone(), node.inode.clone()))
+    }
+
+    /// The copy of the mount `fs` itself, if it was in the tree.
+    pub fn copy_of(&self, fs: &Arc<MountFS>) -> Option<Arc<MountFS>> {
+        let from = Arc::as_ptr(fs) as usize;
+        self.copies
+            .iter()
+            .find(|(old, _)| *old == from)
+            .map(|(_, to)| to.clone())
+    }
+}
+
+impl MountFS {
+    /// A copy of this mount and of every mount inside it, however deep, as
+    /// `copy_tree` makes the mounts of a new mount namespace
+    /// (`CLONE_NEWNS`): the same filesystems, mounted at the same places,
+    /// in mounts of their own, so a mount or an unmount in one tree is not
+    /// one in the other. The copy is mounted nowhere.
+    pub fn copy_tree(self: &Arc<Self>) -> (Arc<MountFS>, TreeCopy) {
+        self.copy_tree_with(&mut |fs| fs.clone())
+    }
+
+    /// [`copy_tree`](Self::copy_tree), with each copied mount's filesystem
+    /// what `each` makes of the original's: a mount's flags live in a
+    /// wrapper around its filesystem, and a copy's are its own
+    /// (`clone_mnt` copies `mnt_flags`), so a remount in one namespace does
+    /// not remount the other's.
+    pub fn copy_tree_with(self: &Arc<Self>, each: &mut FsMapper<'_>) -> (Arc<MountFS>, TreeCopy) {
+        let mut copy = TreeCopy { copies: Vec::new() };
+        let top = self.copy_into(None, &mut copy, each);
+        (top, copy)
+    }
+
+    fn copy_into(
+        &self,
+        mountpoint: Option<Arc<MNode>>,
+        copy: &mut TreeCopy,
+        each: &mut FsMapper<'_>,
+    ) -> Arc<MountFS> {
+        let new = MountFS {
+            inner: each(&self.inner),
+            mountpoints: RwLock::new(BTreeMap::new()),
+            self_mountpoint: RwLock::new(mountpoint),
+            self_ref: Weak::default(),
+        }
+        .wrap();
+        copy.copies
+            .push((self.self_ref.as_ptr() as usize, new.clone()));
+        let children: Vec<(INodeId, Arc<MountFS>)> = self
+            .mountpoints
+            .read()
+            .iter()
+            .map(|(id, fs)| (*id, fs.clone()))
+            .collect();
+        for (id, child) in children {
+            let Some(old_point) = child.self_mountpoint.read().clone() else {
+                continue;
+            };
+            let point = MNode::from_backing(new.clone(), old_point.inode.clone());
+            let child_copy = child.copy_into(Some(point), copy, each);
+            new.mountpoints.write().insert(id, child_copy);
+        }
+        new
+    }
+
+    /// The mount at the top of the tree this one is in: the one mounted on
+    /// nothing, which is the root mount of its tree.
+    pub fn top(self: &Arc<Self>) -> Arc<MountFS> {
+        let mut fs = self.clone();
+        loop {
+            let up = fs.self_mountpoint.read().as_ref().map(|p| p.vfs.clone());
+            match up {
+                Some(up) => fs = up,
+                None => return fs,
+            }
+        }
+    }
+
+    /// Whether this mount is mounted on another one.
+    pub fn is_attached(&self) -> bool {
+        self.self_mountpoint.read().is_some()
+    }
+}
+
 impl MNode {
     fn wrap(self) -> Arc<Self> {
         let inode = Arc::new(self);
@@ -224,7 +326,14 @@ impl MNode {
     /// Mount file system `fs` at this INode
     pub fn mount(&self, fs: Arc<dyn FileSystem>) -> Result<Arc<MountFS>> {
         let metadata = self.inode.metadata()?;
-        if metadata.type_ != FileType::Dir {
+        // A directory takes a directory, and a file that is not one takes a
+        // filesystem whose root is not one either: a bind of `/dev/null` on
+        // a file, which is how bubblewrap builds the `/dev` of a sandbox
+        // (`do_loopback` asks only that both be or both not be directories).
+        // (`graft_tree`: `d_is_dir(mountpoint) != d_is_dir(root)` is ENOTDIR).
+        let point_is_dir = metadata.type_ == FileType::Dir;
+        let root_is_dir = fs.root_inode().metadata()?.type_ == FileType::Dir;
+        if root_is_dir != point_is_dir {
             return Err(FsError::NotDir);
         }
         if self.vfs.mountpoints.read().contains_key(&metadata.inode) {
@@ -242,6 +351,43 @@ impl MNode {
             .write()
             .insert(metadata.inode, new_fs.clone());
         Ok(new_fs)
+    }
+
+    /// The mount this node was reached through.
+    pub fn vfs(&self) -> Arc<MountFS> {
+        self.vfs.clone()
+    }
+
+    /// Take the mount at the top of what is mounted on this node off it, with
+    /// everything mounted inside it, and give it back mounted nowhere.
+    /// Nothing is synced: the filesystems are still mounted wherever else
+    /// they were (the lazy unmount of a namespace's copy, `pivot_root`).
+    pub fn detach_mounted(&self) -> Result<Arc<MountFS>> {
+        let inode_id = self.inode.metadata()?.inode;
+        let fs = self
+            .vfs
+            .mountpoints
+            .write()
+            .remove(&inode_id)
+            .ok_or(FsError::InvalidParam)?;
+        *fs.self_mountpoint.write() = None;
+        Ok(fs)
+    }
+
+    /// Mount `fs`, a mount that is mounted nowhere (see
+    /// [`detach_mounted`](Self::detach_mounted)), on this node.
+    pub fn attach(&self, fs: Arc<MountFS>) -> Result<()> {
+        let inode_id = self.inode.metadata()?.inode;
+        if fs.is_attached() {
+            return Err(FsError::Busy);
+        }
+        let mut points = self.vfs.mountpoints.write();
+        if points.contains_key(&inode_id) {
+            return Err(FsError::Busy);
+        }
+        *fs.self_mountpoint.write() = Some(self.self_ref.upgrade().unwrap());
+        points.insert(inode_id, fs);
+        Ok(())
     }
 
     /// Returns whether a child filesystem is mounted at this directory.
@@ -896,6 +1042,100 @@ mod tests {
         fn as_any_ref(&self) -> &dyn Any {
             self
         }
+    }
+
+    // ------------------------------------------------- namespaces (copy_tree)
+
+    /// A filesystem whose root is one file: what a bind of a file mounts.
+    struct OneFile(Arc<dyn INode>, Arc<dyn FileSystem>);
+    impl FileSystem for OneFile {
+        fn sync(&self) -> Result<()> {
+            Ok(())
+        }
+        fn root_inode(&self) -> Arc<dyn INode> {
+            self.0.clone()
+        }
+        fn info(&self) -> FsInfo {
+            self.1.info()
+        }
+    }
+
+    #[test]
+    fn a_file_takes_a_bind_of_a_file_and_a_directory_does_not_take_one() {
+        let (_top, root) = tree();
+        let null = file_at(&root, "null");
+        null.write_at(0, b"device").unwrap();
+        let target = file_at(&root, "target");
+        let one: Arc<dyn FileSystem> = Arc::new(OneFile(null.backing_inode(), null.backing_fs()));
+        target.mount(one.clone()).unwrap();
+        let seen = root.find(false, "target").unwrap();
+        let mut buf = [0u8; 6];
+        assert_eq!(seen.read_at(0, &mut buf).unwrap(), 6);
+        assert_eq!(&buf, b"device");
+        let d = dir_at(&root, "d");
+        assert_eq!(d.mount(one).err(), Some(FsError::NotDir));
+    }
+
+    #[test]
+    fn a_copied_tree_has_the_same_mounts_and_its_own_mounts_after() {
+        let (top, root) = tree();
+        let mnt = dir_at(&root, "mnt");
+        let guest = RamFS::new();
+        file_at(&guest_root(&mnt, guest.clone()), "inside");
+        let (copy, map) = top.copy_tree();
+        let croot = copy.mountpoint_root_inode();
+        // The same mount is there in the copy.
+        let over = croot.find(false, "mnt").unwrap();
+        assert!(over.find(false, "inside").is_ok());
+        // A mount in the copy is not one in the original.
+        let cdir = croot.find(false, "mnt").unwrap();
+        let sub = dir_at(&cdir, "sub");
+        sub.mount(RamFS::new()).unwrap();
+        let orig_sub = root.find(false, "mnt").unwrap().find(false, "sub").unwrap();
+        assert!(!orig_sub.is_mountpoint(), "the copy's mount leaked");
+        // An unmount in the copy leaves the original's.
+        let cmnt = croot.backing_find("mnt").unwrap();
+        cmnt.detach_mounted().unwrap();
+        assert!(root
+            .find(false, "mnt")
+            .unwrap()
+            .find(false, "inside")
+            .is_ok());
+        assert!(croot
+            .find(false, "mnt")
+            .unwrap()
+            .find(false, "inside")
+            .is_err());
+        // A node translates to its copy, by mount.
+        let t = map.translate(&root).unwrap();
+        assert!(Arc::ptr_eq(&t.vfs(), &copy));
+        assert_eq!(ino(&t), ino(&root));
+    }
+
+    fn guest_root(at: &Arc<MNode>, fs: Arc<RamFS>) -> Arc<MNode> {
+        at.mount(fs).unwrap().mountpoint_root_inode()
+    }
+
+    #[test]
+    fn a_detached_mount_attaches_elsewhere_with_what_is_inside_it() {
+        let (_top, root) = tree();
+        let a = dir_at(&root, "a");
+        let b = dir_at(&root, "b");
+        let groot = guest_root(&a, RamFS::new());
+        let inner = dir_at(&groot, "inner");
+        file_at(&guest_root(&inner, RamFS::new()), "deep");
+        let fs = a.detach_mounted().unwrap();
+        assert!(!fs.is_attached());
+        b.attach(fs.clone()).unwrap();
+        assert_eq!(b.attach(fs).err(), Some(FsError::Busy));
+        let deep = root
+            .find(false, "b")
+            .unwrap()
+            .find(false, "inner")
+            .unwrap()
+            .find(false, "deep");
+        assert!(deep.is_ok());
+        assert!(root.find(false, "a").unwrap().find(false, "inner").is_err());
     }
 
     // ------------------------------------------------------------- mounting

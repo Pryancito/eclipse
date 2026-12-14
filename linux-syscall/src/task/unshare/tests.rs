@@ -47,12 +47,12 @@ fn a_flag_it_does_not_know_is_einval_before_anything_else() {
 }
 
 /// The answer bubblewrap and glycin are built on (see the `Sys::UNSHARE`
-/// arm): every namespace, `CLONE_NEWTIME` included, is still `ENOSYS`,
-/// alone or with other flags.
+/// arm): every namespace but the mount one, `CLONE_NEWTIME` included, is
+/// still `ENOSYS`, alone or with other flags.
 #[test]
 fn a_namespace_is_still_enosys() {
     for bits in [
-        CloneFlags::NEWNS.bits(),
+        CloneFlags::NEWNS.bits() | CloneFlags::NEWUSER.bits(),
         CloneFlags::NEWCGROUP.bits(),
         CloneFlags::NEWUTS.bits(),
         CloneFlags::NEWIPC.bits(),
@@ -75,6 +75,19 @@ fn a_namespace_is_still_enosys() {
             bits
         );
     }
+}
+
+/// A mount namespace of its own is the caller's working directory and root
+/// of its own too (`unshare_fs`): one thread alone may, a thread of several
+/// may not.
+#[test]
+fn a_mount_namespace_is_for_a_process_with_one_thread() {
+    assert_eq!(unshare_plan(CloneFlags::NEWNS.bits(), ALONE), Ok(false));
+    assert_eq!(unshare_plan(CloneFlags::NEWNS.bits(), VFORKED), Ok(false));
+    assert_eq!(
+        unshare_plan(CloneFlags::NEWNS.bits(), THREADED),
+        Err(LxError::EINVAL)
+    );
 }
 
 /// One process with one thread shares its working directory and its

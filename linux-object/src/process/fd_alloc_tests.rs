@@ -279,6 +279,7 @@ fn a_forked_child_sees_its_parent_hole() {
         drop(inner);
         LinuxProcess {
             root_inode: kernel_hal::sync::RwLock::new(parent.root_inode()),
+            mnt_ns: kernel_hal::sync::RwLock::new(parent.mnt_ns()),
             parent: Mutex::new(Weak::default()),
             vt: 0,
             // A fresh child: nothing is pending at the process level and it is
