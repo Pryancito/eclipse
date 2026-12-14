@@ -51,6 +51,24 @@ const E_MACHINE: usize = 18;
 #[cfg(target_arch = "x86_64")]
 const EM_386: u16 = 3;
 
+/// The vDSO a process of `abi` is given, mapped under `stack_bottom`, and
+/// its address for `AT_SYSINFO_EHDR`.
+///
+/// A 64-bit Linux process gets the clock vDSO when it is live, and every
+/// Linux process that does not, a 32-bit one included, gets the image that
+/// carries only the "Linux" ABI note: without it, glibc before 2.36 parses
+/// `uname -r` (Eclipse's own "0.9.0") and stops with "kernel too old". See
+/// [`crate::vdso_note`]. A FreeBSD binary gets a FreeBSD-shaped stack that
+/// never carries `AT_SYSINFO_EHDR`, so it gets neither.
+fn map_vdso(abi: Abi, vmar: &Arc<VmAddressRegion>, stack_bottom: VirtAddr) -> Option<VirtAddr> {
+    match abi {
+        Abi::Linux => crate::vdso::map_into(vmar, stack_bottom)
+            .or_else(|| crate::vdso_note::map_into(vmar, stack_bottom, false)),
+        Abi::Linux32 => crate::vdso_note::map_into(vmar, stack_bottom, true),
+        Abi::Freebsd => None,
+    }
+}
+
 /// Whether the identification bytes say i386: a 32-bit image for this
 /// machine's own 32-bit mode, which runs in compatibility mode as
 /// [`Abi::Linux32`].
@@ -962,9 +980,7 @@ impl LinuxElfLoader {
             // FreeBSD-shaped stack that never carries `AT_SYSINFO_EHDR`, so
             // mapping it there would leave an executable region in the address
             // space that nothing can ever reach.
-            let vdso_base = (abi == Abi::Linux)
-                .then(|| crate::vdso::map_into(vmar, stack_bottom))
-                .flatten();
+            let vdso_base = map_vdso(abi, vmar, stack_bottom);
             // Under the vDSO when there is one, under the stack when there is
             // not: both leave the sigpage out of the way of `brk` and of a
             // kernel-chosen `mmap`.
@@ -1134,9 +1150,7 @@ impl LinuxElfLoader {
         )?;
         let mut sp = stack_top;
         debug!("load stack bottom: {:#x}", stack_bottom);
-        let vdso_base = (abi == Abi::Linux)
-            .then(|| crate::vdso::map_into(vmar, stack_bottom))
-            .flatten();
+        let vdso_base = map_vdso(abi, vmar, stack_bottom);
         // See the interpreter path above.
         let sigreturn = (abi == Abi::Linux)
             .then(|| crate::signal::sigpage::map_into(vmar, vdso_base.unwrap_or(stack_bottom)))

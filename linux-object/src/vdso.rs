@@ -353,7 +353,11 @@ pub fn status() -> alloc::string::String {
 /// Split out from [`map_into`] because reaching it there needs a process, a
 /// VMAR and a vDSO whose clock is live, and none of the three says anything
 /// about the arithmetic.
-fn placement(stack_bottom: VirtAddr, vmar_addr: VirtAddr, len: usize) -> Option<(VirtAddr, usize)> {
+pub(crate) fn placement(
+    stack_bottom: VirtAddr,
+    vmar_addr: VirtAddr,
+    len: usize,
+) -> Option<(VirtAddr, usize)> {
     let top = stack_bottom.checked_sub(STACK_GUARD)?;
     let base = top.checked_sub(len)?;
     let offset = base.checked_sub(vmar_addr)?;

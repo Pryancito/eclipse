@@ -115,6 +115,22 @@ struct vdso_data {
 // The kernel writes them at boot and on `settimeofday`, i.e. essentially never.
 __attribute__((section(".vdso_data"), aligned(64))) struct vdso_data _vdso_data;
 
+// The ELF note Linux's own vDSO carries (`ELFNOTE(Linux, 0,
+// LINUX_VERSION_CODE)` in `arch/x86/entry/vdso/vdso-note.S`): name "Linux",
+// type 0, one word of `KERNEL_VERSION(a, b, c)`. glibc before 2.36 reads it in
+// `_dl_discover_osversion` and only falls back to parsing `uname -r` when it
+// is missing. `uname -r` here is Eclipse's own version ("0.9.0"), which those
+// glibcs take for a kernel older than 3.2 and refuse with "FATAL: kernel too
+// old": every program of Steam's runtime (glibc 2.31) died that way. The
+// number is the Linux ABI this kernel implements (6.6, see
+// `linux_object::uname`), not a version anyone reads.
+#define VDSO_LINUX_ABI ((6u << 16) | (6u << 8) | 0u)
+__attribute__((section(".note.Linux"), aligned(4), used)) static const struct {
+    uint32_t namesz, descsz, type;
+    char name[8];
+    uint32_t desc;
+} vdso_linux_note = {6, 4, 0, "Linux", VDSO_LINUX_ABI};
+
 #define VDSO_CLOCK_REALTIME 0
 #define VDSO_CLOCK_MONOTONIC 1
 #define VDSO_CLOCK_MONOTONIC_RAW 4

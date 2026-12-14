@@ -59,6 +59,7 @@ const E_SHSTRNDX: usize = 62;
 
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
+const PT_NOTE: u32 = 4;
 const SHT_SYMTAB: u32 = 2;
 const SHT_RELR: u32 = 19;
 
@@ -701,4 +702,26 @@ fn las_lineas_del_motivo_se_juntan_sin_separador_colgando() {
     assert_eq!(build::one_line("\n\n"), "");
     // Las lineas vacias de enmedio no dejan `; ; ` en la linea de estado.
     assert_eq!(build::one_line("una\n\n\ndos"), "una; dos");
+}
+
+/// The "Linux" note, in a `PT_NOTE` inside the mapped segment, with an ABI at
+/// least 3.2.0: what glibc before 2.36 reads instead of `uname -r` (which
+/// says Eclipse's own version) to decide the kernel is not too old.
+#[test]
+fn the_image_carries_the_linux_version_note_glibc_reads() {
+    let Some(img) = fixture() else { return };
+    let ph = phdr(&img, PT_NOTE);
+    let off = u64at(&img, ph + 8) as usize;
+    assert_eq!(
+        u64at(&img, ph + 16),
+        off as u64,
+        "PT_NOTE fuera del mapeo 1:1"
+    );
+    assert_eq!(u32at(&img, off), 6, "namesz");
+    assert_eq!(u32at(&img, off + 4), 4, "descsz");
+    assert_eq!(u32at(&img, off + 8), 0, "type");
+    assert_eq!(&img[off + 12..off + 18], b"Linux\0");
+    let abi = u32at(&img, off + 20);
+    assert!(abi >= (3 << 16) | (2 << 8), "ABI {:#x} < 3.2.0", abi);
+    assert!(off + 24 <= build::verify(&img).load_len);
 }

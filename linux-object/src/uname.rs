@@ -36,17 +36,12 @@ pub const OS_TYPE: &str = "Eclipse";
 /// 6.6 is the LTS whose ABI subset this tree implements: above every glibc
 /// minimum in circulation, and consistent with the interfaces already here
 /// that postdate 5.15 (`MFD_NOEXEC_SEAL` is 6.3).
-///
-/// It said the bare product version ("0.9.0") until 2026-12-14, and Steam's
-/// containers (pressure-vessel runs everything on the runtime's glibc 2.31)
-/// died at once with "FATAL: kernel too old". Newer host glibcs (2.36+) no
-/// longer check, which is why it went unseen.
 pub const ECLIPSE_VERSION: &str = "0.9.0";
 #[cfg(target_os = "none")]
-pub const OS_RELEASE: &str = "6.6.0-eclipse-0.9.0";
+pub const OS_RELEASE: &str = "0.9.0";
 /// LibOS builds keep their distinguishing suffix, still in parseable form.
 #[cfg(not(target_os = "none"))]
-pub const OS_RELEASE: &str = "6.6.0-eclipse-0.9.0-libos";
+pub const OS_RELEASE: &str = "0.9.0-libos";
 
 /// Maximum length of a host or domain name, per POSIX HOST_NAME_MAX on Linux
 /// (`sethostname(2)` answers EINVAL above this).

@@ -44,6 +44,13 @@ SECTIONS
     .gnu.version_r  : { *(.gnu.version_r) }
     .dynamic        : { *(.dynamic) } :text :dynamic
 
+    /*
+     * The "Linux" note with the ABI version, in a PT_NOTE of its own (see
+     * `vdso_linux_note` in vdso.c). Matched before the discard below, which
+     * still drops every other note.
+     */
+    .note           : { *(.note.Linux) } :text :note
+
     .rodata         : { *(.rodata*) }                       :text
     .text           : { *(.text*) }
     .altinstructions : { *(.altinstructions) }
@@ -75,6 +82,7 @@ PHDRS
 {
     text    PT_LOAD    FILEHDR PHDRS FLAGS(5);   /* PF_R | PF_X */
     dynamic PT_DYNAMIC FLAGS(4);                 /* PF_R        */
+    note    PT_NOTE    FLAGS(4);                 /* PF_R        */
 }
 
 /*
