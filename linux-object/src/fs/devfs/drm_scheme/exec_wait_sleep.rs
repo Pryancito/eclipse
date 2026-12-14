@@ -27,7 +27,8 @@ const MAX_EXEC_WAIT_TIMEOUT_REPORTS: u32 = 8;
 
 /// The pre-wait ran out: say which fences, once per `EXEC` up to the
 /// budget, and answer the `EIO` the arm would have answered 10 s later.
-fn exec_wait_gave_up(handles: &[u32], points: &[u64]) -> LxResult<()> {
+fn exec_wait_gave_up(handles: &[u32], points: &[u64], data: usize) -> LxResult<()> {
+    release_exec_sigs(data);
     let n = EXEC_WAIT_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
     if n < MAX_EXEC_WAIT_TIMEOUT_REPORTS {
         kernel_hal::klog_warn!(
@@ -45,6 +46,37 @@ fn exec_wait_gave_up(handles: &[u32], points: &[u64]) -> LxResult<()> {
         );
     }
     Err(LxError::EIO)
+}
+
+/// The `EXEC` at `data` is answered EIO before it reached the driver: what
+/// it was to signal will never be submitted. Release those points as
+/// errored ([`zcore_drivers::scheme::syncobj::fail_point`]), as a failed
+/// job's fences are signaled with an error in Linux, or a `WAIT_FOR_SUBMIT`
+/// waiter on one (NVK's, INT64_MAX deadline) waits forever. Only the
+/// caller's own handles; an array that cannot be read is left alone.
+fn release_exec_sigs(data: usize) {
+    // SAFETY: the caller checked `EXEC_REQUEST_BYTES` at `data` readable.
+    let (sig_ptr, sig_count) = unsafe { zcore_drivers::display::exec_sig_list(data) };
+    if sig_ptr == 0 || sig_count == 0 || sig_count > zcore_drivers::display::EXEC_MAX_WAITS {
+        return;
+    }
+    if ucheck(
+        sig_ptr,
+        sig_count as usize * zcore_drivers::display::EXEC_SYNC_BYTES,
+    )
+    .is_err()
+    {
+        return;
+    }
+    let pid = drm::current_pid();
+    // SAFETY: `ucheck` just said the array is readable.
+    for (handle, point, binary) in
+        unsafe { zcore_drivers::display::exec_sig_entries(sig_ptr, sig_count) }
+    {
+        if zcore_drivers::scheme::syncobj::usable_by(pid, handle) {
+            zcore_drivers::scheme::syncobj::fail_point(handle, point, binary);
+        }
+    }
 }
 
 impl DrmDev {
@@ -131,14 +163,14 @@ impl DrmDev {
                         Err(zcore_drivers::scheme::syncobj::WaitOutcome::Timeout)
                     ) {
                         acct.timed_out();
-                        return exec_wait_gave_up(&handles, &points);
+                        return exec_wait_gave_up(&handles, &points, data);
                     }
                     return Ok(());
                 }
                 None => {
                     if !fence_poll_wait(acct.probes, acct.start, deadline).await? {
                         acct.timed_out();
-                        return exec_wait_gave_up(&handles, &points);
+                        return exec_wait_gave_up(&handles, &points, data);
                     }
                     acct.probe();
                 }

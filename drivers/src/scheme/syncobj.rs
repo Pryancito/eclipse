@@ -2031,6 +2031,43 @@ fn signal_point(handle: u32, point: u64, chain: Option<bool>) -> bool {
     true
 }
 
+/// The submission that was to signal `handle` at `point` (a binary slot
+/// when `binary`) failed and never will: release it as a fence signaled
+/// with an error, the way a killed channel's fences are in Linux. The
+/// counter reaches the point, so a `WAIT_FOR_SUBMIT` waiter -- NVK's waits
+/// carry an INT64_MAX deadline -- stops waiting, and the point is marked
+/// errored, so an `EXEC` behind it answers EIO as behind a timed-out fence
+/// ([`reached_by_timeout`]). Returns `false` for an unknown handle.
+pub fn fail_point(handle: u32, point: u64, binary: bool) -> bool {
+    let point = if binary { 1 } else { point.max(1) };
+    let before = {
+        let mut table = TABLE.lock();
+        let d = resolve_locked(&mut table);
+        let before = table
+            .objects
+            .iter()
+            .find(|o| o.handle == handle)
+            .map(|o| o.point);
+        drop(table);
+        d.run();
+        match before {
+            Some(p) => p,
+            None => return false,
+        }
+    };
+    if !signal_point(handle, point, Some(!binary)) {
+        return false;
+    }
+    let mut table = TABLE.lock();
+    let after = table
+        .objects
+        .iter()
+        .find(|o| o.handle == handle)
+        .map_or(before, |o| o.point);
+    mark_errored(&mut table, handle, before, after.min(point).max(before));
+    true
+}
+
 /// Snapshot of `handle`'s current fence, for
 /// `SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE`: the point whose arrival
 /// the exported fence stands for. `None` for an unknown handle.
