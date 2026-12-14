@@ -111,6 +111,12 @@ pub(super) fn install_console(rootfs: &Path) {
 /// the real display is derived from the socket name rather than trusting
 /// `$DISPLAY`; and `after =` only orders the FORK of labwc, not Xwayland's
 /// readiness, so it waits for the `/tmp/.X11-unix/X*` socket itself.
+///
+/// It detaches at once (`setsid`, like `eclipse-boot-sound`): labwc's
+/// Xwayland is lazy, so the first `setxkbmap` is what starts the X server,
+/// and on real hardware that took 2.7 s that init spent waiting for this
+/// oneshot instead of reaching the chime and its supervision loop.
+///
 /// `/usr/local/bin/eclipse-gtk-caches`: the two GTK caches the Wayland
 /// session must have BEFORE the first GTK client starts, as a boot oneshot
 /// ordered ahead of labwc (`gtk-caches.service`). `eclipse-x11-prepare` does
@@ -239,6 +245,13 @@ fn write_xkbmap_wrapper(rootfs: &Path) {
           # Eclipse OS: apply the X keymap to Xwayland so X11 clients (xterm) can\n\
           # type. Wayland clients get their keymap in-process; the X server does\n\
           # not, and comes up without one on this stack. See eclipse-xkbmap doc.\n\
+          # Detach, like the boot chime: the first setxkbmap is what starts the\n\
+          # lazy Xwayland (2.7 s on real HW), and init waits for a oneshot to\n\
+          # end before the chime and its supervision loop.\n\
+          if [ -z \"${ECLIPSE_XKBMAP_DETACHED:-}\" ]; then\n\
+          \x20 ECLIPSE_XKBMAP_DETACHED=1 setsid \"$0\" </dev/null >/dev/null 2>&1 &\n\
+          \x20 exit 0\n\
+          fi\n\
           log=\"${HOME:-/root}/.eclipse-xkbmap.log\"\n\
           layout=\"${ECLIPSE_XKB_LAYOUT:-}\"\n\
           [ -z \"$layout\" ] && [ -r /proc/kbd ] && layout=$(tr -d '[:space:]' < /proc/kbd)\n\

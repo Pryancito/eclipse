@@ -1925,6 +1925,7 @@ fn primary_main(config: kernel_hal::KernelConfig) {
                     // `nvidia.console_gpu` deliberately left the console-GSP
                     // gate shut at boot; the task opens it under the pause.
                     want_console_gpu && !kernel_hal::cmdline::flag(&options.cmdline, "nvidia.console_gsp"),
+                    bringup_wait_after_read(&options.cmdline),
                 );
             }
             if nv.nvkms {
@@ -2451,11 +2452,31 @@ async fn nvkms_for_served_cards(consoles: usize) {
     }
 }
 
+/// How long the deferred console bring-up sleeps after init's first read of
+/// `/proc/gpuready`, before it pauses the scanout and starts the GPU.
+///
+/// 4 s unless `nvidia.bringup_wait=<ms>` says otherwise (at most 30 s). The
+/// 4 s keep the hour that has always worked on a dual-2060 box (see the
+/// comment at the sleep), and they are most of what labwc waits for the
+/// console GPU on every boot (6.0 s of it on real hardware, 2026-12-14): the
+/// word exists so a shorter wait can be tried on a machine with one boot,
+/// and the default stays until a machine has shown it safe.
+#[cfg(any(feature = "linux", test))]
+fn bringup_wait_after_read(cmdline: &str) -> core::time::Duration {
+    const DEFAULT_MS: u64 = 4_000;
+    const MAX_MS: u64 = 30_000;
+    let ms = kernel_hal::cmdline::value(cmdline, "nvidia.bringup_wait")
+        .and_then(kernel_hal::cmdline::parse_number)
+        .map_or(DEFAULT_MS, |ms| ms.min(MAX_MS));
+    core::time::Duration::from_millis(ms)
+}
+
 #[cfg(feature = "linux")]
 fn schedule_deferred_console_bringup(
     reason: &'static str,
     may_enable_ce: bool,
     open_console_gsp: bool,
+    wait_after_read: core::time::Duration,
 ) {
     klog_info!(
         "Eclipse: {} — tarea diferida programada (espera desktop, luego gpustep14)",
@@ -2499,10 +2520,14 @@ fn schedule_deferred_console_bringup(
             // route (see the window below). So the read wakes the task, but
             // the bring-up keeps the hour that works. Init is waiting on
             // `/proc/gpuready` meanwhile, so these seconds cost no frames.
-            kernel_hal::thread::sleep_until(timer_now() + Duration::from_secs(4)).await;
+            // `nvidia.bringup_wait=<ms>` changes those 4 s, to try a shorter
+            // wait on a given machine without a rebuild (see
+            // `bringup_wait_after_read`).
+            kernel_hal::thread::sleep_until(timer_now() + wait_after_read).await;
             kernel_hal::klog_info!(
-                "Eclipse: {} — userspace pregunto por /proc/gpuready; bring-up consola a la hora de siempre (scanout pausado)",
-                reason
+                "Eclipse: {} — userspace pregunto por /proc/gpuready; bring-up consola tras {} ms (scanout pausado)",
+                reason,
+                wait_after_read.as_millis()
             );
         } else if saw_graphics {
             // Let labwc finish its first few frames before freezing scanout.
@@ -2693,9 +2718,27 @@ fn secondary_main() -> ! {
 #[cfg(test)]
 mod tests {
     use super::{
-        deadlock_spins, multigpu_verdict, scanout_gpu_bringup_asked, served_consoles_for_nvkms,
-        MultiGpu,
+        bringup_wait_after_read, deadlock_spins, multigpu_verdict, scanout_gpu_bringup_asked,
+        served_consoles_for_nvkms, MultiGpu,
     };
+
+    /// The console bring-up keeps its 4 s after init's read unless the boot
+    /// line names another wait, which is capped and never misread.
+    #[test]
+    fn bringup_wait_is_four_seconds_unless_the_boot_line_says_otherwise() {
+        use core::time::Duration;
+        assert_eq!(bringup_wait_after_read(REAL), Duration::from_secs(4));
+        let with = |w: &str| bringup_wait_after_read(&alloc::format!("{REAL}:{w}"));
+        assert_eq!(with("nvidia.bringup_wait=0"), Duration::ZERO);
+        assert_eq!(
+            with("nvidia.bringup_wait=1500"),
+            Duration::from_millis(1500)
+        );
+        assert_eq!(with("nvidia.bringup_wait=999999"), Duration::from_secs(30));
+        // A typo keeps the wait that works, not a shorter one.
+        assert_eq!(with("nvidia.bringup_wait=2s"), Duration::from_secs(4));
+        assert_eq!(with("nvidia.bringup_wait"), Duration::from_secs(4));
+    }
 
     /// The line a live Eclipse boots with, which mentions no threshold.
     const REAL: &str = "LOG=error:TERM=xterm-256color:console.shell=true:ROOT=/dev/sda2";
