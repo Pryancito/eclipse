@@ -127,3 +127,46 @@ fn readlink_and_o_nofollow_through_a_link_on_the_way() {
     );
     assert_eq!(on_the_way, Ok(()));
 }
+
+/// `O_PATH`.
+const O_PATH: usize = 0o10_000_000;
+
+/// `readlinkat(fd, "")` reads the link `fd` was opened on with
+/// `O_PATH | O_NOFOLLOW`, as Linux has since 2.6.39; on anything else it
+/// is `ENOENT`, never `EINVAL`. Steam's pressure-vessel walks every path in
+/// its container this way.
+#[test]
+fn readlinkat_with_an_empty_path_reads_the_link_the_descriptor_is_on() {
+    let proc = a_process(45_474, "nf_d");
+    let (on_link, on_file, on_cwd) = on_a_thread(&proc, |sys| {
+        Box::pin(async move {
+            let read = |fd: FileDesc| {
+                let mut buf = [0u8; 16];
+                sys.sys_readlinkat(
+                    fd,
+                    UserInPtr::from(b"\0".as_ptr() as usize),
+                    UserOutPtr::from(buf.as_mut_ptr() as usize),
+                    buf.len(),
+                )
+                .map(|n| buf[..n].to_vec())
+            };
+            let open = |path: &[u8]| {
+                let fd = sys
+                    .sys_openat(
+                        FileDesc::CWD,
+                        UserInPtr::from(path.as_ptr() as usize),
+                        O_PATH | O_NOFOLLOW,
+                        0,
+                    )
+                    .unwrap();
+                FileDesc::from(fd)
+            };
+            let link = open(b"/nf_d/d/fl\0");
+            let file = open(b"/nf_d/d/f\0");
+            (read(link), read(file), read(FileDesc::CWD))
+        })
+    });
+    assert_eq!(on_link, Ok(b"f".to_vec()));
+    assert_eq!(on_file, Err(LxError::ENOENT));
+    assert_eq!(on_cwd, Err(LxError::ENOENT));
+}
