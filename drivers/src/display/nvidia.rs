@@ -246,7 +246,7 @@ pub mod frontend;
 /// `EXEC` carries only the syncobjs its client names, so without this a
 /// compositor sampling a client's just-rendered frame waited for nothing at
 /// all unless both sides spoke `linux-drm-syncobj-v1`. Own file for the size
-/// ceiling; the hatch is `nvidia.implicit_sync=off`.
+/// ceiling; off by default as on Linux, `nvidia.implicit_sync=on` enables it.
 pub(super) mod implicit_sync;
 use gem_free_queue::DeferredGemFree;
 use vram_alloc::NvidiaVramAllocator;

@@ -7709,13 +7709,13 @@ fn a_wedged_context_a_consumer_waits_on_is_a_zombie_while_its_process_renders_on
     assert_eq!(vm_bind_ops(&gpu, A, &mut [map(h2, FRAME_VA, 65536)]), Ok(0));
     assert!(crate::scheme::gem_mmap::add_ref(h2, B).is_some());
     assert_eq!(vm_bind_ops(&gpu, B, &mut [map(h2, FRAME_VA, 65536)]), Ok(0));
-    // Without implicit sync: with it B's ring would ACQUIRE A's fence too
+    // Without implicit sync (the default; said here because the test is
+    // about it): with it B's ring would ACQUIRE A's fence too
     // (a peer mapping of A's page, so B a waiter of the zombie as well),
     // and this test is about the compositor's wait and the close behind
     // B's ring, not about that one.
     implicit_sync::set_enabled(false);
     assert_eq!(exec(&gpu, B, ch_b, &[push(FRAME_VA, 16)], &[], &[]), Ok(0));
-    implicit_sync::set_enabled(true);
     assert!(gpu.nouveau_gem_close(h2, B));
     assert!(gpu.nouveau_gem_close(h2, A));
     assert_eq!(gpu.nouveau_deferred_frees.lock().len(), 1);
