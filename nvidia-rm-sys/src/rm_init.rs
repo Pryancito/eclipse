@@ -611,6 +611,14 @@ pub fn ctx_alloc(device_instance: u32, ctx_idx: u32, pid: u32) -> Result<CtxAllo
         buf_gpu_va: 0,
     };
     let status = unsafe { eclipse_rm_ctx_alloc(device_instance, ctx_idx, &mut out) };
+    crate::ctx_history::record(
+        device_instance,
+        ctx_idx,
+        format_args!(
+            "ctx_alloc pid={} -> {:#x} (channel h={:#x} compute h={:#x})",
+            pid, status, out.h_channel, out.h_compute
+        ),
+    );
     if status == NV_OK {
         Ok(out)
     } else {
@@ -631,7 +639,13 @@ extern "C" {
 /// Serialized through `RmGate` like every other RM entry.
 pub fn ctx_free(device_instance: u32, ctx_idx: u32) -> NV_STATUS {
     let _gate = RmGate::lock();
-    unsafe { eclipse_rm_ctx_free(device_instance, ctx_idx) }
+    let status = unsafe { eclipse_rm_ctx_free(device_instance, ctx_idx) };
+    crate::ctx_history::record(
+        device_instance,
+        ctx_idx,
+        format_args!("ctx_free -> {:#x}", status),
+    );
+    status
 }
 
 /// Tear down context 0's singleton step17 channel and clear its cache so the
@@ -665,7 +679,13 @@ extern "C" {
 /// `RmGate` like every other RM entry.
 pub fn ctx_prime(device_instance: u32, ctx_idx: u32) -> NV_STATUS {
     let _gate = RmGate::lock();
-    unsafe { eclipse_rm_ctx_prime(device_instance, ctx_idx) }
+    let status = unsafe { eclipse_rm_ctx_prime(device_instance, ctx_idx) };
+    crate::ctx_history::record(
+        device_instance,
+        ctx_idx,
+        format_args!("ctx_prime -> {:#x}", status),
+    );
+    status
 }
 
 /// Mirror of `EclipseHwCursorInit` (vendor/eclipse_rm_init.c): per-stage
@@ -2368,6 +2388,14 @@ pub fn class_alloc(
             &mut alloc_status,
         )
     };
+    crate::ctx_history::record(
+        device_instance,
+        ctx_idx,
+        format_args!(
+            "class_alloc {:#06x} -> {:#x} h={:#x} (alloc {:#x})",
+            class_id, status, h_object, alloc_status
+        ),
+    );
     if status == NV_OK {
         Ok((h_object, alloc_status))
     } else {
@@ -2379,7 +2407,13 @@ pub fn class_alloc(
 /// allocated for: the handle lives in that context's client only.
 pub fn class_free(device_instance: u32, ctx_idx: u32, h_object: u32) -> NV_STATUS {
     let _gate = RmGate::lock();
-    unsafe { eclipse_rm_class_free(device_instance, ctx_idx, h_object) }
+    let status = unsafe { eclipse_rm_class_free(device_instance, ctx_idx, h_object) };
+    crate::ctx_history::record(
+        device_instance,
+        ctx_idx,
+        format_args!("class_free h={:#x} -> {:#x}", h_object, status),
+    );
+    status
 }
 
 /// Physical address of the RM-backed channel's error notifier -- the 4 KiB
