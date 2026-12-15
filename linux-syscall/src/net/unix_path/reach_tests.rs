@@ -172,3 +172,48 @@ fn reaching_a_socket_takes_write_permission_on_its_node() {
         })
     });
 }
+
+#[test]
+fn a_socket_is_reached_through_another_path_to_its_node() {
+    // What a bind mount does: bubblewrap puts the session bus
+    // (`$XDG_RUNTIME_DIR/bus`) at `/run/pressure-vessel/bus`, and Steam's
+    // client could not reach it ("Can't find session bus"). On Linux
+    // `connect` finds the socket by its inode. A hard link is the same
+    // node under another name.
+    let proc = a_process(43_409);
+    on_a_thread(&proc, |sys| {
+        Box::pin(async move {
+            let mut s = own(sys);
+            mkdir(&s, "/node-a", 0o777);
+            mkdir(&s, "/node-b", 0o777);
+            let server = s.sys_socket(AF_UNIX, SOCK_STREAM, 0).unwrap();
+            assert_eq!(bind(&mut s, server, "/node-a/bus").await, Ok(0));
+            assert_eq!(s.sys_listen(server, 8), Ok(0));
+            let look = |s: &Syscall<'_>, path: &str| {
+                s.linux_process()
+                    .lookup_inode_at(FileDesc::CWD, path, true)
+                    .unwrap()
+            };
+            let node = look(&s, "/node-a/bus");
+            let other = look(&s, "/node-b");
+            other.link("bus", &node).unwrap();
+            let c = s.sys_socket(AF_UNIX, SOCK_STREAM, 0).unwrap();
+            assert_eq!(
+                connect(&mut s, c, "/node-b/bus").await,
+                Ok(0),
+                "the socket's node under another name did not reach it"
+            );
+            // A socket node nobody is bound to is still nobody's.
+            let lone = s.sys_socket(AF_UNIX, SOCK_STREAM, 0).unwrap();
+            assert_eq!(bind(&mut s, lone, "/node-a/gone").await, Ok(0));
+            let gone = look(&s, "/node-a/gone");
+            other.link("gone", &gone).unwrap();
+            assert_eq!(s.sys_close(lone.into()), Ok(0));
+            let c2 = s.sys_socket(AF_UNIX, SOCK_STREAM, 0).unwrap();
+            assert_eq!(
+                connect(&mut s, c2, "/node-b/gone").await,
+                Err(LxError::ENOENT)
+            );
+        })
+    });
+}
