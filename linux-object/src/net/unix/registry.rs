@@ -53,6 +53,8 @@ impl BindOwner {
 struct Bound {
     sock: Weak<UnixSocketState>,
     uid: u32,
+    /// The filesystem node `bind` made for the name, `(dev, inode)`.
+    node: Option<(usize, usize)>,
 }
 
 /// Every bound name, and how many each user holds. The two change together
@@ -110,6 +112,7 @@ impl Registry {
             Bound {
                 sock: Arc::downgrade(sock),
                 uid: owner.uid,
+                node: None,
             },
         );
         *self.per_uid.entry(owner.uid).or_insert(0) += 1;
@@ -152,6 +155,27 @@ impl Registry {
     /// `purge_dead`, and never answers.
     pub(super) fn get(&self, path: &str) -> Option<Arc<UnixSocketState>> {
         self.names.get(path).and_then(|b| b.sock.upgrade())
+    }
+
+    /// Record the filesystem node `bind` made for `path`.
+    pub(super) fn set_node(&mut self, path: &str, node: Option<(usize, usize)>) {
+        if let Some(bound) = self.names.get_mut(path) {
+            bound.node = node;
+        }
+    }
+
+    /// The live socket whose node is `node`, with the name it was bound
+    /// by: how a `connect` through another path to the same node (a bind
+    /// mount, another mount namespace's view, a hard link) reaches it, as
+    /// Linux finds a socket by its inode and not by the name. A walk of
+    /// the table, taken only when the name itself is not bound.
+    pub(super) fn by_node(&self, node: (usize, usize)) -> Option<(String, Arc<UnixSocketState>)> {
+        self.names.iter().find_map(|(path, b)| {
+            (b.node == Some(node))
+                .then(|| b.sock.upgrade())
+                .flatten()
+                .map(|sock| (path.clone(), sock))
+        })
     }
 
     /// Whether the socket at `path` is gone (or nothing is bound there).

@@ -858,6 +858,7 @@ impl UnixSocketState {
             return Err(LxError::EINVAL);
         }
         registry.insert(path.clone(), self, owner)?;
+        registry.set_node(&path, fs_node);
         inner.path = path;
         inner.fs_node = fs_node;
         Ok(())
@@ -972,6 +973,15 @@ impl UnixSocketState {
         // The old peer's `Drop` may have left READABLE|CLOSED on the bus.
         inner.clear_stale_readable();
         Ok(())
+    }
+
+    /// The name of the live socket bound with node `node` (`(dev,
+    /// inode)`), whatever path reached the node: see `Registry::by_node`.
+    pub fn name_of_node(node: (usize, usize)) -> Option<String> {
+        let found = REGISTRY.lock().by_node(node);
+        // The socket is dropped here, outside the registry lock: its `Drop`
+        // takes that lock.
+        found.map(|(path, _sock)| path)
     }
 
     /// Look up a registered socket by path.

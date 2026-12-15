@@ -153,9 +153,13 @@ impl Syscall<'_> {
         if !is_pathname(path) {
             return Ok(key);
         }
-        let Some(node) = UnixSocketState::lookup(&key).and_then(|s| s.fs_node()) else {
+        let Some(sock) = UnixSocketState::lookup(&key) else {
+            return self.unix_reach_by_node(path, key);
+        };
+        let Some(node) = sock.fs_node() else {
             return Ok(key);
         };
+        drop(sock);
         let proc = self.linux_process();
         let inode = proc.lookup_inode_at(FileDesc::CWD, path, true)?;
         let md = inode.metadata()?;
@@ -164,6 +168,29 @@ impl Syscall<'_> {
         }
         proc.check_access(&md, ACCESS_WRITE, true)?;
         Ok(key)
+    }
+
+    /// No socket is bound by the name `key`: the socket node at `path`
+    /// may still be a bound socket's, reached by another path than the one
+    /// it was bound by. bubblewrap binds the session bus
+    /// (`$XDG_RUNTIME_DIR/bus`) to `/run/pressure-vessel/bus` and Flatpak
+    /// to `/run/flatpak/bus`; on Linux `connect` walks to the inode and
+    /// finds the socket there. Answers that socket's name, or `key` when the
+    /// walk ends at no bound socket node (the caller's `ENOENT`).
+    fn unix_reach_by_node(&self, path: &str, key: String) -> LxResult<String> {
+        let proc = self.linux_process();
+        let Ok(inode) = proc.lookup_inode_at(FileDesc::CWD, path, true) else {
+            return Ok(key);
+        };
+        let md = inode.metadata()?;
+        if md.type_ != FileType::Socket {
+            return Ok(key);
+        }
+        let Some(name) = UnixSocketState::name_of_node((md.dev, md.inode)) else {
+            return Ok(key);
+        };
+        proc.check_access(&md, ACCESS_WRITE, true)?;
+        Ok(name)
     }
 
     /// [`Self::unix_reach`] for an address a datagram is sent to.
