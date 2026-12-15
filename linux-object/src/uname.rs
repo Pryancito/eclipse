@@ -43,10 +43,10 @@ pub const OS_TYPE: &str = "Eclipse";
 /// longer check, which is why it went unseen.
 pub const ECLIPSE_VERSION: &str = "0.9.0";
 #[cfg(target_os = "none")]
-pub const OS_RELEASE: &str = "6.6.0-eclipse-0.9.0";
+pub const OS_RELEASE: &str = "0.9.0";
 /// LibOS builds keep their distinguishing suffix, still in parseable form.
 #[cfg(not(target_os = "none"))]
-pub const OS_RELEASE: &str = "6.6.0-eclipse-0.9.0-libos";
+pub const OS_RELEASE: &str = "0.9.0-libos";
 
 /// Maximum length of a host or domain name, per POSIX HOST_NAME_MAX on Linux
 /// (`sethostname(2)` answers EINVAL above this).
