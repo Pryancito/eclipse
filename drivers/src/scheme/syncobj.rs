@@ -136,6 +136,13 @@ struct Syncobj {
     /// or export them -- signal another process's sync_file early, or
     /// re-arm a fence a compositor was about to wait on.
     kernel_only: bool,
+    /// The fence of a job the DRM core's `EXEC` queue holds
+    /// ([`create_scheduled`]): counts as SUBMITTED at point 1 from the
+    /// ioctl on, as the job's scheduler fence does in Linux, although no
+    /// hardware fence is behind it until the job reaches the ring. So a
+    /// `WAIT_AVAILABLE` or a `LAST_SUBMITTED` on a signal of the job answers
+    /// as on Linux, not when the job's dependencies have landed.
+    scheduled: bool,
 }
 
 impl Syncobj {
@@ -373,6 +380,14 @@ fn submitted_locked(table: &SyncobjTable, handle: u32, target: u64, depth: u8) -
     {
         return true;
     }
+    if target <= 1
+        && table
+            .objects
+            .iter()
+            .any(|o| o.handle == handle && o.scheduled)
+    {
+        return true;
+    }
     if depth == 0 {
         return false;
     }
@@ -559,6 +574,7 @@ fn keep_fence_for_dependents(table: &mut SyncobjTable, handle: u32, binary_only:
         // answer that changes nothing (see the field).
         chain: true,
         kernel_only: true,
+        scheduled: false,
     });
     let n = FENCES_KEPT.fetch_add(1, Ordering::Relaxed);
     if (n as u32) < MAX_STALL_REPORTS {
@@ -1565,6 +1581,29 @@ pub fn create(signaled: bool) -> u32 {
         links: Vec::new(),
         chain: false,
         kernel_only: false,
+        scheduled: false,
+    });
+    handle
+}
+
+/// A kernel syncobj for the fence of a job the DRM core's `EXEC` queue
+/// holds (`linux-object`'s `exec_sched`, Linux's `drm_sched` job): unsignaled,
+/// owned by no file, and SUBMITTED at point 1 from now on
+/// ([`Syncobj::scheduled`]). The queue links the job's signals to it, and
+/// the driver attaches the job's hardware fence to it once it has the job.
+#[cfg(not(feature = "process"))]
+pub fn create_scheduled() -> u32 {
+    let mut table = TABLE.lock();
+    let handle = next_handle_locked(&table);
+    table.objects.push(Syncobj {
+        handle,
+        point: 0,
+        refs: 1,
+        holders: alloc::vec::Vec::new(),
+        links: Vec::new(),
+        chain: false,
+        kernel_only: false,
+        scheduled: true,
     });
     handle
 }
@@ -1752,6 +1791,7 @@ fn try_create_capped(pid: u64, signaled: bool, cap: usize) -> Result<u32, Create
         links: Vec::new(),
         chain: false,
         kernel_only: false,
+        scheduled: false,
     });
     Ok(handle)
 }
@@ -2031,15 +2071,17 @@ enum Signaled {
     /// one it had already reached).
     At(u64),
     /// The point is a node of the chain behind nodes still in flight below
-    /// it (or at it), and is reached once they are: `from` is the highest
-    /// of them (see [`highest_node_below`]).
-    Queued { from: u64 },
+    /// it (or at it), and is reached once they are.
+    Queued,
 }
 
 /// [`timeline_signal`], and what the slot holds afterwards when `chain`
 /// says (see [`Syncobj::chain`]).
 fn signal_point(handle: u32, point: u64, chain: Option<bool>) -> bool {
-    !matches!(signal_point_inner(handle, point, chain), Signaled::Unknown)
+    !matches!(
+        signal_point_inner(handle, point, chain, false),
+        Signaled::Unknown
+    )
 }
 
 /// Whether a node of `obj`'s chain AT or below `point` is still waiting --
@@ -2052,7 +2094,11 @@ fn node_at_or_below_waiting(table: &SyncobjTable, obj: &Syncobj, point: u64) -> 
             .any(|g| g.handle == obj.handle && g.point > obj.point && g.point <= point)
 }
 
-fn signal_point_inner(handle: u32, point: u64, chain: Option<bool>) -> Signaled {
+/// With `errored` ([`fail_point`]), the points it delivers are marked as
+/// reached by a failed fence BEFORE the links behind them resolve, so a link
+/// to one of them takes the error along; marked after, a link resolved by the
+/// same signal had already gone clean.
+fn signal_point_inner(handle: u32, point: u64, chain: Option<bool>, errored: bool) -> Signaled {
     let (outcome, deferred) = {
         let mut table = TABLE.lock();
         let in_binary_slot = |table: &SyncobjTable| {
@@ -2111,8 +2157,13 @@ fn signal_point_inner(handle: u32, point: u64, chain: Option<bool>) -> Signaled 
                 });
                 ANY_LINKS.store(true, Ordering::Relaxed);
             }
+            // Queued behind the chain: what it delivers itself is from the
+            // node below it up, as a tainted transfer marks it.
+            if errored {
+                mark_errored(&mut table, handle, from, point);
+            }
             deferred.extend(resolve_locked(&mut table));
-            (Signaled::Queued { from }, deferred)
+            (Signaled::Queued, deferred)
         } else {
             // `drm_syncobj_replace_fence` of a binary slot: the fence it
             // carried goes, and whoever still waits on it keeps it (a
@@ -2128,6 +2179,7 @@ fn signal_point_inner(handle: u32, point: u64, chain: Option<bool>) -> Signaled 
             if let Some(chain) = chain {
                 obj.chain = chain;
             }
+            let before = obj.point;
             if point > obj.point {
                 obj.point = point;
             }
@@ -2152,6 +2204,9 @@ fn signal_point_inner(handle: u32, point: u64, chain: Option<bool>) -> Signaled 
             if dropped_link {
                 collect_orphans(&mut table);
             }
+            if errored {
+                mark_errored(&mut table, handle, before, p.min(point).max(before));
+            }
             deferred.extend(resolve_locked(&mut table));
             (Signaled::At(p), deferred)
         }
@@ -2160,7 +2215,7 @@ fn signal_point_inner(handle: u32, point: u64, chain: Option<bool>) -> Signaled 
     // satisfies (or, for a queued node, that waited for it to be submitted).
     match outcome {
         Signaled::At(p) => notify_signal(handle, p),
-        Signaled::Queued { .. } => notify_signal(handle, point),
+        Signaled::Queued => notify_signal(handle, point),
         Signaled::Unknown => {}
     }
     deferred.run();
@@ -2181,40 +2236,18 @@ fn signal_point_inner(handle: u32, point: u64, chain: Option<bool>) -> Signaled 
 #[cfg(not(feature = "process"))]
 pub fn fail_point(handle: u32, point: u64, binary: bool) -> bool {
     let point = if binary { 1 } else { point.max(1) };
-    let before = {
+    // The fences in flight resolved first: the points they reach are the
+    // GPU's, not the failure's.
+    {
         let mut table = TABLE.lock();
         let d = resolve_locked(&mut table);
-        let before = table
-            .objects
-            .iter()
-            .find(|o| o.handle == handle)
-            .map(|o| o.point);
         drop(table);
         d.run();
-        match before {
-            Some(p) => p,
-            None => return false,
-        }
-    };
-    let from = match signal_point_inner(handle, point, Some(!binary)) {
-        Signaled::Unknown => return false,
-        // Queued behind the chain: what it delivers itself is from the
-        // node below it up, as a tainted transfer marks it.
-        Signaled::Queued { from } => {
-            let mut table = TABLE.lock();
-            mark_errored(&mut table, handle, from, point);
-            return true;
-        }
-        Signaled::At(_) => before,
-    };
-    let mut table = TABLE.lock();
-    let after = table
-        .objects
-        .iter()
-        .find(|o| o.handle == handle)
-        .map_or(from, |o| o.point);
-    mark_errored(&mut table, handle, from, after.min(point).max(from));
-    true
+    }
+    !matches!(
+        signal_point_inner(handle, point, Some(!binary), true),
+        Signaled::Unknown
+    )
 }
 
 /// Snapshot of `handle`'s current fence, for
@@ -2607,6 +2640,7 @@ pub fn merge_fences(fences: &[(u32, u64)]) -> u32 {
             // A `dma_fence_array`: one fence, not a chain.
             chain: false,
             kernel_only: true,
+            scheduled: false,
         });
         if tainted {
             mark_errored(&mut table, handle, 0, 1);

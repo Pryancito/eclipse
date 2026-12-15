@@ -2240,6 +2240,9 @@ impl Syscall<'_> {
                     .as_any_ref()
                     .downcast_ref::<linux_object::fs::devfs::DrmDev>()
                 {
+                    // The caller's queued EXECs first: the driver knows of a
+                    // job's work on the buffer only once it has the job.
+                    linux_object::fs::devfs::drm_scheme::exec_sched::drain_current().await;
                     dev.cpu_prep_sleep(request as u32, arg1).await?;
                 }
             }
@@ -2255,7 +2258,14 @@ impl Syscall<'_> {
                     .as_any_ref()
                     .downcast_ref::<linux_object::fs::devfs::DrmDev>()
                 {
-                    dev.exec_wait_sleep(request as u32, arg1).await?;
+                    // Linux's way first: a job that must wait is queued and
+                    // the ioctl answers (`drm_scheme::exec_sched`).
+                    use linux_object::fs::devfs::drm_scheme::exec_sched::ExecPath;
+                    match dev.exec_queue(request as u32, arg1) {
+                        ExecPath::Queued => return Ok(0),
+                        ExecPath::Now => {}
+                        ExecPath::AsBefore => dev.exec_wait_sleep(request as u32, arg1).await?,
+                    }
                 }
             }
         }
@@ -2488,6 +2498,11 @@ impl Syscall<'_> {
         // DMA_BUF_IOCTL_EXPORT_SYNC_FILE / IMPORT_SYNC_FILE on a dma-buf fd:
         // a sync_file fd out, or one in -- the fd table again.
         if let Some(export) = dma_buf_sync_file_ioctl(request as u32) {
+            // An export names the buffer's work as the driver knows it: the
+            // caller's queued EXECs reach it first (`exec_sched`).
+            if export {
+                linux_object::fs::devfs::drm_scheme::exec_sched::drain_current().await;
+            }
             return self.sys_dma_buf_sync_file(&file_like, export, arg1);
         }
         // SYNCOBJ_HANDLE_TO_FD / SYNCOBJ_FD_TO_HANDLE — same fd-table-access
