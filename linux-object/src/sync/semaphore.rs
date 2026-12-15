@@ -331,12 +331,24 @@ impl Semaphore {
     /// as the current one differs, which makes the "it changed while I was
     /// getting here" race a no-op rather than a missed wakeup.
     pub async fn wait_for_change(&self, since: u64) -> Result<(), LxError> {
+        self.wait_for_change_until(since, None).await
+    }
+
+    /// [`Self::wait_for_change`] that gives up at `deadline` (a
+    /// [`kernel_hal::timer::timer_now`] instant) with `EAGAIN`: what
+    /// `semtimedop(2)` answers when its timeout runs out.
+    pub async fn wait_for_change_until(
+        &self,
+        since: u64,
+        deadline: Option<Duration>,
+    ) -> Result<(), LxError> {
         #[must_use = "future does nothing unless polled/`await`-ed"]
         struct ChangeFuture {
             inner: Arc<Mutex<SemaphoreInner>>,
             since: u64,
             sub_id: Option<u64>,
             timer: Option<kernel_hal::timer_waker::TimerWakerSlot>,
+            deadline: Option<Duration>,
         }
 
         impl Drop for ChangeFuture {
@@ -394,12 +406,21 @@ impl Semaphore {
                 if let Err(err) = crate::process::check_signals() {
                     return this.done(Err(err));
                 }
+                if this
+                    .deadline
+                    .is_some_and(|at| kernel_hal::timer::timer_now() >= at)
+                {
+                    return this.done(Err(LxError::EAGAIN));
+                }
                 // The backstop also covers the one thing the bus cannot
                 // report: `CAN_ACQUIRE` says the count went POSITIVE, and a
                 // `semop` with `sem_op == 0` is waiting for it to reach ZERO.
-                let deadline = kernel_hal::timer::deadline_after(Duration::from_millis(
+                let mut deadline = kernel_hal::timer::deadline_after(Duration::from_millis(
                     SEMOP_INTERRUPT_CHECK_TICK_MS,
                 ));
+                if let Some(at) = this.deadline {
+                    deadline = deadline.min(at);
+                }
                 if !kernel_hal::timer_waker::ensure_timer_waker(&mut this.timer, deadline, cx) {
                     cx.waker().wake_by_ref();
                 }
@@ -412,6 +433,7 @@ impl Semaphore {
             since,
             sub_id: None,
             timer: None,
+            deadline,
         }
         .await
     }

@@ -64,9 +64,6 @@
 //! native `__pad` slots are not padding there at all. Until that is written,
 //! `IPC_STAT` and `IPC_SET` through 117 hand the native layout to a 32-bit
 //! caller, so they answer `ENOSYS` here rather than writing it.
-//!
-//! `SEMTIMEDOP` answers `ENOSYS` for a different reason: this kernel has no
-//! `semtimedop` at either width yet.
 
 use super::*;
 
@@ -184,13 +181,11 @@ impl Syscall<'_> {
             // `struct sembuf` is six-byte entries at both widths, so the
             // native handler reads the caller's own memory as it stands.
             SEMOP => self.sys_semop(first, ptr.into(), second).await,
-            // Not implemented at EITHER width yet, so there is nothing to
-            // multiplex into. Said by name rather than silently becoming an
-            // untimed `semop`, which would park for ever where the caller
-            // asked for a deadline.
+            // The timeout is `fifth`, an `old_timespec32` here, which the
+            // native handler reads at the caller's width.
             SEMTIMEDOP => {
-                warn!("ipc: semtimedop is not implemented at any width");
-                Err(LxError::ENOSYS)
+                self.sys_semtimedop(first, ptr.into(), second, fifth.into())
+                    .await
             }
             SEMGET => self.sys_semget(first, second, third),
             // The multiplexer's own read. `ptr` does not point at the
