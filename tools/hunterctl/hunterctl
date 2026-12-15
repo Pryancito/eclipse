@@ -14,12 +14,13 @@
 #   hunterctl learning <on|off>
 #   hunterctl anomaly-detection <on|off>
 #   hunterctl privileged-deny <on|off>
-#   hunterctl trust <path|dir/>     add to the exec allowlist
-#   hunterctl deny <path|dir/>      add to the exec blacklist
-#   hunterctl untrusted <dir/>      add a world-writable location
+#   hunterctl trust <path|dir/>     add to the exec allowlist (live + /etc/hunter/whitelist)
+#   hunterctl deny <path|dir/>      add to the exec blacklist (live + /etc/hunter/blacklist)
+#   hunterctl untrusted <dir/>      add a world-writable location (live + policy.conf)
 #   hunterctl canary <file>...      ransomware tripwire: create decoy files, declare
 #                                   them now and in /etc/hunter/policy.conf
 #   hunterctl exempt <program>      the ransomware/injection detectors leave it alone
+#                                   (live + policy.conf)
 #   hunterctl release <pid>         lift a process's ransomware containment
 #   hunterctl seal                  one-way: from now on, only tighten
 #   hunterctl apply <file>          send a whole policy script (e.g. policy.conf)
@@ -70,7 +71,8 @@
 #                    [--action ID:LABEL[:COMMAND]]... [--wait SECS] TITLE [BODY]
 #                                   pop up a notification on the desktop (lunarbar);
 #                                   with --wait, print the button pressed
-#   hunterctl daemon [seconds]      hunterd: keep events and learned programs on disk
+#   hunterctl daemon [seconds]      hunterd: keep events, learned programs and the
+#                                   settings changed live on disk
 #   hunterctl persist               one pass of the daemon, now
 #   hunterctl history [--alerts|--critical] [--this-boot] [N]
 #                                   the last N events kept on disk (default 50, 0 = all)
@@ -80,6 +82,7 @@
 R=${HUNTERCTL_ROOT:-}
 PROC=$R/proc/hunter
 WHITELIST=/etc/hunter/whitelist
+BLACKLIST=/etc/hunter/blacklist
 HASHES=/etc/hunter/hashes
 SCAN=/proc/hunter_scan
 BOOTPROC=/proc/hunter_boot
@@ -131,6 +134,10 @@ LOGDIR=$R/var/log/hunter
 EVENTS=$LOGDIR/events.log
 STATEDIR=$R/var/lib/hunter
 LEARNED=$STATEDIR/learned
+# The switches (mode, learning, media-lock, ...) changed on the running
+# system: /proc/hunter lists them under `settings`, already as directives,
+# and the kernel applies this file right after policy.conf at the next boot.
+SETTINGS=$STATEDIR/settings
 CURSOR=$STATEDIR/events.cursor
 # events.log is rotated past LOG_MAX bytes into events.log.1 .. .LOG_KEEP, so
 # the history costs at most (LOG_KEEP + 1) * LOG_MAX of disk: 5 MiB.
@@ -620,7 +627,40 @@ persist() {
             ) && mv -f "$LEARNED.new" "$LEARNED"
         fi
     fi
-    rm -f "$snap" "$snap.l" "$snap.u"
+
+    # The settings file follows the kernel's list both ways: a switch put
+    # back where policy.conf has it leaves the list, and the file with it.
+    # Only on a kernel that has the section: without it, no list would read
+    # as "nothing changed" and throw the saved settings away.
+    if grep -q '^settings (' "$snap"; then
+        awk '/^settings \(/ { s = 1; next } s && /^  / { sub(/^  /, ""); print; next } { s = 0 }' \
+            "$snap" > "$snap.s"
+        if [ -s "$snap.s" ]; then
+            if ! { [ -f "$SETTINGS" ] && grep -v '^#' "$SETTINGS" | cmp -s - "$snap.s"; }; then
+                (
+                    umask 077
+                    {
+                        echo "# Settings changed on the running system, kept by hunterd and"
+                        echo "# applied after /etc/hunter/policy.conf at boot. A switch put back"
+                        echo "# where policy.conf has it leaves this file by itself."
+                        cat "$snap.s"
+                    } > "$SETTINGS.new"
+                ) && mv -f "$SETTINGS.new" "$SETTINGS"
+            fi
+        else
+            rm -f "$SETTINGS"
+        fi
+    fi
+    rm -f "$snap" "$snap.l" "$snap.u" "$snap.s"
+}
+
+# A line in a list file the kernel reads at boot, once, so that what was just
+# sent live is still there after a reboot. Live first, always: the kernel
+# parses it, so a typo never reaches the file.
+keep_line() {
+    mkdir -p "${2%/*}"
+    touch "$2"
+    grep -qxF -- "$1" "$2" || printf '%s\n' "$1" >> "$2"
 }
 
 # The awk half of persist(): the ring's lines in, events.log's lines out.
@@ -732,9 +772,20 @@ mode)
     [ $# -eq 2 ] || usage 1
     send "mode $1 $2"
     ;;
-learning|anomaly-detection|privileged-deny|require-hash|require-signed-feeds|trust|deny|untrusted|media-scan|media-lock|exempt|release)
+learning|anomaly-detection|privileged-deny|require-hash|require-signed-feeds|media-scan|media-lock|release)
+    # The switches need nothing more: hunterd saves what changed (see SETTINGS).
     [ $# -eq 1 ] || usage 1
     send "$cmd $1"
+    ;;
+trust|deny|untrusted|exempt)
+    [ $# -eq 1 ] || usage 1
+    send "$cmd $1"
+    case "$cmd" in
+    trust) keep_line "$1" "$WHITELIST"; where=$WHITELIST ;;
+    deny) keep_line "$1" "$BLACKLIST"; where=$BLACKLIST ;;
+    *) keep_line "$cmd $1" "$POLICY"; where=$POLICY ;;
+    esac
+    echo "hunterctl: $cmd $1 (saved in $where)"
     ;;
 trust-key)
     [ $# -eq 2 ] || usage 1
@@ -1027,9 +1078,10 @@ quarantine)
         mv -- "$real" "$QDIR/$sum" || die "cannot move $real"
         chmod 000 "$QDIR/$sum"
         printf '%s\t%s\t%s\t%s\n' "$(date +%Y-%m-%dT%H:%M:%S)" "$sum" "$mode" "$real" >> "$QDIR/index"
-        # A copy dropped at the same path again must not run either. The
-        # blacklist lasts until reboot (hunter never forgets a deny).
+        # A copy dropped at the same path again must not run either, after
+        # a reboot too: the blacklist file keeps it until `restore`.
         send "deny $real"
+        keep_line "$real" "$BLACKLIST"
         echo "hunterctl: quarantined $real ($sum)"
     done
     ;;
@@ -1061,6 +1113,13 @@ restore)
     # Only the line restored: the last one for this file.
     n=$(grep -nF "$TAB$1$TAB" "$QDIR/index" | tail -n 1 | cut -d: -f1)
     sed "${n}d" "$QDIR/index" > "$QDIR/index.new" && mv "$QDIR/index.new" "$QDIR/index"
+    # Out of the blacklist file (unless another quarantined copy still came
+    # from there); the live deny stays until reboot, hunter never forgets one.
+    if [ -f "$BLACKLIST" ] && ! cut -f4- "$QDIR/index" | grep -qxF -- "$dest"; then
+        grep -vxF -- "$dest" "$BLACKLIST" > "$BLACKLIST.new"
+        cat "$BLACKLIST.new" > "$BLACKLIST"
+        rm -f "$BLACKLIST.new"
+    fi
     echo "hunterctl: restored $dest (its path stays denied until reboot)"
     ;;
 update-signatures)

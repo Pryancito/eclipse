@@ -35,6 +35,9 @@
 //!
 //! * `/var/lib/hunter/learned` — the programs learned on earlier boots, one
 //!   exact path per line, read after the two lists and before `policy.conf`.
+//! * `/var/lib/hunter/settings` — the switches (`mode`, `learning`,
+//!   `media-lock`, ...) changed on the running system, which hunterd saves;
+//!   applied right after `policy.conf` (see `hunter::settings`).
 //!
 //! Learned programs (trust-on-first-use) live in kernel memory and are surfaced
 //! at `/proc/hunter`. The kernel deliberately does not write the FS: `hunterd`
@@ -98,6 +101,12 @@ pub fn load(root: &Arc<dyn INode>) {
     // `require-signed-feeds`.
     load_policy(root, KEYS_FILE);
     load_policy(root, POLICY_CONF);
+    // What the operator wrote is in: the switches changed live from here on
+    // are the ones hunterd saves. Then the ones saved on earlier boots, after
+    // policy.conf so a choice made live outlasts the reboot, and before the
+    // feeds, which `require-signed-feeds` may be one of.
+    hunter::settings::mark_baseline();
+    load_script(root, SETTINGS_FILE, hunter::settings::restore);
     n_sig += super::hunter_feeds::load_all(root);
     if n_sig > 0 {
         kernel_hal::klog_info!("hunter: loaded {} antivirus signatures", n_sig);
@@ -324,6 +333,22 @@ const POLICY_CONF: &str = "/etc/hunter/policy.conf";
 /// event, so the refusal is in `/proc/hunter` and on the console, not only in a
 /// boot log line nobody reads.
 fn load_policy(root: &Arc<dyn INode>, path: &str) {
+    load_script(root, path, |text, path| {
+        hunter::control::apply_script(text, path, 0)
+    });
+}
+
+/// The switches hunterd saved from the running system (see `hunter::settings`).
+const SETTINGS_FILE: &str = hunter::settings::SETTINGS_FILE;
+
+/// Reads `path` whole and hands it to `apply`, with [`load_policy`]'s
+/// all-or-nothing refusals: a saved settings file cut short is no more a
+/// stance somebody chose than a cut `policy.conf` is.
+fn load_script(
+    root: &Arc<dyn INode>,
+    path: &str,
+    apply: fn(&str, &str) -> Result<usize, hunter::control::ParseError>,
+) {
     let inode = match root.lookup(path) {
         Ok(i) => i,
         Err(_) => return,
@@ -348,7 +373,7 @@ fn load_policy(root: &Arc<dyn INode>, path: &str) {
             return;
         }
     };
-    match hunter::control::apply_script(text, path, 0) {
+    match apply(text, path) {
         Ok(n) => kernel_hal::klog_info!("hunter: applied {} ({} directives)", path, n),
         Err(e) => kernel_hal::klog_info!(
             "hunter: {} REJECTED at line {}: {}",
