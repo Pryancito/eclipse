@@ -169,6 +169,7 @@ impl Watch {
             return;
         };
         if xwayland {
+            super::x11_pace::activate();
             c.xw_imports += 1;
             if c.first_xw_import_us == 0 {
                 c.first_xw_import_us = now_us.max(1);
