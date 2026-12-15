@@ -448,13 +448,26 @@ impl SyncobjHandle {
                 });
             }
         }
-        let status = entries
-            .iter()
-            .map(|e| e.status)
-            .fold(1, |acc, s| if acc <= 0 { acc } else { s });
-        // `num_fences == 0` asks for the summary only; otherwise the caller
-        // has room for every fence there is (fewer is EINVAL), and the array
-        // is written before the summary, as in Linux.
+        // `num_fences == 0` asks for the summary only, and the summary is
+        // then `dma_fence_get_status` of the file's one fence -- a merge's
+        // `dma_fence_array`, in flight until every member has signaled,
+        // with a failed member's error after. Only the listing folds the
+        // members' statuses (the first error or pending one wins).
+        let status = if info.num_fences == 0 {
+            let timed_out = ready
+                && zcore_drivers::scheme::syncobj::reached_by_timeout(
+                    &[self.handle],
+                    Some(&[point]),
+                );
+            fence_status(ready, timed_out)
+        } else {
+            entries
+                .iter()
+                .map(|e| e.status)
+                .fold(1, |acc, s| if acc <= 0 { acc } else { s })
+        };
+        // Otherwise the caller has room for every fence there is (fewer is
+        // EINVAL), and the array is written before the summary, as in Linux.
         if info.num_fences != 0 {
             if (info.num_fences as usize) < entries.len() {
                 return Err(LxError::EINVAL);
@@ -1464,6 +1477,71 @@ mod sync_file_poll_tests {
         drop(fa1);
         drop(fa);
         for h in [a, b, c, d] {
+            assert!(so::destroy(h));
+        }
+    }
+
+    /// `SYNC_IOC_FILE_INFO` with `num_fences == 0` answers
+    /// `dma_fence_get_status` of the file's ONE fence: a merge is a
+    /// `dma_fence_array`, in flight (0) until every member has signaled,
+    /// and then the error of a member that failed. Only the listing
+    /// (`num_fences > 0`) folds the members' statuses, the first error or
+    /// pending one winning. The summary used to be the fold either way, so
+    /// a merge with a failed member and a member still running read as
+    /// failed -- signaled -- while the GPU was still on the other half.
+    #[test]
+    fn file_info_summary_of_a_merge_is_the_status_of_the_merged_fence() {
+        let _serial = crate::fs::syncobj_eventfd::hardware_fence_tests::TEST_SERIAL.lock();
+        use zcore_drivers::scheme::syncobj as so;
+        let a = so::create(false);
+        let b = so::create(false);
+        for h in [a, b] {
+            assert!(so::add_ref(h));
+        }
+        let fa = SyncobjHandle::new_sync_file(a, 1);
+        let fb = SyncobjHandle::new_sync_file(b, 1);
+        let m = fa.merge(&fb, &[0; 32]).expect("merge");
+        let info_of = |room: u32, entries: &mut [SyncFenceInfo]| {
+            let mut info = SyncFileInfo {
+                name: [0; 32],
+                status: 7,
+                flags: 0,
+                num_fences: room,
+                pad: 0,
+                sync_fence_info: entries.as_mut_ptr() as u64,
+            };
+            let arg = &mut info as *mut SyncFileInfo as usize;
+            assert_eq!(m.ioctl(SYNC_IOC_FILE_INFO as usize, arg, 0, 0), Ok(0));
+            info.status
+        };
+        let mut entries = [SyncFenceInfo {
+            obj_name: [0; 32],
+            driver_name: [0; 32],
+            status: 7,
+            flags: 0,
+            timestamp_ns: 0,
+        }; 2];
+        // The member that comes first fails; the other is still running.
+        let (first, second) = if a < b { (a, b) } else { (b, a) };
+        assert!(so::fail_point(first, 1, false));
+        wake_ready_waiters();
+        assert_eq!(info_of(0, &mut entries), 0, "the array has not signaled");
+        assert_eq!(
+            info_of(2, &mut entries),
+            -(LxError::ENODEV as i32),
+            "the listing folds: the first error"
+        );
+        assert!(so::timeline_signal(second, 1));
+        wake_ready_waiters();
+        assert_eq!(
+            info_of(0, &mut entries),
+            -(LxError::ENODEV as i32),
+            "signaled, with its member's error"
+        );
+        drop(m);
+        drop(fb);
+        drop(fa);
+        for h in [a, b] {
             assert!(so::destroy(h));
         }
     }
