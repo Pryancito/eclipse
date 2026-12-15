@@ -63,6 +63,7 @@ pub mod media;
 pub mod netmon;
 pub mod policy;
 pub mod ransomware;
+pub mod settings;
 pub mod wx;
 
 use alloc::format;
@@ -678,6 +679,9 @@ pub fn render_report() -> String {
         netmon::reported(),
     ));
     out.push_str(&behavior::render_status());
+    // The switches changed since boot, for hunterd to keep in
+    // /var/lib/hunter/settings (see `settings`).
+    out.push_str(&settings::render());
     // Machine-readable dump of learned programs so a userspace helper can
     // persist them to /etc/hunter/whitelist (kernel never writes the FS).
     let learned = policy::learned_exec_paths();

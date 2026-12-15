@@ -127,7 +127,7 @@ impl Pace {
         let eventfd = core::mem::take(&mut self.eventfd);
         self.window_start_us = now_us;
         procs.retain(|p| p.blocked_us() >= MIN_PRINT_US);
-        procs.sort_by(|a, b| b.blocked_us().cmp(&a.blocked_us()));
+        procs.sort_by_key(|a| core::cmp::Reverse(a.blocked_us()));
         procs.truncate(MAX_LINES);
         let mut lines: Vec<String> = procs.iter().map(|p| proc_line(p, len)).collect();
         if eventfd.calls > 0 {

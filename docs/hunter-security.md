@@ -164,6 +164,32 @@ it (a denied program is not restored).
 `hunterctl save-learned` is still there to promote the learned set into
 `/etc/hunter/whitelist`, where an operator can review and edit it.
 
+### Persistence of settings changed live
+
+The switches (`mode <domain>`, `learning`, `anomaly-detection`,
+`privileged-deny`, `require-hash`, `media-scan`, `media-lock`,
+`require-signed-feeds`, `net timeout`) used to live only in kernel memory: a
+mode chosen from the shield menu, lunarhunter or `hunterctl` was gone at the
+next boot. Now, once `policy.conf` is applied at boot, the kernel notes where
+every switch stands (`hunter::settings::mark_baseline`), and `/proc/hunter`
+lists under `settings (N):` the switches that have moved since, already
+spelled as directives. hunterd copies that list to `/var/lib/hunter/settings`
+(root-only), and the next boot applies it right after `policy.conf`, so the
+choice made live wins over the file and outlasts the reboot.
+
+* Only what changed is saved, so `policy.conf` is still the place to edit: a
+  switch nobody touched follows the file, and a switch put back where the file
+  has it leaves `settings` by itself.
+* The file may carry switches and nothing else; any other directive rejects
+  it whole (`CONTROL REJECTED`). Lists keep their own files, which `hunterctl`
+  now writes as well: `trust` to `/etc/hunter/whitelist`, `deny` and
+  `quarantine` to `/etc/hunter/blacklist` (`restore` takes the line out),
+  `untrusted` and `exempt` to `policy.conf`.
+* `seal` is not saved: a latch replayed at every boot could only be undone
+  from a rescue system. Put `seal` in `policy.conf` for a permanent one. A
+  saved relaxation that a sealed `policy.conf` refuses is said in the event
+  log and then drops out of the file.
+
 ### Programmatic control
 
 ```rust

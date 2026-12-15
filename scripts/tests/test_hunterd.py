@@ -18,8 +18,11 @@ HUNTERCTL = Path(__file__).parents[2] / "tools" / "hunterctl" / "hunterctl"
 NOW = 1793299655
 
 
-def ring(*events, learned=()):
+def ring(*events, learned=(), settings=None):
     out = "hunter security subsystem v0.4.0\n"
+    if settings is not None:
+        out += f"settings ({len(settings)}):\n"
+        out += "".join(f"  {l}\n" for l in settings)
     if learned:
         out += f"learned-programs ({len(learned)}):\n"
         out += "".join(f"  {p}\n" for p in learned)
@@ -140,6 +143,38 @@ class Hunterd(unittest.TestCase):
         logs = sorted(p.name for p in (self.root / "var/log/hunter").iterdir())
         self.assertIn("events.log.1", logs)
         self.assertLessEqual(len(logs), 5, logs)
+
+
+    def settings_file(self):
+        return self.root / "var/lib/hunter/settings"
+
+    def test_settings_changed_live_are_kept_and_follow_the_kernel(self):
+        self.kernel(ring(settings=["mode exec enforce", "media-lock on"], learned=["/bin/sh"]))
+        self.ctl("persist")
+        f = self.settings_file()
+        lines = [l for l in f.read_text().splitlines() if not l.startswith("#")]
+        self.assertEqual(lines, ["mode exec enforce", "media-lock on"])
+        self.assertEqual(f.stat().st_mode & 0o777, 0o600)
+        # The learned programs right after the section are not settings, and
+        # the settings are not learned programs.
+        learned = (self.root / "var/lib/hunter/learned").read_text()
+        self.assertNotIn("mode exec", learned)
+        # media-lock put back: it leaves the file.
+        self.kernel(ring(settings=["mode exec enforce"]))
+        self.ctl("persist")
+        lines = [l for l in f.read_text().splitlines() if not l.startswith("#")]
+        self.assertEqual(lines, ["mode exec enforce"])
+        # Nothing changed any more: no file, so the boot is policy.conf's alone.
+        self.kernel(ring(settings=[]))
+        self.ctl("persist")
+        self.assertFalse(f.exists())
+
+    def test_a_kernel_without_the_section_leaves_the_saved_settings_alone(self):
+        self.kernel(ring(settings=["learning off"]))
+        self.ctl("persist")
+        self.kernel(ring())
+        self.ctl("persist")
+        self.assertIn("learning off", self.settings_file().read_text())
 
 
 if __name__ == "__main__":
