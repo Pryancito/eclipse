@@ -2373,10 +2373,11 @@ pub fn import_snapshot(dst: u32, src: u32, target: u64) -> bool {
         (adv, d)
     };
     // Lock released: an already-satisfied import advanced `dst` — wake waiters.
-    if let Some(p) = advanced {
-        notify_signal(dst, p);
-    }
+    // A deferred one attached a fence that has not signaled: announced too,
+    // as a submit, for the `WAIT_AVAILABLE` eventfds on `dst` (Linux's
+    // `drm_syncobj_replace_fence` runs them when the fence is installed).
     deferred.run();
+    notify_signal(dst, advanced.unwrap_or(1));
     true
 }
 
@@ -2499,7 +2500,8 @@ pub fn transfer(dst: u32, dst_point: u64, src: u32, src_point: u64) -> bool {
                 if tainted {
                     mark_errored(&mut table, dst, node_below, point);
                 }
-                (None, None)
+                // Attached, not yet reached: announced like a submit.
+                (None, Some(point))
             } else {
                 obj.point = obj.point.max(point);
                 let after = obj.point;
@@ -2537,7 +2539,11 @@ pub fn transfer(dst: u32, dst_point: u64, src: u32, src_point: u64) -> bool {
                 dst_point: point,
             });
             ANY_LINKS.store(true, Ordering::Relaxed);
-            (None, None)
+            // A fence is attached at `point` now (`drm_syncobj_add_point` /
+            // `replace_fence` run the eventfd entries right there): announce
+            // it as a submit, or a `WAIT_AVAILABLE` eventfd already sitting
+            // on `dst` waits for some unrelated signal to be looked at again.
+            (None, Some(point))
         };
         if had_link {
             collect_orphans(&mut table);

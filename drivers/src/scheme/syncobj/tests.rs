@@ -1231,12 +1231,14 @@ fn a_link_survives_the_destroy_of_its_source() {
         Some(0),
         "the fence has not landed: the semaphore must stay unsignaled"
     );
-    // The surrogate may get a *submitted* announce from the HW-fence
-    // transfer (same as `attach_hw_fence`); that is not a landed signal.
-    // The acquire semaphore itself must stay quiet until the GPU writes.
+    // The upcall is a "look again" for the waiters, not a signal: the
+    // import ATTACHED a fence to the semaphore, which is announced as a
+    // submit (`attach_hw_fence` and the transfer above announce theirs the
+    // same way), so a `WAIT_AVAILABLE` eventfd on it is delivered as in
+    // Linux. What must not move is the point itself, asked just above.
     assert!(
-        !signals().iter().any(|&(h, _)| h == sem),
-        "and the semaphore was not woken early, got {:?}",
+        signals().iter().any(|&(h, _)| h == sem),
+        "the import attached a fence to the semaphore and says so, got {:?}",
         signals()
     );
     landing.land(7);
@@ -1251,6 +1253,40 @@ fn a_link_survives_the_destroy_of_its_source() {
     );
     destroy(sem);
     destroy(release);
+}
+
+/// A `TRANSFER` that can only LINK to its source (the source's fence is
+/// itself behind an import) still attaches a fence to the destination, and
+/// says so through the upcall, as `drm_syncobj_add_point` runs the eventfd
+/// entries of the destination. Without the announce, a `WAIT_AVAILABLE`
+/// eventfd already sitting on the destination was not looked at again until
+/// some unrelated signal came by -- and that was usually the landing.
+#[test]
+fn a_deferred_transfer_announces_the_point_it_attached() {
+    let _g = test_lock();
+    arm_hooks();
+    let producer = create(false);
+    let landing = Landing::new();
+    assert!(attach_hw_fence(producer, 1, landing.va(), 0, 3, 0, true));
+    let imported = create(false);
+    assert!(import_snapshot(imported, producer, 1));
+    let timeline = create(false);
+    SIGNALS.with(|s| s.borrow_mut().clear());
+    assert!(transfer(timeline, 5, imported, 1));
+    assert_eq!(query(timeline), Some(0), "nothing has landed");
+    assert_eq!(
+        query_submitted(timeline),
+        Some(5),
+        "but point 5 is submitted: its link's source has a fence in flight"
+    );
+    assert!(
+        signals().iter().any(|&(h, p)| h == timeline && p == 5),
+        "the attached point is announced, got {:?}",
+        signals()
+    );
+    destroy(timeline);
+    destroy(imported);
+    destroy(producer);
 }
 
 /// Same, one level deeper: the dying source is itself only linked.
