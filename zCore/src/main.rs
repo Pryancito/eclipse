@@ -1463,6 +1463,48 @@ fn primary_main(config: kernel_hal::KernelConfig) {
                      dibujado (puede aparecer tearing)"
                 );
             }
+            // dma-buf reservations as Linux (`scheme::resv::ExportMode`):
+            // `EXPORT_SYNC_FILE` carries the GPU work of the processes that
+            // map the buffer (nouveau's EXEC fences are WRITE usage on every
+            // external object of the VM) and what userspace imported.
+            // `drm.export_sync_file=queued` also probes the allocator's ring,
+            // as before; `=imported` leaves the GPU work out (not Linux: a
+            // diagnostic).
+            if let Some(v) = kernel_hal::cmdline::value(&options.cmdline, "drm.export_sync_file") {
+                use kernel_hal::drivers::scheme::resv::{set_export_mode, ExportMode};
+                match ExportMode::parse(v) {
+                    Some(m) => {
+                        set_export_mode(m);
+                        klog_info!("Eclipse: drm.export_sync_file={} ({:?})", v, m);
+                    }
+                    None => klog_warn!(
+                        "Eclipse: drm.export_sync_file={} no se entiende (linux|queued|imported); \
+                         se queda en linux",
+                        v
+                    ),
+                }
+            }
+            // A scanout waits for the ring of every process that maps the
+            // buffer, not only its allocator's, as Linux's prepare_fb waits
+            // for the WRITE fences. `drm.scanout_fence=owner` restores the
+            // allocator-only wait.
+            if kernel_hal::cmdline::value(&options.cmdline, "drm.scanout_fence") == Some("owner") {
+                linux_object::fs::devfs::drm::set_scanout_fence_mappers(false);
+                klog_info!(
+                    "Eclipse: drm.scanout_fence=owner -- el present espera solo al anillo de \
+                     quien asigno el buffer"
+                );
+            }
+            // An atomic plane without IN_FENCE_FD waits for the buffer's
+            // write fences, as Linux. `drm.atomic_implicit_sync=off` scans it
+            // out at once, as before.
+            if kernel_hal::cmdline::is_off(&options.cmdline, "drm.atomic_implicit_sync") {
+                linux_object::fs::devfs::drm::set_atomic_implicit_sync_enabled(false);
+                klog_info!(
+                    "Eclipse: drm.atomic_implicit_sync=off -- un plano atomico sin IN_FENCE_FD \
+                     no espera a los fences del buffer"
+                );
+            }
             // The binary model of `drm_syncobj.c`, ON by default: a binary
             // wait on a timeline waits for its newest submitted point (not
             // for point 1), QUERY reads 0 off a binary syncobj, and

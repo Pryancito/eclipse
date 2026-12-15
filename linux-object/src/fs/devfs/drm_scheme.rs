@@ -431,6 +431,16 @@ impl DrmDev {
     /// TEST_ONLY probe simply does not wait, and the sync arm reports on it
     /// as usual (the first two are its EINVAL).
     pub async fn atomic_in_fence_sleep(&self, data: usize) -> LxResult<()> {
+        // The planes that carry no `IN_FENCE_FD` wait implicitly, as
+        // `drm_gem_plane_helper_prepare_fb` makes them (WRITE usage of the
+        // framebuffer's reservation); a plane with one waits for it alone.
+        // Same gate as the legacy presents: only the nouveau-uAPI rings and
+        // imported fences can be in flight.
+        if zcore_drivers::display::nouveau_uapi_enabled() && drm::atomic_implicit_sync_enabled() {
+            for fb_id in self.atomic_implicit_fbs(data) {
+                self.scanout_implicit_wait(fb_id).await?;
+            }
+        }
         let Some((handle, point)) = self.atomic_in_fence(data) else {
             return Ok(());
         };
@@ -612,6 +622,18 @@ impl DrmDev {
         if fb_id == 0 {
             return Ok(());
         }
+        self.scanout_implicit_wait(fb_id).await
+    }
+
+    /// The implicit-sync wait of a scanout of `fb_id`, the legacy presents'
+    /// and an atomic commit's plane without `IN_FENCE_FD` alike: what
+    /// `drm_gem_plane_helper_prepare_fb` takes off the framebuffer's
+    /// reservation with `DMA_RESV_USAGE_WRITE` -- the GPU work on the
+    /// buffer ([`drm::scanout_render_fence`]) and the write fences
+    /// userspace imported ([`drm::scanout_resv_fences`]). Bounded by
+    /// `PRESENT_FENCE_TIMEOUT_US`; a fence that misses it is reported and
+    /// the frame presented anyway.
+    async fn scanout_implicit_wait(&self, fb_id: u32) -> LxResult<()> {
         let fences = drm::scanout_render_fence(fb_id);
         // And what a client put on the buffer by name with
         // `DMA_BUF_IOCTL_IMPORT_SYNC_FILE` (its render fence, under Xwayland
@@ -3995,6 +4017,8 @@ fn next_poll_wake(now: Duration, deadline: Duration, tick: Duration) -> Option<D
 
 mod pre_wait_account;
 use pre_wait_account::PreWaitAccount;
+/// The atomic planes that wait implicitly; own file for the size ceiling.
+mod atomic_implicit;
 /// The wait that keeps the console GPU's bring-up from costing the session.
 mod console_bringup_wait;
 /// The sleep ahead of an `EXEC`'s CPU waits; own file for the size ceiling.

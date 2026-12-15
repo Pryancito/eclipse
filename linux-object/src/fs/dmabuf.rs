@@ -120,10 +120,14 @@ impl DmaBuf {
     /// `DMA_BUF_IOCTL_EXPORT_SYNC_FILE`: a `sync_file` that is ready once
     /// everything a **writer** (`write`) or a **reader** of the buffer has
     /// to wait for is done -- `dma_resv_get_singleton` of the buffer's
-    /// reservation, as a `dma_fence_array`. That is the GPU work its
-    /// driver still has queued on it ([`super::devfs::drm::queued_fences`])
+    /// reservation, as a `dma_fence_array`. That is the GPU work queued by
+    /// every process that maps it ([`super::devfs::drm::queued_fences`]:
+    /// nouveau's `EXEC` fences are `DMA_RESV_USAGE_WRITE` on every external
+    /// object of the VM, so a reader waits for them as much as a writer)
     /// and the fences userspace imported onto it, of the usage the access
-    /// has to respect ([`zcore_drivers::scheme::resv::fences`]). A buffer
+    /// has to respect ([`zcore_drivers::scheme::resv::fences`]).
+    /// `drm.export_sync_file=imported` leaves the GPU work out
+    /// ([`zcore_drivers::scheme::resv::ExportMode`]). A buffer
     /// nobody is touching gives a `sync_file` that is signaled already
     /// (Linux: the stub fence). The fd is close-on-exec, as
     /// `get_unused_fd_flags(O_CLOEXEC)` makes it.
@@ -138,9 +142,12 @@ impl DmaBuf {
         if let Some(handle) = self.nouveau_handle {
             super::devfs::x11_present::on_sync_file(handle);
         }
+        use zcore_drivers::scheme::resv::{export_mode, ExportMode};
         let hw = match self.nouveau_handle {
-            Some(handle) => super::devfs::drm::queued_fences(handle),
-            None => alloc::vec::Vec::new(),
+            Some(handle) if export_mode() != ExportMode::Imported => {
+                super::devfs::drm::queued_fences(handle)
+            }
+            _ => alloc::vec::Vec::new(),
         };
         let deps = zcore_drivers::scheme::resv::fences(self.phys_addr, write);
         let carrier = zcore_drivers::scheme::syncobj::bundle_fence(&hw, &deps);

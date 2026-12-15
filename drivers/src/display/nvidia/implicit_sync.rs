@@ -423,6 +423,37 @@ pub(super) fn spin_for(owner_pid: u64, ctx_idx: u32, dep: &ForeignFence) {
     }
 }
 
+impl NvidiaGpu {
+    /// The ring probes `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` (and a scanout,
+    /// `queued_fences`) takes for the buffer `handle` allocated by
+    /// `owner_pid`: as Linux's reservation sees it. nouveau's `EXEC` adds
+    /// its fence with `DMA_RESV_USAGE_WRITE` to every external object
+    /// mapped in the submitting VM (`nouveau_exec_job_init`,
+    /// `drm_gpuvm_exec_resv_add_fence`), so the reservation of a shareable
+    /// buffer holds the work of every process that maps it -- a VM_BIND
+    /// or a `GEM_PUSHBUF` mapping here -- and nothing of an allocator that
+    /// does not. `drm.export_sync_file=queued`
+    /// (`scheme::resv::ExportMode::Queued`) probes the allocator's ring
+    /// as well, as this used to ([`Self::buffer_ring_probes`]).
+    pub(super) fn export_ring_probes(&self, handle: u32, owner_pid: u64) -> Vec<super::RingProbe> {
+        if crate::scheme::resv::export_owner_ring() {
+            return self.buffer_ring_probes(handle, owner_pid);
+        }
+        let mut pids: Vec<u64> = self
+            .nouveau_vm_mappings
+            .lock()
+            .iter()
+            .filter(|m| m.gem_handle == handle)
+            .map(|m| m.owner_pid)
+            .collect();
+        pids.sort_unstable();
+        pids.dedup();
+        pids.iter()
+            .filter_map(|&pid| self.ring_idle_probe(pid))
+            .collect()
+    }
+}
+
 /// `(fence landing zone, payload)` of the last fence context `ctx` issued, as
 /// [`NvidiaGpu::ring_idle_probe`]'s own ring-full fallback reads it. `None`
 /// when that context has never fenced.

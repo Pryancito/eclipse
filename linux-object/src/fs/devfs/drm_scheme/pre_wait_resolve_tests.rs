@@ -67,7 +67,7 @@ fn a_pre_wait_on_a_list_of_fences_reads_each_landing_zone_once() {
     let src = sources();
     for name in [
         "pub async fn cpu_prep_sleep(",
-        "pub async fn present_fence_sleep(",
+        "async fn scanout_implicit_wait(",
     ] {
         let body = body(src, name);
         let code = || {
@@ -121,7 +121,7 @@ fn every_pre_wait_can_be_interrupted_by_a_signal() {
         "pub async fn syncobj_wait_sleep(",
         "pub async fn atomic_in_fence_sleep(",
         "pub async fn cpu_prep_sleep(",
-        "pub async fn present_fence_sleep(",
+        "async fn scanout_implicit_wait(",
     ] {
         let body = body(src, name);
         assert!(
@@ -219,7 +219,7 @@ fn every_pre_wait_accounts_its_parking() {
         ("pub async fn syncobj_wait_sleep(", "Kind::SyncobjWait"),
         ("pub async fn atomic_in_fence_sleep(", "Kind::AtomicInFence"),
         ("pub async fn cpu_prep_sleep(", "Kind::CpuPrep"),
-        ("pub async fn present_fence_sleep(", "Kind::PresentFence"),
+        ("async fn scanout_implicit_wait(", "Kind::PresentFence"),
         ("pub async fn exec_wait_sleep(", "Kind::ExecWait"),
     ] {
         let body = body(src, name);

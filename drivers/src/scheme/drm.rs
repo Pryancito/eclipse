@@ -341,11 +341,14 @@ pub trait DrmScheme: Scheme {
     /// the buffer and has to wait for its other users first (an X server
     /// about to copy a window, Mesa's WSI before it renders into a
     /// swapchain image again). Linux reads them off the buffer's
-    /// reservation object; the nouveau `EXEC` carries no buffer list, so the
-    /// same conservative answer as [`Self::render_fence_for_scanout`] and
-    /// `GEM_CPU_PREP`: the idle probe of every ring whose owner holds or
-    /// maps the buffer. Empty when the driver does not know the handle or
-    /// nothing is queued. Default: none.
+    /// reservation object, where nouveau's `EXEC` puts its fence with
+    /// `DMA_RESV_USAGE_WRITE` on every external object mapped in the
+    /// submitting VM: so the idle probe of the ring of every process that
+    /// maps the buffer (and of its allocator's too under
+    /// `drm.export_sync_file=queued`, see `scheme::resv::ExportMode`). Also
+    /// what a scanout of the buffer waits for (`drm_gem_plane_helper_prepare_fb`
+    /// takes the WRITE fences). Empty when the driver does not know the
+    /// handle or nothing is queued. Default: none.
     fn queued_fences(&self, _gem_handle: u32) -> alloc::vec::Vec<crate::scheme::syncobj::HwFence> {
         alloc::vec::Vec::new()
     }

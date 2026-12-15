@@ -30,6 +30,25 @@
 //! Usage follows `dma_resv_usage_rw`: a **reader** (a read-only export, a
 //! `CPU_PREP` for reading, a scanout) waits for the WRITE fences only; a
 //! **writer** waits for READ and WRITE alike.
+//!
+//! # Which GPU work an export carries ([`ExportMode`])
+//!
+//! Linux's nouveau `EXEC` (the VM_BIND uAPI NVK uses) adds its job fence
+//! with `DMA_RESV_USAGE_WRITE` to the reservation of the VM and of every
+//! external object mapped in it (`nouveau_exec_job_init` sets
+//! `args.resv_usage = DMA_RESV_USAGE_WRITE`, `nouveau_exec_job_armed_submit`
+//! calls `drm_gpuvm_exec_resv_add_fence(vme, fence, usage, usage)`); only
+//! `VM_BIND` jobs use `BOOKKEEP`. So an `EXPORT_SYNC_FILE` of a shared
+//! buffer, read or write, does wait for the work of every VM that maps it --
+//! which here is the ring probe of every process with a mapping of it --
+//! and for nothing of a process that does not map it: a shareable object
+//! has a reservation of its own, not its allocator's VM's. That is the
+//! default ([`ExportMode::Linux`]). `drm.export_sync_file=queued` gives back
+//! the old answer, which also probed the allocator's ring whether or not it
+//! maps the buffer; `drm.export_sync_file=imported` leaves the GPU work out
+//! altogether (only what userspace imported), which is NOT what Linux does
+//! and is there to tell an implicit-sync stall from a missing fence on real
+//! hardware.
 
 // A driver in a process asks the kernel's reservations (`remote`); the
 // rest of this is the kernel's alone.
@@ -70,6 +89,71 @@ mod remote {
     }
 }
 
+/// What `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` puts in its `sync_file` beside
+/// the fences userspace imported: see the module docs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportMode {
+    /// As Linux: the GPU work of every process that maps the buffer
+    /// (nouveau's `EXEC` fences are `DMA_RESV_USAGE_WRITE` on every
+    /// external object of the VM). The default.
+    Linux,
+    /// The old answer (`drm.export_sync_file=queued`): the above, plus the
+    /// allocator's ring whether or not it maps the buffer.
+    Queued,
+    /// Only the imported fences (`drm.export_sync_file=imported`). Not
+    /// Linux: a diagnostic, never a default.
+    Imported,
+}
+
+impl ExportMode {
+    /// The value of `drm.export_sync_file=`, `None` for one it is not.
+    pub fn parse(v: &str) -> Option<ExportMode> {
+        match v {
+            "linux" => Some(ExportMode::Linux),
+            "queued" => Some(ExportMode::Queued),
+            "imported" => Some(ExportMode::Imported),
+            _ => None,
+        }
+    }
+}
+
+static EXPORT_MODE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// Set for this boot from `drm.export_sync_file=` (zCore's cmdline).
+pub fn set_export_mode(m: ExportMode) {
+    let v = match m {
+        ExportMode::Linux => 0,
+        ExportMode::Queued => 1,
+        ExportMode::Imported => 2,
+    };
+    EXPORT_MODE.store(v, core::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn export_mode() -> ExportMode {
+    match EXPORT_MODE.load(core::sync::atomic::Ordering::Relaxed) {
+        1 => ExportMode::Queued,
+        2 => ExportMode::Imported,
+        _ => ExportMode::Linux,
+    }
+}
+
+/// Whether a driver's `queued_fences` also probes the allocator's ring
+/// when it does not map the buffer ([`ExportMode::Queued`]). The bit a
+/// driver in a process is told (`display::driver_flags`): the rest of the
+/// mode is the kernel's alone.
+pub fn export_owner_ring() -> bool {
+    export_mode() == ExportMode::Queued
+}
+
+/// The setter of [`export_owner_ring`] for `display::driver_flags`.
+pub fn set_export_owner_ring(v: bool) {
+    set_export_mode(if v {
+        ExportMode::Queued
+    } else {
+        ExportMode::Linux
+    });
+}
+
 /// One imported fence: "`carrier` reaches 1".
 struct Entry {
     phys: u64,
@@ -87,6 +171,7 @@ lazy_static::lazy_static! {
 #[cfg(test)]
 pub(crate) fn reset_for_tests() {
     RESV.lock().clear();
+    set_export_mode(ExportMode::Linux);
 }
 
 /// `dma_resv_add_fence`: the buffer at `phys` now carries the fence "`src`
@@ -301,6 +386,28 @@ mod tests {
         );
         syncobj::destroy(export);
         syncobj::destroy(src);
+    }
+
+    /// `drm.export_sync_file=`: the three spellings, Linux by default, and
+    /// the one bit a driver in a process is told.
+    #[test]
+    fn the_export_mode_reads_its_three_values_and_defaults_to_linux() {
+        let _g = lock();
+        assert_eq!(export_mode(), ExportMode::Linux);
+        assert!(!export_owner_ring());
+        assert_eq!(ExportMode::parse("linux"), Some(ExportMode::Linux));
+        assert_eq!(ExportMode::parse("queued"), Some(ExportMode::Queued));
+        assert_eq!(ExportMode::parse("imported"), Some(ExportMode::Imported));
+        assert_eq!(ExportMode::parse("on"), None);
+        assert_eq!(ExportMode::parse(""), None);
+        set_export_mode(ExportMode::Queued);
+        assert!(export_owner_ring());
+        set_export_mode(ExportMode::Imported);
+        assert!(!export_owner_ring(), "imported is the kernel's alone");
+        set_export_owner_ring(true);
+        assert_eq!(export_mode(), ExportMode::Queued);
+        set_export_owner_ring(false);
+        assert_eq!(export_mode(), ExportMode::Linux);
     }
 
     /// Forgetting one buffer is not forgetting the table: the other
