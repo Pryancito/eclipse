@@ -363,9 +363,8 @@ fn what_is_still_refused_says_so_by_name_rather_than_guessing() {
             // is how the `IPC_64` bit left on showed up at all. `| IPC_64`
             // is what an i386 glibc actually sends, on EVERY command.
             let rmid = sys.compat32_syscall(IPC, [3, id, 0, 0x100, BUF, 0]).await;
-            // No `semtimedop` at either width yet. Said by name rather than
-            // silently becoming an untimed `semop`, which would park for
-            // ever where the caller asked for a deadline.
+            // `semtimedop` goes through now: an empty array is EINVAL, as
+            // it is for `semop`, after the timeout has been read.
             let timedop = sys.compat32_syscall(IPC, [4, 1, 0, 0, BUF, BUF]).await;
             // `shmat` version 1 is an interface that never shipped.
             let shmat_v1 = sys
@@ -376,7 +375,7 @@ fn what_is_still_refused_says_so_by_name_rather_than_guessing() {
         })
     });
     assert_eq!(rmid, 0, "IPC_RMID carries no structure and must go through");
-    assert_eq!(timedop, ENOSYS, "semtimedop");
+    assert_eq!(timedop, EINVAL, "semtimedop of no operations");
     assert_eq!(shmat_v1, EINVAL, "shmat version 1");
     assert_eq!(nonsense, ENOSYS, "a sub-call that does not exist");
     proc.exit(0);

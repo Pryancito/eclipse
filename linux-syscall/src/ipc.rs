@@ -2,6 +2,7 @@ use super::*;
 use crate::narrow::ipcbuf;
 use alloc::vec::Vec;
 use bitflags::*;
+use linux_object::time::TimeSpec;
 use numeric_enum_macro::numeric_enum;
 use zircon_object::vm::*;
 
@@ -263,6 +264,37 @@ impl Syscall<'_> {
     /// - If `op` is +1, see [`acquire`](linux_object::sync::Semaphore::acquire).
     /// - If `op` is -1, see [`release`](linux_object::sync::Semaphore::release).
     pub async fn sys_semop(&self, id: usize, ops: UserInPtr<SemBuf>, num_ops: usize) -> SysResult {
+        self.semtimedop(id, ops, num_ops, None).await
+    }
+
+    /// `semtimedop(2)`: [`Self::sys_semop`] that waits at most `timeout`
+    /// (a relative `struct timespec`, null for no limit) and answers
+    /// `EAGAIN` when it runs out. glibc's `semop` is this call with a null
+    /// timeout, so every glibc program that uses a SysV semaphore comes here
+    /// (Steam's client did, and got `ENOSYS`).
+    pub async fn sys_semtimedop(
+        &self,
+        id: usize,
+        ops: UserInPtr<SemBuf>,
+        num_ops: usize,
+        timeout: UserInPtr<TimeSpec>,
+    ) -> SysResult {
+        // `ksys_semtimedop` copies the timeout in before anything else.
+        let timeout = if timeout.is_null() {
+            None
+        } else {
+            Some(self.get_narrow(&timeout)?)
+        };
+        self.semtimedop(id, ops, num_ops, timeout).await
+    }
+
+    async fn semtimedop(
+        &self,
+        id: usize,
+        ops: UserInPtr<SemBuf>,
+        num_ops: usize,
+        timeout: Option<TimeSpec>,
+    ) -> SysResult {
         info!("semop: id: {}", id);
         // semop(2): EINVAL for an empty array, E2BIG for one over SEMOPM.
         // Checked before reading the pointer, as Linux does.
@@ -272,6 +304,13 @@ impl Syscall<'_> {
         // or unmap meanwhile.
         let ops = ops.read_array(num_ops)?;
         let ops = &ops[..];
+        // `do_semtimedop` judges the timeout after copying the operations:
+        // a negative or non-normalized one is EINVAL. The wait is measured
+        // from here.
+        let deadline = match timeout {
+            Some(ts) => Some(kernel_hal::timer::deadline_after(ts.try_into_duration()?)),
+            None => None,
+        };
         // `find_alloc_undo` makes the caller's undo list before it looks
         // for the set, so a `semop` that then fails leaves one too.
         let undo = |op: &SemBuf| sem_flags(op.flags).is_ok_and(|f| f.contains(SemFlags::SEM_UNDO));
@@ -367,7 +406,7 @@ impl Syscall<'_> {
             sem_array
                 .get_sem(sem_num)
                 .ok_or(LxError::EFBIG)?
-                .wait_for_change(generation)
+                .wait_for_change_until(generation, deadline)
                 .await?;
         }
     }

@@ -916,6 +916,7 @@ impl Syscall<'_> {
             Sys::SEMGET => self.sys_semget(a0, a1, a2),
             #[cfg(not(target_arch = "mips"))]
             Sys::SEMOP => self.sys_semop(a0, a1.into(), a2).await,
+            Sys::SEMTIMEDOP => self.sys_semtimedop(a0, a1.into(), a2, a3.into()).await,
             #[cfg(not(target_arch = "mips"))]
             Sys::SEMCTL => self.sys_semctl(a0, a1, a2, a3),
 

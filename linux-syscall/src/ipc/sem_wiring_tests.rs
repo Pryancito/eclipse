@@ -1024,3 +1024,77 @@ fn setval_and_setall_clear_the_semadj_they_reset() {
         })
     });
 }
+
+/// `semtimedop` (glibc's `semop` is this call with a null timeout, and it
+/// answered `ENOSYS`, which Steam's client met): through the table it posts
+/// like `semop`; a wait that cannot be met gives up with `EAGAIN` once its
+/// timeout runs out, having applied nothing; and a timeout that is not a
+/// time is `EINVAL`.
+#[test]
+fn semtimedop_is_semop_with_a_deadline() {
+    const MINE: usize = KEY + 96;
+    let proc = a_process(48_732, "semtimedop");
+    on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            let id = semget(sys, MINE, 1, CREAT | EVERYBODY).unwrap();
+            let post = [SemBuf::new(0, 2, 0)];
+            assert_eq!(
+                by_number(
+                    sys,
+                    crate::Sys::SEMTIMEDOP,
+                    [id, post.as_ptr() as usize, 1, 0, 0, 0]
+                )
+                .await,
+                0,
+                "semtimedop with no timeout did not post"
+            );
+            let short = TimeSpec {
+                sec: 0,
+                nsec: 20_000_000,
+            };
+            let take_three = [SemBuf::new(0, -3, 0)];
+            assert_eq!(
+                by_number(
+                    sys,
+                    crate::Sys::SEMTIMEDOP,
+                    [
+                        id,
+                        take_three.as_ptr() as usize,
+                        1,
+                        &short as *const TimeSpec as usize,
+                        0,
+                        0
+                    ]
+                )
+                .await,
+                -(LxError::EAGAIN as isize),
+                "a wait past its timeout did not give up"
+            );
+            let bad = TimeSpec {
+                sec: 0,
+                nsec: 1_000_000_000,
+            };
+            assert_eq!(
+                by_number(
+                    sys,
+                    crate::Sys::SEMTIMEDOP,
+                    [
+                        id,
+                        take_three.as_ptr() as usize,
+                        1,
+                        &bad as *const TimeSpec as usize,
+                        0,
+                        0
+                    ]
+                )
+                .await,
+                -(LxError::EINVAL as isize),
+                "a timeout with a billion nanoseconds is not a time"
+            );
+            assert!(
+                held_exactly(sys, id, 0, 2).await,
+                "the timed-out wait changed the semaphore"
+            );
+        })
+    });
+}
