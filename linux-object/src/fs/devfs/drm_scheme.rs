@@ -1373,6 +1373,19 @@ impl DrmDev {
                             log::debug!(
                                 "[drm] SET_CLIENT_CAP ATOMIC -> EOPNOTSUPP (legacy KMS; boot with drm.atomic to enable)"
                             );
+                            // Once per boot, and only when atomic was asked
+                            // for: the compositor falls back to legacy KMS, so
+                            // it will not offer linux-drm-syncobj and X11
+                            // clients under Xwayland get copied, not flipped.
+                            if drm::atomic_enabled()
+                                && !ATOMIC_REFUSAL_LOGGED.swap(true, Ordering::Relaxed)
+                            {
+                                log::info!(
+                                    "[drm] pid {}: ATOMIC pedido pero la tarjeta del panel declara KMS por \
+                                     hardware; KMS legacy (sin linux-drm-syncobj en el compositor)",
+                                    drm::current_pid()
+                                );
+                            }
                             return Err(FsError::OpNotSupported);
                         }
                         // Linux: values 0..2 (2 = relaxed checking); > 2 EINVAL.
@@ -1390,6 +1403,13 @@ impl DrmDev {
                         self.file.set_universal_planes(value != 0);
                         self.file.set_aspect_ratio(value != 0);
                         log::debug!("[drm] SET_CLIENT_CAP ATOMIC={} -> accepted", value);
+                        if !ATOMIC_ACCEPT_LOGGED.swap(true, Ordering::Relaxed) {
+                            log::info!(
+                                "[drm] pid {}: KMS atomico aceptado; un compositor wlroots ofrecera \
+                                 linux-drm-syncobj y Xwayland podra hacer flip con sync explicito, como en Linux",
+                                drm::current_pid()
+                            );
+                        }
                         Ok(0)
                     }
                     DRM_CLIENT_CAP_WRITEBACK_CONNECTORS => {
@@ -3925,6 +3945,11 @@ use zcore_drivers::display::CPU_PREP_TIMEOUT_US;
 const FENCE_REPORT_EVERY: u64 = drm::FULL_FRAME_REPORT_EVERY;
 
 /// Legacy presents that reached the fence wait with the nouveau uAPI on.
+/// `SET_CLIENT_CAP(ATOMIC)` said once per boot: accepted, or refused while
+/// `drm.atomic` (or `nvidia.nvkms`) asked for it.
+static ATOMIC_ACCEPT_LOGGED: AtomicBool = AtomicBool::new(false);
+static ATOMIC_REFUSAL_LOGGED: AtomicBool = AtomicBool::new(false);
+
 static FENCE_PRESENTS: AtomicU64 = AtomicU64::new(0);
 
 /// How those presents ended, for `/proc/present`.
