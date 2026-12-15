@@ -3214,3 +3214,71 @@ fn a_wrapped_handle_counter_skips_the_handles_still_in_use() {
     NEXT_HANDLE.store(saved.max(next + 1).max(after_zero + 1), Ordering::Relaxed);
     HANDLES_WRAPPED.store(false, Ordering::Relaxed);
 }
+
+/// The DRM core's `EXEC` queue (`linux-object`'s `exec_sched`, Linux's
+/// `drm_sched`) links every signal of a queued job to the job's own fence,
+/// a kernel syncobj with nothing behind it yet, and answers the ioctl. Until
+/// the job reaches the driver: a later `EXEC` waiting on a signal finds a
+/// fence there (no EINVAL), nothing is reached and nothing is submitted
+/// (the queue holds that job back too). Once the driver attaches the job's
+/// hardware fence and the fence goes, the signals follow the GPU; a job
+/// that fails leaves them reached with an error.
+#[test]
+fn a_queued_jobs_fence_stands_in_its_signals_until_the_job_is_sent() {
+    let _g = test_lock();
+    let binary = create(false);
+    let timeline = create(false);
+    let job = create_scheduled();
+    assert!(transfer(binary, 0, job, 1));
+    assert!(transfer(timeline, 7, job, 1));
+    let both = [binary, timeline];
+    let points = [1, 7];
+    assert_eq!(
+        without_fence(&both, Some(&points)),
+        None,
+        "a fence is there"
+    );
+    assert!(wait_ready(&both, Some(&points), true, u64::MAX).is_none());
+    assert!(
+        matches!(
+            wait_available_ready(&both, Some(&points), true, u64::MAX),
+            Some(Ok(_))
+        ),
+        "submitted from the ioctl on, as a scheduler fence is"
+    );
+    assert_eq!(query_point(timeline, true), Some(7), "LAST_SUBMITTED");
+    assert!(
+        pending_hw_fences(timeline, 7).is_empty(),
+        "nothing the GPU could ACQUIRE yet"
+    );
+
+    let mut zone = Landing::new();
+    assert!(attach_hw_fence(job, 1, zone.va(), 0, 3, 0, true));
+    assert!(destroy(job), "the queue lets its fence go once it is sent");
+    assert!(matches!(
+        wait_available_ready(&both, Some(&points), true, u64::MAX),
+        Some(Ok(_))
+    ));
+    assert_eq!(query(timeline), Some(0), "the GPU has not got there");
+    zone.land(3);
+    poll_pending();
+    assert_eq!(query(binary), Some(1));
+    assert_eq!(query(timeline), Some(7));
+    assert!(!reached_by_timeout(&both, Some(&points)));
+    destroy(binary);
+    destroy(timeline);
+
+    // A job that cannot be sent.
+    let sig = create(false);
+    let job = create_scheduled();
+    assert!(transfer(sig, 4, job, 1));
+    assert!(fail_point(job, 1, true));
+    let _ = query(job);
+    assert!(destroy(job));
+    assert_eq!(query(sig), Some(4), "its waiters move on");
+    assert!(
+        reached_by_timeout(&[sig], Some(&[4])),
+        "and an EXEC behind it answers EIO"
+    );
+    destroy(sig);
+}

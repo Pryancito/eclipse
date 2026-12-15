@@ -335,6 +335,30 @@ pub trait DrmScheme: Scheme {
         None
     }
 
+    /// Whether this card takes an ioctl as a message built ahead of time
+    /// ([`Self::ioctl_message`]): a card whose driver is a process, which
+    /// never reads the caller's memory itself. The DRM core's `EXEC` queue
+    /// (Linux's `drm_sched`) keeps a job that must wait for its
+    /// dependencies as that message, and sends it from a thread of its own
+    /// once they have signaled. Default: no, and every `EXEC` goes to the
+    /// driver from the caller's ioctl, as before.
+    fn takes_ioctl_messages(&self) -> bool {
+        false
+    }
+
+    /// Send ioctl `request`, already made into the message `msg`
+    /// ([`super::drm_remote::ioctl::message_with`]), on behalf of
+    /// `owner_pid`: the result, or the errno. The struct the driver hands
+    /// back is not written anywhere (the caller has long returned).
+    fn ioctl_message(&self, _request: u32, _msg: &[u8], _owner_pid: u64) -> Result<usize, i32> {
+        Err(38) // ENOSYS
+    }
+
+    /// [`Self::exec_cpu_waits`] for an `EXEC` kept as its message.
+    fn exec_cpu_waits_message(&self, _msg: &[u8], _owner_pid: u64) -> Option<(Vec<u32>, Vec<u64>)> {
+        None
+    }
+
     /// The GPU work that may still be reading or writing `gem_handle`, as
     /// hardware fences a `sync_file` can carry: what
     /// `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` hands a client that is about to use

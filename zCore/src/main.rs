@@ -1787,6 +1787,18 @@ fn primary_main(config: kernel_hal::KernelConfig) {
                      contexto va como ACQUIRE en el anillo"
                 );
             }
+            // Un EXEC que tiene que esperar a sus dependencias se encola y el
+            // ioctl vuelve, como drm_sched en Linux; una tarea del kernel lo
+            // manda al driver cuando puede correr. `nvidia.exec_sched=off`
+            // vuelve a esperar dentro del ioctl, como antes.
+            #[cfg(feature = "linux")]
+            if kernel_hal::cmdline::is_off(&options.cmdline, "nvidia.exec_sched") {
+                linux_object::fs::devfs::drm_scheme::exec_sched::set_enabled(false);
+                klog_info!(
+                    "Eclipse: nvidia.exec_sched=off -- un EXEC que espera lo hace dentro \
+                     del ioctl, como antes"
+                );
+            }
             // GEM_NEW's 256 MiB single-object cap, ON by default only for
             // memory that must be one block (host memory, VRAM behind BAR1):
             // a VRAM-only object is the RM's scattered vidmem, bounded by the
