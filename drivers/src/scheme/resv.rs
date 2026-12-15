@@ -179,7 +179,7 @@ pub(crate) fn reset_for_tests() {
 /// `src` is not a live syncobj.
 #[cfg(not(feature = "process"))]
 pub fn add_fence(phys: u64, src: u32, point: u64, write: bool) -> bool {
-    let carrier = syncobj::create(false);
+    let carrier = syncobj::create_kernel_only();
     if !syncobj::transfer(carrier, 1, src, point) {
         syncobj::destroy(carrier);
         return false;
