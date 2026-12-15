@@ -424,6 +424,9 @@ impl NvidiaGpu {
                 ctx_idx
             );
         }
+        if fecs_status != 0 || gpccs_status != 0 {
+            print_ctx_history_once(ctx_idx);
+        }
 
         // Whether THIS ctx was ever primed: the decisive
         // datum for a FECS RESTORE hang. "never recorded"
@@ -494,5 +497,30 @@ impl NvidiaGpu {
             fecs_priv_err = fecs_priv_err,
             gpccs_status = gpccs_status,
         ));
+    }
+}
+
+/// Contexts whose RM history a FECS hang already printed (bit = ctx).
+static CTX_HISTORY_PRINTED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The first FECS hang of context `ctx_idx` prints what the RM did to it
+/// before (`nvidia_rm_sys::ctx_history`): its build, prime, every class
+/// object allocated and freed on it, with the RM status. A context several
+/// NVK devices of one process share sees objects come and go while it is
+/// scheduled; this says whether one went right before the hang.
+fn print_ctx_history_once(ctx_idx: u32) {
+    use core::sync::atomic::Ordering;
+    let bit = 1u64 << (ctx_idx % 64);
+    if CTX_HISTORY_PRINTED.fetch_or(bit, Ordering::Relaxed) & bit != 0 {
+        return;
+    }
+    let lines = nvidia_rm_sys::ctx_history::lines_any_device(ctx_idx);
+    crate::klog_warn!(
+        "[nouveau-uapi] ctx={} RM history before the hang ({} events, oldest first):",
+        ctx_idx,
+        lines.len()
+    );
+    for l in lines {
+        crate::klog_warn!("[nouveau-uapi] ctx={}   {}", ctx_idx, l);
     }
 }
