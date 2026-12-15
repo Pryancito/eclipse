@@ -1512,93 +1512,10 @@ fn report_decision(already: u32, budget: u32) -> (bool, bool) {
     (already < budget, already.saturating_add(1) == budget)
 }
 
-/// The render fences a legacy present on `fb_id` has to wait for, each as
-/// `(fence landing-zone kernel VA, payload)`. Empty when there is nothing to
-/// wait for: the switch is off, the fb is unknown, no driver is registered, or
-/// no driver has work in flight that could be writing that buffer.
-///
-/// EVERY registered driver is asked, not just the primary. On a two-GPU box the
-/// GPU that draws need not be the GPU that scans out -- that is exactly the
-/// split this kernel runs, where the console GPU owns the panel and the compute
-/// GPU renders (see the CE/P2P present path) -- so asking only the primary
-/// would ask the one card that did not touch the pixels. A driver that does not
-/// recognise the buffer's handle and has no channel for its owner answers
-/// `None`, so in practice this is one fence, or none.
-pub fn scanout_render_fence(fb_id: u32) -> Vec<(usize, u32)> {
-    if !flip_fence_enabled() {
-        return Vec::new();
-    }
-    // One lock acquisition for both, and the guard is dropped before any driver
-    // call: `render_fence_for_scanout` takes the driver's own locks and may
-    // append a probe to a GPU ring.
-    let (fb, drivers) = {
-        let state = DRM_STATE.lock();
-        let Some(fb) = state.framebuffers.iter().find(|f| f.id == fb_id).copied() else {
-            return Vec::new();
-        };
-        (fb, state.drivers.clone())
-    };
-    drivers
-        .iter()
-        .filter_map(|d| d.render_fence_for_scanout(fb.gem_handle_id, fb.owner))
-        .collect()
-}
-
-/// The GPU fences a blocking `GEM_CPU_PREP` on `gem_handle` would park on,
-/// each as `(fence landing-zone kernel VA, payload)`, for the async pre-wait
-/// in [`super::drm_scheme::DrmDev::cpu_prep_sleep`].
-///
-/// EVERY registered driver is asked, for the same reason
-/// [`scanout_render_fence`] asks them all: on a two-GPU box the buffer's work
-/// need not be on the primary. A driver that does not know the handle answers
-/// with nothing.
-///
-/// Not gated on `flip_fence_enabled`: that hatch turns off a wait this kernel
-/// added to the present path, whereas `GEM_CPU_PREP` has always blocked --
-/// this only moves where it blocks.
-pub fn cpu_prep_fences(gem_handle: u32, owner_pid: u64) -> Vec<(usize, u32)> {
-    // The guard is dropped before any driver call: `cpu_prep_fences` takes the
-    // driver's own locks and may append a probe to a GPU ring.
-    let drivers = DRM_STATE.lock().drivers.clone();
-    drivers
-        .iter()
-        .flat_map(|d| d.cpu_prep_fences(gem_handle, owner_pid))
-        .collect()
-}
-
-/// The GPU work still queued on `gem_handle`, from every registered driver
-/// (`DrmScheme::queued_fences`, the same fan-out as
-/// [`scanout_render_fence`] and for the same two-GPU reason): what
-/// `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` puts in the `sync_file` beside the
-/// fences userspace imported. A dumb buffer, or a handle no driver knows,
-/// has none.
-pub fn queued_fences(gem_handle: u32) -> Vec<zcore_drivers::scheme::syncobj::HwFence> {
-    let drivers = DRM_STATE.lock().drivers.clone();
-    drivers
-        .iter()
-        .flat_map(|d| d.queued_fences(gem_handle))
-        .collect()
-}
-
-/// The fences userspace imported onto the buffer behind `fb_id`
-/// (`DMA_BUF_IOCTL_IMPORT_SYNC_FILE`) that a scanout of it has to wait for:
-/// the writes, as `drm_gem_plane_helper_prepare_fb` takes
-/// `dma_resv_get_singleton(resv, DMA_RESV_USAGE_WRITE)`. Each as `(syncobj,
-/// point)`; empty for an unknown framebuffer or a buffer nobody fenced.
-/// Not behind [`flip_fence_enabled`]: that hatch is about the driver's own
-/// ring probes, and these are fences a client asked for by name.
-pub fn scanout_resv_fences(fb_id: u32) -> Vec<(u32, u64)> {
-    let phys = DRM_STATE
-        .lock()
-        .framebuffers
-        .iter()
-        .find(|f| f.id == fb_id)
-        .map(|f| f.phys_addr);
-    match phys {
-        Some(phys) => zcore_drivers::scheme::resv::fences(phys, false),
-        None => Vec::new(),
-    }
-}
+/// What a scanout, `EXPORT_SYNC_FILE` and `CPU_PREP` wait for (the
+/// buffer's reservation as Linux reads it); own file for the size ceiling.
+mod scanout_sync;
+pub use scanout_sync::*;
 
 /// The per-open file state and what a `read()` on it finds; own file for
 /// the size ceiling, no logic change.

@@ -187,6 +187,6 @@ fn the_kept_fence_is_collected_and_a_fenceless_source_is_still_its_next_signal()
 }
 
 /// How many of `handles` are still in the table.
-fn table_len_of(handles: &[u32]) -> usize {
+pub(super) fn table_len_of(handles: &[u32]) -> usize {
     handles.iter().filter(|&&h| exists(h)).count()
 }

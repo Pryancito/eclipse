@@ -19,21 +19,74 @@
 //! immediately. Signalling an eventfd is a plain `write` of 1 (its counter
 //! increments and its eventbus wakes any poller), so a viewer blocked in
 //! `poll()`/`read()` on the eventfd is released exactly as under Linux.
+//!
+//! # `WAIT_AVAILABLE`
+//!
+//! As in Linux (`syncobj_eventfd_entry_func`), a waiter registered with
+//! `DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE` is delivered as soon as a fence for
+//! its point is *attached* -- the point is submitted
+//! ([`zcore_drivers::scheme::syncobj::query_submitted`]) -- not when that fence
+//! signals. wlroots arms its `linux-drm-syncobj-v1` acquire wait that way and
+//! then makes the GPU wait: it moves the acquire point into a binary syncobj
+//! (`SYNCOBJ_TRANSFER`), exports that as a `sync_file` and has its renderer
+//! wait on it (Vulkan: a SYNC_FD semaphore, which NVK hands to the `EXEC`).
+//! The fence object travels that whole way (`syncobj::transfer` /
+//! `export_fence` / `import_snapshot` copy the hardware fence or link to it),
+//! and the `EXEC` waits for it to signal before the push (on the CPU for
+//! another context's fence, see `partition_exec_waits`).
+//!
+//! "Submitted" is read exactly the way `SYNCOBJ_TRANSFER` without
+//! `WAIT_FOR_SUBMIT` reads it (`query_submitted >= point`), so the transfer
+//! wlroots makes right after the eventfd can never be refused with EINVAL --
+//! which wlroots answers by rendering WITHOUT the wait.
+//!
+//! `drm.eventfd_wait_signaled` brings back the old behaviour, where every
+//! waiter, `WAIT_AVAILABLE` or not, is delivered only once the point is
+//! signaled ([`set_wait_signaled`]).
 
 use super::FileLike;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use lock::Mutex;
+
+/// `drm.eventfd_wait_signaled`: deliver a `WAIT_AVAILABLE` waiter only once
+/// its point is SIGNALED, as this kernel did before it followed Linux. OFF by
+/// default (Linux semantics: delivered once the point is submitted).
+///
+/// Kept as a switch because signaled-only delivery is what made static over
+/// a GPU client's window under labwc go away in September. At the time a
+/// wait on another context's fence was a GPU `ACQUIRE` in the compositor's
+/// ring (`ACQUIRE_SWITCH_TSG`, the path #3196 found hanging FECS); since
+/// #3196 it is a CPU wait before the push (`nvidia.cross_ctx_acquire` off),
+/// and the compositor's `EXEC` waits for the client's fence to land either
+/// way. With `nvidia.cross_ctx_acquire=on`, consider setting this too.
+static WAIT_SIGNALED: AtomicBool = AtomicBool::new(false);
+
+/// `drm.eventfd_wait_signaled`: see [`WAIT_SIGNALED`].
+pub fn set_wait_signaled(on: bool) {
+    WAIT_SIGNALED.store(on, Ordering::Relaxed);
+}
+
+/// Whether `WAIT_AVAILABLE` is ignored and every waiter waits for the signal.
+pub fn wait_signaled() -> bool {
+    WAIT_SIGNALED.load(Ordering::Relaxed)
+}
+
+/// Whether a waiter registered with `wait_available` is delivered once its
+/// point is submitted (Linux), rather than once it is signaled.
+fn delivers_on_submit(wait_available: bool) -> bool {
+    wait_available && !wait_signaled()
+}
 
 struct Waiter {
     handle: u32,
     /// Target timeline point (floored at 1: point 0 means the binary "signaled"
     /// state, i.e. the next signal, never "already true on an unsignaled obj").
     point: u64,
-    /// `DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE` as passed by the ioctl.
-    /// Stored for matching / ABI, but EVENTFD delivery always waits for the
-    /// point to be *signaled* (fence landed): see [`deliver_ready_waiters`].
+    /// `DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE` as passed by the ioctl: the
+    /// waiter is delivered once the point is *submitted* (a fence attached),
+    /// unless `drm.eventfd_wait_signaled` is set ([`delivers_on_submit`]).
     wait_available: bool,
     ev: Arc<dyn FileLike>,
     /// When it was registered, for `[x11-pace]` (0 while that is off).
@@ -56,15 +109,15 @@ fn deliver(ev: &Arc<dyn FileLike>) {
 }
 
 /// `SYNCOBJ_EVENTFD`: signal `ev` when syncobj `handle` reaches `point`
-/// (fence *landed*, engines idle after `RELEASE_WFI_EN`).
+/// (fence *landed*, engines idle after `RELEASE_WFI_EN`) -- or, with
+/// `wait_available`, as soon as a fence for `point` is attached (submitted),
+/// as `drm_syncobj_eventfd_ioctl` does. See the module doc for why that is
+/// safe for compositor acquire, and `drm.eventfd_wait_signaled`
+/// ([`set_wait_signaled`]) for the switch back to signaled-only delivery.
 ///
-/// Delivered immediately if the point is already reached; otherwise recorded
-/// and delivered as the syncobj advances. Point 0 means the binary signaled
-/// state (floored to 1). The ioctl's `WAIT_AVAILABLE` flag is accepted (NVK
-/// / wlroots set it) but does **not** change delivery: firing on submit let
-/// labwc sample a client's dmabuf while GR was still writing (mild static
-/// across the whole Firefox/GPU-client window). Over-waiting until signaled
-/// is correct for compositor acquire.
+/// Delivered immediately if the point is already there; otherwise recorded
+/// and delivered as the syncobj advances. Point 0 means the binary fence
+/// (floored to 1).
 pub fn register(handle: u32, point: u64, ev: Arc<dyn FileLike>, wait_available: bool) {
     let target = point.max(1);
     // Insert FIRST, then check -- never `query` with `WAITERS` held.
@@ -357,15 +410,18 @@ fn deliver_ready_waiters() {
     // now, so drop it (the eventfd is simply never signaled, same as a real
     // syncobj fd whose object went away).
     //
-    // Always `query` (signaled), never `query_submitted`. wlroots arms
-    // SYNCOBJ_EVENTFD with WAIT_AVAILABLE on the client's acquire point;
-    // delivering on submit made the compositor texture-sample Firefox's
-    // dmabuf mid-render (snow across the window). SYNCOBJ_WAIT still honours
-    // WAIT_AVAILABLE for NVK's WAIT_PENDING path; only the eventfd half of
-    // compositor acquire is forced to "landed".
+    // A `WAIT_AVAILABLE` waiter asks `query_submitted`, the very reading
+    // `SYNCOBJ_TRANSFER` without `WAIT_FOR_SUBMIT` makes: wlroots transfers
+    // the point right after this eventfd, and a refused transfer makes it
+    // render without waiting at all. Every other waiter (and every waiter
+    // under `drm.eventfd_wait_signaled`) asks `query`, the signaled point.
     let mut done: Vec<(u32, u64, bool, bool)> = Vec::new();
     for (handle, point, wait_available) in probe {
-        let cur = zcore_drivers::scheme::syncobj::query(handle);
+        let cur = if delivers_on_submit(wait_available) {
+            zcore_drivers::scheme::syncobj::query_submitted(handle)
+        } else {
+            zcore_drivers::scheme::syncobj::query(handle)
+        };
         match cur {
             Some(cur) if cur >= point => done.push((handle, point, wait_available, true)),
             None => done.push((handle, point, wait_available, false)),
@@ -725,14 +781,101 @@ pub(crate) mod hardware_fence_tests {
         reset();
     }
 
-    /// Compositor acquire (wlroots) passes WAIT_AVAILABLE on SYNCOBJ_EVENTFD.
-    /// Delivering on submit used to let labwc sample a dmabuf while GR was
-    /// still writing — snow across the whole GPU-client window. EVENTFD must
-    /// wait for the fence to land even when that flag is set.
+    /// `drm.eventfd_wait_signaled` for the length of a test, put back on drop
+    /// (also on a failed assertion). Only under [`TEST_SERIAL`]: the switch
+    /// is one word for the whole process, like the waiter registry.
+    struct WaitSignaled(bool);
+
+    impl WaitSignaled {
+        fn set(on: bool) -> Self {
+            assert_held("syncobj_eventfd::WAIT_SIGNALED");
+            let was = wait_signaled();
+            set_wait_signaled(on);
+            WaitSignaled(was)
+        }
+    }
+
+    impl Drop for WaitSignaled {
+        fn drop(&mut self) {
+            set_wait_signaled(self.0);
+        }
+    }
+
+    /// A fence landing zone the test writes by hand, standing in for the
+    /// sysmem word the GPU's host-semaphore RELEASE writes. Boxed so its
+    /// address outlives the test's stack frame for as long as the fence
+    /// table can still read it.
+    fn zone() -> &'static AtomicU32 {
+        Box::leak(Box::new(AtomicU32::new(0)))
+    }
+
+    /// Linux (`syncobj_eventfd_entry_func`): with `WAIT_AVAILABLE` the
+    /// eventfd is written as soon as a fence for the point is ATTACHED. A
+    /// submit that has not landed is exactly that.
     #[test]
-    fn wait_available_eventfd_does_not_fire_on_submit_alone() {
+    fn wait_available_eventfd_fires_on_submit() {
         let _serial = TEST_SERIAL.lock();
         reset();
+        let _mode = WaitSignaled::set(false);
+        super::set_signal_hook_checked(on_syncobj_signaled);
+        let handle = syncobj::create(false);
+        let ev = CountingEventfd::new();
+
+        register(handle, 1, ev.clone(), true /* WAIT_AVAILABLE */);
+        assert_eq!(ev.delivered(), 0, "nothing submitted yet");
+
+        let landing = zone();
+        syncobj::attach_hw_fence(handle, 1, landing.as_ptr() as usize, 0, 1, 0, false);
+        assert_eq!(
+            syncobj::query(handle),
+            Some(0),
+            "the fence is in flight: the point is NOT signaled"
+        );
+        assert_eq!(
+            ev.delivered(),
+            1,
+            "WAIT_AVAILABLE releases the eventfd once the fence is attached"
+        );
+
+        // Landing it later does not deliver a second time: the waiter is gone.
+        landing.store(1, Ordering::SeqCst);
+        syncobj::poll_pending();
+        assert_eq!(ev.delivered(), 1);
+        let _ = syncobj::destroy(handle);
+        reset();
+    }
+
+    /// A plain waiter (no `WAIT_AVAILABLE`) still waits for the signal under
+    /// the Linux default.
+    #[test]
+    fn a_plain_eventfd_waits_for_the_signal_under_the_linux_default() {
+        let _serial = TEST_SERIAL.lock();
+        reset();
+        let _mode = WaitSignaled::set(false);
+        super::set_signal_hook_checked(on_syncobj_signaled);
+        let handle = syncobj::create(false);
+        let ev = CountingEventfd::new();
+        register(handle, 1, ev.clone(), false);
+
+        let landing = zone();
+        syncobj::attach_hw_fence(handle, 1, landing.as_ptr() as usize, 0, 1, 0, false);
+        assert_eq!(ev.delivered(), 0, "submitted is not signaled");
+
+        landing.store(1, Ordering::SeqCst);
+        syncobj::poll_pending();
+        assert_eq!(ev.delivered(), 1, "the landing delivers it");
+        let _ = syncobj::destroy(handle);
+        reset();
+    }
+
+    /// `drm.eventfd_wait_signaled`: the behaviour from before, kept behind
+    /// the switch. `WAIT_AVAILABLE` is accepted and ignored, and the eventfd
+    /// is written only once the fence lands.
+    #[test]
+    fn wait_available_eventfd_waits_for_the_signal_with_the_switch() {
+        let _serial = TEST_SERIAL.lock();
+        reset();
+        let _mode = WaitSignaled::set(true);
         super::set_signal_hook_checked(on_syncobj_signaled);
         let handle = syncobj::create(false);
         let ev = CountingEventfd::new();
@@ -740,27 +883,178 @@ pub(crate) mod hardware_fence_tests {
         register(handle, 1, ev.clone(), true /* WAIT_AVAILABLE */);
         assert_eq!(ev.delivered(), 0);
 
-        let landing_zone: u32 = 0;
-        syncobj::attach_hw_fence(
-            handle,
-            1,
-            &landing_zone as *const u32 as usize,
-            0,
-            1,
-            0,
-            false,
-        );
+        let landing = zone();
+        syncobj::attach_hw_fence(handle, 1, landing.as_ptr() as usize, 0, 1, 0, false);
 
         assert_eq!(
             ev.delivered(),
             0,
-            "WAIT_AVAILABLE must not release the compositor's eventfd on submit"
+            "with drm.eventfd_wait_signaled WAIT_AVAILABLE must not release \
+             the compositor's eventfd on submit"
         );
         assert!(
             POLLER_ARMED.load(Ordering::Acquire),
             "poller must stay armed until the fence lands"
         );
 
+        landing.store(1, Ordering::SeqCst);
+        syncobj::poll_pending();
+        assert_eq!(ev.delivered(), 1, "the landing delivers it");
+        let _ = syncobj::destroy(handle);
+        reset();
+    }
+
+    /// A point that is submitted only through a deferred `TRANSFER` (its
+    /// source's fence sits behind an import, so the transfer can only link
+    /// to it) is attached all the same, and Linux runs the eventfd entries
+    /// at `drm_syncobj_add_point`. The transfer used to say nothing, so the
+    /// eventfd waited for whatever signal came by next, usually the landing.
+    #[test]
+    fn wait_available_eventfd_fires_on_a_deferred_transfer() {
+        let _serial = TEST_SERIAL.lock();
+        reset();
+        let _mode = WaitSignaled::set(false);
+        super::set_signal_hook_checked(on_syncobj_signaled);
+        let producer = syncobj::create(false);
+        let landing = zone();
+        syncobj::attach_hw_fence(producer, 1, landing.as_ptr() as usize, 0, 1, 0, true);
+        let imported = syncobj::create(false);
+        assert!(syncobj::import_snapshot(imported, producer, 1));
+        let timeline = syncobj::create(false);
+        let ev = CountingEventfd::new();
+        register(timeline, 5, ev.clone(), true);
+        assert_eq!(ev.delivered(), 0);
+
+        assert!(syncobj::transfer(timeline, 5, imported, 1));
+        assert_eq!(syncobj::query(timeline), Some(0), "nothing has landed");
+        assert_eq!(
+            ev.delivered(),
+            1,
+            "the transfer attached point 5: WAIT_AVAILABLE is released now"
+        );
+        for h in [timeline, imported, producer] {
+            let _ = syncobj::destroy(h);
+        }
+        reset();
+    }
+
+    /// The whole of compositor acquire, as wlroots + NVK walk it once the
+    /// `WAIT_AVAILABLE` eventfd has fired on a SUBMITTED, unsignaled point:
+    ///
+    /// 1. `SYNCOBJ_TRANSFER` of the client's acquire point into a fresh
+    ///    binary syncobj (`wlr_drm_syncobj_timeline_export_sync_file`), which
+    ///    the ioctl only allows when `query_submitted` covers the point;
+    /// 2. `HANDLE_TO_FD(EXPORT_SYNC_FILE)` of it (`export_fence`), and the
+    ///    binary syncobj destroyed at once;
+    /// 3. `FD_TO_HANDLE(IMPORT_SYNC_FILE)` into the renderer's semaphore
+    ///    syncobj (`vk_drm_syncobj_import_sync_file`), and the sync_file
+    ///    closed;
+    /// 4. the compositor's `EXEC` waiting on that semaphore.
+    ///
+    /// At no step may the fence read as signaled before the client's GPU
+    /// writes it, and the EXEC must find the client's fence to wait for
+    /// (`pending_hw_fences`, on another context: a CPU wait before the push)
+    /// rather than nothing. Run twice: with the client's previous frame
+    /// landed (the transfer copies the hardware fence) and with it still in
+    /// flight (the transfer can only link to the timeline, behind it).
+    #[test]
+    fn compositor_acquire_waits_for_the_fence_the_eventfd_fired_on() {
+        let _serial = TEST_SERIAL.lock();
+        reset();
+        let _mode = WaitSignaled::set(false);
+        super::set_signal_hook_checked(on_syncobj_signaled);
+        const CLIENT_CTX: u32 = 7;
+        const CLIENT_SEM_GPU_VA: u64 = 0x7000_0000;
+        for previous_in_flight in [false, true] {
+            let timeline = syncobj::create(false);
+            let landing = zone();
+            let payload_prev = 10;
+            let payload = 11;
+            if previous_in_flight {
+                syncobj::attach_hw_fence(
+                    timeline,
+                    1,
+                    landing.as_ptr() as usize,
+                    CLIENT_SEM_GPU_VA,
+                    payload_prev,
+                    CLIENT_CTX,
+                    false,
+                );
+            } else {
+                assert!(syncobj::timeline_signal(timeline, 1));
+            }
+            let ev = CountingEventfd::new();
+            register(timeline, 2, ev.clone(), true);
+            assert_eq!(ev.delivered(), 0);
+
+            // The client submits frame 2.
+            syncobj::attach_hw_fence(
+                timeline,
+                2,
+                landing.as_ptr() as usize,
+                CLIENT_SEM_GPU_VA,
+                payload,
+                CLIENT_CTX,
+                false,
+            );
+            assert_eq!(ev.delivered(), 1, "WAIT_AVAILABLE: fired on submit");
+            assert!(
+                syncobj::query_submitted(timeline).unwrap() >= 2,
+                "so SYNCOBJ_TRANSFER without WAIT_FOR_SUBMIT accepts the point"
+            );
+
+            // 1. + 2.
+            let tmp = syncobj::create(false);
+            assert!(syncobj::transfer(tmp, 0, timeline, 2));
+            let carrier = syncobj::export_fence(tmp).expect("live handle");
+            assert!(syncobj::destroy(tmp));
+            // 3.
+            let sem = syncobj::create(false);
+            assert!(syncobj::import_snapshot(sem, carrier, 1));
+            assert!(syncobj::destroy(carrier), "the sync_file is closed");
+
+            // 4.
+            assert_eq!(
+                syncobj::without_fence(&[sem], Some(&[1])),
+                None,
+                "the EXEC finds a fence to wait for (no EINVAL)"
+            );
+            assert_eq!(syncobj::query(sem), Some(0), "not signaled: nothing landed");
+            assert!(
+                syncobj::wait_ready(&[sem], Some(&[1]), true, u64::MAX).is_none(),
+                "the EXEC's wait does not pass while the client's GPU writes"
+            );
+            let fences = syncobj::pending_hw_fences(sem, 1);
+            assert!(
+                fences.iter().any(|&(_, va, p, ctx)| va == CLIENT_SEM_GPU_VA
+                    && p == payload
+                    && ctx == CLIENT_CTX),
+                "the EXEC sees the CLIENT's fence behind the semaphore \
+                 (previous frame in flight: {}), got {:?}",
+                previous_in_flight,
+                fences
+            );
+
+            // The previous frame lands, then this one.
+            if previous_in_flight {
+                landing.store(payload_prev, Ordering::SeqCst);
+                assert!(
+                    syncobj::wait_ready(&[sem], Some(&[1]), true, u64::MAX).is_none(),
+                    "frame 1 landing does not release a wait on frame 2"
+                );
+            }
+            landing.store(payload, Ordering::SeqCst);
+            assert!(
+                matches!(
+                    syncobj::wait_ready(&[sem], Some(&[1]), true, u64::MAX),
+                    Some(Ok(_))
+                ),
+                "the landing releases the EXEC's wait"
+            );
+            for h in [sem, timeline] {
+                let _ = syncobj::destroy(h);
+            }
+        }
         reset();
     }
 

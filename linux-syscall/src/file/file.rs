@@ -1871,11 +1871,24 @@ impl Syscall<'_> {
             }
         };
         syncobj_fd_args_check(h.flags, h.pad)?;
-        drm_syncobj_fd_op(
+        // `drm_syncobj_handle.point`, the word past the frozen prefix: only
+        // in a request whose encoded size has it (`drm_ioctl` zero-fills a
+        // shorter one, so a 16-byte caller names point 0).
+        let size = (request >> 16) & 0x3fff;
+        let tail = if size >= core::mem::size_of::<DrmSyncobjHandle>() + 8 {
+            UserInPtr::<u64>::from(arg1 + core::mem::size_of::<DrmSyncobjHandle>())
+                .read()
+                .map_err(LxError::from)?
+        } else {
+            0
+        };
+        let point = syncobj_fd_point(h.flags, tail)?;
+        drm_syncobj_fd_op_at(
             self.linux_process(),
             self.zircon_process().id(),
             is_handle_to_fd,
             &mut h,
+            point,
         )?;
         // `DRM_IOWR`: the struct goes back whichever way round, with the new
         // fd or the new handle in it.
@@ -1936,7 +1949,13 @@ impl Syscall<'_> {
             let sync_file = dmabuf.export_sync_file(write);
             let fd = proc.add_file(sync_file)?;
             data.fd = i32::from(fd);
-            ptr.write(data)?;
+            // `copy_to_user` failing is EFAULT with no fd left behind
+            // (`fput` + `put_unused_fd`): the descriptor used to stay
+            // installed, leaked, with its number never told.
+            if let Err(e) = ptr.write(data) {
+                let _ = proc.close_file(fd);
+                return Err(e.into());
+            }
             return Ok(0);
         }
         let target = proc

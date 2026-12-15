@@ -1748,6 +1748,23 @@ fn the_syncobj_table_reads_only_a_gpu_holder_s_own_memory(
         super::syncobj_serve::served_fence(other, phys + 64, 3),
         None
     );
+    // A submission the driver refused releases what it was to signal, as
+    // failed, in the kernel's table: the driver's own table is empty, and
+    // a `fail_point` answered there released no one.
+    let t = syncobj::create(false);
+    assert_eq!(
+        sync(other, wire::FAIL, &[t as u64, 4, 0], &mut []),
+        zx(ZxError::ACCESS_DENIED)
+    );
+    assert_eq!(sync(driver, wire::FAIL, &[t as u64, 4, 0], &mut []), 1);
+    assert_eq!(syncobj::query(t), Some(4));
+    assert!(syncobj::reached_by_timeout(&[t], Some(&[4])));
+    assert_eq!(sync(driver, wire::FAIL, &[0xdead_0000, 1, 1], &mut []), 0);
+    assert_eq!(
+        sync(driver, wire::FAIL, &[t as u64, 4], &mut []),
+        zx(ZxError::INVALID_ARGS)
+    );
+    syncobj::destroy(t);
     // One more, that never lands: the driver dies first.
     land(0);
     syncobj::reset(h);

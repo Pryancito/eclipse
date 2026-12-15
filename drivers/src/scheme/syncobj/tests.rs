@@ -16,9 +16,11 @@ fn pending_hw_fence(handle: u32, point: u64) -> Option<(usize, u64, u32, u32)> {
 use crate::nvme::nvme_queue::test_clock;
 
 mod binary_shape;
+mod chain_order;
 mod describe_chain;
 mod fail_point;
 mod kept_fence;
+mod kernel_only;
 use core::cell::RefCell;
 
 /// Every test here drives the one global [`TABLE`] and the two global
@@ -1229,12 +1231,14 @@ fn a_link_survives_the_destroy_of_its_source() {
         Some(0),
         "the fence has not landed: the semaphore must stay unsignaled"
     );
-    // The surrogate may get a *submitted* announce from the HW-fence
-    // transfer (same as `attach_hw_fence`); that is not a landed signal.
-    // The acquire semaphore itself must stay quiet until the GPU writes.
+    // The upcall is a "look again" for the waiters, not a signal: the
+    // import ATTACHED a fence to the semaphore, which is announced as a
+    // submit (`attach_hw_fence` and the transfer above announce theirs the
+    // same way), so a `WAIT_AVAILABLE` eventfd on it is delivered as in
+    // Linux. What must not move is the point itself, asked just above.
     assert!(
-        !signals().iter().any(|&(h, _)| h == sem),
-        "and the semaphore was not woken early, got {:?}",
+        signals().iter().any(|&(h, _)| h == sem),
+        "the import attached a fence to the semaphore and says so, got {:?}",
         signals()
     );
     landing.land(7);
@@ -1249,6 +1253,40 @@ fn a_link_survives_the_destroy_of_its_source() {
     );
     destroy(sem);
     destroy(release);
+}
+
+/// A `TRANSFER` that can only LINK to its source (the source's fence is
+/// itself behind an import) still attaches a fence to the destination, and
+/// says so through the upcall, as `drm_syncobj_add_point` runs the eventfd
+/// entries of the destination. Without the announce, a `WAIT_AVAILABLE`
+/// eventfd already sitting on the destination was not looked at again until
+/// some unrelated signal came by -- and that was usually the landing.
+#[test]
+fn a_deferred_transfer_announces_the_point_it_attached() {
+    let _g = test_lock();
+    arm_hooks();
+    let producer = create(false);
+    let landing = Landing::new();
+    assert!(attach_hw_fence(producer, 1, landing.va(), 0, 3, 0, true));
+    let imported = create(false);
+    assert!(import_snapshot(imported, producer, 1));
+    let timeline = create(false);
+    SIGNALS.with(|s| s.borrow_mut().clear());
+    assert!(transfer(timeline, 5, imported, 1));
+    assert_eq!(query(timeline), Some(0), "nothing has landed");
+    assert_eq!(
+        query_submitted(timeline),
+        Some(5),
+        "but point 5 is submitted: its link's source has a fence in flight"
+    );
+    assert!(
+        signals().iter().any(|&(h, p)| h == timeline && p == 5),
+        "the attached point is announced, got {:?}",
+        signals()
+    );
+    destroy(timeline);
+    destroy(imported);
+    destroy(producer);
 }
 
 /// Same, one level deeper: the dying source is itself only linked.
@@ -1897,7 +1935,10 @@ fn an_import_or_a_binary_transfer_replaces_the_fence_the_object_was_carrying() {
     own.land(7);
     assert_eq!(query(tl), Some(1));
     // A handle already driven past binary range is not a slot: an import
-    // does not rewind it (as a stray binary signal does not).
+    // does not rewind it (as a stray binary signal does not). The point at
+    // 5 lands first: 9 is a node behind it.
+    assert!(signal(src));
+    assert_eq!(query(tl), Some(5));
     assert!(timeline_signal(tl, 9));
     assert!(import_snapshot(tl, src, 1));
     assert_eq!(query(tl), Some(9), "a timeline keeps its point");
@@ -2413,10 +2454,13 @@ fn a_cycle_of_links_is_neither_acquirable_nor_available() {
         wait_ordered(&[a], None, 0, 0),
         WaitOutcome::Timeout
     ));
-    // A direct signal breaks the cycle: b's link is then reached.
+    // A direct signal replaces a's fence and no more: b keeps the fence a
+    // carried (`drm_syncobj_replace_fence` leaves a dependent its own
+    // reference), and that fence waits on b. A cycle of fences cannot be
+    // built in Linux at all (a fence is immutable); here it stays one.
     assert!(signal(a));
-    assert_eq!(query(b), Some(1));
-    assert_eq!(links_now(), 0);
+    assert_eq!(query(a), Some(1));
+    assert_eq!(query(b), Some(0));
     assert!(destroy(a));
     assert!(destroy(b));
 }

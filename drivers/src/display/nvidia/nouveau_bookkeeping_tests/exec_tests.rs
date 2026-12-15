@@ -272,6 +272,9 @@ fn an_exec_wait_reached_only_by_a_timed_out_fence_is_eio_whichever_clock_ticks_f
     assert_eq!(userd(&b), (2, 2));
     assert_eq!(syncobj::query(ok), Some(1));
     let merged = syncobj::merge_fences(&[(rel, 1), (ok, 1)]);
+    // A merge is the kernel's fence, imported into a semaphore of the
+    // client's before an EXEC can name it.
+    let merged = syncobj::import_merge_for_tests(merged);
     assert_eq!(syncobj::query(merged), Some(1));
     assert_eq!(
         exec(

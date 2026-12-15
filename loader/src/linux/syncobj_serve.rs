@@ -214,6 +214,7 @@ fn op(proc: &Arc<Process>, args: &[usize; 6]) -> Result<u64, ZxError> {
             Ok(syncobj::abandon_fences_where(|v, ctx| v == va && tag_in(ctx) == Some(tag)) as u64)
         }
         wire::SIGNAL => yes(syncobj::timeline_signal(at(0)? as u32, at(1)?)),
+        wire::FAIL => yes(syncobj::fail_point(at(0)? as u32, at(1)?, at(2)? != 0)),
         wire::PENDING_HW => {
             let tag = tag_of(id);
             let fences = syncobj::pending_hw_fences(at(0)? as u32, at(1)?);

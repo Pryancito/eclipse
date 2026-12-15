@@ -6678,6 +6678,9 @@ fn an_exec_wait_on_an_imported_or_merged_fence_is_a_gpu_acquire_on_the_producers
     // ...or merged with the previous present, long done here.
     let previous = syncobj::create(true);
     let merged = syncobj::merge_fences(&[(out, 1), (previous, 1)]);
+    // A merge is the kernel's fence, imported into a semaphore of the
+    // client's before an EXEC can name it.
+    let merged = syncobj::import_merge_for_tests(merged);
     assert_eq!(syncobj::query(imported), Some(0));
     assert_eq!(syncobj::query(merged), Some(0));
     let a = chan(1);
@@ -6795,6 +6798,9 @@ fn the_x11_acquire_with_both_halves_in_flight_is_two_gpu_acquires_not_a_cpu_wait
     assert!(syncobj::transfer(s_acq, 0, acq, 0));
     assert!(syncobj::transfer(s_rel, 0, rel, 0));
     let merged = syncobj::merge_fences(&[(s_acq, 1), (s_rel, 1)]);
+    // A merge is the kernel's fence, imported into a semaphore of the
+    // client's before an EXEC can name it.
+    let merged = syncobj::import_merge_for_tests(merged);
     assert!(syncobj::destroy(s_acq));
     assert!(syncobj::destroy(s_rel));
     assert_eq!(syncobj::query(merged), Some(0));
@@ -6913,6 +6919,9 @@ fn a_merge_whose_other_half_cannot_be_mapped_waits_on_the_cpu_as_a_whole() {
         Ok(0)
     );
     let merged = syncobj::merge_fences(&[(acq, 1), (rel, 1)]);
+    // A merge is the kernel's fence, imported into a semaphore of the
+    // client's before an EXEC can name it.
+    let merged = syncobj::import_merge_for_tests(merged);
     let out = syncobj::create(false);
     FAKE_RM.lock().peer = false;
     test_clock::set_auto_advance(1_000);

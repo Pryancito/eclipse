@@ -52,6 +52,9 @@ pub const TIMES: u32 = 15;
 /// 0: the driver's interrupt is gone, the waiters poll.
 pub const FENCE_IRQ: u32 = 16;
 
+/// `fail_point`: `[handle, point, binary]`, 1 or 0.
+pub const FAIL: u32 = 17;
+
 /// The most words a call's input or answer has.
 pub const WORDS_MAX: usize = 4096;
 /// "No such": the answer of [`WITHOUT_FENCE`] and [`FIRST_UNUSABLE`] when

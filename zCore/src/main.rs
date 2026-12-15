@@ -1488,6 +1488,48 @@ fn primary_main(config: kernel_hal::KernelConfig) {
                      dibujado (puede aparecer tearing)"
                 );
             }
+            // dma-buf reservations as Linux (`scheme::resv::ExportMode`):
+            // `EXPORT_SYNC_FILE` carries the GPU work of the processes that
+            // map the buffer (nouveau's EXEC fences are WRITE usage on every
+            // external object of the VM) and what userspace imported.
+            // `drm.export_sync_file=queued` also probes the allocator's ring,
+            // as before; `=imported` leaves the GPU work out (not Linux: a
+            // diagnostic).
+            if let Some(v) = kernel_hal::cmdline::value(&options.cmdline, "drm.export_sync_file") {
+                use kernel_hal::drivers::scheme::resv::{set_export_mode, ExportMode};
+                match ExportMode::parse(v) {
+                    Some(m) => {
+                        set_export_mode(m);
+                        klog_info!("Eclipse: drm.export_sync_file={} ({:?})", v, m);
+                    }
+                    None => klog_warn!(
+                        "Eclipse: drm.export_sync_file={} no se entiende (linux|queued|imported); \
+                         se queda en linux",
+                        v
+                    ),
+                }
+            }
+            // A scanout waits for the ring of every process that maps the
+            // buffer, not only its allocator's, as Linux's prepare_fb waits
+            // for the WRITE fences. `drm.scanout_fence=owner` restores the
+            // allocator-only wait.
+            if kernel_hal::cmdline::value(&options.cmdline, "drm.scanout_fence") == Some("owner") {
+                linux_object::fs::devfs::drm::set_scanout_fence_mappers(false);
+                klog_info!(
+                    "Eclipse: drm.scanout_fence=owner -- el present espera solo al anillo de \
+                     quien asigno el buffer"
+                );
+            }
+            // An atomic plane without IN_FENCE_FD waits for the buffer's
+            // write fences, as Linux. `drm.atomic_implicit_sync=off` scans it
+            // out at once, as before.
+            if kernel_hal::cmdline::is_off(&options.cmdline, "drm.atomic_implicit_sync") {
+                linux_object::fs::devfs::drm::set_atomic_implicit_sync_enabled(false);
+                klog_info!(
+                    "Eclipse: drm.atomic_implicit_sync=off -- un plano atomico sin IN_FENCE_FD \
+                     no espera a los fences del buffer"
+                );
+            }
             // The binary model of `drm_syncobj.c`, ON by default: a binary
             // wait on a timeline waits for its newest submitted point (not
             // for point 1), QUERY reads 0 off a binary syncobj, and
@@ -1498,6 +1540,41 @@ fn primary_main(config: kernel_hal::KernelConfig) {
                 klog_info!(
                     "Eclipse: drm.syncobj_binary=off -- un syncobj binario vuelve a ser el \
                      punto 1 del contador (QUERY lee 1, una espera binaria pasa en el 1)"
+                );
+            }
+            // A point the CPU signals on a timeline is a `dma_fence_chain`
+            // node, ON by default: it is reached once every node below it
+            // still in flight is. `drm.syncobj_chain_order=off` lets the
+            // CPU's word stand at once again (the counter jumps to the
+            // point and the fences below it are dropped).
+            if kernel_hal::cmdline::is_off(&options.cmdline, "drm.syncobj_chain_order") {
+                kernel_hal::drivers::scheme::syncobj::set_chain_order_enabled(false);
+                klog_info!(
+                    "Eclipse: drm.syncobj_chain_order=off -- un punto senalado desde la CPU \
+                     ya no espera a los puntos anteriores aun en vuelo"
+                );
+            }
+            // The `_TIMELINE` flag of SYNCOBJ_HANDLE_TO_FD / FD_TO_HANDLE
+            // (a sync_file of one point of a timeline, an import at a
+            // point), ON by default. `drm.syncobj_fd_timeline=off` answers
+            // it EINVAL again, as kernels older than the flag do.
+            if kernel_hal::cmdline::is_off(&options.cmdline, "drm.syncobj_fd_timeline") {
+                kernel_hal::drivers::scheme::syncobj::set_fd_timeline_enabled(false);
+                klog_info!(
+                    "Eclipse: drm.syncobj_fd_timeline=off -- HANDLE_TO_FD/FD_TO_HANDLE \
+                     con _TIMELINE vuelven a ser EINVAL"
+                );
+            }
+            // SYNCOBJ_EVENTFD with WAIT_AVAILABLE is written once a fence for
+            // the point is ATTACHED (submitted), as in Linux: wlroots then
+            // makes its renderer wait for that fence on the GPU side.
+            // `drm.eventfd_wait_signaled` brings back the old delivery, only
+            // once the point is signaled, without a rebuild.
+            if kernel_hal::cmdline::flag(&options.cmdline, "drm.eventfd_wait_signaled") {
+                linux_object::fs::set_syncobj_eventfd_wait_signaled(true);
+                klog_info!(
+                    "Eclipse: drm.eventfd_wait_signaled -- SYNCOBJ_EVENTFD con WAIT_AVAILABLE \
+                     espera a que el punto este senalado, no solo enviado"
                 );
             }
             // GEM handles per open file, ON by default: a GEM_CLOSE closes a

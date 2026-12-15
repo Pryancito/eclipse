@@ -2,7 +2,7 @@
 //! nothing, a file of the wrong kind, and a handle that is not the
 //! caller's get, and in which order, against `drm_syncobj.c`.
 
-use super::{drm_syncobj_fd_op, DrmSyncobjHandle, LxError};
+use super::{drm_syncobj_fd_op, drm_syncobj_fd_op_at, DrmSyncobjHandle, LxError};
 use alloc::sync::Arc;
 use kernel_hal::drivers::scheme::syncobj;
 use linux_object::fs::{FileDesc, SyncobjHandle};
@@ -193,4 +193,62 @@ fn another_processs_handle_is_einval_opaque_and_enoent_as_a_fence() {
     drop(proc);
     gone(theirs);
     gone(mine);
+}
+
+/// The `_TIMELINE` flag: a sync_file of ONE point of a timeline, and a
+/// sync_file imported AT a point of another (`drm_syncobj_add_point`)
+/// instead of replacing its fence. A point nobody submitted has no fence
+/// to export (EINVAL, `drm_syncobj_find_fence`).
+#[test]
+fn a_timeline_point_travels_as_a_sync_file_and_lands_at_a_point() {
+    const TIMELINE: u32 = 1 << 1;
+    let pid = 0x4a10_0009;
+    let proc = a_process(pid);
+    let linux = proc.linux();
+    let src = syncobj::create(false);
+    let dst = syncobj::create(false);
+    assert!(syncobj::timeline_signal(src, 2));
+
+    let mut h = args(src, SYNC_FILE | TIMELINE, -1);
+    assert_eq!(
+        drm_syncobj_fd_op_at(linux, pid, true, &mut h, 5),
+        Err(LxError::EINVAL),
+        "point 5 was never submitted"
+    );
+    let mut h = args(src, SYNC_FILE | TIMELINE, -1);
+    assert_eq!(drm_syncobj_fd_op_at(linux, pid, true, &mut h, 2), Ok(()));
+    let at2 = h.fd;
+    assert!(is_sync_file(linux, at2));
+
+    // Imported at point 4 of a timeline that already has point 1 in flight
+    // from elsewhere: a node of the chain, not a replacement.
+    let other = syncobj::create(false);
+    assert!(syncobj::transfer(dst, 1, other, 1));
+    let mut h = args(dst, SYNC_FILE | TIMELINE, at2);
+    assert_eq!(drm_syncobj_fd_op_at(linux, pid, false, &mut h, 4), Ok(()));
+    assert_eq!(syncobj::query(dst), Some(0), "point 1 is still in flight");
+    assert!(syncobj::signal(other));
+    assert_eq!(syncobj::query(dst), Some(4), "the imported point, behind 1");
+
+    // A sync_file of a point still in flight signals with it, not with a
+    // later point.
+    let mut h = args(src, SYNC_FILE | TIMELINE, -1);
+    let tl = syncobj::create(false);
+    assert!(syncobj::transfer(tl, 3, other, 1));
+    h.handle = tl;
+    assert_eq!(drm_syncobj_fd_op_at(linux, pid, true, &mut h, 3), Ok(()));
+    let file = linux
+        .get_file_like(FileDesc::from(h.fd as usize))
+        .unwrap()
+        .downcast_ref::<SyncobjHandle>()
+        .map(|f| f.handle)
+        .unwrap();
+    assert_eq!(syncobj::query(file), Some(1), "point 3 has landed");
+
+    for fd in [at2, h.fd] {
+        let _ = linux.close_file(FileDesc::from(fd as usize));
+    }
+    for o in [src, dst, other, tl] {
+        gone(o);
+    }
 }

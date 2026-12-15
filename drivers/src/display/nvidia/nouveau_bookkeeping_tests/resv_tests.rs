@@ -84,12 +84,16 @@ fn cpu_prep_waits_for_the_fences_imported_onto_the_buffers_dma_buf() {
 }
 
 /// `queued_fences` (what `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` hands out):
-/// the idle probe of the owner's ring and of every mapper's, real
-/// fences that land when those rings drain; nothing for an idle buffer
-/// or an unknown handle. A bundle of them is reached only once every
-/// ring has passed its probe.
+/// as Linux's reservation, the idle probe of the ring of every process
+/// that maps the buffer (nouveau's `EXEC` fence is WRITE usage on every
+/// external object of the VM) -- real fences that land when those rings
+/// drain -- and nothing of an allocator that does not map it, nor for an
+/// idle buffer or an unknown handle. A bundle of them is reached only once
+/// every ring has passed its probe. `drm.export_sync_file=queued` probes
+/// the allocator's ring too, as this did before.
 #[test]
-fn queued_fences_names_the_rings_of_the_owner_and_of_every_mapper() {
+fn queued_fences_names_the_rings_of_every_mapper() {
+    use crate::scheme::resv::{set_export_mode, ExportMode};
     let _g = LOCK.lock();
     let _live = LiveBytes::hold();
     let gpu = gpu_rm_fast();
@@ -104,9 +108,15 @@ fn queued_fences_names_the_rings_of_the_owner_and_of_every_mapper() {
         [],
         "not a buffer of this driver"
     );
+    // A, the allocator, has work queued but does not map the buffer: a
+    // shareable object's reservation is its own, not A's VM's.
     assert_eq!(exec(&gpu, A, ch_a, &[push(PUSH_VA, 16)], &[], &[]), Ok(0));
+    assert_eq!(gpu.queued_fences(h), [], "the allocator does not map it");
+    // The old answer, behind its flag: A's ring regardless.
+    set_export_mode(ExportMode::Queued);
     let own = gpu.queued_fences(h);
-    assert_eq!(own.len(), 1, "the owner's ring");
+    set_export_mode(ExportMode::Linux);
+    assert_eq!(own.len(), 1, "queued: the owner's ring");
     assert_eq!(own[0].ctx_idx, 1);
     assert_eq!(userd(&chan(1)), (0, 2), "a probe behind the push");
     // B imports and maps the buffer, and has work of its own queued.
@@ -114,10 +124,16 @@ fn queued_fences_names_the_rings_of_the_owner_and_of_every_mapper() {
     const VA: u64 = 0x1_a000_0000;
     assert_eq!(vm_bind_ops(&gpu, B, &mut [map(h, VA, 4096)]), Ok(0));
     assert_eq!(exec(&gpu, B, ch_b, &[push(PUSH_VA, 16)], &[], &[]), Ok(0));
+    let mapper = gpu.queued_fences(h);
+    let ctxs: Vec<u32> = mapper.iter().map(|f| f.ctx_idx).collect();
+    assert_eq!(ctxs, [2], "the mapper's ring alone");
+    // A maps it as well: now both rings, read or write alike.
+    assert_eq!(vm_bind_ops(&gpu, A, &mut [map(h, VA, 4096)]), Ok(0));
+    assert_eq!(exec(&gpu, A, ch_a, &[push(PUSH_VA, 16)], &[], &[]), Ok(0));
     let both = gpu.queued_fences(h);
     let mut ctxs: Vec<u32> = both.iter().map(|f| f.ctx_idx).collect();
     ctxs.sort_unstable();
-    assert_eq!(ctxs, [1, 2], "the owner's ring and the mapper's");
+    assert_eq!(ctxs, [1, 2], "the rings of both mappers");
     let bundle = syncobj::bundle_fence(&both, &[]);
     assert_eq!(syncobj::query(bundle), Some(0), "both rings busy");
     for f in &both {
@@ -125,11 +141,7 @@ fn queued_fences_names_the_rings_of_the_owner_and_of_every_mapper() {
     }
     run_gpu(2);
     let _ = syncobj::poll_pending();
-    assert_eq!(
-        syncobj::query(bundle),
-        Some(0),
-        "the owner's ring is still busy"
-    );
+    assert_eq!(syncobj::query(bundle), Some(0), "a ring is still busy");
     run_gpu(1);
     let _ = syncobj::poll_pending();
     assert_eq!(

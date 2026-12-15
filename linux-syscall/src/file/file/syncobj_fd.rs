@@ -61,22 +61,51 @@ pub(crate) fn dma_buf_sync_file_ioctl(cmd: u32) -> Option<bool> {
 /// `DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE`, bit 0 on both.
 pub(super) const SYNCOBJ_FD_SYNC_FILE: u32 = 1 << 0;
 
+/// `DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_TIMELINE` and
+/// `DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_TIMELINE`, bit 1 on both: the sync_file
+/// is ONE point of a timeline (`drm_syncobj_handle.point`, past the frozen
+/// 16-byte prefix).
+pub(super) const SYNCOBJ_FD_TIMELINE: u32 = 1 << 1;
+
 /// What both syncobj fd ioctls refuse before looking at the handle or the
 /// fd, as `drm_syncobj_handle_to_fd_ioctl` / `drm_syncobj_fd_to_handle_ioctl`
-/// do: a non-zero `pad`, and `flags` other than 0 or the one bit. Every
-/// other flag is EINVAL -- which includes the `_TIMELINE` variants newer
-/// kernels grew (bit 1, with a `point` past the 16-byte prefix): this tree
-/// has no timeline sync_file, and a client that asked for one used to get
-/// its request honoured as the plain, whole-syncobj kind, so the point it
-/// wanted to export or import was silently not the one that travelled.
+/// do: a non-zero `pad`, and a flag other than the sync_file bit and the
+/// timeline bit. With `drm.syncobj_fd_timeline=off` the timeline bit is
+/// EINVAL too, as it was before this tree had timeline sync_files (and as
+/// it is on kernels older than the flag).
 pub(crate) fn syncobj_fd_args_check(flags: u32, pad: u32) -> Result<(), LxError> {
     if pad != 0 {
         return Err(LxError::EINVAL);
     }
-    if flags != 0 && flags != SYNCOBJ_FD_SYNC_FILE {
+    let valid = if kernel_hal::drivers::scheme::syncobj::fd_timeline_enabled() {
+        SYNCOBJ_FD_SYNC_FILE | SYNCOBJ_FD_TIMELINE
+    } else {
+        SYNCOBJ_FD_SYNC_FILE
+    };
+    if flags & !valid != 0 {
         return Err(LxError::EINVAL);
     }
     Ok(())
+}
+
+/// The point the request names, after [`syncobj_fd_args_check`]: `point`
+/// is `drm_syncobj_handle.point` (0 for a caller whose struct ends at the
+/// 16-byte prefix, as `drm_ioctl` zero-fills a short one). Linux reads it
+/// only with the timeline flag, and refuses a non-zero one on the
+/// whole-syncobj kind (`if (args->point) return -EINVAL`). With
+/// `drm.syncobj_fd_timeline=off` it is not looked at, as before.
+pub(crate) fn syncobj_fd_point(flags: u32, point: u64) -> Result<u64, LxError> {
+    if !kernel_hal::drivers::scheme::syncobj::fd_timeline_enabled() {
+        return Ok(0);
+    }
+    if flags & SYNCOBJ_FD_SYNC_FILE == 0 && point != 0 {
+        return Err(LxError::EINVAL);
+    }
+    Ok(if flags & SYNCOBJ_FD_TIMELINE != 0 {
+        point
+    } else {
+        0
+    })
 }
 
 /// The errno for a `handle` that is not the caller's, which is how Linux's
@@ -172,14 +201,34 @@ pub(crate) fn sync_file_merge_op(
 ///   carries now"), or a sync_file where the object is wanted;
 /// - only then the destination handle of an `IMPORT_SYNC_FILE`, ENOENT
 ///   when it is not the caller's (it used to be looked up first).
+#[cfg(test)]
 pub(crate) fn drm_syncobj_fd_op(
     proc: &LinuxProcess,
     pid: KoID,
     is_handle_to_fd: bool,
     h: &mut DrmSyncobjHandle,
 ) -> LxResult {
+    drm_syncobj_fd_op_at(proc, pid, is_handle_to_fd, h, 0)
+}
+
+/// [`drm_syncobj_fd_op`] with the timeline point the request names
+/// ([`syncobj_fd_point`]): a sync_file of that one point on export
+/// (`drm_syncobj_find_fence(handle, point)`: EINVAL for a point with no
+/// fence, as for a point above 0 on a syncobj that holds no chain), and
+/// on import the file's fence added to the destination as a chain node
+/// at `point` (`drm_syncobj_add_point`) instead of replacing its fence.
+/// Point 0 is the plain kind.
+pub(crate) fn drm_syncobj_fd_op_at(
+    proc: &LinuxProcess,
+    pid: KoID,
+    is_handle_to_fd: bool,
+    h: &mut DrmSyncobjHandle,
+    point: u64,
+) -> LxResult {
     use kernel_hal::drivers::scheme::syncobj;
     use linux_object::fs::SyncobjHandle;
+
+    let timeline_point = point;
 
     let sync_file = h.flags & SYNCOBJ_FD_SYNC_FILE != 0;
     // Bounded, LOG=error-visible trace of the export/import ops NVK issues
@@ -233,7 +282,17 @@ pub(crate) fn drm_syncobj_fd_op(
             // exported (Mesa resets a binary semaphore in the same call that
             // exports its SYNC_FD). The file owns the carrier's one reference
             // and `destroy`s it on close (Drop on SyncobjHandle).
-            let Some(carrier) = syncobj::export_fence(h.handle) else {
+            if point != 0
+                && (syncobj::without_fence(&[h.handle], Some(&[point])).is_some()
+                    || syncobj::chain_refuses(&[h.handle], &[point]).is_some())
+            {
+                warn!(
+                    "[drm] SYNCOBJ_HANDLE_TO_FD(EXPORT_SYNC_FILE|TIMELINE) EINVAL: handle={} has no fence for point {}",
+                    h.handle, point
+                );
+                return Err(LxError::EINVAL);
+            }
+            let Some(carrier) = syncobj::export_fence_at(h.handle, point) else {
                 warn!(
                     "[drm] SYNCOBJ_HANDLE_TO_FD(EXPORT_SYNC_FILE) ENOENT: handle={} went away",
                     h.handle
@@ -301,7 +360,12 @@ pub(crate) fn drm_syncobj_fd_op(
             );
             return Err(errno);
         }
-        if !syncobj::import_snapshot(h.handle, file.handle, point) {
+        let imported = if timeline_point != 0 {
+            syncobj::transfer(h.handle, timeline_point, file.handle, point)
+        } else {
+            syncobj::import_snapshot(h.handle, file.handle, point)
+        };
+        if !imported {
             warn!(
                 "[drm] SYNCOBJ_FD_TO_HANDLE(IMPORT_SYNC_FILE) EINVAL: dst handle={} or src handle={} not live",
                 h.handle, file.handle

@@ -21,7 +21,7 @@ use super::nvidia::{
 };
 
 /// Each switch, and how it is read and set on this side.
-const SWITCHES: [(u64, fn() -> bool, fn(bool)); 19] = [
+const SWITCHES: [(u64, fn() -> bool, fn(bool)); 20] = [
     (
         NOUVEAU_UAPI,
         nouveau_uapi::requested,
@@ -89,6 +89,13 @@ const SWITCHES: [(u64, fn() -> bool, fn(bool)); 19] = [
         implicit_sync::set_cross_ctx_acquire,
     ),
     (1 << 18, fence_irq::enabled, fence_irq::set_enabled),
+    // `drm.export_sync_file=queued`: the driver's `queued_fences` probes
+    // the allocator's ring too (`scheme::resv::ExportMode::Queued`).
+    (
+        1 << 19,
+        crate::scheme::resv::export_owner_ring,
+        crate::scheme::resv::set_export_owner_ring,
+    ),
 ];
 
 /// `nvidia.nouveau_uapi`: asked for, which a process's card takes as on.

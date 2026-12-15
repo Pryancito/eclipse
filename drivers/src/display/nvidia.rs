@@ -6192,7 +6192,7 @@ impl DrmScheme for NvidiaGpu {
         let Some(owner) = owner else {
             return Vec::new();
         };
-        self.buffer_ring_probes(gem_handle, owner)
+        self.export_ring_probes(gem_handle, owner)
             .into_iter()
             .map(|p| crate::scheme::syncobj::HwFence {
                 fence_va: p.fence_va,
