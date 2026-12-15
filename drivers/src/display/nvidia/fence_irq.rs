@@ -245,7 +245,27 @@ impl NvidiaGpu {
     ///
     /// Only for the driver in a process (`udrv-nvidia`), whose interrupt
     /// handler runs on a thread; the kernel's own driver keeps polling.
-    pub(super) fn arm_fence_irq(&self, device_instance: u32) {
+    pub(super) fn arm_fence_irq<T>(&self, device_instance: u32, prepared: T) -> Option<T> {
+        // Outside the ring's slot lock, as the prepare: this enters the RM.
+        self.arm_fence_irq_once(device_instance);
+        Some(prepared)
+    }
+
+    /// The release of a fence slot is `len` words at `stream_va`; with the
+    /// fence interrupt on, [`notify_words`] go right behind it when the
+    /// `slot_bytes` slot has room. The words the slot now holds.
+    pub(super) fn fence_notify(&self, stream_va: usize, len: usize, slot_bytes: u32) -> usize {
+        if !self.fence_irq.emits() || (len + 2) * 4 > slot_bytes as usize {
+            return len;
+        }
+        for (i, w) in notify_words().iter().enumerate() {
+            // SAFETY: inside the slot, checked above; the caller owns it.
+            unsafe { core::ptr::write_volatile((stream_va as *mut u32).add(len + i), *w) };
+        }
+        len + 2
+    }
+
+    fn arm_fence_irq_once(&self, device_instance: u32) {
         if !cfg!(feature = "process") || !enabled() {
             return;
         }
@@ -322,4 +342,19 @@ impl NvidiaGpu {
             layout.gsp_vector as i32
         );
     }
+}
+
+/// `/proc/gpudbg`: each GPU's fence interrupt, a line each.
+pub(in crate::display) fn lines() -> alloc::string::String {
+    let gpus: alloc::vec::Vec<Arc<NvidiaGpu>> = super::NVIDIA_GPUS.lock().clone();
+    let mut s = alloc::string::String::new();
+    for g in gpus {
+        s.push_str(&alloc::format!(
+            "[gpudbg]  {:02x}:{:02x}.0 {}\n",
+            g.pci_bus,
+            g.pci_device,
+            g.fence_irq.line()
+        ));
+    }
+    s
 }

@@ -11,30 +11,11 @@ use alloc::sync::Arc;
 use lock::Mutex;
 use pci::{PCIDevice, BAR};
 
-/// What the host tests run on every [`gpu_spin`]: the fake GPU's PBDMA,
-/// for a wait that is only satisfied by a ring the driver does not drive.
+/// The host tests' hooks into the driver; own file for the size ceiling.
 #[cfg(test)]
-pub(super) static GPU_SPIN_HOOK: Mutex<Option<alloc::boxed::Box<dyn Fn() + Send>>> =
-    Mutex::new(None);
-/// How many `CHANNEL_ALLOC`s are waiting on a context-0 teardown right now
-/// (`wait_for_ctx0_reset`); the harness models the respawn with it.
+mod test_hooks;
 #[cfg(test)]
-pub(super) static CTX0_RESET_WAITERS: AtomicUsize = AtomicUsize::new(0);
-/// Runs inside a client context's teardown, between its removal from the pid
-/// registry and the RM's `ctx_free`: the harness lands a newcomer there.
-#[cfg(test)]
-pub(super) static CTX_TEARDOWN_HOOK: Mutex<Option<alloc::boxed::Box<dyn Fn() + Send>>> =
-    Mutex::new(None);
-/// Run a harness hook once. It is taken out for the call, so a hook that
-/// reaches the same point itself does not re-enter, and put back after.
-#[cfg(test)]
-fn run_test_hook(slot: &Mutex<Option<alloc::boxed::Box<dyn Fn() + Send>>>) {
-    let hook = slot.lock().take();
-    if let Some(hook) = hook {
-        hook();
-        *slot.lock() = Some(hook);
-    }
-}
+use test_hooks::*;
 
 /// Busy-wait heartbeat for the GPU register/fence poll loops in this driver.
 ///
@@ -722,21 +703,6 @@ static HDMI_AUDIO_STATUS: lock::Mutex<Option<alloc::string::String>> = lock::Mut
 /// (the console GPU, which is never auto-booted) is precisely the one that
 /// needs naming in `/proc/gpusnd`.
 static NVIDIA_GPUS: lock::Mutex<Vec<Arc<NvidiaGpu>>> = lock::Mutex::new(Vec::new());
-
-/// `/proc/gpudbg`: each GPU's fence interrupt (`fence_irq`), a line each.
-pub(super) fn fence_irq_lines() -> String {
-    let gpus: Vec<Arc<NvidiaGpu>> = NVIDIA_GPUS.lock().clone();
-    let mut s = String::new();
-    for g in gpus {
-        s.push_str(&alloc::format!(
-            "[gpudbg]  {:02x}:{:02x}.0 {}\n",
-            g.pci_bus,
-            g.pci_device,
-            g.fence_irq.line()
-        ));
-    }
-    s
-}
 
 /// Live bytes across every entry in every GPU's `nouveau_gem` table.
 /// Updated on `GEM_NEW` / `GEM_CLOSE` / process-exit free. Reported by
@@ -7390,11 +7356,7 @@ impl NvidiaGpu {
         };
         let built = match prepared {
             Ok(f) if f.status == 0 => match nv::check_encodings(&f) {
-                Ok(()) => {
-                    // Still outside the slot lock: this enters the RM too.
-                    self.arm_fence_irq(device_instance);
-                    Some(f)
-                }
+                Ok(()) => self.arm_fence_irq(device_instance, f),
                 Err((what, ours, theirs)) => {
                     crate::klog_warn!(
                         "[nouveau-uapi] ctx{}: direct submit encoder self-check FAILED on {}: kernel={:#010x} RM(DRF)={:#010x} -- refusing the direct path for this context",
@@ -7586,21 +7548,8 @@ impl NvidiaGpu {
                                 core::ptr::write_volatile((stream_va as *mut u32).add(i), *w)
                             };
                         }
-                        let mut len = words.len();
-                        // The release, then NON_STALL_INTERRUPT, as nouveau's
-                        // gv100_fence_emit32: the GPU's fence interrupt wakes
-                        // the waiters (`fence_irq`). Same 32-byte slot.
-                        if self.fence_irq.emits() && (len + 2) * 4 <= f.slot_bytes as usize {
-                            for (i, w) in fence_irq::notify_words().iter().enumerate() {
-                                unsafe {
-                                    core::ptr::write_volatile(
-                                        (stream_va as *mut u32).add(len + i),
-                                        *w,
-                                    )
-                                };
-                            }
-                            len += 2;
-                        }
+                        // + NON_STALL_INTERRUPT when the fence interrupt is on.
+                        let len = self.fence_notify(stream_va, words.len(), f.slot_bytes);
                         let gp = (f.gpfifo_va + slot as usize * 8) as *mut u32;
                         unsafe {
                             core::ptr::write_volatile(gp, nv::gp_entry0(stream_gpu_va));
