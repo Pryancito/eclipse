@@ -200,6 +200,37 @@ impl DrmDev {
     /// `drm.master_check`: EACCES unless this open was master from the
     /// caller's own process, or the caller is root
     /// ([`master_check::check_perm`]).
+    /// Whether this open talks to a DRIVER_ATOMIC device.
+    ///
+    /// In Linux that is fixed for the life of the device. Here it was asked
+    /// live, from `software_kms_active()`, which turns false the moment the
+    /// panel card's hardware scanout comes up -- the deferred console-GPU
+    /// bring-up after the desktop reached 100% does exactly that. A
+    /// compositor that had been handed the atomic cap then got EOPNOTSUPP on
+    /// every commit, its outputs went away and labwc fell back to the
+    /// console with "Failed to disable CRTC 1". Once a file holds the cap,
+    /// the device stays atomic for it: the commit goes to the same
+    /// `present_now_checked` the legacy flip uses, so it works either way.
+    fn atomic_device(&self) -> bool {
+        if !drm::atomic_enabled() {
+            return false;
+        }
+        if drm::software_kms_active() {
+            return true;
+        }
+        if self.file.atomic_client() {
+            if !ATOMIC_LATCH_LOGGED.swap(true, Ordering::Relaxed) {
+                log::info!(
+                    "[drm] pid {}: la tarjeta del panel paso a KMS por hardware; el cliente \
+                     atomico sigue siendo atomico (como DRIVER_ATOMIC en Linux)",
+                    drm::current_pid()
+                );
+            }
+            return true;
+        }
+        false
+    }
+
     fn master_check_perm(&self) -> Result<()> {
         if master_check_enabled() && !master_check::check_perm(self.file_owner()) {
             return Err(FsError::NoPermission);
@@ -271,7 +302,7 @@ impl DrmDev {
         // this KMS has for nothing but DPMS: EINVAL. This accepted every
         // value as a no-op, so a legacy client that moved the primary
         // plane's FB_ID here was told yes and kept scanning out the old one.
-        if !drm::atomic_enabled() || !drm::software_kms_active() {
+        if !self.atomic_device() {
             let why = alloc::format!(
                 "legacy KMS has no set_property for prop {} on type {:#x}",
                 prop_id,
@@ -3271,7 +3302,7 @@ impl DrmDev {
                 // answers EOPNOTSUPP without DRIVER_ATOMIC, the same gate
                 // as SET_CLIENT_CAP's, so a probe tells "not supported"
                 // from "you did not ask".
-                if !drm::atomic_enabled() || !drm::software_kms_active() {
+                if !self.atomic_device() {
                     return Err(FsError::OpNotSupported);
                 }
                 if !self.file.atomic_client() {
@@ -3971,6 +4002,7 @@ const FENCE_REPORT_EVERY: u64 = drm::FULL_FRAME_REPORT_EVERY;
 /// `drm.atomic` (or `nvidia.nvkms`) asked for it.
 static ATOMIC_ACCEPT_LOGGED: AtomicBool = AtomicBool::new(false);
 static ATOMIC_REFUSAL_LOGGED: AtomicBool = AtomicBool::new(false);
+static ATOMIC_LATCH_LOGGED: AtomicBool = AtomicBool::new(false);
 
 static FENCE_PRESENTS: AtomicU64 = AtomicU64::new(0);
 
@@ -7199,6 +7231,9 @@ mod legacy_state_readback_tests;
 
 #[cfg(test)]
 mod dpms_commit_tests;
+
+#[cfg(test)]
+mod crtc_disable_commit_tests;
 
 #[cfg(test)]
 mod crtc_sequence_tests;

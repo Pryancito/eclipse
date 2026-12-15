@@ -44,7 +44,7 @@ fn dpms(c: &Client, value: u64) -> Result<usize> {
 }
 
 /// Legacy modeset onto `fb`, which routes the connector.
-fn set_crtc(c: &Client, fb: u32) {
+pub(super) fn set_crtc(c: &Client, fb: u32) {
     let conn = [CONN];
     let mut req = DrmModeGetCrtc {
         set_connectors_ptr: conn.as_ptr() as u64,
