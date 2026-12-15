@@ -134,6 +134,13 @@ struct Syncobj {
     /// `drm.syncobj_binary=off` turns the three answers off
     /// ([`set_binary_shape_enabled`]).
     chain: bool,
+    /// The fence of a job the DRM core's `EXEC` queue holds
+    /// ([`create_scheduled`]): counts as SUBMITTED at point 1 from the
+    /// ioctl on, as the job's scheduler fence does in Linux, although no
+    /// hardware fence is behind it until the job reaches the ring. So a
+    /// `WAIT_AVAILABLE` or a `LAST_SUBMITTED` on a signal of the job answers
+    /// as on Linux, not when the job's dependencies have landed.
+    scheduled: bool,
 }
 
 impl Syncobj {
@@ -371,6 +378,14 @@ fn submitted_locked(table: &SyncobjTable, handle: u32, target: u64, depth: u8) -
     {
         return true;
     }
+    if target <= 1
+        && table
+            .objects
+            .iter()
+            .any(|o| o.handle == handle && o.scheduled)
+    {
+        return true;
+    }
     if depth == 0 {
         return false;
     }
@@ -556,6 +571,7 @@ fn keep_fence_for_dependents(table: &mut SyncobjTable, handle: u32, binary_only:
         // Only links with points of their own name it: "chain" is the
         // answer that changes nothing (see the field).
         chain: true,
+        scheduled: false,
     });
     let n = FENCES_KEPT.fetch_add(1, Ordering::Relaxed);
     if (n as u32) < MAX_STALL_REPORTS {
@@ -1574,6 +1590,28 @@ pub fn create(signaled: bool) -> u32 {
         holders: alloc::vec::Vec::new(),
         links: Vec::new(),
         chain: false,
+        scheduled: false,
+    });
+    handle
+}
+
+/// A kernel syncobj for the fence of a job the DRM core's `EXEC` queue
+/// holds (`linux-object`'s `exec_sched`, Linux's `drm_sched` job): unsignaled,
+/// owned by no file, and SUBMITTED at point 1 from now on
+/// ([`Syncobj::scheduled`]). The queue links the job's signals to it, and
+/// the driver attaches the job's hardware fence to it once it has the job.
+#[cfg(not(feature = "process"))]
+pub fn create_scheduled() -> u32 {
+    let mut table = TABLE.lock();
+    let handle = next_handle_locked(&table);
+    table.objects.push(Syncobj {
+        handle,
+        point: 0,
+        refs: 1,
+        holders: alloc::vec::Vec::new(),
+        links: Vec::new(),
+        chain: false,
+        scheduled: true,
     });
     handle
 }
@@ -1739,6 +1777,7 @@ fn try_create_capped(pid: u64, signaled: bool, cap: usize) -> Result<u32, Create
         holders,
         links: Vec::new(),
         chain: false,
+        scheduled: false,
     });
     Ok(handle)
 }
@@ -2012,6 +2051,15 @@ pub fn timeline_signal(handle: u32, point: u64) -> bool {
 /// [`timeline_signal`], and what the slot holds afterwards when `chain`
 /// says (see [`Syncobj::chain`]).
 fn signal_point(handle: u32, point: u64, chain: Option<bool>) -> bool {
+    signal_point_marked(handle, point, chain, false)
+}
+
+/// [`signal_point`]; with `errored`, the points it moves the counter over
+/// are marked as reached by a failed fence BEFORE the links behind them
+/// resolve, so a link to one of them takes the error along
+/// ([`fail_point`]). Marked after, as it was, a link resolved by the same
+/// signal had already gone clean.
+fn signal_point_marked(handle: u32, point: u64, chain: Option<bool>, errored: bool) -> bool {
     let (new_point, deferred) = {
         let mut table = TABLE.lock();
         let Some(obj) = table.objects.iter_mut().find(|o| o.handle == handle) else {
@@ -2020,6 +2068,7 @@ fn signal_point(handle: u32, point: u64, chain: Option<bool>) -> bool {
         if let Some(chain) = chain {
             obj.chain = chain;
         }
+        let before = obj.point;
         if point > obj.point {
             obj.point = point;
         }
@@ -2044,6 +2093,9 @@ fn signal_point(handle: u32, point: u64, chain: Option<bool>) -> bool {
         if dropped_link {
             collect_orphans(&mut table);
         }
+        if errored {
+            mark_errored(&mut table, handle, before, p.min(point).max(before));
+        }
         (p, resolve_locked(&mut table))
     };
     // Lock released: service any SYNCOBJ_EVENTFD waiters this advance satisfies.
@@ -2061,32 +2113,15 @@ fn signal_point(handle: u32, point: u64, chain: Option<bool>) -> bool {
 /// ([`reached_by_timeout`]). Returns `false` for an unknown handle.
 pub fn fail_point(handle: u32, point: u64, binary: bool) -> bool {
     let point = if binary { 1 } else { point.max(1) };
-    let before = {
+    // The fences in flight resolved first: the points they reach are the
+    // GPU's, not the failure's.
+    {
         let mut table = TABLE.lock();
         let d = resolve_locked(&mut table);
-        let before = table
-            .objects
-            .iter()
-            .find(|o| o.handle == handle)
-            .map(|o| o.point);
         drop(table);
         d.run();
-        match before {
-            Some(p) => p,
-            None => return false,
-        }
-    };
-    if !signal_point(handle, point, Some(!binary)) {
-        return false;
     }
-    let mut table = TABLE.lock();
-    let after = table
-        .objects
-        .iter()
-        .find(|o| o.handle == handle)
-        .map_or(before, |o| o.point);
-    mark_errored(&mut table, handle, before, after.min(point).max(before));
-    true
+    signal_point_marked(handle, point, Some(!binary), true)
 }
 
 /// Snapshot of `handle`'s current fence, for
@@ -2317,6 +2352,12 @@ pub fn transfer(dst: u32, dst_point: u64, src: u32, src_point: u64) -> bool {
             .iter()
             .find(|o| o.handle == dst)
             .map_or(0, |o| highest_node_below(&table, o, point));
+        // A link to a source already submitted (a queued job's scheduler
+        // fence, [`create_scheduled`]) is a submission of `dst` too: told
+        // like a hardware fence's, so a `WAIT_AVAILABLE` eventfd armed on
+        // `dst` hears of it now, not at the next tick.
+        let src_submitted =
+            !reached && hw.is_none() && submitted_locked(&table, src, need, LINK_DEPTH);
         let Some(obj) = table.objects.iter_mut().find(|o| o.handle == dst) else {
             drop(table);
             d.run();
@@ -2390,7 +2431,7 @@ pub fn transfer(dst: u32, dst_point: u64, src: u32, src_point: u64) -> bool {
                 dst_point: point,
             });
             ANY_LINKS.store(true, Ordering::Relaxed);
-            (None, None)
+            (None, src_submitted.then_some(point))
         };
         if had_link {
             collect_orphans(&mut table);
@@ -2453,6 +2494,7 @@ pub fn merge_fences(fences: &[(u32, u64)]) -> u32 {
             },
             // A `dma_fence_array`: one fence, not a chain.
             chain: false,
+            scheduled: false,
         });
         if tainted {
             mark_errored(&mut table, handle, 0, 1);

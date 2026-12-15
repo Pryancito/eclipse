@@ -1423,9 +1423,34 @@ fn primary_main(config: kernel_hal::KernelConfig) {
             // used (`nouveau.atomic=1`). Boot with `drm.atomic` to let
             // compositors take the atomic path; without it they fall back to
             // legacy KMS exactly as before.
-            if kernel_hal::cmdline::flag(&options.cmdline, "drm.atomic") {
+            //
+            // `nvidia.nvkms` turns it on as well, the way `nvidia-drm.modeset=1`
+            // makes the Linux driver DRIVER_ATOMIC. It is what puts an X11
+            // client on the Linux path: wlroots offers explicit sync
+            // (`backend.features.timeline`) ONLY on its atomic interface, so
+            // with legacy KMS labwc never advertises
+            // `wp_linux_drm_syncobj_manager_v1`, Xwayland runs with
+            // `explicit_sync = NULL` against a client that uses syncobjs, and
+            // it copies the client's frames instead of passing the syncobjs
+            // through and flipping -- ~19 ms a frame (TIMER_LEN_COPY / frame
+            // callback) for glmark2 under X11 against 0.17 ms on Wayland.
+            // `drm.atomic=off` (or `drm.noatomic`) keeps legacy KMS.
+            let atomic_off = kernel_hal::cmdline::is_off(&options.cmdline, "drm.atomic")
+                || cmdline_has("drm.noatomic");
+            let atomic_why = if atomic_off {
+                None
+            } else if kernel_hal::cmdline::flag(&options.cmdline, "drm.atomic") {
+                Some("drm.atomic")
+            } else if nv.nvkms {
+                Some("auto: nvidia.nvkms, como nvidia-drm modeset=1; drm.atomic=off lo quita")
+            } else {
+                None
+            };
+            if let Some(why) = atomic_why {
                 linux_object::fs::devfs::drm::set_atomic_enabled(true);
-                klog_info!("Eclipse: DRM atomic modesetting ENABLED (drm.atomic)");
+                klog_info!("Eclipse: DRM atomic modesetting ENABLED ({})", why);
+            } else if atomic_off {
+                klog_info!("Eclipse: DRM atomic modesetting OFF (drm.atomic=off): KMS legacy");
             }
             // `DRM_MASTER` on the modeset ioctls (`drm_ioctl_permit`: EACCES
             // to anyone but the current master) is OPT-IN too: switched on
@@ -1796,6 +1821,18 @@ fn primary_main(config: kernel_hal::KernelConfig) {
                 klog_info!(
                     "Eclipse: nvidia.cross_ctx_acquire=on -- la espera por el fence de otro \
                      contexto va como ACQUIRE en el anillo"
+                );
+            }
+            // Un EXEC que tiene que esperar a sus dependencias se encola y el
+            // ioctl vuelve, como drm_sched en Linux; una tarea del kernel lo
+            // manda al driver cuando puede correr. `nvidia.exec_sched=off`
+            // vuelve a esperar dentro del ioctl, como antes.
+            #[cfg(feature = "linux")]
+            if kernel_hal::cmdline::is_off(&options.cmdline, "nvidia.exec_sched") {
+                linux_object::fs::devfs::drm_scheme::exec_sched::set_enabled(false);
+                klog_info!(
+                    "Eclipse: nvidia.exec_sched=off -- un EXEC que espera lo hace dentro \
+                     del ioctl, como antes"
                 );
             }
             // GEM_NEW's 256 MiB single-object cap, ON by default only for

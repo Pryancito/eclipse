@@ -127,7 +127,7 @@ fn u32_at(s: &[u8], at: usize) -> Option<u32> {
         .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
 }
 
-fn u64_at(s: &[u8], at: usize) -> Option<u64> {
+pub(super) fn u64_at(s: &[u8], at: usize) -> Option<u64> {
     s.get(at..at + 8)
         .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
 }
@@ -151,12 +151,25 @@ pub fn message<T: Transport>(
     arg: usize,
     file: usize,
 ) -> Result<(Vec<u8>, Vec<u8>), i32> {
+    message_with(|addr, len| to.read_user(addr, len), cmd, arg, file)
+}
+
+/// [`message`], with the caller's memory read by `read_user` (`len` bytes
+/// at `addr`, or an errno): what the DRM core uses to keep a request it
+/// sends later, from a thread that is not the caller's
+/// ([`crate::scheme::DrmScheme::ioctl_message`]).
+pub fn message_with(
+    read_user: impl Fn(usize, usize) -> Result<Vec<u8>, i32>,
+    cmd: u32,
+    arg: usize,
+    file: usize,
+) -> Result<(Vec<u8>, Vec<u8>), i32> {
     let size = ioc_size(cmd);
     let mut msg = Vec::with_capacity(16 + size);
     msg.extend_from_slice(&(file as u64).to_le_bytes());
     msg.extend_from_slice(&(arg as u64).to_le_bytes());
     let top = if size > 0 {
-        to.read_user(arg, size)?
+        read_user(arg, size)?
     } else {
         Vec::new()
     };
@@ -170,7 +183,7 @@ pub fn message<T: Transport>(
             if msg.len().saturating_add(len) > MESSAGE_MAX {
                 return Err(E2BIG);
             }
-            msg.extend_from_slice(&to.read_user(ptr as usize, len)?);
+            msg.extend_from_slice(&read_user(ptr as usize, len)?);
         }
     }
     Ok((msg, top))
