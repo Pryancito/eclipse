@@ -1475,6 +1475,18 @@ fn primary_main(config: kernel_hal::KernelConfig) {
                      punto 1 del contador (QUERY lee 1, una espera binaria pasa en el 1)"
                 );
             }
+            // A point the CPU signals on a timeline is a `dma_fence_chain`
+            // node, ON by default: it is reached once every node below it
+            // still in flight is. `drm.syncobj_chain_order=off` lets the
+            // CPU's word stand at once again (the counter jumps to the
+            // point and the fences below it are dropped).
+            if kernel_hal::cmdline::is_off(&options.cmdline, "drm.syncobj_chain_order") {
+                kernel_hal::drivers::scheme::syncobj::set_chain_order_enabled(false);
+                klog_info!(
+                    "Eclipse: drm.syncobj_chain_order=off -- un punto senalado desde la CPU \
+                     ya no espera a los puntos anteriores aun en vuelo"
+                );
+            }
             // GEM handles per open file, ON by default: a GEM_CLOSE closes a
             // reference of the file it comes on (EINVAL for one that file does
             // not hold, as Linux answers), and a closed file's handles are

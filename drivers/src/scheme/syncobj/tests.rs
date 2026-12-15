@@ -16,6 +16,7 @@ fn pending_hw_fence(handle: u32, point: u64) -> Option<(usize, u64, u32, u32)> {
 use crate::nvme::nvme_queue::test_clock;
 
 mod binary_shape;
+mod chain_order;
 mod describe_chain;
 mod fail_point;
 mod kept_fence;
@@ -1897,7 +1898,10 @@ fn an_import_or_a_binary_transfer_replaces_the_fence_the_object_was_carrying() {
     own.land(7);
     assert_eq!(query(tl), Some(1));
     // A handle already driven past binary range is not a slot: an import
-    // does not rewind it (as a stray binary signal does not).
+    // does not rewind it (as a stray binary signal does not). The point at
+    // 5 lands first: 9 is a node behind it.
+    assert!(signal(src));
+    assert_eq!(query(tl), Some(5));
     assert!(timeline_signal(tl, 9));
     assert!(import_snapshot(tl, src, 1));
     assert_eq!(query(tl), Some(9), "a timeline keeps its point");
@@ -2413,10 +2417,13 @@ fn a_cycle_of_links_is_neither_acquirable_nor_available() {
         wait_ordered(&[a], None, 0, 0),
         WaitOutcome::Timeout
     ));
-    // A direct signal breaks the cycle: b's link is then reached.
+    // A direct signal replaces a's fence and no more: b keeps the fence a
+    // carried (`drm_syncobj_replace_fence` leaves a dependent its own
+    // reference), and that fence waits on b. A cycle of fences cannot be
+    // built in Linux at all (a fence is immutable); here it stays one.
     assert!(signal(a));
-    assert_eq!(query(b), Some(1));
-    assert_eq!(links_now(), 0);
+    assert_eq!(query(a), Some(1));
+    assert_eq!(query(b), Some(0));
     assert!(destroy(a));
     assert!(destroy(b));
 }

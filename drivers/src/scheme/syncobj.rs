@@ -1988,47 +1988,148 @@ pub fn timeline_signal(handle: u32, point: u64) -> bool {
     signal_point(handle, point, (point > 0).then_some(true))
 }
 
+/// What [`signal_point`] did with the point it was given.
+enum Signaled {
+    /// No such handle.
+    Unknown,
+    /// The counter stands at this point now (the point given, or a higher
+    /// one it had already reached).
+    At(u64),
+    /// The point is a node of the chain behind nodes still in flight below
+    /// it (or at it), and is reached once they are: `from` is the highest
+    /// of them (see [`highest_node_below`]).
+    Queued { from: u64 },
+}
+
 /// [`timeline_signal`], and what the slot holds afterwards when `chain`
 /// says (see [`Syncobj::chain`]).
 fn signal_point(handle: u32, point: u64, chain: Option<bool>) -> bool {
-    let (new_point, deferred) = {
-        let mut table = TABLE.lock();
-        let Some(obj) = table.objects.iter_mut().find(|o| o.handle == handle) else {
-            return false;
-        };
-        if let Some(chain) = chain {
-            obj.chain = chain;
-        }
-        if point > obj.point {
-            obj.point = point;
-        }
-        // A direct signal replaces whatever fence the object carried at or
-        // below the point, imported sync_file included -- same as real
-        // drm_syncobj. A link ABOVE it is a chain node still waiting for
-        // its own sources and stays: dropping it stranded a transfer to a
-        // higher point at the counter this signal set.
-        let links_before = obj.links.len();
-        obj.links.retain(|l| l.dst_point.max(1) > point);
-        let dropped_link = obj.links.len() != links_before;
-        let p = obj.point;
-        // Pending hardware fences at or below the new point are moot, and so
-        // is a fence that was given up on there: the CPU's word replaces it.
-        table
+    !matches!(signal_point_inner(handle, point, chain), Signaled::Unknown)
+}
+
+/// Whether a node of `obj`'s chain AT or below `point` is still waiting --
+/// a link, or a hardware fence of its own in flight above its counter.
+fn node_at_or_below_waiting(table: &SyncobjTable, obj: &Syncobj, point: u64) -> bool {
+    obj.links.iter().any(|l| l.dst_point.max(1) <= point)
+        || table
             .pending
-            .retain(|f| !(f.handle == handle && f.point <= p));
-        table
-            .errored
-            .retain(|e| !(e.handle == handle && e.to <= point));
-        PENDING_COUNT.store(table.pending.len(), Ordering::Relaxed);
-        if dropped_link {
-            collect_orphans(&mut table);
+            .iter()
+            .any(|g| g.handle == obj.handle && g.point > obj.point && g.point <= point)
+}
+
+fn signal_point_inner(handle: u32, point: u64, chain: Option<bool>) -> Signaled {
+    let (outcome, deferred) = {
+        let mut table = TABLE.lock();
+        let in_binary_slot = |table: &SyncobjTable| {
+            table
+                .objects
+                .iter()
+                .find(|o| o.handle == handle)
+                .map(|o| point == 1 && o.point <= 1 && o.links.iter().all(|l| l.dst_point <= 1))
+        };
+        // As in [`attach_hw_fence`]: what has landed unseen is resolved
+        // before a binary signal replaces it for its dependents -- there
+        // are none without a link anywhere, nor for a timeline point, and
+        // then the resolve after the signal is the only one (a signal is
+        // on a frame's hot path).
+        let mut deferred = match in_binary_slot(&table) {
+            None => return Signaled::Unknown,
+            Some(true) if ANY_LINKS.load(Ordering::Relaxed) => resolve_locked(&mut table),
+            Some(_) => Deferred::default(),
+        };
+        let binary_slot = in_binary_slot(&table) == Some(true);
+        let Some(obj) = table.objects.iter().find(|o| o.handle == handle) else {
+            drop(table);
+            deferred.run();
+            return Signaled::Unknown;
+        };
+        // `drm_syncobj_add_point`: a point above the binary slot is a new
+        // node of the chain, signaled only once every node below it is
+        // (`dma_fence_chain_signaled`) -- and a node AT it already in
+        // flight is one of those (an unordered point waits for the chain
+        // it is put on). Setting the counter here instead threw the fences
+        // and links below it away, and whoever waited on them went on
+        // while the GPU was still writing.
+        let queue = chain_order()
+            && point > 1
+            && point > obj.point
+            && node_at_or_below_waiting(&table, obj, point);
+        if queue {
+            let from = highest_node_below(&table, obj, point);
+            // A node at the point itself delivers it already; only a point
+            // with nothing of its own gets an (empty) node.
+            let has_own = obj.links.iter().any(|l| l.dst_point.max(1) == point)
+                || table
+                    .pending
+                    .iter()
+                    .any(|g| g.handle == handle && g.point == point);
+            let Some(obj) = table.objects.iter_mut().find(|o| o.handle == handle) else {
+                drop(table);
+                deferred.run();
+                return Signaled::Unknown;
+            };
+            obj.chain = true;
+            if !has_own {
+                obj.push_link(Link {
+                    deps: Vec::new(),
+                    dst_point: point,
+                });
+                ANY_LINKS.store(true, Ordering::Relaxed);
+            }
+            deferred.extend(resolve_locked(&mut table));
+            (Signaled::Queued { from }, deferred)
+        } else {
+            // `drm_syncobj_replace_fence` of a binary slot: the fence it
+            // carried goes, and whoever still waits on it keeps it (a
+            // transfer, a file exported from it), as through a reset.
+            if binary_slot {
+                keep_fence_for_dependents(&mut table, handle, true);
+            }
+            let Some(obj) = table.objects.iter_mut().find(|o| o.handle == handle) else {
+                drop(table);
+                deferred.run();
+                return Signaled::Unknown;
+            };
+            if let Some(chain) = chain {
+                obj.chain = chain;
+            }
+            if point > obj.point {
+                obj.point = point;
+            }
+            // A direct signal replaces whatever fence the object carried at or
+            // below the point, imported sync_file included -- same as real
+            // drm_syncobj. A link ABOVE it is a chain node still waiting for
+            // its own sources and stays: dropping it stranded a transfer to a
+            // higher point at the counter this signal set.
+            let links_before = obj.links.len();
+            obj.links.retain(|l| l.dst_point.max(1) > point);
+            let dropped_link = obj.links.len() != links_before;
+            let p = obj.point;
+            // Pending hardware fences at or below the new point are moot, and so
+            // is a fence that was given up on there: the CPU's word replaces it.
+            table
+                .pending
+                .retain(|f| !(f.handle == handle && f.point <= p));
+            table
+                .errored
+                .retain(|e| !(e.handle == handle && e.to <= point));
+            PENDING_COUNT.store(table.pending.len(), Ordering::Relaxed);
+            if dropped_link {
+                collect_orphans(&mut table);
+            }
+            deferred.extend(resolve_locked(&mut table));
+            (Signaled::At(p), deferred)
         }
-        (p, resolve_locked(&mut table))
     };
-    // Lock released: service any SYNCOBJ_EVENTFD waiters this advance satisfies.
-    notify_signal(handle, new_point);
+    // Lock released: service any SYNCOBJ_EVENTFD waiters this advance
+    // satisfies (or, for a queued node, that waited for it to be submitted).
+    match outcome {
+        Signaled::At(p) => notify_signal(handle, p),
+        Signaled::Queued { .. } => notify_signal(handle, point),
+        Signaled::Unknown => {}
+    }
     deferred.run();
-    true
+    outcome
 }
 
 /// The submission that was to signal `handle` at `point` (a binary slot
@@ -2060,16 +2161,24 @@ pub fn fail_point(handle: u32, point: u64, binary: bool) -> bool {
             None => return false,
         }
     };
-    if !signal_point(handle, point, Some(!binary)) {
-        return false;
-    }
+    let from = match signal_point_inner(handle, point, Some(!binary)) {
+        Signaled::Unknown => return false,
+        // Queued behind the chain: what it delivers itself is from the
+        // node below it up, as a tainted transfer marks it.
+        Signaled::Queued { from } => {
+            let mut table = TABLE.lock();
+            mark_errored(&mut table, handle, from, point);
+            return true;
+        }
+        Signaled::At(_) => before,
+    };
     let mut table = TABLE.lock();
     let after = table
         .objects
         .iter()
         .find(|o| o.handle == handle)
-        .map_or(before, |o| o.point);
-    mark_errored(&mut table, handle, before, after.min(point).max(before));
+        .map_or(from, |o| o.point);
+    mark_errored(&mut table, handle, from, after.min(point).max(from));
     true
 }
 
@@ -2634,6 +2743,22 @@ fn query_inner(handle: u32, last_submitted: bool) -> Option<u64> {
 /// reads the counter whatever the slot holds, a wait at point 0 waits for
 /// point 1, and a `TIMELINE_WAIT` above 0 on a binary syncobj is a wait.
 static BINARY_SHAPE: AtomicBool = AtomicBool::new(true);
+
+/// `drm_syncobj_add_point` for a point the CPU signals ([`signal_point`]),
+/// ON by default: the new node waits for every node below it still in
+/// flight, as a `dma_fence_chain` node does. `drm.syncobj_chain_order=off`
+/// lets the CPU's word stand at once, as before: the counter jumps to the
+/// point and the fences and links below it are dropped.
+static CHAIN_ORDER: AtomicBool = AtomicBool::new(true);
+
+/// `drm.syncobj_chain_order`: see [`CHAIN_ORDER`].
+pub fn set_chain_order_enabled(on: bool) {
+    CHAIN_ORDER.store(on, Ordering::Relaxed);
+}
+
+fn chain_order() -> bool {
+    CHAIN_ORDER.load(Ordering::Relaxed)
+}
 
 /// `drm.syncobj_binary`: see [`BINARY_SHAPE`].
 pub fn set_binary_shape_enabled(on: bool) {
