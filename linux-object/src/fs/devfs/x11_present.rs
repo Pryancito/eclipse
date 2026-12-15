@@ -20,7 +20,11 @@
 //! fault:
 //!
 //! 1. Xwayland re-exports the client's buffers and the compositor imports
-//!    them: flips.
+//!    them: flips are POSSIBLE. Not proof of flips: `xwl_present_check_flip`
+//!    calls `xwl_pixmap_get_wl_buffer` (re-export + compositor import) before
+//!    its geometry/clip checks, so a refused flip leaves the same trace. On
+//!    real hw (2026-12-14) this read "FLIP" while Xwayland touched only 7
+//!    sync files in 3 s: a handful of flips, then copies.
 //! 2. Xwayland re-exports them (on every frame: the `wl_buffer` is only kept
 //!    when it was made) and the compositor never imports one:
 //!    `xwl_pixmap_get_wl_buffer` built the dma-buf parameters and then found
@@ -69,7 +73,11 @@ impl Verdict {
     fn says(self) -> &'static str {
         match self {
             Verdict::Flip => {
-                "FLIP: the compositor takes the client's buffers from Xwayland, as on Linux"
+                "FLIP POSSIBLE: the compositor imported the client's buffers from Xwayland's \
+                 wl_buffers -- that only says xwl_pixmap_get_wl_buffer ran (check_flip makes the \
+                 wl_buffer BEFORE its geometry/clip checks), not that frames are flipped; with a \
+                 compositor without linux-drm-syncobj each real flip costs Xwayland a sync-file \
+                 import + export, so 'Xwayland' sync files far below 2 per frame mean COPIES"
             }
             Verdict::WlBufferRefused => {
                 "COPY: Xwayland tries to flip (re-exports the buffers) but the compositor never \
