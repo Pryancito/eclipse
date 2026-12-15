@@ -1498,6 +1498,18 @@ fn primary_main(config: kernel_hal::KernelConfig) {
                      con _TIMELINE vuelven a ser EINVAL"
                 );
             }
+            // SYNCOBJ_EVENTFD with WAIT_AVAILABLE is written once a fence for
+            // the point is ATTACHED (submitted), as in Linux: wlroots then
+            // makes its renderer wait for that fence on the GPU side.
+            // `drm.eventfd_wait_signaled` brings back the old delivery, only
+            // once the point is signaled, without a rebuild.
+            if kernel_hal::cmdline::flag(&options.cmdline, "drm.eventfd_wait_signaled") {
+                linux_object::fs::set_syncobj_eventfd_wait_signaled(true);
+                klog_info!(
+                    "Eclipse: drm.eventfd_wait_signaled -- SYNCOBJ_EVENTFD con WAIT_AVAILABLE \
+                     espera a que el punto este senalado, no solo enviado"
+                );
+            }
             // GEM handles per open file, ON by default: a GEM_CLOSE closes a
             // reference of the file it comes on (EINVAL for one that file does
             // not hold, as Linux answers), and a closed file's handles are

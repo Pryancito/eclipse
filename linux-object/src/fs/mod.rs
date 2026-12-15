@@ -278,6 +278,7 @@ pub use pipe::{FifoPartner, Pipe, PIPE_BUF, PIPE_DEFAULT_CAPACITY};
 pub use rcore_fs::vfs::{self, PollStatus};
 pub use signalfd::SignalFd;
 pub use stdio::{STDIN, STDOUT};
+pub use syncobj_eventfd::set_wait_signaled as set_syncobj_eventfd_wait_signaled;
 pub use syncobj_eventfd::{init as syncobj_eventfd_init, register as register_syncobj_eventfd};
 pub use syncobj_file::SyncobjHandle;
 pub use timerfd::TimerFd;
