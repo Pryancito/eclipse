@@ -403,7 +403,7 @@ impl DrmDev {
                     // If the absolute deadline is already behind `timer_now`,
                     // wait_ready should have returned Timeout; the helper still
                     // refuses to sleep past it if the clocks disagree slightly.
-                    if !fence_poll_wait(acct.probes, acct.start, deadline).await? {
+                    if !fence_poll_wait(acct.probes, acct.start, deadline, acct.irq_gen).await? {
                         acct.timed_out();
                         return Ok(());
                     }
@@ -483,7 +483,7 @@ impl DrmDev {
                     return Ok(());
                 }
                 None => {
-                    if !fence_poll_wait(acct.probes, acct.start, deadline).await? {
+                    if !fence_poll_wait(acct.probes, acct.start, deadline, acct.irq_gen).await? {
                         acct.timed_out();
                         return Ok(());
                     }
@@ -549,7 +549,7 @@ impl DrmDev {
             if zcore_drivers::scheme::syncobj::hw_fences_landed(&fences) {
                 return Ok(());
             }
-            if !fence_poll_wait(acct.probes, acct.start, deadline).await? {
+            if !fence_poll_wait(acct.probes, acct.start, deadline, acct.irq_gen).await? {
                 acct.timed_out();
                 return Ok(());
             }
@@ -689,7 +689,7 @@ impl DrmDev {
                 }
                 return Ok(());
             }
-            if !fence_poll_wait(acct.probes, acct.start, deadline).await? {
+            if !fence_poll_wait(acct.probes, acct.start, deadline, acct.irq_gen).await? {
                 acct.timed_out();
                 FENCE_PRESENTS_TIMEOUT.fetch_add(1, Ordering::Relaxed);
                 // Budgeted for the same reason as the atomic wait: a ring that
@@ -4066,8 +4066,15 @@ fn pre_wait_parked_us(elapsed_us: u64, probes: u32) -> u64 {
 /// hardware lands in far less than the old 1 ms tick, so the tick, not the
 /// GPU, was setting the frame rate: see `fence_poll_step` for the whole
 /// reasoning and for why the backoff ends up at that same tick.
-async fn fence_poll_wait(probes: u32, start: Duration, deadline: Duration) -> LxResult<bool> {
-    use zcore_drivers::scheme::syncobj::{fence_poll_step_at, PollStep};
+async fn fence_poll_wait(
+    probes: u32,
+    start: Duration,
+    deadline: Duration,
+    irq_gen: u64,
+) -> LxResult<bool> {
+    use zcore_drivers::scheme::syncobj::{
+        fence_irq_live, fence_irq_wake, fence_poll_step_at, fence_poll_step_irq, PollStep,
+    };
     // Asked on every look, so the yield arm is interruptible too: it sleeps
     // for no time at all, but a client that spends a whole frame in the busy
     // phase would otherwise take no signal for that frame.
@@ -4076,7 +4083,14 @@ async fn fence_poll_wait(probes: u32, start: Duration, deadline: Duration) -> Lx
         .saturating_sub(start)
         .as_micros()
         .min(u64::MAX as u128) as u64;
-    match fence_poll_step_at(probes, waited_us) {
+    // With the GPU's fence interrupt seen, a wait sleeps on it as on Linux
+    // and the timer is only insurance: no yield window to spin through.
+    let step = if fence_irq_live() {
+        fence_poll_step_irq(waited_us)
+    } else {
+        fence_poll_step_at(probes, waited_us)
+    };
+    match step {
         PollStep::Yield => {
             if kernel_hal::timer::timer_now() >= deadline {
                 return Ok(false);
@@ -4094,8 +4108,17 @@ async fn fence_poll_wait(probes: u32, start: Duration, deadline: Duration) -> Lx
             };
             // `interruptible`, not a bare `sleep_until`: a sleep is exactly
             // the abandonable future it documents, and a `^C` that lands in
-            // the middle of one must not wait it out.
-            crate::process::interruptible(kernel_hal::thread::sleep_until(wake)).await?;
+            // the middle of one must not wait it out. The fence interrupt
+            // (`irq_gen` was taken before the look that just failed) ends
+            // it early: the fence it waits for may be the one that landed.
+            let sleep = crate::process::interruptible(kernel_hal::thread::sleep_until(wake));
+            let irq = fence_irq_wake(irq_gen);
+            futures::pin_mut!(sleep);
+            futures::pin_mut!(irq);
+            match futures::future::select(sleep, irq).await {
+                futures::future::Either::Left((r, _)) => r?,
+                futures::future::Either::Right(((), _)) => {}
+            }
             Ok(true)
         }
     }

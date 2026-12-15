@@ -75,6 +75,10 @@ pub use nouveau_uapi::{
 /// reached from `zCore`'s cmdline parsing by way of `kernel_hal::drivers`.
 #[cfg(target_arch = "x86_64")]
 pub use nvidia::comptags::set_enabled as set_gem_comptags_enabled;
+/// Fences signalled by the GPU's nonstall interrupt (`nvidia.fence_irq`,
+/// ON by default; `=off` polls as before). See `nvidia/fence_irq.rs`.
+#[cfg(target_arch = "x86_64")]
+pub use nvidia::fence_irq::set_enabled as set_fence_irq_enabled;
 /// A GPU context per DRM file (`nvidia.ctx_per_file`, and `nvidia.wlr_vulkan`),
 /// reached from `zCore`'s cmdline parsing by way of `kernel_hal::drivers`.
 #[cfg(target_arch = "x86_64")]

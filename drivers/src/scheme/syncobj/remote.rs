@@ -250,3 +250,9 @@ pub fn wait(
         probes = probes.saturating_add(1);
     }
 }
+
+/// Tell the kernel a fence interrupt was served (`true`: resolve the fences
+/// and wake the waiters), or that this driver's interrupt is gone (`false`).
+pub fn fence_irq(arrived: bool) {
+    let _ = word(FENCE_IRQ, &[arrived as u64]);
+}

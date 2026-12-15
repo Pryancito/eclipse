@@ -26,6 +26,11 @@ pub(super) struct PreWaitAccount {
     /// a coarse clock can read zero microseconds for a real park.
     pub(super) probes: u32,
     pub(super) timed_out: bool,
+    /// The fence interrupt count taken before the look about to be made
+    /// (`syncobj::fence_irq_gen`): the park after that look wakes at once
+    /// if an interrupt came in between, so a fence that lands while the
+    /// wait looks is never slept through.
+    pub(super) irq_gen: u64,
 }
 
 impl PreWaitAccount {
@@ -35,12 +40,14 @@ impl PreWaitAccount {
             start: kernel_hal::timer::timer_now(),
             probes: 0,
             timed_out: false,
+            irq_gen: zcore_drivers::scheme::syncobj::fence_irq_gen(),
         }
     }
 
     /// One more turn of the poll loop.
     pub(super) fn probe(&mut self) {
         self.probes = self.probes.saturating_add(1);
+        self.irq_gen = zcore_drivers::scheme::syncobj::fence_irq_gen();
     }
 
     /// This wait is ending on its deadline, not on the thing it waited for.

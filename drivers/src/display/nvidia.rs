@@ -11,30 +11,11 @@ use alloc::sync::Arc;
 use lock::Mutex;
 use pci::{PCIDevice, BAR};
 
-/// What the host tests run on every [`gpu_spin`]: the fake GPU's PBDMA,
-/// for a wait that is only satisfied by a ring the driver does not drive.
+/// The host tests' hooks into the driver; own file for the size ceiling.
 #[cfg(test)]
-pub(super) static GPU_SPIN_HOOK: Mutex<Option<alloc::boxed::Box<dyn Fn() + Send>>> =
-    Mutex::new(None);
-/// How many `CHANNEL_ALLOC`s are waiting on a context-0 teardown right now
-/// (`wait_for_ctx0_reset`); the harness models the respawn with it.
+mod test_hooks;
 #[cfg(test)]
-pub(super) static CTX0_RESET_WAITERS: AtomicUsize = AtomicUsize::new(0);
-/// Runs inside a client context's teardown, between its removal from the pid
-/// registry and the RM's `ctx_free`: the harness lands a newcomer there.
-#[cfg(test)]
-pub(super) static CTX_TEARDOWN_HOOK: Mutex<Option<alloc::boxed::Box<dyn Fn() + Send>>> =
-    Mutex::new(None);
-/// Run a harness hook once. It is taken out for the call, so a hook that
-/// reaches the same point itself does not re-enter, and put back after.
-#[cfg(test)]
-fn run_test_hook(slot: &Mutex<Option<alloc::boxed::Box<dyn Fn() + Send>>>) {
-    let hook = slot.lock().take();
-    if let Some(hook) = hook {
-        hook();
-        *slot.lock() = Some(hook);
-    }
-}
+use test_hooks::*;
 
 /// Busy-wait heartbeat for the GPU register/fence poll loops in this driver.
 ///
@@ -238,6 +219,8 @@ mod user_copy;
 pub(super) mod vm_bind;
 use user_copy::{copy_user_slice, pushbuf_answer_back, read_arg, user_slice_ok};
 
+/// Fences signalled by the GPU's nonstall interrupt, as nouveau does.
+pub(super) mod fence_irq;
 /// The GPU side of `/dev/nvidiactl` and `/dev/nvidia<N>` (hatch
 /// `nvidia.nvidiactl`, default off); own file for the size ceiling.
 pub mod frontend;
@@ -702,6 +685,9 @@ pub struct NvidiaGpu {
     /// boot to bring the GPU's MSI delivery online across the SEC2-resume
     /// window (the Linux-faithful interrupt path). Set once, after construction.
     msi_vector: AtomicUsize,
+    /// The fence interrupt on that vector (`fence_irq`), armed with the
+    /// first direct-submit channel.
+    fence_irq: fence_irq::Slot,
 }
 
 /// Last outcome of the HDMI/DP audio enable, for `/proc/gpusnd`.
@@ -1019,6 +1005,7 @@ impl NvidiaGpu {
                 last_vblank_us: 0,
             }),
             msi_vector: AtomicUsize::new(usize::MAX),
+            fence_irq: fence_irq::Slot::new(),
             ctx0_owner: AtomicU64::new(0),
             ctx0_resetting: AtomicBool::new(false),
         })
@@ -7369,7 +7356,7 @@ impl NvidiaGpu {
         };
         let built = match prepared {
             Ok(f) if f.status == 0 => match nv::check_encodings(&f) {
-                Ok(()) => Some(f),
+                Ok(()) => self.arm_fence_irq(device_instance, f),
                 Err((what, ours, theirs)) => {
                     crate::klog_warn!(
                         "[nouveau-uapi] ctx{}: direct submit encoder self-check FAILED on {}: kernel={:#010x} RM(DRF)={:#010x} -- refusing the direct path for this context",
@@ -7561,12 +7548,14 @@ impl NvidiaGpu {
                                 core::ptr::write_volatile((stream_va as *mut u32).add(i), *w)
                             };
                         }
+                        // + NON_STALL_INTERRUPT when the fence interrupt is on.
+                        let len = self.fence_notify(stream_va, words.len(), f.slot_bytes);
                         let gp = (f.gpfifo_va + slot as usize * 8) as *mut u32;
                         unsafe {
                             core::ptr::write_volatile(gp, nv::gp_entry0(stream_gpu_va));
                             core::ptr::write_volatile(
                                 gp.add(1),
-                                nv::gp_entry1(stream_gpu_va, (words.len() * 4) as u32),
+                                nv::gp_entry1(stream_gpu_va, (len * 4) as u32),
                             );
                         }
                         slot = nv::next_slot(slot, entries);
