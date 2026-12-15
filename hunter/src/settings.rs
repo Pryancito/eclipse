@@ -115,7 +115,7 @@ pub fn changed() -> Vec<String> {
     let base = BASELINE.lock();
     current()
         .into_iter()
-        .filter(|l| base.as_ref().map_or(true, |b| !b.contains(l)))
+        .filter(|l| base.as_ref().is_none_or(|b| !b.contains(l)))
         .collect()
 }
 
