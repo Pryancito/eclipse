@@ -1424,9 +1424,11 @@ fn primary_main(config: kernel_hal::KernelConfig) {
             // compositors take the atomic path; without it they fall back to
             // legacy KMS exactly as before.
             //
-            // `nvidia.nvkms` turns it on as well, the way `nvidia-drm.modeset=1`
-            // makes the Linux driver DRIVER_ATOMIC. It is what puts an X11
-            // client on the Linux path: wlroots offers explicit sync
+            // `nvidia.nvkms` used to turn it on as well (#3201), the way
+            // `nvidia-drm.modeset=1` makes the Linux driver DRIVER_ATOMIC. On
+            // real hardware labwc then fell back to the console, so it is
+            // opt-in again until the atomic path holds up there. It is what
+            // puts an X11 client on the Linux path: wlroots offers explicit sync
             // (`backend.features.timeline`) ONLY on its atomic interface, so
             // with legacy KMS labwc never advertises
             // `wp_linux_drm_syncobj_manager_v1`, Xwayland runs with
@@ -1441,8 +1443,6 @@ fn primary_main(config: kernel_hal::KernelConfig) {
                 None
             } else if kernel_hal::cmdline::flag(&options.cmdline, "drm.atomic") {
                 Some("drm.atomic")
-            } else if nv.nvkms {
-                Some("auto: nvidia.nvkms, como nvidia-drm modeset=1; drm.atomic=off lo quita")
             } else {
                 None
             };
