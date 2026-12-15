@@ -396,6 +396,8 @@ struct GpuCalls {
     modesets: Vec<(u32, u32, u32, u32)>,
     /// The handle ids `free_buffer` was given, in order.
     freed: Vec<u32>,
+    /// The pids `nouveau_release_process` was told have exited, in order.
+    released_pids: Vec<u64>,
 }
 
 /// An emulated GPU driver. Build one with [`EmuGpu::new`], set what it claims,
@@ -622,6 +624,10 @@ impl Scheme for EmuGpu {
 }
 
 impl DrmScheme for EmuGpu {
+    fn nouveau_release_process(&self, pid: u64) {
+        self.calls.lock().released_pids.push(pid);
+    }
+
     fn pci_bdf(&self) -> Option<(u32, u8, u8, u8)> {
         self.bdf
     }
@@ -906,6 +912,11 @@ impl Gpu {
     /// Every handle id the driver was told to free, in order.
     pub(crate) fn freed(&self) -> Vec<u32> {
         self.gpu.calls.lock().freed.clone()
+    }
+
+    /// The pids this GPU was told have exited (`nouveau_release_process`).
+    pub(crate) fn released_pids(&self) -> Vec<u64> {
+        self.gpu.calls.lock().released_pids.clone()
     }
 
     /// How many times the driver's `wait_vblank` was called.

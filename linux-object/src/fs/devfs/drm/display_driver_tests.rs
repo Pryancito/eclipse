@@ -255,3 +255,26 @@ fn without_a_frame_counter_no_flip_is_held() {
     super::hw_vblank::note_flip();
     assert!(!super::hw_vblank::flip_held());
 }
+
+/// A process that exits is gone from EVERY card, not just the primary. On a
+/// two-card box a Vulkan client holds a GPU context on the card that is not
+/// `drivers.first()`; when only the primary heard about the exit, each such
+/// context outlived its process until the shared slot pool ran dry and the
+/// next client got `VK_ERROR_DEVICE_LOST` (Steam's Chromium GPU process).
+#[test]
+fn process_exit_reaches_every_card() {
+    let screen = kms_emu::attach(64, 16);
+    let console = screen.attach_gpu(EmuGpu::hardware_kms("emu-console").console_at(0x17, 0x00));
+    let compute = screen.attach_gpu(EmuGpu::new("emu-compute").compute_at(0x65, 0x00));
+
+    release_process_on_all_drivers(48_911);
+
+    assert!(
+        console.released_pids().contains(&48_911),
+        "the console card was told"
+    );
+    assert!(
+        compute.released_pids().contains(&48_911),
+        "the other card was told too"
+    );
+}

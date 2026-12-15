@@ -1844,9 +1844,8 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
             // handle table above doesn't know about (currently: NvidiaGpu's
             // nouveau-uAPI channel + everything VM_BIND'd/GEM_NEW'd into it
             // -- see `DrmScheme::nouveau_release_process`'s doc).
-            if let Some(driver) = devfs::drm::get_primary_driver() {
-                driver.nouveau_release_process(pid);
-            }
+            // Every card, not just the primary: see the function's doc.
+            devfs::drm::release_process_on_all_drivers(pid);
             // What that freed leaves no CPU-map cache entry pinning it.
             devfs::drm::nouveau_cpu_vmos_sweep();
         }
