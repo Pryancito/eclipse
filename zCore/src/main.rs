@@ -1487,6 +1487,17 @@ fn primary_main(config: kernel_hal::KernelConfig) {
                      ya no espera a los puntos anteriores aun en vuelo"
                 );
             }
+            // The `_TIMELINE` flag of SYNCOBJ_HANDLE_TO_FD / FD_TO_HANDLE
+            // (a sync_file of one point of a timeline, an import at a
+            // point), ON by default. `drm.syncobj_fd_timeline=off` answers
+            // it EINVAL again, as kernels older than the flag do.
+            if kernel_hal::cmdline::is_off(&options.cmdline, "drm.syncobj_fd_timeline") {
+                kernel_hal::drivers::scheme::syncobj::set_fd_timeline_enabled(false);
+                klog_info!(
+                    "Eclipse: drm.syncobj_fd_timeline=off -- HANDLE_TO_FD/FD_TO_HANDLE \
+                     con _TIMELINE vuelven a ser EINVAL"
+                );
+            }
             // GEM handles per open file, ON by default: a GEM_CLOSE closes a
             // reference of the file it comes on (EINVAL for one that file does
             // not hold, as Linux answers), and a closed file's handles are

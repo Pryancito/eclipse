@@ -2288,6 +2288,25 @@ pub fn export_fence(handle: u32) -> Option<u32> {
     Some(carrier)
 }
 
+/// [`export_fence`] of ONE point of a timeline
+/// (`HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE | _TIMELINE`): the chain node
+/// `drm_syncobj_find_fence` finds at `point`, which signals once that
+/// point (and every node below it) has. The caller has checked that the
+/// point has a fence ([`without_fence`], [`chain_refuses`]), as Linux
+/// refuses one that has none. `None` for an unknown handle.
+#[cfg(not(feature = "process"))]
+pub fn export_fence_at(handle: u32, point: u64) -> Option<u32> {
+    if point == 0 {
+        return export_fence(handle);
+    }
+    let carrier = create_kernel_only();
+    if !transfer(carrier, 1, handle, point) {
+        destroy(carrier);
+        return None;
+    }
+    Some(carrier)
+}
+
 /// `SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE`: make `dst` carry the fence
 /// captured in a snapshot (`src` reaching `target`). Returns `false` if
 /// either handle is unknown.
@@ -2794,6 +2813,23 @@ pub fn set_chain_order_enabled(on: bool) {
 
 fn chain_order() -> bool {
     CHAIN_ORDER.load(Ordering::Relaxed)
+}
+
+/// The `_TIMELINE` flag of `SYNCOBJ_HANDLE_TO_FD` / `FD_TO_HANDLE`
+/// (`drm_syncobj_handle.point`), ON by default: a sync_file of one point of
+/// a timeline, and a sync_file imported AT a point. `drm.syncobj_fd_timeline=off`
+/// answers the flag EINVAL again, as kernels before it did. Read by the
+/// syscall layer, which owns the two ioctls.
+static FD_TIMELINE: AtomicBool = AtomicBool::new(true);
+
+/// `drm.syncobj_fd_timeline`: see [`FD_TIMELINE`].
+pub fn set_fd_timeline_enabled(on: bool) {
+    FD_TIMELINE.store(on, Ordering::Relaxed);
+}
+
+/// See [`FD_TIMELINE`].
+pub fn fd_timeline_enabled() -> bool {
+    FD_TIMELINE.load(Ordering::Relaxed)
 }
 
 /// `drm.syncobj_binary`: see [`BINARY_SHAPE`].
