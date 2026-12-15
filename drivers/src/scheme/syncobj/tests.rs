@@ -20,6 +20,7 @@ mod chain_order;
 mod describe_chain;
 mod fail_point;
 mod kept_fence;
+mod kernel_only;
 use core::cell::RefCell;
 
 /// Every test here drives the one global [`TABLE`] and the two global

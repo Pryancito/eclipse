@@ -126,6 +126,16 @@ struct Syncobj {
     /// `drm.syncobj_binary=off` turns the three answers off
     /// ([`set_binary_shape_enabled`]).
     chain: bool,
+    /// The kernel's own fence object, never a userspace handle: the
+    /// carrier of a `sync_file` ([`export_fence`]), a merge
+    /// ([`merge_fences`], [`bundle_fence`]), a fence kept for dependents
+    /// ([`keep_fence_for_dependents`]). In Linux these are `dma_fence`s and
+    /// have no syncobj handle at all, so no ioctl can name them; here they
+    /// sit in the one global handle space, and with no holder recorded
+    /// [`first_unusable_by`] let any process SIGNAL, RESET, TRANSFER into
+    /// or export them -- signal another process's sync_file early, or
+    /// re-arm a fence a compositor was about to wait on.
+    kernel_only: bool,
 }
 
 impl Syncobj {
@@ -548,6 +558,7 @@ fn keep_fence_for_dependents(table: &mut SyncobjTable, handle: u32, binary_only:
         // Only links with points of their own name it: "chain" is the
         // answer that changes nothing (see the field).
         chain: true,
+        kernel_only: true,
     });
     let n = FENCES_KEPT.fetch_add(1, Ordering::Relaxed);
     if (n as u32) < MAX_STALL_REPORTS {
@@ -1553,8 +1564,30 @@ pub fn create(signaled: bool) -> u32 {
         holders: alloc::vec::Vec::new(),
         links: Vec::new(),
         chain: false,
+        kernel_only: false,
     });
     handle
+}
+
+/// [`create`] for a fence object of the kernel's own, which no process can
+/// name in an ioctl (see [`Syncobj::kernel_only`]). Unsignaled.
+#[cfg(not(feature = "process"))]
+pub fn create_kernel_only() -> u32 {
+    let h = create(false);
+    if let Some(o) = TABLE.lock().objects.iter_mut().find(|o| o.handle == h) {
+        o.kernel_only = true;
+    }
+    h
+}
+
+/// A merge (or any kernel-only fence) imported into a fresh semaphore, as
+/// `SYNC_IOC_MERGE` + `IMPORT_SYNC_FILE` give one to a client: what an
+/// EXEC in a test may name.
+#[cfg(test)]
+pub(crate) fn import_merge_for_tests(fence: u32) -> u32 {
+    let sem = create(false);
+    assert!(import_snapshot(sem, fence, 1));
+    sem
 }
 
 /// Adds one reference to `handle` (an fd export / `dup`). Returns `false` if
@@ -1718,6 +1751,7 @@ fn try_create_capped(pid: u64, signaled: bool, cap: usize) -> Result<u32, Create
         holders,
         links: Vec::new(),
         chain: false,
+        kernel_only: false,
     });
     Ok(handle)
 }
@@ -1865,7 +1899,8 @@ pub fn first_unusable_by(pid: u64, handles: impl IntoIterator<Item = u32>) -> Op
         !table.objects.iter().any(|o| {
             o.handle == h
                 && o.refs > 0
-                && (pid == 0 || o.holders.is_empty() || o.holders.contains(&pid))
+                && (pid == 0
+                    || (!o.kernel_only && (o.holders.is_empty() || o.holders.contains(&pid))))
         })
     })
 }
@@ -2245,7 +2280,7 @@ pub fn export_snapshot(handle: u32) -> Option<u64> {
 #[cfg(not(feature = "process"))]
 pub fn export_fence(handle: u32) -> Option<u32> {
     let point = export_snapshot(handle)?;
-    let carrier = create(false);
+    let carrier = create_kernel_only();
     if !transfer(carrier, 1, handle, point) {
         destroy(carrier);
         return None;
@@ -2546,6 +2581,7 @@ pub fn merge_fences(fences: &[(u32, u64)]) -> u32 {
             },
             // A `dma_fence_array`: one fence, not a chain.
             chain: false,
+            kernel_only: true,
         });
         if tainted {
             mark_errored(&mut table, handle, 0, 1);
@@ -2590,7 +2626,7 @@ pub fn bundle_fence(hw: &[HwFence], deps: &[(u32, u64)]) -> u32 {
     let mut sources: Vec<(u32, u64)> = Vec::with_capacity(hw.len() + deps.len());
     let mut own: Vec<u32> = Vec::with_capacity(hw.len());
     for f in hw {
-        let carrier = create(false);
+        let carrier = create_kernel_only();
         // The handle is fresh: this cannot fail.
         attach_hw_fence(
             carrier,
