@@ -7828,6 +7828,24 @@ pub fn gem_close(handle_id: u32) -> bool {
 /// interrupts off and piles every other DRM caller (scanout, page flips,
 /// events) up behind it, each also spinning with interrupts off: the whole
 /// machine freezes. Same rule `alloc_buffer` already documents.
+/// Tell EVERY registered card that `pid` is gone, so each frees the GPU
+/// context, channels and VM it holds for it (`nouveau_release_process`).
+///
+/// A context lives on the card the process opened, and on a two-card box a
+/// Vulkan/zink client opens both: NVK enumerates every node, and a client can
+/// end up with a context on the card that is not the primary. The exit hook
+/// used to ask only [`get_primary_driver`], so every context on the other card
+/// outlived its process. They share one pool of `MAX_CTX` slots, and on a
+/// dual-2060 box after a day of use all 31 were taken by dead pids on the
+/// second card; the next client got a channel without a ring, its first EXEC
+/// `ENODEV`, and NVK `VK_ERROR_DEVICE_LOST` (Steam's Chromium GPU process:
+/// zink `vkCreateDevice` failed and its UI fell back to software).
+pub fn release_process_on_all_drivers(pid: u64) {
+    for driver in snapshot_drivers() {
+        driver.nouveau_release_process(pid);
+    }
+}
+
 fn snapshot_drivers() -> Vec<Arc<dyn DrmScheme>> {
     #[cfg(test)]
     DRIVER_SNAPSHOTS.fetch_add(1, Ordering::Relaxed);
