@@ -98,6 +98,7 @@ pub mod op {
     pub const SCANOUT_LIVENESS: u32 = 99;
 }
 
+pub mod exec_msg;
 pub mod ioctl;
 
 /// A driver's fence as it travels: its landing zone by the physical
@@ -956,7 +957,25 @@ impl<T: Transport> DrmScheme for Remote<T> {
 
     fn exec_cpu_waits(&self, arg: usize, owner_pid: u64) -> Option<(Vec<u32>, Vec<u64>)> {
         let (msg, _) = ioctl::message(&self.to, ioctl::exec_cmd(), arg, 0).ok()?;
-        let (w, back) = self.call(op::EXEC_CPU_WAITS, owner_pid, 0, &msg).ok()?;
+        self.exec_cpu_waits_message(&msg, owner_pid)
+    }
+
+    fn takes_ioctl_messages(&self) -> bool {
+        true
+    }
+
+    fn ioctl_message(&self, request: u32, msg: &[u8], owner_pid: u64) -> Result<usize, i32> {
+        let (_, back) = self.call(op::IOCTL, request as u64, owner_pid, msg)?;
+        let ret = ioctl::u64_at(&back, 0).ok_or(EINVAL)? as i64;
+        if ret < 0 {
+            Err((-ret) as i32)
+        } else {
+            Ok(ret as usize)
+        }
+    }
+
+    fn exec_cpu_waits_message(&self, msg: &[u8], owner_pid: u64) -> Option<(Vec<u32>, Vec<u64>)> {
+        let (w, back) = self.call(op::EXEC_CPU_WAITS, owner_pid, 0, msg).ok()?;
         if w != 1 {
             return None;
         }

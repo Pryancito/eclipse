@@ -3997,6 +3997,9 @@ mod pre_wait_account;
 use pre_wait_account::PreWaitAccount;
 /// The wait that keeps the console GPU's bring-up from costing the session.
 mod console_bringup_wait;
+/// The `EXEC` queue (Linux's `drm_sched`): the ioctl queues a job that must
+/// wait and returns; a task of the kernel's sends it once it can run.
+pub mod exec_sched;
 /// The sleep ahead of an `EXEC`'s CPU waits; own file for the size ceiling.
 mod exec_wait_sleep;
 /// The sleeper's wait targets, handed to the arm.

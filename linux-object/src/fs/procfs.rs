@@ -3723,6 +3723,8 @@ fn proc_gpudbg_content() -> String {
     if s.is_empty() {
         s.push_str("[gpudbg] no DRM driver with debug support\n");
     }
+    s.push_str(&crate::fs::devfs::drm_scheme::exec_sched::stats_line());
+    s.push('\n');
     s
 }
 
