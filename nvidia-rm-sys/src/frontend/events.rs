@@ -32,7 +32,7 @@
 #![allow(non_snake_case)]
 use crate::types::*;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use lock::Mutex;
 
 /// `NV_ERR_INVALID_EVENT` (nvstatuscodes.h).
@@ -386,13 +386,158 @@ pub fn service_nonstall() -> NonstallPoll {
     let Some(_scope) = super::CallScope::try_enter_kernel() else {
         return NonstallPoll::Busy;
     };
+    // What the fence interrupt cleared first: its leaves are no longer
+    // pending, so the RM's own look below would not find them.
+    let stashed = drain_stash_locked();
     let mut mask: NvU32 = 0;
     let status = unsafe { eclipse_rm_frontend_service_nonstall(&mut mask) };
     if status == NV_OK {
-        NonstallPoll::Serviced(mask)
+        NonstallPoll::Serviced(mask | stashed)
     } else {
         NonstallPoll::Failed(status)
     }
+}
+
+// --- Fence interrupts --------------------------------------------------------
+
+/// Leaves of one GPU the stash keeps (`NV_CTRL_INTR_SUBTREE_TO_LEAF_IDX_END`
+/// of the 64th subtree is 127).
+const STASH_LEAVES: usize = 128;
+/// GPU instances the stash keeps (`NV_MAX_DEVICES`).
+const STASH_GPUS: usize = 32;
+
+/// Nonstall leaves the fence interrupt cleared before the RM could walk
+/// their notification records: `[gpu][leaf]`, the bits.
+///
+/// Linux's rm_isr clears a leaf and walks its records in one go
+/// (`_intrServiceNonStallLeaf_TU102`). Here the interrupt is served by a
+/// thread that must not wait for the RM's gate (a GSP RPC holds it for
+/// milliseconds, and the fence waiters it wakes do not need the RM), so it
+/// clears the leaf at once and leaves the records here; whoever next has
+/// the gate walks them ([`service_stashed`], [`service_nonstall`]).
+static STASH: [[AtomicU32; STASH_LEAVES]; STASH_GPUS] =
+    [const { [const { AtomicU32::new(0) }; STASH_LEAVES] }; STASH_GPUS];
+
+/// Keep `bits` of `leaf` of GPU `gpu` for the RM's notification records.
+/// Lock-free: the fence interrupt calls it with no gate.
+pub fn stash_nonstall(gpu: u32, leaf: u32, bits: u32) {
+    if let Some(slot) = STASH
+        .get(gpu as usize)
+        .and_then(|leaves| leaves.get(leaf as usize))
+    {
+        slot.fetch_or(bits, Ordering::AcqRel);
+    }
+}
+
+/// Walk the records of everything stashed. The caller holds the gate. The
+/// GPU instances that had any, a bit each.
+fn drain_stash_locked() -> u32 {
+    let mut serviced = 0u32;
+    for (gpu, leaves) in STASH.iter().enumerate() {
+        for (leaf, slot) in leaves.iter().enumerate() {
+            if slot.load(Ordering::Acquire) == 0 {
+                continue;
+            }
+            let bits = slot.swap(0, Ordering::AcqRel);
+            if bits == 0 {
+                continue;
+            }
+            let mut done: NvU32 = 0;
+            // SAFETY: plain values and one out-pointer to a local.
+            let _ = unsafe {
+                eclipse_rm_frontend_nonstall_records(gpu as u32, leaf as u32, bits, &mut done)
+            };
+            serviced |= 1 << gpu;
+        }
+    }
+    serviced
+}
+
+/// Walk the records of what the fence interrupt stashed, if nobody is
+/// inside the RM; [`NonstallPoll::Busy`] leaves them for the next one.
+pub fn service_stashed() -> NonstallPoll {
+    let Some(_scope) = super::CallScope::try_enter_kernel() else {
+        return NonstallPoll::Busy;
+    };
+    NonstallPoll::Serviced(drain_stash_locked())
+}
+
+/// Top-level registers of the CPU interrupt tree a fence interrupt uses.
+pub const FENCE_IRQ_TOPS: usize = 2;
+/// Leaves of the nonstall subtree a fence interrupt looks at.
+pub const FENCE_IRQ_LEAVES: usize = 8;
+
+/// Where the nonstall subtree's registers are, field for field
+/// `EclipseFenceIrqLayout` in eclipse_rm_frontend.c. Offsets are into BAR0.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FenceIrqLayout {
+    pub status: u32,
+    pub top_mask: [u32; FENCE_IRQ_TOPS],
+    pub top_en_set: [u32; FENCE_IRQ_TOPS],
+    pub top_en_clear: [u32; FENCE_IRQ_TOPS],
+    pub leaf_count: u32,
+    pub leaf_idx: [u32; FENCE_IRQ_LEAVES],
+    pub leaf_reg: [u32; FENCE_IRQ_LEAVES],
+    pub leaf_en_set_reg: [u32; FENCE_IRQ_LEAVES],
+    /// The write that re-arms the MSI, 0 for none.
+    pub msi_rearm_reg: u32,
+    /// 1 MSI, 2 MSI-X, 0 neither as the RM read it.
+    pub msi_kind: u32,
+    /// The GSP's nonstall vector, kept out of the interrupt (its leaf
+    /// enable cleared while it is on); `u32::MAX` for none.
+    pub gsp_vector: u32,
+}
+
+/// Turn the nonstall subtree's top-level enable on (and re-arm the MSI) or
+/// off on GPU instance `gpu`, as Linux's RM has it with interrupts on:
+/// what the fence interrupt then serves. Waits for the gate.
+pub fn fence_irq(gpu: u32, enable: bool) -> Result<FenceIrqLayout, NV_STATUS> {
+    let _scope = super::CallScope::enter_kernel();
+    let mut out = FenceIrqLayout::default();
+    // SAFETY: plain values and one out-pointer to a local of the C layout.
+    let status = unsafe { eclipse_rm_frontend_fence_irq(gpu, enable as NvU32, &mut out) };
+    if status == NV_OK {
+        Ok(out)
+    } else {
+        Err(status)
+    }
+}
+
+#[cfg(nvrm_real)]
+extern "C" {
+    fn eclipse_rm_frontend_fence_irq(
+        gpu: NvU32,
+        enable: NvU32,
+        out: *mut FenceIrqLayout,
+    ) -> NV_STATUS;
+    fn eclipse_rm_frontend_nonstall_records(
+        gpu: NvU32,
+        leaf: NvU32,
+        bits: NvU32,
+        serviced: *mut NvU32,
+    ) -> NV_STATUS;
+}
+
+// Hosted builds compile no RM C: no GPU, so no tree to enable.
+#[cfg(not(nvrm_real))]
+unsafe fn eclipse_rm_frontend_fence_irq(
+    _gpu: NvU32,
+    _enable: NvU32,
+    _out: *mut FenceIrqLayout,
+) -> NV_STATUS {
+    NV_ERR_NOT_SUPPORTED
+}
+
+#[cfg(not(nvrm_real))]
+unsafe fn eclipse_rm_frontend_nonstall_records(
+    _gpu: NvU32,
+    _leaf: NvU32,
+    _bits: NvU32,
+    serviced: *mut NvU32,
+) -> NV_STATUS {
+    *serviced = 0;
+    NV_OK
 }
 
 #[cfg(test)]

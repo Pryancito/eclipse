@@ -16,11 +16,12 @@ use core::convert::TryInto;
 
 use super::nouveau_uapi;
 use super::nvidia::{
-    comptags, file_ctx, gem_quota, gem_vram, implicit_sync, nvkms_requested, pushbuf, vm_bind,
+    comptags, fence_irq, file_ctx, gem_quota, gem_vram, implicit_sync, nvkms_requested, pushbuf,
+    vm_bind,
 };
 
 /// Each switch, and how it is read and set on this side.
-const SWITCHES: [(u64, fn() -> bool, fn(bool)); 18] = [
+const SWITCHES: [(u64, fn() -> bool, fn(bool)); 19] = [
     (
         NOUVEAU_UAPI,
         nouveau_uapi::requested,
@@ -87,6 +88,7 @@ const SWITCHES: [(u64, fn() -> bool, fn(bool)); 18] = [
         implicit_sync::cross_ctx_acquire,
         implicit_sync::set_cross_ctx_acquire,
     ),
+    (1 << 18, fence_irq::enabled, fence_irq::set_enabled),
 ];
 
 /// `nvidia.nouveau_uapi`: asked for, which a process's card takes as on.

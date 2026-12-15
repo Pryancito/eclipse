@@ -18,6 +18,7 @@ under `/sys/module/nvidia/parameters/`.
 | `nvidia.monitor=BB.DD.F` | Which card drives the monitor: that one becomes `/dev/dri/card0`. PCI address in hex with dots, e.g. `nvidia.monitor=65.00.0` is Linux's `0000:65:00.0` (the `:` already separate the flags). Get the BDF from `dmesg \| grep /dev/dri` or `lspci`. | Xorg's `boot_vga` / `BusID` |
 | `nvidia.compute=BB.DD.F` | Which card does compute (SAXPY, NVK EXEC, CE-present). | `CUDA_VISIBLE_DEVICES` |
 | `nvidia.wlr_vulkan` / `nvidia.wlr_gles2` / `nvidia.wlr_pixman` | The wlroots renderer for the session, as before. `nvidia.wlr_vulkan` also turns on `nvidia.ctx_per_file`: a process using the GPU through two DRM files at once (labwc with Vulkan has two NVK devices) gets one GPU context per file, like Linux's per-file VM. `nvidia.ctx_per_file=0` turns it off. See [README-nouveau-uapi.en.md](README-nouveau-uapi.en.md). | `WLR_RENDERER` |
+| `nvidia.fence_irq=off` | By default GPU fences are signalled by interrupt, as in nouveau: every semaphore release on the ring is followed by `NON_STALL_INTERRUPT`, udrv-nvidia serves the MSI (nonstall tree only) and the kernel wakes the waiters at once (`SYNCOBJ_WAIT`, eventfd, sync_file). `=off` polls the fence memory as before. The `fence irq` line of `/proc/gpudbg` says whether it is live. | nouveau's `NON_STALL_INTERRUPT` + ISR |
 
 Booleans accept the bare form (`nvidia.cuda`) and `=1/true/on/yes` or
 `=0/false/off/no`; any other value counts as off.

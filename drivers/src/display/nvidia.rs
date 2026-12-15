@@ -238,6 +238,8 @@ mod user_copy;
 pub(super) mod vm_bind;
 use user_copy::{copy_user_slice, pushbuf_answer_back, read_arg, user_slice_ok};
 
+/// Fences signalled by the GPU's nonstall interrupt, as nouveau does.
+pub(super) mod fence_irq;
 /// The GPU side of `/dev/nvidiactl` and `/dev/nvidia<N>` (hatch
 /// `nvidia.nvidiactl`, default off); own file for the size ceiling.
 pub mod frontend;
@@ -702,6 +704,9 @@ pub struct NvidiaGpu {
     /// boot to bring the GPU's MSI delivery online across the SEC2-resume
     /// window (the Linux-faithful interrupt path). Set once, after construction.
     msi_vector: AtomicUsize,
+    /// The fence interrupt on that vector (`fence_irq`), armed with the
+    /// first direct-submit channel.
+    fence_irq: fence_irq::Slot,
 }
 
 /// Last outcome of the HDMI/DP audio enable, for `/proc/gpusnd`.
@@ -717,6 +722,21 @@ static HDMI_AUDIO_STATUS: lock::Mutex<Option<alloc::string::String>> = lock::Mut
 /// (the console GPU, which is never auto-booted) is precisely the one that
 /// needs naming in `/proc/gpusnd`.
 static NVIDIA_GPUS: lock::Mutex<Vec<Arc<NvidiaGpu>>> = lock::Mutex::new(Vec::new());
+
+/// `/proc/gpudbg`: each GPU's fence interrupt (`fence_irq`), a line each.
+pub(super) fn fence_irq_lines() -> String {
+    let gpus: Vec<Arc<NvidiaGpu>> = NVIDIA_GPUS.lock().clone();
+    let mut s = String::new();
+    for g in gpus {
+        s.push_str(&alloc::format!(
+            "[gpudbg]  {:02x}:{:02x}.0 {}\n",
+            g.pci_bus,
+            g.pci_device,
+            g.fence_irq.line()
+        ));
+    }
+    s
+}
 
 /// Live bytes across every entry in every GPU's `nouveau_gem` table.
 /// Updated on `GEM_NEW` / `GEM_CLOSE` / process-exit free. Reported by
@@ -1019,6 +1039,7 @@ impl NvidiaGpu {
                 last_vblank_us: 0,
             }),
             msi_vector: AtomicUsize::new(usize::MAX),
+            fence_irq: fence_irq::Slot::new(),
             ctx0_owner: AtomicU64::new(0),
             ctx0_resetting: AtomicBool::new(false),
         })
@@ -7369,7 +7390,11 @@ impl NvidiaGpu {
         };
         let built = match prepared {
             Ok(f) if f.status == 0 => match nv::check_encodings(&f) {
-                Ok(()) => Some(f),
+                Ok(()) => {
+                    // Still outside the slot lock: this enters the RM too.
+                    self.arm_fence_irq(device_instance);
+                    Some(f)
+                }
                 Err((what, ours, theirs)) => {
                     crate::klog_warn!(
                         "[nouveau-uapi] ctx{}: direct submit encoder self-check FAILED on {}: kernel={:#010x} RM(DRF)={:#010x} -- refusing the direct path for this context",
@@ -7561,12 +7586,27 @@ impl NvidiaGpu {
                                 core::ptr::write_volatile((stream_va as *mut u32).add(i), *w)
                             };
                         }
+                        let mut len = words.len();
+                        // The release, then NON_STALL_INTERRUPT, as nouveau's
+                        // gv100_fence_emit32: the GPU's fence interrupt wakes
+                        // the waiters (`fence_irq`). Same 32-byte slot.
+                        if self.fence_irq.emits() && (len + 2) * 4 <= f.slot_bytes as usize {
+                            for (i, w) in fence_irq::notify_words().iter().enumerate() {
+                                unsafe {
+                                    core::ptr::write_volatile(
+                                        (stream_va as *mut u32).add(len + i),
+                                        *w,
+                                    )
+                                };
+                            }
+                            len += 2;
+                        }
                         let gp = (f.gpfifo_va + slot as usize * 8) as *mut u32;
                         unsafe {
                             core::ptr::write_volatile(gp, nv::gp_entry0(stream_gpu_va));
                             core::ptr::write_volatile(
                                 gp.add(1),
-                                nv::gp_entry1(stream_gpu_va, (words.len() * 4) as u32),
+                                nv::gp_entry1(stream_gpu_va, (len * 4) as u32),
                             );
                         }
                         slot = nv::next_slot(slot, entries);

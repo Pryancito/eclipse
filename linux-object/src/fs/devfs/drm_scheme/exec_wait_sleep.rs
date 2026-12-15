@@ -168,7 +168,7 @@ impl DrmDev {
                     return Ok(());
                 }
                 None => {
-                    if !fence_poll_wait(acct.probes, acct.start, deadline).await? {
+                    if !fence_poll_wait(acct.probes, acct.start, deadline, acct.irq_gen).await? {
                         acct.timed_out();
                         return exec_wait_gave_up(&handles, &points, data);
                     }

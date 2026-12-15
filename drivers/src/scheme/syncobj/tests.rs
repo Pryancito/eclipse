@@ -3214,3 +3214,23 @@ fn a_wrapped_handle_counter_skips_the_handles_still_in_use() {
     NEXT_HANDLE.store(saved.max(next + 1).max(after_zero + 1), Ordering::Relaxed);
     HANDLES_WRAPPED.store(false, Ordering::Relaxed);
 }
+
+/// With the fence interrupt live a wait never spins: it sleeps from the
+/// first look, the interrupt ends the sleep, and the timer behind it is the
+/// same insurance the poll uses past its window.
+#[test]
+fn a_wait_on_the_fence_interrupt_never_yields_and_keeps_the_polls_insurance() {
+    for waited in [0, 30, FENCE_POLL_FLOOR_US, 510, 4_000, 1_000_000] {
+        let PollStep::Sleep { us } = fence_poll_step_irq(waited) else {
+            panic!("yielded at {} us with the interrupt live", waited);
+        };
+        assert!((FENCE_POLL_FLOOR_US..=FENCE_POLL_CAP_US).contains(&us));
+        if waited >= FENCE_POLL_YIELD_WINDOW_US {
+            assert_eq!(
+                fence_poll_step_at(FENCE_POLL_YIELDS, waited),
+                PollStep::Sleep { us },
+                "past the window the insurance is the poll's own sleep"
+            );
+        }
+    }
+}

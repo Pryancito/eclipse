@@ -55,6 +55,14 @@ pub(crate) mod remote;
 #[cfg(feature = "process")]
 pub use remote::*;
 
+/// The GPU's fence interrupt, for the kernel's fence waiters.
+#[cfg(not(feature = "process"))]
+mod fence_irq;
+#[cfg(not(feature = "process"))]
+pub use fence_irq::{
+    fence_irq, fence_irq_gen, fence_irq_live, fence_irq_stats_line, fence_irq_wake, FenceIrqWake,
+};
+
 struct Syncobj {
     handle: u32,
     point: u64,
@@ -1025,6 +1033,18 @@ pub fn fence_poll_step_at(probes: u32, waited_us: u64) -> PollStep {
     }
 }
 
+/// [`fence_poll_step_at`] for a wait that sleeps on the GPU's fence
+/// interrupt (`fence_irq_live`): no yield window, since the window stood in
+/// for the interrupt; the timer is insurance for a fence released with no
+/// interrupt behind it, on the same backoff the poll uses once past the
+/// window (a quarter of the wait so far, [`FENCE_POLL_FLOOR_US`] to
+/// [`FENCE_POLL_CAP_US`]).
+pub fn fence_poll_step_irq(waited_us: u64) -> PollStep {
+    PollStep::Sleep {
+        us: (waited_us / FENCE_POLL_SLEEP_DIVISOR).clamp(FENCE_POLL_FLOOR_US, FENCE_POLL_CAP_US),
+    }
+}
+
 // --- Counters for /proc/gpudbg -----------------------------------------------
 static WAIT_CALLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static WAIT_SPIN_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -1074,7 +1094,8 @@ pub fn stats_line() -> alloc::string::String {
         FENCES_TIMED_OUT.load(Ordering::Relaxed),
         PENDING_COUNT.load(Ordering::Relaxed),
         FENCES_KEPT.load(Ordering::Relaxed),
-    )
+    ) + " | "
+        + &fence_irq_stats_line()
 }
 
 /// Everything [`resolve_locked`] wants done once the lock is dropped.
