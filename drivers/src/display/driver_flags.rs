@@ -20,7 +20,7 @@ use super::nvidia::{
 };
 
 /// Each switch, and how it is read and set on this side.
-const SWITCHES: [(u64, fn() -> bool, fn(bool)); 17] = [
+const SWITCHES: [(u64, fn() -> bool, fn(bool)); 18] = [
     (
         NOUVEAU_UAPI,
         nouveau_uapi::requested,
@@ -81,6 +81,11 @@ const SWITCHES: [(u64, fn() -> bool, fn(bool)); 17] = [
         1 << 16,
         vm_bind::unwind_enabled,
         vm_bind::set_unwind_enabled,
+    ),
+    (
+        1 << 17,
+        implicit_sync::cross_ctx_acquire,
+        implicit_sync::set_cross_ctx_acquire,
     ),
 ];
 

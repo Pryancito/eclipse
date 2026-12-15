@@ -101,6 +101,10 @@ pub use nvidia::gem_vram::set_enabled as set_gem_vram_enabled;
 /// `kernel_hal::drivers`.
 #[cfg(target_arch = "x86_64")]
 pub use nvidia::gem_vram::set_mappable_enabled as set_gem_mappable_enabled;
+/// A wait on another context's fence as a GPU ACQUIRE
+/// (`nvidia.cross_ctx_acquire=on`, OFF by default as on Linux).
+#[cfg(target_arch = "x86_64")]
+pub use nvidia::implicit_sync::set_cross_ctx_acquire;
 /// A `VM_BIND` the RM refuses part-way puts back what its earlier ops
 /// changed (`nvidia.vm_bind_unwind`, ON by default). See
 /// `nvidia/vm_bind.rs`.

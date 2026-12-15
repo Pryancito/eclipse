@@ -7894,7 +7894,7 @@ impl NvidiaGpu {
             for (_fence_va, fence_gpu_va, payload, fence_ctx) in fences {
                 let va = if fence_ctx == ctx_idx {
                     sem_gpu_va
-                } else if fence_gpu_va != 0 {
+                } else if fence_gpu_va != 0 && implicit_sync::cross_ctx_wait_on_gpu() {
                     self.map_peer_fence_sem(ctx_idx, fence_ctx, fence_gpu_va)
                 } else {
                     None
