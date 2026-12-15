@@ -1949,7 +1949,13 @@ impl Syscall<'_> {
             let sync_file = dmabuf.export_sync_file(write);
             let fd = proc.add_file(sync_file)?;
             data.fd = i32::from(fd);
-            ptr.write(data)?;
+            // `copy_to_user` failing is EFAULT with no fd left behind
+            // (`fput` + `put_unused_fd`): the descriptor used to stay
+            // installed, leaked, with its number never told.
+            if let Err(e) = ptr.write(data) {
+                let _ = proc.close_file(fd);
+                return Err(e.into());
+            }
             return Ok(0);
         }
         let target = proc
