@@ -100,6 +100,7 @@ impl NvidiaGpu {
                 last_vblank_us: 0,
             }),
             msi_vector: AtomicUsize::new(usize::MAX),
+            fence_irq: super::fence_irq::Slot::new(),
             ctx0_owner: AtomicU64::new(0),
             ctx0_resetting: AtomicBool::new(false),
         }

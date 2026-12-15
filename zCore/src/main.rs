@@ -1882,6 +1882,17 @@ fn primary_main(config: kernel_hal::KernelConfig) {
             // en el anillo (con cambio de TSG) dejo a FECS colgado en RESTORE
             // con glmark2 bajo Xwayland. `nvidia.cross_ctx_acquire=on` vuelve
             // al ACQUIRE sin recompilar.
+            // Los fences se señalan por la interrupción nonstall de la GPU,
+            // como nouveau en Linux (NON_STALL_INTERRUPT tras cada release,
+            // MSI servida por udrv-nvidia). `nvidia.fence_irq=off` vuelve a
+            // sondear cada espera, como antes.
+            if kernel_hal::cmdline::is_off(&options.cmdline, "nvidia.fence_irq") {
+                kernel_hal::drivers::set_fence_irq_enabled(false);
+                klog_info!(
+                    "Eclipse: nvidia.fence_irq=off -- las esperas de fences sondean la memoria \
+                     en vez de dormir hasta la interrupción nonstall"
+                );
+            }
             if kernel_hal::cmdline::flag(&options.cmdline, "nvidia.cross_ctx_acquire") {
                 kernel_hal::drivers::set_cross_ctx_acquire(true);
                 klog_info!(

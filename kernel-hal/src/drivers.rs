@@ -564,6 +564,17 @@ pub fn set_cross_ctx_acquire(v: bool) {
 #[cfg(not(target_arch = "x86_64"))]
 pub fn set_cross_ctx_acquire(_v: bool) {}
 
+/// Fences signalled by the GPU's nonstall interrupt, as nouveau does
+/// (`nvidia.fence_irq`). Default ON wherever the NVIDIA driver runs;
+/// `nvidia.fence_irq=off` keeps every fence wait on the poll. See
+/// `drivers/src/display/nvidia/fence_irq.rs`.
+#[cfg(target_arch = "x86_64")]
+pub fn set_fence_irq_enabled(v: bool) {
+    zcore_drivers::display::set_fence_irq_enabled(v);
+}
+#[cfg(not(target_arch = "x86_64"))]
+pub fn set_fence_irq_enabled(_v: bool) {}
+
 /// Holds `GEM_NEW`'s 256 MiB single-object cap to the placements that need
 /// one contiguous block (host memory, VRAM behind BAR1) and lets a VRAM-only
 /// object be as large as the card's limit (`nvidia.gem_vram_cap`). Default

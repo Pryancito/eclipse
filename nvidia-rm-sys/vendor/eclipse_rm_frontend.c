@@ -2689,6 +2689,305 @@ NV_STATUS eclipse_rm_frontend_service_nonstall(NvU32 *pServicedMask)
 }
 
 /*
+ * Fence interrupts: the nonstall subtree of the CPU interrupt tree, served
+ * the way rm_isr serves it on Linux when the tree is handled lockless
+ * (unix_intr.c: intrGetPendingNonStall_HAL / intrServiceNonStall_HAL in the
+ * top half, then kbifCheckAndRearmMSI), and the way nouveau's
+ * gv100_fence_emit32 + nvkm_inth wake a fence waiter.
+ *
+ * The driver's direct-submit ring follows every fence's SEM_EXECUTE release
+ * with a NON_STALL_INTERRUPT method. The host latches the nonstall leaf of
+ * the channel's engine and, with that subtree enabled at the top level,
+ * sends the MSI. The ISR (udrv-nvidia's interrupt thread, not this RM: the
+ * RM's gate can be held for milliseconds by a GSP RPC) clears the leaf,
+ * re-arms the top level and the MSI, and wakes the kernel's fence waiters.
+ *
+ * The ISR touches registers only, so this hands it where they are: the
+ * nonstall top-level mask and the BAR0 offsets of its enables, of every
+ * leaf in it and of its enable, and the MSI rearm register. Leaves the ISR
+ * cleared are handed back (eclipse_rm_frontend_nonstall_records) for the
+ * notification records the RM would have walked, so CUDA's OS events still
+ * fire.
+ *
+ * Only the NONSTALL subtree is enabled: stall interrupts stay polled as
+ * before (interrupt enable DISABLED, eclipse_rm_state_init), so nothing the
+ * ISR cannot clear can hold the line up.
+ */
+#include "gpu/bif/kernel_bif.h"
+#include "published/turing/tu102/dev_vm.h"     /* NV_VIRTUAL_FUNCTION_PRIV_CPU_INTR_* */
+#include "published/turing/tu102/dev_nv_xve.h" /* NV_PCFG */
+
+#define ECLIPSE_FENCE_IRQ_TOPS   2
+#define ECLIPSE_FENCE_IRQ_LEAVES 8
+
+typedef struct EclipseFenceIrqLayout
+{
+    NvU32 status;
+    NvU32 topMask[ECLIPSE_FENCE_IRQ_TOPS];
+    NvU32 topEnSet[ECLIPSE_FENCE_IRQ_TOPS];
+    NvU32 topEnClear[ECLIPSE_FENCE_IRQ_TOPS];
+    NvU32 leafCount;
+    NvU32 leafIdx[ECLIPSE_FENCE_IRQ_LEAVES];
+    NvU32 leafReg[ECLIPSE_FENCE_IRQ_LEAVES];
+    NvU32 leafEnSetReg[ECLIPSE_FENCE_IRQ_LEAVES];
+    /* BAR0 offset whose write re-arms the MSI (NV_PCFG + NV_XVE_CYA_2,
+     * kbifRearmMSI_GM107), 0 when the MSI is re-armed by the top-level
+     * toggle alone (MSI-X). */
+    NvU32 msiRearmReg;
+    /* 1 MSI, 2 MSI-X, 0 neither as the RM reads config space. */
+    NvU32 msiKind;
+    /* The GSP's nonstall vector, its leaf enable cleared while the fence
+     * interrupt is on (NV_U32_MAX: none). */
+    NvU32 gspVector;
+} EclipseFenceIrqLayout;
+
+/* NV_XVE_CYA_2 (maxwell/gm107/dev_nv_xve.h; Turing's rearm is GM107's). */
+#define ECLIPSE_XVE_CYA_2 0x00000704
+
+NV_STATUS eclipse_rm_frontend_fence_irq(NvU32 gpuInstance, NvBool bEnable,
+                                        EclipseFenceIrqLayout *pOut)
+{
+    THREAD_STATE_NODE threadState;
+    NV_STATUS status;
+    OBJGPU *pGpu;
+    Intr *pIntr;
+    KernelBif *pKernelBif;
+    InterruptTable *pIntrTable;
+    InterruptTableIter iter;
+    NvU32 gspVector;
+    NvU64 mask;
+    NvU32 i, j;
+
+    if (pOut == NULL)
+    {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    portMemSet(pOut, 0, sizeof(*pOut));
+
+    threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
+    status = gpumgrThreadEnableExpandedGpuVisibility();
+    if (status != NV_OK)
+    {
+        threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
+        pOut->status = status;
+        return status;
+    }
+    status = rmapiLockAcquire(RMAPI_LOCK_FLAGS_READ, RM_LOCK_MODULES_ISR);
+    if (status != NV_OK)
+    {
+        goto out_vis;
+    }
+    status = rmGpuLocksAcquire(GPUS_LOCK_FLAGS_NONE, RM_LOCK_MODULES_ISR);
+    if (status != NV_OK)
+    {
+        goto out_api;
+    }
+
+    pGpu = gpumgrGetGpu(gpuInstance);
+    pIntr = (pGpu != NULL) ? GPU_GET_INTR(pGpu) : NULL;
+    if ((pGpu == NULL) || (pIntr == NULL) || !FULL_GPU_SANITY_CHECK(pGpu))
+    {
+        status = NV_ERR_INVALID_STATE;
+        goto out_gpus;
+    }
+    if (!pGpu->getProperty(pGpu, PDB_PROP_GPU_ALTERNATE_TREE_ENABLED) ||
+        IS_VIRTUAL_WITHOUT_SRIOV(pGpu))
+    {
+        status = NV_ERR_NOT_SUPPORTED;
+        goto out_gpus;
+    }
+
+    /*
+     * The GSP's own nonstall vector is the one source in this subtree the
+     * ISR must not take: its events are read from the falcon's IRQSTAT
+     * (_eclipse_rm_frontend_service_gsp_events), not from the leaf, and a
+     * leaf that follows a source nobody clears at once would re-latch after
+     * every re-arm, an interrupt storm. The channel engines (GR, CE, the
+     * video engines) latch their leaf per NON_STALL_INTERRUPT and stay.
+     */
+    gspVector = NV_INTR_VECTOR_INVALID;
+    if (intrGetInterruptTable_HAL(pGpu, pIntr, &pIntrTable) == NV_OK)
+    {
+        for (iter = vectIterAll(pIntrTable); vectIterNext(&iter);)
+        {
+            INTR_TABLE_ENTRY *pEntry = iter.pValue;
+            if (pEntry->mcEngine == MC_ENGINE_IDX_GSP)
+            {
+                gspVector = pEntry->intrVectorNonStall;
+            }
+        }
+    }
+    pOut->gspVector = (gspVector == NV_INTR_VECTOR_INVALID) ? NV_U32_MAX : gspVector;
+
+    if (!bEnable)
+    {
+        intrDisableTopNonstall_HAL(pGpu, pIntr, &threadState);
+        if (gspVector != NV_INTR_VECTOR_INVALID)
+        {
+            intrWriteRegLeafEnSet_HAL(pGpu, pIntr,
+                                      NV_CTRL_INTR_GPU_VECTOR_TO_LEAF_REG(gspVector),
+                                      NVBIT(NV_CTRL_INTR_GPU_VECTOR_TO_LEAF_BIT(gspVector)),
+                                      &threadState);
+        }
+        status = NV_OK;
+        goto out_gpus;
+    }
+    if (gspVector != NV_INTR_VECTOR_INVALID)
+    {
+        intrWriteRegLeafEnClear_HAL(pGpu, pIntr,
+                                    NV_CTRL_INTR_GPU_VECTOR_TO_LEAF_REG(gspVector),
+                                    NVBIT(NV_CTRL_INTR_GPU_VECTOR_TO_LEAF_BIT(gspVector)),
+                                    &threadState);
+    }
+
+    mask = intrGetIntrTopNonStallMask_HAL(pGpu, pIntr);
+    if (mask == 0)
+    {
+        status = NV_ERR_NOT_SUPPORTED;
+        goto out_gpus;
+    }
+    pOut->topMask[0] = NvU64_LO32(mask);
+    pOut->topMask[1] = NvU64_HI32(mask);
+    for (i = 0; i < ECLIPSE_FENCE_IRQ_TOPS; i++)
+    {
+        pOut->topEnSet[i] = (NvU32)GPU_GET_VREG_OFFSET(pGpu,
+                                NV_VIRTUAL_FUNCTION_PRIV_CPU_INTR_TOP_EN_SET(i));
+        pOut->topEnClear[i] = (NvU32)GPU_GET_VREG_OFFSET(pGpu,
+                                NV_VIRTUAL_FUNCTION_PRIV_CPU_INTR_TOP_EN_CLEAR(i));
+    }
+    FOR_EACH_INDEX_IN_MASK(64, i, mask)
+    {
+        for (j = NV_CTRL_INTR_SUBTREE_TO_LEAF_IDX_START(i);
+             j <= NV_CTRL_INTR_SUBTREE_TO_LEAF_IDX_END(i); j++)
+        {
+            NvU32 n = pOut->leafCount;
+            if (n >= ECLIPSE_FENCE_IRQ_LEAVES)
+            {
+                break;
+            }
+            pOut->leafIdx[n] = j;
+            pOut->leafReg[n] = (NvU32)GPU_GET_VREG_OFFSET(pGpu,
+                                   NV_VIRTUAL_FUNCTION_PRIV_CPU_INTR_LEAF(j));
+            pOut->leafEnSetReg[n] = (NvU32)GPU_GET_VREG_OFFSET(pGpu,
+                                   NV_VIRTUAL_FUNCTION_PRIV_CPU_INTR_LEAF_EN_SET(j));
+            pOut->leafCount = n + 1;
+        }
+    }
+    FOR_EACH_INDEX_IN_MASK_END;
+
+    pKernelBif = GPU_GET_KERNEL_BIF(pGpu);
+    if (pKernelBif != NULL)
+    {
+        if (kbifIsMSIXEnabled(pGpu, pKernelBif))
+        {
+            pOut->msiKind = 2;
+        }
+        else if (kbifIsMSIEnabled(pGpu, pKernelBif))
+        {
+            pOut->msiKind = 1;
+        }
+        if ((pOut->msiKind != 2) &&
+            pKernelBif->getProperty(pKernelBif, PDB_PROP_KBIF_USE_CONFIG_SPACE_TO_REARM_MSI))
+        {
+            pOut->msiRearmReg = DRF_BASE(NV_PCFG) + ECLIPSE_XVE_CYA_2;
+        }
+    }
+
+    /* What RmInitAdapter's intrRestoreNonStall_HAL(HARDWARE) does, for the
+     * nonstall subtree only, then the re-arm rm_isr ends with, in case a
+     * leaf latched while the subtree was masked. */
+    intrEnableTopNonstall_HAL(pGpu, pIntr, &threadState);
+    if (pOut->msiRearmReg != 0)
+    {
+        osGpuWriteReg032(pGpu, pOut->msiRearmReg, 0);
+    }
+    status = NV_OK;
+
+out_gpus:
+    rmGpuLocksRelease(GPUS_LOCK_FLAGS_NONE, NULL);
+out_api:
+    rmapiLockRelease();
+out_vis:
+    gpumgrThreadDisableExpandedGpuVisibility();
+    threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
+    pOut->status = status;
+    return status;
+}
+
+/*
+ * The half of _intrServiceNonStallLeaf_TU102 the fence ISR left to the RM:
+ * `bits` of leaf `leafIdx` were pending and are already cleared; walk the
+ * notification records of every engine whose nonstall vector is one of
+ * them, which posts the OS events bound to it. Same locks as
+ * eclipse_rm_frontend_service_nonstall.
+ */
+NV_STATUS eclipse_rm_frontend_nonstall_records(NvU32 gpuInstance, NvU32 leafIdx,
+                                               NvU32 bits, NvU32 *pServiced)
+{
+    THREAD_STATE_NODE threadState;
+    NV_STATUS status;
+    OBJGPU *pGpu;
+    Intr *pIntr;
+    InterruptTable *pIntrTable;
+    InterruptTableIter iter;
+    NvU32 serviced = 0;
+
+    if (pServiced == NULL)
+    {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    *pServiced = 0;
+    if (bits == 0)
+    {
+        return NV_OK;
+    }
+
+    threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
+    status = gpumgrThreadEnableExpandedGpuVisibility();
+    if (status != NV_OK)
+    {
+        threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
+        return status;
+    }
+    status = rmapiLockAcquire(RMAPI_LOCK_FLAGS_READ, RM_LOCK_MODULES_ISR);
+    if (status == NV_OK)
+    {
+        status = rmGpuLocksAcquire(GPUS_LOCK_FLAGS_NONE, RM_LOCK_MODULES_ISR);
+        if (status == NV_OK)
+        {
+            pGpu = gpumgrGetGpu(gpuInstance);
+            pIntr = (pGpu != NULL) ? GPU_GET_INTR(pGpu) : NULL;
+            if ((pIntr != NULL) && FULL_GPU_SANITY_CHECK(pGpu) &&
+                (intrGetInterruptTable_HAL(pGpu, pIntr, &pIntrTable) == NV_OK))
+            {
+                for (iter = vectIterAll(pIntrTable); vectIterNext(&iter);)
+                {
+                    INTR_TABLE_ENTRY *pEntry = iter.pValue;
+                    NvU32 vector = pEntry->intrVectorNonStall;
+
+                    if ((vector == NV_INTR_VECTOR_INVALID) ||
+                        (vector < NV_CTRL_INTR_LEAF_IDX_TO_GPU_VECTOR_START(leafIdx)) ||
+                        (vector > NV_CTRL_INTR_LEAF_IDX_TO_GPU_VECTOR_END(leafIdx)) ||
+                        !(bits & NVBIT(NV_CTRL_INTR_GPU_VECTOR_TO_LEAF_BIT(vector))))
+                    {
+                        continue;
+                    }
+                    (void)intrServiceNotificationRecords(pGpu, pIntr, pEntry->mcEngine,
+                                                         &threadState);
+                    serviced |= NVBIT(NV_CTRL_INTR_GPU_VECTOR_TO_LEAF_BIT(vector));
+                }
+            }
+            rmGpuLocksRelease(GPUS_LOCK_FLAGS_NONE, NULL);
+        }
+        rmapiLockRelease();
+    }
+    gpumgrThreadDisableExpandedGpuVisibility();
+    threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
+    *pServiced = serviced;
+    return status;
+}
+
+/*
  * The instance of an OBJGPU, for osIsGpuAccessible (os_boundary.rs), which
  * answers from the instances the calling process has open.
  */

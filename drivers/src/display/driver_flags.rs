@@ -16,11 +16,12 @@ use core::convert::TryInto;
 
 use super::nouveau_uapi;
 use super::nvidia::{
-    comptags, file_ctx, gem_quota, gem_vram, implicit_sync, nvkms_requested, pushbuf, vm_bind,
+    comptags, fence_irq, file_ctx, gem_quota, gem_vram, implicit_sync, nvkms_requested, pushbuf,
+    vm_bind,
 };
 
 /// Each switch, and how it is read and set on this side.
-const SWITCHES: [(u64, fn() -> bool, fn(bool)); 19] = [
+const SWITCHES: [(u64, fn() -> bool, fn(bool)); 20] = [
     (
         NOUVEAU_UAPI,
         nouveau_uapi::requested,
@@ -87,10 +88,11 @@ const SWITCHES: [(u64, fn() -> bool, fn(bool)); 19] = [
         implicit_sync::cross_ctx_acquire,
         implicit_sync::set_cross_ctx_acquire,
     ),
+    (1 << 18, fence_irq::enabled, fence_irq::set_enabled),
     // `drm.export_sync_file=queued`: the driver's `queued_fences` probes
     // the allocator's ring too (`scheme::resv::ExportMode::Queued`).
     (
-        1 << 18,
+        1 << 19,
         crate::scheme::resv::export_owner_ring,
         crate::scheme::resv::set_export_owner_ring,
     ),
