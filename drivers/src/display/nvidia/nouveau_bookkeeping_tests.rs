@@ -32,6 +32,10 @@ fn wr<T>(nr: u32) -> u32 {
 
 fn gpu() -> NvidiaGpu {
     nv::set_enabled(true);
+    // These tests describe the ring as it is with cross-context waits on the
+    // GPU (`nvidia.cross_ctx_acquire=on`); the default sends them to the CPU
+    // (`a_wait_on_another_channel_is_waited_for_on_the_cpu_by_default`).
+    implicit_sync::set_cross_ctx_acquire(true);
     NvidiaGpu::for_test(0x1f06, 8192)
 }
 
@@ -6350,6 +6354,52 @@ fn peer_maps_made() -> usize {
         .iter()
         .filter(|c| **c == "map_peer_fence")
         .count()
+}
+
+/// The default, as on Linux: a wait on another channel's fence is waited
+/// for on the CPU before the push, never an ACQUIRE in the ring (whose TSG
+/// switch left FECS stuck in RESTORE on real hardware). Nothing is mapped
+/// from the producer, and the consumer's ring holds its push and its fence.
+#[test]
+fn a_wait_on_another_channel_is_waited_for_on_the_cpu_by_default() {
+    let _g = LOCK.lock();
+    let _live = LiveBytes::hold();
+    let gpu = gpu_rm_fast();
+    implicit_sync::set_cross_ctx_acquire(false);
+    struct On;
+    impl Drop for On {
+        fn drop(&mut self) {
+            implicit_sync::set_cross_ctx_acquire(true);
+        }
+    }
+    let _on = On;
+    FAKE_RM.lock().peer = true;
+    let ch_a = client_with_pushbuf(&gpu, A);
+    let ch_b = client_with_pushbuf(&gpu, B);
+    let out = syncobj::create(false);
+    let out2 = syncobj::create(false);
+    assert_eq!(
+        exec(&gpu, A, ch_a, &[push(PUSH_VA, 16)], &[], &[sync(out)]),
+        Ok(0)
+    );
+    assert_eq!(run_gpu(1).len(), 2, "A's push and fence ran");
+    test_clock::set_auto_advance(1_000);
+    assert_eq!(
+        exec(
+            &gpu,
+            B,
+            ch_b,
+            &[push(PUSH_VA, 16)],
+            &[sync(out)],
+            &[sync(out2)]
+        ),
+        Ok(0)
+    );
+    test_clock::set_auto_advance(0);
+    assert_eq!(peer_maps_made(), 0, "nothing of A's mapped into B");
+    let b = chan(2);
+    assert_eq!(userd(&b), (0, 2), "push and fence, no acquire");
+    assert!(implicit_sync::cross_ctx_line().contains("CPU before the push"));
 }
 
 #[test]

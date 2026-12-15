@@ -33,6 +33,45 @@ pub fn enabled() -> bool {
     IMPLICIT_SYNC.load(Ordering::Relaxed)
 }
 
+/// Whether a wait on ANOTHER context's fence becomes a GPU ACQUIRE in front
+/// of the submission (`partition_exec_waits`), or is waited for on the CPU
+/// before the push. OFF by default, as on Linux: nouveau never puts one
+/// channel's wait for another's fence into the ring -- the DRM scheduler
+/// holds the job until its dependencies have signaled, then pushes it.
+///
+/// On the GPU the wait is an `ACQ_CIRC_GEQ` with `ACQUIRE_SWITCH_TSG`: an
+/// acquire that fails makes the host switch TSGs, a GR context save and
+/// restore in the middle of the waiter's work. glmark2 under Xwayland (its
+/// frames wait for the release points of the compositor's renders) left
+/// FECS stuck in RESTORE (`CTXSW_STATUS=2`, GR idle, the PBDMA frozen with
+/// the channel not runlist-resident) on two contexts at once, both primed
+/// OK: every ring on the card stopped, 10 s fence timeouts, device lost.
+///
+/// `nvidia.cross_ctx_acquire=on` puts the ACQUIREs back without a rebuild.
+static CROSS_CTX_ACQUIRE: AtomicBool = AtomicBool::new(false);
+
+/// Cross-context waits sent to the CPU because [`CROSS_CTX_ACQUIRE`] is off.
+static CROSS_CTX_ON_CPU: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_cross_ctx_acquire(v: bool) {
+    CROSS_CTX_ACQUIRE.store(v, Ordering::Relaxed);
+}
+
+pub fn cross_ctx_acquire() -> bool {
+    CROSS_CTX_ACQUIRE.load(Ordering::Relaxed)
+}
+
+/// Asked once per fence of another context an EXEC waits for: whether it
+/// may be an ACQUIRE in the ring. When not, the wait joins the CPU list
+/// (waited for before the push, the 10 s deadline as always) and is counted.
+pub(super) fn cross_ctx_wait_on_gpu() -> bool {
+    let on = cross_ctx_acquire();
+    if !on {
+        CROSS_CTX_ON_CPU.fetch_add(1, Ordering::Relaxed);
+    }
+    on
+}
+
 /// EXECs that had at least one foreign buffer bound in their VA space.
 static EXECS_WITH_DEPS: AtomicU64 = AtomicU64::new(0);
 /// Dependencies this path actually blocked on.
@@ -97,6 +136,20 @@ pub(crate) fn profile_line() -> alloc::string::String {
         ON_GPU.load(Ordering::Relaxed),
     );
     s
+}
+
+/// The `/proc/gpudbg` line under [`profile_line`]: where a wait on another
+/// context's fence is waited for, and how many went to the CPU.
+pub(crate) fn cross_ctx_line() -> alloc::string::String {
+    alloc::format!(
+        "[gpudbg]  cross-context waits: {} -- sent to the CPU={}",
+        if cross_ctx_acquire() {
+            "GPU ACQUIRE (nvidia.cross_ctx_acquire=on)"
+        } else {
+            "CPU before the push (default, as on Linux)"
+        },
+        CROSS_CTX_ON_CPU.load(Ordering::Relaxed),
+    )
 }
 
 /// The distinct pids other than `me` that ALLOCATED a GEM object currently

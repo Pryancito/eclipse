@@ -1775,6 +1775,18 @@ fn primary_main(config: kernel_hal::KernelConfig) {
                      medias deja aplicadas las ops anteriores"
                 );
             }
+            // La espera de un EXEC por el fence de OTRO contexto se hace en la
+            // CPU antes del push, como el scheduler DRM de Linux. Como ACQUIRE
+            // en el anillo (con cambio de TSG) dejo a FECS colgado en RESTORE
+            // con glmark2 bajo Xwayland. `nvidia.cross_ctx_acquire=on` vuelve
+            // al ACQUIRE sin recompilar.
+            if kernel_hal::cmdline::flag(&options.cmdline, "nvidia.cross_ctx_acquire") {
+                kernel_hal::drivers::set_cross_ctx_acquire(true);
+                klog_info!(
+                    "Eclipse: nvidia.cross_ctx_acquire=on -- la espera por el fence de otro \
+                     contexto va como ACQUIRE en el anillo"
+                );
+            }
             // GEM_NEW's 256 MiB single-object cap, ON by default only for
             // memory that must be one block (host memory, VRAM behind BAR1):
             // a VRAM-only object is the RM's scattered vidmem, bounded by the

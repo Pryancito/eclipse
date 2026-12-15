@@ -553,6 +553,17 @@ pub fn set_vm_bind_unwind_enabled(v: bool) {
 #[cfg(not(target_arch = "x86_64"))]
 pub fn set_vm_bind_unwind_enabled(_v: bool) {}
 
+/// A wait on another context's fence becomes a GPU ACQUIRE in the ring
+/// (`nvidia.cross_ctx_acquire=on`). Default OFF, as on Linux: it is waited
+/// for on the CPU before the push. See
+/// `drivers/src/display/nvidia/implicit_sync.rs`.
+#[cfg(target_arch = "x86_64")]
+pub fn set_cross_ctx_acquire(v: bool) {
+    zcore_drivers::display::set_cross_ctx_acquire(v);
+}
+#[cfg(not(target_arch = "x86_64"))]
+pub fn set_cross_ctx_acquire(_v: bool) {}
+
 /// Holds `GEM_NEW`'s 256 MiB single-object cap to the placements that need
 /// one contiguous block (host memory, VRAM behind BAR1) and lets a VRAM-only
 /// object be as large as the card's limit (`nvidia.gem_vram_cap`). Default
