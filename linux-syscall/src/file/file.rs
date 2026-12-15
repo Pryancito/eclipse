@@ -2142,6 +2142,9 @@ impl Syscall<'_> {
                 return Err(e);
             }
         };
+        // `[x11-pace]`: the wall time of every DRM ioctl, sleeps included,
+        // while an X11 client is flipping (one relaxed load otherwise).
+        let _pace = drm_pace_span(&file_like, request as u32, self.zircon_process().id());
         // The one ioctl in the tree that has to BLOCK. `INode::io_control` is
         // synchronous, so a wait cannot happen inside it -- and the previous
         // attempt to wait anyway (a 16.7 ms busy spin) starved every other
@@ -3942,4 +3945,31 @@ async fn served_write_turn(
         Some(file) => file.served_write_turn().await,
         None => None,
     }
+}
+
+/// The `[x11-pace]` span of a DRM ioctl (`None` for any other fd, or while
+/// the accounting is off).
+fn drm_pace_span(
+    file_like: &Arc<dyn FileLike>,
+    cmd: u32,
+    pid: u64,
+) -> Option<linux_object::fs::devfs::x11_pace::IoctlSpan> {
+    use linux_object::fs::devfs::{drm_scheme as ds, x11_pace as pace};
+    if (cmd >> 8) & 0xff != 0x64 || !pace::active() {
+        return None;
+    }
+    let file = file_like.downcast_ref::<File>()?;
+    file.inode()
+        .as_any_ref()
+        .downcast_ref::<linux_object::fs::devfs::DrmDev>()?;
+    let kind = if ds::is_syncobj_wait_ioctl(cmd) {
+        pace::Kind::SyncobjWait
+    } else if ds::is_exec_ioctl(cmd) {
+        pace::Kind::Exec
+    } else if ds::is_cpu_prep_ioctl(cmd) {
+        pace::Kind::CpuPrep
+    } else {
+        pace::Kind::Other
+    };
+    pace::IoctlSpan::begin(pid, kind)
 }

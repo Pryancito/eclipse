@@ -36,6 +36,8 @@ struct Waiter {
     /// point to be *signaled* (fence landed): see [`deliver_ready_waiters`].
     wait_available: bool,
     ev: Arc<dyn FileLike>,
+    /// When it was registered, for `[x11-pace]` (0 while that is off).
+    since: u64,
 }
 
 lazy_static::lazy_static! {
@@ -90,6 +92,7 @@ pub fn register(handle: u32, point: u64, ev: Arc<dyn FileLike>, wait_available: 
             point: target,
             wait_available,
             ev,
+            since: super::devfs::x11_pace::stamp(),
         });
         WAITER_COUNT.store(waiters.len(), Ordering::SeqCst);
     }
@@ -372,7 +375,7 @@ fn deliver_ready_waiters() {
     if done.is_empty() {
         return;
     }
-    let mut fire: Vec<Arc<dyn FileLike>> = Vec::new();
+    let mut fire: Vec<(Arc<dyn FileLike>, u64)> = Vec::new();
     {
         let mut waiters = WAITERS.lock();
         let mut i = 0;
@@ -383,7 +386,7 @@ fn deliver_ready_waiters() {
                 Some(&(_, _, _, reached)) => {
                     let w = waiters.swap_remove(i);
                     if reached {
-                        fire.push(w.ev);
+                        fire.push((w.ev, w.since));
                     }
                 }
                 None => i += 1,
@@ -391,8 +394,11 @@ fn deliver_ready_waiters() {
         }
         WAITER_COUNT.store(waiters.len(), Ordering::SeqCst);
     }
-    for ev in fire {
+    for (ev, since) in fire {
         deliver(&ev);
+        if since != 0 {
+            super::devfs::x11_pace::eventfd_delivered(super::devfs::x11_pace::since(since));
+        }
     }
 }
 

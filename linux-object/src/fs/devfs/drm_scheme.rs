@@ -354,6 +354,7 @@ impl DrmDev {
         let deadline_us = (timeout_nsec.max(0) as u64) / 1000;
         let wait_all = flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL != 0;
         let available_only = flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE != 0;
+        let _pace = super::x11_pace::WaitAvailableSpan::begin(drm::current_pid(), available_only);
         let ready_fn = if available_only {
             zcore_drivers::scheme::syncobj::wait_available_ready
         } else {
