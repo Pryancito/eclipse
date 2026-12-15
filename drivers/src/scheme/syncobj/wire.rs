@@ -48,6 +48,9 @@ pub const RESV_FORGET: u32 = 14;
 /// count, us]` each, 0. For `/proc/gpulink`; the table is not asked.
 pub const TIMES: u32 = 15;
 
+/// `fail_point`: `[handle, point, binary]`, 1 or 0.
+pub const FAIL: u32 = 16;
+
 /// The most words a call's input or answer has.
 pub const WORDS_MAX: usize = 4096;
 /// "No such": the answer of [`WITHOUT_FENCE`] and [`FIRST_UNUSABLE`] when

@@ -155,6 +155,14 @@ pub fn signal(handle: u32) -> bool {
     timeline_signal(handle, 1)
 }
 
+/// The kernel's `fail_point`: a driver in a process has no table of its
+/// own, and the module's local one (which `fail_point` used to be here too,
+/// a local item shadowing this glob) is empty, so the points of a refused
+/// `EXEC` were never released and a `WAIT_FOR_SUBMIT` on them never ended.
+pub fn fail_point(handle: u32, point: u64, binary: bool) -> bool {
+    said(FAIL, &[handle as u64, point, binary as u64])
+}
+
 pub fn pending_hw_fences(handle: u32, point: u64) -> Vec<(usize, u64, u32, u32)> {
     list(PENDING_HW, &[handle as u64, point], 4)
         .as_chunks::<4>()
