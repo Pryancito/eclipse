@@ -1753,14 +1753,14 @@ fn sdl_policy_is_consistent_across_wrapper_profile_and_environment() {
     }
 
     // Backend half: SDL2 + SDL3 spellings, Wayland-first with X11 fallback,
-    // ALSA audio (routed through Pulse) -- plus OpenAL on Pulse then ALSA,
+    // PulseAudio audio with ALSA as fallback -- plus OpenAL on Pulse then ALSA,
     // PULSE_SERVER for libpulse, and a D-Bus session address so SDL_Init
     // never autolaunches dbus-launch. Static, so all three files.
     for (key, val) in [
         ("SDL_VIDEODRIVER", "wayland,x11"),
         ("SDL_VIDEO_DRIVER", "wayland,x11"),
-        ("SDL_AUDIODRIVER", "alsa"),
-        ("SDL_AUDIO_DRIVER", "alsa"),
+        ("SDL_AUDIODRIVER", "pulseaudio,alsa"),
+        ("SDL_AUDIO_DRIVER", "pulseaudio,alsa"),
         ("ALSOFT_DRIVERS", "pulse,alsa"),
         ("PULSE_SERVER", "unix:/run/pulse/native"),
         ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/0/bus"),

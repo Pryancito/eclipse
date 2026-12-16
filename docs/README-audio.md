@@ -261,7 +261,9 @@ Pulse mixes in userspace.
 - Socket: `unix:/run/pulse/native` (`PULSE_SERVER` is set in eclipse-init, the
   labwc wrapper, `/etc/profile` and labwc `environment`).
 - ALSA `default` is the pulse plugin (`/etc/asound.conf`), so `aplay` / `mpg123`
-  / `SDL_AUDIODRIVER=alsa` go through the daemon too. Direct kernel access is
+  / SDL with `SDL_AUDIODRIVER=alsa` go through the daemon too (SDL's default
+  here is `pulseaudio,alsa`: through the plugin a game re-created its stream on
+  every underrun, ~100 times a second, flooding `/tmp/pulseaudio.log`). Direct kernel access is
   `aplay -D eclipse_hw` (fails while Pulse holds the device).
 - The ALSA sink is `mmap=0 tsched=0`: this kernel's PCM is RW-interleaved +
 `SYNC_PTR` only. Period wakeups come from the poll timer (~4 ms). After a

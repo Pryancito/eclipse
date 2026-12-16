@@ -306,8 +306,8 @@ const DEFAULT_PACKAGES: &[&str] = &[
     //   - sdl2_image/ttf/mixer/net: the companion libs nearly every SDL2
     //                    program links (image decoding, TrueType text, audio
     //                    mixing, UDP/TCP). sdl2_mixer's output goes through
-    //                    SDL's audio layer (SDL_AUDIODRIVER=alsa, routed to
-    //                    Pulse by /etc/asound.conf).
+    //                    SDL's audio layer (SDL_AUDIODRIVER=pulseaudio,alsa:
+    //                    Pulse directly, ALSA-through-Pulse as fallback).
     //   - libpng:        named explicitly so PNG loaders (SDL_image, gdk-pixbuf
     //                    fallbacks, games) do not depend on a transitive pull.
     //   - fluidsynth:    software SoundFont synth (libfluidsynth + CLI). MIDI

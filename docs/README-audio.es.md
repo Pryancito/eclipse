@@ -278,7 +278,10 @@ hacer.) Pulse mezcla en espacio de usuario.
 - Socket: `unix:/run/pulse/native` (`PULSE_SERVER` se define en eclipse-init,
   en el wrapper de labwc, en `/etc/profile` y en el `environment` de labwc).
 - El `default` de ALSA es el plugin de pulse (`/etc/asound.conf`), así que
-  `aplay` / `mpg123` / `SDL_AUDIODRIVER=alsa` también pasan por el demonio. El
+  `aplay` / `mpg123` / SDL con `SDL_AUDIODRIVER=alsa` también pasan por el
+  demonio (el valor por defecto de SDL aquí es `pulseaudio,alsa`: por el plugin
+  un juego recreaba su stream en cada underrun, ~100 veces por segundo, y
+  llenaba `/tmp/pulseaudio.log`). El
   acceso directo al kernel es `aplay -D eclipse_hw` (falla mientras Pulse
   tenga el dispositivo).
 - El sink ALSA es `mmap=0 tsched=0`: el PCM de este kernel es solo

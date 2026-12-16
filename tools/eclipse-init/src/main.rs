@@ -601,15 +601,21 @@ const CHILD_ENV: &[&str] = &[
     // SDL2 otherwise picks X11 whenever DISPLAY is set, which with the pin
     // above is always, sending every SDL app through Xwayland. The comma list
     // needs SDL >= 2.24 (Alpine ships 2.30+); SDL3 reads the underscored
-    // names. Audio: SDL stays on ALSA; /etc/asound.conf routes that through
-    // PulseAudio so several clients can play at once. Native libpulse clients
-    // use PULSE_SERVER (set below). OpenAL prefers Pulse, then ALSA.
+    // names. Audio: SDL's own PulseAudio backend first, ALSA (which
+    // /etc/asound.conf also routes through Pulse) only when no daemon answers.
+    // Through the ALSA pulse plugin an SDL game (ET: Legacy on real HW) hit
+    // "underrun occurred" ~100 times a second even with `handle_underrun
+    // false`: every snd_pcm_recover made the plugin tear its stream down and
+    // open a new one, and pulseaudio logged each at info, 33 MB of
+    // /tmp/pulseaudio.log a minute. SDL's native backend has no such loop.
+    // Native libpulse clients use PULSE_SERVER (set below). OpenAL prefers
+    // Pulse, then ALSA.
     // The renderer half (SDL_RENDER_DRIVER / SDL_FRAMEBUFFER_ACCELERATION) follows
     // the compositor renderer and is appended by `build_child_env`.
     "SDL_VIDEODRIVER=wayland,x11",
     "SDL_VIDEO_DRIVER=wayland,x11",
-    "SDL_AUDIODRIVER=alsa",
-    "SDL_AUDIO_DRIVER=alsa",
+    "SDL_AUDIODRIVER=pulseaudio,alsa",
+    "SDL_AUDIO_DRIVER=pulseaudio,alsa",
     // OpenAL (openal-soft: supertux2, gzdoom): Pulse first. PI-futexes are
     // implemented, so pa_mutex_new() no longer aborts when libpulse loads.
     "ALSOFT_DRIVERS=pulse,alsa",
