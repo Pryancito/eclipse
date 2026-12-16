@@ -552,3 +552,13 @@ fn uname_is_mapped_and_its_two_older_numbers_are_not() {
     assert_eq!(name(136), Some("personality"));
     assert!(native_number(136).is_some());
 }
+
+/// i386 `prctl` (172) reaches the native handler. Missing, it answered
+/// `ENOSYS`, and Steam's 32-bit `reaper` -- which asks for
+/// `PR_SET_CHILD_SUBREAPER` before every game -- printed
+/// "reaper: prctl() failed!" and launched nothing.
+#[test]
+fn prctl_is_mapped() {
+    assert_eq!(name(172), Some("prctl"));
+    assert_eq!(native_number(172), Some(Sys::PRCTL as u32));
+}
