@@ -177,6 +177,16 @@ tkill
 tgkill
 getrandom
 
+// `prctl` (172) is the plain `sys_prctl` in Linux's `syscall_32.tbl`: five
+// `unsigned long`s, read zero-extended. Every option the native handler serves
+// takes a scalar, a `char *`, or a pointer to an `int`, except
+// `PR_GET_TID_ADDRESS`, which stores a whole kernel pointer (8 bytes) -- and
+// Linux's ia32 entry does exactly that too. Missing, it was `ENOSYS` for every
+// 32-bit program: Steam's `reaper` (i386) asks for
+// `PR_SET_CHILD_SUBREAPER` before it launches a game, prints
+// "reaper: prctl() failed!" and gives up, so no game started.
+prctl
+
 // --- sockets, which i386 can also call directly (359 and up). Only the ones
 // whose arguments are descriptors, flag words, byte blobs and `int *`.
 socket
