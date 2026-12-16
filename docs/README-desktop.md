@@ -205,9 +205,12 @@ Independientes del renderer, en todas las sesiones:
   (SDL3): Wayland nativo primero, X11 como respaldo. La lista sirve también a
   la sesión `desktop=xorg` (sin `WAYLAND_DISPLAY`, SDL cae a X11 solo). La
   sintaxis con comas exige SDL >= 2.24 (Ubuntu 26.10 trae 2.30+).
-- `SDL_AUDIODRIVER=alsa` / `SDL_AUDIO_DRIVER=alsa`: SDL usa ALSA, y
-  `/etc/asound.conf` lo enruta por PulseAudio para que varios clientes
-  compartan el PCM ([README-audio.md](README-audio.es.md)). `PULSE_SERVER`
+- `SDL_AUDIODRIVER=pulseaudio,alsa` / `SDL_AUDIO_DRIVER=pulseaudio,alsa`: SDL
+  habla con PulseAudio directamente y cae a ALSA (que `/etc/asound.conf`
+  también enruta por PulseAudio) si no responde ningún demonio
+  ([README-audio.md](README-audio.es.md)). Por el plugin pulse de ALSA un
+  juego (ET: Legacy) recreaba su stream en cada underrun, ~100 veces por
+  segundo, y llenaba `/tmp/pulseaudio.log` con 33 MB por minuto. `PULSE_SERVER`
   apunta a `unix:/run/pulse/native` para los que hablan libpulse.
 - Decoraciones: labwc ofrece decoración de servidor por `xdg-decoration`, que
   SDL prefiere; `libdecor` queda como respaldo del lado cliente.

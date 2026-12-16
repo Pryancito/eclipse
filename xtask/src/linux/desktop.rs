@@ -2635,7 +2635,8 @@ fn write_labwc_environment(rootfs: &Path) {
           # dconf so apps never try to autolaunch one.\n\
           GSETTINGS_BACKEND=memory\n\
           # SDL (1.2 via sdl12-compat, SDL2, SDL3): native Wayland first, X11\n\
-          # (Xwayland) as fallback, and ALSA audio -- the renderer-independent\n\
+          # (Xwayland) as fallback, and PulseAudio audio with ALSA as fallback\n\
+          # (the ALSA pulse plugin looped on underruns) -- the renderer-independent\n\
           # half of the SDL policy. The renderer half (SDL_RENDER_DRIVER /\n\
           # SDL_FRAMEBUFFER_ACCELERATION: software on pixman, opengles2 on the\n\
           # GL sessions) depends on the boot cmdline, so it is exported by the\n\
@@ -2643,8 +2644,8 @@ fn write_labwc_environment(rootfs: &Path) {
           # file. See docs/README-desktop.md, \"SDL\".\n\
           SDL_VIDEODRIVER=wayland,x11\n\
           SDL_VIDEO_DRIVER=wayland,x11\n\
-          SDL_AUDIODRIVER=alsa\n\
-          SDL_AUDIO_DRIVER=alsa\n\
+          SDL_AUDIODRIVER=pulseaudio,alsa\n\
+          SDL_AUDIO_DRIVER=pulseaudio,alsa\n\
           # OpenAL: Pulse first (native libpulse), ALSA fallback. PI-futexes\n\
           # are implemented, so pa_mutex_new() no longer aborts. See \"Juegos\"\n\
           # in docs/README-desktop.md.\n\
@@ -2911,12 +2912,14 @@ fn write_labwc_wrapper(rootfs: &Path) {
           # whenever DISPLAY is set -- which it always is here (DISPLAY=:0 pin)\n\
           # -- so without this every SDL2 app took the Xwayland detour. The\n\
           # comma list needs SDL >= 2.24 (Alpine ships 2.30+). SDL3 reads the\n\
-          # underscored names. Audio: ALSA, routed through PulseAudio by\n\
-          # /etc/asound.conf so several clients share the HDA PCM.\n\
+          # underscored names. Audio: SDL's PulseAudio backend, then ALSA\n\
+          # (routed through Pulse by /etc/asound.conf) if no daemon answers.\n\
+          # Through the ALSA pulse plugin a game re-created its stream on\n\
+          # every underrun, ~100/s, flooding /tmp/pulseaudio.log.\n\
           : \"${SDL_VIDEODRIVER:=wayland,x11}\"; export SDL_VIDEODRIVER\n\
           : \"${SDL_VIDEO_DRIVER:=wayland,x11}\"; export SDL_VIDEO_DRIVER\n\
-          : \"${SDL_AUDIODRIVER:=alsa}\"; export SDL_AUDIODRIVER\n\
-          : \"${SDL_AUDIO_DRIVER:=alsa}\"; export SDL_AUDIO_DRIVER\n\
+          : \"${SDL_AUDIODRIVER:=pulseaudio,alsa}\"; export SDL_AUDIODRIVER\n\
+          : \"${SDL_AUDIO_DRIVER:=pulseaudio,alsa}\"; export SDL_AUDIO_DRIVER\n\
           # OpenAL (openal-soft: supertux2, gzdoom, ...): Pulse first, ALSA\n\
           # fallback. PI-futexes are implemented, so loading libpulse no longer\n\
           # aborts in pa_mutex_new(). ALSA still works: asound.conf routes it\n\
