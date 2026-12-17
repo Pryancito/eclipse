@@ -571,6 +571,20 @@ pub(super) fn format_last_exec() -> alloc::string::String {
     // The last ioctl error is the one that actually became DEVICE_LOST when the
     // EXEC itself succeeded. THIS is the line that matters when the EXEC above
     // says OK but the client still died.
+    // Kept apart from the slot above, which the compositor's next frame
+    // overwrites: the EXEC that failed and whose points were released.
+    let _ = writeln!(
+        s,
+        "[gpudbg] --- last failed client EXEC (sigs released) ---"
+    );
+    match &*LAST_EXEC_FAILURE.lock() {
+        Some(line) => {
+            let _ = writeln!(s, "[gpudbg]  {}", line);
+        }
+        None => {
+            let _ = writeln!(s, "[gpudbg]  (none this boot)");
+        }
+    }
     let _ = writeln!(
         s,
         "[gpudbg] --- last client nouveau-ioctl ERROR (any kind) ---"
@@ -587,6 +601,14 @@ pub(super) fn format_last_exec() -> alloc::string::String {
         }
     }
     s
+}
+
+/// The last `EXEC` that failed at run time (`nvidia::exec_fail`).
+static LAST_EXEC_FAILURE: Mutex<Option<alloc::string::String>> = Mutex::new(None);
+
+/// Record a failed `EXEC` whose signals were released, for `/proc/gpudbg`.
+pub(super) fn record_exec_failure(line: alloc::string::String) {
+    *LAST_EXEC_FAILURE.lock() = Some(line);
 }
 
 /// The last nouveau ioctl (of ANY kind) that returned an error to a client.
