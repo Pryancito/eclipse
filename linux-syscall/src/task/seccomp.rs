@@ -1,0 +1,153 @@
+//! `seccomp(2)`, and `prctl(PR_SET_SECCOMP)`, the older way in. What a mode
+//! does with a call is [`linux_object::seccomp`]'s.
+
+use super::*;
+use linux_object::kmem::Charge;
+use linux_object::process::CAP_SYS_ADMIN;
+use linux_object::seccomp::{self, Filter, Insn, Seccomp, MODE_FILTER, MODE_STRICT};
+use linux_object::thread::ThreadExt;
+
+/// `SECCOMP_SET_MODE_STRICT`.
+const SET_MODE_STRICT: usize = 0;
+/// `SECCOMP_SET_MODE_FILTER`.
+const SET_MODE_FILTER: usize = 1;
+/// `SECCOMP_GET_ACTION_AVAIL`.
+const GET_ACTION_AVAIL: usize = 2;
+
+/// `SECCOMP_FILTER_FLAG_TSYNC`: put every thread of the process in it.
+const FLAG_TSYNC: usize = 1 << 0;
+/// `SECCOMP_FILTER_FLAG_LOG`: write down what the filter refuses. Everything
+/// it kills for is written down already, so there is nothing to turn on.
+const FLAG_LOG: usize = 1 << 1;
+/// `SECCOMP_FILTER_FLAG_SPEC_ALLOW`: leave speculation on. It is.
+const FLAG_SPEC_ALLOW: usize = 1 << 2;
+/// `SECCOMP_FILTER_FLAG_TSYNC_ESRCH`: when a thread cannot be synced, answer
+/// `ESRCH` and not its tid.
+const FLAG_TSYNC_ESRCH: usize = 1 << 4;
+/// The flags this kernel has. Left out, and so `EINVAL`, are the listener's
+/// (`NEW_LISTENER`, `WAIT_KILLABLE_RECV`): a supervisor that asked for one
+/// must hear that there is none, not wait on a descriptor for ever.
+const FLAGS: usize = FLAG_TSYNC | FLAG_LOG | FLAG_SPEC_ALLOW | FLAG_TSYNC_ESRCH;
+
+impl Syscall<'_> {
+    /// `seccomp(2)`.
+    pub fn sys_seccomp(&self, operation: usize, flags: usize, uargs: usize) -> SysResult {
+        // Both are `unsigned int`.
+        let (operation, flags) = (operation as u32 as usize, flags as u32 as usize);
+        debug!(
+            "seccomp: op={} flags={:#x} args={:#x}",
+            operation, flags, uargs
+        );
+        match operation {
+            SET_MODE_STRICT if flags == 0 && uargs == 0 => self.seccomp_strict(),
+            SET_MODE_FILTER => self.seccomp_filter(flags, uargs),
+            GET_ACTION_AVAIL if flags == 0 => {
+                let action = UserInPtr::<u32>::from(uargs).read_unaligned()?;
+                if seccomp::action_available(action) {
+                    Ok(0)
+                } else {
+                    Err(LxError::EOPNOTSUPP)
+                }
+            }
+            _ => Err(LxError::EINVAL),
+        }
+    }
+
+    /// `prctl(PR_SET_SECCOMP, mode, prog)`: what `seccomp(2)` does, with no
+    /// flags. `prog` is not looked at in strict mode.
+    pub(super) fn prctl_set_seccomp(&self, mode: usize, prog: usize) -> SysResult {
+        match mode {
+            MODE_STRICT => self.seccomp_strict(),
+            MODE_FILTER => self.seccomp_filter(0, prog),
+            _ => Err(LxError::EINVAL),
+        }
+    }
+
+    fn seccomp_strict(&self) -> SysResult {
+        let _sync = self.linux_process().seccomp_sync();
+        let mut thread = self.thread.lock_linux();
+        if !thread.seccomp().may_enter_strict() {
+            return Err(LxError::EINVAL);
+        }
+        thread.set_seccomp(Seccomp::Strict);
+        Ok(0)
+    }
+
+    fn seccomp_filter(&self, flags: usize, uargs: usize) -> SysResult {
+        if flags & !FLAGS != 0 {
+            return Err(LxError::EINVAL);
+        }
+        let proc = self.linux_process();
+        let (len, at) = self.read_sock_fprog(uargs)?;
+        if len == 0 || len > seccomp::MAX_INSNS {
+            return Err(LxError::EINVAL);
+        }
+        // A filter outlives `execve`: put on a setuid program by whoever
+        // runs it, it could answer "done" to the `setuid` that was to drop
+        // root. So either the exec can raise nothing, or it is the
+        // administrator who asks.
+        if !proc.no_new_privs() && !proc.capable(CAP_SYS_ADMIN) {
+            return Err(LxError::EACCES);
+        }
+        let bytes = len * size_of::<Insn>();
+        let charge = Charge::try_new(bytes + size_of::<Filter>())?;
+        // As bytes: `copy_from_user` asks no alignment of the caller.
+        let raw = UserInPtr::<u8>::from(at).read_array(bytes)?;
+        let mut prog = alloc::vec::Vec::new();
+        prog.try_reserve_exact(len).map_err(|_| LxError::ENOMEM)?;
+        prog.extend(
+            raw.chunks_exact(size_of::<Insn>())
+                .filter_map(|b| <&[u8; 8]>::try_from(b).ok())
+                .map(Insn::from_bytes),
+        );
+
+        let _sync = proc.seccomp_sync();
+        let mine = self.thread.lock_linux().seccomp().clone();
+        let siblings = if flags & FLAG_TSYNC != 0 {
+            let mut threads = self.zircon_process().threads();
+            threads.retain(|t| t.id() != self.thread.id());
+            threads
+        } else {
+            Default::default()
+        };
+        let filter = Filter::new(prog, mine.filter_to_extend()?, charge)?;
+        // All or none: one thread with a filter this one does not have, and
+        // nobody changes.
+        for t in &siblings {
+            let stays = t
+                .try_lock_linux()
+                .map_or(false, |t| !t.seccomp().may_be_replaced_by(&mine));
+            if stays {
+                return if flags & FLAG_TSYNC_ESRCH != 0 {
+                    Err(LxError::ESRCH)
+                } else {
+                    Ok(proc.pid_vnr(t.id()))
+                };
+            }
+        }
+        let to = Seccomp::Filter(filter);
+        for t in &siblings {
+            if let Some(mut t) = t.try_lock_linux() {
+                t.set_seccomp(to.clone());
+            }
+        }
+        self.thread.lock_linux().set_seccomp(to);
+        Ok(0)
+    }
+
+    /// `struct sock_fprog`: how many instructions, and where. A 32-bit
+    /// process's has its pointer at byte 4, a native one's at byte 8; the
+    /// instructions are the same at both widths.
+    fn read_sock_fprog(&self, uargs: usize) -> LxResult<(usize, usize)> {
+        if self.linux_process().abi().is_32bit() {
+            let [len, at] = UserInPtr::<[u32; 2]>::from(uargs).read_unaligned()?;
+            Ok((len as u16 as usize, at as usize))
+        } else {
+            let [len, at] = UserInPtr::<[u64; 2]>::from(uargs).read_unaligned()?;
+            Ok((len as u16 as usize, at as usize))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

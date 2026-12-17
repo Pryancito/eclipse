@@ -20,6 +20,7 @@ mod opencv;
 mod os_release;
 mod panel;
 mod portal;
+mod seccomp_probe;
 mod signal_probe;
 mod ssh;
 mod test;
@@ -217,6 +218,7 @@ impl LinuxRootfs {
                 }
             }
             self.install_signal_probe(&musl, &bin);
+            self.install_seccomp_probe(&musl, &bin);
             self.install_fp_probe(&musl, &bin);
             self.install_usb_probe(&musl, &bin);
             let firefox_probe = self.firefox_probe(&musl);
@@ -774,6 +776,7 @@ impl LinuxRootfs {
 
         // signal-probe: whether a signal puts the program back as it found it.
         self.install_signal_probe(&musl, &bin);
+        self.install_seccomp_probe(&musl, &bin);
         self.install_fp_probe(&musl, &bin);
         self.install_usb_probe(&musl, &bin);
 

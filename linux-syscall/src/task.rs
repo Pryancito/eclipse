@@ -46,6 +46,8 @@ mod sched_task;
 use sched_task::SchedTask;
 /// The thread a forked child starts with, and the undo when it cannot have one.
 mod fork_start;
+/// `seccomp(2)`.
+mod seccomp;
 /// `unshare(2)` without namespaces.
 mod unshare;
 use sched_attr::*;
@@ -1172,6 +1174,9 @@ impl Syscall<'_> {
         let inherited = self.thread.lock_linux().new_thread();
         let new_thread = Thread::create_linux_with(self.zircon_process(), inherited)?;
         new_thread.inherit_sched(self.thread);
+        // Again, now that it is in the process's list: a sibling may have
+        // put every thread in a sandbox between the copy above and here.
+        self.linux_process().give_seccomp(self.thread, &new_thread);
         let tid = new_thread.id();
         // Everything from here to `start` can fail, and every one of those
         // failures is on a pointer or a context userspace chose. A thread that
@@ -3034,7 +3039,8 @@ impl Syscall<'_> {
     /// The options below are implemented against real per-process/per-thread
     /// state; anything else is refused with `EINVAL`, exactly like a kernel
     /// that does not know the option. (The previous behaviour — returning 0
-    /// for *every* option — silently claimed e.g. seccomp had been engaged.)
+    /// for *every* option — silently claimed e.g. seccomp had been engaged
+    /// when there was none; see [`seccomp`] for the one there is now.)
     pub fn sys_prctl(&self, option: i32, a2: usize, a3: usize, a4: usize, a5: usize) -> SysResult {
         use linux_object::thread::TASK_COMM_LEN;
 
@@ -3101,9 +3107,10 @@ impl Syscall<'_> {
                 out.write_array(&buf)?;
                 Ok(0)
             }
-            // No seccomp machinery: answer exactly like a kernel built
-            // without CONFIG_SECCOMP.
-            PR_GET_SECCOMP | PR_SET_SECCOMP => Err(LxError::EINVAL),
+            // In strict mode this never answers: `prctl` is not one of the
+            // four calls.
+            PR_GET_SECCOMP => Ok(self.thread.lock_linux().seccomp().mode()),
+            PR_SET_SECCOMP => self.prctl_set_seccomp(a2, a3),
             PR_CAPBSET_READ => {
                 if a2 > CAP_LAST_CAP as usize {
                     return Err(LxError::EINVAL);

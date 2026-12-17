@@ -187,6 +187,12 @@ getrandom
 // "reaper: prctl() failed!" and gives up, so no game started.
 prctl
 
+// `seccomp` (354): two flag words and a pointer, to a `u32` or to a
+// `struct sock_fprog`. The struct does differ, and the native handler asks
+// the process how wide its pointers are before it reads one
+// (`read_sock_fprog`), as `prctl(PR_SET_SECCOMP)` above needs it to.
+seccomp
+
 // --- sockets, which i386 can also call directly (359 and up). Only the ones
 // whose arguments are descriptors, flag words, byte blobs and `int *`.
 socket

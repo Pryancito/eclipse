@@ -222,6 +222,14 @@ impl SiginfoFields {
         self.pad[..core::mem::size_of::<usize>()].copy_from_slice(&addr.to_ne_bytes());
     }
 
+    /// `_sigsys`: `si_call_addr`, `si_syscall` and `si_arch`.
+    fn write_sigsys(&mut self, call_addr: usize, nr: i32, arch: u32) {
+        let ptr = core::mem::size_of::<usize>();
+        self.pad[..ptr].copy_from_slice(&call_addr.to_ne_bytes());
+        self.pad[ptr..ptr + 4].copy_from_slice(&nr.to_ne_bytes());
+        self.pad[ptr + 4..ptr + 8].copy_from_slice(&arch.to_ne_bytes());
+    }
+
     /// `si_addr` back out again. Only meaningful on fields [`write_fault`]
     /// wrote; on anything else these are the bytes of another member of the
     /// union, which is why the only caller is [`SigInfo::fault_addr`].
@@ -436,6 +444,23 @@ impl SigInfo {
         info
     }
 
+    /// The `SIGSYS` of a system call a seccomp filter trapped
+    /// (`force_sig_seccomp`): `SYS_SECCOMP`, the filter's 16 bits in
+    /// `si_errno`, and in `_sigsys` the address past the call
+    /// (`si_call_addr`), its number (`si_syscall`) and whose table that is
+    /// from (`si_arch`). A handler that makes the call some other way reads
+    /// all three.
+    pub fn seccomp(data: u16, call_addr: usize, nr: i32, arch: u32) -> Self {
+        let mut info = SigInfo {
+            signo: Signal::SIGSYS as i32,
+            errno: data as i32,
+            code: SignalCode::SYS_SECCOMP,
+            ..Self::default()
+        };
+        info.field.write_sigsys(call_addr, nr, arch);
+        info
+    }
+
     /// The address a fault signal carries (`si_addr`), for the kernel's own
     /// report of a process it is about to kill.
     ///
@@ -547,6 +572,8 @@ impl SignalCode {
     pub const USER: SignalCode = SignalCode(0);
     /// from kernel
     pub const KERNEL: SignalCode = SignalCode(128);
+    /// `SIGSYS`: a seccomp filter trapped a system call.
+    pub const SYS_SECCOMP: SignalCode = SignalCode(1);
     /// `SIGIO`/`SIGPOLL`, or an `F_SETSIG` signal: data to read.
     pub const POLL_IN: SignalCode = SignalCode(1);
     /// ... room to write.

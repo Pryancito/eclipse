@@ -1935,6 +1935,11 @@ const DESKTOP_UBUNTU: &[&str] = &[
     "ca-certificates",
     "libpci3",
     "swayimg",
+    // SSH, set up by `ssh.rs`. Alpine's `openssh` is both halves; here each
+    // is a package, and with neither named the image had the service, its
+    // configuration and no `sshd` to run.
+    "openssh-client",
+    "openssh-server",
 ];
 
 /// Verify helpers for `verify.rs`.
@@ -2075,6 +2080,8 @@ mod tests {
         assert!(desktop_packages_ubuntu().len() > 40);
         assert!(DESKTOP_UBUNTU.contains(&"firefox"));
         assert!(DESKTOP_UBUNTU.contains(&"labwc"));
+        assert!(DESKTOP_UBUNTU.contains(&"openssh-server"));
+        assert!(DESKTOP_UBUNTU.contains(&"openssh-client"));
         assert!(DESKTOP_UBUNTU.contains(&"libgarcon-1-0"));
         assert!(!DESKTOP_UBUNTU.contains(&"garcon"));
         assert!(DESKTOP_UBUNTU.contains(&"libsdl3-0"));

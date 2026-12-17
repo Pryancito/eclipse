@@ -157,10 +157,15 @@ pub(super) fn proc_task_status(proc: &Process, thread: Option<&Arc<Thread>>) -> 
         signal_lines(&mut out, lp, task.as_ref(), creds.ruid);
         capability_lines(&mut out, &creds.caps);
         let _ = writeln!(out, "NoNewPrivs:\t{}", lp.no_new_privs() as u8);
+        // The task's own, as `PR_GET_SECCOMP` answers it; 0 with no task
+        // left, which can make no call.
+        let (mode, filters) = task
+            .as_ref()
+            .and_then(|t| t.try_lock_linux())
+            .map_or((0, 0), |t| (t.seccomp().mode(), t.seccomp().filters()));
+        let _ = writeln!(out, "Seccomp:\t{}\nSeccomp_filters:\t{}", mode, filters);
     }
-    // No `Seccomp:` lines: `prctl(PR_GET_SECCOMP)` answers as a kernel built
-    // without `CONFIG_SECCOMP`, and that kernel does not write them. The
-    // speculation lines are what Linux writes when `PR_GET_SPECULATION_CTRL`
+    // The speculation lines are what Linux writes when `PR_GET_SPECULATION_CTRL`
     // is `EINVAL`, as it is here.
     out.push_str("Speculation_Store_Bypass:\tunknown\nSpeculationIndirectBranch:\tunknown\n");
     let online = kernel_hal::cpu_online_mask();

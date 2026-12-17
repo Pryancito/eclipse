@@ -1,6 +1,7 @@
 //! OpenSSH in the image, set up for Eclipse's cryptography.
 //!
-//! The packages (`openssh`, `openssh-keygen`) come from `DEFAULT_PACKAGES`;
+//! The packages come from `apt_rootfs`'s `DESKTOP_UBUNTU` (`openssh-client`,
+//! `openssh-server`) or, from Alpine, `DEFAULT_PACKAGES`;
 //! this writes what makes them Eclipse's:
 //!
 //! * `/etc/ssh/sshd_config.eclipse`: the server's whole configuration, read
@@ -15,8 +16,8 @@
 //! * `/etc/hunter/ports` and `/etc/hunter/firewall`: sshd on 22 is expected
 //!   and may listen, and so are the beacon's ports (UDP 5353, TCP 5380).
 //!
-//! OpenSSH cannot do CNSA 2.0 (no ML-KEM-1024, no ML-DSA): it is for the rest
-//! of the world. Between Eclipse machines the channel is eshell
+//! OpenSSH cannot do CNSA 2.0 (no ML-KEM-1024, and no signature above
+//! ML-DSA-44): it is for the rest of the world. Between Eclipse machines the channel is eshell
 //! (tools/lunarbar/src/eshell.rs, docs/eshell.md), written here too:
 //!
 //! * `/usr/local/bin/eshell`: the client, `eshell MÁQUINA [-- ORDEN]`.
@@ -75,6 +76,14 @@ Host *
     VerifyHostKeyDNS no
 ";
 
+/// sshd's privilege-separation user and its group: what runs, unprivileged
+/// and in a seccomp sandbox, until the other end has proved who it is. The
+/// package's `postinst` makes them, and building an image runs none; without
+/// the user sshd exits with "Privilege separation user sshd does not exist".
+/// 22 is the number Alpine's package gives them.
+const PASSWD: &[&str] = &["sshd:x:22:22:sshd:/run/sshd:/usr/sbin/nologin"];
+const GROUP: &[&str] = &["sshd:x:22:"];
+
 const INCLUDE: &str = "Include /etc/ssh/ssh_config.d/*.conf";
 
 /// What the network monitor expects (`hunter::netmon`).
@@ -106,12 +115,12 @@ pub(super) fn write_ssh(rootfs: &Path) {
         &wrapper,
         "#!/bin/sh\n\
          # Eclipse OS: the SSH server with /etc/ssh/sshd_config.eclipse. Makes\n\
-         # the Ed25519 host key the first time (and no other kind). Sleeps\n\
-         # instead of exiting when the image has no sshd: a respawn service\n\
-         # that exits at once is a crash to eclipse-init.\n\
+         # the Ed25519 host key the first time (and no other kind). With no\n\
+         # sshd it fails, so eclipse-init gives up on it and the Servicios\n\
+         # page says so: asleep, it looked like a server that was running.\n\
          if [ ! -x /usr/sbin/sshd ]; then\n\
-         \x20 echo 'eclipse-sshd: no /usr/sbin/sshd' >&2\n\
-         \x20 exec sleep 2147483647\n\
+         \x20 echo 'eclipse-sshd: no /usr/sbin/sshd: apt install openssh-server' >&2\n\
+         \x20 exit 127\n\
          fi\n\
          mkdir -p /var/empty /run/sshd\n\
          if [ ! -s /etc/ssh/ssh_host_ed25519_key ]; then\n\
@@ -140,6 +149,12 @@ pub(super) fn write_ssh(rootfs: &Path) {
     }
 
     write_eshell(&localbin, &svc);
+
+    for (f, cuentas) in [("passwd", PASSWD), ("group", GROUP)] {
+        let p = rootfs.join("etc").join(f);
+        let antes = fs::read_to_string(&p).unwrap_or_default();
+        fs::write(&p, con_cuentas(&antes, cuentas)).unwrap();
+    }
 
     let hunter = rootfs.join("etc/hunter");
     fs::create_dir_all(&hunter).unwrap();
@@ -195,6 +210,24 @@ fn write_eshell(localbin: &Path, svc: &Path) {
         )
         .unwrap();
     }
+}
+
+/// `texto`, an `/etc/passwd` or `/etc/group`, with each of `cuentas` at the
+/// end unless it has one of that name already, whatever its number.
+fn con_cuentas(texto: &str, cuentas: &[&str]) -> String {
+    let nombre = |l: &str| l.split(':').next().map(str::to_string);
+    let mut out = texto.to_string();
+    for c in cuentas {
+        if texto.lines().any(|l| nombre(l) == nombre(c)) {
+            continue;
+        }
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(c);
+        out.push('\n');
+    }
+    out
 }
 
 /// `texto` with the include as its first line, once.
@@ -279,6 +312,11 @@ mod tests {
         let w = fs::read_to_string(tmp.join("usr/local/bin/eclipse-sshd")).unwrap();
         assert!(w.contains("-f /etc/ssh/sshd_config.eclipse"));
         assert!(w.contains("-t ed25519"));
+        assert!(!w.contains("exec sleep"), "no sshd is a failure, not a nap");
+        let u = fs::read_to_string(tmp.join("etc/passwd")).unwrap();
+        assert_eq!(u.matches("sshd:x:22:22:").count(), 1);
+        let g = fs::read_to_string(tmp.join("etc/group")).unwrap();
+        assert_eq!(g, "sshd:x:22:\n");
         // Turned on by the panel: a rebuild does not turn it off again.
         fs::rename(
             tmp.join("etc/eclipse/services/sshd.service.off"),
@@ -288,6 +326,16 @@ mod tests {
         write_ssh(&tmp);
         assert!(!tmp.join("etc/eclipse/services/sshd.service.off").exists());
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn an_account_the_package_made_is_left_alone() {
+        let suya = "root:x:0:0::/root:/bin/sh\nsshd:x:105:65534::/run/sshd:/usr/sbin/nologin";
+        assert_eq!(con_cuentas(suya, PASSWD), suya);
+        assert_eq!(
+            con_cuentas("root:x:0:0::/root:/bin/sh", PASSWD),
+            format!("root:x:0:0::/root:/bin/sh\n{}\n", PASSWD[0])
+        );
     }
 
     #[test]

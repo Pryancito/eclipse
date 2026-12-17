@@ -986,6 +986,7 @@ impl Syscall<'_> {
             Sys::SETPRIORITY => self.sys_setpriority(a0, a1, a2 as i32),
             Sys::GETPRIORITY => self.sys_getpriority(a0, a1),
             Sys::PRCTL => self.sys_prctl(a0 as i32, a1, a2, a3, a4),
+            Sys::SECCOMP => self.sys_seccomp(a0, a1, a2),
             Sys::PERSONALITY => self.sys_personality(a0),
             // `rseq` (restartable sequences) is optional: glibc probes it on
             // every thread start and silently falls back when it is missing.
@@ -1322,8 +1323,8 @@ impl Syscall<'_> {
         }
     }
 
-    /// A syscall the table names with nothing behind it (`seccomp`,
-    /// `io_uring_*`, `bpf`, `keyctl`, `pkey_*`, `userfaultfd`, `fanotify_*`,
+    /// A syscall the table names with nothing behind it (`io_uring_*`,
+    /// `bpf`, `keyctl`, `pkey_*`, `userfaultfd`, `fanotify_*`,
     /// ...): `ENOSYS`, as a number outside the table gets. Reported once per
     /// number ([`first_report_of_unknown`]): the `error!` it printed on every
     /// call cost ~1.3 ms on the serial console, each time a libc or a

@@ -723,6 +723,7 @@ impl NewChild for Process {
             syscall_redirect: syscall_redirect::RedirectSlot::forked(
                 &linux_parent.syscall_redirect,
             ),
+            seccomp_sync: Mutex::new(()),
             kmem: linux_parent.kmem.forked(),
             child_events: Default::default(),
             inner: Mutex::new(linux_parent_inner.forked_child(
@@ -1464,6 +1465,7 @@ pub struct LinuxProcess {
     /// Where this process's redirected syscalls go, if anywhere: see
     /// [`syscall_redirect`]. Outside `inner` because every syscall reads it.
     syscall_redirect: syscall_redirect::RedirectSlot,
+    seccomp_sync: Mutex<()>, // see the module of that name
     /// Its kernel heap quota ([`crate::kmem`]), outside `inner` as hot.
     kmem: Arc<crate::kmem::KmemAccount>,
     /// What a blocked `wait*` of this process sleeps on: see [`child_event`].
@@ -2035,6 +2037,7 @@ impl LinuxProcess {
             aspace_lock: crate::fs::yielding::YieldingMutex::new(()),
             exec_gate: Default::default(),
             syscall_redirect: Default::default(),
+            seccomp_sync: Mutex::new(()),
             kmem: crate::kmem::KmemAccount::with_limit(0),
             child_events: Default::default(),
             inner: Mutex::new(LinuxProcessInner {
@@ -6316,6 +6319,7 @@ mod signal_park;
 use parked_wait::wake_parked_wait;
 pub use parked_wait::{check_signals_parking, unpark_wait};
 pub use signal_park::SignalPark;
+mod seccomp_sync;
 mod send_signal;
 pub use send_signal::*;
 mod hung_kill;

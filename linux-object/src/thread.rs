@@ -2,6 +2,7 @@
 
 use crate::error::{LxError, LxResult, SysResult};
 use crate::process::ProcessExt;
+use crate::seccomp::{self, Seccomp};
 use crate::signal::queue::{QueueFull, Receiver, SigQueue};
 #[cfg(target_arch = "x86_64")]
 use crate::signal::ucontext::i386::SignalUserContext32;
@@ -10,7 +11,7 @@ use crate::sync::shared_futex;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::Waker;
 use kernel_hal::context::{UserContext, UserContextField};
 use kernel_hal::sync::{Mutex, MutexGuard};
@@ -187,6 +188,10 @@ pub struct LinuxThreadExt {
     /// `signals & !signal_mask`: nonzero means `handle_signal` has
     /// something. Written only by [`LinuxThreadGuard::drop`].
     deliverable: AtomicU64,
+    /// Whether the thread has a seccomp mode, published the same way and for
+    /// the same reason: every system call of every thread asks, and almost
+    /// none has one.
+    seccomp: AtomicBool,
     /// The state itself.
     inner: Mutex<LinuxThread>,
     /// The waker of the wait this thread is parked in, when the wait asked
@@ -308,8 +313,11 @@ impl LinuxThreadExt {
     /// publishes a lie and this does not.
     pub fn new(linux: LinuxThread) -> Self {
         let deliverable = AtomicU64::new(linux.deliverable_signals());
+        // A forked child starts inside its parent's sandbox.
+        let seccomp = AtomicBool::new(linux.seccomp.is_on());
         Self {
             deliverable,
+            seccomp,
             inner: Mutex::new(linux),
             waiter: Mutex::new(None),
             _charge: crate::kmem::Charge::none(),
@@ -397,6 +405,23 @@ impl LinuxThreadExt {
     pub fn deliverable(&self) -> u64 {
         self.deliverable.load(Ordering::Acquire)
     }
+
+    /// Whether the thread has a seccomp mode, and so whether its system
+    /// calls go through [`Self::seccomp_verdict`]. Takes no lock: what every
+    /// system call of every thread pays.
+    #[inline]
+    pub fn seccomp_is_on(&self) -> bool {
+        self.seccomp.load(Ordering::Acquire)
+    }
+
+    /// What seccomp says of the system call `data` describes.
+    ///
+    /// The filters run with no lock held: the chain is shared and never
+    /// changes, and 32,768 instructions is too long to keep interrupts off.
+    pub fn seccomp_verdict(&self, data: &seccomp::Data) -> seccomp::Verdict {
+        let mode = self.inner.lock().seccomp.clone();
+        mode.verdict(data)
+    }
 }
 
 /// A locked [`LinuxThread`] that republishes
@@ -429,6 +454,9 @@ impl Drop for LinuxThreadGuard<'_> {
         // seen a value that was true at the moment the lock was released.
         let now = self.guard.deliverable_signals();
         let before = self.ext.deliverable.swap(now, Ordering::AcqRel);
+        self.ext
+            .seccomp
+            .store(self.guard.seccomp.is_on(), Ordering::Release);
         // Something became deliverable that was not: a wait parked on this
         // thread is told here, whoever queued it and whether or not they
         // remembered to (`wake_signal_sleeper`).
@@ -1182,6 +1210,14 @@ pub struct LinuxThread {
     /// onto it), and it sleeps to the ORIGINAL end rather than the whole
     /// request over again or `EINTR`. See [`SleepRestart`].
     pub restart_sleep: Option<SleepRestart>,
+    /// The system calls it has given up ([`crate::seccomp`]). Whoever makes
+    /// one asks [`LinuxThreadExt::seccomp_verdict`], which takes this lock
+    /// only for a thread that has given any up.
+    ///
+    /// Private on purpose: it is never loosened, and only
+    /// [`Self::set_seccomp`]'s callers, which hold the process's
+    /// `seccomp_sync`, write it.
+    seccomp: Seccomp,
 }
 
 /// A relative sleep a signal cut short, for `restart_syscall(2)` to finish:
@@ -1468,6 +1504,7 @@ impl LinuxThread {
             queue: SigQueue::default(),
             handling_info: SigInfo::default(),
             restart_sleep: None,
+            seccomp: Seccomp::Disabled,
         }
     }
 
@@ -1527,6 +1564,10 @@ impl LinuxThread {
             // Started empty, a `prctl(PR_SET_NAME, "worker")` thread's
             // helpers all reported the program's name in `top -H`.
             comm: self.comm.clone(),
+            // seccomp(2): "If fork(2) or clone(2) is allowed by the filter,
+            // any child processes will be constrained to the same system
+            // call filters as the parent", and a thread the same.
+            seccomp: self.seccomp.clone(),
             // sigaltstack(2): "A child created via fork(2) inherits a copy of
             // its parent's alternate signal stack settings" -- but a THREAD
             // must not, or two threads take their signal frames to the same
@@ -1608,6 +1649,9 @@ impl LinuxThread {
             handling_info: _,
             // The sleep it would finish belongs to the image being replaced.
             restart_sleep,
+            // seccomp(2): "If execve(2) is allowed, the existing mode and
+            // constraint filters are preserved across a call to execve(2)".
+            seccomp: _,
         } = self;
         *restart_sleep = None;
 
@@ -1649,6 +1693,20 @@ impl LinuxThread {
         // - `timerslack_ns`: prctl(2) puts PR_SET_TIMERSLACK among the
         //   settings that survive both fork and exec, and `begin_new_exec()`
         //   never touches it.
+    }
+
+    /// Its seccomp mode.
+    pub fn seccomp(&self) -> &Seccomp {
+        &self.seccomp
+    }
+
+    /// Put it in another seccomp mode. The caller has checked that it only
+    /// tightens, and holds [`LinuxProcess::seccomp_sync`] from that check to
+    /// here.
+    ///
+    /// [`LinuxProcess::seccomp_sync`]: crate::process::LinuxProcess::seccomp_sync
+    pub fn set_seccomp(&mut self, to: Seccomp) {
+        self.seccomp = to;
     }
 
     /// Make `signal` pending, with what the sender knows about it, counted
@@ -1856,6 +1914,7 @@ mod signal_delivery_tests {
             queue: SigQueue::default(),
             handling_info: SigInfo::default(),
             restart_sleep: None,
+            seccomp: Seccomp::Disabled,
         }
     }
 
@@ -3020,7 +3079,18 @@ mod exec_reset_tests {
             queue: SigQueue::default(),
             handling_info: SigInfo::default(),
             restart_sleep: None,
+            seccomp: Seccomp::Strict,
         }
+    }
+
+    /// seccomp(2): "the existing mode and constraint filters are preserved
+    /// across a call to execve(2)". Dropped there, a sandbox is as good as
+    /// the first `execve` it allows.
+    #[test]
+    fn a_thread_that_execs_keeps_its_seccomp_mode() {
+        let mut t = a_thread_in_full_swing();
+        t.reset_for_exec();
+        assert_eq!(t.seccomp().mode(), crate::seccomp::MODE_STRICT);
     }
 
     #[test]
@@ -3201,7 +3271,23 @@ mod clone_inheritance_tests {
             queue: SigQueue::default(),
             handling_info: SigInfo::default(),
             restart_sleep: None,
+            seccomp: Seccomp::Strict,
         }
+    }
+
+    /// seccomp(2): a child, and a thread, "will be constrained to the same
+    /// system call filters as the parent". And its first call already is:
+    /// what every system call reads is published before it runs.
+    #[test]
+    fn a_child_and_a_thread_start_in_their_creators_seccomp_mode() {
+        for new in [
+            the_creating_thread().forked_child(),
+            the_creating_thread().new_thread(),
+        ] {
+            assert_eq!(new.seccomp().mode(), crate::seccomp::MODE_STRICT);
+            assert!(LinuxThreadExt::new(new).seccomp_is_on());
+        }
+        assert!(!LinuxThreadExt::new(LinuxThread::initial()).seccomp_is_on());
     }
 
     #[test]

@@ -614,7 +614,7 @@ quita. Escribir busca entre todas las claves, en los dos idiomas.
 
 ## SSH (OpenSSH)
 
-OpenSSH viene en la imagen (`openssh`, `openssh-keygen`) para hablar con
+OpenSSH viene en la imagen (`openssh-client`, `openssh-server`) para hablar con
 máquinas que no son Eclipse. `xtask/src/linux/ssh.rs` lo deja preparado:
 
 - **Sesión postcuántica**: el intercambio de claves es solo
@@ -631,7 +631,15 @@ máquinas que no son Eclipse. `xtask/src/linux/ssh.rs` lo deja preparado:
 - **hunter**: `/etc/hunter/ports` espera sshd en el 22 y el faro en UDP 5353
   y TCP 5380, y `/etc/hunter/firewall` los deja escuchar.
 
-OpenSSH no puede cumplir CNSA 2.0 (no tiene ML-KEM-1024 ni ML-DSA): entre
+- **Sin `sshd` falla**: `eclipse-sshd` sale con error si la imagen no lo
+  trae, y la página Servicios lo da por abandonado; el motivo, en
+  `/var/log/sshd.log`.
+- **Sandbox**: antes de saber quién llama, `sshd` corre como el usuario
+  `sshd` y con un filtro seccomp. Desde OpenSSH 10.4 no atiende a nadie si el
+  núcleo no se lo pone; `seccomp-probe` dice si este lo hace.
+
+OpenSSH no puede cumplir CNSA 2.0 (no tiene ML-KEM-1024, y su firma
+postcuántica, desde la 10.6, es ML-DSA-44 con Ed25519, no ML-DSA-87): entre
 máquinas Eclipse el canal es eshell.
 
 ## eshell (entre máquinas Eclipse, CNSA 2.0)

@@ -98,6 +98,7 @@ pub(super) fn a_process() -> LinuxProcess {
         aspace_lock: crate::fs::yielding::YieldingMutex::new(()),
         exec_gate: Default::default(),
         syscall_redirect: Default::default(),
+        seccomp_sync: Mutex::new(()),
         kmem: crate::kmem::KmemAccount::with_limit(0),
         child_events: Default::default(),
         inner: Mutex::new(LinuxProcessInner::default()),
