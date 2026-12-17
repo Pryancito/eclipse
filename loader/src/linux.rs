@@ -2770,6 +2770,8 @@ fn seccomp_refuses(
     ip: usize,
 ) -> ZxResult<bool> {
     use linux_object::error::LxError;
+    #[cfg(not(target_arch = "x86_64"))]
+    use linux_object::process::Abi;
     use linux_object::seccomp::{Data, Verdict, ARCH_FREEBSD, ARCH_I386, ARCH_NATIVE};
     let abi = thread.proc().linux().abi();
     let arch = match abi {
@@ -2894,7 +2896,7 @@ async fn handle_user_trap(
         // to have something done.
         let refused = if thread
             .linux_ext()
-            .map_or(false, LinuxThreadExt::seccomp_is_on)
+            .is_some_and(LinuxThreadExt::seccomp_is_on)
         {
             let ip = ctx.get_field(UserContextField::InstrPointer);
             thread.put_context(ctx);

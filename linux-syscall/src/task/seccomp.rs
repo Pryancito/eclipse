@@ -29,6 +29,9 @@ const FLAG_TSYNC_ESRCH: usize = 1 << 4;
 /// must hear that there is none, not wait on a descriptor for ever.
 const FLAGS: usize = FLAG_TSYNC | FLAG_LOG | FLAG_SPEC_ALLOW | FLAG_TSYNC_ESRCH;
 
+// The instructions are read as 8-byte chunks.
+const _: () = assert!(size_of::<Insn>() == 8);
+
 impl Syscall<'_> {
     /// `seccomp(2)`.
     pub fn sys_seccomp(&self, operation: usize, flags: usize, uargs: usize) -> SysResult {
@@ -95,11 +98,7 @@ impl Syscall<'_> {
         let raw = UserInPtr::<u8>::from(at).read_array(bytes)?;
         let mut prog = alloc::vec::Vec::new();
         prog.try_reserve_exact(len).map_err(|_| LxError::ENOMEM)?;
-        prog.extend(
-            raw.chunks_exact(size_of::<Insn>())
-                .filter_map(|b| <&[u8; 8]>::try_from(b).ok())
-                .map(Insn::from_bytes),
-        );
+        prog.extend(raw.as_chunks::<8>().0.iter().map(Insn::from_bytes));
 
         let _sync = proc.seccomp_sync();
         let mine = self.thread.lock_linux().seccomp().clone();
@@ -116,7 +115,7 @@ impl Syscall<'_> {
         for t in &siblings {
             let stays = t
                 .try_lock_linux()
-                .map_or(false, |t| !t.seccomp().may_be_replaced_by(&mine));
+                .is_some_and(|t| !t.seccomp().may_be_replaced_by(&mine));
             if stays {
                 return if flags & FLAG_TSYNC_ESRCH != 0 {
                     Err(LxError::ESRCH)
