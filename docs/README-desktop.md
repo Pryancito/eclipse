@@ -620,6 +620,7 @@ máquinas que no son Eclipse. `xtask/src/linux/ssh.rs` lo deja preparado:
 - **Sesión postcuántica**: el intercambio de claves es solo
   `mlkem768x25519-sha256` (ML-KEM-768 + X25519) o `sntrup761x25519-sha512`,
   en el servidor y en el cliente. Un servidor que no los habla no conecta.
+- **Cifrado AES-256-GCM** y ningún otro, el que OpenSSH y CNSA 2.0 comparten.
 - **Solo llaves Ed25519, nunca contraseña**: `PasswordAuthentication no`,
   `KbdInteractiveAuthentication no`.
 - **Servidor apagado por defecto**: `sshd.service.off`; se enciende en el

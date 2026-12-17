@@ -19,11 +19,18 @@
 //!
 //! ## What it is
 //!
-//! A **ChaCha20** generator (RFC 8439 block function) with **fast key
-//! erasure**: each request turns the 256-bit key into the output and a new
-//! key, and the old key is gone, so nothing read now says anything about
+//! What CNSA 2.0 and NIST SP 800-90A allow: a 256-bit key that SHA-512
+//! conditions what is gathered into, and for each request a **CTR_DRBG with
+//! AES-256** ([`super::drbg`]) seeded from that key and thrown away after.
+//! With **fast key erasure**: each request turns the key into its seed and a
+//! new key, and the old key is gone, so nothing read now says anything about
 //! bytes handed out before or after. The key is the only state, and it is
 //! never handed out.
+//!
+//! It was ChaCha20 until December 2026, which is as good a generator and not
+//! one of NIST's. Nobody has validated this one (FIPS 140-3 and ESV are
+//! certificates, not algorithms): what it has is the algorithms, checked
+//! against NIST's vectors.
 //!
 //! What goes into the key ([`absorb`]):
 //!
@@ -48,57 +55,27 @@
 
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
-/// ChaCha20's constant, "expand 32-byte k".
-const SIGMA: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
+use super::drbg::{CtrDrbg, MAX_REQUEST, SEED};
+use sha2::{Digest, Sha512};
 
-#[inline(always)]
-fn qr(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
-    s[a] = s[a].wrapping_add(s[b]);
-    s[d] = (s[d] ^ s[a]).rotate_left(16);
-    s[c] = s[c].wrapping_add(s[d]);
-    s[b] = (s[b] ^ s[c]).rotate_left(12);
-    s[a] = s[a].wrapping_add(s[b]);
-    s[d] = (s[d] ^ s[a]).rotate_left(8);
-    s[c] = s[c].wrapping_add(s[d]);
-    s[b] = (s[b] ^ s[c]).rotate_left(7);
+/// What a hash is for, as its first bytes: no two uses share an input.
+const TAG_NEXT: &[u8; 8] = b"nextkey\0";
+const TAG_SEED: &[u8; 8] = b"seed\0\0\0\0";
+const TAG_ABSORB: &[u8; 8] = b"absorb\0\0";
+const TAG_FOLD: &[u8; 8] = b"fold\0\0\0\0";
+
+/// SHA-512 of `tag` and `parts`. Every part but the last has a fixed length,
+/// so two different inputs never read the same.
+fn hash(tag: &[u8; 8], parts: &[&[u8]]) -> [u8; 64] {
+    let mut h = Sha512::new();
+    h.update(tag);
+    for p in parts {
+        h.update(p);
+    }
+    h.finalize().into()
 }
 
-/// The ChaCha20 block function of RFC 8439 §2.3: 64 bytes of key stream
-/// for `key`, block `counter`, `nonce`.
-pub fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
-    let mut s = [0u32; 16];
-    s[..4].copy_from_slice(&SIGMA);
-    for i in 0..8 {
-        s[4 + i] = u32::from_le_bytes([key[4 * i], key[4 * i + 1], key[4 * i + 2], key[4 * i + 3]]);
-    }
-    s[12] = counter;
-    for i in 0..3 {
-        s[13 + i] = u32::from_le_bytes([
-            nonce[4 * i],
-            nonce[4 * i + 1],
-            nonce[4 * i + 2],
-            nonce[4 * i + 3],
-        ]);
-    }
-    let start = s;
-    for _ in 0..10 {
-        qr(&mut s, 0, 4, 8, 12);
-        qr(&mut s, 1, 5, 9, 13);
-        qr(&mut s, 2, 6, 10, 14);
-        qr(&mut s, 3, 7, 11, 15);
-        qr(&mut s, 0, 5, 10, 15);
-        qr(&mut s, 1, 6, 11, 12);
-        qr(&mut s, 2, 7, 8, 13);
-        qr(&mut s, 3, 4, 9, 14);
-    }
-    let mut out = [0u8; 64];
-    for i in 0..16 {
-        out[4 * i..4 * i + 4].copy_from_slice(&s[i].wrapping_add(start[i]).to_le_bytes());
-    }
-    out
-}
-
-/// The generator: a ChaCha20 key in four atomic words, a request counter,
+/// The generator: its key in four atomic words, a request counter,
 /// and whether it has been seeded.
 pub struct Crng {
     key: [AtomicU64; 4],
@@ -111,19 +88,6 @@ impl Default for Crng {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// What a nonce is used for: the three kinds never share one.
-const TAG_OUT: u32 = 0x6f75_7470; // "outp"
-const TAG_ABSORB: u32 = 0x6162_736f; // "abso"
-const TAG_FOLD: u32 = 0x666f_6c64; // "fold"
-
-fn nonce(tag: u32, a: u32, b: u32) -> [u8; 12] {
-    let mut n = [0u8; 12];
-    n[..4].copy_from_slice(&tag.to_le_bytes());
-    n[4..8].copy_from_slice(&a.to_le_bytes());
-    n[8..].copy_from_slice(&b.to_le_bytes());
-    n
 }
 
 impl Crng {
@@ -168,47 +132,30 @@ impl Crng {
         self.xor_in(&d);
     }
 
-    /// Mixes `data` into the key: `data` is folded into 32 bytes through
-    /// ChaCha20 (each 32-byte piece XORed into an accumulator that is then
-    /// used as a key), the result XORed into the key, and the key replaced
-    /// by ChaCha20 of itself. Anything in `data` an attacker does not know
-    /// makes the key unknown to them; anything they do know changes nothing.
+    /// Mixes `data` into the key: the hash of `data` is XORed into it, and
+    /// the key replaced by the hash of itself. Anything in `data` an
+    /// attacker does not know makes the key unknown to them; anything they
+    /// do know changes nothing.
     pub fn absorb(&self, data: &[u8]) {
-        let mut acc = [0u8; 32];
-        for (i, piece) in data.chunks(32).enumerate() {
-            for (a, b) in acc.iter_mut().zip(piece) {
-                *a ^= *b;
-            }
-            let blk = chacha20_block(&acc, 0, &nonce(TAG_FOLD, i as u32, data.len() as u32));
-            acc.copy_from_slice(&blk[..32]);
-        }
-        self.xor_in(&acc);
+        let mut d = [0u8; 32];
+        d.copy_from_slice(&hash(TAG_FOLD, &[data])[..32]);
+        self.xor_in(&d);
         let old = self.snapshot();
-        let blk = chacha20_block(&old, 0, &nonce(TAG_ABSORB, 0, 0));
-        self.replace(&old, &blk[..32]);
+        self.replace(&old, &hash(TAG_ABSORB, &[&old])[..32]);
     }
 
-    /// Fills `buf`: block 0 of the request's key stream becomes the next
-    /// key, blocks 1.. are the output. The nonce is the request number, so
-    /// no two requests share key stream.
+    /// Fills `buf`, a request for each [`MAX_REQUEST`] bytes: the key and
+    /// the request's number hash into the next key and, apart, into the seed
+    /// of the request's own [`CtrDrbg`]. No two requests have the same
+    /// number, so none share a seed even when two CPUs read the same key.
     pub fn fill(&self, buf: &mut [u8]) {
-        let r = self.requests.fetch_add(1, Ordering::Relaxed);
-        let n = nonce(TAG_OUT, r as u32, (r >> 32) as u32);
-        let key = self.snapshot();
-        let next = chacha20_block(&key, 0, &n);
-        self.replace(&key, &next[..32]);
-        let mut counter = 1u32;
-        let mut done = 0;
-        while done < buf.len() {
-            if counter == 0 {
-                // 256 GiB in one request: carry on under the next key.
-                return self.fill(&mut buf[done..]);
-            }
-            let blk = chacha20_block(&key, counter, &n);
-            let take = (buf.len() - done).min(64);
-            buf[done..done + take].copy_from_slice(&blk[..take]);
-            done += take;
-            counter = counter.wrapping_add(1);
+        for piece in buf.chunks_mut(MAX_REQUEST) {
+            let r = self.requests.fetch_add(1, Ordering::Relaxed).to_le_bytes();
+            let key = self.snapshot();
+            self.replace(&key, &hash(TAG_NEXT, &[&key, &r])[..32]);
+            let mut seed = [0u8; SEED];
+            seed.copy_from_slice(&hash(TAG_SEED, &[&key, &r])[..SEED]);
+            CtrDrbg::new(&seed).generate(piece);
         }
     }
 
@@ -279,19 +226,14 @@ fn seed_from_machine(g: &Crng) {
     put(&mut pool, &mut n, &here as *const u64 as u64);
     put(&mut pool, &mut n, &CALLS as *const AtomicU64 as u64);
     g.absorb(&pool[..n]);
-    // Jitter: how long ChaCha blocks take varies with caches, interrupts
+    // Jitter: how long hashes take varies with caches, interrupts
     // and the other CPUs; the low bits of the counter around them are what
     // a machine without a hardware source has at boot.
     let mut jitter = [0u8; 256];
-    let mut k = [0u8; 32];
+    let mut k = [0u8; 64];
     for b in jitter.iter_mut() {
         let t0 = cycles();
-        k = {
-            let blk = chacha20_block(&k, t0 as u32, &[0; 12]);
-            let mut x = [0u8; 32];
-            x.copy_from_slice(&blk[..32]);
-            x
-        };
+        k = hash(TAG_FOLD, &[&k, &t0.to_le_bytes()]);
         let t1 = cycles();
         *b = (t1.wrapping_sub(t0) ^ t1) as u8;
     }
@@ -442,23 +384,19 @@ mod tests {
     use super::*;
     use alloc::vec;
 
-    /// RFC 8439 §2.3.2.
+    /// A request past what NIST lets one generator hand out goes on in
+    /// another, and both are written in full.
     #[test]
-    fn the_block_function_is_rfc_8439() {
-        let mut key = [0u8; 32];
-        for (i, b) in key.iter_mut().enumerate() {
-            *b = i as u8;
-        }
-        let n = [0, 0, 0, 9, 0, 0, 0, 0x4a, 0, 0, 0, 0];
-        let out = chacha20_block(&key, 1, &n);
-        let want: [u8; 64] = [
-            0x10, 0xf1, 0xe7, 0xe4, 0xd1, 0x3b, 0x59, 0x15, 0x50, 0x0f, 0xdd, 0x1f, 0xa3, 0x20,
-            0x71, 0xc4, 0xc7, 0xd1, 0xf4, 0xc7, 0x33, 0xc0, 0x68, 0x03, 0x04, 0x22, 0xaa, 0x9a,
-            0xc3, 0xd4, 0x6c, 0x4e, 0xd2, 0x82, 0x64, 0x46, 0x07, 0x9f, 0xaa, 0x09, 0x14, 0xc2,
-            0xd7, 0x05, 0xd9, 0x8b, 0x02, 0xa2, 0xb5, 0x12, 0x9c, 0xd1, 0xde, 0x16, 0x4e, 0xb9,
-            0xcb, 0xd0, 0x83, 0xe8, 0xa2, 0x50, 0x3c, 0x4e,
-        ];
-        assert_eq!(out, want);
+    fn a_long_request_is_several() {
+        let g = Crng::new();
+        g.absorb(b"long");
+        let mut buf = vec![0u8; 2 * MAX_REQUEST + 5];
+        g.fill(&mut buf);
+        assert_eq!(g.requests.load(Ordering::Relaxed), 3);
+        assert_ne!(buf[..MAX_REQUEST], buf[MAX_REQUEST..2 * MAX_REQUEST]);
+        assert!(buf
+            .chunks(64)
+            .all(|c| c.len() < 8 || c.iter().any(|b| *b != 0)));
     }
 
     #[test]

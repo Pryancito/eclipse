@@ -55,7 +55,7 @@ auditoría e ir endureciéndose dominio a dominio:
 | `wx`      | Memoria escritura-o-ejecución (`mmap` / `mprotect`) | `Report`  |
 | `exec`    | Política de rutas de ejecutables (no fiables / escribibles por todos) | `Report` |
 | `anomaly` | Bloquear (y no solo registrar) inundaciones y bombas fork detectadas | `Report` |
-| `integrity` | SHA-256 de la imagen frente a su resumen fijado; también el [arranque](#integridad-del-arranque-arranque-medido) | `Report` |
+| `integrity` | SHA-384 de la imagen frente a su resumen fijado; también el [arranque](#integridad-del-arranque-arranque-medido) | `Report` |
 | `av`      | Firmas de antivirus encontradas en la imagen      | `Report`    |
 | `net`     | Qué programas pueden llegar a la red ([cortafuegos](#cortafuegos-por-aplicación)) | `Report` |
 | `behavior` | Ransomware e inyección de procesos, por comportamiento | `Report` |
@@ -225,7 +225,7 @@ ignoran.
 | `trust <ruta>` / `trust <dir/>`        | añadir a la lista de permitidos de exec             |
 | `deny <ruta>` / `deny <dir/>`          | añadir a la lista negra de exec                     |
 | `untrusted <dir/>`                     | añadir una ubicación escribible por todos           |
-| `hash <sha256> <ruta>`                 | fijar el SHA-256 de un programa (ver abajo)         |
+| `hash <sha384> <ruta>`                 | fijar el SHA-384 de un programa (ver abajo)         |
 | `require-hash <on\|off>`               | un programa sin resumen fijado es una infracción de integridad |
 | `signature <hash\|bytes>:<datos>:<Nombre>` | añadir una firma de antivirus (no se puede quitar) |
 | `media-scan <on\|off>`                 | encolar los soportes extraíbles nuevos para escanearlos (por defecto on) |
@@ -276,9 +276,9 @@ hunterctl exempt <programa>     los detectores de ransomware/inyección lo dejan
 hunterctl release <pid>         levantar la contención por ransomware de un proceso
 hunterctl seal
 hunterctl apply <fichero>       mandar un script entero (p. ej. un policy.conf nuevo)
-hunterctl hash <fichero>...     fijar resúmenes SHA-256 (en vivo, y en /etc/hunter/hashes)
+hunterctl hash <fichero>...     fijar resúmenes SHA-384 (en vivo, y en /etc/hunter/hashes)
 hunterctl require-hash <on|off>
-hunterctl verify                sha256sum -c /etc/hunter/hashes
+hunterctl verify                comprobar en disco los ficheros de /etc/hunter/hashes
 hunterctl boot                  integridad del arranque: veredicto, resúmenes medidos y fijados
 hunterctl boot pin [item...]    fijar las medidas de este arranque (en vivo + /etc/hunter/boot)
 hunterctl boot verify           volver a calcular ahora el hash del código del kernel (sale con 1 si está manipulado)
@@ -289,7 +289,7 @@ hunterctl restore <sha256>      devolver a su sitio un fichero en cuarentena
 hunterctl update-signatures     descargar las fuentes de /etc/hunter/feeds (las firmadas, verificadas)
 hunterctl feeds                 fuentes instaladas, claves de confianza, versiones guardadas
 hunterctl feed-rollback <fuente> [<versión>]   volver a una versión guardada, en vivo
-hunterctl trust-key <nombre> <hex>   confiar en una clave Ed25519 de fuentes (en vivo, y en /etc/hunter/keys)
+hunterctl trust-key <nombre> <base64>   confiar en una clave ML-DSA-87 de fuentes (en vivo, y en /etc/hunter/keys)
 hunterctl require-signed-feeds <on|off>
 hunterctl scan-media [id|dir]...  escanear soportes extraíbles (por defecto: todos los pendientes)
 hunterctl media-scan|media-lock <on|off>
@@ -594,7 +594,7 @@ respuesta.
 relajan la política y se rechazan una vez sellado; `net deny` siempre se
 aplica, y `net dismiss` no cambia ninguna regla.
 
-## Integridad de exec (SHA-256)
+## Integridad de exec (SHA-384)
 
 El dominio `exec` decide *desde dónde* se puede ejecutar un programa y *qué
 nombres* son de confianza. No puede distinguir `/usr/bin/ssh` de un sustituto
@@ -602,7 +602,7 @@ que alguien con permiso de escritura en `/usr/bin` haya dejado con el mismo
 nombre. El dominio `integrity` ([`hunter::integrity`](../hunter/src/integrity.rs))
 comprueba justo eso, al estilo de IMA:
 
-- Un programa con un SHA-256 **fijado** solo se ejecuta si la imagen que se va
+- Un programa con un SHA-384 **fijado** solo se ejecuta si la imagen que se va
   a mapear sigue dando ese resumen.
 - Con `require-hash on`, un programa **sin** resumen fijado también es una
   infracción, lo que convierte la integridad en una lista de permitidos que
@@ -630,8 +630,9 @@ el id de objeto del kernel de la imagen, y la caché de ejecutables del kernel
 da la misma imagen a cada exec de un fichero sin cambios.
 
 **Los resúmenes fijados** vienen de `/etc/hunter/hashes`, que se lee al
-arrancar en formato `sha256sum` (`<sha256>  <ruta>`), así que `sha256sum
-/bin/* > /etc/hunter/hashes` es un fichero válido. Una línea que no se puede
+arrancar en formato `sha384sum` (`<sha384>  <ruta>`), así que `sha384sum
+/bin/* > /etc/hunter/hashes` es un fichero válido. Los SHA-256 que se fijaban
+hasta diciembre de 2026 siguen valiendo. Una línea que no se puede
 analizar se salta por su nombre; el resto se carga igual. También pueden venir
 de directivas `hash`, o de `hunterctl hash`, que fija en vivo y actualiza el
 fichero en un solo paso.
@@ -777,31 +778,32 @@ fuente anterior. La fuente por defecto es la lista de SHA-256 de malware de las
 pueda hacer que hunter rechace más: `hash:<sha256 de /bin/sh>` con `mode av
 enforce` para el sistema. Una fuente con una `<clave>` en `/etc/hunter/feeds`
 tiene que venir con `<url>.sig`, una cabecera de seis líneas firmada con
-Ed25519 (RFC 8032):
+ML-DSA-87 (FIPS 204), lo que pide CNSA 2.0:
 
 ```
-hunter-feed-signature 1
+hunter-feed-signature 2
 feed <fuente>
 serial <versión, un número que solo crece>
 key <nombre de la clave>
-sha256 <SHA-256 del fichero de la fuente>
-ed25519 <firma sobre las cinco líneas de arriba>
+sha384 <SHA-384 del fichero de la fuente>
+ml-dsa-87 <firma sobre las cinco líneas de arriba>
 ```
 
 El kernel (`hunter::feed`) solo la instala si la clave es de confianza, la
-firma se verifica, el SHA-256 es el del fichero, el nombre de la fuente es con
+firma se verifica, el SHA-384 es el del fichero, el nombre de la fuente es con
 el que se instala y el serial no es más antiguo que el instalado (una fuente
 vieja reenviada se rechaza). Una fuente instalada firmada nunca se sustituye
 por una sin firmar, y `require-signed-feeds on` rechaza del todo las fuentes
 sin firmar; MalwareBazaar no firma nada, así que está apagado por defecto. Las
-claves vienen de `feed-key <nombre> <hex>` (`/etc/hunter/keys` al arrancar,
+claves vienen de `feed-key <nombre> <base64>` (`/etc/hunter/keys` al arrancar,
 leído antes que las fuentes; `hunterctl trust-key` en vivo). Las mismas
 comprobaciones se hacen al arrancar en cada `signatures.d/<fuente>` con su
 `<fuente>.sig`. El editor firma en otra máquina con
-`tools/hunterctl/hunter-feed-sign` (OpenSSL 3): `keygen` crea una clave e
+`tools/hunterctl/hunter-feed-sign` (OpenSSL 3.5): `keygen` crea una clave e
 imprime su línea `feed-key`, `sign` escribe el `.sig`, y `from-sha256`
 convierte una lista de MalwareBazaar en líneas de hunter, así que un espejo
-firmado de ella son tres comandos.
+firmado de ella son tres comandos. Una firma de la versión 1 (Ed25519 y
+SHA-256, hasta diciembre de 2026) se rechaza: hay que hacer clave nueva.
 
 **Vuelta atrás.** hunter recuerda qué firmas trajo cada fuente, así que una
 versión nueva quita lo que tenía la vieja y ella no, salvo que otra fuente o

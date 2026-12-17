@@ -1,5 +1,5 @@
 //! Signature feeds: the antivirus databases `hunterctl update-signatures`
-//! downloads, verified with Ed25519 before a single line of them is believed,
+//! downloads, verified with ML-DSA-87 before a single line of them is believed,
 //! and replaced or rolled back as a whole.
 //!
 //! A feed used to be trusted because it arrived over HTTPS. That says who
@@ -15,16 +15,16 @@
 //! The publisher signs a small detached header, `<feed>.sig`:
 //!
 //! ```text
-//! hunter-feed-signature 1
+//! hunter-feed-signature 2
 //! feed Eclipse.Main
 //! serial 2026102918
 //! key eclipse-main
-//! sha256 <64 hex: the SHA-256 of the feed file>
-//! ed25519 <128 hex: Ed25519 over every byte above this line>
+//! sha384 <96 hex: the SHA-384 of the feed file>
+//! ml-dsa-87 <base64: ML-DSA-87 over every byte above this line>
 //! ```
 //!
 //! The signature covers the header, and the header covers the body through
-//! its SHA-256, so the body can be any size while the signed message stays a
+//! its SHA-384, so the body can be any size while the signed message stays a
 //! few hundred bytes. Each field is there to close one hole:
 //!
 //! * `feed` -- a signed feed cannot be installed under another feed's name
@@ -33,10 +33,13 @@
 //!   cannot be replayed to take back the signatures a newer one added. An
 //!   older serial is refused unless the operator asks for a rollback.
 //! * `key` -- which trusted key to check it with. Keys come from the
-//!   `feed-key <name> <hex>` directive (`/etc/hunter/keys` at boot).
+//!   `feed-key <name> <base64>` directive (`/etc/hunter/keys` at boot).
 //!
-//! Plain Ed25519 (RFC 8032), so `openssl pkeyutl -sign -rawin` on any Linux
-//! box can sign one (`tools/hunterctl/hunter-feed-sign` does exactly that).
+//! Plain ML-DSA-87 (FIPS 204) with an empty context, what CNSA 2.0 asks for
+//! of a signature, so `openssl pkeyutl -sign -rawin` from OpenSSL 3.5 on can
+//! make one (`tools/hunterctl/hunter-feed-sign` does exactly that). Version 1
+//! was Ed25519 and SHA-256, and is refused: whoever could forge one would
+//! only have to write a 1.
 //!
 //! ## Unsigned feeds
 //!
@@ -65,9 +68,11 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::convert::{TryFrom, TryInto};
 use core::sync::atomic::{AtomicBool, Ordering};
 use lock::Mutex;
-use sha2::{Digest as _, Sha256};
+use ml_dsa::{signature::Verifier, MlDsa87, VerifyingKey};
+use sha2::{Digest as _, Sha384};
 
 use crate::av::{self, Signature};
 use crate::event_log::{record, Severity};
@@ -75,7 +80,7 @@ use crate::integrity::{self, Digest};
 use crate::policy;
 
 /// First line of a feed signature file, with its format version.
-const MAGIC: &str = "hunter-feed-signature 1";
+const MAGIC: &str = "hunter-feed-signature 2";
 /// Longest feed or key name.
 const MAX_NAME: usize = 64;
 /// Trusted keys at most: a handful of publishers, not a PKI.
@@ -83,8 +88,16 @@ const MAX_KEYS: usize = 64;
 /// Feeds at most.
 const MAX_FEEDS: usize = 256;
 
-/// An Ed25519 public key.
-pub type PublicKey = [u8; 32];
+/// Bytes of an ML-DSA-87 public key (FIPS 204).
+pub const KEY_LEN: usize = 2592;
+/// And of a signature.
+const SIGNATURE_LEN: usize = 4627;
+
+/// An ML-DSA-87 public key, as its bytes: always [`KEY_LEN`] of them.
+pub type PublicKey = Vec<u8>;
+
+/// The SHA-384 of a feed.
+type Sum = [u8; 48];
 
 /// A signature's identity in the database: its data, not its name. Two feeds
 /// naming the same hash differently hold the same signature.
@@ -117,8 +130,8 @@ pub struct FeedSignature {
     pub feed: String,
     pub serial: u64,
     pub key: String,
-    pub sha256: Digest,
-    signature: [u8; 64],
+    pub sha384: Sum,
+    signature: Vec<u8>,
     /// How many leading bytes of the file the signature covers.
     signed_len: usize,
 }
@@ -128,7 +141,7 @@ struct Installed {
     /// `None` for an unsigned feed.
     serial: Option<u64>,
     key: Option<String>,
-    sha256: Digest,
+    sha384: Sum,
     sigs: BTreeSet<SigKey>,
 }
 
@@ -192,17 +205,45 @@ fn hex(bytes: &[u8]) -> String {
     s
 }
 
-/// 128 hex digits into an Ed25519 signature.
-fn parse_sig_hex(s: &str) -> Option<[u8; 64]> {
-    if s.len() != 128 {
+/// Standard base64 (RFC 4648 §4), padded, of exactly `len` bytes: what
+/// `openssl base64 -A` prints. Strict, so one value has one spelling.
+fn parse_base64(s: &str, len: usize) -> Option<Vec<u8>> {
+    if s.len() != (len + 2) / 3 * 4 {
         return None;
     }
-    let lo = integrity::parse_hex(&s[..64])?;
-    let hi = integrity::parse_hex(&s[64..])?;
-    let mut out = [0u8; 64];
-    out[..32].copy_from_slice(&lo);
-    out[32..].copy_from_slice(&hi);
-    Some(out)
+    let mut out = Vec::with_capacity(len + 2);
+    let body = s.trim_end_matches('=');
+    let (mut acc, mut bits) = (0u32, 0);
+    for c in body.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        acc = acc << 6 | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    // The bits past the last byte are zero, and as many `=` as there must be.
+    (acc == 0 && out.len() == len).then_some(out)
+}
+
+/// A key as `feed-key` and `hunterctl trust-key` take it.
+pub fn parse_key(s: &str) -> Result<PublicKey, String> {
+    parse_base64(s, KEY_LEN)
+        .ok_or_else(|| format!("not an ML-DSA-87 public key ({} bytes in base64)", KEY_LEN))
+}
+
+/// What a key is shown by: 2592 bytes are too many to read.
+fn fingerprint(key: &[u8]) -> String {
+    hex(&Sha384::digest(key))
 }
 
 /// Parses a `<feed>.sig` file. Strict on purpose: exactly the six lines, in
@@ -233,7 +274,7 @@ pub fn parse_feed_signature(text: &str) -> Result<FeedSignature, String> {
                 .ok_or_else(|| format!("expected '{} <value>', got '{}'", want, line))?;
             String::from(value)
         };
-        if want != "ed25519" {
+        if want != "ml-dsa-87" {
             signed_len += raw.len();
         }
         Ok(value)
@@ -242,8 +283,8 @@ pub fn parse_feed_signature(text: &str) -> Result<FeedSignature, String> {
     let feed = next("feed")?;
     let serial = next("serial")?;
     let key = next("key")?;
-    let sha256 = next("sha256")?;
-    let sig = next("ed25519")?;
+    let sha384 = next("sha384")?;
+    let sig = next("ml-dsa-87")?;
     if !valid_name(&feed) {
         return Err(format!("bad feed name '{}'", feed));
     }
@@ -258,18 +299,20 @@ pub fn parse_feed_signature(text: &str) -> Result<FeedSignature, String> {
     let serial = serial
         .parse()
         .map_err(|_| format!("serial out of range: '{}'", serial))?;
-    let sha256 = integrity::parse_hex(&sha256)
-        .ok_or_else(|| format!("not a SHA-256 digest: '{}'", sha256))?;
-    let signature =
-        parse_sig_hex(&sig).ok_or_else(|| String::from("ed25519 must be 128 hex digits"))?;
+    let sha384 = match integrity::Pin::parse(&sha384) {
+        Some(integrity::Pin::Sha384(d)) => d,
+        _ => return Err(format!("not a SHA-384 digest: '{}'", sha384)),
+    };
+    let signature = parse_base64(&sig, SIGNATURE_LEN)
+        .ok_or_else(|| format!("ml-dsa-87 must be {} bytes in base64", SIGNATURE_LEN))?;
     if lines.any(|l| !l.trim().is_empty()) {
-        return Err(String::from("text after the ed25519 line"));
+        return Err(String::from("text after the ml-dsa-87 line"));
     }
     Ok(FeedSignature {
         feed,
         serial,
         key,
-        sha256,
+        sha384,
         signature,
         signed_len,
     })
@@ -281,14 +324,24 @@ fn verify_signature(sig: &FeedSignature, text: &str) -> Result<(), String> {
     let pk = KEYS
         .lock()
         .get(&sig.key)
-        .copied()
+        .cloned()
         .ok_or_else(|| format!("signed with key '{}', which is not trusted", sig.key))?;
-    let pk = ed25519_compact::PublicKey::from_slice(&pk)
-        .map_err(|_| format!("key '{}' is not a valid Ed25519 key", sig.key))?;
-    let s = ed25519_compact::Signature::from_slice(&sig.signature)
-        .map_err(|_| String::from("malformed Ed25519 signature"))?;
-    pk.verify(&text.as_bytes()[..sig.signed_len], &s)
-        .map_err(|_| format!("Ed25519 signature does not verify with key '{}'", sig.key))
+    if !verifies(&pk, &text.as_bytes()[..sig.signed_len], &sig.signature) {
+        return Err(format!(
+            "ML-DSA-87 signature does not verify with key '{}'",
+            sig.key
+        ));
+    }
+    Ok(())
+}
+
+/// ML-DSA.Verify with an empty context.
+fn verifies(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    let (key, signature) = match (key.try_into(), ml_dsa::Signature::try_from(signature)) {
+        (Ok(k), Ok(s)) => (VerifyingKey::<MlDsa87>::decode(k), s),
+        _ => return false,
+    };
+    key.verify(message, &signature).is_ok()
 }
 
 /// Trusts `key` for signed feeds under `name`. Refused once sealed (the seal
@@ -309,9 +362,10 @@ pub fn add_key(name: &str, key: PublicKey) -> bool {
     if policy::is_tighten_only() {
         return refuse(String::from("tighten-only latch"));
     }
-    if ed25519_compact::PublicKey::from_slice(&key).is_err() {
-        return refuse(String::from("not an Ed25519 public key"));
+    if key.len() != KEY_LEN {
+        return refuse(String::from("not an ML-DSA-87 public key"));
     }
+    let shown = fingerprint(&key);
     let mut keys = KEYS.lock();
     match keys.get(name) {
         Some(k) if *k == key => return true,
@@ -335,7 +389,7 @@ pub fn add_key(name: &str, key: PublicKey) -> bool {
         Severity::Notice,
         "CONTROL",
         "CONFIG",
-        format!("feed-key {} {} trusted", name, hex(&key)),
+        format!("feed-key {} {} trusted", name, shown),
     );
     true
 }
@@ -435,7 +489,7 @@ fn try_install(name: &str, body: &[u8], sig: Option<&str>, how: Install) -> Resu
     if !valid_name(name) {
         return Err(String::from("bad feed name"));
     }
-    let sha256: Digest = Sha256::digest(body).into();
+    let sha384: Sum = Sha384::digest(body).into();
     let signed = match sig {
         Some(text) => {
             let s = parse_feed_signature(text)?;
@@ -443,9 +497,9 @@ fn try_install(name: &str, body: &[u8], sig: Option<&str>, how: Install) -> Resu
                 return Err(format!("signature is for feed '{}'", s.feed));
             }
             verify_signature(&s, text)?;
-            if s.sha256 != sha256 {
+            if s.sha384 != sha384 {
                 return Err(String::from(
-                    "feed does not match its signature (SHA-256 differs)",
+                    "feed does not match its signature (SHA-384 differs)",
                 ));
             }
             Some(s)
@@ -483,7 +537,7 @@ fn try_install(name: &str, body: &[u8], sig: Option<&str>, how: Install) -> Resu
                     s.serial, old
                 ))
             }
-            (Some(s), Some(old)) if s.serial == old && cur.sha256 != sha256 => {
+            (Some(s), Some(old)) if s.serial == old && cur.sha384 != sha384 => {
                 return Err(format!(
                     "serial {} is already installed with different content",
                     old
@@ -491,7 +545,7 @@ fn try_install(name: &str, body: &[u8], sig: Option<&str>, how: Install) -> Resu
             }
             _ => {}
         }
-        if cur.sha256 == sha256 {
+        if cur.sha384 == sha384 {
             return Ok(Report {
                 total: cur.sigs.len(),
                 added: 0,
@@ -532,7 +586,7 @@ fn try_install(name: &str, body: &[u8], sig: Option<&str>, how: Install) -> Resu
         Installed {
             serial: signed.as_ref().map(|s| s.serial),
             key: signed.map(|s| s.key),
-            sha256,
+            sha384,
             sigs: new_set,
         },
     );
@@ -546,7 +600,7 @@ fn try_install(name: &str, body: &[u8], sig: Option<&str>, how: Install) -> Resu
 }
 
 /// `/proc/hunter_feed`: the last install's outcome, the switch, the trusted
-/// keys and the installed feeds, one per line, for `hunterctl feeds`.
+/// keys (the SHA-384 of each) and the installed feeds, one per line, for `hunterctl feeds`.
 pub fn render() -> String {
     let mut out = String::new();
     let last = LAST.lock().clone();
@@ -559,18 +613,18 @@ pub fn render() -> String {
         if require_signed() { "on" } else { "off" }
     ));
     for (name, k) in KEYS.lock().iter() {
-        out.push_str(&format!("key {} {}\n", name, hex(k)));
+        out.push_str(&format!("key {} {}\n", name, fingerprint(k)));
     }
     for (name, f) in FEEDS.lock().iter() {
         out.push_str(&format!(
-            "feed {} serial={} key={} signatures={} sha256={}\n",
+            "feed {} serial={} key={} signatures={} sha384={}\n",
             name,
             f.serial
                 .map(|s| format!("{}", s))
                 .unwrap_or_else(|| String::from("-")),
             f.key.as_deref().unwrap_or("-"),
             f.sigs.len(),
-            hex(&f.sha256)
+            hex(&f.sha384)
         ));
     }
     out

@@ -1,7 +1,10 @@
 // RISCV
 
 /// 内核每个硬件线程的栈页数。
-pub const STACK_PAGES_PER_HART: usize = 32;
+///
+/// 256 KiB. The boot hart loads hunter's signed feeds on this stack, and
+/// checking one ML-DSA-87 signature takes about 100 KiB of it.
+pub const STACK_PAGES_PER_HART: usize = 64;
 
 /// 最大的对称多核硬件线程数量。
 ///

@@ -1,7 +1,7 @@
 //! hunter's signature feeds on disk: `/etc/hunter/signatures.d/<feed>` and,
 //! for a signed feed, `<feed>.sig` beside it.
 //!
-//! The kernel does the checking (`hunter::feed`: Ed25519, serial, the feed's
+//! The kernel does the checking (`hunter::feed`: ML-DSA-87, serial, the feed's
 //! name); this file only reads the bytes for it, at boot for every installed
 //! feed and at run time for the one `hunterctl update-signatures` (or
 //! `feed-rollback`) staged and names in a write to `/proc/hunter_feed`.
@@ -21,11 +21,11 @@ pub use hunter::feed::Install;
 
 /// Where installed feeds live.
 pub const FEED_DIR: &str = "/etc/hunter/signatures.d";
-/// Largest feed read. A signed feed cut short would only fail its SHA-256, so
+/// Largest feed read. A signed feed cut short would only fail its SHA-384, so
 /// a feed above this is refused outright, said by name.
 pub const MAX_FEED_BYTES: usize = 8 << 20;
-/// Largest `.sig`: six short lines.
-pub const MAX_SIG_BYTES: usize = 4096;
+/// Largest `.sig`: six lines, the last one a signature of 6 KiB.
+pub const MAX_SIG_BYTES: usize = 8192;
 
 /// The whole of a regular file, or why not. Never a prefix: a feed is
 /// verified and loaded as a whole.

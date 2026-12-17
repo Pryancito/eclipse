@@ -7,10 +7,14 @@ description = "In-kernel security subsystem (LSM-style enforcement + intrusion d
 [dependencies]
 log = "0.4"
 lazy_static = { version = "1.4", features = ["spin_no_std"] }
-# Exec integrity (SHA-256). `force-soft` keeps SHA-NI (SSE registers) out of
+# Exec integrity (SHA-384, SHA-256). `force-soft` keeps SHA-NI (SSE registers) out of
 # the kernel, as in eclipsefs.
 sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
-# Signed signature feeds (`feed`): Ed25519 verification only, no_std, no
-# dependencies, no RNG (verifying needs none).
-ed25519-compact = { version = "2.1", default-features = false }
+# Signed signature feeds (`feed`): ML-DSA-87 verification, no_std and no RNG
+# (verifying needs none). The version tools/lunarbar signs with.
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc"] }
+# Not used here: ml-dsa needs `u128` in it, and the version Cargo.lock holds
+# finds out whether the target has one by compiling against a `core` that a
+# bare-metal build has not built yet. The feature says so instead.
+num-traits = { version = "0.2", default-features = false, features = ["i128"] }
 lock = { git = "https://github.com/DeathWish5/kernel-sync", rev = "8486b8" }

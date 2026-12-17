@@ -52,7 +52,7 @@ There are three independently-tunable enforcement domains, each with its own
 | `wx`      | Write-xor-execute memory (`mmap` / `mprotect`)    | `Report`  |
 | `exec`    | Executable path policy (untrusted/world-writable) | `Report`  |
 | `anomaly` | Block (vs. only log) detected floods / fork bombs | `Report`  |
-| `integrity` | SHA-256 of the image vs. its pinned digest; also the [boot](#boot-integrity-measured-boot) | `Report`  |
+| `integrity` | SHA-384 of the image vs. its pinned digest; also the [boot](#boot-integrity-measured-boot) | `Report`  |
 | `av`      | Antivirus signatures matched on the image          | `Report`  |
 | `net`     | Which programs may reach the network ([firewall](#per-application-firewall)) | `Report`  |
 | `behavior` | Ransomware and process injection, by behaviour    | `Report`  |
@@ -228,7 +228,7 @@ One directive per line; blank lines and `#` comments are ignored.
 | `trust <path>` / `trust <dir/>`        | add to the exec allowlist                           |
 | `deny <path>` / `deny <dir/>`          | add to the exec blacklist                           |
 | `untrusted <dir/>`                     | add a world-writable location                       |
-| `hash <sha256> <path>`                 | pin a program's SHA-256 (see below)                 |
+| `hash <sha384> <path>`                 | pin a program's SHA-384 (see below)                 |
 | `require-hash <on\|off>`               | an unpinned program is an integrity violation       |
 | `signature <hash\|bytes>:<data>:<Name>` | add an antivirus signature (never removable)       |
 | `media-scan <on\|off>`                 | queue new removable media for a scan (default on)   |
@@ -277,9 +277,9 @@ hunterctl exempt <program>      the ransomware/injection detectors leave it alon
 hunterctl release <pid>         lift a process's ransomware containment
 hunterctl seal
 hunterctl apply <file>          send a whole script (e.g. a new policy.conf)
-hunterctl hash <file>...        pin SHA-256 digests (live, and in /etc/hunter/hashes)
+hunterctl hash <file>...        pin SHA-384 digests (live, and in /etc/hunter/hashes)
 hunterctl require-hash <on|off>
-hunterctl verify                sha256sum -c /etc/hunter/hashes
+hunterctl verify                check the files in /etc/hunter/hashes on disk
 hunterctl boot                  boot integrity: verdict, measured and pinned digests
 hunterctl boot pin [item...]    pin this boot's measurements (live + /etc/hunter/boot)
 hunterctl boot verify           re-hash the kernel's code now (exit 1 if tampered)
@@ -290,7 +290,7 @@ hunterctl restore <sha256>      put a quarantined file back
 hunterctl update-signatures     download the feeds in /etc/hunter/feeds (signed ones verified)
 hunterctl feeds                 installed feeds, trusted keys, saved versions
 hunterctl feed-rollback <feed> [<version>]   back to a saved version, live
-hunterctl trust-key <name> <hex>   trust an Ed25519 feed key (live, and in /etc/hunter/keys)
+hunterctl trust-key <name> <base64>   trust an ML-DSA-87 feed key (live, and in /etc/hunter/keys)
 hunterctl require-signed-feeds <on|off>
 hunterctl scan-media [id|dir]...  scan removable media (default: every pending one)
 hunterctl media-scan|media-lock <on|off>
@@ -574,7 +574,7 @@ lunarhunter rewrites it from the live state after every answer.
 the policy and are refused once sealed; `net deny` always applies, and
 `net dismiss` changes no rule.
 
-## Exec integrity (SHA-256)
+## Exec integrity (SHA-384)
 
 The `exec` domain decides *where* a program may run from and *which names*
 are trusted. It cannot tell `/usr/bin/ssh` from a replacement that someone
@@ -582,7 +582,7 @@ with write access to `/usr/bin` dropped in under the same name. The
 `integrity` domain ([`hunter::integrity`](../hunter/src/integrity.rs)) checks
 exactly that, IMA-style:
 
-- A program with a **pinned** SHA-256 runs only if the image about to be
+- A program with a **pinned** SHA-384 runs only if the image about to be
   mapped still hashes to that digest.
 - With `require-hash on`, a program with **no** pin is a violation too, which
   makes integrity a deny-by-default allowlist.
@@ -606,9 +606,9 @@ hashed, and each image only once: the digest is cached by the image's kernel
 object id, and the kernel's executable cache hands the same image to every
 exec of an unchanged file.
 
-**Pins** come from `/etc/hunter/hashes`, read at boot in `sha256sum` format
-(`<sha256>  <path>`), so `sha256sum /bin/* > /etc/hunter/hashes` is a valid
-file. A line that does not parse is skipped by name; the rest still load. Pins
+**Pins** come from `/etc/hunter/hashes`, read at boot in `sha384sum` format
+(`<sha384>  <path>`), so `sha384sum /bin/* > /etc/hunter/hashes` is a valid
+file. The SHA-256 pins made until December 2026 still hold. A line that does not parse is skipped by name; the rest still load. Pins
 can also come from `hash` directives, or from `hunterctl hash`, which pins live
 and updates the file in one step.
 
@@ -740,30 +740,32 @@ SHA-256s from the last 48 hours. Schedule it with crond, e.g.
 **Signed feeds.** A signature is not harmless because it can only make
 hunter refuse more: `hash:<sha256 of /bin/sh>` under `mode av enforce` stops
 the system. A feed with a `<key>` in `/etc/hunter/feeds` must come with
-`<url>.sig`, a six-line header signed with Ed25519 (RFC 8032):
+`<url>.sig`, a six-line header signed with ML-DSA-87 (FIPS 204), what CNSA 2.0
+asks for:
 
 ```
-hunter-feed-signature 1
+hunter-feed-signature 2
 feed <feed>
 serial <version, a number that only grows>
 key <key name>
-sha256 <SHA-256 of the feed file>
-ed25519 <signature over the five lines above>
+sha384 <SHA-384 of the feed file>
+ml-dsa-87 <signature over the five lines above>
 ```
 
 The kernel (`hunter::feed`) installs it only if the key is trusted, the
-signature verifies, the SHA-256 is the file's, the feed name is the one it is
+signature verifies, the SHA-384 is the file's, the feed name is the one it is
 installed under, and the serial is not older than the installed one (a
 replayed old feed is refused). A feed installed signed is never replaced by
 an unsigned one, and `require-signed-feeds on` refuses unsigned feeds
 altogether; MalwareBazaar signs nothing, so that is off by default. Keys come
-from `feed-key <name> <hex>` (`/etc/hunter/keys` at boot, read before the
+from `feed-key <name> <base64>` (`/etc/hunter/keys` at boot, read before the
 feeds; `hunterctl trust-key` live). The same checks run at boot on each
 `signatures.d/<feed>` with its `<feed>.sig`. The publisher signs on another
-machine with `tools/hunterctl/hunter-feed-sign` (OpenSSL 3): `keygen` makes a
+machine with `tools/hunterctl/hunter-feed-sign` (OpenSSL 3.5): `keygen` makes a
 key and prints its `feed-key` line, `sign` writes the `.sig`, and
 `from-sha256` turns a MalwareBazaar list into hunter lines, so a signed
-mirror of it is three commands.
+mirror of it is three commands. A version 1 signature (Ed25519 and SHA-256,
+until December 2026) is refused: it takes a new key.
 
 **Rollback.** hunter remembers which signatures each feed brought, so a new
 version takes out what the old one had and it does not, unless another feed

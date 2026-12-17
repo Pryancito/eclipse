@@ -56,6 +56,10 @@ zcore-drivers = { path = "../drivers", features = ["virtio", "xhci-usb-hid"] }
 # The page-table walk, proved with Verus; ordinary Rust once the proofs are
 # erased (`utils/page_table.rs`).
 page-walk = { path = "../verified/page-walk" }
+# The random generator (`common/drbg.rs`, `common/rand.rs`): the AES and the
+# SHA-2 EclipseFS already brings into the kernel, kept off the SSE registers.
+aes = { path = "../vendor/aes" }
+sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
 lock = { git = "https://github.com/DeathWish5/kernel-sync", rev = "8486b8" }
 # Only for `rcore_fs::path_bytes`, the map between a pathname's bytes and the
 # `str` the VFS carries it in (`user_path`); rcore-fs is `no_std` and needs

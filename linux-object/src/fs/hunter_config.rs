@@ -5,11 +5,11 @@
 //!
 //! * `/etc/hunter/whitelist` — trusted programs that may always run.
 //! * `/etc/hunter/blacklist` — denied programs that must never run.
-//! * `/etc/hunter/hashes` — pinned SHA-256 digests, in `sha256sum` format
-//!   (`<sha256>  <path>`), so `sha256sum /bin/* > /etc/hunter/hashes` writes it.
+//! * `/etc/hunter/hashes` — pinned SHA-384 digests, in `sha384sum` format
+//!   (`<sha384>  <path>`), so `sha384sum /bin/* > /etc/hunter/hashes` writes it.
 //! * `/etc/hunter/signatures` — the operator's own antivirus signatures
 //!   (`hash:<sha256>:<Name>` / `bytes:<hex>:<Name>`).
-//! * `/etc/hunter/keys` — `feed-key <name> <hex>` lines: the Ed25519 keys
+//! * `/etc/hunter/keys` — `feed-key <name> <base64>` lines: the ML-DSA-87 keys
 //!   signed feeds are checked with (see `hunter::feed`).
 //! * `/etc/hunter/ports` — the listening ports the network monitor expects,
 //!   in `hunter::netmon`'s language (`expect tcp 22 /usr/sbin/sshd`).
@@ -713,7 +713,7 @@ mod hunter_config_tests {
             2,
             "the bad line, and only it, skipped"
         );
-        let d = hunter::integrity::parse_hex(abc);
+        let d = hunter::integrity::Pin::parse(abc);
         assert_eq!(hunter::integrity::pinned("/a11/one"), d);
         assert_eq!(hunter::integrity::pinned("/a11/two"), d);
     }

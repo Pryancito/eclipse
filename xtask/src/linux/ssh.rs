@@ -35,7 +35,7 @@ pub(super) const SSHD_CONFIG: &str = "\
 
 # Session: only post-quantum hybrid key exchange.
 KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512
-Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com
+Ciphers aes256-gcm@openssh.com
 
 # Keys: only Ed25519.
 HostKey /etc/ssh/ssh_host_ed25519_key
@@ -69,6 +69,7 @@ pub(super) const SSH_CONFIG: &str = "\
 # exchange as its server. Written by xtask/src/linux/ssh.rs.
 Host *
     KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512
+    Ciphers aes256-gcm@openssh.com
     HostKeyAlgorithms ssh-ed25519
     PubkeyAcceptedAlgorithms ssh-ed25519
     IdentityFile ~/.ssh/id_ed25519
@@ -281,6 +282,10 @@ mod tests {
         assert!(SSHD_CONFIG.contains("\nKbdInteractiveAuthentication no\n"));
         assert!(SSHD_CONFIG.contains("\nHostKeyAlgorithms ssh-ed25519\n"));
         assert!(SSH_CONFIG.contains("KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512\n"));
+        // The one cipher CNSA 2.0 and OpenSSH have in common.
+        for c in [SSHD_CONFIG, SSH_CONFIG] {
+            assert!(c.contains("Ciphers aes256-gcm@openssh.com\n"));
+        }
     }
 
     #[test]

@@ -6,7 +6,8 @@ sdata:
 .section .bss.stack
 .align 12
 boot_stack:
-    // 128 KiB, the same per-hart size riscv64 gives its boot stacks.
+    // 256 KiB, the same per-hart size riscv64 gives its boot stacks, and for
+    // the same reason (an ML-DSA-87 check: see riscv/consts.rs).
     //
     // It was 32 KiB, and `create_root_fs` ran off the bottom of it: the block
     // scan alone puts a 4 KiB sector window on the stack before it goes
@@ -16,5 +17,5 @@ boot_stack:
     // spins at `__vectors + 0x200` forever with nothing on the console. Every
     // case of `Linux Other Test Baremetal (aarch64)` timed out at
     // "[boot] create_root_fs: scanning 1 block device(s)" for this reason.
-    .space 0x20000 // 128K
+    .space 0x40000 // 256K
 boot_stack_top:

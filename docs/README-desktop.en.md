@@ -609,6 +609,7 @@ machines that are not Eclipse. `xtask/src/linux/ssh.rs` sets it up:
 - **Post-quantum session**: key exchange is only `mlkem768x25519-sha256`
   (ML-KEM-768 + X25519) or `sntrup761x25519-sha512`, on the server and the
   client. A server that speaks neither does not connect.
+- **AES-256-GCM and no other cipher**, the one OpenSSH and CNSA 2.0 share.
 - **Ed25519 keys only, never a password**: `PasswordAuthentication no`,
   `KbdInteractiveAuthentication no`.
 - **Server off by default**: `sshd.service.off`; the panel's Services page

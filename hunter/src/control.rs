@@ -23,7 +23,7 @@
 //! | `trust <path>` / `trust <dir/>`         | add to the exec allowlist                     |
 //! | `deny <path>` / `deny <dir/>`           | add to the exec blacklist                     |
 //! | `untrusted <dir/>`                      | add a world-writable location                 |
-//! | `hash <sha256> <path>`                  | pin a program's SHA-256 (see [`crate::integrity`]) |
+//! | `hash <sha384> <path>`                  | pin a program's SHA-384 (see [`crate::integrity`]) |
 //! | `require-hash <on\|off>`                | an unpinned program is an integrity violation |
 //! | `signature <hash\|bytes>:<data>:<Name>` | add an antivirus signature (see [`crate::av`]) |
 //! | `media-scan <on\|off>`                  | queue new removable media for a scan (see [`crate::media`]) |
@@ -71,7 +71,7 @@ use crate::event_log::{record, Severity};
 use crate::feed;
 use crate::firewall;
 use crate::heuristics;
-use crate::integrity::{self, Digest};
+use crate::integrity::{self, Pin};
 use crate::media;
 use crate::policy::{self, Mode};
 use crate::ransomware;
@@ -99,7 +99,7 @@ pub enum Directive {
     Trust(String),
     Deny(String),
     Untrusted(String),
-    Hash(Digest, String),
+    Hash(Pin, String),
     RequireHash(bool),
     Signature(av::Signature),
     MediaScan(bool),
@@ -170,12 +170,12 @@ pub fn parse_line(line: &str) -> Result<Option<Directive>, String> {
             Directive::Untrusted(p)
         }
         "hash" => {
-            // The rest of the line is one `sha256sum` line, so a path with a
+            // The rest of the line is one `sha384sum` line, so a path with a
             // space in it pins the same here as in `/etc/hunter/hashes`.
             let rest = line["hash".len()..].trim_start();
             match integrity::parse_sums_line(rest)? {
                 Some((digest, path)) => Directive::Hash(digest, path),
-                None => return Err(String::from("'hash' takes '<sha256> <path>'")),
+                None => return Err(String::from("'hash' takes '<sha384> <path>'")),
             }
         }
         "signature" => {
@@ -233,10 +233,7 @@ pub fn parse_line(line: &str) -> Result<Option<Directive>, String> {
             if !feed::valid_name(words[1]) {
                 return Err(format!("bad key name '{}'", words[1]));
             }
-            // An Ed25519 public key is 32 bytes: 64 hex digits, the same
-            // spelling as a SHA-256.
-            let key = integrity::parse_hex(words[2])
-                .ok_or_else(|| format!("not a 64-hex-digit Ed25519 key: {}", words[2]))?;
+            let key = feed::parse_key(words[2])?;
             Directive::FeedKey(String::from(words[1]), key)
         }
         "require-signed-feeds" => {
@@ -407,7 +404,7 @@ pub fn apply(d: &Directive) {
             }
         }
         Directive::FeedKey(name, key) => {
-            feed::add_key(name, *key);
+            feed::add_key(name, key.clone());
         }
         Directive::RequireSignedFeeds(on) => feed::set_require_signed(*on),
         Directive::Net(n) => firewall::apply(n),
@@ -538,7 +535,7 @@ mod tests {
                 Directive::Untrusted(String::from("/run/user/")),
                 Directive::Mode(Domain::Integrity, Mode::Enforce),
                 Directive::Hash(
-                    integrity::parse_hex(
+                    integrity::Pin::parse(
                         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
                     )
                     .unwrap(),
@@ -609,7 +606,7 @@ mod tests {
         let _g = crate::test_globals::lock();
         reset();
         feed::reset_for_test();
-        let pk = "e894b9801690dba2c365a9fa5f12e2b3a6fb788668ad34e48eb50265a8d41970";
+        let pk = include_str!("feed/openssl.pub");
         let parsed = parse_script(&format!(
             "feed-key test-pub {}\nrequire-signed-feeds on\n",
             pk
@@ -618,7 +615,7 @@ mod tests {
         assert_eq!(
             parsed,
             vec![
-                Directive::FeedKey(String::from("test-pub"), integrity::parse_hex(pk).unwrap()),
+                Directive::FeedKey(String::from("test-pub"), feed::parse_key(pk).unwrap()),
                 Directive::RequireSignedFeeds(true),
             ]
         );
@@ -626,7 +623,7 @@ mod tests {
             apply(d);
         }
         assert!(feed::require_signed());
-        assert!(feed::render().contains(&format!("key test-pub {}", pk)));
+        assert!(feed::render().contains("key test-pub "));
         for bad in [
             "feed-key test-pub",
             "feed-key ../x 00",

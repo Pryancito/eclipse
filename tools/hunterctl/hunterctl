@@ -24,7 +24,7 @@
 #   hunterctl release <pid>         lift a process's ransomware containment
 #   hunterctl seal                  one-way: from now on, only tighten
 #   hunterctl apply <file>          send a whole policy script (e.g. policy.conf)
-#   hunterctl hash <file>...        pin the SHA-256 of programs (live + /etc/hunter/hashes)
+#   hunterctl hash <file>...        pin the SHA-384 of programs (live + /etc/hunter/hashes)
 #   hunterctl require-hash <on|off> unpinned programs are integrity violations
 #   hunterctl verify                check the files on disk against /etc/hunter/hashes
 #   hunterctl boot                  boot integrity: verdict, measured and pinned digests
@@ -46,8 +46,8 @@
 #   hunterctl feed-rollback <feed> [<version>]
 #                                   go back to a saved version (default: the one
 #                                   before the installed one)
-#   hunterctl trust-key <name> <hex>
-#                                   trust an Ed25519 feed key (live + /etc/hunter/keys)
+#   hunterctl trust-key <name> <base64>
+#                                   trust an ML-DSA-87 feed key (live + /etc/hunter/keys)
 #   hunterctl require-signed-feeds <on|off>
 #                                   refuse feeds without a valid signature
 #   hunterctl lockdown              enforce exec + integrity + av, learning off, seal
@@ -159,6 +159,17 @@ usage() {
 # larger than anything hunter accepts, because printf through stdio, or dd
 # reading a pipe, could hand a long script over in two pieces -- and two
 # halves are two different scripts.
+# coreutils has sha384sum and a small busybox may not; openssl is in the image.
+sha384() {
+    if command -v sha384sum >/dev/null 2>&1; then
+        sha384sum "$@"
+    elif [ $# -eq 0 ]; then
+        openssl dgst -sha384 -r
+    else
+        die "no sha384sum here"
+    fi
+}
+
 send() {
     [ "$(id -u)" = 0 ] || die "must be root"
     msg=$(mktemp) || die "mktemp failed"
@@ -792,11 +803,12 @@ trust-key)
     send "feed-key $1 $2"
     # The directive always parses; whether hunter took the key (not sealed,
     # and the name had no other key) is in its list.
-    pk=$(printf '%s' "$2" | tr 'A-F' 'a-f')
-    grep -qx "key $1 $pk" "$FEEDPROC" \
+    # There it is by the SHA-384 of its bytes.
+    sum=$(printf '%s' "$2" | base64 -d 2>/dev/null | sha384 | cut -d' ' -f1)
+    grep -qx "key $1 $sum" "$FEEDPROC" \
         || die "hunter refused key $1 (sealed, or $1 already has another key; see '$0 events')"
     touch "$KEYS"
-    grep -qx "feed-key $1 $pk" "$KEYS" || printf 'feed-key %s %s\n' "$1" "$pk" >> "$KEYS"
+    grep -qxF "feed-key $1 $2" "$KEYS" || printf 'feed-key %s %s\n' "$1" "$2" >> "$KEYS"
     echo "hunterctl: key $1 trusted (and in $KEYS for the next boot)"
     ;;
 canary)
@@ -853,11 +865,13 @@ hash)
     for f in "$@"; do
         real=$(readlink -f -- "$f") || die "cannot resolve $f"
         [ -f "$real" ] || die "not a file: $f"
-        sum=$(sha256sum -- "$real" | cut -d' ' -f1) || die "cannot hash $real"
+        sum=$(sha384 < "$real" | cut -d' ' -f1)
+        [ "${#sum}" = 96 ] || die "cannot hash $real"
         # Replace an earlier pin of the same file rather than stacking a
         # second, stale line under it.
-        # (A sha256sum line is 64 hex digits, two spaces, then the path.)
-        awk -v p="$real" 'substr($0, 67) != p' "$tmp" > "$tmp.new"
+        # (A line is 96 hex digits, or the 64 of a SHA-256 from before, then
+        # two characters, then the path.)
+        awk -v p="$real" '{ f = $0; sub(/^[0-9a-fA-F]+ [ *]/, "", f) } f != p' "$tmp" > "$tmp.new"
         printf '%s  %s\n' "$sum" "$real" >> "$tmp.new"
         mv "$tmp.new" "$tmp"
         script="${script}hash $sum  $real
@@ -869,7 +883,18 @@ hash)
     ;;
 verify)
     [ -r "$HASHES" ] || die "no $HASHES"
-    sha256sum -c "$HASHES"
+    # Pins are SHA-384; those made before December 2026, SHA-256.
+    rc=0
+    for n in 96 64; do
+        sums=$(grep -E "^[0-9a-fA-F]{$n} [ *]" "$HASHES") || continue
+        if [ "$n" = 64 ]; then
+            printf '%s\n' "$sums" | sha256sum -c - || rc=1
+            echo "hunterctl: $(printf '%s\n' "$sums" | grep -c .) pin(s) are SHA-256; '$0 hash <file>' makes them SHA-384" >&2
+        else
+            printf '%s\n' "$sums" | sha384 -c - || rc=1
+        fi
+    done
+    exit "$rc"
     ;;
 boot)
     [ -r "$BOOTPROC" ] || die "$BOOTPROC not found: this kernel's hunter has no boot integrity"
