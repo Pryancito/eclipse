@@ -76,6 +76,9 @@ const AJENOS: &[&str] = &["vendor/", "smoltcp/"];
 /// 4750 (master rojo en este test para todo el arbol), y sacar sus catorce
 /// `#[cfg(test)] mod X { ... }` de primer nivel a `file/X.rs` lo dejo en 3860
 /// sin tocar una linea de produccion. Ya no puede volver.
+/// El 17-dic-2026 los cambios de DRM lo llevaron a 4009: el brazo de
+/// `SYNCOBJ_EVENTFD` salio a `file/syncobj_fd.rs`, junto al struct que lee,
+/// y quedo en 3879.
 const PASADOS: &[(&str, usize)] = &[
     // 15000: subido el 25-oct-2026 por la tanda del cliente del RM por
     // contexto, que lleva el `ctx_idx` a los ocho sitios que liberan un handle
@@ -148,6 +151,10 @@ const PASADOS: &[(&str, usize)] = &[
     // 7000: master llego a 6753 con el techo en 6750, asi que el trinquete
     // estaba rojo antes de esta tanda y no por ella. 7250: la busqueda por
     // tarjeta del nodo (multi-GPU) lo dejo en 7025; mismo caso que drm.rs.
+    // 17-dic-2026: los cambios de DRM lo dejaron en 7308 (master rojo aqui).
+    // No se subio el techo: el ABI de los syncobj (numeros de ioctl, structs
+    // `#[repr(C)]` y sus flags) salio tal cual a `drm_scheme/syncobj_abi.rs`
+    // y quedo en 7154.
     ("linux-object/src/fs/devfs/drm_scheme.rs", 7250),
     ("linux-object/src/fs/procfs.rs", 6500),
     // Subido el 14-oct y otra vez el 16; lo que toca es partirlo, ver arriba.
