@@ -92,7 +92,11 @@ fn an_empty_exec_whose_wait_never_lands_is_eio_after_ten_seconds_and_signals_not
         "the fence never landed"
     );
     drop(tick);
-    assert_eq!(syncobj::query(out), Some(0), "nothing signaled");
+    assert_eq!(
+        syncobj::query(out),
+        Some(1),
+        "released as errored, nothing submitted"
+    );
     let dmesg = take_dmesg();
     assert!(
         dmesg.iter().any(|(_, l)| l.contains(

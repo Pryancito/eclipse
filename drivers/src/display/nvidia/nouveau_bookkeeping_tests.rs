@@ -3048,7 +3048,7 @@ fn exec_failures_of_the_ring_are_eio_and_only_a_lost_fence_wedges_the_context_un
         "the same with a fence on the last push"
     );
     assert_eq!(FAKE_RM.lock().submits.len(), 6);
-    assert_eq!(syncobj::query(out), Some(0));
+    assert_eq!(syncobj::query(out), Some(1), "released as errored");
     // The ring is full: EIO too, and the fence was never asked for.
     FAKE_RM.lock().ring_full = true;
     assert_eq!(
@@ -3056,7 +3056,7 @@ fn exec_failures_of_the_ring_are_eio_and_only_a_lost_fence_wedges_the_context_un
         Err(nv::EIO)
     );
     FAKE_RM.lock().ring_full = false;
-    assert_eq!(syncobj::query(out), Some(0));
+    assert_eq!(syncobj::query(out), Some(1), "released as errored");
     assert!(!nv::ctx_is_wedged(1), "a refused submit is not a hang");
     assert_eq!(
         exec(&gpu, A, ch, &[push(PUSH_VA, 16)], &[], &[sync(out)]),
@@ -3075,7 +3075,7 @@ fn exec_failures_of_the_ring_are_eio_and_only_a_lost_fence_wedges_the_context_un
     );
     crate::nvme::nvme_queue::test_clock::set_auto_advance(0);
     FAKE_RM.lock().fence_stalls = false;
-    assert_eq!(syncobj::query(out), Some(1), "not signaled");
+    assert_eq!(syncobj::query(out), Some(2), "released as errored");
     assert!(nv::ctx_is_wedged(1));
     let before = FAKE_RM.lock().calls.len();
     assert_eq!(
@@ -3889,7 +3889,11 @@ fn a_full_ring_waits_for_the_gpu_and_one_that_never_drains_is_eio_and_wedges_the
     test_clock::set_auto_advance(0);
     assert!(nv::ctx_is_wedged(1));
     assert_eq!(userd(&c), (0, 127), "nothing was written over the ring");
-    assert_eq!(syncobj::query(out), Some(0), "and nothing was attached");
+    assert_eq!(
+        syncobj::query(out),
+        Some(1),
+        "nothing attached: released as errored"
+    );
     assert!(!syncobj::has_pending());
     // The GPU catching up later does not unlatch the context.
     assert_eq!(run_gpu(1).len(), 127);
@@ -5972,7 +5976,7 @@ fn an_import_over_a_semaphore_an_exec_just_signaled_replaces_the_fence_the_ring_
     test_clock::set_auto_advance(0);
     assert!(!has_chan(2), "B's ring was never opened");
     assert_eq!(peer_maps_made(), 0, "no fence of A's to acquire");
-    assert_eq!(syncobj::query(out), Some(0));
+    assert_eq!(syncobj::query(out), Some(1), "released as errored");
     // The release arrives: the semaphore follows its source and B goes.
     assert!(syncobj::signal(release));
     assert_eq!(syncobj::query(sem), Some(1));
@@ -6946,7 +6950,7 @@ fn a_merge_whose_other_half_cannot_be_mapped_waits_on_the_cpu_as_a_whole() {
     );
     let b = chan(2);
     assert_eq!(userd(&b), (0, 2), "only the render: nothing was submitted");
-    assert_eq!(syncobj::query(out), Some(0));
+    assert_eq!(syncobj::query(out), Some(1), "released as errored");
     assert_eq!(run_gpu(2).len(), 2);
     assert_eq!(run_gpu(1).len(), 3);
     assert_eq!(syncobj::query(merged), Some(1));
@@ -9409,6 +9413,8 @@ mod gem_tests;
 /// own file, same reason.
 mod vm_bind_tests;
 
+/// A run-time `EXEC` failure releases its signals (`exec_fail`).
+mod exec_fail_tests;
 /// The EXEC arms (waits, sigs, the job's deps): same harness, own file,
 /// same reason.
 mod exec_tests;

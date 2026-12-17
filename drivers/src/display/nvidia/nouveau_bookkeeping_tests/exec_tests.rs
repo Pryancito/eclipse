@@ -260,7 +260,7 @@ fn an_exec_wait_reached_only_by_a_timed_out_fence_is_eio_whichever_clock_ticks_f
         !has_chan(2),
         "nothing on B's ring: it was never even prepared"
     );
-    assert_eq!(syncobj::query(out), Some(0));
+    assert_eq!(syncobj::query(out), Some(1), "released as errored");
     // The same through a merge whose other half is genuine.
     let ok = syncobj::create(false);
     assert_eq!(
@@ -293,7 +293,7 @@ fn an_exec_wait_reached_only_by_a_timed_out_fence_is_eio_whichever_clock_ticks_f
         exec(&gpu, B, ch_b, &[], &[sync(rel)], &[sync(out)]),
         Err(nv::EIO)
     );
-    assert_eq!(syncobj::query(out), Some(0));
+    assert_eq!(syncobj::query(out), Some(1));
     // The probe with a half the GPU could ACQUIRE (B's own fence in
     // flight): the dead half still decides, before anything is queued.
     let ok2 = syncobj::create(false);
@@ -311,7 +311,7 @@ fn an_exec_wait_reached_only_by_a_timed_out_fence_is_eio_whichever_clock_ticks_f
         (2, 4),
         "no acquire and no fence went onto the ring"
     );
-    assert_eq!(syncobj::query(out), Some(0));
+    assert_eq!(syncobj::query(out), Some(1));
     assert_eq!(run_gpu(2).len(), 2);
     assert_eq!(syncobj::query(ok2), Some(1));
     // A point reached for real before the one that timed out stays good:
@@ -395,7 +395,7 @@ fn an_exec_wait_reached_only_by_a_timed_out_fence_is_eio_whichever_clock_ticks_f
     );
     test_clock::set_auto_advance(0);
     assert_eq!(userd(&b), (8, 8), "still nothing new on B's ring");
-    assert_eq!(syncobj::query(out2), Some(0));
+    assert_eq!(syncobj::query(out2), Some(1), "released as errored");
     assert_eq!(syncobj::query(rel2), Some(1), "given up on, as before");
     for h in [rel, out, ok, ok2, merged, tl, rel2, out2] {
         assert!(syncobj::destroy(h));
