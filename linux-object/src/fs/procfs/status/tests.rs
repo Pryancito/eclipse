@@ -168,6 +168,8 @@ fn the_file_has_linux_s_lines_in_linux_s_order() {
             "CapBnd",
             "CapAmb",
             "NoNewPrivs",
+            "Seccomp",
+            "Seccomp_filters",
             "Speculation_Store_Bypass",
             "SpeculationIndirectBranch",
             "Cpus_allowed",

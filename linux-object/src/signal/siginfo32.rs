@@ -46,9 +46,8 @@ const NATIVE_FIELDS_AT: usize = 16;
 /// Which member of `_sifields` a `siginfo_t` carries.
 ///
 /// Linux's `enum siginfo_layout`, with the members this kernel builds. The
-/// ones it never produces (`SIL_FAULT_MCEERR`, `SIL_SYS`) are deliberately
-/// absent rather than guessed at: a layout nothing writes is a conversion
-/// nothing can test.
+/// one it never produces (`SIL_FAULT_MCEERR`) is deliberately absent rather
+/// than guessed at: a layout nothing writes is a conversion nothing can test.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SiginfoLayout {
     /// `_kill`: `si_pid`, `si_uid`. Two `int`s, so only the offset moves.
@@ -65,6 +64,9 @@ pub enum SiginfoLayout {
     /// `_sigpoll`: `si_band`, a `long`, which halves like a pointer, and
     /// `si_fd`. What an `O_ASYNC` file's `F_SETSIG` signal carries.
     Poll,
+    /// `_sigsys`: `si_call_addr`, a pointer, then `si_syscall` and
+    /// `si_arch`. What a seccomp filter's trap carries.
+    Sys,
 }
 
 /// Which member of the union `(si_signo, si_code)` says is live.
@@ -92,6 +94,9 @@ pub fn siginfo_layout(signo: i32, code: SignalCode) -> SiginfoLayout {
         || signo == Signal::SIGTRAP as i32
     {
         return SiginfoLayout::Fault;
+    }
+    if signo == Signal::SIGSYS as i32 && code == SignalCode::SYS_SECCOMP {
+        return SiginfoLayout::Sys;
     }
     // `SIGIO`, and a real-time signal, with a `POLL_*` code: Linux's filter
     // gives `SIGPOLL` `SIL_POLL` up to `NSIGPOLL`, and a signal past the
@@ -126,6 +131,7 @@ impl SiginfoLayout {
             SiginfoLayout::Fault => &[PTR],
             SiginfoLayout::Rt => &[INT, INT, PTR],
             SiginfoLayout::Poll => &[PTR, INT],
+            SiginfoLayout::Sys => &[PTR, INT, INT],
         }
     }
 }

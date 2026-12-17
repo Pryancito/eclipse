@@ -23,6 +23,7 @@ pub mod cpu_trace;
 pub mod deadline;
 pub mod dma_pin;
 pub mod dma_quarantine;
+pub mod drbg;
 pub mod fault_diag;
 pub mod fault_slots;
 pub mod getcpu;

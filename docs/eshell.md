@@ -49,7 +49,7 @@ cliente, `lunarpanel --eshell` tras el envoltorio `/usr/local/bin/eshell`.
 - **Una máquina ya comprometida**: quien es root en un extremo lee la
   terminal en claro. eshell no aísla a root de sí mismo.
 - **El azar**: las llaves son tan imprevisibles como `/dev/urandom`
-  (ChaCha20 en el núcleo desde #3058; RDSEED/RDRAND donde los hay).
+  (en el núcleo, CTR_DRBG de NIST con AES-256; RDSEED/RDRAND donde los hay).
 - **Ocultar que hay tráfico**: quién habla con quién, cuándo y cuánto se ve
   en la red.
 - **Errores en las bibliotecas**: se usan las de RustCrypto (`ml-kem`,

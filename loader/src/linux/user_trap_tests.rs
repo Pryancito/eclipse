@@ -584,3 +584,9 @@ fn the_report_does_not_read_the_code_at_an_address_nobody_mapped() {
     }
     with_a_linux_thread(body);
 }
+
+/// The question every syscall is asked before it is made. Here, for this
+/// file's fixture.
+#[cfg(target_arch = "x86_64")]
+#[path = "seccomp_tests.rs"]
+mod seccomp_tests;

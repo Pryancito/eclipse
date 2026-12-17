@@ -40,6 +40,7 @@ pub mod loader;
 pub mod net;
 pub mod perf;
 pub mod process;
+pub mod seccomp;
 pub mod signal;
 pub mod sync;
 pub mod syscall_stats;

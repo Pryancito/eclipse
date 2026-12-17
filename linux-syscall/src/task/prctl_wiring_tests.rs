@@ -4,7 +4,7 @@
 //! reason this file exists: `sys_prctl` used to answer `Ok(0)` to EVERY
 //! option it did not know. A program asking `PR_GET_SECCOMP` was told
 //! "not in seccomp mode"; one asking `PR_SET_SECCOMP` was told its filter
-//! had been installed. Both are lies a hardening library acts on.
+//! had been installed, with no filter to install. Both are lies a hardening library acts on.
 //!
 //! The argument gates are covered where they live -- `prctl_arg_tests`,
 //! `keepcaps_tests`, `comm_from_path_tests` -- so what is left is the
@@ -134,7 +134,8 @@ fn an_option_this_kernel_does_not_know_is_einval_and_never_a_quiet_zero() {
     // get wrong, because answering 0 makes every `prctl` "work".
     // `PR_SET_SECCOMP` answering 0 tells a hardening library its filter
     // is installed, and from then on it trusts the sandbox it does not
-    // have.
+    // have. There is one to have now (`super::seccomp`), and a mode there
+    // is not is still refused.
     let proc = a_process(47_141, "prctl-unknown");
     on_a_thread(&proc, move |sys| {
         Box::pin(async move {
@@ -144,14 +145,14 @@ fn an_option_this_kernel_does_not_know_is_einval_and_never_a_quiet_zero() {
                 "an unknown prctl option was accepted"
             );
             assert_eq!(
-                sys.sys_prctl(PR_SET_SECCOMP, 1, 0, 0, 0),
+                sys.sys_prctl(PR_SET_SECCOMP, 3, 0, 0, 0),
                 Err(LxError::EINVAL),
-                "this kernel said it had installed a seccomp filter"
+                "this kernel said it had installed a seccomp mode there is not"
             );
             assert_eq!(
                 sys.sys_prctl(PR_GET_SECCOMP, 0, 0, 0, 0),
-                Err(LxError::EINVAL),
-                "this kernel answered a seccomp mode"
+                Ok(0),
+                "a refused set_seccomp put the thread in a mode"
             );
         })
     });

@@ -1,4 +1,4 @@
-//! Exec integrity: SHA-256 appraisal of the image about to run, against a set
+//! Exec integrity: SHA-384 appraisal of the image about to run, against a set
 //! of digests the operator pinned (IMA-style, without the TPM).
 //!
 //! The exec domain answers *where* a program may run from and *which* names
@@ -30,6 +30,15 @@
 //! The kernel's own image cache hands the same VMO to every exec of an
 //! unchanged binary, so a shell running `ls` a thousand times hashes it once.
 //!
+//! ## Which hash
+//!
+//! SHA-384, the one CNSA 2.0 asks for, is what `hunterctl hash` pins. A
+//! SHA-256 pin, what it wrote before, is still honoured ([`Pin`]): under
+//! `require-hash` an upgrade that forgot them would leave the machine unable
+//! to run anything. The antivirus goes on matching files by SHA-256
+//! ([`Digest`]), which is how the world names malware, and so does the boot,
+//! which is measured by rboot.
+//!
 //! ## Names
 //!
 //! A program is looked up by every name the caller passes, canonicalized: the
@@ -46,13 +55,64 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use lock::Mutex;
-use sha2::{Digest as _, Sha256};
+use sha2::{Sha256, Sha384};
 
 use crate::event_log::{record, Severity};
 use crate::policy::{self, Mode};
 
 /// A SHA-256 digest.
 pub type Digest = [u8; 32];
+
+/// The digest a program is pinned to. Which hash it is shows in its length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pin {
+    /// What pins are made with.
+    Sha384([u8; 48]),
+    /// What they were made with.
+    Sha256(Digest),
+}
+
+impl Pin {
+    /// 96 hex digits, or 64, in either case.
+    pub fn parse(s: &str) -> Option<Pin> {
+        if s.len() == 96 {
+            // 32 bytes and 16, the second filled up to be read as the first.
+            let (head, tail) = (s.get(..64)?, s.get(64..)?);
+            let (head, tail) = (parse_hex(head)?, parse_hex(&format!("{tail:0<64}"))?);
+            let mut d = [0u8; 48];
+            d[..32].copy_from_slice(&head);
+            d[32..].copy_from_slice(&tail[..16]);
+            return Some(Pin::Sha384(d));
+        }
+        parse_hex(s).map(Pin::Sha256)
+    }
+
+    /// Lower-case hex, for the audit trail.
+    pub fn to_hex(&self) -> String {
+        let d: &[u8] = match self {
+            Pin::Sha384(d) => d,
+            Pin::Sha256(d) => d,
+        };
+        d.iter().map(|b| format!("{:02x}", b)).collect()
+    }
+
+    /// The name of the hash.
+    fn hash(&self) -> &'static str {
+        match self {
+            Pin::Sha384(_) => "SHA-384",
+            Pin::Sha256(_) => "SHA-256",
+        }
+    }
+
+    /// The digest of an image, by the same hash as this one (see
+    /// [`sha256_image`] for `read`).
+    fn of_image(&self, len: usize, read: &mut dyn FnMut(usize, &mut [u8]) -> bool) -> Option<Pin> {
+        match self {
+            Pin::Sha384(_) => digest_image::<Sha384>(len, read).map(|d| Pin::Sha384(d.into())),
+            Pin::Sha256(_) => sha256_image(len, read).map(Pin::Sha256),
+        }
+    }
+}
 
 /// Cap on pinned digests, bounding kernel memory against a runaway list.
 const MAX_HASHES: usize = 65_536;
@@ -67,9 +127,10 @@ const CHUNK: usize = 64 * 1024;
 
 lazy_static::lazy_static! {
     /// Pinned digests by canonical program path.
-    static ref HASHES: Mutex<BTreeMap<String, Digest>> = Mutex::new(BTreeMap::new());
-    /// Digests already computed, by image (kernel object) id.
-    static ref CACHE: Mutex<BTreeMap<u64, Digest>> = Mutex::new(BTreeMap::new());
+    static ref HASHES: Mutex<BTreeMap<String, Pin>> = Mutex::new(BTreeMap::new());
+    /// Digests already computed, by image (kernel object) id and hash: an
+    /// image is hashed twice only if it is pinned both ways.
+    static ref CACHE: Mutex<BTreeMap<(u64, &'static str), Pin>> = Mutex::new(BTreeMap::new());
 }
 
 /// Whether a program with no pinned digest is a violation too.
@@ -105,19 +166,20 @@ pub fn parse_hex(s: &str) -> Option<Digest> {
     Some(out)
 }
 
-/// Parses one line of `sha256sum` output -- `<hex>  <path>`, or `<hex> *<path>`
+/// Parses one line of `sha384sum` output -- `<hex>  <path>`, or `<hex> *<path>`
 /// in binary mode -- which is the format of `/etc/hunter/hashes`, so the file
-/// can be written by `sha256sum` itself. `Ok(None)` for a blank line or a
+/// can be written by `sha384sum` itself, or by `sha256sum` (see [`Pin`]). `Ok(None)` for a blank line or a
 /// comment.
-pub fn parse_sums_line(line: &str) -> Result<Option<(Digest, String)>, String> {
+pub fn parse_sums_line(line: &str) -> Result<Option<(Pin, String)>, String> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
         return Ok(None);
     }
     let (hex, rest) = line
         .split_once(char::is_whitespace)
-        .ok_or_else(|| format!("expected '<sha256> <path>': {}", line))?;
-    let digest = parse_hex(hex).ok_or_else(|| format!("not a SHA-256 digest: {}", hex))?;
+        .ok_or_else(|| format!("expected '<sha384> <path>': {}", line))?;
+    let digest =
+        Pin::parse(hex).ok_or_else(|| format!("not a SHA-384 or SHA-256 digest: {}", hex))?;
     let path = rest.trim_start();
     let path = path.strip_prefix('*').unwrap_or(path);
     if !path.starts_with('/') {
@@ -131,7 +193,7 @@ pub fn parse_sums_line(line: &str) -> Result<Option<(Digest, String)>, String> {
 /// Gated by the tighten-only latch whatever it replaces: a new pin under
 /// `require-hash` admits a program, and a changed one admits different bytes
 /// under an old name -- both relax the policy.
-pub fn add_exec_hash(path: &str, digest: Digest) {
+pub fn add_exec_hash(path: &str, digest: Pin) {
     if !policy::allow_relaxing("pin exec hash") {
         return;
     }
@@ -156,7 +218,7 @@ pub fn add_exec_hash(path: &str, digest: Digest) {
             Severity::Notice,
             "CONTROL",
             "CONFIG",
-            format!("exec hash pinned: {} {}", to_hex(&digest), canon),
+            format!("exec hash pinned: {} {}", digest.to_hex(), canon),
         );
     }
 }
@@ -167,7 +229,7 @@ pub fn exec_hash_count() -> usize {
 }
 
 /// The digest pinned for `path`, if any.
-pub fn pinned(path: &str) -> Option<Digest> {
+pub fn pinned(path: &str) -> Option<Pin> {
     HASHES.lock().get(&policy::canonicalize(path)).copied()
 }
 
@@ -195,7 +257,14 @@ pub fn require_hash() -> bool {
 /// SHA-256 of an image of `len` bytes, read through `read(offset, buf)`,
 /// which fills `buf` from `offset` and answers whether it could.
 pub fn sha256_image(len: usize, read: &mut dyn FnMut(usize, &mut [u8]) -> bool) -> Option<Digest> {
-    let mut hasher = Sha256::new();
+    digest_image::<Sha256>(len, read).map(Into::into)
+}
+
+fn digest_image<H: sha2::Digest>(
+    len: usize,
+    read: &mut dyn FnMut(usize, &mut [u8]) -> bool,
+) -> Option<sha2::digest::Output<H>> {
+    let mut hasher = H::new();
     let mut buf = vec![0u8; CHUNK.min(len.max(1))];
     let mut off = 0;
     while off < len {
@@ -206,7 +275,7 @@ pub fn sha256_image(len: usize, read: &mut dyn FnMut(usize, &mut [u8]) -> bool) 
         hasher.update(&buf[..n]);
         off += n;
     }
-    Some(hasher.finalize().into())
+    Some(hasher.finalize())
 }
 
 /// The exec hook: appraises the image about to run.
@@ -225,7 +294,7 @@ pub fn check_exec_integrity(
     if mode == Mode::Off {
         return true;
     }
-    let expected: Vec<(String, Digest)> = {
+    let expected: Vec<(String, Pin)> = {
         let map = HASHES.lock();
         if map.is_empty() && !require_hash() {
             return true;
@@ -241,27 +310,28 @@ pub fn check_exec_integrity(
         if !require_hash() {
             return true;
         }
-        return violation(mode, format!("no pinned SHA-256 (require-hash): {}", shown));
+        return violation(mode, format!("no pinned digest (require-hash): {}", shown));
     }
-    let actual = match cached(image_id) {
-        Some(d) => d,
-        None => match sha256_image(len, read) {
-            Some(d) => {
-                remember(image_id, d);
-                d
-            }
-            None => return violation(mode, format!("image unreadable for hashing: {}", shown)),
-        },
-    };
     for (path, want) in &expected {
+        let actual = match cached(image_id, want.hash()) {
+            Some(d) => d,
+            None => match want.of_image(len, read) {
+                Some(d) => {
+                    remember(image_id, d);
+                    d
+                }
+                None => return violation(mode, format!("image unreadable for hashing: {}", shown)),
+            },
+        };
         if *want != actual {
             return violation(
                 mode,
                 format!(
-                    "SHA-256 mismatch: {} is {} but {} was pinned",
+                    "{} mismatch: {} is {} but {} was pinned",
+                    want.hash(),
                     path,
-                    to_hex(&actual),
-                    to_hex(want)
+                    actual.to_hex(),
+                    want.to_hex()
                 ),
             );
         }
@@ -269,14 +339,14 @@ pub fn check_exec_integrity(
     true
 }
 
-fn cached(image_id: u64) -> Option<Digest> {
+fn cached(image_id: u64, hash: &'static str) -> Option<Pin> {
     if image_id == 0 {
         return None;
     }
-    CACHE.lock().get(&image_id).copied()
+    CACHE.lock().get(&(image_id, hash)).copied()
 }
 
-fn remember(image_id: u64, d: Digest) {
+fn remember(image_id: u64, d: Pin) {
     if image_id == 0 {
         return;
     }
@@ -284,7 +354,7 @@ fn remember(image_id: u64, d: Digest) {
     if cache.len() >= MAX_CACHED {
         cache.pop_first();
     }
-    cache.insert(image_id, d);
+    cache.insert((image_id, d.hash()), d);
 }
 
 /// Records an integrity violation and answers whether the exec may proceed.
@@ -315,6 +385,14 @@ mod tests {
     /// SHA-256("abc"), FIPS 180-2 appendix B.1.
     const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
+    /// SHA-384("abc"), FIPS 180-2 appendix D.1.
+    const ABC384: &str = "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed\
+                          8086072ba1e7cc2358baeca134c825a7";
+
+    fn pin(hex: &str) -> Pin {
+        Pin::parse(hex).unwrap()
+    }
+
     fn reader(bytes: &'static [u8]) -> impl FnMut(usize, &mut [u8]) -> bool {
         move |off, buf| {
             buf.copy_from_slice(&bytes[off..off + buf.len()]);
@@ -336,11 +414,42 @@ mod tests {
     }
 
     #[test]
+    fn a_pin_is_sha384_or_the_sha256_it_was() {
+        for (hex, hash) in [(ABC384, "SHA-384"), (ABC, "SHA-256")] {
+            let p = pin(hex);
+            assert_eq!((p.hash(), p.to_hex().as_str()), (hash, hex));
+            assert_eq!(p.of_image(3, &mut reader(b"abc")), Some(p));
+            assert_eq!(pin(&hex.to_uppercase()), p);
+            assert!(Pin::parse(&hex[2..]).is_none());
+            assert!(Pin::parse(&hex.replace('c', "g")).is_none());
+        }
+        // 96 bytes that are not 96 digits, cut where a character is not.
+        assert!(Pin::parse(&"ñ".repeat(48)).is_none());
+    }
+
+    /// A machine upgraded with its old pins and one new: each is asked by
+    /// its own hash, and the cache does not answer one with the other.
+    #[test]
+    fn both_kinds_of_pin_hold_at_once() {
+        let _g = crate::test_globals::lock();
+        policy::reset_for_test();
+        policy::set_integrity_mode(Mode::Enforce);
+        add_exec_hash("/bin/old", pin(ABC));
+        add_exec_hash("/bin/new", pin(ABC384));
+        for _ in 0..2 {
+            assert!(check(&["/bin/old", "/bin/new"], 77, b"abc"));
+            assert!(!check(&["/bin/new"], 78, b"abd"));
+            assert!(!check(&["/bin/old"], 78, b"abd"));
+        }
+        policy::reset_for_test();
+    }
+
+    #[test]
     fn sha256sum_lines_parse_in_both_modes() {
         let text = format!("{}  /bin/abc", ABC);
         assert_eq!(
             parse_sums_line(&text).unwrap(),
-            Some((parse_hex(ABC).unwrap(), String::from("/bin/abc")))
+            Some((pin(ABC), String::from("/bin/abc")))
         );
         let binary = format!("{} */bin/abc", ABC);
         assert_eq!(
@@ -371,7 +480,7 @@ mod tests {
     fn a_pinned_program_runs_only_with_its_own_bytes() {
         let _g = crate::test_globals::lock();
         policy::reset_for_test();
-        add_exec_hash("/bin/abc", parse_hex(ABC).unwrap());
+        add_exec_hash("/bin/abc", pin(ABC));
 
         assert!(check(&["/bin/abc"], 0, b"abc"));
         // Report: a swapped binary is recorded but still runs.
@@ -394,7 +503,7 @@ mod tests {
         policy::set_integrity_mode(Mode::Enforce);
         set_require_hash(true);
         assert!(!check(&["/bin/other"], 0, b"anything"));
-        add_exec_hash("/bin/abc", parse_hex(ABC).unwrap());
+        add_exec_hash("/bin/abc", pin(ABC));
         assert!(check(&["/bin/abc"], 0, b"abc"));
         policy::reset_for_test();
     }
@@ -404,7 +513,7 @@ mod tests {
         let _g = crate::test_globals::lock();
         policy::reset_for_test();
         policy::set_integrity_mode(Mode::Enforce);
-        add_exec_hash("/bin/abc", parse_hex(ABC).unwrap());
+        add_exec_hash("/bin/abc", pin(ABC));
         let mut reads = 0;
         let mut count = |off: usize, buf: &mut [u8]| {
             reads += 1;
@@ -422,7 +531,7 @@ mod tests {
         let _g = crate::test_globals::lock();
         policy::reset_for_test();
         policy::set_integrity_mode(Mode::Enforce);
-        add_exec_hash("/bin/abc", parse_hex(ABC).unwrap());
+        add_exec_hash("/bin/abc", pin(ABC));
         assert!(!check_exec_integrity(&["/bin/abc"], 0, 3, &mut |_, _| {
             false
         }));
@@ -435,7 +544,7 @@ mod tests {
         policy::reset_for_test();
         set_require_hash(true);
         policy::seal_tighten_only();
-        add_exec_hash("/bin/abc", parse_hex(ABC).unwrap());
+        add_exec_hash("/bin/abc", pin(ABC));
         assert_eq!(
             exec_hash_count(),
             0,

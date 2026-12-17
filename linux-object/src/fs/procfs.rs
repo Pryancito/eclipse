@@ -1890,7 +1890,7 @@ impl INode for ProcSysKernelDirINode {
         })
     }
     fn metadata(&self) -> Result<Metadata> {
-        Ok(dir_metadata(41, 1))
+        Ok(dir_metadata(41, 2))
     }
     fn as_any_ref(&self) -> &dyn Any {
         self
@@ -1916,6 +1916,7 @@ impl INode for ProcSysKernelDirINode {
             "overflowuid" => Ok(PROC_SYS_OVERFLOWUID.clone()),
             "overflowgid" => Ok(PROC_SYS_OVERFLOWGID.clone()),
             "random" => Ok(PROC_SYS_KERNEL_RANDOM_DIR.clone()),
+            "seccomp" => Ok(PROC_SYS_KERNEL_SECCOMP_DIR.clone()),
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -1936,6 +1937,7 @@ impl INode for ProcSysKernelDirINode {
             12 => Ok("overflowuid".into()),
             13 => Ok("overflowgid".into()),
             14 => Ok("random".into()),
+            15 => Ok("seccomp".into()),
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -1984,6 +1986,52 @@ impl INode for ProcSysKernelRandomDirINode {
             1 => Ok("..".into()),
             2 => Ok("boot_id".into()),
             3 => Ok("uuid".into()),
+            _ => Err(FsError::EntryNotFound),
+        }
+    }
+}
+
+/// `/proc/sys/kernel/seccomp` — `actions_avail`, what a filter may answer.
+/// No `actions_logged`: nothing chooses here what is written down.
+struct ProcSysKernelSeccompDirINode;
+
+impl INode for ProcSysKernelSeccompDirINode {
+    fn read_at(&self, _offset: usize, _buf: &mut [u8]) -> Result<usize> {
+        Ok(0)
+    }
+    fn write_at(&self, _offset: usize, _buf: &[u8]) -> Result<usize> {
+        Err(FsError::NotSupported)
+    }
+    fn poll(&self) -> Result<PollStatus> {
+        Ok(PollStatus {
+            read: true,
+            write: false,
+            error: false,
+            hangup: false,
+        })
+    }
+    fn metadata(&self) -> Result<Metadata> {
+        Ok(dir_metadata(114, 0))
+    }
+    fn as_any_ref(&self) -> &dyn Any {
+        self
+    }
+    fn fs(&self) -> Arc<dyn FileSystem> {
+        Arc::new(ProcFS)
+    }
+    fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
+        match name {
+            "." => Ok(PROC_SYS_KERNEL_SECCOMP_DIR.clone()),
+            ".." => Ok(PROC_SYS_KERNEL_DIR.clone()),
+            "actions_avail" => Ok(PROC_SYS_SECCOMP_ACTIONS.clone()),
+            _ => Err(FsError::EntryNotFound),
+        }
+    }
+    fn get_entry(&self, id: usize) -> Result<String> {
+        match id {
+            0 => Ok(".".into()),
+            1 => Ok("..".into()),
+            2 => Ok("actions_avail".into()),
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -2469,6 +2517,10 @@ fn proc_sys_threads_max_content() -> String {
 /// decodes every image format through out-of-process glycin loaders, glycin
 /// runs each loader under bwrap, so no bwrap meant no PNG decoding, and
 /// libwnck `g_assert`s on the NULL pixbuf instead of degrading.
+fn proc_sys_seccomp_actions_content() -> String {
+    format!("{}\n", crate::seccomp::ACTIONS_AVAIL)
+}
+
 fn proc_sys_overflowuid_content() -> String {
     String::from("65534\n")
 }
@@ -4839,6 +4891,12 @@ lazy_static! {
         generate: proc_sys_overflowgid_content,
     }));
     static ref PROC_SYS_KERNEL_RANDOM_DIR: Arc<dyn INode> = Arc::new(ProcSysKernelRandomDirINode);
+    static ref PROC_SYS_KERNEL_SECCOMP_DIR: Arc<dyn INode> = Arc::new(ProcSysKernelSeccompDirINode);
+    static ref PROC_SYS_SECCOMP_ACTIONS: Arc<dyn INode> =
+        Arc::new(ProcSysValueINode(ProcSeqINode {
+            inode: 115,
+            generate: proc_sys_seccomp_actions_content,
+        }));
     static ref PROC_SYS_BOOT_ID: Arc<dyn INode> = Arc::new(ProcSysValueINode(ProcSeqINode {
         inode: 60,
         generate: proc_sys_boot_id_content,
@@ -5430,8 +5488,8 @@ mod dir_shape_tests {
                 .metadata()
                 .unwrap()
                 .nlinks,
-            3,
-            "/proc/sys/kernel holds random"
+            4,
+            "/proc/sys/kernel holds random and seccomp"
         );
         assert_eq!(
             PROC_SYS_DIR.find("vm").unwrap().metadata().unwrap().nlinks,

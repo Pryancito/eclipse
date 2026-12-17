@@ -48,7 +48,7 @@ client is `lunarpanel --eshell` behind the wrapper `/usr/local/bin/eshell`.
 - **A machine already compromised**: root on either end reads the terminal
   in the clear. eshell does not isolate root from itself.
 - **Randomness**: the keys are as unpredictable as `/dev/urandom`
-  (ChaCha20 in the kernel since #3058; RDSEED/RDRAND where present).
+  (in the kernel, NIST's CTR_DRBG with AES-256; RDSEED/RDRAND where present).
 - **Hiding that there is traffic**: who talks to whom, when and how much is
   visible on the network.
 - **Library bugs**: RustCrypto's are used (`ml-kem`, `ml-dsa`, `sha2`,

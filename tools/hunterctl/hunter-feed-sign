@@ -2,12 +2,12 @@
 # hunter-feed-sign -- the publisher's side of hunter's signed signature feeds.
 #
 # Runs on the machine that builds and serves a feed (any Linux or macOS box
-# with OpenSSL 3), NOT on Eclipse OS: the private key must never be on the
+# with OpenSSL 3.5 or later), NOT on Eclipse OS: the private key must never be on the
 # systems that trust it. Eclipse OS only verifies (in the kernel, see
 # hunter/src/feed.rs); this script only signs.
 #
 #   hunter-feed-sign keygen <key.pem> <keyname>
-#                       new Ed25519 key; prints the line to trust it with
+#                       new ML-DSA-87 key; prints the line to trust it with
 #   hunter-feed-sign pubkey <key.pem> <keyname>
 #                       print that line again
 #   hunter-feed-sign sign <key.pem> <keyname> <feed> <file> [serial]
@@ -23,17 +23,20 @@
 #       | hunter-feed-sign from-sha256 MalwareBazaar.Signed > recent
 #   hunter-feed-sign sign feeds.pem mirror MalwareBazaar.Signed recent
 #   # publish recent and recent.sig side by side, then on Eclipse OS:
-#   #   hunterctl trust-key mirror <hex printed by keygen>
+#   #   hunterctl trust-key mirror <base64 printed by keygen>
 #   #   echo 'sigs MalwareBazaar.Signed https://example.org/recent mirror' >> /etc/hunter/feeds
 #
 # The signed header (see hunter/src/feed.rs for why each line is there):
 #
-#   hunter-feed-signature 1
+#   hunter-feed-signature 2
 #   feed <feed>
 #   serial <serial>
 #   key <keyname>
-#   sha256 <sha256 of the file>
-#   ed25519 <Ed25519 over the five lines above, newlines included>
+#   sha384 <sha384 of the file>
+#   ml-dsa-87 <ML-DSA-87 over the five lines above, newlines included>
+#
+# SHA-384 and ML-DSA-87 (FIPS 204) are what CNSA 2.0 asks for. The SHA-256s a
+# feed is made of are only names of files, the ones the world uses.
 
 set -e
 
@@ -56,13 +59,18 @@ check_name() {
     [ "${#1}" -le 64 ] || die "name longer than 64: $1"
 }
 
-hex() {
-    od -An -v -tx1 | tr -d ' \n'
+b64() {
+    openssl base64 -A
 }
 
+# Bytes of an ML-DSA-87 public key: the tail of its DER.
+PKLEN=2592
+
 pubkey() {
-    pk=$(openssl pkey -in "$1" -pubout -outform DER | tail -c 32 | hex) || die "cannot read $1"
-    [ "${#pk}" = 64 ] || die "$1 is not an Ed25519 key"
+    openssl pkey -in "$1" -noout -text 2>/dev/null | grep -qi '^ML-DSA-87 ' \
+        || die "$1 is not an ML-DSA-87 key (or OpenSSL is older than 3.5)"
+    pk=$(openssl pkey -in "$1" -pubout -outform DER | tail -c "$PKLEN" | b64)
+    [ "${#pk}" = 3456 ] || die "cannot read the public key of $1"
     echo "feed-key $2 $pk"
 }
 
@@ -73,9 +81,9 @@ keygen)
     [ $# -eq 2 ] || usage 1
     check_name "$2"
     [ -e "$1" ] && die "$1 exists; not overwriting a key"
-    (umask 077 && openssl genpkey -algorithm ed25519 -out "$1") || die "openssl genpkey failed (OpenSSL 3 needed)"
+    (umask 077 && openssl genpkey -algorithm ML-DSA-87 -out "$1") || die "openssl genpkey failed (OpenSSL 3.5 needed)"
     echo "# On every Eclipse OS that should trust this key (as root):" >&2
-    echo "#   hunterctl trust-key $2 <the hex below>" >&2
+    echo "#   hunterctl trust-key $2 <the base64 below>" >&2
     pubkey "$1" "$2"
     ;;
 pubkey)
@@ -94,13 +102,13 @@ sign)
     # out here than on every machine.
     bad=$(grep -nvE '^[[:space:]]*(#|$)|^(hash|bytes):[^:]+:.' "$file" | head -n 1) || true
     [ -z "$bad" ] || die "$file: not a hunter signature line: $bad"
-    sum=$(openssl dgst -sha256 -r "$file" | cut -d' ' -f1)
+    sum=$(openssl dgst -sha384 -r "$file" | cut -d' ' -f1)
     hdr=$(mktemp) && raw=$(mktemp) || die "mktemp failed"
     trap 'rm -f "$hdr" "$raw"' EXIT
-    printf 'hunter-feed-signature 1\nfeed %s\nserial %s\nkey %s\nsha256 %s\n' \
+    printf 'hunter-feed-signature 2\nfeed %s\nserial %s\nkey %s\nsha384 %s\n' \
         "$feed" "$serial" "$keyname" "$sum" > "$hdr"
     openssl pkeyutl -sign -inkey "$key" -rawin -in "$hdr" -out "$raw" || die "openssl pkeyutl failed"
-    { cat "$hdr"; printf 'ed25519 %s\n' "$(hex < "$raw")"; } > "$file.sig.new"
+    { cat "$hdr"; printf 'ml-dsa-87 %s\n' "$(b64 < "$raw")"; } > "$file.sig.new"
     mv "$file.sig.new" "$file.sig"
     echo "hunter-feed-sign: $file.sig: feed $feed serial $serial key $keyname"
     ;;

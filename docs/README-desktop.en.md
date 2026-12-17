@@ -603,12 +603,13 @@ searches every setting, in both languages. `lunarpanel --dump PATH:WxH
 
 ## SSH (OpenSSH)
 
-OpenSSH ships in the image (`openssh`, `openssh-keygen`) for talking to
+OpenSSH ships in the image (`openssh-client`, `openssh-server`) for talking to
 machines that are not Eclipse. `xtask/src/linux/ssh.rs` sets it up:
 
 - **Post-quantum session**: key exchange is only `mlkem768x25519-sha256`
   (ML-KEM-768 + X25519) or `sntrup761x25519-sha512`, on the server and the
   client. A server that speaks neither does not connect.
+- **AES-256-GCM and no other cipher**, the one OpenSSH and CNSA 2.0 share.
 - **Ed25519 keys only, never a password**: `PasswordAuthentication no`,
   `KbdInteractiveAuthentication no`.
 - **Server off by default**: `sshd.service.off`; the panel's Services page
@@ -620,7 +621,15 @@ machines that are not Eclipse. `xtask/src/linux/ssh.rs` sets it up:
 - **hunter**: `/etc/hunter/ports` expects sshd on 22 and the beacon on UDP
   5353 and TCP 5380, and `/etc/hunter/firewall` lets them listen.
 
-OpenSSH cannot meet CNSA 2.0 (it has no ML-KEM-1024 and no ML-DSA): between
+- **No `sshd` is a failure**: `eclipse-sshd` exits with an error when the
+  image has none, and the Services page shows it as given up; the reason is in
+  `/var/log/sshd.log`.
+- **Sandbox**: until it knows who is calling, `sshd` runs as the user `sshd`
+  inside a seccomp filter. Since OpenSSH 10.4 it serves nobody when the kernel
+  will not install it; `seccomp-probe` says whether this one does.
+
+OpenSSH cannot meet CNSA 2.0 (it has no ML-KEM-1024, and its post-quantum
+signature, since 10.6, is ML-DSA-44 with Ed25519, not ML-DSA-87): between
 Eclipse machines the channel is eshell.
 
 ## eshell (between Eclipse machines, CNSA 2.0)

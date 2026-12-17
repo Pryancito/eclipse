@@ -1,6 +1,8 @@
 use super::*;
 use alloc::string::ToString;
-use ed25519_compact::{KeyPair, Seed};
+use ml_dsa::signature::{Keypair, Signer};
+use ml_dsa::{Seed, SigningKey};
+use sha2::Sha256;
 
 fn reset() {
     policy::reset_for_test();
@@ -8,27 +10,50 @@ fn reset() {
     reset_for_test();
 }
 
+type KeyPair = SigningKey<MlDsa87>;
+
 fn keypair(n: u8) -> KeyPair {
-    KeyPair::from_seed(Seed::new([n; 32]))
+    KeyPair::from_seed(&Seed::from([n; 32]))
+}
+
+fn public(kp: &KeyPair) -> PublicKey {
+    kp.verifying_key().encode().to_vec()
 }
 
 fn trust(name: &str, kp: &KeyPair) {
-    assert!(add_key(name, *kp.pk));
+    assert!(add_key(name, public(kp)));
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in bytes.chunks(3) {
+        let n = (c[0] as u32) << 16
+            | (*c.get(1).unwrap_or(&0) as u32) << 8
+            | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            out.push(if i <= c.len() {
+                ABC[(n >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    out
 }
 
 /// A `.sig` for `body`, signed by `kp` the way `hunter-feed-sign` does it.
 fn sign(kp: &KeyPair, key: &str, feed: &str, serial: u64, body: &[u8]) -> String {
-    let sum: Digest = Sha256::digest(body).into();
     let header = format!(
-        "{}\nfeed {}\nserial {}\nkey {}\nsha256 {}\n",
+        "{}\nfeed {}\nserial {}\nkey {}\nsha384 {}\n",
         MAGIC,
         feed,
         serial,
         key,
-        hex(&sum)
+        fingerprint(body)
     );
-    let sig = kp.sk.sign(header.as_bytes(), None);
-    format!("{}ed25519 {}\n", header, hex(&sig[..]))
+    let sig = kp.sign(header.as_bytes()).encode();
+    format!("{}ml-dsa-87 {}\n", header, base64(&sig))
 }
 
 /// A feed line whose signature is the SHA-256 of `content`.
@@ -47,34 +72,47 @@ fn detects(content: &str) -> Option<String> {
     .unwrap()
 }
 
-/// Produced on a Linux host by `tools/hunterctl/hunter-feed-sign` (OpenSSL
-/// 3.0), so the kernel's verifier is checked against an independent signer,
-/// not only against itself.
+/// Made by OpenSSL (through Python's `cryptography`), so the kernel's
+/// verifier is checked against an independent signer, not only against the
+/// same library signing.
 #[test]
 fn a_feed_signed_by_openssl_verifies() {
     let _g = crate::test_globals::lock();
     reset();
-    let pk =
-        integrity::parse_hex("e894b9801690dba2c365a9fa5f12e2b3a6fb788668ad34e48eb50265a8d41970")
-            .unwrap();
-    assert!(add_key("test-pub", pk));
+    let pk = parse_key(include_str!("openssl.pub")).unwrap();
+    assert!(add_key("test-pub", pk.clone()));
     let body = b"# test feed\nbytes:0badc0de0badc0de:Test.Feed.OpenSSL\n";
-    let sig = "hunter-feed-signature 1\n\
-               feed Test.OpenSSL\n\
-               serial 2026102918\n\
-               key test-pub\n\
-               sha256 dd3e608fd711b9208ba628f956f5f0d831236d7672eefea0f889512ec24ad096\n\
-               ed25519 ced2469a3f2a230e8c54e87ca4baad393bee284842bc9912bc09e4bb59ce85319a6da1b5d218c8c8c3b5516c48446cc648866bdcf326ac19a6c68b9e2a7c6308\n";
+    let sig = include_str!("openssl.sig");
     let r = install("Test.OpenSSL", body, Some(sig), Install::Update, 0).unwrap();
     assert_eq!(r.total, 1);
-    assert!(render().contains("feed Test.OpenSSL serial=2026102918 key=test-pub signatures=1"));
+    assert!(render().contains("feed Test.OpenSSL serial=2026121701 key=test-pub signatures=1"));
     // One byte of the body changed, and nothing of it is believed.
     reset();
     assert!(add_key("test-pub", pk));
     let evil = b"# test feed\nbytes:0badc0de0badc0df:Test.Feed.OpenSSL\n";
     let e = install("Test.OpenSSL", evil, Some(sig), Install::Update, 0).unwrap_err();
-    assert!(e.contains("SHA-256"), "{}", e);
+    assert!(e.contains("SHA-384"), "{}", e);
     assert_eq!(av::stats().1, 0);
+}
+
+#[test]
+fn a_key_is_2592_bytes_in_the_one_base64_there_is_for_them() {
+    let good = base64(&public(&keypair(1)));
+    assert_eq!(parse_key(&good).unwrap(), public(&keypair(1)));
+    for bad in [
+        "",
+        &good[4..],
+        &good.replace(&good[..1], "-"),
+        &format!("{}AAAA", good),
+        "e894b9801690dba2c365a9fa5f12e2b3a6fb788668ad34e48eb50265a8d41970",
+    ] {
+        assert!(parse_key(bad).is_err());
+    }
+    // With padding: one spelling only, the spare bits zero.
+    assert_eq!(parse_base64("AAE=", 2), Some(alloc::vec![0, 1]));
+    assert_eq!(parse_base64("AAF=", 2), None);
+    assert_eq!(parse_base64("AA==", 2), None);
+    assert_eq!(parse_base64("A=E=", 2), None);
 }
 
 #[test]
@@ -290,7 +328,7 @@ fn once_sealed_no_signature_leaves() {
     assert!(detects("v1").is_some(), "kept until reboot");
     assert!(detects("v2").is_some());
     // And who is trusted is frozen too.
-    assert!(!add_key("late", *keypair(5).pk));
+    assert!(!add_key("late", public(&keypair(5))));
 }
 
 #[test]
@@ -310,9 +348,12 @@ fn a_key_name_keeps_its_first_key() {
     let _g = crate::test_globals::lock();
     reset();
     trust("pub", &keypair(6));
-    assert!(add_key("pub", *keypair(6).pk), "the same key again is fine");
-    assert!(!add_key("pub", *keypair(7).pk));
-    assert!(render().contains(&format!("key pub {}", hex(&*keypair(6).pk))));
+    assert!(
+        add_key("pub", public(&keypair(6))),
+        "the same key again is fine"
+    );
+    assert!(!add_key("pub", public(&keypair(7))));
+    assert!(render().contains(&format!("key pub {}", fingerprint(&public(&keypair(6))))));
 }
 
 #[test]
@@ -324,9 +365,9 @@ fn the_signature_file_is_read_one_way_only() {
         (parsed.feed.as_str(), parsed.serial, parsed.key.as_str()),
         ("Main", 7, "pub")
     );
-    assert_eq!(parsed.signed_len, good.rfind("ed25519 ").unwrap());
+    assert_eq!(parsed.signed_len, good.rfind("ml-dsa-87 ").unwrap());
     for bad in [
-        good.replace("hunter-feed-signature 1", "hunter-feed-signature 2"),
+        good.replace("hunter-feed-signature 2", "hunter-feed-signature 1"),
         good.replace("serial 7", "serial +7"),
         good.replace("serial 7", "serial 7 "),
         good.replace("feed Main", "feed ../Main"),
