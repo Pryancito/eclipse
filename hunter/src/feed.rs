@@ -208,7 +208,7 @@ fn hex(bytes: &[u8]) -> String {
 /// Standard base64 (RFC 4648 §4), padded, of exactly `len` bytes: what
 /// `openssl base64 -A` prints. Strict, so one value has one spelling.
 fn parse_base64(s: &str, len: usize) -> Option<Vec<u8>> {
-    if s.len() != (len + 2) / 3 * 4 {
+    if s.len() != len.div_ceil(3) * 4 {
         return None;
     }
     let mut out = Vec::with_capacity(len + 2);
