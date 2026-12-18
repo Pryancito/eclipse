@@ -265,6 +265,7 @@ impl CowFs {
     /// Step 3 on every subvolume (but those being received), committed.
     fn repair_names(&mut self, r: &mut RepairReport, poison: &RangeSet) -> Result<()> {
         let home = self.subvol;
+        self.repair_backrefs(r)?;
         for (id, item) in self.root_items()? {
             if item.flags & ROOT_FLAG_RECEIVING != 0 {
                 continue;
@@ -275,6 +276,59 @@ impl CowFs {
         }
         self.enter(home)?;
         self.flush()
+    }
+
+    /// Drop the root tree's backrefs no entry can ever match, before the
+    /// subvolumes rebuild their entries from them (FS-011): those that do
+    /// not decode (`backrefs()` would fail the whole repair), those of a
+    /// subvolume or in a parent that has no `ROOT_ITEM` (the entry rebuilt
+    /// from one would name a missing subvolume), those naming the top
+    /// subvolume, and all but one of a subvolume named twice (the one whose
+    /// entry is still there, else the first).
+    fn repair_backrefs(&mut self, r: &mut RepairReport) -> Result<()> {
+        let home = self.subvol;
+        let subvols: BTreeSet<u64> = self.root_items()?.into_iter().map(|(id, _)| id).collect();
+        let all: Vec<(Key, Vec<u8>)> = self
+            .st
+            .range(&self.root_tree, &Key::MIN, &Key::MAX, usize::MAX)?
+            .into_iter()
+            .filter(|(k, _)| k.ty == ROOT_BACKREF)
+            .collect();
+        let mut drop = Vec::new();
+        // Per subvolume: (backref key, whether its entry is there).
+        let mut named: BTreeMap<u64, Vec<(Key, bool)>> = BTreeMap::new();
+        for (k, d) in all {
+            let (id, parent) = (k.objectid, k.offset);
+            let e = match decode_pair(&d) {
+                Ok(e) if id != FS_TREE && subvols.contains(&id) && subvols.contains(&parent) => e,
+                _ => {
+                    drop.push(k);
+                    continue;
+                }
+            };
+            self.enter(parent)?;
+            let there = match self.get(Key::new(e.ino, DIR_INDEX, e.index))? {
+                Some(v) => decode_pair(&v).is_ok_and(|x| x.ino == handle(id, FIRST_INO)),
+                None => false,
+            };
+            named.entry(id).or_default().push((k, there));
+        }
+        self.enter(home)?;
+        for (_, list) in named {
+            let keep = list.iter().position(|(_, t)| *t).unwrap_or(0);
+            drop.extend(
+                list.into_iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != keep)
+                    .map(|(_, (k, _))| k),
+            );
+        }
+        for k in drop {
+            warn!("eclipsefs: repair: dropping backref {:?}", k);
+            self.root_delete(k)?;
+            r.entries_removed += 1;
+        }
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -444,7 +498,10 @@ impl CowFs {
                 let o = k.objectid;
                 if k.ty == INODE_ITEM {
                     match InodeItem::decode(&d) {
-                        Ok(i) if o >= FIRST_INO && k.offset == 0 => {
+                        // A number past INO_MASK would read as another
+                        // subvolume's handle: such an inode cannot be named,
+                        // so it goes with its items (FS-008).
+                        Ok(i) if is_local_ino(o) && k.offset == 0 => {
                             s.max_ino = s.max_ino.max(o);
                             s.inodes.insert(o, i);
                         }
@@ -587,8 +644,10 @@ impl CowFs {
                 s.bad.push(Key::new(ino, ENC_CONTEXT, 0));
             }
         }
-        // Inodes past `next_ino` are still inodes: make room for them.
-        self.fs_item.next_ino = self.fs_item.next_ino.max(s.max_ino + 1);
+        // Inodes past `next_ino` are still inodes: make room for them. A
+        // `next_ino` past every local number is damage too (scan only keeps
+        // inodes up to INO_MASK, so `max_ino + 1` cannot overflow).
+        self.fs_item.next_ino = self.next_ino_for(&s);
         for k in core::mem::take(&mut s.bad) {
             self.drop_item(k, poison)?;
             r.items_removed += 1;
@@ -611,6 +670,8 @@ impl CowFs {
         let mut dropped: Vec<Entry> = Vec::new();
         let mut named_dirs = BTreeSet::new();
         let mut names_in: BTreeSet<(u64, Vec<u8>)> = BTreeSet::new();
+        let mut ref_keys: BTreeSet<(u64, u64)> = BTreeSet::new();
+        let mut moved: Vec<Entry> = Vec::new();
         for mut e in core::mem::take(&mut s.entries) {
             let ok = valid_name(&s, e.dir, &e.name) && !names_in.contains(&(e.dir, e.name.clone()));
             let ok = ok
@@ -659,16 +720,52 @@ impl CowFs {
                         None => false,
                     }
                 };
-            if ok {
-                names_in.insert((e.dir, e.name.clone()));
-                keep.push(e);
-            } else {
+            if !ok {
                 dropped.push(e);
+                continue;
             }
+            names_in.insert((e.dir, e.name.clone()));
+            // Two names of one inode whose INODE_REF keys collide (FS-010)
+            // cannot both have a back reference: the second one moves to a
+            // new index, as a new entry would have.
+            if !is_link(e.ino) && !ref_keys.insert((e.ino, ref_hash(e.dir, e.index))) {
+                moved.push(e);
+                continue;
+            }
+            keep.push(e);
         }
         for e in &dropped {
             self.delete(Key::new(e.dir, DIR_INDEX, e.index))?;
             r.entries_removed += 1;
+        }
+        for mut e in moved {
+            self.delete(Key::new(e.dir, DIR_INDEX, e.index))?;
+            let mut index = keep
+                .iter()
+                .filter(|k| k.dir == e.dir)
+                .map(|k| k.index.saturating_add(1))
+                .chain(s.inodes.get(&e.dir).map(|d| d.dir_next))
+                .max()
+                .unwrap_or(2)
+                .max(2);
+            while index < u64::MAX
+                && (ref_keys.contains(&(e.ino, ref_hash(e.dir, index)))
+                    || keep.iter().any(|k| k.dir == e.dir && k.index == index))
+            {
+                index += 1;
+            }
+            if index == u64::MAX {
+                r.entries_removed += 1;
+                continue;
+            }
+            e.index = index;
+            ref_keys.insert((e.ino, ref_hash(e.dir, index)));
+            self.upsert(
+                Key::new(e.dir, DIR_INDEX, index),
+                encode_pair(e.ino, 0, e.kind, &e.name),
+            )?;
+            keep.push(e);
+            r.entries_fixed += 1;
         }
         // Subvolumes named here whose entry is gone get it back.
         for (id, b) in backs {
@@ -789,7 +886,7 @@ impl CowFs {
             }
         }
         let count = s.inodes.len() as u64;
-        let next = self.fs_item.next_ino.max(s.max_ino + 1);
+        let next = self.next_ino_for(&s);
         if self.fs_item.inode_count != count || self.fs_item.next_ino != next {
             self.fs_item.inode_count = count;
             self.fs_item.next_ino = next;
@@ -799,6 +896,16 @@ impl CowFs {
             self.fs_item.referenced = referenced;
         }
         Ok(())
+    }
+
+    /// The `next_ino` the subvolume needs: past every inode it has, never
+    /// lowered (numbers are not reused), never past [`MAX_NEXT_INO`].
+    fn next_ino_for(&self, s: &Scan) -> u64 {
+        debug_assert!(s.max_ino <= INO_MASK);
+        self.fs_item
+            .next_ino
+            .max(s.max_ino.saturating_add(1))
+            .min(MAX_NEXT_INO)
     }
 
     /// Whether subvolume `id` exists and nothing names it.
@@ -921,7 +1028,8 @@ impl CowFs {
     }
 
     /// Link `ino` into `lost+found` as `#<ino>`. False when that cannot be
-    /// done (the root directory is encrypted).
+    /// done (the root directory is encrypted, or no inode number is left for
+    /// a new lost+found).
     fn adopt(
         &mut self,
         s: &mut Scan,
@@ -948,7 +1056,10 @@ impl CowFs {
                 });
                 let lf = match found {
                     Some(e) => e.ino,
-                    None => self.make_lost_found(s, keep, root)?,
+                    None => match self.make_lost_found(s, keep, root)? {
+                        Some(lf) => lf,
+                        None => return Ok(false),
+                    },
                 };
                 *lost = Some(lf);
                 lf
@@ -976,13 +1087,22 @@ impl CowFs {
     }
 
     /// A new `lost+found` (or `lost+found_` ... if the name is taken) in
-    /// `root`.
-    fn make_lost_found(&mut self, s: &mut Scan, keep: &mut Vec<Entry>, root: u64) -> Result<u64> {
+    /// `root`; None when the subvolume has no inode number left.
+    fn make_lost_found(
+        &mut self,
+        s: &mut Scan,
+        keep: &mut Vec<Entry>,
+        root: u64,
+    ) -> Result<Option<u64>> {
         let mut name = LOST_FOUND.to_vec();
         while keep.iter().any(|e| e.dir == root && e.name == name) {
             name.push(b'_');
         }
-        let ino = self.fs_item.next_ino.max(s.max_ino + 1);
+        let ino = self.next_ino_for(s);
+        if !is_local_ino(ino) {
+            warn!("eclipsefs: repair: no inode number left for lost+found");
+            return Ok(None);
+        }
         let mut i = InodeItem::new(FileKind::Dir, 0o700, self.now(), self.st.gen);
         i.parent = root;
         self.insert(Key::new(ino, INODE_ITEM, 0), i.encode())?;
@@ -997,7 +1117,7 @@ impl CowFs {
             ino,
             kind: FileKind::Dir,
         });
-        Ok(ino)
+        Ok(Some(ino))
     }
 
     // -----------------------------------------------------------------------
@@ -1192,6 +1312,14 @@ mod tests {
         let r = repaired(fs);
         assert_eq!(r.still_damaged, None, "{:?}", r);
         fs.check().unwrap();
+    }
+
+    /// A second repair finds nothing to change (repair is idempotent).
+    fn assert_idle(fs: &mut CowFs) {
+        let mut r = repaired(fs);
+        assert!(r.scrub.is_clean(), "{:?}", r);
+        r.scrub = Default::default();
+        assert_eq!(r, RepairReport::default());
     }
 
     /// Drop every name of `ino` in `dir` (its entries and back reference).
@@ -1556,5 +1684,220 @@ mod tests {
         fs.insert(Key::new(b, DIR_INDEX, 100), v).unwrap();
         let r = repaired(&mut fs);
         assert_eq!(r.unrepaired, 1, "{:?}", r);
+    }
+
+    /// FS-008: an inode item numbered past INO_MASK would read as another
+    /// subvolume's handle (and `u64::MAX` overflowed `max_ino + 1`). Repair
+    /// drops it with its items; numbers in range stay, INO_MASK included.
+    #[test]
+    fn inode_numbers_past_the_local_range_go() {
+        for bad in [INO_MASK + 1, INO_MASK + 2, u64::MAX] {
+            let (_, mut fs) = mounted();
+            let f = split(file(&mut fs, FIRST_INO, "f")).1;
+            let item = fs.inode(f).unwrap().encode();
+            fs.insert(Key::new(bad, INODE_ITEM, 0), item).unwrap();
+            fs.insert(
+                Key::new(bad, XATTR_ITEM, name_hash(b"user.a")),
+                encode_xattrs(&[(b"user.a".to_vec(), vec![1])]),
+            )
+            .unwrap();
+            fs.sync().unwrap();
+            assert_eq!(fs.check().err(), Some(Error::Corrupt("fsck: inode number")));
+            // An entry naming it reads as a link to subvolume `bad >> 40`.
+            let v = encode_pair(bad, 0, FileKind::Regular, b"far");
+            fs.insert(Key::new(FIRST_INO, DIR_INDEX, 600), v).unwrap();
+            let r = repaired(&mut fs);
+            assert!(r.items_removed >= 2 && r.entries_removed >= 1, "{:?}", r);
+            assert_eq!((r.lost_found, r.still_damaged), (0, None), "{:?}", r);
+            assert!(fs.fs_item.next_ino <= MAX_NEXT_INO);
+            assert_eq!(fs.get(Key::new(bad, INODE_ITEM, 0)).unwrap(), None);
+            fs.lookup(FIRST_INO, "f").unwrap();
+            fs.check().unwrap();
+            // A second run finds nothing left to do.
+            assert_idle(&mut fs);
+        }
+    }
+
+    /// The highest local number is an inode like any other: an orphan
+    /// there goes to lost+found, and then the subvolume is out of numbers.
+    #[test]
+    fn the_last_inode_number_is_kept() {
+        let (_, mut fs) = mounted();
+        let lf = fs
+            .create(FIRST_INO, "lost+found", FileKind::Dir, 0o700, 0)
+            .unwrap();
+        let f = split(file(&mut fs, FIRST_INO, "f")).1;
+        let item = fs.inode(f).unwrap();
+        let mut item = item;
+        item.nlink = 0;
+        item.nbytes = 0;
+        fs.insert(Key::new(INO_MASK, INODE_ITEM, 0), item.encode())
+            .unwrap();
+        let r = repaired(&mut fs);
+        assert_eq!((r.lost_found, r.still_damaged), (1, None), "{:?}", r);
+        assert_eq!(fs.lookup(lf, &alloc::format!("#{}", INO_MASK)).unwrap(), INO_MASK);
+        assert_eq!(fs.fs_item.next_ino, MAX_NEXT_INO);
+        fs.check().unwrap();
+        assert_idle(&mut fs);
+        // No number left: creating answers ENOSPC instead of making an
+        // inode that reads as a handle.
+        let e = fs.create(FIRST_INO, "g", FileKind::Regular, 0o644, 0);
+        assert_eq!(e.err(), Some(Error::NoSpace));
+        fs.check().unwrap();
+    }
+
+    /// Out of inode numbers, an orphan stays an orphan: there is no number
+    /// for a new lost+found (it used to be `next_ino`, a handle by then).
+    #[test]
+    fn no_lost_found_without_a_number_for_it() {
+        let (_, mut fs) = mounted();
+        let f = file(&mut fs, FIRST_INO, "f");
+        unname(&mut fs, FIRST_INO, b"f", split(f).1);
+        fs.fs_item.next_ino = MAX_NEXT_INO;
+        let r = repaired(&mut fs);
+        assert_eq!((r.lost_found, r.unrepaired), (0, 1), "{:?}", r);
+        assert!(fs.lookup(FIRST_INO, "lost+found").is_err());
+        assert_eq!(fs.fs_item.next_ino, MAX_NEXT_INO);
+    }
+
+    /// A `next_ino` past every local number is damage check() reports and
+    /// repair lowers to the most it can be.
+    #[test]
+    fn next_inode_number_past_the_range() {
+        let (_, mut fs) = mounted();
+        file(&mut fs, FIRST_INO, "f");
+        fs.fs_item.next_ino = u64::MAX;
+        fs.sync().unwrap();
+        assert_eq!(
+            fs.check().err(),
+            Some(Error::Corrupt("fsck: next inode number"))
+        );
+        let r = repaired(&mut fs);
+        assert_eq!(r.still_damaged, None, "{:?}", r);
+        assert_eq!(fs.fs_item.next_ino, MAX_NEXT_INO);
+        fs.check().unwrap();
+    }
+
+    /// FS-011: a backref of a subvolume whose ROOT_ITEM is gone must not
+    /// bring back (or keep) an entry naming it.
+    #[test]
+    fn backrefs_of_missing_subvolumes_go() {
+        for drop_entry in [true, false] {
+            let (_, mut fs) = mounted();
+            let sv = fs.create_subvolume(FIRST_INO, "sv").unwrap();
+            let id = split(sv).0;
+            fs.enter(FS_TREE).unwrap();
+            fs.subvols.remove(&id);
+            fs.root_delete(Key::new(id, ROOT_ITEM, 0)).unwrap();
+            if drop_entry {
+                let index = fs.lookup_index(FIRST_INO, b"sv");
+                fs.delete(Key::new(FIRST_INO, DIR_INDEX, index)).unwrap();
+                fs.delete(Key::new(FIRST_INO, DIR_ITEM, name_hash(b"sv")))
+                    .unwrap();
+            }
+            let r = repaired(&mut fs);
+            assert_eq!(r.still_damaged, None, "{:?}", r);
+            assert!(r.entries_removed >= 1, "{:?}", r);
+            assert!(fs.backref(id).unwrap().is_none());
+            assert_eq!(fs.lookup(FIRST_INO, "sv").err(), Some(Error::NotFound));
+            assert_idle(&mut fs);
+        }
+    }
+
+    /// A backref that does not decode used to fail the whole repair; one
+    /// in a parent subvolume that does not exist can never match an entry.
+    #[test]
+    fn backrefs_that_cannot_be_go() {
+        let (_, mut fs) = mounted();
+        let sv = fs.create_subvolume(FIRST_INO, "sv").unwrap();
+        let id = split(sv).0;
+        fs.root_insert(Key::new(id + 1, ROOT_BACKREF, FS_TREE), vec![1, 2, 3])
+            .unwrap();
+        let v = encode_pair(FIRST_INO, 9, FileKind::Dir, b"x");
+        fs.root_insert(Key::new(id, ROOT_BACKREF, 999), v).unwrap();
+        let r = repaired(&mut fs);
+        assert_eq!(r.still_damaged, None, "{:?}", r);
+        assert_eq!(r.entries_removed, 2, "{:?}", r);
+        assert_eq!(fs.backref(id).unwrap().unwrap().0, FS_TREE);
+        assert_idle(&mut fs);
+    }
+
+    /// A subvolume named twice keeps the backref its entry agrees with.
+    #[test]
+    fn a_subvolume_named_twice_keeps_its_entry() {
+        let (_, mut fs) = mounted();
+        let other = fs.create_subvolume(FIRST_INO, "other").unwrap();
+        let sv = fs.create_subvolume(other, "sv").unwrap();
+        let (id, oid) = (split(sv).0, split(other).0);
+        assert_eq!(fs.backref(id).unwrap().unwrap().0, oid);
+        // A stray one in the top subvolume sorts first: picking the first
+        // would drop the real name.
+        let v = encode_pair(FIRST_INO, 7, FileKind::Dir, b"stray");
+        fs.root_insert(Key::new(id, ROOT_BACKREF, FS_TREE), v).unwrap();
+        let r = repaired(&mut fs);
+        assert_eq!(r.still_damaged, None, "{:?}", r);
+        assert_eq!(fs.backref(id).unwrap().unwrap().0, oid);
+        fs.lookup(other, "sv").unwrap();
+        assert_eq!(fs.lookup(FIRST_INO, "stray").err(), Some(Error::NotFound));
+        assert_idle(&mut fs);
+    }
+
+    /// `ref_hash` is two CRCs, linear over GF(2): (256, i) and
+    /// (257, i ^ REF_COLLISION) always share a key.
+    const REF_COLLISION: u64 = 0x0e46_15e8_9e1a_2658;
+
+    /// FS-010: a hard link whose INODE_REF key collides with the inode's
+    /// other name used to fail with EEXIST; it now takes the next index.
+    #[test]
+    fn colliding_back_references_take_the_next_index() {
+        let (_, mut fs) = mounted();
+        let a = fs.create(FIRST_INO, "a", FileKind::Dir, 0o755, 0).unwrap();
+        assert_eq!(split(a).1, FIRST_INO + 1);
+        let f = file(&mut fs, FIRST_INO, "f");
+        let fi = split(f).1;
+        let i1 = fs.lookup_index(FIRST_INO, b"f");
+        let i2 = i1 ^ REF_COLLISION;
+        assert_eq!(ref_hash(FIRST_INO, i1), ref_hash(FIRST_INO + 1, i2));
+        // At that very index (receive) it cannot be.
+        assert_eq!(
+            fs.add_entry_at(FIRST_INO + 1, b"g", fi, FileKind::Regular, Some(i2))
+                .err(),
+            Some(Error::Exists)
+        );
+        let mut d = fs.inode(FIRST_INO + 1).unwrap();
+        d.dir_next = i2;
+        fs.put_inode(FIRST_INO + 1, d).unwrap();
+        fs.link(a, "g", f).unwrap();
+        assert_eq!(fs.lookup_index(FIRST_INO + 1, b"g"), i2 + 1);
+        assert_eq!(fs.stat(f).unwrap().nlink, 2);
+        fs.unlink(a, "g").unwrap();
+        fs.unlink(FIRST_INO, "f").unwrap();
+        fs.sync().unwrap();
+        fs.check().unwrap();
+    }
+
+    /// FS-010 in repair: two entries of one inode whose back references
+    /// share a key. Rebuilding them kept only one INODE_REF (a map keyed by
+    /// the hash), so the link count never matched; now the second name
+    /// moves to a new index and both stay.
+    #[test]
+    fn colliding_back_references_are_repaired() {
+        let (_, mut fs) = mounted();
+        fs.create(FIRST_INO, "a", FileKind::Dir, 0o755, 0).unwrap();
+        let f = file(&mut fs, FIRST_INO, "f");
+        let fi = split(f).1;
+        let i2 = fs.lookup_index(FIRST_INO, b"f") ^ REF_COLLISION;
+        fs.insert(
+            Key::new(FIRST_INO + 1, DIR_INDEX, i2),
+            encode_pair(fi, 0, FileKind::Regular, b"g"),
+        )
+        .unwrap();
+        let r = repaired(&mut fs);
+        assert_eq!(r.still_damaged, None, "{:?}", r);
+        assert_eq!(fs.lookup(FIRST_INO + 1, "g").unwrap(), f);
+        assert_eq!(fs.lookup(FIRST_INO, "f").unwrap(), f);
+        assert_eq!(fs.stat(f).unwrap().nlink, 2);
+        assert_ne!(fs.lookup_index(FIRST_INO + 1, b"g"), i2);
+        assert_idle(&mut fs);
     }
 }

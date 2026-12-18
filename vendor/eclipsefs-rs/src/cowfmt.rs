@@ -105,6 +105,17 @@ pub fn is_link(ino: u64) -> bool {
     ino > INO_MASK
 }
 
+/// Whether `ino` can be a local inode number: from [`FIRST_INO`] to
+/// [`INO_MASK`]. A larger one would read as a subvolume handle
+/// ([`is_link`]), so it can never be allocated nor kept.
+pub fn is_local_ino(ino: u64) -> bool {
+    (FIRST_INO..=INO_MASK).contains(&ino)
+}
+
+/// The largest `next_ino` a subvolume can have: every local inode number
+/// has been handed out.
+pub const MAX_NEXT_INO: u64 = INO_MASK + 1;
+
 pub const INODE_ITEM: u8 = 1;
 pub const INODE_REF: u8 = 12;
 pub const XATTR_ITEM: u8 = 24;
