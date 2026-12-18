@@ -213,7 +213,14 @@ pub fn start_secondary_cores() {
     // churn -- the old walk paid it once because it stopped at the first miss;
     // this one tolerates holes, so it would pay it a dozen times.
     let mut spare: Option<usize> = None;
-    while let Step::Probe(aff) = walk.next_candidate() {
+    // The current AArch64 IPI implementation writes GICD_SGIR, whose
+    // eight-bit target list can address only interfaces in the boot cluster
+    // with Aff0 < 8. Do not start a PSCI CPU that later TLB shootdowns cannot
+    // reach: an online CPU outside this set could retain stale translations
+    // while the page-table code frees or reuses their frames.
+    while let Step::Probe(aff) = walk.next_candidate_where(|affinity| {
+        crate::common::cpu_topology::gicv2_sgi_target(affinity).is_some()
+    }) {
         let stack_top = match spare.take().or_else(alloc_stack) {
             Some(top) => top,
             None => {
