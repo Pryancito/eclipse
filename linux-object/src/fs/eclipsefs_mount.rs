@@ -33,8 +33,10 @@ use rcore_fs::vfs::{
     FileSystem, FileType, FsError, FsInfo, INode, ListedEntries, ListedEntry, Metadata, PollStatus,
     Result, Timespec,
 };
-// `spin`'s, as `super::yielding` explains: the holder parks with it.
-use spin::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+// `spin`'s, as `super::yielding` explains: the holder parks with it. Its
+// guards are `yielding`'s, which kick the waiters when they go.
+use super::yielding::{RwLockReadGuard, RwLockWriteGuard};
+use spin::RwLock;
 use zcore_drivers::scheme::BlockScheme;
 
 use super::block_mount::{backend_size, device_under_own_cache, MountBackend};
@@ -206,7 +208,7 @@ impl FsLock {
     /// this CPU (`loader/src/linux/block_serve.rs`): a task that spun on
     /// the lock then would keep the CPU from the driver for ever.
     pub(crate) fn try_lock(&self) -> Option<RwLockWriteGuard<'_, EclipseFS>> {
-        let mut g = self.fs.try_write()?;
+        let mut g = super::yielding::try_write(&self.fs)?;
         self.gen.fetch_add(1, Ordering::SeqCst);
         self.pending.flush(&mut g);
         Some(g)

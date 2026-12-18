@@ -436,6 +436,12 @@ impl SyncKick {
         }
     }
 
+    /// For a wait of a thread parked on `cpu`: what a waker that knows only
+    /// which CPUs have waiters kicks (`linux_object::fs::yielding`).
+    pub fn of_cpu(cpu: usize) -> Self {
+        Self { cpu }
+    }
+
     /// Have that CPU look at its waiters before it takes another task.
     pub fn kick(&self) {
         #[cfg(target_os = "none")]

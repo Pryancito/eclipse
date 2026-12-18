@@ -457,6 +457,14 @@ fn primary_main(config: kernel_hal::KernelConfig) {
                 "Eclipse: EclipseFS readers queue as writers behind a writer (EFSREADWAIT=0)"
             );
         }
+        // A filesystem lock let go kicks the CPUs where a task waits for one
+        // (`linux_object::fs::yielding::Kicks`): on by default; `LOCKKICK=0`
+        // leaves the waiters to their CPU's next turn, as before.
+        #[cfg(feature = "linux")]
+        if kernel_hal::cmdline::is_off(&options.cmdline, "LOCKKICK") {
+            linux_object::fs::yielding::set_kick_on_release(false);
+            klog_info!("Eclipse: filesystem lock waiters wait for their next turn (LOCKKICK=0)");
+        }
         // The idle poll before a halt (see `executor::set_halt_poll_ns`): on by
         // default; `HALTPOLL=N` sets the longest window to N microseconds, 0
         // turns it off.
