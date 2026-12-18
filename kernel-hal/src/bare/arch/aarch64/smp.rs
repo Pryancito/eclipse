@@ -208,7 +208,7 @@ pub fn start_secondary_cores() {
     let boot_affinity = super::cpu::raw_affinity();
     if crate::common::cpu_topology::gicv2_sgi_target(boot_affinity).is_none() {
         crate::klog_warn!(
-            "[smp] boot CPU affinity {:#x} is outside the current GICv2 SGI target model —              keeping this boot single-core",
+            "[smp] boot CPU affinity {:#x} is outside the GICv2 SGI target range; keeping single-core",
             boot_affinity
         );
         return;
