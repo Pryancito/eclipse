@@ -785,7 +785,16 @@ impl NewChild for Process {
                 if alone {
                     drop(aspace.take());
                 }
-                new_proc.vmar().fork_from(&parent.vmar(), alone)?;
+                if let Err(error) = new_proc.vmar().fork_from(&parent.vmar(), alone) {
+                    // `create_with_ext` publishes the child in its Job
+                    // before its address space is copied. If the copy fails
+                    // (for example, because page-table allocation runs out
+                    // of memory), do not leave an Init process with no
+                    // threads in the Job: exit() performs the normal
+                    // zero-thread teardown and removes it from the Job.
+                    new_proc.exit(0);
+                    return Err(error);
+                }
                 new_proc
             }
             // Nothing to copy. The break and the rest of the layout the
