@@ -59,6 +59,11 @@ pub(crate) fn write_firefox_wrapper(rootfs: &Path) {
           export MOZ_DISABLE_RDD_SANDBOX=1\n\
           export MOZ_DISABLE_GPU_SANDBOX=1\n\
           export MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1\n\
+          # The utility processes (the audio decoder of every video) too. With\n\
+          # seccomp (#3211) and user namespaces (#3183) Firefox now sandboxes\n\
+          # them, launching each with CLONE_NEWNET, which this kernel refuses\n\
+          # (EINVAL): no audio decoder, music videos broken.\n\
+          export MOZ_DISABLE_UTILITY_SANDBOX=1\n\
           # GPU WebRender when NVIDIA + nouveau_uapi and not forced to pixman;\n\
           # otherwise software (QEMU / no GPU / nvidia.wlr_pixman, or the labwc\n\
           # wrapper fell back to pixman because the GPU renderer failed to init).\n\
@@ -197,7 +202,7 @@ pub(crate) fn write_firefox_wrapper(rootfs: &Path) {
 ///   what `ExceptionHandler::GenerateDump attempting to generate:` followed
 ///   by a row of `Exiting due to channel error.` is: the parent faulted,
 ///   Breakpad ate the signal, the children only saw the channel close.
-/// * `MOZ_DISABLE_RDD_SANDBOX` and its four siblings are unset, so the media
+/// * `MOZ_DISABLE_RDD_SANDBOX` and its five siblings are unset, so the media
 ///   decoder and the socket process start sandboxed.
 /// * The zink+NVK / software-WebRender decision never runs, so a session
 ///   where NVK enumerates no device falls into GL on lavapipe.
