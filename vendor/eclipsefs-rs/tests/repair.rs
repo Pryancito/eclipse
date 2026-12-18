@@ -405,6 +405,51 @@ fn a_missing_inode_takes_its_names_and_blocks_with_it() {
     assert_eq!(contents(&mut fs), want);
 }
 
+/// FS-007: the blocks of a file a snapshot still holds stay when the live
+/// copy of the file is lost. Repair drops the live extents (no inode owns
+/// them) and lets their references go, which must leave the snapshot's.
+#[test]
+fn a_lost_file_keeps_its_blocks_in_a_snapshot() {
+    let (disk, mut fs) = fresh(64 * MIB);
+    sample(&mut fs);
+    let root = fs.root_ino();
+    fs.snapshot(root, root, "snap", true).unwrap();
+    let f3 = fs.lookup(root, "f3").unwrap();
+    // Marks the live leaf (copied away from the snapshot's) by its mode.
+    fs.set_attr(f3, Some(0o600), None, None, None, None)
+        .unwrap();
+    let snap = fs.lookup(root, "snap").unwrap();
+    let in_snap = fs.lookup(snap, "f3").unwrap();
+    let want = read_all(&mut fs, in_snap);
+    unmount(fs);
+    let mut hit = 0;
+    edit_fs(&disk, |items| {
+        let live = items.iter().position(|(k, d)| {
+            *k == Key::new(f3, INODE_ITEM, 0)
+                && InodeItem::decode(d).is_ok_and(|i| i.mode & 0o777 == 0o600)
+        });
+        let Some(at) = live else {
+            return false;
+        };
+        items.remove(at);
+        hit += 1;
+        true
+    });
+    assert_eq!(hit, 1);
+    let (mut fs, r) = repair(&disk);
+    assert!(r.items_removed >= 1, "{:?}", r);
+    assert_eq!(fs.lookup(root, "f3"), Err(Error::NotFound));
+    let snap = fs.lookup(root, "snap").unwrap();
+    let in_snap = fs.lookup(snap, "f3").unwrap();
+    assert_eq!(read_all(&mut fs, in_snap), want);
+    // New data does not land on the snapshot's blocks.
+    let n = fs.create(root, "new", FileKind::Regular, 0o644, 0).unwrap();
+    write_all(&mut fs, n, 0, &pattern(400_000, 9));
+    fs.sync().unwrap();
+    fs.check().unwrap();
+    assert_eq!(read_all(&mut fs, in_snap), want);
+}
+
 #[test]
 fn a_file_without_a_name_goes_to_lost_found() {
     let (disk, mut want, root) = setup();

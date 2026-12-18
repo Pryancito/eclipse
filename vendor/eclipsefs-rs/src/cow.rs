@@ -2463,7 +2463,7 @@ impl CowFs {
         let index = match at {
             Some(i) if (2..u64::MAX).contains(&i) => i,
             Some(_) => return Err(Error::Invalid),
-            None => d.dir_next,
+            None => self.free_ref_index(dir, d.dir_next, ino)?,
         };
         // Everything that can refuse the entry is checked before anything
         // changes, so a refusal leaves no half-made entry behind.
@@ -2502,6 +2502,36 @@ impl CowFs {
         d.ctime = now;
         self.put_inode(dir, d)?;
         Ok(index)
+    }
+
+    /// The first directory index from `from` on whose `INODE_REF` key for
+    /// `ino` is not another name's (FS-010). `ref_hash` packs 128 bits
+    /// into 64 with two CRCs, which are linear: different (directory,
+    /// index) pairs of one inode can share a key, and the key holds one
+    /// name. A new entry may take any free index, so it steps past such a
+    /// collision instead of failing with `EEXIST`. A ref already there for
+    /// this very (directory, index) is damage and is left to the caller's
+    /// `EEXIST`.
+    pub(crate) fn free_ref_index(&mut self, dir: u64, from: u64, ino: u64) -> Result<u64> {
+        // Each step is another 64-bit hash: two in a row are already
+        // beyond anything a directory meets.
+        for index in (from.max(2)..=u64::MAX).take(64) {
+            // u64::MAX is no index (`dir_next` would overflow past it).
+            if index == u64::MAX {
+                return Err(Error::NoSpace);
+            }
+            if is_link(ino) {
+                return Ok(index);
+            }
+            let other = match self.get(Key::new(ino, INODE_REF, ref_hash(dir, index)))? {
+                Some(v) => decode_pair(&v).map_or(true, |e| (e.ino, e.index) != (dir, index)),
+                None => false,
+            };
+            if !other {
+                return Ok(index);
+            }
+        }
+        Err(Error::Exists)
     }
 
     fn remove_entry(&mut self, dir: u64, name: &[u8]) -> Result<DirEnt> {
@@ -2803,6 +2833,11 @@ impl CowFs {
         let d = self.inode(dir)?;
         permit(immutable(&d))?;
         let ino = self.fs_item.next_ino;
+        // Past INO_MASK a number reads as another subvolume's handle: the
+        // subvolume is out of inode numbers (ext4's ENOSPC on no free inode).
+        if !is_local_ino(ino) {
+            return Err(Error::NoSpace);
+        }
         let mut i = InodeItem::new(kind, mode, self.now(), self.st.gen);
         i.rdev = rdev;
         i.parent = dir;
@@ -4993,24 +5028,38 @@ impl CowFs {
                 roots.push(RootItem::decode(&d)?.root);
             }
         }
-        let mut stack: Vec<(u64, u8, Option<u64>)> = roots
+        // Each node with the key range its parent gives it: `lo..hi` from
+        // its pointer's key to the next pointer's (FS-004). A node checks
+        // only that its own keys are in order, so a child holding keys
+        // outside its slot passed fsck, and searches miss those items.
+        // (block, level, generation, lowest key, key past the slot)
+        type Slot = (u64, u8, Option<u64>, Key, Option<Key>);
+        let mut stack: Vec<Slot> = roots
             .iter()
-            .map(|r| (r.bytenr, r.level, Some(r.gen)))
+            .map(|r| (r.bytenr, r.level, Some(r.gen), Key::MIN, None))
             .collect();
         let mut data = RangeSet::default();
         let mut summed = RangeSet::default();
-        while let Some((b, level, gen)) = stack.pop() {
+        let inside = |k: &Key, lo: &Key, hi: &Option<Key>| *k >= *lo && hi.is_none_or(|h| *k < h);
+        while let Some((b, level, gen, lo, hi)) = stack.pop() {
             if own(&mut owners, total, b, 1)? > 1 {
                 continue;
             }
             let node = self.st.node(b, level, gen)?.clone();
             match node.body {
                 Body::Internal(ptrs) => {
-                    for p in ptrs {
-                        stack.push((p.bytenr, level - 1, Some(p.gen)));
+                    if ptrs.iter().any(|p| !inside(&p.key, &lo, &hi)) {
+                        return Err(Error::Corrupt("fsck: tree key range"));
+                    }
+                    for (i, p) in ptrs.iter().enumerate() {
+                        let next = ptrs.get(i + 1).map(|q| q.key).or(hi);
+                        stack.push((p.bytenr, level - 1, Some(p.gen), p.key, next));
                     }
                 }
                 Body::Leaf(items) => {
+                    if items.iter().any(|(k, _)| !inside(k, &lo, &hi)) {
+                        return Err(Error::Corrupt("fsck: tree key range"));
+                    }
                     for (k, d) in &items {
                         // An item `extent_of` passes over as damaged.
                         if k.ty == EXTENT_DATA {
@@ -5128,6 +5177,9 @@ impl CowFs {
         &mut self,
         item: &RootItem,
     ) -> Result<(u64, u64, Vec<(u64, u64, Vec<u8>, u64)>, RangeSet)> {
+        if item.next_ino > MAX_NEXT_INO {
+            return Err(Error::Corrupt("fsck: next inode number"));
+        }
         let mut links = Vec::new();
         // Blocks of files that keep checksums (an inode's item comes
         // before its extents).
@@ -5270,7 +5322,7 @@ impl CowFs {
         }
         let root = item.root_dir;
         for (&ino, i) in &inodes {
-            if ino >= item.next_ino || ino < FIRST_INO {
+            if ino >= item.next_ino || !is_local_ino(ino) {
                 return Err(Error::Corrupt("fsck: inode number"));
             }
             let n = names.get(&ino).copied().unwrap_or(0);

@@ -623,7 +623,9 @@ impl CowFs {
                 TAG_RANGE => {
                     let s = r.u64()?;
                     let e = r.u64()?;
-                    if s >= e {
+                    // Block numbers of a file: a truncate logs up to
+                    // `u64::MAX / BS`, nothing goes past that.
+                    if s >= e || e > u64::MAX / BS {
                         return Err(Error::Corrupt("fsync log range"));
                     }
                     ranges.push((s, e, Vec::new()));
@@ -640,7 +642,9 @@ impl CowFs {
                     if n == 0
                         || n > MAX_EXTENT_BLOCKS
                         || lb < *s
-                        || lb + n > *e
+                        // `lb` is a u64 of the record: `lb + n` could wrap
+                        // below the range's end (FS-002).
+                        || lb.checked_add(n).is_none_or(|t| t > *e)
                         || pblk.checked_add(n).is_none_or(|t| t > self.sb.total_blocks)
                     {
                         return Err(Error::Corrupt("fsync log extent"));
@@ -1256,7 +1260,15 @@ mod tests {
         fs.sp.alloc.free_now(free, 4).unwrap();
         let ok = |rest: &[u8]| payload(ino, INODE_ITEM_SIZE, rest);
         let end = [TAG_END];
-        let corrupt: [(Vec<u8>, &str); 6] = [
+        let corrupt: [(Vec<u8>, &str); 8] = [
+            (
+                ok(&[range(0, 10), extent(u64::MAX - 1, free, 4), end.to_vec()].concat()),
+                "fsync log extent",
+            ),
+            (
+                ok(&[range(0, u64::MAX), end.to_vec()].concat()),
+                "fsync log range",
+            ),
             (payload(ino, 3, &end), "fsync log inode item"),
             (ok(&[range(5, 5), end.to_vec()].concat()), "fsync log range"),
             (
