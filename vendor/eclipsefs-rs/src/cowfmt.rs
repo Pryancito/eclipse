@@ -70,6 +70,12 @@ pub const CSUM_TREE: u64 = 7;
 /// Root-tree object whose `(LOG_TREE, EXTENT_DATA, 0)` item is the fsync
 /// log area, a preallocated extent (see `cow::fsync_log`).
 pub const LOG_TREE: u64 = 8;
+/// Largest superblock generation a mount accepts (FS-014). Every commit
+/// adds one, and a mount starts at `generation + 1`: a generation near
+/// `u64::MAX` only comes from damage, and wrapping to 0 would make the
+/// older superblock copies look newer. A million commits a second take
+/// some 290,000 years to get here.
+pub const MAX_GENERATION: u64 = u64::MAX / 2;
 /// First inode number of every subvolume: its root directory.
 pub const FIRST_INO: u64 = 256;
 /// Subvolumes and snapshots created later get ids from here on.
@@ -390,6 +396,7 @@ impl SuperV4 {
             }
         }
         if sb.total_blocks < MIN_GROUP_BLOCKS
+            || sb.generation > MAX_GENERATION
             || sb.root.bytenr >= sb.total_blocks
             || sb.root.gen > sb.generation
         {
@@ -1345,6 +1352,34 @@ mod tests {
         b[180] = 9;
         reseal(&mut b);
         assert!(matches!(SuperV4::decode(&b), Err(Error::Unsupported(_))));
+    }
+
+    /// FS-014: a generation the mount's `generation + 1` (and the commits
+    /// after it) would overflow.
+    #[test]
+    fn a_generation_past_the_limit_is_corrupt() {
+        let good = fresh_sb();
+        for (gen, ok) in [
+            (MAX_GENERATION, true),
+            (MAX_GENERATION + 1, false),
+            (u64::MAX, false),
+        ] {
+            let mut b = good.clone();
+            put64(&mut b, 40, gen);
+            put64(&mut b, 160, 1);
+            reseal(&mut b);
+            let r = SuperV4::decode(&b);
+            if ok {
+                assert_eq!(r.unwrap().generation, gen);
+            } else {
+                assert_eq!(
+                    r.err(),
+                    Some(Error::Corrupt("superblock fields")),
+                    "{}",
+                    gen
+                );
+            }
+        }
     }
 
     #[test]
