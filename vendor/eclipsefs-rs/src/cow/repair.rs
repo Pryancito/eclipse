@@ -1735,7 +1735,10 @@ mod tests {
             .unwrap();
         let r = repaired(&mut fs);
         assert_eq!((r.lost_found, r.still_damaged), (1, None), "{:?}", r);
-        assert_eq!(fs.lookup(lf, &alloc::format!("#{}", INO_MASK)).unwrap(), INO_MASK);
+        assert_eq!(
+            fs.lookup(lf, &alloc::format!("#{}", INO_MASK)).unwrap(),
+            INO_MASK
+        );
         assert_eq!(fs.fs_item.next_ino, MAX_NEXT_INO);
         fs.check().unwrap();
         assert_idle(&mut fs);
@@ -1833,7 +1836,8 @@ mod tests {
         // A stray one in the top subvolume sorts first: picking the first
         // would drop the real name.
         let v = encode_pair(FIRST_INO, 7, FileKind::Dir, b"stray");
-        fs.root_insert(Key::new(id, ROOT_BACKREF, FS_TREE), v).unwrap();
+        fs.root_insert(Key::new(id, ROOT_BACKREF, FS_TREE), v)
+            .unwrap();
         let r = repaired(&mut fs);
         assert_eq!(r.still_damaged, None, "{:?}", r);
         assert_eq!(fs.backref(id).unwrap().unwrap().0, oid);

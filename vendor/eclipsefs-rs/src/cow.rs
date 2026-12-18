@@ -2513,10 +2513,9 @@ impl CowFs {
     /// this very (directory, index) is damage and is left to the caller's
     /// `EEXIST`.
     pub(crate) fn free_ref_index(&mut self, dir: u64, from: u64, ino: u64) -> Result<u64> {
-        let mut index = from.max(2);
         // Each step is another 64-bit hash: two in a row are already
         // beyond anything a directory meets.
-        for _ in 0..64 {
+        for index in (from.max(2)..=u64::MAX).take(64) {
             // u64::MAX is no index (`dir_next` would overflow past it).
             if index == u64::MAX {
                 return Err(Error::NoSpace);
@@ -2531,7 +2530,6 @@ impl CowFs {
             if !other {
                 return Ok(index);
             }
-            index += 1;
         }
         Err(Error::Exists)
     }
@@ -5030,24 +5028,38 @@ impl CowFs {
                 roots.push(RootItem::decode(&d)?.root);
             }
         }
-        let mut stack: Vec<(u64, u8, Option<u64>)> = roots
+        // Each node with the key range its parent gives it: `lo..hi` from
+        // its pointer's key to the next pointer's (FS-004). A node checks
+        // only that its own keys are in order, so a child holding keys
+        // outside its slot passed fsck, and searches miss those items.
+        // (block, level, generation, lowest key, key past the slot)
+        type Slot = (u64, u8, Option<u64>, Key, Option<Key>);
+        let mut stack: Vec<Slot> = roots
             .iter()
-            .map(|r| (r.bytenr, r.level, Some(r.gen)))
+            .map(|r| (r.bytenr, r.level, Some(r.gen), Key::MIN, None))
             .collect();
         let mut data = RangeSet::default();
         let mut summed = RangeSet::default();
-        while let Some((b, level, gen)) = stack.pop() {
+        let inside = |k: &Key, lo: &Key, hi: &Option<Key>| *k >= *lo && hi.is_none_or(|h| *k < h);
+        while let Some((b, level, gen, lo, hi)) = stack.pop() {
             if own(&mut owners, total, b, 1)? > 1 {
                 continue;
             }
             let node = self.st.node(b, level, gen)?.clone();
             match node.body {
                 Body::Internal(ptrs) => {
-                    for p in ptrs {
-                        stack.push((p.bytenr, level - 1, Some(p.gen)));
+                    if ptrs.iter().any(|p| !inside(&p.key, &lo, &hi)) {
+                        return Err(Error::Corrupt("fsck: tree key range"));
+                    }
+                    for (i, p) in ptrs.iter().enumerate() {
+                        let next = ptrs.get(i + 1).map(|q| q.key).or(hi);
+                        stack.push((p.bytenr, level - 1, Some(p.gen), p.key, next));
                     }
                 }
                 Body::Leaf(items) => {
+                    if items.iter().any(|(k, _)| !inside(k, &lo, &hi)) {
+                        return Err(Error::Corrupt("fsck: tree key range"));
+                    }
                     for (k, d) in &items {
                         // An item `extent_of` passes over as damaged.
                         if k.ty == EXTENT_DATA {

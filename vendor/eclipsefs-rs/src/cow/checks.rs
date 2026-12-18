@@ -379,3 +379,40 @@ fn a_volume_whose_chunks_do_not_add_up() {
     fs.journal.start = fs.sb.vol.as_ref().unwrap().sys.blocks;
     corrupt(fs.check().map(|_| ()), "fsck: block outside every chunk");
 }
+
+/// FS-004: a child holding keys outside the slot its parent gives it.
+/// Each node is in order on its own, so this passed fsck, while a search
+/// goes by the parent's keys and misses those items.
+#[test]
+fn a_child_with_keys_outside_its_slot() {
+    let (_, mut fs) = mounted(false);
+    for i in 0..300 {
+        file(&mut fs, &alloc::format!("file-{}", i), b"x");
+    }
+    fs.sync().unwrap();
+    fs.check().unwrap();
+    let root = fs.fs_root;
+    assert!(root.level > 0);
+    let mut node = fs.st.read_disk(root.bytenr, root.level, None).unwrap();
+    let Body::Internal(ptrs) = &mut node.body else {
+        panic!("internal root");
+    };
+    let child = fs
+        .st
+        .read_disk(ptrs[1].bytenr, root.level - 1, None)
+        .unwrap();
+    let second = match &child.body {
+        Body::Leaf(items) => items[1].0,
+        Body::Internal(p) => p[1].key,
+    };
+    // Still in order among its neighbours, but past the child's first key.
+    assert!(ptrs.get(2).is_none_or(|p| second < p.key));
+    ptrs[1].key = second;
+    let img = node.encode(root.bytenr, &fs.sb.uuid);
+    fs.raw.write_at(root.bytenr * BS, &img).unwrap();
+    fs.st.drop_clean();
+    assert_eq!(
+        fs.check().err(),
+        Some(Error::Corrupt("fsck: tree key range"))
+    );
+}

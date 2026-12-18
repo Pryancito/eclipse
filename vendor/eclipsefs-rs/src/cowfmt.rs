@@ -350,7 +350,14 @@ impl SuperV4 {
         let mut sb = sb;
         if sb.features & FEAT_BITMAP_CSUM != 0 {
             let (at, n) = (le64(b, 288), le32(b, 296));
-            if n == 0 || at < 2 || at + n as u64 > sb.total_blocks.min(GROUP_BLOCKS) {
+            // `at` is a u64 off the disk: `at + n` could wrap past the
+            // bound (FS-001), as the journal and chunk map checks know.
+            if n == 0
+                || at < 2
+                || at
+                    .checked_add(n as u64)
+                    .is_none_or(|end| end > sb.total_blocks.min(GROUP_BLOCKS))
+            {
                 return Err(Error::Corrupt("bitmap checksum table location"));
             }
             sb.bitmap_sums = Some((at, n));
@@ -1345,7 +1352,14 @@ mod tests {
         let good = fresh_sb();
         let sb = SuperV4::decode(&good).unwrap();
         assert!(sb.features & FEAT_BITMAP_CSUM != 0);
-        for (at, n) in [(0u64, 1u32), (5, 0), (sb.total_blocks, 1)] {
+        // The last two wrapped `at + n` past the bound (FS-001).
+        for (at, n) in [
+            (0u64, 1u32),
+            (5, 0),
+            (sb.total_blocks, 1),
+            (u64::MAX, 3),
+            (u64::MAX - 1, u32::MAX),
+        ] {
             let mut b = good.clone();
             put64(&mut b, 288, at);
             put32(&mut b, 296, n);
