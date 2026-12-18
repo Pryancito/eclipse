@@ -259,14 +259,19 @@ impl Node {
             }
             let data_start = NODE_HDR + n * LEAF_ITEM;
             let mut items: Vec<(Key, Vec<u8>)> = Vec::with_capacity(n);
+            // Payloads are packed from the end of the block down, item 0
+            // last (see `encode`): each one ends at or before the start of
+            // the one before it, so no two share bytes (FS-004).
+            let mut below = BS;
             for i in 0..n {
                 let at = NODE_HDR + i * LEAF_ITEM;
                 let k = Key::decode(&b[at..]);
                 let off = le32(b, at + KEY_SIZE) as usize;
                 let len = le32(b, at + KEY_SIZE + 4) as usize;
-                if off < data_start || off.checked_add(len).is_none_or(|e| e > BS) {
+                if off < data_start || off.checked_add(len).is_none_or(|e| e > below) {
                     return Err(Error::Corrupt("tree leaf item bounds"));
                 }
+                below = off;
                 if items.last().is_some_and(|(p, _)| *p >= k) {
                     return Err(Error::Corrupt("tree leaf key order"));
                 }
@@ -2511,6 +2516,30 @@ mod tests {
             Node::decode(&b, 5, &fsid).unwrap_err(),
             Error::Corrupt("tree leaf item count")
         );
+
+        // Two payloads sharing bytes, with a valid CRC (FS-004).
+        let two = Node {
+            owner: 1,
+            gen: 1,
+            level: 0,
+            body: Body::Leaf(alloc::vec![
+                (Key::new(1, 1, 0), alloc::vec![1; 10]),
+                (Key::new(2, 1, 0), alloc::vec![2; 10]),
+            ]),
+        };
+        let img = two.encode(5, &fsid);
+        Node::decode(&img, 5, &fsid).unwrap();
+        for off in [BS - 15, BS - 10, BS - 5] {
+            let mut b = img.clone();
+            put32(&mut b, NODE_HDR + LEAF_ITEM + KEY_SIZE, off as u32);
+            reseal(&mut b);
+            assert_eq!(
+                Node::decode(&b, 5, &fsid).unwrap_err(),
+                Error::Corrupt("tree leaf item bounds"),
+                "{}",
+                off
+            );
+        }
 
         // Data inside the item table, then running off the end of the block.
         for (off, len) in [(0u32, 3u32), ((BS - 2) as u32, 3)] {

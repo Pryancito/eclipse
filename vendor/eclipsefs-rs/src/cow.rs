@@ -567,7 +567,10 @@ impl CowFs {
         let mut st = Store::new(
             raw.clone(),
             sb.uuid,
-            sb.generation + 1,
+            // Bounded by SuperV4::decode (MAX_GENERATION), checked anyway.
+            sb.generation
+                .checked_add(1)
+                .ok_or(Error::Corrupt("superblock fields"))?,
             sb.total_blocks,
             extent_of,
         );

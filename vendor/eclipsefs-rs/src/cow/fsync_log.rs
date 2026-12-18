@@ -321,11 +321,29 @@ impl CowFs {
         Key::new(LOG_TREE, EXTENT_DATA, 0)
     }
 
+    /// The end of the block address space: on a volume a chunk made in
+    /// the open transaction is past `sb.total_blocks` until the commit.
+    fn blocks_end(&self) -> u64 {
+        self.sb.total_blocks.max(self.sp.alloc.end())
+    }
+
     /// Where the log area is (first block, blocks), if there is one.
     pub(super) fn log_area(&mut self) -> Result<Option<(u64, u64)>> {
         match self.st.get(&self.root_tree, &Self::log_key())? {
             Some(d) => match FileExtent::decode(&d)? {
-                FileExtent::Prealloc { disk, blocks } if blocks >= 2 => Ok(Some((disk, blocks))),
+                // Inside the filesystem and off the superblock and group
+                // header (FS-012): records are read and written at
+                // `disk + pos`, so a wild `disk` made fsync write over block
+                // 0, and an area past the end failed every mount with EIO.
+                FileExtent::Prealloc { disk, blocks }
+                    if blocks >= 2
+                        && disk >= 2
+                        && disk
+                            .checked_add(blocks)
+                            .is_some_and(|end| end <= self.blocks_end()) =>
+                {
+                    Ok(Some((disk, blocks)))
+                }
                 _ => Err(Error::Corrupt("fsync log area")),
             },
             None => Ok(None),
@@ -740,10 +758,21 @@ impl CowFs {
         // Claim every block the result points at: all of them were free
         // in the committed state.
         let mut claim = RangeSet::default();
+        let mut twice = false;
         for m in merged.values() {
             for x in m.exts.values() {
+                // Two extents on the same blocks (FS-012): each would be
+                // mapped with one reference, and freeing either frees the
+                // other's data. A log never holds that (blocks freed since
+                // the commit are not reused before the next one), so the
+                // log is damaged.
+                twice |= claim.within(x.pblk, x.pblk + x.blocks).next().is_some();
                 claim.insert(x.pblk, x.blocks);
             }
+        }
+        if twice {
+            warn!("eclipsefs: fsync log maps blocks twice, not replayed");
+            return Ok(0);
         }
         let cur = self.subvol;
         for &(sv, ino) in merged.keys() {
@@ -1044,6 +1073,28 @@ mod tests {
         .encode();
         fs.root_insert(CowFs::log_key(), bad).unwrap();
         assert_eq!(fs.log_area().err(), Some(Error::Corrupt("fsync log area")));
+        fs.root_delete(CowFs::log_key()).unwrap();
+        // FS-012: an area that is not all inside the filesystem, or sits on
+        // the superblock.
+        let total = fs.sb.total_blocks;
+        for disk in [u64::MAX - 1, total - 1, 0, 1] {
+            let bad = FileExtent::Prealloc { disk, blocks: 2 }.encode();
+            fs.root_insert(CowFs::log_key(), bad).unwrap();
+            assert_eq!(
+                fs.log_area().err(),
+                Some(Error::Corrupt("fsync log area")),
+                "{}",
+                disk
+            );
+            fs.root_delete(CowFs::log_key()).unwrap();
+        }
+        let good = FileExtent::Prealloc {
+            disk: total - 2,
+            blocks: 2,
+        }
+        .encode();
+        fs.root_insert(CowFs::log_key(), good).unwrap();
+        assert_eq!(fs.log_area().unwrap(), Some((total - 2, 2)));
     }
 
     /// Short of room the area shrinks, and without any there is none: the
@@ -1306,6 +1357,18 @@ mod tests {
         assert_eq!(fs.replay_log().unwrap(), 0);
         let used = [range(0, 1), extent(0, area, 1), end.to_vec()].concat();
         put_record(&mut fs, &ok(&used), |_| {});
+        assert!(fs.read_record(area, area + n, 0).unwrap().is_some());
+        assert_eq!(fs.replay_log().unwrap(), 0);
+        // The same blocks under two extents (FS-012): replaying that maps
+        // them twice with one reference.
+        let twice = [
+            range(1, 3),
+            extent(1, free, 1),
+            extent(2, free, 1),
+            end.to_vec(),
+        ]
+        .concat();
+        put_record(&mut fs, &ok(&twice), |_| {});
         assert!(fs.read_record(area, area + n, 0).unwrap().is_some());
         assert_eq!(fs.replay_log().unwrap(), 0);
         // And a good one.
