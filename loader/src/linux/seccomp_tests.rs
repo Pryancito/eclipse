@@ -13,6 +13,12 @@ use linux_object::seccomp::{
 const SYSCALL: usize = 0x100;
 const GETPID: usize = 39;
 const READ: usize = 0;
+/// The Zircon gateway's first number, which a build without the gateway
+/// takes for an unknown number like any other.
+#[cfg(feature = "zircon-gateway")]
+const GATEWAY: usize = ZIRCON_GATEWAY_BASE;
+#[cfg(not(feature = "zircon-gateway"))]
+const GATEWAY: usize = 0x5a00_0000;
 
 /// Put the thread in a filter that answers `k` to everything.
 fn answer_everything(ct: &CurrentThread, k: u32) {
@@ -139,7 +145,7 @@ fn strict_mode_kills_with_sigkill_for_a_fifth_call() {
 fn no_number_goes_around_it() {
     fn body(ct: CurrentThread) -> ThreadFuture {
         answer_everything(&ct, RET_ERRNO | 1);
-        for num in [ZIRCON_GATEWAY_BASE, ZIRCON_GATEWAY_BASE + 4, 99_999] {
+        for num in [GATEWAY, GATEWAY + 4, 99_999] {
             make(&ct, num);
             assert_eq!(rax(&ct) as isize, -1, "{:#x}", num);
         }
