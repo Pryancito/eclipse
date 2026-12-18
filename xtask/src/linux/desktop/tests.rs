@@ -158,6 +158,15 @@ fn gtk_caches_and_firefox_wrappers_parse_and_cover_both_caches() {
     );
     assert!(ff.contains("(apt-get install firefox)"));
     assert!(ff.contains("export MOZ_ENABLE_WAYLAND=1\n"));
+    // Every process kind Firefox would sandbox with namespaces: with
+    // seccomp and user namespaces present it adds CLONE_NEWNET, which the
+    // kernel refuses, and that process (the audio decoder) never starts.
+    for kind in ["CONTENT", "GMP", "RDD", "GPU", "SOCKET_PROCESS", "UTILITY"] {
+        assert!(
+            ff.contains(&format!("export MOZ_DISABLE_{kind}_SANDBOX=1\n")),
+            "{kind} sandbox must be off"
+        );
+    }
     assert!(
         ff.contains("MOZ_ACCELERATED=1"),
         "GPU path must enable MOZ_ACCELERATED"
