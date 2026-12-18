@@ -380,6 +380,19 @@ mod tests {
     }
 
     #[test]
+    fn skipped_unaddressable_candidates_do_not_consume_the_cluster_miss_budget() {
+        let mut walk = AffinityWalk::new(0, 8);
+        let mut probed = Vec::new();
+        while let Step::Probe(aff) =
+            walk.next_candidate_where(|a| a == affinity(0, 1) || a == affinity(0, 5))
+        {
+            probed.push(aff);
+            walk.saw(Outcome::Started);
+        }
+        assert_eq!(probed, [affinity(0, 1), affinity(0, 5)]);
+    }
+
+    #[test]
     fn a_single_cluster_machine_starts_every_core_it_has() {
         let m = Machine::new(0, &[0x0, 0x1, 0x2, 0x3]);
         let (started, _) = walk(&m, 63);
