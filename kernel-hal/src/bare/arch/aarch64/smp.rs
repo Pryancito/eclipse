@@ -205,7 +205,15 @@ pub fn start_secondary_cores() {
     // first `INVALID_PARAMETERS`: it could not name a core outside cluster 0
     // (an affinity is `Aff1 << 8 | Aff0`, and `Aff1` is the cluster), and one
     // hole in the numbering cost every core behind it.
-    let mut walk = AffinityWalk::new(super::cpu::raw_affinity(), max_aps);
+    let boot_affinity = super::cpu::raw_affinity();
+    if crate::common::cpu_topology::gicv2_sgi_target(boot_affinity).is_none() {
+        crate::klog_warn!(
+            "[smp] boot CPU affinity {:#x} is outside the current GICv2 SGI target model —              keeping this boot single-core",
+            boot_affinity
+        );
+        return;
+    }
+    let mut walk = AffinityWalk::new(boot_affinity, max_aps);
     let mut failures = 0usize;
     // One stack, carried across probes until a core actually takes it. A
     // probing walk spends most of its calls finding the edges of clusters, and
