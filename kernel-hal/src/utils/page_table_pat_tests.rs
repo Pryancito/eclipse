@@ -74,6 +74,28 @@ fn splitting_a_wc_huge_leaf_keeps_every_child_on_its_frame() {
 }
 
 #[test]
+fn clear_dirty_on_a_wc_4k_leaf_does_not_confuse_pat_with_huge_page() {
+    let _g = crate::utils::pte::tests::PAT_WC.lock();
+    test_frames::install();
+    let vaddr = 0x3200_0000_0000;
+    let base = 24 * M;
+    let mut pt = Pt::new();
+    x86_64::set_pat_wc_ready(true);
+    pt.map(Page::new_aligned(vaddr, PageSize::Size4K), base, wc())
+        .unwrap();
+    x86_64::set_pat_wc_ready(false);
+
+    let (entry, size) = pt.get_entry_mut(vaddr).unwrap();
+    assert_eq!(size, PageSize::Size4K);
+    assert_ne!(entry.raw() & (1 << 7), 0, "4 KiB PAT bit was not set");
+    entry.set_dirty();
+    assert_eq!(entry.dirty(), Some(true));
+    assert!(entry.clear_dirty());
+    assert_eq!(entry.dirty(), Some(false));
+    assert_ne!(entry.raw() & (1 << 7), 0, "clearing D must preserve PAT");
+}
+
+#[test]
 fn unmap_of_a_wc_huge_leaf_hands_back_its_own_frame() {
     let _g = crate::utils::pte::tests::PAT_WC.lock();
     let vaddr = 0x3100_0000_0000;
