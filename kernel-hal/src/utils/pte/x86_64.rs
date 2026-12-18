@@ -179,7 +179,13 @@ impl GenericPTE for X86PTE {
     /// they are, and one of those with the bit set would absorb the next
     /// write unrecorded.
     fn clear_dirty(&mut self) -> bool {
-        if self.0 & PTF::GLOBAL.bits() != 0 || self.is_leaf() {
+        // This method is called only for 4 KiB entries (the page-table
+        // walker reaches it through `p1_table_of_mut`). Do not use
+        // `is_leaf()` here: bit 7 is the PAT bit, not PS, in a 4 KiB PTE.
+        // A write-combining 4 KiB mapping therefore looks like a huge leaf
+        // to that level-agnostic predicate and would never have its dirty
+        // bit cleared.
+        if self.0 & PTF::GLOBAL.bits() != 0 {
             return false;
         }
         // SAFETY: as in `set_flags`.
