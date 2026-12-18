@@ -195,8 +195,23 @@ impl AffinityWalk {
         self.started
     }
 
-    /// The affinity to probe next.
+    /// The affinity to probe next, considering every candidate addressable.
     pub fn next_candidate(&mut self) -> Step {
+        self.next_candidate_where(|_| true)
+    }
+
+    /// The affinity to probe next when `can_address` says the interrupt
+    /// controller can later send an IPI to that CPU.
+    ///
+    /// An unaddressable affinity is skipped without counting as a firmware
+    /// miss: it may be a real CPU, and treating it as absent could stop the
+    /// walk before a later addressable CPU in the same cluster is discovered.
+    /// This matters on AArch64 while the kernel uses GICv2 SGI target lists,
+    /// which cannot name every MPIDR affinity PSCI can start.
+    pub fn next_candidate_where(
+        &mut self,
+        mut can_address: impl FnMut(u32) -> bool,
+    ) -> Step {
         loop {
             if self.done || self.started >= self.room {
                 return Step::Done;
@@ -231,7 +246,9 @@ impl AffinityWalk {
                 self.misses_here = 0;
                 continue;
             }
-            return Step::Probe(aff);
+            if can_address(aff) {
+                return Step::Probe(aff);
+            }
         }
     }
 
@@ -344,6 +361,35 @@ mod tests {
         assert_eq!(affinity(1, 0), 0x100);
         assert_eq!(affinity(1, 2), 0x102);
         assert_eq!(affinity(2, 15), 0x20f);
+    }
+
+    #[test]
+    fn gicv2_walk_never_probes_a_cpu_it_cannot_target_with_an_sgi() {
+        let mut walk = AffinityWalk::new(0, 63);
+        let mut probed = Vec::new();
+        while let Step::Probe(aff) = walk.next_candidate_where(|a| {
+            crate::common::cpu_topology::gicv2_sgi_target(a).is_some()
+        }) {
+            assert!(crate::common::cpu_topology::gicv2_sgi_target(aff).is_some());
+            probed.push(aff);
+            // Model every addressable CPU as present so the walk reaches the
+            // end of the cluster instead of stopping at the miss budget.
+            walk.saw(Outcome::Started);
+        }
+        assert_eq!(probed, [1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn skipped_unaddressable_candidates_do_not_consume_the_cluster_miss_budget() {
+        let mut walk = AffinityWalk::new(0, 8);
+        let mut probed = Vec::new();
+        while let Step::Probe(aff) =
+            walk.next_candidate_where(|a| a == affinity(0, 1) || a == affinity(0, 5))
+        {
+            probed.push(aff);
+            walk.saw(Outcome::Started);
+        }
+        assert_eq!(probed, [affinity(0, 1), affinity(0, 5)]);
     }
 
     #[test]
