@@ -1522,6 +1522,25 @@ fn sizes_mismatch() -> Option<(&'static str, usize, usize)> {
         .map(|(&ours, &(name, theirs))| (name, ours, theirs))
 }
 
+/// [`nvctl::UserCopy`] for the RM in the kernel: `len` bytes between the
+/// caller's `user` and the RM's `ours`, through `uaccess`, so a fault is a
+/// refused copy (`NV_ERR_INVALID_ADDRESS`), never a kernel page fault.
+#[allow(unsafe_code)]
+fn rm_user_copy(to_user: bool, user: usize, ours: *mut u8, len: usize) -> bool {
+    if !kernel_hal::user::user_range_ok(user, len) {
+        return false;
+    }
+    // SAFETY: `ours` is the RM's own buffer of `len` bytes (the RM's
+    // `os_memcpy_*_user` contract), and never the user range.
+    unsafe {
+        if to_user {
+            kernel_hal::uaccess::copy_to_user_raw(user, ours, len).is_ok()
+        } else {
+            kernel_hal::uaccess::copy_from_user_raw(ours, user, len).is_ok()
+        }
+    }
+}
+
 /// `/dev/nvidiactl` and one `/dev/nvidia<N>` per GPU probed, when
 /// `nvidia.nvidiactl` is on and every payload this file lays out by hand has
 /// the size the RM's C has for it.
@@ -1537,6 +1556,13 @@ pub fn create_nodes(root: &Arc<DevINode>) {
         return;
     }
     nvctl::set_user_range_validator(kernel_hal::user::user_range_ok);
+    // The RM's `os_memcpy_{from,to}_user` copy through `uaccess`, as
+    // Linux's do through `copy_{from,to}_user`. Without a copy registered
+    // they checked the range (`user_range_ok`, which asks for READ even for
+    // the copy TO the user) and then `memcpy`d: a reply into a read-only
+    // page, or a page another thread unmapped after the check, was a kernel
+    // page fault inside the RM, with its locks held.
+    nvctl::set_user_copy(rm_user_copy);
     nvctl::set_event_sink(post_event);
     if let Err(e) = root.add("nvidiactl", Arc::new(NvidiaDev::new(Node::Ctl))) {
         zcore_drivers::klog_warn!("[nvidiactl] failed to mknod /dev/nvidiactl: {:?}", e);

@@ -27,10 +27,10 @@ pub use nvidia_rm_sys::frontend::uvm::{
     ExternalMapping, GpuCaching, MapFailure, P2pCaps, Pages, SkedRange, NV_ERR_INVALID_CLIENT,
 };
 pub use nvidia_rm_sys::frontend::{
-    caching, copy_version, layout_mismatch, rm_version, set_user_range_validator, version_check,
-    Caller, CpuCaching, MmapContext, MmapMemory, RawMmapContext, CALLER_NAME_LEN, GPU_UUID_LEN,
-    LAYOUT, NV_ERR_STATE_IN_USE, VERSION_CMD_QUERY, VERSION_REPLY_RECOGNIZED,
-    VERSION_STRING_LENGTH,
+    caching, copy_version, layout_mismatch, rm_version, set_user_copy, set_user_range_validator,
+    version_check, Caller, CpuCaching, MmapContext, MmapMemory, RawMmapContext, UserCopy,
+    CALLER_NAME_LEN, GPU_UUID_LEN, LAYOUT, NV_ERR_STATE_IN_USE, VERSION_CMD_QUERY,
+    VERSION_REPLY_RECOGNIZED, VERSION_STRING_LENGTH,
 };
 use nvidia_rm_sys::types::{NV_ERR_NOT_READY, NV_OK, NV_STATUS};
 
