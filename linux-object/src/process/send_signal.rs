@@ -187,13 +187,19 @@ fn send_to_process(pid: usize, signal: LinuxSignal, how: SharedSend) -> LxResult
             // Peek without holding the guard across a move of `thread`.
             let delivered = if let Some(mut lt) = thread.try_lock_linux() {
                 // `wants_signal()`: unblocked, or parked in
-                // `rt_sigtimedwait` for exactly this signal.
-                if lt.wants_signal(signal) {
+                // `rt_sigtimedwait` for exactly this signal. And asked about
+                // its way out once more, under its lock: a thread that turned
+                // `Dying` since the look above hands back what it holds under
+                // this same lock (`rehome_shared_signals`), so whatever is
+                // queued here after that is never looked at again.
+                if lt.wants_signal(signal) && !is_on_its_way_out(&thread) {
+                    // Marked as the process's: if this thread leaves before
+                    // it takes it, it goes back to one that stays.
                     match how {
                         SharedSend::Counted(info) => lt
-                            .send_signal(signal, info, to)
+                            .send_shared_signal(signal, info, to)
                             .map_err(|_| LxError::EAGAIN)?,
-                        SharedSend::Timer(info) => lt.send_timer_signal(signal, info),
+                        SharedSend::Timer(info) => lt.send_shared_timer_signal(signal, info),
                     }
                     true
                 } else {

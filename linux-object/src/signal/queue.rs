@@ -93,6 +93,12 @@ struct Queued {
     /// The preallocated entry of a POSIX timer (`k_itimer::sigq`), which
     /// only that timer finds and takes back.
     timer: bool,
+    /// Sent to the PROCESS, not to this one thread: Linux keeps such a signal
+    /// on `signal->shared_pending`, where any thread of the group can take
+    /// it. Here it may sit on the queue of the thread that was chosen to take
+    /// it, and when that thread leaves before it has, the entry goes back to
+    /// the process ([`Self::hand_back_shared`]) instead of dying with it.
+    shared: bool,
 }
 
 impl Queued {
@@ -101,6 +107,14 @@ impl Queued {
             info: SigInfo::bare(signal),
             _charge: None,
             timer: false,
+            shared: false,
+        }
+    }
+
+    fn bare_shared(signal: Signal) -> Queued {
+        Queued {
+            shared: true,
+            ..Queued::bare(signal)
         }
     }
 }
@@ -136,6 +150,33 @@ impl SigQueue {
         info: Option<SigInfo>,
         to: Option<Receiver>,
     ) -> Result<(), QueueFull> {
+        self.send_with(pending, signal, info, to, false)
+    }
+
+    /// [`Self::send`] of a signal sent to the whole PROCESS and queued here,
+    /// on one of its threads: its entry is marked so that it goes back to the
+    /// process if this thread leaves without taking it
+    /// ([`Self::hand_back_shared`]). A send that would have left only the
+    /// bit (past the limit) leaves a bare entry instead, so that the mark has
+    /// something to sit on.
+    pub fn send_shared(
+        &mut self,
+        pending: &mut Sigset,
+        signal: Signal,
+        info: Option<SigInfo>,
+        to: Option<Receiver>,
+    ) -> Result<(), QueueFull> {
+        self.send_with(pending, signal, info, to, true)
+    }
+
+    fn send_with(
+        &mut self,
+        pending: &mut Sigset,
+        signal: Signal,
+        info: Option<SigInfo>,
+        to: Option<Receiver>,
+        shared: bool,
+    ) -> Result<(), QueueFull> {
         if signal.is_standard() && pending.contains(signal) {
             return Ok(());
         }
@@ -152,6 +193,9 @@ impl SigQueue {
                             return Err(QueueFull);
                         }
                         None => {
+                            if shared && self.entries_of(signal) == 0 {
+                                self.push(signal, Queued::bare_shared(signal));
+                            }
                             pending.insert(signal);
                             return Ok(());
                         }
@@ -164,6 +208,7 @@ impl SigQueue {
                     info: info.unwrap_or_else(|| SigInfo::bare(signal)),
                     _charge: charge,
                     timer: false,
+                    shared,
                 },
             );
         }
@@ -176,12 +221,29 @@ impl SigQueue {
     /// which goes in even when its signal is already pending (there is no
     /// `legacy_queue` on this path).
     pub fn send_timer(&mut self, pending: &mut Sigset, signal: Signal, info: SigInfo) {
+        self.send_timer_with(pending, signal, info, false)
+    }
+
+    /// [`Self::send_timer`] of a timer aimed at the whole process, queued on
+    /// one of its threads: see [`Self::send_shared`].
+    pub fn send_timer_shared(&mut self, pending: &mut Sigset, signal: Signal, info: SigInfo) {
+        self.send_timer_with(pending, signal, info, true)
+    }
+
+    fn send_timer_with(
+        &mut self,
+        pending: &mut Sigset,
+        signal: Signal,
+        info: SigInfo,
+        shared: bool,
+    ) {
         self.push(
             signal,
             Queued {
                 info,
                 _charge: None,
                 timer: true,
+                shared,
             },
         );
         pending.insert(signal);
@@ -264,20 +326,67 @@ impl SigQueue {
             return;
         }
         pending.remove(signal);
-        let moved = self.by_signal.remove(&(signal as u8)).unwrap_or_default();
+        let mut moved = self.by_signal.remove(&(signal as u8)).unwrap_or_default();
+        // Everything on the process's own queue was sent to the process: it
+        // stays the process's on the thread it moves to, so that it can go
+        // back if that thread leaves first. A bit with no entry gets a bare
+        // one for the same reason.
+        if moved.is_empty() {
+            moved.push_back(Queued::bare_shared(signal));
+        }
+        for entry in moved.iter_mut() {
+            entry.shared = true;
+        }
         let both = into_pending.contains(signal);
         into_pending.insert(signal);
-        if !both && moved.is_empty() {
-            return;
-        }
         let entries = into.by_signal.entry(signal as u8).or_default();
         if both && entries.is_empty() {
             entries.push_back(Queued::bare(signal));
         }
-        if both && moved.is_empty() {
-            entries.push_back(Queued::bare(signal));
-        }
         entries.extend(moved);
+    }
+
+    /// What a thread that leaves owes its process: every entry here that was
+    /// sent to the process ([`Self::send_shared`], [`Self::move_into`]),
+    /// moved onto `into` (`into_pending` its set), with its charge, in order,
+    /// still marked as the process's. Linux never has to do this, because it
+    /// never moves them off `shared_pending`; a thread that `exit`ed with one
+    /// of them still queued here took it with it, and a `sigqueue` to the
+    /// process was answered 0 and never delivered.
+    ///
+    /// The thread's own entries stay where they are, and so does the bit of
+    /// a signal that still has one. Answers the signals that moved.
+    pub fn hand_back_shared(
+        &mut self,
+        pending: &mut Sigset,
+        into: &mut SigQueue,
+        into_pending: &mut Sigset,
+    ) -> Sigset {
+        let mut handed = Sigset::empty();
+        let keys: alloc::vec::Vec<u8> = self.by_signal.keys().copied().collect();
+        for key in keys {
+            let Some(entries) = self.by_signal.get_mut(&key) else {
+                continue;
+            };
+            if !entries.iter().any(|q| q.shared) {
+                continue;
+            }
+            let Ok(signal) = <Signal as core::convert::TryFrom<u8>>::try_from(key) else {
+                continue;
+            };
+            let (back, own): (VecDeque<Queued>, VecDeque<Queued>) =
+                core::mem::take(entries).into_iter().partition(|q| q.shared);
+            if own.is_empty() {
+                self.by_signal.remove(&key);
+                pending.remove(signal);
+            } else {
+                *entries = own;
+            }
+            handed.insert(signal);
+            into_pending.insert(signal);
+            into.by_signal.entry(key).or_default().extend(back);
+        }
+        handed
     }
 
     /// How many entries `signal` has.

@@ -303,3 +303,50 @@ fn an_image_that_is_not_a_script_passes_the_preflight() {
         .iter()
         .all(|t| t.state() != ThreadState::Dying));
 }
+
+/// What the process was sent and a sibling was holding is still pending once
+/// `de_thread` has killed that sibling: Linux's `shared_pending` survives the
+/// exec, and the image that comes up takes it.
+#[test]
+fn a_signal_a_killed_sibling_was_holding_goes_to_the_caller() {
+    extern crate std;
+    use linux_object::signal::Signal as LinuxSignal;
+    let proc = a_process_with(43_399, 2);
+    let threads = proc.threads();
+    let (sibling, caller) = (threads[0].clone(), threads[1].clone());
+    let me = caller.id();
+    let rt: LinuxSignal = core::convert::TryFrom::try_from(41u8).unwrap();
+    let mut blocked = linux_object::signal::Sigset::empty();
+    blocked.insert(rt);
+    caller.lock_linux().block_signals(&blocked);
+    linux_object::process::send_signal_to_process(proc.id() as usize, rt).unwrap();
+    assert!(sibling.lock_linux().signals.contains(rt));
+    caller.lock_linux().unblock_signals(&blocked);
+    let token = a_token(&proc);
+
+    let other = sibling.clone();
+    std::thread::spawn(move || {
+        while other.state() != ThreadState::Dying {
+            std::thread::sleep(core::time::Duration::from_millis(5));
+        }
+        other.signal_set(Signal::THREAD_TERMINATED);
+        std::thread::sleep(core::time::Duration::from_millis(50));
+        other.terminate_abandoned();
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (proc2, caller2) = (proc.clone(), caller.clone());
+    std::thread::spawn(move || {
+        let _ = tx.send(async_std::task::block_on(de_thread(
+            &caller2, &proc2, &token,
+        )));
+    });
+    let got = rx
+        .recv_timeout(core::time::Duration::from_secs(5))
+        .expect("de_thread never came back");
+    assert!(got.is_ok(), "{:?}", got);
+    assert_eq!(proc.thread_ids(), [me]);
+    assert!(
+        caller.lock_linux().signals.contains(rt),
+        "the signal went with the sibling the exec killed"
+    );
+}

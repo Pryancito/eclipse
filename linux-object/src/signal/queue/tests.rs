@@ -271,14 +271,63 @@ fn a_move_onto_a_pending_signal_keeps_both_deliveries() {
     assert!(op.contains(usr1), "the moved one went");
     assert!(own.take(&mut op, usr1) == SigInfo::bare(usr1));
     assert!(!op.contains(usr1));
-    // Nothing pending on the thread: the bit moves alone, and is one.
+    // Nothing pending on the thread: the bit moves as one bare entry, the
+    // process's (so that it can go back if the thread leaves first), and it
+    // is one delivery.
     let (mut shared, mut sp) = (SigQueue::default(), Sigset::empty());
     let (mut own, mut op) = (SigQueue::default(), Sigset::empty());
     sp.insert(usr1);
     shared.move_into(&mut sp, usr1, &mut own, &mut op);
     assert!(op.contains(usr1));
-    assert_eq!(own.entries_of(usr1), 0);
+    assert_eq!(own.entries_of(usr1), 1);
+    assert!(own.take(&mut op, usr1) == SigInfo::bare(usr1));
+    assert!(!op.contains(usr1));
+    sp.insert(usr1);
+    shared.move_into(&mut sp, usr1, &mut own, &mut op);
     // And a signal not pending does not move.
     shared.move_into(&mut sp, usr1, &mut own, &mut op);
     assert!(op.contains(usr1));
+}
+
+/// What was sent to the process goes back from a thread that leaves; what
+/// was sent to the thread stays with it.
+#[test]
+fn hand_back_takes_the_process_entries_and_leaves_the_thread_ones() {
+    let rt: Signal = 40u8.try_into().unwrap();
+    let (mut own, mut op) = (SigQueue::default(), Sigset::empty());
+    own.send(&mut op, rt, Some(SigInfo::bare(rt)), None)
+        .unwrap();
+    own.send_shared(&mut op, rt, Some(SigInfo::bare(rt)), None)
+        .unwrap();
+    own.send_shared(&mut op, rt, Some(SigInfo::bare(rt)), None)
+        .unwrap();
+    let (mut back, mut bp) = (SigQueue::default(), Sigset::empty());
+    let handed = own.hand_back_shared(&mut op, &mut back, &mut bp);
+    assert!(handed.contains(rt));
+    assert_eq!(back.entries_of(rt), 2);
+    assert!(bp.contains(rt));
+    assert_eq!(own.entries_of(rt), 1, "the thread's own went too");
+    assert!(op.contains(rt));
+    // Nothing of the process's left: nothing to hand back, and the bit stays.
+    let (mut back, mut bp) = (SigQueue::default(), Sigset::empty());
+    assert!(own.hand_back_shared(&mut op, &mut back, &mut bp).is_empty());
+    assert!(op.contains(rt) && !bp.contains(rt));
+}
+
+/// A process-directed standard signal past the user's limit keeps no
+/// information, but still goes back as one delivery.
+#[test]
+fn a_shared_signal_past_the_limit_still_goes_back() {
+    let usr2 = Signal::SIGUSR2;
+    let full = Receiver {
+        uid: 61_234,
+        limit: 0,
+    };
+    let (mut own, mut op) = (SigQueue::default(), Sigset::empty());
+    own.send_shared(&mut op, usr2, Some(SigInfo::bare(usr2)), Some(full))
+        .unwrap();
+    let (mut back, mut bp) = (SigQueue::default(), Sigset::empty());
+    own.hand_back_shared(&mut op, &mut back, &mut bp);
+    assert!(bp.contains(usr2));
+    assert!(!op.contains(usr2));
 }
