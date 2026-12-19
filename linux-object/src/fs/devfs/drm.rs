@@ -3940,12 +3940,11 @@ fn snapshot_fb_for_present(
         .find(|(id, _)| *id == fb_id)
         .map(|(_, vmo)| vmo.clone());
 
-    let gem_ref = if fb.gem_handle_id >= zcore_drivers::scheme::gem_mmap::DRIVER_HANDLE_BASE
-        && zcore_drivers::scheme::gem_mmap::lookup(fb.gem_handle_id).is_some()
-    {
+    let gem_ref = if fb.gem_handle_id >= zcore_drivers::scheme::gem_mmap::DRIVER_HANDLE_BASE {
         // Acquire while DRM_STATE still protects the framebuffer lookup:
         // removal cannot drop the framebuffer's holder between the snapshot
-        // and this independent reference.
+        // and this independent reference. If a Nouveau GEM is no longer
+        // tracked, refuse the snapshot rather than read its stale PA.
         zcore_drivers::scheme::gem_mmap::add_ref(
             fb.gem_handle_id,
             KMS_SCANOUT_HOLDER,
