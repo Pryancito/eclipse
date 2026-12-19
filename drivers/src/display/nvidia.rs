@@ -1222,6 +1222,8 @@ impl NvidiaGpu {
     }
 
     fn present_kms_fb(&self, fb_id: u32) -> bool {
+        // The copied framebuffer metadata must not outlive its GEM backing.
+        let _display = self.display_lifetime.lock();
         use crate::bus::phys_to_virt;
         let Some(fb) = self.kms_fb(fb_id) else {
             return false;
@@ -6387,6 +6389,8 @@ impl DrmScheme for NvidiaGpu {
     }
 
     fn free_buffer(&self, handle: GemHandle) {
+        // Serialize KMS retirement against page_flip/set_plane readers.
+        let _display = self.display_lifetime.lock();
         self.imported_handles.lock().retain(|h| h.id != handle.id);
         self.drop_kms_fbs_for_handle(handle.id);
         if let Some(ref mut a) = *self.vram_allocator.lock() {
