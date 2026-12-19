@@ -42,27 +42,15 @@ pub(super) struct NvkmsCard {
     /// The card's displays as the last probe found them: at load, and again
     /// each time the output poll saw a monitor come or go.
     info: Option<alloc::boxed::Box<KmsInfo>>,
-    /// [`nvkms::hotplug_count`] when this card was last probed.
-    hotplugs: u32,
-    /// The output poll's own state for this card.
-    poll: Poll,
-}
-
-/// What [`NvidiaGpu::nvkms_poll_connectors`] remembers between passes.
-#[derive(Default)]
-struct Poll {
-    /// Passes so far.
-    passes: u32,
-    /// The connected mask the RM's last detection pass gave.
-    rm_connected: Option<u32>,
+    /// The output poll's own state for this card: when to probe again, and
+    /// whether a probe is still owed after one that did not answer.
+    poll: HotplugPoll,
     /// The connectors have been announced since nvkms took the card.
     announced: bool,
 }
 
-/// The RM detection pass runs every this many output-poll passes: 10 s at
-/// the DRM layer's 2 s, Linux's `DRM_OUTPUT_POLL_PERIOD`. nvkms's own
-/// hotplug events are looked at on every pass.
-const RM_DETECT_EVERY: u32 = 5;
+mod hotplug_poll;
+use hotplug_poll::HotplugPoll;
 
 /// What the probe says about the monitors: which display is connected, and
 /// which monitor it is (the EDID's vendor, product and serial).
@@ -409,9 +397,9 @@ impl NvidiaGpu {
         *self.nvkms_device.lock() = Some(NvkmsCard {
             device,
             scanout,
+            poll: HotplugPoll::new(hotplugs, info.is_some()),
             info,
-            hotplugs,
-            poll: Poll::default(),
+            announced: false,
         });
         lines
     }
@@ -1047,7 +1035,7 @@ impl NvidiaGpu {
     /// `output_poll_execute` plus nvidia-drm's hotplug event): whether a
     /// monitor came or went since the last pass, so the DRM layer sends the
     /// hotplug uevent. A pass looks at nvkms's hotplug events, and every
-    /// [`RM_DETECT_EVERY`] passes asks the RM to detect again, for a
+    /// [`hotplug_poll::RM_DETECT_EVERY`] passes asks the RM to detect again, for a
     /// monitor whose event never arrived. On a change the card is probed
     /// again (the modes and EDID nvkms lists) and the RM's connector answer
     /// is read again, so `GETCONNECTOR` tells the new monitor. Also true
@@ -1063,28 +1051,35 @@ impl NvidiaGpu {
             return false;
         };
         let mut changed = false;
-        if !card.poll.announced {
-            card.poll.announced = true;
+        if !card.announced {
+            card.announced = true;
             changed = drives_own_display(self);
         }
-        card.poll.passes = card.poll.passes.wrapping_add(1);
         let hotplugs = nvkms::hotplug_count();
-        let mut probe = hotplugs != card.hotplugs;
-        if card.poll.passes % RM_DETECT_EVERY == 0 {
-            if let Some(mask) = instance.and_then(|i| nvidia_rm_sys::rm_init::connect_state(i).ok())
-            {
-                probe |= card.poll.rm_connected.is_some_and(|was| was != mask);
-                card.poll.rm_connected = Some(mask);
-            }
-        }
-        if !probe {
+        let rm_mask = || instance.and_then(|i| nvidia_rm_sys::rm_init::connect_state(i).ok());
+        let Some(probe) = card.poll.begin(hotplugs, rm_mask) else {
             return changed;
-        }
-        card.hotplugs = hotplugs;
+        };
         let before = monitors(card.info.as_deref());
-        if let Some(info) = card.device.probe() {
-            card.info = Some(info);
-        }
+        // Only an answer acknowledges the hotplug. A probe that fails keeps
+        // the old `info` and leaves the change pending, so it is asked again
+        // (see `hotplug_poll`) instead of being lost until the next one.
+        let fresh = card.device.probe();
+        let was_pending = card.poll.pending();
+        card.poll.finish(probe, fresh.is_some());
+        let Some(info) = fresh else {
+            drop(guard);
+            // Once per run of failures, not on every retry.
+            if was_pending {
+                return changed;
+            }
+            crate::klog_warn!(
+                "[nvkms] {}: hotplug: la consulta de monitores fallo; se reintenta",
+                self.bdf_tag()
+            );
+            return changed;
+        };
+        card.info = Some(info);
         let after = monitors(card.info.as_deref());
         drop(guard);
         if before == after {
