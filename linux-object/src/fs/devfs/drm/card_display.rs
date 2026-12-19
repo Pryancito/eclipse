@@ -96,7 +96,11 @@ pub fn present_on_checked(
     }
     set_crtc_fb_on(card, fb_id);
     if let (Some(driver), Some(own)) = (driver_for_minor(minor), driver_fb_on(card, fb_id)) {
-        if !driver.page_flip(own) {
+        // Pinned while the card's hardware may read it; see `scanout_pin`.
+        let flipped =
+            scanout_pin::flip_pinned(card, fb_id, Some(&driver), |_| driver.page_flip(own))
+                .unwrap_or(false);
+        if !flipped {
             static REFUSED: AtomicBool = AtomicBool::new(false);
             if !REFUSED.swap(true, Ordering::Relaxed) {
                 kernel_hal::klog_warn!(
@@ -152,7 +156,24 @@ pub fn set_mode_on(
         .filter(|d| d.drives_own_display())
         .ok_or(ModeRefused::Fixed)?;
     let own = driver_fb_on(card, fb_id).unwrap_or(0);
-    match driver.set_display_mode(width, height, refresh_hz, own, false) {
+    // A modeset scans `fb_id` out from then on, like a flip: pinned across
+    // the call, and the hardware's once it is accepted.
+    let mut answer = None;
+    if own != 0 {
+        let _ = scanout_pin::flip_pinned(card, fb_id, Some(&driver), |_| {
+            let r = driver.set_display_mode(width, height, refresh_hz, own, false);
+            let ok = matches!(r, Some(Ok(())));
+            answer = Some(r);
+            ok
+        });
+    }
+    // No driver fb (the console's mode), or the fb went before the call: as
+    // before.
+    let answer = match answer {
+        Some(r) => r,
+        None => driver.set_display_mode(width, height, refresh_hz, own, false),
+    };
+    match answer {
         None => Err(ModeRefused::Fixed),
         Some(Err(why)) => Err(ModeRefused::Driver(why)),
         Some(Ok(())) => Ok(()),

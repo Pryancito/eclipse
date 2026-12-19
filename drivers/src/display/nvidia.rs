@@ -6526,6 +6526,19 @@ impl DrmScheme for NvidiaGpu {
         Some(fb_id)
     }
 
+    /// The NVC57E surface flip's front end still fetching the last flip
+    /// (`hwflip_pending`: two mapped control words, no RM lock, no gate).
+    /// nvkms flips report nothing here; the DRM core's grace covers them.
+    fn scanout_flip_pending(&self) -> bool {
+        if self.surfaceflip_state.load(Ordering::Acquire) != 1 {
+            return false;
+        }
+        match *self.rm_device_instance.lock() {
+            Some(dev) => nvidia_rm_sys::rm_init::hwflip_pending(dev),
+            None => false,
+        }
+    }
+
     fn page_flip(&self, fb_id: u32) -> bool {
         let mut drained_us = 0u64;
         loop {

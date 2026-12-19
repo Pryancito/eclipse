@@ -31,7 +31,10 @@ fn a_present_snapshot_keeps_the_framebuffer_memory_alive() {
 
     let (fb, backing) = snapshot_fb_for_present(9601).expect("the fb exists");
     assert_eq!(fb.id, 9601);
-    let backing = backing.expect("a dumb-buffer fb has a VMO to hold");
+    assert!(
+        backing.backing().is_some(),
+        "a dumb-buffer fb has a VMO to hold"
+    );
     assert_eq!(
         Arc::strong_count(&vmo),
         3,
@@ -53,10 +56,9 @@ fn a_present_snapshot_keeps_the_framebuffer_memory_alive() {
     assert_eq!(Arc::strong_count(&vmo), 1);
 }
 
-/// A nouveau-backed framebuffer has no `VmObject` to take a reference on, so
-/// the snapshot reports `None` rather than pretending. That window is closed
-/// from the other end instead, by retiring the framebuffer when the GEM
-/// object is freed -- which is what `retire_framebuffers_for_handle` does.
+/// A nouveau-backed framebuffer has no `VmObject` to take a reference on:
+/// its pin holds no `Arc`, and keeps the memory alive by owning the fb's GEM
+/// reference if the fb is removed meanwhile (`scanout_pin_tests`).
 #[test]
 fn a_nouveau_backed_framebuffer_has_no_reference_to_take() {
     let _serialised = super::test_globals::lock();
@@ -80,9 +82,10 @@ fn a_nouveau_backed_framebuffer_has_no_reference_to_take() {
     let (fb, backing) = snapshot_fb_for_present(9602).expect("the fb exists");
     assert_eq!(fb.gem_handle_id, handle);
     assert!(
-        backing.is_none(),
+        backing.backing().is_none(),
         "there is no VmObject behind a nouveau GEM"
     );
+    drop(backing);
     DRM_STATE.lock().framebuffers.retain(|f| f.id != 9602);
 }
 
