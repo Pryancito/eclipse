@@ -171,6 +171,40 @@ mod tests {
     }
 
     #[test]
+    fn a_drain_into_a_short_dst_still_clears_the_whole_accumulator() {
+        // The scratch is sized once for the widest block the fill will ever
+        // emit, and `dst` is whatever the engine asks for this time, so the
+        // two differ on most blocks. A sum left in the tail that `dst` did
+        // not reach is added to the next block's samples: a stream the
+        // client stopped playing coming back on top of the one that follows.
+        let mut acc = vec![0i32; 4];
+        accumulate_s16(&mut acc, &pcm(&[1000, 2000, 3000, 4000]));
+        let mut narrow = vec![0u8; 4]; // two samples of the four
+        drain_to_s16(&mut acc, &mut narrow);
+        assert_eq!(samples(&narrow), [1000, 2000]);
+        assert!(acc.iter().all(|&a| a == 0), "tail left dirty: {:?}", acc);
+        // And the block that follows is what it was given, not that tail.
+        let mut dst = vec![0u8; 8];
+        accumulate_s16(&mut acc, &pcm(&[1, 2, 3, 4]));
+        drain_to_s16(&mut acc, &mut dst);
+        assert_eq!(samples(&dst), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn the_mix_ignores_whatever_the_scratch_came_in_with() {
+        // `acc` belongs to the caller and outlives the block, so `mix_s16`
+        // promises nothing about its contents on entry -- it clears it
+        // itself. Without that, the first block after a caller reused its
+        // scratch for anything else plays that scratch.
+        let a = pcm(&[100, 100, 100, 100]);
+        let mut dst = vec![0u8; 8];
+        let mut acc = vec![9_999_999i32; 4];
+        mix_s16(&[&a], &mut dst, &mut acc);
+        assert_eq!(samples(&dst), [100, 100, 100, 100]);
+        assert!(acc.iter().all(|&a| a == 0));
+    }
+
+    #[test]
     fn an_odd_trailing_byte_in_a_source_is_ignored() {
         // as_chunks::<2>() drops a dangling byte, matching a frame-aligned ring.
         let a = pcm(&[100, 200]);

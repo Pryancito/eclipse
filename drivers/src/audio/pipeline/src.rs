@@ -713,4 +713,43 @@ mod tests {
             assert!(!Resampler::new(192_000, 48_000, ch).passthrough());
         }
     }
+
+    /// The prototype has unity DC gain but a main lobe that overshoots an
+    /// edge by several percent, so a full-scale square wave comes out of the
+    /// filter past what an `i16` holds. Every other test here feeds it a
+    /// tone well below the rail, where the overshoot still fits and the
+    /// clamp is never reached: without this one, dropping the clamp wraps
+    /// the overshoot and plays a +32767 sample as -32768 -- the loudest
+    /// possible click, on the loudest possible material.
+    #[test]
+    fn a_full_scale_edge_overshoots_the_filter_and_the_output_still_saturates() {
+        let mut r = Resampler::new(48_000, 96_000, 1);
+        let mut input = Vec::new();
+        for i in 0..512usize {
+            input.push(if (i / 16) % 2 == 0 {
+                i16::MAX
+            } else {
+                i16::MIN
+            });
+        }
+        let mut out = Vec::new();
+        r.process(&input, &mut out);
+        assert!(!out.is_empty());
+        // The overshoot really does reach the rail, or the rest of this
+        // test would pass on an input that never tested anything.
+        assert!(
+            out.iter().any(|&s| s == i16::MAX) && out.iter().any(|&s| s == i16::MIN),
+            "the square wave did not drive the filter to either rail"
+        );
+        // And nothing wrapped: in the middle of a loud stretch of one sign
+        // there is no sample of the other, which is what a wrap looks like.
+        for w in out.windows(3) {
+            if w[0] > 16384 && w[2] > 16384 {
+                assert!(w[1] > 0, "a sample wrapped between {} and {}", w[0], w[2]);
+            }
+            if w[0] < -16384 && w[2] < -16384 {
+                assert!(w[1] < 0, "a sample wrapped between {} and {}", w[0], w[2]);
+            }
+        }
+    }
 }
