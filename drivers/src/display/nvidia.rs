@@ -808,33 +808,10 @@ pub(super) use nvkms_takeover::requested as nvkms_requested;
 pub use nvkms_takeover::set_requested as set_nvkms_requested;
 
 impl NvidiaGpu {
-    /// Enter a page-flip operation unless GEM retirement has closed the gate.
-    fn display_operation(&self) -> DisplayLifetimeGuard<'_> {
-        loop {
-            let state = self.display_lifetime.load(Ordering::Acquire);
-            if state & DISPLAY_GATE_CLOSING != 0 {
-                gpu_spin();
-                continue;
-            }
-            assert!(state & DISPLAY_GATE_COUNT_MASK != DISPLAY_GATE_COUNT_MASK);
-            if self.display_lifetime.compare_exchange_weak(
-                state,
-                state + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ).is_ok() {
-                return DisplayLifetimeGuard {
-                    state: &self.display_lifetime,
-                    exclusive: false,
-                };
-            }
-            gpu_spin();
-        }
-    }
-
-    /// Stop new flips and wait for in-progress submissions. The guard stays
-    /// alive through the pending-fetch check and any memory retirement.
-    pub(super) fn display_retire_guard(&self) -> DisplayLifetimeGuard<'_> {
+    /// Serialize a flip or retirement against every other display operation.
+    /// The guard stays alive through submission, pending-fetch checks and any
+    /// memory retirement; no spin mutex is held while the front end is polled.
+    pub(super) fn display_exclusive_guard(&self) -> DisplayLifetimeGuard<'_> {
         loop {
             let state = self.display_lifetime.load(Ordering::Acquire);
             if state & DISPLAY_GATE_CLOSING != 0 {
@@ -6265,6 +6242,9 @@ impl DrmScheme for NvidiaGpu {
         if !gem_free_queue::background() {
             gem_free_queue::reap_deferred_frees(self);
         }
+        // Exclude new flips and wait for any submission already in flight
+        // before dropping the last GEM holder or returning its RM memory.
+        let _display = self.display_exclusive_guard();
         // PRIME share-count gate. A swapchain buffer is referenced by more than
         // one holder at once: the compositor's original GEM_NEW owner plus every
         // PRIME self-import NVK/EGL made of the same buffer (each handed back
@@ -6560,6 +6540,9 @@ impl DrmScheme for NvidiaGpu {
     }
 
     fn page_flip(&self, fb_id: u32) -> bool {
+        // A flip submission and GEM retirement must not pass one another:
+        // GEM_CLOSE drains the asynchronous front end while holding this gate.
+        let _display = self.display_exclusive_guard();
         let Some(fb) = self.kms_fb(fb_id) else {
             return false;
         };
