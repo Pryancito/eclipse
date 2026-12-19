@@ -187,152 +187,185 @@ pub(super) fn chan_notifier_pa_cached() -> Option<u64> {
     }
 }
 
-/// Engine-class objects on a process's channel, keyed by `(channel_token,
-/// object_token, rm_handle, owner_pid, abi16, ctx_idx)`. The channel token is the id
-/// CHANNEL_ALLOC handed back (and mesa echoes as NVIF `token`); draining by
-/// channel on `CHANNEL_FREE` reaps the throwaway-enumeration leak (NEW without
-/// DEL) without touching another live channel's classes. `abi16` marks an
-/// object made by the abi16 `GROBJ_ALLOC` rather than by NVIF NEW: Linux keeps
-/// the two on separate lists (`chan->notifiers` and `abi16->objects`), so
-/// `GPUOBJ_FREE` finds only the former and NVIF DEL only the latter. An NVIF
-/// object is recorded only when it is backed by a REAL RM class object; an
-/// abi16 one always is, with `rm_handle` 0 when there is no RM behind it, so
-/// `GPUOBJ_FREE` can tell it from a handle never allocated (ENOENT).
+/// Engine-class objects on a process's channel, one [`ClassObject`] each.
+/// The channel token is the id CHANNEL_ALLOC handed back (and mesa echoes as
+/// NVIF `token`); draining by channel on `CHANNEL_FREE` reaps the
+/// throwaway-enumeration leak (NEW without DEL) without touching another
+/// live channel's classes. `abi16` marks an object made by the abi16
+/// `GROBJ_ALLOC` rather than by NVIF NEW: Linux keeps the two on separate
+/// lists (`chan->notifiers` and `abi16->objects`), so `GPUOBJ_FREE` finds
+/// only the former and NVIF DEL only the latter. An NVIF object is recorded
+/// only when it is backed by a REAL RM class object; an abi16 one always is,
+/// with `rm_handle` 0 when there is no RM behind it, so `GPUOBJ_FREE` can
+/// tell it from a handle never allocated (ENOENT).
 /// `ctx_idx` is the GPU context the object was allocated in, recorded rather
 /// than looked up again at free time: the RM handle lives in THAT context's
 /// client and nowhere else, and by the time the object is freed the owning
 /// process may have been given a different context (a wedged rebuild) or
 /// none. It is returned alongside `rm_handle` by every remove/drain below.
-static CLASS_OBJECTS: lock::Mutex<alloc::vec::Vec<(u64, u64, u32, u64, bool, u32)>> =
+///
+/// `card` is the GPU the object was made on (`NvidiaGpu::card_key`). The
+/// table is one for the whole system, while channel ids, context indexes
+/// and abi16 handles are per card: a process with a channel on each of two
+/// GPUs (Abyss, zink on both) has a channel 0 and a context 1 on each, and
+/// libdrm's abi16 handles are the same numbers on both. Without the card in
+/// the key, a `CHANNEL_FREE`, a `GPUOBJ_FREE` or the exit of that process on
+/// one card took the other card's objects and freed their RM handles on the
+/// wrong GPU, under a context index that there may be another process's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClassObject {
+    card: usize,
+    channel_token: u64,
+    object_token: u64,
+    rm_handle: u32,
+    owner_pid: u64,
+    abi16: bool,
+    ctx_idx: u32,
+}
+
+static CLASS_OBJECTS: lock::Mutex<alloc::vec::Vec<ClassObject>> =
     lock::Mutex::new(alloc::vec::Vec::new());
 
 pub(super) fn class_object_insert(
+    card: usize,
     channel_token: u64,
     object_token: u64,
     rm_handle: u32,
     owner_pid: u64,
     ctx_idx: u32,
 ) {
-    CLASS_OBJECTS.lock().push((
+    CLASS_OBJECTS.lock().push(ClassObject {
+        card,
         channel_token,
         object_token,
         rm_handle,
         owner_pid,
-        false,
+        abi16: false,
         ctx_idx,
-    ));
+    });
 }
 
 /// An abi16 `GROBJ_ALLOC` object: `handle` is the 32-bit one the client chose.
 pub(super) fn abi16_object_insert(
+    card: usize,
     channel_token: u64,
     handle: u32,
     rm_handle: u32,
     owner_pid: u64,
     ctx_idx: u32,
 ) {
-    CLASS_OBJECTS.lock().push((
+    CLASS_OBJECTS.lock().push(ClassObject {
+        card,
         channel_token,
-        handle as u64,
+        object_token: handle as u64,
         rm_handle,
         owner_pid,
-        true,
+        abi16: true,
         ctx_idx,
-    ));
+    });
 }
 
-/// `GPUOBJ_FREE`'s lookup: the abi16 object `handle` of `channel_token`, the
-/// caller's, removed; its RM handle (0 when it had none). An NVIF object of the
-/// same cookie is not found (`chan->notifiers` does not list it). Returns
-/// `(rm_handle, ctx_idx)`.
+/// `GPUOBJ_FREE`'s lookup: the abi16 object `handle` of `channel_token` on
+/// `card`, the caller's, removed; its RM handle (0 when it had none). An NVIF
+/// object of the same cookie is not found (`chan->notifiers` does not list
+/// it). Returns `(rm_handle, ctx_idx)`.
 pub(super) fn abi16_object_remove(
+    card: usize,
     channel_token: u64,
     handle: u32,
     owner_pid: u64,
 ) -> Option<(u32, u32)> {
     let mut t = CLASS_OBJECTS.lock();
     t.iter()
-        .position(|(ch, obj, _, pid, abi16, _)| {
-            *abi16 && *ch == channel_token && *obj == handle as u64 && *pid == owner_pid
+        .position(|o| {
+            o.abi16
+                && o.card == card
+                && o.channel_token == channel_token
+                && o.object_token == handle as u64
+                && o.owner_pid == owner_pid
         })
         .map(|i| {
             let e = t.remove(i);
-            (e.2, e.5)
+            (e.rm_handle, e.ctx_idx)
         })
 }
 
-/// Removes and returns the RM handle for `object_token`, if it was RM-backed —
-/// scoped to `owner_pid`. The token is a userspace cookie (mesa passes the
-/// object's heap POINTER), and two processes running the same Mesa code get
-/// deterministic-enough allocators that equal pointer values across processes
-/// are a real possibility. An unscoped removal would let one client's NVIF
-/// DEL free ANOTHER live client's (or the compositor's) engine-class object —
-/// tearing its 3D class out from under a running channel, whose next method
-/// of that class then MMU-faults. Match on (object_token, pid) so a DEL can
-/// only ever free the caller's own object. Returns `(rm_handle, ctx_idx)`.
-pub(super) fn class_object_remove(object_token: u64, owner_pid: u64) -> Option<(u32, u32)> {
+/// Removes and returns the RM handle for `object_token`, if it was RM-backed --
+/// scoped to `owner_pid` and `card`. The token is a userspace cookie (mesa
+/// passes the object's heap POINTER), and two processes running the same Mesa
+/// code get deterministic-enough allocators that equal pointer values across
+/// processes are a real possibility. An unscoped removal would let one
+/// client's NVIF DEL free ANOTHER live client's (or the compositor's)
+/// engine-class object -- tearing its 3D class out from under a running
+/// channel, whose next method of that class then MMU-faults. Match on
+/// (object_token, pid, card) so a DEL can only ever free the caller's own
+/// object, on the card it was made on. Returns `(rm_handle, ctx_idx)`.
+pub(super) fn class_object_remove(
+    card: usize,
+    object_token: u64,
+    owner_pid: u64,
+) -> Option<(u32, u32)> {
     let mut t = CLASS_OBJECTS.lock();
     t.iter()
-        .position(|(_, obj, _, pid, abi16, _)| !*abi16 && *obj == object_token && *pid == owner_pid)
+        .position(|o| {
+            !o.abi16 && o.card == card && o.object_token == object_token && o.owner_pid == owner_pid
+        })
         .map(|i| {
             let e = t.remove(i);
-            (e.2, e.5)
+            (e.rm_handle, e.ctx_idx)
         })
 }
 
-/// Drains class objects bound to `channel_token` for `owner_pid` (a
-/// `CHANNEL_FREE` of that channel). Other channels' objects stay.
-/// Each entry is `(object_token, rm_handle, ctx_idx)`.
-pub(super) fn class_objects_drain_channel(
-    channel_token: u64,
-    owner_pid: u64,
+/// Removes and returns every class object of `card` that `take` picks,
+/// as `(object_token, rm_handle, ctx_idx)` for those with an RM handle (an
+/// abi16 object without one has nothing to free), in insertion order.
+fn class_objects_drain_where(
+    card: usize,
+    take: impl Fn(&ClassObject) -> bool,
 ) -> alloc::vec::Vec<(u64, u32, u32)> {
     let mut t = CLASS_OBJECTS.lock();
     let mut out = alloc::vec::Vec::new();
-    let mut i = 0;
-    while i < t.len() {
-        if t[i].0 == channel_token && t[i].3 == owner_pid {
-            let (_ch, token, h, _, _, ctx_idx) = t.remove(i);
-            // An abi16 object without an RM handle has nothing to free.
-            if h != 0 {
-                out.push((token, h, ctx_idx));
-            }
-        } else {
-            i += 1;
+    t.retain(|o| {
+        if o.card != card || !take(o) {
+            return true;
         }
-    }
+        if o.rm_handle != 0 {
+            out.push((o.object_token, o.rm_handle, o.ctx_idx));
+        }
+        false
+    });
     out
 }
 
-/// Drains the class objects owned by `pid` (that process's exit / teardown),
-/// returning `(token, rm_handle, ctx_idx)` for each. Other processes' objects
-/// stay.
-pub(super) fn class_objects_drain_pid(pid: u64) -> alloc::vec::Vec<(u64, u32, u32)> {
-    let mut t = CLASS_OBJECTS.lock();
-    let mut out = alloc::vec::Vec::new();
-    let mut i = 0;
-    while i < t.len() {
-        if t[i].3 == pid {
-            let (_ch, token, h, _, _, ctx_idx) = t.remove(i);
-            if h != 0 {
-                out.push((token, h, ctx_idx));
-            }
-        } else {
-            i += 1;
-        }
-    }
-    out
+/// Drains class objects bound to `channel_token` of `card` for `owner_pid`
+/// (a `CHANNEL_FREE` of that channel). Other channels' objects, and other
+/// cards', stay. Each entry is `(object_token, rm_handle, ctx_idx)`.
+pub(super) fn class_objects_drain_channel(
+    card: usize,
+    channel_token: u64,
+    owner_pid: u64,
+) -> alloc::vec::Vec<(u64, u32, u32)> {
+    class_objects_drain_where(card, |o| {
+        o.channel_token == channel_token && o.owner_pid == owner_pid
+    })
 }
 
-/// Re-keys the class objects owned by `from` to `to`: a zombie context
-/// whose pid the pool has handed to a new process (`NvidiaGpu::
+/// Drains the class objects `pid` made on `card` (that process's exit /
+/// teardown on that card), returning `(token, rm_handle, ctx_idx)` for each.
+/// Other processes' objects, and the same process's on another card, stay.
+pub(super) fn class_objects_drain_pid(card: usize, pid: u64) -> alloc::vec::Vec<(u64, u32, u32)> {
+    class_objects_drain_where(card, |o| o.owner_pid == pid)
+}
+
+/// Re-keys the class objects owned by `from` on `card` to `to`: a zombie
+/// context whose pid the pool has handed to a new process (`NvidiaGpu::
 /// rekey_zombie_wearing`), so the zombie's pid-scoped teardown later takes
 /// nothing of the new process's. Returns how many moved.
-pub(super) fn class_objects_rekey_pid(from: u64, to: u64) -> usize {
+pub(super) fn class_objects_rekey_pid(card: usize, from: u64, to: u64) -> usize {
     let mut n = 0;
     for e in CLASS_OBJECTS.lock().iter_mut() {
-        if e.3 == from {
-            e.3 = to;
+        if e.card == card && e.owner_pid == from {
+            e.owner_pid = to;
             n += 1;
         }
     }

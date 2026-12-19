@@ -7255,6 +7255,16 @@ impl NvidiaGpu {
         }
     }
 
+    /// This card, as a key for the tables that are one for the whole system
+    /// but hold per-card ids (`nouveau_uapi`'s class objects, keyed by
+    /// channel id, context index and abi16 handle, all of them per card).
+    /// The address of the card's `NvidiaGpu`: every card lives in
+    /// `NVIDIA_GPUS` for the whole boot, and it is set before the RM is
+    /// attached, when discovery channels already record objects.
+    pub(super) fn card_key(&self) -> usize {
+        self as *const Self as usize
+    }
+
     fn ensure_console_gpu_brought_up(&self) {
         // Secondary GPUs are already state-loaded at boot by
         // `auto_bringup_compute`; only the console GPU is skipped there, so it is
@@ -8129,7 +8139,7 @@ impl NvidiaGpu {
         //    handle table. Scope to THIS pid.
         {
             use super::nouveau_uapi as nv;
-            let leftovers = nv::class_objects_drain_pid(pid);
+            let leftovers = nv::class_objects_drain_pid(self.card_key(), pid);
             if !leftovers.is_empty() {
                 if let Some(device_instance) = device_instance {
                     for (_, h_object, ctx_idx) in &leftovers {
@@ -8571,7 +8581,7 @@ impl NvidiaGpu {
             for d in self.nouveau_deferred_frees.lock().iter_mut() {
                 maps += rekey_owners(&mut d.mappings, pid, tomb, |m| &mut m.owner_pid);
             }
-            let classes = super::nouveau_uapi::class_objects_rekey_pid(pid, tomb);
+            let classes = super::nouveau_uapi::class_objects_rekey_pid(self.card_key(), pid, tomb);
             let refs = crate::scheme::gem_mmap::rekey_pid(pid, tomb);
             z.pid = tomb;
             log::warn!(
@@ -9664,6 +9674,7 @@ impl NvidiaGpu {
                 Ok((h_object, 0)) => {
                     if abi16 {
                         nv::abi16_object_insert(
+                            self.card_key(),
                             channel_token,
                             object_token as u32,
                             h_object,
@@ -9672,6 +9683,7 @@ impl NvidiaGpu {
                         );
                     } else {
                         nv::class_object_insert(
+                            self.card_key(),
                             channel_token,
                             object_token,
                             h_object,
@@ -9720,7 +9732,14 @@ impl NvidiaGpu {
                 // No RM object behind it, so no context either: the 0 below
                 // is never used as a client, `class_free` is never called for
                 // an rm_handle of 0.
-                nv::abi16_object_insert(channel_token, object_token as u32, 0, owner_pid, 0);
+                nv::abi16_object_insert(
+                    self.card_key(),
+                    channel_token,
+                    object_token as u32,
+                    0,
+                    owner_pid,
+                    0,
+                );
             }
         }
         Ok(())
@@ -10184,7 +10203,9 @@ impl NvidiaGpu {
                 self.nouveau_nvif_devices
                     .lock()
                     .retain(|d| *d != (owner_pid, hdr.object));
-                if let Some((h_object, ctx_idx)) = nv::class_object_remove(hdr.object, owner_pid) {
+                if let Some((h_object, ctx_idx)) =
+                    nv::class_object_remove(self.card_key(), hdr.object, owner_pid)
+                {
                     if let Some(device_instance) = *self.rm_device_instance.lock() {
                         let status =
                             nvidia_rm_sys::rm_init::class_free(device_instance, ctx_idx, h_object);
@@ -10767,7 +10788,8 @@ impl NvidiaGpu {
                 // VAS is shared across channels of the same pid.
                 // (Drained whatever backs the channel: an abi16 object on a
                 // discovery channel is bookkeeping that must go with it.)
-                let leftovers = nv::class_objects_drain_channel(channel_id as u64, owner_pid);
+                let leftovers =
+                    nv::class_objects_drain_channel(self.card_key(), channel_id as u64, owner_pid);
                 if was_rm_backed {
                     if let Some(device_instance) = *self.rm_device_instance.lock() {
                         for (_token, h_object, ctx_idx) in leftovers.iter() {
@@ -12781,9 +12803,12 @@ impl NvidiaGpu {
                 if !self.nouveau_channel_is_callers(req.channel, owner_pid) {
                     return Err(nv::EINVAL);
                 }
-                let Some((h_object, ctx_idx)) =
-                    nv::abi16_object_remove(req.channel as u64, req.handle, owner_pid)
-                else {
+                let Some((h_object, ctx_idx)) = nv::abi16_object_remove(
+                    self.card_key(),
+                    req.channel as u64,
+                    req.handle,
+                    owner_pid,
+                ) else {
                     return Err(nv::ENOENT);
                 };
                 if h_object != 0 {

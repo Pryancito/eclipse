@@ -502,7 +502,7 @@ fn an_nvif_del_whose_rm_object_is_already_gone_still_removes_it_here() {
     );
     assert_eq!(rm_calls_since(before), ["class_free"]);
     assert_eq!(
-        nv::class_object_remove(0x1000, A),
+        nv::class_object_remove(gpu.card_key(), 0x1000, A),
         None,
         "gone here, whatever the RM said"
     );

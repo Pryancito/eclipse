@@ -1262,7 +1262,7 @@ fn nvif_new_of_a_subchannel_needs_the_callers_channel_and_records_nothing_withou
         Err(nv::EINVAL)
     );
     assert!(
-        nv::class_objects_drain_pid(A).is_empty(),
+        nv::class_objects_drain_pid(gpu.card_key(), A).is_empty(),
         "a discovery channel builds no RM object, so there is nothing to reap"
     );
     assert_eq!(channel_free(&gpu, 0, A), Ok(0));
@@ -1280,10 +1280,10 @@ fn nvif_del_and_the_class_registry_are_scoped_to_the_owner_and_the_channel() {
     // The ctx index each object was built in travels with it: the RM handle
     // only exists in that context's client, so every remove/drain below has
     // to hand it back for the free to name the right client.
-    nv::class_object_insert(3, 0x1000, 0x5a5a, A, 1);
-    nv::class_object_insert(3, 0x1000, 0x6b6b, B, 2);
-    nv::class_object_insert(4, 0x2000, 0x7c7c, A, 1);
-    nv::class_object_insert(3, 0x3000, 0x8d8d, A, 1);
+    nv::class_object_insert(gpu.card_key(), 3, 0x1000, 0x5a5a, A, 1);
+    nv::class_object_insert(gpu.card_key(), 3, 0x1000, 0x6b6b, B, 2);
+    nv::class_object_insert(gpu.card_key(), 4, 0x2000, 0x7c7c, A, 1);
+    nv::class_object_insert(gpu.card_key(), 3, 0x3000, 0x8d8d, A, 1);
     // A DEL names the object by the cookie mesa passed at NEW (a heap
     // pointer, so equal across processes): only the caller's goes.
     assert_eq!(
@@ -1295,30 +1295,43 @@ fn nvif_del_and_the_class_registry_are_scoped_to_the_owner_and_the_channel() {
         Nvif::new(nv::NVIF_IOCTL_V0_DEL, 0, 3, 0x1000, HDR).send(&gpu, A),
         Ok(0)
     );
-    assert_eq!(nv::class_object_remove(0x1000, A), None, "gone");
     assert_eq!(
-        nv::class_object_remove(0x1000, B),
+        nv::class_object_remove(gpu.card_key(), 0x1000, A),
+        None,
+        "gone"
+    );
+    assert_eq!(
+        nv::class_object_remove(gpu.card_key(), 0x1000, B),
         Some((0x6b6b, 2)),
         "B's survived A's DEL, with B's own context"
     );
     // CHANNEL_FREE reaps what a process left on THAT channel.
-    assert_eq!(nv::class_objects_drain_channel(3, B), alloc::vec![]);
     assert_eq!(
-        nv::class_objects_drain_channel(3, A),
+        nv::class_objects_drain_channel(gpu.card_key(), 3, B),
+        alloc::vec![]
+    );
+    assert_eq!(
+        nv::class_objects_drain_channel(gpu.card_key(), 3, A),
         alloc::vec![(0x3000, 0x8d8d, 1)]
     );
-    assert_eq!(nv::class_objects_drain_channel(4, B), alloc::vec![]);
-    // Process exit reaps everything of that pid, across channels.
-    nv::class_object_insert(5, 0x5000, 0x9e9e, A, 1);
-    nv::class_object_insert(5, 0x6000, 0xafaf, B, 2);
     assert_eq!(
-        nv::class_objects_drain_pid(A),
+        nv::class_objects_drain_channel(gpu.card_key(), 4, B),
+        alloc::vec![]
+    );
+    // Process exit reaps everything of that pid, across channels.
+    nv::class_object_insert(gpu.card_key(), 5, 0x5000, 0x9e9e, A, 1);
+    nv::class_object_insert(gpu.card_key(), 5, 0x6000, 0xafaf, B, 2);
+    assert_eq!(
+        nv::class_objects_drain_pid(gpu.card_key(), A),
         alloc::vec![(0x2000, 0x7c7c, 1), (0x5000, 0x9e9e, 1)],
         "in insertion order"
     );
-    assert_eq!(nv::class_objects_drain_pid(A), alloc::vec![]);
     assert_eq!(
-        nv::class_objects_drain_pid(B),
+        nv::class_objects_drain_pid(gpu.card_key(), A),
+        alloc::vec![]
+    );
+    assert_eq!(
+        nv::class_objects_drain_pid(gpu.card_key(), B),
         alloc::vec![(0x6000, 0xafaf, 2)]
     );
 }
@@ -2190,7 +2203,7 @@ fn with_the_rm_a_subchannel_new_builds_the_class_on_the_callers_context_and_chan
         assert_eq!(f.maps.len(), 1);
         assert_eq!(f.bad, 0);
     }
-    assert!(nv::class_objects_drain_pid(A).is_empty());
+    assert!(nv::class_objects_drain_pid(gpu.card_key(), A).is_empty());
     // The RM refuses the class: the NEW fails rather than leaving a
     // class NVK will submit methods of.
     channel_alloc(&gpu, A).unwrap();
@@ -2200,9 +2213,62 @@ fn with_the_rm_a_subchannel_new_builds_the_class_on_the_callers_context_and_chan
         Err(nv::EINVAL)
     );
     FAKE_RM.lock().refuse_class = false;
-    assert!(nv::class_objects_drain_pid(A).is_empty());
+    assert!(nv::class_objects_drain_pid(gpu.card_key(), A).is_empty());
     gpu.nouveau_release_process(A);
     gpu.nouveau_release_process(B);
+}
+
+/// One process with a channel on each of two cards (Abyss opens both GPUs)
+/// gets channel 0 and context 1 on both, and makes the same classes with the
+/// same cookies on both. The class-object table is one for the system, so
+/// without the card in its key a `CHANNEL_FREE` on the second card reaped the
+/// first card's objects too, and freed their RM handles on the wrong GPU;
+/// the process's exit on one card did the same to the other's.
+#[test]
+fn class_objects_of_one_card_are_never_reaped_by_another_cards_channel_free_or_exit() {
+    let _g = LOCK.lock();
+    let _live = LiveBytes::hold();
+    let first = gpu_rm();
+    let second = gpu();
+    *second.rm_device_instance.lock() = Some(0);
+    second.ctx0_owner.store(COMP, Ordering::Release);
+    channel_alloc(&first, A).unwrap();
+    channel_alloc(&second, A).unwrap();
+    assert_eq!(subchan_new(0, 0xc597, 0x1000).send(&first, A), Ok(0));
+    assert_eq!(subchan_new(0, 0xc597, 0x1000).send(&second, A), Ok(0));
+    let first_h = FAKE_RM.lock().classes[0].0;
+    assert_eq!(FAKE_RM.lock().classes.len(), 2);
+
+    assert_eq!(channel_free(&second, 0, A), Ok(0));
+    {
+        let f = FAKE_RM.lock();
+        assert_eq!(
+            f.class_frees, 1,
+            "the second card's channel reaps its own object only"
+        );
+        assert_eq!(
+            f.classes.iter().map(|c| c.0).collect::<Vec<_>>(),
+            [first_h],
+            "the first card's class is still alive"
+        );
+    }
+    assert_eq!(
+        nv::class_objects_drain_channel(second.card_key(), 0, A),
+        alloc::vec![]
+    );
+
+    // The same at exit: the second card's teardown takes nothing of the
+    // first card's.
+    assert_eq!(subchan_new(0, 0xc5c0, 0x2000).send(&first, A), Ok(0));
+    second.nouveau_release_process(A);
+    assert_eq!(FAKE_RM.lock().class_frees, 1);
+    assert_eq!(
+        nv::class_objects_drain_pid(first.card_key(), A).len(),
+        2,
+        "both of the first card's objects are still on its books"
+    );
+    first.nouveau_release_process(A);
+    assert_eq!(FAKE_RM.lock().bad, 0);
 }
 
 #[test]
