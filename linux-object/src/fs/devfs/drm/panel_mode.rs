@@ -101,6 +101,84 @@ fn record(width: u32, height: u32) {
     *SET_MODE.lock() = (firmware != Some((width, height))).then_some((width, height));
 }
 
+/// The mode the panel scanned out before a commit's modeset, for putting it
+/// back when the rest of that commit fails ([`ModeBefore::revert`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModeBefore {
+    /// [`SET_MODE`] as it was.
+    set: Option<(u32, u32)>,
+    width: u32,
+    height: u32,
+    refresh_hz: u32,
+    /// The DRM fb the panel scanned out (0: none).
+    fb_id: u32,
+}
+
+impl ModeBefore {
+    /// What the panel shows now. `mode_blob` is the CRTC's committed
+    /// `MODE_ID` (its refresh rate is the one to go back to); without one,
+    /// the driver's listed mode of that size, else 60 Hz. Takes the DRM
+    /// lock only briefly, never across a driver call.
+    pub fn capture(mode_blob: Option<&[u8]>, fb_id: u32) -> Option<ModeBefore> {
+        let (width, height) = panel_mode()?;
+        let from_blob = mode_blob.filter(|d| d.len() == 68).and_then(|d| {
+            let w = u16::from_ne_bytes([d[4], d[5]]) as u32;
+            let h = u16::from_ne_bytes([d[14], d[15]]) as u32;
+            let hz = u32::from_ne_bytes([d[24], d[25], d[26], d[27]]);
+            ((w, h) == (width, height) && hz != 0).then_some(hz)
+        });
+        let refresh_hz = from_blob
+            .or_else(|| {
+                driver_modes()
+                    .iter()
+                    .find(|m| (m.width, m.height) == (width, height))
+                    .map(|m| m.refresh_hz)
+            })
+            .unwrap_or(60);
+        Some(ModeBefore {
+            set: *SET_MODE.lock(),
+            width,
+            height,
+            refresh_hz,
+            fb_id,
+        })
+    }
+
+    /// Put the panel back in this mode after a commit that set another one
+    /// failed further on, so the hardware, [`panel_mode`] and the restored
+    /// atomic state describe the same mode again. Call it with no DRM lock
+    /// held.
+    ///
+    /// If the driver refuses to go back, [`SET_MODE`] keeps the mode it
+    /// actually scans out: [`panel_mode`] then tells the truth, and since
+    /// the atomic state is back at this mode, [`needs_modeset`] says the
+    /// next commit of it is a modeset and retries it.
+    pub fn revert(self) -> bool {
+        let mut r = set_mode(self.width, self.height, self.refresh_hz, self.fb_id, false);
+        if r.is_err() && self.fb_id != 0 {
+            // The old fb may be gone since: the mode alone, as a modeset
+            // with no fb of the driver's own does.
+            r = set_mode(self.width, self.height, self.refresh_hz, 0, false);
+        }
+        match r {
+            Ok(()) => {
+                *SET_MODE.lock() = self.set;
+                true
+            }
+            Err(why) => {
+                log::error!(
+                    "[drm] ATOMIC rollback: driver will not go back to {}x{}@{}: {why:?}; panel stays at {:?}",
+                    self.width,
+                    self.height,
+                    self.refresh_hz,
+                    panel_mode()
+                );
+                false
+            }
+        }
+    }
+}
+
 /// Whether a client's mode needs a modeset: it is not what the panel shows.
 pub fn needs_modeset(width: u32, height: u32) -> bool {
     panel_mode() != Some((width, height))

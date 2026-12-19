@@ -2291,7 +2291,7 @@ use card_fbs::CardFbs;
 pub use card_fbs::PANEL_CARD;
 
 mod atomic_rollback;
-use atomic_rollback::restore_atomic_state;
+use atomic_rollback::Rollback;
 mod hw_vblank;
 use hw_vblank::complete_flip;
 mod card_display;
@@ -7525,6 +7525,9 @@ pub fn atomic_commit(
     if completion && !settle_outstanding_flip() {
         return Err(AtomicError::Busy);
     }
+    // Saved before anything changes, the panel's mode included, and put back
+    // whole if the present at the end fails.
+    let rollback = Rollback::capture(modeset.is_some());
     // The modeset goes first, before any state: a refusal leaves it all.
     if let Some((w, h, hz, fb)) = modeset {
         set_mode(w, h, hz, fb, false).map_err(|_| AtomicError::Device)?;
@@ -7532,7 +7535,9 @@ pub fn atomic_commit(
 
     // --- Commit phase ---
     //
-    // Everything below is undone if the present at the end fails. Linux builds
+    // Everything below, and the modeset above, is undone if the present at
+    // the end fails: the driver is told to go back to the mode it scanned out
+    // before, and `SET_MODE` with it (`Rollback::restore`). Linux builds
     // a duplicated `drm_atomic_state` and only swaps it in once the check AND
     // the commit tail have succeeded (`drm_atomic_helper_swap_state`), so a
     // failed commit leaves every object exactly as it was. Applying first and
@@ -7540,16 +7545,6 @@ pub fn atomic_commit(
     // never reached the screen: wlroots' own connector state then agreed with
     // the readback, so its next commit computed an empty diff and never
     // retried -- a black output the compositor believes is on.
-    let rollback = {
-        let state = DRM_STATE.lock();
-        let blob_id = state.atomic.mode_blob_id;
-        let blob = state
-            .blobs
-            .iter()
-            .find(|b| b.id == blob_id)
-            .map(|b| (b.id, b.data.clone()));
-        (state.atomic, state.crtc_fb.panel(), blob)
-    };
     {
         let mut state = DRM_STATE.lock();
         if let Some(blob_id) = upd.mode_blob {
@@ -7608,7 +7603,6 @@ pub fn atomic_commit(
     // MODE_ID is `crtc_state->enable`: a blob sets the mode, 0 unsets it
     // (`drm_atomic_set_mode_prop_for_crtc`). Put back with the rest if the
     // present below fails.
-    let enabled_before = crtc_enabled();
     if let Some(blob_id) = upd.mode_blob {
         set_crtc_enabled(blob_id != 0);
     }
@@ -7624,8 +7618,7 @@ pub fn atomic_commit(
                 damage_rect_from_blob(blob_id, fb.width, fb.height)
             });
             if !present_now_region(fb_id, SYNTH_CRTC_ID, rect) {
-                restore_atomic_state(rollback);
-                set_crtc_enabled(enabled_before);
+                rollback.restore();
                 return Err(AtomicError::Device);
             }
         }
@@ -7634,9 +7627,8 @@ pub fn atomic_commit(
         // This un-blanked nothing, so a DPMS-style `ACTIVE = 1` left the
         // panel black until the next frame.
         _ => {
-            if upd.active == Some(true) && !rollback.0.active && !crtc_relight() {
-                restore_atomic_state(rollback);
-                set_crtc_enabled(enabled_before);
+            if upd.active == Some(true) && !rollback.atomic.active && !crtc_relight() {
+                rollback.restore();
                 return Err(AtomicError::Device);
             }
         }
@@ -8630,6 +8622,8 @@ mod prime_import_card_tests;
 /// Turning a screen off, and a commit that fails leaving nothing behind.
 #[cfg(test)]
 mod blanking_and_atomic_rollback_tests;
+#[cfg(test)]
+mod atomic_transaction_tests;
 
 #[cfg(test)]
 mod cursor_invalidate_tests;
