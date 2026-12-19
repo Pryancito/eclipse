@@ -226,3 +226,29 @@ fn nothing_is_pinned_by_a_zero_length_range() {
     vmo.decommit(0, PAGE_SIZE).unwrap();
     assert_eq!(held(&vmo), [false, true, true, true]);
 }
+
+#[test]
+/// `ZX_VMO_OP_ZERO` over a pinned page zeroes it where it is. It is the
+/// fourth way of taking a page away: a whole page used to be dropped from
+/// the object and its frame handed back to the allocator under the pin, so
+/// the device kept writing into memory somebody else now owned, and the
+/// unpin that followed found no frame to unpin. Zircon zeroes a pinned
+/// page in place (`VmCowPages::ZeroPagesLocked`).
+fn zeroing_a_pinned_page_keeps_its_frame() {
+    let vmo = committed();
+    vmo.write(0, &[0xa5; 2 * PAGE_SIZE]).unwrap();
+    let before = vmo.committed_paddr(0);
+    let pinned = pin(&vmo, 0, PAGE_SIZE);
+    vmo.zero(0, 2 * PAGE_SIZE).unwrap();
+    assert_eq!(
+        vmo.committed_paddr(0),
+        before,
+        "the pinned frame left the object"
+    );
+    let mut buf = [0xffu8; 2 * PAGE_SIZE];
+    vmo.read(0, &mut buf).unwrap();
+    assert!(buf.iter().all(|&b| b == 0), "zero left bytes behind");
+    // The unpinned page still goes back, as before.
+    assert_eq!(held(&vmo), [true, false, true, true]);
+    pinned.release().unwrap();
+}

@@ -1456,7 +1456,15 @@ impl VMObjectTrait for VMObjectPaged {
             let mut unwanted = VecDeque::new();
             for block in iter {
                 //let paddr = self.commit_page(block.block, MMUFlags::READ)?;
-                if block.len() == PAGE_SIZE && !inner.is_contiguous() {
+                // A pinned page keeps its frame: a device may be writing into
+                // it, and `unpin` has to find it there. It is zeroed in place
+                // below, as Zircon's `ZeroPagesLocked` does; `decommit` and
+                // `set_len` refuse it for the same reason.
+                let pinned = inner
+                    .frames
+                    .get(&block.block)
+                    .is_some_and(|frame| frame.pin_count != 0);
+                if block.len() == PAGE_SIZE && !inner.is_contiguous() && !pinned {
                     range_changes.blank_fills = true;
                     let committed = inner.commit_page(block.block, MMUFlags::WRITE, range_changes);
                     range_changes.blank_fills = false;
