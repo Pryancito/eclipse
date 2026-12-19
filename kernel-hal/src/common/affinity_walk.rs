@@ -208,10 +208,7 @@ impl AffinityWalk {
     /// walk before a later addressable CPU in the same cluster is discovered.
     /// This matters on AArch64 while the kernel uses GICv2 SGI target lists,
     /// which cannot name every MPIDR affinity PSCI can start.
-    pub fn next_candidate_where(
-        &mut self,
-        mut can_address: impl FnMut(u32) -> bool,
-    ) -> Step {
+    pub fn next_candidate_where(&mut self, mut can_address: impl FnMut(u32) -> bool) -> Step {
         loop {
             if self.done || self.started >= self.room {
                 return Step::Done;
@@ -367,9 +364,9 @@ mod tests {
     fn gicv2_walk_never_probes_a_cpu_it_cannot_target_with_an_sgi() {
         let mut walk = AffinityWalk::new(0, 63);
         let mut probed = Vec::new();
-        while let Step::Probe(aff) = walk.next_candidate_where(|a| {
-            crate::common::cpu_topology::gicv2_sgi_target(a).is_some()
-        }) {
+        while let Step::Probe(aff) = walk
+            .next_candidate_where(|a| crate::common::cpu_topology::gicv2_sgi_target(a).is_some())
+        {
             assert!(crate::common::cpu_topology::gicv2_sgi_target(aff).is_some());
             probed.push(aff);
             // Model every addressable CPU as present so the walk reaches the

@@ -113,7 +113,6 @@ fn a_dumb_buffer_framebuffer_takes_no_gem_reference() {
     assert!(gem_mmap::lookup(low).is_none());
 }
 
-
 /// A failed ADDFB2 must give back the GEM reference it acquired before
 /// validating the dimensions, rather than pinning an unusable object forever.
 #[test]
@@ -130,7 +129,6 @@ fn rejected_framebuffer_releases_its_temporary_gem_reference() {
     );
     assert_eq!(gem_mmap::dec_ref(handle, CLIENT), DecRef::Freed);
 }
-
 
 /// A CPU/CE present snapshots the physical range after dropping DRM_STATE.
 /// Its independent holder must survive RMFB until the present operation ends.

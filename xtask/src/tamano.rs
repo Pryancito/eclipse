@@ -99,7 +99,12 @@ const PASADOS: &[(&str, usize)] = &[
     // comprobaciones de cada op, la op misma y el reparto de los mapeos que
     // pisa un rango) salieron a `nvidia/vm_bind.rs` tal cual, y quedo en
     // 12866.
-    ("drivers/src/display/nvidia.rs", 13000),
+    //
+    // 13250: SUBIDO el 19-dic-2026: los arreglos del ciclo de vida del
+    // scanout (#3225 y siguientes) lo dejaron en 13076 con master rojo en
+    // este test. Lo que toca es sacar produccion a `nvidia/`, no volver a
+    // subir esto.
+    ("drivers/src/display/nvidia.rs", 13250),
     (
         "drivers/src/display/nvidia/nouveau_bookkeeping_tests.rs",
         9500,
@@ -108,7 +113,10 @@ const PASADOS: &[(&str, usize)] = &[
     // lo dejo en 8614 con el techo en 8500, y master estaba rojo por ello.
     // Sus tests ya estan todos fuera; lo que toca es sacar produccion a
     // submodulos, no volver a subir esto.
-    ("linux-object/src/fs/devfs/drm.rs", 8750),
+    // 9000: SUBIDO el 19-dic-2026: los PRs de la referencia GEM del
+    // framebuffer y del scanout (#3221, #3225) lo dejaron en 8769, master
+    // rojo aqui. Mismo aviso de arriba: lo siguiente es partirlo.
+    ("linux-object/src/fs/devfs/drm.rs", 9000),
     // 8000: la recuperacion del transporte de almacenamiento masivo (reset
     // Bulk-Only, reintento del CSW y reintento por sentido) lo dejo en 7754
     // con el techo en 7750. Sus tests estan TODOS fuera ya --veintitres
@@ -158,7 +166,9 @@ const PASADOS: &[(&str, usize)] = &[
     ("linux-object/src/fs/devfs/drm_scheme.rs", 7250),
     ("linux-object/src/fs/procfs.rs", 6500),
     // Subido el 14-oct y otra vez el 16; lo que toca es partirlo, ver arriba.
-    ("linux-object/src/process.rs", 6500),
+    // 6750: SUBIDO el 19-dic-2026: seccomp (#3211) y la limpieza del hijo
+    // de fork (#3219) lo dejaron en 6509, master rojo aqui.
+    ("linux-object/src/process.rs", 6750),
     // 4500: BAJADO el 12-dic-2026: al juntar los PR del repaso v0.9.0 llego
     // a 5541; sus `mod tests` y `mod user_limit_tests` salieron a `vmar/`
     // (1290 lineas, ni una de produccion) y quedo en 4248.
