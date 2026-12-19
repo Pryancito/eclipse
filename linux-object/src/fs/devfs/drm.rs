@@ -2933,11 +2933,10 @@ pub fn dmabuf_drop_gem_ref(handle_id: u32) {
 /// framebuffer is.
 const KMS_FB_HOLDER: u64 = u64::MAX;
 
-/// Release the reference a KMS framebuffer took atomically with resolving
-/// its nouveau GEM backing. Dropping the last reference must go through the
-/// driver's GEM_CLOSE path so VM_BIND mappings are drained before RM memory is
-/// returned.
-fn fb_drop_gem_ref(handle_id: u32) {
+/// Release a KMS-owned reference. Dropping the last reference must go
+/// through the driver's GEM_CLOSE path so VM_BIND mappings are drained before
+/// RM memory is returned.
+fn fb_drop_gem_ref_for(handle_id: u32, holder: u64) {
     if handle_id < zcore_drivers::scheme::gem_mmap::DRIVER_HANDLE_BASE {
         return;
     }
@@ -2948,13 +2947,32 @@ fn fb_drop_gem_ref(handle_id: u32) {
     }
     match prime_import::driver_holding_gem(handle_id).or_else(get_primary_driver) {
         Some(driver) => {
-            driver.nouveau_gem_close(handle_id, KMS_FB_HOLDER);
+            driver.nouveau_gem_close(handle_id, holder);
         }
         None => {
-            zcore_drivers::scheme::gem_mmap::dec_ref(handle_id, KMS_FB_HOLDER);
+            zcore_drivers::scheme::gem_mmap::dec_ref(handle_id, holder);
         }
     }
     nouveau_cpu_vmo_forget_if_gone(handle_id);
+}
+
+fn fb_drop_gem_ref(handle_id: u32) {
+    fb_drop_gem_ref_for(handle_id, KMS_FB_HOLDER);
+}
+
+/// A scanout operation is not the framebuffer itself: RMFB may remove the
+/// framebuffer while a CPU/CE present is still reading its source GEM. Keep a
+/// distinct holder until that operation has finished.
+const KMS_SCANOUT_HOLDER: u64 = u64::MAX - 1;
+
+struct ScanoutGemRef {
+    handle_id: u32,
+}
+
+impl Drop for ScanoutGemRef {
+    fn drop(&mut self) {
+        fb_drop_gem_ref_for(self.handle_id, KMS_SCANOUT_HOLDER);
+    }
 }
 
 /// A GEM reference acquired while ADDFB2 is still being constructed. Every
@@ -3891,25 +3909,19 @@ fn cursor_read_is_synced(
         .is_some_and(|(c0, c1)| c0 >= s0 && c1 <= s1)
 }
 
-/// Take a framebuffer's geometry AND a reference that keeps its memory alive for
-/// as long as the returned guard lives.
+/// Take a framebuffer's geometry AND a reference that keeps its memory alive
+/// for as long as the returned guards live.
 ///
-/// The present path copies `DrmFramebuffer` out of `DRM_STATE` (it is `Copy`),
-/// drops the lock, and then blits from `phys_addr` for anything between a
-/// millisecond and ~100 ms, re-enabling interrupts between bands. It held no
-/// reference at all while doing that, so a concurrent `rmfb` -- or a process
-/// exit -- could drop the last `Arc<VmObject>`, hand the frames back to the
-/// allocator, and let the in-flight blit read memory that now belongs to
-/// somebody else. `release_process`'s comment argued the process's mappings are
-/// already gone by then, which covers userspace writers but says nothing about a
-/// kernel blit in flight on another CPU.
-///
-/// The second element is that reference. It is `None` when the backing is a
-/// nouveau GEM object, which has no `VmObject` to take a reference on -- that
-/// case is covered instead by retiring the framebuffer when the GEM object is
-/// freed (see [`retire_framebuffers_for_handle`]), which closes the window from
-/// the other end.
-fn snapshot_fb_for_present(fb_id: u32) -> Option<(DrmFramebuffer, Option<Arc<VmObject>>)> {
+/// The present path copies `DrmFramebuffer` out of `DRM_STATE`, drops the
+/// lock, and then reads its physical range during a CPU blit or CE submission.
+/// A dumb buffer is protected by its VMO Arc. A Nouveau GEM needs a separate
+/// temporary holder: the framebuffer's own holder can be dropped by concurrent
+/// RMFB/process exit while this present is still in flight. Acquire that holder
+/// before releasing `DRM_STATE`, so removal cannot race between finding the fb
+/// and pinning its GEM.
+fn snapshot_fb_for_present(
+    fb_id: u32,
+) -> Option<(DrmFramebuffer, Option<Arc<VmObject>>, Option<ScanoutGemRef>)> {
     let state = DRM_STATE.lock();
     let fb = *state.framebuffers.iter().find(|f| f.id == fb_id)?;
     let backing = state
@@ -3917,7 +3929,23 @@ fn snapshot_fb_for_present(fb_id: u32) -> Option<(DrmFramebuffer, Option<Arc<VmO
         .iter()
         .find(|(id, _)| *id == fb_id)
         .map(|(_, vmo)| vmo.clone());
-    Some((fb, backing))
+
+    let gem_ref = if fb.gem_handle_id >= zcore_drivers::scheme::gem_mmap::DRIVER_HANDLE_BASE {
+        // RMFB and process-exit remove the framebuffer under DRM_STATE before
+        // releasing its own holder. Taking this extra reference while that
+        // lock is held makes the lifetime hand-off atomic with the snapshot.
+        zcore_drivers::scheme::gem_mmap::add_ref(
+            fb.gem_handle_id,
+            KMS_SCANOUT_HOLDER,
+        )?;
+        Some(ScanoutGemRef {
+            handle_id: fb.gem_handle_id,
+        })
+    } else {
+        None
+    };
+
+    Some((fb, backing, gem_ref))
 }
 
 /// How many retired framebuffer ids [`DrmState::fb_retirements`] remembers.
@@ -4126,7 +4154,7 @@ pub fn scanout_region_checked(
 ) -> Result<(), PresentError> {
     // `_backing` is held for the whole function on purpose: it is what stops a
     // concurrent RMFB or process exit from freeing the frames under the blit.
-    let (fb, _backing) = match snapshot_fb_for_present(fb_id) {
+    let (fb, _backing, _gem_ref) = match snapshot_fb_for_present(fb_id) {
         Some(v) => v,
         None => {
             warn!("[drm] scanout: fb_id={} not found", fb_id);
