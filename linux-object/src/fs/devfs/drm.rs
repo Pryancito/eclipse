@@ -2962,8 +2962,10 @@ fn fb_drop_gem_ref(handle_id: u32) {
 
 /// A scanout operation is not the framebuffer itself: RMFB may remove the
 /// framebuffer while a CPU/CE present is still reading its source GEM. Keep a
-/// distinct holder until that operation has finished.
-const KMS_SCANOUT_HOLDER: u64 = u64::MAX - 1;
+/// distinct holder until that operation has finished. The two existing
+/// sentinels are reserved by the KMS framebuffer (`u64::MAX`) and PRIME
+/// dma-buf (`u64::MAX - 1`) references, so scanout uses the next slot.
+const KMS_SCANOUT_HOLDER: u64 = u64::MAX - 2;
 
 struct ScanoutGemRef {
     handle_id: u32,
