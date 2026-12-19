@@ -62,6 +62,11 @@ pub struct DrmFileState {
     /// where a request that arrives with the CRTC already off is EINVAL --
     /// so the sync arm takes this mark BEFORE it looks at the CRTC.
     vblank_wait_cut_short: AtomicUsize,
+    /// This open is a lessee's (`drm_file.master->lessor != NULL`), made by
+    /// `CREATE_LEASE` with [`Self::for_lessee`]: what it may name is its
+    /// lease's ([`super::lease_objects_of`]), it never takes the device's
+    /// master, and it cannot lease further.
+    lessee: bool,
 }
 
 impl DrmFileState {
@@ -72,7 +77,32 @@ impl DrmFileState {
     /// `drm_open_helper`: a fresh `drm_file` on `minor`, and, as
     /// `drm_master_open` does, the device's master when no open holds it.
     pub fn for_minor(minor: u32) -> Arc<Self> {
-        let file = Arc::new(Self {
+        let file = Self::blank(minor, false);
+        if minor != NO_MINOR {
+            let owner = Arc::as_ptr(&file) as usize;
+            master_open(minor, owner);
+            if current_is_root() {
+                authenticate(minor, owner);
+            }
+        }
+        file
+    }
+
+    /// `drm_mode_create_lease_ioctl`'s `file_clone_open` +
+    /// `lessee_priv->master = lessee`: a fresh `drm_file` on `minor` for a
+    /// lessee, its own open and not a second descriptor of the lessor's.
+    /// It is authenticated (`lessee_priv->authenticated = 1`) and never
+    /// takes the device's master on open. The lease itself is recorded by
+    /// [`super::lease_create`] against this open's address, and goes with
+    /// its last close.
+    pub fn for_lessee(minor: u32) -> Arc<Self> {
+        let file = Self::blank(minor, true);
+        authenticate(minor, Arc::as_ptr(&file) as usize);
+        file
+    }
+
+    fn blank(minor: u32, lessee: bool) -> Arc<Self> {
+        Arc::new(Self {
             atomic_client: AtomicBool::new(false),
             universal_planes: AtomicBool::new(false),
             aspect_ratio: AtomicBool::new(false),
@@ -86,15 +116,13 @@ impl DrmFileState {
             magic: AtomicU32::new(0),
             vblank_wait_timed_out: AtomicUsize::new(0),
             vblank_wait_cut_short: AtomicUsize::new(0),
-        });
-        if minor != NO_MINOR {
-            let owner = Arc::as_ptr(&file) as usize;
-            master_open(minor, owner);
-            if current_is_root() {
-                authenticate(minor, owner);
-            }
-        }
-        file
+            lessee,
+        })
+    }
+
+    /// Whether this open is a lessee's; see [`Self::for_lessee`].
+    pub fn is_lessee(&self) -> bool {
+        self.lessee
     }
 
     /// The node this file was opened on ([`NO_MINOR`] for a placeholder):
@@ -311,6 +339,11 @@ impl Drop for DrmFileState {
         // And frees the property blobs the file created
         // (`drm_property_destroy_user_blobs`); they were kept for ever.
         destroy_blobs_of(self as *const DrmFileState as usize);
+        // `drm_master_release` + `drm_master_put`: the leases this open
+        // made are revoked, and the lease it was given goes, at the last
+        // close of the open file description (every `dup` and inherited
+        // copy gone), never at the exit of one process using it.
+        super::lease_file_closed(self as *const DrmFileState as usize);
         // `drm_master_release`: the master goes with the file that held it,
         // and so does the magic it minted.
         if master_release(self.minor, self as *const DrmFileState as usize) {

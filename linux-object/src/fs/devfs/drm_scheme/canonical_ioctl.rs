@@ -89,6 +89,7 @@ pub(super) fn canonical_drm_ioctl(nr: u32) -> Option<u32> {
         0xC5 => DRM_IOCTL_SYNCOBJ_SIGNAL,
         0xC6 => DRM_IOCTL_MODE_CREATE_LEASE,
         0xC7 => DRM_IOCTL_MODE_LIST_LESSEES,
+        0xC8 => DRM_IOCTL_MODE_GET_LEASE,
         0xC9 => DRM_IOCTL_MODE_REVOKE_LEASE,
         0xCA => DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT,
         0xCB => DRM_IOCTL_SYNCOBJ_QUERY,

@@ -18,6 +18,31 @@ impl Client {
         }
     }
 
+    /// `CREATE_LEASE` the way the syscall layer issues it
+    /// ([`DrmDev::create_lease`]): the reply in `req`, and the lessee's own
+    /// open, which the caller holds for as long as the lessee's fd would
+    /// stay open.
+    pub(super) fn create_lease(&self, req: &mut DrmModeCreateLease) -> Result<Arc<dyn INode>> {
+        self.dev
+            .create_lease(DRM_IOCTL_MODE_CREATE_LEASE, req as *mut _ as usize)
+    }
+
+    /// A client over an open someone else made: a lessee's, from
+    /// [`Self::create_lease`].
+    pub(super) fn of(inode: &Arc<dyn INode>) -> Client {
+        let dev = inode
+            .as_any_ref()
+            .downcast_ref::<DrmDev>()
+            .expect("a DRM open");
+        Client {
+            dev: DrmDev {
+                inode_id: dev.inode_id,
+                minor: dev.minor,
+                file: dev.file.clone(),
+            },
+        }
+    }
+
     /// The device the open is on: for the async sleepers the syscall runs
     /// ahead of `io_control` (`syncobj_wait_sleep` and the like).
     pub(super) fn dev(&self) -> &DrmDev {

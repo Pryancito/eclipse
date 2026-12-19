@@ -1531,6 +1531,9 @@ pub const NO_MINOR: u32 = u32::MAX;
 pub enum MasterError {
     /// Another open holds the device's master (`drm_setmaster_ioctl`: EBUSY).
     Busy,
+    /// The open is a lessee, whose master is its lease's (`drm_setmaster_ioctl`:
+    /// EINVAL).
+    Lessee,
 }
 
 /// `drm_master_open`: an open of `minor` while no open holds its master
@@ -1603,21 +1606,30 @@ pub(super) fn set_test_root(root: bool) {
 
 /// Whether `file` is the current master of `minor`
 /// (`drm_is_current_master`).
+///
+/// A lessee is the current master while its lessor is: it may issue the
+/// `DRM_MASTER` ioctls, on the objects its lease holds.
 pub fn is_master(minor: u32, file: usize) -> bool {
-    DRM_STATE
-        .lock()
-        .masters
-        .iter()
-        .any(|&(m, f)| m == minor && f == file)
+    let state = DRM_STATE.lock();
+    state.masters.iter().any(|&(m, f)| m == minor && f == file)
+        || lessee_of_current_master(&state, minor, file)
 }
 
 /// `drm_setmaster_ioctl`: already the master is a no-op, someone else's
 /// master is EBUSY, and a free device is taken.
+///
+/// In `drm_setmaster_ioctl`'s order: the current master (a lessee of it
+/// too) is a no-op, someone else's master is EBUSY, and a lessee, which can
+/// never hold the device's master itself, is EINVAL.
 pub fn set_master(minor: u32, file: usize) -> Result<(), MasterError> {
     let mut state = DRM_STATE.lock();
+    if lessee_of_current_master(&state, minor, file) {
+        return Ok(());
+    }
     match state.masters.iter().find(|(m, _)| *m == minor) {
         Some(&(_, holder)) if holder == file => Ok(()),
         Some(_) => Err(MasterError::Busy),
+        None if lease::is_lessee(&state, file) => Err(MasterError::Lessee),
         None => {
             state.masters.push((minor, file));
             authenticate_locked(&mut state, minor, file);
@@ -1691,100 +1703,10 @@ pub fn auth_magic(minor: u32, magic: u32) -> bool {
     true
 }
 
-/// One `drm_master` a `CREATE_LEASE` made: its `lessee_id` in the lessor's
-/// `lessee_idr` and its `leases` idr, the object ids it may touch.
-struct DrmLease {
-    minor: u32,
-    lessee_id: u32,
-    objects: Vec<u32>,
-}
-
-/// `drm_lease_create`: a lessee under `minor`'s master holding `objects`,
-/// with the lowest free `lessee_id` from 1 (`idr_alloc(&lessor->lessee_idr,
-/// .., 1, 0, ..)`). Every lease was told it was lessee 1, and none was
-/// recorded, so `LIST_LESSEES` never listed one and `REVOKE_LEASE` had
-/// nothing to find.
-///
-/// `None` when a lessee of this master still holds one of `objects`
-/// (`_drm_has_leased`, walked in `drm_lease_create` after the list was
-/// validated: EBUSY). A revoked lessee holds nothing (its `leases` idr was
-/// emptied), so what it had can be leased again; a lessee whose file
-/// closed is gone in Linux, and lives on here like the rest. Any object
-/// was leased as often as it was asked for, so two lessees held the same
-/// CRTC at once.
-///
-/// A lease here lives for the rest of the boot: the lessee's fd is a
-/// second descriptor of the lessor's own open (see the `CREATE_LEASE` arm of
-/// `sys_drm_prime`), so nothing tells its close from the lessor's, and
-/// Linux keeps a revoked lessee until its file goes anyway. The leases are
-/// per node, not per master: a compositor that drops the master and a
-/// successor that takes it see the same list, where Linux would give the
-/// successor a fresh `drm_master` with none.
-pub fn lease_create(minor: u32, objects: Vec<u32>) -> Option<u32> {
-    let mut state = DRM_STATE.lock();
-    if state
-        .leases
-        .iter()
-        .any(|l| l.minor == minor && l.objects.iter().any(|o| objects.contains(o)))
-    {
-        return None;
-    }
-    let mut lessee_id = 1;
-    while state
-        .leases
-        .iter()
-        .any(|l| l.minor == minor && l.lessee_id == lessee_id)
-    {
-        lessee_id += 1;
-    }
-    state.leases.push(DrmLease {
-        minor,
-        lessee_id,
-        objects,
-    });
-    Some(lessee_id)
-}
-
-/// Forget a lease `lease_create` just made whose fd could not be installed
-/// (`get_unused_fd_flags` failing before `drm_lease_create` runs: Linux
-/// never creates it).
-pub fn lease_drop(minor: u32, lessee_id: u32) {
-    DRM_STATE
-        .lock()
-        .leases
-        .retain(|l| !(l.minor == minor && l.lessee_id == lessee_id));
-}
-
-/// `drm_mode_list_lessees_ioctl`'s walk: the lessee ids under `minor`'s
-/// master whose lease still holds objects (`!idr_is_empty(&lessee->leases)`:
-/// an empty lease, and a revoked one, is not listed), in creation order.
-pub fn lessees(minor: u32) -> Vec<u32> {
-    DRM_STATE
-        .lock()
-        .leases
-        .iter()
-        .filter(|l| l.minor == minor && !l.objects.is_empty())
-        .map(|l| l.lessee_id)
-        .collect()
-}
-
-/// `drm_mode_revoke_lease_ioctl`: `false` when `minor`'s master has no
-/// lessee `lessee_id` (ENOENT); otherwise the lease loses every object
-/// (`_drm_lease_revoke`) and stays, so revoking it again is a no-op.
-pub fn lease_revoke(minor: u32, lessee_id: u32) -> bool {
-    let mut state = DRM_STATE.lock();
-    match state
-        .leases
-        .iter_mut()
-        .find(|l| l.minor == minor && l.lessee_id == lessee_id)
-    {
-        Some(lease) => {
-            lease.objects.clear();
-            true
-        }
-        None => false,
-    }
-}
+mod lease;
+pub(crate) use lease::lease_file_closed;
+pub use lease::{lease_create, lease_holds, lease_objects_of, lease_revoke, lessees};
+use lease::{lessee_of_current_master, DrmLease};
 
 mod master_close;
 #[cfg(test)]
@@ -2994,7 +2916,10 @@ struct PendingGemFbRef {
 
 impl PendingGemFbRef {
     fn new(handle_id: u32) -> Self {
-        Self { handle_id, active: true }
+        Self {
+            handle_id,
+            active: true,
+        }
     }
 
     fn disarm(&mut self) {
@@ -3974,10 +3899,7 @@ fn snapshot_fb_for_present(
         // removal cannot drop the framebuffer's holder between the snapshot
         // and this independent reference. If a Nouveau GEM is no longer
         // tracked, refuse the snapshot rather than read its stale PA.
-        zcore_drivers::scheme::gem_mmap::add_ref(
-            fb.gem_handle_id,
-            KMS_SCANOUT_HOLDER,
-        )?;
+        zcore_drivers::scheme::gem_mmap::add_ref(fb.gem_handle_id, KMS_SCANOUT_HOLDER)?;
         Some(ScanoutGemRef {
             handle_id: fb.gem_handle_id,
         })
@@ -8581,11 +8503,11 @@ mod prime_import_chain_tests;
 #[cfg(test)]
 mod prime_import_card_tests;
 
+#[cfg(test)]
+mod atomic_transaction_tests;
 /// Turning a screen off, and a commit that fails leaving nothing behind.
 #[cfg(test)]
 mod blanking_and_atomic_rollback_tests;
-#[cfg(test)]
-mod atomic_transaction_tests;
 
 #[cfg(test)]
 mod cursor_invalidate_tests;
