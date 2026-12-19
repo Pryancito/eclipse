@@ -23,6 +23,9 @@ fn replacement_rights(handle_rights: Rights, requested: Rights) -> ZxResult<Righ
         .ok_or(ZxError::INVALID_ARGS)
 }
 
+/// How many values `zx_handle_close_many` reads from the caller at once.
+const CLOSE_MANY_CHUNK: usize = 1024;
+
 impl Syscall<'_> {
     /// Creates a duplicate of handle.
     ///
@@ -75,12 +78,27 @@ impl Syscall<'_> {
         // used to stop at the first bad value, so the handles after it stayed
         // open while the caller, told the call failed, had no way to know
         // which ones.
-        let values: alloc::vec::Vec<HandleValue> = handles
-            .read_array(num_handles)?
-            .into_iter()
-            .filter(|&value| value != INVALID_HANDLE)
-            .collect();
-        proc.remove_handles(&values).map(drop)
+        //
+        // A chunk at a time: `num_handles` is the caller's, and reading them
+        // all at once had the kernel heap hold as many as it named (4 bytes
+        // each, gigabytes for a big enough mapping) when a table holds at most
+        // `MAX_HANDLE_COUNT`. A value is closed once, so a chunk that names
+        // one already gone is the same `BAD_HANDLE` the whole array was.
+        let mut answer = Ok(());
+        let mut values = alloc::vec![INVALID_HANDLE; num_handles.min(CLOSE_MANY_CHUNK)];
+        for at in (0..num_handles).step_by(CLOSE_MANY_CHUNK) {
+            let chunk = &mut values[..(num_handles - at).min(CLOSE_MANY_CHUNK)];
+            handles.add(at).read_into(chunk)?;
+            let named: alloc::vec::Vec<HandleValue> = chunk
+                .iter()
+                .copied()
+                .filter(|&value| value != INVALID_HANDLE)
+                .collect();
+            if let Err(e) = proc.remove_handles(&named) {
+                answer = Err(e);
+            }
+        }
+        answer
     }
 
     /// Creates a replacement for handle.

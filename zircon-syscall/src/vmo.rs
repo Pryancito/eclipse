@@ -108,7 +108,17 @@ impl Syscall<'_> {
         if offset as usize > vmo.len() || buf_size > vmo.len() - (offset as usize) {
             return Err(ZxError::OUT_OF_RANGE);
         }
-        vmo.write(offset as usize, &buf.read_array(buf_size)?)
+        // A chunk at a time, as `sys_vmo_read` does: `read_array(buf_size)`
+        // had the kernel heap hold a copy of the whole write, as big as the
+        // object, whatever that was -- any process could have it allocate
+        // and fill gigabytes with one call.
+        let base = offset as usize;
+        let mut chunk = vec![0u8; buf_size.min(VMO_READ_CHUNK)];
+        for (done, want) in read_chunks(buf_size, VMO_READ_CHUNK) {
+            buf.add(done).read_into(&mut chunk[..want])?;
+            vmo.write(base + done, &chunk[..want])?;
+        }
+        Ok(())
     }
 
     /// Add execute rights to a VMO.
