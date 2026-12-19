@@ -81,8 +81,18 @@ struct Job {
 }
 
 /// A channel's queue (`drm_sched_entity`).
+///
+/// It is keyed by (DRM file, channel), and a file is shared across `fork()`
+/// (or `SCM_RIGHTS`), so jobs of several processes can sit in one entity:
+/// which process a job is for is the job's own [`Job::pid`], never the
+/// entity's. [`has_jobs`] once compared a single pid fixed by whoever made
+/// the entity, and a `GEM_CPU_PREP` or `EXPORT_SYNC_FILE` of the other
+/// process did not wait for its own queued work.
 struct Entity {
-    pid: u64,
+    /// The process of the job [`entity_task`] took out of [`Self::jobs`]
+    /// and is running now, until it has reached the driver: popped, it is
+    /// no longer in the queue, but it has not been sent either.
+    active_pid: Option<u64>,
     jobs: VecDeque<Job>,
     driver: Arc<dyn DrmScheme>,
     /// Held while jobs are queued: the file closes behind them.
@@ -265,26 +275,34 @@ async fn run(driver: &Arc<dyn DrmScheme>, job: &Job) {
     }
 }
 
+/// The next job of entity `key`, now its running one ([`Entity::active_pid`]),
+/// or `None` once the queue is empty (the entity is then gone).
+fn take_next(key: (usize, u32)) -> Option<(Job, Arc<dyn DrmScheme>)> {
+    let mut entities = ENTITIES.lock();
+    let entity = entities.get_mut(&key)?;
+    entity.active_pid = None;
+    match entity.jobs.pop_front() {
+        Some(job) => {
+            // Under the same lock as the pop: a `drain_pid` never sees the
+            // job in neither place.
+            entity.active_pid = Some(job.pid);
+            Some((job, entity.driver.clone()))
+        }
+        None => {
+            entities.remove(&key);
+            None
+        }
+    }
+}
+
 /// The task of entity `key`: its jobs in order, until the queue is empty.
 async fn entity_task(key: (usize, u32)) {
     loop {
-        let next = {
-            let mut entities = ENTITIES.lock();
-            let Some(entity) = entities.get_mut(&key) else {
-                return;
-            };
-            match entity.jobs.pop_front() {
-                Some(job) => Some((job, entity.driver.clone())),
-                None => {
-                    entities.remove(&key);
-                    None
-                }
-            }
-        };
-        let Some((job, driver)) = next else {
+        let Some((job, driver)) = take_next(key) else {
             return;
         };
         run(&driver, &job).await;
+        finish_active(key);
         IN_QUEUE.fetch_sub(1, Ordering::Relaxed);
         // The job's fence goes with the job: once the driver attached its
         // hardware fence, the table keeps it as long as a signal linked to
@@ -298,9 +316,24 @@ async fn entity_task(key: (usize, u32)) {
     }
 }
 
-/// Whether process `pid` has jobs queued or running.
+/// The job entity `key` was running has reached the driver (or failed):
+/// it no longer holds a [`drain_pid`] of its process.
+fn finish_active(key: (usize, u32)) {
+    if let Some(entity) = ENTITIES.lock().get_mut(&key) {
+        entity.active_pid = None;
+    }
+}
+
+/// Whether `entity` holds a job of process `pid`: running, or queued.
+fn entity_has_pid(entity: &Entity, pid: u64) -> bool {
+    entity.active_pid == Some(pid) || entity.jobs.iter().any(|j| j.pid == pid)
+}
+
+/// Whether process `pid` has jobs queued or running, in any entity: jobs
+/// are counted per job, since one entity can hold several processes'.
 fn has_jobs(pid: u64) -> bool {
-    IN_QUEUE.load(Ordering::Relaxed) != 0 && ENTITIES.lock().values().any(|e| e.pid == pid)
+    IN_QUEUE.load(Ordering::Relaxed) != 0
+        && ENTITIES.lock().values().any(|e| entity_has_pid(e, pid))
 }
 
 /// Wait until process `pid`'s queued `EXEC`s have reached the driver (at
@@ -440,7 +473,7 @@ impl DrmDev {
             let mut entities = ENTITIES.lock();
             let spawn = !entities.contains_key(&key);
             let entity = entities.entry(key).or_insert_with(|| Entity {
-                pid,
+                active_pid: None,
                 jobs: VecDeque::new(),
                 driver,
                 _file: self.file.clone(),
@@ -457,3 +490,6 @@ impl DrmDev {
         Some(ExecPath::Queued)
     }
 }
+
+#[cfg(test)]
+mod drain_tests;
