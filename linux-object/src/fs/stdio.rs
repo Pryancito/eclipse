@@ -368,11 +368,13 @@ fn vt_signal(n: i16) -> Option<crate::signal::Signal> {
 ///    [`complete_vt_switch`]. (`VT_RELDISP(0)` refuses and cancels.)
 ///  * Otherwise (VT_AUTO, no owner, or a dead owner) switch immediately.
 ///
-/// Escape hatch for a wedged compositor that never answers `relsig`: a second
-/// request while one is still pending forces the switch through at once (e.g.
-/// pressing Ctrl+Alt+Fn again). The `drm.rs` blit suppression on a non-active
-/// graphics VT remains the ultimate safety net once the switch lands.
-fn request_vt_switch(target: usize) {
+/// Escape hatch for a wedged compositor that never answers `relsig`: a new
+/// press of Ctrl+Alt+Fn while a release is still pending forces the switch
+/// through at once. Only a new press: see [`while_pending`] for why neither
+/// the key's autorepeat nor a `VT_ACTIVATE` does. The `drm.rs` blit
+/// suppression on a non-active graphics VT remains the ultimate safety net
+/// once the switch lands.
+fn request_vt_switch(target: usize, ask: SwitchAsk) {
     let target = vt_clamp(target);
     let cur = vt_clamp(kernel_hal::console::active_vt());
     if cur == target {
@@ -380,10 +382,22 @@ fn request_vt_switch(target: usize) {
         return;
     }
 
-    // A prior handshake never completed (uncooperative / hung owner): force it.
-    if VT_SWITCH_PENDING.swap(-1, Ordering::Relaxed) >= 0 {
-        complete_vt_switch(target);
-        return;
+    let pending = VT_SWITCH_PENDING.load(Ordering::Relaxed);
+    if pending >= 0 {
+        match while_pending(pending as usize, target, ask) {
+            WhilePending::Wait => return,
+            WhilePending::Retarget => {
+                VT_SWITCH_PENDING.store(target as i32, Ordering::Relaxed);
+                return;
+            }
+            WhilePending::Force => {
+                // A prior handshake never completed (uncooperative / hung
+                // owner) and the user asked again: force it.
+                VT_SWITCH_PENDING.store(-1, Ordering::Relaxed);
+                complete_vt_switch(target);
+                return;
+            }
+        }
     }
 
     let mode = *tty_vt_mode(cur).lock();
@@ -405,6 +419,60 @@ fn request_vt_switch(target: usize) {
         }
     }
     complete_vt_switch(target);
+}
+
+/// Who asks for a VT switch: see [`while_pending`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SwitchAsk {
+    /// Ctrl+Alt+Fn pressed (key value 1).
+    KeyPress,
+    /// The same chord held down: the key's autorepeat (key value 2).
+    KeyRepeat,
+    /// `VT_ACTIVATE` from a process (seatd, chvt, an X server).
+    Ioctl,
+}
+
+/// What a switch request does while a `VT_PROCESS` owner has been sent
+/// `relsig` and has not answered with `VT_RELDISP` yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WhilePending {
+    /// Keep waiting for the owner's answer.
+    Wait,
+    /// Keep waiting, for this target now (Linux's `vt_newvt` follows the
+    /// last request).
+    Retarget,
+    /// Stop waiting and switch now: the escape hatch for an owner that never
+    /// answers.
+    Force,
+}
+
+/// The rule [`request_vt_switch`] follows while a release is pending.
+///
+/// Any second request used to force the switch through, and two of them
+/// arrive on every ordinary switch away from a desktop, a few milliseconds
+/// after the first:
+///
+/// * the compositor reads the same Ctrl+Alt+Fn through evdev and asks seatd
+///   to switch, and seatd's `VT_ACTIVATE` lands here while seatd itself is
+///   still handling the `relsig` the key press sent it;
+/// * a chord held a little longer than the keyboard's repeat delay sends
+///   the key again as autorepeat (value 2), which was treated as a second
+///   press.
+///
+/// Either one completed the switch before the compositor had dropped DRM
+/// master, so the handshake `VT_PROCESS` exists for was skipped on nearly
+/// every switch. Linux forces nothing here: `change_console` records the new
+/// target and signals again. Now only a new key press forces (the person is
+/// asking again, so the owner is presumed wedged); a repeat or a
+/// `VT_ACTIVATE` for the same target waits, and a `VT_ACTIVATE` for another
+/// target moves the pending switch there.
+fn while_pending(pending: usize, target: usize, ask: SwitchAsk) -> WhilePending {
+    match ask {
+        SwitchAsk::KeyPress => WhilePending::Force,
+        SwitchAsk::KeyRepeat => WhilePending::Wait,
+        SwitchAsk::Ioctl if pending == target => WhilePending::Wait,
+        SwitchAsk::Ioctl => WhilePending::Retarget,
+    }
 }
 
 /// Finish a VT switch: activate `target` and, when it is owned by a graphics
@@ -777,7 +845,7 @@ pub(super) fn tty_ioctl(vt: usize, cmd: u32, data: usize) -> Result<usize> {
             if data <= kernel_hal::console::num_vts() {
                 // Route through the VT_PROCESS handshake: if the current VT is
                 // owned by a graphics session, this defers until it releases.
-                request_vt_switch(data - 1);
+                request_vt_switch(data - 1, SwitchAsk::Ioctl);
             }
             Ok(0)
         }
@@ -1113,7 +1181,12 @@ fn handle_key_event(event: &InputEvent) {
                 // session owns the current VT, this sends `relsig` and defers
                 // the switch until the session releases (or a second press
                 // forces it). `request_vt_switch` re-blits on arrival.
-                request_vt_switch(n);
+                let ask = if event.value == 1 {
+                    SwitchAsk::KeyPress
+                } else {
+                    SwitchAsk::KeyRepeat
+                };
+                request_vt_switch(n, ask);
             }
             return;
         }

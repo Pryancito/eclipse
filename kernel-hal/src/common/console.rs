@@ -279,10 +279,47 @@ cfg_if! {
             }
         }
 
+        /// The VT whose full repaint is owed, `usize::MAX` for none.
+        ///
+        /// A VT switch repaints the new VT from its cells, and so does the
+        /// return of a VT to text mode. Both take the VT's lock with
+        /// `try_lock`, as everything on the console path must, and both
+        /// dropped the repaint when the lock was busy: another CPU writing
+        /// to that VT at that moment (a getty on the VT being switched to,
+        /// the kernel log on tty1). The display then went on showing the VT
+        /// that was left, and the next write to the new one presented only
+        /// its own dirty cells over it: two consoles mixed on one screen
+        /// until something repainted the whole of it. Now the repaint is
+        /// owed instead, and paid by whoever holds the lock next: a write
+        /// to that VT, or the timer tick.
+        static REPAINT_OWED: AtomicUsize = AtomicUsize::new(NO_REPAINT_OWED);
+
+        /// Repaint VT `vt` now, or owe it the repaint when its lock is busy.
+        fn repaint_or_owe(vt: usize) {
+            let repainted = with_vt_try(vt, |g| g.repaint()).is_some();
+            note_repaint(&REPAINT_OWED, vt, repainted);
+        }
+
+        /// Timer-tick side of the owed repaint: pay it when the active VT is
+        /// owed one and its console is there. Never allocates a console from
+        /// the tick.
+        fn pay_owed_repaint() {
+            let vt = ACTIVE_VT.load(Ordering::SeqCst);
+            if REPAINT_OWED.load(Ordering::SeqCst) != vt || !present_allowed(vt) {
+                return;
+            }
+            let _ = with_vt_existing(vt, |g| {
+                if take_owed_repaint(&REPAINT_OWED, vt) {
+                    g.repaint();
+                }
+            });
+        }
+
         /// Timer-tick side of the coalescer: push a deferred present once the
         /// throttle window has elapsed. `try_lock` only — this runs in IRQ
         /// context and a busy console simply retries next tick.
         pub(crate) fn flush_pending_present() {
+            pay_owed_repaint();
             if !PRESENT_PENDING.load(Ordering::Acquire) {
                 return;
             }
@@ -352,7 +389,11 @@ cfg_if! {
             let _ = with_vt_try(vt, |g| {
                 let _ = g.write_str(s);
                 if active && present_allowed(vt) {
-                    present_throttled(g);
+                    if take_owed_repaint(&REPAINT_OWED, vt) {
+                        g.repaint();
+                    } else {
+                        present_throttled(g);
+                    }
                 }
             });
         }
@@ -365,7 +406,11 @@ cfg_if! {
             let _ = with_vt_try(vt, |g| {
                 let _ = g.write_fmt(fmt);
                 if active && present_allowed(vt) {
-                    present_throttled(g);
+                    if take_owed_repaint(&REPAINT_OWED, vt) {
+                        g.repaint();
+                    } else {
+                        present_throttled(g);
+                    }
                 }
             });
         }
@@ -386,9 +431,11 @@ cfg_if! {
                     crate::klog_info!("[vt] switch_vt_impl {} -> {}", prev, n);
                 }
                 if switch_repaints(kd_mode_vt(n), presents_held()) {
-                    let _ = with_vt_try(n, |g| {
-                        g.repaint();
-                    });
+                    repaint_or_owe(n);
+                } else {
+                    // A graphics VT is not the console's to paint, and a held
+                    // display is repainted by whoever ends the hold.
+                    forgive_repaint(&REPAINT_OWED);
                 }
             }
         }
@@ -444,11 +491,43 @@ cfg_if! {
             if !present_allowed(vt) {
                 return;
             }
-            let _ = with_vt_try(vt, |g| {
-                g.repaint();
-            });
+            repaint_or_owe(vt);
         }
     }
+}
+
+/// No VT is owed a repaint. See `REPAINT_OWED` in the graphic console.
+const NO_REPAINT_OWED: usize = usize::MAX;
+
+/// A repaint of `vt` was tried: owe it when it could not run (its lock was
+/// busy), and settle what was owed to `vt` when it did. A debt to another VT
+/// is dropped either way: that VT is no longer the one on screen, and a
+/// switch back to it repaints it again.
+///
+/// Free functions over the atomic, for the same reason as
+/// [`serial_vt_for`]: the graphic console is behind a feature no build of
+/// this suite compiles.
+#[allow(dead_code)]
+fn note_repaint(debt: &AtomicUsize, vt: usize, repainted: bool) {
+    debt.store(
+        if repainted { NO_REPAINT_OWED } else { vt },
+        Ordering::SeqCst,
+    );
+}
+
+/// Whether `vt` is owed a repaint. Clears the debt when it is: the caller
+/// holds `vt`'s lock and pays it.
+#[allow(dead_code)]
+fn take_owed_repaint(debt: &AtomicUsize, vt: usize) -> bool {
+    debt.compare_exchange(vt, NO_REPAINT_OWED, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+}
+
+/// Nothing is owed any more: the active VT is not the console's to paint
+/// (a compositor holds it) or is held, and whoever ends the hold repaints.
+#[allow(dead_code)]
+fn forgive_repaint(debt: &AtomicUsize) {
+    debt.store(NO_REPAINT_OWED, Ordering::SeqCst);
 }
 
 // ---------------------------------------------------------------------------
@@ -1314,6 +1393,35 @@ mod kd_mode_tests {
         assert_eq!(GRAPHICS_VT, NUM_VTS - 1);
         assert_eq!(GRAPHICS_VT + 1, 7, "the launcher targets tty7");
         assert!(KD_MODES.len() >= NUM_VTS, "one mode slot per VT");
+    }
+
+    /// The bookkeeping of an owed repaint (see `REPAINT_OWED`): a switch
+    /// whose repaint could not take the VT's lock owes it, the next holder of
+    /// that VT's lock pays it once, and a repaint that did run, or a switch
+    /// to a VT the console does not paint, leaves nothing owed.
+    #[test]
+    fn a_repaint_that_could_not_run_is_owed_and_paid_once() {
+        let debt = AtomicUsize::new(NO_REPAINT_OWED);
+        note_repaint(&debt, 1, false);
+        assert!(!take_owed_repaint(&debt, 0), "owed to VT 1, not VT 0");
+        assert!(take_owed_repaint(&debt, 1), "the dropped repaint was lost");
+        assert!(!take_owed_repaint(&debt, 1), "paid twice");
+
+        note_repaint(&debt, 1, false);
+        note_repaint(&debt, 1, true);
+        assert!(
+            !take_owed_repaint(&debt, 1),
+            "a repaint that ran still owed"
+        );
+
+        note_repaint(&debt, 1, false);
+        note_repaint(&debt, 2, false);
+        assert!(!take_owed_repaint(&debt, 1), "the VT left is not owed");
+        assert!(take_owed_repaint(&debt, 2));
+
+        note_repaint(&debt, 3, false);
+        forgive_repaint(&debt);
+        assert!(!take_owed_repaint(&debt, 3));
     }
 }
 

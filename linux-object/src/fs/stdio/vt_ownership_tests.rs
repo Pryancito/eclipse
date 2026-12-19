@@ -338,3 +338,70 @@ fn kdskbmode_takes_the_five_modes_linux_knows() {
     TTY_STATES[0].kbd_mode.store(K_XLATE, Ordering::Relaxed);
     assert!(tty_kbd_cooked(0));
 }
+
+// ---- a switch waiting on the owner's release --------------------------
+
+/// Pending switch to `vt`, as `request_vt_switch` leaves it after sending
+/// `relsig` to a live owner.
+fn a_release_is_pending_for(vt: usize) {
+    VT_SWITCH_PENDING.store(vt as i32, Ordering::Relaxed);
+}
+
+fn pending() -> i32 {
+    VT_SWITCH_PENDING.load(Ordering::Relaxed)
+}
+
+#[test]
+fn holding_the_chord_does_not_force_the_switch() {
+    // Ctrl+Alt+F2 held past the repeat delay sends F2 again as autorepeat.
+    // That is the same press, and it used to count as the second one that
+    // forces the switch before the compositor had dropped DRM master.
+    let _g = test_lock();
+    a_release_is_pending_for(1);
+    request_vt_switch(1, SwitchAsk::KeyRepeat);
+    assert_eq!(pending(), 1, "an autorepeat forced the pending switch");
+    VT_SWITCH_PENDING.store(-1, Ordering::Relaxed);
+}
+
+#[test]
+fn the_compositors_own_vt_activate_does_not_force_the_switch() {
+    // labwc reads the same Ctrl+Alt+F2 through evdev and asks seatd to
+    // switch; seatd's VT_ACTIVATE arrives while seatd is still handling the
+    // relsig the key press sent it. It must wait for seatd's VT_RELDISP.
+    let _g = test_lock();
+    a_release_is_pending_for(1);
+    request_vt_switch(1, SwitchAsk::Ioctl);
+    assert_eq!(pending(), 1, "VT_ACTIVATE forced the pending switch");
+    VT_SWITCH_PENDING.store(-1, Ordering::Relaxed);
+}
+
+#[test]
+fn a_vt_activate_for_another_vt_moves_the_pending_switch() {
+    // Linux's `change_console` records the newest target in `vt_newvt` and
+    // keeps waiting for the release.
+    let _g = test_lock();
+    a_release_is_pending_for(1);
+    request_vt_switch(2, SwitchAsk::Ioctl);
+    assert_eq!(pending(), 2);
+    VT_SWITCH_PENDING.store(-1, Ordering::Relaxed);
+}
+
+#[test]
+fn a_new_press_still_forces_a_switch_the_owner_never_answered() {
+    // The escape hatch for a wedged compositor: pressing the chord again.
+    let _g = test_lock();
+    a_release_is_pending_for(1);
+    request_vt_switch(1, SwitchAsk::KeyPress);
+    assert_eq!(pending(), -1, "a second press did not force the switch");
+}
+
+#[test]
+fn the_rule_while_a_release_is_pending() {
+    use WhilePending::*;
+    assert_eq!(while_pending(1, 1, SwitchAsk::KeyPress), Force);
+    assert_eq!(while_pending(1, 2, SwitchAsk::KeyPress), Force);
+    assert_eq!(while_pending(1, 1, SwitchAsk::KeyRepeat), Wait);
+    assert_eq!(while_pending(1, 2, SwitchAsk::KeyRepeat), Wait);
+    assert_eq!(while_pending(1, 1, SwitchAsk::Ioctl), Wait);
+    assert_eq!(while_pending(1, 2, SwitchAsk::Ioctl), Retarget);
+}

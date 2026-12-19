@@ -285,9 +285,19 @@ impl LinearScrollbackBuffer {
     /// Driven from the owning [`Console`]'s authoritative cursor so the block
     /// cursor follows `goto`/`move_*` escape sequences, not just the last cell
     /// written (which is where full-screen editors like nano leave it).
+    ///
+    /// A line filled to its last column leaves the parser's cursor one past
+    /// it (`col == width`): a VT defers the wrap until the next character
+    /// arrives. Linux keeps `vc_x` on the last column with `vc_need_wrap`
+    /// set, so fbcon draws the cursor there. Taken as it came, that column
+    /// starts at or past the right edge of the text area: on a screen whose
+    /// width is a whole number of cells the block was not drawn at all (the
+    /// cursor vanished), and on one with a margin (1024 or 1366 pixels are
+    /// not multiples of 9) a sliver of it was drawn in the margin. So the
+    /// column is clamped to the last one, as Linux shows it.
     pub fn set_cursor(&mut self, row: usize, col: usize) {
         self.cursor_row = row;
-        self.cursor_col = col;
+        self.cursor_col = col.min(self.width().saturating_sub(1));
     }
 
     /// Repaint the whole screen from the backing buffer into the shadow.
@@ -1810,6 +1820,38 @@ mod scrollback_tests {
         gc.repaint();
         assert_eq!(on_screen(&d, 2), blank_argb());
         assert_eq!(under_cursor(&d), inverted);
+    }
+
+    /// A line filled to its last column parks the parser's cursor one past it
+    /// (the deferred wrap). Linux shows the cursor on the last column then;
+    /// this drew it at the column past the edge, which is off the text area:
+    /// nothing at all on a screen a whole number of cells wide, a sliver in
+    /// the right margin on one that is not.
+    #[test]
+    fn a_full_line_shows_the_cursor_on_its_last_column() {
+        use core::fmt::Write;
+        let d = FakeDisplay::new(8, 3);
+        let mut gc = GraphicConsole::new(d.clone() as Arc<dyn DisplayScheme>);
+        gc.write_str("abcdefgh").unwrap();
+        assert_eq!(gc.cursor(), (0, 8), "arrange: the wrap is deferred");
+        gc.present();
+        // Sample a pixel of the last cell the glyph 'h' leaves as background:
+        // the top row of the 9x18 cell is blank for every lowercase letter.
+        let last_cell_top = |d: &FakeDisplay| d.px(7 * CHAR_WIDTH + 4, 0);
+        let inverted = blank_argb() ^ 0x00FF_FFFF;
+        assert_eq!(
+            last_cell_top(&d),
+            inverted,
+            "no block cursor on the last column of a full line"
+        );
+        gc.set_cursor_blink(false);
+        assert_eq!(last_cell_top(&d), blank_argb(), "the blink did not hide it");
+        // The next character wraps, and the cursor follows it.
+        gc.write_str("i").unwrap();
+        gc.present();
+        assert_eq!(gc.cursor(), (1, 1));
+        assert_eq!(last_cell_top(&d), blank_argb(), "the old cursor was left");
+        assert_eq!(d.px(CHAR_WIDTH + 4, CHAR_HEIGHT), inverted);
     }
 
     /// The draw target every glyph goes through: pixels at negative
