@@ -2452,7 +2452,13 @@ impl Syscall<'_> {
             is_drm_ioctl_nr(cmd as u32, n, min)
         };
         if is_syncobj_eventfd {
-            match self.sys_drm_syncobj_eventfd(cmd, arg1) {
+            let drm_file = file_like.downcast_ref::<File>().and_then(|f| {
+                f.inode()
+                    .as_any_ref()
+                    .downcast_ref::<linux_object::fs::devfs::DrmDev>()
+                    .map(|d| d.file_state().clone())
+            });
+            match self.sys_drm_syncobj_eventfd(cmd, arg1, drm_file) {
                 Ok(Some(ret)) => {
                     trail_drm(cmd as u32, arg1, ret as i64);
                     return Ok(ret);
