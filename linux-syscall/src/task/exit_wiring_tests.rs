@@ -129,24 +129,24 @@ fn exit_from_a_thread_that_is_not_the_last_leaves_the_process_running() {
 }
 
 #[test]
-fn the_leaders_code_is_the_processs_code_when_another_thread_empties_the_list() {
+fn the_last_exit_code_filed_is_the_processs_code_when_another_thread_empties_the_list() {
     // When a process's threads leave one by one with `exit(2)` and nobody
-    // calls `exit_group`, the code its parent is told is the LEADER's:
-    // `wait_task_zombie` reads `status = (p->signal->flags &
-    // SIGNAL_GROUP_EXIT) ? p->signal->group_exit_code : p->exit_code;` with
-    // `p` the thread-group leader, and a non-leader's `exit(n)` never
-    // reaches the parent. This test used to pin the opposite -- the code of
-    // whichever thread exited last -- so a program whose main thread called
-    // `pthread_exit` (code 0) while a worker later called
-    // `syscall(SYS_exit, n)` was reported with the worker's n.
+    // calls `exit_group`, the code its parent is told is the LAST thread's:
+    // since Linux 6.0 `do_exit` -> `synchronize_group_exit` records the
+    // code of the thread that takes `quick_threads` to zero as
+    // `group_exit_code`, with `SIGNAL_GROUP_EXIT`, and `wait_task_zombie`
+    // reports that. (Checked on Linux 6.18: main `syscall(SYS_exit, 3)`,
+    // then a worker's `syscall(SYS_exit, 7)`, and the parent reads 7.) This
+    // test used to pin the pre-6.0 rule, the leader's own code.
     //
     // The race this hint exists for is the one where no thread sees itself
     // last: two concurrent `_exit` calls can both read two threads. The
     // code then has to be on file for whichever thread empties the list,
-    // and the code on file is the leader's. Here the thread that empties the
-    // list is one that never ran (`terminate_abandoned`, the
-    // `remove_thread` path the hint is read on), and a non-leader's
-    // `exit(ANOTHER_CODE)` comes in between and must not replace it.
+    // and the code on file is the last one an exiting thread filed. Here
+    // the thread that empties the list is one that never ran
+    // (`terminate_abandoned`, the `remove_thread` path the hint is read
+    // on), after the leader's `exit(A_CODE)` and a non-leader's
+    // `exit(ANOTHER_CODE)`.
     //
     // The harness's first thread is the leader (tid == pid); the threads
     // made after it are not.
@@ -184,17 +184,17 @@ fn the_leaders_code_is_the_processs_code_when_another_thread_empties_the_list() 
     sibling.terminate_abandoned();
     assert_eq!(
         proc.exit_code(),
-        Some(i64::from(A_CODE)),
-        "the process kept a code other than the one its leader exited with"
+        Some(i64::from(ANOTHER_CODE)),
+        "the process kept a code other than the one its last thread exited with"
     );
 }
 
 #[test]
-fn a_thread_that_is_not_the_leader_leaving_last_leaves_the_leaders_code() {
+fn a_thread_that_is_not_the_leader_leaving_last_leaves_its_own_code() {
     // The same rule on the other path: the last thread out sees itself
     // last (`last_thread_of`) and ends the process itself. When that thread
-    // is not the leader, the leader went first, and its code is the one
-    // the parent reads, not the last thread's.
+    // is not the leader, the leader went first, and the code the parent
+    // reads is the last thread's, as on Linux 6.x, not the leader's.
     let proc = a_process(47_177, "exit-leader-first");
     let watch = proc.clone();
     let sibling = on_a_thread(&proc, move |sys| {
@@ -218,8 +218,8 @@ fn a_thread_that_is_not_the_leader_leaving_last_leaves_the_leaders_code() {
     });
     assert_eq!(
         proc.exit_code(),
-        Some(i64::from(A_CODE)),
-        "the last thread's code replaced the leader's"
+        Some(i64::from(ANOTHER_CODE)),
+        "the leader's code was kept over the last thread's"
     );
 }
 

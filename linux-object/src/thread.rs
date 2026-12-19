@@ -999,30 +999,26 @@ impl CurrentThreadExt for CurrentThread {
         // it, and not only once the whole process has gone.
         crate::process::forget_forking_thread(self.proc(), self.id());
         // A group whose threads leave one by one with `exit(2)` ends with
-        // the LEADER's code: `wait_task_zombie` reports `p->exit_code` of the
-        // group leader unless `SIGNAL_GROUP_EXIT` is set, and a non-leader's
-        // `exit(n)` never reaches the parent. So only the leader publishes
-        // its code, and it does so first: two concurrent `_exit` calls can
+        // the code of the LAST thread out. Linux has done so since 6.0:
+        // `do_exit` -> `synchronize_group_exit` drops `quick_threads`, and
+        // the thread that takes it to zero, with no group exit under way,
+        // sets `SIGNAL_GROUP_EXIT` and `group_exit_code = code`, which is
+        // what `wait_task_zombie` then reports. So a main thread's
+        // `syscall(SYS_exit, 3)` followed by a worker's `syscall(SYS_exit, 7)`
+        // is reported as 7 (checked on Linux 6.18); this used to report 3,
+        // after the pre-6.0 rule that read the leader's own `exit_code`.
+        //
+        // Every thread files its code before it leaves the list, and the
+        // last one filed is the one kept: two concurrent `_exit` calls can
         // both see `thread_count() == 2` and neither win the
-        // `last_thread_of` race, so without the hint `remove_thread` →
-        // `terminate` invents `Exited(0)`. Every thread used to publish, and
-        // the last one out won, so a main thread's `pthread_exit` (0)
-        // followed by a worker's `syscall(SYS_exit, 1)` was reported as 1.
-        // (`exit_group` sets the status itself, and a status already set is
-        // kept, so this changes nothing for the ordinary path.)
+        // `last_thread_of` race, and then `remove_thread` -> `terminate`
+        // reads the hint instead of inventing `Exited(0)`. (`exit_group`
+        // sets the status itself, and a status already set is kept, so this
+        // changes nothing for the ordinary path.)
         let leader = self.id() == self.proc().id();
-        if leader {
-            self.proc().hint_exit_code(exit_code as i64);
-        }
+        self.proc().hint_exit_code(exit_code as i64);
         if last_thread_of(self.proc().thread_count()) {
-            // The last thread out: the leader itself, or a thread whose
-            // leader left before it with the code on file. A leader that
-            // left any other way (and filed nothing) leaves this thread's.
-            let code = match leader {
-                true => exit_code as i64,
-                false => self.proc().exit_code_hinted().unwrap_or(exit_code as i64),
-            };
-            self.proc().exit(code);
+            self.proc().exit(exit_code as i64);
         } else if leader {
             // The leader, leaving before the rest of its group: it stays a
             // task, a zombie, until they have gone (`exited_leader`).

@@ -1810,9 +1810,10 @@ impl Process {
     /// itself, for whichever thread empties the list.
     ///
     /// Must be called before the thread leaves the process list. Linux's
-    /// answer to a group whose threads all `exit` one by one is the
-    /// LEADER's own code (`wait_task_zombie` reads the leader's
-    /// `exit_code`), so the Linux layer hints with the leader's code only.
+    /// answer to a group whose threads all `exit` one by one is the code of
+    /// the last thread out (`synchronize_group_exit` records it as the
+    /// group's exit code), so the Linux layer hints with every thread's code
+    /// and the last one filed is kept.
     pub fn hint_exit_code(&self, retcode: i64) {
         self.exit_code_hint.store(retcode, Ordering::Release);
     }
