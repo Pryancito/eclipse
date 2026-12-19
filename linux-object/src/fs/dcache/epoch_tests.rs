@@ -516,3 +516,162 @@ fn a_replaced_entry_dies_with_the_lock_let_go() {
         "a replaced inode died under the cache's lock"
     );
 }
+
+/// A miss under `/proc` is another file's absence to each process, exactly
+/// as a hit there is another file: `/proc/<pid>/task/<tid>/…` names
+/// something for one process and nothing for the next, and a remembered
+/// `ENOENT` would answer for all of them.
+///
+/// `a_walk_through_proc_or_a_magic_link_is_not_kept` measures the same rule
+/// for a walk that FOUND something; this is the other half of the pair, and
+/// the one `note_absent` carries its own copy of.
+#[test]
+fn a_miss_under_proc_is_not_kept_either() {
+    let _serial = test_globals::lock();
+    let root = an_inode();
+    let path = "/dcache-test/absent/link-to-proc-self-task";
+    let mut under_proc = Walked::at("/proc/45/task/45/does-not-exist");
+    under_proc.deps = Some(rcore_fs::vfs::Deps::default());
+    note_absent(epoch(), &root, path, &under_proc);
+    assert!(
+        !is_absent(&root, path),
+        "a miss under /proc was remembered for every process"
+    );
+    // And the same walk outside /proc IS kept, so what is refused is where
+    // the walk ended and not every miss. Asked in rounds, as everything
+    // that has to be PRESENT is here: a test alongside may empty the cache
+    // between the store and the look.
+    let kept = "/dcache-test/absent/link-to-home";
+    let mut outside = Walked::at("/home/f/does-not-exist");
+    outside.deps = Some(rcore_fs::vfs::Deps::default());
+    let mut rounds = 0;
+    for _ in 0..64 {
+        note_absent(epoch(), &root, kept, &outside);
+        if is_absent(&root, kept) {
+            rounds += 1;
+            break;
+        }
+    }
+    assert!(
+        rounds > 0,
+        "not one round of 64 remembered a miss outside /proc"
+    );
+}
+
+/// The walk and the publish are not one step, and the change that happens
+/// in between is usually a NAME, not a whole namespace: a file created by
+/// another process while ld.so walked to it. `invalidate_name` bumps the
+/// epoch for exactly that, and `admit` refuses to publish into an epoch
+/// that has moved.
+///
+/// `a_miss_from_before_a_namespace_change_is_not_stored` is the other door
+/// (`invalidate`, which empties the cache and is caught by `current`), so a
+/// kernel that ignored `seen` altogether, or one whose `invalidate_name`
+/// did not move the epoch, stayed green: both halves of this one are the
+/// name-sized change.
+#[test]
+fn neither_a_miss_nor_a_hit_from_before_a_name_changed_is_stored() {
+    let _serial = test_globals::lock();
+    let fs = RamFS::new();
+    let root = fs.root_inode();
+    let inode = an_inode();
+    let missing = "/dcache-test/name-race/absent";
+    let found = "/dcache-test/name-race/found";
+    for round in 0..64 {
+        let seen = epoch();
+        // A name changed while the walk ran.
+        invalidate_name(&root, &format!("created-{}", round));
+        note_absent(seen, &root, missing, &tracked());
+        assert!(
+            !is_absent(&root, missing),
+            "round {}: a miss decided before the name changed was stored",
+            round
+        );
+        let seen = epoch();
+        invalidate_name(&root, &format!("created-again-{}", round));
+        remember(seen, &root, found, &inode, &tracked());
+        assert!(
+            get(&root, found, &mut Walked::default()).is_none(),
+            "round {}: a hit found before the name changed was stored",
+            round
+        );
+    }
+}
+
+/// `indexed` is what the index HOLDS, not how much has ever gone into it:
+/// the cap that empties the whole cache (`MAX_ENTRIES * 16`) is measured
+/// against it, so a count that only grows empties the cache mid-storm --
+/// the one thing the cap's own comment says not to do -- and does it
+/// sooner every time.
+///
+/// The invariant is asked of the map itself rather than of a number this
+/// test remembers, so a test running alongside that stores or drops a path
+/// of its own cannot make it fail: every writer keeps the same invariant.
+#[test]
+fn the_index_count_is_what_the_index_holds() {
+    let _serial = test_globals::lock();
+    let fs = RamFS::new();
+    let root = fs.root_inode();
+    let meta = root.metadata().unwrap();
+    let inode = an_inode();
+    // Three walks that all looked the same name up, so the drop below takes
+    // more than one path out of one list.
+    let mut deps = rcore_fs::vfs::Deps::default();
+    deps.push(meta.dev, meta.inode, "shared-name");
+    let walked = Walked {
+        deps: Some(deps),
+        ..Walked::default()
+    };
+    for n in 0..3 {
+        remember(
+            epoch(),
+            &root,
+            &format!("/dcache-test/indexed/{}", n),
+            &inode,
+            &walked,
+        );
+    }
+    invalidate_name(&root, "shared-name");
+
+    let (counted, held) = {
+        let c = CACHE.lock();
+        let held: usize = c.by_dep.values().map(|p| p.as_slice().len()).sum();
+        (c.indexed, held)
+    };
+    assert_eq!(
+        counted, held,
+        "the index count is not what the index holds, so the cap that \
+         empties the whole cache is measured against the wrong number"
+    );
+}
+
+/// `forget_where` has to let go of an inode a cached walk holds as a GATE
+/// on the way, not just one it holds as the answer. An unmount asks it
+/// (`eclipsefs_mount`) so that nothing of the filesystem being unmounted is
+/// kept alive by a cached path, and a directory on the way is kept by its
+/// entry exactly as the file at the end is.
+#[test]
+fn forgetting_an_inode_forgets_the_paths_that_only_pass_through_it() {
+    let _serial = test_globals::lock();
+    let root = an_inode();
+    let gate = an_inode();
+    let inode = an_inode();
+    let path = "/dcache-test/forget/through-a-gate";
+    let walked = Walked {
+        deps: Some(rcore_fs::vfs::Deps::default()),
+        gates: alloc::vec![gate.clone()],
+        ..Walked::default()
+    };
+    put(&root, path, &inode, &walked);
+    // The entry is in (another test's invalidation would take it out, and
+    // then there is nothing to measure).
+    if get(&root, path, &mut Walked::default()).is_some() {
+        let gate_addr = Arc::as_ptr(&gate) as *const () as usize;
+        forget_where(&|i| Arc::as_ptr(i) as *const () as usize == gate_addr);
+        assert!(
+            get(&root, path, &mut Walked::default()).is_none(),
+            "the entry still holds a directory on its way that the caller \
+             asked to be let go of"
+        );
+    }
+}
