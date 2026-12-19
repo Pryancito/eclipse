@@ -198,6 +198,47 @@ fn a_network_card_says_its_hardware_address() {
     });
 }
 
+/// A machine with a USB stick in a port as well: the kernel's own xHCI
+/// driver names a disk of its own `usbdisk-N`, and the userspace driver
+/// that drives those controllers by default (`udrv-xhci`) has the kernel
+/// name the disk it serves `usbdisk-served`.
+fn with_a_stick<R>(f: impl FnOnce() -> R) -> R {
+    let _drm_table = crate::fs::devfs::drm::test_globals::lock();
+    let bus = test_bus::with(test_bus::a_real_machine());
+    let _disks = test_bus::disks(
+        &bus,
+        &["nvme0", "usbdisk-1", "usbdisk-served", "ahci"],
+        2048,
+    );
+    f()
+}
+
+/// `/sys/block/<disk>/removable` is 1 for a USB disk and 0 for every disk
+/// that is screwed in, whichever driver found it.
+///
+/// It was the constant `0` for every disk of every machine, which is the
+/// one answer that makes an image writer offer to erase the system disk
+/// (or, with `--all`, find no stick at all).
+#[test]
+fn a_usb_disk_says_it_is_removable() {
+    with_a_stick(|| {
+        let block = SYS_ROOT.lookup_follow("block", 4).unwrap();
+        let disks: Vec<String> = listing(&block).into_iter().skip(2).collect();
+        // `/sys/block` names a disk by its place in the device list, as
+        // `/dev` does: the NVMe, then an `sdX` each for the stick the kernel
+        // drives, the stick a process serves, and the SATA disk.
+        assert_eq!(disks, ["nvme0n1", "sda", "sdb", "sdc"], "{:?}", disks);
+        let removable = |disk: &str| {
+            let d = block.find(disk).unwrap();
+            String::from_utf8(contents(&d.find("removable").unwrap())).unwrap()
+        };
+        assert_eq!(removable("nvme0n1"), "0\n");
+        assert_eq!(removable("sda"), "1\n");
+        assert_eq!(removable("sdb"), "1\n");
+        assert_eq!(removable("sdc"), "0\n");
+    });
+}
+
 /// `/sys/block/<disk>/size` is in 512-byte sectors, and a disk on a bus
 /// that does not unplug is not `removable`.
 #[test]
