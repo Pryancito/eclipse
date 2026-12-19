@@ -44,6 +44,12 @@ const IN_FLIGHT: usize = 8;
 const MAX_SLOTS: u32 = 32;
 /// How long a control transfer may take.
 const DEADLINE_NS: u64 = 1_000_000_000;
+/// How long a port must read the same before it is reset, how often it is
+/// read while it does not, and how long that is waited for: Linux's
+/// `HUB_DEBOUNCE_STABLE`, `HUB_DEBOUNCE_STEP` and `HUB_DEBOUNCE_TIMEOUT`.
+const DEBOUNCE_STABLE: Duration = Duration::from_millis(100);
+const DEBOUNCE_STEP: Duration = Duration::from_millis(25);
+const DEBOUNCE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// How long a command may take before it is aborted, and how long the
 /// abort may take: Linux's `XHCI_CMD_DEFAULT_TIMEOUT`. A controller busy
 /// with a hub's worth of devices answers an Address Device or a Configure
@@ -994,6 +1000,71 @@ pub fn port_action(connected: bool, attached: bool, csc: bool) -> PortAction {
     }
 }
 
+/// How many times a hub's port is enumerated before it is left alone:
+/// Linux's `PORT_INIT_TRIES`.
+pub const PORT_INIT_TRIES: u8 = 4;
+
+/// What a hub's port with nothing driven on it is owed: the count of what
+/// it has been tried so far, and whether this change says a device just
+/// came (C_PORT_CONNECTION).
+///
+/// `Some(n)` to try it, with `n` the new count; `None` to leave it alone.
+/// This is the root ports' rule of [`port_action`] where a hub's ports
+/// could not have it: a hub's port is also enumerated on the walk that
+/// follows the hub itself, with no change of any kind, so "only on a
+/// connection change" would never enumerate anything behind a hub that
+/// was plugged in before the machine booted. A count instead, reset by
+/// each connection change, gives the device that did not answer the four
+/// tries Linux gives it and then stops -- where before, the reset that
+/// each try causes was itself a change of the port, so a device the
+/// driver cannot drive (a webcam, a printer) kept the controller
+/// resetting its port with every HID and every disk on the controller
+/// waiting behind it.
+pub fn hub_port_tries(tries: u8, connection_changed: bool) -> Option<u8> {
+    let tries = if connection_changed { 0 } else { tries };
+    (tries < PORT_INIT_TRIES).then_some(tries + 1)
+}
+
+/// What one look at a port being debounced decides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Debounce {
+    /// A device is there and has been for long enough: reset it.
+    Settled,
+    /// Nothing is there and nothing has been for long enough.
+    Gone,
+    /// Not long enough either way yet.
+    Wait,
+    /// It never settled: left alone until it changes again.
+    GaveUp,
+}
+
+/// [`Debounce`] for a port that reads `connected` now, has read the same
+/// for `same_for`, and has been looked at for `waited` in all.
+///
+/// The contacts of a connector bounce: for the first tens of
+/// milliseconds after a plug the connection comes and goes several times,
+/// and the lines are not yet in a state the controller can read a speed
+/// off. Resetting a port in the middle of that is how a keyboard plugged
+/// in by hand gets a speed read wrong, or fails Address Device -- and a
+/// root port whose device could not be driven is not tried again until it
+/// is unplugged and plugged in once more, so the keyboard simply was not
+/// there. Linux waits for the same 100 ms of a steady connection in
+/// `hub_port_debounce_be_stable` before it resets anything.
+pub fn debounce(connected: bool, same_for: Duration, waited: Duration) -> Debounce {
+    if same_for >= DEBOUNCE_STABLE {
+        return if connected {
+            Debounce::Settled
+        } else {
+            Debounce::Gone
+        };
+    }
+    if waited >= DEBOUNCE_TIMEOUT {
+        Debounce::GaveUp
+    } else {
+        Debounce::Wait
+    }
+}
+
 /// HIDs a change of the devices added and took away.
 #[derive(Default)]
 pub struct Changes {
@@ -1037,6 +1108,9 @@ struct Hub {
     /// A USB 3 hub's SuperSpeed half.
     super_speed: bool,
     ep: InEndpoint,
+    /// What each port has been tried, indexed by port number (entry 0
+    /// unused): see [`hub_port_tries`].
+    tries: Vec<u8>,
 }
 
 /// The controller.
@@ -1577,17 +1651,52 @@ impl Xhci {
         unsafe { ctx.add(word).write_volatile(v) };
     }
 
+    /// Whether a device is on root `port` to stay: its connection read the
+    /// same for [`DEBOUNCE_STABLE`]. See [`debounce`]. The changes the
+    /// bounce itself raises are acknowledged as they are read, so that one
+    /// plug does not come back as a handful of them.
+    fn debounced(&mut self, port: u8) -> bool {
+        let start = now_ns();
+        let mut since = start;
+        let sc = self.portsc(port);
+        let mut was = sc & PORT_CCS != 0;
+        self.set_portsc(port, sc, sc & PORT_CHANGES);
+        loop {
+            let (same_for, waited) = (
+                Duration::from_nanos(now_ns() - since),
+                Duration::from_nanos(now_ns() - start),
+            );
+            match debounce(was, same_for, waited) {
+                Debounce::Settled => return true,
+                Debounce::Gone => return false,
+                Debounce::GaveUp => {
+                    println!("udrv-xhci: port {port}: its connection never settled");
+                    return false;
+                }
+                Debounce::Wait => {}
+            }
+            std::thread::sleep(DEBOUNCE_STEP);
+            let sc = self.portsc(port);
+            self.set_portsc(port, sc, sc & PORT_CHANGES);
+            let now = sc & PORT_CCS != 0;
+            if now != was {
+                was = now;
+                since = now_ns();
+            }
+        }
+    }
+
     /// The device on `port`: enumerate it, configure it, and start its HID
     /// interfaces. The indexes of the HIDs it added.
     pub fn attach(&mut self, port: u8) -> Result<Vec<usize>, String> {
         if self.attached(port) {
             return Ok(Vec::new());
         }
-        let sc = self.portsc(port);
-        if sc & PORT_CCS == 0 {
+        if !self.debounced(port) {
             return Ok(Vec::new());
         }
         if !self.usb3.get(port as usize).copied().unwrap_or(false) {
+            let sc = self.portsc(port);
             self.set_portsc(port, sc, PORT_PR);
             wait("reset the port", || self.portsc(port) & PORT_PRC != 0)?;
             // The device gets 10 ms to recover from its reset before it is
@@ -1803,7 +1912,18 @@ impl Xhci {
                         self.control(dev, class(HID_SET_PROTOCOL, 0), &[])?;
                         Role::Pointer(usbhid::boot_mouse())
                     }
-                    None => continue,
+                    None => {
+                        // Silence was how a keyboard that is not in the
+                        // boot protocol, and the second interface nearly
+                        // every keyboard has (its volume and its Fn keys),
+                        // went missing with nothing said anywhere.
+                        println!(
+                            "udrv-xhci: \"{name}\" interface {}: neither a boot keyboard nor a \
+                             pointer with an X axis; its keys are not read",
+                            f.number
+                        );
+                        continue;
+                    }
                 }
             };
             // Reports only when something changes; a device that will not
@@ -2584,6 +2704,7 @@ impl Xhci {
             ports,
             super_speed,
             ep,
+            tries: vec![0; ports as usize + 1],
         }));
         let h = self.hubs.len() - 1;
 
@@ -2623,21 +2744,32 @@ impl Xhci {
             .find(|d| d.parent == Some((hub_slot, p)))
             .map(|d| d.slot);
         let connected = status & HUB_STATUS_CONNECTED != 0;
+        let came = change & HUB_CHANGE_CONNECTION != 0;
         if let Some(c) = child {
-            if connected && change & HUB_CHANGE_CONNECTION == 0 {
+            if connected && !came {
                 return Ok(out);
             }
             out.gone.extend(self.forget(c));
         }
         if !connected {
+            self.hub_tries(h, p, Some(0));
             return Ok(out);
         }
+        // Nothing driven here: tried while it is owed a try, and then left
+        // alone until it is plugged in again. See `hub_port_tries`.
+        let Some(tries) = hub_port_tries(self.hub_tries(h, p, None), came) else {
+            return Ok(out);
+        };
+        self.hub_tries(h, p, Some(tries));
         let d = &self.devices[dev];
         let (root, route, tier, speed, tt) = (d.port, d.route, d.tier, d.speed, d.tt);
         let path = format!("{}.{p}", d.path);
         let Some(child_route) = child_route(route, tier, p) else {
             return Err(Port(format!("{path}: too many hubs deep")));
         };
+        if !self.hub_debounced(dev, p, super_speed).map_err(Hub)? {
+            return Ok(out);
+        }
         self.hub_request(dev, REQ_SET_FEATURE, HUB_PORT_RESET, p)
             .map_err(Hub)?;
         let start = now_ns();
@@ -2674,7 +2806,63 @@ impl Xhci {
                 child_speed,
             )
             .map_err(Port)?;
+        // Driven: the tries it took do not count against the next device
+        // on this port.
+        self.hub_tries(h, p, Some(0));
         Ok(out)
+    }
+
+    /// Whether the device on port `p` of the hub at `dev` is there to
+    /// stay: its connection read the same for [`DEBOUNCE_STABLE`], as on a
+    /// root port. See [`debounce`]. Each change the bounce raises is
+    /// cleared as it is read, the connection one included: what the caller
+    /// has to know is on the status, not on the change.
+    fn hub_debounced(&mut self, dev: usize, p: u8, super_speed: bool) -> Result<bool, String> {
+        let start = now_ns();
+        let mut since = start;
+        let mut was = self.hub_port_status(dev, p)?.0 & HUB_STATUS_CONNECTED != 0;
+        loop {
+            let (same_for, waited) = (
+                Duration::from_nanos(now_ns() - since),
+                Duration::from_nanos(now_ns() - start),
+            );
+            match debounce(was, same_for, waited) {
+                Debounce::Settled => return Ok(true),
+                Debounce::Gone => return Ok(false),
+                Debounce::GaveUp => {
+                    println!("udrv-xhci: hub port {p}: its connection never settled");
+                    return Ok(false);
+                }
+                Debounce::Wait => {}
+            }
+            std::thread::sleep(DEBOUNCE_STEP);
+            let (status, change) = self.hub_port_status(dev, p)?;
+            for f in hub_change_features(change, super_speed) {
+                self.hub_request(dev, REQ_CLEAR_FEATURE, f, p)?;
+            }
+            let now = status & HUB_STATUS_CONNECTED != 0;
+            if now != was {
+                was = now;
+                since = now_ns();
+            }
+        }
+    }
+
+    /// What port `p` of hub `h` has been tried, after storing `set` when
+    /// there is one. Zero for a hub or a port that is not there.
+    fn hub_tries(&mut self, h: usize, p: u8, set: Option<u8>) -> u8 {
+        let Some(t) = self
+            .hubs
+            .get_mut(h)
+            .and_then(|h| h.as_mut())
+            .and_then(|h| h.tries.get_mut(p as usize))
+        else {
+            return 0;
+        };
+        if let Some(v) = set {
+            *t = v;
+        }
+        *t
     }
 
     /// The hub in `slot` said it changed itself (bit 0 of its bitmap): a
@@ -2851,6 +3039,57 @@ impl Xhci {
             }
         }
         found
+    }
+
+    /// Whether any interrupt endpoint is halted still: one whose reset did
+    /// not take. See [`Xhci::retry_stalls`].
+    pub fn stalled_any(&self) -> bool {
+        self.hids.iter().flatten().any(|h| h.ep.stalled)
+            || self.hubs.iter().flatten().any(|h| h.ep.stalled)
+    }
+
+    /// Every halted endpoint reset again, and the HIDs still halted after
+    /// it named, so their keys can go up.
+    ///
+    /// [`Xhci::service`] resets an endpoint that halts in the same pass,
+    /// once: when that reset itself fails (the controller answers the
+    /// Reset Endpoint with anything but success, or the Set TR Dequeue
+    /// behind it does), nothing tried again. And nothing could: a halted
+    /// endpoint says nothing more, so no interrupt comes to say the
+    /// keyboard is there -- the keyboard was mute until it was unplugged,
+    /// with whatever key was down when it halted still down for everyone
+    /// reading the node. Linux reissues the reset from `hid_io_error`'s
+    /// retry timer for the same reason.
+    pub fn retry_stalls(&mut self) -> Vec<usize> {
+        let halted: Vec<(u8, u8)> = self
+            .hids
+            .iter()
+            .flatten()
+            .filter(|h| h.ep.stalled)
+            .map(|h| (h.slot, h.ep.dci))
+            .chain(
+                self.hubs
+                    .iter()
+                    .flatten()
+                    .filter(|h| h.ep.stalled)
+                    .map(|h| (h.slot, h.ep.dci)),
+            )
+            .collect();
+        for (slot, dci) in halted {
+            let Some(dev) = self.device(slot) else {
+                continue;
+            };
+            match self.unstall(dev, dci) {
+                Ok(restarted) => self.requeue_stalled(slot, dci, restarted),
+                Err(e) => println!("udrv-xhci: slot {slot} endpoint {dci}: {e}"),
+            }
+        }
+        self.hids
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.as_ref().is_some_and(|h| h.ep.stalled))
+            .map(|(i, _)| i)
+            .collect()
     }
 
     /// The buffers a halt held back, queued again: a HID's or a hub's.

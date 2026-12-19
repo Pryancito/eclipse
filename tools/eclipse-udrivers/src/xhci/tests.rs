@@ -837,3 +837,69 @@ fn a_hub_clears_the_changes_of_itself() {
     // Bit 0 of the bitmap is the hub itself, never a port.
     assert_eq!(changed_ports(&[0x01], 4), Vec::<u8>::new());
 }
+
+#[test]
+fn a_hub_port_is_tried_four_times_and_then_left_until_it_changes() {
+    // The walk that follows a hub carries no change of any kind, so the
+    // first try cannot ask for one.
+    let mut tries = 0;
+    for expected in 1..=PORT_INIT_TRIES {
+        tries = hub_port_tries(tries, false).expect("owed a try");
+        assert_eq!(tries, expected);
+    }
+    assert_eq!(hub_port_tries(tries, false), None, "left alone");
+    // Plugged in again: the count starts over.
+    assert_eq!(hub_port_tries(tries, true), Some(1));
+}
+
+#[test]
+fn a_port_is_reset_once_its_connection_has_read_the_same_for_long_enough() {
+    let none = Duration::ZERO;
+    assert_eq!(debounce(true, none, none), Debounce::Wait);
+    assert_eq!(debounce(false, none, none), Debounce::Wait);
+    assert_eq!(
+        debounce(true, DEBOUNCE_STABLE, DEBOUNCE_STABLE),
+        Debounce::Settled
+    );
+    assert_eq!(
+        debounce(false, DEBOUNCE_STABLE, DEBOUNCE_STABLE),
+        Debounce::Gone
+    );
+    // A connection that keeps coming and going never settles, and the
+    // port is left alone rather than reset in the middle of the bounce.
+    assert_eq!(debounce(true, none, DEBOUNCE_TIMEOUT), Debounce::GaveUp);
+}
+
+#[test]
+fn an_endpoint_still_halted_is_reset_again_and_its_keys_go_up() {
+    let mut f = fake(64 * 1024);
+    f.device(2);
+    let k = f.keyboard(2, 3);
+    let d = f.x.device(2).unwrap();
+    let (buf, daddr) = f.x.take_for(d, 8, 64).unwrap();
+    // The endpoint halted and the reset of that pass did not take (the
+    // controller never answered it): a halted endpoint transfers nothing,
+    // so no interrupt of its own ever comes to ask again.
+    let mut asked = Vec::new();
+    hold_halted(f.x.in_endpoint(2, 3).unwrap(), buf, daddr, 2, &mut asked);
+    assert_eq!(asked, [(2, 3)]);
+    assert!(f.x.stalled_any());
+    assert!(
+        f.x.service().reports.is_empty(),
+        "nothing arrives from a halted endpoint"
+    );
+    assert!(f.x.stalled_any(), "and nothing in that pass asks again");
+    // Asked again: Reset Endpoint and Set TR Dequeue, and every buffer it
+    // held is queued once more.
+    let reset = f.next_command();
+    let a = f.answer_when_queued(reset, CC_SUCCESS, 2);
+    let b = f.answer_when_queued(reset + 16, CC_SUCCESS, 2);
+    let mute = f.x.retry_stalls();
+    a.join().unwrap();
+    b.join().unwrap();
+    assert!(mute.is_empty(), "it runs again, so no key is let go");
+    assert!(!f.x.stalled_any());
+    let ep = f.ep(k);
+    assert_eq!(ep.pending.len(), IN_FLIGHT + 1);
+    assert!(ep.pending.iter().all(|&(at, _, _)| at != 0));
+}

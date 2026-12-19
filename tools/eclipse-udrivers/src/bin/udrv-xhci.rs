@@ -77,6 +77,8 @@ struct Shared {
     led_wanted: Condvar,
     /// Wakes the thread that repeats held keys: a key went down.
     repeats: evdev::RepeatKick,
+    /// Wakes the thread that resets halted endpoints: one stayed halted.
+    stalls: evdev::RepeatKick,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -215,6 +217,7 @@ fn service(shared: &'static Shared) -> bool {
     let mut frames: Vec<Frame> = Vec::new();
     let mut added = Vec::new();
     let pending;
+    let stalled;
     let mut gone_any = false;
     // The nodes of HIDs that went, whose keys still down go up.
     let mut quiet: Vec<&'static Served> = Vec::new();
@@ -270,6 +273,10 @@ fn service(shared: &'static Shared) -> bool {
             }
         }
         pending = x.pending();
+        stalled = x.stalled_any();
+    }
+    if stalled {
+        shared.stalls.kick();
     }
     if gone_any {
         kick_disks();
@@ -307,6 +314,46 @@ fn service(shared: &'static Shared) -> bool {
     }
     pending
 }
+
+/// Reset the endpoints that stayed halted, while any is.
+///
+/// A halted endpoint delivers nothing, so no interrupt of its own ever
+/// comes to try it again: without this thread a keyboard whose Reset
+/// Endpoint did not take stayed mute until it was unplugged, and the key
+/// that was down when it halted stayed down for everyone reading the node
+/// (the node repeats a held key by itself, so it was a key repeating for
+/// ever). Linux's `usbhid` reissues the reset from a timer for the same
+/// reason.
+///
+/// It sleeps until [`Shared::stalls`] is kicked, and then every
+/// [`STALL_RETRY`] for as long as anything is halted.
+fn stall_watch(shared: &'static Shared) -> ! {
+    loop {
+        shared.stalls.wait(None);
+        while {
+            let mute = lock(&shared.xhci).retry_stalls();
+            // What is still halted holds no key down: the keys it had go
+            // up, once, rather than repeat for as long as it is mute.
+            if !mute.is_empty() {
+                let served = lock(&shared.served).clone();
+                for hid in mute {
+                    if let Some(s) = served.get(&hid) {
+                        let mut d = lock(&s.dev);
+                        d.release_keys();
+                        evdev::tell(&s.node, &mut d);
+                    }
+                }
+            }
+            while service(shared) {}
+            lock(&shared.xhci).stalled_any()
+        } {
+            shared.stalls.wait(Some(evdev::now()[0].ns() + STALL_RETRY));
+        }
+    }
+}
+
+/// How often a halted endpoint is reset again, in nanoseconds.
+const STALL_RETRY: i64 = 100_000_000;
 
 /// Repeat the keys held on every keyboard served, each when it is due.
 fn repeat_keys(shared: &'static Shared) -> ! {
@@ -800,6 +847,7 @@ fn main() {
         leds: Mutex::new(Vec::new()),
         led_wanted: Condvar::new(),
         repeats: evdev::RepeatKick::new(),
+        stalls: evdev::RepeatKick::new(),
     }));
     // A device is seen on its port a moment after the port has power.
     std::thread::sleep(Duration::from_millis(50));
@@ -821,6 +869,7 @@ fn main() {
     }
 
     std::thread::spawn(move || repeat_keys(shared));
+    std::thread::spawn(move || stall_watch(shared));
     std::thread::spawn(move || loop {
         let want = {
             let mut leds = lock(&shared.leds);
