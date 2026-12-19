@@ -727,3 +727,166 @@ fn a_look_again_leaves_the_codec_on_the_path_played() {
         .sent
         .contains(&(2, VERB_SET_STREAM_ID, 0)));
 }
+
+/// A stream descriptor's control register as a controller keeps it, with
+/// the ways a controller can fail the SRST/RUN handshakes (DEV-AUD-02).
+#[derive(Default)]
+struct Sd {
+    ctl: std::cell::Cell<u32>,
+    /// SRST is not taken: reads back 0, RUN (if set) stays set.
+    srst_ignored: bool,
+    /// Once in reset, SRST keeps reading 1.
+    srst_stuck: bool,
+    /// RUN is not taken: reads back 0.
+    run_ignored: bool,
+    /// RUN stays set when cleared (an engine that will not stop).
+    run_sticky: bool,
+    /// Every value written, in order.
+    writes: std::cell::RefCell<Vec<u32>>,
+}
+
+impl Regs for Sd {
+    fn r8(&self, _: usize) -> u8 {
+        0
+    }
+    fn r16(&self, _: usize) -> u16 {
+        0
+    }
+    fn r32(&self, _: usize) -> u32 {
+        self.ctl.get()
+    }
+    fn w8(&self, _: usize, _: u8) {}
+    fn w16(&self, _: usize, _: u16) {}
+    fn w32(&self, _: usize, v: u32) {
+        self.writes.borrow_mut().push(v);
+        let was = self.ctl.get();
+        let mut now = v;
+        if v & SD_CTL_SRST != 0 {
+            if self.srst_ignored {
+                now = (v & !SD_CTL_SRST & !SD_CTL_RUN) | (was & SD_CTL_RUN);
+            } else {
+                // In reset: the engine is halted.
+                now = SD_CTL_SRST;
+            }
+        } else if was & SD_CTL_SRST != 0 && self.srst_stuck {
+            now = v | SD_CTL_SRST;
+        } else if v & SD_CTL_RUN != 0 && was & SD_CTL_RUN == 0 && self.run_ignored {
+            now = v & !SD_CTL_RUN;
+        } else if v & SD_CTL_RUN == 0 && was & SD_CTL_RUN != 0 && self.run_sticky {
+            now = v | SD_CTL_RUN;
+        }
+        self.ctl.set(now);
+    }
+}
+
+const SD: usize = SD_BASE + 4 * SD_LEN;
+
+/// 1: both halves confirmed, then RUN confirmed.
+#[test]
+fn a_confirmed_reset_and_run_start_the_stream() {
+    let r = Sd::default();
+    assert_eq!(reset_stream(&r, SD), Ok(()));
+    assert_eq!(r.ctl.get() & (SD_CTL_SRST | SD_CTL_RUN), 0);
+    // SRST was asked for, then withdrawn.
+    let w = r.writes.borrow().clone();
+    assert!(w.iter().any(|v| v & SD_CTL_SRST != 0));
+    assert_eq!(*w.last().unwrap(), 0);
+    assert_eq!(start_run(&r, SD), Ok(()));
+    assert_eq!(r.ctl.get(), TAG << 20 | SD_CTL_RUN);
+}
+
+/// 2: SRST never reads back 1: an error, and SRST is not withdrawn (no 0
+/// written after it) as if the reset had happened.
+#[test]
+fn a_reset_never_entered_is_an_error() {
+    let r = Sd {
+        srst_ignored: true,
+        ..Sd::default()
+    };
+    let start = now_ns();
+    assert_eq!(sd_reset(&r, SD, 2_000_000), Err(SdFault::ResetNotEntered));
+    assert!(now_ns() - start < 1_000_000_000);
+    let w = r.writes.borrow().clone();
+    assert_eq!(
+        w.len(),
+        1,
+        "nothing written after the unconfirmed SRST: {w:x?}"
+    );
+    assert_ne!(w[0] & SD_CTL_SRST, 0);
+}
+
+/// 3: SRST does not drop after 0 is written: held in reset, an error.
+#[test]
+fn a_reset_never_left_is_an_error() {
+    let r = Sd {
+        srst_stuck: true,
+        ..Sd::default()
+    };
+    assert_eq!(sd_reset(&r, SD, 2_000_000), Err(SdFault::ResetNotLeft));
+    assert_ne!(r.ctl.get() & SD_CTL_SRST, 0);
+}
+
+/// 4: RUN does not drop: the engine is reset, and the reset confirmed, so
+/// it is halted (but did not stop by itself).
+#[test]
+fn a_stuck_run_is_halted_by_a_confirmed_reset() {
+    let r = Sd {
+        run_sticky: true,
+        ..Sd::default()
+    };
+    r.ctl.set(TAG << 20 | SD_CTL_RUN);
+    assert_eq!(halt_stream(&r, SD), SdStop::Reset);
+    assert_eq!(r.ctl.get() & (SD_CTL_SRST | SD_CTL_RUN), 0);
+    // The stream is clean for a start: a reset_stream from here is fine.
+    assert_eq!(reset_stream(&r, SD), Ok(()));
+}
+
+/// 5: RUN does not drop and the emergency reset is not taken either: the
+/// engine may still fetch. That is a fault, not a stop, and a start over it
+/// is refused before anything is programmed.
+#[test]
+fn an_unconfirmed_emergency_reset_is_a_fault() {
+    let r = Sd {
+        run_sticky: true,
+        srst_ignored: true,
+        ..Sd::default()
+    };
+    r.ctl.set(TAG << 20 | SD_CTL_RUN);
+    assert_eq!(
+        halt_stream(&r, SD),
+        SdStop::Wedged(SdFault::ResetNotEntered)
+    );
+    assert_ne!(
+        r.ctl.get() & SD_CTL_RUN,
+        0,
+        "still running, as far as anyone knows"
+    );
+    assert_eq!(reset_stream(&r, SD), Err(SdFault::ResetNotEntered));
+}
+
+/// RUN never reads back set: not started, and the RUN request is taken
+/// back.
+#[test]
+fn a_run_bit_that_does_not_take_is_not_a_start() {
+    let r = Sd {
+        run_ignored: true,
+        ..Sd::default()
+    };
+    assert_eq!(start_run(&r, SD), Err(SdFault::RunNotSet));
+    assert_eq!(r.ctl.get() & SD_CTL_RUN, 0);
+}
+
+/// 6: once the controller takes the handshake again, a reset and start
+/// work: nothing of the failure is left over.
+#[test]
+fn a_restart_after_a_failed_reset_works() {
+    let mut r = Sd {
+        srst_stuck: true,
+        ..Sd::default()
+    };
+    assert_eq!(sd_reset(&r, SD, 1_000_000), Err(SdFault::ResetNotLeft));
+    r.srst_stuck = false;
+    assert_eq!(reset_stream(&r, SD), Ok(()));
+    assert_eq!(start_run(&r, SD), Ok(()));
+    assert_eq!(r.ctl.get() & (SD_CTL_SRST | SD_CTL_RUN), SD_CTL_RUN);
+}

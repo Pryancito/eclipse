@@ -102,6 +102,10 @@ const SD_CTL: usize = 0x00; // u32 (24-bit): bit0 SRST, bit1 RUN, [23:20] tag
 const SD_STS: usize = 0x03; // u8: bit2 BCIS, bit3 FIFOE, bit4 DESE (write-1-to-clear), bit5 FIFORDY
 const SD_LPIB: usize = 0x04; // u32: link position in cyclic buffer
 const SD_FIFOS: usize = 0x10; // u16: FIFO size in bytes
+                              // The stream descriptor's SRST/RUN handshakes, each one confirmed.
+#[path = "hda_sd.rs"]
+mod sd;
+use sd::*;
 const SD_STS_FIFOE: u8 = 1 << 3;
 const SD_STS_DESE: u8 = 1 << 4;
 /// Wall clock counter: 32 bits, counts link BCLK periods at 24 MHz. A time
@@ -595,6 +599,13 @@ struct HdaInner {
 
     // Software state.
     running: bool,
+    /// A stream-descriptor handshake the controller did not confirm: until
+    /// a full reset handshake succeeds the descriptor is not programmed,
+    /// RUN is not set, and (for [`SdFault::ResetNotEntered`], where DMA may
+    /// still be fetching) the ring is not rewritten.
+    sd_fault: Option<SdFault>,
+    /// When recovery from `sd_fault` was last tried.
+    sd_fault_retry_us: u64,
     /// LPIB at the last progress poll, for the delta the next one accepts.
     last_lpib: u32,
     /// `timer_now_as_micros()` at the last poll that actually read LPIB.
@@ -666,6 +677,9 @@ struct HdaInner {
     /// than dropping it.
     stat_late_fills: u64,
     stat_stop_timeouts: u64,
+    /// Stream-descriptor handshakes (reset or RUN) the controller did not
+    /// confirm in time.
+    stat_sd_faults: u64,
     /// Position-register reads (WALCLK + LPIB per poll) timed: how many, the
     /// slowest, and how many took over 1 ms. Under a hypervisor each read is
     /// a VM exit serviced by the emulator's main loop; one that waits behind
@@ -1254,6 +1268,12 @@ impl HdaInner {
     /// lands long after PCI probe), zero the ring, prime [`FILL_DEPTH`] of
     /// mix at offset 0, and set RUN.
     fn start_engine(&mut self) -> DeviceResult {
+        // A descriptor that did not confirm a reset or a stop is recovered
+        // before anything else: the ring is not rewritten while its DMA may
+        // still fetch, and nothing is programmed over an unknown state.
+        if self.sd_fault.is_some() {
+            self.recover_stream()?;
+        }
         // Unconditional (see the note in `DspDev::open_client`): a machine
         // booted with `LOG=error` would otherwise show an engine that never
         // started as silence with an empty `dmesg`.
@@ -1346,42 +1366,31 @@ impl HdaInner {
         self.vol.process(&src[..len], out);
     }
 
-    /// Clear RUN and wait for the engine to acknowledge it. Returns whether it
-    /// did: a caller that is about to rewrite the ring must not do so while
-    /// the engine is still fetching from it.
+    /// Clear RUN and make sure the engine stopped ([`sd_stop`]). Returns
+    /// whether RUN dropped by itself: a caller that is about to rewrite the
+    /// ring must not do so otherwise (a forced reset may have cut the engine
+    /// mid-fetch, and an unconfirmed one may not have stopped it at all).
+    ///
+    /// The engine is no longer fed either way (`running` goes false), but an
+    /// unconfirmed stop is not a stopped stream: it is kept as `sd_fault`,
+    /// and the next start recovers the descriptor first or does not start.
     fn stop_stream(&mut self) -> bool {
-        let ctl = mmio_r32(self.bar, self.sd_base + SD_CTL);
-        mmio_w32(self.bar, self.sd_base + SD_CTL, ctl & !0x2);
-        // Wait for RUN to actually drop: HDMI controllers keep fetching for
-        // a few frames after the bit clears. Silencing the ring before that
-        // races the engine and leaves a looping fragment.
-        let t = timer_now_as_micros();
-        let mut stopped = true;
-        while mmio_r32(self.bar, self.sd_base + SD_CTL) & 0x2 != 0 {
-            if timer_now_as_micros().wrapping_sub(t) > 10_000 {
-                stopped = false;
-                break;
-            }
-            core::hint::spin_loop();
-        }
-        if !stopped {
-            self.stat_stop_timeouts += 1;
-            // Force stream reset (SRST = bit 0) to halt DMA bus-mastering engine (§3.3.35)
-            let ctl = mmio_r32(self.bar, self.sd_base + SD_CTL);
-            mmio_w32(self.bar, self.sd_base + SD_CTL, (ctl & !0x2) | 0x1);
-            let t_rst = timer_now_as_micros();
-            while mmio_r32(self.bar, self.sd_base + SD_CTL) & 0x1 == 0 {
-                if timer_now_as_micros().wrapping_sub(t_rst) > 1_000 {
-                    break;
-                }
-                core::hint::spin_loop();
-            }
-            mmio_w32(self.bar, self.sd_base + SD_CTL, 0);
-            // SRST clears the descriptor, tag included. Every start goes
-            // through the full programming path, so nothing else to do.
-        }
+        let outcome = sd_stop(self.bar, self.sd_base);
         self.running = false;
-        stopped
+        match outcome {
+            SdStop::Stopped => true,
+            SdStop::Reset => {
+                self.stat_stop_timeouts += 1;
+                // SRST cleared the descriptor, tag included. Every start goes
+                // through the full programming path, so nothing else to do.
+                false
+            }
+            SdStop::Wedged(fault) => {
+                self.stat_stop_timeouts += 1;
+                self.note_sd_fault(fault, "stop");
+                false
+            }
+        }
     }
 
     fn silence_ring(&mut self) {
@@ -1415,22 +1424,11 @@ impl HdaInner {
         let bar = self.bar;
         let sd = self.sd_base;
 
-        // Stream reset handshake.
-        mmio_w32(bar, sd + SD_CTL, 0x1);
-        let t = timer_now_as_micros();
-        while mmio_r32(bar, sd + SD_CTL) & 0x1 == 0 {
-            if timer_now_as_micros().wrapping_sub(t) > 100_000 {
-                break;
-            }
-            core::hint::spin_loop();
-        }
-        mmio_w32(bar, sd + SD_CTL, 0x0);
-        let t = timer_now_as_micros();
-        while mmio_r32(bar, sd + SD_CTL) & 0x1 != 0 {
-            if timer_now_as_micros().wrapping_sub(t) > 100_000 {
-                break;
-            }
-            core::hint::spin_loop();
+        // Stream reset handshake, both halves confirmed. A descriptor that
+        // did not go through it is not programmed and not started.
+        if let Err(fault) = sd_reset(bar, sd, SD_RESET_TIMEOUT_US) {
+            self.note_sd_fault(fault, "start reset");
+            return Err(DeviceError::IoError);
         }
 
         let fmt = stream_format(self.rate, self.channels);
@@ -1458,8 +1456,17 @@ impl HdaInner {
         }
 
         fence(Ordering::SeqCst);
-        // Tag + RUN.
-        mmio_w32(bar, sd + SD_CTL, (self.stream_tag << 20) | 0x2);
+        // Tag + RUN, and RUN seen set before the stream counts as started.
+        mmio_w32(bar, sd + SD_CTL, (self.stream_tag << 20) | SD_CTL_RUN);
+        if !sd_wait(bar, sd, SD_CTL_RUN, SD_CTL_RUN, SD_RUN_TIMEOUT_US) {
+            // Take back the RUN request, and keep whatever the stop finds:
+            // if even that is not confirmed the fault is the stop's.
+            match sd_stop(bar, sd) {
+                SdStop::Wedged(f) => self.note_sd_fault(f, "start RUN"),
+                _ => self.note_sd_fault(SdFault::RunNotSet, "start RUN"),
+            }
+            return Err(DeviceError::IoError);
+        }
 
         self.last_lpib = 0;
         // The plausibility budget starts counting from here, not from 0.
@@ -2562,6 +2569,8 @@ impl HdaInner {
             ring_len,
             bdl_pa,
             running: false,
+            sd_fault: None,
+            sd_fault_retry_us: 0,
             last_lpib: 0,
             last_poll_us: 0,
             dma_pos_va,
@@ -2585,6 +2594,7 @@ impl HdaInner {
             stat_restarts: 0,
             stat_late_fills: 0,
             stat_stop_timeouts: 0,
+            stat_sd_faults: 0,
             stat_pos_reads: 0,
             stat_pos_read_max_us: 0,
             stat_pos_reads_slow: 0,
@@ -3268,13 +3278,18 @@ impl AudioScheme for HdaDevice {
         );
         let _ = writeln!(
             out,
-            "[gpusnd] events: {} drains, {} underruns (gaps the engine idled through), {} idle stops, {} stream restarts, {} late fills (the engine overtook the fill), {} stop timeouts, {} rejected position reads{}",
+            "[gpusnd] events: {} drains, {} underruns (gaps the engine idled through), {} idle stops, {} stream restarts, {} late fills (the engine overtook the fill), {} stop timeouts, {} unconfirmed stream handshakes{}, {} rejected position reads{}",
             inner.stat_drains,
             inner.stat_underruns,
             inner.stat_idle_stops,
             inner.stat_restarts,
             inner.stat_late_fills,
             inner.stat_stop_timeouts,
+            inner.stat_sd_faults,
+            match inner.sd_fault {
+                Some(f) => alloc::format!(" (held: {:?})", f),
+                None => alloc::string::String::new(),
+            },
             inner.stat_bad_pos,
             if inner.stat_bad_pos > 0 {
                 alloc::format!(

@@ -80,6 +80,17 @@ struct FakeState {
     /// An engine that keeps fetching after RUN is cleared (some HDMI
     /// controllers): the bit stays set until a stream reset.
     sticky_run: bool,
+    /// A descriptor that does not take SRST: the bit reads back 0 and
+    /// nothing is reset (RUN, if set, stays set).
+    srst_ignored: bool,
+    /// A descriptor that enters reset but will not leave it: SRST keeps
+    /// reading 1 after it is written 0.
+    srst_stuck: bool,
+    /// In reset, as the controller sees it.
+    in_reset: bool,
+    /// A descriptor that does not take RUN: the bit reads back 0 and the
+    /// engine never starts.
+    run_ignored: bool,
     /// Link bytes taken from the ring since RUN, and the bytes themselves.
     consumed: u64,
     played: Vec<u8>,
@@ -187,6 +198,18 @@ pub(super) fn on_write(bar: usize, off: usize, v: u32) {
         o if o == st.sd_base + SD_CTL => {
             // The 32-bit write covered the status byte: put it back.
             poke::<u8>(bar + st.sd_base + SD_STS, st.sts);
+            if v & 0x1 != 0 && st.srst_ignored {
+                // SRST does not take: nothing resets, RUN stays as it was.
+                let run = if st.run { 0x2 } else { 0 };
+                poke::<u32>(bar + st.sd_base + SD_CTL, (v & !0x3) | run);
+                return;
+            }
+            if v & 0x1 == 0 && st.in_reset && st.srst_stuck {
+                // Held in reset: SRST keeps reading 1.
+                poke::<u32>(bar + st.sd_base + SD_CTL, v | 0x1);
+                return;
+            }
+            st.in_reset = v & 0x1 != 0;
             if v & 0x1 != 0 {
                 // Stream reset: the engine halts and forgets its position.
                 st.resets += 1;
@@ -199,7 +222,9 @@ pub(super) fn on_write(bar: usize, off: usize, v: u32) {
                 return;
             }
             let run = v & 0x2 != 0;
-            if run && !st.run {
+            if run && !st.run && st.run_ignored {
+                poke::<u32>(bar + st.sd_base + SD_CTL, v & !0x2);
+            } else if run && !st.run {
                 st.run = true;
                 st.starts += 1;
                 st.consumed = 0;
@@ -485,6 +510,18 @@ impl Hw {
         self.with(|st| st.sticky_run = true);
     }
 
+    pub fn set_srst_ignored(&self, on: bool) {
+        self.with(|st| st.srst_ignored = on);
+    }
+
+    pub fn set_srst_stuck(&self, on: bool) {
+        self.with(|st| st.srst_stuck = on);
+    }
+
+    pub fn set_run_ignored(&self, on: bool) {
+        self.with(|st| st.run_ignored = on);
+    }
+
     pub fn set_codec_dead(&self) {
         self.with(|st| st.codec_dead = true);
     }
@@ -692,6 +729,10 @@ fn install(iss: usize) -> Hw {
             stops: 0,
             resets: 0,
             sticky_run: false,
+            srst_ignored: false,
+            srst_stuck: false,
+            in_reset: false,
+            run_ignored: false,
             consumed: 0,
             played: Vec::new(),
             lead: 0,
@@ -1129,6 +1170,177 @@ mod engine_tests {
             &primed,
             "the ring is not rewritten under an engine that may still fetch",
         );
+    }
+
+    // DEV-AUD-02: every SRST and RUN handshake is confirmed by the
+    // controller, or the stream is neither started nor taken as stopped.
+
+    /// The control register of the engine's descriptor, as the driver reads
+    /// it.
+    fn ctl(hw: &Hw) -> u32 {
+        mmio_r32(hw.bar, hw.sd_base() + SD_CTL)
+    }
+
+    /// 1: both halves of the reset confirmed, RUN confirmed: started.
+    #[test]
+    fn a_confirmed_reset_and_run_start_the_stream() {
+        let (hw, mut inner) = engine();
+        stream_with(&mut inner, &constant(1000, HOST_BUFFER));
+        inner.ensure_engine().unwrap();
+        assert!(inner.running);
+        assert!(hw.running());
+        assert_eq!(hw.resets(), 1);
+        assert_eq!(ctl(&hw) & (SD_CTL_SRST | SD_CTL_RUN), SD_CTL_RUN);
+        assert_eq!(inner.sd_fault, None);
+        assert_eq!(inner.stat_sd_faults, 0);
+    }
+
+    /// 2: SRST never reads back 1. Nothing is programmed, RUN is not set,
+    /// the stream is not running, and the error reaches the caller.
+    #[test]
+    fn a_reset_never_entered_does_not_start() {
+        let (hw, mut inner) = engine();
+        hw.set_srst_ignored(true);
+        hw.set_read_tick_us(1_000);
+        stream_with(&mut inner, &constant(1000, HOST_BUFFER));
+        assert_eq!(inner.ensure_engine(), Err(DeviceError::IoError));
+        assert!(!inner.running);
+        assert!(!hw.running());
+        assert_eq!(hw.starts(), 0);
+        assert_eq!(inner.sd_fault, Some(SdFault::ResetNotEntered));
+        assert_eq!(inner.stat_sd_faults, 1);
+        assert_eq!(ctl(&hw) & SD_CTL_RUN, 0);
+        // The descriptor was not programmed: no BDL or length written.
+        assert_eq!(mmio_r32(hw.bar, hw.sd_base() + SD_CBL), 0);
+    }
+
+    /// 3: SRST does not drop after it is written 0. Held in reset: not
+    /// programmed, not started.
+    #[test]
+    fn a_reset_never_left_does_not_start() {
+        let (hw, mut inner) = engine();
+        hw.set_srst_stuck(true);
+        hw.set_read_tick_us(1_000);
+        stream_with(&mut inner, &constant(1000, HOST_BUFFER));
+        assert_eq!(inner.ensure_engine(), Err(DeviceError::IoError));
+        assert!(!inner.running);
+        assert!(!hw.running());
+        assert_eq!(inner.sd_fault, Some(SdFault::ResetNotLeft));
+        assert_eq!(ctl(&hw) & (SD_CTL_SRST | SD_CTL_RUN), SD_CTL_SRST);
+        assert_eq!(mmio_r32(hw.bar, hw.sd_base() + SD_CBL), 0);
+    }
+
+    /// RUN written but never read back set: not started, the request taken
+    /// back, the fault kept.
+    #[test]
+    fn a_run_bit_that_does_not_take_is_not_a_started_stream() {
+        let (hw, mut inner) = engine();
+        hw.set_run_ignored(true);
+        hw.set_read_tick_us(100);
+        stream_with(&mut inner, &constant(1000, HOST_BUFFER));
+        assert_eq!(inner.ensure_engine(), Err(DeviceError::IoError));
+        assert!(!inner.running);
+        assert!(!hw.running());
+        assert_eq!(inner.sd_fault, Some(SdFault::RunNotSet));
+        assert_eq!(ctl(&hw) & SD_CTL_RUN, 0);
+        assert_eq!(inner.stat_restarts, 0, "no start was counted");
+    }
+
+    /// 4: RUN does not drop, and the forced reset is confirmed: the engine
+    /// is halted, the stop is a timeout but not a fault, and the next start
+    /// works with no recovery needed.
+    #[test]
+    fn a_stuck_run_halted_by_a_confirmed_reset_is_not_a_fault() {
+        let (hw, mut inner) = engine();
+        hw.set_sticky_run();
+        hw.set_read_tick_us(100);
+        stream_with(&mut inner, &constant(1000, HOST_BUFFER));
+        inner.ensure_engine().unwrap();
+        inner.stop_engine();
+        assert!(!inner.running);
+        assert!(!hw.running());
+        assert_eq!(inner.stat_stop_timeouts, 1);
+        assert_eq!(inner.sd_fault, None);
+        assert_eq!(ctl(&hw) & (SD_CTL_SRST | SD_CTL_RUN), 0);
+    }
+
+    /// 5: RUN does not drop and the emergency SRST is not taken either: the
+    /// engine may still be fetching. The driver says so (a fault, the ring
+    /// left alone, SRST not withdrawn as if it had been confirmed), and a
+    /// later start does not rewrite the ring or program the descriptor
+    /// while the fault stands.
+    #[test]
+    fn an_unconfirmed_emergency_reset_keeps_the_stream_faulted() {
+        let (hw, mut inner) = engine();
+        hw.set_sticky_run();
+        hw.set_read_tick_us(100);
+        let mut ramp = Ramp::new();
+        let pcm = ramp.take(HOST_BUFFER);
+        let id = stream_with(&mut inner, &pcm);
+        inner.ensure_engine().unwrap();
+        let primed = hw.ring()[..FILL_DEPTH].to_vec();
+        hw.set_srst_ignored(true);
+        inner.stop_engine();
+        assert_eq!(inner.sd_fault, Some(SdFault::ResetNotEntered));
+        assert_eq!(inner.stat_stop_timeouts, 1);
+        assert!(hw.running(), "the fake engine is still fetching");
+        assert_same_pcm(&hw.ring()[..FILL_DEPTH], &primed, "ring after the stop");
+        // A start right away is refused without touching anything (back-off),
+        // and so is one after it while the controller still ignores SRST.
+        let starts = hw.starts();
+        let _ = inner.stream_mut(id).unwrap().write(&ramp.take(4096));
+        assert!(inner.ensure_engine().is_err());
+        hw.run_for_us(SD_RECOVER_BACKOFF_US + 1);
+        assert_eq!(inner.ensure_engine(), Err(DeviceError::IoError));
+        assert!(!inner.running);
+        assert_eq!(hw.starts(), starts);
+        assert_eq!(inner.sd_fault, Some(SdFault::ResetNotEntered));
+        assert_same_pcm(&hw.ring()[..FILL_DEPTH], &primed, "ring while faulted");
+    }
+
+    /// 6: once the controller takes the reset again, the next start after
+    /// the back-off recovers the descriptor and plays.
+    #[test]
+    fn a_faulted_stream_recovers_once_the_reset_is_confirmed() {
+        let (hw, mut inner) = engine();
+        hw.set_srst_stuck(true);
+        hw.set_read_tick_us(1_000);
+        stream_with(&mut inner, &constant(1000, HOST_BUFFER));
+        assert!(inner.ensure_engine().is_err());
+        assert_eq!(inner.sd_fault, Some(SdFault::ResetNotLeft));
+        hw.set_srst_stuck(false);
+        hw.set_read_tick_us(1);
+        hw.run_for_us(SD_RECOVER_BACKOFF_US + 1);
+        inner.ensure_engine().unwrap();
+        assert!(inner.running);
+        assert!(hw.running());
+        assert_eq!(inner.sd_fault, None);
+        tick(&hw, &mut inner);
+        assert!(hw.played().iter().any(|&b| b != 0), "it plays");
+    }
+
+    /// 7: no failed handshake leaves `running` set or the device looking
+    /// operational, whichever half failed.
+    #[test]
+    fn no_failed_handshake_leaves_the_stream_running() {
+        for case in 0..3 {
+            let (hw, mut inner) = engine();
+            hw.set_read_tick_us(1_000);
+            match case {
+                0 => hw.set_srst_ignored(true),
+                1 => hw.set_srst_stuck(true),
+                _ => hw.set_run_ignored(true),
+            }
+            stream_with(&mut inner, &constant(1000, HOST_BUFFER));
+            assert!(inner.ensure_engine().is_err(), "case {}", case);
+            assert!(!inner.running, "case {}", case);
+            assert_eq!(inner.ring_ahead(), 0, "case {}", case);
+            assert!(inner.sd_fault.is_some(), "case {}", case);
+            // Polling a stream that is not running changes nothing.
+            tick(&hw, &mut inner);
+            assert!(!inner.running, "case {}", case);
+            assert!(!hw.running(), "case {}", case);
+        }
     }
 
     #[test]

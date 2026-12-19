@@ -43,11 +43,18 @@ pub const LINK_RATE: u32 = 48000;
 /// that one, and a couple more, from landing past what fits.
 pub const SRC_SLACK_FRAMES: usize = 4;
 
-/// Client rates outside this range are clamped rather than refused: the
-/// converter's window covers ratios down to about a third, and nothing a
-/// desktop plays sits outside it.
+/// Client rates outside this range are clamped rather than refused: nothing a
+/// desktop plays sits outside it. The top one decimates 4:1 into the link,
+/// and the converter's window is sized for that (checked below).
 pub const CLIENT_RATE_MIN: u32 = 8000;
 pub const CLIENT_RATE_MAX: u32 = 192_000;
+
+// The widest decimation a client can ask for must fit the converter's full
+// FIR window, or its filter would be cut short (AUD-01).
+const _: () = assert!(
+    CLIENT_RATE_MAX.div_ceil(LINK_RATE) as usize <= super::src::MAX_DOWN_RATIO,
+    "CLIENT_RATE_MAX / LINK_RATE exceeds the resampler's window"
+);
 
 /// How many CLIENT frames a resampled write may take when the stream has
 /// `free_link_frames` free: the largest count whose converted output is sure

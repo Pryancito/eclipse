@@ -27,10 +27,32 @@ use super::proto::{SRC_COEF_Q, SRC_HALF_TAPS, SRC_PHASES, SRC_PROTO};
 /// Prototype length (right wing; the left wing is its mirror).
 const N: usize = SRC_PHASES * SRC_HALF_TAPS;
 
-/// Most taps per side the widest supported downsample needs. At scale `s` the
-/// window is `SRC_HALF_TAPS / s` input samples each side; `3x` covers ratios
-/// down to 1/3 (96 kHz or 88.2 kHz into 44.1/48 kHz is ~0.46, well inside).
-const MAX_TAPS: usize = SRC_HALF_TAPS * 3;
+/// Widest decimation the window is sized for: `fin / fout` up to this keeps
+/// the full prototype under the window. The host pipeline asks for at most
+/// `CLIENT_RATE_MAX / LINK_RATE` (192 kHz into 48 kHz, 4:1) and checks it
+/// against this at compile time; 8 leaves room for 384 kHz or 48 -> 8 kHz.
+pub const MAX_DOWN_RATIO: usize = 8;
+
+/// Most taps per side any converter reads: the window of the widest
+/// supported decimation, `SRC_HALF_TAPS * MAX_DOWN_RATIO`. This is the
+/// memory bound of the history; each converter keeps only the taps its own
+/// ratio needs ([`taps_for`]).
+const MAX_TAPS: usize = SRC_HALF_TAPS * MAX_DOWN_RATIO;
+
+/// Smallest phase step a converter uses: the one of [`MAX_DOWN_RATIO`]. A
+/// steeper decimation is clamped here (its cutoff then sits above the output
+/// Nyquist) rather than reading past the history; no caller asks for one.
+const MIN_PSTEP_Q16: u64 = ((SRC_PHASES as u64) << 16) / MAX_DOWN_RATIO as u64;
+
+/// Input taps per side the window needs at phase step `pstep_q16`: the
+/// smallest `t` with `t * pstep >= N` in Q16, so any sample `t` or more input
+/// frames from the output position falls past the end of the prototype
+/// (coefficient 0). Reading taps `0..t` on each wing therefore covers the
+/// whole filter, never less.
+fn taps_for(pstep_q16: u64) -> usize {
+    let n_q16 = (N as u64) << 16;
+    n_q16.div_ceil(pstep_q16.max(1)) as usize
+}
 
 /// One Q30 prototype tap at a Q16 phase index, linear-interpolated; 0 past the
 /// end of the filter.
@@ -60,8 +82,12 @@ pub struct Resampler {
     pstep_q16: u64,
     /// Input advance per output frame, Q32: `fin / fout`.
     step_q32: u64,
+    /// Taps per side this ratio's window spans ([`taps_for`]), at most
+    /// [`MAX_TAPS`]: both the left-wing history kept and the look-ahead an
+    /// output waits for.
+    taps: usize,
     /// Interleaved input history + not-yet-consumed input, `channels` per
-    /// frame. The first `MAX_TAPS` frames are the left-wing history.
+    /// frame. The first `taps` frames are the left-wing history.
     buf: Vec<i32>,
     /// Position of the next output frame within `buf`, Q32.
     pos: u64,
@@ -73,18 +99,21 @@ impl Resampler {
         let channels = channels.clamp(1, MAX_CHANNELS);
         let fin = fin.max(1);
         let fout = fout.max(1);
-        let pstep_q16 =
-            (((SRC_PHASES as u64) << 16) * fout as u64 / fin as u64).min((SRC_PHASES as u64) << 16);
+        let pstep_q16 = (((SRC_PHASES as u64) << 16) * fout as u64 / fin as u64)
+            .clamp(MIN_PSTEP_Q16, (SRC_PHASES as u64) << 16);
         let step_q32 = ((fin as u64) << 32) / fout as u64;
+        let taps = taps_for(pstep_q16);
+        debug_assert!(taps <= MAX_TAPS);
         Resampler {
             fin,
             fout,
             channels,
             pstep_q16,
             step_q32,
+            taps,
             // Start centred past the zeroed left-wing history.
-            buf: alloc::vec![0i32; MAX_TAPS * channels],
-            pos: (MAX_TAPS as u64) << 32,
+            buf: alloc::vec![0i32; taps * channels],
+            pos: (taps as u64) << 32,
         }
     }
 
@@ -95,6 +124,11 @@ impl Resampler {
 
     pub fn rates(&self) -> (u32, u32) {
         (self.fin, self.fout)
+    }
+
+    /// Input taps per side this converter's window spans.
+    pub fn taps(&self) -> usize {
+        self.taps
     }
 
     /// Frames the next [`process`](Resampler::process) would emit for
@@ -116,58 +150,54 @@ impl Resampler {
             }
         }
         let total = self.buf.len() / ch;
-        // An output at `pos` reads MAX_TAPS frames each side, so it needs
-        // MAX_TAPS frames of look-ahead.
-        while (self.pos >> 32) as usize + MAX_TAPS < total {
+        let taps = self.taps;
+        // An output at `pos` (input frame `c` plus a fraction) reads frames
+        // `c - (taps-1) ..= c + taps`: the history holds the left side, and
+        // it waits for `taps` frames of look-ahead on the right.
+        while (self.pos >> 32) as usize + taps < total {
             let c = (self.pos >> 32) as usize;
             let frac = self.pos & 0xffff_ffff;
             for ch_i in 0..ch {
                 let mut acc: i64 = 0;
-                // Left wing: samples c, c-1, ... at distances frac, frac+1, ...
-                let mut t = 0u64;
-                loop {
-                    let dist_q32 = frac + (t << 32);
+                // Left wing: samples c, c-1, ... at distances frac, frac+1,
+                // ... Tap `taps` is at least `taps` away, past the prototype
+                // (see `taps_for`), so `0..taps` is the whole wing.
+                for t in 0..taps {
+                    let dist_q32 = frac + ((t as u64) << 32);
                     let idx = ((dist_q32 as u128 * self.pstep_q16 as u128) >> 32) as u64;
                     if (idx >> 16) as usize >= N {
                         break;
                     }
-                    let s = self.buf[(c - t as usize) * ch + ch_i] as i64;
+                    let s = self.buf[(c - t) * ch + ch_i] as i64;
                     acc += s * coef(idx);
-                    t += 1;
-                    if t as usize > MAX_TAPS {
-                        break;
-                    }
                 }
                 // Right wing: samples c+1, c+2, ... at distances 1-frac, ...
-                let mut t = 0u64;
-                loop {
-                    let dist_q32 = ((1u64 << 32) - frac) + (t << 32);
+                // `1 - frac + t` reaches `taps` at `t = taps - 1` at the
+                // latest, so again `0..taps` is the whole wing.
+                for t in 0..taps {
+                    let dist_q32 = ((1u64 << 32) - frac) + ((t as u64) << 32);
                     let idx = ((dist_q32 as u128 * self.pstep_q16 as u128) >> 32) as u64;
                     if (idx >> 16) as usize >= N {
                         break;
                     }
-                    let s = self.buf[(c + 1 + t as usize) * ch + ch_i] as i64;
+                    let s = self.buf[(c + 1 + t) * ch + ch_i] as i64;
                     acc += s * coef(idx);
-                    t += 1;
-                    if t as usize > MAX_TAPS {
-                        break;
-                    }
                 }
                 // Unity gain: the raw sum overshoots by 1/scale on decimation
-                // (more taps under a wider lobe), so scale it back by
-                // fout/fin. On upsampling fout>=fin is capped to unity above,
-                // so this is a no-op there.
+                // (more taps under a wider lobe), so scale it back by the
+                // phase step, which is fout/fin there. On upsampling the step
+                // is capped at unity, so this is a no-op.
                 let mut y = acc >> SRC_COEF_Q;
-                if self.fout < self.fin {
-                    y = y * self.fout as i64 / self.fin as i64;
+                if self.pstep_q16 < (SRC_PHASES as u64) << 16 {
+                    y = y * self.pstep_q16 as i64 / ((SRC_PHASES as i64) << 16);
                 }
                 out.push(y.clamp(i16::MIN as i64, i16::MAX as i64) as i16);
             }
             self.pos += self.step_q32;
         }
-        // Drop history that no future output can reach: keep MAX_TAPS frames
+        // Drop history that no future output can reach: keep `taps` frames
         // behind the current position.
-        let keep_from = ((self.pos >> 32) as usize).saturating_sub(MAX_TAPS);
+        let keep_from = ((self.pos >> 32) as usize).saturating_sub(taps);
         if keep_from > 0 {
             self.buf.drain(0..keep_from * ch);
             self.pos -= (keep_from as u64) << 32;
@@ -467,5 +497,220 @@ mod tests {
         assert_eq!(coef((N as u64) << 16), 0);
         assert_eq!(coef(((N as u64) << 16) | 0xffff), 0);
         assert_eq!(coef(u64::MAX), 0);
+    }
+
+    /// Client rates the host pipeline feeds into the 48 kHz link, from the
+    /// lowest it allows to the highest (4:1).
+    const LINK_RATES_IN: [u32; 10] = [
+        8000, 11025, 22050, 44100, 48000, 88200, 96000, 176_400, 192_000, 384_000,
+    ];
+
+    /// The window every supported ratio needs fits the converter: the taps it
+    /// reads reach past the end of the prototype on both wings, so nothing
+    /// of the filter is cut off (AUD-01: at 192 -> 48 kHz the old fixed 48
+    /// taps stopped short of the 64 the prototype spans).
+    #[test]
+    fn the_window_covers_the_whole_prototype_for_every_ratio() {
+        for &fin in &LINK_RATES_IN {
+            let r = Resampler::new(fin, 48_000, 2);
+            let taps = r.taps();
+            assert!(taps <= MAX_TAPS, "{} Hz: {} taps", fin, taps);
+            // A sample `taps` input frames away is past the prototype...
+            let far = (((taps as u128) << 32) * r.pstep_q16 as u128) >> 32;
+            assert!((far >> 16) as usize >= N, "{} Hz: window short", fin);
+            // ...and one frame closer is not: no wasted taps either.
+            let near = ((((taps - 1) as u128) << 32) * r.pstep_q16 as u128) >> 32;
+            assert!((near >> 16) as usize <= N, "{} Hz: window too wide", fin);
+            // The widths the ratio predicts: 16 per side up to unity, 16 x
+            // the decimation beyond (64 at 4:1).
+            let want = if fin <= 48_000 {
+                SRC_HALF_TAPS
+            } else {
+                (SRC_HALF_TAPS * fin as usize).div_ceil(48_000)
+            };
+            assert!(
+                (taps as i64 - want as i64).abs() <= 1,
+                "{} Hz: {} taps, want ~{}",
+                fin,
+                taps,
+                want
+            );
+        }
+        assert_eq!(Resampler::new(192_000, 48_000, 1).taps(), 64);
+    }
+
+    /// Straight floating-point reference of the same filter: every tap of
+    /// the prototype on both wings, no window bound, zero before the start.
+    fn reference(fin: u32, fout: u32, input: &[i16], outputs: usize) -> Vec<f64> {
+        let r = Resampler::new(fin, fout, 1);
+        let p = r.pstep_q16;
+        let gain = if p < (SRC_PHASES as u64) << 16 {
+            p as f64 / ((SRC_PHASES as u64) << 16) as f64
+        } else {
+            1.0
+        };
+        let mut pos = 0u64; // Q32, in input frames
+        let mut ys = Vec::new();
+        for _ in 0..outputs {
+            let c = (pos >> 32) as i64;
+            let frac = pos & 0xffff_ffff;
+            let at = |k: i64| -> f64 {
+                if k < 0 || k as usize >= input.len() {
+                    0.0
+                } else {
+                    input[k as usize] as f64
+                }
+            };
+            let mut acc = 0.0;
+            let mut t = 0u64;
+            loop {
+                let idx = (((frac + (t << 32)) as u128 * p as u128) >> 32) as u64;
+                if (idx >> 16) as usize >= N {
+                    break;
+                }
+                acc += at(c - t as i64) * coef(idx) as f64;
+                t += 1;
+            }
+            let mut t = 0u64;
+            loop {
+                let idx = (((((1u64 << 32) - frac) + (t << 32)) as u128 * p as u128) >> 32) as u64;
+                if (idx >> 16) as usize >= N {
+                    break;
+                }
+                acc += at(c + 1 + t as i64) * coef(idx) as f64;
+                t += 1;
+            }
+            ys.push(acc / (1u64 << SRC_COEF_Q) as f64 * gain);
+            pos += r.step_q32;
+        }
+        ys
+    }
+
+    /// The fixed-point converter matches the untruncated reference within
+    /// rounding for every decimation the link sees, 4:1 included.
+    #[test]
+    fn decimation_matches_the_untruncated_reference() {
+        for &fin in &[88_200u32, 96_000, 176_400, 192_000] {
+            // Broadband input: a sum of tones near and past the output
+            // Nyquist, where the window's tail matters most.
+            let input: Vec<i16> = (0..fin as usize / 10)
+                .map(|n| {
+                    let t = n as f64 / fin as f64;
+                    let w = |f: f64| (2.0 * core::f64::consts::PI * f * t).sin();
+                    (6000.0 * w(1000.0) + 5000.0 * w(21_000.0) + 5000.0 * w(30_000.0)) as i16
+                })
+                .collect();
+            let mut r = Resampler::new(fin, 48_000, 1);
+            let mut out = Vec::new();
+            r.process(&input, &mut out);
+            let want = reference(fin, 48_000, &input, out.len());
+            let worst = out
+                .iter()
+                .zip(&want)
+                .map(|(&a, &b)| (a as f64 - b).abs())
+                .fold(0.0, f64::max);
+            assert!(worst <= 2.0, "{} Hz: off the reference by {}", fin, worst);
+        }
+    }
+
+    /// 192 kHz -> 48 kHz (4:1): a 1 kHz tone keeps its amplitude.
+    #[test]
+    fn quarter_rate_preserves_a_passband_tone() {
+        for &fin in &[176_400u32, 192_000] {
+            let mut r = Resampler::new(fin, 48_000, 1);
+            let input = sine(1000.0, fin, fin as usize, 10000.0);
+            let mut out = Vec::new();
+            r.process(&input, &mut out);
+            let a = tone_amp(&out, 48_000, 1000.0, 2000);
+            assert!(
+                (a - 10000.0).abs() / 10000.0 < 0.03,
+                "{} Hz: 1 kHz at {}",
+                fin,
+                a
+            );
+        }
+    }
+
+    /// 192 kHz -> 48 kHz (4:1): tones above the 24 kHz output Nyquist do not
+    /// fold back. 30 kHz would land on 18 kHz, 40 kHz on 8 kHz, 70 kHz on
+    /// 22 kHz, all at full amplitude without the anti-alias cutoff.
+    #[test]
+    fn quarter_rate_rejects_aliases() {
+        for &(fin, f, fold) in &[
+            (192_000u32, 30_000.0, 18_000.0),
+            (192_000, 40_000.0, 8_000.0),
+            (192_000, 70_000.0, 22_000.0),
+            (176_400, 30_000.0, 18_000.0),
+            (96_000, 40_000.0, 8_000.0),
+        ] {
+            let mut r = Resampler::new(fin, 48_000, 1);
+            let input = sine(f, fin, fin as usize, 10000.0);
+            let mut out = Vec::new();
+            r.process(&input, &mut out);
+            let alias = tone_amp(&out, 48_000, fold, 2000);
+            let residual = rms(&out, 2000);
+            // -40 dB at least, broadband too.
+            assert!(alias < 100.0, "{} Hz, {} Hz tone: alias {}", fin, f, alias);
+            assert!(
+                residual < 100.0,
+                "{} Hz, {} Hz tone: rms {}",
+                fin,
+                f,
+                residual
+            );
+        }
+    }
+
+    /// Splitting the stream into blocks of any size, changing size from one
+    /// block to the next, down to single frames, gives the very same output
+    /// as one buffer, at every ratio the link sees.
+    #[test]
+    fn any_block_sizes_match_one_shot_at_every_ratio() {
+        for &fin in &[44_100u32, 96_000, 176_400, 192_000] {
+            let input = sine(1200.0, fin, fin as usize / 5, 9000.0);
+            let mut whole = Resampler::new(fin, 48_000, 2);
+            let stereo: Vec<i16> = input.iter().flat_map(|&s| [s, -s]).collect();
+            let mut out_whole = Vec::new();
+            whole.process(&stereo, &mut out_whole);
+
+            let mut chunked = Resampler::new(fin, 48_000, 2);
+            let mut out_chunked = Vec::new();
+            let sizes = [1usize, 2, 3, 63, 64, 65, 1, 480, 7, 1024, 5];
+            let mut at = 0;
+            let mut k = 0;
+            while at < input.len() {
+                let n = sizes[k % sizes.len()].min(input.len() - at);
+                chunked.process(&stereo[at * 2..(at + n) * 2], &mut out_chunked);
+                at += n;
+                k += 1;
+            }
+            assert_eq!(out_whole, out_chunked, "{} Hz", fin);
+        }
+    }
+
+    /// Regression: at 4:1 the right wing used to read one frame past the
+    /// buffer whenever the look-ahead was exactly full (index out of bounds,
+    /// a panic in the audio path), e.g. one frame at a time.
+    #[test]
+    fn single_frames_at_quarter_rate_stay_in_bounds() {
+        for start in 1..20usize {
+            let mut r = Resampler::new(192_000, 48_000, 1);
+            let mut out = Vec::new();
+            r.process(&alloc::vec![100i16; start], &mut out);
+            for _ in 0..200 {
+                r.process(&[100i16], &mut out);
+            }
+        }
+    }
+
+    /// 48 kHz in, 48 kHz out is passthrough at every channel count: the
+    /// host copies instead of converting (the filter's 0.92 cutoff is not an
+    /// identity, so it must not be run there).
+    #[test]
+    fn equal_rate_is_passthrough_for_every_layout() {
+        for ch in 1..=MAX_CHANNELS {
+            assert!(Resampler::new(48_000, 48_000, ch).passthrough());
+            assert!(!Resampler::new(192_000, 48_000, ch).passthrough());
+        }
     }
 }
