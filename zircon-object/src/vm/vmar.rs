@@ -3517,15 +3517,28 @@ impl VmMapping {
     }
 
     /// [`vmo_and_offset`](Self::vmo_and_offset) plus how many bytes of this
-    /// mapping lie from `vaddr` to its end: what a guest's memory slot (KVM's
-    /// `SET_USER_MEMORY_REGION`) maps, one mapping at a time.
-    pub fn vmo_span(&self, vaddr: VirtAddr) -> Option<(Arc<VmObject>, usize, usize)> {
+    /// mapping lie from `vaddr` to its end, and the most this mapping may
+    /// ever be given (its permission ceiling): what a guest's memory slot
+    /// (KVM's `SET_USER_MEMORY_REGION`) maps, one mapping at a time.
+    ///
+    /// The ceiling is the part a second mapping of the same object must not
+    /// lose. It is what keeps a `MAP_SHARED` mapping of a file opened
+    /// read-only, a write-sealed memfd or a `SHM_RDONLY` segment from ever
+    /// becoming writable here; a guest slot that maps the VMO with more than
+    /// that writes the file, the sealed memfd or the segment through the back
+    /// door `mprotect` is refused.
+    pub fn vmo_span(&self, vaddr: VirtAddr) -> Option<(Arc<VmObject>, usize, usize, MMUFlags)> {
         let inner = self.inner.lock();
         if vaddr < inner.addr || vaddr >= inner.addr + inner.size {
             return None;
         }
         let off = vaddr - inner.addr;
-        Some((self.vmo.clone(), inner.vmo_offset + off, inner.size - off))
+        Some((
+            self.vmo.clone(),
+            inner.vmo_offset + off,
+            inner.size - off,
+            self.permissions,
+        ))
     }
 
     /// query vaddr's PhysAddr, PhysAddr, PageSize.
@@ -4222,6 +4235,9 @@ mod released_frames_tests;
 
 #[cfg(test)]
 mod fault_protect_race_tests;
+
+#[cfg(test)]
+mod guest_span_tests;
 
 #[cfg(all(test, feature = "aspace-separate"))]
 mod window_reuse_tests;

@@ -148,18 +148,29 @@ pub fn set_memory_region(
     let mut done = 0;
     while done < size {
         let at = uaddr + done;
-        let (vmo, off, left) = vmar
+        let (vmo, off, left, ceiling) = vmar
             .find_mapping(at)
             .and_then(|m| m.vmo_span(at))
             .ok_or(LxError::EFAULT)?;
         let len = left.min(size - done);
+        // Never more writable than the process's own mapping may ever be: a
+        // slot over a read-only `MAP_SHARED` file, a write-sealed memfd or a
+        // `SHM_RDONLY` segment would otherwise let the guest write the page
+        // cache, the sealed memory or the segment. KVM asks the same of the
+        // VMA (`hva_to_pfn` maps such a page read-only). The guest still
+        // executes from it: KVM does not ask the host mapping about that.
+        let piece = if ceiling.contains(MMUFlags::WRITE) {
+            perms
+        } else {
+            perms - MMUFlags::WRITE
+        };
         if let Err(e) = gvmar.map_ext(
             Some(gpa + done),
             vmo,
             off,
             len,
             MMUFlags::RXW,
-            perms,
+            piece,
             false,
             false,
             false,
