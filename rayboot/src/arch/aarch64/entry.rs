@@ -143,13 +143,24 @@ pub unsafe fn init_qemu_boot_page_table() {
     // 0x0000_0000_0000..0x0000_4000_0000, block, device memory
     BOOT_PT1.0[0] =
         PageTableEntry::new_page(0, MemFlags::READ | MemFlags::WRITE | MemFlags::DEVICE, true);
-    // 0x0000_4000_0000..0x0000_8000_0000, block, normal memory
-    BOOT_PT1.0[1] = PageTableEntry::new_page(
-        0x4000_0000,
-        MemFlags::READ | MemFlags::WRITE | MemFlags::EXECUTE,
-        true,
-    );
+    // 0x0000_4000_0000..0x0040_0000_0000, 1 GiB blocks, normal memory: all
+    // of the `virt` board's RAM window (RAM starts at 1 GiB and may reach
+    // 256 GiB; the high-memory devices start right after). UEFI places this
+    // loader, its stack and these tables near the TOP of RAM, so with more
+    // than 1 GiB of RAM a map of only the first GiB faults on the very next
+    // instruction fetch once the MMU is on, and the boot hangs silently
+    // after "jump to kernel".
+    for gib in 1..QEMU_RAM_END_GIB {
+        BOOT_PT1.0[gib] = PageTableEntry::new_page(
+            (gib as u64) << 30,
+            MemFlags::READ | MemFlags::WRITE | MemFlags::EXECUTE,
+            true,
+        );
+    }
 }
+
+/// End of the QEMU `virt` board's RAM window, in GiB (exclusive).
+const QEMU_RAM_END_GIB: usize = 256;
 
 /*
    函数：init_raspi4_boot_page_table
