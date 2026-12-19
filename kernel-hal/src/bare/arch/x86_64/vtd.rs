@@ -447,6 +447,18 @@ impl DmaDomain for Domain {
         self.unit.write_buffer_flush();
         self.unit.flush_iotlb(vtd::iotlb_domain(self.did));
     }
+
+    fn set_access(&self, paddr: PhysAddr, len: usize, flags: MMUFlags) -> HalResult {
+        // `map_page` rewrites a leaf already there in place. Only caching
+        // mode flushes after a map (to forget a cached absence), and a
+        // narrowed leaf has to be forgotten on every unit: the IOTLB may
+        // hold the wider one.
+        self.map(paddr, len, flags)?;
+        let _cmd = self.unit.commands.lock();
+        self.unit.write_buffer_flush();
+        self.unit.flush_iotlb(vtd::iotlb_domain(self.did));
+        Ok(())
+    }
 }
 
 impl Drop for Domain {

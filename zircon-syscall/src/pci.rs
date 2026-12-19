@@ -216,7 +216,7 @@ impl Syscall<'_> {
             // turned on.
             check_out(proc, &out_bar)?;
             device.enable_mmio()?;
-            let vmo = VmObject::new_physical(info.bus_addr as usize, pages(info.size as usize));
+            let vmo = VmObject::new_physical(info.bus_addr as usize, pages(info.size as usize))?;
             install_handle(proc, Handle::new(vmo, Rights::DEFAULT_VMO), &mut out_handle)?;
         } else {
             bar_.addr = info.bus_addr;

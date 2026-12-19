@@ -60,7 +60,7 @@ impl HotplugPoll {
         rm_mask: impl FnOnce() -> Option<u32>,
     ) -> Option<Probe> {
         self.passes = self.passes.wrapping_add(1);
-        let detect = self.passes % RM_DETECT_EVERY == 0;
+        let detect = self.passes.is_multiple_of(RM_DETECT_EVERY);
         let mask = if detect { rm_mask() } else { None };
         let event = hotplugs != self.hotplugs;
         // Each nvkms event is asked about once; if the probe fails, `pending`

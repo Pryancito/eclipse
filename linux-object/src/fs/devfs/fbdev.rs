@@ -339,7 +339,7 @@ impl FbDev {
             return Err(LxError::ENOMEM);
         };
         let len = len.min(info.fb_size - offset);
-        let vmo = VmObject::new_physical(paddr as usize + offset, pages(len));
+        let vmo = VmObject::new_physical(paddr as usize + offset, pages(len))?;
         // The framebuffer is a device aperture (GOP / BAR): write-combining
         // like Linux's fbdev `fb_pgprotect`, not the physical VMO's default
         // Uncached, which made every Xorg `fbdev` store a serialized UC write.

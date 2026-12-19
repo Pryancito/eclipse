@@ -254,7 +254,7 @@ impl Syscall<'_> {
         if paddr.overflowing_add(size).1 {
             return Err(ZxError::INVALID_ARGS);
         }
-        let vmo = VmObject::new_physical(paddr, size / PAGE_SIZE);
+        let vmo = VmObject::new_physical(paddr, size / PAGE_SIZE)?;
         install_handle(
             proc,
             Handle::new(vmo, Rights::DEFAULT_VMO | Rights::EXECUTE),

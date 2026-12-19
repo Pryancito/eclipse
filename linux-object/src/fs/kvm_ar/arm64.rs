@@ -479,7 +479,7 @@ fn map_cpu_interface(vm: &VmFd, s: &mut ChipState) -> LxResult {
     let (Some(at), Some(pa)) = (s.cpu_base, hw_vgic::gicv_base()) else {
         return Err(LxError::ENXIO);
     };
-    let vmo = VmObject::new_physical(pa, CPU_SIZE / PAGE_SIZE);
+    let vmo = VmObject::new_physical(pa, CPU_SIZE / PAGE_SIZE)?;
     vmo.set_cache_policy(kernel_hal::CachePolicy::UncachedDevice)?;
     vm.guest.vmar().map_ext(
         Some(at as usize),

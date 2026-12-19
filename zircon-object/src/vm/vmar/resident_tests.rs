@@ -94,7 +94,13 @@ fn a_device_window_is_never_resident() {
     let vmar = space(2);
     touched(&vmar, 0, 1);
     let window = vmar
-        .map_at(8 * K, VmObject::new_physical(0x3000_0000, 4), 0, 4 * K, RW)
+        .map_at(
+            8 * K,
+            VmObject::new_physical(0x3000_0000, 4).unwrap(),
+            0,
+            4 * K,
+            RW,
+        )
         .unwrap();
     for i in 0..4 {
         vmar.handle_page_fault(window + i * K, MMUFlags::WRITE | MMUFlags::USER)
