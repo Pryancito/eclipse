@@ -1935,7 +1935,10 @@ impl DrmDev {
                         let e = FsError::InvalidParam;
                         return Err(kms_refused("SETCRTC", req.crtc_id, why, e));
                     }
-                    let connectors = drm::get_resources().2;
+                    // `dev->mode_config.num_connector`: this node's own
+                    // connectors. The machine-wide walk counted every card's
+                    // (and ran each one's live display probe to do it).
+                    let connectors = drm::resources_for_node(self.minor).1;
                     if req.count_connectors as usize > connectors.len() {
                         return Err(FsError::InvalidParam);
                     }
@@ -2334,8 +2337,12 @@ impl DrmDev {
                     // and a source rectangle past the fb's edge was accepted
                     // and then ignored, so the client believed it was showing
                     // a crop the scanout never made.
-                    let index = drm::get_resources()
-                        .1
+                    // The index in THIS node's CRTC list, the one GETPLANE's
+                    // mask counts in (`drm_crtc_mask` is per device). In the
+                    // machine-wide list a second card's CRTC is not first,
+                    // so its own primary plane was refused on it.
+                    let index = drm::resources_for_node(self.minor)
+                        .0
                         .iter()
                         .position(|&id| id == req.crtc_id)
                         .unwrap_or(usize::MAX);
