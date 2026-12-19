@@ -64,6 +64,14 @@ impl Syscall<'_> {
     /// through this thread's `UserOutPtr`: after a `fork` that writes the
     /// parent's memory, which the child does not see. It is written into the
     /// child's VMAR instead; see [`publish_child_tid`].
+    // The eighth argument is the `TaskReservation` of 41ff6cd, which has to
+    // reach `create_linux_reserved` from the caller that took the places. The
+    // thread path's `clone_start` -- the function this one is the same shape
+    // as, and for the same reason -- carries this allow already, as do the
+    // other syscall entry points that pass a Linux call's own arguments
+    // through. Grouping them into a struct would hide which of them the call
+    // reads before the child exists, which is what this module is about.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn start_forked_thread(
         &self,
         new_proc: &Arc<Process>,
