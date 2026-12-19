@@ -1,0 +1,24 @@
+[package]
+name = "popsicle_cli"
+description = "USB Flasher"
+version = "1.12.0"
+authors = ["Jeremy Soller <jeremy@system76.com>"]
+license = "MIT"
+readme = "README.md"
+edition = "2024"
+
+[[bin]]
+name = "popsicle"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.104"
+clap = "4.6.7"
+i18n-embed = { version = "0.16", features = [
+    "fluent-system",
+    "desktop-requester",
+] }
+i18n-embed-fl = "0.10"
+indicatif = "0.18"
+popsicle = { path = ".." }
+rust-embed = { version = "8.13.0", features = ["debug-embed"] }

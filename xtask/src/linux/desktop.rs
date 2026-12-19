@@ -67,6 +67,7 @@ pub fn install(rootfs: &Path) {
     write_freedoom_desktop_entries(rootfs);
     write_files_desktop_entry(rootfs);
     write_hunter_desktop_entry(rootfs);
+    write_usb_writer_desktop_entry(rootfs);
     super::network::write_network_desktop_entry(rootfs);
     super::monitor::write_monitor_desktop_entry(rootfs);
     super::panel::write_panel(rootfs);
@@ -978,6 +979,38 @@ fn write_files_desktop_entry(rootfs: &Path) {
          Icon=system-file-manager\n\
          Categories=System;FileTools;FileManager;\n\
          MimeType=inode/directory;\n\
+         StartupNotify=false\n",
+    )
+    .unwrap();
+}
+
+/// The `.desktop` entry of the USB image writer, so "grabar una ISO en un
+/// pendrive" is in the launcher menu and findable from lunarrun by name,
+/// which is where a person looks for it.
+///
+/// `Terminal=true`: the writer asks which disk and then asks "are you
+/// sure", and a question nobody sees is a question nobody answers --
+/// launched with no terminal it would wait forever on a `read` whose prompt
+/// went to a log. The entry is written in every variant, like the wrapper
+/// it names (`install_usb_writer`), and the wrapper is always there, so the
+/// row is never dead.
+fn write_usb_writer_desktop_entry(rootfs: &Path) {
+    let dir = rootfs.join("root/.local/share/applications");
+    let _ = fs::create_dir_all(&dir);
+    fs::write(
+        dir.join("eclipse-usb-writer.desktop"),
+        "[Desktop Entry]\n\
+         Version=1.0\n\
+         Type=Application\n\
+         Name=Grabar ISO en un USB\n\
+         GenericName=USB Image Writer\n\
+         Comment=Graba una imagen ISO o IMG en un pendrive (popsicle)\n\
+         Exec=/usr/local/bin/eclipse-usb-writer\n\
+         TryExec=/usr/local/bin/eclipse-usb-writer\n\
+         Terminal=true\n\
+         Icon=drive-removable-media-usb\n\
+         Categories=System;Utility;Filesystem;\n\
+         Keywords=usb;iso;img;pendrive;grabar;flash;writer;imagen;image;\n\
          StartupNotify=false\n",
     )
     .unwrap();

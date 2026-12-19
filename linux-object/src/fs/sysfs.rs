@@ -257,6 +257,26 @@ fn block_index_by_name(name: &str) -> Option<usize> {
     list_block_devices().iter().position(|n| n.as_str() == name)
 }
 
+/// Whether the disk at `index` is one a person plugs in and takes out: a
+/// USB disk or stick, whether the kernel's own xHCI driver found it
+/// (`usbdisk-N`) or a process serves it (`usbdisk-served`, the default
+/// since `udrv-xhci`).
+///
+/// This file read `0` for every disk for its whole life, with a `Pseudo`
+/// holding the constant. The kernel has always known the answer --
+/// `boot_disk_order` names the disks by it -- so the one place that tells
+/// it to userspace was the one place that got it wrong, and everything that
+/// asks sysfs instead of guessing at a name was told that the machine has
+/// no removable disk: `lsblk -o RM`, an installer picking a target, and the
+/// `--all` of an image writer, which has no other way to tell the stick it
+/// may erase from the disk it must not.
+fn block_removable(index: usize) -> Option<bool> {
+    drivers::all_block()
+        .as_vec()
+        .get(index)
+        .map(|b| crate::fs::devfs::blockdev::is_removable_disk(b.name()))
+}
+
 fn block_size_sectors(index: usize) -> Option<usize> {
     drivers::all_block()
         .as_vec()
@@ -605,7 +625,13 @@ impl INode for SysBlockDevINode {
                     FileType::File,
                 )))
             }
-            "removable" => Ok(Arc::new(Pseudo::new("0\n", FileType::File))),
+            "removable" => {
+                let removable = block_removable(self.index).ok_or(FsError::EntryNotFound)?;
+                Ok(Arc::new(Pseudo::new(
+                    if removable { "1\n" } else { "0\n" },
+                    FileType::File,
+                )))
+            }
             _ => Err(FsError::EntryNotFound),
         }
     }

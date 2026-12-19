@@ -1,0 +1,103 @@
+#!/bin/sh
+# Eclipse OS: grabar una imagen (ISO, IMG) en un pendrive.
+#
+# Es la cara amable de /bin/popsicle (tools/popsicle, un fork de
+# pop-os/popsicle): sin argumentos enseña los pendrives que hay enchufados y
+# pregunta; con argumentos se los pasa tal cual, de modo que
+#   eclipse-usb-writer eclipse.iso /dev/sda
+# es exactamente popsicle, y se le pueden dar sus opciones (-a, -y, -c, -u).
+#
+# Copiado a /usr/local/bin por xtask/src/linux/mod.rs (install_usb_writer).
+set -u
+
+WRITER=/bin/popsicle
+if [ ! -x "$WRITER" ]; then
+    echo "eclipse-usb-writer: $WRITER no esta en esta imagen (su compilacion fallo: mira el log del build)" >&2
+    exit 127
+fi
+
+# Con argumentos: popsicle y nada mas. -u desmonta lo que el pendrive tenga
+# montado (si no, se niega a tocarlo) y -c relee lo escrito y lo compara con
+# la imagen, que es lo que distingue una grabacion de un dd a ciegas.
+if [ "$#" -gt 0 ]; then
+    exec "$WRITER" -u -c "$@"
+fi
+
+# Sin argumentos: los discos que se enchufan y se sacan, que son los unicos
+# que esto ofrece. `removable` lo dice el nucleo por cada disco
+# (/sys/block/<disco>/removable, 1 para un disco USB), y `size` esta en
+# sectores de 512 B; un disco de tamano 0 es un lector de tarjetas vacio.
+list_sticks() {
+    for at in /sys/block/*; do
+        [ -d "$at" ] || continue
+        name=${at##*/}
+        [ -b "/dev/$name" ] || continue
+        [ "$(cat "$at/removable" 2>/dev/null)" = 1 ] || continue
+        sectors=$(cat "$at/size" 2>/dev/null) || continue
+        case "$sectors" in '' | 0 | *[!0-9]*) continue ;; esac
+        mib=$((sectors / 2048))
+        echo "/dev/$name $mib"
+    done
+}
+
+sticks=$(list_sticks)
+if [ -z "$sticks" ]; then
+    echo "No hay ningun pendrive enchufado (ningun disco de /sys/block dice removable=1)." >&2
+    echo "Enchufa uno y vuelve a intentarlo, o nombra el disco a mano:" >&2
+    echo "  eclipse-usb-writer IMAGEN.iso /dev/sdX" >&2
+    exit 1
+fi
+
+echo "Pendrives enchufados:"
+i=0
+echo "$sticks" | while read -r dev mib; do
+    i=$((i + 1))
+    if [ "$mib" -ge 1024 ]; then
+        echo "  $i) $dev	$((mib / 1024)) GiB"
+    else
+        echo "  $i) $dev	$mib MiB"
+    fi
+done
+
+printf 'Imagen que quieres grabar (ruta del .iso): '
+read -r image || exit 1
+[ -n "$image" ] || { echo "No has dicho ninguna imagen." >&2; exit 1; }
+if [ ! -f "$image" ]; then
+    echo "eclipse-usb-writer: '$image' no es un fichero." >&2
+    exit 1
+fi
+
+count=$(echo "$sticks" | wc -l)
+if [ "$count" = 1 ]; then
+    target=$(echo "$sticks" | cut -d' ' -f1)
+else
+    printf 'Numero del pendrive donde grabarla [1-%s]: ' "$count"
+    read -r pick || exit 1
+    case "$pick" in '' | *[!0-9]*) echo "Eso no es un numero." >&2; exit 1 ;; esac
+    if [ "$pick" -lt 1 ] || [ "$pick" -gt "$count" ]; then
+        echo "No hay ningun pendrive con ese numero." >&2
+        exit 1
+    fi
+    target=$(echo "$sticks" | sed -n "${pick}p" | cut -d' ' -f1)
+fi
+
+# popsicle pregunta el ultimo "seguro?" y es el que borra el disco.
+echo "Se va a grabar '$image' en $target. Todo lo que haya en $target se pierde."
+"$WRITER" -u -c "$image" "$target"
+rc=$?
+
+# La tabla de particiones del pendrive ya no es la que el nucleo leyo cuando se
+# enchufo: sin esto /dev/<disco>1 sigue siendo la particion VIEJA (un nodo que
+# ahora apunta a cualquier sitio) y la nueva no tiene nodo, asi que el pendrive
+# recien grabado no se puede montar sin desenchufarlo. BLKRRPART es lo que lo
+# relee (linux-object/src/fs/devfs/blockdev.rs); Linux lo hace solo al cerrar
+# quien escribia, y este nucleo todavia no.
+if [ "$rc" = 0 ]; then
+    if command -v blockdev >/dev/null 2>&1; then
+        blockdev --rereadpt "$target" >/dev/null 2>&1 ||
+            echo "Aviso: no se pudo releer la tabla de particiones de $target; desenchufalo y vuelve a enchufarlo antes de montarlo." >&2
+    else
+        echo "Aviso: no hay blockdev en esta imagen; desenchufa el pendrive y vuelve a enchufarlo antes de montarlo." >&2
+    fi
+fi
+exit "$rc"

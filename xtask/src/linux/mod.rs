@@ -27,6 +27,7 @@ mod test;
 mod tree_image;
 mod udriver;
 mod usb_probe;
+mod usb_writer;
 mod verify;
 mod xorg;
 
@@ -254,6 +255,9 @@ impl LinuxRootfs {
             // lunarbar the rootfs was created with and never got the
             // binaries added after it -- lunarhunter, the day it arrived.
             self.install_lunar_tools(&bin);
+            // The USB image writer, refreshed on every build for the same
+            // reason as the clients above.
+            self.install_usb_writer(&dir);
             // SilverSurfer is gone: a rootfs kept from an older build
             // still carries its binary, wrapper and http(s) handler.
             drop_silversurfer(&dir);
@@ -694,6 +698,7 @@ impl LinuxRootfs {
         }
 
         self.install_lunar_tools(&bin);
+        self.install_usb_writer(&dir);
         drop_silversurfer(&dir);
 
         // eclipse-dbusd: Eclipse's own D-Bus session bus (Rust, static musl).
