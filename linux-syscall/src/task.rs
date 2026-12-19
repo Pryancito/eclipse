@@ -36,6 +36,11 @@ mod exec_args;
 mod execveat;
 use execveat::exec_target;
 pub(crate) use execveat::real_path;
+/// `execve`'s `de_thread`: the caller left alone in its process.
+mod de_thread;
+use de_thread::de_thread;
+#[cfg(test)]
+use de_thread::kill_siblings;
 /// `kcmp(2)`.
 mod kcmp;
 /// `process_vm_readv(2)` and `process_vm_writev(2)`.
@@ -458,80 +463,6 @@ fn exec_credentials_from(
         Some((program, at)) => Ok((program.metadata()?, !linux_object::fs::path_is_nosuid(at))),
         None => Ok((image.clone(), image_may_suid)),
     }
-}
-
-/// Mark every thread of `proc` except `me` as dying, and hand them back so
-/// their deaths can be waited for.
-///
-/// Split out of [`de_thread`] because this half is where the caller is picked
-/// out of the list, and picking the wrong one means `execve` kills the thread
-/// that asked for it.
-fn kill_siblings(proc: &Arc<Process>, me: KoID) -> Vec<Arc<Thread>> {
-    let mut siblings = Vec::new();
-    for t in proc.threads() {
-        if t.id() == me {
-            continue;
-        }
-        zircon_object::task::Task::kill(t.as_ref());
-        siblings.push(t);
-    }
-    siblings
-}
-
-/// Linux's `de_thread()`: `execve` leaves the calling thread alone in its
-/// process before the address space is replaced.
-///
-/// Waits for each sibling to actually be gone, not merely to be marked: the
-/// loader is about to remap, and a sibling still walking the old page tables
-/// is the fault this exists to prevent.
-///
-/// And out of the list, not merely dead: `Thread::terminate` signals
-/// `THREAD_TERMINATED` a step before it takes the thread out of its process,
-/// and the leader's tid is about to be handed on (see
-/// `ThreadExt::successor_as_leader`).
-///
-/// `EAGAIN` -- Linux's `killed:` label -- when the caller is itself to die
-/// before its siblings are gone: `execve` must then stop where it is, and the
-/// run loop carries the death out on the way out of the syscall.
-async fn de_thread(
-    caller: &Arc<Thread>,
-    proc: &Arc<Process>,
-    _past_every_check: &ExecPreflight,
-) -> LxResult<()> {
-    // Two threads of one process in `execve` at once each kill the other.
-    // The one that comes second is already dying and must not kill anyone:
-    // Linux's `signal_group_exit()` check, under the lock that makes it
-    // exact. Without that lock the two can still cross; the killable waits
-    // below are what make that case end.
-    if linux_object::process::fatal_signal_pending(caller) {
-        return Err(LxError::EAGAIN);
-    }
-    for t in kill_siblings(proc, caller.id()) {
-        let id = t.id();
-        let sibling = t.clone();
-        let obj: Arc<dyn KernelObject> = t;
-        // `TASK_KILLABLE`, as Linux's `de_thread` waits. A raw wait here was
-        // a pair of exec'ing threads that had killed each other, each asleep
-        // until the other was gone: both unkillable, and the process with
-        // them, for good.
-        killable_on(caller, obj.wait_signal(Signal::THREAD_TERMINATED))
-            .await
-            .ok_or(LxError::EAGAIN)?;
-        while proc.has_thread(id) {
-            if linux_object::process::fatal_signal_pending(caller) {
-                return Err(LxError::EAGAIN);
-            }
-            kernel_hal::thread::yield_now().await;
-        }
-        // What the process was sent and this sibling was holding stays the
-        // process's across the exec, as Linux's `shared_pending` does: it
-        // goes to the caller, or back to the process if the caller blocks
-        // it.
-        if let Some(lp) = proc.try_linux() {
-            lp.rehome_shared_signals(proc, &sibling);
-        }
-    }
-    Ok(())
 }
 
 /// The signal the parent is to get when this child exits, out of a legacy

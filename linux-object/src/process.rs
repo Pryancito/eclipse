@@ -741,6 +741,7 @@ impl NewChild for Process {
             mnt_ns: RwLock::new(linux_parent.mnt_ns()),
             nsproxy: RwLock::new(linux_parent.nsproxy()),
             own_user_ns: AtomicBool::new(linux_parent.own_user_ns.load(Ordering::Relaxed)),
+            exec_claimed: AtomicBool::new(false),
             pid: pid_ns::PidNumber::new(
                 pid_ns.unwrap_or_else(|| linux_parent.pid_ns_for_children()),
             ),
@@ -1411,6 +1412,11 @@ pub struct LinuxProcess {
     /// so the ids it is shown are translated ([`Self::view_metadata`]).
     /// Kept beside them so a `stat` outside one asks no lock.
     own_user_ns: AtomicBool,
+    /// A thread of this process is in `execve`'s `de_thread`, killing the
+    /// others: Linux's `signal->group_exec_task`. Taken with one atomic
+    /// swap, so of two threads that `execve` at once exactly one kills;
+    /// see [`Self::claim_exec`].
+    exec_claimed: AtomicBool,
     /// The PID namespace it is in, for its whole life ([`PidNamespace`]).
     pid: pid_ns::PidNumber,
     /// Where its children go once `unshare(CLONE_NEWPID)` said so; `None`
@@ -1955,6 +1961,25 @@ use init_rlimits::INIT_RLIMITS;
 pub type ExitCode = i32;
 
 impl LinuxProcess {
+    /// Become the one thread of this process that is in `execve` killing
+    /// the others, as Linux's `de_thread` does when it sets
+    /// `sig->group_exec_task` under `siglock`. `false` when another thread
+    /// holds it: that thread is about to kill the caller, and the caller
+    /// must kill nobody. Without it, two threads in `execve` at once each
+    /// killed the other, both gave up with `EAGAIN` and died, and the
+    /// process ended with an exit status of 0 that no thread ever asked
+    /// for (8 threads exec'ing at once: 13 of 20 rounds in QEMU).
+    pub fn claim_exec(&self) -> bool {
+        !self.exec_claimed.swap(true, Ordering::AcqRel)
+    }
+
+    /// Give back what [`Self::claim_exec`] took, once the caller is alone
+    /// (or has given up): Linux clears `group_exec_task` at the end of
+    /// `de_thread` and on its `killed:` path.
+    pub fn release_exec(&self) {
+        self.exec_claimed.store(false, Ordering::Release);
+    }
+
     /// Whether `pid` is a child of this process that has exited and has not
     /// been collected by `wait*` yet -- a zombie. Its `Process` has already
     /// left the job (`ROOT_JOB.find_process` misses it), but `kill(2)` must
@@ -2076,6 +2101,7 @@ impl LinuxProcess {
             mnt_ns: RwLock::new(crate::fs::MountNamespace::initial()),
             nsproxy: RwLock::new(NsProxy::initial()),
             own_user_ns: AtomicBool::new(false),
+            exec_claimed: AtomicBool::new(false),
             pid: pid_ns::PidNumber::new(PidNamespace::initial()),
             pid_ns_for_children: RwLock::new(None),
             parent: Mutex::new(Weak::default()),
