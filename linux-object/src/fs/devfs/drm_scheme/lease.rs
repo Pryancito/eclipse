@@ -91,6 +91,35 @@ impl DrmDev {
             && !drm::lease_holds(self.file_owner(), id)
     }
 
+    /// `drm_lease_filter_crtcs`: a `possible_crtcs` mask (bit = the CRTC's
+    /// index in the node's CRTC list) with the bits of the CRTCs this
+    /// lessee's lease does not hold cleared. The mask unchanged for an open
+    /// that is not a lessee.
+    pub(super) fn lease_filter_crtcs(&self, mask: u32) -> u32 {
+        if !self.file.is_lessee() {
+            return mask;
+        }
+        let crtcs = drm::resources_for_node(self.minor).0;
+        let mut out = mask;
+        for (index, &id) in crtcs.iter().enumerate().take(32) {
+            if out & (1 << index) != 0 && self.lease_hides(id) {
+                out &= !(1 << index);
+            }
+        }
+        out
+    }
+
+    /// The CRTC an encoder or a plane reports it is on, as a lessee may see
+    /// it: 0 when its lease does not hold that CRTC (`drm_mode_getencoder`
+    /// and `drm_mode_getplane` check `drm_lease_held`).
+    pub(super) fn lease_visible_crtc(&self, crtc_id: u32) -> u32 {
+        if crtc_id != 0 && self.lease_hides(crtc_id) {
+            0
+        } else {
+            crtc_id
+        }
+    }
+
     /// The lease check of a lessee's ioctl that names a CRTC, a connector
     /// or a plane in its argument struct: ENOENT when the lease does not
     /// hold it. `None` for anyone else and any other ioctl, which go on

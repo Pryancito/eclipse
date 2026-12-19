@@ -66,6 +66,13 @@ fn resources(c: &Client) -> (Vec<u32>, Vec<u32>) {
         conns[..res.count_connectors.min(4) as usize].to_vec(),
     )
 }
+fn get_encoder(c: &Client) -> DrmModeGetEncoder {
+    let mut req: DrmModeGetEncoder = unsafe { core::mem::zeroed() };
+    req.encoder_id = drm::SYNTH_ENCODER_ID;
+    c.ioctl(DRM_IOCTL_MODE_GETENCODER, &mut req)
+        .expect("GETENCODER");
+    req
+}
 fn set_master(c: &Client) -> Result<usize> {
     c.ioctl(DRM_IOCTL_SET_MASTER, &mut 0u8)
 }
@@ -396,6 +403,7 @@ fn a_revoked_lessee_keeps_its_open_but_can_no_longer_name_its_objects() {
     );
     assert_eq!(get_crtc(&lessee, crtc), Ok(0));
     assert_eq!(resources(&lessee), (alloc::vec![crtc], alloc::vec![conn]));
+    assert_eq!(get_encoder(&lessee).possible_crtcs, 1, "its CRTC");
     // The CRTC brings its primary plane along (no universal planes).
     let mut want = alloc::vec![crtc, conn, drm::SYNTH_PLANE_ID];
     want.sort_unstable();
@@ -416,6 +424,19 @@ fn a_revoked_lessee_keeps_its_open_but_can_no_longer_name_its_objects() {
     assert_eq!(get_crtc(&lessee, crtc), Err(FsError::EntryNotFound));
     assert_eq!(resources(&lessee), (alloc::vec![], alloc::vec![]));
     assert_eq!(get_lease(&lessee), Ok((0, alloc::vec![])));
+    // The encoder is no lease object, so the lookup still answers, but the
+    // CRTC it is on and the ones it can reach are no longer the lessee's.
+    let enc = get_encoder(&lessee);
+    assert_eq!(
+        (enc.crtc_id, enc.possible_crtcs),
+        (0, 0),
+        "no CRTC through the encoder"
+    );
+    assert_eq!(
+        get_encoder(&master).possible_crtcs,
+        1,
+        "the lessor's mask is whole"
+    );
     assert_eq!(get_crtc(&master, crtc), Ok(0), "the lessor still sees it");
     assert_eq!(revoke(&master, id), Ok(0), "revoked, not closed");
 

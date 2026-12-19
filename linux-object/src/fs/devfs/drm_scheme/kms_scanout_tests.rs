@@ -4763,3 +4763,6 @@ mod bound_tests;
 
 /// What a present answers when the display refuses its flush.
 mod flush_error_tests;
+
+/// MODE_CURSOR at the ends of i32.
+mod cursor_extreme_tests;

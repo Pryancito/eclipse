@@ -5038,6 +5038,11 @@ pub fn hw_cursor_wanted() -> bool {
 /// Move the cursor's top-left to `(x, y)` in output pixels
 /// (`DRM_MODE_CURSOR_MOVE`). The compositor has already applied the hotspot.
 pub fn move_cursor(x: i32, y: i32) {
+    // Any i32 comes in from MODE_CURSOR/CURSOR2. Clamp once here, the one
+    // place that stores the position, so the software compositor and the
+    // hardware plane never see a coordinate whose rect sums overflow.
+    let x = cursor_blit::clamp_cursor_coord(x);
+    let y = cursor_blit::clamp_cursor_coord(y);
     let hw = {
         let mut state = DRM_STATE.lock();
         state.cursor.x = x;
@@ -5315,7 +5320,14 @@ pub fn repaint_for_cursor() {
     // pointer felt sticky compared to eclipse-old's sw_cursor (tiny dirty
     // writes). When old and new rects overlap, one union blit covers erase
     // + draw; otherwise restore then paint.
-    let old_expanded = old_rect.map(|(ox, oy, ow, oh)| (ox - 1, oy - 1, ow + 2, oh + 2));
+    let old_expanded = old_rect.map(|(ox, oy, ow, oh)| {
+        (
+            ox.saturating_sub(1),
+            oy.saturating_sub(1),
+            ow.saturating_add(2),
+            oh.saturating_add(2),
+        )
+    });
     match (old_expanded, new.as_ref()) {
         (Some((ox, oy, ow, oh)), Some((nx, ny, nw, nh, bmp))) => {
             let (ux, uy, uw, uh) = union_i32(ox, oy, ow, oh, *nx, *ny, *nw, *nh);
@@ -5356,10 +5368,10 @@ pub fn repaint_for_cursor() {
 
 #[allow(clippy::too_many_arguments)]
 fn rects_overlap(ax: i32, ay: i32, aw: u32, ah: u32, bx: i32, by: i32, bw: u32, bh: u32) -> bool {
-    let ax1 = ax.saturating_add(aw as i32);
-    let ay1 = ay.saturating_add(ah as i32);
-    let bx1 = bx.saturating_add(bw as i32);
-    let by1 = by.saturating_add(bh as i32);
+    let ax1 = cursor_blit::span_end(ax, aw);
+    let ay1 = cursor_blit::span_end(ay, ah);
+    let bx1 = cursor_blit::span_end(bx, bw);
+    let by1 = cursor_blit::span_end(by, bh);
     ax < bx1 && bx < ax1 && ay < by1 && by < ay1
 }
 
@@ -5376,17 +5388,15 @@ fn union_i32(
 ) -> (i32, i32, u32, u32) {
     let x0 = ax.min(bx);
     let y0 = ay.min(by);
-    let x1 = ax
-        .saturating_add(aw as i32)
-        .max(bx.saturating_add(bw as i32));
-    let y1 = ay
-        .saturating_add(ah as i32)
-        .max(by.saturating_add(bh as i32));
+    let x1 = cursor_blit::span_end(ax, aw).max(cursor_blit::span_end(bx, bw));
+    let y1 = cursor_blit::span_end(ay, ah).max(cursor_blit::span_end(by, bh));
+    // In i64: from i32::MIN to i32::MAX is a width a u32 holds but an i32
+    // difference does not.
     (
         x0,
         y0,
-        x1.saturating_sub(x0).max(0) as u32,
-        y1.saturating_sub(y0).max(0) as u32,
+        (x1 as i64 - x0 as i64).clamp(0, u32::MAX as i64) as u32,
+        (y1 as i64 - y0 as i64).clamp(0, u32::MAX as i64) as u32,
     )
 }
 
@@ -5606,12 +5616,12 @@ fn restore_rect(
     let dinfo = display.info();
     let pitch_px = image_pitch_px(src_stride, dinfo.pitch() / 4, dinfo.width, fw);
     let y0 = y.max(0);
-    let y1 = (y + h as i32).min(fh as i32);
+    let y1 = cursor_blit::span_end(y, h).min(fh as i32);
     if y1 <= y0 {
         return;
     }
     let x0 = x.max(0) as u32;
-    let x1 = (x + w as i32).max(0) as u32;
+    let x1 = cursor_blit::span_end(x, w).max(0) as u32;
     let width = x1.saturating_sub(x0);
     if width == 0 {
         return;
@@ -7625,6 +7635,11 @@ pub fn release_process(pid: u64) -> usize {
     // another process keeps what the pid holds through it: handed to that
     // process before anything below releases by pid. See `file_inherit`.
     file_inherit::hand_over_inherited_files(pid);
+    // Its EXECs the DRM core's queue still holds never reach the driver:
+    // their fences fail now, before `nouveau_release_process` tears down
+    // the context they were built for (`exec_sched::release_pid`). Lost once
+    // in a merge (#3244); `exit_tests::the_exit_hook_cancels_them` checks it.
+    super::drm_scheme::exec_sched::release_pid(pid);
     // The closes of files that went before their process did, ahead of the
     // driver's `release_pid` (see `file_handles`).
     file_handles::drain_closed_files();

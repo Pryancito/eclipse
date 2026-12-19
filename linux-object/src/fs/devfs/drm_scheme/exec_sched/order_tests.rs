@@ -19,6 +19,9 @@ use zcore_drivers::scheme::Scheme;
 /// These tests share the global queue with each other.
 static SERIAL: Mutex<()> = Mutex::new(());
 
+/// The pid of every job these tests queue; no other test uses it.
+const PID: u64 = 0x7b00_0001;
+
 /// A driver that records the order of the jobs it is sent, by their `cmd`.
 #[derive(Default)]
 struct Recording {
@@ -128,7 +131,7 @@ impl Channel {
     /// What the ioctl does with an `ExecPath::Now`: the driver gets it, then
     /// the ticket goes.
     fn send_now(&self, ticket: NowTicket, cmd: u32) {
-        let _ = self.driver.ioctl_message(cmd, &[], 1);
+        let _ = self.driver.ioctl_message(cmd, &[], PID);
         drop(ticket);
     }
 
@@ -154,7 +157,9 @@ fn job(cmd: u32) -> Job {
         cmd,
         waits: (Vec::new(), Vec::new()),
         fence: None,
-        pid: 1,
+        // A pid of its own: other tests run `drm::release_process`, which
+        // cancels the queued jobs of the pid it is given.
+        pid: PID,
         queued_us: 0,
         state: waiting(),
         seq: 0,
