@@ -285,29 +285,36 @@ impl Syscall<'_> {
             }
             MODE_CREATE_LEASE => {
                 // `drm_mode_create_lease_ioctl` in two halves. The DRM file
-                // does everything up to the fd (`DRM_IOCTL_MODE_CREATE_LEASE`
-                // in `drm_scheme.rs`: the master check, the flags, the object
-                // list and the lessee id); what only this layer can do is
-                // install the fd. Linux clones the lessor's file into a new
-                // one that holds the lease; here the lease fd is a second
-                // descriptor of this same open file description, the way
-                // `dup` makes one -- so closing the lease does not run the
-                // DRM file's teardown on state the lessor is still using, and
-                // so the lessee keeps the whole device (see README-drm). Our
-                // GEM table is global, so the per-fd handle ref-counting that
-                // makes wlroots' dumb allocator lease is not needed either.
-                drm_inode.io_control(request as u32, arg1)?;
+                // does everything up to the fd (`DrmDev::create_lease`: the
+                // master check, the flags, the object list, the lessee's own
+                // open and its id); what only this layer can do is install
+                // the fd. As Linux's `file_clone_open`, the lessee's file is
+                // a new open file description of the same node, with the
+                // lessor's flags and path, and its own `drm_file`: closing it
+                // (its last `dup`, its last `fork`ed copy) ends the lease and
+                // nothing else, and closing the lessor's leaves it open but
+                // revoked. It used to be a second descriptor of the lessor's
+                // own open, so neither close could be told from the other and
+                // every lease lived for the rest of the boot.
+                let dev = drm_inode
+                    .as_any_ref()
+                    .downcast_ref::<linux_object::fs::devfs::DrmDev>()
+                    .ok_or(LxError::ENOTTY)?;
+                let lessee_inode = dev.create_lease(request as u32, arg1)?;
                 let mut ptr = UserInOutPtr::<DrmModeCreateLease>::from(arg1);
                 let mut l = ptr.read()?;
-                let lease = file_like.clone();
-                let new_fd = match proc.add_file_cloexec(lease, l.flags & O_CLOEXEC != 0) {
-                    Ok(fd) => fd,
-                    Err(e) => {
-                        // `get_unused_fd_flags` failing: no lease is made.
-                        drm::lease_drop(drm_file.minor(), l.lessee_id);
-                        return Err(e);
-                    }
+                // `file_clone_open` keeps the lessor's `f_flags`; the
+                // request's `O_NONBLOCK` only reaches `get_unused_fd_flags`,
+                // which takes nothing but `O_CLOEXEC` from it.
+                let (path, flags) = match file_like.downcast_ref::<File>() {
+                    Some(f) => (f.path().clone(), f.flags()),
+                    None => (alloc::string::String::new(), OpenFlags::RDWR),
                 };
+                let lease: alloc::sync::Arc<dyn linux_object::fs::FileLike> =
+                    File::new(lessee_inode, flags, path);
+                // `get_unused_fd_flags` failing: the lessee's file drops here,
+                // and the lease goes with its open, so none is left behind.
+                let new_fd = proc.add_file_cloexec(lease, l.flags & O_CLOEXEC != 0)?;
                 l.fd = i32::from(new_fd);
                 ptr.write(l)?;
                 Ok(Some(0))

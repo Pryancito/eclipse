@@ -932,6 +932,13 @@ impl DrmDev {
         {
             return Err(FsError::NoPermission);
         }
+        // A lessee names only the CRTCs, connectors and planes its lease
+        // holds (`drm_mode_object_find` -> `_drm_lease_held`): ENOENT for
+        // any other, after the permission check, as the lookup comes after
+        // `drm_ioctl_permit`. The struct is read from a kernel copy that the
+        // arm then works on, so the id checked is the id used.
+        let bounce = self.lessee_gate(cmd, data)?;
+        let data = bounce.as_ref().map_or(data, LesseeBounce::ptr);
         // KMS-query trace for Vulkan's VK_KHR_display probe (wsi_display).
         // `vulkaninfo` dies with ERROR_OUT_OF_HOST_MEMORY inside
         // vkGetPhysicalDeviceDisplayPlanePropertiesKHR on RTX, and Mesa
@@ -1291,9 +1298,11 @@ impl DrmDev {
                 // on EBUSY, took the display from the running compositor.
                 // `drm_master_check_perm` comes first: EACCES before EBUSY.
                 self.master_check_perm()?;
-                if let Err(drm::MasterError::Busy) = drm::set_master(self.minor, self.file_owner())
-                {
-                    return Err(FsError::Busy);
+                match drm::set_master(self.minor, self.file_owner()) {
+                    Ok(()) => {}
+                    Err(drm::MasterError::Busy) => return Err(FsError::Busy),
+                    // `drm_setmaster_ioctl`: "Attempt to set lessee as master".
+                    Err(drm::MasterError::Lessee) => return Err(FsError::InvalidParam),
                 }
                 master_check::note_master(self.file_owner());
                 // Become DRM master, but do NOT switch the console to graphics
@@ -1920,7 +1929,7 @@ impl DrmDev {
                         // `get_crtc` above -- the synthetic connector stays
                         // answerable beside a card that owns the resource
                         // list, like its CRTC does.
-                        if drm::get_connector_on(self.minor, id).is_none() {
+                        if drm::get_connector_on(self.minor, id).is_none() || self.lease_hides(id) {
                             let why = "no such connector in the list";
                             let e = FsError::EntryNotFound;
                             return Err(kms_refused("SETCRTC", req.crtc_id, why, e));
@@ -2631,39 +2640,12 @@ impl DrmDev {
                 Ok(0)
             }
             DRM_IOCTL_MODE_CREATE_LEASE => {
-                // `drm_mode_create_lease_ioctl` up to the fd, which the
-                // syscall layer installs: a `DRM_MASTER` ioctl (EACCES), a
-                // flag other than the fd's own is EINVAL, the object list is
-                // read (EFAULT) and validated (`lease_objects`), and the
-                // lessee gets its id. Every caller got an unrestricted dup
-                // of the fd as lessee 1, whatever it asked for.
-                if !drm::is_master(self.minor, self.file_owner()) {
-                    return Err(FsError::NoPermission);
-                }
-                let req = unsafe { *(data as *const DrmModeCreateLease) };
-                if req.flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
-                    return Err(FsError::InvalidParam);
-                }
-                let objects = if req.object_count == 0 {
-                    alloc::vec::Vec::new()
-                } else {
-                    let count = req.object_count as usize;
-                    ucheck_n::<u32>(req.object_ids as usize, count)?;
-                    let ids: alloc::vec::Vec<u32> =
-                        unsafe { uget_vec::<u32>(req.object_ids, count)? };
-                    lease_objects(self.minor, &ids, self.file.universal_planes())?
-                };
-                // `drm_lease_create`: an object a live lessee of this master
-                // still holds is EBUSY (`_drm_has_leased`), checked after the
-                // list is validated and, in Linux, after the fd is taken
-                // (the fd is the syscall layer's here, so a full fd table
-                // answers EMFILE one step later than Linux would). The same
-                // CRTC was leased to as many lessees as asked for it.
-                let lessee_id = drm::lease_create(self.minor, objects).ok_or(FsError::Busy)?;
-                unsafe {
-                    (*(data as *mut DrmModeCreateLease)).lessee_id = lessee_id;
-                }
-                Ok(0)
+                // Reached only without an fd table to install the lessee's
+                // fd in (the syscall layer takes this ioctl to
+                // [`DrmDev::create_lease`]): the lease is made and its open
+                // closes at once, as a Linux lessee whose fd is closed
+                // straight away goes.
+                self.lease_create_ioctl(data).map(|_| 0)
             }
             DRM_IOCTL_MODE_LIST_LESSEES => {
                 // `drm_mode_list_lessees_ioctl`: `DRM_MASTER` (EACCES), `pad`
@@ -2677,7 +2659,7 @@ impl DrmDev {
                 if req.pad != 0 {
                     return Err(FsError::InvalidParam);
                 }
-                let ids = drm::lessees(self.minor);
+                let ids = drm::lessees(self.minor, self.file_owner());
                 let fill = ids.len().min(req.count_lessees as usize);
                 if fill > 0 {
                     ucheck_n::<u32>(req.lessees_ptr as usize, fill)?;
@@ -2685,6 +2667,37 @@ impl DrmDev {
                 }
                 unsafe {
                     (*(data as *mut DrmModeListLessees)).count_lessees = ids.len() as u32;
+                }
+                Ok(0)
+            }
+            DRM_IOCTL_MODE_GET_LEASE => {
+                // `drm_mode_get_lease_ioctl`: `DRM_MASTER` (EACCES), `pad`
+                // EINVAL, then what this open may use, as many as the caller
+                // made room for, and the total in `count_objects`. A lessee
+                // lists its lease (nothing once revoked); the owner lists
+                // every KMS object of the node. Not implemented while the
+                // lessee's fd was a second descriptor of the lessor's open,
+                // which had no lease of its own to answer with.
+                if !drm::is_master(self.minor, self.file_owner()) {
+                    return Err(FsError::NoPermission);
+                }
+                let req = unsafe { *(data as *const DrmModeGetLease) };
+                if req.pad != 0 {
+                    return Err(FsError::InvalidParam);
+                }
+                let ids = match drm::lease_objects_of(self.file_owner()) {
+                    Some(held) => held,
+                    None => {
+                        let (crtcs, connectors) = drm::resources_for_node(self.minor);
+                        let mut all = crtcs;
+                        all.extend(connectors);
+                        all.extend(drm::get_planes_typed_on(self.minor).iter().map(|p| p.id));
+                        all
+                    }
+                };
+                fill_id_list(req.objects_ptr, req.count_objects, &ids)?;
+                unsafe {
+                    (*(data as *mut DrmModeGetLease)).count_objects = ids.len() as u32;
                 }
                 Ok(0)
             }
@@ -2697,7 +2710,7 @@ impl DrmDev {
                     return Err(FsError::NoPermission);
                 }
                 let lessee_id = unsafe { *(data as *const u32) };
-                if drm::lease_revoke(self.minor, lessee_id) {
+                if drm::lease_revoke(self.minor, self.file_owner(), lessee_id) {
                     Ok(0)
                 } else {
                     Err(FsError::EntryNotFound)
@@ -2848,7 +2861,11 @@ impl DrmDev {
                 // lists nothing and `drmIsKMS` fails on it, which is what the
                 // index-based "headless compute node" special case here used to
                 // do to every node past 0 -- see `drm::topology`.
-                let (crtcs, connectors) = drm::resources_for_node(self.minor);
+                let (mut crtcs, mut connectors) = drm::resources_for_node(self.minor);
+                // A lessee sees only the CRTCs and connectors its lease holds
+                // (`drm_lease_held` in `drm_mode_getresources`).
+                crtcs.retain(|&id| !self.lease_hides(id));
+                connectors.retain(|&id| !self.lease_hides(id));
                 // The caller's framebuffers, as `drm_mode_getresources` walks
                 // `file_priv->fbs`; the whole table went to everyone.
                 let fbs = drm::framebuffer_ids_for(drm::current_pid());
@@ -3129,6 +3146,8 @@ impl DrmDev {
                     .into_iter()
                     .filter(|p| universal || p.plane_type == DRM_PLANE_TYPE_OVERLAY)
                     .map(|p| p.id)
+                    // A lessee's planes only (`drm_mode_getplane_res`).
+                    .filter(|&id| !self.lease_hides(id))
                     .collect();
                 // Linux fills as many ids as the caller made room for and
                 // reports the full count; this arm filled all or nothing.
@@ -3384,6 +3403,16 @@ impl DrmDev {
                 }
                 let mut upd = drm::AtomicUpdate::default();
                 walk_atomic_props(req, |obj_id, prop_id, value| {
+                    // `drm_mode_object_find` with the lessee's file: an
+                    // object outside its lease, and an object property
+                    // (`CRTC_ID`) naming one, is not there (ENOENT).
+                    if self.lease_hides(obj_id)
+                        || (prop_is_object(prop_id)
+                            && value <= u32::MAX as u64
+                            && self.lease_hides(value as u32))
+                    {
+                        return Err(FsError::EntryNotFound);
+                    }
                     // [swapchain-diag] error!-visible at LOG=error: a wlroots
                     // "Swapchain failed test" can be an unknown/immutable prop
                     // rejected here, not just an atomic_commit check.
@@ -4428,11 +4457,12 @@ const DRM_IOCTL_MODE_SETGAMMA: u32 = 0xC02064A5;
 // drm_mode_create_lease`, 24 bytes) is validated and given its lessee id
 // here and its fd by `sys_drm_prime`; `LIST_LESSEES` (`struct
 // drm_mode_list_lessees`, 16 bytes) is what Xorg probes while taking the
-// master; `REVOKE_LEASE` (`struct drm_mode_revoke_lease`, 4 bytes) empties
-// one. `GET_LEASE` is not implemented: it answers for the lessee's own file,
-// which here is a second descriptor of the lessor's.
+// master; `GET_LEASE` (`struct drm_mode_get_lease`, 16 bytes) lists what the
+// caller's open may use; `REVOKE_LEASE` (`struct drm_mode_revoke_lease`, 4
+// bytes) empties one.
 const DRM_IOCTL_MODE_CREATE_LEASE: u32 = 0xC01864C6;
 const DRM_IOCTL_MODE_LIST_LESSEES: u32 = 0xC01064C7;
+const DRM_IOCTL_MODE_GET_LEASE: u32 = 0xC01064C8;
 const DRM_IOCTL_MODE_REVOKE_LEASE: u32 = 0x400464C9;
 // Interface-version handshake (`drmSetInterfaceVersion`). The Xorg
 // modesetting driver issues it right after open; ENOTTY fails its probe.
@@ -5599,6 +5629,15 @@ struct DrmModeListLessees {
     lessees_ptr: u64,
 }
 
+/// `struct drm_mode_get_lease` (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct DrmModeGetLease {
+    count_objects: u32,
+    pad: u32,
+    objects_ptr: u64,
+}
+
 /// The `flags` `drm_mode_create_lease_ioctl` accepts: the ones
 /// `get_unused_fd_flags` takes for the lessee's fd.
 const O_NONBLOCK: u32 = 0o4000;
@@ -5975,75 +6014,6 @@ fn propertyless_lookup_error(obj_id: u32, obj_type: u32) -> FsError {
     } else {
         FsError::EntryNotFound
     }
-}
-
-/// `fill_object_idr` + `validate_lease`: the object ids a lease over `ids`
-/// holds, or why it cannot. Every id has to name an object (ENOENT) of a
-/// type a lease can hold (`drm_mode_object_lease_required`: CRTC, connector
-/// or plane; EINVAL for an encoder), the set has to hold at least one CRTC
-/// and one connector, and a plane too when the lessor asked for universal
-/// planes (EINVAL). Without universal planes each CRTC brings its primary
-/// and cursor planes along (`crtc->primary`, `crtc->cursor`: here the
-/// primary and cursor planes whose `possible_crtcs` has the CRTC's bit), and
-/// an id that lands in the set twice is the `idr_alloc` collision, ENOSPC.
-fn lease_objects(minor: u32, ids: &[u32], universal_planes: bool) -> Result<alloc::vec::Vec<u32>> {
-    // As long as the caller's list, which is as long as the caller said:
-    // asked for fallibly, like the list itself (`uget_vec`).
-    let mut kinds = alloc::vec::Vec::new();
-    kinds
-        .try_reserve_exact(ids.len())
-        .map_err(|_| FsError::NoMemory)?;
-    for &id in ids {
-        let kind = mode_object_kind(minor, id).ok_or(FsError::EntryNotFound)?;
-        if !matches!(
-            kind,
-            DRM_MODE_OBJECT_CRTC | DRM_MODE_OBJECT_CONNECTOR | DRM_MODE_OBJECT_PLANE
-        ) {
-            return Err(FsError::InvalidParam);
-        }
-        kinds.push(kind);
-    }
-    if !kinds.contains(&DRM_MODE_OBJECT_CRTC) || !kinds.contains(&DRM_MODE_OBJECT_CONNECTOR) {
-        return Err(FsError::InvalidParam);
-    }
-    if universal_planes && !kinds.contains(&DRM_MODE_OBJECT_PLANE) {
-        return Err(FsError::InvalidParam);
-    }
-    let (crtcs, planes) = if universal_planes {
-        (alloc::vec::Vec::new(), alloc::vec::Vec::new())
-    } else {
-        (
-            drm::resources_for_node(minor).0,
-            drm::get_planes_typed_on(minor),
-        )
-    };
-    let mut leased = alloc::vec::Vec::new();
-    leased
-        .try_reserve(ids.len())
-        .map_err(|_| FsError::NoMemory)?;
-    let mut add = |id: u32| -> Result<()> {
-        if leased.contains(&id) {
-            return Err(FsError::NoDeviceSpace);
-        }
-        leased.push(id);
-        Ok(())
-    };
-    for (&id, &kind) in ids.iter().zip(&kinds) {
-        add(id)?;
-        if kind != DRM_MODE_OBJECT_CRTC {
-            continue;
-        }
-        let Some(index) = crtcs.iter().position(|&c| c == id) else {
-            continue;
-        };
-        for plane in planes
-            .iter()
-            .filter(|p| p.possible_crtcs & (1 << index) != 0 && matches!(p.plane_type, 1 | 2))
-        {
-            add(plane.id)?;
-        }
-    }
-    Ok(leased)
 }
 
 /// An id list the way `drm_mode_getresources` and `drm_mode_getplane_res`
@@ -6900,6 +6870,10 @@ fn drm_ioctl_reconciled(
 }
 
 mod drm_inode;
+mod lease;
+#[cfg(test)]
+use lease::lease_objects;
+use lease::{prop_is_object, LesseeBounce};
 
 /// What a failed present costs the ioctl that asked for it.
 ///

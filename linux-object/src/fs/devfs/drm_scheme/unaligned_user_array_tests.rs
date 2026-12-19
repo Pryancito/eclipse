@@ -262,7 +262,8 @@ fn every_kms_list_is_read_and_written_at_whatever_address_the_client_gave() {
         lessee_id: 0,
         fd: -1,
     };
-    assert_eq!(c.ioctl(DRM_IOCTL_MODE_CREATE_LEASE, &mut lease), Ok(0));
+    // As the syscall layer issues it, keeping the lessee's open open.
+    let _lessee = c.create_lease(&mut lease).expect("CREATE_LEASE");
     assert!(lease.lessee_id >= 1);
     let lessees = Odd::new(4 * 4);
     let mut list = DrmModeListLessees {
