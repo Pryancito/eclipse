@@ -6492,10 +6492,12 @@ impl DrmScheme for NvidiaGpu {
     }
 
     fn page_flip(&self, fb_id: u32) -> bool {
-        // A flip submission and GEM retirement must not pass one another:
-        // GEM_CLOSE drains the asynchronous front end while holding this gate.
-        let _display = self.display_exclusive_guard();
-        let Some(fb) = self.kms_fb(fb_id) else {
+        let mut drained_us = 0u64;
+        loop {
+            // The lock protects the framebuffer snapshot and the submission.
+            // It is dropped before polling the display front end below.
+            let _display = self.display_lifetime.lock();
+            let Some(fb) = self.kms_fb(fb_id) else {
             return false;
         };
         if let Some(flipped) = self.nvkms_page_flip(&fb) {
@@ -6551,17 +6553,26 @@ impl DrmScheme for NvidiaGpu {
                         // still goes out, the compositor keeps running) and
                         // falls to the CE/software present below, as a
                         // refused flip always did.
-                        let Some(drained_us) = surfaceflip_drain(dev) else {
-                            static SF_STUCK_LOG: AtomicBool = AtomicBool::new(false);
-                            if !SF_STUCK_LOG.swap(true, Ordering::Relaxed) {
-                                crate::klog_warn!(
-                                    "[NVIDIA] surfaceflip: display front end still fetching the previous flip after {}us -- dropping this frame (fb={})",
-                                    SURFACEFLIP_DRAIN_TIMEOUT_US,
-                                    fb_id
-                                );
-                            }
-                            return false;
-                        };
+                        if nvidia_rm_sys::rm_init::hwflip_pending(dev) {
+                            // Never wait for the front end while holding the
+                            // display mutex. Reacquire and re-snapshot the fb
+                            // afterwards: GEM_CLOSE may have retired it while
+                            // the wait was in progress.
+                            drop(_display);
+                            let Some(waited_us) = surfaceflip_drain(dev) else {
+                                static SF_STUCK_LOG: AtomicBool = AtomicBool::new(false);
+                                if !SF_STUCK_LOG.swap(true, Ordering::Relaxed) {
+                                    crate::klog_warn!(
+                                        "[NVIDIA] surfaceflip: display front end still fetching the previous flip after {}us -- dropping this frame (fb={})",
+                                        SURFACEFLIP_DRAIN_TIMEOUT_US,
+                                        fb_id
+                                    );
+                                }
+                                return false;
+                            };
+                            drained_us = drained_us.saturating_add(waited_us);
+                            continue;
+                        }
                         // Plane offset within the GEM/ctxdma (0 = whole BO).
                         // Never pass absolute AT_GPU `vram_offset` here —
                         // that programmed the FE past the buffer and tore
@@ -6682,6 +6693,7 @@ impl DrmScheme for NvidiaGpu {
             );
         }
         ok
+        }
     }
 
     fn set_cursor(&self, _crtc_id: u32, _x: i32, _y: i32, _handle: u32, flags: u32) -> bool {
