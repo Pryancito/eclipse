@@ -71,6 +71,53 @@ fn a_stack_is_held_by_the_root_under_its_top() {
     assert!(holder.is_same_node(&d));
 }
 
+/// THREE deep. The climb to the top of a stack is a loop, and two mounts
+/// need only one hop: with a stack of two, a climb that took a single step
+/// landed on the same node either way. A third mount is what tells the loop
+/// from the step, and `umount` of the stack has to come down a layer at a
+/// time -- it is the shape a boot really builds, where a filesystem is
+/// mounted over a mount that is already over one.
+#[test]
+fn a_stack_three_deep_is_held_by_the_root_under_its_very_top() {
+    let (root, d) = root_and_d();
+    d.mount(fs_with("first")).unwrap();
+    resolve_from(&root, "/d")
+        .unwrap()
+        .mount(fs_with("second"))
+        .unwrap();
+    resolve_from(&root, "/d")
+        .unwrap()
+        .mount(fs_with("third"))
+        .unwrap();
+    assert!(resolve_from(&root, "/d")
+        .unwrap()
+        .find(false, "third")
+        .is_ok());
+
+    // The holder of the top is the root of the SECOND, not of the first.
+    let holder = mount_holder_from(&root, "/d").unwrap().unwrap();
+    assert!(
+        holder.find(false, "second").is_ok(),
+        "the top is held by the one right under it, not by the bottom one"
+    );
+    holder.umount().unwrap();
+    assert!(resolve_from(&root, "/d")
+        .unwrap()
+        .find(false, "second")
+        .is_ok());
+
+    // And down the stack, one at a time.
+    let holder = mount_holder_from(&root, "/d").unwrap().unwrap();
+    assert!(holder.find(false, "first").is_ok());
+    holder.umount().unwrap();
+    assert!(resolve_from(&root, "/d")
+        .unwrap()
+        .find(false, "first")
+        .is_ok());
+    let holder = mount_holder_from(&root, "/d").unwrap().unwrap();
+    assert!(holder.is_same_node(&d));
+}
+
 #[test]
 fn a_mount_inside_a_mount_is_held_inside_it() {
     let (root, d) = root_and_d();

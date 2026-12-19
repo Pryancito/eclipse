@@ -498,11 +498,24 @@ const SERVED_OPTIONS: &[&str] = &[
 /// `source` as a path from the root: the mount helper is another process,
 /// and its working directory is not the caller's.
 fn absolute_source(proc: &LinuxProcess, source: &str) -> String {
+    source_from(source, || proc.current_working_directory())
+}
+
+/// [`absolute_source`] with the working directory handed in, as
+/// [`served_by_default`] is the half of [`ask_helper`] a test can ask.
+///
+/// `cwd` is a closure and not a string because
+/// [`LinuxProcess::current_working_directory`] walks the tree to name the
+/// directory, and an absolute source needs no name for it at all.
+pub(super) fn source_from(source: &str, cwd: impl FnOnce() -> String) -> String {
     if source.starts_with('/') {
         return normalize_target(source);
     }
-    let cwd = proc.current_working_directory();
-    normalize_target(&alloc::format!("{}/{}", cwd.trim_end_matches('/'), source))
+    normalize_target(&alloc::format!(
+        "{}/{}",
+        cwd().trim_end_matches('/'),
+        source
+    ))
 }
 
 /// The flags of the `mount(2)`s the helper is making, by target: what
@@ -1448,6 +1461,14 @@ mod tests {
         // the kernel; an NFS mount's are the server's own.
         assert!(!served("btrfs", 0, "subvol=@home", None));
         assert!(!served("btrfs", 0, "compress=zstd", None));
+        // MIXED, which is how an fstab line really reads: one option the
+        // server does not read is enough, however many it does. Every case
+        // above is all-known or all-unknown, and those answer the same
+        // whether the rule is "every option" or "any option".
+        assert!(!served("btrfs", 0, "rw,compress=zstd", None));
+        assert!(!served("btrfs", 0, "noatime,subvol=@home,nofail", None));
+        assert!(!served("eclipsefs", 0, "x-gvfs-show,subvol=@", None));
+        assert!(served("eclipsefs", 0, "rw,noatime,x-gvfs-show", None));
         assert!(served("eclipsefs", 0, "x-systemd.automount, noatime", None));
         assert!(served("nfs", 0, "vers=3,rsize=65536,addr=10.0.0.3", None));
         assert!(served("nfs", 0, "", Some("kernel")), "nfs: no way back");
@@ -1459,6 +1480,37 @@ mod tests {
         // else is.
         assert!(!served("vfat", 0, "", None));
         assert!(!served("tmpfs", 0, "", None));
+    }
+
+    /// The source a mount helper is given is a path from the ROOT: the
+    /// helper is another process and the caller's working directory is not
+    /// its own. An absolute source is only normalised, and must not cost a
+    /// walk of the tree to name a directory nobody asked about.
+    #[test]
+    fn a_relative_source_is_taken_from_the_working_directory() {
+        use super::source_from;
+        let cwd = || alloc::string::String::from("/home/moebius");
+        assert_eq!(source_from("disk.img", cwd), "/home/moebius/disk.img");
+        assert_eq!(
+            source_from("d/disk.img", cwd),
+            "/home/moebius/d/disk.img",
+            "a source with directories of its own is joined whole"
+        );
+        assert_eq!(
+            source_from("disk.img", || alloc::string::String::from("/")),
+            "/disk.img",
+            "a root working directory does not double its slash"
+        );
+        assert_eq!(
+            source_from("/dev/sda1", || panic!(
+                "an absolute source must not ask where the caller is"
+            )),
+            "/dev/sda1"
+        );
+        assert_eq!(
+            source_from("//dev///sda1", || panic!("nor this one")),
+            "/dev/sda1"
+        );
     }
 }
 
