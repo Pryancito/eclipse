@@ -402,6 +402,23 @@ pub(crate) fn drm_syncobj_fd_op_at(
     Ok(())
 }
 
+/// Whether `SYNCOBJ_EVENTFD` by `pid` through `drm_file` may arm a waiter on
+/// `handle` (`drm_syncobj_find` in that file's table): what
+/// `linux_object::fs::devfs::drm::syncobjs_usable` says for the file, the
+/// caller's own handles when no DRM file is known. It asked the caller's pid
+/// alone, so a process sharing the file after `fork` got ENOENT for the
+/// handles the file holds, while every other syncobj ioctl took them.
+pub(super) fn eventfd_handle_usable(
+    drm_file: Option<&linux_object::fs::devfs::drm::DrmFileState>,
+    pid: u64,
+    handle: u32,
+) -> bool {
+    match drm_file {
+        Some(file) => linux_object::fs::devfs::drm::syncobjs_usable(file, pid, &[handle]),
+        None => kernel_hal::drivers::scheme::syncobj::usable_by(pid, handle),
+    }
+}
+
 // Moved out of `file.rs` unchanged (size ceiling, see `xtask/src/tamano.rs`):
 // the eventfd arm lives next to `DrmSyncobjEventfd`, the struct it decodes.
 impl Syscall<'_> {
@@ -416,6 +433,7 @@ impl Syscall<'_> {
         &self,
         request: usize,
         arg1: usize,
+        drm_file: Option<Arc<linux_object::fs::devfs::drm::DrmFileState>>,
     ) -> Result<Option<usize>, LxError> {
         // NR + type only; the encoded struct size is not part of the match.
         // Both halves of the pair come from the dispatch table `sys_ioctl`
@@ -463,8 +481,11 @@ impl Syscall<'_> {
         // EXACT reason, then apply them in order.
         // ...and it must be the caller's own (`drm_syncobj_find` in the
         // caller's file): another process's handle is ENOENT.
+        // The DRM file's handle table, as every other syncobj ioctl asks
+        // since the per-file tables: a handle the file holds for a process
+        // sharing it (`fork`, `SCM_RIGHTS`) is the caller's too.
         let live =
-            kernel_hal::drivers::scheme::syncobj::usable_by(self.zircon_process().id(), req.handle);
+            eventfd_handle_usable(drm_file.as_deref(), self.zircon_process().id(), req.handle);
         // The target must be an eventfd: delivery is a `write` of 1, which for
         // any other FileLike would mean something else entirely.
         let proc = self.linux_process();
