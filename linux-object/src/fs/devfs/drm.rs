@@ -2231,6 +2231,10 @@ use hw_vblank::complete_flip;
 mod delivery_claim;
 use delivery_claim::Claimed;
 mod card_display;
+mod card_dpms;
+#[cfg(test)]
+pub use card_dpms::card_dpms_reset_for_test;
+pub use card_dpms::{connector_commit_dpms_on, crtc_blanked_on};
 mod fb_refs;
 mod file_inherit;
 mod file_syncobjs;

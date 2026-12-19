@@ -290,7 +290,7 @@ impl DrmDev {
             // `drm_atomic_connector_commit_dpms`: the CRTC's ACTIVE follows
             // when the connector is routed, and DPMS on shows the plane's fb
             // again. This only blanked and un-blanked.
-            drm::connector_commit_dpms(!off);
+            drm::connector_commit_dpms_on(self.minor, !off);
             dpms_set(obj_id, value);
             return Ok(0);
         }
@@ -2153,7 +2153,7 @@ impl DrmDev {
                 // a pipe that was off as if it were on.
                 let cut_short =
                     typ & _DRM_VBLANK_EVENT == 0 && self.file.take_vblank_wait_cut_short(data);
-                if !cut_short && drm::crtc_blanked() {
+                if !cut_short && drm::crtc_blanked_on(self.minor) {
                     return Err(FsError::InvalidParam);
                 }
                 // Only ask the driver for a real vblank when it has hardware
@@ -2254,7 +2254,7 @@ impl DrmDev {
                 // the lookup. This answered `active = 0` with the counter,
                 // a reply Linux never gives (`disable_outputs` checks the
                 // driver called `drm_crtc_vblank_off`).
-                if drm::crtc_blanked() {
+                if drm::crtc_blanked_on(self.minor) {
                     return Err(FsError::InvalidParam);
                 }
                 let (seq, ns) = drm::vblank_seq_and_time_now();
@@ -2286,7 +2286,7 @@ impl DrmDev {
                 }
                 // `drm_crtc_vblank_get`, after the flags: a CRTC that is off
                 // takes no event.
-                if drm::crtc_blanked() {
+                if drm::crtc_blanked_on(self.minor) {
                     return Err(FsError::InvalidParam);
                 }
                 let now_seq = drm::vblank_seq_now();
@@ -6275,7 +6275,7 @@ fn connector_props(minor: u32, connector_id: u32, atomic: bool) -> alloc::vec::V
     // told the panel is lit. Link is "Good" and this is a desktop display.
     props.push((
         PROP_DPMS,
-        if drm::crtc_blanked() {
+        if drm::crtc_blanked_on(minor) {
             3 // Off
         } else {
             DRM_MODE_DPMS_ON

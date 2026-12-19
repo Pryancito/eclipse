@@ -352,3 +352,48 @@ fn setcrtc_connector_count_is_the_nodes_own() {
     );
     assert_eq!(setcrtc(&c1, 2101, 2102, fb), Ok(0), "its one connector");
 }
+
+/// `DPMS` = `value` on connector `conn` through `c`.
+fn set_dpms(c: &Client, conn: u32, value: u64) -> Result<usize> {
+    let mut req = DrmModeObjSetProperty {
+        value,
+        prop_id: PROP_DPMS,
+        obj_id: conn,
+        obj_type: DRM_MODE_OBJECT_CONNECTOR,
+    };
+    c.ioctl(DRM_IOCTL_MODE_OBJ_SETPROPERTY, &mut req)
+}
+
+/// **DPMS on the second card's connector stays on the second card.** It
+/// blanked the panel, which is the first card's: a compositor turning off
+/// the monitor on `card1` turned off the desktop on `card0`. And each
+/// connector reads back its own card's level.
+#[test]
+fn dpms_off_on_card1_leaves_the_panel_lit() {
+    let screen = kms_emu::attach(64, 16);
+    let _table = NodeTable;
+    let _cards = two_scanout_cards(&screen);
+    drm::card_dpms_reset_for_test();
+    let c0 = Client::open(0);
+    let c1 = Client::open(1);
+    let fb = c0.addfb2(&c0.create_dumb(64, 16));
+    assert_eq!(setcrtc(&c0, 2001, 2002, fb), Ok(0));
+    let panel_blanked = drm::crtc_blanked();
+
+    assert_eq!(set_dpms(&c1, 2102, 3), Ok(0), "DPMS Off on card1");
+    let after = drm::crtc_blanked();
+    let dpms0 = connector_props(0, 2002, false)[0];
+    let dpms1 = connector_props(1, 2102, false)[0];
+    let vblank0 = drm::crtc_blanked_on(0);
+    let vblank1 = drm::crtc_blanked_on(1);
+    assert_eq!(set_dpms(&c1, 2102, 0), Ok(0), "and On again");
+    let back = drm::crtc_blanked_on(1);
+    drm::card_dpms_reset_for_test();
+
+    assert!(!panel_blanked);
+    assert!(!after, "card1's DPMS blanked card0's panel");
+    assert_eq!(dpms0, (PROP_DPMS, 0), "card0 still reads On");
+    assert_eq!(dpms1, (PROP_DPMS, 3), "card1 reads its own Off");
+    assert!(!vblank0 && vblank1, "only card1's pipe is off");
+    assert!(!back);
+}
