@@ -176,6 +176,38 @@ fn watch_leds(shared: &'static Shared, served: &'static Served, hid: usize) {
 }
 
 /// Drive the device on `port`, and serve what it has.
+/// Whether a device is on `port` to stay: its connection reads the same
+/// for `DEBOUNCE_STABLE`, looked at every `DEBOUNCE_STEP`. See
+/// `xhci::debounce` for why a plug is waited out at all.
+///
+/// The controller is taken for each look and let go between them, so a
+/// keyboard already on it keeps handing its keys out while a new device
+/// settles on another port.
+fn settled(shared: &'static Shared, port: u8) -> bool {
+    let start = evdev::now()[0].ns();
+    let mut since = start;
+    let mut was = lock(&shared.xhci).sample_port(port);
+    loop {
+        let now = evdev::now()[0].ns();
+        let span = |from: i64| Duration::from_nanos((now - from).max(0) as u64);
+        match xhci::debounce(was, span(since), span(start)) {
+            xhci::Debounce::Settled => return true,
+            xhci::Debounce::Gone => return false,
+            xhci::Debounce::GaveUp => {
+                println!("{NAME}: port {port}: its connection never settled");
+                return false;
+            }
+            xhci::Debounce::Wait => {}
+        }
+        std::thread::sleep(xhci::DEBOUNCE_STEP);
+        let is = lock(&shared.xhci).sample_port(port);
+        if is != was {
+            was = is;
+            since = evdev::now()[0].ns();
+        }
+    }
+}
+
 fn attach(shared: &'static Shared, x: &mut Xhci, port: u8, out: &mut Vec<Added>) {
     match x.attach(port) {
         Ok(new) => {
@@ -218,6 +250,7 @@ fn service(shared: &'static Shared) -> bool {
     let mut added = Vec::new();
     let pending;
     let stalled;
+    let ports;
     let mut gone_any = false;
     // The nodes of HIDs that went, whose keys still down go up.
     let mut quiet: Vec<&'static Served> = Vec::new();
@@ -252,26 +285,38 @@ fn service(shared: &'static Shared) -> bool {
                 }
             }
         }
-        for (port, csc) in found.ports {
-            let action = xhci::port_action(x.connected(port), x.attached(port), csc);
-            if matches!(action, PortAction::Detach | PortAction::Reattach) {
-                let gone = x.detach(port);
-                gone_any = true;
-                let mut served = lock(&shared.served);
-                for hid in gone {
-                    if let Some(s) = served.remove(&hid) {
-                        println!(
-                            "{NAME}: port {port} was pulled out: /dev/{} is quiet",
-                            s.name
-                        );
-                        quiet.push(s);
-                    }
+        ports = found.ports;
+    }
+    // Outside the controller's lock: a port that changed is waited on
+    // until its connection settles, and that wait is a tenth of a second
+    // at least. Holding the controller through it is holding every key of
+    // every other device on it.
+    for (port, csc) in ports {
+        let action = {
+            let x = lock(&shared.xhci);
+            xhci::port_action(x.connected(port), x.attached(port), csc)
+        };
+        if matches!(action, PortAction::Detach | PortAction::Reattach) {
+            let gone = lock(&shared.xhci).detach(port);
+            gone_any = true;
+            let mut served = lock(&shared.served);
+            for hid in gone {
+                if let Some(s) = served.remove(&hid) {
+                    println!(
+                        "{NAME}: port {port} was pulled out: /dev/{} is quiet",
+                        s.name
+                    );
+                    quiet.push(s);
                 }
             }
-            if matches!(action, PortAction::Attach | PortAction::Reattach) {
-                attach(shared, &mut x, port, &mut added);
-            }
         }
+        if matches!(action, PortAction::Attach | PortAction::Reattach) && settled(shared, port) {
+            let mut x = lock(&shared.xhci);
+            attach(shared, &mut x, port, &mut added);
+        }
+    }
+    {
+        let x = lock(&shared.xhci);
         pending = x.pending();
         stalled = x.stalled_any();
     }
@@ -852,12 +897,11 @@ fn main() {
     // A device is seen on its port a moment after the port has power.
     std::thread::sleep(Duration::from_millis(50));
     let mut added = Vec::new();
-    {
-        let mut x = lock(&shared.xhci);
-        for port in 1..=x.ports() {
-            if x.connected(port) {
-                attach(shared, &mut x, port, &mut added);
-            }
+    let ports = lock(&shared.xhci).ports();
+    for port in 1..=ports {
+        if settled(shared, port) {
+            let mut x = lock(&shared.xhci);
+            attach(shared, &mut x, port, &mut added);
         }
     }
     for (hid, info, place, keyboard) in added {

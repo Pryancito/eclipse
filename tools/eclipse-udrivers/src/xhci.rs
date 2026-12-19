@@ -48,7 +48,7 @@ const DEADLINE_NS: u64 = 1_000_000_000;
 /// read while it does not, and how long that is waited for: Linux's
 /// `HUB_DEBOUNCE_STABLE`, `HUB_DEBOUNCE_STEP` and `HUB_DEBOUNCE_TIMEOUT`.
 const DEBOUNCE_STABLE: Duration = Duration::from_millis(100);
-const DEBOUNCE_STEP: Duration = Duration::from_millis(25);
+pub const DEBOUNCE_STEP: Duration = Duration::from_millis(25);
 const DEBOUNCE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// How long a command may take before it is aborted, and how long the
 /// abort may take: Linux's `XHCI_CMD_DEFAULT_TIMEOUT`. A controller busy
@@ -1651,39 +1651,18 @@ impl Xhci {
         unsafe { ctx.add(word).write_volatile(v) };
     }
 
-    /// Whether a device is on root `port` to stay: its connection read the
-    /// same for [`DEBOUNCE_STABLE`]. See [`debounce`]. The changes the
-    /// bounce itself raises are acknowledged as they are read, so that one
-    /// plug does not come back as a handful of them.
-    fn debounced(&mut self, port: u8) -> bool {
-        let start = now_ns();
-        let mut since = start;
+    /// One look at root `port` for [`debounce`]: whether a device reads as
+    /// connected, with the changes the bounce itself raises acknowledged as
+    /// they are read, so that one plug does not come back as a handful of
+    /// them.
+    ///
+    /// A look at a time, and not the whole wait, because the wait belongs
+    /// outside: the driver holds the controller while it is in here, and
+    /// the keyboard already on another port needs it to hand its keys out.
+    pub fn sample_port(&mut self, port: u8) -> bool {
         let sc = self.portsc(port);
-        let mut was = sc & PORT_CCS != 0;
         self.set_portsc(port, sc, sc & PORT_CHANGES);
-        loop {
-            let (same_for, waited) = (
-                Duration::from_nanos(now_ns() - since),
-                Duration::from_nanos(now_ns() - start),
-            );
-            match debounce(was, same_for, waited) {
-                Debounce::Settled => return true,
-                Debounce::Gone => return false,
-                Debounce::GaveUp => {
-                    println!("udrv-xhci: port {port}: its connection never settled");
-                    return false;
-                }
-                Debounce::Wait => {}
-            }
-            std::thread::sleep(DEBOUNCE_STEP);
-            let sc = self.portsc(port);
-            self.set_portsc(port, sc, sc & PORT_CHANGES);
-            let now = sc & PORT_CCS != 0;
-            if now != was {
-                was = now;
-                since = now_ns();
-            }
-        }
+        sc & PORT_CCS != 0
     }
 
     /// The device on `port`: enumerate it, configure it, and start its HID
@@ -1692,11 +1671,11 @@ impl Xhci {
         if self.attached(port) {
             return Ok(Vec::new());
         }
-        if !self.debounced(port) {
+        let sc = self.portsc(port);
+        if sc & PORT_CCS == 0 {
             return Ok(Vec::new());
         }
         if !self.usb3.get(port as usize).copied().unwrap_or(false) {
-            let sc = self.portsc(port);
             self.set_portsc(port, sc, PORT_PR);
             wait("reset the port", || self.portsc(port) & PORT_PRC != 0)?;
             // The device gets 10 ms to recover from its reset before it is
