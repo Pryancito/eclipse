@@ -142,6 +142,13 @@ impl DmaBuf {
         if let Some(handle) = self.nouveau_handle {
             super::devfs::x11_present::on_sync_file(handle);
         }
+        self.access_fence(write)
+    }
+
+    /// The fence a CPU or GPU access of the given kind has to wait for:
+    /// what [`Self::export_sync_file`] hands out, without the per-frame
+    /// trace. Also what `DMA_BUF_IOCTL_SYNC` and `poll` wait on.
+    pub fn access_fence(&self, write: bool) -> Arc<SyncobjHandle> {
         use zcore_drivers::scheme::resv::{export_mode, ExportMode};
         // The jobs the DRM core's EXEC queue still holds for the processes
         // whose rings the probes below stand for: on no ring yet, so no
@@ -190,6 +197,49 @@ impl DmaBuf {
     }
 }
 
+impl DmaBuf {
+    /// Whether an access of the given kind could start now: the fence
+    /// [`Self::access_fence`] gives has signaled.
+    pub fn access_ready(&self, write: bool) -> bool {
+        let fence = self.access_fence(write);
+        fence.poll(PollEvents::IN).is_ok_and(|s| s.read)
+    }
+
+    /// `dma_buf_begin_cpu_access` (`DMA_BUF_IOCTL_SYNC` without
+    /// `DMA_BUF_SYNC_END`): sleep until the fences a CPU reader (or, with
+    /// `write`, a CPU writer) has to respect have signaled, as
+    /// `__dma_buf_begin_cpu_access` does with
+    /// `dma_resv_wait_timeout(resv, dma_resv_usage_rw(write), true,
+    /// MAX_SCHEDULE_TIMEOUT)`: interruptible, no deadline.
+    ///
+    /// The ioctl used to answer at once, so a client that brackets its CPU
+    /// reads of a GPU-rendered buffer with `SYNC` (Firefox's and Chromium's
+    /// dma-buf surfaces, Mesa's software readbacks) read the buffer while
+    /// the GPU, or another process's GPU work, was still writing it.
+    pub async fn begin_cpu_access(&self, write: bool) -> LxResult {
+        loop {
+            let fence = self.access_fence(write);
+            let status = fence.async_poll(PollEvents::IN).await?;
+            if status.read {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// `DMA_BUF_IOCTL_SYNC` with valid `flags` that starts a CPU access (no
+/// `DMA_BUF_SYNC_END`): whether the access writes. `None` for an end of
+/// access, or for flags the ioctl refuses (it answers those itself).
+pub fn sync_begins_access(flags: u64) -> Option<bool> {
+    if flags & !DMA_BUF_SYNC_VALID_FLAGS_MASK != 0
+        || flags & DMA_BUF_SYNC_RW == 0
+        || flags & DMA_BUF_SYNC_END != 0
+    {
+        return None;
+    }
+    Some(flags & DMA_BUF_SYNC_WRITE != 0)
+}
+
 impl Drop for DmaBuf {
     fn drop(&mut self) {
         if let Some(handle) = self.nouveau_handle.take() {
@@ -200,7 +250,7 @@ impl Drop for DmaBuf {
 
 /// `DMA_BUF_IOCTL_SYNC`: `_IOW('b', 0, struct dma_buf_sync)`, one `__u64` of
 /// flags.
-const DMA_BUF_IOCTL_SYNC: usize = 0x4008_6200;
+pub const DMA_BUF_IOCTL_SYNC: usize = 0x4008_6200;
 /// `DMA_BUF_SET_NAME` as the header first spelt it (`_IOW('b', 1, __u32)`)
 /// and as it spells it now (`_IOW('b', 1, const char *)`); the kernel takes
 /// both.
@@ -343,22 +393,37 @@ impl FileLike for DmaBuf {
         }
     }
 
-    fn poll(&self, _events: PollEvents) -> LxResult<PollStatus> {
+    /// `dma_buf_poll`: readable (`EPOLLIN`) once the buffer's writes are
+    /// done, writable (`EPOLLOUT`) once every fence on it is, the same
+    /// fences an export for that access names. Only what `events` asks
+    /// about is looked at; the rest reads as not ready, which the caller's
+    /// mask drops anyway. It answered ready for both at all times, so a
+    /// compositor that polls a client's dma-buf before it samples it
+    /// (Mutter, KWin) read buffers the GPU was still writing.
+    fn poll(&self, events: PollEvents) -> LxResult<PollStatus> {
         Ok(PollStatus {
-            read: true,
-            write: true,
+            read: events.wants_read() && self.access_ready(false),
+            write: events.wants_write() && self.access_ready(true),
             error: false,
             hangup: false,
         })
     }
 
-    async fn async_poll(&self, _events: PollEvents) -> LxResult<PollStatus> {
-        Ok(PollStatus {
-            read: true,
-            write: true,
-            error: false,
-            hangup: false,
-        })
+    async fn async_poll(&self, events: PollEvents) -> LxResult<PollStatus> {
+        loop {
+            let status = self.poll(events)?;
+            if (events.wants_read() && status.read)
+                || (events.wants_write() && status.write)
+                || !(events.wants_read() || events.wants_write())
+            {
+                return Ok(status);
+            }
+            // Sleep on the fence of the access that is still held back (a
+            // writer's covers a reader's), then look again: a fence put on
+            // the buffer meanwhile is in the next one.
+            let fence = self.access_fence(!events.wants_read());
+            fence.async_poll(PollEvents::IN).await?;
+        }
     }
 
     /// mmap of the dma-buf maps the same backing frames (CPU access for the
@@ -864,5 +929,70 @@ mod sync_file_tests {
             0,
             "and the fence already on the buffer was released with its source"
         );
+    }
+
+    /// `DMA_BUF_IOCTL_SYNC` and `poll` respect the buffer's fences as
+    /// Linux's `dma_buf_begin_cpu_access` and `dma_buf_poll` do: a CPU
+    /// reader waits for the writes, a CPU writer for every fence. Both
+    /// answered at once, whatever was still writing the buffer.
+    #[test]
+    fn a_cpu_access_and_poll_wait_for_the_buffers_fences() {
+        let _serial = crate::fs::syncobj_eventfd::hardware_fence_tests::TEST_SERIAL.lock();
+        // Only a begin of access with valid flags waits.
+        assert_eq!(sync_begins_access(1), Some(false), "READ");
+        assert_eq!(sync_begins_access(2), Some(true), "WRITE");
+        assert_eq!(sync_begins_access(3), Some(true), "RW");
+        assert_eq!(sync_begins_access(1 | 4), None, "an end does not wait");
+        assert_eq!(sync_begins_access(0), None, "refused, not waited");
+        assert_eq!(sync_begins_access(8 | 1), None, "refused, not waited");
+
+        let phys = 0x8_3000_0000;
+        let d = dmabuf_at(phys);
+        let both = PollEvents::IN | PollEvents::OUT;
+        let idle = d.poll(both).unwrap();
+        assert!(idle.read && idle.write, "nothing on it: ready both ways");
+
+        let reader = syncobj::create(false);
+        let read_fence = SyncobjHandle::new_sync_file(reader, 1);
+        assert_eq!(d.import_sync_file(false, &read_fence), Ok(()));
+        let st = d.poll(both).unwrap();
+        assert!(st.read, "a read does not hold back a reader");
+        assert!(!st.write, "but it holds back a writer");
+
+        let writer = syncobj::create(false);
+        let write_fence = SyncobjHandle::new_sync_file(writer, 1);
+        assert_eq!(d.import_sync_file(true, &write_fence), Ok(()));
+        let st = d.poll(both).unwrap();
+        assert!(!st.read && !st.write, "a write holds back everybody");
+
+        // The ioctl sleeps while the write is in flight...
+        let early = async_std::task::block_on(async_std::future::timeout(
+            core::time::Duration::from_millis(30),
+            d.begin_cpu_access(false),
+        ));
+        assert!(early.is_err(), "a CPU read began under a GPU write");
+        // ...and goes on once it has landed; a writer still waits for the
+        // read.
+        assert!(syncobj::signal(writer));
+        let read = async_std::task::block_on(async_std::future::timeout(
+            core::time::Duration::from_secs(5),
+            d.begin_cpu_access(false),
+        ));
+        assert_eq!(read.ok(), Some(Ok(())));
+        let early_write = async_std::task::block_on(async_std::future::timeout(
+            core::time::Duration::from_millis(30),
+            d.begin_cpu_access(true),
+        ));
+        assert!(early_write.is_err(), "a CPU write began under a GPU read");
+        assert!(syncobj::signal(reader));
+        let write = async_std::task::block_on(async_std::future::timeout(
+            core::time::Duration::from_secs(5),
+            d.begin_cpu_access(true),
+        ));
+        assert_eq!(write.ok(), Some(Ok(())));
+        let st = d.poll(both).unwrap();
+        assert!(st.read && st.write);
+        drop(read_fence);
+        drop(write_fence);
     }
 }

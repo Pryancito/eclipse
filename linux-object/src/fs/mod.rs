@@ -204,7 +204,8 @@ use pseudo::Pseudo;
 use sysfs::SysFS;
 
 pub use dmabuf::{
-    sync_file_usage, DmaBuf, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, DMA_BUF_IOCTL_IMPORT_SYNC_FILE,
+    sync_begins_access, sync_file_usage, DmaBuf, DMA_BUF_IOCTL_EXPORT_SYNC_FILE,
+    DMA_BUF_IOCTL_IMPORT_SYNC_FILE, DMA_BUF_IOCTL_SYNC,
 };
 pub use eclipsefs_ioctl::{
     eclipsefs_atomic_write_unit, eclipsefs_copy_reflink, eclipsefs_fallocate, eclipsefs_ioctl,

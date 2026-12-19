@@ -2392,6 +2392,20 @@ impl Syscall<'_> {
         if is_sync_ioc_merge(request as u32) {
             return self.sys_sync_file_merge(&file_like, arg1);
         }
+        // DMA_BUF_IOCTL_SYNC that begins a CPU access: sleep for the
+        // buffer's fences first (`dma_buf_begin_cpu_access`), then let the
+        // ioctl itself answer. Flags it refuses are refused without a wait.
+        if request == linux_object::fs::DMA_BUF_IOCTL_SYNC {
+            if let Some(dmabuf) = file_like.downcast_ref::<linux_object::fs::DmaBuf>() {
+                let flags = UserInPtr::<u64>::from(arg1).read();
+                if let Some(write) = flags.ok().and_then(linux_object::fs::sync_begins_access) {
+                    // Like an export: the caller's queued EXECs reach the
+                    // driver first, so their fences are on the buffer.
+                    linux_object::fs::devfs::drm_scheme::exec_sched::drain_current().await;
+                    dmabuf.begin_cpu_access(write).await?;
+                }
+            }
+        }
         // DMA_BUF_IOCTL_EXPORT_SYNC_FILE / IMPORT_SYNC_FILE on a dma-buf fd:
         // a sync_file fd out, or one in -- the fd table again.
         if let Some(export) = dma_buf_sync_file_ioctl(request as u32) {
