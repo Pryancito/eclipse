@@ -657,6 +657,12 @@ mod sockaddr_tests {
     /// sent to. The others say nothing.
     #[test]
     fn an_address_of_a_link_says_which_link_it_is_of() {
+        // With no card in the device list every index is 0, and then every
+        // assertion below compares 0 with 0 and the scope could be dropped
+        // altogether without anything noticing. The machine is plugged in so
+        // that the index of a link is a number no address that is not of a
+        // link may carry.
+        let _machine = crate::net::test_card::a_machine();
         let scope = |addr: IpAddress| {
             let addr = SockAddr::from(Endpoint::Ip(IpEndpoint::new(addr, 53)));
             #[allow(unsafe_code)]
@@ -665,6 +671,7 @@ mod sockaddr_tests {
             }
         };
         let card = crate::net::link_scope_index();
+        assert_ne!(card, 0, "there is a card for an address to be of");
         assert_eq!(scope(IpAddress::v6(0xfe80, 0, 0, 0, 0, 0, 0, 0x99)), card);
         assert_eq!(scope(IpAddress::v6(0xfec0, 0, 0, 0, 0, 0, 0, 0x99)), 0);
         assert_eq!(scope(IpAddress::v6(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)), 0);
@@ -931,5 +938,76 @@ mod sockaddr_tests {
         first.halen = 6;
         let first = SockAddr::from(Endpoint::LinkLevel(first));
         assert_eq!(unsafe { first.addr_ll.sll_hatype }, ARPHRD_ETHER);
+    }
+
+    /// `SIN6_LEN_RFC2133`: the length AF_INET6 asks for is 24 and not the
+    /// 28 bytes of the struct, because `inet6_bind` and `inet6_connect`
+    /// take a `sockaddr_in6` without its `sin6_scope_id`. Every test above
+    /// hands over the whole struct, which is long enough either way; what
+    /// tells the two apart is the 24 a program written to RFC 2133 sends,
+    /// and refusing that is a `connect` that fails for no reason the
+    /// program can see.
+    #[test]
+    fn an_ipv6_address_without_its_scope_is_long_enough() {
+        let v6 = Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+        let addr = SockAddr::from(Endpoint::Ip(IpEndpoint::new(IpAddress::Ipv6(v6), 443)));
+        assert_eq!(size_of::<SockAddrIn6>(), 28, "the struct is the longer one");
+        let got = ip_of(addr, 24);
+        assert_eq!(got.port, 443);
+        assert_eq!(got.addr, IpAddress::Ipv6(v6));
+        // And one byte shorter is refused, so 24 is the bound and not a
+        // length nothing is checked against.
+        assert!(matches!(
+            sockaddr_to_endpoint(addr, 23),
+            Err(LxError::EINVAL)
+        ));
+    }
+
+    /// An unknown family is refused on the way OUT as well, which is the
+    /// arm of `len` no test of the way in reaches: `output_len` answers
+    /// with `len` for every family but AF_UNIX, and a length answered for a
+    /// family nothing knows is a `getsockname` that writes bytes nobody
+    /// filled in instead of the `EINVAL` Linux gives.
+    #[test]
+    fn an_unknown_family_has_no_length_to_write_back_either() {
+        let addr = SockAddr {
+            addr_ph: SockAddrPlaceholder {
+                family: 0x7FFF,
+                data: [0; 14],
+            },
+        };
+        assert!(matches!(addr.output_len(), Err(LxError::EINVAL)));
+        // And a family that is known does have one, so what is refused is
+        // the family and not every address.
+        assert!(unix("/tmp/s").output_len().is_ok());
+    }
+
+    /// A pathname that fills `sun_path` with no NUL in it at all. The name
+    /// is then as long as what the caller supplied, which is what
+    /// `addrlen` says, and a reader that gave up on finding a terminator
+    /// would bind the socket at the empty name -- every such client on one
+    /// name, and `connect` reaching whichever of them bound first.
+    #[test]
+    fn a_pathname_that_fills_sun_path_has_no_terminator_to_find() {
+        let mut addr = SockAddr {
+            addr_un: SockAddrUn {
+                sun_family: AddressFamily::Unix.into(),
+                sun_path: [b'a'; 108],
+            },
+        };
+        let path = path_of(addr, 2 + 108);
+        assert_eq!(
+            path.len(),
+            108,
+            "the name was cut at a NUL that is not there"
+        );
+        assert!(path.bytes().all(|b| b == b'a'));
+        // The same bytes with a terminator in the middle stop there, so the
+        // length above is the supplied one and not the whole array always.
+        #[allow(unsafe_code)]
+        unsafe {
+            addr.addr_un.sun_path[8] = 0;
+        }
+        assert_eq!(path_of(addr, 2 + 108).len(), 8);
     }
 }

@@ -700,3 +700,95 @@ fn each_gate_asks_its_own_capability_and_not_the_uid() {
     assert!(LinuxProcess::may_signal_cred(&kill_only, &other));
     assert!(!LinuxProcess::may_touch_limits_of(&kill_only, &other));
 }
+
+// ------------------------------------------------------- the user namespace
+
+/// Root, with every capability, in a user namespace of its own:
+/// `clone(CLONE_NEWUSER)`, which is what `bwrap --unshare-user` and every
+/// sandbox built on it does. `new_child` is `create_user_ns`.
+fn root_in_a_namespace_of_its_own() -> Credentials {
+    Credentials {
+        user_ns: UserNamespace::new_child(&UserNamespace::initial(), 0, 0)
+            .expect("a first child of the machine's namespace"),
+        ..Credentials::default()
+    }
+}
+
+#[test]
+fn a_capability_over_the_machine_is_held_only_in_the_initial_user_namespace() {
+    // `capable(cap)` is `ns_capable(&init_user_ns, cap)`: root of a nested
+    // namespace has CAP_SYS_ADMIN in its `CapEff` -- `own_capable` says so --
+    // and still may not `sethostname` the machine or `reboot` it. Without the
+    // namespace half of the check every sandbox would hold every capability
+    // over the host, which is the whole of what a user namespace is for.
+    let creds = root_in_a_namespace_of_its_own();
+    assert_eq!(creds.euid, ROOT_UID);
+    assert!(creds.caps.has(CAP_SYS_ADMIN), "the bit is in the set");
+    assert!(
+        !creds.capable(CAP_SYS_ADMIN),
+        "a nested root held a capability over the machine"
+    );
+    assert!(!creds.capable(CAP_SYS_BOOT));
+    assert!(
+        creds.own_capable(CAP_SYS_ADMIN),
+        "and it does hold it over its own namespace"
+    );
+    // The same sets in the machine's namespace do hold it, so what tells the
+    // two apart is the namespace and not the capability sets.
+    assert!(Credentials::default().capable(CAP_SYS_ADMIN));
+}
+
+#[test]
+fn the_dac_capabilities_are_empty_outside_the_initial_user_namespace() {
+    // An inode of this kernel belongs to the machine's namespace, so
+    // CAP_DAC_OVERRIDE held in a nested one overrides nothing
+    // (`capable_wrt_inode_uidgid`, which asks the inode's namespace). Both
+    // ways of asking answer with an empty effective set -- the one every
+    // check uses, and the one `access(2)` asks for by the real uid -- and
+    // only the effective set is emptied.
+    let creds = root_in_a_namespace_of_its_own();
+    for use_effective in [true, false] {
+        let caps = creds.dac_caps(use_effective);
+        assert_eq!(
+            caps.effective, 0,
+            "a nested root overrode the permission bits (use_effective {})",
+            use_effective
+        );
+        assert_eq!(
+            caps.permitted, CAP_FULL_SET,
+            "the other sets stay as they are"
+        );
+    }
+    // And in the machine's namespace the same credentials do override, so the
+    // emptiness above is the namespace's doing.
+    assert_eq!(
+        Credentials::default().dac_caps(true).effective,
+        CAP_FULL_SET
+    );
+}
+
+#[test]
+fn what_the_clearing_rule_asks_is_all_three_old_ids_and_not_the_effective_one() {
+    // `cap_emulate_setxuid`: the sets go when NONE of the three ids is root
+    // any more, and the ids it asks about are ALL THREE of the old ones. A
+    // set-user-ID-root program that has already dropped to its real uid is
+    // exactly the case the effective uid alone cannot see: euid 1000, real
+    // and saved still 0, and `setresuid(1000, 1000, 1000)` is the call that
+    // takes the permitted set away for good. Reading the effective one alone
+    // would leave that process every capability still permitted, one
+    // `setreuid(0, ...)` away from using them again.
+    let mut caps = Capabilities::ROOT;
+    caps.effective = 0;
+    caps.follow_setuid([ROOT_UID, 1000, ROOT_UID], [1000; 3], false);
+    assert_eq!(
+        caps.permitted, 0,
+        "the permitted set survived a call that left no root id"
+    );
+    assert_eq!(caps.effective, 0);
+    // With PR_SET_KEEPCAPS it stays, which is the only thing that keeps it.
+    let mut kept = Capabilities::ROOT;
+    kept.effective = 0;
+    kept.follow_setuid([ROOT_UID, 1000, ROOT_UID], [1000; 3], true);
+    assert_eq!(kept.permitted, CAP_FULL_SET);
+    assert_eq!(kept.effective, 0, "keepcaps keeps the permitted set alone");
+}
