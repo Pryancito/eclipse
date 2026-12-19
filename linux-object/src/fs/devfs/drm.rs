@@ -3425,9 +3425,9 @@ pub fn create_fb_on(
         owner: current_pid(),
     };
 
-    // A dumb buffer's reference is its VMO `Arc` (see `fb_backing`); a nouveau
-    // GEM object's is the `gem_mmap` holder taken just above. Either way the
-    // framebuffer now owns one, exactly as a `drm_framebuffer` does.
+    // A dumb buffer's VMO Arc was cloned during the initial lookup; a nouveau
+    // GEM's holder was acquired atomically with resolving its physical range.
+    // Either way the framebuffer now owns a backing reference, as Linux does.
     if let Some(vmo) = fb_vmo {
         state.fb_backing.push((fb_id, vmo));
     }
@@ -8486,12 +8486,11 @@ mod present_error_tests;
 /// buffer lives until `RMFB`. Closing the handle is how a client avoids
 /// leaking handles for every buffer it ever scans out.
 ///
-/// Nothing here held that reference. The close was therefore the LAST one:
-/// `nouveau_gem_close` handed the VRAM back to the RM and retired the
-/// framebuffer that had just been created. Every `SETCRTC` on it answered
-/// `ENOENT` from then on -- the wall of
-/// `connector HDMI-A-1: Failed to set CRTC: No such file or directory` at
-/// frame rate, for the whole session, with the desktop never appearing.
+/// The reference used to be acquired only after backing lookup and optional
+/// driver framebuffer creation. A concurrent last `GEM_CLOSE` could win in
+/// that gap, free the object, and leave the newly registered framebuffer with
+/// a stale physical address. The lookup and KMS reference are now one atomic
+/// operation in `gem_mmap`.
 ///
 /// The dumb-buffer half of this contract is
 /// `gem_close_keeps_a_framebuffer_and_its_memory_alive`, which has always
