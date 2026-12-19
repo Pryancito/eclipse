@@ -6546,7 +6546,7 @@ impl DrmScheme for NvidiaGpu {
             if fb.block_linear.is_some() {
                 return false;
             }
-    
+
             // 1) NVC57E ISO surface flip (opt-in nvidia.surfaceflip) when we have
             //    a VRAM GEM. Bring the ladder up lazily on first flip.
             if super::nouveau_uapi::surfaceflip_enabled() {
@@ -6601,7 +6601,7 @@ impl DrmScheme for NvidiaGpu {
                                 drained_us = drained_us.saturating_add(waited_us);
                                 continue;
                             }
-    
+
                             // Older surfaces are safe to retire only after the
                             // most recent flip has passed the window/core interlock.
                             let retired = {
@@ -6618,7 +6618,7 @@ impl DrmScheme for NvidiaGpu {
                                 }
                                 continue;
                             }
-    
+
                             // Keep a separate GEM holder for the new active
                             // surface. The RM's ISO ctxdma also retains its memory,
                             // but the explicit holder makes the lifetime contract
@@ -6703,7 +6703,7 @@ impl DrmScheme for NvidiaGpu {
                     }
                 }
             }
-    
+
             // 2) Opt-in CE present into the GOP (`nvidia.hwflip`).
             //
             // NEVER use a flat `ce_present(pa, size)` here: client pitch often
