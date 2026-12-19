@@ -347,6 +347,7 @@ fn fake(dma_len: usize) -> Fake {
         disks: Vec::new(),
         hubs: Vec::new(),
         fresh_disks: Vec::new(),
+        fresh_hubs: Vec::new(),
         interrupts: false,
     };
     Fake {
@@ -632,6 +633,27 @@ impl Fake {
             ep,
         }));
         self.x.hids.len() - 1
+    }
+
+    /// A hub of device `slot` (made with [`Fake::device`]) with `ports`
+    /// ports, as `hub_start` leaves one.
+    fn hub(&mut self, slot: u8, ports: u8) -> usize {
+        let d = self.x.device(slot).unwrap();
+        let ep = InEndpoint {
+            dci: 3,
+            ring: self.x.ring_for(d).unwrap(),
+            mps: 1,
+            pending: Vec::new(),
+            stalled: false,
+        };
+        self.x.hubs.push(Some(Hub {
+            slot,
+            ports,
+            super_speed: false,
+            ep,
+            tries: vec![0; ports as usize + 1],
+        }));
+        self.x.hubs.len() - 1
     }
 
     fn transfer(&mut self, slot: u8, dci: u8, at: u64, cc: u32) {
@@ -923,4 +945,21 @@ fn one_look_at_a_port_says_what_is_on_it_and_acknowledges_what_changed() {
     // Nothing on it, nothing changed.
     f.x.regs.w32(at, 0);
     assert!(!f.x.sample_port(1));
+}
+
+#[test]
+fn a_hub_just_plugged_in_is_handed_over_to_be_walked_port_by_port() {
+    let mut f = fake(64 * 1024);
+    f.device(3);
+    let h = f.hub(3, 4);
+    assert_eq!(f.x.hub_ports(h), 4);
+    assert_eq!(f.x.hub_ports(h + 1), 0, "a hub that is not there has none");
+    // `hub_start` leaves the walk to the caller, with how long its ports
+    // need before they are worth reading.
+    f.x.fresh_hubs.push((h, Duration::from_millis(100)));
+    assert_eq!(f.x.take_fresh_hubs(), [(h, Duration::from_millis(100))]);
+    assert!(
+        f.x.take_fresh_hubs().is_empty(),
+        "handed over once, or the walk runs for ever"
+    );
 }
