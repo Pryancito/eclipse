@@ -244,6 +244,61 @@ fn an_exec_whose_caller_is_already_dying_kills_nobody() {
     );
 }
 
+/// Two threads of one process in `execve` at once, both past the dying
+/// check: only the one that claimed the exec kills. The other must not kill
+/// the winner -- each used to kill the other, both gave up, and the process
+/// ended with an exit status of 0 nobody asked for -- and it gives up only
+/// once the winner's kill has reached it.
+#[test]
+fn of_two_execs_at_once_only_the_one_that_claimed_it_kills() {
+    extern crate std;
+    let proc = a_process_with(43_398, 2);
+    let threads = proc.threads();
+    let token = a_token(&proc);
+    // threads[0] is the winner, inside its own `de_thread` with the claim.
+    assert!(proc.linux().claim_exec());
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (proc2, loser) = (proc.clone(), threads[1].clone());
+    std::thread::spawn(move || {
+        let _ = tx.send(async_std::task::block_on(de_thread(&loser, &proc2, &token)));
+    });
+    std::thread::sleep(core::time::Duration::from_millis(50));
+    assert_ne!(
+        threads[0].state(),
+        ThreadState::Dying,
+        "the exec that came second killed the one that claimed it"
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "the exec that came second went back to its program before it was killed"
+    );
+    // The winner's kill lands.
+    zircon_object::task::Task::kill(threads[1].as_ref());
+    let got = rx
+        .recv_timeout(core::time::Duration::from_secs(5))
+        .expect("the killed loser never gave up");
+    assert_eq!(got, Err(LxError::EAGAIN));
+    proc.linux().release_exec();
+}
+
+/// The claim is given back when `de_thread` ends, so the next `execve` of
+/// the same process (the new image's own) can claim it again.
+#[test]
+fn an_exec_gives_its_claim_back() {
+    let proc = a_process_with(43_389, 1);
+    let caller = proc.threads()[0].clone();
+    let token = a_token(&proc);
+    assert_eq!(
+        async_std::task::block_on(de_thread(&caller, &proc, &token)),
+        Ok(())
+    );
+    assert!(
+        proc.linux().claim_exec(),
+        "the claim was kept after the exec"
+    );
+}
+
 /// The ordinary case: a shell forks and execs, single-threaded, and there is
 /// nothing to kill and nothing to wait for. Returning the caller here would
 /// make every `execve` in the system wait for the death of the thread doing
