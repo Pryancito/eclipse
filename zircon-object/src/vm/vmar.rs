@@ -4306,3 +4306,8 @@ mod user_limit_tests;
 
 #[cfg(test)]
 mod mapping_lookup_tests;
+
+/// What `mprotect` and DONTNEED do to a range with a hole, and to one that
+/// reaches into a child VMAR.
+#[cfg(test)]
+mod span_recursion_tests;

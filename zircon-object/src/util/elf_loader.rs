@@ -1860,6 +1860,168 @@ mod tests {
         assert_eq!(&got, b"0123456789abcdef");
     }
 
+    // ---- borrowing a segment from the image, and copying it ----
+    //
+    // Every test from here to the end of this block answers a mutant of
+    // `make_vmo_from_image` / `copy_segment` that the suite let live: the
+    // borrow path of `execve` had one test, and it took the one road where
+    // every guard says yes.
+
+    /// An image of `pages` pages whose byte at `at` is `at`'s low byte, so a
+    /// copy that starts or stops at the wrong place reads a byte that says
+    /// where it came from.
+    fn image_of(pages: usize, marks: &[usize]) -> Arc<VmObject> {
+        let vmo = VmObject::new_paged(pages);
+        for &at in marks {
+            vmo.write(at, &[at as u8]).unwrap();
+        }
+        vmo
+    }
+
+    /// ELF requires `p_offset ≡ p_vaddr (mod PAGE_SIZE)`; a segment that
+    /// breaks it cannot be borrowed, because the file page and the address
+    /// page do not line up and the borrower would show the wrong bytes.
+    /// It is copied instead -- and the copy is what the process runs, so the
+    /// bytes matter as much as the decision.
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    #[test]
+    fn a_segment_whose_offset_and_address_disagree_mod_a_page_is_copied_not_borrowed() {
+        let mut img = Image::elf64();
+        img.phoff(64);
+        img.phnum(1);
+        // 0x2040 into the file, page offset 0: they disagree by 0x40.
+        img.program_header(64, PT_LOAD, 0x2040, 0x2000, (0x20, 0x20));
+        img.shown(120);
+        let elf = parse_checked_elf_in(img.bytes(), 0x3000).unwrap();
+        let file = image_of(3, &[0x2040, 0x205f]);
+        let ph = elf.program_iter().next().unwrap();
+
+        let (vmo, borrowed) = make_vmo_from_image(&elf, &file, ph).unwrap();
+        assert!(!borrowed, "a misaligned segment must not borrow the image");
+        let mut got = [0u8; 0x20];
+        vmo.read(0, &mut got).unwrap();
+        assert_eq!(got[0], 0x40, "the copy did not start at p_offset");
+        assert_eq!(got[0x1f], 0x5f, "the copy did not end at p_offset+p_filesz");
+    }
+
+    /// A segment whose file bytes run past the end of the image is not a
+    /// segment: borrowing it would hand the process pages the file never had.
+    /// The borrow path falls back to a copy, and the copy refuses.
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    #[test]
+    fn a_segment_that_runs_past_the_end_of_the_image_is_refused() {
+        let mut img = Image::elf64();
+        img.phoff(64);
+        img.phnum(1);
+        // 0x2000 + 0x2000 = 0x4000, past a 0x3000-byte file.
+        img.program_header(64, PT_LOAD, 0x2000, 0x2000, (0x2000, 0x2000));
+        img.shown(120);
+        let elf = parse_checked_elf_in(img.bytes(), 0x4000).unwrap();
+        let file = image_of(3, &[]);
+        let ph = elf.program_iter().next().unwrap();
+
+        assert_eq!(
+            make_vmo_from_image(&elf, &file, ph).err(),
+            Some(ZxError::INVALID_ARGS),
+        );
+    }
+
+    /// And one that ends on the image's last byte is still inside it. The
+    /// bound is the end, not the last page boundary below it: a binary whose
+    /// final segment reaches the end of the file is the common case, not an
+    /// edge one.
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    #[test]
+    fn a_segment_that_ends_on_the_images_last_byte_is_copied() {
+        let mut img = Image::elf64();
+        img.phoff(64);
+        img.phnum(1);
+        // Misaligned on purpose, so this goes down the copy path: 0x2040 +
+        // 0xfc0 = 0x3000, exactly the end of a 3-page file.
+        img.program_header(64, PT_LOAD, 0x2040, 0x2000, (0xfc0, 0xfc0));
+        img.shown(120);
+        let elf = parse_checked_elf_in(img.bytes(), 0x3000).unwrap();
+        let file = image_of(3, &[0x2040, 0x2fff]);
+        let ph = elf.program_iter().next().unwrap();
+
+        let (vmo, borrowed) = make_vmo_from_image(&elf, &file, ph).unwrap();
+        assert!(!borrowed);
+        let mut got = [0u8; 1];
+        vmo.read(0xfbf, &mut got).unwrap();
+        assert_eq!(got[0], 0xff, "the last byte of the file was not copied");
+    }
+
+    /// A segment larger than the copy buffer is copied in more than one go,
+    /// and the second go starts where the first stopped. With one round the
+    /// loop's bounds are all the same number, so nothing says which of them
+    /// the copy counts by.
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    #[test]
+    fn a_segment_bigger_than_the_copy_buffer_is_copied_whole() {
+        const FILE_SZ: usize = 0x11000; // 68 KiB: one buffer and a bit
+        let mut img = Image::elf64();
+        img.phoff(64);
+        img.phnum(1);
+        img.program_header(
+            64,
+            PT_LOAD,
+            0x1040,
+            0x1000,
+            (FILE_SZ as u64, FILE_SZ as u64),
+        );
+        img.shown(120);
+        let file_len = 0x1040 + FILE_SZ;
+        let elf = parse_checked_elf_in(img.bytes(), file_len).unwrap();
+        // The three bytes that say where each round started and stopped: the
+        // first byte, the one just past the 64 KiB buffer, and the last.
+        let marks = [0x1040, 0x1040 + 0x10000, 0x1040 + FILE_SZ - 1];
+        let file = image_of(pages(file_len), &marks);
+        let ph = elf.program_iter().next().unwrap();
+
+        let (vmo, borrowed) = make_vmo_from_image(&elf, &file, ph).unwrap();
+        assert!(!borrowed);
+        for (i, &at) in marks.iter().enumerate() {
+            let mut got = [0u8; 1];
+            vmo.read(at - 0x1040, &mut got).unwrap();
+            assert_eq!(
+                got[0], at as u8,
+                "mark {} ({:#x} into the file) was not copied",
+                i, at,
+            );
+        }
+    }
+
+    /// When the head itself holds the segment's bytes the copy comes from the
+    /// head, not from the file -- including when the segment ends on the
+    /// head's very last byte. Here the two sources disagree, so the test says
+    /// which one was read.
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    #[test]
+    fn a_segment_the_head_holds_to_its_last_byte_is_copied_from_the_head() {
+        let mut img = Image::elf64();
+        img.phoff(64);
+        img.phnum(1);
+        // The segment's bytes ARE the program header: 56 bytes at offset 64,
+        // ending at 120, which is every byte the loader is shown. Its address
+        // is page-aligned and its offset is not, so this takes the copy path.
+        img.program_header(64, PT_LOAD, 64, 0x1000, (56, 56));
+        img.shown(120);
+        let elf = parse_checked_elf_in(img.bytes(), 0x2000).unwrap();
+        // The file says something else at those bytes; the head must win.
+        let file = image_of(2, &[64, 119]);
+        let ph = elf.program_iter().next().unwrap();
+
+        let (vmo, borrowed) = make_vmo_from_image(&elf, &file, ph).unwrap();
+        assert!(!borrowed);
+        let mut got = [0u8; 56];
+        vmo.read(0, &mut got).unwrap();
+        assert_eq!(
+            &got[..],
+            &img.bytes()[64..120],
+            "the segment was read from the file, not from the head that holds it",
+        );
+    }
+
     #[test]
     fn a_program_header_entry_smaller_than_the_struct_the_parser_reads_is_refused() {
         let mut img = Image::elf64();

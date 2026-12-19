@@ -1825,6 +1825,61 @@ mod tests {
         );
     }
 
+    /// WHEN the sweep fires, which the test above does not measure: it
+    /// asserts only that the table ends up no bigger than one sweep's worth,
+    /// and a table that sweeps on every single insert satisfies that too.
+    /// Here the size is checked after every insert, so the threshold is
+    /// measured from both sides -- it sweeps when the table REACHES it, and
+    /// the next threshold is the one computed from what survived, not the
+    /// floor of a `min` that would sweep again two inserts later.
+    #[test]
+    fn the_table_sweeps_when_it_reaches_its_threshold_and_not_a_moment_before() {
+        let mut table = FutexTable::default();
+        let words: &'static [AtomicI32] = Box::leak(
+            (0..3 * FUTEX_TABLE_MIN_SWEEP)
+                .map(|_| AtomicI32::new(0))
+                .collect(),
+        );
+        let key = |w: &AtomicI32| w as *const _ as usize;
+
+        // Every futex here is idle and let go at once, so a sweep keeps none
+        // of them and its effect on the size is unmistakable.
+        for (n, word) in words.iter().enumerate().take(FUTEX_TABLE_MIN_SWEEP) {
+            drop(table.get_or_create_dropping_swept(key(word), || Futex::new(word)));
+            assert_eq!(
+                table.len(),
+                n + 1,
+                "the table swept at {} entries, below its threshold of {}",
+                n + 1,
+                FUTEX_TABLE_MIN_SWEEP,
+            );
+        }
+
+        // The call that finds the table AT the threshold sweeps it first, and
+        // then inserts: one entry left, not one more than the threshold.
+        let crossing = &words[FUTEX_TABLE_MIN_SWEEP];
+        drop(table.get_or_create_dropping_swept(key(crossing), || Futex::new(crossing)));
+        assert_eq!(
+            table.len(),
+            1,
+            "the table did not sweep on reaching {} entries",
+            FUTEX_TABLE_MIN_SWEEP,
+        );
+
+        // Nothing survived, so the new threshold is the floor again -- not
+        // twice the single entry that is left.
+        for n in 1..FUTEX_TABLE_MIN_SWEEP {
+            let word = &words[FUTEX_TABLE_MIN_SWEEP + n];
+            drop(table.get_or_create_dropping_swept(key(word), || Futex::new(word)));
+            assert_eq!(
+                table.len(),
+                n + 1,
+                "the table swept again at {} entries, below the floor",
+                n + 1,
+            );
+        }
+    }
+
     /// A sweep keeps the futexes that still matter: one a caller holds, one
     /// with a waiter on its queue, and one a thread owns with nobody
     /// waiting. An idle one is replaced by a fresh object after the sweep.
