@@ -7202,6 +7202,20 @@ pub enum AtomicError {
 /// `drm_mode_modeinfo` of the panel's mode or one its driver can set
 /// ([`panel_mode`]), source rects fit the
 /// framebuffer, and mode/active changes carry `ALLOW_MODESET`.
+/// `drm_mode_equal` on two `drm_mode_modeinfo` blobs: the clock, every
+/// horizontal and vertical timing (skew and vscan included) and the flags.
+/// `vrefresh`, `type` and `name` are not compared, as in Linux. A blob that
+/// is not one modeinfo is never equal.
+fn modeinfo_timings_equal(a: &[u8], b: &[u8]) -> bool {
+    const MODEINFO_LEN: usize = 68;
+    if a.len() != MODEINFO_LEN || b.len() != MODEINFO_LEN {
+        return false;
+    }
+    // clock(4) h*(5 x u16) v*(5 x u16) = bytes 0..24; vrefresh 24..28;
+    // flags 28..32.
+    a[0..24] == b[0..24] && a[28..32] == b[28..32]
+}
+
 pub fn atomic_commit(
     upd: &AtomicUpdate,
     test_only: bool,
@@ -7257,7 +7271,17 @@ pub fn atomic_commit(
             let vdisplay = u16::from_ne_bytes([data[14], data[15]]) as u32;
             let hz = u32::from_ne_bytes([data[24], data[25], data[26], data[27]]);
             let (w, h) = panel_mode().ok_or(AtomicError::Device)?;
-            if needs_modeset(hdisplay, vdisplay) {
+            // `mode_changed` (`drm_atomic_helper_check_modeset`): the new
+            // mode is not `drm_mode_equal` to the one committed, or there
+            // was none. Only "no mode -> a mode" counted here, so a commit
+            // that went from one mode to another (another size, another
+            // refresh rate) without ALLOW_MODESET passed the check below
+            // and the driver was told to change the mode anyway.
+            mode_change =
+                get_blob(cur.mode_blob_id).is_none_or(|old| !modeinfo_timings_equal(&old, &data));
+            // A modeset the flag check below refuses is not tried on the
+            // driver either, not even as a test.
+            if needs_modeset(hdisplay, vdisplay) && (allow_modeset || !mode_change) {
                 // Only a driver that does real modesets (nvkms) can take it.
                 let fb = upd.plane_fb_id.unwrap_or_else(crtc_fb);
                 if let Err(why) = set_mode(hdisplay, vdisplay, hz, fb, true) {
@@ -7267,7 +7291,6 @@ pub fn atomic_commit(
                 }
                 modeset = Some((hdisplay, vdisplay, hz, fb));
             }
-            mode_change = cur.mode_blob_id == 0;
         } else {
             mode_change = cur.mode_blob_id != 0;
         }
