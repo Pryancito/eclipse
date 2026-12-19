@@ -39,9 +39,14 @@ use zircon_object::vm::{VmObject, PAGE_SIZE};
 use zircon_object::ZxError;
 
 mod emulate;
-mod state;
 pub use super::kvm_common::IoEventFdArgs;
 use super::kvm_common::{self, IoEvent, Slot};
+/// The state-ioctl layouts and the capability and routing tables: declared
+/// in `fs` too, so the host build has them and their tests run (see
+/// `fs::kvm_state`).
+use crate::fs::kvm_state as state;
+pub use crate::fs::kvm_tables::MAX_VCPUS;
+use crate::fs::kvm_tables::{self as tables, default_routes, Route, MAX_ROUTES};
 use emulate::Pending;
 
 /// The ioctl numbers (`KVMIO` = 0xAE).
@@ -114,66 +119,11 @@ pub const API_VERSION: usize = 12;
 pub const VCPU_MMAP_SIZE: usize = 2 * PAGE_SIZE;
 const PIO_OFFSET: usize = PAGE_SIZE;
 
-/// The most vCPUs one VM may have (`KVM_CAP_NR_VCPUS`/`MAX_VCPUS`).
-pub const MAX_VCPUS: usize = 64;
 /// The most memory slots (`KVM_CAP_NR_MEMSLOTS`).
 pub use super::kvm_common::MAX_SLOTS;
 
-/// `KVM_CAP_*` this kernel answers yes to (and with what).
-///
-/// Both in-kernel irqchips are there: the full one (`KVM_CREATE_IRQCHIP`,
-/// QEMU's default `kernel-irqchip=on`: local APICs ([`lapic`]), PICs,
-/// IOAPIC and PIT here, [`super::x86_irqchip`]) and the split one
-/// (`KVM_ENABLE_CAP(KVM_CAP_SPLIT_IRQCHIP)`, `kernel-irqchip=split`: only
-/// the local APICs here). QEMU's `kernel-irqchip=off` is refused by QEMU
-/// itself ("KVM does not support userspace APIC").
-fn check_extension(cap: usize) -> usize {
-    match cap {
-        0 => 1,                   // IRQCHIP
-        3 => 1,                   // USER_MEMORY
-        4 => 1,                   // SET_TSS_ADDR
-        7 => 1,                   // EXT_CPUID
-        9 => MAX_VCPUS,           // NR_VCPUS
-        10 => MAX_SLOTS as usize, // NR_MEMSLOTS
-        14 => 1,                  // MP_STATE
-        21 => 1,                  // DESTROY_MEMORY_REGION_WORKS
-        25 => MAX_ROUTES,         // IRQ_ROUTING (how many GSIs)
-        32 => 1,                  // IRQFD
-        33 => 1,                  // PIT2
-        35 => 1,                  // PIT_STATE2
-        24 => 1,                  // REINJECT_CONTROL
-        30 => 1,                  // JOIN_MEMORY_REGIONS_WORKS
-        31 => MCE_BANKS as usize, // MCE
-        36 => 1,                  // IOEVENTFD
-        37 => 1,                  // SET_IDENTITY_MAP_ADDR
-        39 => 1,                  // ADJUST_CLOCK
-        40 => 1,                  // INTERNAL_ERROR_DATA
-        41 => 1,                  // VCPU_EVENTS
-        50 => 1,                  // DEBUGREGS
-        51 => 1,                  // X86_ROBUST_SINGLESTEP
-        55 => 1,                  // XSAVE
-        56 => 1,                  // XCRS
-        61 => 1,                  // GET_TSC_KHZ
-        66 => MAX_VCPUS,          // MAX_VCPUS
-        77 => 1,                  // SIGNAL_MSI
-        81 => 1,                  // READONLY_MEM
-        121 => 1,                 // SPLIT_IRQCHIP
-        122 => 1,                 // IOEVENTFD_ANY_LENGTH
-        _ => 0,
-    }
-}
-
 /// The bytes of `struct kvm_irqchip`.
 const IRQCHIP_SIZE: usize = 520;
-
-/// GSIs a routing table may name (`KVM_MAX_IRQ_ROUTES`).
-const MAX_ROUTES: usize = 4096;
-
-/// Machine-check banks a guest may have (`KVM_MAX_MCE_BANKS`).
-const MCE_BANKS: u64 = 32;
-/// `MCG_CTL_P | MCG_SER_P`: what `KVM_X86_SETUP_MCE` accepts beyond the
-/// bank count, as KVM.
-const MCE_CAP_SUPPORTED: u64 = (1 << 8) | (1 << 24);
 
 // ------------------------------------------------------------- /dev/kvm
 
@@ -243,12 +193,12 @@ impl rcore_fs::vfs::INode for KvmDev {
 pub fn kvm_dev_ioctl(cmd: u32, arg: usize) -> LxResult<usize> {
     match cmd {
         ioc::GET_API_VERSION => Ok(API_VERSION),
-        ioc::CHECK_EXTENSION => Ok(check_extension(arg)),
+        ioc::CHECK_EXTENSION => Ok(tables::check_extension(arg, MAX_SLOTS as usize)),
         ioc::GET_VCPU_MMAP_SIZE => Ok(VCPU_MMAP_SIZE),
         ioc::GET_SUPPORTED_CPUID => write_cpuid2(arg, &supported_cpuid()),
         ioc::GET_MSR_INDEX_LIST => write_msr_list(arg, SAVED_MSRS),
         ioc::X86_GET_MCE_CAP_SUPPORTED => {
-            UserOutPtr::<u64>::from(arg).write(MCE_CAP_SUPPORTED | MCE_BANKS)?;
+            UserOutPtr::<u64>::from(arg).write(tables::mce_cap_supported())?;
             Ok(0)
         }
         _ => Err(LxError::ENOTTY),
@@ -443,36 +393,10 @@ struct Chips {
     ioapic: Ioapic,
 }
 
-/// One destination of a GSI (`struct kvm_irq_routing_entry`).
-#[derive(Clone, Copy)]
-enum Route {
-    /// `KVM_IRQ_ROUTING_MSI`: address, data.
-    Msi(u64, u32),
-    /// `KVM_IRQ_ROUTING_IRQCHIP` to a PIC pin (0-15).
-    Pic(u8),
-    /// `KVM_IRQ_ROUTING_IRQCHIP` to an IOAPIC pin.
-    Ioapic(u8),
-}
-
 /// Who drives a chip pin (each pin is the OR of its sources).
 const SRC_USER: u32 = 1 << 0;
 const SRC_PIT: u32 = 1 << 1;
 const SRC_IRQFD: u32 = 1 << 2;
-
-/// KVM's routing after `KVM_CREATE_IRQCHIP`: GSI n to PIC pin n (below 16)
-/// and to IOAPIC pin n.
-fn default_routes() -> BTreeMap<u32, Vec<Route>> {
-    (0..super::x86_irqchip::IOAPIC_PINS as u32)
-        .map(|g| {
-            let mut r = Vec::new();
-            if g < 16 {
-                r.push(Route::Pic(g as u8));
-            }
-            r.push(Route::Ioapic(g as u8));
-            (g, r)
-        })
-        .collect()
-}
 
 /// `KVM_CREATE_VM`: machine type 0 only.
 pub fn create_vm(kind: usize) -> LxResult<Arc<VmFd>> {
@@ -783,12 +707,7 @@ impl VmFd {
     /// level-triggered route of one of its pins sends it.
     fn ioapic_handles(&self, vector: u8) -> bool {
         let pins = self.ioapic_pins.load(Ordering::Relaxed);
-        self.routes.lock().range(..pins).any(|(_, r)| {
-            r.iter().any(|r| match *r {
-                Route::Msi(_, d) => d & (1 << 15) != 0 && d as u8 == vector,
-                _ => false,
-            })
-        })
+        tables::eoi_to_user(&self.routes.lock(), pins, vector)
     }
 
     /// `KVM_IRQFD`, with the eventfd its `fd` names already looked up.
@@ -864,7 +783,7 @@ impl VmFd {
     /// The VM ioctls that need no fd table.
     fn vm_ioctl(&self, cmd: u32, arg: usize) -> LxResult<usize> {
         match cmd {
-            ioc::CHECK_EXTENSION => Ok(check_extension(arg)),
+            ioc::CHECK_EXTENSION => Ok(tables::check_extension(arg, MAX_SLOTS as usize)),
             ioc::GET_DIRTY_LOG => self.dirty_log(arg),
             ioc::ENABLE_CAP => {
                 // `struct kvm_enable_cap { u32 cap; u32 flags; u64 args[4];
@@ -894,32 +813,7 @@ impl VmFd {
                 }
                 let words: Vec<u32> =
                     UserInPtr::<u32>::from(arg + 8).read_array(nr as usize * 12)?;
-                let full = self.full();
-                let mut routes: BTreeMap<u32, Vec<Route>> = BTreeMap::new();
-                for e in words.chunks(12) {
-                    let (gsi, ty) = (e[0], e[1]);
-                    if gsi as usize >= MAX_ROUTES {
-                        return Err(LxError::EINVAL);
-                    }
-                    let route = match ty {
-                        // KVM_IRQ_ROUTING_IRQCHIP: irqchip (0 master PIC,
-                        // 1 slave, 2 IOAPIC), pin. With a split irqchip
-                        // those chips are user space's: nothing to do here.
-                        1 if !full => continue,
-                        1 => match (e[4], e[5]) {
-                            (0, p) if p < 8 => Route::Pic(p as u8),
-                            (1, p) if p < 8 => Route::Pic(p as u8 + 8),
-                            (2, p) if (p as usize) < super::x86_irqchip::IOAPIC_PINS => {
-                                Route::Ioapic(p as u8)
-                            }
-                            _ => return Err(LxError::EINVAL),
-                        },
-                        // KVM_IRQ_ROUTING_MSI: address_lo, address_hi, data.
-                        2 => Route::Msi(e[4] as u64 | (e[5] as u64) << 32, e[6]),
-                        _ => return Err(LxError::EINVAL),
-                    };
-                    routes.entry(gsi).or_default().push(route);
-                }
+                let routes = tables::parse_routes(&words, self.full())?;
                 *self.routes.lock() = routes;
                 Ok(0)
             }
@@ -2164,8 +2058,7 @@ impl VcpuFd {
             }
             ioc::X86_SETUP_MCE => {
                 let cap: u64 = UserInPtr::<u64>::from(arg).read()?;
-                let banks = cap & 0xff;
-                if banks == 0 || banks > MCE_BANKS || cap & !(MCE_CAP_SUPPORTED | 0xff) != 0 {
+                if !tables::mce_cap_ok(cap) {
                     return Err(LxError::EINVAL);
                 }
                 self.with(|st| {

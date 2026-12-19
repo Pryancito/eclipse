@@ -228,8 +228,14 @@ pub struct PciPlace {
 
 /// Whether `width` bytes at `offset` are an access the configuration space
 /// takes: 1, 2 or 4 bytes, aligned to them, in its first 256 bytes.
+///
+/// The offset comes from a driver in a process, straight off a syscall, so
+/// the end of the access is not added up: `offset + width` wraps round for
+/// an offset near the end of memory, and `usize::MAX` then reads as an
+/// offset inside the space (and panics a kernel built with overflow checks
+/// on). `256 - width` never underflows, `width` being 1, 2 or 4.
 fn in_space(offset: usize, width: usize) -> bool {
-    matches!(width, 1 | 2 | 4) && offset.is_multiple_of(width) && offset + width <= 256
+    matches!(width, 1 | 2 | 4) && offset.is_multiple_of(width) && offset <= 256 - width
 }
 
 /// Why a write to a function's configuration space was refused.
@@ -3003,3 +3009,6 @@ mod tests {
         assert!(find(VIRTIO_NET, 1).is_none());
     }
 }
+
+#[cfg(test)]
+mod policy_tests;

@@ -2226,6 +2226,9 @@ mod access_tests;
 #[cfg(all(test, feature = "libos"))]
 mod copy_tests;
 
+#[cfg(all(test, feature = "libos"))]
+mod narrow_array_tests;
+
 #[cfg(kani)]
 mod kani_proofs;
 

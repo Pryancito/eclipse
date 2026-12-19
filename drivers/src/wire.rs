@@ -1006,4 +1006,241 @@ mod tests {
         let mapped: Ipv6Address = Ipv4Address::new(10, 0, 2, 2).into();
         assert_eq!(format!("{}", mapped), "::ffff:10.0.2.2");
     }
+
+    /// A word on the wire is big-endian, whichever way the machine is:
+    /// these two are what every address here is read and written through.
+    #[test]
+    fn a_word_on_the_wire_is_read_and_written_most_significant_byte_first() {
+        assert_eq!(super::read_u16(&[0x12, 0x34]), 0x1234);
+        assert_eq!(super::read_u16(&[0x00, 0xff]), 0x00ff);
+        assert_eq!(super::read_u16(&[0xff, 0x00]), 0xff00);
+        // A longer slice is read from its front.
+        assert_eq!(super::read_u16(&[0xfe, 0x80, 0xde, 0xad]), 0xfe80);
+        assert_eq!(super::read_u32(&[0x0a, 0x00, 0x02, 0x0f]), 0x0a00_020f);
+        assert_eq!(super::read_u32(&[0, 0, 0, 1]), 1);
+        let mut b = [0xaau8; 4];
+        super::write_u16(&mut b, 0x1234);
+        assert_eq!(b, [0x12, 0x34, 0xaa, 0xaa], "two bytes, and no more");
+    }
+
+    /// The sixteen bytes of an IPv6 address, as they go on the wire and as
+    /// its eight words are read off them: `from_parts` and `write_parts`
+    /// are what the kernel hands the stack process, so the order of the
+    /// halves of each word is a thing the two must agree on.
+    #[test]
+    fn an_ipv6_address_is_eight_big_endian_words_over_sixteen_bytes() {
+        let addr = Ipv6Address::new(
+            0xfe80, 0x0001, 0x0203, 0x0405, 0x0607, 0x0809, 0x0a0b, 0x0c0d,
+        );
+        assert_eq!(
+            addr.as_bytes(),
+            [
+                0xfe, 0x80, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b,
+                0x0c, 0x0d
+            ]
+        );
+        let mut parts = [0u16; 8];
+        addr.write_parts(&mut parts);
+        assert_eq!(
+            parts,
+            [0xfe80, 0x0001, 0x0203, 0x0405, 0x0607, 0x0809, 0x0a0b, 0x0c0d]
+        );
+        assert_eq!(Ipv6Address::from_parts(&parts), addr);
+        assert_eq!(Ipv6Address::from_bytes(addr.as_bytes()), addr);
+        // The words go in at the front of a longer slice, and nothing of
+        // the address is lost on the way round.
+        let mut wide = [0xdeadu16; 10];
+        addr.write_parts(&mut wide);
+        assert_eq!(wide[8..], [0xdead, 0xdead]);
+    }
+
+    /// The solicited-node address of a unicast one: `ff02::1:ff` and the
+    /// last three bytes of the address (RFC 4291 2.7.1). A neighbour
+    /// discovery that joined the wrong group hears nothing, so the bytes
+    /// are the test, not the prefix constant.
+    #[test]
+    fn a_solicited_node_address_is_the_prefix_and_the_last_three_bytes() {
+        let addr = Ipv6Address::new(0xfe80, 0, 0, 0, 0x5054, 0x00ff, 0xfe12, 0x3456);
+        assert_eq!(
+            addr.solicited_node().as_bytes(),
+            [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0xff, 0x12, 0x34, 0x56]
+        );
+        // The byte at 12 is the prefix's `ff`, not the address's: only
+        // bytes 13, 14 and 15 come from the address.
+        let other = Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0xabcd, 0xef01);
+        assert_eq!(
+            other.solicited_node().as_bytes(),
+            [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0xff, 0xcd, 0xef, 0x01]
+        );
+        assert_eq!(
+            format!("{}", other.solicited_node()),
+            "ff02::1:ffcd:ef01",
+            "the group a host joins, as `ip maddr` shows it"
+        );
+        // Two addresses that share their last 24 bits share the group.
+        let same = Ipv6Address::new(0xfd00, 0, 0, 0, 0, 0, 0x99cd, 0xef01);
+        assert_eq!(same.solicited_node(), other.solicited_node());
+    }
+
+    /// An IPv4 address written as an IPv6 one is `::ffff:a.b.c.d`, and
+    /// nothing else is: the twelve bytes before it must be exactly that,
+    /// or an address of the wrong family goes back as an IPv4 one.
+    #[test]
+    fn only_the_ipv4_mapped_prefix_makes_an_ipv6_address_an_ipv4_one() {
+        let mapped =
+            Ipv6Address::from_bytes(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 2, 15]);
+        assert!(mapped.is_ipv4_mapped());
+        assert_eq!(mapped.as_ipv4(), Some(Ipv4Address::new(10, 0, 2, 15)));
+        assert_eq!(Ipv6Address::from(Ipv4Address::new(10, 0, 2, 15)), mapped);
+        // One byte of the prefix wrong, at either end of it, and it is not
+        // a mapped address.
+        for at in 0..12usize {
+            let mut bytes = *mapped.as_bytes().first_chunk::<16>().unwrap();
+            bytes[at] ^= 0xff;
+            let odd = Ipv6Address::from_bytes(&bytes);
+            assert!(!odd.is_ipv4_mapped(), "byte {} of the prefix", at);
+            assert_eq!(odd.as_ipv4(), None);
+        }
+        // `::ffff:0:0/96` is the prefix; `::ff00:0:0` and `::1` are not.
+        assert_eq!(Ipv6Address::LOOPBACK.as_ipv4(), None);
+        assert_eq!(Ipv6Address::UNSPECIFIED.as_ipv4(), None);
+        // An address inside the prefix whose last four bytes are zero is
+        // still mapped: it is `0.0.0.0`.
+        let zero = Ipv6Address::from_bytes(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0]);
+        assert_eq!(zero.as_ipv4(), Some(Ipv4Address::UNSPECIFIED));
+    }
+
+    /// A route holds another only when its prefix is the shorter one and
+    /// covers it: a longer prefix never holds a shorter, however much of
+    /// the address they share, and no block of one family holds one of the
+    /// other.
+    #[test]
+    fn a_network_holds_another_only_when_its_prefix_is_the_shorter_one() {
+        let ten = Ipv4Cidr::new(Ipv4Address::new(10, 0, 0, 0), 8);
+        let two = Ipv4Cidr::new(Ipv4Address::new(10, 0, 2, 0), 24);
+        assert!(ten.contains_subnet(&two));
+        assert!(!two.contains_subnet(&ten), "a /24 holds no /8");
+        // Equal prefixes: a block holds itself and no sibling.
+        assert!(two.contains_subnet(&two));
+        assert!(!two.contains_subnet(&Ipv4Cidr::new(Ipv4Address::new(10, 0, 3, 0), 24)));
+        // A block outside it, with the same prefix length as one inside.
+        assert!(!ten.contains_subnet(&Ipv4Cidr::new(Ipv4Address::new(11, 0, 2, 0), 24)));
+        // The default route holds every block, itself included.
+        let all = Ipv4Cidr::new(Ipv4Address::UNSPECIFIED, 0);
+        assert!(all.contains_subnet(&two));
+        assert!(all.contains_subnet(&all));
+        assert!(!two.contains_subnet(&all));
+
+        let fd = Ipv6Cidr::new(Ipv6Address::new(0xfd00, 0, 0, 0, 0, 0, 0, 0), 8);
+        let fd64 = Ipv6Cidr::new(Ipv6Address::new(0xfd00, 0, 0, 1, 0, 0, 0, 0), 64);
+        assert!(fd.contains_subnet(&fd64));
+        assert!(!fd64.contains_subnet(&fd));
+        assert!(!fd.contains_subnet(&Ipv6Cidr::new(
+            Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 0),
+            64
+        )));
+
+        // Across the families nothing holds anything, whichever way round.
+        let v4: IpCidr = two.into();
+        let v6: IpCidr = fd64.into();
+        assert!(!v4.contains_subnet(&v6));
+        assert!(!v6.contains_subnet(&v4));
+        assert!(v4.contains_subnet(&Ipv4Cidr::new(Ipv4Address::new(10, 0, 2, 0), 25).into()));
+        assert!(IpCidr::from(ten).contains_subnet(&v4));
+        // An address of the other family is in no block of this one, and
+        // the unspecified address is in none at all: it is both families.
+        assert!(!v4.contains_addr(&IpAddress::Ipv6(Ipv6Address::LOOPBACK)));
+        assert!(!v6.contains_addr(&IpAddress::v4(10, 0, 2, 2)));
+        assert!(!v4.contains_addr(&IpAddress::Unspecified));
+        assert!(!IpCidr::from(all).contains_addr(&IpAddress::Unspecified));
+        assert!(v4.contains_addr(&IpAddress::v4(10, 0, 2, 2)));
+    }
+
+    /// Whose a socket is: an endpoint is specified only with both an
+    /// address and a port, and the address a `bind` to nothing gives back
+    /// keeps the family it was asked of.
+    #[test]
+    fn an_endpoint_is_specified_only_with_an_address_and_a_port() {
+        assert!(IpEndpoint::new(IpAddress::v4(10, 0, 2, 2), 80).is_specified());
+        assert!(!IpEndpoint::new(IpAddress::v4(10, 0, 2, 2), 0).is_specified());
+        assert!(!IpEndpoint::new(IpAddress::v4(0, 0, 0, 0), 80).is_specified());
+        assert!(!IpEndpoint::new(IpAddress::Unspecified, 80).is_specified());
+        assert!(!IpEndpoint::UNSPECIFIED.is_specified());
+        assert!(!IpEndpoint::from(80).is_specified(), "a port by itself");
+        assert!(IpEndpoint::from((Ipv4Address::new(10, 0, 2, 2), 80)).is_specified());
+        // `::` is as unspecified as `0.0.0.0`.
+        assert!(!IpEndpoint::new(IpAddress::Ipv6(Ipv6Address::UNSPECIFIED), 80).is_specified());
+        assert!(IpEndpoint::new(IpAddress::Ipv6(Ipv6Address::LOOPBACK), 80).is_specified());
+
+        // The unspecified address of each family, which is what a socket
+        // bound to no address of that family answers with.
+        assert_eq!(
+            IpAddress::v4(10, 0, 2, 2).as_unspecified(),
+            IpAddress::Ipv4(Ipv4Address::UNSPECIFIED)
+        );
+        assert_eq!(
+            IpAddress::Ipv6(Ipv6Address::LOOPBACK).as_unspecified(),
+            IpAddress::Ipv6(Ipv6Address::UNSPECIFIED)
+        );
+        assert_eq!(
+            IpAddress::Unspecified.as_unspecified(),
+            IpAddress::Unspecified,
+            "neither family, and it stays neither"
+        );
+        assert!(IpAddress::v4(10, 0, 2, 2).as_unspecified().is_unspecified());
+        assert_eq!(
+            format!("{}", IpAddress::v4(1, 2, 3, 4).as_unspecified()),
+            "0.0.0.0"
+        );
+        assert_eq!(
+            format!(
+                "{}",
+                IpAddress::Ipv6(Ipv6Address::LOOPBACK).as_unspecified()
+            ),
+            "::"
+        );
+    }
+
+    /// The two bits of the first octet of an Ethernet address: 0x01 says
+    /// multicast, 0x02 says the address was made up locally. QEMU's
+    /// `52:54:...` is neither; a card that read its own as `02:...` is
+    /// local and still unicast.
+    #[test]
+    fn the_two_flag_bits_of_an_ethernet_address_are_told_apart() {
+        let qemu = EthernetAddress([0x52, 0x54, 0, 0x12, 0x34, 0x56]);
+        assert!(!qemu.is_multicast());
+        assert!(qemu.is_unicast());
+        assert!(
+            qemu.is_local(),
+            "0x52 has the 0x02 bit: QEMU's range is locally administered"
+        );
+        // A real card's, from an assigned OUI: neither bit.
+        let intel = EthernetAddress([0x00, 0x1b, 0x21, 0x12, 0x34, 0x56]);
+        assert!(!intel.is_multicast());
+        assert!(!intel.is_local());
+        assert!(intel.is_unicast());
+
+        let local = EthernetAddress([0x02, 0, 0, 0, 0, 1]);
+        assert!(local.is_local());
+        assert!(!local.is_multicast(), "the other bit");
+        assert!(local.is_unicast());
+
+        let group = EthernetAddress([0x01, 0x00, 0x5e, 0, 0, 1]);
+        assert!(group.is_multicast());
+        assert!(!group.is_local(), "the other bit again");
+        assert!(!group.is_unicast());
+
+        let both = EthernetAddress([0x03, 0, 0, 0, 0, 1]);
+        assert!(both.is_multicast());
+        assert!(both.is_local());
+
+        // Broadcast has both bits set and is not counted as unicast.
+        assert!(EthernetAddress::BROADCAST.is_local());
+        assert!(EthernetAddress::BROADCAST.is_multicast());
+        assert!(!EthernetAddress::BROADCAST.is_unicast());
+        // Only the first octet decides: the rest are the card's.
+        assert!(!EthernetAddress([0, 0, 0, 0, 0, 0x03]).is_multicast());
+        assert!(!EthernetAddress([0, 0, 0, 0, 0, 0x03]).is_local());
+        assert_eq!(EthernetAddress::from_bytes(&qemu.0[..]), qemu);
+    }
 }

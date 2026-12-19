@@ -930,3 +930,165 @@ fn nvkms_is_loaded_where_the_driver_is_and_its_lines_come_back() {
         ["card-for-test: its driver's process did not load nvkms (errno 19)"]
     );
 }
+
+/// A card's capabilities on the link: two flags as words, then the
+/// greatest width and the greatest height, in that order. A width read as
+/// a height is a mode the compositor refuses for no reason it can see, so
+/// the bytes are pinned and not only the round trip.
+#[test]
+fn the_bytes_of_the_capabilities_are_the_flags_then_the_width_then_the_height() {
+    let caps = DrmCaps {
+        has_3d: true,
+        has_cursor: false,
+        max_width: 0x1234,
+        max_height: 0x0567,
+    };
+    let mut bytes = Vec::new();
+    caps_out(&mut Out(&mut bytes), &caps);
+    assert_eq!(
+        bytes,
+        [
+            0x01, 0x00, 0x00, 0x00, // has_3d
+            0x00, 0x00, 0x00, 0x00, // has_cursor
+            0x34, 0x12, 0x00, 0x00, // max_width
+            0x67, 0x05, 0x00, 0x00, // max_height
+        ]
+    );
+    let four = |c: DrmCaps| (c.has_3d, c.has_cursor, c.max_width, c.max_height);
+    assert_eq!(
+        caps_in(&mut In(&bytes)).map(four),
+        Some((true, false, 0x1234, 0x0567))
+    );
+    // A message cut anywhere short of the four words is not one.
+    for n in 0..16usize {
+        assert!(caps_in(&mut In(&bytes[..n])).is_none(), "{} bytes", n);
+    }
+    // Any non-zero word is a flag that is on, as a `bool` on the wire is.
+    let mut odd = bytes.clone();
+    odd[4] = 0xff;
+    assert!(caps_in(&mut In(&odd)).unwrap().has_cursor);
+    // What follows the capabilities is left for the next reader.
+    let mut longer = bytes.clone();
+    longer.extend_from_slice(&[0xaa; 4]);
+    let mut i = In(&longer);
+    assert_eq!(
+        caps_in(&mut i).map(four),
+        Some((true, false, 0x1234, 0x0567))
+    );
+    assert_eq!(i.u32(), Some(0xaaaa_aaaa));
+}
+
+/// A fence list: a count, then twenty-four bytes a fence -- the landing
+/// zone, the semaphore's GPU VA, the payload and the channel. A count
+/// larger than the bytes that follow it is refused, which is what keeps a
+/// driver's message from asking the kernel for a list it cannot have.
+#[test]
+fn a_fence_list_is_a_count_then_twenty_four_bytes_a_fence() {
+    let fences = [
+        Fence {
+            phys: 0x1_0000_2000,
+            gpu_va: 0x7f_0000_3000,
+            payload: 0x44,
+            ctx: 0x55,
+        },
+        Fence {
+            phys: 0x6000,
+            gpu_va: 0x7000,
+            payload: 1,
+            ctx: 2,
+        },
+    ];
+    let mut bytes = Vec::new();
+    fences_out(&mut Out(&mut bytes), &fences);
+    assert_eq!(bytes.len(), 4 + 2 * 24);
+    assert_eq!(
+        bytes[..28],
+        [
+            0x02, 0x00, 0x00, 0x00, // the count
+            0x00, 0x20, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, // phys
+            0x00, 0x30, 0x00, 0x00, 0x7f, 0x00, 0x00, 0x00, // gpu_va
+            0x44, 0x00, 0x00, 0x00, // payload
+            0x55, 0x00, 0x00, 0x00, // ctx
+        ]
+    );
+    assert_eq!(fences_in(&mut In(&bytes)), Some(fences.to_vec()));
+    // An empty list is a count of zero and nothing else.
+    let mut none = Vec::new();
+    fences_out(&mut Out(&mut none), &[]);
+    assert_eq!(none, [0, 0, 0, 0]);
+    assert_eq!(fences_in(&mut In(&none)), Some(vec![]));
+    // A count with too few bytes behind it, by one fence and by one byte.
+    assert_eq!(fences_in(&mut In(&bytes[..4 + 24])), None);
+    assert_eq!(fences_in(&mut In(&bytes[..bytes.len() - 1])), None);
+    assert_eq!(fences_in(&mut In(&[])), None, "not even a count");
+    // A count no message could ever carry is refused without trying.
+    let huge = [0xff, 0xff, 0xff, 0xff];
+    assert_eq!(fences_in(&mut In(&huge)), None);
+    // What follows the list is left for the next reader.
+    let mut longer = bytes.clone();
+    longer.extend_from_slice(&[0xaa; 4]);
+    let mut i = In(&longer);
+    assert_eq!(fences_in(&mut i), Some(fences.to_vec()));
+    assert_eq!(i.u32(), Some(0xaaaa_aaaa));
+}
+
+/// A driver's fence carries the physical address of its landing zone, and
+/// in a kernel built without a driver in a process there is no mapping to
+/// undo, so the address is the one it was given -- the other three fields
+/// go through untouched whichever build it is.
+#[test]
+fn a_fence_carries_the_landing_zone_the_semaphore_the_payload_and_the_channel() {
+    let f = fence_of(0x7f00_1000, 0x200_0000, 7, 9);
+    assert_eq!((f.gpu_va, f.payload, f.ctx), (0x200_0000, 7, 9));
+    #[cfg(not(feature = "process"))]
+    assert_eq!(f.phys, 0x7f00_1000);
+}
+
+/// Lines of text an answer carries: each ended by a newline, and what does
+/// not fit is left out with a last line saying so. The line that would
+/// take the answer past the ceiling is the first one left out, and the
+/// marker goes in its place -- a ceiling counted after the fact would
+/// overrun the link's slot.
+#[test]
+fn lines_of_text_stop_at_the_ceiling_and_say_that_they_did() {
+    let mut out = Vec::new();
+    lines_out(&mut out, &["one".into(), "two".into()]);
+    assert_eq!(out, b"one\ntwo\n");
+
+    // Nothing at all, and an empty line, which is still a newline.
+    let mut none = Vec::new();
+    lines_out(&mut none, &[]);
+    assert!(none.is_empty());
+    let mut blank = Vec::new();
+    lines_out(&mut blank, &[String::new(), "x".into()]);
+    assert_eq!(blank, b"\nx\n");
+
+    // A line that ends exactly at the ceiling goes in whole; the next one
+    // does not, and the marker takes its place.
+    let long: String = core::iter::repeat_n('a', LINES_MAX - 1).collect();
+    let mut full = Vec::new();
+    lines_out(&mut full, &[long.clone(), "after".into()]);
+    assert_eq!(full.len(), LINES_MAX + 4);
+    assert_eq!(full[LINES_MAX - 1], b'\n');
+    assert_eq!(&full[LINES_MAX..], b"...\n");
+
+    // One byte more in the first line and it does not fit either: the
+    // whole answer is the marker alone.
+    let mut over = Vec::new();
+    lines_out(&mut over, &[alloc::format!("{}a", long), "after".into()]);
+    assert_eq!(over, b"...\n");
+
+    // Lines that fit up to the ceiling and then stop: the ones before the
+    // marker are whole, and nothing after it is carried.
+    let line: String = core::iter::repeat_n('b', 999).collect();
+    let many: Vec<String> = core::iter::repeat_n(line, 64).collect();
+    let mut cut = Vec::new();
+    lines_out(&mut cut, &many);
+    assert!(cut.len() <= LINES_MAX, "{} bytes", cut.len());
+    assert!(cut.ends_with(b"...\n"));
+    assert_eq!(
+        cut.iter().filter(|&&b| b == b'\n').count(),
+        LINES_MAX / 1000 + 1,
+        "the lines that fitted, and the marker"
+    );
+}

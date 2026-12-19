@@ -1378,4 +1378,139 @@ mod tests {
             ZxError::PEER_CLOSED
         );
     }
+
+    /// `zx_socket_set_disposition` disabling THIS end's writes: the bytes it
+    /// has already sent stay readable, but nothing more goes in, and both
+    /// ends have to hear about it -- the writer through
+    /// `SOCKET_WRITE_DISABLED`, the reader through
+    /// `SOCKET_PEER_WRITE_DISABLED`.
+    #[test]
+    fn disabling_this_ends_writes_stops_them_and_tells_both_ends() {
+        let (end0, end1) = Socket::create(0).unwrap();
+        end0.write(&[7; 4]).unwrap();
+
+        end0.set_disposition(Some(true), None).unwrap();
+
+        assert!(end0.signal().contains(Signal::SOCKET_WRITE_DISABLED));
+        assert!(!end0.signal().contains(Signal::WRITABLE));
+        assert!(end1.signal().contains(Signal::SOCKET_PEER_WRITE_DISABLED));
+        assert_eq!(end0.write(&[7; 1]).unwrap_err(), ZxError::BAD_STATE);
+
+        // The peer's own direction is untouched, and what was already sent
+        // is still there to be read.
+        assert!(end1.signal().contains(Signal::WRITABLE));
+        assert_eq!(end1.write(&[9; 2]).unwrap(), 2);
+        assert_eq!(end1.read(false, &mut [0; 8]).unwrap(), 4);
+    }
+
+    /// The `peer_disposition` argument is the other direction, and it is the
+    /// PEER's writes it stops -- not this end's. The two must not be mixed
+    /// up: a caller that asks to silence the other side and finds its own
+    /// side silenced has lost the socket.
+    #[test]
+    fn disabling_the_peers_writes_stops_the_peer_and_not_this_end() {
+        let (end0, end1) = Socket::create(0).unwrap();
+        end1.write(&[1; 3]).unwrap();
+
+        end0.set_disposition(None, Some(true)).unwrap();
+
+        assert!(end1.signal().contains(Signal::SOCKET_WRITE_DISABLED));
+        assert!(!end1.signal().contains(Signal::WRITABLE));
+        assert!(end0.signal().contains(Signal::SOCKET_PEER_WRITE_DISABLED));
+        assert_eq!(end1.write(&[1; 1]).unwrap_err(), ZxError::BAD_STATE);
+
+        // This end still writes, and the peer still reads it.
+        assert!(!end0.signal().contains(Signal::SOCKET_WRITE_DISABLED));
+        assert_eq!(end0.write(&[2; 5]).unwrap(), 5);
+        assert_eq!(end1.read(false, &mut [0; 8]).unwrap(), 5);
+    }
+
+    /// Writes that were disabled can be enabled again, and the endpoint has
+    /// to come all the way back: `WRITABLE` again, no `SOCKET_WRITE_DISABLED`,
+    /// and -- the part the signals alone do not cover -- the `read_disabled`
+    /// flag the PEER's buffer keeps, which is what actually refuses the
+    /// bytes. A socket whose signals say "writable" and whose buffer still
+    /// answers `BAD_STATE` is the worst of both.
+    #[test]
+    fn re_enabling_writes_brings_the_endpoint_all_the_way_back() {
+        let (end0, end1) = Socket::create(0).unwrap();
+        end0.set_disposition(Some(true), None).unwrap();
+        assert_eq!(end0.write(&[0; 1]).unwrap_err(), ZxError::BAD_STATE);
+
+        end0.set_disposition(Some(false), None).unwrap();
+
+        assert!(!end0.signal().contains(Signal::SOCKET_WRITE_DISABLED));
+        assert!(end0.signal().contains(Signal::WRITABLE));
+        assert!(!end1.signal().contains(Signal::SOCKET_PEER_WRITE_DISABLED));
+        assert_eq!(end0.write(&[3; 6]).unwrap(), 6);
+        assert_eq!(end1.read(false, &mut [0; 8]).unwrap(), 6);
+    }
+
+    /// Re-enabling writes while the reader still holds bytes from before is
+    /// `BAD_STATE`: the reader has been told the stream ended, and letting
+    /// new bytes queue up behind the old ones would splice two streams into
+    /// one. Nothing may change when it is refused.
+    #[test]
+    fn re_enabling_writes_over_unread_bytes_is_refused_and_changes_nothing() {
+        let (end0, end1) = Socket::create(0).unwrap();
+        end0.write(&[4; 5]).unwrap();
+        end0.set_disposition(Some(true), None).unwrap();
+
+        assert_eq!(
+            end0.set_disposition(Some(false), None).unwrap_err(),
+            ZxError::BAD_STATE,
+        );
+        assert!(end0.signal().contains(Signal::SOCKET_WRITE_DISABLED));
+        assert!(end1.signal().contains(Signal::SOCKET_PEER_WRITE_DISABLED));
+        assert_eq!(end0.write(&[4; 1]).unwrap_err(), ZxError::BAD_STATE);
+
+        // Once the reader has drained them, the same call goes through.
+        assert_eq!(end1.read(false, &mut [0; 8]).unwrap(), 5);
+        end0.set_disposition(Some(false), None).unwrap();
+        assert_eq!(end0.write(&[4; 1]).unwrap(), 1);
+    }
+
+    /// Both changes are validated before either is applied. With the two
+    /// checks interleaved with the two changes, a call whose SECOND half is
+    /// refused still carried out its first half -- so a caller that got
+    /// `BAD_STATE` and left the socket alone had in fact had one direction
+    /// re-opened behind its back.
+    #[test]
+    fn a_refused_half_leaves_the_other_half_unapplied() {
+        let (end0, end1) = Socket::create(0).unwrap();
+        // end0 holds unread bytes; end1's buffer is empty.
+        end1.write(&[8; 7]).unwrap();
+        end0.set_disposition(Some(true), Some(true)).unwrap();
+
+        // Re-enabling this end's writes is fine (end1 holds nothing), but
+        // re-enabling the peer's is not (end0 still holds seven bytes).
+        assert_eq!(
+            end0.set_disposition(Some(false), Some(false)).unwrap_err(),
+            ZxError::BAD_STATE,
+        );
+
+        assert!(
+            end0.signal().contains(Signal::SOCKET_WRITE_DISABLED),
+            "the valid half must not have been applied",
+        );
+        assert_eq!(end0.write(&[8; 1]).unwrap_err(), ZxError::BAD_STATE);
+        assert!(end1.signal().contains(Signal::SOCKET_WRITE_DISABLED));
+        assert_eq!(end1.write(&[8; 1]).unwrap_err(), ZxError::BAD_STATE);
+    }
+
+    /// `set_disposition(None, None)` is a no-op, and a socket with no peer
+    /// still answers for its own half.
+    #[test]
+    fn set_disposition_of_neither_direction_changes_nothing() {
+        let (end0, end1) = Socket::create(0).unwrap();
+        end0.set_disposition(None, None).unwrap();
+        assert_eq!(end0.write(&[0; 2]).unwrap(), 2);
+        assert_eq!(end1.write(&[0; 2]).unwrap(), 2);
+        assert!(!end0.signal().contains(Signal::SOCKET_WRITE_DISABLED));
+        assert!(!end1.signal().contains(Signal::SOCKET_WRITE_DISABLED));
+
+        drop(end1);
+        end0.set_disposition(Some(true), None).unwrap();
+        assert!(end0.signal().contains(Signal::SOCKET_WRITE_DISABLED));
+    }
 }
