@@ -126,8 +126,21 @@ hal_fn_impl! {
             // IMSIC write raises the IPI; an `ecall` is no fence. Linux issues
             // a full fence before its SBI/MMIO IPI send too.
             ipi_send_fence();
-            sbi_rt::legacy::send_ipi(&mask as *const usize as usize);
+            // The firmware's answer counts: an error used to be reported as
+            // `Ok`, so the initiator waited for an IPI that was never raised.
+            // As `Err` it is the unsent case: the hart owes a full flush that
+            // its own tick pays (`common::ipi::reach`).
+            if sbi_rt::legacy::send_ipi(&mask as *const usize as usize) != 0 {
+                warn!("send_ipi: SBI refused the IPI to hart {}", hart);
+                return Err(HalError);
+            }
             Ok(())
+        }
+
+        fn ipi_addressable(cpuid: usize) -> bool {
+            super::cpu::logical_to_hart(cpuid)
+                .and_then(crate::common::cpu_topology::sbi_hart_mask)
+                .is_some()
         }
 
         /// The scheduler's reschedule kick. Same delivery as `send_ipi`, and

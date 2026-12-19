@@ -828,7 +828,13 @@ pub fn start_application_processors() {
 pub fn ap_signal_online() {
     // Mark this AP online so cross-CPU TLB shootdowns wait for it (and only
     // CPUs that actually came up — partial bring-up must not hang the waiter).
-    crate::common::ipi::mark_cpu_online(super::cpu::cpu_id() as usize);
+    if !crate::common::ipi::admit_online(super::cpu::cpu_id() as usize) {
+        // No IPI can reach this CPU, so no shootdown could: it must never run
+        // a thread. Parked before it held a user translation (VM/TLB-001).
+        loop {
+            unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)) };
+        }
+    }
     AP_ONLINE_COUNT.fetch_add(1, Ordering::Release);
 }
 

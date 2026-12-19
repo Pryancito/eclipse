@@ -612,7 +612,10 @@ pub(crate) fn note_active_vmtoken_on(cpu: usize, token: usize) {
 pub fn mark_cpu_ipi_ready(logical_id: usize) {
     if logical_id < MAX_CORE_NUM {
         IPI_READY.fetch_or(1u64 << logical_id, Ordering::SeqCst);
+        // This flush also pays whatever a shootdown that skipped us owed.
+        let owed = IPI_OVERFLOW_GEN[logical_id].load(Ordering::SeqCst);
         crate::vm::flush_tlb(None);
+        IPI_OVERFLOW_ACK[logical_id].fetch_max(owed, Ordering::SeqCst);
     }
 }
 
@@ -1345,14 +1348,11 @@ fn remote_flush_tlb_aspace_as(vaddr: Option<usize>, aspace: Option<usize>, unuse
     // into 64-entry tables and panic, in a spin loop with the caller's lock
     // held, where a panic cannot be contained and buries its own cause.
     //
-    // A corrupt per-CPU identity is a documented failure here, not a
-    // hypothetical: see [`SMP_ENABLED`] for the x2APIC window in which every
-    // CPU reported the same bogus id on real hardware. A full local flush
-    // over-satisfies whatever this call was asking for; the peers keep their
-    // mappings, the same exposure as a send that could not be delivered.
+    // A corrupt per-CPU identity is a documented failure (see
+    // [`SMP_ENABLED`]): flush here, and every peer owes the flush, with freed
+    // frames held until each has paid it.
     let Some(me) = shootdown_self(me) else {
-        crate::vm::flush_tlb(None);
-        return;
+        return reach::flush_with_unknown_self();
     };
     remote_flush_tlb_with(me, vaddr, aspace, unused);
 }
@@ -1370,7 +1370,7 @@ fn remote_flush_tlb_aspace_as(vaddr: Option<usize>, aspace: Option<usize>, unuse
 /// corrupt `cpu_id()` gets a local flush and `false`.
 pub fn remote_flush_tlb_kernel_reached_all() -> bool {
     let Some(me) = shootdown_self(crate::cpu::cpu_id() as usize) else {
-        crate::vm::flush_tlb(None);
+        reach::flush_with_unknown_self();
         return false;
     };
     remote_flush_tlb_with(me, None, None, Unused::FlushesLater)
@@ -1393,42 +1393,31 @@ pub(crate) fn remote_flush_tlb_on(me: usize, vaddr: Option<usize>, aspace: Optio
     remote_flush_tlb_with(me, vaddr, aspace, Unused::FlushesLater);
 }
 
-/// [`remote_flush_tlb_on`], saying what becomes of a CPU with no thread.
-///
-/// Returns whether every online CPU other than `me` either acknowledged the
-/// flush or was left out on purpose (filtered by `aspace`, or deferred by lazy
-/// TLB): `false` when one was skipped as unreachable or because it is online
-/// but not yet [`IPI_READY`]. See [`remote_flush_tlb_kernel_reached_all`].
-pub(crate) fn remote_flush_tlb_with(
+/// The shootdown protocol ([`remote_flush_tlb_with`] is its entry): the CPUs
+/// that should have flushed and did not.
+pub(super) fn flush_and_wait(
     me: usize,
     vaddr: Option<usize>,
     aspace: Option<usize>,
     unused: Unused,
-) -> bool {
+) -> u64 {
     debug_assert!(me < MAX_CORE_NUM);
     // Every CPU that may hold a stale entry and that this flush must reach:
     // everyone online but us. A bit of it that is neither acknowledged nor
     // filtered out on purpose by the end is a CPU this flush did not reach.
     let others = cpu_online_mask() & !(1u64 << me);
     let mut excused = 0u64;
-    // Single-core short-circuit — and a corrupt-`cpu_id` safety net.
-    //
-    // On a uniprocessor boot there is no other CPU that can hold a stale TLB
-    // entry, so a cross-CPU shootdown is *by definition* a local flush and must
-    // never wait on anyone. Skipping the machinery entirely here also closes a
-    // wedge seen in the field: when memory corruption clobbers this CPU's
-    // per-CPU identity, `cpu_id()` returns a bogus non-zero id (e.g. 2 on a
-    // single-core box). `targets = IPI_READY & !(1<<me)` then keeps bit 0 set —
-    // a *phantom* target that is really us — and the loop below spins forever
-    // (`spins=16777216 targets=0x1 me=2`) self-pumping the wrong queue, so the
-    // machine hangs right after a fault was otherwise cleanly contained. When
-    // only one CPU is online, no stale-TLB correctness is at stake, so a local
-    // flush is both sufficient and the only safe thing to do.
+    // Single-core short-circuit — and a corrupt-`cpu_id` safety net. On a
+    // uniprocessor boot no other CPU can hold a stale entry, so this is a
+    // local flush and must never wait on anyone. It also closes a wedge seen
+    // in the field: memory corruption clobbered this CPU's per-CPU identity,
+    // `cpu_id()` returned 2 on a single-core box, `targets` kept bit 0 (us)
+    // as a phantom target and the loop below spun forever
+    // (`spins=16777216 targets=0x1 me=2`). A corrupt id is reported as a miss.
     if online_cpu_count() <= 1 {
         crate::vm::flush_tlb(vaddr);
-        // Truly alone, or the one online CPU is not us (a corrupt id): only
-        // the first is a flush that reached everyone.
-        return others == 0;
+        // Truly alone, or the one online CPU is not us (a corrupt id).
+        return others;
     }
     // Always invalidate locally. Gathered range ops skip per-page INVLPG and
     // pay here; callers that already flushed a single page just do it twice.
@@ -1456,7 +1445,7 @@ pub(crate) fn remote_flush_tlb_with(
     }
     if targets == 0 {
         // Nobody else is servicing IPIs yet, or nobody has this aspace.
-        return others & !excused == 0;
+        return others & !excused;
     }
     // vpn 0 doubles as the full-flush sentinel (page 0 is never mapped).
     let reason: IpiEntry = IpiReason::TlbShutdown {
@@ -1474,20 +1463,20 @@ pub(crate) fn remote_flush_tlb_with(
     // bumped it without servicing us. See the publish site in
     // `tlb_shootdown_ack`.
     //
-    // A CPU whose IPI could not be delivered is dropped from the wait set: it
-    // will never acknowledge, and the loop below has no timeout, so keeping it
-    // as a target is an unconditional hang. That is strictly worse than the
-    // stale mapping it reports — and the drop is loud, because a shootdown we
-    // could not deliver does leave that CPU's TLB unflushed.
+    // A CPU whose IPI could not be sent is NOT dropped (VM/TLB-001): it owes
+    // a full flush on its overflow counter, drained by its own timer tick, and
+    // is waited for like any other ([`reach::owe_unsent`]).
     let mut goal = [0u64; MAX_CORE_NUM];
     let mut ovf_goal = [0u64; MAX_CORE_NUM];
+    let mut unsent = 0u64;
     for_each_cpu(targets, |cpu| {
         let ovf_before = IPI_OVERFLOW_GEN[cpu].load(Ordering::Acquire);
-        if crate::interrupt::send_ipi(cpu, reason).is_err() {
-            targets &= !(1u64 << cpu);
+        if !reach::send_tlb_ipi(cpu, reason) {
+            unsent |= 1u64 << cpu;
+            ovf_goal[cpu] = reach::owe_unsent(cpu);
             // try_lock, NOT the spinning writer: see the wait loop below.
             crate::console::serial_write_fmt(format_args!(
-                "\n[tlb-shootdown] cpu {} unreachable — skipped (its TLB may be stale)\n",
+                "\n[tlb-shootdown] cpu {} unreachable — waiting for its tick\n",
                 cpu,
             ));
         } else {
@@ -1503,7 +1492,7 @@ pub(crate) fn remote_flush_tlb_with(
         }
     });
     if targets == 0 {
-        return others & !excused == 0;
+        return others & !excused;
     }
     // Wait until every target's flush watermark reaches its goal. Idle skip was removed:
     // a CPU can leave idle and run user code with a stale TLB before taking the
@@ -1539,7 +1528,7 @@ pub(crate) fn remote_flush_tlb_with(
         if all_acked {
             // The store above already published this iteration's `pending`,
             // which is empty exactly when `all_acked`, so the mask is clear.
-            return others & !excused & !targets == 0;
+            return others & !excused & !targets;
         }
         // Self-pump: if a peer asked US to flush, do it now (non-allocating) so
         // it isn't blocked on our ack while we block on its.
@@ -1565,8 +1554,8 @@ pub(crate) fn remote_flush_tlb_with(
         // handful of spins — so the common case never re-kicks, and only the
         // CPUs still in `pending` this iteration are poked.
         if should_rekick(spins) {
-            for_each_cpu(pending, |cpu| {
-                let _ = crate::interrupt::send_ipi(cpu, reason);
+            for_each_cpu(pending & !unsent, |cpu| {
+                let _ = reach::send_tlb_ipi(cpu, reason);
             });
         }
         // Escalate to NMI when the IPI re-kick has not helped for a while: the
@@ -3996,3 +3985,9 @@ mod cpu_id_bounds_tests;
 #[cfg(test)]
 #[path = "ipi_flush_reach_tests.rs"]
 mod flush_reach_tests;
+#[path = "ipi_reach.rs"]
+mod reach;
+pub(crate) use reach::remote_flush_tlb_with;
+pub use reach::{
+    admit_online, hold_freed_frame, release_held_frames, set_ipi_fail_mask, shootdown_debt_stats,
+};

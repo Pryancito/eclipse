@@ -160,5 +160,11 @@ pub fn secondary_init() {
     // deliberately NOT being an IPI target — that is `IPI_READY`, published
     // later from the executor's own entry path, once this hart runs with
     // interrupts on and can actually ack a shootdown.
-    crate::common::ipi::mark_cpu_online(crate::cpu::cpu_id() as usize);
+    if !crate::common::ipi::admit_online(crate::cpu::cpu_id() as usize) {
+        // No IPI can reach this hart, so no shootdown could: it must never
+        // run a thread. Parked before it held a user translation.
+        loop {
+            unsafe { core::arch::asm!("csrci sstatus, 2", "wfi", options(nomem, nostack)) };
+        }
+    }
 }

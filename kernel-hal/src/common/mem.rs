@@ -164,8 +164,16 @@ impl Drop for PhysFrame {
         if self.contiguous && crate::imp::stack_guard::dma_hold_if_pinned(self.paddr, 1) {
             return;
         }
+        // A shootdown that could not reach every CPU holds freed frames
+        // until each has flushed (`common::ipi::reach`, VM/TLB-001).
         #[cfg(not(all(kani, feature = "libos")))]
-        KHANDLER.frame_dealloc(self.paddr)
+        {
+            if crate::common::ipi::hold_freed_frame(self.paddr) {
+                return;
+            }
+            crate::common::ipi::release_held_frames(|p| KHANDLER.frame_dealloc(p));
+            KHANDLER.frame_dealloc(self.paddr)
+        }
     }
 }
 

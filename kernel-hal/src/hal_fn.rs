@@ -266,6 +266,13 @@ hal_fn_def! {
 
         pub fn send_ipi(cpuid: usize, reason: usize) -> HalResult;
 
+        /// Whether `send_ipi` could address `cpuid`: the same resolution,
+        /// with nothing published. A CPU for which this is `false` must not
+        /// come online (`common::ipi::admit_online`). Default: every id.
+        pub fn ipi_addressable(_cpuid: usize) -> bool {
+            true
+        }
+
         /// Send a pure wake IPI to a halted CPU: no queue entry, no TLB work —
         /// the target's IPI handler sees an empty queue and simply returns,
         /// having broken the `hlt`. Used by the scheduler's reschedule kick.

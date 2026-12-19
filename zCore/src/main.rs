@@ -419,6 +419,18 @@ fn primary_main(config: kernel_hal::KernelConfig) {
         // loaded and no thread running through it (see
         // `kernel_hal::set_lazy_tlb`): on by default; `LAZYTLB=0` has them
         // interrupted for each one, as they were.
+        // Fault injection (VM/TLB-001): shootdown IPIs to the CPUs in the
+        // mask fail as an unaddressable CPU's would; each such flush waits
+        // for that CPU's tick instead. `tlb unreached:` in /proc/perf/kernel.
+        if let Some(mask) = kernel_hal::cmdline::value(&options.cmdline, "IPIFAIL")
+            .and_then(kernel_hal::cmdline::parse_number)
+        {
+            kernel_hal::set_ipi_fail_mask(mask);
+            klog_info!(
+                "Eclipse: shootdown IPIs to CPUs {:#x} fail on purpose (IPIFAIL)",
+                mask
+            );
+        }
         if kernel_hal::cmdline::is_off(&options.cmdline, "LAZYTLB") {
             kernel_hal::set_lazy_tlb(false);
             klog_info!("Eclipse: every flush interrupts the CPUs with no thread too (LAZYTLB=0)");
