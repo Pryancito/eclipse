@@ -72,7 +72,7 @@ pub enum FbVisual {
 /// Fixed screen info, defines the properties of a card that are created when a
 /// mode is set and can’t be changed otherwise.
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct FbFixScreeninfo {
     /// identification string eg "TT Builtin"
     id: [u8; 16],
@@ -187,7 +187,7 @@ impl From<DisplayInfo> for FbFixScreeninfo {
 /// can use the offset as right argument to <<). A pixel afterwards is a bit
 /// stream and is written to video memory as that unmodified.
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct FbBitfield {
     /// beginning of bitfield
     offset: u32,
@@ -199,7 +199,7 @@ pub struct FbBitfield {
 
 /// Variable screen info, describe the features of a video card that are user defined.
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct FbVarScreeninfo {
     /// visible resolution x
     xres: u32,
@@ -420,7 +420,6 @@ impl INode for FbDev {
         })
     }
 
-    #[allow(unsafe_code)]
     fn io_control(&self, cmd: u32, data: usize) -> Result<usize> {
         // The FBIO* numbers are old-style ioctls with no size encoded, so the
         // `access_ok()` check is per arm: the kernel writes a whole screeninfo
@@ -435,28 +434,27 @@ impl INode for FbDev {
         }
         match cmd {
             FBIOGET_FSCREENINFO => {
-                ucheck::<FbFixScreeninfo>(data)?;
-                let dst = unsafe { &mut *(data as *mut FbFixScreeninfo) };
-                *dst = self.display.info().into();
+                let mut fix: FbFixScreeninfo = self.display.info().into();
                 // Every fbdev driver names itself here ("uefi-gop", "nvidia"),
                 // and it is what `fbset -i` and the Xorg log print to say which
                 // device came up. An all-zero id says nothing came up at all.
-                dst.id = fb_id_string(self.display.name());
+                fix.id = fb_id_string(self.display.name());
+                super::ucopy::uwrite(data, fix)?;
                 Ok(0)
             }
             FBIOGET_VSCREENINFO => {
-                ucheck::<FbVarScreeninfo>(data)?;
-                let dst = unsafe { &mut *(data as *mut FbVarScreeninfo) };
-                *dst = self.display.info().into();
+                let var: FbVarScreeninfo = self.display.info().into();
+                super::ucopy::uwrite(data, var)?;
                 Ok(0)
             }
             // The display runs at a single fixed mode, so we cannot honour an
             // arbitrary mode change. Accept the request and report back the
             // actual geometry, which is what X's fbdev driver needs to start.
             FBIOPUT_VSCREENINFO => {
-                ucheck::<FbVarScreeninfo>(data)?;
-                let dst = unsafe { &mut *(data as *mut FbVarScreeninfo) };
-                *dst = self.display.info().into();
+                // `copy_from_user` first, as `fb_set_var`'s caller does.
+                super::ucopy::uread::<FbVarScreeninfo>(data)?;
+                let var: FbVarScreeninfo = self.display.info().into();
+                super::ucopy::uwrite(data, var)?;
                 Ok(0)
             }
             // Single, statically mapped framebuffer: no panning or blanking to

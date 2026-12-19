@@ -308,10 +308,9 @@ impl FileLike for DmaBuf {
     fn ioctl(&self, request: usize, arg1: usize, _arg2: usize, _arg3: usize) -> LxResult<usize> {
         match request {
             DMA_BUF_IOCTL_SYNC => {
-                if !kernel_hal::user::user_range_ok(arg1, core::mem::size_of::<u64>()) {
-                    return Err(LxError::EFAULT);
-                }
-                let flags = unsafe { *(arg1 as *const u64) };
+                let flags = kernel_hal::user::UserInPtr::<u64>::from(arg1)
+                    .read_unaligned()
+                    .map_err(|_| LxError::EFAULT)?;
                 if flags & !DMA_BUF_SYNC_VALID_FLAGS_MASK != 0 {
                     return Err(LxError::EINVAL);
                 }
@@ -329,11 +328,10 @@ impl FileLike for DmaBuf {
                 // `strndup_user(buf, DMA_BUF_NAME_LEN)`: the name has to end
                 // within 32 bytes (EINVAL otherwise). Nothing here shows it
                 // (Linux puts it in fdinfo), so it is checked and dropped.
-                if !kernel_hal::user::user_range_ok(arg1, DMA_BUF_NAME_LEN) {
-                    return Err(LxError::EFAULT);
-                }
-                let name =
-                    unsafe { core::slice::from_raw_parts(arg1 as *const u8, DMA_BUF_NAME_LEN) };
+                let mut name = [0u8; DMA_BUF_NAME_LEN];
+                kernel_hal::user::UserInPtr::<u8>::from(arg1)
+                    .read_into(&mut name)
+                    .map_err(|_| LxError::EFAULT)?;
                 if !name.contains(&0) {
                     return Err(LxError::EINVAL);
                 }

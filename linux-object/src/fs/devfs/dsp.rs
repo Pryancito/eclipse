@@ -171,7 +171,7 @@ fn uread<T: Copy>(addr: usize) -> Result<T> {
     {
         return Err(FsError::BadAddress);
     }
-    Ok(unsafe { core::ptr::read_unaligned(addr as *const T) })
+    super::ucopy::uread(addr)
 }
 
 fn uwrite<T: Copy>(addr: usize, val: T) -> Result<()> {
@@ -180,8 +180,7 @@ fn uwrite<T: Copy>(addr: usize, val: T) -> Result<()> {
     {
         return Err(FsError::BadAddress);
     }
-    unsafe { core::ptr::write_unaligned(addr as *mut T, val) };
-    Ok(())
+    super::ucopy::uwrite(addr, val)
 }
 
 // ── Sample conversion ───────────────────────────────────────────────────────
