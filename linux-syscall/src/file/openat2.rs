@@ -294,15 +294,10 @@ impl Syscall<'_> {
         // `copy_struct_from_user`: smaller than version 0 is `EINVAL`, a
         // larger one is fine only when what this kernel does not know of is
         // zero.
-        if size < OPEN_HOW_SIZE_VER0 {
-            return Err(LxError::EINVAL);
-        }
-        if size > kernel_hal::PAGE_SIZE {
-            return Err(LxError::E2BIG);
-        }
-        if size > OPEN_HOW_SIZE_VER0 {
-            let tail = UserInPtr::<u8>::from(how.as_addr() + OPEN_HOW_SIZE_VER0)
-                .read_array(size - OPEN_HOW_SIZE_VER0)?;
+        let tail_bytes = open_how_tail(size)?;
+        if tail_bytes > 0 {
+            let tail =
+                UserInPtr::<u8>::from(how.as_addr() + OPEN_HOW_SIZE_VER0).read_array(tail_bytes)?;
             if !crate::extensible_tail_is_empty(&tail) {
                 return Err(LxError::E2BIG);
             }
@@ -320,13 +315,10 @@ impl Syscall<'_> {
         );
         check_open_how(&how)?;
         let (flags, mode) = (how.flags as usize, how.mode as usize);
-        if how.resolve & RESOLVE_WALK == 0 {
+        if !needs_the_walk(how.resolve) {
             return self.openat_path_waiting(dir_fd, &path, flags, mode).await;
         }
-        // `O_CREAT|O_EXCL` never follows a link at the end: a dangling one
-        // is `EEXIST`, as it is for `openat`.
-        let follow_last = !how.has(OpenFlags::NOFOLLOW)
-            && !(how.has(OpenFlags::CREATE) && how.has(OpenFlags::EXCLUSIVE));
+        let follow_last = follows_the_last_name(&how);
         let proc = self.linux_process();
         let walked = resolve_beneath(&path, how.resolve, follow_last, &mut |p| {
             step_of(&proc.lookup_inode_at(dir_fd, p, false)?)
@@ -365,6 +357,51 @@ impl Syscall<'_> {
         let _ = self.sys_close(pfd);
         ret
     }
+}
+
+/// How many bytes of `struct open_how` the caller passed past version 0,
+/// as `copy_struct_from_user` judges `size`.
+///
+/// Three different answers, and each of the two bounds has its own errno:
+/// a structure smaller than version 0 is `EINVAL` --- the caller is older
+/// than the only version there has ever been, so it cannot be read at all
+/// --- while one larger than a page is `E2BIG`, the answer for a caller
+/// NEWER than this kernel. The page is the ceiling Linux puts on the whole
+/// structure, not on its tail.
+///
+/// `<` and `>` and not their inclusive twins: version 0's own 24 bytes are
+/// exactly what tar passes, and a structure of exactly a page is a size
+/// Linux reads.
+fn open_how_tail(size: usize) -> LxResult<usize> {
+    if size < OPEN_HOW_SIZE_VER0 {
+        return Err(LxError::EINVAL);
+    }
+    if size > kernel_hal::PAGE_SIZE {
+        return Err(LxError::E2BIG);
+    }
+    Ok(size - OPEN_HOW_SIZE_VER0)
+}
+
+/// Whether the `resolve` rules are ones this kernel judges name by name,
+/// rather than handing the path to the ordinary `openat` walk.
+///
+/// `RESOLVE_CACHED` is the one bit that is not in here: it is answered by
+/// [`check_open_how`] with `EAGAIN` before the walk is reached, so a
+/// `resolve` of nothing but `RESOLVE_CACHED` would start a walk that has no
+/// rule to enforce.
+fn needs_the_walk(resolve: u64) -> bool {
+    resolve & RESOLVE_WALK != 0
+}
+
+/// Whether the walk follows a link that is the LAST name of the path.
+///
+/// `O_NOFOLLOW` says so outright. `O_CREAT|O_EXCL` says so too, and only
+/// TOGETHER: a dangling link at the end is `EEXIST` there, as it is for
+/// `openat`, while an `O_CREAT` on its own follows the link and creates
+/// what it points at, and an `O_EXCL` without `O_CREAT` is refused by
+/// [`check_open_how`] long before this.
+fn follows_the_last_name(how: &OpenHow) -> bool {
+    !how.has(OpenFlags::NOFOLLOW) && !(how.has(OpenFlags::CREATE) && how.has(OpenFlags::EXCLUSIVE))
 }
 
 /// What the walk needs of `inode`.
@@ -544,6 +581,64 @@ mod tests {
         assert_eq!(walk(tree, "a", RESOLVE_BENEATH, true), Err(LxError::ELOOP));
     }
 
+    /// A chain of `len` links: `l0` points at `l1`, the last one at `end`,
+    /// which is an ordinary file. Not a `Tree`, because its names have to be
+    /// made up as the walk asks for them.
+    fn chain(len: usize, p: &str) -> LxResult<Step> {
+        let ino = |n: usize| NodeId { mount: 1, ino: n };
+        if p == "." || p == "/" {
+            return Ok(Step {
+                id: ino(0),
+                link: None,
+                magic: false,
+            });
+        }
+        if p == "end" {
+            return Ok(Step {
+                id: ino(len + 1),
+                link: None,
+                magic: false,
+            });
+        }
+        let at: usize = p
+            .strip_prefix('l')
+            .and_then(|n| n.parse().ok())
+            .ok_or(LxError::ENOENT)?;
+        let next = if at + 1 == len {
+            String::from("end")
+        } else {
+            alloc::format!("l{}", at + 1)
+        };
+        Ok(Step {
+            id: ino(at + 1),
+            link: Some(next),
+            magic: false,
+        })
+    }
+
+    /// The forty of `MAX_LINKS` is a count of links the walk FOLLOWS, and
+    /// the fortieth is still followed: Linux's `nd_jump_link` gives up on
+    /// the forty-first (`if (unlikely(nd->total_link_count++ >= MAXSYMLINKS))`
+    /// over a `MAXSYMLINKS` of 40, counted from zero).
+    ///
+    /// Measured at the boundary and not with a loop: `a_loop_of_links_is_eloop`
+    /// follows a link that points at itself, which is `ELOOP` however the
+    /// comparison is written, so it says nothing about where the ceiling is.
+    /// A chain one shorter than the ceiling has to come out the other end.
+    #[test]
+    fn the_fortieth_link_is_followed_and_the_forty_first_is_eloop() {
+        let exactly = resolve_beneath("l0", RESOLVE_BENEATH, true, &mut |p| chain(MAX_LINKS, p));
+        assert_eq!(
+            exactly.map(|r| r.path_of(r.names.len())),
+            Ok(String::from("end")),
+            "a chain of exactly MAX_LINKS links resolves"
+        );
+        let one_more = resolve_beneath("l0", RESOLVE_BENEATH, true, &mut |p| {
+            chain(MAX_LINKS + 1, p)
+        });
+        assert_eq!(one_more.map(|r| r.names), Err(LxError::ELOOP));
+    }
+
     /// El open final abre este padre y comprueba que es este nodo.
     #[test]
     fn the_parent_is_the_last_node_the_walk_judged() {
@@ -558,6 +653,87 @@ mod tests {
             top.parent(),
             Some((String::from("."), NodeId { mount: 1, ino: 0 }))
         );
+    }
+
+    /// The two bounds on `size`, each with its own errno and each measured
+    /// at its own edge: 23 bytes is `EINVAL` and 24 is the version tar
+    /// passes; a page is read and a page and one byte is `E2BIG`.
+    ///
+    /// Nothing measured these: every test here goes in through
+    /// [`resolve_beneath`] or [`check_open_how`], which are both past the
+    /// point where `size` has been judged.
+    #[test]
+    fn the_size_of_the_struct_has_a_floor_of_einval_and_a_ceiling_of_e2big() {
+        assert_eq!(open_how_tail(OPEN_HOW_SIZE_VER0), Ok(0), "what tar passes");
+        assert_eq!(
+            open_how_tail(OPEN_HOW_SIZE_VER0 - 1),
+            Err(LxError::EINVAL),
+            "older than version 0"
+        );
+        assert_eq!(open_how_tail(0), Err(LxError::EINVAL));
+        assert_eq!(
+            open_how_tail(OPEN_HOW_SIZE_VER0 + 8),
+            Ok(8),
+            "a version this kernel does not know: its tail must be zero"
+        );
+        assert_eq!(
+            open_how_tail(kernel_hal::PAGE_SIZE),
+            Ok(kernel_hal::PAGE_SIZE - OPEN_HOW_SIZE_VER0),
+            "a whole page is a size Linux reads"
+        );
+        assert_eq!(
+            open_how_tail(kernel_hal::PAGE_SIZE + 1),
+            Err(LxError::E2BIG),
+            "and one byte over it is not"
+        );
+    }
+
+    /// Which `resolve` asks for the walk judged here. `RESOLVE_CACHED` is
+    /// the one bit that does not, and a `resolve` of zero is the ordinary
+    /// `openat`, which is what `openat2(fd, p, {0, 0, 0})` is.
+    #[test]
+    fn only_the_rules_this_kernel_judges_ask_for_the_walk() {
+        assert!(!needs_the_walk(0), "an openat2 with no rules is an openat");
+        assert!(!needs_the_walk(RESOLVE_CACHED));
+        for rule in [
+            RESOLVE_NO_XDEV,
+            RESOLVE_NO_MAGICLINKS,
+            RESOLVE_NO_SYMLINKS,
+            RESOLVE_BENEATH,
+            RESOLVE_IN_ROOT,
+        ] {
+            assert!(needs_the_walk(rule), "{:#x}", rule);
+            assert!(needs_the_walk(rule | RESOLVE_CACHED), "{:#x} cached", rule);
+        }
+    }
+
+    /// `O_CREAT` and `O_EXCL` stop the last link from being followed only
+    /// TOGETHER, and `O_NOFOLLOW` stops it on its own. Each of the three
+    /// flags passed alone as well as in the pair, which is what tells the
+    /// `&&` of the pair from an `||` of it.
+    #[test]
+    fn the_last_link_is_followed_unless_nofollow_or_creat_and_excl() {
+        let how = |flags: OpenFlags| OpenHow {
+            flags: flags.bits() as u64,
+            mode: 0,
+            resolve: RESOLVE_BENEATH,
+        };
+        assert!(follows_the_last_name(&how(OpenFlags::RDONLY)));
+        assert!(
+            follows_the_last_name(&how(OpenFlags::CREATE)),
+            "an O_CREAT alone creates what the link points at"
+        );
+        assert!(
+            follows_the_last_name(&how(OpenFlags::EXCLUSIVE)),
+            "and an O_EXCL alone never reaches here"
+        );
+        assert!(!follows_the_last_name(&how(
+            OpenFlags::CREATE | OpenFlags::EXCLUSIVE
+        )));
+        assert!(!follows_the_last_name(&how(OpenFlags::NOFOLLOW)));
+        assert!(!follows_the_last_name(&how(
+            OpenFlags::NOFOLLOW | OpenFlags::CREATE
+        )));
     }
 
     #[test]

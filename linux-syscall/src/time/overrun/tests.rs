@@ -195,6 +195,16 @@ fn a_first_expiry_from_before_the_monotonic_clock_counts_the_periods_before_it()
         programmed_expiry(ClockBase::Wall, s(12), s(1), s(5), s(10)),
         (s(7), 0)
     );
+    // The boundary of "still to come": a first expiry at exactly `now` is
+    // NOT still to come --- it is going off right now, so it stands for its
+    // own period and the count is not reduced. Wall at 12 s, monotonic at
+    // 5 s and an expiry at wall 2 s: -5 s monotonic, every 10 s, so the
+    // first after zero is at 5 s, which is now.
+    assert_eq!(
+        programmed_expiry(ClockBase::Wall, s(2), s(10), s(5), s(12)),
+        (s(5), 1),
+        "a first expiry at now has gone off, and counts"
+    );
 
     let (proc, thread) = a_process(44_306);
     let id = a_timer(proc.id(), TimerNotify::SIGALRM_TO_PROCESS);
