@@ -10,6 +10,14 @@ fn narrow<T: Narrow>(value: T) -> alloc::vec::Vec<u8> {
     bytes[..len].to_vec()
 }
 
+/// A narrow image built out of the words a 32-bit caller would have put
+/// there, for measuring the READING side on its own. A round trip cannot do
+/// that job: an error made in both directions cancels itself out, and the
+/// round trip comes back clean.
+fn bytes_of(words: &[u32]) -> alloc::vec::Vec<u8> {
+    words.iter().flat_map(|w| w.to_ne_bytes()).collect()
+}
+
 /// The words of a narrow image, read back as unsigned 32-bit values.
 fn words_of(bytes: &[u8]) -> alloc::vec::Vec<u32> {
     bytes
@@ -39,6 +47,10 @@ fn the_narrow_sizes_are_the_ones_measured_on_real_linux() {
         16,
         "struct tms"
     );
+    // Four zeros measure the size and NOTHING about the order: with them,
+    // writing `tms_cstime` into the third word is the same image. The order
+    // itself is `the_four_clocks_of_tms_are_in_the_order_times_documents`.
+
     assert_eq!(narrow(RUsage::default()).len(), 72, "struct rusage");
 }
 
@@ -101,6 +113,72 @@ fn the_interval_comes_before_the_value_in_both_of_the_pairs() {
         value: TimeSpec { sec: 23, nsec: 24 },
     }));
     assert_eq!(words, [21, 22, 23, 24]);
+}
+
+/// `times(2)`'s four clocks, in the order its manual page lists them:
+/// `tms_utime`, `tms_stime`, `tms_cutime`, `tms_cstime`. Four distinct
+/// values and not the four zeros the size test passes, which is what tells
+/// the third word from the fourth: a shell reading `tms_cutime` out of the
+/// word that holds `tms_cstime` bills its children's system time as user
+/// time, and `time(1)` has reported it ever since.
+#[test]
+fn the_four_clocks_of_tms_are_in_the_order_times_documents() {
+    let words = words_of(&narrow(Tms {
+        tms_utime: 31,
+        tms_stime: 32,
+        tms_cutime: 33,
+        tms_cstime: 34,
+    }));
+    assert_eq!(words, [31, 32, 33, 34]);
+    let back: Tms = from_narrow_bytes(&bytes_of(&[41, 42, 43, 44]));
+    assert_eq!(back.tms_utime, 41);
+    assert_eq!(back.tms_stime, 42);
+    assert_eq!(back.tms_cutime, 43);
+    assert_eq!(back.tms_cstime, 44);
+}
+
+/// The READING side of the `struct rusage`, word by word: eighteen distinct
+/// words, so every field is pinned to one of them and no two can be swapped
+/// without this failing. `the_rusage_fields_land_where_the_i386_call_put_them`
+/// measures the writing side; nothing measured this one, and a `getrusage`
+/// is read back from the caller's buffer by `wait4` as well as written to
+/// it.
+#[test]
+fn every_field_of_a_narrow_rusage_is_read_from_its_own_word() {
+    let words: alloc::vec::Vec<u32> = (1..=18).collect();
+    let back: RUsage = from_narrow_bytes(&bytes_of(&words));
+    assert_eq!((back.utime.sec, back.utime.usec), (1, 2));
+    assert_eq!((back.stime.sec, back.stime.usec), (3, 4));
+    assert_eq!(back.maxrss, 5, "ru_maxrss, at byte 16");
+    assert_eq!(back.ixrss, 6);
+    assert_eq!(back.idrss, 7);
+    assert_eq!(back.isrss, 8);
+    assert_eq!(back.minflt, 9, "ru_minflt, at byte 32");
+    assert_eq!(back.majflt, 10);
+    assert_eq!(back.nswap, 11);
+    assert_eq!(back.inblock, 12);
+    assert_eq!(back.oublock, 13);
+    assert_eq!(back.msgsnd, 14);
+    assert_eq!(back.msgrcv, 15);
+    assert_eq!(back.nsignals, 16);
+    assert_eq!(back.nvcsw, 17, "ru_nvcsw, at byte 64");
+    assert_eq!(back.nivcsw, 18);
+}
+
+/// And the nested pairs read back interval first, the same way they are
+/// written. A `timer_settime` with an `old_value` hands one back and a
+/// `timerfd_settime` reads one in, so the two directions are both live, and
+/// a swap on the reading side alone turns an interval into a value: a timer
+/// armed to fire once would repeat for ever.
+#[test]
+fn the_pairs_are_read_back_interval_first_too() {
+    let back: ITimerVal = from_narrow_bytes(&bytes_of(&[11, 12, 13, 14]));
+    assert_eq!((back.interval.sec, back.interval.usec), (11, 12));
+    assert_eq!((back.value.sec, back.value.usec), (13, 14));
+
+    let back: ITimerSpec = from_narrow_bytes(&bytes_of(&[21, 22, 23, 24]));
+    assert_eq!(back.interval, TimeSpec { sec: 21, nsec: 22 });
+    assert_eq!(back.value, TimeSpec { sec: 23, nsec: 24 });
 }
 
 /// Writing narrows by truncation, as `put_old_timespec32` does: a `tv_sec`

@@ -39,7 +39,7 @@ impl Syscall<'_> {
     /// exit when their `fork` fails. Init and the -1000 servers do not
     /// wait: their mappings and threads may go into the reserve.
     pub(crate) async fn wait_for_heap_room(&self, n: usize) {
-        use linux_object::process::{heap_out_of_memory, is_oom_victim, FaultOom};
+        use linux_object::process::{heap_out_of_memory, is_oom_victim};
         let pid = self.zircon_process().id();
         // Theirs is the reserve, and nobody is killed to make room for them.
         if self.heap_reserve_is_ours() {
@@ -52,11 +52,15 @@ impl Syscall<'_> {
             // kills: while they hold the room, ask the reclaim worker for it
             // and wait for its passes instead of killing a process for
             // memory nobody needed to lose.
-            if waited_for_caches < CACHE_WAITS && kernel_hal::shrinker::reclaimable_hint() > n {
+            if ask_the_caches(
+                waited_for_caches,
+                kernel_hal::shrinker::reclaimable_hint(),
+                n,
+            ) {
                 waited_for_caches += 1;
                 kernel_hal::shrinker::request(n.max(CACHE_ASK));
             } else {
-                if heap_out_of_memory(attempt) == FaultOom::GiveUp {
+                if the_killer_gave_up(heap_out_of_memory(attempt)) {
                     return;
                 }
                 attempt += 1;
@@ -67,7 +71,7 @@ impl Syscall<'_> {
             .await;
             // This process was the one chosen, or is in the group killed
             // with it: its SIGKILL ends it on the way out of the call.
-            if is_oom_victim(pid) || self.killed() {
+            if on_the_way_out(is_oom_victim(pid), self.killed()) {
                 return;
             }
         }
@@ -115,9 +119,11 @@ impl Syscall<'_> {
             let mut now = 0;
             if !heap_short_retry(&ret, tries, || {
                 now = need();
-                !self.heap_reserve_is_ours()
-                    && !self.killed()
-                    && !linux_object::kmem::heap_has_room(now)
+                may_wait_for_the_killer(
+                    self.heap_reserve_is_ours(),
+                    self.killed(),
+                    linux_object::kmem::heap_has_room(now),
+                )
             }) {
                 return ret;
             }
@@ -139,6 +145,52 @@ const CACHE_ASK: usize = 32 << 20;
 /// is up to four seconds and ends with a kill; three kills that did not make
 /// room are an answer.
 const HEAP_OOM_CALL_RETRIES: u32 = 3;
+
+/// Whether a call short of `n` bytes asks the caches for them rather than
+/// the OOM killer: while it has waits of its own left **and** the published
+/// figure promises more than it needs. Killing a process for memory the
+/// caches were holding is the thing this avoids, and asking for ever is the
+/// thing [`CACHE_WAITS`] avoids --- a hint that never comes true (a figure
+/// published by a shrinker that then frees nothing) must not keep a `fork`
+/// waiting, so the two are `&&` and not `||`.
+///
+/// `>` and not `>=`: a hint of exactly `n` is the room this call needs and
+/// nothing over, so a pass that gives all of it back leaves the heap with
+/// no more than it had promised, and a second caller waiting on the same
+/// figure gets nothing. Linux's own `shrink_node` asks while there is
+/// `more` than the watermark, not as much as it.
+fn ask_the_caches(waited_for_caches: u32, reclaimable: usize, n: usize) -> bool {
+    waited_for_caches < CACHE_WAITS && reclaimable > n
+}
+
+/// Whether the wait ends because the killer has nothing left to free.
+/// [`FaultOom::Retry`] is the other answer and means the opposite: a victim
+/// is on its way out, so there is room coming.
+fn the_killer_gave_up(fault: linux_object::process::FaultOom) -> bool {
+    fault == linux_object::process::FaultOom::GiveUp
+}
+
+/// Whether the thread waiting for room is itself on its way out: it was the
+/// one the killer chose, **or** it holds a fatal signal for any other reason
+/// (the group killed with a victim, an `exit_group` of its own). Either one
+/// alone ends the wait --- a victim that has not been signalled yet is still
+/// a victim, and a thread killed by something else has no reason to wait for
+/// a kill.
+fn on_the_way_out(is_victim: bool, killed: bool) -> bool {
+    is_victim || killed
+}
+
+/// Whether an `ENOMEM` the heap was short of may wait for the killer and be
+/// made again: not for init and the -1000 servers, whose failure is not for
+/// want of the reserve they are allowed; not for a thread on its way out,
+/// which must not be held in the kernel; and not when the heap has the room,
+/// because then the `ENOMEM` is a quota's and stands.
+///
+/// All three are reasons to answer at once, so this is `&&` of their
+/// negations: any one of them on its own stops the retry.
+fn may_wait_for_the_killer(reserve_is_ours: bool, killed: bool, has_room: bool) -> bool {
+    !reserve_is_ours && !killed && !has_room
+}
 
 /// Whether a call that answered `ret` on try `tries` goes again: an `ENOMEM`,
 /// tries left, and `short` (the heap is short and the caller may wait).
@@ -174,6 +226,70 @@ mod tests {
             HEAP_OOM_CALL_RETRIES,
             || true
         ));
+    }
+
+    /// The caches are asked while there are waits left and the figure
+    /// promises MORE than the call needs. Both halves measured on their own:
+    /// the last wait is still a wait, the one after it is not, and a hint of
+    /// exactly `n` is not more than `n`.
+    #[test]
+    fn the_caches_are_asked_while_the_waits_last_and_the_hint_is_bigger() {
+        let n = 4096;
+        assert!(ask_the_caches(0, n + 1, n));
+        assert!(
+            ask_the_caches(CACHE_WAITS - 1, n + 1, n),
+            "the last wait is a wait"
+        );
+        assert!(
+            !ask_the_caches(CACHE_WAITS, n + 1, n),
+            "and the one after it is not"
+        );
+        assert!(!ask_the_caches(0, n, n), "as much as it needs is not more");
+        assert!(!ask_the_caches(0, n - 1, n));
+        // Neither half carries the other: with no waits left a huge hint
+        // does not ask, and with every wait left a useless hint does not
+        // either. An `||` here would ask on each of these.
+        assert!(!ask_the_caches(CACHE_WAITS, usize::MAX, n));
+        assert!(!ask_the_caches(0, 0, n));
+    }
+
+    /// The wait ends on `GiveUp` and goes on on `Retry`.
+    #[test]
+    fn only_a_killer_with_nothing_left_ends_the_wait() {
+        use linux_object::process::FaultOom;
+        assert!(the_killer_gave_up(FaultOom::GiveUp));
+        assert!(!the_killer_gave_up(FaultOom::Retry));
+    }
+
+    /// Being the victim and holding a fatal signal each end the wait alone.
+    #[test]
+    fn either_reason_takes_the_waiting_thread_out() {
+        assert!(on_the_way_out(true, false), "the chosen one");
+        assert!(on_the_way_out(false, true), "killed with the group");
+        assert!(on_the_way_out(true, true));
+        assert!(!on_the_way_out(false, false), "and otherwise it waits");
+    }
+
+    /// Any one of the three reasons stops the retry on its own, which is
+    /// what tells an `&&` of the negations from an `||` of them.
+    #[test]
+    fn each_reason_on_its_own_stops_the_retry() {
+        assert!(
+            may_wait_for_the_killer(false, false, false),
+            "a short heap, an ordinary process, a live thread"
+        );
+        assert!(
+            !may_wait_for_the_killer(true, false, false),
+            "the reserve is theirs"
+        );
+        assert!(
+            !may_wait_for_the_killer(false, true, false),
+            "on its way out"
+        );
+        assert!(
+            !may_wait_for_the_killer(false, false, true),
+            "room, so the ENOMEM is a quota's"
+        );
     }
 
     #[test]
