@@ -90,6 +90,7 @@ fn job(pid: u64) -> Job {
         fence: None,
         pid,
         queued_us: 0,
+        state: waiting(),
     }
 }
 
@@ -109,6 +110,7 @@ fn queue(file: &Arc<drm::DrmFileState>, key: (usize, u32), pid: u64) {
         .or_insert_with(|| Entity {
             active_pid: None,
             active_fence: None,
+            active_state: None,
             jobs: VecDeque::new(),
             driver,
             _file: file.clone(),
