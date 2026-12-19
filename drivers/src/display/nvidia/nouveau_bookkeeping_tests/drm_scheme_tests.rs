@@ -1003,7 +1003,6 @@ fn deferred_console_bringup_leaves_the_ladder_to_build_console_gr_ladder() {
     let again = FAKE_RM.lock().calls.clone();
     assert!(again.is_empty(), "{:?}", again);
 
-    nv::set_chan_notifier_pa(0);
     *BOOT_FB_INFO.lock() = saved_fb;
 }
 
@@ -1108,7 +1107,6 @@ fn the_console_gpu_reports_itself_ready_only_once_a_client_could_use_it() {
         "only the console GPU has an answer to give"
     );
 
-    nv::set_chan_notifier_pa(0);
     *BOOT_FB_INFO.lock() = saved_fb;
 }
 

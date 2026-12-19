@@ -1106,11 +1106,19 @@ impl NvidiaGpu {
         let fresh = rm_init::edid(instance)
             .ok()
             .filter(|d| d.supported_status == 0 && d.display_mask != 0);
+        // The connector answer for a failed EDID read is asked here, before
+        // the snapshot's lock: an RM control is a GSP RPC that can take
+        // milliseconds, and `rm_display_snap` is a spinlock every
+        // GETCONNECTOR / GETRESOURCES reader of this card takes.
+        let mask = match fresh {
+            Some(_) => None,
+            None => rm_init::connect_state(instance).ok(),
+        };
         let mut snap = self.rm_display_snap.lock();
         match (fresh, snap.as_mut()) {
             (Some(d), _) => *snap = Some((instance, d)),
             (None, Some((_, d))) => {
-                if let Ok(mask) = rm_init::connect_state(instance) {
+                if let Some(mask) = mask {
                     d.connected_mask = mask;
                 }
             }

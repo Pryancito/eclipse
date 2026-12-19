@@ -28,7 +28,6 @@ impl Registry {
 impl Drop for Registry {
     fn drop(&mut self) {
         NVIDIA_GPUS.lock().truncate(self.0);
-        nv::ctx_clear_wedged(2);
     }
 }
 

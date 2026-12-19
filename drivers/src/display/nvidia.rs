@@ -592,6 +592,16 @@ pub struct NvidiaGpu {
     /// cards answered 2001) and not the `/dev/dri` minor (a card can own
     /// more than one node).
     kms_slot: u32,
+    /// This card's wedged-context latch (bit `i` = context `i`), see
+    /// [`NvidiaGpu::ctx_is_wedged`]. Per card because context indexes are:
+    /// each card numbers its contexts from 1 in its own `nouveau_pid_ctx`.
+    ctx_wedged: AtomicU32,
+    /// Physical address of this card's ctx-0 channel error notifier, cached
+    /// when that channel is built (0 = never), for the EXEC failure path to
+    /// read with no RM call and no lock. Per card: one cached for the
+    /// system was the last card's, and a failure on the other card dumped
+    /// a notifier that was not its own.
+    chan_notifier_pa: AtomicU64,
     /// Active `VM_BIND` GPU-VA mappings, so `UNMAP` can find the RM handle
     /// to tear down.
     nouveau_vm_mappings: Mutex<Vec<super::nouveau_uapi::NouveauVmMapping>>,
@@ -982,6 +992,8 @@ impl NvidiaGpu {
             nouveau_gem_next_handle: AtomicU32::new(gem_handle_slice.base()),
             nouveau_gem_handle_end: gem_handle_slice.end(),
             kms_slot,
+            ctx_wedged: AtomicU32::new(0),
+            chan_notifier_pa: AtomicU64::new(0),
             nouveau_vm_mappings: Mutex::new(Vec::new()),
             nouveau_uvmm: Mutex::new(Vec::new()),
             file_ctx: file_ctx::Registry::new(),
@@ -4317,7 +4329,7 @@ impl DrmScheme for NvidiaGpu {
         // The ctx-0 channel's notifier page, which only exists once step17 has
         // built that channel.
         if let Ok(pa) = nvidia_rm_sys::rm_init::chan_notifier_pa(device_instance) {
-            super::nouveau_uapi::set_chan_notifier_pa(pa);
+            self.chan_notifier_pa.store(pa, Ordering::Relaxed);
         }
         alloc::format!(
             "GPU consola {:02x}:{:02x}.0 {} — ladder GR construido con el scanout ya corriendo",
@@ -6163,7 +6175,7 @@ impl DrmScheme for NvidiaGpu {
             return None;
         }
         let ctx = self.ctx_idx_for_pid(owner_pid);
-        if req.push_count == 0 && ctx >= 1 && nv::ctx_is_wedged(ctx) {
+        if req.push_count == 0 && ctx >= 1 && self.ctx_is_wedged(ctx) {
             // The health probe on a killed channel: ENODEV, no wait.
             return None;
         }
@@ -7255,6 +7267,63 @@ impl NvidiaGpu {
         }
     }
 
+    /// This card, as a key for the tables that are one for the whole system
+    /// but hold per-card ids (`nouveau_uapi`'s class objects, keyed by
+    /// channel id, context index and abi16 handle, all of them per card).
+    /// The address of the card's `NvidiaGpu`: every card lives in
+    /// `NVIDIA_GPUS` for the whole boot, and it is set before the RM is
+    /// attached, when discovery channels already record objects.
+    pub(super) fn card_key(&self) -> usize {
+        self as *const Self as usize
+    }
+
+    /// Per-context "wedged" latch of this card (bit `i` = context `i`). Set
+    /// when a client context's EXEC fence times out: its ring is jammed
+    /// (GPGet frozen) and every further submit would just re-poll a dead
+    /// fence for the full timeout while holding the RM gate -- which starves
+    /// the compositor's own rendering and froze the desktop/cursor when a
+    /// hung GL client kept retrying. Once latched, that context's submits
+    /// fast-fail (no gate-holding poll) until the process exits and its
+    /// context is rebuilt fresh. Context 0 (the compositor) is never latched.
+    /// A lock-free u32 bitmask: MAX_CTX (32) fits it exactly (bits 0..31),
+    /// which is why MAX_CTX must never exceed 32.
+    ///
+    /// One per card. It used to be one for the whole system, keyed by the
+    /// context index alone, while every card numbers its own contexts from
+    /// 1: a client that hung context 1 on one GPU fast-failed every submit
+    /// of the healthy context 1 on the other, and a fresh context 1 there
+    /// cleared the hung one's latch, so its retries went back to holding
+    /// the RM gate for the full fence timeout.
+    pub(super) fn ctx_is_wedged(&self, ctx_idx: u32) -> bool {
+        ctx_idx < 32 && (self.ctx_wedged.load(Ordering::Relaxed) & (1u32 << ctx_idx)) != 0
+    }
+
+    /// This card's ctx-0 channel error notifier, if it was ever cached.
+    pub(super) fn chan_notifier_pa_cached(&self) -> Option<u64> {
+        match self.chan_notifier_pa.load(Ordering::Relaxed) {
+            0 => None,
+            pa => Some(pa),
+        }
+    }
+
+    /// Latch context `ctx_idx` of this card as wedged.
+    pub(super) fn ctx_set_wedged(&self, ctx_idx: u32) {
+        if ctx_idx < 32 {
+            self.ctx_wedged.fetch_or(1u32 << ctx_idx, Ordering::Relaxed);
+        }
+    }
+
+    /// Clear the latch for a context slot of this card -- on process exit
+    /// (before the slot is reused) and when a fresh context is assigned, so
+    /// a re-launched client gets a clean channel, never the previous
+    /// tenant's wedged verdict.
+    pub(super) fn ctx_clear_wedged(&self, ctx_idx: u32) {
+        if ctx_idx < 32 {
+            self.ctx_wedged
+                .fetch_and(!(1u32 << ctx_idx), Ordering::Relaxed);
+        }
+    }
+
     fn ensure_console_gpu_brought_up(&self) {
         // Secondary GPUs are already state-loaded at boot by
         // `auto_bringup_compute`; only the console GPU is skipped there, so it is
@@ -7846,7 +7915,6 @@ impl NvidiaGpu {
     /// one, or an idle one. What `CPU_PREP` waits on, and what a
     /// `GEM_CLOSE` with the buffer still queued defers the free behind.
     fn ring_idle_probe(&self, owner_pid: u64) -> Option<RingProbe> {
-        use super::nouveau_uapi as nv;
         // Resolve the channel this pid submits on WITHOUT defaulting to ctx 0:
         // a client whose own context is not ready yet has queued nothing, and
         // only the compositor (no per-pid entry, owner of the RM channel)
@@ -7899,7 +7967,7 @@ impl NvidiaGpu {
         // probe (ENODEV). Spinning here instead cost the caller the full
         // timeout per call, on the CPU, and wrote a probe fence into a ring
         // the GPU stopped reading.
-        if ctx_idx >= 1 && nv::ctx_is_wedged(ctx_idx) {
+        if ctx_idx >= 1 && self.ctx_is_wedged(ctx_idx) {
             return None;
         }
         let queued = match self.nouveau_fast.lock().get(ctx_idx as usize) {
@@ -8129,7 +8197,7 @@ impl NvidiaGpu {
         //    handle table. Scope to THIS pid.
         {
             use super::nouveau_uapi as nv;
-            let leftovers = nv::class_objects_drain_pid(pid);
+            let leftovers = nv::class_objects_drain_pid(self.card_key(), pid);
             if !leftovers.is_empty() {
                 if let Some(device_instance) = device_instance {
                     for (_, h_object, ctx_idx) in &leftovers {
@@ -8159,7 +8227,7 @@ impl NvidiaGpu {
                 #[cfg(test)]
                 run_test_hook(&CTX_TEARDOWN_HOOK);
                 let status = nvidia_rm_sys::rm_init::ctx_free(device_instance, ctx_idx);
-                super::nouveau_uapi::ctx_clear_wedged(ctx_idx);
+                self.ctx_clear_wedged(ctx_idx);
                 log::info!(
                     "[nouveau-uapi] {}: freed CTX {} -> status={:#x}",
                     why,
@@ -8571,7 +8639,7 @@ impl NvidiaGpu {
             for d in self.nouveau_deferred_frees.lock().iter_mut() {
                 maps += rekey_owners(&mut d.mappings, pid, tomb, |m| &mut m.owner_pid);
             }
-            let classes = super::nouveau_uapi::class_objects_rekey_pid(pid, tomb);
+            let classes = super::nouveau_uapi::class_objects_rekey_pid(self.card_key(), pid, tomb);
             let refs = crate::scheme::gem_mmap::rekey_pid(pid, tomb);
             z.pid = tomb;
             log::warn!(
@@ -8725,7 +8793,7 @@ impl NvidiaGpu {
                 // GPGet froze for a full second: the channel is wedged, the
                 // same condition the RM path reported as BUSY_RETRY.
                 if self.ctx_is_latchable(ctx_idx) {
-                    nv::ctx_set_wedged(ctx_idx);
+                    self.ctx_set_wedged(ctx_idx);
                 }
                 crate::klog_warn!(
                     "[nouveau-uapi] EXEC(direct): ctx{} ring did not free {} slot(s) in 1s (GPPut={} GPGet={}) -- channel wedged, EIO (NVK: device-lost) pid={} {}",
@@ -8766,7 +8834,7 @@ impl NvidiaGpu {
         };
         let current = unsafe { core::ptr::read_volatile(fence_va as *const u32) };
         if self.ctx_is_latchable(ctx_idx) {
-            nv::ctx_set_wedged(ctx_idx);
+            self.ctx_set_wedged(ctx_idx);
         }
         // syncobj has just released this fence's CPU-side waiters: the point
         // is signaled, so the client's `WAIT` fails on its next probe instead
@@ -9047,7 +9115,6 @@ impl NvidiaGpu {
     /// same way -- wearing the tombstone pid from the start, since the
     /// process is alive and everything else it owns stays its own.
     fn retire_wedged_ctx_of(&self, pid: u64) {
-        use super::nouveau_uapi as nv;
         if pid == 0 {
             return;
         }
@@ -9067,7 +9134,7 @@ impl NvidiaGpu {
             let mut map = self.nouveau_pid_ctx.lock();
             let Some(i) = map
                 .iter()
-                .position(|t| t.0 == pid && t.4 && t.1 >= 1 && nv::ctx_is_wedged(t.1))
+                .position(|t| t.0 == pid && t.4 && t.1 >= 1 && self.ctx_is_wedged(t.1))
             else {
                 return;
             };
@@ -9189,7 +9256,7 @@ impl NvidiaGpu {
                     " pid={}->ctx{}{}",
                     t.0,
                     t.1,
-                    if nv::ctx_is_wedged(t.1) {
+                    if self.ctx_is_wedged(t.1) {
                         "(WEDGED)"
                     } else {
                         ""
@@ -9368,7 +9435,7 @@ impl NvidiaGpu {
             Ok(c) if c.sched_status == 0 => {
                 // Fresh channel: clear any stale wedged latch from a prior
                 // tenant of this slot, so this client starts un-wedged.
-                nv::ctx_clear_wedged(idx);
+                self.ctx_clear_wedged(idx);
                 crate::klog_warn!(
                     "[nouveau-uapi] ctx: pid={} -> CTX {} (own context: hVas={:#x} hChannel={:#x} bufGpuVA={:#x})",
                     owner_pid,
@@ -9664,6 +9731,7 @@ impl NvidiaGpu {
                 Ok((h_object, 0)) => {
                     if abi16 {
                         nv::abi16_object_insert(
+                            self.card_key(),
                             channel_token,
                             object_token as u32,
                             h_object,
@@ -9672,6 +9740,7 @@ impl NvidiaGpu {
                         );
                     } else {
                         nv::class_object_insert(
+                            self.card_key(),
                             channel_token,
                             object_token,
                             h_object,
@@ -9720,7 +9789,14 @@ impl NvidiaGpu {
                 // No RM object behind it, so no context either: the 0 below
                 // is never used as a client, `class_free` is never called for
                 // an rm_handle of 0.
-                nv::abi16_object_insert(channel_token, object_token as u32, 0, owner_pid, 0);
+                nv::abi16_object_insert(
+                    self.card_key(),
+                    channel_token,
+                    object_token as u32,
+                    0,
+                    owner_pid,
+                    0,
+                );
             }
         }
         Ok(())
@@ -10184,7 +10260,9 @@ impl NvidiaGpu {
                 self.nouveau_nvif_devices
                     .lock()
                     .retain(|d| *d != (owner_pid, hdr.object));
-                if let Some((h_object, ctx_idx)) = nv::class_object_remove(hdr.object, owner_pid) {
+                if let Some((h_object, ctx_idx)) =
+                    nv::class_object_remove(self.card_key(), hdr.object, owner_pid)
+                {
                     if let Some(device_instance) = *self.rm_device_instance.lock() {
                         let status =
                             nvidia_rm_sys::rm_init::class_free(device_instance, ctx_idx, h_object);
@@ -10604,7 +10682,7 @@ impl NvidiaGpu {
                 // (DEADLOCK: spinlock(s) stuck >8s). The failure path only
                 // does a lock-free phys read of this cached PA.
                 match nvidia_rm_sys::rm_init::chan_notifier_pa(device_instance) {
-                    Ok(pa) => nv::set_chan_notifier_pa(pa),
+                    Ok(pa) => self.chan_notifier_pa.store(pa, Ordering::Relaxed),
                     Err(status) => crate::klog_warn!(
                         "[nouveau-uapi] CHANNEL_ALLOC: error-notifier PA lookup failed, \
                          NV_STATUS={:#x} (RC dump on EXEC failure unavailable)",
@@ -10767,7 +10845,8 @@ impl NvidiaGpu {
                 // VAS is shared across channels of the same pid.
                 // (Drained whatever backs the channel: an abi16 object on a
                 // discovery channel is bookkeeping that must go with it.)
-                let leftovers = nv::class_objects_drain_channel(channel_id as u64, owner_pid);
+                let leftovers =
+                    nv::class_objects_drain_channel(self.card_key(), channel_id as u64, owner_pid);
                 if was_rm_backed {
                     if let Some(device_instance) = *self.rm_device_instance.lock() {
                         for (_token, h_object, ctx_idx) in leftovers.iter() {
@@ -11297,7 +11376,7 @@ impl NvidiaGpu {
                     // with a less truthful errno.
                     {
                         let probe_ctx = self.ctx_idx_for_pid(owner_pid);
-                        if probe_ctx >= 1 && nv::ctx_is_wedged(probe_ctx) {
+                        if probe_ctx >= 1 && self.ctx_is_wedged(probe_ctx) {
                             // The one ENODEV in this arm that said nothing.
                             // NVK turns it into VK_ERROR_DEVICE_LOST with no
                             // kernel line beside it, so from the outside it
@@ -11677,7 +11756,7 @@ impl NvidiaGpu {
                 // would otherwise hold the RM gate for the full timeout on every
                 // attempt, starving the compositor's own rendering and freezing
                 // the desktop/cursor. ctx 0 (the compositor) is never wedged.
-                if ctx_idx >= 1 && nv::ctx_is_wedged(ctx_idx) {
+                if ctx_idx >= 1 && self.ctx_is_wedged(ctx_idx) {
                     // Silent until now, and this is the arm a client stays in:
                     // once its ring jams, EVERY later submit dies here, so the
                     // app reports device-lost forever while dmesg says nothing
@@ -11991,7 +12070,7 @@ impl NvidiaGpu {
                             && r.fence_submit_status == 0
                             && r.fence_wait_status != 0
                         {
-                            nv::ctx_set_wedged(ctx_idx);
+                            self.ctx_set_wedged(ctx_idx);
                             crate::klog_warn!(
                                 "[nouveau-uapi] EXEC: CTX {} wedged (fence timeout) -- fast-failing \
                                  its submits until it exits or reallocates so the compositor keeps running",
@@ -12103,7 +12182,7 @@ impl NvidiaGpu {
                             || r.fence_wait_status != 0)
                             && !NOTIFIER_DUMPED.swap(true, Ordering::Relaxed)
                         {
-                            match nv::chan_notifier_pa_cached() {
+                            match self.chan_notifier_pa_cached() {
                                 Some(pa) => {
                                     // NvNotification (nvgputypes.h): u32 ts[2],
                                     // u32 info32, u16 info16, u16 status.
@@ -12781,9 +12860,12 @@ impl NvidiaGpu {
                 if !self.nouveau_channel_is_callers(req.channel, owner_pid) {
                     return Err(nv::EINVAL);
                 }
-                let Some((h_object, ctx_idx)) =
-                    nv::abi16_object_remove(req.channel as u64, req.handle, owner_pid)
-                else {
+                let Some((h_object, ctx_idx)) = nv::abi16_object_remove(
+                    self.card_key(),
+                    req.channel as u64,
+                    req.handle,
+                    owner_pid,
+                ) else {
                     return Err(nv::ENOENT);
                 };
                 if h_object != 0 {

@@ -1262,7 +1262,7 @@ fn nvif_new_of_a_subchannel_needs_the_callers_channel_and_records_nothing_withou
         Err(nv::EINVAL)
     );
     assert!(
-        nv::class_objects_drain_pid(A).is_empty(),
+        nv::class_objects_drain_pid(gpu.card_key(), A).is_empty(),
         "a discovery channel builds no RM object, so there is nothing to reap"
     );
     assert_eq!(channel_free(&gpu, 0, A), Ok(0));
@@ -1280,10 +1280,10 @@ fn nvif_del_and_the_class_registry_are_scoped_to_the_owner_and_the_channel() {
     // The ctx index each object was built in travels with it: the RM handle
     // only exists in that context's client, so every remove/drain below has
     // to hand it back for the free to name the right client.
-    nv::class_object_insert(3, 0x1000, 0x5a5a, A, 1);
-    nv::class_object_insert(3, 0x1000, 0x6b6b, B, 2);
-    nv::class_object_insert(4, 0x2000, 0x7c7c, A, 1);
-    nv::class_object_insert(3, 0x3000, 0x8d8d, A, 1);
+    nv::class_object_insert(gpu.card_key(), 3, 0x1000, 0x5a5a, A, 1);
+    nv::class_object_insert(gpu.card_key(), 3, 0x1000, 0x6b6b, B, 2);
+    nv::class_object_insert(gpu.card_key(), 4, 0x2000, 0x7c7c, A, 1);
+    nv::class_object_insert(gpu.card_key(), 3, 0x3000, 0x8d8d, A, 1);
     // A DEL names the object by the cookie mesa passed at NEW (a heap
     // pointer, so equal across processes): only the caller's goes.
     assert_eq!(
@@ -1295,30 +1295,43 @@ fn nvif_del_and_the_class_registry_are_scoped_to_the_owner_and_the_channel() {
         Nvif::new(nv::NVIF_IOCTL_V0_DEL, 0, 3, 0x1000, HDR).send(&gpu, A),
         Ok(0)
     );
-    assert_eq!(nv::class_object_remove(0x1000, A), None, "gone");
     assert_eq!(
-        nv::class_object_remove(0x1000, B),
+        nv::class_object_remove(gpu.card_key(), 0x1000, A),
+        None,
+        "gone"
+    );
+    assert_eq!(
+        nv::class_object_remove(gpu.card_key(), 0x1000, B),
         Some((0x6b6b, 2)),
         "B's survived A's DEL, with B's own context"
     );
     // CHANNEL_FREE reaps what a process left on THAT channel.
-    assert_eq!(nv::class_objects_drain_channel(3, B), alloc::vec![]);
     assert_eq!(
-        nv::class_objects_drain_channel(3, A),
+        nv::class_objects_drain_channel(gpu.card_key(), 3, B),
+        alloc::vec![]
+    );
+    assert_eq!(
+        nv::class_objects_drain_channel(gpu.card_key(), 3, A),
         alloc::vec![(0x3000, 0x8d8d, 1)]
     );
-    assert_eq!(nv::class_objects_drain_channel(4, B), alloc::vec![]);
-    // Process exit reaps everything of that pid, across channels.
-    nv::class_object_insert(5, 0x5000, 0x9e9e, A, 1);
-    nv::class_object_insert(5, 0x6000, 0xafaf, B, 2);
     assert_eq!(
-        nv::class_objects_drain_pid(A),
+        nv::class_objects_drain_channel(gpu.card_key(), 4, B),
+        alloc::vec![]
+    );
+    // Process exit reaps everything of that pid, across channels.
+    nv::class_object_insert(gpu.card_key(), 5, 0x5000, 0x9e9e, A, 1);
+    nv::class_object_insert(gpu.card_key(), 5, 0x6000, 0xafaf, B, 2);
+    assert_eq!(
+        nv::class_objects_drain_pid(gpu.card_key(), A),
         alloc::vec![(0x2000, 0x7c7c, 1), (0x5000, 0x9e9e, 1)],
         "in insertion order"
     );
-    assert_eq!(nv::class_objects_drain_pid(A), alloc::vec![]);
     assert_eq!(
-        nv::class_objects_drain_pid(B),
+        nv::class_objects_drain_pid(gpu.card_key(), A),
+        alloc::vec![]
+    );
+    assert_eq!(
+        nv::class_objects_drain_pid(gpu.card_key(), B),
         alloc::vec![(0x6000, 0xafaf, 2)]
     );
 }
@@ -2190,7 +2203,7 @@ fn with_the_rm_a_subchannel_new_builds_the_class_on_the_callers_context_and_chan
         assert_eq!(f.maps.len(), 1);
         assert_eq!(f.bad, 0);
     }
-    assert!(nv::class_objects_drain_pid(A).is_empty());
+    assert!(nv::class_objects_drain_pid(gpu.card_key(), A).is_empty());
     // The RM refuses the class: the NEW fails rather than leaving a
     // class NVK will submit methods of.
     channel_alloc(&gpu, A).unwrap();
@@ -2200,9 +2213,62 @@ fn with_the_rm_a_subchannel_new_builds_the_class_on_the_callers_context_and_chan
         Err(nv::EINVAL)
     );
     FAKE_RM.lock().refuse_class = false;
-    assert!(nv::class_objects_drain_pid(A).is_empty());
+    assert!(nv::class_objects_drain_pid(gpu.card_key(), A).is_empty());
     gpu.nouveau_release_process(A);
     gpu.nouveau_release_process(B);
+}
+
+/// One process with a channel on each of two cards (Abyss opens both GPUs)
+/// gets channel 0 and context 1 on both, and makes the same classes with the
+/// same cookies on both. The class-object table is one for the system, so
+/// without the card in its key a `CHANNEL_FREE` on the second card reaped the
+/// first card's objects too, and freed their RM handles on the wrong GPU;
+/// the process's exit on one card did the same to the other's.
+#[test]
+fn class_objects_of_one_card_are_never_reaped_by_another_cards_channel_free_or_exit() {
+    let _g = LOCK.lock();
+    let _live = LiveBytes::hold();
+    let first = gpu_rm();
+    let second = gpu();
+    *second.rm_device_instance.lock() = Some(0);
+    second.ctx0_owner.store(COMP, Ordering::Release);
+    channel_alloc(&first, A).unwrap();
+    channel_alloc(&second, A).unwrap();
+    assert_eq!(subchan_new(0, 0xc597, 0x1000).send(&first, A), Ok(0));
+    assert_eq!(subchan_new(0, 0xc597, 0x1000).send(&second, A), Ok(0));
+    let first_h = FAKE_RM.lock().classes[0].0;
+    assert_eq!(FAKE_RM.lock().classes.len(), 2);
+
+    assert_eq!(channel_free(&second, 0, A), Ok(0));
+    {
+        let f = FAKE_RM.lock();
+        assert_eq!(
+            f.class_frees, 1,
+            "the second card's channel reaps its own object only"
+        );
+        assert_eq!(
+            f.classes.iter().map(|c| c.0).collect::<Vec<_>>(),
+            [first_h],
+            "the first card's class is still alive"
+        );
+    }
+    assert_eq!(
+        nv::class_objects_drain_channel(second.card_key(), 0, A),
+        alloc::vec![]
+    );
+
+    // The same at exit: the second card's teardown takes nothing of the
+    // first card's.
+    assert_eq!(subchan_new(0, 0xc5c0, 0x2000).send(&first, A), Ok(0));
+    second.nouveau_release_process(A);
+    assert_eq!(FAKE_RM.lock().class_frees, 1);
+    assert_eq!(
+        nv::class_objects_drain_pid(first.card_key(), A).len(),
+        2,
+        "both of the first card's objects are still on its books"
+    );
+    first.nouveau_release_process(A);
+    assert_eq!(FAKE_RM.lock().bad, 0);
 }
 
 #[test]
@@ -2825,6 +2891,54 @@ fn exec_waits_on_the_cpu_before_submitting_and_never_submits_after_a_wait_fails(
 /// wait-before-signal that Mesa's submit thread is meant to hold back
 /// until the signal is submitted looked like a GPU hang if it slipped
 /// through, and cost the core ten seconds for it.
+/// Every card numbers its contexts from 1, so a client on each of two
+/// GPUs is context 1 on both. The wedged latch was one bitmask for the
+/// system: a client that hung context 1 on one card made the healthy
+/// context 1 on the other answer ENODEV to every submit, and a fresh
+/// context 1 there cleared the hung one's latch.
+#[test]
+fn a_wedged_context_on_one_card_does_not_wedge_the_same_index_on_another() {
+    let _g = LOCK.lock();
+    let _live = LiveBytes::hold();
+    let first = gpu_rm();
+    let second = gpu();
+    *second.rm_device_instance.lock() = Some(0);
+    second.ctx0_owner.store(COMP, Ordering::Release);
+    let ch_first = client_with_pushbuf(&first, A);
+    // The fake RM is one for both cards: B binds at a VA of its own.
+    let ch_second = channel_alloc(&second, B).unwrap().channel as u32;
+    let h = gem_new_rm(&second, 65536, nv::NOUVEAU_GEM_DOMAIN_GART, B)
+        .unwrap()
+        .handle;
+    assert_eq!(
+        vm_bind_ops(&second, B, &mut [map(h, PUSH_VA + (1 << 20), 65536)]),
+        Ok(0)
+    );
+    let out = syncobj::create(false);
+
+    first.ctx_set_wedged(1);
+    assert!(!second.ctx_is_wedged(1), "the latch is the first card's");
+    assert_eq!(
+        exec(&first, A, ch_first, &[], &[], &[sync(out)]),
+        Err(nv::ENODEV),
+        "the hung context fast-fails"
+    );
+    assert_eq!(
+        exec(&second, B, ch_second, &[], &[], &[sync(out)]),
+        Ok(0),
+        "context 1 of the other card is healthy and keeps working"
+    );
+    second.ctx_clear_wedged(1);
+    assert!(
+        first.ctx_is_wedged(1),
+        "clearing the other card's context 1 does not unlatch this one"
+    );
+
+    assert!(syncobj::destroy(out));
+    first.nouveau_release_process(A);
+    second.nouveau_release_process(B);
+}
+
 #[test]
 fn exec_with_no_pushes_is_the_health_probe_that_waits_and_signals_without_the_ring() {
     let _g = LOCK.lock();
@@ -2851,9 +2965,9 @@ fn exec_with_no_pushes_is_the_health_probe_that_waits_and_signals_without_the_ri
         Err(nv::ENOENT)
     );
     // Still a health probe: a wedged context answers ENODEV.
-    nv::ctx_set_wedged(1);
+    gpu.ctx_set_wedged(1);
     assert_eq!(exec(&gpu, A, ch, &[], &[], &[sync(out)]), Err(nv::ENODEV));
-    nv::ctx_clear_wedged(1);
+    gpu.ctx_clear_wedged(1);
     assert_eq!(exec(&gpu, A, ch, &[], &[], &[sync_tl(out, 2)]), Ok(0));
     assert_eq!(syncobj::query(out), Some(2));
     for h in [a, b, out] {
@@ -3057,7 +3171,7 @@ fn exec_failures_of_the_ring_are_eio_and_only_a_lost_fence_wedges_the_context_un
     );
     FAKE_RM.lock().ring_full = false;
     assert_eq!(syncobj::query(out), Some(1), "released as errored");
-    assert!(!nv::ctx_is_wedged(1), "a refused submit is not a hang");
+    assert!(!gpu.ctx_is_wedged(1), "a refused submit is not a hang");
     assert_eq!(
         exec(&gpu, A, ch, &[push(PUSH_VA, 16)], &[], &[sync(out)]),
         Ok(0),
@@ -3076,7 +3190,7 @@ fn exec_failures_of_the_ring_are_eio_and_only_a_lost_fence_wedges_the_context_un
     crate::nvme::nvme_queue::test_clock::set_auto_advance(0);
     FAKE_RM.lock().fence_stalls = false;
     assert_eq!(syncobj::query(out), Some(2), "released as errored");
-    assert!(nv::ctx_is_wedged(1));
+    assert!(gpu.ctx_is_wedged(1));
     let before = FAKE_RM.lock().calls.len();
     assert_eq!(
         exec(&gpu, A, ch, &[push(PUSH_VA, 16)], &[], &[]),
@@ -3090,7 +3204,7 @@ fn exec_failures_of_the_ring_are_eio_and_only_a_lost_fence_wedges_the_context_un
     assert_eq!(exec(&gpu, B, 1, &[push(PUSH_VA, 16)], &[], &[]), Ok(0));
     // A exits and comes back: the slot is clean again.
     gpu.nouveau_release_process(A);
-    assert!(!nv::ctx_is_wedged(1));
+    assert!(!gpu.ctx_is_wedged(1));
     let ch = client_with_pushbuf(&gpu, A);
     assert_eq!(exec(&gpu, A, ch, &[push(PUSH_VA, 16)], &[], &[]), Ok(0));
     assert!(syncobj::destroy(out));
@@ -3127,7 +3241,7 @@ fn a_new_channel_after_the_wedged_one_is_freed_gets_a_fresh_context() {
     );
     crate::nvme::nvme_queue::test_clock::set_auto_advance(0);
     FAKE_RM.lock().fence_stalls = false;
-    assert!(nv::ctx_is_wedged(1));
+    assert!(gpu.ctx_is_wedged(1));
     // A second channel while the first is still open shares its VAS:
     // the same context, wedged as it is (NVK's other instance in the
     // same process would be rendering in that VAS).
@@ -3135,14 +3249,14 @@ fn a_new_channel_after_the_wedged_one_is_freed_gets_a_fresh_context() {
     let ch2 = channel_alloc(&gpu, A).unwrap().channel as u32;
     assert_eq!(rm_calls_since(before), [] as [&str; 0]);
     assert_eq!(ctx_of(&gpu, A), Some((1, true)));
-    assert!(nv::ctx_is_wedged(1));
+    assert!(gpu.ctx_is_wedged(1));
     assert_eq!(
         exec(&gpu, A, ch2, &[push(PUSH_VA, 16)], &[], &[]),
         Err(nv::EIO)
     );
     assert_eq!(channel_free(&gpu, ch as i32, A), Ok(0));
     assert_eq!(channel_free(&gpu, ch2 as i32, A), Ok(0));
-    assert!(nv::ctx_is_wedged(1), "freeing channels judges nothing");
+    assert!(gpu.ctx_is_wedged(1), "freeing channels judges nothing");
     // No channel left: the next CHANNEL_ALLOC retires the wedged context
     // and the channel it hands out is on a fresh one.
     let before = FAKE_RM.lock().calls.len();
@@ -3156,7 +3270,7 @@ fn a_new_channel_after_the_wedged_one_is_freed_gets_a_fresh_context() {
         "the old context freed, then a new one built: {:?}",
         calls
     );
-    assert!(!nv::ctx_is_wedged(1));
+    assert!(!gpu.ctx_is_wedged(1));
     assert_eq!(ctx_of(&gpu, A), Some((1, true)));
     assert!(gpu.nouveau_ctx_teardown.lock().is_empty());
     assert!(gpu.nouveau_zombies.lock().is_empty());
@@ -3186,7 +3300,7 @@ fn a_new_channel_after_the_wedged_one_is_freed_gets_a_fresh_context() {
         Err(nv::EIO),
         "nothing is bound at the old VA"
     );
-    assert!(!nv::ctx_is_wedged(1), "a refused submit is not a hang");
+    assert!(!gpu.ctx_is_wedged(1), "a refused submit is not a hang");
     assert_eq!(vm_bind_ops(&gpu, A, &mut [map(h, PUSH_VA, 65536)]), Ok(0));
     let out2 = syncobj::create(false);
     assert_eq!(
@@ -3231,7 +3345,7 @@ fn the_index_of_a_wedged_context_being_retired_is_not_handed_to_a_newcomer() {
     );
     crate::nvme::nvme_queue::test_clock::set_auto_advance(0);
     FAKE_RM.lock().fence_stalls = false;
-    assert!(nv::ctx_is_wedged(1));
+    assert!(gpu.ctx_is_wedged(1));
     assert_eq!(channel_free(gpu, ch as i32, A), Ok(0));
     let newcomer: std::sync::Arc<std::sync::Mutex<Option<(u32, Option<(u32, bool)>)>>> =
         Default::default();
@@ -3252,7 +3366,7 @@ fn the_index_of_a_wedged_context_being_retired_is_not_handed_to_a_newcomer() {
         .expect("the newcomer came during the retirement");
     assert_eq!(ctx_b, Some((2, true)), "not the index being retired");
     assert_eq!(ctx_of(gpu, A), Some((1, true)), "free once freed");
-    assert!(!nv::ctx_is_wedged(1));
+    assert!(!gpu.ctx_is_wedged(1));
     assert!(FAKE_RM.lock().ctxs.contains(&2), "B's context is alive");
     assert_eq!(exec(gpu, B, ch_b, &[push(PUSH_VA, 16)], &[], &[]), Ok(0));
     let h = gem_new_rm(gpu, 65536, nv::NOUVEAU_GEM_DOMAIN_GART, A)
@@ -3868,7 +3982,7 @@ fn a_full_ring_waits_for_the_gpu_and_one_that_never_drains_is_eio_and_wedges_the
         }
     );
     assert_eq!(userd(&c), (0, 0));
-    assert!(!nv::ctx_is_wedged(1));
+    assert!(!gpu.ctx_is_wedged(1));
     // Fill it again, and this time nothing drains it: after 10 s
     // (1 ms per clock read) the submit is EIO and the channel is
     // latched WEDGED, so the client fast-fails instead of hanging the
@@ -3887,7 +4001,7 @@ fn a_full_ring_waits_for_the_gpu_and_one_that_never_drains_is_eio_and_wedges_the
         Err(nv::EIO)
     );
     test_clock::set_auto_advance(0);
-    assert!(nv::ctx_is_wedged(1));
+    assert!(gpu.ctx_is_wedged(1));
     assert_eq!(userd(&c), (0, 127), "nothing was written over the ring");
     assert_eq!(
         syncobj::query(out),
@@ -3911,7 +4025,7 @@ fn a_full_ring_waits_for_the_gpu_and_one_that_never_drains_is_eio_and_wedges_the
     assert_eq!(exec(&gpu, B, ch_b, &[push(PUSH_VA, 16)], &[], &[]), Ok(0));
     // A exits and comes back: a fresh channel, ring at 0.
     gpu.nouveau_release_process(A);
-    assert!(!nv::ctx_is_wedged(1));
+    assert!(!gpu.ctx_is_wedged(1));
     assert_eq!(FAKE_RM.lock().fast_releases, [1]);
     let ch = client_with_pushbuf(&gpu, A);
     assert_eq!(exec(&gpu, A, ch, &[push(PUSH_VA, 16)], &[], &[]), Ok(0));
@@ -3968,7 +4082,7 @@ fn exit_releases_the_window_before_freeing_the_context_and_lets_go_of_the_fences
     assert!(!syncobj::has_pending());
     assert_eq!(syncobj::query(out), Some(1));
     assert_eq!(syncobj::query(tl), Some(4));
-    assert!(!nv::ctx_is_wedged(1), "abandoned, not timed out");
+    assert!(!gpu.ctx_is_wedged(1), "abandoned, not timed out");
     // Back: a fresh window and ring.
     let ch = client_with_pushbuf(&gpu, A);
     let before = FAKE_RM.lock().calls.len();
@@ -4177,7 +4291,7 @@ fn cpu_prep_waits_for_everything_queued_on_the_channel_behind_a_probe_fence_of_i
     });
     assert_eq!(late, Err(nv::EBUSY));
     test_clock::set_auto_advance(0);
-    assert!(!nv::ctx_is_wedged(1), "a slow GPU is not a hung one");
+    assert!(!gpu.ctx_is_wedged(1), "a slow GPU is not a hung one");
     // A process without a channel of its own has queued nothing.
     let hs = gem_new_rm(&gpu, 4096, nv::NOUVEAU_GEM_DOMAIN_GART, STRANGER)
         .unwrap()
@@ -4245,7 +4359,7 @@ fn cpu_prep_nowait_is_bit_zero_as_libdrm_sends_it_and_write_is_not_it() {
         );
     }
     test_clock::set_auto_advance(0);
-    assert!(!nv::ctx_is_wedged(1), "a slow GPU is not a hung one");
+    assert!(!gpu.ctx_is_wedged(1), "a slow GPU is not a hung one");
     gpu.nouveau_release_process(A);
     assert_eq!(FAKE_RM.lock().bad, 0);
 }
@@ -6129,13 +6243,13 @@ fn a_fence_that_never_lands_wedges_the_channel_and_the_clients_next_submit_is_de
     ));
     assert_eq!(landing_zone(&c), 0, "nothing landed");
     assert!(
-        !nv::ctx_is_wedged(1),
+        !gpu.ctx_is_wedged(1),
         "syncobj released the waiter; latching is the driver's, on the upcall"
     );
     // The upcall, as syncobj makes it.
     gpu.fast_fence_timeout(ctx, fence_va, payload, out, 1);
-    assert!(nv::ctx_is_wedged(1));
-    assert!(!nv::ctx_is_wedged(2), "B's channel is B's");
+    assert!(gpu.ctx_is_wedged(1));
+    assert!(!gpu.ctx_is_wedged(2), "B's channel is B's");
     assert_eq!(FAKE_RM.lock().bad, 0);
     // A's next submit: device lost, and nothing more reaches the ring.
     let (get, put) = userd(&c);
@@ -6161,7 +6275,7 @@ fn a_fence_that_never_lands_wedges_the_channel_and_the_clients_next_submit_is_de
     );
     // Exit clears it; A comes back on a fresh channel.
     gpu.nouveau_release_process(A);
-    assert!(!nv::ctx_is_wedged(1));
+    assert!(!gpu.ctx_is_wedged(1));
     assert_eq!(FAKE_RM.lock().fast_releases, [1]);
     let ch = client_with_pushbuf(&gpu, A);
     assert_eq!(exec(&gpu, A, ch, &[push(PUSH_VA, 16)], &[], &[]), Ok(0));
@@ -6191,14 +6305,14 @@ fn a_timeout_for_a_landing_zone_that_is_not_this_channels_does_not_wedge_it() {
     // with two: the hook fans out to every GPU).
     let elsewhere = 0u32;
     gpu.fast_fence_timeout(1, &elsewhere as *const u32 as usize, 1, out, 1);
-    assert!(!nv::ctx_is_wedged(1));
+    assert!(!gpu.ctx_is_wedged(1));
     // A's zone named under another index: ctx 0 (the compositor, never
     // prepared here), one with no slot at all, and B's, not prepared yet.
     for idx in [0, 2, 40] {
         gpu.fast_fence_timeout(idx, zone, 1, out, 1);
-        assert!(!nv::ctx_is_wedged(idx), "ctx{}", idx);
+        assert!(!gpu.ctx_is_wedged(idx), "ctx{}", idx);
     }
-    assert!(!nv::ctx_is_wedged(1));
+    assert!(!gpu.ctx_is_wedged(1));
     assert_eq!(
         exec(&gpu, A, ch, &[push(PUSH_VA, 16)], &[], &[]),
         Ok(0),
@@ -6207,23 +6321,23 @@ fn a_timeout_for_a_landing_zone_that_is_not_this_channels_does_not_wedge_it() {
     // A goes away; a late call naming its old zone finds no channel.
     gpu.nouveau_release_process(A);
     gpu.fast_fence_timeout(1, zone, 1, out, 1);
-    assert!(!nv::ctx_is_wedged(1));
+    assert!(!gpu.ctx_is_wedged(1));
     // B inherits the index with a zone of its own; A's old one is not it,
     // and a latch anything left on the index is not B's either.
-    nv::ctx_set_wedged(1);
+    gpu.ctx_set_wedged(1);
     let ch_b = client_with_pushbuf(&gpu, B);
     assert_eq!(exec(&gpu, B, ch_b, &[push(PUSH_VA, 16)], &[], &[]), Ok(0));
     assert_eq!(ctx_of(&gpu, B), Some((1, true)));
     assert_ne!(landing_zone_va(&chan(1)), zone);
     gpu.fast_fence_timeout(1, zone, 1, out, 1);
-    assert!(!nv::ctx_is_wedged(1), "A's stale timeout is not B's");
+    assert!(!gpu.ctx_is_wedged(1), "A's stale timeout is not B's");
     assert_eq!(exec(&gpu, B, ch_b, &[push(PUSH_VA, 16)], &[], &[]), Ok(0));
     // Its own zone is.
     gpu.fast_fence_timeout(1, landing_zone_va(&chan(1)), 1, out, 1);
-    assert!(nv::ctx_is_wedged(1));
+    assert!(gpu.ctx_is_wedged(1));
     assert!(syncobj::destroy(out));
     gpu.nouveau_release_process(B);
-    assert!(!nv::ctx_is_wedged(1));
+    assert!(!gpu.ctx_is_wedged(1));
     assert_eq!(FAKE_RM.lock().bad, 0);
 }
 
@@ -6260,16 +6374,16 @@ fn a_client_that_exits_or_closes_its_syncobj_mid_frame_leaves_nothing_to_time_ou
     gpu.nouveau_release_process(A);
     assert!(!syncobj::has_pending());
     assert_eq!(syncobj::query(kept), Some(1));
-    assert!(!nv::ctx_is_wedged(1));
+    assert!(!gpu.ctx_is_wedged(1));
     test_clock::advance(crate::scheme::syncobj::FENCE_TIMEOUT_US + 1);
     assert_eq!(syncobj::poll_pending(), 0);
-    assert!(!nv::ctx_is_wedged(1));
+    assert!(!gpu.ctx_is_wedged(1));
     // B on the same index in the meantime: no ghost from A reaches it.
     let ch_b = client_with_pushbuf(&gpu, B);
     assert_eq!(exec(&gpu, B, ch_b, &[push(PUSH_VA, 16)], &[], &[]), Ok(0));
     assert_eq!(ctx_of(&gpu, B), Some((1, true)));
     assert_eq!(syncobj::poll_pending(), 0);
-    assert!(!nv::ctx_is_wedged(1));
+    assert!(!gpu.ctx_is_wedged(1));
     assert!(syncobj::destroy(kept));
     gpu.nouveau_release_process(B);
     assert_eq!(FAKE_RM.lock().bad, 0);
@@ -6294,7 +6408,7 @@ fn cpu_prep_on_a_wedged_channel_answers_at_once_and_writes_nothing_to_the_jammed
     test_clock::advance(crate::scheme::syncobj::FENCE_TIMEOUT_US);
     assert_eq!(syncobj::poll_pending(), 0);
     gpu.fast_fence_timeout(ctx, fence_va, payload, out, 1);
-    assert!(nv::ctx_is_wedged(1));
+    assert!(gpu.ctx_is_wedged(1));
     assert_eq!(userd(&c), (0, 2));
     let bell = doorbell(&gpu);
     // The clock moves 1 ms per read from here on: a prep that waits shows
@@ -7103,8 +7217,7 @@ fn the_compositor_claims_ctx0_through_the_ladder_once_and_keeps_it_across_its_th
     // name in `nvidia-smi`. Context 0's client is KERNEL + admin, and the
     // RM skips exactly those when it answers GPU_GET_PIDS, so for as long
     // as the compositor ran on it no pid could have made it appear.
-    nv::set_chan_notifier_pa(0);
-    assert_eq!(nv::chan_notifier_pa_cached(), None);
+    assert_eq!(gpu.chan_notifier_pa_cached(), None);
     let before = FAKE_RM.lock().calls.len();
     let c = channel_alloc(&gpu, COMP).unwrap();
     assert_eq!(c.channel, 0);
@@ -7133,7 +7246,7 @@ fn the_compositor_claims_ctx0_through_the_ladder_once_and_keeps_it_across_its_th
         calls.contains(&"ctx_alloc"),
         "and its own context behind that channel"
     );
-    assert_eq!(nv::chan_notifier_pa_cached(), Some(notifier_pa()));
+    assert_eq!(gpu.chan_notifier_pa_cached(), Some(notifier_pa()));
     // labwc runs two Vulkan instances: the second channel of the same
     // pid rides the context the first one built, and the ladder behind
     // index 0 is still built once.
@@ -7786,7 +7899,7 @@ fn a_wedged_context_a_consumer_waits_on_is_a_zombie_while_its_process_renders_on
     let (fence_va, _, payload, ctx) = pending_hw_fence(out, 1).unwrap();
     assert_eq!(ctx, a_ctx);
     gpu.fast_fence_timeout(a_ctx, fence_va, payload, out, 1);
-    assert!(nv::ctx_is_wedged(a_ctx));
+    assert!(gpu.ctx_is_wedged(a_ctx));
     assert_eq!(channel_free(&gpu, ch_a as i32, A), Ok(0));
     // The compositor's ACQUIRE is still queued: the context is kept.
     let before = FAKE_RM.lock().calls.len();
@@ -7802,8 +7915,8 @@ fn a_wedged_context_a_consumer_waits_on_is_a_zombie_while_its_process_renders_on
     assert_eq!(gpu.nouveau_zombies.lock().len(), 1);
     assert!(ctx_of(&gpu, A).unwrap().1, "a fresh context");
     assert_ne!(a2_ctx, a_ctx);
-    assert!(!nv::ctx_is_wedged(a2_ctx));
-    assert!(nv::ctx_is_wedged(a_ctx), "the zombie keeps its verdict");
+    assert!(!gpu.ctx_is_wedged(a2_ctx));
+    assert!(gpu.ctx_is_wedged(a_ctx), "the zombie keeps its verdict");
     assert!(
         peer_map(c_ctx, a_ctx).is_some(),
         "the compositor's mapping of its page stays"
@@ -7841,7 +7954,7 @@ fn a_wedged_context_a_consumer_waits_on_is_a_zombie_while_its_process_renders_on
     assert!(calls.contains(&"ctx_free"), "its context: {:?}", calls);
     assert!(!calls.contains(&"gem_free"), "nothing of A's: {:?}", calls);
     assert!(gpu.nouveau_zombies.lock().is_empty());
-    assert!(!nv::ctx_is_wedged(a_ctx));
+    assert!(!gpu.ctx_is_wedged(a_ctx));
     // The closed buffer still waits for B's ring, with B's mapping
     // only: A's went with the VAS, and unmapping it later would be a
     // stale handle in the RM.
@@ -7979,7 +8092,7 @@ fn a_wedged_clients_fence_releases_the_compositors_acquire_too() {
     assert_eq!(landing_zone(&chan(a_ctx)), 0);
     // ...and the upcall lands it on the GPU side too.
     gpu.fast_fence_timeout(ctx, fence_va, payload, out, 1);
-    assert!(nv::ctx_is_wedged(a_ctx));
+    assert!(gpu.ctx_is_wedged(a_ctx));
     assert_eq!(landing_zone(&chan(a_ctx)), 1, "written by the CPU");
     let fetched = run_gpu(c_ctx);
     assert_eq!(fetched.len(), 3, "acquire, push, release: {:?}", fetched);
@@ -8039,7 +8152,7 @@ fn the_compositors_own_fence_timing_out_releases_a_clients_acquire_on_it() {
     assert_eq!(syncobj::poll_pending(), 0);
     gpu.fast_fence_timeout(ctx, fence_va, payload, out2, 1);
     assert!(
-        !nv::ctx_is_wedged(c_ctx),
+        !gpu.ctx_is_wedged(c_ctx),
         "the compositor's context is never latched -- a latch would be the desktop, \
          and that exemption follows the sticky role now, not the index 0"
     );

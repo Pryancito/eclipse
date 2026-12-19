@@ -8,7 +8,7 @@
 
 use super::comptags::{self, ComptagCaps};
 
-/// Reads the GPU's comptag configuration the first time a bind needs it, and
+/// Reads a GPU's comptag configuration the first time a bind on it needs it, and
 /// not again.
 ///
 /// Once, because the configuration is static after state load and a game binds
@@ -21,7 +21,7 @@ use super::comptags::{self, ComptagCaps};
 /// Does nothing at all unless `nvidia.gem_comptags` is on, so a boot without
 /// the hatch never calls into the RM for this.
 pub(super) fn ensure_read_once(device_instance: u32) {
-    if !comptags::enabled() || !comptags::claim_caps_query() {
+    if !comptags::enabled() || !comptags::claim_caps_query(device_instance) {
         return;
     }
     let caps = nvidia_rm_sys::rm_init::comptag_caps(device_instance)
@@ -58,7 +58,7 @@ pub(super) fn ensure_read_once(device_instance: u32) {
              despite nvidia.gem_comptags"
         ),
     }
-    comptags::set_caps(caps);
+    comptags::set_caps(device_instance, caps);
 }
 
 #[cfg(test)]
@@ -87,8 +87,7 @@ mod tests {
         }
         fn clear() {
             comptags::set_enabled(false);
-            comptags::set_caps(None);
-            comptags::reset_caps_asked();
+            comptags::reset_caps();
         }
     }
     impl Drop for Fresh {
@@ -108,8 +107,8 @@ mod tests {
             0,
             "a boot without nvidia.gem_comptags never enters the RM for this"
         );
-        assert_eq!(comptags::caps(), None);
-        assert!(comptags::claim_caps_query(), "nothing was claimed");
+        assert_eq!(comptags::caps(0), None);
+        assert!(comptags::claim_caps_query(0), "nothing was claimed");
     }
 
     #[test]
@@ -130,7 +129,7 @@ mod tests {
         ensure_read_once(0);
         assert_eq!(rm_calls(), 1);
         assert_eq!(
-            comptags::caps(),
+            comptags::caps(0),
             Some(ComptagCaps {
                 one_to_one: false,
                 one_to_four: true,
@@ -147,7 +146,7 @@ mod tests {
         // take the RM lock for an answer that cannot change.
         ensure_read_once(0);
         assert_eq!(rm_calls(), 1, "asked once");
-        assert!(!comptags::claim_caps_query());
+        assert!(!comptags::claim_caps_query(0));
     }
 
     #[test]
@@ -155,15 +154,10 @@ mod tests {
         let _serialised = crate::test_globals::LOCK.lock();
         let _fresh = Fresh::new();
         comptags::set_enabled(true);
-        comptags::set_caps(Some(ComptagCaps::default()));
         FAKE_RM.lock().comptag_caps = None;
         ensure_read_once(0);
         assert_eq!(rm_calls(), 1);
-        assert_eq!(
-            comptags::caps(),
-            None,
-            "the failed answer replaces what was cached"
-        );
+        assert_eq!(comptags::caps(0), None, "a failed answer caches no caps");
         ensure_read_once(0);
         assert_eq!(
             rm_calls(),

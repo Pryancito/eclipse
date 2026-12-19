@@ -502,7 +502,7 @@ fn an_nvif_del_whose_rm_object_is_already_gone_still_removes_it_here() {
     );
     assert_eq!(rm_calls_since(before), ["class_free"]);
     assert_eq!(
-        nv::class_object_remove(0x1000, A),
+        nv::class_object_remove(gpu.card_key(), 0x1000, A),
         None,
         "gone here, whatever the RM said"
     );
@@ -665,8 +665,7 @@ fn the_unwind_maps_a_compressed_mapping_back_compressed() {
     impl Drop for Off {
         fn drop(&mut self) {
             comptags::set_enabled(false);
-            comptags::set_caps(None);
-            comptags::reset_caps_asked();
+            comptags::reset_caps();
         }
     }
     let _g = LOCK.lock();
@@ -682,8 +681,7 @@ fn the_unwind_maps_a_compressed_mapping_back_compressed() {
     // The board's answer to the one caps query a bind makes: one-to-one,
     // every precondition met.
     comptags::set_enabled(true);
-    comptags::set_caps(None);
-    comptags::reset_caps_asked();
+    comptags::reset_caps();
     FAKE_RM.lock().comptag_caps = Some(nvidia_rm_sys::rm_init::RmComptagCaps {
         one_to_one: 1,
         one_to_four: 0,

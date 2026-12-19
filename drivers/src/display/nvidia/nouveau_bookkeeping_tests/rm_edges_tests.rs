@@ -106,7 +106,7 @@ fn an_empty_exec_whose_wait_never_lands_is_eio_after_ten_seconds_and_signals_not
         dmesg
     );
     assert!(
-        !nv::ctx_is_wedged(2),
+        !gpu.ctx_is_wedged(2),
         "a timed-out wait is not a wedged ring"
     );
     for h in [never, out, bare] {

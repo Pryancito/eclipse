@@ -580,7 +580,7 @@ fn an_exec_with_more_acquires_than_the_ring_holds_waits_for_the_rest_on_the_cpu_
     drop(tick);
     // Whatever the GPU had not fetched when the EXEC returned.
     fetched.extend(run_gpu(1));
-    assert!(!nv::ctx_is_wedged(1));
+    assert!(!gpu.ctx_is_wedged(1));
     assert_eq!(fetched.len(), 2 + 127);
     let acquires = fetched
         .iter()
@@ -631,7 +631,7 @@ fn an_exec_with_more_acquires_than_the_ring_holds_waits_for_the_rest_on_the_cpu_
             entries: 128
         })
     ));
-    assert!(!nv::ctx_is_wedged(1));
+    assert!(!gpu.ctx_is_wedged(1));
     // Through EXEC's direct path the answer is EINVAL, and still no
     // WEDGED latch: the next submission is welcome.
     let r = nv::DrmNouveauExec {
@@ -645,7 +645,7 @@ fn an_exec_with_more_acquires_than_the_ring_holds_waits_for_the_rest_on_the_cpu_
     };
     assert_eq!(gpu.exec_fast(1, A, &r, &big, &[], &[]), Err(nv::EINVAL));
     drop(tick);
-    assert!(!nv::ctx_is_wedged(1));
+    assert!(!gpu.ctx_is_wedged(1));
     assert_eq!(userd(&c), (1, 2), "nothing was written over the ring");
     assert_eq!(run_gpu(1).len(), 1);
     for s in sems {
