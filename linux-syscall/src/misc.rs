@@ -713,10 +713,27 @@ impl Syscall<'_> {
                     // `attach_to_pi_owner`: an owner TID no task has is
                     // `ESRCH`, for a try as much as for a lock. Waiting on it,
                     // as this used to, waited for an unlock nobody could make.
+                    #[cfg(test)]
+                    pi_owner_lookup_hook::run();
                     if linux_object::process::find_thread(owner as u64).is_none()
                         && linux_object::process::find_task(owner as u64).is_none()
                     {
-                        return Err(LxError::ESRCH);
+                        // ...but only when the word still names it: Linux's
+                        // `handle_exit_race`. `cur` was read before the
+                        // lookup, and in between the owner can unlock and
+                        // exit -- the last iteration of a worker loop. That
+                        // is no dead owner, it is a free lock, and ESRCH for
+                        // it is worse than a wrong errno: musl's
+                        // `pthread_mutex_timedlock_pi` answers anything but
+                        // 0, ETIMEDOUT and EDEADLK by sleeping until its
+                        // deadline, which for `pthread_mutex_lock` is never
+                        // (six threads on one PRIO_INHERIT mutex hung so
+                        // in QEMU riscv64, word 0, three threads asleep).
+                        let again = futex.load().map_err(futex_err)?;
+                        if pi_owner_still_named(cur, again) {
+                            return Err(LxError::ESRCH);
+                        }
+                        continue;
                     }
                     if cmd == FUTEX_TRYLOCK_PI {
                         return Err(LxError::EAGAIN);
@@ -1984,6 +2001,37 @@ pub(crate) fn ioprio_best(a: u16, b: u16) -> u16 {
         }
     };
     valid(a).min(valid(b))
+}
+
+/// Whether a PI word whose owner no task has still names that owner, read
+/// again after the lookup failed: only then is the owner dead (`ESRCH`).
+/// A word that moved meanwhile was unlocked (and its owner may have exited
+/// since), and the acquire starts over -- Linux's `handle_exit_race`.
+fn pi_owner_still_named(before_lookup: i32, after_lookup: i32) -> bool {
+    before_lookup == after_lookup
+}
+
+/// What a test runs between the read of a PI word and the look-up of the
+/// owner it names: the window in which that owner unlocks and exits.
+#[cfg(test)]
+pub(crate) mod pi_owner_lookup_hook {
+    extern crate std;
+    use core::cell::Cell;
+
+    std::thread_local! {
+        static HOOK: Cell<Option<fn()>> = const { Cell::new(None) };
+    }
+
+    /// Run `f` (once) on this thread before the next owner look-up.
+    pub(crate) fn set(f: fn()) {
+        HOOK.with(|h| h.set(Some(f)));
+    }
+
+    pub(super) fn run() {
+        if let Some(f) = HOOK.with(|h| h.take()) {
+            f();
+        }
+    }
 }
 
 #[cfg(test)]

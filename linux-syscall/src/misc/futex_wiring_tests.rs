@@ -1829,6 +1829,52 @@ fn a_pi_word_held_by_nobody_is_esrch_and_a_negative_requeue_count_einval() {
     });
 }
 
+/// The word of a PI lock whose owner unlocked it and exited between the
+/// kernel's read of the word and its look-up of that owner: a TID nobody
+/// has. Used by one test only (see `a_futex_word` on why words are not
+/// shared).
+static UNLOCKED_UNDER_THE_LOOKUP: AtomicI32 = AtomicI32::new(0x1235);
+
+/// A PI word whose owner is gone by the time the kernel looks it up is
+/// `ESRCH` only when the word STILL names it (Linux's `handle_exit_race`).
+///
+/// The race this pins: the last iteration of a worker loop unlocks the
+/// mutex and the thread exits, while a contender is between reading the
+/// word (owner = that thread) and looking the owner up. The look-up fails,
+/// but the lock is free now. ESRCH there is fatal: musl's
+/// `pthread_mutex_timedlock_pi` sleeps until the deadline on any errno but
+/// 0, ETIMEDOUT and EDEADLK, and `pthread_mutex_lock` has none -- six
+/// threads on one PRIO_INHERIT mutex hung that way in QEMU riscv64, with
+/// the word at 0 and three threads asleep for good.
+///
+/// The window is opened by `pi_owner_lookup_hook`: the word read names a
+/// TID nobody has, and the hook clears it before the look-up, as the
+/// owner's unlock would. The acquire has to take the free lock.
+#[test]
+fn a_pi_owner_that_unlocked_and_left_during_the_lookup_leaves_the_lock_to_take() {
+    let proc = a_process(49_990, "futex-pi-exit-race");
+    let addr = addr_of(&UNLOCKED_UNDER_THE_LOOKUP);
+    on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            let tid = (sys.thread.id() as i32) & FUTEX_TID_MASK;
+            // The owner's unlock, as the kernel looks the owner up.
+            crate::misc::pi_owner_lookup_hook::set(|| {
+                UNLOCKED_UNDER_THE_LOOKUP.store(0, Ordering::SeqCst)
+            });
+            assert_eq!(
+                futex(sys, addr, FUTEX_LOCK_PI | FUTEX_PRIVATE_FLAG, 0, 0, 0, 0).await,
+                Ok(0),
+                "a lock its owner let go of while the kernel looked the owner up"
+            );
+            assert_eq!(
+                UNLOCKED_UNDER_THE_LOOKUP.load(Ordering::SeqCst) & FUTEX_TID_MASK,
+                tid,
+                "the acquire did not take the free word"
+            );
+        })
+    });
+}
+
 /// `FUTEX_WAKE_OP` does its atomic step on the second word, wakes the first
 /// one's waiters, and the second one's when the old value passes the
 /// comparison. An operation Linux does not have is `ENOSYS`.
