@@ -436,6 +436,20 @@ impl Link {
         }
     }
 
+    /// The id of a new request on `slot`: never the ping's nor
+    /// [`NO_REPLY`], the two ids a request's answer could never come back
+    /// under (the ping's is handed to nobody, and a server answers nothing
+    /// to the other). Both end in the last two slots' bits, once every
+    /// 2^28 requests the counter has wrapped to them.
+    fn new_id(&self, slot: usize) -> u32 {
+        loop {
+            let id = (self.next_id.fetch_add(1, Ordering::Relaxed) << SLOT_BITS) | slot as u32;
+            if id != PING_REQID && id != NO_REPLY {
+                return id;
+            }
+        }
+    }
+
     /// Ask the server `op` on open `fh`, with `a`, `b` and `data` in the
     /// slot (its length is the message's `len`, unless `len` says more:
     /// a read's room), and wait for what it says.
@@ -475,7 +489,7 @@ impl Link {
         let Some(slot) = self.claim(since) else {
             return Err(Fail::Gone);
         };
-        let id = (self.next_id.fetch_add(1, Ordering::Relaxed) << SLOT_BITS) | slot as u32;
+        let id = self.new_id(slot);
         self.expect[slot].store(id, Ordering::Release);
         self.state[slot].store(PENDING, Ordering::Release);
         // Gone with the request, however it ends: answered, refused, or
@@ -806,6 +820,80 @@ mod patience_tests {
         assert!(!late.silent_since(long_ago));
         let (later, _c) = link_of(4301);
         assert!(!later.silent_since(long_ago), "made after the ask");
+    }
+}
+
+#[cfg(test)]
+mod reqid_tests {
+    extern crate std;
+    use super::*;
+
+    /// A request answered by a server that answers whatever it reads, by
+    /// the id it read, with the slot `slot` the only free one and the id
+    /// counter at `next`: what the request's id was.
+    fn answered_on(slot: usize, next: u32) -> u32 {
+        let (ours, theirs) = Fifo::create(SLOTS * 2, MSG);
+        let window = VmObject::new_paged((SLOTS * SLOT_LEN).div_ceil(4096));
+        let link = Arc::new(Link::new(ours, window).unwrap());
+        link.free.store(1 << slot, Ordering::Release);
+        link.next_id.store(next, Ordering::Release);
+        let server = std::thread::spawn(move || {
+            let mut m = [0u8; MSG];
+            for _ in 0..1000 {
+                if theirs.read(MSG, &mut m, 1).is_ok() {
+                    let mut reply = Msg::decode(&m);
+                    if reply.reqid == NO_REPLY {
+                        // A tell: no answer, as a server does.
+                        return reply.reqid;
+                    }
+                    reply.b = 0;
+                    theirs.write(MSG, &reply.encode(), 1).unwrap();
+                    return reply.reqid;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            panic!("no request came");
+        });
+        let caller = link.clone();
+        let call = std::thread::spawn(move || caller.call(1, 0, 0, 0, 0, &[]).map(|a| a.count));
+        let id = server.join().unwrap();
+        // The answer, or a request left waiting for good: given ten
+        // seconds a live server is not taken for hung, so the wait is cut
+        // here by closing the link.
+        for _ in 0..2000 {
+            if call.is_finished() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let finished = call.is_finished();
+        link.close();
+        let answer = call.join().unwrap();
+        assert!(
+            finished && answer == Ok(0),
+            "request {:#x} on slot {} was never answered ({:?})",
+            id,
+            slot,
+            answer
+        );
+        id
+    }
+
+    /// The ids a request is never given: the ping's, whose answer `pump`
+    /// hands to nobody, and `NO_REPLY`, which a server never answers. Once
+    /// the counter wrapped (2^28 requests on a link) the request on the
+    /// slot those ids end in waited for an answer that could never be
+    /// its, and the server was killed for the silence that followed.
+    #[test]
+    fn a_request_is_never_given_the_pings_id_or_the_no_reply_one() {
+        let top = u32::MAX >> SLOT_BITS;
+        for slot in [SLOTS - 2, SLOTS - 1] {
+            let id = answered_on(slot, top);
+            assert!(id != PING_REQID && id != NO_REPLY);
+            assert_eq!(id as usize & (SLOTS - 1), slot);
+        }
+        // An ordinary one is as it was.
+        assert_eq!(answered_on(3, 5), (5 << SLOT_BITS) | 3);
     }
 }
 

@@ -32,10 +32,17 @@ pub struct HandleFd {
     base: KObjectBase,
     /// `None` once the handle has been taken out ([`HandleFd::take`]).
     handle: Mutex<Option<Handle>>,
-    /// What the handle was when it was wrapped, for `fdinfo` and polling
-    /// after it is taken.
-    object: Arc<dyn KernelObject>,
+    /// What the handle was when it was wrapped, for `fdinfo` after it is
+    /// taken. Never the object itself: a handle taken out and closed is
+    /// the end of it, and an object kept here outlived its last handle for
+    /// as long as any copy of the fd was open (a channel's peer never saw
+    /// `PEER_CLOSED` when the driver that took the end closed it, or died).
+    koid: KoID,
+    type_name: String,
     rights: Rights,
+    /// Signalled when the handle is taken out: a poll parked on the
+    /// object ends then, hung up, and lets go of it.
+    taken: Arc<zircon_object::signal::Event>,
     flags: Mutex<OpenFlags>,
 }
 
@@ -48,8 +55,10 @@ impl HandleFd {
         let flags = (flags & (OpenFlags::CLOEXEC | OpenFlags::NON_BLOCK)) | OpenFlags::RDWR;
         Arc::new(HandleFd {
             base: KObjectBase::new(),
-            object: handle.object.clone(),
+            koid: handle.object.id(),
+            type_name: String::from(handle.object.type_name()),
             rights: handle.rights,
+            taken: zircon_object::signal::Event::new(),
             handle: Mutex::new(Some(handle)),
             flags: Mutex::new(flags),
         })
@@ -59,7 +68,9 @@ impl HandleFd {
     /// open file sees it empty afterwards: this is the way to pass a handle
     /// that cannot be duplicated, such as a channel end.
     pub fn take(&self) -> ZxResult<Handle> {
-        self.handle.lock().take().ok_or(ZxError::BAD_STATE)
+        let handle = self.handle.lock().take().ok_or(ZxError::BAD_STATE)?;
+        self.taken.signal_set(Signal::SIGNALED);
+        Ok(handle)
     }
 
     /// A new handle to the same object with the same rights; the fd keeps
@@ -75,6 +86,11 @@ impl HandleFd {
 
     fn held(&self) -> bool {
         self.handle.lock().is_some()
+    }
+
+    /// The object of the handle the fd still holds.
+    fn held_object(&self) -> Option<Arc<dyn KernelObject>> {
+        self.handle.lock().as_ref().map(|h| h.object.clone())
     }
 
     /// The VMO the fd holds, if it holds one and its handle may be mapped
@@ -162,8 +178,8 @@ impl FileLike for HandleFd {
     fn fdinfo(&self) -> String {
         alloc::format!(
             "zx-koid:\t{}\nzx-type:\t{}\nzx-rights:\t{:#x}\nzx-held:\t{}\n",
-            self.object.id(),
-            self.object.type_name(),
+            self.koid,
+            self.type_name,
             self.rights.bits(),
             self.held() as u8
         )
@@ -188,17 +204,29 @@ impl FileLike for HandleFd {
     }
 
     fn poll(&self, _events: PollEvents) -> LxResult<PollStatus> {
-        Ok(self.status(self.object.signal()))
+        let now = self.held_object().map_or(Signal::empty(), |o| o.signal());
+        Ok(self.status(now))
     }
 
     async fn async_poll(&self, events: PollEvents) -> LxResult<PollStatus> {
         let wanted = Self::wanted(events);
-        let now = self.object.signal();
-        if now.intersects(wanted) || !self.held() || self.flags().non_block() {
+        let Some(object) = self.held_object() else {
+            return Ok(self.status(Signal::empty()));
+        };
+        let now = object.signal();
+        if now.intersects(wanted) || self.flags().non_block() {
             return Ok(self.status(now));
         }
-        let signal = self.object.wait_signal(wanted).await;
-        Ok(self.status(signal))
+        // Until the object says so, or the handle is taken out from under
+        // the wait: what it waits on is no longer the fd's then.
+        let taken: Arc<dyn KernelObject> = self.taken.clone();
+        let seen =
+            zircon_object::object::wait_signal_many(&[(object, wanted), (taken, Signal::SIGNALED)])
+                .await;
+        if seen[1].contains(Signal::SIGNALED) {
+            return Ok(self.status(Signal::empty()));
+        }
+        Ok(self.status(seen[0]))
     }
 
     /// `MAP_PRIVATE` is refused (`EINVAL`): the mapping would be the VMO
@@ -230,6 +258,7 @@ mod tests {
     use async_std::task::block_on;
     use kernel_hal::PAGE_SIZE;
     use zircon_object::ipc::{Channel, MessagePacket};
+    extern crate std;
 
     fn channel_fd() -> (Arc<HandleFd>, Arc<Channel>) {
         let (a, b) = Channel::create();
@@ -330,6 +359,48 @@ mod tests {
         fd.take().unwrap();
         assert_eq!(fd.map_ceiling(), None);
         assert_eq!(fd.get_vmo_shared(0, PAGE_SIZE).err(), Some(LxError::EBADF));
+    }
+
+    /// The handle taken out of the fd and closed is the end of the object
+    /// for whoever waits on its peer: the fd that held it keeps nothing of
+    /// it. It kept the object itself, so a channel whose end went from an
+    /// fd into a driver's table never told its peer the driver closed it
+    /// (or died) for as long as any copy of the fd was open: the parent
+    /// that spawned the driver, or anyone who inherited it meanwhile.
+    #[test]
+    fn a_handle_taken_out_and_closed_closes_the_object_however_long_the_fd_lives() {
+        let (fd, peer) = channel_fd();
+        let handle = fd.take().unwrap();
+        assert!(!peer.signal().contains(Signal::PEER_CLOSED));
+        drop(handle);
+        assert!(
+            peer.signal().contains(Signal::PEER_CLOSED),
+            "the fd still holds the end it no longer has a handle to"
+        );
+        assert!(fd.poll(PollEvents::IN).unwrap().hangup);
+        assert!(block_on(fd.async_poll(PollEvents::IN)).unwrap().hangup);
+        assert!(fd.fdinfo().contains("zx-type:\tChannel"));
+        assert!(fd.fdinfo().contains("zx-held:\t0"));
+    }
+
+    /// A poll parked on the fd while another process takes the handle out
+    /// ends then, hung up: what it waited on is no longer the fd's.
+    #[test]
+    fn a_poll_parked_on_the_fd_ends_when_the_handle_is_taken() {
+        let (fd, _peer) = channel_fd();
+        let poller = fd.clone();
+        let waiting =
+            async_std::task::spawn(async move { poller.async_poll(PollEvents::IN).await.unwrap() });
+        // Let it park.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let handle = fd.take().unwrap();
+        let status = block_on(async_std::future::timeout(
+            std::time::Duration::from_secs(5),
+            waiting,
+        ))
+        .expect("the poll still waits on an object the fd gave away");
+        assert!(status.hangup && !status.read);
+        drop(handle);
     }
 
     #[test]

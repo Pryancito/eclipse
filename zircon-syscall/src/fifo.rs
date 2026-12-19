@@ -72,7 +72,10 @@ impl Syscall<'_> {
                 MMUFlags::WRITE,
             )?;
         }
-        let data = user_bytes.read_array(byte_count)?;
+        // Copied in up to what the fifo can ever take, not `count`: see
+        // [`write_copy_count`].
+        let count = write_copy_count(&fifo, elem_size, count)?;
+        let data = user_bytes.read_array(count * elem_size)?;
         let actual_count = fifo.write(elem_size, &data, count)?;
         actual_count_ptr.write_if_not_null(actual_count)?;
         Ok(())
@@ -131,5 +134,64 @@ impl Syscall<'_> {
         actual_count_ptr.write_if_not_null(actual_count)?;
         user_bytes.write_array(&data[..actual_len])?;
         Ok(())
+    }
+}
+
+/// How many of the `count` elements a `zx_fifo_write` copies in from the
+/// caller: no more than the fifo holds, since a write never puts more than
+/// that in. `OUT_OF_RANGE` for an `elem_size` that is not the fifo's, before
+/// anything is sized by it.
+///
+/// The read was bounded this way (`Fifo::read_buffer_elems`) and the write
+/// was not: it copied `count * elem_size` bytes into the kernel heap first,
+/// whatever the fifo, and only then found that at most 4 KiB of them could
+/// go. A process with a big mapping of its own -- any Linux process, through
+/// the gateway -- had the kernel allocate and fill as much as it named, on
+/// every call, for a fifo of one byte.
+fn write_copy_count(fifo: &Fifo, elem_size: usize, count: usize) -> ZxResult<usize> {
+    fifo.read_buffer_elems(elem_size, count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_write_copies_in_no_more_than_the_fifo_holds() {
+        let (end0, _end1) = Fifo::create(8, 4);
+        assert_eq!(write_copy_count(&end0, 4, 3), Ok(3));
+        assert_eq!(write_copy_count(&end0, 4, 8), Ok(8));
+        for count in [9usize, 1 << 20, 1 << 28, usize::MAX / 4] {
+            assert_eq!(
+                write_copy_count(&end0, 4, count),
+                Ok(8),
+                "a write of {:#x} elements copied in more than the fifo holds",
+                count
+            );
+        }
+    }
+
+    #[test]
+    fn a_write_of_another_element_size_is_refused_before_anything_is_copied() {
+        let (end0, _end1) = Fifo::create(8, 4);
+        assert_eq!(
+            write_copy_count(&end0, 1, 1 << 30),
+            Err(ZxError::OUT_OF_RANGE)
+        );
+        assert_eq!(write_copy_count(&end0, 4, 0), Err(ZxError::OUT_OF_RANGE));
+    }
+
+    /// What is copied in is what the fifo takes: a write clamped to the
+    /// fifo's size puts in as many as the unclamped one could.
+    #[test]
+    fn the_clamped_write_puts_in_what_the_whole_one_would() {
+        let (end0, end1) = Fifo::create(8, 4);
+        end0.write(4, &[7u8; 12], 3).unwrap();
+        let count = write_copy_count(&end0, 4, 1000).unwrap();
+        let data = alloc::vec![9u8; count * 4];
+        assert_eq!(end0.write(4, &data, count), Ok(5), "the room that was left");
+        let mut back = [0u8; 32];
+        assert_eq!(end1.read(4, &mut back, 8), Ok(8));
+        assert_eq!(&back[12..], &[9u8; 20][..]);
     }
 }
