@@ -105,9 +105,13 @@ const PASADOS: &[(&str, usize)] = &[
     // este test. Lo que toca es sacar produccion a `nvidia/`, no volver a
     // subir esto.
     ("drivers/src/display/nvidia.rs", 13250),
+    // 9000, BAJADO de 9500: el `947aec6` (#3267) lo dejo en 9587 con master
+    // rojo en este test, y el modulo en linea `glxgears_vblank_mode` salio a
+    // su propio fichero, que es lo que prescribe el trinquete. El techo baja
+    // con el fichero: a 8750 lineas, 9500 ya no sujetaba nada.
     (
         "drivers/src/display/nvidia/nouveau_bookkeeping_tests.rs",
-        9500,
+        9000,
     ),
     // 8750: el trabajo multi-GPU (CRTC, framebuffer y presents por tarjeta)
     // lo dejo en 8614 con el techo en 8500, y master estaba rojo por ello.
