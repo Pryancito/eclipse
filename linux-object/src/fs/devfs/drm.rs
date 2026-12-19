@@ -3001,7 +3001,10 @@ struct PendingGemFbRef {
 
 impl PendingGemFbRef {
     fn new(handle_id: u32) -> Self {
-        Self { handle_id, active: true }
+        Self {
+            handle_id,
+            active: true,
+        }
     }
 
     fn disarm(&mut self) {
@@ -3987,10 +3990,7 @@ fn snapshot_fb_for_present(
         // removal cannot drop the framebuffer's holder between the snapshot
         // and this independent reference. If a Nouveau GEM is no longer
         // tracked, refuse the snapshot rather than read its stale PA.
-        zcore_drivers::scheme::gem_mmap::add_ref(
-            fb.gem_handle_id,
-            KMS_SCANOUT_HOLDER,
-        )?;
+        zcore_drivers::scheme::gem_mmap::add_ref(fb.gem_handle_id, KMS_SCANOUT_HOLDER)?;
         Some(ScanoutGemRef {
             handle_id: fb.gem_handle_id,
         })

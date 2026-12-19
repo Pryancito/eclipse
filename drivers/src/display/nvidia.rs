@@ -6330,7 +6330,11 @@ impl DrmScheme for NvidiaGpu {
                 phys: obj.phys_addr,
                 mappings,
                 probes,
-                display_device: if display_pending { display_device } else { None },
+                display_device: if display_pending {
+                    display_device
+                } else {
+                    None
+                },
                 born_us: unsafe { crate::bus::drivers_timer_now_as_micros() },
             });
             return true;
@@ -6624,10 +6628,7 @@ impl DrmScheme for NvidiaGpu {
                             if !retired.is_empty() {
                                 drop(_display);
                                 for handle in retired {
-                                    let _ = self.nouveau_gem_close(
-                                        handle,
-                                        KMS_SURFACEFLIP_HOLDER,
-                                    );
+                                    let _ = self.nouveau_gem_close(handle, KMS_SURFACEFLIP_HOLDER);
                                 }
                                 continue;
                             }
@@ -6639,7 +6640,9 @@ impl DrmScheme for NvidiaGpu {
                             if crate::scheme::gem_mmap::add_ref(
                                 fb.handle_id,
                                 KMS_SURFACEFLIP_HOLDER,
-                            ).is_none() {
+                            )
+                            .is_none()
+                            {
                                 crate::klog_warn!(
                                     "[NVIDIA] surfaceflip: refusing fb={} without a live GEM reference",
                                     fb_id
@@ -6659,8 +6662,8 @@ impl DrmScheme for NvidiaGpu {
                                 fb.height,
                                 fb.pitch,
                             );
-                            let submit_us =
-                                unsafe { crate::bus::drivers_timer_now_as_micros() }.wrapping_sub(t0);
+                            let submit_us = unsafe { crate::bus::drivers_timer_now_as_micros() }
+                                .wrapping_sub(t0);
                             SURFACEFLIP_SUBMIT_MAX_US.fetch_max(submit_us, Ordering::Relaxed);
                             if st == 0 {
                                 {
@@ -6752,7 +6755,8 @@ impl DrmScheme for NvidiaGpu {
                 return false;
             };
             static HWFLIP_TRIED: AtomicBool = AtomicBool::new(false);
-            let ok = self.ce_present_2d_pitched(fb.phys_addr, fb.pitch, 0, dst_pitch, row_bytes, lines);
+            let ok =
+                self.ce_present_2d_pitched(fb.phys_addr, fb.pitch, 0, dst_pitch, row_bytes, lines);
             if ok {
                 let now = unsafe { crate::bus::drivers_timer_now_as_micros() };
                 let mut state = self.kms_state.lock();
