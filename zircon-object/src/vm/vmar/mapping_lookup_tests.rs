@@ -81,7 +81,7 @@ fn vmo_span_counts_from_the_address_to_the_end_of_the_mapping() {
     let map = root.find_mapping(addr).unwrap();
 
     for into in [0usize, 0x40, PAGE_SIZE, pages * PAGE_SIZE - 1] {
-        let (object, off, left) = map.vmo_span(addr + into).unwrap();
+        let (object, off, left, _ceiling) = map.vmo_span(addr + into).unwrap();
         assert!(Arc::ptr_eq(&object, &vmo));
         assert_eq!(off, vmo_offset + into);
         assert_eq!(

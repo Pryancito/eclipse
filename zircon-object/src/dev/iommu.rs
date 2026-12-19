@@ -663,6 +663,55 @@ mod tests {
         });
     }
 
+    /// The page just past a firmware range is not in it. The range is
+    /// `(start, len)` in BYTES and the check is `page - start < len`: one
+    /// `<=` and the first ordinary page after an RMRR stops being granted at
+    /// all, so a device never reaches the buffer it was pinned for.
+    #[test]
+    fn the_page_after_a_firmware_range_is_an_ordinary_page() {
+        with_window(|vmo, paddr| {
+            // The firmware keeps the FIRST page of the window; the second is
+            // one byte past the range's end.
+            let domain = with_firmware(4, paddr, PAGE_SIZE);
+            let iommu = Iommu::with_domain(domain.clone());
+            let (addr, len) = iommu
+                .map_contiguous(vmo, 0, 2 * PAGE_SIZE, IommuPerms::PERM_READ)
+                .unwrap();
+            assert_eq!(
+                domain.pages.lock().get(&(paddr + PAGE_SIZE)),
+                Some(&MMUFlags::READ),
+                "the page after the firmware range was taken for firmware too",
+            );
+            iommu.unmap(addr, len, IommuPerms::PERM_READ);
+            assert_eq!(
+                domain.pages.lock().keys().copied().collect::<Vec<_>>(),
+                [paddr],
+                "and it goes when the grant goes, which a firmware page does not",
+            );
+        });
+    }
+
+    /// A grant that asks a page for exactly what it already has does not go
+    /// to the domain at all. Asking again is not free: a backend that is out
+    /// of room answers the second ask with an error, and the grant that
+    /// needed nothing from it fails.
+    #[test]
+    fn a_page_that_already_has_what_is_asked_is_not_mapped_again() {
+        with_window(|vmo, _| {
+            // Room for exactly the two pages of the first grant.
+            let domain = halfway(2);
+            let iommu = Iommu::with_domain(domain.clone());
+            let first = iommu
+                .map_contiguous(vmo.clone(), 0, 2 * PAGE_SIZE, IommuPerms::PERM_READ)
+                .unwrap();
+            let second = iommu
+                .map_contiguous(vmo, 0, 2 * PAGE_SIZE, IommuPerms::PERM_READ)
+                .expect("a grant that needs no change must not need room either");
+            assert_eq!(first.1, second.1);
+            assert_eq!(iommu.granted_pages(), 2, "the same two pages, twice held");
+        });
+    }
+
     /// A run the domain takes only half of leaves none of it reachable:
     /// the grant used to take back the runs before the one that failed and
     /// not the pages of that run already in, which the caller then

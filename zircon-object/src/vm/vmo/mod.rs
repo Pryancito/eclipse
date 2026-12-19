@@ -1474,6 +1474,57 @@ pub(super) enum RangeChangeOp {
 
 #[cfg(test)]
 mod tests {
+    /// A cache policy is a property of the pages themselves, so it may only
+    /// be set while nobody else can be looking at them: no clone reading
+    /// through this object, and no mapping of it in any address space. Both
+    /// guards answer `BAD_STATE`, and neither had a test -- a cache policy
+    /// set under a live mapping leaves that mapping's PTEs saying one thing
+    /// and the object another.
+    #[test]
+    fn a_cache_policy_is_refused_while_a_child_or_a_mapping_can_see_the_pages() {
+        use super::*;
+        let vmo = VmObject::new_paged(2);
+        assert_eq!(vmo.set_cache_policy(CachePolicy::Uncached), Ok(()));
+
+        let with_child = VmObject::new_paged(2);
+        let _child = with_child.create_child(false, 0, PAGE_SIZE).unwrap();
+        assert_eq!(
+            with_child.set_cache_policy(CachePolicy::Uncached),
+            Err(ZxError::BAD_STATE),
+            "a clone reads through this object's pages",
+        );
+
+        let with_mapping = VmObject::new_paged(2);
+        with_mapping.append_mapping(Weak::new());
+        assert_eq!(
+            with_mapping.set_cache_policy(CachePolicy::Uncached),
+            Err(ZxError::BAD_STATE),
+            "a mapping shows this object's pages in an address space",
+        );
+        // And the count is a count: the mapping going takes the objection
+        // with it.
+        with_mapping.forget_mapping();
+        assert_eq!(with_mapping.set_cache_policy(CachePolicy::Uncached), Ok(()));
+    }
+
+    /// `forget_mapping` saturates. An object whose mappings were all
+    /// forgotten and then one forgotten once too often (a bug in the pairing
+    /// somewhere else) must still read as "nobody has it mapped", not as
+    /// `usize::MAX` mappings -- which is what a wrapping subtraction leaves,
+    /// and which refuses every cache policy for the rest of the object's
+    /// life.
+    #[test]
+    fn forgetting_a_mapping_that_was_never_appended_leaves_the_count_at_zero() {
+        use super::*;
+        let vmo = VmObject::new_paged(1);
+        vmo.forget_mapping();
+        assert_eq!(
+            vmo.set_cache_policy(CachePolicy::Uncached),
+            Ok(()),
+            "the mapping count went below zero",
+        );
+    }
+
     #[test]
     fn initial_content_size_keeps_large_vmos_sparse() {
         use super::*;

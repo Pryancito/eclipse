@@ -177,6 +177,73 @@ fn a_shared_object_is_refused() {
 }
 
 #[test]
+/// Each of the four reasons an object is "shared" refuses the discard ON ITS
+/// OWN. The test above uses a contiguous object, which is also not private
+/// anonymous memory, so the same `Refused` came out of the guard after it and
+/// said nothing about this one: here each object is marked private anonymous
+/// first, which takes that second reason away.
+///
+/// `is_physical()` is not among them because no object answers it without
+/// answering `is_contiguous()` too (`physical.rs` returns true for both), so
+/// that arm of the chain cannot be measured apart from this one.
+fn each_way_of_being_shared_refuses_the_discard_on_its_own() {
+    // Shared across fork: a `MAP_SHARED | MAP_ANONYMOUS` mapping, which IS
+    // private-anonymous-shaped and is exactly the pair that used to pass.
+    let on_fork = anon_vmo(1);
+    on_fork.set_share_on_fork();
+    assert_eq!(
+        on_fork.discard_unseen(None, 0, 1),
+        Discard::Refused,
+        "a shared anonymous object gave its pages back under another sharer",
+    );
+
+    // Marked shared by the mapping path (`set_shared`).
+    let shared = anon_vmo(1);
+    shared.set_shared();
+    assert_eq!(shared.discard_unseen(None, 0, 1), Discard::Refused);
+
+    // Contiguous: a DMA buffer a device is reading right now.
+    let contiguous = VmObject::new_contiguous(1, 12).unwrap();
+    contiguous.set_anon_private();
+    assert_eq!(contiguous.discard_unseen(None, 0, 1), Discard::Refused);
+
+    // And an object that is none of the four does give them back, so the
+    // three answers above are the sharing and not some other objection.
+    let plain = anon_vmo(1);
+    plain.test_write(0, 7);
+    assert_eq!(plain.discard_unseen(None, 0, 1), Discard::Done);
+    assert_eq!(plain.test_read(0), 0);
+}
+
+#[test]
+/// An empty range discards nothing. `end <= first` and not `<`: the range is
+/// half-open, so the two being equal is no range at all, and the pages from
+/// `first` on belong to whoever still has them.
+fn a_discard_of_no_pages_is_refused_rather_than_rounded_up() {
+    let vmo = anon_vmo(3);
+    for page in 0..3 {
+        vmo.test_write(page, page as u8 + 1);
+    }
+    assert_eq!(
+        vmo.discard_unseen(None, 1, 1),
+        Discard::Refused,
+        "an empty range was taken for a range",
+    );
+    for page in 0..3 {
+        assert_eq!(
+            vmo.test_read(page),
+            page as u8 + 1,
+            "page {} went with an empty range",
+            page,
+        );
+    }
+    // The range from the same page that is not empty does discard, so what
+    // refused above was its length.
+    assert_eq!(vmo.discard_unseen(None, 1, 2), Discard::Done);
+    assert_eq!(vmo.test_read(1), 0);
+}
+
+#[test]
 /// An object some other holder may map or read again (the loader's ELF
 /// image, a VMO behind a handle) keeps its frames when a mapping of part of
 /// it goes: discarding them booted to an init whose code read as zeros.
