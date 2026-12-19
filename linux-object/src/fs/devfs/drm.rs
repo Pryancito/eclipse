@@ -2124,12 +2124,19 @@ pub fn init_gem_cache_policy() {
 /// (garbage or a frame behind) rather than anything crashing. `nvidia.gem_uc`
 /// restores the old behaviour in place for a boot, so that hypothesis can be
 /// tested on hardware without a rebuild.
-pub fn nouveau_cpu_vmo(handle: u32, phys_addr: u64, size: usize) -> Arc<VmObject> {
+///
+/// `NO_MEMORY` when the kernel heap has no room for the pin that keeps the
+/// frames out of the pool while the VMO lives (see `VmObject::new_physical`).
+pub fn nouveau_cpu_vmo(
+    handle: u32,
+    phys_addr: u64,
+    size: usize,
+) -> zircon_object::ZxResult<Arc<VmObject>> {
     let mut map = NOUVEAU_CPU_VMOS.lock();
     if let Some(v) = map.get(&handle) {
-        return v.clone();
+        return Ok(v.clone());
     }
-    let vmo = VmObject::new_physical(phys_addr as usize, pages(size));
+    let vmo = VmObject::new_physical(phys_addr as usize, pages(size))?;
     if zcore_drivers::scheme::gem_mmap::is_device_memory(handle) {
         // VRAM behind the card's BAR1 (`nvidia.gem_vram`): device memory,
         // which x86 must not map write-back. Write-combining, as nouveau and
@@ -2152,7 +2159,7 @@ pub fn nouveau_cpu_vmo(handle: u32, phys_addr: u64, size: usize) -> Arc<VmObject
         }
     }
     map.insert(handle, vmo.clone());
-    vmo
+    Ok(vmo)
 }
 
 /// Drop the cached CPU VMO for a handle. A mapping or dma-buf that still
@@ -2673,6 +2680,8 @@ pub enum ExportRefusal {
     /// A GEM object of the file with no host physical address (device
     /// memory): nothing here can build a dma-buf over it.
     NoHostAddress,
+    /// No kernel heap to pin the object's frames for the dma-buf's VMO.
+    NoMemory,
 }
 
 impl From<ExportRefusal> for crate::error::LxError {
@@ -2681,6 +2690,7 @@ impl From<ExportRefusal> for crate::error::LxError {
             ExportRefusal::NotFound => crate::error::LxError::ENOENT,
             ExportRefusal::NotShareable => crate::error::LxError::EPERM,
             ExportRefusal::NoHostAddress => crate::error::LxError::EINVAL,
+            ExportRefusal::NoMemory => crate::error::LxError::ENOMEM,
         }
     }
 }
@@ -2769,7 +2779,8 @@ pub fn export_handle_for(
     // reaches `DrmDev::get_vmo`, so the export is where this object's host
     // address is given away. See `gem_mmap::note_host_pa_handed_out`.
     zcore_drivers::scheme::gem_mmap::note_host_pa_handed_out(handle_id);
-    let vmo = nouveau_cpu_vmo(handle_id, phys_addr, size as usize);
+    let vmo = nouveau_cpu_vmo(handle_id, phys_addr, size as usize)
+        .map_err(|_| ExportRefusal::NoMemory)?;
     Ok((phys_addr, size as usize, vmo))
 }
 
@@ -6441,8 +6452,7 @@ fn cancel_pending_timers_where(doomed: impl Fn(u64, *const DrmFileState) -> bool
         });
         // Under the same guard: a job is either still queued or claimed,
         // never neither while this looks.
-        let (taken, flips) =
-            delivery_claim::cancel_in_delivery(&q, &doomed, &mut orphaned_fences);
+        let (taken, flips) = delivery_claim::cancel_in_delivery(&q, &doomed, &mut orphaned_fences);
         cancelled += taken;
         cleared_flip += flips;
     }

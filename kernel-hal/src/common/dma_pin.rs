@@ -27,7 +27,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use lock::Mutex;
 
-use crate::PAGE_SIZE;
+use crate::{HalError, HalResult, PAGE_SIZE};
 
 struct UserPin {
     base: usize,
@@ -44,6 +44,9 @@ struct HeldFree {
 pub struct PinRegistry {
     pins: Vec<UserPin>,
     held: Vec<HeldFree>,
+    /// Tests: answer as a full kernel heap does when the list must grow.
+    #[cfg(test)]
+    starved: bool,
 }
 
 /// Unpins that named a range no pin covered. Every pin is taken by a
@@ -52,8 +55,9 @@ pub struct PinRegistry {
 /// block out of the pool for the rest of the boot.
 static UNBALANCED_UNPINS: AtomicU64 = AtomicU64::new(0);
 
-/// `pins.push` refused because the kernel heap could not grow the registry.
-/// Those VMOs run unpinned (DMA free may race); better than `alloc_error`.
+/// The registry could not grow because the kernel heap could not: a pin
+/// refused (its `new_physical` answered `NO_MEMORY`, no VMO made), or a
+/// held free kept out of the pool for good.
 static PIN_PUSH_OOM: AtomicU64 = AtomicU64::new(0);
 
 /// Whether two page ranges share a page.
@@ -83,34 +87,54 @@ impl PinRegistry {
         PinRegistry {
             pins: Vec::new(),
             held: Vec::new(),
+            #[cfg(test)]
+            starved: false,
         }
     }
 
+    /// Whether the list of pins can take one more entry.
+    fn room_for_a_pin(&mut self) -> bool {
+        #[cfg(test)]
+        if self.starved {
+            return false;
+        }
+        self.pins.try_reserve(1).is_ok()
+    }
+
     /// Pin `[base, base + pages * PAGE)` against returning to the frame pool.
-    fn pin(&mut self, base: usize, pages: usize) {
+    ///
+    /// `Err` when the kernel heap cannot grow the list, and then nothing is
+    /// pinned: the caller must not hand out a mapping of the range, since
+    /// nothing would keep a DMA free of it from recycling the frames under
+    /// that mapping.
+    fn pin(&mut self, base: usize, pages: usize) -> HalResult {
         if pages == 0 || base == 0 {
-            return;
+            return Ok(());
         }
         if let Some(e) = self
             .pins
             .iter_mut()
             .find(|e| e.base == base && e.pages == pages)
         {
-            e.refs = e.refs.saturating_add(1);
-            return;
+            e.refs = e.refs.checked_add(1).ok_or(HalError)?;
+            return Ok(());
         }
         // Heap exhaustion here used to panic the machine inside whatever
         // syscall was running (`epoll_pwait` was one photographed victim)
-        // while allocating ~96 B to grow this list. Skip the pin instead.
-        if self.pins.try_reserve(1).is_err() {
+        // while allocating ~96 B to grow this list. Then it skipped the pin
+        // and let the VMO be made anyway, unpinned: a GEM close while it
+        // was still mapped sent its frames back to the pool under the
+        // mapping. Now the pin is refused, and so is the VMO.
+        if !self.room_for_a_pin() {
             PIN_PUSH_OOM.fetch_add(1, Relaxed);
-            return;
+            return Err(HalError);
         }
         self.pins.push(UserPin {
             base,
             pages,
             refs: 1,
         });
+        Ok(())
     }
 
     /// Drop one pin on `[base, base + pages * PAGE)` and return every held
@@ -209,9 +233,10 @@ impl PinRegistry {
 
 static REGISTRY: Mutex<PinRegistry> = Mutex::new(PinRegistry::new());
 
-/// Pin `[paddr, paddr + pages * PAGE)`. Called from `VmObject::new_physical`.
-pub fn pin(paddr: usize, pages: usize) {
-    REGISTRY.lock().pin(paddr, pages);
+/// Pin `[paddr, paddr + pages * PAGE)`. Called from `VmObject::new_physical`,
+/// which makes no VMO when this answers `Err` (no heap to record the pin).
+pub fn pin(paddr: usize, pages: usize) -> HalResult {
+    REGISTRY.lock().pin(paddr, pages)
 }
 
 /// Drop one pin, returning the held blocks that may now go back through the
@@ -259,6 +284,8 @@ mod tests {
     const PG: usize = PAGE_SIZE;
     /// A base well clear of zero, which the registry treats as "no address".
     const A: usize = 0x10_0000;
+    /// Another base, far from `A`.
+    const B: usize = 0x80_0000;
 
     fn reg() -> PinRegistry {
         PinRegistry::new()
@@ -282,7 +309,7 @@ mod tests {
     #[test]
     fn a_free_under_a_pin_is_held_until_the_pin_goes() {
         let mut r = reg();
-        r.pin(A, 4);
+        r.pin(A, 4).unwrap();
         assert!(r.pinned(A, 4));
         assert!(r.hold_if_pinned(A, 4));
         assert_eq!(r.unpin(A, 4), alloc::vec![(A, 4)]);
@@ -296,8 +323,8 @@ mod tests {
         // and two Drops. Releasing on the first would hand the frames back
         // while the second mapping is still live.
         let mut r = reg();
-        r.pin(A, 4);
-        r.pin(A, 4);
+        r.pin(A, 4).unwrap();
+        r.pin(A, 4).unwrap();
         assert!(r.hold_if_pinned(A, 4));
         assert!(r.unpin(A, 4).is_empty());
         assert!(r.pinned(A, 4));
@@ -309,7 +336,7 @@ mod tests {
         // The block is the driver's and the pin is userspace's; they describe
         // the same memory in different units, so overlap decides, not equality.
         let mut r = reg();
-        r.pin(A + PG, 1);
+        r.pin(A + PG, 1).unwrap();
         assert!(r.hold_if_pinned(A, 4));
         assert_eq!(r.unpin(A + PG, 1), alloc::vec![(A, 4)]);
     }
@@ -317,10 +344,10 @@ mod tests {
     #[test]
     fn a_pin_that_merely_touches_the_next_page_does_not_hold_the_block() {
         let mut r = reg();
-        r.pin(A + 4 * PG, 1); // starts exactly where the block ends
+        r.pin(A + 4 * PG, 1).unwrap(); // starts exactly where the block ends
         assert!(!r.hold_if_pinned(A, 4));
         let mut r2 = reg();
-        r2.pin(A.saturating_sub(PG), 1); // ends exactly where the block starts
+        r2.pin(A.saturating_sub(PG), 1).unwrap(); // ends exactly where the block starts
         assert!(!r2.hold_if_pinned(A, 4));
     }
 
@@ -335,11 +362,11 @@ mod tests {
         assert!(!ranges_overlap(A + PG, 0, A, 4));
         assert!(!ranges_overlap(A, 4, A + PG, 0));
         let mut r = reg();
-        r.pin(A, 0);
+        r.pin(A, 0).unwrap();
         assert!(!r.pinned(A, 4));
         assert!(!r.hold_if_pinned(A, 0));
         // And a free of no pages is not held by a pin that covers its address.
-        r.pin(A, 4);
+        r.pin(A, 4).unwrap();
         assert!(!r.pinned(A, 0));
         assert!(!r.hold_if_pinned(A, 0));
         assert!(r.held.is_empty());
@@ -362,7 +389,7 @@ mod tests {
         // longer existed, where nothing would ever look at it again. Here the
         // same order, one step at a time, must not lose the block.
         let mut r = reg();
-        r.pin(A, 4);
+        r.pin(A, 4).unwrap();
         assert!(r.pinned(A, 4));
         // ... the client dies here, before the free is parked.
         assert!(r.unpin(A, 4).is_empty());
@@ -377,8 +404,8 @@ mod tests {
         // Not only by an unpin naming its own range: the sweep restores the
         // invariant that a held block always has a live pin, whoever moved.
         let mut r = reg();
-        r.pin(A, 8);
-        r.pin(A + 2 * PG, 1);
+        r.pin(A, 8).unwrap();
+        r.pin(A + 2 * PG, 1).unwrap();
         assert!(r.hold_if_pinned(A + PG, 2));
         assert!(r.unpin(A + 2 * PG, 1).is_empty());
         assert_eq!(r.unpin(A, 8), alloc::vec![(A + PG, 2)]);
@@ -387,7 +414,7 @@ mod tests {
     #[test]
     fn parking_the_same_block_twice_parks_it_once() {
         let mut r = reg();
-        r.pin(A, 4);
+        r.pin(A, 4).unwrap();
         assert!(r.hold_if_pinned(A, 4));
         assert!(r.hold_if_pinned(A, 4));
         assert_eq!(r.unpin(A, 4), alloc::vec![(A, 4)]);
@@ -396,7 +423,7 @@ mod tests {
     #[test]
     fn every_held_block_behind_one_pin_is_released_together() {
         let mut r = reg();
-        r.pin(A, 16);
+        r.pin(A, 16).unwrap();
         assert!(r.hold_if_pinned(A, 2));
         assert!(r.hold_if_pinned(A + 4 * PG, 2));
         assert!(r.hold_if_pinned(A + 8 * PG, 2));
@@ -412,7 +439,7 @@ mod tests {
         // as "nothing here": pinning it would park frees against a pin that
         // can never be dropped.
         let mut r = reg();
-        r.pin(0, 4);
+        r.pin(0, 4).unwrap();
         assert!(r.pins.is_empty());
         assert!(r.unpin(0, 4).is_empty());
     }
@@ -425,7 +452,7 @@ mod tests {
         let _g = counter_lock();
         let before = unbalanced_unpins();
         let mut r = reg();
-        r.pin(A, 4);
+        r.pin(A, 4).unwrap();
         assert!(r.unpin(A + 0x1000_0000, 4).is_empty());
         assert_eq!(unbalanced_unpins(), before + 1);
         // The pin that does match is untouched by the stray one.
@@ -435,7 +462,7 @@ mod tests {
     #[test]
     fn a_double_unpin_does_not_take_the_count_below_zero() {
         let mut r = reg();
-        r.pin(A, 4);
+        r.pin(A, 4).unwrap();
         assert!(r.unpin(A, 4).is_empty());
         // Second drop of a pin that is already gone: counted as unbalanced,
         // never a wrapped refcount that pins the range forever.
@@ -455,7 +482,7 @@ mod tests {
         let _g = counter_lock();
         let before = unbalanced_unpins();
         let mut r = reg();
-        r.pin(0, 4);
+        r.pin(0, 4).unwrap();
         assert!(r.unpin(0, 4).is_empty());
         assert_eq!(unbalanced_unpins(), before);
     }
@@ -467,8 +494,8 @@ mod tests {
         // pin that is still mapped disappears and its block goes back to the
         // frame pool underneath it.
         let mut r = reg();
-        r.pin(A, 4);
-        r.pin(A, 1);
+        r.pin(A, 4).unwrap();
+        r.pin(A, 1).unwrap();
         // A free that only the four-page pin covers.
         assert!(r.hold_if_pinned(A + 2 * PG, 1));
         assert!(
@@ -485,7 +512,7 @@ mod tests {
         // answered "held" that is on nobody's list is frames lost until the
         // machine reboots.
         let mut r = reg();
-        r.pin(A, 8);
+        r.pin(A, 8).unwrap();
         assert!(r.hold_if_pinned(A, 4));
         assert!(r.hold_if_pinned(A, 2));
         assert_eq!(r.held.len(), 2);
@@ -498,10 +525,33 @@ mod tests {
         // with its own refcount: collapsing them would release the block on
         // the first Drop.
         let mut r = reg();
-        r.pin(A, 4);
-        r.pin(A, 2);
+        r.pin(A, 4).unwrap();
+        r.pin(A, 2).unwrap();
         assert!(r.hold_if_pinned(A, 4));
         assert!(r.unpin(A, 2).is_empty());
         assert_eq!(r.unpin(A, 4), alloc::vec![(A, 4)]);
+    }
+
+    /// MK-03. With no heap to grow the list a pin is refused, and nothing
+    /// of it is left: a DMA free over the range is not held (the caller,
+    /// told `Err`, made no mapping to hold it for). It used to answer
+    /// nothing and leave the range unpinned while `new_physical` made the
+    /// VMO anyway, so the free went back to the pool under a live mapping.
+    #[test]
+    fn a_pin_the_heap_cannot_record_is_refused_not_skipped() {
+        let mut r = reg();
+        r.starved = true;
+        assert!(r.pin(A, 4).is_err());
+        assert!(!r.pinned(A, 4));
+        assert!(r.pins.is_empty());
+        // A second pin of a range already in the list needs no room: it
+        // is a count, and it still works with the heap full.
+        r.starved = false;
+        r.pin(B, 2).unwrap();
+        r.starved = true;
+        r.pin(B, 2).unwrap();
+        assert!(r.hold_if_pinned(B, 2));
+        assert!(r.unpin(B, 2).is_empty(), "one pin of two gone, still held");
+        assert_eq!(r.unpin(B, 2), alloc::vec![(B, 2)]);
     }
 }

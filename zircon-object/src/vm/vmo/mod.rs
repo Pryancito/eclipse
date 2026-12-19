@@ -641,14 +641,20 @@ impl VmObject {
     }
 
     /// Create a new VMO representing a piece of contiguous physical memory.
-    pub fn new_physical(paddr: PhysAddr, pages: usize) -> Arc<Self> {
+    ///
+    /// `NO_MEMORY` when the kernel heap has no room to record the pin that
+    /// keeps the frames out of the pool for the VMO's life: a physical VMO
+    /// without it is one a DMA free can recycle under its mappings, so none
+    /// is made.
+    pub fn new_physical(paddr: PhysAddr, pages: usize) -> ZxResult<Arc<Self>> {
         Self::warn_if_phys_aliases_stack(paddr, pages);
         // Pin DMA/GEM frames for this VMO's lifetime so a concurrent
         // `drivers_dma_dealloc` (GEM_CLOSE while still mmap'd) cannot recycle
-        // them into the frame pool under a live userspace mapping.
+        // them into the frame pool under a live userspace mapping. Before
+        // anything else: a pin that fails leaves nothing to undo.
         #[cfg(not(feature = "libos"))]
-        kernel_hal::stack_guard::dma_pin_user(paddr, pages);
-        Arc::new(VmObject {
+        kernel_hal::stack_guard::dma_pin_user(paddr, pages).map_err(|_| ZxError::NO_MEMORY)?;
+        Ok(Arc::new(VmObject {
             base: KObjectBase::with_signal(Signal::VMO_ZERO_CHILDREN),
             resizable: false,
             unbounded: false,
@@ -660,7 +666,7 @@ impl VmObject {
             file_offset: core::sync::atomic::AtomicUsize::new(0),
             trait_: VMObjectPhysical::new(paddr, pages),
             inner: Mutex::new(VmObjectInner::default()),
-        })
+        }))
     }
 
     /// [diag] A physical VMO maps an EXISTING physical range into userspace

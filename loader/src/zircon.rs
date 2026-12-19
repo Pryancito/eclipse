@@ -68,12 +68,14 @@ fn kcounter_vmos() -> (Arc<VmObject>, Arc<VmObject>) {
         // kcounters names table.
         let desc_vmo_data = AllCounters::raw_desc_vmo_data();
         let paddr = pgtable.query(desc_vmo_data.as_ptr() as usize).unwrap().0;
-        let desc_vmo = VmObject::new_physical(paddr, pages(desc_vmo_data.len()));
+        let desc_vmo = VmObject::new_physical(paddr, pages(desc_vmo_data.len()))
+            .expect("no kernel heap for the kcounters pin at boot");
 
         // kcounters live data.
         let arena_vmo_data = AllCounters::raw_arena_vmo_data();
         let paddr = pgtable.query(arena_vmo_data.as_ptr() as usize).unwrap().0;
-        let arena_vmo = VmObject::new_physical(paddr, pages(arena_vmo_data.len()));
+        let arena_vmo = VmObject::new_physical(paddr, pages(arena_vmo_data.len()))
+            .expect("no kernel heap for the kcounters pin at boot");
         (desc_vmo, arena_vmo)
     };
     desc_vmo.set_name("counters/desc");

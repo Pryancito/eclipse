@@ -21,8 +21,11 @@ pub struct PinnedMemoryToken {
     mapped_addrs: Vec<DevVAddr>,
     /// What the IOMMU granted for this pin, run by run as it answered, and
     /// the IOMMU that granted it: it outlives the initiator, so the grant can
-    /// be taken back whenever the token goes.
+    /// be taken back whenever the token goes. The accesses it was granted
+    /// go back with it: a page another pin shares keeps only what that one
+    /// asked for.
     grants: Vec<(DevVAddr, usize)>,
+    perms: IommuPerms,
     iommu: Arc<Iommu>,
 }
 
@@ -35,7 +38,7 @@ impl Drop for PinnedMemoryToken {
         // that could still write them would write that someone's memory.
         // This is what makes `zx_pmt_unpin` safe while the device is live.
         for &(addr, len) in &self.grants {
-            self.iommu.unmap(addr, len);
+            self.iommu.unmap(addr, len, self.perms);
         }
         if self.vmo.is_paged() {
             // Closing a handle has nobody to report to. What used to reach this
@@ -97,6 +100,7 @@ impl PinnedMemoryToken {
             size,
             mapped_addrs,
             grants,
+            perms,
             iommu,
         }))
     }
@@ -127,7 +131,7 @@ impl PinnedMemoryToken {
                         Ok(granted) => granted,
                         Err(err) => {
                             for &(addr, len) in &grants {
-                                iommu.unmap(addr, len);
+                                iommu.unmap(addr, len, perms);
                             }
                             return Err(err);
                         }
@@ -771,6 +775,11 @@ mod domain_tests {
         first.unpin();
         drop(first);
         assert_eq!(reachable(&domain), [shared]);
+        assert_eq!(
+            domain.pages.lock().get(&shared),
+            Some(&MMUFlags::WRITE),
+            "and only with what the pin left on it asked for: the READ went with the first"
+        );
         second.unpin();
         drop(second);
         assert!(reachable(&domain).is_empty());

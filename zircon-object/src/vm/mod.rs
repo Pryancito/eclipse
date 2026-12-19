@@ -73,7 +73,7 @@ pub fn kernel_allocate_physical(
         return Err(ZxError::INVALID_ARGS);
     }
     let size = roundup_pages(size);
-    let vmo = VmObject::new_physical(paddr, pages(size));
+    let vmo = VmObject::new_physical(paddr, pages(size))?;
     vmo.set_cache_policy(cache_policy)?;
     let flags = mmu_flags - MMUFlags::CACHE_1 - MMUFlags::CACHE_2;
     KERNEL_ASPACE.map(None, vmo, 0, size, flags)

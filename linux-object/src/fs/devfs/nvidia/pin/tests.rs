@@ -189,7 +189,7 @@ fn device_memory_is_not_pinned() {
     // A window onto a frame that exists, so the host can map it.
     let backing = VmObject::new_paged(1);
     backing.commit(0, PAGE_SIZE).unwrap();
-    let vmo = VmObject::new_physical(backing.committed_paddr(0).unwrap(), 1);
+    let vmo = VmObject::new_physical(backing.committed_paddr(0).unwrap(), 1).unwrap();
     let layout = core::alloc::Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).unwrap();
     let user = unsafe { std::alloc::alloc_zeroed(layout) } as usize;
     vmar.map_at(user - vmar.addr(), vmo, 0, PAGE_SIZE, rw())

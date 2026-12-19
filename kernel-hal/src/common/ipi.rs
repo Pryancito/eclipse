@@ -108,10 +108,12 @@ fn publish_irqs_off(queue: &IRQueue, reason: IpiEntry) -> bool {
     let Some(_guard) = PublishGuard::enter() else {
         return false;
     };
-    match queue.alloc_entry() {
-        Some(idx) => {
-            *queue.entry_at(idx) = reason;
-            queue.commit_entry(idx)
+    // A write a corrupt ring refuses still commits (no hole) and answers
+    // `false` (overflow noted); the ring poisoned itself before the commit.
+    match queue.reserve() {
+        Some(mut slot) => {
+            let _ = slot.write(reason);
+            slot.commit()
         }
         None => false,
     }
@@ -864,7 +866,13 @@ fn drain_and_ack_on(me: usize, mut out: Option<&mut Vec<IpiEntry>>) {
     let chead = q.chead();
     let ptail = q.ptail();
     for idx in chead..ptail {
-        let entry = *q.entry_at(idx);
+        // An unreadable request (poisoned ring) is still a request: the full
+        // flush below services it before the watermark covering it moves.
+        let Some(entry) = q.read_entry(idx) else {
+            saw_tlb = true;
+            precise = false;
+            continue;
+        };
         if let Some(v) = out.as_mut() {
             v.push(entry);
         }
@@ -888,13 +896,9 @@ fn drain_and_ack_on(me: usize, mut out: Option<&mut Vec<IpiEntry>>) {
             _ => {}
         }
     }
-    // No second pure-wake check here: the peek above already returned for an
-    // empty queue with no overflow bit, and neither condition can have become
-    // true since. `chead` moves only by this CPU's own drain (single
-    // consumer), `ptail` only grows, and the overflow demand was captured
-    // into `ovf_gen` rather than cleared — it is cleared by the
-    // acknowledgement at the bottom, after the flush that honours it. A guard
-    // nothing can reach is a guard nothing can test.
+    // No second pure-wake check: `chead` moves only by this CPU's drain,
+    // `ptail` only grows, and the overflow demand is acknowledged only after
+    // the flush that honours it, so the peek above cannot have gone stale.
     // Consume exactly the snapshot we serviced — never past it. Entries that
     // commit after `ptail` was read stay queued for the ack their own IPI
     // triggers (the old `discard_entrys()` jumped to the *current* tail, which
@@ -1838,7 +1842,7 @@ mod ipi_tests {
         let (chead, ptail) = (q.chead(), q.ptail());
         assert_eq!(ptail - chead, 1, "exactly one entry should be queued");
         assert_eq!(
-            IpiReason::from(*q.entry_at(chead)),
+            IpiReason::from(q.read_entry(chead).unwrap()),
             IpiReason::TlbShutdown { vpn: 0x5678 }
         );
         // Publishing does not raise the overflow demand on the way.
@@ -3985,6 +3989,9 @@ mod cpu_id_bounds_tests;
 #[cfg(test)]
 #[path = "ipi_flush_reach_tests.rs"]
 mod flush_reach_tests;
+#[cfg(test)]
+#[path = "ipi_queue_poison_tests.rs"]
+mod queue_poison_tests;
 #[path = "ipi_reach.rs"]
 mod reach;
 pub(crate) use reach::remote_flush_tlb_with;

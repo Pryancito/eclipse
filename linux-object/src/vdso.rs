@@ -125,7 +125,13 @@ fn build() -> Option<Vdso> {
         dst[..linux_vdso::IMAGE_LEN].copy_from_slice(linux_vdso::IMAGE);
     }
 
-    let vmo = VmObject::new_physical(paddr, pages(len));
+    let vmo = match VmObject::new_physical(paddr, pages(len)) {
+        Ok(vmo) => vmo,
+        Err(e) => {
+            warn!("vdso: no se pudo crear el VMO de la imagen: {:?}", e);
+            return None;
+        }
+    };
     // Physical VMOs default to uncached, which for a device window is correct
     // and here would put every instruction of the read path and the clock
     // parameters themselves on uncached memory. Must happen before the first

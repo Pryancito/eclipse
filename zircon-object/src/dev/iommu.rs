@@ -17,11 +17,81 @@ use {
 pub struct Iommu {
     base: KObjectBase,
     domain: Option<Arc<dyn DmaDomain>>,
-    /// Each page in the domain: how many grants name it, and the accesses
-    /// they add up to. The map is an identity, so two pins of one page are
-    /// one entry in the hardware, and the first unpin must not take the
-    /// page from under the second.
-    granted: Mutex<BTreeMap<PhysAddr, (usize, MMUFlags)>>,
+    /// Each page in the domain: how many grants name it, how many of those
+    /// ask for each access, and what the hardware was last told. The map
+    /// is an identity, so two pins of one page are one entry in the
+    /// hardware: the first unpin must not take the page from under the
+    /// second, and must not leave it the accesses only the first asked for.
+    granted: Mutex<BTreeMap<PhysAddr, Granted>>,
+}
+
+/// One page of a domain as the grants that name it see it.
+///
+/// A count per access, not a union: a union can only grow, so a READ pin
+/// and a WRITE pin of one page left it writable after the WRITE pin had
+/// gone, for as long as the READ one lived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Granted {
+    grants: usize,
+    read: usize,
+    write: usize,
+    execute: usize,
+    /// The accesses the domain holds for the page: what the live grants add
+    /// up to, or nothing when a rewrite failed and the page was taken out
+    /// to fail closed (the next grant over it puts it back).
+    hw: MMUFlags,
+}
+
+impl Default for Granted {
+    fn default() -> Self {
+        Granted {
+            grants: 0,
+            read: 0,
+            write: 0,
+            execute: 0,
+            hw: MMUFlags::empty(),
+        }
+    }
+}
+
+impl Granted {
+    /// The accesses the live grants add up to.
+    fn wants(&self) -> MMUFlags {
+        let mut flags = MMUFlags::empty();
+        if self.read > 0 {
+            flags |= MMUFlags::READ;
+        }
+        if self.write > 0 {
+            flags |= MMUFlags::WRITE;
+        }
+        if self.execute > 0 {
+            flags |= MMUFlags::EXECUTE;
+        }
+        flags
+    }
+
+    fn add(&mut self, flags: MMUFlags) {
+        self.grants += 1;
+        self.read += flags.contains(MMUFlags::READ) as usize;
+        self.write += flags.contains(MMUFlags::WRITE) as usize;
+        self.execute += flags.contains(MMUFlags::EXECUTE) as usize;
+    }
+
+    /// Take one grant of `flags` away; `false` when the page has no such
+    /// grant to take (the counts are left as they were).
+    fn remove(&mut self, flags: MMUFlags) -> bool {
+        let r = flags.contains(MMUFlags::READ) as usize;
+        let w = flags.contains(MMUFlags::WRITE) as usize;
+        let x = flags.contains(MMUFlags::EXECUTE) as usize;
+        if self.grants == 0 || self.read < r || self.write < w || self.execute < x {
+            return false;
+        }
+        self.grants -= 1;
+        self.read -= r;
+        self.write -= w;
+        self.execute -= x;
+        true
+    }
 }
 
 /// Whether `page` is in one of the ranges a domain's firmware keeps mapped
@@ -42,6 +112,36 @@ fn runs(pages: impl Iterator<Item = (PhysAddr, MMUFlags)>) -> Vec<(PhysAddr, usi
         }
     }
     runs
+}
+
+/// Give each run its accesses (`set_access`), or take it out when it is
+/// to have none. A rewrite that fails takes its pages out too, and marks
+/// them so in `granted`: fail closed, the device never keeps more than the
+/// live grants give it, at worst less until the next grant over the page.
+fn rewrite(
+    domain: &dyn DmaDomain,
+    granted: &mut BTreeMap<PhysAddr, Granted>,
+    todo: Vec<(PhysAddr, usize, MMUFlags)>,
+) {
+    for (start, run, flags) in todo {
+        if flags.is_empty() {
+            domain.unmap(start, run);
+            continue;
+        }
+        let ok = domain.set_access(start, run, flags).is_ok();
+        if !ok {
+            error!(
+                "iommu: could not set {flags:?} on {start:#x}..{:#x}: taken out",
+                start + run
+            );
+            domain.unmap(start, run);
+        }
+        for page in (start..start + run).step_by(PAGE_SIZE) {
+            if let Some(entry) = granted.get_mut(&page) {
+                entry.hw = if ok { flags } else { MMUFlags::empty() };
+            }
+        }
+    }
 }
 
 impl_kobject!(Iommu);
@@ -104,6 +204,10 @@ impl Iommu {
 
     /// Put `len` bytes at device address `addr` in the domain, answering
     /// the address and length the caller asked to hand on.
+    ///
+    /// All or nothing: a grant that fails leaves every page as it found it,
+    /// the new ones out of the domain and the ones other grants hold with
+    /// exactly the accesses they had before this call widened them.
     fn grant(&self, addr: DevVAddr, len: usize, perms: IommuPerms) -> ZxResult<(DevVAddr, usize)> {
         let Some(domain) = &self.domain else {
             return Ok((addr, len));
@@ -112,75 +216,95 @@ impl Iommu {
         let held = domain.reserved();
         let mut granted = self.granted.lock();
         // What the hardware has to be told: pages new to the domain, and
-        // pages already there that this grant lets the device do more to.
-        // Not a page the firmware keeps mapped: it is there, read and
-        // write, already, and no grant is what put it there.
+        // pages already there that this grant lets the device do more to
+        // (or that a failed rewrite took out). Each with what it holds
+        // now, `None` for a page no grant names, to put back if this
+        // fails. Not a page the firmware keeps mapped: it is there, read
+        // and write, already, and no grant is what put it there.
+        let mut before: Vec<(PhysAddr, Option<MMUFlags>)> = Vec::new();
         let wanted = (addr..addr + len)
             .step_by(PAGE_SIZE)
             .filter(|&page| !reserved(held, page))
-            .filter_map(|page| match granted.get(&page) {
-                Some(&(_, had)) if had.contains(flags) => None,
-                Some(&(_, had)) => Some((page, had | flags)),
-                None => Some((page, flags)),
+            .filter_map(|page| {
+                let (had, want) = match granted.get(&page) {
+                    Some(entry) => (Some(entry.hw), entry.wants() | flags),
+                    None => (None, flags),
+                };
+                if had == Some(want) {
+                    return None;
+                }
+                before.push((page, had));
+                Some((page, want))
             });
         let wanted = runs(wanted);
         for (i, &(start, run, run_flags)) in wanted.iter().enumerate() {
             if domain.map(start, run, run_flags).is_err() {
-                // Take back what this grant put in, and only that: a page
-                // somebody else holds stays, with the accesses it had.
-                // The run that failed too: a backend maps page by page and
-                // can run out of table frames halfway, leaving the pages
-                // before that in the device's view while the caller unpins
-                // them. Every page of `wanted` that no grant holds was out
-                // of the domain before this call (reserved pages are not
-                // in it), so taking out the ones the map never reached
-                // takes out nothing that was there.
-                for &(start, run, _) in &wanted[..=i] {
-                    for page in (start..start + run).step_by(PAGE_SIZE) {
-                        if !granted.contains_key(&page) {
-                            domain.unmap(page, PAGE_SIZE);
-                        }
-                    }
-                }
+                // Put back what this grant changed, and only that, the run
+                // that failed included: a backend maps page by page and can
+                // run out of table frames halfway, leaving the pages before
+                // that in the device's view (or widened) while the caller
+                // unpins them. A page new to the domain goes; a page that
+                // others hold gets back the accesses it had, so a failed
+                // `zx_bti_pin` for WRITE does not leave WRITE on a page
+                // somebody pinned READ. Taking out a page the map never
+                // reached takes out nothing that was there.
+                let end = wanted[i].0 + wanted[i].1;
+                let undo = before
+                    .iter()
+                    .take_while(|&&(page, _)| page < end)
+                    .map(|&(page, had)| (page, had.unwrap_or(MMUFlags::empty())));
+                let undo = runs(undo);
+                rewrite(domain.as_ref(), &mut granted, undo);
                 return Err(ZxError::NO_RESOURCES);
             }
         }
         for page in (addr..addr + len).step_by(PAGE_SIZE) {
-            let entry = granted.entry(page).or_insert((0, MMUFlags::empty()));
-            entry.0 += 1;
-            entry.1 |= flags;
+            let entry = granted.entry(page).or_default();
+            entry.add(flags);
+            if !reserved(held, page) {
+                entry.hw = entry.wants();
+            }
         }
         Ok((addr, len))
     }
 
     /// Take back what [`map`](Self::map) or
     /// [`map_contiguous`](Self::map_contiguous) granted: `len` bytes at
-    /// `addr`, exactly as answered. When this returns the device can no
-    /// longer reach them, so the pages may be unpinned.
-    pub(super) fn unmap(&self, addr: DevVAddr, len: usize) {
+    /// `addr`, exactly as answered, with the `perms` that were asked for.
+    /// When this returns the device can no longer reach the pages no other
+    /// grant holds, so they may be unpinned, and can do to the others only
+    /// what the grants left on them ask for.
+    pub(super) fn unmap(&self, addr: DevVAddr, len: usize, perms: IommuPerms) {
         let Some(domain) = &self.domain else {
             return;
         };
+        let flags = commit_flags(perms);
         let held = domain.reserved();
         let mut granted = self.granted.lock();
-        let mut gone = Vec::new();
+        let mut todo = Vec::new();
         for page in (addr..addr + len).step_by(PAGE_SIZE) {
-            match granted.get_mut(&page) {
-                Some(entry) if entry.0 > 1 => entry.0 -= 1,
-                Some(_) => {
-                    granted.remove(&page);
-                    // The firmware's pages stay in the domain: the grant
-                    // ending was never what put them there.
-                    if !reserved(held, page) {
-                        gone.push((page, MMUFlags::empty()));
-                    }
+            let Some(entry) = granted.get_mut(&page) else {
+                warn!("iommu: unmap of {page:#x}, which no grant names");
+                continue;
+            };
+            if !entry.remove(flags) {
+                // A grant this page never had: what the others ask for is
+                // still what it should hold, so it is narrowed to that.
+                warn!("iommu: unmap of {page:#x} for {flags:?}, which no grant of it asked for");
+            }
+            let firmware = reserved(held, page);
+            if entry.grants == 0 {
+                granted.remove(&page);
+                // The firmware's pages stay in the domain: the grant
+                // ending was never what put them there.
+                if !firmware {
+                    todo.push((page, MMUFlags::empty()));
                 }
-                None => warn!("iommu: unmap of {page:#x}, which no grant names"),
+            } else if !firmware && entry.hw != entry.wants() {
+                todo.push((page, entry.wants()));
             }
         }
-        for (start, run, _) in runs(gone.into_iter()) {
-            domain.unmap(start, run);
-        }
+        rewrite(domain.as_ref(), &mut granted, runs(todo.into_iter()));
     }
 
     /// How many pages are in the domain now (0 without one).
@@ -281,7 +405,7 @@ mod tests {
         let frames = PhysFrame::new_contiguous(4, 0);
         assert_eq!(frames.len(), 4, "could not reserve four contiguous frames");
         let paddr = frames[0].paddr();
-        f(VmObject::new_physical(paddr, 4), paddr);
+        f(VmObject::new_physical(paddr, 4).unwrap(), paddr);
     }
 
     /// A pin at page two of a contiguous object maps page two. The byte
@@ -529,7 +653,7 @@ mod tests {
                 "still read and write"
             );
             assert_eq!(domain.pages.lock().get(&paddr), Some(&MMUFlags::READ));
-            iommu.unmap(addr, len);
+            iommu.unmap(addr, len, IommuPerms::PERM_READ);
             assert_eq!(
                 domain.pages.lock().keys().copied().collect::<Vec<_>>(),
                 [firmware],
@@ -582,6 +706,299 @@ mod tests {
                 "the first grant's page stays, and only it"
             );
             assert_eq!(iommu.granted_pages(), 1);
+        });
+    }
+
+    /// A domain whose pages hold exactly the accesses it was last told,
+    /// which can be made to refuse maps past `room` pages and to refuse
+    /// every rewrite, and which counts the rewrites it took.
+    struct Exact {
+        pages: Mutex<BTreeMap<PhysAddr, MMUFlags>>,
+        room: Mutex<usize>,
+        refuse_rewrites: Mutex<bool>,
+        rewrites: Mutex<usize>,
+    }
+
+    impl DmaDomain for Exact {
+        fn map(&self, paddr: PhysAddr, len: usize, flags: MMUFlags) -> kernel_hal::HalResult {
+            let mut pages = self.pages.lock();
+            for page in (paddr..paddr + len).step_by(PAGE_SIZE) {
+                if !pages.contains_key(&page) && pages.len() >= *self.room.lock() {
+                    return Err(kernel_hal::HalError);
+                }
+                pages.insert(page, flags);
+            }
+            Ok(())
+        }
+
+        fn unmap(&self, paddr: PhysAddr, len: usize) {
+            let mut pages = self.pages.lock();
+            for page in (paddr..paddr + len).step_by(PAGE_SIZE) {
+                pages.remove(&page);
+            }
+        }
+
+        fn set_access(
+            &self,
+            paddr: PhysAddr,
+            len: usize,
+            flags: MMUFlags,
+        ) -> kernel_hal::HalResult {
+            if *self.refuse_rewrites.lock() {
+                // Half done, the worst a backend can leave: the first page
+                // rewritten, the rest as they were.
+                if let Some(f) = self.pages.lock().get_mut(&paddr) {
+                    *f = flags;
+                }
+                return Err(kernel_hal::HalError);
+            }
+            *self.rewrites.lock() += 1;
+            self.map(paddr, len, flags)
+        }
+    }
+
+    fn exact(room: usize) -> Arc<Exact> {
+        Arc::new(Exact {
+            pages: Mutex::new(BTreeMap::new()),
+            room: Mutex::new(room),
+            refuse_rewrites: Mutex::new(false),
+            rewrites: Mutex::new(0),
+        })
+    }
+
+    impl Exact {
+        /// What the device may do to `page`, `None` when it is not in the
+        /// domain at all.
+        fn at(&self, page: PhysAddr) -> Option<MMUFlags> {
+            self.pages.lock().get(&page).copied()
+        }
+
+        fn is_empty(&self) -> bool {
+            self.pages.lock().is_empty()
+        }
+    }
+
+    const R: IommuPerms = IommuPerms::PERM_READ;
+    const W: IommuPerms = IommuPerms::PERM_WRITE;
+    const X: IommuPerms = IommuPerms::PERM_EXECUTE;
+
+    /// MK-01. A READ grant and a WRITE grant of one page, and the WRITE one
+    /// ends: the device keeps READ and loses WRITE. The page used to keep
+    /// the union for as long as any grant named it, so the device could
+    /// still write a buffer only pinned for reading.
+    #[test]
+    fn the_write_a_finished_grant_gave_goes_with_it() {
+        with_window(|vmo, paddr| {
+            let domain = exact(8);
+            let iommu = Iommu::with_domain(domain.clone());
+            let read = iommu.map_contiguous(vmo.clone(), 0, PAGE_SIZE, R).unwrap();
+            let write = iommu.map_contiguous(vmo, 0, PAGE_SIZE, W).unwrap();
+            assert_eq!(domain.at(paddr), Some(MMUFlags::READ | MMUFlags::WRITE));
+            iommu.unmap(write.0, write.1, W);
+            assert_eq!(
+                domain.at(paddr),
+                Some(MMUFlags::READ),
+                "READ stays, WRITE goes"
+            );
+            assert_eq!(
+                *domain.rewrites.lock(),
+                1,
+                "narrowed in place, with its flush"
+            );
+            iommu.unmap(read.0, read.1, R);
+            assert!(domain.is_empty());
+            assert_eq!(iommu.granted_pages(), 0);
+        });
+    }
+
+    /// The same the other way round: READ ends, WRITE stays.
+    #[test]
+    fn the_read_a_finished_grant_gave_goes_with_it() {
+        with_window(|vmo, paddr| {
+            let domain = exact(8);
+            let iommu = Iommu::with_domain(domain.clone());
+            let read = iommu.map_contiguous(vmo.clone(), 0, PAGE_SIZE, R).unwrap();
+            let write = iommu.map_contiguous(vmo, 0, PAGE_SIZE, W).unwrap();
+            iommu.unmap(read.0, read.1, R);
+            assert_eq!(domain.at(paddr), Some(MMUFlags::WRITE));
+            iommu.unmap(write.0, write.1, W);
+            assert!(domain.is_empty());
+        });
+    }
+
+    /// Three grants with three different accesses, taken back in the
+    /// reverse order and then in the order they came: at every step the
+    /// page holds exactly what the live ones add up to.
+    #[test]
+    fn three_grants_leave_exactly_what_the_live_ones_ask_for() {
+        for reverse in [true, false] {
+            with_window(|vmo, paddr| {
+                let domain = exact(8);
+                let iommu = Iommu::with_domain(domain.clone());
+                let all = [R, W, X];
+                let grants: Vec<_> = all
+                    .iter()
+                    .map(|&p| iommu.map_contiguous(vmo.clone(), 0, PAGE_SIZE, p).unwrap())
+                    .collect();
+                assert_eq!(
+                    domain.at(paddr),
+                    Some(MMUFlags::all() & commit_flags(IommuPerms::all()))
+                );
+                let mut live: Vec<usize> = (0..3).collect();
+                let order: Vec<usize> = if reverse {
+                    alloc::vec![2, 1, 0]
+                } else {
+                    alloc::vec![0, 1, 2]
+                };
+                for i in order {
+                    iommu.unmap(grants[i].0, grants[i].1, all[i]);
+                    live.retain(|&j| j != i);
+                    let want = live
+                        .iter()
+                        .fold(MMUFlags::empty(), |f, &j| f | commit_flags(all[j]));
+                    let got = domain.at(paddr);
+                    if live.is_empty() {
+                        assert_eq!(got, None, "reverse={reverse}");
+                    } else {
+                        assert_eq!(got, Some(want), "reverse={reverse}, live={live:?}");
+                    }
+                }
+                assert_eq!(iommu.granted_pages(), 0);
+            });
+        }
+    }
+
+    /// Grants that overlap in part: READ over pages 0-2, WRITE over 1-3.
+    /// When WRITE ends, 0-2 are READ and 3 is out; when READ ends, nothing.
+    #[test]
+    fn overlapping_grants_narrow_only_the_pages_they_share() {
+        with_window(|vmo, paddr| {
+            let page = |i: usize| paddr + i * PAGE_SIZE;
+            let domain = exact(8);
+            let iommu = Iommu::with_domain(domain.clone());
+            let read = iommu
+                .map_contiguous(vmo.clone(), 0, 3 * PAGE_SIZE, R)
+                .unwrap();
+            let write = iommu
+                .map_contiguous(vmo, PAGE_SIZE, 3 * PAGE_SIZE, W)
+                .unwrap();
+            let rw = MMUFlags::READ | MMUFlags::WRITE;
+            assert_eq!(
+                (0..4).map(|i| domain.at(page(i))).collect::<Vec<_>>(),
+                [
+                    Some(MMUFlags::READ),
+                    Some(rw),
+                    Some(rw),
+                    Some(MMUFlags::WRITE)
+                ]
+            );
+            iommu.unmap(write.0, write.1, W);
+            assert_eq!(
+                (0..4).map(|i| domain.at(page(i))).collect::<Vec<_>>(),
+                [
+                    Some(MMUFlags::READ),
+                    Some(MMUFlags::READ),
+                    Some(MMUFlags::READ),
+                    None
+                ]
+            );
+            iommu.unmap(read.0, read.1, R);
+            assert!(domain.is_empty());
+        });
+    }
+
+    /// MK-02. A WRITE grant over page A (held READ by another grant) and
+    /// page B fails at B: A goes back to READ alone, B is not in the
+    /// domain, and the READ grant still ends cleanly. The rollback used to
+    /// leave A as the failed grant had widened it, READ and WRITE, while
+    /// `zx_bti_pin` answered an error.
+    #[test]
+    fn a_failed_grant_puts_back_the_accesses_it_widened() {
+        with_window(|vmo, paddr| {
+            let (a, b) = (paddr, paddr + PAGE_SIZE);
+            let domain = exact(1);
+            let iommu = Iommu::with_domain(domain.clone());
+            let read = iommu.map_contiguous(vmo.clone(), 0, PAGE_SIZE, R).unwrap();
+            assert_eq!(
+                iommu.map_contiguous(vmo.clone(), 0, 2 * PAGE_SIZE, W).err(),
+                Some(ZxError::NO_RESOURCES)
+            );
+            assert_eq!(
+                domain.at(a),
+                Some(MMUFlags::READ),
+                "A as the READ grant left it"
+            );
+            assert_eq!(domain.at(b), None, "B never reachable");
+            assert_eq!(iommu.granted_pages(), 1);
+            // The logical state matches: a second try with room succeeds
+            // and its end leaves READ alone again.
+            *domain.room.lock() = 4;
+            let write = iommu.map_contiguous(vmo, 0, 2 * PAGE_SIZE, W).unwrap();
+            assert_eq!(domain.at(a), Some(MMUFlags::READ | MMUFlags::WRITE));
+            iommu.unmap(write.0, write.1, W);
+            assert_eq!(domain.at(a), Some(MMUFlags::READ));
+            assert_eq!(domain.at(b), None);
+            iommu.unmap(read.0, read.1, R);
+            assert!(domain.is_empty());
+        });
+    }
+
+    /// A rollback whose rewrite fails takes the page out rather than leave
+    /// it wider than the grants that hold it (fail closed), and the next
+    /// grant over it puts it back.
+    #[test]
+    fn a_rollback_that_cannot_rewrite_takes_the_page_out() {
+        with_window(|vmo, paddr| {
+            let domain = exact(1);
+            let iommu = Iommu::with_domain(domain.clone());
+            let read = iommu.map_contiguous(vmo.clone(), 0, PAGE_SIZE, R).unwrap();
+            *domain.refuse_rewrites.lock() = true;
+            assert!(iommu
+                .map_contiguous(vmo.clone(), 0, 2 * PAGE_SIZE, W)
+                .is_err());
+            assert_eq!(domain.at(paddr), None, "out, not READ and WRITE");
+            *domain.refuse_rewrites.lock() = false;
+            let again = iommu.map_contiguous(vmo, 0, PAGE_SIZE, R).unwrap();
+            assert_eq!(
+                domain.at(paddr),
+                Some(MMUFlags::READ),
+                "back for its grants"
+            );
+            iommu.unmap(again.0, again.1, R);
+            assert_eq!(domain.at(paddr), Some(MMUFlags::READ));
+            iommu.unmap(read.0, read.1, R);
+            assert!(domain.is_empty());
+        });
+    }
+
+    /// A narrowing that fails takes the page out too: the device loses
+    /// READ until the next grant, never keeps the WRITE that ended.
+    #[test]
+    fn a_narrowing_that_fails_takes_the_page_out() {
+        with_window(|vmo, paddr| {
+            let domain = exact(8);
+            let iommu = Iommu::with_domain(domain.clone());
+            let _read = iommu.map_contiguous(vmo.clone(), 0, PAGE_SIZE, R).unwrap();
+            let write = iommu.map_contiguous(vmo, 0, PAGE_SIZE, W).unwrap();
+            *domain.refuse_rewrites.lock() = true;
+            iommu.unmap(write.0, write.1, W);
+            assert_eq!(domain.at(paddr), None);
+            assert_eq!(iommu.granted_pages(), 1, "the READ grant still names it");
+        });
+    }
+
+    /// Two grants of the same access: the first to end changes nothing in
+    /// the hardware, no rewrite and no flush.
+    #[test]
+    fn a_grant_that_ends_under_an_equal_one_rewrites_nothing() {
+        with_window(|vmo, paddr| {
+            let domain = exact(8);
+            let iommu = Iommu::with_domain(domain.clone());
+            let first = iommu.map_contiguous(vmo.clone(), 0, PAGE_SIZE, W).unwrap();
+            let _second = iommu.map_contiguous(vmo, 0, PAGE_SIZE, W).unwrap();
+            iommu.unmap(first.0, first.1, W);
+            assert_eq!(domain.at(paddr), Some(MMUFlags::WRITE));
+            assert_eq!(*domain.rewrites.lock(), 0);
         });
     }
 

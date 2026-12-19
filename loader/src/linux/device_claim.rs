@@ -739,7 +739,7 @@ pub(super) fn claim_device(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
     let regs = if ports {
         None
     } else {
-        let regs = VmObject::new_physical(base, (end - base) / PAGE_SIZE);
+        let regs = VmObject::new_physical(base, (end - base) / PAGE_SIZE)?;
         regs.set_cache_policy(CachePolicy::UncachedDevice)?;
         Some(regs)
     };

@@ -1,15 +1,7 @@
 use alloc::vec::Vec;
-use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicUsize, Ordering};
-
-/// Scratch slot handed out when a queue's backing slice has been corrupted to
-/// zero length. Never read for anything meaningful — it exists so `entry_at`
-/// has something in-bounds to return on a path where panicking is fatal.
-const FALLBACK_SLOT_LEN: usize = 64;
-const FALLBACK_SLOT_ALIGN: usize = 16;
-#[repr(C, align(16))]
-struct FallbackSlot([u8; FALLBACK_SLOT_LEN]);
-static mut FALLBACK_SLOT: FallbackSlot = FallbackSlot([0; FALLBACK_SLOT_LEN]);
+use core::marker::PhantomData;
+use core::ptr::NonNull;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// One line naming a queue whose `size` and backing-slice length disagree.
 /// Budgeted, allocation-free and lock-free: it runs on the IPI drain path with
@@ -24,8 +16,8 @@ fn report_size_mismatch(len: usize, size: usize) {
     }
     crate::console::serial_write_fmt_spin(format_args!(
         "\n[mpsc] CORRUPTED QUEUE: backing slice len={} but size={} — the ring's \
-         fat pointer has been overwritten. Wrapping by the real length so the \
-         IPI drain does not panic with locks held.\n",
+         own fields have been overwritten. The queue is poisoned: nothing more \
+         is written to or read from it, and every drain of it is a full flush.\n",
         len, size,
     ));
 }
@@ -103,52 +95,163 @@ fn spins_on_this_thread() -> usize {
 
 /// Bounded multi-producer single-consumer ring.
 ///
-/// Producers reserve a slot with [`alloc_entry`] (CAS on `phead`), write the
-/// payload, then [`commit_entry`], which spins until `ptail == idx` and only
-/// then publishes. Commits may finish out of order at the callers, but the
-/// publish order stays strict — a later index never advances `ptail` past a
-/// still-uncommitted predecessor.
+/// Producers reserve a slot with [`reserve`](Self::reserve) (CAS on `phead`),
+/// write the payload through the [`Reservation`], then commit it, which spins
+/// until `ptail == idx` and only then publishes. Commits may finish out of
+/// order at the callers, but the publish order stays strict — a later index
+/// never advances `ptail` past a still-uncommitted predecessor.
 ///
 /// The old implementation abandoned the commit after 100 spins (`return false`),
 /// leaving a reserved-never-published slot that froze `ptail` forever and
 /// forced the IPI path into perpetual overflow — a root cause of TLB-shootdown
 /// starvation under SMP.
+///
+/// # Memory model
+///
+/// The ring keeps a raw base pointer and a length, never a `&mut [T]`. It used
+/// to hold `UnsafeCell<&mut [T]>` and hand out `&mut T` from `&self`
+/// (`entry_at`): every producer made a `&mut` to the **whole** slice to reach
+/// its own slot, so two producers on two CPUs held overlapping exclusive
+/// borrows at once. Disjoint slots do not make that sound — `UnsafeCell`
+/// permits mutation through `&self`, not aliased `&mut` — and it is the kind
+/// of undefined behaviour the optimiser is entitled to exploit. Now:
+///
+/// * a slot is written only through its [`Reservation`], which exists once per
+///   reserved index and is not `Clone`, so only the producer that won the CAS
+///   for an index can write it, and only until it commits;
+/// * a slot is read only by the consumer, for an index in `chead..ptail`, i.e.
+///   one already committed and not yet given back to producers;
+/// * both go through `ptr::write` / `ptr::read` on the one slot, and no
+///   reference to a slot or to the slice is ever made.
+///
+/// # Corruption
+///
+/// `size` and the slice length are set once from one slice; if they ever
+/// disagree a wild write has landed on the ring itself (it has been seen on
+/// real hardware: two kernel pointers where the lengths should be). The ring
+/// is then **poisoned** for good: no slot is written or read again, a
+/// [`Reservation::write`] answers `false`, and [`read_entry`](Self::read_entry)
+/// answers `None`. The consumer must treat a `None` as "a request I cannot
+/// see" — on the TLB-shootdown path that is a full flush — and never as an
+/// empty or completed one. (An earlier version handed out a shared scratch
+/// slot instead, which two producers overwrote and the consumer then read as
+/// real requests: the shootdown of one page was acknowledged by a flush of
+/// another.)
 pub struct MpscQueue<'a, T: Copy> {
     pub size: usize,
     pub chead: AtomicUsize,
     pub phead: AtomicUsize,
     pub ptail: AtomicUsize,
-    /// Safety:
-    ///
-    /// Access conflicts are avoided via atomic variables
-    queue: UnsafeCell<&'a mut [T]>,
+    /// First slot of the backing storage. Only ever offset by an index below
+    /// `len` and accessed one slot at a time (see the type's docs).
+    base: NonNull<T>,
+    /// Length of the backing storage, kept apart from `size` on purpose: the
+    /// two are the corruption check. Atomic only so a test can corrupt it
+    /// through `&self`, as a wild write would; read `Relaxed` (a plain load).
+    len: AtomicUsize,
+    /// Sticky: the ring was found corrupt, or a producer committed a slot it
+    /// had not written. Set before the commit that publishes such a slot.
+    poisoned: AtomicBool,
+    _storage: PhantomData<&'a mut [T]>,
 }
 
+// SAFETY: the storage is reached only through the protocol in the type's
+// docs: one writer per reserved slot (the `Reservation`), reads only of
+// committed slots, and the atomics order the two. No `T: Send` bound, as
+// before: the mock disk's entries carry a raw completion pointer whose
+// cross-CPU use is that ring's own contract.
 #[allow(unsafe_code)]
 unsafe impl<'a, T: Copy> Sync for MpscQueue<'a, T> {}
 #[allow(unsafe_code)]
 unsafe impl<'a, T: Copy> Send for MpscQueue<'a, T> {}
 
+/// One reserved slot of an [`MpscQueue`]: the only handle that may write it.
+///
+/// Committing publishes the slot; dropping it uncommitted commits it anyway,
+/// because a reserved slot that is never committed freezes `ptail` for every
+/// later producer. A slot published that way, or one whose write failed, has
+/// poisoned the ring first, so the consumer never mistakes it for a request.
+#[must_use = "a reservation must be written and committed"]
+pub struct Reservation<'q, 'a, T: Copy> {
+    queue: &'q MpscQueue<'a, T>,
+    idx: usize,
+    written: bool,
+    committed: bool,
+}
+
+impl<'q, 'a, T: Copy> Reservation<'q, 'a, T> {
+    /// The ring index this reservation owns.
+    pub fn index(&self) -> usize {
+        self.idx
+    }
+
+    /// Write the payload. `false`, and nothing written, when the ring is
+    /// corrupt: the caller must then account for a request that will not be
+    /// seen (the IPI path notes an overflow, i.e. a full flush).
+    pub fn write(&mut self, value: T) -> bool {
+        let Some(slot) = self.queue.slot(self.idx) else {
+            return false;
+        };
+        // SAFETY: `slot` is in bounds (checked by `slot`). This reservation
+        // is the only one for `idx` (the CAS in `alloc_entry` handed it out
+        // once), and the consumer is done with the slot's previous lap:
+        // `alloc_entry` only reserves `idx < chead + size`, so the previous
+        // occupant `idx - size` is below `chead`, already consumed. Nothing
+        // else reads or writes this slot until the commit below publishes it.
+        #[allow(unsafe_code)]
+        unsafe {
+            slot.as_ptr().write(value)
+        };
+        self.written = true;
+        true
+    }
+
+    /// Publish the slot (see [`MpscQueue::commit_entry`]). Returns whether
+    /// the payload was written, i.e. whether the consumer will see it.
+    pub fn commit(mut self) -> bool {
+        self.finish();
+        self.written
+    }
+
+    fn finish(&mut self) {
+        if self.committed {
+            return;
+        }
+        self.committed = true;
+        if !self.written {
+            // Before the commit: a consumer that sees the slot published
+            // (`ptail` Acquire) sees the poison too.
+            self.queue.poisoned.store(true, Ordering::SeqCst);
+        }
+        self.queue.commit_entry(self.idx);
+    }
+}
+
+impl<'q, 'a, T: Copy> Drop for Reservation<'q, 'a, T> {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
 impl<'a, T: Copy> MpscQueue<'a, T> {
     pub fn new(queue: &'a mut [T]) -> Self {
         assert!(!queue.is_empty(), "MpscQueue needs a non-empty buffer");
-        // `entry_at` hands back `FALLBACK_SLOT` when the ring is found
-        // corrupted, so it must be able to hold a `T`.
-        assert!(
-            core::mem::size_of::<T>() <= FALLBACK_SLOT_LEN
-                && core::mem::align_of::<T>() <= FALLBACK_SLOT_ALIGN,
-            "MpscQueue entry does not fit the corruption fallback slot"
-        );
+        let len = queue.len();
         Self {
-            size: queue.len(),
+            size: len,
             chead: AtomicUsize::new(0),
             phead: AtomicUsize::new(0),
             ptail: AtomicUsize::new(0),
-            queue: UnsafeCell::new(queue),
+            // The borrow is turned into a raw pointer once and never used
+            // again as a reference.
+            base: NonNull::from(queue).cast::<T>(),
+            len: AtomicUsize::new(len),
+            poisoned: AtomicBool::new(false),
+            _storage: PhantomData,
         }
     }
 
-    /// The slot `idx` maps to, or a scratch slot when the ring is no longer
+    /// The slot `idx` maps to, or `None` when the ring is no longer
     /// trustworthy.
     ///
     /// This is the TLB-shootdown drain path: `tlb_shootdown_ack_on` reaches it
@@ -156,37 +259,51 @@ impl<'a, T: Copy> MpscQueue<'a, T> {
     /// lock acquire in the kernel, with that lock's interrupts already off. A
     /// panic there can never be contained by `oops` — it is guaranteed to be
     /// holding a lock — so it takes the machine down and buries whatever
-    /// caused it. Hence no indexing that can panic, and no dereference of a
-    /// pointer the queue cannot vouch for.
-    ///
-    /// `size` and the backing slice's length are both set once in `new` from
-    /// one slice, so a disagreement is never a logic error here: it means a
-    /// wild write has landed on the queue's own fat pointer. Both observed
-    /// values were kernel addresses —
-    ///
-    /// ```text
-    /// len=0xffffff00218688e0 (a coroutine stack)  size=0xffffff00006567c1
-    /// ```
-    ///
-    /// — so *neither* bound may be used. An earlier version wrapped by `len`,
-    /// which stops the panic but is worse than it: the slice claims that
-    /// length, so `queue[idx % len]` reads and writes wherever the corrupted
-    /// data pointer happens to aim. Hand back a scratch slot instead and say
-    /// so once: the drain then no-ops on a dead queue rather than spreading
-    /// the corruption it just detected.
-    #[allow(clippy::mut_from_ref)]
-    #[allow(unsafe_code)]
-    pub fn entry_at(&self, idx: usize) -> &mut T {
-        let queue = unsafe { &mut *self.queue.get() };
-        let len = queue.len();
-        if len != self.size || idx % len.max(1) >= len {
-            report_size_mismatch(len, self.size);
-            // SAFETY: `FALLBACK_SLOT` is a static byte array at least as large
-            // as any `T` this queue is instantiated with (asserted in `new`),
-            // and it is only ever reached on a queue already known corrupt.
-            return unsafe { &mut *(&raw mut FALLBACK_SLOT).cast::<T>() };
+    /// caused it. Hence no indexing that can panic, and no pointer the queue
+    /// cannot vouch for: when `len` and `size` disagree *neither* bound may be
+    /// used (both observed values were kernel addresses), so the ring is
+    /// poisoned instead.
+    fn slot(&self, idx: usize) -> Option<NonNull<T>> {
+        if self.poisoned.load(Ordering::Acquire) {
+            return None;
         }
-        &mut queue[idx % len]
+        let len = self.len.load(Ordering::Relaxed);
+        if len != self.size || len == 0 {
+            report_size_mismatch(len, self.size);
+            self.poisoned.store(true, Ordering::SeqCst);
+            return None;
+        }
+        // SAFETY: `idx % len < len`, and `base..base + len` is the storage
+        // `new` was given.
+        #[allow(unsafe_code)]
+        Some(unsafe { self.base.add(idx % len) })
+    }
+
+    /// Whether the ring has been poisoned (see the type's docs).
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::Acquire)
+    }
+
+    /// Read committed entry `idx`. Consumer only.
+    ///
+    /// `None` when `idx` is not in `chead..ptail` or the ring is poisoned:
+    /// the request is there, and its payload cannot be known. A consumer
+    /// must not treat `None` as "nothing was asked".
+    pub fn read_entry(&self, idx: usize) -> Option<T> {
+        // `ptail` first and Acquire: it is what publishes the producer's
+        // write (and a poison set before that commit).
+        let ptail = self.ptail();
+        let chead = self.chead();
+        if idx < chead || idx >= ptail {
+            return None;
+        }
+        let slot = self.slot(idx)?;
+        // SAFETY: the slot is in bounds, and `chead <= idx < ptail` means it
+        // was committed and has not been handed back to producers: a
+        // producer can only reach this slot again once `chead` passes `idx`,
+        // which only the (single) consumer does, after this read.
+        #[allow(unsafe_code)]
+        Some(unsafe { slot.as_ptr().read() })
     }
 
     pub fn chead(&self) -> usize {
@@ -201,6 +318,21 @@ impl<'a, T: Copy> MpscQueue<'a, T> {
         self.ptail.load(Ordering::Acquire)
     }
 
+    /// Reserve the next slot, or `None` when the ring is full.
+    pub fn reserve(&self) -> Option<Reservation<'_, 'a, T>> {
+        let idx = self.alloc_entry()?;
+        Some(Reservation {
+            queue: self,
+            idx,
+            written: false,
+            committed: false,
+        })
+    }
+
+    /// Reserve an index without a handle to write it. The slot is published
+    /// by [`commit_entry`](Self::commit_entry) with whatever it held, so this
+    /// is for the index protocol itself (and its tests); producers use
+    /// [`reserve`](Self::reserve).
     pub fn alloc_entry(&self) -> Option<usize> {
         loop {
             let chead = self.chead();
@@ -255,12 +387,17 @@ impl<'a, T: Copy> MpscQueue<'a, T> {
         true
     }
 
+    /// Take every committed entry. Entries whose payload cannot be read (a
+    /// poisoned ring) are left out, and [`is_poisoned`](Self::is_poisoned)
+    /// says so; their indices are consumed all the same.
     pub fn consume_entrys(&self) -> Vec<(usize, T)> {
         let mut vec = Vec::new();
         let chead = self.chead();
         let ptail = self.ptail();
         for idx in chead..ptail {
-            vec.push((idx, *self.entry_at(idx)));
+            if let Some(entry) = self.read_entry(idx) {
+                vec.push((idx, entry));
+            }
         }
         self.chead.store(ptail, Ordering::Release);
         vec
@@ -276,6 +413,21 @@ impl<'a, T: Copy> MpscQueue<'a, T> {
         let chead = self.chead.swap(ptail, Ordering::Release);
         chead != ptail
     }
+
+    /// Overwrite the ring's length with `len`, as a wild write would. Test
+    /// seam for the corruption paths, here and in `common::ipi`.
+    #[cfg(test)]
+    pub(crate) fn corrupt_len_for_test(&self, len: usize) {
+        self.len.store(len, Ordering::Relaxed);
+    }
+
+    /// Undo [`corrupt_len_for_test`](Self::corrupt_len_for_test) and the
+    /// poison, for a test that corrupted one of the kernel's static rings.
+    #[cfg(test)]
+    pub(crate) fn heal_for_test(&self) {
+        self.len.store(self.size, Ordering::Relaxed);
+        self.poisoned.store(false, Ordering::SeqCst);
+    }
 }
 
 #[cfg(test)]
@@ -287,21 +439,20 @@ mod tests {
     #[test]
     fn out_of_order_commit_publishes_in_index_order() {
         let buf = Box::leak(Box::new([0u32; 8]));
-        let q = Arc::new(MpscQueue::new(buf));
-        let a = q.alloc_entry().unwrap();
-        let b = q.alloc_entry().unwrap();
-        assert_eq!(a, 0);
-        assert_eq!(b, 1);
-        *q.entry_at(a) = 10;
-        *q.entry_at(b) = 20;
-        // Commit B in a side thread — it blocks until A publishes slot 0.
-        let q2 = q.clone();
-        let t = thread::spawn(move || {
-            assert!(q2.commit_entry(b));
+        let q = MpscQueue::new(buf);
+        let mut a = q.reserve().unwrap();
+        let mut b = q.reserve().unwrap();
+        assert_eq!(a.index(), 0);
+        assert_eq!(b.index(), 1);
+        assert!(a.write(10));
+        assert!(b.write(20));
+        thread::scope(|s| {
+            // Commit B in a side thread — it blocks until A publishes slot 0.
+            let t = s.spawn(move || assert!(b.commit()));
+            assert_eq!(q.ptail(), 0);
+            assert!(a.commit());
+            t.join().unwrap();
         });
-        assert_eq!(q.ptail(), 0);
-        assert!(q.commit_entry(a));
-        t.join().unwrap();
         assert_eq!(q.ptail(), 2);
         let got = q.consume_entrys();
         assert_eq!(got, vec![(0, 10), (1, 20)]);
@@ -430,12 +581,9 @@ mod tests {
             handles.push(thread::spawn(move || {
                 for i in 0..ROUNDS {
                     loop {
-                        if let Some(idx) = q.alloc_entry() {
-                            *q.entry_at(idx) = p * ROUNDS + i;
-                            assert!(
-                                q.commit_entry(idx),
-                                "commit_entry must never abandon a reserved slot"
-                            );
+                        if let Some(mut r) = q.reserve() {
+                            assert!(r.write(p * ROUNDS + i));
+                            assert!(r.commit(), "a written slot is published as written");
                             break;
                         }
                         thread::yield_now();
@@ -455,5 +603,155 @@ mod tests {
             "after all producers join, ptail must equal phead (no frozen hole)"
         );
         assert_eq!(queue.chead(), queue.ptail());
+    }
+
+    /// Eight producers and a consumer at once, on a ring small enough that
+    /// every slot is reused hundreds of times. Each producer writes its own
+    /// sequence; the consumer must see every producer's sequence complete, in
+    /// order, with no value twice and none missing. A producer that wrote a
+    /// slot reserved by another (or a consumer that read a slot before its
+    /// commit) shows up here as a duplicate, a gap or a reordering.
+    #[test]
+    fn eight_producers_and_a_live_consumer_lose_and_duplicate_nothing() {
+        const PRODUCERS: usize = 8;
+        const ROUNDS: usize = 5_000;
+        const N: usize = 8;
+        let buf = Box::leak(vec![(0usize, 0usize); N].into_boxed_slice());
+        let q = MpscQueue::new(buf);
+        let done = core::sync::atomic::AtomicUsize::new(0);
+        let mut next = [0usize; PRODUCERS];
+        let mut seen = 0usize;
+        thread::scope(|s| {
+            for p in 0..PRODUCERS {
+                let (q, done) = (&q, &done);
+                s.spawn(move || {
+                    for i in 0..ROUNDS {
+                        let mut r = loop {
+                            if let Some(r) = q.reserve() {
+                                break r;
+                            }
+                            thread::yield_now();
+                        };
+                        assert!(r.write((p, i)));
+                        assert!(r.commit());
+                    }
+                    done.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+            loop {
+                let finished = done.load(Ordering::SeqCst) == PRODUCERS;
+                for (_, (p, i)) in q.consume_entrys() {
+                    assert_eq!(
+                        i, next[p],
+                        "producer {}: got {}, expected {}",
+                        p, i, next[p]
+                    );
+                    next[p] += 1;
+                    seen += 1;
+                }
+                if finished && q.chead() == q.ptail() {
+                    break;
+                }
+                thread::yield_now();
+            }
+        });
+        assert_eq!(seen, PRODUCERS * ROUNDS);
+        assert!(next.iter().all(|&n| n == ROUNDS));
+        assert!(q.phead() >= N * 100, "the ring wrapped many times over");
+        assert!(!q.is_poisoned());
+    }
+
+    /// A full ring refuses a reservation, and takes them again once drained,
+    /// lap after lap, with the payloads of each lap intact.
+    #[test]
+    fn a_full_ring_refuses_then_recovers_after_a_drain() {
+        let buf = Box::leak(Box::new([0u32; 4]));
+        let q = MpscQueue::new(buf);
+        for lap in 0..50u32 {
+            for k in 0..4 {
+                let mut r = q.reserve().expect("room for the whole ring");
+                assert!(r.write(lap * 10 + k));
+                assert!(r.commit());
+            }
+            assert!(
+                q.reserve().is_none(),
+                "lap {}: a fifth reservation fit in 4 slots",
+                lap
+            );
+            let got: Vec<u32> = q.consume_entrys().into_iter().map(|(_, v)| v).collect();
+            assert_eq!(got, (0..4).map(|k| lap * 10 + k).collect::<Vec<_>>());
+        }
+    }
+
+    /// The consumer reads only what is committed: a slot reserved and written
+    /// but not committed yet is not readable, and neither is one already
+    /// consumed.
+    #[test]
+    fn only_committed_unconsumed_slots_are_readable() {
+        let buf = Box::leak(Box::new([0u32; 4]));
+        let q = MpscQueue::new(buf);
+        let mut r = q.reserve().unwrap();
+        assert!(r.write(7));
+        assert_eq!(q.read_entry(0), None, "read before the commit");
+        assert!(r.commit());
+        assert_eq!(q.read_entry(0), Some(7));
+        assert_eq!(q.read_entry(1), None, "past ptail");
+        q.consume_entrys();
+        assert_eq!(q.read_entry(0), None, "already consumed");
+    }
+
+    /// A ring whose own length was overwritten neither writes nor reads, and
+    /// says so: the producer learns its request was not stored, the consumer
+    /// learns there are requests it cannot see, and the indices still move so
+    /// nobody waits on a hole. What it must never do again is what the old
+    /// shared scratch slot did: hand two requests one place to live and the
+    /// consumer the survivor, twice.
+    #[test]
+    fn a_corrupted_ring_poisons_itself_instead_of_sharing_a_scratch_slot() {
+        let buf = Box::leak(Box::new([0u32; 8]));
+        let q = MpscQueue::new(buf);
+        q.corrupt_len_for_test(0xffff_ff00_2186_88e0);
+        let mut a = q.reserve().unwrap();
+        let mut b = q.reserve().unwrap();
+        assert!(!a.write(0xA), "the write to a corrupted ring was accepted");
+        assert!(!b.write(0xB), "the write to a corrupted ring was accepted");
+        assert!(
+            !a.commit(),
+            "a commit of an unwritten slot claimed delivery"
+        );
+        assert!(!b.commit());
+        assert!(q.is_poisoned());
+        assert_eq!(q.ptail(), 2, "the indices still advance: no frozen hole");
+        assert_eq!(q.read_entry(0), None);
+        assert_eq!(q.read_entry(1), None);
+        assert!(
+            q.consume_entrys().is_empty(),
+            "the consumer was handed made-up entries"
+        );
+        assert_eq!(q.chead(), 2);
+        // Stays poisoned even if the length is "repaired" by another stray
+        // write: nothing in it can be trusted any more.
+        q.corrupt_len_for_test(8);
+        let mut c = q.reserve().unwrap();
+        assert!(!c.write(0xC));
+        drop(c);
+        assert!(q.consume_entrys().is_empty());
+    }
+
+    /// A reservation dropped without a write still publishes its index (or
+    /// every later producer would wait for it forever), and poisons the ring
+    /// first, so the consumer does not read last lap's payload as new.
+    #[test]
+    fn a_reservation_dropped_unwritten_publishes_and_poisons() {
+        let buf = Box::leak(Box::new([0u32; 4]));
+        let q = MpscQueue::new(buf);
+        let mut r = q.reserve().unwrap();
+        assert!(r.write(1));
+        assert!(r.commit());
+        q.consume_entrys();
+        drop(q.reserve().unwrap());
+        assert_eq!(q.ptail(), 2);
+        assert!(q.is_poisoned());
+        assert_eq!(q.read_entry(1), None);
     }
 }

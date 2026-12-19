@@ -313,6 +313,13 @@ impl DmaDomain for Domain {
         self.unit.run(&[amdvi::cmd_invalidate_domain(self.did)]);
     }
 
+    fn set_access(&self, paddr: PhysAddr, len: usize, flags: MMUFlags) -> HalResult {
+        // `map_page` rewrites a leaf already there in place, and `map`
+        // invalidates the whole domain after every call: the wider leaf
+        // the unit may have cached is forgotten too.
+        self.map(paddr, len, flags)
+    }
+
     fn limit_interrupts(&self, vectors: &[u8]) -> bool {
         if !self.unit.remaps {
             return false;

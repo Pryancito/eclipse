@@ -107,7 +107,7 @@ fn pci_fn(proc: &Arc<Process>, args: &[usize; 6]) -> Result<usize, ZxError> {
                     ZxError::OUT_OF_RANGE
                 });
             }
-            let vmo = VmObject::new_physical(paddr, len.div_ceil(PAGE_SIZE));
+            let vmo = VmObject::new_physical(paddr, len.div_ceil(PAGE_SIZE))?;
             vmo.set_cache_policy(if b == 1 {
                 CachePolicy::WriteCombining
             } else {

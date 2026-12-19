@@ -285,6 +285,15 @@ impl DmaDomain for Domain {
         drop(frames);
         self.smmu.run(&[cmd::tlbi_asid(self.asid)]);
     }
+
+    fn set_access(&self, paddr: PhysAddr, len: usize, flags: MMUFlags) -> HalResult {
+        // `map_page` rewrites a leaf already there in place. `map` skips
+        // the invalidation (an invalid entry is never cached), but a valid
+        // one is: the TLB may hold the writable leaf this narrows.
+        self.map(paddr, len, flags)?;
+        self.smmu.run(&[cmd::tlbi_asid(self.asid)]);
+        Ok(())
+    }
 }
 
 impl Drop for Domain {
