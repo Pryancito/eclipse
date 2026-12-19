@@ -257,6 +257,27 @@ mod tests {
             assert_eq!(DriverFlags::this_boot().bits, *bit, "switch {bit:#x}");
         }
 
+        // The nouveau uAPI itself, which `install` turns on beside the
+        // switch that asked for it: a process that asks for that uAPI
+        // serves a card that HAS it, so it is on here and not only
+        // requested. With it off the card answers no nouveau ioctl.
+        nouveau_uapi::set_enabled(false);
+        DriverFlags {
+            bits: NOUVEAU_UAPI,
+            registry: String::new(),
+        }
+        .install();
+        assert!(
+            nouveau_uapi::enabled(),
+            "the uAPI the kernel's side was asked for is on here too"
+        );
+        nouveau_uapi::set_enabled(false);
+        DriverFlags::default().install();
+        assert!(
+            !nouveau_uapi::enabled(),
+            "and `install` turns it on for nobody who did not ask"
+        );
+
         super::super::set_nvidia_registry(&before.registry);
         before.install();
         nouveau_uapi::set_enabled(uapi_before);

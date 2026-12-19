@@ -104,6 +104,93 @@ mod tests {
         assert_eq!(none.encode(), [0; LEN]);
     }
 
+    /// The bytes themselves, in order. The round trip above goes out and
+    /// back through this side's own `encode`, so it is blind to two
+    /// numbers written in each other's place and to a length this side
+    /// never cuts on the way out: the other side of the wire is
+    /// `udrv-nvidia`, which reads these offsets and clamps nothing.
+    #[test]
+    fn the_bytes_say_which_number_is_which_and_the_length_is_cut_on_the_way_out() {
+        let mut edid = [0u8; 128];
+        edid[..8].copy_from_slice(&[0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0]);
+        edid[127] = 0x5a;
+        let all = BootDisplay {
+            fb: Some((0xe000_0000, 2560, 1440, 10240)),
+            requested: Some((1920, 1080)),
+            edid: Some((edid, 999)),
+        };
+        let b = all.encode();
+        assert_eq!(b[..8], 0xe000_0000u64.to_le_bytes(), "the framebuffer");
+        assert_eq!(b[8..12], 2560u32.to_le_bytes(), "its width");
+        assert_eq!(b[12..16], 1440u32.to_le_bytes(), "then its height");
+        assert_eq!(b[16..20], 10240u32.to_le_bytes(), "then its pitch");
+        assert_eq!(b[20..24], 1920u32.to_le_bytes(), "the width asked for");
+        assert_eq!(b[24..28], 1080u32.to_le_bytes(), "then its height");
+        assert_eq!(
+            b[28..32],
+            128u32.to_le_bytes(),
+            "a length past the block is cut BEFORE it goes, not only on the way in"
+        );
+        assert_eq!(b[32..], edid, "and the block itself, whole");
+    }
+
+    /// A mode is both of its numbers or neither: a side that said one of
+    /// them said no mode, and `resolution=1920x0` is no resolution.
+    #[test]
+    fn a_mode_with_only_one_of_its_two_numbers_is_no_mode() {
+        let mut bytes = BootDisplay::default().encode();
+        bytes[20..24].copy_from_slice(&1920u32.to_le_bytes());
+        assert_eq!(BootDisplay::decode(&bytes).requested, None, "a width alone");
+        bytes[20..24].copy_from_slice(&0u32.to_le_bytes());
+        bytes[24..28].copy_from_slice(&1080u32.to_le_bytes());
+        assert_eq!(
+            BootDisplay::decode(&bytes).requested,
+            None,
+            "a height alone"
+        );
+        bytes[20..24].copy_from_slice(&1920u32.to_le_bytes());
+        assert_eq!(BootDisplay::decode(&bytes).requested, Some((1920, 1080)));
+    }
+
+    /// What `install` does on the other side: the three setters, each with
+    /// what came over the wire. A field it drops leaves `udrv-nvidia`
+    /// bringing up the GPU as if the boot knew nothing of it --- with no
+    /// EDID, no monitor, so no `drives_boot_display`.
+    ///
+    /// The three are globals other tests read, so this holds the crate's
+    /// test lock and puts back what it found.
+    #[test]
+    fn install_tells_this_sides_driver_the_whole_of_what_came_over() {
+        let _serialised = crate::test_globals::LOCK.lock();
+        let before = BootDisplay::this_boot();
+
+        // A whole EDID block: the header, and the byte that makes the 128
+        // sum to zero. `set_boot_edid` drops one that fails either.
+        let mut edid = [0x5au8; 128];
+        edid[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+        let sum = edid[..127].iter().fold(0u8, |s, x| s.wrapping_add(*x));
+        edid[127] = 0u8.wrapping_sub(sum);
+        let sent = BootDisplay {
+            fb: Some((0xe000_0000, 2560, 1440, 10240)),
+            requested: Some((1920, 1080)),
+            edid: Some((edid, 128)),
+        };
+        sent.install();
+        assert_eq!(
+            BootDisplay::this_boot(),
+            sent,
+            "what the kernel's driver was told at boot, told to this one"
+        );
+        assert_eq!(super::super::boot_edid(), Some((edid, 128)), "the monitor");
+        assert_eq!(super::super::requested_mode(), Some((1920, 1080)));
+        assert_eq!(
+            super::super::boot_fb_info(),
+            Some((0xe000_0000, 2560, 1440, 10240))
+        );
+
+        before.install();
+    }
+
     #[test]
     fn a_length_past_the_block_is_the_block() {
         let mut bytes = BootDisplay::default().encode();

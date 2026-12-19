@@ -964,6 +964,23 @@ mod tests {
         assert_eq!(net.network().address(), Ipv4Address::new(10, 0, 2, 0));
         assert_eq!(net.netmask(), Ipv4Address::new(255, 255, 255, 0));
         assert_eq!(net.broadcast(), Some(Ipv4Address::new(10, 0, 2, 255)));
+        // A point-to-point link and a single host have none: both of a
+        // /31's two addresses are a host's (RFC 3021), and a /32 is one
+        // host. A card that broadcast to the other end of a /31 would be
+        // talking to the router as if it were the whole network.
+        assert_eq!(
+            Ipv4Cidr::new(Ipv4Address::new(10, 0, 2, 14), 31).broadcast(),
+            None
+        );
+        assert_eq!(
+            Ipv4Cidr::new(Ipv4Address::new(10, 0, 2, 15), 32).broadcast(),
+            None
+        );
+        // Every host bit set, and the network's bits kept.
+        assert_eq!(
+            Ipv4Cidr::new(Ipv4Address::new(10, 0, 2, 15), 20).broadcast(),
+            Some(Ipv4Address::new(10, 0, 15, 255))
+        );
         assert!(net.contains_addr(&Ipv4Address::new(10, 0, 2, 2)));
         assert!(!net.contains_addr(&Ipv4Address::new(10, 0, 3, 2)));
         // Every address is in the network of no bits, which is what the
@@ -987,6 +1004,22 @@ mod tests {
             Ipv4Cidr::from_netmask(addr, Ipv4Address::new(255, 0, 255, 0)),
             Err(Error::Illegal)
         );
+        // A netmask has to START with ones. All zeros has as whole a tail
+        // of zeros as any mask and is still no mask: a card told that one
+        // would take a /0 for its own network and answer for every address
+        // on the machine.
+        assert_eq!(
+            Ipv4Cidr::from_netmask(addr, Ipv4Address::UNSPECIFIED),
+            Err(Error::Illegal)
+        );
+        assert_eq!(
+            Ipv4Cidr::from_netmask(addr, Ipv4Address::new(0, 255, 255, 255)),
+            Err(Error::Illegal)
+        );
+        assert_eq!(
+            Ipv4Cidr::from_netmask(addr, Ipv4Address::BROADCAST),
+            Ok(Ipv4Cidr::new(addr, 32))
+        );
     }
 
     #[test]
@@ -994,13 +1027,40 @@ mod tests {
         assert!(Ipv4Address::new(10, 0, 2, 15).is_unicast());
         assert!(!Ipv4Address::UNSPECIFIED.is_unicast());
         assert!(Ipv4Address::BROADCAST.is_broadcast());
+        // All four octets, not three: 255.255.255.0 is a netmask and
+        // 0.255.255.255 is an address of 0.0.0.0/8.
+        assert!(!Ipv4Address::new(255, 255, 255, 0).is_broadcast());
+        assert!(!Ipv4Address::new(0, 255, 255, 255).is_broadcast());
+        // 224.0.0.0/4: 239 is the last of it, 240 is the start of the
+        // reserved range and 223 is the last unicast one, so the mask is
+        // the top four bits of the octet and no fewer.
         assert!(Ipv4Address::new(224, 0, 0, 1).is_multicast());
+        assert!(Ipv4Address::new(239, 255, 255, 250).is_multicast());
+        assert!(!Ipv4Address::new(240, 0, 0, 1).is_multicast());
+        assert!(!Ipv4Address::new(223, 0, 0, 1).is_multicast());
         assert!(Ipv4Address::new(127, 0, 0, 1).is_loopback());
+        assert!(!Ipv4Address::new(128, 0, 0, 1).is_loopback());
+        // 169.254.0.0/16, which is what a card with no DHCP gives itself:
+        // both octets of the prefix, and only that prefix.
+        assert!(Ipv4Address::new(169, 254, 1, 1).is_link_local());
+        assert!(!Ipv4Address::new(169, 253, 1, 1).is_link_local());
+        assert!(!Ipv4Address::new(168, 254, 1, 1).is_link_local());
         assert!(Ipv6Address::new(0xff02, 0, 0, 0, 0, 0, 0, 1).is_multicast());
+        assert!(!Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 1).is_multicast());
+        // fe80::/64: the eight bytes of the prefix, not only its first
+        // two. `fe80:0:0:1::1` is a global address of nobody's link.
         assert!(Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 1).is_link_local());
+        assert!(!Ipv6Address::new(0xfe80, 0, 0, 1, 0, 0, 0, 1).is_link_local());
+        assert!(!Ipv6Address::new(0xfe80, 0, 1, 0, 0, 0, 0, 1).is_link_local());
         assert!(EthernetAddress([0x52, 0x54, 0, 0, 0, 1]).is_unicast());
         assert!(EthernetAddress::BROADCAST.is_broadcast());
         assert!(IpAddress::Unspecified.is_unspecified());
+        // Of neither family, so none of the three kinds: a socket bound
+        // to it is bound to no address, not to a unicast one.
+        assert!(!IpAddress::Unspecified.is_unicast());
+        assert!(!IpAddress::Unspecified.is_multicast());
+        assert!(!IpAddress::Unspecified.is_broadcast());
+        assert!(!IpAddress::Unspecified.is_loopback());
         assert_eq!(IpAddress::default(), IpAddress::Unspecified);
         // An IPv4 address written as IPv6 is the mapped one.
         let mapped: Ipv6Address = Ipv4Address::new(10, 0, 2, 2).into();
@@ -1080,6 +1140,48 @@ mod tests {
         // Two addresses that share their last 24 bits share the group.
         let same = Ipv6Address::new(0xfd00, 0, 0, 0, 0, 0, 0x99cd, 0xef01);
         assert_eq!(same.solicited_node(), other.solicited_node());
+
+        // The prefix is /104: thirteen whole bytes, the `ff` at 12
+        // included. Said as /96 it would hold `ff02::1:fe12:3456`, which
+        // is a group nobody joins for a neighbour solicitation.
+        assert!(Ipv6Cidr::SOLICITED_NODE_PREFIX.contains_addr(&addr.solicited_node()));
+        assert!(Ipv6Cidr::SOLICITED_NODE_PREFIX.contains_addr(&other.solicited_node()));
+        let not_a_group = Ipv6Address::from_bytes(&[
+            0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0xfe, 0x12, 0x34, 0x56,
+        ]);
+        assert!(!Ipv6Cidr::SOLICITED_NODE_PREFIX.contains_addr(&not_a_group));
+        assert!(!Ipv6Cidr::SOLICITED_NODE_PREFIX.contains_addr(&Ipv6Address::LOOPBACK));
+    }
+
+    /// A prefix that does not end on an octet boundary: the octet it ends
+    /// inside is kept from its high bits down, so two addresses that
+    /// differ only below the prefix are on one network and two that differ
+    /// inside it are not. `fd00::/12` is what a router advertisement of a
+    /// unique-local network gives the kernel, and a card that got this
+    /// wrong would answer for the wrong half of it.
+    #[test]
+    fn an_ipv6_prefix_that_ends_inside_an_octet_keeps_that_octets_high_bits() {
+        let net = Ipv6Cidr::new(Ipv6Address::new(0xfd00, 0, 0, 0, 0, 0, 0, 0), 12);
+        // The top four bits of the second octet are the network's: 0xfd0f
+        // shares them with 0xfd00, 0xfdf0 does not, and neither does a
+        // different first octet.
+        assert!(net.contains_addr(&Ipv6Address::new(0xfd0f, 0, 0, 0, 0, 0, 0, 1)));
+        assert!(!net.contains_addr(&Ipv6Address::new(0xfdf0, 0, 0, 0, 0, 0, 0, 1)));
+        assert!(!net.contains_addr(&Ipv6Address::new(0xfc00, 0, 0, 0, 0, 0, 0, 1)));
+        assert_eq!(
+            net.network().address(),
+            Ipv6Address::new(0xfd00, 0, 0, 0, 0, 0, 0, 0)
+        );
+        // One bit of prefix: the top bit of the first octet decides and
+        // nothing else does.
+        let half = Ipv6Cidr::new(Ipv6Address::new(0x8000, 0, 0, 0, 0, 0, 0, 0), 1);
+        assert!(half.contains_addr(&Ipv6Address::new(0xffff, 0, 0, 0, 0, 0, 0, 1)));
+        assert!(!half.contains_addr(&Ipv6Address::new(0x7fff, 0, 0, 0, 0, 0, 0, 1)));
+        // A /0 holds every address; a /128 holds its own and no other.
+        assert!(Ipv6Cidr::new(Ipv6Address::UNSPECIFIED, 0).contains_addr(&Ipv6Address::LOOPBACK));
+        let one = Ipv6Cidr::new(Ipv6Address::LOOPBACK, 128);
+        assert!(one.contains_addr(&Ipv6Address::LOOPBACK));
+        assert!(!one.contains_addr(&Ipv6Address::new(0, 0, 0, 0, 0, 0, 0, 2)));
     }
 
     /// An IPv4 address written as an IPv6 one is `::ffff:a.b.c.d`, and

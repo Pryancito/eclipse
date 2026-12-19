@@ -1167,6 +1167,92 @@ mod tests {
         assert!(said([10, 0, 9, 15], 24, 0, 0).is_none());
         #[cfg(target_pointer_width = "64")]
         assert!(said([10, 0, 9, 15], 24, 0, 1 << 48).is_none());
+        // Six bytes of MAC and no more: a number with something in the
+        // two bytes above them is not one, even when the six below it
+        // would make a card. `1 << 48` alone is also an empty MAC, so it
+        // says nothing about the two high bytes on its own.
+        #[cfg(target_pointer_width = "64")]
+        assert!(said([10, 0, 9, 15], 24, 0, 0x0001_5254_0012_3456).is_none());
+        #[cfg(target_pointer_width = "64")]
+        assert!(said([10, 0, 9, 15], 24, 0, 0xff00_5254_0012_3456).is_none());
+        // The name the kernel answers for this card's driver: by it the
+        // card is told apart from one the kernel drives itself, and it
+        // goes out to the stack process and to `lunarnet`.
+        assert_eq!(c.name(), NAME);
+        assert_eq!(NAME, "stack-card");
+    }
+
+    /// Which machine the card can send through and which it cannot: a
+    /// gateway has to be a unicast address, on a network of one of the
+    /// card's addresses or on one a route says is on its link, and never
+    /// the card's own. An address whose network is `/0` is on no link of
+    /// the card's: a card that took one for a network would accept any
+    /// address at all as its router.
+    #[test]
+    fn a_router_to_send_through_is_a_machine_on_the_link_and_not_the_card() {
+        let more = Arc::new(More::default());
+        let c = card(None).with_more(more.clone());
+        assert!(c.near(&IpAddress::v4(10, 0, 9, 1)), "its own network");
+        assert!(!c.near(&IpAddress::v4(10, 0, 9, 15)), "the card itself");
+        assert!(!c.near(&IpAddress::v4(192, 0, 2, 1)), "another network");
+        // Not a machine at all: multicast, broadcast, the unspecified
+        // address. None of the three is a host that forwards a frame.
+        assert!(!c.near(&IpAddress::v4(224, 0, 0, 1)));
+        assert!(!c.near(&IpAddress::Ipv4(Ipv4Address::BROADCAST)));
+        assert!(!c.near(&IpAddress::Unspecified));
+        // A second address the stack said brings its network with it, and
+        // that address is still not a router.
+        let beside = Ipv4Cidr::new(Ipv4Address([192, 0, 2, 9]), 24);
+        more.say(vec![beside], vec![]);
+        assert!(c.near(&IpAddress::v4(192, 0, 2, 1)));
+        assert!(!c.near(&IpAddress::v4(192, 0, 2, 9)), "the card again");
+        assert!(!c.near(&IpAddress::v4(224, 0, 0, 1)), "still no group");
+        // The same address with no network of its own: nothing is on its
+        // link, so nothing past the card's own network is near.
+        more.say(vec![Ipv4Cidr::new(Ipv4Address([192, 0, 2, 9]), 0)], vec![]);
+        assert!(!c.near(&IpAddress::v4(192, 0, 2, 1)));
+        assert!(!c.near(&IpAddress::v4(10, 1, 1, 1)));
+        assert!(c.near(&IpAddress::v4(10, 0, 9, 1)), "its own network still");
+
+        // A default route on the link puts EVERY unicast address on it,
+        // which is the only place the three that are no machine can be
+        // told from one: with the whole of IPv4 on the link, a group and
+        // the broadcast address are still not machines to send through.
+        let all = IpCidr::new(IpAddress::v4(0, 0, 0, 0), 0);
+        more.say(vec![], vec![(all, on_link(&all))]);
+        assert!(c.near(&IpAddress::v4(198, 51, 100, 1)));
+        assert!(
+            !c.near(&IpAddress::v4(224, 0, 0, 1)),
+            "a group, on the link"
+        );
+        assert!(!c.near(&IpAddress::v4(239, 255, 255, 250)));
+        assert!(!c.near(&IpAddress::Ipv4(Ipv4Address::BROADCAST)));
+        assert!(!c.near(&IpAddress::v4(0, 0, 0, 0)));
+        assert!(!c.near(&IpAddress::Unspecified));
+        assert!(!c.near(&IpAddress::v4(10, 0, 9, 15)), "and never the card");
+    }
+
+    /// A route's network is its address with the host bits taken off, in
+    /// both families: a stack told `fd00::1/64` has a route to
+    /// `fd00::/64`, not one to a single host.
+    #[test]
+    fn a_routes_network_is_its_address_without_the_host_bits() {
+        assert_eq!(
+            network(IpCidr::new(IpAddress::v4(10, 0, 9, 15), 24)),
+            IpCidr::new(IpAddress::v4(10, 0, 9, 0), 24)
+        );
+        assert_eq!(
+            network(IpCidr::new(IpAddress::v6(0xfd00, 0, 0, 0, 0, 0, 0, 1), 64)),
+            IpCidr::new(IpAddress::v6(0xfd00, 0, 0, 0, 0, 0, 0, 0), 64)
+        );
+        // A prefix that ends inside an octet, and one that is already a
+        // network: it stays as it is.
+        assert_eq!(
+            network(IpCidr::new(IpAddress::v6(0xfd0f, 0, 0, 0, 0, 0, 0, 1), 12)),
+            IpCidr::new(IpAddress::v6(0xfd00, 0, 0, 0, 0, 0, 0, 0), 12)
+        );
+        let all = IpCidr::new(IpAddress::v4(0, 0, 0, 0), 0);
+        assert_eq!(network(all), all);
     }
 
     #[test]
