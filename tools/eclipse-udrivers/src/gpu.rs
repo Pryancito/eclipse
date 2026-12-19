@@ -1,7 +1,8 @@
 //! A virtio GPU (virtio 1.1 §5.7; QEMU `virtio-gpu-device`) that the boot
 //! left to userspace, as a 2D scanout of the display the kernel lends it
 //! (`eclipse_display_lend`): one resource whose backing is the kernel's
-//! framebuffer, on scanout 0, sent to the host each time the kernel asks.
+//! framebuffer, on the first enabled scanout, sent to the host each time
+//! the kernel asks.
 //! `udrv-virtio-gpu` drives it.
 //!
 //! Every command waits for its answer on `controlq`; `cursorq` is set up
@@ -77,9 +78,9 @@ pub fn attach_backing(daddr: u64, len: u32) -> Vec<u8> {
     )
 }
 
-pub fn set_scanout(width: u32, height: u32) -> Vec<u8> {
+pub fn set_scanout(scanout: u32, width: u32, height: u32) -> Vec<u8> {
     let [x, y, w, h] = rect(width, height);
-    command(SET_SCANOUT, &[x, y, w, h, 0, RESOURCE])
+    command(SET_SCANOUT, &[x, y, w, h, scanout, RESOURCE])
 }
 
 pub fn transfer(width: u32, height: u32) -> Vec<u8> {
@@ -98,14 +99,14 @@ pub fn answer_kind(answer: &[u8]) -> u32 {
     u32::from_le_bytes(answer[..4].try_into().unwrap())
 }
 
-/// The first enabled scanout's size in a display-info answer, if any.
-pub fn first_mode(answer: &[u8]) -> Option<(u32, u32)> {
+/// The first enabled scanout's id and size in a display-info answer, if any.
+pub fn first_mode(answer: &[u8]) -> Option<(u32, u32, u32)> {
     let word = |off: usize| u32::from_le_bytes(answer[off..off + 4].try_into().unwrap());
     (0..MAX_SCANOUTS)
-        .map(|i| HEADER + i * 24)
-        .take_while(|&at| at + 24 <= answer.len())
-        .find(|&at| word(at + 16) != 0 && word(at + 8) != 0 && word(at + 12) != 0)
-        .map(|at| (word(at + 8), word(at + 12)))
+        .map(|i| (i, HEADER + i * 24))
+        .take_while(|&(_, at)| at + 24 <= answer.len())
+        .find(|&(_, at)| word(at + 16) != 0 && word(at + 8) != 0 && word(at + 12) != 0)
+        .map(|(i, at)| (i as u32, word(at + 8), word(at + 12)))
 }
 
 /// `eclipse_display_lend`: the kernel's display at `width` × `height`, its
@@ -252,8 +253,8 @@ impl Gpu {
         }
     }
 
-    /// The first enabled scanout's size, else [`FALLBACK_MODE`].
-    pub fn mode(&mut self) -> Result<(u32, u32), String> {
+    /// The first enabled scanout's id and size, else scanout 0 at [`FALLBACK_MODE`].
+    pub fn mode(&mut self) -> Result<(u32, u32, u32), String> {
         let answer = self.call(&command(GET_DISPLAY_INFO, &[]))?;
         if answer_kind(&answer) != OK_DISPLAY_INFO {
             return Err(format!(
@@ -261,12 +262,13 @@ impl Gpu {
                 answer_kind(&answer)
             ));
         }
-        Ok(first_mode(&answer).unwrap_or(FALLBACK_MODE))
+        Ok(first_mode(&answer).unwrap_or((0, FALLBACK_MODE.0, FALLBACK_MODE.1)))
     }
 
     /// The display shown: `len` bytes at `daddr` are its framebuffer.
     pub fn scan_out(
         &mut self,
+        scanout: u32,
         width: u32,
         height: u32,
         daddr: u64,
@@ -274,7 +276,7 @@ impl Gpu {
     ) -> Result<(), String> {
         self.order(&create_2d(width, height))?;
         self.order(&attach_backing(daddr, len))?;
-        self.order(&set_scanout(width, height))?;
+        self.order(&set_scanout(scanout, width, height))?;
         self.show(width, height)
     }
 
@@ -300,7 +302,9 @@ mod tests {
         assert_eq!(a.len(), 48);
         assert_eq!(&a[32..40], &0x1_2345_6000u64.to_le_bytes());
         assert_eq!(&a[40..44], &4096u32.to_le_bytes());
-        assert_eq!(set_scanout(8, 4).len(), 48);
+        let s = set_scanout(3, 8, 4);
+        assert_eq!(s.len(), 48);
+        assert_eq!(&s[40..44], &3u32.to_le_bytes());
         assert_eq!(flush(8, 4).len(), 48);
         let t = transfer(8, 4);
         assert_eq!(t.len(), 56);
@@ -316,6 +320,6 @@ mod tests {
         a[at + 12..at + 16].copy_from_slice(&768u32.to_le_bytes());
         assert_eq!(first_mode(&a), None, "not enabled");
         a[at + 16..at + 20].copy_from_slice(&1u32.to_le_bytes());
-        assert_eq!(first_mode(&a), Some((1024, 768)));
+        assert_eq!(first_mode(&a), Some((1, 1024, 768)));
     }
 }
