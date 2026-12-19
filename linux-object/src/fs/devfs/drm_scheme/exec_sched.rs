@@ -543,22 +543,31 @@ impl DrmDev {
         // The job's fence, in the caller's signals now; a job with none
         // gets it as its one signal (`exec_msg::with_one_sig`), so that a
         // buffer wait of another process finds the job (`job_fences_of`).
+        //
+        // Nothing is linked to the fence until every step that can refuse
+        // has passed: the message first, then ALL the signals in one take
+        // of the table (`syncobj::transfer_all`). One at a time, a signal
+        // refused after others were installed (its syncobj destroyed by
+        // another thread since the check above) left those linked to the
+        // fence, and the `destroy` below resolved them as reached: a job
+        // never run, its signals done.
         let (msg, fence) = {
             let fence = syncobj::create_scheduled(pid);
-            for s in &exec.sigs {
-                let dst_point = if s.timeline { s.point } else { 0 };
-                if !syncobj::transfer(s.handle, dst_point, fence, 1) {
-                    syncobj::destroy(fence);
-                    return None;
-                }
+            let Some(m) = exec_msg::with_one_sig(&msg, fence) else {
+                syncobj::destroy(fence);
+                return None;
+            };
+            let dsts: Vec<(u32, u64)> = exec
+                .sigs
+                .iter()
+                .map(|s| (s.handle, if s.timeline { s.point } else { 0 }))
+                .collect();
+            if !syncobj::transfer_all(&dsts, fence, 1) {
+                // Nothing links to it: it goes, and nothing moves.
+                syncobj::destroy(fence);
+                return None;
             }
-            match exec_msg::with_one_sig(&msg, fence) {
-                Some(m) => (m, Some(fence)),
-                None => {
-                    syncobj::destroy(fence);
-                    return None;
-                }
-            }
+            (m, Some(fence))
         };
         let job = Job {
             msg,
