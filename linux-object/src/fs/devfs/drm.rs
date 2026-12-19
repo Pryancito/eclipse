@@ -5333,7 +5333,7 @@ pub fn repaint_for_cursor() {
         return;
     }
     // Same lifetime guard as `scanout_region`: this blits with the lock dropped.
-    let (fb, _backing) = match snapshot_fb_for_present(fb_id) {
+    let (fb, _backing, _gem_ref) = match snapshot_fb_for_present(fb_id) {
         Some(v) => v,
         None => return,
     };
