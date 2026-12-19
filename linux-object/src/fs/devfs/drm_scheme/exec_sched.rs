@@ -412,7 +412,7 @@ impl DrmDev {
         let (msg, fence) = if exec.sigs.is_empty() {
             (msg, None)
         } else {
-            let fence = syncobj::create_scheduled();
+            let fence = syncobj::create_scheduled(pid);
             for s in &exec.sigs {
                 let dst_point = if s.timeline { s.point } else { 0 };
                 if !syncobj::transfer(s.handle, dst_point, fence, 1) {
