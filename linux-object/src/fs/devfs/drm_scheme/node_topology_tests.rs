@@ -274,3 +274,158 @@ fn a_frame_on_card0_is_not_card1s() {
     assert_eq!(getcrtc_fb(&c0, 2001), fb);
     assert_eq!(getcrtc_fb(&c1, 2101), 0, "card1 reported card0's frame");
 }
+
+/// `SETPLANE` with `fb_id` on `plane`/`crtc` of the node `c` has open,
+/// scanning out the whole 64x16 fb at the origin.
+fn setplane(c: &Client, plane: u32, crtc: u32, fb_id: u32) -> Result<usize> {
+    let mut req = DrmModeSetPlane {
+        plane_id: plane,
+        crtc_id: crtc,
+        fb_id,
+        flags: 0,
+        crtc_x: 0,
+        crtc_y: 0,
+        crtc_w: 64,
+        crtc_h: 16,
+        src_x: 0,
+        src_y: 0,
+        src_h: 16 << 16,
+        src_w: 64 << 16,
+    };
+    c.ioctl(DRM_IOCTL_MODE_SETPLANE, &mut req)
+}
+
+/// **`SETPLANE` measures `possible_crtcs` against the node's own CRTCs.**
+/// The mask bit is the CRTC's index in the list `GETRESOURCES` gave on this
+/// node (`drm_crtc_mask` counts in one device), and that is what `GETPLANE`
+/// advertises. The index was taken in the whole machine's list, where
+/// `card1`'s only CRTC is not first, so its own primary plane on its own
+/// CRTC was "not usable on this CRTC", EINVAL.
+#[test]
+fn setplane_on_card1_uses_card1s_crtc_index() {
+    let screen = kms_emu::attach(64, 16);
+    let _table = NodeTable;
+    let _cards = two_scanout_cards(&screen);
+    let c1 = Client::open(1);
+    let fb = c1.addfb2(&c1.create_dumb(64, 16));
+    assert_eq!(
+        setplane(&c1, 2103, 2101, fb),
+        Ok(0),
+        "card1's plane on card1's CRTC"
+    );
+    let c0 = Client::open(0);
+    let fb0 = c0.addfb2(&c0.create_dumb(64, 16));
+    assert_eq!(
+        setplane(&c0, 2003, 2001, fb0),
+        Ok(0),
+        "and card0's on card0's"
+    );
+}
+
+/// **`SETCRTC` bounds its connector list by the node's own connectors**
+/// (`dev->mode_config.num_connector`). `card1` has one, so a list of two is
+/// EINVAL before any id in it is read; it was measured against every card's
+/// connectors together, and took the list.
+#[test]
+fn setcrtc_connector_count_is_the_nodes_own() {
+    let screen = kms_emu::attach(64, 16);
+    let _table = NodeTable;
+    let _cards = two_scanout_cards(&screen);
+    let c1 = Client::open(1);
+    let fb = c1.addfb2(&c1.create_dumb(64, 16));
+    let connectors = [2102u32, 2102];
+    let mut req = DrmModeGetCrtc {
+        set_connectors_ptr: connectors.as_ptr() as u64,
+        count_connectors: 2,
+        crtc_id: 2101,
+        fb_id: fb,
+        x: 0,
+        y: 0,
+        gamma_size: 0,
+        mode_valid: 1,
+        mode: make_modeinfo(64, 16),
+    };
+    assert_eq!(
+        c1.ioctl(DRM_IOCTL_MODE_SETCRTC, &mut req),
+        Err(FsError::InvalidParam),
+        "two connectors on a card that has one"
+    );
+    assert_eq!(setcrtc(&c1, 2101, 2102, fb), Ok(0), "its one connector");
+}
+
+/// `DPMS` = `value` on connector `conn` through `c`.
+fn set_dpms(c: &Client, conn: u32, value: u64) -> Result<usize> {
+    let mut req = DrmModeObjSetProperty {
+        value,
+        prop_id: PROP_DPMS,
+        obj_id: conn,
+        obj_type: DRM_MODE_OBJECT_CONNECTOR,
+    };
+    c.ioctl(DRM_IOCTL_MODE_OBJ_SETPROPERTY, &mut req)
+}
+
+/// **DPMS on the second card's connector stays on the second card.** It
+/// blanked the panel, which is the first card's: a compositor turning off
+/// the monitor on `card1` turned off the desktop on `card0`. And each
+/// connector reads back its own card's level.
+#[test]
+fn dpms_off_on_card1_leaves_the_panel_lit() {
+    let screen = kms_emu::attach(64, 16);
+    let _table = NodeTable;
+    let _cards = two_scanout_cards(&screen);
+    let c0 = Client::open(0);
+    let c1 = Client::open(1);
+    let fb = c0.addfb2(&c0.create_dumb(64, 16));
+    assert_eq!(setcrtc(&c0, 2001, 2002, fb), Ok(0));
+    let panel_blanked = drm::crtc_blanked();
+
+    assert_eq!(set_dpms(&c1, 2102, 3), Ok(0), "DPMS Off on card1");
+    let after = drm::crtc_blanked();
+    let dpms0 = connector_props(0, 2002, false)[0];
+    let dpms1 = connector_props(1, 2102, false)[0];
+    let vblank0 = drm::crtc_blanked_on(0);
+    let vblank1 = drm::crtc_blanked_on(1);
+    assert_eq!(set_dpms(&c1, 2102, 0), Ok(0), "and On again");
+    let back = drm::crtc_blanked_on(1);
+
+    assert!(!panel_blanked);
+    assert!(!after, "card1's DPMS blanked card0's panel");
+    assert_eq!(dpms0, (PROP_DPMS, 0), "card0 still reads On");
+    assert_eq!(dpms1, (PROP_DPMS, 3), "card1 reads its own Off");
+    assert!(!vblank0 && vblank1, "only card1's pipe is off");
+    assert!(!back);
+}
+
+/// **`GETCRTC` on the second card reads the second card's pipe.** With the
+/// panel turned off by its own compositor (SETCRTC with no mode on
+/// `card0`), `card1`'s CRTC, which a client just set, still reports its fb
+/// and a mode. Both came from the panel's enable, so it read back empty.
+#[test]
+fn getcrtc_on_card1_does_not_follow_the_panels_enable() {
+    let screen = kms_emu::attach(64, 16);
+    let _table = NodeTable;
+    let _cards = two_scanout_cards(&screen);
+    let c0 = Client::open(0);
+    let c1 = Client::open(1);
+    let mut off = DrmModeGetCrtc {
+        set_connectors_ptr: 0,
+        count_connectors: 0,
+        crtc_id: 2001,
+        fb_id: 0,
+        x: 0,
+        y: 0,
+        gamma_size: 0,
+        mode_valid: 0,
+        mode: [0; 68],
+    };
+    assert_eq!(c0.ioctl(DRM_IOCTL_MODE_SETCRTC, &mut off), Ok(0));
+    let fb = c1.addfb2(&c1.create_dumb(64, 16));
+    assert_eq!(setcrtc(&c1, 2101, 2102, fb), Ok(0));
+    let mut res = DrmModeGetCrtc {
+        crtc_id: 2101,
+        ..off
+    };
+    c1.ioctl(DRM_IOCTL_MODE_GETCRTC, &mut res).expect("GETCRTC");
+    assert_eq!(res.fb_id, fb, "card1's fb");
+    assert_eq!(res.mode_valid, 1, "and the mode set on it");
+}

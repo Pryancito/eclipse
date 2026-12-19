@@ -290,7 +290,7 @@ impl DrmDev {
             // `drm_atomic_connector_commit_dpms`: the CRTC's ACTIVE follows
             // when the connector is routed, and DPMS on shows the plane's fb
             // again. This only blanked and un-blanked.
-            drm::connector_commit_dpms(!off);
+            drm::connector_commit_dpms_on(self.minor, !off);
             dpms_set(obj_id, value);
             return Ok(0);
         }
@@ -1935,7 +1935,10 @@ impl DrmDev {
                         let e = FsError::InvalidParam;
                         return Err(kms_refused("SETCRTC", req.crtc_id, why, e));
                     }
-                    let connectors = drm::get_resources().2;
+                    // `dev->mode_config.num_connector`: this node's own
+                    // connectors. The machine-wide walk counted every card's
+                    // (and ran each one's live display probe to do it).
+                    let connectors = drm::resources_for_node(self.minor).1;
                     if req.count_connectors as usize > connectors.len() {
                         return Err(FsError::InvalidParam);
                     }
@@ -2001,6 +2004,7 @@ impl DrmDev {
                         present_failed("SETCRTC", fb_id, req.crtc_id, e)?;
                     }
                     if !panel {
+                        drm::note_card_crtc_mode(self.minor, Some(req.mode));
                         return Ok(0);
                     }
                     // `__drm_atomic_helper_set_config`: the mode, ACTIVE and
@@ -2013,6 +2017,7 @@ impl DrmDev {
                     drm::legacy_set_config(&req.mode, area, (req.x, req.y));
                 } else if !panel {
                     drm::set_crtc_fb_on(drm::card_of_minor(self.minor), 0);
+                    drm::note_card_crtc_mode(self.minor, None);
                     kms_disabled(req.crtc_id);
                 } else {
                     // `drm_mode_setcrtc` without a mode turns the pipe off
@@ -2150,7 +2155,7 @@ impl DrmDev {
                 // a pipe that was off as if it were on.
                 let cut_short =
                     typ & _DRM_VBLANK_EVENT == 0 && self.file.take_vblank_wait_cut_short(data);
-                if !cut_short && drm::crtc_blanked() {
+                if !cut_short && drm::crtc_blanked_on(self.minor) {
                     return Err(FsError::InvalidParam);
                 }
                 // Only ask the driver for a real vblank when it has hardware
@@ -2251,7 +2256,7 @@ impl DrmDev {
                 // the lookup. This answered `active = 0` with the counter,
                 // a reply Linux never gives (`disable_outputs` checks the
                 // driver called `drm_crtc_vblank_off`).
-                if drm::crtc_blanked() {
+                if drm::crtc_blanked_on(self.minor) {
                     return Err(FsError::InvalidParam);
                 }
                 let (seq, ns) = drm::vblank_seq_and_time_now();
@@ -2283,7 +2288,7 @@ impl DrmDev {
                 }
                 // `drm_crtc_vblank_get`, after the flags: a CRTC that is off
                 // takes no event.
-                if drm::crtc_blanked() {
+                if drm::crtc_blanked_on(self.minor) {
                     return Err(FsError::InvalidParam);
                 }
                 let now_seq = drm::vblank_seq_now();
@@ -2334,8 +2339,12 @@ impl DrmDev {
                     // and a source rectangle past the fb's edge was accepted
                     // and then ignored, so the client believed it was showing
                     // a crop the scanout never made.
-                    let index = drm::get_resources()
-                        .1
+                    // The index in THIS node's CRTC list, the one GETPLANE's
+                    // mask counts in (`drm_crtc_mask` is per device). In the
+                    // machine-wide list a second card's CRTC is not first,
+                    // so its own primary plane was refused on it.
+                    let index = drm::resources_for_node(self.minor)
+                        .0
                         .iter()
                         .position(|&id| id == req.crtc_id)
                         .unwrap_or(usize::MAX);
@@ -2962,7 +2971,7 @@ impl DrmDev {
                     // `connector->encoder`: attached while the CRTC has a
                     // mode, 0 once `SETCRTC` disabled it (the connectors are
                     // detached with the mode).
-                    conn_res.encoder_id = if drm::crtc_enabled() {
+                    conn_res.encoder_id = if drm::crtc_enabled_on(self.minor) {
                         drm::SYNTH_ENCODER_ID
                     } else {
                         0
@@ -3118,13 +3127,19 @@ impl DrmDev {
                     // native timings whatever the client had set, so a
                     // compositor that set its own mode read a different one
                     // back and took the output for reconfigured.
-                    let enabled = drm::crtc_enabled();
+                    // Another card's CRTC that a client set reads its own.
+                    let own_mode = drm::card_crtc_mode(self.minor).flatten();
+                    let enabled = drm::crtc_enabled_on(self.minor);
                     crtc_res.fb_id = if enabled { crtc.fb_id } else { 0 };
                     crtc_res.x = crtc.x;
                     crtc_res.y = crtc.y;
                     crtc_res.gamma_size = CRTC_GAMMA_SIZE;
-                    match drm::panel_mode() {
-                        Some((w, h)) if enabled => {
+                    match (own_mode, drm::panel_mode()) {
+                        (Some(m), _) => {
+                            crtc_res.mode = committed_umode(&m, self.file.aspect_ratio());
+                            crtc_res.mode_valid = 1;
+                        }
+                        (None, Some((w, h))) if enabled => {
                             let (st, _) = drm::atomic_snapshot();
                             let committed = drm::get_blob(st.mode_blob_id).and_then(|b| {
                                 let mut m = [0u8; 68];
@@ -6268,7 +6283,7 @@ fn connector_props(minor: u32, connector_id: u32, atomic: bool) -> alloc::vec::V
     // told the panel is lit. Link is "Good" and this is a desktop display.
     props.push((
         PROP_DPMS,
-        if drm::crtc_blanked() {
+        if drm::crtc_blanked_on(minor) {
             3 // Off
         } else {
             DRM_MODE_DPMS_ON

@@ -358,3 +358,108 @@ fn good_commits_turn_the_crtc_on_and_off() {
     assert!(!after_off.2 .0.active);
     assert_eq!(after_off.2 .1, 0);
 }
+
+/// The panel is at A (32x8@75) with A's blob committed, and a commit names a
+/// MODE_ID for B (48x12) without `DRM_MODE_ATOMIC_ALLOW_MODESET`. In Linux
+/// a mode that differs from the one committed is `mode_changed`, a full
+/// modeset, and without the flag `drm_atomic_check_only` answers EINVAL
+/// ("requires full modeset"). The driver must not be asked for B, neither
+/// to try it nor to set it.
+#[test]
+fn a_mode_change_between_two_modes_needs_allow_modeset() {
+    let screen = kms_emu::attach(64, 16);
+    super::panel_mode::reset_for_test();
+    let gpu = screen.attach_gpu(
+        EmuGpu::hardware_kms("emu-nvkms")
+            .console_at(0x17, 0x00)
+            .with_modes(&[
+                mode(64, 16, 60, true),
+                mode(32, 8, 75, false),
+                mode(48, 12, 50, false),
+            ]),
+    );
+    const FB: u32 = 4_310;
+    plant_fb(FB, 48, 12, Some(78));
+    assert_eq!(set_mode(32, 8, 75, 0, false), Ok(()));
+    let a = mode_blob(32, 8, 75);
+    {
+        let mut state = DRM_STATE.lock();
+        state.atomic = AtomicKmsState::default();
+        state.atomic.mode_blob_id = a;
+        state.atomic.active = true;
+    }
+    let file = DrmFileState::new();
+    let upd = AtomicUpdate {
+        mode_blob: Some(mode_blob(48, 12, 50)),
+        ..modeset(48, 12, 50, FB)
+    };
+    let tested = atomic_commit(&upd, true, false, false, 0, &file, None);
+    let r = atomic_commit(&upd, false, false, false, 0, &file, None);
+    let modesets = gpu.modesets();
+    let panel = panel_mode();
+    let after = atomic_snapshot();
+    clean(&[FB]);
+
+    assert_eq!(tested, Err(AtomicError::Invalid), "TEST_ONLY says no too");
+    assert_eq!(r, Err(AtomicError::Invalid), "a modeset without the flag");
+    assert_eq!(modesets, [(32, 8, 75, 0)], "B never reached the driver");
+    assert_eq!(panel, Some((32, 8)));
+    assert_eq!(after.0.mode_blob_id, a, "MODE_ID still A");
+}
+
+/// Same size, another refresh rate: `drm_mode_equal` compares the clock and
+/// every timing, so this is a modeset too and wants the flag.
+#[test]
+fn a_refresh_only_mode_change_needs_allow_modeset() {
+    let _screen = kms_emu::attach(32, 8);
+    super::panel_mode::reset_for_test();
+    const FB: u32 = 4_311;
+    plant_fb(FB, 32, 8, Some(79));
+    let a = mode_blob(32, 8, 60);
+    {
+        let mut state = DRM_STATE.lock();
+        state.atomic = AtomicKmsState::default();
+        state.atomic.mode_blob_id = a;
+        state.atomic.active = true;
+    }
+    let file = DrmFileState::new();
+    let mut b = alloc::vec![0u8; 68];
+    b[0..4].copy_from_slice(&2000u32.to_ne_bytes());
+    b[4..6].copy_from_slice(&32u16.to_ne_bytes());
+    b[14..16].copy_from_slice(&8u16.to_ne_bytes());
+    b[24..28].copy_from_slice(&120u32.to_ne_bytes());
+    let b = create_blob(b, true);
+    let upd = AtomicUpdate {
+        mode_blob: Some(b),
+        ..modeset(32, 8, 120, FB)
+    };
+    let r = atomic_commit(&upd, true, false, false, 0, &file, None);
+    let with_flag = atomic_commit(&upd, true, true, false, 0, &file, None);
+    clean(&[FB]);
+    assert_eq!(r, Err(AtomicError::Invalid));
+    assert_eq!(with_flag, Ok(()));
+}
+
+/// And a new blob holding the very mode already committed is no modeset
+/// (`drm_mode_equal` ignores the name and the blob id): wlroots makes a
+/// fresh MODE_ID blob for every commit and only sets the flag when the mode
+/// really changes.
+#[test]
+fn the_same_mode_in_a_new_blob_needs_no_allow_modeset() {
+    let _screen = kms_emu::attach(32, 8);
+    super::panel_mode::reset_for_test();
+    const FB: u32 = 4_312;
+    plant_fb(FB, 32, 8, Some(80));
+    let a = mode_blob(32, 8, 60);
+    {
+        let mut state = DRM_STATE.lock();
+        state.atomic = AtomicKmsState::default();
+        state.atomic.mode_blob_id = a;
+        state.atomic.active = true;
+    }
+    let file = DrmFileState::new();
+    let upd = modeset(32, 8, 60, FB);
+    let r = atomic_commit(&upd, true, false, false, 0, &file, None);
+    clean(&[FB]);
+    assert_eq!(r, Ok(()));
+}
