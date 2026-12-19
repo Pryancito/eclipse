@@ -2516,7 +2516,28 @@ impl DrmDev {
                             None => (x1, y1, x2 - x1, y2 - y1),
                         });
                     }
-                    union
+                    match union {
+                        Some(u) => Some(u),
+                        // A list whose every clip is empty or inverted names
+                        // no damage at all. `rect == None` below means "the
+                        // whole framebuffer", which is what num_clips == 0
+                        // asks for and NOT what this asked for: it used to
+                        // turn a zero-area flush into a full-frame copy
+                        // (~99 ms through this panel's aperture). Linux
+                        // agrees: `drm_atomic_helper_damage_iter` drops every
+                        // empty clip, so a damage-tracking driver copies
+                        // nothing, and the ioctl still succeeds.
+                        None => {
+                            #[cfg(test)]
+                            DIRTY_SPANS_BLITTED.store(0, Ordering::Relaxed);
+                            log::debug!(
+                                "[drm] DIRTYFB fb={}: {} clip(s), none with area (no-op)",
+                                cmd.fb_id,
+                                cmd.num_clips
+                            );
+                            return Ok(0);
+                        }
+                    }
                 } else {
                     None
                 };
@@ -4964,9 +4985,10 @@ fn eclipse_compute_ioctl(minor: u32, data: usize) -> Result<usize> {
     Ok(0)
 }
 
-/// How many spans the last DIRTYFB blitted: the boxes themselves, or 1 for their
-/// bounding union. A test cannot see the difference on the screen when the client
-/// painted its whole buffer, and that is exactly the client a test writes.
+/// How many spans the last DIRTYFB blitted: the boxes themselves, 1 for their
+/// bounding union (or the whole frame), or 0 when no clip had any area. A test
+/// cannot see the difference on the screen when the client painted its whole
+/// buffer, and that is exactly the client a test writes.
 #[cfg(test)]
 static DIRTY_SPANS_BLITTED: AtomicUsize = AtomicUsize::new(0);
 

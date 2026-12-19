@@ -3314,6 +3314,77 @@ fn two_far_apart_damage_boxes_do_not_drag_the_whole_span_between_them() {
     c.destroy_dumb(buf.handle).expect("DESTROY_DUMB");
 }
 
+/// A clip list with no area in it is no damage, not the whole frame.
+///
+/// `num_clips == 0` means "the whole framebuffer is dirty", and the kernel
+/// used `None` for both that and "every clip was empty or inverted", so a
+/// flush of zero pixels turned into a full-frame copy. The buffer is painted
+/// whole with a new frame each time, so anything that goes up beyond the
+/// boxes the client named shows on the panel.
+#[test]
+fn dirtyfb_with_only_empty_clips_copies_nothing() {
+    const W: u32 = 120;
+    const H: u32 = 96;
+    let screen = kms_emu::attach_with(W, H, 128, true);
+    let c = Client::open(0);
+    let buf = c.create_dumb(W, H);
+    paint(&buf, |x, y| desktop_px(1, x, y));
+    let fb = c.addfb2(&buf);
+    set_crtc(&c, drm::SYNTH_CRTC_ID, fb, W, H);
+    drain_completions(&c);
+    let mut panel = Panel::new(W, H, 1, alloc::vec::Vec::new(), 0);
+    panel.check(&screen, "the first frame");
+
+    // One clip with no width.
+    paint(&buf, |x, y| desktop_px(2, x, y));
+    dirtyfb(&c, fb, &[clip(16, 8, 16, 24)]);
+    drain_completions(&c);
+    assert_eq!(dirty_spans_blitted_for_test(), 0, "x1 == x2 copied something");
+    panel.check(&screen, "a clip with x1 == x2 left the screen alone");
+
+    // One clip with no height.
+    dirtyfb(&c, fb, &[clip(16, 8, 32, 8)]);
+    drain_completions(&c);
+    assert_eq!(dirty_spans_blitted_for_test(), 0, "y1 == y2 copied something");
+    panel.check(&screen, "a clip with y1 == y2 left the screen alone");
+
+    // Several, all empty or inverted.
+    dirtyfb(
+        &c,
+        fb,
+        &[clip(16, 8, 16, 24), clip(40, 40, 30, 50), clip(0, 60, 10, 50)],
+    );
+    drain_completions(&c);
+    assert_eq!(dirty_spans_blitted_for_test(), 0, "empty clips copied something");
+    panel.check(&screen, "several empty clips left the screen alone");
+
+    // Empty and valid mixed: only the valid one goes up.
+    dirtyfb(&c, fb, &[clip(16, 8, 16, 24), clip(80, 64, 96, 80)]);
+    drain_completions(&c);
+    assert_eq!(dirty_spans_blitted_for_test(), 1);
+    panel.present_box(2, 80, 64, 16, 16);
+    panel.check(&screen, "only the valid clip went up");
+
+    // No clips at all is still the whole frame.
+    paint(&buf, |x, y| desktop_px(3, x, y));
+    let mut whole = DrmModeFbDirtyCmd {
+        fb_id: fb,
+        flags: 0,
+        color: 0,
+        num_clips: 0,
+        clips_ptr: 0,
+    };
+    c.ioctl(DRM_IOCTL_MODE_DIRTYFB, &mut whole)
+        .expect("DIRTYFB with no clips");
+    drain_completions(&c);
+    assert_eq!(dirty_spans_blitted_for_test(), 1);
+    panel.present(3);
+    panel.check(&screen, "num_clips == 0 still presents the whole frame");
+
+    c.rmfb(fb).expect("RMFB");
+    c.destroy_dumb(buf.handle).expect("DESTROY_DUMB");
+}
+
 /// Destroying the framebuffer that is ON THE SCREEN turns the pipe off, and
 /// the next whole frame brings the pointer back with nothing left behind.
 ///
