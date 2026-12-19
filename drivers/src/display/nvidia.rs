@@ -6580,19 +6580,12 @@ impl DrmScheme for NvidiaGpu {
                         }
                     }
                     if state == 1 {
-                        // The front end must have fetched the PREVIOUS flip
-                        // before this one writes the pushbuffer. Waited for
-                        // here, outside the RM, and normally not at all --
-                        // see `surfaceflip_drain`. A display that never
-                        // drains loses this frame (the completion event
-                        // still goes out, the compositor keeps running) and
-                        // falls to the CE/software present below, as a
-                        // refused flip always did.
+                        // The core interlock's RELEASE_ELV is part of the
+                        // pending check: do not retire the previous surface
+                        // until the replacement has reached its latch point.
                         if nvidia_rm_sys::rm_init::hwflip_pending(dev) {
-                            // Never wait for the front end while holding the
-                            // display mutex. Reacquire and re-snapshot the fb
-                            // afterwards: GEM_CLOSE may have retired it while
-                            // the wait was in progress.
+                            // Poll outside every lock. After the wait, restart
+                            // and re-snapshot: GEM_CLOSE may have retired fb_id.
                             drop(_display);
                             let Some(waited_us) = surfaceflip_drain(dev) else {
                                 static SF_STUCK_LOG: AtomicBool = AtomicBool::new(false);
@@ -6607,6 +6600,38 @@ impl DrmScheme for NvidiaGpu {
                             };
                             drained_us = drained_us.saturating_add(waited_us);
                             continue;
+                        }
+
+                        // Older surfaces are safe to retire only after the
+                        // most recent flip has passed the window/core interlock.
+                        let retired = {
+                            let mut refs = self.surfaceflip_gem_refs.lock();
+                            core::mem::take(&mut refs.retired)
+                        };
+                        if !retired.is_empty() {
+                            drop(_display);
+                            for handle in retired {
+                                let _ = self.nouveau_gem_close(
+                                    handle,
+                                    KMS_SURFACEFLIP_HOLDER,
+                                );
+                            }
+                            continue;
+                        }
+
+                        // Keep a separate GEM holder for the new active
+                        // surface. The RM's ISO ctxdma also retains its memory,
+                        // but the explicit holder makes the lifetime contract
+                        // independent of that implementation detail.
+                        if crate::scheme::gem_mmap::add_ref(
+                            fb.handle_id,
+                            KMS_SURFACEFLIP_HOLDER,
+                        ).is_none() {
+                            crate::klog_warn!(
+                                "[NVIDIA] surfaceflip: refusing fb={} without a live GEM reference",
+                                fb_id
+                            );
+                            return false;
                         }
                         // Plane offset within the GEM/ctxdma (0 = whole BO).
                         // Never pass absolute AT_GPU `vram_offset` here —
@@ -6625,6 +6650,12 @@ impl DrmScheme for NvidiaGpu {
                             unsafe { crate::bus::drivers_timer_now_as_micros() }.wrapping_sub(t0);
                         SURFACEFLIP_SUBMIT_MAX_US.fetch_max(submit_us, Ordering::Relaxed);
                         if st == 0 {
+                            {
+                                let mut refs = self.surfaceflip_gem_refs.lock();
+                                if let Some(previous) = refs.active.replace(fb.handle_id) {
+                                    refs.retired.push(previous);
+                                }
+                            }
                             let flips = SURFACEFLIP_FLIPS.fetch_add(1, Ordering::Relaxed) + 1;
                             let now = unsafe { crate::bus::drivers_timer_now_as_micros() };
                             let mut kms = self.kms_state.lock();
@@ -6653,6 +6684,10 @@ impl DrmScheme for NvidiaGpu {
                             }
                             return true;
                         }
+                        let _ = crate::scheme::gem_mmap::dec_ref(
+                            fb.handle_id,
+                            KMS_SURFACEFLIP_HOLDER,
+                        );
                         if st == nvidia_rm_sys::types::NV_ERR_BUSY_RETRY {
                             SURFACEFLIP_BUSY_REFUSED.fetch_add(1, Ordering::Relaxed);
                         }
