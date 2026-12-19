@@ -444,6 +444,20 @@ struct NouveauUvmm {
     kernel_managed_size: u64,
 }
 
+/// GEM references owned by the direct NVC57E scanout path. The active
+/// surface remains pinned until a later flip has passed the display
+/// interlock; older surfaces are released only after that later flip lands.
+#[derive(Default)]
+struct SurfaceflipGemRefs {
+    active: Option<u32>,
+    retired: Vec<u32>,
+}
+
+/// Holder reserved for the NVC57E surface that is currently displayed or
+/// awaiting its replacement. Other sentinels are KMS FB (MAX), PRIME dma-buf
+/// (MAX-1), and software/CE scanout (MAX-2).
+const KMS_SURFACEFLIP_HOLDER: u64 = u64::MAX - 3;
+
 pub struct NvidiaGpu {
     name: String,
     info: DisplayInfo,
@@ -492,6 +506,8 @@ pub struct NvidiaGpu {
     /// like the ladder itself in the RM shim: one card failing its bring-up
     /// used to latch the other card's flips off too.
     surfaceflip_state: core::sync::atomic::AtomicU8,
+    /// GEM references held by the direct surfaceflip scanout engine.
+    surfaceflip_gem_refs: Mutex<SurfaceflipGemRefs>,
     /// Serializes display submissions against GEM retirement. The lock is
     /// released while waiting for the asynchronous display front end.
     display_lifetime: Mutex<()>,
@@ -941,6 +957,7 @@ impl NvidiaGpu {
             rm_attach_result: Mutex::new(None),
             rm_device_instance: Mutex::new(None),
             surfaceflip_state: core::sync::atomic::AtomicU8::new(0),
+            surfaceflip_gem_refs: Mutex::new(SurfaceflipGemRefs::default()),
             display_lifetime: Mutex::new(()),
             hwcur_state: core::sync::atomic::AtomicU8::new(0),
             nvkms_device: spin::Mutex::new(None),
