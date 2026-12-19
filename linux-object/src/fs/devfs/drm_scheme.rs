@@ -1651,6 +1651,9 @@ impl DrmDev {
                     pixel_format,
                     drm::ScanoutLayout::Linear,
                 ) {
+                    // This file's reference (`file_priv->fbs`): CLOSEFB and
+                    // the file's close drop it.
+                    drm::note_fb_file(fb_id, self.file_owner());
                     cmd.fb_id = fb_id;
                     Ok(0)
                 } else {
@@ -1680,6 +1683,7 @@ impl DrmDev {
                     cmd.pixel_format,
                     layout,
                 ) {
+                    drm::note_fb_file(fb_id, self.file_owner());
                     cmd.fb_id = fb_id;
                     Ok(0)
                 } else {
@@ -1719,9 +1723,9 @@ impl DrmDev {
                 // `drm_mode_closefb_ioctl` drops the file's reference and
                 // nothing else: the CRTC keeps scanning the buffer out
                 // ("close without disabling", what RMFB above is not). The
-                // object goes from the table here, so GETCRTC reports fb 0
-                // where Linux would keep naming it. An id that is not the
-                // caller's is
+                // object stays while a CRTC shows it, so GETCRTC keeps naming
+                // it as in Linux, and goes when the CRTC moves on
+                // (`drm::closefb_for`). An id that is not the caller's is
                 // ENOENT, as in `drm_mode_closefb_ioctl` (the lookup and the
                 // "is it in this file's list" check both answer that) and as
                 // RMFB above already did; this arm said EINVAL. Before the
@@ -1732,7 +1736,7 @@ impl DrmDev {
                 if r.pad != 0 {
                     return Err(FsError::InvalidParam);
                 }
-                if drm::rmfb_for(r.fb_id, drm::current_pid()) {
+                if drm::closefb_for(r.fb_id, drm::current_pid()) {
                     Ok(0)
                 } else {
                     Err(FsError::EntryNotFound)
@@ -6936,6 +6940,10 @@ mod gl_client_sequence_tests;
 /// too few columns or too many.
 #[cfg(test)]
 mod kms_scanout_tests;
+
+/// CLOSEFB and the file's close drop only the file's framebuffer reference.
+#[cfg(test)]
+mod fb_lifetime_tests;
 
 /// The hardware-KMS path: what changes when a driver owns scanout.
 ///

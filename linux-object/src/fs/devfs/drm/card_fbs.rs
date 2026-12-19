@@ -55,6 +55,11 @@ impl CardFbs {
         on_panel
     }
 
+    /// Whether any card's CRTC shows `fb_id`.
+    pub fn shows(&self, fb_id: u32) -> bool {
+        self.0.iter().any(|(_, fb)| *fb == fb_id)
+    }
+
     /// Unbind every framebuffer `live` says is gone.
     pub fn retain_live(&mut self, live: impl Fn(u32) -> bool) {
         self.0.retain(|(_, fb)| live(*fb));
