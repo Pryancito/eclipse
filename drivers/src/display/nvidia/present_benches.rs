@@ -1,4 +1,4 @@
-use super::surfaceflip_tests::{console_gpu, FB, H_MEMORY, SERIAL};
+use super::surfaceflip_tests::{back_with_gem, console_gpu, FB, H_MEMORY, SERIAL};
 use super::*;
 use test::{black_box, Bencher};
 
@@ -19,6 +19,7 @@ fn with_swapchain(gpu: &NvidiaGpu, extra: u32) {
             vram_offset: Some(0),
             block_linear: None,
         });
+        back_with_gem(2 + i);
     }
 }
 
