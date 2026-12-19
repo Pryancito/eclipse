@@ -2004,6 +2004,7 @@ impl DrmDev {
                         present_failed("SETCRTC", fb_id, req.crtc_id, e)?;
                     }
                     if !panel {
+                        drm::note_card_crtc_mode(self.minor, Some(req.mode));
                         return Ok(0);
                     }
                     // `__drm_atomic_helper_set_config`: the mode, ACTIVE and
@@ -2016,6 +2017,7 @@ impl DrmDev {
                     drm::legacy_set_config(&req.mode, area, (req.x, req.y));
                 } else if !panel {
                     drm::set_crtc_fb_on(drm::card_of_minor(self.minor), 0);
+                    drm::note_card_crtc_mode(self.minor, None);
                     kms_disabled(req.crtc_id);
                 } else {
                     // `drm_mode_setcrtc` without a mode turns the pipe off
@@ -2969,7 +2971,7 @@ impl DrmDev {
                     // `connector->encoder`: attached while the CRTC has a
                     // mode, 0 once `SETCRTC` disabled it (the connectors are
                     // detached with the mode).
-                    conn_res.encoder_id = if drm::crtc_enabled() {
+                    conn_res.encoder_id = if drm::crtc_enabled_on(self.minor) {
                         drm::SYNTH_ENCODER_ID
                     } else {
                         0
@@ -3125,13 +3127,19 @@ impl DrmDev {
                     // native timings whatever the client had set, so a
                     // compositor that set its own mode read a different one
                     // back and took the output for reconfigured.
-                    let enabled = drm::crtc_enabled();
+                    // Another card's CRTC that a client set reads its own.
+                    let own_mode = drm::card_crtc_mode(self.minor).flatten();
+                    let enabled = drm::crtc_enabled_on(self.minor);
                     crtc_res.fb_id = if enabled { crtc.fb_id } else { 0 };
                     crtc_res.x = crtc.x;
                     crtc_res.y = crtc.y;
                     crtc_res.gamma_size = CRTC_GAMMA_SIZE;
-                    match drm::panel_mode() {
-                        Some((w, h)) if enabled => {
+                    match (own_mode, drm::panel_mode()) {
+                        (Some(m), _) => {
+                            crtc_res.mode = committed_umode(&m, self.file.aspect_ratio());
+                            crtc_res.mode_valid = 1;
+                        }
+                        (None, Some((w, h))) if enabled => {
                             let (st, _) = drm::atomic_snapshot();
                             let committed = drm::get_blob(st.mode_blob_id).and_then(|b| {
                                 let mut m = [0u8; 68];

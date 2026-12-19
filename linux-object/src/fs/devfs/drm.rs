@@ -2231,10 +2231,9 @@ use hw_vblank::complete_flip;
 mod delivery_claim;
 use delivery_claim::Claimed;
 mod card_display;
-mod card_dpms;
-#[cfg(test)]
-pub use card_dpms::card_dpms_reset_for_test;
-pub use card_dpms::{connector_commit_dpms_on, crtc_blanked_on};
+mod card_pipe;
+pub use card_pipe::{card_crtc_mode, crtc_enabled_on, note_card_crtc_mode};
+pub use card_pipe::{connector_commit_dpms_on, crtc_blanked_on};
 mod fb_refs;
 mod file_inherit;
 mod file_syncobjs;
@@ -2518,6 +2517,7 @@ pub(crate) fn clear_gpu_nodes_for_test() {
     #[cfg(test)]
     test_globals::assert_held("drm::GPU_NODES");
     *GPU_NODES.lock() = Vec::new();
+    card_pipe::clear_card_pipes();
 }
 
 /// Which driver a node says it is, which is what Mesa selects its userspace

@@ -373,7 +373,6 @@ fn dpms_off_on_card1_leaves_the_panel_lit() {
     let screen = kms_emu::attach(64, 16);
     let _table = NodeTable;
     let _cards = two_scanout_cards(&screen);
-    drm::card_dpms_reset_for_test();
     let c0 = Client::open(0);
     let c1 = Client::open(1);
     let fb = c0.addfb2(&c0.create_dumb(64, 16));
@@ -388,7 +387,6 @@ fn dpms_off_on_card1_leaves_the_panel_lit() {
     let vblank1 = drm::crtc_blanked_on(1);
     assert_eq!(set_dpms(&c1, 2102, 0), Ok(0), "and On again");
     let back = drm::crtc_blanked_on(1);
-    drm::card_dpms_reset_for_test();
 
     assert!(!panel_blanked);
     assert!(!after, "card1's DPMS blanked card0's panel");
@@ -396,4 +394,38 @@ fn dpms_off_on_card1_leaves_the_panel_lit() {
     assert_eq!(dpms1, (PROP_DPMS, 3), "card1 reads its own Off");
     assert!(!vblank0 && vblank1, "only card1's pipe is off");
     assert!(!back);
+}
+
+/// **`GETCRTC` on the second card reads the second card's pipe.** With the
+/// panel turned off by its own compositor (SETCRTC with no mode on
+/// `card0`), `card1`'s CRTC, which a client just set, still reports its fb
+/// and a mode. Both came from the panel's enable, so it read back empty.
+#[test]
+fn getcrtc_on_card1_does_not_follow_the_panels_enable() {
+    let screen = kms_emu::attach(64, 16);
+    let _table = NodeTable;
+    let _cards = two_scanout_cards(&screen);
+    let c0 = Client::open(0);
+    let c1 = Client::open(1);
+    let mut off = DrmModeGetCrtc {
+        set_connectors_ptr: 0,
+        count_connectors: 0,
+        crtc_id: 2001,
+        fb_id: 0,
+        x: 0,
+        y: 0,
+        gamma_size: 0,
+        mode_valid: 0,
+        mode: [0; 68],
+    };
+    assert_eq!(c0.ioctl(DRM_IOCTL_MODE_SETCRTC, &mut off), Ok(0));
+    let fb = c1.addfb2(&c1.create_dumb(64, 16));
+    assert_eq!(setcrtc(&c1, 2101, 2102, fb), Ok(0));
+    let mut res = DrmModeGetCrtc {
+        crtc_id: 2101,
+        ..off
+    };
+    c1.ioctl(DRM_IOCTL_MODE_GETCRTC, &mut res).expect("GETCRTC");
+    assert_eq!(res.fb_id, fb, "card1's fb");
+    assert_eq!(res.mode_valid, 1, "and the mode set on it");
 }
