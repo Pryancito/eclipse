@@ -3339,23 +3339,39 @@ fn dirtyfb_with_only_empty_clips_copies_nothing() {
     paint(&buf, |x, y| desktop_px(2, x, y));
     dirtyfb(&c, fb, &[clip(16, 8, 16, 24)]);
     drain_completions(&c);
-    assert_eq!(dirty_spans_blitted_for_test(), 0, "x1 == x2 copied something");
+    assert_eq!(
+        dirty_spans_blitted_for_test(),
+        0,
+        "x1 == x2 copied something"
+    );
     panel.check(&screen, "a clip with x1 == x2 left the screen alone");
 
     // One clip with no height.
     dirtyfb(&c, fb, &[clip(16, 8, 32, 8)]);
     drain_completions(&c);
-    assert_eq!(dirty_spans_blitted_for_test(), 0, "y1 == y2 copied something");
+    assert_eq!(
+        dirty_spans_blitted_for_test(),
+        0,
+        "y1 == y2 copied something"
+    );
     panel.check(&screen, "a clip with y1 == y2 left the screen alone");
 
     // Several, all empty or inverted.
     dirtyfb(
         &c,
         fb,
-        &[clip(16, 8, 16, 24), clip(40, 40, 30, 50), clip(0, 60, 10, 50)],
+        &[
+            clip(16, 8, 16, 24),
+            clip(40, 40, 30, 50),
+            clip(0, 60, 10, 50),
+        ],
     );
     drain_completions(&c);
-    assert_eq!(dirty_spans_blitted_for_test(), 0, "empty clips copied something");
+    assert_eq!(
+        dirty_spans_blitted_for_test(),
+        0,
+        "empty clips copied something"
+    );
     panel.check(&screen, "several empty clips left the screen alone");
 
     // Empty and valid mixed: only the valid one goes up.
