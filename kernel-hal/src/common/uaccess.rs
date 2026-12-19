@@ -310,10 +310,33 @@ pub fn fault_in_writeable(addr: usize) -> Result<(), Fault> {
 
 /// Copy `dst.len()` bytes from user address `src` into `dst`.
 pub fn copy_from_user(dst: &mut [u8], src: usize) -> Result<(), Fault> {
-    user_range(src, dst.len())?;
-    // SAFETY: `src..src+len` is in the user half; `dst` is ours.
-    let left =
-        unsafe { crate::imp::uaccess::copy_bytes(dst.as_mut_ptr() as usize, src, dst.len()) };
+    // SAFETY: `dst` is ours, valid for `dst.len()` bytes of writes.
+    unsafe { copy_from_user_raw(dst.as_mut_ptr(), src, dst.len()) }
+}
+
+/// Copy `src` to user address `dst`.
+pub fn copy_to_user(dst: usize, src: &[u8]) -> Result<(), Fault> {
+    // SAFETY: `src` is ours, valid for `src.len()` bytes of reads.
+    unsafe { copy_to_user_raw(dst, src.as_ptr(), src.len()) }
+}
+
+/// [`copy_from_user`] into a raw kernel destination, for a copy that lands
+/// in memory that is not a `[u8]` yet (a `MaybeUninit<T>`, a `Vec`'s spare
+/// capacity): making a `&mut [u8]` of uninitialised bytes would itself be
+/// undefined behaviour. On [`Fault`] the bytes before the faulting one have
+/// been written and the rest are untouched.
+///
+/// # Safety
+/// `dst` is valid for `len` bytes of writes and does not overlap the user
+/// range.
+pub unsafe fn copy_from_user_raw(dst: *mut u8, src: usize, len: usize) -> Result<(), Fault> {
+    if len == 0 {
+        return Ok(());
+    }
+    user_range(src, len)?;
+    // SAFETY: `src..src+len` is in the user half (a fault there is caught by
+    // the table); `dst` is the caller's.
+    let left = unsafe { crate::imp::uaccess::copy_bytes(dst as usize, src, len) };
     if left == 0 {
         Ok(())
     } else {
@@ -321,11 +344,18 @@ pub fn copy_from_user(dst: &mut [u8], src: usize) -> Result<(), Fault> {
     }
 }
 
-/// Copy `src` to user address `dst`.
-pub fn copy_to_user(dst: usize, src: &[u8]) -> Result<(), Fault> {
-    user_range(dst, src.len())?;
-    // SAFETY: `dst..dst+len` is in the user half; `src` is ours.
-    let left = unsafe { crate::imp::uaccess::copy_bytes(dst, src.as_ptr() as usize, src.len()) };
+/// [`copy_to_user`] from a raw kernel source.
+///
+/// # Safety
+/// `src` is valid for `len` bytes of reads and does not overlap the user
+/// range.
+pub unsafe fn copy_to_user_raw(dst: usize, src: *const u8, len: usize) -> Result<(), Fault> {
+    if len == 0 {
+        return Ok(());
+    }
+    user_range(dst, len)?;
+    // SAFETY: `dst..dst+len` is in the user half; `src` is the caller's.
+    let left = unsafe { crate::imp::uaccess::copy_bytes(dst, src as usize, len) };
     if left == 0 {
         Ok(())
     } else {

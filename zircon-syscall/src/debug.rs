@@ -11,7 +11,7 @@ impl Syscall<'_> {
     /// Write debug info to the serial port.
     pub fn sys_debug_write(&self, buf: UserInPtr<u8>, len: usize) -> ZxResult {
         info!("debug.write: buf=({:?}; {:#x})", buf, len);
-        kernel_hal::console::console_write_str(buf.as_str(len)?);
+        kernel_hal::console::console_write_str(&buf.read_string(len)?);
         Ok(())
     }
 

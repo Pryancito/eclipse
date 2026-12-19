@@ -1271,7 +1271,7 @@ impl Syscall<'_> {
         // carries for the rest of its life.
         let name = name.as_c_str()?;
         info!("memfd_create: name={:?}, flags={:#x}", name, flags);
-        let file = linux_object::fs::new_memfd(name, flags)?;
+        let file = linux_object::fs::new_memfd(&name, flags)?;
         let fd = self.linux_process().add_file(file)?;
         Ok(fd.into())
     }

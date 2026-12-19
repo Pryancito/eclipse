@@ -1584,8 +1584,9 @@ fn is_open(num: u32) -> bool {
 /// its path is what could not be read.
 fn failure_detail(num: u32, args: &[usize; 6], err: LxError) -> alloc::string::String {
     let path_at = |i: usize| {
-        let path = UserInPtr::<u8>::from(args[i]).as_c_str().unwrap_or("?");
-        alloc::string::String::from(path)
+        UserInPtr::<u8>::from(args[i])
+            .as_c_str()
+            .unwrap_or_else(|_| alloc::string::String::from("?"))
     };
     let sys = Sys::try_from(num);
     match sys {

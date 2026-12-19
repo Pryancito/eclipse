@@ -72,8 +72,8 @@ impl Syscall<'_> {
                 MMUFlags::WRITE,
             )?;
         }
-        let data = user_bytes.as_slice(byte_count)?;
-        let actual_count = fifo.write(elem_size, data, count)?;
+        let data = user_bytes.read_array(byte_count)?;
+        let actual_count = fifo.write(elem_size, &data, count)?;
         actual_count_ptr.write_if_not_null(actual_count)?;
         Ok(())
     }

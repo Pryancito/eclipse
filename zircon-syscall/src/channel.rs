@@ -748,7 +748,9 @@ fn read_channel_iovecs(proc: &Process, ptr: UserInPtr<u8>, count: u32) -> ZxResu
             iovec.capacity as usize,
             MMUFlags::READ,
         )?;
-        data.extend_from_slice(iovec.buffer.as_slice(iovec.capacity as usize)?);
+        let at = data.len();
+        data.resize(new_len, 0);
+        iovec.buffer.read_into(&mut data[at..])?;
     }
     Ok(data)
 }

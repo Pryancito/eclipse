@@ -69,10 +69,10 @@ impl Syscall<'_> {
         // the middle of a multi-byte character, or one with a stray byte,
         // used to be refused whole as invalid UTF-8.
         let datalen = len.min(DLOG_MAX_DATA);
-        let data = buf.as_slice(datalen)?;
-        dlog.write(Severity::Info, options, self.thread.id(), proc.id(), data);
+        let data = buf.read_array(datalen)?;
+        dlog.write(Severity::Info, options, self.thread.id(), proc.id(), &data);
         // print to kernel console
-        kernel_hal::console::console_write_str(&alloc::string::String::from_utf8_lossy(data));
+        kernel_hal::console::console_write_str(&alloc::string::String::from_utf8_lossy(&data));
         if data.last() != Some(&b'\n') {
             kernel_hal::console::console_write_str("\n");
         }

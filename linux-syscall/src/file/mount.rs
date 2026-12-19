@@ -62,8 +62,18 @@ impl Syscall<'_> {
         let source = source.as_deref();
         let target = &*target.as_c_path()?;
         let no_type = fstype.is_null();
-        let fstype = if no_type { "" } else { fstype.as_c_str()? };
-        let data = if data.is_null() { "" } else { data.as_c_str()? };
+        let fstype = if no_type {
+            alloc::string::String::new()
+        } else {
+            fstype.as_c_str()?
+        };
+        let fstype = fstype.as_str();
+        let data = if data.is_null() {
+            alloc::string::String::new()
+        } else {
+            data.as_c_str()?
+        };
+        let data = data.as_str();
         info!(
             "mount: source={:?}, target={:?}, fstype={:?}, flags={:#x}",
             source, target, fstype, flags

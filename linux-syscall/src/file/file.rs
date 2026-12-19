@@ -391,7 +391,9 @@ impl Syscall<'_> {
         // hottest syscall in the system for pipes, sockets and data files that
         // can never carry these markers.
         if <FileDesc as Into<i32>>::into(fd) <= 2 {
-            if let Ok(peek) = base.as_slice(len.min(512)) {
+            let mut peek = [0u8; 512];
+            let peek = &mut peek[..len.min(512)];
+            if base.read_into(peek).is_ok() {
                 super::xdiag::tee(peek);
             }
         }
@@ -434,7 +436,7 @@ impl Syscall<'_> {
             let n = (len - written).min(chunk_size);
             let chunk: &[u8] = {
                 let dst = &mut staging.buf()[..n];
-                dst.copy_from_slice(base.add(written).as_slice(n)?);
+                base.add(written).read_into(dst)?;
                 dst
             };
             if !self.hunter_allows_write(&file_like, chunk) {
@@ -659,7 +661,7 @@ impl Syscall<'_> {
             let n = (len - written).min(chunk_size);
             let chunk: &[u8] = {
                 let dst = &mut staging.buf()[..n];
-                dst.copy_from_slice(base.add(written).as_slice(n)?);
+                base.add(written).read_into(dst)?;
                 dst
             };
             if !self.hunter_allows_write(&file_like, chunk) {

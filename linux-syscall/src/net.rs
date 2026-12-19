@@ -1191,7 +1191,6 @@ impl Syscall<'_> {
         data: &[u8],
         endpoint: Option<Endpoint>,
         mode: SendMode,
-        theirs: Option<UserInPtr<u8>>,
         fds: &mut Vec<Arc<dyn FileLike>>,
     ) -> SysResult {
         use crate::file::{after_write_error, sigpipe_due, AfterWriteError};
@@ -1215,15 +1214,11 @@ impl Syscall<'_> {
                     // needs (a unix message socket) waits for that much.
                     AfterWriteError::Wait => {
                         match Self::wait_room(file_like, socket, data.len() - sent).await {
-                            // `data` may be the caller's own memory (`theirs`),
-                            // looked at before the wait: it is asked again
-                            // after it, since what was mapped then need not be
-                            // now, and the next copy has no fault fixup.
-                            Ok(_) => match theirs.as_ref().map(|p| p.as_slice(data.len())) {
-                                Some(Err(_)) if sent > 0 => return Ok(sent),
-                                Some(Err(e)) => return Err(e.into()),
-                                _ => {}
-                            },
+                            // `data` is always a kernel copy now (`sendto`
+                            // copies the caller's buffer first, as `sendmsg`
+                            // always did), so nothing the caller unmaps
+                            // during the wait can be read through it.
+                            Ok(_) => {}
                             Err(_) if sent > 0 => return Ok(sent),
                             Err(e) => return Err(e),
                         }
@@ -1295,15 +1290,14 @@ impl Syscall<'_> {
         // space)); reporting `len` regardless makes the caller believe bytes it
         // never sent were delivered, silently truncating the stream.
         let mode = self.send_mode_for(&file_like, flags);
+        // Copied into the kernel first, as `sendmsg` copies its iovecs: the
+        // socket used to be handed a `'static` slice of the caller's memory,
+        // which a sibling thread could unmap while `send_all` waited for
+        // room (the recheck after the wait narrowed that, but could not close
+        // it). Fallible: `len` is the caller's.
+        let data = buf.read_array(len)?;
         let written = self
-            .send_all(
-                &file_like,
-                buf.as_slice(len)?,
-                endpoint,
-                mode,
-                Some(buf),
-                &mut Vec::new(),
-            )
+            .send_all(&file_like, &data, endpoint, mode, &mut Vec::new())
             .await?;
         Ok(written)
     }
@@ -1503,7 +1497,7 @@ impl Syscall<'_> {
         // to EAGAIN) delivers them once. On a socket that is not unix,
         // SCM_RIGHTS fails the whole `sendmsg` with `EINVAL`.
         let mode = self.send_mode_for(&file_like, flags);
-        self.send_all(&file_like, &data, endpoint, mode, None, &mut passed_fds)
+        self.send_all(&file_like, &data, endpoint, mode, &mut passed_fds)
             .await
     }
 
@@ -2117,7 +2111,8 @@ impl Syscall<'_> {
         if name_len == 0 || name_len > 253 {
             return Err(LxError::EINVAL);
         }
-        let hostname = name.as_str(name_len).map_err(|_| LxError::EINVAL)?;
+        let hostname = name.read_string(name_len).map_err(|_| LxError::EINVAL)?;
+        let hostname = hostname.as_str();
         let root_inode = dns_vfs_root().ok_or(LxError::ENOENT)?;
         // The questions go by the stack that runs as a process.
         let stack = linux_object::net::user_stack::machine();

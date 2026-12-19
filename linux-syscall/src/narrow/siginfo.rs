@@ -43,13 +43,13 @@ pub(crate) fn siginfo_get<P: Policy + Read>(
         return Ok(at.read()?);
     }
     let bytes: UserInPtr<u8> = at.as_addr().into();
-    // `as_slice` and not `read_array`: both run the same `check_len_for`, but
-    // the second allocates a `Vec` of 128 bytes that is then copied into the
-    // array the conversion takes --- an allocation and a second copy on every
-    // one of these calls, for a length that is fixed and known. Pointed out by
-    // Copilot on the #2420.
+    // `read_into` and not `read_array`: both run the same `check_len_for`,
+    // but the second allocates a `Vec` of 128 bytes that is then copied into
+    // the array the conversion takes --- an allocation and a second copy on
+    // every one of these calls, for a length that is fixed and known. Pointed
+    // out by Copilot on the #2420.
     let mut narrow = [0u8; SIGINFO_LEN];
-    narrow.copy_from_slice(bytes.as_slice(SIGINFO_LEN)?);
+    bytes.read_into(&mut narrow)?;
     Ok(SigInfo::from_i386_bytes(&narrow))
 }
 

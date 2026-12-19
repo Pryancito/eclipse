@@ -155,7 +155,7 @@ impl Syscall<'_> {
         optlen: usize,
     ) -> LxResult<Cow<'static, [u8]>> {
         if !self.narrow_abi() || opt_shape(level, optname) == OptShape::SameWidth {
-            return Ok(Cow::Borrowed(optval.as_slice(optlen)?));
+            return Ok(Cow::Owned(optval.read_array(optlen)?));
         }
         // `sock_set_timeout` refuses a buffer shorter than the structure it
         // is about to read, at whichever width that is. Eight here, so a

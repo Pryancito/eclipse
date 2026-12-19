@@ -258,8 +258,14 @@ impl<T, P: Policy> UserPtr<T, P> {
     /// Calculates the offset from a pointer.
     /// `count` is in units of `T`;
     /// e.g., a `count` of 3 represents a pointer offset of `3 * size_of::<T>()` bytes.
+    ///
+    /// Plain address arithmetic: nothing here says the result points into
+    /// the same mapping, or anywhere at all, so this is `wrapping_add`, not
+    /// `pointer::add` (whose precondition, staying inside one allocation,
+    /// a user address can never promise). Every access through the result
+    /// checks it as it would any other user pointer.
     pub fn add(&self, count: usize) -> Self {
-        Self(unsafe { self.0.add(count) }, PhantomData)
+        Self(self.0.wrapping_add(count), PhantomData)
     }
 
     // 返回指针对应的虚地址。
@@ -369,11 +375,88 @@ impl<T, P: Policy> UserPtr<T, P> {
     }
 }
 
+/// Copy `len` bytes from the user address `src` into kernel memory at `dst`
+/// through the fault-tolerant [`uaccess`](crate::uaccess) copy.
+///
+/// The checks in this module (`check_len_for` and friends) ask the address
+/// space whether the range is mapped and allows the access, and then
+/// something touches it. Between the two a sibling thread can `munmap` or
+/// `mprotect` it. A plain dereference there was a kernel page fault the
+/// user's address space would not resolve, which ended the machine; this
+/// copy's instructions are in the exception table, so the same race is
+/// [`Error::InvalidPointer`] -- `EFAULT` -- for the caller. A page that is
+/// merely not present yet (demand paging, CoW) is resolved and the copy
+/// carries on, as a plain access would have.
+///
+/// # Safety
+/// `dst` is valid for `len` bytes of writes.
+#[inline]
+unsafe fn copy_in(dst: *mut u8, src: usize, len: usize) -> Result<()> {
+    // SAFETY: the caller's.
+    unsafe { crate::uaccess::copy_from_user_raw(dst, src, len) }.map_err(|_| Error::InvalidPointer)
+}
+
+/// [`copy_in`] the other way: `len` bytes from kernel `src` to user `dst`.
+///
+/// # Safety
+/// `src` is valid for `len` bytes of reads.
+#[inline]
+unsafe fn copy_out(dst: usize, src: *const u8, len: usize) -> Result<()> {
+    #[cfg(all(not(feature = "libos"), feature = "uleak-scan"))]
+    dbg_scan_physmap_leak(
+        // SAFETY: the caller's.
+        unsafe { core::slice::from_raw_parts(src, len) },
+        dst,
+        "copy_out",
+    );
+    // SAFETY: the caller's.
+    unsafe { crate::uaccess::copy_to_user_raw(dst, src, len) }.map_err(|_| Error::InvalidPointer)
+}
+
+impl<T, P: Policy> UserPtr<T, P> {
+    /// Copy `count` elements from here into `dst`, with no check first: the
+    /// copy itself answers [`Error::InvalidPointer`] for a range that is not
+    /// there. For callers that checked the range (or the page) already.
+    ///
+    /// # Safety
+    /// `dst` is valid for `count` elements of writes, and any bit pattern
+    /// the user leaves there is a valid `T` (every `T` this module copies is
+    /// plain data).
+    #[inline]
+    unsafe fn copy_to_kernel(&self, dst: *mut T, count: usize) -> Result<()> {
+        let bytes = count
+            .checked_mul(core::mem::size_of::<T>())
+            .ok_or(Error::InvalidLength)?;
+        // SAFETY: the caller's.
+        unsafe { copy_in(dst as *mut u8, self.0 as usize, bytes) }
+    }
+
+    /// One `T` copied out of user memory, unchecked as
+    /// [`copy_to_kernel`](Self::copy_to_kernel).
+    #[inline]
+    fn copy_one(&self) -> Result<T> {
+        let mut v = core::mem::MaybeUninit::<T>::uninit();
+        // SAFETY: `v` holds one `T`; on success every byte was written.
+        unsafe {
+            self.copy_to_kernel(v.as_mut_ptr(), 1)?;
+            Ok(v.assume_init())
+        }
+    }
+}
+
 impl<T, P: Read> UserPtr<T, P> {
     // 取出指针值的引用（不要用于小于 8 字节的类型）。
-    /// Converts to reference.
+    /// Converts to reference, with **no** check at all.
+    ///
+    /// # Safety
+    /// This is a Rust reference to memory the user owns: nothing checked
+    /// that it is mapped, in the user half or even non-null, and the user
+    /// can unmap it or change it while the reference lives (which is
+    /// undefined behaviour for a `&T`). Use [`read`](Self::read), which
+    /// copies. The caller must know the memory is the kernel's to borrow
+    /// for `'static` -- in practice, never; nothing in the tree calls this.
     #[allow(clippy::should_implement_trait)]
-    pub fn as_ref(&self) -> &'static T {
+    pub unsafe fn as_ref(&self) -> &'static T {
         unsafe { &*self.0 }
     }
 
@@ -381,9 +464,13 @@ impl<T, P: Read> UserPtr<T, P> {
     // 指针所指的值保持不变。
     /// Reads the value from `self` without moving it.
     /// This leaves the memory in self unchanged.
+    ///
+    /// A copy through [`uaccess`](crate::uaccess): a page the user unmaps
+    /// or protects after the check is [`Error::InvalidPointer`], not a
+    /// kernel page fault.
     pub fn read(&self) -> Result<T> {
         self.check_len_for(1, MMUFlags::READ)?;
-        Ok(unsafe { self.0.read() })
+        self.copy_one()
     }
 
     /// [`read`](Self::read) with **no** alignment requirement, which is
@@ -395,7 +482,9 @@ impl<T, P: Read> UserPtr<T, P> {
     /// accepts. See `linux_syscall::narrow`.
     pub fn read_unaligned(&self) -> Result<T> {
         self.check_len_for_unaligned(1, MMUFlags::READ)?;
-        Ok(unsafe { self.0.read_unaligned() })
+        // A byte copy has no alignment requirement on the user side, and
+        // lands in a properly aligned `MaybeUninit` on ours.
+        self.copy_one()
     }
 
     // 和读取一样，
@@ -411,8 +500,20 @@ impl<T, P: Read> UserPtr<T, P> {
     }
 
     // 构造一个从指针指向开始，长度为 `len` 的切片。
-    /// Forms a slice from a user pointer and a `len`.
-    pub fn as_slice(&self, len: usize) -> Result<&'static [T]> {
+    /// Forms a slice from a user pointer and a `len`: a Rust reference
+    /// **into user memory**, checked once.
+    ///
+    /// # Safety
+    /// The check is a snapshot. The slice is `'static` and nothing pins the
+    /// mapping behind it: a sibling thread can unmap it (and the next read
+    /// through the slice is a kernel page fault with no fixup), remap
+    /// something else there, or write it while the kernel reads (a data
+    /// race on a `&[T]`). The caller must guarantee none of that can happen
+    /// for as long as the slice is used -- the memory is not the user's
+    /// (the libos host tests), or the process cannot run. Everything else
+    /// copies: [`read_array`](Self::read_array),
+    /// [`read_into`](Self::read_into).
+    pub unsafe fn as_slice(&self, len: usize) -> Result<&'static [T]> {
         if len == 0 {
             Ok(&[])
         } else {
@@ -442,20 +543,47 @@ impl<T, P: Read> UserPtr<T, P> {
             // when it does not fit, and that is a kernel panic.
             let mut ret = Vec::<T>::new();
             ret.try_reserve_exact(len).map_err(|_| Error::NoMemory)?;
+            // SAFETY: the spare capacity holds `len` elements; the length is
+            // set only once every byte of them was copied.
             unsafe {
+                self.copy_to_kernel(ret.as_mut_ptr(), len)?;
                 ret.set_len(len);
-                ret.as_mut_ptr().copy_from_nonoverlapping(self.0, len);
             }
             Ok(ret)
         }
+    }
+
+    /// Copy `dst.len()` elements from here into `dst`: the safe
+    /// replacement of [`as_slice`](Self::as_slice) for a caller that has a
+    /// kernel buffer to fill. Checked as [`read_array`](Self::read_array),
+    /// and a range the user unmaps after the check is
+    /// [`Error::InvalidPointer`]; `dst` is then partly written.
+    pub fn read_into(&self, dst: &mut [T]) -> Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        self.check_len_for(dst.len(), MMUFlags::READ)?;
+        // SAFETY: `dst` is ours and holds `dst.len()` `T`s.
+        unsafe { self.copy_to_kernel(dst.as_mut_ptr(), dst.len()) }
     }
 }
 
 impl<P: Read> UserPtr<u8, P> {
     // 构造一个从指针指向开始，长度为 `len` 的字符切片。
     /// Forms an utf-8 string slice from a user pointer and a `len`.
-    pub fn as_str(&self, len: usize) -> Result<&'static str> {
-        core::str::from_utf8(self.as_slice(len)?).map_err(|_| Error::InvalidUtf8)
+    ///
+    /// # Safety
+    /// As [`as_slice`](UserPtr::as_slice). Use
+    /// [`read_string`](Self::read_string), which copies.
+    pub unsafe fn as_str(&self, len: usize) -> Result<&'static str> {
+        // SAFETY: the caller's.
+        core::str::from_utf8(unsafe { self.as_slice(len)? }).map_err(|_| Error::InvalidUtf8)
+    }
+
+    /// The `len` bytes from here, copied, as a UTF-8 [`String`]:
+    /// [`Error::InvalidUtf8`] when they are not.
+    pub fn read_string(&self, len: usize) -> Result<String> {
+        String::from_utf8(self.read_array(len)?).map_err(|_| Error::InvalidUtf8)
     }
 
     // 从一个 C 风格的零结尾字符串构造一个字符切片。
@@ -477,22 +605,55 @@ impl<P: Read> UserPtr<u8, P> {
     /// a message queue name): bytes that are not UTF-8 are
     /// [`Error::InvalidUtf8`]. A pathname is not text but bytes, and is read
     /// with [`as_c_path`](Self::as_c_path).
-    pub fn as_c_str(&self) -> Result<&'static str> {
+    ///
+    /// The string is copied (see [`as_c_bytes`](Self::as_c_bytes)): what
+    /// comes back is the kernel's, and the user changing or unmapping the
+    /// memory afterwards changes nothing in it.
+    pub fn as_c_str(&self) -> Result<String> {
         let bytes = self.as_c_bytes()?;
-        core::str::from_utf8(bytes).map_err(|_| Error::InvalidUtf8)
+        String::from_utf8(bytes).map_err(|_| Error::InvalidUtf8)
     }
 
     /// The bytes of a zero-terminated string, without the NUL, scanned as
-    /// [`as_c_str`](Self::as_c_str) describes.
-    pub fn as_c_bytes(&self) -> Result<&'static [u8]> {
-        for i in 0..MAX_C_STR_LEN {
-            let at = self.add(i);
-            if at.starts_a_page(i) {
+    /// [`as_c_str`](Self::as_c_str) describes, **copied** into the kernel:
+    /// Linux's `strncpy_from_user`.
+    ///
+    /// The scan used to dereference each byte in place and then hand back a
+    /// `'static` slice of the user's memory, which the user could unmap or
+    /// rewrite under the kernel after the check (a `'static` reference that
+    /// dangles, and a name that changes between the lookup and its use).
+    /// Now it copies in pieces that never cross a page, through the
+    /// fault-tolerant copy, so a page unmapped mid-scan is
+    /// [`Error::InvalidPointer`] and the bytes returned are the ones looked
+    /// at.
+    pub fn as_c_bytes(&self) -> Result<Vec<u8>> {
+        /// Bytes copied per step. Small, because most strings are paths of
+        /// a few dozen bytes and the copy of what follows the NUL is waste.
+        const CHUNK: usize = 128;
+        let base = self.0 as usize;
+        let mut out: Vec<u8> = Vec::new();
+        let mut buf = [0u8; CHUNK];
+        let mut off = 0usize;
+        while off < MAX_C_STR_LEN {
+            let at: UserPtr<u8, P> = UserPtr::from(base.wrapping_add(off));
+            if at.starts_a_page(off) {
                 at.check_len_for(1, MMUFlags::READ)?;
             }
-            if unsafe { *at.0 } == 0 {
-                return self.as_slice(i);
+            let addr = at.0 as usize;
+            let to_page_end = PAGE_SIZE - (addr % PAGE_SIZE);
+            let n = CHUNK.min(to_page_end).min(MAX_C_STR_LEN - off);
+            // SAFETY: `buf` holds `CHUNK >= n` bytes. The page was checked
+            // when the scan reached it; the copy is fault-tolerant anyway.
+            unsafe { at.copy_to_kernel(buf.as_mut_ptr(), n)? };
+            let piece = &buf[..n];
+            let nul = piece.iter().position(|&b| b == 0);
+            let take = nul.unwrap_or(n);
+            out.try_reserve(take).map_err(|_| Error::NoMemory)?;
+            out.extend_from_slice(&piece[..take]);
+            if nul.is_some() {
+                return Ok(out);
             }
+            off += n;
         }
         Err(Error::InvalidLength)
     }
@@ -506,8 +667,23 @@ impl<P: Read> UserPtr<u8, P> {
     /// nothing changes for it. This used to be `as_c_str`, and every name
     /// that was not UTF-8 was `EINVAL`: `tar` could not make the Latin-1 file
     /// of an old archive, and nobody could `rm` one that was already there.
+    ///
+    /// Copied, as [`as_c_bytes`](Self::as_c_bytes): always
+    /// [`Cow::Owned`].
     pub fn as_c_path(&self) -> Result<Cow<'static, str>> {
-        Ok(crate::user_path::bytes_to_path(self.as_c_bytes()?))
+        let bytes = self.as_c_bytes()?;
+        // `bytes_to_path` borrows a name it leaves as it is: then the copy
+        // already holds it, and is handed over rather than copied again.
+        let escaped = match crate::user_path::bytes_to_path(&bytes) {
+            Cow::Owned(s) => Some(s),
+            Cow::Borrowed(_) => None,
+        };
+        Ok(Cow::Owned(match escaped {
+            Some(s) => s,
+            // Borrowed means valid UTF-8 kept byte for byte.
+            None => String::from_utf8(bytes)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+        }))
     }
 }
 
@@ -604,12 +780,14 @@ impl<P: 'static + Read> UserPtr<UserPtr<u8, P>, P> {
             if at.starts_a_page(i) {
                 at.check_len_for(1, MMUFlags::READ)?;
             }
-            let sptr = unsafe { at.0.read() };
+            // Copied: the page was checked as the walk reached it, and a
+            // page unmapped since is `EFAULT` from the copy.
+            let sptr = at.copy_one()?;
             if sptr.is_null() {
                 return Ok(result);
             }
             copy_arg(
-                sptr.as_c_bytes()?,
+                &sptr.as_c_bytes()?,
                 core::mem::size_of::<usize>(),
                 budget,
                 &mut result,
@@ -654,12 +832,12 @@ impl<P: 'static + Read> UserPtr<UserPtr<u8, P>, P> {
             if at.starts_a_page(i) {
                 at.check_len_for(1, MMUFlags::READ)?;
             }
-            let sptr = unsafe { at.0.read() };
+            let sptr = at.copy_one()?;
             if sptr == 0 {
                 return Ok(result);
             }
             let string: UserPtr<u8, P> = UserPtr::from(sptr as usize);
-            copy_arg(string.as_c_bytes()?, 4, budget, &mut result)?;
+            copy_arg(&string.as_c_bytes()?, 4, budget, &mut result)?;
         }
         Err(Error::InvalidLength)
     }
@@ -670,21 +848,28 @@ impl<T, P: Write> UserPtr<T, P> {
     // 旧的值直接被覆盖，不会调用释放逻辑。
     /// Overwrites a memory location with the given `value`
     /// **without** reading or dropping the old value.
+    ///
+    /// A copy through [`uaccess`](crate::uaccess), as [`read`](UserPtr::read):
+    /// a page the user unmaps or write-protects after the check is
+    /// [`Error::InvalidPointer`].
     pub fn write(&mut self, value: T) -> Result<()> {
         self.check_len_for(1, MMUFlags::WRITE)?;
-        #[cfg(all(not(feature = "libos"), feature = "uleak-scan"))]
-        dbg_scan_physmap_leak(
-            unsafe {
-                core::slice::from_raw_parts(
-                    &value as *const T as *const u8,
-                    core::mem::size_of::<T>(),
-                )
-            },
-            self.0 as usize,
-            "write",
-        );
-        unsafe { self.0.write(value) };
-        Ok(())
+        self.copy_one_out(value)
+    }
+
+    /// `value`'s bytes copied here, unchecked; the value is moved into user
+    /// memory, so it is not dropped here (as `pointer::write`).
+    #[inline]
+    fn copy_one_out(&mut self, value: T) -> Result<()> {
+        let value = core::mem::ManuallyDrop::new(value);
+        // SAFETY: `value` is one live `T` on our stack.
+        unsafe {
+            copy_out(
+                self.0 as usize,
+                &*value as *const T as *const u8,
+                core::mem::size_of::<T>(),
+            )
+        }
     }
 
     /// [`write`](Self::write) with **no** alignment requirement, which is
@@ -692,19 +877,7 @@ impl<T, P: Write> UserPtr<T, P> {
     /// [`read_unaligned`](UserPtr::read_unaligned); see it for why.
     pub fn write_unaligned(&mut self, value: T) -> Result<()> {
         self.check_len_for_unaligned(1, MMUFlags::WRITE)?;
-        #[cfg(all(not(feature = "libos"), feature = "uleak-scan"))]
-        dbg_scan_physmap_leak(
-            unsafe {
-                core::slice::from_raw_parts(
-                    &value as *const T as *const u8,
-                    core::mem::size_of::<T>(),
-                )
-            },
-            self.0 as usize,
-            "write_unaligned",
-        );
-        unsafe { self.0.write_unaligned(value) };
-        Ok(())
+        self.copy_one_out(value)
     }
 
     /// The checks [`write`](Self::write) makes before its store, without the
@@ -722,7 +895,14 @@ impl<T, P: Write> UserPtr<T, P> {
     /// run: the counterpart of [`as_slice`](UserPtr::as_slice), for a
     /// caller that writes many small pieces into one region and would
     /// otherwise pay [`write_array`](Self::write_array)'s check for each.
-    pub fn as_mut_slice(&mut self, len: usize) -> Result<&'static mut [T]> {
+    ///
+    /// # Safety
+    /// As [`as_slice`](UserPtr::as_slice), and worse: a store through the
+    /// slice after the user unmapped or write-protected the page is a
+    /// kernel page fault, and one after the user remapped it lands in the
+    /// new mapping. Write into a kernel buffer and
+    /// [`write_array`](Self::write_array) it instead.
+    pub unsafe fn as_mut_slice(&mut self, len: usize) -> Result<&'static mut [T]> {
         if len == 0 {
             Ok(&mut [])
         } else {
@@ -768,20 +948,13 @@ impl<T, P: Write> UserPtr<T, P> {
     pub fn write_array(&mut self, values: &[T]) -> Result<()> {
         if !values.is_empty() {
             self.check_len_for(values.len(), MMUFlags::WRITE)?;
-            #[cfg(all(not(feature = "libos"), feature = "uleak-scan"))]
-            dbg_scan_physmap_leak(
-                unsafe {
-                    core::slice::from_raw_parts(
-                        values.as_ptr() as *const u8,
-                        core::mem::size_of_val(values),
-                    )
-                },
-                self.0 as usize,
-                "write_array",
-            );
+            // SAFETY: `values` is ours.
             unsafe {
-                self.0
-                    .copy_from_nonoverlapping(values.as_ptr(), values.len())
+                copy_out(
+                    self.0 as usize,
+                    values.as_ptr() as *const u8,
+                    core::mem::size_of_val(values),
+                )?
             };
         }
         Ok(())
@@ -794,10 +967,13 @@ impl<P: Write> UserPtr<u8, P> {
     pub fn write_cstring(&mut self, s: &str) -> Result<()> {
         let bytes = s.as_bytes();
         // +1: the NUL below is written past the array, so it must be bounded too.
-        self.check_len_for(bytes.len() + 1, MMUFlags::WRITE)?;
-        self.write_array(bytes)?;
-        unsafe { self.0.add(bytes.len()).write(0) };
-        Ok(())
+        let with_nul = bytes.len().checked_add(1).ok_or(Error::InvalidLength)?;
+        self.check_len_for(with_nul, MMUFlags::WRITE)?;
+        // SAFETY: both sources are ours.
+        unsafe {
+            copy_out(self.0 as usize, bytes.as_ptr(), bytes.len())?;
+            copy_out(self.0 as usize + bytes.len(), [0u8].as_ptr(), 1)
+        }
     }
 }
 
@@ -988,10 +1164,17 @@ impl<P: Policy> IoVecs<P> {
 }
 
 impl<P: Read> IoVecs<P> {
+    /// The whole gathered stream, copied into one kernel buffer, asked for
+    /// fallibly (its size is the caller's).
     pub fn read_to_vec(&self) -> Result<Vec<u8>> {
+        let total = self.total_len();
         let mut buf = Vec::new();
+        buf.try_reserve_exact(total).map_err(|_| Error::NoMemory)?;
+        buf.resize(total, 0);
+        let mut at = 0;
         for vec in self.vec.iter() {
-            buf.extend_from_slice(vec.ptr.as_slice(vec.len)?);
+            vec.ptr.read_into(&mut buf[at..at + vec.len])?;
+            at += vec.len;
         }
         Ok(buf)
     }
@@ -1017,8 +1200,7 @@ impl<P: Read> IoVecs<P> {
                 continue;
             }
             let n = (vec.len - skip).min(buf.len() - copied);
-            let src = vec.ptr.add(skip).as_slice(n)?;
-            buf[copied..copied + n].copy_from_slice(src);
+            vec.ptr.add(skip).read_into(&mut buf[copied..copied + n])?;
             copied += n;
             skip = 0;
         }
@@ -1076,7 +1258,13 @@ impl<P: Policy> IoVec<P> {
         self.ptr.check()
     }
 
-    pub fn as_slice(&self) -> Result<&[u8]> {
+    /// The buffer as a slice of user memory, **unchecked**.
+    ///
+    /// # Safety
+    /// Nothing checks that the range is mapped or in the user half, and
+    /// nothing keeps it so; see [`UserPtr::as_slice`]. Copy with
+    /// [`IoVecs::read_bytes_at`] / [`IoVecs::write_from_buf`] instead.
+    pub unsafe fn as_slice(&self) -> Result<&[u8]> {
         if self.len == 0 {
             Ok(&[])
         } else if !self.ptr.is_null() {
@@ -1086,7 +1274,11 @@ impl<P: Policy> IoVec<P> {
         }
     }
 
-    pub fn as_mut_slice(&mut self) -> Result<&mut [u8]> {
+    /// [`as_slice`](Self::as_slice) for writing.
+    ///
+    /// # Safety
+    /// As [`as_slice`](Self::as_slice).
+    pub unsafe fn as_mut_slice(&mut self) -> Result<&mut [u8]> {
         if self.len == 0 {
             Ok(&mut [])
         } else if !self.ptr.is_null() {
@@ -1162,11 +1354,14 @@ pub fn try_read_u32(vaddr: VirtAddr) -> Option<u32> {
 ///
 /// `vaddr` must be a 4-byte-aligned address the caller has already validated
 /// as readable in the current address space.
+///
+/// On bare metal this is [`uaccess::read_u32`](crate::uaccess::read_u32):
+/// a user-half word read through the exception table, so a page that is gone
+/// is `None` here too. It used to be a plain load of whatever `vaddr` named,
+/// from a safe function (MK-04).
 #[cfg(not(feature = "libos"))]
 pub fn try_read_u32(vaddr: VirtAddr) -> Option<u32> {
-    use core::sync::atomic::{AtomicU32, Ordering};
-    // SAFETY: the caller validated the address; see above.
-    Some(unsafe { (*(vaddr as *const AtomicU32)).load(Ordering::SeqCst) })
+    crate::uaccess::read_u32(vaddr).ok()
 }
 
 #[cfg(all(test, feature = "libos"))]
@@ -1504,16 +1699,15 @@ mod tests {
         init_handler();
         let mut dst = alloc::vec![0u8; 16];
         let mut p = UserOutPtr::<u8>::from(dst.as_mut_ptr() as usize);
-        let run = p.as_mut_slice(16).unwrap();
+        let run = unsafe { p.as_mut_slice(16) }.unwrap();
         run[3..6].copy_from_slice(b"abc");
         assert_eq!(&dst[2..7], b"\0abc\0");
         // Nothing to write is legal, and asks nothing of the pointer.
-        assert!(UserOutPtr::<u8>::from(0)
-            .as_mut_slice(0)
+        assert!(unsafe { UserOutPtr::<u8>::from(0).as_mut_slice(0) }
             .unwrap()
             .is_empty());
         // A null pointer is refused as any write through it is.
-        assert!(UserOutPtr::<u8>::from(0).as_mut_slice(1).is_err());
+        assert!(unsafe { UserOutPtr::<u8>::from(0).as_mut_slice(1) }.is_err());
     }
 
     #[test]
@@ -1522,11 +1716,13 @@ mod tests {
         let src: Vec<u32> = (0..16).collect();
         let p = UserInPtr::<u32>::from(src.as_ptr() as usize);
         assert_eq!(p.read_array(4).unwrap(), [0, 1, 2, 3]);
-        assert_eq!(p.add(12).as_slice(4).unwrap(), &[12, 13, 14, 15]);
+        assert_eq!(unsafe { p.add(12).as_slice(4) }.unwrap(), &[12, 13, 14, 15]);
         // A zero-length read is legal and allocates nothing, even though the
         // pointer is never checked on that path.
         assert!(p.read_array(0).unwrap().is_empty());
-        assert!(UserInPtr::<u32>::from(0).as_slice(0).unwrap().is_empty());
+        assert!(unsafe { UserInPtr::<u32>::from(0).as_slice(0) }
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1583,10 +1779,10 @@ mod tests {
         assert_eq!(&*crate::user_path::path_to_bytes(&path), b"/tmp/caf\xe9");
         let good = b"/tmp/a\0";
         let p = UserInPtr::<u8>::from(good.as_ptr() as usize);
-        assert!(matches!(
-            p.as_c_path().unwrap(),
-            alloc::borrow::Cow::Borrowed("/tmp/a")
-        ));
+        // A copy, valid or not (MK-04): never a borrow of the user's bytes.
+        let path = p.as_c_path().unwrap();
+        assert_eq!(path, "/tmp/a");
+        assert!(matches!(path, alloc::borrow::Cow::Owned(_)));
     }
 
     /// `execve` takes any bytes in `argv` and `envp` (`copy_strings`), and
@@ -1968,7 +2164,9 @@ mod tests {
         // wrong.
         init_handler();
         assert!(UserInPtr::<u8>::from(0).read_array(0).unwrap().is_empty());
-        assert!(UserInPtr::<u8>::from(0).as_slice(0).unwrap().is_empty());
+        assert!(unsafe { UserInPtr::<u8>::from(0).as_slice(0) }
+            .unwrap()
+            .is_empty());
         // Not even the alignment matters with no elements to align.
         assert!(UserInPtr::<u64>::from(1).read_array(0).is_ok());
     }
@@ -2024,6 +2222,9 @@ mod tests {
 
 #[cfg(test)]
 mod access_tests;
+
+#[cfg(all(test, feature = "libos"))]
+mod copy_tests;
 
 #[cfg(kani)]
 mod kani_proofs;
@@ -2216,7 +2417,7 @@ mod benches {
     fn bench_as_slice(b: &mut Bencher, bytes: usize) {
         init_handler();
         let ptr = user_buf(bytes);
-        b.iter(|| black_box(black_box(&ptr).as_slice(black_box(bytes))));
+        b.iter(|| black_box(unsafe { black_box(&ptr).as_slice(black_box(bytes)) }));
     }
 
     #[bench]
@@ -2308,7 +2509,7 @@ mod benches {
     fn as_str_of_256_bytes_with_the_length_known(b: &mut Bencher) {
         init_handler();
         let ptr = user_c_str(256);
-        b.iter(|| black_box(black_box(&ptr).as_str(black_box(256))));
+        b.iter(|| black_box(unsafe { black_box(&ptr).as_str(black_box(256)) }));
     }
 
     /// `execve`'s `argv`: a user array of pointers to C strings, each one

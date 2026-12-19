@@ -76,6 +76,84 @@ pub(super) const LENT_LIMIT_SHIFT: usize = 8;
 /// a turn brings unless the card is in the middle of a burst.
 const BURST_ROOM: usize = 32;
 
+/// Where [`LentCard::given`] finds the frames to send: the borrower's window
+/// ([`UserWindow`]), or a kernel buffer standing for it in the tests.
+pub(super) trait Window {
+    /// Copy `out.len()` bytes from `start` into the window into `out`:
+    /// `false` when they are not all there.
+    fn copy(&self, start: usize, out: &mut [u8]) -> bool;
+}
+
+impl Window for [u8] {
+    fn copy(&self, start: usize, out: &mut [u8]) -> bool {
+        match start
+            .checked_add(out.len())
+            .and_then(|end| self.get(start..end))
+        {
+            Some(from) => {
+                out.copy_from_slice(from);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+impl Window for Vec<u8> {
+    fn copy(&self, start: usize, out: &mut [u8]) -> bool {
+        self.as_slice().copy(start, out)
+    }
+}
+
+/// The borrower's window, `len` bytes at `base` in its memory, checked
+/// (mapped, and allowing the access) once a call as before.
+///
+/// It used to be taken as a `'static` slice of that memory, read and written
+/// in place for the rest of the call: a sibling thread that unmapped it in
+/// between made the next frame copy a kernel page fault. The check is kept,
+/// so a window that is not there still sends nothing, and each frame is then
+/// copied with `kernel_hal::uaccess`, whose fault is a frame not had (a
+/// `false` here) rather than a fault the kernel cannot take.
+pub(super) struct UserWindow {
+    base: usize,
+    len: usize,
+}
+
+impl UserWindow {
+    /// The window, when all `len` bytes of it may be read (`write` false)
+    /// or written (`write` true) now.
+    fn checked(base: usize, len: usize, write: bool) -> Option<Self> {
+        let ok = if write {
+            kernel_hal::user::user_range_ok_to_write(base, len)
+        } else {
+            kernel_hal::user::user_range_ok(base, len)
+        };
+        (ok && base != 0).then_some(Self { base, len })
+    }
+
+    /// Copy `from` into the window at `start`: `false` when it does not
+    /// fit or the page went away.
+    fn put(&self, start: usize, from: &[u8]) -> bool {
+        match start.checked_add(from.len()) {
+            Some(end) if end <= self.len => {
+                kernel_hal::uaccess::copy_to_user(self.base + start, from).is_ok()
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Window for UserWindow {
+    fn copy(&self, start: usize, out: &mut [u8]) -> bool {
+        match start.checked_add(out.len()) {
+            Some(end) if end <= self.len => {
+                kernel_hal::uaccess::copy_from_user(out, self.base + start).is_ok()
+            }
+            _ => false,
+        }
+    }
+}
+
 /// The most receive slots a window is taken with, as the stack's port has
 /// it.
 const MAX_RX_SLOTS: usize = 1024;
@@ -231,7 +309,11 @@ impl LentCard {
     /// goes to the card now when nothing waits before it
     /// ([`send_now`](Self::send_now)), and waits, copied, when it cannot. A
     /// message that means nothing is dropped.
-    pub(super) fn given(&self, (op, slot, len, off): (u32, u32, u32, u32), window: Option<&[u8]>) {
+    pub(super) fn given<W: Window + ?Sized>(
+        &self,
+        (op, slot, len, off): (u32, u32, u32, u32),
+        window: Option<&W>,
+    ) {
         let at = slot as usize;
         match op {
             OP_RX => {
@@ -267,12 +349,18 @@ impl LentCard {
                     }
                 }
                 let start = (self.rx_slots + at) * SLOT + off;
-                let Some(frame) = window.and_then(|window| window.get(start..start + len)) else {
+                // Copied out of the window first: the window is the
+                // borrower's memory, which a sibling thread can unmap while
+                // the card reads the frame. One slot at most (checked above).
+                let mut here = [0u8; SLOT];
+                let frame = &mut here[..len];
+                if !window.is_some_and(|window| window.copy(start, frame)) {
                     // Nothing could be read there, so nothing is sent: the
                     // slot goes back all the same.
                     self.state.lock().tx_done.push_back(slot);
                     return;
-                };
+                }
+                let frame = &*frame;
                 if !self.send_now(slot, frame) {
                     self.state
                         .lock()
@@ -571,11 +659,11 @@ pub(super) fn give_then(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult<Turn
         let mut here = [0u8; OUT_HERE * NET_MSG];
         let more;
         let bytes: &[u8] = if give <= OUT_HERE {
-            let said = UserInPtr::<u8>::from(msgs)
-                .as_slice(give * NET_MSG)
+            let said = &mut here[..give * NET_MSG];
+            UserInPtr::<u8>::from(msgs)
+                .read_into(said)
                 .map_err(|_| ZxError::INVALID_ARGS)?;
-            here[..said.len()].copy_from_slice(said);
-            &here[..said.len()]
+            said
         } else {
             more = UserInPtr::<u8>::from(msgs)
                 .read_array(give * NET_MSG)
@@ -584,11 +672,9 @@ pub(super) fn give_then(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult<Turn
         };
         // The whole window, looked at once for the call. A window that is
         // not all there sends nothing, and every slot comes back.
-        let window = UserInPtr::<u8>::from(card.window)
-            .as_slice(card.slots() * SLOT)
-            .ok();
+        let window = UserWindow::checked(card.window, card.slots() * SLOT, false);
         for m in bytes.as_chunks::<NET_MSG>().0 {
-            card.given(decode(m), window);
+            card.given(decode(m), window.as_ref());
         }
         card.flush();
         card.tell();
@@ -706,22 +792,14 @@ impl Turn {
             // them, and only when it may put a frame there.
             let mut slots = None;
             if frames {
-                slots = UserOutPtr::<u8>::from(self.card.window)
-                    .as_mut_slice(self.card.rx_slots * SLOT)
-                    .ok();
+                slots = UserWindow::checked(self.card.window, self.card.rx_slots * SLOT, true);
             }
             while out.len() < self.room * NET_MSG {
                 match self.card.next(frames) {
                     Some(Answer::Sent(slot)) => out.push(encode(OP_TX, slot, 0, 0)),
                     Some(Answer::Frame(slot, frame)) => {
                         let at = slot as usize * SLOT;
-                        let place = slots
-                            .as_deref_mut()
-                            .and_then(|slots| slots.get_mut(at..at + frame.len()));
-                        let put = place.is_some();
-                        if let Some(place) = place {
-                            place.copy_from_slice(&frame);
-                        }
+                        let put = slots.as_ref().is_some_and(|slots| slots.put(at, &frame));
                         if !put {
                             self.card.unheld(slot);
                             self.card.tell();

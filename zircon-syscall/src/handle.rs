@@ -76,9 +76,8 @@ impl Syscall<'_> {
         // open while the caller, told the call failed, had no way to know
         // which ones.
         let values: alloc::vec::Vec<HandleValue> = handles
-            .as_slice(num_handles)?
-            .iter()
-            .copied()
+            .read_array(num_handles)?
+            .into_iter()
             .filter(|&value| value != INVALID_HANDLE)
             .collect();
         proc.remove_handles(&values).map(drop)

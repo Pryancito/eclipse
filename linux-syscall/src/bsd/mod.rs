@@ -658,7 +658,7 @@ impl Syscall<'_> {
             Ok(s) => s,
             Err(e) => return BsdRet::err(errno::lx_to_freebsd(LxError::from(e))),
         };
-        let mib = match sysctl::name_to_mib(name) {
+        let mib = match sysctl::name_to_mib(&name) {
             Some(m) => m,
             None => return BsdRet::err(consts::errno::ENOENT),
         };

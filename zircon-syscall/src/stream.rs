@@ -63,13 +63,14 @@ fn stream_full(error: ZxError, written: usize) -> ZxResult {
 ///
 /// `write` gets each iovec's bytes and the bytes written before it, which is
 /// the distance from the gather's starting offset.
-fn write_gather<'a>(
-    iovecs: impl Iterator<Item = ZxResult<&'a [u8]>>,
+fn write_gather<B: AsRef<[u8]>>(
+    iovecs: impl Iterator<Item = ZxResult<B>>,
     mut write: impl FnMut(&[u8], usize) -> ZxResult<usize>,
 ) -> ZxResult<usize> {
     let mut written = 0;
     for data in iovecs {
         let data = data?;
+        let data = data.as_ref();
         let count = match write(data, written) {
             Ok(count) => count,
             Err(error) => {
@@ -103,21 +104,94 @@ fn write_gather<'a>(
 /// length, both the caller's, so an offset near the top of the address space
 /// wrapped: a panic where the build has overflow checks, and elsewhere a
 /// scatter whose later buffers were served from wherever the wrap landed.
+#[cfg(test)]
 fn read_gather<'a>(
     buffers: impl Iterator<Item = ZxResult<&'a mut [u8]>>,
+    read: impl FnMut(&mut [u8], usize) -> ZxResult<usize>,
+) -> ZxResult<usize> {
+    read_gather_into(buffers, read, |_, _| Ok(()))
+}
+
+/// [`read_gather`] that hands each buffer, with the bytes `read` put in it,
+/// to `commit` before moving on: the scatter of a syscall reads into a
+/// kernel bounce buffer and `commit` copies it out to the caller.
+fn read_gather_into<B: AsMut<[u8]>>(
+    buffers: impl Iterator<Item = ZxResult<B>>,
     mut read: impl FnMut(&mut [u8], usize) -> ZxResult<usize>,
+    mut commit: impl FnMut(B, usize) -> ZxResult,
 ) -> ZxResult<usize> {
     let mut done = 0;
     for buffer in buffers {
-        let buffer = buffer?;
-        let want = buffer.len();
-        let count = read(buffer, done)?;
+        let mut buffer = buffer?;
+        let want = buffer.as_mut().len();
+        let count = read(buffer.as_mut(), done)?;
+        commit(buffer, count)?;
         done = done.checked_add(count).ok_or(ZxError::OUT_OF_RANGE)?;
         if count < want {
             break;
         }
     }
     Ok(done)
+}
+
+/// Bytes a gather or scatter moves through kernel memory at a time.
+const BOUNCE: usize = 64 * 1024;
+
+/// The user ranges of `data`, in order, cut into pieces of at most
+/// [`BOUNCE`] bytes.
+///
+/// The gather and the scatter used to hand the stream `'static` slices of
+/// the caller's memory (`IoVec::as_slice`), checked once before the loop and
+/// read or written in place: a sibling thread that unmapped a buffer in
+/// between made the copy a kernel page fault. They now go through kernel
+/// pieces copied with `uaccess` (a fault is `INVALID_ARGS`), and the pieces
+/// keep that copy bounded whatever length the caller named. Cutting an iovec
+/// changes nothing a gather answers: a write or read cut short ends the
+/// whole gather at that point either way, and the offset `write`/`read` get
+/// is the running total, which is the same.
+fn pieces<P: kernel_hal::user::Policy>(
+    data: &kernel_hal::user::IoVecs<P>,
+) -> impl Iterator<Item = (usize, usize)> + '_ {
+    data.iter().flat_map(|v| {
+        let (addr, len) = (v.addr(), v.len());
+        (0..len.div_ceil(BOUNCE)).map(move |i| {
+            let at = i * BOUNCE;
+            (addr.wrapping_add(at), (len - at).min(BOUNCE))
+        })
+    })
+}
+
+/// One piece of a gather, copied in.
+fn gather_piece((addr, len): (usize, usize)) -> ZxResult<alloc::vec::Vec<u8>> {
+    UserInPtr::<u8>::from(addr)
+        .read_array(len)
+        .map_err(ZxError::from)
+}
+
+/// One piece of a scatter: a kernel buffer to read into, and where it goes.
+struct Bounce {
+    buf: alloc::vec::Vec<u8>,
+    to: usize,
+}
+
+impl AsMut<[u8]> for Bounce {
+    fn as_mut(&mut self) -> &mut [u8] {
+        &mut self.buf
+    }
+}
+
+fn scatter_piece((addr, len): (usize, usize)) -> ZxResult<Bounce> {
+    let mut buf = alloc::vec::Vec::new();
+    buf.try_reserve_exact(len).map_err(|_| ZxError::NO_MEMORY)?;
+    buf.resize(len, 0);
+    Ok(Bounce { buf, to: addr })
+}
+
+fn scatter_commit(piece: Bounce, count: usize) -> ZxResult {
+    let count = count.min(piece.buf.len());
+    UserOutPtr::<u8>::from(piece.to)
+        .write_array(&piece.buf[..count])
+        .map_err(ZxError::from)
 }
 
 /// Where the next buffer of a positioned scatter starts: the scatter's
@@ -199,11 +273,9 @@ impl Syscall<'_> {
         )?;
         validate_iovec_buffers(proc, &data, MMUFlags::READ)?;
         let append = options.contains(WriteOptions::APPEND);
-        let actual_count = write_gather(
-            data.iter()
-                .map(|io_vec| io_vec.as_slice().map_err(ZxError::from)),
-            |bytes, _| stream.write(bytes, append),
-        )?;
+        let actual_count = write_gather(pieces(&data).map(gather_piece), |bytes, _| {
+            stream.write(bytes, append)
+        })?;
         actual_count_ptr.write_if_not_null(actual_count)?;
         Ok(())
     }
@@ -232,11 +304,9 @@ impl Syscall<'_> {
         validate_iovec_buffers(proc, &data, MMUFlags::READ)?;
         // Each iovec goes right after the bytes written before it, not after
         // the bytes asked for: they differ once the VMO cut a write short.
-        let actual_count = write_gather(
-            data.iter()
-                .map(|io_vec| io_vec.as_slice().map_err(ZxError::from)),
-            |bytes, written| stream.write_at(bytes, offset + written),
-        )?;
+        let actual_count = write_gather(pieces(&data).map(gather_piece), |bytes, written| {
+            stream.write_at(bytes, offset + written)
+        })?;
         actual_count_ptr.write_if_not_null(actual_count)?;
         Ok(())
     }
@@ -259,13 +329,13 @@ impl Syscall<'_> {
         if options != 0 {
             return Err(ZxError::INVALID_ARGS);
         }
-        let mut data = read_iovecs(proc, vector, vector_size)?;
+        let data = read_iovecs(proc, vector, vector_size)?;
         validate_iovec_buffers(proc, &data, MMUFlags::WRITE)?;
         // The stream carries the offset from one buffer to the next itself.
-        let actual_count = read_gather(
-            data.iter_mut()
-                .map(|io_vec| io_vec.as_mut_slice().map_err(ZxError::from)),
+        let actual_count = read_gather_into(
+            pieces(&data).map(scatter_piece),
             |buffer, _| stream.read(buffer),
+            scatter_commit,
         )?;
         actual_count_ptr.write_if_not_null(actual_count)?;
         Ok(())
@@ -290,15 +360,15 @@ impl Syscall<'_> {
         if options != 0 {
             return Err(ZxError::INVALID_ARGS);
         }
-        let mut data = read_iovecs(proc, vector, vector_size)?;
+        let data = read_iovecs(proc, vector, vector_size)?;
         validate_iovec_buffers(proc, &data, MMUFlags::WRITE)?;
         // Each buffer is served right after the bytes read into the ones
         // before it, not after the bytes they asked for: they differ as soon
         // as the content ends inside a buffer.
-        let actual_count = read_gather(
-            data.iter_mut()
-                .map(|io_vec| io_vec.as_mut_slice().map_err(ZxError::from)),
+        let actual_count = read_gather_into(
+            pieces(&data).map(scatter_piece),
             |buffer, done| stream.read_at(buffer, scatter_offset(offset, done)?),
+            scatter_commit,
         )?;
         actual_count_ptr.write_if_not_null(actual_count)?;
         Ok(())

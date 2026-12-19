@@ -58,9 +58,18 @@ impl Futex {
     /// [`store_by_waiters`](Futex::store_by_waiters)) are the exception: there
     /// the kernel drives the lock word, as `FUTEX_LOCK_PI`/`UNLOCK_PI` require.
     pub fn new(value: &'static AtomicI32) -> Arc<Self> {
+        Self::new_at(value as *const AtomicI32 as usize)
+    }
+
+    /// [`new`](Self::new) for a word known only by its address: a user
+    /// word. No Rust reference is made to it -- the user can unmap it at any
+    /// time, which a `&'static AtomicI32` would forbid -- and the futex only
+    /// ever reaches it through `kernel_hal::uaccess`, which answers a fault
+    /// there with `FUTEX_FAULT` instead of a kernel page fault.
+    pub fn new_at(addr: usize) -> Arc<Self> {
         Arc::new(Futex {
             base: KObjectBase::default(),
-            value: AtomicPtr::new(value as *const AtomicI32 as *mut AtomicI32),
+            value: AtomicPtr::new(addr as *mut AtomicI32),
             inner: Mutex::new(FutexInner::default()),
         })
     }
