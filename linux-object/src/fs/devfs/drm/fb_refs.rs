@@ -42,6 +42,10 @@ pub struct FbRefs {
     files: Vec<(u32, usize)>,
     /// Framebuffers whose file reference is gone and that a CRTC still shows.
     closed: Vec<u32>,
+    /// `(dumb handle, file)`: which file each `CREATE_DUMB` came through.
+    /// Dumb handles are counted by pid in `DrmState::handles`; this is what
+    /// lets a file inherited by `fork()` keep them when the creator exits.
+    dumb: Vec<(u32, usize)>,
 }
 
 impl FbRefs {
@@ -71,10 +75,38 @@ impl FbRefs {
         self.closed.retain(|id| *id != fb_id);
     }
 
+    /// `CREATE_DUMB` of `handle` through `file`.
+    pub fn note_dumb(&mut self, handle: u32, file: usize) {
+        self.dumb.retain(|(h, _)| *h != handle);
+        self.dumb.push((handle, file));
+    }
+
+    /// Dumb handle `handle` is gone.
+    pub fn forget_dumb(&mut self, handle: u32) {
+        self.dumb.retain(|(h, _)| *h != handle);
+    }
+
+    /// The dumb handles made through `file`.
+    pub fn dumb_of_file(&self, file: usize) -> Vec<u32> {
+        self.dumb
+            .iter()
+            .filter(|(_, f)| *f == file)
+            .map(|(h, _)| *h)
+            .collect()
+    }
+
+    /// The framebuffers made through `file` (closed ones included).
+    pub fn fbs_of_file(&self, file: usize) -> Vec<u32> {
+        let mut v = self.of_file(file);
+        v.retain(|id| !self.closed.contains(id));
+        v
+    }
+
     #[cfg(test)]
     pub fn clear(&mut self) {
         self.files.clear();
         self.closed.clear();
+        self.dumb.clear();
     }
 }
 
@@ -186,4 +218,9 @@ pub fn file_closed(file: usize) -> usize {
 /// `fb_id` was made through the DRM file `file` (`ADDFB`/`ADDFB2`).
 pub fn note_fb_file(fb_id: u32, file: usize) {
     DRM_STATE.lock().fb_refs.note_file(fb_id, file);
+}
+
+/// Dumb buffer `handle` was made through the DRM file `file` (`CREATE_DUMB`).
+pub fn note_dumb_file(handle: u32, file: usize) {
+    DRM_STATE.lock().fb_refs.note_dumb(handle, file);
 }

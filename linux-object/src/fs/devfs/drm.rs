@@ -2301,13 +2301,17 @@ mod hw_vblank;
 use hw_vblank::complete_flip;
 mod card_display;
 mod fb_refs;
+mod file_inherit;
+mod file_syncobjs;
+pub use file_inherit::hand_over_inherited_files;
+pub use file_syncobjs::syncobjs_usable;
 mod panel_mode;
 mod scanout_pin;
 pub use card_display::{
     driver_modes_on, poll_hotplug, present_on_checked, present_on_region, set_mode_on,
     spawn_hotplug_poll,
 };
-pub use fb_refs::{closefb_for, note_fb_file};
+pub use fb_refs::{closefb_for, note_dumb_file, note_fb_file};
 pub use panel_mode::{driver_modes, needs_modeset, panel_mode, set_mode, ModeRefused};
 mod panel_state;
 #[cfg(test)]
@@ -7689,6 +7693,10 @@ pub fn release_process(pid: u64) -> usize {
     if pid == 0 {
         return 0;
     }
+    // A DRM file this process shared by `fork()` and that is still open in
+    // another process keeps what the pid holds through it: handed to that
+    // process before anything below releases by pid. See `file_inherit`.
+    file_inherit::hand_over_inherited_files(pid);
     // The closes of files that went before their process did, ahead of the
     // driver's `release_pid` (see `file_handles`).
     file_handles::drain_closed_files();
@@ -7802,6 +7810,9 @@ pub fn release_process(pid: u64) -> usize {
                 true
             }
         });
+        for (h, _) in &doomed {
+            state.fb_refs.forget_dumb(h.id);
+        }
         // A framebuffer backed by a handle we just dropped must go too, or
         // scanout would keep presenting freed physical memory.
         let doomed_fbs: Vec<u32> = state
@@ -7855,6 +7866,7 @@ pub fn gem_close(handle_id: u32) -> bool {
         .position(|(h, _, owner)| h.id == handle_id && owned_by(*owner, pid))
     {
         let (handle, vmo, _) = state.handles.remove(pos);
+        state.fb_refs.forget_dumb(handle.id);
         // The object goes with its LAST handle (`gem_names::object_still_held`).
         let held = gem_names::object_still_held(&state, &vmo);
         let driver = state.drivers.first().cloned().filter(|_| !held);
@@ -8646,6 +8658,10 @@ mod present_lifetime_tests;
 /// memory stays until nothing reads it (`scanout_pin`).
 #[cfg(test)]
 mod scanout_pin_tests;
+
+/// A DRM file inherited by fork() outlives its creator's exit.
+#[cfg(test)]
+mod file_inherit_tests;
 
 /// The two latches that can leave a desktop frozen: the scanout pause (and its
 /// watchdog) and the mark that says the panel is a frame behind `crtc_fb`.
