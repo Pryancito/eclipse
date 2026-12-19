@@ -1904,6 +1904,11 @@ struct DrmState {
     /// too: "the client removed it itself and then presented it" is a real
     /// answer, and a different one.
     fb_retirements: VecDeque<(u32, FbRetired)>,
+    /// Framebuffers being read with the lock dropped (a present in flight)
+    /// or by the display engine (the last flip, and the one it replaced
+    /// until that flip landed). A framebuffer removed while pinned keeps its
+    /// memory until the last pin goes; see [`scanout_pin`].
+    scanout_pins: scanout_pin::ScanoutPins,
     /// The VT the compositor owns the display on, established on its first
     /// present. While the active VT differs (the user switched to a text
     /// console with Ctrl+Alt+Fn), the compositor's blits are suppressed so the
@@ -2111,6 +2116,7 @@ lazy_static::lazy_static! {
         fb_backing: Vec::new(),
         crtc_fb: CardFbs::new(),
         fb_retirements: VecDeque::new(),
+        scanout_pins: scanout_pin::ScanoutPins::default(),
         graphics_vt: None,
         next_vblank: Duration::ZERO,
         cursor: CursorState {
@@ -2290,11 +2296,13 @@ mod hw_vblank;
 use hw_vblank::complete_flip;
 mod card_display;
 mod panel_mode;
+mod scanout_pin;
 pub use card_display::{
     driver_modes_on, poll_hotplug, present_on_checked, present_on_region, set_mode_on,
     spawn_hotplug_poll,
 };
 pub use panel_mode::{driver_modes, needs_modeset, panel_mode, set_mode, ModeRefused};
+use scanout_pin::ScanoutPin;
 mod panel_state;
 #[cfg(test)]
 pub(crate) use panel_state::panel_fb_for_test;
@@ -3525,6 +3533,8 @@ pub fn retire_framebuffers_for_handle(handle_id: u32) -> usize {
     }
     for fb_id in taken {
         note_fb_retired(&mut state, fb_id, FbRetired::HandleClosed);
+        // The object is already freed: a pin keeps nothing to drop.
+        let _ = state.scanout_pins.retire(fb_id, false);
     }
     let live: Vec<u32> = state.framebuffers.iter().map(|fb| fb.id).collect();
     state.fb_backing.retain(|(id, _)| live.contains(id));
@@ -3582,7 +3592,7 @@ pub fn rmfb_disabling_for(fb_id: u32, pid: u64) -> bool {
 /// The removal itself: `None` when `fb_id` is not a framebuffer of `pid`,
 /// else whether it was the panel CRTC's framebuffer at the time.
 fn remove_fb(fb_id: u32, pid: u64) -> Option<bool> {
-    let (handle_id, on_crtc) = {
+    let (handle_id, on_crtc, still_scanned) = {
         let mut state = DRM_STATE.lock();
         let pos = state
             .framebuffers
@@ -3595,14 +3605,34 @@ fn remove_fb(fb_id: u32, pid: u64) -> Option<bool> {
         // device the framebuffer belongs to.
         let on_crtc = state.crtc_fb.unbind(fb_id);
         note_fb_retired(&mut state, fb_id, FbRetired::Removed);
-        (fb.gem_handle_id, on_crtc)
+        // Same critical section as the removal: a present or a flip pins
+        // under this lock too, so either it pinned first and the reference is
+        // handed to it here, or it finds no fb at all.
+        let still_scanned = state.scanout_pins.retire(fb_id, true);
+        (fb.gem_handle_id, on_crtc, still_scanned)
     };
     // Outside the lock, and only once the fb is really gone: this is the fb's
     // half of the GEM object's lifetime. For a dumb buffer the `fb_backing`
     // `Arc` above was it; for a nouveau object it is this, and if the client
     // has already closed its own handle then dropping it here is what finally
     // returns the memory to the RM -- the `RMFB` that Linux frees on too.
-    fb_drop_gem_ref(handle_id);
+    //
+    // Unless something still reads it: a present in flight, or the display
+    // engine (the last flip, or the one it replaced, until that one landed --
+    // `hwflip_surface` and nvkms both return before the hardware moves on).
+    // Then the reference is the pin's, and the last unpin drops it: Linux's
+    // plane state holding its own `drm_framebuffer` reference until
+    // `cleanup_planes`.
+    if still_scanned {
+        kernel_hal::klog_info!(
+            "[drm] RMFB/CLOSEFB fb={} handle={:#x}: still being scanned out; its memory \
+             goes once the hardware is done with it",
+            fb_id,
+            handle_id
+        );
+    } else {
+        fb_drop_gem_ref(handle_id);
+    }
     Some(on_crtc)
 }
 
@@ -3904,20 +3934,17 @@ fn cursor_read_is_synced(
 /// already gone by then, which covers userspace writers but says nothing about a
 /// kernel blit in flight on another CPU.
 ///
-/// The second element is that reference. It is `None` when the backing is a
-/// nouveau GEM object, which has no `VmObject` to take a reference on -- that
-/// case is covered instead by retiring the framebuffer when the GEM object is
-/// freed (see [`retire_framebuffers_for_handle`]), which closes the window from
-/// the other end.
-fn snapshot_fb_for_present(fb_id: u32) -> Option<(DrmFramebuffer, Option<Arc<VmObject>>)> {
-    let state = DRM_STATE.lock();
-    let fb = *state.framebuffers.iter().find(|f| f.id == fb_id)?;
-    let backing = state
-        .fb_backing
-        .iter()
-        .find(|(id, _)| *id == fb_id)
-        .map(|(_, vmo)| vmo.clone());
-    Some((fb, backing))
+/// The second element is that reference: a [`ScanoutPin`], taken in the same
+/// critical section the framebuffer is copied out in. It covers both kinds of
+/// backing. A dumb buffer's `Arc<VmObject>` is cloned into the pin; a nouveau
+/// GEM object has no `VmObject`, and used to be covered by nothing at all --
+/// `remove_fb` dropped the fb's `KMS_FB_HOLDER` reference while the blit (or
+/// the CE copy, which runs to `ce_finish`) was still reading it. Now an `RMFB`
+/// that finds the fb pinned *retires* it instead: the id is gone, the
+/// reference is the pin's, and dropping the pin is what frees the memory. See
+/// [`scanout_pin`].
+fn snapshot_fb_for_present(fb_id: u32) -> Option<(DrmFramebuffer, ScanoutPin)> {
+    ScanoutPin::take(fb_id)
 }
 
 /// How many retired framebuffer ids [`DrmState::fb_retirements`] remembers.
@@ -6728,14 +6755,15 @@ pub fn present_now_checked(
     // and a copy-engine blit submitted on the wrong card.
     // And not a card a process drives before nvidia-modeset has taken it.
     let offered = get_display_driver().filter(crate::fs::devfs::served::card::flip_offered);
+    // Pinned across the driver call and, once accepted, for as long as the
+    // display engine reads it: `page_flip` returns once the flip is
+    // submitted, not once the hardware moved on. See [`scanout_pin`].
     let hw = offered.and_then(|driver| {
-        let driver_fb_id = DRM_STATE
-            .lock()
-            .framebuffers
-            .iter()
-            .find(|f| f.id == fb_id)
-            .and_then(|f| f.driver_fb_id)?;
-        Some(driver.page_flip(driver_fb_id)).filter(|&ok| ok)
+        scanout_pin::flip_pinned(PANEL_CARD, fb_id, Some(&driver), |fb| {
+            fb.driver_fb_id
+                .is_some_and(|driver_fb_id| driver.page_flip(driver_fb_id))
+        })
+        .filter(|&ok| ok)
     });
     if hw.unwrap_or(false) {
         // The driver flip replaced the whole scanout and skipped
@@ -7717,9 +7745,18 @@ pub fn release_process(pid: u64) -> usize {
             fb.gem_handle_id < zcore_drivers::scheme::gem_mmap::DRIVER_HANDLE_BASE
                 || fb.owner != pid
         });
-        for (fb_id, _) in &taken {
+        // A framebuffer the hardware (or a present) still reads keeps its
+        // reference in the pin: dropped here, the exit would free the buffer
+        // still on screen -- the case of a compositor that dies while another
+        // process keeps the display. See `remove_fb`.
+        let mut taken_unpinned = Vec::with_capacity(taken.len());
+        for (fb_id, handle_id) in &taken {
             note_fb_retired(&mut state, *fb_id, FbRetired::ProcessExited);
+            if !state.scanout_pins.retire(*fb_id, true) {
+                taken_unpinned.push((*fb_id, *handle_id));
+            }
         }
+        let taken = taken_unpinned;
         if state.framebuffers.len() != before {
             let live: Vec<u32> = state.framebuffers.iter().map(|fb| fb.id).collect();
             state.fb_backing.retain(|(id, _)| live.contains(id));
@@ -7756,6 +7793,16 @@ pub fn release_process(pid: u64) -> usize {
         });
         // A framebuffer backed by a handle we just dropped must go too, or
         // scanout would keep presenting freed physical memory.
+        let doomed_fbs: Vec<u32> = state
+            .framebuffers
+            .iter()
+            .filter(|fb| doomed.iter().any(|(h, _)| h.id == fb.gem_handle_id))
+            .map(|fb| fb.id)
+            .collect();
+        for fb_id in doomed_fbs {
+            // A dumb buffer: the pin's `Arc` clone is the reference.
+            let _ = state.scanout_pins.retire(fb_id, false);
+        }
         state
             .framebuffers
             .retain(|fb| !doomed.iter().any(|(h, _)| h.id == fb.gem_handle_id));
@@ -8579,6 +8626,11 @@ mod flip_latch_tests;
 /// while it blits with `DRM_STATE` released.
 #[cfg(test)]
 mod present_lifetime_tests;
+
+/// RMFB/CLOSEFB/process exit racing a present or a hardware flip: the
+/// memory stays until nothing reads it (`scanout_pin`).
+#[cfg(test)]
+mod scanout_pin_tests;
 
 /// The two latches that can leave a desktop frozen: the scanout pause (and its
 /// watchdog) and the mark that says the panel is a frame behind `crtc_fb`.

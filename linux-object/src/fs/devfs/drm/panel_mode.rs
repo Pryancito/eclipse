@@ -67,7 +67,22 @@ pub fn set_mode(
     let own = super::get_fb(fb_id)
         .and_then(|fb| fb.driver_fb_id)
         .unwrap_or(0);
-    match driver.set_display_mode(width, height, refresh_hz, own, test_only) {
+    // A real modeset scans `fb_id` out from then on, like a flip: pinned
+    // across the call, and the hardware's once accepted (`scanout_pin`).
+    let mut answer = None;
+    if own != 0 && !test_only {
+        let _ = super::scanout_pin::flip_pinned(super::PANEL_CARD, fb_id, Some(&driver), |_| {
+            let r = driver.set_display_mode(width, height, refresh_hz, own, false);
+            let ok = matches!(r, Some(Ok(())));
+            answer = Some(r);
+            ok
+        });
+    }
+    let answer = match answer {
+        Some(r) => r,
+        None => driver.set_display_mode(width, height, refresh_hz, own, test_only),
+    };
+    match answer {
         None => Err(ModeRefused::Fixed),
         Some(Err(why)) => Err(ModeRefused::Driver(why)),
         Some(Ok(())) => {
