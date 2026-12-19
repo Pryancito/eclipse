@@ -182,11 +182,19 @@ pub fn without_fence(handles: &[u32], points: Option<&[u64]>) -> Option<usize> {
 }
 
 pub fn first_unusable_by(pid: u64, handles: impl IntoIterator<Item = u32>) -> Option<u32> {
+    unusable(FIRST_UNUSABLE, pid, handles)
+}
+
+pub fn first_unusable_sig_by(pid: u64, handles: impl IntoIterator<Item = u32>) -> Option<u32> {
+    unusable(FIRST_UNUSABLE_SIG, pid, handles)
+}
+
+fn unusable(op: u32, pid: u64, handles: impl IntoIterator<Item = u32>) -> Option<u32> {
     let handles: Vec<u32> = handles.into_iter().collect();
     let mut inp = Vec::with_capacity(handles.len() + 1);
     inp.push(pid);
     inp.extend(handles.iter().map(|&h| h as u64));
-    match word(FIRST_UNUSABLE, &inp) {
+    match word(op, &inp) {
         Some(NONE) => None,
         Some(h) => Some(h as u32),
         None => Some(handles.first().copied().unwrap_or(0)),

@@ -150,7 +150,19 @@ struct Syncobj {
     /// hardware fence is behind it until the job reaches the ring. So a
     /// `WAIT_AVAILABLE` or a `LAST_SUBMITTED` on a signal of the job answers
     /// as on Linux, not when the job's dependencies have landed.
+    ///
+    /// Such a fence is also [`Self::kernel_only`]: in Linux it is the job's
+    /// `drm_sched_fence`, a `dma_fence` no ioctl can name, and with no
+    /// holder [`first_unusable_by`] let any process SIGNAL it (complete the
+    /// job's outputs before the GPU had), RESET it, TRANSFER into it or wait
+    /// on it, by guessing its number in the global handle space.
     scheduled: bool,
+    /// The process whose queued job [`Self::scheduled`] stands for, 0 for
+    /// none. The queue rewrites that job's signals to the fence before the
+    /// driver gets it, so the driver's own check of the job's signals
+    /// ([`first_unusable_sig_by`]) has to take it from that process and only
+    /// from it; no ioctl takes it from anyone ([`first_unusable_by`]).
+    job_pid: u64,
 }
 
 impl Syncobj {
@@ -583,6 +595,7 @@ fn keep_fence_for_dependents(table: &mut SyncobjTable, handle: u32, binary_only:
         chain: true,
         kernel_only: true,
         scheduled: false,
+        job_pid: 0,
     });
     let n = FENCES_KEPT.fetch_add(1, Ordering::Relaxed);
     if (n as u32) < MAX_STALL_REPORTS {
@@ -1603,17 +1616,21 @@ pub fn create(signaled: bool) -> u32 {
         chain: false,
         kernel_only: false,
         scheduled: false,
+        job_pid: 0,
     });
     handle
 }
 
 /// A kernel syncobj for the fence of a job the DRM core's `EXEC` queue
-/// holds (`linux-object`'s `exec_sched`, Linux's `drm_sched` job): unsignaled,
-/// owned by no file, and SUBMITTED at point 1 from now on
+/// holds (`linux-object`'s `exec_sched`, Linux's `drm_sched` job) for
+/// process `pid`: unsignaled, owned by no file, no process's handle
+/// ([`Syncobj::kernel_only`]), and SUBMITTED at point 1 from now on
 /// ([`Syncobj::scheduled`]). The queue links the job's signals to it, and
-/// the driver attaches the job's hardware fence to it once it has the job.
+/// the driver attaches the job's hardware fence to it once it has the job;
+/// the driver's check of that job's signals takes it from `pid` alone
+/// ([`first_unusable_sig_by`]).
 #[cfg(not(feature = "process"))]
-pub fn create_scheduled() -> u32 {
+pub fn create_scheduled(pid: u64) -> u32 {
     let mut table = TABLE.lock();
     let handle = next_handle_locked(&table);
     table.objects.push(Syncobj {
@@ -1623,8 +1640,9 @@ pub fn create_scheduled() -> u32 {
         holders: alloc::vec::Vec::new(),
         links: Vec::new(),
         chain: false,
-        kernel_only: false,
+        kernel_only: true,
         scheduled: true,
+        job_pid: pid,
     });
     handle
 }
@@ -1813,6 +1831,7 @@ fn try_create_capped(pid: u64, signaled: bool, cap: usize) -> Result<u32, Create
         chain: false,
         kernel_only: false,
         scheduled: false,
+        job_pid: 0,
     });
     Ok(handle)
 }
@@ -1961,6 +1980,27 @@ pub fn first_unusable_by(pid: u64, handles: impl IntoIterator<Item = u32>) -> Op
             o.handle == h
                 && o.refs > 0
                 && (pid == 0
+                    || (!o.kernel_only && (o.holders.is_empty() || o.holders.contains(&pid))))
+        })
+    })
+}
+
+/// [`first_unusable_by`] for the SIGNALS of an `EXEC` the driver runs: the
+/// same answer, except that the fence of a job the DRM core's queue holds
+/// for `pid` ([`create_scheduled`]) is `pid`'s here. The queue rewrites a
+/// queued job's signals to that fence before the driver gets the job, so
+/// the driver meets it in the job's signal list, and in no other place;
+/// every ioctl, the queue's own check and the driver's check of the waits
+/// keep asking [`first_unusable_by`], which refuses it to every process.
+#[cfg(not(feature = "process"))]
+pub fn first_unusable_sig_by(pid: u64, handles: impl IntoIterator<Item = u32>) -> Option<u32> {
+    let table = TABLE.lock();
+    handles.into_iter().find(|&h| {
+        !table.objects.iter().any(|o| {
+            o.handle == h
+                && o.refs > 0
+                && (pid == 0
+                    || (o.scheduled && o.job_pid == pid)
                     || (!o.kernel_only && (o.holders.is_empty() || o.holders.contains(&pid))))
         })
     })
@@ -2662,6 +2702,7 @@ pub fn merge_fences(fences: &[(u32, u64)]) -> u32 {
             chain: false,
             kernel_only: true,
             scheduled: false,
+            job_pid: 0,
         });
         if tainted {
             mark_errored(&mut table, handle, 0, 1);

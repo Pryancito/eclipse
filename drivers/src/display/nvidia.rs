@@ -2931,10 +2931,16 @@ fn nouveau_syncs_ok(
     // signals into one EXEC): the first unusable handle in that order is
     // the entry the walk stops at, since every entry before it holds a
     // usable one.
-    let first_bad = crate::scheme::syncobj::first_unusable_by(
-        file_ctx::pid_of(owner_pid),
-        waits.iter().chain(sigs.iter()).map(|s| s.handle),
-    );
+    //
+    // The signals ask `first_unusable_sig_by`: a job the DRM core's EXEC
+    // queue held reaches here with its signals rewritten to the job's own
+    // fence (`syncobj::create_scheduled`), a kernel-only object no ioctl
+    // may name, but the driver must still signal it for that process.
+    let pid = file_ctx::pid_of(owner_pid);
+    let first_bad = crate::scheme::syncobj::first_unusable_by(pid, waits.iter().map(|s| s.handle))
+        .or_else(|| {
+            crate::scheme::syncobj::first_unusable_sig_by(pid, sigs.iter().map(|s| s.handle))
+        });
     // `nouveau_job_add_deps` looks a wait up with
     // `drm_syncobj_find_fence(.., flags 0)`: a point nobody submitted -- a
     // binary syncobj with no fence (fresh, or RESET), a timeline point past
