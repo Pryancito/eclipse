@@ -130,3 +130,54 @@ fn rejected_framebuffer_releases_its_temporary_gem_reference() {
     );
     assert_eq!(gem_mmap::dec_ref(handle, CLIENT), DecRef::Freed);
 }
+
+
+/// An in-flight present owns a separate GEM reference: RMFB may remove the
+/// framebuffer concurrently, but must not free its source until the scanout
+/// snapshot is dropped.
+#[test]
+fn scanout_snapshot_keeps_nouveau_gem_alive_after_rmfb() {
+    let _serialised = super::test_globals::lock();
+    let handle = gem_mmap::DRIVER_HANDLE_BASE + 0x85;
+    gem_new(handle, CLIENT);
+    let fb_id = create_fb(handle, 1, 1, 4).expect("ADDFB2 over a nouveau GEM object");
+
+    let (_fb, _vmo, scanout_ref) =
+        snapshot_fb_for_present(fb_id).expect("framebuffer snapshot");
+    assert!(scanout_ref.is_some());
+    assert_eq!(
+        gem_mmap::ref_count(handle),
+        Some(3),
+        "creator, framebuffer, and in-flight scanout must each hold a reference",
+    );
+
+    assert!(rmfb(fb_id));
+    assert_eq!(
+        gem_mmap::ref_count(handle),
+        Some(2),
+        "RMFB drops only the framebuffer's reference; scanout still reads this GEM",
+    );
+    assert!(gem_mmap::lookup(handle).is_some());
+
+    drop(scanout_ref);
+    assert_eq!(gem_mmap::ref_count(handle), Some(1));
+    assert_eq!(gem_mmap::dec_ref(handle, CLIENT), DecRef::Freed);
+}
+
+/// If the GEM disappeared unexpectedly while its framebuffer record remains,
+/// snapshotting must fail closed instead of returning a raw physical address
+/// with no lifetime protection.
+#[test]
+fn scanout_snapshot_refuses_untracked_nouveau_gem() {
+    let _serialised = super::test_globals::lock();
+    let handle = gem_mmap::DRIVER_HANDLE_BASE + 0x86;
+    gem_new(handle, CLIENT);
+    let fb_id = create_fb(handle, 1, 1, 4).expect("ADDFB2 over a nouveau GEM object");
+
+    assert_eq!(gem_mmap::dec_ref(handle, KMS_FB_HOLDER), DecRef::StillReferenced(1));
+    // Simulate an out-of-band loss of the framebuffer's table entry by
+    // dropping the creator's final reference before the stale FB is retired.
+    assert_eq!(gem_mmap::dec_ref(handle, CLIENT), DecRef::Freed);
+    assert!(snapshot_fb_for_present(fb_id).is_none());
+    assert!(rmfb(fb_id));
+}
