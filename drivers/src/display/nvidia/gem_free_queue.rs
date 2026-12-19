@@ -43,6 +43,10 @@ pub(super) struct DeferredGemFree {
     pub(super) phys: Option<u64>,
     pub(super) mappings: Vec<NouveauVmMapping>,
     pub(super) probes: Vec<RingProbe>,
+    /// A surfaceflip fetch that had not drained when GEM_CLOSE returned.
+    /// Unlike ring fences, this wait never expires into a free: the display
+    /// must stop fetching the old surface first.
+    pub(super) display_device: Option<u32>,
     pub(super) born_us: u64,
 }
 
@@ -72,6 +76,14 @@ pub(super) fn reap_deferred_frees(gpu: &NvidiaGpu) {
         due
     };
     for d in due {
+        // A later flip may have started while this item waited in the queue.
+        // Close the display gate, then recheck the hardware fetch state while
+        // no new page flip can submit another surface.
+        let _display = gpu.display_exclusive_guard();
+        if d.display_device.is_some_and(|dev| nvidia_rm_sys::rm_init::hwflip_pending(dev)) {
+            gpu.nouveau_deferred_frees.lock().push(d);
+            continue;
+        }
         let _phase = crate::scheme::times::span(crate::scheme::times::DEFERRED_FREE);
         let DeferredGemFree {
             handle,
