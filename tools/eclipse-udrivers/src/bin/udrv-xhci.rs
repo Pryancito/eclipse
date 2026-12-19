@@ -176,6 +176,43 @@ fn watch_leds(shared: &'static Shared, served: &'static Served, hid: usize) {
 }
 
 /// Drive the device on `port`, and serve what it has.
+/// The ports of every hub just plugged in, walked one port at a time.
+///
+/// The walk is a reset and a whole enumeration per port, and the wait for
+/// a hub's ports to have power is up to half a second: the driver takes
+/// the controller for one port and lets it go before the next, so a
+/// keyboard already on it keeps handing its keys out while a hub with
+/// fifteen ports comes up. `Err` is the hub itself gone, and the rest of
+/// its ports are not worth looking at.
+fn walk_new_hubs(shared: &'static Shared, out: &mut Vec<Added>) {
+    loop {
+        let fresh = lock(&shared.xhci).take_fresh_hubs();
+        if fresh.is_empty() {
+            return;
+        }
+        for (hub, power_good) in fresh {
+            // Without the controller: its ports say nothing worth reading
+            // until they have had power this long (`bPwrOn2PwrGood`).
+            std::thread::sleep(power_good);
+            let ports = lock(&shared.xhci).hub_ports(hub);
+            let walked = xhci::walk_hub_ports(
+                ports,
+                |p| lock(&shared.xhci).hub_port_look(hub, p),
+                |p, e| println!("{NAME}: hub port {p}: {e}"),
+            );
+            match walked {
+                Ok(hids) => {
+                    let x = lock(&shared.xhci);
+                    for hid in hids {
+                        describe(shared, &x, hid, out);
+                    }
+                }
+                Err(e) => println!("{NAME}: hub: {e}"),
+            }
+        }
+    }
+}
+
 /// Whether a device is on `port` to stay: its connection reads the same
 /// for `DEBOUNCE_STABLE`, looked at every `DEBOUNCE_STEP`. See
 /// `xhci::debounce` for why a plug is waited out at all.
@@ -315,6 +352,7 @@ fn service(shared: &'static Shared) -> bool {
             attach(shared, &mut x, port, &mut added);
         }
     }
+    walk_new_hubs(shared, &mut added);
     {
         let x = lock(&shared.xhci);
         pending = x.pending();
@@ -904,6 +942,7 @@ fn main() {
             attach(shared, &mut x, port, &mut added);
         }
     }
+    walk_new_hubs(shared, &mut added);
     for (hid, info, place, keyboard) in added {
         serve(shared, hid, info, &place, keyboard);
     }

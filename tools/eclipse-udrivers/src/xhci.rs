@@ -1075,7 +1075,7 @@ pub struct Changes {
 /// Why a hub's port was not looked at to the end: a request to the hub
 /// itself failed, or what is on the port could not be driven.
 #[derive(Debug, PartialEq, Eq)]
-enum PortError {
+pub enum PortError {
     Hub(String),
     Port(String),
 }
@@ -1085,7 +1085,7 @@ enum PortError {
 /// never answers) is that port's business, told to `skip`: the keyboard on
 /// the next one is driven all the same. Only the hub itself failing a
 /// request ends the walk.
-fn walk_hub_ports(
+pub fn walk_hub_ports(
     ports: u8,
     mut look: impl FnMut(u8) -> Result<Changes, PortError>,
     mut skip: impl FnMut(u8, &str),
@@ -1138,6 +1138,9 @@ pub struct Xhci {
     hubs: Vec<Option<Hub>>,
     /// Disks added since [`Xhci::new_disks`] last looked.
     fresh_disks: Vec<usize>,
+    /// Hubs whose ports have not been walked yet, each with how long its
+    /// ports take to come up: see [`Xhci::take_fresh_hubs`].
+    fresh_hubs: Vec<(usize, Duration)>,
     /// Whether its interrupter interrupts.
     interrupts: bool,
 }
@@ -1312,6 +1315,7 @@ impl Xhci {
             disks: Vec::new(),
             hubs: Vec::new(),
             fresh_disks: Vec::new(),
+            fresh_hubs: Vec::new(),
             interrupts,
         };
         for p in 1..=ports {
@@ -2690,12 +2694,37 @@ impl Xhci {
         for p in 1..=ports {
             self.hub_request(dev, REQ_SET_FEATURE, HUB_PORT_POWER, p)?;
         }
-        std::thread::sleep(power_good);
-        walk_hub_ports(
-            ports,
-            |p| self.hub_port(h, p),
-            |p, e| println!("udrv-xhci: \"{name}\" port {p}: {e}"),
-        )
+        // Its ports are walked later, by whoever drives this driver: the
+        // walk is a reset and an enumeration per port, and `power_good`
+        // alone is up to half a second (`bPwrOn2PwrGood` is in units of
+        // two milliseconds). Doing it here is doing it with the
+        // controller's lock held, with every key of every device already
+        // on the controller waiting behind a hub that was just plugged in.
+        self.fresh_hubs.push((h, power_good));
+        Ok(Vec::new())
+    }
+
+    /// The hubs whose ports have not been walked yet, each with how long
+    /// to wait before reading them. The caller walks each port with
+    /// [`Xhci::hub_port_look`], taking the controller for one port at a
+    /// time.
+    pub fn take_fresh_hubs(&mut self) -> Vec<(usize, Duration)> {
+        std::mem::take(&mut self.fresh_hubs)
+    }
+
+    /// How many ports hub `h` has, 0 for a hub that is gone.
+    pub fn hub_ports(&self, h: usize) -> u8 {
+        self.hubs
+            .get(h)
+            .and_then(|h| h.as_ref())
+            .map_or(0, |h| h.ports)
+    }
+
+    /// One port of hub `h` looked at: see [`Xhci::hub_port`]. `Err` of
+    /// [`PortError::Hub`] is the hub itself gone or not answering, and
+    /// the rest of its ports are not worth looking at.
+    pub fn hub_port_look(&mut self, h: usize, p: u8) -> Result<Changes, PortError> {
+        self.hub_port(h, p)
     }
 
     /// Port `p` of hub `h` may have changed: what is on it now is
