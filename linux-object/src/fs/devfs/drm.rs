@@ -3432,10 +3432,12 @@ pub fn create_fb_on(
         state.fb_backing.push((fb_id, vmo));
     }
     state.framebuffers.push(fb);
-    drop(state);
+    // Transfer the reference before publishing the framebuffer by releasing
+    // DRM_STATE: RMFB cannot observe the new id until this lock is dropped.
     if let Some(guard) = pending_gem_ref.as_mut() {
         guard.disarm();
     }
+    drop(state);
     if own_card && driver_fb_id.is_some() {
         card_display::note_fb_card(fb_id, card);
     }
