@@ -875,6 +875,102 @@ mod a_close_tells_the_epolls {
             "a close told an epoll no descriptor of this table holds"
         );
     }
+
+    /// A deferred entry belongs to the table that still holds the
+    /// description, and the close that makes ANOTHER one due must not take
+    /// it with it. Two watched descriptions, both shared with a child and
+    /// both closed by the parent, so there are two entries waiting; the
+    /// child closes one. Telling the epolls about the other there is the
+    /// fork-per-connection server losing a live connection from its event
+    /// loop -- the same bug the deferral exists to avoid, one description
+    /// over.
+    #[test]
+    fn a_close_that_makes_one_deferred_entry_due_leaves_the_others_alone() {
+        let parent = a_process();
+        let ep = Epoll::new(OpenFlags::empty());
+        parent.add_file(ep.clone()).unwrap();
+        let first: Arc<dyn FileLike> = EventFd::new(0, OpenFlags::empty());
+        let second: Arc<dyn FileLike> = EventFd::new(0, OpenFlags::empty());
+        let fd_first = parent.add_file(first.clone()).unwrap();
+        let fd_second = parent.add_file(second.clone()).unwrap();
+        watch(&ep, fd_first, first.clone());
+        watch(&ep, fd_second, second.clone());
+
+        let child = a_process();
+        let copy = parent.inner.lock().forked_child(0, 0, 0);
+        *child.inner.lock() = copy;
+        // The parent lets go of both: the child holds both, so both entries
+        // are deferred and neither is due.
+        parent.close_file(fd_first).expect("the parent has it");
+        parent.close_file(fd_second).expect("the parent has it");
+        assert!(
+            ep.watched(fd_first, 0).is_some() && ep.watched(fd_second, 0).is_some(),
+            "the child still holds both descriptions"
+        );
+
+        child.close_file(fd_first).expect("the child inherited it");
+        assert!(
+            ep.watched(fd_first, 0).is_none(),
+            "the last reference to the first description went and the entry stayed"
+        );
+        assert!(
+            ep.watched(fd_second, 0).is_some(),
+            "the close of the first description dropped the entry of the second, \
+             which the child still holds"
+        );
+        child
+            .close_file(fd_second)
+            .expect("the child's second copy");
+        assert!(ep.watched(fd_second, 0).is_none());
+    }
+
+    /// The window the deferral has to answer for: the other table lets go
+    /// between the plan and its run. The plan defers the entry because the
+    /// child held the description when it was built; by the time it runs,
+    /// nobody does, and then there is nothing left to mark the entry due --
+    /// so the plan has to tell the epolls itself. An entry left waiting for
+    /// a table that is already gone holds the socket open for ever, which is
+    /// the bug the deferral exists to avoid and not a smaller version of it.
+    ///
+    /// The child closes its copy of the epoll first so that its own close
+    /// has no epoll of its own to tell: whatever drops the entry here, it is
+    /// the parent's plan.
+    #[test]
+    fn a_plan_whose_other_table_let_go_first_still_tells_the_epolls() {
+        let parent = a_process();
+        let ep = Epoll::new(OpenFlags::empty());
+        let ep_fd = parent.add_file(ep.clone()).unwrap();
+        let watched: Arc<dyn FileLike> = EventFd::new(0, OpenFlags::empty());
+        let fd = parent.add_file(watched.clone()).unwrap();
+        watch(&ep, fd, watched.clone());
+
+        let child = a_process();
+        let copy = parent.inner.lock().forked_child(0, 0, 0);
+        *child.inner.lock() = copy;
+        child
+            .close_file(ep_fd)
+            .expect("the child inherited the epoll");
+
+        // `close_file`'s two halves, by hand, so the child's close can go in
+        // between them: the table lets go under its lock, and the plan runs
+        // with the lock released.
+        let removed = {
+            let mut inner = parent.inner.lock();
+            let file = inner.files.remove(&fd).expect("the parent has it");
+            inner.note_fd_freed(fd, &file);
+            file
+        };
+        let plan = parent.inner.lock().epoll_forget_one(fd, &removed);
+        child.close_file(fd).expect("the child's copy");
+        drop(removed);
+        plan.run();
+
+        assert!(
+            ep.watched(fd, 0).is_none(),
+            "the entry is waiting for a table that has already gone, so nothing \
+             will ever come to drop it"
+        );
+    }
 }
 
 /// How many descriptors hold each open file description, which is the one
@@ -1100,4 +1196,32 @@ fn installing_over_a_live_number_does_not_leave_the_old_description_held() {
         "nothing is at the number"
     );
     assert_eq!(proc.inner.lock().files.len(), 3);
+}
+
+/// The TABLE walk's half of a range, which is the one a wide range over a
+/// small table takes, and the half where `last` is a comparison rather than
+/// the end of a loop.
+///
+/// `both_ways_round_the_range_find_the_same_descriptors` pins the two halves
+/// to each other, but every descriptor it opens is INSIDE the range: a
+/// comparison that forgot `last` answers the same there. What tells them
+/// apart is a descriptor above the range, and `close_range(0, 3)` handing
+/// back the descriptor at 9 is a close of a file the program never named.
+#[test]
+fn the_table_walk_stops_at_the_end_of_the_range_and_not_at_the_end_of_the_table() {
+    let proc = a_process();
+    let low = open_n(&proc, 2);
+    proc.add_file_at(FileDesc::from(9), an_open_log(Log::new(), OpenFlags::RDWR))
+        .expect("well inside the default limit");
+    // Four numbers over a table of three: the wider side is the range, so
+    // this is the branch that walks `files`.
+    let first = FileDesc::from(0);
+    let last = FileDesc::from(3);
+    assert!(
+        4 > proc.inner.lock().files.len(),
+        "this range has to be the wider side, or the other branch answers"
+    );
+    let mut found = proc.inner.lock().open_fds_in_range(first, last);
+    found.sort();
+    assert_eq!(found, low, "the walk reached past the end of the range");
 }
