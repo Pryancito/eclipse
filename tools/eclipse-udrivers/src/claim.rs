@@ -364,8 +364,10 @@ pub fn hdmi_kick() -> Result<(), Status> {
 }
 
 /// Pin `len` bytes of the contiguous VMO `vmo` (one this process was
-/// lent) for the device of `bti`: where the device sees them. The pin lasts
-/// as long as the process.
+/// lent) for the device of `bti` to read: where the device sees them. The
+/// pin lasts as long as the process. Read only: the kernel's display is
+/// lent without the right to write it (`eclipse_display_lend`), and the
+/// device only reads it.
 pub fn pin_contiguous(bti: Handle, vmo: Handle, len: usize) -> Result<u64, String> {
     let mut daddr: u64 = 0;
     let mut pmt: Handle = 0;
@@ -376,7 +378,7 @@ pub fn pin_contiguous(bti: Handle, vmo: Handle, len: usize) -> Result<u64, Strin
             nr::BTI_PIN,
             [
                 bti as usize,
-                BTI_PERM_READ | BTI_PERM_WRITE | BTI_CONTIGUOUS,
+                BTI_PERM_READ | BTI_CONTIGUOUS,
                 vmo as usize,
                 0,
                 len,

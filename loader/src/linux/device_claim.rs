@@ -331,13 +331,16 @@ pub(super) fn holds_hda(proc: &Arc<Process>) -> bool {
         .any(|&(holder, k, _, _)| holder == id && k == user::HDA)
 }
 
-/// Whether `proc` holds a device of `kind`.
-pub(super) fn holds_kind(proc: &Arc<Process>, kind: &str) -> bool {
+/// The indices of the devices of `kind` that `proc` holds, in the order
+/// it claimed them.
+pub(super) fn held_indices(proc: &Arc<Process>, kind: &str) -> Vec<usize> {
     let id = proc.id();
     HOLDERS
         .lock()
         .iter()
-        .any(|&(holder, k, _, _)| holder == id && k == kind)
+        .filter(|&&(holder, k, _, _)| holder == id && k == kind)
+        .map(|&(_, _, index, _)| index)
+        .collect()
 }
 
 /// Whether `proc` holds a GPU: a device of kind `nvidia`, or a PCI
@@ -634,6 +637,12 @@ impl Held {
         let fences = super::syncobj_serve::driver_gone(self.holder);
         if fences > 0 {
             info!("udriver: {kind} #{index}: {fences} fences of its driver abandoned");
+        }
+        // The kernel's display, if its driver held it: the flush stops
+        // firing its interrupt, and the display is free for the next one,
+        // before this device can be claimed by it (`release` below).
+        if kind == user::VIRTIO_GPU {
+            super::display_lend::driver_gone(self.holder, index);
         }
         // GEM objects it named are in memory it pinned, and a client may
         // still have one mapped: the pins stay, for good, so that memory
