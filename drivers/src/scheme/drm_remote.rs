@@ -96,6 +96,9 @@ pub mod op {
     /// `scanout_liveness`: the phase's name in the bytes, and what the
     /// driver says of its heads in the answer's.
     pub const SCANOUT_LIVENESS: u32 = 99;
+    /// `scanout_flip_pending`: 1 while the display engine is still
+    /// fetching a submitted flip.
+    pub const SCANOUT_FLIP_PENDING: u32 = 100;
 }
 
 pub mod exec_msg;
@@ -376,6 +379,7 @@ pub fn answer(
                 .ok_or(ENOENT)
         }
         op::PAGE_FLIP => found(gpu.page_flip(a as u32)),
+        op::SCANOUT_FLIP_PENDING => found(gpu.scanout_flip_pending()),
         op::SET_CURSOR => {
             let v = (i.u32(), i.i32(), i.i32(), i.u32(), i.u32());
             let (Some(crtc), Some(x), Some(y), Some(handle), Some(flags)) = v else {
@@ -1102,6 +1106,12 @@ impl<T: Transport> DrmScheme for Remote<T> {
 
     fn page_flip(&self, fb_id: u32) -> bool {
         self.yes(op::PAGE_FLIP, fb_id as u64, 0, &[])
+    }
+
+    /// A link that fails answers "not pending": the DRM core then waits out
+    /// its grace period alone, which is what it did before it asked.
+    fn scanout_flip_pending(&self) -> bool {
+        self.yes(op::SCANOUT_FLIP_PENDING, 0, 0, &[])
     }
 
     fn set_cursor(&self, crtc_id: u32, x: i32, y: i32, handle: u32, flags: u32) -> bool {

@@ -866,6 +866,16 @@ pub trait DrmScheme: Scheme {
     /// Page flip: atomically switch to a new framebuffer
     fn page_flip(&self, fb_id: u32) -> bool;
 
+    /// Whether the display engine is still fetching a flip `page_flip`
+    /// submitted (NVC57E: window or core `Get` behind `Put`). The DRM core
+    /// keeps the framebuffer a flip replaced alive until this is false and a
+    /// frame's grace has passed, because `page_flip` returns before the
+    /// hardware stops reading the old one. Must not wait and must not take
+    /// the RM gate: it is polled before every flip. `false` when unknown.
+    fn scanout_flip_pending(&self) -> bool {
+        false
+    }
+
     /// Set hardware cursor position and/or image
     fn set_cursor(&self, crtc_id: u32, x: i32, y: i32, handle: u32, flags: u32) -> bool;
 
