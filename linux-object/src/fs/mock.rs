@@ -57,26 +57,30 @@ impl MockBlock {
     }
 
     fn submit_entry(&self, start: EntryType, op: OpCode, buf: &[u8], finish: *const AtomicUsize) {
-        let idx = loop {
-            if let Some(idx) = self.sq.alloc_entry() {
-                break idx;
+        let mut slot = loop {
+            if let Some(slot) = self.sq.reserve() {
+                break slot;
             }
             core::hint::spin_loop();
         };
-        let entry = self.sq.entry_at(idx);
+        let mut entry = Entry::new();
         entry.start = start;
         entry.op = op;
         entry.buf_ptr = buf.as_ptr() as _;
         entry.buf_size = buf.len();
         entry.cpuid = cpu_id() as _;
         entry.finish = finish;
-        // Before `commit_entry`, not after. Publishing hands the slot to the
-        // consumer, which may drain it and let another producer's
-        // `alloc_entry` wrap onto the same index -- `entry_at` indexes
-        // `idx % len` -- before this line runs. The trace then prints whatever
-        // landed there: another CPU's request, or half of one.
+        let idx = slot.index();
+        // Before the commit, not after. Publishing hands the slot to the
+        // consumer, which may drain it and let another producer's reservation
+        // wrap onto the same index before this line runs.
         trace!("entry submit : {:#x?} @ {}", entry, idx);
-        self.sq.commit_entry(idx);
+        if !slot.write(entry) {
+            // A corrupt ring stores nothing: this request never reaches the
+            // disk, and the caller waits for it forever. Say so.
+            error!("mock disk: submit queue is corrupt, request @ {} lost", idx);
+        }
+        slot.commit();
     }
 
     /// Submit one request and block until the disk answers, giving the number
@@ -893,10 +897,9 @@ mod tests {
 
     #[test]
     fn a_submitted_entry_is_traced_before_it_is_published_and_not_after() {
-        // Pasado `commit_entry` la ranura es del consumidor, y el `alloc_entry`
-        // de otro productor puede dar la vuelta al mismo indice (`entry_at`
-        // indexa `idx % len`), asi que una traza tomada despues imprime la
-        // peticion de otra CPU.
+        // Pasado el `commit` la ranura es del consumidor, y la reserva de otro
+        // productor puede dar la vuelta al mismo indice, asi que una traza
+        // tomada despues imprime la peticion de otra CPU.
         let src = include_str!("mock.rs");
         let code = src.split("#[cfg(test)]").next().unwrap();
         let body = code
@@ -904,7 +907,7 @@ mod tests {
             .expect("submit_entry sigue en el fichero")
             .1;
         let trace = body.find("trace!").expect("la traza del envio");
-        let commit = body.find("commit_entry(idx)").expect("la publicacion");
+        let commit = body.find("slot.commit()").expect("la publicacion");
         assert!(
             trace < commit,
             "la traza lee la entrada despues de publicarla"
