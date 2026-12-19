@@ -91,7 +91,7 @@ fn a_tie_is_broken_on_what_is_held_and_then_on_the_pid() {
 #[test]
 fn with_nobody_killed_yet_a_kill_is_not_held_back() {
     let _g = DYING_TEST_LOCK.lock();
-    DYING.store(0, Ordering::Relaxed);
+    clear_dying();
     assert!(!still_dying([1, 2, 3], 1));
     // ... and pid 0 is not a pid: a machine whose process 0 was somehow alive
     // must not hold every kill back for ever.
@@ -106,12 +106,12 @@ fn with_nobody_killed_yet_a_kill_is_not_held_back() {
 #[test]
 fn a_victim_that_has_not_left_yet_holds_the_next_kill_back() {
     let _g = DYING_TEST_LOCK.lock();
-    mark_dying(77, 0);
+    mark_dying(vec![77], 0);
     assert!(
         still_dying([12, 77, 90], 1),
         "a kill was allowed while the last victim was still alive"
     );
-    DYING.store(0, Ordering::Relaxed);
+    clear_dying();
 }
 
 /// ... and once it is gone, the next kill may go ahead. The census is what
@@ -121,12 +121,12 @@ fn a_victim_that_has_not_left_yet_holds_the_next_kill_back() {
 #[test]
 fn once_the_victim_is_gone_the_next_kill_may_go_ahead() {
     let _g = DYING_TEST_LOCK.lock();
-    mark_dying(77, 0);
+    mark_dying(vec![77], 0);
     assert!(
         !still_dying([12, 90], 1),
         "the killer kept waiting for a process that had already gone"
     );
-    DYING.store(0, Ordering::Relaxed);
+    clear_dying();
 }
 
 /// The badness itself, on the scale `/proc/<pid>/oom_score` reports: a process
@@ -298,12 +298,12 @@ fn a_victim_exited_but_not_yet_torn_down_holds_the_next_kill_back() {
         !live_processes().iter().any(|p| p.id() == PID),
         "an exited process is not live"
     );
-    mark_dying(PID, 1_000);
+    mark_dying(vec![PID], 1_000);
     assert!(
         still_dying(census().iter().map(|p| p.id()), 1_001),
         "the killer went on while its victim's memory had not come back"
     );
-    DYING.store(0, Ordering::Relaxed);
+    clear_dying();
 }
 
 /// A victim that has not left after its grace is stuck (a thread in a wait
@@ -312,11 +312,140 @@ fn a_victim_exited_but_not_yet_torn_down_holds_the_next_kill_back() {
 #[test]
 fn a_victim_stuck_past_its_grace_no_longer_holds_kills_back() {
     let _g = DYING_TEST_LOCK.lock();
-    mark_dying(77, 10_000);
+    mark_dying(vec![77], 10_000);
     assert!(still_dying([77], 10_000 + OOM_VICTIM_GRACE_MS - 1));
     assert!(
         !still_dying([77], 10_000 + OOM_VICTIM_GRACE_MS),
         "the killer waited past the grace for a victim that is not leaving"
     );
-    DYING.store(0, Ordering::Relaxed);
+    clear_dying();
+}
+
+/// The victim and two members of its process group, as the census sees
+/// them: one session leader above them that the kill leaves alone.
+fn killed_group() -> Vec<KoID> {
+    let members = [
+        member(10, 0, 0),  // the shell: a session leader, never in the job
+        member(20, 0, 10), // the victim, leader of its group
+        member(21, 20, 10),
+        member(22, 20, 10),
+    ];
+    let job = job_of(20, members);
+    assert_eq!(job, [21, 22]);
+    signalled_by_kill(20, &job)
+}
+
+/// The kill takes a group, and the group's members leave at their own pace:
+/// the victim gone first is not the group's memory back. Watching the
+/// victim's pid alone, the next shortage took another process while two
+/// members were still tearing down.
+#[test]
+fn a_group_member_still_leaving_holds_the_next_kill_back_after_its_leader_left() {
+    let _g = DYING_TEST_LOCK.lock();
+    mark_dying(killed_group(), 0);
+    assert!(
+        still_dying([10, 21, 22, 90], 1),
+        "the victim left, two of its group had not, and the killer went on"
+    );
+    assert!(
+        still_dying([10, 22, 90], 1),
+        "one member of the group still leaving must hold the next kill back"
+    );
+    clear_dying();
+}
+
+/// Once the last of the group has left, the next kill may go ahead.
+#[test]
+fn once_the_whole_group_is_gone_the_next_kill_may_go_ahead() {
+    let _g = DYING_TEST_LOCK.lock();
+    mark_dying(killed_group(), 0);
+    assert!(
+        !still_dying([10, 90], 1),
+        "the group is gone, the killer waited on"
+    );
+    clear_dying();
+}
+
+/// A member stuck past the grace (a thread in a wait `SIGKILL` does not end)
+/// stops holding kills back, as a stuck victim does: one grace for the
+/// group, from the kill.
+#[test]
+fn a_group_member_stuck_past_the_grace_no_longer_holds_kills_back() {
+    let _g = DYING_TEST_LOCK.lock();
+    mark_dying(killed_group(), 5_000);
+    assert!(still_dying([22], 5_000 + OOM_VICTIM_GRACE_MS - 1));
+    assert!(
+        !still_dying([22], 5_000 + OOM_VICTIM_GRACE_MS),
+        "the killer waited past the grace for a member that is not leaving"
+    );
+    // And it is never picked again (`MMF_OOM_SKIP`): `select_and_kill`
+    // leaves every pid of the last kill out of the ranking.
+    assert!(dying_pids().contains(&22));
+    clear_dying();
+}
+
+/// Every process the kill signalled is a victim to the fault path: a
+/// faulting thread of a member stops waiting for memory, as one of the
+/// victim does. The session leader and the rest of the machine are not.
+#[test]
+fn every_member_of_the_killed_group_is_an_oom_victim() {
+    let _g = DYING_TEST_LOCK.lock();
+    mark_dying(killed_group(), 0);
+    for pid in [20, 21, 22] {
+        assert!(is_oom_victim(pid), "pid {} was killed with the group", pid);
+    }
+    for pid in [0, 10, 90] {
+        assert!(!is_oom_victim(pid), "pid {} was not killed", pid);
+    }
+    clear_dying();
+    assert!(!is_oom_victim(20));
+}
+
+/// The group the kill records is the group it signals: protected processes
+/// and session leaders keep the rules they had, and are neither signalled
+/// nor waited for.
+#[test]
+fn protected_processes_and_session_leaders_are_not_in_the_killed_group() {
+    let mut init_starts = member(31, 20, 10);
+    init_starts.killable = false; // at OOM_SCORE_ADJ_MIN
+    let members = [
+        member(10, 0, 0),
+        member(20, 0, 10),
+        member(21, 20, 10),
+        init_starts,
+        member(32, 20, 0), // a session leader that shares the group
+    ];
+    let job = job_of(20, members);
+    assert_eq!(signalled_by_kill(20, &job), [20, 21]);
+}
+
+/// The same with real processes: the victim has finished terminating and
+/// left its job, a member of its group exited but still has a thread on its
+/// way out. The killer waits for the member.
+#[test]
+fn a_real_member_not_yet_torn_down_holds_the_kill_back_once_its_leader_is_gone() {
+    use crate::thread::ThreadExt;
+    let _g = DYING_TEST_LOCK.lock();
+    const LEADER: KoID = 57_711;
+    const MEMBER: KoID = 57_712;
+    let member = Process::create_with_fixed_id_ext(
+        &ROOT_JOB,
+        MEMBER,
+        "member",
+        LinuxProcess::new(rcore_fs_ramfs::RamFS::new(), 0),
+    )
+    .unwrap();
+    let _thread = Thread::create_linux(&member).unwrap();
+    member.exit(9);
+    assert!(ROOT_JOB.find_process(MEMBER).is_some());
+    assert!(
+        ROOT_JOB.find_process(LEADER).is_none(),
+        "the leader has left (never created here)"
+    );
+    mark_dying(vec![LEADER, MEMBER], 1_000);
+    assert!(
+        still_dying(census().iter().map(|p| p.id()), 1_001),
+        "the leader was gone and the killer went on with a member still leaving"
+    );
+    clear_dying();
 }
