@@ -2221,6 +2221,8 @@ mod atomic_rollback;
 use atomic_rollback::Rollback;
 mod hw_vblank;
 use hw_vblank::complete_flip;
+mod delivery_claim;
+use delivery_claim::Claimed;
 mod card_display;
 mod fb_refs;
 mod file_inherit;
@@ -6040,29 +6042,52 @@ fn deliver_due_drm_timers() {
     // One sample for the whole delivery: counter and time together.
     let (now_seq, now_time_ns) = vblank_seq_and_time_now();
     let held = hw_vblank::flip_held();
-    let jobs: Vec<PendingDrmTimer> = {
-        let mut queue = PENDING_DRM_TIMERS.lock();
-        // Its vblank has come, wrap-safe; a flip's has unless the hardware
-        // counter says the real one has not ([`hw_vblank`]).
-        let due_now = |job: &PendingDrmTimer| match job {
-            PendingDrmTimer::Flip { .. } => !held,
-            PendingDrmTimer::Vblank { due_seq, .. } | PendingDrmTimer::Sequence { due_seq, .. } => {
-                (due_seq.wrapping_sub(now_seq) as i32) <= 0
-            }
-        };
-        let mut due = Vec::new();
-        let mut waiting = VecDeque::with_capacity(queue.len());
-        while let Some(job) = queue.pop_front() {
-            if due_now(&job) {
-                due.push(job);
-            } else {
-                waiting.push_back(job);
-            }
+    let jobs = take_due_jobs(now_seq, held);
+    deliver_claimed(jobs, Some((now_seq, now_time_ns)));
+    if held {
+        hw_vblank::poll_soon();
+    }
+    // Something scheduled while we delivered: arm one more shot.
+    if !PENDING_DRM_TIMERS.lock().is_empty() {
+        arm_coalesced_drm_timer_locked();
+    }
+}
+
+/// Take the jobs whose vblank has come off the queue, claimed for delivery
+/// in the same acquisition of its lock ([`delivery_claim`]).
+fn take_due_jobs(now_seq: u32, held: bool) -> Vec<Claimed> {
+    let mut queue = PENDING_DRM_TIMERS.lock();
+    // Its vblank has come, wrap-safe; a flip's has unless the hardware
+    // counter says the real one has not ([`hw_vblank`]).
+    let due_now = |job: &PendingDrmTimer| match job {
+        PendingDrmTimer::Flip { .. } => !held,
+        PendingDrmTimer::Vblank { due_seq, .. } | PendingDrmTimer::Sequence { due_seq, .. } => {
+            (due_seq.wrapping_sub(now_seq) as i32) <= 0
         }
-        *queue = waiting;
-        due
     };
-    for job in jobs {
+    let mut due = Vec::new();
+    let mut waiting = VecDeque::with_capacity(queue.len());
+    while let Some(job) = queue.pop_front() {
+        if due_now(&job) {
+            due.push(job);
+        } else {
+            waiting.push_back(job);
+        }
+    }
+    *queue = waiting;
+    delivery_claim::claim_all(&queue, due)
+}
+
+/// Post jobs taken off the queue, each only if its delivery wins the claim
+/// over a cancellation ([`delivery_claim`]): a job cancelled after it left
+/// the queue is dropped unsent, its out-fence and flip count already
+/// settled by the canceller. `now` is the vblank sample the events carry;
+/// `None` takes one if a vblank or sequence event needs it.
+fn deliver_claimed(jobs: Vec<Claimed>, mut now: Option<(u32, u64)>) {
+    for Claimed { job, guard } in jobs {
+        if !guard.win_delivery() {
+            continue;
+        }
         match job {
             PendingDrmTimer::Flip {
                 crtc_id,
@@ -6074,24 +6099,20 @@ fn deliver_due_drm_timers() {
             } => complete_flip(crtc_id, user_data, file, event, out_fence),
             PendingDrmTimer::Vblank { signal, file, .. } => {
                 if let Some(file) = file.upgrade() {
-                    queue_vblank_event(&file, now_seq, signal);
+                    let (seq, _) = *now.get_or_insert_with(vblank_seq_and_time_now);
+                    queue_vblank_event(&file, seq, signal);
                 }
             }
             PendingDrmTimer::Sequence {
                 user_data, file, ..
             } => {
                 if let Some(file) = file.upgrade() {
-                    queue_crtc_sequence_event(&file, now_seq, now_time_ns, user_data);
+                    let (seq, time_ns) = *now.get_or_insert_with(vblank_seq_and_time_now);
+                    queue_crtc_sequence_event(&file, seq, time_ns, user_data);
                 }
             }
         }
-    }
-    if held {
-        hw_vblank::poll_soon();
-    }
-    // Something scheduled while we delivered — arm one more shot.
-    if !PENDING_DRM_TIMERS.lock().is_empty() {
-        arm_coalesced_drm_timer_locked();
+        drop(guard);
     }
 }
 
@@ -6203,34 +6224,25 @@ fn schedule_flip_completion(
 /// dropped or overwritten completion, so no stale `wl_listener` free in labwc.
 /// Pending vblank-wait jobs keep their own pacing and stay queued.
 pub(crate) fn flush_pending_flip_completions() {
-    let flips: Vec<PendingDrmTimer> = {
-        let mut q = PENDING_DRM_TIMERS.lock();
-        let mut kept = VecDeque::with_capacity(q.len());
-        let mut flips = Vec::new();
-        while let Some(job) = q.pop_front() {
-            match job {
-                flip @ PendingDrmTimer::Flip { .. } => flips.push(flip),
-                other => kept.push_back(other),
-            }
-        }
-        *q = kept;
-        flips
-    };
-    // queue_flip_event locks the file's event queue and clears FLIP_EVENT_PENDING;
-    // the PENDING_DRM_TIMERS guard above is already dropped, so no nested lock.
-    for job in flips {
-        if let PendingDrmTimer::Flip {
-            crtc_id,
-            user_data,
-            file,
-            event,
-            out_fence,
-            ..
-        } = job
-        {
-            complete_flip(crtc_id, user_data, file, event, out_fence);
+    // complete_flip locks the file's event queue and clears FLIP_EVENT_PENDING;
+    // the PENDING_DRM_TIMERS guard is already dropped, so no nested lock.
+    deliver_claimed(take_queued_flips(), None);
+}
+
+/// Take every queued flip completion off the queue, claimed for delivery;
+/// vblank waits stay, in order.
+fn take_queued_flips() -> Vec<Claimed> {
+    let mut q = PENDING_DRM_TIMERS.lock();
+    let mut kept = VecDeque::with_capacity(q.len());
+    let mut flips = Vec::new();
+    while let Some(job) = q.pop_front() {
+        match job {
+            flip @ PendingDrmTimer::Flip { .. } => flips.push(flip),
+            other => kept.push_back(other),
         }
     }
+    *q = kept;
+    delivery_claim::claim_all(&q, flips)
 }
 
 /// Self-heal a stale "flip pending" latch.
@@ -6366,46 +6378,36 @@ pub fn cancel_pending_events() {
 /// The jobs leave the queue under its lock and are delivered outside it,
 /// since delivery takes the file's event lock and wakes its pollers.
 fn send_pending_vblank_events_on_off() {
-    let taken: Vec<PendingDrmTimer> = {
-        let mut q = PENDING_DRM_TIMERS.lock();
-        let (taken, kept): (Vec<_>, Vec<_>) = q
-            .drain(..)
-            .partition(|job| !matches!(job, PendingDrmTimer::Flip { .. }));
-        q.extend(kept);
-        taken
-    };
+    let taken = take_vblank_waits();
     if taken.is_empty() {
         return;
     }
-    let (now_seq, now_time_ns) = vblank_seq_and_time_now();
-    for job in taken {
-        match job {
-            PendingDrmTimer::Vblank { signal, file, .. } => {
-                if let Some(file) = file.upgrade() {
-                    queue_vblank_event(&file, now_seq, signal);
-                }
-            }
-            PendingDrmTimer::Sequence {
-                user_data, file, ..
-            } => {
-                if let Some(file) = file.upgrade() {
-                    queue_crtc_sequence_event(&file, now_seq, now_time_ns, user_data);
-                }
-            }
-            // Kept in the queue above.
-            PendingDrmTimer::Flip { .. } => {}
-        }
-    }
+    deliver_claimed(taken, Some(vblank_seq_and_time_now()));
+}
+
+/// Take the vblank and sequence events off the queue, claimed for
+/// delivery; flip completions stay.
+fn take_vblank_waits() -> Vec<Claimed> {
+    let mut q = PENDING_DRM_TIMERS.lock();
+    let (taken, kept): (Vec<_>, Vec<_>) = q
+        .drain(..)
+        .partition(|job| !matches!(job, PendingDrmTimer::Flip { .. }));
+    q.extend(kept);
+    delivery_claim::claim_all(&q, taken)
 }
 
 /// Drain timer jobs that target a closing drm_file (by raw pointer identity).
 fn cancel_pending_timers_for_file(file_ptr: *const DrmFileState) {
-    cancel_pending_timers_where(|job| core::ptr::eq(job.file_ptr(), file_ptr));
+    cancel_pending_timers_where(|_, file| core::ptr::eq(file, file_ptr));
 }
 
-/// Drain the timer jobs `doomed` picks, and only those: every other file's
-/// and process's stay queued, with their place.
-fn cancel_pending_timers_where(doomed: impl Fn(&PendingDrmTimer) -> bool) {
+/// Drain the timer jobs `doomed` picks by owner (pid, file), and only those:
+/// every other file's and process's stay queued, with their place. Jobs a
+/// delivery has already taken off the queue but not yet posted are
+/// cancelled too, unless that delivery won them first ([`delivery_claim`]).
+/// Returns how many jobs it cancelled.
+fn cancel_pending_timers_where(doomed: impl Fn(u64, *const DrmFileState) -> bool) -> usize {
+    let mut cancelled = 0usize;
     let mut cleared_flip = 0usize;
     // The out-fences of the completions dropped here. Linux keeps the event
     // (`drm_events_release` only forgets its `file_priv`) and signals its
@@ -6416,7 +6418,8 @@ fn cancel_pending_timers_where(doomed: impl Fn(&PendingDrmTimer) -> bool) {
     {
         let mut q = PENDING_DRM_TIMERS.lock();
         q.retain(|job| {
-            if doomed(job) {
+            if doomed(job.pid(), job.file_ptr()) {
+                cancelled += 1;
                 if let PendingDrmTimer::Flip { out_fence, .. } = job {
                     cleared_flip += 1;
                     orphaned_fences.extend(*out_fence);
@@ -6426,6 +6429,12 @@ fn cancel_pending_timers_where(doomed: impl Fn(&PendingDrmTimer) -> bool) {
                 true
             }
         });
+        // Under the same guard: a job is either still queued or claimed,
+        // never neither while this looks.
+        let (taken, flips) =
+            delivery_claim::cancel_in_delivery(&q, &doomed, &mut orphaned_fences);
+        cancelled += taken;
+        cleared_flip += flips;
     }
     for handle in orphaned_fences {
         let _ = zcore_drivers::scheme::syncobj::signal(handle);
@@ -6433,6 +6442,7 @@ fn cancel_pending_timers_where(doomed: impl Fn(&PendingDrmTimer) -> bool) {
     for _ in 0..cleared_flip {
         flip_in_flight_done();
     }
+    cancelled
 }
 
 /// Cancel every pending flip, vblank and sequence completion `pid` queued.
@@ -6443,7 +6453,9 @@ fn cancel_pending_timers_where(doomed: impl Fn(&PendingDrmTimer) -> bool) {
 /// The selection is per job ([`PendingDrmTimer::pid`]), never a single
 /// global "last flipper" pid: that used to gate the whole cancellation, so
 /// a process whose `WAIT_VBLANK` / `CRTC_QUEUE_SEQUENCE` was queued while
-/// another process flipped left its events behind when it exited.
+/// another process flipped left its events behind when it exited. Jobs a
+/// delivery took off the queue and has not posted yet are cancelled as
+/// well ([`delivery_claim`]).
 ///
 /// Only the jobs `pid` queued go, through the path a file's close takes
 /// (out-fences signaled, the flip count given back one by one): every
@@ -6452,13 +6464,7 @@ pub fn cancel_events_for_exit(pid: u64) {
     if pid == 0 {
         return;
     }
-    let owned = core::cell::Cell::new(0usize);
-    cancel_pending_timers_where(|job| {
-        let mine = job.pid() == pid;
-        owned.set(owned.get() + mine as usize);
-        mine
-    });
-    let owned = owned.get();
+    let owned = cancel_pending_timers_where(|job_pid, _| job_pid == pid);
     if owned > 0 {
         kernel_hal::klog_info!(
             "[drm] pid={} exited with {} DRM completion(s) pending -- cancelled",
@@ -8574,6 +8580,9 @@ mod vblank_lattice_tests;
 
 #[cfg(test)]
 mod flip_latch_tests;
+
+#[cfg(test)]
+mod delivery_claim_tests;
 
 /// Tests for the reference the present path holds on a framebuffer's backing
 /// while it blits with `DRM_STATE` released.
