@@ -7625,10 +7625,6 @@ pub fn release_process(pid: u64) -> usize {
     // another process keeps what the pid holds through it: handed to that
     // process before anything below releases by pid. See `file_inherit`.
     file_inherit::hand_over_inherited_files(pid);
-    // Its EXECs the DRM core's queue still holds never reach the driver:
-    // their fences fail now, before `nouveau_release_process` tears down
-    // the context they were built for (`exec_sched::release_pid`).
-    super::drm_scheme::exec_sched::release_pid(pid);
     // The closes of files that went before their process did, ahead of the
     // driver's `release_pid` (see `file_handles`).
     file_handles::drain_closed_files();
