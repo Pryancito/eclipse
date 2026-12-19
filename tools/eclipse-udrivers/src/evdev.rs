@@ -390,6 +390,13 @@ impl Evdev {
         &self.info
     }
 
+    /// Where the device is plugged, now that it is plugged somewhere else:
+    /// the same device back on another port keeps this node, and
+    /// `EVIOCGPHYS` has to answer where it is and not where it was.
+    pub fn moved_to(&mut self, phys: String) {
+        self.info.phys = phys;
+    }
+
     /// Whether key `code` is down now: a driver whose device repeats a
     /// held key by sending it again says so with value 2.
     pub fn is_down(&self, code: u16) -> bool {
