@@ -1817,6 +1817,8 @@ impl File {
         if fsize::fsize_room(&inner.inode, offset, buf.len())? < buf.len() {
             return Err(LxError::EFBIG);
         }
+        // No program run from this file is appraised once while it changes.
+        let _writing = super::exec_content::writing(inner.inode.metadata().ok().as_ref());
         let n =
             super::eclipsefs_ioctl::eclipsefs_write_atomic(&inner.inode, &self.path, offset, buf)
                 .ok_or(LxError::EOPNOTSUPP)??;

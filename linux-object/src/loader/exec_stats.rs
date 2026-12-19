@@ -208,7 +208,7 @@ pub fn lines() -> Option<String> {
             row[1].load(Ordering::Relaxed),
             row[2].load(Ordering::Relaxed),
         );
-        let avg = if n > 0 { sum / n } else { 0 };
+        let avg = sum.checked_div(n).unwrap_or(0);
         let _ = write!(
             s,
             " {} {:.1}/{:.2}/{:.1}",
