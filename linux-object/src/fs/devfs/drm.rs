@@ -2945,7 +2945,7 @@ const KMS_FB_HOLDER: u64 = u64::MAX;
 /// its nouveau GEM backing. Dropping the last reference must go through the
 /// driver's GEM_CLOSE path so VM_BIND mappings are drained before RM memory is
 /// returned.
-fn fb_drop_gem_ref(handle_id: u32) {
+fn fb_drop_gem_ref_for(handle_id: u32, holder: u64) {
     if handle_id < zcore_drivers::scheme::gem_mmap::DRIVER_HANDLE_BASE {
         return;
     }
@@ -2956,13 +2956,33 @@ fn fb_drop_gem_ref(handle_id: u32) {
     }
     match prime_import::driver_holding_gem(handle_id).or_else(get_primary_driver) {
         Some(driver) => {
-            driver.nouveau_gem_close(handle_id, KMS_FB_HOLDER);
+            driver.nouveau_gem_close(handle_id, holder);
         }
         None => {
-            zcore_drivers::scheme::gem_mmap::dec_ref(handle_id, KMS_FB_HOLDER);
+            zcore_drivers::scheme::gem_mmap::dec_ref(handle_id, holder);
         }
     }
     nouveau_cpu_vmo_forget_if_gone(handle_id);
+}
+
+fn fb_drop_gem_ref(handle_id: u32) {
+    fb_drop_gem_ref_for(handle_id, KMS_FB_HOLDER);
+}
+
+/// A present operation can outlive the framebuffer-table entry it copied.
+/// Keep a distinct GEM holder while software/CE scanout and cursor compositing
+/// read the source address. The framebuffer holder and PRIME holder use the
+/// two preceding sentinel values.
+const KMS_SCANOUT_HOLDER: u64 = u64::MAX - 2;
+
+struct ScanoutGemRef {
+    handle_id: u32,
+}
+
+impl Drop for ScanoutGemRef {
+    fn drop(&mut self) {
+        fb_drop_gem_ref_for(self.handle_id, KMS_SCANOUT_HOLDER);
+    }
 }
 
 /// A GEM reference acquired while ADDFB2 is still being constructed. Every
@@ -3934,17 +3954,39 @@ fn cursor_read_is_synced(
 /// already gone by then, which covers userspace writers but says nothing about a
 /// kernel blit in flight on another CPU.
 ///
-/// The second element is that reference: a [`ScanoutPin`], taken in the same
-/// critical section the framebuffer is copied out in. It covers both kinds of
-/// backing. A dumb buffer's `Arc<VmObject>` is cloned into the pin; a nouveau
-/// GEM object has no `VmObject`, and used to be covered by nothing at all --
-/// `remove_fb` dropped the fb's `KMS_FB_HOLDER` reference while the blit (or
-/// the CE copy, which runs to `ce_finish`) was still reading it. Now an `RMFB`
-/// that finds the fb pinned *retires* it instead: the id is gone, the
-/// reference is the pin's, and dropping the pin is what frees the memory. See
-/// [`scanout_pin`].
-fn snapshot_fb_for_present(fb_id: u32) -> Option<(DrmFramebuffer, ScanoutPin)> {
-    ScanoutPin::take(fb_id)
+/// The second element is that reference. It is `None` when the backing is a
+/// nouveau GEM object, which has no `VmObject` to take a reference on -- that
+/// case is covered instead by retiring the framebuffer when the GEM object is
+/// freed (see [`retire_framebuffers_for_handle`]), which closes the window from
+/// the other end.
+fn snapshot_fb_for_present(
+    fb_id: u32,
+) -> Option<(DrmFramebuffer, Option<Arc<VmObject>>, Option<ScanoutGemRef>)> {
+    let state = DRM_STATE.lock();
+    let fb = *state.framebuffers.iter().find(|f| f.id == fb_id)?;
+    let backing = state
+        .fb_backing
+        .iter()
+        .find(|(id, _)| *id == fb_id)
+        .map(|(_, vmo)| vmo.clone());
+
+    let gem_ref = if fb.gem_handle_id >= zcore_drivers::scheme::gem_mmap::DRIVER_HANDLE_BASE {
+        // Acquire while DRM_STATE still protects the framebuffer lookup:
+        // removal cannot drop the framebuffer's holder between the snapshot
+        // and this independent reference. If a Nouveau GEM is no longer
+        // tracked, refuse the snapshot rather than read its stale PA.
+        zcore_drivers::scheme::gem_mmap::add_ref(
+            fb.gem_handle_id,
+            KMS_SCANOUT_HOLDER,
+        )?;
+        Some(ScanoutGemRef {
+            handle_id: fb.gem_handle_id,
+        })
+    } else {
+        None
+    };
+
+    Some((fb, backing, gem_ref))
 }
 
 /// How many retired framebuffer ids [`DrmState::fb_retirements`] remembers.
@@ -4153,7 +4195,7 @@ pub fn scanout_region_checked(
 ) -> Result<(), PresentError> {
     // `_backing` is held for the whole function on purpose: it is what stops a
     // concurrent RMFB or process exit from freeing the frames under the blit.
-    let (fb, _backing) = match snapshot_fb_for_present(fb_id) {
+    let (fb, _backing, _gem_ref) = match snapshot_fb_for_present(fb_id) {
         Some(v) => v,
         None => {
             warn!("[drm] scanout: fb_id={} not found", fb_id);
@@ -5155,7 +5197,7 @@ fn composite_cursor_after_driver_flip(fb_id: u32) -> bool {
     let Some((nx, ny, nw, nh, bmp)) = new else {
         return false;
     };
-    let Some((fb, _backing)) = snapshot_fb_for_present(fb_id) else {
+    let Some((fb, _backing, _gem_ref)) = snapshot_fb_for_present(fb_id) else {
         return false;
     };
     let Some(display) = primary_display() else {
@@ -5320,7 +5362,7 @@ pub fn repaint_for_cursor() {
         return;
     }
     // Same lifetime guard as `scanout_region`: this blits with the lock dropped.
-    let (fb, _backing) = match snapshot_fb_for_present(fb_id) {
+    let (fb, _backing, _gem_ref) = match snapshot_fb_for_present(fb_id) {
         Some(v) => v,
         None => return,
     };

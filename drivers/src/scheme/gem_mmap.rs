@@ -180,6 +180,8 @@ struct MappedGem {
     /// compositor's buffers by guessing a handle, and a client that died
     /// without closing its own self-imports leaked the buffer until reboot
     /// (its import references were not attributable to it).
+    /// holders include the creator, PRIME imports, dma-buf exports, KMS
+    /// framebuffers, and any active hardware scanout surface.
     holders: Vec<u64>,
     /// Whether this object's host physical address has ever been handed to a
     /// consumer that needs it (mmap, PRIME export, ADDFB2, the cursor). Only
