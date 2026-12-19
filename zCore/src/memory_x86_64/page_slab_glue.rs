@@ -11,7 +11,7 @@
 //! said no, and the shell died with it. Inside the buddy the slab is under
 //! the same ceiling, growth and gate as every other block.
 
-use super::page_slab::{self, Class, Owned};
+use super::page_slab::{self, Class, Owned, Parked};
 use super::{HeldByCurrentCpu, Mutex};
 use core::alloc::Layout;
 use core::ptr::NonNull;
@@ -41,8 +41,13 @@ static ARENA_WORDS: [AtomicU64; super::KERNEL_HEAP_SIZE / page_slab::PAGE / 64 +
 static REFILLING: [AtomicBool; kernel_hal::cpu_topology::PERCPU_SLOTS] =
     [const { AtomicBool::new(false) }; kernel_hal::cpu_topology::PERCPU_SLOTS];
 
-/// Slab pages held, all classes.
+/// Slab pages held, all classes, the parked ones among them: a page is
+/// counted until the buddy has it back.
 static PAGES: AtomicUsize = AtomicUsize::new(0);
+
+/// Empty pages freed under the heap lock, waiting to go back (see
+/// [`Parked`]).
+static PARKED: Parked = Parked::new();
 
 /// Bytes of the objects out of their pages, all classes: live ones and
 /// the ones the per-CPU front cache holds. Counted here, on the slab's
@@ -169,29 +174,69 @@ fn take_page() -> Option<usize> {
     if heap.held_by_current_cpu() {
         return None;
     }
-    heap.lock()
-        .alloc(page_layout())
-        .ok()
-        .map(|p| p.as_ptr() as usize)
+    let mut buddy = heap.lock();
+    // SAFETY: the heap lock is held, by this call.
+    unsafe { give_back_parked(&mut buddy) };
+    buddy.alloc(page_layout()).ok().map(|p| p.as_ptr() as usize)
 }
 
-/// A slab page back to the buddy, cleared from its bitmap first. One
-/// this CPU cannot give back (it holds the heap lock) is leaked, with
-/// a line.
+/// A slab page back to the buddy. One this CPU cannot give back now
+/// (it holds the heap lock: taking it again would wait for ever) is
+/// parked, still counted and still marked in the bitmap, and goes back
+/// with the next page any CPU takes or gives.
 fn give_page(page: usize) {
+    let heap = &super::HEAP_ALLOCATOR.0;
+    if heap.held_by_current_cpu() {
+        // SAFETY: an empty page off every class list, its header's
+        // magic cleared by `Class::free`: no free finds an object on
+        // it, and nothing else writes it.
+        unsafe { PARKED.push(page) };
+        return note_parked(page);
+    }
+    let mut buddy = heap.lock();
+    // SAFETY: the heap lock is held, by this call.
+    unsafe {
+        give_back_parked(&mut buddy);
+        give_back(&mut buddy, page);
+    }
+}
+
+/// `page` off the bitmap, to the buddy, and off the count: only now,
+/// with the buddy holding it, is it no longer the slab's memory.
+///
+/// # Safety
+/// `page` is a block `take_page` had from the buddy, of a page's
+/// layout, on no class list, and `buddy` is the heap's locked buddy.
+unsafe fn give_back(buddy: &mut Buddy, page: usize) {
     if let Some((b, i)) = bit_of(page) {
         b.clear(i);
     }
+    buddy.dealloc(NonNull::new_unchecked(page as *mut u8), page_layout());
     PAGES.fetch_sub(1, Ordering::Relaxed);
-    let heap = &super::HEAP_ALLOCATOR.0;
-    if heap.held_by_current_cpu() {
-        return refuse(page, "empty page, heap lock held by this CPU");
+}
+
+type Buddy = buddy_system_allocator::Heap<{ super::ORDER }>;
+
+/// Every parked page back to the buddy, whose lock this CPU holds.
+///
+/// # Safety
+/// `buddy` is the heap's locked buddy.
+unsafe fn give_back_parked(buddy: &mut Buddy) {
+    if PARKED.any() {
+        PARKED.take_all(|page| give_back(buddy, page));
     }
-    // SAFETY: a block `take_page` had from the buddy, of this layout,
-    // off every class list.
-    unsafe {
-        heap.lock()
-            .dealloc(NonNull::new_unchecked(page as *mut u8), page_layout());
+}
+
+/// Pages parked so far, for the line below.
+static PARKED_EVER: AtomicUsize = AtomicUsize::new(0);
+
+fn note_parked(page: usize) {
+    if PARKED_EVER.fetch_add(1, Ordering::Relaxed) < 4 {
+        super::emit(format_args!(
+            "\n[slab] empty page {:#x} parked: heap lock held by this CPU, \
+             it goes back with the next page\n",
+            page
+        ));
     }
 }
 
@@ -258,6 +303,65 @@ pub fn is_object_pow2(addr: usize, size: usize) -> bool {
     // SAFETY: `owns(addr)`, checked by the caller. A class out of
     // range is refused here.
     i < page_slab::CLASSES && unsafe { page_slab::is_object(addr, i) }
+}
+
+/// Why a free of a block of a slab page is refused before anything
+/// counts it ([`check_free`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unfreeable {
+    /// Not the start of an object of its class.
+    NotObject,
+    /// Free in its page already.
+    Free,
+    /// In a front cache already: freed once, not handed out since.
+    Cached,
+}
+
+/// Whether `addr`, inside a slab page, may be freed as a block of
+/// `size` bytes (a power of two, as in [`is_object_pow2`]): an object
+/// of its page, out of it, and not held by a front cache. Asked by the
+/// heap's free before the front cache or a counter sees the block, so
+/// that a second free changes no list and no figure.
+///
+/// A front cache marks the blocks it holds; a free that finds that
+/// cache's lock busy goes to the page without passing its check, and
+/// the page counts a cached block as out. The mark is read here so
+/// that such a free cannot put the block in its page as well.
+pub fn check_free(addr: usize, size: usize) -> Result<(), Unfreeable> {
+    let i = (size.trailing_zeros() as usize).wrapping_sub(page_slab::MIN_SHIFT);
+    if i >= page_slab::CLASSES {
+        return Err(Unfreeable::NotObject);
+    }
+    // SAFETY: `owns(addr)`, checked by the caller.
+    match unsafe { page_slab::object(addr, i) } {
+        page_slab::Object::Not => Err(Unfreeable::NotObject),
+        page_slab::Object::Free => Err(Unfreeable::Free),
+        page_slab::Object::Out => {
+            // SAFETY: an object out of its page, of at least 16 bytes,
+            // that the caller is freeing: its second word is readable.
+            let mark = unsafe {
+                core::ptr::read_volatile((addr + core::mem::size_of::<usize>()) as *const usize)
+            };
+            if mark == super::free_lists::tag_of(addr) {
+                Err(Unfreeable::Cached)
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+/// A free [`check_free`] refused: leaked (it is not the caller's to
+/// free), with a line.
+pub fn refuse_free(addr: usize, why: Unfreeable) {
+    refuse(
+        addr,
+        match why {
+            Unfreeable::NotObject => "not an object start",
+            Unfreeable::Free => "double free: already free in its page",
+            Unfreeable::Cached => "double free: already in a front cache",
+        },
+    );
 }
 
 /// Give back a block of a slab page. A block that is not an

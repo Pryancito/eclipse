@@ -3232,24 +3232,30 @@ cfg_if! {
                 // slab reads or writes a byte of it. By the buddy's rounding
                 // of the block, which is the slab's class (both: a power of
                 // two, at least the size, the alignment and 16 bytes).
+                // Out of its page and in no front cache too: a second free
+                // is refused before any list or counter below sees it.
                 #[cfg(not(feature = "mem-debug"))]
-                if from_pages
-                    && !page_slab_glue::is_object_pow2(
+                if from_pages {
+                    match page_slab_glue::check_free(
                         ptr as usize,
                         buddy_block_size(Layout::from_size_align_unchecked(
                             sz + REDZONE,
                             layout.align(),
                         )),
-                    )
-                {
-                    report_wild_block(
-                        "dealloc",
-                        heap_regions::BlockFault::Outside,
-                        ptr as usize,
-                        sz,
-                        layout.align(),
-                    );
-                    return;
+                    ) {
+                        Ok(()) => {}
+                        Err(page_slab_glue::Unfreeable::NotObject) => {
+                            report_wild_block(
+                                "dealloc",
+                                heap_regions::BlockFault::Outside,
+                                ptr as usize,
+                                sz,
+                                layout.align(),
+                            );
+                            return;
+                        }
+                        Err(why) => return page_slab_glue::refuse_free(ptr as usize, why),
+                    }
                 }
                 #[cfg(feature = "mem-debug")]
                 let from_pages = false;
