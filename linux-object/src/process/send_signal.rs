@@ -34,7 +34,7 @@ pub fn default_sigpending_limit(memory: usize) -> u64 {
 /// Linux's `max_threads` (`set_max_threads()`) for a machine of `memory`
 /// bytes: as many tasks as there are 16 KiB kernel stacks in an eighth of
 /// memory, kept between 20 and `FUTEX_TID_MASK`. `/proc/sys/kernel/threads-max`
-/// and the cap [`crate::thread::may_add_task`] holds every `fork` and `clone` to.
+/// and the cap `crate::thread::reserve_task_slots` holds every `fork` and `clone` to.
 pub fn max_threads(memory: usize) -> u64 {
     const THREAD_SIZE: u64 = 16 * 1024;
     const MIN_THREADS: u64 = 20;

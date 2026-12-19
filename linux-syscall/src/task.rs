@@ -20,7 +20,7 @@ use linux_object::process::{
     RLIMIT_NICE, RLIMIT_RTPRIO,
 };
 use linux_object::signal::SigInfo;
-use linux_object::thread::{CurrentThreadExt, RobustList, ThreadExt};
+use linux_object::thread::{CurrentThreadExt, NewTask, RobustList, ThreadExt};
 use linux_object::time::RUsage;
 use linux_object::time::TimeSpec;
 use zircon_object::object::{KernelObject, KoID, Signal};
@@ -789,23 +789,22 @@ impl Syscall<'_> {
         mut words: ParentWords,
     ) -> LxResult<(Arc<Process>, KoID)> {
         info!("fork: newsp={:#x} newtls={:#x}", newsp, newtls);
-        self.linux_process().may_start_task()?;
+        let mut reserved = self.linux_process().reserve_task(NewTask::Process)?;
         words.check(self.linux_process())?;
-        let new_proc = Process::fork_into(self.zircon_process(), false, words.pid_ns.take())?;
-        if let Some(ns) = words.user_ns.take() {
-            new_proc.linux().enter_user_ns(ns);
-        }
-        if let Some(copy) = words.mnt_ns.take() {
-            new_proc.linux().enter_mnt_ns(copy);
-        }
-        if let Some(ns) = words.nsproxy.take() {
-            new_proc.linux().set_nsproxy(ns);
-        }
+        let new_proc = self.new_child_process(false, &mut words, &mut reserved)?;
         let path = new_proc.linux().execute_path();
         if !path.is_empty() {
             new_proc.set_name(comm_from_path(&path));
         }
-        let tid = self.start_forked_thread(&new_proc, newsp, newtls, ctid, child_of, words)?;
+        let tid = self.start_forked_thread(
+            &new_proc,
+            newsp,
+            newtls,
+            ctid,
+            child_of,
+            words,
+            &mut reserved,
+        )?;
         info!("fork: {} -> {}", self.zircon_process().id(), new_proc.id());
         Ok((new_proc, tid))
     }
@@ -826,23 +825,22 @@ impl Syscall<'_> {
         mut words: ParentWords,
     ) -> LxResult<(Arc<Process>, KoID)> {
         info!("vfork: newsp={:#x} newtls={:#x}", newsp, newtls);
-        self.linux_process().may_start_task()?;
+        let mut reserved = self.linux_process().reserve_task(NewTask::Process)?;
         words.check(self.linux_process())?;
         // After the checks that allocate nothing; the thread's charge is next.
         self.wait_for_heap_room(linux_object::thread::THREAD_KMEM_COST)
             .await;
-        let new_proc =
-            Process::fork_into(self.zircon_process(), shares_memory, words.pid_ns.take())?;
-        if let Some(ns) = words.user_ns.take() {
-            new_proc.linux().enter_user_ns(ns);
-        }
-        if let Some(copy) = words.mnt_ns.take() {
-            new_proc.linux().enter_mnt_ns(copy);
-        }
-        if let Some(ns) = words.nsproxy.take() {
-            new_proc.linux().set_nsproxy(ns);
-        }
-        let tid = self.start_forked_thread(&new_proc, newsp, newtls, ctid, child_of, words)?;
+        let new_proc = self.new_child_process(shares_memory, &mut words, &mut reserved)?;
+        let tid = self.start_forked_thread(
+            &new_proc,
+            newsp,
+            newtls,
+            ctid,
+            child_of,
+            words,
+            &mut reserved,
+        )?;
+        drop(reserved);
 
         let new_proc_obj: Arc<dyn KernelObject> = new_proc.clone();
         info!(
@@ -1170,9 +1168,11 @@ impl Syscall<'_> {
         // signal frames at the same pages would overwrite each other. The
         // signal mask does come across (pthread_create(3)).
         // A thread is a task like any other to `RLIMIT_NPROC`.
-        self.linux_process().may_start_task()?;
+        let mut reserved = self.linux_process().reserve_task(NewTask::Thread)?;
         let inherited = self.thread.lock_linux().new_thread();
-        let new_thread = Thread::create_linux_with(self.zircon_process(), inherited)?;
+        let new_thread =
+            Thread::create_linux_reserved(self.zircon_process(), inherited, &mut reserved)?;
+        drop(reserved);
         new_thread.inherit_sched(self.thread);
         // Again, now that it is in the process's list: a sibling may have
         // put every thread in a sandbox between the copy above and here.

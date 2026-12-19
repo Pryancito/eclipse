@@ -17,6 +17,7 @@
 //! happens to have running.
 
 use super::*;
+use crate::thread::NewTask;
 
 /// The effective process group of every live process, for [`setsid_verdict`].
 pub fn live_effective_pgids() -> Vec<KoID> {
@@ -245,35 +246,39 @@ impl LinuxProcess {
     /// `copy_process`'s `RLIMIT_NPROC` test, for one more task started by
     /// this process: `EAGAIN` once its real user has as many as its soft
     /// limit allows. Root, and a caller with `CAP_SYS_RESOURCE` or
-    /// `CAP_SYS_ADMIN`, are not held to it, as in Linux.
+    /// `CAP_SYS_ADMIN`, are not held to it, as in Linux, but their tasks are
+    /// counted all the same.
     ///
-    /// Unlimited, the usual case, costs one read of the limit; a limit set
-    /// costs a census per `fork`, `clone` and `pthread_create`. The census is
-    /// taken before the task exists, so two of them racing can both get the
-    /// last one (Linux charges first and tests after, atomically).
+    /// The answer is the places the task takes ([`TaskReservation`]), taken
+    /// in the same step as each test: the machine-wide `threads-max` first,
+    /// which holds root too, then the user's count ([`user_tasks`]). The
+    /// call hands them to what it makes, and they go back if it makes
+    /// nothing. This used to take a census before the task existed, so two
+    /// `clone`s racing could both get the last place; the census
+    /// ([`tasks_of_user`]) is what the count is checked against now.
     ///
-    /// The machine-wide `threads-max` comes first and holds root too
-    /// ([`crate::thread::may_add_task`]).
-    pub fn may_start_task(&self) -> LxResult {
-        crate::thread::may_add_task()?;
+    /// [`TaskReservation`]: crate::thread::TaskReservation
+    pub fn reserve_task(&self, kind: NewTask) -> LxResult<crate::thread::TaskReservation> {
+        let mut reserved = crate::thread::reserve_task_slots(kind)?;
         let limit = self
             .rlimit(RLIMIT_NPROC, None, false)
             .map_or(RLIM_INFINITY, |limit| limit.cur);
-        if limit == RLIM_INFINITY {
-            return Ok(());
-        }
         let ruid = self.uid();
-        if ruid == ROOT_UID || self.capable(CAP_SYS_RESOURCE) || self.capable(CAP_SYS_ADMIN) {
-            return Ok(());
+        let held = limit != RLIM_INFINITY
+            && ruid != ROOT_UID
+            && !self.capable(CAP_SYS_RESOURCE)
+            && !self.capable(CAP_SYS_ADMIN);
+        match UserUnit::charge(ruid, held.then_some(limit)) {
+            Some(unit) => reserved.user = Some(unit),
+            None => {
+                info!(
+                    "RLIMIT_NPROC: uid {} is at its limit of {} tasks",
+                    ruid, limit
+                );
+                return Err(LxError::EAGAIN);
+            }
         }
-        if tasks_of_user(ruid) as u64 >= limit {
-            info!(
-                "RLIMIT_NPROC: uid {} is at its limit of {} tasks",
-                ruid, limit
-            );
-            return Err(LxError::EAGAIN);
-        }
-        Ok(())
+        Ok(reserved)
     }
 
     /// The dead child `pid` names, as long as this process keeps it: on file

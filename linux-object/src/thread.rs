@@ -29,6 +29,13 @@ pub trait ThreadExt {
     /// Create a thread carrying `linux`, which a creating thread built with
     /// [`LinuxThread::child_of`].
     fn create_linux_with(proc: &Arc<Process>, linux: LinuxThread) -> ZxResult<Arc<Self>>;
+    /// [`create_linux_with`](Self::create_linux_with), in the places
+    /// `reserved` took for it ([`TaskReservation`]).
+    fn create_linux_reserved(
+        proc: &Arc<Process>,
+        linux: LinuxThread,
+        reserved: &mut TaskReservation,
+    ) -> ZxResult<Arc<Self>>;
     /// lock and get Linux thread
     fn lock_linux(&self) -> LinuxThreadGuard<'_>;
     /// Like [`lock_linux`](Self::lock_linux) but returns `None` instead of
@@ -202,6 +209,9 @@ pub struct LinuxThreadExt {
     _charge: crate::kmem::Charge,
     /// The thread's place in [`LIVE_TASKS`].
     _slot: TaskSlot,
+    /// The thread's place among its process's tasks in its user's count
+    /// (`RLIMIT_NPROC`), when it has a Linux process.
+    _user: Option<crate::process::UserTaskMember>,
     /// Its tid in its process's PID namespace, when that is not the
     /// machine's and it is not the leader (whose tid is the pid).
     pid: crate::process::PidNumber,
@@ -213,12 +223,13 @@ static LIVE_TASKS: AtomicUsize = AtomicUsize::new(0);
 static LIVE_PROCS: AtomicUsize = AtomicUsize::new(0);
 
 /// One count in [`LIVE_TASKS`], for as long as the thread lives.
-struct TaskSlot;
+#[derive(Debug)]
+pub struct TaskSlot(());
 
 impl TaskSlot {
     fn take() -> Self {
         LIVE_TASKS.fetch_add(1, Ordering::Relaxed);
-        TaskSlot
+        TaskSlot(())
     }
 }
 
@@ -229,6 +240,7 @@ impl Drop for TaskSlot {
 }
 
 /// One count in [`LIVE_PROCS`], for as long as the process object lives.
+#[derive(Debug)]
 pub struct ProcSlot(());
 
 impl ProcSlot {
@@ -245,6 +257,63 @@ impl Drop for ProcSlot {
     }
 }
 
+/// One more of `counter`, unless it is at `max`: test and count in one step.
+fn take_below(counter: &AtomicUsize, max: u64) -> bool {
+    counter
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            ((n as u64) < max).then_some(n + 1)
+        })
+        .is_ok()
+}
+
+/// What a new task is: a thread of the caller's process, or a new process
+/// (`fork`, `vfork`, `clone` without `CLONE_THREAD`) with its first thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NewTask {
+    /// `clone(CLONE_THREAD)`, `pthread_create`.
+    Thread,
+    /// `fork`, `vfork`, `clone` of a process.
+    Process,
+}
+
+/// The places a task about to be made has already taken.
+///
+/// The limits a new task is held to (`threads-max`, `RLIMIT_NPROC`) are
+/// kept by counting first, in the same atomic step as the test, never by
+/// looking at what exists and counting afterwards: two `clone`s racing on
+/// two CPUs both saw one place left and both took it. The thread or process
+/// made takes the places over ([`ThreadExt::create_linux_reserved`],
+/// [`ProcessExt::fork_reserved`](crate::process::ProcessExt::fork_reserved));
+/// whatever is left when the reservation is dropped -- the call failed
+/// before it made the task -- is given back as it drops.
+#[derive(Debug, Default)]
+pub struct TaskReservation {
+    /// The new thread's place in [`LIVE_TASKS`].
+    pub(crate) task: Option<TaskSlot>,
+    /// A new process's place in [`LIVE_PROCS`].
+    pub(crate) proc: Option<ProcSlot>,
+    /// The new task's place in its real user's count (`RLIMIT_NPROC`).
+    pub(crate) user: Option<crate::process::UserUnit>,
+}
+
+impl TaskReservation {
+    /// No place taken: whatever is made with it is counted all the same,
+    /// past every limit. For the tasks the kernel makes itself and for the
+    /// tests.
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// Which places it still holds -- thread, process, user -- for the tests.
+    pub fn holds(&self) -> (bool, bool, bool) {
+        (
+            self.task.is_some(),
+            self.proc.is_some(),
+            self.user.is_some(),
+        )
+    }
+}
+
 /// `copy_process`'s `max_threads` test: `EAGAIN` once the machine has as
 /// many Linux threads, or as many processes, as
 /// `/proc/sys/kernel/threads-max` says, root included, as in Linux.
@@ -258,25 +327,58 @@ impl Drop for ProcSlot {
 /// thread left and keeps its kernel objects until it is reaped, and an OOM
 /// killer that kills the children of a bomb that never waits makes nothing
 /// but zombies; Linux counts a zombie in `nr_threads` until `release_task`.
-/// Read without a lock, as Linux does: two forks racing may both get the
-/// last place.
-pub fn may_add_task() -> LxResult {
+///
+/// The places are taken here, in the same step as the test, and the new
+/// task keeps them ([`TaskReservation`]). Read first and counted later, as
+/// this was, two forks racing could both get the last place.
+pub(crate) fn reserve_task_slots(kind: NewTask) -> LxResult<TaskReservation> {
     let memory = kernel_hal::mem::memory_usage().1;
     if memory == 0 {
         // A HAL that does not know its memory (libos) has no cap to hold.
-        return Ok(());
+        return Ok(TaskReservation {
+            task: Some(TaskSlot::take()),
+            proc: (kind == NewTask::Process).then(ProcSlot::take),
+            user: None,
+        });
     }
-    let max = crate::process::max_threads(memory);
-    let threads = LIVE_TASKS.load(Ordering::Relaxed) as u64;
-    let procs = LIVE_PROCS.load(Ordering::Relaxed) as u64;
-    if threads >= max || procs >= max {
+    reserve_task_slots_below(kind, crate::process::max_threads(memory))
+}
+
+/// [`reserve_task_slots`] against a cap of `max`, for the tests.
+pub fn reserve_task_slots_below(kind: NewTask, max: u64) -> LxResult<TaskReservation> {
+    let refused = || {
         warn!(
             "fork: threads-max ({}) reached: {} threads, {} processes",
-            max, threads, procs
+            max,
+            LIVE_TASKS.load(Ordering::Relaxed),
+            LIVE_PROCS.load(Ordering::Relaxed)
         );
-        return Err(LxError::EAGAIN);
+        LxError::EAGAIN
+    };
+    let proc = match kind {
+        NewTask::Process => {
+            if !take_below(&LIVE_PROCS, max) {
+                return Err(refused());
+            }
+            Some(ProcSlot(()))
+        }
+        // A thread takes no process place, but is refused all the same once
+        // the processes are at the cap, as before.
+        NewTask::Thread if LIVE_PROCS.load(Ordering::Acquire) as u64 >= max => {
+            return Err(refused());
+        }
+        NewTask::Thread => None,
+    };
+    if !take_below(&LIVE_TASKS, max) {
+        // `proc` is given back as it drops.
+        drop(proc);
+        return Err(refused());
     }
-    Ok(())
+    Ok(TaskReservation {
+        task: Some(TaskSlot(())),
+        proc,
+        user: None,
+    })
 }
 
 /// [`LIVE_TASKS`] and [`LIVE_PROCS`], for the tests.
@@ -312,6 +414,12 @@ impl LinuxThreadExt {
     /// a new flag makes a child inherit a pending signal, a hardcoded zero
     /// publishes a lie and this does not.
     pub fn new(linux: LinuxThread) -> Self {
+        Self::with_slot(linux, TaskSlot::take())
+    }
+
+    /// [`new`](Self::new), in the place `slot` already holds in
+    /// [`LIVE_TASKS`].
+    fn with_slot(linux: LinuxThread, slot: TaskSlot) -> Self {
         let deliverable = AtomicU64::new(linux.deliverable_signals());
         // A forked child starts inside its parent's sandbox.
         let seccomp = AtomicBool::new(linux.seccomp.is_on());
@@ -321,13 +429,20 @@ impl LinuxThreadExt {
             inner: Mutex::new(linux),
             waiter: Mutex::new(None),
             _charge: crate::kmem::Charge::none(),
-            _slot: TaskSlot::take(),
+            _slot: slot,
+            _user: None,
             pid: crate::process::PidNumber::new(crate::process::PidNamespace::initial()),
         }
     }
 
-    /// [`new`](Self::new), charged to `proc`'s account, or refused.
-    fn charged_to(linux: LinuxThread, proc: &Process) -> ZxResult<Self> {
+    /// [`new`](Self::new), charged to `proc`'s account, or refused, in the
+    /// places `reserved` took for it (the ones it did not take are taken
+    /// now, past any limit).
+    fn charged_to(
+        linux: LinuxThread,
+        proc: &Process,
+        reserved: &mut TaskReservation,
+    ) -> ZxResult<Self> {
         // Into the reserve when init or a -1000 server makes the thread,
         // for its own process or for the child it forks.
         let charge = crate::kmem::Charge::try_to_with(
@@ -341,10 +456,15 @@ impl LinuxThreadExt {
             .map_or_else(crate::process::PidNamespace::initial, |lp| {
                 lp.pid_ns().clone()
             });
+        let slot = reserved.task.take().unwrap_or_else(TaskSlot::take);
+        let user = proc
+            .try_linux()
+            .map(|lp| lp.user_tasks().join(reserved.user.take()));
         Ok(Self {
             _charge: charge,
+            _user: user,
             pid: crate::process::PidNumber::new(ns),
-            ..Self::new(linux)
+            ..Self::with_slot(linux, slot)
         })
     }
 
@@ -482,7 +602,7 @@ impl ThreadExt for Thread {
         let leader = Thread::create_with_ext_id(
             proc,
             &self.name(),
-            LinuxThreadExt::charged_to(LinuxThread::initial(), proc)?,
+            LinuxThreadExt::charged_to(LinuxThread::initial(), proc, &mut TaskReservation::none())?,
             Some(proc.id()),
         )?;
         core::mem::swap(&mut *self.lock_linux(), &mut *leader.lock_linux());
@@ -498,7 +618,15 @@ impl ThreadExt for Thread {
     }
 
     fn create_linux_with(proc: &Arc<Process>, linux: LinuxThread) -> ZxResult<Arc<Self>> {
-        let linux_thread = LinuxThreadExt::charged_to(linux, proc)?;
+        Self::create_linux_reserved(proc, linux, &mut TaskReservation::none())
+    }
+
+    fn create_linux_reserved(
+        proc: &Arc<Process>,
+        linux: LinuxThread,
+        reserved: &mut TaskReservation,
+    ) -> ZxResult<Arc<Self>> {
+        let linux_thread = LinuxThreadExt::charged_to(linux, proc, reserved)?;
         // The thread-group leader (the process's first/main thread) must have a
         // TID equal to the process PID, just like Linux. Userspace relies on
         // this: e.g. winit's `is_main_thread()` panics unless gettid()==getpid()
@@ -1877,6 +2005,8 @@ mod robust_exit_tests;
 mod successor_tests;
 #[cfg(test)]
 mod taken_siginfo_tests;
+#[cfg(test)]
+mod task_slot_tests;
 
 #[cfg(test)]
 mod signal_delivery_tests {

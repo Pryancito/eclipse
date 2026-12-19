@@ -44,6 +44,8 @@ pub mod syscall_redirect;
 pub use forking_thread::forget_forking_thread;
 /// The file-descriptor table's allocator and its two range sweeps.
 mod census;
+mod user_tasks;
+pub use user_tasks::{user_tasks, UserTaskMember, UserTasks, UserUnit};
 mod child_usage;
 /// Who may chown what, and the set-ID bits it takes away.
 mod chown;
@@ -108,6 +110,15 @@ pub trait ProcessExt {
         vfork: bool,
         pid_ns: Option<Arc<PidNamespace>>,
     ) -> ZxResult<Arc<Self>>;
+    /// [`fork_into`](Self::fork_into), in the places `reserved` took for the
+    /// child ([`crate::thread::TaskReservation`]): its place among the
+    /// machine's processes and its user's tasks.
+    fn fork_reserved(
+        parent: &Arc<Self>,
+        vfork: bool,
+        pid_ns: Option<Arc<PidNamespace>>,
+        reserved: &mut crate::thread::TaskReservation,
+    ) -> ZxResult<Arc<Self>>;
 }
 
 /// What a new child process runs in.
@@ -129,6 +140,7 @@ trait NewChild {
         parent: &Arc<Self>,
         memory: ChildMemory,
         pid_ns: Option<Arc<PidNamespace>>,
+        reserved: &mut crate::thread::TaskReservation,
     ) -> ZxResult<Arc<Self>>;
 }
 
@@ -641,11 +653,21 @@ impl ProcessExt for Process {
     ///
     /// [Fork]: http://man7.org/linux/man-pages/man2/fork.2.html
     fn fork_from(parent: &Arc<Self>) -> ZxResult<Arc<Self>> {
-        Self::new_child(parent, ChildMemory::Copy, None)
+        Self::new_child(
+            parent,
+            ChildMemory::Copy,
+            None,
+            &mut crate::thread::TaskReservation::none(),
+        )
     }
 
     fn vfork_from(parent: &Arc<Self>) -> ZxResult<Arc<Self>> {
-        Self::new_child(parent, ChildMemory::Parents, None)
+        Self::new_child(
+            parent,
+            ChildMemory::Parents,
+            None,
+            &mut crate::thread::TaskReservation::none(),
+        )
     }
 
     fn fork_into(
@@ -653,12 +675,26 @@ impl ProcessExt for Process {
         vfork: bool,
         pid_ns: Option<Arc<PidNamespace>>,
     ) -> ZxResult<Arc<Self>> {
+        Self::fork_reserved(
+            parent,
+            vfork,
+            pid_ns,
+            &mut crate::thread::TaskReservation::none(),
+        )
+    }
+
+    fn fork_reserved(
+        parent: &Arc<Self>,
+        vfork: bool,
+        pid_ns: Option<Arc<PidNamespace>>,
+        reserved: &mut crate::thread::TaskReservation,
+    ) -> ZxResult<Arc<Self>> {
         let memory = if vfork {
             ChildMemory::Parents
         } else {
             ChildMemory::Copy
         };
-        Self::new_child(parent, memory, pid_ns)
+        Self::new_child(parent, memory, pid_ns, reserved)
     }
 }
 
@@ -667,6 +703,7 @@ impl NewChild for Process {
         parent: &Arc<Self>,
         memory: ChildMemory,
         pid_ns: Option<Arc<PidNamespace>>,
+        reserved: &mut crate::thread::TaskReservation,
     ) -> ZxResult<Arc<Self>> {
         let linux_parent = parent.linux();
         // mmap_lock, WRITE side: freeze the parent's address-space LAYOUT for
@@ -715,7 +752,11 @@ impl NewChild for Process {
             exited_leader: Default::default(),
             perf: crate::perf::ProcPerf::new(),
             abi: abi::AbiCell::new(linux_parent.abi()),
-            _slot: crate::thread::ProcSlot::take(),
+            _slot: reserved
+                .proc
+                .take()
+                .unwrap_or_else(crate::thread::ProcSlot::take),
+            user_tasks: UserTasks::new(linux_parent_inner.credentials.ruid, reserved.user.take()),
             futexes: Default::default(),
             itimers: crate::time::Itimers::forked(&linux_parent_inner.limits),
             aspace_lock: crate::fs::yielding::YieldingMutex::new(()),
@@ -1404,8 +1445,12 @@ pub struct LinuxProcess {
     /// System-call personality, out of `inner`: see [`abi::AbiCell`]. Set by
     /// the loader from the ELF header, inherited across `fork`.
     abi: abi::AbiCell,
-    /// Counted against `threads-max` until reaped ([`crate::thread::may_add_task`]).
+    /// Counted against `threads-max` until the object goes
+    /// ([`crate::thread::TaskReservation`]).
     _slot: crate::thread::ProcSlot,
+    /// Its tasks in its real user's count, until it is reaped: what
+    /// `RLIMIT_NPROC` is held against ([`user_tasks`]).
+    user_tasks: Arc<UserTasks>,
     /// The process's futex objects, keyed by the address of their word.
     ///
     /// Outside `inner` ON PURPOSE, like `itimers` right below. `inner` is this
@@ -2041,6 +2086,7 @@ impl LinuxProcess {
             perf: crate::perf::ProcPerf::new(),
             abi: Default::default(),
             _slot: crate::thread::ProcSlot::take(),
+            user_tasks: UserTasks::new(Credentials::default().ruid, None),
             futexes: Default::default(),
             itimers: Default::default(),
             aspace_lock: crate::fs::yielding::YieldingMutex::new(()),
@@ -3201,6 +3247,11 @@ impl LinuxProcess {
         self.inner.lock().credentials.ruid
     }
 
+    /// This process's tasks in its real user's count ([`user_tasks`]).
+    pub fn user_tasks(&self) -> &Arc<UserTasks> {
+        &self.user_tasks
+    }
+
     /// Get effective uid.
     pub fn euid(&self) -> u32 {
         self.inner.lock().credentials.euid
@@ -3882,6 +3933,7 @@ impl LinuxProcess {
             inner.credentials.euid = uid;
             inner.credentials.suid = uid;
             inner.note_id_change(before);
+            self.user_tasks.follow(uid);
             return Ok(());
         }
         if Self::setid_allowed(inner.credentials.ruid, inner.credentials.suid, uid) {
@@ -3940,6 +3992,7 @@ impl LinuxProcess {
             inner.credentials.suid = inner.credentials.euid;
         }
         inner.note_id_change(before);
+        self.user_tasks.follow(inner.credentials.ruid);
         Ok(())
     }
 
@@ -3994,6 +4047,7 @@ impl LinuxProcess {
             inner.credentials.suid = suid;
         }
         inner.note_id_change(before);
+        self.user_tasks.follow(inner.credentials.ruid);
         Ok(())
     }
 

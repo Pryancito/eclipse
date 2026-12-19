@@ -176,6 +176,9 @@
 //              children and then EAGAIN, for `fork` and `pthread_create`
 //              alike; a zombie counts until it is reaped; root, real or
 //              effective, forks at a limit of 0.
+//   nprocrace  eight threads of a user with three places left, half
+//              forking and half calling pthread_create at the same instant,
+//              get three between them, 24 rounds out of 24.
 //   zombie     a dead child is a pid until it is reaped, for whoever asks:
 //              kill and sigqueue answer 0, getpgid and getsid its group and
 //              session, pidfd_open a pidfd that is ready, /proc/<pid> a `Z`
@@ -2684,6 +2687,134 @@ static void sec_nproc(void) {
     }
 }
 
+// ------------------------------------------------------------- nprocrace
+
+// The places RLIMIT_NPROC leaves are taken, not looked at: tasks that all
+// ask for the last ones at the same instant get exactly as many as there
+// are, never one each. Eight threads of a process of its own user wait at a
+// barrier and then, together, half of them fork and half pthread_create,
+// with three places left; the round is made many times. Eclipse used to
+// count the user's tasks first and make the task after, and two creators in
+// that gap both got the last place.
+
+#define NPROC_RACE_UID 45398
+#define NPROC_RACERS 8
+#define NPROC_RACE_ROUNDS 24
+#define NPROC_RACE_ROOM 3
+
+static pthread_barrier_t nproc_race_gate;
+static int nproc_race_rel[2];
+static int nproc_race_round_count;
+
+struct nproc_racer {
+    int index;
+    // What this racer's last round made: a child, a thread, or nothing.
+    pid_t kid;
+    pthread_t thread;
+    int made_thread;
+    int err;
+};
+
+static void *nproc_race_blocked(void *arg) {
+    (void)arg;
+    char c;
+    while (read(nproc_race_rel[0], &c, 1) == -1 && errno == EINTR) {
+    }
+    return NULL;
+}
+
+static void *nproc_racer_main(void *arg) {
+    struct nproc_racer *r = arg;
+    for (int round = 0; round < nproc_race_round_count; round++) {
+        pthread_barrier_wait(&nproc_race_gate);
+        r->kid = -1;
+        r->made_thread = 0;
+        r->err = 0;
+        if (r->index % 2 == 0) {
+            r->kid = nproc_child(nproc_race_rel);
+            if (r->kid < 0) r->err = errno;
+        } else {
+            r->err = pthread_create(&r->thread, NULL, nproc_race_blocked, NULL);
+            r->made_thread = r->err == 0;
+        }
+        pthread_barrier_wait(&nproc_race_gate);
+    }
+    return NULL;
+}
+
+static void nproc_race_as_user(void) {
+    struct nproc_racer racers[NPROC_RACERS];
+    pthread_t threads[NPROC_RACERS];
+    nproc_race_round_count = NPROC_RACE_ROUNDS;
+    pthread_barrier_init(&nproc_race_gate, NULL, NPROC_RACERS + 1);
+    int started = 0;
+    for (int i = 0; i < NPROC_RACERS; i++) {
+        racers[i].index = i;
+        if (pthread_create(&threads[i], NULL, nproc_racer_main, &racers[i]) == 0) started++;
+    }
+    if (started != NPROC_RACERS) {
+        check(0, "RLIMIT_NPROC race: eight racers", "%d started", started);
+        _exit(1);
+    }
+    // This thread and its eight racers are nine tasks; three places more.
+    struct rlimit lim = {1 + NPROC_RACERS + NPROC_RACE_ROOM, 1 + NPROC_RACERS + NPROC_RACE_ROOM};
+    int set = setrlimit(RLIMIT_NPROC, &lim);
+    int became = setresuid(NPROC_RACE_UID, NPROC_RACE_UID, NPROC_RACE_UID);
+    check(set == 0 && became == 0, "RLIMIT_NPROC race: a user of its own", "setrlimit %d setresuid %d",
+          set, became);
+
+    int most = 0, full = 0, other_err = 0, first = -1;
+    for (int round = 0; round < NPROC_RACE_ROUNDS; round++) {
+        if (pipe(nproc_race_rel) != 0) {
+            check(0, "RLIMIT_NPROC race: a pipe", "errno %d", errno);
+            _exit(1);
+        }
+        pthread_barrier_wait(&nproc_race_gate);
+        pthread_barrier_wait(&nproc_race_gate);
+        int won = 0;
+        for (int i = 0; i < NPROC_RACERS; i++) {
+            if (racers[i].kid > 0 || racers[i].made_thread)
+                won++;
+            else if (racers[i].err != EAGAIN)
+                other_err = racers[i].err;
+        }
+        if (won > most) most = won;
+        if (won == NPROC_RACE_ROOM) full++;
+        if (round == 0) first = won;
+        // Everything this round made goes before the next round starts.
+        close(nproc_race_rel[1]);
+        for (int i = 0; i < NPROC_RACERS; i++) {
+            if (racers[i].kid > 0) waitpid(racers[i].kid, NULL, 0);
+            if (racers[i].made_thread) pthread_join(racers[i].thread, NULL);
+        }
+        close(nproc_race_rel[0]);
+        // A joined thread's kernel side can still be tearing down.
+        usleep(20000);
+    }
+    for (int i = 0; i < NPROC_RACERS; i++) pthread_join(threads[i], NULL);
+
+    check(most <= NPROC_RACE_ROOM, "RLIMIT_NPROC race: never past the limit",
+          "at most %d of 3 places taken in %d rounds", most, NPROC_RACE_ROUNDS);
+    check(first == NPROC_RACE_ROOM, "RLIMIT_NPROC race: all 3 places used", "first round %d",
+          first);
+    check(other_err == 0, "RLIMIT_NPROC race: the others are EAGAIN", "errno %d", other_err);
+    printf("  info  RLIMIT_NPROC race: %d of %d rounds took exactly 3\n", full,
+           NPROC_RACE_ROUNDS);
+}
+
+static void sec_nprocrace(void) {
+    int st = 0;
+    pid_t pid = fork();
+    if (pid == 0) {
+        g_fail = 0;
+        nproc_race_as_user();
+        fflush(stdout);
+        _exit(g_fail > 100 ? 100 : g_fail);
+    }
+    waitpid(pid, &st, 0);
+    g_fail += WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+}
+
 // ----------------------------------------------------------------- zombie
 
 // A dead child is a pid until somebody reaps it, and nothing after: kill,
@@ -3494,6 +3625,7 @@ static const struct {
     {"cpuclock", "a timer_create timer on a CPU clock counts that clock", sec_cpuclock},
     {"aslimit", "RLIMIT_AS holds mmap, brk, mremap and shmat", sec_aslimit},
     {"nproc", "RLIMIT_NPROC holds fork and pthread_create", sec_nproc},
+    {"nprocrace", "RLIMIT_NPROC holds creators that race for the last place", sec_nprocrace},
     {"zombie", "a dead child is a pid until it is reaped, and not after", sec_zombie},
     {"kin", "what a new thread or child is named, and when its parent lets go", sec_kin},
     {"status", "/proc/<pid>/status: Linux's lines, with the task's own numbers", sec_status},

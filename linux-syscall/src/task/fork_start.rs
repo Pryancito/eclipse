@@ -27,6 +27,33 @@
 use super::*;
 
 impl Syscall<'_> {
+    /// The child process of a `fork` or `vfork` (`shares_memory`), in the
+    /// places `reserved` took for it, inside the namespaces `words` asked
+    /// for. Its first thread is [`Self::start_forked_thread`]'s.
+    pub(super) fn new_child_process(
+        &self,
+        shares_memory: bool,
+        words: &mut ParentWords,
+        reserved: &mut linux_object::thread::TaskReservation,
+    ) -> LxResult<Arc<Process>> {
+        let new_proc = Process::fork_reserved(
+            self.zircon_process(),
+            shares_memory,
+            words.pid_ns.take(),
+            reserved,
+        )?;
+        if let Some(ns) = words.user_ns.take() {
+            new_proc.linux().enter_user_ns(ns);
+        }
+        if let Some(copy) = words.mnt_ns.take() {
+            new_proc.linux().enter_mnt_ns(copy);
+        }
+        if let Some(ns) = words.nsproxy.take() {
+            new_proc.linux().set_nsproxy(ns);
+        }
+        Ok(new_proc)
+    }
+
     /// The one thread a forked (or vforked) child starts with: this thread's
     /// context with the stack, TLS and return value the caller asked for,
     /// and the TID bookkeeping of `ctid` done BEFORE it runs a single user
@@ -45,6 +72,7 @@ impl Syscall<'_> {
         ctid: ChildTidRequest,
         child_of: ChildOf,
         words: ParentWords,
+        reserved: &mut linux_object::thread::TaskReservation,
     ) -> LxResult<KoID> {
         // What the child thread takes from this one -- the signal mask above
         // all, which a `fork` inherits (sigprocmask(2)). `false`: a fork does
@@ -56,7 +84,7 @@ impl Syscall<'_> {
         // the fd is handed out before `start` and its failure reported after.
         let mut pidfd: LxResult<Option<linux_object::fs::FileDesc>> = Ok(None);
         let inherited = self.thread.lock_linux().forked_child();
-        let new_thread = Thread::create_linux_with(new_proc, inherited)
+        let new_thread = Thread::create_linux_reserved(new_proc, inherited, reserved)
             .inspect_err(|_| abandon_unstarted_child(new_proc, None))?;
         // Everything from here to `start` can fail, and the child process is
         // ALREADY filed in its parent's child table: `fork_from` put it there
