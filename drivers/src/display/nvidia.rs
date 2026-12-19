@@ -444,27 +444,6 @@ struct NouveauUvmm {
     kernel_managed_size: u64,
 }
 
-/// High bit closes the display gate; the remaining bits count page-flip
-/// submissions currently inside the driver. Retirement closes the gate and
-/// waits for those submissions before checking the asynchronous front end.
-const DISPLAY_GATE_CLOSING: usize = 1usize << (usize::BITS - 1);
-const DISPLAY_GATE_COUNT_MASK: usize = DISPLAY_GATE_CLOSING - 1;
-
-pub(super) struct DisplayLifetimeGuard<'a> {
-    state: &'a AtomicUsize,
-    exclusive: bool,
-}
-
-impl Drop for DisplayLifetimeGuard<'_> {
-    fn drop(&mut self) {
-        if self.exclusive {
-            self.state.fetch_and(!DISPLAY_GATE_CLOSING, Ordering::Release);
-        } else {
-            self.state.fetch_sub(1, Ordering::Release);
-        }
-    }
-}
-
 pub struct NvidiaGpu {
     name: String,
     info: DisplayInfo,
@@ -513,9 +492,9 @@ pub struct NvidiaGpu {
     /// like the ladder itself in the RM shim: one card failing its bring-up
     /// used to latch the other card's flips off too.
     surfaceflip_state: core::sync::atomic::AtomicU8,
-    /// Serializes display submissions against GEM retirement without holding a
-    /// spin mutex while waiting for the display front end.
-    display_lifetime: AtomicUsize,
+    /// Serializes display submissions against GEM retirement. The lock is
+    /// released while waiting for the asynchronous display front end.
+    display_lifetime: Mutex<()>,
     /// This GPU's display-engine cursor plane: 0 untried, 1 ready, 2 failed.
     /// Both ladder states read `nvkms_takeover::NVKMS_OWNS` while nvkms
     /// holds the card.
@@ -808,35 +787,6 @@ pub(super) use nvkms_takeover::requested as nvkms_requested;
 pub use nvkms_takeover::set_requested as set_nvkms_requested;
 
 impl NvidiaGpu {
-    /// Serialize a flip or retirement against every other display operation.
-    /// The guard stays alive through submission, pending-fetch checks and any
-    /// memory retirement; no spin mutex is held while the front end is polled.
-    pub(super) fn display_exclusive_guard(&self) -> DisplayLifetimeGuard<'_> {
-        loop {
-            let state = self.display_lifetime.load(Ordering::Acquire);
-            if state & DISPLAY_GATE_CLOSING != 0 {
-                gpu_spin();
-                continue;
-            }
-            if self.display_lifetime.compare_exchange_weak(
-                state,
-                state | DISPLAY_GATE_CLOSING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ).is_ok() {
-                break;
-            }
-            gpu_spin();
-        }
-        while self.display_lifetime.load(Ordering::Acquire) & DISPLAY_GATE_COUNT_MASK != 0 {
-            gpu_spin();
-        }
-        DisplayLifetimeGuard {
-            state: &self.display_lifetime,
-            exclusive: true,
-        }
-    }
-
     fn pitch_pixels(&self) -> usize {
         if let Some(p) = self.pitch_override {
             return (p / 4) as usize;
@@ -991,7 +941,7 @@ impl NvidiaGpu {
             rm_attach_result: Mutex::new(None),
             rm_device_instance: Mutex::new(None),
             surfaceflip_state: core::sync::atomic::AtomicU8::new(0),
-            display_lifetime: AtomicUsize::new(0),
+            display_lifetime: Mutex::new(()),
             hwcur_state: core::sync::atomic::AtomicU8::new(0),
             nvkms_device: spin::Mutex::new(None),
             vblank_head: AtomicU32::new(u32::MAX),
