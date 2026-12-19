@@ -6194,7 +6194,7 @@ impl DrmScheme for NvidiaGpu {
         }
         // Exclude new flips and wait for any submission already in flight
         // before dropping the last GEM holder or returning its RM memory.
-        let _display = self.display_exclusive_guard();
+        let mut display_guard = self.display_lifetime.lock();
         // PRIME share-count gate. A swapchain buffer is referenced by more than
         // one holder at once: the compositor's original GEM_NEW owner plus every
         // PRIME self-import NVK/EGL made of the same buffer (each handed back
@@ -6277,8 +6277,22 @@ impl DrmScheme for NvidiaGpu {
         } else {
             None
         };
-        let display_pending = display_device
-            .is_some_and(|dev| surfaceflip_drain(dev).is_none());
+        let mut display_pending = false;
+        if let Some(dev) = display_device {
+            while nvidia_rm_sys::rm_init::hwflip_pending(dev) {
+                // A close removes the framebuffer before waiting, so no new
+                // flip can start using this GEM. Drop the mutex while the
+                // display front end drains, then reacquire and recheck: a
+                // concurrent flip of another fb may have started meanwhile.
+                drop(display_guard);
+                let drained = surfaceflip_drain(dev).is_some();
+                display_guard = self.display_lifetime.lock();
+                if !drained && nvidia_rm_sys::rm_init::hwflip_pending(dev) {
+                    display_pending = true;
+                    break;
+                }
+            }
+        }
         if !probes.is_empty() || display_pending {
             let mappings = self.take_vm_mappings(|m| m.gem_handle == handle);
             log::info!(
