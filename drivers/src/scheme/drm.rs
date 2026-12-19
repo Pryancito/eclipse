@@ -377,6 +377,18 @@ pub trait DrmScheme: Scheme {
         alloc::vec::Vec::new()
     }
 
+    /// The processes whose rings the buffer waits probe for `gem_handle`
+    /// ([`Self::queued_fences`], [`Self::cpu_prep_fences`],
+    /// [`Self::render_fence_for_scanout`]): every process that maps the
+    /// buffer, and the one that allocated it too when `allocator`. The DRM
+    /// core's `EXEC` queue can hold jobs of theirs that are on no ring yet,
+    /// and those waits take the jobs' fences for the same reason they take
+    /// the rings' (`exec_sched::job_fences_of`). Plain pids, sorted, once
+    /// each. Default: none.
+    fn job_pids(&self, _gem_handle: u32, _allocator: bool) -> alloc::vec::Vec<u64> {
+        alloc::vec::Vec::new()
+    }
+
     /// Retrieve the raw 128-byte EDID for a connector, if available.
     fn get_connector_edid(&self, _id: u32) -> Option<[u8; 128]> {
         None

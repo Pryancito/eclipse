@@ -415,11 +415,7 @@ pub fn add_ref(handle: u32, pid: u64) -> Option<u32> {
 /// and free its backing between those calls, leaving KMS with a stale physical
 /// address. The caller must not use the returned range unless this succeeds.
 #[cfg(not(feature = "process"))]
-pub fn lookup_for_and_add_ref(
-    handle: u32,
-    pid: u64,
-    holder: u64,
-) -> Option<(u64, u64)> {
+pub fn lookup_for_and_add_ref(handle: u32, pid: u64, holder: u64) -> Option<(u64, u64)> {
     let mut table = MAPPINGS.lock();
     let entry = table.iter_mut().find(|e| e.handle == handle)?;
     if pid != 0 && !entry.holders.contains(&pid) {
@@ -1755,7 +1751,6 @@ mod host_pa_counter_tests {
         });
     }
 }
-
 
 /// KMS must acquire the GEM reference in the same lock transaction that
 /// resolves the physical range, so a concurrent last close cannot win between

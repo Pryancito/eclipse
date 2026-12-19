@@ -69,6 +69,7 @@ fn every_canonical_command_round_trips_through_its_nr() {
         DRM_IOCTL_SYNCOBJ_SIGNAL,
         DRM_IOCTL_MODE_CREATE_LEASE,
         DRM_IOCTL_MODE_LIST_LESSEES,
+        DRM_IOCTL_MODE_GET_LEASE,
         DRM_IOCTL_MODE_REVOKE_LEASE,
         DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT,
         DRM_IOCTL_SYNCOBJ_QUERY,

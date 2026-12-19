@@ -2140,6 +2140,9 @@ impl Syscall<'_> {
         // ACQUIRE -- another process's fence, the compositor releasing the
         // client's buffer -- which the sync arm otherwise spins on, once a
         // frame. Same split as the four above.
+        // The channel's ticket of an EXEC sent straight to the driver
+        // (`exec_sched::NowTicket`): dropped when this call returns.
+        let mut _exec_now_ticket = None;
         if linux_object::fs::devfs::drm_scheme::is_exec_ioctl(request as u32) {
             if let Some(file) = file_like.downcast_ref::<File>() {
                 if let Some(dev) = file
@@ -2152,7 +2155,10 @@ impl Syscall<'_> {
                     use linux_object::fs::devfs::drm_scheme::exec_sched::ExecPath;
                     match dev.exec_queue(request as u32, arg1) {
                         ExecPath::Queued => return Ok(0),
-                        ExecPath::Now => {}
+                        // Held until the driver has had the EXEC (the end
+                        // of this call): a job queued on the channel
+                        // meanwhile was decided after it, and waits.
+                        ExecPath::Now(ticket) => _exec_now_ticket = ticket,
                         ExecPath::AsBefore => dev.exec_wait_sleep(request as u32, arg1).await?,
                     }
                 }

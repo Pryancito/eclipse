@@ -116,13 +116,15 @@ pub fn parse(msg: &[u8]) -> Option<Exec> {
 
 /// `msg` with its signals replaced by one, binary, on `handle`: the job's
 /// own fence, which the queue has already linked every signal the caller
-/// asked for to. A message with no signals stays as it is (`None`), and so
-/// does one that is not an `EXEC`.
+/// asked for to. A message with no signals gets that one signal too: the
+/// job's fence is what a buffer wait (`CPU_PREP`, a scanout, an
+/// `EXPORT_SYNC_FILE`) takes for a job still in the queue, whether or not
+/// the caller asked to be told, as Linux's job has its scheduler fence
+/// either way. `None` for a message that is not an `EXEC`. (The driver's
+/// end points the struct at the arrays it rebuilds from the counts, so
+/// `sig_ptr` need not change.)
 pub fn with_one_sig(msg: &[u8], handle: u32) -> Option<Vec<u8>> {
-    let (_, sigs_at, _, sigs) = layout(msg)?;
-    if sigs == 0 {
-        return None;
-    }
+    let (_, sigs_at, _, _) = layout(msg)?;
     let mut out = Vec::with_capacity(sigs_at + SYNC);
     out.extend_from_slice(&msg[..sigs_at]);
     out[HEAD + 12..HEAD + 16].copy_from_slice(&1u32.to_le_bytes());
@@ -221,6 +223,22 @@ mod tests {
             out[HEAD + 16..m.len() - 2 * SYNC],
             m[HEAD + 16..m.len() - 2 * SYNC]
         );
-        assert!(with_one_sig(&msg(1, &[], &[]), 77).is_none());
+        // No signals: the job's fence is its one signal all the same.
+        let bare = msg(1, &[], &[]);
+        let out = with_one_sig(&bare, 77).expect("an EXEC");
+        let e = parse(&out).unwrap();
+        assert_eq!(
+            e.sigs,
+            [Sync {
+                handle: 77,
+                point: 1,
+                timeline: false
+            }]
+        );
+        assert_eq!(out.len(), bare.len() + SYNC);
+        assert!(
+            with_one_sig(&bare[..bare.len() - 1], 77).is_none(),
+            "not an EXEC"
+        );
     }
 }

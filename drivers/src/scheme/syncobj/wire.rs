@@ -54,10 +54,13 @@ pub const FENCE_IRQ: u32 = 16;
 
 /// `fail_point`: `[handle, point, binary]`, 1 or 0.
 pub const FAIL: u32 = 17;
+/// `first_unusable_sig_by`: `[pid, handles...]`, the handle or [`NONE`].
+pub const FIRST_UNUSABLE_SIG: u32 = 18;
 
 /// The most words a call's input or answer has.
 pub const WORDS_MAX: usize = 4096;
-/// "No such": the answer of [`WITHOUT_FENCE`] and [`FIRST_UNUSABLE`] when
+/// "No such": the answer of [`WITHOUT_FENCE`], [`FIRST_UNUSABLE`] and
+/// [`FIRST_UNUSABLE_SIG`] when
 /// every handle is fine.
 ///
 /// An answer is the value of a system call, and a value from -4095 to -1

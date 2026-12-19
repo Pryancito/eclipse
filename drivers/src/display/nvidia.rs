@@ -2931,10 +2931,16 @@ fn nouveau_syncs_ok(
     // signals into one EXEC): the first unusable handle in that order is
     // the entry the walk stops at, since every entry before it holds a
     // usable one.
-    let first_bad = crate::scheme::syncobj::first_unusable_by(
-        file_ctx::pid_of(owner_pid),
-        waits.iter().chain(sigs.iter()).map(|s| s.handle),
-    );
+    //
+    // The signals ask `first_unusable_sig_by`: a job the DRM core's EXEC
+    // queue held reaches here with its signals rewritten to the job's own
+    // fence (`syncobj::create_scheduled`), a kernel-only object no ioctl
+    // may name, but the driver must still signal it for that process.
+    let pid = file_ctx::pid_of(owner_pid);
+    let first_bad = crate::scheme::syncobj::first_unusable_by(pid, waits.iter().map(|s| s.handle))
+        .or_else(|| {
+            crate::scheme::syncobj::first_unusable_sig_by(pid, sigs.iter().map(|s| s.handle))
+        });
     // `nouveau_job_add_deps` looks a wait up with
     // `drm_syncobj_find_fence(.., flags 0)`: a point nobody submitted -- a
     // binary syncobj with no fence (fresh, or RESET), a timeline point past
@@ -6204,6 +6210,28 @@ impl DrmScheme for NvidiaGpu {
             .collect()
     }
 
+    fn job_pids(&self, gem_handle: u32, allocator: bool) -> Vec<u64> {
+        // The same owner lookup and the same mappers as `queued_fences`; a
+        // per-file key is its process to the DRM core's queue.
+        let owner = self
+            .nouveau_gem
+            .lock()
+            .iter()
+            .find(|o| o.handle == gem_handle)
+            .map(|o| o.owner_pid);
+        let Some(owner) = owner else {
+            return Vec::new();
+        };
+        let mut pids = self.buffer_mappers(gem_handle);
+        if allocator {
+            pids.push(owner);
+        }
+        let mut pids: Vec<u64> = pids.into_iter().map(file_ctx::pid_of).collect();
+        pids.sort_unstable();
+        pids.dedup();
+        pids
+    }
+
     fn nouveau_gem_close(&self, handle: u32, owner_pid: u64) -> bool {
         let _phase = crate::scheme::times::span(crate::scheme::times::GEM_CLOSE);
         // A close is where an earlier close's ring may have passed -- unless
@@ -6330,7 +6358,11 @@ impl DrmScheme for NvidiaGpu {
                 phys: obj.phys_addr,
                 mappings,
                 probes,
-                display_device: if display_pending { display_device } else { None },
+                display_device: if display_pending {
+                    display_device
+                } else {
+                    None
+                },
                 born_us: unsafe { crate::bus::drivers_timer_now_as_micros() },
             });
             return true;
@@ -6624,10 +6656,7 @@ impl DrmScheme for NvidiaGpu {
                             if !retired.is_empty() {
                                 drop(_display);
                                 for handle in retired {
-                                    let _ = self.nouveau_gem_close(
-                                        handle,
-                                        KMS_SURFACEFLIP_HOLDER,
-                                    );
+                                    let _ = self.nouveau_gem_close(handle, KMS_SURFACEFLIP_HOLDER);
                                 }
                                 continue;
                             }
@@ -6639,7 +6668,9 @@ impl DrmScheme for NvidiaGpu {
                             if crate::scheme::gem_mmap::add_ref(
                                 fb.handle_id,
                                 KMS_SURFACEFLIP_HOLDER,
-                            ).is_none() {
+                            )
+                            .is_none()
+                            {
                                 crate::klog_warn!(
                                     "[NVIDIA] surfaceflip: refusing fb={} without a live GEM reference",
                                     fb_id
@@ -6659,8 +6690,8 @@ impl DrmScheme for NvidiaGpu {
                                 fb.height,
                                 fb.pitch,
                             );
-                            let submit_us =
-                                unsafe { crate::bus::drivers_timer_now_as_micros() }.wrapping_sub(t0);
+                            let submit_us = unsafe { crate::bus::drivers_timer_now_as_micros() }
+                                .wrapping_sub(t0);
                             SURFACEFLIP_SUBMIT_MAX_US.fetch_max(submit_us, Ordering::Relaxed);
                             if st == 0 {
                                 {
@@ -6752,7 +6783,8 @@ impl DrmScheme for NvidiaGpu {
                 return false;
             };
             static HWFLIP_TRIED: AtomicBool = AtomicBool::new(false);
-            let ok = self.ce_present_2d_pitched(fb.phys_addr, fb.pitch, 0, dst_pitch, row_bytes, lines);
+            let ok =
+                self.ce_present_2d_pitched(fb.phys_addr, fb.pitch, 0, dst_pitch, row_bytes, lines);
             if ok {
                 let now = unsafe { crate::bus::drivers_timer_now_as_micros() };
                 let mut state = self.kms_state.lock();

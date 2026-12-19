@@ -95,6 +95,9 @@ enum Owner<I> {
     Held {
         proc: KoID,
         device: usize,
+        /// Read only by the tests' `holds`: the kernel tells lends apart
+        /// while they are `Pending`.
+        #[cfg_attr(not(test), allow(dead_code))]
         ticket: u64,
         irq: I,
     },
@@ -270,12 +273,11 @@ pub(super) fn display_lend(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
     let (reserved, memory) = {
         let mut lent = LENT.lock();
         let lent = &mut *lent;
-        let reserved = lent.lease.reserve(proc.id(), &held).map_err(|e| {
+        let reserved = lent.lease.reserve(proc.id(), &held).inspect_err(|e| {
             warn!(
                 "display_lend: process {} refused the display: {e:?}",
                 proc.id()
             );
-            e
         })?;
         match mode_for(&mut lent.mode, width, height) {
             Ok(m) => (reserved, m.memory.clone()),

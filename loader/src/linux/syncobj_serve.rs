@@ -239,13 +239,18 @@ fn op(proc: &Arc<Process>, args: &[usize; 6]) -> Result<u64, ZxError> {
                     .map_or(wire::NONE, |i| i as u64),
             )
         }
-        wire::FIRST_UNUSABLE => {
+        wire::FIRST_UNUSABLE | wire::FIRST_UNUSABLE_SIG => {
             let pid = at(0)?;
             let handles = inp[1..]
                 .iter()
                 .map(|&h| u32::try_from(h).map_err(|_| ZxError::INVALID_ARGS))
                 .collect::<Result<Vec<u32>, _>>()?;
-            Ok(syncobj::first_unusable_by(pid, handles).map_or(wire::NONE, |h| h as u64))
+            let first = if op == wire::FIRST_UNUSABLE {
+                syncobj::first_unusable_by(pid, handles)
+            } else {
+                syncobj::first_unusable_sig_by(pid, handles)
+            };
+            Ok(first.map_or(wire::NONE, |h| h as u64))
         }
         wire::REACHED_BY_TIMEOUT => {
             let (handles, points) = waits(0)?;

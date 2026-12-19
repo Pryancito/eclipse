@@ -8748,6 +8748,7 @@ mod glxgears_vblank_mode {
             vram_offset: Some(0),
             block_linear: None,
         });
+        super::super::surfaceflip_tests::back_with_gem(1);
         gpu
     }
 

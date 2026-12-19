@@ -757,7 +757,6 @@ fn the_flipping_process_exiting_cancels_only_its_own_jobs() {
             });
         }
     }
-    LAST_FLIP_PID.store(DEAD, Ordering::Relaxed);
     cancel_events_for_exit(DEAD);
     {
         let q = PENDING_DRM_TIMERS.lock();
@@ -775,7 +774,7 @@ fn the_flipping_process_exiting_cancels_only_its_own_jobs() {
         FLIP_EVENT_PENDING.load(Ordering::Acquire),
         "a flip is still out"
     );
-    // Another pid's exit, not the flipper's, cancels nothing.
+    // A pid with nothing queued cancels nothing.
     cancel_events_for_exit(0x7e57_0003);
     assert_eq!(PENDING_DRM_TIMERS.lock().len(), 3);
     // And the living client's flip completes as it would have.
@@ -786,6 +785,148 @@ fn the_flipping_process_exiting_cancels_only_its_own_jobs() {
     assert_eq!(FLIPS_IN_FLIGHT.load(Ordering::Acquire), 0);
     syncobj::destroy(dead_fence);
     syncobj::destroy(alive_fence);
-    LAST_FLIP_PID.store(0, Ordering::Relaxed);
+    reset();
+}
+
+/// Queue a flip for `pid` the way `schedule_flip_completion` does, minus
+/// the timer.
+fn queue_flip_for(file: &Arc<DrmFileState>, pid: u64, out_fence: Option<u32>) {
+    let mut q = PENDING_DRM_TIMERS.lock();
+    FLIPS_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+    FLIP_EVENT_PENDING.store(true, Ordering::Release);
+    q.push_back(PendingDrmTimer::Flip {
+        crtc_id: SYNTH_CRTC_ID,
+        user_data: pid,
+        file: Arc::downgrade(file),
+        event: true,
+        out_fence,
+        pid,
+    });
+}
+
+fn queue_vblank_for(file: &Arc<DrmFileState>, pid: u64) {
+    let far = vblank_seq_now().wrapping_add(1_000);
+    PENDING_DRM_TIMERS
+        .lock()
+        .push_back(PendingDrmTimer::Vblank {
+            signal: pid,
+            due_seq: far,
+            file: Arc::downgrade(file),
+            _slot: file.reserve_event().unwrap(),
+            pid,
+        });
+}
+
+fn queue_sequence_for(file: &Arc<DrmFileState>, pid: u64) {
+    let far = vblank_seq_now().wrapping_add(1_000);
+    PENDING_DRM_TIMERS
+        .lock()
+        .push_back(PendingDrmTimer::Sequence {
+            user_data: pid,
+            due_seq: far,
+            file: Arc::downgrade(file),
+            _slot: file.reserve_event().unwrap(),
+            pid,
+        });
+}
+
+fn queued_pids() -> std::vec::Vec<u64> {
+    PENDING_DRM_TIMERS.lock().iter().map(|j| j.pid()).collect()
+}
+
+/// A queues a `WAIT_VBLANK`, B flips after it, A exits: A's event goes.
+/// The cancellation used to run only when the exiting pid was the last
+/// one to flip, so A's event stayed queued and could still be delivered.
+#[test]
+fn a_vblank_wait_is_cancelled_when_its_process_exits_after_another_flips() {
+    let _serialised = super::test_globals::lock();
+    reset();
+    const A: u64 = 0x7e57_0a01;
+    const B: u64 = 0x7e57_0b01;
+    let (a, b) = (DrmFileState::new(), DrmFileState::new());
+    queue_vblank_for(&a, A);
+    queue_flip_for(&b, B, None);
+
+    cancel_events_for_exit(A);
+    assert_eq!(
+        queued_pids(),
+        std::vec![B],
+        "A's vblank wait is gone, B's flip stays"
+    );
+    assert_eq!(FLIPS_IN_FLIGHT.load(Ordering::Acquire), 1);
+    assert!(FLIP_EVENT_PENDING.load(Ordering::Acquire));
+    reset();
+}
+
+/// The same for a `CRTC_QUEUE_SEQUENCE` event.
+#[test]
+fn a_sequence_event_is_cancelled_when_its_process_exits_after_another_flips() {
+    let _serialised = super::test_globals::lock();
+    reset();
+    const A: u64 = 0x7e57_0a02;
+    const B: u64 = 0x7e57_0b02;
+    let (a, b) = (DrmFileState::new(), DrmFileState::new());
+    queue_sequence_for(&a, A);
+    queue_flip_for(&b, B, None);
+
+    cancel_events_for_exit(A);
+    assert_eq!(
+        queued_pids(),
+        std::vec![B],
+        "A's sequence event is gone, B's flip stays"
+    );
+    assert_eq!(FLIPS_IN_FLIGHT.load(Ordering::Acquire), 1);
+    reset();
+}
+
+/// A and B both have vblank and sequence events queued; A exiting leaves
+/// every one of B's, in order.
+#[test]
+fn an_exit_leaves_every_other_process_events_queued() {
+    let _serialised = super::test_globals::lock();
+    reset();
+    const A: u64 = 0x7e57_0a03;
+    const B: u64 = 0x7e57_0b03;
+    let (a, b) = (DrmFileState::new(), DrmFileState::new());
+    queue_vblank_for(&a, A);
+    queue_vblank_for(&b, B);
+    queue_sequence_for(&a, A);
+    queue_sequence_for(&b, B);
+
+    cancel_events_for_exit(A);
+    assert_eq!(queued_pids(), std::vec![B, B]);
+    // pid 0 (no process) never cancels anything.
+    cancel_events_for_exit(0);
+    assert_eq!(queued_pids(), std::vec![B, B]);
+    reset();
+}
+
+/// A has a flip pending (with an out-fence) and exits: the in-flight count
+/// is given back, the latch is not left set, and the out-fence signals.
+#[test]
+fn an_exit_with_a_pending_flip_frees_the_latch_and_signals_its_fence() {
+    use zcore_drivers::scheme::syncobj;
+    let _serialised = super::test_globals::lock();
+    reset();
+    const A: u64 = 0x7e57_0a04;
+    let a = DrmFileState::new();
+    let fence = syncobj::create(false);
+    queue_flip_for(&a, A, Some(fence));
+    assert_eq!(FLIPS_IN_FLIGHT.load(Ordering::Acquire), 1);
+
+    cancel_events_for_exit(A);
+    assert!(PENDING_DRM_TIMERS.lock().is_empty());
+    assert_eq!(FLIPS_IN_FLIGHT.load(Ordering::Acquire), 0);
+    assert!(
+        !FLIP_EVENT_PENDING.load(Ordering::Acquire),
+        "no flip latch left behind"
+    );
+    assert_eq!(
+        syncobj::query(fence),
+        Some(1),
+        "the cancelled flip's out-fence signaled"
+    );
+    assert!(!a.has_events());
+    syncobj::destroy(fence);
     reset();
 }

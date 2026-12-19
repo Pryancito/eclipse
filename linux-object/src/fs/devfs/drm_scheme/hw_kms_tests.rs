@@ -435,6 +435,8 @@ fn the_plane_list_is_built_in_one_pass_over_the_drivers() {
     // 72): once each, although two cards list plane 62. Only the master
     // leases.
     universal_planes(&c, false);
+    // Each lessee's open is kept, as its fd would be: a lease goes with it.
+    let held = core::cell::RefCell::new(alloc::vec::Vec::new());
     let lease = |ids: &[u32]| {
         let mut req = DrmModeCreateLease {
             object_ids: ids.as_ptr() as u64,
@@ -443,8 +445,9 @@ fn the_plane_list_is_built_in_one_pass_over_the_drivers() {
             lessee_id: 0,
             fd: -1,
         };
-        c.ioctl(DRM_IOCTL_MODE_CREATE_LEASE, &mut req)
-            .map(|_| req.lessee_id)
+        let open = c.create_lease(&mut req)?;
+        held.borrow_mut().push(open);
+        Ok(req.lessee_id)
     };
     assert_eq!(
         lease(&[62, 60, 61]),

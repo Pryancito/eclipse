@@ -150,7 +150,19 @@ struct Syncobj {
     /// hardware fence is behind it until the job reaches the ring. So a
     /// `WAIT_AVAILABLE` or a `LAST_SUBMITTED` on a signal of the job answers
     /// as on Linux, not when the job's dependencies have landed.
+    ///
+    /// Such a fence is also [`Self::kernel_only`]: in Linux it is the job's
+    /// `drm_sched_fence`, a `dma_fence` no ioctl can name, and with no
+    /// holder [`first_unusable_by`] let any process SIGNAL it (complete the
+    /// job's outputs before the GPU had), RESET it, TRANSFER into it or wait
+    /// on it, by guessing its number in the global handle space.
     scheduled: bool,
+    /// The process whose queued job [`Self::scheduled`] stands for, 0 for
+    /// none. The queue rewrites that job's signals to the fence before the
+    /// driver gets it, so the driver's own check of the job's signals
+    /// ([`first_unusable_sig_by`]) has to take it from that process and only
+    /// from it; no ioctl takes it from anyone ([`first_unusable_by`]).
+    job_pid: u64,
 }
 
 impl Syncobj {
@@ -583,6 +595,7 @@ fn keep_fence_for_dependents(table: &mut SyncobjTable, handle: u32, binary_only:
         chain: true,
         kernel_only: true,
         scheduled: false,
+        job_pid: 0,
     });
     let n = FENCES_KEPT.fetch_add(1, Ordering::Relaxed);
     if (n as u32) < MAX_STALL_REPORTS {
@@ -1603,17 +1616,21 @@ pub fn create(signaled: bool) -> u32 {
         chain: false,
         kernel_only: false,
         scheduled: false,
+        job_pid: 0,
     });
     handle
 }
 
 /// A kernel syncobj for the fence of a job the DRM core's `EXEC` queue
-/// holds (`linux-object`'s `exec_sched`, Linux's `drm_sched` job): unsignaled,
-/// owned by no file, and SUBMITTED at point 1 from now on
+/// holds (`linux-object`'s `exec_sched`, Linux's `drm_sched` job) for
+/// process `pid`: unsignaled, owned by no file, no process's handle
+/// ([`Syncobj::kernel_only`]), and SUBMITTED at point 1 from now on
 /// ([`Syncobj::scheduled`]). The queue links the job's signals to it, and
-/// the driver attaches the job's hardware fence to it once it has the job.
+/// the driver attaches the job's hardware fence to it once it has the job;
+/// the driver's check of that job's signals takes it from `pid` alone
+/// ([`first_unusable_sig_by`]).
 #[cfg(not(feature = "process"))]
-pub fn create_scheduled() -> u32 {
+pub fn create_scheduled(pid: u64) -> u32 {
     let mut table = TABLE.lock();
     let handle = next_handle_locked(&table);
     table.objects.push(Syncobj {
@@ -1623,8 +1640,9 @@ pub fn create_scheduled() -> u32 {
         holders: alloc::vec::Vec::new(),
         links: Vec::new(),
         chain: false,
-        kernel_only: false,
+        kernel_only: true,
         scheduled: true,
+        job_pid: pid,
     });
     handle
 }
@@ -1813,6 +1831,7 @@ fn try_create_capped(pid: u64, signaled: bool, cap: usize) -> Result<u32, Create
         chain: false,
         kernel_only: false,
         scheduled: false,
+        job_pid: 0,
     });
     Ok(handle)
 }
@@ -1961,6 +1980,27 @@ pub fn first_unusable_by(pid: u64, handles: impl IntoIterator<Item = u32>) -> Op
             o.handle == h
                 && o.refs > 0
                 && (pid == 0
+                    || (!o.kernel_only && (o.holders.is_empty() || o.holders.contains(&pid))))
+        })
+    })
+}
+
+/// [`first_unusable_by`] for the SIGNALS of an `EXEC` the driver runs: the
+/// same answer, except that the fence of a job the DRM core's queue holds
+/// for `pid` ([`create_scheduled`]) is `pid`'s here. The queue rewrites a
+/// queued job's signals to that fence before the driver gets the job, so
+/// the driver meets it in the job's signal list, and in no other place;
+/// every ioctl, the queue's own check and the driver's check of the waits
+/// keep asking [`first_unusable_by`], which refuses it to every process.
+#[cfg(not(feature = "process"))]
+pub fn first_unusable_sig_by(pid: u64, handles: impl IntoIterator<Item = u32>) -> Option<u32> {
+    let table = TABLE.lock();
+    handles.into_iter().find(|&h| {
+        !table.objects.iter().any(|o| {
+            o.handle == h
+                && o.refs > 0
+                && (pid == 0
+                    || (o.scheduled && o.job_pid == pid)
                     || (!o.kernel_only && (o.holders.is_empty() || o.holders.contains(&pid))))
         })
     })
@@ -2454,168 +2494,202 @@ pub fn import_snapshot(dst: u32, src: u32, target: u64) -> bool {
 /// that was asked for, the way `drm_syncobj_add_point` does.
 #[cfg(not(feature = "process"))]
 pub fn transfer(dst: u32, dst_point: u64, src: u32, src_point: u64) -> bool {
-    let (outcome, deferred) = {
+    transfer_all(&[(dst, dst_point)], src, src_point)
+}
+
+/// [`transfer`] of the one fence "`src` reached `src_point`" onto every
+/// `(dst, dst_point)` of `dsts`, in order, ALL OR NONE, in one take of the
+/// table lock: every handle is looked up first, and a missing one (a
+/// syncobj another thread destroyed since the caller checked it) refuses
+/// the whole call before any destination is touched. An `EXEC`'s signals
+/// are installed this way (`linux-object`'s `exec_sched`): one at a time, a
+/// later one failing left the earlier ones linked to the job's fence, and
+/// destroying that fence then resolved them -- reached, with no job run.
+#[cfg(not(feature = "process"))]
+pub fn transfer_all(dsts: &[(u32, u64)], src: u32, src_point: u64) -> bool {
+    let (outcomes, deferred) = {
         let mut table = TABLE.lock();
         let d = resolve_locked(&mut table);
-        let Some(src_eff) = effective_point(&table, src, LINK_DEPTH) else {
+        let known = |h: u32| table.objects.iter().any(|o| o.handle == h);
+        if effective_point(&table, src, LINK_DEPTH).is_none()
+            || !dsts.iter().all(|&(dst, _)| known(dst))
+        {
             drop(table);
             d.run();
             return false;
-        };
-        let need = if src_point == 0 {
-            // Read as point 1, this handed over a point long reached while
-            // the source still had work pending: Mesa's many-to-many
-            // transfer moves its temporary timeline at point 0 into every
-            // signal semaphore, and they signaled behind one wait of N.
-            head_point_locked(&table, src).unwrap_or(1)
-        } else {
-            src_point
-        };
-        let reached = src_eff >= need;
-        let tainted = reached && errored_locked(&table, src, need);
-        // The lowest pending hardware fence on `src` that covers `need` --
-        // copied only when it is the WHOLE of what `need` waits for. With
-        // another fence or a link below it on the source, the dependency
-        // is the chain, and a link to `src` follows every node of it
-        // (`fences_through_link`); the lone copy followed one.
-        let hw = table
-            .pending
-            .iter()
-            .filter(|f| f.handle == src && f.point >= need)
-            .min_by_key(|f| f.point)
-            .copied()
-            .filter(|f| {
-                !table
-                    .objects
-                    .iter()
-                    .find(|o| o.handle == src)
-                    .is_some_and(|o| node_below_waiting(&table, o, f.point))
-            });
-        let binary = dst_point <= 1;
-        if binary {
-            // A binary transfer replaces the destination's fence, as an
-            // import does (above); a timeline point is added to the chain.
-            // Whoever still waits on the fence replaced keeps it.
-            if dst != src {
-                keep_fence_for_dependents(&mut table, dst, true);
-            }
-            drop_binary_fence(&mut table, dst);
         }
-        let point = dst_point.max(1);
-        // A timeline point already reached on the source still queues
-        // behind the nodes the destination waits on below it.
-        let behind_a_node = !binary
-            && table
-                .objects
-                .iter()
-                .find(|o| o.handle == dst)
-                .is_some_and(|o| node_below_waiting(&table, o, point));
-        // What a tainted point queued behind the chain marks: the points
-        // from the node below it up to itself. Marked from the counter, it
-        // tainted the nodes in between too, which the GPU reaches for real
-        // -- and an EXEC that waited on one of them answered EIO.
-        let node_below = table
-            .objects
-            .iter()
-            .find(|o| o.handle == dst)
-            .map_or(0, |o| highest_node_below(&table, o, point));
-        let Some(obj) = table.objects.iter_mut().find(|o| o.handle == dst) else {
-            drop(table);
-            d.run();
-            return false;
-        };
-        // The binary replace takes the links with it; a timeline point is a
-        // new node behind whatever the destination still waits on
-        // (`drm_syncobj_add_point`), which used to be thrown away here.
-        let had_link = binary && !obj.links.is_empty();
-        if binary {
-            obj.links.clear();
+        let mut outcomes = Vec::with_capacity(dsts.len());
+        for &(dst, dst_point) in dsts {
+            // Every handle was there, under this same lock: the one step a
+            // lookup could still refuse cannot.
+            let outcome = transfer_locked(&mut table, dst, dst_point, src, src_point)
+                .expect("looked up under the same lock");
+            outcomes.push((dst, outcome));
         }
-        // `drm_syncobj_transfer_to_binary` replaces the slot only for
-        // `dst_point` 0; any other point is a chain node, 1 included, which
-        // the counter here handles as the binary slot all the same.
-        obj.chain = dst_point > 0;
-        // `signaled` = dst advanced (wake waiters on the landed point).
-        // `submitted` = a HW fence was attached but has not landed yet — same
-        // announcement [`attach_hw_fence`] makes, so SYNCOBJ_EVENTFD /
-        // sync_file pollers re-arm when waiters already sit on `dst`. Without
-        // it, `export_fence` (GLX/DRI3 SYNC_FD) copied the fence onto the
-        // carrier and returned with nobody watching: Mesa's `sync_wait` then
-        // parked forever after the first SwapBuffers and glxgears showed a
-        // frozen window with no FPS.
-        let (signaled, submitted) = if reached {
-            let before = obj.point;
-            if behind_a_node {
-                obj.push_link(Link {
-                    deps: Vec::new(),
-                    dst_point: point,
-                });
-                ANY_LINKS.store(true, Ordering::Relaxed);
-                if tainted {
-                    mark_errored(&mut table, dst, node_below, point);
-                }
-                // Attached, not yet reached: announced like a submit.
-                (None, Some(point))
-            } else {
-                obj.point = obj.point.max(point);
-                let after = obj.point;
-                if tainted {
-                    mark_errored(&mut table, dst, before, after);
-                }
-                (Some(after), None)
-            }
-        } else if let Some(f) = hw {
-            if point == 1 && obj.point == 1 {
-                // The binary slot is replaced: signaled no more.
-                obj.point = 0;
-            }
-            let attached = point > obj.point;
-            if attached {
-                table.pending.push(PendingFence {
-                    handle: dst,
-                    point,
-                    fence_va: f.fence_va,
-                    fence_gpu_va: f.fence_gpu_va,
-                    payload: f.payload,
-                    ctx_idx: f.ctx_idx,
-                    submitted_us: f.submitted_us,
-                });
-                PENDING_COUNT.store(table.pending.len(), Ordering::Relaxed);
-            }
-            (None, attached.then_some(point))
-        } else {
-            if binary && obj.point == 1 {
-                // The binary slot is replaced: signaled no more.
-                obj.point = 0;
-            }
-            obj.push_link(Link {
-                deps: alloc::vec![(src, need)],
-                dst_point: point,
-            });
-            ANY_LINKS.store(true, Ordering::Relaxed);
-            // A fence is attached at `point` now (`drm_syncobj_add_point` /
-            // `replace_fence` run the eventfd entries right there): announce
-            // it as a submit, or a `WAIT_AVAILABLE` eventfd already sitting
-            // on `dst` waits for some unrelated signal to be looked at again.
-            (None, Some(point))
-        };
-        if had_link {
-            collect_orphans(&mut table);
-        }
-        ((signaled, submitted), d)
+        (outcomes, d)
     };
     // Lock released. Resolve first (same order as [`attach_hw_fence`]), then
     // announce: a satisfied transfer wakes waiters on the landed point; a
     // HW-fence copy announces the *submitted* point so SYNCOBJ_EVENTFD /
     // sync_file pollers re-arm when waiters already sit on `dst`.
     deferred.run();
-    let (new_point, submitted) = outcome;
-    if let Some(p) = new_point {
-        notify_signal(dst, p);
-    } else if let Some(p) = submitted {
-        notify_signal(dst, p);
+    for (dst, (new_point, submitted)) in outcomes {
+        if let Some(p) = new_point.or(submitted) {
+            notify_signal(dst, p);
+        }
     }
     true
+}
+
+/// One [`transfer`] with the table held: `(signaled, submitted)`, the
+/// points to announce on `dst`; `None` when `src` or `dst` is unknown.
+#[cfg(not(feature = "process"))]
+fn transfer_locked(
+    table: &mut SyncobjTable,
+    dst: u32,
+    dst_point: u64,
+    src: u32,
+    src_point: u64,
+) -> Option<(Option<u64>, Option<u64>)> {
+    let src_eff = effective_point(table, src, LINK_DEPTH)?;
+
+    let need = if src_point == 0 {
+        // Read as point 1, this handed over a point long reached while
+        // the source still had work pending: Mesa's many-to-many
+        // transfer moves its temporary timeline at point 0 into every
+        // signal semaphore, and they signaled behind one wait of N.
+        head_point_locked(table, src).unwrap_or(1)
+    } else {
+        src_point
+    };
+    let reached = src_eff >= need;
+    let tainted = reached && errored_locked(table, src, need);
+    // The lowest pending hardware fence on `src` that covers `need` --
+    // copied only when it is the WHOLE of what `need` waits for. With
+    // another fence or a link below it on the source, the dependency
+    // is the chain, and a link to `src` follows every node of it
+    // (`fences_through_link`); the lone copy followed one.
+    let hw = table
+        .pending
+        .iter()
+        .filter(|f| f.handle == src && f.point >= need)
+        .min_by_key(|f| f.point)
+        .copied()
+        .filter(|f| {
+            !table
+                .objects
+                .iter()
+                .find(|o| o.handle == src)
+                .is_some_and(|o| node_below_waiting(table, o, f.point))
+        });
+    let binary = dst_point <= 1;
+    if binary {
+        // A binary transfer replaces the destination's fence, as an
+        // import does (above); a timeline point is added to the chain.
+        // Whoever still waits on the fence replaced keeps it.
+        if dst != src {
+            keep_fence_for_dependents(table, dst, true);
+        }
+        drop_binary_fence(table, dst);
+    }
+    let point = dst_point.max(1);
+    // A timeline point already reached on the source still queues
+    // behind the nodes the destination waits on below it.
+    let behind_a_node = !binary
+        && table
+            .objects
+            .iter()
+            .find(|o| o.handle == dst)
+            .is_some_and(|o| node_below_waiting(table, o, point));
+    // What a tainted point queued behind the chain marks: the points
+    // from the node below it up to itself. Marked from the counter, it
+    // tainted the nodes in between too, which the GPU reaches for real
+    // -- and an EXEC that waited on one of them answered EIO.
+    let node_below = table
+        .objects
+        .iter()
+        .find(|o| o.handle == dst)
+        .map_or(0, |o| highest_node_below(table, o, point));
+    let obj = table.objects.iter_mut().find(|o| o.handle == dst)?;
+    // The binary replace takes the links with it; a timeline point is a
+    // new node behind whatever the destination still waits on
+    // (`drm_syncobj_add_point`), which used to be thrown away here.
+    let had_link = binary && !obj.links.is_empty();
+    if binary {
+        obj.links.clear();
+    }
+    // `drm_syncobj_transfer_to_binary` replaces the slot only for
+    // `dst_point` 0; any other point is a chain node, 1 included, which
+    // the counter here handles as the binary slot all the same.
+    obj.chain = dst_point > 0;
+    // `signaled` = dst advanced (wake waiters on the landed point).
+    // `submitted` = a HW fence was attached but has not landed yet -- same
+    // announcement [`attach_hw_fence`] makes, so SYNCOBJ_EVENTFD /
+    // sync_file pollers re-arm when waiters already sit on `dst`. Without
+    // it, `export_fence` (GLX/DRI3 SYNC_FD) copied the fence onto the
+    // carrier and returned with nobody watching: Mesa's `sync_wait` then
+    // parked forever after the first SwapBuffers and glxgears showed a
+    // frozen window with no FPS.
+    let (signaled, submitted) = if reached {
+        let before = obj.point;
+        if behind_a_node {
+            obj.push_link(Link {
+                deps: Vec::new(),
+                dst_point: point,
+            });
+            ANY_LINKS.store(true, Ordering::Relaxed);
+            if tainted {
+                mark_errored(table, dst, node_below, point);
+            }
+            // Attached, not yet reached: announced like a submit.
+            (None, Some(point))
+        } else {
+            obj.point = obj.point.max(point);
+            let after = obj.point;
+            if tainted {
+                mark_errored(table, dst, before, after);
+            }
+            (Some(after), None)
+        }
+    } else if let Some(f) = hw {
+        if point == 1 && obj.point == 1 {
+            // The binary slot is replaced: signaled no more.
+            obj.point = 0;
+        }
+        let attached = point > obj.point;
+        if attached {
+            table.pending.push(PendingFence {
+                handle: dst,
+                point,
+                fence_va: f.fence_va,
+                fence_gpu_va: f.fence_gpu_va,
+                payload: f.payload,
+                ctx_idx: f.ctx_idx,
+                submitted_us: f.submitted_us,
+            });
+            PENDING_COUNT.store(table.pending.len(), Ordering::Relaxed);
+        }
+        (None, attached.then_some(point))
+    } else {
+        if binary && obj.point == 1 {
+            // The binary slot is replaced: signaled no more.
+            obj.point = 0;
+        }
+        obj.push_link(Link {
+            deps: alloc::vec![(src, need)],
+            dst_point: point,
+        });
+        ANY_LINKS.store(true, Ordering::Relaxed);
+        // A fence is attached at `point` now (`drm_syncobj_add_point` /
+        // `replace_fence` run the eventfd entries right there): announce
+        // it as a submit, or a `WAIT_AVAILABLE` eventfd already sitting
+        // on `dst` waits for some unrelated signal to be looked at again.
+        (None, Some(point))
+    };
+    if had_link {
+        collect_orphans(table);
+    }
+    Some((signaled, submitted))
 }
 
 /// `SYNC_IOC_MERGE`: a new syncobj that reaches 1 once EVERY `(handle,
@@ -2662,6 +2736,7 @@ pub fn merge_fences(fences: &[(u32, u64)]) -> u32 {
             chain: false,
             kernel_only: true,
             scheduled: false,
+            job_pid: 0,
         });
         if tainted {
             mark_errored(&mut table, handle, 0, 1);

@@ -21,6 +21,8 @@ mod describe_chain;
 mod fail_point;
 mod kept_fence;
 mod kernel_only;
+mod scheduled_fence;
+mod transfer_all;
 use core::cell::RefCell;
 
 /// Every test here drives the one global [`TABLE`] and the two global
@@ -3292,7 +3294,7 @@ fn a_queued_jobs_fence_stands_in_its_signals_until_the_job_is_sent() {
     let _g = test_lock();
     let binary = create(false);
     let timeline = create(false);
-    let job = create_scheduled();
+    let job = create_scheduled(4242);
     assert!(transfer(binary, 0, job, 1));
     assert!(transfer(timeline, 7, job, 1));
     let both = [binary, timeline];
@@ -3334,7 +3336,7 @@ fn a_queued_jobs_fence_stands_in_its_signals_until_the_job_is_sent() {
 
     // A job that cannot be sent.
     let sig = create(false);
-    let job = create_scheduled();
+    let job = create_scheduled(4242);
     assert!(transfer(sig, 4, job, 1));
     assert!(fail_point(job, 1, true));
     let _ = query(job);

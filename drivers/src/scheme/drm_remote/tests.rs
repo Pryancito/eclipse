@@ -324,6 +324,13 @@ impl DrmScheme for Card {
     fn render_fence_for_scanout(&self, handle: u32, _pid: u64) -> Option<(usize, u32)> {
         (handle == 7).then_some((FENCES + 0x80, 9))
     }
+    fn job_pids(&self, handle: u32, allocator: bool) -> Vec<u64> {
+        match (handle, allocator) {
+            (7, false) => vec![1 << 40],
+            (7, true) => vec![5, 1 << 40],
+            _ => Vec::new(),
+        }
+    }
     fn queued_fences(&self, handle: u32) -> Vec<crate::scheme::syncobj::HwFence> {
         if handle != 7 {
             return Vec::new();
@@ -815,6 +822,17 @@ fn the_driver_s_fences_reach_the_kernel_where_the_kernel_maps_them() {
     let gone = Remote::with_hello(Gone, &hello(&Card::default())).unwrap();
     assert!(gone.cpu_prep_fences(7, 33).is_empty());
     assert!(gone.queued_fences(7).is_empty());
+}
+
+/// Who maps a buffer, for the DRM core's EXEC queue (`job_pids`): the
+/// driver's answer as it gave it, the allocator only when asked for, pids
+/// past 32 bits whole.
+#[test]
+fn the_processes_whose_jobs_a_buffer_waits_for_come_back_whole() {
+    let (_card, remote) = pair();
+    assert_eq!(remote.job_pids(7, false), vec![1 << 40]);
+    assert_eq!(remote.job_pids(7, true), vec![5, 1 << 40]);
+    assert!(remote.job_pids(8, true).is_empty());
 }
 
 /// A frame the kernel would copy is the driver's GPU's to copy, flat or

@@ -80,7 +80,9 @@ pub(super) fn reap_deferred_frees(gpu: &NvidiaGpu) {
         // Close the display gate, then recheck the hardware fetch state while
         // no new page flip can submit another surface.
         let _display = gpu.display_lifetime.lock();
-        if d.display_device.is_some_and(|dev| nvidia_rm_sys::rm_init::hwflip_pending(dev)) {
+        if d.display_device
+            .is_some_and(nvidia_rm_sys::rm_init::hwflip_pending)
+        {
             gpu.nouveau_deferred_frees.lock().push(d);
             continue;
         }

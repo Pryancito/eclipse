@@ -13,6 +13,17 @@ pub(super) use crate::test_globals::LOCK as SERIAL;
 pub(super) const FB: u32 = 7;
 pub(super) const H_MEMORY: u32 = 0x1234;
 
+/// The pid that made the framebuffers' GEM objects: the compositor.
+pub(super) const FB_OWNER: u64 = 42;
+
+/// Registers the GEM object behind a fixture framebuffer, as `GEM_NEW` does
+/// for a real one. The flip path takes its own reference on the surface it
+/// puts on screen (`KMS_SURFACEFLIP_HOLDER`) and refuses a framebuffer whose
+/// GEM is gone, so a framebuffer with no object behind it is never flipped.
+pub(super) fn back_with_gem(handle: u32) {
+    crate::scheme::gem_mmap::register_device_memory(handle, 0, 1920 * 1080 * 4, FB_OWNER);
+}
+
 /// A GPU that drives the panel (the boot framebuffer lies in its BAR1
 /// window), RM up, `nvidia.surfaceflip` opted in, with one VRAM-backed
 /// KMS framebuffer registered -- the shape of the compositor's output
@@ -53,6 +64,7 @@ pub(super) fn console_gpu() -> NvidiaGpu {
         vram_offset: Some(0),
         block_linear: None,
     });
+    back_with_gem(1);
     gpu
 }
 
@@ -126,6 +138,7 @@ fn rotating_a_swapchain_builds_one_ctxdma_per_buffer_not_one_per_flip() {
         vram_offset: Some(0),
         block_linear: None,
     });
+    back_with_gem(2);
     for fb in [FB, FB_B, FB, FB_B, FB, FB_B] {
         assert!(gpu.page_flip(fb));
     }
@@ -156,10 +169,13 @@ fn the_next_flip_waits_exactly_until_the_previous_one_has_been_fetched() {
     assert_eq!(polls(), 1);
     assert!(gpu.page_flip(FB));
     assert_eq!(surfaces(), 2, "the second flip went through");
+    // The drain runs with the display lock dropped, so another flip may
+    // have been kicked meanwhile: the flip re-takes the lock and looks once
+    // more before it writes (DRM-002, #3225).
     assert_eq!(
         polls(),
-        1 + 5 + 1,
-        "five pending answers, then the one that read Get == Put"
+        1 + 5 + 1 + 1,
+        "five pending answers, the one that read Get == Put, and the look under the lock again"
     );
     assert_eq!(
         FAKE_HWFLIP.lock().refused_busy,
