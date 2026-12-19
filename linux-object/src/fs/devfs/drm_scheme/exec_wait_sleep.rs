@@ -140,10 +140,20 @@ impl DrmDev {
         }
         // The card the `EXEC` goes to, and only it: asking every card made
         // a trip to each served one that is not this file's.
-        let Some((handles, points)) = self
-            .driver()
-            .and_then(|d| d.exec_cpu_waits(data, drm::current_pid()))
-        else {
+        let Some((handles, points)) = self.driver().and_then(|d| {
+            let pid = drm::current_pid();
+            if d.takes_ioctl_messages() {
+                d.exec_cpu_waits(data, pid)
+            } else {
+                // The kernel's own driver reads the request it is handed:
+                // hand it a kernel copy, arrays included.
+                super::driver_copy::on_kernel_copy(cmd, data, self.file_owner(), |at| {
+                    d.exec_cpu_waits(at, pid)
+                })
+                .ok()
+                .and_then(|(waits, _)| waits)
+            }
+        }) else {
             return Ok(());
         };
         let deadline_us = kernel_hal::timer::timer_now().as_micros() as u64 + EXEC_WAIT_TIMEOUT_US;

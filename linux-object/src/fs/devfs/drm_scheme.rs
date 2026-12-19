@@ -3958,27 +3958,31 @@ impl DrmDev {
                 }
                 if let Some(driver) = self.driver() {
                     let pid = drm::current_pid();
-                    driver
-                        .ioctl_file(cmd, data, pid, self.file_owner())
-                        .inspect(|_| {
-                            drm::file_handles::after_driver_ioctl(&self.file, cmd, data, pid)
-                        })
-                        // Map the driver's errno through instead of folding it
-                        // all into DeviceError(EIO): mesa distinguishes them
-                        // (e.g. `nouveau_ws_context_killed` tests specifically
-                        // for -ENODEV), and a driver that carefully returns
-                        // ENODEV/EINVAL/EBUSY only for userspace to see EIO
-                        // makes every one of those messages a lie.
-                        .map_err(|e| match e {
-                            2 => FsError::EntryNotFound, // ENOENT
-                            12 => FsError::NoMemory,     // ENOMEM
-                            16 => FsError::Busy,         // EBUSY
-                            19 => FsError::NoDevice,     // ENODEV
-                            22 => FsError::InvalidParam, // EINVAL
-                            38 => FsError::NotSupported, // ENOSYS
-                            95 => FsError::NotSupported, // EOPNOTSUPP
-                            _ => FsError::DeviceError,
-                        })
+                    // A driver-private ioctl still carries the caller's own
+                    // pointer here (only the core's are copied in). A served
+                    // card copies it through `uaccess` itself; the kernel's
+                    // own driver is handed kernel copies of the struct and
+                    // its arrays (`driver_copy`), never the caller's memory.
+                    let ret = if driver.takes_ioctl_messages() || canonical_drm_ioctl(nr).is_some()
+                    {
+                        // The driver's errno mapped through instead of folded
+                        // into DeviceError(EIO): mesa distinguishes them (e.g.
+                        // `nouveau_ws_context_killed` tests for -ENODEV).
+                        driver
+                            .ioctl_file(cmd, data, pid, self.file_owner())
+                            .map_err(driver_copy::driver_errno)
+                    } else {
+                        driver_copy::kernel_driver_ioctl(
+                            &*driver,
+                            cmd,
+                            data,
+                            pid,
+                            self.file_owner(),
+                        )
+                    };
+                    ret.inspect(|_| {
+                        drm::file_handles::after_driver_ioctl(&self.file, cmd, data, pid)
+                    })
                 } else if is_core_drm_nr(nr) {
                     // Linux answers an unknown CORE ioctl number with EINVAL
                     // (`drm_ioctl`: the `drm_ioctls[]` slot has no `.func`, so
@@ -4189,10 +4193,11 @@ use pre_wait_account::PreWaitAccount;
 mod atomic_implicit;
 /// The wait that keeps the console GPU's bring-up from costing the session.
 mod console_bringup_wait;
+/// The sleep ahead of an `EXEC`'s CPU waits; own file for the size ceiling.
+mod driver_copy;
 /// The `EXEC` queue (Linux's `drm_sched`): the ioctl queues a job that must
 /// wait and returns; a task of the kernel's sends it once it can run.
 pub mod exec_sched;
-/// The sleep ahead of an `EXEC`'s CPU waits; own file for the size ceiling.
 mod exec_wait_sleep;
 /// The sleeper's wait targets, handed to the arm.
 mod wait_snapshot;
