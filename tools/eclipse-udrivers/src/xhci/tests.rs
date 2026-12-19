@@ -903,3 +903,24 @@ fn an_endpoint_still_halted_is_reset_again_and_its_keys_go_up() {
     assert_eq!(ep.pending.len(), IN_FLIGHT + 1);
     assert!(ep.pending.iter().all(|&(at, _, _)| at != 0));
 }
+
+#[test]
+fn one_look_at_a_port_says_what_is_on_it_and_acknowledges_what_changed() {
+    let mut f = fake(4096);
+    f.x.ports = 1;
+    let at = FAKE_OP + PORTSC;
+    // A device is on the port, enabled, and its connection has changed:
+    // the plug that is being waited out.
+    f.x.regs.w32(at, PORT_CCS | PORT_PED | PORT_CSC | PORT_PRC);
+    assert!(f.x.sample_port(1), "a device is on it");
+    // The two changes it read are acknowledged (a write of 1 clears them
+    // in the controller), and nothing that a write of 1 would act on --
+    // PED, PR, the warm reset -- goes back from the sample.
+    let wrote = f.x.regs.r32(at);
+    assert_eq!(wrote & PORT_CHANGES, PORT_CSC | PORT_PRC);
+    assert_eq!(wrote & (PORT_PED | PORT_PR | 1 << 31), 0);
+    assert_eq!(wrote & PORT_CCS, PORT_CCS, "the sample's own bits stay");
+    // Nothing on it, nothing changed.
+    f.x.regs.w32(at, 0);
+    assert!(!f.x.sample_port(1));
+}
