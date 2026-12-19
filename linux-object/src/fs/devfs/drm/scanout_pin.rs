@@ -293,18 +293,6 @@ impl ScanoutPin {
             .latch(card, self.fb_id, now_us());
         released.finish();
     }
-
-    /// The memory the pin keeps alive, for a dumb buffer (tests).
-    #[cfg(test)]
-    pub fn backing(&self) -> Option<Arc<VmObject>> {
-        DRM_STATE
-            .lock()
-            .scanout_pins
-            .pins
-            .iter()
-            .find(|e| e.fb_id == self.fb_id)
-            .and_then(|e| e.backing.clone())
-    }
 }
 
 impl Drop for ScanoutPin {

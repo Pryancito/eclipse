@@ -29,12 +29,9 @@ fn a_present_snapshot_keeps_the_framebuffer_memory_alive() {
     // The test's own reference plus the one in `fb_backing`.
     assert_eq!(Arc::strong_count(&vmo), 2);
 
-    let (fb, backing) = snapshot_fb_for_present(9601).expect("the fb exists");
+    let (fb, backing, _gem) = snapshot_fb_for_present(9601).expect("the fb exists");
     assert_eq!(fb.id, 9601);
-    assert!(
-        backing.backing().is_some(),
-        "a dumb-buffer fb has a VMO to hold"
-    );
+    assert!(backing.is_some(), "a dumb-buffer fb has a VMO to hold");
     assert_eq!(
         Arc::strong_count(&vmo),
         3,
@@ -63,6 +60,9 @@ fn a_present_snapshot_keeps_the_framebuffer_memory_alive() {
 fn a_nouveau_backed_framebuffer_has_no_reference_to_take() {
     let _serialised = super::test_globals::lock();
     let handle = zcore_drivers::scheme::gem_mmap::DRIVER_HANDLE_BASE + 0x77;
+    // Tracked, as every live nouveau GEM is: the snapshot refuses one that
+    // is not, rather than read a stale physical address.
+    zcore_drivers::scheme::gem_mmap::register(handle, 0x2_0000, 4096, current_pid());
     {
         let mut state = DRM_STATE.lock();
         state.framebuffers.push(DrmFramebuffer {
@@ -79,14 +79,19 @@ fn a_nouveau_backed_framebuffer_has_no_reference_to_take() {
             owner: current_pid(),
         });
     }
-    let (fb, backing) = snapshot_fb_for_present(9602).expect("the fb exists");
+    let (fb, backing, gem) = snapshot_fb_for_present(9602).expect("the fb exists");
     assert_eq!(fb.gem_handle_id, handle);
     assert!(
-        backing.backing().is_none(),
+        backing.is_none(),
         "there is no VmObject behind a nouveau GEM"
     );
-    drop(backing);
+    assert!(
+        gem.is_some(),
+        "the GEM object itself is what the snapshot holds"
+    );
+    drop((backing, gem));
     DRM_STATE.lock().framebuffers.retain(|f| f.id != 9602);
+    zcore_drivers::scheme::gem_mmap::unregister(handle);
 }
 
 /// An unknown id is not a framebuffer.

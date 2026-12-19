@@ -4044,57 +4044,11 @@ pub fn fb_retired_reason(fb_id: u32) -> Option<FbRetired> {
         .map(|(_, why)| *why)
 }
 
-/// Why a present could not put the caller's pixels on the screen.
-///
-/// The present path used to answer a bare `false`, and every ioctl arm turned
-/// that into `EIO`. Two things went wrong with that. wlroots' legacy backend
-/// treats a failed `drmModeSetCrtc` as a failure of the *output*, so it retries
-/// the whole modeset on the next frame and never advances to page-flipping:
-/// one unpresentable frame cost the entire desktop, at the 8 Hz storm of
-/// "connector HDMI-A-1: Failed to set CRTC: I/O error" the compositor log
-/// shows. And `EIO` named none of the causes below, while the kernel side of
-/// each one is a `warn!` that a rig booted at `LOG=error` never prints -- so
-/// the console said nothing at all about which it was.
-///
-/// Both halves need the reason: the arms answer with the errno Linux answers
-/// with (a bad fb id is `ENOENT`, not `EIO`), and say on the console which of
-/// these happened.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PresentError {
-    /// No framebuffer object carries this id. Linux's `drm_mode_setcrtc` and
-    /// `drm_mode_setplane` both answer `ENOENT` here ("Unknown FB ID"), and a
-    /// client that lost its fb behind its back -- see
-    /// [`retire_framebuffers_for_handle`] -- needs to be told *that*, not
-    /// "I/O error".
-    NoSuchFb,
-    /// No display scheme is registered to blit into.
-    NoDisplay,
-    /// The fb exists but describes no memory (`phys_addr`/`size` of 0), so
-    /// there is nothing to copy from.
-    NoBacking,
-    /// The fb's pixels are in a layout the present cannot read -- today, any
-    /// [`ScanoutLayout::BlockLinear`] one, because the copy is linear and the
-    /// copy engine cannot yet do the block-linear swizzle.
-    ///
-    /// This is the DRM-correct answer to "can you scan this out", and the
-    /// reason it is an error rather than a best-effort copy: a block-linear
-    /// surface read as if it were pitched is a screen of garbage, while a
-    /// refusal makes a compositor's test commit fail and the compositor
-    /// negotiate a linear buffer instead, by itself.
-    UnsupportedLayout,
-}
-
-impl PresentError {
-    /// Short, stable text for the console line — the tag a bug report greps for.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            PresentError::NoSuchFb => "no such fb id",
-            PresentError::NoDisplay => "no display to blit into",
-            PresentError::NoBacking => "fb has no backing memory",
-            PresentError::UnsupportedLayout => "fb layout is not scanout-able",
-        }
-    }
-}
+// `PresentError` and the display flush that can produce one, in a file of
+// their own for this one's size ceiling (`xtask tamano`).
+mod present_error;
+use present_error::flush_display;
+pub use present_error::{PresentError, FLUSH_FAILS};
 
 /// Copy a framebuffer's pixels to the hardware display ("scan out").
 ///
@@ -4964,7 +4918,11 @@ pub fn scanout_region_checked(
             );
         }
     }
-    let _ = display.flush();
+    // The display decides whether the frame is up. Its answer used to be
+    // dropped here, so a VirtIO GPU that failed TRANSFER_TO_HOST_2D or
+    // RESOURCE_FLUSH still reported the present as done and the compositor
+    // got a flip completion for a frame that never reached the screen.
+    flush_display(display.as_ref(), fb_id)?;
     // A DRM client owns the framebuffer now: stop the kernel text console from
     // drawing over it (like fbcon yielding to KMS). Restored on DROP_MASTER.
     claim_graphics_vt();
@@ -5979,14 +5937,18 @@ fn flip_presenting(
         return Err(FlipError::Busy);
     }
     let present = present();
-    // A framebuffer that is not there is the one reason to fail the flip, and
-    // it owes no completion. For the others the flip stands: the event MUST
-    // still be queued, because a client that asked for one and does not get it
-    // blocks in `poll()` on the card fd for a frame that will never be
-    // reported -- the frame loop stops dead, which is worse than a frame that
-    // was not copied.
-    if matches!(present, Err(PresentError::NoSuchFb)) {
-        return Err(FlipError::Present(PresentError::NoSuchFb));
+    // A framebuffer that is not there, and a display that refused the frame,
+    // fail the flip, and they owe no completion: the ioctl answers an error,
+    // so the client does not wait for one (Linux: a driver's failed
+    // `page_flip` returns its error and queues no event). For the others the
+    // flip stands: the event MUST still be queued, because a client that
+    // asked for one and does not get it blocks in `poll()` on the card fd for
+    // a frame that will never be reported -- the frame loop stops dead, which
+    // is worse than a frame that was not copied.
+    if let Err(e) = present {
+        if !e.flip_still_completes() {
+            return Err(FlipError::Present(e));
+        }
     }
     if want_event {
         schedule_flip_event(crtc_id, user_data, file);

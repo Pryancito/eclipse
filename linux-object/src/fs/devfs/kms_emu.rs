@@ -118,7 +118,23 @@ impl DisplayScheme for EmuDisplay {
     fn fb_readable(&self) -> bool {
         FB_READABLE.load(Ordering::SeqCst)
     }
+
+    fn flush(&self) -> zcore_drivers::DeviceResult {
+        FLUSHES.fetch_add(1, Ordering::SeqCst);
+        match *FLUSH_REFUSAL.lock() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
 }
+
+/// What the emulated output answers to a flush: `None` takes it, `Some(e)`
+/// refuses it with `e`, the way a VirtIO GPU whose `TRANSFER_TO_HOST_2D` or
+/// `RESOURCE_FLUSH` failed does. Put back to `None` on the guard's drop.
+static FLUSH_REFUSAL: Mutex<Option<zcore_drivers::DeviceError>> = Mutex::new(None);
+
+/// Flushes asked of the emulated output since it was attached.
+static FLUSHES: AtomicU32 = AtomicU32::new(0);
 
 /// Whether the emulated panel hands its pixels back, i.e. whether
 /// `DisplayScheme::read_into` works on it.
@@ -196,6 +212,7 @@ impl Drop for Screen {
         // would clear it, and the reset has to happen with nothing to clear.
         clear_mid_blit();
         FB_READABLE.store(true, Ordering::SeqCst);
+        *FLUSH_REFUSAL.lock() = None;
         if let Some(dev) = self.dev.take() {
             kernel_hal::drivers::remove_device_hosted(&dev);
         }
@@ -244,6 +261,8 @@ pub(crate) fn attach_with(width: u32, height: u32, pitch_px: u32, wc: bool) -> S
     // Fill AFTER the geometry is set (`fb_bytes` reads it) and BEFORE the
     // display is visible to the present path.
     fill(UNTOUCHED, bytes);
+    *FLUSH_REFUSAL.lock() = None;
+    FLUSHES.store(0, Ordering::SeqCst);
     kernel_hal::drivers::add_device_hosted(dev.clone());
 
     Screen {
@@ -290,6 +309,16 @@ impl Screen {
     /// ARGB8888 does. See [`FB_READABLE`]. Put back on the guard's drop.
     pub(crate) fn refuse_read_back(&self) {
         FB_READABLE.store(false, Ordering::SeqCst);
+    }
+
+    /// Make every flush from now on fail with `e` (`None`: succeed again).
+    pub(crate) fn refuse_flush(&self, e: Option<zcore_drivers::DeviceError>) {
+        *FLUSH_REFUSAL.lock() = e;
+    }
+
+    /// Flushes the present path has asked of this output so far.
+    pub(crate) fn flushes(&self) -> u32 {
+        FLUSHES.load(Ordering::SeqCst)
     }
 
     /// Put every pixel, padding included, back to `value`.

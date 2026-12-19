@@ -1,4 +1,4 @@
-use super::scanout_pin::{now_us, SCANOUT_RETIRE_GRACE_US};
+use super::scanout_pin::{now_us, ScanoutPin, SCANOUT_RETIRE_GRACE_US};
 use super::*;
 use zcore_drivers::scheme::gem_mmap::{self, DecRef};
 
@@ -43,7 +43,7 @@ fn rmfb_during_a_cpu_or_ce_present_keeps_the_gem_alive() {
     let handle = gem_mmap::DRIVER_HANDLE_BASE + 0x91;
     let fb_id = fb_over_fresh_gem(handle);
 
-    let (_, present) = snapshot_fb_for_present(fb_id).expect("the fb exists");
+    let present = snapshot_fb_for_present(fb_id).expect("the fb exists");
     assert!(rmfb(fb_id));
     assert!(get_fb(fb_id).is_none(), "the id is gone, as on Linux");
     assert!(alive(handle), "the blit in flight still reads this memory");

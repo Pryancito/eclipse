@@ -29,6 +29,11 @@ pub(super) static PRESENT_FAIL_TRACED: AtomicU32 = AtomicU32::new(0);
 /// reported and swallowed: the CRTC takes the binding it was asked for, the
 /// compositor keeps running, and the next present gets another chance. That is
 /// the same call `DIRTYFB` already makes a few arms down, for the same reason.
+///
+/// Except a display that refused the frame (`FlushFailed`): the device itself
+/// said the update did not happen, so answering 0 would tell the compositor
+/// its frame is on screen when it is not. That is `EIO`, as a Linux driver's
+/// failed flip or commit answers, with nothing bound and no event queued.
 pub(super) fn present_failed(
     op: &str,
     fb_id: u32,
@@ -62,8 +67,16 @@ pub(super) fn present_failed(
                 None => alloc::string::String::new(),
             },
             match err {
-                drm::PresentError::NoSuchFb => " -> ENOENT to caller",
-                _ => " -> reported OK to caller (the modeset stands; only this frame is lost)",
+                drm::PresentError::NoSuchFb => alloc::string::String::from(" -> ENOENT to caller"),
+                drm::PresentError::FlushFailed(e) => {
+                    alloc::format!(" ({:?}) -> EIO to caller, no completion", e)
+                }
+                drm::PresentError::UnsupportedLayout => {
+                    alloc::string::String::from(" -> EINVAL to caller")
+                }
+                _ => alloc::string::String::from(
+                    " -> reported OK to caller (the modeset stands; only this frame is lost)",
+                ),
             },
             if n + 1 == PRESENT_FAIL_TRACE_BUDGET {
                 " [further present failures not traced]"
@@ -80,6 +93,10 @@ pub(super) fn present_failed(
         // framebuffer will never become presentable, so leaving `crtc_fb`
         // naming it would make every later repaint try it again.
         drm::PresentError::UnsupportedLayout => Err(FsError::InvalidParam),
+        // The device refused the update: the frame is not on the screen, and
+        // the CRTC is not bound to it, so `GETCRTC` keeps naming the frame
+        // that is.
+        drm::PresentError::FlushFailed(_) => Err(FsError::DeviceError),
         drm::PresentError::NoDisplay | drm::PresentError::NoBacking => {
             // We are about to answer 0, so the CRTC really is configured with
             // this fb and `GETCRTC` has to say so. `present_now_checked` binds
