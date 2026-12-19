@@ -1324,6 +1324,12 @@ mod config_space_tests {
         for flags in [0x0u32, 0x2, 0x8, 0xA] {
             let c = FakeConfig::new();
             c.bar(BAR0, 0x000C_0000, 128 * 1024, flags);
+            // A BAR of its own in the next register. Only type 10 makes the
+            // one before it read its high half from here: a 32-bit BAR that
+            // did would come back with this address in its top half, which
+            // is an aperture at 0xF000_0000_000C_0000 and a driver mapping
+            // nothing.
+            c.bar(BAR1, 0xF000_0000, 16 * MIB, 0x0);
             assert_eq!(addr(&c, BAR0), 0x000C_0000, "flags {flags:#x}");
             assert_eq!(size(&c, BAR0), 128 * 1024, "flags {flags:#x}");
         }
@@ -1597,6 +1603,119 @@ mod config_space_tests {
         );
     }
 
+    /// A capability pointer is a dword offset: its low two bits are
+    /// reserved and firmware does leave them set. Followed as they are, the
+    /// walk reads a dword from the middle of a capability and takes
+    /// whatever byte lands where the id should be for one --- so the MSI
+    /// capability behind it is never found and the function keeps INTx.
+    #[test]
+    fn a_capability_pointer_is_followed_dword_aligned() {
+        let c = FakeConfig::new();
+        // The list head and the pointer to the next one, each with the two
+        // reserved bits set.
+        c.cap_list(0x40 | 0x3);
+        c.other_cap(0x40, 0x01, (MSI as u8) | 0x3);
+        c.msi_cap(MSI, 0, MSI_64BIT);
+        assert!(
+            enable_on(&c, 0).is_some(),
+            "the reserved bits of a capability pointer were followed"
+        );
+    }
+
+    /// A function that has gone --- a hot-plug card pulled out mid-walk ---
+    /// answers all ones to every read. The walk has to stop there: 0xFF is
+    /// not a capability id, and following 0xFF as the pointer to the next
+    /// one walks a dword of a device that is not on the bus.
+    #[test]
+    fn a_function_that_answers_all_ones_ends_the_walk() {
+        let c = FakeConfig::new();
+        c.cap_list(0x40);
+        c.preset(0x40, 0xFFFF_FFFF);
+        assert_eq!(enable_on(&c, 0), None, "a gone function got a vector");
+        assert_eq!(
+            c.reads_of(0x40),
+            1,
+            "0xff was taken for a capability and followed as a pointer"
+        );
+    }
+
+    /// What a claim hands a driver in a process (`ECLIPSE_DEVICE_PCI_FN`):
+    /// where each memory BAR is, how long it is, and whose the function is.
+    /// A 64-bit BAR is sized here over both halves, because the `pci` crate
+    /// keeps a length in a `u32` and a GPU's 8 GiB aperture came out as
+    /// exactly 4 GiB; a 32-bit one keeps the crate's length, rounded to the
+    /// power of two it came 2 short of.
+    #[test]
+    fn a_functions_place_says_where_each_bar_is_how_long_and_whose_it_is() {
+        let c = FakeConfig::new();
+        // A 2060's two: 16 MiB of registers in a 32-bit BAR0, and VRAM in a
+        // 64-bit prefetchable BAR1 of 8 GiB placed above 4 GiB.
+        c.bar(BAR0, 0xF000_0000, 16 * MIB, 0x0);
+        c.bar(BAR1, 0x80_0000_0000, 8 * 1024 * MIB, 0xC);
+        let dev = PCIDevice {
+            loc: LOC,
+            id: Identifier {
+                vendor_id: 0x10de,
+                device_id: 0x1f06,
+                revision_id: 0xa1,
+                prog_if: 0x00,
+                class: 0x03,
+                subclass: 0x00,
+            },
+            command: Command::empty(),
+            status: Status::empty(),
+            cache_line_size: 0,
+            latency_timer: 0,
+            multifunction: true,
+            bist_capable: false,
+            bars: [
+                Some(BAR::Memory(
+                    0xF000_0000,
+                    16 * MIB as u32 - 2,
+                    Prefetchable::No,
+                    Type::Bits32,
+                )),
+                Some(BAR::Memory(
+                    0x80_0000_0000,
+                    0xFFFF_FFFE,
+                    Prefetchable::Yes,
+                    Type::Bits64,
+                )),
+                None,
+                None,
+                None,
+                None,
+            ],
+            kind: DeviceKind::Unknown,
+            pic_interrupt_line: 0,
+            interrupt_pin: None,
+            cspace_access_method: IO,
+            capabilities: None,
+        };
+        let place = unsafe { place_with(&c, IO, &dev) };
+        assert_eq!((place.bus, place.device, place.function), (1, 0, 0));
+        assert_eq!(place.bars[0], (0xF000_0000, 16 * MIB as usize));
+        assert_eq!(
+            place.bars[1],
+            (0x80_0000_0000, 8 * 1024 * MIB as usize),
+            "a 64-bit BAR is sized over both halves, not clamped to 4 GiB"
+        );
+        assert_eq!(place.bars[2], (0, 0), "a BAR the function has not");
+        assert_eq!(place.id, 0x10de_1f06, "the vendor in the top half");
+        assert_eq!(
+            place.class, 0x0003_0000,
+            "the class in the top half, then the subclass, then prog_if"
+        );
+
+        // A 64-bit BAR the probe cannot size --- the device keeps no
+        // address bit of it --- falls back to the crate's length, not to
+        // nothing: a length of zero is an aperture a driver cannot map.
+        let mut blind = dev.clone();
+        blind.bars[1] = Some(BAR::Memory(0, 0x00ff_fffe, Prefetchable::No, Type::Bits64));
+        let place = unsafe { place_with(&FakeConfig::new(), IO, &blind) };
+        assert_eq!(place.bars[1], (0, 16 * MIB as usize));
+    }
+
     #[test]
     fn a_capability_pointer_inside_the_standard_header_is_refused() {
         // 0x00..0x40 is the standard header, so a pointer there is a device
@@ -1853,6 +1972,29 @@ mod find_function_tests {
         );
     }
 
+    /// A device whose function 0 is not there is not there: the seven
+    /// numbers above it are a multifunction device's other functions, and
+    /// something answering on one of them with nothing on 0 is a bus
+    /// returning line noise. Walking them anyway costs eight reads for
+    /// every empty device on all 256 buses, and can hand back a location
+    /// no function owns.
+    #[test]
+    fn a_device_with_no_function_0_is_not_walked_past_it() {
+        let bus = Bus::new(&[((0, 7, 1), 0x1041_1af4, 0x00)]);
+        assert_eq!(find(&bus, 0x1af4, 0x1041), None);
+        let mut seen = Vec::new();
+        let mut want = |v: u16, d: u16| {
+            seen.push((v, d));
+            false
+        };
+        unsafe { find_function_with(&bus, CSpaceAccessMethod::IO, &mut want) };
+        assert!(
+            seen.is_empty(),
+            "a function was offered without its device: {:?}",
+            seen
+        );
+    }
+
     #[test]
     fn a_function_0_of_one_function_ends_its_device() {
         // A device that answers on every function number with the same
@@ -1869,5 +2011,63 @@ mod find_function_tests {
         };
         unsafe { find_function_with(&bus, CSpaceAccessMethod::IO, &mut want) };
         assert_eq!(seen, [(0x8086, 0x1234)]);
+    }
+}
+
+#[cfg(test)]
+mod msi_pool_tests {
+    //! The MSI numbers [`next_msi_irq`] hands out and [`release_msi`] takes
+    //! back.
+    //!
+    //! With no `IrqScheme` installed --- `set_msi_vectors` is the kernel's
+    //! own call at bring-up and no test makes it --- the counter is the
+    //! pool, and what matters about it is its ceiling: every number is
+    //! offset by 32 on the way into a message, so one past 0xef lands among
+    //! the local APIC's own vectors, where an MSI arrives as a spurious
+    //! interrupt or as an IPI nobody sent.
+    use super::*;
+    use core::sync::atomic::Ordering;
+
+    fn loc(device: u8) -> Location {
+        Location {
+            bus: 0,
+            device,
+            function: 0,
+        }
+    }
+
+    /// The globals here are the crate's, so both tests hold its test lock
+    /// and put back what they found.
+    #[test]
+    fn msi_numbers_stop_before_the_local_apics_own_vectors() {
+        let _serialised = crate::test_globals::LOCK.lock();
+        let was = MSI_IRQ.load(Ordering::Relaxed);
+        // One short of the last number whose vector is still below 0xf0.
+        MSI_IRQ.store(0xf0 - 32 - 2, Ordering::Relaxed);
+        assert_eq!(next_msi_irq(), Some(0xf0 - 32 - 1), "0xef is a vector");
+        assert_eq!(next_msi_irq(), None, "0xf0 is the local APIC's");
+        assert_eq!(next_msi_irq(), None, "and it stays refused");
+        MSI_IRQ.store(was, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn the_numbers_a_function_was_armed_with_come_back_when_it_goes() {
+        let _serialised = crate::test_globals::LOCK.lock();
+        let kept = core::mem::take(&mut *ARMED.lock());
+        note_armed(loc(1), 7);
+        note_armed(loc(1), 8);
+        note_armed(loc(2), 9);
+        release_msi(loc(1));
+        assert_eq!(
+            *ARMED.lock(),
+            [(loc(2), 9)],
+            "the function that went is still armed, or the one that stayed is not"
+        );
+        release_msi(loc(2));
+        assert!(ARMED.lock().is_empty());
+        // A function nobody armed takes nothing with it.
+        release_msi(loc(3));
+        assert!(ARMED.lock().is_empty());
+        *ARMED.lock() = kept;
     }
 }
