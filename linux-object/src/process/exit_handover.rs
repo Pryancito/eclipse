@@ -60,6 +60,8 @@ impl LinuxProcess {
 pub(super) fn released(child: Option<Arc<Process>>) -> Option<Arc<Process>> {
     if let Some(lp) = child.as_ref().and_then(|child| child.try_linux()) {
         lp.exit_stage.0.store(REAPED, Ordering::Release);
+        // `release_task()` gives the task back to its user's count.
+        lp.user_tasks.release();
     }
     child
 }
