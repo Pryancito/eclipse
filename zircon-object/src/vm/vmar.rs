@@ -1150,9 +1150,7 @@ impl VmAddressRegion {
             let begin = addr.max(map.addr());
             let end = end_addr.min(map.end_addr());
             if begin < end {
-                let start_index = pages(begin - map.addr());
-                let end_index = pages(end - map.addr());
-                map.protect(flags, start_index, end_index);
+                map.protect(flags, begin, end);
             }
         }
 
@@ -3207,7 +3205,18 @@ impl VmMapping {
         self.permissions.contains(flags & MMUFlags::RXW)
     }
 
-    fn protect(&self, flags: MMUFlags, start_index: usize, end_index: usize) {
+    /// Change the protection of the pages of `[begin, end)` this mapping
+    /// still covers.
+    ///
+    /// Addresses, not page indices, and turned into indices under the lock:
+    /// the caller found this mapping under the VMAR lock and let go of it, so
+    /// a concurrent unmap may have cut it since (`cut` moves `addr`, shrinks
+    /// `size`, empties `flags`). Indices worked out before that named pages
+    /// the mapping no longer had, and `update_range_in`'s bound check turned
+    /// the race into a kernel panic: Linux `mprotect` is serialized against
+    /// `munmap` by `aspace_lock`, `zx_vmar_protect` against `zx_vmar_unmap`
+    /// by nothing.
+    fn protect(&self, flags: MMUFlags, begin: VirtAddr, end: VirtAddr) {
         // The run-list rebuild below happens under both locks; give it its
         // scratch NOW, with no lock held, so it cannot fail there. The old
         // list comes back in `scratch` and is dropped after the guards.
@@ -3219,6 +3228,13 @@ impl VmMapping {
         // straight back (see `recommit_dropped`). Stays empty everywhere else.
         let mut dropped: Vec<usize> = Vec::new();
         let mut inner = self.inner.lock();
+        let begin = begin.max(inner.addr);
+        let end = end.min(inner.end_addr());
+        if inner.size == 0 || begin >= end {
+            return;
+        }
+        let start_index = (begin - inner.addr) / PAGE_SIZE;
+        let end_index = pages(end - inner.addr).min(inner.flags.len());
         let mut pg_table = self.page_table.lock();
         // mmu-gather: defer the cross-CPU shootdown to one flush after the
         // loop; a synchronous shootdown per page livelocks large mprotects
@@ -3493,9 +3509,16 @@ impl VmMapping {
 
     /// Get MMUFlags of this VmMapping.
     pub fn get_flags(&self, vaddr: usize) -> ZxResult<MMUFlags> {
-        if self.contains(vaddr) {
-            let page_id = (vaddr - self.addr()) / PAGE_SIZE;
-            Ok(self.inner.lock().flags[page_id])
+        // One take of the lock: asked as `contains`, then `addr`, then the
+        // flags, each under its own, a `cut` in between left an index past
+        // the flags it then read (a panic) or one off by the pages cut away.
+        let inner = self.inner.lock();
+        if inner.addr <= vaddr && vaddr < inner.end_addr() {
+            inner
+                .flags
+                .get((vaddr - inner.addr) / PAGE_SIZE)
+                .copied()
+                .ok_or(ZxError::NO_MEMORY)
         } else {
             Err(ZxError::NO_MEMORY)
         }
@@ -4222,6 +4245,9 @@ mod released_frames_tests;
 
 #[cfg(test)]
 mod fault_protect_race_tests;
+
+#[cfg(test)]
+mod protect_cut_race_tests;
 
 #[cfg(all(test, feature = "aspace-separate"))]
 mod window_reuse_tests;
