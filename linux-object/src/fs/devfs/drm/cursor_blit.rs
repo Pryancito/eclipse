@@ -3,6 +3,30 @@
 
 use super::*;
 
+/// Largest distance from the origin a pointer coordinate is kept at. The
+/// MODE_CURSOR ioctls take any `i32`; a pointer that far off the panel is as
+/// invisible as one at this limit (no panel is 32768 pixels wide, and the
+/// image is at most 64x64), and every rect sum below then stays far from
+/// `i32` overflow. It is also the signed 16-bit range the display engine's
+/// cursor position registers hold, so the hardware plane is handed a value
+/// that does not wrap back on screen.
+pub(crate) const CURSOR_COORD_LIMIT: i32 = 1 << 15;
+
+/// A pointer coordinate from userspace, clamped to
+/// `[-CURSOR_COORD_LIMIT, CURSOR_COORD_LIMIT - 1]`. Values a panel can show
+/// are returned unchanged.
+pub(crate) fn clamp_cursor_coord(v: i32) -> i32 {
+    v.clamp(-CURSOR_COORD_LIMIT, CURSOR_COORD_LIMIT - 1)
+}
+
+/// End of the span `[start, start + len)`, saturating at `i32::MAX`. The one
+/// sum every cursor window derivation uses, so an extreme origin cannot panic
+/// (overflow checks) or wrap into a window on screen (release builds).
+pub(crate) fn span_end(start: i32, len: u32) -> i32 {
+    let end = start as i64 + len as i64;
+    end.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+}
+
 /// Move the software pointer on the panel WITHOUT reading the client's
 /// framebuffer: erase it by putting back what it was covering, and draw it over
 /// what the panel itself holds at the new position.
@@ -54,9 +78,9 @@ pub(super) fn repaint_cursor_from_panel(
     // `blit_from` does, so what is read back is what will be written -- which is
     // the property the restore above depends on.
     let y0 = cy.max(0);
-    let y1 = (cy + ch as i32).min(info.height as i32);
+    let y1 = span_end(cy, ch).min(info.height as i32);
     let x0 = cx.max(0) as u32;
-    let x1 = (cx + cw as i32).max(0) as u32;
+    let x1 = span_end(cx, cw).max(0) as u32;
     let (wx, ww) = expand_x_for_wc(x0, x1.saturating_sub(x0), info.pitch() / 4);
     if y1 <= y0 || ww == 0 {
         // Wholly off screen. Nothing is drawn and nothing is covered, which the
@@ -110,8 +134,8 @@ pub(super) fn blit_cursor_patch(
     let pitch_px = image_pitch_px(src_stride, dinfo.pitch() / 4, dinfo.width, fw);
     let x0 = px.max(0) as u32;
     let y0 = py.max(0);
-    let x1 = (px + pw as i32).max(0) as u32;
-    let y1 = (py + ph as i32).min(fh as i32);
+    let x1 = span_end(px, pw).max(0) as u32;
+    let y1 = span_end(py, ph).min(fh as i32);
     let width = x1.saturating_sub(x0);
     if y1 <= y0 || width == 0 {
         return;
@@ -254,14 +278,15 @@ pub(super) fn blend_cursor_into(
     }
     for r in 0..rows {
         let dst_off = r * tw;
-        let cr = (y0 + r as i32) - cy;
-        if cr < 0 || cr >= ch as i32 {
+        // In i64: the window is on the panel but `cy` can be far off it.
+        let cr = (y0 as i64 + r as i64) - cy as i64;
+        if cr < 0 || cr >= ch as i64 {
             continue;
         }
         let bmp_row = cr as usize * cw as usize;
         for c in 0..tw {
-            let cc = (x0 + c as i32) - cx;
-            if cc < 0 || cc >= cw as i32 {
+            let cc = (x0 as i64 + c as i64) - cx as i64;
+            if cc < 0 || cc >= cw as i64 {
                 continue;
             }
             let si = bmp_row + cc as usize;
@@ -362,7 +387,7 @@ pub(crate) fn plane_has_pointer_for_test(set: Option<bool>) -> bool {
 /// cache.
 pub(super) fn cursor_read_columns(x: i32, w: u32, pitch_px: u32) -> (u32, u32) {
     let x0 = x.max(0) as u32;
-    let x1 = (x + w as i32).max(0) as u32;
+    let x1 = span_end(x, w).max(0) as u32;
     expand_x_for_wc(x0, x1.saturating_sub(x0), pitch_px)
 }
 
@@ -383,8 +408,8 @@ pub(super) fn gem_rect_rows(
     }
     let x0 = x.max(0) as usize;
     let y0 = y.max(0) as usize;
-    let x1 = (x + w as i32).min(fb_w as i32).max(0) as usize;
-    let y1 = (y + h as i32).min(fb_h as i32).max(0) as usize;
+    let x1 = span_end(x, w).min(fb_w as i32).max(0) as usize;
+    let y1 = span_end(y, h).min(fb_h as i32).max(0) as usize;
     if x1 <= x0 || y1 <= y0 {
         return;
     }
