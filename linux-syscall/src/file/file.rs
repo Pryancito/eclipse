@@ -1836,7 +1836,12 @@ impl Syscall<'_> {
     /// copy any state, and closing the fd does NOT destroy the syncobj.
     /// Gated on the same `nvidia.nouveau_uapi` opt-in as the rest of the
     /// syncobj ioctls (`drm_scheme.rs`).
-    fn sys_drm_syncobj_fd(&self, request: usize, arg1: usize) -> Result<Option<usize>, LxError> {
+    fn sys_drm_syncobj_fd(
+        &self,
+        request: usize,
+        arg1: usize,
+        drm_file: Option<Arc<linux_object::fs::devfs::drm::DrmFileState>>,
+    ) -> Result<Option<usize>, LxError> {
         // Match by ioctl NR + type only, IGNORING the encoded struct size.
         // `struct drm_syncobj_handle`'s UABI is append-only: its first 16 bytes
         // (handle@0, flags@4, fd@8, pad@12) are frozen, but newer kernels grew
@@ -1883,13 +1888,27 @@ impl Syscall<'_> {
             0
         };
         let point = syncobj_fd_point(h.flags, tail)?;
-        drm_syncobj_fd_op_at(
-            self.linux_process(),
-            self.zircon_process().id(),
-            is_handle_to_fd,
-            &mut h,
-            point,
-        )?;
+        let caller = self.zircon_process().id();
+        // The DRM file's handle table, not only the caller's pid: a handle the
+        // file holds for a process sharing it (`fork`) is the caller's to
+        // export too (`drm_syncobj_find` looks in the file's idr).
+        let pid = match &drm_file {
+            Some(f)
+                if is_handle_to_fd
+                    && !kernel_hal::drivers::scheme::syncobj::usable_by(caller, h.handle) =>
+            {
+                f.syncobj_holder(h.handle).unwrap_or(caller)
+            }
+            _ => caller,
+        };
+        let import_sync_file = h.flags & 1 != 0;
+        drm_syncobj_fd_op_at(self.linux_process(), pid, is_handle_to_fd, &mut h, point)?;
+        // An opaque import is a new reference of this file's.
+        if !is_handle_to_fd && !import_sync_file {
+            if let Some(f) = &drm_file {
+                f.note_syncobj(h.handle, caller);
+            }
+        }
         // `DRM_IOWR`: the struct goes back whichever way round, with the new
         // fd or the new handle in it.
         if let Err(e) = ptr.write(h) {
@@ -2385,7 +2404,13 @@ impl Syscall<'_> {
         // client's fence export fails -> VK_ERROR_DEVICE_LOST. `sys_drm_syncobj_fd`
         // re-validates NR + type before touching the (frozen) 16-byte prefix.
         if ((cmd >> 8) & 0xff) == 0x64 && matches!(cmd & 0xff, 0xc1 | 0xc2) {
-            match self.sys_drm_syncobj_fd(cmd, arg1) {
+            let drm_file = file_like.downcast_ref::<File>().and_then(|f| {
+                f.inode()
+                    .as_any_ref()
+                    .downcast_ref::<linux_object::fs::devfs::DrmDev>()
+                    .map(|d| d.file_state().clone())
+            });
+            match self.sys_drm_syncobj_fd(cmd, arg1, drm_file) {
                 Ok(Some(ret)) => {
                     trail_drm(cmd as u32, arg1, ret as i64);
                     return Ok(ret);
