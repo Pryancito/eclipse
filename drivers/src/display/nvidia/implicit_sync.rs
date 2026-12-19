@@ -439,6 +439,16 @@ impl NvidiaGpu {
         if crate::scheme::resv::export_owner_ring() {
             return self.buffer_ring_probes(handle, owner_pid);
         }
+        self.buffer_mappers(handle)
+            .iter()
+            .filter_map(|&pid| self.ring_idle_probe(pid))
+            .collect()
+    }
+
+    /// The submitters (pids, or per-file keys) with a mapping of `handle`
+    /// (a VM_BIND or a `GEM_PUSHBUF` one): whose rings
+    /// [`Self::export_ring_probes`] probes. Sorted, once each.
+    pub(super) fn buffer_mappers(&self, handle: u32) -> Vec<u64> {
         let mut pids: Vec<u64> = self
             .nouveau_vm_mappings
             .lock()
@@ -448,9 +458,7 @@ impl NvidiaGpu {
             .collect();
         pids.sort_unstable();
         pids.dedup();
-        pids.iter()
-            .filter_map(|&pid| self.ring_idle_probe(pid))
-            .collect()
+        pids
     }
 }
 

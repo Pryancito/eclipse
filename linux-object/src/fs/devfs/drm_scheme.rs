@@ -569,11 +569,23 @@ impl DrmDev {
         // SAFETY: `is_cpu_prep_ioctl` accepted the size, and `ucheck` just
         // said those bytes are readable by this process.
         let (handle, flags) = unsafe { zcore_drivers::display::cpu_prep_request(data) };
+        // The jobs of the buffer's mappers that the DRM core's EXEC queue
+        // still holds: on no ring yet, so the driver's probes below cannot
+        // see them, and another process's are not drained ahead of this
+        // (`drain_current` is the caller's own). Taken BEFORE the probes:
+        // a job sent meanwhile is here, never in neither.
+        let sched = exec_sched::job_fences_with(|| drm::job_pids(handle, false));
         if zcore_drivers::display::cpu_prep_is_nowait(flags) {
-            return Ok(());
+            // Still never a sleep: busy while a job is queued or running.
+            // The driver's arm answers for the rings.
+            return if sched.all_done() {
+                Ok(())
+            } else {
+                Err(LxError::EBUSY)
+            };
         }
         let fences = drm::cpu_prep_fences(handle, drm::current_pid());
-        if fences.is_empty() {
+        if fences.is_empty() && sched.is_empty() {
             return Ok(());
         }
         // The driver's own bound, so a sleep here can never outlast the wait
@@ -587,7 +599,7 @@ impl DrmDev {
             // submits of one ring wrote carries two fences at the SAME
             // semaphore word, and this loop takes the list again on every
             // probe.
-            if zcore_drivers::scheme::syncobj::hw_fences_landed(&fences) {
+            if sched.all_done() && zcore_drivers::scheme::syncobj::hw_fences_landed(&fences) {
                 return Ok(());
             }
             if !fence_poll_wait(acct.probes, acct.start, deadline, acct.irq_gen).await? {
@@ -665,13 +677,19 @@ impl DrmDev {
     /// `PRESENT_FENCE_TIMEOUT_US`; a fence that misses it is reported and
     /// the frame presented anyway.
     async fn scanout_implicit_wait(&self, fb_id: u32) -> LxResult<()> {
+        // The jobs of the buffer's allocator and mappers that the DRM core's
+        // EXEC queue still holds: on no ring yet, so the probe below cannot
+        // see them. Taken BEFORE it: a job sent meanwhile is here, never in
+        // neither. Held (a reference each) until the wait is over.
+        let sched = exec_sched::job_fences_with(|| drm::scanout_job_pids(fb_id));
         let fences = drm::scanout_render_fence(fb_id);
         // And what a client put on the buffer by name with
         // `DMA_BUF_IOCTL_IMPORT_SYNC_FILE` (its render fence, under Xwayland
         // or a WSI without `linux-drm-syncobj-v1`): the writes on the
         // buffer's reservation, as `drm_gem_plane_helper_prepare_fb` takes
         // them. Nothing waited for those either -- the ioctl did not exist.
-        let deps = drm::scanout_resv_fences(fb_id);
+        let mut deps = drm::scanout_resv_fences(fb_id);
+        deps.extend(sched.deps());
         let n = FENCE_PRESENTS
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1);

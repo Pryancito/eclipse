@@ -14,6 +14,13 @@ use zcore_drivers::scheme::{DrmScheme, Scheme};
 /// not tracked in `gem_mmap` (so a dma-buf of it takes no reference).
 const H: u32 = 0xbfff_00b0;
 
+/// The process that allocated every buffer of [`Rings`], and the one that
+/// maps them (whose rings `queued_fences` probes).
+const OWNER_PID: u64 = 0x5c_0001;
+const MAPPER_PID: u64 = 0x5c_0002;
+/// A process with nothing to do with the buffer.
+const STRANGER_PID: u64 = 0x5c_0003;
+
 /// A GPU whose allocator ring for every buffer is `owner` and whose mapper
 /// rings (`queued_fences`) are `mapper`: two landing zones, payload 1.
 struct Rings {
@@ -46,6 +53,13 @@ impl DrmScheme for Rings {
             payload: 1,
             ctx_idx: 2,
         }]
+    }
+    fn job_pids(&self, _: u32, allocator: bool) -> Vec<u64> {
+        if allocator {
+            alloc::vec![OWNER_PID, MAPPER_PID]
+        } else {
+            alloc::vec![MAPPER_PID]
+        }
     }
     fn create_fb(&self, _: u32, _: u32, _: u32, _: u32) -> Option<u32> {
         None
@@ -202,3 +216,5 @@ fn an_export_carries_the_mappers_work_unless_told_imported() {
     drop(d);
     drop(card);
 }
+
+mod deferred_exec;

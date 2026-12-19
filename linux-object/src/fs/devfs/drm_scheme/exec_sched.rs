@@ -73,8 +73,9 @@ struct Job {
     msg: Vec<u8>,
     cmd: u32,
     waits: (Vec<u32>, Vec<u64>),
-    /// The job's own fence, every signal of the caller's linked to it;
-    /// `None` for a job that signals nothing.
+    /// The job's own fence, every signal of the caller's linked to it (and
+    /// the job's one signal when the caller asked for none). `None` only in
+    /// a test's job.
     fence: Option<u32>,
     pid: u64,
     queued_us: u64,
@@ -93,6 +94,9 @@ struct Entity {
     /// and is running now, until it has reached the driver: popped, it is
     /// no longer in the queue, but it has not been sent either.
     active_pid: Option<u64>,
+    /// That job's fence ([`Job::fence`]), for [`job_fences_of`]: it is on
+    /// no ring until the job has reached the driver either.
+    active_fence: Option<u32>,
     jobs: VecDeque<Job>,
     driver: Arc<dyn DrmScheme>,
     /// Held while jobs are queued: the file closes behind them.
@@ -281,11 +285,13 @@ fn take_next(key: (usize, u32)) -> Option<(Job, Arc<dyn DrmScheme>)> {
     let mut entities = ENTITIES.lock();
     let entity = entities.get_mut(&key)?;
     entity.active_pid = None;
+    entity.active_fence = None;
     match entity.jobs.pop_front() {
         Some(job) => {
-            // Under the same lock as the pop: a `drain_pid` never sees the
-            // job in neither place.
+            // Under the same lock as the pop: a `drain_pid` (or an export,
+            // `job_fences_of`) never sees the job in neither place.
             entity.active_pid = Some(job.pid);
+            entity.active_fence = job.fence;
             Some((job, entity.driver.clone()))
         }
         None => {
@@ -321,7 +327,100 @@ async fn entity_task(key: (usize, u32)) {
 fn finish_active(key: (usize, u32)) {
     if let Some(entity) = ENTITIES.lock().get_mut(&key) {
         entity.active_pid = None;
+        entity.active_fence = None;
     }
+}
+
+/// Fences of queued jobs ([`job_fences_of`]), each with a reference that
+/// goes when this does: whatever links to them (a `sync_file`'s merge)
+/// keeps what it still waits for, by the table's orphan rule.
+pub struct JobFences(Vec<u32>);
+
+impl JobFences {
+    /// As `(syncobj, point)` dependencies: point 1, the job's end. A job's
+    /// fence is a WRITE (nouveau's `EXEC` adds it with
+    /// `DMA_RESV_USAGE_WRITE`), so a reader and a writer both wait for it.
+    pub fn deps(&self) -> impl Iterator<Item = (u32, u64)> + '_ {
+        self.0.iter().map(|&f| (f, 1))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether every job has finished on the GPU (or failed: an error is
+    /// the waiter's to read off the fence, not a reason to wait on).
+    pub fn all_done(&self) -> bool {
+        let _ = syncobj::poll_pending();
+        self.0
+            .iter()
+            .all(|&f| syncobj::query(f).is_none_or(|p| p >= 1))
+    }
+}
+
+impl Drop for JobFences {
+    fn drop(&mut self) {
+        for &f in &self.0 {
+            syncobj::destroy(f);
+        }
+    }
+}
+
+/// The fences of the jobs of processes `pids` the queue still holds, the
+/// one an entity is running included: GPU work that is on no ring yet, so
+/// no ring probe (`DrmScheme::queued_fences`) stands for it, and that
+/// `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` of a buffer those processes map has to
+/// wait for all the same. In Linux the job's scheduler fence goes on the
+/// reservation of every external object of the VM when the job is armed,
+/// in the ioctl (`nouveau_exec_job_armed_submit`), not when it reaches the
+/// ring.
+///
+/// Each fence comes with a reference of the caller's ([`syncobj::add_ref`],
+/// taken under the queue's lock, before the job's task can let it go):
+/// the caller links what it needs to it, then lets it go ([`JobFences`]).
+pub fn job_fences_of(pids: &[u64]) -> JobFences {
+    JobFences(job_fences_raw(pids))
+}
+
+/// [`job_fences_of`] the processes `pids` names, asked only when the queue
+/// holds anything at all: naming them is a trip to the driver, on every
+/// `CPU_PREP`, present and export, and the queue is empty nearly always
+/// (and always with `nvidia.exec_sched=off`).
+pub fn job_fences_with(pids: impl FnOnce() -> Vec<u64>) -> JobFences {
+    if IN_QUEUE.load(Ordering::Relaxed) == 0 {
+        return JobFences(Vec::new());
+    }
+    job_fences_of(&pids())
+}
+
+/// [`job_fences_of`] without the guard.
+fn job_fences_raw(pids: &[u64]) -> Vec<u32> {
+    if pids.is_empty() || IN_QUEUE.load(Ordering::Relaxed) == 0 {
+        return Vec::new();
+    }
+    let entities = ENTITIES.lock();
+    let mut out = Vec::new();
+    for e in entities.values() {
+        let active = e
+            .active_pid
+            .filter(|p| pids.contains(p))
+            .and(e.active_fence);
+        let queued = e
+            .jobs
+            .iter()
+            .filter(|j| pids.contains(&j.pid))
+            .filter_map(|j| j.fence);
+        for fence in active.into_iter().chain(queued) {
+            if syncobj::add_ref(fence) {
+                out.push(fence);
+            }
+        }
+    }
+    out
 }
 
 /// Whether `entity` holds a job of process `pid`: running, or queued.
@@ -441,10 +540,10 @@ impl DrmDev {
             // The channel health probe: pushes nothing, signals nothing.
             return Some(ExecPath::Now);
         }
-        // The job's fence, in the caller's signals now.
-        let (msg, fence) = if exec.sigs.is_empty() {
-            (msg, None)
-        } else {
+        // The job's fence, in the caller's signals now; a job with none
+        // gets it as its one signal (`exec_msg::with_one_sig`), so that a
+        // buffer wait of another process finds the job (`job_fences_of`).
+        let (msg, fence) = {
             let fence = syncobj::create_scheduled(pid);
             for s in &exec.sigs {
                 let dst_point = if s.timeline { s.point } else { 0 };
@@ -474,6 +573,7 @@ impl DrmDev {
             let spawn = !entities.contains_key(&key);
             let entity = entities.entry(key).or_insert_with(|| Entity {
                 active_pid: None,
+                active_fence: None,
                 jobs: VecDeque::new(),
                 driver,
                 _file: self.file.clone(),
@@ -493,3 +593,8 @@ impl DrmDev {
 
 #[cfg(test)]
 mod drain_tests;
+
+/// A queue the tests of other modules fill by hand, as `exec_queue_inner`
+/// and `entity_task` would, with a real job fence each.
+#[cfg(test)]
+pub(crate) mod test_queue;
