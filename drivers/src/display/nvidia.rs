@@ -6533,236 +6533,236 @@ impl DrmScheme for NvidiaGpu {
             // It is dropped before polling the display front end below.
             let _display = self.display_lifetime.lock();
             let Some(fb) = self.kms_fb(fb_id) else {
-            return false;
-        };
-        if let Some(flipped) = self.nvkms_page_flip(&fb) {
-            return flipped;
-        }
-        // A card that lights its own monitors does it through nvkms only.
-        if nvkms_takeover::drives_own_display(self) {
-            return false;
-        }
-        // Nothing below untiles a block-linear surface.
-        if fb.block_linear.is_some() {
-            return false;
-        }
-
-        // 1) NVC57E ISO surface flip (opt-in nvidia.surfaceflip) when we have
-        //    a VRAM GEM. Bring the ladder up lazily on first flip.
-        if super::nouveau_uapi::surfaceflip_enabled() {
-            // Need a VRAM GEM (vram_offset populated at GEM_NEW); ISO ctxdma
-            // covers the BO from 0, so plane origin passed to RM is 0.
-            if fb.vram_offset.is_some() && fb.h_memory != 0 && self.drives_boot_display() {
-                if let Some(dev) = *self.rm_device_instance.lock() {
-                    let mut state = self.surfaceflip_state.load(Ordering::Acquire);
-                    if state == 0 {
-                        let (st, info) = nvidia_rm_sys::rm_init::hwflip_init(dev, 0);
-                        if st == 0 && nvidia_rm_sys::rm_init::hwflip_ready(dev) {
-                            crate::klog_info!(
-                                "[NVIDIA] surfaceflip: READY win={} core=0x{:x} chan=0x{:x} owner=0x{:x}",
-                                info.window_idx,
-                                info.core_ensure_status,
-                                info.win_chan_status,
-                                info.owner_status
-                            );
-                            self.surfaceflip_state.store(1, Ordering::Release);
-                            state = 1;
-                        } else {
-                            crate::klog_info!(
-                                "[NVIDIA] surfaceflip: init failed st=0x{:x} core=0x{:x} chan=0x{:x} owner=0x{:x} -- CE/software fallback",
-                                st,
-                                info.core_ensure_status,
-                                info.win_chan_status,
-                                info.owner_status
-                            );
-                            self.surfaceflip_state.store(2, Ordering::Release);
-                            state = 2;
+                return false;
+            };
+            if let Some(flipped) = self.nvkms_page_flip(&fb) {
+                return flipped;
+            }
+            // A card that lights its own monitors does it through nvkms only.
+            if nvkms_takeover::drives_own_display(self) {
+                return false;
+            }
+            // Nothing below untiles a block-linear surface.
+            if fb.block_linear.is_some() {
+                return false;
+            }
+    
+            // 1) NVC57E ISO surface flip (opt-in nvidia.surfaceflip) when we have
+            //    a VRAM GEM. Bring the ladder up lazily on first flip.
+            if super::nouveau_uapi::surfaceflip_enabled() {
+                // Need a VRAM GEM (vram_offset populated at GEM_NEW); ISO ctxdma
+                // covers the BO from 0, so plane origin passed to RM is 0.
+                if fb.vram_offset.is_some() && fb.h_memory != 0 && self.drives_boot_display() {
+                    if let Some(dev) = *self.rm_device_instance.lock() {
+                        let mut state = self.surfaceflip_state.load(Ordering::Acquire);
+                        if state == 0 {
+                            let (st, info) = nvidia_rm_sys::rm_init::hwflip_init(dev, 0);
+                            if st == 0 && nvidia_rm_sys::rm_init::hwflip_ready(dev) {
+                                crate::klog_info!(
+                                    "[NVIDIA] surfaceflip: READY win={} core=0x{:x} chan=0x{:x} owner=0x{:x}",
+                                    info.window_idx,
+                                    info.core_ensure_status,
+                                    info.win_chan_status,
+                                    info.owner_status
+                                );
+                                self.surfaceflip_state.store(1, Ordering::Release);
+                                state = 1;
+                            } else {
+                                crate::klog_info!(
+                                    "[NVIDIA] surfaceflip: init failed st=0x{:x} core=0x{:x} chan=0x{:x} owner=0x{:x} -- CE/software fallback",
+                                    st,
+                                    info.core_ensure_status,
+                                    info.win_chan_status,
+                                    info.owner_status
+                                );
+                                self.surfaceflip_state.store(2, Ordering::Release);
+                                state = 2;
+                            }
                         }
-                    }
-                    if state == 1 {
-                        // The core interlock's RELEASE_ELV is part of the
-                        // pending check: do not retire the previous surface
-                        // until the replacement has reached its latch point.
-                        if nvidia_rm_sys::rm_init::hwflip_pending(dev) {
-                            // Poll outside every lock. After the wait, restart
-                            // and re-snapshot: GEM_CLOSE may have retired fb_id.
-                            drop(_display);
-                            let Some(waited_us) = surfaceflip_drain(dev) else {
-                                static SF_STUCK_LOG: AtomicBool = AtomicBool::new(false);
-                                if !SF_STUCK_LOG.swap(true, Ordering::Relaxed) {
-                                    crate::klog_warn!(
-                                        "[NVIDIA] surfaceflip: display front end still fetching the previous flip after {}us -- dropping this frame (fb={})",
-                                        SURFACEFLIP_DRAIN_TIMEOUT_US,
-                                        fb_id
+                        if state == 1 {
+                            // The core interlock's RELEASE_ELV is part of the
+                            // pending check: do not retire the previous surface
+                            // until the replacement has reached its latch point.
+                            if nvidia_rm_sys::rm_init::hwflip_pending(dev) {
+                                // Poll outside every lock. After the wait, restart
+                                // and re-snapshot: GEM_CLOSE may have retired fb_id.
+                                drop(_display);
+                                let Some(waited_us) = surfaceflip_drain(dev) else {
+                                    static SF_STUCK_LOG: AtomicBool = AtomicBool::new(false);
+                                    if !SF_STUCK_LOG.swap(true, Ordering::Relaxed) {
+                                        crate::klog_warn!(
+                                            "[NVIDIA] surfaceflip: display front end still fetching the previous flip after {}us -- dropping this frame (fb={})",
+                                            SURFACEFLIP_DRAIN_TIMEOUT_US,
+                                            fb_id
+                                        );
+                                    }
+                                    return false;
+                                };
+                                drained_us = drained_us.saturating_add(waited_us);
+                                continue;
+                            }
+    
+                            // Older surfaces are safe to retire only after the
+                            // most recent flip has passed the window/core interlock.
+                            let retired = {
+                                let mut refs = self.surfaceflip_gem_refs.lock();
+                                core::mem::take(&mut refs.retired)
+                            };
+                            if !retired.is_empty() {
+                                drop(_display);
+                                for handle in retired {
+                                    let _ = self.nouveau_gem_close(
+                                        handle,
+                                        KMS_SURFACEFLIP_HOLDER,
                                     );
                                 }
+                                continue;
+                            }
+    
+                            // Keep a separate GEM holder for the new active
+                            // surface. The RM's ISO ctxdma also retains its memory,
+                            // but the explicit holder makes the lifetime contract
+                            // independent of that implementation detail.
+                            if crate::scheme::gem_mmap::add_ref(
+                                fb.handle_id,
+                                KMS_SURFACEFLIP_HOLDER,
+                            ).is_none() {
+                                crate::klog_warn!(
+                                    "[NVIDIA] surfaceflip: refusing fb={} without a live GEM reference",
+                                    fb_id
+                                );
                                 return false;
-                            };
-                            drained_us = drained_us.saturating_add(waited_us);
-                            continue;
-                        }
-
-                        // Older surfaces are safe to retire only after the
-                        // most recent flip has passed the window/core interlock.
-                        let retired = {
-                            let mut refs = self.surfaceflip_gem_refs.lock();
-                            core::mem::take(&mut refs.retired)
-                        };
-                        if !retired.is_empty() {
-                            drop(_display);
-                            for handle in retired {
-                                let _ = self.nouveau_gem_close(
-                                    handle,
-                                    KMS_SURFACEFLIP_HOLDER,
-                                );
                             }
-                            continue;
-                        }
-
-                        // Keep a separate GEM holder for the new active
-                        // surface. The RM's ISO ctxdma also retains its memory,
-                        // but the explicit holder makes the lifetime contract
-                        // independent of that implementation detail.
-                        if crate::scheme::gem_mmap::add_ref(
-                            fb.handle_id,
-                            KMS_SURFACEFLIP_HOLDER,
-                        ).is_none() {
-                            crate::klog_warn!(
-                                "[NVIDIA] surfaceflip: refusing fb={} without a live GEM reference",
-                                fb_id
+                            // Plane offset within the GEM/ctxdma (0 = whole BO).
+                            // Never pass absolute AT_GPU `vram_offset` here —
+                            // that programmed the FE past the buffer and tore
+                            // the desktop into diagonal snow.
+                            let t0 = unsafe { crate::bus::drivers_timer_now_as_micros() };
+                            let st = nvidia_rm_sys::rm_init::hwflip_surface(
+                                dev,
+                                fb.h_memory,
+                                0,
+                                fb.width,
+                                fb.height,
+                                fb.pitch,
                             );
-                            return false;
-                        }
-                        // Plane offset within the GEM/ctxdma (0 = whole BO).
-                        // Never pass absolute AT_GPU `vram_offset` here —
-                        // that programmed the FE past the buffer and tore
-                        // the desktop into diagonal snow.
-                        let t0 = unsafe { crate::bus::drivers_timer_now_as_micros() };
-                        let st = nvidia_rm_sys::rm_init::hwflip_surface(
-                            dev,
-                            fb.h_memory,
-                            0,
-                            fb.width,
-                            fb.height,
-                            fb.pitch,
-                        );
-                        let submit_us =
-                            unsafe { crate::bus::drivers_timer_now_as_micros() }.wrapping_sub(t0);
-                        SURFACEFLIP_SUBMIT_MAX_US.fetch_max(submit_us, Ordering::Relaxed);
-                        if st == 0 {
-                            {
-                                let mut refs = self.surfaceflip_gem_refs.lock();
-                                if let Some(previous) = refs.active.replace(fb.handle_id) {
-                                    refs.retired.push(previous);
+                            let submit_us =
+                                unsafe { crate::bus::drivers_timer_now_as_micros() }.wrapping_sub(t0);
+                            SURFACEFLIP_SUBMIT_MAX_US.fetch_max(submit_us, Ordering::Relaxed);
+                            if st == 0 {
+                                {
+                                    let mut refs = self.surfaceflip_gem_refs.lock();
+                                    if let Some(previous) = refs.active.replace(fb.handle_id) {
+                                        refs.retired.push(previous);
+                                    }
                                 }
+                                let flips = SURFACEFLIP_FLIPS.fetch_add(1, Ordering::Relaxed) + 1;
+                                let now = unsafe { crate::bus::drivers_timer_now_as_micros() };
+                                let mut kms = self.kms_state.lock();
+                                kms.crtc_fb = fb.id;
+                                kms.plane_fb = fb.id;
+                                kms.last_vblank_us = now;
+                                drop(kms);
+                                if flips == 1 {
+                                    crate::klog_info!(
+                                        "[NVIDIA] surfaceflip: OK fb={} hMem={:#x} {}x{} pitch={} (plane off=0) submit={}us drain={}us",
+                                        fb_id,
+                                        fb.h_memory,
+                                        fb.width,
+                                        fb.height,
+                                        fb.pitch,
+                                        submit_us,
+                                        drained_us
+                                    );
+                                } else if flips == 600 {
+                                    // Ten seconds of desktop at 60 Hz: one line with
+                                    // what a flip costs the compositor now that it
+                                    // no longer waits for the panel. `drain-max` is
+                                    // how late the panel ever was; `submit-max` is
+                                    // the RM entry itself.
+                                    crate::klog_info!("[NVIDIA] {}", self.surfaceflip_stats_line());
+                                }
+                                return true;
                             }
-                            let flips = SURFACEFLIP_FLIPS.fetch_add(1, Ordering::Relaxed) + 1;
-                            let now = unsafe { crate::bus::drivers_timer_now_as_micros() };
-                            let mut kms = self.kms_state.lock();
-                            kms.crtc_fb = fb.id;
-                            kms.plane_fb = fb.id;
-                            kms.last_vblank_us = now;
-                            drop(kms);
-                            if flips == 1 {
-                                crate::klog_info!(
-                                    "[NVIDIA] surfaceflip: OK fb={} hMem={:#x} {}x{} pitch={} (plane off=0) submit={}us drain={}us",
-                                    fb_id,
-                                    fb.h_memory,
-                                    fb.width,
-                                    fb.height,
-                                    fb.pitch,
-                                    submit_us,
-                                    drained_us
-                                );
-                            } else if flips == 600 {
-                                // Ten seconds of desktop at 60 Hz: one line with
-                                // what a flip costs the compositor now that it
-                                // no longer waits for the panel. `drain-max` is
-                                // how late the panel ever was; `submit-max` is
-                                // the RM entry itself.
-                                crate::klog_info!("[NVIDIA] {}", self.surfaceflip_stats_line());
-                            }
-                            return true;
-                        }
-                        let _ = crate::scheme::gem_mmap::dec_ref(
-                            fb.handle_id,
-                            KMS_SURFACEFLIP_HOLDER,
-                        );
-                        if st == nvidia_rm_sys::types::NV_ERR_BUSY_RETRY {
-                            SURFACEFLIP_BUSY_REFUSED.fetch_add(1, Ordering::Relaxed);
-                        }
-                        static SF_FAIL_LOG: AtomicBool = AtomicBool::new(false);
-                        if !SF_FAIL_LOG.swap(true, Ordering::Relaxed) {
-                            crate::klog_info!(
-                                "[NVIDIA] surfaceflip: flip failed st=0x{:x} fb={} -- fallback",
-                                st,
-                                fb_id
+                            let _ = crate::scheme::gem_mmap::dec_ref(
+                                fb.handle_id,
+                                KMS_SURFACEFLIP_HOLDER,
                             );
+                            if st == nvidia_rm_sys::types::NV_ERR_BUSY_RETRY {
+                                SURFACEFLIP_BUSY_REFUSED.fetch_add(1, Ordering::Relaxed);
+                            }
+                            static SF_FAIL_LOG: AtomicBool = AtomicBool::new(false);
+                            if !SF_FAIL_LOG.swap(true, Ordering::Relaxed) {
+                                crate::klog_info!(
+                                    "[NVIDIA] surfaceflip: flip failed st=0x{:x} fb={} -- fallback",
+                                    st,
+                                    fb_id
+                                );
+                            }
                         }
                     }
                 }
             }
-        }
-
-        // 2) Opt-in CE present into the GOP (`nvidia.hwflip`).
-        //
-        // NEVER use a flat `ce_present(pa, size)` here: client pitch often
-        // differs from the UEFI GOP pitch (e.g. 5504 vs 8192). A flat copy
-        // ignores row stride and paints the classic diagonal-snow desktop.
-        // Match `scanout_region`'s pitched path, and only accept sysmem
-        // sources — VRAM GEM `phys_addr` is not a CE sysmem PA.
-        if !super::nouveau_uapi::hwflip_enabled() {
-            return false;
-        }
-        if fb.phys_addr == 0 || fb.width == 0 || fb.height == 0 || fb.pitch == 0 {
-            return false;
-        }
-        if fb.vram_offset.is_some() {
-            static VRAM_REFUSE: AtomicBool = AtomicBool::new(false);
-            if !VRAM_REFUSE.swap(true, Ordering::Relaxed) {
+    
+            // 2) Opt-in CE present into the GOP (`nvidia.hwflip`).
+            //
+            // NEVER use a flat `ce_present(pa, size)` here: client pitch often
+            // differs from the UEFI GOP pitch (e.g. 5504 vs 8192). A flat copy
+            // ignores row stride and paints the classic diagonal-snow desktop.
+            // Match `scanout_region`'s pitched path, and only accept sysmem
+            // sources — VRAM GEM `phys_addr` is not a CE sysmem PA.
+            if !super::nouveau_uapi::hwflip_enabled() {
+                return false;
+            }
+            if fb.phys_addr == 0 || fb.width == 0 || fb.height == 0 || fb.pitch == 0 {
+                return false;
+            }
+            if fb.vram_offset.is_some() {
+                static VRAM_REFUSE: AtomicBool = AtomicBool::new(false);
+                if !VRAM_REFUSE.swap(true, Ordering::Relaxed) {
+                    crate::klog_info!(
+                        "[NVIDIA] hwflip: refusing VRAM GEM fb={} (CE needs sysmem PA) -- software/cepresent fallback",
+                        fb_id
+                    );
+                }
+                return false;
+            }
+            let dst_pitch = self.info.pitch;
+            let Some((row_bytes, lines)) = hwflip_geometry(
+                fb.width,
+                fb.height,
+                fb.pitch,
+                self.info.width,
+                self.info.height,
+                dst_pitch,
+            ) else {
+                return false;
+            };
+            static HWFLIP_TRIED: AtomicBool = AtomicBool::new(false);
+            let ok = self.ce_present_2d_pitched(fb.phys_addr, fb.pitch, 0, dst_pitch, row_bytes, lines);
+            if ok {
+                let now = unsafe { crate::bus::drivers_timer_now_as_micros() };
+                let mut state = self.kms_state.lock();
+                state.crtc_fb = fb.id;
+                state.plane_fb = fb.id;
+                state.last_vblank_us = now;
+                if !HWFLIP_TRIED.swap(true, Ordering::Relaxed) {
+                    crate::klog_info!(
+                        "[NVIDIA] hwflip: CE 2D pitched OK fb={} {}x{} src_pitch={} dst_pitch={} -> GOP",
+                        fb_id,
+                        fb.width,
+                        fb.height,
+                        fb.pitch,
+                        dst_pitch
+                    );
+                }
+            } else if !HWFLIP_TRIED.swap(true, Ordering::Relaxed) {
                 crate::klog_info!(
-                    "[NVIDIA] hwflip: refusing VRAM GEM fb={} (CE needs sysmem PA) -- software/cepresent fallback",
+                    "[NVIDIA] hwflip: CE 2D pitched failed for fb={} -- software scanout fallback",
                     fb_id
                 );
             }
-            return false;
-        }
-        let dst_pitch = self.info.pitch;
-        let Some((row_bytes, lines)) = hwflip_geometry(
-            fb.width,
-            fb.height,
-            fb.pitch,
-            self.info.width,
-            self.info.height,
-            dst_pitch,
-        ) else {
-            return false;
-        };
-        static HWFLIP_TRIED: AtomicBool = AtomicBool::new(false);
-        let ok = self.ce_present_2d_pitched(fb.phys_addr, fb.pitch, 0, dst_pitch, row_bytes, lines);
-        if ok {
-            let now = unsafe { crate::bus::drivers_timer_now_as_micros() };
-            let mut state = self.kms_state.lock();
-            state.crtc_fb = fb.id;
-            state.plane_fb = fb.id;
-            state.last_vblank_us = now;
-            if !HWFLIP_TRIED.swap(true, Ordering::Relaxed) {
-                crate::klog_info!(
-                    "[NVIDIA] hwflip: CE 2D pitched OK fb={} {}x{} src_pitch={} dst_pitch={} -> GOP",
-                    fb_id,
-                    fb.width,
-                    fb.height,
-                    fb.pitch,
-                    dst_pitch
-                );
-            }
-        } else if !HWFLIP_TRIED.swap(true, Ordering::Relaxed) {
-            crate::klog_info!(
-                "[NVIDIA] hwflip: CE 2D pitched failed for fb={} -- software scanout fallback",
-                fb_id
-            );
-        }
-        ok
+            ok
         }
     }
 
