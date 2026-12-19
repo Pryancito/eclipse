@@ -1909,6 +1909,10 @@ struct DrmState {
     /// until that flip landed). A framebuffer removed while pinned keeps its
     /// memory until the last pin goes; see [`scanout_pin`].
     scanout_pins: scanout_pin::ScanoutPins,
+    /// Which DRM file made each framebuffer, and which ones only a CRTC still
+    /// holds (`CLOSEFB`, or the file closed, while it was on screen). See
+    /// [`fb_refs`].
+    fb_refs: fb_refs::FbRefs,
     /// The VT the compositor owns the display on, established on its first
     /// present. While the active VT differs (the user switched to a text
     /// console with Ctrl+Alt+Fn), the compositor's blits are suppressed so the
@@ -2117,6 +2121,7 @@ lazy_static::lazy_static! {
         crtc_fb: CardFbs::new(),
         fb_retirements: VecDeque::new(),
         scanout_pins: scanout_pin::ScanoutPins::default(),
+        fb_refs: fb_refs::FbRefs::default(),
         graphics_vt: None,
         next_vblank: Duration::ZERO,
         cursor: CursorState {
@@ -2295,12 +2300,14 @@ use atomic_rollback::Rollback;
 mod hw_vblank;
 use hw_vblank::complete_flip;
 mod card_display;
+mod fb_refs;
 mod panel_mode;
 mod scanout_pin;
 pub use card_display::{
     driver_modes_on, poll_hotplug, present_on_checked, present_on_region, set_mode_on,
     spawn_hotplug_poll,
 };
+pub use fb_refs::{closefb_for, note_fb_file};
 pub use panel_mode::{driver_modes, needs_modeset, panel_mode, set_mode, ModeRefused};
 mod panel_state;
 #[cfg(test)]
@@ -3110,11 +3117,14 @@ fn owned_by(owner: u64, pid: u64) -> bool {
 /// over it, or `GETFB` its geometry). The kernel's own framebuffers (owner
 /// 0) stay listed, as they stay removable, for every caller.
 pub fn framebuffer_ids_for(pid: u64) -> Vec<u32> {
-    DRM_STATE
-        .lock()
+    let state = DRM_STATE.lock();
+    state
         .framebuffers
         .iter()
         .filter(|f| owned_by(f.owner, pid))
+        // A closed framebuffer is on no file's list (`drm_mode_closefb_ioctl`
+        // took it off); only the CRTC still holds it.
+        .filter(|f| !state.fb_refs.is_closed(f.id))
         .map(|f| f.id)
         .collect()
 }
@@ -3552,6 +3562,7 @@ pub fn retire_framebuffers_for_handle(handle_id: u32) -> usize {
     }
     for fb_id in taken {
         note_fb_retired(&mut state, fb_id, FbRetired::HandleClosed);
+        state.fb_refs.forget(fb_id);
         // The object is already freed: a pin keeps nothing to drop.
         let _ = state.scanout_pins.retire(fb_id, false);
     }
@@ -3572,25 +3583,27 @@ pub fn retire_framebuffers_for_handle(handle_id: u32) -> usize {
     dropped
 }
 
-/// Remove a framebuffer on behalf of `pid` (`RMFB`/`CLOSEFB`).
+/// Remove a framebuffer on behalf of `pid`, without touching the CRTC: the
+/// kernel's teardown paths. (`CLOSEFB` is [`closefb_for`], which only drops
+/// the file's reference; `RMFB` is [`rmfb_disabling_for`].)
 ///
 /// `false` covers both "no such id" and "not yours", which the caller reports
 /// as ENOENT either way -- the same answer `drm_mode_rmfb` gives for an id
 /// that is not on the calling file's list, and it does not tell a prober
 /// whether someone else's framebuffer exists.
 pub fn rmfb_for(fb_id: u32, pid: u64) -> bool {
-    remove_fb(fb_id, pid).is_some()
+    remove_fb(fb_id, pid, false).is_some()
 }
 
 /// `drm_mode_rmfb`: the framebuffer goes, and when it was the one on the
 /// CRTC the CRTC goes off with it -- `drm_framebuffer_remove` runs
 /// `atomic_remove_fb`, which disables every plane and CRTC still showing
 /// the framebuffer, which is why a VT switch under Xorg blanks and why
-/// `CLOSEFB` (see [`rmfb_for`], which is all CLOSEFB does) was added. This
+/// `CLOSEFB` (see [`closefb_for`]) was added. This
 /// tree's RMFB only dropped the object: the panel kept showing a frame
 /// the client had just freed, and `GETCRTC` said the CRTC was on.
 pub fn rmfb_disabling_for(fb_id: u32, pid: u64) -> bool {
-    match remove_fb(fb_id, pid) {
+    match remove_fb(fb_id, pid, true) {
         Some(on_crtc) => {
             if on_crtc {
                 set_crtc_blanked(true);
@@ -3610,46 +3623,39 @@ pub fn rmfb_disabling_for(fb_id: u32, pid: u64) -> bool {
 
 /// The removal itself: `None` when `fb_id` is not a framebuffer of `pid`,
 /// else whether it was the panel CRTC's framebuffer at the time.
-fn remove_fb(fb_id: u32, pid: u64) -> Option<bool> {
-    let (handle_id, on_crtc, still_scanned) = {
+///
+/// `from_file`: the `RMFB` ioctl. A closed framebuffer (`CLOSEFB`, or its
+/// file closed, while a CRTC showed it) is on no file's list, so that answers
+/// ENOENT, as `drm_mode_rmfb` does; the kernel's own paths still remove it.
+fn remove_fb(fb_id: u32, pid: u64, from_file: bool) -> Option<bool> {
+    let (handle_to_drop, on_crtc) = {
         let mut state = DRM_STATE.lock();
-        let pos = state
+        state
             .framebuffers
             .iter()
-            .position(|f| f.id == fb_id && owned_by(f.owner, pid))?;
-        let fb = state.framebuffers.remove(pos);
-        state.fb_backing.retain(|(id, _)| *id != fb_id);
+            .find(|f| f.id == fb_id && owned_by(f.owner, pid))?;
+        if from_file && state.fb_refs.is_closed(fb_id) {
+            return None;
+        }
         // Off every card's CRTC; only the panel's has a pipe to turn off
         // here, the way `atomic_remove_fb` turns off only the CRTCs of the
         // device the framebuffer belongs to.
         let on_crtc = state.crtc_fb.unbind(fb_id);
-        note_fb_retired(&mut state, fb_id, FbRetired::Removed);
-        // Same critical section as the removal: a present or a flip pins
-        // under this lock too, so either it pinned first and the reference is
-        // handed to it here, or it finds no fb at all.
-        let still_scanned = state.scanout_pins.retire(fb_id, true);
-        (fb.gem_handle_id, on_crtc, still_scanned)
+        // Same critical section as the removal: a flip pins under this lock
+        // too, so either it pinned first and the reference is handed to it
+        // (`take_out` answers `None`), or it finds no fb at all.
+        let handle = fb_refs::take_out(&mut state, fb_id, FbRetired::Removed);
+        (handle, on_crtc)
     };
     // Outside the lock, and only once the fb is really gone: this is the fb's
     // half of the GEM object's lifetime. For a dumb buffer the `fb_backing`
-    // `Arc` above was it; for a nouveau object it is this, and if the client
-    // has already closed its own handle then dropping it here is what finally
+    // `Arc` was it; for a nouveau object it is this, and if the client has
+    // already closed its own handle then dropping it here is what finally
     // returns the memory to the RM -- the `RMFB` that Linux frees on too.
-    //
-    // Unless something still reads it: a present in flight, or the display
-    // engine (the last flip, or the one it replaced, until that one landed --
-    // `hwflip_surface` and nvkms both return before the hardware moves on).
-    // Then the reference is the pin's, and the last unpin drops it: Linux's
-    // plane state holding its own `drm_framebuffer` reference until
-    // `cleanup_planes`.
-    if still_scanned {
-        kernel_hal::klog_info!(
-            "[drm] RMFB/CLOSEFB fb={} handle={:#x}: still being scanned out; its memory \
-             goes once the hardware is done with it",
-            fb_id,
-            handle_id
-        );
-    } else {
+    // Unless the display engine still reads it: then the reference is the
+    // scanout pin's, and the last unpin drops it, Linux's plane state holding
+    // its own reference until `cleanup_planes`.
+    if let Some(handle_id) = handle_to_drop {
         fb_drop_gem_ref(handle_id);
     }
     Some(on_crtc)
@@ -3682,7 +3688,14 @@ pub fn crtc_fb() -> u32 {
 pub fn set_crtc_fb_on(card: u32, fb_id: u32) {
     #[cfg(test)]
     test_globals::assert_held("drm::CRTC_FB");
-    DRM_STATE.lock().crtc_fb.set(card, fb_id);
+    let drops = {
+        let mut state = DRM_STATE.lock();
+        state.crtc_fb.set(card, fb_id);
+        // The CRTC let go of what it showed: a framebuffer kept only for it
+        // (closed by its file meanwhile) goes now.
+        fb_refs::reap_closed(&mut state)
+    };
+    fb_refs::drop_refs(drops);
 }
 
 /// [`crtc_fb`] of `card`'s CRTC.
@@ -7747,6 +7760,7 @@ pub fn release_process(pid: u64) -> usize {
         let mut taken_unpinned = Vec::with_capacity(taken.len());
         for (fb_id, handle_id) in &taken {
             note_fb_retired(&mut state, *fb_id, FbRetired::ProcessExited);
+            state.fb_refs.forget(*fb_id);
             if !state.scanout_pins.retire(*fb_id, true) {
                 taken_unpinned.push((*fb_id, *handle_id));
             }
@@ -7797,6 +7811,7 @@ pub fn release_process(pid: u64) -> usize {
         for fb_id in doomed_fbs {
             // A dumb buffer: the pin's `Arc` clone is the reference.
             let _ = state.scanout_pins.retire(fb_id, false);
+            state.fb_refs.forget(fb_id);
         }
         state
             .framebuffers
@@ -8433,6 +8448,7 @@ pub(crate) fn reset_output_state_for_test() {
     let mut st = DRM_STATE.lock();
     st.cursor = CursorState::default();
     st.crtc_fb.clear();
+    st.fb_refs.clear();
     // A committed atomic state outlives the test that committed it: the next
     // one's ACTIVE=0 then reads as a modeset (the CRTC is on) and is refused
     // for a reason that has nothing to do with what it was testing.

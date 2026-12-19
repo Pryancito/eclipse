@@ -317,6 +317,16 @@ impl Drop for DrmFileState {
             restore_console_after_master(self.minor);
         }
         super::super::drm_scheme::master_check::forget(self as *const DrmFileState as usize);
+        // `drm_fb_release`: the framebuffers this file made lose its
+        // reference, with CLOSEFB's semantics -- one a CRTC still shows stays
+        // until the CRTC moves on, and its memory until the hardware does.
+        let fbs = super::fb_refs::file_closed(self as *const DrmFileState as usize);
+        if fbs > 0 {
+            log::info!(
+                "[drm] DRM file closed: dropped its reference on {} framebuffer(s)",
+                fbs
+            );
+        }
         // `drm_gem_release`: the GEM handles it still holds. Queued, closed
         // at the next DRM ioctl or process exit (see `file_handles`).
         let handles = core::mem::take(self.gem_handles.get_mut());
