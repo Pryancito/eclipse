@@ -2,7 +2,7 @@ use super::*;
 use zcore_drivers::scheme::drm::{DrmCaps, DrmConnector, DrmCrtc, DrmPlane};
 use zcore_drivers::scheme::Scheme;
 
-struct Card;
+pub(super) struct Card;
 
 impl Scheme for Card {
     fn name(&self) -> &str {
@@ -90,6 +90,7 @@ impl Queue {
             .or_insert_with(|| Entity {
                 active_pid: None,
                 active_fence: None,
+                active_state: None,
                 jobs: VecDeque::new(),
                 driver,
                 _file: self._file.clone(),
@@ -102,6 +103,7 @@ impl Queue {
                 fence: Some(fence),
                 pid,
                 queued_us: 0,
+                state: waiting(),
             });
         IN_QUEUE.fetch_add(1, Ordering::Relaxed);
         fence
@@ -109,8 +111,34 @@ impl Queue {
 
     /// The task takes its next job: running, out of the queue.
     pub(crate) fn start(&self) -> u32 {
-        let (job, _) = take_next(self.key).expect("a queued job");
-        job.fence.expect("a fence")
+        self.start_job().fence.expect("a fence")
+    }
+
+    /// [`Self::start`], the job itself, for a test that runs it.
+    pub(super) fn start_job(&self) -> Job {
+        take_next(self.key).expect("a queued job").0
+    }
+
+    /// Queue a job of `pid` that waits for `wait` to reach 1.
+    pub(super) fn push_waiting_on(&self, pid: u64, wait: u32) -> u32 {
+        let fence = self.push(pid);
+        let mut entities = ENTITIES.lock();
+        let job = entities
+            .get_mut(&self.key)
+            .and_then(|e| e.jobs.back_mut())
+            .expect("just queued");
+        job.waits = (alloc::vec![wait], alloc::vec![1]);
+        fence
+    }
+
+    /// The pids of the jobs still queued, in order, and the running one's.
+    pub(super) fn pids(&self) -> (Vec<u64>, Option<u64>) {
+        ENTITIES
+            .lock()
+            .get(&self.key)
+            .map_or((Vec::new(), None), |e| {
+                (e.jobs.iter().map(|j| j.pid).collect(), e.active_pid)
+            })
     }
 
     /// The running job reached the driver (or failed): what `entity_task`

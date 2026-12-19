@@ -41,7 +41,7 @@
 use super::*;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
-use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::{AtomicU8, AtomicUsize};
 use zcore_drivers::scheme::drm_remote::{exec_msg, ioctl};
 use zcore_drivers::scheme::syncobj::{self, WaitOutcome};
 use zcore_drivers::scheme::DrmScheme;
@@ -79,6 +79,47 @@ struct Job {
     fence: Option<u32>,
     pid: u64,
     queued_us: u64,
+    /// [`JobState`], shared with [`Entity::active_state`] while the job
+    /// runs, so [`release_pid`] can cancel it before it is sent.
+    state: Arc<AtomicU8>,
+}
+
+/// Where a job is, for [`release_pid`] and [`run`] to agree on which of
+/// them finishes it. Moved by compare-and-swap only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum JobState {
+    /// Queued or waiting for its dependencies: not the driver's yet.
+    Waiting = 0,
+    /// [`run`] took it to the driver: whatever happens to the process now
+    /// happens to a job it had submitted, as to an `EXEC` the ioctl sent.
+    Sending = 1,
+    /// Its process exited first: never sent, its fence failed.
+    Cancelled = 2,
+}
+
+impl Job {
+    /// [`run`]'s claim before the driver gets the job: `false` once its
+    /// process has exited ([`release_pid`]), and then it must not be sent.
+    fn claim_send(&self) -> bool {
+        self.state
+            .compare_exchange(
+                JobState::Waiting as u8,
+                JobState::Sending as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    fn cancelled(&self) -> bool {
+        self.state.load(Ordering::Acquire) == JobState::Cancelled as u8
+    }
+}
+
+/// A fresh job's [`Job::state`].
+fn waiting() -> Arc<AtomicU8> {
+    Arc::new(AtomicU8::new(JobState::Waiting as u8))
 }
 
 /// A channel's queue (`drm_sched_entity`).
@@ -97,6 +138,8 @@ struct Entity {
     /// That job's fence ([`Job::fence`]), for [`job_fences_of`]: it is on
     /// no ring until the job has reached the driver either.
     active_fence: Option<u32>,
+    /// That job's [`Job::state`].
+    active_state: Option<Arc<AtomicU8>>,
     jobs: VecDeque<Job>,
     driver: Arc<dyn DrmScheme>,
     /// Held while jobs are queued: the file closes behind them.
@@ -115,6 +158,7 @@ static QUEUED: AtomicU64 = AtomicU64::new(0);
 static SENT: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
 static TIMED_OUT: AtomicU64 = AtomicU64::new(0);
+static CANCELLED: AtomicU64 = AtomicU64::new(0);
 static MAX_DEPTH: AtomicU64 = AtomicU64::new(0);
 static MAX_HELD_US: AtomicU64 = AtomicU64::new(0);
 static HELD_US: AtomicU64 = AtomicU64::new(0);
@@ -131,7 +175,7 @@ pub fn stats_line() -> alloc::string::String {
     let sent = SENT.load(Ordering::Relaxed);
     alloc::format!(
         "[gpudbg]  exec queue (drm_sched): {} -- queued={} sent={} failed={} \
-         timed-out={} waiting-now={} max-depth={} held avg={} us max={} us",
+         timed-out={} cancelled-on-exit={} waiting-now={} max-depth={} held avg={} us max={} us",
         if enabled() {
             "on"
         } else {
@@ -141,6 +185,7 @@ pub fn stats_line() -> alloc::string::String {
         sent,
         FAILED.load(Ordering::Relaxed),
         TIMED_OUT.load(Ordering::Relaxed),
+        CANCELLED.load(Ordering::Relaxed),
         IN_QUEUE.load(Ordering::Relaxed),
         MAX_DEPTH.load(Ordering::Relaxed),
         HELD_US.load(Ordering::Relaxed) / sent.max(1),
@@ -164,11 +209,23 @@ fn ready(
 
 /// Wait, asleep, for [`ready`] until `deadline_us`: `Ok` once it is (or a
 /// handle is gone, which the driver answers), `Err` past the deadline.
-async fn wait_for(handles: &[u32], points: &[u64], available: bool, deadline_us: u64) -> bool {
+///
+/// `Err` as well, at once, for a job whose process has exited meanwhile
+/// ([`release_pid`]): what it waits for no longer matters.
+async fn wait_for(
+    job: &Job,
+    handles: &[u32],
+    points: &[u64],
+    available: bool,
+    deadline_us: u64,
+) -> bool {
     use zcore_drivers::scheme::syncobj::{fence_poll_step_at, PollStep};
     let start = now_us();
     let mut probes = 0u32;
     loop {
+        if job.cancelled() {
+            return false;
+        }
         match ready(handles, points, available) {
             Some(Ok(_)) | Some(Err(WaitOutcome::Invalid)) => return true,
             _ => {}
@@ -226,7 +283,11 @@ async fn run(driver: &Arc<dyn DrmScheme>, job: &Job) {
         // submitted, its fence a scheduler fence; the driver's split below
         // finds no hardware fence behind it and waits for it on the CPU, as
         // `drm_sched` waits for another scheduler's finished fence.)
-        if !wait_for(handles, points, true, deadline).await {
+        if !wait_for(job, handles, points, true, deadline).await {
+            if job.cancelled() {
+                fail(job, format_args!("its process exited first"));
+                return;
+            }
             TIMED_OUT.fetch_add(1, Ordering::Relaxed);
             fail(
                 job,
@@ -242,7 +303,11 @@ async fn run(driver: &Arc<dyn DrmScheme>, job: &Job) {
         // driver's split, as the ioctl's pre-wait asked it.
         if !matches!(ready(handles, points, false), Some(Ok(_))) {
             if let Some((cpu_h, cpu_p)) = driver.exec_cpu_waits_message(&job.msg, job.pid) {
-                if !cpu_h.is_empty() && !wait_for(&cpu_h, &cpu_p, false, deadline).await {
+                if !cpu_h.is_empty() && !wait_for(job, &cpu_h, &cpu_p, false, deadline).await {
+                    if job.cancelled() {
+                        fail(job, format_args!("its process exited first"));
+                        return;
+                    }
                     TIMED_OUT.fetch_add(1, Ordering::Relaxed);
                     fail(
                         job,
@@ -268,6 +333,13 @@ async fn run(driver: &Arc<dyn DrmScheme>, job: &Job) {
             }
         }
     }
+    // The last word on it: once claimed, the job is the driver's, as an
+    // `EXEC` the ioctl sent is; a job whose process exited first is never
+    // sent (its context is gone, and the pid may be someone else's soon).
+    if !job.claim_send() {
+        fail(job, format_args!("its process exited first"));
+        return;
+    }
     match driver.ioctl_message(job.cmd, &job.msg, job.pid) {
         Ok(_) => {
             SENT.fetch_add(1, Ordering::Relaxed);
@@ -286,12 +358,14 @@ fn take_next(key: (usize, u32)) -> Option<(Job, Arc<dyn DrmScheme>)> {
     let entity = entities.get_mut(&key)?;
     entity.active_pid = None;
     entity.active_fence = None;
+    entity.active_state = None;
     match entity.jobs.pop_front() {
         Some(job) => {
             // Under the same lock as the pop: a `drain_pid` (or an export,
             // `job_fences_of`) never sees the job in neither place.
             entity.active_pid = Some(job.pid);
             entity.active_fence = job.fence;
+            entity.active_state = Some(job.state.clone());
             Some((job, entity.driver.clone()))
         }
         None => {
@@ -328,6 +402,7 @@ fn finish_active(key: (usize, u32)) {
     if let Some(entity) = ENTITIES.lock().get_mut(&key) {
         entity.active_pid = None;
         entity.active_fence = None;
+        entity.active_state = None;
     }
 }
 
@@ -446,6 +521,80 @@ pub async fn drain_pid(pid: u64) {
     while has_jobs(pid) && now_us() < deadline {
         kernel_hal::thread::sleep_until(Duration::from_micros(now_us() + 500)).await;
     }
+}
+
+/// Process `pid` is gone (`drm::release_process`, ahead of the drivers'
+/// `nouveau_release_process`): none of its jobs still in the queue reaches
+/// the driver. Linux kills an entity's queued jobs when its file goes
+/// (`drm_sched_entity_kill`): their fences signal with an error, and the
+/// jobs already pushed to the ring run out. Here the same, by process: the
+/// GPU context the job's channel lives in is the process's, torn down right
+/// after this, and the pid may be handed to a new process. A DRM file
+/// `fork()` shared stays open in the heir, but the heir has a context of
+/// its own: a job built for the dead one's channel and VM is not the
+/// heir's to run, so its jobs are cancelled the same way.
+///
+/// Queued jobs go now: their fence fails (its signals see the error), and
+/// the fence and the count go with them. The job an entity's task is
+/// running is cancelled where it stands: its task sees it at the next look
+/// at its dependencies, or at the latest before the send, and finishes it
+/// the same way, so nothing is finished twice. A job already being sent is
+/// left to the driver, as a submitted job is. Jobs of other processes in
+/// the same entity are not touched. Returns how many were cancelled.
+pub fn release_pid(pid: u64) -> usize {
+    if pid == 0 || IN_QUEUE.load(Ordering::Relaxed) == 0 {
+        return 0;
+    }
+    let (gone, active) = {
+        let mut entities = ENTITIES.lock();
+        let mut gone = Vec::new();
+        let mut active = 0usize;
+        for e in entities.values_mut() {
+            let (mine, rest): (VecDeque<Job>, VecDeque<Job>) =
+                e.jobs.drain(..).partition(|j| j.pid == pid);
+            e.jobs = rest;
+            gone.extend(mine);
+            if e.active_pid == Some(pid) {
+                if let Some(state) = &e.active_state {
+                    if state
+                        .compare_exchange(
+                            JobState::Waiting as u8,
+                            JobState::Cancelled as u8,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        active += 1;
+                    }
+                }
+            }
+        }
+        (gone, active)
+    };
+    // Outside the lock: failing a fence resolves and wakes its waiters.
+    for job in &gone {
+        job.state
+            .store(JobState::Cancelled as u8, Ordering::Release);
+        fail(job, format_args!("its process exited first"));
+        IN_QUEUE.fetch_sub(1, Ordering::Relaxed);
+        if let Some(fence) = job.fence {
+            let _ = syncobj::query(fence);
+            syncobj::destroy(fence);
+        }
+    }
+    let n = gone.len() + active;
+    if n > 0 {
+        CANCELLED.fetch_add(n as u64, Ordering::Relaxed);
+        kernel_hal::klog_info!(
+            "[exec-sched] pid={} exited: {} queued EXEC(s) cancelled ({} running), \
+             their signals carry an error",
+            pid,
+            n,
+            active
+        );
+    }
+    n
 }
 
 /// [`drain_pid`] for the calling process.
@@ -576,6 +725,7 @@ impl DrmDev {
             fence,
             pid,
             queued_us: now_us(),
+            state: waiting(),
         };
         let spawn = {
             let mut entities = ENTITIES.lock();
@@ -583,6 +733,7 @@ impl DrmDev {
             let entity = entities.entry(key).or_insert_with(|| Entity {
                 active_pid: None,
                 active_fence: None,
+                active_state: None,
                 jobs: VecDeque::new(),
                 driver,
                 _file: self.file.clone(),
@@ -607,3 +758,6 @@ mod drain_tests;
 /// and `entity_task` would, with a real job fence each.
 #[cfg(test)]
 pub(crate) mod test_queue;
+
+#[cfg(test)]
+mod exit_tests;
