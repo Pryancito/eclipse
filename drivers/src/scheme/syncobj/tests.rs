@@ -22,6 +22,7 @@ mod fail_point;
 mod kept_fence;
 mod kernel_only;
 mod scheduled_fence;
+mod transfer_all;
 use core::cell::RefCell;
 
 /// Every test here drives the one global [`TABLE`] and the two global
