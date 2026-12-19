@@ -2933,63 +2933,54 @@ pub fn dmabuf_drop_gem_ref(handle_id: u32) {
 /// framebuffer is.
 const KMS_FB_HOLDER: u64 = u64::MAX;
 
-/// Take the framebuffer's reference on a nouveau GEM object.
-///
-/// This is Linux's contract, and the bug it fixes is the whole reason the
-/// desktop never came up on the GL/Vulkan path. wlroots creates a scanout
-/// buffer with `GEM_NEW`, calls `ADDFB2` on the handle, and then CLOSES the
-/// handle immediately -- the normal, required dance, because on Linux a
-/// `drm_framebuffer` holds its own reference on the GEM object and the buffer
-/// stays alive until `RMFB`. Here nothing held that reference: the close was
-/// the last one, `nouveau_gem_close` handed the VRAM back to the RM, and
-/// `retire_framebuffers_for_handle` retired the framebuffer that had just been
-/// created. Every `SETCRTC` on it then answered `ENOENT` -- the
-/// "connector HDMI-A-1: Failed to set CRTC: No such file or directory" storm,
-/// at frame rate, for the life of the session.
-///
-/// A dumb buffer has held this reference all along, as an `Arc<VmObject>` in
-/// `fb_backing`; a nouveau GEM object has no `VmObject` to take one on, so the
-/// reference goes in `gem_mmap` instead. Low-range (dumb/generic) handles are
-/// not tracked there and are left alone.
-fn fb_take_gem_ref(handle_id: u32) {
-    if handle_id < zcore_drivers::scheme::gem_mmap::DRIVER_HANDLE_BASE {
-        return;
-    }
-    zcore_drivers::scheme::gem_mmap::add_ref(handle_id, KMS_FB_HOLDER);
-}
-
-/// Release the reference [`fb_take_gem_ref`] took, freeing the GEM object when
-/// it was the last one.
-///
-/// Routed through the driver's own `GEM_CLOSE` rather than a bare `dec_ref`,
-/// because dropping the LAST reference has to do everything a client's close
-/// does -- drain the VM_BIND mappings and give the memory back to the RM --
-/// not merely forget the mapping. When other holders remain (the client still
-/// has its handle open) nothing is freed and this is just one holder letting
-/// go.
+/// Release the reference a KMS framebuffer took atomically with resolving
+/// its nouveau GEM backing. Dropping the last reference must go through the
+/// driver's GEM_CLOSE path so VM_BIND mappings are drained before RM memory is
+/// returned.
 fn fb_drop_gem_ref(handle_id: u32) {
     if handle_id < zcore_drivers::scheme::gem_mmap::DRIVER_HANDLE_BASE {
         return;
     }
     if zcore_drivers::scheme::gem_mmap::lookup(handle_id).is_none() {
         // Already gone (the object was freed under us and the fb is being
-        // retired in the same breath -- see `retire_framebuffers_for_handle`).
+        // retired in the same breath -- see retire_framebuffers_for_handle).
         return;
     }
-    // The card that holds it, which with a driver per GPU is not always
-    // the primary (see `driver_holding_gem`).
     match prime_import::driver_holding_gem(handle_id).or_else(get_primary_driver) {
         Some(driver) => {
             driver.nouveau_gem_close(handle_id, KMS_FB_HOLDER);
         }
-        // No driver to hand the memory back to. Still give up the reference,
-        // or the table keeps a holder that nothing can ever release and the
-        // object stays "alive" forever.
         None => {
             zcore_drivers::scheme::gem_mmap::dec_ref(handle_id, KMS_FB_HOLDER);
         }
     }
     nouveau_cpu_vmo_forget_if_gone(handle_id);
+}
+
+/// A GEM reference acquired while ADDFB2 is still being constructed. Every
+/// early return releases it; once the framebuffer is published, disarm
+/// transfers ownership to RMFB/framebuffer retirement.
+struct PendingGemFbRef {
+    handle_id: u32,
+    active: bool,
+}
+
+impl PendingGemFbRef {
+    fn new(handle_id: u32) -> Self {
+        Self { handle_id, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for PendingGemFbRef {
+    fn drop(&mut self) {
+        if self.active {
+            fb_drop_gem_ref(self.handle_id);
+        }
+    }
 }
 
 /// Import a dma-buf (PRIME): the GEM handle the calling process already
@@ -3276,58 +3267,63 @@ pub fn create_fb_on(
     pixel_format: u32,
     layout: ScanoutLayout,
 ) -> Option<u32> {
-    // Resolve the backing buffer from EITHER source:
-    //  - a DRM dumb buffer in our own handle table (CREATE_DUMB / pixman), or
-    //  - a nouveau-uAPI GEM object (GEM_NEW), whose high-range handle lives in
-    //    `gem_mmap`, not here.
-    // wlroots' GL/Vulkan renderer scans out GBM buffers backed by the latter,
-    // so ADDFB2 MUST accept those handles or the output swapchain test fails
-    // ("create_fb returned None") before any atomic commit — the exact RTX
-    // bring-up blocker seen as "Swapchain for output 'HDMI-A-1' failed test".
-    let (phys_addr, buf_size) = match resolve_gem_backing_for(handle_id, current_pid()) {
-        Some(v) => {
-            // A framebuffer's pixels are read straight out of the physmap
-            // window by `scanout`, with no userspace mapping anywhere, so
-            // this object needs a host address. See
-            // `gem_mmap::note_host_pa_handed_out`.
-            zcore_drivers::scheme::gem_mmap::note_host_pa_handed_out(handle_id);
-            v
+    // Resolve dumb buffers while holding an Arc to their VMO, or resolve
+    // nouveau GEMs while taking the KMS holder under gem_mmap's lock. In the
+    // latter case the lookup and reference acquisition MUST be one operation:
+    // a separate lookup followed by add_ref lets a concurrent last GEM_CLOSE
+    // free the backing between the two.
+    let pid = current_pid();
+    let dumb_backing = {
+        let state = DRM_STATE.lock();
+        state
+            .handles
+            .iter()
+            .find(|(h, _, _)| h.id == handle_id)
+            .map(|(h, vmo, owner)| (h.phys_addr, h.size, vmo.clone(), *owner))
+    };
+
+    let (phys_addr, buf_size, fb_vmo, mut pending_gem_ref) = match dumb_backing {
+        Some((pa, size, vmo, owner)) => {
+            if !owned_by(owner, pid) {
+                return None;
+            }
+            (pa, size, Some(vmo), None)
         }
         None => {
-            // Loud, not a silent `?`: an unresolvable ADDFB2 handle is exactly
-            // "the swapchain buffer has no backing the present path can read",
-            // and it used to fail with no kernel-side line at all.
-            //
-            // And it has to say WHICH of the two it is. The resolver answers
-            // `None` both for a handle nobody has ever heard of and for a
-            // VRAM-only GEM, and those send whoever reads this line in
-            // opposite directions: the first is a lifetime or ownership bug,
-            // the second is a buffer that exists, is perfectly valid, and
-            // simply has no host address for a CPU present to read. Saying
-            // "not in dumb table nor nouveau GEM" about a VRAM GEM is a lie,
-            // and it is the lie a Vulkan swapchain gets, because NVK renders
-            // into device memory.
-            // The frame path is the display card's (the one `create_fb`
-            // builds the framebuffer on; `card0` is the primary, which on a
-            // two-card box is the compute one), and the resolver above
-            // already refused the handle on the caller's behalf: ask as the
-            // kernel, so the line says what the object IS.
-            match unresolved_scanout_backing_reason(handle_id) {
-                UnresolvedBacking::Vram => warn!(
-                    "[drm] create_fb (ADDFB2): handle={:#x} is a VRAM-only GEM -- it exists, but \
-                     it has no host physical address (the RM refuses gem_map_cpu for ADDR_FBMEM: \
-                     memdescGetPhysAddr(AT_CPU) of such an object is a VRAM offset, not BAR1), \
-                     so no CPU present can read it. Only the display engine can scan it out, \
-                     which is `nvidia.surfaceflip`",
-                    handle_id
-                ),
-                UnresolvedBacking::Unknown => warn!(
-                    "[drm] create_fb (ADDFB2): handle={:#x} not in dumb table nor nouveau GEM \
-                     -- cannot back a framebuffer (the output's present will fail)",
-                    handle_id
-                ),
+            match zcore_drivers::scheme::gem_mmap::lookup_for_and_add_ref(
+                handle_id,
+                pid,
+                KMS_FB_HOLDER,
+            ) {
+                Some((pa, size)) => {
+                    let guard = PendingGemFbRef::new(handle_id);
+                    let Ok(size) = usize::try_from(size) else {
+                        drop(guard);
+                        return None;
+                    };
+                    (pa, size, None, Some(guard))
+                }
+                None => {
+                    // Distinguish a valid VRAM-only GEM from an unknown or
+                    // inaccessible handle, as the ordinary resolver does.
+                    match unresolved_scanout_backing_reason(handle_id) {
+                        UnresolvedBacking::Vram => warn!(
+                            "[drm] create_fb (ADDFB2): handle={:#x} is a VRAM-only GEM -- it exists, but \
+                             it has no host physical address (the RM refuses gem_map_cpu for ADDR_FBMEM: \
+                             memdescGetPhysAddr(AT_CPU) of such an object is a VRAM offset, not BAR1), \
+                             so no CPU present can read it. Only the display engine can scan it out, \
+                             which is nvidia.surfaceflip",
+                            handle_id
+                        ),
+                        UnresolvedBacking::Unknown => warn!(
+                            "[drm] create_fb (ADDFB2): handle={:#x} not in dumb table nor nouveau GEM \
+                             -- cannot back a framebuffer (the output's present will fail)",
+                            handle_id
+                        ),
+                    }
+                    return None;
+                }
             }
-            return None;
         }
     };
 
@@ -3411,10 +3407,6 @@ pub fn create_fb_on(
         return None;
     }
 
-    // Before `DRM_STATE`: this takes `gem_mmap`'s lock, and no other path
-    // nests the two in this order.
-    fb_take_gem_ref(handle_id);
-
     let mut state = DRM_STATE.lock();
     let fb_id = state.next_object_id;
     state.next_object_id += 1;
@@ -3433,18 +3425,18 @@ pub fn create_fb_on(
         owner: current_pid(),
     };
 
-    // A dumb buffer's reference is its VMO `Arc` (see `fb_backing`); a nouveau
-    // GEM object's is the `gem_mmap` holder taken just above. Either way the
-    // framebuffer now owns one, exactly as a `drm_framebuffer` does.
-    let backing = state
-        .handles
-        .iter()
-        .find(|(h, _, _)| h.id == handle_id)
-        .map(|(_, vmo, _)| vmo.clone());
-    if let Some(vmo) = backing {
+    // A dumb buffer's VMO Arc was cloned during the initial lookup; a nouveau
+    // GEM's holder was acquired atomically with resolving its physical range.
+    // Either way the framebuffer now owns a backing reference, as Linux does.
+    if let Some(vmo) = fb_vmo {
         state.fb_backing.push((fb_id, vmo));
     }
     state.framebuffers.push(fb);
+    // Transfer the reference before publishing the framebuffer by releasing
+    // DRM_STATE: RMFB cannot observe the new id until this lock is dropped.
+    if let Some(guard) = pending_gem_ref.as_mut() {
+        guard.disarm();
+    }
     drop(state);
     if own_card && driver_fb_id.is_some() {
         card_display::note_fb_card(fb_id, card);
@@ -8496,12 +8488,11 @@ mod present_error_tests;
 /// buffer lives until `RMFB`. Closing the handle is how a client avoids
 /// leaking handles for every buffer it ever scans out.
 ///
-/// Nothing here held that reference. The close was therefore the LAST one:
-/// `nouveau_gem_close` handed the VRAM back to the RM and retired the
-/// framebuffer that had just been created. Every `SETCRTC` on it answered
-/// `ENOENT` from then on -- the wall of
-/// `connector HDMI-A-1: Failed to set CRTC: No such file or directory` at
-/// frame rate, for the whole session, with the desktop never appearing.
+/// The reference used to be acquired only after backing lookup and optional
+/// driver framebuffer creation. A concurrent last `GEM_CLOSE` could win in
+/// that gap, free the object, and leave the newly registered framebuffer with
+/// a stale physical address. The lookup and KMS reference are now one atomic
+/// operation in `gem_mmap`.
 ///
 /// The dumb-buffer half of this contract is
 /// `gem_close_keeps_a_framebuffer_and_its_memory_alive`, which has always
