@@ -58,7 +58,7 @@ impl DrmDev {
         } else {
             let count = req.object_count as usize;
             ucheck_n::<u32>(req.object_ids as usize, count)?;
-            let ids: alloc::vec::Vec<u32> = unsafe { uget_vec::<u32>(req.object_ids, count)? };
+            let ids: alloc::vec::Vec<u32> = uget_vec::<u32>(req.object_ids, count)?;
             lease_objects(self.minor, &ids, self.file.universal_planes())?
         };
         let lessee = DrmDev {

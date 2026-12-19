@@ -57,11 +57,10 @@ impl DrmDev {
         if !self.file.atomic_client() {
             return Vec::new();
         }
-        if ucheck(data, core::mem::size_of::<DrmModeAtomic>()).is_err() {
-            return Vec::new();
+        match super::super::ucopy::uread::<DrmModeAtomic>(data) {
+            Ok(req) => implicit_fbs(&req),
+            Err(_) => Vec::new(),
         }
-        let req = unsafe { *(data as *const DrmModeAtomic) };
-        implicit_fbs(&req)
     }
 }
 
