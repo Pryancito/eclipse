@@ -83,6 +83,8 @@ impl NvidiaGpu {
             nouveau_gem: Mutex::new(Vec::new()),
             nouveau_gem_next_handle: AtomicU32::new(gem_handle_slice.base()),
             nouveau_gem_handle_end: gem_handle_slice.end(),
+            ctx_wedged: AtomicU32::new(0),
+            chan_notifier_pa: core::sync::atomic::AtomicU64::new(0),
             kms_slot,
             nouveau_vm_mappings: Mutex::new(Vec::new()),
             nouveau_uvmm: Mutex::new(Vec::new()),

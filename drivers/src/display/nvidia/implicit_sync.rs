@@ -346,7 +346,7 @@ pub(super) fn foreign_fences(dev: &NvidiaGpu, ctx_idx: u32, owner_pid: u64) -> V
             // ring itself orders them.
             continue;
         }
-        if pctx >= 1 && super::super::nouveau_uapi::ctx_is_wedged(pctx) {
+        if pctx >= 1 && dev.ctx_is_wedged(pctx) {
             // Nothing on a jammed ring will ever land; nouveau answers the
             // same way, counting a fence signaled with an error as signaled.
             NO_FENCE.fetch_add(1, Ordering::Relaxed);

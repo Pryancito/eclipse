@@ -84,8 +84,8 @@ fn wait(gpu: &NvidiaGpu, ctx: u32, pid: u64) -> [u64; 7] {
     moved(before)
 }
 
-/// Puts back what a test turns: the hatch, the wedged flag of context 2
-/// and the spin hook, whether the test passed or not.
+/// Puts back what a test turns: the hatch and the spin hook, whether the
+/// test passed or not.
 struct Scene;
 impl Scene {
     /// The switch on for the test: it is off by default, as on Linux.
@@ -97,7 +97,6 @@ impl Scene {
 impl Drop for Scene {
     fn drop(&mut self) {
         implicit_sync::set_enabled(false);
-        nv::ctx_clear_wedged(2);
         *GPU_SPIN_HOOK.lock() = None;
     }
 }
@@ -200,9 +199,9 @@ fn a_wedged_producer_is_not_waited_for() {
     lend(&gpu);
     entry(&gpu, B, 2, true);
     let cell = fenced(&gpu, 2, 5);
-    nv::ctx_set_wedged(2);
+    gpu.ctx_set_wedged(2);
     assert_eq!(wait(&gpu, 1, A), NO_FENCE);
-    nv::ctx_clear_wedged(2);
+    gpu.ctx_clear_wedged(2);
     cell.store(5, Ordering::SeqCst);
     assert_eq!(
         wait(&gpu, 1, A),

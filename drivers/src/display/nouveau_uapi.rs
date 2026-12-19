@@ -167,26 +167,6 @@ pub(super) fn next_fence_payload() -> u32 {
     0x8000_0000 | (FENCE_PAYLOAD_COUNTER.fetch_add(1, Ordering::Relaxed) & 0x7FFF_FFFF)
 }
 
-/// Physical address of the RM channel's error notifier, cached at
-/// CHANNEL_ALLOC time. The EXEC failure path reads the page through
-/// `crate::bus::phys_to_virt` with NO RM calls and NO locks: acquiring the
-/// RM's API lock from inside a failure storm is what wedged the machine on
-/// real hardware (`DEADLOCK: spinlock(s) stuck >8s`), and before that, the
-/// RM's own CPU-mapping of the same page took the kernel down with a page
-/// fault. 0 = never captured.
-static CHAN_NOTIFIER_PA: AtomicU64 = AtomicU64::new(0);
-
-pub(super) fn set_chan_notifier_pa(pa: u64) {
-    CHAN_NOTIFIER_PA.store(pa, Ordering::Relaxed);
-}
-
-pub(super) fn chan_notifier_pa_cached() -> Option<u64> {
-    match CHAN_NOTIFIER_PA.load(Ordering::Relaxed) {
-        0 => None,
-        pa => Some(pa),
-    }
-}
-
 /// Engine-class objects on a process's channel, one [`ClassObject`] each.
 /// The channel token is the id CHANNEL_ALLOC handed back (and mesa echoes as
 /// NVIF `token`); draining by channel on `CHANNEL_FREE` reaps the
@@ -370,37 +350,6 @@ pub(super) fn class_objects_rekey_pid(card: usize, from: u64, to: u64) -> usize 
         }
     }
     n
-}
-
-/// Per-context "wedged" latch (bit `i` = context `i`). Set when a client
-/// context's EXEC fence times out: its ring is jammed (GPGet frozen) and every
-/// further submit would just re-poll a dead fence for the full timeout while
-/// holding the RM gate -- which starves the compositor's own rendering and
-/// froze the desktop/cursor when a hung GL client kept retrying. Once latched,
-/// that context's submits fast-fail (no gate-holding poll) until the process
-/// exits and its context is rebuilt fresh. Context 0 (the compositor) is never
-/// latched. A lock-free u32 bitmask: MAX_CTX (32) fits it exactly (bits 0..31),
-// which is why MAX_CTX must never exceed 32.
-static CTX_WEDGED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-
-pub(super) fn ctx_is_wedged(ctx_idx: u32) -> bool {
-    ctx_idx < 32
-        && (CTX_WEDGED.load(core::sync::atomic::Ordering::Relaxed) & (1u32 << ctx_idx)) != 0
-}
-
-pub(super) fn ctx_set_wedged(ctx_idx: u32) {
-    if ctx_idx < 32 {
-        CTX_WEDGED.fetch_or(1u32 << ctx_idx, core::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-/// Clear the latch for a context slot -- on process exit (before the slot is
-/// reused) and when a fresh context is assigned, so a re-launched client gets a
-/// clean channel, never the previous tenant's wedged verdict.
-pub(super) fn ctx_clear_wedged(ctx_idx: u32) {
-    if ctx_idx < 32 {
-        CTX_WEDGED.fetch_and(!(1u32 << ctx_idx), core::sync::atomic::Ordering::Relaxed);
-    }
 }
 
 /// De-dup latch for EXEC submission-failure klogs, keyed by the failure's
@@ -2064,7 +2013,8 @@ pub(super) const MAX_CHANNELS: usize = 64;
 /// 8, dropping later clients to the software path where their VM_BIND collided
 /// at the shared top-of-heap VA (0x3fffff000, RM status 0x51). Contexts are
 /// lazy (one per live client pid, freed on process exit), so this is a cap.
-/// Must stay <= 32: the `CTX_WEDGED` latch is a u32 bitmask (ctx_idx < 32).
+/// Must stay <= 32: each card's wedged latch (`NvidiaGpu::ctx_wedged`) is a
+/// u32 bitmask (ctx_idx < 32).
 pub(super) const MAX_CTX: u32 = 32;
 
 // --- Engine classes advertised through SCLASS -------------------------------
